@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 138 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4463,6 +4463,18 @@ function xavA64GcOrrmKill(ks, om, wm) {
   }
 }
 
+/** Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth). */
+// local
+/** @param {readonly unknown[]} ks @param {XaiIntIntMap} om @returns {XaiIntIntMap} */
+function xavA64GcOrrmKillAllStk(ks, om) {
+  if ((ks === null)) {
+    return om;
+  } else {
+    const k = head(ks);
+    return xavA64GcOrrmKillAllStk(tail(ks), (((k >= 512n) && (k < 543n)) ? mapDel(om, k) : om));
+  }
+}
+
 /** Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`. */
 // local
 /** @param {readonly unknown[]} ks @param {XaiIntIntMap} om @param {bigint} lo @param {bigint} hi @returns {XaiIntIntMap} */
@@ -4483,13 +4495,18 @@ function xavA64GcOrrmKillStk(ks, om, lo, hi) {
 /**
  * Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
  * When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
- * if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
+ * if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`; clears stale NZCV
+ * flags (`st[13] < 0`) even when `rd == 31` (`xzr`, e.g. flag-setting `adds`/`subs` targeting `xzr`).
  */
 // local
 /** @param {readonly unknown[]} st @param {bigint} rd @param {boolean} isTag @param {boolean} isNfx @param {boolean} isPfix @param {boolean} isAlloc @param {unknown} cval @param {bigint} cfxm @param {bigint} cinv @returns {readonly unknown[]} */
 function xavA64GcUpdGpr(st, rd, isTag, isNfx, isPfix, isAlloc, cval, cfxm, cinv) {
   if (((rd < 0n) || (rd >= 31n))) {
-    return st;
+    if (((cinv === -2n) && (al_at(st, 13n) < 0n) && (!(al_at(st, 12n) === 0n)))) {
+      return xavA64GcMk(al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), al_at(st, 4n), al_at(st, 5n), al_at(st, 6n), al_at(st, 7n), al_at(st, 8n), al_at(st, 9n), al_at(st, 10n), al_at(st, 11n), 0n, -2n, al_at(st, 14n), al_at(st, 15n));
+    } else {
+      return st;
+    }
   } else {
     const rr = xavA64GcBset(al_at(st, 4n), rd, al_bool((!al_truthy(isTag))));
     const nfx = xavA64GcBset(al_at(st, 5n), rd, (al_truthy(isTag) ? isNfx : null));
@@ -4808,7 +4825,11 @@ function xavA64GcStepGprAlu(ins, st0) {
   } else {
     const wm = (xavA64GprWriteMask(ins) & 1073741823n);
     if ((wm === 0n)) {
-      return st0;
+      if (((al_at(st0, 13n) < 0n) && (!(al_at(st0, 12n) === 0n)))) {
+        return xavA64GcMk(al_at(st0, 0n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), rr, nfx, am, al_at(st0, 7n), al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), 0n, -2n, pfix, om);
+      } else {
+        return st0;
+      }
     } else {
       return xavA64GcMk(al_at(st0, 0n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), (rr | wm), (nfx & (wm ^ -1n)), (am & (wm ^ -1n)), al_at(st0, 7n), al_at(st0, 8n), xavA64GcDelMask(mapKeys(cs), cs, wm), (al_at(st0, 10n) | ((wm >> 19n) & 15n)), al_at(st0, 11n), 0n, -2n, (pfix & (wm ^ -1n)), xavA64GcOrrmKill(mapKeys(om), om, wm));
     }
@@ -5103,22 +5124,47 @@ function xavA64GcStepInst(ins, st, metaNgc, sn, ln, lf, fnName, idx) {
     (!(al_at(st0, 12n) === 0n)) &&
     (xavI1(ins) === al_at(st0, 13n)))) {
     return [true, xavA64GcMk(al_at(st0, 0n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), rr, nfx, am, vn, al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), al_at(st0, 12n), -1n, pf, om), ""];
-  } else if ((al_eq(op, sym("cmp-i")) ||
-    al_eq(op, sym("cmp-r")) ||
-    al_eq(op, sym("cmn-i")) ||
-    al_eq(op, sym("tst-bm")) ||
-    al_eq(op, sym("tst-r")) ||
-    al_eq(op, sym("fcmp-dd")))) {
+  } else if (al_truthy((() => {
+    switch (op) {
+      case sym("cmp-i"):
+      case sym("cmp-i12"):
+      case sym("cmp-r"):
+      case sym("cmp-sp"):
+      case sym("cmp-r-asr63"):
+      case sym("cmp-r-lsl"):
+      case sym("cmp-r-lsr"):
+      case sym("cmp-r-asr"):
+      case sym("cmn-i"):
+      case sym("cmn-i12"):
+      case sym("ccmp-i"):
+      case sym("tst-bm"):
+      case sym("tst-bm0"):
+      case sym("tst-r"):
+      case sym("tst-r-lsl"):
+      case sym("tst-r-lsr"):
+      case sym("tst-r-asr"):
+      case sym("fcmp-d"):
+      case sym("fcmp-s"):
+      case sym("fcmp-dd"):
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })())) {
     return [true, xavA64GcMk(al_at(st0, 0n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), rr, nfx, am, vn, al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), ((al_at(st0, 13n) >= 0n) ? al_at(st0, 12n) : 0n), ((al_at(st0, 13n) >= 0n) ? al_at(st0, 13n) : -2n), pf, om), ""];
   } else if (al_truthy(xavA64GcStoreP(ins))) {
     const [_isSt, base, lo, hi] = xavA64StoreSpan(ins);
     const [isFp, boff] = xavA64GcFpBase(base, st0);
     if (al_truthy(isFp)) {
       return xavA64GcStepStkStore(ins, st0, base, al_wrap((boff + lo)), al_wrap((boff + hi)), fnName, idx);
-    } else if (((base === 28n) && (lo < 928n) && (hi > 512n) && om.has(128n))) {
-      return [true, mapPut(st0, 15n, mapDel(om, 128n)), ""];
     } else {
-      return [true, st0, ""];
+      const om1 = xavA64GcOrrmKillAllStk(mapKeys(om), om);
+      const om2 = (((base === 28n) && (lo < 928n) && (hi > 512n) && om1.has(128n)) ? mapDel(om1, 128n) : om1);
+      return [true, mapPut(st0, 15n, om2), ""];
     }
   } else {
     return [true, xavA64GcStepGpr(ins, st0), ""];

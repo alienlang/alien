@@ -1296,6 +1296,8 @@ function xaBeWasmMediaLeafKnownP(nm: unknown): unknown {
 export function xaBeWasmMediaLeafRec(nm: unknown, ns: unknown): unknown {
   if (al_equal(nm, "rt_media_hw_probe")) {
     return [nm, [126n], [126n], null, xaObjWasmI64Const((al_truthy(ns) ? 0n : 1n), null)];
+  } else if (al_equal(nm, "rt_w1x_fill64")) {
+    return xaBeWasmFill64Rec(ns);
   } else if ((stringp(nm) &&
     (al_len(nm) >= 6n) &&
     (al_truthy(stringEqAt(nm, 0n, "rt_r4_")) || al_truthy(stringEqAt(nm, 0n, "rt_r5_"))) &&
@@ -5735,16 +5737,15 @@ function xaBeWasmEdgeSeq(eargs: unknown, params: unknown, fx_2: unknown, mc: unk
   }
 }
 
-/** Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy. */
+/** Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles. */
 export function xaBeWasmEdgeCopyOpt(eargs: unknown, params: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
   if (((params === null) && (eargs === null))) {
     return cons(acc, mc);
-  } else if (((xaListLen(eargs) === xaListLen(params)) &&
-    (!(al_truthy(xaBeWasmEdgeUsesAnyP(eargs, xaBeWasmEdgePset(params, new Map()), fx_2)))))) {
-    return xaBeWasmEdgeSeq(eargs, params, fx_2, mc, acc);
-  } else {
+  } else if ((!(xaListLen(eargs) === xaListLen(params)))) {
     const r = xaBeWasmEdgePush(eargs, params, fx_2, mc, acc);
     return cons(xaBeWasmEdgePop(reverse(params), fx_2, head(r)), tail(r));
+  } else {
+    return xaBeWasmEdgeCopyTopo(eargs, params, fx_2, mc, acc);
   }
 }
 

@@ -2375,6 +2375,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       nullptr,
       xa_obj_wasm_i64_const((al_truthy(ns) ? int64_t{0} : int64_t{1}), nullptr)
     );
+  } else if (al_equal(nm, "rt_w1x_fill64")) {
+    return xa_be_wasm_fill64_rec(ns);
   } else if (al_is_str(nm) &&
     (al_len(nm) >= int64_t{6}) &&
     (al_string_eq_at(nm, int64_t{0}, "rt_r4_") || al_string_eq_at(nm, int64_t{0}, "rt_r5_")) &&
@@ -7858,16 +7860,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+/// Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 [[nodiscard]] AlVal xa_be_wasm_edge_copy_opt(auto eargs, auto params, auto fx, auto mc, auto acc) {
   if (al_is_null(params) && al_is_null(eargs)) {
     return al_cons(acc, mc);
-  } else if ((xa_list_len(eargs) == xa_list_len(params)) &&
-    (!(al_truthy(xa_be_wasm_edge_uses_any_p(eargs, xa_be_wasm_edge_pset(params, AlMap{}), fx))))) {
-    return xa_be_wasm_edge_seq(eargs, params, fx, mc, acc);
-  } else {
+  } else if (!(xa_list_len(eargs) == xa_list_len(params))) {
     const auto r = xa_be_wasm_edge_push(eargs, params, fx, mc, acc);
     return al_cons(xa_be_wasm_edge_pop(al_reverse(params), fx, al_head(r)), al_tail(r));
+  } else {
+    return xa_be_wasm_edge_copy_topo(eargs, params, fx, mc, acc);
   }
 }
 

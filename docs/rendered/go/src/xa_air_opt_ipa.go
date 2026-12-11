@@ -4485,13 +4485,14 @@ func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any
 		alEq(xaAirVOpTag(alHead(alTail(args))), alSym("var")) &&
 		alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i"))) {
 		v := xaAirVOpArg1(alHead(alTail(args)))
+		rv := xaAirOptDpRefGet(v, ptrM)
 		off := xaAirVOpArg1(nth(2, args))
 		if (!(alTruthy(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val")))) {
 			return nil
 		} else if alEqual(off, -5) {
-			return alCons(alPut(ptrM, alCat("hdr:", d0), v), srng)
+			return alCons(alPut(ptrM, alCat("hdr:", d0), rv), srng)
 		} else if (alEqual(off, 3) &&
-			(((alLen(ptrM) > 0) && alHas(ptrM, alCat("s104:", v))) ||
+			(((alLen(ptrM) > 0) && (alHas(ptrM, alCat("s104:", v)) || alHas(ptrM, alCat("s104:", rv)))) ||
 				alTruthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
 			return alCons(ptrM, alPut(srng, d0, alCons(0, 1152921504606846975)))
 		} else if (alEqual(off, 6) && alTruthy(xaAirOptLSrLenLoadFit61P(args, valtbl))) {
@@ -4532,7 +4533,7 @@ func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any
 	}
 }
 
-// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 func xaAirOptDpSub104Edge(cinfo any, ptrM any) any {
 	if ((alLen(ptrM) == 0) || (!pairp(cinfo))) {
 		return ptrM
@@ -4542,9 +4543,13 @@ func xaAirOptDpSub104Edge(cinfo any, ptrM any) any {
 		ta := xaAirVOpTag(a)
 		tb := xaAirVOpTag(b)
 		sn := func() any {
-			if (alEq(ta, alSym("var")) && alEq(tb, alSym("imm-i")) && alEqual(xaAirVOpArg1(b), 104)) {
+			if (alEq(ta, alSym("var")) &&
+				alEq(tb, alSym("imm-i")) &&
+				alTruthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(b)))) {
 				return xaAirVOpArg1(a)
-			} else if (alEq(tb, alSym("var")) && alEq(ta, alSym("imm-i")) && alEqual(xaAirVOpArg1(a), 104)) {
+			} else if (alEq(tb, alSym("var")) &&
+				alEq(ta, alSym("imm-i")) &&
+				alTruthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(a)))) {
 				return xaAirVOpArg1(b)
 			} else {
 				return nil

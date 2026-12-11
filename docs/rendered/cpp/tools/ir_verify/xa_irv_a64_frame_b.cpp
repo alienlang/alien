@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 138 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6429,6 +6429,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
+// local
+[[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_all_stk(std::vector<AlVal> ks, XaiIntIntMap om) {
+  if (al_list_empty(ks)) {
+    return om;
+  } else {
+    const auto k = al_head(ks);
+    return xav_a64_gc_orrm_kill_all_stk(
+      al_tail(ks),
+      al_if(((k >= int64_t{512}) && (k < int64_t{543})), [&]() { return al_del(om, k); }, [&]() { return om; })
+    );
+  }
+}
+
 /// Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`.
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_stk(std::vector<AlVal> ks, XaiIntIntMap om, int64_t lo, int64_t hi) {
@@ -6449,11 +6463,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
 /// When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
-/// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
+/// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`; clears stale NZCV
+/// flags (`st[13] < 0`) even when `rd == 31` (`xzr`, e.g. flag-setting `adds`/`subs` targeting `xzr`).
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_gc_upd_gpr(std::vector<AlVal> st, int64_t rd, bool is_tag, bool is_nfx, bool is_pfix, bool is_alloc, AlVal cval, int64_t cfxm, int64_t cinv) {
   if ((rd < int64_t{0}) || (rd >= int64_t{31})) {
-    return st;
+    if ((cinv == int64_t{-2}) &&
+      (al_at_c<13>(st) < int64_t{0}) &&
+      (!(al_at_c<12>(st) == int64_t{0}))) {
+      return xav_a64_gc_mk(
+        al_at_c<0>(st),
+        al_truthy(al_at_c<1>(st)),
+        al_at_c<2>(st),
+        al_at_c<3>(st),
+        al_at_c<4>(st),
+        al_at_c<5>(st),
+        al_at_c<6>(st),
+        al_at_c<7>(st),
+        al_at_c<8>(st),
+        al_at_c<9>(st),
+        al_at_c<10>(st),
+        al_at_c<11>(st),
+        int64_t{0},
+        int64_t{-2},
+        al_at_c<14>(st),
+        al_at_c<15>(st)
+      );
+    } else {
+      return st;
+    }
   } else {
     const auto rr = xav_a64_gc_bset(al_at_c<4>(st), rd, (!is_tag));
     const auto nfx = xav_a64_gc_bset(al_at_c<5>(st), rd, (is_tag && is_nfx));
@@ -6990,7 +7028,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto wm = (xav_a64_gpr_write_mask(ins) & int64_t{1073741823});
     if (wm == int64_t{0}) {
-      return st0;
+      if ((al_at_c<13>(st0) < int64_t{0}) && (!(al_at_c<12>(st0) == int64_t{0}))) {
+        return xav_a64_gc_mk(
+          al_at_c<0>(st0),
+          al_truthy(al_at_c<1>(st0)),
+          al_at_c<2>(st0),
+          al_at_c<3>(st0),
+          rr,
+          nfx,
+          am,
+          al_at_c<7>(st0),
+          al_at_c<8>(st0),
+          cs,
+          al_at_c<10>(st0),
+          al_at_c<11>(st0),
+          int64_t{0},
+          int64_t{-2},
+          pfix,
+          om
+        );
+      } else {
+        return st0;
+      }
     } else {
       return xav_a64_gc_mk(
         al_at_c<0>(st0),
@@ -7645,12 +7704,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       pf,
       om
     ), "");
-  } else if (al_eq(op, al_sym("cmp-i")) ||
-    al_eq(op, al_sym("cmp-r")) ||
-    al_eq(op, al_sym("cmn-i")) ||
-    al_eq(op, al_sym("tst-bm")) ||
-    al_eq(op, al_sym("tst-r")) ||
-    al_eq(op, al_sym("fcmp-dd"))) {
+  } else if (al_truthy([&]() -> AlVal {
+    const auto xar_case_k = op;
+    if (al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("cmp-i12")) || al_equal(xar_case_k, al_sym("cmp-r")) || al_equal(xar_case_k, al_sym("cmp-sp")) || al_equal(xar_case_k, al_sym("cmp-r-asr63")) || al_equal(xar_case_k, al_sym("cmp-r-lsl")) || al_equal(xar_case_k, al_sym("cmp-r-lsr")) || al_equal(xar_case_k, al_sym("cmp-r-asr")) || al_equal(xar_case_k, al_sym("cmn-i")) || al_equal(xar_case_k, al_sym("cmn-i12")) || al_equal(xar_case_k, al_sym("ccmp-i")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("tst-bm0")) || al_equal(xar_case_k, al_sym("tst-r")) || al_equal(xar_case_k, al_sym("tst-r-lsl")) || al_equal(xar_case_k, al_sym("tst-r-lsr")) || al_equal(xar_case_k, al_sym("tst-r-asr")) || al_equal(xar_case_k, al_sym("fcmp-d")) || al_equal(xar_case_k, al_sym("fcmp-s")) || al_equal(xar_case_k, al_sym("fcmp-dd"))) {
+      return true;
+    } else {
+      return nullptr;
+    }
+  }())) {
     return std::make_tuple(true, xav_a64_gc_mk(
       al_at_c<0>(st0),
       al_truthy(al_at_c<1>(st0)),
@@ -7682,13 +7743,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
         fn_name,
         idx
       );
-    } else if ((base == int64_t{28}) &&
-      (lo < int64_t{928}) &&
-      (hi > int64_t{512}) &&
-      al_has(om, int64_t{128})) {
-      return std::make_tuple(true, al_put(st0, int64_t{15}, al_del(om, int64_t{128})), "");
     } else {
-      return std::make_tuple(true, st0, "");
+      const auto om1 = xav_a64_gc_orrm_kill_all_stk(al_map_keys(om), om);
+      const auto om2 = [&]() -> AlVal {
+        if ((base == int64_t{28}) &&
+          (lo < int64_t{928}) &&
+          (hi > int64_t{512}) &&
+          al_has(om1, int64_t{128})) {
+          return al_del(om1, int64_t{128});
+        } else {
+          return om1;
+        }
+      }();
+      return std::make_tuple(true, al_put(st0, int64_t{15}, om2), "");
     }
   } else {
     return std::make_tuple(true, xav_a64_gc_step_gpr(ins, st0), "");

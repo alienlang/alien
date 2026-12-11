@@ -393,6 +393,8 @@ func xaeDispatchPure1(_ bname: Any?, _ argVals: Any?, _ genv: Any?) -> Any? {
         return xaeBSha256(argVals, genv)
     case "hmac-sha256":
         return xaeBHmacSha256(argVals, genv)
+    case "bytes-sha256-slice":
+        return xaeBBytesSha256Slice(argVals, genv)
     case "char-code":
         return xaeBCharCode(argVals, genv)
     case "string-to-symbol":
@@ -632,7 +634,7 @@ private func xaeDispatchBuiltinGo(_ bname: Any?, _ argVals: Any?, _ genv: Any?) 
         return xaeBForce(argVals, genv)
     case "strbuf-new", "strbuf-len", "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-slice!", "strbuf-push-i64!", "strbuf-push-backref!", "strbuf-to-str", "strbuf-clear!", "strbuf-push-u16!", "strbuf-push-u32!", "strbuf-push-u56!", "strbuf-push-u64!", "strbuf-push-f64!", "strbuf-push-f32!":
         return xaeDispatchStrbuf(bname, argVals, genv)
-    case "read-file", "mmap-file", "write-file", "write-stdout", "append-file", "read-line", "bytes-write-file", "spawn", "make-pid", "send", "recv", "recv-timeout", "monitor", "node-listen", "node-connect", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-mkdir", "sys-rename", "sys-unlink", "sys-readdir", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "f64", "f64->int", "int", "string-to-number", "f64->str", "f64sqrt", "f64-fma", "f32-fma", "f16-bits->f32", "f32->f16-bits", "f64-vec-from-list", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-axpy", "i64-vec-make", "i64-vec-from-list", "i64-vec-sum", "f32-vec-make", "f32-vec-from-list", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-make", "i32-vec-from-list", "i32-vec-sum", "u8-vec-make", "u8-vec-from-list", "u8-vec-sum", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "bytes-i64-at", "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low", "f64-vec-make", "vec-make", "f64->bits", "bits->f64", "i64-popcnt", "i64-ctz", "i64-clz", "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update", "adler32-combine", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-copy", "u8-vec-fill", "u8-vec-eq-range", "sha256", "hmac-sha256":
+    case "read-file", "mmap-file", "write-file", "write-stdout", "append-file", "read-line", "bytes-write-file", "spawn", "make-pid", "send", "recv", "recv-timeout", "monitor", "node-listen", "node-connect", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-mkdir", "sys-rename", "sys-unlink", "sys-readdir", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "f64", "f64->int", "int", "string-to-number", "f64->str", "f64sqrt", "f64-fma", "f32-fma", "f16-bits->f32", "f32->f16-bits", "f64-vec-from-list", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-axpy", "i64-vec-make", "i64-vec-from-list", "i64-vec-sum", "f32-vec-make", "f32-vec-from-list", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-make", "i32-vec-from-list", "i32-vec-sum", "u8-vec-make", "u8-vec-from-list", "u8-vec-sum", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "bytes-i64-at", "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low", "f64-vec-make", "vec-make", "f64->bits", "bits->f64", "i64-popcnt", "i64-ctz", "i64-clz", "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update", "adler32-combine", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-copy", "u8-vec-fill", "u8-vec-eq-range", "sha256", "hmac-sha256", "bytes-sha256-slice":
         if xaeGenvTryDepth(genv) > 0 {
             return xaeDispatchLeaf(bname, argVals, genv)
         } else {
@@ -767,6 +769,7 @@ func xaeMakeEnvEx(_ isChild: Bool) -> [Any] {
             "string-downcase",
             "sha256",
             "hmac-sha256",
+            "bytes-sha256-slice",
             "char-code",
             "string-to-symbol",
             "symbol-to-string",

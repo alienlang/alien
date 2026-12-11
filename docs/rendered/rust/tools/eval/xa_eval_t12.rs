@@ -3249,7 +3249,7 @@ pub fn xae_t12_hy_chk_vars(vs: Val, smap: Val, tpset: Val, ctx: String) -> Val {
     if (!pairp(vs)) {
         true
     } else if pairp(head(vs)) {
-        xae_t12_hy_chk_fields(tail(head(vs)), smap, tpset, ctx);
+        xae_t12_hy_chk_fields(xae_rewrite_fields_type_promote(tail(head(vs)), smap, tpset, None), smap, tpset, ctx);
         xae_t12_hy_chk_vars(tail(vs), smap, tpset, ctx)
     } else {
         xae_t12_hy_chk_vars(tail(vs), smap, tpset, ctx)
@@ -3951,7 +3951,7 @@ pub fn xae_t12_sc_push_vars(vs: Val, env: Val, stk: Val, smap: Val) -> Val {
     if (!pairp(vs)) {
         stk
     } else if pairp(head(vs)) {
-        xae_t12_sc_push_vars(tail(vs), env, xae_t12_sc_push_fields(tail(head(vs)), env, stk, smap), smap)
+        xae_t12_sc_push_vars(tail(vs), env, xae_t12_sc_push_fields(xae_rewrite_fields_type_promote(tail(head(vs)), smap, tail(env), None), env, stk, smap), smap)
     } else {
         xae_t12_sc_push_vars(tail(vs), env, stk, smap)
     }
@@ -4084,7 +4084,7 @@ pub fn xae_t12_sc_chk_variants(vs: Val, smap: Val, tps: Val) -> Val {
     if (!pairp(vs)) {
         true
     } else if pairp(head(vs)) {
-        xae_t12_sc_chk_fields(tail(head(vs)), smap, tps);
+        xae_t12_sc_chk_fields(xae_rewrite_fields_type_promote(tail(head(vs)), smap, tps, None), smap, tps);
         xae_t12_sc_chk_variants(tail(vs), smap, tps)
     } else {
         xae_t12_sc_chk_variants(tail(vs), smap, tps)

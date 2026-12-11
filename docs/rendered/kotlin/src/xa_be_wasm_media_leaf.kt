@@ -1235,6 +1235,9 @@ fun xaBeWasmMediaLeafRec(nm: Any?, ns: Any?): Any? {
                 xaObjWasmI64Const(if (ns != null) 0L else 1L, null)
             )
         }
+        nm == "rt_w1x_fill64" -> {
+            return xaBeWasmFill64Rec(ns)
+        }
         (stringp(nm) &&
             nm.size >= 6L &&
             (stringEqAt(nm, 0L, "rt_r4_") != null || stringEqAt(nm, 0L, "rt_r5_") != null) &&
@@ -4989,19 +4992,18 @@ private fun xaBeWasmEdgeSeq(eargs: Any?, params: Any?, fx_2: Any?, mc: Any?, acc
     }
 }
 
-// Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+// Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 fun xaBeWasmEdgeCopyOpt(eargs: Any?, params: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
     when {
         (params == null && eargs == null) -> {
             return Pair(acc, mc)
         }
-        (xaListLen(eargs) == xaListLen(params) &&
-            !(xaBeWasmEdgeUsesAnyP(eargs, xaBeWasmEdgePset(params, emptyMap()), fx_2) != null)) -> {
-            return xaBeWasmEdgeSeq(eargs, params, fx_2, mc, acc)
-        }
-        else -> {
+        !(xaListLen(eargs) == xaListLen(params)) -> {
             val r = xaBeWasmEdgePush(eargs, params, fx_2, mc, acc)
             return Pair(xaBeWasmEdgePop(reverse(params), fx_2, r.first), r.second)
+        }
+        else -> {
+            return xaBeWasmEdgeCopyTopo(eargs, params, fx_2, mc, acc)
         }
     }
 }

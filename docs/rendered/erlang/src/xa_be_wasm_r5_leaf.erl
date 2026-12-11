@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 57 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4]).
+-export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4, xa_be_wasm_fill64_rec/1, xa_be_wasm_bulk_rt_overrides/0]).
 
 %% Emit a 0xFD-prefixed SIMD128 memory instruction with (align, offset) memarg.
 % local
@@ -3238,6 +3238,383 @@ xa_be_wasm_emit_f64x2_dist_preloop(M, Fx, Mc, Acc) ->
     ),
     A11 = xa_obj_wasm_end(xa_obj_wasm_end(xa_obj_wasm_local_set(IvLoc, xa_obj_wasm_op(173, xa_obj_wasm_local_get(Tiv, A10))))),
     al_cons(A11, al_cdr(RTh)).
+
+%% Emit SIMD128 (when `not ns`) or scalar 4x-unrolled unchecked 64-bit word fill loop for `rt_w1x_fill64`.
+%% Params: 0=dp, 1=nw, 2=w64, 3=res; Locals: 6=p32 (i32), 7=cnt32 (i32), 8=v (v128 when `not ns`).
+% local
+xa_be_wasm_fill64_loop(Ns, Acc) ->
+    case al_truthy(Ns) of
+        true ->
+            xa_be_wasm_asm(
+                Acc,
+                lget(7),
+                i32(4),
+                op(79),
+                nil,
+                xa_obj_wasm_loop(64),
+                lget(6),
+                lget(2),
+                mem(55, 3, 0),
+                lget(6),
+                lget(2),
+                mem(55, 3, 8),
+                lget(6),
+                lget(2),
+                mem(55, 3, 16),
+                lget(6),
+                lget(2),
+                mem(55, 3, 24),
+                lget(6),
+                i32(32),
+                op(106),
+                lset(6),
+                lget(7),
+                i32(4),
+                op(107),
+                ltee(7),
+                i32(4),
+                op(79),
+                xa_obj_wasm_br_if(0),
+                end_(),
+                end_(),
+                lget(7),
+                nil,
+                xa_obj_wasm_loop(64),
+                lget(6),
+                lget(2),
+                mem(55, 3, 0),
+                lget(6),
+                i32(8),
+                op(106),
+                lset(6),
+                lget(7),
+                i32(1),
+                op(107),
+                ltee(7),
+                xa_obj_wasm_br_if(0),
+                end_(),
+                end_()
+            );
+        false ->
+            xa_be_wasm_asm(
+                Acc,
+                lget(2),
+                xa_obj_wasm_simd(18),
+                lset(8),
+                lget(7),
+                i32(4),
+                op(79),
+                nil,
+                xa_obj_wasm_loop(64),
+                lget(6),
+                lget(8),
+                xa_r5w_vmem(11, 3, 0),
+                lget(6),
+                lget(8),
+                xa_r5w_vmem(11, 3, 16),
+                lget(6),
+                i32(32),
+                op(106),
+                lset(6),
+                lget(7),
+                i32(4),
+                op(107),
+                ltee(7),
+                i32(4),
+                op(79),
+                xa_obj_wasm_br_if(0),
+                end_(),
+                end_(),
+                lget(7),
+                i32(2),
+                op(79),
+                nil,
+                lget(6),
+                lget(8),
+                xa_r5w_vmem(11, 3, 0),
+                lget(6),
+                i32(16),
+                op(106),
+                lset(6),
+                lget(7),
+                i32(2),
+                op(107),
+                lset(7),
+                end_(),
+                lget(7),
+                nil,
+                lget(6),
+                lget(2),
+                mem(55, 3, 0),
+                end_()
+            )
+    end.
+
+%% Native Wasm32 bulk-memory leaf for `rt_w1x_fill64`: single bounds check, `memory.fill` for 0/-1, and unchecked
+%% SIMD128 (or scalar under `--wasm-no-simd`) stores for arbitrary 64-bit words.
+xa_be_wasm_fill64_rec(Ns) ->
+    Body = xa_be_wasm_asm(
+        nil,
+        lget(1),
+        i64(0),
+        op(87),
+        nil,
+        i32(1),
+        gset(xa_be_wasm_g_mvn()),
+        lget(3),
+        op(15),
+        end_(),
+        lget(1),
+        i64(536870911),
+        op(86),
+        xa_be_wasm_oob_br(),
+        lget(1),
+        i64(3),
+        op(134),
+        ltee(4),
+        gget(xa_be_wasm_g_memlim()),
+        ltee(5),
+        op(86),
+        xa_be_wasm_oob_br(),
+        lget(0),
+        i64(4096),
+        op(125),
+        lget(5),
+        lget(4),
+        op(125),
+        op(86),
+        xa_be_wasm_oob_br(),
+        lget(2),
+        op(80),
+        lget(2),
+        i64(-1),
+        op(81),
+        op(114),
+        nil,
+        lget(0),
+        op(167),
+        lget(2),
+        op(167),
+        lget(4),
+        op(167),
+        mfill(),
+        i32(1),
+        gset(xa_be_wasm_g_mvn()),
+        lget(3),
+        op(15),
+        end_(),
+        lget(0),
+        op(167),
+        lset(6),
+        lget(1),
+        op(167),
+        lset(7),
+        xa_be_wasm_fill64_loop(Ns),
+        i32(1),
+        gset(xa_be_wasm_g_mvn()),
+        lget(3)
+    ),
+    [
+        "rt_w1x_fill64",
+        [126, 126, 126, 126],
+        [126],
+        case al_truthy(Ns) of
+            true -> [126, 126, 127, 127];
+            false -> [126, 126, 127, 127, 123]
+        end,
+        Body
+    ].
+
+%% Bulk-memory Wasm32 overrides for strbuf/string/GC copy routines (replaces per-16B `__wasm_chk16` SIMD copy ladders
+%% with single hardware `memory.copy` ops; compatible with default, `--wasm-compact`, and `--wasm-embedded`).
+xa_be_wasm_bulk_rt_overrides() ->
+    [
+        [
+            routine,
+            "rt_w1d_strbuf_reserve",
+            [[sb, val], [extra, i64], [unique, i64]],
+            '->',
+            [val, i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', sb]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', w, 7], 5], ['!=', ['and', [load, i64, ['i64->ptr', w], -5], 248], 208]],
+                    [progn, [call, "rt_w1d_strbuf_err", sb], [ret, [nil], 0]]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [p, ptr, ['i64->ptr', ['val->i64', sb]]],
+                    [n, i64, [load, i64, p, 3]],
+                    [cap, i64, [load, i64, p, 11]],
+                    [need, i64, ['+', n, extra]]
+                ],
+                ['if', ['u>', need, 268435456], [progn, ['call-void', "rt_prim_oob"], [ret, [nil], 0]]],
+                ['if', ['==', extra, 0], [ret, sb, n]],
+                [
+                    'if',
+                    ['and', ['!=', unique, 0], ['<=', need, cap], ['!=', [call, "rt_w1d_strbuf_writable", sb], 0]],
+                    [ret, sb, n]
+                ],
+                [
+                    'let',
+                    [[next, i64, cap]],
+                    [
+                        while,
+                        ['<', next, need],
+                        ['set!', next, ['if', ['>', next, 134217728], 268435456, [shl, next, 1]]]
+                    ],
+                    [
+                        'let',
+                        [[out, val, [call, "rt_w1d_strbuf_alloc", next, n]]],
+                        [
+                            'if',
+                            ['>', n, 0],
+                            [memcpy, ['i64->ptr', ['+', ['val->i64', out], 19]], ['i64->ptr', ['+', ['val->i64', sb], 19]], n]
+                        ],
+                        [ret, out, n]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_strbuf_copy_long",
+            [[sb, val], [src_i, i64], [dst_i, i64], [count, i64], [new_n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [memcpy, ['i64->ptr', dst_i], ['i64->ptr', src_i], count],
+            [store, i64, ['i64->ptr', ['val->i64', sb]], 3, new_n],
+            [ret, sb]
+        ],
+        [
+            routine,
+            "rt_w1d_strbuf_to_str_slow",
+            [[sb, val], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', n, 0], [ret, [data, "rt_d_empty"]]],
+            [
+                'let',
+                [[out, val, [call, "rt_str_alloc_any", n]]],
+                [memcpy, ['i64->ptr', ['+', ['val->i64', out], 14]], ['i64->ptr', ['+', ['val->i64', sb], 19]], n],
+                [ret, out]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_str_fill_long",
+            [[dst, i64], [src_i, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [memcpy, ['i64->ptr', ['+', dst, 16]], ['i64->ptr', src_i], n],
+            [ret, ['i64->val', ['or', dst, 2]]]
+        ],
+        [
+            routine,
+            "rt_w1s_gc_copy_2gen",
+            [[v, i64], [ns, i64], [ne, i64], [os, i64], [oe, i64], [to_slot, i64], [is_maj, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[tg, i64, ['and', v, 7]]],
+                ['if', ['u>=', ['-', tg, 1], 6], [ret, v]],
+                [
+                    'let*',
+                    [
+                        [obj, i64, ['-', v, tg]],
+                        [nsz, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
+                        [osz, i64, ['if', ['and', ['!=', is_maj, 0], ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]
+                    ],
+                    [
+                        'if',
+                        ['not', ['or', ['u<', ['-', obj, os], osz], ['u<', ['-', obj, ns], nsz]]],
+                        [
+                            progn,
+                            [
+                                'if',
+                                ['and', ['or', ['==', tg, 2], ['==', tg, 5]], ['or', ['!=', is_maj, 0], ['==', os, 0]]],
+                                [
+                                    'if',
+                                    ['!=', [load, i64, ['i64->ptr', ['+', ['tc-load', base], 69648]], 0], 0],
+                                    [
+                                        'let',
+                                        [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                                        [
+                                            'if',
+                                            ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
+                                            ['call-void', "rt_w1s_sbin_mark", ['-', obj, 16]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [ret, v]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                        ['if', ['!=', ['and', hdr, 1], 0], [ret, ['or', ['-', hdr, 1], tg]]],
+                        [
+                            'let',
+                            [[totb, i64, [shr, hdr, 8]]],
+                            [
+                                'if',
+                                ['and', ['!=', is_maj, 0], ['u>=', totb, 262144]],
+                                [
+                                    'let',
+                                    [[lv, i64, [call, "rt_w1s_los_try_promote", obj, hdr, tg, 1]]],
+                                    ['if', ['!=', lv, 0], [ret, lv]]
+                                ]
+                            ],
+                            [
+                                'let*',
+                                [
+                                    [dst, i64, [load, i64, ['i64->ptr', to_slot], 0]],
+                                    [op, ptr, ['i64->ptr', obj]],
+                                    [dp, ptr, ['i64->ptr', dst]]
+                                ],
+                                [store, i64, ['i64->ptr', to_slot], 0, ['+', dst, totb]],
+                                [store, i64, dp, 0, hdr],
+                                [
+                                    'if',
+                                    ['==', totb, 24],
+                                    [progn, [store, i64, dp, 8, [load, i64, op, 8]], [store, i64, dp, 16, [load, i64, op, 16]]],
+                                    [
+                                        'if',
+                                        ['==', totb, 16],
+                                        [store, i64, dp, 8, [load, i64, op, 8]],
+                                        [
+                                            'if',
+                                            ['==', totb, 32],
+                                            [
+                                                progn,
+                                                [store, i64, dp, 8, [load, i64, op, 8]],
+                                                [store, i64, dp, 16, [load, i64, op, 16]],
+                                                [store, i64, dp, 24, [load, i64, op, 24]]
+                                            ],
+                                            [memcpy, ['i64->ptr', ['+', dst, 8]], ['i64->ptr', ['+', obj, 8]], ['-', totb, 8]]
+                                        ]
+                                    ]
+                                ],
+                                [store, i64, op, 0, ['or', dst, 1]],
+                                [ret, ['or', dst, tg]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
 
 %% Alien semantics helpers
 

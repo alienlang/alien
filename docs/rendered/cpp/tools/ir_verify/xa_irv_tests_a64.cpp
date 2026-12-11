@@ -368,6 +368,8 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
           sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
           sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
           sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("stp-off"), int64_t{20}, int64_t{19}, int64_t{29}, int64_t{-3}),
           sexp(al_sym("mov-rr"), int64_t{19}, int64_t{0}),
           sexp(al_sym("mov-rr"), int64_t{20}, int64_t{1}),
