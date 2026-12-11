@@ -95,6 +95,7 @@
   (def- match-gemv-stmt ((env (map str ra/LocSlot)) (vn str) (xnm str) (st ir/Stmt)) -> (? GemvStep)
     (match st
       ((ir/SSet anm rhs)
+        (if (equal anm xnm) nil
         (if-some (sl (map-get env anm))
           (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)))
             (let ((reg (ra/LocSlot-idx sl))
@@ -135,7 +136,7 @@
                     nil))
                 nil))
             nil)
-          nil))
+          nil)))
       (_ nil)))
 
   ;; Parse GEMV accumulator statements sharing `(wrn, inv, stride, fused)` with distinct regs.
@@ -156,13 +157,14 @@
             (parse-gemv-steps env vn xnm (cdr ss) w iv st fu (cons r seen) (cons gs acc))))
         nil)))
 
-  ;; Emit `xd = x19 + base-off + inv * 4` (clobbers `x8`, `x16`, `x17`; preserves `x0..x7` except `xd`).
+  ;; Emit `xd = x19 + base-off + sxtw(inv) * 4` (clobbers `x8`, `x16`, `x17`; preserves `x0..x7` except `xd`).
   (def- emit-inv-ptr ((b buf/A64Buf) (xd i64) (base-off i64) (inv ir/IExpr)
                       (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> buf/A64Buf
     (match inv
       ((ir/IConst c) (buf/b-add-off b xd 19 (fx+ base-off (fx* c 4)) 16))
       (_ (let* ((b1 (eval-ix-fn b inv 8))
-                (b2 (buf/buf-emit b1 (enc/enc-lsl-imm 1 17 8 2)))
+                (b1s (buf/buf-emit b1 (enc/enc-sxtw 8 8)))
+                (b2 (buf/buf-emit b1s (enc/enc-lsl-imm 1 17 8 2)))
                 (b3 (buf/b-add-off b2 16 19 base-off 16)))
            (buf/buf-emit b3 (enc/enc-add-reg 1 xd 16 17))))))
 
