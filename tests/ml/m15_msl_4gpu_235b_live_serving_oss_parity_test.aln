@@ -63,8 +63,8 @@
 ;; 1. Pure-Host Qwen3 Tokenizer, T=512 Bucket Split & Scheduler Verification
 ;; ---------------------------------------------------------------------------
 
-;; Verifies Qwen3 single-digit BPE splitting, ChatML encoding, and T=512 mb=2 splitting.
-(def- test-host-qwen3 () -> bool (!io)
+;; Verifies Qwen3 single-digit BPE splitting, ChatML encoding, tmax validation, and T=2048 buckets.
+(def- test-host-qwen3 () -> bool (!io !try)
   (let* ((base (l3t/l3tok-make-synthetic 300))
          (qtok (put (put (put (put (put base 'single-digit t) 'add-bos nil) 'qwen-chat t)
                          'im-start 298) 'im-end 299))
@@ -72,15 +72,22 @@
          (chat (l3t/l3tok-encode-chat qtok (list (map "role" "user" "content" "Hi"))))
          (bs (tp4/tp4-buckets 512))
          (seg (list (list 0 0 (iota 10 400 nil) t)))
-         (sp (tp4/tp4-split-segs seg 256)))
+         (sp (tp4/tp4-split-segs seg 256))
+         (bad-hi (xa-try (lambda () (tp4/tp4-validate-tmax! 2049))))
+         (bad-lo (xa-try (lambda () (tp4/tp4-validate-tmax! 0)))))
     (check "Qwen3 single-digit encodes '2026' as 4 digit tokens" (fx= (length enc) 4))
     (check "Qwen3 ChatML starts with <|im_start|>" (fx= (car chat) 298))
-    (check "buckets up to 512 include 256, 384, and 512" (equal bs (list 1 2 4 8 16 32 64 128 256 384 512)))
+    (check "buckets up to 512 include 48, 96, 160, 192, 256, 384, and 512"
+           (equal bs (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512)))
+    (check "buckets up to 2048 include 1536 and 2048"
+           (equal (tp4/tp4-buckets 2048) (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)))
+    (check "tmax=2049 rejected" (eq (at bad-hi 0) 'err))
+    (check "tmax=0 rejected" (eq (at bad-lo 0) 'err))
     (check "bucket-of 400 == 512" (fx= (tp4/tp4-bucket-of bs 400) 512))
     (check "mb=2 split half 0 has 256 tokens" (fx= (length (nth 2 (car (car sp)))) 256))
     (check "mb=2 split half 1 has 144 tokens" (fx= (length (nth 2 (car (cdr sp)))) 144))
     (check "mb=2 split half 1 starts at pos 256" (fx= (nth 1 (car (cdr sp))) 256))
-    (print "  [PASS] Pure-host Qwen3 single-digit BPE + ChatML + T=512 mb=2 split OK")
+    (print "  [PASS] Pure-host Qwen3 single-digit BPE + ChatML + tmax<=2048 + T=2048 buckets OK")
     t))
 
 ;; Verifies sorted row reuse + lockstep equalization + zero-leak KV accounting.
@@ -102,6 +109,95 @@
       (check "zero KV leaks after churn" (nth 0 lc))
       (print "  [PASS] Pure-host sorted row reuse + churn + 0-leak KV accounting OK")
       t)))
+
+;; Submits n prompts of deterministic lengths into scheduler sc.
+(def- submit-burst-q3 ((sc any) (i i64) (n i64) (base-id i64) (lens (list i64)) (max-new i64)) -> any
+  (if (fx>= i n) sc
+    (let* ((plen (nth (fxmod i (length lens)) lens))
+           (toks (iota (fx+ 2000 (fx* i 1000)) plen nil)))
+      (submit-burst-q3 (srv/tp4-sched-submit sc (fx+ base-id i) toks max-new t)
+                       (fx+ i 1) n base-id lens max-new))))
+
+;; Sums total tokens across segs.
+(def- segs-tok-sum ((segs (list any)) (acc i64)) -> i64
+  (if (null segs) acc (segs-tok-sum (cdr segs) (fx+ acc (length (nth 2 (car segs)))))))
+
+;; Drains scheduler sc while recording max mixed-step token count and mixed-step count.
+(def- drain-q3-cap ((sc any) (steps i64) (max-mix i64) (mix-cnt i64)) -> (list any)
+  (if (or (srv/tp4-sched-idle-p sc) (fx> steps 2000))
+    (list sc steps max-mix mix-cnt)
+    (let* ((pl (srv/tp4-sched-plan sc))
+           (sc1 (nth 0 pl)) (segs (nth 1 pl)) (lr (nth 2 pl)) (pi (nth 3 pl))
+           (nt (segs-tok-sum segs 0))
+           (is-mix (and (not (null pi)) (fx> (fx- (length segs) (length pi)) 0)))
+           (mm1 (if is-mix (if (fx> nt max-mix) nt max-mix) max-mix))
+           (mc1 (if is-mix (fx+ mix-cnt 1) mix-cnt))
+           (ar (srv/tp4-sched-apply-outs sc1 lr (iota 700 (length lr) nil) pi)))
+      (drain-q3-cap (car ar) (fx+ steps 1) mm1 mc1))))
+
+;; Steps scheduler until rid emits its first token (returns (steps . max-mix-toks)).
+(def- q3-steps-until-first ((sc any) (rid i64) (st i64) (max-mix i64)) -> (pair i64 i64)
+  (if (fx> st 100) (cons st max-mix)
+    (let* ((pl (srv/tp4-sched-plan sc))
+           (sc1 (nth 0 pl)) (segs (nth 1 pl)) (lr (nth 2 pl)) (pi (nth 3 pl))
+           (nt (segs-tok-sum segs 0))
+           (mm1 (if (fx> nt max-mix) nt max-mix))
+           (ar (srv/tp4-sched-apply-outs sc1 lr (iota 700 (length lr) nil) pi)))
+      (if (not (null (member rid lr)))
+        (cons (fx+ st 1) mm1)
+        (q3-steps-until-first (car ar) rid (fx+ st 1) mm1)))))
+
+;; Injects a 144-tok arrival (filling entire pf-rem=144) every step; unaged SRPF would starve
+;; long-rid forever, while aged-SRPF promotes long-rid strictly after aging credit catches up.
+(def- q3-starve-probe ((sc any) (long-rid i64) (next-short i64) (st i64)) -> i64
+  (if (fx> st 40) -1
+    (let* ((sc-in (srv/tp4-sched-submit sc next-short (iota (fx* next-short 100) 144 nil) 1 t))
+           (pl (srv/tp4-sched-plan sc-in))
+           (ar (srv/tp4-sched-apply-outs (nth 0 pl) (nth 2 pl) (iota 700 (length (nth 2 pl)) nil) (nth 3 pl)))
+           (sq-long (map-get-or (get (car ar) 'seqs) long-rid nil)))
+      (if (or (null sq-long) (fx> (get sq-long 'ncomp) 0))
+        (fx+ st 1)
+        (q3-starve-probe (car ar) long-rid (fx+ next-short 1) (fx+ st 1))))))
+
+;; Verifies 235B zero-holdback (10+4000), fast staggered 512-tok behind 32 decoders (mb=160 -> <=4 steps),
+;; anti-starvation aging, over-budget n-dec > mb safety, and T=2048 C=32 burst 0-leak.
+(def- test-host-q3-chunked-prefill () -> bool (!io)
+  (let* (;; 10+4000 zero holdback + full 2048 budget fill
+         (sc-h (srv/tp4-sched-set-policy (srv/tp4-sched-new 64 2048 2048 2048 nil (list 151645 151643)) 160 'aged-srpf 12))
+         (pl-h (srv/tp4-sched-plan (srv/tp4-sched-submit (srv/tp4-sched-submit sc-h 1 (iota 10 4000 nil) 2 t)
+                                                         2 (iota 5000 10 nil) 2 t)))
+         ;; Staggered 512-tok behind 32 decoders with mb=160 (128 tok/step -> <= 4 steps!)
+         (sc-s0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 64 2048 2048 2048 nil (list 151645 151643)) 160 'aged-srpf 12))
+         (pl-s0 (srv/tp4-sched-plan (submit-burst-q3 sc-s0 0 32 100 (list 32) 16)))
+         (sc-s1 (car (srv/tp4-sched-apply-outs (nth 0 pl-s0) (nth 2 pl-s0) (iota 700 32 nil) (nth 3 pl-s0))))
+         (st-res (q3-steps-until-first (srv/tp4-sched-submit sc-s1 999 (iota 9000 512 nil) 2 t) 999 0 0))
+         ;; Anti-starvation probe under continuous 64-tok short arrivals
+         (sc-st0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 64 2048 2048 2048 nil (list 151645 151643)) 160 'aged-srpf 12))
+         (pl-st0 (srv/tp4-sched-plan (submit-burst-q3 sc-st0 0 16 10 (list 16) 64)))
+         (sc-st1 (car (srv/tp4-sched-apply-outs (nth 0 pl-st0) (nth 2 pl-st0) (iota 100 16 nil) (nth 3 pl-st0))))
+         (starve-step (q3-starve-probe (srv/tp4-sched-submit sc-st1 500 (iota 9000 4000 nil) 2 t) 500 600 0))
+         ;; Over-budget n-dec=40 > mb=32 serves all 40 dec + 16 pf = 56 tokens cleanly
+         (sc-o0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 64 2048 2048 2048 nil (list 151645 151643)) 32 'aged-srpf 12))
+         (pl-o0 (srv/tp4-sched-plan (submit-burst-q3 sc-o0 0 40 1 (list 16) 4)))
+         (sc-o1 (car (srv/tp4-sched-apply-outs (nth 0 pl-o0) (nth 2 pl-o0) (iota 200 40 nil) (nth 3 pl-o0))))
+         (nt-o1 (segs-tok-sum (nth 1 (srv/tp4-sched-plan (srv/tp4-sched-submit sc-o1 99 (iota 8000 100 nil) 2 t))) 0))
+         ;; C=32 T=2048 burst with mb=160
+         (sc0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 64 2048 2048 2048 t (list 151645 151643)) 160 'aged-srpf 12))
+         (dr (drain-q3-cap (submit-burst-q3 sc0 0 32 1 (list 131 214 270 353 409 477 555 275) 4) 0 0 0))
+         (lc (srv/tp4-sched-leak-check (nth 0 dr))))
+    (check "235B H1 zero holdback: 10-tok finishes in step 1 alongside 4000-tok" (equal (nth 2 pl-h) (list 2)))
+    (check "235B L2 zero waste: step 1 fills full 2048 budget" (fx= (segs-tok-sum (nth 1 pl-h) 0) 2048))
+    (check "235B H2 staggered 512-tok behind 32 decoders finishes in <= 4 steps"
+           (and (fx<= (car st-res) 4) (fx<= (cdr st-res) 160)))
+    (check "235B M3 anti-starvation: 4000-tok strictly beats continuous 144-tok arrivals via aging (step 2..12)"
+           (and (fx>= starve-step 2) (fx<= starve-step 12)))
+    (check "235B L1 over-budget n-dec=40 > mb=32 serves 40 dec + 16 pf = 56" (fx= nt-o1 56))
+    (check "235B C=32 T=2048 burst completes with max_mix <= 160 and 0 KV leaks"
+           (and (srv/tp4-sched-idle-p (nth 0 dr)) (fx> (nth 3 dr) 0) (fx<= (nth 2 dr) 160) (nth 0 lc)))
+    (print (cat "  [PASS] Pure-host 235B aged-SRPF sched: 10+4000 step1=2048, staggered512="
+                (str (car st-res)) " steps, anti-starve=" (str starve-step)
+                ", 40d+mb32=" (str nt-o1) ", C=32 max_mix=" (str (nth 2 dr)) ", 0-leak OK"))
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Fail-Closed MSL-13b 235B JSON Schema, 3-Trial Medians & 3/3 SHA-256
@@ -157,16 +253,18 @@
            (res (sj/jget-map doc "results" nil))
            (f1 "bench/ml/bench_msl_4gpu_235b_live_serving_oss.aln")
            (f2 "bench/ml/bench_msl_4gpu_235b_live_serving_oss.py")
-           (f3 "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln"))
+           (f3 "bench/ml/bench_msl_4gpu_live_serving_oss.py")
+           (f4 "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln"))
       (check "gpu sanitized A100-SXM4-80GB"
              (equal (sj/jget-str meta "gpu" "") "NVIDIA A100-SXM4-80GB (PCIe-only, no NVLink)"))
       (check "world == 4" (fx= (sj/jget-int meta "world" 0) 4))
       (check "symmetric nccl_shm_disable == 0" (fx= (sj/jget-int meta "nccl_shm_disable" 1) 0))
       (check "vllm version recorded" (fx> (len (sj/jget-str vers "vllm" "")) 0))
       (check "alien_ml_nccl recorded" (fx> (len (sj/jget-str vers "alien_ml_nccl" "")) 0))
-      (check "sha256 bench .aln" (equal (sj/jget-str shas f1 "") (file-sha256 f1)))
-      (check "sha256 bench .py" (equal (sj/jget-str shas f2 "") (file-sha256 f2)))
-      (check "sha256 test .aln" (equal (sj/jget-str shas f3 "") (file-sha256 f3)))
+      (check "sha256 bench 235b .aln" (equal (sj/jget-str shas f1 "") (file-sha256 f1)))
+      (check "sha256 bench 235b .py" (equal (sj/jget-str shas f2 "") (file-sha256 f2)))
+      (check "sha256 shared harness .py" (equal (sj/jget-str shas f3 "") (file-sha256 f3)))
+      (check "sha256 test 235b .aln" (equal (sj/jget-str shas f4 "") (file-sha256 f4)))
       (check "alien cold start > 0" (f64> (sj/jget-f64 (sj/jget-map csm "alien_ml" (map)) "cold_start_s" 0.0) 0.0))
       (check "vllm cold start > 0" (f64> (sj/jget-f64 (sj/jget-map csm "vllm" (map)) "cold_start_s" 0.0) 0.0))
       (check "alien_active_handles == 0" (fx= (sj/jget-int par "alien_active_handles" -1) 0))
@@ -193,7 +291,7 @@
       (check-wl res "http_c1_interactive")
       (check-wl res "http_c8_prefix_cache")
       (check-wl res "http_c32_saturated")
-      (print "  [PASS] Fail-closed MSL-13b 235B JSON schema + 3-trial medians + 3/3 SHA-256 + 0-leak OK")
+      (print "  [PASS] Fail-closed MSL-13b 235B JSON schema + 3-trial medians + 4/4 SHA-256 + 0-leak OK")
       t)))
 
 ;; ---------------------------------------------------------------------------
@@ -414,7 +512,124 @@
     (tp4/tp4-free4-list! ss (list bt dbt0 dlen0))
     t))
 
-;; Runs live 4-GPU 235B MoE serving kernel parity & mixed-length KV churn regression checks.
+;; Slices [lo, hi) from a list of integers.
+(def- list-slice-q3 ((xs (list i64)) (lo i64) (hi i64) (idx i64) (acc (list i64))) -> (list i64)
+  (cond ((or (null xs) (fx>= idx hi)) (reverse acc))
+        ((fx< idx lo) (list-slice-q3 (cdr xs) lo hi (fx+ idx 1) acc))
+        (t (list-slice-q3 (cdr xs) lo hi (fx+ idx 1) (cons (car xs) acc)))))
+
+;; Decodes n greedy tokens on a single sequence row using pure-decode q3tp4-step!.
+(def- decode-n-235b! ((ss (list rt/RtSession)) (e any) (row i64) (pos i64) (tok i64)
+                      (rem i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= rem 0) (reverse acc)
+    (let* ((outs (q3tp4/q3tp4-step! ss e (list (list row pos (list tok) t))))
+           (nt (car outs)))
+      (decode-n-235b! ss e row (fx+ pos 1) nt (fx- rem 1) (cons nt acc)))))
+
+;; Decodes n greedy tokens on target row1 interleaved with active background decoder row2.
+(def- decode-interleaved-235b! ((ss (list rt/RtSession)) (e any) (r1 i64) (p1 i64) (t1 i64)
+                                 (r2 i64) (p2 i64) (t2 i64) (rem i64) (acc (list i64)))
+  -> (list i64) (!io !net !try)
+  (if (fx<= rem 0) (reverse acc)
+    (let* ((outs (q3tp4/q3tp4-step! ss e (list (list r1 p1 (list t1) t) (list r2 p2 (list t2) t))))
+           (nt1 (nth 0 outs)) (nt2 (nth 1 outs)))
+      (decode-interleaved-235b! ss e r1 (fx+ p1 1) nt1 r2 (fx+ p2 1) nt2 (fx- rem 1) (cons nt1 acc)))))
+
+;; Feeds prompt chunks on r1 interleaved with active decode ticks on r2; returns (first-tok-r1 . (p2 . t2)).
+(def- feed-chunks-235b! ((ss (list rt/RtSession)) (e any) (r1 i64) (toks (list i64)) (pos i64)
+                         (splits (list i64)) (r2 i64) (p2 i64) (t2 i64)) -> (pair i64 (pair i64 i64)) (!io !net !try)
+  (let* ((plen (length toks))
+         (end (if (null splits) plen (car splits)))
+         (last-p (fx>= end plen))
+         (chunk (list-slice-q3 toks pos end 0 nil))
+         (segs (list (list r2 p2 (list t2) t) (list r1 pos chunk last-p)))
+         (outs (q3tp4/q3tp4-step! ss e segs))
+         (t2-next (nth 0 outs)))
+    (if last-p
+      (cons (nth 1 outs) (cons (fx+ p2 1) t2-next))
+      (feed-chunks-235b! ss e r1 toks end (cdr splits) r2 (fx+ p2 1) t2-next))))
+
+;; Repeats string s n times concatenated.
+(def- repeat-str-q3 ((st str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-str-q3 st (fx- n 1) (cat acc st))))
+
+;; Verifies exact 16/16 greedy parity on the T=2048 SHM_DMA_AR_ASYNC prefill bucket (M4: plen > 1536).
+(def- check-235b-2k-bucket-parity! ((ss (list rt/RtSession)) (e any) (tok any)
+                                    (body str) (r2 i64) (p2 i64) (t2 i64)) -> bool (!io !net !try)
+  (let* ((long-str (cat (repeat-str-q3 body 9 "")
+                        "\nQuestion: Continue this exact sequence with the next ten numbers separated by commas: 1, 2, 3, 4, 5,"))
+         (lprompt (l3t/l3tok-encode tok long-str))
+         (lplen (length lprompt)))
+    (check "235B M4 2K bucket prompt exercises T=2048 bucket (plen > 1536, <= 2000)"
+           (and (fx> lplen 1536) (fx<= lplen 2000)))
+    (tp4/tp4-set-row! ss e 4 (iota 96 128 nil))
+    (tp4/tp4-set-row! ss e 5 (iota 224 128 nil))
+    (let* ((r0 (car (q3tp4/q3tp4-step! ss e (list (list 4 0 lprompt t)))))
+           (ref2k (cons r0 (decode-n-235b! ss e 4 lplen r0 15 nil)))
+           (cc (feed-chunks-235b! ss e 5 lprompt 0 (list 512 1024 1536) r2 p2 t2))
+           (c0 (car cc))
+           (got2k (cons c0 (decode-n-235b! ss e 5 lplen c0 15 nil))))
+      (print (cat "    235B T=2048 bucket parity (plen=" (str lplen) "): ref=" (str ref2k)))
+      (print (cat "    235B T=2048 chunked (512x3+rem + dec): got=" (str got2k)))
+      (check "235B T=2048 DMA prefill bucket matches chunked 16/16 tokens bit-exact" (equal ref2k got2k))
+      t)))
+
+;; Verifies exact token-for-token greedy parity on real 4xA100 Qwen3-235B MoE between unchunked
+;; prefill and multi-chunk misaligned prefill interleaved with active decode ticks (T=48, T=64, T=2048).
+(def- run-235b-chunked-parity! ((ss (list rt/RtSession)) (ckpt str)) -> bool (!io !fs-ro !net !try)
+  (if (not (sh/file-p (cat ckpt "/config.json")))
+    (progn (print (cat "  [SKIP] 235B chunked-prefill model parity: checkpoint absent at " ckpt)) t)
+    (let* ((md (q3tp4/q3tp4-load-gptq! ss ckpt))
+           (e (q3tp4/q3tp4-engine-new! ss md (map 'max-seqs 16 'max-ctx 2048 'tmax 2048 'rmax 16
+                                                  'nblocks 384 'dense-prefill t 'graphs t)))
+           (tr (l3t/l3tok-load-hf (cat ckpt "/tokenizer.json")))
+           (tok (if (eq (car tr) 'ok) (cdr tr) (error "235B tokenizer load failed")))
+           (body (cat "Distributed systems coordinate state across independent compute nodes using "
+                      "deterministic consensus protocols and bounded network timeouts. Modern tensor "
+                      "parallelism partitions attention heads and feed-forward projections evenly "
+                      "across accelerators while overlapping PCIe reductions. Paged key-value caches "
+                      "allocate fixed-size token blocks dynamically so concurrent requests never "
+                      "fragment device memory. Content-addressed radix trees deduplicate shared system "
+                      "prompts across simultaneous clients to eliminate redundant prefill computation. "
+                      "Static CUDA graphs capture full transformer layers including collectives to "
+                      "eliminate host launch overhead and stabilize tail latency. Quantizing linear "
+                      "weights to four-bit groups with high-precision scales preserves model quality "
+                      "while quadrupling effective memory bandwidth. Continuous batching interleaves "
+                      "prefill chunks with low-latency decode iterations so interactive streams "
+                      "maintain smooth delivery. Streaming Server-Sent Events flush incremental UTF-8 "
+                      "tokens over non-blocking sockets immediately after each forward pass completes. "
+                      "Sharded argmax reduces vocab logits across tensor-parallel ranks in two kilobytes. "))
+           (pstr (cat body "\nQuestion: Continue this exact sequence with the next ten numbers separated by commas: 1, 2, 3, 4, 5,"))
+           (prompt (l3t/l3tok-encode tok pstr))
+           (bg-prompt (l3t/l3tok-encode tok "Explain how paged attention avoids memory fragmentation in GPU serving."))
+           (plen (length prompt)) (blen (length bg-prompt)))
+      (check "235B chunked parity prompt spans >= 10 KV blocks (>= 160 toks)" (fx>= plen 160))
+      (tp4/tp4-set-row! ss e 0 (iota 0 24 nil))
+      (tp4/tp4-set-row! ss e 1 (iota 24 24 nil))
+      (tp4/tp4-set-row! ss e 2 (iota 48 24 nil))
+      (tp4/tp4-set-row! ss e 3 (iota 72 24 nil))
+      (let* ((r0 (car (q3tp4/q3tp4-step! ss e (list (list 0 0 prompt t)))))
+             (ref-toks (cons r0 (decode-n-235b! ss e 0 plen r0 15 nil)))
+             (bg0 (car (q3tp4/q3tp4-step! ss e (list (list 2 0 bg-prompt t)))))
+             (ca (feed-chunks-235b! ss e 1 prompt 0 (list 53 117) 2 blen bg0))
+             (c0 (car ca)) (p2a (car (cdr ca))) (t2a (cdr (cdr ca)))
+             (chk-toks-a (cons c0 (decode-n-235b! ss e 1 plen c0 15 nil)))
+             (cb (feed-chunks-235b! ss e 3 prompt 0 (list 37 79 121) 2 p2a t2a))
+             (c1 (car cb)) (p2b (car (cdr cb))) (t2b (cdr (cdr cb)))
+             (chk-toks-b (cons c1 (decode-interleaved-235b! ss e 3 plen c1 2 p2b t2b 15 nil))))
+        (print (cat "    235B chunked parity (plen=" (str plen) "): ref=" (str ref-toks)))
+        (print (cat "    235B chunked A (53/64/rem + dec):     got=" (str chk-toks-a)))
+        (print (cat "    235B chunked B (37/42/42/rem + dec):  got=" (str chk-toks-b)))
+        (check "235B chunked A matches unchunked 16/16 tokens bit-exact" (equal ref-toks chk-toks-a))
+        (check "235B chunked B (T=48 mixed + interleaved decode) matches unchunked 16/16 tokens bit-exact"
+               (equal ref-toks chk-toks-b))
+        (check-235b-2k-bucket-parity! ss e tok body 2 p2b t2b)
+        (q3tp4/q3tp4-engine-free! ss e)
+        (q3tp4/q3tp4-model-free! ss md)
+        (print "  [PASS] Live 4xA100 235B MoE chunked-prefill (T=48/64/2048) 16/16 exact greedy parity OK")
+        t))))
+
+;; Runs live 4-GPU 235B MoE serving kernel parity & mixed-length KV churn + chunked-prefill checks.
 (def- test-live-4gpu! () -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((rt-bin (resolve-rt))
          (port (fx+ 29930 (fxmod (fxand (sys-time-ns) 1023) 500)))
@@ -423,10 +638,12 @@
     (check "4-GPU TP4 nccl version non-empty" (fx> (len nccl) 0))
     (check "SV_ATTN 16:1 GQA + Q3_QKNORM pad safety pass" (run-qwen3-kernel-parity! (nth 0 ss)))
     (check "Mixed-length KV churn regression passes" (run-mixed-kv-churn! ss))
+    (check "235B chunked-prefill vs unchunked parity passes"
+           (run-235b-chunked-parity! ss (sh/getenv-or "ALIEN_235B_CKPT" "/tmp/ckpts/qwen3_235b_a22b_gptq_int4")))
     (let ((ah (tp4/tp4-active-handles! ss)))
       (tp4/tp4-stop! ss)
       (check "active_handles == 0 after live 4-GPU 235B parity test" (fx= ah 0))
-      (print (cat "  [PASS] Live 4-GPU 16:1 GQA SV_ATTN + Q3_QKNORM pad + KV churn + 0-leak OK (nccl=" nccl ")"))
+      (print (cat "  [PASS] Live 4-GPU 16:1 GQA SV_ATTN + Q3_QKNORM pad + KV churn + chunked-parity + 0-leak OK (nccl=" nccl ")"))
       t)))
 
 ;; Entrypoint running host unit tests, fail-closed JSON audit, and optional live 4-GPU parity checks.
@@ -434,6 +651,7 @@
   (print "=== m15_msl_4gpu_235b_live_serving_oss_parity_test ===")
   (test-host-qwen3)
   (test-host-sched-churn)
+  (test-host-q3-chunked-prefill)
   (test-json "bench/ml/results_msl_4gpu_235b_live_serving_oss.json")
   (let ((ngpus (count-cuda-gpus)))
     (if (fx< ngpus 4)

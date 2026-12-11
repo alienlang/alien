@@ -239,11 +239,11 @@
   (def tp4-sched-new ((max-seqs i64) (nblocks i64) (budget i64) (chunk i64)
                       (prefix-on bool) (stop-ids (list i64))) -> any
     (map 'cache (sv/rx-new nblocks) 'max-seqs max-seqs 'nblocks nblocks 'budget budget 'chunk chunk
-         'mix-budget (imin budget 64) 'pf-mode 'wlrpf 'pf-win 12
+         'mix-budget (imin budget 128) 'pf-mode 'aged-srpf 'pf-win 12
          'cache-on prefix-on 'stop stop-ids 'seqs (map) 'waiting nil 'running nil
          'rows (range 0 max-seqs) 'steps 0 'prefill-toks 0 'decode-toks 0 'hit-toks 0 'prompt-toks 0))
 
-  ;; Configures adaptive decode-aware mixed token budget, pure-prefill order ('lrpf or 'rr), and window.
+  ;; Configures decode-aware mixed token budget, prefill ordering ('aged-srpf, 'fcfs, or 'rr), and window.
   (def tp4-sched-set-policy ((sc any) (mix-budget i64) (pf-mode sym) (pf-win i64)) -> any
     (put (put (put sc 'mix-budget mix-budget) 'pf-mode pf-mode) 'pf-win (imax 1 pf-win)))
 
@@ -259,9 +259,10 @@
       ((not (null (map-get-or (get sc 'seqs) rid nil)))
        (error (cat "tp4-sched-submit: request id " (str rid) " is already live")))
       (t
-      (let ((sq (map 'id rid 'toks (pv-of prompt) 'plen (length prompt) 'ncomp 0 'gen 0 'out nil
-                     'max-new max-new 'row -1 'blocks (pvec-empty) 'nodes nil 'pend-nodes nil
-                     'hit 0 'dirty nil 'ignore-eos ignore-eos 'done nil 'reason "")))
+       (let ((sq (map 'id rid 'toks (pv-of prompt) 'plen (length prompt) 'ncomp 0 'gen 0 'out nil
+                      'max-new max-new 'row -1 'blocks (pvec-empty) 'nodes nil 'pend-nodes nil
+                      'hit 0 'dirty nil 'ignore-eos ignore-eos 'done nil 'reason ""
+                      'submit-step (get sc 'steps))))
          (put (put sc 'seqs (put (get sc 'seqs) rid sq))
               'waiting (append (get sc 'waiting) (list rid)))))))
 
@@ -415,16 +416,18 @@
                      (sg (list (get sq1 'row) pos (list tok) t)))
                 (plan-decodes sc1 (cdr rids) (fx- rem 1) (cons sg segs) (cons rid lrids)))))))))
 
-  ;; Schedules chunked prefill tokens for running sequences with ncomp < plen within rem budget and per-req cap.
+  ;; Schedules chunked prefill tokens sequentially within rem budget and per-req cap (zero holdback,
+  ;; zero equal-slice waste: leftover budget after short prompts flows immediately to the next request).
   (def- plan-prefills ((sc any) (rids (list i64)) (rem i64) (cap i64) (segs (list any))
                        (lrids (list i64)) (pinfo (list any))) -> (list any)
     (if (or (null rids) (fx<= rem 0))
       (list sc rem segs lrids pinfo)
       (let* ((rid (car rids)) (sq (get (get sc 'seqs) rid))
-             (nc (get sq 'ncomp)) (plen (get sq 'plen)))
-        (if (fx>= nc plen)
+             (nc (get sq 'ncomp)) (plen (get sq 'plen))
+             (avail (fx- plen nc)))
+        (if (fx<= avail 0)
           (plan-prefills sc (cdr rids) rem cap segs lrids pinfo)
-          (let* ((take-n (imin (fx- plen nc) (imin rem cap)))
+          (let* ((take-n (imin avail (imin rem cap)))
                  (toks (pv-slice (get sq 'toks) nc (fx+ nc take-n)))
                  (want-l (fx= (fx+ nc take-n) plen))
                  (sg (list (get sq 'row) nc toks want-l))
@@ -450,22 +453,28 @@
           (collect-pf-rids sc (cdr rids) (cons rid acc))
           (collect-pf-rids sc (cdr rids) acc)))))
 
-  ;; Remaining unprefilled prompt tokens for request rid.
-  (def- pf-rem-of ((seqs any) (rid i64)) -> i64
-    (let ((sq (get seqs rid))) (fx- (get sq 'plen) (get sq 'ncomp))))
+  ;; Starvation-free aged priority: remaining prompt tokens minus wait-step aging credit.
+  (def- aged-pf-key ((seqs any) (rid i64) (steps i64) (age-rate i64)) -> i64
+    (let* ((sq (get seqs rid))
+           (rem (fx- (get sq 'plen) (get sq 'ncomp)))
+           (wait (imax 0 (fx- steps (map-get-or sq 'submit-step steps)))))
+      (fx- rem (fx* wait age-rate))))
 
-  ;; Inserts rid into descending remaining-prefill list (stable FIFO on ties).
-  (def- insert-lrpf ((seqs any) (rid i64) (rrem i64) (sorted (list i64))) -> (list i64)
+  ;; Inserts rid into ascending aged-priority list (stable FIFO tie-breaking).
+  (def- insert-aged-pf ((seqs any) (rid i64) (key i64) (steps i64) (age-rate i64)
+                        (sorted (list i64))) -> (list i64)
     (cond
       ((null sorted) (list rid))
-      ((fx> rrem (pf-rem-of seqs (car sorted))) (cons rid sorted))
-      (t (cons (car sorted) (insert-lrpf seqs rid rrem (cdr sorted))))))
+      ((fx< key (aged-pf-key seqs (car sorted) steps age-rate)) (cons rid sorted))
+      (t (cons (car sorted) (insert-aged-pf seqs rid key steps age-rate (cdr sorted))))))
 
-  ;; Sorts prefill request IDs by descending remaining prompt tokens (longest-remaining-first).
-  (def- sort-lrpf ((seqs any) (pfs (list i64)) (acc (list i64))) -> (list i64)
+  ;; Sorts prefill IDs by ascending aged remaining tokens (short prompts fast, long prompts never starve).
+  (def- sort-aged-pf ((seqs any) (pfs (list i64)) (steps i64) (age-rate i64)
+                      (acc (list i64))) -> (list i64)
     (if (null pfs) acc
       (let ((rid (car pfs)))
-        (sort-lrpf seqs (cdr pfs) (insert-lrpf seqs rid (pf-rem-of seqs rid) acc)))))
+        (sort-aged-pf seqs (cdr pfs) steps age-rate
+                      (insert-aged-pf seqs rid (aged-pf-key seqs rid steps age-rate) steps age-rate acc)))))
 
   ;; Rotates the oldest w active prefillers by (step mod len) for fair round-robin chunked prefill.
   (def- fair-pf-order ((pfs (list i64)) (step i64) (w i64)) -> (list i64)
@@ -476,52 +485,33 @@
         (let ((off (fxmod step n)))
           (append (append (drop-n head off) (take-n head off nil)) tail)))))
 
-  ;; Maximum remaining prompt tokens across rids.
-  (def- max-pf-rem ((seqs any) (rids (list i64)) (mx i64)) -> i64
-    (if (null rids) mx
-      (max-pf-rem seqs (cdr rids) (imax mx (pf-rem-of seqs (car rids))))))
-
-  ;; Plans one unified mixed step: decode-first with lockstep LRPF equalization for bounded-suffix
-  ;; bursts (eliminating ITL p99/reqMaxITL prefill interrupts on prefix-cached batches), adaptive
-  ;; decode-aware mixed budget for small arrivals alongside active decodes, and 1-segment chunked
-  ;; fair-RR prefill for saturated batches.
+  ;; Plans one unified mixed step: decode-first with unconditional chunked-prefill mix-budget
+  ;; whenever active decodes exist, zero prefill holdback (requests graduate as soon as their
+  ;; prompt completes), sequential budget fill (zero equal-slice waste), and starvation-free
+  ;; aged-SRPF (or pure FCFS / RR) prefill ordering.
   (def tp4-sched-plan ((sc any)) -> (list any)
     (let* ((sc1 (admit-waiting sc (get sc 'waiting) nil))
            (rids (get sc1 'running))
            (dr (plan-decodes sc1 rids (get sc1 'budget) nil nil))
            (sc-d (nth 0 dr))
+           (rem-d (nth 1 dr))
            (n-dec (length (nth 2 dr)))
            (raw-pfs (collect-pf-rids sc-d rids nil))
-           (n-pf (length raw-pfs))
            (mode (get sc-d 'pf-mode))
-           (win (get sc-d 'pf-win))
            (mb (get sc-d 'mix-budget))
-           (mrem (max-pf-rem (get sc-d 'seqs) raw-pfs 0))
-           (lockstep-p (and (eq mode 'wlrpf) (fx= n-dec 0) (fx> n-pf 1)
-                            (fx<= n-pf win) (fx<= mrem (get sc-d 'chunk))))
-           (burst-lrpf-p (and (eq mode 'wlrpf) (fx= n-dec 0) (fx> n-pf win)
-                              (fx> mrem (fx/ (get sc-d 'chunk) 2))))
-           (use-mb (and (fx> n-dec 0) (fx> mb 0)
-                        (or (not (eq mode 'wlrpf))
-                            (and (fx<= n-dec 16) (fx<= n-pf 4) (fx<= mrem (get sc-d 'chunk))))))
-           (mix-cap (if (fx> n-dec 0) (imin (nth 1 dr) (imax 16 (fx- (get sc-d 'chunk) n-dec))) (nth 1 dr)))
-           (pf-rem (if use-mb (imin (nth 1 dr) (imax 16 (fx- mb n-dec))) mix-cap))
+           (ch (get sc-d 'chunk))
+           (steps (get sc-d 'steps))
+           (age-rate (imax 64 (fx/ (get sc-d 'budget) 4)))
+           (use-mb (and (fx> n-dec 0) (fx> mb 0)))
+           (pf-rem (cond
+                     (use-mb (imin rem-d (imax 16 (fx- mb n-dec))))
+                     ((fx> n-dec 0) (imin rem-d (imax 16 (fx- ch n-dec))))
+                     (t rem-d)))
            (pf-rids (cond
-                      (lockstep-p (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
-                      (burst-lrpf-p (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
-                      ((and (fx= n-dec 0) (eq mode 'lrpf))
-                       (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
-                      (t (fair-pf-order raw-pfs (get sc-d 'steps) 8))))
-           (per-cap (cond
-                      ((fx<= n-pf 1) (get sc-d 'chunk))
-                      (lockstep-p
-                       (imax 16 (imin (get sc-d 'chunk) (cdiv pf-rem (imin n-pf 8)))))
-                      (burst-lrpf-p
-                       (imax 64 (imin (get sc-d 'chunk) (cdiv pf-rem 4))))
-                      ((and (fx= n-dec 0) (eq mode 'lrpf))
-                       (imax 16 (imin (get sc-d 'chunk) (cdiv pf-rem (imin n-pf win)))))
-                      (t (imin (get sc-d 'chunk) pf-rem))))
-           (pr (plan-prefills sc-d pf-rids pf-rem per-cap (nth 2 dr) (nth 3 dr) nil))
+                      ((eq mode 'fcfs) raw-pfs)
+                      ((eq mode 'rr) (fair-pf-order raw-pfs steps 8))
+                      (t (sort-aged-pf (get sc-d 'seqs) raw-pfs steps age-rate nil))))
+           (pr (plan-prefills sc-d pf-rids pf-rem ch (nth 2 dr) (nth 3 dr) nil))
            (sc2 (nth 0 pr))
            (db (collect-dirty-bt sc2 (get sc2 'running) nil)))
       (list (car db) (reverse (nth 2 pr)) (reverse (nth 3 pr)) (reverse (nth 4 pr)) (cdr db))))
@@ -732,11 +722,21 @@
         (let ((r (handle-msg! st (cdr got))))
           (if (car r) r (drain-msgs! (cdr r)))))))
 
+  ;; Coalesces simultaneous burst arrivals over a 1 ms micro-window when waking from idle.
+  (def- wake-drain! ((st any)) -> (pair bool any) (!io !actors)
+    (let ((r1 (handle-msg! st (recv))))
+      (if (car r1) r1
+        (let ((r2 (drain-msgs! (cdr r1))))
+          (if (or (car r2) (tp4-sched-idle-p (get (cdr r2) 'sched))) r2
+            (let ((got (recv-timeout 1)))
+              (if (null got) r2
+                (let ((r3 (handle-msg! (cdr r2) (cdr got))))
+                  (if (car r3) r3 (drain-msgs! (cdr r3)))))))))))
+
   ;; Main engine actor loop running on the main thread (zero cross-actor copy of 128K BPE / GPU state).
   (def- engine-loop! ((st any)) -> i64 (!io !fs !net !exec !actors !try)
     (let ((pre (if (tp4-sched-idle-p (get st 'sched))
-                 (let ((r1 (handle-msg! st (recv))))
-                   (if (car r1) r1 (drain-msgs! (cdr r1))))
+                 (wake-drain! st)
                  (drain-msgs! st))))
       (if (car pre)
         (shutdown-engine! (cdr pre))
@@ -900,10 +900,10 @@
            (max-seqs (opt opts 'max-seqs 64))
            (max-ctx (opt opts 'max-ctx 4096))
            (nblocks (opt opts 'nblocks 2048))
-           (tmax (opt opts 'tmax 128))
+           (tmax (tp4/tp4-validate-tmax! (opt opts 'tmax 128)))
            (chunk (opt opts 'chunk tmax))
-           (mix-budget (opt opts 'mix-budget (imin tmax 64)))
-           (pf-mode (opt opts 'pf-mode 'wlrpf))
+           (mix-budget (opt opts 'mix-budget (imin tmax 128)))
+           (pf-mode (opt opts 'pf-mode 'aged-srpf))
            (pf-win (opt opts 'pf-win 12))
            (prefix-on (opt opts 'prefix-cache t))
            (dense-on (opt opts 'dense-prefill t))

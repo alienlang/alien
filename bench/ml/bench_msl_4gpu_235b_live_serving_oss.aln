@@ -2,8 +2,8 @@
 ;;;
 ;;; Compiles with `build/alien --acr -O2 --lib-dir lib` to a standalone zero-Python Linux ELF
 ;;; serving real HuggingFace Qwen3-235B-A22B-GPTQ-Int4 (94L, 128E top-8, QK-Norm) across 4x A100-80GB:
-;;;   - Refcounted 16-token Radix KV Prefix Cache with in-flight deduplication & lockstep LRPF equalization
-;;;   - Bucketed Whole-Step CUDA Graphs (T=1..128 mixed + 1..32 pure-decode) with mb=2 overlap & 1 MiB AR
+;;;   - Refcounted 16-token Radix KV Prefix Cache with in-flight deduplication & aged-SRPF chunked prefill
+;;;   - Bucketed Whole-Step CUDA Graphs (T=1..192 mixed + 1..32 pure-decode) & SHM DMA EXT_MULTI (T=256..2048)
 ;;;   - Direct W4 MoE (T<6) + zero-repack tensor-core grouped W4 MoE (DSTC_MOE_GU/DN, T>=6) + 2 KiB argmax
 
 (import str :as s)
@@ -42,13 +42,13 @@
          (max-seqs (int-arg args "--max-seqs" 64))
          (max-ctx (int-arg args "--max-ctx" 4096))
          (nblocks (int-arg args "--nblocks" 2048))
-         (tmax (int-arg args "--tmax" 128))
+         (tmax (int-arg args "--tmax" 2048))
          (chunk (int-arg args "--chunk" tmax))
-         (mix-budget (int-arg args "--mix-budget" 64))
-         (pf-mode-s (arg-or args "--pf-mode" "wlrpf"))
-         (pf-mode (cond ((equal pf-mode-s "rr") 'rr)
-                        ((equal pf-mode-s "lrpf") 'lrpf)
-                        (t 'wlrpf)))
+         (mix-budget (int-arg args "--mix-budget" 160))
+         (pf-mode-s (arg-or args "--pf-mode" "aged-srpf"))
+         (pf-mode (cond ((equal pf-mode-s "fcfs") 'fcfs)
+                        ((equal pf-mode-s "rr") 'rr)
+                        (t 'aged-srpf)))
          (pf-win (int-arg args "--pf-win" 12))
          (prefix-on (not (has-flag args "--no-prefix-cache")))
          (dense-on (not (has-flag args "--no-dense-prefill")))

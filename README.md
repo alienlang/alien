@@ -41,7 +41,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>695x-14,590x</strong> faster graph compilation vs <code>torch.compile</code>, <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B &amp; <strong>3.98x-4.60x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
+      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>695x-14,590x</strong> faster graph compilation vs <code>torch.compile</code>, <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.47x-5.98x</strong> faster live 70B &amp; <strong>3.80x-5.68x</strong> faster 235B MoE cold start vs vLLM/SGLang (<strong>2.12x-2.95x</strong> faster <code>C=32</code> TTFT p50 &amp; <strong>12.6x-26.1x</strong> lower stall), <strong>352</strong> Lean proofs.
     </td>
   </tr>
   <tr>
@@ -282,9 +282,10 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **1.67x-2.76x** faster 70B and **1.27x-2.10x** faster 405B single-GPU NVFP4 serving (`405B` resident on one GPU; **1.34x** `B=8` decode, **1.17x** geomean across 38 scored cells, **15/15** serving wins)
     - PyTorch leads cuDNN `9.12` attention (`0.68x-0.78x` BF16 FA4 at `733-1,267 TF` vs `1,077-1,625 TF` `CUDNN_ATTENTION`; FP8 FA4 `1,007 TF` unscored), ring-CP4 training (`0.64x-0.87x`), `NVFP4` `4096^3`/`8192x28672` (`1.00x`/`0.97x`), `BF16` `8192x28672` (`0.98x`), `FP8` `8192^3` (`1.00x`), and standalone `16-512 KiB` all-reduce (`0.91x-0.97x`)
   - Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
-    - **4.52x-6.03x** faster 70B cold start (**20.6 s**, **30-31%** less VRAM) and **3.98x-4.60x** faster 235B cold start (**41.4 s**, **46%** less VRAM)
-    - **1.14x-1.54x** higher throughput across all `C=1/8/32` tiers (**79.5 / 315.7 / 379.6 tok/s** 235B; **55.5 / 273.6 / 297.5 tok/s** 70B)
-    - **1.45x-2.06x** faster `C=1/8` TTFT (**261.4 / 269.2 ms** 235B; **381.1 / 375.4 ms** 70B), **25.3 / 27.0 ms** `C=8` ITL p99, and **4.69x-7.42x** lower `C=32` worst-request stall (**260.4 ms** 235B / **379.5 ms** 70B; SGLang leads `C=32` raw ITL p99 at `77.9 / 76.6 ms` vs `259.5 / 379.2 ms`, `0.30x / 0.20x`)
+    - **4.47x-5.98x** faster 70B cold start (**20.6 s**, **30-31%** less VRAM) and **3.80x-5.68x** faster 235B cold start (**44.9 s**, **46%** less VRAM; warm JIT/compile caches across all engines)
+    - **1.11x-1.52x** higher throughput across all `C=1/8/32` tiers (**78.5 / 310.7 / 345.9 tok/s** 235B; **55.5 / 276.3 / 269.9 tok/s** 70B) and **1.26x-1.39x** lower `C=32` E2EL
+    - **1.46x-2.05x** faster `C=1/8` TTFT p50 (**261.6 / 269.4 ms** 235B; **381.2 / 376.5 ms** 70B) and **2.12x-2.95x** faster `C=32` TTFT p50 (**1,869 ms** 235B; **2,762 ms** 70B)
+    - **12.6x-26.1x** lower `C=32` worst-request max ITL stall (**97.5 / 108.0 ms** p50; **41.8x / 65.0x** lower ITL p99.9 vs SGLang `4,093 / 7,039 ms`; SGLang leads `C=32` raw ITL p99 at `74.6 / 77.4 ms` vs `97.3 / 107.8 ms` [`0.77x / 0.72x`] and marginally on TPOT p50 [`0.99x / 0.98x`], and both lead 235B `C=32` TTFT p99 [`6,909 ms` vs vLLM `6,767 ms` `0.98x` / SGLang `6,389 ms` `0.92x`])
   - **1.54x** faster 8xA100 TP8 `BF16` Llama-3 70B (**557.8 tok/s** `B=32`; [results](bench/ml/results_8gpu_70b_oss.json))
   - **1.54x** faster 4xA100 70B lossless speculative decoding (**113.9 tok/s**; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
   - **1.42x** faster 8xA100 FSDP8 pre-training ([results](bench/ml/results_8gpu_train_oss.json))
@@ -303,7 +304,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **14,590x** faster fused RMSNorm+GELU graph compile (**0.117 ms** vs PyTorch `torch.compile` `1,711 ms`, `29 -> 1` fused launch; [results](bench/ml/results.json))
   - **695x** faster first cold graph plan (**0.086 ms** vs PyTorch `59.6 ms`) and **1,686x** faster median graph plan (**0.031 ms** vs `52.8 ms`; **2,438x-2,500x** faster than `jax.jit` `71.9-73.0 ms` and **31.8x-50.6x** faster than ONNX Runtime `0.94-1.48 ms`, [CPU framework results](bench/ml/results_cpu_oss_frameworks.json))
   - **3.17x** faster A100 500-step real-corpus `BF16` training from cold start (`llama-6L-105M`: **6.90 s** total vs PyTorch `21.88 s`, where `torch.compile` warmup alone takes `10.37 s`; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
-  - **4.52x-6.03x** faster live 4xA100 70B cold start (**20.6 s** vs vLLM `93.1 s` / SGLang `124.2 s`) and **3.98x-4.60x** faster 235B MoE cold start (**41.4 s** vs `164.7-190.7 s`)
+  - **4.47x-5.98x** faster live 4xA100 70B cold start (**20.6 s** vs vLLM `92.1 s` / SGLang `123.0 s`) and **3.80x-5.68x** faster 235B MoE cold start (**44.9 s** vs `170.9-255.3 s`, warm JIT/compile caches)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch (**70.0 tok/s** `Q4_G32`)
   - **1.08x-4.27x** faster GGUF inference than `llama.cpp` at roughly half the RAM

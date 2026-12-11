@@ -4,8 +4,9 @@
 Ruthlessly fair, zero-sandbag live HTTP/1.1 + Server-Sent Events benchmark on real 94-layer
 Qwen3-235B-A22B-GPTQ-Int4 (128 experts, top-8, 22B active, QK-Norm, 16:1 GQA) comparing:
   1. Alien-ML (Native ACR HTTP/SSE + 4x A100 TP4 Qwen3-MoE GPTQ-INT4 + Radix KV Prefix Cache +
-               Bucketed Whole-Step CUDA Graphs T=1..512 with mb=2 overlap, FlashDecoding pure-decode,
-               direct W4 MoE at T<6 & zero-repack TC grouped W4 MoE at T>=6, 2 KiB sharded argmax)
+               Bucketed Whole-Step CUDA Graphs T=1..48 / dec 1..32 & SHM DMA EXT_MULTI T=64..2048
+               with mb=2 overlap, FlashDecoding pure-decode, direct W4 MoE at T<6 & zero-repack
+               TC grouped W4 MoE at T>=6, 2 KiB sharded argmax)
   2. vLLM 0.34.0 (GPTQ-Marlin MoE, --enable-prefix-caching, --enable-chunked-prefill,
                   --max-num-batched-tokens 2048, CUDA Graphs ON)
   3. SGLang 1.0.0 (gptq_marlin MoE, UnifiedRadixCache ON, chunked prefill ON, CUDA Graphs ON)
@@ -48,10 +49,10 @@ def main() -> int:
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--engines", default="alien_ml,vllm,sglang")
     parser.add_argument("--base-port", type=int, default=31610)
-    parser.add_argument("--alien-tmax", type=int, default=1024)
-    parser.add_argument("--alien-chunk", type=int, default=576)
-    parser.add_argument("--alien-mix-budget", type=int, default=64)
-    parser.add_argument("--alien-pf-mode", default="wlrpf")
+    parser.add_argument("--alien-tmax", type=int, default=2048)
+    parser.add_argument("--alien-chunk", type=int, default=2048)
+    parser.add_argument("--alien-mix-budget", type=int, default=160)
+    parser.add_argument("--alien-pf-mode", default="aged-srpf")
     parser.add_argument("--alien-pf-win", type=int, default=12)
     parser.add_argument("--alien-no-dense-prefill", action="store_true")
     parser.add_argument("--vllm-max-batched-tokens", type=int, default=2048)
@@ -111,19 +112,23 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
         ]
         if not dense_attn_on:
             cmd.append("--no-dense-prefill")
-        bkts = ",".join(str(b) for b in [1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 544, 576, 640, 768, 1024] if b <= args.alien_tmax)
+        bkts = ",".join(
+            str(b)
+            for b in [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 256, 384, 512, 544, 576, 640, 768, 1024, 1536, 2048]
+            if b <= args.alien_tmax
+        )
         launch_flags["alien_ml"] = [
             "--max-seqs 64", "--max-ctx 4096", "--nblocks 2048",
             f"--tmax {args.alien_tmax}", f"--chunk {args.alien_chunk}",
             f"--mix-budget {args.alien_mix_budget}",
             f"--pf-mode {args.alien_pf_mode}", f"--pf-win {args.alien_pf_win}",
-            "scheduler=adaptive-decode-first-chunked-prefill",
+            "scheduler=decode-first-chunked-prefill-aged-srpf",
             "prefix-cache=on",
             f"dense_attn_bf16_cache={'on' if dense_attn_on else 'off'}",
             "moe=direct_sk4(T<6)+dstc_tc_sk2(T*K<E)+dstc_tc_i512(T*K>=E)",
             f"graphs=bucketed({bkts})",
             "dec-graphs=bucketed(1,2,4,8,12,16,20,24,28,32)",
-            "shm-dma-ar=ext_multi(T>=256)",
+            "shm-dma-ar=ext_multi(T>=64)",
             "mb=2(T>=12)", "sharded-argmax=2KiB", "oneshot=1MiB",
         ]
         env = os.environ.copy()
@@ -266,6 +271,7 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
     for rel in [
         "bench/ml/bench_msl_4gpu_235b_live_serving_oss.aln",
         "bench/ml/bench_msl_4gpu_235b_live_serving_oss.py",
+        "bench/ml/bench_msl_4gpu_live_serving_oss.py",
         "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln",
     ]:
         fp = os.path.join(args.repo_root, rel)
@@ -303,6 +309,7 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             "sglang_effective_server_args": engine_results.get("sglang", {}).get("sglang_effective_server_args", {}),
             "protocol": {
                 "endpoint": "POST /v1/completions (stream=true, stream_options.include_usage=true, temperature=0, ignore_eos=true for timed workloads; ignore_eos=false for quality check)",
+                "cold_start_protocol": "Full process launch to GET /health 200 (model weight load + CUDA Graph capture) with warm on-disk JIT/torch.compile caches across all engines",
                 "trials": args.trials,
                 "max_tokens": 128,
                 "workloads": [
