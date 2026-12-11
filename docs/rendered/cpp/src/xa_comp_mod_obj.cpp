@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 198 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 201 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -257,8 +257,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -383,7 +382,12 @@ template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { re
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -488,6 +492,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_obj_prep_lmod_fpc(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash, auto fp_contract);
 [[nodiscard]] AlVal xa_obj_wasm_unspec_print_mod(auto lmod);
 [[nodiscard]] AlVal xa_obj_wasm_no_simd_p(auto td);
+[[nodiscard]] AlVal xa_obj_wasm_compact_p(auto td);
+[[nodiscard]] AlVal xa_obj_add_fn_attr_mod(auto hmod, auto attr);
+[[nodiscard]] AlVal xa_obj_add_fn_attr_fns(auto fns, auto attr, auto acc);
 [[nodiscard]] AlVal xa_obj_no_loop_vec_mod(auto hmod);
 [[nodiscard]] AlVal xa_obj_no_loop_vec_fns(auto fns, auto acc);
 [[nodiscard]] AlVal xa_compile_air_obj_opts_stash(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash);
@@ -3988,7 +3995,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return al_tail(lr);
     }
   }();
-  const auto hmod = al_if(al_truthy(xa_obj_wasm_no_simd_p(td)), [&]() { return xa_obj_no_loop_vec_mod(hmod0); }, [&]() { return hmod0; });
+  const auto hmod1 = al_if(al_truthy(xa_obj_wasm_no_simd_p(td)), [&]() { return xa_obj_no_loop_vec_mod(hmod0); }, [&]() { return hmod0; });
+  const auto hmod = al_if(al_truthy(xa_obj_wasm_compact_p(td)), [&]() { return xa_obj_add_fn_attr_mod(hmod1, "wasm-compact"); }, [&]() { return hmod1; });
   const auto mod_data = xa_air_mod_data(hmod);
   const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
   const auto lmod0 = xa_air_opt_compile_hmod(nullptr, hmod);
@@ -4154,6 +4162,52 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return al_and(xa_tgt_wasm_p(td), [&]() -> AlVal { return (!(al_is_null(al_get(wo, "no-simd")))); });
     }
   );
+}
+
+/// True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
+[[nodiscard]] AlVal xa_obj_wasm_compact_p(auto td) {
+  const auto wo = al_nth(int64_t{8}, td);
+  return al_and(
+    (!al_is_null(wo)),
+    [&]() -> AlVal {
+      return al_and(xa_tgt_wasm_p(td), [&]() -> AlVal { return (!(al_is_null(al_get(wo, "compact")))); });
+    }
+  );
+}
+
+/// Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
+[[nodiscard]] AlVal xa_obj_add_fn_attr_mod(auto hmod, auto attr) {
+  return xa_air_mk_mod(
+    xa_air_mod_name(hmod),
+    xa_air_mod_data(hmod),
+    xa_obj_add_fn_attr_fns(xa_air_mod_funcs(hmod), attr, nullptr),
+    xa_air_mod_attrs(hmod)
+  );
+}
+
+/// `xa-obj-add-fn-attr-mod` over a function list, preserving order.
+[[nodiscard]] AlVal xa_obj_add_fn_attr_fns(auto fns, auto attr, auto acc) {
+  if (al_is_null(fns)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(fns);
+    return xa_obj_add_fn_attr_fns(
+      al_tail(fns),
+      attr,
+      al_cons(xa_air_mk_fn(
+        xa_air_fn_name(f),
+        xa_air_fn_params(f),
+        xa_air_fn_rets(f),
+        xa_air_fn_effects(f),
+        xa_air_fn_caps(f),
+        xa_air_fn_blocks(f),
+        xa_air_fn_valtbl(f),
+        xa_air_fn_valord(f),
+        xa_air_fn_blkidx(f),
+        al_cons(attr, xa_air_fn_attrs(f))
+      ), acc)
+    );
+  }
 }
 
 /// Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer

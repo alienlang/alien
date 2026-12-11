@@ -541,6 +541,7 @@ xa_air_opt_loop_len_opnd_p(N, Lp, Fx, D) ->
         false -> case (Ni =:= nil orelse Ni =:= []) of
             true -> nil;
             false -> case (al_truthy(xa_air_opt_loop_len_load_p(Nop, Nargs, Fx)) orelse
+                al_truthy(xa_air_opt_loop_hoisted_len_p(al_nth(1, N), Nop, Nargs, Lp, Fx)) orelse
                 (not al_null(xa_air_opt_loop_stable_len_hp(Nop, Nargs, Lp, Fx, xa_air_opt_loop_identity_am(Lp, Fx))))) of
                 true -> true;
                 false -> case (D =:= 0) of

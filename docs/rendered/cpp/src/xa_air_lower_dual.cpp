@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 210 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5587,6 +5587,164 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         blocks,
         blkidx,
         valtbl
+      );
+    }
+  }
+}
+
+/// True when `vname` is passed on `lp`'s preheader edge into a header param whose facts prove packed-vector (`off=3`)
+/// or string (`off=6`).
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_pre_kind_p(auto vname, int64_t off, auto hps, auto pas, auto valtbl) {
+  if (al_is_null(hps) || al_is_null(pas)) {
+    return nullptr;
+  } else if (al_equal(al_head(pas), al_list(al_sym("var"), vname)) &&
+    al_truthy([&]() -> AlVal {
+      const auto f = xa_air_opt_licm_facts_of(al_nth(int64_t{0}, al_head(hps)), valtbl);
+      if (off == int64_t{3}) {
+        return xa_air_opt_licm_pvec_kind_p(f);
+      } else {
+        return xa_air_opt_loop_kind_p(f, "string");
+      }
+    }())) {
+    return true;
+  } else {
+    return xa_air_opt_loop_pre_kind_p(vname, off, al_tail(hps), al_tail(pas), valtbl);
+  }
+}
+
+/// True when a strict dominator of block `db` proves any packed-vector subtag (56/88/136/184/248) on `vname`.
+// local
+[[nodiscard]] AlVal xa_air_licm_dom_pvec_p(auto vname, int64_t db, auto blocks, auto blkidx, auto preds_m, auto idom, auto valtbl) {
+  return al_or(
+    xa_air_licm_dom_guard_p(
+      vname,
+      int64_t{-1},
+      int64_t{248},
+      db,
+      blocks,
+      blkidx,
+      preds_m,
+      idom,
+      valtbl,
+      int64_t{32}
+    ),
+    [&]() -> AlVal {
+      return al_or(
+        xa_air_licm_dom_guard_p(
+          vname,
+          int64_t{-1},
+          int64_t{136},
+          db,
+          blocks,
+          blkidx,
+          preds_m,
+          idom,
+          valtbl,
+          int64_t{32}
+        ),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_licm_dom_guard_p(
+              vname,
+              int64_t{-1},
+              int64_t{56},
+              db,
+              blocks,
+              blkidx,
+              preds_m,
+              idom,
+              valtbl,
+              int64_t{32}
+            ),
+            [&]() -> AlVal {
+              return al_or(
+                xa_air_licm_dom_guard_p(
+                  vname,
+                  int64_t{-1},
+                  int64_t{184},
+                  db,
+                  blocks,
+                  blkidx,
+                  preds_m,
+                  idom,
+                  valtbl,
+                  int64_t{32}
+                ),
+                [&]() -> AlVal {
+                  return xa_air_licm_dom_guard_p(
+                    vname,
+                    int64_t{-1},
+                    int64_t{88},
+                    db,
+                    blocks,
+                    blkidx,
+                    preds_m,
+                    idom,
+                    valtbl,
+                    int64_t{32}
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when `(l.load (type i64) V (i off))` defining `vn` reads a packed-vector (`off=3`) or string (`off=6`) length
+/// hoisted out of `lp` onto a preheader value whose kind is proved by a dominating guard or `lp`'s header param facts.
+[[nodiscard]] AlVal xa_air_opt_loop_hoisted_len_p(auto vn, auto op, auto args, auto lp, auto fx) {
+  if (!(al_equal(op, "l.load") &&
+    (xa_list_len(args) == int64_t{3}) &&
+    al_is_pair(al_nth(int64_t{0}, args)) &&
+    al_eq(al_head(al_nth(int64_t{0}, args)), al_sym("imm-type")) &&
+    al_equal(al_str(al_nth(int64_t{1}, al_nth(int64_t{0}, args))), "i64") &&
+    al_truthy(xa_air_opt_licm_var_p(al_nth(int64_t{1}, args))))) {
+    return nullptr;
+  } else {
+    const auto off = xa_air_opt_loop_imm(al_nth(int64_t{2}, args));
+    const auto vname = al_nth(int64_t{1}, al_nth(int64_t{1}, args));
+    const auto db = xa_air_opt_loop_dblk(vn, fx);
+    if (!(al_is_int(db) && (al_equal(off, int64_t{3}) || al_equal(off, int64_t{6})))) {
+      return nullptr;
+    } else {
+      const auto blocks = al_at_c<0>(fx);
+      const auto blkidx = al_at_c<1>(fx);
+      const auto valtbl = al_at_c<2>(fx);
+      const auto preds_m = al_at_c<3>(fx);
+      const auto idom = al_at_c<5>(fx);
+      const auto hps = xa_air_blk_params(al_vec_ref(blocks, al_at_c<0>(lp)));
+      const auto pas = al_at_c<7>(lp);
+      return al_or(
+        al_and(
+          al_is_pair(pas),
+          [&]() -> AlVal {
+            return xa_air_opt_loop_pre_kind_p(vname, off, hps, pas, valtbl);
+          }
+        ),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            if (al_equal(off, int64_t{3})) {
+              return xa_air_licm_dom_pvec_p(vname, db, blocks, blkidx, preds_m, idom, valtbl);
+            } else {
+              return xa_air_licm_dom_guard_p(
+                vname,
+                int64_t{2},
+                int64_t{-1},
+                db,
+                blocks,
+                blkidx,
+                preds_m,
+                idom,
+                valtbl,
+                int64_t{32}
+              );
+            }
+          }();
+        }
       );
     }
   }
