@@ -23,11 +23,12 @@ AmPrimGrid am_prim_grid(int64_t count, int64_t columns, int64_t w, int64_t h,
 }
 
 int64_t am_prim_grid_height(AmPrimGrid g) {
-    return g.count == 0 ? 0 : g.h + (g.count - 1) / g.columns * (g.h + g.y_gap);
+    if (g.count <= 0 || g.columns <= 0) return 0;
+    return g.h + (g.count - 1) / g.columns * (g.h + g.y_gap);
 }
 
 bool am_prim_grid_item(AmPrimGrid g, int64_t i, AmPrimRect *out) {
-    if (i < 0 || i >= g.count) return false;
+    if (out == NULL || i < 0 || i >= g.count || g.columns <= 0) return false;
     int64_t row = i / g.columns, col = i % g.columns;
     *out = (AmPrimRect){row, col, col * (g.w + g.x_gap), row * (g.h + g.y_gap), g.w, g.h};
     return true;
@@ -35,7 +36,8 @@ bool am_prim_grid_item(AmPrimGrid g, int64_t i, AmPrimRect *out) {
 
 AmPrimRange am_prim_grid_window(AmPrimGrid g, int64_t y, int64_t h, int64_t pad) {
     if (h <= 0 || g.count <= 0 || g.columns <= 0 || g.h <= 0 || g.y_gap < 0 ||
-        g.h > ITEM_LIMIT || g.y_gap > ITEM_LIMIT) {
+        g.count > ITEM_LIMIT || g.columns > ITEM_LIMIT ||
+        g.h > INT32_MAX || g.y_gap > INT32_MAX) {
         return (AmPrimRange){0, 0};
     }
     AmPrimRange b = viewport(y, h, pad);
