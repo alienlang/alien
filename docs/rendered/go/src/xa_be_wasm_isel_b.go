@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -58,6 +58,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -2416,6 +2417,146 @@ func xaBeWasmVWideP(op any, args any, dsts any) any {
 		return true
 	} else {
 		return xaBeWasmVWideDstsP(dsts)
+	}
+}
+
+// Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L`, self-copy `local.get L; local.set L`,
+// dead `local.tee L` (0 gets), and turn dead `local.set L` into `drop`.
+func xaBeWasmPeepDeadRw(xs any, np any, gc any, sc any, tc any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if pairp(alHead(xs)) {
+		return xaBeWasmPeepDeadRw(alTail(xs), np, gc, sc, tc, alCons(alHead(xs), acc))
+	} else if (alHead(xs) == 34) {
+		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		idx := alHead(r1)
+		if ((idx >= np) && (alGet(gc, idx) == nil)) {
+			return xaBeWasmPeepDeadRw(alTail(r1), np, gc, sc, tc, acc)
+		} else {
+			cp := xaObjWasmPpCopyImm(34, alTail(xs), alCons(34, acc))
+			return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
+		}
+	} else if (alHead(xs) == 32) {
+		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		idx := alHead(r1)
+		sk := xaObjWasmPpSkipDbg(alTail(r1), acc)
+		r2 := alHead(sk)
+		if (pairp(r2) &&
+			(!pairp(alHead(r2))) &&
+			(alHead(r2) == 33) &&
+			(alHead(xaObjWasmPpUleb(alTail(r2), 0, 1)) == idx)) {
+			return xaBeWasmPeepDeadRw(alTail(xaObjWasmPpUleb(alTail(r2), 0, 1)), np, gc, sc, tc, alTail(sk))
+		} else {
+			cp := xaObjWasmPpCopyImm(32, alTail(xs), alCons(32, acc))
+			return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
+		}
+	} else if (alHead(xs) == 33) {
+		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		idx := alHead(r1)
+		rest := alTail(r1)
+		if ((idx >= np) && (alGet(gc, idx) == nil) && (alGet(tc, idx) == nil)) {
+			return xaBeWasmPeepDeadRw(rest, np, gc, sc, tc, alCons(26, acc))
+		} else if ((idx >= np) &&
+			alEqual(alGet(sc, idx), 1) &&
+			alEqual(alGet(gc, idx), 1) &&
+			(alGet(tc, idx) == nil)) {
+			sk := xaObjWasmPpSkipDbg(rest, acc)
+			rest2 := alHead(sk)
+			if (pairp(rest2) && (!pairp(alHead(rest2))) && (alHead(rest2) == 32)) {
+				r2 := xaObjWasmPpUleb(alTail(rest2), 0, 1)
+				if (alHead(r2) == idx) {
+					return xaBeWasmPeepDeadRw(alTail(r2), np, gc, sc, tc, alTail(sk))
+				} else {
+					cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
+					return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
+				}
+			} else {
+				cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
+				return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
+			}
+		} else {
+			cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
+			return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
+		}
+	} else {
+		cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), alCons(alHead(xs), acc))
+		return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
+	}
+}
+
+// Fold identity `i32.const 1; i32.and` (after bool), `i32.const -1; i32.and`, or `i64.const -1; i64.and`.
+func xaBeWasmPeepAndId(andOp any, nextPrev any, rest any, acc any) any {
+	sk := xaObjWasmPpSkipDbg(rest, acc)
+	r := alHead(sk)
+	if (pairp(r) && (!pairp(alHead(r))) && (alHead(r) == andOp)) {
+		return []any{alTail(r), nextPrev, alTail(sk)}
+	} else {
+		return nil
+	}
+}
+
+// Match `i64.const 3; i64.shl; [i64.const 8*K; i64.add/sub;] i64.const 3; i64.shr_s` right after a 32-bit or
+// narrower i64 producer (`i64.extend_i32_{s,u}` or `i64.load{8,16,32}_{s,u}`), unscaling `8*K -> K` (saving 6+ B).
+func xaBeWasmPeepNarrowUnscale(afterProd any, accProd any) any {
+	sk1 := xaObjWasmPpSkipDbg(afterProd, accProd)
+	r1 := alHead(sk1)
+	if (!(pairp(r1) &&
+		(!pairp(alHead(r1))) &&
+		(alHead(r1) == 66) &&
+		pairp(alTail(r1)) &&
+		(!pairp(alHead(alTail(r1)))) &&
+		(alHead(alTail(r1)) == 3))) {
+		return nil
+	} else {
+		sk2 := xaObjWasmPpSkipDbg(alTail(alTail(r1)), alTail(sk1))
+		r2 := alHead(sk2)
+		if (!(pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 134))) {
+			return nil
+		} else {
+			sk3 := xaObjWasmPpSkipDbg(alTail(r2), alTail(sk2))
+			r3 := alHead(sk3)
+			if (!(pairp(r3) && (!pairp(alHead(r3))) && (alHead(r3) == 66) && pairp(alTail(r3)))) {
+				return nil
+			} else {
+				sl := xaBeWasmPeepSleb(alTail(r3), 0, 1)
+				cv := alHead(sl)
+				sk4 := xaObjWasmPpSkipDbg(alTail(sl), alTail(sk3))
+				r4 := alHead(sk4)
+				if (alEqual(cv, 3) && pairp(r4) && (!pairp(alHead(r4))) && (alHead(r4) == 135)) {
+					return []any{alTail(r4), nil, alTail(sk4)}
+				} else if (numberp(cv) &&
+					(cv >= -2147483648) &&
+					(cv <= 2147483640) &&
+					((cv & 7) == 0) &&
+					pairp(r4) &&
+					(!pairp(alHead(r4))) &&
+					((alHead(r4) == 124) || (alHead(r4) == 125))) {
+					aop := alHead(r4)
+					sk5 := xaObjWasmPpSkipDbg(alTail(r4), alTail(sk4))
+					r5 := alHead(sk5)
+					if (!(pairp(r5) &&
+						(!pairp(alHead(r5))) &&
+						(alHead(r5) == 66) &&
+						pairp(alTail(r5)) &&
+						(!pairp(alHead(alTail(r5)))) &&
+						(alHead(alTail(r5)) == 3))) {
+						return nil
+					} else {
+						sk6 := xaObjWasmPpSkipDbg(alTail(alTail(r5)), alTail(sk5))
+						r6 := alHead(sk6)
+						if (pairp(r6) && (!pairp(alHead(r6))) && (alHead(r6) == 135)) {
+							k := alShr(cv, 3)
+							a1 := func() any { if (k == 0) { return alTail(sk6) }; return alCons(aop, xaObjWasmI64Const(k, alTail(sk6))) }()
+							return []any{alTail(r6), nil, a1}
+						} else {
+							return nil
+						}
+					}
+				} else {
+					return nil
+				}
+			}
+		}
 	}
 }
 

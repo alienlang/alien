@@ -4012,6 +4012,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
                 xrt_aln_script(Repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
                 EnvS
             ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "zero-gap-codegen",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "zerogapcg",
+                xrt_aln_script(Repo, "tests/multi_target/zero_gap_codegen_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 

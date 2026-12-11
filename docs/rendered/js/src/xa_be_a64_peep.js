@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -896,6 +896,73 @@ function xaBeA64PeepPostCpStep(ins, copyM) {
 }
 
 /**
+ * Unscale narrow-load tagged-shift roundtrip `(load32/16/8 d ...); (ubfm d d 61 60); (add-i/sub-i d d 8*K); (sbfm d d 3 63)`
+ * into `(load d ...); (add-i/sub-i d d K)` (exact: 32-bit/narrow values cannot overflow bit 63 under `lsl #3 + imm12`).
+ */
+// local
+function xaBeA64PeepUnscaleNarrow(ins, rest) {
+  const op = head(ins);
+  if ((!(al_truthy((() => {
+      switch (op) {
+        case sym("ldrsw-x"):
+        case sym("ldursw-x"):
+        case sym("ldrsw-rx"):
+        case sym("ldr-w"):
+        case sym("ldur-w"):
+        case sym("ldr-rw"):
+        case sym("ldr-h"):
+        case sym("ldur-h"):
+        case sym("ldr-rh"):
+        case sym("ldrsh-x"):
+        case sym("ldursh-x"):
+        case sym("ldrsh-rx"):
+        case sym("ldr-b"):
+        case sym("ldur-b"):
+        case sym("ldr-rb"):
+        case sym("ldrsb-x"):
+        case sym("ldursb-x"):
+        case sym("ldrsb-rx"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()) &&
+    pairp(rest) &&
+    pairp(tail(rest)) &&
+    pairp(tail(tail(rest)))))) {
+    return null;
+  } else {
+    const d = nth(1n, ins);
+    const i1 = nth(0n, rest);
+    const i2 = nth(1n, rest);
+    const i3 = nth(2n, rest);
+    if ((numberp(d) &&
+      (d < 29n) &&
+      al_equal(i1, [sym("ubfm"), d, d, 61n, 60n]) &&
+      (al_eq(head(i2), sym("add-i")) || al_eq(head(i2), sym("sub-i"))) &&
+      al_equal(nth(1n, i2), d) &&
+      al_equal(nth(2n, i2), d) &&
+      numberp(nth(3n, i2)) &&
+      ((nth(3n, i2) & 7n) === 0n) &&
+      al_equal(i3, [sym("sbfm"), d, d, 3n, 63n]))) {
+      const k = (nth(3n, i2) >> 3n);
+      const tail_2 = tail(tail(tail(rest)));
+      if ((k === 0n)) {
+        return cons(ins, tail_2);
+      } else {
+        return cons(ins, cons([head(i2), d, d, k], tail_2));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
  * Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
  * frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
  */
@@ -1090,6 +1157,8 @@ function xaBeA64PeepPostLoopEx(xs, refM, flagM, backM, x16OkP, copyM, acc, chg) 
     } else if (((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
       (!(xaBeA64PeepFoldShiftAluEx(ins, ins1, tail(rest)) === null)))) {
       return xaBeA64PeepPostLoopEx(cons(xaBeA64PeepFoldShiftAluEx(ins, ins1, tail(rest)), tail(rest)), refM, flagM, backM, x16OkP, copyM, acc, true);
+    } else if ((!(xaBeA64PeepUnscaleNarrow(ins, rest) === null))) {
+      return xaBeA64PeepPostLoopEx(xaBeA64PeepUnscaleNarrow(ins, rest), refM, flagM, backM, x16OkP, copyM, acc, true);
     } else if (((!(al_eq(op, sym("movk")))) &&
       al_truthy(xaBeA64PeepSingleGprDefP(op)) &&
       (!(xaBeA64PeepTryRetarget(ins, rest) === null)))) {
@@ -2361,6 +2430,14 @@ function xaBeA64HcImmWeight(op, idx, c) {
     if (((c >= 0n) && (c <= 4095n))) {
       return 0n;
     } else if (((c >= -4095n) && (c < 0n) && (!(al_equal(op, "l.sub") && (idx === 0n))))) {
+      return 0n;
+    } else if (((c < 0n) || (c > 65535n))) {
+      return 6n;
+    } else {
+      return 2n;
+    }
+  } else if ((al_equal(op, "l.and") || al_equal(op, "l.or") || al_equal(op, "l.xor"))) {
+    if ((al_equal(c, 0n) || al_equal(c, -1n) || (!(xaBeA64EncodeBitmask(c) === null)))) {
       return 0n;
     } else if (((c < 0n) || (c > 65535n))) {
       return 6n;

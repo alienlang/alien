@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9]).
+-export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3]).
 
 %% `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 xa_be_x64_peep_arm_11_12(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, ConstM, LastFlags, BackM, EdgeCm, Acc) ->
@@ -3421,6 +3421,270 @@ xa_be_x64_lv_shl_cmp_chain(R, K, Mask, Xs, Ls, LblToBid, LiveInM, N, Acc) ->
             end
     end.
 
+%% Return written-GPR bitmask for pure store-free/call-free GPR op inside a cold negative-index stub, or -1 if disallowed.
+% local
+xa_be_x64_cc_stub_w(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 22; AlCase_1 =:= 28 -> 0;
+        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 4; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 14; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 141; AlCase_2 =:= 148; AlCase_2 =:= 163 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
+        140 -> al_wrap((1 bsl (al_nth(2, Ins) band 63)));
+        _ -> -1
+    end.
+
+%% Walk at most `lim` pure ops after `(5/6 cc L_cold)` to find an immediate local label `(0 L_ret)` and return `(L_ret . wmask)`.
+% local
+xa_be_x64_cc_bridge(Xs, Lim, Wmask) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Lim < 0)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case (Op =:= 0) of
+                true -> case al_truthy(xa_be_x64_peep_local_lbl_p(al_car(al_cdr(Ins)))) of
+                    true -> al_cons(al_car(al_cdr(Ins)), Wmask);
+                    false -> nil
+                end;
+                false -> case (Lim =:= 0) of
+                    true -> nil;
+                    false -> W = xa_be_x64_cc_stub_w(Ins),
+                    case (W < 0) of
+                        true -> nil;
+                        false -> xa_be_x64_cc_bridge(al_cdr(Xs), al_wrap((Lim - 1)), (Wmask bor W))
+                    end
+                end
+            end
+    end.
+
+%% Walk at most `lim` pure store-free/call-free ops from `(0 L_cold)` to its return jump `(5/6/7 ... L_ret)`.
+% local
+xa_be_x64_cc_stub_end(Xs, Lim, Wmask) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Lim =< 0)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case (((Op =:= 5) orelse (Op =:= 6)) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(2, Ins)))) of
+                true -> al_cons(al_nth(2, Ins), Wmask);
+                false -> case ((Op =:= 7) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_car(al_cdr(Ins))))) of
+                    true -> al_cons(al_car(al_cdr(Ins)), Wmask);
+                    false -> W = xa_be_x64_cc_stub_w(Ins),
+                    case (W < 0) of
+                        true -> nil;
+                        false -> xa_be_x64_cc_stub_end(al_cdr(Xs), al_wrap((Lim - 1)), (Wmask bor W))
+                    end
+                end
+            end
+    end.
+
+%% Single linear scan collecting label positions, no-fallthrough flags, jump counts, bridges, and pure cold stubs.
+% local
+xa_be_x64_cc_scan(Xs, Idx, PrevNf, PosM, NfM, JcntM, BadM, BrM, StM) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_vec([PosM, NfM, JcntM, BadM, BrM, StM]);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case ((Op =:= 60) orelse (Op =:= 46)) of
+                true -> nil;
+                false -> case (Op =:= 0) of
+                    true -> Lbl = al_car(al_cdr(Ins)),
+                    Pm1 = al_put(PosM, Lbl, Idx),
+                    Nf1 = case al_truthy(PrevNf) of
+                        true -> al_put(NfM, Lbl, true);
+                        false -> NfM
+                    end,
+                    St1 = case (al_truthy(PrevNf) andalso al_truthy(xa_be_x64_peep_local_lbl_p(Lbl))) of
+                        true ->
+                            Se = xa_be_x64_cc_stub_end(R1, 8, 0),
+                            case (Se =:= nil orelse Se =:= []) of
+                                true -> StM;
+                                false -> al_put(StM, Lbl, Se)
+                            end;
+                        false -> StM
+                    end,
+                    xa_be_x64_cc_scan(R1, al_wrap((Idx + 1)), nil, Pm1, Nf1, JcntM, BadM, BrM, St1);
+                    false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                        true -> Tgt = al_nth(2, Ins),
+                        Jc1 = al_put(JcntM, Tgt, al_wrap((case maps:is_key(Tgt, JcntM) of
+    true -> maps:get(Tgt, JcntM, nil);
+    false -> 0
+end + 1))),
+                        Br1 = case (al_truthy(xa_be_x64_peep_local_lbl_p(Tgt)) andalso (not maps:is_key(Tgt, BrM))) of
+                            true ->
+                                B = xa_be_x64_cc_bridge(R1, 4, 0),
+                                case (B =:= nil orelse B =:= []) of
+                                    true -> BrM;
+                                    false -> al_put(BrM, Tgt, B)
+                                end;
+                            false -> BrM
+                        end,
+                        xa_be_x64_cc_scan(R1, al_wrap((Idx + 1)), nil, PosM, NfM, Jc1, BadM, Br1, StM);
+                        false -> case (Op =:= 7) of
+                            true -> Tgt_1 = al_car(al_cdr(Ins)),
+                            xa_be_x64_cc_scan(
+                                R1,
+                                al_wrap((Idx + 1)),
+                                true,
+                                PosM,
+                                NfM,
+                                al_put(JcntM, Tgt_1, al_wrap((case maps:is_key(Tgt_1, JcntM) of
+                                    true -> maps:get(Tgt_1, JcntM, nil);
+                                    false -> 0
+                                end + 1))),
+                                BadM,
+                                BrM,
+                                StM
+                            );
+                            false -> case ((Op =:= 8) orelse (Op =:= 9) orelse (Op =:= 17) orelse (Op =:= 47)) of
+                                true -> xa_be_x64_cc_scan(
+                                    R1,
+                                    al_wrap((Idx + 1)),
+                                    (Op =:= 8),
+                                    PosM,
+                                    NfM,
+                                    JcntM,
+                                    al_put(BadM, al_car(al_cdr(Ins)), true),
+                                    BrM,
+                                    StM
+                                );
+                                false -> case ((Op =:= 15) orelse (Op =:= 16)) of
+                                    true -> xa_be_x64_cc_scan(
+                                        R1,
+                                        al_wrap((Idx + 1)),
+                                        nil,
+                                        PosM,
+                                        NfM,
+                                        JcntM,
+                                        al_put(BadM, al_nth(2, Ins), true),
+                                        BrM,
+                                        StM
+                                    );
+                                    false -> xa_be_x64_cc_scan(R1, al_wrap((Idx + 1)), (Op =:= 21), PosM, NfM, JcntM, BadM, BrM, StM)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Populate `pred-m` with `('cold-clob . mask)` for every cold-return diamond label `L_ret` proved store-free.
+% local
+xa_be_x64_cc_fill(Ks, PosM, NfM, JcntM, BadM, BrM, StM, Ref0, PredM) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> PredM;
+        false ->
+            Lc = al_car(Ks),
+            Se = maps:get(Lc, StM, nil),
+            Lr = al_car(Se),
+            Br = maps:get(Lc, BrM, nil),
+            case (maps:is_key(Lc, NfM) andalso
+                (maps:get(Lc, JcntM, nil) =:= 1) andalso
+                (not maps:is_key(Lc, BadM)) andalso
+                (not maps:is_key(Lc, Ref0)) andalso
+                (not (Br =:= nil orelse Br =:= [])) andalso
+                (al_car(Br) =:= Lr) andalso
+                (maps:get(Lr, JcntM, nil) =:= 1) andalso
+                (not maps:is_key(Lr, BadM)) andalso
+                (not maps:is_key(Lr, Ref0)) andalso
+                maps:is_key(Lr, PosM) andalso
+                maps:is_key(Lc, PosM) andalso
+                (maps:get(Lr, PosM, nil) < maps:get(Lc, PosM, nil))) of
+                true ->
+                    xa_be_x64_cc_fill(
+                        al_cdr(Ks),
+                        PosM,
+                        NfM,
+                        JcntM,
+                        BadM,
+                        BrM,
+                        StM,
+                        Ref0,
+                        al_put(PredM, Lr, al_cons('cold-clob', (al_cdr(Se) bor al_cdr(Br))))
+                    );
+                false -> xa_be_x64_cc_fill(al_cdr(Ks), PosM, NfM, JcntM, BadM, BrM, StM, Ref0, PredM)
+            end
+    end.
+
+%% Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
+%% `slot-m` and `copy-m` across unmodified registers.
+xa_be_x64_peep_cold_clobs(Xs, Ref0, PredM) ->
+    R0 = case (Ref0 =:= nil orelse Ref0 =:= []) of
+        true -> #{};
+        false -> Ref0
+    end,
+    Pm = case (PredM =:= nil orelse PredM =:= []) of
+        true -> #{};
+        false -> PredM
+    end,
+    Sc = xa_be_x64_cc_scan(Xs, 0, nil, #{}, #{}, #{}, #{}, #{}, #{}),
+    case ((Sc =:= nil orelse Sc =:= []) orelse (al_len(al_at(Sc, 5)) =:= 0)) of
+        true -> Pm;
+        false ->
+            xa_be_x64_cc_fill(
+                maps:keys(al_at(Sc, 5)),
+                al_at(Sc, 0),
+                al_at(Sc, 1),
+                al_at(Sc, 2),
+                al_at(Sc, 3),
+                al_at(Sc, 4),
+                al_at(Sc, 5),
+                R0,
+                Pm
+            )
+    end.
+
+%% Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking).
+% local
+xa_be_x64_peep_cm_mask(Mask, Al, Acc) ->
+    case (Al =:= nil orelse Al =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Al),
+            xa_be_x64_peep_cm_mask(
+                Mask,
+                al_cdr(Al),
+                case (((Mask band al_wrap((1 bsl (al_car(P) band 63)))) =:= 0) andalso
+                    ((Mask band al_wrap((1 bsl (al_cdr(P) band 63)))) =:= 0)) of
+                    true -> al_cons(P, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Filter `slot-m` dropping any entry cached in a GPR in `mask`.
+% local
+xa_be_x64_peep_sm_mask(Mask, Al, Acc) ->
+    case (Al =:= nil orelse Al =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Al),
+            xa_be_x64_peep_sm_mask(
+                Mask,
+                al_cdr(Al),
+                case ((Mask band al_wrap((1 bsl (al_cdr(P) band 63)))) =:= 0) of
+                    true -> al_cons(P, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Drop every `copy-m` and `slot-m` entry mentioning any GPR bit set in `mask`, returning `(cm . sm)`.
+xa_be_x64_peep_kill_mask(Mask, Cm, Sm) ->
+    case (Mask =:= 0) of
+        true -> al_cons(Cm, Sm);
+        false ->
+            al_cons(case (Cm =:= nil orelse Cm =:= []) of
+    true -> nil;
+    false -> xa_be_x64_peep_cm_mask(Mask, Cm, nil)
+end, case (Sm =:= nil orelse Sm =:= []) of
+    true -> nil;
+    false -> xa_be_x64_peep_sm_mask(Mask, Sm, nil)
+end)
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -3429,6 +3693,8 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

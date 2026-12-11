@@ -45,16 +45,25 @@ func xaBeA64PeepAlHasCopyP(_ r: Int64, _ al: XaBeA64RegPairList) -> Bool {
     }
 }
 
-/// Remove all register-copy entries mentioning `r` as either destination or source (zero-alloc when absent).
-func xaBeA64PeepAlDelCopyLoop(_ r: Int64, _ al: XaBeA64RegPairList, _ acc: XaBeA64RegPairList) -> XaBeA64RegPairList {
+/// Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+func xaBeA64PeepAlDelCopyLoop(_ r: Int64, _ al: XaBeA64RegPairList, _ peer: Int64, _ acc: XaBeA64RegPairList) -> XaBeA64RegPairList {
     if al == nil {
         return acc
     } else {
         let p = al.0
         if (p.0 == r || p.1 == r) {
-            return xaBeA64PeepAlDelCopyLoop(r, al.1, acc)
+            let other = (p.0 == r ? p.1 : p.0)
+            if other == r {
+                return xaBeA64PeepAlDelCopyLoop(r, al.1, peer, acc)
+            } else if peer < 0 {
+                return xaBeA64PeepAlDelCopyLoop(r, al.1, other, acc)
+            } else if other == peer {
+                return xaBeA64PeepAlDelCopyLoop(r, al.1, peer, acc)
+            } else {
+                return xaBeA64PeepAlDelCopyLoop(r, al.1, peer, ((other, peer), acc))
+            }
         } else {
-            return xaBeA64PeepAlDelCopyLoop(r, al.1, (p, acc))
+            return xaBeA64PeepAlDelCopyLoop(r, al.1, peer, (p, acc))
         }
     }
 }
@@ -64,7 +73,7 @@ func xaBeA64PeepAlDelCopy(_ r: Int64, _ al: XaBeA64RegPairList, _ acc: XaBeA64Re
     if (acc == nil && !(xaBeA64PeepAlHasCopyP(r, al))) {
         return al
     } else {
-        return xaBeA64PeepAlDelCopyLoop(r, al, acc)
+        return xaBeA64PeepAlDelCopyLoop(r, al, -1, acc)
     }
 }
 

@@ -7927,6 +7927,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto r1 = al_head(sk1);
   if (!(al_is_pair(r1) && (!al_is_pair(al_head(r1))))) {
     return nullptr;
+  } else if (al_head(r1) == int64_t{167}) {
+    return al_cons(al_tail(r1), al_cons(nullptr, al_tail(sk1)));
   } else if (al_head(r1) == int64_t{80}) {
     return al_cons(al_tail(r1), al_cons(al_sym("eqz"), al_cons(int64_t{69}, al_tail(sk1))));
   } else if ((al_head(r1) == int64_t{66}) &&

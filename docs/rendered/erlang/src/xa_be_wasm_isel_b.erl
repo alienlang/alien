@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params_loop/6, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3]).
+-export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params_loop/6, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3, xa_be_wasm_peep_dead_rw/6, xa_be_wasm_peep_and_id/4, xa_be_wasm_peep_narrow_unscale/2]).
 
 %% True when outlined shadow-frame prologue/epilogue helpers may be emitted strictly as a matched pair.
 %% Disabled for functions with catch/try handlers (`has-hnd`) so `$fp`/`tprev` always use local-based restoration.
@@ -2469,6 +2469,163 @@ xa_be_wasm_v_wide_p(Op, Args, Dsts) ->
             true -> true;
             false -> xa_be_wasm_v_wide_dsts_p(Dsts)
         end
+    end.
+
+%% Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L`, self-copy `local.get L; local.set L`,
+%% dead `local.tee L` (0 gets), and turn dead `local.set L` into `drop`.
+xa_be_wasm_peep_dead_rw(Xs, Np, Gc, Sc, Tc, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_pairp(al_car(Xs)) of
+            true -> xa_be_wasm_peep_dead_rw(al_cdr(Xs), Np, Gc, Sc, Tc, al_cons(al_car(Xs), Acc));
+            false -> case (al_car(Xs) =:= 34) of
+                true -> R1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                Idx = al_car(R1),
+                case ((Idx >= Np) andalso al_null(maps:get(Idx, Gc, nil))) of
+                    true -> xa_be_wasm_peep_dead_rw(al_cdr(R1), Np, Gc, Sc, Tc, Acc);
+                    false ->
+                        Cp = xa_obj_wasm_pp_copy_imm(34, al_cdr(Xs), al_cons(34, Acc)),
+                        xa_be_wasm_peep_dead_rw(al_car(Cp), Np, Gc, Sc, Tc, al_cdr(Cp))
+                end;
+                false -> case (al_car(Xs) =:= 32) of
+                    true -> R1_1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                    Idx_1 = al_car(R1_1),
+                    Sk = xa_obj_wasm_pp_skip_dbg(al_cdr(R1_1), Acc),
+                    R2 = al_car(Sk),
+                    case ((is_list(R2) andalso R2 =/= []) andalso
+                        (not al_pairp(al_car(R2))) andalso
+                        (al_car(R2) =:= 33) andalso
+                        (al_car(xa_obj_wasm_pp_uleb(al_cdr(R2), 0, 1)) =:= Idx_1)) of
+                        true -> xa_be_wasm_peep_dead_rw(al_cdr(xa_obj_wasm_pp_uleb(al_cdr(R2), 0, 1)), Np, Gc, Sc, Tc, al_cdr(Sk));
+                        false ->
+                            Cp_1 = xa_obj_wasm_pp_copy_imm(32, al_cdr(Xs), al_cons(32, Acc)),
+                            xa_be_wasm_peep_dead_rw(al_car(Cp_1), Np, Gc, Sc, Tc, al_cdr(Cp_1))
+                    end;
+                    false -> case (al_car(Xs) =:= 33) of
+                        true -> R1_2 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                        Idx_2 = al_car(R1_2),
+                        Rest = al_cdr(R1_2),
+                        case ((Idx_2 >= Np) andalso
+                            al_null(maps:get(Idx_2, Gc, nil)) andalso
+                            al_null(maps:get(Idx_2, Tc, nil))) of
+                            true -> xa_be_wasm_peep_dead_rw(Rest, Np, Gc, Sc, Tc, al_cons(26, Acc));
+                            false -> case ((Idx_2 >= Np) andalso
+                                (maps:get(Idx_2, Sc, nil) =:= 1) andalso
+                                (maps:get(Idx_2, Gc, nil) =:= 1) andalso
+                                al_null(maps:get(Idx_2, Tc, nil))) of
+                                true -> Sk_1 = xa_obj_wasm_pp_skip_dbg(Rest, Acc),
+                                Rest2 = al_car(Sk_1),
+                                case ((is_list(Rest2) andalso Rest2 =/= []) andalso
+                                    (not al_pairp(al_car(Rest2))) andalso
+                                    (al_car(Rest2) =:= 32)) of
+                                    true ->
+                                        R2_1 = xa_obj_wasm_pp_uleb(al_cdr(Rest2), 0, 1),
+                                        case (al_car(R2_1) =:= Idx_2) of
+                                            true -> xa_be_wasm_peep_dead_rw(al_cdr(R2_1), Np, Gc, Sc, Tc, al_cdr(Sk_1));
+                                            false ->
+                                                Cp_2 = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
+                                                xa_be_wasm_peep_dead_rw(al_car(Cp_2), Np, Gc, Sc, Tc, al_cdr(Cp_2))
+                                        end;
+                                    false ->
+                                        Cp_3 = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
+                                        xa_be_wasm_peep_dead_rw(al_car(Cp_3), Np, Gc, Sc, Tc, al_cdr(Cp_3))
+                                end;
+                                false -> Cp_4 = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
+                                xa_be_wasm_peep_dead_rw(al_car(Cp_4), Np, Gc, Sc, Tc, al_cdr(Cp_4))
+                            end
+                        end;
+                        false -> Cp_5 = xa_obj_wasm_pp_copy_imm(al_car(Xs), al_cdr(Xs), al_cons(al_car(Xs), Acc)),
+                        xa_be_wasm_peep_dead_rw(al_car(Cp_5), Np, Gc, Sc, Tc, al_cdr(Cp_5))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Fold identity `i32.const 1; i32.and` (after bool), `i32.const -1; i32.and`, or `i64.const -1; i64.and`.
+xa_be_wasm_peep_and_id(AndOp, NextPrev, Rest, Acc) ->
+    Sk = xa_obj_wasm_pp_skip_dbg(Rest, Acc),
+    R = al_car(Sk),
+    case ((is_list(R) andalso R =/= []) andalso (not al_pairp(al_car(R))) andalso (al_car(R) =:= AndOp)) of
+        true -> [al_cdr(R), NextPrev, al_cdr(Sk)];
+        false -> nil
+    end.
+
+%% Match `i64.const 3; i64.shl; [i64.const 8*K; i64.add/sub;] i64.const 3; i64.shr_s` right after a 32-bit or
+%% narrower i64 producer (`i64.extend_i32_{s,u}` or `i64.load{8,16,32}_{s,u}`), unscaling `8*K -> K` (saving 6+ B).
+xa_be_wasm_peep_narrow_unscale(AfterProd, AccProd) ->
+    Sk1 = xa_obj_wasm_pp_skip_dbg(AfterProd, AccProd),
+    R1 = al_car(Sk1),
+    case (not ((is_list(R1) andalso R1 =/= []) andalso
+        (not al_pairp(al_car(R1))) andalso
+        (al_car(R1) =:= 66) andalso
+        al_pairp(al_cdr(R1)) andalso
+        (not al_pairp(al_car(al_cdr(R1)))) andalso
+        (al_car(al_cdr(R1)) =:= 3))) of
+        true -> nil;
+        false ->
+            Sk2 = xa_obj_wasm_pp_skip_dbg(al_cdr(al_cdr(R1)), al_cdr(Sk1)),
+            R2 = al_car(Sk2),
+            case (not ((is_list(R2) andalso R2 =/= []) andalso
+                (not al_pairp(al_car(R2))) andalso
+                (al_car(R2) =:= 134))) of
+                true -> nil;
+                false ->
+                    Sk3 = xa_obj_wasm_pp_skip_dbg(al_cdr(R2), al_cdr(Sk2)),
+                    R3 = al_car(Sk3),
+                    case (not ((is_list(R3) andalso R3 =/= []) andalso
+                        (not al_pairp(al_car(R3))) andalso
+                        (al_car(R3) =:= 66) andalso
+                        al_pairp(al_cdr(R3)))) of
+                        true -> nil;
+                        false ->
+                            Sl = xa_be_wasm_peep_sleb(al_cdr(R3), 0, 1),
+                            Cv = al_car(Sl),
+                            Sk4 = xa_obj_wasm_pp_skip_dbg(al_cdr(Sl), al_cdr(Sk3)),
+                            R4 = al_car(Sk4),
+                            case ((Cv =:= 3) andalso
+                                (is_list(R4) andalso R4 =/= []) andalso
+                                (not al_pairp(al_car(R4))) andalso
+                                (al_car(R4) =:= 135)) of
+                                true -> [al_cdr(R4), nil, al_cdr(Sk4)];
+                                false -> case (is_number(Cv) andalso
+                                    (Cv >= -2147483648) andalso
+                                    (Cv =< 2147483640) andalso
+                                    ((Cv band 7) =:= 0) andalso
+                                    (is_list(R4) andalso R4 =/= []) andalso
+                                    (not al_pairp(al_car(R4))) andalso
+                                    ((al_car(R4) =:= 124) orelse (al_car(R4) =:= 125))) of
+                                    true -> Aop = al_car(R4),
+                                    Sk5 = xa_obj_wasm_pp_skip_dbg(al_cdr(R4), al_cdr(Sk4)),
+                                    R5 = al_car(Sk5),
+                                    case (not ((is_list(R5) andalso R5 =/= []) andalso
+                                        (not al_pairp(al_car(R5))) andalso
+                                        (al_car(R5) =:= 66) andalso
+                                        al_pairp(al_cdr(R5)) andalso
+                                        (not al_pairp(al_car(al_cdr(R5)))) andalso
+                                        (al_car(al_cdr(R5)) =:= 3))) of
+                                        true -> nil;
+                                        false ->
+                                            Sk6 = xa_obj_wasm_pp_skip_dbg(al_cdr(al_cdr(R5)), al_cdr(Sk5)),
+                                            R6 = al_car(Sk6),
+                                            case ((is_list(R6) andalso R6 =/= []) andalso
+                                                (not al_pairp(al_car(R6))) andalso
+                                                (al_car(R6) =:= 135)) of
+                                                true ->
+                                                    K = (Cv bsr 3),
+                                                    A1 = case (K =:= 0) of
+                                                        true -> al_cdr(Sk6);
+                                                        false -> al_cons(Aop, xa_obj_wasm_i64_const(K, al_cdr(Sk6)))
+                                                    end,
+                                                    [al_cdr(R6), nil, A1];
+                                                false -> nil
+                                            end
+                                    end;
+                                    false -> nil
+                                end
+                            end
+                    end
+            end
     end.
 
 %% Alien semantics helpers
