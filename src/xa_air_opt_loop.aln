@@ -359,6 +359,7 @@
       ((xa-air-opt-loop-len-fact-p (xa-air-opt-licm-facts-of (nth 1 n) (vec-ref fx 2)) lp fx) t)
       ((null ni) nil)
       ((or (xa-air-opt-loop-len-load-p nop nargs fx)
+           (xa-air-opt-loop-hoisted-len-p (nth 1 n) nop nargs lp fx)
            (not (null (xa-air-opt-loop-stable-len-hp nop nargs lp fx (xa-air-opt-loop-identity-am lp fx)))))
        t)
       (t (and (fx= d 0) (equal nop "l.shl") (fx= (xa-list-len nargs) 2) (xa-air-opt-licm-var-p (nth 0 nargs))
