@@ -11,7 +11,7 @@
   (let ((r (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--target" "wasm32-web" "--lib"
                               "--strict-types" "--strict-c-abi"
                               "--wasm-min-pages" "16" "--wasm-max-pages" "8192"
-                              "--wasm-strip"
+                              "--wasm-strip" "--wasm-compact"
                               "--file" "lib/media_ffi_full_wasm.aln"
                               "--out-obj" out-wasm) "")))
     (if (not (= (at r 0) 0))
