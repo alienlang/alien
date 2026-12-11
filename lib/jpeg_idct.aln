@@ -5,7 +5,7 @@
 
 (module jpeg_idct
   (export zz-to-nat idct-dc-only-i32 idct-st-pass1 idct-st-pass1-4
-          idct-row-i32 idct-row4-i32 idct-pass2-st-i32 idct-pass2-st-4-i32)
+          idct-row-i32 idct-row4-i32 idct-pass2-st-i32 idct-pass2-st-4-i32 idct-full-8x8-i32!)
 
   ;; Maps JPEG zigzag index k (0..63) to natural 8x8 row-major index (r * 8 + c).
   (def zz-to-nat ((k i64)) -> i64
@@ -61,9 +61,46 @@
            (w (pack4-i32-m v v v v)))
       (fill8x2-loop dst base4 stride4 0 w)))
 
-  ;; Pass 1 no-op shim: full 8x8 blocks run fused R5 SIMD i32-vec-jpeg-idct8x8 in idct-pass2-st-i32.
+  ;; Pass 1 operating in-place on state vector st: reads st[16..79], writes workspace st[80..143].
   (def idct-st-pass1 ((st !i64-vec) (c i64)) -> !i64-vec
-    st)
+    (if (fx>= c 8)
+      st
+      (let* ((sc (fx+ 16 c))
+             (d0 (i64-vec-ref st sc)) (d1 (i64-vec-ref st (fx+ sc 8)))
+             (d2 (i64-vec-ref st (fx+ sc 16))) (d3 (i64-vec-ref st (fx+ sc 24)))
+             (d4 (i64-vec-ref st (fx+ sc 32))) (d5 (i64-vec-ref st (fx+ sc 40)))
+             (d6 (i64-vec-ref st (fx+ sc 48))) (d7 (i64-vec-ref st (fx+ sc 56)))
+             (wb (fx+ 80 c)))
+        (if (fx= (fxor (fxor (fxor d1 d2) (fxor d3 d4)) (fxor (fxor d5 d6) d7)) 0)
+          (let ((dc (fxshl d0 2)))
+            (idct-st-pass1 (store-col8-m st wb dc dc dc dc dc dc dc dc) (fx+ c 1)))
+          (let* ((z1 (fx* (fx+ d2 d6) 4433))
+                 (tmp2 (fx+ z1 (fx* d6 -15137)))
+                 (tmp3 (fx+ z1 (fx* d2 6270)))
+                 (tmp0 (fxshl (fx+ d0 d4) 13))
+                 (tmp1 (fxshl (fx- d0 d4) 13))
+                 (tmp10 (fx+ tmp0 tmp3))
+                 (tmp13 (fx- tmp0 tmp3))
+                 (tmp11 (fx+ tmp1 tmp2))
+                 (tmp12 (fx- tmp1 tmp2))
+                 (oz1 (fx+ d7 d1)) (oz2 (fx+ d5 d3)) (oz3 (fx+ d7 d3)) (oz4 (fx+ d5 d1))
+                 (oz5 (fx* (fx+ oz3 oz4) 9633))
+                 (m0 (fx* d7 2446)) (m1 (fx* d5 16819)) (m2 (fx* d3 25172)) (m3 (fx* d1 12299))
+                 (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+                 (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+                 (s0 (fx+ m0 (fx+ mz1 mz3))) (s1 (fx+ m1 (fx+ mz2 mz4)))
+                 (s2 (fx+ m2 (fx+ mz2 mz3))) (s3 (fx+ m3 (fx+ mz1 mz4))))
+            (idct-st-pass1
+              (store-col8-m st wb
+                            (fxshr (fx+ (fx+ tmp10 s3) 1024) 11)
+                            (fxshr (fx+ (fx+ tmp11 s2) 1024) 11)
+                            (fxshr (fx+ (fx+ tmp12 s1) 1024) 11)
+                            (fxshr (fx+ (fx+ tmp13 s0) 1024) 11)
+                            (fxshr (fx+ (fx- tmp13 s0) 1024) 11)
+                            (fxshr (fx+ (fx- tmp12 s1) 1024) 11)
+                            (fxshr (fx+ (fx- tmp11 s2) 1024) 11)
+                            (fxshr (fx+ (fx- tmp10 s3) 1024) 11))
+              (fx+ c 1)))))))
 
   ;; Sparse 4x4 Pass 1 for blocks with max-k <= 9 (rows 4..7 and cols 4..7 guaranteed zero; bit-exact with full Pass 1).
   (def idct-st-pass1-4 ((st !i64-vec) (c i64)) -> !i64-vec
@@ -163,11 +200,67 @@
              ((d1 !i32-vec) (i32-vec-set dst off4 (pack4-i32-m p0 p1 p2 p3))))
         (i32-vec-set d1 (fx+ off4 1) (pack4-i32-m p4 p5 p6 p7)))))
 
-  ;; Full 8x8 IDCT reading natural-order coefficients st[16..79] into packed i32-vec dst via R5 SIMD leaf.
+  ;; Zero-spill 5-arg Pass 2 loop over all 8 rows reading st[80..143] into packed i32-vec dst (all args in registers).
   (def idct-pass2-st-i32 ((st &i64-vec) (dst !i32-vec) (off4 i64) (stride4 i64) (r i64)) -> !i32-vec
-    (if (fx= r 0)
+    (if (fx>= r 8)
+      dst
+      (let* ((rb (fx+ 80 (fxshl r 3)))
+             (w0 (i64-vec-ref st rb)) (w1 (i64-vec-ref st (fx+ rb 1)))
+             (w2 (i64-vec-ref st (fx+ rb 2))) (w3 (i64-vec-ref st (fx+ rb 3)))
+             (w4 (i64-vec-ref st (fx+ rb 4))) (w5 (i64-vec-ref st (fx+ rb 5)))
+             (w6 (i64-vec-ref st (fx+ rb 6))) (w7 (i64-vec-ref st (fx+ rb 7))))
+        (if (fx= (fxor (fxor (fxor w1 w2) (fxor w3 w4)) (fxor (fxor w5 w6) w7)) 0)
+          (let* ((v (clamp255-m (fx+ 128 (fxshr (fx+ w0 16) 5))))
+                 (pw (pack4-i32-m v v v v))
+                 ((d1 !i32-vec) (i32-vec-set dst off4 pw)))
+            (idct-pass2-st-i32 st (i32-vec-set d1 (fx+ off4 1) pw) (fx+ off4 stride4) stride4 (fx+ r 1)))
+          (let* ((z1 (fx* (fx+ w2 w6) 4433))
+                 (tmp2 (fx+ z1 (fx* w6 -15137)))
+                 (tmp3 (fx+ z1 (fx* w2 6270)))
+                 (tmp0 (fxshl (fx+ w0 w4) 13))
+                 (tmp1 (fxshl (fx- w0 w4) 13))
+                 (tmp10 (fx+ tmp0 tmp3)) (tmp13 (fx- tmp0 tmp3))
+                 (tmp11 (fx+ tmp1 tmp2)) (tmp12 (fx- tmp1 tmp2))
+                 (oz1 (fx+ w7 w1)) (oz2 (fx+ w5 w3)) (oz3 (fx+ w7 w3)) (oz4 (fx+ w5 w1))
+                 (oz5 (fx* (fx+ oz3 oz4) 9633))
+                 (m0 (fx* w7 2446)) (m1 (fx* w5 16819)) (m2 (fx* w3 25172)) (m3 (fx* w1 12299))
+                 (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+                 (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+                 (s0 (fx+ m0 (fx+ mz1 mz3))) (s1 (fx+ m1 (fx+ mz2 mz4)))
+                 (s2 (fx+ m2 (fx+ mz2 mz3))) (s3 (fx+ m3 (fx+ mz1 mz4)))
+                 (p0 (clamp255-m (fx+ 128 (fxshr (fx+ (fx+ tmp10 s3) 131072) 18))))
+                 (p1 (clamp255-m (fx+ 128 (fxshr (fx+ (fx+ tmp11 s2) 131072) 18))))
+                 (p2 (clamp255-m (fx+ 128 (fxshr (fx+ (fx+ tmp12 s1) 131072) 18))))
+                 (p3 (clamp255-m (fx+ 128 (fxshr (fx+ (fx+ tmp13 s0) 131072) 18))))
+                 (p4 (clamp255-m (fx+ 128 (fxshr (fx+ (fx- tmp13 s0) 131072) 18))))
+                 (p5 (clamp255-m (fx+ 128 (fxshr (fx+ (fx- tmp12 s1) 131072) 18))))
+                 (p6 (clamp255-m (fx+ 128 (fxshr (fx+ (fx- tmp11 s2) 131072) 18))))
+                 (p7 (clamp255-m (fx+ 128 (fxshr (fx+ (fx- tmp10 s3) 131072) 18))))
+                 ((d1 !i32-vec) (i32-vec-set dst off4 (pack4-i32-m p0 p1 p2 p3))))
+            (idct-pass2-st-i32 st (i32-vec-set d1 (fx+ off4 1) (pack4-i32-m p4 p5 p6 p7))
+                               (fx+ off4 stride4) stride4 (fx+ r 1)))))))
+
+  ;; Fast 8-at-a-time check that all 64 coefficients st[16..79] lie within [-1073741824, 1073741823] (safe for R5 i32 domain).
+  (def- idct-st-i32-ok? ((st &i64-vec) (i i64) (acc i64)) -> bool
+    (if (fx>= i 80)
+      (fx= (fxand acc -2147483648) 0)
+      (let* ((a0 (fxor (fx+ (i64-vec-ref st i) 1073741824) (fx+ (i64-vec-ref st (fx+ i 1)) 1073741824)))
+             (a1 (fxor (fx+ (i64-vec-ref st (fx+ i 2)) 1073741824) (fx+ (i64-vec-ref st (fx+ i 3)) 1073741824)))
+             (a2 (fxor (fx+ (i64-vec-ref st (fx+ i 4)) 1073741824) (fx+ (i64-vec-ref st (fx+ i 5)) 1073741824)))
+             (a3 (fxor (fx+ (i64-vec-ref st (fx+ i 6)) 1073741824) (fx+ (i64-vec-ref st (fx+ i 7)) 1073741824))))
+        (idct-st-i32-ok? st (fx+ i 8) (fxor acc (fxor (fxor a0 a1) (fxor a2 a3)))))))
+
+  ;; Copies st[16..79] into a fresh 144-word scratch vector for the rare 61-bit overflow scalar fallback.
+  (def- copy-st-coeffs ((st &i64-vec) (buf !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 80) buf (copy-st-coeffs st (i64-vec-set buf i (i64-vec-ref st i)) (fx+ i 1))))
+
+  ;; Fused full 8x8 IDCT from st[16..79] into packed i32-vec dst: uses R5 SIMD when within [-2^30, 2^30-1],
+  ;; else falls back cleanly to exact 61-bit scalar Pass 1 + Pass 2 without aborting on crafted overflow DCs.
+  (def idct-full-8x8-i32! ((st &i64-vec) (dst !i32-vec) (off4 i64) (stride4 i64)) -> !i32-vec
+    (if (idct-st-i32-ok? st 16 0)
       (i32-vec-jpeg-idct8x8 dst off4 stride4 st 16)
-      dst))
+      (let (((ws !i64-vec) (idct-st-pass1 (copy-st-coeffs st (i64-vec-make 144 0) 16) 0)))
+        (idct-pass2-st-i32 ws dst off4 stride4 0))))
 
   ;; Zero-spill 5-arg sparse 4-column Pass 2 loop over all 8 rows reading st[80..143] into packed i32-vec dst.
   (def idct-pass2-st-4-i32 ((st &i64-vec) (dst !i32-vec) (off4 i64) (stride4 i64) (r i64)) -> !i32-vec

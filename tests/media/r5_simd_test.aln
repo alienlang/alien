@@ -4,6 +4,7 @@
 ;;; VP8 LPF 2E+1/2E+2 & double-failure, wrap-free 2^60-1 bounds, and sb==2 1080p fuel metering.
 
 (import jpeg_fdct :as jfdct)
+(import jpeg_idct :as jidct)
 
 ;; Deterministic PRNG (xorshift64*) for reproducible test buffers.
 (def- rng-next ((s i64)) -> i64
@@ -154,9 +155,17 @@
          ;; Backward overlap (raw == dst, roff < doff) must clone cleanly!
          (ov (make-rand-u8 64 33))
          (ov-res (u8-vec-png-unfilter-row 1 3 ov 6 ov 0 prev 0 30))
-         (ov-exp (ref-png-loop 1 3 ov 0 prev 0 30 0 (u8-vec-make 30 0))))
+         (ov-exp (ref-png-loop 1 3 ov 0 prev 0 30 0 (u8-vec-make 30 0)))
+         ;; Affine uniquely-owned !u8-vec dst == raw overlap (both backward roff<doff and forward doff<roff, flt=1 and flt=0).
+         ((aff-bwd !u8-vec) (make-rand-u8-loop 0 64 33 (u8-vec-make 64 0)))
+         (aff-bwd-res (u8-vec-png-unfilter-row 1 3 aff-bwd 6 aff-bwd 0 prev 0 30))
+         ((aff-fwd !u8-vec) (make-rand-u8-loop 0 64 33 (u8-vec-make 64 0)))
+         (aff-fwd-res (u8-vec-png-unfilter-row 0 3 aff-fwd 0 aff-fwd 6 prev 0 30))
+         (aff-fwd-exp (ref-png-loop 0 3 ov 6 prev 0 30 0 (u8-vec-make 30 0))))
     (chk (u8-vec-eq-range ap 0 dr 0 36) "png apply mismatch")
     (chk (u8-vec-eq-range ov-res 6 ov-exp 0 30) "png bwd overlap mismatch")
+    (chk (u8-vec-eq-range aff-bwd-res 6 ov-exp 0 30) "png affine bwd overlap mismatch")
+    (chk (u8-vec-eq-range aff-fwd-res 0 aff-fwd-exp 0 30) "png affine fwd overlap mismatch")
     (chk-err (lambda () (u8-vec-png-unfilter-row 7 3 d0 0 raw 0 prev 0 12)) "png flt=7")
     (chk-err (lambda () (u8-vec-png-unfilter-row -1 3 d0 0 raw 0 prev 0 12)) "png flt=-1")
     (chk-err (lambda () (u8-vec-png-unfilter-row 4 5 d0 0 raw 0 prev 0 12)) "png bpp=5")
@@ -164,7 +173,7 @@
     (chk-err (lambda () (u8-vec-png-unfilter-row 4 3 d0 10 raw 0 prev 0 55)) "png exact OOB")
     (chk-err (lambda () (u8-vec-png-unfilter-row 4 3 d0 1152921504606846975 raw 0 prev 0 1)) "png 2^60-1")
     (chk-err (lambda () (u8-vec-png-unfilter-row 2 3 d0 0 raw 0 (u8-vec-make 10 0) 0 11)) "png prev short")
-    (sha256 (cat h1 (u8->str ap) (u8->str ov-res)))))
+    (sha256 (cat h1 (u8->str ap) (u8->str ov-res) (u8->str aff-bwd-res) (u8->str aff-fwd-res)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. i32-vec-vp8l-xform tests
@@ -384,9 +393,19 @@
          ;; Reject +-2147483648 before abs!
          (bad-lo (i64-vec-set (i64-vec-make 64 0) 3 -2147483648))
          (bad-hi (i64-vec-set (i64-vec-make 64 0) 5 2147483648))
+         ;; Opus H2 crafted overflow DC regression: st[16] = 8421505 * 255 > 2^31-1, st[40] = 5 must NEVER abort!
+         ((ov-st0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 144 0) 16 (fx* 8421505 255)) 40 5))
+         (ov-out (jidct/idct-full-8x8-i32! ov-st0 (i32-vec-make 32 0) 0 4))
+         ((ov-st1 !i64-vec) (jidct/idct-st-pass1 ov-st0 0))
+         (ov-ref (jidct/idct-pass2-st-i32 ov-st1 (i32-vec-make 32 0) 0 4 0))
+         ;; Sol #7 exported contract check: idct-st-pass1 writes st[80..143] and idct-pass2-st-i32 honors arbitrary r=3.
+         (part-out (jidct/idct-pass2-st-i32 ov-st1 (i32-vec-make 32 77) 12 4 3))
          (d0 (i32-vec-make 32 0))
          (c0 (i64-vec-make 64 0))
          (ap (apply i32-vec-jpeg-idct8x8 (list d0 0 2 c0 0))))
+    (chk (equal (i32->str ov-out) (i32->str ov-ref)) "idct overflow DC fallback mismatch")
+    (chk (fx= (i32-vec-ref part-out 0) 77) "idct-pass2-st-i32 r=3 clobbered rows 0..2")
+    (chk (fx= (i32-vec-ref part-out 12) (i32-vec-ref ov-ref 12)) "idct-pass2-st-i32 r=3 row 3 mismatch")
     (chk (equal (i32->str ap) (i32->str (i32-vec-jpeg-idct8x8 d0 0 2 c0 0))) "idct apply mismatch")
     (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 bad-lo 0)) "idct -2147483648")
     (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 bad-hi 0)) "idct +2147483648")
@@ -395,7 +414,7 @@
     (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 1 c0 0)) "idct stride4<2")
     (chk-err (lambda () (i32-vec-jpeg-idct8x8 (i32-vec-make 15 0) 0 2 c0 0)) "idct exact OOB")
     (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 1152921504606846975 2 c0 0)) "idct 2^60-1")
-    (sha256 (cat h1 h2 h3 h4 h5 (i32->str ap)))))
+    (sha256 (cat h1 h2 h3 h4 h5 (i32->str ov-out) (i32->str part-out) (i32->str ap)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. i64-vec-jpeg-fdct8x8 tests
@@ -425,17 +444,105 @@
         0)
       (chk-ws-unchanged ws orig coff (fx+ i 1) n))))
 
-;; Test 4: i64-vec-jpeg-fdct8x8 parity, whole-ws hash, map-as-i64-vec rej, q in 1..255 bounds, apply.
+;; Independent scalar Loeffler FDCT Pass 1 (rows) + Pass 2 (cols) + exact division quant + zigzag (NOT calling R5!).
+(def- ref-fdct-row ((src u8-vec) (soff i64) (stride i64) (r i64) (ws !i64-vec)) -> !i64-vec
+  (if (fx>= r 8) ws
+    (let* ((rp (fx+ soff (fx* r stride)))
+           (d0 (fx- (u8-vec-ref src rp) 128)) (d1 (fx- (u8-vec-ref src (fx+ rp 1)) 128))
+           (d2 (fx- (u8-vec-ref src (fx+ rp 2)) 128)) (d3 (fx- (u8-vec-ref src (fx+ rp 3)) 128))
+           (d4 (fx- (u8-vec-ref src (fx+ rp 4)) 128)) (d5 (fx- (u8-vec-ref src (fx+ rp 5)) 128))
+           (d6 (fx- (u8-vec-ref src (fx+ rp 6)) 128)) (d7 (fx- (u8-vec-ref src (fx+ rp 7)) 128))
+           (t0 (fx+ d0 d7)) (t7 (fx- d0 d7)) (t1 (fx+ d1 d6)) (t6 (fx- d1 d6))
+           (t2 (fx+ d2 d5)) (t5 (fx- d2 d5)) (t3 (fx+ d3 d4)) (t4 (fx- d3 d4))
+           (t10 (fx+ t0 t3)) (t13 (fx- t0 t3)) (t11 (fx+ t1 t2)) (t12 (fx- t1 t2))
+           (ez1 (fx* (fx+ t12 t13) 4433))
+           (oz1 (fx+ t4 t7)) (oz2 (fx+ t5 t6)) (oz3 (fx+ t4 t6)) (oz4 (fx+ t5 t7))
+           (oz5 (fx* (fx+ oz3 oz4) 9633))
+           (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+           (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+           (rb (fxshl r 3))
+           ((w1 !i64-vec) (i64-vec-set ws rb (fxshl (fx+ t10 t11) 2)))
+           ((w2 !i64-vec) (i64-vec-set w1 (fx+ rb 4) (fxshl (fx- t10 t11) 2)))
+           ((w3 !i64-vec) (i64-vec-set w2 (fx+ rb 2) (fxshr (fx+ (fx+ ez1 (fx* t13 6270)) 1024) 11)))
+           ((w4 !i64-vec) (i64-vec-set w3 (fx+ rb 6) (fxshr (fx+ (fx+ ez1 (fx* t12 -15137)) 1024) 11)))
+           ((w5 !i64-vec) (i64-vec-set w4 (fx+ rb 7) (fxshr (fx+ (fx+ (fx* t4 2446) (fx+ mz1 mz3)) 1024) 11)))
+           ((w6 !i64-vec) (i64-vec-set w5 (fx+ rb 5) (fxshr (fx+ (fx+ (fx* t5 16819) (fx+ mz2 mz4)) 1024) 11)))
+           ((w7 !i64-vec) (i64-vec-set w6 (fx+ rb 3) (fxshr (fx+ (fx+ (fx* t6 25172) (fx+ mz2 mz3)) 1024) 11))))
+      (ref-fdct-row src soff stride (fx+ r 1)
+                    (i64-vec-set w7 (fx+ rb 1) (fxshr (fx+ (fx+ (fx* t7 12299) (fx+ mz1 mz4)) 1024) 11))))))
+
+;; Independent scalar Loeffler FDCT Pass 2 (cols) in-place on 64-word ws.
+(def- ref-fdct-col ((c i64) (ws !i64-vec)) -> !i64-vec
+  (if (fx>= c 8) ws
+    (let* ((d0 (i64-vec-ref ws c)) (d1 (i64-vec-ref ws (fx+ c 8)))
+           (d2 (i64-vec-ref ws (fx+ c 16))) (d3 (i64-vec-ref ws (fx+ c 24)))
+           (d4 (i64-vec-ref ws (fx+ c 32))) (d5 (i64-vec-ref ws (fx+ c 40)))
+           (d6 (i64-vec-ref ws (fx+ c 48))) (d7 (i64-vec-ref ws (fx+ c 56)))
+           (t0 (fx+ d0 d7)) (t7 (fx- d0 d7)) (t1 (fx+ d1 d6)) (t6 (fx- d1 d6))
+           (t2 (fx+ d2 d5)) (t5 (fx- d2 d5)) (t3 (fx+ d3 d4)) (t4 (fx- d3 d4))
+           (t10 (fx+ t0 t3)) (t13 (fx- t0 t3)) (t11 (fx+ t1 t2)) (t12 (fx- t1 t2))
+           (ez1 (fx* (fx+ t12 t13) 4433))
+           (oz1 (fx+ t4 t7)) (oz2 (fx+ t5 t6)) (oz3 (fx+ t4 t6)) (oz4 (fx+ t5 t7))
+           (oz5 (fx* (fx+ oz3 oz4) 9633))
+           (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+           (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+           ((w1 !i64-vec) (i64-vec-set ws c (fxshr (fx+ (fx+ t10 t11) 2) 2)))
+           ((w2 !i64-vec) (i64-vec-set w1 (fx+ c 32) (fxshr (fx+ (fx- t10 t11) 2) 2)))
+           ((w3 !i64-vec) (i64-vec-set w2 (fx+ c 16) (fxshr (fx+ (fx+ ez1 (fx* t13 6270)) 16384) 15)))
+           ((w4 !i64-vec) (i64-vec-set w3 (fx+ c 48) (fxshr (fx+ (fx+ ez1 (fx* t12 -15137)) 16384) 15)))
+           ((w5 !i64-vec) (i64-vec-set w4 (fx+ c 56) (fxshr (fx+ (fx+ (fx* t4 2446) (fx+ mz1 mz3)) 16384) 15)))
+           ((w6 !i64-vec) (i64-vec-set w5 (fx+ c 40) (fxshr (fx+ (fx+ (fx* t5 16819) (fx+ mz2 mz4)) 16384) 15)))
+           ((w7 !i64-vec) (i64-vec-set w6 (fx+ c 24) (fxshr (fx+ (fx+ (fx* t6 25172) (fx+ mz2 mz3)) 16384) 15))))
+      (ref-fdct-col (fx+ c 1)
+                    (i64-vec-set w7 (fx+ c 8) (fxshr (fx+ (fx+ (fx* t7 12299) (fx+ mz1 mz4)) 16384) 15))))))
+
+;; Independent scalar quantize + zigzag into out[64..127] with last-nz at out[0] using true integer division.
+(def- ref-fdct-quant-loop ((ws &i64-vec) (qnat i64-vec) (zz i64-vec) (k i64) (lnz i64) (out !i64-vec)) -> !i64-vec
+  (if (fx>= k 64)
+    (i64-vec-set out 0 lnz)
+    (let* ((nat (i64-vec-ref zz k))
+           (v (i64-vec-ref ws nat))
+           (q (i64-vec-ref qnat nat))
+           (av (if (fx>= v 0) v (fx- 0 v)))
+           (mag (/ (fxshr (fx+ av (fxshl q 2)) 3) q))
+           (qv (if (fx>= v 0) mag (fx- 0 mag)))
+           (nlnz (if (and (not (fx= qv 0)) (fx> k lnz)) k lnz)))
+      (ref-fdct-quant-loop ws qnat zz (fx+ k 1) nlnz (i64-vec-set out (fx+ 64 k) qv)))))
+
+;; Independent pure scalar FDCT + division quant + zigzag reference (zero R5 builtin calls).
+(def- ref-fdct-scalar ((src u8-vec) (soff i64) (stride i64) (qnat i64-vec) (zz i64-vec)) -> i64-vec
+  (let* (((w1 !i64-vec) (ref-fdct-row src soff stride 0 (i64-vec-make 64 0)))
+         ((w2 !i64-vec) (ref-fdct-col 0 w1)))
+    (ref-fdct-quant-loop w2 qnat zz 0 0 (i64-vec-make 128 0))))
+
+;; Verify 24-bit reciprocal quantization exactness across all q in 1..255 by testing 4 blocks covering every q.
+(def- fill-q-seq ((dst !i64-vec) (base i64) (i i64)) -> !i64-vec
+  (if (fx>= i 64) dst
+    (let ((q (fx+ base i)))
+      (fill-q-seq (i64-vec-set dst i (if (fx> q 255) 255 q)) base (fx+ i 1)))))
+
+;; Test 4: i64-vec-jpeg-fdct8x8 independent scalar parity, q=1..255 exactness, affine ws==quant overlap, bounds, apply.
 (def- test-fdct () -> str (!try)
   (let* ((zz (jfdct/zz-to-nat-vec))
          (src (make-rand-u8 256 88))
          (qnat (fill-q-loop (i64-vec-make 64 1) 0 13))
-         (qtab (nat-q-to-zz qnat zz (i64-vec-make 64 1) 0))
-         (qpack (jfdct/build-qpack qtab zz))
          (ws0 (fill-ws-sentinel (i64-vec-make 200 0) 0 200))
          (out (i64-vec-jpeg-fdct8x8 ws0 64 src 5 16 qnat 0))
-         ((ws-ref !i64-vec) (jfdct/fdct-block-quant-zz! (i64-vec-make 128 0) src 5 16 qpack))
-         ;; Also test q=1 and q=255 extremes + flat block (last-nz == 0).
+         (ws-ref (ref-fdct-scalar src 5 16 qnat zz))
+         ;; Sweep all q in 1..255 across 4 blocks vs independent true-division scalar reference!
+         (qa (fill-q-seq (i64-vec-make 64 1) 1 0))
+         (qb (fill-q-seq (i64-vec-make 64 1) 65 0))
+         (qc (fill-q-seq (i64-vec-make 64 1) 129 0))
+         (qd (fill-q-seq (i64-vec-make 64 1) 193 0))
+         (oa (i64-vec-jpeg-fdct8x8 ws0 64 src 0 16 qa 0))
+         (ob (i64-vec-jpeg-fdct8x8 ws0 64 src 1 16 qb 0))
+         (oc (i64-vec-jpeg-fdct8x8 ws0 64 src 2 16 qc 0))
+         (od (i64-vec-jpeg-fdct8x8 ws0 64 src 3 16 qd 0))
+         ;; Affine uniquely-owned !i64-vec ws == quant overlap (qoff overlaps coff=64)!
+         ((aff-wq !i64-vec) (fill-q-seq (i64-vec-make 160 1) 1 0))
+         (aff-wq-out (i64-vec-jpeg-fdct8x8 aff-wq 32 src 0 16 aff-wq 0))
+         (aff-wq-ref (ref-fdct-scalar src 0 16 qa zz))
+         ;; Extremes + flat block (last-nz == 0) + apply.
          (q1 (i64-vec-make 64 1))
          (q255 (i64-vec-make 64 255))
          (flat (u8-vec-make 128 128))
@@ -446,7 +553,13 @@
     (chk-ws-unchanged out ws0 64 0 200)
     (chk (fx= (i64-vec-ref out 0) (i64-vec-ref ws-ref 0)) "fdct last-nz mismatch")
     (chk (fx= (i64-vec-ref out-flat 0) 0) "fdct flat last-nz != 0")
-    (chk-fdct-slice out ws-ref 0)
+    (chk-fdct-slice out ws-ref 64 0)
+    (chk-fdct-slice oa (ref-fdct-scalar src 0 16 qa zz) 64 0)
+    (chk-fdct-slice ob (ref-fdct-scalar src 1 16 qb zz) 64 0)
+    (chk-fdct-slice oc (ref-fdct-scalar src 2 16 qc zz) 64 0)
+    (chk-fdct-slice od (ref-fdct-scalar src 3 16 qd zz) 64 0)
+    (chk (fx= (i64-vec-ref aff-wq-out 0) (i64-vec-ref aff-wq-ref 0)) "fdct affine ws==quant last-nz mismatch")
+    (chk-fdct-slice aff-wq-out aff-wq-ref 32 0)
     (chk (equal (i64->str ap) (i64->str out)) "fdct apply mismatch")
     ;; map-as-i64-vec rejection for BOTH ws and quant!
     (chk-err (lambda () (apply i64-vec-jpeg-fdct8x8 (list (make-map) 64 src 0 8 q1 0))) "fdct map ws")
@@ -456,14 +569,15 @@
     (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src 0 8 (i64-vec-set (i64-vec-make 64 1) 7 256) 0)) "fdct q=256")
     (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src 0 7 q1 0)) "fdct stride<8")
     (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 1152921504606846975 src 0 8 q1 0)) "fdct 2^60-1")
-    (sha256 (cat (i64->str out) (i64->str out-flat) (i64->str out-q255)))))
+    (sha256 (cat (i64->str out) (i64->str oa) (i64->str ob) (i64->str oc) (i64->str od)
+                 (i64->str aff-wq-out) (i64->str out-flat) (i64->str out-q255)))))
 
-;; Verify ws[64..127] == ws-ref[64..127].
-(def- chk-fdct-slice ((out i64-vec) (ws-ref i64-vec) (k i64)) -> i64
+;; Verify out[coff..coff+63] == ws-ref[64..127].
+(def- chk-fdct-slice ((out i64-vec) (ws-ref i64-vec) (coff i64) (k i64)) -> i64
   (if (fx>= k 64) 0
     (progn
-      (chk (fx= (i64-vec-ref out (fx+ 64 k)) (i64-vec-ref ws-ref (fx+ 64 k))) (cat "fdct coeff mismatch k=" (str k)))
-      (chk-fdct-slice out ws-ref (fx+ k 1)))))
+      (chk (fx= (i64-vec-ref out (fx+ coff k)) (i64-vec-ref ws-ref (fx+ 64 k))) (cat "fdct coeff mismatch k=" (str k)))
+      (chk-fdct-slice out ws-ref coff (fx+ k 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. u8-vec-vp8-lpf tests
@@ -589,13 +703,28 @@
            ((sb1 !strbuf) (strbuf-push-byte! sb c1)))
       (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! sb1 c2)))))
 
-;; Entry point: runs all 5 R5 suites and returns deterministic hex transcript digest.
+;; Forced GC pressure during shared-buffer cloning across all 5 R5 builtins (exercises GC rooting in clone paths).
+(def- test-gc-clone-loop ((i i64) (u8s u8-vec) (i32s i32-vec) (i64s i64-vec) (q1 i64-vec) (acc i64)) -> i64
+  (if (fx>= i 16)
+    acc
+    (let* ((a (u8-vec-png-unfilter-row 4 4 u8s 0 u8s 1024 u8s 2048 1024))
+           (b (i32-vec-vp8l-xform 0 i32s 0 i32s 0 512))
+           (c (i32-vec-jpeg-idct8x8 i32s 0 8 i64s 0))
+           (d (i64-vec-jpeg-fdct8x8 i64s 64 u8s 0 16 q1 0))
+           (e (u8-vec-vp8-lpf 0 u8s 256 32 16 1315841)))
+      (test-gc-clone-loop (fx+ i 1) u8s i32s i64s q1
+                          (fx+ acc (fx+ (fx+ (u8-vec-ref a 7) (i32-vec-ref b 3))
+                                        (fx+ (i32-vec-ref c 1) (fx+ (i64-vec-ref d 0) (u8-vec-ref e 256)))))))))
+
+;; Entry point: runs all 5 R5 suites + GC clone stress and returns deterministic hex transcript digest.
 (def main () -> str (!io !try)
   (let* ((d1 (test-png))
          (d2 (test-vp8l))
          (d3 (test-idct))
          (d4 (test-fdct))
          (d5 (test-lpf))
-         (tr (sha256 (cat d1 d2 d3 d4 d5)))
+         (gcs (test-gc-clone-loop 0 (make-rand-u8 4096 501) (make-rand-i32 1024 502)
+                                  (i64-vec-make 160 12) (i64-vec-make 64 4) 0))
+         (tr (sha256 (cat d1 d2 d3 d4 d5 (str gcs))))
          (hex (to-hex-loop tr 0 (len tr) (strbuf-new 64))))
     (cat "MEDIA_R5_SIMD_OK " hex)))
