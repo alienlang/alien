@@ -90,41 +90,44 @@
         (if (fx= p 0) (record-link tree xs root node n 0 links)
           (find-fail tree xs root node n (i32-vec-ref links (fx* p 3)) (tr/label tree node) links)))))
 
-  ;; Assigns dense codes to all and only the bytes present on an edge.
+  ;; Assigns dense codes 0..w-1 to active edge bytes (-1 for inactive) and stores width w in lane 256.
   (def- alphabet ((tree tr/Trie) (i i64) (n i64) (w i64) (out !i32-vec)) -> i32-vec
     (if (fx= i n) (i32-vec-set out 256 w)
       (let ((b (tr/label tree i)))
         (if (fx>= (i32-vec-ref out b) 0) (alphabet tree (fx+ i 1) n w out)
           (alphabet tree (fx+ i 1) n (fx+ w 1) (i32-vec-set out b w))))))
 
-  ;; Initializes each dense row from its already completed failure row.
+  ;; Initializes each dense row from its already completed failure row (single-IV #505 BCE + PWF).
   (def- inherit ((dfa !i32-vec) (base i64) (src i64) (i i64) (w i64)) -> !i32-vec
-    (if (fx= i w) dfa
+    (if (fx>= i w) dfa
       (inherit (i32-vec-set dfa (fx+ base i) (i32-vec-ref dfa (fx+ src i))) base src (fx+ i 1) w)))
 
-  ;; Direct trie arcs override inherited transitions. A complemented ID marks a state with outputs.
-  (def- overlay ((tree tr/Trie) (code i32-vec) (links i32-vec) (i i64) (end i64) (base i64) (dfa !i32-vec)) -> !i32-vec
-    (if (fx= i end) dfa
-      (let ((target (if (fx= (i32-vec-ref links (fx+ (fx* i 3) 2)) 0) i (fx- -1 i))))
-        (overlay tree code links (fx+ i 1) end base
+  ;; Direct trie arcs override inherited transitions. Non-matching states store pre-multiplied row offset i*w.
+  (def- overlay ((tree tr/Trie) (code i32-vec) (links i32-vec) (i i64) (end i64) (base i64) (w i64) (dfa !i32-vec))
+      -> !i32-vec
+    (if (fx>= i end) dfa
+      (let ((target (if (fx= (i32-vec-ref links (fx+ (fx* i 3) 2)) 0) (fx* i w) (fx- -1 i))))
+        (overlay tree code links (fx+ i 1) end base w
           (i32-vec-set dfa (fx+ base (i32-vec-ref code (tr/label tree i))) target)))))
 
   ;; Completes rows in BFS order, avoiding a failure-link walk per dense cell.
   (def- complete ((tree tr/Trie) (code i32-vec) (links i32-vec) (w i64) (node i64) (n i64) (out !i32-vec)) -> i32-vec
-    (if (fx= node n) out
+    (if (fx>= node n) out
       (let* ((base (fx* node w))
              ((a !i32-vec) (if (fx= node 0) out (inherit out base (fx* (i32-vec-ref links (fx* node 3)) w) 0 w))))
         (complete tree code links w (fx+ node 1) n
-          (overlay tree code links (tr/first-child tree node) (tr/end-child tree node) base a)))))
+          (overlay tree code links (tr/first-child tree node) (tr/end-child tree node) base w a)))))
 
-  ;; Uses a dense table only when it fits both the caller's cap and the fixed space heuristic.
+  ;; Uses a dense table whenever active cells n * w fit both the caller's cap and the fixed space heuristic.
   (def- compile-machine ((xs (vec (pair str (list i64)))) (l lim/AutomataLimits)) -> (res/Result Machine str)
     (match (tr/build xs l)
       ((res/Err e) (res/Err e))
       ((res/Ok tree)
-       (let* ((n (tr/node-count tree)) (root (roots tree (tr/first-child tree 0) (tr/end-child tree 0) (i32-vec-make 256 0)))
+       (let* ((n (tr/node-count tree))
+              (root (roots tree (tr/first-child tree 0) (tr/end-child tree 0) (i32-vec-make 256 0)))
               (links (link-all tree xs root 1 n (i32-vec-make (fx* n 3) 0)))
-              (code (alphabet tree 1 n 0 (i32-vec-make 257 -1))) (w (i32-vec-ref code 256)) (cells (fx* n w))
+              (code (alphabet tree 1 n 0 (i32-vec-make 257 -1)))
+              (w (i32-vec-ref code 256)) (cells (fx* n w))
               (dfa (if (and (fx> w 0) (fx<= cells 2097152) (fx<= cells (lim/automatalimits-lanes l)))
                      (complete tree code links w 0 n (i32-vec-make cells 0)) (i32-vec-make 0 0))))
          (res/Ok (make-machine tree links root code w dfa xs))))))
@@ -146,28 +149,44 @@
   (def ac-compile ((patterns (list str))) -> (res/Result AcIndex str)
     (ac-compile-with-limits patterns (lim/default-automata-limits)))
 
-  ;; A high-bit marker carries output presence across inherited transitions without another table load.
-  (def- dense-step ((dfa i32-vec) (code i32-vec) (w i64) (node i64) (b i64)) -> i64
-    (let ((c (i32-vec-ref code b)))
-      (if (fx< c 0) 0 (i32-vec-ref dfa (fx+ (fx* node w) c)))))
+  ;; Zero-alloc 6-register dense DFA runner: short-circuits inactive bytes to root 0 without loading dfa, and skips imul.
+  (def- advance-dense ((dfa i32-vec) (code i32-vec) (s str) (end i64) (i i64) (row i64)) -> (values i64 i64)
+    (if (fx>= i end) (values i row)
+      (let ((c (i32-vec-ref code (byte s i))))
+        (if (fx< c 0)
+          (advance-dense dfa code s end (fx+ i 1) 0)
+          (let ((next (i32-vec-ref dfa (fx+ row c))))
+            (if (fx>= next 0)
+              (advance-dense dfa code s end (fx+ i 1) next)
+              (values (fx+ i 1) next)))))))
 
-  ;; Sparse fallback consumes at least one byte of depth per failure.
-  (def- step ((m Machine) (node i64) (b i64)) -> i64
-    (let ((dfa (machine-dfa m)))
-      (if (fx= (len dfa) 0) (sparse-step (machine-trie m) (machine-links m) (machine-root m) node b)
-        (let ((x (dense-step dfa (machine-code m) (machine-width m) node b)))
-          (if (fx< x 0) (fx- -1 x) x)))))
+  ;; Inline dense counter: never leaves the loop on hits (fast on match-dense DNA) and skips dfa loads on inactive bytes.
+  (def- count-dense ((dfa i32-vec) (code i32-vec) (links i32-vec) (w i64) (s str) (end i64)
+                     (i i64) (row i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((c (i32-vec-ref code (byte s i))))
+        (if (fx< c 0)
+          (count-dense dfa code links w s end (fx+ i 1) 0 acc)
+          (let ((next (i32-vec-ref dfa (fx+ row c))))
+            (if (fx>= next 0)
+              (count-dense dfa code links w s end (fx+ i 1) next acc)
+              (let ((node (fx- -1 next)))
+                (count-dense dfa code links w s end (fx+ i 1) (fx* node w)
+                  (fx+ acc (i32-vec-ref links (fx+ (fx* node 3) 2)))))))))))
 
-  ;; Counts all duplicates and suffix matches without materializing any occurrence.
-  (def- count-scan ((m Machine) (s str) (i i64) (node i64) (acc i64)) -> i64
+  ;; Counts all duplicates and suffix matches on sparse machines without materializing any occurrence.
+  (def- count-sparse ((m Machine) (s str) (i i64) (node i64) (acc i64)) -> i64
     (if (fx= i (len s)) acc
-      (let ((next (step m node (byte s i))))
-        (count-scan m s (fx+ i 1) next (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))))
+      (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i))))
+        (count-sparse m s (fx+ i 1) next (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))))
 
   ;; The exact scalar count can exceed the materialized result limit.
   (def ac-count ((idx AcIndex) (text str)) -> (res/Result i64 str)
     (if (fx> (len text) (lim/automatalimits-text (acindex-limits idx))) (res/Err "ac: text limit")
-      (res/Ok (count-scan (acindex-forward idx) text 0 0 0))))
+      (let* ((m (acindex-forward idx)) (dfa (machine-dfa m)))
+        (res/Ok (if (fx> (len dfa) 0)
+                  (count-dense dfa (machine-code m) (machine-links m) (machine-width m) text (len text) 0 0 0)
+                  (count-sparse m text 0 0 0))))))
 
   ;; Starts a state-output walk with the longest terminal, which can be the current state.
   (def- first-terminal ((m Machine) (node i64)) -> i64
@@ -175,35 +194,32 @@
 
   ;; Emits a duplicate group before following the next shorter dictionary suffix.
   (def- emit ((m Machine) (s str) (i i64) (state i64) (suffix i64) (ids (list i64)) (start i64) (left i64)
-                (out (list AcMatch))) -> (res/Result (list AcMatch) str)
+              (out (list AcMatch))) -> (res/Result (list AcMatch) str)
     (cond ((null ids) (emit-state m s i state suffix left out))
           ((fx= left 0) (res/Err "ac: result limit"))
           (t (emit m s i state suffix (cdr ids) start (fx- left 1) (cons (make-acmatch start i (car ids)) out)))))
 
   ;; Dictionary links skip nonterminals, so this output walk costs only the emitted hits.
   (def- emit-state ((m Machine) (s str) (i i64) (state i64) (node i64) (left i64) (out (list AcMatch)))
-                       -> (res/Result (list AcMatch) str)
+      -> (res/Result (list AcMatch) str)
     (if (fx= node 0) (scan m s i state left out)
       (let* ((entry (at (machine-entries m) (tr/terminal (machine-trie m) node)))
              (suffix (i32-vec-ref (machine-links m) (fx+ (fx* node 3) 1))))
         (emit m s i state suffix (cdr entry) (fx- i (len (car entry))) left out))))
 
-  ;; The dense hot loop stays local until an output needs the shared dictionary-link emitter.
-  (def- scan-dense ((m Machine) (dfa i32-vec) (code i32-vec) (w i64) (s str) (end i64) (i i64) (state i64)
-                    (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
-    (if (fx= i end) (res/Ok (reverse out))
-      (let* ((c (i32-vec-ref code (byte s i))) (next (if (fx< c 0) 0 (i32-vec-ref dfa (fx+ (fx* state w) c))))
-             (j (fx+ i 1)))
-        (if (fx>= next 0) (scan-dense m dfa code w s end j next left out)
-          (let ((node (fx- -1 next))) (emit-state m s j node (first-terminal m node) left out))))))
-
-  ;; Dispatches once per output run, not per byte, without changing sparse or output order semantics.
+  ;; Dense overlapping scan: delegates non-matching spans to 6-register advance-dense.
   (def- scan ((m Machine) (s str) (i i64) (state i64) (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
-    (let ((dfa (machine-dfa m)))
-      (cond ((fx= i (len s)) (res/Ok (reverse out)))
-            ((fx> (len dfa) 0) (scan-dense m dfa (machine-code m) (machine-width m) s (len s) i state left out))
-            (t (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
-                 (emit-state m s (fx+ i 1) next (first-terminal m next) left out))))))
+    (let ((dfa (machine-dfa m)) (n (len s)))
+      (cond
+        ((fx= i n) (res/Ok (reverse out)))
+        ((fx> (len dfa) 0)
+         (let ((w (machine-width m)))
+           (bind ((j i64) (next i64)) (advance-dense dfa (machine-code m) s n i (fx* state w))
+             (if (fx>= next 0) (res/Ok (reverse out))
+               (let ((node (fx- -1 next)))
+                 (emit-state m s j node (first-terminal m node) left out))))))
+        (t (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
+             (emit-state m s (fx+ i 1) next (first-terminal m next) left out))))))
 
   ;; All overlaps, ordered by end ascending, length descending, then original pattern ID ascending.
   (def ac-find-all ((idx AcIndex) (text str)) -> (res/Result (list AcMatch) str)
@@ -212,10 +228,22 @@
         (scan (acindex-forward idx) text 0 0 (lim/automatalimits-results l) nil))))
 
   ;; Reading bytes backward turns the longest terminal suffix into the longest hit at this start.
-  (def- best-starts ((m Machine) (s str) (i i64) (state i64) (out !i32-vec)) -> i32-vec
-    (if (fx< i 0) out
-      (let* ((next (step m state (byte s i))) (best (first-terminal m next)))
-        (best-starts m s (fx- i 1) next (i32-vec-set out i best)))))
+  (def- best-starts ((m Machine) (dfa i32-vec) (code i32-vec) (w i64) (s str) (i i64) (row i64) (out !i32-vec)) -> i32-vec
+    (cond
+      ((fx< i 0) out)
+      ((fx> (len dfa) 0)
+       (let ((c (i32-vec-ref code (byte s i))))
+         (if (fx< c 0)
+           (best-starts m dfa code w s (fx- i 1) 0 out)
+           (let ((next (i32-vec-ref dfa (fx+ row c))))
+             (if (fx>= next 0)
+               (best-starts m dfa code w s (fx- i 1) next out)
+               (let ((node (fx- -1 next)))
+                 (best-starts m dfa code w s (fx- i 1) (fx* node w) (i32-vec-set out i (first-terminal m node)))))))))
+      (t
+       (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) row (byte s i)))
+              (best (first-terminal m next)))
+         (best-starts m dfa code w s (fx- i 1) next (if (fx= best 0) out (i32-vec-set out i best)))))))
 
   ;; Greedy selection jumps over accepted spans and chooses the earliest original ID on ties.
   (def- select ((m Machine) (starts i32-vec) (i i64) (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
@@ -230,7 +258,8 @@
   (def ac-find-leftmost-longest ((idx AcIndex) (text str)) -> (res/Result (list AcMatch) str)
     (let* ((l (acindex-limits idx)) (n (len text)) (m (acindex-backward idx)))
       (if (or (fx> n (lim/automatalimits-text l)) (fx> n (lim/automatalimits-lanes l))) (res/Err "ac: text limit")
-        (select m (best-starts m text (fx- n 1) 0 (i32-vec-make n 0)) 0 (lim/automatalimits-results l) nil))))
+        (select m (best-starts m (machine-dfa m) (machine-code m) (machine-width m) text (fx- n 1) 0 (i32-vec-make n 0))
+          0 (lim/automatalimits-results l) nil))))
 
   ;; Measures disjoint unchanged spans plus replacements, enforcing the byte cap before building the output.
   (def- replacement-size ((xs (list AcMatch)) (rs (vec str)) (n i64) (prev i64) (left i64)) -> i64

@@ -159,17 +159,17 @@
             (fx>= v2 2) (fx<= v2 cap)
             (fx> v3 0) (fx<= v3 cap))))))
 
-  ;; Returns max-lanes if x is a valid BvpLimits record, or 0 if invalid or forged.
+  ;; Returns max-lanes if x is a valid BvpLimits record, or 0 if invalid or forged (inline check avoids rt_tail_guard).
   (def (bvp-limits-max-lanes a) ((x a)) -> i64
-    (if (and (vecp x) (bvp-limits-valid? x)) (bvp-narrow (at x 1)) 0))
+    (if (and (vecp x) (bvp-limits-valid? x)) (let ((v (at x 1))) (if (fixnump v) v 0)) 0))
 
   ;; Returns max-nodes if x is a valid BvpLimits record, or 0 if invalid or forged.
   (def (bvp-limits-max-nodes a) ((x a)) -> i64
-    (if (and (vecp x) (bvp-limits-valid? x)) (bvp-narrow (at x 2)) 0))
+    (if (and (vecp x) (bvp-limits-valid? x)) (let ((v (at x 2))) (if (fixnump v) v 0)) 0))
 
   ;; Returns max-iter if x is a valid BvpLimits record, or 0 if invalid or forged.
   (def (bvp-limits-max-iter a) ((x a)) -> i64
-    (if (and (vecp x) (bvp-limits-valid? x)) (bvp-narrow (at x 3)) 0))
+    (if (and (vecp x) (bvp-limits-valid? x)) (let ((v (at x 3))) (if (fixnump v) v 0)) 0))
 
   ;; Computes exact 2^e for non-negative e <= 1020 by binary exponentiation.
   (def- pow2-pos-loop ((e i64) (base f64) (acc f64)) -> f64
@@ -249,25 +249,11 @@
       (t (let ((val (f64* (f64* dr (f64-vec-ref src si)) (f64-vec-ref d-col ci))))
            (copy-scaled-slice src (fx+ si 1) send dr d-col (fx+ ci 1) (f64-vec-set dst di val) (fx+ di 1))))))
 
-  ;; 4x/2x/1x unrolled shift+zero of surviving panel row u[row+n+k] -> u[row+k] and u[row+n+k] = 0.0 (4 params).
+  ;; Single-IV #505-BCE shift+zero of surviving panel row u[row+n+k] -> u[row+k] and u[row+n+k] = 0.0.
   (def- shift-zero-row ((u !f64-vec) (row-off i64) (n i64) (k i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 4) n)
-       (let* ((d0 (fx+ row-off k)) (s0 (fx+ d0 n))
-              (v0 (f64-vec-ref u s0)) (v1 (f64-vec-ref u (fx+ s0 1)))
-              (v2 (f64-vec-ref u (fx+ s0 2))) (v3 (f64-vec-ref u (fx+ s0 3)))
-              ((u1 !f64-vec) (f64-vec-set (f64-vec-set u d0 v0) s0 0.0))
-              ((u2 !f64-vec) (f64-vec-set (f64-vec-set u1 (fx+ d0 1) v1) (fx+ s0 1) 0.0))
-              ((u3 !f64-vec) (f64-vec-set (f64-vec-set u2 (fx+ d0 2) v2) (fx+ s0 2) 0.0)))
-         (shift-zero-row (f64-vec-set (f64-vec-set u3 (fx+ d0 3) v3) (fx+ s0 3) 0.0) row-off n (fx+ k 4))))
-      ((fx<= (fx+ k 2) n)
-       (let* ((d0 (fx+ row-off k)) (s0 (fx+ d0 n))
-              (v0 (f64-vec-ref u s0)) (v1 (f64-vec-ref u (fx+ s0 1)))
-              ((u1 !f64-vec) (f64-vec-set (f64-vec-set u d0 v0) s0 0.0)))
-         (shift-zero-row (f64-vec-set (f64-vec-set u1 (fx+ d0 1) v1) (fx+ s0 1) 0.0) row-off n (fx+ k 2))))
-      ((fx>= k n) u)
-      (t (let* ((d0 (fx+ row-off k)) (s0 (fx+ d0 n)) (v (f64-vec-ref u s0)))
-           (shift-zero-row (f64-vec-set (f64-vec-set u d0 v) s0 0.0) row-off n (fx+ k 1))))))
+    (if (fx>= k n) u
+      (let* ((d0 (fx+ row-off k)) (s0 (fx+ d0 n)) (v (f64-vec-ref u s0)))
+        (shift-zero-row (f64-vec-set (f64-vec-set u d0 v) s0 0.0) row-off n (fx+ k 1)))))
 
   ;; Single-IV in-place shift of non-overlapping lanes v[soff+k..+cnt) to v[doff+k..+cnt).
   (def- shift-copy-loop ((v !f64-vec) (soff i64) (doff i64) (k i64) (cnt i64)) -> !f64-vec
@@ -324,54 +310,78 @@
              (pow2-inv-scale s#)))
          (pow2-inv-scale s#))))
 
-  ;; Leaf branchless single-pass equilibration for n=4, k=2 (direct f64-vec args, zero tag checks, zero BC copies).
-  (def- equil-4k2 ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
-                   (cmax !f64-vec) (idx i64) (mn i64)) -> (r/Result (vec f64-vec) str)
-    (if (fx>= idx mn)
-      (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm cmax 0 (fxshr mn 2) 6 4 2)
+  ;; Processes rows [idx..end-idx) of one n=4, k=2 interval block carrying ca0..3, cb0..3, qp0..1 in XMMs (compact 1-copy loop).
+  (def- equil-4k2-blk ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
+                       (cmax !f64-vec) (idx i64) (end-idx i64) (mn i64)
+                       (ca0 f64) (ca1 f64) (ca2 f64) (ca3 f64)
+                       (cb0 f64) (cb1 f64) (cb2 f64) (cb3 f64)
+                       (qp0 f64) (qp1 f64)) -> (r/Result (vec f64-vec) str)
+    (if (fx>= idx end-idx)
+      (let* ((base (fx- end-idx 4))
+             ((cm1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cmax base ca0)
+                               (fx+ base 1) ca1) (fx+ base 2) ca2) (fx+ base 3) ca3)))
+        (equil-4k2 a b c bc d-row r-norm cm1 end-idx mn cb0 cb1 cb2 cb3 qp0 qp1))
       (let* ((ab (fxshl idx 2)) (co (fxshl idx 1))
              (a0 (abs-f64 (f64-vec-ref a ab))) (a1 (abs-f64 (f64-vec-ref a (fx+ ab 1))))
              (a2 (abs-f64 (f64-vec-ref a (fx+ ab 2)))) (a3 (abs-f64 (f64-vec-ref a (fx+ ab 3))))
              (b0 (abs-f64 (f64-vec-ref b ab))) (b1 (abs-f64 (f64-vec-ref b (fx+ ab 1))))
              (b2 (abs-f64 (f64-vec-ref b (fx+ ab 2)))) (b3 (abs-f64 (f64-vec-ref b (fx+ ab 3))))
              (p0 (abs-f64 (f64-vec-ref c co))) (p1 (abs-f64 (f64-vec-ref c (fx+ co 1))))
-             (s1 (max2-f64 (max2-f64 (max2-f64 a0 a1) (max2-f64 a2 a3)) (max2-f64 (max2-f64 b0 b1) (max2-f64 b2 b3))))
+             (s1 (max2-f64 (max2-f64 (max2-f64 a0 a1) (max2-f64 a2 a3))
+                   (max2-f64 (max2-f64 b0 b1) (max2-f64 b2 b3))))
              (s2 (max2-f64 s1 (max2-f64 p0 p1))) (dr (pow2-inv-in s2)))
         (if (f64= dr 0.0)
           (r/Err "bvp_abd: singular Jacobian (zero row)")
-          (let* ((c0 (fxand idx -4)) (pb (fx+ mn 4)) (rn (f64* dr s2))
-                 (m0 (max2-f64 (f64* dr a0) (f64-vec-ref cmax c0))) (m1 (max2-f64 (f64* dr a1) (f64-vec-ref cmax (fx+ c0 1))))
-                 (m2 (max2-f64 (f64* dr a2) (f64-vec-ref cmax (fx+ c0 2)))) (m3 (max2-f64 (f64* dr a3) (f64-vec-ref cmax (fx+ c0 3))))
-                 (m4 (max2-f64 (f64* dr b0) (f64-vec-ref cmax (fx+ c0 4)))) (m5 (max2-f64 (f64* dr b1) (f64-vec-ref cmax (fx+ c0 5))))
-                 (m6 (max2-f64 (f64* dr b2) (f64-vec-ref cmax (fx+ c0 6)))) (m7 (max2-f64 (f64* dr b3) (f64-vec-ref cmax (fx+ c0 7))))
-                 (q0 (max2-f64 (f64* dr p0) (f64-vec-ref cmax pb))) (q1 (max2-f64 (f64* dr p1) (f64-vec-ref cmax (fx+ pb 1))))
-                 ((cm1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cmax c0 m0) (fx+ c0 1) m1) (fx+ c0 2) m2) (fx+ c0 3) m3))
-                 ((cm2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cm1 (fx+ c0 4) m4) (fx+ c0 5) m5) (fx+ c0 6) m6) (fx+ c0 7) m7))
-                 ((cm3 !f64-vec) (f64-vec-set (f64-vec-set cm2 pb q0) (fx+ pb 1) q1)))
-            (equil-4k2 a b c bc (f64-vec-set d-row idx dr)
-              (f64-vec-set r-norm idx (if (f64< rn 1.0) rn 1.0)) cm3 (fx+ idx 1) mn))))))
+          (let ((rn (f64* dr s2)))
+            (equil-4k2-blk a b c bc (f64-vec-set d-row idx dr)
+              (f64-vec-set r-norm idx (if (f64< rn 1.0) rn 1.0)) cmax (fx+ idx 1) end-idx mn
+              (max2-f64 (f64* dr a0) ca0) (max2-f64 (f64* dr a1) ca1)
+              (max2-f64 (f64* dr a2) ca2) (max2-f64 (f64* dr a3) ca3)
+              (max2-f64 (f64* dr b0) cb0) (max2-f64 (f64* dr b1) cb1)
+              (max2-f64 (f64* dr b2) cb2) (max2-f64 (f64* dr b3) cb3)
+              (max2-f64 (f64* dr p0) qp0) (max2-f64 (f64* dr p1) qp1)))))))
 
-  ;; Leaf branchless single-pass equilibration for n=2, k=0 or k=1 (direct f64-vec args, zero tag checks).
+  ;; Register-carried interval-fused equilibration for n=4, k=2: 0 cmax loads and 4 cmax stores per interval.
+  (def- equil-4k2 ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
+                   (cmax !f64-vec) (idx i64) (mn i64)
+                   (pb0 f64) (pb1 f64) (pb2 f64) (pb3 f64) (qp0 f64) (qp1 f64)) -> (r/Result (vec f64-vec) str)
+    (if (fx>= idx mn)
+      (let* (((cm1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cmax mn pb0)
+                               (fx+ mn 1) pb1) (fx+ mn 2) pb2) (fx+ mn 3) pb3))
+             ((cm2 !f64-vec) (f64-vec-set (f64-vec-set cm1 (fx+ mn 4) qp0) (fx+ mn 5) qp1)))
+        (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm cm2 0 (fxshr mn 2) 6 4 2))
+      (equil-4k2-blk a b c bc d-row r-norm cmax idx (fx+ idx 4) mn pb0 pb1 pb2 pb3 0.0 0.0 0.0 0.0 qp0 qp1)))
+
+  ;; Processes one row of an n=2, k in {0,1} interval block, accumulating column maxima in XMMs.
+  (defmacro eq2-row-step (a b c d-row r-norm idx k ca0 ca1 cb0 cb1 qp0 body)
+    `(let* ((ab# (fxshl ,idx 1))
+            (a0# (abs-f64 (f64-vec-ref ,a ab#))) (a1# (abs-f64 (f64-vec-ref ,a (fx+ ab# 1))))
+            (b0# (abs-f64 (f64-vec-ref ,b ab#))) (b1# (abs-f64 (f64-vec-ref ,b (fx+ ab# 1))))
+            (p0# (if (fx= ,k 1) (abs-f64 (f64-vec-ref ,c ,idx)) 0.0))
+            (s2# (max2-f64 (max2-f64 (max2-f64 a0# a1#) (max2-f64 b0# b1#)) p0#)) (dr# (pow2-inv-in s2#)))
+       (if (f64= dr# 0.0)
+         (r/Err "bvp_abd: singular Jacobian (zero row)")
+         (let* ((rn# (f64* dr# s2#))
+                ((d-row !f64-vec) (f64-vec-set ,d-row ,idx dr#))
+                ((r-norm !f64-vec) (f64-vec-set ,r-norm ,idx (if (f64< rn# 1.0) rn# 1.0)))
+                (,ca0 (max2-f64 (f64* dr# a0#) ,ca0)) (,ca1 (max2-f64 (f64* dr# a1#) ,ca1))
+                (,cb0 (max2-f64 (f64* dr# b0#) ,cb0)) (,cb1 (max2-f64 (f64* dr# b1#) ,cb1))
+                (,qp0 (if (fx= ,k 1) (max2-f64 (f64* dr# p0#) ,qp0) ,qp0)))
+           ,body))))
+
+  ;; Register-carried interval-fused equilibration for n=2, k in {0,1}: 0 cmax loads and 2 cmax stores per interval.
   (def- equil-2k01 ((a f64-vec) (b f64-vec) (c f64-vec) (bc (vec f64-vec)) (d-row !f64-vec) (r-norm !f64-vec)
-                    (cmax !f64-vec) (idx i64) (mnk i64)) -> (r/Result (vec f64-vec) str)
+                    (cmax !f64-vec) (idx i64) (mnk i64) (pb0 f64) (pb1 f64) (qp0 f64)) -> (r/Result (vec f64-vec) str)
     (let ((mn (fxshr mnk 1)) (k (fxand mnk 1)))
       (if (fx>= idx mn)
-        (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm cmax 0 (fxshr mn 1) (fx+ 2 k) 2 k)
-        (let* ((ab (fxshl idx 1))
-               (a0 (abs-f64 (f64-vec-ref a ab))) (a1 (abs-f64 (f64-vec-ref a (fx+ ab 1))))
-               (b0 (abs-f64 (f64-vec-ref b ab))) (b1 (abs-f64 (f64-vec-ref b (fx+ ab 1))))
-               (p0 (if (fx= k 1) (abs-f64 (f64-vec-ref c idx)) 0.0))
-               (s2 (max2-f64 (max2-f64 (max2-f64 a0 a1) (max2-f64 b0 b1)) p0)) (dr (pow2-inv-in s2)))
-          (if (f64= dr 0.0)
-            (r/Err "bvp_abd: singular Jacobian (zero row)")
-            (let* ((c0 (fxand idx -2)) (rn (f64* dr s2))
-                   (m0 (max2-f64 (f64* dr a0) (f64-vec-ref cmax c0))) (m1 (max2-f64 (f64* dr a1) (f64-vec-ref cmax (fx+ c0 1))))
-                   (m2 (max2-f64 (f64* dr b0) (f64-vec-ref cmax (fx+ c0 2)))) (m3 (max2-f64 (f64* dr b1) (f64-vec-ref cmax (fx+ c0 3))))
-                   ((cm1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cmax c0 m0) (fx+ c0 1) m1) (fx+ c0 2) m2) (fx+ c0 3) m3))
-                   ((cm2 !f64-vec) (if (fx= k 1) (let ((q0 (max2-f64 (f64* dr p0) (f64-vec-ref cm1 (fx+ mn 2)))))
-                                                   (f64-vec-set cm1 (fx+ mn 2) q0)) cm1)))
-              (equil-2k01 a b c bc (f64-vec-set d-row idx dr)
-                (f64-vec-set r-norm idx (if (f64< rn 1.0) rn 1.0)) cm2 (fx+ idx 1) mnk)))))))
+        (let* (((cm1 !f64-vec) (f64-vec-set (f64-vec-set cmax mn pb0) (fx+ mn 1) pb1))
+               ((cm2 !f64-vec) (if (fx= k 1) (f64-vec-set cm1 (fx+ mn 2) qp0) cm1)))
+          (equil-bc-fused (at bc 0) (at bc 1) (at bc 2) d-row r-norm cm2 0 (fxshr mn 1) (fx+ 2 k) 2 k))
+        (let ((ca0 pb0) (ca1 pb1) (cb0 0.0) (cb1 0.0))
+          (eq2-row-step a b c d-row r-norm idx k ca0 ca1 cb0 cb1 qp0
+            (eq2-row-step a b c d-row r-norm (fx+ idx 1) k ca0 ca1 cb0 cb1 qp0
+              (let (((cm1 !f64-vec) (f64-vec-set (f64-vec-set cmax idx ca0) (fx+ idx 1) ca1)))
+                (equil-2k01 a b c bc d-row r-norm cm1 (fx+ idx 2) mnk cb0 cb1 qp0))))))))
 
   ;; Fused single-pass row-scale + cmax equilibration for general n interval rows.
   (def- equil-int-gen ((a f64-vec) (b f64-vec) (c f64-vec) (ga f64-vec) (gb f64-vec) (gp f64-vec)
@@ -541,14 +551,16 @@
                   (p0 (row-log-sum a ab-off (fx+ ab-off n) ec c0 0.0 0))
                   (p1 (row-log-sum b ab-off (fx+ ab-off n) ec (fx+ c0 n) (car p0) (cdr p0)))
                   (p2 (if (fx> k 0) (row-log-sum c c-off (fx+ c-off k) ec (fx* (fx+ m 1) n) (car p1) (cdr p1)) p1))
-                  (v (if (fx> (cdr p2) 0) (f64- 0.0 (f64/ (car p2) (f64 (cdr p2)))) 0.0)))
+                  (cnt (fx+ (cdr p2) 0))
+                  (v (if (fx> cnt 0) (f64- 0.0 (f64/ (car p2) (f64 cnt))) 0.0)))
              (cr-update-er a b c ga gb gp ec (f64-vec-set er (fx+ c0 r) v) blk (fx+ r 1) m n k))))
         ((fx>= r nk) er)
         (t (let* ((rn (fx* r n)) (rk (fx* r k))
                   (p0 (row-log-sum ga rn (fx+ rn n) ec 0 0.0 0))
                   (p1 (row-log-sum gb rn (fx+ rn n) ec (fx* m n) (car p0) (cdr p0)))
                   (p2 (if (fx> k 0) (row-log-sum gp rk (fx+ rk k) ec (fx* (fx+ m 1) n) (car p1) (cdr p1)) p1))
-                  (v (if (fx> (cdr p2) 0) (f64- 0.0 (f64/ (car p2) (f64 (cdr p2)))) 0.0)))
+                  (cnt (fx+ (cdr p2) 0))
+                  (v (if (fx> cnt 0) (f64- 0.0 (f64/ (car p2) (f64 cnt))) 0.0)))
              (cr-update-er a b c ga gb gp ec (f64-vec-set er (fx+ (fx* m n) r) v) blk (fx+ r 1) m n k))))))
 
   ;; Accumulates column log2 sums/counts into packed 2*nvars buffer across all ABD rows given er.
@@ -620,8 +632,8 @@
                          (m i64) (n i64) (k i64) (nvars i64)) -> (r/Result (vec f64-vec) str)
     (let (((dr !f64-vec) (f64-vec-make nvars 0.0)) ((rn !f64-vec) (f64-vec-make nvars 0.0))
           ((cm !f64-vec) (f64-vec-make nvars 0.0)))
-      (cond ((and (fx= n 4) (fx= k 2)) (equil-4k2 a b c (vec ga gb gp) dr rn cm 0 (fxshl m 2)))
-            ((and (fx= n 2) (fx<= k 1)) (equil-2k01 a b c (vec ga gb gp) dr rn cm 0 (fx+ (fxshl (fxshl m 1) 1) k)))
+      (cond ((and (fx= n 4) (fx= k 2)) (equil-4k2 a b c (vec ga gb gp) dr rn cm 0 (fxshl m 2) 0.0 0.0 0.0 0.0 0.0 0.0))
+            ((and (fx= n 2) (fx<= k 1)) (equil-2k01 a b c (vec ga gb gp) dr rn cm 0 (fx+ (fxshl (fxshl m 1) 1) k) 0.0 0.0 0.0))
             (t (equil-int-gen a b c ga gb gp dr rn cm 0 0 m n k)))))
 
   ;; Loads precomputed equilibrated row scale norms for boundary rows [0..nk-1] in O(nk).
@@ -647,40 +659,37 @@
                               u2)))
         (load-bc-rows ga gb gp d-row d-col u3 (fx+ r 1) m nk n k cp))))
 
-  ;; Loads one equilibrated row r of n=4 interval block blk into u_buf (hoisting d-col loads across all 4 rows).
-  (defmacro load-blk4-row (u a b c d-row base-row ab0 r poff cp k da0 da1 da2 da3 db0 db1 db2 db3 dp0 dp1 m)
-    `(let* (((u# !f64-vec) ,u) (ab# (fx+ ,ab0 (fxshl ,r 2))) (dr# (f64-vec-ref ,d-row (fx+ ,base-row ,r)))
-            (po# (fx+ ,poff (fx* ,r ,cp)))
-            ((u1# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set u# po# (f64* (f64* dr# (f64-vec-ref ,a ab#)) ,da0))
-                              (fx+ po# 1) (f64* (f64* dr# (f64-vec-ref ,a (fx+ ab# 1))) ,da1))
-                              (fx+ po# 2) (f64* (f64* dr# (f64-vec-ref ,a (fx+ ab# 2))) ,da2))
-                              (fx+ po# 3) (f64* (f64* dr# (f64-vec-ref ,a (fx+ ab# 3))) ,da3)))
-            ((u2# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set u1# (fx+ po# 4) (f64* (f64* dr# (f64-vec-ref ,b ab#)) ,db0))
-                              (fx+ po# 5) (f64* (f64* dr# (f64-vec-ref ,b (fx+ ab# 1))) ,db1))
-                              (fx+ po# 6) (f64* (f64* dr# (f64-vec-ref ,b (fx+ ab# 2))) ,db2))
-                              (fx+ po# 7) (f64* (f64* dr# (f64-vec-ref ,b (fx+ ab# 3))) ,db3))))
-       (cond ((fx= ,k 2)
-              (let ((co# (fxshl (fx+ ,base-row ,r) 1)))
-                (f64-vec-set (f64-vec-set u2# (fx+ po# 12) (f64* (f64* dr# (f64-vec-ref ,c co#)) ,dp0))
-                  (fx+ po# 13) (f64* (f64* dr# (f64-vec-ref ,c (fx+ co# 1))) ,dp1))))
-             ((fx> ,k 0)
-              (let ((co# (fx* (fx+ ,base-row ,r) ,k)))
-                (copy-scaled-slice ,c co# (fx+ co# ,k) dr# d-col (fxshl (fx+ ,m 1) 2) u2# (fx+ po# 12))))
-             (t u2#))))
+  ;; Compact 0-XMM-spill loop loading all 4 rows of an n=4 interval block (d-col[base-row..+8] stays in L1d).
+  (def- load-blk4-loop ((u !f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (d-row f64-vec) (d-col f64-vec)
+                        (base-row i64) (ab0 i64) (poff i64) (r i64) (m i64) (k i64) (cp i64)) -> !f64-vec
+    (if (fx>= r 4) u
+      (let* ((ab (fx+ ab0 (fxshl r 2))) (dr (f64-vec-ref d-row (fx+ base-row r)))
+             (po (fx+ poff (fx* r cp)))
+             ((u1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set u po
+                              (f64* (f64* dr (f64-vec-ref a ab)) (f64-vec-ref d-col base-row)))
+                              (fx+ po 1) (f64* (f64* dr (f64-vec-ref a (fx+ ab 1))) (f64-vec-ref d-col (fx+ base-row 1))))
+                              (fx+ po 2) (f64* (f64* dr (f64-vec-ref a (fx+ ab 2))) (f64-vec-ref d-col (fx+ base-row 2))))
+                              (fx+ po 3) (f64* (f64* dr (f64-vec-ref a (fx+ ab 3))) (f64-vec-ref d-col (fx+ base-row 3)))))
+             ((u2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set u1 (fx+ po 4)
+                              (f64* (f64* dr (f64-vec-ref b ab)) (f64-vec-ref d-col (fx+ base-row 4))))
+                              (fx+ po 5) (f64* (f64* dr (f64-vec-ref b (fx+ ab 1))) (f64-vec-ref d-col (fx+ base-row 5))))
+                              (fx+ po 6) (f64* (f64* dr (f64-vec-ref b (fx+ ab 2))) (f64-vec-ref d-col (fx+ base-row 6))))
+                              (fx+ po 7) (f64* (f64* dr (f64-vec-ref b (fx+ ab 3))) (f64-vec-ref d-col (fx+ base-row 7)))))
+             ((u3 !f64-vec)
+              (cond ((fx= k 2)
+                     (let ((co (fxshl (fx+ base-row r) 1)) (pb (fxshl (fx+ m 1) 2)))
+                       (f64-vec-set (f64-vec-set u2 (fx+ po 12) (f64* (f64* dr (f64-vec-ref c co)) (f64-vec-ref d-col pb)))
+                         (fx+ po 13) (f64* (f64* dr (f64-vec-ref c (fx+ co 1))) (f64-vec-ref d-col (fx+ pb 1))))))
+                    ((fx> k 0)
+                     (let ((co (fx* (fx+ base-row r) k)))
+                       (copy-scaled-slice c co (fx+ co k) dr d-col (fxshl (fx+ m 1) 2) u2 (fx+ po 12))))
+                    (t u2))))
+        (load-blk4-loop u3 a b c d-row d-col base-row ab0 poff (fx+ r 1) m k cp))))
 
-  ;; Non-recursive n=4 block loader loading all 4 rows in one call with zero TLS arg spills.
+  ;; Loads all 4 equilibrated rows of an n=4 interval block.
   (def- load-block-rows-4 ((a f64-vec) (b f64-vec) (c f64-vec) (d-row f64-vec) (d-col f64-vec) (u !f64-vec)
                            (blk i64) (base-row i64) (m i64) (nk i64) (k i64) (cp i64)) -> !f64-vec
-    (let* ((pb (fxshl (fx+ m 1) 2)) (poff (fx* (fx+ base-row nk) cp)) (ab0 (fxshl blk 4))
-           (da0 (f64-vec-ref d-col base-row)) (da1 (f64-vec-ref d-col (fx+ base-row 1)))
-           (da2 (f64-vec-ref d-col (fx+ base-row 2))) (da3 (f64-vec-ref d-col (fx+ base-row 3)))
-           (db0 (f64-vec-ref d-col (fx+ base-row 4))) (db1 (f64-vec-ref d-col (fx+ base-row 5)))
-           (db2 (f64-vec-ref d-col (fx+ base-row 6))) (db3 (f64-vec-ref d-col (fx+ base-row 7)))
-           (dp0 (if (fx= k 2) (f64-vec-ref d-col pb) 0.0)) (dp1 (if (fx= k 2) (f64-vec-ref d-col (fx+ pb 1)) 0.0))
-           ((u1 !f64-vec) (load-blk4-row u a b c d-row base-row ab0 0 poff cp k da0 da1 da2 da3 db0 db1 db2 db3 dp0 dp1 m))
-           ((u2 !f64-vec) (load-blk4-row u1 a b c d-row base-row ab0 1 poff cp k da0 da1 da2 da3 db0 db1 db2 db3 dp0 dp1 m))
-           ((u3 !f64-vec) (load-blk4-row u2 a b c d-row base-row ab0 2 poff cp k da0 da1 da2 da3 db0 db1 db2 db3 dp0 dp1 m)))
-      (load-blk4-row u3 a b c d-row base-row ab0 3 poff cp k da0 da1 da2 da3 db0 db1 db2 db3 dp0 dp1 m)))
+    (load-blk4-loop u a b c d-row d-col base-row (fxshl blk 4) (fx* (fx+ base-row nk) cp) 0 m k cp))
 
   ;; Loads equilibrated interval block blk [A_blk | B_blk | 0 | C_blk] into u_buf rows (base-row+nk ..).
   (def- load-block-rows ((a f64-vec) (b f64-vec) (c f64-vec) (d-row f64-vec) (d-col f64-vec) (u !f64-vec)
@@ -725,138 +734,57 @@
       (let ((val (f64-vec-ref rs (fx+ n r))))
         (shift-rscales (f64-vec-set rs r val) (fx+ r 1) nk n))))
 
-  ;; Swaps four consecutive f64 lanes between offsets i1+off and i2+off in place.
-  (defmacro swap-blk4 (p i1 i2 off)
-    `(let* (((p# !f64-vec) ,p) (a# (fx+ ,i1 ,off)) (b# (fx+ ,i2 ,off))
-            (u0# (f64-vec-ref p# a#)) (v0# (f64-vec-ref p# b#))
-            (u1# (f64-vec-ref p# (fx+ a# 1))) (v1# (f64-vec-ref p# (fx+ b# 1)))
-            (u2# (f64-vec-ref p# (fx+ a# 2))) (v2# (f64-vec-ref p# (fx+ b# 2)))
-            (u3# (f64-vec-ref p# (fx+ a# 3))) (v3# (f64-vec-ref p# (fx+ b# 3)))
-            ((p1# !f64-vec) (f64-vec-set (f64-vec-set p# a# v0#) b# u0#))
-            ((p2# !f64-vec) (f64-vec-set (f64-vec-set p1# (fx+ a# 1) v1#) (fx+ b# 1) u1#))
-            ((p3# !f64-vec) (f64-vec-set (f64-vec-set p2# (fx+ a# 2) v2#) (fx+ b# 2) u2#)))
-       (f64-vec-set (f64-vec-set p3# (fx+ a# 3) v3#) (fx+ b# 3) u3#)))
-
-  ;; Compact 4-GPR multi-IV row swap loop (steps 4/2/1 lanes with zero #505 preheader or code bloat).
-  (def- swap-step ((p !f64-vec) (i1 i64) (i2 i64) (rem i64)) -> !f64-vec
-    (cond
-      ((fx>= rem 4) (swap-step (swap-blk4 p i1 i2 0) (fx+ i1 4) (fx+ i2 4) (fx- rem 4)))
-      ((fx>= rem 2)
-       (let* ((u0 (f64-vec-ref p i1)) (v0 (f64-vec-ref p i2))
-              (u1 (f64-vec-ref p (fx+ i1 1))) (v1 (f64-vec-ref p (fx+ i2 1)))
-              ((p1 !f64-vec) (f64-vec-set (f64-vec-set p i1 v0) i2 u0)))
-         (swap-step (f64-vec-set (f64-vec-set p1 (fx+ i1 1) v1) (fx+ i2 1) u1) (fx+ i1 2) (fx+ i2 2) (fx- rem 2))))
-      ((fx> rem 0)
-       (let ((v1 (f64-vec-ref p i1)) (v2 (f64-vec-ref p i2))) (f64-vec-set (f64-vec-set p i1 v2) i2 v1)))
-      (t p)))
+  ;; Single-IV #505-BCE in-place row swap loop: p[i1+k] <-> p[i2+k] for k in [0..rem).
+  (def- swap-step ((p !f64-vec) (i1 i64) (i2 i64) (k i64) (rem i64)) -> !f64-vec
+    (if (fx>= k rem) p
+      (let* ((a (fx+ i1 k)) (b (fx+ i2 k)) (u (f64-vec-ref p a)) (v (f64-vec-ref p b)))
+        (swap-step (f64-vec-set (f64-vec-set p a v) b u) i1 i2 (fx+ k 1) rem))))
 
   ;; Swaps entries between two rows starting at i1 and i2 until i1 reaches end1.
   (def- swap-row-seg ((p !f64-vec) (i1 i64) (i2 i64) (end1 i64)) -> !f64-vec
-    (swap-step p i1 i2 (fx- end1 i1)))
+    (swap-step p i1 i2 0 (fx- end1 i1)))
 
-  ;; Updates 4 consecutive lanes of one row j -= m * (pc0..pc3) with all reads completed before writes.
-  (defmacro axpy1-row4 (p j m pc0 pc1 pc2 pc3)
-    `(let* (((p# !f64-vec) ,p) (j# ,j) (m# ,m)
-            (v0# (f64- (f64-vec-ref p# j#) (f64* m# ,pc0)))
-            (v1# (f64- (f64-vec-ref p# (fx+ j# 1)) (f64* m# ,pc1)))
-            (v2# (f64- (f64-vec-ref p# (fx+ j# 2)) (f64* m# ,pc2)))
-            (v3# (f64- (f64-vec-ref p# (fx+ j# 3)) (f64* m# ,pc3))))
-       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p# j# v0#) (fx+ j# 1) v1#) (fx+ j# 2) v2#) (fx+ j# 3) v3#)))
-
-  ;; Updates 4 consecutive columns across 4 rows reusing 4 pivot loads across all 16 FMAs.
-  (defmacro axpy4-blk4 (p r0 cp rc off m0 m1 m2 m3)
-    `(let* (((p# !f64-vec) ,p) (rk# (fx+ ,rc ,off))
-            (pc0# (f64-vec-ref p# rk#)) (pc1# (f64-vec-ref p# (fx+ rk# 1)))
-            (pc2# (f64-vec-ref p# (fx+ rk# 2))) (pc3# (f64-vec-ref p# (fx+ rk# 3)))
-            (j0# (fx+ ,r0 ,off)) (j1# (fx+ j0# ,cp)) (j2# (fx+ j1# ,cp)) (j3# (fx+ j2# ,cp))
-            ((p1# !f64-vec) (axpy1-row4 p# j0# ,m0 pc0# pc1# pc2# pc3#))
-            ((p2# !f64-vec) (axpy1-row4 p1# j1# ,m1 pc0# pc1# pc2# pc3#))
-            ((p3# !f64-vec) (axpy1-row4 p2# j2# ,m2 pc0# pc1# pc2# pc3#)))
-       (axpy1-row4 p3# j3# ,m3 pc0# pc1# pc2# pc3#)))
-
-  ;; Updates 2 consecutive columns across 4 rows reusing 2 pivot loads across 8 FMAs.
-  (defmacro axpy4-blk2 (p r0 cp rc off m0 m1 m2 m3)
-    `(let* (((p# !f64-vec) ,p) (rk# (fx+ ,rc ,off))
-            (pc0# (f64-vec-ref p# rk#)) (pc1# (f64-vec-ref p# (fx+ rk# 1)))
-            (j0# (fx+ ,r0 ,off)) (j1# (fx+ j0# ,cp)) (j2# (fx+ j1# ,cp)) (j3# (fx+ j2# ,cp))
-            (a0# (f64- (f64-vec-ref p# j0#) (f64* ,m0 pc0#))) (a1# (f64- (f64-vec-ref p# (fx+ j0# 1)) (f64* ,m0 pc1#)))
-            ((p1# !f64-vec) (f64-vec-set (f64-vec-set p# j0# a0#) (fx+ j0# 1) a1#))
-            (b0# (f64- (f64-vec-ref p1# j1#) (f64* ,m1 pc0#))) (b1# (f64- (f64-vec-ref p1# (fx+ j1# 1)) (f64* ,m1 pc1#)))
-            ((p2# !f64-vec) (f64-vec-set (f64-vec-set p1# j1# b0#) (fx+ j1# 1) b1#))
-            (c0# (f64- (f64-vec-ref p2# j2#) (f64* ,m2 pc0#))) (c1# (f64- (f64-vec-ref p2# (fx+ j2# 1)) (f64* ,m2 pc1#)))
-            ((p3# !f64-vec) (f64-vec-set (f64-vec-set p2# j2# c0#) (fx+ j2# 1) c1#))
-            (d0# (f64- (f64-vec-ref p3# j3#) (f64* ,m3 pc0#))) (d1# (f64- (f64-vec-ref p3# (fx+ j3# 1)) (f64* ,m3 pc1#))))
-       (f64-vec-set (f64-vec-set p3# j3# d0#) (fx+ j3# 1) d1#)))
-
-  ;; Compact 5-GPR + 4-XMM multi-IV 4-row AXPY loop (4/2/1 cols per step, zero #505 bloat, tiny L1i footprint).
-  (def- axpy-4-step ((p !f64-vec) (j0 i64) (cp i64) (rc i64) (rem i64)
+  ;; Single-IV #505-BCE 4-row AXPY loop reusing each pivot load p[rc+k] across 4 rows (zero hand-unroll bloat).
+  (def- axpy-4-step ((p !f64-vec) (j0 i64) (j1 i64) (j2 i64) (j3 i64) (rc i64) (k i64) (rem i64)
                       (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> !f64-vec
-    (cond
-      ((fx>= rem 4) (axpy-4-step (axpy4-blk4 p j0 cp rc 0 m0 m1 m2 m3) (fx+ j0 4) cp (fx+ rc 4) (fx- rem 4) m0 m1 m2 m3))
-      ((fx>= rem 2) (axpy-4-step (axpy4-blk2 p j0 cp rc 0 m0 m1 m2 m3) (fx+ j0 2) cp (fx+ rc 2) (fx- rem 2) m0 m1 m2 m3))
-      ((fx> rem 0)
-       (let* ((pc (f64-vec-ref p rc)) (j1 (fx+ j0 cp)) (j2 (fx+ j1 cp)) (j3 (fx+ j2 cp))
-              ((q1 !f64-vec) (f64-vec-set p j0 (f64- (f64-vec-ref p j0) (f64* m0 pc))))
-              ((q2 !f64-vec) (f64-vec-set q1 j1 (f64- (f64-vec-ref q1 j1) (f64* m1 pc))))
-              ((q3 !f64-vec) (f64-vec-set q2 j2 (f64- (f64-vec-ref q2 j2) (f64* m2 pc)))))
-         (f64-vec-set q3 j3 (f64- (f64-vec-ref q3 j3) (f64* m3 pc)))))
-      (t p)))
+    (if (fx>= k rem) p
+      (let* ((pc (f64-vec-ref p (fx+ rc k)))
+             (a0 (fx+ j0 k)) (a1 (fx+ j1 k)) (a2 (fx+ j2 k)) (a3 (fx+ j3 k))
+             ((p1 !f64-vec) (f64-vec-set p a0 (f64- (f64-vec-ref p a0) (f64* m0 pc))))
+             ((p2 !f64-vec) (f64-vec-set p1 a1 (f64- (f64-vec-ref p1 a1) (f64* m1 pc))))
+             ((p3 !f64-vec) (f64-vec-set p2 a2 (f64- (f64-vec-ref p2 a2) (f64* m2 pc)))))
+        (axpy-4-step (f64-vec-set p3 a3 (f64- (f64-vec-ref p3 a3) (f64* m3 pc)))
+          j0 j1 j2 j3 rc (fx+ k 1) rem m0 m1 m2 m3))))
 
   ;; 4-row tiled AXPY reusing pivot loads across 4 rows.
   (def- axpy-4rows ((p !f64-vec) (r0 i64) (cp i64) (rc i64) (k i64) (rem i64)
                     (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> !f64-vec
-    (axpy-4-step p (fx+ r0 k) cp (fx+ rc k) (fx- rem k) m0 m1 m2 m3))
+    (let* ((j0 (fx+ r0 k)) (j1 (fx+ j0 cp)) (j2 (fx+ j1 cp)) (j3 (fx+ j2 cp)))
+      (axpy-4-step p j0 j1 j2 j3 (fx+ rc k) 0 (fx- rem k) m0 m1 m2 m3)))
 
-  ;; Updates 4 consecutive columns across 2 rows reusing 4 pivot loads across 8 FMAs.
-  (defmacro axpy2-blk4 (p r0 cp rc off m0 m1)
-    `(let* (((p# !f64-vec) ,p) (rk# (fx+ ,rc ,off))
-            (pc0# (f64-vec-ref p# rk#)) (pc1# (f64-vec-ref p# (fx+ rk# 1)))
-            (pc2# (f64-vec-ref p# (fx+ rk# 2))) (pc3# (f64-vec-ref p# (fx+ rk# 3)))
-            (j0# (fx+ ,r0 ,off)) (j1# (fx+ j0# ,cp))
-            ((p1# !f64-vec) (axpy1-row4 p# j0# ,m0 pc0# pc1# pc2# pc3#)))
-       (axpy1-row4 p1# j1# ,m1 pc0# pc1# pc2# pc3#)))
-
-  ;; Compact 5-GPR + 2-XMM multi-IV 2-row AXPY loop (4/2/1 cols per step, zero #505 bloat).
-  (def- axpy-2-step ((p !f64-vec) (j0 i64) (cp i64) (rc i64) (rem i64) (m0 f64) (m1 f64)) -> !f64-vec
-    (cond
-      ((fx>= rem 4) (axpy-2-step (axpy2-blk4 p j0 cp rc 0 m0 m1) (fx+ j0 4) cp (fx+ rc 4) (fx- rem 4) m0 m1))
-      ((fx>= rem 2)
-       (let* ((pc0 (f64-vec-ref p rc)) (pc1 (f64-vec-ref p (fx+ rc 1))) (j1 (fx+ j0 cp))
-              (a0 (f64- (f64-vec-ref p j0) (f64* m0 pc0))) (a1 (f64- (f64-vec-ref p (fx+ j0 1)) (f64* m0 pc1)))
-              ((p1 !f64-vec) (f64-vec-set (f64-vec-set p j0 a0) (fx+ j0 1) a1))
-              (b0 (f64- (f64-vec-ref p1 j1) (f64* m1 pc0))) (b1 (f64- (f64-vec-ref p1 (fx+ j1 1)) (f64* m1 pc1))))
-         (axpy-2-step (f64-vec-set (f64-vec-set p1 j1 b0) (fx+ j1 1) b1) (fx+ j0 2) cp (fx+ rc 2) (fx- rem 2) m0 m1)))
-      ((fx> rem 0)
-       (let* ((pc (f64-vec-ref p rc)) (j1 (fx+ j0 cp))
-              ((q1 !f64-vec) (f64-vec-set p j0 (f64- (f64-vec-ref p j0) (f64* m0 pc)))))
-         (f64-vec-set q1 j1 (f64- (f64-vec-ref q1 j1) (f64* m1 pc)))))
-      (t p)))
+  ;; Single-IV #505-BCE 2-row AXPY loop reusing each pivot load p[rc+k] across 2 rows.
+  (def- axpy-2-step ((p !f64-vec) (j0 i64) (j1 i64) (rc i64) (k i64) (rem i64) (m0 f64) (m1 f64)) -> !f64-vec
+    (if (fx>= k rem) p
+      (let* ((pc (f64-vec-ref p (fx+ rc k))) (a0 (fx+ j0 k)) (a1 (fx+ j1 k))
+             ((p1 !f64-vec) (f64-vec-set p a0 (f64- (f64-vec-ref p a0) (f64* m0 pc)))))
+        (axpy-2-step (f64-vec-set p1 a1 (f64- (f64-vec-ref p1 a1) (f64* m1 pc)))
+          j0 j1 rc (fx+ k 1) rem m0 m1))))
 
   ;; 2-row tiled AXPY reusing pivot loads across 2 rows.
   (def- axpy-2rows ((p !f64-vec) (r0 i64) (cp i64) (rc i64) (k i64) (rem i64) (m0 f64) (m1 f64)) -> !f64-vec
-    (axpy-2-step p (fx+ r0 k) cp (fx+ rc k) (fx- rem k) m0 m1))
+    (let* ((j0 (fx+ r0 k)) (j1 (fx+ j0 cp)))
+      (axpy-2-step p j0 j1 (fx+ rc k) 0 (fx- rem k) m0 m1)))
 
-  ;; Updates 4 consecutive lanes of one row ij+off -= mult * p[rc+off..+4].
-  (defmacro axpy1-blk4 (p ij rc off mult)
-    `(let* (((p# !f64-vec) ,p) (r# (fx+ ,rc ,off))
-            (pc0# (f64-vec-ref p# r#)) (pc1# (f64-vec-ref p# (fx+ r# 1)))
-            (pc2# (f64-vec-ref p# (fx+ r# 2))) (pc3# (f64-vec-ref p# (fx+ r# 3))))
-       (axpy1-row4 p# (fx+ ,ij ,off) ,mult pc0# pc1# pc2# pc3#)))
-
-  ;; Compact 4-GPR + 1-XMM multi-IV single-row AXPY loop (4/2/1 cols per step, zero #505 bloat).
-  (def- axpy-1-step ((p !f64-vec) (ij i64) (rc i64) (rem i64) (mult f64)) -> !f64-vec
-    (cond
-      ((fx>= rem 4) (axpy-1-step (axpy1-blk4 p ij rc 0 mult) (fx+ ij 4) (fx+ rc 4) (fx- rem 4) mult))
-      ((fx>= rem 2)
-       (let ((v0 (f64- (f64-vec-ref p ij) (f64* mult (f64-vec-ref p rc))))
-             (v1 (f64- (f64-vec-ref p (fx+ ij 1)) (f64* mult (f64-vec-ref p (fx+ rc 1))))))
-         (axpy-1-step (f64-vec-set (f64-vec-set p ij v0) (fx+ ij 1) v1) (fx+ ij 2) (fx+ rc 2) (fx- rem 2) mult)))
-      ((fx> rem 0) (f64-vec-set p ij (f64- (f64-vec-ref p ij) (f64* mult (f64-vec-ref p rc)))))
-      (t p)))
+  ;; Single-IV #505-BCE single-row AXPY loop (5 GPRs + 1 XMM, zero spills, full lv-wdisp).
+  (def- axpy-1-step ((p !f64-vec) (ij i64) (rc i64) (k i64) (rem i64) (mult f64)) -> !f64-vec
+    (if (fx>= k rem) p
+      (let ((a (fx+ ij k)))
+        (axpy-1-step (f64-vec-set p a (f64- (f64-vec-ref p a) (f64* mult (f64-vec-ref p (fx+ rc k)))))
+          ij rc (fx+ k 1) rem mult))))
 
   ;; Single-row AXPY p[ij+k..+rem) -= mult * p[rc+k..+rem).
   (def- axpy-row-seg ((p !f64-vec) (ij i64) (rc i64) (k i64) (rem i64) (mult f64)) -> !f64-vec
-    (axpy-1-step p (fx+ ij k) (fx+ rc k) (fx- rem k) mult))
+    (axpy-1-step p (fx+ ij k) (fx+ rc k) 0 (fx- rem k) mult))
 
   ;; Scales all subdiagonal column multipliers p[ij], p[ij+cp], ... /= piv in one 5-param PWF loop (0 imul).
   (def- scale-col-mults ((p !f64-vec) (ij i64) (end-ij i64) (cp i64) (piv f64)) -> !f64-vec
@@ -1214,42 +1142,18 @@
                  (vec-pos-finite-loop dr 0 nvars) (vec-pos-finite-loop dc 0 nvars)
                  (valid-all-pivs? piv 0 (fx- m 1) n rp)))))))))
 
-  ;; 4x-unrolled single-IV #505-BCE elementwise product out[i..+4) = a[i..+4) * b[i..+4).
-  (def- mul-vecs-4 ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (end4 i64)) -> !f64-vec
-    (if (fx>= i end4) out
-      (let* (((o1 !f64-vec) (f64-vec-set out i (f64* (f64-vec-ref a i) (f64-vec-ref b i))))
-             ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 1) (f64* (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1)))))
-             ((o3 !f64-vec) (f64-vec-set o2 (fx+ i 2) (f64* (f64-vec-ref a (fx+ i 2)) (f64-vec-ref b (fx+ i 2))))))
-        (mul-vecs-4 a b (f64-vec-set o3 (fx+ i 3) (f64* (f64-vec-ref a (fx+ i 3)) (f64-vec-ref b (fx+ i 3)))) (fx+ i 4) end4))))
+  ;; Elementwise product a * b using hardware AVX2 f64-vec-mul (empty on zero length).
+  (def- mul-vecs-loop ((a f64-vec) (b f64-vec) (n i64)) -> f64-vec
+    (if (fx<= n 0) (f64-vec-make 0 0.0) (f64-vec-mul a b)))
 
-  ;; Scalar tail elementwise product out[i..n) = a[i..n) * b[i..n).
-  (def- mul-vecs-1 ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) out
-      (mul-vecs-1 a b (f64-vec-set out i (f64* (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
-
-  ;; Applies elementwise product out[i] = a[i] * b[i] into an affine buffer.
-  (def- mul-vecs-loop ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
-    (let ((n4 (fxand n -4)))
-      (mul-vecs-1 a b (mul-vecs-4 a b out i n4) n4 n)))
-
-  ;; 4x-unrolled single-IV #505-BCE in-place unscaling z[i..+4) *= d-col[i..+4).
-  (def- unscale-4 ((z !f64-vec) (d-col f64-vec) (i i64) (end4 i64)) -> !f64-vec
-    (if (fx>= i end4) z
-      (let* (((z1 !f64-vec) (f64-vec-set z i (f64* (f64-vec-ref z i) (f64-vec-ref d-col i))))
-             ((z2 !f64-vec) (f64-vec-set z1 (fx+ i 1) (f64* (f64-vec-ref z1 (fx+ i 1)) (f64-vec-ref d-col (fx+ i 1)))))
-             ((z3 !f64-vec) (f64-vec-set z2 (fx+ i 2) (f64* (f64-vec-ref z2 (fx+ i 2)) (f64-vec-ref d-col (fx+ i 2))))))
-        (unscale-4 (f64-vec-set z3 (fx+ i 3) (f64* (f64-vec-ref z3 (fx+ i 3)) (f64-vec-ref d-col (fx+ i 3))))
-          d-col (fx+ i 4) end4))))
-
-  ;; Scalar tail in-place unscaling z[i..n) *= d-col[i..n).
+  ;; Single-IV #505-BCE in-place unscaling z[i..n) *= d-col[i..n).
   (def- unscale-1 ((z !f64-vec) (d-col f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) z
       (unscale-1 (f64-vec-set z i (f64* (f64-vec-ref z i) (f64-vec-ref d-col i))) d-col (fx+ i 1) n)))
 
   ;; Unscales affine solution z[i] *= d-col[i] in place and verifies finiteness.
   (def- unscale-finish ((z !f64-vec) (d-col f64-vec) (i i64) (n i64)) -> (r/Result f64-vec str)
-    (let ((n4 (fxand n -4)))
-      (finish-solve-vec (unscale-1 (unscale-4 z d-col i n4) d-col n4 n))))
+    (finish-solve-vec (unscale-1 z d-col i n)))
 
   ;; Applies strictly-lower multipliers in u rows [c+1..n-1] to prhs[j..n-1] (additive u-idx, 0 imul).
   (def- fwd-elim-top ((u f64-vec) (u-idx i64) (cp i64) (prhs !f64-vec) (j i64) (n i64) (pc f64)) -> !f64-vec
@@ -1605,7 +1509,7 @@
       (if (not (and (fx< m max-nodes) (fx<= nvars cap)
                  (fx= (f64-vec-len rhs) nvars) (bvp-vec-finite? rhs)))
         (r/Err "bvp_abd: invalid RHS length or nonfinite entries")
-        (let ((srhs (mul-vecs-loop rhs d-row (f64-vec-make nvars 0.0) 0 nvars)))
+        (let ((srhs (mul-vecs-loop rhs d-row nvars)))
           (if (not (bvp-vec-finite? srhs))
             (r/Err "bvp_abd: nonfinite scaled RHS")
             (let* ((mn (fx* m n))
@@ -1780,7 +1684,7 @@
     (let* ((d-row (at sc 0)) (d-col (at sc 1)) (r-norm (at sc 2))
            (nk (fx+ nn kk)) (rp (fx+ (fx* 2 nn) kk)) (cp (fx+ (fx* 3 nn) kk))
            (u-len (at ext 0)) (nvars (at ext 4)) (mn (fx* mm nn))
-           (srhs (mul-vecs-loop rhs d-row (f64-vec-make nvars 0.0) 0 nvars)))
+           (srhs (mul-vecs-loop rhs d-row nvars)))
       (if (not (bvp-vec-finite? srhs))
         (r/Err "bvp_abd: nonfinite scaled RHS")
         (let* (((ctx AbdCtx) (vec a b c d-row d-col r-norm mm nn kk nk rp cp))
@@ -1952,7 +1856,7 @@
   (def- dense-solve-with-scales ((mat f64-vec) (rhs f64-vec) (d-row f64-vec) (d-col f64-vec)
                                  (d i64) (d2 i64)) -> (r/Result f64-vec str)
     (let* ((eq-pair (dense-equil-fill mat d-row d-col (f64-vec-make d2 0.0) (f64-vec-make d 0.0) 0 d))
-           (srhs (mul-vecs-loop rhs d-row (f64-vec-make d 0.0) 0 d)))
+           (srhs (mul-vecs-loop rhs d-row d)))
       (if (not (bvp-vec-finite? srhs))
         (r/Err "bvp_abd: nonfinite scaled dense RHS")
         (match (dense-lu-step (f64-vec-scale (car eq-pair) 1.0)
@@ -1963,7 +1867,7 @@
              (match (back-square (car lu) r1 (fx- d 1) d)
                ((r/Err e) (r/Err e))
                ((r/Ok w)
-                (let ((x (mul-vecs-loop w d-col (f64-vec-make d 0.0) 0 d)))
+                (let ((x (mul-vecs-loop w d-col d)))
                   (if (bvp-vec-finite? x) (r/Ok x) (r/Err "bvp_abd: nonfinite dense solve")))))))))))
 
   ;; Solves a dense row-major dim x dim system A*x = rhs via exact power-of-two equilibration and pivoted LU.
