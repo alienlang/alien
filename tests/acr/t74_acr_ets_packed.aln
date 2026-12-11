@@ -953,6 +953,54 @@
         (and (null ig) (not ip) (fx= isz 0) (fx= ittl -2) (fx< el 1000))))
     1600))
 
+;; Regressions for timing-wheel exp <= cur, cancel/reschedule on W-EXP-HEAD, idempotent cancel, and 61-bit delta overflow.
+(def- test-wheel-edge-regressions () -> i64 !io
+  ;; 1. exp == cur and exp < cur must expire on the very next advance (not 31 ticks late)
+  (let* (((w0 !i64-vec) (wh/wheel-new 100 16))
+         ((w1 !i64-vec) (wh/wheel-schedule w0 -1 7 100))
+         ((w2 !i64-vec) (wh/wheel-schedule w1 -1 8 95))
+         ((w3 !i64-vec) (wh/wheel-advance w2 101)))
+    (check "wheel exp <= cur expires on next tick" (and (fx= (wh/wheel-exp-cnt w3) 2) (fx= (wh/wheel-live w3) 0))))
+  ;; 2. cancel + double-cancel + reschedule on W-EXP-HEAD nodes without double-free or freelist aliasing
+  (let* (((w0 !i64-vec) (wh/wheel-new 0 16))
+         ((w1 !i64-vec) (wh/wheel-schedule w0 -1 10 5))
+         (n0 (wh/wheel-ret0 w1))
+         ((w2 !i64-vec) (wh/wheel-schedule w1 -1 20 5))
+         (n1 (wh/wheel-ret0 w2))
+         ((w3 !i64-vec) (wh/wheel-schedule w2 -1 30 5))
+         (n2 (wh/wheel-ret0 w3))
+         ((w4 !i64-vec) (wh/wheel-advance w3 10))
+         ;; Cancel middle/head node n1 twice (must be idempotent) and reschedule n0 off W-EXP-HEAD
+         ((w5 !i64-vec) (wh/wheel-cancel (wh/wheel-cancel w4 n1) n1))
+         ((w6 !i64-vec) (wh/wheel-schedule w5 n0 10 50))
+         (ec1 (wh/wheel-exp-cnt w6))
+         (lv1 (wh/wheel-live w6))
+         ((w7 !i64-vec) (wh/wheel-pop-expired w6))
+         (p0-ht (wh/wheel-ret0 w7))
+         (p0-id (wh/wheel-ret1 w7))
+         ((w8 !i64-vec) (wh/wheel-pop-expired w7))
+         (p1-ht (wh/wheel-ret0 w8))
+         ;; Allocate 2 fresh nodes: must get distinct nids (no freelist cycle!)
+         ((w9 !i64-vec) (wh/wheel-schedule w8 -1 40 60))
+         (a0 (wh/wheel-ret0 w9))
+         ((w10 !i64-vec) (wh/wheel-schedule w9 -1 50 70))
+         (a1 (wh/wheel-ret0 w10))
+         ((w11 !i64-vec) (wh/wheel-advance w10 70)))
+    (check "wheel cancel/reschedule on W-EXP-HEAD exact & acyclic freelist"
+      (and (fx= ec1 1) (fx= lv1 1) (fx= p0-ht 30) (fx= p0-id n2) (fx= p1-ht -1)
+           (not (fx= a0 a1)) (fx= (wh/wheel-exp-cnt w11) 3) (fx= (wh/wheel-live w11) 0))))
+  ;; 3. Negative cur with large exp (61-bit delta overflow) lands in overflow bucket and survives until due
+  (let* (((w0 !i64-vec) (wh/wheel-new -100 16))
+         ((w1 !i64-vec) (wh/wheel-schedule w0 -1 42 (core/ets-fx-max)))
+         ((w2 !i64-vec) (wh/wheel-advance w1 0))
+         (ec2 (wh/wheel-exp-cnt w2))
+         (lv2 (wh/wheel-live w2))
+         ((w3 !i64-vec) (wh/wheel-advance w2 (core/ets-fx-max))))
+    (check "wheel 61-bit delta overflow survives & expires at fx-max"
+      (and (fx= ec2 0) (fx= lv2 1)
+           (fx= (wh/wheel-exp-cnt w3) 1) (fx= (wh/wheel-live w3) 0))))
+  1)
+
 ;; Run all phases (pure StrTab, I64Tab, Wheel oracle, live ACR, and audit regressions) and print PASS.
 (def xa-cli-main () -> i64 (!io !actors)
   (let* ((p1a (test-str-wrap-collisions))
@@ -964,7 +1012,7 @@
          (p3b (test-simultaneous-colliding-expiry))
          (p3c (fuzz-wheel-oracle (wh/wheel-new 0 16) (map) (map) 0 0 4000 555123456))
          (p4 (test-live-acr))
-         (p5 (test-audit-regressions)))
+         (p5 (fx+ (test-audit-regressions) (test-wheel-edge-regressions))))
     (print (cat "PASS t74_acr_ets_packed: str_fuzz=" (str p1b)
                 " i64_fuzz=" (str p2b)
                 " wheel_oracle=" (str p3c)
