@@ -723,74 +723,144 @@
                   (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
                  (t (f-exit mem pos row last e)))))))))
 
-  ;; Compact pre-accept tracking loop once a single thread left idle at cand >= 0 (no mem[88] loads, no cand == -1
-  ;; branch): hands off to f-fast-plain on first accept (locking cand in mem[87]) or any secondary start byte c in fmask.
-  (def- f-fast-track ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (cand i64)
-                      (fmask i64)) -> !i32-vec
+  ;; Compact pre-accept idle/tracking loop (cand < 0 is idle, cand >= 0 is tracking; self-tail-recursive for Wasm32).
+  (def- f-fast-pre ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (cand i64) (fmask i64)) -> !i32-vec
     (if (fx>= pos n1)
       (f-exit-exact mem pos row -1 -1 -6)
       (let* ((c (byte cls (byte s pos)))
              (e (at mem (fx+ row c))))
         (cond
+          ((fx< cand 0)
+           (cond
+             ((fx>= e 0) (f-fast-pre s cls mem (fx+ pos 1) n1 e pos fmask))
+             ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
+             (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
+                  (cond
+                    ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                     (f-fast-pre s cls mem (fx+ pos 1) n1 (fxshr v 3) -1 fmask))
+                    ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
+                    ((fx= (fxand fl 2) 2)
+                     (f-exit-exact mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos -1) -1 -7))
+                    (t (f-exit-exact mem pos row -1 -1 e)))))))
           ((fx>= e 0)
            (if (fx> (fxand fmask (fxshl 1 c)) 0)
              (f-fast-plain s cls mem (fx+ pos 1) n1 e -1)
-             (f-fast-track s cls mem (fx+ pos 1) n1 e cand fmask)))
+             (f-fast-pre s cls mem (fx+ pos 1) n1 e cand fmask)))
           ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
           (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
                (cond
                  ((fx= fl 1) (f-handoff s cls mem (fx+ pos 1) n1 (fxshr v 3) pos cand))
                  ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                  (f-fast-idle s cls mem (fx+ pos 1) n1 (fxshr v 3) fmask))
+                  (f-fast-pre s cls mem (fx+ pos 1) n1 (fxshr v 3) -1 fmask))
                  ((fx= (fxand fl 2) 2)
                   (let ((acc (fx= (fxand fl 1) 1)))
                     (f-exit-exact mem (fx+ pos 1) row (if acc pos -1) cand -7)))
                  (t (f-exit-exact mem pos row -1 (if (fx= fl 4) -1 cand) e)))))))))
 
-  ;; Compact pre-accept idle loop while cand == -1 (guaranteed in idle-row): transitions into f-fast-track on the first
-  ;; non-idle step (recording cand = pos) without loading mem[88] or testing fmask on idle bytes.
-  (def- f-fast-idle ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (fmask i64)) -> !i32-vec
-    (if (fx>= pos n1)
-      (f-exit-exact mem pos row -1 -1 -6)
-      (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
-        (cond
-          ((fx>= e 0) (f-fast-track s cls mem (fx+ pos 1) n1 e pos fmask))
-          ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
-          (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
-               (cond
-                 ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                  (f-fast-idle s cls mem (fx+ pos 1) n1 (fxshr v 3) fmask))
-                 ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
-                 ((fx= (fxand fl 2) 2)
-                  (f-exit-exact mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos -1) -1 -7))
-                 (t (f-exit-exact mem pos row -1 -1 e)))))))))
+  ;; Computes SIMD prefilter skip candidate q for idle start state at pos, updating mem[85..86] and storing q in mem[30].
+  (def- f-skip-calc ((d Dfa) (s str) (mem !i32-vec) (pos i64)) -> !i32-vec
+    (let ((kind (dfa-pf-kind d)) (n (len s)))
+      (cond
+        ((fx= kind 1)
+         (let* ((lit (dfa-pf-lit d))
+                (q (cond ((fx>= pos n) -1)
+                         ((fx>= (len lit) 2) (string-find s lit pos))
+                         (t (bytes-find-byte s pos (dfa-pf-b1 d))))))
+           (put mem 30 q)))
+        ((fx= kind 2)
+         (let* ((mn (dfa-pf-min d)) (mx (dfa-pf-max d)) (need (fx+ pos mn)))
+           (if (fx>= need n)
+             (put mem 30 -1)
+             (let ((cj (at mem 85)))
+               (if (fx>= cj need)
+                 (let ((q0 (fx- cj mx))) (put mem 30 (if (fx> q0 pos) q0 pos)))
+                 (let* ((lit (dfa-pf-lit d))
+                        (b2 (dfa-pf-b2 d))
+                        (j (cond ((fx>= (len lit) 2) (string-find s lit need))
+                                 ((fx>= b2 0) (find-b1-b2 s need n (dfa-pf-b1 d) b2 (dfa-pf-d2 d)))
+                                 (t (bytes-find-byte s need (dfa-pf-b1 d))))))
+                   (if (fx< j 0)
+                     (put mem 30 -1)
+                     (let ((q0 (fx- j mx)))
+                       (put (put (put mem 85 j) 86 (fx- j mn)) 30 (if (fx> q0 pos) q0 pos))))))))))
+        ((fx= kind 3)
+         (let ((cj (at mem 85)))
+           (if (fx<= pos cj)
+             (put mem 30 pos)
+             (let ((need (fx+ pos (dfa-pf-min d))))
+               (if (fx>= need n)
+                 (put mem 30 -1)
+                 (let* ((lit (dfa-pf-lit d))
+                        (j (if (fx>= (len lit) 2) (string-find s lit need) (bytes-find-byte s need (dfa-pf-b1 d)))))
+                   (if (fx< j 0)
+                     (put mem 30 -1)
+                     (let ((k (back-prefix s (dfa-pf-pre d) j pos)))
+                       (put (put (put mem 85 j) 86 j) 30 k)))))))))
+        (t (put mem 30 pos)))))
 
-  ;; Forward loop dispatcher for dfa-find (early == 0): runs compact store-free leaf f-fast-idle / f-fast-track
-  ;; (before first accept) or f-fast-plain and handles cold cache misses, prefilter skips, and EOF tails.
+  ;; Resolves prefilter jump from idle state at pos/row, storing next (status=0 or -7 done in mem[30], pos in 37, row in 38, cand in 87).
+  (def- f-skip-step ((d Dfa) (s str) (mem !i32-vec) (pos i64) (row i64)) -> !i32-vec
+    (let* (((m1 !i32-vec) (f-skip-calc d s mem pos))
+           (q (at m1 30)))
+      (cond
+        ((fx< q 0)
+         (if (fx< pos (len s))
+           (put (put m1 39 pos) 30 -7)
+           (put (put (put (put m1 30 0) 37 pos) 38 row) 87 -1)))
+        ((fx<= q pos) (put (put (put (put m1 30 0) 37 pos) 38 row) 87 -1))
+        ((dfa-no-assert d) (put (put (put (put m1 30 0) 37 q) 38 row) 87 -1))
+        (t (let* (((m2 !i32-vec) (start-state d s m1 0 q nil nil t))
+                  (e (at m2 30)))
+             (put (put (put (put m2 30 0) 37 q) 38 (row-of e)) 87 -2))))))
+
+  ;; Handles one special entry e out of pos, storing status (0 continue, -7 done) in mem[30], next pos in 37, row in 38, cand in 87.
+  (def- f-entry-step ((d Dfa) (s str) (mem !i32-vec) (pos i64) (e i64) (cand i64)) -> !i32-vec
+    (if (fx>= e 0)
+      (put (put (put (put mem 30 0) 37 (fx+ pos 1)) 38 e) 87 cand)
+      (let* ((v (fx- -2 e))
+             (fl (fxand v 7))
+             (early (fx= (at mem 36) 1))
+             ((m1 !i32-vec) (if (fx= (fxand fl 1) 1) (put mem 33 pos) mem)))
+        (cond
+          ((and (fx= (fxand fl 1) 1) early) (put m1 30 -7))
+          ((fx= (fxand fl 2) 2) (put (put (put m1 39 (fx+ pos 1)) 87 (if (fx>= cand 0) cand -1)) 30 -7))
+          ((fx= (fxand fl 4) 4)
+           (let ((p1 (fx+ pos 1)))
+             (if (fx<= p1 (at m1 86))
+               (put (put (put (put m1 30 0) 37 p1) 38 (fxshr v 3)) 87 -1)
+               (f-skip-step d s m1 p1 (fxshr v 3)))))
+          (t (put (put (put (put m1 30 0) 37 (fx+ pos 1)) 38 (fxshr v 3)) 87 cand))))))
+
+  ;; Self-tail-recursive forward loop for dfa-find (early == 0) in O(1) Wasm32 stack.
   (def- f-run-find ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (cand i64)) -> !i32-vec
     (let* ((fmask (dfa-fcls-mask d))
            (last0 (at mem 33))
            (idle0 (at mem 88))
            ((m1 !i32-vec) (cond
-                            ((and (fx< last0 0) (fx> fmask 0) (fx= cand -1) (fx= row idle0))
-                             (f-fast-idle s cls mem pos n1 row fmask))
-                            ((and (fx< last0 0) (fx> fmask 0) (fx>= cand 0))
-                             (f-fast-track s cls mem pos n1 row cand fmask))
+                            ((and (fx< last0 0) (fx> fmask 0) (or (fx>= cand 0) (and (fx= cand -1) (fx= row idle0))))
+                             (f-fast-pre s cls mem pos n1 row cand fmask))
                             (t (f-fast-plain s cls mem pos n1 row last0))))
            (e (at m1 30)))
       (cond
         ((fx= e -7) m1)
         ((fx= e -6) (let ((p (at m1 37)) (rw (at m1 38))) (f-tail d s cls (put m1 87 -1) p n1 rw)))
-        ((fx= e -1)
-         (let* ((p (at m1 37)) (rw (at m1 38))
-                ((m2 !i32-vec) (step d m1 rw (byte cls (byte s p))))
-                (e1 (at m2 30))
-                (e60 (at m2 60))
-                (ni (if (and (fx> fmask 0) (fx< e60 0) (not (fx= e60 -3)) (fx= (fxand (fx- -2 e60) 4) 4)) (row-of e60) -1)))
-           (f-entry d s cls (put (put m2 87 -1) 88 ni) p n1 e1 -2)))
-        (t (let ((p (at m1 37)) (c1 (at m1 87))) (f-entry d s cls m1 p n1 e c1))))))
+        (t
+         (let* (((m3 !i32-vec)
+                 (if (fx= e -1)
+                   (let* ((p (at m1 37)) (rw (at m1 38))
+                          ((m2 !i32-vec) (step d m1 rw (byte cls (byte s p))))
+                          (e1 (at m2 30))
+                          (e60 (at m2 60))
+                          (ni (if (and (fx> fmask 0) (fx< e60 0) (not (fx= e60 -3)) (fx= (fxand (fx- -2 e60) 4) 4)) (row-of e60) -1)))
+                     (f-entry-step d s (put (put m2 87 -1) 88 ni) p e1 -2))
+                   (let ((p (at m1 37)) (c1 (at m1 87)))
+                     (f-entry-step d s m1 p e c1)))))
+           (if (fx= (at m3 30) -7)
+             m3
+             (let ((p2 (at m3 37)) (r2 (at m3 38)) (c2 (at m3 87)))
+               (f-run-find d s cls m3 p2 n1 r2 c2))))))))
 
-  ;; Forward loop at pos in the state at row (early == 1 yes/no path, or dispatches to f-run-find when early == 0).
+  ;; Self-tail-recursive forward loop for early == 1 yes/no path (or dispatches to f-run-find when early == 0).
   (def- f-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
     (cond
       ((fx= (at mem 36) 0)
@@ -799,91 +869,18 @@
        (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
          (cond
            ((fx>= e 0) (f-run d s cls mem (fx+ pos 1) n1 e))
-           ((fx= e -1)
-            (let* (((m1 !i32-vec) (step d mem row (byte cls (byte s pos))))
-                   (e1 (at m1 30)))
-              (f-entry d s cls m1 pos n1 e1 -2)))
-           (t (f-entry d s cls mem pos n1 e -2)))))
+           (t
+            (let* (((m2 !i32-vec)
+                    (if (fx= e -1)
+                      (let* (((m1 !i32-vec) (step d mem row (byte cls (byte s pos))))
+                             (e1 (at m1 30)))
+                        (f-entry-step d s m1 pos e1 -2))
+                      (f-entry-step d s mem pos e -2))))
+              (if (fx= (at m2 30) -7)
+                m2
+                (let ((p2 (at m2 37)) (r2 (at m2 38)))
+                  (f-run d s cls m2 p2 n1 r2))))))))
       (t (f-tail d s cls mem pos n1 row))))
-
-  ;; Continues after a special transition entry e out of offset pos: handles accept, dead, and idle-prefilter skips.
-  (def- f-entry ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (e i64) (cand i64)) -> !i32-vec
-    (if (fx>= e 0)
-      (if (fx= (at mem 36) 0)
-        (f-run-find d s cls mem (fx+ pos 1) n1 e cand)
-        (f-run d s cls mem (fx+ pos 1) n1 e))
-      (let* ((v (fx- -2 e))
-             (fl (fxand v 7))
-             (early (fx= (at mem 36) 1))
-             ((m1 !i32-vec) (if (fx= (fxand fl 1) 1) (put mem 33 pos) mem)))
-        (cond
-          ((and (fx= (fxand fl 1) 1) early) m1)
-          ((fx= (fxand fl 2) 2) (put (put m1 39 (fx+ pos 1)) 87 (if (fx>= cand 0) cand -1)))
-          ((fx= (fxand fl 4) 4)
-           (let ((p1 (fx+ pos 1)))
-             (if (fx<= p1 (at m1 86))
-               (if early (f-run d s cls m1 p1 n1 (fxshr v 3)) (f-run-find d s cls m1 p1 n1 (fxshr v 3) -1))
-               (f-skip d s cls m1 p1 n1 (fxshr v 3)))))
-          (t (if early (f-run d s cls m1 (fx+ pos 1) n1 (fxshr v 3))
-               (f-run-find d s cls m1 (fx+ pos 1) n1 (fxshr v 3) cand)))))))
-
-  ;; Jumps to candidate offset q > pos (reusing row directly when assertion-free), runs at pos on q <= pos, or stops on q < 0.
-  (def- f-jump ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (q i64)) -> !i32-vec
-    (let ((early (fx= (at mem 36) 1)))
-      (cond
-        ((fx< q 0)
-         (cond
-           ((fx< pos (len s)) (put mem 39 pos))
-           (early (f-run d s cls mem pos n1 row))
-           (t (f-run-find d s cls mem pos n1 row -1))))
-        ((fx<= q pos) (if early (f-run d s cls mem pos n1 row) (f-run-find d s cls mem pos n1 row -1)))
-        ((dfa-no-assert d) (if early (f-run d s cls mem q n1 row) (f-run-find d s cls mem q n1 row -1)))
-        (t (let* (((m1 !i32-vec) (start-state d s mem 0 q nil nil t))
-                  (e (at m1 30)))
-             (if early (f-run d s cls m1 q n1 (row-of e)) (f-run-find d s cls m1 q n1 (row-of e) -2)))))))
-
-  ;; In the idle start state at row at offset pos: skips non-matching spans at SIMD speed via kind 1/2/3 prefilters.
-  (def- f-skip ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
-    (let ((kind (dfa-pf-kind d)) (n (len s)))
-      (cond
-        ((fx= kind 1)
-         (let* ((lit (dfa-pf-lit d))
-                (q (cond ((fx>= pos n) -1)
-                         ((fx>= (len lit) 2) (string-find s lit pos))
-                         (t (bytes-find-byte s pos (dfa-pf-b1 d))))))
-           (f-jump d s cls mem pos n1 row q)))
-        ((fx= kind 2)
-         (let* ((mn (dfa-pf-min d)) (mx (dfa-pf-max d)) (need (fx+ pos mn)))
-           (if (fx>= need n)
-             (f-jump d s cls mem pos n1 row -1)
-             (let ((cj (at mem 85)))
-               (if (fx>= cj need)
-                 (let ((q0 (fx- cj mx)))
-                   (f-jump d s cls mem pos n1 row (if (fx> q0 pos) q0 pos)))
-                 (let* ((lit (dfa-pf-lit d))
-                        (b2 (dfa-pf-b2 d))
-                        (j (cond ((fx>= (len lit) 2) (string-find s lit need))
-                                 ((fx>= b2 0) (find-b1-b2 s need n (dfa-pf-b1 d) b2 (dfa-pf-d2 d)))
-                                 (t (bytes-find-byte s need (dfa-pf-b1 d))))))
-                   (if (fx< j 0)
-                     (f-jump d s cls mem pos n1 row -1)
-                     (let ((q0 (fx- j mx)))
-                       (f-jump d s cls (put (put mem 85 j) 86 (fx- j mn)) pos n1 row
-                               (if (fx> q0 pos) q0 pos))))))))))
-        ((fx= kind 3)
-         (let ((cj (at mem 85)))
-           (if (fx<= pos cj)
-             (f-jump d s cls mem pos n1 row pos)
-             (let ((need (fx+ pos (dfa-pf-min d))))
-               (if (fx>= need n)
-                 (f-jump d s cls mem pos n1 row -1)
-                 (let* ((lit (dfa-pf-lit d))
-                        (j (if (fx>= (len lit) 2) (string-find s lit need) (bytes-find-byte s need (dfa-pf-b1 d)))))
-                   (if (fx< j 0)
-                     (f-jump d s cls mem pos n1 row -1)
-                     (let ((k (back-prefix s (dfa-pf-pre d) j pos)))
-                       (f-jump d s cls (put (put mem 85 j) 86 j) pos n1 row k)))))))))
-        (t (f-jump d s cls mem pos n1 row pos)))))
 
   ;; The last steps of a forward search at pos >= n1: the final newline (when the text ends with one), then the edge
   ;; of the text, whose accepting entry means a match ends at the end.
@@ -909,8 +906,13 @@
       (cond
         ((dead-p e) (put mem 39 pos))
         ((and (fx< e 0) (fx= (fxand (fx- -2 e) 4) 4))
-         (let ((rw (row-of e)))
-           (f-skip d s (dfa-bcls d) (put mem 88 (if (fx> (dfa-fcls-mask d) 0) rw -1)) pos n1 rw)))
+         (let* ((rw (row-of e))
+                ((m1 !i32-vec) (f-skip-step d s (put mem 88 (if (fx> (dfa-fcls-mask d) 0) rw -1)) pos rw))
+                (st (at m1 30)) (p2 (at m1 37)) (r2 (at m1 38)) (c2 (at m1 87)))
+           (cond
+             ((fx= st -7) m1)
+             ((fx= (at m1 36) 0) (f-run-find d s (dfa-bcls d) m1 p2 n1 r2 c2))
+             (t (f-run d s (dfa-bcls d) m1 p2 n1 r2)))))
         (t (let (((m0 !i32-vec) (put mem 88 -1)))
              (if (fx= (at m0 36) 0)
                (f-run-find d s (dfa-bcls d) m0 pos n1 (row-of e) -2)
@@ -976,7 +978,7 @@
                  (r-exit mem pos row last1 -7)
                  (r-fast s cls mem (fx- pos 1) lo (fxshr v 3) last1))))))))
 
-  ;; Backward loop at pos in the state at row, stepping over s[pos - 1] down to offset lo.
+  ;; Self-tail-recursive backward loop at pos in the state at row, stepping over s[pos - 1] down to offset lo.
   (def- r-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64)) -> !i32-vec
     (let* ((last0 (at mem 33))
            ((m1 !i32-vec) (r-fast s cls mem pos lo row last0))
@@ -987,10 +989,13 @@
         (t (let* ((p (at m1 37)) (rw (at m1 38))
                   ((m2 !i32-vec) (step d m1 rw (byte cls (byte s (fx- p 1)))))
                   (e1 (at m2 30)))
-             (r-entry d s cls m2 p lo e1))))))
+             (if (fx>= e1 0)
+               (r-run d s cls m2 (fx- p 1) lo e1)
+               (let* ((v (fx- -2 e1))
+                      ((m3 !i32-vec) (if (fx= (fxand v 1) 1) (put m2 33 p) m2)))
+                 (if (fx= (fxand v 2) 2) m3 (r-run d s cls m3 (fx- p 1) lo (fxshr v 3))))))))))
 
-  ;; Continues after the backwards step with entry e out of offset pos: an accepting entry means a match starts at
-  ;; pos; a dead one ends the search.
+  ;; Continues after the initial backwards step with entry e out of offset pos.
   (def- r-entry ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (e i64)) -> !i32-vec
     (if (fx>= e 0)
       (r-run d s cls mem (fx- pos 1) lo e)
