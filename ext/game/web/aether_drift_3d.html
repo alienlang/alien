@@ -102,15 +102,21 @@
     host.audio.muted = true;
     glPill.textContent = host.renderer?.usingWebGL2 ? 'WebGL2 3D' : 'Canvas2D';
 
-    let audioLoaded = false;
+    let audioLoaded = false, audioLoadP = null;
     async function ensureAudioRt() {
       audio.unlock();
       if (audioLoaded || audio.muted) return;
-      audioLoaded = true;
-      try {
-        const res = await fetch('../assets/adsp_game_sfx.unshared.wasm');
-        if (res.ok) await audio.loadWasm(new Uint8Array(await res.arrayBuffer()));
-      } catch (_) {}
+      if (audioLoadP) return audioLoadP;
+      audioLoadP = (async () => {
+        try {
+          const res = await fetch('../assets/adsp_game_sfx.unshared.wasm');
+          if (res.ok) {
+            await audio.loadWasm(new Uint8Array(await res.arrayBuffer()));
+            audioLoaded = true;
+          }
+        } catch (_) {}
+      })().finally(() => { audioLoadP = null; });
+      return audioLoadP;
     }
 
     let keysDown = 0, keysPressed = 0, ptrDown = false, ptrX = 180, ptrY = 420;
