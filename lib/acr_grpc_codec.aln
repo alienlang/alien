@@ -8,6 +8,7 @@
     grpc-parse-timeout grpc-format-timeout grpc-http-status-to-code parse-digits
     md-to-wire md-decode pairs-to-map grpc-content-type-p
     GsReqHdrs make-gsreqhdrs gsreqhdrs-err gsreqhdrs-pseudo gsreqhdrs-headers
+    GsFlood gs-flood-new gs-flood-ctl gs-flood-open gs-flood-reset
     gs-parse-hdrs gs-req-hdrs gs-hpack-decode strip-headers strip-data chunks-len
     header-frames status-pairs resp-pairs call-headers parse-status grpc-path-ok)
   (import acr_h2 :as h2)
@@ -337,35 +338,101 @@
     (headers (map str str)))
 
 
+  ;; Per-connection HTTP/2 control-frame and rapid-reset flood counters (CVE-2019-9512/9515, CVE-2023-44487).
+  (struct GsFlood (ctl-frames i64) (opened i64) (resets i64))
+
+  ;; Construct zeroed flood counters for a fresh gRPC HTTP/2 connection.
+  (def gs-flood-new () -> GsFlood
+    (make-gsflood 0 0 0))
+
+  ;; Count one non-ACK PING or SETTINGS control frame; returns nil once the 1024-frame flood cap is exceeded.
+  (def gs-flood-ctl ((fl GsFlood)) -> (? GsFlood)
+    (let ((n (fx+ (gsflood-ctl-frames fl) 1)))
+      (if (fx> n 1024) nil (gsflood-with-ctl-frames fl n))))
+
+  ;; Count one newly opened peer stream for rapid-reset ratio accounting.
+  (def gs-flood-open ((fl GsFlood)) -> GsFlood
+    (gsflood-with-opened fl (fx+ (gsflood-opened fl) 1)))
+
+  ;; Count one peer RST_STREAM; returns nil once resets exceed opened/2 + 100 (CVE-2023-44487 rapid-reset cap).
+  (def gs-flood-reset ((fl GsFlood)) -> (? GsFlood)
+    (let ((nr (fx+ (gsflood-resets fl) 1)))
+      (if (fx> nr (fx+ (fxshr (gsflood-opened fl) 1) 100)) nil (gsflood-with-resets fl nr))))
+
   ;; Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
   (def- conn-specific-p ((k str)) -> bool
     (or (equal k "connection") (equal k "keep-alive") (equal k "proxy-connection")
         (equal k "transfer-encoding") (equal k "upgrade")))
 
-  ;; True when a header value holds no NUL, CR or LF byte.
+  ;; True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL).
   (def- hv-ok-loop ((v str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((let ((c (byte v i))) (or (fx= c 0) (fx= c 10) (fx= c 13))) nil)
+      ((let ((c (byte v i))) (or (and (fx< c 32) (not (fx= c 9))) (fx= c 127))) nil)
       (t (hv-ok-loop v (fx+ i 1) n))))
 
   ;; True for ASCII SP or HTAB.
   (def- ws-byte-p ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9)))
 
-  ;; RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-  ;; SP or HTAB.
+  ;; RFC 9113 Section 8.2.1 field value check: valid field-content bytes only and no leading or trailing SP/HTAB.
   (def- hv-ok ((v str)) -> bool
     (let ((n (len v)))
       (and (hv-ok-loop v 0 n)
            (or (fx= n 0) (not (or (ws-byte-p (byte v 0)) (ws-byte-p (byte v (fx- n 1)))))))))
 
-  ;; True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
+  ;; True for a lowercase RFC 9110 tchar byte (RFC 9113 Section 8.2.1 regular field-name alphabet).
+  (def- hn-tchar-lower-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
+        (fx= c 45) (fx= c 95) (fx= c 46) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39)
+        (fx= c 42) (fx= c 43) (fx= c 94) (fx= c 96) (fx= c 124) (fx= c 126)))
+
+  ;; True when a header name consists strictly of lowercase RFC 9110 tchar bytes.
   (def- hn-ok-loop ((k str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((let ((c (byte k i))) (or (fx<= c 32) (fx>= c 127) (and (fx>= c 65) (fx<= c 90)) (fx= c 58))) nil)
-      (t (hn-ok-loop k (fx+ i 1) n))))
+      ((hn-tchar-lower-p (byte k i)) (hn-ok-loop k (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for a non-empty RFC 9110 token (tchar including A-Z, for :method).
+  (def- pseudo-token-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) (fx> n 0))
+      ((let ((c (byte s i))) (or (and (fx>= c 65) (fx<= c 90)) (hn-tchar-lower-p c))) (pseudo-token-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for an ASCII letter (A-Z or a-z).
+  (def- ascii-alpha-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True for an RFC 3986 Section 3.1 scheme tail: *(ALPHA / DIGIT / "+" / "-" / ".").
+  (def- pseudo-scheme-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((c (byte s i)))
+         (or (ascii-alpha-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46)))
+       (pseudo-scheme-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for a valid RFC 3986 :scheme pseudo-header.
+  (def- pseudo-scheme-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (ascii-alpha-p (byte s 0)) (pseudo-scheme-loop s 1 (len s))))
+
+  ;; True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+  (def- pseudo-authority-ok ((a str)) -> bool
+    (let ((n (len a)))
+      (and (fx> n 0) (path-ok-loop a 0 n)
+           (fx< (bytes-find-byte a 0 64) 0) (fx< (bytes-find-byte a 0 47) 0)
+           (fx< (bytes-find-byte a 0 63) 0) (fx< (bytes-find-byte a 0 35) 0))))
+
+  ;; True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
+  (def- pseudo-path-ok ((method str) (scheme str) (path str)) -> bool
+    (let ((n (len path))
+          (sl (string-downcase scheme)))
+      (and (fx> n 0) (path-ok-loop path 0 n)
+           (or (not (or (equal sl "http") (equal sl "https")))
+               (fx= (byte path 0) 47)
+               (and (equal method "OPTIONS") (equal path "*"))))))
 
   ;; A failed header validation result carrying detail d.
   (def make-gsreqhdrs-err ((ps (map str str)) (hs (map str str)) (d str)) -> GsReqHdrs
@@ -407,7 +474,7 @@
                   (parts (if (null prev) (list v) (cons v (cons (if (equal k "cookie") "; " ", ") prev)))))
              (gs-parse-hdrs (cdr pairs) trailers-p t r (if trailers-p frags (put frags k parts)))))))))
 
-  ;; Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
+  ;; Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1).
   (def gs-req-hdrs ((pairs (list (pair str str)))) -> GsReqHdrs
     (let* ((r (gs-parse-hdrs pairs nil nil (make-gsreqhdrs "" (map) (map)) (map)))
            (ps (gsreqhdrs-pseudo r)))
@@ -415,9 +482,17 @@
         ((not (equal (gsreqhdrs-err r) "")) r)
         ((not (and (has ps ":method") (has ps ":scheme") (has ps ":path")))
          (gsreqhdrs-with-err r "missing required pseudo-header"))
-        ((or (fx= (len (get ps ":method")) 0) (fx= (len (get ps ":scheme")) 0) (fx= (len (get ps ":path")) 0))
-         (gsreqhdrs-with-err r "empty required pseudo-header"))
-        (t r))))
+        (t
+         (let ((m (get ps ":method"))
+               (sc (get ps ":scheme"))
+               (p (get ps ":path")))
+           (cond
+             ((not (pseudo-token-loop m 0 (len m))) (gsreqhdrs-with-err r "invalid :method pseudo-header"))
+             ((not (pseudo-scheme-ok sc)) (gsreqhdrs-with-err r "invalid :scheme pseudo-header"))
+             ((not (pseudo-path-ok m sc p)) (gsreqhdrs-with-err r "invalid :path pseudo-header"))
+             ((and (has ps ":authority") (not (pseudo-authority-ok (get ps ":authority"))))
+              (gsreqhdrs-with-err r "invalid :authority pseudo-header"))
+             (t r)))))))
 
   ;; Skip a length-prefixed HPACK literal without decoding its string bytes.
   (def- gs-hpack-skip-str ((block str) (pos i64)) -> i64
