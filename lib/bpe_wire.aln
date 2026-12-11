@@ -29,7 +29,7 @@
   ;; Checks a nonempty rank record before taking a Base64 slice.
   (def- rank-line ((s str) (i i64) (end i64) (next i64) (l m/BpeLimits) (p pre/Pattern)
                     (left i64) (budget i64) (entries (list (pair str i64)))) -> (res/Result m/BpeModel str)
-    (let* ((gap (if (fx<= end (fx+ i 1400)) (string-find s " " i) -1))
+    (let* ((gap (if (fx<= end (fx+ i 1400)) (bytes-find-byte-in s i end 32) -1))
            (count (if (and (fx> gap i) (fx< gap end)) (b64-size s i gap) -1))
            (id (if (and (fx> count 0) (fx< (fx+ gap 1) end))
                  (digits s (fx+ gap 1) end 0 (m/bpelimits-id l)) -1)))
@@ -43,7 +43,7 @@
   (def- rank-lines ((s str) (i i64) (l m/BpeLimits) (p pre/Pattern) (left i64) (budget i64)
                     (entries (list (pair str i64)))) -> (res/Result m/BpeModel str)
     (if (fx= i (len s)) (m/build-model entries nil nil p 0 l)
-      (let* ((next (string-find s "\n" i)) (line (if (fx< next 0) (len s) next))
+      (let* ((next (bytes-find-byte-in s i (len s) 10)) (line (if (fx< next 0) (len s) next))
              (end (if (and (fx> line i) (fx= (byte s (fx- line 1)) 13)) (fx- line 1) line))
              (after (if (fx< next 0) line (fx+ line 1))))
         (if (fx= i end) (rank-lines s after l p left budget entries)
@@ -65,7 +65,7 @@
 
   ;; Bounds each new UTF-8 input before decoding the byte alphabet, and each ID before storage.
   (def- (hf-vocab jv) ((v (map str jv)) (ks (list str)) (l m/BpeLimits) (left i64)
-                  (lookup (map str i64)) (out (list (pair str i64)))) -> (res/Result (pair (map str i64) (list (pair str i64))) str)
+                  (lookup (!map str i64)) (out (list (pair str i64)))) -> (res/Result (pair (map str i64) (list (pair str i64))) str)
     (if (null ks) (res/Ok (cons lookup out))
       (let* ((s (car ks)) (raw-id (get v s)) (id (if (fixnump raw-id) (narrow raw-id) -1)))
         (if (or (fx< id 0) (fx> id (m/bpelimits-id l)) (fx= (len s) 0)
@@ -81,7 +81,7 @@
   ;; Accepts both the legacy "left right" spelling and current two-string merge arrays.
   (def- (merge-sides jv) ((x jv)) -> (values str str)
     (cond ((stringp x)
-           (let* ((s (str x)) (i (string-find s " " 0)))
+           (let* ((s (str x)) (i (bytes-find-byte-in s 0 (len s) 32)))
              (if (or (fx<= i 0) (fx>= (fx+ i 1) (len s))) (values "" "")
                (values (sub s 0 i) (sub s (fx+ i 1) (len s))))))
           ((and (vecp x) (fx= (len x) 2) (stringp (at x 0)) (stringp (at x 1)))
@@ -166,12 +166,31 @@
               (match (hf-pipeline r)
                 ((res/Err e) (res/Err e)) ((res/Ok p) (hf-model r (narrow cfg) p l)))))))))
 
-  ;; Builds an ID-ordered list of vocabulary or special records without borrowing decode spans.
+  ;; Inserts one (token . id) into an ascending ID-ordered list (used for small special tables).
+  (def- insert-by-id ((e (pair str i64)) (xs (list (pair str i64))) (pre (list (pair str i64)))) -> (list (pair str i64))
+    (if (or (null xs) (fx< (cdr e) (cdr (car xs))))
+      (append (reverse pre) (cons e xs))
+      (insert-by-id e (cdr xs) (cons (car xs) pre))))
+
+  ;; Collects a small map (e.g. specials) in ascending ID order without scanning the whole vocabulary span table.
+  (def- list-small ((which (map str i64)) (ks (list str)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null ks) acc
+      (let ((s (car ks)))
+        (list-small which (cdr ks) (insert-by-id (cons s (get-or which s 0)) acc nil)))))
+
+  ;; Builds an ID-ordered list of vocabulary or special records without scanning unused IDs for tiny maps.
   (def- list-entries ((b m/BpeModel) (which (map str i64)) (i i64)
                       (out (list (pair str i64)))) -> (list (pair str i64))
     (if (fx< i 0) out
       (let ((s (m/token-by-id b i)))
         (list-entries b which (fx- i 1) (if (fx= (get-or which s -1) i) (cons (cons s i) out) out)))))
+
+  ;; Dispatches small maps (like specials) to key-driven ordering and dense tables to reverse span scanning.
+  (def- ordered-entries ((b m/BpeModel) (which (map str i64)) (high i64)) -> (list (pair str i64))
+    (let ((cnt (len which)))
+      (cond ((fx= cnt 0) nil)
+            ((fx<= cnt 64) (list-small which (map-keys which) nil))
+            (t (list-entries b which high nil)))))
 
   ;; Reconstructs the dense merge-order vector from the pair index before writing or cloning a model.
   (def- order-rules ((rules (map i64 i64)) (keys (list i64)) (out !i64-vec)) -> i64-vec
@@ -192,7 +211,7 @@
 
   ;; Revalidates special limits and the ID namespace against the existing vocabulary.
   (def with-specials ((b m/BpeModel) (xs (list (pair str i64)))) -> (res/Result m/BpeModel str)
-    (m/build-model (list-entries b (m/bpemodel-ranks b) (fx- (fxshr (i32-vec-len (m/bpemodel-spans b)) 1) 1) nil)
+    (m/build-model (ordered-entries b (m/bpemodel-ranks b) (fx- (fxshr (i32-vec-len (m/bpemodel-spans b)) 1) 1))
       xs (model-rules b) (m/bpemodel-pattern b) (m/bpemodel-mode b) (m/bpemodel-limits b)))
 
   ;; Stable numeric IDs for each pre-tokenization pattern.
@@ -225,7 +244,7 @@
   (def encode-model ((b m/BpeModel)) -> (res/Result str str)
     (let* ((r (m/bpemodel-ranks b)) (sp (m/bpemodel-specials b)) (nr (len r)) (ns (len sp))
            (nm (len (m/bpemodel-rules b))) (n (fx- (fxshr (i32-vec-len (m/bpemodel-spans b)) 1) 1))
-           (rs (list-entries b r n nil)) (ss (list-entries b sp n nil))
+           (rs (ordered-entries b r n)) (ss (ordered-entries b sp n))
            (size (size-entries rs (size-entries ss (fx+ 28 (fx* nm 12))))))
       (if (fx> size (m/bpelimits-file (m/bpemodel-limits b))) (res/Err "bpe: binary output exceeds limit")
         (let* (((a !strbuf) (strbuf-push-str! (strbuf-new size) "ALNBPE1\n"))

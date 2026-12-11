@@ -9,6 +9,7 @@
 ;;; identities, and a golden digest over every result string, so -O1, -O2, GC64K and AArch64 agree exactly.
 
 (import decimal :as d)
+(import decimal_core :as dc)
 (import rational :as q)
 (import rational_mat :as qm)
 (import cas :as c)
@@ -454,11 +455,20 @@
 ;; The expected digest (identical in every mode and on AArch64).
 (def- golden () -> str "6883498016977332798")
 
+;; Verifies max-precision ctx-work (prec near 10^18) avoids fixnum overflow in quantize-to and add-nonzero.
+(def- dec-max-prec-checks ((acc (list str))) -> (list str)
+  (let* ((w (dc/ctx-work (dc/dec-ctx-default) 999999999999999999 (dc/RHalfEven) t))
+         (q1 (dshow (dc/dec-quantize-exp w (dc/dec-one) -5 (dc/RHalfEven))))
+         (a1 (dshow (dc/dec-add w (dx "1E-200000000000000000") (dx "2E-200000000000000001"))))
+         (f0 (check (equal q1 "1.00000") (cat "max-prec quantize " q1) acc)))
+    (check (equal a1 "1.2E-200000000000000000") (cat "max-prec add " a1) f0)))
+
 ;; Runs every check; returns the pass marker or the failures.
 (def main () -> str
   (let* ((f0 (kat-loop (dec-kat) nil)) (f1 (dec-props 1234 0 300 f0)) (f2 (dec-limits f1)) (f3 (rat-checks f2))
          (f4 (cas-parse-checks (cas-cases) f3)) (f5 (diff-checks (diff-cases) f4)) (f6 (fd-checks 999 0 130 f5))
          (f7 (taylor-checks f6)) (f8 (cas-limit-checks f7)) (f9 (poly-props 31337 0 200 f8)) (f10 (poly-checks f9))
-         (dg (digest)) (f11 (check (equal dg (golden)) (cat "golden digest " dg) f10)))
-    (if (null f11) (cat "CAS_SUITE_OK digest=" dg " ALL_TESTS_PASSED")
-      (cat "FAIL: " (string-join (reverse f11) "; ")))))
+         (f11 (dec-max-prec-checks f10))
+         (dg (digest)) (f12 (check (equal dg (golden)) (cat "golden digest " dg) f11)))
+    (if (null f12) (cat "CAS_SUITE_OK digest=" dg " ALL_TESTS_PASSED")
+      (cat "FAIL: " (string-join (reverse f12) "; ")))))

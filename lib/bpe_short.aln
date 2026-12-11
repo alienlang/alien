@@ -16,8 +16,8 @@
 
   ;; Mixes the high bits of the length-tagged input into the slot index.
   (def- slot ((key i64) (mask i64)) -> i64
-    (let* ((x (fxor key (fxshr key 27))) (y (fx* x 2654435761)))
-      (fxand (fxor y (fxshr y 23)) mask)))
+    (let* ((x (fxxor key (fxshr key 27))) (y (fx* x 2654435761)))
+      (fxand (fxxor y (fxshr y 23)) mask)))
 
   ;; Limits construction work on adversarial collisions. Such keys fall back to the primary map.
   (def- add ((v !i64-vec) (key i64) (id i64) (i i64) (mask i64) (left i64)) -> !i64-vec

@@ -37,9 +37,15 @@
   ;; Scans one homogeneous letter, symbol, or number run, with optional short digit cap.
   (def- run ((s str) (n i64) (i i64) (k i64) (left i64)) -> i64
     (if (or (fx>= i n) (fx= left 0)) i
-      (let* ((d (classify s i n)) (g (group d)))
-        (if (fx= g k)
-          (run s n (fx+ i (fxand d 7)) k (fx- left 1)) i))))
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (let ((g (if (fx= k 2)
+                     (if (and (fx>= b 48) (fx<= b 57)) 2 -1)
+                     (group (fx- (byte (ascii-classes) b) 65)))))
+            (if (fx= g k) (run s n (fx+ i 1) k (fx- left 1)) i))
+          (let* ((d (classify s i n)) (g (group d)))
+            (if (fx= g k)
+              (run s n (fx+ i (fxand d 7)) k (fx- left 1)) i))))))
 
   ;; Scans a GPT-2 or cl100k letter run. The ASCII path reads one byte, then compares a folded range.
   (def- letters ((s str) (n i64) (i i64)) -> i64
@@ -60,14 +66,28 @@
 
   ;; Whitespace backtracking is bounded: retain the last scalar and the last newline during the scan.
   (def- spaces ((s str) (n i64) (i i64) (start i64) (last i64) (nl i64) (mode i64)) -> i64
-    (let* ((d (classify s i n)) (end (fx+ i (fxand d 7))))
-      (cond ((and (fx< i n) (fx= (group d) 1))
-             (spaces s n end start i (if (fx= d 57) end nl) mode))
-            ((and (fx= i n) (fx< mode 2)) i)
-            ((and (fx> mode 0) (fx> nl start)) nl)
-            ((fx= i n) i)
-            ((fx> last start) last)
-            (t i))))
+    (cond
+      ((fx< i n)
+       (let ((b (byte s i)))
+         (if (fx< b 128)
+           (cond
+             ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))
+              (let ((end (fx+ i 1)))
+                (spaces s n end start i (if (or (fx= b 10) (fx= b 13)) end nl) mode)))
+             ((and (fx> mode 0) (fx> nl start)) nl)
+             ((fx> last start) last)
+             (t i))
+           (let* ((d (classify s i n))
+                  (end (fx+ i (fxand d 7))))
+             (cond
+               ((fx= (group d) 1)
+                (spaces s n end start i (if (fx= d 57) end nl) mode))
+               ((and (fx> mode 0) (fx> nl start)) nl)
+               ((fx> last start) last)
+               (t i))))))
+      ((fx< mode 2) i)
+      ((fx> nl start) nl)
+      (t i)))
 
   ;; Reads an ASCII letter for case-insensitive contraction alternatives.
   (def- suffix-letter ((s str) (n i64) (i i64) (fold bool)) -> i64
@@ -87,32 +107,47 @@
 
   ;; Implements GPT-2's contraction, optional ASCII space, and whitespace alternatives in order.
   (def- gpt-next ((s str) (n i64) (i i64)) -> i64
-    (let ((apos (suffix s n i nil)))
-      (if (fx> apos i)
-        apos
-        (let* ((space (fx= (byte s i) 32))
-               (j (if space (fx+ i 1) i))
-               (d (classify s j n))
-               (k (group d)))
-          (cond
-            ((or (fx= j n) (fx= k 1)) (spaces s n i i i i 0))
-            ((fx= k 3) (letters s n (fx+ j (fxand d 7))))
-            (t (run s n (fx+ j (fxand d 7)) k -1)))))))
+    (let ((b (byte s i)))
+      (if (and (fx< b 128) (let ((c (fxor b 32))) (and (fx>= c 97) (fx<= c 122))))
+        (letters s n (fx+ i 1))
+        (let ((apos (if (fx= b 39) (suffix s n i nil) i)))
+          (if (fx> apos i) apos
+            (let* ((space (fx= b 32))
+                   (j (if space (fx+ i 1) i)))
+              (if (and space (fx< j n) (let ((b2 (byte s j)))
+                                         (and (fx< b2 128) (let ((c2 (fxor b2 32))) (and (fx>= c2 97) (fx<= c2 122))))))
+                (letters s n (fx+ j 1))
+                (let* ((d (classify s j n)) (k (group d)))
+                  (cond
+                    ((or (fx= j n) (fx= k 1)) (spaces s n i i i i 0))
+                    ((fx= k 3) (letters s n (fx+ j (fxand d 7))))
+                    (t (run s n (fx+ j (fxand d 7)) k -1)))))))))))
 
   ;; Recalls the last lower-compatible point before a trailing run of capitals.
   ;; A negative result records the end of an upper-only run for the second alternative.
   (def- upper-run ((s str) (n i64) (i i64) (last i64)) -> i64
-    (let* ((d (classify s i n)) (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
-      (cond ((fx= k 3) (lower-run s n j))
-            ((fx= k 4) (upper-run s n j last))
-            ((or (fx= k 5) (fx= k 6)) (upper-run s n j j))
-            ((fx>= last 0) last)
-            (t (fx- -1 i)))))
+    (if (fx>= i n) (if (fx>= last 0) last (fx- -1 i))
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (cond ((and (fx>= b 97) (fx<= b 122)) (lower-run s n (fx+ i 1)))
+                ((and (fx>= b 65) (fx<= b 90)) (upper-run s n (fx+ i 1) last))
+                ((fx>= last 0) last)
+                (t (fx- -1 i)))
+          (let* ((d (classify s i n)) (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
+            (cond ((fx= k 3) (lower-run s n j))
+                  ((fx= k 4) (upper-run s n j last))
+                  ((or (fx= k 5) (fx= k 6)) (upper-run s n j j))
+                  ((fx>= last 0) last)
+                  (t (fx- -1 i))))))))
 
   ;; Consumes the lower/uncased portion of the first o200k word alternative.
   (def- lower-run ((s str) (n i64) (i i64)) -> i64
-    (let* ((d (classify s i n)) (k (fxshr d 3)))
-      (if (or (fx= k 3) (fx= k 5) (fx= k 6)) (lower-run s n (fx+ i (fxand d 7))) i)))
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (if (and (fx>= b 97) (fx<= b 122)) (lower-run s n (fx+ i 1)) i)
+          (let* ((d (classify s i n)) (k (fxshr d 3)))
+            (if (or (fx= k 3) (fx= k 5) (fx= k 6)) (lower-run s n (fx+ i (fxand d 7))) i))))))
 
   ;; A combining mark is eligible both as an optional prefix and as part of the word.
   (def- o-word ((s str) (n i64) (i i64) (start i64) (k i64)) -> i64
@@ -125,34 +160,51 @@
 
   ;; cl100k's ASCII-heavy path: decide the current class before considering an optional prefix.
   (def- cl-next ((s str) (n i64) (i i64)) -> i64
-    (let* ((b (byte s i)) (apos (if (fx= b 39) (suffix s n i t) i)))
-      (if (fx> apos i) apos
-        (let* ((d (if (fx< b 128) (fx- (byte (ascii-classes) b) 65) (classify s i n)))
-               (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
-          (cond ((and (fx>= k 3) (fx<= k 5)) (letters s n j))
-                ((fx= k 2) (run s n j 2 2))
-                ((fx= k 7) (spaces s n j i i j 1))
-                (t (let* ((nd (classify s j n)) (sk (fxshr nd 3)))
-                     (cond ((and (fx>= sk 3) (fx<= sk 5)) (letters s n (fx+ j (fxand nd 7))))
-                           ((fx= k 1)
-                            (if (and (fx= b 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))
-                              (punct-tail s n (run s n j 0 -1) nil) (spaces s n j i i i 1)))
-                           (t (punct-tail s n (run s n j 0 -1) nil))))))))))
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx< b 128) (let ((c (fxor b 32))) (and (fx>= c 97) (fx<= c 122))))
+         (letters s n (fx+ i 1)))
+        ((and (fx= b 32) (fx< (fx+ i 1) n)
+              (let ((b2 (byte s (fx+ i 1))))
+                (and (fx< b2 128) (let ((c2 (fxor b2 32))) (and (fx>= c2 97) (fx<= c2 122))))))
+         (letters s n (fx+ i 2)))
+        (t
+         (let ((apos (if (fx= b 39) (suffix s n i t) i)))
+           (if (fx> apos i) apos
+             (let* ((d (if (fx< b 128) (fx- (byte (ascii-classes) b) 65) (classify s i n)))
+                    (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
+               (cond ((and (fx>= k 3) (fx<= k 5)) (letters s n j))
+                     ((fx= k 2) (run s n j 2 2))
+                     ((fx= k 7) (spaces s n j i i j 1))
+                     (t (let* ((nd (classify s j n)) (sk (fxshr nd 3)))
+                          (cond ((and (fx>= sk 3) (fx<= sk 5)) (letters s n (fx+ j (fxand nd 7))))
+                                ((fx= k 1)
+                                 (if (and (fx= b 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))
+                                   (punct-tail s n (run s n j 0 -1) nil) (spaces s n j i i i 1)))
+                                (t (punct-tail s n (run s n j 0 -1) nil)))))))))))))
 
   ;; Implements o200k's optional prefix and distinguishes a letter run from punctuation.
   (def- o-next ((s str) (n i64) (i i64)) -> i64
-    (let* ((d (classify s i n)) (k (fxshr d 3))
-           (j (fx+ i (fxand d 7))) (word (and (fx>= k 3) (fx<= k 5)))
-           (skip (and (not word) (not (fx= k 7)) (not (fx= k 2))))
-           (start (if skip j i)) (sk (if skip (fxshr (classify s j n) 3) k))
-           (o-end (if (or (fx= k 6) (and (fx>= sk 3) (fx<= sk 6))) (o-word s n i start k) i)))
-      (cond ((fx> o-end i) o-end)
-            ((fx= k 2) (run s n j 2 2))
-            ((fx= k 7) (spaces s n j i i j 2))
-            ((fx= k 1)
-             (if (and (fx= (byte s i) 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))
-               (punct-tail s n (run s n j 0 -1) t) (spaces s n j i i i 2)))
-            (t (punct-tail s n (run s n j 0 -1) t)))))
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 97) (fx<= b 122))
+         (suffix s n (lower-run s n (fx+ i 1)) t))
+        ((and (fx= b 32) (fx< (fx+ i 1) n)
+              (let ((b2 (byte s (fx+ i 1)))) (and (fx>= b2 97) (fx<= b2 122))))
+         (suffix s n (lower-run s n (fx+ i 2)) t))
+        (t
+         (let* ((d (classify s i n)) (k (fxshr d 3))
+                (j (fx+ i (fxand d 7))) (word (and (fx>= k 3) (fx<= k 5)))
+                (skip (and (not word) (not (fx= k 7)) (not (fx= k 2))))
+                (start (if skip j i)) (sk (if skip (fxshr (classify s j n) 3) k))
+                (o-end (if (or (fx= k 6) (and (fx>= sk 3) (fx<= sk 6))) (o-word s n i start k) i)))
+           (cond ((fx> o-end i) o-end)
+                 ((fx= k 2) (run s n j 2 2))
+                 ((fx= k 7) (spaces s n j i i j 2))
+                 ((fx= k 1)
+                  (if (and (fx= b 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))
+                    (punct-tail s n (run s n j 0 -1) t) (spaces s n j i i i 2)))
+                 (t (punct-tail s n (run s n j 0 -1) t))))))))
 
   ;; Finds the next nonempty piece, returns n at EOF, and returns -1 for an invalid half-open range.
   (def next-piece ((p Pattern) (s str) (i i64) (n i64)) -> i64
@@ -186,7 +238,10 @@
   ;; Writes each input octet as exactly one mapped Unicode scalar.
   (def- map-bytes ((s str) (i i64) (n i64) (out !strbuf)) -> str
     (if (fx= i n) (strbuf-to-str out)
-      (map-bytes s (fx+ i 1) n (u/push-cp out (mapped (byte s i))))))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 33) (fx<= b 126))
+          (map-bytes s (fx+ i 1) n (strbuf-push-byte! out b))
+          (map-bytes s (fx+ i 1) n (u/push-cp out (mapped b)))))))
 
   ;; Converts arbitrary bytes to GPT-2's Unicode alphabet, within the runtime string bound.
   (def bytes-to-gpt2-unicode ((s str)) -> (res/Result str str)
@@ -197,9 +252,12 @@
   ;; Rejects unknown alphabet characters and ill-formed UTF-8 instead of losing bytes.
   (def- unmap-bytes ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
     (if (fx= i n) (res/Ok (strbuf-to-str out))
-      (let* ((d (u/dec s i n)) (b (if (fx< d 0) -1 (unmapped (fxshr d 3)))))
-        (if (fx< b 0) (res/Err "bpe: invalid GPT-2 byte alphabet")
-          (unmap-bytes s (fx+ i (fxand d 7)) n (strbuf-push-byte! out b))))))
+      (let ((c (byte s i)))
+        (if (and (fx>= c 33) (fx<= c 126))
+          (unmap-bytes s (fx+ i 1) n (strbuf-push-byte! out c))
+          (let* ((d (u/dec s i n)) (b (if (fx< d 0) -1 (unmapped (fxshr d 3)))))
+            (if (fx< b 0) (res/Err "bpe: invalid GPT-2 byte alphabet")
+              (unmap-bytes s (fx+ i (fxand d 7)) n (strbuf-push-byte! out b))))))))
 
   ;; Inverts the GPT-2 alphabet without requiring the reconstructed octets to be UTF-8.
   (def gpt2-unicode-to-bytes ((s str)) -> (res/Result str str)

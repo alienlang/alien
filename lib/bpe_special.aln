@@ -20,7 +20,7 @@
       (reversed s (fx- i 1) (strbuf-push-byte! out (byte s i)))))
 
   ;; Uses the canonical unsigned byte order of string map keys to order each node's arcs.
-  (def- reverse-keys ((xs (list (pair str i64))) (out (map str i64))) -> (map str i64)
+  (def- reverse-keys ((xs (list (pair str i64))) (out (!map str i64))) -> (map str i64)
     (if (null xs) out
       (let* ((x (car xs)) (s (car x)) (n (len s)))
         (reverse-keys (cdr xs) (put out (reversed s (fx- n 1) (strbuf-new n)) (fxor (fxshl n 20) (cdr x)))))))
@@ -130,23 +130,29 @@
       (flags terms allowed 1 n (u8-vec-make n 0))))
 
   ;; Every unsuccessful transition strictly reduces depth, giving an amortized linear scan.
-  (def- advance ((m Machine) (state i64) (b i64)) -> i64
-    (let ((z (edge (machine-shape m) (machine-roots m) state b)))
+  (def- advance ((shape i32-vec) (root i32-vec) (links i32-vec) (state i64) (b i64)) -> i64
+    (let ((z (edge shape root state b)))
       (if (or (fx> z 0) (fx= state 0)) z
-        (advance m (i32-vec-ref (machine-links m) (fxshl state 1)) b))))
+        (advance shape root links (i32-vec-ref links (fxshl state 1)) b))))
 
-  ;; Allocates match lanes only on a hit. In reject-only mode no text-sized storage is needed.
-  (def- scan-loop ((m Machine) (s str) (i i64) (state i64) (bad u8-vec) (reject bool)
+  ;; Allocates match lanes only on a hit. Hoists Machine fields and fast-paths root misses (state 0, roots[b] == 0).
+  (def- scan-loop ((root i32-vec) (shape i32-vec) (links i32-vec) (terms i32-vec)
+                   (s str) (i i64) (state i64) (bad u8-vec) (reject bool)
                    (out !i32-vec)) -> (res/Result i32-vec str)
     (if (fx< i 0) (res/Ok out)
-      (let* ((next (advance m state (byte s i))) (term (i32-vec-ref (machine-links m) (fx+ (fxshl next 1) 1))))
-        (cond ((fx= term 0) (scan-loop m s (fx- i 1) next bad reject out))
-              ((or reject (and (fx> (u8-vec-len bad) 0) (fx= (u8-vec-ref bad term) 1)))
-               (res/Err "bpe: encountered disallowed special"))
-              (t (let (((v !i32-vec) (if (fx= (i32-vec-len out) 0) (i32-vec-make (len s) 0) out)))
-                   (scan-loop m s (fx- i 1) next bad reject
-                     (i32-vec-set v i (i32-vec-ref (machine-terminals m) (fxshl term 1))))))))))
+      (let* ((b (byte s i))
+             (next (if (fx= state 0) (i32-vec-ref root b) (advance shape root links state b))))
+        (if (fx= next 0)
+          (scan-loop root shape links terms s (fx- i 1) 0 bad reject out)
+          (let ((term (i32-vec-ref links (fx+ (fxshl next 1) 1))))
+            (cond ((fx= term 0) (scan-loop root shape links terms s (fx- i 1) next bad reject out))
+                  ((or reject (and (fx> (u8-vec-len bad) 0) (fx= (u8-vec-ref bad term) 1)))
+                   (res/Err "bpe: encountered disallowed special"))
+                  (t (let (((v !i32-vec) (if (fx= (i32-vec-len out) 0) (i32-vec-make (len s) 0) out)))
+                       (scan-loop root shape links terms s (fx- i 1) next bad reject
+                         (i32-vec-set v i (i32-vec-ref terms (fxshl term 1))))))))))))
 
   ;; Returns longest matches indexed by start byte (empty vector on no hit), or an error on any forbidden literal.
   (def scan ((m Machine) (s str) (bad u8-vec) (reject bool)) -> (res/Result i32-vec str)
-    (scan-loop m s (fx- (len s) 1) 0 bad reject (i32-vec-make 0 0))))
+    (scan-loop (machine-roots m) (machine-shape m) (machine-links m) (machine-terminals m)
+      s (fx- (len s) 1) 0 bad reject (i32-vec-make 0 0))))

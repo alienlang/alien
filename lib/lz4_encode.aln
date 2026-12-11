@@ -8,15 +8,9 @@
   (defmacro hash4 (word)
     `(fxand (fxshr (fx* ,word 2654435761) 20) 4095))
 
-  ;; Index (0..6) of the lowest nonzero byte in a nonzero 56-bit XOR word.
+  ;; Index (0..6) of the lowest nonzero byte in a nonzero 56-bit XOR word via hardware CTZ.
   (def- low-diff-byte ((x i64)) -> i64
-    (cond
-      ((fx= (fxand x 4294967295) 0)
-       (let ((hi (fxshr x 32)))
-         (if (fx= (fxand hi 255) 0) (if (fx= (fxand hi 65535) 0) 6 5) 4)))
-      ((fx= (fxand x 65535) 0) (if (fx= (fxand x 16777215) 0) 3 2))
-      ((fx= (fxand x 255) 0) 1)
-      (t 0)))
+    (fxshr (i64-ctz x) 3))
 
   ;; Measures forward match end from (a, c) up to end using 14-byte unrolled bytes-u56-at comparisons.
   (def- match-end ((s str) (a i64) (c i64) (end i64)) -> i64
@@ -41,9 +35,10 @@
       (back s (fx- ip 1) (fx- ref 1) anchor)
       ip))
 
-  ;; Writes an LZ4 length extension using 4-byte 0xFFFFFFFF bursts for long spans.
+  ;; Writes an LZ4 length extension using 7-byte and 4-byte 0xFF bursts for long spans.
   (def- emit-extension ((out !strbuf) (n i64)) -> !strbuf
     (cond
+      ((fx>= n 1785) (emit-extension (strbuf-push-u56! out 72057594037927935) (fx- n 1785)))
       ((fx>= n 1020) (emit-extension (strbuf-push-u32! out 4294967295) (fx- n 1020)))
       ((fx>= n 255) (emit-extension (strbuf-push-byte! out 255) (fx- n 255)))
       (t (strbuf-push-byte! out n))))
@@ -84,18 +79,28 @@
                    ip4))
            (lits (fx- start anchor))
            (extra (fx- (fx- mend start) 4))
-           (need (fx+ 3 (fx+ lits (fx+ (if (fx< lits 15) 0 (ext-size lits))
-                                       (if (fx< extra 15) 0 (ext-size extra))))))
+           (fast (and (fx<= lits 4) (fx< extra 15)))
+           (need (if fast (fx+ 3 lits)
+                   (fx+ 3 (fx+ lits (fx+ (if (fx< lits 15) 0 (ext-size lits))
+                                         (if (fx< extra 15) 0 (ext-size extra)))))))
            (olen2 (fx+ olen need)))
       (if (fx> olen2 67108864) (res/Err (b/limit-message 67108864))
         (let* (((o1 !strbuf)
-                (if (and (fx<= lits 4) (fx< extra 15))
-                  (let (((tok !strbuf) (strbuf-push-byte! out (fxor (fxshl lits 4) extra))))
-                    (cond ((fx= lits 0) (strbuf-push-u16! tok dist))
-                          ((fx= lits 1) (strbuf-push-u16! (strbuf-push-byte! tok (byte s anchor)) dist))
-                          ((fx= lits 2) (strbuf-push-u16! (strbuf-push-u16! tok (bytes-u16-at s anchor)) dist))
-                          ((fx= lits 3) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-u16! tok (bytes-u16-at s anchor)) (byte s (fx+ anchor 2))) dist))
-                          (t (strbuf-push-u16! (strbuf-push-u32! tok (bytes-u32-at s anchor)) dist))))
+                (if fast
+                  (let ((tok (fxor (fxshl lits 4) extra)))
+                    (cond ((fx= lits 0) (strbuf-push-u16! (strbuf-push-byte! out tok) dist))
+                          ((fx= lits 1)
+                           (strbuf-push-u32! out (fxor tok (fxor (fxshl (byte s anchor) 8) (fxshl dist 16)))))
+                          ((fx= lits 2)
+                           (let ((w2 (bytes-u16-at s anchor)))
+                             (strbuf-push-byte!
+                               (strbuf-push-u32! out (fxor tok (fxor (fxshl w2 8) (fxshl (fxand dist 255) 24))))
+                               (fxshr dist 8))))
+                          ((fx= lits 3)
+                           (let ((w3 (fxor (bytes-u16-at s anchor) (fxshl (byte s (fx+ anchor 2)) 16))))
+                             (strbuf-push-u16! (strbuf-push-u32! out (fxor tok (fxshl w3 8))) dist)))
+                          (t
+                           (strbuf-push-u56! out (fxor tok (fxor (fxshl (bytes-u32-at s anchor) 8) (fxshl dist 40)))))))
                   (let* (((litb !strbuf) (emit-literals out s anchor start extra))
                          ((offb !strbuf) (strbuf-push-u16! litb dist)))
                     (if (fx< extra 15) offb (emit-extension offb (fx- extra 15)))))))
@@ -106,7 +111,7 @@
               (scan s mend mend 64 lim12 lim5 t2 olen2 o1)))))))
 
   ;; Greedy scanner with LZ4 skip acceleration (step = misses >> 6): uses one bytes-u56-at load when step == 1
-  ;; and 4-way unrolled probing so #403 fuses chained i32-vec-set writable checks on miss runs.
+  ;; (empty slots hold -65536 so ip - r < 65536 implies r >= 0 in one branch) and a 4-way probe loop when step > 1.
   (def- scan ((s str) (ip i64) (anchor i64) (misses i64) (lim12 i64) (lim5 i64)
               (tab !i32-vec) (olen i64) (out !strbuf)) -> (res/Result str str)
     (let ((step (fxshr misses 6)))
@@ -115,37 +120,37 @@
          (let* ((w56 (bytes-u56-at s ip))
                 (w0 (fxand w56 4294967295)) (h0 (hash4 w0)) (r0 (i32-vec-ref tab h0))
                 ((t1 !i32-vec) (i32-vec-set tab h0 ip)))
-           (if (and (fx>= r0 0) (fx< (fx- ip r0) 65536) (fx= (bytes-u32-at s r0) w0))
+           (if (and (fx< (fx- ip r0) 65536) (fx= (bytes-u32-at s r0) w0))
              (emit-match s ip r0 anchor lim12 lim5 t1 olen out)
              (let* ((ip1 (fx+ ip 1)) (w1 (fxand (fxshr w56 8) 4294967295)) (h1 (hash4 w1)) (r1 (i32-vec-ref t1 h1))
                     ((t2 !i32-vec) (i32-vec-set t1 h1 ip1)))
-               (if (and (fx>= r1 0) (fx< (fx- ip1 r1) 65536) (fx= (bytes-u32-at s r1) w1))
+               (if (and (fx< (fx- ip1 r1) 65536) (fx= (bytes-u32-at s r1) w1))
                  (emit-match s ip1 r1 anchor lim12 lim5 t2 olen out)
                  (let* ((ip2 (fx+ ip 2)) (w2 (fxand (fxshr w56 16) 4294967295)) (h2 (hash4 w2)) (r2 (i32-vec-ref t2 h2))
                         ((t3 !i32-vec) (i32-vec-set t2 h2 ip2)))
-                   (if (and (fx>= r2 0) (fx< (fx- ip2 r2) 65536) (fx= (bytes-u32-at s r2) w2))
+                   (if (and (fx< (fx- ip2 r2) 65536) (fx= (bytes-u32-at s r2) w2))
                      (emit-match s ip2 r2 anchor lim12 lim5 t3 olen out)
                      (let* ((ip3 (fx+ ip 3)) (w3 (fxshr w56 24)) (h3 (hash4 w3)) (r3 (i32-vec-ref t3 h3))
                             ((t4 !i32-vec) (i32-vec-set t3 h3 ip3)))
-                       (if (and (fx>= r3 0) (fx< (fx- ip3 r3) 65536) (fx= (bytes-u32-at s r3) w3))
+                       (if (and (fx< (fx- ip3 r3) 65536) (fx= (bytes-u32-at s r3) w3))
                          (emit-match s ip3 r3 anchor lim12 lim5 t4 olen out)
                          (scan s (fx+ ip 4) anchor (fx+ misses 4) lim12 lim5 t4 olen out))))))))))
         ((fx<= (fx+ ip (fx* step 3)) lim12)
          (let* ((w0 (bytes-u32-at s ip)) (h0 (hash4 w0)) (r0 (i32-vec-ref tab h0))
                 ((t1 !i32-vec) (i32-vec-set tab h0 ip)))
-           (if (and (fx>= r0 0) (fx< (fx- ip r0) 65536) (fx= (bytes-u32-at s r0) w0))
+           (if (and (fx< (fx- ip r0) 65536) (fx= (bytes-u32-at s r0) w0))
              (emit-match s ip r0 anchor lim12 lim5 t1 olen out)
              (let* ((ip1 (fx+ ip step)) (w1 (bytes-u32-at s ip1)) (h1 (hash4 w1)) (r1 (i32-vec-ref t1 h1))
                     ((t2 !i32-vec) (i32-vec-set t1 h1 ip1)))
-               (if (and (fx>= r1 0) (fx< (fx- ip1 r1) 65536) (fx= (bytes-u32-at s r1) w1))
+               (if (and (fx< (fx- ip1 r1) 65536) (fx= (bytes-u32-at s r1) w1))
                  (emit-match s ip1 r1 anchor lim12 lim5 t2 olen out)
                  (let* ((ip2 (fx+ ip1 step)) (w2 (bytes-u32-at s ip2)) (h2 (hash4 w2)) (r2 (i32-vec-ref t2 h2))
                         ((t3 !i32-vec) (i32-vec-set t2 h2 ip2)))
-                   (if (and (fx>= r2 0) (fx< (fx- ip2 r2) 65536) (fx= (bytes-u32-at s r2) w2))
+                   (if (and (fx< (fx- ip2 r2) 65536) (fx= (bytes-u32-at s r2) w2))
                      (emit-match s ip2 r2 anchor lim12 lim5 t3 olen out)
                      (let* ((ip3 (fx+ ip2 step)) (w3 (bytes-u32-at s ip3)) (h3 (hash4 w3)) (r3 (i32-vec-ref t3 h3))
                             ((t4 !i32-vec) (i32-vec-set t3 h3 ip3)))
-                       (if (and (fx>= r3 0) (fx< (fx- ip3 r3) 65536) (fx= (bytes-u32-at s r3) w3))
+                       (if (and (fx< (fx- ip3 r3) 65536) (fx= (bytes-u32-at s r3) w3))
                          (emit-match s ip3 r3 anchor lim12 lim5 t4 olen out)
                          (scan s (fx+ ip3 step) anchor (fx+ misses 4) lim12 lim5 t4 olen out))))))))))
         (t (scan-tail s ip anchor lim12 lim5 tab olen out)))))
@@ -156,7 +161,7 @@
     (if (fx> ip lim12) (final s anchor olen out)
       (let* ((w (bytes-u32-at s ip)) (h (hash4 w)) (r (i32-vec-ref tab h))
              ((t2 !i32-vec) (i32-vec-set tab h ip)))
-        (if (and (fx>= r 0) (fx< (fx- ip r) 65536) (fx= (bytes-u32-at s r) w))
+        (if (and (fx< (fx- ip r) 65536) (fx= (bytes-u32-at s r) w))
           (emit-match s ip r anchor lim12 lim5 t2 olen out)
           (scan-tail s (fx+ ip 1) anchor lim12 lim5 t2 olen out)))))
 
@@ -165,4 +170,4 @@
     (let ((n (len s)))
       (if (fx< n 13) (final s 0 0 (strbuf-new 16))
         (let ((init (b/min-size 16777216 (fx+ 32 (fx+ n (fxshr n 8))))))
-          (scan s 0 0 64 (fx- n 12) (fx- n 5) (i32-vec-make 4096 -1) 0 (strbuf-new init)))))))
+          (scan s 0 0 64 (fx- n 12) (fx- n 5) (i32-vec-make 4096 -65536) 0 (strbuf-new init)))))))
