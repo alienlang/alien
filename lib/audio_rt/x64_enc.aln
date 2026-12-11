@@ -17,7 +17,7 @@
     x-mov-rr x-mov-ri32 x-movabs x-mov-rm x-mov-mr x-mov-rsib x-mov-sibr
     x-movsx-r16-rm x-movsx-r16-rsib x-movsx-r64-r16 x-movsxd x-movzx-r64-r8 x-movzx-r32-r16
     x-mov-mr16 x-mov-sibr16
-    x-lea-rm x-lea-rsib x-lea-rip
+    x-lea-rm x-lea-rsib x-lea32-rsib x-lea-rip
     x-alu-rr x-alu-ri x-test-rr x-test-ri x-imul-rr x-imul-rri x-idiv x-div
     x-shift-ri x-shift-cl x-not x-neg x-bsr x-setcc x-cmovcc
     x-jmp x-jcc
@@ -336,6 +336,10 @@
   ;; Emit `lea dst_64, [base + idx*sc + disp]` (`REX.W 8D`).
   (def x-lea-rsib ((b X64Buf) (dst i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
     (modrm-sib (b1 (emit-rex b 1 dst idx base nil) 141) dst base idx sc disp))
+
+  ;; Emit `lea dst_32, [base + idx*sc + disp]` (`8D`, zero-extends 32-bit result to 64 bits).
+  (def x-lea32-rsib ((b X64Buf) (dst i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+    (modrm-sib (b1 (emit-rex b 0 dst idx base nil) 141) dst base idx sc disp))
 
   ;; Emit `lea dst_64, [rip + sym]` with `R_X86_64_PC32` relocation (addend `-4`).
   (def x-lea-rip ((b X64Buf) (dst i64) (sym str)) -> X64Buf
