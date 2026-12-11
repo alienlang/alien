@@ -37,14 +37,14 @@ void ampk_fenv_enter(ampk_fenv_saved *saved) {
     AMPK_BARRIER();
     saved->control = read_fpcr();
     saved->status = read_fpsr();
-    write_fpcr(0);
+    if (saved->control != 0u) write_fpcr(0u);
     AMPK_BARRIER();
 }
 
 void ampk_fenv_leave(const ampk_fenv_saved *saved) {
     AMPK_BARRIER();
-    write_fpcr(saved->control);
-    write_fpsr(saved->status);
+    if (read_fpcr() != saved->control) write_fpcr(saved->control);
+    if (read_fpsr() != saved->status) write_fpsr(saved->status);
     AMPK_BARRIER();
 }
 
@@ -70,13 +70,13 @@ void ampk_fenv_enter(ampk_fenv_saved *saved) {
     AMPK_BARRIER();
     saved->control = read_mxcsr();
     saved->status = 0;
-    write_mxcsr(0x1F80u);
+    if ((uint32_t)saved->control != 0x1F80u) write_mxcsr(0x1F80u);
     AMPK_BARRIER();
 }
 
 void ampk_fenv_leave(const ampk_fenv_saved *saved) {
     AMPK_BARRIER();
-    write_mxcsr((uint32_t)saved->control);
+    if (read_mxcsr() != (uint32_t)saved->control) write_mxcsr((uint32_t)saved->control);
     AMPK_BARRIER();
 }
 
