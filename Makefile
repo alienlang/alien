@@ -1386,7 +1386,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # 100% #print axioms, mutation tests, scalar parity, AOSW1 negative manifests, T0/T1/T1-Enc 0 B modularity).
 # FAILS, exit 1, if lean is missing.
 # AlienKey Vault Lean 4 files (bench/verify/vault/*; zero edits in bench/verify/os/).
-VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/OsVaultLockDag.lean bench/verify/vault/AlienOsVaultCert.lean bench/verify/vault/OsVaultSafety.lean bench/verify/vault/OsVaultObligations.lean bench/verify/vault/OsVaultSmExtracted.lean bench/verify/vault/OsVaultStateSafety.lean bench/verify/vault/OsVaultV2Extracted.lean bench/verify/vault/OsVaultV2Safety.lean
+VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/OsVaultLockDag.lean bench/verify/vault/AlienOsVaultCert.lean bench/verify/vault/OsVaultSafety.lean bench/verify/vault/OsVaultObligations.lean bench/verify/vault/OsVaultSmExtracted.lean bench/verify/vault/OsVaultStateSafety.lean bench/verify/vault/OsVaultV2Extracted.lean bench/verify/vault/OsVaultV2Safety.lean bench/verify/vault/OsVaultV2SmExtracted.lean bench/verify/vault/OsVaultV2StateSafety.lean
 
 # Run AlienKey Vault tests (Lean-free fast path: witnesses, ABI/policy codecs, 44 mutants, 0 B modularity).
 test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
