@@ -501,8 +501,22 @@
       (let ((ce (get es (car ks))))
         (count-origin-cookies (cdr ks) es tok (if (equal (cookieentry-top-origin ce) tok) (fx+ acc 1) acc)))))
 
+  ;; True when every byte of cookie name `s` is a valid RFC 6265 / RFC 9110 tchar token byte.
+  (def- cookie-name-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
+                (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
+                (fx= b 96) (fx= b 124) (fx= b 126))
+          (cookie-name-ok-loop s (fx+ i 1) n)
+          nil))))
+
   ;; Store a `Set-Cookie` header strictly partitioned to `top-origin` at timestamp `now-ms`.
-  ;; Enforces: (1) first-party ONLY; (2) zero CRLF/control smuggling; (3) `__Host-` & `__Secure-` invariants;
+  ;; Enforces: (1) first-party ONLY; (2) zero CRLF/control smuggling; (3) case-insensitive `__Host-` & `__Secure-`;
   ;; (4) Secure requires HTTPS; (5) `Max-Age <= 0` deletes existing cookie; (6) 64/origin & 512 total caps.
   (def cookie-jar-set-header-at ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)
                                  (set-cookie-hdr str) (now-ms i64)) -> (res/Result CookieJar str)
@@ -532,11 +546,13 @@
                  (scan-cookie-attrs set-cookie-hdr (fx+ semi0 1) hlen "/" "" nil nil "strict" -2 nil nil))
                (let* ((cpath (if (or (fx= (len raw-cpath) 0) (not (fx= (byte raw-cpath 0) 47))) "/" raw-cpath))
                       (is-https (fx= (u/safeurl-scheme-id req-url) (vs/SCHEME-HTTPS)))
-                      (is-host-pfx (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__Host-")))
-                      (is-sec-pfx (and (fx>= (len cname) 9) (equal (sub cname 0 9) "__Secure-")))
+                      (cname-lo (bytes-ascii-downcase cname))
+                      (is-host-pfx (and (fx>= (len cname-lo) 7) (equal (sub cname-lo 0 7) "__host-")))
+                      (is-sec-pfx (and (fx>= (len cname-lo) 9) (equal (sub cname-lo 0 9) "__secure-")))
                       (host (u/safeurl-host req-url)))
                  (cond
-                   ((fx= (len cname) 0) (res/Err "ERR_COOKIE_SYNTAX: empty cookie name"))
+                   ((or (fx= (len cname) 0) (not (cookie-name-ok-loop cname 0 (len cname))))
+                    (res/Err "ERR_COOKIE_SYNTAX: empty or invalid cookie name"))
                    ((and csec (not is-https)) (res/Err "ERR_COOKIE_SECURE: Secure cookie refused on non-HTTPS"))
                    ((and is-sec-pfx (or (not csec) (not is-https)))
                     (res/Err "ERR_COOKIE_PREFIX: __Secure- requires HTTPS and Secure"))
