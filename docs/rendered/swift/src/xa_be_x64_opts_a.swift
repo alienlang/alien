@@ -1843,6 +1843,11 @@ func xaBeX64LvRewriteBlk(_ revInsts: Any?, _ live: Any?, _ out: Any?, _ outLives
         }())
         let op = ins.0
         if (xaBeX64LvDeadDefP(ins, live) != nil ||
+            (op == 3 &&
+                localSlotM != nil &&
+                nth(1, ins) == 5 &&
+                (localSlotM.index(forKey: nth(2, ins)) != nil) &&
+                xaBeX64LvLocalSlotDeadP(out, nth(2, ins)) != nil) ||
             (op == 145 &&
                 nth(2, ins) == nth(3, ins) &&
                 ({

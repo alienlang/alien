@@ -2766,15 +2766,58 @@ func xaBeX64StDssNhrKept(hdr any) any {
 
 // Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 // makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+// them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+// another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 func xaBeX64DssNhrSelftest() any {
+	emgIr := []any{
+		[]any{0, "f_emg"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 2},
+		[]any{12, 4, 48},
+		[]any{3, 5, -48, 1},
+		[]any{1, 1, 7},
+		[]any{3, 5, -40, 1},
+		[]any{2, 1, 5, -48},
+		[]any{3, 5, -48, 1},
+		[]any{1, 1, 6},
+		[]any{3, 5, -32, 1},
+		[]any{2, 1, 5, -48},
+		[]any{14, 6, 5, -24},
+		[]any{4, 7, 1},
+		[]any{9, "rt_b_string_append"},
+		[]any{0, 9},
+		[]any{96, 5, -48, 0},
+		[]any{95, 0, 5, -48},
+		[]any{2, 0, 5, -40},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	emgOut := xaBeX64LivenessOptR3(emgIr, nil, nil, nil, -1000000000, nil)
+	dssGcLea := xaBeX64DssScanEx(
+		[]any{[]any{14, 6, 5, -24}, []any{3, 5, -48, 1}, []any{21}},
+		-24,
+		-1000000000,
+		map[any]any{},
+	)
+	dssRawLea := xaBeX64DssScanEx(
+		[]any{[]any{14, 6, 5, -48}, []any{3, 5, -48, 1}, []any{21}},
+		-24,
+		-1000000000,
+		map[any]any{},
+	)
 	if (alEqual(xaBeX64StDssNhrKept(1515870806), []any{true, true, nil}) &&
 		alEqual(xaBeX64StDssNhrKept(1515870800), []any{true, nil, nil}) &&
 		alEqual(xaBeX64StDssNhrKept(1515870726), []any{nil, true, nil}) &&
-		alEqual(xaBeX64StDssNhrKept(0), []any{nil, nil, nil})) {
+		alEqual(xaBeX64StDssNhrKept(0), []any{nil, nil, nil}) &&
+		(!(alTruthy(xaBeX64IrHasExactOpP(emgOut, []any{3, 5, -48, 1})))) &&
+		(!(alTruthy(xaBeX64IrHasExactOpP(emgOut, []any{2, 1, 5, -48})))) &&
+		(!(alEq(dssGcLea, alSym("bail")))) &&
+		alEq(dssRawLea, alSym("bail"))) {
 		return true
 	} else {
-		panic("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
+		panic("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")
 	}
 }
 
