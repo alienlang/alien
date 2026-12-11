@@ -3802,6 +3802,43 @@ async function testWave4AttackLabAndLazyBrowserV16() {
     for (let i = 0; i < rr.rgba.length; i += 64) { if (rr.rgba[i] !== 0) nonZero++; }
     assert.ok(nonZero > 100, `V16 preset ${preset.id} produced blank RGBA output`);
   }
+  // Size-exact alien_wasm_free(ptr, len) + zero linear-memory leak across repeated renders + NaN dim guard.
+  const origAlloc = shim.browserV16.e.alien_wasm_alloc;
+  const origFree = shim.browserV16.e.alien_wasm_free;
+  const liveAllocs = new Map();
+  let freeCalls = 0;
+  shim.browserV16.e = {
+    ...shim.browserV16.e,
+    alien_wasm_alloc: (n) => {
+      const p = origAlloc(n);
+      if (p > 0) liveAllocs.set(p, n);
+      return p;
+    },
+    alien_wasm_free: (p, n) => {
+      freeCalls++;
+      assert.equal(typeof n, 'number', 'alien_wasm_free must pass explicit byte length');
+      assert.equal(liveAllocs.get(p), n, `alien_wasm_free(ptr=${p}, n=${n}) must match allocated size ${liveAllocs.get(p)}`);
+      liveAllocs.delete(p);
+      return origFree(p, n);
+    },
+  };
+  let memAfter2 = 0;
+  for (let i = 0; i < 12; i++) {
+    const rr = shim.browserV16.renderPreset(V16_PRESETS[i % V16_PRESETS.length].id, 480, 280, null);
+    assert.equal(rr.ok, true, `V16 repeated render #${i} failed: ${rr.error}`);
+    assert.equal(liveAllocs.size, 0, `V16 render #${i} leaked ${liveAllocs.size} Wasm buffer(s)`);
+    if (i === 1) memAfter2 = shim.browserV16.e.memory.buffer.byteLength;
+  }
+  const memAfter12 = shim.browserV16.e.memory.buffer.byteLength;
+  assert.ok(freeCalls >= 60, `expected >= 60 size-exact alien_wasm_free calls, got ${freeCalls}`);
+  assert.ok(memAfter12 - memAfter2 <= 1024 * 1024,
+    `V16 repeated renders leaked Wasm linear memory: +${memAfter12 - memAfter2} B across 10 renders`);
+  const nanRender = shim.browserV16.renderPreset('grid-dashboard', Number.NaN, Number.NaN, null);
+  assert.equal(nanRender.ok, true, 'NaN dimensions must fall back cleanly to 480x280');
+  assert.equal(nanRender.w, 480);
+  assert.equal(nanRender.h, 280);
+  assert.equal(liveAllocs.size, 0, 'NaN-dim render must free all Wasm buffers');
+  shim.browserV16.e = shim.browserV16.instance.exports;
 
   // Verify PresentationGate & qualifyView reject occluded panels (fail-closed).
   const occludedView = {

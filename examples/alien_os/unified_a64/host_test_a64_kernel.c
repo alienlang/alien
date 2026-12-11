@@ -289,14 +289,10 @@ static uint8_t *read_whole_file(const char *path, size_t *out_sz) {
   return buf;
 }
 
-static int64_t call_svc(uint32_t caller_slot, uint64_t nr, uint64_t a0, uint64_t a1,
-                        uint64_t a2, uint64_t a3, uint64_t *out_x1) {
+static int64_t call_svc_with_gen(uint32_t caller_slot, uint64_t loaded_gen, uint64_t nr,
+                                 uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_x1) {
   g_percpu[0].loaded_slot = caller_slot;
-  g_percpu[0].loaded_gen = (caller_slot < ST_ND) ? g_doms[caller_slot].dom_gen : 0ULL;
-  if (caller_slot < ST_ND && g_doms[caller_slot].d_state == DS_RUNNABLE) {
-    g_doms[caller_slot].d_state = DS_RUNNING;
-    g_doms[caller_slot].loaded_cpu_mask |= 1ULL;
-  }
+  g_percpu[0].loaded_gen = loaded_gen;
   a64_trap_frame_t tf;
   memset(&tf, 0, sizeof(tf));
   tf.x[8] = nr;
@@ -309,6 +305,16 @@ static int64_t call_svc(uint32_t caller_slot, uint64_t nr, uint64_t a0, uint64_t
     *out_x1 = tf.x[1];
   }
   return (int64_t)tf.x[0];
+}
+
+static int64_t call_svc(uint32_t caller_slot, uint64_t nr, uint64_t a0, uint64_t a1,
+                        uint64_t a2, uint64_t a3, uint64_t *out_x1) {
+  uint64_t lgen = (caller_slot < ST_ND) ? g_doms[caller_slot].dom_gen : 0ULL;
+  if (caller_slot < ST_ND && g_doms[caller_slot].d_state == DS_RUNNABLE) {
+    g_doms[caller_slot].d_state = DS_RUNNING;
+    g_doms[caller_slot].loaded_cpu_mask |= 1ULL;
+  }
+  return call_svc_with_gen(caller_slot, lgen, nr, a0, a1, a2, a3, out_x1);
 }
 
 static uint16_t rd16(const uint8_t *p, size_t off) {
@@ -1536,6 +1542,60 @@ int main(int argc, char **argv) {
   TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 2ULL, ht_pack_req(HT_OP_FS_READ, 3U, 2U),
                                    aosk_sec, 4096U, &f_rep, &f_sinks) == HT_ERR_AOSK_STALE,
               "M2: live READ of fresh-ptr obj 2 with stale fgen must return CAP_ERR_AOSK_STALE");
+
+  /* ---- Test 19: 64-bit SYS_DOMAIN_SPAWN_CERT truncation & per-CPU loaded_gen ABA checks ---- */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 19: clean boot failed");
+  /* 19a: High-bits-set a1 must NOT truncate to a valid dom_id (e.g. (1ULL << 32) | A64_DOM_BLK). */
+  TEST_ASSERT(call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT,
+                       (1ULL << 32) | (uint64_t)A64_DOM_BLK, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "19a: SYS_DOMAIN_SPAWN_CERT must reject non-zero high 32 bits in a1");
+  TEST_ASSERT(count_live_or_used_domains() == 1U,
+              "19a: truncated dom_id spawn must leave only init(2) live");
+  /* 19b: Spawn blk_drv and files cleanly, then verify stale per-CPU loaded_gen is rejected across all syscalls. */
+  int64_t h19_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  int64_t h19_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h19_blk >= 0LL && h19_files >= 0LL, "19b: spawn blk/files failed");
+  uint32_t s19_blk = (uint32_t)((uint64_t)h19_blk >> 52);
+  uint32_t s19_files = (uint32_t)((uint64_t)h19_files >> 52);
+  TEST_ASSERT(call_svc(s19_blk, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL &&
+              call_svc(s19_files, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL,
+              "19b: critical ready failed");
+  uint64_t init_stale_gen = g_doms[0].dom_gen + 99ULL;
+  uint64_t blk_stale_gen = g_doms[s19_blk].dom_gen + 99ULL;
+  uint64_t files_stale_gen = g_doms[s19_files].dom_gen + 99ULL;
+  TEST_ASSERT(call_svc_with_gen(0U, init_stale_gen, SYS_DOMAIN_SPAWN_CERT,
+                                A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "19b: stale loaded_gen must be denied SYS_DOMAIN_SPAWN_CERT");
+  TEST_ASSERT(call_svc_with_gen(0U, init_stale_gen, SYS_FLOOR_OP,
+                                A64_CAP_FLOOR_SLOT, A64_FLOOR_OP_READ, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "19b: stale loaded_gen must be denied SYS_FLOOR_OP(READ)");
+  TEST_ASSERT(call_svc_with_gen(0U, init_stale_gen, SYS_FLOOR_OP,
+                                A64_CAP_FLOOR_SLOT, A64_FLOOR_OP_ADVANCE, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "19b: stale loaded_gen must be denied SYS_FLOOR_OP(ADVANCE)");
+  TEST_ASSERT(call_svc_with_gen(s19_blk, blk_stale_gen, SYS_BLK_IO,
+                                0ULL, 1ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "19b: stale loaded_gen must be denied SYS_BLK_IO");
+  TEST_ASSERT(call_svc_with_gen(s19_files, files_stale_gen, SYS_CAP32_OP,
+                                0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_ENOSYS,
+              "19b: stale loaded_gen must be denied SYS_CAP32_OP");
+  TEST_ASSERT(call_svc_with_gen(0U, init_stale_gen, SYS_DOM_IDENT,
+                                0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "19b: stale loaded_gen must be denied SYS_DOM_IDENT");
+  TEST_ASSERT(call_svc_with_gen(s19_blk, blk_stale_gen, SYS_SVC_READY,
+                                0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_ESTALE,
+              "19b: stale loaded_gen must return AOS_ESTALE on SYS_SVC_READY");
+  TEST_ASSERT(call_svc_with_gen(s19_files, 0ULL, SYS_IPC_SEND_MOVE,
+                                A64_DOM_BLK, 0ULL, A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_ESTALE,
+              "19b: zero loaded_gen must return AOS_ESTALE on SYS_IPC_SEND_MOVE");
+  TEST_ASSERT(g_frame_lock.locked == 0U && g_sched_lock.locked == 0U && g_permit_lock.locked == 0U,
+              "19c: all kernel spinlocks must be unlocked after stale/valid syscall paths");
 
   free(disk_failover);
   free(disk_tamper_merkle);
