@@ -6501,9 +6501,9 @@ pub fn xa_air_rt_w1d_simd_extra_a() -> Val {
                     vec![
                         sym("tailcall"),
                         "rt_w1d_eq_bytes_val",
-                        vec![sym("ptr->i64"), sym("pa")],
+                        vec![sym("ptr->i64"), sym("a")],
                         sym("n"),
-                        vec![sym("ptr->i64"), sym("pb")],
+                        vec![sym("ptr->i64"), sym("b")],
                         sym("n")
                     ]
                 ]
