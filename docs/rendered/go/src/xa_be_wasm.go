@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 260 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 261 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5517,10 +5517,10 @@ func xaBeWasmWasiImports(wasi any) any {
 	}
 }
 
-// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 // Lowering marks modules with validated extern-c imports privileged for FFI.
 // !caps: (!fs-ro !exec !try)
-func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, shakeP any) any {
+func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, shakeP any, checkP any) any {
 	ffiPrivP := alAnd(pairp(exts), func() any { return xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") })
 	check := xaAirVerifyModOpts(lmod, ffiPrivP)
 	_ = func() any { if alTruthy(alHead(check)) { return true }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
@@ -5728,7 +5728,31 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 			alGet(mc6, "dbg-vmaps"),
 		)),
 	}
-	return xaObjWasmEmit(spec)
+	outBytes := xaObjWasmEmit(spec)
+	if alTruthy(checkP) {
+		xaBeWasmVerifyIrMod(ufns, outBytes, mc6)
+	}
+	return outBytes
+}
+
+// Compatibility wrapper over `xa-be-wasm-compile-mod-opts-v` with `check-p = nil`.
+// !caps: (!fs-ro !exec !try)
+func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, shakeP any) any {
+	return xaBeWasmCompileModOptsV(
+		cmod,
+		lmod,
+		topFn,
+		fnLblMap,
+		dataMap,
+		libP,
+		libPfx,
+		exps,
+		exts,
+		tgtDesc,
+		nurseryBytes,
+		shakeP,
+		nil,
+	)
 }
 
 // Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.

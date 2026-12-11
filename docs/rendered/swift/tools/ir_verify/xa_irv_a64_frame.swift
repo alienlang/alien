@@ -1218,11 +1218,9 @@ func xavA64InstPolicyErr(_ ins: [Any], _ st: [Any], _ fnEntries: XaiStrSet, _ lo
 }
 
 /// Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
-/// mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication
-/// or forward (`mv-bad-pub`, `mv-pub-chk`, `mv-fwd`); `ret` rejects `mv-bad-pub`, checks every returned lane (`x0`,
-/// published MV lanes, forwarded overwritten lanes `fwd-chk`, and `raw-mv` lanes) holds no tracked pointer, and checks
-/// `x0`, published MV lanes, and `fwd-chk` lanes hold no call-clobbered dead register (enforcing `cd-m` on `raw-mv`
-/// `x1..x7` awaits fixing the AArch64 peephole `seen-clr` DCE bug on `raw-mv` `ret`).
+/// mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication;
+/// `ret` rejects `mv-bad-pub` and checks every returned lane (`x0`, published MV lanes, forwarded overwritten lanes
+/// `fwd-chk`, and `raw-mv` lanes) holds neither a tracked pointer nor a call-clobbered dead register (`cd-m`).
 func xavA64ExitPtrErr(_ st: [Any], _ what: String, _ retM: Int64) -> String {
     if !(what == "ret") {
         if (st[20] & 98336) == 0 {
@@ -1248,7 +1246,7 @@ func xavA64ExitPtrErr(_ st: [Any], _ what: String, _ retM: Int64) -> String {
         let mvM = pubM | fwdM
         let chkM = (1 | (retM & 255)) | mvM
         let pm = chkM & xavA64AllPtrMask(st)
-        let cm = (1 | mvM) & st[33]
+        let cm = chkM & st[33]
         if !(pm == 0) {
             return what + " returns a frame/stack/TC pointer in x" + String(xavFirstBitLoop(pm, 0))
         } else if !(cm == 0) {
