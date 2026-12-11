@@ -10,7 +10,8 @@
   (export JwtVerifyOpts make-jwtverifyopts jwt-default-opts
           Jwk Jwks jwks-parse jwks-keys jwks-key-count jwks-verify-sig jwks-verifier
           jwt-sign-hs256 jwt-sign-hs512 jwt-sign-ed25519 jwt-sign-es256
-          jwt-verify-hs256 jwt-verify-hs512 jwt-verify-ed25519 jwt-verify-opts
+          jwt-verify-hs256 jwt-verify-hs512 jwt-verify-ed25519
+          jwt-verify-hs256-opts jwt-verify-hs512-opts jwt-verify-ed25519-opts jwt-verify-opts
           jwt-verify-rs256 jwt-verify-ps256 jwt-verify-es256
           jwt-verify-jwks jwt-verify-jwks-json
           base32-encode base32-decode
@@ -574,8 +575,8 @@
           ((equal algorithm "ES256") "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9")
           (t (crypto/base64url-nopad-encode (jwt-header algorithm)))))
 
-  ;; Apply the explicit signing algorithm only after checking payload syntax and output length.
-  (def- (jwt-sign a b) ((algorithm str) (raw-key a) (raw-payload b)) -> (res/Result str str)
+  ;; Validate key, payload JSON, and encoded size ceiling without referencing algorithm implementations.
+  (def- (jwt-sign-input a b) ((algorithm str) (raw-key a) (raw-payload b)) -> (res/Result str str)
     (let ((key (wa-narrow raw-key)) (payload (wa-narrow raw-payload)))
       (cond ((not (and (stringp key) (jwt-key-p algorithm key))) (bad "invalid JWT key"))
             ((not (stringp payload)) (bad "expected JSON payload string"))
@@ -586,20 +587,30 @@
                       (sig-len (fx/ (fx+ (fx* (signature-size algorithm) 4) 2) 3)))
                  (if (fx> (fx+ (fx+ (len input) 1) sig-len) (byte-limit))
                    (bad "JWT exceeds byte limit")
-                   (match (cond ((equal algorithm "HS256") (res/Ok (crypto/hmac-sha256 key input)))
-                                ((equal algorithm "HS512") (res/Ok (crypto/hmac-sha512 key input)))
-                                (t (crypto/ed25519-sign key input)))
-                     ((res/Err _e) (bad "JWT signing failed"))
-                     ((res/Ok sig) (res/Ok (cat input "." (crypto/base64url-nopad-encode sig)))))))))))
+                   (res/Ok input)))))))
 
-  ;; Sign a compact JWT with a caller-selected HS256 secret.
-  (def (jwt-sign-hs256 a b) ((key a) (payload b)) -> (res/Result str str) (jwt-sign "HS256" key payload))
+  ;; Sign a compact JWT with a caller-selected HS256 secret (zero Ed25519/SHA-512 link edges).
+  (def (jwt-sign-hs256 a b) ((key a) (payload b)) -> (res/Result str str)
+    (match (jwt-sign-input "HS256" key payload)
+      ((res/Err e) (res/Err e))
+      ((res/Ok input)
+       (res/Ok (cat input "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 (wa-narrow key) input)))))))
 
-  ;; Sign a compact JWT with a caller-selected HS512 secret.
-  (def (jwt-sign-hs512 a b) ((key a) (payload b)) -> (res/Result str str) (jwt-sign "HS512" key payload))
+  ;; Sign a compact JWT with a caller-selected HS512 secret (zero Ed25519 link edges).
+  (def (jwt-sign-hs512 a b) ((key a) (payload b)) -> (res/Result str str)
+    (match (jwt-sign-input "HS512" key payload)
+      ((res/Err e) (res/Err e))
+      ((res/Ok input)
+       (res/Ok (cat input "." (crypto/base64url-nopad-encode (crypto/hmac-sha512 (wa-narrow key) input)))))))
 
-  ;; Sign a compact EdDSA JWT with a raw Ed25519 seed.
-  (def (jwt-sign-ed25519 a b) ((seed a) (payload b)) -> (res/Result str str) (jwt-sign "EdDSA" seed payload))
+  ;; Sign a compact EdDSA JWT with a raw Ed25519 seed (zero HMAC-SHA256/HMAC-SHA512 link edges).
+  (def (jwt-sign-ed25519 a b) ((seed a) (payload b)) -> (res/Result str str)
+    (match (jwt-sign-input "EdDSA" seed payload)
+      ((res/Err e) (res/Err e))
+      ((res/Ok input)
+       (match (crypto/ed25519-sign (wa-narrow seed) input)
+         ((res/Err _e) (bad "JWT signing failed"))
+         ((res/Ok sig) (res/Ok (cat input "." (crypto/base64url-nopad-encode sig))))))))
 
   ;; Require strict JOSE header JSON and reject unsupported critical extensions. The header this module signs is
   ;; accepted by in-place prefix comparison without allocating a header slice.
@@ -613,13 +624,6 @@
                (and (car parsed) (mapp hdr) (equal (get hdr "alg") algorithm)
                     (not (has hdr "crit")) (not (has hdr "b64")))))))))
 
-  ;; Verify the original compact signing input without algorithm fallback or key discovery.
-  (def- jwt-signature-p ((algorithm str) (key str) (input str) (signature str)) -> bool
-    (and (fx= (len signature) (signature-size algorithm))
-         (cond ((equal algorithm "HS256") (crypto/ct-eq (crypto/hmac-sha256 key input) signature))
-               ((equal algorithm "HS512") (crypto/ct-eq (crypto/hmac-sha512 key input) signature))
-               (t (crypto/ed25519-verify key input signature)))))
-
   ;; Decode claims only after authentication, then apply caller policy.
   (def- jwt-claims ((encoded str) (opts JwtVerifyOpts)) -> (res/Result str str)
     (match (crypto/base64url-nopad-decode encoded)
@@ -632,56 +636,99 @@
              (let ((failure (claim-error claims opts))) (if failure (bad failure) (res/Ok text)))
              (bad "invalid JWT claims object")))))))
 
-  ;; Enforce exactly three nonempty compact segments before reading protected content.
-  (def- jwt-compact ((algorithm str) (key str) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
+  ;; Enforce three nonempty compact segments, pinned JOSE header, and base64url signature syntax.
+  ;; Returns (values d1 d2 sig) when d1 > 0, or (values -1 0 error-message) on failure.
+  (def- jwt-compact-check ((algorithm str) (token str)) -> (values i64 i64 str)
     (let* ((end (len token))
            (d1 (bytes-find-byte token 0 46))
            (d2 (if (fx> d1 0) (bytes-find-byte token (fx+ d1 1) 46) -1)))
       (cond ((or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) end)
-                 (fx>= (bytes-find-byte token (fx+ d2 1) 46) 0)) (bad "expected three nonempty JWT segments"))
-            ((not (jwt-header-slice-p token d1 algorithm)) (bad "invalid JOSE header or algorithm mismatch"))
+                 (fx>= (bytes-find-byte token (fx+ d2 1) 46) 0))
+             (values -1 0 "expected three nonempty JWT segments"))
+            ((not (jwt-header-slice-p token d1 algorithm))
+             (values -1 0 "invalid JOSE header or algorithm mismatch"))
             (t (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) end))
-                 ((res/Err _e) (bad "invalid JWT signature encoding"))
-                 ((res/Ok sig)
-                  (if (jwt-signature-p algorithm key (sub token 0 d2) sig)
-                    (jwt-claims (sub token (fx+ d1 1) d2) opts)
-                    (bad "JWT signature mismatch"))))))))
+                 ((res/Err _e) (values -1 0 "invalid JWT signature encoding"))
+                 ((res/Ok sig) (values d1 d2 sig)))))))
 
-  ;; Verify using already-validated algorithm and trusted JwtVerifyOpts (used by pinned-algorithm helpers).
-  (def- (jwt-verify-pinned a b) ((algorithm str) (raw-key a) (raw-token b) (opts JwtVerifyOpts)) -> (res/Result str str)
-    (let ((key (wa-narrow raw-key)) (token (wa-narrow raw-token)))
-      (cond ((not (and (stringp key) (jwt-key-p algorithm key))) (bad "invalid JWT algorithm or key"))
-            ((not (stringp token)) (bad "expected compact JWT string"))
-            ((fx> (len token) (jwtverifyopts-max-token-bytes opts)) (bad "JWT exceeds byte limit"))
-            (t (jwt-compact algorithm key token opts)))))
+  ;; Verify compact HS256 JWT without referencing HS512 or Ed25519 implementations.
+  (def- jwt-compact-hs256 ((key str) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
+    (bind ((d1 i64) (d2 i64) (sig str)) (jwt-compact-check "HS256" token)
+      (cond ((fx< d1 0) (bad sig))
+            ((and (fx= (len sig) 32) (crypto/ct-eq (crypto/hmac-sha256 key (sub token 0 d2)) sig))
+             (jwt-claims (sub token (fx+ d1 1) d2) opts))
+            (t (bad "JWT signature mismatch")))))
+
+  ;; Verify compact HS512 JWT without referencing Ed25519 implementations.
+  (def- jwt-compact-hs512 ((key str) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
+    (bind ((d1 i64) (d2 i64) (sig str)) (jwt-compact-check "HS512" token)
+      (cond ((fx< d1 0) (bad sig))
+            ((and (fx= (len sig) 64) (crypto/ct-eq (crypto/hmac-sha512 key (sub token 0 d2)) sig))
+             (jwt-claims (sub token (fx+ d1 1) d2) opts))
+            (t (bad "JWT signature mismatch")))))
+
+  ;; Verify compact EdDSA JWT without referencing HMAC implementations.
+  (def- jwt-compact-ed25519 ((key str) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
+    (bind ((d1 i64) (d2 i64) (sig str)) (jwt-compact-check "EdDSA" token)
+      (cond ((fx< d1 0) (bad sig))
+            ((and (fx= (len sig) 64) (crypto/ed25519-verify key (sub token 0 d2) sig))
+             (jwt-claims (sub token (fx+ d1 1) d2) opts))
+            (t (bad "JWT signature mismatch")))))
+
+  ;; Validate caller-pinned key, options record, and token bounds; returns nil when valid or an error string.
+  (def- (jwt-verify-opts-err a b c) ((algorithm str) (raw-key a) (raw-token b) (raw-opts c)) -> (? str)
+    (let ((key (wa-narrow raw-key)) (token (wa-narrow raw-token)) (opts (wa-narrow raw-opts)))
+      (cond ((not (and (stringp key) (jwt-key-p algorithm key))) "invalid JWT algorithm or key")
+            ((not (and (vecp opts) (fx= (len opts) 8) (valid-opts-fields-p opts) (jwtverifyopts-p opts)))
+             "invalid JWT verification options")
+            ((not (stringp token)) "expected compact JWT string")
+            ((fx> (len token) (jwtverifyopts-max-token-bytes opts)) "JWT exceeds byte limit")
+            (t nil))))
+
+  ;; Verify HS256 with caller-supplied JwtVerifyOpts (zero Ed25519/SHA-512 link edges for tree shaking).
+  (def (jwt-verify-hs256-opts a b c) ((raw-key a) (raw-token b) (raw-opts c)) -> (res/Result str str)
+    (let ((err (jwt-verify-opts-err "HS256" raw-key raw-token raw-opts)))
+      (if err (bad err) (jwt-compact-hs256 (wa-narrow raw-key) (wa-narrow raw-token) (wa-narrow raw-opts)))))
+
+  ;; Verify HS512 with caller-supplied JwtVerifyOpts (zero Ed25519 link edges for tree shaking).
+  (def (jwt-verify-hs512-opts a b c) ((raw-key a) (raw-token b) (raw-opts c)) -> (res/Result str str)
+    (let ((err (jwt-verify-opts-err "HS512" raw-key raw-token raw-opts)))
+      (if err (bad err) (jwt-compact-hs512 (wa-narrow raw-key) (wa-narrow raw-token) (wa-narrow raw-opts)))))
+
+  ;; Verify EdDSA with caller-supplied JwtVerifyOpts (zero HMAC-SHA256/HMAC-SHA512 link edges for tree shaking).
+  (def (jwt-verify-ed25519-opts a b c) ((raw-key a) (raw-token b) (raw-opts c)) -> (res/Result str str)
+    (let ((err (jwt-verify-opts-err "EdDSA" raw-key raw-token raw-opts)))
+      (if err (bad err) (jwt-compact-ed25519 (wa-narrow raw-key) (wa-narrow raw-token) (wa-narrow raw-opts)))))
 
   ;; Verify using caller-pinned algorithm, key, size ceiling, clock, and identity constraints.
   (def (jwt-verify-opts a b c d) ((raw-algorithm a) (raw-key b) (raw-token c) (raw-opts d)) -> (res/Result str str)
-    (let ((algorithm (wa-narrow raw-algorithm)) (key (wa-narrow raw-key))
-          (token (wa-narrow raw-token)) (opts (wa-narrow raw-opts)))
-      (cond ((not (and (stringp algorithm) (stringp key) (jwt-key-p algorithm key))) (bad "invalid JWT algorithm or key"))
-            ((not (and (vecp opts) (fx= (len opts) 8) (valid-opts-fields-p opts) (jwtverifyopts-p opts)))
-             (bad "invalid JWT verification options"))
-            ((not (stringp token)) (bad "expected compact JWT string"))
-            ((fx> (len token) (jwtverifyopts-max-token-bytes opts)) (bad "JWT exceeds byte limit"))
-            (t (jwt-compact algorithm key token opts)))))
+    (let ((algorithm (wa-narrow raw-algorithm)))
+      (if (not (stringp algorithm))
+        (bad "invalid JWT algorithm or key")
+        (let ((err (jwt-verify-opts-err algorithm raw-key raw-token raw-opts)))
+          (cond (err (bad err))
+                ((equal algorithm "HS256")
+                 (jwt-compact-hs256 (wa-narrow raw-key) (wa-narrow raw-token) (wa-narrow raw-opts)))
+                ((equal algorithm "HS512")
+                 (jwt-compact-hs512 (wa-narrow raw-key) (wa-narrow raw-token) (wa-narrow raw-opts)))
+                (t (jwt-compact-ed25519 (wa-narrow raw-key) (wa-narrow raw-token) (wa-narrow raw-opts))))))))
 
-  ;; Verify HS256 and check temporal claims against caller-supplied Unix time.
+  ;; Verify HS256 and check temporal claims against caller-supplied Unix time (zero Ed25519/SHA-512 link edges).
   (def (jwt-verify-hs256 a b c) ((key a) (token b) (now-unix c)) -> (res/Result str str)
     (if (fx-in-p now-unix -9007199254740991 9007199254740991)
-      (jwt-verify-pinned "HS256" key token (jwt-default-opts (wa-narrow now-unix)))
+      (jwt-verify-hs256-opts key token (jwt-default-opts (wa-narrow now-unix)))
       (bad "invalid JWT clock")))
 
-  ;; Verify HS512 and check temporal claims against caller-supplied Unix time.
+  ;; Verify HS512 and check temporal claims against caller-supplied Unix time (zero Ed25519 link edges).
   (def (jwt-verify-hs512 a b c) ((key a) (token b) (now-unix c)) -> (res/Result str str)
     (if (fx-in-p now-unix -9007199254740991 9007199254740991)
-      (jwt-verify-pinned "HS512" key token (jwt-default-opts (wa-narrow now-unix)))
+      (jwt-verify-hs512-opts key token (jwt-default-opts (wa-narrow now-unix)))
       (bad "invalid JWT clock")))
 
-  ;; Verify EdDSA with a raw Ed25519 public key and check temporal claims.
+  ;; Verify EdDSA with a raw Ed25519 public key and check temporal claims (zero HMAC-SHA256/HMAC-SHA512 link edges).
   (def (jwt-verify-ed25519 a b c) ((key a) (token b) (now-unix c)) -> (res/Result str str)
     (if (fx-in-p now-unix -9007199254740991 9007199254740991)
-      (jwt-verify-pinned "EdDSA" key token (jwt-default-opts (wa-narrow now-unix)))
+      (jwt-verify-ed25519-opts key token (jwt-default-opts (wa-narrow now-unix)))
       (bad "invalid JWT clock")))
 
   ;; Parse a public RFC 7517 JWKS JSON document into a validated asymmetric key set.
@@ -951,16 +998,10 @@
              (word (fxor a (fxor b (fxor c (byte mac (fx+ i 3)))))))
         (otp-select mac offset (fx+ i 1) (fxor acc (fxand word (equal-mask i offset)))))))
 
-  ;; Compute the keyed HMAC digest for HOTP/TOTP: alg 0 = SHA-256, 1 = SHA-512, 2 = SHA-1 (RFC 4226/6238 legacy interop).
-  (def- otp-mac ((alg i64) (key str) (msg str)) -> str
-    (cond ((fx= alg 1) (crypto/hmac-sha512 key msg))
-          ((fx= alg 2) (bytes-hmac-sha1 key msg))
-          (t (crypto/hmac-sha256 key msg))))
-
-  ;; Apply RFC 4226 dynamic truncation using the last digest byte for the offset.
-  (def- (otp-number a) ((key str) (counter a) (digits i64) (alg i64)) -> i64
+  ;; Apply RFC 4226 dynamic truncation using caller-specialized HMAC without cross-algorithm link edges.
+  (def- (otp-number a) ((key str) (counter a) (digits i64) (mac-fn (fn (str str) str !pure))) -> i64
     (let* ((msg (counter-bytes counter))
-           (mac (otp-mac alg key msg))
+           (mac (funcall mac-fn key msg))
            (offset (fxand (byte mac (fx- (len mac) 1)) 15)))
       (fxmod (otp-select mac offset 0 0) (otp-modulus digits))))
 
@@ -968,37 +1009,43 @@
   (def- otp-string ((n i64) (digits i64)) -> str
     (let ((s (str n))) (cat (sub "00000000" 0 (fx- digits (len s))) s)))
 
-  ;; Check counter and key inputs before deriving an OTP.
-  (def- (hotp a b c) ((raw-key a) (counter b) (raw-digits c) (alg i64)) -> (res/Result str str)
+  ;; Check counter and key inputs before deriving an OTP with caller-specialized HMAC.
+  (def- (hotp a b c) ((raw-key a) (counter b) (raw-digits c) (mac-fn (fn (str str) str !pure))) -> (res/Result str str)
     (let ((key (wa-narrow raw-key)) (digits (wa-narrow raw-digits)))
       (if (and (otp-params-p key digits) (u64-p counter))
-        (res/Ok (otp-string (otp-number key counter digits alg) digits))
+        (res/Ok (otp-string (otp-number key counter digits mac-fn) digits))
         (bad "invalid HOTP key, counter, or digits"))))
 
   ;; Derive a counter-based RFC 4226 HOTP with HMAC-SHA-1 (legacy interoperability only; prefer hotp-sha256 for new keys).
-  (def (hotp-sha1 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits 2))
+  (def (hotp-sha1 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str)
+    (hotp key counter digits (lambda ((k str) (m str)) -> str (bytes-hmac-sha1 k m))))
 
-  ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-256.
-  (def (hotp-sha256 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits 0))
+  ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-256 (zero SHA-1/SHA-512 link edges).
+  (def (hotp-sha256 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str)
+    (hotp key counter digits (lambda ((k str) (m str)) -> str (crypto/hmac-sha256 k m))))
 
-  ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-512.
-  (def (hotp-sha512 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits 1))
+  ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-512 (zero SHA-1/SHA-256 link edges).
+  (def (hotp-sha512 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str)
+    (hotp key counter digits (lambda ((k str) (m str)) -> str (crypto/hmac-sha512 k m))))
 
   ;; Check caller-provided time and period before converting them into a moving factor.
-  (def- (totp a b c d) ((key a) (raw-now b) (raw-period c) (digits d) (alg i64)) -> (res/Result str str)
+  (def- (totp a b c d) ((key a) (raw-now b) (raw-period c) (digits d) (mac-fn (fn (str str) str !pure))) -> (res/Result str str)
     (let ((now (wa-narrow raw-now)) (period (wa-narrow raw-period)))
       (if (and (u64-p now) (u64-p period) (> period 0))
-        (hotp key (/ now period) digits alg)
+        (hotp key (/ now period) digits mac-fn)
         (bad "invalid TOTP time or period"))))
 
   ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-1 (legacy otpauth:// interop only; default new enrollments to totp-sha256).
-  (def (totp-sha1 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits 2))
+  (def (totp-sha1 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str)
+    (totp key now period digits (lambda ((k str) (m str)) -> str (bytes-hmac-sha1 k m))))
 
-  ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-256.
-  (def (totp-sha256 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits 0))
+  ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-256 (zero SHA-1/SHA-512 link edges).
+  (def (totp-sha256 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str)
+    (totp key now period digits (lambda ((k str) (m str)) -> str (crypto/hmac-sha256 k m))))
 
-  ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-512.
-  (def (totp-sha512 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits 1))
+  ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-512 (zero SHA-1/SHA-256 link edges).
+  (def (totp-sha512 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str)
+    (totp key now period digits (lambda ((k str) (m str)) -> str (crypto/hmac-sha512 k m))))
 
   ;; Parse a fixed-width public candidate, using -1 for any nondecimal byte.
   (def- decimal-code ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -1007,17 +1054,19 @@
         (if (digit-p b) (decimal-code s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1))))
 
   ;; Check every requested step, masking dummy counters rather than shortening edge windows.
-  (def- (otp-window a) ((key str) (raw-base a) (offset i64) (skew i64) (digits i64) (candidate i64) (found i64) (alg i64)) -> bool
+  (def- (otp-window a) ((key str) (raw-base a) (offset i64) (skew i64) (digits i64) (candidate i64) (found i64)
+                        (mac-fn (fn (str str) str !pure))) -> bool
     (let ((base (int raw-base)))
       (if (fx> offset skew) (not (fx= found 0))
         (let* ((counter (+ base offset))
                (valid (u64-p counter))
-               (code (otp-number key (if valid counter 0) digits alg)))
+               (code (otp-number key (if valid counter 0) digits mac-fn)))
           (otp-window key base (fx+ offset 1) skew digits candidate
-            (fxor found (fxand (if valid 1 0) (equal-mask code candidate))) alg)))))
+            (fxor found (fxand (if valid 1 0) (equal-mask code candidate))) mac-fn)))))
 
-  ;; Verify all steps of a public TOTP window (0..64 skew) for alg (0=SHA-256, 1=SHA-512, 2=SHA-1) without early success.
-  (def- (totp-verify a b c d e f) ((raw-key a) (raw-now b) (raw-period c) (raw-digits d) (raw-skew e) (raw-code f) (alg i64)) -> (res/Result bool str)
+  ;; Verify all steps of a public TOTP window (0..64 skew) with caller-specialized HMAC without early success.
+  (def- (totp-verify a b c d e f) ((raw-key a) (raw-now b) (raw-period c) (raw-digits d) (raw-skew e) (raw-code f)
+                                   (mac-fn (fn (str str) str !pure))) -> (res/Result bool str)
     (let ((key (wa-narrow raw-key)) (now (wa-narrow raw-now)) (period (wa-narrow raw-period))
           (digits (wa-narrow raw-digits)) (skew (wa-narrow raw-skew)) (code (wa-narrow raw-code)))
       (cond ((not (and (otp-params-p key digits) (u64-p now) (u64-p period) (> period 0) (fx-in-p skew 0 64)))
@@ -1025,19 +1074,19 @@
             ((not (and (stringp code) (fx= (len code) digits))) (bad "invalid TOTP code"))
             (t (let ((n (decimal-code code 0 digits 0)))
                  (if (fx< n 0) (bad "invalid TOTP code")
-                   (res/Ok (otp-window key (/ now period) (fx- 0 skew) skew digits n 0 alg))))))))
+                   (res/Ok (otp-window key (/ now period) (fx- 0 skew) skew digits n 0 mac-fn))))))))
 
   ;; Verify all steps of a public SHA-1 window (0..64 skew, legacy RFC 6238 interop) without early success.
   (def (totp-verify-sha1 a b c d e f) ((key a) (now b) (period c) (digits d) (skew e) (code f)) -> (res/Result bool str)
-    (totp-verify key now period digits skew code 2))
+    (totp-verify key now period digits skew code (lambda ((k str) (m str)) -> str (bytes-hmac-sha1 k m))))
 
-  ;; Verify all steps of a public SHA-256 window (0..64 skew) without early success.
+  ;; Verify all steps of a public SHA-256 window (0..64 skew) without early success (zero SHA-1/SHA-512 link edges).
   (def (totp-verify-sha256 a b c d e f) ((key a) (now b) (period c) (digits d) (skew e) (code f)) -> (res/Result bool str)
-    (totp-verify key now period digits skew code 0))
+    (totp-verify key now period digits skew code (lambda ((k str) (m str)) -> str (crypto/hmac-sha256 k m))))
 
-  ;; Verify all steps of a public SHA-512 window (0..64 skew) without early success.
+  ;; Verify all steps of a public SHA-512 window (0..64 skew) without early success (zero SHA-1/SHA-256 link edges).
   (def (totp-verify-sha512 a b c d e f) ((key a) (now b) (period c) (digits d) (skew e) (code f)) -> (res/Result bool str)
-    (totp-verify key now period digits skew code 1))
+    (totp-verify key now period digits skew code (lambda ((k str) (m str)) -> str (crypto/hmac-sha512 k m))))
 
   ;; ---------------------------------------------------------------------------
   ;; Strict RFC 3986 URI, percent-encoding, and query primitives
