@@ -1239,7 +1239,7 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 - **`i32-vec-vp8l-xform`:**
   - **Signature:** `(i32-vec-vp8l-xform op dst doff prev poff px-count) -> i32-vec`
   - **Cap:** `pure`
-  - **Description:** Applies RFC 9649 VP8L inverse SubtractGreen (`op = 0`) or predictor modes (`op` in `1..13`) over `px-count` packed little-endian `0xAARRGGBB` pixels directly on live `i32-vec` buffers (pixel-unit offsets, exact Mode 11 `sad(T,TL) < sad(L,TL)` tie-to-`T`, exact Mode 13 truncation toward zero). Supports affine `!i32-vec` FBIP updates with sibling read-only borrow of `prev` and dispatches to AVX2/SSSE3, AArch64 NEON, Wasm32 SIMD128, or portable scalar.
+  - **Description:** Applies RFC 9649 VP8L inverse SubtractGreen (`op = 0`), predictor modes (`op` in `1..13`), or tile Cross-Color Transform (`op = 14`, reading the packed 24-bit color transform `g2r | (g2b << 8) | (r2b << 16)` at `prev[poff]`) over `px-count` packed little-endian `0xAARRGGBB` pixels directly on live `i32-vec` buffers (pixel-unit offsets, exact Mode 11 `sad(T,TL) < sad(L,TL)` tie-to-`T`, exact Mode 13 truncation toward zero). Supports affine `!i32-vec` FBIP updates with sibling read-only borrow of `prev` and dispatches to AVX2/SSSE3, AArch64 NEON, Wasm32 SIMD128, or portable scalar.
 - **`i32-vec-jpeg-idct8x8`:**
   - **Signature:** `(i32-vec-jpeg-idct8x8 dst doff stride4 coeffs coff) -> i32-vec`
   - **Cap:** `pure`
@@ -3088,7 +3088,7 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
 
 Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean).
 
-- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1844):**
+- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1849):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).
