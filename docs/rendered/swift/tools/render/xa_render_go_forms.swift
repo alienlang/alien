@@ -1487,6 +1487,9 @@ private func xarGoPreludeValues(_ used: [AnyHashable: Any]) -> String {
             "\t\t\t}\n",
             "\t\t}\n",
             "\t\treturn true\n",
+            "\tcase AlPair:\n",
+            "\t\ty, ok := b.(AlPair)\n",
+            "\t\treturn ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)\n",
             "\tdefault:\n",
             "\t\treturn alEq(a, b)\n",
             "\t}\n",
@@ -1667,6 +1670,17 @@ private func xarGoPreludeVectorOps(_ used: [AnyHashable: Any]) -> String {
             "\t\treturn int64(len(x))\n",
             "\tcase map[any]any:\n",
             "\t\treturn int64(len(x))\n",
+            "\tcase AlPair:\n",
+            "\t\tvar n int64\n",
+            "\t\tcur := v\n",
+            "\t\tfor p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {\n",
+            "\t\t\tn++\n",
+            "\t\t\tcur = p.Tail\n",
+            "\t\t}\n",
+            "\t\tif s, ok := cur.([]any); ok {\n",
+            "\t\t\tn += int64(len(s))\n",
+            "\t\t}\n",
+            "\t\treturn n\n",
             "\tdefault:\n",
             "\t\treturn 0\n",
             "\t}\n",
@@ -1896,7 +1910,9 @@ func xarGoRenderPrelude(_ body: Any?) -> Any? {
     let u5 = ({
         if (xarStrContainsP(body, "AlPair") != nil ||
             (u4.index(forKey: "alListHeadOr") != nil) ||
-            (u4.index(forKey: "alVecFromList") != nil)) {
+            (u4.index(forKey: "alVecFromList") != nil) ||
+            (u4.index(forKey: "alLen") != nil) ||
+            (u4.index(forKey: "alEqual") != nil)) {
             return u4.merging(["AlPair": true]) { _, new in new }
         } else {
             return u4

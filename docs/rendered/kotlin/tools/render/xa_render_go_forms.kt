@@ -1674,6 +1674,9 @@ private fun xarGoPreludeValues(used: Map<Any?, Any?>): String {
             "\t\t\t}\n",
             "\t\t}\n",
             "\t\treturn true\n",
+            "\tcase AlPair:\n",
+            "\t\ty, ok := b.(AlPair)\n",
+            "\t\treturn ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)\n",
             "\tdefault:\n",
             "\t\treturn alEq(a, b)\n",
             "\t}\n",
@@ -1854,6 +1857,17 @@ private fun xarGoPreludeVectorOps(used: Map<Any?, Any?>): String {
             "\t\treturn int64(len(x))\n",
             "\tcase map[any]any:\n",
             "\t\treturn int64(len(x))\n",
+            "\tcase AlPair:\n",
+            "\t\tvar n int64\n",
+            "\t\tcur := v\n",
+            "\t\tfor p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {\n",
+            "\t\t\tn++\n",
+            "\t\t\tcur = p.Tail\n",
+            "\t\t}\n",
+            "\t\tif s, ok := cur.([]any); ok {\n",
+            "\t\t\tn += int64(len(s))\n",
+            "\t\t}\n",
+            "\t\treturn n\n",
             "\tdefault:\n",
             "\t\treturn 0\n",
             "\t}\n",
@@ -2083,7 +2097,9 @@ fun xarGoRenderPrelude(body: Any?): Any? {
     val u5 = run {
         if (xarStrContainsP(body, "AlPair") != null ||
             u4.containsKey("alListHeadOr") ||
-            u4.containsKey("alVecFromList")) {
+            u4.containsKey("alVecFromList") ||
+            u4.containsKey("alLen") ||
+            u4.containsKey("alEqual")) {
             (u4 + ("AlPair" to true))
         } else {
             u4
