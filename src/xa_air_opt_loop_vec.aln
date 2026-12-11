@@ -2852,3 +2852,23 @@
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_amin" "v.min") 0) "loop-vec-fmm-carry-kept")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcache" "v.min") 1) "loop-vec-fmm-cache"))
     nil))
+
+;; Linear form `(1 nil nil q)` in `'u` for `(l.sar (l.add|l.sub X (8*q)) 3)` over a tagged IV `X` (`|q| <= 2^20`),
+;; unifying multi-word byte offsets (`bytes-u32-at s (+ i 4)` first & last-byte checks) into one BCE group.
+(def xa-air-opt-loop-lin-sar-u (x iv fx)
+  (let* ((op (xa-air-opt-loop-def-op x fx))
+         (as (xa-air-opt-loop-def-args x fx))
+         (sub-p (equal op "l.sub")))
+    (if (not (and (or (equal op "l.add") sub-p) (fx= (xa-list-len as) 2)))
+      nil
+      (let* ((a0 (nth 0 as)) (a1 (nth 1 as))
+             (k0 (xa-air-opt-loop-imm a0)) (k1 (xa-air-opt-loop-imm a1))
+             (pn (vec-ref iv 1))
+             (k (cond
+                  ((and (numberp k1) (xa-air-opt-loop-x-p a0 pn t fx)) (if sub-p (- 0 k1) k1))
+                  ((and (not sub-p) (numberp k0) (xa-air-opt-loop-x-p a1 pn t fx)) k0)
+                  (t nil))))
+        (if (and (numberp k) (fx= (fxand k 7) 0))
+          (let ((q (fxshr k 3)))
+            (if (and (fx>= q -1048576) (fx<= q 1048576)) (list 1 nil nil q) nil))
+          nil)))))

@@ -300,8 +300,9 @@
       (117 (or (equal lbl "rt_unwind_return") (equal lbl "rt_u64_to_val")))
       (118 (or (equal lbl "rt_val_to_i64") (equal lbl "rt_val_to_raw_i64")))
       (119 (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable")
-               (equal lbl "rt_w1d_strbuf_writable") (equal lbl "rt_w1d_u64_to_val")
-               (equal lbl "rt_w1d_i64_to_val") (equal lbl "rt_w1d_val_to_low_u64")))
+               (equal lbl "rt_w1d_strbuf_writable") (equal lbl "rt_w1d_hash_seed")
+               (equal lbl "rt_w1d_u64_to_val") (equal lbl "rt_w1d_i64_to_val")
+               (equal lbl "rt_w1d_val_to_low_u64")))
       (else nil))))
 
 ;; Only names in the public ACR arity table are callable. Family prefixes are dispatch keys, not grants.
@@ -703,7 +704,8 @@
     (109 (cond
            ((equal nm "rt_b_make_map") 0)
            ((equal nm "rt_b_monotonic_ns") 0)
-           ((or (equal nm "rt_b_map_put") (equal nm "rt_b_map_fold")) 3)
+           ((or (equal nm "rt_b_map_put") (equal nm "rt_b_map_fold")
+                (equal nm "rt_b_map_get_id_sub") (equal nm "rt_b_map_get_str_sub")) 3)
            ((or (equal nm "rt_b_mapp") (equal nm "rt_b_map_len") (equal nm "rt_b_map_keys")
                 (equal nm "rt_b_map_from_pairs") (equal nm "rt_b_mmap_file") (equal nm "rt_b_monitor")) 1)
            ((or (equal nm "rt_b_map_get") (equal nm "rt_b_map_has") (equal nm "rt_b_map_del")
@@ -963,7 +965,8 @@
     ((or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow") (equal tgt "rt_arena_exit")
          (equal tgt "rt_unwind_return") (equal tgt "rt_bad_ret") (equal tgt "rt_fatal_str")
          (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_vec_writable") (equal tgt "rt_w1d_strbuf_writable")
-         (equal tgt "rt_w1d_u64_to_val") (equal tgt "rt_w1d_i64_to_val") (equal tgt "rt_w1d_val_to_low_u64")
+         (equal tgt "rt_w1d_hash_seed") (equal tgt "rt_w1d_u64_to_val")
+         (equal tgt "rt_w1d_i64_to_val") (equal tgt "rt_w1d_val_to_low_u64")
          (equal tgt "rt_f64_unbox") (equal tgt "rt_i64_to_val") (equal tgt "rt_u64_to_val")
          (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_neg")
          (equal tgt "rt_f16_to_f32") (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")

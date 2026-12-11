@@ -713,7 +713,7 @@
                       "rt_b_i64_vec_len" "rt_b_i64_vec_make" "rt_b_i64_vec_ntt" "rt_b_i64_vec_pqmul" "rt_b_i64_vec_radix_part8"
                       "rt_b_i64_vec_ref" "rt_b_i64_vec_set" "rt_b_i64_vec_sum" "rt_b_i64_vecp" "rt_b_int" "rt_b_le" "rt_b_len"
                       "rt_b_length" "rt_b_list" "rt_b_list_to_vec" "rt_b_lt" "rt_b_make_map" "rt_b_make_pid" "rt_b_map_del"
-                      "rt_b_map_fold" "rt_b_map_from_pairs" "rt_b_map_get" "rt_b_map_get_raw" "rt_b_map_get_sym_raw"
+                      "rt_b_map_fold" "rt_b_map_from_pairs" "rt_b_map_get" "rt_b_map_get_id_sub" "rt_b_map_get_raw" "rt_b_map_get_str_sub" "rt_b_map_get_sym_raw"
                       "rt_b_map_has" "rt_b_map_has_raw" "rt_b_map_has_sym_raw" "rt_b_map_keys" "rt_b_map_len" "rt_b_map_merge"
                       "rt_b_map_new" "rt_b_map_put" "rt_b_mapp" "rt_b_member" "rt_b_mmap_file" "rt_b_monitor" "rt_b_mul"
                       "rt_b_node_connect" "rt_b_node_listen" "rt_b_not" "rt_b_nth" "rt_b_null" "rt_b_num_eq"

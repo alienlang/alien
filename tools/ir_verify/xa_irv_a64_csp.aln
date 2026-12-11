@@ -517,7 +517,9 @@
         "rt_arena_exit_mv" "rt_b_char_code_at" "rt_b_string_eq_at" "rt_b_bytes_u32_at" "rt_val_to_raw_i64"
         "rt_w1d_in_nursery" "rt_b_string_length" "rt_b_bytes_skip_ws" "rt_arena_unwind_to" "rt_b_recv_deadline"
         "rt_b_f64_vec_sum_u" "rt_b_f64_vec_dot_u" "rt_b_recv_stash_put" "rt_b_shm_ring_close" "rt_w1d_vec_writable"
-        "rt_map_get_str_range" "rt_b_map_get_sym_raw" "rt_b_map_has_sym_raw" "rt_b_bytes_find_byte"
+        "rt_w1d_hash_seed"
+        "rt_map_get_str_range" "rt_b_map_get_sym_raw" "rt_b_map_has_sym_raw" "rt_b_map_get_id_sub"
+        "rt_b_map_get_str_sub" "rt_b_bytes_find_byte"
         "rt_b_recv_stash_take" "rt_b_shm_ring_attach" "rt_sha256_blocks_shani" "rt_arena_unwind_to_depth" "rt_b_bytes_find_non_ascii"
         "rt_b_i64_popcnt" "rt_b_i64_ctz" "rt_b_i64_clz" "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at"
         "rt_b_bytes_u32be_at" "rt_b_fxmulhi" "rt_b_i64_bit_raw" "rt_w1d_strbuf_writable" "rt_aead_hw_probe"
@@ -540,6 +542,7 @@
                   "rt_b_append" "rt_b_funcall" "rt_b_map_new" "rt_b_fx_sub_v" "rt_b_print_err" "rt_b_string_append"
                   "rt_b_xa_jit_sandbox" "rt_b_xa_jit_sandbox_stats" "rt_b_xa_jit_sandbox_isolated" "rt_rem_slot"
                   "rt_b_recv_stash_put" "rt_ffi_memset" "rt_fatal_str" "rt_w1d_in_nursery" "rt_w1d_vec_writable"
+                  "rt_w1d_hash_seed"
                   "rt_w1d_strbuf_writable" "rt_b_fx_add" "rt_b_fx_sub" "rt_b_fx_mul" "rt_b_fx_div" "rt_b_fx_mod"))))
 
 ;; AIR-L `l.*` opcodes no no-heap-regs function may contain (allocation, polls, syscalls, barriers, heap and

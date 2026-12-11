@@ -1,0 +1,68 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Gap 4 (step-16 multi-word offset BCE grouping + scale-1 SIB i32 + u8-vec-set-u32 setter recognition): verifies
+;; 16B/32B/48B/64B/128B/256B fixed-step `bytes-u32-at` hashing loops, `u8-vec-set-u32` writing loops, non-multiple
+;; lengths, and OOB trap soundness (keeping the 8-trip BCE dispatch threshold so short 16-64B inputs avoid dispatch overhead).
+
+;; Opaque identity so the optimizer cannot fold OOB trap cases away.
+(def- hide (x) (car (list x)))
+
+;; Capture thunk result as `#(ok v)` or `#(err msg)`.
+(def- try1 (f) (!try) (xa-try f))
+
+;; Step-16 4-word hashing loop over bytes `[i, end)`.
+(def- hash-step16 ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 16) end)
+    acc
+    (let* ((w0 (bytes-u32-at s i))
+           (w1 (bytes-u32-at s (fx+ i 4)))
+           (w2 (bytes-u32-at s (fx+ i 8)))
+           (w3 (bytes-u32-at s (fx+ i 12)))
+           (m (fxxor (fx+ (fx* acc 33) w0) (fx+ (fx* w1 5) (fxxor w2 (fxshl w3 1))))))
+      (hash-step16 s (fx+ i 16) end (fxand m 1152921504606846975)))))
+
+;; Step-16 4-word writer loop into a `!u8-vec` using `u8-vec-set-u32`.
+(def- write-step16 ((v !u8-vec) (i i64) (end i64) (seed i64)) -> !u8-vec
+  (if (fx> (fx+ i 16) end)
+    v
+    (let* (((v1 !u8-vec) (u8-vec-set-u32 v i seed))
+           ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ i 4) (fx+ seed 1)))
+           ((v3 !u8-vec) (u8-vec-set-u32 v2 (fx+ i 8) (fx+ seed 2)))
+           ((v4 !u8-vec) (u8-vec-set-u32 v3 (fx+ i 12) (fx+ seed 3))))
+      (write-step16 v4 (fx+ i 16) end (fx+ seed 17)))))
+
+;; Build a deterministic byte string of length `n`.
+(def- mk-bytes ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (mk-bytes n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 31) 7) 255)))))
+
+;; Copy bytes of u8-vec `v[i..n)` into strbuf `sb`.
+(def- u8v-to-sb ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8v-to-sb v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Exercise 0/15/16/17/32/48/63/64/128-byte inputs plus negative and past-end OOB traps.
+(def main () (!try)
+  (let* ((b0 (mk-bytes 0 0 (strbuf-new 0)))
+         (b15 (mk-bytes 15 0 (strbuf-new 15)))
+         (b16 (mk-bytes 16 0 (strbuf-new 16)))
+         (b17 (mk-bytes 17 0 (strbuf-new 17)))
+         (b32 (mk-bytes 32 0 (strbuf-new 32)))
+         (b48 (mk-bytes 48 0 (strbuf-new 48)))
+         (b63 (mk-bytes 63 0 (strbuf-new 63)))
+         (b64 (mk-bytes 64 0 (strbuf-new 64)))
+         (b128 (mk-bytes 128 0 (strbuf-new 128)))
+         ((w32 !u8-vec) (write-step16 (u8-vec-make 32 0) 0 32 1000))
+         ((w64 !u8-vec) (write-step16 (u8-vec-make 64 0) 0 64 2000)))
+    (list
+      (hash-step16 b0 0 0 1)
+      (hash-step16 b15 0 15 1)
+      (hash-step16 b16 0 16 1)
+      (hash-step16 b17 0 17 1)
+      (hash-step16 b32 0 32 1)
+      (hash-step16 b48 0 48 1)
+      (hash-step16 b63 0 63 1)
+      (hash-step16 b64 0 64 1)
+      (hash-step16 b128 0 128 1)
+      (hash-step16 (u8v-to-sb w32 0 32 (strbuf-new 32)) 0 32 7)
+      (hash-step16 (u8v-to-sb w64 0 64 (strbuf-new 64)) 0 64 7)
+      (try1 (lambda () (hash-step16 (hide b16) -16 16 1)))
+      (try1 (lambda () (hash-step16 (hide b16) 0 32 1)))
+      (try1 (lambda () (write-step16 (u8-vec-make 16 0) 0 32 1))))))

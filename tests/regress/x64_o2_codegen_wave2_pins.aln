@@ -1,0 +1,81 @@
+;; regress: modes=o2,noa64
+;; Machine-verifies x86-64 -O2 codegen and AIR-L properties across all five Wave 2 compiler optimizations:
+;; (1) movzwq zero-extend on bytes-u16-at / u8-vec-u16-at (zero movswq),
+;; (2) bswap32 on bytes-u32be-at and SWAR byte-swap u8-vec-set-u32 / strbuf-push-u32!,
+;; (3) pwfc carried writability flag on wide (> 6 GPR) packed-vector loops with a non-writing back-edge,
+;; (4) short-trip step-16 bytes-u32-at loop BCE hoisting,
+;; (5) inline HAMT root probe (RIP-relative hash seed + popcnt) for i64 and short-string map-get, plus
+;;     LICM hoisting of pure vector length and vector sum loads outside tight read-only loops.
+
+;; Extract function `name` text from an `--emit-air-l` dump, or "" when absent.
+(def- air-fn ((txt str) (name str)) -> str
+  (let ((i (string-find txt (cat "\n  (func " name " ") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find txt "\n  (func " (fx+ i 1))))
+        (sub txt i (if (fx< j 0) (len txt) j))))))
+
+;; Extract function `name` text from an `objdump -d` listing, or "" when absent.
+(def- dis-fn ((txt str) (name str)) -> str
+  (let ((i (string-find txt (cat "<" name ">:\n") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find txt "\n\n" i)))
+        (sub txt i (if (fx< j 0) (len txt) j))))))
+
+;; True when `pat` occurs in `s`.
+(def- has-str ((s str) (pat str)) -> bool
+  (fx>= (string-find s pat 0) 0))
+
+;; Strip a single trailing newline from `s`, if present.
+(def- chomp ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+;; Check `objdump -d` and `--emit-air-l` on the five sibling Wave 2 regression fixtures.
+(def main () (!exec !io !fs)
+  (let* ((cli "./build/alien")
+         (md (sys-exec (list "mktemp" "-d") ""))
+         (td (chomp (nth 1 md)))
+         (air1 (sys-exec (list cli "--file" "tests/regress/o2_pwf_wide_backedge.aln" "--O2" "--emit-air-l") ""))
+         (air2 (sys-exec (list cli "--file" "tests/regress/o2_bce_short_step16.aln" "--O2" "--emit-air-l") ""))
+         (air3 (sys-exec (list cli "--file" "tests/regress/o2_licm_veclen_vecsum.aln" "--O2" "--emit-air-l") ""))
+         (tmp1 (cat td "/p1"))
+         (tmp2 (cat td "/p2"))
+         (tmp3 (cat td "/p3"))
+         (b1 (sys-exec (list cli "--file" "tests/regress/x64_o2_movzwq_bswap_sib.aln" "--O2" "-g" "--bin" tmp1) ""))
+         (b2 (sys-exec (list cli "--file" "tests/regress/o2_map_get_inline_fix_str.aln" "--O2" "-g" "--bin" tmp2) ""))
+         (b3 (sys-exec (list cli "--file" "tests/regress/o2_licm_veclen_vecsum.aln" "--O2" "-g" "--bin" tmp3) ""))
+         (d1 (sys-exec (list "objdump" "-d" tmp1) ""))
+         (d2 (sys-exec (list "objdump" "-d" tmp2) ""))
+         (d3 (sys-exec (list "objdump" "-d" tmp3) ""))
+         (ru16 (dis-fn (nth 1 d1) "read-u16-str"))
+         (ru16v (dis-fn (nth 1 d1) "read-u16-vec"))
+         (rbe (dis-fn (nth 1 d1) "read-be-str"))
+         (sww (dis-fn (nth 1 d1) "swar-write-u32be"))
+         (swp (dis-fn (nth 1 d1) "swar-push-u32be"))
+         (usw32 (dis-fn (nth 1 d1) "unbounded-swar32"))
+         (usw16 (dis-fn (nth 1 d1) "unbounded-swar16"))
+         (gfix (dis-fn (nth 1 d2) "get-fix"))
+         (gstr (dis-fn (nth 1 d2) "get-str"))
+         (pwf-air (air-fn (nth 1 air1) "wide-mixed"))
+         (bce-air (air-fn (nth 1 air2) "hash-step16"))
+         (vsum-air (air-fn (nth 1 air3) "loop-i64-sum"))
+         (vmut-air (air-fn (nth 1 air3) "loop-mut-sum"))
+         (vlen-dis (dis-fn (nth 1 d3) "loop-veclen")))
+    (sys-exec (list "rm" "-rf" td) "")
+    (list
+      (and (fx= (nth 0 md) 0) (fx= (nth 0 air1) 0) (fx= (nth 0 air2) 0) (fx= (nth 0 air3) 0)
+           (fx= (nth 0 b1) 0) (fx= (nth 0 b2) 0) (fx= (nth 0 b3) 0)
+           (fx= (nth 0 d1) 0) (fx= (nth 0 d2) 0) (fx= (nth 0 d3) 0))
+      (and (has-str ru16 "movzwq") (not (has-str ru16 "movswq")))
+      (and (has-str ru16v "movzwq") (not (has-str ru16v "movswq")))
+      (and (has-str rbe "bswap") (has-str sww "bswap") (has-str swp "bswap")
+           (not (has-str usw32 "bswap")) (not (has-str usw16 "bswap")))
+      (has-str pwf-air "pwfc-")
+      (has-str bce-air "_lvd0")
+      (and (has-str gfix "popcnt") (has-str gfix "(%rip)") (has-str gfix "rt_b_map_get_id_sub"))
+      (and (has-str gstr "popcnt") (has-str gstr "(%rip)") (has-str gstr "rt_b_map_get_str_sub")
+           (not (has-str gstr "movsbq")) (not (has-str gstr "movslq")))
+      (and (has-str vsum-air "vsum_g") (has-str vsum-air "vsum_h") (not (has-str vmut-air "vsum_g")))
+      (has-str vlen-dis "mov    0x3(%rdi)"))))

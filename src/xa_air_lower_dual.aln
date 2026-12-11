@@ -2007,3 +2007,329 @@
         (if (and (not (null fn)) (xa-air-w13b-audit-sink-fn fn))
           errs
           (cons (cat "b3-sink-air-audit-failed:" s) errs))))))
+
+;;; ============================================================================
+;;; LICM Dominating-Guard Fact Recovery & Zero-Speculation Vector-Sum Hoisting
+;;; ============================================================================
+
+;; SSA variable name of operand `o`, or nil.
+(def- xa-air-vsum-var (o)
+  (if (and (pairp o) (eq (xa-air-v-op-tag o) 'var)) (xa-air-v-op-arg1 o) nil))
+
+;; Integer immediate value of operand `o` (non-f64), or nil.
+(def- xa-air-vsum-imm (o)
+  (if (and (pairp o) (eq (xa-air-v-op-tag o) 'imm-i) (numberp (xa-air-v-op-arg1 o)) (not (f64p (xa-air-v-op-arg1 o))))
+    (xa-air-v-op-arg1 o)
+    nil))
+
+;; `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil.
+(def- xa-air-vsum-and-vk (ins)
+  (if (not (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.and"))
+    nil
+    (let* ((as (xa-air-inst-args ins))
+           (v0 (if (fx= (xa-list-len as) 2) (xa-air-vsum-var (nth 0 as)) nil))
+           (v1 (if (fx= (xa-list-len as) 2) (xa-air-vsum-var (nth 1 as)) nil))
+           (k0 (if (fx= (xa-list-len as) 2) (xa-air-vsum-imm (nth 0 as)) nil))
+           (k1 (if (fx= (xa-list-len as) 2) (xa-air-vsum-imm (nth 1 as)) nil)))
+      (cond ((and (not (null v0)) (not (null k1))) (cons v0 k1))
+            ((and (not (null v1)) (not (null k0))) (cons v1 k0))
+            (t nil)))))
+
+;; Header subtag (`hdr & 248`) of a heap-object kind string, or -1 for tag-only/unknown kinds.
+(def- xa-air-licm-kind-subtag (k)
+  (cond
+    ((equal k "f64-vec") 56) ((equal k "f32-vec") 88) ((equal k "i64-vec") 136)
+    ((equal k "i32-vec") 184) ((equal k "u8-vec") 248) ((equal k "map") 168) ((equal k "strbuf") 208) (t -1)))
+
+;; True when `c` tests `(l.eq (l.and (l.val.bits vn) 7) want-tag)` (or subtag `(l.load i64 vn' -5) & 248 == want-sub`).
+(def- xa-air-licm-guard-proves-p (c vn want-tag want-sub blocks valtbl)
+  (let* ((site (if (xa-air-opt-licm-var-p c) (xa-air-opt-licm-site (nth 1 c) valtbl blocks) nil))
+         (ins (if (pairp site) (nth 1 site) nil))
+         (as (if (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.eq")) (xa-air-inst-args ins) nil))
+         (want (if (fx>= want-sub 0) want-sub want-tag))
+         (x (cond ((not (fx= (xa-list-len as) 2)) nil)
+                  ((equal (xa-air-vsum-imm (nth 1 as)) want) (nth 0 as))
+                  ((equal (xa-air-vsum-imm (nth 0 as)) want) (nth 1 as)) (t nil)))
+         (asite (if (xa-air-opt-licm-var-p x) (xa-air-opt-licm-site (nth 1 x) valtbl blocks) nil))
+         (ains (if (pairp asite) (nth 1 asite) nil))
+         (avk (if (null ains) nil (xa-air-vsum-and-vk ains)))
+         (ssite (if (and (not (null avk)) (equal (cdr avk) (if (fx>= want-sub 0) 248 7)))
+                  (xa-air-opt-licm-site (car avk) valtbl blocks) nil))
+         (sins (if (pairp ssite) (nth 1 ssite) nil))
+         (sop (if (null sins) "" (xa-air-opt-licm-opstr (xa-air-inst-op sins))))
+         (sas (if (null sins) nil (xa-air-inst-args sins))))
+    (cond
+      ((null sins) nil)
+      ((fx< want-sub 0) (and (equal sop "l.val.bits") (equal (xa-air-vsum-var (car sas)) vn)))
+      ((and (equal sop "l.load") (fx= (xa-list-len sas) 3) (equal (xa-air-vsum-imm (nth 2 sas)) -5)
+            (not (null (xa-air-vsum-var (nth 1 sas)))))
+       (let* ((lv (xa-air-vsum-var (nth 1 sas)))
+              (rs (if (equal lv vn) nil (xa-air-opt-licm-site lv valtbl blocks)))
+              (ri (if (pairp rs) (nth 1 rs) nil)))
+         (or (equal lv vn)
+             (and (not (null ri)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ri)) "h.refine")
+                  (equal (xa-air-vsum-var (car (xa-air-inst-args ri))) vn)))))
+      (t nil))))
+
+;; True when a strict dominator of block `b` proved tag/subtag fact `(want-tag, want-sub)` on `vn` along a sole-pred chain.
+(def- xa-air-licm-dom-guard-p (vn (want-tag i64) (want-sub i64) (b i64) blocks blkidx preds-m idom valtbl (n i64))
+  (let* ((p (if (null idom) nil (get idom b)))
+         (tm (if (or (null p) (fx= p b) (fx<= n 0)) nil (xa-air-blk-term (vec-ref blocks p))))
+         (as (if (null tm) nil (xa-air-term-args tm))))
+    (cond
+      ((null tm) nil)
+      ((and (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br") (fx= (xa-list-len as) 3)
+            (pairp (nth 1 as)) (eq (car (nth 1 as)) 'blk-ref) (equal (get blkidx (nth 1 (nth 1 as))) b)
+            (not (equal (get blkidx (nth 1 (nth 2 as))) b))
+            (equal (get preds-m b) (list p))
+            (xa-air-licm-guard-proves-p (nth 0 as) vn want-tag want-sub blocks valtbl))
+       t)
+      (t (xa-air-licm-dom-guard-p vn want-tag want-sub p blocks blkidx preds-m idom valtbl (fx- n 1))))))
+
+;; True when every fact in `need` is proven for preheader variable `vn` at `pre` by its own facts or a strict
+;; dominating tag/subtag guard (never uses the header-parameter `pre-jump` shortcut).
+(def- xa-air-opt-licm-facts-proved-at-pre-p (need vn pre blocks blkidx preds-m idom valtbl)
+  (let ((have (xa-air-opt-licm-facts-of vn valtbl)))
+    (cond
+      ((xa-air-opt-licm-facts-sub-p need have) t)
+      ((or (null idom) (not (numberp pre))) nil)
+      (t (xa-air-licm-facts-dom-all-p need have vn pre blocks blkidx preds-m idom valtbl)))))
+
+;; True when every fact in `need` holds for a loop-invariant header parameter's preheader value `vn` at `pre`.
+(def xa-air-opt-licm-facts-at-pre-p (need vn pre blocks blkidx preds-m idom valtbl)
+  (cond
+    ((xa-air-opt-licm-facts-proved-at-pre-p need vn pre blocks blkidx preds-m idom valtbl) t)
+    ((and (not (null idom)) (numberp pre)
+          (xa-air-opt-licm-pre-jump-p pre blocks) (not (xa-air-opt-licm-tag-p need "len-of"))) t)
+    (t nil)))
+
+;; Check each fact of `need` against `have` or a strict dominating guard above `pre`.
+(def- xa-air-licm-facts-dom-all-p (need have vn (pre i64) blocks blkidx preds-m idom valtbl)
+  (if (null need)
+    t
+    (let* ((f (car need))
+           (ok (cond
+                 ((xa-air-opt-list-has-eq-p have f) t)
+                 ((or (equal f "fix") (equal f (list "tag" 0)))
+                  (xa-air-licm-dom-guard-p vn 0 -1 pre blocks blkidx preds-m idom valtbl 32))
+                 ((and (pairp f) (equal (car f) "kind") (pairp (cdr f)))
+                  (let ((k (nth 1 f)))
+                    (if (equal k "string")
+                      (xa-air-licm-dom-guard-p vn 2 -1 pre blocks blkidx preds-m idom valtbl 32)
+                      (let ((st (xa-air-licm-kind-subtag k)))
+                        (and (fx>= st 0) (xa-air-licm-dom-guard-p vn -1 st pre blocks blkidx preds-m idom valtbl 32))))))
+                 (t nil))))
+      (if ok (xa-air-licm-facts-dom-all-p (cdr need) have vn pre blocks blkidx preds-m idom valtbl) nil))))
+
+;; Proven container kind required by pure read-only vector-sum runtime callee `rtn`, else nil.
+(def- xa-air-vsum-rt-kind (rtn)
+  (cond
+    ((equal rtn "rt_b_i64_vec_sum") "i64-vec")
+    ((equal rtn "rt_b_i32_vec_sum") "i32-vec")
+    ((or (equal rtn "rt_b_f64_vec_sum") (equal rtn "rt_b_f64_vec_sum_u")) "f64-vec")
+    ((equal rtn "rt_b_f32_vec_sum") "f32-vec")
+    ((equal rtn "rt_b_u8_vec_sum") "u8-vec")
+    (t nil)))
+
+;; True when instruction `ins` is a 1-arg pure vector-sum `call.rt` returning a single value.
+(def- xa-air-vsum-inst-p (ins)
+  (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
+        (as (xa-air-inst-args ins))
+        (ds (xa-air-inst-dsts ins)))
+    (and (equal op "call.rt") (fx= (xa-list-len as) 2) (pairp ds) (null (cdr ds))
+         (xa-air-opt-licm-var-p (nth 1 as))
+         (not (null (xa-air-vsum-rt-kind (xa-air-v-callee-name as)))))))
+
+;; Cheap pre-screen: true when any block of `blocks[b..nb)` contains a pure vector-sum `call.rt`.
+(def- xa-air-vsum-any-p ((blocks vec) (b i64) (nb i64) (i i64))
+  (cond
+    ((fx>= b nb) nil)
+    ((fx>= i (vec-len (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-vsum-any-p blocks (fx+ b 1) nb 0))
+    ((xa-air-vsum-inst-p (vec-ref (xa-air-blk-insts (vec-ref blocks b)) i)) t)
+    (t (xa-air-vsum-any-p blocks b nb (fx+ i 1)))))
+
+;; True when every instruction in `bids` is read-only (no store/alloc/barrier/write-call; allows `vsum` & `hash_seed`).
+(def- xa-air-vsum-ro-loop-p (bids (blocks vec))
+  (if (null bids)
+    t
+    (let* ((blk (vec-ref blocks (car bids)))
+           (is (xa-air-blk-insts blk))
+           (tm (xa-air-blk-term blk))
+           (ti (if (null tm) nil (xa-air-op-info (xa-air-opt-licm-opstr (xa-air-term-op tm))))))
+      (and (not (null ti)) (fx= (nth 4 ti) 0) (xa-air-vsum-ro-insts-p is 0 (vec-len is))
+           (xa-air-vsum-ro-loop-p (cdr bids) blocks)))))
+
+;; Instruction loop backing `xa-air-vsum-ro-loop-p`.
+(def- xa-air-vsum-ro-insts-p ((is vec) (i i64) (n i64))
+  (if (fx>= i n)
+    t
+    (let* ((ins (vec-ref is i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
+           (info (xa-air-op-info op))
+           (ok (cond
+                 ((xa-air-vsum-inst-p ins) t)
+                 ((and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_hash_seed")) t)
+                 ((or (null info) (string-eq-at op 0 "call") (not (fx= (fxand (nth 5 info) 1022) 0))) nil)
+                 (t (fx= (fxand (nth 4 info) 478) 0)))))
+      (if ok (xa-air-vsum-ro-insts-p is (fx+ i 1) n) nil))))
+
+;; True when every instruction in `is[i..n)` is pure and non-trapping (effect mask 0).
+(def- xa-air-vsum-pure-insts-p ((is vec) (i i64) (n i64))
+  (cond
+    ((fx>= i n) t)
+    ((let ((inf (xa-air-op-info (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref is i))))))
+       (and (not (null inf)) (fx= (nth 4 inf) 0) (fx= (nth 5 inf) 0)))
+     (xa-air-vsum-pure-insts-p is (fx+ i 1) n))
+    (t nil)))
+
+;; First hoistable `vsum` instruction index in `is[i..n)` ahead of any effectful op, else -1.
+(def- xa-air-vsum-find-idx ((is vec) (i i64) (n i64) ps body entry-p pre blocks blkidx preds-m idom valtbl) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((ins (vec-ref is i))
+           (inf (xa-air-op-info (xa-air-opt-licm-opstr (xa-air-inst-op ins)))))
+      (cond
+        ((xa-air-vsum-inst-p ins)
+         (let* ((vn (nth 1 (nth 1 (xa-air-inst-args ins))))
+                (knd (xa-air-vsum-rt-kind (xa-air-v-callee-name (xa-air-inst-args ins))))
+                (mo (if (has ps vn) (get ps vn) (list 'var vn)))
+                (mv (if (xa-air-opt-licm-var-p mo) (nth 1 mo) nil))
+                (db (if (null mv) nil (let ((s (xa-air-opt-licm-site mv valtbl blocks))) (if (pairp s) (nth 0 s) nil))))
+                (ok (if entry-p
+                      (and (not (null mv)) (has ps vn)
+                           (xa-air-opt-licm-facts-sub-p (list (list "kind" knd)) (xa-air-opt-licm-facts-of mv valtbl)))
+                      (and (not (null mv)) (numberp db) (not (has body db))
+                           (xa-air-opt-licm-facts-proved-at-pre-p (list (list "kind" knd)) mv pre blocks blkidx preds-m idom valtbl)))))
+           (if ok i -1)))
+        ((and (not (null inf)) (fx= (nth 4 inf) 0) (fx= (nth 5 inf) 0))
+         (xa-air-vsum-find-idx is (fx+ i 1) n ps body entry-p pre blocks blkidx preds-m idom valtbl))
+        (t -1)))))
+
+;; Clone pure instructions `is[i..n)` with fresh names (`pfx`), updating substitution `sm`: `(rev-insts . sm)`.
+(def- xa-air-vsum-clone-insts ((is vec) (i i64) (n i64) pfx valtbl sm acc)
+  (if (fx>= i n)
+    (cons (reverse acc) sm)
+    (let* ((ins (xa-air-opt-subst-inst (vec-ref is i) sm))
+           (ds (xa-air-inst-dsts ins))
+           (d0 (if (pairp ds) (car ds) nil))
+           (nn (if (null d0) nil (xa-air-opt-licm-fresh (nth 0 d0) pfx 0 valtbl sm)))
+           (nins (if (null d0) ins
+                   (xa-air-mk-inst (list (list nn (nth 1 d0))) (xa-air-inst-op ins) (xa-air-inst-args ins)
+                     (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))))
+      (xa-air-vsum-clone-insts is (fx+ i 1) n pfx valtbl (if (null d0) sm (put sm (nth 0 d0) (list 'var nn)))
+        (cons nins acc)))))
+
+;; Parameter substitution map binding header `params` to `eargs`.
+(def- xa-air-vsum-bind-map (params eargs sm)
+  (if (or (null params) (null eargs)) sm
+    (xa-air-vsum-bind-map (cdr params) (cdr eargs) (put sm (nth 0 (car params)) (car eargs)))))
+
+;; Rewrite terminator `tm` replacing target block name `old-nm` with `(blk-ref new-nm nil)`.
+(def- xa-air-vsum-retarget-term (tm old-nm new-nm)
+  (xa-air-mk-term (xa-air-term-op tm)
+    (xa-air-vsum-retarget-ops (xa-air-term-args tm) old-nm new-nm nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))
+
+;; Operand list helper for `xa-air-vsum-retarget-term`.
+(def- xa-air-vsum-retarget-ops (ops old-nm new-nm acc)
+  (if (null ops)
+    (reverse acc)
+    (let ((o (car ops)))
+      (xa-air-vsum-retarget-ops (cdr ops) old-nm new-nm
+        (cons (if (and (pairp o) (eq (car o) 'blk-ref) (equal (nth 1 o) old-nm)) (list 'blk-ref new-nm nil) o) acc)))))
+
+;; Attempt zero-speculation guarded preheader hoisting of one pure `*_vec_sum` call in natural loop `h`.
+(def- xa-air-vsum-try-loop (fn h hm preds-m rn rpo idom blocks blkidx valtbl)
+  (let* ((body (xa-air-opt-licm-body-wl (get hm h) (put (map) h t) preds-m rn))
+         (bids (xa-air-opt-licm-body-order rpo body nil))
+         (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil))
+         (entry-p (and (fx= h 0) (null outs)))
+         (pre (cond (entry-p 'entry) ((and (not (fx= h 0)) (pairp outs) (null (cdr outs))) (car outs)) (t nil)))
+         (hblk (vec-ref blocks h)) (hnm (xa-air-blk-name hblk)) (htm (xa-air-blk-term hblk))
+         (htas (if (null htm) nil (xa-air-term-args htm)))
+         (pre-args (if (numberp pre) (xa-air-opt-licm-edge-args (list pre) blocks hnm nil) nil))
+         (br-ok (and (or entry-p (and (numberp pre) (fx= (xa-list-len pre-args) 1))) (not (null htm))
+                     (equal (xa-air-opt-licm-opstr (xa-air-term-op htm)) "br") (fx= (xa-list-len htas) 3)
+                     (null (nth 2 (nth 1 htas))) (null (nth 2 (nth 2 htas)))
+                     (xa-air-vsum-pure-insts-p (xa-air-blk-insts hblk) 0 (vec-len (xa-air-blk-insts hblk)))
+                     (xa-air-vsum-ro-loop-p bids blocks)))
+         (t1 (if br-ok (get blkidx (nth 1 (nth 1 htas))) nil))
+         (t2 (if br-ok (get blkidx (nth 1 (nth 2 htas))) nil))
+         (t1-exit (and (numberp t1) (not (has body t1)) (numberp t2) (has body t2)))
+         (t2-exit (and (numberp t2) (not (has body t2)) (numberp t1) (has body t1)))
+         (eid (cond (t1-exit t1) (t2-exit t2) (t nil)))
+         (bid (cond (t1-exit t2) (t2-exit t1) (t nil))))
+    (if (or (null eid) (null bid) (not (equal (get preds-m bid) (list h)))
+            (pairp (xa-air-blk-params (vec-ref blocks bid))) (pairp (xa-air-blk-params (vec-ref blocks eid))))
+      nil
+      (let* ((eblk (vec-ref blocks eid)) (etm (xa-air-blk-term eblk))
+             (eop (if (null etm) "" (xa-air-opt-licm-opstr (xa-air-term-op etm))))
+             (bblk (vec-ref blocks bid)) (bis (xa-air-blk-insts bblk))
+             (ps (xa-air-opt-licm-inv-params (xa-air-blk-params hblk) 0
+                   (xa-air-opt-licm-edge-args (get hm h) blocks hnm nil) pre-args entry-p pre blocks blkidx preds-m idom valtbl (map)))
+             (vidx (if (and (or (equal eop "ret") (equal eop "jump")) (fx<= (vec-len (xa-air-blk-insts eblk)) 4)
+                            (xa-air-vsum-pure-insts-p (xa-air-blk-insts eblk) 0 (vec-len (xa-air-blk-insts eblk))))
+                     (xa-air-vsum-find-idx bis 0 (vec-len bis) ps body entry-p pre blocks blkidx preds-m idom valtbl) -1)))
+        (if (fx< vidx 0)
+          nil
+          (let* ((vins (vec-ref bis vidx)) (rdst (nth 0 (car (xa-air-inst-dsts vins))))
+                 (vn (nth 1 (nth 1 (xa-air-inst-args vins))))
+                 (vpre (if (has ps vn) (get ps vn) (list 'var vn))))
+            (cond
+              ((fx> (map-len (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) body (put (map) rdst t) (map))) 0) nil)
+              (entry-p
+               (xa-air-opt-licm-vsum-fn
+                 (xa-air-opt-rebuild-fn fn
+                   (xa-air-list-to-vec
+                     (xa-air-opt-licm-entry-pre
+                       (xa-air-opt-licm-vec-to-list blocks (fx- (vec-len blocks) 1) nil) nil blkidx valtbl)))))
+              (t
+               (let* ((pg-nm (xa-air-opt-licm-fresh-blk "vsum_g" 0 blkidx))
+                      (pe-nm (xa-air-opt-licm-fresh-blk "vsum_e" 0 (put blkidx pg-nm -1)))
+                      (ph-nm (xa-air-opt-licm-fresh-blk "vsum_h" 0 (put (put blkidx pg-nm -1) pe-nm -1)))
+                      (sm0 (xa-air-vsum-bind-map (xa-air-blk-params hblk) (car pre-args) (map)))
+                      (ch (xa-air-vsum-clone-insts (xa-air-blk-insts hblk) 0 (vec-len (xa-air-blk-insts hblk)) "_vg" valtbl sm0 nil))
+                      (ce (xa-air-vsum-clone-insts (xa-air-blk-insts eblk) 0 (vec-len (xa-air-blk-insts eblk)) "_ve" valtbl (cdr ch) nil))
+                      (cg (xa-air-opt-subst-op (nth 0 htas) (cdr ch)))
+                      (pg-blk (xa-air-mk-blk -1 pg-nm nil (xa-air-list-to-vec (car ch))
+                                (xa-air-mk-term "br" (list cg (list 'blk-ref (if t1-exit pe-nm ph-nm) nil)
+                                                              (list 'blk-ref (if t1-exit ph-nm pe-nm) nil)) nil nil) nil))
+                      (pe-blk (xa-air-mk-blk -1 pe-nm nil (xa-air-list-to-vec (car ce))
+                                (xa-air-opt-subst-term etm (cdr ce)) nil))
+                      (hvins (xa-air-mk-inst (xa-air-inst-dsts vins) "call.rt"
+                               (list (nth 0 (xa-air-inst-args vins)) vpre) (xa-air-inst-facts vins)
+                               (xa-air-inst-src vins) (xa-air-inst-attrs vins)))
+                      (ph-blk (xa-air-mk-blk -1 ph-nm nil (xa-air-list-to-vec (list hvins))
+                                (xa-air-mk-term "jump" (list (list 'blk-ref hnm (car pre-args))) nil nil) nil))
+                      (pblk (vec-ref blocks pre))
+                      (pblk2 (xa-air-mk-blk (xa-air-blk-id pblk) (xa-air-blk-name pblk) (xa-air-blk-params pblk)
+                               (xa-air-blk-insts pblk) (xa-air-vsum-retarget-term (xa-air-blk-term pblk) hnm pg-nm)
+                               (xa-air-blk-attrs pblk)))
+                      (bblk2 (xa-air-mk-blk (xa-air-blk-id bblk) (xa-air-blk-name bblk) nil
+                               (xa-air-opt-licm-drop-insts bis 0 (vec-len bis) (put (map) rdst t) nil nil)
+                               (xa-air-blk-term bblk) (xa-air-blk-attrs bblk)))
+                      (rm (put (put (map) pre pblk2) bid bblk2)))
+                 (xa-air-opt-rebuild-fn fn
+                   (xa-air-list-to-vec
+                     (xa-air-opt-loop-blk-list blocks 0 (vec-len blocks) rm (list pg-blk pe-blk ph-blk) nil))))))))))))
+
+;; Hoist pure loop-invariant `*_vec_sum` calls out of read-only counted loops via zero-speculation guarded preheaders.
+(def xa-air-opt-licm-vsum-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0))
+         (blkidx (xa-air-fn-blkidx fn)))
+    (if (or (fx<= nb 2) (null blkidx) (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
+            (xa-air-opt-has-handler-p blocks 0 nb) (not (xa-air-vsum-any-p blocks 0 nb 0)))
+      fn
+      (let* ((pri (xa-air-opt-blks-pri blocks blkidx))
+             (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
+             (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
+        (if (fx= (map-len hm) 0) fn
+          (xa-air-vsum-try-hdrs (xa-air-opt-licm-headers rpo hm nil) fn hm preds-m
+            (xa-air-opt-build-rpo-num rpo 0 (map)) rpo idom blocks blkidx (xa-air-fn-valtbl fn)))))))
+
+;; Try each natural loop header for `xa-air-opt-licm-vsum-fn`, returning after the first hoist (or original `fn`).
+(def- xa-air-vsum-try-hdrs (hdrs fn hm preds-m rn rpo idom blocks blkidx valtbl)
+  (if (null hdrs)
+    fn
+    (let ((r (xa-air-vsum-try-loop fn (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl)))
+      (if (not (null r)) r (xa-air-vsum-try-hdrs (cdr hdrs) fn hm preds-m rn rpo idom blocks blkidx valtbl)))))

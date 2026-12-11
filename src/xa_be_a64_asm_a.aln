@@ -1788,6 +1788,7 @@
                  (equal lbl "rt_b_bytes_scan_atom") (equal lbl "rt_b_bytes_find_byte")
                  (equal lbl "rt_b_map_get") (equal lbl "rt_b_map_put")
                  (equal lbl "rt_b_map_get_raw") (equal lbl "rt_b_map_get_sym_raw")
+                 (equal lbl "rt_b_map_get_id_sub") (equal lbl "rt_b_map_get_str_sub")
                  (equal lbl "rt_b_map_has") (equal lbl "rt_b_map_del")
                  (equal lbl "rt_b_map_keys") (equal lbl "rt_b_make_map")
                  (equal lbl "rt_b_reverse") (equal lbl "rt_b_substring")

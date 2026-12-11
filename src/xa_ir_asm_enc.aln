@@ -67,10 +67,10 @@
     ((34 35 36) (xa-shiftri-size (nth 2 ins)))
     ((37 76 78 139 235 236) 4)
     (189 5)
-    (38 (fx+ 3 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
-    (40 (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
-    ((41 43 45 188 190) (fx+ 2 (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
-    ((42 44 187) (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
+    ((38 143 245) (fx+ 3 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
+    ((40 246) (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
+    ((41 43 45 188 190 248) (fx+ 2 (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
+    ((42 44 187 247) (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     ((196 197 210 211) (xa-xidx-size ins))
     ((215 216 225) 5)
     (226 6)
@@ -109,7 +109,6 @@
     (140 (if (fx>= (nth 2 ins) 4) 4 3))
     (141 (if (fx>= (nth 1 ins) 4) 4 3))
     (142 (fx+ 6 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
-    (143 (fx+ 3 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     (144 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) 3 2) (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
     (145 (if (fx= (nth 1 ins) 32) 3 4))
     (148 (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (nth 5 ins))))
@@ -266,9 +265,9 @@
     ((22 23 24 25 26 27 28 29 30) (xa-enc-alurr-raw ins op acc))
     ((34 35 36) (xa-enc-shiftr-raw op (nth 1 ins) (nth 2 ins) acc))
     (37 (xa-enc-imulrr-raw (nth 1 ins) (nth 2 ins) acc))
-    (38 (xa-enc-movzx-mem-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (38 (xa-enc-movx-rm-raw 182 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (39 (xa-enc-memop-raw 0 136 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
-    (40 (xa-enc-movzx-idx-disp-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) (xa-idx-disp ins) acc))
+    (40 (xa-enc-movzx-idx-disp-raw 182 (nth 1 ins) (nth 2 ins) (nth 3 ins) (xa-idx-disp ins) acc))
     (41 (xa-enc-idxop-disp-raw 0 136 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
     (42 (xa-enc-idxop-disp-raw 0 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 2 (xa-idx-disp ins) acc))
     (43 (xa-enc-idxop-disp-raw 0 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 2 (xa-idx-disp ins) acc))
@@ -383,7 +382,7 @@
     (140 (xa-enc-setcc-raw (nth 1 ins) (nth 2 ins) acc))
     (141 (xa-enc-movzx-rb-raw (nth 1 ins) acc))
     (142 (xa-enc-mov-mi64-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
-    (143 (xa-enc-movsx-rm16-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (143 (xa-enc-movx-rm-raw 191 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (144 (xa-enc-mov-mr16-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (145 (xa-enc-movsx-rr-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (148 (xa-enc-idxop-disp-raw 1 141 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins) acc))
@@ -405,6 +404,10 @@
     (242 (xa-enc-0f38-xx-raw 202 (nth 1 ins) (nth 2 ins) acc))
     (243 (cons (xa-pk2 243 170) acc))
     (244 (cons (xa-pk3 243 72 171) acc))
+    (245 (xa-enc-movx-rm-raw 183 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (246 (xa-enc-movzx-idx-disp-raw 183 (nth 1 ins) (nth 2 ins) (nth 3 ins) (xa-idx-disp ins) acc))
+    (247 (xa-enc-idxop-disp-raw 0 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
+    (248 (xa-enc-idxop-disp-raw 0 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
     (161 (xa-enc-vex-rrr-pp-raw 2 1 1 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (162 (xa-enc-vex-rrr-pp-raw 2 1 0 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (163 (xa-enc-xorrr32-raw (nth 1 ins) (nth 2 ins) acc))
@@ -1013,37 +1016,16 @@
          (a1 (cons (xa-pk3 240 rex 135) acc)))
     (xa-enc-mem-tail-raw rl bl disp a1)))
 
-;; Encode 64-bit zero-extending byte memory load (REX.W 0x0F 0xB6 [base+disp]).
-(def xa-enc-movzx-mem-raw (r base disp acc)
-  (let* ((rex (xa-rex 1 (xa-reg-hi r) 0 (xa-reg-hi base)))
-         (rl (xa-reg-lo r))
-         (bl (xa-reg-lo base))
-         (hassib (equal bl 4)))
-    (cond
-      ((and (equal disp 0) (not (equal bl 5)))
-       (xa-enc-mz0-raw rex (xa-modrm 0 rl bl) hassib acc))
-      ((xa-i8-fits disp)
-       (xa-enc-mz8-raw rex (xa-modrm 1 rl bl) hassib disp acc))
-      (t (xa-enc-mz32-raw rex (xa-modrm 2 rl bl) hassib disp acc)))))
+;; Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
+(def xa-enc-movx-rm-raw (opc2 rd base disp acc)
+  (let* ((r (xa-chk-reg16 rd "movx-rm"))
+         (b (xa-chk-reg16 base "movx-rm"))
+         (rex (xa-rex 1 (xa-reg-hi r) 0 (xa-reg-hi b)))
+         (a1 (cons (xa-pk3 rex 15 opc2) acc)))
+    (xa-enc-mem-tail-raw (xa-reg-lo r) (xa-reg-lo b) disp a1)))
 
-;; Emit mod=00 encoding for movzx r64, byte ptr [base] with optional rsp/r12 SIB.
-(def xa-enc-mz0-raw (rex mrm hassib acc)
-  (if hassib (cons (xa-pk5 rex 15 182 mrm 36) acc) (cons (xa-pk4 rex 15 182 mrm) acc)))
-
-;; Emit mod=01 disp8 encoding for movzx r64, byte ptr [base+disp8] with optional SIB.
-(def xa-enc-mz8-raw (rex mrm hassib disp acc)
-  (if hassib
-    (cons (xa-pk3 mrm 36 disp) (cons (xa-pk3 rex 15 182) acc))
-    (cons (xa-pk5 rex 15 182 mrm disp) acc)))
-
-;; Emit mod=10 disp32 encoding for movzx r64, byte ptr [base+disp32] with optional SIB.
-(def xa-enc-mz32-raw (rex mrm hassib disp acc)
-  (let* ((d32 (xa-chk-i32 disp "mz32"))
-         (a1 (cons (xa-pk3 rex 15 182) acc)))
-    (if hassib (cons (xa-pk2-u32 mrm 36 d32) a1) (cons (xa-pk1-u32 mrm d32) a1))))
-
-;; Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index.
-(def xa-enc-movzx-idx-disp-raw (r base idx disp acc)
+;; Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
+(def xa-enc-movzx-idx-disp-raw (opc2 r base idx disp acc)
   (if (equal idx 4)
     (error "x86-64 SIB index cannot be rsp (reg 4)")
     (let* ((rex (xa-rex 1 (xa-reg-hi r) (xa-reg-hi idx) (xa-reg-hi base)))
@@ -1053,12 +1035,12 @@
            (sib (+ (* il 8) bl)))
       (cond
         ((and (equal disp 0) (not (equal bl 5)))
-         (cons (xa-pk5 rex 15 182 (xa-modrm 0 rl 4) sib) acc))
+         (cons (xa-pk5 rex 15 opc2 (xa-modrm 0 rl 4) sib) acc))
         ((xa-i8-fits disp)
-         (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) (cons (xa-pk3 rex 15 182) acc)))
+         (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) (cons (xa-pk3 rex 15 opc2) acc)))
         (t
          (let ((d32 (xa-chk-i32 disp "mz-idx32")))
-           (cons (xa-pk-u32 d32) (cons (xa-pk5 rex 15 182 (xa-modrm 2 rl 4) sib) acc))))))))
+           (cons (xa-pk-u32 d32) (cons (xa-pk5 rex 15 opc2 (xa-modrm 2 rl 4) sib) acc))))))))
 
 ;; Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
 (def xa-enc-idxop-disp-raw (w opc r base idx sc disp acc)
@@ -1173,14 +1155,6 @@
       (cons (xa-pk2 rex 199))
       (xa-enc-mem-tail-raw 0 (xa-reg-lo b) disp)
       (cons (xa-pk-u32 i32)))))
-
-;; Encode sign-extending 16-bit memory load (REX.W 0x0F 0xBF [base+disp]).
-(def xa-enc-movsx-rm16-raw (rd base disp acc)
-  (let* ((r (xa-chk-reg16 rd "movsx-rm16"))
-         (b (xa-chk-reg16 base "movsx-rm16"))
-         (rex (xa-rex 1 (xa-reg-hi r) 0 (xa-reg-hi b)))
-         (a1 (cons (xa-pk3 rex 15 191) acc)))
-    (xa-enc-mem-tail-raw (xa-reg-lo r) (xa-reg-lo b) disp a1)))
 
 ;; Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
 (def xa-enc-mov-mr16-raw (base disp rs acc)
@@ -2749,7 +2723,7 @@
   (let ((op (car ins)))
     (case op
       ((19) nil)
-      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 52 56 57 58 61 62 63 64 65 66 238 67 69
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247 52 56 57 58 61 62 63 64 65 66 238 67 69
         70 77 78 189 80 84 93 120 132 135 137 138 207 139 141 143 145 148 163 183)
        (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
       ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))

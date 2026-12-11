@@ -247,7 +247,7 @@
                 (a1 (xa-be-x64-peep-copy-root a copy-m 4))
                 (b1 (xa-be-x64-peep-copy-root b copy-m 4)))
            (if (and (fx= a1 a) (fx= b1 b)) ins (list op a1 b1))))
-        ((2 14 38 135 143)
+        ((2 14 38 135 143 245)
          (let* ((b (nth 2 ins))
                 (b1 (if (fx= b 5) 5 (xa-be-x64-peep-copy-root b copy-m 4))))
            (if (fx= b1 b) ins (list op (nth 1 ins) b1 (nth 3 ins)))))
@@ -266,7 +266,7 @@
            (if (and (fx= b1 b) (fx= i1 idx))
              ins
              (list 148 (nth 1 ins) b1 i1 (nth 4 ins) (nth 5 ins)))))
-        ((40 42 44 187 120)
+        ((40 42 44 187 120 246 247)
          (let* ((b (nth 2 ins))
                 (idx (nth 3 ins))
                 (b1 (if (fx= b 5) 5 (xa-be-x64-peep-copy-root b copy-m 4)))
@@ -276,7 +276,7 @@
              ins
              (let ((t4 (cdr (cdr (cdr (cdr ins))))))
                (if (pairp t4) (list op (nth 1 ins) b1 i1 (car t4)) (list op (nth 1 ins) b1 i1))))))
-        ((41 43 45 188)
+        ((41 43 45 188 248)
          (let* ((b (nth 1 ins))
                 (idx (nth 2 ins))
                 (v (nth 3 ins))
@@ -446,7 +446,7 @@
 ;; Allow straight-line copies and address calculations between a zero and its flag overwrite.
 (def xa-be-x64-peep-flag-transp-p (op)
   (case op
-    ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 187 45 188 51 191 56 70 71
+    ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 187 45 188 51 191 56 70 71 245 246 247 248
       79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 192 193 194 195 196 197
       198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214
       215 216 217 218 219 220 221 222 223 224 225 226) t)
@@ -516,7 +516,7 @@
 ;; Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
 (def xa-be-x64-peep-single-gpr-def-p (op)
   (case op
-    ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187
+    ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247
       56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148) t)
     (else nil)))
 
@@ -536,7 +536,7 @@
         (disp (nth 3 ins))
         (op1 (car ins1)))
     (cond
-      ((and (or (fx= op1 40) (fx= op1 42) (fx= op1 44) (fx= op1 187) (fx= op1 120))
+      ((and (or (fx= op1 40) (fx= op1 42) (fx= op1 44) (fx= op1 187) (fx= op1 120) (fx= op1 246) (fx= op1 247))
             (fx= (nth 1 ins1) r)
             (fx= (nth 2 ins1) r)
             (not (fx= (nth 3 ins1) r))
@@ -549,7 +549,7 @@
              (list op1 r base (nth 3 ins1))
              (list op1 r base (nth 3 ins1) sum))
            nil)))
-      ((and (or (fx= op1 2) (fx= op1 38) (fx= op1 135) (fx= op1 143))
+      ((and (or (fx= op1 2) (fx= op1 38) (fx= op1 135) (fx= op1 143) (fx= op1 245))
             (fx= (nth 1 ins1) r)
             (fx= (nth 2 ins1) r))
        (let ((sum (+ disp (nth 3 ins1))))
@@ -663,7 +663,8 @@
 (def xa-be-x64-peep-fold-leasib-load (ins ins1)
   (let* ((r (nth 1 ins)) (base (nth 2 ins)) (idx (nth 3 ins)) (sc (nth 4 ins)) (op1 (car ins1))
          (sop (cond ((and (fx= op1 2) (fx= sc 3)) 44) ((and (fx= op1 2) (fx= sc 0)) 187)
-                    ((and (fx= op1 135) (fx= sc 2)) 42) ((and (fx= op1 38) (fx= sc 0)) 40) (t 0))))
+                    ((and (fx= op1 135) (fx= sc 2)) 42) ((and (fx= op1 135) (fx= sc 0)) 247)
+                    ((and (fx= op1 245) (fx= sc 0)) 246) ((and (fx= op1 38) (fx= sc 0)) 40) (t 0))))
     (if (and (not (fx= sop 0)) (fx= (nth 1 ins1) r) (fx= (nth 2 ins1) r) (xa-be-x64-sib-regs-ok-p base idx))
       (let ((sum (+ (nth 5 ins) (nth 3 ins1))))
         (if (and (xa-be-x64-i32-fits sum) (not (and (or (fx= base 5) (fx= idx 5)) (fx< sum 0))))
@@ -889,12 +890,12 @@
         ((fx= op 4) (if (fx= (cadr ins) d) t (xa-be-x64-peep-dead-after-p d (cdr xs) (fx- fuel 1))))
         ((and (or (fx= op 27) (fx= op 163)) (fx= (cadr ins) (nth 2 ins)))
          (if (fx= (cadr ins) d) t (xa-be-x64-peep-dead-after-p d (cdr xs) (fx- fuel 1))))
-        ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143))
+        ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 245))
          (cond
            ((and (fx= (cadr ins) d) (not (fx= (nth 2 ins) d))) t)
            ((fx= (nth 2 ins) d) nil)
            (t (xa-be-x64-peep-dead-after-p d (cdr xs) (fx- fuel 1)))))
-        ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 148) (fx= op 187))
+        ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 148) (fx= op 187) (fx= op 246) (fx= op 247))
          (cond
            ((and (fx= (cadr ins) d) (not (fx= (nth 2 ins) d)) (not (fx= (nth 3 ins) d))) t)
            ((or (fx= (nth 2 ins) d) (fx= (nth 3 ins) d)) nil)
@@ -956,11 +957,11 @@
 
 ;; `(145 w d s)` arm: drop redundant movsx before narrow stores (or 8-bit `and 255`) by forwarding `s` directly.
 (def xa-be-x64-peep-arm-145 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
-  (let ((w (cadr ins)) (d (nth 2 ins)) (s (nth 3 ins)))
+  (let* ((w (cadr ins)) (d (nth 2 ins)) (s (nth 3 ins))
+         (sk (xa-be-x64-peep-145-skip w d s r1 acc ref-m)))
     (cond
-      ((and (fx= w 8) (fx= d s) (pairp r1) (fx= (car (car r1)) 31)
-            (fx= (nth 1 (car r1)) d) (fx= (nth 2 (car r1)) 255))
-       (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+      ((not (null sk))
+       (xa-be-x64-peep-run-ex (if (eq sk 'drop2) (cdr r1) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((and (pairp r1) (not (fx= s 4)) (not (fx= s 5))
             (xa-be-x64-peep-narrow-store-p (car (car r1)) w)
             (fx= (nth 3 (car r1)) d) (not (fx= (nth 1 (car r1)) d)))
@@ -1154,7 +1155,7 @@
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
     ((79 94 95 97 114 168 196 197 210)
      (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm (cons ins acc)))
-    ((41 43 45 188 211)
+    ((41 43 45 188 211 248)
      (let ((km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const -1 const-m nil))))
        (if (or (fx= (cadr ins) 5) (fx= (nth 2 ins) 5))
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m nil km1 last-flags back-m edge-cm (cons ins acc))
@@ -1190,7 +1191,7 @@
      (xa-be-x64-peep-arm-11-12 ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (143
      (xa-be-x64-peep-arm-143 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-    ((16 38 40 42 44 187 56 70 80 84 93 120 132 135 141)
+    ((16 38 40 42 44 187 245 246 247 56 70 80 84 93 120 132 135 141)
      (let* ((d (cadr ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
@@ -1678,7 +1679,7 @@
   (let ((op (car ins)))
     (cond
       ((or (fx= op 51) (fx= op 191)) t)
-      ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 22) (fx= op 26) (fx= op 28) (fx= op 38) (fx= op 135) (fx= op 143))
+      ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 22) (fx= op 26) (fx= op 28) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 245))
        (and (not (fx= (cadr ins) r)) (not (fx= (nth 2 ins) r))))
       ((or (fx= op 4) (fx= op 10) (fx= op 31) (fx= op 141)) (not (fx= (cadr ins) r)))
       ((fx= op 140) (not (fx= (nth 2 ins) r)))
@@ -1858,9 +1859,9 @@
 (def- xa-be-x64-ext-def-mask (ins)
   (let ((op (car ins)))
     (case op
-      ((0 3 5 6 7 8 10 13 18 20 21 22 28 39 41 43 45 50 51 71 75 136 142 144 186 188 190 191 210 211) 0)
+      ((0 3 5 6 7 8 10 13 18 20 21 22 28 39 41 43 45 50 51 71 75 136 142 144 186 188 190 191 210 211 248) 0)
       ((17) 2048)
-      ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 183 187 189)
+      ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 183 187 189 245 246 247)
        (fxshl 1 (nth 1 ins)))
       ((76 140 145) (fxshl 1 (nth 2 ins)))
       ((52) 4)
@@ -2143,7 +2144,7 @@
            (fx= op 50) (fx= op 51) (fx= op 52) (fx= op 75) (fx= op 186) (fx= op 191)) nil)
       ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
            (fx= op 27) (fx= op 28) (fx= op 29) (fx= op 30) (fx= op 37) (fx= op 38) (fx= op 56) (fx= op 69)
-           (fx= op 77) (fx= op 78) (fx= op 135) (fx= op 139) (fx= op 143) (fx= op 163) (fx= op 189))
+           (fx= op 77) (fx= op 78) (fx= op 135) (fx= op 139) (fx= op 143) (fx= op 245) (fx= op 163) (fx= op 189))
        (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r)))
       ((or (fx= op 3) (fx= op 39) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 136) (fx= op 144))
        (or (fx= (nth 1 ins) r) (fx= (nth 3 ins) r)))
@@ -2153,7 +2154,7 @@
            (fx= op 70) (fx= op 137) (fx= op 138) (fx= op 207) (fx= op 141) (fx= op 142) (fx= op 183))
        (fx= (nth 1 ins) r))
       ((or (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 120) (fx= op 148)
-           (fx= op 187) (fx= op 188) (fx= op 190))
+           (fx= op 187) (fx= op 188) (fx= op 190) (fx= op 246) (fx= op 247) (fx= op 248))
        (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)))
       ((or (fx= op 76) (fx= op 145)) (or (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)))
       ((or (fx= op 17) (fx= op 140)) (fx= (nth 2 ins) r))
@@ -2756,10 +2757,10 @@
               (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15))
                 (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m (cons (fx+ i 1) rest) vis1)
                 nil))
-             ((and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143))
+             ((and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 245))
                    (fx= (cadr ins) r) (not (fx= (nth 2 ins) r)))
               (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m rest vis1))
-             ((and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120) (fx= op 148) (fx= op 187))
+             ((and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120) (fx= op 148) (fx= op 187) (fx= op 246) (fx= op 247))
                    (fx= (cadr ins) r) (not (fx= (nth 2 ins) r)) (not (fx= (nth 3 ins) r)))
               (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m rest vis1))
              ((and (fx= op 4) (fx= (cadr ins) r))
@@ -2948,11 +2949,12 @@
       ((and (fx= op0 14) (fx= (nth 2 o0) d) (or (fx= (nth 1 o0) d) d-dead)
             (not (fx= (nth 1 o0) 4)) (not (fx= (nth 1 o0) 5)) (xa-be-x64-i32-fits (+ dp1 (nth 3 o0))))
        (list 148 (nth 1 o0) b ix sc (+ dp1 (nth 3 o0))))
-      ((and (or (fx= op0 2) (fx= op0 38) (fx= op0 135)) (fx= (nth 2 o0) d)
+      ((and (or (fx= op0 2) (fx= op0 38) (fx= op0 135) (fx= op0 245)) (fx= (nth 2 o0) d)
             (or (fx= (nth 1 o0) d) d-dead) (xa-be-x64-i32-fits (+ dp1 (nth 3 o0))))
        (let ((sum (+ dp1 (nth 3 o0)))
              (nop (cond ((and (fx= op0 2) (fx= sc 3)) 44) ((and (fx= op0 2) (fx= sc 0)) 187)
-                        ((and (fx= op0 38) (fx= sc 0)) 40) ((and (fx= op0 135) (fx= sc 2)) 42) (t 0))))
+                        ((and (fx= op0 38) (fx= sc 0)) 40) ((and (fx= op0 245) (fx= sc 0)) 246)
+                        ((and (fx= op0 135) (fx= sc 2)) 42) ((and (fx= op0 135) (fx= sc 0)) 247) (t 0))))
          (cond
            ((fx= nop 0) nil)
            ((fx= sum 0) (list nop (nth 1 o0) b ix))
@@ -2961,7 +2963,8 @@
             (not (fx= (nth 3 o0) d)) (xa-be-x64-i32-fits (+ dp1 (nth 2 o0))))
        (let ((sum (+ dp1 (nth 2 o0)))
              (nop (cond ((and (fx= op0 3) (fx= sc 3)) 45) ((and (fx= op0 3) (fx= sc 0)) 188)
-                        ((and (fx= op0 39) (fx= sc 0)) 41) ((and (fx= op0 136) (fx= sc 2)) 43) (t 0))))
+                        ((and (fx= op0 39) (fx= sc 0)) 41) ((and (fx= op0 136) (fx= sc 2)) 43)
+                        ((and (fx= op0 136) (fx= sc 0)) 248) (t 0))))
          (cond
            ((fx= nop 0) nil)
            ((fx= sum 0) (list nop b ix (nth 3 o0)))
