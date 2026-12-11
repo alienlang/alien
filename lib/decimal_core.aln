@@ -627,17 +627,18 @@
 
   ;; Python's format(d, 'f'): plain notation; Err when the text would exceed max-chars.
   (def dec-to-plain ((lim DecLimits) (d Dec)) -> (r/Result str str)
-    (let* ((e (dec-ex d))
-           (n (dec-nd d))
-           (size
-             (cond
-               ((> e 0) (+ n e))
-               ((> (- 0 e) n) (+ (- 0 e) 2))
-               (t (+ n 1)))))
-      (cond
-        ((> size (declimits-max-chars lim)) (r/Err "decimal: limit: formatted text too long"))
-        ((and (int-zero-p (dec-coef d)) (> e 0)) (r/Ok (if (fx= (dec-sign d) 1) "-0" "0")))
-        (t (let ((ds (str (dec-coef d)))) (r/Ok (render (dec-sign d) ds (+ e (len ds)) nil 0)))))))
+    (let ((e (dec-ex d)))
+      (if (and (int-zero-p (dec-coef d)) (> e 0))
+        (r/Ok (if (fx= (dec-sign d) 1) "-0" "0"))
+        (let* ((n (dec-nd d))
+               (size
+                 (cond
+                   ((> e 0) (+ n e))
+                   ((> (- 0 e) n) (+ (- 0 e) 2))
+                   (t (+ n 1)))))
+          (if (> size (declimits-max-chars lim))
+            (r/Err "decimal: limit: formatted text too long")
+            (let ((ds (str (dec-coef d)))) (r/Ok (render (dec-sign d) ds (+ e (len ds)) nil 0))))))))
 
   ;; The scientific string (an alias of dec-to-sci, Python's str()).
   (def dec-format ((d Dec)) -> str (dec-to-sci d))
@@ -982,9 +983,11 @@
 
   ;; The exact integer value of d rounded with rnd; Err when it would exceed the digit limit.
   (def dec-to-int ((lim DecLimits) (d Dec) (rnd Rounding)) -> (r/Result int str)
-    (if (> (dec-adjusted d) (declimits-max-digits lim)) (r/Err "decimal: limit: integer too large")
-      (let* ((i (dec-to-integral d rnd)) (v (* (dec-coef i) (pow10 (ix (dec-ex i))))))
-        (r/Ok (if (fx= (dec-sign i) 1) (- 0 v) v)))))
+    (cond
+      ((int-zero-p (dec-coef d)) (r/Ok 0))
+      ((>= (dec-adjusted d) (declimits-max-digits lim)) (r/Err "decimal: limit: integer too large"))
+      (t (let* ((i (dec-to-integral d rnd)) (v (* (dec-coef i) (pow10 (ix (dec-ex i))))))
+           (r/Ok (if (fx= (dec-sign i) 1) (- 0 v) v))))))
 
   ;; Python's normalize: fitted to ctx, then trailing zeros stripped (zero becomes 0 with exponent 0).
   (def dec-normalize ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
