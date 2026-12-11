@@ -25,6 +25,7 @@
     os-net-ds-init os-net-ds-with-broker os-net-ds-with-v6-facts
     ;; Certified IPv4 off-link gateway ARP & 3-case IPv4 ingress verification
     os-net-ds-v4-resolve-next-hop os-net-ds-v4-ingress-check
+    os-net-ds-v4-owe-egress-mac os-net-ds-v4-owe-ingress-frame
     ;; Dual-stack RX frame dispatch (IPv4 3-case ingress + EtherType 0x86dd IPv6/NDP) & fence
     os-net-ds-on-rx-frame os-net-ds-on-ifc-fence
     ;; Public ListenCap minting, net-listen, net-accept & TCP server passive adoption
@@ -233,6 +234,59 @@
            (z (rt/os-net-v4-ingress-zone src-ip src-mac (l2/linkfacts-ipv4 lk)
                                          (l2/linkfacts-prefix-len lk) gw4 gw-mac)))
       (cons ds1 z)))
+
+  ;; Pinned-gateway IPv4 OWE L2 egress (Cut 1): unconditionally bypass ARP and return pinned-gw-mac.
+  (def os-net-ds-v4-owe-egress-mac ((pinned-gw-mac str)) -> (res/Result str str)
+    (if (or (not (fx= (len pinned-gw-mac) 6))
+            (not (fx= (fxand (byte pinned-gw-mac 0) 1) 0)))
+      (res/Err "ERR_ARG: pinned_gw_mac must be 6-byte unicast MAC")
+      (res/Ok pinned-gw-mac)))
+
+  ;; Pinned-gateway IPv4 OWE L2+L3 ingress (Cut 1): drops Hole-196 group/broadcast frames, drops
+  ;; unsolicited ARP replies & spoofed ARP requests, and enforces Case-2-only PUBLIC ingress.
+  (def os-net-ds-v4-owe-ingress-frame ((ds DualStackState) (eth-frame str)
+                                       (pinned-gw-mac str)) -> (res/Result (pair str i64) str)
+    (let ((n (len eth-frame))
+          (lk (dualstackstate-link ds)))
+      (cond
+        ((fx< n 14) (res/Err "ERR_NET_PROTO: truncated Ethernet frame"))
+        ((or (not (fx= (len pinned-gw-mac) 6))
+             (not (fx= (fxand (byte pinned-gw-mac 0) 1) 0)))
+         (res/Err "ERR_ARG: invalid pinned_gw_mac"))
+        (t
+         (let* ((dst-mac (sub eth-frame 0 6))
+                (src-mac (sub eth-frame 6 12))
+                (etype (fxor (fxshl (byte eth-frame 12) 8) (byte eth-frame 13)))
+                (is-grp (not (fx= (fxand (byte dst-mac 0) 1) 0)))
+                (from-gw (equal src-mac pinned-gw-mac)))
+           (cond
+             ((fx= etype 2054) ;; ARP (0x0806)
+              (if (fx< n 42)
+                (res/Err "ERR_NET_PROTO: truncated ARP frame")
+                (let ((op (fxor (fxshl (byte eth-frame 20) 8) (byte eth-frame 21)))
+                      (sha (sub eth-frame 22 28))
+                      (spa (sub eth-frame 28 32))
+                      (tpa (sub eth-frame 38 42)))
+                  (cond
+                    ((fx= op 2) (res/Err "ERR_NET_PROTO: unsolicited ARP reply dropped on IPv4 OWE"))
+                    ((and (fx= op 1) from-gw (equal sha pinned-gw-mac)
+                          (equal spa (dualstackstate-gw-v4 ds))
+                          (equal tpa (l2/linkfacts-ipv4 lk)))
+                     (res/Ok (cons "arp-reply-ok" 0)))
+                    (t (res/Err "ERR_NET_PROTO: spoofed or non-gateway ARP dropped on IPv4 OWE"))))))
+             ((fx= etype 2048) ;; IPv4 (0x0800)
+              (cond
+                (is-grp (res/Err "ERR_NET_PROTO: Hole-196 group/broadcast IPv4 frame dropped"))
+                ((fx< n 34) (res/Err "ERR_NET_PROTO: truncated IPv4 header"))
+                (t
+                 (let* ((src-ip (sub eth-frame 26 30))
+                        (z (rt/os-net-v4-ingress-zone-unauth
+                             src-ip src-mac (l2/linkfacts-ipv4 lk) (l2/linkfacts-prefix-len lk)
+                             (dualstackstate-gw-v4 ds) pinned-gw-mac t)))
+                   (if (fx= z 3)
+                     (res/Ok (cons "ipv4-public-engine" 3))
+                     (res/Err "ERR_RIGHTS: Cut 1 dropped non-Case-2 IPv4 frame on OWE"))))))
+             (t (res/Err "ERR_NET_PROTO: unsupported ethertype on IPv4 OWE"))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Dual-Stack RX Frame Dispatch & Interface Fence (Sections 3.1, 3.2)
