@@ -58,7 +58,9 @@ export class FramePacer {
   tick(tsMs) {
     if (!Number.isFinite(tsMs)) return 0;
     if (this.lastTs === null) { this.lastTs = tsMs; return 0; }
-    const dt = Math.max(0.1, Math.min(250, tsMs - this.lastTs));
+    const raw = tsMs - this.lastTs;
+    if (raw <= 0) return 0;
+    const dt = Math.max(0.1, Math.min(250, raw));
     this.lastTs = tsMs;
     this.record(dt);
     return dt;
@@ -130,14 +132,15 @@ export function decodeAgmpFromLocation(search) {
 }
 
 export function encodeReplayShareUrl(baseUrl, seed, compactInputs) {
-  const cap = Math.min(compactInputs.length, 300);
+  const list = Array.isArray(compactInputs) ? compactInputs : [];
+  const cap = Math.min(list.length, 300);
   const buf = new Uint8Array(8 + cap * 10);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, seed >>> 0, true);
   dv.setUint32(4, cap >>> 0, true);
   let o = 8;
   for (let i = 0; i < cap; i++) {
-    const r = compactInputs[i];
+    const r = list[i] || [];
     dv.setUint16(o, (r[0] || 0) & 0xffff, true);
     dv.setUint16(o + 2, (r[1] || 0) & 0xffff, true);
     dv.setInt16(o + 4, Math.max(-32768, Math.min(32767, Math.round(r[2] || 0))), true);
