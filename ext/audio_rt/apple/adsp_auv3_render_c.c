@@ -341,13 +341,20 @@ int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
       }
     }
 
-    /* 4. Copy inputs (or zero-fill when in_opt == NULL) into disjoint scratch, execute kernel, write outputs. */
+    /* 4. Point/copy inputs (zero-fill when in_opt == NULL) into disjoint scratch, execute kernel, write outputs. */
+    const float *chunk_in[ADSP_AU_MAX_CHANS];
     for (uint32_t c = 0u; c < ctx->channels_in; ++c) {
       if (in_opt) {
         const float *src = (const float *)in_opt->buffers[c].data;
-        memcpy(ctx->in_ptrs[c], src + off, (size_t)chunk * sizeof(float));
+        if (src == ctx->in_ptrs[c]) {
+          chunk_in[c] = src + off;
+        } else {
+          memcpy(ctx->in_ptrs[c], src + off, (size_t)chunk * sizeof(float));
+          chunk_in[c] = ctx->in_ptrs[c];
+        }
       } else {
         memset(ctx->in_ptrs[c], 0, (size_t)chunk * sizeof(float));
+        chunk_in[c] = ctx->in_ptrs[c];
       }
     }
 
@@ -356,7 +363,7 @@ int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
       chunk_out[c] = ctx->out_ptrs[c] + off;
     }
 
-    const float *const *in_arg = (ctx->channels_in > 0u) ? (const float *const *)ctx->in_ptrs : NULL;
+    const float *const *in_arg = (ctx->channels_in > 0u) ? chunk_in : NULL;
     float *const *out_arg = (ctx->channels_out > 0u) ? chunk_out : NULL;
     if (ad->vt.process(ctx->slab, in_arg, out_arg, chunk) != ADSP_OK) goto fail_err;
 
