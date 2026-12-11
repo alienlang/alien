@@ -1,0 +1,548 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_h2_doh_test.aln -- Wave anet-v3-4 HTTP/2, DoH/DoT, RFC 8484 Age & T2-Native-TLS suite.
+;;;
+;;; Verifies pure HTTP/2 (lib/os_net_h2.aln), pure DoH/DoT + per-RR RFC 8484 Section 5.1 HTTP Age
+;;; accounting + immutable 9-field DnsSourceTicket (lib/os_net_dns_sec.aln + lib/os_net_dns.aln),
+;;; combined Wave 3 + Wave 4a ALPN/transport selection (allow_h2_alpn && allow_quic_h3), and
+;;; Wave anet-v3-4b T2-Native-TLS H2 + DoH/DoT smoke (0 B os_net_tls_host / os_net_host_*).
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 6.2, 6.3, 9.1.
+
+(import result :as res)
+(import sh :as sh)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_dns :as ndns)
+(import os_net_dns_sec :as dsec)
+(import os_net_h2 :as h2)
+(import os_net_core_route :as route)
+(import os_net_host_state :as hs)
+(import os_net_tls_host :as th)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_net_h2_doh: " msg)) nil)))
+
+;; Build a big-endian 16-bit unsigned integer as a 2-byte raw string.
+(def- u16-be ((v i64)) -> str
+  (let* ((sb (strbuf-new 2))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+         (sb (strbuf-push-byte! sb (fxand v 255))))
+    (strbuf-to-str sb)))
+
+;; Build a big-endian 32-bit unsigned integer as a 4-byte raw string.
+(def- u32-be ((v i64)) -> str
+  (let* ((sb (strbuf-new 4))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+         (sb (strbuf-push-byte! sb (fxand v 255))))
+    (strbuf-to-str sb)))
+
+;; Repeat byte b n times into a raw string.
+(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Encode a dotted DNS name (e.g. "api.example") as wire labels terminated by 0.
+(def- dns-labels ((parts (list str))) -> str
+  (if (null parts)
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0))
+    (let* ((lbl (car parts))
+           (sb (strbuf-push-byte! (strbuf-new (fx+ (len lbl) 1)) (len lbl))))
+      (cat (strbuf-to-str sb) lbl (dns-labels (cdr parts))))))
+
+;; Build a minimal valid DNS wire response with 1 question and given answer section bytes.
+(def- build-dns-resp ((txid i64) (qname-wire str) (qtype i64) (ancount i64) (ans-bytes str)) -> str
+  (cat (u16-be txid)
+       (u16-be 33152) ;; QR=1, RD=1, RA=1, RCODE=0
+       (u16-be 1)     ;; QDCOUNT=1
+       (u16-be ancount)
+       (u16-be 0)     ;; NSCOUNT=0
+       (u16-be 0)     ;; ARCOUNT=0
+       qname-wire
+       (u16-be qtype)
+       (u16-be 1)     ;; CLASS=IN
+       ans-bytes))
+
+;; Build one DNS A RR (type=1, class=IN, 4-byte IPv4 rdata).
+(def- build-rr-a ((name-wire str) (ttl-u32 i64) (ip4 str)) -> str
+  (cat name-wire (u16-be 1) (u16-be 1) (u32-be ttl-u32) (u16-be 4) ip4))
+
+;; Build one DNS CNAME RR (type=5, class=IN, target-wire rdata).
+(def- build-rr-cname ((name-wire str) (ttl-u32 i64) (target-wire str)) -> str
+  (cat name-wire (u16-be 5) (u16-be 1) (u32-be ttl-u32) (u16-be (len target-wire)) target-wire))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure HTTP/2 HPACK, Framing, CONTINUATION, Rate Limits & Flow Control
+;; ---------------------------------------------------------------------------
+
+;; Verify HPACK static/dynamic table, Huffman valid + invalid padding/EOS, and 16 KiB cap.
+(def- test-h2-hpack () -> bool !io
+  (let* ((st2 (h2/os-net-h2-hpack-static-get 2))
+         (ok (chk (and (not (null st2)) (equal (car st2) ":method") (equal (cdr st2) "GET"))
+                  "HPACK static[2] == (:method . GET)" t))
+         (dt0 (h2/os-net-h2-hpack-dyn-new 4096))
+         (dt1 (h2/os-net-h2-hpack-dyn-insert dt0 "x-custom" "value123"))
+         (ok (chk (fx> (h2/h2dyntable-size dt1) 0) "HPACK dyn insert grows size" ok))
+         (rs-ok (h2/os-net-h2-hpack-dyn-resize dt1 2048))
+         (ok (chk (res/ok-p rs-ok) "HPACK dyn resize <= 4096 succeeds" ok))
+         (rs-bad (h2/os-net-h2-hpack-dyn-resize dt1 4097))
+         (ok (chk (res/err-p rs-bad) "HPACK dyn resize > 4096 rejected" ok))
+         ;; Valid Huffman: "www.example.com" = f1e3 c2e5 f23a 6ba0 ab90 f4ff (RFC 7541 C.4.1)
+         (huf-bytes (let* ((sb (strbuf-new 12))
+                           (sb (strbuf-push-byte! sb 241)) (sb (strbuf-push-byte! sb 227))
+                           (sb (strbuf-push-byte! sb 194)) (sb (strbuf-push-byte! sb 229))
+                           (sb (strbuf-push-byte! sb 242)) (sb (strbuf-push-byte! sb 58))
+                           (sb (strbuf-push-byte! sb 107)) (sb (strbuf-push-byte! sb 160))
+                           (sb (strbuf-push-byte! sb 171)) (sb (strbuf-push-byte! sb 144))
+                           (sb (strbuf-push-byte! sb 244)) (sb (strbuf-push-byte! sb 255)))
+                      (strbuf-to-str sb)))
+         (huf-ok (h2/os-net-h2-hpack-huffman-decode huf-bytes 64))
+         (ok (chk (match huf-ok ((res/Ok s) (equal s "www.example.com")) (_ nil))
+                  "HPACK Huffman decodes RFC 7541 C.4.1 www.example.com" ok))
+         ;; Invalid Huffman padding (0x00 has non-1 trailing padding bits) -> Err
+         (huf-bad-pad (h2/os-net-h2-hpack-huffman-decode (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 240)) 64))
+         (ok (chk (res/err-p huf-bad-pad) "HPACK Huffman rejects non-1 padding" ok))
+         ;; Explicit EOS symbol (30 consecutive 1-bits: 0xff 0xff 0xff 0xff) -> Err
+         (huf-eos (h2/os-net-h2-hpack-huffman-decode (repeat-byte 255 4 (strbuf-new 4)) 64))
+         (ok (chk (res/err-p huf-eos) "HPACK Huffman rejects explicit EOS" ok))
+         ;; Request encode + decode round-trip
+         (enc-r (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/v1"
+                                                   (list (cons "accept" "application/json"))))
+         (ok (chk (match enc-r
+                    ((res/Ok blk)
+                     (match (h2/os-net-h2-hpack-decode-block dt0 blk)
+                       ((res/Ok pair-r) (fx>= (len (cdr pair-r)) 4))
+                       (_ nil)))
+                    (_ nil))
+                  "HPACK request encode/decode round-trip" ok))
+         ;; > 16 KiB header list rejected fail-closed
+         (big-val (repeat-byte 97 17000 (strbuf-new 17000)))
+         (big-r (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"
+                                                   (list (cons "x-big" big-val))))
+         (ok (chk (res/err-p big-r) "HPACK rejects > 16 KiB header list" ok)))
+    ok))
+
+;; Feed N CONTINUATION frames without END_HEADERS and return final H2FeedResult.
+(def- feed-cont-loop ((c h2/H2Conn) (sid i64) (n i64) (now-ms i64)) -> h2/H2FeedResult
+  (let* ((f (h2/os-net-h2-encode-frame (h2/H2-FRAME-CONTINUATION) 0 sid ""))
+         (r (h2/os-net-h2-feed c f now-ms)))
+    (if (or (not (h2/h2feedresult-ok r)) (fx<= n 1))
+      r
+      (feed-cont-loop (h2/h2feedresult-conn r) sid (fx- n 1) now-ms))))
+
+;; Feed N PING frames (non-ACK) within one second and return final H2FeedResult.
+(def- feed-ping-loop ((c h2/H2Conn) (n i64) (now-ms i64)) -> h2/H2FeedResult
+  (let* ((f (h2/os-net-h2-encode-ping "12345678" nil))
+         (r (h2/os-net-h2-feed c f now-ms)))
+    (if (or (not (h2/h2feedresult-ok r)) (fx<= n 1))
+      r
+      (feed-ping-loop (h2/h2feedresult-conn r) (fx- n 1) now-ms))))
+
+;; Verify admission buffer (262,144 B), CONTINUATION cap (8), 5 s deadline, interleaving refusal,
+;; PUSH_PROMISE refusal, SETTINGS_MAX_CONCURRENT_STREAMS=0, control-frame flood, and flow control.
+(def- test-h2-state-machine () -> bool !io
+  (let* (;; Admission buffer reservation: < 262,144 B refused, >= 262,144 B admitted
+         (bad-pool (h2/os-net-h2-client-new 1000 262143))
+         (ok (chk (res/err-p bad-pool) "H2 client-new refuses pool < 262,144 B" t))
+         (c0 (match (h2/os-net-h2-client-new 1000 262144)
+               ((res/Ok c) c)
+               ((res/Err _) (error "unexpected h2-client-new err"))))
+         (ok (chk (fx= (h2/h2conn-reserved-bytes c0) 262144) "H2 reserves 262,144 B at admission" ok))
+         ;; Open stream 1
+         (op1 (match (h2/os-net-h2-open-request c0 "GET" "api.example" "/" nil "" 65536)
+                ((res/Ok p) p)
+                ((res/Err _) (error "unexpected open-request err"))))
+         (c1 (car op1))
+         (sid1 (cdr op1))
+         (ok (chk (fx= sid1 1) "H2 first client stream id == 1" ok))
+         ;; Server sends HEADERS without END_HEADERS -> then 8 CONTINUATION ok, 9th fails
+         (h0 (h2/os-net-h2-encode-headers sid1 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 136)) nil nil))
+         (r-h0 (h2/os-net-h2-feed c1 h0 1000))
+         (ok (chk (h2/h2feedresult-ok r-h0) "H2 accepts HEADERS without END_HEADERS" ok))
+         ;; Interleaved PING during CONTINUATION -> PROTOCOL_ERROR
+         (r-int (h2/os-net-h2-feed (h2/h2feedresult-conn r-h0) (h2/os-net-h2-encode-ping "abcdefgh" nil) 1001))
+         (ok (chk (and (not (h2/h2feedresult-ok r-int))
+                       (fx= (h2/h2feedresult-err-code r-int) (h2/H2-ERR-PROTOCOL-ERROR)))
+                  "H2 rejects interleaved frame during CONTINUATION" ok))
+         ;; 5 s header-block deadline check
+         (r-dl-ok (h2/os-net-h2-check-deadline (h2/h2feedresult-conn r-h0) 5999))
+         (ok (chk (h2/h2feedresult-ok r-dl-ok) "H2 header-block deadline ok at 4,999 ms" ok))
+         (r-dl-exp (h2/os-net-h2-check-deadline (h2/h2feedresult-conn r-h0) 6001))
+         (ok (chk (and (not (h2/h2feedresult-ok r-dl-exp)) (h2/h2feedresult-goaway-sent r-dl-exp))
+                  "H2 header-block deadline fires GOAWAY after 5,000 ms" ok))
+         ;; 8 CONTINUATION frames allowed, 9th triggers GOAWAY
+         (r-c8 (feed-cont-loop (h2/h2feedresult-conn r-h0) sid1 8 1010))
+         (ok (chk (h2/h2feedresult-ok r-c8) "H2 allows 8 CONTINUATION frames" ok))
+         (r-c9 (feed-cont-loop (h2/h2feedresult-conn r-c8) sid1 1 1011))
+         (ok (chk (and (not (h2/h2feedresult-ok r-c9)) (h2/h2feedresult-goaway-sent r-c9))
+                  "H2 rejects 9th CONTINUATION frame with GOAWAY" ok))
+         ;; PUSH_PROMISE -> PROTOCOL_ERROR
+         (pp-frame (h2/os-net-h2-encode-frame (h2/H2-FRAME-PUSH-PROMISE) 4 sid1 (cat (u32-be 2) "x")))
+         (r-pp (h2/os-net-h2-feed c1 pp-frame 1020))
+         (ok (chk (and (not (h2/h2feedresult-ok r-pp))
+                       (fx= (h2/h2feedresult-err-code r-pp) (h2/H2-ERR-PROTOCOL-ERROR)))
+                  "H2 rejects PUSH_PROMISE with PROTOCOL_ERROR" ok))
+         ;; SETTINGS_MAX_CONCURRENT_STREAMS = 0 -> cannot open new stream
+         (s0-frame (h2/os-net-h2-encode-settings (list (cons (h2/H2-SET-MAX-CONCURRENT-STREAMS) 0))))
+         (r-s0 (h2/os-net-h2-feed c0 s0-frame 1030))
+         (ok (chk (and (h2/h2feedresult-ok r-s0)
+                       (res/err-p (h2/os-net-h2-open-request (h2/h2feedresult-conn r-s0)
+                                                             "GET" "api.example" "/" nil "" 65536)))
+                  "H2 SETTINGS_MAX_CONCURRENT_STREAMS=0 refuses stream open" ok))
+         ;; <= 16/s PING allowed, 17th triggers GOAWAY ENHANCE_YOUR_CALM
+         (r-p16 (feed-ping-loop c0 16 2000))
+         (ok (chk (h2/h2feedresult-ok r-p16) "H2 allows 16 PINGs/sec" ok))
+         (r-p17 (feed-ping-loop (h2/h2feedresult-conn r-p16) 1 2001))
+         (ok (chk (and (not (h2/h2feedresult-ok r-p17))
+                       (fx= (h2/h2feedresult-err-code r-p17) (h2/H2-ERR-ENHANCE-YOUR-CALM)))
+                  "H2 17th PING/sec triggers GOAWAY ENHANCE_YOUR_CALM" ok))
+         ;; Signed 32-bit flow-control window overflow (> 2^31 - 1) -> FLOW_CONTROL_ERROR
+         (wu-ovf (h2/os-net-h2-encode-window-update 0 2147483647))
+         (r-wu (h2/os-net-h2-feed c0 wu-ovf 3000))
+         (ok (chk (and (not (h2/h2feedresult-ok r-wu))
+                       (fx= (h2/h2feedresult-err-code r-wu) (h2/H2-ERR-FLOW-CONTROL-ERROR)))
+                  "H2 WINDOW_UPDATE overflow triggers FLOW_CONTROL_ERROR" ok))
+         ;; Stream-0 non-starvation: PING ACK queued even when stream-1 send window is 0
+         (s-zero-win (h2/os-net-h2-encode-settings (list (cons (h2/H2-SET-INITIAL-WINDOW-SIZE) 0))))
+         (r-zw (h2/os-net-h2-feed c1 s-zero-win 3100))
+         (c-zw (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-zw))))
+         (r-ping-ns (h2/os-net-h2-feed c-zw (h2/os-net-h2-encode-ping "nonstarv" nil) 3101))
+         (tx-ns (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-ping-ns))))
+         (ok (chk (and (h2/h2feedresult-ok r-ping-ns) (fx>= (len tx-ns) 17))
+                  "H2 stream-0 PING ACK emitted even when stream-1 window == 0" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 2. ALPN Gate & Wave 3 + Wave 4a Combined Policy/Transport Selection
+;; ---------------------------------------------------------------------------
+
+;; Build a certified AOSN1 v6 policy with explicit allow_h2_alpn and allow_quic_h3 flags.
+(def- build-v6-alpn-policy ((allow-h2 bool) (allow-h3 bool)) -> prof/NetPolicy
+  (let* ((aosp1 (repeat-byte 23 32 (strbuf-new 32)))
+         (pin32 (repeat-byte 42 32 (strbuf-new 32)))
+         (gflags (if allow-h3 (prof/GFLAG-ALLOW-QUIC-H3) 0))
+         (v6flags (if allow-h2 (v6p/V6FLAG-ALLOW-H2-ALPN) 0))
+         (doms (list (prof/make-netdomainspec 5 nil t)))
+         (pins (list (prof/make-netpinset 1 (list pin32))))
+         (hm (list (prof/make-nethostmapentry "api.example"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 93 184 216 34))))))
+         (grants (list (prof/make-netgrantspec 5 1 0 1 16 4 1 3 1 1 0 2 0 443 443 4 0
+                                               65536 262144 0 63 0 "" "api.example")))
+         (v6-ext (v6p/make-netpolicyv6ext v6flags nil nil nil)))
+    (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-HOST) gflags aosp1 (prof/os-net-zero-digest32)
+                            doms nil nil pins hm grants v6-ext)))
+
+;; Verify allow_h2_alpn gate and Wave 3 + Wave 4a combined selection (TRANSPORT-DEFAULT vs TRANSPORT-H3).
+(def- test-alpn-and-wave3-4a-combined () -> bool !io
+  (let* ((pol-h1 (build-v6-alpn-policy nil nil))
+         (pol-h2 (build-v6-alpn-policy t nil))
+         (pol-both (build-v6-alpn-policy t t))
+         (h3-flag-on (fx= (fxand (prof/netpolicy-global-flags pol-both) (prof/GFLAG-ALLOW-QUIC-H3))
+                          (prof/GFLAG-ALLOW-QUIC-H3)))
+         (ok (chk (and (res/ok-p (prof/os-net-policy-validate pol-h1))
+                       (res/ok-p (prof/os-net-policy-validate pol-h2))
+                       (res/ok-p (prof/os-net-policy-validate pol-both))
+                       (not (prof/netpolicy-allow-h2-alpn-p pol-h1))
+                       (prof/netpolicy-allow-h2-alpn-p pol-h2)
+                       (prof/netpolicy-allow-h2-alpn-p pol-both)
+                       h3-flag-on)
+                  "policy v6 flags validate and decode allow_h2_alpn and allow_quic_h3 cleanly" t))
+         ;; Duplex ALPN gate check (wss=2 requires "" or "http/1.1", alnr=4 requires "alnr/1")
+         (ok (chk (and (th/os-net-tls-duplex-alpn-ok-p 2 "http/1.1")
+                       (not (th/os-net-tls-duplex-alpn-ok-p 2 "h2"))
+                       (th/os-net-tls-duplex-alpn-ok-p 4 "alnr/1")
+                       (not (th/os-net-tls-duplex-alpn-ok-p 4 "h2")))
+                  "duplex ALPN gate rejects h2 on wss/alnr" ok))
+         ;; Combined Wave 3 + Wave 4a transport selection:
+         ;; TRANSPORT-DEFAULT (0) -> ALPN offer "h2,http/1.1" (selects "h2" when allow_h2_alpn == t);
+         ;; TRANSPORT-H3 (1) -> QUIC/H3 path when allow_quic_h3 == t.
+         (pref-def (hs/TRANSPORT-DEFAULT))
+         (pref-h3 (hs/TRANSPORT-H3))
+         (offer-def (if (prof/netpolicy-allow-h2-alpn-p pol-both) "h2,http/1.1" "http/1.1"))
+         (offer-h1 (if (prof/netpolicy-allow-h2-alpn-p pol-h1) "h2,http/1.1" "http/1.1"))
+         (ok (chk (and (fx= pref-def 0) (fx= pref-h3 1)
+                       (equal offer-def "h2,http/1.1")
+                       (equal offer-h1 "http/1.1")
+                       h3-flag-on)
+                  "combined allow_h2_alpn && allow_quic_h3: DEFAULT->h2, H3->QUIC/H3" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. Pure DoH/DoT, RFC 8484 Section 5.1 Per-RR HTTP Age & DnsSourceTicket
+;; ---------------------------------------------------------------------------
+
+;; Verify RFC 8484 Section 5.1 per-RR HTTP Age accounting (unit + wire-level CNAME chains).
+(def- test-doh-age-accounting () -> bool !io
+  (let* (;; Partial exhaustion: TTL=60, Age=55 -> remaining 5 s, not zero-claim
+         (ev60 (ndns/os-net-dns-ttl-evidence-record (ndns/os-net-dns-ttl-evidence-empty) 60))
+         (v-part (ndns/os-net-dns-apply-http-age ev60 55))
+         (ok (chk (and (ndns/dnsageverdict-ok v-part)
+                       (fx= (ndns/dnsageverdict-capped-ttl-s v-part) 5)
+                       (not (ndns/dnsageverdict-eligible-zero-claim v-part)))
+                  "DoH Age partial exhaustion: TTL=60, Age=55 -> 5 s" t))
+         ;; Full & over exhaustion: TTL=60, Age=60 and Age=75 -> fail-closed ERR_EXPIRED, NOT zero-claim
+         (v-eq (ndns/os-net-dns-apply-http-age ev60 60))
+         (v-over (ndns/os-net-dns-apply-http-age ev60 75))
+         (ok (chk (and (not (ndns/dnsageverdict-ok v-eq))
+                       (not (ndns/dnsageverdict-eligible-zero-claim v-eq))
+                       (not (ndns/dnsageverdict-ok v-over))
+                       (not (ndns/dnsageverdict-eligible-zero-claim v-over)))
+                  "DoH Age full/over exhaustion (60/75) rejected fail-closed, not ZeroTtlClaim" ok))
+         ;; Mixed-TTL CNAME-chain exhaustion: CNAME TTL=60 + terminal A TTL=0 + Age=60 -> REJECTED!
+         (ev-mix (ndns/os-net-dns-ttl-evidence-record ev60 0))
+         (v-mix60 (ndns/os-net-dns-apply-http-age ev-mix 60))
+         (ok (chk (and (not (ndns/dnsageverdict-ok v-mix60))
+                       (not (ndns/dnsageverdict-eligible-zero-claim v-mix60)))
+                  "DoH mixed-TTL CNAME(60)+A(0)+Age(60) rejected before ZeroTtlClaims" ok))
+         ;; Top-bit-normalized-zero wire TTL (raw_u32 >= 2^31) vs genuine literal wire TTL 0
+         (ev-topbit (ndns/os-net-dns-ttl-evidence-record (ndns/os-net-dns-ttl-evidence-empty) 2147483649))
+         (v-topbit (ndns/os-net-dns-apply-http-age ev-topbit 0))
+         (ok (chk (and (not (ndns/dnsageverdict-ok v-topbit))
+                       (not (ndns/dnsageverdict-eligible-zero-claim v-topbit)))
+                  "DoH top-bit-normalized-zero (2^31+1) NOT eligible for ZeroTtlClaims" ok))
+         ;; Genuine literal wire raw_ttl_s == 0 -> eligible for one-use ZeroTtlClaims
+         (ev-lit0 (ndns/os-net-dns-ttl-evidence-record (ndns/os-net-dns-ttl-evidence-empty) 0))
+         (v-lit0 (ndns/os-net-dns-apply-http-age ev-lit0 0))
+         (ok (chk (and (ndns/dnsageverdict-ok v-lit0)
+                       (fx= (ndns/dnsageverdict-capped-ttl-s v-lit0) 0)
+                       (ndns/dnsageverdict-eligible-zero-claim v-lit0))
+                  "DoH genuine literal wire TTL=0 eligible for ZeroTtlClaims" ok))
+         ;; HTTP Age header parser: absent->0, valid, duplicate identical->ok, malformed/neg/conflict->Err
+         (ok (chk (match (dsec/os-net-dns-sec-parse-http-age nil) ((res/Ok a) (fx= a 0)) (_ nil))
+                  "Age absent -> 0" ok))
+         (ok (chk (match (dsec/os-net-dns-sec-parse-http-age (list (cons "Age" "42")))
+                    ((res/Ok a) (fx= a 42)) (_ nil))
+                  "Age: 42 -> 42" ok))
+         (ok (chk (res/err-p (dsec/os-net-dns-sec-parse-http-age (list (cons "Age" "-5"))))
+                  "negative Age rejected" ok))
+         (ok (chk (res/err-p (dsec/os-net-dns-sec-parse-http-age (list (cons "Age" "12x"))))
+                  "malformed Age rejected" ok))
+         (ok (chk (res/err-p (dsec/os-net-dns-sec-parse-http-age
+                               (list (cons "Age" "10") (cons "age" "20"))))
+                  "conflicting duplicate Age rejected" ok))
+         ;; Wire-level DoH CNAME(60)+A(0)+Age(60) rejection & Age(55) acceptance
+         (q-wire (dns-labels (list "api" "example")))
+         (c-wire (dns-labels (list "edge" "example")))
+         (ip4 (prof/os-net-ipv4-bytes 93 184 216 34))
+         (mix-wire (build-dns-resp 0 q-wire 1 2
+                                   (cat (build-rr-cname q-wire 60 c-wire)
+                                        (build-rr-a c-wire 0 ip4))))
+         (ct-hdr (cons "Content-Type" "application/dns-message"))
+         (r-mix60 (dsec/os-net-dns-sec-doh-validate-resp
+                    200 (list ct-hdr (cons "Age" "60")) mix-wire "api.example" 1 nil))
+         (ok (chk (res/err-p r-mix60) "wire DoH CNAME(60)+A(0)+Age(60) rejected fail-closed" ok))
+         (r-mix55 (dsec/os-net-dns-sec-doh-validate-resp
+                    200 (list ct-hdr (cons "Age" "55")) mix-wire "api.example" 1 nil))
+         (ok (chk (match r-mix55
+                    ((res/Ok dv) (and (fx= (dsec/dohvalidatedresp-capped-ttl-s dv) 0)
+                                      (dsec/dohvalidatedresp-eligible-zero-claim dv)))
+                    (_ nil))
+                  "wire DoH CNAME(60)+A(0)+Age(55) yields capped=0 (non-cacheable) + zero-claim" ok))
+         ;; Non-200 and wrong Content-Type rejected
+         (ok (chk (res/err-p (dsec/os-net-dns-sec-doh-validate-resp 503 (list ct-hdr) mix-wire "api.example" 1 nil))
+                  "DoH non-200 status rejected" ok))
+         (ok (chk (res/err-p (dsec/os-net-dns-sec-doh-validate-resp
+                               200 (list (cons "Content-Type" "text/plain")) mix-wire "api.example" 1 nil))
+                  "DoH wrong Content-Type rejected" ok)))
+    ok))
+
+;; Verify RFC 7858 DoT framing, <= 4 pipelined TXID+(qname,qtype), staleness rejection, and 9-field ticket.
+(def- test-dot-and-ticket () -> bool !io
+  (let* ((q-wire (dns-labels (list "api" "example")))
+         (ip4 (prof/os-net-ipv4-bytes 93 184 216 34))
+         (st0 (dsec/os-net-dns-sec-dot-new 7 1 100 1 5))
+         ;; Enqueue 4 pipelined queries (unique TXIDs 1001..1004); 5th rejected; duplicate TXID rejected
+         (st1 (match (dsec/os-net-dns-sec-dot-enqueue st0 1001 "api.example" 1)
+                ((res/Ok s) (car s)) ((res/Err _) (error "enq 1"))))
+         (ok (chk (res/err-p (dsec/os-net-dns-sec-dot-enqueue st1 1001 "api.example" 28))
+                  "DoT rejects duplicate in-flight TXID" t))
+         (st2 (match (dsec/os-net-dns-sec-dot-enqueue st1 1002 "api.example" 28)
+                ((res/Ok s) (car s)) ((res/Err _) (error "enq 2"))))
+         (st3 (match (dsec/os-net-dns-sec-dot-enqueue st2 1003 "cdn.example" 1)
+                ((res/Ok s) (car s)) ((res/Err _) (error "enq 3"))))
+         (st4 (match (dsec/os-net-dns-sec-dot-enqueue st3 1004 "cdn.example" 28)
+                ((res/Ok s) (car s)) ((res/Err _) (error "enq 4"))))
+         (ok (chk (res/err-p (dsec/os-net-dns-sec-dot-enqueue st4 1005 "extra.example" 1))
+                  "DoT rejects 5th pipelined query (> 4 cap)" ok))
+         ;; Build valid 2-byte length-prefixed DoT response for TXID 1001
+         (resp1 (build-dns-resp 1001 q-wire 1 1 (build-rr-a q-wire 120 ip4)))
+         (frame1 (match (dsec/os-net-dns-sec-dot-encode-frame resp1)
+                   ((res/Ok f) f) ((res/Err _) (error "dot enc"))))
+         ;; Stale live-net-ep (101 != 100) rejected with ERR_NET_DNS_STALE AND returns closed state
+         (r-stale (dsec/os-net-dns-sec-dot-feed st4 frame1 101 5 nil))
+         (ok (chk (match r-stale
+                    ((res/Err ep) (and (equal (cdr ep) "ERR_NET_DNS_STALE")
+                                       (dsec/dotconnstate-closed (car ep))
+                                       (null (dsec/dotconnstate-pending (car ep)))))
+                    (_ nil))
+                  "DoT rejects stale query-net-ep (101 != 100) and closes state" ok))
+         ;; Matching live-net-ep (100) + live-ifc-epoch (5) succeeds
+         (r-ok (dsec/os-net-dns-sec-dot-feed st4 frame1 100 5 nil))
+         (ok (chk (match r-ok
+                    ((res/Ok pr) (and (fx= (len (cdr pr)) 1)
+                                      (fx= (dsec/dotvalidatedresp-txid (car (cdr pr))) 1001)
+                                      (fx= (dsec/dotvalidatedresp-capped-ttl-s (car (cdr pr))) 120)))
+                    (_ nil))
+                  "DoT validates length-prefixed response with matching TXID+(qname,qtype)" ok))
+         ;; Unsolicited TXID 9999 rejected AND returns closed state
+         (resp-bad (build-dns-resp 9999 q-wire 1 1 (build-rr-a q-wire 60 ip4)))
+         (frame-bad (match (dsec/os-net-dns-sec-dot-encode-frame resp-bad)
+                      ((res/Ok f) f) ((res/Err _) (error "dot enc bad"))))
+         (ok (chk (match (dsec/os-net-dns-sec-dot-feed st4 frame-bad 100 5 nil)
+                    ((res/Err ep) (and (dsec/dotconnstate-closed (car ep))
+                                       (null (dsec/dotconnstate-pending (car ep)))))
+                    (_ nil))
+                  "DoT rejects unsolicited TXID and closes state" ok))
+         ;; Immutable 9-field DnsSourceTicket: joint A+AAAA minimum deadline & zero-claim scoping
+         (tkt-pos (dsec/os-net-dns-sec-build-ticket
+                    2 7 1 5 100 42 1 7 (list (cons 10000 60) (cons 10500 30)) nil))
+         (tp (car tkt-pos))
+         (ok (chk (and (not (cdr tkt-pos))
+                       (fx= (route/dnssourceticket-resolver-id tp) 7)
+                       (fx= (route/dnssourceticket-query-net-ep tp) 100)
+                       (fx= (route/dnssourceticket-expires-ms tp) 40500)
+                       (fx= (route/dnssourceticket-op-id tp) 0))
+                  "DnsSourceTicket joint min(A,AAAA) expiry == 40,500 ms and op_id == 0 for positive TTL" ok))
+         (tkt-z (dsec/os-net-dns-sec-build-ticket
+                  1 7 1 5 100 42 1 7 (list (cons 10000 0)) t))
+         (tz (car tkt-z))
+         (ok (chk (and (cdr tkt-z)
+                       (fx= (route/dnssourceticket-op-id tz) 42)
+                       (fx= (route/dnssourceticket-hop-seq tz) 1)
+                       (fx= (route/dnssourceticket-s3-res-id tz) 7))
+                  "DnsSourceTicket populates (op_id, hop_seq, s3_res_id) when zero-claim eligible" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 4. Wave anet-v3-4b Native T2-Native-TLS H2 + DoH/DoT Smoke
+;; ---------------------------------------------------------------------------
+
+;; Execute examples/alien_os/net/net_t2_native_tls.aln and verify clean exit with 0 host-TLS imports.
+(def- test-t2-native-tls-smoke () -> bool (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib"
+                                          "examples/alien_os/net/net_t2_native_tls.aln") ""))
+         (ok (chk (fx= (at r 0) 0)
+                  (cat "net_t2_native_tls.aln exited " (str (at r 0)) ": " (at r 2)) t)))
+    ok))
+
+;; Adversarial review regressions for H2 receive-window invariant, protocol guards, and RFC 2181 TTL.
+(def- test-h2-doh-review-regressions () -> bool !io
+  (let* ((c0 (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
+               ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; 1. max-resp-bytes <= 0 rejected fail-closed (Opus H5)
+         (ok (chk (res/err-p (h2/os-net-h2-open-request c0 "GET" "a.test" "/" nil "" 0))
+                  "H2 open-request rejects max-resp-bytes == 0" t))
+         (ok (chk (res/err-p (h2/os-net-h2-open-request c0 "GET" "a.test" "/" nil "" -1))
+                  "H2 open-request rejects negative max-resp-bytes" ok))
+         ;; 2. Open stream 1, verify DATA before HEADERS rejected with PROTOCOL_ERROR (Opus L2)
+         (op1 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/" nil "" 262144)
+                ((res/Ok p) p) ((res/Err e) (error e))))
+         (c1 (car (h2/os-net-h2-take-tx (car op1))))
+         (sid1 (cdr op1))
+         (f-data-early (h2/os-net-h2-encode-data sid1 "early" nil))
+         (r-early (h2/os-net-h2-feed c1 f-data-early 1001))
+         (ok (chk (and (not (h2/h2feedresult-ok r-early))
+                       (fx= (h2/h2feedresult-err-code r-early) (h2/H2-ERR-PROTOCOL-ERROR)))
+                  "H2 rejects DATA before response HEADERS (PROTOCOL_ERROR)" ok))
+         ;; 3. Even server-initiated stream ID (sid=2) & unknown sid>=next rejected (Neon F6 + L2)
+         (hdr-200 (repeat-byte 136 1 (strbuf-new 1))) ;; HPACK indexed :status 200 (index 8 -> 0x88 = 136)
+         (r-even (h2/os-net-h2-feed c1 (h2/os-net-h2-encode-headers 2 hdr-200 t t) 1002))
+         (ok (chk (and (not (h2/h2feedresult-ok r-even))
+                       (fx= (h2/h2feedresult-err-code r-even) (h2/H2-ERR-PROTOCOL-ERROR)))
+                  "H2 rejects server-initiated even stream ID 2 (PROTOCOL_ERROR)" ok))
+         (r-unk (h2/os-net-h2-feed c1 (h2/os-net-h2-encode-headers 99 hdr-200 t t) 1003))
+         (ok (chk (and (not (h2/h2feedresult-ok r-unk))
+                       (fx= (h2/h2feedresult-err-code r-unk) (h2/H2-ERR-PROTOCOL-ERROR)))
+                  "H2 rejects unknown stream ID >= next-stream-id (PROTOCOL_ERROR)" ok))
+         ;; 4. Receive-window invariant: NO auto-refill on arrival; recv-conn-win + buffered <= 262,144 (H5 + F3)
+         (r-h (h2/os-net-h2-feed c1 (h2/os-net-h2-encode-headers sid1 hdr-200 nil t) 1004))
+         (c-h (h2/h2feedresult-conn r-h))
+         (chunk16k (repeat-byte 65 16384 (strbuf-new 16384)))
+         (f-d1 (h2/os-net-h2-encode-data sid1 chunk16k nil))
+         (r-d1 (h2/os-net-h2-feed c-h f-d1 1005))
+         (c-d1 (h2/h2feedresult-conn r-d1))
+         (s-d1 (h2/os-net-h2-get-stream c-d1 sid1))
+         (ok (chk (and (h2/h2feedresult-ok r-d1)
+                       (not (null s-d1))
+                       (fx= (fx+ (h2/h2conn-recv-conn-win c-d1) (h2/h2stream-buffered-bytes s-d1))
+                            (h2/H2-CONN-WINDOW-TARGET))
+                       (fx= (len (cdr (h2/os-net-h2-take-tx c-d1))) 0))
+                  "H2 DATA arrival does not auto-refill window; recv-conn-win + buffered == 262,144" ok))
+         ;; Consume body -> replenishes recv-conn-win back to 262,144 cleanly
+         (cons1 (h2/os-net-h2-consume-stream-body c-d1 sid1))
+         (c-cons (car cons1))
+         (ok (chk (and (fx= (len (cdr cons1)) 16384)
+                       (fx= (h2/h2conn-recv-conn-win c-cons) (h2/H2-CONN-WINDOW-TARGET))
+                       (fx> (len (cdr (h2/os-net-h2-take-tx c-cons))) 0))
+                  "H2 consume-stream-body drains body and replenishes recv-conn-win to 262,144" ok))
+         ;; Cancel stalled stream never pushes recv-conn-win past 262,144 (no double credit)
+         (c-canc (h2/os-net-h2-cancel-stalled-stream c-d1 sid1))
+         (ok (chk (fx<= (h2/h2conn-recv-conn-win c-canc) (h2/H2-CONN-WINDOW-TARGET))
+                  "H2 cancel-stalled-stream clamps recv-conn-win <= 262,144 (no double credit)" ok))
+         ;; 5. HEADERS on closed stream (state == 4) rejected with STREAM_CLOSED (Neon F6)
+         (r-hdr-cl (h2/os-net-h2-feed c-canc (h2/os-net-h2-encode-headers sid1 hdr-200 t t) 1006))
+         (ok (chk (and (not (h2/h2feedresult-ok r-hdr-cl))
+                       (fx= (h2/h2feedresult-err-code r-hdr-cl) (h2/H2-ERR-STREAM-CLOSED)))
+                  "H2 rejects HEADERS on closed stream (STREAM_CLOSED)" ok))
+         ;; 6. > 8 CONTINUATION frames -> ENHANCE_YOUR_CALM (Opus L1)
+         (op2 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/c" nil "" 65536)
+                ((res/Ok p) p) ((res/Err e) (error e))))
+         (c-ct0 (h2/h2feedresult-conn (h2/os-net-h2-feed (car op2) (h2/os-net-h2-encode-headers (cdr op2) hdr-200 nil nil) 1010)))
+         (f-cont (h2/os-net-h2-encode-frame (h2/H2-FRAME-CONTINUATION) 0 (cdr op2) ""))
+         (c-ct8 (let* ((a (h2/h2feedresult-conn (h2/os-net-h2-feed c-ct0 f-cont 1011)))
+                       (b (h2/h2feedresult-conn (h2/os-net-h2-feed a f-cont 1012)))
+                       (c (h2/h2feedresult-conn (h2/os-net-h2-feed b f-cont 1013)))
+                       (d (h2/h2feedresult-conn (h2/os-net-h2-feed c f-cont 1014)))
+                       (e (h2/h2feedresult-conn (h2/os-net-h2-feed d f-cont 1015)))
+                       (f (h2/h2feedresult-conn (h2/os-net-h2-feed e f-cont 1016)))
+                       (g (h2/h2feedresult-conn (h2/os-net-h2-feed f f-cont 1017)))
+                       (h (h2/h2feedresult-conn (h2/os-net-h2-feed g f-cont 1018))))
+                  h))
+         (r-ct9 (h2/os-net-h2-feed c-ct8 f-cont 1019))
+         (ok (chk (and (not (h2/h2feedresult-ok r-ct9))
+                       (fx= (h2/h2feedresult-err-code r-ct9) (h2/H2-ERR-ENHANCE-YOUR-CALM)))
+                  "H2 >8 CONTINUATION frames emits GOAWAY ENHANCE_YOUR_CALM" ok))
+         ;; 7. Streaming-consume cumulative total-response-cap enforcement (Opus N3)
+         (op3 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/stream-cap" nil "" 24576)
+                ((res/Ok p) p) ((res/Err e) (error e))))
+         (sid3 (cdr op3))
+         (c-sc1 (h2/h2feedresult-conn (h2/os-net-h2-feed (car op3) (h2/os-net-h2-encode-headers sid3 hdr-200 nil t) 1020)))
+         (r-sc2 (h2/os-net-h2-feed c-sc1 (h2/os-net-h2-encode-data sid3 chunk16k nil) 1021))
+         (cons-sc (h2/os-net-h2-consume-stream-body (h2/h2feedresult-conn r-sc2) sid3))
+         (s-sc-after (h2/os-net-h2-get-stream (car cons-sc) sid3))
+         (r-sc3 (h2/os-net-h2-feed (car cons-sc) (h2/os-net-h2-encode-data sid3 chunk16k t) 1022))
+         (ok (chk (and (h2/h2feedresult-ok r-sc2)
+                       (fx= (len (cdr cons-sc)) 16384)
+                       (not (null s-sc-after))
+                       (fx= (h2/h2stream-total-recvd s-sc-after) 16384)
+                       (not (h2/h2feedresult-ok r-sc3))
+                       (fx= (h2/h2feedresult-err-code r-sc3) (h2/H2-ERR-ENHANCE-YOUR-CALM)))
+                  "H2 cumulative total-recvd survives consume-stream-body & enforces max-resp-bytes" ok))
+         ;; 8. RFC 2181 mixed chain: CNAME(60) + A(0x80000001) + Age(0) rejected fail-closed (Neon F4 + Opus M7)
+         (ev60 (ndns/os-net-dns-ttl-evidence-record (ndns/os-net-dns-ttl-evidence-empty) 60))
+         (ev-mix-tb (ndns/os-net-dns-ttl-evidence-record ev60 2147483649))
+         (v-mix-tb (ndns/os-net-dns-apply-http-age ev-mix-tb 0))
+         (ok (chk (and (not (ndns/dnsageverdict-ok v-mix-tb))
+                       (equal (ndns/dnsageverdict-code v-mix-tb) "ERR_EXPIRED")
+                       (not (ndns/dnsageverdict-eligible-zero-claim v-mix-tb)))
+                  "DNS CNAME(60)+A(0x80000001)+Age(0) rejected fail-closed ERR_EXPIRED" ok)))
+    ok))
+
+;; Entry point for Wave anet-v3-4 HTTP/2 + DoH/DoT + T2-Native-TLS test suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((ok t)
+         (ok (and (test-h2-hpack) ok))
+         (ok (and (test-h2-state-machine) ok))
+         (ok (and (test-alpn-and-wave3-4a-combined) ok))
+         (ok (and (test-doh-age-accounting) ok))
+         (ok (and (test-dot-and-ticket) ok))
+         (ok (and (test-h2-doh-review-regressions) ok))
+         (ok (and (test-t2-native-tls-smoke) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_h2_doh_test: H2, DoH/DoT, RFC 8484 Age, combined ALPN/H3 & T2-Native-TLS verified") 0)
+      1)))

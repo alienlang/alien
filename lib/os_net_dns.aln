@@ -38,7 +38,16 @@
     os-net-dns-joint-verdict os-net-dns-joint-verdict-v3
     os-net-dns-resolve-dual-doh os-net-dns-resolve-dual-doh-v3
     os-net-dns-resolve-dual-udp os-net-dns-resolve-dual-udp-v3
-    os-net-dns-resolver-allowed-p)
+    os-net-dns-resolver-allowed-p
+    ;; v3 per-RR TTL evidence & RFC 8484 Section 5.1 HTTP Age accounting (v3 Section 6.3)
+    DnsChainTtlEvidence make-dnschainttlevidence dnschainttlevidence-p
+    dnschainttlevidence-has-literal-zero dnschainttlevidence-has-topbit-norm-zero
+    dnschainttlevidence-min-pos-ttl-s dnschainttlevidence-all-rr-pos-ttls
+    DnsAgeVerdict make-dnsageverdict dnsageverdict-p
+    dnsageverdict-ok dnsageverdict-code dnsageverdict-capped-ttl-s dnsageverdict-eligible-zero-claim
+    os-net-dns-ttl-evidence-empty os-net-dns-ttl-evidence-record
+    os-net-dns-apply-http-age os-net-dns-validate-outcome-with-ev-v3
+    os-net-dns-validate-doh-with-ev)
 
   (import dns :as dns)
   (import os_net_abi :as abi)
@@ -954,4 +963,181 @@
       ((not (fx= resolver-family 6)) nil)
       ((and (not is-native) is-doh) nil)
       (is-native (any-ifc-v6-p (map-keys ifcs) ifcs))
-      (t nil))))
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Per-RR TTL Evidence & RFC 8484 Section 5.1 HTTP Age Accounting (v3 Section 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-RR TTL evidence retained across the entire validated DNS/CNAME chain before reduction.
+  (struct DnsChainTtlEvidence
+    (has-literal-zero bool)
+    (has-topbit-norm-zero bool)
+    (min-pos-ttl-s i64)
+    (all-rr-pos-ttls (list i64)))
+
+  ;; Result of applying RFC 8484 Section 5.1 HTTP Age deduction across all validated chain RRs.
+  (struct DnsAgeVerdict
+    (ok bool)
+    (code str)
+    (capped-ttl-s i64)
+    (eligible-zero-claim bool))
+
+  ;; Construct an empty DnsChainTtlEvidence accumulator (min-pos-ttl-s = -1 sentinel).
+  (def os-net-dns-ttl-evidence-empty () -> DnsChainTtlEvidence
+    (make-dnschainttlevidence nil nil -1 nil))
+
+  ;; Record one raw 32-bit wire RR TTL into DnsChainTtlEvidence before any normalization reduction:
+  ;; raw_u32 == 0 -> literal zero; raw_u32 >= 2^31 or < 0 -> top-bit normalized zero (RFC 2181);
+  ;; raw_u32 in [1, 2^31 - 1] -> positive TTL tracked individually and in min-pos-ttl-s.
+  (def os-net-dns-ttl-evidence-record ((ev DnsChainTtlEvidence) (raw-ttl i64)) -> DnsChainTtlEvidence
+    (let ((hlz (dnschainttlevidence-has-literal-zero ev))
+          (htz (dnschainttlevidence-has-topbit-norm-zero ev))
+          (mp (dnschainttlevidence-min-pos-ttl-s ev))
+          (ps (dnschainttlevidence-all-rr-pos-ttls ev)))
+      (cond
+        ((fx= raw-ttl 0)
+         (make-dnschainttlevidence t htz mp ps))
+        ((or (fx< raw-ttl 0) (fx>= raw-ttl 2147483648))
+         (make-dnschainttlevidence hlz t mp ps))
+        (t
+         (let ((mp2 (if (or (fx< mp 0) (fx< raw-ttl mp)) raw-ttl mp)))
+           (make-dnschainttlevidence hlz htz mp2 (cons raw-ttl ps)))))))
+
+  ;; Return true iff any positive RR TTL in ps is exhausted by age-s (raw_ttl_s - age_s <= 0).
+  (def- any-pos-ttl-exhausted-p ((ps (list i64)) (age-s i64)) -> bool
+    (cond
+      ((null ps) nil)
+      ((fx<= (fx- (car ps) age-s) 0) t)
+      (t (any-pos-ttl-exhausted-p (cdr ps) age-s))))
+
+  ;; Apply RFC 8484 Section 5.1 HTTP Age deduction across EVERY validated chain RR before reduction:
+  ;; - Any top-bit-normalized zero (raw_u32 >= 2^31) in the chain -> reject fail-closed ERR_EXPIRED
+  ;;   (RFC 2181 Section 8: never cacheable and never eligible for ZeroTtlClaims).
+  ;; - Any positive-TTL RR exhausted by age-s -> reject fail-closed ERR_EXPIRED (even if terminal TTL == 0).
+  ;; - Any genuine literal wire TTL == 0 (hlz == t, htz == nil) -> capped_ttl_s = 0, eligible_zero_claim = t
+  ;;   (never cached; operation-bound ZeroTtlClaims only).
+  ;; - Otherwise returns capped_ttl_s = min(min_pos_ttl_s - age_s, 300) and eligible_zero_claim = nil.
+  (def os-net-dns-apply-http-age ((ev DnsChainTtlEvidence) (age-s i64)) -> DnsAgeVerdict
+    (let ((hlz (dnschainttlevidence-has-literal-zero ev))
+          (htz (dnschainttlevidence-has-topbit-norm-zero ev))
+          (mp (dnschainttlevidence-min-pos-ttl-s ev))
+          (ps (dnschainttlevidence-all-rr-pos-ttls ev)))
+      (cond
+        ((fx< age-s 0) (make-dnsageverdict nil "ERR_ARG" 0 nil))
+        (htz (make-dnsageverdict nil "ERR_EXPIRED" 0 nil))
+        ((any-pos-ttl-exhausted-p ps age-s) (make-dnsageverdict nil "ERR_EXPIRED" 0 nil))
+        ((and (fx> mp 0) (fx<= (fx- mp age-s) 0)) (make-dnsageverdict nil "ERR_EXPIRED" 0 nil))
+        (hlz (make-dnsageverdict t "ok" 0 t))
+        ((fx> mp 0)
+         (let* ((rem (fx- mp age-s))
+                (capped (if (fx> rem 300) 300 rem)))
+           (make-dnsageverdict t "ok" capped nil)))
+        (t (make-dnsageverdict nil "ERR_EXPIRED" 0 nil)))))
+
+  ;; Extract canonical raw address bytes while accumulating per-RR DnsChainTtlEvidence and min TTL.
+  (def- extract-qtype-records-ev-v3 ((rrs (list dns/DnsRR)) (want-qtype i64) (min-ttl i64)
+                                     (ev DnsChainTtlEvidence) (acc (list str))
+                                     (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair (pair (list str) i64) DnsChainTtlEvidence) str)
+    (if (null rrs)
+      (res/Ok (cons (cons (reverse acc) (if (fx< min-ttl 0) 0 min-ttl)) ev))
+      (let* ((rr (car rrs))
+             (rttl (dns/dnsrr-ttl rr))
+             (ev2 (os-net-dns-ttl-evidence-record ev rttl))
+             (mt2 (min-ttl-step min-ttl rttl)))
+        (if (fx= want-qtype (dns/dns-type-a))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsA addr)
+             (if (not (fx= (len addr) 4))
+               (res/Err (abi/net-err-proto))
+               (extract-qtype-records-ev-v3 (cdr rrs) want-qtype mt2 ev2 (cons addr acc) v6-norm-fn)))
+            (_ (res/Err (abi/net-err-proto))))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsAAAA addr)
+             (if (not (fx= (len addr) 16))
+               (res/Err (abi/net-err-proto))
+               (match (normalize-v6-addr-v3 addr v6-norm-fn)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok norm-addr)
+                  (extract-qtype-records-ev-v3 (cdr rrs) want-qtype mt2 ev2 (cons norm-addr acc) v6-norm-fn)))))
+            (_ (res/Err (abi/net-err-proto))))))))
+
+  ;; Walk CNAME chain for want-qtype retaining per-RR DnsChainTtlEvidence across every CNAME and terminal RR.
+  (def- walk-outcome-chain-ev-v3 ((answers (list dns/DnsRR)) (cur dns/DnsName) (visited (list dns/DnsName))
+                                  (want-qtype i64) (hops i64) (min-ttl i64) (ev DnsChainTtlEvidence)
+                                  (is-nxdomain bool) (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DnsQueryOutcome DnsChainTtlEvidence) str)
+    (let* ((part (collect-owner-rrs-qtype answers cur want-qtype nil nil nil))
+           (cnames (ownerrrs-cnames part))
+           (matched (ownerrrs-as part))
+           (has-other (ownerrrs-has-other part)))
+      (cond
+        (has-other (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null matched))) (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null (cdr cnames)))) (res/Err (abi/net-err-proto)))
+        ((not (null cnames))
+         (if (fx>= hops (os-net-dns-max-cnames))
+           (res/Err (abi/net-err-proto))
+           (let ((crr (car cnames)))
+             (match (dns/dnsrr-rdata crr)
+               ((dns/DnsCNAME target)
+                (if (name-in-list-p target visited)
+                  (res/Err (abi/net-err-proto))
+                  (let ((cttl (dns/dnsrr-ttl crr)))
+                    (walk-outcome-chain-ev-v3 answers target (cons target visited) want-qtype (fx+ hops 1)
+                                              (min-ttl-step min-ttl cttl)
+                                              (os-net-dns-ttl-evidence-record ev cttl)
+                                              is-nxdomain v6-norm-fn))))
+               (_ (res/Err (abi/net-err-proto)))))))
+        ((not (null matched))
+         (if is-nxdomain
+           (res/Err (abi/net-err-proto))
+           (match (extract-qtype-records-ev-v3 matched want-qtype min-ttl ev nil v6-norm-fn)
+             ((res/Err e) (res/Err e))
+             ((res/Ok res-pair)
+              (let* ((addr-ttl (car res-pair))
+                     (eff-ttl (cdr addr-ttl))
+                     (ev-final (cdr res-pair)))
+                (res/Ok (cons (DnsAnsPositive (dns/dns-name-format (dns/dns-name-canonical cur))
+                                              (car addr-ttl) eff-ttl
+                                              (os-net-dns-cache-ttl eff-ttl) hops)
+                              ev-final)))))))
+        (is-nxdomain (res/Ok (cons (DnsAnsNxDomain) ev)))
+        (t (res/Ok (cons (DnsAnsNoData (dns/dns-name-format (dns/dns-name-canonical cur))) ev))))))
+
+  ;; Validate raw DNS response for want-qtype retaining per-RR DnsChainTtlEvidence (v3 Section 6.3).
+  (def os-net-dns-validate-outcome-with-ev-v3 ((wire str) (qname str) (want-qtype i64) (check-id bool)
+                                               (expected-id i64) (max-bytes i64)
+                                               (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DnsQueryOutcome DnsChainTtlEvidence) str)
+    (cond
+      ((and (not (fx= want-qtype 1)) (not (fx= want-qtype 28))) (res/Err "ERR_ARG"))
+      ((and (fx= want-qtype 28) (null v6-norm-fn)) (res/Err "ERR_NOSYS"))
+      (t
+       (match (parse-nonroot-qname qname)
+         ((res/Err e) (res/Err e))
+         ((res/Ok qname-dn)
+          (if (or (fx<= max-bytes 0) (fx> (len wire) max-bytes))
+            (res/Err (abi/net-err-proto))
+            (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
+              ((res/Err _e) (res/Err (abi/net-err-proto)))
+              ((res/Ok msg)
+               (let ((hdr (dns/dnsmessage-header msg)))
+                 (cond
+                   ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                   ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                   ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                    (res/Err (abi/net-err-proto)))
+                   (t (walk-outcome-chain-ev-v3 (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                                want-qtype 0 -1 (os-net-dns-ttl-evidence-empty)
+                                                (fx= (dns/dnsheader-rcode hdr)
+                                                     (dns/dns-rcode-nxdomain))
+                                                v6-norm-fn))))))))))))
+
+  ;; Validate a DoH response (4,096 B cap, ID unchecked) retaining per-RR DnsChainTtlEvidence.
+  (def os-net-dns-validate-doh-with-ev ((wire str) (qname str) (want-qtype i64)
+                                        (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DnsQueryOutcome DnsChainTtlEvidence) str)
+    (os-net-dns-validate-outcome-with-ev-v3 wire qname want-qtype nil 0
+                                            (os-net-dns-doh-max-bytes) v6-norm-fn)))

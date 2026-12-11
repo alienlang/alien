@@ -49,7 +49,8 @@
     netpolicy-profile netpolicy-backend netpolicy-global-flags
     netpolicy-aosp1-digest netpolicy-ca-bundle-digest netpolicy-domains
     netpolicy-interfaces netpolicy-resolvers netpolicy-pinsets
-    netpolicy-hostmap netpolicy-grants netpolicy-v6-ext os-net-policy-ver netpolicy-allow-hal-admin-resume-p
+    netpolicy-hostmap netpolicy-grants netpolicy-v6-ext os-net-policy-ver
+    netpolicy-allow-hal-admin-resume-p netpolicy-allow-h2-alpn-p
     ;; Helper constructors
     os-net-ipv4-bytes os-net-zero-digest32 os-net-hex-to-bytes
     ;; Codec & fail-closed validator V1..V15 (sections 9.1, 9.2)
@@ -270,6 +271,9 @@
   ;; True iff NetPolicy has v6_ext_flags bit 7 (allow_hal_admin_resume, V24) set.
   (def netpolicy-allow-hal-admin-resume-p ((p NetPolicy)) -> bool
     (let ((ext (netpolicy-v6-ext p))) (and (not (null ext)) (not (fx= (fxand (v6/netpolicyv6ext-v6-ext-flags ext) (v6/V6FLAG-ALLOW-HAL-ADMIN-RESUME)) 0)))))
+  ;; True iff NetPolicy has v6_ext_flags bit 3 (allow_h2_alpn, V22) set.
+  (def netpolicy-allow-h2-alpn-p ((p NetPolicy)) -> bool
+    (let ((ext (netpolicy-v6-ext p))) (and (not (null ext)) (not (fx= (fxand (v6/netpolicyv6ext-v6-ext-flags ext) (v6/V6FLAG-ALLOW-H2-ALPN)) 0)))))
   ;; Compute total canonical wire version ver(policy) in {3, 4, 5, 6} (v3 Section 2.1, awl-1 v5).
   (def os-net-policy-ver ((p NetPolicy)) -> i64
     (if (os-net-policy-is-v5-p p)
