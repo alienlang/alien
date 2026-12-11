@@ -137,3 +137,20 @@ python3 -m http.server 8080 --directory examples/media/studio
 ./build/alien-run --lib-dir lib examples/media/render_showcase_gif.aln
 ./build/alien-run --lib-dir lib examples/media/render_showcase_gif.aln --check
 ```
+
+## 8. Performance Highlights, Wasm32 Footprint, and Verified Ceilings
+
+- **Wasm32 Zero-Import Footprint (`--wasm-strip --wasm-compact`, 49 promoted parity modules):**
+  - Decode-only (`alien_media_decode.wasm`, 20 exports, 0 imports): **651,841 B** raw / **254,811 B** (`248.8 KiB`) `gzip -9n` (enforced under `256,000 B` / `250 KiB` gzip).
+  - Full (`alien_media_full.wasm`, 26 exports, 0 imports): **1,347,014 B** raw / **530,606 B** (`518.2 KiB`) `gzip -9n`.
+- **Headline 23-Row Benchmark Wins (`alien-media-bench/3`, `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, `Wuffs v0.4`):**
+  - **PNG Encode (4/4 faster than `libpng` with smaller files):** `143.22 ms` vs `303.37 ms` (**2.12x** faster on `gray_1920x1080.g8`), `405.56 ms` vs `833.85 ms` (**2.06x** on `photo_1920x1080.rgb`), `236.94 ms` vs `485.09 ms` (**2.05x** on `sticker_1024x1024.rgba`), and `35.07 ms` vs `40.28 ms` (**1.15x** on `ui_840x630.rgb`).
+  - **PNG Decode:** Beats both `libpng` and `Wuffs` on `gray1080_g8` (`22.28 ms` vs `26.76 ms` / `29.00 ms`, **1.20x–1.30x** faster) and `ui840_rgb8` (`4.91 ms` vs `6.15 ms` / `5.00 ms`), and beats `libpng` on `ui840_rgba8` (`6.24 ms` vs `7.89 ms`).
+  - **VP8L Encode:** Beats `libwebp -m 0` on `ui_840x630.rgba` (`21.87 ms` vs `22.24 ms`) and beats `libwebp -m 6` across all 3 rows by **3.0x–8.5x**.
+  - **Scaled JPEG Thumbnails (`1920x1080` baseline Q75):** `24.38 ms` at `1/1`, `19.40 ms` at `1/2` (4x less output RAM), `16.03 ms` at `1/4` (16x less RAM), and `10.34 ms` at `1/8` (**2.37x** faster, 64x less RAM).
+- **Verified Architectural Ceilings on Remaining Trailing Rows (Profiled via `perf record`):**
+  - **JPEG Decode (`37.07 ms` vs `libjpeg-turbo` AVX2 `7.44 ms` / portable-C `18.88 ms`) & Encode (`41.94 ms` vs `libjpeg-turbo-fast` `6.53 ms` / `opt` `14.39 ms`):** Per-block R5 FDCT/IDCT calls and pure-Alien Huffman entropy coding (`base-ac-reg` 14.4%, `tok-ac-fast!` 12.8%, `emit-tok-chunk!` 7.3%) sit at the scalar entropy + single-block FFI boundary; closing the remaining gap to hand-written AVX2 assembly requires batched MCU-row SIMD entropy+DCT+color fusion.
+  - **VP8 Lossy Decode (`68.73 ms` vs `libwebp` `20.36 ms`) & VP8L Lossless Decode (`75.75 ms` vs `47.02 ms`):** All 14 VP8L predictor modes (`0..13`) and VP8 loop filters run in hardware SIMD; remaining time is bounded by pure-Alien boolean range decoding (`parse-mb-blocks-fast!`, ~37%) and LZ77/Huffman pixel-stream decoding (`fast-lit-cc-ca`, ~21%).
+  - **Indexed PNG `ui840_pal8` (`3.24 ms` vs `Wuffs` `1.00 ms`):** Bounded by pure-Alien zlib inflate (`deflate/inf-codes`) vs Wuffs's hand-tuned 64-bit fast-inflate state machine.
+  - Full live charts and methodology live in [`docs/benchmarks.md`](benchmarks.md) and [`bench/media/README.md`](../bench/media/README.md).
+
