@@ -85,6 +85,9 @@ _Static_assert(A64_U_LO < A64_U_ELF_HI && A64_U_ELF_HI <= A64_U_HEAP_LO &&
                A64_U_HEAP_LO < A64_U_HEAP_HI && A64_U_HEAP_HI <= A64_U_STACK_PG_VA &&
                A64_U_STACK_PG_VA + A64_PG_SZ == A64_U_HI,
                "EL0 ELF, heap, and stack windows must be pairwise disjoint");
+_Static_assert(A64_DOM_NIC <= A64_IPC_SRC_DOM_MASK &&
+               A64_MAX_DOM_GEN == ((1ULL << (64U - A64_IPC_SRC_GEN_SHIFT)) - 1ULL),
+               "IPC source-identity packing must fit all allowed domain IDs and 52-bit generations");
 
 /* ---- Kernel globals & non-DMA Stage-1 verification/snapshot buffers ---- */
 uint64_t g_boot_flags = G_A64_BOOT_INFO_FLAG_CAPSTONE;
@@ -127,6 +130,7 @@ _Static_assert(A64_MLDSA65_SCRATCH_BYTES >= A64_MLDSA65_SCRATCH_MIN,
 static uint8_t g_dom_ram_pool[A64_MAX_SNAPS][A64_DOM_MAX_PAGES * A64_PG_SZ] __attribute__((aligned(4096)));
 
 #ifdef A64_HOST_TEST
+uint32_t g_host_ipc_wait_blocked_cnt = 0U;
 static const a64_boot_info_t *g_host_boot_info = NULL;
 static a64_host_hook_fn_t g_host_floor_pre_write_hook = NULL;
 
@@ -150,6 +154,7 @@ void a64_host_reset_kernel_state(void) {
   memset(g_dom_ram_pool, 0, sizeof(g_dom_ram_pool));
   memset(a64_pq_scratch, 0, sizeof(a64_pq_scratch));
   memset(g_host_tlbi_asid_cnt, 0, sizeof(g_host_tlbi_asid_cnt));
+  g_host_ipc_wait_blocked_cnt = 0U;
   memset(&g_el1_fatal_fault, 0, sizeof(g_el1_fatal_fault));
   g_health_state = HEALTH_LIVE;
   g_health_dirty = 0U;
@@ -844,6 +849,12 @@ int64_t a64_spawn_certified_domain(uint32_t dom_id) {
 
   a64_dom_t *d = &g_doms[slot];
   memset(d, 0, sizeof(*d));
+  for (uint32_t q = 0U; q < A64_IPC_Q_CAP; q++) {
+    d->ipc_q[q].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+  }
+  for (uint32_t r = 0U; r < ST_ND; r++) {
+    d->ipc_rep_slot[r].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+  }
   d->used = 1U;
   d->d_state = DS_RUNNABLE;
   d->dom_id = dom_id;
@@ -917,6 +928,11 @@ int a64_domain_reap_cut2(uint32_t slot) {
     d->move_slot_pa[m] = 0ULL;
     d->move_slot_va[m] = 0ULL;
   }
+  d->ipc_q_head = 0U;
+  d->ipc_q_cnt = 0U;
+  memset(d->ipc_q, 0, sizeof(d->ipc_q));
+  memset(d->ipc_rep_valid, 0, sizeof(d->ipc_rep_valid));
+  memset(d->ipc_rep_slot, 0, sizeof(d->ipc_rep_slot));
   memset(d->caps, 0, sizeof(d->caps));
   a64_mmu_clear_dom_tables(slot);
   a64_tlbi_asid(slot);
@@ -934,6 +950,16 @@ int a64_domain_reap_cut2(uint32_t slot) {
           g_doms[j].move_slot_owner_gen[m] = 0ULL;
           g_doms[j].move_slot_pa[m] = 0ULL;
           g_doms[j].move_slot_va[m] = 0ULL;
+          for (uint32_t q = 0U; q < A64_IPC_Q_CAP; q++) {
+            if (g_doms[j].ipc_q[q].move_slot_idx == (uint8_t)m) {
+              g_doms[j].ipc_q[q].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+            }
+          }
+          for (uint32_t r = 0U; r < ST_ND; r++) {
+            if (g_doms[j].ipc_rep_slot[r].move_slot_idx == (uint8_t)m) {
+              g_doms[j].ipc_rep_slot[r].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+            }
+          }
         }
       }
     }
@@ -1405,13 +1431,88 @@ void a64_el1_fatal_fault(uint64_t esr, uint64_t far, uint64_t elr) {
   a64_el1_psci_system_off();
 }
 
+/* Closed-world CAPSTONE-A64-V1 IPC route permission matrix (forbids self-send and unauthorized edges). */
+static int a64_ipc_route_allowed(uint32_t src_dom, uint64_t dst_dom, int is_reply) {
+  if (src_dom == 0U || dst_dom == 0ULL || dst_dom > A64_IPC_SRC_DOM_MASK ||
+      (uint64_t)src_dom == dst_dom) {
+    return 0;
+  }
+  uint32_t dst = (uint32_t)dst_dom;
+  if (!is_reply) {
+    if (src_dom == A64_DOM_INIT) {
+      return (dst == A64_DOM_FILES || dst == A64_DOM_BLK || dst == A64_DOM_NIC) ? 1 : 0;
+    }
+    if (src_dom == A64_DOM_FILES) {
+      return (dst == A64_DOM_BLK || dst == A64_DOM_NIC) ? 1 : 0;
+    }
+    return 0;
+  }
+  /* Replies strictly follow the reverse of allowed request edges. */
+  if (src_dom == A64_DOM_FILES) {
+    return (dst == A64_DOM_INIT) ? 1 : 0;
+  }
+  if (src_dom == A64_DOM_BLK || src_dom == A64_DOM_NIC) {
+    return (dst == A64_DOM_INIT || dst == A64_DOM_FILES) ? 1 : 0;
+  }
+  return 0;
+}
+
+static int a64_ipc_src_valid(uint32_t src_dom, uint64_t src_gen) {
+  return (src_dom != 0U && src_dom <= A64_IPC_SRC_DOM_MASK &&
+          src_gen != 0ULL && src_gen <= A64_MAX_DOM_GEN) ? 1 : 0;
+}
+
+static int64_t a64_ipc_enqueue_req_locked(a64_dom_t *dst, uint64_t msg,
+                                          uint32_t src_dom, uint64_t src_gen,
+                                          uint8_t move_slot_idx) {
+  if (dst == NULL || !a64_ipc_src_valid(src_dom, src_gen)) {
+    return AOS_EINVAL;
+  }
+  if (dst->ipc_q_cnt >= A64_IPC_Q_CAP) {
+    return AOS_EBUSY;
+  }
+  uint32_t tail = (dst->ipc_q_head + dst->ipc_q_cnt) % A64_IPC_Q_CAP;
+  dst->ipc_q[tail].msg = msg;
+  dst->ipc_q[tail].src_word = A64_IPC_SRC_PACK(src_dom, src_gen);
+  dst->ipc_q[tail].move_slot_idx = move_slot_idx;
+  dst->ipc_q_cnt++;
+  return AOS_OK;
+}
+
+static int64_t a64_ipc_put_rep_locked(a64_dom_t *dst, uint32_t src_slot, uint64_t msg,
+                                      uint32_t src_dom, uint64_t src_gen,
+                                      uint8_t move_slot_idx) {
+  if (dst == NULL || src_slot >= ST_ND || !a64_ipc_src_valid(src_dom, src_gen)) {
+    return AOS_EINVAL;
+  }
+  if (dst->ipc_rep_valid[src_slot] != 0U &&
+      dst->ipc_rep_slot[src_slot].move_slot_idx < 8U) {
+    return AOS_EBUSY;
+  }
+  dst->ipc_rep_slot[src_slot].msg = msg;
+  dst->ipc_rep_slot[src_slot].src_word = A64_IPC_SRC_PACK(src_dom, src_gen);
+  dst->ipc_rep_slot[src_slot].move_slot_idx = move_slot_idx;
+  dst->ipc_rep_valid[src_slot] = 1U;
+  return AOS_OK;
+}
+
 /* M2 + L-8c: Lock-protected EL0 IPC page move restricted strictly to mapped, writable, non-exec
- * Normal pages in [A64_U_HEAP_LO, A64_U_HEAP_HI), tracking/transferring or scrubbing the moved PA.
- * Acquires g_frame_lock -> g_sched_lock (matching Cut-2 lock order) to serialize with cut1_end_locked. */
+ * Normal pages in [A64_U_HEAP_LO, A64_U_HEAP_HI), tracking/transferring or scrubbing the moved PA
+ * and stamping authenticated (src_dom, src_gen) into the destination request queue or per-sender
+ * reply slot. Acquires g_frame_lock -> g_sched_lock (matching Cut-2 lock order). */
 static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
-                                      uint64_t dst_dom_id, uint64_t page_va) {
+                                      uint64_t dst_dom_id, uint64_t msg,
+                                      uint64_t page_va, uint64_t flags) {
   if (caller_slot >= ST_ND) {
     return AOS_EFAULT;
+  }
+  if ((msg >> 63) != 0ULL) {
+    return AOS_EINVAL;
+  }
+  int is_reply = ((flags & A64_IPC_F_REPLY) != 0ULL) ? 1 : 0;
+  int msg_is_reply = ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL) ? 1 : 0;
+  if (dst_dom_id != 0ULL && is_reply != msg_is_reply) {
+    return AOS_EINVAL;
   }
   if ((page_va & (A64_PG_SZ - 1ULL)) != 0ULL) {
     return AOS_EINVAL;
@@ -1453,6 +1554,16 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
   uint32_t dst_slot = ST_ND;
   uint32_t dst_ms = 8U;
   if (dst_dom_id != 0ULL) {
+    if (!a64_ipc_route_allowed(caller->dom_id, dst_dom_id, is_reply)) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EPERM;
+    }
+    if (!a64_ipc_src_valid(caller->dom_id, caller->dom_gen)) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EINVAL;
+    }
     for (uint32_t s = 0U; s < ST_ND; s++) {
       if (s != caller_slot && g_doms[s].used && a64_dom_state_is_live(g_doms[s].d_state) &&
           g_doms[s].ipc_closed == 0U && (uint64_t)g_doms[s].dom_id == dst_dom_id) {
@@ -1464,6 +1575,17 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
       a64_spin_unlock(&g_sched_lock);
       a64_spin_unlock(&g_frame_lock);
       return AOS_ESTALE;
+    }
+    if (!is_reply && g_doms[dst_slot].ipc_q_cnt >= A64_IPC_Q_CAP) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EBUSY;
+    }
+    if (is_reply && g_doms[dst_slot].ipc_rep_valid[caller_slot] != 0U &&
+        g_doms[dst_slot].ipc_rep_slot[caller_slot].move_slot_idx < 8U) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EBUSY;
     }
     for (uint32_t i = 0U; i < 8U; i++) {
       if (g_doms[dst_slot].move_slot_state[i] == MOVE_SLOT_FREE) {
@@ -1516,8 +1638,15 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
     dst->move_slot_owner_gen[dst_ms] = dst->dom_gen;
     dst->move_slot_pa[dst_ms] = moved_pa;
     dst->move_slot_va[dst_ms] = page_va;
+    if (is_reply) {
+      (void)a64_ipc_put_rep_locked(dst, caller_slot, msg, caller->dom_id, caller->dom_gen,
+                                   (uint8_t)dst_ms);
+    } else {
+      (void)a64_ipc_enqueue_req_locked(dst, msg, caller->dom_id, caller->dom_gen,
+                                       (uint8_t)dst_ms);
+    }
   } else if (moved_pa != 0ULL) {
-    /* Unaddressed/reply move: scrub and release immediately so the page is never silently leaked. */
+    /* Unaddressed move: scrub and release immediately so the page is never silently leaked. */
     memset((void *)(uintptr_t)A64_PA_TO_KVA(moved_pa), 0, A64_PG_SZ);
   }
 
@@ -1533,7 +1662,223 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
   if (others != 0ULL) {
     a64_gicv3_send_sgi0(others);
   }
+  a64_cpu_sev();
   return AOS_OK;
+}
+
+/* Lock-protected message-only IPC send enforcing closed-world route permissions, reply-bit
+ * consistency, g_frame_lock -> g_sched_lock serialization, and loaded_gen != 0 ABA checks. */
+static int64_t a64_ipc_send_msg(uint32_t cpu, uint32_t caller_slot,
+                                uint64_t dst_dom_id, uint64_t msg, uint64_t flags) {
+  if (caller_slot >= ST_ND) {
+    return AOS_EPERM;
+  }
+  if (dst_dom_id == 0ULL || (msg >> 63) != 0ULL) {
+    return AOS_EINVAL;
+  }
+  int is_reply = ((flags & A64_IPC_F_REPLY) != 0ULL) ? 1 : 0;
+  int msg_is_reply = ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL) ? 1 : 0;
+  if (is_reply != msg_is_reply) {
+    return AOS_EINVAL;
+  }
+  a64_spin_lock(&g_frame_lock);
+  a64_spin_lock(&g_sched_lock);
+  a64_dom_t *caller = &g_doms[caller_slot];
+  if (!caller->used || !a64_dom_state_is_live(caller->d_state) ||
+      caller->ipc_closed != 0U || g_percpu[cpu].loaded_gen == 0ULL ||
+      g_percpu[cpu].loaded_gen != caller->dom_gen) {
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+    return AOS_ESTALE;
+  }
+  if (!a64_ipc_route_allowed(caller->dom_id, dst_dom_id, is_reply)) {
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+    return AOS_EPERM;
+  }
+  uint32_t dst_slot = ST_ND;
+  for (uint32_t s = 0U; s < ST_ND; s++) {
+    if (s != caller_slot && g_doms[s].used && a64_dom_state_is_live(g_doms[s].d_state) &&
+        g_doms[s].ipc_closed == 0U && (uint64_t)g_doms[s].dom_id == dst_dom_id) {
+      dst_slot = s;
+      break;
+    }
+  }
+  if (dst_slot >= ST_ND) {
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+    return AOS_ESTALE;
+  }
+  int64_t rc = is_reply
+                 ? a64_ipc_put_rep_locked(&g_doms[dst_slot], caller_slot, msg,
+                                          caller->dom_id, caller->dom_gen, A64_IPC_NO_MOVE_SLOT)
+                 : a64_ipc_enqueue_req_locked(&g_doms[dst_slot], msg,
+                                              caller->dom_id, caller->dom_gen, A64_IPC_NO_MOVE_SLOT);
+  a64_spin_unlock(&g_sched_lock);
+  a64_spin_unlock(&g_frame_lock);
+  if (rc == AOS_OK) {
+    a64_cpu_sev();
+  }
+  return rc;
+}
+
+static uint64_t a64_ipc_pick_rx_va_locked(const a64_dom_t *caller, uint64_t hint_va, uint64_t orig_va) {
+  if (caller == NULL || caller->l3_pt == NULL) {
+    return 0ULL;
+  }
+  if (hint_va >= A64_U_HEAP_LO && hint_va < A64_U_HEAP_HI && (hint_va & (A64_PG_SZ - 1ULL)) == 0ULL) {
+    int64_t cls = a64_mmu_classify_page(caller->l3_pt, hint_va);
+    if (cls == 0LL || cls == -2LL) {
+      return hint_va;
+    }
+  }
+  if (orig_va >= A64_U_HEAP_LO && orig_va < A64_U_HEAP_HI && (orig_va & (A64_PG_SZ - 1ULL)) == 0ULL) {
+    int64_t cls = a64_mmu_classify_page(caller->l3_pt, orig_va);
+    if (cls == 0LL || cls == -2LL) {
+      return orig_va;
+    }
+  }
+  for (uint64_t va = A64_U_HEAP_LO; va < A64_U_HEAP_HI; va += A64_PG_SZ) {
+    int64_t cls = a64_mmu_classify_page(caller->l3_pt, va);
+    if (cls == 0LL || cls == -2LL) {
+      return va;
+    }
+  }
+  return 0ULL;
+}
+
+/* Lock-protected IPC receive (blocking=0 for SYS_IPC_RECV, blocking=1 for SYS_IPC_WAIT):
+ * want_reply_dom == 0 dequeues the next request from ipc_q (never replies);
+ * want_reply_dom != 0 dequeues the reply from ipc_rep_slot matching want_reply_dom (never requests).
+ * If the entry carries a published move page, maps it into caller->l3_pt and returns its VA in x2. */
+static int64_t a64_ipc_recv_msg(uint32_t cpu, uint32_t caller_slot,
+                                uint64_t want_reply_dom, uint64_t rx_va_hint,
+                                int blocking, uint64_t *out_x1, uint64_t *out_x2) {
+  if (out_x1 != NULL) {
+    *out_x1 = 0ULL;
+  }
+  if (out_x2 != NULL) {
+    *out_x2 = 0ULL;
+  }
+  if (caller_slot >= ST_ND) {
+    return AOS_EPERM;
+  }
+  if (want_reply_dom > A64_IPC_SRC_DOM_MASK) {
+    return AOS_EINVAL;
+  }
+  if (rx_va_hint != 0ULL) {
+    if ((rx_va_hint & (A64_PG_SZ - 1ULL)) != 0ULL) {
+      return AOS_EINVAL;
+    }
+    if (rx_va_hint < A64_U_HEAP_LO || rx_va_hint >= A64_U_HEAP_HI) {
+      return AOS_EFAULT;
+    }
+  }
+
+#ifdef A64_HOST_TEST
+  const uint32_t max_spins = 1U;
+#else
+  const uint32_t max_spins = blocking ? 4096U : 1U;
+#endif
+  for (uint32_t spin = 0U; spin < max_spins; spin++) {
+    a64_spin_lock(&g_frame_lock);
+    a64_spin_lock(&g_sched_lock);
+    a64_dom_t *caller = &g_doms[caller_slot];
+    if (!caller->used || !a64_dom_state_is_live(caller->d_state) ||
+        caller->ipc_closed != 0U || g_percpu[cpu].loaded_gen == 0ULL ||
+        g_percpu[cpu].loaded_gen != caller->dom_gen) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_ESTALE;
+    }
+
+    int found = 0;
+    a64_ipc_entry_t ent;
+    memset(&ent, 0, sizeof(ent));
+    ent.move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+    if (want_reply_dom == 0ULL) {
+      if (caller->ipc_q_cnt > 0U) {
+        ent = caller->ipc_q[caller->ipc_q_head];
+        memset(&caller->ipc_q[caller->ipc_q_head], 0, sizeof(caller->ipc_q[0]));
+        caller->ipc_q[caller->ipc_q_head].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+        caller->ipc_q_head = (caller->ipc_q_head + 1U) % A64_IPC_Q_CAP;
+        caller->ipc_q_cnt--;
+        found = 1;
+      }
+    } else {
+      for (uint32_t s = 0U; s < ST_ND; s++) {
+        if (caller->ipc_rep_valid[s] != 0U &&
+            (uint64_t)A64_IPC_SRC_DOM(caller->ipc_rep_slot[s].src_word) == want_reply_dom) {
+          ent = caller->ipc_rep_slot[s];
+          caller->ipc_rep_valid[s] = 0U;
+          memset(&caller->ipc_rep_slot[s], 0, sizeof(caller->ipc_rep_slot[0]));
+          caller->ipc_rep_slot[s].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+          found = 1;
+          break;
+        }
+      }
+    }
+
+    if (found) {
+      uint64_t mapped_va = 0ULL;
+      if (ent.move_slot_idx < 8U) {
+        uint32_t ms = (uint32_t)ent.move_slot_idx;
+        if (caller->move_slot_state[ms] == MOVE_SLOT_PUBLISHED &&
+            caller->move_slot_owner_gen[ms] == caller->dom_gen &&
+            caller->move_slot_pa[ms] != 0ULL) {
+          uint64_t dst_va = a64_ipc_pick_rx_va_locked(caller, rx_va_hint, caller->move_slot_va[ms]);
+          if (dst_va != 0ULL &&
+              a64_mmu_map_page(caller->l3_pt, dst_va, caller->asid, caller->move_slot_pa[ms],
+                               A64_PTE_F_USER | A64_PTE_F_W) == AOS_OK) {
+            mapped_va = dst_va;
+          } else {
+            memset((void *)(uintptr_t)A64_PA_TO_KVA(caller->move_slot_pa[ms]), 0, A64_PG_SZ);
+          }
+          caller->move_slot_state[ms] = MOVE_SLOT_FREE;
+          caller->move_slot_owner_gen[ms] = 0ULL;
+          caller->move_slot_pa[ms] = 0ULL;
+          caller->move_slot_va[ms] = 0ULL;
+        }
+      }
+      if (caller->d_state == DS_BLOCKED) {
+        caller->d_state = DS_RUNNING;
+      }
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      if (out_x1 != NULL) {
+        *out_x1 = ent.src_word;
+      }
+      if (out_x2 != NULL) {
+        *out_x2 = mapped_va;
+      }
+      return (int64_t)ent.msg;
+    }
+
+    if (!blocking) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EBUSY;
+    }
+    caller->d_state = DS_BLOCKED;
+#ifdef A64_HOST_TEST
+    g_host_ipc_wait_blocked_cnt++;
+    caller->d_state = DS_RUNNING;
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+    return AOS_EBUSY;
+#else
+    if (spin + 1U >= max_spins) {
+      caller->d_state = DS_RUNNING;
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EBUSY;
+    }
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+    a64_cpu_yield();
+#endif
+  }
+  return AOS_EBUSY;
 }
 
 void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
@@ -1550,6 +1895,7 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
 
   int64_t ret = AOS_ENOSYS;
   uint64_t out_x1 = 0ULL;
+  uint64_t out_x2 = 0ULL;
   if (nr < SYS_COUNT) {
     uint32_t cpu = a64_cpu_id();
     uint32_t caller_slot = g_percpu[cpu].loaded_slot;
@@ -1561,14 +1907,16 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
         if ((a3 & ~(A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY)) != 0ULL) {
           ret = AOS_EINVAL;
         } else if ((a3 & A64_IPC_F_MOVE_PAGE) != 0ULL) {
-          ret = a64_ipc_send_move_page(cpu, caller_slot, a0, a2);
+          ret = a64_ipc_send_move_page(cpu, caller_slot, a0, a1, a2, a3);
         } else {
-          ret = AOS_OK;
+          ret = a64_ipc_send_msg(cpu, caller_slot, a0, a1, a3);
         }
         break;
       case SYS_IPC_RECV:
+        ret = a64_ipc_recv_msg(cpu, caller_slot, a0, a1, 0, &out_x1, &out_x2);
+        break;
       case SYS_IPC_WAIT:
-        ret = AOS_OK;
+        ret = a64_ipc_recv_msg(cpu, caller_slot, a0, a1, 1, &out_x1, &out_x2);
         break;
       case SYS_DOMAIN_SPAWN:
       case SYS_DOMAIN_SPAWN_ELF:
@@ -1660,7 +2008,7 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
 
   tf->x[0] = (uint64_t)ret;
   tf->x[1] = out_x1;
-  tf->x[2] = 0ULL;
+  tf->x[2] = out_x2;
   tf->x[3] = 0ULL;
   tf->x[4] = 0ULL;
 }

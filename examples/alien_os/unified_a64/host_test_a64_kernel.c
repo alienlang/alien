@@ -9,14 +9,50 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Syscall hook satisfied for linked user_a64_files.c (-DA64_USER_UNIT_TEST). */
+/* Syscall hook satisfied for linked user_a64_files.c (-DA64_USER_UNIT_TEST).
+ * Simulates blk_drv IPC data-window reply population into g_fs_io_sec on OP_BLK_READ_4K. */
 static uint32_t g_host_files_svc_cnt = 0U;
+static const uint8_t *g_host_blk_reply_sec = NULL;
+static uint32_t g_host_blk_reply_err = 0U;
+static uint16_t g_host_blk_last_op = 0x0400U;
+static uint64_t g_host_blk_last_va = 0ULL;
+
 int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
-                          uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
-  (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+                          uint64_t a3, uint64_t a4, uint64_t a5,
+                          uint64_t *out_x1, uint64_t *out_x2) {
+  (void)a4; (void)a5;
   g_host_files_svc_cnt++;
   if (out_x1 != NULL) {
     *out_x1 = 0ULL;
+  }
+  if (out_x2 != NULL) {
+    *out_x2 = 0ULL;
+  }
+  if (nr == SYS_IPC_SEND_MOVE && a0 == (uint64_t)A64_DOM_BLK) {
+    uint16_t op = (uint16_t)(a1 & 0xffffU);
+    g_host_blk_last_op = op;
+    g_host_blk_last_va = 0ULL;
+    if (op == 0x0400U && a2 != 0ULL) {
+      if ((a3 & A64_IPC_F_MOVE_PAGE) == 0ULL) {
+        return AOS_EINVAL;
+      }
+      g_host_blk_last_va = a2;
+      if (g_host_blk_reply_sec != NULL && g_host_blk_reply_err == 0U) {
+        memcpy((uint8_t *)(uintptr_t)a2, g_host_blk_reply_sec, 4096U);
+      }
+    }
+    return 0LL;
+  }
+  if (nr == SYS_IPC_WAIT) {
+    if (out_x1 != NULL) {
+      *out_x1 = A64_IPC_SRC_PACK(A64_DOM_BLK, 1ULL);
+    }
+    if (out_x2 != NULL) {
+      *out_x2 = g_host_blk_last_va;
+    }
+    uint64_t oc = (g_host_blk_reply_err == 0U) ? A64_OUTCOME_COMMITTED : A64_OUTCOME_CLEAN_NONE;
+    return (int64_t)((1ULL << 62) | (uint64_t)g_host_blk_last_op |
+                     ((uint64_t)g_host_blk_reply_err << 16) | ((oc & 0xfULL) << 32));
   }
   return 0LL;
 }
@@ -35,7 +71,9 @@ extern uint32_t a64_files_aoskblk1_check(const uint8_t *sec, uint32_t sec_len,
                                          uint32_t *out_bseq, uint32_t *out_wctr);
 extern void     a64_files_state_init(void);
 extern uint32_t a64_files_get_dom_hwm(uint32_t dom_id);
+extern uint32_t a64_files_get_dom_eff_sinks(uint32_t dom_id);
 extern uint32_t a64_files_get_dom_last_sinks(uint32_t dom_id);
+extern uint8_t *a64_files_io_sec_buf(void);
 extern uint32_t a64_files_get_store_fenced(void);
 extern uint32_t a64_files_get_mounted(void);
 extern uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
@@ -52,6 +90,7 @@ extern uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_
 #define HT_OP_FS_CTL_SET_POL   0x0111U
 #define HT_OP_FS_CTL_FENCE     0x0112U
 #define HT_OP_FS_CTL_MOUNT     0x0113U
+#define HT_OP_NET_UDP_SEND     0x0300U
 #define HT_ERR_OK              0U
 #define HT_ERR_ARG             1U
 #define HT_ERR_RIGHTS          3U
@@ -62,6 +101,7 @@ extern uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_
 #define HT_ERR_LIMIT           18U
 #define HT_ERR_NOSYS           19U
 #define HT_ERR_CORRUPT         21U
+#define HT_ERR_DEV_FAULT       24U
 #define HT_ERR_AOSK_STALE      31U
 
 static uint64_t ht_pack_req(uint16_t op, uint16_t aux16, uint32_t arg30) {
@@ -289,8 +329,9 @@ static uint8_t *read_whole_file(const char *path, size_t *out_sz) {
   return buf;
 }
 
-static int64_t call_svc_with_gen(uint32_t caller_slot, uint64_t loaded_gen, uint64_t nr,
-                                 uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_x1) {
+static int64_t call_svc_with_gen_ex(uint32_t caller_slot, uint64_t loaded_gen, uint64_t nr,
+                                    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                                    uint64_t *out_x1, uint64_t *out_x2) {
   g_percpu[0].loaded_slot = caller_slot;
   g_percpu[0].loaded_gen = loaded_gen;
   a64_trap_frame_t tf;
@@ -304,17 +345,30 @@ static int64_t call_svc_with_gen(uint32_t caller_slot, uint64_t loaded_gen, uint
   if (out_x1 != NULL) {
     *out_x1 = tf.x[1];
   }
+  if (out_x2 != NULL) {
+    *out_x2 = tf.x[2];
+  }
   return (int64_t)tf.x[0];
 }
 
-static int64_t call_svc(uint32_t caller_slot, uint64_t nr, uint64_t a0, uint64_t a1,
-                        uint64_t a2, uint64_t a3, uint64_t *out_x1) {
+static int64_t call_svc_with_gen(uint32_t caller_slot, uint64_t loaded_gen, uint64_t nr,
+                                 uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_x1) {
+  return call_svc_with_gen_ex(caller_slot, loaded_gen, nr, a0, a1, a2, a3, out_x1, NULL);
+}
+
+static int64_t call_svc_ex(uint32_t caller_slot, uint64_t nr, uint64_t a0, uint64_t a1,
+                           uint64_t a2, uint64_t a3, uint64_t *out_x1, uint64_t *out_x2) {
   uint64_t lgen = (caller_slot < ST_ND) ? g_doms[caller_slot].dom_gen : 0ULL;
   if (caller_slot < ST_ND && g_doms[caller_slot].d_state == DS_RUNNABLE) {
     g_doms[caller_slot].d_state = DS_RUNNING;
     g_doms[caller_slot].loaded_cpu_mask |= 1ULL;
   }
-  return call_svc_with_gen(caller_slot, lgen, nr, a0, a1, a2, a3, out_x1);
+  return call_svc_with_gen_ex(caller_slot, lgen, nr, a0, a1, a2, a3, out_x1, out_x2);
+}
+
+static int64_t call_svc(uint32_t caller_slot, uint64_t nr, uint64_t a0, uint64_t a1,
+                        uint64_t a2, uint64_t a3, uint64_t *out_x1) {
+  return call_svc_ex(caller_slot, nr, a0, a1, a2, a3, out_x1, NULL);
 }
 
 static uint16_t rd16(const uint8_t *p, size_t off) {
@@ -946,28 +1000,28 @@ int main(int argc, char **argv) {
   uint32_t s12_files = (uint32_t)((uint64_t)h12_files >> 52);
 
   /* Reject .text (0x00400000) and EL0 stack page (0x005ff000), leaving their PTEs intact */
-  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       0x00400000ULL, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EFAULT,
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       0x00400000ULL, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_EFAULT,
               "M2: SYS_IPC_SEND_MOVE must reject .text VA (0x00400000) with AOS_EFAULT");
   TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, 0x00400000ULL) == 1LL,
               "M2: rejected .text VA must remain validly mapped");
-  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       A64_U_STACK_PG_VA, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EFAULT,
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       A64_U_STACK_PG_VA, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_EFAULT,
               "M2: SYS_IPC_SEND_MOVE must reject stack VA (0x005ff000) with AOS_EFAULT");
   TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_STACK_PG_VA) == 1LL,
               "M2: rejected stack VA must remain validly mapped");
-  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       A64_U_HEAP_LO + 16ULL, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EINVAL,
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       A64_U_HEAP_LO + 16ULL, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_EINVAL,
               "M2: SYS_IPC_SEND_MOVE must reject misaligned heap VA with AOS_EINVAL");
-  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       A64_U_HEAP_LO + 4ULL * A64_PG_SZ, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EFAULT,
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       A64_U_HEAP_LO + 4ULL * A64_PG_SZ, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_EFAULT,
               "M2: SYS_IPC_SEND_MOVE must reject unmapped heap VA with AOS_EFAULT");
 
   /* Valid mapped writable heap page moves cleanly to files(3) and tracks transferred PA */
   TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_HEAP_LO) == 1LL,
               "M2: initial heap page A64_U_HEAP_LO must be mapped");
-  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK,
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_OK,
               "M2: SYS_IPC_SEND_MOVE must succeed on valid mapped writable heap page");
   TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_HEAP_LO) == -2LL,
               "M2: moved heap page must be tombstoned in sender L3 PT");
@@ -976,14 +1030,14 @@ int main(int argc, char **argv) {
               g_doms[s12_files].move_slot_va[0] == A64_U_HEAP_LO &&
               g_doms[s12_blk].move_inflight_cnt == 0U,
               "L-8c: moved PA must be tracked/transferred into receiver without leaking");
-  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_ESTALE,
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_ESTALE,
               "M2: double-move of tombstoned heap page must return AOS_ESTALE");
 
   /* Closed IPC caller must be rejected without tombstoning second heap page */
   g_doms[s12_blk].ipc_closed = 1U;
-  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       A64_U_HEAP_LO + A64_PG_SZ, A64_IPC_F_MOVE_PAGE, NULL) == AOS_ESTALE,
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       A64_U_HEAP_LO + A64_PG_SZ, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_ESTALE,
               "M2: ipc_closed caller must be rejected on SYS_IPC_SEND_MOVE");
   TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_HEAP_LO + A64_PG_SZ) == 1LL,
               "M2: second heap page must remain mapped after ipc_closed rejection");
@@ -1089,9 +1143,9 @@ int main(int argc, char **argv) {
   TEST_ASSERT(nic_heap_pa != 0ULL, "M1: nic initial heap page PA must be non-zero");
   memset((void *)(uintptr_t)A64_PA_TO_KVA(nic_heap_pa), 0xa5, A64_PG_SZ);
 
-  /* nic(46) moves heap page X to files(3) */
-  TEST_ASSERT(call_svc(s15_nic, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
-                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK,
+  /* nic(46) moves heap page X to files(3) via reply page-move */
+  TEST_ASSERT(call_svc(s15_nic, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY,
+                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_OK,
               "M1: nic -> files IPC move page X failed");
   TEST_ASSERT(g_doms[s15_files].move_slot_state[0] == MOVE_SLOT_PUBLISHED &&
               g_doms[s15_files].move_slot_pa[0] == nic_heap_pa,
@@ -1510,8 +1564,10 @@ int main(int argc, char **argv) {
   aosk_sec[0x0a] = 0U;
   wr64(aosk_sec, 0x10U, 20ULL);
   wr64(aosk_sec, 0x18U, 15ULL);
+  g_host_blk_reply_sec = aosk_sec;
+  g_host_blk_reply_err = HT_ERR_OK;
   TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_READ, 3U, 3U | (0U << 28)),
-                                   aosk_sec, 4096U, &f_rep, &f_sinks) == HT_ERR_OK &&
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK &&
               f_sinks == 0x01U && (ht_rep_val24(f_rep) >> 16) == 0x01U &&
               a64_files_get_dom_last_sinks(A64_DOM_INIT) == 0x01U &&
               a64_files_get_dom_hwm(A64_DOM_INIT) == 2U,
@@ -1522,7 +1578,7 @@ int main(int argc, char **argv) {
   wr64(aosk_sec, 0x10U, 77ULL);
   wr64(aosk_sec, 0x18U, 77ULL);
   TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_READ, 3U, 4U),
-                                   aosk_sec, 4096U, &f_rep, NULL) == HT_ERR_RIGHTS,
+                                   NULL, 0U, &f_rep, NULL) == HT_ERR_RIGHTS,
               "H1: per-domain dom_sinks_ceil[INIT]=0x01 must deny obj 4 (sinks=0x05)");
   /* M1: Per-domain isolation (FILES gen 1 hwm=0) + INIT respawn gen=2 reset + stale gen=1 reject */
   TEST_ASSERT(a64_files_get_dom_hwm(A64_DOM_FILES) == 0U &&
@@ -1540,8 +1596,9 @@ int main(int argc, char **argv) {
   wr64(aosk_sec, 0x10U, 76ULL);
   wr64(aosk_sec, 0x18U, 76ULL);
   TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 2ULL, ht_pack_req(HT_OP_FS_READ, 3U, 2U),
-                                   aosk_sec, 4096U, &f_rep, &f_sinks) == HT_ERR_AOSK_STALE,
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_AOSK_STALE,
               "M2: live READ of fresh-ptr obj 2 with stale fgen must return CAP_ERR_AOSK_STALE");
+  g_host_blk_reply_sec = NULL;
 
   /* ---- Test 19: 64-bit SYS_DOMAIN_SPAWN_CERT truncation & per-CPU loaded_gen ABA checks ---- */
   a64_host_reset_kernel_state();
@@ -1596,6 +1653,217 @@ int main(int argc, char **argv) {
               "19b: zero loaded_gen must return AOS_ESTALE on SYS_IPC_SEND_MOVE");
   TEST_ASSERT(g_frame_lock.locked == 0U && g_sched_lock.locked == 0U && g_permit_lock.locked == 0U,
               "19c: all kernel spinlocks must be unlocked after stale/valid syscall paths");
+
+  /* ---- Test 20 (W28 H1..H3, M1..M3, L1..L5): real kernel IPC route/reply isolation,
+   * blocking SYS_IPC_WAIT vs non-blocking SYS_IPC_RECV, live end-to-end heap page-move
+   * + SYS_BLK_IO(READ) sector read, and domain taint sink intersection ---- */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 20: clean boot failed");
+  int64_t h20_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  int64_t h20_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  int64_t h20_nic = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h20_blk >= 0LL && h20_files >= 0LL && h20_nic >= 0LL, "Test 20: spawn blk/files/nic failed");
+  uint32_t s20_blk = (uint32_t)((uint64_t)h20_blk >> 52);
+  uint32_t s20_files = (uint32_t)((uint64_t)h20_files >> 52);
+  uint32_t s20_nic = (uint32_t)((uint64_t)h20_nic >> 52);
+  uint64_t g20_init = g_doms[0].dom_gen;
+  uint64_t g20_blk = g_doms[s20_blk].dom_gen;
+  uint64_t g20_files = g_doms[s20_files].dom_gen;
+  uint64_t g20_nic1 = g_doms[s20_nic].dom_gen;
+
+  /* H-1 & L-5: Empty SYS_IPC_RECV is non-blocking (blocked_cnt unchanged); SYS_IPC_WAIT takes blocking path */
+  uint64_t ipc_x1 = 0xdeadbeefULL;
+  uint64_t ipc_x2 = 0xdeadbeefULL;
+  uint32_t blk_cnt_before = g_host_ipc_wait_blocked_cnt;
+  TEST_ASSERT(call_svc_ex(s20_files, SYS_IPC_RECV, 0ULL, 0ULL, 0ULL, 0ULL, &ipc_x1, &ipc_x2) == AOS_EBUSY &&
+              ipc_x1 == 0ULL && ipc_x2 == 0ULL && g_host_ipc_wait_blocked_cnt == blk_cnt_before,
+              "L-5: empty SYS_IPC_RECV must return AOS_EBUSY without blocking");
+  ipc_x1 = 0xdeadbeefULL;
+  TEST_ASSERT(call_svc_ex(s20_files, SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, &ipc_x1, &ipc_x2) == AOS_EBUSY &&
+              ipc_x1 == 0ULL && ipc_x2 == 0ULL && g_host_ipc_wait_blocked_cnt == blk_cnt_before + 1U,
+              "H-1/L-5: empty SYS_IPC_WAIT must enter blocking path and return AOS_EBUSY with x1=0");
+
+  /* M-3: loaded_gen == 0 rejected with AOS_ESTALE on message-only send and recv */
+  uint64_t req20 = ht_pack_req(HT_OP_FS_READ, 3U, 2U);
+  TEST_ASSERT(call_svc_with_gen(0U, 0ULL, SYS_IPC_SEND_MOVE, A64_DOM_FILES, req20, 0ULL, 0ULL, NULL) == AOS_ESTALE &&
+              call_svc_with_gen(s20_files, 0ULL, SYS_IPC_RECV, 0ULL, 0ULL, 0ULL, 0ULL, &ipc_x1) == AOS_ESTALE,
+              "M-3: loaded_gen == 0 must return AOS_ESTALE on a64_ipc_send_msg / a64_ipc_recv_msg");
+
+  /* M-2 & L-3: Closed-world IPC route matrix denies unauthorized requests & self-send with AOS_EPERM */
+  TEST_ASSERT(call_svc(s20_nic, SYS_IPC_SEND_MOVE, A64_DOM_FILES, req20, 0ULL, 0ULL, NULL) == AOS_EPERM &&
+              call_svc(s20_nic, SYS_IPC_SEND_MOVE, A64_DOM_BLK, req20, 0ULL, 0ULL, NULL) == AOS_EPERM &&
+              call_svc(s20_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, req20, 0ULL, 0ULL, NULL) == AOS_EPERM &&
+              call_svc(s20_blk, SYS_IPC_SEND_MOVE, A64_DOM_NIC, req20, 0ULL, 0ULL, NULL) == AOS_EPERM &&
+              call_svc(s20_files, SYS_IPC_SEND_MOVE, A64_DOM_INIT, req20, 0ULL, 0ULL, NULL) == AOS_EPERM &&
+              call_svc(s20_files, SYS_IPC_SEND_MOVE, A64_DOM_FILES, req20, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "M-2/L-3: unauthorized IPC request edges and self-send must return AOS_EPERM");
+
+  /* H-2: Mismatched A64_IPC_F_REPLY vs A64_IPC_MSG_IS_REPLY returns AOS_EINVAL; replies never enter ipc_q */
+  uint64_t nic_rep20 = A64_IPC_MSG_IS_REPLY | (uint64_t)HT_OP_NET_UDP_SEND;
+  TEST_ASSERT(call_svc(s20_nic, SYS_IPC_SEND_MOVE, A64_DOM_FILES, req20, 0ULL, A64_IPC_F_REPLY, NULL) == AOS_EINVAL &&
+              call_svc(0U, SYS_IPC_SEND_MOVE, A64_DOM_FILES, nic_rep20, 0ULL, 0ULL, NULL) == AOS_EINVAL,
+              "H-2: reply flag / A64_IPC_MSG_IS_REPLY mismatch must return AOS_EINVAL");
+  TEST_ASSERT(call_svc(s20_nic, SYS_IPC_SEND_MOVE, A64_DOM_FILES, nic_rep20, 0ULL, A64_IPC_F_REPLY, NULL) == AOS_OK,
+              "H-2: nic -> files reply must succeed into per-sender reply slot");
+  TEST_ASSERT(call_svc(s20_files, SYS_IPC_RECV, 0ULL, 0ULL, 0ULL, 0ULL, &ipc_x1) == AOS_EBUSY,
+              "H-2: nic reply must NEVER appear in files request queue (prevents infinite ping-pong)");
+  TEST_ASSERT(call_svc(s20_files, SYS_IPC_RECV, A64_DOM_NIC, 0ULL, 0ULL, 0ULL, &ipc_x1) == (int64_t)nic_rep20 &&
+              A64_IPC_SRC_DOM(ipc_x1) == A64_DOM_NIC && A64_IPC_SRC_GEN(ipc_x1) == g20_nic1,
+              "H-2: files reply receive from NIC must return exact reply and (A64_DOM_NIC, g20_nic1)");
+
+  /* Real SYS_IPC_SEND_MOVE from init(2) -> files(3) stamps (A64_DOM_INIT, g20_init) on SYS_IPC_WAIT */
+  TEST_ASSERT(call_svc(0U, SYS_IPC_SEND_MOVE, A64_DOM_FILES, req20, 0ULL, 0ULL, NULL) == AOS_OK,
+              "L-new-1: message-only SYS_IPC_SEND_MOVE init -> files failed");
+  ipc_x1 = 0ULL;
+  int64_t got20 = call_svc(s20_files, SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, &ipc_x1);
+  TEST_ASSERT(got20 == (int64_t)req20 &&
+              A64_IPC_SRC_DOM(ipc_x1) == A64_DOM_INIT &&
+              A64_IPC_SRC_GEN(ipc_x1) == g20_init && g20_init >= 1ULL,
+              "L-new-1: SYS_IPC_WAIT must return exact msg and canonical A64_IPC_SRC_PACK(src_dom, src_gen)");
+
+  /* Reap & respawn nic(46): reply from respawned nic stamps new higher src_gen > g20_nic1 */
+  a64_spin_lock(&g_sched_lock);
+  TEST_ASSERT(cut1_end_locked(s20_nic, g20_nic1) == 1, "L-new-1: cut1_end_locked nic failed");
+  a64_spin_unlock(&g_sched_lock);
+  g_doms[s20_nic].loaded_cpu_mask = 0ULL;
+  TEST_ASSERT(a64_domain_reap_cut2(s20_nic) == 0, "L-new-1: Cut-2 reap nic failed");
+  int64_t h20_nic2 = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h20_nic2 >= 0LL, "L-new-1: respawn nic failed");
+  uint32_t s20_nic2 = (uint32_t)((uint64_t)h20_nic2 >> 52);
+  uint64_t g20_nic2 = g_doms[s20_nic2].dom_gen;
+  TEST_ASSERT(g20_nic2 > g20_nic1, "L-new-1: respawned nic dom_gen must strictly advance");
+  TEST_ASSERT(call_svc(s20_nic2, SYS_IPC_SEND_MOVE, A64_DOM_FILES, nic_rep20, 0ULL, A64_IPC_F_REPLY, NULL) == AOS_OK,
+              "L-new-1: SYS_IPC_SEND_MOVE reply respawned nic -> files failed");
+  ipc_x1 = 0ULL;
+  int64_t got20_nic = call_svc(s20_files, SYS_IPC_WAIT, A64_DOM_NIC, 0ULL, 0ULL, 0ULL, &ipc_x1);
+  TEST_ASSERT(got20_nic == (int64_t)nic_rep20 &&
+              A64_IPC_SRC_DOM(ipc_x1) == A64_DOM_NIC &&
+              A64_IPC_SRC_GEN(ipc_x1) == g20_nic2,
+              "L-new-1: SYS_IPC_WAIT after respawn must stamp new higher src_gen");
+
+  /* H-3 & M-1 (REAL KERNEL END-TO-END, ZERO FAKE HOOKS):
+   * Write a valid AOSKBLK1 sector at Region-3 LBA 1030 on disk_slot_a, then execute:
+   *   files -> SYS_IPC_SEND_MOVE(MOVE_PAGE, 0x500000) -> blk_drv SYS_IPC_WAIT (maps rx_va)
+   *   -> blk_drv SYS_BLK_IO(READ, lba*8, rx_va) -> blk_drv SYS_IPC_SEND_MOVE(REPLY|MOVE_PAGE, rx_va)
+   *   -> files SYS_IPC_WAIT(reply_from=BLK, rx_va=0x500000) while an init client request sits in files->ipc_q! */
+  const uint32_t live_lba = 1030U; /* obj 2 LBA = A64_REGION3_MIN_LBA + 4 */
+  aosk_sec[0x0a] = 0U;
+  wr32(aosk_sec, 0x0cU, 512U);
+  wr64(aosk_sec, 0x10U, 77ULL);
+  wr64(aosk_sec, 0x18U, 77ULL);
+  TEST_ASSERT((uint64_t)(live_lba + 1U) * 4096ULL <= disk_sz, "H-3: live_lba must fit inside disk_slot_a");
+  memcpy(disk_slot_a + (size_t)live_lba * 4096U, aosk_sec, 4096U);
+
+  uint32_t files_h0_idx = (uint32_t)((A64_U_HEAP_LO - A64_U_LO) >> 12);
+  uint64_t files_h0_pa = g_doms[s20_files].l3_pt[files_h0_idx] & 0x0000fffffffff000ULL;
+  TEST_ASSERT(files_h0_pa != 0ULL, "H-3: files heap page 0 PA must be non-zero");
+  memset((void *)(uintptr_t)A64_PA_TO_KVA(files_h0_pa), 0, 4096U);
+
+  uint64_t blk_read_req = ht_pack_req(0x0400U, 0U, live_lba);
+  TEST_ASSERT(call_svc(s20_files, SYS_IPC_SEND_MOVE, A64_DOM_BLK, blk_read_req,
+                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK &&
+              a64_mmu_classify_page(g_doms[s20_files].l3_pt, A64_U_HEAP_LO) == -2LL,
+              "H-3: files -> blk page-move request must tombstone files 0x500000");
+
+  uint64_t blk_rx_x1 = 0ULL, blk_rx_va = 0ULL;
+  TEST_ASSERT(call_svc_ex(s20_blk, SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, &blk_rx_x1, &blk_rx_va) ==
+                (int64_t)blk_read_req &&
+              A64_IPC_SRC_DOM(blk_rx_x1) == A64_DOM_FILES &&
+              A64_IPC_SRC_GEN(blk_rx_x1) == g20_files &&
+              blk_rx_va >= A64_U_HEAP_LO && blk_rx_va < A64_U_HEAP_HI &&
+              a64_mmu_classify_page(g_doms[s20_blk].l3_pt, blk_rx_va) == 1LL,
+              "H-3: blk_drv SYS_IPC_WAIT must map moved page into blk_drv L3 PT and return VA in x2");
+
+  /* Real kernel SYS_BLK_IO(READ) populates the moved page directly from disk_slot_a */
+  TEST_ASSERT(call_svc(s20_blk, SYS_BLK_IO, 0ULL, 2ULL, (uint64_t)live_lba * 8ULL, blk_rx_va, NULL) == AOS_OK,
+              "H-3: real SYS_BLK_IO(READ) into moved page failed");
+
+  /* Meanwhile init(2) enqueues a client request ahead of files reading blk_drv's reply (M-1) */
+  TEST_ASSERT(call_svc(0U, SYS_IPC_SEND_MOVE, A64_DOM_FILES, req20, 0ULL, 0ULL, NULL) == AOS_OK,
+              "M-1: concurrent init -> files request enqueue failed");
+
+  /* blk_drv moves the populated page back to files via A64_IPC_F_REPLY | A64_IPC_F_MOVE_PAGE */
+  uint64_t blk_rep_ok = A64_IPC_MSG_IS_REPLY | 0x0400ULL | (A64_OUTCOME_COMMITTED << 32);
+  TEST_ASSERT(call_svc(s20_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, blk_rep_ok,
+                       blk_rx_va, A64_IPC_F_REPLY | A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK &&
+              a64_mmu_classify_page(g_doms[s20_blk].l3_pt, blk_rx_va) == -2LL,
+              "H-3: blk_drv reply page-move back to files failed");
+
+  /* files receives blk_drv's reply (with rx_va_hint = A64_U_HEAP_LO) without dropping init's request! */
+  uint64_t f_rx_x1 = 0ULL, f_rx_va = 0ULL;
+  TEST_ASSERT(call_svc_ex(s20_files, SYS_IPC_WAIT, A64_DOM_BLK, A64_U_HEAP_LO, 0ULL, 0ULL,
+                          &f_rx_x1, &f_rx_va) == (int64_t)blk_rep_ok &&
+              A64_IPC_SRC_DOM(f_rx_x1) == A64_DOM_BLK &&
+              A64_IPC_SRC_GEN(f_rx_x1) == g20_blk &&
+              f_rx_va == A64_U_HEAP_LO &&
+              a64_mmu_classify_page(g_doms[s20_files].l3_pt, A64_U_HEAP_LO) == 1LL,
+              "H-3/M-1: files reply wait must remap moved page at 0x500000 and authenticate blk_drv");
+  const uint8_t *live_sec_kva = (const uint8_t *)(uintptr_t)A64_PA_TO_KVA(files_h0_pa);
+  uint32_t live_plen = 0U;
+  uint64_t live_fgen = 0ULL, live_bgen = 0ULL;
+  TEST_ASSERT(a64_files_aoskblk1_check(live_sec_kva, 4096U, 77ULL, 1U,
+                                       &live_plen, &live_fgen, &live_bgen, NULL, NULL) == HT_ERR_OK &&
+              live_plen == 512U && live_fgen == 77ULL && live_bgen == 77ULL,
+              "H-3: kernel-mapped sector page at files 0x500000 must pass real AOSKBLK1 validation");
+
+  /* Verify init's concurrent request is STILL intact in files->ipc_q (M-1) */
+  ipc_x1 = 0ULL;
+  TEST_ASSERT(call_svc(s20_files, SYS_IPC_RECV, 0ULL, 0ULL, 0ULL, 0ULL, &ipc_x1) == (int64_t)req20 &&
+              A64_IPC_SRC_DOM(ipc_x1) == A64_DOM_INIT && A64_IPC_SRC_GEN(ipc_x1) == g20_init,
+              "M-1: concurrent init request must remain intact in files->ipc_q after blk reply");
+
+  /* gen == 0 fails closed with CAP_ERR_PERM (no gen==0 -> 1 fallback) */
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 0ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_PERM,
+              "L-new-1: src_gen == 0 must fail closed with CAP_ERR_PERM");
+
+  /* L-new-2a: Live block-reply g_fs_io_sec population on OP_FS_READ (non-zero sector validation) */
+  uint8_t *host_io_sec = a64_files_io_sec_buf();
+  memset(host_io_sec, 0, 4096U);
+  g_host_blk_reply_sec = aosk_sec;
+  g_host_blk_reply_err = HT_ERR_OK;
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 2ULL, ht_pack_req(HT_OP_FS_READ, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK &&
+              host_io_sec[0] == 'A' && host_io_sec[7] == '1',
+              "L-new-2a: OP_FS_READ must populate g_fs_io_sec from block-driver reply and validate non-zero sector");
+  wr64(aosk_sec, 0x10U, 76ULL);
+  wr64(aosk_sec, 0x18U, 76ULL);
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 2ULL, ht_pack_req(HT_OP_FS_READ, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_AOSK_STALE,
+              "L-new-2a: stale block-reply sector in g_fs_io_sec must return CAP_ERR_AOSK_STALE");
+  g_host_blk_reply_err = HT_ERR_DEV_FAULT;
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 2ULL, ht_pack_req(HT_OP_FS_READ, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_DEV_FAULT,
+              "L-new-2a: block-reply CAP_ERR_DEV_FAULT must fail OP_FS_READ cleanly");
+  g_host_blk_reply_err = HT_ERR_OK;
+
+  /* L-new-2b: Domain taint sink intersection on OP_NET_UDP_DIAL_SEND */
+  TEST_ASSERT(a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x03U &&
+              a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(HT_OP_NET_UDP_SEND, 4433U, 64U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK,
+              "L-new-2b: untainted FILES (eff_sinks=0x03) must admit OP_NET_UDP_DIAL_SEND");
+  wr64(aosk_sec, 0x10U, 20ULL);
+  wr64(aosk_sec, 0x18U, 15ULL);
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(HT_OP_FS_READ, 3U, 3U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK &&
+              a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x01U,
+              "L-new-2b: FILES reading obj 3 (sinks=0x01) must intersect eff_sinks to 0x01");
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(HT_OP_NET_UDP_SEND, 4433U, 64U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_RIGHTS,
+              "L-new-2b: after reading obj 3 (no net-export bit), OP_NET_UDP_DIAL_SEND must be DENIED CAP_ERR_RIGHTS");
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_FILES, 2ULL, ht_pack_req(HT_OP_NET_UDP_SEND, 4433U, 64U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK &&
+              a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x03U,
+              "L-new-2b: FILES respawn (gen 2 > 1) must reset eff_sinks to ceiling 0x03 and re-admit UDP export");
+  g_host_blk_reply_sec = NULL;
+  TEST_ASSERT(g_frame_lock.locked == 0U && g_sched_lock.locked == 0U && g_permit_lock.locked == 0U,
+              "Test 20: all kernel spinlocks must be unlocked after IPC/blk/taint tests");
 
   free(disk_failover);
   free(disk_tamper_merkle);

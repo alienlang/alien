@@ -79,16 +79,22 @@ int main(void) {
 
   /* 4. Supervision & orderly respawn/exit loop. */
   for (;;) {
-    uint64_t src_dom = 0ULL;
-    int64_t msg = u_sys_ipc_wait(&src_dom);
+    uint64_t src_word = 0ULL;
+    int64_t msg = u_sys_ipc_wait(&src_word);
     if (msg < 0LL) {
       continue;
     }
-    uint16_t op = a64_ipc_msg_op((uint64_t)msg);
-    if (op == OP_INIT_SHUTDOWN && src_dom == (uint64_t)A64_DOM_KERNEL) {
+    uint64_t umsg = (uint64_t)msg;
+    uint32_t src_dom = A64_IPC_SRC_DOM(src_word);
+    uint64_t src_gen = A64_IPC_SRC_GEN(src_word);
+    if ((umsg & A64_IPC_MSG_IS_REPLY) != 0ULL || src_dom == 0U || src_gen == 0ULL) {
+      continue;
+    }
+    uint16_t op = a64_ipc_msg_op(umsg);
+    if (op == OP_INIT_SHUTDOWN && src_dom == A64_DOM_KERNEL) {
       return 0;
     }
-    if (op == OP_INIT_CHILD_FAULT && src_dom == (uint64_t)A64_DOM_KERNEL) {
+    if (op == OP_INIT_CHILD_FAULT && src_dom == A64_DOM_KERNEL) {
       uint32_t fault_dom = a64_ipc_msg_arg30((uint64_t)msg);
       uint32_t act = a64_init_fault_policy(fault_dom, g_children[2].respawns, INIT_MAX_NIC_RESPAWNS);
       if (act == (uint32_t)INIT_ACT_HALT_DEGRADED) {

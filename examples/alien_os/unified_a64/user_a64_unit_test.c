@@ -15,14 +15,62 @@
 #include "cap_mldsa65_verify.h"
 #include "pq_a64_fixture.h"
 
-/* Syscall hook for live a64_files_handle_req execution under qemu-aarch64 unit tests. */
+/* Syscall hook for live a64_files_handle_req execution under qemu-aarch64 unit tests.
+ * Simulates blk_drv IPC data-window reply population into g_fs_io_sec on OP_BLK_READ_4K. */
 static uint32_t g_unit_svc_calls = 0U;
+static const uint8_t *g_unit_blk_reply_sec = NULL;
+static uint32_t g_unit_blk_reply_err = CAP_ERR_OK;
+static uint16_t g_unit_blk_last_op = OP_BLK_READ_4K;
+static uint64_t g_unit_blk_last_va = 0ULL;
+static uint32_t g_unit_blk_ebusy_left = 0U;
+static uint32_t g_unit_blk_bad_reply_mode = 0U; /* 1=wrong op, 2=missing reply bit, 3=src_word=0 */
+
 int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
-                          uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
-  (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+                          uint64_t a3, uint64_t a4, uint64_t a5,
+                          uint64_t *out_x1, uint64_t *out_x2) {
+  (void)a4; (void)a5;
   g_unit_svc_calls++;
   if (out_x1 != NULL) {
     *out_x1 = 0ULL;
+  }
+  if (out_x2 != NULL) {
+    *out_x2 = 0ULL;
+  }
+  if (nr == A64_SYS_IPC_SEND_MOVE && a0 == (uint64_t)A64_DOM_BLK) {
+    uint16_t op = a64_ipc_msg_op(a1);
+    g_unit_blk_last_op = op;
+    g_unit_blk_last_va = 0ULL;
+    if (op == OP_BLK_READ_4K && a2 != 0ULL) {
+      if ((a3 & A64_IPC_F_MOVE_PAGE) == 0ULL) {
+        return A64_EINVAL;
+      }
+      g_unit_blk_last_va = a2;
+      if (g_unit_blk_reply_sec != NULL && g_unit_blk_reply_err == CAP_ERR_OK) {
+        u_memcpy((uint8_t *)(uintptr_t)a2, g_unit_blk_reply_sec, A64_AOSKBLK1_SECTOR_BYTES);
+      }
+    }
+    return 0LL;
+  }
+  if (nr == A64_SYS_IPC_WAIT) {
+    if (g_unit_blk_ebusy_left > 0U) {
+      g_unit_blk_ebusy_left--;
+      return A64_EBUSY;
+    }
+    if (out_x1 != NULL) {
+      *out_x1 = (g_unit_blk_bad_reply_mode == 3U) ? 0ULL : A64_IPC_SRC_PACK(A64_DOM_BLK, 1ULL);
+    }
+    if (out_x2 != NULL) {
+      *out_x2 = g_unit_blk_last_va;
+    }
+    uint32_t oc = (g_unit_blk_reply_err == CAP_ERR_OK)
+                    ? (uint32_t)A64_OUTCOME_COMMITTED
+                    : (uint32_t)A64_OUTCOME_CLEAN_NONE;
+    uint16_t rep_op = (g_unit_blk_bad_reply_mode == 1U) ? OP_BLK_PING : g_unit_blk_last_op;
+    uint64_t rep = a64_ipc_pack_rep(rep_op, (uint16_t)g_unit_blk_reply_err, oc, 0U);
+    if (g_unit_blk_bad_reply_mode == 2U) {
+      rep &= ~A64_IPC_MSG_IS_REPLY;
+    }
+    return (int64_t)rep;
   }
   return 0LL;
 }
@@ -45,7 +93,9 @@ extern uint32_t a64_files_aoskblk1_check(const uint8_t *sec, uint32_t sec_len,
                                          uint32_t *out_bseq, uint32_t *out_wctr);
 extern void     a64_files_state_init(void);
 extern uint32_t a64_files_get_dom_hwm(uint32_t dom_id);
+extern uint32_t a64_files_get_dom_eff_sinks(uint32_t dom_id);
 extern uint32_t a64_files_get_dom_last_sinks(uint32_t dom_id);
+extern uint8_t *a64_files_io_sec_buf(void);
 extern uint32_t a64_files_get_store_fenced(void);
 extern uint32_t a64_files_get_mounted(void);
 extern uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
@@ -308,10 +358,12 @@ static void run_live_files_dispatch_checks(void) {
                            NULL, 0U, &rep, NULL) == CAP_ERR_OK && a64_files_get_store_fenced() == 0U, 146);
 
   /* H1: Client-supplied IFC bits in arg30 are IGNORED; Files resolves obj 3 (cls=2, sinks=0x01, retained) */
+  g_unit_blk_reply_sec = g_aosk_sec;
+  g_unit_blk_reply_err = CAP_ERR_OK;
   init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 10ULL, 5ULL, 2U, 3U); /* R9-01(b) retained block */
   uint32_t spoof_read_arg = 3U | (0U << 28) | (0U << 22); /* client claims cls=0, sinks=0 */
   CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_READ, 3U, spoof_read_arg),
-                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_OK, 147);
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK, 147);
   CHK(out_sinks == 0x01U && a64_files_get_dom_last_sinks(A64_DOM_INIT) == 0x01U &&
       (a64_ipc_rep_val24(rep) >> 16) == 0x01U && a64_files_get_dom_hwm(A64_DOM_INIT) == 2U, 148);
   /* Client tries write-down to obj 2 (cls=0) while spoofing cls=3 in arg30 -> DENIED CAP_ERR_PERM! */
@@ -352,15 +404,78 @@ static void run_live_files_dispatch_checks(void) {
   CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 3U),
                            g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_AOSK_STALE &&
       a64_files_get_dom_hwm(A64_DOM_INIT) == 0U, 160);
+  /* L-1: OP_FS_READ always validates live block-reply io_sec (ignoring sec_opt); empty sector -> CAP_ERR_CORRUPT */
+  g_unit_blk_reply_sec = NULL;
   CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
-                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_ARG, 161);
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_CORRUPT, 161);
+
+  /* W28 L-new-1: Canonical A64_IPC_SRC_PACK/DOM/GEN ABI & gen == 0 / reply-flagged msg fail closed */
+  uint64_t sw = A64_IPC_SRC_PACK(A64_DOM_FILES, 0x123456789ULL);
+  CHK(A64_IPC_SRC_DOM(sw) == A64_DOM_FILES && A64_IPC_SRC_GEN(sw) == 0x123456789ULL, 162);
+  uint64_t sw0 = A64_IPC_SRC_PACK(A64_DOM_INIT, 0ULL);
+  CHK(a64_files_handle_req(A64_IPC_SRC_DOM(sw0), A64_IPC_SRC_GEN(sw0),
+                           a64_ipc_pack_req(OP_FS_WRITE, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_PERM, 163);
+
+  /* W28 L-new-2a + H-1/M-1: Live block-reply io_sec population, EBUSY retry, and strict reply validation */
+  uint8_t *io_sec = a64_files_io_sec_buf();
+  u_memset(io_sec, 0, A64_AOSKBLK1_SECTOR_BYTES);
+  init_valid_aosk_sector(g_aosk_sec, 0U, 512U, 42ULL, 42ULL, 7U, 9U);
+  g_unit_blk_reply_sec = g_aosk_sec;
+  g_unit_blk_reply_err = CAP_ERR_OK;
+  g_unit_blk_ebusy_left = 2U; /* H-1: transient EBUSY retries cleanly */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK &&
+      g_unit_blk_ebusy_left == 0U, 164);
+  CHK(io_sec[0] == 'A' && io_sec[7] == '1' && u_rd32_le(io_sec, 0x0cU) == 512U, 165);
+  /* Stale sector from live block-reply -> CAP_ERR_AOSK_STALE */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 512U, 41ULL, 41ULL, 7U, 9U);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_AOSK_STALE, 166);
+  /* Device fault + M-1 bad replies (wrong op, missing reply bit, src_word=0) -> CAP_ERR_DEV_FAULT */
+  g_unit_blk_reply_err = CAP_ERR_DEV_FAULT;
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_DEV_FAULT, 167);
+  g_unit_blk_reply_err = CAP_ERR_OK;
+  init_valid_aosk_sector(g_aosk_sec, 0U, 512U, 42ULL, 42ULL, 7U, 9U);
+  g_unit_blk_bad_reply_mode = 1U; /* wrong op */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_DEV_FAULT, 168);
+  g_unit_blk_bad_reply_mode = 2U; /* missing A64_IPC_MSG_IS_REPLY */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_DEV_FAULT, 169);
+  g_unit_blk_bad_reply_mode = 3U; /* src_word == 0 */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_DEV_FAULT, 170);
+  g_unit_blk_bad_reply_mode = 0U;
+
+  /* H-2: Reply-flagged message passed to a64_files_handle_req must be rejected with CAP_ERR_PERM */
+  CHK(a64_files_handle_req(A64_DOM_NIC, 1ULL,
+                           a64_ipc_pack_rep(OP_NET_UDP_DIAL_SEND, CAP_ERR_OK, A64_OUTCOME_COMMITTED, 54U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_PERM, 171);
+
+  /* W28 L-new-2b: Domain taint sink intersection on OP_NET_UDP_DIAL_SEND (FILES gen=1 -> read obj 3 -> DENIED) */
+  CHK(a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x03U &&
+      a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND, 4433U, 64U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK, 172);
+  init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 10ULL, 5ULL, 2U, 3U); /* retained obj 3, sinks = 0x01 */
+  CHK(a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 3U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK &&
+      a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x01U, 173);
+  CHK(a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND, 4433U, 64U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_RIGHTS, 174);
+  /* FILES respawns with gen=2 -> eff_sinks resets to ceiling 0x03 -> OP_NET_UDP_DIAL_SEND admitted again */
+  CHK(a64_files_handle_req(A64_DOM_FILES, 2ULL, a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND, 4433U, 64U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK &&
+      a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x03U, 175);
+  g_unit_blk_reply_sec = NULL;
 }
 
 static void run_live_a64_mldsa65_pq_checks(void) {
   /* 8. LIVE AArch64 C-PQ1 ML-DSA-65 verification & NEG-13 against real packed CAPSTONE-A64-V1 disk */
-  CHK(PQ_FIX_SIGBLOCK_LEN == 1U + 3405U && PQ_FIX_SIGBLOCK[0] == 1U, 170);
-  CHK(u_memeq(PQ_FIX_SIGBLOCK + 1U, PQ_FIX_KEY_ID, 32U) == 1, 171);
-  CHK(PQ_FIX_AOSU1_LEN >= 389U && PQ_FIX_AOSU1_WIRE[0] == 'A' && PQ_FIX_AOSU1_WIRE[4] == '1', 172);
+  CHK(PQ_FIX_SIGBLOCK_LEN == 1U + 3405U && PQ_FIX_SIGBLOCK[0] == 1U, 176);
+  CHK(u_memeq(PQ_FIX_SIGBLOCK + 1U, PQ_FIX_KEY_ID, 32U) == 1, 177);
+  CHK(PQ_FIX_AOSU1_LEN >= 389U && PQ_FIX_AOSU1_WIRE[0] == 'A' && PQ_FIX_AOSU1_WIRE[4] == '1', 178);
 
   /* Build Section 2.5 msg_and_sig = u32_le(40) || "AOSTS1\0" || u8(2) || sha256(AOSU1_wire) || sig[3309] */
   uint8_t stmt[A64_SIGBLK_STMT_BYTES];
@@ -371,16 +486,16 @@ static void run_live_a64_mldsa65_pq_checks(void) {
   u_memset(g_pq_scratch, 0xa5, sizeof(g_pq_scratch));
   CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
                          g_pq_msg_sig, sizeof(g_pq_msg_sig),
-                         g_pq_scratch, sizeof(g_pq_scratch)) == 0LL, 173);
-  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 174);
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 0LL, 179);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 180);
 
   /* Positive via shared kernel-aligned SigBlock validation path */
   uint64_t nv = 0ULL;
   u_memset(g_pq_scratch, 0x55, sizeof(g_pq_scratch));
   CHK(sigblock_verify_pq_aligned(PQ_FIX_SIGBLOCK, PQ_FIX_SIGBLOCK_LEN,
                                  PQ_FIX_AOSU1_HASH, g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_OK &&
-      nv == 1ULL, 175);
-  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 176);
+      nv == 1ULL, 181);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 182);
 
   /* NEG-13a: 1-bit flip inside 3,309-byte ML-DSA-65 signature (first, middle, last byte) -> 1 + 64 KiB zeroized */
   static const uint32_t flip_offs[3] = { 0U, 1500U, 3308U };
@@ -390,8 +505,8 @@ static void run_live_a64_mldsa65_pq_checks(void) {
     u_memset(g_pq_scratch, 0x5a, sizeof(g_pq_scratch));
     CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
                            g_pq_msg_sig, sizeof(g_pq_msg_sig),
-                           g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 177U + fi * 2U);
-    CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 178U + fi * 2U);
+                           g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 183U + fi * 2U);
+    CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 184U + fi * 2U);
     g_pq_msg_sig[pos] ^= 0x01U;
   }
 
@@ -400,43 +515,43 @@ static void run_live_a64_mldsa65_pq_checks(void) {
   u_memset(g_pq_scratch, 0x3c, sizeof(g_pq_scratch));
   CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
                          g_pq_msg_sig, sizeof(g_pq_msg_sig),
-                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 183);
-  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 184);
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 189);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 190);
   u_memcpy(g_pq_msg_sig + 44U, PQ_FIX_SIGBLOCK + 1U + 96U, CAP_MLDSA65_SIG_BYTES);
 
   /* NEG-13c: Insufficient scratch (16383 B) -> 2 AND full 64 KiB scratch completely untouched */
   u_memset(g_pq_scratch, 0xc3, sizeof(g_pq_scratch));
   CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
                          g_pq_msg_sig, sizeof(g_pq_msg_sig),
-                         g_pq_scratch, 16383ULL) == 2LL, 185);
-  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0xc3U) == 1, 186);
+                         g_pq_scratch, 16383ULL) == 2LL, 191);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0xc3U) == 1, 192);
 
   /* L1: Kernel-aligned framing (-14), duplicate/unsorted (-15), unknown/wrong-role skip, and threshold (-17) */
   uint8_t bad_cnt0[1] = { 0U };
   CHK(sigblock_verify_pq_aligned(bad_cnt0, 1ULL, PQ_FIX_AOSU1_HASH,
-                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_FRAME, 187);
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_FRAME, 193);
   CHK(sigblock_verify_pq_aligned(PQ_FIX_SIGBLOCK, PQ_FIX_SIGBLOCK_LEN - 1ULL, PQ_FIX_AOSU1_HASH,
-                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_FRAME, 188);
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_FRAME, 194);
   g_multi_sigblk[0] = 2U;
   u_memcpy(g_multi_sigblk + 1U, PQ_FIX_SIGBLOCK + 1U, 3405U);
   u_memcpy(g_multi_sigblk + 1U + 3405U, PQ_FIX_SIGBLOCK + 1U, 3405U);
   CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 2ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
-                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 189);
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 195);
   g_multi_sigblk[1U + 3405U + 96U] ^= 0x01U;
   CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 2ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
-                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 190);
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 196);
   g_multi_sigblk[1U] = 0xffU;
   g_multi_sigblk[1U + 3405U] = 0x00U;
   CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 2ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
-                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 191);
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 197);
   /* Unknown-only & wrong-role-only -> A64_SIGBLK_ERR_THR (-17, NOT PQ_SIG!) */
   g_multi_sigblk[0] = 1U;
   u_memset(g_multi_sigblk + 1U, 0x11, 3405U);
   CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 3405ULL, PQ_FIX_AOSU1_HASH,
-                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_THR, 192);
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_THR, 198);
   u_memcpy(g_multi_sigblk + 1U, CAP_A64_AOST1_PLAT_KEY_ID, 32U);
   CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 3405ULL, PQ_FIX_AOSU1_HASH,
-                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_THR, 193);
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_THR, 199);
   /* Mixed sorted [unknown(0x11..), valid release(0xe7..), wrong-role platform(0xf2..)] -> OK (nv=1) */
   g_multi_sigblk[0] = 3U;
   u_memset(g_multi_sigblk + 1U, 0x11, 3405U);
@@ -445,19 +560,19 @@ static void run_live_a64_mldsa65_pq_checks(void) {
   u_memcpy(g_multi_sigblk + 1U + 2U * 3405U, CAP_A64_AOST1_PLAT_KEY_ID, 32U);
   CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 3ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
                                  g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_OK &&
-      nv == 1ULL, 194);
+      nv == 1ULL, 200);
 
   /* Malformed pk_len / total_len -> 1 + scratch zeroized */
   u_memset(g_pq_scratch, 0x7e, sizeof(g_pq_scratch));
   CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES - 1ULL,
                          g_pq_msg_sig, sizeof(g_pq_msg_sig),
-                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 195);
-  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 196);
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 201);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 202);
   u_memset(g_pq_scratch, 0x7e, sizeof(g_pq_scratch));
   CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
                          g_pq_msg_sig, sizeof(g_pq_msg_sig) - 1ULL,
-                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 197);
-  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 198);
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 203);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 204);
 }
 
 int run_all_user_unit_checks(void) {
@@ -542,7 +657,7 @@ int run_all_user_unit_checks(void) {
   run_live_files_dispatch_checks();
   run_live_a64_mldsa65_pq_checks();
 
-  return (g_checks == 157U) ? 0 : 199;
+  return (g_checks == 171U) ? 0 : 250;
 }
 
 __attribute__((section(".text.start")))
@@ -550,7 +665,7 @@ void _start(void) {
   int rc = run_all_user_unit_checks();
   if (rc == 0) {
     static const char ok_msg[] =
-      "PASS qemu-aarch64 EL0 + C-PQ1 ML-DSA-65 unit suite (157/157 checks: init+blk+files+nic+IFC+AOSKBLK1+live-dispatch+ML-DSA-65+NEG-13)\n";
+      "PASS qemu-aarch64 EL0 + C-PQ1 ML-DSA-65 unit suite (171/171 checks: init+blk+files+nic+IFC+AOSKBLK1+live-dispatch+IPC-taint+ML-DSA-65+NEG-13)\n";
     linux_write(ok_msg, sizeof(ok_msg) - 1U);
   }
   linux_exit((uint64_t)rc);

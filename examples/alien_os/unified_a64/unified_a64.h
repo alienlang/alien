@@ -6,6 +6,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define A64_IPC_ABI_ONLY 1
+#include "user_a64_rt.h"
+#undef A64_IPC_ABI_ONLY
+
 /* Architectural address map & TCR/MAIR constants.
  * Low EL0 user window [0x00400000, 0x00600000) is strictly below physical kernel RAM 0x40000000.
  * A64_BOOT_INFO_GPA lives on a dedicated 4 KiB page (0x43fff000) strictly disjoint from kernel
@@ -20,8 +24,10 @@
 #define A64_USER_VA_MAX      0x0000000040000000ULL
 #define A64_U_LO             A64_USER_VA_LO
 #define A64_U_ELF_HI         0x0000000000500000ULL
+#ifndef A64_U_HEAP_LO
 #define A64_U_HEAP_LO        0x0000000000500000ULL
 #define A64_U_HEAP_HI        0x00000000005ff000ULL
+#endif
 #define A64_U_STACK_PG_VA    0x00000000005ff000ULL
 #define A64_U_HI             0x0000000000600000ULL
 
@@ -108,6 +114,8 @@
 
 #define A64_IPC_F_MOVE_PAGE  1ULL
 #define A64_IPC_F_REPLY      2ULL
+#define A64_IPC_Q_CAP        8U
+#define A64_IPC_NO_MOVE_SLOT 0xffU
 
 /* Per-domain capability table (seeded strictly into init(2) at boot for Floor/Spawn). */
 #define A64_CAP_SLOTS        16U
@@ -204,6 +212,13 @@ typedef struct {
 } a64_cap_entry_t;
 
 typedef struct {
+  uint64_t msg;
+  uint64_t src_word; /* A64_IPC_SRC_PACK(src_dom, src_gen) */
+  uint8_t  move_slot_idx; /* 0..7 when carrying a published move page, else A64_IPC_NO_MOVE_SLOT */
+  uint8_t  _pad[7];
+} a64_ipc_entry_t;
+
+typedef struct {
   uint32_t used;
   uint32_t d_state;
   uint32_t dom_id;
@@ -226,6 +241,11 @@ typedef struct {
   uint64_t move_slot_owner_gen[8];
   uint64_t move_slot_pa[8];
   uint64_t move_slot_va[8];
+  uint32_t ipc_q_head;
+  uint32_t ipc_q_cnt;
+  a64_ipc_entry_t ipc_q[A64_IPC_Q_CAP];
+  uint8_t  ipc_rep_valid[ST_ND];
+  a64_ipc_entry_t ipc_rep_slot[ST_ND];
   a64_cap_entry_t caps[A64_CAP_SLOTS];
 } a64_dom_t;
 
@@ -272,9 +292,22 @@ static inline void a64_spin_unlock(a64_spinlock_t *lk) {
   __atomic_store_n(&lk->locked, 0U, __ATOMIC_RELEASE);
 }
 
+static inline void a64_cpu_yield(void) {
+#if !defined(A64_HOST_TEST) && defined(__aarch64__)
+  __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+static inline void a64_cpu_sev(void) {
+#if !defined(A64_HOST_TEST) && defined(__aarch64__)
+  __asm__ volatile("sev" ::: "memory");
+#endif
+}
+
 #ifdef A64_HOST_TEST
 extern uint32_t g_host_cpu_id;
 extern uint32_t g_host_tlbi_asid_cnt[ST_ND];
+extern uint32_t g_host_ipc_wait_blocked_cnt;
 
 static inline uint32_t a64_cpu_id(void) {
   return (g_host_cpu_id < A64_MAX_CPUS) ? g_host_cpu_id : 0U;

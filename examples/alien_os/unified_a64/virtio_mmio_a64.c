@@ -637,10 +637,60 @@ int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint32_t caller_dom_id, uint
       __atomic_load_n(&s->owner_slot, __ATOMIC_ACQUIRE) != owner_slot) {
     return AOS_EPERM;
   }
-  (void)a1;
-  (void)a2;
-  return hal_a64_virtio_io_admit((int64_t)caller_slot, (int64_t)op,
-                                 (int64_t)s->mmio_base,
-                                 (int64_t)owner_slot,
-                                 (int64_t)__atomic_load_n(&s->dma_quarantined, __ATOMIC_ACQUIRE));
+  int64_t admit_rc = hal_a64_virtio_io_admit((int64_t)caller_slot, (int64_t)op,
+                                             (int64_t)s->mmio_base,
+                                             (int64_t)owner_slot,
+                                             (int64_t)__atomic_load_n(&s->dma_quarantined, __ATOMIC_ACQUIRE));
+  if (admit_rc != AOS_OK) {
+    return admit_rc;
+  }
+  /* Live 4 KiB sector read into caller-owned mapped RW non-exec EL0 heap page when a2 != 0. */
+  if (op == 2ULL && a2 != 0ULL) {
+    if ((a2 & (A64_PG_SZ - 1ULL)) != 0ULL) {
+      return AOS_EINVAL;
+    }
+    if (a2 < A64_U_HEAP_LO || a2 >= A64_U_HEAP_HI) {
+      return AOS_EFAULT;
+    }
+    a64_spin_lock(&g_frame_lock);
+    a64_spin_lock(&g_sched_lock);
+    if (!d->used || (d->d_state != DS_RUNNABLE && d->d_state != DS_RUNNING && d->d_state != DS_BLOCKED) ||
+        d->dom_id != want_dom_id || d->dom_gen != caller_gen || d->l3_pt == NULL) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_ESTALE;
+    }
+    uint32_t l3_idx = (uint32_t)((a2 - A64_U_LO) >> 12);
+    uint64_t cur_pte = __atomic_load_n(&d->l3_pt[l3_idx], __ATOMIC_ACQUIRE);
+    int64_t cur_cls = a64_pte_classify((int64_t)cur_pte);
+    if (cur_cls != 1LL || ((cur_pte >> 6) & 3ULL) != 1ULL ||
+        ((cur_pte >> 2) & 7ULL) != 0ULL || (cur_pte & (1ULL << 54)) == 0ULL) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return (cur_cls == -2LL) ? AOS_ESTALE : AOS_EFAULT;
+    }
+    uint64_t dst_pa = cur_pte & 0x0000fffffffff000ULL;
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+
+    uint8_t *dst_kva = (uint8_t *)(uintptr_t)A64_PA_TO_KVA(dst_pa);
+#ifdef A64_HOST_TEST
+    int rc = (g_host_blk_fn != NULL)
+               ? g_host_blk_fn(A64_VSLOT_RELEASE, A64_VIO_BLK_T_IN, a1, dst_kva, (uint32_t)A64_PG_SZ)
+               : -2;
+#else
+    int rc = a64_virtio_v2_xfer_raw(s->mmio_base, s->dma_pa, &g_kblk_rings[A64_VSLOT_RELEASE],
+                                    A64_VIO_BLK_T_IN, a1, dst_kva, (uint32_t)A64_PG_SZ);
+#endif
+    if (rc == -3) {
+      a64_virtio_reset_and_quarantine(A64_VSLOT_RELEASE);
+    }
+    if (rc != 0) {
+      for (uint64_t zi = 0ULL; zi < A64_PG_SZ; zi++) {
+        dst_kva[zi] = 0U;
+      }
+      return AOS_EIO;
+    }
+  }
+  return AOS_OK;
 }
