@@ -1023,6 +1023,34 @@
     (chk (equal g33-444 w33-444) "fdct rgb-row-to-ycc! non-zero soff tight-EOF mismatch")
     (chk (equal g33-420 w33-420) "fdct rgb-pair-to-y420! non-zero soff tight-EOF mismatch")))
 
+;; Fills u8-vec with 0 in [0..cut) and val in [cut..n) for multi-MCU strip-reuse regression testing.
+(def- fill-split-u8 ((v !u8-vec) (i i64) (cut i64) (n i64) (val i64)) -> u8-vec
+  (if (fx>= i n) v (fill-split-u8 (u8-vec-set v i (if (fx< i cut) 0 val)) (fx+ i 1) cut n val)))
+
+;; Regression test: Y420 heights with 9 <= (h mod 16) <= 15 must replicate row h-1 into bottom luma rows 10..15.
+(def- test-y420-bottom-luma-padding () -> i64
+  (let* ((mk-solid (lambda ((h i64)) -> img/Image
+                     (match (img/image-make 16 h 3 8 (u8-vec-make (fx* 16 (fx* h 3)) 200))
+                       ((res/Ok x) x) ((res/Err e) (error e)))))
+         (enc-dec (lambda ((im img/Image) (q i64)) -> (pair i64 img/Image)
+                    (let* ((bs (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+                           (dec (jd/jpegdecoded-image
+                                  (match (jd/jpeg-decode bs) ((res/Ok x) x) ((res/Err e) (error e))))))
+                      (cons (len bs) dec))))
+         (r16 (enc-dec (mk-solid 16) 25))
+         (r9 (enc-dec (mk-solid 9) 25))
+         (r10 (enc-dec (mk-solid 10) 25))
+         (r15 (enc-dec (mk-solid 15) 25))
+         (u25 (fill-split-u8 (u8-vec-make (fx* 16 (fx* 25 3)) 0) 0 (fx* 16 (fx* 16 3)) (fx* 16 (fx* 25 3)) 200))
+         (im25 (match (img/image-make 16 25 3 8 u25) ((res/Ok x) x) ((res/Err e) (error e))))
+         (r25 (enc-dec im25 25)))
+    (chk (fx= (img/image-sample-at (cdr r9) 8 8 0) 200) "y420 16x9 row 8 ringing")
+    (chk (fx= (img/image-sample-at (cdr r10) 8 8 0) 200) "y420 16x10 row 8 ringing")
+    (chk (fx= (img/image-sample-at (cdr r10) 8 9 0) 200) "y420 16x10 row 9 ringing")
+    (chk (fx= (img/image-sample-at (cdr r15) 8 14 0) 200) "y420 16x15 row 14 ringing")
+    (chk (fx= (img/image-sample-at (cdr r25) 8 24 0) 200) "y420 16x25 stale strip leak on row 24")
+    (chk (fx= (car r10) (car r16)) "y420 16x10 solid bitstream bloated by unpadded bottom luma rows")))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -1036,6 +1064,7 @@
   (test-r4-simd-widths (list 1 2 3 4 5 7 8 15 16 17 31 32 33 47 48 49 63 64 65 1920))
   (test-r4-sol-regressions)
   (test-r4-edge-guards)
+  (test-y420-bottom-luma-padding)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
