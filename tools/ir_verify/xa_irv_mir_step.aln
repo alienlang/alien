@@ -232,7 +232,7 @@
 
 ;; Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
 (def- xav-amir-step-regs-err ((ins list) prev-ins (st xai-amir-st) (l2b xai-str-int-map) (mkind i64) (base i64)
-                              (disp i64) (width i64) be) -> str
+                              (disp i64) (width i64) be (raw-mv-p bool)) -> str
   (let* ((op (car ins))
          (rsp (at st 0))
          (framed (xav-flag-pm (at st 2) 1))
@@ -249,6 +249,12 @@
       ((and fpm-ne is-bd is-wr
             (not (equal (xav-amir-tc-write-err ins base disp width fpm (xav-amir-hlbl-p ins prev-ins l2b)) "")))
        (xav-amir-tc-write-err ins base disp width fpm (xav-amir-hlbl-p ins prev-ins l2b)))
+      ((and raw-mv-p fpm-ne is-bd is-wr
+            (let ((tcbp (xav-fpm-tc-prov fpm base)))
+              (and (pairp tcbp) (eq (car tcbp) 'tcb) (numberp (cdr tcbp)) (numberp disp)
+                   (>= disp -1000000000) (<= disp 1000000000)
+                   (fx< (fx+ (cdr tcbp) disp) 264) (fx> (fx+ (fx+ (cdr tcbp) disp) width) 216))))
+       "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]")
       ((and fpm-ne is-sib-wr (or (not (null (xav-fpm-tc-prov fpm base))) (not (null (xav-fpm-tc-prov fpm (xav-i2 ins))))))
        "forbidden SIB store into the thread context")
       ((not (equal (xav-amir-implicit-mem-err ins fpm) "")) (xav-amir-implicit-mem-err ins fpm))
@@ -486,7 +492,8 @@
                                  (fx= op 243) (fx= op 244)
                                  (fx= op 71) (fx= op 79) (fx= op 92) (fx= op 150))))
                  ""
-                 (xav-amir-step-regs-err ins prev-ins st l2b mkind base disp width be)))
+                 (xav-amir-step-regs-err ins prev-ins st l2b mkind base disp width be
+                   (let ((rm (xav-rt-tbl rt-tbls 16 nil))) (and (not (null rm)) (has rm fn-name))))))
          (nhr-rerr (if (equal rerr "") (xav-amir-nhr-read-err ins prev-ins st fn-name idx meta-ngc rt-tbls rmask is-uncounted-cs-save) "")))
     (cond
       ((not (equal rerr ""))
@@ -2160,7 +2167,7 @@
 ;; Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 ;; maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
 ;; (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
-;; bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+;; bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 17 runs only that
 ;; second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 ;; the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 ;; frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
@@ -2169,7 +2176,7 @@
                        (jtbl-map xai-jtbl-map) (jspan-map xai-str-int-map) (eq-m map) (need i64))
   (let ((fuel (fx+ 40000 (fx* 64 nb))))
     (bind (ok msg) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls has-jt
-                     jtbl-map jspan-map (map) fuel eq-m (if (xav-rt-tbl rt-tbls 16 nil) (fxor need 8) need) (map))
+                     jtbl-map jspan-map (map) fuel eq-m (if (xav-rt-tbl rt-tbls 17 nil) (fxor need 8) need) (map))
       (if ok
         (values t msg)
         (bind (ok2 msg2) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls has-jt
@@ -2443,7 +2450,8 @@
                                             nil))
                               (tbls (list (nth 0 rt-tbls) (nth 1 rt-tbls) (nth 2 rt-tbls) (nth 3 rt-tbls) (nth 4 rt-tbls)
                                           mir-nhr strict-p fn-amasks fn-mvmin1 icache env-callers env-roots env-ext mir-ipra
-                                          dump-no-tc (xav-t2-in-bytes-map (nth 4 form) lmod (map)))))
+                                          dump-no-tc (xav-t2-in-bytes-map (nth 4 form) lmod (map))
+                                          (xav-t2-raw-mv-set (nth 4 form) lmod))))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))
@@ -2465,7 +2473,7 @@
 
 ;; The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
 ;; (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
-;; stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+;; stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 ;; accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 (def- xav-amir-mir-fail-msg (mir-fns fn-entries (tbls list) code-lbls form lmod (mode str) (msg str)) -> str
   (bind (ok-g _mg _gf _gi) (xav-amir-verify-fns-loop mir-fns fn-entries (append tbls (list t)) code-lbls 0 0)

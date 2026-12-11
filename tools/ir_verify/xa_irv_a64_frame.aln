@@ -639,7 +639,7 @@
 
 ;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 ;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-(def xav-a64-check-store ((ins list) (st vec) (strict-p bool) (fn-name str) (idx i64) (in-pat bool)) -> str
+(def xav-a64-check-store ((ins list) (st vec) (strict-p bool) (fn-name str) (idx i64) (in-pat bool) (raw-mv-p bool)) -> str
   (let ((op (car ins)))
     (case op
       ((movz mov-rr add-i sub-i cmp-i cmp-r ldur-x ldr-x ldp-off lbl bl blr tst-bm and-bm cset movk ubfm sbfm) "")
@@ -706,6 +706,8 @@
                          (cond
                            ((and (not (fx= base 28)) (fx< elo 232) (fx> ehi 216))
                             (cat fn-name "@" (str idx) ": forbidden MV count/marker store through non-x28 TC copy [x28 + " (str elo) "]"))
+                           ((and raw-mv-p (not (fx= base 28)) (fx< elo 264) (fx> ehi 216))
+                            (cat fn-name "@" (str idx) ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + " (str elo) "]"))
                            ((and (fx< elo 232) (fx> ehi 216) (not (or (eq op 'str-x) (eq op 'stur-x))))
                             (cat fn-name "@" (str idx) ": forbidden non-qword-GPR store to MV count/marker [x28 + " (str elo) "]"))
                            ((not (xav-a64-tc-store-span-ok-p elo ehi strict-p))
