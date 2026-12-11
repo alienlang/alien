@@ -232,21 +232,20 @@
                           (bind (rlen dc) (rc/ec-dec-uint db 256)
                             (values t (not (fx= c2s-b 0)) (fx+ rlen 2) dc)))))
                     (values nil nil 0 d1))
-                  (let* ((celt-len
-                           (cond
-                             ((and red (fx<= (fx* (fx- flen red-bytes) 8) (rc/ec-dec-tell d2)))
-                              0)
-                             (red (fx- flen red-bytes))
-                             (t flen)))
-                         (d-use (if red (rc/ec-dec-shrink d2 celt-len) d2)))
+                  (let* ((red-ok (and red (fx>= red-bytes 2) (fx<= red-bytes flen)
+                                      (fx>= (fx* (fx- flen red-bytes) 8) (rc/ec-dec-tell d2))))
+                         (eff-red (if red-ok t nil))
+                         (eff-rbytes (if red-ok red-bytes 0))
+                         (celt-len (if eff-red (fx- flen eff-rbytes) flen))
+                         (d-use (if eff-red (rc/ec-dec-shrink d2 celt-len) d2)))
                     (bind (pcm-c celt1 _d3)
                       (if (fx> celt-len 1)
                         (cdec/celt-decode-frame celt-in d-use celt-len lm 17 end-b sch nil)
                         (values (f64-vec-make (fx* nsam cc) 0.0) celt-in d-use))
                       (let ((pcm (sum-f64-vecs pcm-s pcm-c (f64-vec-make (fx* nsam cc) 0.0) 0 (fx* nsam cc))))
-                        (if (and red (fx>= red-bytes 2))
+                        (if eff-red
                           (bind (pcm1 celt2 new-pr)
-                            (apply-redundancy pcm celt1 pkt (fx+ off celt-len) red-bytes
+                            (apply-redundancy pcm celt1 pkt (fx+ off celt-len) eff-rbytes
                                               c2s last-m prev-red nsam cc sch end-b)
                             (values pcm1 (make-opusdecoder cc 48000 silk1 celt2 2 nsam new-pr)))
                           (values pcm (make-opusdecoder cc 48000 silk1 celt1 2 nsam nil))))))))))))))
@@ -370,29 +369,24 @@
         ((res/Err e) (res/Err e))
         ((res/Ok na) (count-stream-frames (cdr pages) na)))))
 
-  ;; Decode all packets on one page into `out` starting at `pos`.
-  (def- decode-ogg-pkts ((st OpusDecoder) (pkts (list str)) (out !f64-vec) (pos i64) (cc i64))
-    -> (res/Result (pair OpusDecoder (pair f64-vec i64)) str)
+  ;; Flatten packets across all Ogg pages in stream order in O(P) without copying PCM.
+  (def- collect-ogg-packets ((pages (list ogg/OggAudioPage)) (acc (list str))) -> (list str)
+    (if (null pages)
+      (reverse acc)
+      (collect-ogg-packets (cdr pages) (append (reverse (ogg/oggaudiopage-packets (car pages))) acc))))
+
+  ;; Decode all packets into ONE unique `!f64-vec` `out` (strictly O(N), zero per-page allocations or copies).
+  (def- decode-ogg-all-pkts ((st OpusDecoder) (pkts (list str)) (out !f64-vec) (pos i64) (cc i64))
+    -> (res/Result f64-vec str)
     (if (null pkts)
-      (res/Ok (cons st (cons out pos)))
+      (res/Ok out)
       (match (opus-decode-packet st (car pkts))
         ((res/Err e) (res/Err e))
         ((res/Ok dp)
          (let* ((s (opusdecodedpacket-samples dp))
                 (ns (fx* (opusdecodedpacket-frames dp) cc)))
-           (decode-ogg-pkts (opusdecodedpacket-decoder dp) (cdr pkts) (copy-f64-into out pos s 0 ns)
-                            (fx+ pos ns) cc))))))
-
-  ;; Decode all pages in `pages` sequentially into `out`.
-  (def- decode-ogg-pages ((st OpusDecoder) (pages (list ogg/OggAudioPage)) (out f64-vec) (pos i64) (cc i64))
-    -> (res/Result f64-vec str)
-    (if (null pages)
-      (res/Ok out)
-      (let* ((n (f64-vec-len out))
-             ((o1 !f64-vec) (copy-f64-into (f64-vec-make n 0.0) 0 out 0 n)))
-        (match (decode-ogg-pkts st (ogg/oggaudiopage-packets (car pages)) o1 pos cc)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr) (decode-ogg-pages (car pr) (cdr pages) (car (cdr pr)) (cdr (cdr pr)) cc))))))
+           (decode-ogg-all-pkts (opusdecodedpacket-decoder dp) (cdr pkts) (copy-f64-into out pos s 0 ns)
+                                (fx+ pos ns) cc))))))
 
   ;; Decode a single-stream family-0 RFC 7845 Ogg Opus byte stream with pre-skip & EOS end-trimming.
   (def opus-decode-ogg ((raw str)) -> (res/Result OpusOggAudio str)
@@ -402,7 +396,8 @@
        (let* ((hd (ogg/oggopusstream-head strm))
               (tg (ogg/oggopusstream-tags strm))
               (ch (ogg/opushead-channels hd))
-              (pages (ogg/oggopusstream-pages strm)))
+              (pages (ogg/oggopusstream-pages strm))
+              (all-pkts (collect-ogg-packets pages nil)))
          (match (count-stream-frames pages 0)
            ((res/Err e) (res/Err e))
            ((res/Ok tot-fr)
@@ -412,7 +407,7 @@
                (match (opus-decoder-new ch)
                  ((res/Err e) (res/Err e))
                  ((res/Ok dec0)
-                  (match (decode-ogg-pages dec0 pages (f64-vec-make (fx* tot-fr ch) 0.0) 0 ch)
+                  (match (decode-ogg-all-pkts dec0 all-pkts (f64-vec-make (fx* tot-fr ch) 0.0) 0 ch)
                     ((res/Err e) (res/Err e))
                     ((res/Ok raw-pcm)
                      (let* ((s0 (car bnd))
@@ -421,18 +416,21 @@
                             (trimmed (copy-f64-slice (f64-vec-make (fx* kept ch) 0.0) 0 raw-pcm (fx* s0 ch) 0 (fx* kept ch))))
                        (res/Ok (make-opusoggaudio trimmed kept ch 48000 hd tg)))))))))))))))
 
-  ;; Slice 20 ms (`960`-frame) chunks from `pcm` (zero-padding trailing partial frame) and encode packets.
-  (def- enc-ogg-loop ((enc OpusEncoder) (pcm f64-vec) (pos i64) (tot-fr i64) (cc i64) (acc (list str)))
+  ;; Slice 20 ms (`960`-frame) chunks from `pcm` up to `pad-total = tot-fr + pre-skip` (zero-padding
+  ;; trailing partial and RFC 7845 §4.2 pre-skip flush frames) and encode packets.
+  (def- enc-ogg-loop ((enc OpusEncoder) (pcm f64-vec) (pos i64) (tot-fr i64) (pad-total i64) (cc i64) (acc (list str)))
     -> (res/Result (list str) str)
-    (if (fx>= pos tot-fr)
+    (if (fx>= pos pad-total)
       (res/Ok (reverse acc))
-      (let* ((rem (fx- tot-fr pos))
-             (take (if (fx< rem 960) rem 960))
-             (blk (copy-f64-slice (f64-vec-make (fx* 960 cc) 0.0) 0 pcm (fx* pos cc) 0 (fx* take cc))))
+      (let* ((rem-src (if (fx< pos tot-fr) (fx- tot-fr pos) 0))
+             (take (if (fx< rem-src 960) rem-src 960))
+             (blk (if (fx> take 0)
+                    (copy-f64-slice (f64-vec-make (fx* 960 cc) 0.0) 0 pcm (fx* pos cc) 0 (fx* take cc))
+                    (f64-vec-make (fx* 960 cc) 0.0))))
         (match (opus-encode-packet enc blk 960)
           ((res/Err e) (res/Err e))
           ((res/Ok ep)
-           (enc-ogg-loop (opusencodedpacket-encoder ep) pcm (fx+ pos 960) tot-fr cc
+           (enc-ogg-loop (opusencodedpacket-encoder ep) pcm (fx+ pos 960) tot-fr pad-total cc
                          (cons (opusencodedpacket-bytes ep) acc)))))))
 
   ;; Encode 48 kHz interleaved float PCM (`tot-fr <= AUDIO-RT-MAX-FRAMES`) into an RFC 7845 Ogg Opus stream.
@@ -445,8 +443,9 @@
         ((fx< (f64-vec-len pcm) (fx* tot-fr cc))
          (res/Err "opus: PCM buffer shorter than tot_fr * channels"))
         (t
-         (let ((pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) (_ 312))))
-           (match (enc-ogg-loop enc pcm 0 tot-fr cc nil)
+         (let* ((pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) (_ 312)))
+                (pad-total (fx+ tot-fr pre-skip)))
+           (match (enc-ogg-loop enc pcm 0 tot-fr pad-total cc nil)
              ((res/Err e) (res/Err e))
              ((res/Ok pkts)
               (ogg/ogg-mux-opus cc pre-skip 48000 0 serial vendor pkts tot-fr)))))))))
