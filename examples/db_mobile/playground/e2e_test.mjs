@@ -583,6 +583,53 @@ try {
     }
   }
 
+  // 9. Concurrent scaleCorpusTo coalescing, scale-vs-reset race, and uncached integrity failure
+  {
+    const c3 = new PlaygroundController({
+      manifest,
+      fullWasmBytes,
+      preferOpfsWorker: false,
+    });
+    try {
+      await c3.boot({ initialDocs: 40, initialVecDocs: 16 });
+      const [sc1, sc2] = await Promise.all([c3.scaleCorpusTo(600), c3.scaleCorpusTo(600)]);
+      assert.equal(sc1.docCount, 600, 'first concurrent scaleCorpusTo must reach 600');
+      assert.equal(sc2.docCount, 600, 'second concurrent scaleCorpusTo must coalesce to 600 without PK clash');
+
+      const [scRace, rstRace] = await Promise.all([
+        c3.scaleCorpusTo(1600),
+        c3.resetPlayground({ initialDocs: 40, initialVecDocs: 16 }),
+      ]);
+      assert.equal(rstRace.docCount, 40, 'resetPlayground racing scaleCorpusTo must restore 40 docs');
+      assert.equal(c3.docCount, 40, 'cancelled scaleCorpusTo must never overwrite post-reset docCount');
+      assert.equal(scRace.cancelled, true, 'scaleCorpusTo interrupted by reset must report cancelled=true');
+      const postQ = await c3.searchBm25('wasm', 4n);
+      assert.ok(postQ.hits.length >= 1, 'catalog must remain healthy after scale-vs-reset race');
+    } finally {
+      await c3.dispose();
+    }
+
+    const badManifest = structuredClone(manifest);
+    badManifest.modules.profile_full.sha256 = '0'.repeat(64);
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => fullWasmBytes.buffer.slice(fullWasmBytes.byteOffset, fullWasmBytes.byteOffset + fullWasmBytes.byteLength),
+    });
+    try {
+      const cBad = new PlaygroundController({
+        manifest: badManifest,
+        fullWasmUrl: 'mock://profile_full.wasm',
+        preferOpfsWorker: false,
+      });
+      await assert.rejects(() => cBad._ensureFullWasmBytes(), (e) => e instanceof AlienDBError && e.code === 'integrity-error');
+      assert.equal(cBad._fullWasmBytes, null, 'failed SHA-256 verification must never cache tampered Wasm bytes');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  }
+
   // Optional browser/simulator preflight reporting (never silently omitted)
   const hasChrome = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].some((p) =>
     fs.existsSync(p),

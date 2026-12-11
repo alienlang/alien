@@ -1,7 +1,7 @@
 ;;; audio_rt.wasm_audit_flow -- closed opcode allowlist, control-flow-sound abstract provenance stack,
 ;;; interval permission checker, and structured CFG / release-ordering audit for audio_rt.wasm_audit
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.1, 6.5, and 6.6). Pure.
-;;; Tracks an abstract operand stack (`AConst u`, `APtr lo hi`, `AParamDst`, `AOth`) and control-flow-sound
+;;; Tracks an abstract operand stack (`AConst u`, `APtr lo hi dyn-hi`, `AParamDst`, `AOth`) and control-flow-sound
 ;;; local provenance (saving/merging across `if`/`else`, `block`/`br`, loop-written local havoc, and
 ;;; unreachable code after `br`/`return`). Enforces closed opcode allowlists, unsigned address interval
 ;;; overlap checks for static/pointer/base accesses, exclusive header atomics in `shared` mode, top-level
@@ -23,8 +23,9 @@
   (import audio_rt.wasm_dec :as wd)
 
   ;; Abstract stack/local provenance: exact unsigned 32-bit constant, proven non-negative bounded offset
-  ;; `0 <= v <= hi`, proven region pointer `[lo, hi)`, proven read-only `param_meta[id].dst`, or unknown value.
-  (data AVal (AConst (u i64)) (ABound (hi i64)) (APtr (lo i64) (hi i64)) (AParamDst) (AOth))
+  ;; `0 <= v <= hi`, proven region pointer `[lo, hi)` with dynamic upper offset `dyn-hi`,
+  ;; proven read-only `param_meta[id].dst`, or unknown value.
+  (data AVal (AConst (u i64)) (ABound (hi i64)) (APtr (lo i64) (hi i64) (dyn-hi i64)) (AParamDst) (AOth))
 
   ;; Control-frame entry preserving pre-branch and branch-target local provenance for sound CFG merges.
   ;; `kind`: 0=fn, 1=block, 2=loop, 3=if, 4=else.
@@ -215,25 +216,25 @@
            (evs-hi (fx+ evs-lo (if (null evs-r) 0 (ir/region-bytes evs-r)))))
       (cond
         ((and (fx>= pm-off 0) (fx= u pm-off))
-         (APtr pm-off (fx+ pm-off (fx* (len (sc/program-params p)) 32))))
+         (APtr pm-off (fx+ pm-off (fx* (len (sc/program-params p)) 32)) 0))
         ((and (fx>= bm-off 0) (fx= u bm-off))
-         (APtr bm-off (fx+ bm-off (fx* (len (sc/program-banks p)) 16))))
-        ((fx= u mb-off) (APtr mb-off mb-end))
-        ((fx= u ring-lo) (APtr ring-lo ring-hi))
-        ((fx= u evs-lo) (APtr evs-lo evs-hi))
+         (APtr bm-off (fx+ bm-off (fx* (len (sc/program-banks p)) 16)) 0))
+        ((fx= u mb-off) (APtr mb-off mb-end 0))
+        ((fx= u ring-lo) (APtr ring-lo ring-hi 0))
+        ((fx= u evs-lo) (APtr evs-lo evs-hi 0))
         (t (AOth)))))
 
-  ;; Map `(AConst u) + (ABound hi)` into a strictly bounded `APtr` whose upper slack accounts for `hi`,
-  ;; so `check-mem-addr` enforces `lo + hi + off + w <= rhi` across every access width `w` and `memarg` `off`.
+  ;; Map `(AConst u) + (ABound hi)` into a strictly bounded `APtr(lo, rhi, hi)` preserving the true region
+  ;; ceiling `rhi`, so `check-mem-addr` enforces `lo + hi + off + w <= rhi` and unshrunk interval checks.
   (def- ptr-from-base-bounded ((u i64) (hi i64) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
     (let ((base-v (ptr-from-base u p wml)))
       (match base-v
-        ((APtr lo rhi)
-         (if (and (fx>= hi 0) (fx< (fx+ lo hi) rhi)) (APtr lo (fx- rhi hi)) (AOth)))
+        ((APtr lo rhi _)
+         (if (and (fx>= hi 0) (fx< (fx+ lo hi) rhi)) (APtr lo rhi hi) (AOth)))
         (_ (let ((r-iv (find-region-at p wml (ir/kernel-regions (sc/program-kernel p)) u)))
              (if-some (iv r-iv)
                (if (and (fx>= hi 0) (fx< (fx+ (car iv) hi) (cdr iv)))
-                 (APtr (car iv) (fx- (cdr iv) hi))
+                 (APtr (car iv) (cdr iv) hi)
                  (AOth))
                (AOth)))))))
 
@@ -370,12 +371,12 @@
                    (or (fx< eff sbase) (fx> eff-end (fx+ sbase (lay/HDR-BYTES)))))
               (cat nm ": position must only read slab header"))
              (t ""))))
-        ((APtr lo hi)
+        ((APtr lo hi dyn-hi)
          (let ((eff-lo (fx+ lo off))
-               (eff-end (fx+ lo (fx+ off w))))
+               (eff-end (fx+ lo (fx+ dyn-hi (fx+ off w)))))
            (cond
              (is-at (cat nm ": atomic access must use static base 0"))
-             ((or (fx< off 0) (fx> eff-end hi) (fx> hi mem-end))
+             ((or (fx< off 0) (fx< dyn-hi 0) (fx> eff-end hi) (fx> hi mem-end))
               (cat nm ": pointer access + offset exceeds target region bounds"))
              ((and (not is-at) shared (overlaps-hdr-atomics eff-lo hi sbase))
               (cat nm ": plain pointer access overlaps header atomic word in shared module"))
@@ -494,7 +495,10 @@
            (pm-o (wl/wasmmemlayout-param-meta-off wml))
            (pm-e (if (fx>= pm-o 0) (fx+ pm-o (fx* (len (sc/program-params p)) 32)) -1))
            (saw-pm (or (fst-saw-pm st2)
-                       (match addr-v ((APtr lo hi) (and (fx>= pm-o 0) (fx= lo pm-o) (fx= hi pm-e))) (_ nil)))))
+                       (match addr-v
+                         ((APtr lo hi dyn-hi)
+                          (and (fx>= pm-o 0) (fx= lo pm-o) (fx= hi pm-e) (fx= dyn-hi 0)))
+                         (_ nil)))))
       (make-fst (fst-astk st2) (fst-lprov st2) (fst-cstk st2) (fst-loop-d st2) (fst-if-d st2) (fst-blk-d st2)
                 (fst-dead st2) (fst-drain-2back-used st2) (fst-saw-pub-init st2) (fst-saw-pub-prod st2)
                 (fst-saw-pub-pos st2) (or (fst-saw-pub-cons st2) (and is-st (fx= eff-opt cons-o)))
@@ -527,14 +531,17 @@
               (fst-saw-magic st) (fst-saw-pm st) (fst-saw-ts st) (fst-saw-bs st) (fst-saw-l2p st) (fst-saw-hdr st)
               (fst-errs st)))
 
-  ;; Merge abstract provenance across `select(v1, v2, cond)` for two certified base/pointer operands.
+  ;; Merge abstract provenance across `select(v1, v2, cond)` without widening across distinct regions.
   (def- merge-select-val ((v1 AVal) (v2 AVal) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
     (let ((p1 (match v1 ((AConst a) (ptr-from-base a p wml)) (_ v1)))
           (p2 (match v2 ((AConst b) (ptr-from-base b p wml)) (_ v2))))
       (match p1
-        ((APtr l1 h1)
+        ((APtr l1 h1 d1)
          (match p2
-           ((APtr l2 h2) (APtr (if (fx< l1 l2) l1 l2) (if (fx> h1 h2) h1 h2)))
+           ((APtr l2 h2 d2)
+            (if (and (fx= l1 l2) (fx= h1 h2))
+              (APtr l1 h1 (if (fx> d1 d2) d1 d2))
+              (AOth)))
            (_ (AOth))))
         (_ (AOth)))))
 
@@ -749,8 +756,10 @@
            (let* ((p0 (pop1 astk)) (av (car p0))
                   (st1 (check-mem-op nm nil nil al off w av p wml shared wivs (with-astk st (cdr p0))))
                   (res-v (match av
-                           ((APtr lo hi)
-                            (if (and (fx>= pm-o 0) (fx= lo pm-o) (fx= hi pm-e) (fx= off 0) (fx= w 4)) (AParamDst) (AOth)))
+                           ((APtr lo hi dyn-hi)
+                            (if (and (fx>= pm-o 0) (fx= lo pm-o) (fx= hi pm-e) (fx= off 0) (fx= w 4)
+                                     (fx= dyn-hi 0))
+                              (AParamDst) (AOth)))
                            (_ (AOth)))))
              (with-astk st1 (cons res-v (fst-astk st1)))))
           ((wd/WiMemStore _ al off w)
