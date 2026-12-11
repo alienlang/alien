@@ -457,7 +457,7 @@
       (if (or (fx<= keff 0) (fx<= n 0) (fx>= qlo qhi))
         (repeat-nil (fx- qhi qlo) nil)
         (let* ((ef-eff (lim/max-i64 ef keff))
-               (ccap (lim/max-i64 (fxshl ef-eff 3) 512))
+               (ccap (lim/min-i64 (lim/max-i64 (fxshl ef-eff 3) 512) (lim/min-i64 n 16777216)))
                (bx (make-batchctx idx (core/hnswindex-metric-code idx) n (fx+ (core/hnswindex-m0 idx) 1)
                                   (core/hnswindex-vecs idx) (core/hnswindex-norms2 idx) (core/hnswindex-inv-norms idx)
                                   (core/hnswindex-l0 idx) queries qhi keff ef-eff filt)))
