@@ -32,6 +32,7 @@ import {
   AlienMediaWasm,
   defaultWasmLimits,
   encodeWireLimits,
+  FULL_W12_EXPORTS,
 } from './index.mjs';
 
 // Independent hardcoded ABI allowlists (NOT imported from index.mjs).
@@ -1124,6 +1125,104 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     e.amm_wasm_decode_thumbnail(inPtr, BigInt(jpegOri6.length), 8n, 8n, 1n, outPtr, BigInt(reqBytes), meta8Ptr),
     1n,
   );
+
+  // Live 64 MiB + 1 input-limit test -> -3 with meta8Ptr zeroed (no trap)
+  const bigLen = 67108865;
+  const bigPtr = Number(e.alien_wasm_alloc(bigLen)) >>> 0;
+  assert.ok(bigPtr > 0);
+  new Uint8Array(e.memory.buffer, meta8Ptr, 32).fill(0xee);
+  assert.equal(
+    e.amm_wasm_decode_thumbnail(bigPtr, BigInt(bigLen), 8n, 8n, 1n, outPtr, 65536n, meta8Ptr),
+    -3n,
+  );
+  assert.ok(new Uint8Array(e.memory.buffer, meta8Ptr, 32).every((b) => b === 0));
+
+  // 258-APP15 + EXIF-6 orientation-parity test (single source of truth: >256 pre-SOS segments caps EXIF parsing -> ori=1)
+  {
+    const app15 = new Uint8Array([0xff, 0xef, 0x00, 0x02]);
+    const chunks = [jpegOri6.subarray(0, 2)];
+    for (let i = 0; i < 258; i++) chunks.push(app15);
+    chunks.push(jpegOri6.subarray(2));
+    const totalLen = chunks.reduce((s, c) => s + c.length, 0);
+    const jpeg258 = new Uint8Array(totalLen);
+    let pos = 0;
+    for (const c of chunks) {
+      jpeg258.set(c, pos);
+      pos += c.length;
+    }
+    const mPar = new AlienMediaWasm(fullBytes, { expectedProfile: 1 });
+    const th258 = mPar.decodeThumbnail(jpeg258, 8, 8, { autoOrient: true });
+    assert.equal(th258.orientation, 1);
+    assert.equal(th258.orientationApplied, false);
+    mPar.dispose();
+  }
+
+  // Legacy 25-export W12 manifest loader test (no amm_wasm_decode_thumbnail -> loads cleanly, decodeThumbnail throws PROFILE_DISABLED)
+  {
+    const encUleb = (n) => {
+      const out = [];
+      let v = n >>> 0;
+      do {
+        let b = v & 0x7f;
+        v >>>= 7;
+        if (v) b |= 0x80;
+        out.push(b);
+      } while (v);
+      return out;
+    };
+    const sec = (id, body) => [id, ...encUleb(body.length), ...body];
+    const fnNames = FULL_W12_EXPORTS.filter((nm) => nm !== 'memory');
+    // Types: 0: ()->i32, 1: ()->i64, 2: (i32)->i32
+    const typeSec = sec(1, [3, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x7e, 0x60, 1, 0x7f, 1, 0x7f]);
+    const funcTypes = fnNames.map((nm) => (nm === 'amm_profile_level' ? 1 : nm === 'alien_wasm_alloc' ? 2 : 0));
+    const funcSec = sec(3, [...encUleb(funcTypes.length), ...funcTypes]);
+    const memSec = sec(5, [1, 0, 64]); // 4 MiB linear memory
+    // Mutable i32 global 0 = bump ptr starting at 1024
+    const globSec = sec(6, [1, 0x7f, 0x01, 0x41, 0x80, 0x08, 0x0b]);
+    const expEntries = [
+      [...'memory'].map((c) => c.charCodeAt(0)),
+      ...fnNames.map((nm) => [...nm].map((c) => c.charCodeAt(0))),
+    ];
+    const expBody = [...encUleb(expEntries.length)];
+    expBody.push(...encUleb(expEntries[0].length), ...expEntries[0], 0x02, 0x00);
+    for (let i = 0; i < fnNames.length; i++) {
+      const nb = expEntries[i + 1];
+      expBody.push(...encUleb(nb.length), ...nb, 0x00, ...encUleb(i));
+    }
+    const expSec = sec(7, expBody);
+    const codeBodies = fnNames.map((nm) => {
+      if (nm === 'amm_profile_level') return [4, 0, 0x42, 0x01, 0x0b]; // i64.const 1
+      if (nm === 'alien_wasm_alloc') {
+        // local 1 = old ptr; global.set 0 (old + ((size + 15) & ~15)); return old
+        const body = [
+          1, 1, 0x7f, // 1 local i32 (idx 1)
+          0x23, 0x00, // global.get 0
+          0x22, 0x01, // local.tee 1
+          0x20, 0x00, // local.get 0
+          0x41, 0x0f, 0x6a, // + 15
+          0x41, 0x70, 0x71, // & -16
+          0x6a, // + old
+          0x24, 0x00, // global.set 0
+          0x20, 0x01, // local.get 1
+          0x0b,
+        ];
+        return [...encUleb(body.length), ...body];
+      }
+      return [4, 0, 0x41, 0x00, 0x0b]; // i32.const 0
+    });
+    const codeSec = sec(10, [...encUleb(codeBodies.length), ...codeBodies.flat()]);
+    const w12Bytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...typeSec, ...funcSec, ...memSec, ...globSec, ...expSec, ...codeSec,
+    ]);
+    const mW12 = new AlienMediaWasm(w12Bytes, { expectedProfile: 1, inCap: 16, outCap: 16 });
+    assert.equal(mW12.profileLevel, 1);
+    assert.throws(
+      () => mW12.decodeThumbnail(jpegOri6, 8, 8),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_PROFILE_DISABLED,
+    );
+    mW12.dispose();
+  }
 }
 
 // Verify frozen format constants 1..7
