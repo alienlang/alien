@@ -258,7 +258,10 @@ xa_air_opt_bw_lset_p(O) ->
                             "rt_fbip_i64_vec_set",
                             "rt_fbip_i32_vec_set",
                             "rt_fbip_f32_vec_set",
-                            "rt_fbip_u8_vec_set"
+                            "rt_fbip_u8_vec_set",
+                            "rt_fbip_u8_vec_set_u16",
+                            "rt_fbip_u8_vec_set_u32",
+                            "rt_fbip_u8_vec_set_u56"
                         ]
                     );
                 false -> nil
@@ -5381,6 +5384,10 @@ xa_air_opt_kd_fp(Rpo, Blocks, Blkidx, Rn, Valtbl, PredM, BackM, SpecM, EntrySeed
     case (al_len(BackM) =:= 0) of
         true -> Wr;
         false ->
+            InitM = case (EntrySeed =:= nil orelse EntrySeed =:= []) of
+                true -> #{};
+                false -> al_put(#{}, 0, EntrySeed)
+            end,
             Cr = xa_air_opt_kd_check_hdrs(
                 maps:keys(BackM),
                 Blocks,
@@ -5389,7 +5396,7 @@ xa_air_opt_kd_fp(Rpo, Blocks, Blkidx, Rn, Valtbl, PredM, BackM, SpecM, EntrySeed
                 al_nth(6, Wr),
                 EntrySeed,
                 Step,
-                #{},
+                InitM,
                 true
             ),
             case al_truthy(al_car(Cr)) of
@@ -5490,7 +5497,7 @@ xa_air_opt_kd_rw_insts(Insts, I, N, RngM, FoldM, DivRwM, Acc, Chg) ->
                             (is_list(Rv) andalso Rv =/= []) andalso
                             (al_car(Rv) == al_cdr(Rv)) andalso
                             al_truthy(xa_air_l_fixnum_fits(al_car(Rv))) andalso
-                            al_truthy(xa_air_opt_kb_int_op_p(Opstr)) andalso
+                            (al_truthy(xa_air_opt_kb_int_op_p(Opstr)) orelse (Opstr =:= "l.val.bits")) andalso
                             (not al_truthy(xa_air_opt_kb_const_form_p(Ins, al_car(Rv))))) of
                             true -> xa_air_mk_inst(
                                 Dsts,
@@ -5571,7 +5578,11 @@ xa_air_opt_kd_rw_blks(Rpo, Blocks, LiveM, RngM, FoldM, DivRwM, BlksM, Folded) ->
 xa_air_opt_kd_fn_seeded(Fn, EntrySeed) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
-    case ((Nb =:= 0) orelse (not al_truthy(xa_air_opt_kd_has_div_blks(Blocks, 0, Nb)))) of
+    case ((Nb =:= 0) orelse
+        ((not al_truthy(xa_air_opt_kd_has_div_blks(Blocks, 0, Nb))) andalso
+            ((EntrySeed =:= nil orelse EntrySeed =:= []) orelse
+                (not al_truthy(xa_air_opt_loop_enabled_p(Fn))) orelse
+                (Nb > 128)))) of
         true -> Fn;
         false ->
             Valtbl = xa_air_fn_valtbl(Fn),
@@ -5589,7 +5600,9 @@ xa_air_opt_kd_fn_seeded(Fn, EntrySeed) ->
             end,
             Wr = xa_air_opt_kd_fp(Rpo, Blocks, Blkidx, Rn, Valtbl, PredM, BackM, SpecM, EntrySeed, Hdr0, 1),
             case ((Wr =:= nil orelse Wr =:= []) orelse
-                ((al_len(al_nth(1, Wr)) =:= 0) andalso (al_len(al_nth(2, Wr)) =:= 0))) of
+                ((EntrySeed =:= nil orelse EntrySeed =:= []) andalso
+                    (al_len(al_nth(1, Wr)) =:= 0) andalso
+                    (al_len(al_nth(2, Wr)) =:= 0))) of
                 true -> Fn;
                 false ->
                     Rw = xa_air_opt_kd_rw_blks(
@@ -5805,11 +5818,16 @@ xa_air_opt_lh_loop_safe_p(Bids, Bm) ->
         end
     end.
 
-%% Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-%% on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+%% Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+%% 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 % local
 xa_air_opt_lh_op_ok_p(Op) ->
-    ((Op =:= "l.umulh") orelse (Op =:= "l.mulh") orelse (Op =:= "l.mul")).
+    ((Op =:= "l.umulh") orelse
+        (Op =:= "l.mulh") orelse
+        (Op =:= "l.mul") orelse
+        (Op =:= "l.add") orelse
+        (Op =:= "l.sub") orelse
+        (Op =:= "l.xor")).
 
 % local
 % -spec xa_air_opt_lh_count_insts(list(), integer(), integer(), any(), any()) -> any().
@@ -5834,7 +5852,7 @@ xa_air_opt_lh_count_insts(Insts, I, N, CntM, Ks) ->
                         true ->
                             W = case ((Op =:= "l.umulh") orelse (Op =:= "l.mulh") orelse (Op =:= "l.mul")) of
                                 true -> 6;
-                                false -> 1
+                                false -> 2
                             end,
                             Prev = case maps:is_key(C, CntM) of
                                 true -> maps:get(C, CntM, nil);
@@ -6065,7 +6083,9 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, Entry
             Li = xa_air_opt_licm_loop_info(H, Hm, PredsM, Rn, Rpo, Bm, Blocks, Blkidx, Valtbl),
             Bids = al_nth(1, Li),
             Pre = al_nth(2, Li),
-            case ((Pre =:= nil orelse Pre =:= []) orelse (not al_truthy(xa_air_opt_lh_loop_safe_p(Bids, Bm)))) of
+            case ((Pre =:= nil orelse Pre =:= []) orelse
+                (is_number(Pre) andalso maps:is_key(Pre, Hm)) orelse
+                (not al_truthy(xa_air_opt_lh_loop_safe_p(Bids, Bm)))) of
                 true ->
                     xa_air_opt_lh_loops(
                         al_cdr(Hdrs),
@@ -6083,7 +6103,7 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, Entry
                     );
                 false ->
                     Cr = xa_air_opt_lh_count_blks(Bids, Bm, #{}, nil),
-                    Pr = xa_air_opt_lh_pick_n(al_cdr(Cr), al_car(Cr), Valtbl, 2, Id, #{}, nil),
+                    Pr = xa_air_opt_lh_pick_n(al_cdr(Cr), al_car(Cr), Valtbl, 4, Id, #{}, nil),
                     Km = al_nth(0, Pr),
                     Pins = al_nth(1, Pr),
                     case (Pins =:= nil orelse Pins =:= []) of

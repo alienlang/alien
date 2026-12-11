@@ -1824,7 +1824,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto sl = xa_be_wasm_assign_slots(al_map_keys(across), across, AlMap{}, int64_t{0});
   const auto srm = xa_be_wasm_slot_res_map(al_head(sl), across, uses, blks);
   const auto vpair = xa_be_wasm_vpair_plan(blks, nb, al_nth(int64_t{1}, al), valtbl, uses, srm, al_head(sl));
-  const auto mchk = xa_be_wasm_mchk_plan(blks, infos, nb, scfg, al_get(mc, "nogc"), valtbl);
+  const auto mchk = xa_be_wasm_mchk_plan(blks, infos, nb, scfg, al_get(mc, "nogc"), valtbl, al_head(vpair));
   const auto ilb = al_if(al_is_null(scfg), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{4}, scfg); });
   const auto use_tlim8 = ((!(al_truthy(xa_be_wasm_o(mc, "compact")))) &&
     (!al_truthy(rt_p)) &&

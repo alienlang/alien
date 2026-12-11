@@ -137,9 +137,11 @@
       (t (let* ((ti (f64->int (f64* x 1.0))) (ft (f64 ti)))
            (if (f64< x ft) (f64- ft 1.0) ft)))))
 
-  ;; Allocates an affine packed RGBA !i32-vec initialized to color c in one memset/fill pass.
+  ;; Allocates an affine packed RGBA !i32-vec initialized to color c in one memset/fill pass (empty on overflow/bad dims).
   (def px32-make ((w i64) (h i64) (c Color)) -> !i32-vec
-    (i32-vec-make (fx* w h) (color-pack-i32 c)))
+    (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ 67108864 h)))
+      (i32-vec-make 0 0)
+      (i32-vec-make (fx* w h) (color-pack-i32 c))))
 
   ;; Clears a packed RGBA !i32-vec to color c.
   (def px32-clear ((px !i32-vec) (c Color)) -> !i32-vec
@@ -1641,7 +1643,7 @@
            (cy0 (if (fx< (cliprect-y0 clip) 0) 0 (cliprect-y0 clip)))
            (cx1 (if (fx> (cliprect-x1 clip) w) w (cliprect-x1 clip)))
            (cy1 (if (fx> (cliprect-y1 clip) h) h (cliprect-y1 clip))))
-      (if (or (fx<= w 0) (fx<= h 0) (fx< (i32-vec-len px) (fx* w h))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (i32-vec-len px) h))
               (fx<= ecnt 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
         px
         (let* ((bx0 (loc-floor-i (rp/edges-min-x ed) cx0 cx1))
@@ -1698,7 +1700,7 @@
   ;; Rasterizes packed Edges into an affine RGBA !u8-vec buffer (no-op if buffer is undersized for w x h).
   (def raster-fill-edges-buf ((buf !u8-vec) (w i64) (h i64) (clip ClipRect)
                               (ed rp/Edges) (fill-rule sym) (paint Paint)) -> !u8-vec
-    (if (or (fx<= w 0) (fx<= h 0) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)))
+    (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (fxshr (u8-vec-len buf) 2) h)))
       buf
       (let* (((px !i32-vec) (u8vec-to-px32 buf))
              ((px !i32-vec) (px32-fill-edges px w h clip ed fill-rule paint))

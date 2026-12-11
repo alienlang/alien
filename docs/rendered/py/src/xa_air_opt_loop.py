@@ -2993,20 +2993,7 @@ def xa_air_opt_loop_factor(lp, iv, fx):
         blocks,
         [None, None, None]
     )
-    if ((xa_list_len(bids) > 4) or
-        (n > 16) or
-        al_truthy(nth(0, sum_2)) or
-        al_truthy(nth(1, sum_2)) or
-        al_truthy(nth(2, sum_2))):
-        return 0
-    elif (not al_truthy(xa_air_opt_loop_no_cold_p(bids, blocks))):
-        return 0
-    elif (not al_truthy(xa_air_opt_loop_closed_p(bids, lp[0], lp[1], blocks, fx[1]))):
-        return 0
-    elif (n <= 10):
-        return 4
-    else:
-        return 2
+    return xa_word_loop_unroll_factor(bids, blocks, n, sum_2, lp, fx)
 
 # Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
 def xa_air_opt_loop_copies(blks, fx, f: int, taken, acc):
@@ -3026,7 +3013,14 @@ def xa_air_opt_loop_unroll_copy(cl, next_hn, lp, iv, fx, lm, cu):
     hb = xa_air_opt_loop_find_named(cl[0], hn)
     tref = nth((2 if al_truthy(iv[11]) else 1), xa_air_term_args(xa_air_blk_term(hb)))
     hb2 = (
-        xa_air_opt_loop_with(hb, xa_air_blk_insts(hb), xa_air_opt_loop_jump(tref))
+        xa_air_mk_blk(
+            -1,
+            xa_air_blk_name(hb),
+            xa_word_loop_strip_range_params(xa_air_blk_params(hb), None),
+            xa_air_blk_insts(hb),
+            xa_air_opt_loop_jump(tref),
+            xa_air_blk_attrs(hb)
+        )
         if (cu is None)
         else xa_air_opt_loop_unroll_head(hb, tref, lp, iv, vmap, lm, cu)
     )
@@ -3444,7 +3438,9 @@ def xa_air_opt_loop_phases(fn):
     fx0 = xa_air_opt_loop_fcx(fn)
     f0 = (fn if (fx0 is None) else xa_air_opt_loop_prop_facts_fx(fn, fx0))
     p1 = xa_air_opt_loop_phase_c(sym("bce"), f0, {}, 0, 6, (cons(fn, fx0) if al_eq(f0, fn) else None))
-    f1 = (xa_air_opt_l_fn_core(nth(0, p1)) if (nth(2, p1) > 0) else nth(0, p1))
+    f1a = (xa_air_opt_l_fn_core(nth(0, p1)) if (nth(2, p1) > 0) else nth(0, p1))
+    f1b = (xa_word_l_bce_sar_fn(f1a) if (nth(2, p1) > 0) else f1a)
+    f1 = (f1a if al_eq(f1b, f1a) else xa_air_opt_l_fn_core(f1b))
     no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec")
     pv = (
         [f1, nth(1, p1), nth(2, p1)]
@@ -3484,7 +3480,7 @@ def xa_air_opt_loop_fn(fn):
         if al_num_eq(nth(1, r), 0):
             return fn
         else:
-            return xa_air_opt_licm_fn(xa_air_opt_l_fn_core(nth(0, r)))
+            return xa_word_loop_post_opt(nth(0, r))
 
 # Applies xa-air-opt-loop-fn to every function of an AIR-L module record.
 def xa_air_opt_loop_mod(lmod):

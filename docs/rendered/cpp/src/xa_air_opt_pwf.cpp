@@ -6177,6 +6177,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_eq(xa_air_v_op_tag(al_head(args)), al_sym("var")) &&
         al_has(cm, xa_air_v_op_arg1(al_head(args)))) {
         return al_put(cm, dn, al_get(cm, xa_air_v_op_arg1(al_head(args))));
+      } else if (al_equal(op, "call.rt")) {
+        return xa_word_kd_caller_u64_const(dn, args, cm);
       } else {
         return cm;
       }

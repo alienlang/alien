@@ -2458,7 +2458,15 @@ def xa_air_rt_w1d_slice_part_05():
                                 sym("x86-64"),
                                 [
                                     sym("if"),
-                                    [sym("and"), [sym(">="), sym("step"), 32], [sym(">="), sym("span"), 31]],
+                                    [
+                                        sym("and"),
+                                        [sym(">="), sym("span"), 31],
+                                        [
+                                            sym("!="),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                            0
+                                        ]
+                                    ],
                                     [sym("tailcall"), "rt_w1d_sfind_avx2", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
                                 ],
                                 [

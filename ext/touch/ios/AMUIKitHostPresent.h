@@ -478,6 +478,42 @@ measureAttrsFor(AMUIKitViewController *vc, uint16_t fid, uint16_t fw,
   return attrs;
 }
 
+/* Wave 26D: Apply AM_PROP_INPUT_TYPE / AM_PROP_RETURN_KEY / AM_PROP_FOCUSED to UITextField. */
+static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x) {
+  if (n.kind != AM_VIEW_TEXT_FIELD || ![n.view isKindOfClass:[UITextField class]]) return;
+  UITextField *tf = (UITextField *)n.view;
+  if (p == AM_PROP_INPUT_TYPE) {
+    tf.secureTextEntry = (x == AM_INPUT_PASSWORD);
+    tf.keyboardType = (x == AM_INPUT_EMAIL)    ? UIKeyboardTypeEmailAddress
+                    : (x == AM_INPUT_NUMBER)   ? UIKeyboardTypeNumberPad
+                    : (x == AM_INPUT_SEARCH)   ? UIKeyboardTypeWebSearch
+                                               : UIKeyboardTypeDefault;
+    BOOL noAuto = (x == AM_INPUT_EMAIL || x == AM_INPUT_PASSWORD);
+    tf.autocapitalizationType = noAuto ? UITextAutocapitalizationTypeNone : UITextAutocapitalizationTypeSentences;
+    tf.autocorrectionType = noAuto ? UITextAutocorrectionTypeNo : UITextAutocorrectionTypeDefault;
+  } else if (p == AM_PROP_RETURN_KEY) {
+    tf.returnKeyType = (x == AM_RETURN_DONE)   ? UIReturnKeyDone
+                     : (x == AM_RETURN_NEXT)   ? UIReturnKeyNext
+                     : (x == AM_RETURN_SEARCH) ? UIReturnKeySearch
+                     : (x == AM_RETURN_SEND)   ? UIReturnKeySend
+                                               : UIReturnKeyDefault;
+  } else if (p == AM_PROP_FOCUSED) {
+    if (x != 0) {
+      if (tf.window) {
+        if (!tf.isFirstResponder) [tf becomeFirstResponder];
+      } else {
+        __weak UITextField *wtf = tf;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          UITextField *stf = wtf;
+          if (stf && stf.window && !stf.isFirstResponder) [stf becomeFirstResponder];
+        });
+      }
+    } else if (tf.isFirstResponder) {
+      [tf resignFirstResponder];
+    }
+  }
+}
+
 static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
                       int32_t mw, uint16_t ml, const uint8_t *s, uint16_t z,
                       int32_t *ow, int32_t *oh) {

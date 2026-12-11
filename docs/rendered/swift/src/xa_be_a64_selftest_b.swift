@@ -3385,6 +3385,93 @@ func xaBeA64ScalarDensSelftest() -> Any? {
             ["ret"]
         ]
     )
+    let x30SinkNeg = xaBeA64PeepPost(
+        [
+            ["lbl", "f17"],
+            ["and-bm", 9, 30, 0, 0],
+            ["mov-rr", 30, 0],
+            ["cbnz", 9, 10],
+            ["movz", 0, 1, 0],
+            ["ret"],
+            ["lbl", 10],
+            ["movz", 0, 2, 0],
+            ["ret"]
+        ]
+    )
+    let x29SinkNeg = xaBeA64PeepPost(
+        [
+            ["lbl", "f18"],
+            ["and-bm", 9, 29, 0, 0],
+            ["ldp-post", 29, 30, 31, 2],
+            ["cbnz", 9, 10],
+            ["movz", 0, 1, 0],
+            ["ret"],
+            ["lbl", 10],
+            ["movz", 0, 2, 0],
+            ["ret"]
+        ]
+    )
+    let stppreB1Neg = xaBeA64PeepPost(
+        [
+            ["lbl", "f19"],
+            ["movz", 1, 1, 0],
+            ["stp-pre", 5, 6, 1, -16],
+            ["cmp-i", 2, 3],
+            ["cset", 9, "eq"],
+            ["orr-r", 0, 1, 9],
+            ["ret"]
+        ]
+    )
+    let stppreAndNeg = xaBeA64PeepPost(
+        [
+            ["lbl", "f20"],
+            ["and-bm", 9, 1, 0, 0],
+            ["stp-pre", 5, 6, 1, -16],
+            ["cbnz", 9, 10],
+            ["movz", 0, 1, 0],
+            ["ret"],
+            ["lbl", 10],
+            ["movz", 0, 2, 0],
+            ["ret"]
+        ]
+    )
+    let stppreIdxNeg = xaBeA64PeepPost(
+        [
+            ["lbl", "f21"],
+            ["add-i", 16, 20, 11],
+            ["ldr-rd", 0, 16, 1, 0],
+            ["stp-pre", 5, 6, 1, -16],
+            ["add-i", 16, 21, 11],
+            ["ldr-rd", 1, 16, 1, 0],
+            ["fadd-d", 0, 0, 1],
+            ["movz", 16, 0, 0],
+            ["ret"]
+        ]
+    )
+    let c16HdrNeg = xaBeA64PeepPairLdst(
+        [
+            ["lbl", "f22"],
+            ["ldur-x", 16, 29, -40],
+            ["stur-x", 16, 29, -16],
+            ["ldur-x", 16, 29, -32],
+            ["stur-x", 16, 29, -8],
+            ["movz", 16, 0, 0],
+            ["movz", 17, 0, 0],
+            ["ret"]
+        ],
+        nil
+    )
+    let x18BlNeg = xaBeA64PeepPost(
+        [
+            ["lbl", "f23"],
+            ["movz", 18, 1, 0],
+            ["bl", "foo"],
+            ["cmp-i", 2, 3],
+            ["cset", 9, "eq"],
+            ["orr-r", 0, 18, 9],
+            ["ret"]
+        ]
+    )
     let ok = (xaBeA64IrHasExactOpP(csetOrr, ["csinc", 23, 23, 31, "vc"]) != nil &&
         !(xaBeA64IrHasOpP(csetAndNeg, "csel") != nil) &&
         xaBeA64IrHasExactOpP(csetTst, ["ccmp-i", 4, 0, 4, "lt"]) != nil &&
@@ -3410,7 +3497,14 @@ func xaBeA64ScalarDensSelftest() -> Any? {
         csId == [["lbl", "f13"], ["mov-rr", 0, 2], ["ret"]] &&
         !(xaBeA64IrHasOpP(movkNeg, "csel") != nil) &&
         !(xaBeA64IrHasOpP(unkNeg, "csel") != nil) &&
-        xaBeA64IrHasOpP(msrNeg, "cset") != nil)
+        xaBeA64IrHasOpP(msrNeg, "cset") != nil &&
+        !(xaBeA64IrHasOpP(x30SinkNeg, "tbnz") != nil) &&
+        !(xaBeA64IrHasOpP(x29SinkNeg, "tbnz") != nil) &&
+        !(xaBeA64IrHasOpP(stppreB1Neg, "csinc") != nil) &&
+        !(xaBeA64IrHasOpP(stppreAndNeg, "tbnz") != nil) &&
+        !(xaBeA64IrHasExactOpP(stppreIdxNeg, ["add-i", 16, 1, 11]) != nil) &&
+        !(xaBeA64IrHasOpP(c16HdrNeg, "stp-off") != nil) &&
+        !(xaBeA64IrHasOpP(x18BlNeg, "csinc") != nil))
     if ok != nil {
         return true
     } else {

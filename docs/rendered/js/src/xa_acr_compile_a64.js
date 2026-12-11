@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
@@ -1137,7 +1136,9 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP, capsStr, contracts, dbg)
     const dataNorm0 = nth(5n, vv);
     const userLfuncs = xaAirModFuncs(lmod1);
     const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
-    const optUserRefs0 = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+    const hasStPut = xaAcrRefsHasP("rt_b_recv_stash_put", uRefs0);
+    const hasStTake = xaAcrRefsHasP("rt_b_recv_stash_take", uRefs0);
+    const optUserRefs0 = xaAcrAddStashOptRefs(uRefs0, ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0)));
     const optUserRefs1 = cons("rt_acr_gc_run", optUserRefs0);
     const optUserRefs = (al_truthy(preemptP) ? cons("rt_acr_poll_slow", optUserRefs1) : optUserRefs1);
     const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
@@ -1171,7 +1172,7 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP, capsStr, contracts, dbg)
       const bcloTbl = xaAirRtBcloTable();
       const bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c));
       const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null);
-      const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
+      const uRefs1 = xaAcrDropStashRefs(xaAirRtShakeScanModFns(optFns, uRefs0), null);
       const asmRefs = xaAcrRtStockAsmRefs();
       const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
       const extraRoots = xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, null));
@@ -1192,7 +1193,23 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP, capsStr, contracts, dbg)
       const optPl = (al_truthy(xaAirErrP(optRes)) ? (() => { throw new Error(tail(optRes)); })() : tail(optRes));
       const optChunks = nth(0n, optPl);
       const cmod2 = xaBeA64CmodResetCode(nth(1n, optPl));
-      const asmChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(xaAcrShakeAsm(a64AsmIr, sym("lbl"), shaken), 0n, xaBeA64StreamNew(0n, null)));
+      const stA640 = (
+        al_truthy(hasStPut)
+          ? [[sym("lbl"), "rt_b_recv_stash_put"], [sym("b"), "rt_acr_recv_stash_put"]]
+          : null
+      );
+      const stA64 = (
+        al_truthy(hasStTake)
+          ? xaAppendFast(stA640, [[sym("lbl"), "rt_b_recv_stash_take"], [sym("b"), "rt_acr_recv_stash_take"]])
+          : stA640
+      );
+      const asmChunk = xaBeA64StreamFinishChunk(
+        xaBeA64StreamAddFnIr(
+          xaAppendFast(stA64, xaAcrShakeAsm(a64AsmIr, sym("lbl"), shaken)),
+          0n,
+          xaBeA64StreamNew(0n, null)
+        )
+      );
       const ipr = xaBeA64InitProgramIr(cmod2, topFn, fnLblMap);
       const modf = head(ipr);
       const initIr = tail(ipr);

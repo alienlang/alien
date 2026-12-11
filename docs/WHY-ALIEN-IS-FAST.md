@@ -57,7 +57,7 @@ Alien compiles itself and user programs through a single modular self-hosted com
 - **Mechanically enforced zero-bloat closures:**
   - Hello World carries **0** crypto symbols (`HELLO_WORLD_CRYPTO_SYMS=0`).
   - Wired AlienOS builds carry **0** wireless modules.
-  - Cold AlienBrowser Wasm32 (**419.9 KiB** gz9) carries **0/34** JS, media, PDF, or studio modules.
+  - Cold AlienBrowser Wasm32 (**419.9 KiB** gz9) carries **0/43** banned JS, media, PDF, or studio modules.
   - Default binaries pay **0** ACR scheduler or preemption poll overhead unless `--acr` is requested.
 - **No runtime interop bridges:**
   - Alien-ML executes natively in compiled Alien plus C11/CUDA with zero Python, GIL, or PyTorch runtime bridge.
@@ -86,7 +86,7 @@ In Alien, verification does not compete with optimization; it makes aggressive o
   - 3-bit low tags: `0` fixnum (`n<<3`), `1` pair, `2` string, `3` symbol, `4` closure, `5` boxed-other, `6` BigInt, `7` immediate.
   - Tags fold directly into x86-64 ModRM/SIB displacements (`[p+7]`, `[p+15]`, `[v+11+8i]`) and AArch64 unscaled `ldur`/`stur` offsets with zero untag instructions.
 - **Unboxed structs and vectors:** `SUBTAG_RAW_F64_STRUCT` (header kind `120`), `SUBTAG_RAW_I64_STRUCT` (kind `152`), and packed vectors (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, `u8-vec`) keep raw scalars contiguous with zero per-element boxing.
-- **Native unboxed 64-bit wrapping `u64` ALU ([`ALIEN-U64-DESIGN.md`](ALIEN-U64-DESIGN.md), [`bench/u64/results.json`](../bench/u64/results.json)):** Keeps full 64-bit wrapping hash/PRNG accumulators unboxed in machine GPRs across x86-64, AArch64, and Wasm32 (`3.67x-39.49x` faster than boxed emulation, beating GCC/Clang `-O3` on `TwangMix64` at `516.4 ms` and matching GCC `-O3` on `MurmurHash64A` at `13.94 ms`).
+- **Native unboxed 64-bit wrapping `u64` ALU ([`ALIEN-U64-DESIGN.md`](ALIEN-U64-DESIGN.md), [`bench/u64/results.json`](../bench/u64/results.json)):** Keeps full 64-bit wrapping hash/PRNG accumulators unboxed in machine GPRs across x86-64, AArch64, and Wasm32, taking **#1** over both GCC 14 and Clang 21 `-O3` on `128-bit mul-accumulate` (**43.51 ms**, **1.39x** GCC), `xxHash64` (**4.08 ms** builtin / **4.09 ms** pure), `MurmurHash64A` (**11.43 ms**), and `TwangMix64` (**474.55 ms**).
 - **Closed-world `def-` functions:** Enable parameter/return guard elision, interprocedural BCE, dead-code elimination, and raw unboxed `f64` calls.
 
 ### Type System and Compiler Interplay
@@ -266,7 +266,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - A100-80GB single-GPU LLM pre-training vs PyTorch (`torch.compile` + CUDA Graph + FA2 + fused AdamW): **1.009x** FP32 (`83.1%` MFU) and **1.089x-1.262x** BF16 across all 8 cells (`24/24` strict 5-step parity reps PASS, 0 PyTorch wins).
   - Cross-framework A100 GPU (111 cells): **1.16x-2.04x** geomean over JAX, ONNX Runtime, `llama.cpp`, and vLLM (0 framework wins).
   - A100-40GB 43-cell RecSys suite: up to **12.59x** faster (all 43 cells faster in raw latency, 0 PyTorch wins).
-  - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0: **3.98x-6.03x** faster cold start, **1.14x-1.54x** higher throughput, and **30-46% less VRAM**.
+  - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0 (**#1** on 37/38 metrics per model): **3.95x-6.03x** faster cold start, **1.14x-1.52x** higher throughput, **11.0x-25.5x** lower worst-request ITL stall, and **30-46% less VRAM**.
   - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.40x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
   - 192-vCPU Genoa CPU: up to **1.95x** faster continuous-batch Llama-3 than PyTorch and **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` at half the RAM.
 
@@ -323,7 +323,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - AlienFS: hot 4 KiB reads (**80.6 ns**, **7.78x** SQLite3 `:memory:`), opaque O(1) `ReadView` pins (**147.7 ns**, **7.56x** SQLite3 WAL), authorized tag queries (**1.74 us**, **1.06x** SQLite3), and durable O(1) CoW snapshots (**3.87 us**, **12.12x** SQLite3 100-row copy).
   - AlienKey: **2.35x** faster Argon2id, **2.83x** faster GCM-SIV (beating OpenSSL GCM), **1.66x** faster v2 sync, and **1.03x** faster Passkeys vs OpenSSL 3.5.9; **125.4 KiB** gz9 zero-import `vaultd.wasm`.
   - Verified Boot & Packages: **4.06x** faster `HKDF-SHA256` subkey (`0.59` vs `2.41 us`) and **1.68x** faster hybrid Ed25519+ML-DSA-65 verify (`207.7` vs `349.9 us`) than C11+OpenSSL `3.5.9`; **123.0 KiB** gz9 zero-import `T3-Wasm` boot kernel (`7.74 ms/MiB` streamed blob verify, 12/12 targets green).
-  - AlienNet v3: **1.87M seg/s** (**2,180.9 MiB/s**) userspace dual-stack TCP/IPv6 ring, **168.0k ops/s** HTTP/1.1 12-header codec (**2.31x** faster than Go `net/http`), **3,604.8 MiB/s** pure HTTP/2, and **198.0-209.4 KiB** gz `T3-Wasm` + JS bundles.
+  - AlienNet v3 (all ranked pairs **#1**): **2.01M seg/s** (**2,342.0 MiB/s**) userspace dual-stack TCP/IPv6 ring, **199.0k ops/s** HTTP/1.1 12-header codec (**3.49x** faster than Go `net/http`), **6,034.3 MiB/s** 16 KiB TLS 1.3 record seal (**1.21x** faster than OpenSSL 3.5 BIO `5,000.3 MiB/s`), **3,429.1 MiB/s** pure HTTP/2, and **194.1-206.2 KiB** gz `T3-Wasm` + JS bundles.
   - Desktop: 10% damage blit **14.0 us** native p50 / **14.5 us** Wasm32 p50 (**14.75 us** Wasm32 p99 = **8.66x** tighter than V8 JS).
   - Desktop commit & decode: bitwise-fold `Root6` **23 ns** native / **19.9 ns** Wasm32; zero-alloc `Compact48` **11.6 us**.
 
@@ -345,7 +345,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Zero-VM direct ARM64 & Wasm32 AOT with register-ABI leaf stubs: **89.8 KB** Android core, **83.7 KiB** iOS AlienPic Mach-O, and **37.5 KB** iOS AlienBrowser-on-AlienTouch Mach-O (**-19.4%** smaller than Apple Clang `-O2`).
   - Apple M4 Pro pinch turn: **9.67 us** p50 (**1.13x** faster than Clang `-O2` `10.88 us`).
   - Cold start & memory vs native SDKs: **119.5 ms** iOS (**1.49x** SwiftUI, **-60.6%** RAM) and **203 ms** Android (**3.64x** Android SDK, **-37.9%** RAM).
-  - Live frames & PWA footprint: **34 us** iOS / **277 us** Android gesture p50, **0.00%** 120 Hz jank, and **64.0-64.2 KiB** gz9 cold PWA shell.
+  - Live frames & PWA footprint: **24 us** iOS / **277 us** Android gesture p50 (**0.00%** 120 Hz jank, `2.72 ms` max scroll), **64.54 KiB** gz9 cold PWA shell, and **475 public / 504 total** Lean 4 proofs.
   - Function-level `AMBC v1`/`AMDP v1` hot reload: **0.46 ms** incremental compile at 25k LOC; **1.28 ms** Android (**4,613x** native SDK) and **8.42 ms** iOS (**287x** SwiftUI) state-preserving live edits.
 - **AlienGames:**
   - Two-pass branch-free + 4x-unrolled read-only fast-reject `!f64-vec` SoA simulation over hoisted FBIP and Wasm32 SIMD128 SLP.
@@ -356,10 +356,11 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienAudio (`audio_rt`) and Mobile Media ([`AUDIO-DSP.md`](AUDIO-DSP.md), [`MEDIA-GUIDE.md`](MEDIA-GUIDE.md))
 
 - **AlienAudio:**
-  - Bounded ADSP IR over one 128-byte cache-line-aligned prefaulted slab (0 allocs, 0 GC, 0 locks, 0 syscalls; **217 public / 217 total** Lean 4 proofs) lowered across 5 zero-ULP-parity backends (direct x86-64 AVX2/FMA, direct AArch64 NEON, direct Wasm32 SIMD128, freestanding `nm -u == 0` C11, exact reference oracle).
+  - Bounded ADSP IR over one 128-byte cache-line-aligned prefaulted slab (0 allocs, 0 GC, 0 locks, 0 syscalls; **237 public / 237 total** Lean 4 proofs) lowered across 5 zero-ULP-parity backends (direct x86-64 AVX2/FMA, direct AArch64 NEON, direct Wasm32 SIMD128, freestanding `nm -u == 0` C11, exact reference oracle).
   - Direct x86-64 AVX2/FMA 256-bit YMM (`zero Clang`) sweeps all 4 native workloads vs bare C++ `-O3`, beating even bare C++ `-ffast-math` on `W1_biquad8` (**1.04 us**, **2.10x**), `W2_svf16` (**1.20 us**, **1.08x**), and `W3_synth64` (**18.70 us**, **1.98x** C++ SIMD / **1.71x** `-ffast-math`), plus `W6_comp_lim` (**5.01 us**, **1.20x** C++ scalar); direct Wasm32 SIMD128 sweeps all 8 Node V8 & Bun JSC runs (**1.03x-2.84x**).
   - Apple M4 Pro vs JUCE 8.0.6: direct AArch64 NEON sweeps all 5 workloads (**1.05x-2.67x** JUCE), hitting **16.63 us** on `W3_synth64` (**1.07x** faster than bare `<arm_neon.h>` C++ SIMD `17.81 us`, **1.05x** JUCE `17.38 us`, **1.37x** Clang C11 `22.75 us`), with physical Android 16 (`SM-S721U1`) 7/7 0-ULP pass.
   - Voice vs WebRTC 1.3: **7.05x** faster AEC (`11.05` vs `77.93 us/10ms`, `59.17` vs `29.51 dB` ERLE), **1.76x-1.93x** RNN-VAD (`F1=1.0`), and **1.53x-1.82x** full APM.
+  - Neural speech denoiser & pure-Alien RFC 6716 Opus: `w8b_neural_ns` beats native C `xiph/rnnoise v0.1.1` across every backend (**1.51x-3.06x**, including **2.46x** in browser Wasm32 SIMD128); Opus SILK resamplers run **1.51x-2.50x** faster than `libopus 1.5.2`.
 - **Mobile Media:**
   - Pure-Alien 61-bit SWAR PNG unfiltering + 7 hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln)).
   - Exploratory encode suite vs C libraries: **1.15x-1.99x** faster PNG encode vs `libpng 1.6.59` across all 4 rows (`37.44` vs `42.93 ms` on `ui_840x630` up to `163.7` vs `326.0 ms` on `gray_1920x1080`) and **1.09x-1.58x** faster `VP8L` preset-6 encode vs `libwebp 1.6.0` across all 3 rows (`60.15` vs `65.83 ms` up to `502.6` vs `795.3 ms`).
@@ -426,19 +427,20 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 A rigorous performance survey distinguishes deliberate safety/determinism or vendor-library ceilings from active optimization gaps currently being worked on (**WIP**):
 
 - **Irregular pointer-chasing and data-dependent indirect indices:**
-  - **WIP (optimization in progress):** Identical-search CDCL SAT (`173.5 ms` vs C `99.0 ms`, Rust `114.4 ms`, Go `129.8 ms`), DLX exact cover (`187.9 ms` vs C `97.0 ms`), `bench/xlang` (`deflate`, `base64`, `csv`, `url`), and `u64` `mul128`/`xxh64` (`1.67x-2.32x` / `1.20x` vs GCC/Clang) expose gaps in indirect-index BCE and single-pass linear-scan RA.
+  - **WIP (optimization in progress):** Identical-search CDCL SAT (`173.5 ms` vs C `99.0 ms`, Rust `114.4 ms`, Go `129.8 ms`), DLX exact cover (`187.9 ms` vs C `97.0 ms`), `bench/xlang` (`deflate`, `base64`, `csv`, `url` and Unicode `nfc-from-nfd`/`casefold`/`upper` `1.32x-3.09x` vs `c-icu`), and `u64` scalar-vs-AVX2 auto-vec rows (`sm64` `89.0` vs GCC `68.5 ms` while beating Clang `134.5 ms` by **1.51x**; `pair` `6.79` vs GCC `4.15` / Clang `6.04 ms`) expose gaps in indirect-index BCE and single-pass linear-scan RA.
   - **WIP (optimization in progress):** On AlienGames `G2A`, Alien leads Node V8 (**1.10x** JS) and cuts Bun JSC to **14.44 ms** (**1.24x** Go), while Bun JSC's JS `Float64Array` JIT still leads Bun (`11.68` vs `14.44 ms`, `0.81x`).
 - **Scalar bit-level codecs and hand-tuned assembly libraries:**
-  - **WIP (optimization in progress):** Lossy `VP8` decode (`3.63x` slower than SIMD `libwebp`), lossless `VP8L` decode (`1.63x-1.92x` `libwebp`), and 1080p camera primitives vs AVX2 `libyuv` still trail hand-written C/assembly loops.
-- **Extreme register pressure and strict IEEE-754 determinism (deliberate ceiling):**
-  - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`16.63 us`) beats bare `<arm_neon.h>` C++ SIMD (`17.81 us`) and JUCE (`17.38 us`) and trails only `-ffast-math` C++ (`14.50 us`) because Alien strictly enforces `-fno-fast-math` 0-ULP IEEE-754 determinism and inline NaN/denormal guards.
+  - **WIP (optimization in progress):** In `bench/media/results.json` (`publishable: false` exploratory snapshot), lossy `VP8` decode (`5.30x` vs SIMD `libwebp`), lossless `VP8L` decode (`1.44x-1.79x` `libwebp`), PNG decode (`1.07x-3.22x` vs Wuffs/`libpng`), JPEG decode (`3.93x-7.46x` vs `libjpeg-turbo`), and matched-mode JPEG encode (`2.87x-3.69x` optimized / `6.02x-8.07x` fast vs `libjpeg-turbo`) still trail hand-written C/assembly loops (`1080p` camera `libyuv` rows in `results.json` are reference-only without matched Alien comparator rows).
+- **Extreme register pressure and strict IEEE-754 determinism:**
+  - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`16.63 us`) beats bare `<arm_neon.h>` C++ SIMD (`17.81 us`) and JUCE (`17.38 us`) and trails only `-ffast-math` C++ (`14.50 us`), where Alien strictly compiles with `-fno-fast-math` 0-ULP semantics and inline NaN/denormal guards.
+  - **WIP (optimization in progress):** On Apple M4 Pro `W6_comp_lim`, direct AArch64 NEON (`3.44 us`) trails strict `-fno-fast-math` scalar C++ (`3.22 us`, `1.07x`), whereas freestanding C11 (`3.20 us`) matches it.
 - **Raw unsandboxed OS threads, tiny dynamic libc binaries, and subsystem gaps:**
   - **WIP (optimization in progress):** Unsandboxed Rust `std` threads lead raw keep-alive HTTP (`758k` vs Alien ACR `680k req/s`).
-  - **WIP (optimization in progress):** Lazy-paging SQLite3 opens faster (`0.77-1.57 ms` warm / `3.6 MiB` VmHWM) than AlienDB Mobile's `ADMS v2` block-CRC lazy reopen (`2.70 ms` warm / `5.9 MiB` VmHWM) and full-CRC32C `mmap` reopen (`6.79 ms` warm / `15.0 MiB` VmHWM).
-  - **WIP (optimization in progress):** Pure-Alien wireless codecs trail stack-buffer C11/Rust by `2x-6x`, HW-HAL `fdt_64k` trails C11 (`13.05` vs `10.80 us`), and AlienNet v3 16 KiB TLS 1.3 record seal-only (`1,457 MiB/s`) trails OpenSSL 3.5 BIO (`4,870.5 MiB/s`).
+  - **WIP (optimization in progress):** Lazy-paging SQLite3 opens faster (`0.77-1.57 ms` warm / `3.6 MiB` VmHWM, `1.27 ms` evicted) than AlienDB Mobile's `ADMS v2` block-CRC lazy reopen (`2.69 ms` warm / `5.91 MiB` VmHWM, `13.68 ms` evicted) and `ADMS v2` full-CRC32C `mmap` reopen (`8.22 ms` warm / `15.0 MiB` VmHWM; legacy v1 mmap `6.79 ms`); `VectorSegView` HNSW `ann_p50` (`1.113 ms` vs `<= 0.40 ms` target in `bench/db_mobile/results_r2_vector.json`) awaits Wave P2-1b SIMD leaves.
+  - **WIP (optimization in progress):** Pure-Alien wireless codecs await matched C11/Rust comparator rows in `bench/alien_os/aliennet_wireless*_results.json` and stack-buffer optimization, HW-HAL `fdt_64k` trails C11 (`13.05` vs `10.80 us`), AlienFS `hot_log_append` (`10.86` vs `9.91 ns`) and T0/T1 footprint targets remain open, AlienOS Desktop `strip_us` (`11.00` vs C11 `5.35 us`), `root6_ns` (`23` vs `14 ns`), and `comp100_us` (`170.08` vs V8 `163.97 us`) trail native/V8 refs.
   - **Static zero-libc floor (architectural ceiling):** Dynamically linked C (`64.9 KB`) remains smaller than static zero-libc `mini_alien` (`362.9 KB`).
 - **Closed-source GPU libraries and separate-compilation boundaries:**
-  - **WIP (optimization in progress):** Standalone Blackwell `sm_103` native `tcgen05` FlashAttention-4 (`0.68x-0.78x` vs closed-source cuDNN `9.12`) is actively under optimization.
+  - **WIP (optimization in progress):** Standalone Blackwell `sm_103` native `tcgen05` FlashAttention-4 (`0.68x-0.78x` BF16 vs closed-source cuDNN `9.12`; `0.635x` native FP8 vs PyTorch BF16 SDPA on FP8-rounded inputs) and CP4 long-context training (`0.64x-0.87x`), Hopper `sm_90a` losing cells in `bench/ml/results_msl_2xh100_sm90a_oss.json` (`0.898x-0.967x` FA3/grouped-GEMM/RMSNorm; other cells win, e.g. `1.007x` grouped GEMM), and A100 RecSys `DCN-LR2` BF16 train losing `d=1024` cells in `bench/ml/results_a100_recsys_cross.json` (`0.941x-0.968x` vs PyTorch CUDA Graph; `d=2048` wins at `1.001x`) are actively under optimization.
   - **Vendor & boundary ceilings:** Large `> 512 KB` collectives dispatch to NCCL on both stacks (`0.96x-1.06x`), `.xao` separate-compilation boundaries disable whole-program `raw-f64-v2`/`raw-mv` specialization, and preemptive `--acr` loop polls disable writable-versioned in-place SIMD map loops.
 - **Hardware and audit milestones still pending:**
   - Physical SPI-NOR, discrete hardware TPM 2.0, Cortex-M33, physical-device mobile ML (`ml_mobile` AMPK) comparisons against `llama.cpp`/MLX, multi-node IB RDMA, and independent external cryptographic/FIPS audits remain open workstreams.

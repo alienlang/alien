@@ -67,10 +67,10 @@
               ((fx= stored k1) (i64-vec-ref v (fx+ lane 1)))
               (t (rule-probe v k1 (fxand (fx+ i 1) mask) mask (fx- left 1)))))))
 
-  ;; Fast O(1) lookup of an explicit merge rule (rank << 20 | merged-id), or -1 if absent.
+  ;; Fast O(1) lookup of an explicit merge rule (rank << 20 | merged-id), or -1 if absent or out of bounds.
   (def rule-at ((m BpeModel) (a i64) (b i64)) -> i64
     (let* ((tab (bpemodel-rules-tab m)) (n (i64-vec-len tab)))
-      (if (fx= n 0) -1
+      (if (or (fx= n 0) (fx< a 0) (fx< b 0) (fx>= a 1048576) (fx>= b 1048576)) -1
         (let* ((key (pair-key a b)) (k1 (fx+ key 1)) (mask (fx- (fxshr n 1) 1))
                (hit (rule-probe tab k1 (rule-slot key mask) mask 12)))
           (if (fx= hit -2) (get-or (bpemodel-rules m) key -1) hit)))))
@@ -177,12 +177,15 @@
                       ((fx= err 2) (res/Err "bpe: special token is not valid UTF-8"))
                       (t (if (null merges)
                            (finish ranks sp ids (map) (i64-vec-make 0 0) entries specials l p mode last total maxlen)
-                           (let ((nb (rule-buckets (length merges) 4)))
-                             (bind ((ok3 bool) (rules (map i64 i64)) (rtab i64-vec))
-                               (index-rules merges 0 ranks ids (map) (i64-vec-make (fxshl nb 1) 0) (fx- nb 1)
-                                 (bpelimits-entries l) (bpelimits-token l))
-                               (if (not ok3) (res/Err "bpe: invalid or duplicate merge rule")
-                                 (finish ranks sp ids rules rtab entries specials l p mode last total maxlen))))))))))))))
+                           (let ((mlen (length merges)) (lim (bpelimits-entries l)))
+                             (if (fx> mlen lim)
+                               (res/Err "bpe: invalid or duplicate merge rule")
+                               (let ((nb (rule-buckets mlen 4)))
+                                 (bind ((ok3 bool) (rules (map i64 i64)) (rtab i64-vec))
+                                   (index-rules merges 0 ranks ids (map) (i64-vec-make (fxshl nb 1) 0) (fx- nb 1)
+                                     lim (bpelimits-token l))
+                                   (if (not ok3) (res/Err "bpe: invalid or duplicate merge rule")
+                                     (finish ranks sp ids rules rtab entries specials l p mode last total maxlen))))))))))))))))
 
   ;; Fetches a token by ID or returns an empty sentinel for a hole or an out-of-range ID.
   (def token-by-id ((m BpeModel) (id i64)) -> str

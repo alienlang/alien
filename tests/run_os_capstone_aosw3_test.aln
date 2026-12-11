@@ -1,0 +1,487 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_capstone_aosw3_test.aln -- Live KVM Capstone V2.1 -> AOSW3 Whole-OS Proven Access V3 audit gate.
+;;;
+;;; Honest scope: live-KVM-boot-provenance (real 4-vCPU KVM Capstone unified.elf V2.1 --tpm-file Boot #1 + Cold
+;;; Reboot #2 capturing Stage-1 -> init -> blk/files/display/nic + KeystoreCap + AOSKBLK1 + TPM anchor transcript)
+;;; + static-V3-policy audit (canonical (aosw3 (version 3) ...) covering IPv6, TCP-Srv, Vault-V2, Desktop-V2, and
+;;; Boot-Anchor mode 2 bound to the live TPM transcript, plus the full 12-case Section 6.2 hostile mutation matrix).
+;;;
+;;; KVM availability policy: without --require-kvm, prints [SKIP] when /dev/kvm is absent and still runs the full
+;;; offline AOSW3 positive + 12-case negative matrix; with --require-kvm, fails closed if /dev/kvm cannot open RW.
+;;; Usage: build/alien-run --lib-dir lib tests/run_os_capstone_aosw3_test.aln [--require-kvm] [WORKDIR]
+
+(import sh :as sh)
+(import str :as s)
+(import os_whole_ceilings :as ceil)
+
+(def- report ((ok bool) (name str) (detail str)) -> sym !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+    (if ok 'pass 'fail)))
+
+(def- tally ((st (list sym)) (want sym)) -> i64
+  (cond
+    ((null st) 0)
+    ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
+    (t (tally (cdr st) want))))
+
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+(def- why ((r (vec any))) -> str
+  (cat "rc=" (str (at r 0)) " " (s/trim (at r 1)) " " (s/trim (at r 2))))
+
+(def- kvm-available-p () -> bool (!fs-ro !exec)
+  (and (sh/exists-p "/dev/kvm")
+       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
+
+(def- rm-state ((path str)) -> bool (!fs !exec)
+  (progn (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock") (cat path ".tmp")) "") t))
+
+(def- make-blank-r3-disk ((src-img str) (dst-img str)) -> bool !fs
+  (let* ((raw (read-file src-img))
+         (r3-off (fx* 1026 4096))
+         (r3-len (fx- (len raw) r3-off)))
+    (progn (write-file dst-img (cat (sub raw 0 r3-off) (s/repeat (bytes-byte 0) r3-len))) t)))
+
+(def- parse-digits ((text str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len text))
+    (if seen acc -1)
+    (let ((c (byte text i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+(def- parse-kv ((text str) (key str)) -> i64
+  (let* ((pat (cat key "=")) (i (string-find text pat 0)))
+    (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))
+
+(def- parse-kv-after ((text str) (anchor str) (key str)) -> i64
+  (let ((a (string-find text anchor 0)))
+    (if (fx< a 0) -1
+      (let* ((pat (cat key "=")) (i (string-find text pat a)))
+        (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))))
+
+(def- audit-codes-loop ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) acc
+    (let ((l (car ls)))
+      (if (s/starts-with l "[FAIL] ERR_WOS_")
+        (audit-codes-loop (cdr ls) (cons (car (s/split-ws (sub l 7 (len l)))) acc))
+        (audit-codes-loop (cdr ls) acc)))))
+
+(def- audit-codes ((out str)) -> (list str)
+  (s/uniq-sorted (s/sort-strings (audit-codes-loop (s/split-lines out) nil))))
+
+(def- audit-dig-of ((out str) (key str)) -> str
+  (let* ((pat (cat key "=")) (i (s/index-of out pat)) (off (fx+ i (len pat))))
+    (if (or (fx< i 0) (fx< (len out) (fx+ off 64))) "" (sub out off (fx+ off 64)))))
+
+(def- run-audit ((args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 60 nil (append (list "build/alien-run" "--lib-dir" "lib" "tools/os_whole_audit.aln") args) ""))
+
+(def- run-vmm ((work str) (args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 60 nil (cons (cat work "/kvm_unified") args) ""))
+
+(def- bind-hex ((tag str) (blob str)) -> str
+  (s/bytes-to-hex (sha256 (cat tag ":" blob))))
+
+(def- all-files-p ((dir str) (names (list str))) -> bool !fs-ro
+  (or (null names) (and (sh/file-p (cat dir "/" (car names))) (all-files-p dir (cdr names)))))
+
+;; Build fresh unified.elf, kvm_unified, and all 6 Ring-3 Capstone ELFs into work.
+(def- build-capstone-bins ((work str)) -> sym (!fs !fs-ro !io !exec)
+  (let* ((needed (list "unified.elf" "kvm_unified" "cap_init.elf" "cap_blk.elf" "cap_files.elf"
+                       "cap_display.elf" "cap_alienpic.elf" "cap_nic.elf"))
+         (r (sh/exec-timeout 180 nil
+              (list "build/alien-run" "--lib-dir" "lib"
+                    "examples/alien_os/unified_x64/build_unified.aln" work) ""))
+         (ok (and (fx= (at r 0) 0) (all-files-p work needed))))
+    (report ok "build_unified_for_aosw3" (if ok work (why r)))))
+
+;; Pack the W3 Capstone disk image (svn=2, all 6 Ring-3 services) into dst.
+(def- pack-w3-disk ((work str) (dst str)) -> sym (!fs !io !exec)
+  (let ((r (sh/exec-timeout 60 nil
+             (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                   "--pack-disk" dst "--kernel" (cat work "/unified.elf")
+                   "--init" (cat work "/cap_init.elf") "--blk" (cat work "/cap_blk.elf")
+                   "--files" (cat work "/cap_files.elf") "--display" (cat work "/cap_display.elf")
+                   "--alienpic" (cat work "/cap_alienpic.elf") "--nic" (cat work "/cap_nic.elf")
+                   "--svn" "2" "--variant" "normal") "")))
+    (report (fx= (at r 0) 0) "pack_w3_capstone_disk" (why r))))
+
+(def- w3-common-args ((work str) (disk str)) -> (list str)
+  (list "--kernel" (cat work "/unified.elf") "--disk" disk "--cpus" "4" "--timeout" "45"
+        "--capstone" "--net-udp-peer" "10.42.0.1:4242"
+        "--input-event" "1:18:1" "--input-event" "1:18:0"
+        "--input-event" "1:15:1" "--input-event" "1:15:0"
+        "--input-event" "1:28:1" "--input-event" "1:28:0"
+        "--input-delay-ms" "450" "--script-text" "x"))
+
+;; Emit canonical AOSW3 manifest (tier 6 T3-HW, x86-64) combining live KVM V2.1 boot/TPM anchor provenance
+;; with static V3 IPv6/TCP-Srv/Vault-V2/Desktop-V2 policy declarations.
+(def- emit-aosw3 ((boot-id i64) (os-svn i64) (app-svn i64) (app-floor i64)
+                  (birq i64) (nirq i64) (anchor-dig str) (tx str)
+                  (v2-override str) (v3-override str) (extra-apps str)
+                  (extra-pic-caps str) (extra-pic-ceils str) (extra-store64-caps str)) -> str
+  (let* ((aosp1 (bind-hex "AOSP1" tx))
+         (aosn1 (bind-hex "AOSN1" tx))
+         (aosd1 (bind-hex "AOSD1" tx))
+         (aosh1 (bind-hex "AOSH1" tx))
+         (aoswl1 (ceil/os-whole-aoswl1-t3hw-digest))
+         (aosvp1 "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7")
+         (lrow (cat "(launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) "
+                    "(app-svn " (str app-svn) ") (app-floor " (str app-floor) ") (min-os-svn 0) "
+                    "(entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) "
+                    "(tier-mask 127) (install-classes 15))"))
+         (v2-sec (if (not (equal v2-override "")) v2-override
+                   (cat "  (wl-profile (wl-flags 1))\n"
+                        "  (wlcap (dom 42) (bit 262144))\n"
+                        "  (wl-driver (dom 42) (net-recv-ok 0) (single-iso-grp 1))\n"
+                        "  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n"
+                        "  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n"
+                        "  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1))\n"
+                        "  (vault-ui (dom 19))")))
+         (v3-sec (if (not (equal v3-override "")) v3-override
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                        "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anchor-dig "\"))"))))
+    (cat
+      ";; Live KVM Capstone V2.1 boot provenance + static V3 policy -> canonical AOSW3 manifest\n"
+      "(aosw3\n"
+      "  (version 3)\n  (mode consistency)\n  (tier-code 6)\n"
+      "  (live (boot " (str boot-id) ") (os-svn " (str os-svn) ") (arch-bit 1))\n"
+      "  (bind (aosp1 \"" aosp1 "\") (aosn1 \"" aosn1 "\") (aosd1 \"" aosd1 "\") (aosh1 \"" aosh1 "\") "
+      (if (not (equal v2-override "")) "" (cat "(aoswl1 \"" aoswl1 "\") (aosvp1 \"" aosvp1 "\")")) ")\n"
+      v2-sec "\n" v3-sec "\n"
+      "  (principal (dom 2) (ceil (ks (ops 8))) (caps (ks (id 1) (classes 1) (ops 8))))\n"
+      "  (app (name \"files\") (dom 3) (trust-class 1) (untrusted 0) (holder 3)\n"
+      "    (ui-row (consent-mask 0) (owner-mask 1) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+      "    " lrow "\n"
+      "    (ceil (fs (space 1) (kinds 2) (ops 33) (types 4095) (sinks 3) (meta 0) (max-cls 0) (req-flags 0))\n"
+      "          (fs (space 2) (kinds 1) (ops 63) (types 4095) (sinks 27) (meta 3) (max-cls 1) (req-flags 0))\n"
+      "          (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3)))\n"
+      "    (caps (fs (id 1) (kind 1) (space 1) (ops 33) (types 4095) (sinks 3) (meta 0) (max-cls 0) (flags 0))\n"
+      "          (fs (id 2) (kind 0) (space 2) (ops 63) (types 4095) (sinks 27) (meta 3) (max-cls 1) (flags 0))\n"
+      "          (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0))))\n"
+      "  (app (name \"alien-browser\") (dom 5) (trust-class 1) (untrusted 0) (holder 3)\n"
+      "    " lrow "\n"
+      "    (ceil (net (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\")))\n"
+      "    (caps (net (id 1) (kind 0) (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (flags 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))\n"
+      "          (net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))))\n"
+      "  (app (name \"alien-pic\") (dom 6) (trust-class 1) (untrusted 0) (holder 3)\n"
+      "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 1) (cam-sinks 27) (mic-sinks 0) (sub-mode 0))\n"
+      "    " lrow "\n"
+      "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3)) " extra-pic-ceils ")\n"
+      "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)) " extra-pic-caps "))\n"
+      "  (app (name \"blk_drv\") (dom 40) (trust-class 1) (untrusted 1) (holder 3)\n"
+      "    " lrow "\n"
+      "    (ceil (dev (kinds 1) (class 1) (ops 3) (off 0) (len 8192) (irqs 0))\n"
+      "          (dev (kinds 4) (class 1) (ops 8) (off 0) (len 0) (irqs " (str birq) "))\n"
+      "          (dev (kinds 8) (class 1) (ops 7) (off 268435456) (len 67108864) (irqs 0)))\n"
+      "    (caps (dev (id 1) (kind 0) (class 1) (ops 3) (off 0) (len 8192) (irqs 0))\n"
+      "          (dev (id 2) (kind 2) (class 1) (ops 8) (off 0) (len 0) (irqs " (str birq) "))\n"
+      "          (dev (id 3) (kind 3) (class 1) (ops 7) (off 268435456) (len 67108864) (irqs 0))))\n"
+      "  (app (name \"nic_drv\") (dom 46) (trust-class 1) (untrusted 1) (holder 3)\n"
+      "    " lrow "\n"
+      "    (ceil (dev (kinds 1) (class 2) (ops 3) (off 0) (len 8192) (irqs 0))\n"
+      "          (dev (kinds 4) (class 2) (ops 8) (off 0) (len 0) (irqs " (str nirq) "))\n"
+      "          (dev (kinds 8) (class 2) (ops 7) (off 335544320) (len 33554432) (irqs 0)))\n"
+      "    (caps (dev (id 1) (kind 0) (class 2) (ops 3) (off 0) (len 8192) (irqs 0))\n"
+      "          (dev (id 2) (kind 2) (class 2) (ops 8) (off 0) (len 0) (irqs " (str nirq) "))\n"
+      "          (dev (id 3) (kind 3) (class 2) (ops 7) (off 335544320) (len 33554432) (irqs 0))))\n"
+      "  (app (name \"wl_drv\") (dom 42) (trust-class 1) (untrusted 0) (holder 3)\n    " lrow "\n    (ceil ) (caps ))\n"
+      (if (not (equal v2-override ""))
+        (cat "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3)\n    " lrow "\n    (ceil ) (caps ))\n"
+             "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3)\n    " lrow "\n    (ceil ) (caps ))\n")
+        (cat "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3)\n    " lrow "\n"
+             "    (ceil (fs (space 4) (kinds 1) (ops 63) (types 4095) (sinks 1) (meta 0) (max-cls 3) (req-flags 0)))\n"
+             "    (caps (fs (id 1) (kind 0) (space 4) (ops 63) (types 4095) (sinks 1) (meta 0) (max-cls 3) (flags 0))))\n"
+             "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3)\n    " lrow "\n    (ceil ) (caps ))\n"))
+      "  (app (name \"calc-store\") (dom 64) (trust-class 2) (untrusted 0) (holder 3)\n"
+      "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+      "    " lrow "\n"
+      "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3)))\n"
+      "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)) " extra-store64-caps "))\n"
+      "  (app (name \"note-store\") (dom 65) (trust-class 2) (untrusted 0) (holder 3)\n"
+      "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+      "    " lrow "\n"
+      "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3)))\n"
+      "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0))))\n"
+      extra-apps ")\n")))
+
+;; Assert auditing a manifest text fails closed (rc=1) with exact sorted ERR_WOS_* code list.
+(def- assert-neg-codes ((work str) (name str) (txt str) (extra-args (list str)) (want (list str))) -> sym (!io !fs !exec)
+  (let* ((p (cat work "/" name ".aosw3"))
+         (_ (write-file p txt))
+         (r (run-audit (append (list "--manifest" p) extra-args)))
+         (got (audit-codes (at r 1)))
+         (ok (and (fx= (at r 0) 1) (equal got want))))
+    (report ok name (if ok (cat "rejected with " (string-join want ","))
+                      (cat "want=" (string-join want ",") " got=" (string-join got ",") " " (why r))))))
+
+(def- assert-neg ((work str) (name str) (txt str) (extra-args (list str)) (want-code str)) -> sym (!io !fs !exec)
+  (assert-neg-codes work name txt extra-args (list want-code)))
+
+;; Run the complete 12-case Section 6.2 hostile mutation matrix against an audited AOSW3 baseline.
+(def- run-12-negatives ((work str) (boot-id i64) (svn i64) (fl i64) (birq i64) (nirq i64)
+                        (anc-dig str) (tx str)) -> (list sym) (!io !fs !exec)
+  (let* ((v2-dis "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))")
+         (z64 "0000000000000000000000000000000000000000000000000000000000000000")
+         ;; Case 1: Downgraded (aosw2 (version 2) ...) under --require-v3 -> ERR_WOS_VERSION
+         (m1 (cat "(aosw2\n  (version 2)\n  (mode consistency)\n  (tier-code 1)\n"
+                  "  (live (boot 1) (os-svn 1) (arch-bit 1))\n"
+                  "  (bind (aosp1 \"" (bind-hex "AOSP1" tx) "\"))\n" v2-dis "\n"
+                  "  (app (name \"alien-pic\") (dom 6) (trust-class 1) (untrusted 0) (holder 3)\n"
+                  "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                  "    (ceil ) (caps )))\n"))
+         ;; Case 2: Missing required V3 top-level section (boot-anchor) -> ERR_WOS_ARG
+         (m2 (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))"
+               "" "" "" ""))
+         ;; Case 3a: tcp-srv-cap binding PUBLIC (3) -> ERR_WOS_V3_TCP_SRV
+         (m3a (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 3) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 3b: tcp-srv-cap on dom 18 (vaultd) -> ERR_WOS_V3_TCP_SRV
+         (m3b (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (tcp-srv-cap (dom 18) (family-mask 3) (bind-zone 1) (max-listeners 2) (max-backlog 8))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 4: Cross-section overlap (dom 5 in tcp-srv-cap AND clipboard-doms) -> ERR_WOS_V3_TCP_SRV
+         (m4 (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 5 6)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 5a: vault-v2 sync-enabled=1 with transit-dom=18 -> ERR_WOS_V3_VAULT_SYNC
+         (m5 (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 18))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 5b: vault-v2 sync-enabled=1 with transit-dom (dom 5) holding Space-4 fscap -> ERR_WOS_V3_VAULT_SYNC (+ V2 ERR_WOS_VLT_SPACE)
+         (m5b (s/replace-all
+                (s/replace-all
+                  (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+                    (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                         "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                         "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 5))\n"
+                         "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                         "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" "")
+                  "    (ceil (net (ops 1) (sinks 16) (zones 4)"
+                  "    (ceil (fs (space 4) (kinds 1) (ops 1) (types 1) (sinks 1) (meta 0) (max-cls 1) (req-flags 0)) (net (ops 1) (sinks 16) (zones 4)")
+                "    (caps (net (id 1) (kind 0) (ops 1)"
+                "    (caps (fs (id 1) (kind 0) (space 4) (ops 1) (types 1) (sinks 1) (meta 0) (max-cls 1) (flags 0)) (net (id 1) (kind 0) (ops 1)"))
+         ;; Case 6a: ui-v2.clipboard-doms containing 19 (with vault-v2.enabled=0) -> ERR_WOS_V3_CLIPBOARD
+         (m6a (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 0) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                    "  (ui-v2 (clipboard-doms (19)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 6b: ui-v2.clipboard-doms containing 64 -> ERR_WOS_V3_CLIPBOARD
+         (m6b (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (64)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 7a: ui-v2.store-doms containing out-of-range dom 50 -> ERR_WOS_V3_STORE
+         (m7 (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (50 64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 7b: store app dom 64 holding an fscap row -> singleton ERR_WOS_V3_STORE
+         (m7b (s/replace-all
+                (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx "" "" "" "" ""
+                  "(fs (id 1) (kind 0) (space 2) (ops 1) (types 1) (sinks 1) (meta 0) (max-cls 0) (flags 0))")
+                "(app (name \"calc-store\") (dom 64) (trust-class 2) (untrusted 0) (holder 3)\n    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n    "
+                "(app (name \"calc-store\") (dom 64) (trust-class 2) (untrusted 0) (holder 3)\n    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n    "))
+         (m7b (s/replace-all m7b
+                "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3)))\n    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)) (fs"
+                "    (ceil (fs (space 2) (kinds 1) (ops 1) (types 1) (sinks 1) (meta 0) (max-cls 0) (req-flags 0)) (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3)))\n    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)) (fs"))
+         ;; Case 8: Omitted TC-STORE app (dom 65 omitted from ui-v2.store-doms) -> ERR_WOS_V3_STORE
+         (m8 (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 9: boot-anchor mode=2 with all-zero digest -> ERR_WOS_V3_ANCHOR
+         (m9 (emit-aosw3 boot-id svn svn fl birq nirq z64 tx "" "" "" "" "" ""))
+         ;; Case 10: vault-v2.hw-required=1 with boot-anchor.mode=0 -> ERR_WOS_V3_ANCHOR
+         (m10 (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") "" "" "" ""))
+         ;; Case 11a: ipv6-policy.enabled=0 with tcp-srv-cap.family-mask=2 -> ERR_WOS_V3_IPV6
+         (m11a (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 0) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 2) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 11b: ipv6-policy pmtu-floor=1200 -> ERR_WOS_V3_IPV6
+         (m11b (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1200) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 1))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         ;; Case 12: ui-v2.media-slots=0 while alien-pic holds Camera uicap -> ERR_WOS_V3_MEDIA (with media-slots=0 no-cam control)
+         (m12-ok (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 0))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") "" "" "" ""))
+         (m12 (emit-aosw3 boot-id svn svn fl birq nirq anc-dig tx ""
+               (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                    "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                    "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                    "  (ui-v2 (clipboard-doms (3 6)) (store-doms (64 65)) (media-slots 0))\n"
+                    "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" anc-dig "\"))") ""
+               "(ui (id 2) (cap-kind 3) (rights 1) (surf-kind 0) (layer 0))"
+               "(ui (kinds 15) (surf-rights 5) (in-mask 31) (cam-rights 3))" ""))
+         (p12c (cat work "/pos12_media_slots0_no_cam.aosw3"))
+         (_ (write-file p12c m12-ok))
+         (r12c (run-audit (list "--manifest" p12c "--require-v3"))))
+    (list
+      (report (fx= (at r12c 0) 0) "pos12_media_slots0_no_cam_control" (if (fx= (at r12c 0) 0) "accepted without Camera grant" (why r12c)))
+      (assert-neg work "neg01_downgrade_aosw2" m1 (list "--require-v3") "ERR_WOS_VERSION")
+      (assert-neg work "neg02_missing_anchor" m2 (list "--require-v3") "ERR_WOS_ARG")
+      (assert-neg work "neg03a_tcpsrv_public" m3a (list "--require-v3") "ERR_WOS_V3_TCP_SRV")
+      (assert-neg work "neg03b_tcpsrv_dom18" m3b (list "--require-v3") "ERR_WOS_V3_TCP_SRV")
+      (assert-neg work "neg04_overlap_srv_clip" m4 (list "--require-v3") "ERR_WOS_V3_TCP_SRV")
+      (assert-neg work "neg05_sync_transit_d18" m5 (list "--require-v3") "ERR_WOS_V3_VAULT_SYNC")
+      (assert-neg-codes work "neg05b_sync_transit_space4" m5b (list "--require-v3") (list "ERR_WOS_V3_VAULT_SYNC" "ERR_WOS_VLT_SPACE"))
+      (assert-neg work "neg06a_clip_d19_vlt_dis" m6a (list "--require-v3") "ERR_WOS_V3_CLIPBOARD")
+      (assert-neg work "neg06b_clip_d64" m6b (list "--require-v3") "ERR_WOS_V3_CLIPBOARD")
+      (assert-neg work "neg07_store_dom50" m7 (list "--require-v3") "ERR_WOS_V3_STORE")
+      (assert-neg work "neg07b_store_d64_fscap" m7b (list "--require-v3") "ERR_WOS_V3_STORE")
+      (assert-neg work "neg08_store_omitted_d65" m8 (list "--require-v3") "ERR_WOS_V3_STORE")
+      (assert-neg work "neg09_anchor_zero_dig" m9 (list "--require-v3") "ERR_WOS_V3_ANCHOR")
+      (assert-neg work "neg10_hwreq_anchor_mode0" m10 (list "--require-v3") "ERR_WOS_V3_ANCHOR")
+      (assert-neg work "neg11a_ipv6_dis_tcpsrv_v6" m11a (list "--require-v3") "ERR_WOS_V3_IPV6")
+      (assert-neg work "neg11b_ipv6_pmtu_1200" m11b (list "--require-v3") "ERR_WOS_V3_IPV6")
+      (assert-neg work "neg12_media_slots0_cam" m12 (list "--require-v3") "ERR_WOS_V3_MEDIA"))))
+
+;; Run live KVM V2.1 boot + AOSW3 audit + 12-case hostile matrix when /dev/kvm is present.
+(def- run-live-suite ((work str)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((st-bins (build-capstone-bins work))
+         (v1-img (cat work "/aosw3_v1_w3.img"))
+         (v21-img (cat work "/aosw3_v21_w3.img"))
+         (st-pk (pack-w3-disk work v1-img))
+         (_ (make-blank-r3-disk v1-img v21-img))
+         (tpm (cat work "/aosw3_v21_tpm.state"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (_ (rm-state tpm))
+         (args (append (w3-common-args work v21-img) (list "--tpm-file" tpm "--tpm-seed" seed)))
+         (r1 (run-vmm work args))
+         (o1 (at r1 1)) (e1 (at r1 2))
+         (r2 (run-vmm work args))
+         (o2 (at r2 1)) (e2 (at r2 2))
+         (svn1 (parse-kv-after o1 "CAPSTONE_STAGE1_OK" "svn"))
+         (eff1 (parse-kv-after o1 "CAPSTONE_V21_TPM_OK" "eff_svn"))
+         (eff2 (parse-kv-after o2 "CAPSTONE_V21_TPM_OK" "eff_svn"))
+         (fl2 (parse-kv-after o2 "CAPSTONE_V21_R3_OK" "floor"))
+         (oid1 (parse-kv-after o1 "CAPSTONE_W3_OK" "space3_oid"))
+         (oid2 (parse-kv-after o2 "CAPSTONE_W3_OK" "space3_oid"))
+         (birq (parse-kv e2 "blk_irqs"))
+         (nirq (parse-kv e2 "net_irqs"))
+         (tpm-raw (if (sh/file-p tpm) (read-file tpm) ""))
+         (ok-kvm (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                      (fx> birq 0) (fx> nirq 0) (fx> (len tpm-raw) 0)
+                      (has-sub o1 "CAPSTONE_V21_TPM_OK") (has-sub o1 "provisioned=1")
+                      (has-sub o2 "CAPSTONE_V21_TPM_OK") (has-sub o2 "provisioned=0")
+                      (fx= svn1 2) (fx= eff1 0) (fx= eff2 2) (fx= fl2 2)
+                      (fx= oid1 1) (fx= oid2 2)
+                      (has-sub o1 "CAPSTONE_V21_R3_OK floor=2 reboot=0 export_log=ok")
+                      (has-sub o2 "CAPSTONE_V21_R3_OK floor=2 reboot=1 export_log=ok")
+                      (has-sub e1 "net_tx=1") (has-sub e1 "udp_rx=1")
+                      (has-sub e2 "net_tx=1") (has-sub e2 "udp_rx=1")))
+         (framed-prov (cat "svn=" (str svn1) "|eff=" (str eff1) "->" (str eff2) "|floor=" (str fl2)
+                           "|oid=" (str oid1) "->" (str oid2) "|birq=" (str birq) "|nirq=" (str nirq)))
+         ;; Bind boot-anchor.aoshf-agg1-digest to the persisted live V2.1 TPM state bytes + framed boot provenance.
+         (anc-dig (bind-hex "AOSHF-AGG1-LIVE-V21-TPM" (cat framed-prov ":" (s/bytes-to-hex (sha256 tpm-raw)))))
+         (man-p (cat work "/v21_live.aosw3"))
+         (cert-p (cat work "/CapstoneV21Aosw3Cert.lean"))
+         (_ (write-file man-p (emit-aosw3 2 svn1 svn1 fl2 birq nirq anc-dig framed-prov "" "" "" "" "" "")))
+         (au1 (run-audit (list "--manifest" man-p "--require-v3" "--emit-lean" cert-p)))
+         (au2 (run-audit (list "--manifest" man-p "--require-v3" "--check" cert-p)))
+         (d3-1 (audit-dig-of (at au1 1) "aosw3_digest"))
+         (d3-2 (audit-dig-of (at au2 1) "aosw3_digest"))
+         (cert-txt (if (sh/file-p cert-p) (read-file cert-p) ""))
+         (st-kvm (report ok-kvm "v21_live_kvm_tpm_boot1_reboot2_provenance"
+                         (if ok-kvm (cat framed-prov " tpm_bytes=" (str (len tpm-raw)) " anchor=" (sub anc-dig 0 16) "...")
+                           (cat (why r1) " | " (why r2)))))
+         (st-aud (report (and ok-kvm (fx= (at au1 0) 0) (fx= (at au2 0) 0)
+                              (fx= (len d3-1) 64) (equal d3-1 d3-2)
+                              (has-sub (at au1 1) "[PASS] consistency report")
+                              (has-sub (at au2 1) "is byte-exact")
+                              (has-sub cert-txt "wos_v3_digest_and_anchor_pinned")
+                              (has-sub cert-txt "wos_v3_tcp_srv_policy_sound")
+                              (has-sub cert-txt "if c.kind == 1 && [5].contains c.dom then true else"))
+                         "v21_live_aosw3_audit_and_cert_pass"
+                         (if (and (fx= (at au1 0) 0) (fx= (at au2 0) 0)) (cat "aosw3_digest=" d3-1)
+                           (cat (why au1) " | " (why au2)))))
+         (sts-neg (run-12-negatives work 2 (if (fx> svn1 0) svn1 2) (if (fx> fl2 0) fl2 2) (if (fx> birq 0) birq 1) (if (fx> nirq 0) nirq 1) anc-dig framed-prov))
+         (all (append (list st-bins st-pk st-kvm st-aud) sts-neg))
+         (npass (tally all 'pass)) (nfail (tally all 'fail)))
+    (progn
+      (print (cat "CAPSTONE-AOSW3 SUMMARY (live KVM V2.1 + static V3 policy): pass=" (str npass) " fail=" (str nfail)))
+      (if (fx= nfail 0) 0 1))))
+
+;; Offline fallback (without /dev/kvm and without --require-kvm): still verifies positive + 12-case negative AOSW3 matrix.
+(def- run-offline-suite ((work str)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((tx "offline-aosw3-synthetic-v21-transcript")
+         (anc-dig (bind-hex "AOSHF-AGG1-OFFLINE" tx))
+         (man-p (cat work "/offline_v3.aosw3"))
+         (_ (write-file man-p (emit-aosw3 2 2 2 2 2 2 anc-dig tx "" "" "" "" "" "")))
+         (au (run-audit (list "--manifest" man-p "--require-v3")))
+         (d3 (audit-dig-of (at au 1) "aosw3_digest"))
+         (st-ok (report (and (fx= (at au 0) 0) (fx= (len d3) 64))
+                        "offline_aosw3_positive_audit" (if (fx= (at au 0) 0) (cat "aosw3_digest=" d3) (why au))))
+         (sts-neg (run-12-negatives work 2 2 2 2 2 anc-dig tx))
+         (all (cons st-ok sts-neg))
+         (npass (tally all 'pass)) (nfail (tally all 'fail)))
+    (progn
+      (print (cat "CAPSTONE-AOSW3 SUMMARY (offline matrix, KVM skipped): pass=" (str npass) " fail=" (str nfail)))
+      (if (fx= nfail 0) 0 1))))
+
+(def- find-work ((args (list str))) -> str
+  (cond ((null args) "") ((equal (car args) "--require-kvm") (find-work (cdr args))) (t (car args))))
+
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-kvm (not (null (member "--require-kvm" args))))
+         (explicit-work (find-work args))
+         (has-kvm (kvm-available-p)))
+    (cond
+      ((and req-kvm (not has-kvm))
+       (progn (print "[FAIL] preflight: /dev/kvm required by --require-kvm but unavailable") 1))
+      ((not has-kvm)
+       (progn
+         (print "[SKIP] run_os_capstone_aosw3_test: /dev/kvm not available")
+         (if (not (equal explicit-work ""))
+           (progn (sh/exec-timeout 10 nil (list "mkdir" "-p" explicit-work) "") (run-offline-suite explicit-work))
+           (sh/with-temp-dir "alien_os_capstone_aosw3" (lambda ((work str)) (run-offline-suite work))))))
+      ((not (equal explicit-work ""))
+       (progn (sh/exec-timeout 10 nil (list "mkdir" "-p" explicit-work) "") (run-live-suite explicit-work)))
+      (t
+       (sh/with-temp-dir "alien_os_capstone_aosw3" (lambda ((work str)) (run-live-suite work)))))))

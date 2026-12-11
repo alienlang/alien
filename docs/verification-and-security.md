@@ -209,7 +209,7 @@ Verification in Alien is not theoretical: the repo's verification passes have ca
   - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/xa_be_x64_opts_b.aln#L1830)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r4_x64_ccw_undef_root_gc.aln).
 - **AIR-L Optimization & Dynamic GC Liveness ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)):**
   - **Real Issue Caught:** Caught unsafe diamond-fusion edges across `ptr` / `unique` / `young` / `arena` / pinned `h.refine` prefixes, unmodeled below-window float/SIMD stack slots under dynamic `-O2` GC slot-count liveness, and dead kind-contradicted guards rejected by ACR post-RA checks.
-  - **Resolution & Locked Regression:** Forced **17 verifier-backed safety gates** in [`xa-air-opt-l-fuse-diamonds-core`](../src/xa_air_opt_airl_b.aln#L2646) (`xa-air-opt-st-w8-fd-gates-p`) and exact below-window slot tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln).
+  - **Resolution & Locked Regression:** Forced **17 verifier-backed safety gates** in [`xa-air-opt-l-fuse-diamonds-core`](../src/xa_air_opt_airl_b.aln#L2628) (`xa-air-opt-st-w8-fd-gates-p`) and exact below-window slot tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln).
   - **Encoder Cross-Check:** `33,777/33,777` ELF-vs-GAS exact encoding checks whenever GNU `as`/`objdump` are installed.
 - **Lean 4 & Native Contract Proofs ([`tools/xa_lean.aln`](../tools/xa_lean.aln), [`tools/xa_verify.aln`](../tools/xa_verify.aln)):**
   - **Real Issue Caught:** Formalizing and auditing the 35 Lean 4 theorems for the PagedKV Radix manager ([`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln), [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln)) forced explicit fixnum-overflow, refcount, reclamation, and prefix-cache isolation guards in [`lib/ml/kv_pager.aln`](../lib/ml/kv_pager.aln), and exposed weakened/vacuous theorem predicates during review.
@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **184** Lean 4 proof files prove **9,570 public / 11,957 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **185** Lean 4 proof files prove **9,657 public / 12,123 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -572,7 +572,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 2
   - **Public Theorems:** 82
   - **Total Theorems:** 169
-  - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7 partition & scatter bounds, P3 branchless Paeth equivalence, P4 packed/planar frame dimension guards, P5 bilinear & exact-overlap area taps/weights/accumulators, P6 plane byte-span bounds & interval disjointness, P7 Q14 ITU-R BT.601/BT.709 YUV to RGB accuracy within 1, P8 3D tetrahedral LUT positions/weights/identity/affine/premultiply, P9-P11 VP8 macroblock grid, token partition stepping, and ANMF canvas rect bounds, P12-P14 JPEG MCU/payload bounds, scan/AC step bounds, and encoder DQT scaling & strict Kraft DHT postcondition, P15-P16 EXIF TIFF IFD0 bounds, D4 orientation bijection over all positive dimensions, and VP8 lossy encoder qindex/bool-step/RIFF cap bounds, P17-P19 animated WebP encoder dims/rect/budget/RIFF bounds, unified metadata ICC/EXIF/XMP bounds, and streaming tiled ROI/strip/working-memory caps, and P20-P21 scaled JPEG thumbnail geometry and tiled `SOF2`/VP8/VP8L admission bounds directly over `alien-lean`-extracted `lib/png_geom.aln`, `lib/media_geom.aln`, `lib/jpeg_enc_geom.aln`, `lib/media_exif_geom.aln`, `lib/webp_vp8_enc_geom.aln`, `lib/webp_anim_enc_geom.aln`, `lib/media_meta_geom.aln`, `lib/media_tile_geom.aln`, and `lib/jpeg_thumb_geom.aln`, imports `AlienPrelude.lean` + frozen `MediaContract.txt` + `check-media-extraction.aln` structural caller drift & 14-root decode-only isolation gate; regenerate with `./bench/verify/run_verify.aln --media-extract`)
+  - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7 partition & scatter bounds, P3 branchless Paeth equivalence, P4 packed/planar frame dimension guards, P5 bilinear & exact-overlap area taps/weights/accumulators, P6 plane byte-span bounds & interval disjointness, P7 Q14 ITU-R BT.601/BT.709 YUV to RGB accuracy within 1, P8 3D tetrahedral LUT positions/weights/identity/affine/premultiply, P9-P11 VP8 macroblock grid, token partition stepping, and ANMF canvas rect bounds, P12-P14 JPEG MCU/payload bounds, scan/AC step bounds, and encoder DQT scaling & strict Kraft DHT postcondition, P15-P16 EXIF TIFF IFD0 bounds, D4 orientation bijection over all positive dimensions, and VP8 lossy encoder qindex/bool-step/RIFF cap bounds, P17-P19 animated WebP encoder dims/rect/budget/RIFF bounds, unified metadata ICC/EXIF/XMP bounds, and streaming tiled ROI/strip/working-memory caps directly over `alien-lean`-extracted `lib/png_geom.aln`, `lib/media_geom.aln`, `lib/jpeg_enc_geom.aln`, `lib/media_exif_geom.aln`, `lib/webp_vp8_enc_geom.aln`, `lib/webp_anim_enc_geom.aln`, `lib/media_meta_geom.aln`, `lib/media_tile_geom.aln`, and `lib/jpeg_thumb_geom.aln` (incl. P20-P21 scaled JPEG thumbnail & tiled SOF2/VP8/VP8L admission), imports `AlienPrelude.lean` + frozen `MediaContract.txt` + `check-media-extraction.aln` structural caller drift & 14-root decode-only isolation gate; regenerate with `./bench/verify/run_verify.aln --media-extract`)
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
   - **Files:** 1
@@ -629,6 +629,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 64
   - **Total Theorems:** 108
   - **Make Target / Notes:** `make verify-os-whole-access` (also run by `make verify` and `make check`; V2 `W5-V2` 26 `rfl` bridges, 6 named mask derivations, and `W7..W9` over Roots `21..33` composing frozen Wireless `os_net_wl_access` and AlienKey Vault `os_vault_access` with 0 B impact on `T0`/`T1`/`T1-Enc`/Stage-1; see [Whole-OS Composed Proven Access V2](ALIEN-OS-WHOLE-ACCESS-V2-DESIGN.md))
+- **AlienOS Whole-OS Composed Proven Access V3 (`AOSW3`):**
+  - **Directory / Files:** [`bench/verify/whole_v3/`](../bench/verify/whole_v3/) (`OsWholeSystemSafetyV3`)
+  - **Files:** 1
+  - **Public Theorems:** 87
+  - **Total Theorems:** 166
+  - **Make Target / Notes:** `make verify-os-whole-access` checks `W5-V3` bridges and `W10..W12` over Roots `34..44`, covering IPv6/TCP server policy, Vault V2, Desktop V2, and composed epoch coherence. See [Whole-OS Composed Proven Access V3](ALIEN-OS-WHOLE-ACCESS-V3-DESIGN.md).
 - **AlienOS Extracted Code & SMP:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`)
   - **Files:** 3
@@ -680,9 +686,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, 11 v2 roots of `lib/os_vault_v2_access.aln`, stateful `lib/os_vault_v2_sm.aln`, and 7 PQ hybrid roots `PQ-0..PQ-6` of `lib/os_vault_pq_access.aln`, universal `V1..V20`, multi-step inductive `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md), [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md), and [AlienKey v2.1 PQ Hybrid Amendment](ALIEN-OS-VAULT-V2-PQ-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **184**
-  - **Public Theorems:** **9,570**
-  - **Total Theorems:** **11,957**
+  - **Files:** **185**
+  - **Public Theorems:** **9,657**
+  - **Total Theorems:** **12,123**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -695,7 +701,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 
 **Library-local Lean 4 proofs:**
 - **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from `verify_sec.aln` (81) and `verify_sec_v18.aln` (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains`; paired with **1,585/1,585** security assertions, **20.0M** fuzz trials, **150/150** offline corpus pages, and **23/23** unified verification gates).
-- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**450 public / 473 total** Init-only theorems including 23 private helpers, verified by `make verify-touch` via `verify-domains`).
+- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**475 public / 504 total** Init-only theorems including 29 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---
 

@@ -40,9 +40,26 @@
 (def- j-int ((name str) (v i64)) -> str
   (cat "    public static final int " name " = " (n v) ";"))
 
-;; Build an ES module export const line.
+;; Build a compact ES module export const line (packed comma-grouped by pack-js-lines).
 (def- js-const ((name str) (v i64)) -> str
-  (cat "export const " name " = " (n v) ";"))
+  (cat "export const " name "=" (n v) ";"))
+
+;; Fold adjacent `export const K=V;` lines into compact comma-separated `export const ...;` lines
+;; (lib/touch/web_bundle.aln parses comma-separated integer constant exports for folding & tree-shaking).
+(def- pack-js-lines ((xs (list str)) (cur (list str)) (cnt i64) (acc (list str))) -> (list str)
+  (cond
+    ((null xs)
+     (reverse (if (null cur) acc (cons (cat "export const " (s/join-nonempty (reverse cur) ",") ";") acc))))
+    (t
+     (let ((ln (car xs)))
+       (cond
+         ((or (equal ln "") (s/starts-with ln "//"))
+          (pack-js-lines (cdr xs) cur cnt acc))
+         ((and (s/starts-with ln "export const ") (s/ends-with ln ";"))
+          (pack-js-lines (cdr xs) (cons (sub ln 13 (- (len ln) 1)) cur) (+ cnt 1) acc))
+         (t
+          (let ((flushed (if (null cur) acc (cons (cat "export const " (s/join-nonempty (reverse cur) ",") ";") acc))))
+            (pack-js-lines (cdr xs) nil 0 (cons ln flushed)))))))))
 
 ;; Generate the C11 status, profile, view, prop, event, effect, and cap enums.
 (def- gen-c-enums () -> str
@@ -101,10 +118,39 @@
       (c-def "AM_NATIVE_EFF_SVC_MAX" (p/AM-NATIVE-EFF-SVC-MAX) "U")
       (c-def "AM_NATIVE_EFF_BODY_MAX" (p/AM-NATIVE-EFF-BODY-MAX) "U"))))
 
+;; Generate Wave 26D form input-type, return-key, and lifecycle C enums.
+(def- gen-c-form-lifecycle-enums () -> (list str)
+  (list
+    ""
+    "typedef enum {"
+    (c-enum "AM_INPUT_TEXT" (p/AM-INPUT-TEXT) t)
+    (c-enum "AM_INPUT_EMAIL" (p/AM-INPUT-EMAIL) t)
+    (c-enum "AM_INPUT_NUMBER" (p/AM-INPUT-NUMBER) t)
+    (c-enum "AM_INPUT_SEARCH" (p/AM-INPUT-SEARCH) t)
+    (c-enum "AM_INPUT_PASSWORD" (p/AM-INPUT-PASSWORD) nil)
+    "} AmInputType;"
+    ""
+    "typedef enum {"
+    (c-enum "AM_RETURN_DEFAULT" (p/AM-RETURN-DEFAULT) t)
+    (c-enum "AM_RETURN_DONE" (p/AM-RETURN-DONE) t)
+    (c-enum "AM_RETURN_NEXT" (p/AM-RETURN-NEXT) t)
+    (c-enum "AM_RETURN_SEARCH" (p/AM-RETURN-SEARCH) t)
+    (c-enum "AM_RETURN_SEND" (p/AM-RETURN-SEND) nil)
+    "} AmReturnKey;"
+    ""
+    "typedef enum {"
+    (c-enum "AM_LIFECYCLE_FOREGROUND" (p/AM-LIFECYCLE-FOREGROUND) t)
+    (c-enum "AM_LIFECYCLE_BACKGROUND" (p/AM-LIFECYCLE-BACKGROUND) t)
+    (c-enum "AM_LIFECYCLE_MEMORY_WARN" (p/AM-LIFECYCLE-MEMORY-WARN) t)
+    (c-enum "AM_LIFECYCLE_THEME_LIGHT" (p/AM-LIFECYCLE-THEME-LIGHT) t)
+    (c-enum "AM_LIFECYCLE_THEME_DARK" (p/AM-LIFECYCLE-THEME-DARK) nil)
+    "} AmLifecycleKind;"))
+
 ;; Generate the C11 view, prop, event, effect, capability, and curve enums.
 (def- gen-c-ids () -> str
   (lines
-    (list
+    (append
+      (list
       "typedef enum {"
       (c-enum "AM_VIEW_BOX" (p/AM-VIEW-BOX) t)
       (c-enum "AM_VIEW_VSTACK" (p/AM-VIEW-VSTACK) t)
@@ -153,6 +199,9 @@
       (c-enum "AM_PROP_ANIM_DURATION_MS" (p/AM-PROP-ANIM-DURATION-MS) t)
       (c-enum "AM_PROP_ANIM_CURVE" (p/AM-PROP-ANIM-CURVE) t)
       (c-enum "AM_PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT) t)
+      (c-enum "AM_PROP_INPUT_TYPE" (p/AM-PROP-INPUT-TYPE) t)
+      (c-enum "AM_PROP_RETURN_KEY" (p/AM-PROP-RETURN-KEY) t)
+      (c-enum "AM_PROP_FOCUSED" (p/AM-PROP-FOCUSED) t)
       (c-enum "AM_PROP_TEXT" (p/AM-PROP-TEXT) t)
       (c-enum "AM_PROP_PLACEHOLDER" (p/AM-PROP-PLACEHOLDER) t)
       (c-enum "AM_PROP_ASSET_ID" (p/AM-PROP-ASSET-ID) t)
@@ -186,7 +235,8 @@
       (c-enum "AM_EV_PAN" (p/AM-EV-PAN) t)
       (c-enum "AM_EV_DOUBLE_TAP" (p/AM-EV-DOUBLE-TAP) t)
       (c-enum "AM_EV_NATIVE_EVENT" (p/AM-EV-NATIVE-EVENT) t)
-      (c-enum "AM_EV_KIND_MAX_UI" (p/AM-EV-KIND-MAX-UI) nil)
+      (c-enum "AM_EV_KIND_MAX_UI" (p/AM-EV-KIND-MAX-UI) t)
+      (c-enum "AM_EV_LIFECYCLE" (p/AM-EV-LIFECYCLE) nil)
       "} AmEventKind;"
       ""
       "typedef enum {"
@@ -209,7 +259,9 @@
       (c-enum "AM_SHEET_DETENT_LARGE" (p/AM-SHEET-DETENT-LARGE) t)
       (c-enum "AM_SHEET_DETENT_MEDIUM" (p/AM-SHEET-DETENT-MEDIUM) t)
       (c-enum "AM_SHEET_DETENT_MEDIUM_AND_LARGE" (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE) nil)
-      "} AmSheetDetent;"
+      "} AmSheetDetent;")
+      (append (gen-c-form-lifecycle-enums)
+        (list
       ""
       "typedef enum {"
       (c-enum "AM_GEST_PHASE_BEGIN" (p/AM-GEST-PHASE-BEGIN) t)
@@ -224,7 +276,7 @@
       (c-def "AM_CAP_HAPTIC" (p/AM-CAP-HAPTIC) "U")
       (c-def "AM_CAP_NET" (p/AM-CAP-NET) "U")
       (c-def "AM_CAP_STORAGE" (p/AM-CAP-STORAGE) "U")
-      (c-def "AM_CAP_NATIVE" (p/AM-CAP-NATIVE) "U"))))
+      (c-def "AM_CAP_NATIVE" (p/AM-CAP-NATIVE) "U"))))))
 
 ;; Generate C11 explicit profile-admission predicates (never <= max for events).
 (def- gen-c-predicates () -> str
@@ -247,7 +299,7 @@
       "static inline bool am_profile_prop_i32_admitted(uint32_t profile, uint16_t prop_id) {"
       "    if (profile == AM_PROFILE_LEGACY_V1) return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_SCROLL_CONTENT_H;"
       "    if (profile == AM_PROFILE_WAVE3_V1)  return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_A11Y_TRAITS;"
-      "    if (profile == AM_PROFILE_UI_V1)     return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_SHEET_DETENT;"
+      "    if (profile == AM_PROFILE_UI_V1)     return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_FOCUSED;"
       "    return false;"
       "}"
       ""
@@ -265,7 +317,7 @@
       "    bool legacy = (ev_kind >= AM_EV_VIEWPORT && ev_kind <= AM_EV_EFFECT_RESULT);"
       "    if (profile == AM_PROFILE_LEGACY_V1) return legacy;"
       "    if (profile == AM_PROFILE_WAVE3_V1)  return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_DEEP_LINK);"
-      "    if (profile == AM_PROFILE_UI_V1)     return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_NATIVE_EVENT);"
+      "    if (profile == AM_PROFILE_UI_V1)     return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_LIFECYCLE);"
       "    return false;"
       "}"
       "#endif"
@@ -329,6 +381,9 @@
       (j-int "PROP_ANIM_DURATION_MS" (p/AM-PROP-ANIM-DURATION-MS))
       (j-int "PROP_ANIM_CURVE" (p/AM-PROP-ANIM-CURVE))
       (j-int "PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT))
+      (j-int "PROP_INPUT_TYPE" (p/AM-PROP-INPUT-TYPE))
+      (j-int "PROP_RETURN_KEY" (p/AM-PROP-RETURN-KEY))
+      (j-int "PROP_FOCUSED" (p/AM-PROP-FOCUSED))
       (j-int "PROP_IMAGE_URI" (p/AM-PROP-IMAGE-URI))
       (j-int "PROP_IMAGE_PLACEHOLDER" (p/AM-PROP-IMAGE-PLACEHOLDER))
       (j-int "PROP_NATIVE_KIND" (p/AM-PROP-NATIVE-KIND))
@@ -340,6 +395,21 @@
       (j-int "SHEET_DETENT_LARGE" (p/AM-SHEET-DETENT-LARGE))
       (j-int "SHEET_DETENT_MEDIUM" (p/AM-SHEET-DETENT-MEDIUM))
       (j-int "SHEET_DETENT_MEDIUM_AND_LARGE" (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE))
+      (j-int "INPUT_TEXT" (p/AM-INPUT-TEXT))
+      (j-int "INPUT_EMAIL" (p/AM-INPUT-EMAIL))
+      (j-int "INPUT_NUMBER" (p/AM-INPUT-NUMBER))
+      (j-int "INPUT_SEARCH" (p/AM-INPUT-SEARCH))
+      (j-int "INPUT_PASSWORD" (p/AM-INPUT-PASSWORD))
+      (j-int "RETURN_DEFAULT" (p/AM-RETURN-DEFAULT))
+      (j-int "RETURN_DONE" (p/AM-RETURN-DONE))
+      (j-int "RETURN_NEXT" (p/AM-RETURN-NEXT))
+      (j-int "RETURN_SEARCH" (p/AM-RETURN-SEARCH))
+      (j-int "RETURN_SEND" (p/AM-RETURN-SEND))
+      (j-int "LIFECYCLE_FOREGROUND" (p/AM-LIFECYCLE-FOREGROUND))
+      (j-int "LIFECYCLE_BACKGROUND" (p/AM-LIFECYCLE-BACKGROUND))
+      (j-int "LIFECYCLE_MEMORY_WARN" (p/AM-LIFECYCLE-MEMORY-WARN))
+      (j-int "LIFECYCLE_THEME_LIGHT" (p/AM-LIFECYCLE-THEME-LIGHT))
+      (j-int "LIFECYCLE_THEME_DARK" (p/AM-LIFECYCLE-THEME-DARK))
       (j-int "GEST_PHASE_BEGIN" (p/AM-GEST-PHASE-BEGIN))
       (j-int "GEST_PHASE_CHANGE" (p/AM-GEST-PHASE-CHANGE))
       (j-int "GEST_PHASE_END" (p/AM-GEST-PHASE-END))
@@ -354,6 +424,7 @@
       (j-int "EV_DOUBLE_TAP" (p/AM-EV-DOUBLE-TAP))
       (j-int "EV_NATIVE_EVENT" (p/AM-EV-NATIVE-EVENT))
       (j-int "EV_KIND_MAX_UI" (p/AM-EV-KIND-MAX-UI))
+      (j-int "EV_LIFECYCLE" (p/AM-EV-LIFECYCLE))
       (j-int "EFF_NATIVE" (p/AM-EFF-NATIVE))
       (j-int "CAP_NATIVE" (p/AM-CAP-NATIVE)))))
 
@@ -378,7 +449,7 @@
       "    public static boolean isProfileI32Prop(int profile, int propId) {"
       "        if (profile == PROFILE_LEGACY_V1) return propId >= PROP_BG_RGBA && propId <= PROP_SCROLL_CONTENT_H;"
       "        if (profile == PROFILE_WAVE3_V1)  return propId >= PROP_BG_RGBA && propId <= PROP_A11Y_TRAITS;"
-      "        if (profile == PROFILE_UI_V1)     return propId >= PROP_BG_RGBA && propId <= PROP_SHEET_DETENT;"
+      "        if (profile == PROFILE_UI_V1)     return propId >= PROP_BG_RGBA && propId <= PROP_FOCUSED;"
       "        return false;"
       "    }"
       ""
@@ -393,7 +464,7 @@
       "        boolean legacy = evKind >= EV_VIEWPORT && evKind <= EV_EFFECT_RESULT;"
       "        if (profile == PROFILE_LEGACY_V1) return legacy;"
       "        if (profile == PROFILE_WAVE3_V1)  return legacy || (evKind >= EV_SWIPE && evKind <= EV_DEEP_LINK);"
-      "        if (profile == PROFILE_UI_V1)     return legacy || (evKind >= EV_SWIPE && evKind <= EV_NATIVE_EVENT);"
+      "        if (profile == PROFILE_UI_V1)     return legacy || (evKind >= EV_SWIPE && evKind <= EV_LIFECYCLE);"
       "        return false;"
       "    }"
       ""
@@ -572,6 +643,9 @@
       (js-const "AM_PROP_ANIM_DURATION_MS" (p/AM-PROP-ANIM-DURATION-MS))
       (js-const "AM_PROP_ANIM_CURVE" (p/AM-PROP-ANIM-CURVE))
       (js-const "AM_PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT))
+      (js-const "AM_PROP_INPUT_TYPE" (p/AM-PROP-INPUT-TYPE))
+      (js-const "AM_PROP_RETURN_KEY" (p/AM-PROP-RETURN-KEY))
+      (js-const "AM_PROP_FOCUSED" (p/AM-PROP-FOCUSED))
       (js-const "AM_PROP_TEXT" (p/AM-PROP-TEXT))
       (js-const "AM_PROP_PLACEHOLDER" (p/AM-PROP-PLACEHOLDER))
       (js-const "AM_PROP_ASSET_ID" (p/AM-PROP-ASSET-ID))
@@ -616,6 +690,7 @@
       (js-const "AM_EV_DOUBLE_TAP" (p/AM-EV-DOUBLE-TAP))
       (js-const "AM_EV_NATIVE_EVENT" (p/AM-EV-NATIVE-EVENT))
       (js-const "AM_EV_KIND_MAX_UI" (p/AM-EV-KIND-MAX-UI))
+      (js-const "AM_EV_LIFECYCLE" (p/AM-EV-LIFECYCLE))
       ""
       (js-const "AM_EFF_TIMER" (p/AM-EFF-TIMER))
       (js-const "AM_EFF_LOG" (p/AM-EFF-LOG))
@@ -631,35 +706,33 @@
       (js-const "AM_CAP_STORAGE" (p/AM-CAP-STORAGE))
       (js-const "AM_CAP_NATIVE" (p/AM-CAP-NATIVE)))))
 
-;; Generate ES module explicit profile-admission predicates and prop defaults.
+;; Generate ES module explicit profile-admission predicates and prop defaults (100% derived from proto_ids.aln).
 (def- gen-js-predicates () -> str
   (lines
     (list
-      "export function amProfileValid(p) { return p === AM_PROFILE_LEGACY_V1 || p === AM_PROFILE_WAVE3_V1 || p === AM_PROFILE_UI_V1; }"
-      "export function amProfileViewCount(p) { return p === AM_PROFILE_UI_V1 ? AM_VIEW_KIND_COUNT_UI : p === AM_PROFILE_LEGACY_V1 || p === AM_PROFILE_WAVE3_V1 ? AM_VIEW_KIND_COUNT : 0; }"
-      "export function amProfileViewAdmitted(p, k) { return Number.isInteger(k) && k >= 0 && k < amProfileViewCount(p); }"
-      "export function amProfilePropI32Admitted(p, i) { return amProfileValid(p) && Number.isInteger(i) && i >= AM_PROP_BG_RGBA && i <= [AM_PROP_SCROLL_CONTENT_H, AM_PROP_A11Y_TRAITS, AM_PROP_SHEET_DETENT][p]; }"
-      "export function amProfilePropStrAdmitted(p, i) { return amProfileValid(p) && Number.isInteger(i) && i >= AM_PROP_TEXT && i <= [AM_PROP_TEST_ID, AM_PROP_IMAGE_PLACEHOLDER, AM_PROP_NATIVE_CONFIG][p]; }"
-      "export function amProfileEventAdmitted(p, e) { return amProfileValid(p) && Number.isInteger(e) && ((e >= AM_EV_VIEWPORT && e <= AM_EV_EFFECT_RESULT) || (p > 0 && e >= AM_EV_SWIPE && e <= (p === AM_PROFILE_UI_V1 ? AM_EV_NATIVE_EVENT : AM_EV_DEEP_LINK))); }"
-      "export function amProfileEventBindable(p, k, e) { return amProfileViewAdmitted(p, k) && Number.isInteger(e) && ((e >= AM_EV_TAP && e <= AM_EV_SCROLL) || (p > 0 && (e === AM_EV_SWIPE || e === AM_EV_REFRESH)) || (p === AM_PROFILE_UI_V1 && ((e >= AM_EV_PINCH && e <= AM_EV_DOUBLE_TAP) || (e === AM_EV_NATIVE_EVENT && k === AM_VIEW_NATIVE)))); }"
-      "export function amProfileEffectAdmitted(p, e) { return amProfileValid(p) && Number.isInteger(e) && e >= AM_EFF_TIMER && e <= (p === AM_PROFILE_UI_V1 ? AM_EFF_NATIVE : AM_EFF_STORAGE); }"
-      "export function amProfileCapMask(p) { return p === AM_PROFILE_UI_V1 ? 0x3F : p === AM_PROFILE_LEGACY_V1 || p === AM_PROFILE_WAVE3_V1 ? 0x1F : 0; }"
-      ""
-      "export function amPropI32Default(propId) {"
-      "  switch (propId) {"
-      "    case AM_PROP_FG_RGBA: return 0x000000FF;"
-      "    case AM_PROP_FONT_SIZE_Q4: return 224;"
-      "    case AM_PROP_FONT_WEIGHT: return 400;"
-      "    case AM_PROP_OPACITY_Q8: return 255;"
-      "    case AM_PROP_ENABLED: return 1;"
-      "    case AM_PROP_SCALE_Q8: return 256;"
-      "    default: return 0;"
-      "  }"
-      "}")))
+      (cat "export function amProfileValid(p){return p===" (n (p/AM-PROFILE-LEGACY-V1)) "||p===" (n (p/AM-PROFILE-WAVE3-V1)) "||p===" (n (p/AM-PROFILE-UI-V1)) ";}")
+      (cat "export function amProfileViewCount(p){return p===" (n (p/AM-PROFILE-UI-V1)) "?" (n (p/AM-VIEW-KIND-COUNT-UI)) ":p===" (n (p/AM-PROFILE-LEGACY-V1)) "||p===" (n (p/AM-PROFILE-WAVE3-V1)) "?" (n (p/AM-VIEW-KIND-COUNT)) ":0;}")
+      "export function amProfileViewAdmitted(p,k){return Number.isInteger(k)&&k>=0&&k<amProfileViewCount(p);}"
+      (cat "export function amProfilePropI32Admitted(p,i){return amProfileValid(p)&&Number.isInteger(i)&&i>=" (n (p/AM-PROP-BG-RGBA)) "&&i<=[" (n (p/AM-PROP-SCROLL-CONTENT-H)) "," (n (p/AM-PROP-A11Y-TRAITS)) "," (n (p/AM-PROP-FOCUSED)) "][p];}")
+      (cat "export function amProfilePropStrAdmitted(p,i){return amProfileValid(p)&&Number.isInteger(i)&&i>=" (n (p/AM-PROP-TEXT)) "&&i<=[" (n (p/AM-PROP-TEST-ID)) "," (n (p/AM-PROP-IMAGE-PLACEHOLDER)) "," (n (p/AM-PROP-NATIVE-CONFIG)) "][p];}")
+      (cat "export function amProfileEventAdmitted(p,e){return amProfileValid(p)&&Number.isInteger(e)&&((e>=" (n (p/AM-EV-VIEWPORT)) "&&e<=" (n (p/AM-EV-EFFECT-RESULT)) ")||(p>0&&e>=" (n (p/AM-EV-SWIPE)) "&&e<=(p===" (n (p/AM-PROFILE-UI-V1)) "?" (n (p/AM-EV-LIFECYCLE)) ":" (n (p/AM-EV-DEEP-LINK)) ")));}")
+      (cat "export function amProfileEventBindable(p,k,e){return amProfileViewAdmitted(p,k)&&Number.isInteger(e)&&((e>=" (n (p/AM-EV-TAP)) "&&e<=" (n (p/AM-EV-SCROLL)) ")||(p>0&&(e===" (n (p/AM-EV-SWIPE)) "||e===" (n (p/AM-EV-REFRESH)) "))||(p===" (n (p/AM-PROFILE-UI-V1)) "&&((e>=" (n (p/AM-EV-PINCH)) "&&e<=" (n (p/AM-EV-DOUBLE-TAP)) ")||(e===" (n (p/AM-EV-NATIVE-EVENT)) "&&k===" (n (p/AM-VIEW-NATIVE)) "))));}")
+      (cat "export function amProfileEffectAdmitted(p,e){return amProfileValid(p)&&Number.isInteger(e)&&e>=" (n (p/AM-EFF-TIMER)) "&&e<=(p===" (n (p/AM-PROFILE-UI-V1)) "?" (n (p/AM-EFF-NATIVE)) ":" (n (p/AM-EFF-STORAGE)) ");}")
+      (cat "export function amProfileCapMask(p){return p===" (n (p/AM-PROFILE-UI-V1)) "?" (n (p/am-profile-cap-mask (p/AM-PROFILE-UI-V1))) ":p===" (n (p/AM-PROFILE-LEGACY-V1)) "||p===" (n (p/AM-PROFILE-WAVE3-V1)) "?" (n (p/am-profile-cap-mask (p/AM-PROFILE-LEGACY-V1))) ":0;}")
+      (cat "export function amPropI32Default(p){return Number.isInteger(p)&&({"
+           (n (p/AM-PROP-FG-RGBA)) ":" (n (p/am-prop-i32-default (p/AM-PROP-FG-RGBA))) ","
+           (n (p/AM-PROP-FONT-SIZE-Q4)) ":" (n (p/am-prop-i32-default (p/AM-PROP-FONT-SIZE-Q4))) ","
+           (n (p/AM-PROP-FONT-WEIGHT)) ":" (n (p/am-prop-i32-default (p/AM-PROP-FONT-WEIGHT))) ","
+           (n (p/AM-PROP-OPACITY-Q8)) ":" (n (p/am-prop-i32-default (p/AM-PROP-OPACITY-Q8))) ","
+           (n (p/AM-PROP-ENABLED)) ":" (n (p/am-prop-i32-default (p/AM-PROP-ENABLED))) ","
+           (n (p/AM-PROP-SCALE-Q8)) ":" (n (p/am-prop-i32-default (p/AM-PROP-SCALE-Q8)))
+           "}[p])||0;}"))))
 
 ;; Generate the complete ES module text for ext/touch/web/am_web_protocol.mjs.
 (def- gen-js-file () -> str
-  (cat (gen-js-part1) "\n" (gen-js-part2) "\n" (gen-js-predicates)))
+  (let ((raw (cat (gen-js-part1) "\n" (gen-js-part2) "\n" (gen-js-predicates))))
+    (lines (cons "// Generated by lib/touch/gen_proto_ids.aln from lib/touch/proto_ids.aln."
+                 (pack-js-lines (s/split-lines raw) nil 0 nil)))))
 
 ;; Replace the marker-delimited block inside src with body, returning nil on missing markers.
 (def- splice-marked ((src str) (begin-mark str) (end-mark str) (body str)) -> (? str)

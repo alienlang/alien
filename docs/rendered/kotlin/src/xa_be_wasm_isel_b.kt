@@ -1155,7 +1155,7 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
     val sl = xaBeWasmAssignSlots(mapKeys(across), across, emptyMap(), 0L)
     val srm = xaBeWasmSlotResMap(sl.first, across, uses, blks)
     val vpair = xaBeWasmVpairPlan(blks, nb, nth(1L, al), valtbl, uses, srm, sl.first)
-    val mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, mc["nogc"], valtbl)
+    val mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, mc["nogc"], valtbl, vpair.first)
     val ilb = if (scfg == null) null else nth(4L, scfg)
     val useTlim8 = (!(xaBeWasmO(mc, "compact") != null) && !(rtP != null) && ilb != null && ilb.size > 0L)
     val bparams = xaBeWasmBparams(blks, 0L, nb, emptyMap())

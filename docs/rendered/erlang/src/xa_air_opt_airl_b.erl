@@ -4189,55 +4189,21 @@ xa_air_opt_l_sc_params_loop(Bparams, J, Edges, BpSet, BRpo, RpoNum, Valtbl, Orig
             Pty = xa_air_v_param_type(P),
             Pfacts = xa_air_v_param_facts(P),
             Vfacts = xa_air_v_val_facts(Pname, Valtbl),
-            Rep = case (al_truthy(xa_air_opt_l_sc_protected_fact_p(Pfacts)) orelse
-                al_truthy(xa_air_opt_l_sc_protected_fact_p(Vfacts))) of
-                true -> nil;
-                false -> xa_air_opt_l_sc_check_param(Edges, J, Pname, nil)
-            end,
-            RootOp = case ((not (Rep =:= nil orelse Rep =:= [])) andalso (not maps:is_key(Rep, BpSet))) of
-                true -> xa_air_opt_subst_resolve([var, Rep], Subst, 0);
-                false -> nil
-            end,
-            RootNm = case ((is_list(RootOp) andalso RootOp =/= []) andalso (al_car(RootOp) =:= var)) of
-                true -> al_car(al_cdr(RootOp));
-                false -> nil
-            end,
-            Ve = case ((not (RootNm =:= nil orelse RootNm =:= [])) andalso (not maps:is_key(RootNm, BpSet))) of
-                true -> maps:get(RootNm, Valtbl, nil);
-                false -> nil
-            end,
-            DefRpo = case (Ve =:= nil orelse Ve =:= []) of
-                true -> nil;
-                false -> xa_air_opt_rn_get(RpoNum, al_nth(3, Ve))
-            end,
-            Ok = case (not (Ve =:= nil orelse Ve =:= [])) of
-                true ->
-                    case (not (DefRpo =:= nil orelse DefRpo =:= [])) of
-                        true ->
-                            case (DefRpo < BRpo) of
-                                true ->
-                                    case al_truthy(xa_air_type_eq_p(Pty, al_nth(1, Ve))) of
-                                        true ->
-                                            case al_truthy(xa_air_opt_l_sc_facts_compat_p(Pfacts, al_nth(2, Ve))) of
-                                                true ->
-                                                    case al_truthy(xa_air_opt_l_sc_facts_compat_p(Vfacts, al_nth(2, Ve))) of
-                                                        true ->
-                                                            ((not al_truthy(xa_air_opt_tags_has_p(al_nth(2, Ve), "unique"))) andalso
-                                                                (not al_truthy(xa_air_opt_tags_has_p(al_nth(2, Ve), "young"))) andalso
-                                                                (not al_truthy(xa_air_v_val_immutable_p(RootNm, Valtbl, OrigBlocks))));
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end,
-            case al_truthy(Ok) of
+            RootOp = xa_word_l_sc_resolve_param(
+                Pname,
+                Pty,
+                Pfacts,
+                Vfacts,
+                Edges,
+                J,
+                BpSet,
+                BRpo,
+                RpoNum,
+                Valtbl,
+                OrigBlocks,
+                Subst
+            ),
+            case (not (RootOp =:= nil orelse RootOp =:= [])) of
                 true ->
                     xa_air_opt_l_sc_params_loop(
                         al_cdr(Bparams),
@@ -5874,7 +5840,7 @@ xa_air_opt_l_fn(Fn0) ->
 %% strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 %% reduction folds the branches they decide.
 xa_air_opt_l_fn_core(Fn0) ->
-    Fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(Fn0))))),
+    Fn = xa_word_l_cse_addc_fn(xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(Fn0)))))),
     Blocks0 = xa_air_fn_blocks(Fn),
     Valtbl0 = xa_air_fn_valtbl(Fn),
     Blkidx0 = xa_air_fn_blkidx(Fn),

@@ -218,7 +218,8 @@ fun xaAirOptBwLsetP(o: Any?): Any? {
             (nth(1L, o)).toString(),
             listOf(
                 "rt_fbip_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_i32_vec_set",
-                "rt_fbip_f32_vec_set", "rt_fbip_u8_vec_set"
+                "rt_fbip_f32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_u8_vec_set_u16",
+                "rt_fbip_u8_vec_set_u32", "rt_fbip_u8_vec_set_u56"
             )
         ) != null)
 }
@@ -5024,6 +5025,7 @@ private fun xaAirOptKdFp(rpo: Any?, blocks: Any?, blkidx: Any?, rn: Any?, valtbl
     if (backM.size == 0L) {
         return wr
     } else {
+        val initM = if (entrySeed == null) emptyMap() else (emptyMap() + (0L to entrySeed))
         val cr = xaAirOptKdCheckHdrs(
             mapKeys(backM),
             blocks,
@@ -5032,7 +5034,7 @@ private fun xaAirOptKdFp(rpo: Any?, blocks: Any?, blkidx: Any?, rn: Any?, valtbl
             nth(6L, wr),
             entrySeed,
             step,
-            emptyMap(),
+            initM,
             true
         )
         when {
@@ -5103,7 +5105,7 @@ private fun xaAirOptKdRwInsts(insts: List<Any?>, i: Long, n: Long, rngM: Any?, f
                     pairp(rv) &&
                     rv.first == rv.second &&
                     xaAirLFixnumFits(rv.first) != null &&
-                    xaAirOptKbIntOpP(opstr) != null &&
+                    (xaAirOptKbIntOpP(opstr) != null || opstr == "l.val.bits") &&
                     !(xaAirOptKbConstFormP(ins, rv.first) != null)) -> {
                     xaAirMkInst(
                         dsts,
@@ -5178,7 +5180,9 @@ private fun xaAirOptKdRwBlks(rpo: Any?, blocks: Any?, liveM: Any?, rngM: Any?, f
 fun xaAirOptKdFnSeeded(fn: Any?, entrySeed: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
-    if (nb == 0L || !(xaAirOptKdHasDivBlks(blocks, 0L, nb) != null)) {
+    if (nb == 0L ||
+        (!(xaAirOptKdHasDivBlks(blocks, 0L, nb) != null) &&
+            (entrySeed == null || !(xaAirOptLoopEnabledP(fn) != null) || nb > 128L))) {
         return fn
     } else {
         val valtbl = xaAirFnValtbl(fn)
@@ -5192,7 +5196,7 @@ fun xaAirOptKdFnSeeded(fn: Any?, entrySeed: Any?): Any? {
         val predM = xaAirOptKdPreds(rpo, blocks, blkidx, emptyMap())
         val hdr0 = if (entrySeed == null) emptyMap() else (emptyMap() + (0L to entrySeed))
         val wr = xaAirOptKdFp(rpo, blocks, blkidx, rn, valtbl, predM, backM, specM, entrySeed, hdr0, 1L)
-        if (wr == null || ((nth(1L, wr)).size == 0L && (nth(2L, wr)).size == 0L)) {
+        if (wr == null || (entrySeed == null && (nth(1L, wr)).size == 0L && (nth(2L, wr)).size == 0L)) {
             return fn
         } else {
             val rw = xaAirOptKdRwBlks(
@@ -5433,10 +5437,15 @@ fun xaAirOptLhLoopSafeP(bids: Any?, bm: Any?): Any? {
     }
 }
 
-// Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-// on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+// Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+// 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 private fun xaAirOptLhOpOkP(op: Any?): Any? {
-    return (op == "l.umulh" || op == "l.mulh" || op == "l.mul")
+    return (op == "l.umulh" ||
+        op == "l.mulh" ||
+        op == "l.mul" ||
+        op == "l.add" ||
+        op == "l.sub" ||
+        op == "l.xor")
 }
 
 private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, cntM: Any?, ks: Any?): Any? {
@@ -5456,7 +5465,7 @@ private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, cntM: Any?
             xaAirVOpTag(nth(1L, args)) == "imm-i") {
             val c = xaAirVOpArg1(nth(1L, args))
             if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != null)) {
-                val w = if (op == "l.umulh" || op == "l.mulh" || op == "l.mul") 6L else 1L
+                val w = if (op == "l.umulh" || op == "l.mulh" || op == "l.mul") 6L else 2L
                 val prev = if (cntM.containsKey(c)) cntM[c] else 0L
                 val nks = if (prev == 0L) Pair(c, ks) else ks
                 return xaAirOptLhCountInsts(insts, i + 1L, n, (cntM + (c to prev + w)), nks)
@@ -5654,11 +5663,13 @@ private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: A
         val li = xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl)
         val bids = nth(1L, li)
         val pre = nth(2L, li)
-        if (pre == null || !(xaAirOptLhLoopSafeP(bids, bm) != null)) {
+        if (pre == null ||
+            (numberp(pre) && hm.containsKey(pre)) ||
+            !(xaAirOptLhLoopSafeP(bids, bm) != null)) {
             return xaAirOptLhLoops(hdrs.second, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, chg)
         } else {
             val cr = xaAirOptLhCountBlks(bids, bm, emptyMap(), null)
-            val pr = xaAirOptLhPickN(cr.second, cr.first, valtbl, 2L, id, emptyMap(), null)
+            val pr = xaAirOptLhPickN(cr.second, cr.first, valtbl, 4L, id, emptyMap(), null)
             val km = nth(0L, pr)
             val pins = nth(1L, pr)
             if (pins == null) {

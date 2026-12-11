@@ -1216,17 +1216,22 @@ fn xa_be_wasm_mchk_xkey(bnm: Val, inm: Val, sc: Val) -> Val {
     concat(bnm.to_string(), concat(bytes_byte(0), concat(inm.to_string(), concat(bytes_byte(0), sc.to_string()))))
 }
 
-/// Record SSA affine index aliases (`l.val.bits`, `l.mov`, `l.add`/`l.sub` with small const) into `aff`.
+/// Record 64-bit SSA affine index aliases (`l.val.bits`, `l.val.from.i64`, `l.mov`, `(tag0)` `l.fix.word`, `l.add`/`l.sub` with small const) into `aff`.
 // local
 fn xa_be_wasm_mchk_aff_inst(ins: Val, aff: Val) -> Val {
     let dsts = xa_air_inst_dsts(ins);
-    if (dsts.is_none() || pairp(tail(dsts))) {
+    if (dsts.is_none() ||
+        pairp(tail(dsts)) ||
+        (!al_truthy(&(xa_be_wasm_vlh_i64_ty_p(xa_air_v_dst_type(head(dsts))))))) {
         aff
     } else {
         let dn = xa_air_v_dst_name(head(dsts)).to_string();
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
-        if ((op == "l.val.bits") || (op == "l.val.from.i64") || (op == "l.mov") || (op == "l.fix.word")) {
+        if ((op == "l.val.bits") ||
+            (op == "l.val.from.i64") ||
+            (op == "l.mov") ||
+            ((op == "l.fix.word") && (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")).is_none()))) {
             if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
                 let vn = xa_air_v_op_arg1(head(args)).to_string();
                 let p = aff.get(vn);
@@ -1691,7 +1696,13 @@ fn xa_be_wasm_lh_scan_insts(insts: Val, ii: Val, n: Val, ng: Val, defs: Val, has
                                             (op == "l.tc.store") ||
                                             (
                                                 (op == "l.memcpy") ||
-                                                ((op == "l.memset") || ((op == "l.cas") || ((op == "l.xchg") || (op == "l.xadd"))))
+                                                (
+                                                    (op == "l.memset") ||
+                                                    (
+                                                        (op == "l.cas") ||
+                                                        ((op == "l.xchg") || ((op == "l.xadd") || ((op == "l.hp.set") || (op == "l.hl.set"))))
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -1706,8 +1717,7 @@ fn xa_be_wasm_lh_scan_insts(insts: Val, ii: Val, n: Val, ng: Val, defs: Val, has
             } else {
                 ((op == "l.sdiv") || ((op == "l.srem") || ((op == "l.udiv") || (op == "l.urem"))))
             };
-            let ds = xa_air_inst_dsts(ins);
-            let defs2 = (if pairp(ds) { map_put(defs, xa_air_v_dst_name(head(ds)).to_string(), true) } else { defs });
+            let defs2 = xa_be_wasm_lh_add_params(xa_air_inst_dsts(ins), defs);
             xa_be_wasm_lh_scan_insts(insts, al_wrap((ii + 1)), n, ng, defs2, st2, tr2)
         }
     }
@@ -1760,9 +1770,8 @@ fn xa_be_wasm_lh_scan_blks(blks: Val, bi: Val, lh: Val, le: Val, bidx: Val, ng: 
     }
 }
 
-/// Add block parameter names to defined-in-loop map `defs`.
-// local
-fn xa_be_wasm_lh_add_params(ps: Val, defs: Val) -> Val {
+/// Add destination/parameter names `ps` to defined-in-loop map `defs`.
+pub fn xa_be_wasm_lh_add_params(ps: Val, defs: Val) -> Val {
     if ps.is_none() {
         defs
     } else {
@@ -1856,7 +1865,11 @@ fn xa_be_wasm_lh_sar3_inst(ins: Val, aff: Val, sar3: Val) -> Val {
     } else {
         let ds = xa_air_inst_dsts(ins);
         let args = xa_air_inst_args(ins);
-        if (!(pairp(ds) && pairp(args) && pairp(tail(args)))) {
+        if (!(pairp(ds) &&
+            tail(ds).is_none() &&
+            al_truthy(&(xa_be_wasm_vlh_i64_ty_p(xa_air_v_dst_type(head(ds))))) &&
+            pairp(args) &&
+            pairp(tail(args)))) {
             sar3
         } else {
             let a0 = nth(0, args);
@@ -2089,15 +2102,15 @@ pub fn xa_be_wasm_lh_match_idx(inm: Val, sc: Val, off_val: Val, iv_nm: Val, aff:
 }
 
 /// Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-pub fn xa_be_wasm_lh_collect_chain(blks: Val, cur: Val, lh: Val, le: Val, bidx: Val, iv_nm: Val, defs: Val, hpm: Val, inv_map: Val, valtbl: Val, aff: Val, sar3: Val, cands: Val) -> Val {
+pub fn xa_be_wasm_lh_collect_chain(blks: Val, cur: Val, lh: Val, le: Val, bidx: Val, iv_nm: Val, defs: Val, hpm: Val, inv_map: Val, valtbl: Val, aff: Val, sar3: Val, vp_pos: Val, cands: Val) -> Val {
     let b = xa_air_v_blk_at(blks, cur);
     let insts = xa_air_blk_insts(b);
-    let c2 = xa_be_wasm_lh_collect_insts(insts, 0, xa_air_v_ninsts(insts), cur, true, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands);
+    let c2 = xa_be_wasm_lh_collect_insts(insts, 0, xa_air_v_ninsts(insts), cur, true, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands);
     let tm = xa_air_blk_term(b);
     if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "jump")) {
         let nxt = bidx.get((xa_air_v_op_arg1(nth(0, xa_air_term_args(tm)))).to_string());
         if ((!nxt.is_none()) && (nxt > cur) && (nxt <= le)) {
-            xa_be_wasm_lh_collect_chain(blks, nxt, lh, le, bidx, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, c2)
+            xa_be_wasm_lh_collect_chain(blks, nxt, lh, le, bidx, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, c2)
         } else {
             c2
         }
@@ -2107,7 +2120,7 @@ pub fn xa_be_wasm_lh_collect_chain(blks: Val, cur: Val, lh: Val, le: Val, bidx: 
 }
 
 /// Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
-pub fn xa_be_wasm_lh_collect_insts(insts: Val, ii: Val, n: Val, bi: Val, is_body: Val, iv_nm: Val, defs: Val, hpm: Val, inv_map: Val, valtbl: Val, aff: Val, sar3: Val, cands: Val) -> Val {
+pub fn xa_be_wasm_lh_collect_insts(insts: Val, ii: Val, n: Val, bi: Val, is_body: Val, iv_nm: Val, defs: Val, hpm: Val, inv_map: Val, valtbl: Val, aff: Val, sar3: Val, vp_pos: Val, cands: Val) -> Val {
     if (ii >= n) {
         cands
     } else {
@@ -2127,15 +2140,16 @@ pub fn xa_be_wasm_lh_collect_insts(insts: Val, ii: Val, n: Val, bi: Val, is_body
                 valtbl,
                 aff,
                 sar3,
+                vp_pos,
                 cands
             );
             if (!vc.is_none()) {
-                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 2)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vc)
+                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 2)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, vc)
             } else {
-                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
+                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)
             }
         } else if (!((op == "l.loadx") || (op == "l.storex"))) {
-            xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
+            xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)
         } else {
             let args = xa_air_inst_args(ins);
             let ty = xa_be_wasm_imm_type(args);
@@ -2158,7 +2172,7 @@ pub fn xa_be_wasm_lh_collect_insts(insts: Val, ii: Val, n: Val, bi: Val, is_body
                 al_eq(xa_air_v_op_tag(iop), sym("var")) &&
                 al_eq(xa_air_v_op_tag(sop), sym("imm-i")) &&
                 al_eq(xa_air_v_op_tag(off), sym("imm-i")))) {
-                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
+                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)
             } else {
                 let bsym = xa_air_v_op_arg1(bop);
                 let bnm = bsym.to_string();
@@ -2189,9 +2203,9 @@ pub fn xa_be_wasm_lh_collect_insts(insts: Val, ii: Val, n: Val, bi: Val, is_body
                             nth(7, prev)
                         ]
                     };
-                    xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, map_put(cands, ck, ent))
+                    xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, map_put(cands, ck, ent))
                 } else {
-                    xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
+                    xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)
                 }
             }
         }
@@ -2209,7 +2223,7 @@ pub fn xa_be_wasm_lh_mark_skip(ks: Val, skip: Val) -> Val {
 
 /// Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
 // local
-fn xa_be_wasm_lh_one_loop(blks: Val, lh: Val, le: Val, all_hs: Val, bidx: Val, ng: Val, valtbl: Val, aff: Val, sar3: Val, skip: Val, vp_skip: Val, lhoist: Val, ghoist: Val) -> Val {
+fn xa_be_wasm_lh_one_loop(blks: Val, lh: Val, le: Val, all_hs: Val, bidx: Val, ng: Val, valtbl: Val, aff: Val, sar3: Val, vp_pos: Val, skip: Val, vp_skip: Val, lhoist: Val, ghoist: Val) -> Val {
     let hb = xa_air_v_blk_at(blks, lh);
     let tm = xa_air_blk_term(hb);
     let unch = vec![skip, vp_skip, lhoist, ghoist];
@@ -2259,7 +2273,7 @@ fn xa_be_wasm_lh_one_loop(blks: Val, lh: Val, le: Val, all_hs: Val, bidx: Val, n
                 let hps = xa_air_blk_params(hb);
                 let iv_nm = (if ((!iv_ap.is_none()) && (tail(iv_ap) == 0)) { head(iv_ap) } else { None });
                 let iv_pi = (if iv_nm.is_none() { -1 } else { xa_be_wasm_lh_param_idx(hps, iv_nm, 0) });
-                if (iv_pi < 0) {
+                if ((iv_pi < 0) || (!(al_truthy(&(xa_be_wasm_vlh_i64_ty_p(xa_air_v_dst_type(nth(iv_pi, hps)))))))) {
                     unch
                 } else {
                     let sc = xa_be_wasm_lh_scan_blks(blks, lh, lh, le, bidx, ng, HashMap::new(), None, None, None, 0);
@@ -2315,7 +2329,11 @@ fn xa_be_wasm_lh_one_loop(blks: Val, lh: Val, le: Val, all_hs: Val, bidx: Val, n
                                     None
                                 },
                                 || if al_eq(xa_air_v_op_tag(lim_norm), sym("var")) {
-                                    xa_be_wasm_lh_inv_p(xa_air_v_op_arg1(lim_norm).to_string(), defs, hpm, inv_map)
+                                    if al_truthy(&(xa_be_wasm_vlh_i64_ty_p(xa_air_v_op_type(lim_norm, valtbl)))) {
+                                        xa_be_wasm_lh_inv_p(xa_air_v_op_arg1(lim_norm).to_string(), defs, hpm, inv_map)
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
@@ -2356,6 +2374,7 @@ fn xa_be_wasm_lh_one_loop(blks: Val, lh: Val, le: Val, all_hs: Val, bidx: Val, n
                                 valtbl,
                                 aff,
                                 sar3,
+                                vp_pos,
                                 skip,
                                 vp_skip,
                                 lhoist,
@@ -2371,13 +2390,13 @@ fn xa_be_wasm_lh_one_loop(blks: Val, lh: Val, le: Val, all_hs: Val, bidx: Val, n
 
 /// Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
 // local
-fn xa_be_wasm_lh_all_loops(hs: Val, all_hs: Val, blks: Val, lend: Val, bidx: Val, ng: Val, valtbl: Val, aff: Val, sar3: Val, skip: Val, vp_skip: Val, lhoist: Val, ghoist: Val) -> Val {
+fn xa_be_wasm_lh_all_loops(hs: Val, all_hs: Val, blks: Val, lend: Val, bidx: Val, ng: Val, valtbl: Val, aff: Val, sar3: Val, vp_pos: Val, skip: Val, vp_skip: Val, lhoist: Val, ghoist: Val) -> Val {
     if hs.is_none() {
         vec![skip, vp_skip, lhoist, ghoist]
     } else {
         let lh = head(hs);
-        let r = xa_be_wasm_lh_one_loop(blks, lh, lend.get(lh), all_hs, bidx, ng, valtbl, aff, sar3, skip, vp_skip, lhoist, ghoist);
-        xa_be_wasm_lh_all_loops(tail(hs), all_hs, blks, lend, bidx, ng, valtbl, aff, sar3, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+        let r = xa_be_wasm_lh_one_loop(blks, lh, lend.get(lh), all_hs, bidx, ng, valtbl, aff, sar3, vp_pos, skip, vp_skip, lhoist, ghoist);
+        xa_be_wasm_lh_all_loops(tail(hs), all_hs, blks, lend, bidx, ng, valtbl, aff, sar3, vp_pos, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
     }
 }
 
@@ -2533,7 +2552,7 @@ fn xa_be_wasm_lhoist_emit_list(hlst: Val, fx: Val, mc: Val, acc: Val) -> Val {
 }
 
 /// Build `(cons skip-chk span-chk)` bounds-check plan (with affine index coalescing and loop hoisting) for a function.
-pub fn xa_be_wasm_mchk_plan(blks: Val, infos: Val, nb: Val, scfg: Val, ng: Val, valtbl: Val) -> Val {
+pub fn xa_be_wasm_mchk_plan(blks: Val, infos: Val, nb: Val, scfg: Val, ng: Val, valtbl: Val, vp_pos: Val) -> Val {
     let preds = xa_be_wasm_ssync_preds(infos, 0, nb, HashMap::new());
     let lend = (if scfg.is_none() { HashMap::new() } else { nth(1, scfg) });
     let lhs = (if (scfg.is_none() || (lend.len() == 0)) { None } else { map_keys(lend) });
@@ -2546,7 +2565,7 @@ pub fn xa_be_wasm_mchk_plan(blks: Val, infos: Val, nb: Val, scfg: Val, ng: Val, 
     let lh_r = if lhs.is_none() {
         vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]
     } else {
-        xa_be_wasm_lh_all_loops(lhs, lhs, blks, lend, xa_be_wasm_lh_bidx(blks, 0, nb, HashMap::new()), ng, valtbl, aff, sar3, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+        xa_be_wasm_lh_all_loops(lhs, lhs, blks, lend, xa_be_wasm_lh_bidx(blks, 0, nb, HashMap::new()), ng, valtbl, aff, sar3, vp_pos, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
     };
     let res = xa_be_wasm_mchk_blks(blks, 0, nb, preds, lend, HashMap::new(), nth(0, lh_r), HashMap::new(), ng, valtbl, aff);
     let vlh = xa_be_wasm_vlh_plan(blks, nb, scfg, ng, valtbl, aff);

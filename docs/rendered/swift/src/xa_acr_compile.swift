@@ -1438,10 +1438,26 @@ func xaAcrClParkIoHandoffForm() -> Any? {
                                 ],
                                 [
                                     "let",
-                                    [["nxt", "i64", ["load", "i64", ["i64->ptr", "next"], 56]]],
+                                    [
+                                        ["nxt", "i64", ["load", "i64", ["i64->ptr", "next"], 56]],
+                                        ["ql_d", "i64", ["-", ["load", "i64", ["i64->ptr", "w"], 152], 1]]
+                                    ],
                                     ["store", "i64", ["i64->ptr", "next"], 56, 0],
                                     ["store", "i64", ["i64->ptr", "w"], 8, "nxt"],
-                                    ["call-void", "rt_acr_runq_dec_locked", "w", 1],
+                                    ["store", "i64", ["i64->ptr", "w"], 152, "ql_d"],
+                                    [
+                                        "if",
+                                        ["==", "ql_d", 0],
+                                        [
+                                            "if",
+                                            [
+                                                "<=",
+                                                ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128064]], 0],
+                                                ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0]
+                                            ],
+                                            ["store-rel", "i64", ["i64->ptr", "w"], 160, ["+", ["load", "i64", ["i64->ptr", "w"], 160], 1]]
+                                        ]
+                                    ],
                                     ["if", ["==", "nxt", 0], ["store", "i64", ["i64->ptr", "w"], 16, 0]],
                                     xaAcrClParkIoSwitchForm()
                                 ],
@@ -1734,7 +1750,9 @@ private func xaAcrCompileUserForms(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?,
         let dataNorm0 = nth(5, vv)
         let userLfuncs = xaAirModFuncs(lmod1)
         let uRefs0 = xaAirRtShakeScanModFns(userLfuncs, nil)
-        let optUserRefs0 = (bcloRefs1 == nil ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0))
+        let hasStPut = xaAcrRefsHasP("rt_b_recv_stash_put", uRefs0)
+        let hasStTake = xaAcrRefsHasP("rt_b_recv_stash_take", uRefs0)
+        let optUserRefs0 = xaAcrAddStashOptRefs(uRefs0, (bcloRefs1 == nil ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0)))
         let optUserRefs1 = ("rt_acr_gc_run", optUserRefs0)
         let optUserRefs = (preemptP != nil ? ("rt_acr_poll_slow", optUserRefs1) : optUserRefs1)
         let asmOptRefs = xaAcrScanX64AsmRefs(asmNorm, nil)
@@ -1751,7 +1769,7 @@ private func xaAcrCompileUserForms(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?,
         if (nth(0, ver)) == nil {
             fatalError("acr-compile: optional AIR verification failed: " + xaBeX64JoinErrs(nth(1, ver)))
         } else {
-            let uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0)
+            let uRefs1 = xaAcrDropStashRefs(xaAirRtShakeScanModFns(optFns, uRefs0), nil)
             let asmRefs = xaAcrRtStockAsmRefs()
             let uRefs = (asmRefs == nil ? uRefs1 : xaAppendFast(asmRefs, uRefs1))
             let s2 = xaAcrCStage2Rt(uRefs, cmod0b, bcloRefs1)
@@ -1762,7 +1780,18 @@ private func xaAcrCompileUserForms(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?,
             let opr = xaAcrCCompileOptFns(optFns, optData, mergedLbls, optDm, cmod0d, sst2)
             let cmodOpt = xaCmodUpd(opr.0, _code, nil)
             let sstOpt0 = opr.1
-            let asmLive = xaAcrShakeAsm(asmNorm, 0, shaken)
+            let stIr0 = (hasStPut != nil ? xaNormInsts([["label", "rt_b_recv_stash_put"], ["jmp", "rt_acr_recv_stash_put"]]) : nil)
+            let stIr = ({
+                if hasStTake != nil {
+                    return xaAppendFast(
+                        stIr0,
+                        xaNormInsts([["label", "rt_b_recv_stash_take"], ["jmp", "rt_acr_recv_stash_take"]])
+                    )
+                } else {
+                    return stIr0
+                }
+            }())
+            let asmLive = xaAppendFast(stIr, xaAcrShakeAsm(asmNorm, 0, shaken))
             let sstOpt = (asmLive == nil ? sstOpt0 : xaStreamAddIr(asmLive, 4194304, sstOpt0))
             let fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmodOpt), nil, nil)
             let fpr = xaAcrCCompileUserFns(

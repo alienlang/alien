@@ -16,7 +16,7 @@
   (import ml.tp4_awq_engine :as tp4)
   (import ml.tp4_qwen3_engine :as q3tp4)
   (export tp4-validate-comp-req tp4-validate-chat-req tp4-build-comp-sse tp4-build-comp-json
-          tp4-sched-new tp4-sched-set-policy tp4-sched-submit tp4-sched-abort tp4-sched-plan
+          tp4-parse-pf-mode tp4-sched-new tp4-sched-set-policy tp4-sched-submit tp4-sched-abort tp4-sched-plan
           tp4-sched-apply-outs tp4-sched-leak-check tp4-sched-idle-p tp4-sched-stats
           tp4-oai-run-main!)
 
@@ -245,9 +245,19 @@
            'cache-on prefix-on 'stop stop-ids 'seqs (map) 'waiting nil 'running nil
            'rows (range 0 max-seqs) 'steps 0 'prefill-toks 0 'decode-toks 0 'hit-toks 0 'prompt-toks 0)))
 
+  ;; Parses CLI --pf-mode string into supported scheduler mode symbol, rejecting unknown values.
+  (def tp4-parse-pf-mode ((mode-s str)) -> sym
+    (cond
+      ((equal mode-s "aged-srpf") 'aged-srpf)
+      ((equal mode-s "fcfs") 'fcfs)
+      ((equal mode-s "rr") 'rr)
+      (t (error (cat "tp4_oai_server: unknown --pf-mode '" mode-s "' (expected: aged-srpf, fcfs, rr)")))))
+
   ;; Configures decode-aware mixed token budget, prefill ordering ('aged-srpf, 'fcfs, or 'rr), and window.
   (def tp4-sched-set-policy ((sc any) (mix-budget i64) (pf-mode sym) (pf-win i64)) -> any
-    (put (put (put sc 'mix-budget mix-budget) 'pf-mode pf-mode) 'pf-win (imax 1 pf-win)))
+    (if (or (eq pf-mode 'aged-srpf) (eq pf-mode 'fcfs) (eq pf-mode 'rr))
+      (put (put (put sc 'mix-budget mix-budget) 'pf-mode pf-mode) 'pf-win (imax 1 pf-win))
+      (error (cat "tp4_oai_server: unsupported pf-mode symbol: " (str pf-mode)))))
 
   ;; True when no sequences are waiting or running.
   (def tp4-sched-idle-p ((sc any)) -> bool

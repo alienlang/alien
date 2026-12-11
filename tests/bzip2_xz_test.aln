@@ -67,7 +67,24 @@
       (and (roundtrip 0 (bz/bzip2-encode s) s) (roundtrip 2 (lz/lzma-encode s) s)
            (roundtrip 3 (lz/lzma2-encode s) s) (check-xz s (list 0 1 4 10)) (check-sources (cdr xs))))))
 
+;; Pins lazy history-ring growth when a literal or a 20-byte match ends at exact 65,536 B (rpos wraps to 0
+;; right before growth, so both apply-lit and apply-match must pass dp rather than stale rpos).
+(def- check-ring-growth-boundary () -> bool
+  (let* ((lit-plain (cat "ABCD" (b/repeat-byte 120 65531) "QZ" "ZZZZZZZZ" "ABCDABCD" "!@#"))
+         (m20 "0123456789abcdefghij")
+         (match-plain (cat m20 (b/repeat-byte 121 65496) m20 m20 "!@#$%^&*()" m20)))
+    (and (roundtrip 1 (xz/xz-encode lit-plain) lit-plain)
+         (roundtrip 1 (xz/xz-encode match-plain) match-plain))))
+
+;; Pins a valid 10-byte liblzma declared-empty LZMA-Alone stream whose end marker encodes a general match length.
+(def- check-empty-alone-general () -> bool
+  (match (cr/hex-decode "5d000080000000000000000000008bfffbffffc0000000")
+    ((res/Err _) nil)
+    ((res/Ok wire) (match (lz/lzma-decode wire) ((res/Ok out) (equal out "")) ((res/Err _) nil)))))
+
 ;; Returns a stable marker on success in every native and emulated backend mode.
 (def main () -> str
-  (if (check-sources (list "" (bytes-byte 0) (b/repeat-pattern (cat "abracadabra" (bytes-u32 4278190080)) 1234)))
+  (if (and (check-sources (list "" (bytes-byte 0) (b/repeat-pattern (cat "abracadabra" (bytes-u32 4278190080)) 1234)))
+           (check-ring-growth-boundary)
+           (check-empty-alone-general))
     "BZIP2_XZ_PURE_OK" "BZIP2_XZ_PURE_FAILURE"))

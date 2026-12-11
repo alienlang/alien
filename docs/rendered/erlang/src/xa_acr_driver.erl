@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 129 fns, 0 structs | 30 effectful]
+% [Alien pure view (erlang) | 132 fns, 0 structs | 30 effectful]
 -module(alien_mod).
--export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_asm/3, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0, xa_acr_rt_qos_flag_p/1, xa_acr_rt_qos_strip_flag/2, xa_acr_rt_qos_entry/1, xa_acr_rt_qos_env_knobs/0, xa_acr_rt_qos_syscall_nr/2, xa_acr_rt_qos_stamp_forms/1, xa_acr_compile_elf_rt_qos_packed/1, xa_acr_compile_elf_o2_rt_qos_packed/1, xa_acr_compile_elf_coop_rt_qos_packed/1, xa_acr_compile_a64_elf_rt_qos_packed/1, xa_acr_compile_a64_elf_o2_rt_qos_packed/1, xa_acr_compile_a64_elf_coop_rt_qos_packed/1, xa_acr_selftest_rt_qos/0, xa_acr_selftest_pass/0]).
+-export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_refs_has_p/2, xa_acr_drop_stash_refs/2, xa_acr_add_stash_opt_refs/2, xa_acr_shake_asm/3, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0, xa_acr_rt_qos_flag_p/1, xa_acr_rt_qos_strip_flag/2, xa_acr_rt_qos_entry/1, xa_acr_rt_qos_env_knobs/0, xa_acr_rt_qos_syscall_nr/2, xa_acr_rt_qos_stamp_forms/1, xa_acr_compile_elf_rt_qos_packed/1, xa_acr_compile_elf_o2_rt_qos_packed/1, xa_acr_compile_elf_coop_rt_qos_packed/1, xa_acr_compile_a64_elf_rt_qos_packed/1, xa_acr_compile_a64_elf_o2_rt_qos_packed/1, xa_acr_compile_a64_elf_coop_rt_qos_packed/1, xa_acr_selftest_rt_qos/0, xa_acr_selftest_pass/0]).
 
 %% Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
 %% bridges, handwritten assembly stubs, static data IR, declared data labels, and relocations.
@@ -1027,9 +1027,10 @@ xa_acr_scan_a64_asm_refs(Insts, Acc) ->
     end.
 
 %% Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+%% stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
 % local
-xa_acr_feature_target(Target, NodeP, ReactorP) ->
-    case (al_truthy(NodeP) andalso al_truthy(ReactorP)) of
+xa_acr_feature_target(Target, NodeP, ReactorP, StashMode) ->
+    case (al_truthy(NodeP) andalso al_truthy(ReactorP) andalso (StashMode =:= tracked)) of
         true -> Target;
         false ->
             Td = case is_list(Target) of
@@ -1037,9 +1038,16 @@ xa_acr_feature_target(Target, NodeP, ReactorP) ->
                 false -> Target
             end,
             Chain = xa_air_rt_target_chain(Target),
+            R0 = case (StashMode =:= none) of
+                true -> al_cons("acr-no-recv-stash", Chain);
+                false -> case (StashMode =:= open) of
+                    true -> al_cons("acr-open-stash", Chain);
+                    false -> Chain
+                end
+            end,
             R = case al_truthy(ReactorP) of
-                true -> Chain;
-                false -> al_cons("acr-no-reactor", Chain)
+                true -> R0;
+                false -> al_cons("acr-no-reactor", R0)
             end,
             [
                 al_nth(0, Td),
@@ -1094,6 +1102,44 @@ xa_acr_stock_node_ref_p(Refs) ->
         false -> nil
     end.
 
+%% Return true iff refs contains string name nm.
+xa_acr_refs_has_p(Nm, Refs) ->
+    case (is_list(Refs) andalso Refs =/= []) of
+        true ->
+            case (al_car(Refs) =:= Nm) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_acr_refs_has_p(Nm, al_cdr(Refs))
+            end;
+        false -> nil
+    end.
+
+%% Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
+xa_acr_drop_stash_refs(Refs, Acc) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            X = al_car(Refs),
+            xa_acr_drop_stash_refs(
+                al_cdr(Refs),
+                case ((X =:= "rt_b_recv_stash_put") orelse (X =:= "rt_b_recv_stash_take")) of
+                    true -> Acc;
+                    false -> al_cons(X, Acc)
+                end
+            )
+    end.
+
+%% Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
+xa_acr_add_stash_opt_refs(URefs, OptRefs) ->
+    R1 = case al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_put", URefs)) of
+        true -> al_cons("rt_acr_recv_stash_put", OptRefs);
+        false -> OptRefs
+    end,
+    case al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_take", URefs)) of
+        true -> al_cons("rt_acr_recv_stash_take", R1);
+        false -> R1
+    end.
+
 %% Recognize any node routine or remote registration endpoint, even without a node builtin root.
 % local
 xa_acr_reached_node_p(Names) ->
@@ -1118,8 +1164,8 @@ xa_acr_reached_node_p(Names) ->
 %% Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
 %% independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
 % local
-xa_acr_feature_reach(Roots, Aliases, Bodies, Target, NodeP, ReactorP) ->
-    Td = xa_acr_feature_target(Target, NodeP, ReactorP),
+xa_acr_feature_reach(Roots, Aliases, Bodies, Target, NodeP, ReactorP, StashMode) ->
+    Td = xa_acr_feature_target(Target, NodeP, ReactorP, StashMode),
     Seen = xa_air_rt_raw_worklist(Roots, #{}, Aliases, Bodies, Td, #{}),
     Node1 = case NodeP of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1137,7 +1183,7 @@ xa_acr_feature_reach(Roots, Aliases, Bodies, Target, NodeP, ReactorP) ->
     end,
     case ((Node1 =:= NodeP) andalso (Reactor1 =:= ReactorP)) of
         true -> al_cons(Seen, Td);
-        false -> xa_acr_feature_reach(Roots, Aliases, Bodies, Target, Node1, Reactor1)
+        false -> xa_acr_feature_reach(Roots, Aliases, Bodies, Target, Node1, Reactor1, StashMode)
     end.
 
 %% Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
@@ -1207,7 +1253,15 @@ xa_acr_shake_opt_bundle(OptRforms, DataNorm, AsmRefs, UserRefs, FnLblMap, Target
         _ ->
             xa_acr_stock_node_ref_p(Wl0)
     end,
-    Reach = xa_acr_feature_reach(Wl0, AliasM, BodyM, Target, NodeP, NodeP),
+    StashMode = case (is_list(Target) andalso Target =/= []) of
+        true -> open;
+        false -> case (al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_put", Wl0)) orelse
+            al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_take", Wl0))) of
+            true -> tracked;
+            false -> none
+        end
+    end,
+    Reach = xa_acr_feature_reach(Wl0, AliasM, BodyM, Target, NodeP, NodeP, StashMode),
     Visited = al_car(Reach),
     KeptRforms = xa_air_rt_raw_filter_forms(OptRforms, Visited, nil),
     KeptData = xa_acr_shake_data_norm(DataNorm, Visited, AliasM0, nil),

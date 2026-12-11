@@ -1312,17 +1312,20 @@ private fun xaBeWasmMchkXkey(bnm: Any?, inm: Any?, sc: Any?): Any? {
     return bnm.toString() + bytesByte(0L) + inm.toString() + bytesByte(0L) + sc.toString()
 }
 
-// Record SSA affine index aliases (`l.val.bits`, `l.mov`, `l.add`/`l.sub` with small const) into `aff`.
+// Record 64-bit SSA affine index aliases (`l.val.bits`, `l.val.from.i64`, `l.mov`, `(tag0)` `l.fix.word`, `l.add`/`l.sub` with small const) into `aff`.
 private fun xaBeWasmMchkAffInst(ins: Any?, aff: Any?): Any? {
     val dsts = xaAirInstDsts(ins)
-    if (dsts == null || pairp(dsts.second)) {
+    if (dsts == null || pairp(dsts.second) || !(xaBeWasmVlhI64TyP(xaAirVDstType(dsts.first)) != null)) {
         return aff
     } else {
         val dn = xaAirVDstName(dsts.first).toString()
         val op = xaAirInstOp(ins).toString()
         val args = xaAirInstArgs(ins)
         when {
-            (op == "l.val.bits" || op == "l.val.from.i64" || op == "l.mov" || op == "l.fix.word") -> {
+            (op == "l.val.bits" ||
+                op == "l.val.from.i64" ||
+                op == "l.mov" ||
+                (op == "l.fix.word" && (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != null)) -> {
                 if (pairp(args) && xaAirVOpTag(args.first) == "var") {
                     val vn = xaAirVOpArg1(args.first).toString()
                     val p = aff[vn]
@@ -1798,10 +1801,11 @@ private fun xaBeWasmLhScanInsts(insts: Any?, ii: Any?, n: Any?, ng: Any?, defs: 
                 op == "l.memset" ||
                 op == "l.cas" ||
                 op == "l.xchg" ||
-                op == "l.xadd")
+                op == "l.xadd" ||
+                op == "l.hp.set" ||
+                op == "l.hl.set")
             val tr2 = (hasTrap != null || op == "l.sdiv" || op == "l.srem" || op == "l.udiv" || op == "l.urem")
-            val ds = xaAirInstDsts(ins)
-            val defs2 = if (pairp(ds)) (defs + (xaAirVDstName(ds.first).toString() to true)) else defs
+            val defs2 = xaBeWasmLhAddParams(xaAirInstDsts(ins), defs)
             return xaBeWasmLhScanInsts(insts, ii + 1L, n, ng, defs2, st2, tr2)
         }
     }
@@ -1859,8 +1863,8 @@ private fun xaBeWasmLhScanBlks(blks: Any?, bi: Any?, lh: Any?, le: Any?, bidx: A
     }
 }
 
-// Add block parameter names to defined-in-loop map `defs`.
-private fun xaBeWasmLhAddParams(ps: Any?, defs: Any?): Any? {
+// Add destination/parameter names `ps` to defined-in-loop map `defs`.
+fun xaBeWasmLhAddParams(ps: Any?, defs: Any?): Any? {
     if (ps == null) {
         return defs
     } else {
@@ -1955,7 +1959,11 @@ private fun xaBeWasmLhSar3Inst(ins: Any?, aff: Any?, sar3: Any?): Any? {
     } else {
         val ds = xaAirInstDsts(ins)
         val args = xaAirInstArgs(ins)
-        if (!(pairp(ds) && pairp(args) && pairp(args.second))) {
+        if (!(pairp(ds) &&
+            ds.second == null &&
+            xaBeWasmVlhI64TyP(xaAirVDstType(ds.first)) != null &&
+            pairp(args) &&
+            pairp(args.second))) {
             return sar3
         } else {
             val a0 = nth(0L, args)
@@ -2200,7 +2208,7 @@ fun xaBeWasmLhMatchIdx(inm: Any?, sc: Any?, offVal: Any?, ivNm: Any?, aff: Any?,
 }
 
 // Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-fun xaBeWasmLhCollectChain(blks: Any?, cur: Any?, lh: Any?, le: Any?, bidx: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
+fun xaBeWasmLhCollectChain(blks: Any?, cur: Any?, lh: Any?, le: Any?, bidx: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, vpPos: Any?, cands: Any?): Any? {
     val b = xaAirVBlkAt(blks, cur)
     val insts = xaAirBlkInsts(b)
     val c2 = xaBeWasmLhCollectInsts(
@@ -2216,13 +2224,17 @@ fun xaBeWasmLhCollectChain(blks: Any?, cur: Any?, lh: Any?, le: Any?, bidx: Any?
         valtbl,
         aff,
         sar3,
+        vpPos,
         cands
     )
     val tm = xaAirBlkTerm(b)
     if (tm != null && xaAirTermOp(tm).toString() == "jump") {
         val nxt = bidx[(xaAirVOpArg1(nth(0L, xaAirTermArgs(tm)))).toString()]
         if (nxt != null && nxt > cur && nxt <= le) {
-            return xaBeWasmLhCollectChain(blks, nxt, lh, le, bidx, ivNm, defs, hpm, invMap, valtbl, aff, sar3, c2)
+            return xaBeWasmLhCollectChain(
+                blks, nxt, lh, le, bidx, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos,
+                c2
+            )
         } else {
             return c2
         }
@@ -2232,7 +2244,7 @@ fun xaBeWasmLhCollectChain(blks: Any?, cur: Any?, lh: Any?, le: Any?, bidx: Any?
 }
 
 // Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
-fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
+fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, vpPos: Any?, cands: Any?): Any? {
     if (ii >= n) {
         return cands
     } else {
@@ -2241,7 +2253,8 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
         when {
             (op == "v.load" || op == "v.store") -> {
                 val vc = xaBeWasmLhMatchVpair(
-                    insts, ii, n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands
+                    insts, ii, n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos,
+                    cands
                 )
                 if (vc != null) {
                     return xaBeWasmLhCollectInsts(
@@ -2257,6 +2270,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                         valtbl,
                         aff,
                         sar3,
+                        vpPos,
                         vc
                     )
                 } else {
@@ -2273,6 +2287,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                         valtbl,
                         aff,
                         sar3,
+                        vpPos,
                         cands
                     )
                 }
@@ -2291,6 +2306,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                     valtbl,
                     aff,
                     sar3,
+                    vpPos,
                     cands
                 )
             }
@@ -2333,6 +2349,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                         valtbl,
                         aff,
                         sar3,
+                        vpPos,
                         cands
                     )
                 } else {
@@ -2376,6 +2393,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                             valtbl,
                             aff,
                             sar3,
+                            vpPos,
                             (cands + (ck to ent))
                         )
                     } else {
@@ -2392,6 +2410,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                             valtbl,
                             aff,
                             sar3,
+                            vpPos,
                             cands
                         )
                     }
@@ -2411,7 +2430,7 @@ fun xaBeWasmLhMarkSkip(ks: Any?, skip: Any?): Any? {
 }
 
 // Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
-private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
+private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, vpPos: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
     val hb = xaAirVBlkAt(blks, lh)
     val tm = xaAirBlkTerm(hb)
     val unch = listOf(skip, vpSkip, lhoist, ghoist)
@@ -2459,7 +2478,7 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx:
                 val hps = xaAirBlkParams(hb)
                 val ivNm = if (ivAp != null && ivAp.second == 0L) ivAp.first else null
                 val ivPi = if (ivNm == null) -1L else xaBeWasmLhParamIdx(hps, ivNm, 0L)
-                if (ivPi < 0L) {
+                if (ivPi < 0L || !(xaBeWasmVlhI64TyP(xaAirVDstType(nth(ivPi, hps))) != null)) {
                     return unch
                 } else {
                     val sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, emptyMap(), null, null, null, 0L)
@@ -2502,6 +2521,7 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx:
                                     if (leP != null) xaAirVOpArg1(limNorm) >= -34359738368L else xaAirVOpArg1(limNorm) > -34359738368L &&
                                     xaAirVOpArg1(limNorm) <= 34359738368L) ||
                                 (xaAirVOpTag(limNorm) == "var" &&
+                                    xaBeWasmVlhI64TyP(xaAirVOpType(limNorm, valtbl)) != null &&
                                     xaBeWasmLhInvP(xaAirVOpArg1(limNorm).toString(), defs, hpm, invMap) != null)))
                         if (!(limOk != null)) {
                             return unch
@@ -2528,6 +2548,7 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx:
                                 valtbl,
                                 aff,
                                 sar3,
+                                vpPos,
                                 skip,
                                 vpSkip,
                                 lhoist,
@@ -2542,7 +2563,7 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx:
 }
 
 // Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
-private fun xaBeWasmLhAllLoops(hs: Any?, allHs: Any?, blks: Any?, lend: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
+private fun xaBeWasmLhAllLoops(hs: Any?, allHs: Any?, blks: Any?, lend: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, vpPos: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
     if (hs == null) {
         return listOf(skip, vpSkip, lhoist, ghoist)
     } else {
@@ -2557,6 +2578,7 @@ private fun xaBeWasmLhAllLoops(hs: Any?, allHs: Any?, blks: Any?, lend: Any?, bi
             valtbl,
             aff,
             sar3,
+            vpPos,
             skip,
             vpSkip,
             lhoist,
@@ -2572,6 +2594,7 @@ private fun xaBeWasmLhAllLoops(hs: Any?, allHs: Any?, blks: Any?, lend: Any?, bi
             valtbl,
             aff,
             sar3,
+            vpPos,
             nth(0L, r),
             nth(1L, r),
             nth(2L, r),
@@ -2722,7 +2745,7 @@ private fun xaBeWasmLhoistEmitList(hlst: Any?, fx_2: Any?, mc: Any?, acc: Any?):
 }
 
 // Build `(cons skip-chk span-chk)` bounds-check plan (with affine index coalescing and loop hoisting) for a function.
-fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, valtbl: Any?): Any? {
+fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, valtbl: Any?, vpPos: Any?): Any? {
     val preds = xaBeWasmSsyncPreds(infos, 0L, nb, emptyMap())
     val lend = if (scfg == null) emptyMap() else nth(1L, scfg)
     val lhs = if (scfg == null || lend.size == 0L) null else mapKeys(lend)
@@ -2742,6 +2765,7 @@ fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, va
                 valtbl,
                 aff,
                 sar3,
+                vpPos,
                 emptyMap(),
                 emptyMap(),
                 emptyMap(),

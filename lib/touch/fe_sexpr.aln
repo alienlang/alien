@@ -543,7 +543,8 @@
   ;; True iff byte b is an S-expression token delimiter (whitespace, parens, quotes, or comment).
   (def- diag-delim? ((b i64)) -> bool
     (or (= b 32) (= b 9) (= b 10) (= b 13) (= b 40) (= b 41)
-        (= b 91) (= b 93) (= b 34) (= b 59)))
+        (= b 91) (= b 93) (= b 34) (= b 59) (= b 39) (= b 96)
+        (= b 44) (= b 123) (= b 125)))
 
   ;; Find byte offset of substring needle inside hay starting at pos, or -1.
   (def- diag-find-sub ((hay str) (needle str) (pos i64) (nh i64) (nn i64)) -> i64
@@ -629,15 +630,47 @@
        (if (null opens) pos (diag-scan-syntax src (+ pos 1) n (cdr opens))))
       (t (diag-scan-syntax src (+ pos 1) n opens))))
 
-  ;; Compute (line, col, line-start, line-end) for byte offset off in src (1-based line and col).
-  (def- diag-line-info ((src str) (off i64) (pos i64) (ln i64) (lstart i64)) -> (list i64)
+  ;; True iff byte b begins a UTF-8 codepoint (ASCII or UTF-8 lead byte, not a 10xxxxxx continuation byte).
+  (def- diag-utf8-lead? ((b i64)) -> bool
+    (not (= (fxand b 192) 128)))
+
+  ;; Count UTF-8 codepoints in s[pos..end).
+  (def- diag-count-cps ((s str) (pos i64) (end i64) (acc i64)) -> i64
+    (if (>= pos end)
+      acc
+      (diag-count-cps s (+ pos 1) end (if (diag-utf8-lead? (at s pos)) (+ acc 1) acc))))
+
+  ;; Skip trailing UTF-8 continuation bytes at or after pos so slices never split a multi-byte character.
+  (def- diag-skip-cont ((s str) (pos i64) (end i64)) -> i64
+    (if (and (< pos end) (not (diag-utf8-lead? (at s pos))))
+      (diag-skip-cont s (+ pos 1) end)
+      pos))
+
+  ;; Advance k UTF-8 codepoints from pos within [0..end], landing strictly on a UTF-8 codepoint boundary.
+  (def- diag-advance-cps ((s str) (pos i64) (end i64) (k i64)) -> i64
+    (if (or (<= k 0) (>= pos end))
+      pos
+      (diag-advance-cps s (diag-skip-cont s (+ pos 1) end) end (- k 1))))
+
+  ;; Copy s[pos..end) into sb, replacing ASCII control bytes (including tab/CR/ESC) with a single space.
+  (def- diag-sanitize-line ((s str) (pos i64) (end i64) (sb !strbuf)) -> str
+    (if (>= pos end)
+      (strbuf-to-str sb)
+      (let ((b (at s pos)))
+        (diag-sanitize-line s (+ pos 1) end
+          (strbuf-push-byte! sb (if (or (< b 32) (= b 127)) 32 b))))))
+
+  ;; Compute (line, col, line-start, line-end) for byte offset off in src (1-based line and UTF-8 codepoint col).
+  (def- diag-line-info ((src str) (off i64) (pos i64) (ln i64) (lstart i64) (col i64)) -> (list i64)
     (cond
       ((>= pos off)
        (let ((lend (diag-line-end src off (len src))))
-         (list ln (+ (- off lstart) 1) lstart lend)))
+         (list ln col lstart lend)))
       ((= (at src pos) 10)
-       (diag-line-info src off (+ pos 1) (+ ln 1) (+ pos 1)))
-      (t (diag-line-info src off (+ pos 1) ln lstart))))
+       (diag-line-info src off (+ pos 1) (+ ln 1) (+ pos 1) 1))
+      (t
+       (diag-line-info src off (+ pos 1) ln lstart
+         (if (diag-utf8-lead? (at src pos)) (+ col 1) col)))))
 
   ;; Find end-of-line index at or after pos (excluding CR/LF).
   (def- diag-line-end ((src str) (pos i64) (n i64)) -> i64
@@ -670,6 +703,27 @@
          "Declare (struct State (...)) once at top level and ensure (def init () -> State ...) returns State.")
         (t "Run `touch_cli.aln a11y-lint --strict <APP.aln>` or check docs/TOUCH.md for valid Touch forms."))))
 
+  ;; Build a UTF-8-safe, sanitized <=120-column display window anchored around 0-based codepoint col0.
+  (def- diag-render-window ((raw-line str) (col0 i64) (span i64)) -> (tuple str i64 i64)
+    (let* ((n (len raw-line))
+           (total-cps (diag-count-cps raw-line 0 n 0)))
+      (if (<= total-cps 120)
+        (vec (diag-sanitize-line raw-line 0 n (strbuf-new n))
+             (if (> col0 120) 120 col0)
+             span)
+        (let* ((win-cp (if (< col0 80) 0 (- col0 40)))
+               (pfx (if (> win-cp 0) "..." ""))
+               (pfx-w (if (> win-cp 0) 3 0))
+               (win-len (if (> win-cp 0) 114 117))
+               (b0 (diag-advance-cps raw-line 0 n win-cp))
+               (b1 (diag-advance-cps raw-line b0 n win-len))
+               (sfx (if (< (+ win-cp win-len) total-cps) "..." ""))
+               (body (diag-sanitize-line raw-line b0 b1 (strbuf-new (- b1 b0))))
+               (vis-col (+ pfx-w (- col0 win-cp)))
+               (rem (- (+ pfx-w win-len) vis-col))
+               (vis-span (if (> span rem) (if (> rem 1) rem 1) span)))
+          (vec (cat pfx body sfx) vis-col vis-span)))))
+
   ;; Format a compiler error with file:line:col, source snippet, caret underline (omitted when unlocated), and hint.
   (def format-fe-diag ((src str) (file str) (code i64) (msg str)) -> str
     (let* ((tok (diag-extract-token msg 0 -1))
@@ -681,8 +735,9 @@
         (cat "error[AM_ERR=" (str code) "]: " msg "\n"
              " --> " file "\n"
              " = hint: " hint)
-        (let* ((span (if (and (>= tok-off 0) (> (len tok) 1)) (if (> (len tok) 32) 32 (len tok)) 1))
-               (info (diag-line-info src off 0 1 0))
+        (let* ((tok-cps (if (>= tok-off 0) (diag-count-cps tok 0 (len tok) 0) 1))
+               (span (if (> tok-cps 1) (if (> tok-cps 32) 32 tok-cps) 1))
+               (info (diag-line-info src off 0 1 0 1))
                (ln (car info))
                (col (car (cdr info)))
                (lstart (car (cdr (cdr info))))
@@ -690,9 +745,10 @@
                (lnum (str ln))
                (pad (diag-rep " " (len lnum) nil))
                (raw-line (if (<= lstart lend) (sub src lstart lend) ""))
-               (src-line (if (> (len raw-line) 120) (sub raw-line 0 120) raw-line))
-               (caret-pad (diag-rep " " (if (> col 1) (if (> (- col 1) 120) 120 (- col 1)) 0) nil))
-               (caret (cat "^" (diag-rep "~" (- span 1) nil))))
+               (win (diag-render-window raw-line (if (> col 1) (- col 1) 0) span))
+               (src-line (at win 0))
+               (caret-pad (diag-rep " " (at win 1) nil))
+               (caret (cat "^" (diag-rep "~" (- (at win 2) 1) nil))))
           (cat "error[AM_ERR=" (str code) "]: " msg "\n"
                " --> " file ":" lnum ":" (str col) "\n"
                pad " |\n"

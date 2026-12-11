@@ -52,6 +52,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -837,10 +851,10 @@ func xarCppNoDunderLoop(s any, i any, n any, seg any, acc any) any {
 	} else if ((alAt(s, i) == 95) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 95)) {
 		return xarCppNoDunderLoop(
 			s,
-			alWrap((i + 2)),
+			alWrap((i + 1)),
 			n,
-			alWrap((i + 2)),
-			alCons("_x_", xarCgeFlush(s, seg, i, acc)),
+			alWrap((i + 1)),
+			alCons("_x", xarCgeFlush(s, seg, i, acc)),
 		)
 	} else {
 		return xarCppNoDunderLoop(s, alWrap((i + 1)), n, seg, acc)

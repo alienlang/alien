@@ -1565,6 +1565,10 @@ def xa_be_a64_sv_nomv_safe_p(xs):
             al_equal(nth(2, ins), 28) and
             al_equal(nth(3, ins), 224)):
             return None
+        elif ((al_eq(op, sym("ldp-off")) or al_eq(op, sym("stp-off"))) and
+            al_equal(nth(3, ins), 28) and
+            (al_equal(nth(4, ins), 27) or al_equal(nth(4, ins), 28))):
+            return None
         elif ((al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) and
             al_equal(nth(2, ins), 28) and
             al_equal(nth(3, ins), 224) and
