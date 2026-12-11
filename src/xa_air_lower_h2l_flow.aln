@@ -1383,31 +1383,26 @@
 ;; Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 ;; registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
 ;; exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
-(def xa-air-h2l-blks-loop (blocks b nb valtbl fp seed st)
+(def xa-air-h2l-blks-loop (blocks b nb valtbl fp up seed st)
   (if (fx>= b nb)
     st
     (let* ((blk (vec-ref blocks b))
            (bname (xa-air-blk-name blk))
-           (bparams0 (xa-air-blk-params blk))
-           (bparams (if (null fp) bparams0 (xa-air-h2l-fp-block-params bparams0 (nth 0 fp) nil nil)))
-           (battrs (xa-air-blk-attrs blk))
            (insts (xa-air-blk-insts blk))
            (term (xa-air-blk-term blk))
-           (st0 (xa-air-h2l-open-blk bname bparams battrs (xa-air-h2l-vs-enter b st)))
-           (st1a (if (fx= b 0) (xa-air-h2l-st-set-f64map st0 seed) st0))
-           (mats (if (null fp) nil (xa-sb-get-val bname (nth 3 fp))))
-           (st1 (if (null mats) st1a (xa-air-h2l-fp-mat-blk mats (nth 0 fp) st1a)))
-           (bvt (if (null mats) valtbl (xa-air-h2l-fp-mat-vt mats (xa-air-h2l-st-subst st1) valtbl)))
+           (bs (xa-word-u64-blk-setup bname (xa-air-blk-params blk) (xa-air-blk-attrs blk) b fp up seed valtbl st))
+           (st1 (nth 0 bs))
+           (bvt (nth 1 bs))
            (vs1 (xa-air-h2l-st-vs st1))
            (fz (if (null vs1) nil (xa-sb-get-val b (vec-ref vs1 7)))))
       (if (not (null fz))
         ;; Fused vector test + `br`: every instruction but the final `h.is`, then the test branching to the targets.
-        (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp seed
+        (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed
           (xa-air-h2l-st-set-subst
             (xa-air-h2l-emit-is-br fz
               (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (fx- (vec-len insts) 1) bvt blocks st1)))
             (xa-air-h2l-st-subst st)))
-        (xa-air-h2l-blks-loop-term blocks b nb valtbl bvt fp seed insts term st1 st)))))
+        (xa-air-h2l-blks-loop-term blocks b nb valtbl bvt fp up seed insts term st1 st)))))
 
 ;; Value table for one exit block's instructions: each re-boxed parameter's box (its substitute) borrows the
 ;; parameter's own entry (a boxed `val` with its `f64` facts), so type and fact queries on the box still answer.
@@ -1420,7 +1415,7 @@
 
 ;; Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 ;; `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
-(def xa-air-h2l-blks-loop-term (blocks b nb valtbl bvt fp seed insts term st1 st)
+(def xa-air-h2l-blks-loop-term (blocks b nb valtbl bvt fp up seed insts term st1 st)
   (let* ((st2 (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (vec-len insts) bvt blocks st1)))
          (nterm (if (null term)
                   nil
@@ -1428,12 +1423,8 @@
                     (xa-air-h2l-subst-ops (xa-air-term-args term) (xa-air-h2l-st-subst st2))
                     (xa-air-term-src term)
                     (xa-air-term-attrs term)))))
-    (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp seed
-      (xa-air-h2l-st-set-subst
-        (if (or (null fp) (null nterm))
-          (xa-air-h2l-close-blk nterm st2)
-          (xa-air-h2l-fp-close nterm (nth 0 fp) (nth 2 fp) st2))
-        (xa-air-h2l-st-subst st)))))
+    (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed
+      (xa-air-h2l-st-set-subst (xa-word-u64-close-both nterm fp up valtbl blocks st2) (xa-air-h2l-st-subst st)))))
 
 ;; Append all deferred per-function shared cold trap blocks at the end of the lowered function.
 (def xa-air-h2l-emit-shared-trap-blks (ents st)
@@ -2886,10 +2877,15 @@
       (xa-air-h2l-st-set-vs st (xa-air-h2l-vs-with vs 3 (xa-sb-put b (vec-ref vs 2) (vec-ref vs 3)))))))
 
 ;; Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
-;; (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+;; (xa-air-sbf-fn), peel small block-0 u64 loops when Pass B unboxes at least one param, seed kinds/substs,
+;; compute f64/u64 box elision, lower all blocks, and rebuild indices.
 (def xa-air-h2l-fn-with-data (fn0 data-map)
-  (let* ((fn (xa-air-sbf-fn (xa-air-wproof-gate fn0 data-map)))
-         (fparams (xa-air-fn-params fn))
+  (let* ((fn-base (xa-air-sbf-fn (xa-air-wproof-gate fn0 data-map)))
+         (fn-peeled (xa-word-u64-peel-entry fn-base data-map)))
+    (xa-air-h2l-fn-core fn-peeled fn-base data-map)))
+
+(def xa-air-h2l-fn-core (fn fn-base data-map)
+  (let* ((fparams (xa-air-fn-params fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
          (valtbl (xa-air-fn-valtbl fn))
@@ -2925,21 +2921,25 @@
          (st0b (if has-reg (xa-air-h2l-st-set-traptype st0v 'no-share) st0v))
          (fpn (if (fx= (map-len conv0) 0) nil (xa-air-h2l-fp-names (map-keys conv0) (nth 1 fsel) (map) (map) st0b)))
          (fp (if (null fpn) nil (list (car (car fpn)) (cdr (car fpn)) bpm (nth 3 fsel))))
-         (st0 (if (null fpn) st0b (cdr fpn)))
-         (seed (cond
-                 ((fx= (map-len pbox) 0) (if (null fp) (map) (nth 1 fp)))
-                 ((null fp) pbox)
-                 (t (xa-air-h2l-merge-maps (map-keys pbox) pbox (nth 1 fp)))))
-         (st1 (xa-air-h2l-blks-loop blocks 0 nb valtbl fp seed st0))
-         (tt (xa-air-h2l-st-traptype st1))
-         (st2 (if (pairp tt) (xa-air-h2l-emit-shared-trap-blks tt st1) st1))
-         (raw-blks (xa-air-wproof-strip-raw (reverse (xa-air-h2l-st-fblks st2))))
-         (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil (map) nil 0 (map))))
-    (xa-air-h2l-contract-fn
-      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-strip-ps fparams) (xa-air-fn-rets fn)
-        (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-        (xa-air-list-to-vec (nth 0 bi))
-        (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-dws-h2l-remap-locals (xa-air-fn-attrs fn) (xa-air-h2l-st-f64map st2))))))
+         (st0f (if (null fpn) st0b (cdr fpn)))
+         (ur (xa-word-u64-init blocks nb blkidx escan kmap1 subst0 valtbl data-map has-reg conv0 st0f))
+         (up (car ur)) (st0 (cdr ur)))
+    (if (and (null up) (not (eq fn fn-base)))
+      (xa-air-h2l-fn-core fn-base fn-base data-map)
+      (let* ((seed (cond
+                     ((fx= (map-len pbox) 0) (if (null fp) (map) (nth 1 fp)))
+                     ((null fp) pbox)
+                     (t (xa-air-h2l-merge-maps (map-keys pbox) pbox (nth 1 fp)))))
+             (st1 (xa-air-h2l-blks-loop blocks 0 nb valtbl fp up seed st0))
+             (tt (xa-air-h2l-st-traptype st1))
+             (st2 (if (pairp tt) (xa-air-h2l-emit-shared-trap-blks tt st1) st1))
+             (raw-blks (xa-air-wproof-strip-raw (reverse (xa-air-h2l-st-fblks st2))))
+             (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil (map) nil 0 (map))))
+        (xa-air-h2l-contract-fn
+          (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-strip-ps fparams) (xa-air-fn-rets fn)
+            (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+            (xa-air-list-to-vec (nth 0 bi))
+            (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-dws-h2l-remap-locals (xa-air-fn-attrs fn) (xa-air-h2l-st-f64map st2))))))))
 
 ;; Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.
 (def xa-air-h2l-fn (fn)

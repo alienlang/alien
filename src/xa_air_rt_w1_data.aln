@@ -940,6 +940,137 @@
           (ret out))))
    ))
 
+;; Part 5 of the Group A helper routine bundle: native wrapping 64-bit u64 ALU runtime fallbacks (unary + arithmetic).
+(def- xa-air-rt-w1d-helper-part-05 ()
+  '(
+    (routine "rt_b_u64" ((x val)) -> (val)
+      (attrs noguard)
+      (tailcall "rt_w1d_u64_to_val" (call "rt_w1d_val_to_low_u64" x)))
+
+    (routine "rt_b_u64_to_i64" ((x val)) -> (val)
+      (attrs noguard)
+      (tailcall "rt_w1d_i64_to_val" (call "rt_w1d_val_to_low_u64" x)))
+
+    (routine "rt_b_u64_not" ((x val)) -> (val)
+      (attrs noguard)
+      (tailcall "rt_w1d_u64_to_val" (xor (call "rt_w1d_val_to_low_u64" x) -1)))
+
+    (routine "rt_b_u64_bswap" ((x val)) -> (val)
+      (attrs noguard)
+      (tailcall "rt_w1d_u64_to_val" (bswap64 (call "rt_w1d_val_to_low_u64" x))))
+
+    (routine "rt_b_u64_add" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (+ ua ub))))
+
+    (routine "rt_b_u64_sub" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (- ua ub))))
+
+    (routine "rt_b_u64_mul" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (* ua ub))))
+
+    (routine "rt_b_u64_mulhi" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (umulh ua ub))))
+
+    (routine "rt_b_u64_div" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (if (== ub 0) (progn (call-void "rt_div_zero") (ret (nil))))
+        (tailcall "rt_w1d_u64_to_val" (udiv ua ub))))
+
+    (routine "rt_b_u64_rem" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (if (== ub 0) (progn (call-void "rt_div_zero") (ret (nil))))
+        (tailcall "rt_w1d_u64_to_val" (urem ua ub))))
+
+    (routine "rt_b_u64_add_carry" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (ret (if (u< (+ ua ub) ua) (fix-word 8) (fix-word 0)))))
+
+    (routine "rt_b_u64_sub_borrow" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (ret (if (u< ua ub) (fix-word 8) (fix-word 0)))))
+   ))
+
+;; Part 6 of the Group A helper routine bundle: native wrapping 64-bit u64 bitwise, shift, rotate and compare fallbacks.
+(def- xa-air-rt-w1d-helper-part-06 ()
+  '(
+    (routine "rt_b_u64_and" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (and ua ub))))
+
+    (routine "rt_b_u64_or" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (or ua ub))))
+
+    (routine "rt_b_u64_xor" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (xor ua ub))))
+
+    (routine "rt_b_u64_shl" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (shl ua ub))))
+
+    (routine "rt_b_u64_shr" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (shr ua ub))))
+
+    (routine "rt_b_u64_sar" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (tailcall "rt_w1d_u64_to_val" (sar ua ub))))
+
+    (routine "rt_b_u64_rotl" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (k i64 (and (call "rt_w1d_val_to_low_u64" b) 63)))
+        (tailcall "rt_w1d_u64_to_val" (or (shl ua k) (shr ua (- 0 k))))))
+
+    (routine "rt_b_u64_rotr" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (k i64 (and (call "rt_w1d_val_to_low_u64" b) 63)))
+        (tailcall "rt_w1d_u64_to_val" (or (shr ua k) (shl ua (- 0 k))))))
+
+    (routine "rt_b_u64_eq" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (ret (if (== ua ub) (true) (nil)))))
+
+    (routine "rt_b_u64_lt" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (ret (if (u< ua ub) (true) (nil)))))
+
+    (routine "rt_b_u64_le" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (ret (if (u<= ua ub) (true) (nil)))))
+
+    (routine "rt_b_u64_gt" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (ret (if (u> ua ub) (true) (nil)))))
+
+    (routine "rt_b_u64_ge" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((ua i64 (call "rt_w1d_val_to_low_u64" a)) (ub i64 (call "rt_w1d_val_to_low_u64" b)))
+        (ret (if (u>= ua ub) (true) (nil)))))
+   ))
+
 ;; Returns Wave 1 Data error traps, sandbox-tick/nursery checks, bounds validation,
 ;; and numeric/BigInt/f64/f32 value conversion helper routines.
 (def xa-air-rt-w1d-helper-routines ()
@@ -948,7 +1079,9 @@
       (xa-air-rt-w1d-helper-part-01)
       (xa-air-rt-w1d-helper-part-02)
       (xa-air-rt-w1d-helper-part-03)
-      (xa-air-rt-w1d-helper-part-04))))
+      (xa-air-rt-w1d-helper-part-04)
+      (xa-air-rt-w1d-helper-part-05)
+      (xa-air-rt-w1d-helper-part-06))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 1 Routines

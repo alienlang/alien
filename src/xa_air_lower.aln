@@ -2550,9 +2550,9 @@
     ((and (stringp gk) (equal gk "num")) "number")
     (t gk)))
 
-;; True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+;; True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`).
 (def xa-air-l-int-kind-p (k)
-  (or (equal k "fix") (equal k "bigint")))
+  (or (equal k "fix") (equal k "bigint") (equal k "int")))
 
 ;; True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 ;; `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.

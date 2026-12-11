@@ -107,7 +107,13 @@
       (xav-pol-dump "xfn_v1p6" 0
         (list (list 0 "xfn_v1p6") (list 18 5) (list 1 5 4) (list 20 0)
               (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
-              (list 1 4 5) (list 19 5) (list 21))))))
+              (list 1 4 5) (list 19 5) (list 21))))
+    ;; P7: pure u64 unboxing/boxing helpers and builtin closure allowed under --strict-unpriv
+    (list "v1-pos-strict-u64-helpers" t
+      (xav-pol-dump "xfn_v1p7" 0
+        (list (list 0 "xfn_v1p7") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 9 "rt_w1d_val_to_low_u64") (list 1 7 0) (list 9 "rt_w1d_u64_to_val")
+              (list 15 0 "rt_clo_u64_add") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21))))))
 
 ;; Jump-table fixture (Opus R107): `pre` leaves the index in rax, then `cmp r11, 2; jae` bounds r11 and the table load
 ;; indexes with rax. The x86-64 peephole leaves this shape after forwarding a spilled switch scrutinee into
