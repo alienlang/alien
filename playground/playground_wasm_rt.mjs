@@ -5,7 +5,9 @@ export function assertDisjointRegions(p1,l1,p2,l2,label="wasm"){if(l1<=0||l2<=0)
 export function readWasmCString(memory,ptr,maxBytes=4096){if(!memory||!(memory.buffer instanceof ArrayBuffer))return "";const memLen=memory.buffer.byteLength;if(typeof ptr!=="number"||!Number.isInteger(ptr)||ptr<=0||ptr>=memLen)return "";const mem=new Uint8Array(memory.buffer);const limit=Math.min(memLen,ptr+maxBytes);let q=ptr;while(q<limit&&mem[q]!==0)q++;return TD.decode(mem.subarray(ptr,q)).trim();}
 export async function compileWasmModule(source){if(source instanceof WebAssembly.Module)return source;if(source instanceof ArrayBuffer||ArrayBuffer.isView(source)){return WebAssembly.compile(source);}
 throw new Error("Invalid Wasm module source");}
-function validateWorkerHref(urlStr,expectedBaseUrl){const base=new URL(String(expectedBaseUrl||""));const u=new URL(String(urlStr||""),base);if(u.protocol!==base.protocol||u.origin!==base.origin){throw new Error(`Worker origin mismatch rejected: ${u.origin}`);}
+function validateWorkerHref(urlStr,expectedBaseUrl){const base=new URL(String(expectedBaseUrl||""));const u=new URL(String(urlStr||""),base);if(u.protocol!=="https:"&&u.protocol!=="http:"&&u.protocol!=="file:"){throw new Error(`Worker protocol rejected: ${u.protocol}`);}
+if(u.protocol!==base.protocol||u.origin!==base.origin){throw new Error(`Worker origin mismatch rejected: ${u.origin}`);}
+if(u.username!==""||u.password!==""){throw new Error(`Worker URL credentials rejected: ${u.href}`);}
 if(u.search!==""||u.hash!==""){throw new Error(`Worker URL query/hash rejected: ${u.href}`);}
 const baseDir=new URL("./",base).pathname;const fileName=u.pathname.startsWith(baseDir)?u.pathname.slice(baseDir.length):"";if(!ALLOWED_WORKER_FILES.has(fileName)){throw new Error(`Unauthorized worker script rejected: ${u.pathname}`);}
 return u;}
@@ -15,7 +17,8 @@ function resolveSsrPolicy(){if(ssrPolicy)return ssrPolicy;if(typeof globalThis!=
 return s;},});}
 return ssrPolicy;}
 export function createTrustedWorkerUrl(relPath,baseUrl){const u=validateWorkerHref(relPath,baseUrl);const pol=resolveWorkerPolicy();return pol?pol.createScriptURL(u.href,String(baseUrl||"")):u;}
-export function assignTrustedSsrSrcdoc(frameEl,htmlStr){if(!frameEl||typeof frameEl.getAttribute!=="function"||frameEl.getAttribute("sandbox")!==""){throw new Error("Refused to assign SSR srcdoc into non-sandboxed frame");}
+export function assignTrustedSsrSrcdoc(frameEl,htmlStr){if(!frameEl||typeof frameEl.getAttribute!=="function"||frameEl.getAttribute("sandbox")!==""
+||(frameEl.tagName&&String(frameEl.tagName).toUpperCase()!=="IFRAME")){throw new Error("Refused to assign SSR srcdoc into non-sandboxed frame");}
 const s=String(htmlStr||"");if(!s.startsWith("<!doctype html>")){throw new Error("SSR TrustedHTML must start with <!doctype html>");}
 const pol=resolveSsrPolicy();frameEl.srcdoc=pol?pol.createHTML(s):s;}
 export function createStatelessWasmCaller({module,imports={},maxLinearBytes=24*1024*1024,largePayloadBytes=262144,largePayloadThreshold=8*1024*1024,maxResizeBytes=16*1024*1024,label="wasm",instantiate=null,}={}){if(!(module instanceof WebAssembly.Module)&&typeof instantiate!=="function"){throw new Error(`createStatelessWasmCaller(${label}): WebAssembly.Module required`);}
@@ -26,7 +29,8 @@ return e;}
 function recycle(){exp=null;exp=makeExports();recycleCount++;return exp;}
 function ensureReady(force=false){if(force||!exp||exp.memory.buffer.byteLength>=maxLinearBytes){recycle();}
 return exp;}
-exp=makeExports();function callBytes(fnName,inBytes=null,{initCap=65536,hasErrSentinel=false,treatZeroAsError=false,}={}){const hasIn=inBytes!==null&&inBytes!==undefined;const inLen=hasIn?inBytes.length:0;ensureReady(hasIn&&inLen>=largePayloadBytes&&exp&&exp.memory.buffer.byteLength>=largePayloadThreshold);const cur=exp;const{memory,alien_wasm_alloc:alloc,alien_wasm_free:free}=cur;if(typeof cur[fnName]!=="function"){throw new Error(`${label}: missing Wasm export ${fnName}`);}
+exp=makeExports();function callBytes(fnName,inBytes=null,{initCap=65536,hasErrSentinel=false,treatZeroAsError=false,}={}){if(!Number.isInteger(initCap)||initCap<=0||initCap>maxResizeBytes){throw new Error(`${label}.${fnName}: invalid initCap=${initCap}`);}
+const hasIn=inBytes!==null&&inBytes!==undefined;const inLen=hasIn?inBytes.length:0;ensureReady(hasIn&&inLen>=largePayloadBytes&&exp&&exp.memory.buffer.byteLength>=largePayloadThreshold);const cur=exp;const{memory,alien_wasm_alloc:alloc,alien_wasm_free:free}=cur;if(typeof cur[fnName]!=="function"){throw new Error(`${label}: missing Wasm export ${fnName}`);}
 let inPtr=0;const inAlloc=hasIn?Math.max(1,inLen):0;let outPtr=0;let cap=initCap;let needRecycle=true;try{if(hasIn){inPtr=alloc(inAlloc);assertWasmRegion(memory,inPtr,inAlloc,`${label}.${fnName}.in`);if(inLen>0)new Uint8Array(memory.buffer,inPtr,inLen).set(inBytes);}
 outPtr=alloc(cap);assertWasmRegion(memory,outPtr,cap,`${label}.${fnName}.out`);if(hasIn)assertDisjointRegions(inPtr,inAlloc,outPtr,cap,`${label}.${fnName}`);let rc=Number(hasIn
 ?cur[fnName](inPtr,BigInt(inLen),outPtr,BigInt(cap))

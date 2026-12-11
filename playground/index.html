@@ -72,6 +72,7 @@
       <button type="button" id="pg-os-android" class="pg-os-btn" data-os="android" aria-pressed="false">Android 15</button>
     </div>
     <button type="button" id="pg-theme-btn" class="pg-btn" title="Switch Alien Cosmic Dark / Crisp Light theme">Light Mode</button>
+    <button type="button" id="pg-share-btn" class="pg-btn" title="Copy zero-server shareable workspace permalink (#pg1=...)">Share</button>
     <button type="button" id="pg-viewport-btn" class="pg-btn">Full Width</button>
     <button type="button" id="pg-reset-db-btn" class="pg-btn pg-btn-danger">Reset All</button>
   </div>
@@ -136,7 +137,7 @@
       </div>
     </div>
 
-    <div class="pg-statusbar" id="pg-statusbar">
+    <div class="pg-statusbar" id="pg-statusbar" role="status" aria-live="polite">
       <span class="pg-status-dot pg-dot-ok" id="pg-status-dot"></span>
       <span id="pg-status-text">Booting Zero-Server Alien Wasm stack...</span>
       <span class="pg-status-metrics" id="pg-status-metrics"></span>
