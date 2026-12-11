@@ -516,6 +516,55 @@
             (net/acr-tcp-close lfd)
             t))))))
 
+;; Send one raw Upgrade request with Host h to a live WS server and return its first response line.
+(def- ws-raw-upgrade-status ((port i64) (host-val str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((req (cat "GET / HTTP/1.1\r\nHost: " host-val
+                       "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+             (_ (net/acr-tcp-write-opt fd req 2000))
+             (r (net/acr-tcp-read-opt fd 512 2000)))
+        (net/acr-tcp-close fd)
+        (if (null r) "" r)))))
+
+;; Test 10: WS server rejects invalid Host (userinfo/path/bad-port) and client rejects CTL in 101 reason phrase.
+(def- test-ws-handshake-host-and-101-ctl () -> bool (!io !fs-ro !actors)
+  (let ((srv (ws/acr-ws-serve 0 (lambda ((c ws/WsConn)) -> bool (ws/acr-ws-close c 1000 "")))))
+    (check "ws-host server started" (not (null srv)))
+    (if (not (null srv))
+      (let ((port (ws/acr-ws-port srv)))
+        (check "ws rejects userinfo in Host" (fx>= (string-find (ws-raw-upgrade-status port "user@evil.com") "400" 0) 0))
+        (check "ws rejects path in Host" (fx>= (string-find (ws-raw-upgrade-status port "evil.com/path") "400" 0) 0))
+        (check "ws rejects out-of-range port in Host"
+          (fx>= (string-find (ws-raw-upgrade-status port "evil.com:99999") "400" 0) 0))
+        (ws/acr-ws-stop srv))
+      nil))
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (check "ws-101-ctl listen" (not (null lp)))
+    (if (not (null lp))
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
+                              (if (null cfd) nil
+                                (let* ((req (read-upgrade-req cfd ""))
+                                       (key (find-ws-key req))
+                                       (acc (ws/acr-ws-accept-key key))
+                                       (resp (cat "HTTP/1.1 101 Switching" (bytes-byte 7) "Protocols\r\n"
+                                                  "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                                                  "Sec-WebSocket-Accept: " acc "\r\n\r\n")))
+                                  (net/acr-tcp-write-opt cfd resp 2000)
+                                  (net/acr-tcp-close cfd)
+                                  t))))
+                          nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/ctl")))
+        (net/acr-tcp-close lfd)
+        (check "ws client rejects CTL byte in 101 reason phrase" (null conn))
+        t)
+      nil)))
+
 (test-ws-ping-timeout-deadline)
 (test-ws-slowloris-frame-deadline)
 (test-wss-64bit-len-overflow)
@@ -525,4 +574,5 @@
 (test-ws-huge-timeout-no-overflow)
 (test-ws-poll-zero-ping-flood)
 (test-ws-ping-flood-peer-never-reads)
+(test-ws-handshake-host-and-101-ctl)
 (print "PASS t_w8f_ws_hardening")

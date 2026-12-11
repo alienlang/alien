@@ -651,6 +651,53 @@
                                        (cat base-dir "/bad_u60_trunc") (cat base-dir "/bad_idx0")) "")))
     t))
 
+;; Encode a valid meta.bin v2 blob with CRC32C trailer for hard-state monotonicity tests.
+(def- enc-meta-v2-blob ((tm i64) (vf (? i64)) (v0 i64)) -> str
+  (let* ((body (cat (enc-i64-be tm)
+                    (bytes-byte (if (null vf) 0 1))
+                    (enc-i64-be (if (null vf) 0 vf))
+                    (enc-u32 1) (enc-i64-be v0)))
+         (buf (cat "RMT1" (enc-u32 2) body (enc-u32 1) (enc-i64-be v0))))
+    (cat buf (enc-u32 (bytes-crc32c buf 0 (len buf))))))
+
+;; Encode a WAL-META (type 1) record body for (term, voted-for, single voter v0).
+(def- enc-wal-meta-body ((tm i64) (vf (? i64)) (v0 i64)) -> str
+  (cat (bytes-byte 1) (enc-i64-be tm)
+       (bytes-byte (if (null vf) 0 1))
+       (enc-i64-be (if (null vf) 0 vf))
+       (enc-u32 1) (enc-i64-be v0)))
+
+;; Verify WAL-META replay enforces hard-state term and vote monotonicity against meta.bin,
+;; and parse-node-id rejects 61-bit fixnum overflow instead of wrapping.
+(def- test-wal-meta-monotonicity-and-node-id ((base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((icrc 1381452850)
+         (hdr (cat "RWL2" (enc-u32 2)))
+         (d1 (cat base-dir "/meta_mono"))
+         (_ (xa-try (lambda () (sys-mkdir d1))))
+         (fdm (fd-open (cat d1 "/meta.bin") 86 420))
+         (_ (fd-pwrite fdm (enc-meta-v2-blob 5 2 0) 0))
+         (_ (fd-fdatasync fdm))
+         (_ (fd-close fdm))
+         (f-old (chain-wal-frame icrc (enc-wal-meta-body 3 1 0)))
+         (f-same-nil (chain-wal-frame (cdr f-old) (enc-wal-meta-body 5 nil 0)))
+         (f-same-other (chain-wal-frame (cdr f-same-nil) (enc-wal-meta-body 5 7 0)))
+         (fdw (fd-open (cat d1 "/wal.bin") 86 420)))
+    (fd-pwrite fdw (cat hdr (car f-old) (car f-same-nil) (car f-same-other)) 0)
+    (fd-fdatasync fdw)
+    (fd-close fdw)
+    (match (rs/raft-store-recover-dir d1 (list 0))
+      ((Ok rec)
+       (check "wal-meta-mono: term stays 5 (no regression to 3)" (fx= (rs/raftrecovered-term rec) 5))
+       (check "wal-meta-mono: voted-for stays 2 (never cleared or overwritten)"
+         (equal (rs/raftrecovered-voted-for rec) 2)))
+      ((Err e) (error (cat "FAIL wal-meta-mono: " e))))
+    (check "parse-node-id rejects 61-bit overflow" (fx= (rs/parse-node-id "99999999999999999999") -1))
+    (check "parse-node-id accepts max 61-bit fixnum"
+      (fx= (rs/parse-node-id "1152921504606846975") 1152921504606846975))
+    (check "parse-node-id rejects max+1" (fx= (rs/parse-node-id "1152921504606846976") -1))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" d1) "")))
+    t))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((base (cat "/tmp/alien_w11e_raft_" (str (sys-time-ns))))
@@ -660,6 +707,7 @@
     (test-n2-torn-forged-frame-and-rwl2 base)
     (test-r3-wal-chain-and-scale base)
     (test-wal-index-gap-and-u60-hardening base)
+    (test-wal-meta-monotonicity-and-node-id base)
     (test-h1-durability-errors base)
     (test-h3-rollback-across-restart base)
     (test-m4-removed-server-no-disruption)
