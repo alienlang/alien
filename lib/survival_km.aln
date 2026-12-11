@@ -127,11 +127,14 @@
        (let ((g (i64-vec-ref v i)))
          (tally v e (fx+ i 1) end filter (i64-vec-set out g (fx+ 1 (i64-vec-ref out g))))))))
 
+  ;; Converts a validated small count lane (0..cap <= 33554432) to f64 inline via cvtsi2sd (zero rt_b_f64 calls).
+  (def- cnt-f64 ((v int)) -> f64 (f64 (if (fixnump v) v 0)))
+
   ;; Writes a block's CIFs with one Kahan correction for each cause in a scratch prefix.
   (def- cif-row ((count i64-vec) (out !f64-vec) (k i64) (j i64) (causes i64) (mass f64)) -> !f64-vec
     (if (fx> j causes) out
       (let* ((idx (fx* 2 (fx- j 1))) (cor (fx+ idx 1)) (old (f64-vec-ref out idx))
-             (inc (f64- (f64* mass (f64 (i64-vec-ref count j))) (f64-vec-ref out cor))) (next (f64+ old inc))
+             (inc (f64- (f64* mass (cnt-f64 (i64-vec-ref count j))) (f64-vec-ref out cor))) (next (f64+ old inc))
              ((p1 !f64-vec) (f64-vec-set out idx next)) ((p2 !f64-vec) (f64-vec-set p1 cor (f64- (f64- next old) inc))))
         (cif-row count (f64-vec-set p2 (fx+ k j) next) k (fx+ j 1) causes mass))))
 
@@ -189,7 +192,7 @@
   ;; Accumulates a conditional covariance row, forming the diagonal complement from counts.
   (def- lr-cov ((out !f64-vec) (risk &i64-vec) (p i64) (row i64) (j i64) (frac f64) (den f64) (scale f64)) -> !f64-vec
     (if (fx= j p) out
-      (let* ((idx (cv-index p row j)) (nj (f64 (i64-vec-ref risk j)))
+      (let* ((idx (cv-index p row j)) (nj (cnt-f64 (i64-vec-ref risk j)))
              (x (if (fx= j row) (f64- den nj) (f64- 0.0 nj)))
              (v (f64* scale (f64* frac (f64/ x den)))))
         (lr-cov (f64-vec-set out idx (f64+ (f64-vec-ref out idx) v)) risk p row (fx+ j 1) frac den scale))))
@@ -198,8 +201,8 @@
   (def- lr-add ((out !f64-vec) (risk &i64-vec) (event &i64-vec) (p i64) (j i64)
                 (den f64) (de f64) (w f64) (scale f64)) -> !f64-vec
     (if (fx= j p) out
-      (let* ((nj (f64 (i64-vec-ref risk j))) (frac (f64/ nj den))
-             (delta (f64- (f64* (f64 (i64-vec-ref event j)) den) (f64* de nj)))
+      (let* ((nj (cnt-f64 (i64-vec-ref risk j))) (frac (f64/ nj den))
+             (delta (f64- (f64* (cnt-f64 (i64-vec-ref event j)) den) (f64* de nj)))
              (u (f64* w (f64/ delta den)))
              ((x !f64-vec) (f64-vec-set out j (f64+ (f64-vec-ref out j) u))))
         (lr-add (lr-cov x risk p j 0 frac den scale) risk event p (fx+ j 1) den de w scale))))

@@ -1,9 +1,7 @@
 ;;; Real branch-sensitive special functions and orthogonal polynomial rules.
 (module specfn_other
   (import result :as r)
-  (import stats_num :as n)
   (import stats_dist :as sd)
-  (import ml.num :as ieee)
   (import ml.math_pure :as m)
   (import linalg :as la)
   (export specfn-lambert-w0 specfn-lambert-wm1 specfn-erfcx specfn-dawson specfn-polygamma
@@ -120,11 +118,28 @@
     (let* ((u (f64* term (f64* k z))) (s (f64+ sum u)))
       (if (or (f64= s sum) (f64> k 67.0) (f64= k 67.0) (f64> u term)) sum (dawson-tail z (f64+ 2.0 k) u s))))
 
+  ;; Exact IEEE-754 floor for non-negative finite inputs via +2^52 - 2^52 (zero rt_b_f64, emit_arms compatible).
+  (def- floor-nonneg ((x f64)) -> f64
+    (if (or (not (f64< x 4503599627370496.0)) (f64< x 0.0)) x
+      (let ((r (f64- (f64+ x 4503599627370496.0) 4503599627370496.0)))
+        (if (f64> r x) (f64- r 1.0) r))))
+
+  ;; Exact IEEE-754 truncation toward zero without cross-module ml.num dependency or rt_b_f64 (preserves -0.0).
+  (def- f64-trunc-local ((x f64)) -> f64
+    (cond
+      ((or (not (finite? x)) (not (f64< (fabs x) 4503599627370496.0)) (f64= x 0.0)) x)
+      ((f64< x 0.0) (f64* -1.0 (floor-nonneg (f64- 0.0 x))))
+      (t (floor-nonneg x))))
+
+  ;; True when every lane of a packed f64-vec is finite (replaces stats_num/finite-vector? dependency).
+  (def- vec-finite? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (finite? (f64-vec-ref v i)) (vec-finite? v (fx+ i 1) n))))
+
   ;; Uses a local Taylor polynomial for F' = 1 - 2xF, or the asymptotic expansion.
   (def- dawson-pos ((x f64)) -> f64
     (if (or (f64> x 7.0) (f64= x 7.0))
       (let ((u (f64/ 0.5 x))) (f64* u (dawson-tail (f64/ u x) 1.0 1.0 1.0)))
-      (let* ((k (f64->int x)) (d (f64- x (f64+ (f64 k) 0.5))))
+      (let* ((jf (floor-nonneg x)) (k (f64->int jf)) (d (f64- x (f64+ jf 0.5))))
         (if (fx= k 0) (f64* x (dawson-zero (f64* x x))) (dawson-piece k d)))))
 
   ;; Evaluates Dawson's odd, real integral without squaring large arguments.
@@ -231,7 +246,7 @@
     (cond
       ((not (and (fixnump j) (fx>= j 0) (fx<= j 10) (finite? x))) (r/Err "polygamma: invalid order or argument"))
       ((f64> x 0.0) (finite-result (poly-pos j x)))
-      (t (let ((f (f64- x (ieee/f64-trunc x))))
+      (t (let ((f (f64- x (f64-trunc-local x))))
            (if (f64= f 0.0) (r/Err "polygamma: nonpositive integer pole") (finite-result (poly-reflect j x f)))))))
 
   ;; Rejects unbounded degree before the recurrence and any fixnum narrowing.
@@ -378,7 +393,8 @@
               ((r/Ok eig)
                (let ((x (la/symeigresult-values eig))
                      (w (gauss-weights (la/matrix-data (la/symeigresult-vectors eig)) mass 0 k (f64-vec-make k 0.0))))
-                 (if (and (n/finite-vector? x) (n/finite-vector? w)) (r/Ok (cons x w)) (r/Err "Gaussian quadrature: non-finite rule")))))))))))
+                 (if (and (vec-finite? x 0 (f64-vec-len x)) (vec-finite? w 0 (f64-vec-len w))) (r/Ok (cons x w))
+                   (r/Err "Gaussian quadrature: non-finite rule")))))))))))
 
   ;; Taylor coefficients at zero are c_k = -2 c_(k-1)/(2k+1) for F(x)/x.
   (def- dawson-zero ((z f64)) -> f64

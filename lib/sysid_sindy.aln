@@ -274,54 +274,27 @@
   (def- target-ok? ((z f64-vec) (rows i64) (k i64) (cap i64)) -> bool
     (and (fx>= (d/sysid-cells k 1 cap) 0) (d/sysid-shape? z rows 1 cap)))
 
-  ;; Numerical rank as in sysid-ls: singular values above 1e-13 of the largest.
-  (def- rank-above ((s f64-vec) (cut f64) (i i64)) -> i64
-    (if (and (fx< i (len s)) (f64> (f64-vec-ref s i) cut)) (rank-above s cut (fx+ i 1)) i))
+  ;; Extracts column j from row-major m (rows x cols) into out[0..rows) without closure allocation (#505 BCE).
+  (def- extract-col! ((m f64-vec) (rows i64) (cols i64) (j i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i rows) out
+      (extract-col! m rows cols j (fx+ i 1) (f64-vec-set out i (f64-vec-ref m (fx+ (fx* i cols) j))))))
 
-  ;; Extracts U^T row-wise (k x rows) directly from U (rows x w) in one pass, eliminating c/mat-t-mul transposes.
-  (def- u-trans-row! ((u f64-vec) (w i64) (rows i64) (r i64) (c i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= c k) out
-      (u-trans-row! u w rows r (fx+ c 1) k (f64-vec-set out (fx+ (fx* c rows) r) (f64-vec-ref u (fx+ (fx* r w) c))))))
-
-  ;; Outer loop extracting U^T (k x h) from leading k columns of U (h x w).
-  (def- u-trans ((u f64-vec) (w i64) (k i64) (r i64) (h i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= r h) out (u-trans u w k (fx+ r 1) h (u-trans-row! u w h r 0 k out))))
-
-  ;; Builds V * Sigma^-1 (p x k) directly transposed from V^T (width p), eliminating c/mat-t-mul transpose.
-  (def- v-div-t-row! ((v f64-vec) (sr f64) (r i64) (k i64) (roff i64) (c i64) (p i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= c p) out
-      (v-div-t-row! v sr r k roff (fx+ c 1) p (f64-vec-set out (fx+ (fx* c k) r) (f64/ (f64-vec-ref v (fx+ roff c)) sr)))))
-
-  ;; Outer loop building V * Sigma^-1 (p x k) from V^T and singular values s.
-  (def- v-div-t ((v f64-vec) (s f64-vec) (p i64) (r i64) (k i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= r k) out (v-div-t v s p (fx+ r 1) k (v-div-t-row! v (f64-vec-ref s r) r k (fx* r p) 0 p out))))
-
-  ;; The SVD, numerical rank and transposed thin factors (U^T, V*Sigma^-1) for zero-transpose solves.
-  (def- factor ((q f64-vec) (rows i64) (p i64) (cap i64)) -> (r/Result (tuple i64 f64-vec f64-vec) str)
-    (match (d/sysid-svd q rows p cap)
-      ((r/Err e) (r/Err e))
-      ((r/Ok sv)
-       (let* ((s (ld/svdresult-s sv)) (k (rank-above s (f64* 1.0e-13 (f64-vec-ref s 0)) 0)) (w (len s)))
-         (if (fx= k 0) (let (((z (tuple i64 f64-vec f64-vec)) (vec 0 s s))) (r/Ok z))
-           (let (((z (tuple i64 f64-vec f64-vec))
-                  (vec k (u-trans (lc/matrix-data (ld/svdresult-u sv)) w k 0 rows (f64-vec-make (fx* rows k) 0.0))
-                    (v-div-t (lc/matrix-data (ld/svdresult-vt sv)) s p 0 k (f64-vec-make (fx* k p) 0.0)))))
-             (r/Ok z)))))))
-
-  ;; The full-support ridge problem's factor, shared by every target's first solve, computed once per fit.
-  (def- full-factor ((a f64-vec) (n i64) (p i64) (alpha f64) (cap i64)) -> (r/Result (tuple i64 f64-vec f64-vec) str)
+  ;; Solves the initial full-support ridge problem for all q targets simultaneously via direct tall QR least squares.
+  (def- full-seed ((a f64-vec) (y f64-vec) (n i64) (p i64) (q i64) (alpha f64) (cap i64)) -> (r/Result f64-vec str)
     (let* ((extra (if (f64> alpha 0.0) p 0))
            (rows (fx+ n extra))
-           (size (d/sysid-cells rows p cap)))
+           (size (d/sysid-cells rows p cap))
+           (ysize (d/sysid-cells rows q cap)))
       (cond
-        ((fx< size 0) (r/Err "sysid: SINDy ridge workspace exceeds limits"))
-        ((fx= extra 0) (factor a rows p cap))
-        (t
-         (factor (aug-ridge (copy-pfx! a 0 (fx* n p) (f64-vec-make size 0.0)) n p 0 extra (f64sqrt alpha)) rows p cap)))))
+        ((or (fx< size 0) (fx< ysize 0)) (r/Err "sysid: SINDy ridge workspace exceeds limits"))
+        ((fx= extra 0) (d/sysid-ls a y rows p q cap nil))
+        (t (let ((qa (aug-ridge (copy-pfx! a 0 (fx* n p) (f64-vec-make size 0.0)) n p 0 extra (f64sqrt alpha)))
+                 (zy (pad y 0 (fx* n q) (f64-vec-make ysize 0.0))))
+             (d/sysid-ls qa zy rows p q cap nil))))))
 
-  ;; Ridge via an augmented design: reuses ff via zero-transpose mat-vec when present, else calls fast d/sysid-ls.
-  (def- restricted ((a f64-vec) (y f64-vec) (n i64) (p i64) (active (list i64)) (alpha f64) (cap i64)
-                    (ff (? (r/Result (tuple i64 f64-vec f64-vec) str)))) -> (r/Result f64-vec str)
+  ;; Ridge via an augmented design on active feature columns via direct tall QR least squares.
+  (def- restricted ((a f64-vec) (y f64-vec) (n i64) (p i64) (active (list i64)) (alpha f64) (cap i64))
+    -> (r/Result f64-vec str)
     (let* ((k (len active))
            (extra (if (f64> alpha 0.0) k 0))
            (rows (fx+ n extra)))
@@ -331,37 +304,25 @@
         (t
          (let* (((ix (vec i64)) (apply vec active))
                 (z (if (fx= extra 0) y (pad y 0 n (f64-vec-make rows 0.0)))))
-           (cond
-             ((not (target-ok? z rows k cap))
-              (r/Err "sysid: invalid least squares workspace"))
-             ((null ff)
-              (let ((q (aug-ridge (aug-rows a p ix k 0 n (f64-vec-make (fx* rows k) 0.0)) n k 0 extra (f64sqrt alpha))))
-                (match (d/sysid-ls q z rows k 1 cap nil)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok x) (r/Ok (scatter (f64-vec-make p 0.0) ix x 0 k))))))
-             (t
-              (match ff
-                ((r/Err e) (r/Err e))
-                ((r/Ok f)
-                 (if (fx= (at f 0) 0) (r/Ok (scatter (f64-vec-make p 0.0) ix (f64-vec-make k 0.0) 0 k))
-                   (let ((x (c/mat-vec (at f 2) (c/mat-vec (at f 1) z (at f 0) rows) k (at f 0))))
-                     (if (d/sysid-shape? x k 1 cap) (r/Ok (scatter (f64-vec-make p 0.0) ix x 0 k))
-                       (r/Err "sysid: nonfinite least squares")))))))))))))
+           (if (not (target-ok? z rows k cap))
+             (r/Err "sysid: invalid least squares workspace")
+             (let ((q (aug-ridge (aug-rows a p ix k 0 n (f64-vec-make (fx* rows k) 0.0)) n k 0 extra (f64sqrt alpha))))
+               (match (d/sysid-ls q z rows k 1 cap nil)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok x) (r/Ok (scatter (f64-vec-make p 0.0) ix x 0 k)))))))))))
 
-  ;; Fits repeatedly on shrinking supports, and optionally debiases on the retained support.
-  (def- threshold-loop ((a f64-vec) (y f64-vec) (n i64) (p i64) (ix (list i64)) (alpha f64)
-                       (cut f64) (left i64) (debias bool) (cap i64) (ff (? (r/Result (tuple i64 f64-vec f64-vec) str))))
-    -> (r/Result f64-vec str)
-    (match (restricted a y n p ix alpha cap ff)
-      ((r/Err e) (r/Err e))
-      ((r/Ok b)
-       (let ((next (support b cut (fx- p 1) nil)))
-         (cond
-           ((or (fx= left 1) (equal next ix))
-            (if debias (restricted a y n p next 0.0 cap nil)
-              (r/Ok (d/sysid-tabulate p cap (lambda ((i i64)) -> f64
-                (let ((x (f64-vec-ref b i))) (if (f64>= (c/ctrl-abs x) cut) x 0.0)))))))
-           (t (threshold-loop a y n p next alpha cut (fx- left 1) debias cap nil)))))))
+  ;; Applies one STLSQ threshold step from solved vector b, iterating on shrinking supports with optional debias.
+  (def- threshold-step ((a f64-vec) (y f64-vec) (n i64) (p i64) (ix (list i64)) (b f64-vec) (alpha f64)
+                        (cut f64) (left i64) (debias bool) (cap i64)) -> (r/Result f64-vec str)
+    (let ((next (support b cut (fx- p 1) nil)))
+      (cond
+        ((or (fx= left 1) (equal next ix))
+         (if debias (restricted a y n p next 0.0 cap)
+           (r/Ok (d/sysid-tabulate p cap (lambda ((i i64)) -> f64
+             (let ((x (f64-vec-ref b i))) (if (f64>= (c/ctrl-abs x) cut) x 0.0)))))))
+        (t (match (restricted a y n p next alpha cap)
+             ((r/Err e) (r/Err e))
+             ((r/Ok b1) (threshold-step a y n p next b1 alpha cut (fx- left 1) debias cap)))))))
 
   ;; Applies the exact hard (L0) or soft (L1) proximal operator.
   (def- prox ((x f64) (cut f64) (soft bool)) -> f64
@@ -383,28 +344,25 @@
   ;; Carries optimizer parameters across independent target columns.
   (type FitOptions (tuple f64 f64 f64 f64 i64 bool bool))
 
-  ;; Initializes SR3 with ridge regression and optionally debiases the converged sparse support.
+  ;; Initializes SR3 with precomputed ridge seed and optionally debiases the converged sparse support.
   (def- sr3-column ((a f64-vec) (y f64-vec) (l (pair f64-vec f64-vec)) (n i64) (p i64) (opt FitOptions) (cap i64)
-                     (ff (r/Result (tuple i64 f64-vec f64-vec) str))) -> (r/Result f64-vec str)
+                     (seed f64-vec)) -> (r/Result f64-vec str)
     (let ((qty (c/mat-t-vec (car l) y n p)))
-      (match (restricted a y n p (all-features (fx- p 1) nil) (at opt 0) cap ff)
+      (match (sr3-loop (cdr l) qty seed p (at opt 2) (at opt 1) (at opt 3) (at opt 5) (at opt 4) cap)
         ((r/Err e) (r/Err e))
-        ((r/Ok seed)
-         (match (sr3-loop (cdr l) qty seed p (at opt 2) (at opt 1) (at opt 3) (at opt 5) (at opt 4) cap)
-           ((r/Err e) (r/Err e))
-           ((r/Ok w) (if (at opt 6) (restricted a y n p (support w 0.0 (fx- p 1) nil) 0.0 cap nil) (r/Ok w))))))))
+        ((r/Ok w) (if (at opt 6) (restricted a y n p (support w 0.0 (fx- p 1) nil) 0.0 cap) (r/Ok w))))))
 
-  ;; Stacks the target fits as feature-major coefficients using one final transpose; ff is the full-support factor
-  ;; every target's first ridge solve shares.
+  ;; Stacks the target fits as feature-major coefficients using one final transpose; seeds is p x q from full-seed.
   (def- fit-columns ((a f64-vec) (y f64-vec) (l (pair f64-vec f64-vec)) (n i64) (p i64) (q i64) (j i64) (opt FitOptions)
-                     (cap i64) (ff (r/Result (tuple i64 f64-vec f64-vec) str)) (out !f64-vec)) -> (r/Result f64-vec str)
+                     (cap i64) (seeds f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx= j q) (r/Ok (c/mat-trans out q p))
-      (let* ((v (d/sysid-tabulate n cap (lambda ((i i64)) -> f64 (f64-vec-ref y (fx+ (fx* i q) j)))))
+      (let* ((v (extract-col! y n q j 0 (f64-vec-make n 0.0)))
+             (seed (extract-col! seeds p q j 0 (f64-vec-make p 0.0)))
              (fit (if (f64= (at opt 2) 0.0)
-                    (threshold-loop a v n p (all-features (fx- p 1) nil) (at opt 0) (at opt 1) (at opt 4) (at opt 6) cap ff)
-                    (sr3-column a v l n p opt cap ff))))
+                    (threshold-step a v n p (all-features (fx- p 1) nil) seed (at opt 0) (at opt 1) (at opt 4) (at opt 6) cap)
+                    (sr3-column a v l n p opt cap seed))))
         (match fit ((r/Err e) (r/Err e))
-          ((r/Ok w) (fit-columns a y l n p q (fx+ j 1) opt cap ff (blit out w (fx* j p) 0 p)))))))
+          ((r/Ok w) (fit-columns a y l n p q (fx+ j 1) opt cap seeds (blit out w (fx* j p) 0 p)))))))
 
   ;; Writes a contiguous target column or trajectory frame into an affine buffer.
   (def- blit ((out !f64-vec) (v f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
@@ -444,8 +402,11 @@
         (match (quadratic a n p opt cap)
           ((r/Err e) (r/Err e))
           ((r/Ok l)
-           (match (fit-columns a y l n p q 0 opt cap (full-factor a n p (at opt 0) cap) (f64-vec-make (fx* p q) 0.0))
-             ((r/Err e) (r/Err e)) ((r/Ok w) (r/Ok (make-sindymodel q u degree h w)))))))))
+           (match (full-seed a y n p q (at opt 0) cap)
+             ((r/Err e) (r/Err e))
+             ((r/Ok seeds)
+              (match (fit-columns a y l n p q 0 opt cap seeds (f64-vec-make (fx* p q) 0.0))
+                ((r/Err e) (r/Err e)) ((r/Ok w) (r/Ok (make-sindymodel q u degree h w)))))))))))
 
   ;; Rejects impossible dimensions, feature counts, and all scratch shapes before fitting.
   (def- (checked-fit a) ((x f64-vec) (y f64-vec) (n int) (q int) (u int) (degree int) (h int) (opt FitOptions) (limits a))

@@ -557,17 +557,6 @@
       `(k1-22s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,u0 ,u1
          (unroll-22s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,u0 ,u1 ,body))))
 
-  ;; Recursive macro expanding k = d..n-1 of 1x4 tile with constant stride s.
-  (defmacro unroll-14s (w a0 b0 s d n s0 s1 s2 s3 body)
-    (if (fx>= d n) body
-      (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
-        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
-                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
-                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1)))))
-                (,s2 (f64+ ,s2 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o2)))))
-                (,s3 (f64+ ,s3 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o3))))))
-           (unroll-14s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,body)))))
-
   ;; Single-call 2x4 tiled C = A B^T for inner == 8 (zero per-tile calls, zero GPR spills, single writability check).
   (def- mmt-k8 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
     (cond
@@ -601,49 +590,6 @@
            (unroll-22s w a0 b0 4 0 4 s0 s1 u0 u1
              (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
                (mmt-k4 (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) a b c rows cols r (fx+ j 2))))))))
-
-  ;; Recursive macro expanding k = d..n-1 of 1x2 tile with constant stride s.
-  (defmacro unroll-12s (w a0 b0 s d n s0 s1 body)
-    (if (fx>= d n) body
-      (let ((o0 d) (o1 (fx+ s d)))
-        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
-                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
-                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1))))))
-           (unroll-12s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,body)))))
-
-  ;; Single-row 1x4 C = a * B^T for inner == 8 (eliminates mmt-gen/dot14 calls on vector-matrix products).
-  (def- mmt-1k8 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
-    (if (fx>= j cols) w
-      (let ((b0 (fx+ b (fx* j 8))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
-        (unroll-14s w a b0 8 0 8 s0 s1 s2 s3
-          (mmt-1k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
-                     (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4))))))
-
-  ;; Single-row 1x4 + 1x2 C = a * B^T for inner == 4 (handles cols == 4, 6, 8).
-  (def- mmt-1k4 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx>= j cols) w)
-      ((fx<= (fx+ j 4) cols)
-       (let ((b0 (fx+ b (fx* j 4))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
-         (unroll-14s w a b0 4 0 4 s0 s1 s2 s3
-           (mmt-1k4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
-                      (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4)))))
-      (t (let ((b0 (fx+ b (fx* j 4))) (out (fx+ c j)) (s0 0.0) (s1 0.0))
-           (unroll-12s w a b0 4 0 4 s0 s1
-             (mmt-1k4 (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) a b c cols (fx+ j 2)))))))
-
-  ;; Single-row 1x4 + 1x2 C = a * B^T for inner == 6 (handles cols == 4 and 6 in EM).
-  (def- mmt-1k6 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx>= j cols) w)
-      ((fx<= (fx+ j 4) cols)
-       (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
-         (unroll-14s w a b0 6 0 6 s0 s1 s2 s3
-           (mmt-1k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
-                      (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4)))))
-      (t (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0))
-           (unroll-12s w a b0 6 0 6 s0 s1
-             (mmt-1k6 (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) a b c cols (fx+ j 2)))))))
 
   ;; Single-call 2x4 + 2x2 tiled C = A B^T for inner == 6 (6x6 and 6x4 in EM, zero GPR spills).
   (def- mmt-k6 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
@@ -690,24 +636,14 @@
                        a b c rows inner cols r (fx+ j 1)))
                (t (mmt-gen (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
 
-  ;; Product C = A B^T into the row-major rows x cols block at c, dispatching single-call 2x4/1x4 kernels for inner
-  ;; 8, 4, and 6, falling back to mmt-gen for arbitrary shapes.
+  ;; Product C = A B^T into the row-major rows x cols block at c, dispatching single-call 2x4 kernels for inner 8/4/6.
   (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
     (cond
-      ((and (fx= r 0) (fx= j 0))
+      ((and (fx= r 0) (fx= j 0) (fx= (fxand rows 1) 0))
        (cond
-         ((and (fx= inner 8) (fx= (fxand cols 3) 0))
-          (cond ((fx= (fxand rows 1) 0) (mmt-k8 w a b c rows cols 0 0))
-                ((fx= rows 1) (mmt-1k8 w a b c cols 0))
-                (t (mmt-gen w a b c rows inner cols 0 0))))
-         ((and (fx= inner 4) (fx= (fxand cols 1) 0))
-          (cond ((fx= (fxand rows 1) 0) (mmt-k4 w a b c rows cols 0 0))
-                ((fx= rows 1) (mmt-1k4 w a b c cols 0))
-                (t (mmt-gen w a b c rows inner cols 0 0))))
-         ((and (fx= inner 6) (fx= (fxand cols 1) 0))
-          (cond ((fx= (fxand rows 1) 0) (mmt-k6 w a b c rows cols 0 0))
-                ((fx= rows 1) (mmt-1k6 w a b c cols 0))
-                (t (mmt-gen w a b c rows inner cols 0 0))))
+         ((and (fx= inner 8) (fx= (fxand cols 3) 0)) (mmt-k8 w a b c rows cols 0 0))
+         ((and (fx= inner 4) (fx= (fxand cols 1) 0)) (mmt-k4 w a b c rows cols 0 0))
+         ((and (fx= inner 6) (fx= (fxand cols 1) 0)) (mmt-k6 w a b c rows cols 0 0))
          (t (mmt-gen w a b c rows inner cols 0 0))))
       (t (mmt-gen w a b c rows inner cols r j))))
 
@@ -717,48 +653,29 @@
       (let ((z (f64+ (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i)))))
         (vadd (f64-vec-set w (fx+ out i) z) x y out (fx+ i 1) n))))
 
-  ;; Symmetrizes an already-summed n x n block in place: skips writes when lo == up and nonzero (100% bit-exact including
-  ;; -0.0/+0.0), zero I-cache bloat, stepped row/col offsets (zero imul).
-  (def- vsym-gen ((w !f64-vec) (o i64) (n i64) (i i64) (ri i64) (j i64) (rj i64)) -> !f64-vec
+  ;; Single-pass lower-triangle fused out = sym(x + y) with 100%-predicted normal branch (zero tmp transpose, bit-exact).
+  (def- vaddsym-tri ((w !f64-vec) (x i64) (y i64) (out i64) (n i64) (i i64) (ri i64) (j i64) (rj i64)) -> !f64-vec
     (cond
       ((fx>= i n) w)
-      ((fx>= j i) (vsym-gen w o n (fx+ i 1) (fx+ ri n) 0 0))
-      (t (let* ((k1 (fx+ o (fx+ ri j))) (k2 (fx+ o (fx+ rj i)))
-                (lo (f64-vec-ref w k1)) (up (f64-vec-ref w k2)))
-           (if (and (f64= lo up) (not (f64= lo 0.0)))
-             (vsym-gen w o n i ri (fx+ j 1) (fx+ rj n))
-             (let ((z (if (f64= lo up) lo (f64+ (f64* 0.5 lo) (f64* 0.5 up)))))
-               (vsym-gen (f64-vec-set (f64-vec-set w k1 z) k2 z) o n i ri (fx+ j 1) (fx+ rj n))))))))
+      ((fx= j i)
+       (let* ((k (fx+ ri i)) (z (f64+ (f64-vec-ref w (fx+ x k)) (f64-vec-ref w (fx+ y k)))))
+         (vaddsym-tri (f64-vec-set w (fx+ out k) z) x y out n (fx+ i 1) (fx+ ri n) 0 0)))
+      (t
+       (let* ((k1 (fx+ ri j))
+              (k2 (fx+ rj i))
+              (lo (f64+ (f64-vec-ref w (fx+ x k1)) (f64-vec-ref w (fx+ y k1))))
+              (up (f64+ (f64-vec-ref w (fx+ x k2)) (f64-vec-ref w (fx+ y k2))))
+              (z
+                (cond
+                  ((f64> (f64* lo lo) 1.0e-300)
+                   (f64+ (f64* 0.5 lo) (f64* 0.5 up)))
+                  ((f64= lo up) lo)
+                  (t (f64+ (f64* 0.5 lo) (f64* 0.5 up))))))
+         (vaddsym-tri (f64-vec-set (f64-vec-set w (fx+ out k1) z) (fx+ out k2) z) x y out n i ri (fx+ j 1) (fx+ rj n))))))
 
-  ;; Branchless #505-BCE symmetrization pass out[i] = 0.5*out[i] + 0.5*tmp[i] where tmp = out^T; bit-exact whenever
-  ;; every lane of out is either +0.0 or has |z| >= 1e-300 (no -0.0, subnormals, or NaNs).
-  (def- vavg-half ((w !f64-vec) (out i64) (tmp i64) (i i64) (nn i64)) -> !f64-vec
-    (if (fx>= i nn) w
-      (let ((z (f64+ (f64* 0.5 (f64-vec-ref w (fx+ out i))) (f64* 0.5 (f64-vec-ref w (fx+ tmp i))))))
-        (vavg-half (f64-vec-set w (fx+ out i) z) out tmp (fx+ i 1) nn))))
-
-  ;; Fused out[i] = x[i] + y[i] over [0, nn) checking whether every lane is normal or +0.0, then tail-calling either
-  ;; branchless transpose + #505-BCE vavg-half or exact vsym-gen fallback.
-  (def- vadd-sym-run ((w !f64-vec) (x i64) (y i64) (out i64) (tmp i64) (n i64) (i i64) (nn i64) (bad i64)) -> !f64-vec
-    (if (fx>= i nn)
-      (if (fx= bad 0)
-        (let (((w1 !f64-vec) (cond ((fx= n 8) (ws-trans-8 w out tmp 0))
-                                   ((fx= n 6) (ws-trans-6 w out tmp 0))
-                                   ((fx= n 4) (ws-trans-4 w out tmp))
-                                   (t (ws-trans w out tmp n n 0 0)))))
-          (vavg-half w1 out tmp 0 nn))
-        (vsym-gen w out n 1 n 0 0))
-      (let* ((z (f64+ (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i))))
-             (b1
-               (cond
-                 ((f64> (f64* z z) 1.0e-300) bad)
-                 ((and (f64= z 0.0) (f64> (f64/ 1.0 z) 0.0)) bad)
-                 (t 1))))
-        (vadd-sym-run (f64-vec-set w (fx+ out i) z) x y out tmp n (fx+ i 1) nn b1))))
-
-  ;; Entry wrapper for out = sym(x + y) using scratch block tmp (disjoint from out, n*n lanes) for branchless #505-BCE.
-  (def- vaddsym ((w !f64-vec) (x i64) (y i64) (out i64) (tmp i64) (n i64)) -> !f64-vec
-    (vadd-sym-run w x y out tmp n 0 (fx* n n) 0))
+  ;; Entry wrapper for single-pass triangular out = sym(x + y) (exact match to mat-symmetrize including -0.0 and subnormals).
+  (def- vaddsym ((w !f64-vec) (x i64) (y i64) (out i64) (_tmp i64) (n i64)) -> !f64-vec
+    (vaddsym-tri w x y out n 0 0 0 0))
 
   ;; Load an external packed vector into a workspace block.
   (def- vload ((w !f64-vec) (src f64-vec) (to i64) (i i64)) -> !f64-vec

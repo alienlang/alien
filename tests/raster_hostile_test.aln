@@ -10,6 +10,7 @@
 (import raster_scan :as rs)
 (import raster_stroke :as rst)
 (import ttf :as ttf)
+(import svg_parse :as sp)
 (import svg :as svg)
 (import svg_parse :as sp)
 
@@ -197,6 +198,16 @@
       (no-raise! "negative viewBox rejected" (lambda () -> bool (is-err? (svg/svg-render-opts neg-vb 0 0 lim nil))))
       (no-raise! "0-radius and coincident arcs" (lambda () -> bool (match (svg/svg-render-opts zero-arc 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))))
       (no-raise! "hostile tiny dash-array bounded" (lambda () -> bool (match (svg/svg-render-opts huge-dash 0 0 lim nil) ((res/Ok _) t) ((res/Err _) t))))
+      (no-raise! "hostile named-color table tail OOB and delimiter injection"
+        (lambda () -> bool
+          (and (null (sp/svg-parse-color "yellowgreen=9acd32;"))
+               (null (sp/svg-parse-color "YellowGreen=9ACD32;"))
+               (null (sp/svg-parse-color "red=ff0000;blue"))
+               (null (sp/svg-parse-color "aqua=00ffff;aquamarine"))
+               (null (sp/svg-parse-color "whitesmoke=f5f5f5;yellow"))
+               (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='yellowgreen=9acd32;'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))
+               (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='YellowGreen=9ACD32;'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))
+               (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='red=ff0000;blue'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil)))))
       (no-raise! "RasterLimits huge dims" (lambda () -> bool (is-err? (r/canvas-new-limits 999999 999999 (r/raster-default-limits)))))
       (no-raise! "RasterLimits NaN coord" (lambda () -> bool (is-err? (r/path-flatten-edges (r/path-line (r/path-empty) (f64 "nan") 0.0 10.0 10.0) 0.15 (r/raster-default-limits)))))
       (no-raise! "TTF huge numGlyphs" (lambda () -> bool (is-err? (ttf/ttf-parse big-ng-ttf))))

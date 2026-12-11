@@ -91,21 +91,52 @@
   (def- node-body ((nd xml/XmlNode)) -> str
     (match (xml/xml-content nd) ((res/Some s) s) ((res/None) "")))
 
-  ;; Looks up an XML attribute by local name (exact match first, then suffix after ':').
+  ;; True iff XML attribute name nm has local name equal to key (exact match or suffix after ':', zero alloc).
+  (def- local-name-eq? ((nm str) (key str)) -> bool
+    (or (equal nm key)
+        (let ((c (bytes-find-byte nm 0 58)))
+          (and (fx>= c 0)
+               (fx= (fx- (len nm) (fx+ c 1)) (len key))
+               (string-eq-at nm (fx+ c 1) key)))))
+
+  ;; Looks up an XML attribute by local name without allocating substring copies.
   (def- attr-get ((attrs (list xml/XmlAttr)) (key str)) -> (? str)
     (if (null attrs)
       nil
-      (let* ((a (car attrs))
-             (nm (xml/xmlattr-name a)))
-        (if (or (equal nm key) (equal (local-name nm) key))
+      (let ((a (car attrs)))
+        (if (local-name-eq? (xml/xmlattr-name a) key)
           (xml/xmlattr-value a)
           (attr-get (cdr attrs) key)))))
 
-  ;; Looks up a CSS property from inline style map first, falling back to XML presentation attribute.
-  (def- prop-get ((attrs (list xml/XmlAttr)) (smap (map str str)) (key str)) -> (? str)
-    (if (has smap key)
+  ;; Looks up a CSS property from optional inline style map first, falling back to XML presentation attribute.
+  (def- prop-get-opt ((attrs (list xml/XmlAttr)) (smap (? (map str str))) (key str)) -> (? str)
+    (if (and (not (null smap)) (has smap key))
       (get smap key)
       (attr-get attrs key)))
+
+  ;; True iff byte b is ASCII whitespace (space, tab, LF, CR, FF).
+  (def- svg-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
+
+  ;; Advances i past ASCII whitespace.
+  (def- svg-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (svg-ws? (byte s i))) (svg-skip-ws s (fx+ i 1) n) i))
+
+  ;; Walks backward past trailing ASCII whitespace.
+  (def- svg-rskip-ws ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx> end i) (svg-ws? (byte s (fx- end 1)))) (svg-rskip-ws s i (fx- end 1)) end))
+
+  ;; True iff s[a..a+m) matches lowercase ASCII literal lit case-insensitively (zero alloc).
+  (def- ci-match? ((s str) (a i64) (lit str) (i i64) (m i64)) -> bool
+    (if (fx>= i m) t
+      (let* ((c (byte s (fx+ a i)))
+             (cl (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+        (if (fx= cl (byte lit i)) (ci-match? s a lit (fx+ i 1) m) nil))))
+
+  ;; True iff trimmed s equals lowercase ASCII literal lit case-insensitively (zero alloc).
+  (def- ci-trim-eq? ((s str) (lit str)) -> bool
+    (let* ((n (len s)) (a (svg-skip-ws s 0 n)) (b (svg-rskip-ws s a n)) (m (len lit)))
+      (and (fx= (fx- b a) m) (ci-match? s a lit 0 m))))
 
   ;; Gradient definition stored in the document's defs table.
   (struct GradDef
@@ -144,27 +175,26 @@
         (if (and (eq (xml/xml-kind nd) 'element) (equal (node-tag nd) "stop"))
           (let* ((attrs (xml/xml-attrs nd))
                  (st-raw (attr-get attrs "style"))
-                 (smap (if (null st-raw) (make-map) (sp/svg-parse-style-attr st-raw)))
+                 (smap (if (null st-raw) nil (sp/svg-parse-style-attr st-raw)))
                  (off-raw (attr-get attrs "offset"))
                  (off
                    (if (null off-raw)
                      0.0
-                     (let* ((os (sp/trim-ws off-raw))
-                            (on (len os)))
-                       (bind (ok v np) (m/parse-f64-scan os 0 on)
+                     (let* ((on (len off-raw)) (oa (svg-skip-ws off-raw 0 on)) (ob (svg-rskip-ws off-raw oa on)))
+                       (bind (ok v np) (m/parse-f64-scan off-raw oa ob)
                          (cond
                            ((not ok) 0.0)
-                           ((and (fx< np on) (fx= (byte os np) 37))
+                           ((and (fx< np ob) (fx= (byte off-raw np) 37))
                             (f64* v 0.01))
                            (t v))))))
-                 (col-raw (prop-get attrs smap "stop-color"))
+                 (col-raw (prop-get-opt attrs smap "stop-color"))
                  (col (if (null col-raw)
                         (sc/rgb 0 0 0)
                         (let ((sp1 (sp/svg-parse-color col-raw)))
                           (if (null sp1)
                             (sc/rgb 0 0 0)
                             (match sp1 ((sp/SvgPaintColor c) c) (_ (sc/rgb 0 0 0)))))))
-                 (op-raw (prop-get attrs smap "stop-opacity"))
+                 (op-raw (prop-get-opt attrs smap "stop-opacity"))
                  (op (if (null op-raw) 1.0 (m/f64-clamp (sp/svg-parse-f64-default op-raw 1.0) 0.0 1.0)))
                  (c1 (sc/color-with-alpha col op)))
             (parse-grad-stops (cdr kids) (fx- rem 1) (cons (sc/grad-stop off c1) acc)))
@@ -362,74 +392,126 @@
       (sp/SvgPaintNone) 1.0 'butt 'miter 4.0 nil 0.0 1.0
       1.0 (sc/rgb 0 0 0) 16.0 'start t nil))
 
+  ;; Maps an XML attribute name (ignoring optional namespace prefix) to its presentation-property bit (0..17, -1 otherwise).
+  (def- style-attr-bit ((nm str)) -> i64
+    (let* ((c (bytes-find-byte nm 0 58))
+           (s (if (fx>= c 0) (fx+ c 1) 0))
+           (n (fx- (len nm) s)))
+      (if (fx< n 4)
+        -1
+        (case (byte nm s)
+          (99 (if (and (fx= n 5) (string-eq-at nm s "color")) 0 -1))
+          (100 (if (and (fx= n 7) (string-eq-at nm s "display")) 16 -1))
+          (102 (cond
+                 ((and (fx= n 4) (string-eq-at nm s "fill")) 1)
+                 ((and (fx= n 9) (string-eq-at nm s "fill-rule")) 2)
+                 ((and (fx= n 9) (string-eq-at nm s "font-size")) 13)
+                 ((and (fx= n 12) (string-eq-at nm s "fill-opacity")) 3)
+                 (t -1)))
+          (111 (if (and (fx= n 7) (string-eq-at nm s "opacity")) 12 -1))
+          (115 (cond
+                 ((and (fx= n 5) (string-eq-at nm s "style")) 17)
+                 ((and (fx= n 6) (string-eq-at nm s "stroke")) 4)
+                 ((and (fx= n 12) (string-eq-at nm s "stroke-width")) 5)
+                 ((and (fx= n 14) (string-eq-at nm s "stroke-linecap")) 6)
+                 ((and (fx= n 14) (string-eq-at nm s "stroke-opacity")) 11)
+                 ((and (fx= n 15) (string-eq-at nm s "stroke-linejoin")) 7)
+                 ((and (fx= n 16) (string-eq-at nm s "stroke-dasharray")) 9)
+                 ((and (fx= n 17) (string-eq-at nm s "stroke-miterlimit")) 8)
+                 ((and (fx= n 17) (string-eq-at nm s "stroke-dashoffset")) 10)
+                 (t -1)))
+          (116 (if (and (fx= n 11) (string-eq-at nm s "text-anchor")) 14 -1))
+          (118 (if (and (fx= n 10) (string-eq-at nm s "visibility")) 15 -1))
+          (t -1)))))
+
+  ;; Computes the 18-bit presence mask of style/presentation attributes on an element in one scan (zero alloc).
+  (def- style-attr-mask ((attrs (list xml/XmlAttr)) (mask i64)) -> i64
+    (if (null attrs)
+      mask
+      (let ((b (style-attr-bit (xml/xmlattr-name (car attrs)))))
+        (style-attr-mask (cdr attrs) (if (fx>= b 0) (fxor mask (fxshl 1 b)) mask)))))
+
+  ;; Looks up property key only when present in smap or in the precomputed XML attribute bitmask.
+  (def- prop-get-masked ((attrs (list xml/XmlAttr)) (smap (? (map str str))) (mask i64) (bit i64) (key str)) -> (? str)
+    (cond
+      ((and (not (null smap)) (has smap key)) (get smap key))
+      ((not (fx= (fxand mask (fxshl 1 bit)) 0)) (attr-get attrs key))
+      (t nil)))
+
   ;; Resolves inherited SvgStyle against element presentation attributes and inline style="..." declarations.
   (def- inherit-style ((parent SvgStyle) (attrs (list xml/XmlAttr)) (vb-ref f64)) -> SvgStyle
-    (let* ((st-raw (attr-get attrs "style"))
-           (smap (if (null st-raw) (make-map) (sp/svg-parse-style-attr st-raw)))
-           (c-raw (prop-get attrs smap "color"))
-           (col (if (null c-raw) (svgstyle-color parent)
-                  (let ((cp (sp/svg-parse-color c-raw)))
-                    (if (null cp) (svgstyle-color parent)
-                      (match cp ((sp/SvgPaintColor c) c) (_ (svgstyle-color parent)))))))
-           (f-raw (prop-get attrs smap "fill"))
-           (fill (if (null f-raw) (svgstyle-fill parent)
-                   (let ((fp (sp/svg-parse-color f-raw))) (if (null fp) (svgstyle-fill parent) fp))))
-           (fr-raw (prop-get attrs smap "fill-rule"))
-           (fr
-             (cond
-               ((null fr-raw) (svgstyle-fill-rule parent))
-               ((equal (bytes-ascii-downcase (sp/trim-ws fr-raw)) "evenodd")
-                'evenodd)
-               (t 'nonzero)))
-           (fo-raw (prop-get attrs smap "fill-opacity"))
-           (fo (if (null fo-raw) (svgstyle-fill-opacity parent)
-                 (m/f64-clamp (sp/svg-parse-f64-default fo-raw 1.0) 0.0 1.0)))
-           (s-raw (prop-get attrs smap "stroke"))
-           (stroke (if (null s-raw) (svgstyle-stroke parent)
-                     (let ((stp (sp/svg-parse-color s-raw))) (if (null stp) (svgstyle-stroke parent) stp))))
-           (sw-raw (prop-get attrs smap "stroke-width"))
-           (sw (if (null sw-raw) (svgstyle-stroke-width parent)
-                 (m/f64-max 0.0 (sp/svg-parse-length sw-raw vb-ref (svgstyle-stroke-width parent)))))
-           (sc-raw (prop-get attrs smap "stroke-linecap"))
-           (scap (if (null sc-raw) (svgstyle-stroke-cap parent)
-                   (let ((l (bytes-ascii-downcase (sp/trim-ws sc-raw))))
-                     (cond ((equal l "round") 'round) ((equal l "square") 'square) (t 'butt)))))
-           (sj-raw (prop-get attrs smap "stroke-linejoin"))
-           (sjoin (if (null sj-raw) (svgstyle-stroke-join parent)
-                    (let ((l (bytes-ascii-downcase (sp/trim-ws sj-raw))))
-                      (cond ((equal l "round") 'round) ((equal l "bevel") 'bevel) (t 'miter)))))
-           (sm-raw (prop-get attrs smap "stroke-miterlimit"))
-           (sm (if (null sm-raw) (svgstyle-stroke-miter parent)
-                 (m/f64-max 1.0 (sp/svg-parse-f64-default sm-raw 4.0))))
-           (da-raw (prop-get attrs smap "stroke-dasharray"))
-           (dash
-             (cond
-               ((null da-raw) (svgstyle-stroke-dash parent))
-               ((equal (bytes-ascii-downcase (sp/trim-ws da-raw)) "none") nil)
-               (t (sp/svg-parse-number-list da-raw 256))))
-           (do-raw (prop-get attrs smap "stroke-dashoffset"))
-           (doff (if (null do-raw) (svgstyle-stroke-doff parent) (sp/svg-parse-f64-default do-raw 0.0)))
-           (so-raw (prop-get attrs smap "stroke-opacity"))
-           (so (if (null so-raw) (svgstyle-stroke-opacity parent)
-                 (m/f64-clamp (sp/svg-parse-f64-default so-raw 1.0) 0.0 1.0)))
-           (op-raw (prop-get attrs smap "opacity"))
-           (op (f64* (svgstyle-opacity parent)
-                     (if (null op-raw) 1.0 (m/f64-clamp (sp/svg-parse-f64-default op-raw 1.0) 0.0 1.0))))
-           (fs-raw (prop-get attrs smap "font-size"))
-           (fs (if (null fs-raw) (svgstyle-font-size parent)
-                 (m/f64-max 0.1 (sp/svg-parse-length fs-raw (svgstyle-font-size parent) (svgstyle-font-size parent)))))
-           (ta-raw (prop-get attrs smap "text-anchor"))
-           (ta (if (null ta-raw) (svgstyle-text-anchor parent)
-                 (let ((l (bytes-ascii-downcase (sp/trim-ws ta-raw))))
-                   (cond ((equal l "middle") 'middle) ((equal l "end") 'end) (t 'start)))))
-           (vis-raw (prop-get attrs smap "visibility"))
-           (vis (if (null vis-raw) (svgstyle-visible parent)
-                  (let ((l (bytes-ascii-downcase (sp/trim-ws vis-raw))))
-                    (not (or (equal l "hidden") (equal l "collapse"))))))
-           (disp-raw (prop-get attrs smap "display"))
-           (dnone (or (svgstyle-display-none parent)
-                      (and (not (null disp-raw)) (equal (bytes-ascii-downcase (sp/trim-ws disp-raw)) "none")))))
-      (make-svgstyle fill fr fo stroke sw scap sjoin sm dash doff so op col fs ta vis dnone)))
+    (let ((mask (style-attr-mask attrs 0)))
+      (if (fx= mask 0)
+        parent
+        (let* ((st-raw (if (not (fx= (fxand mask 131072) 0)) (attr-get attrs "style") nil))
+               (smap (if (null st-raw) nil (sp/svg-parse-style-attr st-raw)))
+               (c-raw (prop-get-masked attrs smap mask 0 "color"))
+               (col (if (null c-raw) (svgstyle-color parent)
+                      (let ((cp (sp/svg-parse-color c-raw)))
+                        (if (null cp) (svgstyle-color parent)
+                          (match cp ((sp/SvgPaintColor c) c) (_ (svgstyle-color parent)))))))
+               (f-raw (prop-get-masked attrs smap mask 1 "fill"))
+               (fill (if (null f-raw) (svgstyle-fill parent)
+                       (let ((fp (sp/svg-parse-color f-raw))) (if (null fp) (svgstyle-fill parent) fp))))
+               (fr-raw (prop-get-masked attrs smap mask 2 "fill-rule"))
+               (fr (cond ((null fr-raw) (svgstyle-fill-rule parent))
+                         ((ci-trim-eq? fr-raw "evenodd") 'evenodd)
+                         (t 'nonzero)))
+               (fo-raw (prop-get-masked attrs smap mask 3 "fill-opacity"))
+               (fo (if (null fo-raw) (svgstyle-fill-opacity parent)
+                     (m/f64-clamp (sp/svg-parse-f64-default fo-raw 1.0) 0.0 1.0)))
+               (s-raw (prop-get-masked attrs smap mask 4 "stroke"))
+               (stroke (if (null s-raw) (svgstyle-stroke parent)
+                         (let ((stp (sp/svg-parse-color s-raw))) (if (null stp) (svgstyle-stroke parent) stp))))
+               (sw-raw (prop-get-masked attrs smap mask 5 "stroke-width"))
+               (sw (if (null sw-raw) (svgstyle-stroke-width parent)
+                     (m/f64-max 0.0 (sp/svg-parse-length sw-raw vb-ref (svgstyle-stroke-width parent)))))
+               (sc-raw (prop-get-masked attrs smap mask 6 "stroke-linecap"))
+               (scap
+                 (cond
+                   ((null sc-raw) (svgstyle-stroke-cap parent))
+                   ((ci-trim-eq? sc-raw "round") 'round)
+                   ((ci-trim-eq? sc-raw "square") 'square)
+                   (t 'butt)))
+               (sj-raw (prop-get-masked attrs smap mask 7 "stroke-linejoin"))
+               (sjoin
+                 (cond
+                   ((null sj-raw) (svgstyle-stroke-join parent))
+                   ((ci-trim-eq? sj-raw "round") 'round)
+                   ((ci-trim-eq? sj-raw "bevel") 'bevel)
+                   (t 'miter)))
+               (sm-raw (prop-get-masked attrs smap mask 8 "stroke-miterlimit"))
+               (sm (if (null sm-raw) (svgstyle-stroke-miter parent)
+                     (m/f64-max 1.0 (sp/svg-parse-f64-default sm-raw 4.0))))
+               (da-raw (prop-get-masked attrs smap mask 9 "stroke-dasharray"))
+               (dash (cond ((null da-raw) (svgstyle-stroke-dash parent))
+                           ((ci-trim-eq? da-raw "none") nil)
+                           (t (sp/svg-parse-number-list da-raw 256))))
+               (do-raw (prop-get-masked attrs smap mask 10 "stroke-dashoffset"))
+               (doff (if (null do-raw) (svgstyle-stroke-doff parent) (sp/svg-parse-f64-default do-raw 0.0)))
+               (so-raw (prop-get-masked attrs smap mask 11 "stroke-opacity"))
+               (so (if (null so-raw) (svgstyle-stroke-opacity parent)
+                     (m/f64-clamp (sp/svg-parse-f64-default so-raw 1.0) 0.0 1.0)))
+               (op-raw (prop-get-masked attrs smap mask 12 "opacity"))
+               (op (if (null op-raw) (svgstyle-opacity parent)
+                     (f64* (svgstyle-opacity parent) (m/f64-clamp (sp/svg-parse-f64-default op-raw 1.0) 0.0 1.0))))
+               (fs-raw (prop-get-masked attrs smap mask 13 "font-size"))
+               (fs (if (null fs-raw) (svgstyle-font-size parent)
+                     (m/f64-max 0.1 (sp/svg-parse-length fs-raw (svgstyle-font-size parent) (svgstyle-font-size parent)))))
+               (ta-raw (prop-get-masked attrs smap mask 14 "text-anchor"))
+               (ta
+                 (cond
+                   ((null ta-raw) (svgstyle-text-anchor parent))
+                   ((ci-trim-eq? ta-raw "middle") 'middle)
+                   ((ci-trim-eq? ta-raw "end") 'end)
+                   (t 'start)))
+               (vis-raw (prop-get-masked attrs smap mask 15 "visibility"))
+               (vis (if (null vis-raw) (svgstyle-visible parent)
+                      (not (or (ci-trim-eq? vis-raw "hidden") (ci-trim-eq? vis-raw "collapse")))))
+               (disp-raw (prop-get-masked attrs smap mask 16 "display"))
+               (dnone (or (svgstyle-display-none parent)
+                          (and (not (null disp-raw)) (ci-trim-eq? disp-raw "none")))))
+          (make-svgstyle fill fr fo stroke sw scap sjoin sm dash doff so op col fs ta vis dnone)))))
 
   ;; Shared immutable document rendering context passed across the SVG tree walk.
   (struct SvgCtx
@@ -438,6 +520,7 @@
     (clip sc/ClipRect)
     (vb-w f64)
     (vb-h f64)
+    (vb-ref f64)
     (defs (map str GradDef))
     (luts (map str i64-vec))
     (lim SvgLimits)
@@ -552,6 +635,15 @@
   (def- collect-text ((nodes (list xml/XmlNode)) (sb !strbuf)) -> str
     (strbuf-to-str (collect-text-into nodes sb)))
 
+  ;; Extracts text content of a <text> element, bypassing strbuf allocation for the common single-text-child case.
+  (def- extract-text ((nodes (list xml/XmlNode))) -> str
+    (cond
+      ((null nodes) "")
+      ((and (null (cdr nodes))
+            (let ((k (xml/xml-kind (car nodes)))) (or (eq k 'text) (eq k 'cdata))))
+       (node-body (car nodes)))
+      (t (collect-text nodes (strbuf-new 32)))))
+
   ;; Renders a <text> element using ctx's optional TrueType font (no-op when font is nil).
   (def- draw-text-elem! ((ctx SvgCtx) (px !i32-vec) (attrs (list xml/XmlAttr)) (kids (list xml/XmlNode))
                          (ctm m/Matrix) (st SvgStyle)) -> !i32-vec
@@ -562,14 +654,14 @@
                (y (let ((a (attr-get attrs "y"))) (if (null a) 0.0 (sp/svg-parse-length a (svgctx-vb-h ctx) 0.0))))
                (dx (let ((a (attr-get attrs "dx"))) (if (null a) 0.0 (sp/svg-parse-length a (svgctx-vb-w ctx) 0.0))))
                (dy (let ((a (attr-get attrs "dy"))) (if (null a) 0.0 (sp/svg-parse-length a (svgctx-vb-h ctx) 0.0))))
-               (txt (collect-text kids (strbuf-new 32))))
+               (txt (extract-text kids)))
           (if (fx= (len txt) 0)
             px
             (let* ((fs (svgstyle-font-size st))
-                   (tw (ttf/ttf-measure-text font txt fs))
+                   (anc (svgstyle-text-anchor st))
                    (ax (cond
-                         ((eq (svgstyle-text-anchor st) 'middle) (f64- (f64+ x dx) (f64* 0.5 tw)))
-                         ((eq (svgstyle-text-anchor st) 'end) (f64- (f64+ x dx) tw))
+                         ((eq anc 'middle) (f64- (f64+ x dx) (f64* 0.5 (ttf/ttf-measure-text font txt fs))))
+                         ((eq anc 'end) (f64- (f64+ x dx) (ttf/ttf-measure-text font txt fs)))
                          (t (f64+ x dx)))))
               (match (ttf/ttf-text-path-bounded font txt ax (f64+ y dy) fs (svglimits-max-segments (svgctx-lim ctx)))
                 ((res/Err _) px)
@@ -589,7 +681,7 @@
                 (equal tag "radialGradient"))
           px
           (let* ((vb-w (svgctx-vb-w ctx)) (vb-h (svgctx-vb-h ctx))
-                 (vb-ref (f64* 0.7071067811865476 (m/f64-hypot vb-w vb-h)))
+                 (vb-ref (svgctx-vb-ref ctx))
                  (st (inherit-style parent-st attrs vb-ref))
                  (xf-a (attr-get attrs "transform"))
                  (ctm1 (if (null xf-a) ctm (m/mat-mul ctm (sp/svg-parse-transform xf-a)))))
@@ -733,10 +825,12 @@
                            (rlim (to-raster-limits lim)))
                       (bind (raw-defs _) (collect-defs-list kids 0 (svglimits-max-depth lim)
                                                             (svglimits-max-defs lim) (make-map) 0)
-                        (bind (defs luts) (precompute-grads-loop (map-keys raw-defs) raw-defs (make-map) (make-map))
+                        (bind (defs luts) (if (fx= (len raw-defs) 0)
+                                            (values raw-defs (make-map))
+                                            (precompute-grads-loop (map-keys raw-defs) raw-defs (make-map) (make-map)))
                           (let* ((clip (sc/clip-full ow oh))
-                                 (ctx (make-svgctx ow oh clip vbw vbh defs luts lim rlim font))
                                  (vb-ref (f64* 0.7071067811865476 (m/f64-hypot vbw vbh)))
+                                 (ctx (make-svgctx ow oh clip vbw vbh vb-ref defs luts lim rlim font))
                                  (root-st (inherit-style (default-style) attrs vb-ref))
                                  ((px !i32-vec) (i32-vec-make (fx* ow oh) 0))
                                  ((px1 !i32-vec) (render-children! ctx px kids vmat root-st 1)))
