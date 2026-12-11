@@ -108,8 +108,13 @@
     (check-eq "jget-str fallback" "fb" (match (lsp/json-parse "{\"n\":7}") ((r/Ok j) (lsp/jget-str j "n" "fb")) (_ "")))))
 
 ;; n copies of s.
+;; Builds a list of n copies of s tail-recursively so large test fixtures stay O(1) stack on Wasm32.
+(def- make-list-of-loop ((n i64) (s str) (acc (list str))) -> (list str)
+  (if (<= n 0) acc (make-list-of-loop (- n 1) s (cons s acc))))
+
+;; Returns n copies of s.
 (def- make-list-of ((n i64) (s str)) -> (list str)
-  (if (<= n 0) nil (cons s (make-list-of (- n 1) s))))
+  (make-list-of-loop n s nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Framing
@@ -987,12 +992,38 @@
       (check-eq "r357 rootPath with control byte rejected" "" (lsp/server-root srv-ctl))
       (check-eq "r357 libDir with control byte rejected" "" (lsp/server-lib-opt srv-ctl)))))
 
+;; Builds a JSON object string with n keys ("k0":1,...) for O(1)-stack Wasm32 regression testing.
+(def- build-wide-json-obj ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "}"))
+    (let (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ",") sb)))
+      (build-wide-json-obj (fx+ i 1) n (strbuf-push-str! s1 (cat "\"k" (str i) "\":1"))))))
+
+;; Repeats s n times into a strbuf for O(1)-stack reader/JSON regression tests.
+(def- rep-sb ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-sb s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Wasm32 --wasm-no-tail-call stack safety (JSON escapes, wide objects, read-source) and UTF-8 column overflow clamp.
+(def- test-wasm-stack-and-utf8-overflow () -> bool
+  (let* ((esc-js (cat "\"" (rep-sb "\\n" 6000 (strbuf-new 13000)) "\""))
+         (obj-js (build-wide-json-obj 0 6000 (strbuf-push-str! (strbuf-new 65536) "{")))
+         (rd-src (rep-sb "(a) " 5000 (strbuf-new 25000)))
+         (s "hello\nworld")
+         (ls (lsp/line-starts s)))
+    (and
+      (check "6000-escape JSON string parses in O(1) stack"
+        (match (lsp/json-parse esc-js) ((r/Ok (lsp/JStr v)) (fx= (len v) 6000)) (_ nil)))
+      (check "6000-key JSON object parses in O(1) stack"
+        (match (lsp/json-parse obj-js) ((r/Ok (lsp/JObj kvs)) (fx= (length kvs) 6000)) (_ nil)))
+      (check-int "5000-form read-source parses in O(1) stack" 5000 (length (lsp/rd-forms (lsp/read-source rd-src))))
+      (check-int "pos-to-offset enc=8 clamps max-fixnum col to line end" 11
+                 (lsp/pos-to-offset s ls 1 1152921504606846975 8)))))
+
 ;; Pure suite entry.
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
-           (test-audit-framing-edge) (test-audit-r357-hardening)
+           (test-audit-framing-edge) (test-audit-r357-hardening) (test-wasm-stack-and-utf8-overflow)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
