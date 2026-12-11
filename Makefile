@@ -1564,6 +1564,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
@@ -1591,6 +1592,7 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpa3_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_ble_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpan_test.aln; \

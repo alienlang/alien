@@ -48,8 +48,8 @@
     WlNetSummary make-wlnetsummary wlnetsummary-p wlnetsummary-allow-ipv6
     wlnetsummary-resolver-count wlnetsummary-ifcs
     os-wl-net-summary-from-policy os-wl-policy-encode os-wl-policy-decode
-    os-wl-policy-digest-hex os-wl-policy-digest-bytes
-    os-wl-policy-validate os-wl-policy-decode-and-validate
+    os-wl-policy-decode-body-at os-wl-policy-digest-hex os-wl-policy-digest-bytes
+    os-wl-policy-validate os-wl-policy-validate-v2-base os-wl-policy-decode-and-validate
     os-wl-demo-policy-wired-empty os-wl-demo-policy-t3-wlan os-wl-demo-policy-t3-ble
     os-wl-demo-policy-t1-wpan os-wl-demo-policy-t3-wwan
     os-wl-demo-aosh1-t3-wlan os-wl-demo-net-t3-wlan
@@ -690,7 +690,7 @@
 
   ;; Decode remaining sections (wlans, bles, wpans, wwans) after fws with WV1 count prechecks.
   (def- dec-sections-tail ((s str) (off i64) (wf i64) (rk i64)
-                           (radios (list WlRadioRow)) (fws (list WlFwRow))) -> (res/Result WlPolicy str)
+                           (radios (list WlRadioRow)) (fws (list WlFwRow))) -> (res/Result (pair WlPolicy i64) str)
     (cond
       ((fx> (fx+ off 2) (len s)) (res/Err "ERR_CORRUPT: AOSWL1 truncated n_wlan"))
       ((fx> (get-u16 s off) 32) (res/Err "ERR_ARG: WV1 n_wlan > 32"))
@@ -722,25 +722,22 @@
                                   (let ((rww (dec-wwans s (fx+ p3 2) (get-u16 s p3) nil)))
                                     (cond
                                       ((res/err-p rww) (res/Err (res/err-err rww)))
-                                      ((not (fx= (cdr (res/ok-val rww)) (len s)))
-                                       (res/Err "ERR_CORRUPT: AOSWL1 trailing bytes"))
                                       (t
-                                       (res/Ok (make-wlpolicy wf rk radios fws
-                                                 (car (res/ok-val rw)) (car (res/ok-val rb))
-                                                 (car (res/ok-val rwp)) (car (res/ok-val rww)))))))))))))))))))))))))
+                                       (res/Ok (cons (make-wlpolicy wf rk radios fws
+                                                       (car (res/ok-val rw)) (car (res/ok-val rb))
+                                                       (car (res/ok-val rwp)) (car (res/ok-val rww)))
+                                                     (cdr (res/ok-val rww)))))))))))))))))))))))))
 
-  ;; Decode an AOSWL1 binary wire blob into a WlPolicy (with WV1 header/count prechecks; call validate for WV1..WV12).
-  (def os-wl-policy-decode ((wire str)) -> (res/Result WlPolicy str)
+  ;; Decode an AOSWL1 v1 policy body starting at offset off (returning (WlPolicy . end-off) for v1 and v2).
+  (def os-wl-policy-decode-body-at ((wire str) (off i64)) -> (res/Result (pair WlPolicy i64) str)
     (cond
       ((fx> (len wire) (AOSWL1-MAX-WIRE-BYTES)) (res/Err "ERR_SIZE: AOSWL1 exceeds 65536 bytes"))
-      ((fx< (len wire) 13) (res/Err "ERR_CORRUPT: AOSWL1 truncated header"))
-      ((not (equal (sub wire 0 7) (AOSWL1-MAGIC))) (res/Err "ERR_CORRUPT: AOSWL1 bad magic"))
-      ((not (fx= (byte wire 7) (AOSWL1-VERSION))) (res/Err "ERR_CORRUPT: AOSWL1 bad version"))
-      ((fx> (get-u16 wire 11) 8) (res/Err "ERR_ARG: WV1 n_rad > 8"))
+      ((fx< (len wire) (fx+ off 5)) (res/Err "ERR_CORRUPT: AOSWL1 truncated header"))
+      ((fx> (get-u16 wire (fx+ off 3)) 8) (res/Err "ERR_ARG: WV1 n_rad > 8"))
       (t
-       (let* ((wf (get-u16 wire 8))
-              (rk (byte wire 10))
-              (rr (dec-radios wire 13 (get-u16 wire 11) nil)))
+       (let* ((wf (get-u16 wire off))
+              (rk (byte wire (fx+ off 2)))
+              (rr (dec-radios wire (fx+ off 5) (get-u16 wire (fx+ off 3)) nil)))
          (if (res/err-p rr)
            (res/Err (res/err-err rr))
            (let ((p1 (cdr (res/ok-val rr))))
@@ -753,6 +750,22 @@
                     (res/Err (res/err-err rf))
                     (dec-sections-tail wire (cdr (res/ok-val rf)) wf rk
                                        (car (res/ok-val rr)) (car (res/ok-val rf)))))))))))))
+
+  ;; Decode an AOSWL1 binary wire blob into a WlPolicy (with WV1 header/count prechecks; call validate for WV1..WV12).
+  (def os-wl-policy-decode ((wire str)) -> (res/Result WlPolicy str)
+    (cond
+      ((fx> (len wire) (AOSWL1-MAX-WIRE-BYTES)) (res/Err "ERR_SIZE: AOSWL1 exceeds 65536 bytes"))
+      ((fx< (len wire) 13) (res/Err "ERR_CORRUPT: AOSWL1 truncated header"))
+      ((not (equal (sub wire 0 7) (AOSWL1-MAGIC))) (res/Err "ERR_CORRUPT: AOSWL1 bad magic"))
+      ((not (fx= (byte wire 7) (AOSWL1-VERSION))) (res/Err "ERR_CORRUPT: AOSWL1 bad version"))
+      (t
+       (let ((rb (os-wl-policy-decode-body-at wire 8)))
+         (if (res/err-p rb)
+           (res/Err (res/err-err rb))
+           (let ((pr (res/ok-val rb)))
+             (if (not (fx= (cdr pr) (len wire)))
+               (res/Err "ERR_CORRUPT: AOSWL1 trailing bytes")
+               (res/Ok (car pr)))))))))
 
   ;; --- 4. Fail-Closed Validator Helpers (WV1..WV12) ---
 
@@ -937,7 +950,8 @@
         (t (check-wv2-radios (wlpolicy-radios p) wf)))))
 
   ;; Run WV3 Wi-Fi profile checks against radios and AOSN1 summary.
-  (def- check-wv3 ((ws (list WlanProfRow)) (rs (list WlRadioRow)) (ns WlNetSummary) (prof-id i64)) -> (res/Result bool str)
+  (def- check-wv3 ((ws (list WlanProfRow)) (rs (list WlRadioRow)) (ns WlNetSummary)
+                   (prof-id i64) (allow-owe-v4 bool)) -> (res/Result bool str)
     (if (null ws)
       (res/Ok t)
       (let* ((w (car ws))
@@ -959,10 +973,12 @@
           ((or (null ifc) (not (fx= (wlnetifcsummary-link-kind ifc) 1)) (not (wlnetifcsummary-is-wireless ifc)))
            (res/Err "ERR_ARG: WV3 WlanProfRow requires wireless link_kind=1 AOSN1 interface"))
           ((and (fx= am 2)
-                (not (and (wlnetifcsummary-owe-unauth-ap ifc) (wlnetifcsummary-has-v6 ifc)
-                          (not (wlnetifcsummary-has-v4 ifc)) (fx= (wlnetsummary-resolver-count ns) 0))))
-           (res/Err "ERR_ARG: WV3 OWE requires owe_unauth_ap=1, IPv6-only, resolver_count=0"))
-          (t (check-wv3 (cdr ws) rs ns prof-id))))))
+                (not (and (wlnetifcsummary-owe-unauth-ap ifc)
+                          (fx= (wlnetsummary-resolver-count ns) 0)
+                          (or (and (wlnetifcsummary-has-v6 ifc) (not (wlnetifcsummary-has-v4 ifc)))
+                              (and allow-owe-v4 (wlnetifcsummary-has-v4 ifc) (not (wlnetifcsummary-has-v6 ifc)))))))
+           (res/Err "ERR_ARG: WV3 OWE requires owe_unauth_ap=1, single-stack IPv6 (or v2 IPv4), resolver_count=0"))
+          (t (check-wv3 (cdr ws) rs ns prof-id allow-owe-v4))))))
 
   ;; True iff 16-byte big-endian u is a Bluetooth Base-UUID alias (0000xxxx-0000-1000-8000-00805F9B34FB).
   (def- bt-base-uuid-alias-p ((u str)) -> bool
@@ -1316,9 +1332,10 @@
               (if (res/err-p r3) (res/Err (res/err-err r3))
                 (check-all-wl-ifcs-owned (wlnetsummary-ifcs ns) (res/ok-val r3)))))))))
 
-  ;; Validate a WlPolicy against WV1..WV12 (fail-closed across all 12 rules).
-  (def os-wl-policy-validate ((p WlPolicy) (ns WlNetSummary) (aosh1 Aosh1Summary)
-                              (profile-id i64) (has-dom14 bool)) -> (res/Result bool str)
+  ;; Validate a WlPolicy against WV1..WV12 with optional v2 IPv4 OWE override on WV3.
+  (def os-wl-policy-validate-v2-base ((p WlPolicy) (ns WlNetSummary) (aosh1 Aosh1Summary)
+                                      (profile-id i64) (has-dom14 bool)
+                                      (allow-owe-v4 bool)) -> (res/Result bool str)
     (cond
       ((not (wla/os-wl-flag-p (wlpolicy-rfkill-default p)))
        (res/Err "ERR_ARG: WV8 rfkill_default must be 0 or 1"))
@@ -1336,7 +1353,7 @@
              (if (res/err-p r1) r1
                (let ((r2 (check-wv2 p)))
                  (if (res/err-p r2) r2
-                   (let ((r3 (check-wv3 (wlpolicy-wlans p) (wlpolicy-radios p) ns profile-id)))
+                   (let ((r3 (check-wv3 (wlpolicy-wlans p) (wlpolicy-radios p) ns profile-id allow-owe-v4)))
                      (if (res/err-p r3) r3
                        (let ((r4 (check-wv4 (wlpolicy-bles p) (wlpolicy-radios p) aosh1)))
                          (if (res/err-p r4) r4
@@ -1350,6 +1367,11 @@
                                          (if (res/err-p r7b) r7b
                                            (let ((r9 (check-wv9-wv11 (wlpolicy-radios p) aosh1 has-dom14 nil nil nil nil)))
                                              (if (res/err-p r9) r9 (check-wv10 p ns))))))))))))))))))))))))
+
+  ;; Validate a WlPolicy against WV1..WV12 (fail-closed across all 12 rules).
+  (def os-wl-policy-validate ((p WlPolicy) (ns WlNetSummary) (aosh1 Aosh1Summary)
+                              (profile-id i64) (has-dom14 bool)) -> (res/Result bool str)
+    (os-wl-policy-validate-v2-base p ns aosh1 profile-id has-dom14 nil))
 
   ;; Decode an AOSWL1 binary wire blob and validate it against WV1..WV12 in one call.
   (def os-wl-policy-decode-and-validate ((wire str) (ns WlNetSummary) (aosh1 Aosh1Summary)
