@@ -34,6 +34,7 @@ export class AlienVaultBridge {
     this.v2WasmModule = null;
     this.v2VerifiedCid = '';
     this.v2FetchCount = 0;
+    this._v2LoadingPromise = null;
     this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null };
     this.worker = null;
     this.port = null;
@@ -455,42 +456,83 @@ export class AlienVaultBridge {
     if (this.v2WasmBytes && this.v2WasmModule) {
       return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
     }
-    const spec = this.manifest?.vaultd_v2;
-    if (!spec || spec.file !== 'vaultd_v2.wasm' || !HEX64_RE.test(spec.cid || '')) {
-      throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_v2 SHA-256 pin');
+    if (this._v2LoadingPromise) {
+      await this._v2LoadingPromise;
+      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
     }
-    this.v2FetchCount++;
-    const resp = await this.fetchFn('./vaultd_v2.wasm');
-    if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd_v2.wasm fetch failed (${resp?.status || 0})`);
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    const gotCid = await sha256HexBrowser(buf);
-    if (gotCid !== spec.cid) throw new Error(`ERR_CORRUPT: vaultd_v2.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
-    const mod = await WebAssembly.compile(buf);
-    if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_POLICY: vaultd_v2.wasm must have 0 imports');
-    this.v2WasmBytes = buf; this.v2WasmModule = mod; this.v2VerifiedCid = gotCid;
-    return { ok: true, cid: gotCid, bytes: buf.byteLength };
+    this._v2LoadingPromise = (async () => {
+      const spec = this.manifest?.vaultd_v2;
+      if (!spec || spec.file !== 'vaultd_v2.wasm' || !HEX64_RE.test(spec.cid || '')) {
+        throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_v2 SHA-256 pin');
+      }
+      this.v2FetchCount++;
+      const resp = await this.fetchFn('./vaultd_v2.wasm');
+      if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd_v2.wasm fetch failed (${resp?.status || 0})`);
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      const gotCid = await sha256HexBrowser(buf);
+      if (gotCid !== spec.cid) throw new Error(`ERR_CORRUPT: vaultd_v2.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
+      const mod = await WebAssembly.compile(buf);
+      if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_POLICY: vaultd_v2.wasm must have 0 imports');
+      this.v2WasmBytes = buf; this.v2WasmModule = mod; this.v2VerifiedCid = gotCid;
+    })();
+    try {
+      await this._v2LoadingPromise;
+      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
+    } finally {
+      this._v2LoadingPromise = null;
+    }
   }
 
   async runV2Lab(demoKind) {
     return this._enqueue(async () => {
       if (this.locked) return { ok: false, error: 'ERR_STATE: unlock AlienKey first' };
-      try { await this.ensureV2Loaded(); } catch (err) { this.lastStatus = String(err?.message || err); this._emitChange(); return { ok: false, error: this.lastStatus }; }
+      if (demoKind !== 'rk1' && demoKind !== 'hw_uv1' && demoKind !== 'sync_relay') {
+        const errMsg = `ERR_NOSYS: unknown v2 demo ${String(demoKind)}`;
+        this.lastStatus = errMsg;
+        this._emitChange();
+        return { ok: false, error: errMsg };
+      }
+      const ep = this.lockEpoch, aep = this.authEpoch;
+      try {
+        await this.ensureV2Loaded();
+      } catch (err) {
+        if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
+          return { ok: false, error: 'ERR_REVOKED: v2 lab cancelled by lock fence' };
+        }
+        this.lastStatus = String(err?.message || err);
+        this._emitChange();
+        return { ok: false, error: this.lastStatus };
+      }
+      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_REVOKED: v2 lab cancelled by lock fence' };
+      }
       let seedHex = '';
       try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
       let r;
       if (this.port) {
         const copyV2 = this.v2WasmBytes.slice();
-        const capLock = this.lockEpoch, capAuth = this.authEpoch, reqId = this.reqSeq++;
+        const reqId = this.reqSeq++;
         r = await new Promise((resolve) => {
           const timer = setTimeout(() => { this.pending.delete(reqId); resolve({ ok: false, error: 'ERR_TIMEOUT: v2 lab timed out' }); }, 15000);
           this.pending.set(reqId, { resolve: (d) => { clearTimeout(timer); resolve(d); } });
-          this.port.postMessage({
-            reqId, op: 'RUN_V2_LAB', bootId: this.bootId, workerInc: this.workerInc,
-            authEpoch: capAuth, lockEpoch: capLock, demoKind, seedHex, v2WasmBytes: copyV2,
-          }, [copyV2.buffer]);
+          try {
+            this.port.postMessage({
+              reqId, op: 'RUN_V2_LAB', bootId: this.bootId, workerInc: this.workerInc,
+              authEpoch: aep, lockEpoch: ep, demoKind, seedHex, v2WasmBytes: copyV2,
+            }, [copyV2.buffer]);
+          } catch (err) {
+            clearTimeout(timer);
+            this.pending.delete(reqId);
+            resolve({ ok: false, error: `ERR_IO: worker postMessage failed (${String(err?.message || err)})` });
+          }
         });
-      } else {
+      } else if (this.inProc) {
         r = runInProcV2Lab(this.v2WasmModule, demoKind, seedHex);
+      } else {
+        return { ok: false, error: 'ERR_REVOKED: vault_broker worker unavailable' };
+      }
+      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_REVOKED: v2 lab result discarded after lock fence' };
       }
       if (r?.ok) {
         this.v2Results[demoKind] = r;
