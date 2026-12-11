@@ -12,6 +12,7 @@
   (import result :as res)
   (import os_access :as acc)
   (import os_vault_access :as va)
+  (import os_vault_v2_access :as v2a)
   (import os_vault_abi :as abi)
   (import os_vault_profiles :as vp)
 
@@ -23,7 +24,10 @@
     WC-HELD-V2-MAX WC-HELD-V2-PRIV
     WC-HELD-VLT-SPC-FORBID WC-HELD-VLT-UI-FORBID WC-HELD-VLT-OS-FORBID
     WC-DOM-VAULTD WC-DOM-VAULT-UI WC-VLT-SPACE-ID WC-VLT-SPACE-CLS WC-VLT-SPACE-SINK-MASK WC-ROOT-COUNT-V2
-    ;; Composed AOSW2 Roots 27..33 & zero-crypto AOSVP1 tier auditor
+    ;; Locked AOSW3 constants (aligned with 4efa54742 Roots 34..44, 28-bit held-v3)
+    WC-ROOT-COUNT-V3 WC-HELD-V3-MAX WC-HELD-V3-VLT-SYNC WC-HELD-V3-VLT-UI-FORBID
+    WC-HELD-V3-VAULTD-SYNC-MASK WC-HELD-V3-VAULTD-FORBID
+    ;; Composed AOSW2 Roots 27..33, AOSW3 Vault V2 Roots 37..39 & zero-crypto AOSVP1 tier auditor
     vlt-wb-v2-path-sink
     vlt-wb-space-isolation-ok
     vlt-wb-blind-lease-ok
@@ -32,6 +36,10 @@
     vlt-wb-os-cred-ok
     vlt-wb-ext-coherent-p
     vlt-wb-ext-epoch-revokes-p
+    vlt-wb-v3-held-valid-p
+    vlt-wb-v3-port-ok
+    vlt-wb-v3-hw-uv1-ok
+    vlt-wb-v3-sync-transit-ok
     vlt-wb-audit-policy-tier)
 
   ;; Exact AOSW2 constants (V1 constants WC-ROOT-COUNT=20, WC-HELD-MAX=262143 remain untouched).
@@ -56,6 +64,16 @@
   (def WC-VLT-SPACE-CLS () -> i64 3)
   (def WC-VLT-SPACE-SINK-MASK () -> i64 1)
   (def WC-ROOT-COUNT-V2 () -> i64 33)
+  ;; Locked AOSW3 28-bit constants (4efa54742: 11 subsystems, Roots 34..44).
+  (def WC-ROOT-COUNT-V3 () -> i64 44)
+  (def WC-HELD-V3-MAX () -> i64 268435455)
+  (def WC-HELD-V3-VLT-SYNC () -> i64 33554432)
+  (def WC-HELD-V3-VLT-UI-FORBID () -> i64 230686271)
+  (def WC-HELD-V3-VAULTD-SYNC-MASK () -> i64 35651584)
+  (def WC-HELD-V3-VAULTD-FORBID () -> i64 228388920)
+
+  (def vlt-wb-v3-held-valid-p ((held-v3 i64)) -> bool
+    (and (fx>= held-v3 0) (fx<= held-v3 (WC-HELD-V3-MAX))))
 
   ;; Path 6 (WC-PATH-VAULT-BLIND) is never an AlienFS raw-byte egress sink (returns 0).
   (def vlt-wb-v2-path-sink ((path-id i64)) -> i64
@@ -175,6 +193,72 @@
          (va/os-vlt-valid-id-p old-vlt-lep) (va/os-vlt-valid-id-p new-vlt-lep)
          (va/os-vlt-valid-id-p old-vlt-pep) (va/os-vlt-valid-id-p new-vlt-pep)
          (or (fx> new-wl-rf old-wl-rf) (fx> new-vlt-lep old-vlt-lep) (fx> new-vlt-pep old-vlt-pep))))
+
+  ;; AOSW3 Root 37 bridge: Vault V2 portability (import=1, export=2) composing frozen os_vault_v2_access.
+  (def vlt-wb-v3-port-ok ((port-op i64) (vault-v2-enabled i64) (pid i64) (tpm-backed i64) (wasm-disclosed i64)
+                          (caller-dom i64) (held-v3 i64) (boot i64) (live-boot i64)
+                          (dstate i64) (vstate i64) (lep i64) (llep i64) (qstate i64) (fro i64)
+                          (in-bytes i64) (repl-cnt i64) (local-cnt i64) (own-res i64) (own-quota i64)
+                          (add-cnt i64) (sync-enr i64) (kinds-elig i64) (all-del-zero i64)
+                          (rv i64) (ru i64) (rcd i64) (rtk i64) (ro i64) (ram i64) (rdm i64)
+                          (rbe i64) (rle i64) (rde i64) (rdec i64) (nm i64) (rexp i64)) -> bool
+    (and (fx= vault-v2-enabled 1)
+         (va/os-vlt-profile-matrix-ok pid 1 0 tpm-backed wasm-disclosed)
+         (fx= caller-dom (WC-DOM-VAULT-UI))
+         (vlt-wb-v3-held-valid-p held-v3)
+         (fx= (fxand held-v3 (WC-HELD-VLT-UI)) (WC-HELD-VLT-UI))
+         (fx= (fxand held-v3 (WC-HELD-V3-VLT-UI-FORBID)) 0)
+         (va/os-vlt-state-unlocked-ok boot live-boot dstate vstate lep llep qstate fro)
+         (cond
+           ((fx= port-op 1)
+            (v2a/os-vlt-v2-import-ok caller-dom 0 1 in-bytes repl-cnt local-cnt own-res own-quota
+                                     add-cnt sync-enr kinds-elig all-del-zero
+                                     rv ru rcd rtk ro ram rdm rbe rle rde rdec nm rexp))
+           ((fx= port-op 2)
+            (v2a/os-vlt-v2-export-ok caller-dom 0 1 in-bytes repl-cnt local-cnt own-res own-quota
+                                     rv ru rcd rtk ro ram rdm rbe rle rde rdec nm rexp))
+           (t nil))))
+
+  ;; AOSW3 Root 38 bridge: Hardware UV=1 admit/sign composition with Boot M7 anchor & dom=19 held-v3 confinement.
+  (def vlt-wb-v3-hw-uv1-ok ((vault-v2-enabled i64) (pid i64) (tpm-backed i64) (wasm-disclosed i64)
+                            (caller-dom i64) (held-v3 i64) (anchor-mode i64)
+                            (anchor-boot i64) (live-boot i64) (anchor-ep i64) (live-anchor-ep i64)
+                            (dstate i64) (vstate i64) (lep i64) (llep i64) (qstate i64) (fro i64)
+                            (old-sc i64) (new-sc i64) (uv-ts i64) (post-now i64)) -> bool
+    (and (fx= vault-v2-enabled 1)
+         (va/os-vlt-profile-matrix-ok pid 1 0 tpm-backed wasm-disclosed)
+         (fx= caller-dom (WC-DOM-VAULT-UI))
+         (vlt-wb-v3-held-valid-p held-v3)
+         (fx= (fxand held-v3 (WC-HELD-VLT-UI)) (WC-HELD-VLT-UI))
+         (fx= (fxand held-v3 (WC-HELD-V3-VLT-UI-FORBID)) 0)
+         (va/os-vlt-valid-id-p live-boot) (fx= anchor-boot live-boot)
+         (or (fx= anchor-mode 1) (fx= anchor-mode 2))
+         (va/os-vlt-valid-id-p live-anchor-ep) (fx= anchor-ep live-anchor-ep)
+         (va/os-vlt-state-unlocked-ok live-boot live-boot dstate vstate lep llep qstate fro)
+         (v2a/os-vlt-v2-passkey-uv1-sign-ok 1 lep llep uv-ts post-now 1 1 old-sc new-sc)))
+
+  ;; AOSW3 Root 39 bridge: Vault V2 sync transit boundary (dom=18 vaultd holds VAULT-SECRET|VLT-SYNC only,
+  ;; transit domain holds Net/WL only with ZERO Space-4 / Vault bits!).
+  (def vlt-wb-v3-sync-transit-ok ((vault-v2-enabled i64) (vault-sync-enabled i64) (pid i64)
+                                  (tpm-backed i64) (wasm-disclosed i64)
+                                  (actor-dom i64) (actor-held-v3 i64)
+                                  (transit-dom i64) (transit-held-v3 i64) (transit-space4-cap i64)
+                                  (boot i64) (live-boot i64) (dstate i64) (vstate i64)
+                                  (lep i64) (llep i64) (qstate i64) (fro i64)) -> bool
+    (and (fx= vault-v2-enabled 1) (fx= vault-sync-enabled 1)
+         (va/os-vlt-profile-matrix-ok pid 1 0 tpm-backed wasm-disclosed)
+         (va/os-vlt-state-unlocked-ok boot live-boot dstate vstate lep llep qstate fro)
+         (fx= actor-dom (WC-DOM-VAULTD))
+         (vlt-wb-v3-held-valid-p actor-held-v3)
+         (fx= (fxand actor-held-v3 (WC-HELD-V3-VAULTD-SYNC-MASK)) (WC-HELD-V3-VAULTD-SYNC-MASK))
+         (fx= (fxand actor-held-v3 (WC-HELD-V3-VAULTD-FORBID)) 0)
+         (va/os-vlt-valid-id-p transit-dom)
+         (not (fx= transit-dom (WC-DOM-VAULTD))) (not (fx= transit-dom (WC-DOM-VAULT-UI)))
+         (or (fx< transit-dom 64) (fx> transit-dom 99))
+         (vlt-wb-v3-held-valid-p transit-held-v3)
+         (not (fx= (fxand transit-held-v3 262152) 0))
+         (fx= (fxand transit-held-v3 182452224) 0)
+         (fx= transit-space4-cap 0)))
 
   ;; Zero-crypto AOSVP1 policy tier auditor (verifies VV1..VV10 + canonical SHA-256 digest matches expected pin).
   (def vlt-wb-audit-policy-tier ((pol abi/VaultPolicy) (expected-hex str)) -> (res/Result str str)
