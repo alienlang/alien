@@ -2745,11 +2745,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
+/// Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux ELF64 object.
 [[nodiscard]] bool xac_acr_obj_target_p(XacOpts opts) {
   return (al_truthy(xac_apple_target_p(opts)) ||
     al_truthy(xac_android_target_p(opts)) ||
-    (al_truthy(xac_effective_lib_p(opts)) &&
+    ((al_truthy(xac_effective_lib_p(opts)) || al_truthy(xac_obj_mode_p(opts))) &&
       (al_equal(xac_target_name(opts), "x86-64-linux") || al_truthy(xac_a64_target_p(opts)))));
 }
 

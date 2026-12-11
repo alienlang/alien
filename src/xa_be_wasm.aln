@@ -644,7 +644,7 @@
       ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
        (let ((r (xa-be-wasm-gc-call (xa-air-v-callee-name (xa-air-term-args tm)) (equal op "tailcall.rt") known gc cs)))
          (cons (or (car r) (not (null (xa-be-wasm-retguard (xa-air-term-attrs tm))))) (cdr r))))
-      ((or (equal op "br") (equal op "br.cond") (equal op "switch") (equal op "trap") (equal op "unreachable"))
+      ((or (equal op "jump") (equal op "br") (equal op "br.cond") (equal op "switch") (equal op "trap") (equal op "unreachable"))
        (cons gc cs))
       ((or (equal op "ret") (equal op "ret.u"))
        (cons (or gc (not (null (xa-be-wasm-retguard (xa-air-term-attrs tm))))) cs))
@@ -2581,7 +2581,10 @@
                                                   (list "wasi_clock_time_get" nil nil) (list "wasi_proc_exit" nil nil))
                         0 mc0))
                  mc0))
-         (mc0c (put mc0b "nogc" (xa-be-wasm-nogc-set (xa-append-fast ufns (xa-append-fast rfns own-fns)))))
+         (nogc0 (xa-be-wasm-nogc-set (xa-append-fast ufns (xa-append-fast rfns own-fns))))
+         (mc0c (put (put mc0b "nogc" nogc0) "noframe-nat"
+                 (xa-be-wasm-noframe-nat-set (xa-append-fast ufns (xa-append-fast rfns own-fns))
+                   nogc0 (xa-be-wasm-o mc0b "no-tail-call"))))
          ;; Register stubs first at low function indices (< 128) so hot outlined calls encode as 2 bytes.
          (stub-specs (xa-be-wasm-stub-specs))
          (r0 (xa-be-wasm-reg-named stub-specs nimp mc0c))

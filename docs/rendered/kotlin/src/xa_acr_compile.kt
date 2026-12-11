@@ -3656,17 +3656,14 @@ fun xaAcrLibExpectedSigs(): Any? {
     )
 }
 
-// Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
+// Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 fun xaAcrLibTd(td: Any?, libP: Any?): Any? {
     val td0 = run {
         when {
-            !(libP != null) -> {
-                td
-            }
             (xaTgtLinuxP(td) != null && xaTgtX64P(td) != null) -> {
                 xaTgtLookup("x86-64-linux-android")
             }
-            xaTgtLinuxP(td) != null -> {
+            (libP != null && xaTgtLinuxP(td) != null) -> {
                 xaTgtLookup("aarch64-linux-android")
             }
             else -> {
@@ -3778,17 +3775,18 @@ fun xaAcrLibShutdownGateX64(ir: Any?, acc: Any?): Any? {
     }
 }
 
-// Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+// Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
 private fun xaAcrX64ShaniTrampIr(t2: Any?, rtMod: Any?, optFns: Any?, userLfuncs: Any?): Any? {
     val refs = xaAirRtShakeScanModFns(
         xaAirModFuncs(rtMod),
         xaAirRtShakeScanModFns(optFns, xaAirRtShakeScanModFns(userLfuncs, null))
     )
     val t2b = if ((xaAirRtInListP("rt_crc32c_hw", refs)) != null) xaRtCrc32cHwOnto(t2) else t2
+    val t2c = if ((xaAirRtInListP("rt_x64_detect_avx2_fma", refs)) != null) xaRtX64DetectAvx2Onto(t2b) else t2b
     if ((xaAirRtInListP("rt_sha256_blocks_shani", refs)) != null) {
-        return xaAirM4bTrampShaniOnlyIr(t2b)
+        return xaAirM4bTrampShaniOnlyIr(t2c)
     } else {
-        return t2b
+        return t2c
     }
 }
 

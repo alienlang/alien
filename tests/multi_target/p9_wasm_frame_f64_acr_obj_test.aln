@@ -1,0 +1,163 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln -- Regression tests for Wasm32 nogc/cold-wrap
+;;; shadow-frame elision, non-string (f64 x) specialization, --verify-ir with extern-c/ffi-callback, and
+;;; Linux x86-64 --acr --out-obj.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print PASS or FAIL for one check and return 0 on pass or 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Verify Wasm32 cold-safepoint shrink-wrapping + nogc acyclic elision under Node (GC soak + recursion guard + parity).
+(def- test-wasm-frames ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((fp (sh/path-join tdir "wasm_cw.aln"))
+         (src (cat "(def- find-idx ((v &f64-vec) (i i64) (n i64) (lim f64)) -> i64\n"
+                   "  (if (fx>= i n) -1 (if (f64> (f64-vec-ref v i) lim) i (find-idx v (fx+ i 1) n lim))))\n"
+                   "(def- upd-hot ((v !f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+                   "  (if (fx>= i n) acc\n"
+                   "    (let ((hit (find-idx v i n 0.5)) (vi (f64-vec-ref v i)))\n"
+                   "      (upd-hot (f64-vec-set v i (f64+ vi (f64 (if (fx< hit 0) 1 2))))\n"
+                   "               (fx+ i 1) n (f64+ acc vi)))))\n"
+                   "(def- upd-cold ((v f64-vec) (keep f64-vec) (i i64) (n i64)) -> f64\n"
+                   "  (if (fx>= i n) (f64+ (f64-vec-ref v 0) (f64-vec-ref keep 0))\n"
+                   "    (upd-cold (f64-vec-set v 0 (f64+ (f64-vec-ref v 0) 1.0)) keep (fx+ i 1) n)))\n"
+                   "(def- deep-rec ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (deep-rec (fx- n 1)))))\n"
+                   "(def- mix-f ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (mix-g n))))\n"
+                   "(def- mix-g ((n i64)) -> i64 (if (fx<= n 0) 0 (mix-f (fx- n 1))))\n"
+                   "(def- run-hot () -> i64 (f64->int (f64* (upd-hot (f64-vec-make 16 0.25) 0 16 0.0) 100.0)))\n"
+                   "(def- run-cold () -> i64 (let ((sh (f64-vec-make 128 1.0))) (f64->int (upd-cold sh sh 0 200))))\n"
+                   "(export-c \"cw_hot\" run-hot () -> i64 :on-error -1)\n"
+                   "(export-c \"cw_cold\" run-cold () -> i64 :on-error -1)\n"
+                   "(export-c \"cw_rec\" deep-rec ((n i32)) -> i64 :on-error -77)\n"
+                   "(export-c \"cw_mix\" mix-f ((n i32)) -> i64 :on-error -88)\n"))
+         (_w (write-file fp src))
+         (bw (sh/path-join tdir "wasm_cw.wasm"))
+         (rc (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--verify-ir" "--file" fp "--out-obj" bw) ""))
+         (bw-ntc (sh/path-join tdir "wasm_cw_ntc.wasm"))
+         (rc-ntc (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-no-tail-call" "--verify-ir"
+                                    "--file" fp "--out-obj" bw-ntc) ""))
+         (f1 (report (and (fx= (vec-ref rc 0) 0) (sh/file-p bw) (fx= (vec-ref rc-ntc 0) 0) (sh/file-p bw-ntc))
+                     "wasm32 nogc/cold-wrap compiles & passes --verify-ir (default & --wasm-no-tail-call)"
+                     (cat "rc=" (str (vec-ref rc 0)) " err=" (vec-ref rc 2) " ntc=" (vec-ref rc-ntc 2))))
+         (node (sh/which "node"))
+         (f2 (if (null node)
+               (progn (print "[SKIP] wasm32 nogc/cold-wrap Node run: node not found") 0)
+               (let* ((js (cat "const fs=require('fs');"
+                               "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{}).then(({instance:i})=>{"
+                               "const e=i.exports; if(e.alien_lib_init()!==0) process.exit(2);"
+                               "const h=e.cw_hot(), c=e.cw_cold(), o=e.cw_rec(200000), m=e.cw_mix(200000), ok=e.cw_hot();"
+                               "console.log('CW:'+h+':'+c+':'+o+':'+m+':'+ok);});"))
+                      (r1 (sh/exec-cmd (list node "-e" js bw) ""))
+                      (r2 (sh/exec-cmd (list node "-e" js bw-ntc) ""))
+                      (o1 (s/trim (vec-ref r1 1)))
+                      (o2 (s/trim (vec-ref r2 1))))
+                 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0)
+                              (equal o1 "CW:400:202:-77:-88:400") (equal o2 o1))
+                         "wasm32 nogc/cold-wrap hot/cold GC + recursion overflow recovery under Node"
+                         (cat "o1=" o1 " o2=" o2 " e1=" (vec-ref r1 2)))))))
+    (fx+ f1 f2)))
+
+;; Verify non-string (f64 x) specialization avoids rt_b_f64 pull-in while matching exact numeric/BigInt/-0.0 semantics.
+(def- test-f64-non-string ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((fp (sh/path-join tdir "f64_ns.aln"))
+         (src (cat "(struct Tick (v i64))\n"
+                   "(def f-struct ((s Tick)) -> f64 (f64 (tick-v s)))\n"
+                   "(def f-vec ((v i64-vec) (i i64)) -> f64 (f64 (i64-vec-ref v i)))\n"
+                   "(def f-int ((x int)) -> f64 (f64 x))\n"
+                   "(def f-join ((c bool) (s Tick)) -> f64 (f64 (if c (tick-v s) 42)))\n"
+                   "(def f-gen-f64 ((a any) (b any)) -> bool (f64p (+ a b)))\n"
+                   "(def main () (!io)\n"
+                   "  (let* ((n (len (cli-args)))\n"
+                   "         (st (make-tick (fx+ n 10)))\n"
+                   "         (iv (i64-vec-make 2 9007199254740992))\n"
+                   "         (big (+ 1000000000000000000 1000000000000000000)))\n"
+                   "    (print (cat \"F64:\" (str (f64->int (f-struct st))) \":\" (str (f64->int (f-vec iv 0)))\n"
+                   "                \":\" (str (f64> (f-int big) 1.0e18)) \":\" (str (f64->int (f-join t st)))\n"
+                   "                \":\" (str (f-gen-f64 1.0 2.0))))))\n"
+                   "(main)\n"))
+         (_w (write-file fp src))
+         (rair (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" fp) ""))
+         (f-body
+           (let* ((txt (vec-ref rair 1))
+                  (p (s/index-of txt "(func f-struct ")))
+             (if (fx< p 0) "" (sub txt p (len txt)))))
+         (no-rtbf64 (and (fx= (vec-ref rair 0) 0) (fx> (len f-body) 0) (not (s/contains f-body "(sym rt_b_f64)"))))
+         (f1 (report no-rtbf64
+                     "non-string (f64 x) eliminates rt_b_f64 across raw-i64 struct, i64-vec-ref, int, and phi joins"
+                     (cat "rc=" (str (vec-ref rair 0)) " body_len=" (str (len f-body)))))
+         (bin (sh/path-join tdir "f64_ns"))
+         (rc (sh/exec-cmd (list alien "-O2" "--file" fp "--out-elf" bin) ""))
+         (rr (if (fx= (vec-ref rc 0) 0) (sh/exec-cmd (list bin) "") (vec 1 "" (vec-ref rc 2))))
+         (out (s/trim (vec-ref rr 1)))
+         (f2 (report (and (fx= (vec-ref rc 0) 0) (fx= (vec-ref rr 0) 0)
+                          (equal out "F64:10:9007199254740992:t:10:t"))
+                     "non-string (f64 x) runtime parity incl. 2^53 & BigInt"
+                     (cat "out=" out " err=" (vec-ref rr 2)))))
+    (fx+ f1 f2)))
+
+;; Verify --verify-ir --lib --strict-c-abi accepts !ffi extern-c & ffi-callback and rejects them under --caps none.
+(def- test-verify-ir-extern-c ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((fp (sh/path-join tdir "extc_lib.aln"))
+         (src (cat "(extern-c c-add \"c_add_helper\" ((a i32) (b i32)) -> i32)\n"
+                   "(def cb-fn ((x i64)) -> i64 (fx+ x 1))\n"
+                   "(def use-ext ((x i64)) -> i64 (!ffi)\n"
+                   "  (let ((_p (ffi-callback cb-fn ((x i32)) -> i32))) (c-add x 7)))\n"
+                   "(export-c \"p9_use_ext\" use-ext ((x i32)) -> i32)\n"))
+         (_w (write-file fp src))
+         (bo (sh/path-join tdir "extc_lib.o"))
+         (r1 (sh/exec-cmd (list alien "--lib" "--strict-types" "--strict-c-abi" "--verify-ir" "-O2"
+                                "--file" fp "--out-obj" bo) ""))
+         (bo-bad (sh/path-join tdir "extc_bad.o"))
+         (r2 (sh/exec-cmd (list alien "--lib" "--strict-types" "--strict-c-abi" "--caps" "none" "--verify-ir" "-O2"
+                                "--file" fp "--out-obj" bo-bad) "")))
+    (report (and (fx= (vec-ref r1 0) 0) (sh/file-p bo)
+                 (not (fx= (vec-ref r2 0) 0)) (not (sh/file-p bo-bad)))
+            "--verify-ir --lib --strict-c-abi accepts !ffi extern-c/ffi-callback and fails closed under --caps none"
+            (cat "r1=" (str (vec-ref r1 0)) " e1=" (vec-ref r1 2) " r2=" (str (vec-ref r2 0))))))
+
+;; Verify Linux x86-64 --acr --out-obj links cleanly with host C extern-c and executes green actors.
+(def- test-linux-acr-out-obj ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((fp (sh/path-join tdir "acr_obj.aln"))
+         (cp (sh/path-join tdir "acr_c.c"))
+         (op (sh/path-join tdir "acr_obj.o"))
+         (bp (sh/path-join tdir "acr_obj_bin"))
+         (_wa (write-file fp (cat "(extern-c c-dbl \"p9_c_dbl\" ((x i64)) -> i64)\n"
+                                  "(def worker ((me any) (v i64)) (!actors !ffi) (send me (c-dbl v)))\n"
+                                  "(def main () (!io !actors !ffi)\n"
+                                  "  (let* ((me (self)) (_ (spawn (lambda (x) (worker me x)) (list 21))) (r (recv)))\n"
+                                  "    (print (cat \"ACR_OBJ:\" (str r))) 0))\n")))
+         (_wc (write-file cp "#include <stdint.h>\nint64_t p9_c_dbl(int64_t x) { return x * 2; }\n"))
+         (r1 (sh/exec-cmd (list alien "--acr" "-O2" "--file" fp "--out-obj" op) ""))
+         (cc (or (sh/which "gcc") (sh/which "cc"))))
+    (cond
+      ((or (not (fx= (vec-ref r1 0) 0)) (not (sh/file-p op)))
+       (report nil "Linux x86-64 --acr --out-obj emits ELF64 object" (vec-ref r1 2)))
+      ((null cc)
+       (progn (print "[SKIP] Linux x86-64 --acr --out-obj link/run: gcc/cc not found") 0))
+      (t
+       (let* ((r2 (sh/exec-cmd (list cc "-O2" op cp "-lpthread" "-lm" "-o" bp) ""))
+              (r3 (if (fx= (vec-ref r2 0) 0) (sh/exec-cmd (list bp) "") (vec 1 "" (vec-ref r2 2))))
+              (out (s/trim (vec-ref r3 1))))
+         (report (and (fx= (vec-ref r2 0) 0) (fx= (vec-ref r3 0) 0) (equal out "ACR_OBJ:42"))
+                 "Linux x86-64 --acr --out-obj links with C extern-c and executes green actors"
+                 (cat "r2=" (str (vec-ref r2 0)) " r3=" (str (vec-ref r3 0)) " out=" out " err=" (vec-ref r3 2))))))))
+
+;; Entrypoint running all Track 1 regressions (Wasm32 frame elision, non-string f64, verify-ir extern-c, Linux ACR .o).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien "./build/alien")
+         (tdir (sh/mktemp-dir "p9_t1")))
+    (if (not (sh/file-p alien))
+      (progn (print "[FAIL] p9_wasm_frame_f64_acr_obj_test requires ./build/alien") 1)
+      (let* ((f1 (test-wasm-frames alien tdir))
+             (f2 (test-f64-non-string alien tdir))
+             (f3 (test-verify-ir-extern-c alien tdir))
+             (f4 (test-linux-acr-out-obj alien tdir))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+        (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
+        (print (cat "=== p9_wasm_frame_f64_acr_obj_test: " (if (fx= fails 0) "PASS" "FAIL")
+                    " (" (str fails) " failures) ==="))
+        (if (fx= fails 0) 0 1)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 138 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2951,6 +2951,40 @@ function xaAirH2lEmitF64ToInt(rtn, xOp, kf, dst, st) {
 }
 
 /**
+ * Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
+ * conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+ */
+function xaAirH2lEmitF64Num(numOp, dst, facts, attrs, st) {
+  const src = xaAirH2lStSrc(st);
+  const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [numOp], st);
+  const w = head(wr);
+  const tgr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7n]], tail(wr));
+  const ifr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0n]], tail(tgr));
+  const brf = xaAirH2lFreshBlk(tail(ifr));
+  const fblk = head(brf);
+  const brs = xaAirH2lFreshBlk(tail(brf));
+  const sblk = head(brs);
+  const brj = xaAirH2lFreshBlk(tail(brs));
+  const jblk = head(brj);
+  const fvr = xaAirH2lFreshVal(tail(brj));
+  const f_res = head(fvr);
+  const st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(ifr), fblk, null, sblk, null, src), tail(fvr));
+  const st2 = xaAirH2lOpenBlk(fblk, null, null, st1);
+  const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), w], [sym("imm-i"), 3n]], st2);
+  const cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", [[sym("var"), head(sr)]], tail(sr));
+  const st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cvr)], src), tail(cvr));
+  const st4 = xaAirH2lOpenBlk(sblk, null, ["cold"], st3);
+  const uvr = xaAirH2lEmitFresh("f64", "call.rt", [[sym("imm-sym"), "rt_f64_unbox"], numOp], st4);
+  const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(uvr)], src), tail(uvr));
+  const st6 = xaAirH2lOpenBlk(jblk, [[f_res, "f64", null]], null, st5);
+  if (((!(dst === null)) && al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st6))))) {
+    return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)));
+  } else {
+    return tail(xaAirH2lBoxF64To(f_res, dst, facts, attrs, st6));
+  }
+}
+
+/**
  * Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
  * fixnum convert or cold `rt_b_f64` + unbox).
  */
@@ -4024,8 +4058,14 @@ function xaAirH2lLowerRtNumber(ins, dsts, origArgs, args, facts, src, attrs, val
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
     const bConst = xaAirH2lConstFixnum(nth(1n, args), valtbl, blocks);
     const kfix1 = ((!(bConst === null)) ? true : xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks));
+    const nonStr = (
+      al_bool((!(al_truthy(xaAirH2lOpMayBeKindP(nth(1n, origArgs), kmap, valtbl, blocks, "string"))))) ||
+      al_bool((!(al_truthy(xaAirH2lOpMayBeKindP(nth(1n, args), kmap, valtbl, blocks, "string")))))
+    );
     if (al_truthy(kfix1)) {
       return xaAirH2lEmitF64FromFix(nth(1n, args), bConst, dst, facts, attrs, st0);
+    } else if (al_truthy(nonStr)) {
+      return xaAirH2lEmitF64Num(nth(1n, args), dst, facts, attrs, st0);
     } else if (((!(dst === null)) && al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st0))))) {
       return xaAirH2lEmitF64DynUnboxed(nth(1n, args), dst, st0);
     } else {

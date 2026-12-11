@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 242 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4747,17 +4747,55 @@ pub fn xa_air_l_emit_or_members_br(v: Val, ms: Val, bok: Val, bfail: Val, st: Va
     }
 }
 
+/// Emit a refined `(or "fix" "bigint")` (`int`) guard joining `h.refine fix` and `h.refine bigint` into a
+/// block parameter so H->L multi-pred kind inference proves `"int"` (non-string) without extra runtime checks.
+pub fn xa_air_l_emit_int_retguard(v: Val, st: Val) -> Val {
+    let bf = xa_air_l_fresh_blk("orfx_", st);
+    let bn = xa_air_l_fresh_blk("orn_", tail(bf));
+    let bb = xa_air_l_fresh_blk("orbg_", tail(bn));
+    let bok = xa_air_l_fresh_blk("orok_", tail(bb));
+    let btr = xa_air_l_fresh_blk("ortr_", tail(bok));
+    let vr = xa_air_l_fresh_val("ori_", tail(btr));
+    let kf = xa_air_l_emit1("mgk", "b1", "h.is", vec![vec![sym("imm-kind"), "fix"], vec![sym("var"), v]], tail(vr));
+    let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kf), head(bf), head(bn)), tail(kf));
+    let rf = xa_air_l_emit1("rfx", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), "fix"]], xa_air_l_open_blk(head(bf), None, None, st1));
+    let st2 = xa_air_l_close_blk(xa_air_mk_term(
+        "jump",
+        vec![vec![sym("blk-ref"), head(bok), vec![vec![sym("var"), head(rf)]]]],
+        None,
+        None
+    ), tail(rf));
+    let kb = xa_air_l_emit1("mgk", "b1", "h.is", vec![vec![sym("imm-kind"), "bigint"], vec![sym("var"), v]], xa_air_l_open_blk(head(bn), None, None, st2));
+    let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kb), head(bb), head(btr)), tail(kb));
+    let rb = xa_air_l_emit1("rbg", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", "bigint"]]], xa_air_l_open_blk(head(bb), None, vec!["cold"], st3));
+    let st4 = xa_air_l_close_blk(xa_air_mk_term(
+        "jump",
+        vec![vec![sym("blk-ref"), head(bok), vec![vec![sym("var"), head(rb)]]]],
+        None,
+        None
+    ), tail(rb));
+    let __th_1 = st4;
+    let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
+    let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
+    let __th_4 = xa_air_l_open_blk(head(bok), vec![vec![head(vr), "val", None]], None, __th_3);
+    cons(head(vr), __th_4)
+}
+
 /// Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
 /// The result keeps the unrefined value because each member proves a different kind on its own edge.
 pub fn xa_air_l_emit_or_retguard(v: Val, ms: Val, st: Val) -> Val {
-    let bok = xa_air_l_fresh_blk("orok_", st);
-    let btr = xa_air_l_fresh_blk("ortr_", tail(bok));
-    let r = xa_air_l_emit_or_members_br(v, ms, head(bok), head(btr), tail(btr));
-    let __th_1 = tail(r);
-    let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
-    let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
-    let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
-    cons(v, __th_4)
+    if ((ms == vec!["fix", "bigint"]) || (ms == vec!["bigint", "fix"])) {
+        xa_air_l_emit_int_retguard(v, st)
+    } else {
+        let bok = xa_air_l_fresh_blk("orok_", st);
+        let btr = xa_air_l_fresh_blk("ortr_", tail(bok));
+        let r = xa_air_l_emit_or_members_br(v, ms, head(bok), head(btr), tail(btr));
+        let __th_1 = tail(r);
+        let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
+        let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
+        let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
+        cons(v, __th_4)
+    }
 }
 
 /// Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.

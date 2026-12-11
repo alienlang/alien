@@ -4698,12 +4698,8 @@ pub fn xa_air_l_lower_mod_cmod_opts(cmod: Val, top_fn: Val, opts: Val) -> Val {
         } else {
             let fns0 = head(tail(lr));
             let data = tail(tail(lr));
-            let fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map);
-            let mattrs = if al_truthy(&(has_ext)) {
-                vec!["target-independent", "privileged"]
-            } else {
-                vec!["target-independent"]
-            };
+            let fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, None), cmod, tfn, cb_map);
+            let mattrs = vec!["target-independent"];
             xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
         }
     }
