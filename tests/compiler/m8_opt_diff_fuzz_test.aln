@@ -421,7 +421,36 @@
         "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
         "tools/alien_cli/xa_cli_compile.aln" "tools/alien_cli/xa_cli_compile_b.aln"))
 
-;; Entry point: verify headroom splits and run all 10 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Suite 11: IPA len-is/range/plist, tagged-IV unboxing (pos/neg step, neg index, dead bp), sv-nomv MV & spilled f64 storex.
+(def- suite-ipa-uiv-svnm-src () -> str
+  (cat
+    "(def mv-prod ((n i64))\n"
+    "  (if (fx<= n 0) (values 10 20 30) (mv-prod (fx- n 1))))\n"
+    "(def- clean-rec ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (clean-rec (fx- n 1) (fx+ acc n))))\n"
+    "(def outer-mv-clean ((n i64))\n"
+    "  (let* ((a (mv-prod 2)) (b (clean-rec n 0))) (fx+ a b)))\n"
+    "(def- uiv-neg-idx ((v u8-vec) (dead i64) (i i64) (lim i64) (step i64) (acc i64)) -> i64\n"
+    "  (if (fx> i lim) acc (uiv-neg-idx v dead (fx+ i step) lim step (fx+ acc (u8-vec-ref v (fx- i 1))))))\n"
+    "(def- uiv-down ((v u8-vec) (i i64) (lim i64) (step i64) (acc i64)) -> i64\n"
+    "  (if (fx< i lim) acc (uiv-down v (fx+ i step) lim step (fx+ acc (u8-vec-ref v (fx- i 1))))))\n"
+    "(def- sum-imp (xs (acc i64)) -> i64\n"
+    "  (if (pairp xs) (sum-imp (cdr xs) (fx+ acc (car xs))) (if (null xs) acc (fx+ acc xs))))\n"
+    "(def- spill-f64-storex ((f (fn (f64-vec) f64)) (x f64-vec) (j i64) (v f64) (f0 f64)) -> f64\n"
+    "  (if (f64= v (f64-vec-ref x j)) f0 (f (f64-vec-set (f64-vec-scale x 1.0) j v))))\n"
+    "(def- pick0 ((v f64-vec)) -> f64 (f64-vec-ref v 0))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((v0 (u8-vec-set (u8-vec-make 32 3) 31 77))\n"
+    "         (r1 (bind (a b c) (outer-mv-clean 10) (if (and (null b) (null c)) a -1)))\n"
+    "         (r2 (fx+ (uiv-neg-idx v0 11 0 10 2 0) (uiv-neg-idx v0 22 0 10 3 0)))\n"
+    "         (r3 (fx+ (uiv-down v0 32 1 -2 0) (uiv-down v0 32 5 -3 0)))\n"
+    "         (r4 (sum-imp (cons 1 (cons 2 3)) 0))\n"
+    "         (fx (f64-vec-from-list (list 1.0 2.0)))\n"
+    "         (r5 (int (spill-f64-storex pick0 fx 0 9.0 7.0))))\n"
+    "    (print (cat \"IPAUIV:\" (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4) \":\" (str r5)))\n"
+    "    0))\n"))
+
+;; Entry point: verify headroom splits and run all 11 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -441,7 +470,8 @@
              (fh (run-diff-suite alien tdir "loop_simd_fp" (suite-loop-fp-src) "LOOPFP:2:1:5820:-1869624:156200" t qemu node))
              (fi (run-diff-suite alien tdir "tco_hamt_gc" (suite-tco-hamt-src) "TCOGC:4.5:4.5:200:199:568820:33675" t qemu node))
              (fj (run-diff-suite alien tdir "bytes_simd_edge" (suite-bytes-simd-src) "BYTES:18278164" t qemu node))
-             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd)))) (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi fj)))))))
+             (fk (run-diff-suite alien tdir "ipa_uiv_svnm" (suite-ipa-uiv-svnm-src) "IPAUIV:65:178:226:6:9" t qemu node))
+             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd)))) (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj fk))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
