@@ -8975,6 +8975,16 @@ static inline void rt_fp4_lt_shutdown(void *vst) {
     if (!st || !st->fp4_lt_state) return;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     if (st->cublaslt && st->cublaslt->handle) {
+#if defined(__linux__)
+        if (!st->cu.is_mock && st->cublaslt->destroy) {
+            Dl_info dli;
+            memset(&dli, 0, sizeof(dli));
+            if (dladdr((void *)(uintptr_t)st->cublaslt->destroy, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+                void *pin = dlopen(dli.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+                if (pin) dlclose(pin);
+            }
+        }
+#endif
         for (int i = 0; i < RT_FP4_LT_CACHE_SIZE; ++i)
             rt_fp4_entry_destroy(st->cublaslt, &fs->cache[i]);
         if (fs->pref) { st->cublaslt->pref_destroy(fs->pref); fs->pref = NULL; }
@@ -9268,8 +9278,8 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                     (void)st->cu.cuStreamSynchronize(st->cu.stream);
                 }
                 double flops = 2.0 * (double)key->m * (double)key->n * (double)key->k;
-                int probe_rep = (flops <= 5.0e11) ? 4 : ((flops <= 2.0e12) ? 2 : 1);
-                int n_rep = (flops <= 5.0e11) ? 8 : ((flops <= 2.0e12) ? 4 : 2);
+                int probe_rep = (flops <= 5.0e11) ? 8 : ((flops <= 2.0e12) ? 2 : 1);
+                int n_rep = (flops <= 5.0e11) ? 24 : ((flops <= 2.0e12) ? 4 : 2);
                 uint64_t deadline = rt_fp4_now_ns() + RT_FP4_LT_TUNE_BUDGET_NS;
                 float best_ms = 1e30f;
                 for (int i = 0; i < cnt; ++i) {
