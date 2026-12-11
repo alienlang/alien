@@ -2100,6 +2100,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list("rt_acr_uring_handoff_locked", al_list("i64"), al_list("i64")),
     al_list("rt_acr_uring_batch_wait_locked", al_list("i64", "i64", "i64", "i64"), nullptr),
     al_list("rt_acr_uring_spin", al_list("i64", "i64"), nullptr),
+    al_list("rt_acr_uring_repoll", al_list("i64", "i64", "i64"), al_list("i64")),
     al_list("rt_acr_uring_peer_locked", al_list("i64", "i64"), al_list("i64")),
     al_list("rt_acr_uring_inline_poll", al_list("i64", "i64", "i64", "i64"), al_list("i64")),
     al_list("rt_acr_reactor_cache_edge_locked", al_list("i64", "i64", "i64"), nullptr),
@@ -2160,6 +2161,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list(
       "rt_acr_reactor_epoll_repoll",
       al_list("i64", "i64", "i64", "i64"),
+      al_list("i64")
+    ),
+    al_list(
+      "rt_acr_reactor_arm_rel_idle",
+      al_list("i64", "i64", "i64", "i64", "i64"),
       al_list("i64")
     ),
     al_list(
@@ -2285,6 +2291,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list("rt_acr_tcp_read", al_list("val", "val", "val"), al_list("val")),
     al_list("rt_acr_tcp_read_stk", al_list("val", "val", "val"), al_list("val")),
     al_list("rt_acr_tcp_read_pinned", al_list("i64", "i64", "i64", "i64"), al_list("val")),
+    al_list("rt_acr_upb_read_pinned", al_list("i64", "i64", "i64", "i64"), al_list("val")),
     al_list("rt_acr_tcp_read_core", al_list("val", "val", "val", "i64"), al_list("val")),
     al_list("rt_acr_tcp_rbuf", nullptr, al_list("i64")),
     al_list("rt_acr_tcp_peer_format", al_list("val", "i64", "i64", "i64"), al_list("val")),

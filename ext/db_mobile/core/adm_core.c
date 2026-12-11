@@ -198,6 +198,26 @@ typedef enum AdmDbState {
     ADM_DB_POISONED = 5
 } AdmDbState;
 
+typedef struct AdmSealSegEntry {
+    char name[64];
+    int64_t kind;
+    uint64_t expected_len;
+} AdmSealSegEntry;
+
+typedef struct AdmMappedSegEntry {
+    uint8_t map_kind; /* 0 = manifest seg, 1 = vec import copy, 2 = vec import external */
+    char name[96];
+    char stage_name[96];
+    int64_t sid;
+    size_t byte_len;
+    int64_t slot_tok;
+} AdmMappedSegEntry;
+
+typedef struct AdmVecHeapEntry {
+    int64_t sid;
+    uint64_t retained_bytes;
+} AdmVecHeapEntry;
+
 struct AdmDbHandle {
     AdmShell *shell;
     AdmStoreHandle store_h;
@@ -244,12 +264,9 @@ struct AdmDbHandle {
         uint64_t replay_end_lsn;
     } seal_logs[ADM_MAX_LOGS];
     uint32_t seal_log_count;
-    struct {
-        char name[64];
-        int64_t kind;
-        uint64_t expected_len;
-    } seal_segs[ADM_MAX_SEG_META];
+    AdmSealSegEntry *seal_segs;
     uint32_t seal_seg_count;
+    uint32_t seal_seg_cap;
 
     /* R2 POSIX mmap ext-bytes host state (active only in R1 direct mode when mmap_enabled). */
     bool mmap_active;
@@ -257,21 +274,13 @@ struct AdmDbHandle {
     int32_t mmap_override;
     uint64_t db_incarnation_tag;
     uint64_t vec_import_seq;
-    struct {
-        uint8_t map_kind; /* 0 = manifest seg, 1 = vec import copy, 2 = vec import external */
-        char name[96];
-        char stage_name[96];
-        int64_t sid;
-        size_t byte_len;
-        int64_t slot_tok;
-    } mapped_segs[ADM_MAX_SEG_META];
+    AdmMappedSegEntry *mapped_segs;
+    uint32_t mapped_seg_cap;
     _Atomic uint32_t mapped_seg_count;
     /* Per-SID heap-fallback vector memory accounting (Sol #4). */
-    struct {
-        int64_t sid;
-        uint64_t retained_bytes;
-    } vec_heap_sids[ADM_MAX_SEG_META];
+    AdmVecHeapEntry *vec_heap_sids;
     uint32_t vec_heap_count;
+    uint32_t vec_heap_cap;
     uint64_t vec_heap_retained_bytes;
     uint64_t vec_heap_extra_reserved;
     _Atomic uint64_t ckpt_state; /* bit0=cancel, bit1=publishing, bits2..63=generation */
@@ -1274,9 +1283,51 @@ static int32_t vec_revoke_token_and_cleanup(AdmDbHandle *db, int64_t slot_tok,
     return ADM_OK;
 }
 
+static void db_free_dyn_tables(AdmDbHandle *db) {
+    if (db == NULL) return;
+    free(db->seal_segs);
+    db->seal_segs = NULL;
+    db->seal_seg_count = 0u;
+    db->seal_seg_cap = 0u;
+    free(db->mapped_segs);
+    db->mapped_segs = NULL;
+    db->mapped_seg_cap = 0u;
+    atomic_store_explicit(&db->mapped_seg_count, 0u, memory_order_relaxed);
+    free(db->vec_heap_sids);
+    db->vec_heap_sids = NULL;
+    db->vec_heap_count = 0u;
+    db->vec_heap_cap = 0u;
+}
+
+static bool db_ensure_mapped_cap(AdmDbHandle *db, uint32_t need) {
+    if (need > ADM_MAX_SEG_META) return false;
+    if (need <= db->mapped_seg_cap) return true;
+    uint32_t ncap = (db->mapped_seg_cap == 0u) ? 8u : (db->mapped_seg_cap * 2u);
+    while (ncap < need) ncap *= 2u;
+    if (ncap > ADM_MAX_SEG_META) ncap = ADM_MAX_SEG_META;
+    AdmMappedSegEntry *p = (AdmMappedSegEntry *)realloc(db->mapped_segs, (size_t)ncap * sizeof(*p));
+    if (p == NULL) return false;
+    db->mapped_segs = p;
+    db->mapped_seg_cap = ncap;
+    return true;
+}
+
+static bool db_ensure_seal_seg_cap(AdmDbHandle *db, uint32_t need) {
+    if (need > ADM_MAX_SEG_META) return false;
+    if (need <= db->seal_seg_cap) return true;
+    uint32_t ncap = (db->seal_seg_cap == 0u) ? 8u : (db->seal_seg_cap * 2u);
+    while (ncap < need) ncap *= 2u;
+    if (ncap > ADM_MAX_SEG_META) ncap = ADM_MAX_SEG_META;
+    AdmSealSegEntry *p = (AdmSealSegEntry *)realloc(db->seal_segs, (size_t)ncap * sizeof(*p));
+    if (p == NULL) return false;
+    db->seal_segs = p;
+    db->seal_seg_cap = ncap;
+    return true;
+}
+
 /* Heap-fallback per-SID vector memory accounting helpers (Sol #4). */
 static uint64_t vec_heap_find_bytes(const AdmDbHandle *db, int64_t sid) {
-    if (db == NULL) return 0u;
+    if (db == NULL || db->vec_heap_sids == NULL) return 0u;
     for (uint32_t i = 0u; i < db->vec_heap_count; i++) {
         if (db->vec_heap_sids[i].sid == sid) {
             return db->vec_heap_sids[i].retained_bytes;
@@ -1286,7 +1337,7 @@ static uint64_t vec_heap_find_bytes(const AdmDbHandle *db, int64_t sid) {
 }
 
 static void vec_heap_drop_sid(AdmDbHandle *db, int64_t sid) {
-    if (db == NULL || db->shell == NULL) return;
+    if (db == NULL || db->shell == NULL || db->vec_heap_sids == NULL) return;
     for (uint32_t i = 0u; i < db->vec_heap_count; i++) {
         if (db->vec_heap_sids[i].sid == sid) {
             uint64_t old_b = db->vec_heap_sids[i].retained_bytes;
@@ -1309,10 +1360,23 @@ static void vec_heap_drop_sid(AdmDbHandle *db, int64_t sid) {
     }
 }
 
+static bool db_ensure_vec_heap_cap(AdmDbHandle *db, uint32_t need) {
+    if (need > ADM_MAX_SEG_META) return false;
+    if (need <= db->vec_heap_cap) return true;
+    uint32_t ncap = (db->vec_heap_cap == 0u) ? 8u : (db->vec_heap_cap * 2u);
+    while (ncap < need) ncap *= 2u;
+    if (ncap > ADM_MAX_SEG_META) ncap = ADM_MAX_SEG_META;
+    AdmVecHeapEntry *p = (AdmVecHeapEntry *)realloc(db->vec_heap_sids, (size_t)ncap * sizeof(*p));
+    if (p == NULL) return false;
+    db->vec_heap_sids = p;
+    db->vec_heap_cap = ncap;
+    return true;
+}
+
 static bool vec_heap_record_sid(AdmDbHandle *db, int64_t sid, uint64_t new_b) {
     if (db == NULL) return false;
     vec_heap_drop_sid(db, sid);
-    if (db->vec_heap_count >= ADM_MAX_SEG_META) {
+    if (db->vec_heap_count >= ADM_MAX_SEG_META || !db_ensure_vec_heap_cap(db, db->vec_heap_count + 1u)) {
         return false;
     }
     db->vec_heap_sids[db->vec_heap_count].sid = sid;
@@ -1497,7 +1561,8 @@ static int64_t ext_cb_map_register_attach(AdmShell *sh, void *varg) {
 static bool db_record_mapped_entry(AdmDbHandle *db, uint8_t map_kind, const char *name,
                                    const char *stage_name, int64_t sid, size_t byte_len, int64_t slot_tok) {
     uint32_t cur_n = (db != NULL) ? atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) : 0u;
-    if (db == NULL || name == NULL || slot_tok <= 0 || cur_n >= ADM_MAX_SEG_META) {
+    if (db == NULL || name == NULL || slot_tok <= 0 || cur_n >= ADM_MAX_SEG_META ||
+        !db_ensure_mapped_cap(db, cur_n + 1u)) {
         return false;
     }
     uint32_t idx = cur_n;
@@ -3347,29 +3412,35 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
             s1_alloc = NULL;
             n1 = 0u;
         }
-        if (s0_alloc == NULL) {
-            s0_alloc = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
+        bool fast_single_cached = (seal_cfg == NULL) &&
+            ((s0_alloc != NULL && n0 == ADM_ADMN_SLOT_BYTES && s1_alloc == NULL) ||
+             (s1_alloc != NULL && n1 == ADM_ADMN_SLOT_BYTES && s0_alloc == NULL));
+        if (!fast_single_cached) {
             if (s0_alloc == NULL) {
-                free(s1_alloc);
-                st = ADM_ERR_CAPACITY_EXCEEDED;
-                goto fail_open;
+                s0_alloc = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
+                if (s0_alloc == NULL) {
+                    free(s1_alloc);
+                    st = ADM_ERR_CAPACITY_EXCEEDED;
+                    goto fail_open;
+                }
+                (void)adm_store_handle_read_file(h, "manifest.0", 0u, s0_alloc + ADM_SLOT_FRAME_HEAD,
+                                                 ADM_ADMN_SLOT_BYTES, &n0);
             }
-            (void)adm_store_handle_read_file(h, "manifest.0", 0u, s0_alloc + ADM_SLOT_FRAME_HEAD,
-                                             ADM_ADMN_SLOT_BYTES, &n0);
-        }
-        if (s1_alloc == NULL) {
-            s1_alloc = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
             if (s1_alloc == NULL) {
-                free(s0_alloc);
-                st = ADM_ERR_CAPACITY_EXCEEDED;
-                goto fail_open;
+                s1_alloc = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
+                if (s1_alloc == NULL) {
+                    free(s0_alloc);
+                    st = ADM_ERR_CAPACITY_EXCEEDED;
+                    goto fail_open;
+                }
+                (void)adm_store_handle_read_file(h, "manifest.1", 0u, s1_alloc + ADM_SLOT_FRAME_HEAD,
+                                                 ADM_ADMN_SLOT_BYTES, &n1);
             }
-            (void)adm_store_handle_read_file(h, "manifest.1", 0u, s1_alloc + ADM_SLOT_FRAME_HEAD,
-                                             ADM_ADMN_SLOT_BYTES, &n1);
         }
-        uint8_t *s0 = s0_alloc + ADM_SLOT_FRAME_HEAD;
-        uint8_t *s1 = s1_alloc + ADM_SLOT_FRAME_HEAD;
-        bool any_sealed = seal_slot_is_sealed(s0, n0) || seal_slot_is_sealed(s1, n1);
+        uint8_t *s0 = (s0_alloc != NULL) ? (s0_alloc + ADM_SLOT_FRAME_HEAD) : NULL;
+        uint8_t *s1 = (s1_alloc != NULL) ? (s1_alloc + ADM_SLOT_FRAME_HEAD) : NULL;
+        bool any_sealed = (s0 != NULL && seal_slot_is_sealed(s0, n0)) ||
+                          (s1 != NULL && seal_slot_is_sealed(s1, n1));
         if (seal_cfg == NULL) {
             if (any_sealed) {
                 free(s0_alloc);
@@ -3377,11 +3448,17 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 st = ADM_ERR_UNSUPPORTED_PROFILE;
                 goto fail_open;
             }
-            if (n0 == ADM_ADMN_SLOT_BYTES) slot0_r1 = adm_get_le16(s0 + 18u);
-            if (n1 == ADM_ADMN_SLOT_BYTES) slot1_r1 = adm_get_le16(s1 + 18u);
+            if (s0 != NULL && n0 == ADM_ADMN_SLOT_BYTES) slot0_r1 = adm_get_le16(s0 + 18u);
+            if (s1 != NULL && n1 == ADM_ADMN_SLOT_BYTES) slot1_r1 = adm_get_le16(s1 + 18u);
             AdmSlotHeader sh0, sh1;
-            bool ok0 = (n0 == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(s0, n0, &sh0) == ADM_OK);
-            bool ok1 = (n1 == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(s1, n1, &sh1) == ADM_OK);
+            bool ok0 = false, ok1 = false;
+            if (fast_single_cached) {
+                ok0 = (s0 != NULL);
+                ok1 = (s1 != NULL);
+            } else {
+                ok0 = (s0 != NULL && n0 == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(s0, n0, &sh0) == ADM_OK);
+                ok1 = (s1 != NULL && n1 == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(s1, n1, &sh1) == ADM_OK);
+            }
             bool sent_single = false;
             static const uint8_t zhdr16[16] = {0};
             if ((ok0 && !ok1) || (ok0 && ok1 && sh0.generation > sh1.generation)) {
@@ -3418,14 +3495,32 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 st = engine_send_op_preframed(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
             }
             if (st != ADM_OK && st != ADM_ERR_POISONED && sent_single) {
-                /* Higher-generation slot failed semantic admn-decode; retry with both slots for fallback parity. */
-                body.len = 0u;
-                body.oom = false;
-                abuf_put(&body, zhdr16, 16u);
-                mv_put_list(&body, 2u);
-                mv_put_bytes(&body, s0, n0);
-                mv_put_bytes(&body, s1, n1);
-                st = engine_send_op_preframed(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
+                /* Higher-generation slot failed semantic admn-decode; lazily load other slot if omitted and retry. */
+                if (s0_alloc == NULL) {
+                    s0_alloc = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
+                    if (s0_alloc != NULL) {
+                        s0 = s0_alloc + ADM_SLOT_FRAME_HEAD;
+                        (void)adm_store_handle_read_file(h, "manifest.0", 0u, s0, ADM_ADMN_SLOT_BYTES, &n0);
+                        if (n0 == ADM_ADMN_SLOT_BYTES) slot0_r1 = adm_get_le16(s0 + 18u);
+                    }
+                }
+                if (s1_alloc == NULL) {
+                    s1_alloc = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
+                    if (s1_alloc != NULL) {
+                        s1 = s1_alloc + ADM_SLOT_FRAME_HEAD;
+                        (void)adm_store_handle_read_file(h, "manifest.1", 0u, s1, ADM_ADMN_SLOT_BYTES, &n1);
+                        if (n1 == ADM_ADMN_SLOT_BYTES) slot1_r1 = adm_get_le16(s1 + 18u);
+                    }
+                }
+                if (s0 != NULL && s1 != NULL) {
+                    body.len = 0u;
+                    body.oom = false;
+                    abuf_put(&body, zhdr16, 16u);
+                    mv_put_list(&body, 2u);
+                    mv_put_bytes(&body, s0, n0);
+                    mv_put_bytes(&body, s1, n1);
+                    st = engine_send_op_preframed(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
+                }
             }
             free(s0_alloc);
             free(s1_alloc);
@@ -3547,6 +3642,11 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 goto fail_open;
             }
             if (db->seal_seg_count < ADM_MAX_SEG_META) {
+                if (!db_ensure_seal_seg_cap(db, db->seal_seg_count + 1u)) {
+                    free(resp);
+                    st = ADM_ERR_CAPACITY_EXCEEDED;
+                    goto fail_open;
+                }
                 uint32_t idx = db->seal_seg_count++;
                 memcpy(db->seal_segs[idx].name, ename, enamelen);
                 db->seal_segs[idx].name[enamelen] = '\0';
@@ -3584,7 +3684,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         uint8_t adp_cls = (h->dur_mode == ADM_DUR_MODE_NONE)
             ? ADM_DUR_CLASS_NONE
             : adm_store_detect_class(&shell->store);
-        uint64_t free_b = adm_store_free_space(&shell->store);
+        uint64_t free_b = h->writable ? adm_store_free_space(&shell->store) : 0u;
         if (free_b > ADM_U60_MAX) {
             free_b = ADM_U60_MAX;
         }
@@ -3834,62 +3934,77 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
             max_raw = (fk == 1) ? (uint64_t)ADM_ADME_MAX_LOG_BYTES : (uint64_t)ADM_ADME_MAX_SEG_BYTES;
         }
         uint64_t fsz = 0u;
-        st = (int32_t)adm_store_handle_file_size(h, req_files[i], &fsz);
-        if (st != ADM_OK || fsz > max_raw) {
-            st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
-            goto fail_open;
-        }
-        /* Fast zero-copy POSIX mmap path for immutable plaintext ADRS/ADMF segments in R1 direct mode. */
+        bool have_fsz = false;
+        /* Fast zero-copy POSIX mmap path for immutable plaintext ADRS/ADMF segments in R1 direct mode
+         * (skip redundant pre-stat when manifest already supplied exact expected_len; mmap fstats & checks exact size). */
         if (fk == 0 && db->mmap_active && !db->sealed &&
             atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) < ADM_MAX_SEG_META &&
-            (skind == ADM_SEG_KIND_ROWS || skind == ADM_SEG_KIND_SEARCH) &&
-            fsz >= ADM_ADMS_MIN_BYTES && fsz <= max_raw) {
-            bool want_random = false;
-#ifdef ADM_ENABLE_TEST_HOOKS
-            const char *force_rand_env = getenv("ADM_BENCH_MADV_RANDOM");
-            want_random = (skind == ADM_SEG_KIND_ROWS && force_rand_env != NULL && force_rand_env[0] == '1');
-#endif
-            int mmap_kind = (int)skind | (v2_rows_cap ? ADM_MMAP_FLAG_V2_CAP : 0) |
-                            (want_random ? ADM_MMAP_FLAG_RANDOM : 0);
-            ExtMapAttachArg marg;
-            memset(&marg, 0, sizeof(marg));
-            marg.store_h = h;
-            marg.engine_handle = eh;
-            marg.seg_name = req_files[i];
-            marg.expected_len = (exp_len > 0u) ? exp_len : fsz;
-            marg.seg_kind = mmap_kind;
-            marg.owner_tag = db->db_incarnation_tag;
-            marg.is_ckpt_attach = false;
-            int64_t mrc = 0;
-            int32_t est = shell_call_ext(shell, ext_cb_map_register_attach, &marg, &mrc);
-            if (est != ADM_OK || marg.out_status == ADM_ERR_POISONED || shell->trapped) {
-                st = (est != ADM_OK) ? est : ADM_ERR_POISONED;
-                goto fail_open;
-            }
-            if (marg.out_status == ADM_OK && marg.out_slot_tok > 0) {
-                if (!db_record_mapped_seg(db, req_files[i], marg.out_slot_tok)) {
-                    ExtRevokeOneArg rarg;
-                    rarg.slot_tok = marg.out_slot_tok;
-                    int64_t rrc = -1;
-                    int32_t rst = shell_call_ext(shell, ext_cb_unpin_and_revoke, &rarg, &rrc);
-                    if (rst != ADM_OK || rrc != 0) {
-                        unmap_quarantine_mark(db->store_h.enc_name, db->store_h.ed_id);
-                        adm_store_mark_unmap_quarantine(&shell->store, db->store_h.enc_name, db->store_h.ed_id);
-                        st = ADM_ERR_UNMAP_FAILED;
-                        goto fail_open;
-                    }
-                    st = ADM_ERR_CAPACITY_EXCEEDED;
+            (skind == ADM_SEG_KIND_ROWS || skind == ADM_SEG_KIND_SEARCH)) {
+            uint64_t map_len = exp_len;
+            if (map_len == 0u) {
+                st = (int32_t)adm_store_handle_file_size(h, req_files[i], &fsz);
+                if (st != ADM_OK || fsz > max_raw) {
+                    st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
                     goto fail_open;
                 }
-                any_non_inline = true;
-                continue;
+                have_fsz = true;
+                map_len = fsz;
             }
-            if (marg.out_status == ADM_ERR_CORRUPT || marg.out_status == ADM_ERR_UNMAP_FAILED ||
-                marg.out_status == ADM_ERR_UNSUPPORTED_PROFILE) {
-                st = marg.out_status;
+            if (map_len >= ADM_ADMS_MIN_BYTES && map_len <= max_raw) {
+                bool want_random = false;
+#ifdef ADM_ENABLE_TEST_HOOKS
+                const char *force_rand_env = getenv("ADM_BENCH_MADV_RANDOM");
+                want_random = (skind == ADM_SEG_KIND_ROWS && force_rand_env != NULL && force_rand_env[0] == '1');
+#endif
+                int mmap_kind = (int)skind | (v2_rows_cap ? ADM_MMAP_FLAG_V2_CAP : 0) |
+                                (want_random ? ADM_MMAP_FLAG_RANDOM : 0);
+                ExtMapAttachArg marg;
+                memset(&marg, 0, sizeof(marg));
+                marg.store_h = h;
+                marg.engine_handle = eh;
+                marg.seg_name = req_files[i];
+                marg.expected_len = map_len;
+                marg.seg_kind = mmap_kind;
+                marg.owner_tag = db->db_incarnation_tag;
+                marg.is_ckpt_attach = false;
+                int64_t mrc = 0;
+                int32_t est = shell_call_ext(shell, ext_cb_map_register_attach, &marg, &mrc);
+                if (est != ADM_OK || marg.out_status == ADM_ERR_POISONED || shell->trapped) {
+                    st = (est != ADM_OK) ? est : ADM_ERR_POISONED;
+                    goto fail_open;
+                }
+                if (marg.out_status == ADM_OK && marg.out_slot_tok > 0) {
+                    if (!db_record_mapped_seg(db, req_files[i], marg.out_slot_tok)) {
+                        ExtRevokeOneArg rarg;
+                        rarg.slot_tok = marg.out_slot_tok;
+                        int64_t rrc = -1;
+                        int32_t rst = shell_call_ext(shell, ext_cb_unpin_and_revoke, &rarg, &rrc);
+                        if (rst != ADM_OK || rrc != 0) {
+                            unmap_quarantine_mark(db->store_h.enc_name, db->store_h.ed_id);
+                            adm_store_mark_unmap_quarantine(&shell->store, db->store_h.enc_name, db->store_h.ed_id);
+                            st = ADM_ERR_UNMAP_FAILED;
+                            goto fail_open;
+                        }
+                        st = ADM_ERR_CAPACITY_EXCEEDED;
+                        goto fail_open;
+                    }
+                    any_non_inline = true;
+                    continue;
+                }
+                if (marg.out_status == ADM_ERR_CORRUPT || marg.out_status == ADM_ERR_UNMAP_FAILED ||
+                    marg.out_status == ADM_ERR_UNSUPPORTED_PROFILE) {
+                    st = marg.out_status;
+                    goto fail_open;
+                }
+                /* VA cap full / ENOMEM / register table full: fall back transparently to bounded chunked load. */
+            }
+        }
+        if (!have_fsz) {
+            st = (int32_t)adm_store_handle_file_size(h, req_files[i], &fsz);
+            if (st != ADM_OK || fsz > max_raw) {
+                st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
                 goto fail_open;
             }
-            /* VA cap full / ENOMEM / register table full: fall back transparently to bounded chunked load. */
         }
         /* Bounded <= 1 MiB OP-LOAD-CHUNK path for plaintext segments > 1 MiB (supports up to 67,108,948 B). */
         if (fk == 0 && !db->sealed && fsz > ADM_LOAD_CHUNK_BYTES) {
@@ -4298,6 +4413,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         adm_store_handle_close(&db->store_h);
         admit_release(shell, 1u, db->reserved_bytes);
         pthread_mutex_destroy(&db->op_mu);
+        db_free_dyn_tables(db);
         free(db);
         return reg_st;
     }
@@ -4321,6 +4437,7 @@ fail_open:
     adm_store_handle_close(&db->store_h);
     admit_release(shell, 1u, db->reserved_bytes);
     pthread_mutex_destroy(&db->op_mu);
+    db_free_dyn_tables(db);
     free(db);
     return st;
 }
@@ -6972,6 +7089,7 @@ int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t 
     }
     pthread_mutex_unlock(&sh->adm_mu);
     pthread_mutex_destroy(&h->op_mu);
+    db_free_dyn_tables(h);
     free(h);
 
     if (flush_lost) {
@@ -7388,8 +7506,13 @@ int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const c
     bool want_mmap = sh->use_r1_direct &&
         (h->sealed ? (h->mmap_override != 2 && atomic_load_explicit(&sh->mmap_enabled, memory_order_acquire))
                    : h->mmap_active);
-    /* Pre-reserve a free tracking slot BEFORE mapping/registering (even on sid replacement). */
-    if (want_mmap && atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) >= ADM_MAX_SEG_META) {
+    /* Pre-reserve free tracking capacity BEFORE mapping/staging or committing to engine (eliminates post-commit OOM). */
+    uint32_t cur_mapped_n = atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed);
+    if (want_mmap && (cur_mapped_n >= ADM_MAX_SEG_META || !db_ensure_mapped_cap(h, cur_mapped_n + 1u))) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    if (!db_ensure_vec_heap_cap(h, h->vec_heap_count + 1u)) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_CAPACITY_EXCEEDED;
     }

@@ -1,7 +1,8 @@
-// [Alien pure view (js) | 25 fns, 2 structs | 15 effectful]
+// [Alien pure view (js) | 31 fns, 2 structs | 19 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m, k) { const out = new Map(m); out.delete(k); return out; }
 function cons(a, b) { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
@@ -54,7 +55,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_client
 
-// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex, httppoolidle, pool-expire-entries, pool-idle-count, pool-expire-idle, pool-exchange, pool-pop-live, pool-headers-safe-p
 
 // import acr_net as net
 
@@ -849,6 +850,91 @@ function acr_http_client__respExBody(s, rest, method, dl, maxBody, ver, status, 
       ),
       dlresRest(br),
       dlresSrc(br)
+    );
+  }
+}
+
+/** Each origin has a bounded list of truly idle sockets with monotonic expiries. */
+/** @typedef {ReadonlyMap<string, readonly [bigint, bigint][]>} AcrHttpClient__HttpPoolIdle */
+
+/** Closes expired entries without probing TCP or waiting for network activity. */
+/** @param {readonly [bigint, bigint][]} entries @param {bigint} now @param {boolean} stop @caps !io @returns {readonly [bigint, bigint][]} */
+function acr_http_client__poolExpireEntries(entries, now, stop) {
+  if ((entries === null)) {
+    return null;
+  } else if ((al_truthy(stop) || (tail(head(entries)) <= now))) {
+    net.acrTcpClose(head(head(entries)));
+    return acr_http_client__poolExpireEntries(tail(entries), now, stop);
+  } else {
+    return cons(head(entries), acr_http_client__poolExpireEntries(tail(entries), now, stop));
+  }
+}
+
+/** Counts sockets rather than origins for the public idle statistic. */
+/** @param {AcrHttpClient__HttpPoolIdle} idle @param {readonly string[]} keys @returns {bigint} */
+function acr_http_client__poolIdleCount(idle, keys) {
+  if ((keys === null)) {
+    return 0n;
+  } else {
+    return al_wrap((al_len((idle.get(head(keys)) ?? null)) + acr_http_client__poolIdleCount(idle, tail(keys))));
+  }
+}
+
+/** Releases expired sockets during a sweep, or all sockets on graceful stop. */
+/** @param {AcrHttpClient__HttpPoolIdle} idle @param {readonly string[]} keys @param {bigint} nowNs @param {boolean} stop @caps !io @returns {AcrHttpClient__HttpPoolIdle} */
+function acr_http_client__poolExpireIdle(idle, keys, nowNs, stop) {
+  if ((keys === null)) {
+    return idle;
+  } else {
+    const key = head(keys);
+    const entries = acr_http_client__poolExpireEntries((idle.get(key) ?? null), nowNs, stop);
+    return acr_http_client__poolExpireIdle(((entries === null) ? mapDel(idle, key) : mapPut(idle, key, entries)), tail(keys), nowNs, stop);
+  }
+}
+
+/** Reports write completion separately so stale-cache failures are not counted as hits. */
+/** @param {bigint} fd @param {string} wire @param {string} method @param {bigint} timeoutMs @caps !io @returns {[(AcrHttpClient__HttpClientResp | null), boolean, boolean]} */
+function acr_http_client__poolExchange(fd, wire, method, timeoutMs) {
+  const __xar_t18_tmp304 = net.acrTcpWriteOpt(fd, wire, timeoutMs);
+  if ((__xar_t18_tmp304 === null)) {
+    return [null, null, null];
+  } else {
+    const nw = __xar_t18_tmp304;
+    if ((nw === al_len(wire))) {
+      const result = acr_http_client__readHttpResponseLoop(fd, "", method, timeoutMs, 16n);
+      return [head(result), tail(result), true];
+    } else {
+      return [null, null, null];
+    }
+  }
+}
+
+/** Pops the first non-expired idle socket for an origin, closing any expired entries found. */
+/** @param {readonly [bigint, bigint][]} entries @param {bigint} now @caps !io @returns {[(bigint | null), readonly [bigint, bigint][]]} */
+function acr_http_client__poolPopLive(entries, now) {
+  if ((entries === null)) {
+    return cons(null, null);
+  } else if ((tail(head(entries)) <= now)) {
+    net.acrTcpClose(head(head(entries)));
+    return acr_http_client__poolPopLive(tail(entries), now);
+  } else {
+    return cons(head(head(entries)), tail(entries));
+  }
+}
+
+/** Rejects caller-controlled framing and connection headers, including case aliases and lists. */
+/** @template K, U @param {ReadonlyMap<K, U>} headers @param {readonly K[]} keys @returns {boolean} */
+function acr_http_client__poolHeadersSafeP(headers, keys) {
+  if ((keys === null)) {
+    return true;
+  } else {
+    const name = httpAsciiLower(httpTrimOws(al_str(head(keys))));
+    return (
+      (!(al_equal(name, "transfer-encoding") ||
+        al_equal(name, "content-length") ||
+        al_equal(name, "connection")))
+        ? acr_http_client__poolHeadersSafeP(headers, tail(keys))
+        : null
     );
   }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 134 fns, 4 structs | 37 effectful]
+// [Alien pure view (rust) | 147 fns, 4 structs | 37 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_parse {
-    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl, httprespheaders, status-no-body-p, status-interim-p, valid-http-status, headers-closes-conn-p, hdrs-closes-conn-p, canonical-content-type-line, format-simple-response, format-http-response-parts, stream-head-wire, strip-framing-loop, copy-str-headers
 
     use acr_net as net;
 
@@ -2733,6 +2733,196 @@ pub mod acr_http_parse {
                 }
             }
         }
+    }
+
+    /// Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+    pub type HttpRespHeaders = HashMap<String, Option<AlienVal<(String, Vec<String>)>>>;
+
+    /// Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
+    pub fn status_no_body_p(status: i64) -> bool {
+        (((status >= 100) && (status < 200)) || ((status == 204) || (status == 304)))
+    }
+
+    /// Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+    pub fn status_interim_p(status: i64) -> bool {
+        ((status >= 100) && (status < 200))
+    }
+
+    /// Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200.
+    pub fn valid_http_status(status: i64) -> i64 {
+        if ((status >= 100) && (status <= 999)) {
+            status
+        } else {
+            200
+        }
+    }
+
+    /// Returns t if any header entry in hdrs specifies Connection containing exact token "close".
+    // local
+    fn headers_close_loop<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>) -> bool {
+        if keys.is_none() {
+            None
+        } else {
+            let k0 = head(keys);
+            let name = trim_ows(k0.to_string());
+            if ((name.len() == 10) &&
+                al_truthy(&(eq_ci_slice_p(name, 0, 10, "connection"))) &&
+                al_truthy(&(header_has_token_ci_p(sanitize_hdr_str(hdrs.get(k0).to_string()), "close")))) {
+                true
+            } else {
+                headers_close_loop(hdrs, tail(keys))
+            }
+        }
+    }
+
+    /// Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+    pub fn headers_closes_conn_p<K, U>(hdrs: HashMap<K, U>) -> bool {
+        headers_close_loop(hdrs, map_keys(hdrs))
+    }
+
+    /// Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
+    pub fn hdrs_closes_conn_p(hdrs: HttpRespHeaders) -> bool {
+        if (hdrs.len() > 0) {
+            if (!((hdrs.len() == 1) && hdrs.contains_key("content-type"))) {
+                headers_closes_conn_p(hdrs)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Returns a complete wire line for either built-in media type without converting or sanitizing it.
+    pub fn canonical_content_type_line<U>(ct: U) -> Option<String> {
+        if (ct == "application/json; charset=utf-8") {
+            "content-type: application/json; charset=utf-8\r\n"
+        } else if (ct == "text/plain; charset=utf-8") {
+            "content-type: text/plain; charset=utf-8\r\n"
+        } else {
+            None
+        }
+    }
+
+    /// Small responses can reuse decimal length strings instead of allocating a conversion per write.
+    // local
+    fn body_length_text(size: i64) -> String {
+        if (size < 100) {
+            al_at(vec!["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"], size)
+        } else {
+            size.to_string()
+        }
+    }
+
+    /// Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
+    pub fn format_simple_response(status_line: String, type_line: String, conn_line: String, body: String, body_size: i64, no_body: bool) -> String {
+        if al_truthy(&(no_body)) {
+            concat(status_line, type_line, conn_line)
+        } else {
+            concat(status_line, type_line, "content-length: ", body_length_text(body_size), "\r\n", conn_line, body)
+        }
+    }
+
+    /// Serializes a complete non-chunked HTTP/1.1 response into a single wire string.
+    pub fn format_http_response_parts(status0: i64, hdrs: HttpRespHeaders, body0: String, keep_alive: bool, head_p: bool) -> String {
+        let status = valid_http_status(status0);
+        let no_body = status_no_body_p(status);
+        let body = (if (al_truthy(&(head_p)) || al_truthy(&(no_body))) { "" } else { body0 });
+        let status_line = format_status_line(status);
+        let hlen = hdrs.len();
+        let conn_hdr = if al_truthy(&(keep_alive)) {
+            "connection: keep-alive\r\n\r\n"
+        } else {
+            "connection: close\r\n\r\n"
+        };
+        if (hlen == 0) {
+            format_simple_response(status_line, "", conn_hdr, body, body0.len(), no_body)
+        } else if ((hlen == 1) && hdrs.contains_key("content-type")) {
+            let ct = hdrs.get("content-type");
+            format_simple_response(status_line, {
+                let __xar_t18_tmp529 = canonical_content_type_line(ct);
+                if (__xar_t18_tmp529).is_none() {
+                    concat("content-type: ", sanitize_hdr_str(ct.to_string()), "\r\n")
+                } else {
+                    let line = __xar_t18_tmp529;
+                    line
+                }
+            }, conn_hdr, body, body0.len(), no_body)
+        } else {
+            let keep_cl = al_or((if al_truthy(&(head_p)) { (!al_truthy(&(no_body))) } else { None }), || (status == 304));
+            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None, (!al_truthy(&(keep_cl))), true);
+            let h1 = al_at(ft, 0);
+            let has_cl = al_at(ft, 1);
+            let has_conn = al_at(ft, 2);
+            let has_te = al_at(ft, 3);
+            let h2 = if (al_truthy(&(no_body)) || al_truthy(&(has_cl)) || al_truthy(&(has_te))) {
+                h1
+            } else {
+                cons(concat("content-length: ", body0.len().to_string(), "\r\n"), h1)
+            };
+            let h3 = if al_truthy(&(has_conn)) {
+                h2
+            } else {
+                cons(
+                    (if al_truthy(&(keep_alive)) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }),
+                    h2
+                )
+            };
+            let parts = (if (body.len() > 0) { cons(body, cons("\r\n", h3)) } else { cons("\r\n", h3) });
+            bytes_concat(reverse(parts))
+        }
+    }
+
+    /// Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers.
+    pub fn strip_framing_loop<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>) -> HashMap<K, U> {
+        if keys.is_none() {
+            hdrs
+        } else {
+            let k0 = head(keys);
+            let name = trim_ows(k0.to_string());
+            let n = name.len();
+            let drop = al_or(
+                (if (n == 14) { eq_ci_slice_p(name, 0, 14, "content-length") } else { None }),
+                || al_or(
+                    (if (n == 17) { eq_ci_slice_p(name, 0, 17, "transfer-encoding") } else { None }),
+                    || (if (n == 10) { eq_ci_slice_p(name, 0, 10, "connection") } else { None })
+                )
+            );
+            strip_framing_loop((if al_truthy(&(drop)) { map_del(hdrs, k0) } else { hdrs }), tail(keys))
+        }
+    }
+
+    /// Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+    pub fn copy_str_headers<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        if keys.is_none() {
+            acc
+        } else {
+            let k0 = head(keys);
+            copy_str_headers(hdrs, tail(keys), map_put(acc, k0.to_string(), hdrs.get(k0).to_string()))
+        }
+    }
+
+    /// Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+    pub fn stream_head_wire<K, U>(status: i64, hdrs: HashMap<K, U>, no_body: bool, raw: bool, ka_eff: bool) -> String {
+        let status_line = format_status_line(status);
+        let hdrs_out = (if al_truthy(&(raw)) { strip_framing_loop(hdrs, map_keys(hdrs)) } else { hdrs });
+        let ft = format_headers_tracked(hdrs_out, map_keys(hdrs_out), vec![status_line], None, None, None, None, true, true);
+        let h1 = al_at(ft, 0);
+        let has_conn = al_at(ft, 2);
+        let h2 = if (al_truthy(&(no_body)) || al_truthy(&(raw))) {
+            h1
+        } else {
+            cons("transfer-encoding: chunked\r\n", h1)
+        };
+        let h3 = if al_truthy(&(has_conn)) {
+            h2
+        } else {
+            cons(
+                (if al_truthy(&(ka_eff)) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }),
+                h2
+            )
+        };
+        bytes_concat(reverse(cons("\r\n", h3)))
     }
 
 }

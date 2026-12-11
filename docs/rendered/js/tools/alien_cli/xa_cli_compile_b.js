@@ -1017,87 +1017,91 @@ function xacRunStaticWarnings(opts, fileP, t0) {
 // local
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @param {unknown} cachedFileSt @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDoCompileSt(opts, selfDir, t0, cachedFileSt) {
-  const fileP = (opts.get("file") ?? null);
-  const manP = (opts.get("manifest") ?? null);
-  const fileSt = ((fileP === null) ? null : (al_truthy(cachedFileSt) ? cachedFileSt : xacTryStat(fileP)));
-  if ((al_truthy((opts.get("sandbox") ?? null)) || al_truthy((opts.get("safe-jit") ?? null)))) {
-    return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1n, t0);
-  } else if ((!(xacDebugInfoErr(opts) === null))) {
-    return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1n, t0);
-  } else if (((!((opts.get("gc-max-heap") ?? null) === null)) && al_truthy(xacWasmTargetP(opts)))) {
-    return xacErrOpts(
-      opts,
-      "cli",
-      "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
-      1n,
-      t0
-    );
-  } else if (((!((opts.get("gc-max-heap") ?? null) === null)) &&
-    (al_truthy(xacObjModeP(opts)) || (!al_truthy(xacElfExeTargetP(opts)))))) {
-    return xacErrOpts(
-      opts,
-      "cli",
-      "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
-      1n,
-      t0
-    );
-  } else if (((fileP === null) && (manP === null))) {
-    return xacErrOpts(
-      opts,
-      "cli",
-      "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
-      1n,
-      t0
-    );
-  } else if (((!(fileP === null)) && (!al_truthy(xacStatRegularP(fileSt))))) {
-    return xacErrOpts(opts, "cli", ("input file not found: " + fileP), 1n, t0);
-  } else if (((!(manP === null)) && (!al_truthy(xacRegularFileP(manP))))) {
-    return xacErrOpts(opts, "cli", ("manifest file not found: " + manP), 1n, t0);
-  } else if (((!(fileP === null)) && al_truthy(xacRunShadowedP(fileP, (opts.get("run") ?? null))))) {
-    return xacErrOpts(
-      opts,
-      "run",
-      ("--run " + (opts.get("run") ?? null) + " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" + " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " + (opts.get("run") ?? null) + ")"),
-      1n,
-      t0
-    );
+  if (al_truthy(xacFreestandingTargetP(opts))) {
+    return xacDispatchFreestanding(opts, selfDir, t0);
   } else {
-    const dupErr = (
-      (manP === null)
-        ? null
-        : xacManifestDupErr(manP, al_bool(((opts.get("xao-cache") ?? null) === null)))
-    );
-    if (stringp(dupErr)) {
-      return xacErrOpts(opts, "compile", dupErr, 1n, t0);
+    const fileP = (opts.get("file") ?? null);
+    const manP = (opts.get("manifest") ?? null);
+    const fileSt = ((fileP === null) ? null : (al_truthy(cachedFileSt) ? cachedFileSt : xacTryStat(fileP)));
+    if ((al_truthy((opts.get("sandbox") ?? null)) || al_truthy((opts.get("safe-jit") ?? null)))) {
+      return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1n, t0);
+    } else if ((!(xacDebugInfoErr(opts) === null))) {
+      return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1n, t0);
+    } else if (((!((opts.get("gc-max-heap") ?? null) === null)) && al_truthy(xacWasmTargetP(opts)))) {
+      return xacErrOpts(
+        opts,
+        "cli",
+        "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+        1n,
+        t0
+      );
+    } else if (((!((opts.get("gc-max-heap") ?? null) === null)) &&
+      (al_truthy(xacObjModeP(opts)) || (!al_truthy(xacElfExeTargetP(opts)))))) {
+      return xacErrOpts(
+        opts,
+        "cli",
+        "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+        1n,
+        t0
+      );
+    } else if (((fileP === null) && (manP === null))) {
+      return xacErrOpts(
+        opts,
+        "cli",
+        "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
+        1n,
+        t0
+      );
+    } else if (((!(fileP === null)) && (!al_truthy(xacStatRegularP(fileSt))))) {
+      return xacErrOpts(opts, "cli", ("input file not found: " + fileP), 1n, t0);
+    } else if (((!(manP === null)) && (!al_truthy(xacRegularFileP(manP))))) {
+      return xacErrOpts(opts, "cli", ("manifest file not found: " + manP), 1n, t0);
+    } else if (((!(fileP === null)) && al_truthy(xacRunShadowedP(fileP, (opts.get("run") ?? null))))) {
+      return xacErrOpts(
+        opts,
+        "run",
+        ("--run " + (opts.get("run") ?? null) + " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" + " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " + (opts.get("run") ?? null) + ")"),
+        1n,
+        t0
+      );
     } else {
-      const libErr = xacValidateLibDir(opts);
-      if ((!(libErr === null))) {
-        return xacErrOpts(opts, "cli", libErr, 1n, t0);
+      const dupErr = (
+        (manP === null)
+          ? null
+          : xacManifestDupErr(manP, al_bool(((opts.get("xao-cache") ?? null) === null)))
+      );
+      if (stringp(dupErr)) {
+        return xacErrOpts(opts, "compile", dupErr, 1n, t0);
       } else {
-        return xacLetOkWith(
-          e(xacErrOpts(opts, "compile", e, 1n, t0)),
-          (compPair(xacResolveCompilerSt(opts, selfDir)))(),
-          (() => {
-            const compiler = head(compPair);
-            const compSt = tail(compPair);
-            const binary = (opts.get("bin") ?? null);
-            const objErr = xacValidateObjOutputs(opts, head(compPair));
-            if ((!(objErr === null))) {
-              return xacErrOpts(opts, "compile", objErr, 1n, t0);
-            } else if (al_truthy(xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt))) {
-              return xacErrOpts(opts, "compile", "output aliases a compiler input", 1n, t0);
-            } else if (al_truthy(fileP)) {
-              const wr = xacRunStaticWarnings(opts, fileP, t0);
-              if (al_truthy(head(wr))) {
-                return xacDoCompileFileEx(tail(wr), fileP, compiler, selfDir, t0, true);
+        const libErr = xacValidateLibDir(opts);
+        if ((!(libErr === null))) {
+          return xacErrOpts(opts, "cli", libErr, 1n, t0);
+        } else {
+          return xacLetOkWith(
+            e(xacErrOpts(opts, "compile", e, 1n, t0)),
+            (compPair(xacResolveCompilerSt(opts, selfDir)))(),
+            (() => {
+              const compiler = head(compPair);
+              const compSt = tail(compPair);
+              const binary = (opts.get("bin") ?? null);
+              const objErr = xacValidateObjOutputs(opts, head(compPair));
+              if ((!(objErr === null))) {
+                return xacErrOpts(opts, "compile", objErr, 1n, t0);
+              } else if (al_truthy(xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt))) {
+                return xacErrOpts(opts, "compile", "output aliases a compiler input", 1n, t0);
+              } else if (al_truthy(fileP)) {
+                const wr = xacRunStaticWarnings(opts, fileP, t0);
+                if (al_truthy(head(wr))) {
+                  return xacDoCompileFileEx(tail(wr), fileP, compiler, selfDir, t0, true);
+                } else {
+                  return tail(wr);
+                }
               } else {
-                return tail(wr);
+                return xacDoCompileWith(opts, compiler, selfDir, t0);
               }
-            } else {
-              return xacDoCompileWith(opts, compiler, selfDir, t0);
-            }
-          })()
-        );
+            })()
+          );
+        }
       }
     }
   }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3254,6 +3254,17 @@ pub fn xa_be_a64_args_all_gpr_p(args: Val, valtbl: Val) -> Val {
     }
 }
 
+/// Stage already-materialized AAPCS64 argument registers `x0..x(argc-1)` into GC staging slots for the `call.clo` slow path.
+// local
+fn xa_be_a64_stage_argv_regs_loop(j: Val, argc: Val, fr: Val, st: Val) -> Val {
+    if (j >= argc) {
+        st
+    } else {
+        let off = xa_be_a64_gc_slot_off(al_wrap((xa_be_a64_fr_stage_start(fr) + al_wrap((al_wrap((argc - 1)) - j)))));
+        xa_be_a64_stage_argv_regs_loop(al_wrap((j + 1)), argc, fr, xa_be_a64_emit_store_off(sym("x"), j, 29, off, 17, st))
+    }
+}
+
 /// Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
 /// falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
 pub fn xa_be_a64_emit_call_clo_ex(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, use_cnt_m: Val, st: Val) -> Val {
@@ -3268,33 +3279,32 @@ pub fn xa_be_a64_emit_call_clo_ex(dsts: Val, args: Val, loc_map: Val, vmap: Val,
         let ldone_r = xa_be_a64_new_lbl(".Lccdn_", tail(lslow_r));
         let ldone = head(ldone_r);
         let st0 = tail(ldone_r);
-        let st1a = {
-            let __th_1 = st0;
-            let __th_2 = xa_be_a64_load_op_gpr(op_clo, 16, loc_map, vmap, fr, None, data_map, __th_1);
-            let __th_3 = xa_be_a64_emit(vec![sym("and-bm"), 17, 16, 0, 2], __th_2);
-            let __th_4 = xa_be_a64_emit(vec![sym("cmp-i"), 17, 4], __th_3);
-            let __th_5 = xa_be_a64_emit(vec![sym("bcond"), "ne", lslow], __th_4);
-            xa_be_a64_emit(vec![sym("ldur-x"), 17, 16, 12], __th_5)
-        };
-        let st1 = if (argc == 0) {
-            xa_be_a64_emit(vec![sym("cbnz"), 17, lslow], st1a)
-        } else {
-            {
-                let __th_1 = st1a;
-                let __th_2 = xa_be_a64_emit(vec![sym("cmp-i"), 17, argc], __th_1);
-                xa_be_a64_emit(vec![sym("bcond"), "ne", lslow], __th_2)
-            }
-        };
         let clo_pair = if al_eq(xa_air_v_op_tag(op_clo), sym("var")) {
             vec![cons("x9", xa_be_a64_ra_loc(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))]
         } else {
             None
         };
-        let st2 = xa_be_a64_emit_fixed_args_setup(cargs, clo_pair, valtbl, loc_map, vmap, fr, data_map, st1);
-        let st3 = if al_eq(xa_air_v_op_tag(op_clo), sym("var")) {
-            st2
+        let st1 = xa_be_a64_emit_fixed_args_setup(cargs, clo_pair, valtbl, loc_map, vmap, fr, data_map, st0);
+        let st2 = if al_eq(xa_air_v_op_tag(op_clo), sym("var")) {
+            st1
         } else {
-            xa_be_a64_load_op_gpr(op_clo, 9, loc_map, vmap, fr, None, data_map, st2)
+            xa_be_a64_load_op_gpr(op_clo, 9, loc_map, vmap, fr, None, data_map, st1)
+        };
+        let st3a = {
+            let __th_1 = st2;
+            let __th_2 = xa_be_a64_emit(vec![sym("and-bm"), 17, 9, 0, 2], __th_1);
+            let __th_3 = xa_be_a64_emit(vec![sym("cmp-i"), 17, 4], __th_2);
+            let __th_4 = xa_be_a64_emit(vec![sym("bcond"), "ne", lslow], __th_3);
+            xa_be_a64_emit(vec![sym("ldur-x"), 17, 9, 12], __th_4)
+        };
+        let st3 = if (argc == 0) {
+            xa_be_a64_emit(vec![sym("cbnz"), 17, lslow], st3a)
+        } else {
+            {
+                let __th_1 = st3a;
+                let __th_2 = xa_be_a64_emit(vec![sym("cmp-i"), 17, argc], __th_1);
+                xa_be_a64_emit(vec![sym("bcond"), "ne", lslow], __th_2)
+            }
         };
         let st4 = {
             let __th_1 = st3;
@@ -3302,10 +3312,10 @@ pub fn xa_be_a64_emit_call_clo_ex(dsts: Val, args: Val, loc_map: Val, vmap: Val,
             let __th_3 = xa_be_a64_emit(vec![sym("blr"), 16], __th_2);
             xa_be_a64_emit(vec![sym("lbl"), ldone], __th_3)
         };
-        let st5a = xa_be_a64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, vec![cons(vec![sym("lbl"), lslow], nth(1, st4)), nth(0, st4), nth(2, st4)]);
+        let st5a = xa_be_a64_stage_argv_regs_loop(0, argc, fr, vec![cons(vec![sym("lbl"), lslow], nth(1, st4)), nth(0, st4), nth(2, st4)]);
         let st5b = {
             let __th_1 = st5a;
-            let __th_2 = xa_be_a64_load_op_gpr(op_clo, 0, loc_map, vmap, fr, None, data_map, __th_1);
+            let __th_2 = xa_be_a64_emit(vec![sym("mov-rr"), 0, 9], __th_1);
             let __th_3 = xa_be_a64_emit_imm64(1, argc, __th_2);
             let __th_4 = xa_be_a64_emit_argv_ptr(2, argc, fr, __th_3);
             let __th_5 = xa_be_a64_emit(vec![sym("bl"), "rt_call_clo"], __th_4);

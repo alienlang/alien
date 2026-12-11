@@ -194,6 +194,140 @@
     (check "nondigit port"
       (string-eq-at (exchange port "GET /json HTTP/1.1\r\nHost: localhost:no\r\n\r\n" "") 0 "HTTP/1.1 400 "))))
 
+;; Sends n identical requests expecting ok each time, then a final request expecting close-ok and EOF.
+(def- check-exact-limit-loop ((fd i64) (head str) (ok str) (i i64)) -> bool !io
+  (if (fx<= i 0)
+    t
+    (progn
+      (write-piece fd head)
+      (check-response fd ok 0)
+      (check-exact-limit-loop fd head ok (fx- i 1)))))
+
+;; Sends varied X-Note values after entering memo-arena-batch and verifies each echoed body.
+(def- check-memo-vals-loop ((fd i64) (vals (list str)) (expect (list str))) -> bool !io
+  (if (null vals)
+    t
+    (let* ((v (car vals))
+           (ex (car expect))
+           (body (cat "x|" ex))
+           (resp (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
+                      "content-length: " (str (len body)) "\r\nconnection: keep-alive\r\n\r\n" body)))
+      (write-piece fd (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: " v "\r\n\r\n"))
+      (check-response fd resp 0)
+      (check-memo-vals-loop fd (cdr vals) (cdr expect)))))
+
+;; Fills every byte of a unique 256 KiB u8-vec in place via FBIP put (regresses 10000x if an arena wraps handlers).
+(def- fill-u8-fbip ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-u8-fbip (put v i 1) (fx+ i 1) n)))
+
+;; Verifies keep-alive request #2+ never wraps user handlers in an arena (which blocks in-place FBIP on >=128 KiB vecs).
+(def- check-fbip-large-vec-keepalive () -> bool (!io !actors)
+  (let* ((resp-ok (http/acr-http-text 200 "fbip-ok"))
+         (routes (list (http/acr-http-route "GET" "/fbip"
+                         (lambda ((_req http/HttpReq)) -> http/HttpHandlerOut
+                           (let ((v (fill-u8-fbip (u8-vec-make 262144 0) 0 262144)))
+                             (if (fx= (at v 262143) 1) resp-ok (http/acr-http-text 500 "bad")))))))
+         (srv (http/acr-http-start 0 (http/acr-http-router-typed routes) (map)))
+         (port (http/acr-http-port srv))
+         (ok-wire (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
+                       "content-length: 7\r\nconnection: keep-alive\r\n\r\nfbip-ok"))
+         (fd1 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+    (if (null fd1)
+      (error "t48: fbip exact connect failed")
+      (let ((head "GET /fbip HTTP/1.1\r\nHost: x\r\n\r\n"))
+        (write-piece fd1 head)
+        (check-response fd1 ok-wire 0)
+        (let ((t2 (sys-time-ns)))
+          (write-piece fd1 head)
+          (check-response fd1 ok-wire 0)
+          (check "exact keep-alive req #2 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t2) 200000000)))
+        (let ((t3 (sys-time-ns)))
+          (write-piece fd1 head)
+          (check-response fd1 ok-wire 0)
+          (check "exact keep-alive req #3 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t3) 200000000)))
+        (net/acr-tcp-close fd1)))
+    (let ((fd2 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd2)
+        (error "t48: fbip memo connect failed")
+        (progn
+          (write-piece fd2 "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000001\r\n\r\n")
+          (check-response fd2 ok-wire 0)
+          (let ((t2 (sys-time-ns)))
+            (write-piece fd2 "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000002\r\n\r\n")
+            (check-response fd2 ok-wire 0)
+            (check "memo keep-alive req #2 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t2) 200000000)))
+          (let ((t3 (sys-time-ns)))
+            (write-piece fd2 "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000003\r\n\r\n")
+            (check-response fd2 ok-wire 0)
+            (check "memo keep-alive req #3 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t3) 200000000)))
+          (net/acr-tcp-close fd2))))
+    (http/acr-http-stop srv)
+    t))
+
+;; Verifies keep-alive exact and single-header-delta max-keep-alive-requests accounting, OWS/SWAR edge values, and
+;; RFC 9112 CTL/smuggling rejection from inside conn-serve-memo.
+(def- check-keepalive-fastpath-boundaries () -> bool (!io !actors)
+  (let* ((routes (list (http/acr-http-route "GET" "/headers" echo-headers)
+                       (http/acr-http-route "GET" "/json" json-handler)))
+         (srv-ex (http/acr-http-start 0 (http/acr-http-router-typed routes) (map ':max-keep-alive-requests 35)))
+         (p-ex (http/acr-http-port srv-ex))
+         (fd-ex (net/acr-tcp-connect-opt "127.0.0.1" p-ex 3000))
+         (head-ex "GET /json HTTP/1.1\r\nHost: x\r\n\r\n")
+         (ok-ka (cat "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\n"
+                     "content-length: 2\r\nconnection: keep-alive\r\n\r\n{}"))
+         (ok-cl (cat "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\n"
+                     "content-length: 2\r\nconnection: close\r\n\r\n{}")))
+    (if (null fd-ex)
+      (error "t48: exact-limit connect failed")
+      (progn
+        (check-exact-limit-loop fd-ex head-ex ok-ka 34)
+        (write-piece fd-ex head-ex)
+        (let ((tail (read-to-close fd-ex nil)))
+          (net/acr-tcp-close fd-ex)
+          (check "exact keep-alive closes on exact 35th request" (equal tail ok-cl)))))
+    (http/acr-http-stop srv-ex)
+    (let* ((srv-m (http/acr-http-start 0 (http/acr-http-router-typed routes) (map ':max-keep-alive-requests 12)))
+           (p-m (http/acr-http-port srv-m))
+           (fd-m (net/acr-tcp-connect-opt "127.0.0.1" p-m 3000))
+           (vals (list "00000001" "00000002" "00000002" "abcdefghijkl" "z" "1234567"
+                       "   padded   " "a b c d e f" (cat "caf" (bytes-byte 233) "1234") "00000009" "00000010"))
+           (exps (list "00000001" "00000002" "00000002" "abcdefghijkl" "z" "1234567"
+                       "padded" "a b c d e f" (cat "caf" (bytes-byte 233) "1234") "00000009" "00000010"))
+           (last-resp (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
+                           "content-length: 10\r\nconnection: close\r\n\r\nx|00000011"))
+           (rejected (cat "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\n"
+                          "content-length: 11\r\nconnection: close\r\n\r\nBad Request")))
+      (if (null fd-m)
+        (error "t48: memo-limit connect failed")
+        (progn
+          (check-memo-vals-loop fd-m vals exps)
+          (write-piece fd-m "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: 00000011\r\n\r\n")
+          (let ((tail (read-to-close fd-m nil)))
+            (net/acr-tcp-close fd-m)
+            (check "memo keep-alive closes on exact 12th request" (equal tail last-resp)))))
+      (let ((fd-b (net/acr-tcp-connect-opt "127.0.0.1" p-m 3000)))
+        (if (null fd-b)
+          (error "t48: memo-bad connect failed")
+          (progn
+            (check-memo-vals-loop fd-b (list "00000001" "00000002" "00000003") (list "00000001" "00000002" "00000003"))
+            (write-piece fd-b (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: abcd" (bytes-byte 127) "efgh\r\n\r\n"))
+            (let ((wire (read-to-close fd-b nil)))
+              (net/acr-tcp-close fd-b)
+              (check "memo keep-alive rejects DEL CTL inside 8B value" (equal wire rejected))))))
+      (let ((fd-s (net/acr-tcp-connect-opt "127.0.0.1" p-m 3000)))
+        (if (null fd-s)
+          (error "t48: memo-smuggle connect failed")
+          (progn
+            (check-memo-vals-loop fd-s (list "00000001" "00000002" "00000003") (list "00000001" "00000002" "00000003"))
+            (write-piece fd-s
+              (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: 00000004\r\n"
+                   "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"))
+            (let ((wire (read-to-close fd-s nil)))
+              (net/acr-tcp-close fd-s)
+              (check "memo keep-alive rejects CL+TE smuggling" (equal wire rejected))))))
+      (http/acr-http-stop srv-m)
+      t)))
+
 ;; Prints external medians when supplied without requiring the load generator to run in correctness CI.
 (def- print-throughput ((args (list str))) -> bool !io
   (if (and (pairp args) (pairp (cdr args)))
@@ -216,6 +350,8 @@
     (check-varied port)
     (check-cached-response-method port)
     (http/acr-http-stop srv)
+    (check-keepalive-fastpath-boundaries)
+    (check-fbip-large-vec-keepalive)
     (print-throughput (cli-args))
     (print "PASS t48_acr_http_fastpath")
     0))

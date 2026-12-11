@@ -670,7 +670,7 @@
                  (cns i64 (if (== slab_r 0) (+ atc 123008) (+ (+ sb ssz) 3456)))
                  (bnsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
             (if (and (!= saved_ns 0) (!= saved_ns cns))
-              (progn (sys-void munmap saved_ns bnsz) (set! saved_ns 0)))
+              (progn (call-void "rt_acr_nur_free" saved_ns bnsz) (set! saved_ns 0)))
             (if (and (!= saved_rb 0) (!= saved_rb (+ cns bnsz)))
               (progn (sys-void munmap saved_rb 4096) (set! saved_rb 0)))))
         ;; Slab slots recycle through the per-worker slot magazine in rt_acr_free_actor_region; the locked
@@ -1074,12 +1074,9 @@
                   (if (and (== short 0) (== watch 0))
                     (call-void "rt_acr_cap_reclaim_idle" w wseq_s min_dl))
                   (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl)
-                  ;; A message-pool trim deferred by its idle hysteresis still runs: wake once it is due.
-                  (let ((td i64 (call "rt_acr_msg_trim_due")))
-                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))
-                  ;; So does a deferred old-gen pool trim.
-                  (let ((tdo i64 (call "rt_acr_old_trim_due")))
-                    (if (and (> tdo 0) (or (== min_dl 0) (< tdo min_dl))) (set! min_dl tdo)))))
+                  ;; Bound idle sleep by the earliest deferred hysteresis trim (msg, old-gen, nursery, slab, capture).
+                  (let ((td i64 (call "rt_acr_all_trim_due")))
+                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
               (set! ran 0)
               ,(xa-acr-rt-sched-worker-sleep))))))))
 
@@ -1818,6 +1815,7 @@
           (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 tc_cache)
           (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ msg_cap 1))
           (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ old_cap 1))
+          (store-rel i64 (i64->ptr (sym-addr "acr_nur_pool_cap")) 0 0)
           (store-rel i64 (i64->ptr (sym-addr "acr_pool_cap")) 0 pool_cap)
           (store-rel i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0 steal_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
@@ -2101,10 +2099,12 @@
                 (progn
                   (store i64 (i64->ptr (+ tc1 122968)) 0 0)
                   (if (and (!= ns 0) (> nsz 0))
-                    (progn
-                      (sys-void munmap ns nsz)
-                      ;; A slab actor's external nursery is a GC-grown one rt_acr_nursery_grow counted.
-                      (if (!= slab1 0) (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- 0 nsz)))))))
+                    (if (!= slab1 0)
+                      (progn
+                        (call-void "rt_acr_nur_free" ns nsz)
+                        ;; A slab actor's external nursery is a GC-grown one rt_acr_nursery_grow counted.
+                        (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- 0 nsz)))
+                      (sys-void munmap ns nsz)))))
               (if (!= keep_rb 0)
                 (store i64 (i64->ptr (+ tc1 122976)) 0 rb)
                 (progn

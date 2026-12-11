@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 25 fns, 2 structs | 15 effectful]
+// [Alien pure view (cpp) | 31 fns, 2 structs | 19 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,6 +187,13 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_list_empty(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
+  else if constexpr (!std::is_same_v<D, std::string> &&
+                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
+  else return al_is_null(x);
+}
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename R, typename T> inline R al_narrow(T&& x) {
   using D = std::decay_t<T>;
@@ -305,6 +312,16 @@ template <typename C> inline auto al_head(const C& xs) {
   else if constexpr (requires { xs.head; }) return xs.head;
   else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());
   else { (void)xs; return AlVal{}; }
+}
+template <typename C> inline auto al_tail(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.second;
+  else if constexpr (requires { xs.tail; }) return xs.tail;
+  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {
+    if (xs.empty()) return D{};
+    auto it = xs.begin(); ++it;
+    return D(it, xs.end());
+  } else { (void)xs; return AlVal{}; }
 }
 template <typename T> inline bool al_is_vec(const T& x) {
   using D = std::decay_t<T>;
@@ -446,6 +463,15 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; }) {
@@ -478,7 +504,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 
 namespace acr_http_client {
 
-// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex, httppoolidle, pool-expire-entries, pool-idle-count, pool-expire-idle, pool-exchange, pool-pop-live, pool-headers-safe-p
 
 // namespace net = acr_net  (import acr_net)
 // namespace tls = acr_tls  (import acr_tls)
@@ -515,6 +541,9 @@ struct HttpReadEx {
 [[nodiscard]] inline HttpReadEx make_httpreadex(AlSym tag, std::string why, std::optional<HttpRespEx> resp, std::string rest, Dlsrc src) {
   return HttpReadEx{std::move(tag), std::move(why), std::move(resp), std::move(rest), std::move(src)};
 }
+
+/// Each origin has a bounded list of truly idle sockets with monotonic expiries.
+using HttpPoolIdle = std::unordered_map<std::string, std::vector<std::pair<int64_t, int64_t>>>;
 
 struct HttpRespEx;
 struct HttpReadEx;
@@ -1326,6 +1355,93 @@ template <typename K = AlVal, typename U = AlVal>
       dlres_rest(br),
       dlres_src(br)
     );
+  }
+}
+
+/// Closes expired entries without probing TCP or waiting for network activity.
+// effects: !io
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> pool_expire_entries(std::vector<std::pair<int64_t, int64_t>> entries, int64_t now, bool stop) {
+  if (al_list_empty(entries)) {
+    return {};
+  } else if (stop || (al_tail(al_head(entries)) <= now)) {
+    (void)(net::acr_tcp_close(al_head(al_head(entries))));
+    return pool_expire_entries(al_tail(entries), now, stop);
+  } else {
+    return al_cons(al_head(entries), pool_expire_entries(al_tail(entries), now, stop));
+  }
+}
+
+/// Counts sockets rather than origins for the public idle statistic.
+[[nodiscard]] int64_t pool_idle_count(HttpPoolIdle idle, std::vector<std::string> keys) {
+  if (al_list_empty(keys)) {
+    return int64_t{0};
+  } else {
+    return al_fx_add(al_len(al_get(idle, al_head(keys))), pool_idle_count(idle, al_tail(keys)));
+  }
+}
+
+/// Releases expired sockets during a sweep, or all sockets on graceful stop.
+// effects: !io
+[[nodiscard]] HttpPoolIdle pool_expire_idle(HttpPoolIdle idle, std::vector<std::string> keys, int64_t now_ns, bool stop) {
+  if (al_list_empty(keys)) {
+    return idle;
+  } else {
+    const auto key = al_head(keys);
+    const auto entries = pool_expire_entries(
+      al_narrow<std::vector<std::pair<int64_t, int64_t>>>(al_get(idle, key)),
+      now_ns,
+      stop
+    );
+    return pool_expire_idle(
+      al_if(al_list_empty(entries), [&]() { return al_del(idle, key); }, [&]() { return al_put(idle, key, entries); }),
+      al_tail(keys),
+      now_ns,
+      stop
+    );
+  }
+}
+
+/// Reports write completion separately so stale-cache failures are not counted as hits.
+// effects: !io
+[[nodiscard]] std::tuple<std::optional<HttpClientResp>, bool, bool> pool_exchange(int64_t fd, std::string wire, std::string method, int64_t timeout_ms) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp304 = net::acr_tcp_write_opt(fd, wire, timeout_ms);
+  if (al_is_null(_x_xar_t18_tmp304)) {
+    return std::make_tuple(std::nullopt, false, false);
+  } else {
+    const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp304);
+    if (nw == al_len(wire)) {
+      const auto result = read_http_response_loop(fd, "", method, timeout_ms, int64_t{16});
+      return std::make_tuple(al_head(result), al_truthy(al_tail(result)), true);
+    } else {
+      return std::make_tuple(std::nullopt, false, false);
+    }
+  }
+}
+
+/// Pops the first non-expired idle socket for an origin, closing any expired entries found.
+// effects: !io
+[[nodiscard]] std::pair<std::optional<int64_t>, std::vector<std::pair<int64_t, int64_t>>> pool_pop_live(std::vector<std::pair<int64_t, int64_t>> entries, int64_t now) {
+  if (al_list_empty(entries)) {
+    return std::pair<std::optional<int64_t>, std::vector<std::pair<int64_t, int64_t>>>{nullptr, nullptr};
+  } else if (al_tail(al_head(entries)) <= now) {
+    (void)(net::acr_tcp_close(al_head(al_head(entries))));
+    return pool_pop_live(al_tail(entries), now);
+  } else {
+    return std::pair<std::optional<int64_t>, std::vector<std::pair<int64_t, int64_t>>>{al_head(al_head(entries)), al_tail(entries)};
+  }
+}
+
+/// Rejects caller-controlled framing and connection headers, including case aliases and lists.
+template <typename K = AlVal, typename U = AlVal>
+[[nodiscard]] bool pool_headers_safe_p(std::unordered_map<K, U> headers, std::vector<K> keys) {
+  if (al_list_empty(keys)) {
+    return true;
+  } else {
+    const auto name = http_ascii_lower(http_trim_ows(al_str(al_head(keys))));
+    return ((!(al_equal(name, "transfer-encoding") ||
+        al_equal(name, "content-length") ||
+        al_equal(name, "connection"))) &&
+      pool_headers_safe_p(headers, al_tail(keys)));
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 219 fns, 0 structs | 38 effectful]
+// [Alien pure view (cpp) | 220 fns, 0 structs | 39 effectful]
 
 #include <any>
 #include <cstddef>
@@ -488,6 +488,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_prep_cmod_tail(auto mod1c, auto mres0, auto o2, auto pre_done, auto defer_gtyp);
 [[nodiscard]] AlVal xa_air_lam_owner(auto fname);
 [[nodiscard]] AlVal xa_air_lam_pair_p(auto e);
+[[nodiscard]] AlVal xa_dump_air_a64_write(auto out_path, auto chunks);
 [[nodiscard]] AlVal xa_dump_air_a64_append(auto out_path, auto chunks);
 [[nodiscard]] AlVal xa_w13_st_fn_attrs(auto variant);
 [[nodiscard]] AlVal xa_w13_st_ret_line(auto variant);
@@ -5049,10 +5050,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
-/// stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
+/// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, returning chunk strings for streaming output.
 // effects: (!jit !io !try)
-[[nodiscard]] AlVal xa_dump_air_mir_sexp_core(auto forms, auto m4b_p, auto o2) {
+[[nodiscard]] AlVal xa_dump_air_mir_sexp_chunks(auto forms, auto m4b_p, auto o2) {
   const auto cmod0 = al_if(al_truthy(m4b_p), [&]() { return xa_air_prep_cmod_opts(forms, "all", true, nullptr, true, o2, nullptr, nullptr, true); }, [&]() { return xa_air_prep_cmod(forms, "all", nullptr, nullptr, true, o2, nullptr, nullptr); });
   const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), int64_t{0});
   const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
@@ -5109,44 +5109,53 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return "\"air\"";
     }
   }();
-  return xa_cat5(
-    xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, al_cat("\n", sh)),
+  return al_list(
+    xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, "\n"),
+    sh,
     "\n",
     sl,
     "\n",
-    xa_cat3(smir, xa_be_x64_mir_dump_rt_air(lmod), ")\n")
+    smir,
+    xa_be_x64_mir_dump_rt_air(lmod),
+    ")\n"
+  );
+}
+
+/// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing into one S-expression string.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_dump_air_mir_sexp_core(auto forms, auto m4b_p, auto o2) {
+  const auto cs = xa_dump_air_mir_sexp_chunks(forms, m4b_p, o2);
+  return xa_cat5(
+    xa_cat3(al_nth(int64_t{0}, cs), al_nth(int64_t{1}, cs), al_nth(int64_t{2}, cs)),
+    al_nth(int64_t{3}, cs),
+    al_nth(int64_t{4}, cs),
+    al_nth(int64_t{5}, cs),
+    al_cat(al_nth(int64_t{6}, cs), al_nth(int64_t{7}, cs))
   );
 }
 
 /// Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 // effects: (!fs-rw !jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_mir_to(auto forms, auto out_path) {
-  const auto src = xa_dump_air_mir_sexp_core(forms, nullptr, nullptr);
-  (void)(al_write_file(out_path, src));
-  return "OK";
+  return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, nullptr, nullptr));
 }
 
 /// Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
 // effects: (!fs-rw !jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_mir_o2_to(auto forms, auto out_path) {
-  const auto src = xa_dump_air_mir_sexp_core(forms, nullptr, true);
-  (void)(al_write_file(out_path, src));
-  return "OK";
+  return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, nullptr, true));
 }
 
 /// Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
 // effects: (!fs-rw !jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_m4b_mir_to(auto forms, auto out_path) {
-  const auto src = xa_dump_air_mir_sexp_core(forms, true, nullptr);
-  (void)(al_write_file(out_path, src));
-  return "OK";
+  return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, true, nullptr));
 }
 
 /// Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
 // effects: (!fs-rw !jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_m4b_mir_o2_to(auto forms, auto out_path) {
-  (void)(al_write_file(out_path, xa_dump_air_mir_sexp_core(forms, true, true)));
-  return "OK";
+  return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, true, true));
 }
 
 /// Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.

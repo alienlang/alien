@@ -65,7 +65,68 @@
    "onnxruntime": {
     "onnxruntime": "1.32.0"
    }
-  }
+  },
+  "reruns": [
+   {
+    "cells": [
+     "train_f32_b32"
+    ],
+    "date_utc": "2026-12-11T21:10:11Z",
+    "git_commit": "4ce30b627",
+    "reason": "strict-FP32 training speedup (cuBLASLt FP32 config sweep in VIT_GEMM, dense attention tail CTAs, 20-window training layout autotune); every engine re-run with 3 interleaved trial processes on one A100-SXM4-80GB, measured on git_commit plus this change, merged with the harness merge helpers (engine_cell / verdict)",
+    "previous": {
+     "alien_ml_ms": 210.6001,
+     "pytorch_ms": 210.52515,
+     "jax_ms": 219.379,
+     "vs_alien_ml": {
+      "pytorch": {
+       "status": "tie",
+       "speedup": 0.9996
+      },
+      "jax": {
+       "status": "win",
+       "speedup": 1.0417
+      }
+     },
+     "fastest": "pytorch",
+     "versions": {
+      "pytorch": {
+       "torch": "2.17.0.dev20261207+cu132",
+       "cuda": "13.2",
+       "cudnn": 92900
+      },
+      "jax": {
+       "jax": "0.12.1"
+      }
+     }
+    },
+    "versions": {
+     "alien_ml": {},
+     "jax": {
+      "jax": "0.12.1",
+      "config": "xla_default",
+      "xla_flags": ""
+     },
+     "pytorch": {
+      "torch": "2.8.0+cu128",
+      "cuda": "12.8",
+      "cudnn": 91002,
+      "matmul_fp32_precision": "n/a",
+      "allow_tf32": "False",
+      "cudnn_allow_tf32": "False"
+     }
+    },
+    "alien_active_handles_end": [
+     0,
+     0,
+     0
+    ],
+    "script_sha256": {
+     "bench_a100_vit_models.py": "7bfe3d905f012b4a7a8193a70468aebf9135765c0c9d630261a1d4bf25c2c60c",
+     "bench_a100_vit_models.aln": "b13d92a4b96d312899cf0995045d708016f967588312b69f63e1242ce31a2fdf"
+    }
+   }
+  ]
  },
  "timing_protocol": {
   "alien_ml": "CUDA-event pair around N back-to-back CUDA Graph replays / N; median of windows",
@@ -316,7 +377,7 @@
       7.365451335906982,
       7.132630348205566,
       7.085268974304199,
-      6.890631198883057
+      6.890631675720215
      ],
      "gold_losses": [
       6.901966055877057,
@@ -327,15 +388,15 @@
      ],
      "loss_rel_err_max": 1.3251016630040966e-07,
      "grad_step1": {
-      "cosine": 0.9999999999909187,
+      "cosine": 0.9999999999922453,
       "worst_tensor": "l8.ln2_w",
-      "worst_tensor_cosine": 0.9999999999849075,
+      "worst_tensor_cosine": 0.9999999999872841,
       "finite": true
      },
      "grad_step5": {
-      "cosine": 0.9999999999774604,
+      "cosine": 0.9999999999799051,
       "worst_tensor": "l1.ln2_w",
-      "worst_tensor_cosine": 0.9999999998761445,
+      "worst_tensor_cosine": 0.9999999998594719,
       "finite": true
      },
      "pass": true,
@@ -577,7 +638,7 @@
       6.901966094970703,
       7.365450859069824,
       7.132631301879883,
-      7.085269451141357,
+      7.085268974304199,
       6.890630722045898
      ],
      "gold_losses": [
@@ -587,17 +648,17 @@
       7.085268694474192,
       6.890631332750426
      ],
-     "loss_rel_err_max": 1.0679442064904001e-07,
+     "loss_rel_err_max": 8.862824004737355e-08,
      "grad_step1": {
-      "cosine": 0.9999999999971818,
-      "worst_tensor": "l8.ln2_w",
-      "worst_tensor_cosine": 0.9999999999963379,
+      "cosine": 0.9999999999972587,
+      "worst_tensor": "l0.qkv_w",
+      "worst_tensor_cosine": 0.9999999999961022,
       "finite": true
      },
      "grad_step5": {
-      "cosine": 0.9999999999873531,
-      "worst_tensor": "l0.ln1_w",
-      "worst_tensor_cosine": 0.9999999999370577,
+      "cosine": 0.9999999999905379,
+      "worst_tensor": "l1.ln2_w",
+      "worst_tensor_cosine": 0.9999999999389442,
       "finite": true
      },
      "pass": true,
@@ -839,7 +900,7 @@
       6.901966094970703,
       7.365449905395508,
       7.132631301879883,
-      7.085268497467041,
+      7.085268974304199,
       6.890629768371582
      ],
      "gold_losses": [
@@ -851,15 +912,15 @@
      ],
      "loss_rel_err_max": 2.2702982770357844e-07,
      "grad_step1": {
-      "cosine": 0.9999999999974657,
+      "cosine": 0.999999999997196,
       "worst_tensor": "patch_w",
-      "worst_tensor_cosine": 0.9999999999959462,
+      "worst_tensor_cosine": 0.9999999999958132,
       "finite": true
      },
      "grad_step5": {
-      "cosine": 0.9999999999781027,
+      "cosine": 0.9999999999782421,
       "worst_tensor": "l1.ln2_w",
-      "worst_tensor_cosine": 0.9999999998642543,
+      "worst_tensor_cosine": 0.9999999998844046,
       "finite": true
      },
      "pass": true,
@@ -4840,14 +4901,14 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 210.6001,
-      "p95": 210.68084,
-      "min": 210.25254,
-      "max": 210.68084
+      "median": 201.75284,
+      "p95": 201.76925,
+      "min": 201.64534,
+      "max": 201.76925
      },
      "images_per_sec": {
-      "median": 151.95,
-      "p95_floor": 151.89
+      "median": 158.61,
+      "p95_floor": 158.6
      },
      "trials": [
       {
@@ -4855,64 +4916,64 @@
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        210.49717,
-        210.46619,
-        210.27031,
-        210.72483,
-        210.68084,
-        210.73232,
-        210.73223
+        201.64453,
+        201.66968,
+        201.76925,
+        201.76606,
+        201.80743,
+        202.25576,
+        202.04408
        ],
-       "ms_per_step": 210.68084,
-       "images_per_sec": 151.88852,
+       "ms_per_step": 201.76925,
+       "images_per_sec": 158.59701,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "vg-nn",
-         "ms": 1.25374
+         "layout": "lt-nt",
+         "ms": 1.23971
         },
         "fwd:proj": {
-         "layout": "vg-nn",
-         "ms": 0.42696
+         "layout": "xf-nt",
+         "ms": 0.41759
         },
         "fwd:fc1": {
          "layout": "lt-nn",
-         "ms": 1.80746
+         "ms": 1.78337
         },
         "fwd:fc2": {
-         "layout": "lt-nn",
-         "ms": 1.69817
+         "layout": "vg-nn",
+         "ms": 1.63415
         },
         "dg:qkv": {
          "layout": "vg-nn",
-         "ms": 1.28307
+         "ms": 1.24521
         },
         "dg:proj": {
-         "layout": "vg-nn",
-         "ms": 0.42736
+         "layout": "vg-nt",
+         "ms": 0.4222
         },
         "dg:fc1": {
-         "layout": "lt-nn",
-         "ms": 1.69003
+         "layout": "vg-nt",
+         "ms": 1.63135
         },
         "dg:fc2": {
          "layout": "lt-nn+g",
-         "ms": 1.80739
+         "ms": 1.77523
         },
         "wg:qkv": {
          "layout": "lt",
-         "ms": 1.23164
+         "ms": 1.19367
         },
         "wg:proj": {
          "layout": "vg",
-         "ms": 0.43444
+         "ms": 0.40677
         },
         "wg:fc1": {
-         "layout": "vg",
-         "ms": 1.63136
+         "layout": "xf",
+         "ms": 1.58245
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 1.71868
+         "layout": "vg",
+         "ms": 1.59338
         }
        },
        "config_file": "alien_r0.json"
@@ -4922,64 +4983,64 @@
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        210.69627,
-        210.49827,
-        210.6001,
-        209.93806,
-        210.41992,
-        210.63784,
-        210.86016
+        202.12478,
+        201.64534,
+        201.30154,
+        201.46432,
+        201.73026,
+        201.83358,
+        201.55203
        ],
-       "ms_per_step": 210.6001,
-       "images_per_sec": 151.94675,
+       "ms_per_step": 201.64534,
+       "images_per_sec": 158.69447,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "vg-nn",
-         "ms": 1.26551
+         "layout": "lt-nt",
+         "ms": 1.24831
         },
         "fwd:proj": {
-         "layout": "vg-nn",
-         "ms": 0.43274
+         "layout": "xf-nt",
+         "ms": 0.41808
         },
         "fwd:fc1": {
          "layout": "lt-nn",
-         "ms": 1.80735
+         "ms": 1.78157
         },
         "fwd:fc2": {
-         "layout": "xf-nn",
-         "ms": 1.70837
+         "layout": "vg-nn",
+         "ms": 1.65169
         },
         "dg:qkv": {
          "layout": "vg-nn",
-         "ms": 1.28214
+         "ms": 1.24412
         },
         "dg:proj": {
-         "layout": "vg-nn",
-         "ms": 0.4274
+         "layout": "vg-nt",
+         "ms": 0.42473
         },
         "dg:fc1": {
-         "layout": "lt-nn",
-         "ms": 1.70122
+         "layout": "vg-nn",
+         "ms": 1.65149
         },
         "dg:fc2": {
-         "layout": "xf-nn+g",
-         "ms": 1.80573
+         "layout": "vg-nn+g",
+         "ms": 1.7838
         },
         "wg:qkv": {
-         "layout": "lt",
-         "ms": 1.23114
+         "layout": "vg",
+         "ms": 1.19024
         },
         "wg:proj": {
          "layout": "vg",
-         "ms": 0.43357
+         "ms": 0.40721
         },
         "wg:fc1": {
          "layout": "xf",
-         "ms": 1.61871
+         "ms": 1.58448
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 1.71857
+         "layout": "vg",
+         "ms": 1.59226
         }
        },
        "config_file": "alien_r1.json"
@@ -4989,64 +5050,64 @@
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        209.9199,
-        210.25254,
-        210.24282,
-        210.54619,
-        210.20225,
-        210.4061,
-        210.30772
+        201.75924,
+        201.75707,
+        201.75151,
+        201.75284,
+        201.75347,
+        201.69824,
+        201.7111
        ],
-       "ms_per_step": 210.25254,
-       "images_per_sec": 152.19792,
+       "ms_per_step": 201.75284,
+       "images_per_sec": 158.60991,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "lt-nn",
-         "ms": 1.25016
+         "layout": "lt-nt",
+         "ms": 1.24663
         },
         "fwd:proj": {
-         "layout": "vg-nn",
-         "ms": 0.4272
+         "layout": "xf-nt",
+         "ms": 0.41825
         },
         "fwd:fc1": {
          "layout": "lt-nn",
-         "ms": 1.80839
+         "ms": 1.78213
         },
         "fwd:fc2": {
          "layout": "vg-nn",
-         "ms": 1.70883
+         "ms": 1.6564
         },
         "dg:qkv": {
-         "layout": "xf-nn",
-         "ms": 1.28417
+         "layout": "vg-nn",
+         "ms": 1.2472
         },
         "dg:proj": {
-         "layout": "vg-nn",
-         "ms": 0.42844
+         "layout": "vg-nt",
+         "ms": 0.4265
         },
         "dg:fc1": {
-         "layout": "lt-nn",
-         "ms": 1.69295
+         "layout": "vg-nn",
+         "ms": 1.6502
         },
         "dg:fc2": {
          "layout": "lt-nn+g",
-         "ms": 1.80633
+         "ms": 1.80068
         },
         "wg:qkv": {
-         "layout": "lt",
-         "ms": 1.23082
+         "layout": "vg",
+         "ms": 1.19353
         },
         "wg:proj": {
          "layout": "vg",
-         "ms": 0.43387
+         "ms": 0.40734
         },
         "wg:fc1": {
-         "layout": "xf",
-         "ms": 1.61948
+         "layout": "vg",
+         "ms": 1.58838
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 1.7294
+         "layout": "vg",
+         "ms": 1.58874
         }
        },
        "config_file": "alien_r2.json"
@@ -5057,14 +5118,14 @@
     "pytorch": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 210.52515,
-      "p95": 211.66553,
-      "min": 208.76274,
-      "max": 211.66553
+      "median": 209.29048,
+      "p95": 209.36772,
+      "min": 209.05886,
+      "max": 209.36772
      },
      "images_per_sec": {
-      "median": 152.0,
-      "p95_floor": 151.18
+      "median": 152.9,
+      "p95_floor": 152.84
      },
      "trials": [
       {
@@ -5072,17 +5133,17 @@
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        207.95991,
-        208.37947,
-        208.76411,
-        208.53547,
-        208.76274,
-        209.04551,
-        209.06157
+        209.05886,
+        209.22651,
+        209.74104,
+        209.07002,
+        208.9613,
+        208.98953,
+        208.91516
        ],
-       "ms_per_step": 208.76274,
-       "images_per_sec": 153.28,
-       "setup_s": 476.0,
+       "ms_per_step": 209.05886,
+       "images_per_sec": 153.07,
+       "setup_s": 18.6,
        "config_file": "pytorch_r0.json"
       },
       {
@@ -5090,17 +5151,17 @@
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        209.86096,
-        210.14319,
-        210.4054,
-        210.52515,
-        210.77065,
-        211.24805,
-        211.22737
+        208.61763,
+        208.94111,
+        209.25571,
+        209.4634,
+        209.36772,
+        209.40322,
+        209.48574
        ],
-       "ms_per_step": 210.52515,
-       "images_per_sec": 152.0,
-       "setup_s": 11.7,
+       "ms_per_step": 209.36772,
+       "images_per_sec": 152.84,
+       "setup_s": 18.0,
        "config_file": "pytorch_r1.json"
       },
       {
@@ -5108,17 +5169,17 @@
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        211.13391,
-        211.41689,
-        211.33962,
-        211.79451,
-        211.86936,
-        211.66553,
-        211.88972
+        208.92939,
+        209.03608,
+        209.29048,
+        209.24385,
+        209.48081,
+        209.43916,
+        209.58467
        ],
-       "ms_per_step": 211.66553,
-       "images_per_sec": 151.18,
-       "setup_s": 11.6,
+       "ms_per_step": 209.29048,
+       "images_per_sec": 152.9,
+       "setup_s": 19.7,
        "config_file": "pytorch_r2.json"
       }
      ],
@@ -5127,14 +5188,14 @@
     "jax": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 219.379,
-      "p95": 221.28548,
-      "min": 219.33882,
-      "max": 221.28548
+      "median": 217.7088,
+      "p95": 217.83846,
+      "min": 217.69138,
+      "max": 217.83846
      },
      "images_per_sec": {
-      "median": 145.87,
-      "p95_floor": 144.61
+      "median": 146.99,
+      "p95_floor": 146.9
      },
      "trials": [
       {
@@ -5142,57 +5203,57 @@
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        218.56551,
-        218.56444,
-        219.58205,
-        219.27346,
-        219.83234,
-        219.48268,
-        219.379
+        216.64286,
+        216.87916,
+        217.69138,
+        217.61521,
+        217.82007,
+        217.7621,
+        217.86844
        ],
-       "ms_per_step": 219.379,
-       "images_per_sec": 145.87,
+       "ms_per_step": 217.69138,
+       "images_per_sec": 147.0,
        "variant": "attn=xla,opt=fused",
        "config": "xla_no_triton_gemm",
-       "config_file": "jax_r0_notriton.json"
+       "config_file": "jax_r0_xla_no_triton_gemm.json"
       },
       {
        "kind": "train",
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        218.77575,
-        218.47817,
-        219.29493,
-        219.33882,
-        219.41316,
-        219.42977,
-        220.33473
+        216.61382,
+        216.99801,
+        217.53525,
+        217.83846,
+        217.97824,
+        218.06057,
+        218.0438
        ],
-       "ms_per_step": 219.33882,
-       "images_per_sec": 145.89,
+       "ms_per_step": 217.83846,
+       "images_per_sec": 146.9,
        "variant": "attn=xla,opt=fused",
        "config": "xla_no_triton_gemm",
-       "config_file": "jax_r1_notriton.json"
+       "config_file": "jax_r1_xla_no_triton_gemm.json"
       },
       {
        "kind": "train",
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        219.39143,
-        220.12424,
-        220.93049,
-        221.66282,
-        221.28548,
-        221.60975,
-        221.82607
+        216.23678,
+        216.6378,
+        217.38499,
+        217.7088,
+        217.86863,
+        218.03984,
+        218.0364
        ],
-       "ms_per_step": 221.28548,
-       "images_per_sec": 144.61,
+       "ms_per_step": 217.7088,
+       "images_per_sec": 146.99,
        "variant": "attn=xla,opt=fused",
        "config": "xla_no_triton_gemm",
-       "config_file": "jax_r2_notriton.json"
+       "config_file": "jax_r2_xla_no_triton_gemm.json"
       }
      ],
      "parity_pass": true
@@ -5200,15 +5261,15 @@
    },
    "vs_alien_ml": {
     "pytorch": {
-     "status": "tie",
-     "speedup": 0.9996
+     "status": "win",
+     "speedup": 1.0374
     },
     "jax": {
      "status": "win",
-     "speedup": 1.0417
+     "speedup": 1.0791
     }
    },
-   "fastest": "pytorch"
+   "fastest": "alien_ml"
   },
   "train_f32_b64": {
    "kind": "train",
@@ -5591,8 +5652,8 @@
  },
  "summary_vs_alien_ml": {
   "pytorch": {
-   "win": 8,
-   "tie": 4,
+   "win": 9,
+   "tie": 3,
    "loss": 0,
    "missing": 0
   },

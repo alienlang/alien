@@ -596,7 +596,7 @@ function xaAirOptLIdxAddEntry(op, args, addM, valtbl) {
       return null;
     } else {
       const prev = (addM.get(head(pair)) ?? null);
-      if ((prev === null)) {
+      if (((prev === null) || al_eq(head(prev), sym("shl")))) {
         return pair;
       } else {
         const sum_2 = (tail(prev) + tail(pair));
@@ -610,7 +610,25 @@ function xaAirOptLIdxAddEntry(op, args, addM, valtbl) {
   }
 }
 
-/** Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095. */
+/** Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0. */
+// local
+/** @param {bigint} k @returns {bigint} */
+function xaAirOptLIdxShlScale(tyop, k) {
+  const ts = al_str(xaAirVOpArg1(tyop));
+  if (((k === 2n) && al_equal(ts, "i32"))) {
+    return 4n;
+  } else if (((k === 3n) &&
+    (al_equal(ts, "i64") || al_equal(ts, "val") || al_equal(ts, "ptr") || al_equal(ts, "f64")))) {
+    return 8n;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+ * and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
+ */
 // local
 function xaAirOptLIdxFoldLoadx(ins, args, addM) {
   const n = xaListLen(args);
@@ -630,8 +648,27 @@ function xaAirOptLIdxFoldLoadx(ins, args, addM) {
       f64p(sc) ||
       (!al_truthy(xaAirLFixnumFits(sc))) ||
       (!numberp(d)) ||
-      f64p(d) ||
-      (!((sc === 1n) || (sc === 2n) || (sc === 4n) || (sc === 8n))))) {
+      f64p(d))) {
+      return null;
+    } else if (al_eq(head(hit), sym("shl"))) {
+      const nsc = ((sc === 1n) ? xaAirOptLIdxShlScale(nth(0n, args), nth(2n, hit)) : 0n);
+      if ((nsc > 0n)) {
+        return xaAirMkInst(
+          xaAirInstDsts(ins),
+          "l.loadx",
+          (
+            (n === 5n)
+              ? [nth(0n, args), nth(1n, args), [sym("var"), nth(1n, hit)], [sym("imm-i"), nsc], nth(4n, args)]
+              : [nth(0n, args), nth(1n, args), [sym("var"), nth(1n, hit)], [sym("imm-i"), nsc]]
+          ),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirInstAttrs(ins)
+        );
+      } else {
+        return null;
+      }
+    } else if ((!((sc === 1n) || (sc === 2n) || (sc === 4n) || (sc === 8n)))) {
       return null;
     } else {
       const nd = (d + (tail(hit) * sc));
@@ -667,6 +704,7 @@ function xaAirOptLIdxFoldStorex(ins, args, addM) {
     const d = ((n === 5n) ? 0n : (al_eq(xaAirVOpTag(nth(4n, args)), sym("imm-i")) ? xaAirVOpArg1(nth(4n, args)) : null));
     const vop = ((n === 6n) ? nth(5n, args) : nth(4n, args));
     if (((hit === null) ||
+      al_eq(head(hit), sym("shl")) ||
       (d === null) ||
       (!numberp(sc)) ||
       f64p(sc) ||
@@ -720,7 +758,20 @@ function xaAirOptLIdxInsts(insts, i, n, valtbl, addM, acc, chg) {
       } else {
         return mapPut(addM, xaAirVDstName(head(dsts)), e);
       }
-    })() : addM));
+    })() : ((al_equal(op, "l.shl") &&
+      (attrs === null) &&
+      pairp(dsts) &&
+      (tail(dsts) === null) &&
+      al_equal(xaAirVDstType(head(dsts)), "i64") &&
+      pairp(args) &&
+      pairp(tail(args)) &&
+      al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+      al_truthy(xaAirVTypeIsP(xaAirVValType(xaAirVOpArg1(nth(0n, args)), valtbl), "i64")) &&
+      al_truthy((() => {
+        const k = xaAirVOpArg1(nth(1n, args));
+        return (numberp(k) && (al_bool((!f64p(k))) && (al_bool((k === 2n)) || al_bool((k === 3n)))));
+      })())) ? mapPut(addM, xaAirVDstName(head(dsts)), [sym("shl"), xaAirVOpArg1(nth(0n, args)), xaAirVOpArg1(nth(1n, args))]) : addM)));
     return xaAirOptLIdxInsts(insts, al_wrap((i + 1n)), n, valtbl, nadd, nacc, chg1);
   }
 }
@@ -2445,7 +2496,7 @@ function xaAirOptLLutIdxHi(idxOp, avM, fx, maxHi) {
             (!f64p(tail(vk))) &&
             al_truthy(xaAirLFixnumFits(tail(vk))) &&
             (tail(vk) >= 0n) &&
-            (tail(vk) <= 64n))
+            (tail(vk) <= 65536n))
             ? xaAirOptLKbNonnegHi((avM.get(head(vk)) ?? null), maxHi)
             : null
         );
@@ -2513,19 +2564,6 @@ function xaAirOptLLutCollect(bids, h, body, largs, fx, avM, grp) {
   }
 }
 
-/** Picks the LUT group with the most check blocks (requiring at least 3 checks). */
-// local
-function xaAirOptLLutBestGrp(ks, grp, best) {
-  if ((ks === null)) {
-    return best;
-  } else {
-    const e = (grp.get(head(ks)) ?? null);
-    const n = xaListLen(nth(3n, e));
-    const bn = ((best === null) ? 2n : xaListLen(nth(3n, best)));
-    return xaAirOptLLutBestGrp(tail(ks), grp, ((n > bn) ? e : best));
-  }
-}
-
 /** Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil. */
 // local
 function xaAirOptLLutTryHdr(h, fn, fx, avM) {
@@ -2537,7 +2575,7 @@ function xaAirOptLLutTryHdr(h, fn, fx, avM) {
   const outs = xaAirOptLicmOutsidePreds((predsM.get(h) ?? null), body, null);
   const hname = xaAirBlkName(al_vec_ref(blocks, h));
   const pre = ((pairp(outs) && (tail(outs) === null)) ? head(outs) : null);
-  if (((pre === null) || (xaListLen(bids) > 200n) || (stringFind(hname, "_lut", 0n) >= 0n))) {
+  if (((pre === null) || (xaListLen(bids) > 160n) || (stringFind(hname, "_lut", 0n) >= 0n))) {
     return null;
   } else {
     const lp = [h, body, bids, head(latches), pre, hname, null, null];
@@ -2549,33 +2587,15 @@ function xaAirOptLLutTryHdr(h, fn, fx, avM) {
     } else {
       const largs = xaAirOptLicmEdgeArgs(latches, blocks, hname, null);
       const grp = xaAirOptLLutCollect(bids, h, body, largs, fx, avM, new Map());
-      const best = xaAirOptLLutBestGrp(mapKeys(grp), grp, null);
-      if ((best === null)) {
+      const gs = xaAirOptLLutPickGroups(mapKeys(grp), grp, null, 0n, 0n);
+      if ((gs === null)) {
         return null;
       } else {
-        const v = nth(0n, best);
-        const form = nth(1n, best);
-        const umax = nth(2n, best);
-        const ckBids = nth(3n, best);
+        const ckBids = xaAirOptLLutAllBids(gs, null);
         const dk = xaAirOptLoopDisp(lp, fx, new Map());
         const am = al_vec_ref(dk, 2n);
-        const vop = (am.has(v) ? (am.get(v) ?? null) : [sym("var"), v]);
-        const tk0 = al_vec_ref(dk, 3n);
-        const ms0 = xaAirOptLoopMs(tk0);
-        const l0 = xaAirOptLoopEmit(
-          ms0,
-          "lut_l",
-          "i64",
-          "l.load",
-          [[sym("imm-type"), "i64"], vop, [sym("imm-i"), (al_eq(form, sym("str6")) ? 6n : 3n)]],
-          fx
-        );
-        const l1 = (
-          al_eq(form, sym("pvec3s"))
-            ? xaAirOptLoopEmit(tail(l0), "lut_s", "i64", "l.shl", [head(l0), [sym("imm-i"), 3n]], fx)
-            : l0
-        );
-        const ok = xaAirOptLoopEmit(tail(l1), "lut_ok", "b1", "l.ult", [[sym("imm-i"), umax], head(l1)], fx);
+        const ms0 = xaAirOptLoopMs(al_vec_ref(dk, 3n));
+        const ok = xaAirOptLLutEmitConds(gs, am, ms0, null, fx);
         const cl = xaAirOptLoopClone(
           xaAirOptLoopCurBlks(tail(rg), new Map(), blocks, null),
           fx,
@@ -2632,8 +2652,8 @@ function xaAirOptLLutLoopHdrs(hdrs, fn, fx, avM) {
 }
 
 /**
- * `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
- * into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+ * `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+ * into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
  */
 function xaAirOptLLutBceFn(fn) {
   const blocks = xaAirFnBlocks(fn);
@@ -2674,12 +2694,12 @@ function xaAirOptLO2Pre(fn) {
   }
 }
 
-/** Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding). */
+/** Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold). */
 function xaAirOptLO2Post(fn) {
   if ((!al_truthy(xaAirOptLoopEnabledP(fn)))) {
     return fn;
   } else {
-    return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(fn));
+    return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(fn)));
   }
 }
 

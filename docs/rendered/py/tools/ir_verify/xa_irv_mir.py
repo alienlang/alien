@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -862,15 +862,30 @@ def xav_amir_check_unpriv_d4a_fns(mir_fns) -> str | None:
         else:
             return xav_amir_check_unpriv_d4a_fns(tail(mir_fns))
 
-# Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+# True when x86-64 bounds-option value `bopts` enables linked-image CPU-feature FMA/F16C opcodes (`t` or odd bitmask).
 # local
-def xav_amir_check_d4a_isa(ins, fn_name: str, idx: int, strict_p: bool, op: int, alen: int) -> str | None:
+def xav_bopts_fpx_p(bopts) -> bool:
+    return (
+        True
+        if al_eq(bopts, True)
+        else (al_bool((not al_num_eq((bopts & 1), 0))) if al_truthy(fixnump(bopts)) else None)
+    )
+
+# True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
+# local
+def xav_bopts_priv_p(bopts) -> bool:
+    return (al_bool((not al_num_eq((bopts & 2), 0))) if al_truthy(fixnump(bopts)) else None)
+
+# Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
+# unless `--allow-priv-isa` is also active).
+# local
+def xav_amir_check_d4a_isa(ins, fn_name: str, idx: int, strict_p: bool, allow_priv: bool, op: int, alen: int) -> str | None:
     if (al_num_eq(op, 235) or al_num_eq(op, 236)):
         if (al_num_eq(alen, 2) and al_truthy(xav_reg_ok_p(xav_i1(ins)))):
             return None
         else:
             return (fn_name + "@" + str(idx) + ": invalid rdrand/rdseed operand in op " + str(op))
-    elif al_truthy(strict_p):
+    elif (al_truthy(strict_p) and (not al_truthy(allow_priv))):
         return (fn_name + "@" + str(idx) + ": forbidden privileged ISA op under --strict-unpriv: " + str(op))
     elif (not al_num_eq(alen, 1)):
         return (fn_name + "@" + str(idx) + ": unexpected operands on 0-arg op " + str(op))
@@ -882,7 +897,7 @@ def xav_amir_check_d4a_isa(ins, fn_name: str, idx: int, strict_p: bool, op: int,
 # minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 # SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 # probe 182); label ops route to `xav-amir-check-inst-labels`.
-def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool):
+def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts):
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": MIR instruction is not a list")
     else:
@@ -927,7 +942,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     xav_check_fpx_inst(ins, fn_name, idx, op, alen),
                     lambda: (
                         None
-                        if al_truthy(allow_fpx)
+                        if al_truthy(xav_bopts_fpx_p(bopts))
                         else (fn_name + "@" + str(idx) + ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
                     )
                 )
@@ -1106,7 +1121,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                 else:
                     return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
             elif al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229) or al_equal(__xar_case_k, 230) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 232) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 234) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236) or al_equal(__xar_case_k, 237):
-                return xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, op, alen)
+                return xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, xav_bopts_priv_p(bopts), op, alen)
             elif al_equal(__xar_case_k, 183):
                 if (al_num_eq(alen, 3) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
@@ -1286,15 +1301,15 @@ def xav_amir_check_inst_labels[V](ins: list[Any], fn_name: str, idx: int, local_
         return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
 
 # Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-def xav_amir_check_bounds_loop[V](insts: list[Any], idx: int, fn_name: str, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool):
+def xav_amir_check_bounds_loop[V](insts: list[Any], idx: int, fn_name: str, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts):
     if (insts is None):
         return None
     else:
-        e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx)
+        e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, bopts)
         if (not (e is None)):
             return e
         else:
-            return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx)
+            return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, bopts)
 
 # RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
 # (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).

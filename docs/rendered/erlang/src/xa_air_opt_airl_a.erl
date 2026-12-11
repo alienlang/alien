@@ -2516,7 +2516,7 @@ xa_air_opt_l_sr_binop_facts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, Not
         end
     end,
     IsF61 = case (Opstr =:= "l.sar") of
-        true -> case (not (Cb =:= nil orelse Cb =:= [])) of
+        true -> case case (not (Cb =:= nil orelse Cb =:= [])) of
             true ->
                 case al_truthy(xa_air_l_fixnum_fits(al_cdr(Cb))) of
                     true ->
@@ -2524,6 +2524,10 @@ xa_air_opt_l_sr_binop_facts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, Not
                     false -> nil
                 end;
             false -> nil
+        end of
+            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+            _ ->
+                xa_air_opt_l_op_fit61_p(A0, Fit61M, Valtbl)
         end;
         false -> case (Opstr =:= "l.shr") of
             true -> case (not (Cb =:= nil orelse Cb =:= [])) of
@@ -2539,12 +2543,12 @@ xa_air_opt_l_sr_binop_facts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, Not
                 true -> case ((not (Ca =:= nil orelse Ca =:= [])) andalso
                     (al_cdr(Ca) >= 0) andalso
                     (al_cdr(Ca) =< 1152921504606846975)) of
-                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                     _ ->
                         case ((not (Cb =:= nil orelse Cb =:= [])) andalso
                             (al_cdr(Cb) >= 0) andalso
                             (al_cdr(Cb) =< 1152921504606846975)) of
-                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                             _ ->
                                 case al_truthy(xa_air_opt_l_op_fit61_p(A0, Fit61M, Valtbl)) of
                                     true ->
@@ -2700,8 +2704,8 @@ xa_air_opt_l_sr_binop_bits(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB
                 false -> case ((Opstr =:= "l.sar") andalso
                     (not (Cb =:= nil orelse Cb =:= [])) andalso
                     (al_cdr(Cb) == 3) andalso
-                    (not al_null(xa_air_opt_l_match_sar3_add(A0, DefM, Valtbl, Blocks)))) of
-                    true -> Mr = xa_air_opt_l_match_sar3_add(A0, DefM, Valtbl, Blocks),
+                    (not al_null(xa_air_opt_l_match_sar3_add_ext(A0, DefM, Valtbl, Blocks)))) of
+                    true -> Mr = xa_air_opt_l_match_sar3_add_ext(A0, DefM, Valtbl, Blocks),
                     Nins_2 = xa_air_mk_inst(Dsts, "l.add", [al_car(Mr), ['imm-i', al_cdr(Mr)]], Facts, Isrc, Attrs),
                     xa_air_opt_l_sr_insts(
                         Insts,

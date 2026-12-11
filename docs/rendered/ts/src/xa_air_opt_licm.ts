@@ -972,19 +972,7 @@ export function xaAirOptLicmSelInsts(insts: unknown, i: bigint, n: bigint, cx: u
         : xaAirOptLicmCand(ins, cx, nth(1n, st), prefixOk)
     );
     const dn = ((c === null) ? null : nth(0n, head(xaAirInstDsts(ins))));
-    const want = (
-      (!(c === null))
-        ? (
-          (!al_truthy(skipP))
-            ? (
-              (!(al_truthy(al_vec_ref(cx, 5n))))
-                ? ((!(al_truthy(al_vec_ref(cx, 10n)))) ? xaAirOptLicmFconstP(c) : null)
-                : null
-            )
-            : null
-        )
-        : null
-    );
+    const want = xaAirOptLicmWantP(c, skipP, cx);
     const late = (
       al_bool((!(c === null))) &&
       (
@@ -1301,7 +1289,8 @@ export function xaAirOptLicmNeedSet(insts: unknown, need: unknown): unknown {
  */
 export function xaAirOptLicmCommit(pre: unknown, bids: unknown, dd: unknown, opt: unknown, bm: unknown, cx: unknown, gs: unknown): unknown {
   const groups = nth(2n, dd);
-  const us = xaAirOptLicmBudget(nth(0n, dd), groups, nth(1n, dd), opt, bids, bm, cx);
+  const opt1 = xaAirOptLicmTrimOpt(nth(0n, dd), groups, nth(1n, dd), opt, bids, bm, cx);
+  const us = xaAirOptLicmBudget(nth(0n, dd), groups, nth(1n, dd), opt1, bids, bm, cx);
   if ((us === null)) {
     return gs;
   } else {
@@ -1628,7 +1617,7 @@ export function xaAirOptLicmMergeDups(dups: unknown, dn: unknown, merged: unknow
  * themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
  */
 export function xaAirOptLicmGpCap(): bigint {
-  return 8n;
+  return 9n;
 }
 
 /** FP register cap (see xa-air-opt-licm-gp-cap). */
@@ -1921,9 +1910,10 @@ export function xaAirOptLicmPkBlks(bids: unknown, bm: unknown, blocks: unknown, 
  * number of simultaneously live GP and FP values at any point of a non-cold block.
  */
 export function xaAirOptLicmPressure(bids: unknown, bm: unknown, blocks: unknown, blkidx: unknown, body: unknown, hs: unknown, msub: unknown, valtbl: unknown): unknown {
-  const sums = xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, msub, new Map());
+  const amap = xaAirOptLicmAliasMap(bids, bm, blocks, hs, msub);
+  const sums = xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, amap, new Map());
   const lin = xaAirOptLicmLvFix(reverse(bids), sums, new Map(), 0n);
-  return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0n, 0n);
+  return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, amap, valtbl, 0n, 0n);
 }
 
 /**
@@ -2006,7 +1996,7 @@ export function xaAirOptLicmDropIdx(us: unknown, i: bigint, idx: unknown, droppe
 export function xaAirOptLicmBudget(us: unknown, groups: unknown, subst: unknown, opt: unknown, bids: unknown, bm: unknown, cx: unknown): unknown {
   if (((us === null) || (al_len(opt) === 0n))) {
     return us;
-  } else if ((!(al_truthy(xaAirOptLicmSmallP(bids, bm, 0n, 0n))))) {
+  } else if ((!(al_truthy(xaAirOptLicmSmallHotP(bids, bm, al_vec_ref(cx, 4n), 0n, 0n))))) {
     return xaAirOptLicmDropOpt(us, opt, new Map(), null);
   } else {
     return xaAirOptLicmBudgetMeasure(us, groups, subst, opt, bids, bm, cx);

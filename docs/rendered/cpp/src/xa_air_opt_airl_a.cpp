@@ -3188,15 +3188,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }();
   const auto is_f61 = [&]() -> AlVal {
     if (al_equal(opstr, "l.sar")) {
-      return al_and(
-        (!al_is_null(cb)),
+      return al_or(
+        al_and(
+          (!al_is_null(cb)),
+          [&]() -> AlVal {
+            return al_and(
+              xa_air_l_fixnum_fits(al_tail(cb)),
+              [&]() -> AlVal {
+                return ((al_tail(cb) & int64_t{63}) >= int64_t{3});
+              }
+            );
+          }
+        ),
         [&]() -> AlVal {
-          return al_and(
-            xa_air_l_fixnum_fits(al_tail(cb)),
-            [&]() -> AlVal {
-              return ((al_tail(cb) & int64_t{63}) >= int64_t{3});
-            }
-          );
+          return xa_air_opt_l_op_fit61_p(a0, fit61_m, valtbl);
         }
       );
     } else if (al_equal(opstr, "l.shr")) {
@@ -3387,8 +3392,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else if (al_equal(opstr, "l.sar") &&
     (!al_is_null(cb)) &&
     (al_tail(cb) == int64_t{3}) &&
-    (!(al_is_null(xa_air_opt_l_match_sar3_add(a0, def_m, valtbl, blocks))))) {
-    const auto mr = xa_air_opt_l_match_sar3_add(a0, def_m, valtbl, blocks);
+    (!(al_is_null(xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks))))) {
+    const auto mr = xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks);
     const auto nins = xa_air_mk_inst(
       dsts,
       "l.add",

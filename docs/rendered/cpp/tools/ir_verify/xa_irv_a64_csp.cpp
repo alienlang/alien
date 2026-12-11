@@ -3058,6 +3058,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         } else if (al_is_pair(xav_a64_csp_tnames(fr)) &&
           xav_a64_csp_tok_has_p(x, al_head(xav_a64_csp_tnames(fr)))) {
           return al_put(m, al_head(pr), tn(pr));
+        } else if (al_is_pair(fr) && al_eq(al_head(fr), al_sym("k")) && al_equal(x, fr)) {
+          return al_put(m, al_head(pr), tn(pr));
         } else if (al_is_pair(fr) && al_eq(al_head(fr), al_sym("c")) && xav_a64_csp_gc_safe_p(x, al_tail(fr))) {
           return al_put(m, al_head(pr), tn(pr));
         } else if (al_is_pair(fr) &&

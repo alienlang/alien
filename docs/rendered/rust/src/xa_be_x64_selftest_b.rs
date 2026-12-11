@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1007,46 +1007,53 @@ pub fn xa_be_x64_tramp_marshal_args_sysv(params: Val, idx: Val, gi: Val, fi: Val
     }
 }
 
-/// Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
-pub fn xa_be_x64_tramp_marshal_args_win64(params: Val, idx: Val, outer_off: Val, acc: Val) -> Val {
+/// Compute Win64 trampoline saved-arg / stack-arg offset from outer_c_rsp for positional slot `slot`.
+// local
+fn xa_be_x64_win64_slot_off(slot: Val, is_fp: Val) -> Val {
+    if (slot < 4) {
+        al_wrap(((if al_truthy(&(is_fp)) { 224 } else { 192 }) + al_wrap((slot * 8))))
+    } else {
+        al_wrap((368 + al_wrap((al_wrap((slot - 4)) * 8))))
+    }
+}
+
+/// Emit Win64 FFI v2 argument marshaling tracking positional `slot` separately from GC slot `idx` (`c-bytes` uses 2 slots).
+// local
+fn xa_be_x64_tramp_marshal_args_win64_at(params: Val, idx: Val, slot: Val, outer_off: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(params));
         let gc_off = al_wrap((-16 - al_wrap((idx * 8))));
         let is_fp = ((fty == "f64") || (fty == "f32"));
-        let src_off = if (idx < 4) {
-            al_wrap(((if al_truthy(&(is_fp)) { 224 } else { 192 }) + al_wrap((idx * 8))))
-        } else {
-            al_wrap((368 + al_wrap((al_wrap((idx - 4)) * 8))))
-        };
+        let src_off = xa_be_x64_win64_slot_off(slot, is_fp);
         let a0 = cons(vec![2, 10, 5, outer_off], acc);
         if ((fty == "i64") || (fty == "int")) {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 7, 10, src_off], __th_1);
             let __th_3 = cons(vec![9, "rt_ffi_i64_to_val"], __th_2);
             let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
         } else if ((fty == "u64") || (fty == "c-ptr")) {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 7, 10, src_off], __th_1);
             let __th_3 = cons(vec![9, "rt_ffi_u64_to_val"], __th_2);
             let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
         } else if (fty == "i32") {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 0, 10, src_off], __th_1);
             let __th_3 = cons(vec![145, 32, 0, 0], __th_2);
             let __th_4 = cons(vec![34, 0, 3], __th_3);
             let __th_5 = cons(vec![3, 5, gc_off, 0], __th_4);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_5)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_5)
         } else if (fty == "u32") {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 0, 10, src_off], __th_1);
             let __th_3 = cons(vec![56, 0, 0], __th_2);
             let __th_4 = cons(vec![34, 0, 3], __th_3);
             let __th_5 = cons(vec![3, 5, gc_off, 0], __th_4);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_5)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_5)
         } else if (fty == "bool") {
             let __th_1 = a0;
             let __th_2 = cons(vec![38, 0, 10, src_off], __th_1);
@@ -1056,30 +1063,43 @@ pub fn xa_be_x64_tramp_marshal_args_win64(params: Val, idx: Val, outer_off: Val,
             let __th_6 = cons(vec![16, 10, "rt_val_t"], __th_5);
             let __th_7 = cons(vec![76, "ne", 11, 10], __th_6);
             let __th_8 = cons(vec![3, 5, gc_off, 11], __th_7);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_8)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_8)
         } else if (fty == "f64") {
             let __th_1 = a0;
             let __th_2 = cons(vec![95, 0, 10, src_off], __th_1);
             let __th_3 = cons(vec![9, "rt_ffi_box_f64"], __th_2);
             let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
         } else if (fty == "f32") {
             let __th_1 = a0;
             let __th_2 = cons(vec![114, 0, 10, src_off], __th_1);
             let __th_3 = cons(vec![116, 0, 0], __th_2);
             let __th_4 = cons(vec![9, "rt_ffi_box_f64"], __th_3);
             let __th_5 = cons(vec![3, 5, gc_off, 0], __th_4);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_5)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_5)
         } else if (fty == "c-str") {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 7, 10, src_off], __th_1);
             let __th_3 = cons(vec![9, "rt_ffi_cstr_to_val"], __th_2);
             let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
+        } else if (fty == "c-bytes") {
+            let len_off = xa_be_x64_win64_slot_off(al_wrap((slot + 1)), None);
+            let __th_1 = a0;
+            let __th_2 = cons(vec![2, 7, 10, src_off], __th_1);
+            let __th_3 = cons(vec![2, 6, 10, len_off], __th_2);
+            let __th_4 = cons(vec![9, "rt_ffi_cbytes_to_val"], __th_3);
+            let __th_5 = cons(vec![3, 5, gc_off, 0], __th_4);
+            xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 2)), outer_off, __th_5)
         } else {
             panic!("{}", concat("xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: ", fty));
         }
     }
+}
+
+/// Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
+pub fn xa_be_x64_tramp_marshal_args_win64(params: Val, idx: Val, outer_off: Val, acc: Val) -> Val {
+    xa_be_x64_tramp_marshal_args_win64_at(params, idx, idx, outer_off, acc)
 }
 
 /// Emit Win64 return-value unmarshaling from GC slot [rbp - 16] into [outer_c_rsp + 192].
