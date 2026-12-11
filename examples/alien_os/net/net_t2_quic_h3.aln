@@ -69,7 +69,7 @@
 ;; Run pure os_net_quic_v1 + os_net_h3 + os_net_quic_host smoke checks.
 (def- verify-pure-quic-h3-smoke ((ok bool)) -> bool !io
   (let* ((cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128)
-                                      (qa/QUIC-AEAD-FAIL-LIMIT) 0 0 0 0 nil nil 1))
+                                      (qa/QUIC-AEAD-FAIL-LIMIT) 0 0 0 0 nil nil 1 ""))
          (c-r (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example" "ALN3DCID" "ALN3SCID" 4 cr0))
          (h3s (h3/os-net-h3-conn-new 4))
          (set-r (h3/os-net-h3-encode-settings-static))
