@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 122 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1594,6 +1594,117 @@ function xaBeWasmDietErrorRoutines(): unknown {
         [sym("call-void"), "rt_err_type"]
       ],
       [sym("ret")]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_chk_pair",
+      [[sym("v"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("v")], 7n], 1n],
+        [sym("call-void"), "rt_err_pair"]
+      ],
+      [sym("ret")]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_chk_sub",
+      [[sym("v"), sym("val")], [sym("sub"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("!="), [sym("and"), sym("w"), 7n], 5n],
+            [
+              sym("!="),
+              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n],
+              sym("sub")
+            ]
+          ],
+          [sym("call-void"), "rt_err_type"]
+        ]
+      ],
+      [sym("ret")]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_vref0",
+      [[sym("v"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]]],
+        [
+          sym("if"),
+          [sym("=="), [sym("and"), [sym("load"), sym("i64"), sym("p"), 0n], 248n], 104n],
+          [sym("ret"), [sym("load"), sym("val"), sym("p"), 16n]],
+          [sym("ret"), [sym("load"), sym("val"), sym("p"), 8n]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_vref1",
+      [[sym("v"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [sym("tailcall"), "rt_b_vec_ref", sym("v"), [sym("i64->val"), 8n]]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_match_adt2",
+      [
+        [sym("v"), sym("val")],
+        [sym("vlen"), sym("val")],
+        [sym("t0"), sym("i64")],
+        [sym("t1"), sym("i64")],
+        [sym("ma"), sym("val")],
+        [sym("mf"), sym("val")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("lf"), sym("i64"), [sym("val->i64"), sym("vlen")]]],
+        [sym("if"), [sym("<"), sym("lf"), 8n], [sym("call-void"), "rt_wasm_error_str", sym("mf")]],
+        [
+          sym("let"),
+          [[sym("tg"), sym("i64"), [sym("val->i64"), [sym("call"), "rt_wasm_vref0", sym("v")]]]],
+          [
+            sym("if"),
+            [sym("=="), sym("tg"), sym("t0")],
+            [
+              sym("progn"),
+              [sym("if"), [sym("!="), sym("lf"), 16n], [sym("call-void"), "rt_wasm_error_str", sym("ma")]],
+              [sym("ret"), 1n]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("=="), sym("tg"), sym("t1")],
+            [
+              sym("progn"),
+              [sym("if"), [sym("!="), sym("lf"), 16n], [sym("call-void"), "rt_wasm_error_str", sym("ma")]],
+              [sym("ret"), 0n]
+            ]
+          ],
+          [sym("call-void"), "rt_wasm_error_str", sym("mf")],
+          [sym("ret"), 0n]
+        ]
+      ]
     ],
     [
       sym("routine"),
@@ -4529,155 +4640,66 @@ function xaBeWasmDietCompactHeapRoutines(): unknown {
   ];
 }
 
-/** Compact Wasm32 fixed-size vec allocators and deduplicated `rt_b_*` / `rt_fbip_*` typed-vector setters under `--wasm-compact`. */
+/** Build one `rt_alloc_vecK_wasm` routine form for `k` slots (`params` = `(a b ...)`). */
 // local
-function xaBeWasmDietCompactVecRoutines(): unknown {
+function xaBeWasmDietMkAllocVecRt(k: unknown, params: unknown): unknown {
+  const sz = al_wrap((16n + al_wrap((8n * k))));
+  const hdr = (al_wrap((sz << 8n)) | 104n);
+  const pds = xaBeWasmDietValParams(params, null);
+  const sts = xaBeWasmDietVecStores(params, 16n, null);
+  return [
+    sym("routine"),
+    ("rt_alloc_vec" + (al_str(k) + "_wasm")),
+    pds,
+    sym("->"),
+    [sym("val")],
+    cons(
+      sym("let*"),
+      cons(
+        [
+          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sz]],
+          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+        ],
+        cons(
+          [sym("store"), sym("i64"), sym("pp"), 0n, hdr],
+          cons(
+            [sym("store"), sym("i64"), sym("pp"), 8n, k],
+            xaAppendFast(sts, [[sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]])
+          )
+        )
+      )
+    )
+  ];
+}
+
+/** Wrap parameter symbol list `ps` into `((p val) ...)` declarations. */
+// local
+function xaBeWasmDietValParams(ps: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeWasmDietValParams(tail(ps), cons([head(ps), sym("val")], acc));
+  }
+}
+
+/** Emit `(store val pp off p)` forms for each symbol in `ps`. */
+// local
+function xaBeWasmDietVecStores(ps: unknown, off: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeWasmDietVecStores(tail(ps), al_wrap((off + 8n)), cons([sym("store"), sym("val"), sym("pp"), off, head(ps)], acc));
+  }
+}
+
+/** Build deduplicated `rt_tvec_set_<tag>_wasm` + `rt_b_<tag>_vec_set` + `rt_fbip_<tag>_vec_set` routines. */
+// local
+function xaBeWasmDietMkTvecSet(tag: unknown, sub: unknown, errFn: unknown, convTy: unknown, convFn: unknown, stTy: unknown, stride: unknown, stExpr: unknown): unknown {
+  const wnm = ("rt_tvec_set_" + (tag + "_wasm"));
   return [
     [
       sym("routine"),
-      "rt_alloc_vec1_wasm",
-      [[sym("a"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let*"),
-        [
-          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 24n]],
-          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
-        ],
-        [sym("store"), sym("i64"), sym("pp"), 0n, 6248n],
-        [sym("store"), sym("i64"), sym("pp"), 8n, 1n],
-        [sym("store"), sym("val"), sym("pp"), 16n, sym("a")],
-        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_alloc_vec2_wasm",
-      [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let*"),
-        [
-          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 32n]],
-          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
-        ],
-        [sym("store"), sym("i64"), sym("pp"), 0n, 8296n],
-        [sym("store"), sym("i64"), sym("pp"), 8n, 2n],
-        [sym("store"), sym("val"), sym("pp"), 16n, sym("a")],
-        [sym("store"), sym("val"), sym("pp"), 24n, sym("b")],
-        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_alloc_vec3_wasm",
-      [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("c"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let*"),
-        [
-          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 40n]],
-          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
-        ],
-        [sym("store"), sym("i64"), sym("pp"), 0n, 10344n],
-        [sym("store"), sym("i64"), sym("pp"), 8n, 3n],
-        [sym("store"), sym("val"), sym("pp"), 16n, sym("a")],
-        [sym("store"), sym("val"), sym("pp"), 24n, sym("b")],
-        [sym("store"), sym("val"), sym("pp"), 32n, sym("c")],
-        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_alloc_vec4_wasm",
-      [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("c"), sym("val")], [sym("d"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let*"),
-        [
-          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 48n]],
-          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
-        ],
-        [sym("store"), sym("i64"), sym("pp"), 0n, 12392n],
-        [sym("store"), sym("i64"), sym("pp"), 8n, 4n],
-        [sym("store"), sym("val"), sym("pp"), 16n, sym("a")],
-        [sym("store"), sym("val"), sym("pp"), 24n, sym("b")],
-        [sym("store"), sym("val"), sym("pp"), 32n, sym("c")],
-        [sym("store"), sym("val"), sym("pp"), 40n, sym("d")],
-        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_alloc_vec5_wasm",
-      [
-        [sym("a"), sym("val")],
-        [sym("b"), sym("val")],
-        [sym("c"), sym("val")],
-        [sym("d"), sym("val")],
-        [sym("e"), sym("val")]
-      ],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let*"),
-        [
-          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 56n]],
-          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
-        ],
-        [sym("store"), sym("i64"), sym("pp"), 0n, 14440n],
-        [sym("store"), sym("i64"), sym("pp"), 8n, 5n],
-        [sym("store"), sym("val"), sym("pp"), 16n, sym("a")],
-        [sym("store"), sym("val"), sym("pp"), 24n, sym("b")],
-        [sym("store"), sym("val"), sym("pp"), 32n, sym("c")],
-        [sym("store"), sym("val"), sym("pp"), 40n, sym("d")],
-        [sym("store"), sym("val"), sym("pp"), 48n, sym("e")],
-        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_tvec_copy_wasm",
-      [[sym("v"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let*"),
-        [
-          [
-            sym("totb"),
-            sym("i64"),
-            [
-              sym("shr"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]], 0n],
-              8n
-            ]
-          ],
-          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]]
-        ],
-        [
-          sym("memcpy"),
-          [sym("i64->ptr"), sym("p")],
-          [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]],
-          sym("totb")
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), sym("p")],
-          0n,
-          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], -5n]
-        ],
-        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_tvec_set_f32_wasm",
+      wnm,
       [
         [sym("v"), sym("val")],
         [sym("idx"), sym("val")],
@@ -4700,10 +4722,10 @@ function xaBeWasmDietCompactVecRoutines(): unknown {
             [
               sym("!="),
               [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n],
-              88n
+              sub
             ]
           ],
-          [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("w")]
+          [sym("tailcall"), errFn, sym("w")]
         ],
         [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("tailcall"), "rt_prim_oob_val"]],
         [
@@ -4717,7 +4739,7 @@ function xaBeWasmDietCompactVecRoutines(): unknown {
           [
             sym("let*"),
             [
-              [sym("fb"), sym("i32"), [sym("call"), "rt_w1d_val_to_f32_bits", sym("val_v")]],
+              [sym("cv"), convTy, [sym("call"), convFn, sym("val_v")]],
               [
                 sym("c"),
                 sym("val"),
@@ -4736,12 +4758,12 @@ function xaBeWasmDietCompactVecRoutines(): unknown {
             ],
             [
               sym("storex"),
-              sym("i32"),
+              stTy,
               [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("c")], 5n]],
               sym("i"),
-              4n,
+              stride,
               16n,
-              sym("fb")
+              stExpr
             ],
             [sym("ret"), sym("c")]
           ]
@@ -4750,205 +4772,83 @@ function xaBeWasmDietCompactVecRoutines(): unknown {
     ],
     [
       sym("routine"),
-      "rt_b_f32_vec_set",
+      ("rt_b_" + (tag + "_vec_set")),
       [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]],
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_tvec_set_f32_wasm", sym("v"), sym("idx"), sym("val_v"), 0n]
+      [sym("tailcall"), wnm, sym("v"), sym("idx"), sym("val_v"), 0n]
     ],
     [
       sym("routine"),
-      "rt_fbip_f32_vec_set",
+      ("rt_fbip_" + (tag + "_vec_set")),
       [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]],
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_tvec_set_f32_wasm", sym("v"), sym("idx"), sym("val_v"), 1n]
-    ],
-    [
-      sym("routine"),
-      "rt_tvec_set_i32_wasm",
-      [
-        [sym("v"), sym("val")],
-        [sym("idx"), sym("val")],
-        [sym("val_v"), sym("val")],
-        [sym("uniq"), sym("i64")]
-      ],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let"),
-        [
-          [sym("w"), sym("i64"), [sym("val->i64"), sym("v")]],
-          [sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]
-        ],
-        [
-          sym("if"),
-          [
-            sym("or"),
-            [sym("!="), [sym("and"), sym("w"), 7n], 5n],
-            [
-              sym("!="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n],
-              184n
-            ]
-          ],
-          [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("w")]
-        ],
-        [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("tailcall"), "rt_prim_oob_val"]],
-        [
-          sym("let"),
-          [
-            [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]],
-            [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]]
-          ],
-          [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("n")]]],
-          [sym("if"), [sym("u>="), sym("i"), sym("n")], [sym("tailcall"), "rt_prim_oob_val"]],
-          [
-            sym("let*"),
-            [
-              [sym("iv"), sym("i64"), [sym("call"), "rt_w1d_val_to_i32", sym("val_v")]],
-              [
-                sym("c"),
-                sym("val"),
-                [
-                  sym("if"),
-                  [
-                    sym("and"),
-                    [sym("!="), sym("uniq"), 0n],
-                    [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
-                    [sym("!="), [sym("call"), "rt_w1d_vec_writable", [sym("-"), [sym("val->i64"), sym("v")], 5n]], 0n]
-                  ],
-                  sym("v"),
-                  [sym("call"), "rt_tvec_copy_wasm", sym("v")]
-                ]
-              ]
-            ],
-            [
-              sym("storex"),
-              sym("i32"),
-              [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("c")], 5n]],
-              sym("i"),
-              4n,
-              16n,
-              [sym("trunc"), sym("i32"), sym("iv")]
-            ],
-            [sym("ret"), sym("c")]
-          ]
-        ]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_b_i32_vec_set",
-      [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_tvec_set_i32_wasm", sym("v"), sym("idx"), sym("val_v"), 0n]
-    ],
-    [
-      sym("routine"),
-      "rt_fbip_i32_vec_set",
-      [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_tvec_set_i32_wasm", sym("v"), sym("idx"), sym("val_v"), 1n]
-    ],
-    [
-      sym("routine"),
-      "rt_tvec_set_u8_wasm",
-      [
-        [sym("v"), sym("val")],
-        [sym("idx"), sym("val")],
-        [sym("val_v"), sym("val")],
-        [sym("uniq"), sym("i64")]
-      ],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let"),
-        [
-          [sym("w"), sym("i64"), [sym("val->i64"), sym("v")]],
-          [sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]
-        ],
-        [
-          sym("if"),
-          [
-            sym("or"),
-            [sym("!="), [sym("and"), sym("w"), 7n], 5n],
-            [
-              sym("!="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n],
-              248n
-            ]
-          ],
-          [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("w")]
-        ],
-        [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("tailcall"), "rt_prim_oob_val"]],
-        [
-          sym("let"),
-          [
-            [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]],
-            [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]]
-          ],
-          [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("n")]]],
-          [sym("if"), [sym("u>="), sym("i"), sym("n")], [sym("tailcall"), "rt_prim_oob_val"]],
-          [
-            sym("let*"),
-            [
-              [sym("uv"), sym("i64"), [sym("call"), "rt_w1d_val_to_u8", sym("val_v")]],
-              [
-                sym("c"),
-                sym("val"),
-                [
-                  sym("if"),
-                  [
-                    sym("and"),
-                    [sym("!="), sym("uniq"), 0n],
-                    [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
-                    [sym("!="), [sym("call"), "rt_w1d_vec_writable", [sym("-"), [sym("val->i64"), sym("v")], 5n]], 0n]
-                  ],
-                  sym("v"),
-                  [sym("call"), "rt_tvec_copy_wasm", sym("v")]
-                ]
-              ]
-            ],
-            [
-              sym("storex"),
-              sym("i8"),
-              [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("c")], 5n]],
-              sym("i"),
-              1n,
-              16n,
-              [sym("trunc"), sym("i8"), sym("uv")]
-            ],
-            [sym("ret"), sym("c")]
-          ]
-        ]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_b_u8_vec_set",
-      [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_tvec_set_u8_wasm", sym("v"), sym("idx"), sym("val_v"), 0n]
-    ],
-    [
-      sym("routine"),
-      "rt_fbip_u8_vec_set",
-      [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_tvec_set_u8_wasm", sym("v"), sym("idx"), sym("val_v"), 1n]
+      [sym("tailcall"), wnm, sym("v"), sym("idx"), sym("val_v"), 1n]
     ]
   ];
+}
+
+/** Compact Wasm32 fixed-size vec allocators and deduplicated `rt_b_*` / `rt_fbip_*` typed-vector setters under `--wasm-compact`. */
+// local
+function xaBeWasmDietCompactVecRoutines(): unknown {
+  return xaAppendFast(
+    [
+      xaBeWasmDietMkAllocVecRt(1n, [sym("a")]),
+      xaBeWasmDietMkAllocVecRt(2n, [sym("a"), sym("b")]),
+      xaBeWasmDietMkAllocVecRt(3n, [sym("a"), sym("b"), sym("c")]),
+      xaBeWasmDietMkAllocVecRt(4n, [sym("a"), sym("b"), sym("c"), sym("d")]),
+      xaBeWasmDietMkAllocVecRt(5n, [sym("a"), sym("b"), sym("c"), sym("d"), sym("e")]),
+      xaBeWasmDietMkAllocVecRt(6n, [sym("a"), sym("b"), sym("c"), sym("d"), sym("e"), sym("f")]),
+      xaBeWasmDietMkAllocVecRt(7n, [sym("a"), sym("b"), sym("c"), sym("d"), sym("e"), sym("f"), sym("g")]),
+      xaBeWasmDietMkAllocVecRt(8n, [sym("a"), sym("b"), sym("c"), sym("d"), sym("e"), sym("f"), sym("g"), sym("h")]),
+      [
+        sym("routine"),
+        "rt_tvec_copy_wasm",
+        [[sym("v"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [
+          sym("let*"),
+          [
+            [
+              sym("totb"),
+              sym("i64"),
+              [
+                sym("shr"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]], 0n],
+                8n
+              ]
+            ],
+            [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]]
+          ],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), sym("p")],
+            [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]],
+            sym("totb")
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), sym("p")],
+            0n,
+            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], -5n]
+          ],
+          [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
+        ]
+      ]
+    ],
+    xaAppendFast(
+      xaBeWasmDietMkTvecSet("f32", 88n, "rt_w1d_err_not_f32v_val", sym("i32"), "rt_w1d_val_to_f32_bits", sym("i32"), 4n, sym("cv")),
+      xaAppendFast(
+        xaBeWasmDietMkTvecSet("i32", 184n, "rt_w1d_err_not_i32v_val", sym("i64"), "rt_w1d_val_to_i32", sym("i32"), 4n, [sym("trunc"), sym("i32"), sym("cv")]),
+        xaBeWasmDietMkTvecSet("u8", 248n, "rt_w1d_err_not_u8v_val", sym("i64"), "rt_w1d_val_to_u8", sym("i8"), 1n, [sym("trunc"), sym("i8"), sym("cv")])
+      )
+    )
+  );
 }
 
 /** Compact deduplicated FBIP beam and vector-batch entrypoints (in-place when unique, copy otherwise without pulling `rt_b_*`). */
@@ -8198,7 +8098,7 @@ function xaBeWasmSpecF64Fns(fns: unknown, cmod: unknown, st0: unknown, acc: unkn
   }
 }
 
-/** Apply flow-sensitive numeric `(f64 x)` specialization (and `--wasm-compact` guard/alloc outlining) across `lmod`. */
+/** Apply flow-sensitive numeric `(f64 x)` specialization (and `--wasm-compact` diamond/guard/alloc outlining) across `lmod`. */
 export function xaBeWasmSpecF64Mod(lmod: unknown, cmod: unknown, td: unknown): unknown {
   const tt = ((cmod === null) ? null : xaCmodTyptbl(cmod));
   const st0 = (((!(tt === null)) && al_truthy(xaCmodStrictTypesP(cmod))) ? head(tail(tt)) : null);
@@ -8209,8 +8109,15 @@ export function xaBeWasmSpecF64Mod(lmod: unknown, cmod: unknown, td: unknown): u
     xaAirModAttrs(lmod)
   );
   const wo = ((td === null) ? null : nth(8n, td));
+  const dbgP = (al_bool((!(wo === null))) && al_bool((!((wo.get("dbg") ?? null) === null))));
   if (((!(wo === null)) && (!((wo.get("compact") ?? null) === null)))) {
-    return xaBeWasmDietGuardsMod(m1, xaAirBuildDataMapLoop(xaAirModData(m1), new Map()));
+    const m2 = xaAirMkMod(
+      xaAirModName(m1),
+      xaAirModData(m1),
+      xaBeWasmDietDiamondsFns(xaAirModFuncs(m1), null),
+      xaAirModAttrs(m1)
+    );
+    return xaBeWasmDietGuardsMod(m2, xaAirBuildDataMapLoop(xaAirModData(m2), new Map()), dbgP);
   } else {
     return m1;
   }

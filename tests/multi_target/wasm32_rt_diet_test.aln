@@ -194,6 +194,29 @@
     "  if (e.add_big(100n, 23n) !== 123n) { console.error('recovery failed'); process.exit(8); }\n"
     "  process.exit(0);\n"
     "}\n"
+    "if (mode === 'diet-seal' || mode === 'diet-seal-stress') {\n"
+    "  const e = new WebAssembly.Instance(mod).exports;\n"
+    "  if (e.alien_lib_init() !== 0) { console.error('diet-seal lib_init failed'); process.exit(13); }\n"
+    "  if (mode === 'diet-seal-stress') e.alien_wasm_gc_stress(1);\n"
+    "  const okRc = e.run_ok();\n"
+    "  if (okRc !== 1n) { console.error('diet-seal run_ok=', okRc, 'err=', readErr(e)); process.exit(14); }\n"
+    "  const wantErrs = [\n"
+    "    'corrupted ADT arity', 'Runtime type error', 'Runtime type error', 'Runtime type error',\n"
+    "    'Runtime type error', 'Runtime type error', 'Runtime type error', 'Runtime type error',\n"
+    "    'Expected pair', 'Expected pair', 'Runtime type error', 'Runtime type error', 'Runtime type error',\n"
+    "    'corrupted ADT arity', 'Match failure', 'Match failure'\n"
+    "  ];\n"
+    "  for (let i = 0; i < wantErrs.length; i++) {\n"
+    "    try { e.probe_err(BigInt(i)); } catch (_) {}\n"
+    "    const msg = readErr(e).trim();\n"
+    "    if (!msg.includes(wantErrs[i])) {\n"
+    "      console.error('diet-seal probe_err(' + i + ') want substring', wantErrs[i], 'got', JSON.stringify(msg));\n"
+    "      process.exit(15);\n"
+    "    }\n"
+    "  }\n"
+    "  if (e.run_ok() !== 1n) { console.error('diet-seal post-err recovery failed:', readErr(e)); process.exit(16); }\n"
+    "  process.exit(0);\n"
+    "}\n"
     "if (mode === 'raw-air') {\n"
     "  const cases = [\n"
     "    ['cmp_narrow', 111], ['eq_narrow', 222], ['cmp_mixed', 222],\n"
@@ -448,12 +471,116 @@
     "                 s1 (len s0) g1 g2 t1 t2))\n"
     "    0))\n"))
 
-;; Compile and verify pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, and raw-AIR compare/divrem parity across engines.
+;; Regression fixture for post-R2 compact diet: symbol-collision const-ret dedup, forged-ADT/laundered-type probes
+;; (`rt_wasm_match_adt2`, `chk_sub`, `chk_pair`, `vref0`/`vref1`), `rt_alloc_vec{6,7,8}_wasm` & strbuf push under GC stress.
+(def- wd-diet-seal-src () -> str
+  (cat
+    "(data PairAdt (PaA (x i64)) (PaB (s str)))\n"
+    "(struct RawF64 (a f64) (b f64))\n"
+    "(struct RawI64 (a i64) (b i64))\n"
+    "(def sym-coll-ret ((n i64)) -> (vec sym)\n"
+    "  (cond\n"
+    "    ((fx< n 0) (sym-coll-ret (fx+ n 1)))\n"
+    "    ((fx= n 0) (vec '|a,s:b| 'c))\n"
+    "    (t (vec 'a '|b,s:c|))))\n"
+    "(def match-pair-adt ((x PairAdt)) -> i64\n"
+    "  (match x ((PaA n) (fx+ n 10)) ((PaB s) (fx+ (len s) 100))))\n"
+    "(def match-pair-any ((x any)) -> i64\n"
+    "  (match x ((PaA n) (fx+ n 20)) ((PaB s) (fx+ (len s) 200))))\n"
+    "(def chk-pair-fn ((x any)) -> any (car x))\n"
+    "(def chk-sub-fn ((x u8-vec)) -> i64 (u8-vec-len x))\n"
+    "(def chk-vec-ops ((v any)) -> i64\n"
+    "  (let ((l (vec-len v)) (e0 (vec-ref v 0)) (e1 (vec-ref v 1)))\n"
+    "    (fx+ l (if (equal e0 e1) 1 2))))\n"
+    "(def alloc-v678 ((i i64) (n i64) (acc i64) (keep (list any))) -> (list any)\n"
+    "  (if (fx>= i n) (cons acc keep)\n"
+    "    (let* ((s (cat \"p\" (str i)))\n"
+    "           (v6 (vec s \"a\" i (fx+ i 1) (fx+ i 2) s))\n"
+    "           (v7 (vec s \"b\" i (fx+ i 1) (fx+ i 2) (fx+ i 3) s))\n"
+    "           (v8 (vec s \"c\" i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) s)))\n"
+    "      (alloc-v678 (fx+ i 1) n\n"
+    "        (fx+ acc (fx+ (len (vec-ref v6 5)) (fx+ (vec-ref v7 4) (vec-ref v8 6))))\n"
+    "        (list v6 v7 v8)))))\n"
+    "(def sb-chain ((sb !strbuf) (i i64) (n i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (sb-chain\n"
+    "      (strbuf-push-u64!\n"
+    "        (strbuf-push-u32!\n"
+    "          (strbuf-push-u16!\n"
+    "            (strbuf-push-byte!\n"
+    "              (strbuf-push-byte! sb (fxand i 255))\n"
+    "              65)\n"
+    "            (fxand (fx* i 3) 65535))\n"
+    "          305419896)\n"
+    "        (fx+ i 100000))\n"
+    "      (fx+ i 1) n)))\n"
+    "(def chk-pair-wrap ((cid i64)) -> any\n"
+    "  (let ((x (vec-ref (vec (cons 3 4) 42 (vec 1 2)) (fx- cid 7))))\n"
+    "    (if (null x) 0 (let ((_ (alloc-v678 0 1 0 nil))) (car x)))))\n"
+    "(def chk-sub-wrap ((cid i64)) -> i64\n"
+    "  (let ((x (cond ((fx= cid 10) (cons 1 2)) ((fx= cid 11) \"abc\")\n"
+    "                 ((fx= cid 12) (i64-vec-make 2 0)) (t (u8-vec-make 5 0)))))\n"
+    "    (chk-sub-fn x)))\n"
+    "(def match-adt-wrap ((cid i64) (tag-a any) (rf any)) -> i64\n"
+    "  (let ((x (cond ((fx= cid 0) (vec tag-a 1 2)) ((fx= cid 1) (vec (fx+ tag-a 999) 1))\n"
+    "                 ((fx= cid 2) nil) ((fx= cid 3) 42) ((fx= cid 4) \"str\")\n"
+    "                 ((fx= cid 5) (cons 1 2)) ((fx= cid 6) rf)\n"
+    "                 ((fx= cid 7) (f64-vec-make 2 0.0)) (t (PaA 7)))))\n"
+    "    (match-pair-adt x)))\n"
+    "(def run-ok () -> i64\n"
+    "  (let* ((sc0 (sym-coll-ret 0))\n"
+    "         (sc1 (sym-coll-ret 1))\n"
+    "         (pa (PaA 7))\n"
+    "         (pb (PaB \"hi\"))\n"
+    "         (rf (make-rawf64 1.5 2.5))\n"
+    "         (ri (make-rawi64 11 22))\n"
+    "         (sbs (sb-chain (strbuf-new 4) 0 12))\n"
+    "         (ok-sym (and (equal (str (vec-ref sc0 0)) \"a,s:b\") (equal (str (vec-ref sc0 1)) \"c\")\n"
+    "                      (equal (str (vec-ref sc1 0)) \"a\") (equal (str (vec-ref sc1 1)) \"b,s:c\")\n"
+    "                      (not (equal sc0 sc1))))\n"
+    "         (ok-adt (and (fx= (match-pair-adt pa) 17) (fx= (match-pair-adt pb) 102)\n"
+    "                      (fx= (match-pair-any pa) 27) (fx= (match-pair-any pb) 202)))\n"
+    "         (ok-vec (and (fx= (chk-vec-ops (vec 10 20 30)) 5)\n"
+    "                      (fx= (chk-vec-ops rf) 5) (fx= (chk-vec-ops ri) 5)))\n"
+    "         (ok-sub (and (fx= (chk-sub-wrap 99) 5) (equal (chk-pair-wrap 7) 3)))\n"
+    "         (v68r (alloc-v678 0 24 0 nil))\n"
+    "         (ok-v68 (and (equal (car v68r) 758) (equal (vec-ref (nth 1 v68r) 5) \"p23\")\n"
+    "                      (equal (vec-ref (nth 2 v68r) 6) \"p23\") (equal (vec-ref (nth 3 v68r) 7) \"p23\")))\n"
+    "         (ok-sb (and (fx= (len sbs) 192) (fx= (byte sbs 0) 0) (fx= (byte sbs 1) 65)\n"
+    "                     (fx= (bytes-u32-at sbs 4) 305419896))))\n"
+    "    (if (and ok-sym ok-adt ok-vec ok-sub ok-v68 ok-sb) 1 0)))\n"
+    "(def probe-err ((cid i64)) -> i64\n"
+    "  (let* ((pa (PaA 7))\n"
+    "         (tag-a (vec-ref pa 0))\n"
+    "         (rf (make-rawf64 1.5 2.5)))\n"
+    "    (cond\n"
+    "      ((fx<= cid 7) (match-adt-wrap cid tag-a rf))\n"
+    "      ((fx<= cid 9) (if (equal (chk-pair-wrap cid) nil) 1 0))\n"
+    "      ((fx<= cid 12) (chk-sub-wrap cid))\n"
+    "      ((fx= cid 13) (match-pair-any (vec tag-a 1 2)))\n"
+    "      ((fx= cid 14) (match-pair-any (vec (fx+ tag-a 999) 1)))\n"
+    "      (t (match-pair-any (vec-make 0 0))))))\n"
+    "(export-c \"run_ok\" run-ok () -> i64)\n"
+    "(export-c \"probe_err\" probe-err ((cid i64)) -> i64)\n"))
+
+;; Verify every listed helper name appears in the non-stripped compact Wasm name section.
+(def- wd-check-wasm-syms ((wasm str) (syms (list str))) -> i64 !exec
+  (if (null syms)
+    0
+    (let* ((sym (car syms))
+           (hit (trim-nl (wd-exec-ok (cat "sym-" sym)
+                           (list "sh" "-c" (cat "grep -a -o -F '" sym "' \"" wasm "\" | head -n 1 || true"))))))
+      (if (not (equal hit sym))
+        (error (cat "expected compact diet helper '" sym "' missing from " wasm)))
+      (wd-check-wasm-syms wasm (cdr syms)))))
+
+;; Compile and verify pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, diet-seal, and raw-AIR parity across engines.
 (def- wd-run-diet-soundness ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
   (let* ((s-pc (cat dir "/r_pconst.aln"))
          (s-st (cat dir "/r_subtypes.aln"))
          (s-ff (cat dir "/r_ffi_bytes.aln"))
          (s-cf (cat dir "/r_compact_fixes.aln"))
+         (s-ds (cat dir "/r_diet_seal.aln"))
          (s-ev (cat dir "/r_raw_eval.air"))
          (s-rw (cat dir "/r_raw_wasm.air"))
          (eval-cases (list (list "c_cmp_narrow" "111") (list "c_eq_narrow" "222") (list "c_cmp_mixed" "222")
@@ -466,8 +593,10 @@
     (write-file s-st (wd-rt-subtypes-src))
     (write-file s-ff (wd-rt-ffi-bytes-src))
     (write-file s-cf (wd-compact-fixes-src))
+    (write-file s-ds (wd-diet-seal-src))
     (write-file s-ev (wd-rawair-mod nil))
     (write-file s-rw (wd-rawair-mod t))
+    (wd-exec-ok "diet-neg-air" (list "./build/alien-compiler" "--call" "xa-be-wasm-diet-neg-selftest-cli"))
     (wd-check-air-eval s-ev eval-cases)
     (wd-exec-ok "nat-pc" (list "./build/alien" "-O2" "--file" s-pc "--out-elf" (cat dir "/r_pc_nat")))
     (wd-exec-ok "nat-st" (list "./build/alien" "-O2" "--file" s-st "--out-elf" (cat dir "/r_st_nat")))
@@ -485,10 +614,17 @@
       (wd-exec-ok "w-ff-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-ff "--out-obj" (cat dir "/r_ff_o2.wasm")))
       (wd-exec-ok "w-cf-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-cf "--out-obj" (cat dir "/r_cf_o1.wasm")))
       (wd-exec-ok "w-cf-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-cf "--out-obj" (cat dir "/r_cf_o2.wasm")))
+      (wd-exec-ok "w-ds-nc-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--file" s-ds "--out-obj" (cat dir "/r_ds_nc_o1.wasm")))
+      (wd-exec-ok "w-ds-nc-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--file" s-ds "--out-obj" (cat dir "/r_ds_nc_o2.wasm")))
+      (wd-exec-ok "w-ds-c-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact" "-O1" "--file" s-ds "--out-obj" (cat dir "/r_ds_c_o1.wasm")))
+      (wd-exec-ok "w-ds-c-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact" "-O2" "--file" s-ds "--out-obj" (cat dir "/r_ds_c_o2.wasm")))
+      (wd-check-wasm-syms (cat dir "/r_ds_c_o2.wasm")
+        (list "rt_wasm_match_adt2" "rt_wasm_vref0" "rt_wasm_vref1" "rt_wasm_chk_sub" "rt_wasm_chk_pair"
+              "rt_alloc_vec6_wasm" "rt_alloc_vec7_wasm" "rt_alloc_vec8_wasm"))
       (wd-exec-ok "w-rawair" (list "./build/alien-compiler" "--call" "xa-be-wasm-sdot-fixture-cli" "--" s-rw (cat dir "/r_raw.wasm") "fp16"))
       (wd-run-soundness-engines engines runner dir w-pc w-st w-ff w-cf))))
 
-;; Execute pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, and raw-AIR parity checks across every discovered JS engine.
+;; Execute pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, diet-seal, and raw-AIR parity checks across every JS engine.
 (def- wd-run-soundness-engines ((engines (list str)) (runner str) (dir str) (w-pc str) (w-st str) (w-ff str) (w-cf str)) -> i64 (!io !exec)
   (if (null engines)
     0
@@ -501,8 +637,13 @@
       (wd-run-js eng runner "run" (cat dir "/r_ff_o2.wasm") w-ff)
       (wd-run-js eng runner "run" (cat dir "/r_cf_o1.wasm") w-cf)
       (wd-run-js eng runner "run" (cat dir "/r_cf_o2.wasm") w-cf)
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_nc_o1.wasm") "")
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_nc_o2.wasm") "")
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_c_o1.wasm") "")
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_c_o2.wasm") "")
+      (wd-run-js eng runner "diet-seal-stress" (cat dir "/r_ds_c_o2.wasm") "")
       (wd-run-js eng runner "raw-air" (cat dir "/r_raw.wasm") "")
-      (print (cat "[PASS] " eng ": regress(pconst-wrap + rt-subtypes + ffi-read-bytes + compact-fixes + raw-air-18)"))
+      (print (cat "[PASS] " eng ": regress(pconst-wrap + rt-subtypes + ffi-read-bytes + compact-fixes + diet-seal/stress + raw-air-18)"))
       (wd-run-soundness-engines (cdr engines) runner dir w-pc w-st w-ff w-cf))))
 
 ;; Compile and verify all adversarial regression suites on each JS engine against x86-64 -O2.
