@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>4/4 #1</strong> vs JS &amp; Go (<strong>1.36x</strong> JS / <strong>1.65x</strong> Go on 6.5k-entity; <strong>1.09x</strong> Bun &amp; <strong>1.37x</strong> Node on 200-circle), <strong>26.6x</strong> smaller Wasm than Go, <strong>1.76 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
+      • <strong>4/4 #1</strong> vs JS &amp; Go (<strong>1.38x</strong> JS / <strong>1.68x</strong> Go on 6.5k-entity; <strong>1.06x</strong> Bun &amp; <strong>1.35x</strong> Node on 200-circle), <strong>26.9x</strong> smaller Wasm than Go, <strong>1.72 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -544,14 +544,14 @@ fun view(s: State): Any? {
 It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-2 ms reactive live coding.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
-  - **8.27 ms** Node V8 (`27.56 us/tick`, **1.36x** faster than JS `11.21 ms`, **1.65x** faster than Go Wasm `13.60 ms`) across 6,512 entities x 300 ticks
-  - **9.30 ms** Bun JSC (`31.00 us/tick`, **1.20x** faster than JS `11.18 ms`, **1.46x** faster than Go Wasm) on the same 6,512-entity simulation
-  - **9.85 ms** Bun JSC (`32.84 us/tick`, **1.09x** faster than JS `10.70 ms`, **1.78x** faster than Go Wasm `17.53 ms`) on 200-circle pairwise collision (`508x` under 60 Hz budget)
-  - **10.17 ms** Node V8 (`33.91 us/tick`, **1.37x** faster than JS `13.93 ms`, **1.72x** faster than Go Wasm) on the same 200-circle collision kernel
-  - **21.9 KiB** gz9 benchmark kernel (**26.59x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
-  - **35.5-43.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (**13x-16x** smaller than Go Wasm's `583.2 KiB` benchmark kernel alone)
+  - **8.07 ms** Node V8 (`26.90 us/tick`, **1.38x** faster than JS `11.17 ms`, **1.68x** faster than Go Wasm `13.57 ms`) across 6,512 entities x 300 ticks
+  - **8.69 ms** Bun JSC (`28.95 us/tick`, **1.29x** faster than JS `11.24 ms`, **1.56x** faster than Go Wasm) on the same 6,512-entity simulation
+  - **10.16 ms** Node V8 (`33.87 us/tick`, **1.35x** faster than JS `13.68 ms`, **1.73x** faster than Go Wasm `17.59 ms`) on 200-circle pairwise collision (`492x` under 60 Hz budget)
+  - **10.22 ms** Bun JSC (`34.08 us/tick`, **1.06x** faster than JS `10.85 ms`, **1.72x** faster than Go Wasm) on the same 200-circle collision kernel (`489x` under 60 Hz budget)
+  - **21.7 KiB** gz9 benchmark kernel (**26.86x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
+  - **36.3-44.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (**13x-16x** smaller than Go Wasm's `583.2 KiB` benchmark kernel alone)
 - **Live coding, 3D graphics, rollback netcode & verification:**
-  - **1.76 ms** p50 (`6.08 ms` max, **9.5x** under one **16.67 ms** 60 Hz frame) live `.aln` mid-gameplay hot-reload via a **30.0 KiB** gz9 zero-import compiler
+  - **1.72 ms** p50 (`3.07 ms` max, **9.7x** under one **16.67 ms** 60 Hz frame) live `.aln` mid-gameplay hot-reload via a **33.0 KiB** gz9 zero-import compiler
   - Unified WebGL2 16-bit Z-buffer + dynamic point-light + HDR-bloom renderer (`11.3 KiB` gz9) and off-thread 64-voice `AudioWorklet` synth (`3.7 KiB` gz9)
   - Native `arm64` Apple Metal Z32 HDR iOS `.app` and Android `GLES3`/`AudioTrack` JNI hosts, Gamepad API, offline PWA, and bit-exact cross-ISA rollback P2P netcode
   - **140** public (**148** total) machine-checked Lean 4 proofs over 21 extracted guard kernels (`G-P1..G-P20`; [proofs](bench/verify/game/GameProofs.lean))
@@ -1207,7 +1207,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[Alien Mobile Media Guide](docs/MEDIA-GUIDE.md):** Zero-dependency PNG, WebP, JPEG, GIF, BMP, EXIF auto-orient & 3D LUT SDK (`ext/media_mobile/`), `82` public (`169` total) Lean 4 proofs, [Live Media Studio](https://alienlang.github.io/alien/media/), and [Showcase GIF](docs/assets/alien-media-showcase.gif).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`, AVX2/NEON/Wasm32 SIMD128), **7.05x** WebRTC AEC3 voice stack, pure-Alien Opus, `237` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
-- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `30.0 KiB` gz9 live compiler (`1.76 ms` p50 hot-reload), `26.6x` smaller Wasm than Go, `140` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `33.0 KiB` gz9 live compiler (`1.72 ms` p50 hot-reload), `26.9x` smaller Wasm than Go, `140` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser (`lib/browser/`, 99 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with Unicode 16.0.0 BiDi, ES6 JS-DOM, WebAuthn, `395.8 KiB` cold Wasm32 + `311.3 KiB` image sandbox, and 850 public Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 600 proofs ([RecSys Guide](docs/RECSYS.md)).
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
