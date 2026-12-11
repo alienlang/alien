@@ -365,11 +365,11 @@ static int build_databases(const char *dir, int64_t nrows) {
     snprintf(sqpath, sizeof(sqpath), "%s/bench.sqlite", dir);
     sqlite3 *sdb = NULL;
     if (sqlite3_open(sqpath, &sdb) != SQLITE_OK) return 1;
-    sqlite3_exec(sdb, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
-                      "CREATE TABLE bench(id INTEGER PRIMARY KEY, body TEXT NOT NULL, score INTEGER NOT NULL);"
-                      "BEGIN;", NULL, NULL, NULL);
+    if (sqlite3_exec(sdb, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+                          "CREATE TABLE bench(id INTEGER PRIMARY KEY, body TEXT NOT NULL, score INTEGER NOT NULL);"
+                          "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) return 1;
     sqlite3_stmt *ins = NULL;
-    sqlite3_prepare_v2(sdb, "INSERT INTO bench(id, body, score) VALUES(?,?,?)", -1, &ins, NULL);
+    if (sqlite3_prepare_v2(sdb, "INSERT INTO bench(id, body, score) VALUES(?,?,?)", -1, &ins, NULL) != SQLITE_OK) return 1;
     for (int64_t k = 1; k <= nrows; k++) {
         make_row_body(k, text, sizeof(text));
         int64_t sc = (k * 37) % 100000;
@@ -380,9 +380,35 @@ static int build_databases(const char *dir, int64_t nrows) {
         if (sqlite3_step(ins) != SQLITE_DONE) return 1;
     }
     sqlite3_finalize(ins);
-    sqlite3_exec(sdb, "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+    if (sqlite3_exec(sdb, "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL) != SQLITE_OK) return 1;
     sqlite3_close(sdb);
     return 0;
+}
+
+static bool sq_set_and_verify_mmap(sqlite3 *sdb, int64_t want_bytes, int64_t *out_eff) {
+    char sql[128];
+    snprintf(sql, sizeof(sql), "PRAGMA mmap_size=%" PRId64 "; PRAGMA cache_size=-2000;", want_bytes);
+    if (sqlite3_exec(sdb, sql, NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "sqlite PRAGMA mmap_size failed: %s\n", sqlite3_errmsg(sdb));
+        return false;
+    }
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(sdb, "PRAGMA mmap_size;", -1, &st, NULL) != SQLITE_OK) return false;
+    int rc = sqlite3_step(st);
+    int64_t eff = (rc == SQLITE_ROW) ? sqlite3_column_int64(st, 0) : -1;
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW) return false;
+    if (want_bytes == 0 && eff != 0) {
+        fprintf(stderr, "sqlite PRAGMA mmap_size expected 0, got %" PRId64 "\n", eff);
+        return false;
+    }
+    if (want_bytes > 0 && eff < want_bytes) {
+        fprintf(stderr, "sqlite PRAGMA mmap_size unsupported/capped: wanted %" PRId64 ", got %" PRId64 "\n",
+                want_bytes, eff);
+        return false;
+    }
+    *out_eff = eff;
+    return true;
 }
 
 static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
@@ -428,6 +454,11 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
         return 1;
     }
     double q1_ms = now_ms() - tq1;
+    uint64_t q1_h = UINT64_C(14695981039346656037);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)rpk);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)rsc);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)rblen);
+    q1_h = fnv1a_bytes(q1_h, rbody, rblen);
     MemSnap m_q1 = sample_proc_status();
 
     uint64_t h = UINT64_C(14695981039346656037);
@@ -450,13 +481,13 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
     (void)adm_db_close(db);
     (void)adm_shell_destroy(sh);
 
-    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"q100_ms\":%.3f,"
-           "\"mapped_segs\":%u,\"parity_hash\":\"%016" PRIx64 "\","
+    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,\"q100_ms\":%.3f,"
+           "\"mapped_segs\":%u,\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           mmap_on ? "alien_mmap_on" : "alien_mmap_off", nrows, open_ms, q1_ms, q100_ms,
-           mapped_cnt, h,
+           mmap_on ? "alien_mmap_on" : "alien_mmap_off", nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           mapped_cnt, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);
@@ -468,13 +499,16 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
     snprintf(sqpath, sizeof(sqpath), "%s/bench.sqlite", dir);
 
     sqlite3 *sdb = NULL;
+    int64_t eff_mmap = -1;
     double t0 = now_ms();
     if (sqlite3_open_v2(sqpath, &sdb, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) return 1;
-    sqlite3_exec(sdb, mmap_512m
-        ? "PRAGMA mmap_size=536870912; PRAGMA cache_size=-2000;"
-        : "PRAGMA mmap_size=0; PRAGMA cache_size=-2000;", NULL, NULL, NULL);
+    if (!sq_set_and_verify_mmap(sdb, mmap_512m ? INT64_C(536870912) : INT64_C(0), &eff_mmap)) {
+        sqlite3_close(sdb);
+        return 1;
+    }
     sqlite3_stmt *sel = NULL;
     if (sqlite3_prepare_v2(sdb, "SELECT id, body, score FROM bench WHERE id=?", -1, &sel, NULL) != SQLITE_OK) {
+        sqlite3_close(sdb);
         return 1;
     }
     double open_ms = now_ms() - t0;
@@ -484,7 +518,18 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
     sqlite3_reset(sel);
     sqlite3_bind_int64(sel, 1, nrows / 2);
     if (sqlite3_step(sel) != SQLITE_ROW) return 1;
+    int64_t q1_pk = sqlite3_column_int64(sel, 0);
+    const unsigned char *q1_txt = sqlite3_column_text(sel, 1);
+    size_t q1_blen = (size_t)sqlite3_column_bytes(sel, 1);
+    int64_t q1_sc = sqlite3_column_int64(sel, 2);
     double q1_ms = now_ms() - tq1;
+    uint64_t q1_h = UINT64_C(14695981039346656037);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)q1_pk);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)q1_sc);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)q1_blen);
+    if (q1_blen > 0u && q1_txt != NULL) {
+        q1_h = fnv1a_bytes(q1_h, (const uint8_t *)q1_txt, q1_blen);
+    }
     MemSnap m_q1 = sample_proc_status();
 
     uint64_t h = UINT64_C(14695981039346656037);
@@ -511,13 +556,13 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
     sqlite3_finalize(sel);
     sqlite3_close(sdb);
 
-    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"q100_ms\":%.3f,"
-           "\"mapped_segs\":0,\"parity_hash\":\"%016" PRIx64 "\","
+    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,\"q100_ms\":%.3f,"
+           "\"mapped_segs\":0,\"sqlite_mmap_bytes\":%" PRId64 ",\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           mmap_512m ? "sqlite3_mmap_512m" : "sqlite3_mmap_0", nrows, open_ms, q1_ms, q100_ms,
-           h,
+           mmap_512m ? "sqlite3_mmap_512m" : "sqlite3_mmap_0", nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           eff_mmap, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);
@@ -614,6 +659,7 @@ static bool parse_search_resp(const uint8_t *resp, size_t rlen, bool unranked,
     if (rlen < 21u || memcmp(resp, "ADMR", 4u) != 0) return false;
     if (adm_get_le32(resp + 4u) != 1u || adm_get_le32(resp + 8u) != (uint32_t)rlen) return false;
     if (adm_get_le32(resp + 12u) != 0u) return false;
+    if (adm_crc32c(resp, rlen - 4u) != adm_get_le32(resp + rlen - 4u)) return false;
     size_t pos = 16u;
     size_t end = rlen - 4u;
     /* [hid:int, lsn:int, hits-list, cache_hit:bool, gen:int] */
@@ -624,7 +670,7 @@ static bool parse_search_resp(const uint8_t *resp, size_t rlen, bool unranked,
     if (pos + 5u > end || resp[pos] != 7u) return false;
     uint32_t n = adm_get_le32(resp + pos + 1u);
     pos += 5u;
-    if (n > cap_pks) return false;
+    if (n > 20u || n > cap_pks) return false;
     for (uint32_t i = 0u; i < n; i++) {
         if (unranked) {
             if (pos + 9u > end || resp[pos] != 3u) return false;
@@ -639,6 +685,10 @@ static bool parse_search_resp(const uint8_t *resp, size_t rlen, bool unranked,
             pos += 18u;
         }
     }
+    /* Validate trailing [cache_hit:bool, gen:int] and zero trailing bytes. */
+    if (pos + 10u != end) return false;
+    if (resp[pos] != 1u && resp[pos] != 2u) return false;
+    if (resp[pos + 1u] != 3u) return false;
     *out_cnt = n;
     return true;
 }
@@ -800,7 +850,7 @@ static int run_alien_search_arm(const char *dir, int64_t nrows, bool mmap_on) {
     int64_t pks[32];
     uint32_t npks = 0u;
 
-    /* Query 1 (index 0). */
+    /* Query 1 (index 0): consume and hash ordered IDs for separate q1 parity verification. */
     body.len = 0u;
     mv_list(&body, 5u);
     mv_int(&body, 1); mv_str(&body, qs[0].raw); mv_int(&body, 20);
@@ -813,6 +863,11 @@ static int run_alien_search_arm(const char *dir, int64_t nrows, bool mmap_on) {
         return 1;
     }
     double q1_ms = now_ms() - tq1;
+    uint64_t q1_h = UINT64_C(14695981039346656037);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)npks);
+    for (uint32_t j = 0u; j < npks; j++) {
+        q1_h = fnv1a_u64(q1_h, (uint64_t)pks[j]);
+    }
     MemSnap m_q1 = sample_proc_status();
 
     /* 100 matched search queries + exact FNV-1a parity hash over all matched doc IDs. */
@@ -843,13 +898,13 @@ static int run_alien_search_arm(const char *dir, int64_t nrows, bool mmap_on) {
     (void)adm_db_close(db);
     (void)adm_shell_destroy(sh);
 
-    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"q100_ms\":%.3f,"
-           "\"mapped_segs\":%u,\"parity_hash\":\"%016" PRIx64 "\","
+    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,\"q100_ms\":%.3f,"
+           "\"mapped_segs\":%u,\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           mmap_on ? "alien_mmap_on" : "alien_mmap_off", nrows, open_ms, q1_ms, q100_ms,
-           mapped_cnt, h,
+           mmap_on ? "alien_mmap_on" : "alien_mmap_off", nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           mapped_cnt, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);
@@ -864,11 +919,13 @@ static int run_sqlite_search_arm(const char *dir, int64_t nrows, bool mmap_512m)
     gen_search_queries(qs);
 
     sqlite3 *sdb = NULL;
+    int64_t eff_mmap = -1;
     double t0 = now_ms();
     if (sqlite3_open_v2(sqpath, &sdb, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) return 1;
-    sqlite3_exec(sdb, mmap_512m
-        ? "PRAGMA mmap_size=536870912; PRAGMA cache_size=-2000;"
-        : "PRAGMA mmap_size=0; PRAGMA cache_size=-2000;", NULL, NULL, NULL);
+    if (!sq_set_and_verify_mmap(sdb, mmap_512m ? INT64_C(536870912) : INT64_C(0), &eff_mmap)) {
+        sqlite3_close(sdb);
+        return 1;
+    }
     sqlite3_stmt *st_srank = NULL, *st_match = NULL;
     if (sqlite3_prepare_v2(sdb,
             "SELECT docs.id FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid "
@@ -878,6 +935,9 @@ static int run_sqlite_search_arm(const char *dir, int64_t nrows, bool mmap_512m)
             "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 ORDER BY rowid ASC LIMIT 20;",
             -1, &st_match, NULL) != SQLITE_OK) {
         fprintf(stderr, "run_sqlite_search_arm: prepare failed: %s\n", sqlite3_errmsg(sdb));
+        sqlite3_finalize(st_srank);
+        sqlite3_finalize(st_match);
+        sqlite3_close(sdb);
         return 1;
     }
     double open_ms = now_ms() - t0;
@@ -887,10 +947,20 @@ static int run_sqlite_search_arm(const char *dir, int64_t nrows, bool mmap_512m)
     sqlite3_stmt *s0 = qs[0].unranked ? st_match : st_srank;
     sqlite3_reset(s0);
     sqlite3_bind_text(s0, 1, qs[0].fts5, -1, SQLITE_STATIC);
+    int64_t q1_pks[32];
+    uint32_t q1_npks = 0u;
     int rc;
-    while ((rc = sqlite3_step(s0)) == SQLITE_ROW) {}
+    while ((rc = sqlite3_step(s0)) == SQLITE_ROW) {
+        if (q1_npks >= 20u) return 1;
+        q1_pks[q1_npks++] = sqlite3_column_int64(s0, 0);
+    }
     if (rc != SQLITE_DONE) return 1;
     double q1_ms = now_ms() - tq1;
+    uint64_t q1_h = UINT64_C(14695981039346656037);
+    q1_h = fnv1a_u64(q1_h, (uint64_t)q1_npks);
+    for (uint32_t j = 0u; j < q1_npks; j++) {
+        q1_h = fnv1a_u64(q1_h, (uint64_t)q1_pks[j]);
+    }
     MemSnap m_q1 = sample_proc_status();
 
     uint64_t h = UINT64_C(14695981039346656037);
@@ -902,7 +972,8 @@ static int run_sqlite_search_arm(const char *dir, int64_t nrows, bool mmap_512m)
         int64_t pks[32];
         uint32_t npks = 0u;
         while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-            if (npks < 32u) pks[npks++] = sqlite3_column_int64(st, 0);
+            if (npks >= 20u) return 1;
+            pks[npks++] = sqlite3_column_int64(st, 0);
         }
         if (rc != SQLITE_DONE) return 1;
         h = fnv1a_u64(h, (uint64_t)npks);
@@ -917,13 +988,13 @@ static int run_sqlite_search_arm(const char *dir, int64_t nrows, bool mmap_512m)
     sqlite3_finalize(st_match);
     sqlite3_close(sdb);
 
-    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"q100_ms\":%.3f,"
-           "\"mapped_segs\":0,\"parity_hash\":\"%016" PRIx64 "\","
+    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,\"q100_ms\":%.3f,"
+           "\"mapped_segs\":0,\"sqlite_mmap_bytes\":%" PRId64 ",\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           mmap_512m ? "sqlite3_fts5_mmap_512m" : "sqlite3_fts5_mmap_0", nrows, open_ms, q1_ms, q100_ms,
-           h,
+           mmap_512m ? "sqlite3_fts5_mmap_512m" : "sqlite3_fts5_mmap_0", nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           eff_mmap, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);

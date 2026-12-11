@@ -295,7 +295,7 @@
       (warmup-queries reop flat qs qf32 (fx+ i 1) w))))
 
 ;; Run full W7 vector benchmark for one `(n, dim)` configuration and return `(json-str . oracle-top10-hash)`.
-(def- run-one-dim ((n i64) (dim i64) (nq i64)) -> (pair str str) (!io !fs !fs-ro !try)
+(def- run-one-dim ((n i64) (dim i64) (nq i64)) -> (pair str str) (!io !fs !fs-ro !exec !try)
   (bind (pks vecs toks seed1) (build-corpus 0 n dim (fx+ 10007 dim)
                                 (vec-make n 0) (vec-make n (vec-make dim 0.0))
                                 (vec-make n (vc/make-vectoken 0 0)))
@@ -317,20 +317,25 @@
            (snap-bytes (len snap))
            ;; 3a. In-memory ADMH v1 decode (zero HNSW rebuild).
            (tr0 (sys-time-ns))
-           (reop (match (vs/admv-decode snap)
-                   ((res/Ok ix) ix) ((res/Err e) (error (vc/vec-err-msg e)))))
+           (_reop-mem (match (vs/admv-decode snap)
+                        ((res/Ok ix) ix) ((res/Err e) (error (vc/vec-err-msg e)))))
            (tr1 (sys-time-ns))
            (reop-ns (fx- tr1 tr0))
-           ;; 3b. Disk file reopen: write snapshot to disk, read-file, and admv-decode.
-           (snap-path (cat "/tmp/adm_w7_reopen_" (str dim) ".admh"))
-           (_wf (write-file snap-path snap))
-           (tf0 (sys-time-ns))
-           (disk-bytes (read-file snap-path))
-           (_reop-disk (match (vs/admv-decode disk-bytes)
-                         ((res/Ok ix) ix) ((res/Err e) (error (vc/vec-err-msg e)))))
-           (tf1 (sys-time-ns))
-           (file-reop-ns (fx- tf1 tf0))
-           (_rmf (xa-try (lambda () (sys-unlink snap-path))))
+           ;; 3b. Disk file reopen in a private temp dir: write snapshot, read-file, and admv-decode.
+           (disk-res
+             (sh/with-temp-dir "dbm-w7-reopen"
+               (lambda (wd) -> (pair i64 vs/AdmvIndex)
+                 (let ((snap-path (sh/path-join wd (cat "reopen_" (str dim) ".admh"))))
+                   (if (not (sh/write-atomic snap-path snap nil))
+                     (error (cat "bench_w7_vector: failed to write " snap-path))
+                     (let* ((tf0 (sys-time-ns))
+                            (disk-bytes (read-file snap-path))
+                            (reop-d (match (vs/admv-decode disk-bytes)
+                                      ((res/Ok ix) ix) ((res/Err e) (error (vc/vec-err-msg e)))))
+                            (tf1 (sys-time-ns)))
+                       (cons (fx- tf1 tf0) reop-d)))))))
+           (file-reop-ns (car disk-res))
+           (reop (cdr disk-res))
            (reop-speedup (if (fx> file-reop-ns 0) (f64/ (f64 build-ns) (f64 file-reop-ns)) 0.0))
            (flt (mk-filter-20 1 n (map)))
            (_wm (warmup-queries reop flat qs qf32 0 (if (fx< nq 5) nq 5))))
@@ -362,6 +367,7 @@
                             ",\"admv_decode_ms\":" (fmt-ms reop-ns)
                             ",\"admv_file_reopen_ms\":" (fmt-ms file-reop-ns)
                             ",\"admv_reopen_ms\":" (fmt-ms file-reop-ns)
+                            ",\"reopen_page_cache\":\"uncontrolled_warm\""
                             ",\"reopen_speedup_x\":" (fmt-f2 reop-speedup)
                             ",\"reopen_bit_identical\":true"
                             ",\"ann_p50_ms\":" (fmt-ms (percentile-ns ann-lat 50))
@@ -378,6 +384,7 @@
                             ",\"hybrid_rrf_p99_ms\":" (fmt-ms (percentile-ns rrf-lat 99))
                             ",\"incremental_insert_100_ms\":" (fmt-ms (fx- ti1 ti0))
                             ",\"oracle_top10_hash\":\"" ohash "\""
+                            ",\"process_peak_vmhwm_kb\":" (str hwm)
                             ",\"peak_vmhwm_kb\":" (str hwm)
                             "}")))
               (cons js ohash))))))))
@@ -400,6 +407,14 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-w7-root p))))))
 
+;; Probe whether libsqlite3-dev headers and linker library are available with cc inside wd.
+(def- probe-sqlite3-dev ((cc str) (wd str)) -> bool (!fs !exec !try)
+  (let ((pc (sh/path-join wd "probe_sq3.c"))
+        (pb (sh/path-join wd "probe_sq3")))
+    (if (not (sh/write-atomic pc "#include <sqlite3.h>\nint main(void){return sqlite3_libversion_number()>0?0:1;}\n" nil))
+      nil
+      (fx= (at (sh/exec-cmd (list cc pc "-lsqlite3" "-o" pb) "") 0) 0))))
+
 ;; Build & run matched -O3 -march=native C11 + SQLite3 BLOB reference baseline and verify exact top-10 oracle parity.
 (def- run-sqlite-c11-ref ((n i64) (nq i64) (oh128 str) (oh384 str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -409,33 +424,34 @@
       ((or (null root) (null cc))
        (progn (print-err "[SKIP] sqlite3_c11_exact: cc or bench_w7_sqlite_ref.c not found") "null"))
       (t
-       (let* ((wd (sh/mktemp-dir "dbm-w7-ref"))
-              (bin (sh/path-join wd "bench_w7_sqlite_ref"))
-              (src (sh/path-join root "bench/db_mobile/bench_w7_sqlite_ref.c"))
-              (cr (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
-                                     src "-lsqlite3" "-lm" "-o" bin) ""))
-              (out
-                (if (not (fx= (at cr 0) 0))
-                  (progn (print-err "[SKIP] sqlite3_c11_exact: libsqlite3-dev or cc build unavailable") "null")
-                  (let* ((r128 (sh/exec-cmd (list bin (sh/path-join wd "ref128.db") (str n) "128" (str nq)) ""))
-                         (r384 (if (fx= (at r128 0) 0)
-                                 (sh/exec-cmd (list bin (sh/path-join wd "ref384.db") (str n) "384" (str nq)) "")
-                                 r128)))
-                    (if (not (fx= (at r384 0) 0))
-                      (error (cat "bench_w7_sqlite_ref failed: " (at r384 2)))
-                      (let* ((j128 (s/trim (at r128 1)))
-                             (j384 (s/trim (at r384 1)))
-                             (h128 (json-str-field j128 "top10_hash"))
-                             (h384 (json-str-field j384 "top10_hash")))
-                        (if (or (not (equal h128 oh128)) (not (equal h384 oh384)))
-                          (error (cat "W7 PARITY MISMATCH: sqlite3_c11_exact hash (" h128 ", " h384
-                                      ") != Alien oracle (" oh128 ", " oh384 ")"))
-                          (cat "{\"compiler_flags\":\"-std=c11 -O3 -march=native\","
-                               "\"parity_ok\":true,"
-                               "\"dim_128\":" j128 ","
-                               "\"dim_384\":" j384 "}")))))))
-              (_rm (sh/exec-cmd (list "rm" "-rf" "--" wd) "")))
-         out)))))
+       (sh/with-temp-dir "dbm-w7-ref"
+         (lambda (wd) -> str
+           (if (not (probe-sqlite3-dev cc wd))
+             (progn (print-err "[SKIP] sqlite3_c11_exact: libsqlite3-dev not found") "null")
+             (let* ((bin (sh/path-join wd "bench_w7_sqlite_ref"))
+                    (src (sh/path-join root "bench/db_mobile/bench_w7_sqlite_ref.c"))
+                    (cr (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
+                                           src "-lsqlite3" "-lm" "-o" bin) "")))
+               (if (not (fx= (at cr 0) 0))
+                 (error (cat "bench_w7_sqlite_ref compile failed:\n" (at cr 2)))
+                 (let* ((r128 (sh/exec-cmd (list bin (sh/path-join wd "ref128.db") (str n) "128" (str nq)) ""))
+                        (r384 (if (fx= (at r128 0) 0)
+                                (sh/exec-cmd (list bin (sh/path-join wd "ref384.db") (str n) "384" (str nq)) "")
+                                r128)))
+                   (if (not (fx= (at r384 0) 0))
+                     (error (cat "bench_w7_sqlite_ref failed: " (at r384 2)))
+                     (let* ((j128 (s/trim (at r128 1)))
+                            (j384 (s/trim (at r384 1)))
+                            (h128 (json-str-field j128 "top10_hash"))
+                            (h384 (json-str-field j384 "top10_hash")))
+                       (if (or (not (equal h128 oh128)) (not (equal h384 oh384)))
+                         (error (cat "W7 PARITY MISMATCH: sqlite3_c11_exact hash (" h128 ", " h384
+                                     ") != Alien oracle (" oh128 ", " oh384 ")"))
+                         (cat "{\"compiler_flags\":\"-std=c11 -O3 -march=native\","
+                              "\"comparison_note\":\"exact brute-force scan in C11/f64 vs Alien exact brute-force (and Alien HNSW ANN separately)\","
+                              "\"parity_ok\":true,"
+                              "\"dim_128\":" j128 ","
+                              "\"dim_384\":" j384 "}"))))))))))))))
 
 ;; Preflight requested scale `n` against the decoder slab limit for dim=384 (`padded_rw(384) = 392`).
 (def- w7-max-scale-for-384 () -> i64 (fx/ 16777216 392))
@@ -468,8 +484,6 @@
                             "  \"sqlite3_c11_exact\": " ref-json ",\n"
                             "  \"sqlite_vec\": null\n"
                             "}\n")))
-             (if (not (equal out-path ""))
-               (sh/write-atomic out-path doc nil)
-               0)
-             (print (s/rstrip-nl doc))
-             0)))))))
+             (if (and (not (equal out-path "")) (not (sh/write-atomic out-path doc nil)))
+               (progn (print-err (cat "bench_w7_vector: failed to write " out-path)) 1)
+               (progn (print (s/rstrip-nl doc)) 0)))))))))
