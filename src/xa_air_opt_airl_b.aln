@@ -2821,7 +2821,7 @@
 ;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 ;; FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 ;; W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-(def xa-air-opt-l-fn (fn0)
+(def xa-air-opt-l-fn-pre (fn0)
   (let* ((f0 (xa-air-opt-l-fminmax-fn
                (xa-air-opt-l-str-bypass-fn
                  (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0)))))))
@@ -2831,7 +2831,10 @@
                       (not (fx= (vec-len (xa-air-fn-blocks f1)) (vec-len (xa-air-fn-blocks f0)))))
                (xa-air-opt-l-fn-core f1)
                f1)))
-    (xa-air-wproof-l-check (xa-air-opt-lv-id-tramp-fn (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2))))))))))
+    (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2)))))))
+
+(def xa-air-opt-l-fn (fn0)
+  (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
@@ -2918,7 +2921,7 @@
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
-           (fns1 (xa-air-opt-par-l-fns fns0))
+           (fns1 (xa-air-ptw-post-fns (xa-air-ptw-mod-pass (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)) nil))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))
