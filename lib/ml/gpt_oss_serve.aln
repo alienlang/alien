@@ -589,6 +589,7 @@
         (ok! "moe comb" (mx-moe-combine! sess (gptossengine-h e) (gptossengine-down-slots e) m tk d)))
       t))
 
+  ;; Tail-recursively executes remaining transformer layers, passing each next layer's input norm for fusion.
   (def- run-layers-go! ((sess rt/RtSession) (e GptOssEngine) (ls (list GptOssLayer)) (kcs (list i64)) (vcs (list i64))
                         (b i64) (tlen i64) (pos0 i64) (is-prefill bool) (tail-norm i64)) -> bool (!io !net !try)
     (if (null ls)
@@ -597,6 +598,7 @@
         (run-layer! sess e (car ls) (car kcs) (car vcs) b tlen pos0 is-prefill nn)
         (run-layers-go! sess e (cdr ls) (cdr kcs) (cdr vcs) b tlen pos0 is-prefill tail-norm))))
 
+  ;; Applies the first layer's input RMSNorm and drives the full layer stack with fused inter-layer norms.
   (def- run-layers! ((sess rt/RtSession) (e GptOssEngine) (ls (list GptOssLayer)) (kcs (list i64)) (vcs (list i64))
                      (b i64) (tlen i64) (pos0 i64) (is-prefill bool) (tail-norm i64)) -> bool (!io !net !try)
     (if (null ls)

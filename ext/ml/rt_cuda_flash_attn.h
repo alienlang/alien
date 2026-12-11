@@ -105199,6 +105199,7 @@ static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape 
     unsigned smem = use_v2 ? (unsigned)RT_FLASH_BWD_V2_SMEM : (unsigned)rt_flash_train_smem(fid);
     ok = ok && rt_cuda_flash_launch(st, fn, ieee ? "IEEE backward" : "fused backward", gx,
                                     gy, blk, smem, params, errcode, errbuf, errsz);
+    if (ok && use_v2) st->cu.flash.bwd_v2_launches++;
     if (ok && !shape.accum) {
         rt_flash_record_delta(s[RT_FLASH_DELTA], s[RT_FLASH_Q]->dtype, shape, s[RT_FLASH_O], s[RT_FLASH_DO]);
     }

@@ -68,6 +68,15 @@
   (pt/make-ptopts 'single t 2 2048 1 1 t t t t nil
                   0.001 0.9 0.95 0.00000001 0.1 1.0 5555))
 
+;; 2-layer Llama cp8_s16k regression model (D=256, H=2, KV=1, Dh=128 -> FA2-v2, S=16384, c=1024, m_loc=2048).
+(def- parity-model-16k () -> pt/PtModel
+  (pt/make-ptmodel 'llama 512 256 2 2 1 512 16384 500000.0 0.00001))
+
+;; Builds BF16 cp8_s16k regression opts (B=1, S=16384, lr=2e-4, seed=4242; exact cp8_s16k chunk geometry).
+(def- parity-opts-16k () -> pt/PtOpts
+  (pt/make-ptopts 'single t 1 16384 1 1 t t t t nil
+                  0.0002 0.9 0.95 0.00000001 0.1 1.0 4242))
+
 ;; Formats f64 list one per line.
 (def- f64-lines ((xs (list f64)) (acc str)) -> str
   (if (null xs) acc (f64-lines (cdr xs) (cat acc (str (car xs)) "\n"))))
@@ -137,20 +146,21 @@
                       (cons (f2/fsdp2-read-loss! e) ls)
                       (cons (f2/fsdp2-grad-norm! e) gs)))))
 
-;; Executes 1-GPU dense reference on GPU 0 and asserts active_handles == 0.
-(def- run-dense-ref! ((rt-bin str) (dir str) (n-steps i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Executes 1-GPU dense reference on GPU 0 for (md, opts) into pfx_* files and asserts active_handles == 0.
+(def- run-dense-ref! ((rt-bin str) (dir str) (md pt/PtModel) (opts pt/PtOpts) (pfx str) (n-steps i64))
+  -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (must "start ref" (rt/rt-start-device rt-bin "cuda" 0)))
-         (dist (f2/fsdp2-init-dist! sess 0 1 'single 0 "msl4_ref"))
-         (e (f2/fsdp2-engine-new! sess dist (parity-model) (parity-opts)))
+         (dist (f2/fsdp2-init-dist! sess 0 1 'single 0 (cat "msl4_" pfx)))
+         (e (f2/fsdp2-engine-new! sess dist md opts))
          (res (run-ref-steps! e 0 n-steps nil nil))
          (raws (f2/fsdp2-dump-params-raw! e)))
-    (write-file (cat dir "/ref_losses.txt") (f64-lines (car res) ""))
-    (write-file (cat dir "/ref_norms.txt") (f64-lines (cdr res) ""))
-    (write-raws! (cat dir "/ref") raws 0)
+    (write-file (cat dir "/" pfx "_losses.txt") (f64-lines (car res) ""))
+    (write-file (cat dir "/" pfx "_norms.txt") (f64-lines (cdr res) ""))
+    (write-raws! (cat dir "/" pfx) raws 0)
     (f2/fsdp2-engine-free! e)
     (let ((ah (active-handles! sess)))
       (rt/rt-stop sess)
-      (check! (cat "dense ref active_handles == 0 (got " (str ah) ")") (fx= ah 0))
+      (check! (cat "dense " pfx " active_handles == 0 (got " (str ah) ")") (fx= ah 0))
       t)))
 
 ;; Runs n steps on CpEngine and collects (losses . grad-norms).
@@ -275,15 +285,18 @@
         (rt/rt-free sess dk0s) (rt/rt-free sess dv0s) (rt/rt-free sess dk1s) (rt/rt-free sess dv1s)
         t))))
 
-;; Worker process for one 8-GPU parity config (sec = "cp8" or "cp4dp2").
+;; Worker process for one 8-GPU parity config (sec = "cp8", "cp4dp2", or "cp8_s16k").
 (def- run-parity-worker! ((rt-bin str) (dir str) (sec str) (rank i64) (port i64) (n-steps i64))
   -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (must "start worker" (rt/rt-start-device rt-bin "cuda" rank)))
          (r (xa-try (lambda ()
-              (let* ((cp-d (if (equal sec "cp4dp2") 4 8))
+              (let* ((is-16k (equal sec "cp8_s16k"))
+                     (cp-d (if (equal sec "cp4dp2") 4 8))
                      (dp-d (if (equal sec "cp4dp2") 2 1))
+                     (md (if is-16k (parity-model-16k) (parity-model)))
+                     (opts (if is-16k (parity-opts-16k) (parity-opts)))
                      (mesh (cp/cp-init-mesh! sess rank 8 cp-d 1 dp-d port (cat "m15_" sec)))
-                     (e (cp/cp-engine-new! sess mesh (parity-model) (parity-opts)))
+                     (e (cp/cp-engine-new! sess mesh md opts))
                      (res (run-cp-steps! e 0 n-steps nil nil))
                      (raws (cp/cp-dump-params-raw! e)))
                 (if (fx= rank 0)
@@ -328,30 +341,30 @@
         (error (cat "Parity " sec " rank " (str r) " failed (rc=" (str rc) "): " txt))
         (verify-ranks! dir sec rcs (fx+ r 1))))))
 
-;; Compares buffers [i, nb) against 1-GPU dense reference, returning (max-diff . max-rms).
-(def- compare-bufs! ((dir str) (sec str) (i i64) (nb i64) (mx f64) (mrms f64))
+;; Compares buffers [i, nb) against 1-GPU dense reference pfx, returning (max-diff . max-rms).
+(def- compare-bufs! ((dir str) (pfx str) (sec str) (i i64) (nb i64) (mx f64) (mrms f64))
   -> (pair f64 f64) (!io !fs-ro)
   (if (fx>= i nb)
     (cons mx mrms)
-    (let* ((ref (pt/pt-raw->f32 (read-file (cat dir "/ref_b" (str i) ".f32"))))
+    (let* ((ref (pt/pt-raw->f32 (read-file (cat dir "/" pfx "_b" (str i) ".f32"))))
            (mine (pt/pt-raw->f32 (read-file (cat dir "/" sec "_b" (str i) ".f32"))))
            (d (pt/pt-max-abs-diff mine ref))
            (r (f32-rms-diff mine ref 0 (f32-vec-len mine) 0.0)))
-      (compare-bufs! dir sec (fx+ i 1) nb (if (f64> d mx) d mx) (if (f64> r mrms) r mrms)))))
+      (compare-bufs! dir pfx sec (fx+ i 1) nb (if (f64> d mx) d mx) (if (f64> r mrms) r mrms)))))
 
-;; Runs one 8-GPU parity section and checks loss, grad-norm, and master param parity vs 1-GPU dense.
-(def- run-and-verify-sec! ((self str) (rt-bin str) (dir str) (sec str) (port i64) (n-steps i64))
+;; Runs one 8-GPU parity section and checks loss, grad-norm, and master param parity vs 1-GPU dense pfx.
+(def- run-and-verify-sec! ((self str) (rt-bin str) (dir str) (pfx str) (sec str) (port i64) (n-steps i64))
   -> bool (!io !fs-ro !exec !try)
   (let* ((ps (spawn-parity! self rt-bin dir sec port n-steps 0 nil))
          (rcs (wait-all! ps nil))
          (_ok (verify-ranks! dir sec rcs 0))
          (cl (parse-f64-lines (s/split-lines (read-file (cat dir "/" sec "_losses.txt"))) nil))
-         (rl (parse-f64-lines (s/split-lines (read-file (cat dir "/ref_losses.txt"))) nil))
+         (rl (parse-f64-lines (s/split-lines (read-file (cat dir "/" pfx "_losses.txt"))) nil))
          (cn (parse-f64-lines (s/split-lines (read-file (cat dir "/" sec "_norms.txt"))) nil))
-         (rn (parse-f64-lines (s/split-lines (read-file (cat dir "/ref_norms.txt"))) nil))
+         (rn (parse-f64-lines (s/split-lines (read-file (cat dir "/" pfx "_norms.txt"))) nil))
          (ld (f64-list-diff cl rl 0.0))
          (nd (f64-list-diff cn rn 0.0))
-         (pr (compare-bufs! dir sec 0 4 0.0 0.0))
+         (pr (compare-bufs! dir pfx sec 0 4 0.0 0.0))
          (pd (car pr)) (rd (cdr pr)))
     (check! (cat sec " loss_diff=" (str ld) " <= 0.005") (not (f64> ld 0.005)))
     (check! (cat sec " norm_diff=" (str nd) " <= 0.05") (not (f64> nd 0.05)))
@@ -392,10 +405,23 @@
                (p-rep (sj/jget-f64 pm "total_step_ms" -1.0))
                (sp (sj/jget-f64 cell "speedup_vs_pt" -1.0)))
           (check! (cat key " pt reps_ms len==3") (fx= (len pr) 3))
-          (let ((p-med (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2)))))
+          (let* ((p-med (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2))))
+                 (a-l0 (sj/jget-f64 am "loss_first" -1.0))
+                 (p-l0 (sj/jget-f64 pm "loss_first" -1.0))
+                 (a-l1 (sj/jget-f64 am "loss_last" -1.0))
+                 (p-l1 (sj/jget-f64 pm "loss_last" -1.0))
+                 (a-gn (sj/jget-f64 am "grad_norm" -1.0))
+                 (p-gn (sj/jget-f64 pm "grad_norm" -1.0))
+                 (gn-den (if (f64> p-gn 0.05) p-gn 0.05)))
             (check! (cat key " pt reported==median") (f64< (f64abs (f64- p-rep p-med)) 0.002))
             (check! (cat key " speedup_vs_pt matches")
-              (f64< (f64abs (f64- sp (f64/ p-med a-med))) 0.02))))))))
+              (f64< (f64abs (f64- sp (f64/ p-med a-med))) 0.02))
+            (check! (cat key " loss_first matches pt (" (str a-l0) " vs " (str p-l0) ")")
+              (f64< (f64abs (f64- a-l0 p-l0)) 0.015))
+            (check! (cat key " loss_last matches pt (" (str a-l1) " vs " (str p-l1) ")")
+              (f64< (f64abs (f64- a-l1 p-l1)) 0.03))
+            (check! (cat key " grad_norm matches pt (" (str a-gn) " vs " (str p-gn) ")")
+              (f64< (f64/ (f64abs (f64- a-gn p-gn)) gn-den) 0.15))))))))
 
 ;; Fail-closed verification of results_msl_8gpu_cp_ring_oss.json.
 (def- test-json! ((json-path str)) -> bool (!io !fs-ro !exec !try)
@@ -465,9 +491,11 @@
              (sys-exec (list "/bin/mkdir" "-p" dir) "")
              (print-err "m15 MSL-4 8-GPU CP/Ring parity test")
              (test-zigzag-partition!)
-             (run-dense-ref! rt-bin dir n-steps)
-             (run-and-verify-sec! self rt-bin dir "cp8" (fx+ port 10) n-steps)
-             (run-and-verify-sec! self rt-bin dir "cp4dp2" (fx+ port 20) n-steps)
+             (run-dense-ref! rt-bin dir (parity-model) (parity-opts) "ref" n-steps)
+             (run-and-verify-sec! self rt-bin dir "ref" "cp8" (fx+ port 10) n-steps)
+             (run-and-verify-sec! self rt-bin dir "ref" "cp4dp2" (fx+ port 20) n-steps)
+             (run-dense-ref! rt-bin dir (parity-model-16k) (parity-opts-16k) "ref16k" n-steps)
+             (run-and-verify-sec! self rt-bin dir "ref16k" "cp8_s16k" (fx+ port 30) n-steps)
              (if skip-json nil (test-json! json-path))
              (sys-exec (list "/bin/rm" "-rf" dir) "")
              (print-err "PASS m15_msl_8gpu_cp_ring_oss_parity_test")

@@ -690,6 +690,7 @@ typedef struct {
         CUmodule mod, bwd_v2_mod;
         CUfunction fwd[2][3], decode[2][3], delta[2], dq[2][3], dkv[2][3];
         CUfunction bwd_v2_fn[2]; /* [0]=BHSD, [1]=BSHD D=128 BN=128/BM=64 staggered */
+        uint64_t bwd_v2_launches;
     } flash;
     /* Split-K GQA decode module (additive, rt_cuda_flash_attn.h). */
     struct {

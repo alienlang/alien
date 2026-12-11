@@ -289,7 +289,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **1.54x** faster 4xA100 70B lossless speculative decoding (**113.9 tok/s**; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
   - **1.42x** faster 8xA100 FSDP8 pre-training ([results](bench/ml/results_8gpu_train_oss.json))
   - **1.27x** faster paired 500-step real-corpus `BF16` training (**3.17x** cold-to-500; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
-  - **2.38x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
+  - **2.40x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
   - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
   - **1.59x** faster BF16-matched 4xA100 70B GRPO RL (**1.43x-1.47x** DPO) at **1.45x** less peak VRAM (**1.73x** QLoRA; [results](bench/ml/results_msl_4gpu_70b_grpo_oss.json))
   - **1.52x** faster 4xA100 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
