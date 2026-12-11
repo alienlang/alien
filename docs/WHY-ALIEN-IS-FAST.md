@@ -330,13 +330,13 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienBrowser ([`ALIEN-BROWSER-GUIDE.md`](ALIEN-BROWSER-GUIDE.md))
 
 - **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
-  - Cold boot fetches only `alien_browser_web.wasm` (**419.9 KiB** gz9 universal / **408.1 KiB** GNU gz9, 0 imports, 0 JS/media/PDF bloat).
+  - Cold boot fetches only `alien_browser_web.wasm` (**395.8-405.3 KiB** gz9, 0 imports, 0 JS/media/PDF bloat; dedicated 64 MiB zero-HTML5 `imgdec` sandbox **311.3-315.9 KiB**).
   - Fused `.amlb` decode+audit (**35 us**) with macro-generated slicing-by-16 CRC-32; deterministic Q4 (`1/16 px`) layout with **1 us** incremental `AMLP1` patches.
   - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift); flat-register `JBC` JS loop fusion (**70 ns**).
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
   - Full-fidelity 720p paint: **98 us** (**2.27x** C11 `-O3`, **2.85x** Rust `-O3`, **16.6x** Node V8).
   - Dirty-tile repaint: **9 us** (**3.33x** C11).
-  - Apple M4 Pro vs Apple WebKit (`WKWebView`, 3-page core suite): **3.27x-3.34x** faster cold TTFR (`65.6-68.3 ms`) and **1.91x-2.13x** faster warm load (`4.0-4.2 ms`).
+  - Apple M4 Pro 72-pair ABBA shootout vs `WKWebView` (all 6/6 pages): **72/72** cold wins (**19.1x-22.2x** faster) and **71/72** warm wins (**1.51x-1.97x** faster); `page5_v18_css_fx` paint **0.88 ms** (**19.4x** faster), backed by **850 public / 871 total** Lean 4.36.0 proofs and `25.0M` fuzz trials.
   - Apple M4 Pro vs Apple WebKit (expanded 6-page CSS Grid/`calc`/V18 suite): up to **17.06x** faster cold TTFR (`61.1 ms`, 72/72 cold wins) and **1.29x-2.13x** faster warm load (`4.0-5.6 ms`, 63/72 warm wins).
 
 ### AlienTouch and AlienGames ([`TOUCH.md`](TOUCH.md), [`ALIEN-GAMES-GUIDE.md`](ALIEN-GAMES-GUIDE.md))
