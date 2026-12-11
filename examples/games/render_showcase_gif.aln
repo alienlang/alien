@@ -21,6 +21,7 @@
          (_ (sh/mkdir-p tmp))
          (_ (write-file (cat tmp "/plasma_rift.aln") (read-file "examples/games/plasma_rift/plasma_rift.aln")))
          (_ (write-file (cat tmp "/hyperion_3d.aln") (read-file "examples/games/hyperion_3d/hyperion_3d.aln")))
+         (_ (write-file (cat tmp "/aether_drift_3d.aln") (read-file "examples/games/aether_drift_3d/aether_drift_3d.aln")))
          (_ (write-file (cat tmp "/driver.aln") (read-file "examples/games/render_showcase_gif_core.aln")))
          (entry (if chk "main-check" "main-gen"))
          (rr (sh/exec-cmd (list alien-bin "-O2" "--lib-dir" "lib" "--file" (cat tmp "/driver.aln") "--run" entry) "")))

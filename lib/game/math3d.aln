@@ -9,7 +9,8 @@
           m3-rot-x m3-rot-y m3-quat-pitch-y m3-proj-x m3-proj-y m3-proj-s
           m3-emit-quad m3-emit-box m3-emit-octa-gate m3-emit-floor-shadow
           m3-emit-thruster-ribbons m3-emit-starfighter
-          m3-emit-ring m3-emit-terrain-slice m3-emit-particle-burst)
+          m3-emit-ring m3-emit-terrain-slice m3-emit-particle-burst
+          m3-depth-u16 m3-emit-quad-z m3-emit-octahedron-z)
 
   (def m3-clamp ((x f64) (lo f64) (hi f64)) -> f64
     (if (or (not (f64= x x)) (f64< x lo)) lo (if (f64> x hi) hi x)))
@@ -362,4 +363,67 @@
     (if (or (not (f64> wz 0.85)) (not (f64= age age)) (f64< age 0.0) (f64> age 18.0))
       db
       (emit-burst-k db 0 wx wy wz age col cx cy focal cr sr)))
+
+  ;; Quantizes camera-space depth wz in [0.5, 64.0] to 16-bit hardware Z-buffer value [1, 65535].
+  (def m3-depth-u16 ((wz f64)) -> i64
+    (if (not (f64> wz 0.5))
+      1
+      (let* ((t (m3-clamp01 (f64/ (f64- wz 0.5) 63.5)))
+             (q (fx+ 1 (f64->int (f64* t 65534.0)))))
+        (if (fx< q 1) 1 (if (fx> q 65535) 65535 q)))))
+
+  ;; Hardware Z-buffered 3D quad split into two depth-tested triangles.
+  (def m3-emit-quad-z ((db gdraw/AgDrawBuf) (flags i64) (z16 i64)
+                       (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                       (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> gdraw/AgDrawBuf
+    (let ((d1 (gdraw/agdl-tri-z db flags z16 x0 y0 x1 y1 x2 y2 rgba)))
+      (gdraw/agdl-tri-z d1 flags z16 x0 y0 x2 y2 x3 y3 rgba)))
+
+  ;; Hardware Z-buffered spinning 3D octahedron (rigid yaw + pitch rotation, near-plane guarded).
+  (def m3-emit-octahedron-z ((db gdraw/AgDrawBuf)
+                             (wx f64) (wy f64) (wz f64) (rad f64) (yaw f64) (pitch f64)
+                             (base-col i64) (rim-col i64)
+                             (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
+    (if (or (not (f64> rad 0.0)) (not (f64> (f64- wz rad) 0.5)))
+      db
+      (let* ((cy0 (gcore/ag-cos yaw)) (sy0 (gcore/ag-sin yaw))
+             (cp (gcore/ag-cos pitch)) (sp (gcore/ag-sin pitch))
+             (fog (m3-clamp01 (f64/ wz 56.0)))
+             (top-y (f64+ wy (f64* rad cp))) (top-z (f64+ wz (f64* rad sp)))
+             (bot-y (f64- wy (f64* rad cp))) (bot-z (f64- wz (f64* rad sp)))
+             (tx (m3-proj-x wx top-y top-z cx focal cr sr)) (ty (m3-proj-y wx top-y top-z cy focal cr sr))
+             (bx (m3-proj-x wx bot-y bot-z cx focal cr sr)) (by (m3-proj-y wx bot-y bot-z cy focal cr sr))
+             ;; Rigidly rotate equatorial vertices by yaw (Y) then pitch (X)
+             (r0x (f64* rad cy0)) (r0z (f64* rad sy0))
+             (r1x (f64- 0.0 (f64* rad sy0))) (r1z (f64* rad cy0))
+             (r2x (f64- 0.0 r0x)) (r2z (f64- 0.0 r0z))
+             (r3x (f64- 0.0 r1x)) (r3z (f64- 0.0 r1z))
+             (e0x (f64+ wx r0x)) (e0y (f64- wy (f64* r0z sp))) (e0z (f64+ wz (f64* r0z cp)))
+             (e1x (f64+ wx r1x)) (e1y (f64- wy (f64* r1z sp))) (e1z (f64+ wz (f64* r1z cp)))
+             (e2x (f64+ wx r2x)) (e2y (f64- wy (f64* r2z sp))) (e2z (f64+ wz (f64* r2z cp)))
+             (e3x (f64+ wx r3x)) (e3y (f64- wy (f64* r3z sp))) (e3z (f64+ wz (f64* r3z cp)))
+             (p0x (m3-proj-x e0x e0y e0z cx focal cr sr)) (p0y (m3-proj-y e0x e0y e0z cy focal cr sr))
+             (p1x (m3-proj-x e1x e1y e1z cx focal cr sr)) (p1y (m3-proj-y e1x e1y e1z cy focal cr sr))
+             (p2x (m3-proj-x e2x e2y e2z cx focal cr sr)) (p2y (m3-proj-y e2x e2y e2z cy focal cr sr))
+             (p3x (m3-proj-x e3x e3y e3z cx focal cr sr)) (p3y (m3-proj-y e3x e3y e3z cy focal cr sr))
+             (c-hi (m3-fog-rgba (m3-shade-specular base-col 1.15 0.65 rim-col) 236003839 fog))
+             (c-md (m3-fog-rgba (m3-shade-rgba base-col 0.88) 236003839 fog))
+             (c-lo (m3-fog-rgba (m3-shade-rgba base-col 0.56) 236003839 fog))
+             (c-dk (m3-fog-rgba (m3-shade-rgba base-col 0.38) 236003839 fog))
+             (z0 (m3-depth-u16 (f64* 0.3333 (f64+ top-z (f64+ e0z e1z)))))
+             (z1 (m3-depth-u16 (f64* 0.3333 (f64+ top-z (f64+ e1z e2z)))))
+             (z2 (m3-depth-u16 (f64* 0.3333 (f64+ top-z (f64+ e2z e3z)))))
+             (z3 (m3-depth-u16 (f64* 0.3333 (f64+ top-z (f64+ e3z e0z)))))
+             (zb0 (m3-depth-u16 (f64* 0.3333 (f64+ bot-z (f64+ e0z e1z)))))
+             (zb1 (m3-depth-u16 (f64* 0.3333 (f64+ bot-z (f64+ e1z e2z)))))
+             (zb2 (m3-depth-u16 (f64* 0.3333 (f64+ bot-z (f64+ e2z e3z)))))
+             (zb3 (m3-depth-u16 (f64* 0.3333 (f64+ bot-z (f64+ e3z e0z)))))
+             (d1 (gdraw/agdl-tri-z db 0 z0 tx ty p0x p0y p1x p1y c-hi))
+             (d2 (gdraw/agdl-tri-z d1 0 z1 tx ty p1x p1y p2x p2y c-md))
+             (d3 (gdraw/agdl-tri-z d2 0 z2 tx ty p2x p2y p3x p3y c-lo))
+             (d4 (gdraw/agdl-tri-z d3 0 z3 tx ty p3x p3y p0x p0y c-md))
+             (d5 (gdraw/agdl-tri-z d4 0 zb0 bx by p1x p1y p0x p0y c-md))
+             (d6 (gdraw/agdl-tri-z d5 0 zb1 bx by p2x p2y p1x p1y c-lo))
+             (d7 (gdraw/agdl-tri-z d6 0 zb2 bx by p3x p3y p2x p2y c-dk)))
+        (gdraw/agdl-tri-z d7 0 zb3 bx by p0x p0y p3x p3y c-lo))))
 )
