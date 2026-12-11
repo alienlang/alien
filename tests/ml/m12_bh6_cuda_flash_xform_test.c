@@ -867,6 +867,754 @@ static void multimodal_and_spec_guard_cases(RtState *st) {
     rt_free_slot_idx(st, rt_handle_slot(lse));
 }
 
+static int dispatch_aux(RtState *st, const char *command, char *pay, size_t psz) {
+    char line[512], *toks[32], *save = NULL;
+    int n = 0;
+    snprintf(line, sizeof(line), "REQ 1 %s", command);
+    for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save))
+        toks[n++] = p;
+    code[0] = message[0] = '\0';
+    if (pay && psz) pay[0] = '\0';
+    if (strncmp(toks[2], "FLASH_", 6) == 0)
+        return rt_cuda_flash_try_dispatch(st, toks[2], toks, n, code, message, sizeof(message));
+    if (strncmp(toks[2], "MXFP4_", 6) == 0)
+        return rt_cuda_mxfp4_try_dispatch(st, toks[2], toks, n, pay, psz, code, message, sizeof(message));
+    if (strncmp(toks[2], "NVFP4_", 6) == 0 || strncmp(toks[2], "G4_", 3) == 0)
+        return rt_cuda_nvfp4_try_dispatch(st, toks[2], toks, n, pay, psz, code, message, sizeof(message));
+    return rt_cuda_8gpu_scale_try_dispatch(st, toks[2], toks, n, pay, psz, code, message, sizeof(message));
+}
+
+static CUresult mock_dev_attr_sm80(int *val, int attr, CUdevice dev) {
+    (void)dev;
+    if (attr == 75) { *val = 8; return CUDA_SUCCESS; }
+    *val = 0;
+    return CUDA_SUCCESS;
+}
+
+static void wave19_r2_audit_cases(RtState *st) {
+    char cmd[512], pay[128];
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_attr)(int *, int, CUdevice) = st->cu.cuDeviceGetAttribute;
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuDeviceGetAttribute = mock_dev_attr_sm80;
+    st->cu.cuLaunchKernel = guard_launch_count;
+
+    /* 1. FlashAttention bwd_v2 / accum / alignment / byte-range overlap guards. */
+    {
+        int64_t rows = 1 * 4 * 256, nq = rows * 128, nkv = 1 * 2 * 256 * 128;
+        uint64_t q = allocate(st, DT_BF16, nq), k = allocate(st, DT_BF16, nkv), v = allocate(st, DT_BF16, nkv);
+        uint64_t o = allocate(st, DT_BF16, nq), o2 = allocate(st, DT_BF16, nq), g = allocate(st, DT_BF16, nq);
+        uint64_t nrm = allocate(st, DT_F32, 2 * rows), dl = allocate(st, DT_F32, rows);
+        uint64_t dq = allocate(st, DT_F32, nq), dk = allocate(st, DT_F32, nkv), dv = allocate(st, DT_F32, nkv);
+        /* Initialize delta in BHSD layout, then verify cross-layout/shape/O/dO accum all reject. */
+        snprintf(cmd, sizeof(cmd),
+                 "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0",
+                 (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                 (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                 (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+        CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == 1);
+        /* Matching BHSD accum succeeds. */
+        snprintf(cmd, sizeof(cmd),
+                 "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0 accum",
+                 (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                 (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                 (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+        CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == 1);
+        /* Cross-layout BHSD -> bshd_accum must fail closed! */
+        {
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0 bshd_accum",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+        }
+        /* Re-init delta in BSHD layout: matching bshd_accum succeeds, cross-layout BHSD accum fails closed! */
+        {
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0 bshd",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == 1);
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0 bshd_accum",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == 1);
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0 accum",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            /* Restore BHSD delta for the remaining shape/O/failure checks below. */
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == 1);
+        }
+        /* Same total rows (2*2*256 == 1*4*256) with different (B, Hq) must fail closed! */
+        {
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 2 2 1 256 256 128 0.0883883476 0 accum",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+        }
+        /* Different O buffer with same delta slot must fail closed! */
+        {
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0 accum",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o2,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+        }
+        /* Misaligned q (+2 B) and dk (+4 B) must fail closed before launching bwd_v2 / prep! */
+        {
+            RtSlot *sq = rt_lookup_handle(st, q);
+            CUdeviceptr keep = sq->dev_ptr;
+            unsigned prev = launches;
+            sq->dev_ptr += 2;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sq->dev_ptr = keep;
+        }
+        /* Distinct slots with overlapping dev_ptr ranges must fail closed! */
+        {
+            RtSlot *sdk = rt_lookup_handle(st, dk), *sdv = rt_lookup_handle(st, dv);
+            CUdeviceptr keep = sdv->dev_ptr;
+            unsigned prev = launches;
+            sdv->dev_ptr = sdk->dev_ptr + 16;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sdv->dev_ptr = keep;
+        }
+        /* Failed non-accum backward must clear flash_delta_ready so subsequent accum rejects! */
+        {
+            st->cu.cuLaunchKernel = launch_probe;
+            fail_on = launches + 1;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1);
+            fail_on = 0;
+            st->poisoned = false;
+            st->cu.cuLaunchKernel = guard_launch_count;
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd),
+                     "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 128 0.0883883476 0 accum",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)g, (unsigned long long)nrm, (unsigned long long)dl,
+                     (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+        }
+        uint64_t fhs[] = {q, k, v, o, o2, g, nrm, dl, dq, dk, dv};
+        for (size_t i = 0; i < sizeof(fhs) / sizeof(fhs[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(fhs[i]));
+    }
+
+    /* 2. 8-GPU scale partial overlap & alignment guards (SCALE8_ADD_INPLACE / RING_ATTN_*). */
+    {
+        uint64_t a = allocate(st, DT_F32, 64), b = allocate(st, DT_F32, 64);
+        uint64_t la = allocate(st, DT_F32, 16), lb = allocate(st, DT_F32, 16), ob = allocate(st, DT_BF16, 64);
+        uint64_t nrm = allocate(st, DT_F32, 32);
+        RtSlot *sa = rt_lookup_handle(st, a), *sb = rt_lookup_handle(st, b);
+        RtSlot *sla = rt_lookup_handle(st, la), *snrm = rt_lookup_handle(st, nrm);
+        /* Partial byte-range overlap on SCALE8_ADD_INPLACE must fail closed! */
+        {
+            CUdeviceptr keep = sb->dev_ptr;
+            unsigned prev = launches;
+            sb->dev_ptr = sa->dev_ptr + 16;
+            snprintf(cmd, sizeof(cmd), "SCALE8_ADD_INPLACE %llu %llu 16",
+                     (unsigned long long)a, (unsigned long long)b);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sb->dev_ptr = keep;
+        }
+        /* Misaligned F32 pointer (+2 B) on SCALE8_ADD_INPLACE must fail closed! */
+        {
+            CUdeviceptr keep = sb->dev_ptr;
+            unsigned prev = launches;
+            sb->dev_ptr += 2;
+            snprintf(cmd, sizeof(cmd), "SCALE8_ADD_INPLACE %llu %llu 16",
+                     (unsigned long long)a, (unsigned long long)b);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sb->dev_ptr = keep;
+        }
+        /* Distinct-slot dev_ptr overlap on RING_ATTN_MERGE must fail closed! */
+        {
+            RtSlot *sob = rt_lookup_handle(st, ob);
+            CUdeviceptr keep = sob->dev_ptr;
+            unsigned prev = launches;
+            sob->dev_ptr = sa->dev_ptr + 8;
+            snprintf(cmd, sizeof(cmd), "RING_ATTN_MERGE %llu %llu %llu %llu 16 4",
+                     (unsigned long long)a, (unsigned long long)la, (unsigned long long)ob, (unsigned long long)lb);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sob->dev_ptr = keep;
+        }
+        /* Misaligned norm (+4 B, non-8B aligned for st.global.v2.f32) on RING_ATTN_LSE_TO_NORM must fail closed! */
+        {
+            CUdeviceptr keep = snrm->dev_ptr;
+            unsigned prev = launches;
+            snrm->dev_ptr += 4;
+            snprintf(cmd, sizeof(cmd), "RING_ATTN_LSE_TO_NORM %llu %llu 16 1",
+                     (unsigned long long)la, (unsigned long long)nrm);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            snrm->dev_ptr = keep;
+        }
+        /* Distinct-slot dev_ptr overlap on RING_ATTN_LSE_TO_NORM must fail closed! */
+        {
+            CUdeviceptr keep = snrm->dev_ptr;
+            unsigned prev = launches;
+            snrm->dev_ptr = sla->dev_ptr + 8;
+            snprintf(cmd, sizeof(cmd), "RING_ATTN_LSE_TO_NORM %llu %llu 16 1",
+                     (unsigned long long)la, (unsigned long long)nrm);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            snrm->dev_ptr = keep;
+        }
+        /* Misaligned (+2 B) and distinct-slot overlap on RING_ATTN_SLICE_SEQ must fail closed! */
+        {
+            CUdeviceptr keep = sb->dev_ptr;
+            unsigned prev = launches;
+            sb->dev_ptr += 2;
+            snprintf(cmd, sizeof(cmd), "RING_ATTN_SLICE_SEQ %llu %llu 1 4 4 0 0 4 4",
+                     (unsigned long long)a, (unsigned long long)b);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sb->dev_ptr = sa->dev_ptr + 16;
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sb->dev_ptr = keep;
+        }
+        uint64_t shs[] = {a, b, la, lb, ob, nrm};
+        for (size_t i = 0; i < sizeof(shs) / sizeof(shs[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(shs[i]));
+    }
+
+    /* 3. MXFP4 D=64 sink decode 4B alignment, add_rmsnorm h/w overlap, and route logits alignment guards. */
+    {
+        uint64_t q = allocate(st, DT_BF16, 64), kc = allocate(st, DT_BF16, 4 * 64), vc = allocate(st, DT_BF16, 4 * 64);
+        uint64_t sk = allocate(st, DT_BF16, 1), sl = allocate(st, DT_I32, 1), out = allocate(st, DT_BF16, 64);
+        /* D=64 fast path uses u32 loads/stores: +2 B q or out must fail closed; +4 B succeeds. */
+        {
+            RtSlot *sq = rt_lookup_handle(st, q), *so = rt_lookup_handle(st, out);
+            CUdeviceptr kq = sq->dev_ptr, ko = so->dev_ptr;
+            unsigned prev = launches;
+            sq->dev_ptr += 2;
+            snprintf(cmd, sizeof(cmd), "MXFP4_SINK_ATTN_DECODE %llu %llu %llu %llu %llu %llu 0 0 1 4 1 1 64 0 1",
+                     (unsigned long long)q, (unsigned long long)kc, (unsigned long long)vc,
+                     (unsigned long long)sk, (unsigned long long)sl, (unsigned long long)out);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sq->dev_ptr = kq;
+            so->dev_ptr += 2;
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            so->dev_ptr = ko + 4;
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == 1 && launches == prev + 1);
+            so->dev_ptr = ko;
+        }
+        /* MXFP4_ADD_RMSNORM with delta != 0 and h overlapping w must fail closed! */
+        {
+            uint64_t h = allocate(st, DT_BF16, 64), dlt = allocate(st, DT_BF16, 64);
+            uint64_t w = allocate(st, DT_BF16, 64), y = allocate(st, DT_BF16, 64);
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd), "MXFP4_ADD_RMSNORM %llu %llu %llu %llu 1 64 1e-5",
+                     (unsigned long long)h, (unsigned long long)dlt, (unsigned long long)h, (unsigned long long)y);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            snprintf(cmd, sizeof(cmd), "MXFP4_ADD_RMSNORM %llu %llu %llu %llu 1 64 1e-5",
+                     (unsigned long long)h, (unsigned long long)dlt, (unsigned long long)w, (unsigned long long)y);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == 1 && launches == prev + 1);
+            uint64_t rhs[] = {h, dlt, w, y};
+            for (size_t i = 0; i < 4; ++i) rt_free_slot_idx(st, rt_handle_slot(rhs[i]));
+        }
+        /* MXFP4_MOE_ROUTE_GROUP with +2 B misaligned F32 logits must fail closed! */
+        {
+            uint64_t lg = allocate(st, DT_F32, 4), tke = allocate(st, DT_I32, 2), tkw = allocate(st, DT_F32, 2);
+            uint64_t tids = allocate(st, DT_I32, 2), sids = allocate(st, DT_I32, 2), wts = allocate(st, DT_F32, 2);
+            uint64_t texp = allocate(st, DT_I32, 2), tst = allocate(st, DT_I32, 2), tcnt = allocate(st, DT_I32, 2);
+            uint64_t nt = allocate(st, DT_I32, 1);
+            RtSlot *slg = rt_lookup_handle(st, lg);
+            CUdeviceptr keep = slg->dev_ptr;
+            unsigned prev = launches;
+            slg->dev_ptr += 2;
+            snprintf(cmd, sizeof(cmd), "MXFP4_MOE_ROUTE_GROUP %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 4",
+                     (unsigned long long)lg, (unsigned long long)tke, (unsigned long long)tkw,
+                     (unsigned long long)tids, (unsigned long long)sids, (unsigned long long)wts,
+                     (unsigned long long)texp, (unsigned long long)tst, (unsigned long long)tcnt,
+                     (unsigned long long)nt);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            slg->dev_ptr = keep;
+            uint64_t mhs[] = {lg, tke, tkw, tids, sids, wts, texp, tst, tcnt, nt};
+            for (size_t i = 0; i < 10; ++i) rt_free_slot_idx(st, rt_handle_slot(mhs[i]));
+        }
+        uint64_t dhs[] = {q, kc, vc, sk, sl, out};
+        for (size_t i = 0; i < 6; ++i) rt_free_slot_idx(st, rt_handle_slot(dhs[i]));
+    }
+
+    /* 4. NVFP4 / Gemma-4 float narrowing, alignment, and overlap guards. */
+    {
+        uint64_t qkv = allocate(st, DT_BF16, 768), qo = allocate(st, DT_BF16, 256);
+        uint64_t qn = allocate(st, DT_BF16, 256), kn = allocate(st, DT_BF16, 256);
+        uint64_t ct = allocate(st, DT_BF16, 4 * 256), st_t = allocate(st, DT_BF16, 4 * 256);
+        uint64_t kc = allocate(st, DT_BF16, 4 * 256), vc = allocate(st, DT_BF16, 4 * 256);
+        uint64_t ao = allocate(st, DT_BF16, 256), pb = allocate(st, DT_I32, 1);
+        /* eps = 1e-100 underflows to 0.0f -> must reject! */
+        {
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd),
+                     "G4_QK_NORM_ROPE_KV %llu %llu %llu %llu %llu %llu %llu %llu 0 1 1 1 1 256 0 256 512 768 4 0 1e-100",
+                     (unsigned long long)qkv, (unsigned long long)qo, (unsigned long long)qn, (unsigned long long)kn,
+                     (unsigned long long)ct, (unsigned long long)st_t, (unsigned long long)kc, (unsigned long long)vc);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+        }
+        /* +1 B misaligned cos_tab must reject! */
+        {
+            RtSlot *sct = rt_lookup_handle(st, ct);
+            CUdeviceptr keep = sct->dev_ptr;
+            unsigned prev = launches;
+            sct->dev_ptr += 1;
+            snprintf(cmd, sizeof(cmd),
+                     "G4_QK_NORM_ROPE_KV %llu %llu %llu %llu %llu %llu %llu %llu 0 1 1 1 1 256 0 256 512 768 4 0 1e-6",
+                     (unsigned long long)qkv, (unsigned long long)qo, (unsigned long long)qn, (unsigned long long)kn,
+                     (unsigned long long)ct, (unsigned long long)st_t, (unsigned long long)kc, (unsigned long long)vc);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            sct->dev_ptr = keep;
+        }
+        /* scale = 1e300 overflows to +inf in float on G4_ATTN_PREFILL and G4_ATTN_DECODE -> must reject! */
+        {
+            unsigned prev = launches;
+            snprintf(cmd, sizeof(cmd), "G4_ATTN_PREFILL %llu %llu %llu %llu 1 1 1 1 256 4 0 0 1e300",
+                     (unsigned long long)qo, (unsigned long long)kc, (unsigned long long)vc, (unsigned long long)ao);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            snprintf(cmd, sizeof(cmd), "G4_ATTN_DECODE %llu %llu %llu %llu 0 0 %llu 1 1 1 256 4 0 0 1 1e300",
+                     (unsigned long long)qo, (unsigned long long)kc, (unsigned long long)vc,
+                     (unsigned long long)pb, (unsigned long long)ao);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+        }
+        /* Odd H=7 G4_EMBED_SCALE with +1 B misaligned emb must reject! */
+        {
+            uint64_t emb = allocate(st, DT_BF16, 14), out = allocate(st, DT_BF16, 7);
+            RtSlot *se = rt_lookup_handle(st, emb);
+            CUdeviceptr keep = se->dev_ptr;
+            unsigned prev = launches;
+            se->dev_ptr += 1;
+            snprintf(cmd, sizeof(cmd), "G4_EMBED_SCALE %llu %llu %llu 1 7 1.0",
+                     (unsigned long long)pb, (unsigned long long)emb, (unsigned long long)out);
+            CHECK(dispatch_aux(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+            se->dev_ptr = keep;
+            rt_free_slot_idx(st, rt_handle_slot(emb));
+            rt_free_slot_idx(st, rt_handle_slot(out));
+        }
+        /* rt_nvfp4_overlap must return true for a == b even when nbytes/alloc_bytes are 0. */
+        {
+            RtSlot z;
+            memset(&z, 0, sizeof(z));
+            z.dtype = DT_BF16;
+            z.numel = 8;
+            z.dev_ptr = 0x1000;
+            CHECK(rt_nvfp4_overlap(&z, &z));
+        }
+        uint64_t ghs[] = {qkv, qo, qn, kn, ct, st_t, kc, vc, ao, pb};
+        for (size_t i = 0; i < 10; ++i) rt_free_slot_idx(st, rt_handle_slot(ghs[i]));
+    }
+
+    rt_cuda_mxfp4_shutdown(st);
+    rt_scale8_shutdown(st);
+    st->cu.cuLaunchKernel = saved_launch;
+    st->cu.cuDeviceGetAttribute = saved_attr;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+
+/* R575 pins: per-role vector alignment on every FlashAttention verb, single-field accum delta metadata, exact
+ * adjacency acceptance, RING_ATTN_* alignment/aliasing per operand, and the MXFP4/NVFP4 edge cases that the
+ * wave19_r2 cases left unpinned. The guard_launch_count hook never enters the mock driver, so aliased views are
+ * only ever validated, never dereferenced. */
+static int r575_rej(RtState *st, const char *cmd) {
+    char pay[128];
+    unsigned prev = launches;
+    int rc = dispatch_aux(st, cmd, pay, sizeof(pay));
+    return rc == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev && !st->poisoned;
+}
+
+static int r575_acc(RtState *st, const char *cmd, unsigned want_launches) {
+    char pay[128];
+    unsigned prev = launches;
+    int rc = dispatch_aux(st, cmd, pay, sizeof(pay));
+    return rc == 1 && launches == prev + want_launches;
+}
+
+#define R575_TB(buf, H, b, hq, hkv, sq, sk, d, tail) \
+    snprintf(buf, sizeof(buf), "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %d %d %d %d %d %d 0.125 0%s", \
+             (unsigned long long)H[0], (unsigned long long)H[1], (unsigned long long)H[2], (unsigned long long)H[3], \
+             (unsigned long long)H[4], (unsigned long long)H[5], (unsigned long long)H[6], (unsigned long long)H[7], \
+             (unsigned long long)H[8], (unsigned long long)H[9], b, hq, hkv, sq, sk, d, tail)
+
+static void r575_pin_cases(RtState *st) {
+    char cmd[640];
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_attr)(int *, int, CUdevice) = st->cu.cuDeviceGetAttribute;
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuDeviceGetAttribute = mock_dev_attr_sm80;
+    st->cu.cuLaunchKernel = guard_launch_count;
+
+    /* 1. BF16 training: every 16-byte role refuses an element-aligned but not 16-byte-aligned view. */
+    int64_t rows = 1 * 4 * 256, nq = rows * 64, nkv = 1 * 2 * 256 * 64;
+    uint64_t T[10] = {allocate(st, DT_BF16, nq), allocate(st, DT_BF16, nkv), allocate(st, DT_BF16, nkv),
+                      allocate(st, DT_BF16, nq), allocate(st, DT_BF16, nq), allocate(st, DT_F32, 2 * rows),
+                      allocate(st, DT_F32, rows), allocate(st, DT_F32, nq), allocate(st, DT_F32, nkv),
+                      allocate(st, DT_F32, nkv)};
+    R575_TB(cmd, T, 1, 4, 2, 256, 256, 64, "");
+    CHECK(r575_acc(st, cmd, 2));
+    {
+        const int roles[] = {1, 2, 3, 4, 7, 8, 9};   /* K V O dO dQ dK dV */
+        const int shift[] = {2, 2, 2, 2, 4, 8, 4};
+        for (size_t i = 0; i < sizeof(roles) / sizeof(roles[0]); ++i) {
+            RtSlot *sl = rt_lookup_handle(st, T[roles[i]]);
+            CUdeviceptr keep = sl->dev_ptr;
+            sl->dev_ptr += (CUdeviceptr)shift[i];
+            CHECK(r575_rej(st, cmd));
+            sl->dev_ptr = keep;
+        }
+    }
+    /* 2. accum delta metadata, one field at a time (aliased views keep every other field equal). */
+    {
+        uint64_t g2 = allocate(st, DT_BF16, nq);
+        R575_TB(cmd, T, 1, 4, 2, 256, 256, 64, "");
+        CHECK(r575_acc(st, cmd, 2));
+        uint64_t A[10];
+        memcpy(A, T, sizeof(A));
+        A[4] = g2;                                   /* dO only */
+        R575_TB(cmd, A, 1, 4, 2, 256, 256, 64, " accum");
+        CHECK(r575_rej(st, cmd));
+        /* Sq only: the delta slot keeps its buffer but is re-sized like a DLPack rebind; Sq=128 views of the
+         * recorded Q/O/dO/norm/dQ buffers keep layout, dtype, B, Hq and the O/dO pointers equal. */
+        int64_t rows2 = 1 * 4 * 128, nq2 = rows2 * 64;
+        uint64_t B[10];
+        memcpy(B, T, sizeof(B));
+        B[0] = allocate(st, DT_BF16, nq2); B[3] = allocate(st, DT_BF16, nq2); B[4] = allocate(st, DT_BF16, nq2);
+        B[5] = allocate(st, DT_F32, 2 * rows2); B[7] = allocate(st, DT_F32, nq2);
+        CUdeviceptr keepb[10];
+        const int al[] = {0, 3, 4, 5, 7};
+        for (size_t i = 0; i < 5; ++i) {
+            RtSlot *v = rt_lookup_handle(st, B[al[i]]);
+            keepb[al[i]] = v->dev_ptr;
+            v->dev_ptr = rt_lookup_handle(st, T[al[i]])->dev_ptr;
+        }
+        RtSlot *dlt = rt_lookup_handle(st, T[6]);
+        int64_t dl_numel = dlt->numel;
+        size_t dl_nbytes = dlt->nbytes;
+        dlt->numel = rows2;
+        dlt->nbytes = (size_t)rows2 * 4u;
+        R575_TB(cmd, B, 1, 4, 2, 128, 256, 64, " accum");
+        CHECK(r575_rej(st, cmd));
+        dlt->flash_delta_sq = 128;                   /* positive control: the same call passes once Sq matches */
+        CHECK(r575_acc(st, cmd, 1));
+        dlt->flash_delta_ready = 0;
+        dlt->numel = dl_numel;
+        dlt->nbytes = dl_nbytes;
+        for (size_t i = 0; i < 5; ++i) rt_lookup_handle(st, B[al[i]])->dev_ptr = keepb[al[i]];
+        for (size_t i = 0; i < 5; ++i) rt_free_slot_idx(st, rt_handle_slot(B[al[i]]));
+        rt_free_slot_idx(st, rt_handle_slot(g2));
+    }
+    /* dtype only: an IEEE (f32) backward records delta; a BF16 accum over views aliased onto its O/dO must refuse */
+    {
+        uint64_t I[10] = {allocate(st, DT_F32, nq), allocate(st, DT_F32, nkv), allocate(st, DT_F32, nkv),
+                          allocate(st, DT_F32, nq), allocate(st, DT_F32, nq), T[5], T[6], T[7],
+                          allocate(st, DT_F32, nkv), allocate(st, DT_F32, nkv)};
+        snprintf(cmd, sizeof(cmd), "FLASH_ATTN_IEEE_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 64 0.125 0",
+                 (unsigned long long)I[0], (unsigned long long)I[1], (unsigned long long)I[2], (unsigned long long)I[3],
+                 (unsigned long long)I[4], (unsigned long long)I[5], (unsigned long long)I[6], (unsigned long long)I[7],
+                 (unsigned long long)I[8], (unsigned long long)I[9]);
+        CHECK(r575_acc(st, cmd, 2));
+        RtSlot *so = rt_lookup_handle(st, T[3]), *sg = rt_lookup_handle(st, T[4]);
+        CUdeviceptr ko = so->dev_ptr, kg = sg->dev_ptr;
+        so->dev_ptr = rt_lookup_handle(st, I[3])->dev_ptr;
+        sg->dev_ptr = rt_lookup_handle(st, I[4])->dev_ptr;
+        R575_TB(cmd, T, 1, 4, 2, 256, 256, 64, " accum");
+        CHECK(r575_rej(st, cmd));
+        rt_lookup_handle(st, T[6])->flash_delta_dtype = DT_BF16;   /* positive control: only dtype differed */
+        CHECK(r575_acc(st, cmd, 1));
+        rt_lookup_handle(st, T[6])->flash_delta_ready = 0;
+        so->dev_ptr = ko; sg->dev_ptr = kg;
+        const int fr[] = {0, 1, 2, 3, 4, 8, 9};
+        for (size_t i = 0; i < 7; ++i) rt_free_slot_idx(st, rt_handle_slot(I[fr[i]]));
+    }
+    /* FLASH_ATTN_BWD (bf16 BHSD) records a reusable delta; a failed one clears it */
+    {
+        snprintf(cmd, sizeof(cmd), "FLASH_ATTN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 64 0.125 0",
+                 (unsigned long long)T[0], (unsigned long long)T[1], (unsigned long long)T[2], (unsigned long long)T[3],
+                 (unsigned long long)T[4], (unsigned long long)T[5], (unsigned long long)T[6], (unsigned long long)T[7],
+                 (unsigned long long)T[8], (unsigned long long)T[9]);
+        char acc[640];
+        R575_TB(acc, T, 1, 4, 2, 256, 256, 64, " accum");
+        CHECK(r575_acc(st, cmd, 3));
+        CHECK(r575_acc(st, acc, 1));
+        st->cu.cuLaunchKernel = launch_probe;
+        fail_on = launches + 2;                      /* delta succeeds, dQ fails */
+        CHECK(dispatch_aux(st, cmd, NULL, 0) == -1);
+        fail_on = 0;
+        st->poisoned = false;
+        st->cu.cuLaunchKernel = guard_launch_count;
+        CHECK(r575_rej(st, acc));
+    }
+    /* 3. exact adjacency is not aliasing: dQ|dK|dV packed back to back in one buffer (DLPack-style views) */
+    {
+        uint64_t big = allocate(st, DT_F32, nq + 2 * nkv);
+        RtSlot *sb = rt_lookup_handle(st, big), *v7 = rt_lookup_handle(st, T[7]);
+        RtSlot *v8 = rt_lookup_handle(st, T[8]), *v9 = rt_lookup_handle(st, T[9]);
+        CUdeviceptr k7 = v7->dev_ptr, k8 = v8->dev_ptr, k9 = v9->dev_ptr;
+        size_t a7 = v7->alloc_bytes, a8 = v8->alloc_bytes, a9 = v9->alloc_bytes;
+        v7->alloc_bytes = v8->alloc_bytes = v9->alloc_bytes = 0;
+        v7->dev_ptr = sb->dev_ptr;
+        v8->dev_ptr = v7->dev_ptr + (CUdeviceptr)(nq * 4);
+        v9->dev_ptr = v8->dev_ptr + (CUdeviceptr)(nkv * 4);
+        R575_TB(cmd, T, 1, 4, 2, 256, 256, 64, "");
+        CHECK(r575_acc(st, cmd, 2));
+        v9->dev_ptr -= 16;
+        CHECK(r575_rej(st, cmd));
+        v7->dev_ptr = k7; v8->dev_ptr = k8; v9->dev_ptr = k9;
+        v7->alloc_bytes = a7; v8->alloc_bytes = a8; v9->alloc_bytes = a9;
+        rt_free_slot_idx(st, rt_handle_slot(big));
+    }
+    for (size_t i = 0; i < 10; ++i) rt_free_slot_idx(st, rt_handle_slot(T[i]));
+
+    /* 4. RING_ATTN_MERGE / LSE_TO_NORM / SLICE_SEQ: alignment and aliasing of every operand; adjacency accepted. */
+    {
+        uint64_t oa = allocate(st, DT_F32, 64), la = allocate(st, DT_F32, 16), ob = allocate(st, DT_BF16, 64);
+        uint64_t lb = allocate(st, DT_F32, 16), obf = allocate(st, DT_F32, 64), nrm = allocate(st, DT_F32, 32);
+        uint64_t mh[4] = {oa, la, ob, lb};
+        snprintf(cmd, sizeof(cmd), "RING_ATTN_MERGE %llu %llu %llu %llu 16 4", (unsigned long long)oa,
+                 (unsigned long long)la, (unsigned long long)ob, (unsigned long long)lb);
+        CHECK(r575_acc(st, cmd, 1));
+        const int sh[4] = {2, 2, 1, 2};
+        for (int i = 0; i < 4; ++i) {
+            RtSlot *v = rt_lookup_handle(st, mh[i]);
+            CUdeviceptr keep = v->dev_ptr;
+            v->dev_ptr += (CUdeviceptr)sh[i];
+            CHECK(r575_rej(st, cmd));
+            v->dev_ptr = keep;
+        }
+        const int pr[4][2] = {{0, 1}, {0, 3}, {1, 2}, {1, 3}};   /* (oa,la) (oa,lb) (la,ob) (la,lb) */
+        for (int i = 0; i < 4; ++i) {
+            RtSlot *x = rt_lookup_handle(st, mh[pr[i][0]]), *y = rt_lookup_handle(st, mh[pr[i][1]]);
+            CUdeviceptr keep = y->dev_ptr;
+            y->dev_ptr = x->dev_ptr + 4;
+            CHECK(r575_rej(st, cmd));
+            y->dev_ptr = keep;
+        }
+        snprintf(cmd, sizeof(cmd), "RING_ATTN_MERGE %llu %llu %llu %llu 16 4", (unsigned long long)oa,
+                 (unsigned long long)la, (unsigned long long)obf, (unsigned long long)lb);
+        RtSlot *vf = rt_lookup_handle(st, obf);
+        CUdeviceptr kf = vf->dev_ptr;
+        vf->dev_ptr += 2;                            /* f32 o_blk needs 4 bytes */
+        CHECK(r575_rej(st, cmd));
+        vf->dev_ptr = kf;
+        RtSlot *vl = rt_lookup_handle(st, la);
+        CUdeviceptr kl = vl->dev_ptr;
+        vl->dev_ptr += 2;
+        snprintf(cmd, sizeof(cmd), "RING_ATTN_LSE_TO_NORM %llu %llu 16 1", (unsigned long long)la, (unsigned long long)nrm);
+        CHECK(r575_rej(st, cmd));
+        vl->dev_ptr = kl;
+        RtSlot *va = rt_lookup_handle(st, oa), *vb = rt_lookup_handle(st, obf);
+        CUdeviceptr ka = va->dev_ptr, kb = vb->dev_ptr;
+        size_t aa = va->alloc_bytes, ab = vb->alloc_bytes;
+        va->dev_ptr += 2;
+        snprintf(cmd, sizeof(cmd), "RING_ATTN_SLICE_SEQ %llu %llu 1 4 4 0 0 4 4", (unsigned long long)oa, (unsigned long long)obf);
+        CHECK(r575_rej(st, cmd));                    /* misaligned source */
+        va->dev_ptr = ka;
+        va->alloc_bytes = vb->alloc_bytes = 0;
+        vb->dev_ptr = va->dev_ptr + 64 * 4;          /* exactly adjacent: accepted */
+        CHECK(r575_acc(st, cmd, 1));
+        snprintf(cmd, sizeof(cmd), "SCALE8_ADD_INPLACE %llu %llu 64", (unsigned long long)oa, (unsigned long long)obf);
+        CHECK(r575_acc(st, cmd, 1));
+        vb->dev_ptr = kb; va->alloc_bytes = aa; vb->alloc_bytes = ab;
+        uint64_t hs[] = {oa, la, ob, lb, obf, nrm};
+        for (size_t i = 0; i < 6; ++i) rt_free_slot_idx(st, rt_handle_slot(hs[i]));
+    }
+
+    /* 5. MXFP4: the 4-byte q/out rule is D == 64 only; h may alias w when there is no delta. */
+    {
+        uint64_t q = allocate(st, DT_BF16, 128), kc = allocate(st, DT_BF16, 4 * 128), vc = allocate(st, DT_BF16, 4 * 128);
+        uint64_t sk = allocate(st, DT_BF16, 1), sl = allocate(st, DT_I32, 1), out = allocate(st, DT_BF16, 128);
+        RtSlot *sq = rt_lookup_handle(st, q);
+        CUdeviceptr kq = sq->dev_ptr;
+        sq->dev_ptr += 2;
+        snprintf(cmd, sizeof(cmd), "MXFP4_SINK_ATTN_DECODE %llu %llu %llu %llu %llu %llu 0 0 1 4 1 1 128 0 1",
+                 (unsigned long long)q, (unsigned long long)kc, (unsigned long long)vc, (unsigned long long)sk,
+                 (unsigned long long)sl, (unsigned long long)out);
+        CHECK(r575_acc(st, cmd, 1));
+        sq->dev_ptr = kq;
+        uint64_t h = allocate(st, DT_BF16, 64), y = allocate(st, DT_BF16, 64);
+        snprintf(cmd, sizeof(cmd), "MXFP4_ADD_RMSNORM %llu 0 %llu %llu 1 64 1e-5",
+                 (unsigned long long)h, (unsigned long long)h, (unsigned long long)y);
+        CHECK(r575_acc(st, cmd, 1));
+        uint64_t hs[] = {q, kc, vc, sk, sl, out, h, y};
+        for (size_t i = 0; i < 8; ++i) rt_free_slot_idx(st, rt_handle_slot(hs[i]));
+    }
+
+    /* 6. Gemma-4: a finite double eps that overflows f32, and a misaligned sin table. */
+    {
+        uint64_t qkv = allocate(st, DT_BF16, 768), qo = allocate(st, DT_BF16, 256);
+        uint64_t qn = allocate(st, DT_BF16, 256), kn = allocate(st, DT_BF16, 256);
+        uint64_t ct = allocate(st, DT_BF16, 4 * 256), stt = allocate(st, DT_BF16, 4 * 256);
+        uint64_t kc = allocate(st, DT_BF16, 4 * 256), vc = allocate(st, DT_BF16, 4 * 256);
+        const char *fmt = "G4_QK_NORM_ROPE_KV %llu %llu %llu %llu %llu %llu %llu %llu 0 1 1 1 1 256 0 256 512 768 4 0 %s";
+        snprintf(cmd, sizeof(cmd), fmt, (unsigned long long)qkv, (unsigned long long)qo, (unsigned long long)qn,
+                 (unsigned long long)kn, (unsigned long long)ct, (unsigned long long)stt, (unsigned long long)kc,
+                 (unsigned long long)vc, "1e39");
+        CHECK(r575_rej(st, cmd));
+        snprintf(cmd, sizeof(cmd), fmt, (unsigned long long)qkv, (unsigned long long)qo, (unsigned long long)qn,
+                 (unsigned long long)kn, (unsigned long long)ct, (unsigned long long)stt, (unsigned long long)kc,
+                 (unsigned long long)vc, "1e-40");
+        CHECK(r575_acc(st, cmd, 1));                 /* subnormal f32 eps: IEEE sqrt.rn/rcp.rn stay finite */
+        RtSlot *ss = rt_lookup_handle(st, stt);
+        CUdeviceptr ks = ss->dev_ptr;
+        ss->dev_ptr += 1;
+        snprintf(cmd, sizeof(cmd), fmt, (unsigned long long)qkv, (unsigned long long)qo, (unsigned long long)qn,
+                 (unsigned long long)kn, (unsigned long long)ct, (unsigned long long)stt, (unsigned long long)kc,
+                 (unsigned long long)vc, "1e-6");
+        CHECK(r575_rej(st, cmd));
+        ss->dev_ptr = ks;
+        uint64_t hs[] = {qkv, qo, qn, kn, ct, stt, kc, vc};
+        for (size_t i = 0; i < 8; ++i) rt_free_slot_idx(st, rt_handle_slot(hs[i]));
+    }
+
+    rt_cuda_mxfp4_shutdown(st);
+    rt_scale8_shutdown(st);
+    st->cu.cuLaunchKernel = saved_launch;
+    st->cu.cuDeviceGetAttribute = saved_attr;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+#undef R575_TB
+
+/* R575 pins that need the MED-1 (per-verb vector alignment) and LOW-2 (delta self pointer, forward clears) fixes. */
+#define R575_TB2(buf, H, tail) \
+    snprintf(buf, sizeof(buf), "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 4 2 256 256 64 0.125 0%s", \
+             (unsigned long long)H[0], (unsigned long long)H[1], (unsigned long long)H[2], (unsigned long long)H[3], \
+             (unsigned long long)H[4], (unsigned long long)H[5], (unsigned long long)H[6], (unsigned long long)H[7], \
+             (unsigned long long)H[8], (unsigned long long)H[9], tail)
+static void r575_fix_pin_cases(RtState *st) {
+    char cmd[640];
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_attr)(int *, int, CUdevice) = st->cu.cuDeviceGetAttribute;
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuDeviceGetAttribute = mock_dev_attr_sm80;
+    st->cu.cuLaunchKernel = guard_launch_count;
+    /* MED-1: FLASH_ATTN_FWD/BWD/IEEE kernels issue cp.async 16 / v4 / v2 accesses on these roles. */
+    for (int t = 0; t < 2; ++t) {
+        RtDtype dt = t ? DT_BF16 : DT_F32;
+        int64_t nq = 1 * 2 * 64 * 64, rows = 1 * 2 * 64;
+        uint64_t h[11] = {allocate(st, dt, nq), allocate(st, dt, nq), allocate(st, dt, nq), allocate(st, dt, nq),
+                          allocate(st, dt, nq), allocate(st, DT_F32, 2 * rows), allocate(st, DT_F32, rows),
+                          allocate(st, DT_F32, nq), allocate(st, DT_F32, nq), allocate(st, DT_F32, nq),
+                          allocate(st, DT_F32, rows)};
+        char fwd[640], bwd[640];
+        snprintf(fwd, sizeof(fwd), "FLASH_ATTN_FWD %llu %llu %llu %llu %llu 0 1 2 2 64 64 64 0.125 0",
+                 (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2],
+                 (unsigned long long)h[3], (unsigned long long)h[10]);
+        snprintf(bwd, sizeof(bwd), "%s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 2 2 64 64 64 0.125 0",
+                 t ? "FLASH_ATTN_BWD" : "FLASH_ATTN_IEEE_BWD",
+                 (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2], (unsigned long long)h[3],
+                 (unsigned long long)h[4], (unsigned long long)h[5], (unsigned long long)h[6], (unsigned long long)h[7],
+                 (unsigned long long)h[8], (unsigned long long)h[9]);
+        CHECK(r575_acc(st, fwd, 1));
+        CHECK(r575_acc(st, bwd, t ? 3 : 2));
+        const int fr[] = {0, 1, 2, 3};               /* Q K V O on the forward */
+        const int fs[] = {t ? 2 : 4, t ? 8 : 4, t ? 2 : 4, t ? 2 : 4};
+        for (int i = 0; i < 4; ++i) {
+            if (t && i == 3) continue;               /* bf16 O is stored as bf16x2: 4-byte views stay valid */
+            RtSlot *v = rt_lookup_handle(st, h[fr[i]]);
+            CUdeviceptr keep = v->dev_ptr;
+            v->dev_ptr += (CUdeviceptr)fs[i];
+            CHECK(r575_rej(st, fwd));
+            v->dev_ptr = keep;
+        }
+        RtSlot *vk = rt_lookup_handle(st, h[t ? 5 : 8]);  /* bf16: norm +4 (v2.f32); IEEE: dK +4 (st.v4.f32) */
+        CUdeviceptr kk = vk->dev_ptr;
+        vk->dev_ptr += 4;
+        CHECK(r575_rej(st, bwd));
+        vk->dev_ptr = kk;
+        for (size_t i = 0; i < 11; ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
+    }
+    {   /* bf16 decode D=128 Sk=256: aligned Q takes Split-K (2 launches), a 2-byte Q falls back to scalar decode (1) */
+        uint64_t q = allocate(st, DT_BF16, 128), k = allocate(st, DT_BF16, 256 * 128), v = allocate(st, DT_BF16, 256 * 128);
+        uint64_t o = allocate(st, DT_BF16, 128), lse = allocate(st, DT_F32, 1);
+        snprintf(cmd, sizeof(cmd), "FLASH_ATTN_FWD %llu %llu %llu %llu %llu 0 1 1 1 1 256 128 0.088 0",
+                 (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                 (unsigned long long)lse);
+        CHECK(r575_acc(st, cmd, 2));
+        RtSlot *sq = rt_lookup_handle(st, q);
+        CUdeviceptr kq = sq->dev_ptr;
+        sq->dev_ptr += 2;
+        CHECK(r575_acc(st, cmd, 1));
+        sq->dev_ptr = kq;
+        uint64_t hs[] = {q, k, v, o, lse};
+        for (size_t i = 0; i < 5; ++i) rt_free_slot_idx(st, rt_handle_slot(hs[i]));
+    }
+    /* LOW-2: rebinding the delta slot or overwriting it as a forward output invalidates delta. */
+    {
+        int64_t rows = 1 * 4 * 256, nq = rows * 64, nkv = 1 * 2 * 256 * 64;
+        uint64_t T[10] = {allocate(st, DT_BF16, nq), allocate(st, DT_BF16, nkv), allocate(st, DT_BF16, nkv),
+                          allocate(st, DT_BF16, nq), allocate(st, DT_BF16, nq), allocate(st, DT_F32, 2 * rows),
+                          allocate(st, DT_F32, rows), allocate(st, DT_F32, nq), allocate(st, DT_F32, nkv),
+                          allocate(st, DT_F32, nkv)};
+        uint64_t other = allocate(st, DT_F32, rows);
+        char init[640], acc[640];
+        R575_TB2(init, T, "");
+        R575_TB2(acc, T, " accum");
+        CHECK(r575_acc(st, init, 2));
+        CHECK(r575_acc(st, acc, 1));
+        RtSlot *d = rt_lookup_handle(st, T[6]);
+        CUdeviceptr keep = d->dev_ptr;
+        d->dev_ptr = rt_lookup_handle(st, other)->dev_ptr;   /* what alien_ml_dlpack_rebind_cuda does */
+        CHECK(r575_rej(st, acc));
+        d->dev_ptr = keep;                           /* rebinding back to the untouched buffer is fine */
+        CHECK(r575_acc(st, acc, 1));
+        snprintf(cmd, sizeof(cmd), "FLASH_ATTN_TRAIN_FWD %llu %llu %llu %llu %llu %llu 1 4 2 256 256 64 0.125 0",
+                 (unsigned long long)T[0], (unsigned long long)T[1], (unsigned long long)T[2],
+                 (unsigned long long)T[3], (unsigned long long)T[6], (unsigned long long)T[5]);
+        CHECK(r575_acc(st, cmd, 1));                 /* delta slot used as the forward's LSE output */
+        CHECK(r575_rej(st, acc));
+        for (size_t i = 0; i < 10; ++i) rt_free_slot_idx(st, rt_handle_slot(T[i]));
+        rt_free_slot_idx(st, rt_handle_slot(other));
+    }
+    st->cu.cuLaunchKernel = saved_launch;
+    st->cu.cuDeviceGetAttribute = saved_attr;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+#undef R575_TB2
 static void mock_cases(RtState *st) {
     ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
@@ -881,6 +1629,9 @@ static void mock_cases(RtState *st) {
     gemm_restore_case(st, h);
     qcomms_capture_case(st, h);
     multimodal_and_spec_guard_cases(st);
+    wave19_r2_audit_cases(st);
+    r575_pin_cases(st);
+    r575_fix_pin_cases(st);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
 
