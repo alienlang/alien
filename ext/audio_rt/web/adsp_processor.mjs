@@ -243,6 +243,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._scratchB = null;
       this._fadeTable = null;
       this._slotB = null;
+      this._paramMapAtoB = null;
       this._swapId = 0;
       this._swapPrerollLeft = 0;
       this._swapFadePos = 0;
@@ -580,7 +581,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
             !Number.isInteger(sp.id) ||
             sp.id < 0 ||
             sp.id >= m.param_count ||
-            typeof sp.value !== "number"
+            typeof sp.value !== "number" ||
+            !Number.isFinite(sp.value)
           ) {
             return { ok: false, code: "SETUP_PARAM", message: `invalid setupParams[${i}]` };
           }
@@ -716,6 +718,11 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         this._ready = false;
         this._ex = null;
         this._slotB = null;
+        this._paramMapAtoB = null;
+        this._swapPrerollLeft = 0;
+        this._swapFadePos = 0;
+        this._delayB = 0;
+        this._compWpB = 0;
         this._grantOut = false;
         this.port.postMessage({ type: "disposed" });
         return;
@@ -799,18 +806,27 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         return;
       }
 
-      // Replicate matching parameter snapshot from slot A (by param name) unless explicitly disabled.
-      if (msg.replicateParams !== false && Array.isArray(mA.params) && Array.isArray(mB.params) && this._paramHas) {
+      // Build O(1) A-param-id -> B-param-id map by parameter name & replicate current snapshot to slot B.
+      const nParamsA = this._paramHas ? this._paramHas.length : 0;
+      const paramMapAtoB = new Int32Array(nParamsA);
+      paramMapAtoB.fill(-1);
+      if (Array.isArray(mA.params) && Array.isArray(mB.params)) {
         for (let i = 0; i < mA.params.length; i++) {
           const pA = mA.params[i];
-          if (!pA || !this._paramHas[pA.id]) continue;
+          if (!pA || !Number.isInteger(pA.id) || pA.id < 0 || pA.id >= nParamsA) continue;
           for (let j = 0; j < mB.params.length; j++) {
             const pB = mB.params[j];
-            if (pB && pB.name === pA.name && sb.paramHas[pB.id] === 0) {
-              const rc = sb.ex.param_set(pB.id, this._paramVals[pA.id]) | 0;
-              if (rc === ADSP_OK) {
-                sb.paramVals[pB.id] = this._paramVals[pA.id];
-                sb.paramHas[pB.id] = 1;
+            if (pB && pB.name === pA.name && Number.isInteger(pB.id) && pB.id >= 0 && pB.id < sb.paramHas.length) {
+              paramMapAtoB[pA.id] = pB.id;
+              if (msg.replicateParams !== false && this._paramHas[pA.id] && sb.paramHas[pB.id] === 0) {
+                const v = this._paramVals[pA.id];
+                if (Number.isFinite(v)) {
+                  const rc = sb.ex.param_set(pB.id, v) | 0;
+                  if (rc === ADSP_OK) {
+                    sb.paramVals[pB.id] = v;
+                    sb.paramHas[pB.id] = 1;
+                  }
+                }
               }
               break;
             }
@@ -823,6 +839,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._compWpB = 0;
       this._delayB = ADSP_RACK_LATENCY - sb.latencyFrames;
       this._slotB = sb;
+      this._paramMapAtoB = paramMapAtoB;
       this._swapId = swapId;
       this._swapPrerollLeft = ADSP_RACK_LATENCY;
       this._swapFadePos = 0;
@@ -839,21 +856,42 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       const sb = this._slotB;
       if (!sb || sb.variant !== "unshared") return;
       const mB = sb.manifest;
-      if (validateEventBatch(mB, snap, true) !== ADSP_OK) return;
+      const pMap = this._paramMapAtoB;
+      const mapped = [];
+      for (let i = 0; i < snap.length; i++) {
+        const e = snap[i];
+        if (e.kind === EV_PARAM) {
+          if (!pMap || e.target < 0 || e.target >= pMap.length) continue;
+          const bId = pMap[e.target];
+          if (bId < 0) continue;
+          mapped.push({
+            kind: e.kind,
+            flags: e.flags,
+            target: bId,
+            offset: e.offset,
+            group: e.group,
+            value: e.value,
+          });
+        } else {
+          mapped.push(e);
+        }
+      }
+      if (mapped.length === 0) return;
+      if (validateEventBatch(mB, mapped, true) !== ADSP_OK) return;
       const pos = sb.ex.position() >>> 0;
       let lead = sb.lead;
       const dv = sb.mbDv;
       const mb = sb.mbBase;
-      const n = snap.length;
+      const n = mapped.length;
       let i = 0;
       while (i < n) {
-        const sz = classifyEventUnit(mB, snap, i, true);
+        const sz = classifyEventUnit(mB, mapped, i, true);
         if (sz <= 0) return;
-        const off = snap[i].offset | 0;
+        const off = mapped[i].offset | 0;
         const eff = off < lead ? lead : off;
         const when = (pos + eff) >>> 0;
         for (let j = 0; j < sz; j++) {
-          const e = snap[i + j];
+          const e = mapped[i + j];
           writeEventRecord(dv, mb + (i + j) * ADSP_EV_STRIDE, e.kind, e.flags, e.target, when, e.group, e.value);
           if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
             sb.paramVals[e.target] = e.value;
@@ -1057,6 +1095,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         return true;
       }
 
+      let swappedThisQuantum = false;
       const outV = this._ioOutViews;
       if (!this._rackMode) {
         // 4a. Non-rack steady-state path: zero extra delay, zero allocation.
@@ -1091,6 +1130,11 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           if (rcB < 0) {
             this.kernelErrors++;
             this._slotB = null;
+            this._paramMapAtoB = null;
+            this._swapPrerollLeft = 0;
+            this._swapFadePos = 0;
+            this._delayB = 0;
+            this._compWpB = 0;
             this.port.postMessage({ type: "swap_aborted", swapId: this._swapId, rc: rcB });
             for (let b = 0; b < nOutBuses; b++) {
               const ob = outputs[b];
@@ -1155,11 +1199,12 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
               this._delayB = 0;
               this._applyActiveSlot(sb);
               this._slotB = null;
+              this._paramMapAtoB = null;
               this._swapPrerollLeft = 0;
               this._swapFadePos = 0;
+              swappedThisQuantum = true;
               this.swapCount++;
               const doneId = this._swapId;
-              this._grantOut = false;
               const doneMsg = {
                 type: "swap_complete",
                 swapId: doneId,
@@ -1173,8 +1218,10 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         }
       }
 
-      if (this._lead > frames) this._lead -= frames;
-      else this._lead = 0;
+      if (!swappedThisQuantum) {
+        if (this._lead > frames) this._lead -= frames;
+        else this._lead = 0;
+      }
 
       if (capValid) {
         this._lastValidGen = capGen;
