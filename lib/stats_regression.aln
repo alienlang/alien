@@ -13,45 +13,20 @@
       (center-welford xs col width (fx+ i 1) rows
         (f64+ mu (f64/ (f64- (f64-vec-ref xs (fx+ (fx* i width) col)) mu) (f64 (fx+ i 1)))))))
 
-  ;; Extracts one strided feature column 4-wide into a contiguous f64-vec.
+  ;; Extracts one strided feature column into a contiguous f64-vec (single-latch #505 BCE, lean Wasm32).
   (def- extract-col ((x f64-vec) (src i64) (stride i64) (i i64) (rows i64) (col !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) rows)
-       (let* ((s1 (fx+ src stride)) (s2 (fx+ s1 stride)) (s3 (fx+ s2 stride))
-              ((w0 !f64-vec) (f64-vec-set col i (f64-vec-ref x src)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64-vec-ref x s1)))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64-vec-ref x s2)))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64-vec-ref x s3))))
-         (extract-col x (fx+ s3 stride) stride (fx+ i 4) rows w3)))
-      ((fx= i rows) col)
-      (t (extract-col x (fx+ src stride) stride (fx+ i 1) rows (f64-vec-set col i (f64-vec-ref x src))))))
+    (if (fx>= i rows) col
+      (extract-col x (fx+ src stride) stride (fx+ i 1) rows (f64-vec-set col i (f64-vec-ref x src)))))
 
-  ;; Subtracts scalar mean m from lanes [0..rows) in place 4-wide.
+  ;; Subtracts scalar mean m from lanes [0..rows) in place (single-latch 256-bit AVX2).
   (def- center-col ((col !f64-vec) (m f64) (i i64) (rows i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) rows)
-       (let* ((v0 (f64- (f64-vec-ref col i) m)) (v1 (f64- (f64-vec-ref col (fx+ i 1)) m))
-              (v2 (f64- (f64-vec-ref col (fx+ i 2)) m)) (v3 (f64- (f64-vec-ref col (fx+ i 3)) m))
-              ((w0 !f64-vec) (f64-vec-set col i v0))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) v1))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) v2))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) v3)))
-         (center-col w3 m (fx+ i 4) rows)))
-      ((fx= i rows) col)
-      (t (let ((v0 (f64- (f64-vec-ref col i) m)))
-           (center-col (f64-vec-set col i v0) m (fx+ i 1) rows)))))
+    (if (fx>= i rows) col
+      (center-col (f64-vec-set col i (f64- (f64-vec-ref col i) m)) m (fx+ i 1) rows)))
 
-  ;; Centers y 4-wide into a column vector of length end (trailing ridge rows stay 0.0).
+  ;; Centers y into a column vector of length end (single-latch 256-bit AVX2; trailing ridge rows stay 0.0).
   (def- build-y-col ((y f64-vec) (m f64) (i i64) (rows i64) (col !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ i 4) rows)
-       (let* (((w0 !f64-vec) (f64-vec-set col i (f64- (f64-vec-ref y i) m)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64- (f64-vec-ref y (fx+ i 1)) m)))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64- (f64-vec-ref y (fx+ i 2)) m)))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64- (f64-vec-ref y (fx+ i 3)) m))))
-         (build-y-col y m (fx+ i 4) rows w3)))
-      ((fx= i rows) col)
-      (t (build-y-col y m (fx+ i 1) rows (f64-vec-set col i (f64- (f64-vec-ref y i) m))))))
+    (if (fx>= i rows) col
+      (build-y-col y m (fx+ i 1) rows (f64-vec-set col i (f64- (f64-vec-ref y i) m)))))
 
   ;; Builds centered column vectors [X_0 .. X_{p-1}, y] and their means in one pass, then launches QR.
   (def- build-cols ((x f64-vec) (y f64-vec) (rows i64) (p i64) (end i64) (penalty f64)
@@ -68,31 +43,39 @@
              (col (if (fx> end rows) (f64-vec-set c1 (fx+ rows j) penalty) c1)))
         (build-cols x y rows p end penalty (fx+ j 1) (put cols j col) (f64-vec-set mu j mx)))))
 
-  ;; Accumulates scaled subdiagonal norm and full-column max magnitude for numerical rank testing.
-  (def- col-norm-loop ((col f64-vec) (j i64) (i i64) (rows i64) (scale f64) (ss f64) (full f64)) -> (tuple f64 f64 bool)
-    (if (fx= i rows) (vec (f64* scale (f64sqrt ss)) full t)
+  ;; Scans col[i..end) returning max |col[k]|, or -1.0 if any lane is non-finite (scalar f64 -> zero boxing, zero divsd).
+  (def- col-max-range ((col f64-vec) (i i64) (end i64) (best f64)) -> f64
+    (if (fx>= i end) best
       (let* ((v (f64-vec-ref col i)) (x (if (f64< v 0.0) (f64- 0.0 v) v)))
-        (cond
-          ((not (f64= (f64- x x) 0.0)) (vec 0.0 0.0 nil))
-          ((or (fx< i j) (f64= x 0.0))
-           (col-norm-loop col j (fx+ i 1) rows scale ss (if (f64> x full) x full)))
-          ((f64> x scale)
-           (let ((r (f64/ scale x)))
-             (col-norm-loop col j (fx+ i 1) rows x (f64+ 1.0 (f64* ss (f64* r r))) (if (f64> x full) x full))))
-          (t (let ((r (f64/ x scale)))
-               (col-norm-loop col j (fx+ i 1) rows scale (f64+ ss (f64* r r)) (if (f64> x full) x full))))))))
+        (if (not (f64= (f64- x x) 0.0)) -1.0
+          (col-max-range col (fx+ i 1) end (if (f64> x best) x best))))))
 
-  ;; Builds reflector vector v of length rows: v[0..j-1] = 0.0, v[j] = 1.0, v[j+1..rows) = col[j+1..rows) / den.
+  ;; Accumulates unscaled sum of squares over col[i..rows) (zero divisions; safe for 1e-130 < max < 1e130).
+  (def- col-ss-raw ((col f64-vec) (i i64) (rows i64) (ss f64)) -> f64
+    (if (fx>= i rows) ss
+      (let ((v (f64-vec-ref col i))) (col-ss-raw col (fx+ i 1) rows (f64+ ss (f64* v v))))))
+
+  ;; Accumulates scaled sum of squares over col[i..rows) using inv = 1/scale (extreme magnitude fallback).
+  (def- col-ss-scaled ((col f64-vec) (i i64) (rows i64) (inv f64) (ss f64)) -> f64
+    (if (fx>= i rows) ss
+      (let ((r (f64* (f64-vec-ref col i) inv))) (col-ss-scaled col (fx+ i 1) rows inv (f64+ ss (f64* r r))))))
+
+  ;; Computes overflow/underflow-safe subdiagonal Euclidean norm and full-column max with zero per-lane divisions.
+  (def- col-norm-info ((col f64-vec) (j i64) (rows i64)) -> (tuple f64 f64 bool)
+    (let ((sub (col-max-range col j rows 0.0)))
+      (if (f64< sub 0.0) (vec 0.0 0.0 nil)
+        (let ((full (col-max-range col 0 j sub)))
+          (cond
+            ((f64< full 0.0) (vec 0.0 0.0 nil))
+            ((f64= sub 0.0) (vec 0.0 full t))
+            ((and (f64> sub 1.0e-130) (f64< sub 1.0e130))
+             (vec (f64sqrt (col-ss-raw col j rows 0.0)) full t))
+            (t (vec (f64* sub (f64sqrt (col-ss-scaled col j rows (f64/ 1.0 sub) 0.0))) full t)))))))
+
+  ;; Builds reflector vector v[j+1..rows) = col[j+1..rows) / den (single-latch 256-bit AVX2 vdivpd).
   (def- build-reflector ((col f64-vec) (i i64) (rows i64) (den f64) (v !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ i 4) rows)
-       (let* (((w0 !f64-vec) (f64-vec-set v i (f64/ (f64-vec-ref col i) den)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64/ (f64-vec-ref col (fx+ i 1)) den)))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64/ (f64-vec-ref col (fx+ i 2)) den)))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64/ (f64-vec-ref col (fx+ i 3)) den))))
-         (build-reflector col (fx+ i 4) rows den w3)))
-      ((fx= i rows) v)
-      (t (build-reflector col (fx+ i 1) rows den (f64-vec-set v i (f64/ (f64-vec-ref col i) den))))))
+    (if (fx>= i rows) v
+      (build-reflector col (fx+ i 1) rows den (f64-vec-set v i (f64/ (f64-vec-ref col i) den)))))
 
   ;; Applies Householder reflector v (with v[0..j-1] = 0.0) to trailing columns via AVX2 dot + axpy.
   (def- reflect-cols ((cols (!vec f64-vec)) (v f64-vec) (tau f64) (k i64) (width i64)) -> (!vec f64-vec)
@@ -127,7 +110,7 @@
              (b (f64- (f64-vec-ref mu p) (upper-dot mu coef 0 p 0.0))))
         (if (and (n/finite? b) (n/finite-vector? coef)) (res/Ok (make-linearmodel b coef))
           (res/Err "least squares: non-finite solution")))
-      (let* ((cj (at cols j)) (info (col-norm-loop cj j 0 rows 0.0 0.0 0.0))
+      (let* ((cj (at cols j)) (info (col-norm-info cj j rows))
              (norm (at info 0)) (full (at info 1)) (ok (at info 2)))
         (cond
           ((not ok) (res/Err "least squares: numerical overflow"))
