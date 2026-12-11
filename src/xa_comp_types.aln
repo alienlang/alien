@@ -1110,6 +1110,9 @@
      (cond ((equal idx 0) "i32-vec") ((equal idx 2) "u8-vec") ((or (equal idx 1) (equal idx 3)) 1) (t "i64-vec")))
     ((and (equal argc 8) (equal hn "u8-vec-resample-v16"))
      (cond ((equal idx 0) "u8-vec") ((equal idx 2) "i32-vec") ((or (equal idx 1) (equal idx 3)) 1) (t "i64-vec")))
+    ((and (equal argc 9) (equal hn "u8-vec-png-unfilter-row"))
+     (cond ((or (equal idx 2) (equal idx 6)) "u8-vec") ((equal idx 4) 0) (t 1)))
+    ((and (equal argc 6) (equal hn "u8-vec-vp8-lpf")) (if (equal idx 1) "u8-vec" 1))
     (t nil)))
 
 ;; Recognize the arity of each strbuf append for typing and ownership transfer.
