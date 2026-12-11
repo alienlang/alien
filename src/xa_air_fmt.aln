@@ -2133,3 +2133,76 @@
          (ps (if (null d) nil (xa-air-blk-params (vec-ref (xa-air-fn-blocks d) 1)))))
     (and (pairp ps) (null (xa-air-v-param-facts (nth 0 ps))) (equal (xa-air-v-param-facts (nth 1 ps)) (list (list "len-of" "a")))
          (eq (xa-air-wproof-peer-drop d) d))))
+
+;; Self-test helper: verify AIR-L len/range IPA (call + tailcall), AIR-H plist IPA, x86-64 sv-nomv promotion,
+;; and KD constant seeding all propagate W13-C worker (`__air_u_*`) call sites into their checked fallback partners.
+(def xa-air-wproof-ipa-st-p ()
+  (let* ((lr-src (cat "(air-module st_wp_lr\n"
+                      "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n"
+                      "      (= (o val) (h.const (i 1)) (facts fix)) (= (r0 val) (call (sym __air_u_f) z))\n"
+                      "      (= (r1 val) (call (sym f) o)) (ret r1))))"))
+         (tc-src (cat "(air-module st_wp_tc\n"
+                      "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n"
+                      "      (= (o val) (h.const (i 2)) (facts fix)) (= (r1 val) (call (sym f) o))\n"
+                      "      (tailcall (sym __air_u_f) z))))"))
+         (pl-src (cat "(air-module st_wp_pl\n"
+                      "  (func f ((x val)) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((x val)) (ret x)))\n"
+                      "  (func __air_u_f ((x val)) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((x val)) (ret x)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (n val) (h.const (i 42)) (facts fix))\n"
+                      "      (= (e val) (h.const nil) (facts (tag 7))) (= (r0 val) (call (sym __air_u_f) n))\n"
+                      "      (= (r1 val) (call (sym f) e)) (ret r1))))"))
+         (sv-src (cat "(air-module st_wp_sv\n"
+                      "  (func f ((x val)) -> (val) (attrs (effects read write alloc))\n"
+                      "    (block entry ((x val)) (= (r val) (call.rt (sym rt_b_apply) x x)) (ret r)))\n"
+                      "  (func __air_u_f ((x val)) -> (val)\n"
+                      "    (block entry ((x val)) (ret x)))\n"
+                      "  (func caller ((x val)) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((x val)) (= (r val) (call (sym __air_u_f) x)) (ret r))))"))
+         (kd-src (cat "(air-module st_wp_kd\n"
+                      "  (func f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func __air_u_f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (a val) (h.const (i -5)) (facts fix))\n"
+                      "      (= (b val) (h.const (i 10)) (facts fix)) (= (r0 val) (call (sym __air_u_f) a))\n"
+                      "      (= (r1 val) (call (sym f) b)) (ret r1))))"))
+         (lr-p (xa-air-parse-str lr-src))
+         (tc-p (xa-air-parse-str tc-src))
+         (pl-p (xa-air-parse-str pl-src))
+         (sv-p (xa-air-parse-str sv-src))
+         (kd-p (xa-air-parse-str kd-src))
+         (lr-fns (if (xa-air-err-p lr-p) nil (xa-air-ipa-len-range-l-mod (xa-air-mod-funcs (cdr lr-p)) nil)))
+         (tc-fns (if (xa-air-err-p tc-p) nil (xa-air-ipa-len-range-l-mod (xa-air-mod-funcs (cdr tc-p)) nil)))
+         (pl-fns (if (xa-air-err-p pl-p) nil (xa-air-ipa-plist-mod (xa-air-mod-funcs (cdr pl-p)) (map))))
+         (sv-fns0 (if (xa-air-err-p sv-p) nil (xa-air-mod-funcs (cdr sv-p))))
+         (sv-c0 (if (and (pairp sv-fns0) (pairp (cdr sv-fns0)) (pairp (cddr sv-fns0))) (nth 2 sv-fns0) nil))
+         (sv-c1 (if (null sv-c0) nil
+                  (xa-air-mk-fn (xa-air-fn-name sv-c0) (xa-air-fn-params sv-c0) (xa-air-fn-rets sv-c0)
+                    (xa-air-fn-effects sv-c0) (xa-air-fn-caps sv-c0) (xa-air-fn-blocks sv-c0)
+                    (xa-air-fn-valtbl sv-c0) (xa-air-fn-valord sv-c0) (xa-air-fn-blkidx sv-c0)
+                    (cons "sv-nomv-a64" (xa-air-fn-attrs sv-c0)))))
+         (sv-fns (if (null sv-c1) nil (xa-air-ipa-svnm-promote-x64 (list (nth 0 sv-fns0) (nth 1 sv-fns0) sv-c1))))
+         (kd-sr (if (xa-air-err-p kd-p) nil (xa-air-opt-kd-collect-seeds (xa-air-mod-funcs (cdr kd-p)) nil)))
+         (lr-r (if (pairp lr-fns) (xa-air-opt-kb-param-rng (xa-air-v-param-facts (car (xa-air-fn-params (car lr-fns))))) nil))
+         (tc-r (if (pairp tc-fns) (xa-air-opt-kb-param-rng (xa-air-v-param-facts (car (xa-air-fn-params (car tc-fns))))) nil))
+         (pl-fs (if (pairp pl-fns) (xa-air-v-param-facts (car (xa-air-fn-params (car pl-fns)))) nil))
+         (sv-ok (and (pairp sv-fns) (pairp (cddr sv-fns))
+                     (not (xa-air-v-has-attr-p (xa-air-fn-attrs (nth 2 sv-fns)) "sv-nomv"))))
+         (kd-tup (if (pairp kd-sr) (get (cdr kd-sr) "f") nil))
+         (kd-ok (and (pairp kd-tup) (pairp (car kd-tup)) (<= (car (car kd-tup)) -40))))
+    (and (pairp lr-r) (<= (car lr-r) 0) (>= (cdr lr-r) 1)
+         (pairp tc-r) (<= (car tc-r) 0) (>= (cdr tc-r) 2)
+         (null pl-fs)
+         sv-ok kd-ok)))
