@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2756,4 +2756,639 @@ def xa_air_w13b_audit_sink_list(sinks, rt_fm, errs):
             if ((not (fn is None)) and al_truthy(xa_air_w13b_audit_sink_fn(fn)))
             else cons(("b3-sink-air-audit-failed:" + s), errs)
         ))
+
+# SSA variable name of operand `o`, or nil.
+# local
+def xa_air_vsum_var(o):
+    if (pairp(o) and al_eq(xa_air_v_op_tag(o), sym("var"))):
+        return xa_air_v_op_arg1(o)
+    else:
+        return None
+
+# Integer immediate value of operand `o` (non-f64), or nil.
+# local
+def xa_air_vsum_imm(o):
+    if (pairp(o) and
+        al_eq(xa_air_v_op_tag(o), sym("imm-i")) and
+        numberp(xa_air_v_op_arg1(o)) and
+        (not f64p(xa_air_v_op_arg1(o)))):
+        return xa_air_v_op_arg1(o)
+    else:
+        return None
+
+# `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil.
+# local
+def xa_air_vsum_and_vk(ins):
+    if (not al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.and")):
+        return None
+    else:
+        as_ = xa_air_inst_args(ins)
+        v0 = (xa_air_vsum_var(nth(0, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        v1 = (xa_air_vsum_var(nth(1, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        k0 = (xa_air_vsum_imm(nth(0, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        k1 = (xa_air_vsum_imm(nth(1, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        if ((not (v0 is None)) and (not (k1 is None))):
+            return cons(v0, k1)
+        elif ((not (v1 is None)) and (not (k0 is None))):
+            return cons(v1, k0)
+        else:
+            return None
+
+# Header subtag (`hdr & 248`) of a heap-object kind string, or -1 for tag-only/unknown kinds.
+# local
+def xa_air_licm_kind_subtag(k):
+    if al_equal(k, "f64-vec"):
+        return 56
+    elif al_equal(k, "f32-vec"):
+        return 88
+    elif al_equal(k, "i64-vec"):
+        return 136
+    elif al_equal(k, "i32-vec"):
+        return 184
+    elif al_equal(k, "u8-vec"):
+        return 248
+    elif al_equal(k, "map"):
+        return 168
+    elif al_equal(k, "strbuf"):
+        return 208
+    else:
+        return -1
+
+# True when `c` tests `(l.eq (l.and (l.val.bits vn) 7) want-tag)` (or subtag `(l.load i64 vn' -5) & 248 == want-sub`).
+# local
+def xa_air_licm_guard_proves_p(c, vn, want_tag, want_sub, blocks, valtbl):
+    site = (
+        xa_air_opt_licm_site(nth(1, c), valtbl, blocks)
+        if al_truthy(xa_air_opt_licm_var_p(c))
+        else None
+    )
+    ins = (nth(1, site) if pairp(site) else None)
+    as_ = (
+        xa_air_inst_args(ins)
+        if ((not (ins is None)) and al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.eq"))
+        else None
+    )
+    want = (want_sub if (want_sub >= 0) else want_tag)
+    x = (None if (not al_num_eq(xa_list_len(as_), 2)) else (nth(0, as_) if al_equal(xa_air_vsum_imm(nth(1, as_)), want) else (nth(1, as_) if al_equal(xa_air_vsum_imm(nth(0, as_)), want) else None)))
+    asite = (
+        xa_air_opt_licm_site(nth(1, x), valtbl, blocks)
+        if al_truthy(xa_air_opt_licm_var_p(x))
+        else None
+    )
+    ains = (nth(1, asite) if pairp(asite) else None)
+    avk = (None if (ains is None) else xa_air_vsum_and_vk(ains))
+    ssite = (
+        xa_air_opt_licm_site(head(avk), valtbl, blocks)
+        if ((not (avk is None)) and al_equal(tail(avk), (248 if (want_sub >= 0) else 7)))
+        else None
+    )
+    sins = (nth(1, ssite) if pairp(ssite) else None)
+    sop = ("" if (sins is None) else xa_air_opt_licm_opstr(xa_air_inst_op(sins)))
+    sas = (None if (sins is None) else xa_air_inst_args(sins))
+    if (sins is None):
+        return None
+    elif (want_sub < 0):
+        return (al_equal(sop, "l.val.bits") and al_equal(xa_air_vsum_var(head(sas)), vn))
+    elif (al_equal(sop, "l.load") and
+        al_num_eq(xa_list_len(sas), 3) and
+        al_equal(xa_air_vsum_imm(nth(2, sas)), -5) and
+        (not (xa_air_vsum_var(nth(1, sas)) is None))):
+        lv = xa_air_vsum_var(nth(1, sas))
+        rs = (None if al_equal(lv, vn) else xa_air_opt_licm_site(lv, valtbl, blocks))
+        ri = (nth(1, rs) if pairp(rs) else None)
+        return (
+            al_equal(lv, vn) or
+            (
+                al_bool((not (ri is None))) and
+                (
+                    al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ri)), "h.refine") and
+                    al_equal(xa_air_vsum_var(head(xa_air_inst_args(ri))), vn)
+                )
+            )
+        )
+    else:
+        return None
+
+# True when a strict dominator of block `b` proved tag/subtag fact `(want-tag, want-sub)` on `vn` along a sole-pred chain.
+# local
+def xa_air_licm_dom_guard_p(vn, want_tag: int, want_sub: int, b: int, blocks, blkidx, preds_m, idom, valtbl, n: int):
+    p = (None if (idom is None) else idom.get(b))
+    tm = (
+        None
+        if ((p is None) or al_num_eq(p, b) or (n <= 0))
+        else xa_air_blk_term(al_vec_ref(blocks, p))
+    )
+    as_ = (None if (tm is None) else xa_air_term_args(tm))
+    if (tm is None):
+        return None
+    elif (al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br") and
+        al_num_eq(xa_list_len(as_), 3) and
+        pairp(nth(1, as_)) and
+        al_eq(head(nth(1, as_)), sym("blk-ref")) and
+        al_equal(blkidx.get(nth(1, nth(1, as_))), b) and
+        (not al_equal(blkidx.get(nth(1, nth(2, as_))), b)) and
+        al_equal(preds_m.get(b), [p]) and
+        al_truthy(xa_air_licm_guard_proves_p(nth(0, as_), vn, want_tag, want_sub, blocks, valtbl))):
+        return True
+    else:
+        return xa_air_licm_dom_guard_p(vn, want_tag, want_sub, p, blocks, blkidx, preds_m, idom, valtbl, al_wrap((n - 1)))
+
+# True when every fact in `need` is proven for preheader variable `vn` at `pre` by its own facts or a strict
+# dominating tag/subtag guard (never uses the header-parameter `pre-jump` shortcut).
+# local
+def xa_air_opt_licm_facts_proved_at_pre_p(need, vn, pre, blocks, blkidx, preds_m, idom, valtbl):
+    have = xa_air_opt_licm_facts_of(vn, valtbl)
+    if al_truthy(xa_air_opt_licm_facts_sub_p(need, have)):
+        return True
+    elif ((idom is None) or (not numberp(pre))):
+        return None
+    else:
+        return xa_air_licm_facts_dom_all_p(need, have, vn, pre, blocks, blkidx, preds_m, idom, valtbl)
+
+# True when every fact in `need` holds for a loop-invariant header parameter's preheader value `vn` at `pre`.
+def xa_air_opt_licm_facts_at_pre_p(need, vn, pre, blocks, blkidx, preds_m, idom, valtbl):
+    if al_truthy(xa_air_opt_licm_facts_proved_at_pre_p(need, vn, pre, blocks, blkidx, preds_m, idom, valtbl)):
+        return True
+    elif ((not (idom is None)) and
+        numberp(pre) and
+        al_truthy(xa_air_opt_licm_pre_jump_p(pre, blocks)) and
+        (not al_truthy(xa_air_opt_licm_tag_p(need, "len-of")))):
+        return True
+    else:
+        return None
+
+# Check each fact of `need` against `have` or a strict dominating guard above `pre`.
+# local
+def xa_air_licm_facts_dom_all_p(need, have, vn, pre: int, blocks, blkidx, preds_m, idom, valtbl):
+    if (need is None):
+        return True
+    else:
+        f = head(need)
+        ok = (True if al_truthy(xa_air_opt_list_has_eq_p(have, f)) else (xa_air_licm_dom_guard_p(vn, 0, -1, pre, blocks, blkidx, preds_m, idom, valtbl, 32) if (al_equal(f, "fix") or al_equal(f, ["tag", 0])) else ((
+            lambda k:
+                (
+                    xa_air_licm_dom_guard_p(vn, 2, -1, pre, blocks, blkidx, preds_m, idom, valtbl, 32)
+                    if al_equal(k, "string")
+                    else (
+                        lambda st:
+                            (
+                                xa_air_licm_dom_guard_p(vn, -1, st, pre, blocks, blkidx, preds_m, idom, valtbl, 32)
+                                if (st >= 0)
+                                else None
+                            )
+                    )(xa_air_licm_kind_subtag(k))
+                )
+        )(nth(1, f)) if (pairp(f) and al_equal(head(f), "kind") and pairp(tail(f))) else None)))
+        if al_truthy(ok):
+            return xa_air_licm_facts_dom_all_p(tail(need), have, vn, pre, blocks, blkidx, preds_m, idom, valtbl)
+        else:
+            return None
+
+# Proven container kind required by pure read-only vector-sum runtime callee `rtn`, else nil.
+# local
+def xa_air_vsum_rt_kind(rtn):
+    if al_equal(rtn, "rt_b_i64_vec_sum"):
+        return "i64-vec"
+    elif al_equal(rtn, "rt_b_i32_vec_sum"):
+        return "i32-vec"
+    elif (al_equal(rtn, "rt_b_f64_vec_sum") or al_equal(rtn, "rt_b_f64_vec_sum_u")):
+        return "f64-vec"
+    elif al_equal(rtn, "rt_b_f32_vec_sum"):
+        return "f32-vec"
+    elif al_equal(rtn, "rt_b_u8_vec_sum"):
+        return "u8-vec"
+    else:
+        return None
+
+# True when instruction `ins` is a 1-arg pure vector-sum `call.rt` returning a single value.
+# local
+def xa_air_vsum_inst_p(ins):
+    op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+    as_ = xa_air_inst_args(ins)
+    ds = xa_air_inst_dsts(ins)
+    return (
+        (
+            (
+                (
+                    (
+                        al_bool((not (xa_air_vsum_rt_kind(xa_air_v_callee_name(as_)) is None)))
+                        if al_truthy(xa_air_opt_licm_var_p(nth(1, as_)))
+                        else None
+                    )
+                    if (tail(ds) is None)
+                    else None
+                )
+                if pairp(ds)
+                else None
+            )
+            if al_num_eq(xa_list_len(as_), 2)
+            else None
+        )
+        if al_equal(op, "call.rt")
+        else None
+    )
+
+# Cheap pre-screen: true when any block of `blocks[b..nb)` contains a pure vector-sum `call.rt`.
+# local
+def xa_air_vsum_any_p(blocks: list[Any], b: int, nb: int, i: int):
+    if (b >= nb):
+        return None
+    elif (i >= al_len(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return xa_air_vsum_any_p(blocks, al_wrap((b + 1)), nb, 0)
+    elif al_truthy(xa_air_vsum_inst_p(al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, b)), i))):
+        return True
+    else:
+        return xa_air_vsum_any_p(blocks, b, nb, al_wrap((i + 1)))
+
+# True when every instruction in `bids` is read-only (no store/alloc/barrier/write-call; allows `vsum` & `hash_seed`).
+# local
+def xa_air_vsum_ro_loop_p(bids, blocks: list[Any]):
+    if (bids is None):
+        return True
+    else:
+        blk = al_vec_ref(blocks, head(bids))
+        is_ = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        ti = (None if (tm is None) else xa_air_op_info(xa_air_opt_licm_opstr(xa_air_term_op(tm))))
+        return (
+            (
+                (
+                    xa_air_vsum_ro_loop_p(tail(bids), blocks)
+                    if al_truthy(xa_air_vsum_ro_insts_p(is_, 0, al_len(is_)))
+                    else None
+                )
+                if al_num_eq(nth(4, ti), 0)
+                else None
+            )
+            if (not (ti is None))
+            else None
+        )
+
+# Instruction loop backing `xa-air-vsum-ro-loop-p`.
+# local
+def xa_air_vsum_ro_insts_p(is_: list[Any], i: int, n: int):
+    if (i >= n):
+        return True
+    else:
+        ins = al_vec_ref(is_, i)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        info = xa_air_op_info(op)
+        ok = (True if al_truthy(xa_air_vsum_inst_p(ins)) else (True if (al_equal(op, "call.rt") and
+            al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_hash_seed")) else (None if ((info is None) or
+            al_truthy(string_eq_at(op, 0, "call")) or
+            (not al_num_eq((nth(5, info) & 1022), 0))) else al_bool(al_num_eq((nth(4, info) & 478), 0)))))
+        if al_truthy(ok):
+            return xa_air_vsum_ro_insts_p(is_, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# True when every instruction in `is[i..n)` is pure and non-trapping (effect mask 0).
+# local
+def xa_air_vsum_pure_insts_p(is_: list[Any], i: int, n: int):
+    if (i >= n):
+        return True
+    elif al_truthy((
+        lambda inf:
+            (
+                al_bool((not (inf is None))) and
+                (al_bool(al_num_eq(nth(4, inf), 0)) and al_bool(al_num_eq(nth(5, inf), 0)))
+            )
+    )(xa_air_op_info(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(is_, i)))))):
+        return xa_air_vsum_pure_insts_p(is_, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# First hoistable `vsum` instruction index in `is[i..n)` ahead of any effectful op, else -1.
+# local
+def xa_air_vsum_find_idx(is_: list[Any], i: int, n: int, ps, body, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl) -> int:
+    if (i >= n):
+        return -1
+    else:
+        ins = al_vec_ref(is_, i)
+        inf = xa_air_op_info(xa_air_opt_licm_opstr(xa_air_inst_op(ins)))
+        if al_truthy(xa_air_vsum_inst_p(ins)):
+            vn = nth(1, nth(1, xa_air_inst_args(ins)))
+            knd = xa_air_vsum_rt_kind(xa_air_v_callee_name(xa_air_inst_args(ins)))
+            mo = (ps.get(vn) if (vn in ps) else [sym("var"), vn])
+            mv = (nth(1, mo) if al_truthy(xa_air_opt_licm_var_p(mo)) else None)
+            db = (
+                None
+                if (mv is None)
+                else (lambda s: (nth(0, s) if pairp(s) else None))(xa_air_opt_licm_site(mv, valtbl, blocks))
+            )
+            ok = (
+                (
+                    (
+                        xa_air_opt_licm_facts_sub_p([["kind", knd]], xa_air_opt_licm_facts_of(mv, valtbl))
+                        if (vn in ps)
+                        else None
+                    )
+                    if (not (mv is None))
+                    else None
+                )
+                if al_truthy(entry_p)
+                else (
+                    (
+                        (
+                            xa_air_opt_licm_facts_proved_at_pre_p([["kind", knd]], mv, pre, blocks, blkidx, preds_m, idom, valtbl)
+                            if (not (db in body))
+                            else None
+                        )
+                        if numberp(db)
+                        else None
+                    )
+                    if (not (mv is None))
+                    else None
+                )
+            )
+            if al_truthy(ok):
+                return i
+            else:
+                return -1
+        elif ((not (inf is None)) and al_num_eq(nth(4, inf), 0) and al_num_eq(nth(5, inf), 0)):
+            return xa_air_vsum_find_idx(is_, al_wrap((i + 1)), n, ps, body, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl)
+        else:
+            return -1
+
+# Clone pure instructions `is[i..n)` with fresh names (`pfx`), updating substitution `sm`: `(rev-insts . sm)`.
+# local
+def xa_air_vsum_clone_insts(is_: list[Any], i: int, n: int, pfx, valtbl, sm, acc):
+    if (i >= n):
+        return cons(reverse(acc), sm)
+    else:
+        ins = xa_air_opt_subst_inst(al_vec_ref(is_, i), sm)
+        ds = xa_air_inst_dsts(ins)
+        d0 = (head(ds) if pairp(ds) else None)
+        nn = (None if (d0 is None) else xa_air_opt_licm_fresh(nth(0, d0), pfx, 0, valtbl, sm))
+        nins = (
+            ins
+            if (d0 is None)
+            else xa_air_mk_inst(
+                [[nn, nth(1, d0)]],
+                xa_air_inst_op(ins),
+                xa_air_inst_args(ins),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+        )
+        return xa_air_vsum_clone_insts(is_, al_wrap((i + 1)), n, pfx, valtbl, (sm if (d0 is None) else map_put(sm, nth(0, d0), [sym("var"), nn])), cons(nins, acc))
+
+# Parameter substitution map binding header `params` to `eargs`.
+# local
+def xa_air_vsum_bind_map(params, eargs, sm):
+    if ((params is None) or (eargs is None)):
+        return sm
+    else:
+        return xa_air_vsum_bind_map(tail(params), tail(eargs), map_put(sm, nth(0, head(params)), head(eargs)))
+
+# Rewrite terminator `tm` replacing target block name `old-nm` with `(blk-ref new-nm nil)`.
+# local
+def xa_air_vsum_retarget_term(tm, old_nm, new_nm):
+    return xa_air_mk_term(
+        xa_air_term_op(tm),
+        xa_air_vsum_retarget_ops(xa_air_term_args(tm), old_nm, new_nm, None),
+        xa_air_term_src(tm),
+        xa_air_term_attrs(tm)
+    )
+
+# Operand list helper for `xa-air-vsum-retarget-term` (retargets both direct `blk-ref` and `sw-arm` targets).
+# local
+def xa_air_vsum_retarget_ops(ops, old_nm, new_nm, acc):
+    if (ops is None):
+        return reverse(acc)
+    else:
+        o = head(ops)
+        o2 = ([sym("blk-ref"), new_nm, None] if (pairp(o) and al_eq(head(o), sym("blk-ref")) and al_equal(nth(1, o), old_nm)) else ([sym("sw-arm"), nth(1, o), [sym("blk-ref"), new_nm, None]] if (pairp(o) and
+            al_eq(head(o), sym("sw-arm")) and
+            pairp(nth(2, o)) and
+            al_eq(head(nth(2, o)), sym("blk-ref")) and
+            al_equal(nth(1, nth(2, o)), old_nm)) else o))
+        return xa_air_vsum_retarget_ops(tail(ops), old_nm, new_nm, cons(o2, acc))
+
+# Attempt zero-speculation guarded preheader hoisting of one pure `*_vec_sum` call in natural loop `h`.
+# local
+def xa_air_vsum_try_loop(fn, h, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl):
+    body = xa_air_opt_licm_body_wl(hm.get(h), map_put({}, h, True), preds_m, rn)
+    bids = xa_air_opt_licm_body_order(rpo, body, None)
+    outs = xa_air_opt_licm_outside_preds(preds_m.get(h), body, None)
+    entry_p = (al_bool(al_num_eq(h, 0)) and al_bool((outs is None)))
+    pre = (sym("entry") if al_truthy(entry_p) else (head(outs) if ((not al_num_eq(h, 0)) and pairp(outs) and (tail(outs) is None)) else None))
+    hblk = al_vec_ref(blocks, h)
+    hnm = xa_air_blk_name(hblk)
+    htm = xa_air_blk_term(hblk)
+    htas = (None if (htm is None) else xa_air_term_args(htm))
+    pre_args = (xa_air_opt_licm_edge_args([pre], blocks, hnm, None) if numberp(pre) else None)
+    br_ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                xa_air_vsum_ro_loop_p(bids, blocks)
+                                if al_truthy(xa_air_vsum_pure_insts_p(xa_air_blk_insts(hblk), 0, al_len(xa_air_blk_insts(hblk))))
+                                else None
+                            )
+                            if (nth(2, nth(2, htas)) is None)
+                            else None
+                        )
+                        if (nth(2, nth(1, htas)) is None)
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(htas), 3)
+                    else None
+                )
+                if al_equal(xa_air_opt_licm_opstr(xa_air_term_op(htm)), "br")
+                else None
+            )
+            if (not (htm is None))
+            else None
+        )
+        if al_truthy((
+            entry_p
+            if al_truthy(entry_p)
+            else (numberp(pre) and al_bool(al_num_eq(xa_list_len(pre_args), 1)))
+        ))
+        else None
+    )
+    t1 = (blkidx.get(nth(1, nth(1, htas))) if al_truthy(br_ok) else None)
+    t2 = (blkidx.get(nth(1, nth(2, htas))) if al_truthy(br_ok) else None)
+    t1_exit = (numberp(t1) and (al_bool((not (t1 in body))) and (numberp(t2) and al_bool((t2 in body)))))
+    t2_exit = (numberp(t2) and (al_bool((not (t2 in body))) and (numberp(t1) and al_bool((t1 in body)))))
+    eid = (t1 if al_truthy(t1_exit) else (t2 if al_truthy(t2_exit) else None))
+    bid = (t2 if al_truthy(t1_exit) else (t1 if al_truthy(t2_exit) else None))
+    if ((eid is None) or
+        (bid is None) or
+        (not al_equal(preds_m.get(bid), [h])) or
+        pairp(xa_air_blk_params(al_vec_ref(blocks, bid))) or
+        pairp(xa_air_blk_params(al_vec_ref(blocks, eid)))):
+        return None
+    else:
+        eblk = al_vec_ref(blocks, eid)
+        etm = xa_air_blk_term(eblk)
+        eop = ("" if (etm is None) else xa_air_opt_licm_opstr(xa_air_term_op(etm)))
+        bblk = al_vec_ref(blocks, bid)
+        bis = xa_air_blk_insts(bblk)
+        ps = xa_air_opt_licm_inv_params(
+            xa_air_blk_params(hblk),
+            0,
+            xa_air_opt_licm_edge_args(hm.get(h), blocks, hnm, None),
+            pre_args,
+            entry_p,
+            pre,
+            blocks,
+            blkidx,
+            preds_m,
+            idom,
+            valtbl,
+            {}
+        )
+        exit_ok = (
+            al_equal(eop, "ret") or
+            (
+                al_equal(eop, "jump") and
+                al_bool(al_num_eq(al_len(xa_air_opt_loop_out_uses(
+                    blocks,
+                    0,
+                    al_len(blocks),
+                    map_put(body, eid, True),
+                    xa_air_opt_loop_defs([h, eid], blocks, {}),
+                    {}
+                )), 0))
+            )
+        )
+        vidx = (
+            xa_air_vsum_find_idx(bis, 0, al_len(bis), ps, body, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl)
+            if (al_truthy(exit_ok) and
+                (al_len(xa_air_blk_insts(eblk)) <= 4) and
+                al_truthy(xa_air_vsum_pure_insts_p(xa_air_blk_insts(eblk), 0, al_len(xa_air_blk_insts(eblk)))))
+            else -1
+        )
+        if (vidx < 0):
+            return None
+        else:
+            vins = al_vec_ref(bis, vidx)
+            rdst = nth(0, head(xa_air_inst_dsts(vins)))
+            vn = nth(1, nth(1, xa_air_inst_args(vins)))
+            vpre = (ps.get(vn) if (vn in ps) else [sym("var"), vn])
+            if (al_len(xa_air_opt_loop_out_uses(blocks, 0, al_len(blocks), body, map_put({}, rdst, True), {})) > 0):
+                return None
+            elif al_truthy(entry_p):
+                return xa_air_opt_licm_vsum_fn(xa_air_opt_rebuild_fn(
+                    fn,
+                    xa_air_list_to_vec(
+                        xa_air_opt_licm_entry_pre(
+                            xa_air_opt_licm_vec_to_list(blocks, al_wrap((al_len(blocks) - 1)), None),
+                            None,
+                            blkidx,
+                            valtbl
+                        )
+                    )
+                ))
+            else:
+                pg_nm = xa_air_opt_licm_fresh_blk("vsum_g", 0, blkidx)
+                pe_nm = xa_air_opt_licm_fresh_blk("vsum_e", 0, map_put(blkidx, pg_nm, -1))
+                ph_nm = xa_air_opt_licm_fresh_blk("vsum_h", 0, map_put(map_put(blkidx, pg_nm, -1), pe_nm, -1))
+                sm0 = xa_air_vsum_bind_map(xa_air_blk_params(hblk), head(pre_args), {})
+                ch = xa_air_vsum_clone_insts(xa_air_blk_insts(hblk), 0, al_len(xa_air_blk_insts(hblk)), "_vg", valtbl, sm0, None)
+                ce = xa_air_vsum_clone_insts(xa_air_blk_insts(eblk), 0, al_len(xa_air_blk_insts(eblk)), "_ve", valtbl, tail(ch), None)
+                cg = xa_air_opt_subst_op(nth(0, htas), tail(ch))
+                pg_blk = xa_air_mk_blk(
+                    -1,
+                    pg_nm,
+                    None,
+                    xa_air_list_to_vec(head(ch)),
+                    xa_air_mk_term(
+                        "br",
+                        [
+                            cg,
+                            [sym("blk-ref"), (pe_nm if al_truthy(t1_exit) else ph_nm), None],
+                            [sym("blk-ref"), (ph_nm if al_truthy(t1_exit) else pe_nm), None]
+                        ],
+                        None,
+                        None
+                    ),
+                    None
+                )
+                pe_blk = xa_air_mk_blk(
+                    -1,
+                    pe_nm,
+                    None,
+                    xa_air_list_to_vec(head(ce)),
+                    xa_air_opt_subst_term(etm, tail(ce)),
+                    None
+                )
+                hvins = xa_air_mk_inst(
+                    xa_air_inst_dsts(vins),
+                    "call.rt",
+                    [nth(0, xa_air_inst_args(vins)), vpre],
+                    xa_air_inst_facts(vins),
+                    xa_air_inst_src(vins),
+                    xa_air_inst_attrs(vins)
+                )
+                ph_blk = xa_air_mk_blk(
+                    -1,
+                    ph_nm,
+                    None,
+                    xa_air_list_to_vec([hvins]),
+                    xa_air_mk_term("jump", [[sym("blk-ref"), hnm, head(pre_args)]], None, None),
+                    None
+                )
+                pblk = al_vec_ref(blocks, pre)
+                pblk2 = xa_air_mk_blk(
+                    xa_air_blk_id(pblk),
+                    xa_air_blk_name(pblk),
+                    xa_air_blk_params(pblk),
+                    xa_air_blk_insts(pblk),
+                    xa_air_vsum_retarget_term(xa_air_blk_term(pblk), hnm, pg_nm),
+                    xa_air_blk_attrs(pblk)
+                )
+                bblk2 = xa_air_mk_blk(
+                    xa_air_blk_id(bblk),
+                    xa_air_blk_name(bblk),
+                    None,
+                    xa_air_opt_licm_drop_insts(bis, 0, al_len(bis), map_put({}, rdst, True), None, None),
+                    xa_air_blk_term(bblk),
+                    xa_air_blk_attrs(bblk)
+                )
+                rm = map_put(map_put({}, pre, pblk2), bid, bblk2)
+                return xa_air_opt_rebuild_fn(
+                    fn,
+                    xa_air_list_to_vec(xa_air_opt_loop_blk_list(blocks, 0, al_len(blocks), rm, [pg_blk, pe_blk, ph_blk], None))
+                )
+
+# Hoist pure loop-invariant `*_vec_sum` calls out of read-only counted loops via zero-speculation guarded preheaders.
+def xa_air_opt_licm_vsum_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = (al_len(blocks) if vecp(blocks) else 0)
+    blkidx = xa_air_fn_blkidx(fn)
+    if ((nb <= 2) or
+        (blkidx is None) or
+        (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))) or
+        al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)) or
+        (not al_truthy(xa_air_vsum_any_p(blocks, 0, nb, 0)))):
+        return fn
+    else:
+        pri = xa_air_opt_blks_pri(blocks, blkidx)
+        preds_m = nth(0, pri)
+        rpo = nth(1, pri)
+        idom = nth(2, pri)
+        hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, {})
+        if al_num_eq(al_len(hm), 0):
+            return fn
+        else:
+            return xa_air_vsum_try_hdrs(xa_air_opt_licm_headers(rpo, hm, None), fn, hm, preds_m, xa_air_opt_build_rpo_num(rpo, 0, {}), rpo, idom, blocks, blkidx, xa_air_fn_valtbl(fn))
+
+# Try each natural loop header for `xa-air-opt-licm-vsum-fn`, returning after the first hoist (or original `fn`).
+# local
+def xa_air_vsum_try_hdrs(hdrs, fn, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl):
+    if (hdrs is None):
+        return fn
+    else:
+        r = xa_air_vsum_try_loop(fn, head(hdrs), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl)
+        if (not (r is None)):
+            return r
+        else:
+            return xa_air_vsum_try_hdrs(tail(hdrs), fn, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl)
 
