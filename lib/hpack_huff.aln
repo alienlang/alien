@@ -251,7 +251,7 @@
     (copy-lut32-to-64 (huff-lut32-new) (i64-vec-make 4449 0) 0))
 
   ;; ---------------------------------------------------------------------------
-  ;; Compact i32-vec Decoder (unmasked hot accumulator, full 2^40 lim range)
+  ;; Compact i32-vec Decoder (unmasked hot accumulator, strbuf-safe 256 MiB cap)
   ;; ---------------------------------------------------------------------------
 
   ;; Ends a string: nb <= 7 all-ones padding bits and decoded output <= lim octets.
@@ -271,7 +271,7 @@
           (fxor (fxshl (i32-vec-ref lut (fx+ 4192 (fx+ (i32-vec-ref lut (fx+ 4160 l)) k))) 5) l)
           (long-scan32 lut w (fx+ l 1))))))
 
-  ;; Decodes one code longer than 12 bits on i32-vec lut.
+  ;; Decodes one code longer than 12 bits on i32-vec lut, enforcing lim before appending to block long-code DoS bypasses.
   (def- dec-long32 ((lut i32-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf) (lim i64)) -> (values str i64)
     (let* ((w (if (fx>= nb 30) (fxshr acc (fx- nb 30)) (fxshl acc (fx- 30 nb))))
            (hit (long-scan32 lut w 13))
@@ -279,6 +279,7 @@
       (cond
         ((or (fx< hit 0) (fx> l nb)) (dec-end acc nb lim sb))
         ((fx= (fxshr hit 5) 256) (values "" 1))
+        ((fx>= (strbuf-len sb) lim) (values "" 4))
         (t (let ((r (fx- nb l)))
              (dec32 lut s i n (fxand acc (fx- (fxshl 1 r) 1)) r (strbuf-push-byte! sb (fxshr hit 5)) lim))))))
 
@@ -321,10 +322,10 @@
           ((fx< i n) (dec32 lut s (fx+ i 1) n (fxor (fxshl a0 8) (byte s i)) (fx+ nb 8) sb lim))
           (t (dec-tail32 lut a0 nb lim sb))))))
 
-  ;; Decodes Huffman octets s[i..n) with compact i32-vec lut into at most lim octets (supports lim up to 2^40).
+  ;; Decodes Huffman octets s[i..n) with compact i32-vec lut into at most lim octets (bounded safely under strbuf's 256 MiB cap).
   (def huff-decode-limit32 ((lut i32-vec) (s str) (i i64) (n i64) (lim i64)) -> (values str i64)
     (let* ((m (fx- n i))
-           (cap (if (fx> lim 1099511627776) 1099511627776 lim))
+           (cap (if (fx> lim 268435440) 268435440 lim))
            (want (fx+ (fx+ m (fxshr m 1)) 8)))
       (cond
         ((or (fx< i 0) (fx> n (len s)) (fx< m 0)) (values "" 3))
@@ -344,7 +345,7 @@
           (fxor (fxshl (i64-vec-ref lut (fx+ 4192 (fx+ (i64-vec-ref lut (fx+ 4160 l)) k))) 5) l)
           (long-scan lut w (fx+ l 1))))))
 
-  ;; Decodes one code longer than 12 bits on i64-vec lut.
+  ;; Decodes one code longer than 12 bits on i64-vec lut, enforcing lim before appending to block long-code DoS bypasses.
   (def- dec-long ((lut i64-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf) (lim i64)) -> (values str i64)
     (let* ((w (if (fx>= nb 30) (fxshr acc (fx- nb 30)) (fxshl acc (fx- 30 nb))))
            (hit (long-scan lut w 13))
@@ -352,6 +353,7 @@
       (cond
         ((or (fx< hit 0) (fx> l nb)) (dec-end acc nb lim sb))
         ((fx= (fxshr hit 5) 256) (values "" 1))
+        ((fx>= (strbuf-len sb) lim) (values "" 4))
         (t (let ((r (fx- nb l)))
              (dec lut s i n (fxand acc (fx- (fxshl 1 r) 1)) r (strbuf-push-byte! sb (fxshr hit 5)) lim))))))
 
@@ -397,7 +399,7 @@
   ;; success, 1 for an EOS symbol, 2 for padding over 7 bits, 3 for padding that is not all ones, 4 above lim.
   (def huff-decode-limit ((lut i64-vec) (s str) (i i64) (n i64) (lim i64)) -> (values str i64)
     (let* ((m (fx- n i))
-           (cap (if (fx> lim 1099511627776) 1099511627776 lim))
+           (cap (if (fx> lim 268435440) 268435440 lim))
            (want (fx+ (fx+ m (fxshr m 1)) 8)))
       (cond
         ((or (fx< i 0) (fx> n (len s)) (fx< m 0)) (values "" 3))
