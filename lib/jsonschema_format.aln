@@ -49,8 +49,8 @@
       ((9) (ok? (cidr/ipv6-parse s)))
       ((10) (uri-abs? s))
       ((11) (and (ascii? s) (ok? (uri-struct s))))
-      ((12) (uri-abs? (iri-escape s)))
-      ((13) (ok? (uri-struct (iri-escape s))))
+      ((12) (and (fx<= (len s) 65536) (valid-utf8? s) (uri-abs? (iri-escape s))))
+      ((13) (and (fx<= (len s) 65536) (valid-utf8? s) (ok? (uri-struct (iri-escape s)))))
       ((14) (ok? (uri/uri-template-parse s)))
       ((15) (json-pointer? s 0 (len s)))
       ((16) (rel-pointer? s))
@@ -188,6 +188,7 @@
         (fx<= at 64)
         (fx<= (len s) 254)
         (fx< (fx+ at 1) (len s))
+        (or (not idn) (valid-utf8? s))
         (local-part? s at idn)
         (let ((dom (sub s (fx+ at 1) (len s))))
           (cond
@@ -366,42 +367,50 @@
 
   ;; Rewrites an ECMA-262 pattern into regex syntax and compiles it, or Err for unsupported constructs.
   (def ecma-to-regex ((p str)) -> (res/Result rx/Regex str)
-    (match (ecma-loop p 0 (len p) (strbuf-new (fx+ (len p) 16)))
-      ((res/Err e) (res/Err e))
-      ((res/Ok q) (rx/regex-compile q))))
+    (if (fx> (len p) 65536)
+      (res/Err "regex: pattern exceeds 65536 bytes")
+      (match (ecma-loop p 0 (len p) (strbuf-new (fx+ (len p) 16)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok q) (rx/regex-compile q)))))
 
-  ;; Translates p from i outside character classes.
+  ;; Translates p from i outside character classes, aborting once the output passes regex's 8192-byte pattern cap.
   (def- ecma-loop ((p str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
-    (if (fx>= i n)
-      (res/Ok (strbuf-to-str out))
-      (let ((b (byte p i)))
-        (cond
-          ((fx= b 36) (ecma-loop p (fx+ i 1) n (strbuf-push-str! out "\\z")))
-          ((fx= b 46) (let ((txt (emit (complement (line-set))))) (ecma-loop p (fx+ i 1) n (strbuf-push-str! out txt))))
-          ((fx= b 92) (ecma-escape p i n out))
-          ((fx= b 91) (ecma-class p (fx+ i 1) n out))
-          ((and (fx= b 40) (string-eq-at p (fx+ i 1) "?<") (fx< (fx+ i 3) n)
-                (not (fx= (byte p (fx+ i 3)) 61)) (not (fx= (byte p (fx+ i 3)) 33)))
-           (let ((close (group-name-end p (fx+ i 3) n t)))
-             (if (fx< close 0) (res/Err "regex: invalid capture group name") (ecma-loop p (fx+ close 1) n (strbuf-push-byte! out 40)))))
-          ((and (fx= b 40) (fx< (fx+ i 2) n) (fx= (byte p (fx+ i 1)) 63)
-                (not (let ((c (byte p (fx+ i 2)))) (or (fx= c 58) (fx= c 61) (fx= c 33) (fx= c 60)))))
-           (res/Err "regex: inline flag groups are not ECMA-262"))
-          ((fx>= b 128)
-           (match (utf8-decode p i n)
-             ((res/Err e) (res/Err e))
-             ((res/Ok r) (let ((txt (cat "(?:" (sub p i (car r)) ")"))) (ecma-loop p (car r) n (strbuf-push-str! out txt))))))
-          (t (ecma-loop p (fx+ i 1) n (strbuf-push-byte! out b)))))))
+    (cond
+      ((fx> (strbuf-len out) 8192) (res/Err "regex: pattern exceeds 8192 bytes"))
+      ((fx>= i n) (res/Ok (strbuf-to-str out)))
+      (t
+       (let ((b (byte p i)))
+         (cond
+           ((fx= b 36) (ecma-loop p (fx+ i 1) n (strbuf-push-str! out "\\z")))
+           ((fx= b 46) (let ((txt (emit (complement (line-set))))) (ecma-loop p (fx+ i 1) n (strbuf-push-str! out txt))))
+           ((fx= b 92) (ecma-escape p i n out))
+           ((fx= b 91) (ecma-class p (fx+ i 1) n out))
+           ((and (fx= b 40) (string-eq-at p (fx+ i 1) "?<") (fx< (fx+ i 3) n)
+                 (not (fx= (byte p (fx+ i 3)) 61)) (not (fx= (byte p (fx+ i 3)) 33)))
+            (let ((close (group-name-end p (fx+ i 3) n t)))
+              (if (fx< close 0) (res/Err "regex: invalid capture group name") (ecma-loop p (fx+ close 1) n (strbuf-push-byte! out 40)))))
+           ((and (fx= b 40) (fx< (fx+ i 2) n) (fx= (byte p (fx+ i 1)) 63)
+                 (not (let ((c (byte p (fx+ i 2)))) (or (fx= c 58) (fx= c 61) (fx= c 33) (fx= c 60)))))
+            (res/Err "regex: inline flag groups are not ECMA-262"))
+           ((fx>= b 128)
+            (match (utf8-decode p i n)
+              ((res/Err e) (res/Err e))
+              ((res/Ok r) (let ((txt (cat "(?:" (sub p i (car r)) ")"))) (ecma-loop p (car r) n (strbuf-push-str! out txt))))))
+           (t (ecma-loop p (fx+ i 1) n (strbuf-push-byte! out b))))))))
 
   ;; Index of the ">" ending the capture group name that starts at j, or -1 unless the name is an identifier: an ASCII
-  ;; letter, "$", "_" or a non-ASCII character first, then digits too.
+  ;; letter, "$", "_" or a valid non-ASCII UTF-8 scalar first, then digits too.
   (def- group-name-end ((p str) (j i64) (n i64) (first bool)) -> i64
     (if (fx>= j n)
       -1
       (let ((b (byte p j)))
         (cond
           ((fx= b 62) (if first -1 j))
-          ((or (alpha? b) (fx= b 36) (fx= b 95) (fx>= b 128)) (group-name-end p (fx+ j 1) n nil))
+          ((or (alpha? b) (fx= b 36) (fx= b 95)) (group-name-end p (fx+ j 1) n nil))
+          ((fx>= b 128)
+           (match (utf8-decode p j n)
+             ((res/Err _) -1)
+             ((res/Ok r) (group-name-end p (car r) n nil))))
           ((and (digit? b) (not first)) (group-name-end p (fx+ j 1) n nil))
           (t -1)))))
 
@@ -509,19 +518,42 @@
               (hex-esc (fxor 128 (fxand (fxshr c 6) 63))) (hex-esc (fxor 128 (fxand c 63)))))))
 
   ;; Decodes the UTF-8 sequence whose lead byte (at least 0x80) is p[i]: (end . code point), or Err.
+  ;; Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), and code points above U+10FFFF.
   (def- utf8-decode ((p str) (i i64) (n i64)) -> (res/Result (pair i64 i64) str)
     (let* ((b (byte p i))
            (k (cond ((and (fx>= b 194) (fx<= b 223)) 2) ((and (fx>= b 224) (fx<= b 239)) 3) ((and (fx>= b 240) (fx<= b 244)) 4) (t 0))))
       (if (or (fx= k 0) (fx> (fx+ i k) n))
         (res/Err "regex: invalid UTF-8 in the pattern")
-        (cont-bytes p (fx+ i 1) (fx+ i k) (fxand b (case k ((2) 31) ((3) 15) (else 7)))))))
+        (cont-bytes p (fx+ i 1) (fx+ i k)
+                    (fxand b (case k ((2) 31) ((3) 15) (else 7)))
+                    (case k ((2) 128) ((3) 2048) (else 65536))))))
 
-  ;; Adds the continuation bytes p[i, end) to the code point acc.
-  (def- cont-bytes ((p str) (i i64) (end i64) (acc i64)) -> (res/Result (pair i64 i64) str)
+  ;; Adds the continuation bytes p[i, end) to the code point acc and checks RFC 3629 scalar bounds.
+  (def- cont-bytes ((p str) (i i64) (end i64) (acc i64) (min-cp i64)) -> (res/Result (pair i64 i64) str)
     (cond
-      ((fx>= i end) (res/Ok (cons end acc)))
+      ((fx>= i end)
+       (if (or (fx< acc min-cp) (fx> acc 1114111) (and (fx>= acc 55296) (fx<= acc 57343)))
+         (res/Err "regex: invalid UTF-8 in the pattern")
+         (res/Ok (cons end acc))))
       ((not (fx= (fxand (byte p i) 192) 128)) (res/Err "regex: invalid UTF-8 in the pattern"))
-      (t (cont-bytes p (fx+ i 1) end (fxor (fxshl acc 6) (fxand (byte p i) 63))))))
+      (t (cont-bytes p (fx+ i 1) end (fxor (fxshl acc 6) (fxand (byte p i) 63)) min-cp))))
+
+  ;; True when s is valid RFC 3629 UTF-8 (SIMD ASCII fast path).
+  (def- valid-utf8? ((s str)) -> bool
+    (let* ((n (len s))
+           (j (bytes-find-non-ascii s 0)))
+      (if (fx>= j n) t (valid-utf8-loop s j n))))
+
+  ;; Validates non-ASCII UTF-8 sequences in s starting at offset i.
+  (def- valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((j (bytes-find-non-ascii s i)))
+        (if (fx>= j n)
+          t
+          (match (utf8-decode s j n)
+            ((res/Err _) nil)
+            ((res/Ok r) (valid-utf8-loop s (car r) n)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Character classes as code point sets
