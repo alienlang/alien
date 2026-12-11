@@ -4857,6 +4857,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         xrt_aln_script(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nullptr),
         env_s,
       }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "o1-mv-leaf-abi-r4",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "o1mvleaf",
+        xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nullptr),
+        env_s,
+      }
     )
   );
 }

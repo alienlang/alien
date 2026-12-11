@@ -4056,6 +4056,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
                 xrt_aln_script(Repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nil),
                 EnvS
             ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "o1-mv-leaf-abi-r4",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o1mvleaf",
+                xrt_aln_script(Repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 
