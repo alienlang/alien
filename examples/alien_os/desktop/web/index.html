@@ -26,6 +26,8 @@
         <button id="btn-browser-v16" class="ctrl-btn" type="button" aria-expanded="false">V16 HTML5</button>
         <button id="btn-alien-key" class="ctrl-btn ctrl-btn-violet" type="button" aria-expanded="false">AlienKey</button>
         <button id="btn-fs-lab" class="ctrl-btn ctrl-btn-accent" type="button" aria-expanded="false">AlienFS Lab</button>
+        <button id="btn-alien-store" class="ctrl-btn ctrl-btn-accent" type="button" aria-expanded="false">AlienStore</button>
+        <button id="btn-tcb-paste" class="ctrl-btn" type="button">Paste</button>
         <button id="btn-photo-picker" class="ctrl-btn" type="button">Photo Picker</button>
         <button id="btn-camera" class="ctrl-btn" type="button">Camera</button>
         <button id="btn-audio-chime" class="ctrl-btn" type="button">Chime</button>
@@ -38,8 +40,10 @@
     </header>
     <div id="workspace-body" class="workspace-body">
       <div id="canvas-stage" class="canvas-stage">
+        <div id="viewport-too-small-banner" class="v2-viewport-banner" role="status" hidden>Viewport too small (minimum 320x120 work area required)</div>
         <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
       </div>
+      <section id="v2-shell-drawer" class="lab-panel" aria-label="AlienStore Demo AOSA1 Installer" hidden></section>
       <section id="attack-lab-panel" class="lab-panel" aria-label="SecInspector Security Attack Lab" hidden></section>
       <section id="browser-v16-panel" class="lab-panel" aria-label="AlienBrowser V16 Sandboxed HTML5 Engine" hidden></section>
       <section id="alien-key-panel" class="lab-panel alien-key-panel" aria-label="AlienKey Credential Vault and Blind Agent Auth" hidden></section>

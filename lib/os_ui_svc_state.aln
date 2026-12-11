@@ -64,7 +64,7 @@
     uikernelstate-effects uikernelstate-pending-draw-id uikernelstate-pending-draw-written
     uikernelstate-pending-draw-settled uikernelstate-recompose-needed uikernelstate-is-hw
     uikernelstate-takeover-qual uikernelstate-fs-catalog
-    ep-key resv-key q-key st-upd st-upd-io st-upd-meta st-set-fs st-set-effects st-set-draw
+    ep-key resv-key q-key st-upd st-upd-io st-upd-meta st-set-fs st-set-wm st-set-effects st-set-draw
     st-set-media st-set-ledger st-set-resvs st-set-preps st-set-outbound st-set-display st-set-gestures
     st-with-sa prep-with-state resv-with-flags clear-secure-mode-if-idle comm-err ok-out
     m-i64 m-str vec4-i64-p pcm-typed-p decode-bool-arg sub-rev-handle-base
@@ -194,6 +194,9 @@
   ;; Helper replacing kernel-authoritative fs-catalog map.
   (def st-set-fs ((st UiKernelState) (fm (map str any))) -> UiKernelState
     (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) (uikernelstate-domains st) (uikernelstate-egress-epochs st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st) (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) fm))
+  ;; Helper replacing WM state on UiKernelState.
+  (def st-set-wm ((st UiKernelState) (w wm/UiWm)) -> UiKernelState
+    (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) (uikernelstate-domains st) (uikernelstate-egress-epochs st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) w (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) t (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) (uikernelstate-fs-catalog st)))
   ;; One-line helper replacing effects list on UiKernelState.
   (def st-set-effects ((st UiKernelState) (effs (list (map str any)))) -> UiKernelState
     (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) effs (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st)))
@@ -342,7 +345,8 @@
       "ui_consent_request" "ui_consent_poll" "ui_result_read" "ui_tile_export"
       "ui_consent_complete" "ui_media_place" "ui_media_recv" "ui_media_close"
       "ui_audio_play" "ui_inspect" "ui_inspect_revoke" "ui_sys_confirm_request"
-      "ui_decode_reply" "fs_read" "fs_stat" "fs_write" "fs_list" "fs_create" "fs_delete"
+      "ui_decode_reply" "ui_clip_write" "ui_clip_read" "ui_clip_paste_prompt" "ui_clip_grant_mint"
+      "fs_read" "fs_stat" "fs_write" "fs_list" "fs_create" "fs_delete"
       "net_request" "net_open" "net_flow_export" "net_poll" "net_recv" "net_send" "net_close"
       "clock_now" "sched_yield"))
   ;; Host-only ingress operations bound strictly to the dedicated host endpoint (Appendix C).
