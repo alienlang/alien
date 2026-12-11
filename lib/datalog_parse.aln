@@ -32,18 +32,22 @@
   (def- ident-cont? ((c i64)) -> bool
     (or (lower-byte? c) (upper-byte? c) (digit-byte? c) (fx= c 95)))
 
-  ;; Advances past a line comment until newline or EOF.
+  ;; Advances past a line comment until newline or EOF using SIMD byte search.
   (def- skip-line-comment ((src str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte src i) 10))
-      i
-      (skip-line-comment src (fx+ i 1) n)))
+    (if (fx>= i n)
+      n
+      (let ((p (bytes-find-byte-in src i n 10)))
+        (if (fx< p 0) n p))))
 
   ;; Advances past a /* ... */ block comment, returning new offset or -1 if unterminated.
   (def- skip-block-comment ((src str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= (fx+ i 1) n) -1)
-      ((and (fx= (byte src i) 42) (fx= (byte src (fx+ i 1)) 47)) (fx+ i 2))
-      (t (skip-block-comment src (fx+ i 1) n))))
+    (if (fx>= (fx+ i 1) n)
+      -1
+      (let ((p (bytes-find-byte-in src i n 42)))
+        (cond
+          ((or (fx< p 0) (fx>= (fx+ p 1) n)) -1)
+          ((fx= (byte src (fx+ p 1)) 47) (fx+ p 2))
+          (t (skip-block-comment src (fx+ p 1) n))))))
 
   ;; Skips whitespace and %, //, /* */ comments, returning next offset or -1 on unterminated comment.
   (def- skip-ws-comments ((src str) (i i64) (n i64)) -> i64
@@ -70,26 +74,56 @@
   (def- parse-err ((i i64) (msg str)) -> str
     (cat "datalog: parse error at offset " (str i) ": " msg))
 
-  ;; Parses a double-quoted string literal starting right after the opening quote.
-  (def- scan-string ((src str) (i i64) (n i64) (sb !strbuf)) -> (r/Result (pair str i64) str)
+  ;; Decodes one escape sequence at bs and continues O(n) scanning with cached quote offset q0.
+  (def- scan-string-esc ((src str) (bs i64) (n i64) (q0 i64) (sb !strbuf)) -> (r/Result (pair str i64) str)
+    (if (fx>= (fx+ bs 1) n)
+      (r/Err (parse-err bs "unterminated escape sequence"))
+      (let* ((e (byte src (fx+ bs 1)))
+             (nx (fx+ bs 2))
+             (nq (if (and (fx>= q0 0) (fx< q0 nx)) (bytes-find-byte-in src nx n 34) q0)))
+        (cond
+          ((fx= e 34) (scan-string-sb src nx n nq (strbuf-push-byte! sb 34)))
+          ((fx= e 92) (scan-string-sb src nx n nq (strbuf-push-byte! sb 92)))
+          ((fx= e 110) (scan-string-sb src nx n nq (strbuf-push-byte! sb 10)))
+          ((fx= e 114) (scan-string-sb src nx n nq (strbuf-push-byte! sb 13)))
+          ((fx= e 116) (scan-string-sb src nx n nq (strbuf-push-byte! sb 9)))
+          (t (r/Err (parse-err bs "invalid escape sequence")))))))
+
+  ;; Span-scans the remainder of an escaped string literal into sb in strict O(n) time carrying cached quote offset q0.
+  (def- scan-string-sb ((src str) (i i64) (n i64) (q0 i64) (sb !strbuf)) -> (r/Result (pair str i64) str)
     (if (fx>= i n)
       (r/Err (parse-err i "unterminated string literal"))
-      (let ((c (byte src i)))
+      (let* ((e0 (if (fx< q0 0) n q0))
+             (bs (if (fx< i e0) (bytes-find-byte-in src i e0 92) -1))
+             (e1 (if (fx< bs 0) e0 bs))
+             (z (if (fx< i e1) (bytes-find-byte-in src i e1 0) -1)))
         (cond
-          ((fx= c 34) (r/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
-          ((fx= c 0) (r/Err (parse-err i "NUL byte in string literal")))
-          ((fx= c 92)
-           (if (fx>= (fx+ i 1) n)
-             (r/Err (parse-err i "unterminated escape sequence"))
-             (let ((e (byte src (fx+ i 1))))
-               (cond
-                 ((fx= e 34) (scan-string src (fx+ i 2) n (strbuf-push-byte! sb 34)))
-                 ((fx= e 92) (scan-string src (fx+ i 2) n (strbuf-push-byte! sb 92)))
-                 ((fx= e 110) (scan-string src (fx+ i 2) n (strbuf-push-byte! sb 10)))
-                 ((fx= e 114) (scan-string src (fx+ i 2) n (strbuf-push-byte! sb 13)))
-                 ((fx= e 116) (scan-string src (fx+ i 2) n (strbuf-push-byte! sb 9)))
-                 (t (r/Err (parse-err i "invalid escape sequence")))))))
-          (t (scan-string src (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+          ((fx>= z 0) (r/Err (parse-err z "NUL byte in string literal")))
+          ((fx>= bs 0)
+           (let (((sb1 !strbuf) (if (fx> bs i) (strbuf-push-str! sb (sub src i bs)) sb)))
+             (scan-string-esc src bs n q0 sb1)))
+          ((fx>= q0 0)
+           (let (((sb1 !strbuf) (if (fx> q0 i) (strbuf-push-str! sb (sub src i q0)) sb)))
+             (r/Ok (cons (strbuf-to-str sb1) (fx+ q0 1)))))
+          (t (r/Err (parse-err n "unterminated string literal")))))))
+
+  ;; Parses a double-quoted string literal starting right after the opening quote (zero strbuf on unescaped spans).
+  (def- scan-string ((src str) (i i64) (n i64)) -> (r/Result (pair str i64) str)
+    (if (fx>= i n)
+      (r/Err (parse-err i "unterminated string literal"))
+      (let* ((q (bytes-find-byte-in src i n 34))
+             (e0 (if (fx< q 0) n q))
+             (bs (if (fx< i e0) (bytes-find-byte-in src i e0 92) -1))
+             (e1 (if (fx< bs 0) e0 bs))
+             (z (if (fx< i e1) (bytes-find-byte-in src i e1 0) -1)))
+        (cond
+          ((fx>= z 0) (r/Err (parse-err z "NUL byte in string literal")))
+          ((fx>= bs 0)
+           (let* (((sb0 !strbuf) (strbuf-new (fx+ (fx- e0 i) 16)))
+                  ((sb1 !strbuf) (if (fx> bs i) (strbuf-push-str! sb0 (sub src i bs)) sb0)))
+             (scan-string-esc src bs n q sb1)))
+          ((fx>= q 0) (r/Ok (cons (sub src i q) (fx+ q 1))))
+          (t (r/Err (parse-err n "unterminated string literal")))))))
 
   ;; Parses unsigned decimal digits into a non-negative 61-bit fixnum (or Err on overflow).
   (def- scan-int-digits ((src str) (i i64) (n i64) (neg bool) (acc i64)) -> (r/Result (pair i64 i64) str)
@@ -165,7 +199,7 @@
                 (let ((e (scan-ident s (fx+ p 1) n)))
                   (r/Ok (cons (ast/DlConst (ast/DlSym (sub s p e))) (parsectx-with-pos c1 e)))))
                ((fx= ch 34)
-                (match (scan-string s (fx+ p 1) n (strbuf-new 32))
+                (match (scan-string s (fx+ p 1) n)
                   ((r/Err e) (r/Err e))
                   ((r/Ok pr) (r/Ok (cons (ast/DlConst (ast/DlStr (car pr))) (parsectx-with-pos c1 (cdr pr)))))))
                ((or (digit-byte? ch) (fx= ch 45))
@@ -634,15 +668,29 @@
                   ((r/Err e) (r/Err e))
                   ((r/Ok _) (check-rules-safe (cdr rs))))))))))))
 
-  ;; Interns all argument values of one ground fact into a packed i32-vec.
+  ;; Fast lookup of already-interned DlVal ID (-1 if absent or non-fixnum int).
+  (def- interner-find-id ((tab ast/DlInterner) (v ast/DlVal)) -> i64
+    (match v
+      ((ast/DlInt n)
+       (if (fixnump n)
+         (get-or (ast/dlinterner-int-ids tab) (fx+ n 0) -1)
+         -1))
+      ((ast/DlSym s) (get-or (ast/dlinterner-sym-ids tab) s -1))
+      ((ast/DlStr s) (get-or (ast/dlinterner-str-ids tab) s -1))))
+
+  ;; Interns all argument values of one ground fact into a packed i32-vec (zero pair alloc on cache hit).
   (def- intern-fact-args ((args (vec ast/DlVal)) (i i64) (n i64) (tab ast/DlInterner)
                           (dst !i32-vec) (max-atoms i64)) -> (r/Result (pair ast/DlInterner i32-vec) str)
     (if (fx>= i n)
       (r/Ok (cons tab dst))
-      (match (ast/intern-val tab (vec-ref args i) max-atoms)
-        ((r/Err e) (r/Err e))
-        ((r/Ok pr)
-         (intern-fact-args args (fx+ i 1) n (car pr) (i32-vec-set dst i (cdr pr)) max-atoms)))))
+      (let* ((v (vec-ref args i))
+             (hit (interner-find-id tab v)))
+        (if (fx>= hit 0)
+          (intern-fact-args args (fx+ i 1) n tab (i32-vec-set dst i hit) max-atoms)
+          (match (ast/intern-val tab v max-atoms)
+            ((r/Err e) (r/Err e))
+            ((r/Ok pr)
+             (intern-fact-args args (fx+ i 1) n (car pr) (i32-vec-set dst i (cdr pr)) max-atoms)))))))
 
   ;; Interns all ground facts into DlFactRows.
   (def- intern-facts ((fs (list ast/DlFact)) (pmap (map str i64)) (tab ast/DlInterner)
@@ -769,14 +817,14 @@
         (count-out-deg (cdr edges) (i32-vec-set deg u (fx+ (i32-vec-ref deg u) 1))))))
 
   ;; Computes CSR prefix offsets off[0..np] from degree counts deg[0..np).
-  (def- build-csr-off ((i i64) (np i64) (sum i64) (deg i32-vec) (off !i32-vec)) -> !i32-vec
+  (def- build-csr-off ((i i64) (np i64) (sum i64) (deg &i32-vec) (off !i32-vec)) -> !i32-vec
     (let (((o1 !i32-vec) (i32-vec-set off i sum)))
       (if (fx>= i np)
         o1
         (build-csr-off (fx+ i 1) np (fx+ sum (i32-vec-ref deg i)) deg o1))))
 
-  ;; Copies n lanes of src into dst.
-  (def- copy-i32 ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+  ;; Copies n lanes of borrowed src into unique dst.
+  (def- copy-i32 ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32 src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
 
   ;; Fills CSR edge target array adj[0..ne) using mutable write cursors cur[0..np).
