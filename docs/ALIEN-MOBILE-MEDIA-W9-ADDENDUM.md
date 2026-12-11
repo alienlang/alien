@@ -38,12 +38,12 @@ Wave 9 targets parent goals **G2** (PNG encode faster than libpng 1.6.59 at zlib
 
 ### 2.1 Public Contract and Exact Filter-Selection Invariant
 
-- Preserve exact exported signatures and error precedence in `lib/png.aln` ([`png-encode-opts`](../lib/png.aln#L63), [`png-encode`](../lib/png.aln#L70)) and `lib/png_enc.aln` ([`png-encode-raw`](../lib/png_enc.aln#L625)).
-- **Bit-identical scanline invariant:** for every valid `(w, h, ch, depth, cs, bytes, chunks, crows, filter-mode)` input, [`filter-all-rows`](../lib/png_enc.aln#L529) MUST emit the exact same filtered byte sequence as baseline. `pick-best-filter` preserves the exact libpng minimum-sum-of-abs cost metric (`cost(b) = min(b, 256 - b)` for `b in 0..255`) and strict tie-break order `0, 1, 2, 3, 4` (replace only on `fx< c best-cost`).
+- Preserve exact exported signatures and error precedence in `lib/png.aln` ([`png-encode-opts`](../lib/png.aln#L63), [`png-encode`](../lib/png.aln#L70)) and `lib/png_enc.aln` ([`png-encode-raw`](../lib/png_enc.aln#L499)).
+- **Bit-identical scanline invariant:** for every valid `(w, h, ch, depth, cs, bytes, chunks, crows, filter-mode)` input, [`filter-all-rows`](../lib/png_enc.aln#L403) MUST emit the exact same filtered byte sequence as baseline. `pick-best-filter` preserves the exact libpng minimum-sum-of-abs cost metric (`cost(b) = min(b, 256 - b)` for `b in 0..255`) and strict tie-break order `0, 1, 2, 3, 4` (replace only on `fx< c best-cost`).
 
 ### 2.2 Optimizations
 
-- **Branchless signed-byte cost:** replace branching [`byte-cost`](../lib/png_enc.aln#L12) with an inline branchless macro on `b in 0..255`:
+- **Branchless signed-byte cost:** replace branching `byte-cost` with an inline branchless macro on `b in 0..255`:
   - `s = (fx- (fxxor b 128) 128)` (maps `0..127 -> 0..127` and `128..255 -> -128..-1`);
   - `m = (fxshr s 60)`; `cost = (fx- (fxxor s m) m)` (exact identity with `byte-cost` over all 256 inputs).
 - **Single-pass scratch-row scoring and emission (eliminates second-pass `push-filt-row`):**
@@ -57,7 +57,7 @@ Wave 9 targets parent goals **G2** (PNG encode faster than libpng 1.6.59 at zlib
   - Handle prefix `[0, min(bpp, rb))` once before the interior loop `[bpp, rb)`.
   - On row `y == 0` (`has-prev == nil`), `ft = 2` (Up) equals `ft = 0` (None) and `ft = 4` (Paeth) equals `ft = 1` (Sub), so skip redundant evaluation of `ft = 2` and `ft = 4` (preserving tie-break order `0, 1, 3` because `cost(Up) == cost(None)` and `cost(Paeth) == cost(Sub)` can never strictly beat the earlier filter).
   - Specialize interior loops for `bpp = 1` (8-bit gray: register-carried `a` and `c`), `bpp = 3` (8-bit RGB: 3-byte pixel step carrying `(a0, a1, a2)` and `(c0, c1, c2)` in registers), and `bpp = 4` (8-bit RGBA and 16-bit gray-alpha: 4-byte `u8-vec-u32-at` loads + `u8-vec-set-u32` stores into `cand-buf`), with a clean generic `bpp` loop for `bpp in {2, 6, 8}` (`bpp = 2` covers 8-bit gray-alpha and 16-bit gray; `bpp = 6` covers 16-bit RGB; `bpp = 8` covers 16-bit RGBA).
-  - Inline [`paeth`](../lib/png_enc.aln#L18) as a hygienic macro in the interior loops, preserving exact PNG Paeth tie-breaking (`a` then `b` then `c`).
+  - Inline `paeth` as a hygienic macro in the interior loops, preserving exact PNG Paeth tie-breaking (`a` then `b` then `c`).
 
 ## 3. W9-B: Shared `lib/deflate.aln` Encoder Speedup & Level-6 Size Parity
 
@@ -92,7 +92,7 @@ The live mosaic spike (Section 1.1) proved that all three profiled PNG rows (`ph
 ### 4.1 Public API, Options, and Exact Alpha-Zero Invariant
 
 - **Zero breakage to existing exports:**
-  - `webp_lossless/`[`webp-lossless-encode`](../lib/webp_lossless.aln#L31) `((image img/Image)) -> (res/Result str str)`, `webp_lossless/`[`webp-lossless-encode-opts`](../lib/webp_lossless.aln#L27) `((image img/Image) (palette bool) (lim c/CodecLimits)) -> (res/Result str str)`, and `webp_encode/`[`encode`](../lib/webp_encode.aln#L1925) retain their exact signatures and error strings. Both delegate to `encode-with-opts` using the default fast preset (`preset = 0`, `exact = t`, caller's `palette` flag, `max-out-bytes = 0`, `max-work = 0`).
+  - `webp_lossless/`[`webp-lossless-encode`](../lib/webp_lossless.aln#L31) `((image img/Image)) -> (res/Result str str)`, `webp_lossless/`[`webp-lossless-encode-opts`](../lib/webp_lossless.aln#L27) `((image img/Image) (palette bool) (lim c/CodecLimits)) -> (res/Result str str)`, and `webp_encode/`[`encode`](../lib/webp_encode.aln#L1995) retain their exact signatures and error strings. Both delegate to `encode-with-opts` using the default fast preset (`preset = 0`, `exact = t`, caller's `palette` flag, `max-out-bytes = 0`, `max-work = 0`).
 - **New opt-in preset API:**
   - Defined and exported in `lib/webp_encode.aln` (with convenience wrapper functions exported in `lib/webp_lossless.aln` delegating to `webp_encode`, avoiding cross-module struct re-export assumptions):
     - `(struct WebpEncodeOpts (preset i64) (palette bool) (exact bool) (max-out-bytes i64) (max-work i64))`
@@ -144,7 +144,7 @@ Per-preset parameter values (`palette` sort, Predictor `bits`/modes/cost, Cross-
        - Preserve repeat extra bits (`2` bits for `16`, `3` bits for `17`, `7` bits for `18`) independently of zero-bit Huffman prefixes, matching [`read-lengths`](../lib/webp_huffman.aln#L277).
        - If `>= 2` active CL symbols appear in the RLE token sequence, build a Kraft-complete canonical CL code with `max_bits = 7`.
      - **`use_max_symbol` RLE token count:** emit the RLE code-length header (`16`, `17`, `18`) and, when setting `use_max_symbol = 1`, encode `cap = token_count - 2` where `token_count` is the **number of RLE code-length tokens** (`2 <= token_count <= alphabet_size`), matching [`read-lengths`](../lib/webp_huffman.aln#L277) and [`normal-lengths`](../lib/webp_huffman.aln#L295), NOT the last nonzero symbol index.
-   - **Append-only `!strbuf` VP8L bit-packer + `riff` framing (zero `src/` edits):** stream the VP8L bitstream into an append-only `!strbuf` via 32-bit/56-bit flushes, checking `written + flush_bytes <= payload_cap` before every push. At completion, finalize via `strbuf-to-str` (yielding `s` of length `actual_out <= payload_cap`) and wrap with the 20-byte RIFF+VP8L header plus optional 1-byte zero pad via [`riff`](../lib/webp_encode.aln#L1765). Both the `!strbuf` doubling capacity and the `riff` output string are accounted for in Section 4.4 Phase 4 peak memory. If `payload_len > payload_cap`, return `(res/Err "webp: encoded output exceeds limits")` cleanly without trapping.
+   - **Append-only `!strbuf` VP8L bit-packer + `riff` framing (zero `src/` edits):** stream the VP8L bitstream into an append-only `!strbuf` via 32-bit/56-bit flushes, checking `written + flush_bytes <= payload_cap` before every push. At completion, finalize via `strbuf-to-str` (yielding `s` of length `actual_out <= payload_cap`) and wrap with the 20-byte RIFF+VP8L header plus optional 1-byte zero pad via [`riff`](../lib/webp_encode.aln#L1835). Both the `!strbuf` doubling capacity and the `riff` output string are accounted for in Section 4.4 Phase 4 peak memory. If `payload_len > payload_cap`, return `(res/Err "webp: encoded output exceeds limits")` cleanly without trapping.
 
 ### 4.3 Authoritative Per-Preset Specification (`0..6`)
 
@@ -221,7 +221,7 @@ All decisions below use 100% deterministic pure-integer arithmetic:
        - Chunked (`chunk-rows > 0`): MUST have `(u8-vec-len bytes) == 0` AND `(len chunks) == ceil(h / chunk-rows)` (mismatch -> `(res/Err "image codec: chunked raster size mismatch")`). **BEFORE** traversing individual chunks to check their lengths, debit `(len chunks)` against `work_budget` (rejecting immediately with `(res/Err "webp: encode work budget exceeded")` if `opts.max-work > 0` and `(len chunks) > work_budget`), then validate every chunk `k in 0..len(chunks)-1` has exact expected byte length `min(chunk-rows, h - k * chunk-rows) * w * channels * (depth / 8)` (mismatch -> `(res/Err "image codec: chunked raster size mismatch")`).
   2. **Preflight work admission:** let `chunk_count = (if (fx> chunk-rows 0) (len chunks) 0)` and `pred_min(w, h, palette, preset) = (if (or palette (fx< w 2) (fx< h 2)) 0 (if (fx<= preset 1) 7 14))`. Compute `preflight_min_work = chunk_count + 5 * n + pred_min(w, h, opts.palette, opts.preset) * n` (covering chunk validation + `2 * n` norm/pack + `n` palette/green + `pred_min * n` + `2 * n` Huffman/emission). If `opts.max-work > 0` and `opts.max-work < preflight_min_work`, fail immediately BEFORE `c/rgba8` or encoder allocations with `(res/Err "webp: encode work budget exceeded")`.
   3. **Preflight peak-memory admission (count-only, before allocating):** verify all phase capacities (including chunk vector header overhead `chunk_hdr = cap_align(8 * chunk_count) + 64 * chunk_count` when `chunk_count > 0`) fit within Alien's vector/string ceilings (`134,217,724` `i32-vec` elements, `256 MiB` `u8-vec`, `67,108,864` B `str`) and `CodecLimits`; else return `(res/Err "webp: dimensions or output exceed limits")`.
-  4. **Raster normalization (`c/`[`rgba8`](../lib/image_codec.aln#L101) `image lim`):** pack directly from `img/image-bytes` `u8-vec` via `u8-vec-u32-at` (eliminating the `4n`-byte `c/u8-string` copy in [`encode`](../lib/webp_encode.aln#L1925) line 256).
+  4. **Raster normalization (`c/`[`rgba8`](../lib/image_codec.aln#L101) `image lim`):** pack directly from `img/image-bytes` `u8-vec` via `u8-vec-u32-at` (eliminating the `4n`-byte `c/u8-string` copy in [`encode`](../lib/webp_encode.aln#L1995) line 256).
   5. **Mid-encode work debit, exact itemized per-preset `C_p` proof, and zero-false-exhaustion guarantee:**
      - Active budget is `opts.max-work` when `opts.max-work > 0`, else `W_max(preset, w, h) + 1 = 16385 + C_p * n` (covering legacy `webp-lossless-encode`, `webp-lossless-encode-opts`, and `webp_encode/encode`).
      - **Fixed overhead:** `fixed_base = 16,384` units (covering preflight, Huffman/CL/cache/histogram construction, the `<= 512` tiny-image hash/ring floor, and the `<= 138` tiny-image sub-image constant even on `1x1` images).
