@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -449,8 +449,9 @@ pub fn xa_air_l_r1w_targets(args: Val, acc: Val) -> Val {
     }
 }
 
-/// xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
-pub fn xa_air_l_r1w_preds_add(ts: Val, b: Val, m: Val) -> Val {
+/// xa-air-l-r1w-preds entries for edges from block `b` to the names `ts` using in-place `!map`.
+// !unique: m: !map, -> !map
+pub fn xa_air_l_r1w_preds_add(ts: Val, b: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if ts.is_none() {
         m
     } else {
@@ -475,7 +476,8 @@ pub fn xa_air_l_r1w_catch_targets(insts: Val, i: Val, n: Val, acc: Val) -> Val {
 
 /// Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
 /// edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
-pub fn xa_air_l_r1w_preds(blocks: Val, b: Val, nb: Val, m: Val) -> Val {
+// !unique: m: !map, -> !map
+pub fn xa_air_l_r1w_preds(blocks: Val, b: Val, nb: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (b >= nb) {
         m
     } else {
@@ -823,6 +825,33 @@ pub fn xa_air_l_r1w_blks(blocks: Val, b: Val, nb: Val, tm: Val, acc: Val, chg: V
     }
 }
 
+/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+// local
+fn xa_air_l_r1w_need_insts(insts: Val, i: i64, n: i64, mask: i64) -> i64 {
+    if ((i >= n) || (mask == 3)) {
+        mask
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let o0 = (if vecp(ins) { ins[2] } else { xa_air_inst_op(ins) });
+        let op = (if stringp(o0) { o0 } else { o0.to_string() });
+        let m1 = (if ((op == "l.mul") || (op == "l.mul.ovf")) { (mask | 1) } else { (if (op == "l.fix.word") { (mask | 2) } else { mask }) });
+        xa_air_l_r1w_need_insts(insts, al_wrap((i + 1)), n, m1)
+    }
+}
+
+/// True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
+// local
+fn xa_air_l_r1w_needs_p(blocks: Val, b: i64, nb: i64, mask: i64) -> bool {
+    if (mask == 3) {
+        true
+    } else if (b >= nb) {
+        None
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_l_r1w_needs_p(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_need_insts(insts, 0, insts.len(), mask))
+    }
+}
+
 /// GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
 /// Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 /// built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
@@ -830,10 +859,10 @@ pub fn xa_air_l_r1w_blks(blocks: Val, b: Val, nb: Val, tm: Val, acc: Val, chg: V
 pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
-    if (nb == 0) {
+    if ((nb == 0) || (!(al_truthy(&(xa_air_l_r1w_needs_p(blocks, 0, nb, 0)))))) {
         fn_
     } else {
-        let preds0 = map_put(HashMap::new(), xa_air_blk_name(blocks[0]), cons(1, -1));
+        let preds0: HashMap<Val, Val> = map_put(HashMap::new(), xa_air_blk_name(blocks[0]), cons(1, -1)); // !unique
         let preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0);
         let tm = xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, HashMap::new());
         let nbs = (if (tm.len() == 0) { None } else { xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None) });
@@ -856,10 +885,487 @@ pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
     }
 }
 
+/// Zero-allocation static RO-data `"l_64".."l_127"` lookup via binary dispatch.
+// local
+fn xa_air_h2l_l_name_hi(vid: i64) -> String {
+    if (vid < 96) {
+        if (vid < 80) {
+            if (vid < 72) {
+                match vid {
+                    64 => {
+                        "l_64"
+                    }
+                    65 => {
+                        "l_65"
+                    }
+                    66 => {
+                        "l_66"
+                    }
+                    67 => {
+                        "l_67"
+                    }
+                    68 => {
+                        "l_68"
+                    }
+                    69 => {
+                        "l_69"
+                    }
+                    70 => {
+                        "l_70"
+                    }
+                    _ => {
+                        "l_71"
+                    }
+                }
+            } else {
+                match vid {
+                    72 => {
+                        "l_72"
+                    }
+                    73 => {
+                        "l_73"
+                    }
+                    74 => {
+                        "l_74"
+                    }
+                    75 => {
+                        "l_75"
+                    }
+                    76 => {
+                        "l_76"
+                    }
+                    77 => {
+                        "l_77"
+                    }
+                    78 => {
+                        "l_78"
+                    }
+                    _ => {
+                        "l_79"
+                    }
+                }
+            }
+        } else if (vid < 88) {
+            match vid {
+                80 => {
+                    "l_80"
+                }
+                81 => {
+                    "l_81"
+                }
+                82 => {
+                    "l_82"
+                }
+                83 => {
+                    "l_83"
+                }
+                84 => {
+                    "l_84"
+                }
+                85 => {
+                    "l_85"
+                }
+                86 => {
+                    "l_86"
+                }
+                _ => {
+                    "l_87"
+                }
+            }
+        } else {
+            match vid {
+                88 => {
+                    "l_88"
+                }
+                89 => {
+                    "l_89"
+                }
+                90 => {
+                    "l_90"
+                }
+                91 => {
+                    "l_91"
+                }
+                92 => {
+                    "l_92"
+                }
+                93 => {
+                    "l_93"
+                }
+                94 => {
+                    "l_94"
+                }
+                _ => {
+                    "l_95"
+                }
+            }
+        }
+    } else if (vid < 112) {
+        if (vid < 104) {
+            match vid {
+                96 => {
+                    "l_96"
+                }
+                97 => {
+                    "l_97"
+                }
+                98 => {
+                    "l_98"
+                }
+                99 => {
+                    "l_99"
+                }
+                100 => {
+                    "l_100"
+                }
+                101 => {
+                    "l_101"
+                }
+                102 => {
+                    "l_102"
+                }
+                _ => {
+                    "l_103"
+                }
+            }
+        } else {
+            match vid {
+                104 => {
+                    "l_104"
+                }
+                105 => {
+                    "l_105"
+                }
+                106 => {
+                    "l_106"
+                }
+                107 => {
+                    "l_107"
+                }
+                108 => {
+                    "l_108"
+                }
+                109 => {
+                    "l_109"
+                }
+                110 => {
+                    "l_110"
+                }
+                _ => {
+                    "l_111"
+                }
+            }
+        }
+    } else if (vid < 120) {
+        match vid {
+            112 => {
+                "l_112"
+            }
+            113 => {
+                "l_113"
+            }
+            114 => {
+                "l_114"
+            }
+            115 => {
+                "l_115"
+            }
+            116 => {
+                "l_116"
+            }
+            117 => {
+                "l_117"
+            }
+            118 => {
+                "l_118"
+            }
+            _ => {
+                "l_119"
+            }
+        }
+    } else {
+        match vid {
+            120 => {
+                "l_120"
+            }
+            121 => {
+                "l_121"
+            }
+            122 => {
+                "l_122"
+            }
+            123 => {
+                "l_123"
+            }
+            124 => {
+                "l_124"
+            }
+            125 => {
+                "l_125"
+            }
+            126 => {
+                "l_126"
+            }
+            _ => {
+                "l_127"
+            }
+        }
+    }
+}
+
+/// Zero-allocation static RO-data `"l_0".."l_127"` lookup via binary dispatch, else `cat` + `number-to-string`.
+// local
+fn xa_air_h2l_l_name(vid: i64) -> String {
+    if ((vid < 0) || (vid >= 128)) {
+        concat("l_", number_to_string(vid))
+    } else if (vid >= 64) {
+        xa_air_h2l_l_name_hi(vid)
+    } else if (vid < 32) {
+        if (vid < 16) {
+            if (vid < 8) {
+                match vid {
+                    0 => {
+                        "l_0"
+                    }
+                    1 => {
+                        "l_1"
+                    }
+                    2 => {
+                        "l_2"
+                    }
+                    3 => {
+                        "l_3"
+                    }
+                    4 => {
+                        "l_4"
+                    }
+                    5 => {
+                        "l_5"
+                    }
+                    6 => {
+                        "l_6"
+                    }
+                    _ => {
+                        "l_7"
+                    }
+                }
+            } else {
+                match vid {
+                    8 => {
+                        "l_8"
+                    }
+                    9 => {
+                        "l_9"
+                    }
+                    10 => {
+                        "l_10"
+                    }
+                    11 => {
+                        "l_11"
+                    }
+                    12 => {
+                        "l_12"
+                    }
+                    13 => {
+                        "l_13"
+                    }
+                    14 => {
+                        "l_14"
+                    }
+                    _ => {
+                        "l_15"
+                    }
+                }
+            }
+        } else if (vid < 24) {
+            match vid {
+                16 => {
+                    "l_16"
+                }
+                17 => {
+                    "l_17"
+                }
+                18 => {
+                    "l_18"
+                }
+                19 => {
+                    "l_19"
+                }
+                20 => {
+                    "l_20"
+                }
+                21 => {
+                    "l_21"
+                }
+                22 => {
+                    "l_22"
+                }
+                _ => {
+                    "l_23"
+                }
+            }
+        } else {
+            match vid {
+                24 => {
+                    "l_24"
+                }
+                25 => {
+                    "l_25"
+                }
+                26 => {
+                    "l_26"
+                }
+                27 => {
+                    "l_27"
+                }
+                28 => {
+                    "l_28"
+                }
+                29 => {
+                    "l_29"
+                }
+                30 => {
+                    "l_30"
+                }
+                _ => {
+                    "l_31"
+                }
+            }
+        }
+    } else if (vid < 48) {
+        if (vid < 40) {
+            match vid {
+                32 => {
+                    "l_32"
+                }
+                33 => {
+                    "l_33"
+                }
+                34 => {
+                    "l_34"
+                }
+                35 => {
+                    "l_35"
+                }
+                36 => {
+                    "l_36"
+                }
+                37 => {
+                    "l_37"
+                }
+                38 => {
+                    "l_38"
+                }
+                _ => {
+                    "l_39"
+                }
+            }
+        } else {
+            match vid {
+                40 => {
+                    "l_40"
+                }
+                41 => {
+                    "l_41"
+                }
+                42 => {
+                    "l_42"
+                }
+                43 => {
+                    "l_43"
+                }
+                44 => {
+                    "l_44"
+                }
+                45 => {
+                    "l_45"
+                }
+                46 => {
+                    "l_46"
+                }
+                _ => {
+                    "l_47"
+                }
+            }
+        }
+    } else if (vid < 56) {
+        match vid {
+            48 => {
+                "l_48"
+            }
+            49 => {
+                "l_49"
+            }
+            50 => {
+                "l_50"
+            }
+            51 => {
+                "l_51"
+            }
+            52 => {
+                "l_52"
+            }
+            53 => {
+                "l_53"
+            }
+            54 => {
+                "l_54"
+            }
+            _ => {
+                "l_55"
+            }
+        }
+    } else {
+        match vid {
+            56 => {
+                "l_56"
+            }
+            57 => {
+                "l_57"
+            }
+            58 => {
+                "l_58"
+            }
+            59 => {
+                "l_59"
+            }
+            60 => {
+                "l_60"
+            }
+            61 => {
+                "l_61"
+            }
+            62 => {
+                "l_62"
+            }
+            _ => {
+                "l_63"
+            }
+        }
+    }
+}
+
+/// Scan forward from `vid` until `"l_<vid>"` is absent from `used`, returning `(name . next-vid)`.
+// local
+fn xa_air_h2l_fresh_l_loop(vid: i64, used: Val) -> Val {
+    let cand = xa_air_h2l_l_name(vid);
+    if used.contains_key(cand).is_none() {
+        cons(cand, al_wrap((vid + 1)))
+    } else {
+        xa_air_h2l_fresh_l_loop(al_wrap((vid + 1)), used)
+    }
+}
+
 /// Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 pub fn xa_air_h2l_fresh_val(st: Val) -> Val {
-    let r = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(st), xa_air_h2l_st_uvals(st));
-    cons(head(r), xa_air_h2l_st_set_vid(st, tail(r)))
+    let vid = xa_air_h2l_st_vid(st);
+    let uv = xa_air_h2l_st_uvals(st);
+    if uv.is_none() {
+        cons(xa_air_h2l_l_name(vid), xa_air_h2l_st_set_vid(st, al_wrap((vid + 1))))
+    } else {
+        let r = xa_air_h2l_fresh_l_loop(vid, uv);
+        cons(head(r), xa_air_h2l_st_set_vid(st, tail(r)))
+    }
 }
 
 /// Allocate a fresh `lb_*` basic-block label avoiding all pre-existing block labels in the function.
@@ -1005,18 +1511,34 @@ pub fn xa_air_h2l_emit_dst(dname: Val, ty: Val, op: Val, args: Val, attrs: Val, 
 
 /// Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
 pub fn xa_air_h2l_emit_fresh(ty: Val, op: Val, args: Val, st: Val) -> Val {
-    let vr = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(st), xa_air_h2l_st_uvals(st));
-    let vn = head(vr);
-    let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, xa_air_h2l_st_src(st), None);
-    cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
+    let vid = xa_air_h2l_st_vid(st);
+    let uv = xa_air_h2l_st_uvals(st);
+    if uv.is_none() {
+        let vn = xa_air_h2l_l_name(vid);
+        let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, xa_air_h2l_st_src(st), None);
+        cons(vn, xa_air_h2l_st_set_vid_inst(st, al_wrap((vid + 1)), ins))
+    } else {
+        let vr = xa_air_h2l_fresh_l_loop(vid, uv);
+        let vn = head(vr);
+        let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, xa_air_h2l_st_src(st), None);
+        cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
+    }
 }
 
 /// Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with explicit attributes.
 pub fn xa_air_h2l_emit_fresh_attrs(ty: Val, op: Val, args: Val, attrs: Val, st: Val) -> Val {
-    let vr = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(st), xa_air_h2l_st_uvals(st));
-    let vn = head(vr);
-    let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, xa_air_h2l_st_src(st), attrs);
-    cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
+    let vid = xa_air_h2l_st_vid(st);
+    let uv = xa_air_h2l_st_uvals(st);
+    if uv.is_none() {
+        let vn = xa_air_h2l_l_name(vid);
+        let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, xa_air_h2l_st_src(st), attrs);
+        cons(vn, xa_air_h2l_st_set_vid_inst(st, al_wrap((vid + 1)), ins))
+    } else {
+        let vr = xa_air_h2l_fresh_l_loop(vid, uv);
+        let vn = head(vr);
+        let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, xa_air_h2l_st_src(st), attrs);
+        cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
+    }
 }
 
 /// Construct an unconditional AIR-L `jump` terminator forwarding SSA variable arguments.
@@ -1667,14 +2189,18 @@ pub fn xa_air_h2l_const_fixnum(opnd: Val, valtbl: Val, blocks: Val) -> Val {
             } else {
                 let b = head(def_site);
                 let i = head(def_inst);
-                if ((b >= 0) && (i >= 0)) {
-                    let blk = xa_air_v_blk_at(blocks, b);
-                    let inst = xa_air_v_inst_at(xa_air_blk_insts(blk), i);
-                    let iargs = xa_air_inst_args(inst);
-                    if (pairp(iargs) && al_eq(xa_air_v_op_tag(head(iargs)), sym("imm-i"))) {
-                        let n = xa_air_v_op_arg1(head(iargs));
-                        if (numberp(n) && (!f64p(n)) && al_truthy(&(xa_air_l_fixnum_fits(n)))) {
-                            cons(true, n)
+                if ((b >= 0) && (b < blocks.len()) && (i >= 0)) {
+                    let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+                    if (i < insts.len()) {
+                        let inst = al_vec_ref(insts, i);
+                        let iargs = (if vecp(inst) { inst[3] } else { xa_air_inst_args(inst) });
+                        if (pairp(iargs) && al_eq(xa_air_v_op_tag(head(iargs)), sym("imm-i"))) {
+                            let n = xa_air_v_op_arg1(head(iargs));
+                            if (numberp(n) && (!f64p(n)) && al_truthy(&(xa_air_l_fixnum_fits(n)))) {
+                                cons(true, n)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -3162,50 +3688,69 @@ pub fn xa_air_opt_h_filter_mv_fns(funcs: Val, acc: Val) -> Val {
     }
 }
 
+/// Populates dense predecessor vector `pv` from `preds-m` over `0..nb-1`.
+// local
+// !unique: pv: !vec, -> !vec
+fn xa_air_opt_idom_pv_loop(preds_m: Val, b: i64, nb: i64, pv: Vec<Val>) -> Vec<Val> {
+    if (b >= nb) {
+        pv
+    } else {
+        xa_air_opt_idom_pv_loop(preds_m, al_wrap((b + 1)), nb, vec_set(pv, b, preds_m.get(b)))
+    }
+}
+
 /// Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
-/// Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+/// Modes: `0` intersect, `1` merge remaining preds, `2` find first processed pred, `3` next RPO block (single-pred fast path).
 // local
 // !unique: idv: !i64-vec, -> !i64-vec
-fn xa_air_opt_idom_d_step(mode: Val, rpo: Val, preds_m: Val, nb: i64, b: i64, ps: Val, cur: i64, f1: i64, f2: i64, idv: Vec<i64>, rnv: Val) -> Vec<i64> {
-    if al_eq(mode, sym("int")) {
+fn xa_air_opt_idom_d_step(mode: i64, rpo: Val, pv: Vec<Val>, nb: i64, b: i64, ps: Val, cur: i64, f1: i64, f2: i64, idv: Vec<i64>, rnv: Vec<i64>) -> Vec<i64> {
+    if (mode == 0) {
         if (f1 == f2) {
-            xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, ps, f1, 0, 0, idv, rnv)
+            xa_air_opt_idom_d_step(1, rpo, pv, nb, b, ps, f1, 0, 0, idv, rnv)
         } else if (al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2)) {
-            xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, ps, cur, al_vec_ref(idv, f1), f2, idv, rnv)
+            xa_air_opt_idom_d_step(0, rpo, pv, nb, b, ps, cur, al_vec_ref(idv, f1), f2, idv, rnv)
         } else {
-            xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, ps, cur, f1, al_vec_ref(idv, f2), idv, rnv)
+            xa_air_opt_idom_d_step(0, rpo, pv, nb, b, ps, cur, f1, al_vec_ref(idv, f2), idv, rnv)
         }
-    } else if al_eq(mode, sym("mrg")) {
+    } else if (mode == 1) {
         if ps.is_none() {
             if (al_vec_ref(idv, b) == cur) {
-                xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+                xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, idv, rnv)
             } else {
-                xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, i64_vec_set(i64_vec_set(idv, b, cur), nb, 1), rnv)
+                xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, i64_vec_set(i64_vec_set(idv, b, cur), nb, 1), rnv)
             }
         } else {
             let p = head(ps);
             if (al_vec_ref(idv, p) < 0) {
-                xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, tail(ps), cur, 0, 0, idv, rnv)
+                xa_air_opt_idom_d_step(1, rpo, pv, nb, b, tail(ps), cur, 0, 0, idv, rnv)
             } else {
-                xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, tail(ps), cur, p, cur, idv, rnv)
+                xa_air_opt_idom_d_step(0, rpo, pv, nb, b, tail(ps), cur, p, cur, idv, rnv)
             }
         }
-    } else if al_eq(mode, sym("fst")) {
+    } else if (mode == 2) {
         if ps.is_none() {
-            xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+            xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, idv, rnv)
         } else if (al_vec_ref(idv, head(ps)) >= 0) {
-            xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, tail(ps), head(ps), 0, 0, idv, rnv)
+            xa_air_opt_idom_d_step(1, rpo, pv, nb, b, tail(ps), head(ps), 0, 0, idv, rnv)
         } else {
-            xa_air_opt_idom_d_step(sym("fst"), rpo, preds_m, nb, b, tail(ps), 0, 0, 0, idv, rnv)
+            xa_air_opt_idom_d_step(2, rpo, pv, nb, b, tail(ps), 0, 0, 0, idv, rnv)
         }
     } else if rpo.is_none() {
         idv
     } else {
         let nb0 = head(rpo);
-        if (nb0 == 0) {
-            xa_air_opt_idom_d_step(sym("blk"), tail(rpo), preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+        let ps0 = (if (nb0 == 0) { None } else { al_vec_ref(pv, nb0) });
+        if ps0.is_none() {
+            xa_air_opt_idom_d_step(3, tail(rpo), pv, nb, 0, None, 0, 0, 0, idv, rnv)
+        } else if tail(ps0).is_none() {
+            let p0 = head(ps0);
+            if ((al_vec_ref(idv, p0) < 0) || (al_vec_ref(idv, nb0) == p0)) {
+                xa_air_opt_idom_d_step(3, tail(rpo), pv, nb, 0, None, 0, 0, 0, idv, rnv)
+            } else {
+                xa_air_opt_idom_d_step(3, tail(rpo), pv, nb, 0, None, 0, 0, 0, i64_vec_set(i64_vec_set(idv, nb0, p0), nb, 1), rnv)
+            }
         } else {
-            xa_air_opt_idom_d_step(sym("fst"), tail(rpo), preds_m, nb, nb0, preds_m.get(nb0), 0, 0, 0, idv, rnv)
+            xa_air_opt_idom_d_step(2, tail(rpo), pv, nb, nb0, ps0, 0, 0, 0, idv, rnv)
         }
     }
 }
@@ -3213,12 +3758,12 @@ fn xa_air_opt_idom_d_step(mode: Val, rpo: Val, preds_m: Val, nb: i64, b: i64, ps
 /// Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag).
 // local
 // !unique: idv: !i64-vec, -> !i64-vec
-fn xa_air_opt_idom_d_fix(rpo: Val, preds_m: Val, nb: i64, idv: Vec<i64>, rnv: Val) -> Vec<i64> {
-    let v1: Vec<i64> = xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, i64_vec_set(idv, nb, 0), rnv); // !unique
+fn xa_air_opt_idom_d_fix(rpo: Val, pv: Vec<Val>, nb: i64, idv: Vec<i64>, rnv: Vec<i64>) -> Vec<i64> {
+    let v1: Vec<i64> = xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, i64_vec_set(idv, nb, 0), rnv); // !unique
     if (al_vec_ref(v1, nb) == 0) {
         v1
     } else {
-        xa_air_opt_idom_d_fix(rpo, preds_m, nb, v1, rnv)
+        xa_air_opt_idom_d_fix(rpo, pv, nb, v1, rnv)
     }
 }
 
@@ -3238,7 +3783,526 @@ fn xa_air_opt_idom_d_tomap(rpo: Val, idv: Val, m: HashMap<Val, Val>) -> HashMap<
 /// Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
 // !unique: -> !map
 pub fn xa_air_opt_idom_dense(rpo: Val, preds_m: Val, nb: i64, rnv: Val) -> HashMap<Val, Val> {
-    let idv: Vec<i64> = xa_air_opt_idom_d_fix(rpo, preds_m, nb, i64_vec_set(vec![-1; (al_wrap((nb + 1))) as usize], 0, 0), rnv); // !unique
-    xa_air_opt_idom_d_tomap(rpo, idv, HashMap::new())
+    if rpo.is_none() {
+        HashMap::new()
+    } else if (tail(rpo).is_none() && (head(rpo) == 0)) {
+        map_put(HashMap::new(), 0, 0)
+    } else {
+        let pv = xa_air_opt_idom_pv_loop(preds_m, 0, nb, xa_air_mk_vec_fill(nb, None));
+        let idv: Vec<i64> = xa_air_opt_idom_d_fix(rpo, pv, nb, i64_vec_set(vec![-1; (al_wrap((nb + 1))) as usize], 0, 0), rnv); // !unique
+        xa_air_opt_idom_d_tomap(rpo, idv, HashMap::new())
+    }
+}
+
+/// True when every successor in `ss` has strictly greater RPO rank than `ru`.
+// local
+fn xa_air_wproof_dag_succs_p(ss: Val, ru: i64, rnv: Vec<i64>) -> bool {
+    if ss.is_none() {
+        true
+    } else if (al_vec_ref(rnv, head(ss)) <= ru) {
+        None
+    } else {
+        xa_air_wproof_dag_succs_p(tail(ss), ru, rnv)
+    }
+}
+
+/// True when the reachable subgraph of `sm` is a DAG under RPO rank vector `rnv`.
+pub fn xa_air_wproof_dag_p(sm: Vec<Val>, rnv: Vec<i64>, b: i64, nb: i64) -> bool {
+    if (b >= nb) {
+        true
+    } else {
+        let ru = al_vec_ref(rnv, b);
+        if ((ru >= 0) && (!(al_truthy(&(xa_air_wproof_dag_succs_p(al_vec_ref(sm, b), ru, rnv)))))) {
+            None
+        } else {
+            xa_air_wproof_dag_p(sm, rnv, al_wrap((b + 1)), nb)
+        }
+    }
+}
+
+/// Analysis record of an AIR-H function with optional RPO and dominators plus slot 11 DAG RPO rank vector.
+pub fn xa_air_wproof_h_info_opts(fn_: Val, need_rpo: Val, need_idom: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let valtbl = xa_air_fn_valtbl(fn_);
+    let subst = xa_air_wproof_subst_of(fn_);
+    let lenof = xa_air_wproof_scan_lenof_blks(blocks, 0, nb, valtbl, subst, HashMap::new());
+    let blkidx = xa_air_fn_blkidx(fn_);
+    if (nb > xa_air_opt_dense_cap()) {
+        let cr = xa_air_opt_blks_cfg_rpo(blocks, blkidx);
+        let preds = nth(2, nth(0, cr));
+        vec![
+            fn_,
+            blocks,
+            valtbl,
+            subst,
+            lenof,
+            preds,
+            nth(1, cr),
+            nth(3, cr),
+            -1,
+            HashMap::new(),
+            xa_air_wproof_succs_v(preds, 0, nb, xa_air_mk_vec_fill(nb, None)),
+            None
+        ]
+    } else {
+        let has_hnd = xa_air_opt_has_handler_p(blocks, 0, nb);
+        let sp = xa_air_opt_pri_loop(blocks, al_wrap((nb - 1)), blkidx, has_hnd, None, HashMap::new());
+        let preds = tail(sp);
+        let sm = head(sp);
+        let rpo = xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, sm);
+        let rnv = xa_air_opt_rpo_rank(rpo, nb);
+        let idom = (if al_truthy(&(need_idom)) { xa_air_opt_idom_dense(rpo, preds, nb, rnv) } else { None });
+        let dag_rnv = (if al_truthy(&(xa_air_wproof_dag_p(sm, rnv, 0, nb))) { rnv } else { None });
+        vec![
+            fn_,
+            blocks,
+            valtbl,
+            subst,
+            lenof,
+            preds,
+            (if al_truthy(&(need_rpo)) { rpo } else { None }),
+            idom,
+            -1,
+            HashMap::new(),
+            sm,
+            dag_rnv
+        ]
+    }
+}
+
+/// Collect `!map` of function names that load a `__struct_*` constant.
+// !unique: acc: !map, -> !map
+pub fn xa_air_wproof_struct_set(fns: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        xa_air_wproof_struct_set(tail(fns), if al_truthy(&(xa_air_wproof_struct_fn_p(fn_))) {
+            map_put(acc, xa_air_fn_name(fn_), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Role bitmask over `insts[i..n)`: bit 1 call to `names`, bit 2 len-src, bit 4 shape-src, bit 8 call to `sfs-m`/clo.
+// local
+fn xa_air_wproof_role_insts(insts: Val, i: i64, n: i64, names: Val, sfs_m: Val, has_st: Val, mask: i64) -> i64 {
+    if ((i >= n) || (mask == (if al_truthy(&(has_st)) { 15 } else { 3 }))) {
+        mask
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op0 = xa_air_inst_op(ins);
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        let args = xa_air_inst_args(ins);
+        let is_dir = ((op == "call") || (op == "call.u"));
+        let cn = (if al_truthy(&(is_dir)) { xa_air_v_callee_name(args) } else { None });
+        let is_clo = (op == "call.clo");
+        let m1 = if ((!((mask & 1) == 0)) ||
+                al_truthy(&(is_clo)) ||
+                (stringp(cn) && al_truthy(&(xa_sb_has_p(cn, names))))) {
+            (mask | 1)
+        } else {
+            mask
+        };
+        let m2 = if ((!((m1 & 2) == 0)) ||
+                (op == "h.num.eq") ||
+                (op == "h.vec.new") ||
+                ((op == "call.rt") &&
+                    pairp(args) &&
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+                    al_truthy(&(xa_air_wproof_make_rt_p(xa_air_v_op_arg1(head(args)).to_string()))))) {
+            (m1 | 2)
+        } else {
+            m1
+        };
+        let m3 = if (al_truthy(&(has_st)) &&
+                ((m2 & 4) == 0) &&
+                ((op == "l.tag") ||
+                    (op == "h.is") ||
+                    (op == "l.eq") ||
+                    (op == "h.fx.eq") ||
+                    (op == "h.eq") ||
+                    (op == "h.vec.new"))) {
+            (m2 | 4)
+        } else {
+            m2
+        };
+        let m4 = if (al_truthy(&(has_st)) &&
+                ((m3 & 8) == 0) &&
+                (al_truthy(&(is_clo)) || (stringp(cn) && sfs_m.contains_key(cn)))) {
+            (m3 | 8)
+        } else {
+            m3
+        };
+        xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m4)
+    }
+}
+
+/// Role bitmask over blocks `b..nb-1` for Stage-A selective finalization.
+// local
+fn xa_air_wproof_role_blks(blocks: Val, b: i64, nb: i64, names: Val, sfs_m: Val, has_st: Val, mask: i64) -> i64 {
+    if ((b >= nb) || (mask == (if al_truthy(&(has_st)) { 15 } else { 3 }))) {
+        mask
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let top = if term.is_none() {
+            ""
+        } else {
+            {
+                let o = xa_air_term_op(term);
+                if stringp(o) {
+                    o
+                } else {
+                    o.to_string()
+                }
+            }
+        };
+        let is_dir = ((top == "tailcall") || (top == "tailcall.u"));
+        let cn = (if al_truthy(&(is_dir)) { xa_air_v_callee_name(xa_air_term_args(term)) } else { None });
+        let is_clo = (top == "tailcall.clo");
+        let m0 = if ((!((mask & 1) == 0)) ||
+                al_truthy(&(is_clo)) ||
+                (stringp(cn) && al_truthy(&(xa_sb_has_p(cn, names))))) {
+            (mask | 1)
+        } else {
+            mask
+        };
+        let m1 = if (al_truthy(&(has_st)) &&
+                ((m0 & 8) == 0) &&
+                (al_truthy(&(is_clo)) || (stringp(cn) && sfs_m.contains_key(cn)))) {
+            (m0 | 8)
+        } else {
+            m0
+        };
+        let insts = xa_air_blk_insts(blk);
+        xa_air_wproof_role_blks(blocks, al_wrap((b + 1)), nb, names, sfs_m, has_st, xa_air_wproof_role_insts(insts, 0, insts.len(), names, sfs_m, has_st, m1))
+    }
+}
+
+/// Partition `fns` into `(list stage-a-fns wcaller-names sfunc-names)` for Stage-A selective wproof finalization.
+pub fn xa_air_wproof_stage_a_split(fns: Val, names: Val, sfs_m: Val, has_st: Val, stg: Val, wcs: Val, sfs: Val) -> Val {
+    if fns.is_none() {
+        vec![reverse(stg), reverse(wcs), reverse(sfs)]
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        let blks = xa_air_fn_blocks(fn_);
+        let role = xa_air_wproof_role_blks(blks, 0, blks.len(), names, sfs_m, has_st, 0);
+        let is_wc = (
+            ((!((role & 1) == 0)) && (!((role & 2) == 0))) ||
+            ((!((role & 8) == 0)) && (!((role & 4) == 0)))
+        );
+        let is_sf = (if al_truthy(&(has_st)) { sfs_m.contains_key(nm) } else { None });
+        xa_air_wproof_stage_a_split(tail(fns), names, sfs_m, has_st, (if (al_truthy(&(is_wc)) || al_truthy(&(is_sf))) { cons(fn_, stg) } else { stg }), (if al_truthy(&(is_wc)) { cons(nm, wcs) } else { wcs }), (if al_truthy(&(is_sf)) { cons(nm, sfs) } else { sfs }))
+    }
+}
+
+/// True when `insts[i..)` holds a direct `call` or a `call.clo` that AIR-H opt may devirtualize into `call`.
+// local
+fn xa_air_wproof_has_call_or_clo_p(insts: Val, i: i64) -> bool {
+    if (i >= insts.len()) {
+        None
+    } else {
+        let o0 = xa_air_inst_op(al_vec_ref(insts, i));
+        let o = (if stringp(o0) { o0 } else { o0.to_string() });
+        if ((o == "call") || (o == "call.clo")) {
+            true
+        } else {
+            xa_air_wproof_has_call_or_clo_p(insts, al_wrap((i + 1)))
+        }
+    }
+}
+
+/// True when `blocks[b..)` holds a `loop-header`, a direct `call`, or a devirtualizable `call.clo`.
+pub fn xa_air_wproof_has_loop_or_clo_p(blocks: Val, b: i64) -> bool {
+    if (b >= blocks.len()) {
+        None
+    } else if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "loop-header"))) {
+        true
+    } else if al_truthy(&(xa_air_wproof_has_call_or_clo_p(xa_air_blk_insts(al_vec_ref(blocks, b)), 0))) {
+        true
+    } else {
+        xa_air_wproof_has_loop_or_clo_p(blocks, al_wrap((b + 1)))
+    }
+}
+
+/// Map functions of `fns` by name into `!map` `acc`.
+// !unique: acc: !map, -> !map
+pub fn xa_air_wproof_fn_map_u(fns: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if fns.is_none() {
+        acc
+    } else {
+        xa_air_wproof_fn_map_u(tail(fns), map_put(acc, xa_air_fn_name(head(fns)), head(fns)))
+    }
+}
+
+/// Add functions of `fns` by name into persistent map `acc`.
+pub fn xa_air_wproof_fn_map_add(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        xa_air_wproof_fn_map_add(tail(fns), map_put(acc, xa_air_fn_name(head(fns)), head(fns)))
+    }
+}
+
+/// Collect functions named in `ks` from `fm` that are not yet in `fin-m`, have a free twin name in `fm`, and may satisfy `loop-kernel-p`.
+pub fn xa_air_wproof_pick_cands(ks: Val, fm: Val, fin_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(ks);
+        let fn_ = if (fin_m.contains_key(k) || fm.contains_key(xa_air_wproof_twin_name(k))) {
+            None
+        } else {
+            fm.get(k)
+        };
+        xa_air_wproof_pick_cands(tail(ks), fm, fin_m, if ((!fn_.is_none()) &&
+                al_truthy(&(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn_), "loop-opt"))) &&
+                al_truthy(&(xa_air_wproof_has_loop_or_clo_p(xa_air_fn_blocks(fn_), 0)))) {
+            cons(fn_, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Drop keys of `ks` whose twin name is already taken in module map `fm0`.
+pub fn xa_air_wproof_free_keys(ks: Val, fm0: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_wproof_free_keys(tail(ks), fm0, (if fm0.contains_key(xa_air_wproof_twin_name(head(ks))) { acc } else { cons(head(ks), acc) }))
+    }
+}
+
+/// Replace every function in `fns` whose name appears in `fin-m` with its finalized record, preserving order.
+pub fn xa_air_wproof_merge_final(fns: Val, fin_m: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let hit = fin_m.get(xa_air_fn_name(fn_));
+        xa_air_wproof_merge_final(tail(fns), fin_m, cons((if hit.is_none() { fn_ } else { hit }), acc))
+    }
+}
+
+/// Collect functions in `fns` not yet finalized in `fin-m`, preserving order.
+pub fn xa_air_wproof_unfinalized(fns: Val, fin_m: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        xa_air_wproof_unfinalized(tail(fns), fin_m, (if fin_m.contains_key(xa_air_fn_name(fn_)) { acc } else { cons(fn_, acc) }))
+    }
+}
+
+/// Look up each name in `ks` inside `fin-m`, preserving order.
+pub fn xa_air_wproof_lookup_fns(ks: Val, fin_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = fin_m.get(head(ks));
+        xa_air_wproof_lookup_fns(tail(ks), fin_m, (if fn_.is_none() { acc } else { cons(fn_, acc) }))
+    }
+}
+
+/// Extend cached site list `sl-m` (caller -> t) with any twin in `tw` not yet analyzed, returning list `sl`.
+pub fn xa_air_wproof_sl_add_twins(ks: Val, fm: Val, nm: Val, sl_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        if sl_m.contains_key(k) {
+            xa_air_wproof_sl_add_twins(tail(ks), fm, nm, sl_m, acc)
+        } else {
+            let fn_ = fm.get(k);
+            xa_air_wproof_sl_add_twins(tail(ks), fm, nm, map_put(sl_m, k, true), (if fn_.is_none() { acc } else { cons(cons(k, xa_air_wproof_fn_sites(fn_, fm, nm)), acc) }))
+        }
+    }
+}
+
+/// Build `(name -> t)` set of callers already present in site list `sl`.
+// !unique: m: !map, -> !map
+pub fn xa_air_wproof_sl_keys(sl: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if sl.is_none() {
+        m
+    } else {
+        xa_air_wproof_sl_keys(tail(sl), map_put(m, head(head(sl)), true))
+    }
+}
+
+/// True when SSA name `nm` starts with `"l_"` (may collide with H2L fresh names).
+// local
+fn xa_air_h2l_l_pfx_p(nm: Val) -> bool {
+    (stringp(nm) && ((nm.len() >= 2) && ((al_at(nm, 0) == 108) && (al_at(nm, 1) == 95))))
+}
+
+/// True when any destination in `dsts` starts with `"l_"`.
+// local
+fn xa_air_h2l_dsts_l_pfx_p(dsts: Val) -> bool {
+    if dsts.is_none() {
+        None
+    } else if al_truthy(&(xa_air_h2l_l_pfx_p(head(head(dsts))))) {
+        true
+    } else {
+        xa_air_h2l_dsts_l_pfx_p(tail(dsts))
+    }
+}
+
+/// Fused in-place `!map` H2L metadata seeder over `blocks[0..nb)` (plus `fparams`): populates `subst` and `localf`
+/// via `!map` with zero HAMT spine copies and tracks `has-f64` (bit 1), `has-claim` (bit 2), and `has-l-pfx` (bit 4).
+// !unique: subst: !map, localf: !map
+pub fn xa_air_h2l_seed_blks_u(blocks: Val, b: i64, nb: i64, bparams: Val, insts: Val, i: i64, ni: i64, subst: HashMap<Val, Val>, kind_map: Val, sites: Val, localf: HashMap<Val, Val>, flags: i64, data_map: Val) -> Val {
+    if pairp(bparams) {
+        let p = head(bparams);
+        let pn = head(p);
+        let pf = nth(2, p);
+        let pk = xa_air_h2l_extract_fact_kind(pf);
+        let f1 = (if (((flags & 1) == 0) && (pk == "f64")) { (flags | 1) } else { flags });
+        let f2 = if (((f1 & 2) == 0) && pairp(pf) && al_truthy(&(xa_air_wproof_facts_claim_p(pf)))) {
+            (f1 | 2)
+        } else {
+            f1
+        };
+        let f3 = (if (((f2 & 4) == 0) && al_truthy(&(xa_air_h2l_l_pfx_p(pn)))) { (f2 | 4) } else { f2 });
+        xa_air_h2l_seed_blks_u(blocks, b, nb, tail(bparams), insts, i, ni, subst, (if pk.is_none() { kind_map } else { map_put(kind_map, pn, pk) }), sites, localf, f3, data_map)
+    } else if (i < ni) {
+        let ins = al_vec_ref(insts, i);
+        let isv = vecp(ins);
+        let dsts = (if al_truthy(&(isv)) { ins[1] } else { xa_air_inst_dsts(ins) });
+        let facts = (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) });
+        let f0 = if (((flags & 2) == 0) && pairp(facts) && al_truthy(&(xa_air_wproof_facts_claim_p(facts)))) {
+            (flags | 2)
+        } else {
+            flags
+        };
+        if (dsts.is_none() || (!tail(dsts).is_none())) {
+            let fl = if (pairp(dsts) && ((f0 & 4) == 0) && al_truthy(&(xa_air_h2l_dsts_l_pfx_p(dsts)))) {
+                (f0 | 4)
+            } else {
+                f0
+            };
+            xa_air_h2l_seed_blks_u(blocks, b, nb, None, insts, al_wrap((i + 1)), ni, subst, kind_map, sites, localf, fl, data_map)
+        } else {
+            let dnm = head(head(dsts));
+            let op0 = (if al_truthy(&(isv)) { ins[2] } else { xa_air_inst_op(ins) });
+            let op = (if stringp(op0) { op0 } else { op0.to_string() });
+            let args = (if al_truthy(&(isv)) { ins[3] } else { xa_air_inst_args(ins) });
+            let ns: HashMap<Val, Val> = (if ((op == "h.refine") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { if al_truthy(&(xa_air_h2l_refine_narrows_p(args, kind_map))) {
+                subst
+            } else {
+                map_put(subst, dnm, xa_air_v_op_arg1(head(args)))
+            } } else { (if ((op == "h.check") && pairp(tail(args)) && al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) { map_put(subst, dnm, xa_air_v_op_arg1(nth(1, args))) } else { subst }) }); // !unique
+            let ik = xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map);
+            let nkm = (if ik.is_none() { kind_map } else { map_put(kind_map, dnm, ik) });
+            let is_unb = (op == "h.f64.unbox");
+            let nl: HashMap<Val, Val> = (if al_truthy(&(is_unb)) { map_put(localf, dnm, al_wrap((b - 1))) } else { localf }); // !unique
+            let is_fs = xa_air_h2l_f64_site_p(op, args);
+            let nsites = (if al_truthy(&(is_fs)) { cons(cons(al_wrap((b - 1)), ins), sites) } else { sites });
+            let f1 = if (((f0 & 1) == 0) && (al_truthy(&(is_fs)) || al_truthy(&(is_unb)) || (ik == "f64"))) {
+                (f0 | 1)
+            } else {
+                f0
+            };
+            let f2 = if (((f1 & 4) == 0) && (dnm.len() >= 2) && (al_at(dnm, 0) == 108) && (al_at(dnm, 1) == 95)) {
+                (f1 | 4)
+            } else {
+                f1
+            };
+            xa_air_h2l_seed_blks_u(blocks, b, nb, None, insts, al_wrap((i + 1)), ni, ns, nkm, nsites, nl, f2, data_map)
+        }
+    } else if (b >= nb) {
+        vec![
+            subst,
+            kind_map,
+            sites,
+            localf,
+            (!((flags & 1) == 0)),
+            (!((flags & 2) == 0)),
+            (!((flags & 4) == 0))
+        ]
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        xa_air_h2l_seed_blks_u(blocks, al_wrap((b + 1)), nb, xa_air_blk_params(blk), iv, 0, iv.len(), subst, kind_map, sites, localf, flags, data_map)
+    }
+}
+
+/// In-place `!map` terminator edge recorder matching `xa-air-h2l-rec-edge-args`.
+// local
+// !unique: emap: !map, -> !map
+fn xa_air_h2l_rec_edge_u(ops: Val, b: i64, emap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ops.is_none() {
+        emap
+    } else {
+        let opnd = head(ops);
+        if al_eq(xa_air_v_op_tag(opnd), sym("blk-ref")) {
+            let tname = nth(1, opnd);
+            xa_air_h2l_rec_edge_u(tail(ops), b, map_put(emap, tname, cons(cons(b, nth(2, opnd)), emap.get(tname))))
+        } else if (pairp(opnd) && al_eq(head(opnd), sym("sw-arm"))) {
+            xa_air_h2l_rec_edge_u(cons(nth(2, opnd), tail(ops)), b, emap)
+        } else {
+            xa_air_h2l_rec_edge_u(tail(ops), b, emap)
+        }
+    }
+}
+
+/// In-place `!map` instruction block-ref collector matching `xa-air-h2l-mark-inst-blkrefs`.
+// local
+// !unique: acc: !map, -> !map
+fn xa_air_h2l_mark_refs_u(ops: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ops.is_none() {
+        acc
+    } else {
+        let o = head(ops);
+        let tag = (if pairp(o) { head(o) } else { None });
+        if al_eq(tag, sym("blk-ref")) {
+            xa_air_h2l_mark_refs_u(tail(ops), map_put(acc, head(tail(o)), true))
+        } else if al_eq(tag, sym("sw-arm")) {
+            xa_air_h2l_mark_refs_u(cons(nth(2, o), tail(ops)), acc)
+        } else {
+            xa_air_h2l_mark_refs_u(tail(ops), acc)
+        }
+    }
+}
+
+/// Fused in-place `!map` H2L metadata scanner collecting `((emap . irefs) region cls)` with zero HAMT spine copies.
+// !unique: emap: !map, irefs: !map
+pub fn xa_air_h2l_scan_meta_u(blocks: Val, b: i64, nb: i64, insts: Val, i: i64, ni: i64, subst: Val, valtbl: Val, emap: HashMap<Val, Val>, irefs: HashMap<Val, Val>, region: Val, cls: Val) -> Val {
+    if (i < ni) {
+        let ins = al_vec_ref(insts, i);
+        let isv = vecp(ins);
+        let op0 = (if al_truthy(&(isv)) { ins[2] } else { xa_air_inst_op(ins) });
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        let args = (if al_truthy(&(isv)) { ins[3] } else { xa_air_inst_args(ins) });
+        let next_refs: HashMap<Val, Val> = xa_air_h2l_mark_refs_u(args, irefs); // !unique
+        let next_region = if al_truthy(&(region)) {
+            region
+        } else {
+            (
+                (op == "h.arena.enter") ||
+                ((op == "h.arena.exit") || ((op == "h.catch.enter") || (op == "h.catch.exit")))
+            )
+        };
+        let next_cls = (if (al_truthy(&(next_region)) || (next_refs.len() > 0)) { sym("none") } else { (if al_eq(cls, sym("fbip")) { cls } else { (if al_truthy(&(xa_air_h2l_vs_fbip_p(op, args))) { sym("fbip") } else { (if (al_eq(cls, sym("none")) &&
+            ((!(xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)).is_none()) ||
+                (!(xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks)).is_none()))) { sym("ok") } else { cls }) }) }) });
+        xa_air_h2l_scan_meta_u(blocks, b, nb, insts, al_wrap((i + 1)), ni, subst, valtbl, emap, next_refs, next_region, next_cls)
+    } else if (b >= nb) {
+        vec![cons(emap, irefs), region, cls]
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let iv = xa_air_blk_insts(blk);
+        let nemap: HashMap<Val, Val> = (if term.is_none() { emap } else { xa_air_h2l_rec_edge_u(xa_air_term_args(term), b, emap) }); // !unique
+        xa_air_h2l_scan_meta_u(blocks, al_wrap((b + 1)), nb, iv, 0, iv.len(), subst, valtbl, nemap, irefs, if al_truthy(&(region)) {
+            region
+        } else {
+            xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")
+        }, cls)
+    }
 }
 

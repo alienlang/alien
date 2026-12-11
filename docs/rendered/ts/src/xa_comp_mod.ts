@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 243 fns, 0 structs | 16 effectful]
+// [Alien pure view (ts) | 248 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -8,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +39,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2078,6 +2079,49 @@ function xaParPackStrWord(s: unknown, lo: unknown, hi: unknown, shift: unknown, 
   }
 }
 
+/** Count total packed `i64-vec` words in reversed code accumulator `cacc` with zero allocations. */
+// local
+function xaParCountCacc(cacc: unknown, acc: bigint): bigint {
+  if ((cacc === null)) {
+    return acc;
+  } else {
+    const el = head(cacc);
+    return xaParCountCacc(tail(cacc), al_wrap((acc + (stringp(el) ? al_wrap(al_div(al_wrap((al_len(el) + 5n)), 6n)) : 1n))));
+  }
+}
+
+/** Fill `!i64-vec` `out` in reverse from `dst` downward for string bytes `[0, pos)` of `s`, then resume `xa-par-fill-cacc`. */
+// local
+/** @unique out: !i64-vec */
+function xaParFillStr(s: unknown, pos: bigint, cacc: unknown, revIdx: bigint, dst: bigint, out: bigint[], relsFwd: unknown): unknown {
+  if ((pos <= 0n)) {
+    return xaParFillCacc(cacc, revIdx, dst, out, relsFwd);
+  } else {
+    const k = ((pos >= 6n) ? 6n : pos);
+    const lo = al_wrap((pos - k));
+    const w = xaParPackStrWord(s, lo, pos, 0n, al_wrap((k << 56n)));
+    return xaParFillStr(s, lo, cacc, al_wrap((revIdx + 1n)), al_wrap((dst - 1n)), i64VecSet(out, dst, w), relsFwd);
+  }
+}
+
+/** Fill `!i64-vec` `out` in place from `dst` downward while collecting indexed relocations in `rels-fwd`. */
+// local
+/** @unique out: !i64-vec */
+function xaParFillCacc(cacc: unknown, revIdx: bigint, dst: bigint, out: bigint[], relsFwd: unknown): unknown {
+  if ((cacc === null)) {
+    return [revIdx, out, relsFwd];
+  } else {
+    const el = head(cacc);
+    if (pairp(el)) {
+      return xaParFillCacc(tail(cacc), al_wrap((revIdx + 1n)), al_wrap((dst - 1n)), out, cons(cons(revIdx, el), relsFwd));
+    } else if (stringp(el)) {
+      return xaParFillStr(el, al_len(el), tail(cacc), revIdx, dst, out, relsFwd);
+    } else {
+      return xaParFillCacc(tail(cacc), al_wrap((revIdx + 1n)), al_wrap((dst - 1n)), i64VecSet(out, dst, el), relsFwd);
+    }
+  }
+}
+
 /** Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`. */
 // local
 function xaParPackStr(s: unknown, pos: unknown, cacc: unknown, revIdx: unknown, pkFwd: unknown, relsFwd: unknown): unknown {
@@ -2093,7 +2137,14 @@ function xaParPackStr(s: unknown, pos: unknown, cacc: unknown, revIdx: unknown, 
 
 /** Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer. */
 export function xaParPackCacc(cacc: unknown, revIdx: unknown, pkFwd: unknown, relsFwd: unknown): unknown {
-  if ((cacc === null)) {
+  if (((revIdx === 0n) && (pkFwd === null) && (relsFwd === null))) {
+    const total = xaParCountCacc(cacc, 0n);
+    if ((total === 0n)) {
+      return [0n, new Array(al_idx(0n)).fill(0n), null];
+    } else {
+      return xaParFillCacc(cacc, 0n, al_wrap((total - 1n)), new Array(al_idx(total)).fill(0n), null);
+    }
+  } else if ((cacc === null)) {
     return [revIdx, [...pkFwd], relsFwd];
   } else {
     const el = head(cacc);
@@ -2215,35 +2266,15 @@ export function xaParPreinternCaseCls(cls: unknown, mod: unknown, stk: unknown):
 }
 
 /**
- * Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
- * so comparing the head symbol with `eq` matches the downcased-name test without building strings).
+ * Pre-intern one node directly along list spines, skipping symbol/fixnum heads with zero stack consing while
+ * preserving exact left-to-right literal intern order.
  */
-export function xaParPreinternHead(hd: unknown): unknown {
-  if (al_eq(hd, sym("quote"))) {
-    return 1n;
-  } else if (al_eq(hd, sym("case"))) {
-    return 2n;
-  } else {
-    return 0n;
-  }
-}
-
-/** Pre-intern one node; descend into its left child without consing it onto the traversal stack. */
 export function xaParPreinternNode(cur: unknown, rem: unknown, mod: unknown): unknown {
-  if (stringp(cur)) {
-    return xaParPreinternLoop(rem, tail(xaCmodInternStr(cur, mod)));
-  } else if (numberp(cur)) {
-    if (al_truthy(xaFixnumFits(cur))) {
-      return xaParPreinternLoop(rem, mod);
-    } else {
-      return xaParPreinternLoop(rem, tail(xaCmodInternBig(al_str(cur), mod)));
-    }
-  } else if (pairp(cur)) {
+  if (pairp(cur)) {
     const hd = head(cur);
     const tl = tail(cur);
-    const name = xaParPreinternHead(hd);
-    if ((name === 1n)) {
-      return xaParPreinternLoop(rem, (
+    if (al_eq(hd, sym("quote"))) {
+      const m1 = (
         pairp(tl)
           ? (() => {
             const qv = head(tl);
@@ -2262,17 +2293,72 @@ export function xaParPreinternNode(cur: unknown, rem: unknown, mod: unknown): un
             }
           })()
           : mod
-      ));
-    } else if (((name === 2n) && pairp(tl))) {
+      );
+      if ((rem === null)) {
+        return m1;
+      } else {
+        return xaParPreinternNode(head(rem), tail(rem), m1);
+      }
+    } else if ((al_eq(hd, sym("case")) && pairp(tl))) {
       const pr = xaParPreinternCaseCls(tail(tl), mod, cons(head(tl), rem));
       return xaParPreinternLoop(tail(pr), head(pr));
+    } else if (pairp(hd)) {
+      return xaParPreinternNode(hd, ((tl === null) ? rem : cons(tl, rem)), mod);
+    } else if ((symbolp(hd) || (hd === null))) {
+      if ((!(tl === null))) {
+        return xaParPreinternNode(tl, rem, mod);
+      } else if ((rem === null)) {
+        return mod;
+      } else {
+        return xaParPreinternNode(head(rem), tail(rem), mod);
+      }
+    } else if (stringp(hd)) {
+      const m1 = tail(xaCmodInternStr(hd, mod));
+      if ((!(tl === null))) {
+        return xaParPreinternNode(tl, rem, m1);
+      } else if ((rem === null)) {
+        return m1;
+      } else {
+        return xaParPreinternNode(head(rem), tail(rem), m1);
+      }
+    } else if (numberp(hd)) {
+      const m1 = (al_truthy(xaFixnumFits(hd)) ? mod : tail(xaCmodInternBig(al_str(hd), mod)));
+      if ((!(tl === null))) {
+        return xaParPreinternNode(tl, rem, m1);
+      } else if ((rem === null)) {
+        return m1;
+      } else {
+        return xaParPreinternNode(head(rem), tail(rem), m1);
+      }
+    } else if (vecp(hd)) {
+      return xaParPreinternLoop(xaParPushVec(hd, (al_len(hd) - 1n), ((tl === null) ? rem : cons(tl, rem))), mod);
+    } else if ((!(tl === null))) {
+      return xaParPreinternNode(tl, rem, mod);
+    } else if ((rem === null)) {
+      return mod;
     } else {
-      return xaParPreinternNode(hd, cons(tl, rem), mod);
+      return xaParPreinternNode(head(rem), tail(rem), mod);
+    }
+  } else if (stringp(cur)) {
+    const m1 = tail(xaCmodInternStr(cur, mod));
+    if ((rem === null)) {
+      return m1;
+    } else {
+      return xaParPreinternNode(head(rem), tail(rem), m1);
+    }
+  } else if (numberp(cur)) {
+    const m1 = (al_truthy(xaFixnumFits(cur)) ? mod : tail(xaCmodInternBig(al_str(cur), mod)));
+    if ((rem === null)) {
+      return m1;
+    } else {
+      return xaParPreinternNode(head(rem), tail(rem), m1);
     }
   } else if (vecp(cur)) {
     return xaParPreinternLoop(xaParPushVec(cur, (al_len(cur) - 1n), rem), mod);
+  } else if ((rem === null)) {
+    return mod;
   } else {
-    return xaParPreinternLoop(rem, mod);
+    return xaParPreinternNode(head(rem), tail(rem), mod);
   }
 }
 
@@ -4683,6 +4769,124 @@ export function xaUmacFchkOutL(stk: unknown, args: unknown, mid: unknown, am: un
       return xaUmacFchkOutL(rem, args, mid, am, hn, ctx, gm, b1);
     } else {
       return null;
+    }
+  }
+}
+
+/** Build symbol-keyed `!map` `csym` from candidate map key list `ks` (lowercase symbol -> lowercase name string). */
+/** @unique acc: !map, -> !map */
+export function xaUmacCmapSyms(ks: unknown, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaUmacCmapSyms(tail(ks), mapPut(acc, stringToSymbol(head(ks)), head(ks)));
+  }
+}
+
+/** Direct-spine candidate symbol collector caching lowercase non-candidate symbols as `0` in `!map` `csym`. */
+// local
+/** @unique csym: !map */
+function xaUmacSymsInWalk(forms: unknown, cmap: unknown, dups: unknown, x: unknown, stk: unknown, csym: ReadonlyMap<unknown, unknown>, out: unknown): unknown {
+  if (pairp(x)) {
+    const hd = head(x);
+    const tl = tail(x);
+    if (pairp(hd)) {
+      return xaUmacSymsInWalk(forms, cmap, dups, hd, ((tl === null) ? stk : cons(tl, stk)), csym, out);
+    } else if ((symbolp(hd) && (!(hd === null)))) {
+      const r0 = (csym.get(hd) ?? null);
+      if (al_eq(r0, 0n)) {
+        if ((!(tl === null))) {
+          return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, csym, out);
+        } else if (pairp(stk)) {
+          return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), csym, out);
+        } else {
+          return xaUmacSymsInNext(forms, cmap, dups, csym, out);
+        }
+      } else if ((!(r0 === null))) {
+        const o1 = cons(r0, out);
+        if ((!(tl === null))) {
+          return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, csym, o1);
+        } else if (pairp(stk)) {
+          return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), csym, o1);
+        } else {
+          return xaUmacSymsInNext(forms, cmap, dups, csym, o1);
+        }
+      } else {
+        const s = al_str(hd);
+        const up = xaStrHasUpperP(s, 0n, al_len(s));
+        const low = (al_truthy(up) ? stringDowncase(s) : s);
+        const hit = (al_truthy(up) ? xaSbHasP(low, cmap) : null);
+        const o1 = (al_truthy(hit) ? cons(low, out) : out);
+        const c1: ReadonlyMap<unknown, unknown> = mapPut(csym, hd, (al_truthy(hit) ? low : 0n)); // !unique
+        if ((!(tl === null))) {
+          return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, c1, o1);
+        } else if (pairp(stk)) {
+          return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), c1, o1);
+        } else {
+          return xaUmacSymsInNext(forms, cmap, dups, c1, o1);
+        }
+      }
+    } else if (vecp(hd)) {
+      return xaUmacSymsInWalk(forms, cmap, dups, ((tl === null) ? null : tl), xaUmacPushVec(hd, 0n, al_len(hd), stk), csym, out);
+    } else if ((!(tl === null))) {
+      return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, csym, out);
+    } else if (pairp(stk)) {
+      return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), csym, out);
+    } else {
+      return xaUmacSymsInNext(forms, cmap, dups, csym, out);
+    }
+  } else if ((symbolp(x) && (!(x === null)))) {
+    const r0 = (csym.get(x) ?? null);
+    if (al_eq(r0, 0n)) {
+      if (pairp(stk)) {
+        return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), csym, out);
+      } else {
+        return xaUmacSymsInNext(forms, cmap, dups, csym, out);
+      }
+    } else if ((!(r0 === null))) {
+      if (pairp(stk)) {
+        return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), csym, cons(r0, out));
+      } else {
+        return xaUmacSymsInNext(forms, cmap, dups, csym, cons(r0, out));
+      }
+    } else {
+      const s = al_str(x);
+      const up = xaStrHasUpperP(s, 0n, al_len(s));
+      const low = (al_truthy(up) ? stringDowncase(s) : s);
+      const hit = (al_truthy(up) ? xaSbHasP(low, cmap) : null);
+      const o1 = (al_truthy(hit) ? cons(low, out) : out);
+      const c1: ReadonlyMap<unknown, unknown> = mapPut(csym, x, (al_truthy(hit) ? low : 0n)); // !unique
+      if (pairp(stk)) {
+        return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), c1, o1);
+      } else {
+        return xaUmacSymsInNext(forms, cmap, dups, c1, o1);
+      }
+    }
+  } else if (vecp(x)) {
+    const s1 = xaUmacPushVec(x, 0n, al_len(x), stk);
+    if (pairp(s1)) {
+      return xaUmacSymsInWalk(forms, cmap, dups, head(s1), tail(s1), csym, out);
+    } else {
+      return xaUmacSymsInNext(forms, cmap, dups, csym, out);
+    }
+  } else if (pairp(stk)) {
+    return xaUmacSymsInWalk(forms, cmap, dups, head(stk), tail(stk), csym, out);
+  } else {
+    return xaUmacSymsInNext(forms, cmap, dups, csym, out);
+  }
+}
+
+/** Advance fused non-candidate symbol scan to the next non-prunable top-level form. */
+/** @unique csym: !map */
+export function xaUmacSymsInNext(forms: unknown, cmap: unknown, dups: unknown, csym: ReadonlyMap<unknown, unknown>, out: unknown): unknown {
+  if ((forms === null)) {
+    return out;
+  } else {
+    const f = head(forms);
+    if (al_truthy(xaUmacIsPrunableCandP(f, cmap, dups))) {
+      return xaUmacSymsInNext(tail(forms), cmap, dups, csym, out);
+    } else {
+      return xaUmacSymsInWalk(tail(forms), cmap, dups, f, null, csym, out);
     }
   }
 }

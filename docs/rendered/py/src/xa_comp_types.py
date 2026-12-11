@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -154,18 +154,27 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
         rem = tail(stk)
         if (pairp(test) and symbolp(head(test))):
             hn = str(head(test))
+            c0 = (al_at(hn, 0) if (al_len(hn) > 0) else 0)
             args = tail(test)
-            if ((al_truthy(truth) and al_equal(hn, "and")) or ((truth is None) and al_equal(hn, "or"))):
+            if ((al_truthy(truth) and al_num_eq(c0, 97) and al_equal(hn, "and")) or
+                ((truth is None) and al_num_eq(c0, 111) and al_equal(hn, "or"))):
                 return xa_typ_f64_test_vars(xa_typ_f64_push_tests(args, truth, rem), env, funs, mset, acc)
-            elif (not (xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth) is None)):
-                return xa_typ_f64_test_vars(rem, env, funs, mset, cons(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth), acc))
-            elif (pairp(args) and (tail(args) is None)):
-                name = xa_bi_name(hn)
+            elif ((al_num_eq(c0, 101) or al_num_eq(c0, 95)) and
+                pairp(args) and
+                pairp(tail(args)) and
+                (tail(tail(args)) is None)):
+                eqf = xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth)
+                return xa_typ_f64_test_vars(rem, env, funs, mset, (acc if (eqf is None) else cons(eqf, acc)))
+            elif (pairp(args) and
+                (tail(args) is None) and
+                (al_num_eq(c0, 110) or al_num_eq(c0, 102) or al_num_eq(c0, 105) or al_num_eq(c0, 95))):
+                is_al = (xa_bi_alias_p(hn) if al_num_eq(c0, 95) else None)
+                name = (xa_bi_name(hn) if al_truthy(is_al) else hn)
                 isnot = al_equal(name, "not")
                 tgt = (xa_typ_scalar_pred_fact(name, truth) if symbolp(head(args)) else None)
                 if (not (al_truthy(isnot) or al_truthy(tgt))):
                     return xa_typ_f64_test_vars(rem, env, funs, mset, acc)
-                elif ((not al_truthy(xa_bi_alias_p(hn))) and
+                elif ((not al_truthy(is_al)) and
                     (al_truthy(xa_sb_has_p(hn, env)) or al_truthy(xa_sb_has_p(hn, funs)))):
                     return xa_typ_f64_test_vars(rem, env, funs, mset, acc)
                 elif al_truthy(isnot):
@@ -1623,12 +1632,18 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                 return 1
             elif (al_equal(argc, 1) and al_truthy(xa_str_in(hn, "i64-vec-len", "i64-vec-sum"))):
                 return "i64-vec"
-            elif ((al_equal(argc, 2) and al_equal(hn, "i64-vec-ref")) or
-                (al_equal(argc, 3) and al_equal(hn, "i64-vec-set"))):
+            elif (al_equal(argc, 2) and al_equal(hn, "i64-vec-ref")):
                 if al_equal(idx, 0):
                     return "i64-vec"
                 else:
                     return 1
+            elif (al_equal(argc, 3) and al_equal(hn, "i64-vec-set")):
+                if al_equal(idx, 0):
+                    return "i64-vec"
+                elif al_equal(idx, 1):
+                    return 1
+                else:
+                    return "int"
             else:
                 ty = xa_typ_builtin_vec3_arg(hn, argc, idx)
                 if (ty is None):
@@ -1638,7 +1653,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
         elif al_equal(__xar_case_k, 117):
             ty = xa_typ_builtin_vec3_arg(hn, argc, idx)
             if (ty is None):
-                return 0
+                return xa_word_arg_type(hn, argc, idx)
             else:
                 return ty
         elif al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116):

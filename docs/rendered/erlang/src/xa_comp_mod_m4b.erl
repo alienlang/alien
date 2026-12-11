@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 218 fns, 0 structs | 21 effectful]
+% [Alien pure view (erlang) | 216 fns, 0 structs | 21 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_src_word/3, xa_qs_enc_atom/2, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_wproof_route/4, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_wproof_route/4, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4]).
 
 %% Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap.
 xa_qs_min_cells() ->
@@ -112,69 +112,39 @@ xa_qs_rewrite_ir(Ir, Lbls, Acc) ->
             )
     end.
 
-%% Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
-%% `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
-xa_qs_src_word(Lbl, Tag, St) ->
-    Hit = xa_sb_get_val(Lbl, al_at(St, 1)),
-    case (Hit =:= nil orelse Hit =:= []) of
-        true ->
-            Idx = al_at(St, 3),
-            _Chk = case (Idx >= 536870912) of
-                true -> error("xa-qs-src-word: source table index overflow");
-                false -> nil
-            end,
-            St1 = al_put(al_put(al_put(St, 1, xa_sb_put(Lbl, Idx, al_at(St, 1))), 2, al_cons(Lbl, al_at(St, 2))), 3, al_wrap((Idx + 1))),
-            al_cons((al_wrap((Idx bsl 3)) bor Tag), St1);
-        false -> al_cons((al_wrap((Hit bsl 3)) bor Tag), St)
-    end.
-
-%% Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
+%% Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
 % local
-xa_qs_wide_word(X, St) ->
-    Hit = maps:get(X, al_at(St, 4), nil),
-    case (not (Hit =:= nil orelse Hit =:= [])) of
-        true -> xa_qs_src_word(Hit, 2, St);
-        false ->
-            Wi = al_at(St, 6),
-            Lbl = xa_obj_sym("xqw_", Wi, al_at(St, 0)),
-            St1 = al_put(al_put(al_put(St, 4, al_put(al_at(St, 4), X, Lbl)), 5, al_cons(al_cons(Lbl, (X * 8)), al_at(St, 5))), 6, al_wrap((Wi + 1))),
-            xa_qs_src_word(Lbl, 2, St1)
-    end.
-
-%% Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
-xa_qs_enc_atom(X, St) ->
-    case (X =:= nil orelse X =:= []) of
-        true -> al_cons(7, St);
-        false -> case is_float(X) of
-            true -> Pr = xa_cmod_add_quote(X, al_at(St, 0)),
-            xa_qs_src_word(xa_obj_sym("xq_", al_car(Pr), al_cdr(Pr)), 2, al_put(St, 0, al_cdr(Pr)));
-            false -> case is_number(X) of
-                true -> case ((X >= -268435456) andalso (X =< 268435455)) of
-                    true -> W0 = al_wrap((X * 8)),
-                    al_cons(case (W0 < 0) of
-    true -> (W0 + 4294967296);
-    false -> W0
-end, St);
-                    false -> case al_truthy(xa_fixnum_fits(X)) of
-                        true -> xa_qs_wide_word(X, St);
-                        false -> Pr_1 = xa_cmod_intern_big(al_str(X), al_at(St, 0)),
-                        xa_qs_src_word(xa_obj_sym("xbig_", al_car(Pr_1), al_cdr(Pr_1)), 2, al_put(St, 0, al_cdr(Pr_1)))
-                    end
-                end;
-                false -> case is_list(X) of
-                    true -> case (al_len(X) =:= 0) of
-                        true -> xa_qs_src_word("rt_val_empty_str", 2, St);
+xa_qs_atom_info(X, Qmod, WideM, WideRev, Nwide) ->
+    case is_float(X) of
+        true -> Pr = xa_cmod_add_quote(X, Qmod),
+        [xa_obj_sym("xq_", al_car(Pr), al_cdr(Pr)), 2, al_cdr(Pr), WideM, WideRev, Nwide];
+        false -> case is_number(X) of
+            true -> case al_truthy(xa_fixnum_fits(X)) of
+                true ->
+                    Hit = maps:get(X, WideM, nil),
+                    case (not (Hit =:= nil orelse Hit =:= [])) of
+                        true -> [Hit, 2, Qmod, WideM, WideRev, Nwide];
                         false ->
-                            Pr_2 = xa_cmod_intern_str(X, al_at(St, 0)),
-                            xa_qs_src_word(xa_obj_sym("xstr_", al_car(Pr_2), al_cdr(Pr_2)), 4, al_put(St, 0, al_cdr(Pr_2)))
+                            Lbl = xa_obj_sym("xqw_", Nwide, Qmod),
+                            [Lbl, 2, Qmod, al_put(WideM, X, Lbl), al_cons(al_cons(Lbl, (X * 8)), WideRev), al_wrap((Nwide + 1))]
                     end;
-                    false -> Low = string:lowercase(al_str(X)),
-                    case (Low =:= "t") of
-                        true -> xa_qs_src_word("rt_val_t", 2, St);
-                        false ->
-                            Pr_3 = xa_cmod_intern_sym(Low, al_at(St, 0)),
-                            xa_qs_src_word(xa_obj_sym("xsym_", al_car(Pr_3), al_cdr(Pr_3)), 2, al_put(St, 0, al_cdr(Pr_3)))
-                    end
+                false ->
+                    Pr_1 = xa_cmod_intern_big(al_str(X), Qmod),
+                    [xa_obj_sym("xbig_", al_car(Pr_1), al_cdr(Pr_1)), 2, al_cdr(Pr_1), WideM, WideRev, Nwide]
+            end;
+            false -> case is_list(X) of
+                true -> case (al_len(X) =:= 0) of
+                    true -> ["rt_val_empty_str", 2, Qmod, WideM, WideRev, Nwide];
+                    false ->
+                        Pr_2 = xa_cmod_intern_str(X, Qmod),
+                        [xa_obj_sym("xstr_", al_car(Pr_2), al_cdr(Pr_2)), 4, al_cdr(Pr_2), WideM, WideRev, Nwide]
+                end;
+                false -> Low = string:lowercase(al_str(X)),
+                case (Low =:= "t") of
+                    true -> ["rt_val_t", 2, Qmod, WideM, WideRev, Nwide];
+                    false ->
+                        Pr_3 = xa_cmod_intern_sym(Low, Qmod),
+                        [xa_obj_sym("xsym_", al_car(Pr_3), al_cdr(Pr_3)), 2, al_cdr(Pr_3), WideM, WideRev, Nwide]
                 end
             end
         end
@@ -198,55 +168,198 @@ xa_qs_push_cell(CarW, CdrW, Acc) ->
         false -> [bytes_u32(CdrW) | al_cons(bytes_u32(CarW), Acc)]
     end.
 
-%% Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
+%% Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
+%% (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
 % local
-xa_qs_intern_pair(CarW, CdrW, St) ->
-    FastP = ((CarW < 1073741824) andalso (CdrW < 1073741824)),
-    K = case al_truthy(FastP) of
-        true -> (al_wrap((CarW bsl 30)) bor CdrW);
-        false -> ((CarW * 4294967296) + CdrW)
-    end,
-    Slot = case al_truthy(FastP) of
-        true -> 7;
-        false -> 8
-    end,
-    Tbl = al_at(St, Slot),
-    Hit = maps:get(K, Tbl, nil),
-    case (not (Hit =:= nil orelse Hit =:= [])) of
-        true -> al_cons((al_wrap((Hit bsl 3)) bor 1), St);
-        false ->
-            Idx = al_at(St, 10),
-            _Chk = case (Idx >= 536870912) of
-                true -> error("xa-qs-intern-pair: DAG cell index overflow");
-                false -> nil
-            end,
-            B1 = xa_qs_push_cell(CarW, CdrW, al_at(St, 9)),
-            St1 = al_put(al_put(al_put(St, Slot, al_put(Tbl, K, Idx)), 9, B1), 10, al_wrap((Idx + 1))),
-            al_cons((al_wrap((Idx bsl 3)) bor 1), St1)
-    end.
-
-%% Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
-% local
-xa_qs_hc_loop(Stk, WStk, St) ->
+% !unique: SrcM: !map, HcF: !map, HcS: !map, Misc: !vec
+% -spec xa_qs_hc_u(any(), any(), any(), any(), any(), any(), map(), map(), map(), list(), any(), integer()) -> any().
+xa_qs_hc_u(Sq, RootsRev, Qid, Stk, WStk, Mark, SrcM, HcF, HcS, Misc, BytesRev, Ncells) ->
     case (Stk =:= nil orelse Stk =:= []) of
-        true -> al_cons((al_car(WStk) bsr 3), St);
+        true ->
+            Roots1 = al_cons(al_cons(Qid, (al_car(WStk) bsr 3)), RootsRev),
+            case (Sq =:= nil orelse Sq =:= []) of
+                true ->
+                    al_vec([
+                        lists:reverse(Roots1),
+                        al_vec([
+                            al_at(Misc, 0),
+                            SrcM,
+                            al_at(Misc, 1),
+                            al_at(Misc, 2),
+                            al_at(Misc, 3),
+                            al_at(Misc, 4),
+                            al_at(Misc, 5),
+                            HcF,
+                            HcS,
+                            BytesRev,
+                            Ncells
+                        ])
+                    ]);
+                false ->
+                    Ent = al_car(Sq),
+                    xa_qs_hc_u(
+                        al_cdr(Sq),
+                        Roots1,
+                        al_car(Ent),
+                        [al_cdr(Ent)],
+                        nil,
+                        Mark,
+                        SrcM,
+                        HcF,
+                        HcS,
+                        Misc,
+                        BytesRev,
+                        Ncells
+                    )
+            end;
         false ->
             Top = al_car(Stk),
             Rem = al_cdr(Stk),
-            case (al_car(Top) =:= 0) of
-                true ->
-                    X = al_cdr(Top),
-                    case (is_list(X) andalso X =/= []) of
-                        true -> xa_qs_hc_loop([al_cons(0, al_car(X)) | [al_cons(0, al_cdr(X)) | al_cons([1], Rem)]], WStk, St);
-                        false ->
-                            R = xa_qs_enc_atom(X, St),
-                            xa_qs_hc_loop(Rem, al_cons(al_car(R), WStk), al_cdr(R))
-                    end;
-                false ->
-                    CdrW = al_car(WStk),
-                    CarW = al_car(al_cdr(WStk)),
-                    R_1 = xa_qs_intern_pair(CarW, CdrW, St),
-                    xa_qs_hc_loop(Rem, al_cons(al_car(R_1), al_cdr(al_cdr(WStk))), al_cdr(R_1))
+            case (Top =:= Mark) of
+                true -> CdrW = al_car(WStk),
+                W1 = al_cdr(WStk),
+                CarW = al_car(W1),
+                W2 = al_cdr(W1),
+                FastP = ((CarW < 1073741824) andalso (CdrW < 1073741824)),
+                K = case al_truthy(FastP) of
+                    true -> (al_wrap((CarW bsl 30)) bor CdrW);
+                    false -> ((CarW * 4294967296) + CdrW)
+                end,
+                Hit = case al_truthy(FastP) of
+                    true -> maps:get(K, HcF, nil);
+                    false -> maps:get(K, HcS, nil)
+                end,
+                case (not (Hit =:= nil orelse Hit =:= [])) of
+                    true ->
+                        xa_qs_hc_u(
+                            Sq,
+                            RootsRev,
+                            Qid,
+                            Rem,
+                            al_cons((al_wrap((Hit bsl 3)) bor 1), W2),
+                            Mark,
+                            SrcM,
+                            HcF,
+                            HcS,
+                            Misc,
+                            BytesRev,
+                            Ncells
+                        );
+                    false ->
+                        _Chk = case (Ncells >= 536870912) of
+                            true -> error("xa-qs-intern-pair: DAG cell index overflow");
+                            false -> nil
+                        end,
+                        xa_qs_hc_u(
+                            Sq,
+                            RootsRev,
+                            Qid,
+                            Rem,
+                            al_cons((al_wrap((Ncells bsl 3)) bor 1), W2),
+                            Mark,
+                            SrcM,
+                            case al_truthy(FastP) of
+                                true -> al_put(HcF, K, Ncells);
+                                false -> HcF
+                            end,
+                            case al_truthy(FastP) of
+                                true -> HcS;
+                                false -> al_put(HcS, K, Ncells)
+                            end,
+                            Misc,
+                            xa_qs_push_cell(CarW, CdrW, BytesRev),
+                            al_wrap((Ncells + 1))
+                        )
+                end;
+                false -> case (is_list(Top) andalso Top =/= []) of
+                    true -> xa_qs_hc_u(
+                        Sq,
+                        RootsRev,
+                        Qid,
+                        [al_car(Top) | [al_cdr(Top) | al_cons(Mark, Rem)]],
+                        WStk,
+                        Mark,
+                        SrcM,
+                        HcF,
+                        HcS,
+                        Misc,
+                        BytesRev,
+                        Ncells
+                    );
+                    false -> case (Top =:= nil orelse Top =:= []) of
+                        true -> xa_qs_hc_u(Sq, RootsRev, Qid, Rem, al_cons(7, WStk), Mark, SrcM, HcF, HcS, Misc, BytesRev, Ncells);
+                        false -> case (is_number(Top) andalso
+                            (not is_float(Top)) andalso
+                            (Top >= -268435456) andalso
+                            (Top =< 268435455)) of
+                            true -> W0 = al_wrap((Top * 8)),
+                            xa_qs_hc_u(
+                                Sq,
+                                RootsRev,
+                                Qid,
+                                Rem,
+                                al_cons(case (W0 < 0) of
+                                    true -> (W0 + 4294967296);
+                                    false -> W0
+                                end, WStk),
+                                Mark,
+                                SrcM,
+                                HcF,
+                                HcS,
+                                Misc,
+                                BytesRev,
+                                Ncells
+                            );
+                            false -> Info = xa_qs_atom_info(Top, al_at(Misc, 0), al_at(Misc, 3), al_at(Misc, 4), al_at(Misc, 5)),
+                            Lbl = al_nth(0, Info),
+                            Tag = al_nth(1, Info),
+                            M1 = vec_set(
+                                vec_set(vec_set(vec_set(Misc, 0, al_nth(2, Info)), 3, al_nth(3, Info)), 4, al_nth(4, Info)),
+                                5,
+                                al_nth(5, Info)
+                            ),
+                            Hit_1 = maps:get(Lbl, SrcM, nil),
+                            case (not (Hit_1 =:= nil orelse Hit_1 =:= [])) of
+                                true ->
+                                    xa_qs_hc_u(
+                                        Sq,
+                                        RootsRev,
+                                        Qid,
+                                        Rem,
+                                        al_cons((al_wrap((Hit_1 bsl 3)) bor Tag), WStk),
+                                        Mark,
+                                        SrcM,
+                                        HcF,
+                                        HcS,
+                                        M1,
+                                        BytesRev,
+                                        Ncells
+                                    );
+                                false ->
+                                    Idx = al_at(M1, 2),
+                                    _Chk_1 = case (Idx >= 536870912) of
+                                        true -> error("xa-qs-src-word: source table index overflow");
+                                        false -> nil
+                                    end,
+                                    M2 = vec_set(vec_set(M1, 1, al_cons(Lbl, al_at(M1, 1))), 2, al_wrap((Idx + 1))),
+                                    xa_qs_hc_u(
+                                        Sq,
+                                        RootsRev,
+                                        Qid,
+                                        Rem,
+                                        al_cons((al_wrap((Idx bsl 3)) bor Tag), WStk),
+                                        Mark,
+                                        al_put(SrcM, Lbl, Idx),
+                                        HcF,
+                                        HcS,
+                                        M2,
+                                        BytesRev,
+                                        Ncells
+                                    )
+                            end
+                        end
+                    end
+                end
             end
     end.
 
@@ -256,8 +369,36 @@ xa_qs_images_loop(Sq, RootsRev, St) ->
         true -> al_vec([lists:reverse(RootsRev), St]);
         false ->
             Ent = al_car(Sq),
-            R = xa_qs_hc_loop([al_cons(0, al_cdr(Ent))], nil, St),
-            xa_qs_images_loop(al_cdr(Sq), al_cons(al_cons(al_car(Ent), al_car(R)), RootsRev), al_cdr(R))
+            S1 = al_at(St, 1),
+            S7 = al_at(St, 7),
+            S8 = al_at(St, 8),
+            SrcM = case (al_len(S1) =:= 0) of
+                true -> #{};
+                false -> xa_air_copy_to_umap(maps:keys(S1), S1, #{})
+            end,
+            HcF = case (al_len(S7) =:= 0) of
+                true -> #{};
+                false -> xa_air_copy_to_umap(maps:keys(S7), S7, #{})
+            end,
+            HcS = case (al_len(S8) =:= 0) of
+                true -> #{};
+                false -> xa_air_copy_to_umap(maps:keys(S8), S8, #{})
+            end,
+            Misc = al_vec([al_at(St, 0), al_at(St, 2), al_at(St, 3), al_at(St, 4), al_at(St, 5), al_at(St, 6)]),
+            xa_qs_hc_u(
+                al_cdr(Sq),
+                RootsRev,
+                al_car(Ent),
+                [al_cdr(Ent)],
+                nil,
+                al_vec([]),
+                SrcM,
+                HcF,
+                HcS,
+                Misc,
+                al_at(St, 9),
+                al_at(St, 10)
+            )
     end.
 
 %% Static quote entries of the emission-ordered quote list `rquos`, kept in order.
@@ -2420,22 +2561,52 @@ xa_air_m4b_merge_jumps(Fn) ->
             xa_air_opt_rebuild_fn(Fn, xa_air_opt_apply_subst_blks(Kept, 0, al_len(Kept), al_nth(2, R), nil))
     end.
 
+%% Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`.
+% local
+% -spec xa_air_expr_weight_walk(any(), any(), integer(), integer()) -> integer().
+xa_air_expr_weight_walk(X, Stk, W, Lim) ->
+    case (W >= Lim) of
+        true -> W;
+        false -> case (is_list(X) andalso X =/= []) of
+            true -> Hd = al_car(X),
+            Tl = al_cdr(X),
+            case (Hd =:= quote) of
+                true -> W2 = al_wrap((W + 2)),
+                case ((W2 >= Lim) orelse (Stk =:= nil orelse Stk =:= [])) of
+                    true -> W2;
+                    false -> xa_air_expr_weight_walk(al_car(Stk), al_cdr(Stk), W2, Lim)
+                end;
+                false -> case (is_list(Hd) andalso Hd =/= []) of
+                    true -> xa_air_expr_weight_walk(
+                        Hd,
+                        case (is_list(Tl) andalso Tl =/= []) of
+                            true -> al_cons(Tl, Stk);
+                            false -> Stk
+                        end,
+                        al_wrap((W + 1)),
+                        Lim
+                    );
+                    false -> case (is_list(Tl) andalso Tl =/= []) of
+                        true -> xa_air_expr_weight_walk(Tl, Stk, al_wrap((W + 1)), Lim);
+                        false -> case (Stk =:= nil orelse Stk =:= []) of
+                            true -> al_wrap((W + 1));
+                            false -> xa_air_expr_weight_walk(al_car(Stk), al_cdr(Stk), al_wrap((W + 1)), Lim)
+                        end
+                    end
+                end
+            end;
+            false -> case (Stk =:= nil orelse Stk =:= []) of
+                true -> W;
+                false -> xa_air_expr_weight_walk(al_car(Stk), al_cdr(Stk), W, Lim)
+            end
+        end
+    end.
+
 %% Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
 xa_air_expr_weight_loop(Stk, W, Lim) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (W >= Lim)) of
         true -> W;
-        false ->
-            X = al_car(Stk),
-            Rem = al_cdr(Stk),
-            case (is_list(X) andalso X =/= []) of
-                true ->
-                    Hd = al_car(X),
-                    case (Hd =:= quote) of
-                        true -> xa_air_expr_weight_loop(Rem, al_wrap((W + 2)), Lim);
-                        false -> xa_air_expr_weight_loop([Hd | al_cons(al_cdr(X), Rem)], al_wrap((W + 1)), Lim)
-                    end;
-                false -> xa_air_expr_weight_loop(Rem, W, Lim)
-            end
+        false -> xa_air_expr_weight_walk(al_car(Stk), al_cdr(Stk), W, Lim)
     end.
 
 %% Compute unquoted AST compilation weight for a scanned definition record `(fname params retcnt caps body ...)`.

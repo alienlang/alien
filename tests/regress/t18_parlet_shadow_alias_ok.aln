@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Parallel let shadowing a parameter while aliasing its old value must advance the version so stale aliases stay dead.
+(data Shape (Circle (r i64)) (Label (s str)))
+(data (Box a) (Full (v a)) (Empty))
+
+(def- hide (x) (car (list x)))
+
+(def- f-adt ((y Shape)) -> i64
+  (let ((y (Label "abc"))
+        (a y))
+    (match a
+      ((Circle r) (+ r (string-length (vec-ref y 1))))
+      ((Label s) 0))))
+
+(def- f-param ((y Shape) (z Shape)) -> i64
+  (let ((y z)
+        (a y))
+    (match a
+      ((Circle r) (match y ((Label s) (+ r (string-length s))) (_ 0)))
+      ((Label s) 0))))
+
+(def- f-gen ((y (Box i64))) -> i64
+  (let ((y (Full "abcd"))
+        (a y))
+    (match a
+      ((Full v) (+ v (string-length (full-v y))))
+      ((Empty) 0))))
+
+(def main () -> list
+  (list (f-adt (hide (Circle 5)))
+        (f-param (hide (Circle 5)) (hide (Label "wxyz")))
+        (f-gen (hide (Full 4)))))

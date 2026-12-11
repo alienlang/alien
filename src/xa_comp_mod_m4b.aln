@@ -80,54 +80,32 @@
       (xa-qs-rewrite-ir (cdr ir) lbls
         (cons ins (if hit (cons (list 9 "xa_qs_chk") acc) acc))))))
 
-;; Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
-;; `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
-(def xa-qs-src-word (lbl tag st)
-  (let ((hit (xa-sb-get-val lbl (at st 1))))
-    (if (null hit)
-      (let* ((idx (at st 3))
-             (_chk (if (fx>= idx 536870912) (error "xa-qs-src-word: source table index overflow") nil))
-             (st1 (put (put (put st 1 (xa-sb-put lbl idx (at st 1))) 2 (cons lbl (at st 2))) 3 (fx+ idx 1))))
-        (cons (fxor (fxshl idx 3) tag) st1))
-      (cons (fxor (fxshl hit 3) tag) st))))
-
-;; Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
-(def- xa-qs-wide-word (x st)
-  (let ((hit (get (at st 4) x)))
-    (if (not (null hit))
-      (xa-qs-src-word hit 2 st)
-      (let* ((wi (at st 6))
-             (lbl (xa-obj-sym "xqw_" wi (at st 0)))
-             (st1 (put (put (put st 4 (put (at st 4) x lbl)) 5 (cons (cons lbl (* x 8)) (at st 5))) 6 (fx+ wi 1))))
-        (xa-qs-src-word lbl 2 st1)))))
-
-;; Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
-(def xa-qs-enc-atom (x st)
+;; Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
+(def- xa-qs-atom-info (x qmod wide-m wide-rev nwide)
   (cond
-    ((null x) (cons 7 st))
     ((f64p x)
-     (let ((pr (xa-cmod-add-quote x (at st 0))))
-       (xa-qs-src-word (xa-obj-sym "xq_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))
+     (let ((pr (xa-cmod-add-quote x qmod)))
+       (list (xa-obj-sym "xq_" (car pr) (cdr pr)) 2 (cdr pr) wide-m wide-rev nwide)))
     ((numberp x)
-     (cond
-       ((and (>= x -268435456) (<= x 268435455))
-        (let ((w0 (fx* x 8)))
-          (cons (if (fx< w0 0) (+ w0 4294967296) w0) st)))
-       ((xa-fixnum-fits x) (xa-qs-wide-word x st))
-       (t
-        (let ((pr (xa-cmod-intern-big (str x) (at st 0))))
-          (xa-qs-src-word (xa-obj-sym "xbig_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))
+     (if (xa-fixnum-fits x)
+       (let ((hit (get wide-m x)))
+         (if (not (null hit))
+           (list hit 2 qmod wide-m wide-rev nwide)
+           (let ((lbl (xa-obj-sym "xqw_" nwide qmod)))
+             (list lbl 2 qmod (put wide-m x lbl) (cons (cons lbl (* x 8)) wide-rev) (fx+ nwide 1)))))
+       (let ((pr (xa-cmod-intern-big (str x) qmod)))
+         (list (xa-obj-sym "xbig_" (car pr) (cdr pr)) 2 (cdr pr) wide-m wide-rev nwide))))
     ((stringp x)
      (if (fx= (len x) 0)
-       (xa-qs-src-word "rt_val_empty_str" 2 st)
-       (let ((pr (xa-cmod-intern-str x (at st 0))))
-         (xa-qs-src-word (xa-obj-sym "xstr_" (car pr) (cdr pr)) 4 (put st 0 (cdr pr))))))
+       (list "rt_val_empty_str" 2 qmod wide-m wide-rev nwide)
+       (let ((pr (xa-cmod-intern-str x qmod)))
+         (list (xa-obj-sym "xstr_" (car pr) (cdr pr)) 4 (cdr pr) wide-m wide-rev nwide))))
     (t
      (let ((low (string-downcase (str x))))
        (if (equal low "t")
-         (xa-qs-src-word "rt_val_t" 2 st)
-         (let ((pr (xa-cmod-intern-sym low (at st 0))))
-           (xa-qs-src-word (xa-obj-sym "xsym_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))))
+         (list "rt_val_t" 2 qmod wide-m wide-rev nwide)
+         (let ((pr (xa-cmod-intern-sym low qmod)))
+           (list (xa-obj-sym "xsym_" (car pr) (cdr pr)) 2 (cdr pr) wide-m wide-rev nwide)))))))
 
 ;; Little-endian 8-byte image word for wide fixnum `w` (may exceed fixnum range, split into two 32-bit halves).
 (def xa-qs-word-bytes (w)
@@ -143,45 +121,67 @@
     (cons (bytes-u64 (fxor car-w (fxshl cdr-w 32))) acc)
     (cons (bytes-u32 cdr-w) (cons (bytes-u32 car-w) acc))))
 
-;; Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
-(def- xa-qs-intern-pair (car-w cdr-w st)
-  (let* ((fast-p (and (fx< car-w 1073741824) (fx< cdr-w 1073741824)))
-         (k (if fast-p (fxor (fxshl car-w 30) cdr-w) (+ (* car-w 4294967296) cdr-w)))
-         (slot (if fast-p 7 8))
-         (tbl (at st slot))
-         (hit (get tbl k)))
-    (if (not (null hit))
-      (cons (fxor (fxshl hit 3) 1) st)
-      (let* ((idx (at st 10))
-             (_chk (if (fx>= idx 536870912) (error "xa-qs-intern-pair: DAG cell index overflow") nil))
-             (b1 (xa-qs-push-cell car-w cdr-w (at st 9)))
-             (st1 (put (put (put st slot (put tbl k idx)) 9 b1) 10 (fx+ idx 1))))
-        (cons (fxor (fxshl idx 3) 1) st1)))))
-
-;; Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
-(def- xa-qs-hc-loop (stk w-stk st)
+;; Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
+;; (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
+(def- xa-qs-hc-u (sq roots-rev qid stk w-stk mark (src-m !map) (hc-f !map) (hc-s !map) (misc !vec) bytes-rev (ncells i64))
   (if (null stk)
-    (cons (fxshr (car w-stk) 3) st)
+    (let ((roots1 (cons (cons qid (fxshr (car w-stk) 3)) roots-rev)))
+      (if (null sq)
+        (vec (reverse roots1)
+          (vec (at misc 0) src-m (at misc 1) (at misc 2) (at misc 3) (at misc 4) (at misc 5) hc-f hc-s bytes-rev ncells))
+        (let ((ent (car sq)))
+          (xa-qs-hc-u (cdr sq) roots1 (car ent) (list (cdr ent)) nil mark src-m hc-f hc-s misc bytes-rev ncells))))
     (let ((top (car stk))
           (rem (cdr stk)))
-      (if (fx= (car top) 0)
-        (let ((x (cdr top)))
-          (if (pairp x)
-            (xa-qs-hc-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (cons 1 nil) rem))) w-stk st)
-            (let ((r (xa-qs-enc-atom x st)))
-              (xa-qs-hc-loop rem (cons (car r) w-stk) (cdr r)))))
-        (let* ((cdr-w (car w-stk))
-               (car-w (car (cdr w-stk)))
-               (r (xa-qs-intern-pair car-w cdr-w st)))
-          (xa-qs-hc-loop rem (cons (car r) (cdr (cdr w-stk))) (cdr r)))))))
+      (cond
+        ((eq top mark)
+         (let* ((cdr-w (car w-stk))
+                (w1 (cdr w-stk))
+                (car-w (car w1))
+                (w2 (cdr w1))
+                (fast-p (and (fx< car-w 1073741824) (fx< cdr-w 1073741824)))
+                (k (if fast-p (fxor (fxshl car-w 30) cdr-w) (+ (* car-w 4294967296) cdr-w)))
+                (hit (if fast-p (get hc-f k) (get hc-s k))))
+           (if (not (null hit))
+             (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl hit 3) 1) w2) mark src-m hc-f hc-s misc bytes-rev ncells)
+             (let ((_chk (if (fx>= ncells 536870912) (error "xa-qs-intern-pair: DAG cell index overflow") nil)))
+               (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl ncells 3) 1) w2) mark src-m
+                 (if fast-p (put hc-f k ncells) hc-f) (if fast-p hc-s (put hc-s k ncells)) misc
+                 (xa-qs-push-cell car-w cdr-w bytes-rev) (fx+ ncells 1))))))
+        ((pairp top)
+         (xa-qs-hc-u sq roots-rev qid (cons (car top) (cons (cdr top) (cons mark rem))) w-stk mark src-m hc-f hc-s misc bytes-rev ncells))
+        ((null top)
+         (xa-qs-hc-u sq roots-rev qid rem (cons 7 w-stk) mark src-m hc-f hc-s misc bytes-rev ncells))
+        ((and (numberp top) (not (f64p top)) (>= top -268435456) (<= top 268435455))
+         (let ((w0 (fx* top 8)))
+           (xa-qs-hc-u sq roots-rev qid rem (cons (if (fx< w0 0) (+ w0 4294967296) w0) w-stk) mark src-m hc-f hc-s misc bytes-rev ncells)))
+        (t
+         (let* ((info (xa-qs-atom-info top (at misc 0) (at misc 3) (at misc 4) (at misc 5)))
+                (lbl (nth 0 info))
+                (tag (nth 1 info))
+                ((m1 !vec) (vec-set (vec-set (vec-set (vec-set misc 0 (nth 2 info)) 3 (nth 3 info)) 4 (nth 4 info)) 5 (nth 5 info)))
+                (hit (get src-m lbl)))
+           (if (not (null hit))
+             (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl hit 3) tag) w-stk) mark src-m hc-f hc-s m1 bytes-rev ncells)
+             (let* ((idx (at m1 2))
+                    (_chk (if (fx>= idx 536870912) (error "xa-qs-src-word: source table index overflow") nil))
+                    ((m2 !vec) (vec-set (vec-set m1 1 (cons lbl (at m1 1))) 2 (fx+ idx 1))))
+               (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl idx 3) tag) w-stk) mark
+                 (put src-m lbl idx) hc-f hc-s m2 bytes-rev ncells)))))))))
 
 ;; Hash-cons every static quote of `sq` (`(qid . datum)` entries) into one shared DAG; returns `#(roots-fwd st)`.
 (def xa-qs-images-loop (sq roots-rev st)
   (if (null sq)
     (vec (reverse roots-rev) st)
     (let* ((ent (car sq))
-           (r (xa-qs-hc-loop (list (cons 0 (cdr ent))) nil st)))
-      (xa-qs-images-loop (cdr sq) (cons (cons (car ent) (car r)) roots-rev) (cdr r)))))
+           (s1 (at st 1))
+           (s7 (at st 7))
+           (s8 (at st 8))
+           ((src-m !map) (if (fx= (map-len s1) 0) (map) (xa-air-copy-to-umap (map-keys s1) s1 (map))))
+           ((hc-f !map) (if (fx= (map-len s7) 0) (map) (xa-air-copy-to-umap (map-keys s7) s7 (map))))
+           ((hc-s !map) (if (fx= (map-len s8) 0) (map) (xa-air-copy-to-umap (map-keys s8) s8 (map))))
+           ((misc !vec) (vec (at st 0) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6))))
+      (xa-qs-hc-u (cdr sq) roots-rev (car ent) (list (cdr ent)) nil (vec) src-m hc-f hc-s misc (at st 9) (at st 10)))))
 
 ;; Static quote entries of the emission-ordered quote list `rquos`, kept in order.
 (def xa-qs-static-quos (rquos acc)
@@ -1302,18 +1302,29 @@
       (let ((kept (xa-air-m4b-mj-keep blocks 0 nb (nth 0 r) (nth 1 r) nil)))
         (xa-air-opt-rebuild-fn fn (xa-air-opt-apply-subst-blks kept 0 (vec-len kept) (nth 2 r) nil))))))
 
+;; Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`.
+(def- xa-air-expr-weight-walk (x stk (w i64) (lim i64)) -> i64
+  (cond
+    ((fx>= w lim) w)
+    ((pairp x)
+     (let ((hd (car x))
+           (tl (cdr x)))
+       (cond
+         ((eq hd 'quote)
+          (let ((w2 (fx+ w 2)))
+            (if (or (fx>= w2 lim) (null stk)) w2 (xa-air-expr-weight-walk (car stk) (cdr stk) w2 lim))))
+         ((pairp hd)
+          (xa-air-expr-weight-walk hd (if (pairp tl) (cons tl stk) stk) (fx+ w 1) lim))
+         ((pairp tl)
+          (xa-air-expr-weight-walk tl stk (fx+ w 1) lim))
+         ((null stk) (fx+ w 1))
+         (t (xa-air-expr-weight-walk (car stk) (cdr stk) (fx+ w 1) lim)))))
+    ((null stk) w)
+    (t (xa-air-expr-weight-walk (car stk) (cdr stk) w lim))))
+
 ;; Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
 (def xa-air-expr-weight-loop (stk w lim)
-  (if (or (null stk) (fx>= w lim))
-    w
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (if (pairp x)
-        (let ((hd (car x)))
-          (if (eq hd 'quote)
-            (xa-air-expr-weight-loop rem (fx+ w 2) lim)
-            (xa-air-expr-weight-loop (cons hd (cons (cdr x) rem)) (fx+ w 1) lim)))
-        (xa-air-expr-weight-loop rem w lim)))))
+  (if (or (null stk) (fx>= w lim)) w (xa-air-expr-weight-walk (car stk) (cdr stk) w lim)))
 
 ;; Compute unquoted AST compilation weight for a scanned definition record `(fname params retcnt caps body ...)`.
 (def xa-air-def-weight (d)
