@@ -1449,6 +1449,7 @@ fun xaBeX64LvTryMovNext(ins: Any?, op: Any?, rem: Any?, o0: Any?, l0: Any?, out:
             ((op == 11L || op == 12L) &&
                 nth(1L, ins) == r &&
                 (l0 and 65536L) == 0L &&
+                !(pairp(rem) && rem.first.first == 15L && nth(1L, rem.first) == r) &&
                 run {
                     val disp = if (op == 11L) nth(2L, ins) else 0L - nth(2L, ins)
                     xaBeX64I32Fits(disp)
@@ -1587,7 +1588,7 @@ private fun xaBeX64LvRetargetScan(ins: Any?, r: Any?, xs: Any?, ls: Any?, touche
 
 // Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 // returning `(list nlive new-out new-lives)` or nil.
-fun xaBeX64LvTryMovNext2(ins: Any?, op: Any?, o0: Any?, o1: Any?, l1: Any?, out: Any?, outLives: Any?, lblToBid: Any?, liveInM: Any?, callArityM: Any?, retMask: Any?): Any? {
+fun xaBeX64LvTryMovNext2(ins: Any?, op: Any?, rem: Any?, o0: Any?, o1: Any?, l1: Any?, out: Any?, outLives: Any?, lblToBid: Any?, liveInM: Any?, callArityM: Any?, retMask: Any?): Any? {
     val op0 = o0.first
     val dst = if (pairp(o1)) nth(1L, o1) else -1L
     val r = if (pairp(o1)) nth(2L, o1) else -1L
@@ -1602,6 +1603,7 @@ fun xaBeX64LvTryMovNext2(ins: Any?, op: Any?, o0: Any?, o1: Any?, l1: Any?, out:
             (l1 and (1L shl r)) == 0L &&
             (op == 11L || op == 12L) &&
             nth(1L, ins) == r &&
+            !(pairp(rem) && rem.first.first == 15L && nth(1L, rem.first) == r) &&
             (l1 and 65536L) == 0L &&
             (op0 == 1L || op0 == 2L || op0 == 4L || op0 == 14L) &&
             !(nth(1L, o0) == r) &&
@@ -2337,6 +2339,7 @@ fun xaBeX64LvRewriteBlk(revInsts: Any?, live: Any?, out: Any?, outLives: Any?, l
                                     xaBeX64LvTryMovNext2(
                                         ins,
                                         op,
+                                        rem,
                                         o0,
                                         nth(1L, out),
                                         nth(1L, outLives),
