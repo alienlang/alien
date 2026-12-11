@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 225 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 228 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_twin_attrs/1, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_param_names/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_put/3, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_raw_box_op/4, xa_air_sroa_bx_canon_insts/6, xa_air_sroa_bx_canon_blks/6, xa_air_sroa_bx_canon/1, xa_air_sroa_bx_fn/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8, xa_air_opt_par_any_loop_opt_p/1, xa_air_opt_par_merge_runs_idx/1, xa_air_opt_par_lpt_buckets/2, xa_air_opt_par_merge_res/1, xa_air_opt_par_strip_idx/2, xa_air_opt_par_tag_all/4, xa_air_opt_par_mk_tasks/3, xa_air_opt_par_h_worker/1, xa_air_opt_par_h_fns_opts/5, xa_air_opt_par_h_fns/3, xa_air_opt_par_l_worker/1, xa_air_opt_par_l_fns_opts/3, xa_air_opt_par_l_fns/1, xa_air_opt_par_tc_devirt_fns/3, xa_air_opt_par_known_clo_fns/2, xa_air_opt_par_sroa_clo_fns/2, xa_air_opt_par_det_check_str/1, xa_air_opt_gvn_ref_root/2, xa_air_opt_gvn_key_ref/6, xa_air_opt_gvn_track_vdef/6, xa_air_opt_gvn_vpred_info/4, xa_air_opt_gvn_vpred_lookup/2, xa_air_opt_gvn_vpred_edge/3, xa_air_opt_gvn_only_vpreds/1, xa_air_opt_gvn_edge_dead_p/2, xa_air_opt_gvn_live_preds/5, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_preds_ok_p/2, xa_air_opt_gvn_in_multi/3, xa_air_opt_l_sr_len_load_fit61_p/2, xa_air_opt_l_sr_cmp_attrs_ok_p/1, xa_air_opt_shl3_build_bad/1, xa_air_opt_l_sr_cmp_shl3/10, xa_air_opt_collapse_same_br/1, xa_air_opt_dp_srng_fit61_p/2, xa_air_opt_dp_cmp_shl3/6, xa_air_opt_dp_track_i64/6, xa_air_opt_dp_sub104_edge/2, xa_air_opt_l_can_cascade_p/3, xa_air_opt_l_post_dce_cascade/6, xa_be_x64_fwd_imm_ovf_stores/2, xa_be_x64_tc_ovf_leaf_fwd/1, xa_air_opt_h_inline_const_args/3, xa_air_ipa_spec_fixnum/1]).
 
@@ -4541,9 +4541,34 @@ xa_be_x64_ovf_del_overlap(Keys, Off, M) ->
             )
     end.
 
+%% Collect all local label definitions `(0 lbl)` in `xs` into map `defs`.
+% local
+xa_be_x64_ovf_collect_defs(Xs, Defs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Defs;
+        false ->
+            Ins = al_car(Xs),
+            xa_be_x64_ovf_collect_defs(
+                al_cdr(Xs),
+                case (al_car(Ins) =:= 0) of
+                    true -> al_put(Defs, al_nth(1, Ins), true);
+                    false -> Defs
+                end
+            )
+    end.
+
+%% True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
+% local
+xa_be_x64_r11_ext_clobber_p(Tgt, Defs) ->
+    (is_list(Tgt) andalso
+        (not maps:is_key(Tgt, Defs)) andalso
+        (not (Tgt =:= "rt_tail_guard")) andalso
+        (not (Tgt =:= "rt_tail_guard_chk")) andalso
+        (string_find(Tgt, "_r11", 0) < 0)).
+
 %% True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
 % local
-xa_be_x64_r11_dead_at_p(Xs) ->
+xa_be_x64_r11_dead_at_p(Xs, Defs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
         false ->
@@ -4555,20 +4580,23 @@ xa_be_x64_r11_dead_at_p(Xs) ->
                     true -> true;
                     false -> case (((Op =:= 4) orelse (Op =:= 70)) andalso (al_nth(1, Ins) =:= 11)) of
                         true -> true;
-                        false -> case ((Op =:= 9) orelse (Op =:= 7) orelse (Op =:= 21)) of
+                        false -> case (Op =:= 21) of
                             true -> true;
-                            false -> case ((Op =:= 150) orelse
-                                ((Op =:= 1) andalso (not (al_nth(2, Ins) =:= 11))) orelse
-                                ((Op =:= 2) andalso (not (al_nth(1, Ins) =:= 11)) andalso (not (al_nth(2, Ins) =:= 11))) orelse
-                                ((Op =:= 4) andalso (not (al_nth(1, Ins) =:= 11))) orelse
-                                ((Op =:= 70) andalso (not (al_nth(1, Ins) =:= 11))) orelse
-                                ((Op =:= 71) andalso (not (al_nth(2, Ins) =:= 11))) orelse
-                                ((Op =:= 3) andalso (not (al_nth(1, Ins) =:= 11)) andalso (not (al_nth(3, Ins) =:= 11))) orelse
-                                ((Op =:= 137) andalso (not (al_nth(1, Ins) =:= 11))) orelse
-                                ((Op =:= 31) andalso (not (al_nth(1, Ins) =:= 11))) orelse
-                                ((Op =:= 10) andalso (not (al_nth(1, Ins) =:= 11)))) of
-                                true -> xa_be_x64_r11_dead_at_p(al_cdr(Xs));
-                                false -> nil
+                            false -> case ((Op =:= 9) orelse (Op =:= 7)) of
+                                true -> xa_be_x64_r11_ext_clobber_p(al_nth(1, Ins), Defs);
+                                false -> case ((Op =:= 150) orelse
+                                    ((Op =:= 1) andalso (not (al_nth(2, Ins) =:= 11))) orelse
+                                    ((Op =:= 2) andalso (not (al_nth(1, Ins) =:= 11)) andalso (not (al_nth(2, Ins) =:= 11))) orelse
+                                    ((Op =:= 4) andalso (not (al_nth(1, Ins) =:= 11))) orelse
+                                    ((Op =:= 70) andalso (not (al_nth(1, Ins) =:= 11))) orelse
+                                    ((Op =:= 71) andalso (not (al_nth(2, Ins) =:= 11))) orelse
+                                    ((Op =:= 3) andalso (not (al_nth(1, Ins) =:= 11)) andalso (not (al_nth(3, Ins) =:= 11))) orelse
+                                    ((Op =:= 137) andalso (not (al_nth(1, Ins) =:= 11))) orelse
+                                    ((Op =:= 31) andalso (not (al_nth(1, Ins) =:= 11))) orelse
+                                    ((Op =:= 10) andalso (not (al_nth(1, Ins) =:= 11)))) of
+                                    true -> xa_be_x64_r11_dead_at_p(al_cdr(Xs), Defs);
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -4596,9 +4624,84 @@ xa_be_x64_ovf_emit_imm150s(Offs, Imm, Acc) ->
         false -> xa_be_x64_ovf_emit_imm150s(al_cdr(Offs), Imm, al_cons([150, al_car(Offs), Imm], Acc))
     end.
 
+%% Fail-closed check: true only when `ins` cannot modify `rbp` (reg 5), escape a frame address, or store into `[rbp-k]`.
+% local
+xa_be_x64_ovf_slot_safe_p(Op, Ins) ->
+    U = xa_be_x64_lv_sc_rw_mask(Ins, 0),
+    case ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5)) of
+        true -> (not (al_nth(1, Ins) =:= 5));
+        false -> case ((U >= 0) andalso ((U band 32) =:= 0)) of
+            true -> true;
+            false -> case ((Op =:= 75) orelse
+                (Op =:= 82) orelse
+                (Op =:= 83) orelse
+                (Op =:= 85) orelse
+                (Op =:= 86) orelse
+                (Op =:= 87) orelse
+                (Op =:= 88) orelse
+                (Op =:= 89) orelse
+                (Op =:= 90) orelse
+                (Op =:= 91) orelse
+                (Op =:= 94) orelse
+                (Op =:= 99) orelse
+                (Op =:= 100) orelse
+                (Op =:= 101) orelse
+                (Op =:= 102) orelse
+                (Op =:= 116) orelse
+                (Op =:= 117) orelse
+                (Op =:= 118) orelse
+                (Op =:= 119) orelse
+                (Op =:= 152) orelse
+                (Op =:= 168) orelse
+                (Op =:= 179) orelse
+                (Op =:= 180) orelse
+                (Op =:= 181) orelse
+                (Op =:= 184) orelse
+                (Op =:= 185) orelse
+                (Op =:= 186) orelse
+                (Op =:= 191) orelse
+                (Op =:= 192) orelse
+                (Op =:= 193) orelse
+                (Op =:= 194) orelse
+                (Op =:= 195) orelse
+                ((Op >= 198) andalso (Op =< 206)) orelse
+                (Op =:= 208) orelse
+                (Op =:= 209) orelse
+                ((Op >= 212) andalso (Op =< 226))) of
+                true -> true;
+                false -> case ((Op =:= 79) orelse
+                    (Op =:= 81) orelse
+                    (Op =:= 92) orelse
+                    (Op =:= 95) orelse
+                    (Op =:= 97) orelse
+                    (Op =:= 114)) of
+                    true -> (not (al_nth(2, Ins) =:= 5));
+                    false -> case ((Op =:= 57) orelse
+                        (Op =:= 58) orelse
+                        (Op =:= 63) orelse
+                        (Op =:= 64) orelse
+                        (Op =:= 65) orelse
+                        (Op =:= 66) orelse
+                        (Op =:= 67) orelse
+                        (Op =:= 80) orelse
+                        (Op =:= 84) orelse
+                        (Op =:= 93) orelse
+                        (Op =:= 137) orelse
+                        (Op =:= 138) orelse
+                        (Op =:= 183) orelse
+                        (Op =:= 207) orelse
+                        (Op =:= 238)) of
+                        true -> (not (al_nth(1, Ins) =:= 5));
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
 %% Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 % local
-xa_be_x64_fwd_imm_ovf_loop(Xs, SafeSlotMin, RegM, SlotM, Acc, Chg) ->
+xa_be_x64_fwd_imm_ovf_loop(Xs, SafeSlotMin, Defs, RegM, SlotM, Acc, Chg) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
             al_cons(case al_truthy(Chg) of
@@ -4617,17 +4720,27 @@ end, Chg);
                 Tk = xa_be_x64_ovf_take_r11_tcstores(R1, nil),
                 Offs = al_car(Tk),
                 Rest = al_cdr(Tk),
-                case ((is_list(Offs) andalso Offs =/= []) andalso al_truthy(xa_be_x64_r11_dead_at_p(Rest))) of
+                case ((is_list(Offs) andalso Offs =/= []) andalso al_truthy(xa_be_x64_r11_dead_at_p(Rest, Defs))) of
                     true ->
                         xa_be_x64_fwd_imm_ovf_loop(
                             Rest,
                             SafeSlotMin,
+                            Defs,
                             maps:remove(11, RegM),
                             SlotM,
                             xa_be_x64_ovf_emit_imm150s(lists:reverse(Offs), Imm, Acc),
                             true
                         );
-                    false -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, al_put(RegM, 11, Imm), SlotM, al_cons(Ins, Acc), Chg)
+                    false ->
+                        xa_be_x64_fwd_imm_ovf_loop(
+                            R1,
+                            SafeSlotMin,
+                            Defs,
+                            al_put(RegM, 11, Imm),
+                            SlotM,
+                            al_cons(Ins, Acc),
+                            Chg
+                        )
                 end;
                 false -> case ((Op =:= 142) andalso
                     (al_nth(1, Ins) =:= 5) andalso
@@ -4640,7 +4753,7 @@ end, Chg);
                         true -> al_put(Sm0, Off, Imm_1);
                         false -> Sm0
                     end,
-                    xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, RegM, Sm1, al_cons(Ins, Acc), Chg);
+                    xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, RegM, Sm1, al_cons(Ins, Acc), Chg);
                     false -> case ((Op =:= 3) andalso
                         (al_nth(1, Ins) =:= 5) andalso
                         (al_nth(2, Ins) < 0) andalso
@@ -4652,7 +4765,7 @@ end, Chg);
                             true -> al_put(Sm0_1, Off_1, maps:get(Src, RegM, nil));
                             false -> Sm0_1
                         end,
-                        xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, RegM, Sm1_1, al_cons(Ins, Acc), Chg);
+                        xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, RegM, Sm1_1, al_cons(Ins, Acc), Chg);
                         false -> case ((Op =:= 4) andalso (not (al_nth(1, Ins) =:= 4)) andalso (not (al_nth(1, Ins) =:= 5))) of
                             true -> R = al_nth(1, Ins),
                             Imm_2 = al_nth(2, Ins),
@@ -4660,7 +4773,7 @@ end, Chg);
                                 true -> al_put(RegM, R, Imm_2);
                                 false -> maps:remove(R, RegM)
                             end,
-                            xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Rm1, SlotM, al_cons(Ins, Acc), Chg);
+                            xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, Rm1, SlotM, al_cons(Ins, Acc), Chg);
                             false -> case ((Op =:= 163) andalso
                                 (al_nth(1, Ins) =:= al_nth(2, Ins)) andalso
                                 (not (al_nth(1, Ins) =:= 4)) andalso
@@ -4668,41 +4781,19 @@ end, Chg);
                                 true -> xa_be_x64_fwd_imm_ovf_loop(
                                     R1,
                                     SafeSlotMin,
+                                    Defs,
                                     al_put(RegM, al_nth(1, Ins), 0),
                                     SlotM,
                                     al_cons(Ins, Acc),
                                     Chg
                                 );
-                                false -> case ((Op =:= 0) orelse
-                                    (Op =:= 5) orelse
-                                    (Op =:= 6) orelse
-                                    (Op =:= 7) orelse
-                                    (Op =:= 8) orelse
-                                    (Op =:= 9) orelse
-                                    (Op =:= 21) orelse
-                                    (Op =:= 53) orelse
-                                    (Op =:= 59) orelse
-                                    (Op =:= 60) orelse
-                                    (Op =:= 18) orelse
-                                    (Op =:= 19) orelse
-                                    (Op =:= 20)) of
-                                    true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, #{}, #{}, al_cons(Ins, Acc), Chg);
-                                    false -> case ((((Op =:= 39) orelse
-                                                (Op =:= 136) orelse
-                                                (Op =:= 144) orelse
-                                                (Op =:= 96) orelse
-                                                (Op =:= 98) orelse
-                                                (Op =:= 115) orelse
-                                                (Op =:= 3) orelse
-                                                (Op =:= 142)) andalso
-                                            (al_nth(1, Ins) =:= 5)) orelse
-                                        (((Op =:= 41) orelse (Op =:= 43) orelse (Op =:= 45) orelse (Op =:= 188) orelse (Op =:= 211)) andalso
-                                            ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)))) of
-                                        true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, #{}, #{}, al_cons(Ins, Acc), Chg);
-                                        false -> case ((Op =:= 71) orelse (Op =:= 150) orelse (Op =:= 3) orelse (Op =:= 142)) of
-                                            true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, RegM, SlotM, al_cons(Ins, Acc), Chg);
-                                            false -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, #{}, SlotM, al_cons(Ins, Acc), Chg)
-                                        end
+                                false -> case ((Op =:= 71) orelse
+                                    (Op =:= 150) orelse
+                                    (((Op =:= 3) orelse (Op =:= 142)) andalso (not (al_nth(1, Ins) =:= 5)))) of
+                                    true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, RegM, SlotM, al_cons(Ins, Acc), Chg);
+                                    false -> case al_truthy(xa_be_x64_ovf_slot_safe_p(Op, Ins)) of
+                                        true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, #{}, SlotM, al_cons(Ins, Acc), Chg);
+                                        false -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, #{}, #{}, al_cons(Ins, Acc), Chg)
                                     end
                                 end
                             end
@@ -4717,7 +4808,8 @@ xa_be_x64_fwd_imm_ovf_stores(Ir, SafeSlotMin) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse (SafeSlotMin >= 0)) of
         true -> Ir;
         false ->
-            R = xa_be_x64_fwd_imm_ovf_loop(Ir, SafeSlotMin, #{}, #{}, nil, nil),
+            Defs = xa_be_x64_ovf_collect_defs(Ir, #{}),
+            R = xa_be_x64_fwd_imm_ovf_loop(Ir, SafeSlotMin, Defs, #{}, #{}, nil, nil),
             case al_truthy(al_cdr(R)) of
                 true -> al_car(R);
                 false -> Ir
@@ -4891,7 +4983,7 @@ xa_be_x64_tc_ovf_cfg_build(Xs, CurLbl, Defs, SuccsM) ->
                             false -> SuccsM
                         end,
                         xa_be_x64_tc_ovf_cfg_build(R1, nil, Defs, Sm1_2);
-                        false -> case ((Op =:= 21) orelse (Op =:= 75) orelse (Op =:= 9)) of
+                        false -> case ((Op =:= 21) orelse (Op =:= 9)) of
                             true -> xa_be_x64_tc_ovf_cfg_build(R1, nil, Defs, SuccsM);
                             false -> xa_be_x64_tc_ovf_cfg_build(R1, CurLbl, Defs, SuccsM)
                         end
@@ -5097,8 +5189,6 @@ xa_be_x64_tc_ovf_find_slots(Xs, RefLbls, WrCnt, BadSlot, RegM, SlotM) ->
                                         (Op =:= 10) orelse
                                         (Op =:= 22) orelse
                                         (Op =:= 28) orelse
-                                        (Op =:= 31) orelse
-                                        (Op =:= 137) orelse
                                         (Op =:= 150) orelse
                                         (Op =:= 71) orelse
                                         (Op =:= 18) orelse
@@ -5113,7 +5203,8 @@ xa_be_x64_tc_ovf_find_slots(Xs, RefLbls, WrCnt, BadSlot, RegM, SlotM) ->
                                             (Op =:= 16) orelse
                                             (Op =:= 70) orelse
                                             ((Op >= 23) andalso (Op =< 27)) orelse
-                                            ((Op >= 32) andalso (Op =< 36)) orelse
+                                            ((Op >= 31) andalso (Op =< 36)) orelse
+                                            (Op =:= 137) orelse
                                             (Op =:= 163)) of
                                             true -> xa_be_x64_tc_ovf_find_slots(
                                                 al_cdr(Xs),
@@ -5136,7 +5227,7 @@ xa_be_x64_tc_ovf_find_slots(Xs, RefLbls, WrCnt, BadSlot, RegM, SlotM) ->
 
 %% Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 % local
-xa_be_x64_tc_ovf_rewrite(Xs, SlotM, Acc) ->
+xa_be_x64_tc_ovf_rewrite(Xs, SlotM, Defs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -5154,17 +5245,18 @@ xa_be_x64_tc_ovf_rewrite(Xs, SlotM, Acc) ->
                         (al_nth(3, N1) =:= 11) andalso
                         maps:is_key(al_nth(2, N1), SlotM))
                 end) andalso
-                al_truthy(xa_be_x64_r11_dead_at_p(al_cdr(R1)))) of
-                true -> xa_be_x64_tc_ovf_rewrite(al_cdr(R1), SlotM, Acc);
+                al_truthy(xa_be_x64_r11_dead_at_p(al_cdr(R1), Defs))) of
+                true -> xa_be_x64_tc_ovf_rewrite(al_cdr(R1), SlotM, Defs, Acc);
                 false -> case ((Op =:= 3) andalso (al_nth(1, Ins) =:= 5) andalso maps:is_key(al_nth(2, Ins), SlotM)) of
-                    true -> xa_be_x64_tc_ovf_rewrite(R1, SlotM, Acc);
+                    true -> xa_be_x64_tc_ovf_rewrite(R1, SlotM, Defs, Acc);
                     false -> case ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5) andalso maps:is_key(al_nth(3, Ins), SlotM)) of
                         true -> xa_be_x64_tc_ovf_rewrite(
                             R1,
                             SlotM,
+                            Defs,
                             al_cons([70, al_nth(1, Ins), maps:get(al_nth(3, Ins), SlotM, nil)], Acc)
                         );
-                        false -> xa_be_x64_tc_ovf_rewrite(R1, SlotM, al_cons(Ins, Acc))
+                        false -> xa_be_x64_tc_ovf_rewrite(R1, SlotM, Defs, al_cons(Ins, Acc))
                     end
                 end
             end
@@ -5187,7 +5279,7 @@ xa_be_x64_tc_ovf_leaf_fwd(Ir) ->
                             SlotM = xa_be_x64_tc_ovf_find_slots(Ir, al_nth(1, Sc), al_nth(2, Sc), al_nth(3, Sc), #{}, #{}),
                             case (al_len(SlotM) =:= 0) of
                                 true -> Ir;
-                                false -> xa_be_x64_tc_ovf_rewrite(Ir, SlotM, nil)
+                                false -> xa_be_x64_tc_ovf_rewrite(Ir, SlotM, Defs, nil)
                             end
                     end
             end
@@ -5338,11 +5430,15 @@ xa_air_ipa_fix_op_p(Opnd, Blks, Vt, IncM, Fuel) ->
                             true -> Blk = al_at(Blks, al_nth(3, Ve)),
                             Pos = xa_air_ipa_fix_bp_pos(xa_air_blk_params(Blk), Vn, 0),
                             Eds = maps:get(xa_air_blk_name(Blk), IncM, nil),
-                            case (Pos >= 0) of
+                            case (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"))) of
                                 true ->
-                                    case (is_list(Eds) andalso Eds =/= []) of
+                                    case (Pos >= 0) of
                                         true ->
-                                            xa_air_ipa_fix_edges_ok_p(Eds, Pos, Blks, Vt, IncM, al_wrap((Fuel - 1)));
+                                            case (is_list(Eds) andalso Eds =/= []) of
+                                                true ->
+                                                    xa_air_ipa_fix_edges_ok_p(Eds, Pos, Blks, Vt, IncM, al_wrap((Fuel - 1)));
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
                                 false -> nil
