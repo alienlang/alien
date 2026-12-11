@@ -860,5 +860,71 @@
       "lean4_public_theorems_verified": 425,
       "lean4_total_theorems_verified": 444
     }
+  },
+  "wave25_arm64_struct56_cmn_sub30kib_core_redteam_studio_v12_and_lean450": {
+    "wave25a_arm64_struct56_cmn_uikit_dedup_and_gif_split": {
+      "arm64_alienpic_ios_obj_bytes": 85903,
+      "arm64_alienpic_android_obj_bytes": 99256,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_min_us": 9.17,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.67,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.88,
+      "speedup_vs_clang_o2_pinch_p50": 1.125,
+      "apple_silicon_m4_pro_w3_lazy10k_min_us": 1.46,
+      "apple_silicon_m4_pro_w3_lazy10k_p50_us": 1.58,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_min_us": 1.54,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 1.67,
+      "speedup_vs_clang_o2_w3_lazy10k_p50": 1.057,
+      "apple_silicon_m4_pro_w1_flex500_min_us": 43.25,
+      "apple_silicon_m4_pro_w1_flex500_p50_us": 45.58,
+      "apple_silicon_m4_pro_w1_flex500_clang_o2_min_us": 49.71,
+      "apple_silicon_m4_pro_w1_flex500_clang_o2_p50_us": 52.75,
+      "speedup_vs_clang_o2_w1_flex500_p50": 1.157,
+      "apple_silicon_m4_pro_w2_diff1k_min_us": 58.88,
+      "apple_silicon_m4_pro_w2_diff1k_p50_us": 63.62,
+      "apple_silicon_m4_pro_w2_diff1k_clang_o2_min_us": 63.0,
+      "apple_silicon_m4_pro_w2_diff1k_clang_o2_p50_us": 72.17,
+      "speedup_vs_clang_o2_w2_diff1k_p50": 1.134,
+      "render_iteration_gif_c_loc": 1833,
+      "render_iteration_gif_codec_h_loc": 1039,
+      "max_non_lean_touch_source_file_loc": 1986
+    },
+    "wave25b_sub30kib_core_wasm_zero_json_db_and_dual_witnesses": {
+      "alien_touch_core_wasm_raw_bytes_clang22": 66360,
+      "alien_touch_core_wasm_gz9_bytes_clang22": 30561,
+      "alien_touch_core_wasm_raw_bytes_clang21": 66632,
+      "alien_touch_core_wasm_gz9_bytes_clang21": 30734,
+      "alienpic_aot_wasm_raw_bytes": 31768,
+      "alienpic_aot_wasm_gz9_bytes": 11665,
+      "alien_touch_web_mjs_gz9_bytes": 17482,
+      "app_glue_css_gz9_bytes_clang22": 5817,
+      "app_glue_css_gz9_bytes_clang21": 5819,
+      "cold_ui_shell_gz9_bytes_clang22": 65525,
+      "cold_ui_shell_gz9_bytes_clang21": 65700,
+      "lazy_alienpic_db_wasm_raw_bytes": 172512,
+      "lazy_alienpic_db_wasm_gz9_bytes": 72891,
+      "bun_1_3_alienpic_aot_min_us": 50.2,
+      "bun_1_3_alienpic_aot_p50_us": 55.9,
+      "live_ios26_mobile_safari_verified": true
+    },
+    "wave25c_3provider_redteam_jni_ios_web_hardening": {
+      "independent_reviewers": 3,
+      "confirmed_fixes_landed": 9,
+      "web_host_tests_passed": 118,
+      "web_7mod_combined_gz9_bytes": 24478,
+      "web_7mod_combined_gz6_bytes": 24563,
+      "alienpic_e2e_flows_passed": 28,
+      "ios_smoke_ubsan_trap_passed": true
+    },
+    "wave25d_studio_v12_all_4_pillars_zero_bloat": {
+      "db_mobile_adrs_v2_row_seg_view_and_adms_crc32c_verified": true,
+      "audio_rt_rnn_vad_w10b_4backend_c11_wasm_a64_x64_avx2_verified": true,
+      "ml_mobile_wave7_q8_0_0ulp_vs_ref_numerics_verified": true,
+      "mobile_media_wave5_33pt_3d_lut_and_camera_filter_alpha_exact": true,
+      "core_bloat_bytes": 0
+    },
+    "wave25e_lean4_milestone_450": {
+      "lean4_public_theorems_verified": 450,
+      "lean4_total_theorems_verified": 473
+    }
   }
 }
