@@ -2450,7 +2450,7 @@ template <typename A = AlVal>
   (void)(al_print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared"));
   (void)(al_print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared"));
   (void)(al_print("  --check-contracts         Enable runtime requires/ensures contract checks"));
-  (void)(al_print("  --verify-ir               Verify user AIR and post-RA MIR for native ELF, object, and XAO builds"));
+  (void)(al_print("  --verify-ir               Verify user AIR and backend invariants for ELF, native object, XAO, and Wasm32 builds"));
   (void)(al_print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration"));
   (void)(al_print("                            (preserves runtime type/memory safety guards and capability checks)"));
   (void)(al_print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any"));

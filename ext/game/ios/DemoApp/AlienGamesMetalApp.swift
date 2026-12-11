@@ -10,44 +10,64 @@ import os.lock
 
 // Lock-guarded FM synth state shared cleanly between main thread and CoreAudio real-time thread
 // without capturing the UIViewController inside the audio render callback.
+// Heap-allocates os_unfair_lock_s to guarantee address stability under Swift exclusivity rules.
 final class NativeSynthState {
-  private var lock = os_unfair_lock_s()
+  private let lock: UnsafeMutablePointer<os_unfair_lock_s>
   private var freq: Float = 0
   private var env: Float = 0
   private var phase: Float = 0
+  private var triggerGen: UInt64 = 0
+
+  init() {
+    lock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
+    lock.initialize(to: os_unfair_lock_s())
+  }
+
+  deinit {
+    lock.deinitialize(count: 1)
+    lock.deallocate()
+  }
 
   func trigger(freqHz: Float) {
-    os_unfair_lock_lock(&lock)
-    freq = freqHz
+    guard freqHz.isFinite && freqHz > 0 else { return }
+    os_unfair_lock_lock(lock)
+    freq = min(max(freqHz, 80.0), 8000.0)
     env = 0.7
-    os_unfair_lock_unlock(&lock)
+    triggerGen &+= 1
+    os_unfair_lock_unlock(lock)
   }
 
   func render(frameCount: Int, sampleRate: Float, abl: UnsafeMutableAudioBufferListPointer) {
-    os_unfair_lock_lock(&lock)
-    let f = freq; var e = env; var ph = phase
-    os_unfair_lock_unlock(&lock)
-    if e <= 0.001 {
+    guard frameCount > 0 else { return }
+    os_unfair_lock_lock(lock)
+    let f = freq; var e = env; var ph = phase; let gen = triggerGen
+    os_unfair_lock_unlock(lock)
+    if e <= 0.001 || !f.isFinite || !e.isFinite || !ph.isFinite {
       for buf in abl {
-        if let ptr = buf.mData?.assumingMemoryBound(to: Float.self) {
-          for i in 0..<frameCount { ptr[i] = 0 }
+        let cap = min(frameCount, Int(buf.mDataByteSize) / MemoryLayout<Float>.stride)
+        if cap > 0, let ptr = buf.mData?.assumingMemoryBound(to: Float.self) {
+          for i in 0..<cap { ptr[i] = 0 }
         }
       }
       return
     }
-    let invSr = 2.0 * Float.pi / max(8000.0, sampleRate)
+    let invSr = 2.0 * Float.pi / max(8000.0, sampleRate.isFinite ? sampleRate : 44100.0)
+    let twoPi = 2.0 * Float.pi
     for i in 0..<frameCount {
       ph += f * invSr
-      if ph > 2.0 * Float.pi { ph -= 2.0 * Float.pi }
+      if ph >= twoPi { ph = fmodf(ph, twoPi) }
       let s = sinf(ph + 0.45 * sinf(ph * 2.0)) * e * 0.18
       e *= 0.9992
       for buf in abl {
-        if let ptr = buf.mData?.assumingMemoryBound(to: Float.self) { ptr[i] = s }
+        let cap = Int(buf.mDataByteSize) / MemoryLayout<Float>.stride
+        if i < cap, let ptr = buf.mData?.assumingMemoryBound(to: Float.self) { ptr[i] = s }
       }
     }
-    os_unfair_lock_lock(&lock)
-    env = e; phase = ph
-    os_unfair_lock_unlock(&lock)
+    os_unfair_lock_lock(lock)
+    if triggerGen == gen {
+      env = e; phase = ph
+    }
+    os_unfair_lock_unlock(lock)
   }
 }
 
@@ -377,6 +397,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
 
   private func pushBgQuad(_ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ x3: Float, _ y3: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
     if bgVerts.count + 6 > maxVertsPerPass { return }
+    guard x0.isFinite && y0.isFinite && x1.isFinite && y1.isFinite && x2.isFinite && y2.isFinite && x3.isFinite && y3.isFinite else { return }
     let p0 = ndc(x0, y0, fw, fh), p1 = ndc(x1, y1, fw, fh), p2 = ndc(x2, y2, fw, fh), p3 = ndc(x3, y3, fw, fh)
     let v0 = AgVertex(x: p0.0, y: p0.1, z: 0, r: col.0, g: col.1, b: col.2, a: col.3)
     let v1 = AgVertex(x: p1.0, y: p1.1, z: 0, r: col.0, g: col.1, b: col.2, a: col.3)
@@ -387,8 +408,10 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   }
 
   private func pushTri(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float, _ z16: UInt32 = 0) {
-    if col.3 <= 0.004 { return }
+    if col.3 <= 0.004 || !fw.isFinite || !fh.isFinite || fw < 1.0 || fh < 1.0 { return }
+    guard x0.isFinite && y0.isFinite && x1.isFinite && y1.isFinite && x2.isFinite && y2.isFinite else { return }
     let p0 = ndc(x0, y0, fw, fh), p1 = ndc(x1, y1, fw, fh), p2 = ndc(x2, y2, fw, fh)
+    guard p0.0.isFinite && p0.1.isFinite && p1.0.isFinite && p1.1.isFinite && p2.0.isFinite && p2.1.isFinite else { return }
     let isDepthOpaque = !additive && z16 > 0 && col.3 >= 0.985
     let z: Float = isDepthOpaque ? (Float(min(65535, z16)) / 65535.0) * 0.96 + 0.02 : 0.0
     let v0 = AgVertex(x: p0.0, y: p0.1, z: z, r: col.0, g: col.1, b: col.2, a: col.3)
@@ -409,13 +432,16 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   }
 
   private func pushLine(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ lw: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+    guard x0.isFinite && y0.isFinite && x1.isFinite && y1.isFinite && lw.isFinite else { return }
     let dx = x1 - x0, dy = y1 - y0
-    let len = max(0.001, sqrtf(dx*dx + dy*dy))
-    let nx = -dy / len * (lw * 0.5), ny = dx / len * (lw * 0.5)
+    let len = hypotf(dx, dy)
+    guard len.isFinite && len >= 0.001 else { return }
+    let nx = (-dy / len) * (lw * 0.5), ny = (dx / len) * (lw * 0.5)
     pushQuad(additive, x0 - nx, y0 - ny, x1 - nx, y1 - ny, x1 + nx, y1 + ny, x0 + nx, y0 + ny, col, fw, fh)
   }
 
   private func pushDisc(_ additive: Bool, _ cx: Float, _ cy: Float, _ r: Float, _ segs: Int, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+    guard segs > 0 && cx.isFinite && cy.isFinite && r.isFinite && r > 0 else { return }
     let step = (2.0 * Float.pi) / Float(segs)
     for k in 0..<segs {
       let a0 = Float(k) * step, a1 = Float(k + 1) * step
@@ -430,11 +456,15 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
       hudLabel.text = "  NATIVE ARM64 · METAL · renderRc=\(nBytes)  "
       return
     }
+    if rdU32(0) != 0x4C444741 { return } // "AGDL"
+    let totalHdr = Int(rdU32(12))
+    if totalHdr < 40 || totalHdr > Int(nBytes) || (totalHdr & 3) != 0 { return }
 
-    let limit = Int(nBytes)
+    let limit = totalHdr
     let cmdCount = min(Int(rdU32(8)), 4096)
-    let fw = Float(max(1, rdU32(16)))
-    let fh = Float(max(1, rdU32(20)))
+    let rawW = rdU32(16), rawH = rdU32(20)
+    let fw = Float((rawW >= 1 && rawW <= 8192) ? rawW : 1)
+    let fh = Float((rawH >= 1 && rawH <= 8192) ? rawH : 1)
 
     bgVerts.removeAll(keepingCapacity: true)
     depthVerts.removeAll(keepingCapacity: true)
@@ -513,27 +543,34 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         var s = rdU32(off + 4)
         if s == 0 { s = 0x13579bdf }
         let sy0 = rdF32(off + 8), px = rdF32(off + 12)
-        for _ in 0..<min(Int(b), 120) {
-          s ^= s << 13; s ^= s >> 17; s ^= s << 5
-          let sx = Float(s & 0xffff) / 65536.0 * fw
-          s ^= s << 13; s ^= s >> 17; s ^= s << 5
-          let d = 0.35 + Float(s & 255) / 255.0 * 0.95
-          let sy = fmodf(Float((s >> 8) & 0xffff) / 65536.0 * fh + sy0 * d * px, fh)
-          let y = sy < 0 ? sy + fh : sy
-          pushQuad(true, sx, y, sx + 1.8, y, sx + 1.8, y + 1.8, sx, y + 1.8, (0.75, 0.95, 1.0, 0.55), fw, fh)
+        if sy0.isFinite && px.isFinite {
+          for _ in 0..<min(Int(b), 120) {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5
+            let sx = Float(s & 0xffff) / 65536.0 * fw
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5
+            let d = 0.35 + Float(s & 255) / 255.0 * 0.95
+            let sy = fmodf(Float((s >> 8) & 0xffff) / 65536.0 * fh + sy0 * d * px, fh)
+            if sy.isFinite {
+              let y = sy < 0 ? sy + fh : sy
+              pushQuad(true, sx, y, sx + 1.8, y, sx + 1.8, y + 1.8, sx, y + 1.8, (0.75, 0.95, 1.0, 0.55), fw, fh)
+            }
+          }
         }
         off += 20
       } else if op == 8 {
         if off + 28 > limit { break }
-        let cx = rdF32(off + 4), cy = rdF32(off + 8), rOut = max(2.0, rdF32(off + 16))
+        let cx = rdF32(off + 4), cy = rdF32(off + 8), rawROut = rdF32(off + 16)
         let cIn = unpack(rdU32(off + 20))
-        if rOut > lightBestR {
+        if cx.isFinite && cy.isFinite && rawROut.isFinite {
+          let rOut = max(2.0, rawROut)
           let lp = ndc(cx, cy, fw, fh)
-          lightBestR = rOut
-          lightUni = AgLightUniform(lx: lp.0, ly: lp.1, lr: cIn.0, lg: cIn.1, lb: cIn.2, enabled: 1.0)
+          if rOut > lightBestR && lp.0.isFinite && lp.1.isFinite {
+            lightBestR = rOut
+            lightUni = AgLightUniform(lx: lp.0, ly: lp.1, lr: cIn.0, lg: cIn.1, lb: cIn.2, enabled: 1.0)
+          }
+          pushDisc(true, cx, cy, rOut, 18, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.28), fw, fh)
+          pushDisc(true, cx, cy, rOut * 0.52, 16, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.45), fw, fh)
         }
-        pushDisc(true, cx, cy, rOut, 18, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.28), fw, fh)
-        pushDisc(true, cx, cy, rOut * 0.52, 16, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.45), fw, fh)
         off += 28
       } else if op == 9 { if off + 36 > limit { break }; off += 36 }
       else if op == 10 {

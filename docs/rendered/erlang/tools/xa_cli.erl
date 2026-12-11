@@ -1328,7 +1328,7 @@ xac_active_non_compile_flag(Opts) ->
         end
     end.
 
-%% Reject modes that do not compile user code through a verified native backend.
+%% Reject modes that do not compile user code through a verified backend.
 % local
 % -spec xac_verify_ir_conflict_err(xac_opts()) -> any().
 xac_verify_ir_conflict_err(Opts) ->
@@ -1349,16 +1349,9 @@ xac_verify_ir_conflict_err(Opts) ->
                             end of
                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                 _ ->
-                                    case case al_truthy(maps:get("acr", Opts, nil)) of
+                                    case al_truthy(maps:get("acr", Opts, nil)) of
                                         true -> "--acr";
                                         false -> nil
-                                    end of
-                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                        _ ->
-                                            case al_truthy(xac_wasm_target_p(Opts)) of
-                                                true -> "--target wasm32";
-                                                false -> nil
-                                            end
                                     end
                             end
                     end

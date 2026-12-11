@@ -3542,7 +3542,7 @@ xa_obj_finish_isa(Prep, Td, LibP, Pfx, Minos, Sdk, NurseryBytes, CheckP, Shk) ->
                 CheckP
             );
             false -> case (Isa =:= "wasm32") of
-                true -> xa_be_wasm_compile_mod_opts(
+                true -> xa_be_wasm_compile_mod_opts_v(
                     al_nth(0, Prep),
                     al_nth(1, Prep),
                     al_nth(2, Prep),
@@ -3554,7 +3554,8 @@ xa_obj_finish_isa(Prep, Td, LibP, Pfx, Minos, Sdk, NurseryBytes, CheckP, Shk) ->
                     al_nth(6, Prep),
                     Td,
                     NurseryBytes,
-                    Shk
+                    Shk,
+                    CheckP
                 );
                 false -> error(("xa-compile-air-obj: unsupported target ISA: " ++ al_str(Isa)))
             end
@@ -3633,10 +3634,6 @@ xa_compile_air_obj_opts_ir_fpc(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath
     Pfx = case is_list(LibPfx) of
         true -> LibPfx;
         false -> ""
-    end,
-    _Vchk = case (al_truthy(CheckP) andalso al_truthy(xa_tgt_wasm_p(Td))) of
-        true -> error("--verify-ir is not supported for Wasm");
-        false -> true
     end,
     Prep = xa_obj_prep_lmod_fpc(
         Forms,

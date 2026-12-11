@@ -1473,11 +1473,9 @@ xav_a64_inst_policy_err(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, T2I
     end.
 
 %% Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
-%% mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication
-%% or forward (`mv-bad-pub`, `mv-pub-chk`, `mv-fwd`); `ret` rejects `mv-bad-pub`, checks every returned lane (`x0`,
-%% published MV lanes, forwarded overwritten lanes `fwd-chk`, and `raw-mv` lanes) holds no tracked pointer, and checks
-%% `x0`, published MV lanes, and `fwd-chk` lanes hold no call-clobbered dead register (enforcing `cd-m` on `raw-mv`
-%% `x1..x7` awaits fixing the AArch64 peephole `seen-clr` DCE bug on `raw-mv` `ret`).
+%% mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication;
+%% `ret` rejects `mv-bad-pub` and checks every returned lane (`x0`, published MV lanes, forwarded overwritten lanes
+%% `fwd-chk`, and `raw-mv` lanes) holds neither a tracked pointer nor a call-clobbered dead register (`cd-m`).
 % -spec xav_a64_exit_ptr_err(list(), string(), integer()) -> string().
 xav_a64_exit_ptr_err(St, What, RetM) ->
     case (not (What =:= "ret")) of
@@ -1508,7 +1506,7 @@ xav_a64_exit_ptr_err(St, What, RetM) ->
             MvM = (PubM bor FwdM),
             ChkM = ((1 bor (RetM band 255)) bor MvM),
             Pm = (ChkM band xav_a64_all_ptr_mask(St)),
-            Cm = ((1 bor MvM) band al_at(St, 33)),
+            Cm = (ChkM band al_at(St, 33)),
             case (not (Pm =:= 0)) of
                 true -> (What ++ " returns a frame/stack/TC pointer in x" ++ al_str(xav_first_bit_loop(Pm, 0)));
                 false -> case (not (Cm =:= 0)) of
