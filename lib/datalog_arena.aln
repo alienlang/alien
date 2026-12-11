@@ -636,7 +636,23 @@
                 (mask (i32-vec-ref m (fx+ d 5))))
            (fx< (ht-slot-buf m tups-off ht-off mask (fxand h mask) cand-off ar) 0))))))
 
-  ;; Read-only O(1) membership test in Full[pred] restricted to committed rows < max-row.
+  ;; Linear scan of unary rows [row..end) in tups-off for value a.
+  (def- scan-tups-1? ((m &i32-vec) (tups-off i64) (row i64) (end i64) (a i64)) -> bool
+    (cond
+      ((fx>= row end) nil)
+      ((fx= (i32-vec-ref m (fx+ tups-off row)) a) t)
+      (t (scan-tups-1? m tups-off (fx+ row 1) end a))))
+
+  ;; Linear scan of binary rows [row..end) in tups-off for pair (a, b).
+  (def- scan-tups-2? ((m &i32-vec) (tups-off i64) (row i64) (end i64) (a i64) (b i64)) -> bool
+    (if (fx>= row end)
+      nil
+      (let ((p (fx+ tups-off (fxshl row 1))))
+        (if (and (fx= (i32-vec-ref m p) a) (fx= (i32-vec-ref m (fx+ p 1)) b))
+          t
+          (scan-tups-2? m tups-off (fx+ row 1) end a b)))))
+
+  ;; Read-only membership test in Full[pred] restricted to committed rows < max-row.
   (def rel-contains-buf-upto? ((m &i32-vec) (pred i64) (cand-off i64) (max-row i64)) -> bool
     (let* ((d (rdesc m pred))
            (ar (i32-vec-ref m d))
@@ -644,8 +660,27 @@
       (cond
         ((or (fx<= cnt 0) (fx<= max-row 0)) nil)
         ((fx= ar 0) t)
-        ((fx= ar 1) (rel-contains-1? m pred (i32-vec-ref m cand-off)))
-        ((fx= ar 2) (rel-contains-2? m pred (i32-vec-ref m cand-off) (i32-vec-ref m (fx+ cand-off 1))))
+        ((fx= ar 1)
+         (let ((a (i32-vec-ref m cand-off)))
+           (cond
+             ((not (rel-contains-1? m pred a)) nil)
+             ((fx>= max-row cnt) t)
+             (t
+              (let ((tups-off (i32-vec-ref m (fx+ d 3))))
+                (if (fx<= max-row (fx- cnt max-row))
+                  (scan-tups-1? m tups-off 0 max-row a)
+                  (not (scan-tups-1? m tups-off max-row cnt a))))))))
+        ((fx= ar 2)
+         (let ((a (i32-vec-ref m cand-off))
+               (b (i32-vec-ref m (fx+ cand-off 1))))
+           (cond
+             ((not (rel-contains-2? m pred a b)) nil)
+             ((fx>= max-row cnt) t)
+             (t
+              (let ((tups-off (i32-vec-ref m (fx+ d 3))))
+                (if (fx<= max-row (fx- cnt max-row))
+                  (scan-tups-2? m tups-off 0 max-row a b)
+                  (not (scan-tups-2? m tups-off max-row cnt a b))))))))
         (t
          (let* ((h (hash-buf m cand-off ar))
                 (tups-off (i32-vec-ref m (fx+ d 3)))
