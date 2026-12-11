@@ -1978,7 +1978,7 @@ xa_be_a64_peep_run_r6(Xs, Cfg, SafeSlotMin, FpdEnv, Fpd, CopyM, AndM, SlotM0, Qs
             false -> Ins0 = al_car(Xs),
             Ins = case (CopyM =:= nil orelse CopyM =:= []) of
                 true -> Ins0;
-                false -> xa_be_a64_peep_copy_prop(Ins0, CopyM)
+                false -> xa_be_a64_peep_copy_prop_fpd(Ins0, CopyM, Fpd)
             end,
             R1 = al_cdr(Xs),
             Op = al_car(Ins),

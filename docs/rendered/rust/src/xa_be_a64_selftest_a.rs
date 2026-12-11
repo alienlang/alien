@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 45 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2407,65 +2407,142 @@ pub fn xa_be_a64_r5_local_peep_selftest() -> Val {
     ];
     let wide = reverse(nth(0, xa_be_a64_init_nil_slots(0, 10, vec![None, None, None])));
     let wide_edge = reverse(nth(0, xa_be_a64_init_nil_slots(119, 127, vec![None, None, None])));
-    (
-        (xa_be_a64_peep_rotate_loops(loop_ir, None) == loop_out) &&
-        (
-            (xa_be_a64_peep_rotate_loops(no_rotate, None) == no_rotate) &&
-            (
-                (xa_be_a64_peep_branch_select(
+    if (xa_be_a64_peep_rotate_loops(loop_ir, None) == loop_out) {
+        if (xa_be_a64_peep_rotate_loops(no_rotate, None) == no_rotate) {
+            if (xa_be_a64_peep_branch_select(
                     vec![sym("bcond"), "eq", 12],
                     vec![vec![sym("add-i"), 0, 1, 1], vec![sym("lbl"), 12]],
                     12
-                ) == vec![sym("csinc"), 0, 0, 1, "eq"]) &&
-                (
-                    (xa_be_a64_peep_branch_select(
+                ) == vec![sym("csinc"), 0, 0, 1, "eq"]) {
+                if (xa_be_a64_peep_branch_select(
                         vec![sym("bcond"), "ne", 12],
                         vec![vec![sym("movn"), 2, 0, 0], vec![sym("lbl"), 12]],
                         12
-                    ) == vec![sym("csinv"), 2, 2, 31, "ne"]) &&
-                    (
-                        (xa_be_a64_peep_branch_select(
+                    ) == vec![sym("csinv"), 2, 2, 31, "ne"]) {
+                    if (xa_be_a64_peep_branch_select(
                             vec![sym("bcond"), "eq", 12],
                             vec![vec![sym("mov-rr"), 0, 31], vec![sym("lbl"), 12]],
                             12
-                        )).is_none() &&
-                        (
-                            (xa_be_a64_peep_branch_select(
+                        )).is_none() {
+                        if (xa_be_a64_peep_branch_select(
                                 vec![sym("bcond"), "eq", 12],
                                 vec![vec![sym("lbl"), 11], vec![sym("mov-rr"), 0, 1], vec![sym("lbl"), 12]],
                                 12
-                            )).is_none() &&
-                            (
-                                (xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, 0) == vec![sym("str-rx"), 14, 8, 12, 1]) &&
-                                (
-                                    (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldr-rx"), 8, 9, 12, 0], mem, 0)).is_none() &&
-                                    (
-                                        (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldr-rx"), 14, 9, 13, 0], mem, 0)).is_none() &&
-                                        (
-                                            (xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, xa_be_a64_peep_gbit(13))).is_none() &&
-                                            (
-                                                (xa_be_a64_peep_final_reloads(store_ir, -64, None) == store_out) &&
-                                                (
-                                                    (xa_be_a64_peep_final_reloads(store_ir, -8, None) == store_ir) &&
-                                                    (
-                                                        (wide == vec![
+                            )).is_none() {
+                            if (xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, 0) == vec![sym("str-rx"), 14, 8, 12, 1]) {
+                                if (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldr-rx"), 8, 9, 12, 0], mem, 0)).is_none() {
+                                    if (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldr-rx"), 14, 9, 13, 0], mem, 0)).is_none() {
+                                        if (xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, xa_be_a64_peep_gbit(13))).is_none() {
+                                            if (xa_be_a64_peep_final_reloads(store_ir, -64, None) == store_out) {
+                                                if (xa_be_a64_peep_final_reloads(store_ir, -8, None) == store_ir) {
+                                                    if (wide == vec![
                                                             vec![sym("stur-x"), 16, 29, -16],
                                                             vec![sym("v-dup-gpr"), sym("d2"), 31, 16],
                                                             vec![sym("stp-q-off"), 31, 31, 29, -3],
                                                             vec![sym("stp-q-off"), 31, 31, 29, -5],
                                                             vec![sym("stur-x"), 16, 29, -88]
-                                                        ]) &&
-                                                        (wide_edge == vec![
-                                                            vec![sym("v-dup-gpr"), sym("d2"), 31, 16],
-                                                            vec![sym("stp-q-off"), 31, 31, 29, -62],
-                                                            vec![sym("stp-q-off"), 31, 31, 29, -64]
-                                                        ])
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
+                                                        ]) {
+                                                        if (wide_edge == vec![
+                                                                vec![sym("v-dup-gpr"), sym("d2"), 31, 16],
+                                                                vec![sym("stp-q-off"), 31, 31, 29, -62],
+                                                                vec![sym("stp-q-off"), 31, 31, 29, -64]
+                                                            ]) {
+                                                            xa_be_a64_csp_own_peep_selftest()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Verify csp-v1 owner tracking across diamond csel/csneg and fused tbnz, plus fpd/x17 cold-safepoint save preservation.
+pub fn xa_be_a64_csp_own_peep_selftest() -> Val {
+    let o7 = vec![7, 1, None];
+    let o8 = vec![8, 0, None];
+    let o9 = vec![9, 0, None];
+    let o12a = vec![12, 0, None];
+    let o12b = vec![12, 3, None];
+    let o12c = vec![12, 4, None];
+    let o16 = vec![16, 0, None];
+    let i_movz = vec![sym("movz"), 21, 8192, 1];
+    let i_ldur = vec![sym("ldur-x"), 0, 19, 6];
+    let csel_in = vec![
+        vec![sym("bcond"), "gt", 10],
+        vec![sym("mov-rr"), 21, 1],
+        vec![sym("b"), 11],
+        vec![sym("lbl"), 10],
+        i_movz,
+        vec![sym("lbl"), 11],
+        i_ldur
+    ];
+    let csel_oin = vec![o7, o7, o7, o8, o8, o9, o9];
+    let csel_out = vec![i_movz, vec![sym("csel"), 21, 21, 1, "gt"], i_ldur];
+    let csel_oout = xa_be_a64_own_step(csel_in, csel_oin, csel_out);
+    let csneg_oout = xa_be_a64_own_step(csel_in, csel_oin, vec![i_movz, vec![sym("csneg"), 21, 21, 21, "le"], i_ldur]);
+    let i_bl = vec![sym("bl"), "xfn_1"];
+    let i_lbl16 = vec![sym("lbl"), 20];
+    let br_in = vec![i_bl, vec![sym("tst-bm"), 0, 54, 0], vec![sym("bcond"), "ne", 21], i_lbl16];
+    let br_oin = vec![o12a, o12b, o12c, o16];
+    let br_oout = xa_be_a64_own_step(br_in, br_oin, vec![i_bl, vec![sym("tbnz"), 0, 10, 21], i_lbl16]);
+    let sw_oout = xa_be_a64_own_step(
+        br_in,
+        br_oin,
+        vec![i_bl, vec![sym("cmp-i"), 0, 7], vec![sym("cbnz"), 0, 21], i_lbl16]
+    );
+    let cm = vec![cons(10, 3), cons(12, 3)];
+    let fpd8 = xa_be_a64_peep_gbit(8);
+    (
+        (nth(1, csel_oout) == o8) &&
+        (
+            (nth(1, csneg_oout) == o8) &&
+            (
+                (nth(1, br_oout) == o12c) &&
+                (
+                    (nth(2, sw_oout)).is_none() &&
+                    (
+                        (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 17, 0], cm, 0) == vec![sym("str-x"), 10, 17, 0]) &&
+                        (
+                            (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 8, 0], cm, fpd8) == vec![sym("str-x"), 10, 8, 0]) &&
+                            (
+                                (xa_be_a64_peep_copy_prop_fpd(vec![sym("stp-off"), 10, 12, 8, -2], cm, fpd8) == vec![sym("stp-off"), 10, 12, 8, -2]) &&
+                                (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 5, 0], cm, fpd8) == vec![sym("str-x"), 3, 5, 0])
                             )
                         )
                     )
