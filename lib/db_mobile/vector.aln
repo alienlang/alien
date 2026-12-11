@@ -25,16 +25,21 @@
     vec-sidecar-needs-promote-p vec-sidecar-shard-needs-rebuild-p vec-sidecar-get vec-sidecar-token
     vec-validate-and-canon vec-validate-canon-f32 vec-scalar-dist
     vec-put vec-delete vec-on-row-incarnation
-    vec-promote-delta vec-rebuild-shards
+    vec-promote-delta vec-rebuild-shards vec-rebuild-shards-checked
     vec-search vec-hybrid-rrf
-    vec-seg-encode vec-seg-decode vec-sidecar-from-entries
-    VecShard vec-shard-make vec-shard-id vec-shard-hnsw vec-shard-pks vec-shard-deleted
-    vec-shard-live-count vec-sidecar-shards vec-sidecar-max-bytes vec-sidecar-from-shards)
+    vec-seg-encode vec-seg-encode-checked vec-seg-decode vec-sidecar-from-entries
+    VecShardBacking ShardHeap ShardMapped
+    VecShard vec-shard-make vec-shard-make-mapped vec-shard-id vec-shard-backing
+    vec-shard-mapped-p vec-shard-view vec-shard-ov-bm vec-shard-ov-count
+    vec-shard-hnsw vec-shard-pks vec-shard-deleted vec-shard-live-count
+    vec-sidecar-max-bytes vec-sidecar-from-shards vec-sidecar-from-mapped-view
+    vec-sidecar-mapped-import-id vec-sidecar-has-mapped-p vec-sidecar-collect-live-checked)
 
   (import result :as res)
   (import db.types :as dbt)
   (import db.vector :as dv)
   (import db_mobile.codec :as cd)
+  (import db_mobile.vector_seg_view :as vsv)
 
   ;; Minimum allowed vector dimension (section 8.2).
   (def VEC-MIN-DIM () -> i64 1)
@@ -145,12 +150,16 @@
     (live-count i64)
     (del-count i64))
 
-  ;; Single-copy immutable HNSW shard (canonical lanes live strictly inside `hnsw`'s padded slab, section 8.2).
+  ;; Backing storage for an immutable vector shard: heap HNSW or zero-copy mapped ADMH v1 view
+  ;; with a pre-allocated fixed-size `ceil(n_nodes / 8)`-byte overlay tombstone bitmap.
+  (data VecShardBacking
+    (ShardHeap (hnsw dv/HnswIndex) (pks (vec i64)) (deleted (map i64 bool)))
+    (ShardMapped (view vsv/VectorSegView) (ov-bm u8-vec) (ov-count i64)))
+
+  ;; Single-copy immutable HNSW shard (heap HNSW or zero-copy ext-bytes ADMH v1 view).
   (struct VecShard
     (shard-id i64)
-    (hnsw dv/HnswIndex)
-    (pks (vec i64))
-    (deleted (map i64 bool))
+    (backing VecShardBacking)
     (live-count i64))
 
   ;; Complete local vector sidecar for one vector column with O(1) incremental live & physical-slot counters.
@@ -390,11 +399,12 @@
       out
       (copy-slab-row slab base (fx+ i 1) dim (f32-vec-set out i (f32-vec-ref slab (fx+ base i))))))
 
-  ;; Extract canonical `dim`-lane `f32-vec` for `slot` from single-copy HNSW shard `sh`.
+  ;; Extract canonical `dim`-lane `f32-vec` for `slot` from single-copy heap HNSW shard `sh`.
   (def- shard-get-vec ((sh VecShard) (slot i64) (dim i64)) -> f32-vec
-    (let* ((slab (dv/hnsw-flat (vecshard-hnsw sh)))
-           (base (fx* slot (padded-row-width dim))))
-      (copy-slab-row slab base 0 dim (f32-vec-make dim 0.0))))
+    (match (vecshard-backing sh)
+      ((ShardHeap h _pks _del)
+       (copy-slab-row (dv/hnsw-flat h) (fx* slot (padded-row-width dim)) 0 dim (f32-vec-make dim 0.0)))
+      ((ShardMapped _v _bm _oc) (f32-vec-make dim 0.0))))
 
   ;; Map VecMetric to db.vector/VecDist (Cosine uses VecDistIP on pre-normalized canonical lanes, section 8.2).
   (def- metric-to-dv ((m VecMetric)) -> dv/VecDist
@@ -470,31 +480,95 @@
   ;; Return the configured byte capacity ceiling of vs.
   (def vec-sidecar-max-bytes ((vs VecSidecar)) -> i64 (vecsidecar-max-bytes vs))
 
-  ;; Construct a VecShard from a pre-built or decoded HNSW index, PK vector, deleted map, and live count.
+  ;; Construct a heap-backed VecShard from a pre-built or decoded HNSW index, PK vector, deleted map, and live count.
   (def vec-shard-make ((sid i64) (hnsw dv/HnswIndex) (pks (vec i64)) (deleted (map i64 bool))
                        (live-count i64)) -> VecShard
-    (make-vecshard sid hnsw pks deleted live-count))
+    (make-vecshard sid (ShardHeap hnsw pks deleted) live-count))
+
+  ;; Construct a zero-copy mapped VecShard with an upfront fixed-size overlay tombstone bitmap.
+  (def vec-shard-make-mapped ((sid i64) (view vsv/VectorSegView) (ov-bm u8-vec) (ov-count i64)
+                              (live-count i64)) -> VecShard
+    (make-vecshard sid (ShardMapped view ov-bm ov-count) live-count))
 
   ;; Return the shard-id of sh.
   (def vec-shard-id ((sh VecShard)) -> i64 (vecshard-shard-id sh))
 
-  ;; Return the underlying HnswIndex of sh.
-  (def vec-shard-hnsw ((sh VecShard)) -> dv/HnswIndex (vecshard-hnsw sh))
+  ;; Return the VecShardBacking of sh.
+  (def vec-shard-backing ((sh VecShard)) -> VecShardBacking (vecshard-backing sh))
 
-  ;; Return the PK vector (indexed by HNSW node ordinal) of sh.
-  (def vec-shard-pks ((sh VecShard)) -> (vec i64) (vecshard-pks sh))
+  ;; True iff sh is backed by a zero-copy `ShardMapped` view.
+  (def vec-shard-mapped-p ((sh VecShard)) -> bool
+    (match (vecshard-backing sh) ((ShardMapped _ _ _) t) (_ nil)))
 
-  ;; Return the deleted-ordinal map of sh.
-  (def vec-shard-deleted ((sh VecShard)) -> (map i64 bool) (vecshard-deleted sh))
+  ;; Return the `VectorSegView` of a `ShardMapped` shard (or nil for `ShardHeap`).
+  (def vec-shard-view ((sh VecShard)) -> (? vsv/VectorSegView)
+    (match (vecshard-backing sh) ((ShardMapped v _ _) v) (_ nil)))
+
+  ;; Return the overlay tombstone bitmap of a `ShardMapped` shard (or nil for `ShardHeap`).
+  (def vec-shard-ov-bm ((sh VecShard)) -> (? u8-vec)
+    (match (vecshard-backing sh) ((ShardMapped _ bm _) bm) (_ nil)))
+
+  ;; Return the overlay tombstone count of a `ShardMapped` shard (0 for `ShardHeap`).
+  (def vec-shard-ov-count ((sh VecShard)) -> i64
+    (match (vecshard-backing sh) ((ShardMapped _ _ oc) oc) (_ 0)))
+
+  ;; Return the underlying HnswIndex of a heap-backed shard.
+  (def vec-shard-hnsw ((sh VecShard)) -> dv/HnswIndex
+    (match (vecshard-backing sh)
+      ((ShardHeap h _ _) h)
+      (_ (dv/hnsw-new (dv/VecDistL2) 1 2 1))))
+
+  ;; Return the PK vector (indexed by HNSW node ordinal) of a heap-backed shard.
+  (def vec-shard-pks ((sh VecShard)) -> (vec i64)
+    (match (vecshard-backing sh) ((ShardHeap _ pks _) pks) (_ (vec-make 0 0))))
+
+  ;; Return the deleted-ordinal map of a heap-backed shard.
+  (def vec-shard-deleted ((sh VecShard)) -> (map i64 bool)
+    (match (vecshard-backing sh) ((ShardHeap _ _ d) d) (_ (map))))
 
   ;; Return the live vector count of sh.
   (def vec-shard-live-count ((sh VecShard)) -> i64 (vecshard-live-count sh))
 
-  ;; Return estimated physical bytes currently occupied by vs (shards + promoted-reserved delta + retained tombstones).
+  ;; Sum charged bytes for any `ShardMapped` entries in `shs` (at most 1 per sidecar, tail-rec).
+  (def- mapped-shards-bytes ((shs (list VecShard)) (acc i64)) -> i64
+    (if (null shs)
+      acc
+      (let ((add (match (vecshard-backing (car shs))
+                   ((ShardMapped vw bm _) (vsv/vseg-total-charged-bytes vw bm))
+                   (_ 0))))
+        (if (or (fx< add 0) (fx< acc 0))
+          -1
+          (mapped-shards-bytes (cdr shs) (cd/add-u60 acc add))))))
+
+  ;; Find the optional single `ShardMapped` entry in `shs` (or nil if none, tail-rec).
+  (def- find-mapped-shard ((shs (list VecShard))) -> (? VecShard)
+    (cond
+      ((null shs) nil)
+      ((vec-shard-mapped-p (car shs)) (car shs))
+      (t (find-mapped-shard (cdr shs)))))
+
+  ;; True iff vs currently holds a `ShardMapped` zero-copy view.
+  (def vec-sidecar-has-mapped-p ((vs VecSidecar)) -> bool
+    (not (null (find-mapped-shard (vecsidecar-shards vs)))))
+
+  ;; Return the host import-id of the single `ShardMapped` in vs (or nil if none).
+  (def vec-sidecar-mapped-import-id ((vs VecSidecar)) -> (? str)
+    (let ((ms (find-mapped-shard (vecsidecar-shards vs))))
+      (if (null ms)
+        nil
+        (match (vecshard-backing ms)
+          ((ShardMapped vw _ _) (vsv/vectorsegview-import-id vw))
+          (_ nil)))))
+
+  ;; Return estimated physical bytes currently occupied by vs (heap shards + mapped view + reserved delta + tombstones).
   (def vec-sidecar-est-bytes ((vs VecSidecar)) -> i64
-    (let ((d (vecsidecar-delta vs)))
-      (est-physical-bytes (vecsidecar-dim vs) (vecsidecar-shard-alloc-slots vs)
-                          (vecdelta-live-count d) (vecdelta-del-count d))))
+    (let ((d (vecsidecar-delta vs))
+          (mb (mapped-shards-bytes (vecsidecar-shards vs) 0)))
+      (if (fx< mb 0)
+        -1
+        (cd/add-u60 (est-physical-bytes (vecsidecar-dim vs) (vecsidecar-shard-alloc-slots vs)
+                                        (vecdelta-live-count d) (vecdelta-del-count d))
+                    mb))))
 
   ;; True iff flat delta exceeds its promotion/compaction threshold `min(4096, S / 2)` (section 8.2):
   ;; triggers on EITHER live delta count OR total allocated delta slots (live + tombstones) exceeding threshold.
@@ -503,19 +577,28 @@
            (th (promote-threshold (vecsidecar-dim vs))))
       (or (fx> (vecdelta-live-count d) th) (fx> (vecdelta-next-slot d) th))))
 
-  ;; True iff any shard has > 25% deleted slots, 0 live slots, or two adjacent small shards fit in one shard.
+  ;; True iff any shard has > 25% deleted slots, 0 live slots, or two adjacent heap shards fit in one shard.
   (def- shards-need-rebuild-loop ((shs (list VecShard)) (cap i64)) -> bool
     (if (null shs)
       nil
       (let* ((sh (car shs))
-             (tot (vec-len (vecshard-pks sh)))
              (live (vecshard-live-count sh))
-             (del-c (fx- tot live))
              (rst (cdr shs)))
-        (cond
-          ((or (fx<= live 0) (fx> (fx* del-c 4) tot)) t)
-          ((and (not (null rst)) (fx<= (fx+ live (vecshard-live-count (car rst))) cap)) t)
-          (t (shards-need-rebuild-loop rst cap))))))
+        (match (vecshard-backing sh)
+          ((ShardMapped vw _ oc)
+           (let ((n (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw))))
+             (if (or (fx<= live 0) (fx> (fx* oc 4) n))
+               t
+               (shards-need-rebuild-loop rst cap))))
+          ((ShardHeap _ pks _)
+           (let* ((tot (vec-len pks))
+                  (del-c (fx- tot live)))
+             (cond
+               ((or (fx<= live 0) (fx> (fx* del-c 4) tot)) t)
+               ((and (not (null rst)) (not (vec-shard-mapped-p (car rst)))
+                     (fx<= (fx+ live (vecshard-live-count (car rst))) cap))
+                t)
+               (t (shards-need-rebuild-loop rst cap)))))))))
 
   ;; True iff vs has a shard eligible for compaction rebuild or adjacent small-shard merge (section 8.2).
   (def vec-sidecar-shard-needs-rebuild-p ((vs VecSidecar)) -> bool
@@ -528,47 +611,86 @@
       ((fx= (vecshard-shard-id (car shs)) sid) (shard-get-vec (car shs) slot dim))
       (t (find-shard-vec (cdr shs) sid slot dim))))
 
-  ;; Lookup canonical `f32-vec` for live pk in vs (or nil if absent).
+  ;; Lookup canonical `f32-vec` for live pk in vs across delta, heap shards, and optional `ShardMapped` (nil if absent).
   (def vec-sidecar-get ((vs VecSidecar) (pk i64)) -> (? f32-vec)
     (let ((pm (vecsidecar-pk-map vs)))
-      (if (not (has pm pk))
-        nil
+      (if (has pm pk)
         (match (pkentry-loc (get pm pk))
           ((LocDelta sl)
            (let* ((cid (fx/ sl (VEC-CHUNK-CAP)))
                   (off (fxmod sl (VEC-CHUNK-CAP)))
                   (cm (vecdelta-chunks (vecsidecar-delta vs))))
              (if (has cm cid) (vec-ref (deltachunk-vecs (get cm cid)) off) nil)))
-          ((LocShard sid sl) (find-shard-vec (vecsidecar-shards vs) sid sl (vecsidecar-dim vs)))))))
+          ((LocShard sid sl) (find-shard-vec (vecsidecar-shards vs) sid sl (vecsidecar-dim vs))))
+        (let ((ms (find-mapped-shard (vecsidecar-shards vs))))
+          (if (null ms)
+            nil
+            (match (vecshard-backing ms)
+              ((ShardMapped vw bm _)
+               (bind (found ord _ta _tb) (vsv/vseg-find-pk vw pk)
+                 (if (or (not found) (vsv/vseg-ord-deleted-p vw bm ord))
+                   nil
+                   (match (vsv/vseg-read-row-checked vw ord)
+                     ((res/Ok fv) fv)
+                     ((res/Err _) nil)))))
+              (_ nil)))))))
 
-  ;; Return owning VecToken for live pk in vs (or nil if absent).
+  ;; Return owning VecToken for live pk in vs across `pk-map` and optional `ShardMapped` (nil if absent).
   (def vec-sidecar-token ((vs VecSidecar) (pk i64)) -> (? VecToken)
-    (let ((pm (vecsidecar-pk-map vs))) (if (has pm pk) (pkentry-token (get pm pk)) nil)))
+    (let ((pm (vecsidecar-pk-map vs)))
+      (if (has pm pk)
+        (pkentry-token (get pm pk))
+        (let ((ms (find-mapped-shard (vecsidecar-shards vs))))
+          (if (null ms)
+            nil
+            (match (vecshard-backing ms)
+              ((ShardMapped vw bm _)
+               (bind (found ord ta tb) (vsv/vseg-find-pk vw pk)
+                 (if (or (not found) (vsv/vseg-ord-deleted-p vw bm ord))
+                   nil
+                   (make-vectoken ta tb))))
+              (_ nil)))))))
 
   ;; Prepend rev in reverse onto tail for VecShard lists (100% tail-recursive).
   (def- rev-app-shards ((rev (list VecShard)) (tail (list VecShard))) -> (list VecShard)
     (if (null rev) tail (rev-app-shards (cdr rev) (cons (car rev) tail))))
 
-  ;; Mark slot deleted in shard `sid` (NEVER calls `hnsw-delete`, section 8.2; 100% tail-recursive).
+  ;; Mark slot deleted in heap shard `sid` (NEVER calls `hnsw-delete`, section 8.2; 100% tail-recursive).
   (def- mark-shard-slot-deleted ((shs (list VecShard)) (sid i64) (slot i64) (acc (list VecShard))) -> (list VecShard)
     (if (null shs)
       (reverse acc)
       (let ((sh (car shs)))
         (if (fx= (vecshard-shard-id sh) sid)
-          (let* ((dm (vecshard-deleted sh))
-                 (was (has dm slot))
-                 (sh1 (if was
-                        sh
-                        (make-vecshard sid (vecshard-hnsw sh) (vecshard-pks sh)
-                                       (put dm slot t) (fx- (vecshard-live-count sh) 1)))))
-            (rev-app-shards acc (cons sh1 (cdr shs))))
+          (match (vecshard-backing sh)
+            ((ShardHeap h pks dm)
+             (let ((sh1 (if (has dm slot)
+                          sh
+                          (make-vecshard sid (ShardHeap h pks (put dm slot t)) (fx- (vecshard-live-count sh) 1)))))
+               (rev-app-shards acc (cons sh1 (cdr shs)))))
+            (_ (rev-app-shards acc (cons sh (cdr shs)))))
           (mark-shard-slot-deleted (cdr shs) sid slot (cons sh acc))))))
 
-  ;; Delete vector for pk from vs in O(1) delta / O(shards) shard lookup (no-op if pk has no vector).
+  ;; Mark ordinal deleted in the single `ShardMapped` via its pre-allocated fixed-size overlay bitmap (zero growth!).
+  (def- mark-mapped-pk-deleted ((shs (list VecShard)) (pk i64) (acc (list VecShard)))
+      -> (values bool (list VecShard))
+    (if (null shs)
+      (values nil (reverse acc))
+      (let ((sh (car shs)))
+        (match (vecshard-backing sh)
+          ((ShardMapped vw bm oc)
+           (bind (found ord _ta _tb) (vsv/vseg-find-pk vw pk)
+             (if (or (not found) (vsv/vseg-ord-deleted-p vw bm ord))
+               (values nil (rev-app-shards acc shs))
+               (let ((sh1 (make-vecshard (vecshard-shard-id sh)
+                                         (ShardMapped vw (vsv/vseg-ov-set bm ord) (fx+ oc 1))
+                                         (fx- (vecshard-live-count sh) 1))))
+                 (values t (rev-app-shards acc (cons sh1 (cdr shs))))))))
+          (_ (mark-mapped-pk-deleted (cdr shs) pk (cons sh acc)))))))
+
+  ;; Delete vector for pk from vs across `pk-map` and optional `ShardMapped` (idempotent; zero growth against max-bytes).
   (def vec-delete ((vs VecSidecar) (pk i64)) -> VecSidecar
     (let ((pm (vecsidecar-pk-map vs)))
-      (if (not (has pm pk))
-        vs
+      (if (has pm pk)
         (let ((loc (pkentry-loc (get pm pk)))
               (pm1 (del pm pk))
               (live1 (fx- (vecsidecar-live-count vs) 1)))
@@ -586,15 +708,21 @@
              (let ((shs1 (mark-shard-slot-deleted (vecsidecar-shards vs) sid sl nil)))
                (make-vecsidecar (vecsidecar-metric vs) (vecsidecar-dim vs) (vecsidecar-max-bytes vs)
                                 (vecsidecar-next-shard-id vs) live1 (vecsidecar-shard-alloc-slots vs)
-                                pm1 shs1 (vecsidecar-delta vs)))))))))
+                                pm1 shs1 (vecsidecar-delta vs))))))
+        (bind (did shs1) (mark-mapped-pk-deleted (vecsidecar-shards vs) pk nil)
+          (if (not did)
+            vs
+            (make-vecsidecar (vecsidecar-metric vs) (vecsidecar-dim vs) (vecsidecar-max-bytes vs)
+                             (vecsidecar-next-shard-id vs) (fx- (vecsidecar-live-count vs) 1)
+                             (vecsidecar-shard-alloc-slots vs) pm shs1 (vecsidecar-delta vs)))))))
 
   ;; Row incarnation coupling (section 8.2): drops vector if row deleted, fork-replaced, or incarnation changed;
-  ;; keeps vector unchanged when row stays live with the same incarnation token (e.g. SyncCell column update).
+  ;; keeps vector unchanged when row stays live with the same incarnation token (supports `ShardMapped` with zero growth).
   (def vec-on-row-incarnation ((vs VecSidecar) (pk i64) (alive bool) (fork bool) (tok VecToken)) -> VecSidecar
-    (let ((pm (vecsidecar-pk-map vs)))
+    (let ((old-tok (vec-sidecar-token vs pk)))
       (cond
-        ((not (has pm pk)) vs)
-        ((or (not alive) fork (not (vectoken-eq (pkentry-token (get pm pk)) tok)))
+        ((null old-tok) vs)
+        ((or (not alive) fork (not (vectoken-eq old-tok tok)))
          (vec-delete vs pk))
         (t vs))))
 
@@ -615,7 +743,7 @@
       (cons d1 sl)))
 
   ;; Set or replace canonical vector for pk with row incarnation token `tok` in O(1):
-  ;; checks domain, cosine norm, AND promotion-safe physical bytes (including retained deleted slots & tombstones).
+  ;; checks domain, cosine norm, AND promotion-safe physical bytes (including `ShardMapped` bytes & tombstones).
   (def vec-put ((vs VecSidecar) (pk i64) (raw (vec f64)) (tok VecToken)) -> (res/Result VecSidecar VecErr)
     (match (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) raw)
       ((res/Err e) (res/Err e))
@@ -623,8 +751,10 @@
        (let* ((vs0 (vec-delete vs pk))
               (d0 (vecsidecar-delta vs0))
               (next-d-live (fx+ (vecdelta-live-count d0) 1))
-              (est-b (est-physical-bytes (vecsidecar-dim vs0) (vecsidecar-shard-alloc-slots vs0)
-                                         next-d-live (vecdelta-del-count d0))))
+              (mb (mapped-shards-bytes (vecsidecar-shards vs0) 0))
+              (est-heap (est-physical-bytes (vecsidecar-dim vs0) (vecsidecar-shard-alloc-slots vs0)
+                                            next-d-live (vecdelta-del-count d0)))
+              (est-b (if (or (fx< mb 0) (fx< est-heap 0)) -1 (cd/add-u60 est-heap mb))))
          (if (or (fx< est-b 0) (fx> est-b (vecsidecar-max-bytes vs0)))
            (res/Err (VecCapacityExceeded))
            (let* ((dp (delta-append d0 pk fv (vecsidecar-dim vs0)))
@@ -715,7 +845,7 @@
                     (vecs (fill-shard-vecs es 0 (vec-make n (f32-vec-make dim 0.0))))
                     (hnsw (dv/hnsw-build-batch (metric-to-dv (vecsidecar-metric vs)) dim
                                                (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) vecs))
-                    (sh (make-vecshard sid hnsw pks (map) n))
+                    (sh (vec-shard-make sid hnsw pks (map) n))
                     (pm1 (apply-promote-locs es sid 0 (vecsidecar-pk-map vs)))
                     (rem-live (fx- dlive n))
                     (rem-pr (if (fx<= rem-live 0)
@@ -725,13 +855,13 @@
                                 (vecsidecar-live-count vs) (fx+ (vecsidecar-shard-alloc-slots vs) n)
                                 (cdr rem-pr) (cons sh (vecsidecar-shards vs)) (car rem-pr)))))))))
 
-  ;; Collect live `(slot, pk, vec)` entries of one single-copy VecShard from its HNSW slab (100% tail-recursive).
+  ;; Collect live `(slot, pk, vec)` entries of one single-copy heap VecShard from its HNSW slab (100% tail-recursive).
   (def- collect-shard-live ((sh VecShard) (dim i64) (i i64) (n i64) (acc (list (pair i64 (pair i64 f32-vec)))))
       -> (list (pair i64 (pair i64 f32-vec)))
     (cond
       ((fx>= i n) (reverse acc))
-      ((has (vecshard-deleted sh) i) (collect-shard-live sh dim (fx+ i 1) n acc))
-      (t (let ((pk (vec-ref (vecshard-pks sh) i))
+      ((has (vec-shard-deleted sh) i) (collect-shard-live sh dim (fx+ i 1) n acc))
+      (t (let ((pk (vec-ref (vec-shard-pks sh) i))
                (fv (shard-get-vec sh i dim)))
            (collect-shard-live sh dim (fx+ i 1) n (cons (cons i (cons pk fv)) acc))))))
 
@@ -744,80 +874,152 @@
              (tok (pkentry-token (get pm pk))))
         (rekey-rebuilt-pks (cdr es) sid (fx+ slot 1) (put pm pk (make-pkentry (LocShard sid slot) tok))))))
 
-  ;; Build one fresh single-copy VecShard from collected live entries (never re-normalizing lanes).
+  ;; Build one fresh single-copy heap VecShard from collected live entries (never re-normalizing lanes).
   (def- build-one-shard ((es (list (pair i64 (pair i64 f32-vec)))) (metric VecMetric) (dim i64)
                          (sid i64) (pm (map i64 PkEntry))) -> (pair VecShard (map i64 PkEntry))
     (let* ((n (len es))
            (pks (fill-shard-pks es 0 (vec-make n 0)))
            (vecs (fill-shard-vecs es 0 (vec-make n (f32-vec-make dim 0.0))))
            (hnsw (dv/hnsw-build-batch (metric-to-dv metric) dim (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) vecs))
-           (sh (make-vecshard sid hnsw pks (map) n))
+           (sh (vec-shard-make sid hnsw pks (map) n))
            (pm1 (rekey-rebuilt-pks es sid 0 pm)))
       (cons sh pm1)))
 
-  ;; Pass 1 of bounded maintenance: drop or rebuild AT MOST ONE shard with 0 live or > 25% deleted slots.
+  ;; Pass 1 of bounded maintenance: drop or rebuild AT MOST ONE heap shard with 0 live or > 25% deleted slots.
   (def- rebuild-one-del-shard ((shs (list VecShard)) (metric VecMetric) (dim i64) (nsid i64)
                                (pm (map i64 PkEntry)) (acc (list VecShard)))
       -> (values bool (list VecShard) (map i64 PkEntry) i64 i64)
     (if (null shs)
       (values nil (reverse acc) pm nsid 0)
-      (let* ((sh (car shs))
-             (tot (vec-len (vecshard-pks sh)))
-             (live (vecshard-live-count sh))
-             (del-c (fx- tot live)))
-        (cond
-          ((fx<= live 0)
-           (values t (rev-app-shards acc (cdr shs)) pm nsid (fx- 0 tot)))
-          ((fx> (fx* del-c 4) tot)
-           (let* ((es (collect-shard-live sh dim 0 tot nil))
-                  (bp (build-one-shard es metric dim nsid pm))
-                  (n (len es)))
-             (values t (rev-app-shards acc (cons (car bp) (cdr shs))) (cdr bp) (fx+ nsid 1) (fx- n tot))))
-          (t (rebuild-one-del-shard (cdr shs) metric dim nsid pm (cons sh acc)))))))
+      (let ((sh (car shs)))
+        (if (vec-shard-mapped-p sh)
+          (rebuild-one-del-shard (cdr shs) metric dim nsid pm (cons sh acc))
+          (let* ((tot (vec-len (vec-shard-pks sh)))
+                 (live (vecshard-live-count sh))
+                 (del-c (fx- tot live)))
+            (cond
+              ((fx<= live 0)
+               (values t (rev-app-shards acc (cdr shs)) pm nsid (fx- 0 tot)))
+              ((fx> (fx* del-c 4) tot)
+               (let* ((es (collect-shard-live sh dim 0 tot nil))
+                      (bp (build-one-shard es metric dim nsid pm))
+                      (n (len es)))
+                 (values t (rev-app-shards acc (cons (car bp) (cdr shs))) (cdr bp) (fx+ nsid 1) (fx- n tot))))
+              (t (rebuild-one-del-shard (cdr shs) metric dim nsid pm (cons sh acc)))))))))
 
-  ;; Pass 2 of bounded maintenance: combine AT MOST ONE adjacent pair of small shards fitting `cap` (section 8.2).
+  ;; Pass 2 of bounded maintenance: combine AT MOST ONE adjacent pair of small heap shards fitting `cap` (section 8.2).
   (def- merge-one-small-pair ((shs (list VecShard)) (metric VecMetric) (dim i64) (cap i64) (nsid i64)
                               (pm (map i64 PkEntry)) (acc (list VecShard)))
       -> (values bool (list VecShard) (map i64 PkEntry) i64 i64)
     (if (or (null shs) (null (cdr shs)))
       (values nil (rev-app-shards acc shs) pm nsid 0)
       (let* ((s1 (car shs))
-             (s2 (car (cdr shs)))
-             (l1 (vecshard-live-count s1))
-             (l2 (vecshard-live-count s2))
-             (comb (fx+ l1 l2)))
-        (if (and (fx> comb 0) (fx<= comb cap))
-          (let* ((t1 (vec-len (vecshard-pks s1)))
-                 (t2 (vec-len (vecshard-pks s2)))
-                 (e1 (collect-shard-live s1 dim 0 t1 nil))
-                 (e2 (collect-shard-live s2 dim 0 t2 nil))
-                 (es (append e1 e2))
-                 (bp (build-one-shard es metric dim nsid pm))
-                 (n (len es)))
-            (values t (rev-app-shards acc (cons (car bp) (cdr (cdr shs))))
-                    (cdr bp) (fx+ nsid 1) (fx- n (fx+ t1 t2))))
-          (merge-one-small-pair (cdr shs) metric dim cap nsid pm (cons s1 acc))))))
+             (s2 (car (cdr shs))))
+        (if (or (vec-shard-mapped-p s1) (vec-shard-mapped-p s2))
+          (merge-one-small-pair (cdr shs) metric dim cap nsid pm (cons s1 acc))
+          (let* ((l1 (vecshard-live-count s1))
+                 (l2 (vecshard-live-count s2))
+                 (comb (fx+ l1 l2)))
+            (if (and (fx> comb 0) (fx<= comb cap))
+              (let* ((t1 (vec-len (vec-shard-pks s1)))
+                     (t2 (vec-len (vec-shard-pks s2)))
+                     (e1 (collect-shard-live s1 dim 0 t1 nil))
+                     (e2 (collect-shard-live s2 dim 0 t2 nil))
+                     (es (append e1 e2))
+                     (bp (build-one-shard es metric dim nsid pm))
+                     (n (len es)))
+                (values t (rev-app-shards acc (cons (car bp) (cdr (cdr shs))))
+                        (cdr bp) (fx+ nsid 1) (fx- n (fx+ t1 t2))))
+              (merge-one-small-pair (cdr shs) metric dim cap nsid pm (cons s1 acc))))))))
+
+  ;; Convert `(pk . ((ta . tb) . fv))` rows from `vseg-collect-live-rows` into `(pk . (VecToken . fv))` (tail-rec).
+  (def- convert-mapped-rows ((xs (list (pair i64 (pair (pair i64 i64) f32-vec))))
+                             (acc (list (pair i64 (pair VecToken f32-vec)))))
+      -> (list (pair i64 (pair VecToken f32-vec)))
+    (if (null xs)
+      (reverse acc)
+      (let* ((e (car xs)) (pk (car e)) (tk (car (cdr e))) (fv (cdr (cdr e))))
+        (convert-mapped-rows (cdr xs) (cons (cons pk (cons (make-vectoken (car tk) (cdr tk)) fv)) acc)))))
+
+  ;; Remove the single `ShardMapped` from `shs`, preserving all heap shards in order (tail-rec).
+  (def- drop-mapped-shard ((shs (list VecShard)) (acc (list VecShard))) -> (list VecShard)
+    (cond
+      ((null shs) (reverse acc))
+      ((vec-shard-mapped-p (car shs)) (rev-app-shards acc (cdr shs)))
+      (t (drop-mapped-shard (cdr shs) (cons (car shs) acc)))))
+
+  ;; Materialize a `ShardMapped` onto heap shards split at `vec-shard-cap-for-dim`, checking `max-bytes` atomically first.
+  (def- materialize-mapped-shard ((vs VecSidecar) (ms VecShard)) -> (res/Result (pair VecSidecar (? str)) VecErr)
+    (match (vecshard-backing ms)
+      ((ShardMapped vw bm _oc)
+       (let* ((dim (vecsidecar-dim vs))
+              (m-live (vecshard-live-count ms))
+              (d (vecsidecar-delta vs))
+              (imp-id (vsv/vectorsegview-import-id vw))
+              (ret-id (if (equal imp-id "") nil imp-id))
+              (other-shs (drop-mapped-shard (vecsidecar-shards vs) nil)))
+         (if (fx<= m-live 0)
+           (res/Ok (cons (make-vecsidecar (vecsidecar-metric vs) dim (vecsidecar-max-bytes vs)
+                                          (vecsidecar-next-shard-id vs) (vecsidecar-live-count vs)
+                                          (vecsidecar-shard-alloc-slots vs) (vecsidecar-pk-map vs)
+                                          other-shs d)
+                         ret-id))
+           (let ((est-after (est-physical-bytes dim (fx+ (vecsidecar-shard-alloc-slots vs) m-live)
+                                                (vecdelta-live-count d) (vecdelta-del-count d))))
+             (if (or (fx< est-after 0) (fx> est-after (vecsidecar-max-bytes vs)))
+               (res/Err (VecCapacityExceeded))
+               (match (vsv/vseg-collect-live-rows vw bm)
+                 ((res/Err _) (res/Err (VecBadSegment)))
+                 ((res/Ok raw-rows)
+                  (let ((ents (convert-mapped-rows raw-rows nil)))
+                    (bind (new-shs pm1 nsid1)
+                          (build-shards-from-dec ents (vecsidecar-metric vs) dim (vec-shard-cap-for-dim dim)
+                                                 (vecsidecar-next-shard-id vs) (vecsidecar-pk-map vs) nil)
+                      (res/Ok (cons (make-vecsidecar (vecsidecar-metric vs) dim (vecsidecar-max-bytes vs) nsid1
+                                                     (vecsidecar-live-count vs)
+                                                     (fx+ (vecsidecar-shard-alloc-slots vs) m-live)
+                                                     pm1 (append new-shs other-shs) d)
+                                    ret-id)))))))))))
+      (_ (res/Ok (cons vs nil)))))
+
+  ;; Execute ONE bounded shard rebuild step or materialize `ShardMapped` (returning `(new-vs . retired-import-id)`).
+  ;; Fails closed atomically with `VecCapacityExceeded` or `VecBadSegment` if mapped materialization cannot fit or validate.
+  (def vec-rebuild-shards-checked ((vs VecSidecar) (force-materialize bool))
+      -> (res/Result (pair VecSidecar (? str)) VecErr)
+    (let ((ms (find-mapped-shard (vecsidecar-shards vs))))
+      (if (and (not (null ms))
+               (or force-materialize
+                   (fx<= (vecshard-live-count ms) 0)
+                   (match (vecshard-backing ms)
+                     ((ShardMapped vw _ oc) (fx> (fx* oc 4) (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw))))
+                     (_ nil))))
+        (materialize-mapped-shard vs ms)
+        (let* ((m (vecsidecar-metric vs))
+               (dim (vecsidecar-dim vs))
+               (shs (vecsidecar-shards vs))
+               (nsid (vecsidecar-next-shard-id vs))
+               (pm (vecsidecar-pk-map vs))
+               (sa (vecsidecar-shard-alloc-slots vs)))
+          (bind (did1 shs1 pm1 nsid1 dlt1) (rebuild-one-del-shard shs m dim nsid pm nil)
+            (if did1
+              (res/Ok (cons (make-vecsidecar m dim (vecsidecar-max-bytes vs) nsid1 (vecsidecar-live-count vs)
+                                             (fx+ sa dlt1) pm1 shs1 (vecsidecar-delta vs))
+                            nil))
+              (bind (did2 shs2 pm2 nsid2 dlt2)
+                    (merge-one-small-pair shs m dim (vec-shard-cap-for-dim dim) nsid pm nil)
+                (if did2
+                  (res/Ok (cons (make-vecsidecar m dim (vecsidecar-max-bytes vs) nsid2 (vecsidecar-live-count vs)
+                                                 (fx+ sa dlt2) pm2 shs2 (vecsidecar-delta vs))
+                                nil))
+                  (res/Ok (cons vs nil))))))))))
 
   ;; Execute ONE bounded indivisible shard maintenance step (section 8.2):
   ;; compacts the first shard with > 25% deleted (or 0 live) slots, OR combines the first adjacent pair of
   ;; small shards fitting `vec-shard-cap-for-dim` (never re-normalizing canonical lanes).
   (def vec-rebuild-shards ((vs VecSidecar)) -> VecSidecar
-    (let* ((m (vecsidecar-metric vs))
-           (dim (vecsidecar-dim vs))
-           (shs (vecsidecar-shards vs))
-           (nsid (vecsidecar-next-shard-id vs))
-           (pm (vecsidecar-pk-map vs))
-           (sa (vecsidecar-shard-alloc-slots vs)))
-      (bind (did1 shs1 pm1 nsid1 dlt1) (rebuild-one-del-shard shs m dim nsid pm nil)
-        (if did1
-          (make-vecsidecar m dim (vecsidecar-max-bytes vs) nsid1 (vecsidecar-live-count vs)
-                           (fx+ sa dlt1) pm1 shs1 (vecsidecar-delta vs))
-          (bind (did2 shs2 pm2 nsid2 dlt2)
-                (merge-one-small-pair shs m dim (vec-shard-cap-for-dim dim) nsid pm nil)
-            (if did2
-              (make-vecsidecar m dim (vecsidecar-max-bytes vs) nsid2 (vecsidecar-live-count vs)
-                               (fx+ sa dlt2) pm2 shs2 (vecsidecar-delta vs))
-              vs))))))
+    (match (vec-rebuild-shards-checked vs nil)
+      ((res/Ok pr) (car pr))
+      ((res/Err _) vs)))
 
   ;; ---------------------------------------------------------------------------
   ;; Filtered HNSW Search (O(n/8) Bitmap), Exact Scan, Rescoring & Hybrid RRF
@@ -878,72 +1080,82 @@
     (if (or (null xs) (fx<= k 0)) (reverse acc) (take-vechits (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
   ;; Re-score HNSW candidate `(slot . approx-dist)` pairs directly from the shard slab (zero copy, tail-rec).
-  (def- rescore-shard-cands ((cands (list (pair i64 f64))) (sh VecShard) (metric VecMetric) (dim i64)
+  (def- rescore-shard-cands ((cands (list (pair i64 f64))) (pks (vec i64)) (metric VecMetric) (dim i64)
                              (rw i64) (slab f32-vec) (q f32-vec) (acc (list VecHit))) -> (list VecHit)
     (if (null cands)
       acc
       (let* ((sl (car (car cands)))
-             (pk (vec-ref (vecshard-pks sh) sl))
+             (pk (vec-ref pks sl))
              (dist (vec-scalar-dist-slab metric dim q slab (fx* sl rw))))
-        (rescore-shard-cands (cdr cands) sh metric dim rw slab q (cons (make-vechit pk dist) acc)))))
+        (rescore-shard-cands (cdr cands) pks metric dim rw slab q (cons (make-vechit pk dist) acc)))))
 
-  ;; Exact flat scan over live & allowed slots of one shard reading directly from its slab (zero copy, tail-rec).
-  (def- scan-shard-exact ((sh VecShard) (i i64) (n i64) (metric VecMetric) (dim i64) (rw i64)
+  ;; Exact flat scan over live & allowed slots of one heap shard reading directly from its slab (zero copy, tail-rec).
+  (def- scan-shard-exact ((pks (vec i64)) (del (map i64 bool)) (i i64) (n i64) (metric VecMetric) (dim i64) (rw i64)
                           (slab f32-vec) (q f32-vec) (allowed (? (map i64 bool))) (acc (list VecHit))) -> (list VecHit)
     (cond
       ((fx>= i n) acc)
-      ((has (vecshard-deleted sh) i) (scan-shard-exact sh (fx+ i 1) n metric dim rw slab q allowed acc))
-      (t (let ((pk (vec-ref (vecshard-pks sh) i)))
+      ((has del i) (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed acc))
+      (t (let ((pk (vec-ref pks i)))
            (if (or (null allowed) (has allowed pk))
              (let ((d (vec-scalar-dist-slab metric dim q slab (fx* i rw))))
-               (scan-shard-exact sh (fx+ i 1) n metric dim rw slab q allowed (cons (make-vechit pk d) acc)))
-             (scan-shard-exact sh (fx+ i 1) n metric dim rw slab q allowed acc))))))
+               (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed (cons (make-vechit pk d) acc)))
+             (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed acc))))))
 
-  ;; Query all shards (exact slab scan or direct O(n/8)-byte bitmap HNSW search + zero-copy scalar rescore, tail-rec).
+  ;; Append `(pk . score)` hits from `vseg-search` onto `acc` as `VecHit`s (tail-rec).
+  (def- append-vseg-hits ((xs (list (pair i64 f64))) (acc (list VecHit))) -> (list VecHit)
+    (if (null xs) acc (append-vseg-hits (cdr xs) (cons (make-vechit (car (car xs)) (cdr (car xs))) acc))))
+
+  ;; Query all shards (heap shards via SIMD/slab + optional `ShardMapped` via zero-copy `vseg-search`, tail-rec).
   (def- query-shards-loop ((shs (list VecShard)) (metric VecMetric) (dim i64) (rw i64) (q f32-vec) (k i64) (ef i64)
-                           (exact bool) (allowed (? (map i64 bool))) (acc (list VecHit))) -> (list VecHit)
+                           (exact bool) (allowed (? (map i64 bool))) (acc (list VecHit)))
+      -> (res/Result (list VecHit) VecErr)
     (if (null shs)
-      acc
-      (let* ((sh (car shs))
-             (pks (vecshard-pks sh))
-             (n (vec-len pks))
-             (slab (dv/hnsw-flat (vecshard-hnsw sh))))
-        (cond
-          ((fx<= (vecshard-live-count sh) 0)
-           (query-shards-loop (cdr shs) metric dim rw q k ef exact allowed acc))
-          (exact
-           (query-shards-loop (cdr shs) metric dim rw q k ef t allowed
-                              (scan-shard-exact sh 0 n metric dim rw slab q allowed acc)))
-          ((and (null allowed) (fx= (map-len (vecshard-deleted sh)) 0))
-           (let* ((k-sh (if (fx> k n) n k))
-                  (ef-sh (if (fx> ef n) n ef))
-                  (plan (dv/hnsw-filter-plan n n k-sh ef-sh))
-                  (raw-c
-                    (if (fx= plan 3)
-                      (let* ((m (if (fx> k-sh ef-sh) k-sh ef-sh))
-                             (s (fx/ (fx* m 130) 100))
-                             (ef-sc (if (fx> k-sh s) k-sh s))
-                             (c0 (dv/hnsw-search (vecshard-hnsw sh) q k-sh ef-sc)))
-                        (if (fx>= (len c0) k-sh)
-                          c0
-                          (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh
-                            (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
-                      (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh
-                        (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
-                  (acc1 (rescore-shard-cands raw-c sh metric dim rw slab q acc)))
-             (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))
-          (t
-           (let* ((del (vecshard-deleted sh))
-                  (bmp (dv/hnsw-bitmap-from-pred n
-                         (lambda (u) (and (not (has del u)) (or (null allowed) (has allowed (vec-ref pks u)))))))
-                  (cnt (cdr bmp)))
-             (if (fx<= cnt 0)
-               (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc)
-               (let* ((k-sh (if (fx> k cnt) cnt k))
-                      (ef-sh (if (fx> ef n) n ef))
-                      (raw-c (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh (car bmp) cnt))
-                      (acc1 (rescore-shard-cands raw-c sh metric dim rw slab q acc)))
-                 (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))))))))
+      (res/Ok acc)
+      (let ((sh (car shs)))
+        (if (fx<= (vecshard-live-count sh) 0)
+          (query-shards-loop (cdr shs) metric dim rw q k ef exact allowed acc)
+          (match (vecshard-backing sh)
+            ((ShardMapped vw bm oc)
+             (match (vsv/vseg-search vw bm oc q k ef exact allowed)
+               ((res/Err _) (res/Err (VecBadSegment)))
+               ((res/Ok mhs)
+                (query-shards-loop (cdr shs) metric dim rw q k ef exact allowed (append-vseg-hits mhs acc)))))
+            ((ShardHeap h pks del)
+             (let* ((n (vec-len pks))
+                    (slab (dv/hnsw-flat h)))
+               (cond
+                 (exact
+                  (query-shards-loop (cdr shs) metric dim rw q k ef t allowed
+                                     (scan-shard-exact pks del 0 n metric dim rw slab q allowed acc)))
+                 ((and (null allowed) (fx= (map-len del) 0))
+                  (let* ((k-sh (if (fx> k n) n k))
+                         (ef-sh (if (fx> ef n) n ef))
+                         (plan (dv/hnsw-filter-plan n n k-sh ef-sh))
+                         (raw-c
+                           (if (fx= plan 3)
+                             (let* ((m (if (fx> k-sh ef-sh) k-sh ef-sh))
+                                    (s (fx/ (fx* m 130) 100))
+                                    (ef-sc (if (fx> k-sh s) k-sh s))
+                                    (c0 (dv/hnsw-search h q k-sh ef-sc)))
+                               (if (fx>= (len c0) k-sh)
+                                 c0
+                                 (dv/hnsw-search-filtered-bitmap h q k-sh ef-sh
+                                   (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
+                             (dv/hnsw-search-filtered-bitmap h q k-sh ef-sh
+                               (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
+                         (acc1 (rescore-shard-cands raw-c pks metric dim rw slab q acc)))
+                    (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))
+                 (t
+                  (let* ((bmp (dv/hnsw-bitmap-from-pred n
+                                (lambda (u) (and (not (has del u)) (or (null allowed) (has allowed (vec-ref pks u)))))))
+                         (cnt (cdr bmp)))
+                    (if (fx<= cnt 0)
+                      (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc)
+                      (let* ((k-sh (if (fx> k cnt) cnt k))
+                             (ef-sh (if (fx> ef n) n ef))
+                             (raw-c (dv/hnsw-search-filtered-bitmap h q k-sh ef-sh (car bmp) cnt))
+                             (acc1 (rescore-shard-cands raw-c pks metric dim rw slab q acc)))
+                        (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))))))))))))
 
   ;; Exact scan over all live & allowed entries in flat delta (100% tail-recursive).
   (def- scan-delta-exact ((d VecDelta) (sl i64) (end-sl i64) (metric VecMetric) (dim i64) (q f32-vec)
@@ -961,8 +1173,7 @@
              (scan-delta-exact d (fx+ sl 1) end-sl metric dim q allowed acc))))))
 
   ;; Search local vector sidecar `vs` for top-k nearest vectors (section 8.3):
-  ;; validates/normalizes query identically to writes, queries shards via O(n/8) filtered bitmap HNSW (or exact
-  ;; scan), scans flat delta exactly, re-scores every candidate with `vec-scalar-dist`, ordered `(dist ASC, pk ASC)`.
+  ;; validates/normalizes query identically to writes, queries heap & mapped shards + flat delta, ordered `(dist ASC, pk ASC)`.
   (def vec-search ((vs VecSidecar) (query (vec f64)) (k i64) (ef-search i64) (exact bool)
                    (allowed (? (map i64 bool)))) -> (res/Result (list VecHit) VecErr)
     (cond
@@ -974,10 +1185,12 @@
           (let* ((m (vecsidecar-metric vs))
                  (dim (vecsidecar-dim vs))
                  (rw (padded-row-width dim))
-                 (d (vecsidecar-delta vs))
-                 (h1 (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil))
-                 (h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
-            (res/Ok (take-vechits (sort-hits h2 nil) k nil))))))))
+                 (d (vecsidecar-delta vs)))
+            (match (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok h1)
+               (let ((h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
+                 (res/Ok (take-vechits (sort-hits h2 nil) k nil)))))))))))
 
   ;; Accumulate Reciprocal Rank Fusion scores `1.0 / (rrf-k + rank)` over the first 100 raw input positions
   ;; (deduplicating repeated PKs within those 100 raw entries, 100% tail-recursive).
@@ -1160,9 +1373,9 @@
                  (encode-chunk-loop! (cdr pks) (fx- rem 1) vs dim rw cb4)))))
           ((LocShard sid slot)
            (let ((sh (find-shard (vecsidecar-shards vs) sid)))
-             (if (null sh)
+             (if (or (null sh) (vec-shard-mapped-p sh))
                (encode-chunk-loop! (cdr pks) (fx- rem 1) vs dim rw cb)
-               (let* ((slab (dv/hnsw-flat (vecshard-hnsw sh)))
+               (let* ((slab (dv/hnsw-flat (vec-shard-hnsw sh)))
                       (base (fx* slot rw))
                       ((cb1 !strbuf) (push-i64-le! cb pk))
                       ((cb2 !strbuf) (push-i64-le! cb1 (vectoken-a tok)))
@@ -1317,18 +1530,18 @@
              (pks (fill-dec-pks batch 0 (vec-make n 0)))
              (vecs (fill-dec-vecs batch 0 (vec-make n (f32-vec-make dim 0.0))))
              (hnsw (dv/hnsw-build-batch (metric-to-dv metric) dim (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) vecs))
-             (sh (make-vecshard nsid hnsw pks (map) n))
+             (sh (vec-shard-make nsid hnsw pks (map) n))
              (pm1 (fill-dec-pm batch nsid 0 pm)))
         (build-shards-from-dec rest metric dim cap (fx+ nsid 1) pm1 (cons sh acc)))))
 
-  ;; Populate pk-map entries for a pre-built shard sh using per-PK token map toks, rejecting duplicate live PKs
+  ;; Populate pk-map entries for a pre-built heap shard sh using per-PK token map toks, rejecting duplicate live PKs
   ;; and returning (res/Ok (cons live-cnt pm)) or (res/Err (VecBadSegment)) (tail-rec).
   (def- fill-shard-pm ((sh VecShard) (i i64) (n i64) (toks (map i64 VecToken))
                        (live i64) (pm (map i64 PkEntry))) -> (res/Result (pair i64 (map i64 PkEntry)) VecErr)
     (cond
       ((fx>= i n) (res/Ok (cons live pm)))
-      ((has (vecshard-deleted sh) i) (fill-shard-pm sh (fx+ i 1) n toks live pm))
-      (t (let ((pk (vec-ref (vecshard-pks sh) i)))
+      ((has (vec-shard-deleted sh) i) (fill-shard-pm sh (fx+ i 1) n toks live pm))
+      (t (let ((pk (vec-ref (vec-shard-pks sh) i)))
            (if (has pm pk)
              (res/Err (VecBadSegment))
              (let ((tok (if (has toks pk) (get toks pk) (make-vectoken 0 0))))
@@ -1342,7 +1555,7 @@
       ((dv/VecDistCosine) (match b ((dv/VecDistCosine) t) (_ nil)))
       ((dv/VecDistIP) (match b ((dv/VecDistIP) t) (_ nil)))))
 
-  ;; Fold and validate pre-built VecShards: checks dim, metric, non-empty slot count <= shard cap, zero internal
+  ;; Fold and validate pre-built heap VecShards: checks dim, metric, non-empty slot count <= shard cap, zero internal
   ;; HNSW deletions, unique shard IDs >= 1, in-bounds deleted map, exact live-count, and cross-shard PK uniqueness.
   (def- fold-prebuilt-shards ((shs (list VecShard)) (want-m dv/VecDist) (dim i64) (cap i64) (toks (map i64 VecToken))
                               (seen-sids (map i64 bool)) (live i64) (alloc i64) (msid i64)
@@ -1350,27 +1563,149 @@
       -> (res/Result (pair (pair i64 i64) (pair i64 (map i64 PkEntry))) VecErr)
     (if (null shs)
       (res/Ok (cons (cons live alloc) (cons msid pm)))
-      (let* ((sh (car shs))
-             (h (vecshard-hnsw sh))
-             (n (vec-len (vecshard-pks sh)))
-             (sid (vecshard-shard-id sh)))
-        (if (or (fx< sid 1) (has seen-sids sid)
-                (fx< n 1) (fx> n cap)
-                (not (fx= (dv/hnsw-dim h) dim))
-                (not (dv-metric-eq (dv/hnswindex-metric h) want-m))
-                (not (fx= (dv/hnsw-slot-count h) n))
-                (not (fx= (dv/hnsw-deleted-count h) 0)))
+      (let ((sh (car shs)))
+        (if (vec-shard-mapped-p sh)
           (res/Err (VecBadSegment))
-          (match (fill-shard-pm sh 0 n toks 0 pm)
-            ((res/Err e) (res/Err e))
-            ((res/Ok pr)
-             (let ((sh-live (car pr)) (pm1 (cdr pr)))
-               (if (or (not (fx= sh-live (vecshard-live-count sh)))
-                       (not (fx= (len (vecshard-deleted sh)) (fx- n sh-live))))
-                 (res/Err (VecBadSegment))
-                 (fold-prebuilt-shards (cdr shs) want-m dim cap toks (put seen-sids sid t)
-                                       (fx+ live sh-live) (fx+ alloc n)
-                                       (if (fx> sid msid) sid msid) pm1)))))))))
+          (let* ((h (vec-shard-hnsw sh))
+                 (n (vec-len (vec-shard-pks sh)))
+                 (sid (vecshard-shard-id sh)))
+            (if (or (fx< sid 1) (has seen-sids sid)
+                    (fx< n 1) (fx> n cap)
+                    (not (fx= (dv/hnsw-dim h) dim))
+                    (not (dv-metric-eq (dv/hnswindex-metric h) want-m))
+                    (not (fx= (dv/hnsw-slot-count h) n))
+                    (not (fx= (dv/hnsw-deleted-count h) 0)))
+              (res/Err (VecBadSegment))
+              (match (fill-shard-pm sh 0 n toks 0 pm)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (let ((sh-live (car pr)) (pm1 (cdr pr)))
+                   (if (or (not (fx= sh-live (vecshard-live-count sh)))
+                           (not (fx= (len (vec-shard-deleted sh)) (fx- n sh-live))))
+                     (res/Err (VecBadSegment))
+                     (fold-prebuilt-shards (cdr shs) want-m dim cap toks (put seen-sids sid t)
+                                           (fx+ live sh-live) (fx+ alloc n)
+                                           (if (fx> sid msid) sid msid) pm1)))))))))))
+
+  ;; Map `ADMH v1` metric header code (`0=L2, 1=Cosine, 2=IP`) to `VecMetric`.
+  (def- metric-from-vseg-code ((c i64)) -> (? VecMetric)
+    (cond ((fx= c 0) (MetricL2)) ((fx= c 1) (MetricCosine)) ((fx= c 2) (MetricIP)) (t nil)))
+
+  ;; Construct a `VecSidecar` backed by one zero-copy `ShardMapped` view (bypassing `vec-shard-cap-for-dim`).
+  ;; Pre-allocates and charges the fixed-size `ceil(n_nodes / 8)` overlay tombstone bitmap upfront at admission.
+  (def vec-sidecar-from-mapped-view ((view vsv/VectorSegView) (max-bytes i64)) -> (res/Result VecSidecar VecErr)
+    (let* ((hdr (vsv/vectorsegview-hdr view))
+           (dim (vsv/vsegheader-dim hdr))
+           (m (metric-from-vseg-code (vsv/vsegheader-metric-code hdr)))
+           (n (vsv/vsegheader-n-nodes hdr))
+           (nlive (vsv/vsegheader-n-live hdr)))
+      (cond
+        ((or (null m) (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
+        ((fx<= max-bytes 0) (res/Err (VecBadArg)))
+        ((fx= n 0) (vec-sidecar-new m dim max-bytes))
+        (t
+         (let* ((ov-bm (u8-vec-make (fxshr (fx+ n 7) 3) 0))
+                (charged (vsv/vseg-total-charged-bytes view ov-bm)))
+           (if (or (fx< charged 0) (fx> charged max-bytes))
+             (res/Err (VecCapacityExceeded))
+             (let ((sh (vec-shard-make-mapped 1 view ov-bm 0 nlive)))
+               (res/Ok (make-vecsidecar m dim max-bytes 2 nlive 0 (map) (list sh) (empty-vec-delta))))))))))
+
+  ;; Collect live entries from `pk-map` keys `ks` into `acc` (tail-rec).
+  (def- collect-pm-entries ((vs VecSidecar) (ks (list i64)) (dim i64)
+                            (acc (list (pair i64 (pair VecToken f32-vec)))))
+      -> (list (pair i64 (pair VecToken f32-vec)))
+    (if (null ks)
+      acc
+      (let* ((pk (car ks))
+             (pe (get (vecsidecar-pk-map vs) pk))
+             (tok (pkentry-token pe))
+             (fv (match (pkentry-loc pe)
+                   ((LocDelta sl) (delta-get-vec (vecsidecar-delta vs) sl))
+                   ((LocShard sid sl) (find-shard-vec (vecsidecar-shards vs) sid sl dim)))))
+        (if (null fv)
+          (collect-pm-entries vs (cdr ks) dim acc)
+          (collect-pm-entries vs (cdr ks) dim (cons (cons pk (cons tok fv)) acc))))))
+
+  ;; Collect ALL live validated `(pk . (VecToken . f32-vec))` entries across delta, heap shards, and optional `ShardMapped`.
+  (def vec-sidecar-collect-live-checked ((vs VecSidecar))
+      -> (res/Result (list (pair i64 (pair VecToken f32-vec))) VecErr)
+    (let* ((dim (vecsidecar-dim vs))
+           (pm-ents (collect-pm-entries vs (map-keys (vecsidecar-pk-map vs)) dim nil))
+           (ms (find-mapped-shard (vecsidecar-shards vs))))
+      (if (null ms)
+        (res/Ok pm-ents)
+        (match (vecshard-backing ms)
+          ((ShardMapped vw bm _)
+           (match (vsv/vseg-collect-live-rows vw bm)
+             ((res/Err _) (res/Err (VecBadSegment)))
+             ((res/Ok mrows) (res/Ok (append (convert-mapped-rows mrows nil) pm-ents)))))
+          (_ (res/Ok pm-ents))))))
+
+  ;; Merge two ascending `(pk . (VecToken . f32-vec))` runs (tail-rec).
+  (def- merge-ent-asc ((a (list (pair i64 (pair VecToken f32-vec)))) (b (list (pair i64 (pair VecToken f32-vec))))
+                       (acc (list (pair i64 (pair VecToken f32-vec))))) -> (list (pair i64 (pair VecToken f32-vec)))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (car (car a)) (car (car b))) (merge-ent-asc (cdr a) b (cons (car a) acc)))
+      (t (merge-ent-asc a (cdr b) (cons (car b) acc)))))
+
+  ;; Wrap entries into singleton runs (tail-rec).
+  (def- ents-to-runs ((xs (list (pair i64 (pair VecToken f32-vec))))
+                      (acc (list (list (pair i64 (pair VecToken f32-vec))))))
+      -> (list (list (pair i64 (pair VecToken f32-vec))))
+    (if (null xs) (reverse acc) (ents-to-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge adjacent pairs of entry runs (tail-rec).
+  (def- merge-ent-pairs ((rs (list (list (pair i64 (pair VecToken f32-vec)))))
+                         (acc (list (list (pair i64 (pair VecToken f32-vec))))))
+      -> (list (list (pair i64 (pair VecToken f32-vec))))
+    (cond
+      ((null rs) (reverse acc))
+      ((null (cdr rs)) (reverse (cons (car rs) acc)))
+      (t (merge-ent-pairs (cdr (cdr rs)) (cons (merge-ent-asc (car rs) (car (cdr rs)) nil) acc)))))
+
+  ;; Sort `(pk . (VecToken . f32-vec))` entries ascending by pk (tail-rec).
+  (def- sort-ents-asc ((rs (list (list (pair i64 (pair VecToken f32-vec))))))
+      -> (list (pair i64 (pair VecToken f32-vec)))
+    (cond ((null rs) nil) ((null (cdr rs)) (car rs)) (t (sort-ents-asc (merge-ent-pairs rs nil)))))
+
+  ;; Push sorted `(pk . (VecToken . f32-vec))` entries into ADMV body strbuf (tail-rec).
+  (def- push-admv-ents! ((es (list (pair i64 (pair VecToken f32-vec)))) (dim i64) (sb !strbuf)) -> !strbuf
+    (if (null es)
+      sb
+      (let* ((e (car es)) (pk (car e)) (tok (car (cdr e))) (fv (cdr (cdr e)))
+             ((s1 !strbuf) (push-i64-le! sb pk))
+             ((s2 !strbuf) (push-i64-le! s1 (vectoken-a tok)))
+             ((s3 !strbuf) (push-i64-le! s2 (vectoken-b tok)))
+             ((s4 !strbuf) (push-lanes-loop! fv 0 dim s3)))
+        (push-admv-ents! (cdr es) dim s4))))
+
+  ;; Checked `ADMV` v1 encoder supporting `ShardMapped` (validates every live mapped row, fails closed on `VecBadSegment`).
+  (def vec-seg-encode-checked ((vs VecSidecar)) -> (res/Result str VecErr)
+    (if (not (vec-sidecar-has-mapped-p vs))
+      (res/Ok (vec-seg-encode vs))
+      (match (vec-sidecar-collect-live-checked vs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ents)
+         (let* ((sorted (sort-ents-asc (ents-to-runs ents nil)))
+                (cnt (len sorted))
+                (dim (vecsidecar-dim vs))
+                (body-len (fx+ 12 (fx* cnt (fx+ 24 (fx* dim 4)))))
+                ((sb0 !strbuf) (strbuf-new (fx+ body-len 4)))
+                ((sb1 !strbuf) (strbuf-push-u32!
+                                 (strbuf-push-u16!
+                                   (strbuf-push-byte!
+                                     (strbuf-push-byte!
+                                       (strbuf-push-str! sb0 "ADMV")
+                                       (VEC-SEG-VERSION))
+                                     (metric-to-tag (vecsidecar-metric vs)))
+                                   dim)
+                                 cnt))
+                (body (strbuf-to-str (push-admv-ents! sorted dim sb1)))
+                (crc (bytes-crc32c body 0 body-len)))
+           (res/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc))))))))
 
   ;; Reconstruct a VecSidecar directly from pre-built/decoded HNSW shards without rebuilding any graph;
   ;; fails closed on dim/metric mismatch, empty/oversized/deleted-HNSW shards, duplicate shard IDs, or duplicate PKs.
