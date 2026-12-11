@@ -1011,10 +1011,22 @@
     ((equal (car (car info)) d) (nth 2 (car info)))
     (t (xa-mty-info-missing d (cdr info)))))
 
-;; Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless an `any` atom exists.
+;; True when an atom list holds a gradual `any` member (plain `any`, explicit `("ea")`, or an unbound inference
+;; variable) rather than a rigid type parameter `("tp" ...)` or opaque `"__unk__"`.
+(def xa-mty-gradual-any-p (atoms ms)
+  (cond
+    ((null atoms) nil)
+    ((and (equal (cdr (car atoms)) "ANY")
+          (let ((m (nth (car (car atoms)) ms)))
+            (or (null m) (xa-gtyp-ea-p m) (and (pairp m) (equal (car m) "uv")))))
+     t)
+    (t (xa-mty-gradual-any-p (cdr atoms) ms))))
+
+;; Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless a gradual `any` atom
+;; exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 (def xa-mty-chk-exhaust (res atoms ms st info cx)
   (cond
-    ((xa-mty-has-any-p atoms) t)
+    ((and (null (xa-gtyp-subst-strict-p (nth 0 cx))) (xa-mty-gradual-any-p atoms ms)) t)
     ((null res) t)
     (t
      (let* ((a (car res))

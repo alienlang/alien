@@ -2772,6 +2772,7 @@
   (let ((_bs (xa-gtyp-chk-apply-sinks hn ets tk state dyn))
         (sp (vec-ref state 10)))
     (if (or (xa-gtyp-eff-claim-p (list tk) (car dyn) 0)
+            (xa-gtyp-type-has-nt-p tk (vec-ref state 3) (car dyn))
             (and sp (or (xa-gtyp-type-has-typed-pid-p tk (car dyn))
                         (xa-gtyp-type-has-fn-p tk (car dyn)))))
       (xa-gtyp-chk-apply-hard-loop hn ets tk state dyn)
@@ -2795,14 +2796,15 @@
     (let ((_bs (xa-gtyp-chk-bot-sinks hn (list (car ets)) (list tk) state dyn)))
       (xa-gtyp-chk-apply-sinks hn (cdr ets) tk state dyn))))
 
-;; Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+;; Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 (def xa-gtyp-chk-apply-hard-loop (hn ets tk state dyn)
   (if (null ets)
     dyn
     (let ((ta (car ets)))
       (if (and (null ta) (vec-ref state 10)
                (or (xa-gtyp-type-has-typed-pid-p tk (car dyn))
-                   (xa-gtyp-type-has-fn-p tk (car dyn))))
+                   (xa-gtyp-type-has-fn-p tk (car dyn))
+                   (xa-gtyp-type-has-nt-p tk (vec-ref state 3) (car dyn))))
         (error
           (cat "Type error in "
             (cat (vec-ref state 0)
