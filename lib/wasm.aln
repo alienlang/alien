@@ -1808,9 +1808,12 @@
       (cond
         ((not (vals-match (ftype-params ft) args)) (r/Err "wasm: argument type mismatch"))
         ((fx< (iref (wcomp-frames c) (fxshl f 2)) 0)
-         (match ((at (px-hosts px) f) args)
-           ((r/Ok vs) (if (vals-match (ftype-results ft) vs) (r/Ok (make-wasmoutcome vs inst fuel)) (r/Err "wasm: host: result type mismatch")))
-           ((r/Err e) (r/Err (cat "wasm: host: " e)))))
+         (let ((cost (fx+ 1 (host-cost c f))))
+           (if (fx< fuel cost)
+             (r/Err "wasm: out of fuel")
+             (match ((at (px-hosts px) f) args)
+               ((r/Ok vs) (if (vals-match (ftype-results ft) vs) (r/Ok (make-wasmoutcome vs inst (fx- fuel cost))) (r/Err "wasm: host: result type mismatch")))
+               ((r/Err e) (r/Err (cat "wasm: host: " e)))))))
         (t
          (let* ((gs (wasminstance-globals inst))
                 (base (len gs))

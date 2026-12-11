@@ -214,14 +214,16 @@
   ;; Materialize all rows of table `tid` from snapshot `snap` under `max-rows` budget.
   (def- snap-table-rows ((snap en/DbSnap) (tid i64) (max-rows i64)) -> (res/Result (list (vec dbt/DbVal)) SqlErr)
     (let* ((ts (get-or (en/dbsnap-tables snap) tid nil)))
-      (if (null ts)
-        (res/Err (SqlUnknownTable))
-        (let ((vr (qr/qry-exec snap (qr/make-snapid 1 (en/dbsnap-schema-version snap)) tid
-                               (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll max-rows)
-                               (qr/make-qrybudget 5000000 16777216 max-rows))))
-          (match vr
-            ((res/Err _) (res/Err (SqlBudgetExceeded)))
-            ((res/Ok qr0) (res/Ok (qry-rows-to-vecs (qr/qryresult-rows qr0) nil))))))))
+      (cond
+        ((null ts) (res/Err (SqlUnknownTable)))
+        ((fx<= max-rows 0) (res/Err (SqlBudgetExceeded)))
+        (t
+         (let ((vr (qr/qry-exec snap (qr/make-snapid 1 (en/dbsnap-schema-version snap)) tid
+                                (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll max-rows)
+                                (qr/make-qrybudget 5000000 16777216 max-rows))))
+           (match vr
+             ((res/Err _) (res/Err (SqlBudgetExceeded)))
+             ((res/Ok qr0) (res/Ok (qry-rows-to-vecs (qr/qryresult-rows qr0) nil)))))))))
 
   ;; Multi-table hash INNER EQUI-JOIN on `left-tid.left-col = right-tid.right-col` over snapshot `snap`.
   (def join-tables-equi ((snap en/DbSnap) (left-tid i64) (left-col i64) (right-tid i64) (right-col i64)
@@ -257,6 +259,13 @@
   ;; Order two DbVals (`-1`, `0`, `1`) for MIN/MAX and ORDER BY (reusing `dbt/dbval-compare`).
   (def- cmp-dbval ((a dbt/DbVal) (b dbt/DbVal)) -> i64 (dbt/dbval-compare a b))
 
+  ;; Add two i61 integers, promoting to DbReal on 61-bit signed overflow instead of wrapping silently.
+  (def- add-i61-or-real ((n i64) (x i64)) -> dbt/DbVal
+    (if (or (and (fx> x 0) (fx> n (fx- (dbt/DB-I61-MAX) x)))
+            (and (fx< x 0) (fx< n (fx- (dbt/DB-I61-MIN) x))))
+      (dbt/DbReal (f64+ (f64 n) (f64 x)))
+      (dbt/DbInt (fx+ n x))))
+
   ;; Fold one aggregate value `acc` with row `rv` according to `SqlAggKind`.
   (def- fold-agg-one ((agg SqlAggKind) (acc dbt/DbVal) (rv (vec dbt/DbVal))) -> dbt/DbVal
     (match agg
@@ -266,7 +275,7 @@
       ((SqlAggSum c)
        (match (vec-ref rv c)
          ((dbt/DbInt x)
-          (match acc ((dbt/DbInt n) (dbt/DbInt (fx+ n x))) ((dbt/DbReal f) (dbt/DbReal (f64+ f (f64 x)))) (_ (dbt/DbInt x))))
+          (match acc ((dbt/DbInt n) (add-i61-or-real n x)) ((dbt/DbReal f) (dbt/DbReal (f64+ f (f64 x)))) (_ (dbt/DbInt x))))
          ((dbt/DbReal x)
           (match acc ((dbt/DbInt n) (dbt/DbReal (f64+ (f64 n) x))) ((dbt/DbReal f) (dbt/DbReal (f64+ f x))) (_ (dbt/DbReal x))))
          (_ acc)))
