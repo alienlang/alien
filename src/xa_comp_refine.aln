@@ -1391,6 +1391,29 @@
          (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
     (cons (car f) (cons hdr (cons nps nrest)))))
 
+;; Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
+;; nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+(def xa-ref-promote-fields (fs tnames tpset acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((not (pairp fs)) (xa-rev-prepend acc fs))
+    (t
+     (let* ((sp (car fs))
+            (bare (and (symbolp sp) (not (null sp)) (not (eq sp t)))))
+       (if (null bare)
+         (xa-ref-promote-fields (cdr fs) tnames tpset (cons sp acc))
+         (let* ((fnm (xa-ref-low sp))
+                (ar (xa-sb-get-val fnm tnames))
+                (prom (cond
+                        ((numberp ar) (equal ar 0))
+                        ((and (not (null (xa-sb-has-p fnm tpset)))
+                              (> (len fnm) 0)
+                              (not (equal (at fnm 0) 33)))
+                         t)
+                        (t (xa-mac-promotable-builtin-p fnm)))))
+           (xa-ref-promote-fields (cdr fs) tnames tpset
+             (cons (if prom (list (sym fnm) sp) sp) acc))))))))
+
 ;; Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
 ;; predicate the generated constructor, updater and accessor read. The old grouped field list
 ;; `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
@@ -1399,7 +1422,8 @@
   (let* ((hdr (nth 1 f))
          (tpset (xa-ref-hdr-tpset hdr))
          (ctx (cat "struct " (nth 0 (xa-parse-type-hdr hdr "Struct error"))))
-         (fs (if (xa-ref-struct-grouped-p f tnames tpset) (nth 2 f) (cdr (cdr f))))
+         (fs0 (if (xa-ref-struct-grouped-p f tnames tpset) (nth 2 f) (cdr (cdr f))))
+         (fs (xa-ref-promote-fields fs0 tnames tpset nil))
          (_hy (xa-ref-hy-chk-fields fs rtab tnames tpset ctx)))
     (cons (car f) (cons hdr (xa-ref-rw-binders fs rtab tnames tpset ctx nil)))))
 
@@ -1427,8 +1451,9 @@
 (def xa-ref-rw-variant (v rtab tnames tpset ctx)
   (if (null (pairp v))
     v
-    (let ((_hy (xa-ref-hy-chk-fields (cdr v) rtab tnames tpset ctx)))
-      (cons (car v) (xa-ref-rw-binders (cdr v) rtab tnames tpset ctx nil)))))
+    (let* ((fs (xa-ref-promote-fields (cdr v) tnames tpset nil))
+           (_hy (xa-ref-hy-chk-fields fs rtab tnames tpset ctx)))
+      (cons (car v) (xa-ref-rw-binders fs rtab tnames tpset ctx nil)))))
 
 ;; Rewrites every variant of a `data` declaration.
 (def xa-ref-rw-vars (vs rtab tnames tpset ctx acc)
