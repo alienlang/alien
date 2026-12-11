@@ -2673,7 +2673,10 @@ func xarT15ErlWhereComment(_ hdr: Any?, _ env: Any?, _ stbl: Any?) -> String {
     if cs == nil {
         return ""
     } else {
-        return "% where " + stringJoin(xarMapList(cs, { (c) in xarT15ErlFmtConstraint(c, env, stbl, nil) }), ", ") + "\n"
+        return "% where " + xarSanitizeComment(
+            stringJoin(xarMapList(cs, { (c) in xarT15ErlFmtConstraint(c, env, stbl, nil) }), ", "),
+            nil
+        ) + "\n"
     }
 }
 
@@ -2764,12 +2767,21 @@ func xarT15ErlRenderImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?, _ an
     let ivars = xarT15NatImplConsVars(f)
     let tpset = (ivars == nil ? nil : xarTparamStrsToSet(ivars, [:]))
     let icons = xarT15NatImplConsWhere(f)
-    let reqCmt = (icons == nil ? "" : "% requires: " + stringJoin(xarMapList(icons, { (c) in xarT15ErlFmtConstraint(c, env, stbl, tpset) }), ", ") + "\n")
+    let reqCmt = ({
+        if icons == nil {
+            return ""
+        } else {
+            return "% requires: " + xarSanitizeComment(
+                stringJoin(xarMapList(icons, { (c) in xarT15ErlFmtConstraint(c, env, stbl, tpset) }), ", "),
+                nil
+            ) + "\n"
+        }
+    }())
     let acmt = bytesConcat(
         xarMapList(
             xarT15Assocs(f),
             { (a) in
-                return "% type " + xarErlTvarName(stringDowncase(String(cadr(a)))) + " = " + xarErlRenderType(nth(2, a), env, stbl, tpset) + "\n"
+                return "% type " + xarErlTvarName(stringDowncase(String(cadr(a)))) + " = " + xarSanitizeComment(xarErlRenderType(nth(2, a), env, stbl, tpset), nil) + "\n"
             }
         )
     )
@@ -4554,7 +4566,7 @@ func xarT15PjtrTrait(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: String) -> St
                 { (s) in
                     let sn = xarTraitPascalIn(String(s.0), env, stblTp, kw, "js")
                     let sa = xarT15PjtrRenderSuperApp(s, env, stblTp, kw, "js")
-                    return " * @see " + sn + " supertrait: every " + tname + " impl also implements " + sa + "\n"
+                    return " * @see " + sn + " supertrait: every " + tname + " impl also implements " + xarSanitizeComment(sa, true) + "\n"
                 }
             )
         )
@@ -4667,9 +4679,9 @@ func xarT15PjtrImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: String) -> Str
         let bodies = xarRenderImplBodies(renamed, env, stbl, "js", nil)
         let obj = "Object.freeze({" + (tbl == nil ? "" : " " + xarImplObjEntries(tbl, nil) + " ") + "})"
         if tvars == nil {
-            return bodies + "/** " + note + " @type {" + tname + "<" + targsS + ">} */\n" + "const " + label + " = " + obj + ";\n\n"
+            return bodies + "/** " + note + " @type {" + tname + "<" + xarSanitizeComment(targsS, true) + ">} */\n" + "const " + label + " = " + obj + ";\n\n"
         } else {
-            return bodies + "/** " + note + cnote + " @template " + stringJoin(tvars, ", ") + " @returns {" + tname + "<" + targsS + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n"
+            return bodies + "/** " + note + xarSanitizeComment(cnote, true) + " @template " + stringJoin(tvars, ", ") + " @returns {" + tname + "<" + xarSanitizeComment(targsS, true) + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n"
         }
     } else if lang == "ts" {
         let bodies = xarRenderImplBodies(renamed, env, stbl, "ts", nil)
@@ -4678,7 +4690,7 @@ func xarT15PjtrImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: String) -> Str
         if tvars == nil {
             return bodies + "/** " + note + " */\nexport const " + label + tann + " = {" + ents + "};\n\n"
         } else {
-            return bodies + "/** " + note + cnote + " */\nexport const " + label + " = <" + stringJoin(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n"
+            return bodies + "/** " + note + xarSanitizeComment(cnote, true) + " */\nexport const " + label + " = <" + stringJoin(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n"
         }
     } else if hasTrait != nil {
         let stD = xarStblRustDyn(stblIp, "rust")
