@@ -13,21 +13,18 @@
   (import cas_expr :as x)
   (export cas-parse)
 
-  ;; A token: kind 1 number, 2 identifier, 3 operator (+ - * / ^), 4 '(', 5 ')', 6 end; its text and offset.
+  ;; A token: kind 1 number, 2 identifier, 4 '(', 5 ')', 6 end, 10 '+', 11 '-', 12 '*', 13 '/', 14 '^'; text & offset.
   (struct Tok (kind i64) (text str) (pos i64))
-
-  ;; A parse step result: the expression and the next token index.
-  (struct PRes (e x/Expr) (i i64))
 
   ;; ---------------------------------------------------------------------------
   ;; Tokenizer
   ;; ---------------------------------------------------------------------------
 
-  ;; True for an ASCII digit.
-  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; True for an ASCII digit (inline in scanning loops).
+  (defmacro digit-p (b) `(let ((b# ,b)) (and (fx>= b# 48) (fx<= b# 57))))
 
-  ;; True for a letter or underscore.
-  (def- alpha-p ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+  ;; True for a letter or underscore (inline in scanning loops).
+  (defmacro alpha-p (b) `(let ((b# ,b)) (or (and (fx>= b# 97) (fx<= b# 122)) (and (fx>= b# 65) (fx<= b# 90)) (fx= b# 95))))
 
   ;; The end of a run of digits from i.
   (def- digits-end ((s str) (i i64)) -> i64 (if (and (fx< i (len s)) (digit-p (byte s i))) (digits-end s (fx+ i 1)) i))
@@ -38,14 +35,14 @@
 
   ;; The end of a numeric literal from i: digits, an optional fraction and an optional signed exponent.
   (def- number-end ((s str) (i i64)) -> i64
-    (let* ((a (digits-end s i)) (b (if (and (fx< a (len s)) (fx= (byte s a) 46)) (digits-end s (fx+ a 1)) a))
-           (n (len s)))
+    (let* ((a (digits-end s i)) (n (len s))
+           (b (if (and (fx< a n) (fx= (byte s a) 46)) (digits-end s (fx+ a 1)) a)))
       (if (and (fx< b n) (or (fx= (byte s b) 101) (fx= (byte s b) 69)))
         (let* ((c (if (and (fx< (fx+ b 1) n) (or (fx= (byte s (fx+ b 1)) 43) (fx= (byte s (fx+ b 1)) 45))) (fx+ b 2) (fx+ b 1))))
           (if (and (fx< c n) (digit-p (byte s c))) (digits-end s c) b))
         b)))
 
-  ;; Tokenizes s from i (Err on an unexpected byte or past the token limit).
+  ;; Tokenizes s from i using static operator strings and distinct integer kinds (Err past token limit or bad byte).
   (def- lex ((lim x/CasLimits) (s str) (i i64) (count i64) (acc (list Tok))) -> (r/Result (list Tok) str)
     (let ((n (len s)))
       (cond
@@ -57,101 +54,106 @@
                ((or (digit-p b) (and (fx= b 46) (fx< (fx+ i 1) n) (digit-p (byte s (fx+ i 1)))))
                 (let ((j (number-end s i))) (lex lim s j (fx+ count 1) (cons (make-tok 1 (sub s i j) i) acc))))
                ((alpha-p b) (let ((j (ident-end s i))) (lex lim s j (fx+ count 1) (cons (make-tok 2 (sub s i j) i) acc))))
-               ((and (fx= b 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42)) (lex lim s (fx+ i 2) (fx+ count 1) (cons (make-tok 3 "^" i) acc)))
-               ((or (fx= b 43) (fx= b 45) (fx= b 42) (fx= b 47) (fx= b 94))
-                (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 3 (sub s i (fx+ i 1)) i) acc)))
+               ((and (fx= b 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42)) (lex lim s (fx+ i 2) (fx+ count 1) (cons (make-tok 14 "^" i) acc)))
+               ((fx= b 43) (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 10 "+" i) acc)))
+               ((fx= b 45) (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 11 "-" i) acc)))
+               ((fx= b 42) (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 12 "*" i) acc)))
+               ((fx= b 47) (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 13 "/" i) acc)))
+               ((fx= b 94) (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 14 "^" i) acc)))
                ((fx= b 40) (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 4 "(" i) acc)))
                ((fx= b 41) (lex lim s (fx+ i 1) (fx+ count 1) (cons (make-tok 5 ")" i) acc)))
                (t (r/Err (cat "cas: syntax error: unexpected character at offset " (str i))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Parser
+  ;; Parser (zero PRes allocations: every parse rule returns (values Expr next-i))
   ;; ---------------------------------------------------------------------------
 
   ;; The token at index i (the end token past the last).
-  (def- tok ((ts (vec Tok)) (i i64)) -> Tok (if (fx< i (vec-len ts)) (vec-ref ts i) (vec-ref ts (fx- (vec-len ts) 1))))
+  (defmacro tok (ts i) `(let ((ts# ,ts) (i# ,i) (n# (vec-len ,ts))) (vec-ref ts# (if (fx< i# n#) i# (fx- n# 1)))))
 
-  ;; True when token i is the operator op.
-  (def- op-p ((ts (vec Tok)) (i i64) (op str)) -> bool (let ((k (tok ts i))) (and (fx= (tok-kind k) 3) (equal (tok-text k) op))))
+  ;; The integer kind of token i.
+  (defmacro tok-k (ts i) `(tok-kind (tok ,ts ,i)))
 
   ;; An error result at token i.
-  (def- fail ((ts (vec Tok)) (i i64) (msg str)) -> PRes
-    (make-pres (x/e-bad (cat "cas: syntax error: " msg " at offset " (str (tok-pos (tok ts i))))) i))
+  (def- fail ((ts (vec Tok)) (i i64) (msg str)) -> (values x/Expr i64)
+    (values (x/e-bad (cat "cas: syntax error: " msg " at offset " (str (tok-pos (tok ts i))))) i))
 
   ;; The depth-limit error.
-  (def- too-deep ((i i64)) -> PRes (make-pres (x/e-bad "cas: limit: expression nested too deeply") i))
+  (def- too-deep ((i i64)) -> (values x/Expr i64) (values (x/e-bad "cas: limit: expression nested too deeply") i))
 
-  ;; True when the nesting depth dep has reached the limit (one unit per parenthesis, function call, unary sign
-  ;; and exponent, each a handful of native frames).
-  (def- deep-p ((lim x/CasLimits) (dep i64)) -> bool (fx>= dep (x/caslimits-max-depth lim)))
+  ;; True when the nesting depth dep has reached the limit.
+  (defmacro deep-p (lim dep) `(fx>= ,dep (x/caslimits-max-depth ,lim)))
 
   ;; expr := term (('+' | '-') term)*; the terms are collected and summed once (linear in the term count).
-  (def- p-expr ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> PRes
-    (let ((a (p-term lim ts i dep))) (if (x/bad-p (pres-e a)) a (expr-rest lim ts (pres-i a) dep (list (pres-e a))))))
+  (def- p-expr ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> (values x/Expr i64)
+    (mv-let (ae ai) (p-term lim ts i dep)
+      (if (x/bad-p ae) (values ae ai) (expr-rest lim ts ai dep (list ae)))))
 
   ;; The (+|- term)* loop of expr over the terms read so far (newest first).
-  (def- expr-rest ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64) (acc (list x/Expr))) -> PRes
-    (cond
-      ((or (op-p ts i "+") (op-p ts i "-"))
-       (let ((b (p-term lim ts (fx+ i 1) dep)))
-         (if (x/bad-p (pres-e b)) b
-           (expr-rest lim ts (pres-i b) dep (cons (if (op-p ts i "-") (x/mk-neg lim (pres-e b)) (pres-e b)) acc)))))
-      (t (make-pres (if (null (cdr acc)) (car acc) (x/mk-add lim (reverse acc))) i))))
-
-  ;; True when token i starts an implicit factor (number, identifier or '(').
-  (def- starts-factor-p ((ts (vec Tok)) (i i64)) -> bool
-    (let ((k (tok-kind (tok ts i)))) (or (fx= k 1) (fx= k 2) (fx= k 4))))
+  (def- expr-rest ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64) (acc (list x/Expr))) -> (values x/Expr i64)
+    (let ((k (tok-k ts i)))
+      (if (or (fx= k 10) (fx= k 11))
+        (mv-let (be bi) (p-term lim ts (fx+ i 1) dep)
+          (if (x/bad-p be) (values be bi)
+            (expr-rest lim ts bi dep (cons (if (fx= k 11) (x/mk-neg lim be) be) acc))))
+        (values (if (null (cdr acc)) (car acc) (x/mk-add lim (reverse acc))) i))))
 
   ;; term := unary (('*' | '/') unary | implicit power)*; the factors are collected and multiplied once.
-  (def- p-term ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> PRes
-    (let ((a (p-unary lim ts i dep))) (if (x/bad-p (pres-e a)) a (term-rest lim ts (pres-i a) dep (list (pres-e a))))))
+  (def- p-term ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> (values x/Expr i64)
+    (mv-let (ae ai) (p-unary lim ts i dep)
+      (if (x/bad-p ae) (values ae ai) (term-rest lim ts ai dep (list ae)))))
 
   ;; The factor loop of term over the factors read so far (newest first); a divisor enters as its reciprocal.
-  (def- term-rest ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64) (acc (list x/Expr))) -> PRes
-    (let ((b (cond ((or (op-p ts i "*") (op-p ts i "/")) (p-unary lim ts (fx+ i 1) dep))
-                   ((starts-factor-p ts i) (p-power lim ts i dep))
-                   (t (make-pres (x/e-one) -1)))))
+  (def- term-rest ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64) (acc (list x/Expr))) -> (values x/Expr i64)
+    (let ((k (tok-k ts i)))
       (cond
-        ((fx< (pres-i b) 0) (make-pres (if (null (cdr acc)) (car acc) (x/mk-mul lim (reverse acc))) i))
-        ((x/bad-p (pres-e b)) b)
-        (t (term-rest lim ts (pres-i b) dep (cons (if (op-p ts i "/") (x/mk-div lim (x/e-one) (pres-e b)) (pres-e b)) acc))))))
+        ((or (fx= k 12) (fx= k 13))
+         (mv-let (be bi) (p-unary lim ts (fx+ i 1) dep)
+           (if (x/bad-p be) (values be bi)
+             (term-rest lim ts bi dep (cons (if (fx= k 13) (x/mk-div lim (x/e-one) be) be) acc)))))
+        ((or (fx= k 1) (fx= k 2) (fx= k 4))
+         (mv-let (be bi) (p-power lim ts i dep)
+           (if (x/bad-p be) (values be bi) (term-rest lim ts bi dep (cons be acc)))))
+        (t (values (if (null (cdr acc)) (car acc) (x/mk-mul lim (reverse acc))) i)))))
 
   ;; unary := ('-' | '+') unary | power
-  (def- p-unary ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> PRes
-    (cond ((and (or (op-p ts i "-") (op-p ts i "+")) (deep-p lim dep)) (too-deep i))
-          ((op-p ts i "-") (let ((a (p-unary lim ts (fx+ i 1) (fx+ dep 1))))
-                             (if (x/bad-p (pres-e a)) a (make-pres (x/mk-neg lim (pres-e a)) (pres-i a)))))
-          ((op-p ts i "+") (p-unary lim ts (fx+ i 1) (fx+ dep 1)))
-          (t (p-power lim ts i dep))))
+  (def- p-unary ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> (values x/Expr i64)
+    (let ((k (tok-k ts i)))
+      (cond ((and (or (fx= k 11) (fx= k 10)) (deep-p lim dep)) (too-deep i))
+            ((fx= k 11) (mv-let (ae ai) (p-unary lim ts (fx+ i 1) (fx+ dep 1))
+                          (if (x/bad-p ae) (values ae ai) (values (x/mk-neg lim ae) ai))))
+            ((fx= k 10) (p-unary lim ts (fx+ i 1) (fx+ dep 1)))
+            (t (p-power lim ts i dep)))))
 
   ;; power := primary ('^' unary)?
-  (def- p-power ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> PRes
-    (let ((a (p-primary lim ts i dep)))
-      (cond ((or (x/bad-p (pres-e a)) (not (op-p ts (pres-i a) "^"))) a)
-            ((deep-p lim dep) (too-deep (pres-i a)))
-            (t (let ((b (p-unary lim ts (fx+ (pres-i a) 1) (fx+ dep 1))))
-                 (if (x/bad-p (pres-e b)) b (make-pres (x/mk-pow lim (pres-e a) (pres-e b)) (pres-i b))))))))
+  (def- p-power ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> (values x/Expr i64)
+    (mv-let (ae ai) (p-primary lim ts i dep)
+      (cond ((or (x/bad-p ae) (not (fx= (tok-k ts ai) 14))) (values ae ai))
+            ((deep-p lim dep) (too-deep ai))
+            (t (mv-let (be bi) (p-unary lim ts (fx+ ai 1) (fx+ dep 1))
+                 (if (x/bad-p be) (values be bi) (values (x/mk-pow lim ae be) bi)))))))
 
   ;; Expects ')' after a parenthesized expression.
-  (def- close-paren ((ts (vec Tok)) (a PRes)) -> PRes
-    (cond ((x/bad-p (pres-e a)) a)
-          ((fx= (tok-kind (tok ts (pres-i a))) 5) (make-pres (pres-e a) (fx+ (pres-i a) 1)))
-          (t (fail ts (pres-i a) "expected ')'"))))
+  (def- close-paren ((ts (vec Tok)) (ae x/Expr) (ai i64)) -> (values x/Expr i64)
+    (cond ((x/bad-p ae) (values ae ai))
+          ((fx= (tok-k ts ai) 5) (values ae (fx+ ai 1)))
+          (t (fail ts ai "expected ')'"))))
 
   ;; primary := number | identifier | function '(' expr ')' | '(' expr ')'
-  (def- p-primary ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> PRes
+  (def- p-primary ((lim x/CasLimits) (ts (vec Tok)) (i i64) (dep i64)) -> (values x/Expr i64)
     (let* ((k (tok ts i)) (kind (tok-kind k)) (s (tok-text k)))
       (cond
-        ((fx= kind 1) (if (fx> (len s) (x/caslimits-max-digits lim)) (make-pres (x/e-bad "cas: limit: numeric literal too long") i)
+        ((fx= kind 1) (if (fx> (len s) (x/caslimits-max-digits lim)) (values (x/e-bad "cas: limit: numeric literal too long") i)
                         (match (q/rat-from-str (q/rat-limits (x/caslimits-max-digits lim)) s)
-                          ((r/Ok v) (make-pres (x/e-num v) (fx+ i 1))) ((r/Err e) (make-pres (x/e-bad (cat "cas: " e)) i)))))
+                          ((r/Ok v) (values (x/e-num v) (fx+ i 1))) ((r/Err e) (values (x/e-bad (cat "cas: " e)) i)))))
         ((and (or (fx= kind 4) (and (fx= kind 2) (x/fun-name-p s))) (deep-p lim dep)) (too-deep i))
         ((and (fx= kind 2) (x/fun-name-p s))
-         (if (not (fx= (tok-kind (tok ts (fx+ i 1))) 4)) (fail ts (fx+ i 1) "expected '(' after a function name")
-           (let ((a (close-paren ts (p-expr lim ts (fx+ i 2) (fx+ dep 1)))))
-             (if (x/bad-p (pres-e a)) a (make-pres (x/mk-fun lim s (pres-e a)) (pres-i a))))))
-        ((fx= kind 2) (make-pres (x/e-var s) (fx+ i 1)))
-        ((fx= kind 4) (close-paren ts (p-expr lim ts (fx+ i 1) (fx+ dep 1))))
+         (if (not (fx= (tok-k ts (fx+ i 1)) 4)) (fail ts (fx+ i 1) "expected '(' after a function name")
+           (mv-let (ae ai) (p-expr lim ts (fx+ i 2) (fx+ dep 1))
+             (mv-let (ce ci) (close-paren ts ae ai)
+               (if (x/bad-p ce) (values ce ci) (values (x/mk-fun lim s ce) ci))))))
+        ((fx= kind 2) (values (x/e-var s) (fx+ i 1)))
+        ((fx= kind 4) (mv-let (ae ai) (p-expr lim ts (fx+ i 1) (fx+ dep 1)) (close-paren ts ae ai)))
         ((fx= kind 6) (fail ts i "unexpected end of input"))
         (t (fail ts i (cat "unexpected '" s "'"))))))
 
@@ -161,7 +163,10 @@
       (match (lex lim s 0 0 nil)
         ((r/Err e) (r/Err e))
         ((r/Ok toks)
-         (let* ((ts (apply vec toks)) (res (p-expr lim ts 0 0)))
-           (cond ((x/bad-p (pres-e res)) (x/to-result (pres-e res)))
-                 ((not (fx= (tok-kind (tok ts (pres-i res))) 6)) (r/Err (cat "cas: syntax error: unexpected '" (tok-text (tok ts (pres-i res))) "' at offset " (str (tok-pos (tok ts (pres-i res)))))))
-                 (t (r/Ok (pres-e res))))))))))
+         (let ((ts (apply vec toks)))
+           (mv-let (e ni) (p-expr lim ts 0 0)
+             (cond ((x/bad-p e) (x/to-result e))
+                   ((not (fx= (tok-k ts ni) 6))
+                    (let ((tk (tok ts ni)))
+                      (r/Err (cat "cas: syntax error: unexpected '" (tok-text tk) "' at offset " (str (tok-pos tk))))))
+                   (t (r/Ok e))))))))))
