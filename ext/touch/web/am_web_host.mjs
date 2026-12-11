@@ -1,4 +1,4 @@
-import { AM, AmInvalid, decodeAmbp, decodeAmef, encodeEvBatch, trsInvert, utf8Len } from "./am_web_codec.mjs";
+import { AM, AmInvalid, cl, decodeAmbp, decodeAmef, encodeEvBatch, trsInvert, utf8Len } from "./am_web_codec.mjs";
 import { TextMeasurer, watchMeasureEnv } from "./am_web_measure.mjs";
 import { AlienWebNativeRegistry, dispatchNative, installStandardServices } from "./am_web_native.mjs";
 import { AbortBreaker, ModalHistory, Reconciler, prepare } from "./am_web_reconciler.mjs";
@@ -70,7 +70,7 @@ export class AlienWebHost {
   const n = this.node(id), pr = this.rec.els.get(id)?.el.parentNode?.getBoundingClientRect?.();
   if (!n?.f || !pr) return [0, 0];
   return trsInvert(n.f[2] / 16, n.f[3] / 16, ...T, cx - pr.left - n.f[0] / 16, cy - pr.top - n.f[1] / 16)
-   .map((v) => Math.max(AM.AM_Q4_COORD_MIN, Math.min(AM.AM_Q4_COORD_MAX, Math.round(v * 16))));
+   .map((v) => cl(Math.round(v * 16), AM.AM_Q4_COORD_MIN, AM.AM_Q4_COORD_MAX));
  }
  parentInv(id) {
   let a = 0, s = 1;
@@ -105,13 +105,13 @@ export class AlienWebHost {
   const w = this.win, v = w.visualViewport, m = this.mount, r = m?.getBoundingClientRect?.(), mh = m?.clientHeight || 0;
   const kb = mh && v?.height && (v.scale || 1) <= 1.01 && r ? Math.max(0, r.top + mh - ((v.offsetTop || 0) + v.height)) : 0;
   const vp = this.rec.vp = { wQ4: Math.round((m?.clientWidth || v?.width || w.innerWidth || 0) * 16), hQ4: Math.round((mh ? Math.max(0, mh - kb) : v?.height || w.innerHeight || 0) * 16), safeTopQ4: 0, safeBotQ4: 0, kb };
-  this.enqueue({ kind: 1, arg0: Math.max(16, Math.min(128, Math.round((w.devicePixelRatio || 1) * 16))), arg1: vp.wQ4, arg2: vp.hQ4, aux: this.envGen });
+  this.enqueue({ kind: 1, arg0: cl(Math.round((w.devicePixelRatio || 1) * 16), 16, 128), arg1: vp.wQ4, arg2: vp.hQ4, aux: this.envGen });
  }
  navPop(done) { this.enqueue({ kind: 7, arg1: Math.max(0, this.rec.committed.stack.length - 1), arg3: this.epoch(), done }); }
  modalChanged(a, b) { this.modal?.changed(a, b); }
  native(id, nat, m, code, a1, a2, s, ev) {
   const str = String(s ?? "");
-  if (nat.mount !== m || !this.ready() || !(code === (code | 0)) || utf8Len(str) > 4096 || str.includes("\0")) return false;
+  if (nat.mount !== m || !this.ready() || code !== (code | 0) || utf8Len(str) > 4096 || str.includes("\0")) return false;
   const r = { kind: 18, target: id, handler: this.bound(id, 18), arg0: code, arg1: a1 >>> 0, arg2: a2 | 0, arg3: this.epoch(), str, nat, snap: [nat.mount, nat.bind] };
   ev ? this.emitDirect(r, ev) : this.enqueue(r); return true;
  }

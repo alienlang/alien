@@ -305,6 +305,49 @@ public final class AndroidBridgeHardening {
                 "AMBS replay rejected");
             check(AlienJniBridge.nativeAmbsCommitDirect(host.getHandle(), 1, 0) == AmProtocol.AM_ERR_RELOAD_SEQ,
                 "direct commit rollback rejected");
+            check(AlienJniBridge.nativeAmbsCommitDirect(host.getHandle(), -1L, 0L) == AmProtocol.AM_ERR_INVALID,
+                "negative epoch rejected without u32 truncation");
+            check(AlienJniBridge.nativeAmbsCommitDirect(host.getHandle(), 1L << 32, 1L) == AmProtocol.AM_ERR_INVALID,
+                "over-u32 epoch rejected without u32 truncation");
+            check(AlienJniBridge.nativeAmbsCommitDirect(host.getHandle(), 2L, -1L) == AmProtocol.AM_ERR_INVALID,
+                "negative seq rejected without u32 truncation");
+            check(AlienJniBridge.nativeAmbsCommitDirect(host.getHandle(), 2L, 1L << 32) == AmProtocol.AM_ERR_INVALID,
+                "over-u32 seq rejected without u32 truncation");
+            check(AlienJniBridge.nativeAmbsCommitCompleted(host.getHandle(), -1L, 0L) == AmProtocol.AM_ERR_INVALID,
+                "AMBS commit negative epoch rejected");
+            check(AlienJniBridge.nativeAmbsCommitCompleted(host.getHandle(), 1L << 32, 1L) == AmProtocol.AM_ERR_INVALID,
+                "AMBS commit over-u32 epoch rejected");
+            check(AlienJniBridge.nativeAmbsCommitCompleted(host.getHandle(), 1L, -1L) == AmProtocol.AM_ERR_INVALID,
+                "AMBS commit negative seq rejected");
+            check(AlienJniBridge.nativeAmbsCommitCompleted(host.getHandle(), 1L, 1L << 32) == AmProtocol.AM_ERR_INVALID,
+                "AMBS commit over-u32 seq rejected");
+            byte[] bg4 = ambp(0, 1, 4, 1, new byte[]{AmProtocol.OP_SET_PROP_I32, 1, 0, 0, 0,
+                AmProtocol.PROP_BG_RGBA, 0, 0x05, 0x04, 0x03, 0x02});
+            check(AlienJniBridge.nativeAmbsAdmitDirect(host.getHandle(), bg4, new long[1]) == AmProtocol.AM_ERR_INVALID,
+                "short outEpochSeq array rejected by nativeAmbsAdmitDirect");
+            check(host.applyDirectAmbpGated(bg4) == AmProtocol.AM_OK,
+                "out-of-range commit attempts do not poison monotonic watermark");
+            byte[] bg5 = ambp(0, 1, 5, 1, new byte[]{AmProtocol.OP_SET_PROP_I32, 1, 0, 0, 0,
+                AmProtocol.PROP_BG_RGBA, 0, 0x06, 0x05, 0x04, 0x03});
+            check(AlienJniBridge.nativeAmbsFeedChunk(host.getHandle(),
+                    ambs(0, 1, 5, 0, 1, bg5, 0, bg5.length), new long[1]) == AmProtocol.AM_ERR_INVALID,
+                "short outEpochSeq array rejected by nativeAmbsFeedChunk");
+            AlienJniBridge.nativeAmbsAbortInflight(host.getHandle());
+        }
+        try (AlienTouchHost maxDirect = new AlienTouchHost(0, new HeadlessAndroidBackend())) {
+            check(AlienJniBridge.nativeAmbsCommitDirect(maxDirect.getHandle(), 0xFFFFFFFFL, 0xFFFFFFFFL)
+                == AmProtocol.AM_OK, "direct commit accepts inclusive UINT32_MAX epoch and seq");
+        }
+        try (AlienTouchHost maxAmbs = new AlienTouchHost(0, new HeadlessAndroidBackend())) {
+            byte[] maxPatch = ambp(0, -1, -1, 2,
+                new byte[]{AmProtocol.OP_CREATE, 1, 0, 0, 0, AmProtocol.VIEW_VSTACK, AmProtocol.OP_SET_ROOT, 1, 0, 0, 0});
+            long[] out = new long[2];
+            check(AlienJniBridge.nativeAmbsFeedChunk(maxAmbs.getHandle(),
+                    ambs(0, -1, -1, 0, 1, maxPatch, 0, maxPatch.length), out) == AmProtocol.AM_OK,
+                "AMBS feed accepts UINT32_MAX epoch and seq");
+            check(out[0] == 0xFFFFFFFFL && out[1] == 0xFFFFFFFFL, "AMBS feed reports unsigned UINT32_MAX tuple");
+            check(AlienJniBridge.nativeAmbsCommitCompleted(maxAmbs.getHandle(), 0xFFFFFFFFL, 0xFFFFFFFFL)
+                == AmProtocol.AM_OK, "AMBS commit accepts inclusive UINT32_MAX epoch and seq");
         }
     }
 
