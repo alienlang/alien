@@ -856,7 +856,8 @@
       (t
        (res/Err "bs-implied-vol: the solution does not reprice the target accurately"))))
 
-  ;; Solves an in-band price without struct or pair allocations, sharing d1/d2 across initial residual and step 0.
+  ;; Solves an in-band price without struct or pair allocations, fusing near-range black-near-t + norm-pdf-near-t on
+  ;; the initial guess g so step 0 shares one bs-tab load and avoids separate black-d12 / bs-norm-pdf calls.
   (def- solve-iv ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (tau f64)) -> (res/Result f64 str)
     (let* ((x (fabs-v lnfk))
            (g0 (if (f64> x 1e-12) (f64sqrt (f64/ (f64* 2.0 x) tau))
@@ -865,19 +866,35 @@
            (sd (f64* g rt))
            (d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd)))
            (d2 (f64- d1 sd))
-           (fg (f64- (if (f64> sd 0.0) (black-d12 call a b d1 d2) (intrinsic-ab call a b)) target)))
-      (if (f64> fg 0.0)
-        (let* ((vega (f64* (f64* a (bs-norm-pdf d1)) rt))
-               (dn (f64/ fg vega))
-               (corr (f64- 1.0 (f64* (f64* 0.5 dn) (f64/ (f64* d1 d2) g))))
-               (step (if (and (f64> corr 0.5) (f64< corr 2.0)) (f64/ dn corr) dn))
-               (cand (f64- g step))
-               (next (if (and (f64> cand 0.0) (f64< cand g)) cand (f64* 0.5 g)))
-               (diff (f64- next g))
-               (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) next
-                      (halley-raw call 1 a b lnfk rt target next 0.0 g))))
-          (check-iv call a b lnfk rt target sol))
-        (expand-and-solve call a b lnfk rt target g fg g (f64* 2.0 g)))))
+           (d1s (f64* d1 d1)) (d2s (f64* d2 d2)))
+      (if (and (f64> sd 0.0) (f64< d1s 3.125) (f64< d2s 3.125))
+        (let* ((tab (bs-tab))
+               (fg (f64- (black-near-t tab call a b d1 d2 d1s d2s) target)))
+          (if (f64> fg 0.0)
+            (let* ((vega (f64* (f64* a (norm-pdf-near-t tab d1 d1s)) rt))
+                   (dn (f64/ fg vega))
+                   (corr (f64- 1.0 (f64* (f64* 0.5 dn) (f64/ (f64* d1 d2) g))))
+                   (step (if (and (f64> corr 0.5) (f64< corr 2.0)) (f64/ dn corr) dn))
+                   (cand (f64- g step))
+                   (next (if (and (f64> cand 0.0) (f64< cand g)) cand (f64* 0.5 g)))
+                   (diff (f64- next g))
+                   (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) next
+                          (halley-raw call 1 a b lnfk rt target next 0.0 g))))
+              (check-iv call a b lnfk rt target sol))
+            (expand-and-solve call a b lnfk rt target g fg g (f64* 2.0 g))))
+        (let ((fg (f64- (if (f64> sd 0.0) (black-d12 call a b d1 d2) (intrinsic-ab call a b)) target)))
+          (if (f64> fg 0.0)
+            (let* ((vega (f64* (f64* a (bs-norm-pdf d1)) rt))
+                   (dn (f64/ fg vega))
+                   (corr (f64- 1.0 (f64* (f64* 0.5 dn) (f64/ (f64* d1 d2) g))))
+                   (step (if (and (f64> corr 0.5) (f64< corr 2.0)) (f64/ dn corr) dn))
+                   (cand (f64- g step))
+                   (next (if (and (f64> cand 0.0) (f64< cand g)) cand (f64* 0.5 g)))
+                   (diff (f64- next g))
+                   (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) next
+                          (halley-raw call 1 a b lnfk rt target next 0.0 g))))
+              (check-iv call a b lnfk rt target sol))
+            (expand-and-solve call a b lnfk rt target g fg g (f64* 2.0 g)))))))
 
   ;; Volatility whose Black-Scholes price equals `price`, to about 1e-15 relative. Prices at or below the
   ;; no-arbitrage lower bound max(+/-(S e^{-qT} - K e^{-rT}), 0) return 0 when equal and Err when below; prices at or

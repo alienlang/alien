@@ -124,33 +124,20 @@
              (r1 (f64+ (f64* pu v2) (f64* pd v1))))
         (binom-layer-eu (f64-vec-set (f64-vec-set v j r0) (fx+ j 1) r1) (fx+ j 2) end2 end pu pd))))
 
-  ;; 2x-unrolled American call backward binomial layer in place with #505 multi-affine BCE (reuses v[j+1] in register).
-  (def- binom-layer-am-call ((v !f64-vec) (tab f64-vec) (base i64) (j i64) (end2 i64) (end i64) (k f64) (pu f64) (pd f64)) -> !f64-vec
+  ;; 2x-unrolled American backward binomial layer in place (sgn = +1.0 call, -1.0 put; shares one loop for compact Wasm32).
+  (def- binom-layer-am ((v !f64-vec) (tab f64-vec) (base i64) (j i64) (end2 i64) (end i64)
+                        (k f64) (sgn f64) (pu f64) (pd f64)) -> !f64-vec
     (if (fx>= j end2)
       (if (fx< j end)
         (let* ((cont (f64+ (f64* pu (f64-vec-ref v (fx+ j 1))) (f64* pd (f64-vec-ref v j))))
-               (ex (fmax-m (f64- (f64-vec-ref tab (fx+ base (fx* 2 j))) k) 0.0)))
+               (ex (fmax-m (f64* sgn (f64- (f64-vec-ref tab (fx+ base (fx* 2 j))) k)) 0.0)))
           (f64-vec-set v j (fmax-m cont ex)))
         v)
       (let* ((v0 (f64-vec-ref v j)) (v1 (f64-vec-ref v (fx+ j 1))) (v2 (f64-vec-ref v (fx+ j 2)))
              (t0 (f64-vec-ref tab (fx+ base (fx* 2 j)))) (t1 (f64-vec-ref tab (fx+ base (fx+ (fx* 2 j) 2))))
-             (r0 (fmax-m (f64+ (f64* pu v1) (f64* pd v0)) (fmax-m (f64- t0 k) 0.0)))
-             (r1 (fmax-m (f64+ (f64* pu v2) (f64* pd v1)) (fmax-m (f64- t1 k) 0.0))))
-        (binom-layer-am-call (f64-vec-set (f64-vec-set v j r0) (fx+ j 1) r1) tab base (fx+ j 2) end2 end k pu pd))))
-
-  ;; 2x-unrolled American put backward binomial layer in place with #505 multi-affine BCE (reuses v[j+1] in register).
-  (def- binom-layer-am-put ((v !f64-vec) (tab f64-vec) (base i64) (j i64) (end2 i64) (end i64) (k f64) (pu f64) (pd f64)) -> !f64-vec
-    (if (fx>= j end2)
-      (if (fx< j end)
-        (let* ((cont (f64+ (f64* pu (f64-vec-ref v (fx+ j 1))) (f64* pd (f64-vec-ref v j))))
-               (ex (fmax-m (f64- k (f64-vec-ref tab (fx+ base (fx* 2 j)))) 0.0)))
-          (f64-vec-set v j (fmax-m cont ex)))
-        v)
-      (let* ((v0 (f64-vec-ref v j)) (v1 (f64-vec-ref v (fx+ j 1))) (v2 (f64-vec-ref v (fx+ j 2)))
-             (t0 (f64-vec-ref tab (fx+ base (fx* 2 j)))) (t1 (f64-vec-ref tab (fx+ base (fx+ (fx* 2 j) 2))))
-             (r0 (fmax-m (f64+ (f64* pu v1) (f64* pd v0)) (fmax-m (f64- k t0) 0.0)))
-             (r1 (fmax-m (f64+ (f64* pu v2) (f64* pd v1)) (fmax-m (f64- k t1) 0.0))))
-        (binom-layer-am-put (f64-vec-set (f64-vec-set v j r0) (fx+ j 1) r1) tab base (fx+ j 2) end2 end k pu pd))))
+             (r0 (fmax-m (f64+ (f64* pu v1) (f64* pd v0)) (fmax-m (f64* sgn (f64- t0 k)) 0.0)))
+             (r1 (fmax-m (f64+ (f64* pu v2) (f64* pd v1)) (fmax-m (f64* sgn (f64- t1 k)) 0.0))))
+        (binom-layer-am (f64-vec-set (f64-vec-set v j r0) (fx+ j 1) r1) tab base (fx+ j 2) end2 end k sgn pu pd))))
 
   ;; Rolls the European binomial lattice back from layer i down to the root.
   (def- binom-back-eu ((v !f64-vec) (i i64) (pu f64) (pd f64)) -> f64
@@ -159,13 +146,10 @@
         (binom-back-eu (binom-layer-eu v 0 (fxand end -2) end pu pd) (fx- i 1) pu pd))))
 
   ;; Rolls the American binomial lattice back from layer i down to the root.
-  (def- binom-back-am ((v !f64-vec) (tab f64-vec) (call bool) (k f64) (n i64) (i i64) (pu f64) (pd f64)) -> f64
+  (def- binom-back-am ((v !f64-vec) (tab f64-vec) (sgn f64) (k f64) (n i64) (i i64) (pu f64) (pd f64)) -> f64
     (if (fx< i 0) (f64-vec-ref v 0)
-      (let* ((end (fx+ i 1)) (end2 (fxand end -2))
-             ((v1 !f64-vec) (if call
-                              (binom-layer-am-call v tab (fx- n i) 0 end2 end k pu pd)
-                              (binom-layer-am-put v tab (fx- n i) 0 end2 end k pu pd))))
-        (binom-back-am v1 tab call k n (fx- i 1) pu pd))))
+      (let ((end (fx+ i 1)))
+        (binom-back-am (binom-layer-am v tab (fx- n i) 0 (fxand end -2) end k sgn pu pd) tab sgn k n (fx- i 1) pu pd))))
 
   ;; Binomial Black-Scholes layer one step before expiry: analytic European value over dt (floored by exercise).
   (def- smooth-binom ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (base i64) (j i64) (end i64)
@@ -206,7 +190,7 @@
                          (binom-leaves (f64-vec-make (fx+ n 1) 0.0) tab call k 0 0 (fx+ n 1))))
                (pu (f64* disc p)) (pd (f64* disc (f64- 1.0 p))))
           (finite-ok (if amer
-                       (binom-back-am leaves tab call k n (fx- top 1) pu pd)
+                       (binom-back-am leaves tab (if call 1.0 -1.0) k n (fx- top 1) pu pd)
                        (binom-back-eu leaves (fx- top 1) pu pd)))))))
 
   ;; Cox-Ross-Rubinstein binomial price (u = e^{sigma sqrt dt}, d = 1/u), European or American; T = 0 gives intrinsic.
@@ -251,27 +235,17 @@
       (lr-leaves (f64-vec-set v j (payoff-m call (tr-exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- n j)) ld)))) k))
                  ls lu ld call k n (fx+ j 1) end)))
 
-  ;; One backward American Leisen-Reimer call layer in place using unboxed tr-exp (zero heap boxing) and counted-loop BCE.
-  (def- lr-layer-am-call ((v !f64-vec) (i i64) (j i64) (end i64) (ls f64) (lu f64) (ld f64) (k f64) (pu f64) (pd f64)) -> !f64-vec
+  ;; One backward American Leisen-Reimer layer in place (sgn = +1.0 call, -1.0 put; shares one loop for compact Wasm32).
+  (def- lr-layer-am ((v !f64-vec) (i i64) (j i64) (end i64) (ls f64) (lu f64) (ld f64) (k f64) (sgn f64) (pu f64) (pd f64)) -> !f64-vec
     (if (fx>= j end) v
       (let* ((cont (f64+ (f64* pu (f64-vec-ref v (fx+ j 1))) (f64* pd (f64-vec-ref v j))))
-             (ex (fmax-m (f64- (tr-exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- i j)) ld)))) k) 0.0)))
-        (lr-layer-am-call (f64-vec-set v j (fmax-m cont ex)) i (fx+ j 1) end ls lu ld k pu pd))))
-
-  ;; One backward American Leisen-Reimer put layer in place using unboxed tr-exp (zero heap boxing) and counted-loop BCE.
-  (def- lr-layer-am-put ((v !f64-vec) (i i64) (j i64) (end i64) (ls f64) (lu f64) (ld f64) (k f64) (pu f64) (pd f64)) -> !f64-vec
-    (if (fx>= j end) v
-      (let* ((cont (f64+ (f64* pu (f64-vec-ref v (fx+ j 1))) (f64* pd (f64-vec-ref v j))))
-             (ex (fmax-m (f64- k (tr-exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- i j)) ld))))) 0.0)))
-        (lr-layer-am-put (f64-vec-set v j (fmax-m cont ex)) i (fx+ j 1) end ls lu ld k pu pd))))
+             (ex (fmax-m (f64* sgn (f64- (tr-exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- i j)) ld)))) k)) 0.0)))
+        (lr-layer-am (f64-vec-set v j (fmax-m cont ex)) i (fx+ j 1) end ls lu ld k sgn pu pd))))
 
   ;; Rolls the American Leisen-Reimer lattice back to the root.
-  (def- lr-back-am ((v !f64-vec) (call bool) (i i64) (ls f64) (lu f64) (ld f64) (k f64) (pu f64) (pd f64)) -> f64
+  (def- lr-back-am ((v !f64-vec) (sgn f64) (i i64) (ls f64) (lu f64) (ld f64) (k f64) (pu f64) (pd f64)) -> f64
     (if (fx< i 0) (f64-vec-ref v 0)
-      (let (((v1 !f64-vec) (if call
-                             (lr-layer-am-call v i 0 (fx+ i 1) ls lu ld k pu pd)
-                             (lr-layer-am-put v i 0 (fx+ i 1) ls lu ld k pu pd))))
-        (lr-back-am v1 call (fx- i 1) ls lu ld k pu pd))))
+      (lr-back-am (lr-layer-am v i 0 (fx+ i 1) ls lu ld k sgn pu pd) sgn (fx- i 1) ls lu ld k pu pd)))
 
   ;; Leisen-Reimer binomial price (an even step count is raised to the next odd one); second-order for Europeans.
   (def lr-price ((kind bs/OptionKind) (style ExerciseStyle) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
@@ -297,7 +271,7 @@
                       ((leaves !f64-vec) (lr-leaves (f64-vec-make (fx+ n 1) 0.0) ls lu ld call k n 0 (fx+ n 1)))
                       (pu (f64* disc p)) (pd (f64* disc (f64- 1.0 p))))
                  (finite-ok (if (eq style 'american)
-                              (lr-back-am leaves call (fx- n 1) ls lu ld k pu pd)
+                              (lr-back-am leaves (if call 1.0 -1.0) (fx- n 1) ls lu ld k pu pd)
                               (binom-back-eu leaves (fx- n 1) pu pd))))))))))
 
   ;; Terminal trinomial layer: v[j] = payoff at tab[base + j] with counted-loop BCE.
@@ -318,23 +292,14 @@
              (r1 (f64+ (f64+ (f64* pu v3) (f64* pm v2)) (f64* pd v1))))
         (tri-layer-eu (f64-vec-set (f64-vec-set v j r0) (fx+ j 1) r1) (fx+ j 2) end2 end pu pm pd))))
 
-  ;; American call backward trinomial layer in place with #505 multi-affine BCE (5 GPRs + 4 XMMs, zero stack spill).
-  (def- tri-layer-am-call ((v !f64-vec) (tab f64-vec) (base i64) (j i64) (end i64)
-                          (k f64) (pu f64) (pm f64) (pd f64)) -> !f64-vec
+  ;; American backward trinomial layer in place (sgn = +1.0 call, -1.0 put; shares one loop for compact Wasm32).
+  (def- tri-layer-am ((v !f64-vec) (tab f64-vec) (base i64) (j i64) (end i64)
+                      (k f64) (sgn f64) (pu f64) (pm f64) (pd f64)) -> !f64-vec
     (if (fx>= j end) v
       (let* ((cont (f64+ (f64+ (f64* pu (f64-vec-ref v (fx+ j 2))) (f64* pm (f64-vec-ref v (fx+ j 1))))
                          (f64* pd (f64-vec-ref v j))))
-             (ex (fmax-m (f64- (f64-vec-ref tab (fx+ base j)) k) 0.0)))
-        (tri-layer-am-call (f64-vec-set v j (fmax-m cont ex)) tab base (fx+ j 1) end k pu pm pd))))
-
-  ;; American put backward trinomial layer in place with #505 multi-affine BCE (5 GPRs + 4 XMMs, zero stack spill).
-  (def- tri-layer-am-put ((v !f64-vec) (tab f64-vec) (base i64) (j i64) (end i64)
-                         (k f64) (pu f64) (pm f64) (pd f64)) -> !f64-vec
-    (if (fx>= j end) v
-      (let* ((cont (f64+ (f64+ (f64* pu (f64-vec-ref v (fx+ j 2))) (f64* pm (f64-vec-ref v (fx+ j 1))))
-                         (f64* pd (f64-vec-ref v j))))
-             (ex (fmax-m (f64- k (f64-vec-ref tab (fx+ base j))) 0.0)))
-        (tri-layer-am-put (f64-vec-set v j (fmax-m cont ex)) tab base (fx+ j 1) end k pu pm pd))))
+             (ex (fmax-m (f64* sgn (f64- (f64-vec-ref tab (fx+ base j)) k)) 0.0)))
+        (tri-layer-am (f64-vec-set v j (fmax-m cont ex)) tab base (fx+ j 1) end k sgn pu pm pd))))
 
   ;; Rolls the European trinomial lattice back to the root.
   (def- tri-back-eu ((v !f64-vec) (i i64) (pu f64) (pm f64) (pd f64)) -> f64
@@ -343,13 +308,10 @@
         (tri-back-eu (tri-layer-eu v 0 (fxand end -2) end pu pm pd) (fx- i 1) pu pm pd))))
 
   ;; Rolls the American trinomial lattice back to the root.
-  (def- tri-back-am ((v !f64-vec) (tab f64-vec) (call bool) (k f64) (n i64) (i i64) (pu f64) (pm f64) (pd f64)) -> f64
+  (def- tri-back-am ((v !f64-vec) (tab f64-vec) (sgn f64) (k f64) (n i64) (i i64) (pu f64) (pm f64) (pd f64)) -> f64
     (if (fx< i 0) (f64-vec-ref v 0)
-      (let* ((end (fx+ (fx* 2 i) 1))
-             ((v1 !f64-vec) (if call
-                              (tri-layer-am-call v tab (fx- n i) 0 end k pu pm pd)
-                              (tri-layer-am-put v tab (fx- n i) 0 end k pu pm pd))))
-        (tri-back-am v1 tab call k n (fx- i 1) pu pm pd))))
+      (let ((end (fx+ (fx* 2 i) 1)))
+        (tri-back-am (tri-layer-am v tab (fx- n i) 0 end k sgn pu pm pd) tab sgn k n (fx- i 1) pu pm pd))))
 
   ;; Analytic one-step values on trinomial layer `level` (smoothing before Richardson extrapolation).
   (def- smooth-tri ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (base i64) (j i64) (end i64)
@@ -384,7 +346,7 @@
                          (tri-leaves (f64-vec-make n21 0.0) tab call k 0 0 n21)))
                (dpu (f64* disc pu)) (dpm (f64* disc pm)) (dpd (f64* disc pd)))
           (finite-ok (if amer
-                       (tri-back-am leaves tab call k n (fx- top 1) dpu dpm dpd)
+                       (tri-back-am leaves tab (if call 1.0 -1.0) k n (fx- top 1) dpu dpm dpd)
                        (tri-back-eu leaves (fx- top 1) dpu dpm dpd)))))))
 
   ;; Boyle trinomial price, European or American; T = 0 gives intrinsic.

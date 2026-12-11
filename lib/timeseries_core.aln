@@ -131,40 +131,47 @@
                   (v (roll-mean xs 0 w 1 (f64-vec-ref xs 0) (f64-vec-ref o 0) (f64 w) o)))
              (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow")))))))
 
-  ;; Builds a right-to-left stack of anchored Welford moments for one full block.
-  ;; n = end - i is carried as an exact f64, keeping an int-to-f64 conversion off the division chain.
-  (def- suffix-moments ((xs f64-vec) (base i64) (end i64) (i i64) (anchor f64) (mu f64) (m2 f64) (n f64)
+  ;; Builds a right-to-left stack of anchored Welford moments for one full block; j steps down by 2 to avoid multiply.
+  (def- suffix-moments ((xs f64-vec) (base i64) (i i64) (j i64) (anchor f64) (mu f64) (m2 f64) (n f64)
                         (out !f64-vec)) -> !f64-vec
     (if (fx< i base) out
       (let* ((d (f64- (f64- (f64-vec-ref xs i) anchor) mu))
-             (next (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64- n 1.0) n)))))
-             (j (fx* 2 (fx- i base))))
-        (suffix-moments xs base end (fx- i 1) anchor next s (f64+ n 1.0)
+             (next (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64- n 1.0) n))))))
+        (suffix-moments xs base (fx- i 1) (fx- j 2) anchor next s (f64+ n 1.0)
           (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s)))))
 
-  ;; Prepares the next full left block; every emitted window starts early enough that this block fits.
-  (def- std-block ((xs f64-vec) (base i64) (w i64) (ddof i64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
-    (let* ((end (fx+ base w)) (last (fx- end 1)) (a (f64-vec-ref xs last))
-           (b (if (fx< end (f64-vec-len xs)) (f64-vec-ref xs end) 0.0)))
-      (std-range xs base end base w ddof a b 0.0 0.0
-        (suffix-moments xs base end last a 0.0 0.0 1.0 suffix) out)))
+  ;; Upward-counting Chan merge loop for r in [1, lim) within one block (enables -O2 BCE and eliminates per-sample
+  ;; int-to-f64 casts by stepping rf/wrf/nf directly as f64s).
+  (def- std-range-loop ((xs f64-vec) (base i64) (end i64) (r i64) (lim i64) (ba f64) (b f64) (wf f64) (denom f64)
+                        (rf f64) (wrf f64) (mu f64) (m2 f64) (suffix &f64-vec) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r lim) out
+      (let* ((j (fx* 2 r)) (left (f64-vec-ref suffix (fx+ j 1)))
+             (d (f64+ ba (f64- mu (f64-vec-ref suffix j))))
+             (weight (f64* wrf (f64/ rf wf)))
+             (sum (f64+ (f64+ left m2) (f64* d (f64* d weight))))
+             (v (f64sqrt (f64/ sum denom)))
+             ((dst !f64-vec) (f64-vec-set out (fx+ base r) v))
+             (r1 (fx+ r 1)))
+        (if (fx>= r1 lim) dst
+          (let* ((d2 (f64- (f64- (f64-vec-ref xs (fx+ end r)) b) mu)) (nf (f64+ rf 1.0))
+                 (mu2 (f64+ mu (f64/ d2 nf))) (s (f64+ m2 (f64* d2 (f64* d2 (f64/ rf nf))))))
+            (std-range-loop xs base end r1 lim ba b wf denom nf (f64- wrf 1.0) mu2 s suffix dst))))))
 
-  ;; Slides by merging a left suffix and a growing right prefix with Chan's formula, never downdating M2.
-  (def- std-range ((xs f64-vec) (base i64) (end i64) (i i64) (w i64) (ddof i64) (a f64) (b f64)
-                   (mu f64) (m2 f64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
-    (let* ((r (fx- i base)) (j (fx* 2 r)) (left (f64-vec-ref suffix (fx+ j 1)))
-           (sum (if (fx= r 0) left
-                  (let* ((d (f64+ (f64- b a) (f64- mu (f64-vec-ref suffix j))))
-                         (weight (f64* (f64 (fx- w r)) (f64/ (f64 r) (f64 w)))))
-                    (f64+ (f64+ left m2) (f64* d (f64* d weight))))))
-           (v (f64sqrt (f64/ sum (f64 (fx- w ddof))))) (next (fx+ i 1))
-           ((dst !f64-vec) (f64-vec-set out i v)))
-      (cond
-        ((fx= next (f64-vec-len dst)) dst)
-        ((fx= next end) (std-block xs end w ddof suffix dst))
-        (t (let* ((d (f64- (f64- (f64-vec-ref xs (fx+ end r)) b) mu)) (n (f64 (fx+ r 1)))
-                  (mu2 (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64 r) n))))))
-             (std-range xs base end next w ddof a b mu2 s suffix dst))))))
+  ;; Processes blocks of width w in order: builds the right-to-left suffix stack, emits r = 0 directly, then runs the
+  ;; BCE-versioned inner Chan merge loop for r = 1..lim-1.
+  (def- std-block ((xs f64-vec) (base i64) (w i64) (wf f64) (denom f64) (count i64) (suffix !f64-vec)
+                   (out !f64-vec)) -> f64-vec
+    (if (fx>= base count) out
+      (let* ((end (fx+ base w)) (last (fx- end 1)) (a (f64-vec-ref xs last))
+             (b (if (fx< end (f64-vec-len xs)) (f64-vec-ref xs end) 0.0))
+             ((suf !f64-vec) (suffix-moments xs base last (fxshl (fx- w 1) 1) a 0.0 0.0 1.0 suffix))
+             (v0 (f64sqrt (f64/ (f64-vec-ref suf 1) denom)))
+             ((d0 !f64-vec) (f64-vec-set out base v0))
+             (rem (fx- count base)) (lim (if (fx< rem w) rem w)))
+        (if (fx<= lim 1)
+          (std-block xs end w wf denom count suf d0)
+          (let (((d1 !f64-vec) (std-range-loop xs base end 1 lim (f64- b a) b wf denom 1.0 (f64- wf 1.0) 0.0 0.0 suf d0)))
+            (std-block xs end w wf denom count suf d1))))))
 
   ;; Exact power-of-two factor for x - a, falling back to max(|x|, |a|) when the difference itself overflows.
   (def- diff-scale ((x f64) (a f64)) -> f64
@@ -174,60 +181,41 @@
         (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)) (aa (if (f64< a 0.0) (f64- 0.0 a) a)))
           (pow2-scale (if (f64> ax aa) ax aa))))))
 
+  ;; One adaptive power-of-two scaled Welford update for sample x relative to anchor, returning (values sc2 mu2 m22).
+  (def- scaled-step ((x f64) (anchor f64) (sc f64) (mu f64) (m2 f64) (cnt f64)) -> (values f64 f64 f64)
+    (cond
+      ((f64= m2 0.0)
+       (if (f64= x anchor) (values sc 0.0 0.0)
+         (let* ((sc2 (diff-scale x anchor)) (d (f64- (f64* sc2 x) (f64* sc2 anchor))))
+           (values sc2 (f64/ d cnt) (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt)))))))
+      (t
+       (let* ((sx (f64* sc x)) (sa (f64* sc anchor)) (raw (f64- sx sa))
+              (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
+         (if (and (f64= (f64- sx sx) 0.0) (f64= (f64- sa sa) 0.0) (f64= (f64- raw raw) 0.0)
+               (not (f64> araw 6.243497100631985e+144)))
+           (let* ((d (f64- raw mu)) (next (f64+ mu (f64/ d cnt)))
+                  (s (f64+ m2 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
+             (values sc next s))
+           (let* ((sc0 (diff-scale x anchor)) (sc2 (if (f64< sc0 sc) sc0 sc)) (k (f64/ sc2 sc))
+                  (mu0 (f64* mu k)) (m20 (f64* (f64* m2 k) k))
+                  (d (f64- (f64- (f64* sc2 x) (f64* sc2 anchor)) mu0))
+                  (next (f64+ mu0 (f64/ d cnt))) (s (f64+ m20 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
+             (values sc2 next s)))))))
+
   ;; Builds a right-to-left stack of per-suffix power-of-two scaled Welford moments (mu, m2, scale) for one full block.
   (def- suffix-moments-scaled ((xs f64-vec) (base i64) (end i64) (i i64) (anchor f64) (sc f64) (mu f64) (m2 f64)
                                (out !f64-vec)) -> !f64-vec
     (if (fx< i base) out
-      (let* ((x (f64-vec-ref xs i)) (n (f64 (fx- end i))) (j (fx* 3 (fx- i base))))
-        (cond
-          ((f64= m2 0.0)
-           (if (f64= x anchor)
-             (suffix-moments-scaled xs base end (fx- i 1) anchor sc 0.0 0.0
-               (f64-vec-set (f64-vec-set (f64-vec-set out j 0.0) (fx+ j 1) 0.0) (fx+ j 2) sc))
-             (let* ((sc2 (diff-scale x anchor)) (d (f64- (f64* sc2 x) (f64* sc2 anchor)))
-                    (next (f64/ d n)) (s (f64* d (f64* d (f64/ (f64- n 1.0) n)))))
-               (suffix-moments-scaled xs base end (fx- i 1) anchor sc2 next s
-                 (f64-vec-set (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s) (fx+ j 2) sc2)))))
-          (t
-           (let* ((sx (f64* sc x)) (sa (f64* sc anchor)) (raw (f64- sx sa))
-                  (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
-             (if (and (f64= (f64- sx sx) 0.0) (f64= (f64- sa sa) 0.0) (f64= (f64- raw raw) 0.0)
-                   (not (f64> araw 6.243497100631985e+144)))
-               (let* ((d (f64- raw mu)) (next (f64+ mu (f64/ d n)))
-                      (s (f64+ m2 (f64* d (f64* d (f64/ (f64- n 1.0) n))))))
-                 (suffix-moments-scaled xs base end (fx- i 1) anchor sc next s
-                   (f64-vec-set (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s) (fx+ j 2) sc)))
-               (let* ((sc0 (diff-scale x anchor)) (sc2 (if (f64< sc0 sc) sc0 sc)) (k (f64/ sc2 sc))
-                      (mu0 (f64* mu k)) (m20 (f64* (f64* m2 k) k))
-                      (d (f64- (f64- (f64* sc2 x) (f64* sc2 anchor)) mu0))
-                      (next (f64+ mu0 (f64/ d n))) (s (f64+ m20 (f64* d (f64* d (f64/ (f64- n 1.0) n))))))
-                 (suffix-moments-scaled xs base end (fx- i 1) anchor sc2 next s
-                   (f64-vec-set (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s) (fx+ j 2) sc2))))))))))
+      (let ((j (fx* 3 (fx- i base))))
+        (bind ((sc2 f64) (next f64) (s f64)) (scaled-step (f64-vec-ref xs i) anchor sc mu m2 (f64 (fx- end i)))
+          (suffix-moments-scaled xs base end (fx- i 1) anchor sc2 next s
+            (f64-vec-set (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s) (fx+ j 2) sc2))))))
 
   ;; Computes one full-series window [0, n) with adaptive power-of-two scaling, needing no suffix scratch.
   (def- single-std-scaled ((xs f64-vec) (n i64) (i i64) (anchor f64) (sc f64) (mu f64) (m2 f64) (denom f64)) -> f64
     (if (fx< i 0) (if (f64= m2 0.0) 0.0 (f64/ (f64sqrt (f64/ m2 denom)) sc))
-      (let* ((x (f64-vec-ref xs i)) (cnt (f64 (fx- n i))))
-        (cond
-          ((f64= m2 0.0)
-           (if (f64= x anchor)
-             (single-std-scaled xs n (fx- i 1) anchor sc 0.0 0.0 denom)
-             (let* ((sc2 (diff-scale x anchor)) (d (f64- (f64* sc2 x) (f64* sc2 anchor))))
-               (single-std-scaled xs n (fx- i 1) anchor sc2 (f64/ d cnt)
-                 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))) denom))))
-          (t
-           (let* ((sx (f64* sc x)) (sa (f64* sc anchor)) (raw (f64- sx sa))
-                  (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
-             (if (and (f64= (f64- sx sx) 0.0) (f64= (f64- sa sa) 0.0) (f64= (f64- raw raw) 0.0)
-                   (not (f64> araw 6.243497100631985e+144)))
-               (let* ((d (f64- raw mu)) (next (f64+ mu (f64/ d cnt)))
-                      (s (f64+ m2 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
-                 (single-std-scaled xs n (fx- i 1) anchor sc next s denom))
-               (let* ((sc0 (diff-scale x anchor)) (sc2 (if (f64< sc0 sc) sc0 sc)) (k (f64/ sc2 sc))
-                      (mu0 (f64* mu k)) (m20 (f64* (f64* m2 k) k))
-                      (d (f64- (f64- (f64* sc2 x) (f64* sc2 anchor)) mu0))
-                      (next (f64+ mu0 (f64/ d cnt))) (s (f64+ m20 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
-                 (single-std-scaled xs n (fx- i 1) anchor sc2 next s denom)))))))))
+      (bind ((sc2 f64) (next f64) (s f64)) (scaled-step (f64-vec-ref xs i) anchor sc mu m2 (f64 (fx- n i)))
+        (single-std-scaled xs n (fx- i 1) anchor sc2 next s denom))))
 
   ;; Merges scaled left suffix and right prefix moments into one window standard deviation without overflow or underflow.
   (def- merge-scaled ((a f64) (lsc f64) (lmu f64) (lm2 f64) (b f64) (rsc f64) (rmu f64) (rm2 f64)
@@ -281,28 +269,8 @@
         ((fx= next (f64-vec-len dst)) dst)
         ((fx= next end) (std-block-scaled xs end w ddof suffix dst))
         ((fx= r 0) (std-range-scaled xs base end next w ddof a b 1.0 0.0 0.0 suffix dst))
-        (t
-         (let* ((x (f64-vec-ref xs (fx+ end r))) (n (f64 (fx+ r 1))))
-           (cond
-             ((f64= rm2 0.0)
-              (if (f64= x b)
-                (std-range-scaled xs base end next w ddof a b rsc 0.0 0.0 suffix dst)
-                (let* ((sc2 (diff-scale x b)) (d (f64- (f64* sc2 x) (f64* sc2 b))))
-                  (std-range-scaled xs base end next w ddof a b sc2 (f64/ d n)
-                    (f64* d (f64* d (f64/ (f64 r) n))) suffix dst))))
-             (t
-              (let* ((sx (f64* rsc x)) (sb (f64* rsc b)) (raw (f64- sx sb))
-                     (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
-                (if (and (f64= (f64- sx sx) 0.0) (f64= (f64- sb sb) 0.0) (f64= (f64- raw raw) 0.0)
-                      (not (f64> araw 6.243497100631985e+144)))
-                  (let* ((d (f64- raw rmu)) (mu2 (f64+ rmu (f64/ d n)))
-                         (s (f64+ rm2 (f64* d (f64* d (f64/ (f64 r) n))))))
-                    (std-range-scaled xs base end next w ddof a b rsc mu2 s suffix dst))
-                  (let* ((sc0 (diff-scale x b)) (sc2 (if (f64< sc0 rsc) sc0 rsc)) (k (f64/ sc2 rsc))
-                         (mu0 (f64* rmu k)) (m20 (f64* (f64* rm2 k) k))
-                         (d (f64- (f64- (f64* sc2 x) (f64* sc2 b)) mu0))
-                         (mu2 (f64+ mu0 (f64/ d n))) (s (f64+ m20 (f64* d (f64* d (f64/ (f64 r) n))))))
-                    (std-range-scaled xs base end next w ddof a b sc2 mu2 s suffix dst)))))))))))
+        (t (bind ((sc2 f64) (mu2 f64) (s f64)) (scaled-step (f64-vec-ref xs (fx+ end r)) b rsc rmu rm2 (f64 (fx+ r 1)))
+             (std-range-scaled xs base end next w ddof a b sc2 mu2 s suffix dst))))))
 
   ;; Recomputes rolling standard deviations with per-window scaled Chan moments when any unscaled window overflows
   ;; or underflows below 2^-480 on non-constant data.
@@ -359,7 +327,8 @@
             ((fx= w 1) (res/Ok (f64-vec-make n 0.0)))
             ((not (fits? w 2 (fx- (tslimits-max-elems lim) count)))
              (res/Err "rolling: workspace exceeded"))
-            (t (let* ((v0 (std-block xs 0 w ddof (f64-vec-make (fx* w 2) 0.0) (f64-vec-make count 0.0)))
+            (t (let* ((v0 (std-block xs 0 w (f64 w) (f64 (fx- w ddof)) count (f64-vec-make (fx* w 2) 0.0)
+                            (f64-vec-make count 0.0)))
                       (bad (std-bad-idx v0 0 count)))
                  (if (fx= bad count) (res/Ok v0)
                    (std-check-slow xs v0 w ddof lim bad count n 0)))))))))
