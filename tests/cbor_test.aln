@@ -698,12 +698,21 @@
                   (1 (val (c/cbor-tag k v)))
                   (else (arr (list v)))))))
 
-;; Asserts that a 512-level mixed value survives encode, deterministic decode at depth 512, diag, and equality,
-;; and that one more level is refused by the encoder, the printer, and equality.
+;; Wraps v in k levels of 2-element CBOR maps (key 0 -> 0, key 1 -> cur) to test deep multi-entry Wasm32 frames.
+(def- nest-map2 ((k i64) (v c/CborVal)) -> c/CborVal
+  (if (fx<= k 0) v (nest-map2 (fx- k 1) (cmap (list (kv (iv 0) (iv 0)) (kv (iv 1) v))))))
+
+;; Asserts that a 512-level mixed value and multi-entry / indefinite containers survive decode, encode, diag, and
+;; equality without overflowing the Wasm32 shadow stack, while 513 levels are refused.
 (def- ck-deep ((tl Tally)) -> Tally
   (let* ((v512 (nest-mixed 512 (fv 1.5)))
          (v513 (arr (list v512)))
-         (deep (opts 512 200000 16777216 t)))
+         (m512 (nest-map2 512 (c/cbor-null)))
+         (deep (opts 512 200000 16777216 t))
+         (a2-512 (cat (rep (hx "8201") 512) (bytes-byte 246)))
+         (m2-512 (cat (rep (hx "a2000001") 512) (bytes-byte 246)))
+         (ia-512 (cat (rep (bytes-byte 159) 512) (bytes-byte 246) (rep (bytes-byte 255) 512)))
+         (im-512 (cat (rep (hx "bf00") 512) (bytes-byte 246) (rep (bytes-byte 255) 512))))
     (->> tl
       (ck "512 mixed levels round trip at max-depth 512"
           (match (c/cbor-encode v512)
@@ -712,6 +721,17 @@
              (match (c/cbor-decode-deterministic-opts b deep)
                ((res/Ok v2) (and (c/cbor-equal? v512 v2) (equal (enc-hex v2) (hex b))))
                ((res/Err _) nil)))))
+      (ck "512 2-element arrays decode and round trip in standard mode"
+          (match (c/cbor-decode-opts a2-512 deep)
+            ((res/Ok v2) (match (c/cbor-encode-opts v2 deep) ((res/Ok b) (equal b a2-512)) ((res/Err _) nil)))
+            ((res/Err _) nil)))
+      (ck "512 2-element maps decode, encode, and compare equal"
+          (match (c/cbor-decode-opts m2-512 deep)
+            ((res/Ok v2) (and (c/cbor-equal? m512 v2)
+                              (match (c/cbor-encode-opts m512 deep) ((res/Ok b) (equal b m2-512)) ((res/Err _) nil))))
+            ((res/Err _) nil)))
+      (ck "512 indefinite arrays and maps decode in standard mode"
+          (and (ok? (c/cbor-decode-opts ia-512 deep)) (ok? (c/cbor-decode-opts im-512 deep))))
       (ck "512 mixed levels exceed the default max-depth of 64"
           (match (c/cbor-encode v512)
             ((res/Ok b) (err-has? (c/cbor-decode b) "max-depth"))
