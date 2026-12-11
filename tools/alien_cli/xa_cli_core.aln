@@ -1288,6 +1288,7 @@
     (print "  --bench <N>               Run benchmark loop N iterations")
     (print "  --gc-stats                Print GC statistics")
     (print "  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
+    (print "  --gc-max-heap <bytes>     Hard old-gen heap cap for native ELFs (1..4294967296 bytes; env ALIEN_MAX_HEAP)")
     0))
 
 ;; ---------------------------------------------------------------------------
@@ -1327,17 +1328,21 @@
         (cons nil (cat "invalid non-negative integer for " flag ": " raw))
         (xac-parse-args-loop (cdr rest) (put opts key raw))))))
 
-;; Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
-;; of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
-;; --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
-(def xac-take-gc-size ((flag str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+;; Consume a positive byte count up to 4294967296 into option `key` (shared by `--gc-size` and `--gc-max-heap`).
+(def xac-take-gc-bytes ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
   (if (null rest)
     (cons nil (cat "missing integer value for " flag))
     (let* ((raw (car rest))
            (val (xac-parse-uint raw)))
       (if (or (null val) (< val 1) (> val 4294967296))
         (cons nil (cat "invalid " flag " (expected a byte count from 1 to 4294967296): " raw))
-        (xac-parse-args-loop (cdr rest) (put opts "gc-size" raw))))))
+        (xac-parse-args-loop (cdr rest) (put opts key raw))))))
+
+;; Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+;; of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+;; --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+(def xac-take-gc-size ((flag str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (xac-take-gc-bytes flag rest opts "gc-size"))
 
 ;; Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
 (def xac-set-fp-contract ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1912,6 +1917,7 @@
         ((equal a "--link-dir") (xac-take-link-arg a rest opts "link-dirs-rev"))
         ((equal a "--debug-prefix-map") (xac-take-link-arg a rest opts "debug-prefix-map-rev"))
         ((equal a "--gc-size") (xac-take-gc-size a rest opts))
+        ((equal a "--gc-max-heap") (xac-take-gc-bytes a rest opts "gc-max-heap"))
         ((or (equal a "--lean-out") (equal a "--out") (equal a "--render-out"))
          (xac-take-str a rest (put opts "lean-out-flag" a) "lean-out"))
         ((equal a "--render") (xac-take-render rest opts))
