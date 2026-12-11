@@ -483,7 +483,7 @@
         (let* ((nr1 (fx+ nres 1)) (newelm (fx/ (fx- n 1) 2))
                ((wb0 !f64-vec) (f64-vec-set (f64-vec-set wb (fx+ n 1) cur) (fx- n 1) (oflow-f64)))
                ((wb1 !f64-vec) (wynn-diag-in wb0 1 newelm (fx- n 1) n cur (oflow-f64)))
-               (n1 (f64->int (f64-vec-ref wb1 55)))
+               (n1 (to-fx (f64->int (f64-vec-ref wb1 55))))
                (res (f64-vec-ref wb1 57)) (err (f64-vec-ref wb1 58))
                (early (f64> (f64-vec-ref wb1 59) 0.5)))
           (if early
@@ -523,7 +523,7 @@
               ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w0 52 (f64-vec-ref r3 0))
                                53 (f64-vec-ref r3 1)) 54 (f64-vec-ref r3 2)))
               ((w2 !f64-vec) (wynn-step-in w1 nf nrf))
-              (n2 (f64->int (f64-vec-ref w2 55))) (nr2 (f64->int (f64-vec-ref w2 56)))
+              (n2 (to-fx (f64->int (f64-vec-ref w2 55)))) (nr2 (to-fx (f64->int (f64-vec-ref w2 56))))
               (res (f64-vec-ref w2 57)) (ef (f64-vec-ref w2 58))
               (r3n (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 (f64-vec-ref w2 52))
                      1 (f64-vec-ref w2 53)) 2 (f64-vec-ref w2 54)))
@@ -655,7 +655,7 @@
            (rb0 (f64-vec-ref wb 62)) (eb0 (f64-vec-ref wb 63))
            ((wb0 !f64-vec) (f64-vec-set wb (fx- epn 1) area))
            ((wb1 !f64-vec) (wynn-step-in wb0 epn (i64-vec-ref ib 5)))
-           (epn1 (f64->int (f64-vec-ref wb1 55))) (nres1 (f64->int (f64-vec-ref wb1 56)))
+           (epn1 (to-fx (f64->int (f64-vec-ref wb1 55)))) (nres1 (to-fx (f64->int (f64-vec-ref wb1 56))))
            (reseps (f64-vec-ref wb1 57)) (abseps (f64-vec-ref wb1 58))
            (kt1 (fx+ (i64-vec-ref ib 6) 1))
            (div (and (fx> kt1 5) (f64< eb0 (f64* 1.0e-3 esum))))
@@ -1157,7 +1157,7 @@
       (t
        (let* ((max-ev (to-fx (quad-limits-max-evals raw-lim)))
               (ts-ev (if (fx< max-ev 8192) max-ev 8192))
-              (fd (lambda ((x f64) (dl f64) (dr f64)) -> f64 (f x))))
+              (fd (lambda ((x f64) (dl f64) (dr f64)) -> f64 (let ((y (f x))) y))))
          (bind ((val f64) (err f64) (ne i64) (lvl i64) (conv bool) (st sym) (wall bool))
            (ts-run fd a b atol rtol (to-fx max-level) ts-ev nil)
            (cond

@@ -406,13 +406,13 @@
                (f1 (f64-vec-ref r2 0)) (c1 (f64-vec-ref r2 1)))
           (stress-scale2-go w tpos xx xy dc zx zy dn q1 r2 jstep raw norm rh nh (fx+ i 1) f1 c1)))))
 
-  ;; Accumulates raw stress, squared-distance denominator, and positivity flag over row i into rrow[0..2] (zero boxing).
+  ;; Accumulates raw stress, squared-distance denominator, and NaN-safe branchless minsd positivity check into rrow[0..2].
   (def- stress2-sum-acc ((qrow &f64-vec) (dn &f64-vec) (target f64-vec) (row i64) (koff i64) (j i64) (n i64)
-                         (raw f64) (fit f64) (pos bool) (rrow !f64-vec)) -> !f64-vec
-    (if (fx>= j n) (f64-vec-set (f64-vec-set (f64-vec-set rrow 0 raw) 1 fit) 2 (if pos 1.0 0.0))
+                         (raw f64) (fit f64) (rmin f64) (rrow !f64-vec)) -> !f64-vec
+    (if (fx>= j n) (f64-vec-set (f64-vec-set (f64-vec-set rrow 0 raw) 1 fit) 2 (if (f64> rmin 0.0) 1.0 0.0))
       (let* ((r (f64-vec-ref dn (fx+ koff j))) (e (f64- r (f64-vec-ref target (fx+ row j)))))
         (stress2-sum-acc qrow dn target row koff (fx+ j 1) n
-          (f64+ raw (f64* e e)) (f64+ fit (f64-vec-ref qrow j)) (and pos (f64> r 0.0)) rrow))))
+          (f64+ raw (f64* e e)) (f64+ fit (f64-vec-ref qrow j)) (if (f64> r rmin) rmin r) rrow))))
 
   ;; Planar stresses using vectorized fill-q2 and #608 sqrt-row-off, then tail-calling smacof-loop2.
   (def- stresses2-go ((w SmacofWork) (tpos bool) (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
@@ -431,7 +431,7 @@
         (let* ((j0 (fx+ i 1)) (koff (fx- k j0))
                ((q1 !f64-vec) (fill-q2 nx ny (f64-vec-ref nx i) (f64-vec-ref ny i) j0 n qrow))
                ((d1 !f64-vec) (sqrt-row-off q1 koff j0 n dn))
-               ((r1 !f64-vec) (stress2-sum-acc q1 d1 target (fx* i n) koff j0 n sr sf pos rrow))
+               ((r1 !f64-vec) (stress2-sum-acc q1 d1 target (fx* i n) koff j0 n sr sf (if pos 1.0 0.0) rrow))
                (sr1 (f64-vec-ref r1 0)) (sf1 (f64-vec-ref r1 1)) (p1 (f64= (f64-vec-ref r1 2) 1.0)))
           (stresses2-go w tpos xx xy dc nx ny d1 q1 r1 jstep raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) sr1 sf1 p1)))))
 
