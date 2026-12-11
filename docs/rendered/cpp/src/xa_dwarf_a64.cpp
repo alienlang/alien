@@ -1246,9 +1246,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 // effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_a64_elf_dbg(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn, auto dbg) {
-  const auto cmod0 = xa_be_a64_cmod_with_lse(
-    xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
-    xa_be_a64_cli_lse_p()
+  const auto cmod0 = xa_be_a64_cmod_with_dotprod(
+    xa_be_a64_cmod_with_lse(
+      xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
+      xa_be_a64_cli_lse_p()
+    ),
+    xa_be_a64_cli_dotprod_p()
   );
   const auto cap = xa_be_a64_build_elf_from_cmod(
     xa_cmod_upd(cmod0, al_sym(":dbg"), xa_dws_ctx(al_nth(int64_t{1}, dbg))),

@@ -450,6 +450,13 @@
     ((equal lse "off") (cat mode "+no-a64-lse"))
     (t mode)))
 
+;; Append `+a64-dotprod` or `+no-a64-dotprod` onto a compiler build mode when an AArch64 dotprod override is active.
+(def xal-compiler-build-mode-dp ((mode str) (dp str)) -> str
+  (cond
+    ((equal dp "on") (cat mode "+a64-dotprod"))
+    ((equal dp "off") (cat mode "+no-a64-dotprod"))
+    (t mode)))
+
 ;; Detect the verification suffix in an internally constructed compiler build mode.
 (def xal-verify-ir-mode-p ((mode str)) -> bool
   (fx>= (string-find mode "+verify-ir" 0) 0))

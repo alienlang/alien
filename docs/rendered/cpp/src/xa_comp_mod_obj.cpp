@@ -2640,10 +2640,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto init_ir = al_tail(ipr);
   const auto bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(nullptr, modf));
   const auto tmpl_refs = xa_obj_x64_cacc_ref_lbls(rt_cacc, AlMap{});
-  const auto udata0 = xa_build_user_data_pooled(modf);
-  const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()); }, [&]() { return udata0; });
-  const auto pre_refs = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(udata, tmpl_refs);
+  const auto code_refs = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), tmpl_refs);
     [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, _x_th_3);
@@ -2653,6 +2651,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [[maybe_unused]] const auto _x_th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
     return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_8);
   }();
+  const auto udata0 = xa_build_user_data_shaken(modf, code_refs);
+  const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()); }, [&]() { return udata0; });
+  const auto pre_refs = xa_obj_x64_collect_ref_lbls(udata, code_refs);
   const auto tramp_base = xa_obj_x64_tramps_shaken(
     nullptr,
     nullptr,
@@ -2830,7 +2831,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       lib_p,
       has_ffi,
       exact_p,
-      true,
+      nullptr,
       qs_p,
       ir_refs,
       bclo_flbls
@@ -3422,13 +3423,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
     }
   }();
-  const auto udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), nullptr);
-  const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()); }, [&]() { return udata0; });
-  const auto pre_refs = [&]() -> AlVal {
+  const auto code_refs = [&]() -> AlVal {
     if (al_truthy(uses_jit_p)) {
       return nullptr;
     } else {
-      [[maybe_unused]] const auto _x_th_1 = xa_obj_a64_collect_ref_lbls(udata, t_refs);
+      [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), t_refs);
       [[maybe_unused]] const auto _x_th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, _x_th_3);
@@ -3436,6 +3435,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_5);
     }
   }();
+  const auto udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_shaken(modf, code_refs), nullptr);
+  const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()); }, [&]() { return udata0; });
+  const auto pre_refs = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_obj_a64_collect_ref_lbls(udata, code_refs); });
   const auto shani_p = al_or(
     uses_jit_p,
     [&]() -> AlVal {
@@ -4542,6 +4544,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_obj_cli_parse(rest, al_put(opts_2, "eval-host", true));
     } else if (al_equal(a, "--a64-lse") || al_equal(a, "--no-a64-lse")) {
       return xa_obj_cli_parse(rest, al_put(opts_2, "a64-lse", al_equal(a, "--a64-lse")));
+    } else if (al_equal(a, "--a64-dotprod") || al_equal(a, "--no-a64-dotprod")) {
+      return xa_obj_cli_parse(rest, opts_2);
     } else if (al_equal(a, "--file")) {
       return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "file", al_head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {

@@ -1645,7 +1645,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto r0a = al_if(al_truthy(xa_air_m4b_main_export_p(cmod)), [&]() { return base; }, [&]() { return xa_rev_prepend(xa_air_m4b_generic_cli_roots(), base); });
   const auto r0 = al_if(al_truthy(uses_jit_p), [&]() { return al_cons("rt_sandbox_worker_main", al_cons("rt_w2s_jit_cli_exec", al_cons("rt_w2s_jit_cli_cleanup", r0a))); }, [&]() { return r0a; });
   [[maybe_unused]] const auto _x_th_1 = al_if(al_is_null(xa_cmod_xcmbigord(cmod)), [&]() { return r0; }, [&]() { return al_cons("rt_cstr_to_num", r0); });
-  [[maybe_unused]] const auto _x_th_2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), true, _x_th_1);
+  [[maybe_unused]] const auto _x_th_2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), nullptr, _x_th_1);
   return xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, _x_th_2);
 }
 
@@ -3805,7 +3805,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto cquos = al_nth(int64_t{9}, pch);
     const auto nqs = al_if(al_truthy(njit), [&]() { return qs_cells; }, [&]() { return xa_air_m4b_qs_cells_sum(cquos, qs_cells); });
     const auto qrefs0 = al_if((al_truthy(njit) || al_is_null(al_nth(int64_t{8}, pch))), [&]() { return nullptr; }, [&]() { return al_list("rt_cstr_to_num"); });
-    const auto qrefs = al_if(al_truthy(njit), [&]() { return nullptr; }, [&]() { return xa_air_rt_scan_quos_roots(cquos, true, qrefs0); });
+    const auto qrefs = al_if(al_truthy(njit), [&]() { return nullptr; }, [&]() { return xa_air_rt_scan_quos_roots(cquos, nullptr, qrefs0); });
     const auto crefs1 = al_if(al_is_null(qrefs), [&]() { return crefs; }, [&]() { return xa_rev_prepend(qrefs, crefs); });
     const auto br = al_if(al_truthy(njit), [&]() { return al_cons(bseen, bacc); }, [&]() { return xa_air_m4b_dedup_refs_loop(cbclos, bseen, bacc); });
     const auto rr = al_if(al_truthy(njit), [&]() { return al_cons(rseen, racc); }, [&]() { return xa_air_m4b_dedup_refs_loop(crefs1, rseen, racc); });
@@ -3874,7 +3874,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto bclo_fns = xa_air_m4b_bclo_target_fns(bclo_refs0, bclo_tbl, nullptr);
     const auto init_q = xa_air_rt_scan_quos_roots(
       xa_cmod_xcmquos(cmod0b),
-      true,
+      nullptr,
       al_if(al_is_null(xa_cmod_xcmbigord(cmod0b)), [&]() { return nullptr; }, [&]() { return al_list("rt_cstr_to_num"); })
     );
     const auto q_extra = [&]() -> AlVal {
@@ -3889,7 +3889,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           "rt_w2p_alloc_vec_nil",
           "rt_b_cons",
           "rt_b_map_from_pairs",
-          "rt_b_f64",
+          "rt_f64_box",
           "rt_cstr_to_num"
         );
       }
@@ -3903,7 +3903,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       } else {
         return xa_rev_prepend(
           q_extra,
-          al_cons("rt_cstr_to_num", al_cons("rt_b_f64", al_cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, nullptr))))
+          al_cons("rt_cstr_to_num", al_cons("rt_f64_box", al_cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, nullptr))))
         );
       }
     }();

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 253 fns, 0 structs | 48 effectful]
+// [Alien pure view (ts) | 254 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -834,6 +834,17 @@ export function xalCompilerBuildModeLse(mode: string, lse: string): string {
     return (mode + "+a64-lse");
   } else if (al_equal(lse, "off")) {
     return (mode + "+no-a64-lse");
+  } else {
+    return mode;
+  }
+}
+
+/** Append `+a64-dotprod` or `+no-a64-dotprod` onto a compiler build mode when an AArch64 dotprod override is active. */
+export function xalCompilerBuildModeDp(mode: string, dp: string): string {
+  if (al_equal(dp, "on")) {
+    return (mode + "+a64-dotprod");
+  } else if (al_equal(dp, "off")) {
+    return (mode + "+no-a64-dotprod");
   } else {
     return mode;
   }

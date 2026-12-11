@@ -507,7 +507,9 @@
                           (fpc (get opts "fp-contract"))
                           (r8 (if (null fpc) r7 (cons (cat "--fp-contract=" fpc) r7)))
                           (lse-f (if (xac-a64-target-p opts) (xac-a64-lse-flag opts) nil))
-                          (cmd (reverse (if (null lse-f) r8 (cons lse-f r8))))
+                          (dp-f (if (xac-a64-target-p opts) (xac-a64-dotprod-flag opts) nil))
+                          (r9 (if (null lse-f) r8 (cons lse-f r8)))
+                          (cmd (reverse (if (null dp-f) r9 (cons dp-f r9))))
                           (ex (sys-exec cmd ""))
                           (rc (nth 0 ex))
                           (out (nth 1 ex))
@@ -560,6 +562,14 @@
     (cond
       ((equal v "on") "--a64-lse")
       ((equal v "off") "--no-a64-lse")
+      (t nil))))
+
+;; Return `"--a64-dotprod"`, `"--no-a64-dotprod"`, or `nil` for the effective AArch64 dotprod override in `opts`.
+(def- xac-a64-dotprod-flag ((opts xac-Opts)) -> any
+  (let ((v (get opts "a64-dotprod")))
+    (cond
+      ((equal v "on") "--a64-dotprod")
+      ((equal v "off") "--no-a64-dotprod")
       (t nil))))
 
 ;; Argument S-expression of `xa-compile-air-m4b-elf-dbg` (`-g`): the `*-full-prof` arguments followed by the
@@ -796,9 +806,11 @@
                      (append tail0 (list "--strict-types")))
                     (t tail0)))
            (lse-f (if is-a64 (xac-a64-lse-flag opts) nil))
+           (dp-f (if is-a64 (xac-a64-dotprod-flag opts) nil))
            (verify-ir (get opts "verify-ir"))
            (fpc (get opts "fp-contract"))
            (extra (append (if verify-ir (list "--verify-ir") nil) (if lse-f (list lse-f) nil)
+                          (if dp-f (list dp-f) nil)
                           (if (null fpc) nil (list (cat "--fp-contract=" fpc)))))
            (tail (if extra (append tail1 (cons "--" extra)) tail1))
            (cmd (cond
@@ -1179,7 +1191,9 @@
          (r2c (xac-push-opt-kv r2b "--emit-modulemap" (get opts "emit-modulemap")))
          (r2s (xac-push-opt-flag r2c "--strict-c-abi" (get opts "strict-c-abi")))
          (lse-f (if (xac-any-a64-target-p opts) (xac-a64-lse-flag opts) nil))
-         (r2d (if (not (null lse-f)) (cons lse-f r2s) r2s))
+         (dp-f (if (xac-any-a64-target-p opts) (xac-a64-dotprod-flag opts) nil))
+         (r2d0 (if (not (null lse-f)) (cons lse-f r2s) r2s))
+         (r2d (if (not (null dp-f)) (cons dp-f r2d0) r2d0))
          (fpc (get opts "fp-contract"))
          (r2e (if (null fpc) r2d (cons (cat "--fp-contract=" fpc) r2d)))
          (r3 (cons (if (get opts "o2") "-O2" "-O1") r2e))
@@ -1215,7 +1229,9 @@
                   "--check-contracts" (get opts "check-contracts"))
                 "--verify-ir" (get opts "verify-ir")))
          (lse-f (xac-a64-lse-flag opts))
-         (r10a (xac-push-wasm-flags opts (if (not (null lse-f)) (cons lse-f r10) r10)))
+         (dp-f (xac-a64-dotprod-flag opts))
+         (r10l (if (not (null lse-f)) (cons lse-f r10) r10))
+         (r10a (xac-push-wasm-flags opts (if (not (null dp-f)) (cons dp-f r10l) r10l)))
          (fpc (get opts "fp-contract"))
          (r10b (if (null fpc) r10a (cons (cat "--fp-contract=" fpc) r10a)))
          (man (get opts "manifest"))
@@ -2038,7 +2054,7 @@
 (def- xac-mc-hashed-opt-keys () -> xac-StrList
   (list "target" "o2" "o1-set" "shake" "no-shake" "caps" "pure" "strict-types" "no-typecheck"
         "strict-c-abi" "check-contracts" "lib" "lib-prefix" "minos" "sdk-version"
-        "android-api" "a64-lse" "gc-size" "fp-contract" "acr" "runtime-set" "acr-coop"
+        "android-api" "a64-lse" "a64-dotprod" "gc-size" "fp-contract" "acr" "runtime-set" "acr-coop"
         "acr-rt-qos" "acr-workers" "no-actor-fastpath" "acr-fastpath" "opt" "opt-laws"
         "opt-bin" "trace" "wasm-no-eh" "wasm-no-simd" "wasm-no-tail-call" "wasm-compact"
         "wasm-strip" "wasm-import-memory" "wasm-embedded" "wasm-min-pages" "wasm-max-pages"))

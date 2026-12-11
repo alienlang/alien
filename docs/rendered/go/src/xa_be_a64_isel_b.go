@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 92 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 98 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -898,6 +898,7 @@ func xaBeA64MtOptsWithLse(mo any, lseMode any) any {
 		return mo
 	} else {
 		strictC := func() any { if pairp(mo) { return xaNthSafe(7, mo) }; return nil }()
+		dpMode := func() any { if pairp(mo) { return xaNthSafe(8, mo) }; return nil }()
 		base := []any{
 			func() any { if pairp(mo) { return xaNthSafe(0, mo) }; return nil }(),
 			func() any { if pairp(mo) { return xaNthSafe(1, mo) }; return nil }(),
@@ -907,11 +908,43 @@ func xaBeA64MtOptsWithLse(mo any, lseMode any) any {
 			func() any { if pairp(mo) { return xaNthSafe(5, mo) }; return 0 }(),
 			func() any { if alEq(lseMode, alSym("off")) { return alSym("off") }; return alSym("on") }(),
 		}
-		if (strictC == nil) {
+		if (!(dpMode == nil)) {
+			return xaAppendFast(base, []any{strictC, dpMode})
+		} else if (strictC == nil) {
 			return base
 		} else {
 			return xaAppendFast(base, []any{strictC})
 		}
+	}
+}
+
+// Return `mt-opts` with slot 8 (`a64-dotprod-mode`: `'on` or `'off`) set when `dp-mode` is non-nil; else `mo`.
+func xaBeA64MtOptsWithDotprod(mo any, dpMode any) any {
+	if (dpMode == nil) {
+		return mo
+	} else {
+		return []any{
+			func() any { if pairp(mo) { return xaNthSafe(0, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(1, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(2, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(3, mo) }; return "" }(),
+			func() any { if pairp(mo) { return xaNthSafe(4, mo) }; return 0 }(),
+			func() any { if pairp(mo) { return xaNthSafe(5, mo) }; return 0 }(),
+			func() any { if pairp(mo) { return xaNthSafe(6, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(7, mo) }; return nil }(),
+			func() any { if alEq(dpMode, alSym("off")) { return alSym("off") }; return alSym("on") }(),
+		}
+	}
+}
+
+// Return `cmod` with ARMv8.2-A `+dotprod` override (`'on`/`'off`) stored in `mt-opts` slot 8 when `dp-mode` is non-nil.
+func xaBeA64CmodWithDotprod(cmod any, dpMode any) any {
+	if ((dpMode == nil) || (cmod == nil)) {
+		return cmod
+	} else {
+		cf := xaCmodCflags(cmod)
+		mo1 := xaBeA64MtOptsWithDotprod(xaCmodMtOpts(cmod), dpMode)
+		return xaCmodSetCflags(cmod, xaCflagsWithMt(cf, mo1))
 	}
 }
 
@@ -994,6 +1027,59 @@ func xaBeA64CliLseP() any {
 		return xaBeA64CliLseAfterDdP(alTail(alVecRef(r, 1)), nil, nil)
 	} else {
 		return nil
+	}
+}
+
+// Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+// local
+func xaBeA64CliDpAfterDdP(argv any, seenDd any, mode any) any {
+	if (!pairp(argv)) {
+		return mode
+	} else {
+		a := alHead(argv)
+		rest := alTail(argv)
+		if (!alTruthy(seenDd)) {
+			return xaBeA64CliDpAfterDdP(rest, alEqual(a, "--"), mode)
+		} else if alEqual(a, "--a64-dotprod") {
+			return xaBeA64CliDpAfterDdP(rest, true, alSym("on"))
+		} else if alEqual(a, "--no-a64-dotprod") {
+			return xaBeA64CliDpAfterDdP(rest, true, alSym("off"))
+		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
+			if pairp(rest) {
+				return xaBeA64CliDpAfterDdP(alTail(rest), true, mode)
+			} else {
+				return mode
+			}
+		} else {
+			return xaBeA64CliDpAfterDdP(rest, true, mode)
+		}
+	}
+}
+
+// Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
+// !caps: (!io !try)
+func xaBeA64CliDotprodP() any {
+	r := xaTry(
+		func() any {
+			return sysArgv()
+		},
+	)
+	if (alEq(alVecRef(r, 0), alSym("ok")) && pairp(alVecRef(r, 1))) {
+		return xaBeA64CliDpAfterDdP(alTail(alVecRef(r, 1)), nil, nil)
+	} else {
+		return nil
+	}
+}
+
+// Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
+// target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).
+func xaBeA64UseDotprodP(cmod any) any {
+	if (cmod == nil) {
+		return nil
+	} else {
+		mo := xaCmodMtOpts(cmod)
+		mode := func() any { if pairp(mo) { return xaNthSafe(8, mo) }; return nil }()
+		return ((!(mode == nil)) && (!(alEq(mode, alSym("off")))))
 	}
 }
 
@@ -1897,31 +1983,93 @@ func xaBeA64VsdotPartials(byteP any, r0 any, r1 any, ra any, rb any, st any) any
 	return xaBeA64Emit([]any{alSym("v-addp-s4"), r0, r0, r1}, s2)
 }
 
-// Lower signed byte or halfword dots on baseline NEON, preserving live vectors and permitting dst = acc.
+// Lower signed byte dot using ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` in place when possible.
+// local
+func xaBeA64EmitVsdotDp(dst any, acc any, a any, b any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	pa := xaBeA64VSrc(a, 30, locMap, vmap, fr, dataMap, st)
+	pb := xaBeA64VSrc(b, 31, locMap, vmap, fr, dataMap, alTail(pa))
+	ra := alHead(pa)
+	rb := alHead(pb)
+	dx := xaBeA64OpFprId(dst)
+	cx := xaBeA64OpFprReg(acc, locMap, vmap, fr)
+	inDst := ((dx >= 0) && ((dx == cx) || ((!(dx == ra)) && (!(dx == rb)))))
+	freeSc := func() any {
+		if ((!(ra == 30)) && (!(rb == 30))) {
+			return 30
+		} else if ((!(ra == 31)) && (!(rb == 31))) {
+			return 31
+		} else {
+			return -1
+		}
+	}()
+	borrow := ((!alTruthy(inDst)) && (freeSc < 0))
+	rc := func() any {
+		if alTruthy(inDst) {
+			return dx
+		} else if (freeSc >= 0) {
+			return freeSc
+		} else {
+			return xaBeA64PickFprTemp([]any{dx, cx, ra, rb, 30, 31})
+		}
+	}()
+	s0 := func() any {
+		if alTruthy(borrow) {
+			__th_1 := alTail(pb)
+			__th_2 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 16}, __th_1)
+			return xaBeA64Emit([]any{alSym("str-q"), rc, 31, 0}, __th_2)
+		} else {
+			return alTail(pb)
+		}
+	}()
+	s1 := func() any {
+		if (cx == rc) {
+			return s0
+		} else if (cx >= 0) {
+			return xaBeA64Emit([]any{alSym("v-mov"), rc, cx}, s0)
+		} else {
+			return xaBeA64LoadOpFpr(acc, rc, locMap, vmap, fr, dataMap, s0)
+		}
+	}()
+	s2 := xaBeA64Emit([]any{alSym("v-sdot-s4"), rc, ra, rb}, s1)
+	s3 := func() any { if alTruthy(inDst) { return s2 }; return xaBeA64VPut(dst, rc, fr, s2) }()
+	if alTruthy(borrow) {
+		__th_1 := s3
+		__th_2 := xaBeA64Emit([]any{alSym("ldr-q"), rc, 31, 0}, __th_1)
+		return xaBeA64Emit([]any{alSym("add-i"), 31, 31, 16}, __th_2)
+	} else {
+		return s3
+	}
+}
+
+// Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else baseline NEON.
 // local
 func xaBeA64EmitVsdot(dst any, args any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	acc := alHead(args)
 	a := nth(1, args)
 	b := nth(2, args)
 	byteP := alEqual(nth(0, xaBeA64VecInfo(xaAirVOpType(a, valtbl))), "i8")
-	pa := xaBeA64VSrc(a, 30, locMap, vmap, fr, dataMap, st)
-	pb := xaBeA64VSrc(b, 31, locMap, vmap, fr, dataMap, alTail(pa))
-	rd := xaBeA64VDstReg(dst, 30)
-	avoid := []any{rd, alHead(pa), alHead(pb), xaBeA64OpFprReg(acc, locMap, vmap, fr)}
-	r0 := xaBeA64PickFprTemp(avoid)
-	r1 := xaBeA64PickFprTemp(alCons(r0, avoid))
-	s0 := func() any {
-		__th_1 := alTail(pb)
-		__th_2 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 32}, __th_1)
-		return xaBeA64Emit([]any{alSym("stp-q-off"), r0, r1, 31, 0}, __th_2)
-	}()
-	s1 := xaBeA64VsdotPartials(byteP, r0, r1, alHead(pa), alHead(pb), s0)
-	pc := xaBeA64VSrc(acc, 31, locMap, vmap, fr, dataMap, s1)
-	__th_1 := alTail(pc)
-	__th_2 := xaBeA64Emit([]any{alSym("v-add"), alSym("s4"), rd, r0, alHead(pc)}, __th_1)
-	__th_3 := xaBeA64Emit([]any{alSym("ldp-q-off"), r0, r1, 31, 0}, __th_2)
-	__th_4 := xaBeA64Emit([]any{alSym("add-i"), 31, 31, 32}, __th_3)
-	return xaBeA64VPut(dst, rd, fr, __th_4)
+	if (alTruthy(byteP) && alTruthy(xaBeA64UseDotprodP(nth(2, st)))) {
+		return xaBeA64EmitVsdotDp(dst, acc, a, b, locMap, vmap, fr, dataMap, st)
+	} else {
+		pa := xaBeA64VSrc(a, 30, locMap, vmap, fr, dataMap, st)
+		pb := xaBeA64VSrc(b, 31, locMap, vmap, fr, dataMap, alTail(pa))
+		rd := xaBeA64VDstReg(dst, 30)
+		avoid := []any{rd, alHead(pa), alHead(pb), xaBeA64OpFprReg(acc, locMap, vmap, fr)}
+		r0 := xaBeA64PickFprTemp(avoid)
+		r1 := xaBeA64PickFprTemp(alCons(r0, avoid))
+		s0 := func() any {
+			__th_1 := alTail(pb)
+			__th_2 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 32}, __th_1)
+			return xaBeA64Emit([]any{alSym("stp-q-off"), r0, r1, 31, 0}, __th_2)
+		}()
+		s1 := xaBeA64VsdotPartials(byteP, r0, r1, alHead(pa), alHead(pb), s0)
+		pc := xaBeA64VSrc(acc, 31, locMap, vmap, fr, dataMap, s1)
+		__th_1 := alTail(pc)
+		__th_2 := xaBeA64Emit([]any{alSym("v-add"), alSym("s4"), rd, r0, alHead(pc)}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("ldp-q-off"), r0, r1, 31, 0}, __th_2)
+		__th_4 := xaBeA64Emit([]any{alSym("add-i"), 31, 31, 32}, __th_3)
+		return xaBeA64VPut(dst, rd, fr, __th_4)
+	}
 }
 
 // Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into

@@ -1434,9 +1434,12 @@ def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs, daemon_p):
 # honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 # !caps: (!jit !io !try)
 def xa_be_a64_build_elf_from_air_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    return xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_lse(
-        xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True),
-        xa_be_a64_cli_lse_p()
+    return xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
     ), prof)
 
 # Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the

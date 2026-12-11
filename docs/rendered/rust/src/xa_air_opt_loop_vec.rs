@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3078,7 +3078,7 @@ pub fn xa_air_opt_lv_find_i32_sd_param(hps: Val, k: i64, nl: i64, lp: Val, iv: V
                     } else if ((!t0.is_none()) && (!t1.is_none())) {
                         vec![sym("dot"), t0, t1, k, aval]
                     } else {
-                        None
+                        xa_air_opt_lv_match_u8_mul(ma, k, aval, lp, iv, fx)
                     }
                 } else {
                     None
@@ -3256,6 +3256,18 @@ pub fn xa_air_opt_lv_i32_sd_body(vb_nm: Val, vh_nm: Val, hvars: Val, evars: Val,
     cons(blk, tail(in_)[1])
 }
 
+/// Adds an untagged `i64` horizontal sum `sm` into raw or tagged-fixnum accumulator `av`.
+pub fn xa_air_opt_lv_add_acc(sm: Val, av: Val, aval: Val, ms: Val, fx: Val) -> Val {
+    if al_truthy(&(aval)) {
+        let r8 = xa_air_opt_loop_emit(ms, "lv_r8", "i64", "l.shl", vec![sm, vec![sym("imm-i"), 3]], fx);
+        let ab = xa_air_opt_loop_emit(tail(r8), "lv_ab", "i64", "l.val.bits", vec![av], fx);
+        let ac = xa_air_opt_loop_emit(tail(ab), "lv_ac", "i64", "l.add", vec![head(ab), head(r8)], fx);
+        xa_air_opt_loop_emit(tail(ac), "lv_af", "val", "l.fix.word", vec![head(ac)], fx)
+    } else {
+        xa_air_opt_loop_emit(ms, "lv_ac", "i64", "l.add", vec![av, sm], fx)
+    }
+}
+
 /// Builds the `v4i32` sum/dot horizontal reduction + overflow/range check exit block.
 pub fn xa_air_opt_lv_i32_sd_exit(ve_nm: Val, lp: Val, dps: Val, spec: Val, fx: Val, taken: Val) -> Val {
     let vty = vec![sym("vec"), "i32", 4];
@@ -3285,16 +3297,7 @@ pub fn xa_air_opt_lv_i32_sd_exit(ve_nm: Val, lp: Val, dps: Val, spec: Val, fx: V
     let sm = xa_air_opt_lv_red4_i32(vec![sym("var"), va_n], "l.add", ms0, fx);
     let aidx = spec[3];
     let av = nth(aidx, hvs);
-    let comb = if al_truthy(&(spec[4])) {
-        {
-            let r8 = xa_air_opt_loop_emit(tail(sm), "lv_r8", "i64", "l.shl", vec![head(sm), vec![sym("imm-i"), 3]], fx);
-            let ab = xa_air_opt_loop_emit(tail(r8), "lv_ab", "i64", "l.val.bits", vec![av], fx);
-            let ac = xa_air_opt_loop_emit(tail(ab), "lv_ac", "i64", "l.add", vec![head(ab), head(r8)], fx);
-            xa_air_opt_loop_emit(tail(ac), "lv_af", "val", "l.fix.word", vec![head(ac)], fx)
-        }
-    } else {
-        xa_air_opt_loop_emit(tail(sm), "lv_ac", "i64", "l.add", vec![av, head(sm)], fx)
-    };
+    let comb = xa_air_opt_lv_add_acc(head(sm), av, spec[4], tail(sm), fx);
     let rem_args = xa_air_opt_lv_set_nth(hvs, aidx, head(comb), 0, None);
     let oo = xa_air_opt_lv_red4_i32(vec![sym("var"), vo_n], "l.or", tail(comb), fx);
     let om = xa_air_opt_loop_emit(
@@ -4998,7 +5001,18 @@ pub fn xa_air_opt_lv_try_loop(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
                 } else {
                     let s4 = (if al_truthy(&(closed)) { xa_air_opt_lv_match_i32_sumdot(lp, iv, fx) } else { None });
                     if (!s4.is_none()) {
-                        xa_air_opt_lv_emit_i32_sumdot(fn_, fx, lp, iv, s4)
+                        let r4 = if al_eq(s4[0], sym("u8sdot")) {
+                            xa_air_opt_lv_emit_u8_sdot(fn_, fx, lp, iv, s4)
+                        } else {
+                            xa_air_opt_lv_emit_i32_sumdot(fn_, fx, lp, iv, s4)
+                        };
+                        if (!r4.is_none()) {
+                            r4
+                        } else if al_truthy(&(no_map)) {
+                            None
+                        } else {
+                            xa_air_opt_lv_s_try(fn_, fx, lp, iv)
+                        }
                     } else {
                         let s5 = (if al_truthy(&(closed_trap)) { xa_air_opt_lv_match_int_mm(lp, iv, fx) } else { None });
                         if (!s5.is_none()) {

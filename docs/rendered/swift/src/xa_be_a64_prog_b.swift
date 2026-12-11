@@ -1402,9 +1402,12 @@ private func xaBeA64ElfRtPlan(_ usesJitP: Any?, _ refs: Any?, _ roots: Any?, _ b
 // !caps: (!jit !io !try)
 func xaBeA64BuildElfFromAirOpts(_ forms: Any?, _ capsStr: Any?, _ shk: Any?, _ prof: Any?, _ pure: Any?, _ o2: Any?, _ contracts: Any?, _ traceFn: Any?) -> Any? {
     return xaBeA64BuildElfFromCmod(
-        xaBeA64CmodWithLse(
-            xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
-            xaBeA64CliLseP()
+        xaBeA64CmodWithDotprod(
+            xaBeA64CmodWithLse(
+                xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+                xaBeA64CliLseP()
+            ),
+            xaBeA64CliDotprodP()
         ),
         prof
     )

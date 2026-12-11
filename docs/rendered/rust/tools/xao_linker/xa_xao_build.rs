@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 64 effectful]
+// [Alien pure view (rust) | 187 fns, 0 structs | 64 effectful]
 // effects: sys-exec=11, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2451,10 +2451,23 @@ fn xal_a64_lse_dd_flag(mode: String) -> Val {
     }
 }
 
+/// Recover the AArch64 dotprod override flag (`"--no-a64-dotprod"`, `"--a64-dotprod"`, or `nil`) from a build mode.
+// local
+fn xal_a64_dp_dd_flag(mode: String) -> Val {
+    if (string_find(mode, "+no-a64-dotprod", 0) >= 0) {
+        "--no-a64-dotprod"
+    } else if (string_find(mode, "+a64-dotprod", 0) >= 0) {
+        "--a64-dotprod"
+    } else {
+        None
+    }
+}
+
 /// Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 pub fn xal_build_dd_flags_ext(mode: String) -> XalStrlist {
     let acr = xal_acr_mode_of(mode);
     let lse = xal_a64_lse_dd_flag(mode);
+    let dp = xal_a64_dp_dd_flag(mode);
     append(
         (if al_truthy(&(xal_verify_ir_mode_p(mode))) { vec!["--verify-ir"] } else { None }),
         append(
@@ -2467,7 +2480,10 @@ pub fn xal_build_dd_flags_ext(mode: String) -> XalStrlist {
                 (if al_truthy(&(xal_o2_mode_p(mode))) { vec!["-O2"] } else { None }),
                 append(
                     (if (acr == "acr") { vec!["--acr"] } else { (if (acr == "acr-coop") { vec!["--acr-coop"] } else { None }) }),
-                    (if al_truthy(&(lse)) { vec![lse] } else { None })
+                    append(
+                        (if al_truthy(&(lse)) { vec![lse] } else { None }),
+                        (if al_truthy(&(dp)) { vec![dp] } else { None })
+                    )
                 )
             )
         )
@@ -2838,7 +2854,15 @@ fn xal_run_miss_build_checked(user_paths: Val, fstats: Val, src_map: Val, mkey: 
     let rt_hit = (!rt_raw.is_none());
     let rt_entry = (if (target == "aarch64-linux") { "xa-compile-rt-xao-a64" } else { (if al_truthy(&(acr_p)) { "xa-compile-rt-acr-xao-air-x64" } else { "xa-compile-rt-xao-air-x64" }) });
     let rt_bmode = if al_truthy(&(is_a64)) {
-        (if (string_find(tc_mode, "+no-a64-lse", 0) >= 0) { "+no-a64-lse" } else { (if (string_find(tc_mode, "+a64-lse", 0) >= 0) { "+a64-lse" } else { None }) })
+        {
+            let m0 = (if (string_find(tc_mode, "+no-a64-lse", 0) >= 0) { "+no-a64-lse" } else { (if (string_find(tc_mode, "+a64-lse", 0) >= 0) { "+a64-lse" } else { "" }) });
+            let m1 = (if (string_find(tc_mode, "+no-a64-dotprod", 0) >= 0) { concat(m0, "+no-a64-dotprod") } else { (if (string_find(tc_mode, "+a64-dotprod", 0) >= 0) { concat(m0, "+a64-dotprod") } else { m0 }) });
+            if (m1 == "") {
+                None
+            } else {
+                m1
+            }
+        }
     } else {
         None
     };
@@ -3944,8 +3968,10 @@ fn xal_ext_obj_argv(comp_bin: String, target: String, tc_mode: String, in_flag: 
         b3
     };
     let lse = (if al_truthy(&(is_ios)) { xal_a64_lse_dd_flag(tc_mode) } else { None });
+    let dp = (if al_truthy(&(is_ios)) { xal_a64_dp_dd_flag(tc_mode) } else { None });
     let b5 = (if al_truthy(&(lse)) { append(b4, vec![lse]) } else { b4 });
-    append(b5, vec![in_flag, in_val])
+    let b6 = (if al_truthy(&(dp)) { append(b5, vec![dp]) } else { b5 });
+    append(b6, vec![in_flag, in_val])
 }
 
 /// Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and

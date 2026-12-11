@@ -1070,6 +1070,7 @@ export function xcaSimdSrcs(ins: readonly unknown[]): readonly unknown[] {
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su1"):
+    case sym("v-sdot-s4"):
     {
       return [xcaV(nth(1n, ins)), xcaV(nth(2n, ins)), xcaV(nth(3n, ins))];
     }
@@ -1920,6 +1921,7 @@ export function xcaSimdOpP(op: unknown): boolean {
         case sym("v-sha256h2"):
         case sym("v-sha256su0"):
         case sym("v-sha256su1"):
+        case sym("v-sdot-s4"):
         {
           return true;
         }

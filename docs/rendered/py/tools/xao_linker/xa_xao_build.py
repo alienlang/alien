@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 64 effectful]
+# [Alien pure view (python) | 187 fns, 0 structs | 64 effectful]
 # effects: sys-exec=11, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2108,10 +2108,21 @@ def xal_a64_lse_dd_flag(mode: str) -> Any:
     else:
         return None
 
+# Recover the AArch64 dotprod override flag (`"--no-a64-dotprod"`, `"--a64-dotprod"`, or `nil`) from a build mode.
+# local
+def xal_a64_dp_dd_flag(mode: str) -> Any:
+    if (string_find(mode, "+no-a64-dotprod", 0) >= 0):
+        return "--no-a64-dotprod"
+    elif (string_find(mode, "+a64-dotprod", 0) >= 0):
+        return "--a64-dotprod"
+    else:
+        return None
+
 # Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 def xal_build_dd_flags_ext(mode: str) -> XalStrlist:
     acr = xal_acr_mode_of(mode)
     lse = xal_a64_lse_dd_flag(mode)
+    dp = xal_a64_dp_dd_flag(mode)
     return append(
         (["--verify-ir"] if al_truthy(xal_verify_ir_mode_p(mode)) else None),
         append(
@@ -2120,7 +2131,7 @@ def xal_build_dd_flags_ext(mode: str) -> XalStrlist:
                 (["-O2"] if al_truthy(xal_o2_mode_p(mode)) else None),
                 append(
                     (["--acr"] if al_equal(acr, "acr") else (["--acr-coop"] if al_equal(acr, "acr-coop") else None)),
-                    ([lse] if al_truthy(lse) else None)
+                    append(([lse] if al_truthy(lse) else None), ([dp] if al_truthy(dp) else None))
                 )
             )
         )
@@ -2439,7 +2450,13 @@ def xal_run_miss_build_checked(user_paths, fstats, src_map, mkey, plan_path, man
     rt_hit = al_bool((not (rt_raw is None)))
     rt_entry = ("xa-compile-rt-xao-a64" if al_equal(target, "aarch64-linux") else ("xa-compile-rt-acr-xao-air-x64" if al_truthy(acr_p) else "xa-compile-rt-xao-air-x64"))
     rt_bmode = (
-        ("+no-a64-lse" if (string_find(tc_mode, "+no-a64-lse", 0) >= 0) else ("+a64-lse" if (string_find(tc_mode, "+a64-lse", 0) >= 0) else None))
+        (
+            lambda m0:
+                (
+                    lambda m1:
+                        (None if al_equal(m1, "") else m1)
+                )(((m0 + "+no-a64-dotprod") if (string_find(tc_mode, "+no-a64-dotprod", 0) >= 0) else ((m0 + "+a64-dotprod") if (string_find(tc_mode, "+a64-dotprod", 0) >= 0) else m0)))
+        )(("+no-a64-lse" if (string_find(tc_mode, "+no-a64-lse", 0) >= 0) else ("+a64-lse" if (string_find(tc_mode, "+a64-lse", 0) >= 0) else "")))
         if al_truthy(is_a64)
         else None
     )
@@ -3425,8 +3442,10 @@ def xal_ext_obj_argv(comp_bin: str, target: str, tc_mode: str, in_flag: str, in_
         else b3
     )
     lse = (xal_a64_lse_dd_flag(tc_mode) if al_truthy(is_ios) else None)
+    dp = (xal_a64_dp_dd_flag(tc_mode) if al_truthy(is_ios) else None)
     b5 = (append(b4, [lse]) if al_truthy(lse) else b4)
-    return append(b5, [in_flag, in_val])
+    b6 = (append(b5, [dp]) if al_truthy(dp) else b5)
+    return append(b6, [in_flag, in_val])
 
 # Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
 # TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.

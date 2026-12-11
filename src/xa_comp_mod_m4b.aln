@@ -622,7 +622,7 @@
                    (cons "rt_w2s_jit_cli_cleanup" r0a)))
                r0a)))
     (->> (if (null (xa-cmod-xcmbigord cmod)) r0 (cons "rt_cstr_to_num" r0))
-      (xa-air-rt-scan-quos-roots (xa-cmod-xcmquos cmod) t)
+      (xa-air-rt-scan-quos-roots (xa-cmod-xcmquos cmod) nil)
       (xa-air-m4b-bclo-target-fns bclo-refs bclo-tbl))))
 
 ;; True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
@@ -1634,7 +1634,7 @@
            (cquos (nth 9 pch))
            (nqs (if njit qs-cells (xa-air-m4b-qs-cells-sum cquos qs-cells)))
            (qrefs0 (if (or njit (null (nth 8 pch))) nil (list "rt_cstr_to_num")))
-           (qrefs (if njit nil (xa-air-rt-scan-quos-roots cquos t qrefs0)))
+           (qrefs (if njit nil (xa-air-rt-scan-quos-roots cquos nil qrefs0)))
            (crefs1 (if (null qrefs) crefs (xa-rev-prepend qrefs crefs)))
            (br (if njit (cons bseen bacc) (xa-air-m4b-dedup-refs-loop cbclos bseen bacc)))
            (rr (if njit (cons rseen racc) (xa-air-m4b-dedup-refs-loop crefs1 rseen racc))))
@@ -1661,20 +1661,20 @@
     (let* ((cli-main-p (xa-air-m4b-main-export-p cmod0b))
            (dd-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-refs) (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs0)))
            (bclo-fns (xa-air-m4b-bclo-target-fns bclo-refs0 bclo-tbl nil))
-           (init-q (xa-air-rt-scan-quos-roots (xa-cmod-xcmquos cmod0b) t
+           (init-q (xa-air-rt-scan-quos-roots (xa-cmod-xcmquos cmod0b) nil
                      (if (null (xa-cmod-xcmbigord cmod0b)) nil (list "rt_cstr_to_num"))))
            (q-extra (cond
                       ((pairp has-quos-p) has-quos-p)
                       ((null has-quos-p) nil)
                       (t (list "rt_w2s_qs_prefault" "rt_w2s_qs_pf_kick" "rt_w2p_alloc_vec_nil"
-                               "rt_b_cons" "rt_b_map_from_pairs" "rt_b_f64" "rt_cstr_to_num"))))
+                               "rt_b_cons" "rt_b_map_from_pairs" "rt_f64_box" "rt_cstr_to_num"))))
            (u-all (xa-append-fast bclo-fns (xa-append-fast init-q q-extra)))
            (er0 (if compact-p
                   (let* ((sb (xa-air-m4b-static-rt-roots-compact dd-p))
                          (s1 (if cli-main-p sb (xa-rev-prepend (xa-air-m4b-generic-cli-roots) sb))))
                     (xa-rev-prepend u-all s1))
                   (xa-rev-prepend q-extra
-                    (cons "rt_cstr_to_num" (cons "rt_b_f64" (cons "rt_w2p_alloc_vec_nil"
+                    (cons "rt_cstr_to_num" (cons "rt_f64_box" (cons "rt_w2p_alloc_vec_nil"
                       (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil)))))))
            (roots (if cli-main-p
                     er0

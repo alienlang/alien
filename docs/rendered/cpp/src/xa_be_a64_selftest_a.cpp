@@ -812,6 +812,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     ),
     sexp(sexp(al_sym("v-saddlp-s4"), int64_t{0}, int64_t{1}), int64_t{1314924576}),
     sexp(sexp(al_sym("v-addp-s4"), int64_t{0}, int64_t{1}, int64_t{2}), int64_t{1319287840}),
+    sexp(sexp(al_sym("v-sdot-s4"), int64_t{0}, int64_t{1}, int64_t{2}), int64_t{1317180448}),
     sexp(
       sexp(al_sym("v-ushr"), al_sym("b8"), int64_t{0}, int64_t{1}, int64_t{1}),
       int64_t{789513248}
@@ -3761,7 +3762,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       throw std::runtime_error(al_str(al_cat("A64 AIR-L parse failed: ", al_str(al_tail(pr)))));
     }
   }();
-  const auto res = xa_be_a64_compile_mod_opts(m, AlMap{}, xa_cmod_new(), nullptr, true);
+  const auto cmod = al_if(((xa_list_len(args) >= int64_t{3}) && al_equal(al_nth(int64_t{2}, args), "--a64-dotprod")), [&]() { return xa_be_a64_cmod_with_dotprod(xa_cmod_new(), al_sym("on")); }, [&]() { return xa_cmod_new(); });
+  const auto res = xa_be_a64_compile_mod_opts(m, AlMap{}, cmod, nullptr, true);
   const auto irs = [&]() -> AlVal {
     if (al_truthy(xa_air_err_p(res))) {
       throw std::runtime_error(al_str(al_str(al_tail(res))));

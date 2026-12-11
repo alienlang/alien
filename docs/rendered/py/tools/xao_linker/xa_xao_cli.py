@@ -45,13 +45,14 @@ def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range retu
     return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Options vec (15 slots):
+# Options vec (16 slots):
 # 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-# 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+# 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+# 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
 # Construct the default CLI options vector expected by xal-parse-cli.
 # local
 def xal_default_cli_opts() -> list[Any]:
-    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", ""]
+    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", "", ""]
 
 # Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 def xal_parse_cli(args: XalStrlist, opts: list[Any]):
@@ -99,6 +100,11 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
                 return (None, "Internal error: --a64-lse requires a 15-slot options vector")
             else:
                 return xal_parse_cli(rem, map_put(opts, 14, ("on" if al_equal(flag, "--a64-lse") else "off")))
+        elif (al_equal(flag, "--a64-dotprod") or al_equal(flag, "--no-a64-dotprod")):
+            if (al_len(opts) < 16):
+                return (None, "Internal error: --a64-dotprod requires a 16-slot options vector")
+            else:
+                return xal_parse_cli(rem, map_put(opts, 15, ("on" if al_equal(flag, "--a64-dotprod") else "off")))
         elif al_equal(flag, "--strict-types"):
             if al_equal(al_at(opts, 9), "notc"):
                 return (None, "CLI error: --strict-types cannot be combined with --no-typecheck")

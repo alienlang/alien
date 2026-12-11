@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2751,7 +2751,7 @@ def xa_air_opt_lv_find_i32_sd_param(hps, k: int, nl: int, lp, iv, fx):
                     elif ((not (t0 is None)) and (not (t1 is None))):
                         return [sym("dot"), t0, t1, k, aval]
                     else:
-                        return None
+                        return xa_air_opt_lv_match_u8_mul(ma, k, aval, lp, iv, fx)
                 else:
                     return None
 
@@ -2910,6 +2910,16 @@ def xa_air_opt_lv_i32_sd_body(vb_nm, vh_nm, hvars, evars, xv, msa, msb, vk, iv, 
     )
     return cons(blk, tail(in_)[1])
 
+# Adds an untagged `i64` horizontal sum `sm` into raw or tagged-fixnum accumulator `av`.
+def xa_air_opt_lv_add_acc(sm, av, aval, ms, fx):
+    if al_truthy(aval):
+        r8 = xa_air_opt_loop_emit(ms, "lv_r8", "i64", "l.shl", [sm, [sym("imm-i"), 3]], fx)
+        ab = xa_air_opt_loop_emit(tail(r8), "lv_ab", "i64", "l.val.bits", [av], fx)
+        ac = xa_air_opt_loop_emit(tail(ab), "lv_ac", "i64", "l.add", [head(ab), head(r8)], fx)
+        return xa_air_opt_loop_emit(tail(ac), "lv_af", "val", "l.fix.word", [head(ac)], fx)
+    else:
+        return xa_air_opt_loop_emit(ms, "lv_ac", "i64", "l.add", [av, sm], fx)
+
 # Builds the `v4i32` sum/dot horizontal reduction + overflow/range check exit block.
 def xa_air_opt_lv_i32_sd_exit(ve_nm, lp, dps, spec, fx, taken):
     vty = [sym("vec"), "i32", 4]
@@ -2935,20 +2945,7 @@ def xa_air_opt_lv_i32_sd_exit(ve_nm, lp, dps, spec, fx, taken):
     sm = xa_air_opt_lv_red4_i32([sym("var"), va_n], "l.add", ms0, fx)
     aidx = spec[3]
     av = nth(aidx, hvs)
-    comb = (
-        (
-            lambda r8:
-                (
-                    lambda ab:
-                        (
-                            lambda ac:
-                                xa_air_opt_loop_emit(tail(ac), "lv_af", "val", "l.fix.word", [head(ac)], fx)
-                        )(xa_air_opt_loop_emit(tail(ab), "lv_ac", "i64", "l.add", [head(ab), head(r8)], fx))
-                )(xa_air_opt_loop_emit(tail(r8), "lv_ab", "i64", "l.val.bits", [av], fx))
-        )(xa_air_opt_loop_emit(tail(sm), "lv_r8", "i64", "l.shl", [head(sm), [sym("imm-i"), 3]], fx))
-        if al_truthy(spec[4])
-        else xa_air_opt_loop_emit(tail(sm), "lv_ac", "i64", "l.add", [av, head(sm)], fx)
-    )
+    comb = xa_air_opt_lv_add_acc(head(sm), av, spec[4], tail(sm), fx)
     rem_args = xa_air_opt_lv_set_nth(hvs, aidx, head(comb), 0, None)
     oo = xa_air_opt_lv_red4_i32([sym("var"), vo_n], "l.or", tail(comb), fx)
     om = xa_air_opt_loop_emit(
@@ -4455,7 +4452,17 @@ def xa_air_opt_lv_try_loop(fn, fx, lp, iv):
                 else:
                     s4 = (xa_air_opt_lv_match_i32_sumdot(lp, iv, fx) if al_truthy(closed) else None)
                     if (not (s4 is None)):
-                        return xa_air_opt_lv_emit_i32_sumdot(fn, fx, lp, iv, s4)
+                        r4 = (
+                            xa_air_opt_lv_emit_u8_sdot(fn, fx, lp, iv, s4)
+                            if al_eq(s4[0], sym("u8sdot"))
+                            else xa_air_opt_lv_emit_i32_sumdot(fn, fx, lp, iv, s4)
+                        )
+                        if (not (r4 is None)):
+                            return r4
+                        elif al_truthy(no_map):
+                            return None
+                        else:
+                            return xa_air_opt_lv_s_try(fn, fx, lp, iv)
                     else:
                         s5 = (xa_air_opt_lv_match_int_mm(lp, iv, fx) if al_truthy(closed_trap) else None)
                         if (not (s5 is None)):

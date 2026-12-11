@@ -670,7 +670,54 @@
       (wd-exec-ok "w-fv" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-fv "--out-obj" (cat dir "/r_fv.wasm")))
       (wd-exec-ok "w-gc" (list "./build/alien" "--target" "wasm32-web" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-gc "--out-obj" (cat dir "/r_gc.wasm")))
       (wd-run-regress-engines engines runner dir w-ar w-big w-fv w-gc)
+      (wd-run-track3-checks dir runner engines)
       (wd-run-diet-soundness dir runner engines))))
+
+;; No-BigInt fixnum -> f32 rounding and f64 unbox parity fixture (exercises --wasm-compact no-BigInt overrides).
+(def- wd-nobig-f32-src () -> str
+  (cat
+    "(def- f32of ((x any)) -> f64 (f32-vec-ref (f32-vec-set (f32-vec-make 1 0.0) 0 x) 0))\n"
+    "(def- show ((xs list)) -> i64 !io\n"
+    "  (if (null xs) 0 (progn (print (cat (str (car xs)) \" -> \" (str (f32of (car xs))))) (show (cdr xs)))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (show (list 0 1 -1 16777216 16777217 16777218 16777219 33554435 33554437 -16777217\n"
+    "              1152921504606846975 -1152921504606846976 123456789 -987654321 2147483647 1073741825))\n"
+    "  (print (f64+ (f64 7) 0.5))\n"
+    "  (print (f32of 2.5))\n"
+    "  0)\n"))
+
+;; Verify Wasm32 no-BigInt f32/f64 overrides and dead-result v.sdot (zero v128 locals) allocation safety.
+(def- wd-run-track3-checks ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let* ((s-nb (cat dir "/r_nb_f32.aln"))
+         (air-dead (cat dir "/r_dead_sdot.air"))
+         (w-dead (cat dir "/r_dead_sdot.wasm")))
+    (write-file s-nb (wd-nobig-f32-src))
+    (write-file air-dead
+      (cat "(air-module ds (attrs privileged) (func dot_check () -> (i64)\n"
+           " (attrs (effects read write) noguard) (block entry ()\n"
+           " (= (c (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+           " (= (a (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 1)))\n"
+           " (= (b (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 2)))\n"
+           " (= (_d (vec i32 4)) (v.sdot c a b)) (ret (i 42)))))\n"))
+    (wd-exec-ok "nat-nb" (list "./build/alien" "-O2" "--file" s-nb "--out-elf" (cat dir "/r_nb_nat")))
+    (wd-exec-ok "w-nb" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-nb "--out-obj" (cat dir "/r_nb.wasm")))
+    (wd-exec-ok "w-dead-sdot" (list "./build/alien-compiler" "--call" "xa-be-wasm-sdot-fixture-cli" "--" air-dead w-dead))
+    (let ((want-nb (wd-exec-ok "run-nb-nat" (list (cat dir "/r_nb_nat")))))
+      (wd-run-track3-engines engines runner dir want-nb w-dead))))
+
+;; Run no-BigInt f32/f64 rounding parity across all discovered JS engines.
+(def- wd-run-track3-engines ((engines (list str)) (runner str) (dir str) (want-nb str) (w-dead str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "run" (cat dir "/r_nb.wasm") want-nb)
+      (wd-exec-ok (cat eng "-dead-sdot")
+        (list eng "-e" (cat "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);"
+                            "if(!WebAssembly.validate(b))process.exit(2);"
+                            "const i=new WebAssembly.Instance(new WebAssembly.Module(b),{host:{trap(){},unused(){}}});"
+                            "if(i.exports.check()!==42n)process.exit(3);") w-dead))
+      (print (cat "[PASS] " eng ": regress(no-bigint-f32-rounding + dead-result-vsdot-tv0)"))
+      (wd-run-track3-engines (cdr engines) runner dir want-nb w-dead))))
 
 ;; Run all 4 regression suites across every discovered JS engine (`node` / `bun`).
 (def- wd-run-regress-engines ((engines (list str)) (runner str) (dir str) (w-ar str) (w-big str) (w-fv str) (w-gc str)) -> i64 (!io !exec)

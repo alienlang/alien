@@ -2692,9 +2692,12 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     } else {
         mod0a
     };
-    let mod0 = xa_be_a64_cmod_with_lse(
-        xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid)),
-        xa_be_a64_cli_lse_p()
+    let mod0 = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid)),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
     );
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
@@ -2827,7 +2830,10 @@ pub fn xa_compile_rt_xao_a64_fmt(xao7_p: Val) -> Val {
     let rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64");
     let rt_mod = head(rt_pr);
     let rt_fn_lbl_map = tail(rt_pr);
-    let cmod0 = xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_"), xa_be_a64_cli_lse_p());
+    let cmod0 = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_"), xa_be_a64_cli_lse_p()),
+        xa_be_a64_cli_dotprod_p()
+    );
     let rt_res = xa_be_a64_compile_mod_par_opts(rt_mod, rt_fn_lbl_map, cmod0, None, true, None, None);
     let rt_pl = (if al_truthy(&(xa_air_err_p(rt_res))) { panic!("{}", tail(rt_res)) } else { tail(rt_res) });
     let rt_irs = nth(0, rt_pl);

@@ -1279,46 +1279,24 @@ func xaAirRtW1dHelperPart01() any {
 			[]any{[]any{alSym("mx"), alSym("i64")}},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noreturn")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
 			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
 				alSym("if"),
-				[]any{
-					alSym("not"),
-					[]any{
-						alSym("or"),
-						[]any{alSym("=="), alSym("mx"), 33554432},
-						[]any{alSym("=="), alSym("mx"), 134217724},
-						[]any{alSym("=="), alSym("mx"), 268435456},
-					},
-				},
-				[]any{alSym("tailcall"), "rt_prim_oob"},
+				[]any{alSym("=="), alSym("mx"), 33554432},
+				[]any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_ef_vsz_33m"}},
 			},
 			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{
-						alSym("m1"),
-						alSym("val"),
-						[]any{
-							alSym("call"),
-							"rt_str_append2",
-							[]any{alSym("data"), "rt_d_ef_vsz1"},
-							[]any{
-								alSym("call"),
-								"rt_b_number_to_string",
-								[]any{alSym("fix-word"), []any{alSym("shl"), alSym("mx"), 3}},
-							},
-						},
-					},
-					[]any{
-						alSym("m2"),
-						alSym("val"),
-						[]any{alSym("call"), "rt_str_append2", alSym("m1"), []any{alSym("data"), "rt_d_ef_vsz2"}},
-					},
-				},
-				[]any{alSym("tailcall"), "rt_fatal_str", alSym("m2")},
+				alSym("if"),
+				[]any{alSym("=="), alSym("mx"), 134217724},
+				[]any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_ef_vsz_134m"}},
 			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("mx"), 268435456},
+				[]any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_ef_vsz_268m"}},
+			},
+			[]any{alSym("tailcall"), "rt_prim_oob"},
 		},
 		[]any{
 			alSym("routine"),

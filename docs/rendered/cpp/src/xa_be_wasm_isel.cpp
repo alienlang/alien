@@ -5060,22 +5060,51 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
   const auto s = al_nth(int64_t{0}, scan);
   const auto r = al_nth(int64_t{1}, scan);
-  const auto temps = al_list(
-    int64_t{126},
-    int64_t{126},
-    int64_t{126},
-    int64_t{124},
-    int64_t{124},
-    int64_t{125},
-    int64_t{125},
-    int64_t{127},
-    int64_t{127},
-    int64_t{127},
-    int64_t{127},
-    int64_t{127},
-    int64_t{126},
-    int64_t{126}
+  const auto has_v128 = al_or(
+    xa_be_wasm_has_v128_local_p(al_nth(int64_t{3}, al)),
+    [&]() -> AlVal {
+      return xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb);
+    }
   );
+  const auto temps = [&]() -> AlVal {
+    if (al_truthy(has_v128)) {
+      return sexp(
+        int64_t{126},
+        int64_t{126},
+        int64_t{126},
+        int64_t{124},
+        int64_t{124},
+        int64_t{125},
+        int64_t{125},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{126},
+        int64_t{126},
+        int64_t{123},
+        int64_t{123}
+      );
+    } else {
+      return sexp(
+        int64_t{126},
+        int64_t{126},
+        int64_t{126},
+        int64_t{124},
+        int64_t{124},
+        int64_t{125},
+        int64_t{125},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{126},
+        int64_t{126}
+      );
+    }
+  }();
   const auto nat = al_if(al_truthy(al_nth(int64_t{4}, scan)), [&]() { return xa_be_wasm_native_reserve(al_fx_add(np, al_fx_add(xa_list_len(temps), xa_list_len(al_nth(int64_t{3}, al))))); }, [&]() { return int64_t{0}; });
   const auto framed = al_or(
     (al_fx_add(k, s) > int64_t{0}),
@@ -5121,35 +5150,45 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   [[maybe_unused]] const auto _x_th_30 = xa_be_wasm_mput("tlow", al_fx_add(next, int64_t{11}), _x_th_29);
   [[maybe_unused]] const auto _x_th_31 = xa_be_wasm_mput("tprev", al_fx_add(next, int64_t{12}), _x_th_30);
   [[maybe_unused]] const auto _x_th_32 = xa_be_wasm_mput("tlim8", al_fx_add(next, int64_t{13}), _x_th_31);
-  [[maybe_unused]] const auto _x_th_33 = xa_be_wasm_mput("slots", al_head(sl), _x_th_32);
-  [[maybe_unused]] const auto _x_th_34 = xa_be_wasm_mput("slot-res", srm, _x_th_33);
-  [[maybe_unused]] const auto _x_th_35 = xa_be_wasm_mput("K", k, _x_th_34);
-  [[maybe_unused]] const auto _x_th_36 = xa_be_wasm_mput("S", s, _x_th_35);
-  [[maybe_unused]] const auto _x_th_37 = xa_be_wasm_mput("N", al_fx_add(k, s), _x_th_36);
-  [[maybe_unused]] const auto _x_th_38 = xa_be_wasm_mput("R", al_fx_add(xa_be_wasm_align(r, int64_t{16}), nat), _x_th_37);
-  [[maybe_unused]] const auto _x_th_39 = xa_be_wasm_mput("alloca", al_nth(int64_t{2}, scan), _x_th_38);
-  [[maybe_unused]] const auto _x_th_40 = xa_be_wasm_mput("framed", framed, _x_th_39);
-  [[maybe_unused]] const auto _x_th_41 = xa_be_wasm_mput("has-hnd", has_hnd, _x_th_40);
-  [[maybe_unused]] const auto _x_th_42 = xa_be_wasm_mput(
+  [[maybe_unused]] const auto _x_th_33 = xa_be_wasm_mput(
+    "tv0",
+    al_if(al_truthy(has_v128), [&]() { return al_fx_add(next, int64_t{14}); }, [&]() { return nullptr; }),
+    _x_th_32
+  );
+  [[maybe_unused]] const auto _x_th_34 = xa_be_wasm_mput(
+    "tv1",
+    al_if(al_truthy(has_v128), [&]() { return al_fx_add(next, int64_t{15}); }, [&]() { return nullptr; }),
+    _x_th_33
+  );
+  [[maybe_unused]] const auto _x_th_35 = xa_be_wasm_mput("slots", al_head(sl), _x_th_34);
+  [[maybe_unused]] const auto _x_th_36 = xa_be_wasm_mput("slot-res", srm, _x_th_35);
+  [[maybe_unused]] const auto _x_th_37 = xa_be_wasm_mput("K", k, _x_th_36);
+  [[maybe_unused]] const auto _x_th_38 = xa_be_wasm_mput("S", s, _x_th_37);
+  [[maybe_unused]] const auto _x_th_39 = xa_be_wasm_mput("N", al_fx_add(k, s), _x_th_38);
+  [[maybe_unused]] const auto _x_th_40 = xa_be_wasm_mput("R", al_fx_add(xa_be_wasm_align(r, int64_t{16}), nat), _x_th_39);
+  [[maybe_unused]] const auto _x_th_41 = xa_be_wasm_mput("alloca", al_nth(int64_t{2}, scan), _x_th_40);
+  [[maybe_unused]] const auto _x_th_42 = xa_be_wasm_mput("framed", framed, _x_th_41);
+  [[maybe_unused]] const auto _x_th_43 = xa_be_wasm_mput("has-hnd", has_hnd, _x_th_42);
+  [[maybe_unused]] const auto _x_th_44 = xa_be_wasm_mput(
     "noguard",
     xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard"),
-    _x_th_41
-  );
-  [[maybe_unused]] const auto _x_th_43 = xa_be_wasm_mput("across", across, _x_th_42);
-  [[maybe_unused]] const auto _x_th_44 = xa_be_wasm_mput(
-    "ssync",
-    xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams),
     _x_th_43
   );
-  [[maybe_unused]] const auto _x_th_45 = xa_be_wasm_mput("bidx", al_nth(int64_t{1}, cfg), _x_th_44);
-  [[maybe_unused]] const auto _x_th_46 = xa_be_wasm_mput("bparams", bparams, _x_th_45);
-  [[maybe_unused]] const auto _x_th_47 = xa_be_wasm_mput("nb", nb, _x_th_46);
-  [[maybe_unused]] const auto _x_th_48 = xa_be_wasm_mput("back", (al_len(back) > int64_t{0}), _x_th_47);
-  [[maybe_unused]] const auto _x_th_49 = xa_be_wasm_mput("dispatch", al_head(dispatch), _x_th_48);
-  [[maybe_unused]] const auto _x_th_50 = xa_be_wasm_mput("dispatch-depths", al_tail(dispatch), _x_th_49);
-  [[maybe_unused]] const auto _x_th_51 = xa_be_wasm_mput("label-levels", levels, _x_th_50);
-  [[maybe_unused]] const auto _x_th_52 = xa_be_wasm_mput("nlabels", al_len(al_head(layout)), _x_th_51);
-  [[maybe_unused]] const auto _x_th_53 = xa_be_wasm_mput(
+  [[maybe_unused]] const auto _x_th_45 = xa_be_wasm_mput("across", across, _x_th_44);
+  [[maybe_unused]] const auto _x_th_46 = xa_be_wasm_mput(
+    "ssync",
+    xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams),
+    _x_th_45
+  );
+  [[maybe_unused]] const auto _x_th_47 = xa_be_wasm_mput("bidx", al_nth(int64_t{1}, cfg), _x_th_46);
+  [[maybe_unused]] const auto _x_th_48 = xa_be_wasm_mput("bparams", bparams, _x_th_47);
+  [[maybe_unused]] const auto _x_th_49 = xa_be_wasm_mput("nb", nb, _x_th_48);
+  [[maybe_unused]] const auto _x_th_50 = xa_be_wasm_mput("back", (al_len(back) > int64_t{0}), _x_th_49);
+  [[maybe_unused]] const auto _x_th_51 = xa_be_wasm_mput("dispatch", al_head(dispatch), _x_th_50);
+  [[maybe_unused]] const auto _x_th_52 = xa_be_wasm_mput("dispatch-depths", al_tail(dispatch), _x_th_51);
+  [[maybe_unused]] const auto _x_th_53 = xa_be_wasm_mput("label-levels", levels, _x_th_52);
+  [[maybe_unused]] const auto _x_th_54 = xa_be_wasm_mput("nlabels", al_len(al_head(layout)), _x_th_53);
+  [[maybe_unused]] const auto _x_th_55 = xa_be_wasm_mput(
     "res",
     [&]() -> AlVal {
       const auto info = al_if(al_is_null(al_get(mc, "fns")), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info(xa_air_fn_name(fn), mc); });
@@ -5159,12 +5198,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         return xa_be_wasm_info_rvts(info);
       }
     }(),
-    _x_th_52
+    _x_th_54
   );
-  [[maybe_unused]] const auto _x_th_54 = xa_be_wasm_mput("rets", rets, _x_th_53);
-  [[maybe_unused]] const auto _x_th_55 = xa_be_wasm_mput("dm", dm, _x_th_54);
-  [[maybe_unused]] const auto _x_th_56 = xa_be_wasm_mput("flm", flm, _x_th_55);
-  return xa_be_wasm_mput("rt-p", rt_p, _x_th_56);
+  [[maybe_unused]] const auto _x_th_56 = xa_be_wasm_mput("rets", rets, _x_th_55);
+  [[maybe_unused]] const auto _x_th_57 = xa_be_wasm_mput("dm", dm, _x_th_56);
+  [[maybe_unused]] const auto _x_th_58 = xa_be_wasm_mput("flm", flm, _x_th_57);
+  return xa_be_wasm_mput("rt-p", rt_p, _x_th_58);
 }
 
 /// Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.

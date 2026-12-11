@@ -270,6 +270,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_air_opt_licm.aln",
 		"xa_air_opt_loop.aln",
 		"xa_air_opt_loop_vec.aln",
+		"xa_air_opt_loop_vec_u8.aln",
 		"xa_air_opt_loop_slp.aln",
 		"xa_air_opt_loop_bw.aln",
 		"xa_air_opt_kb.aln",
@@ -430,6 +431,12 @@ func xacFlagForKey(opts XacOpts, k string) string {
 		} else {
 			return "--a64-lse"
 		}
+	} else if alEqual(k, "a64-dotprod") {
+		if alEqual(alGet(opts, "a64-dotprod"), "off") {
+			return "--no-a64-dotprod"
+		} else {
+			return "--a64-dotprod"
+		}
 	} else {
 		return alCat("--", k)
 	}
@@ -542,6 +549,8 @@ func xacCheckOnlyConflictErr(opts XacOpts) any {
 		return "--check-only cannot be combined with --strict-c-abi"
 	} else if (!(alGet(opts, "a64-lse") == nil)) {
 		return alCat("--check-only cannot be combined with ", func() any { if alEqual(alGet(opts, "a64-lse"), "off") { return "--no-a64-lse" }; return "--a64-lse" }())
+	} else if (!(alGet(opts, "a64-dotprod") == nil)) {
+		return alCat("--check-only cannot be combined with ", func() any { if alEqual(alGet(opts, "a64-dotprod"), "off") { return "--no-a64-dotprod" }; return "--a64-dotprod" }())
 	} else if (!(alGet(opts, "assemble") == nil)) {
 		return "--check-only cannot be combined with --assemble"
 	} else {
@@ -1253,6 +1262,12 @@ func xacFirstMtFlag(opts XacOpts) any {
 		} else {
 			return "--a64-lse"
 		}
+	} else if (!(alGet(opts, "a64-dotprod") == nil)) {
+		if alEqual(alGet(opts, "a64-dotprod"), "off") {
+			return "--no-a64-dotprod"
+		} else {
+			return "--a64-dotprod"
+		}
 	} else {
 		return nil
 	}
@@ -1375,6 +1390,8 @@ func xacMtConflictErr(opts XacOpts) any {
 		return alCons("cli", alCat("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got ", tgt))
 	} else if ((!(alGet(opts, "a64-lse") == nil)) && (!alTruthy(xacAnyA64TargetP(opts)))) {
 		return alCons("cli", alCat(func() any { if alEqual(alGet(opts, "a64-lse"), "off") { return "--no-a64-lse" }; return "--a64-lse" }(), " is only supported on AArch64 targets; got ", tgt))
+	} else if ((!(alGet(opts, "a64-dotprod") == nil)) && (!alTruthy(xacAnyA64TargetP(opts)))) {
+		return alCons("cli", alCat(func() any { if alEqual(alGet(opts, "a64-dotprod"), "off") { return "--no-a64-dotprod" }; return "--a64-dotprod" }(), " is only supported on AArch64 targets; got ", tgt))
 	} else if ((!(alGet(opts, "emit-modulemap") == nil)) && (alGet(opts, "emit-header") == nil)) {
 		return alCons("cli", "--emit-modulemap requires --emit-header <path>")
 	} else if (alTruthy(ios) && (!(alGet(opts, "link-exe") == nil))) {

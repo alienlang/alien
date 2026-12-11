@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 92 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 98 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1431,6 +1431,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return mo;
   } else {
     const auto strict_c = al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{7}, mo); }, [&]() { return nullptr; });
+    const auto dp_mode = al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{8}, mo); }, [&]() { return nullptr; });
     const auto base = al_list(
       al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{0}, mo); }, [&]() { return nullptr; }),
       al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{1}, mo); }, [&]() { return nullptr; }),
@@ -1440,11 +1441,43 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{5}, mo); }, [&]() { return int64_t{0}; }),
       (al_eq(lse_mode, al_sym("off")) ? al_sym("off") : al_sym("on"))
     );
-    if (al_is_null(strict_c)) {
+    if (!al_is_null(dp_mode)) {
+      return xa_append_fast(base, al_list(strict_c, dp_mode));
+    } else if (al_is_null(strict_c)) {
       return base;
     } else {
       return xa_append_fast(base, al_list(strict_c));
     }
+  }
+}
+
+/// Return `mt-opts` with slot 8 (`a64-dotprod-mode`: `'on` or `'off`) set when `dp-mode` is non-nil; else `mo`.
+[[nodiscard]] AlVal xa_be_a64_mt_opts_with_dotprod(auto mo, auto dp_mode) {
+  if (al_is_null(dp_mode)) {
+    return mo;
+  } else {
+    return al_list(
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{0}, mo); }, [&]() { return nullptr; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{1}, mo); }, [&]() { return nullptr; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{2}, mo); }, [&]() { return nullptr; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{3}, mo); }, [&]() { return ""; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{4}, mo); }, [&]() { return int64_t{0}; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{5}, mo); }, [&]() { return int64_t{0}; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{6}, mo); }, [&]() { return nullptr; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{7}, mo); }, [&]() { return nullptr; }),
+      (al_eq(dp_mode, al_sym("off")) ? al_sym("off") : al_sym("on"))
+    );
+  }
+}
+
+/// Return `cmod` with ARMv8.2-A `+dotprod` override (`'on`/`'off`) stored in `mt-opts` slot 8 when `dp-mode` is non-nil.
+[[nodiscard]] AlVal xa_be_a64_cmod_with_dotprod(auto cmod, auto dp_mode) {
+  if (al_is_null(dp_mode) || al_is_null(cmod)) {
+    return cmod;
+  } else {
+    const auto cf = xa_cmod_cflags(cmod);
+    const auto mo1 = xa_be_a64_mt_opts_with_dotprod(xa_cmod_mt_opts(cmod), dp_mode);
+    return xa_cmod_set_cflags(cmod, xa_cflags_with_mt(cf, mo1));
   }
 }
 
@@ -1525,6 +1558,57 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return xa_be_a64_cli_lse_after_dd_p(al_tail(al_at_c<1>(r)), nullptr, nullptr);
   } else {
     return nullptr;
+  }
+}
+
+/// Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+// local
+[[nodiscard]] AlVal xa_be_a64_cli_dp_after_dd_p(auto argv, auto seen_dd, auto mode) {
+  if (!al_is_pair(argv)) {
+    return mode;
+  } else {
+    const auto a = al_head(argv);
+    const auto rest = al_tail(argv);
+    if (!al_truthy(seen_dd)) {
+      return xa_be_a64_cli_dp_after_dd_p(rest, al_equal(a, "--"), mode);
+    } else if (al_equal(a, "--a64-dotprod")) {
+      return xa_be_a64_cli_dp_after_dd_p(rest, true, al_sym("on"));
+    } else if (al_equal(a, "--no-a64-dotprod")) {
+      return xa_be_a64_cli_dp_after_dd_p(rest, true, al_sym("off"));
+    } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
+      if (al_is_pair(rest)) {
+        return xa_be_a64_cli_dp_after_dd_p(al_tail(rest), true, mode);
+      } else {
+        return mode;
+      }
+    } else {
+      return xa_be_a64_cli_dp_after_dd_p(rest, true, mode);
+    }
+  }
+}
+
+/// Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
+// effects: (!io !try)
+[[nodiscard]] AlVal xa_be_a64_cli_dotprod_p() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_sys_argv();
+  });
+  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
+    return xa_be_a64_cli_dp_after_dd_p(al_tail(al_at_c<1>(r)), nullptr, nullptr);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
+/// target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).
+[[nodiscard]] AlVal xa_be_a64_use_dotprod_p(auto cmod) {
+  if (al_is_null(cmod)) {
+    return nullptr;
+  } else {
+    const auto mo = xa_cmod_mt_opts(cmod);
+    const auto mode = al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{8}, mo); }, [&]() { return nullptr; });
+    return ((!al_is_null(mode)) && (!(al_eq(mode, al_sym("off")))));
   }
 }
 
@@ -2572,31 +2656,93 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return xa_be_a64_emit(al_list(al_sym("v-addp-s4"), r0, r0, r1), s2);
 }
 
-/// Lower signed byte or halfword dots on baseline NEON, preserving live vectors and permitting dst = acc.
+/// Lower signed byte dot using ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` in place when possible.
+// local
+[[nodiscard]] AlVal xa_be_a64_emit_vsdot_dp(auto dst, auto acc, auto a, auto b, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+  const auto pa = xa_be_a64_v_src(a, int64_t{30}, loc_map, vmap, fr, data_map, st);
+  const auto pb = xa_be_a64_v_src(b, int64_t{31}, loc_map, vmap, fr, data_map, al_tail(pa));
+  const auto ra = al_head(pa);
+  const auto rb = al_head(pb);
+  const auto dx = xa_be_a64_op_fpr_id(dst);
+  const auto cx = xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr);
+  const auto in_dst = ((dx >= int64_t{0}) && ((dx == cx) || ((!(dx == ra)) && (!(dx == rb)))));
+  const auto free_sc = [&]() -> AlVal {
+    if ((!(ra == int64_t{30})) && (!(rb == int64_t{30}))) {
+      return int64_t{30};
+    } else if ((!(ra == int64_t{31})) && (!(rb == int64_t{31}))) {
+      return int64_t{31};
+    } else {
+      return int64_t{-1};
+    }
+  }();
+  const auto borrow = ((!al_truthy(in_dst)) && (free_sc < int64_t{0}));
+  const auto rc = [&]() -> AlVal {
+    if (al_truthy(in_dst)) {
+      return dx;
+    } else if (free_sc >= int64_t{0}) {
+      return free_sc;
+    } else {
+      return xa_be_a64_pick_fpr_temp(al_list(dx, cx, ra, rb, int64_t{30}, int64_t{31}));
+    }
+  }();
+  const auto s0 = [&]() -> AlVal {
+    if (al_truthy(borrow)) {
+      [[maybe_unused]] const auto _x_th_1 = al_tail(pb);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}), _x_th_1);
+      return xa_be_a64_emit(al_list(al_sym("str-q"), rc, int64_t{31}, int64_t{0}), _x_th_2);
+    } else {
+      return al_tail(pb);
+    }
+  }();
+  const auto s1 = [&]() -> AlVal {
+    if (cx == rc) {
+      return s0;
+    } else if (cx >= int64_t{0}) {
+      return xa_be_a64_emit(al_list(al_sym("v-mov"), rc, cx), s0);
+    } else {
+      return xa_be_a64_load_op_fpr(acc, rc, loc_map, vmap, fr, data_map, s0);
+    }
+  }();
+  const auto s2 = xa_be_a64_emit(al_list(al_sym("v-sdot-s4"), rc, ra, rb), s1);
+  const auto s3 = al_if(al_truthy(in_dst), [&]() { return s2; }, [&]() { return xa_be_a64_v_put(dst, rc, fr, s2); });
+  if (al_truthy(borrow)) {
+    [[maybe_unused]] const auto _x_th_1 = s3;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("ldr-q"), rc, int64_t{31}, int64_t{0}), _x_th_1);
+    return xa_be_a64_emit(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{16}), _x_th_2);
+  } else {
+    return s3;
+  }
+}
+
+/// Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else baseline NEON.
 // local
 [[nodiscard]] AlVal xa_be_a64_emit_vsdot(auto dst, auto args, auto valtbl, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
   const auto acc = al_head(args);
   const auto a = al_nth(int64_t{1}, args);
   const auto b = al_nth(int64_t{2}, args);
   const auto byte_p = al_equal(al_nth(int64_t{0}, xa_be_a64_vec_info(xa_air_v_op_type(a, valtbl))), "i8");
-  const auto pa = xa_be_a64_v_src(a, int64_t{30}, loc_map, vmap, fr, data_map, st);
-  const auto pb = xa_be_a64_v_src(b, int64_t{31}, loc_map, vmap, fr, data_map, al_tail(pa));
-  const auto rd = xa_be_a64_v_dst_reg(dst, int64_t{30});
-  const auto avoid = al_list(rd, al_head(pa), al_head(pb), xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr));
-  const auto r0 = xa_be_a64_pick_fpr_temp(avoid);
-  const auto r1 = xa_be_a64_pick_fpr_temp(al_cons(r0, avoid));
-  const auto s0 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_tail(pb);
-    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}), _x_th_1);
-    return xa_be_a64_emit(al_list(al_sym("stp-q-off"), r0, r1, int64_t{31}, int64_t{0}), _x_th_2);
-  }();
-  const auto s1 = xa_be_a64_vsdot_partials(byte_p, r0, r1, al_head(pa), al_head(pb), s0);
-  const auto pc = xa_be_a64_v_src(acc, int64_t{31}, loc_map, vmap, fr, data_map, s1);
-  [[maybe_unused]] const auto _x_th_1 = al_tail(pc);
-  [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("v-add"), al_sym("s4"), rd, r0, al_head(pc)), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("ldp-q-off"), r0, r1, int64_t{31}, int64_t{0}), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{32}), _x_th_3);
-  return xa_be_a64_v_put(dst, rd, fr, _x_th_4);
+  if (al_truthy(byte_p) && al_truthy(xa_be_a64_use_dotprod_p(al_nth(int64_t{2}, st)))) {
+    return xa_be_a64_emit_vsdot_dp(dst, acc, a, b, loc_map, vmap, fr, data_map, st);
+  } else {
+    const auto pa = xa_be_a64_v_src(a, int64_t{30}, loc_map, vmap, fr, data_map, st);
+    const auto pb = xa_be_a64_v_src(b, int64_t{31}, loc_map, vmap, fr, data_map, al_tail(pa));
+    const auto rd = xa_be_a64_v_dst_reg(dst, int64_t{30});
+    const auto avoid = al_list(rd, al_head(pa), al_head(pb), xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr));
+    const auto r0 = xa_be_a64_pick_fpr_temp(avoid);
+    const auto r1 = xa_be_a64_pick_fpr_temp(al_cons(r0, avoid));
+    const auto s0 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = al_tail(pb);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}), _x_th_1);
+      return xa_be_a64_emit(al_list(al_sym("stp-q-off"), r0, r1, int64_t{31}, int64_t{0}), _x_th_2);
+    }();
+    const auto s1 = xa_be_a64_vsdot_partials(byte_p, r0, r1, al_head(pa), al_head(pb), s0);
+    const auto pc = xa_be_a64_v_src(acc, int64_t{31}, loc_map, vmap, fr, data_map, s1);
+    [[maybe_unused]] const auto _x_th_1 = al_tail(pc);
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("v-add"), al_sym("s4"), rd, r0, al_head(pc)), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("ldp-q-off"), r0, r1, int64_t{31}, int64_t{0}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{32}), _x_th_3);
+    return xa_be_a64_v_put(dst, rd, fr, _x_th_4);
+  }
 }
 
 /// Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into

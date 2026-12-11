@@ -824,9 +824,12 @@ func xaDwarfA64Link(cmod any, codeChunks any, rtData any, udata any, jitNoteP an
 // symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 // !caps: (!jit !io !fs-ro !try)
 func xaCompileAirA64ElfDbg(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, dbg any) any {
-	cmod0 := xaBeA64CmodWithLse(
-		xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
-		xaBeA64CliLseP(),
+	cmod0 := xaBeA64CmodWithDotprod(
+		xaBeA64CmodWithLse(
+			xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+			xaBeA64CliLseP(),
+		),
+		xaBeA64CliDotprodP(),
 	)
 	cap_2 := xaBeA64BuildElfFromCmod(xaCmodUpd(cmod0, _dbg, xaDwsCtx(nth(1, dbg))), prof)
 	if (vecp(cap_2) && alEq(alAt(cap_2, 0), alSym("xa-dwarf-capture"))) {

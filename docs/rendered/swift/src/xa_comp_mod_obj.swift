@@ -1603,10 +1603,8 @@ private func xaObjFinishX64Tmpl(_ cmod0: Any?, _ topFn: Any?, _ libP: Any?, _ li
     let initIr = ipr.1
     let bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
     let tmplRefs = xaObjX64CaccRefLbls(rtCacc, [:])
-    let udata0 = xaBuildUserDataPooled(modf)
-    let udata = (saP != nil ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0)
-    let preRefs = ({
-        let __th_1 = xaObjX64CollectRefLbls(udata, tmplRefs)
+    let codeRefs = ({
+        let __th_1 = xaObjX64CollectRefLbls(xaCmodXcmdata(modf), tmplRefs)
         let __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1)
         let __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2)
         let __th_4 = xaObjX64CollectRefLbls(expIr, __th_3)
@@ -1616,6 +1614,9 @@ private func xaObjFinishX64Tmpl(_ cmod0: Any?, _ topFn: Any?, _ libP: Any?, _ li
         let __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7)
         return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8)
     }())
+    let udata0 = xaBuildUserDataShaken(modf, codeRefs)
+    let udata = (saP != nil ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0)
+    let preRefs = xaObjX64CollectRefLbls(udata, codeRefs)
     let trampBase = xaObjX64TrampsShaken(
         nil,
         nil,
@@ -1741,7 +1742,7 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
     let qsP = (tgtDesc != nil && xaTgtCoffP(tgtDesc) != nil && !(xaCmodSandboxP(cmod2) != nil))
     let extraRoots = xaAppendFast(
         ebRoots,
-        xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, true, qsP, irRefs, bcloFlbls)
+        xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, nil, qsP, irRefs, bcloFlbls)
     )
     let uRefs0 = (usesJitP != nil ? nil : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil))
     let ffiFl = (usesJitP != nil ? (true, true) : xaObjFfiTyFlags(exps, exts, cbs))
@@ -2190,13 +2191,11 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
             )
         }
     }())
-    let udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
-    let udata = (saP != nil ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0)
-    let preRefs = ({
+    let codeRefs = ({
         if usesJitP != nil {
             return nil
         } else {
-            let __th_1 = xaObjA64CollectRefLbls(udata, tRefs)
+            let __th_1 = xaObjX64CollectRefLbls(xaCmodXcmdata(modf), tRefs)
             let __th_2 = xaObjA64CollectRefLbls(entryIr, __th_1)
             let __th_3 = xaObjA64CollectRefLbls(expIr, __th_2)
             let __th_4 = xaObjA64CollectRefLbls(cbIr, __th_3)
@@ -2204,6 +2203,9 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
             return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_5)
         }
     }())
+    let udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataShaken(modf, codeRefs), nil)
+    let udata = (saP != nil ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0)
+    let preRefs = (usesJitP != nil ? nil : xaObjA64CollectRefLbls(udata, codeRefs))
     let shaniP = (usesJitP != nil || xaSbHasP("rt_sha256_blocks_shani", preRefs) != nil)
     let crc32cP = (usesJitP != nil || xaSbHasP("rt_crc32c_hw", preRefs) != nil)
     let cpuDetP = (usesJitP != nil ||
@@ -3094,6 +3096,8 @@ func xaObjCliParse(_ av: Any?, _ opts: Any?) -> Any? {
             return xaObjCliParse(rest, opts_2.merging(["eval-host": true]) { _, new in new })
         } else if (a == "--a64-lse" || a == "--no-a64-lse") {
             return xaObjCliParse(rest, opts_2.merging(["a64-lse": a == "--a64-lse"]) { _, new in new })
+        } else if (a == "--a64-dotprod" || a == "--no-a64-dotprod") {
+            return xaObjCliParse(rest, opts_2)
         } else if a == "--file" {
             return xaObjCliParse(rest.1, opts_2.merging(["file": rest.0]) { _, new in new })
         } else if a == "--aln-manifest" {

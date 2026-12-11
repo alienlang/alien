@@ -3844,8 +3844,10 @@ function xalMachoObjArgv(compBin, tcMode, inFlag, inVal, outObj) {
   const b3 = ((stringFind(tcMode, "verify-ir", 0n) >= 0n) ? append(b2, ["--verify-ir"]) : b2);
   const b4 = ((stringFind(tcMode, "+fp-contract=fast", 0n) >= 0n) ? append(b3, ["--fp-contract=fast"]) : b3);
   const lse = xalA64LseDdFlag(tcMode);
+  const dp = xalA64DpDdFlag(tcMode);
   const b5 = (al_truthy(lse) ? append(b4, [lse]) : b4);
-  return append(b5, [inFlag, inVal]);
+  const b6 = (al_truthy(dp) ? append(b5, [dp]) : b5);
+  return append(b6, [inFlag, inVal]);
 }
 
 /** Join manifest file paths with trailing newlines for temporary ordered compilation manifests. */

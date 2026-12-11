@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 163 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4773,7 +4773,7 @@ inline std::string al_string_downcase(std::string s) {
           } else if ((!al_is_null(t0)) && (!al_is_null(t1))) {
             return std::vector<AlVal>{al_sym("dot"), t0, t1, k, aval};
           } else {
-            return nullptr;
+            return xa_air_opt_lv_match_u8_mul(ma, k, aval, lp, iv, fx);
           }
         } else {
           return nullptr;
@@ -5043,6 +5043,39 @@ inline std::string al_string_downcase(std::string s) {
   return al_cons(blk, al_at_c<1>(al_tail(in)));
 }
 
+/// Adds an untagged `i64` horizontal sum `sm` into raw or tagged-fixnum accumulator `av`.
+[[nodiscard]] AlVal xa_air_opt_lv_add_acc(auto sm, auto av, auto aval, auto ms, auto fx) {
+  if (al_truthy(aval)) {
+    const auto r8 = xa_air_opt_loop_emit(
+      ms,
+      "lv_r8",
+      "i64",
+      "l.shl",
+      al_list(sm, al_list(al_sym("imm-i"), int64_t{3})),
+      fx
+    );
+    const auto ab = xa_air_opt_loop_emit(al_tail(r8), "lv_ab", "i64", "l.val.bits", al_list(av), fx);
+    const auto ac = xa_air_opt_loop_emit(
+      al_tail(ab),
+      "lv_ac",
+      "i64",
+      "l.add",
+      al_list(al_head(ab), al_head(r8)),
+      fx
+    );
+    return xa_air_opt_loop_emit(
+      al_tail(ac),
+      "lv_af",
+      "val",
+      "l.fix.word",
+      al_list(al_head(ac)),
+      fx
+    );
+  } else {
+    return xa_air_opt_loop_emit(ms, "lv_ac", "i64", "l.add", al_list(av, sm), fx);
+  }
+}
+
 /// Builds the `v4i32` sum/dot horizontal reduction + overflow/range check exit block.
 [[nodiscard]] AlVal xa_air_opt_lv_i32_sd_exit(auto ve_nm, auto lp, auto dps, auto spec, auto fx, auto taken) {
   const auto vty = al_list(al_sym("vec"), "i32", int64_t{4});
@@ -5078,37 +5111,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto sm = xa_air_opt_lv_red4_i32(al_list(al_sym("var"), va_n), "l.add", ms0, fx);
   const auto aidx = al_at_c<3>(spec);
   const auto av = al_nth(aidx, hvs);
-  const auto comb = [&]() -> AlVal {
-    if (al_truthy(al_at_c<4>(spec))) {
-      const auto r8 = xa_air_opt_loop_emit(
-        al_tail(sm),
-        "lv_r8",
-        "i64",
-        "l.shl",
-        al_list(al_head(sm), al_list(al_sym("imm-i"), int64_t{3})),
-        fx
-      );
-      const auto ab = xa_air_opt_loop_emit(al_tail(r8), "lv_ab", "i64", "l.val.bits", al_list(av), fx);
-      const auto ac = xa_air_opt_loop_emit(
-        al_tail(ab),
-        "lv_ac",
-        "i64",
-        "l.add",
-        al_list(al_head(ab), al_head(r8)),
-        fx
-      );
-      return xa_air_opt_loop_emit(
-        al_tail(ac),
-        "lv_af",
-        "val",
-        "l.fix.word",
-        al_list(al_head(ac)),
-        fx
-      );
-    } else {
-      return xa_air_opt_loop_emit(al_tail(sm), "lv_ac", "i64", "l.add", al_list(av, al_head(sm)), fx);
-    }
-  }();
+  const auto comb = xa_air_opt_lv_add_acc(al_head(sm), av, al_at_c<4>(spec), al_tail(sm), fx);
   const auto rem_args = xa_air_opt_lv_set_nth(hvs, aidx, al_head(comb), int64_t{0}, nullptr);
   const auto oo = xa_air_opt_lv_red4_i32(al_list(al_sym("var"), vo_n), "l.or", al_tail(comb), fx);
   const auto om = xa_air_opt_loop_emit(
@@ -7340,7 +7343,14 @@ inline std::string al_string_downcase(std::string s) {
         } else {
           const auto s4 = al_if(al_truthy(closed), [&]() { return xa_air_opt_lv_match_i32_sumdot(lp, iv, fx); }, [&]() { return nullptr; });
           if (!al_is_null(s4)) {
-            return xa_air_opt_lv_emit_i32_sumdot(fn, fx, lp, iv, s4);
+            const auto r4 = al_if(al_eq(al_at_c<0>(s4), al_sym("u8sdot")), [&]() { return xa_air_opt_lv_emit_u8_sdot(fn, fx, lp, iv, s4); }, [&]() { return xa_air_opt_lv_emit_i32_sumdot(fn, fx, lp, iv, s4); });
+            if (!al_is_null(r4)) {
+              return r4;
+            } else if (al_truthy(no_map)) {
+              return nullptr;
+            } else {
+              return xa_air_opt_lv_s_try(fn, fx, lp, iv);
+            }
           } else {
             const auto s5 = al_if(al_truthy(closed_trap), [&]() { return xa_air_opt_lv_match_int_mm(lp, iv, fx); }, [&]() { return nullptr; });
             if (!al_is_null(s5)) {

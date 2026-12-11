@@ -3,14 +3,15 @@
 -module(alien_mod).
 -export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
 
-%% Options vec (15 slots):
+%% Options vec (16 slots):
 %% 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-%% 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+%% 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+%% 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
 %% Construct the default CLI options vector expected by xal-parse-cli.
 % local
 % -spec xal_default_cli_opts() -> list().
 xal_default_cli_opts() ->
-    al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", ""]).
+    al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", "", ""]).
 
 %% Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 % -spec xal_parse_cli(xal_strlist(), list()) -> any().
@@ -74,67 +75,80 @@ xal_parse_cli(Args, Opts) ->
                                                             end)
                                                         )
                                                 end;
-                                                false -> case (Flag =:= "--strict-types") of
-                                                    true -> case (al_at(Opts, 9) =:= "notc") of
-                                                        true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
-                                                        false -> xal_parse_cli(Rem, al_put(Opts, 9, "strict"))
+                                                false -> case ((Flag =:= "--a64-dotprod") orelse (Flag =:= "--no-a64-dotprod")) of
+                                                    true -> case (al_len(Opts) < 16) of
+                                                        true -> {values, nil, "Internal error: --a64-dotprod requires a 16-slot options vector"};
+                                                        false ->
+                                                            xal_parse_cli(
+                                                                Rem,
+                                                                al_put(Opts, 15, case (Flag =:= "--a64-dotprod") of
+                                                                    true -> "on";
+                                                                    false -> "off"
+                                                                end)
+                                                            )
                                                     end;
-                                                    false -> case (Flag =:= "--no-typecheck") of
-                                                        true -> case (al_at(Opts, 9) =:= "strict") of
+                                                    false -> case (Flag =:= "--strict-types") of
+                                                        true -> case (al_at(Opts, 9) =:= "notc") of
                                                             true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
-                                                            false -> xal_parse_cli(Rem, al_put(Opts, 9, "notc"))
+                                                            false -> xal_parse_cli(Rem, al_put(Opts, 9, "strict"))
                                                         end;
-                                                        false -> case (Flag =:= "--manifest") of
-                                                            true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                true -> {values, nil, "Missing value for --manifest"};
-                                                                false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 0, al_car(Rem)))
+                                                        false -> case (Flag =:= "--no-typecheck") of
+                                                            true -> case (al_at(Opts, 9) =:= "strict") of
+                                                                true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
+                                                                false -> xal_parse_cli(Rem, al_put(Opts, 9, "notc"))
                                                             end;
-                                                            false -> case ((Flag =:= "--out-elf") orelse (Flag =:= "--out")) of
+                                                            false -> case (Flag =:= "--manifest") of
                                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                    true -> {values, nil, ("Missing value for " ++ Flag)};
-                                                                    false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 1, al_car(Rem)))
+                                                                    true -> {values, nil, "Missing value for --manifest"};
+                                                                    false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 0, al_car(Rem)))
                                                                 end;
-                                                                false -> case (Flag =:= "--compiler") of
+                                                                false -> case ((Flag =:= "--out-elf") orelse (Flag =:= "--out")) of
                                                                     true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                        true -> {values, nil, "Missing value for --compiler"};
-                                                                        false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 2, al_car(Rem)))
+                                                                        true -> {values, nil, ("Missing value for " ++ Flag)};
+                                                                        false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 1, al_car(Rem)))
                                                                     end;
-                                                                    false -> case (Flag =:= "--cache-dir") of
+                                                                    false -> case (Flag =:= "--compiler") of
                                                                         true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                            true -> {values, nil, "Missing value for --cache-dir"};
-                                                                            false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 3, al_car(Rem)))
+                                                                            true -> {values, nil, "Missing value for --compiler"};
+                                                                            false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 2, al_car(Rem)))
                                                                         end;
-                                                                        false -> case (Flag =:= "--target") of
+                                                                        false -> case (Flag =:= "--cache-dir") of
                                                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                true -> {values, nil, "Missing value for --target"};
-                                                                                false ->
-                                                                                    Ntgt = xal_norm_target(al_car(Rem)),
-                                                                                    case al_truthy(Ntgt) of
-                                                                                        true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
-                                                                                        false -> {values, nil, ("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " ++ al_car(Rem))}
-                                                                                    end
+                                                                                true -> {values, nil, "Missing value for --cache-dir"};
+                                                                                false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 3, al_car(Rem)))
                                                                             end;
-                                                                            false -> case (Flag =:= "--workers") of
+                                                                            false -> case (Flag =:= "--target") of
                                                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                    true -> {values, nil, "Missing value for --workers"};
+                                                                                    true -> {values, nil, "Missing value for --target"};
                                                                                     false ->
-                                                                                        {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                                                        case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
-                                                                                            true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
-                                                                                            false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
+                                                                                        Ntgt = xal_norm_target(al_car(Rem)),
+                                                                                        case al_truthy(Ntgt) of
+                                                                                            true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
+                                                                                            false -> {values, nil, ("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " ++ al_car(Rem))}
                                                                                         end
                                                                                 end;
-                                                                                false -> case (Flag =:= "--bss-size") of
+                                                                                false -> case (Flag =:= "--workers") of
                                                                                     true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                        true -> {values, nil, "Missing value for --bss-size"};
+                                                                                        true -> {values, nil, "Missing value for --workers"};
                                                                                         false ->
-                                                                                            {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                                                            case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
-                                                                                                true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
-                                                                                                false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
+                                                                                            {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                            case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
+                                                                                                true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
+                                                                                                false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
                                                                                             end
                                                                                     end;
-                                                                                    false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                                                    false -> case (Flag =:= "--bss-size") of
+                                                                                        true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                                            true -> {values, nil, "Missing value for --bss-size"};
+                                                                                            false ->
+                                                                                                {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                                case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
+                                                                                                    true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
+                                                                                                    false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
+                                                                                                end
+                                                                                        end;
+                                                                                        false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end

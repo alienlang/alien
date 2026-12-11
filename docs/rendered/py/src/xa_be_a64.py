@@ -1435,6 +1435,8 @@ def xa_be_a64_inst_word_pq(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(1319110656, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-addp-s4")):
         return xa_be_a64_dproc2_word(1319156736, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-sdot-s4")):
+        return xa_be_a64_dproc2_word(1317049344, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("v-umull-s2")):
         return xa_be_a64_dproc2_word(782286848, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("v-smull-s2")):

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -5660,7 +5661,55 @@ func xaBeX64SdotTemp(avoid any) any {
 	return xaBeX64PickTempLoop([]any{15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, avoid)
 }
 
+// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+// local
+func xaBeX64SdotUsedXmms(xm any, i int64, n int64, mask int64) any {
+	if (!vecp(xm)) {
+		return 65535
+	} else if (i >= n) {
+		return mask
+	} else {
+		xl := alVecRef(xm, i)
+		return xaBeX64SdotUsedXmms(
+			xm,
+			alWrap((i + 1)),
+			n,
+			func() any { if (pairp(xl) && alEq(alHead(xl), alSym("xmm"))) { return (mask | alWrap(alShl(1, alTail(xl)))) }; return mask }(),
+		)
+	}
+}
+
+// Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`.
+// local
+func xaBeX64SdotPick(pool any, avoid any, used int64) any {
+	if (pool == nil) {
+		return xaBeX64SdotTemp(avoid)
+	} else if ((!(alTruthy(xaBeX64InListP(alHead(pool), avoid)))) &&
+		((alHead(pool) == 15) || ((used & alWrap(alShl(1, alHead(pool)))) == 0))) {
+		return alHead(pool)
+	} else {
+		return xaBeX64SdotPick(alTail(pool), avoid, used)
+	}
+}
+
+// Subset of `temps` that may hold a live or callee-saved XMM value and must be preserved across `v.sdot`.
+// local
+func xaBeX64SdotSaves(temps any, free15 any, used int64, acc any) any {
+	if (temps == nil) {
+		return reverse(acc)
+	} else {
+		r := alHead(temps)
+		return xaBeX64SdotSaves(
+			alTail(temps),
+			free15,
+			used,
+			func() any { if (alTruthy(free15) && ((r == 15) || ((used & alWrap(alShl(1, r))) == 0))) { return acc }; return alCons(r, acc) }(),
+		)
+	}
+}
+
 // Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+// On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
 func xaBeX64EmitVsdot(dst any, args any, valtbl any, lm any, vm any, fr any, dm any, st any) any {
 	acc := alHead(args)
 	a := nth(1, args)
@@ -5672,26 +5721,45 @@ func xaBeX64EmitVsdot(dst any, args any, valtbl any, lm any, vm any, fr any, dm 
 		xaBeX64VOpXid(a, lm, vm, fr),
 		xaBeX64VOpXid(b, lm, vm, fr),
 	}
-	ra := xaBeX64SdotTemp(avoid)
-	rb := xaBeX64SdotTemp(alCons(ra, avoid))
-	ha := func() any { if alTruthy(i8P) { return xaBeX64SdotTemp(alCons(rb, alCons(ra, avoid))) }; return nil }()
-	hb := func() any { if alTruthy(i8P) { return xaBeX64SdotTemp(alCons(ha, alCons(rb, alCons(ra, avoid)))) }; return nil }()
+	free15 := xaBeX64XmmFreeP(fr, 15)
+	xm := alAt(fr, 25)
+	used := func() any { if alTruthy(free15) { return xaBeX64SdotUsedXmms(xm, 0, func() any { if vecp(xm) { return alLen(xm) }; return 0 }(), 0) }; return 65535 }()
+	pool := []any{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0}
+	ra := xaBeX64SdotPick(pool, avoid, used)
+	rb := xaBeX64SdotPick(pool, alCons(ra, avoid), used)
+	ha := func() any { if alTruthy(i8P) { return xaBeX64SdotPick(pool, alCons(rb, alCons(ra, avoid)), used) }; return nil }()
+	hb := func() any { if alTruthy(i8P) { return xaBeX64SdotPick(pool, alCons(ha, alCons(rb, alCons(ra, avoid))), used) }; return nil }()
 	temps := func() any { if alTruthy(i8P) { return []any{ra, rb, ha, hb} }; return []any{ra, rb} }()
-	nb := func() any { if alTruthy(i8P) { return 64 }; return 32 }()
+	saves := xaBeX64SdotSaves(temps, free15, used, nil)
+	nb := alWrap((xaListLen(saves) * 16))
+	s00 := func() any {
+		if (nb > 0) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{12, 4, nb}, __th_1)
+			return xaBeX64SdotSave(saves, 0, true, __th_2)
+		} else {
+			return st
+		}
+	}()
 	s0 := func() any {
-		__th_1 := st
-		__th_2 := xaBeX64Emit([]any{12, 4, nb}, __th_1)
-		__th_3 := xaBeX64SdotSave(temps, 0, true, __th_2)
-		__th_4 := xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_3)
-		return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_4)
+		__th_1 := s00
+		__th_2 := xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_1)
+		return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_2)
 	}()
 	s1 := func() any { if alTruthy(i8P) { return xaBeX64SdotI8(ra, rb, ha, hb, s0) }; return xaBeX64Emit([]any{217, ra, rb}, s0) }()
-	__th_1 := s1
-	__th_2 := xaBeX64LoadOpXmm(acc, rb, lm, vm, fr, dm, __th_1)
-	__th_3 := xaBeX64Emit([]any{154, ra, rb}, __th_2)
-	__th_4 := xaBeX64StoreXmm(dst, ra, fr, __th_3)
-	__th_5 := xaBeX64SdotSave(temps, 0, nil, __th_4)
-	return xaBeX64Emit([]any{11, 4, nb}, __th_5)
+	s2 := func() any {
+		__th_1 := s1
+		__th_2 := xaBeX64LoadOpXmm(acc, rb, lm, vm, fr, dm, __th_1)
+		__th_3 := xaBeX64Emit([]any{154, ra, rb}, __th_2)
+		return xaBeX64StoreXmm(dst, ra, fr, __th_3)
+	}()
+	if (nb > 0) {
+		__th_1 := s2
+		__th_2 := xaBeX64SdotSave(saves, 0, nil, __th_1)
+		return xaBeX64Emit([]any{11, 4, nb}, __th_2)
+	} else {
+		return s2
+	}
 }
 
 // Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.

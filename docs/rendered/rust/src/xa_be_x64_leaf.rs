@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4897,7 +4897,53 @@ pub fn xa_be_x64_sdot_temp(avoid: Val) -> Val {
     xa_be_x64_pick_temp_loop(vec![15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], avoid)
 }
 
+/// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+// local
+fn xa_be_x64_sdot_used_xmms(xm: Val, i: i64, n: i64, mask: i64) -> Val {
+    if (!vecp(xm)) {
+        65535
+    } else if (i >= n) {
+        mask
+    } else {
+        let xl = al_vec_ref(xm, i);
+        xa_be_x64_sdot_used_xmms(xm, al_wrap((i + 1)), n, if (pairp(xl) && al_eq(head(xl), sym("xmm"))) {
+            (mask | al_wrap((1 << (tail(xl) & 63))))
+        } else {
+            mask
+        })
+    }
+}
+
+/// Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`.
+// local
+fn xa_be_x64_sdot_pick(pool: Val, avoid: Val, used: i64) -> Val {
+    if pool.is_none() {
+        xa_be_x64_sdot_temp(avoid)
+    } else if ((!(al_truthy(&(xa_be_x64_in_list_p(head(pool), avoid))))) &&
+        ((head(pool) == 15) || ((used & al_wrap((1 << (head(pool) & 63)))) == 0))) {
+        head(pool)
+    } else {
+        xa_be_x64_sdot_pick(tail(pool), avoid, used)
+    }
+}
+
+/// Subset of `temps` that may hold a live or callee-saved XMM value and must be preserved across `v.sdot`.
+// local
+fn xa_be_x64_sdot_saves(temps: Val, free15: Val, used: i64, acc: Val) -> Val {
+    if temps.is_none() {
+        reverse(acc)
+    } else {
+        let r = head(temps);
+        xa_be_x64_sdot_saves(tail(temps), free15, used, if (al_truthy(&(free15)) && ((r == 15) || ((used & al_wrap((1 << (r & 63)))) == 0))) {
+            acc
+        } else {
+            cons(r, acc)
+        })
+    }
+}
+
 /// Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+/// On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
 pub fn xa_be_x64_emit_vsdot(dst: Val, args: Val, valtbl: Val, lm: Val, vm: Val, fr: Val, dm: Val, st: Val) -> Val {
     let acc = head(args);
     let a = nth(1, args);
@@ -4909,34 +4955,61 @@ pub fn xa_be_x64_emit_vsdot(dst: Val, args: Val, valtbl: Val, lm: Val, vm: Val, 
         xa_be_x64_v_op_xid(a, lm, vm, fr),
         xa_be_x64_v_op_xid(b, lm, vm, fr)
     ];
-    let ra = xa_be_x64_sdot_temp(avoid);
-    let rb = xa_be_x64_sdot_temp(cons(ra, avoid));
-    let ha = (if al_truthy(&(i8_p)) { xa_be_x64_sdot_temp(cons(rb, cons(ra, avoid))) } else { None });
+    let free15 = xa_be_x64_xmm_free_p(fr, 15);
+    let xm = al_at(fr, 25);
+    let used = if al_truthy(&(free15)) {
+        xa_be_x64_sdot_used_xmms(xm, 0, (if vecp(xm) { xm.len() } else { 0 }), 0)
+    } else {
+        65535
+    };
+    let pool = vec![15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+    let ra = xa_be_x64_sdot_pick(pool, avoid, used);
+    let rb = xa_be_x64_sdot_pick(pool, cons(ra, avoid), used);
+    let ha = if al_truthy(&(i8_p)) {
+        xa_be_x64_sdot_pick(pool, cons(rb, cons(ra, avoid)), used)
+    } else {
+        None
+    };
     let hb = if al_truthy(&(i8_p)) {
-        xa_be_x64_sdot_temp(cons(ha, cons(rb, cons(ra, avoid))))
+        xa_be_x64_sdot_pick(pool, cons(ha, cons(rb, cons(ra, avoid))), used)
     } else {
         None
     };
     let temps = (if al_truthy(&(i8_p)) { vec![ra, rb, ha, hb] } else { vec![ra, rb] });
-    let nb = (if al_truthy(&(i8_p)) { 64 } else { 32 });
+    let saves = xa_be_x64_sdot_saves(temps, free15, used, None);
+    let nb = al_wrap((xa_list_len(saves) * 16));
+    let s00 = if (nb > 0) {
+        {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![12, 4, nb], __th_1);
+            xa_be_x64_sdot_save(saves, 0, true, __th_2)
+        }
+    } else {
+        st
+    };
     let s0 = {
-        let __th_1 = st;
-        let __th_2 = xa_be_x64_emit(vec![12, 4, nb], __th_1);
-        let __th_3 = xa_be_x64_sdot_save(temps, 0, true, __th_2);
-        let __th_4 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_3);
-        xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_4)
+        let __th_1 = s00;
+        let __th_2 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_1);
+        xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_2)
     };
     let s1 = if al_truthy(&(i8_p)) {
         xa_be_x64_sdot_i8(ra, rb, ha, hb, s0)
     } else {
         xa_be_x64_emit(vec![217, ra, rb], s0)
     };
-    let __th_1 = s1;
-    let __th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, __th_1);
-    let __th_3 = xa_be_x64_emit(vec![154, ra, rb], __th_2);
-    let __th_4 = xa_be_x64_store_xmm(dst, ra, fr, __th_3);
-    let __th_5 = xa_be_x64_sdot_save(temps, 0, None, __th_4);
-    xa_be_x64_emit(vec![11, 4, nb], __th_5)
+    let s2 = {
+        let __th_1 = s1;
+        let __th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, __th_1);
+        let __th_3 = xa_be_x64_emit(vec![154, ra, rb], __th_2);
+        xa_be_x64_store_xmm(dst, ra, fr, __th_3)
+    };
+    if (nb > 0) {
+        let __th_1 = s2;
+        let __th_2 = xa_be_x64_sdot_save(saves, 0, None, __th_1);
+        xa_be_x64_emit(vec![11, 4, nb], __th_2)
+    } else {
+        s2
+    }
 }
 
 /// Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.

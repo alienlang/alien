@@ -2375,6 +2375,8 @@ template <typename A = AlVal>
     return xa_be_a64_dproc2_word(int64_t{1319110656}, a1, a2, int64_t{0});
   } else if (al_equal(xar_case_k, al_sym("v-addp-s4"))) {
     return xa_be_a64_dproc2_word(int64_t{1319156736}, a1, a2, a3);
+  } else if (al_equal(xar_case_k, al_sym("v-sdot-s4"))) {
+    return xa_be_a64_dproc2_word(int64_t{1317049344}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("v-umull-s2"))) {
     return xa_be_a64_dproc2_word(int64_t{782286848}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("v-smull-s2"))) {

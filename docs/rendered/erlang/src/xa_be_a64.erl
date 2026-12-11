@@ -1215,6 +1215,7 @@ xa_be_a64_inst_word_pq(Op, A1, A2, A3, A4) ->
         'v-uzp1-s4' -> xa_be_a64_dproc2_word(1317017600, A1, A2, A3);
         'v-rev64-s4' -> xa_be_a64_dproc2_word(1319110656, A1, A2, 0);
         'v-addp-s4' -> xa_be_a64_dproc2_word(1319156736, A1, A2, A3);
+        'v-sdot-s4' -> xa_be_a64_dproc2_word(1317049344, A1, A2, A3);
         'v-umull-s2' -> xa_be_a64_dproc2_word(782286848, A1, A2, A3);
         'v-smull-s2' -> xa_be_a64_dproc2_word(245415936, A1, A2, A3);
         'v-smull-s4' -> xa_be_a64_dproc2_word(241221632, A1, A2, A3);

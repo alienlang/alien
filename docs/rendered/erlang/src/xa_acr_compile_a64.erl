@@ -1347,9 +1347,12 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
             case al_null(al_nth(0, Ver)) of
                 true -> error(("acr-compile-a64: optional AIR verification failed: " ++ xa_be_a64_join_errs(al_nth(1, Ver))));
                 false ->
-                    Cmod0p = xa_be_a64_cmod_with_lse(
-                        xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
-                        xa_be_a64_cli_lse_p()
+                    Cmod0p = xa_be_a64_cmod_with_dotprod(
+                        xa_be_a64_cmod_with_lse(
+                            xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
+                            xa_be_a64_cli_lse_p()
+                        ),
+                        xa_be_a64_cli_dotprod_p()
                     ),
                     FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(Cmod0p), nil, nil),
                     RaTgt = xa_air_ra_target_a64(),

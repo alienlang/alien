@@ -4026,8 +4026,10 @@ func xalMachoObjArgv(compBin string, tcMode string, inFlag string, inVal string,
 	b3 := func() any { if (stringFind(tcMode, "verify-ir", 0) >= 0) { return append(b2, []any{"--verify-ir"}) }; return b2 }()
 	b4 := func() any { if (stringFind(tcMode, "+fp-contract=fast", 0) >= 0) { return append(b3, []any{"--fp-contract=fast"}) }; return b3 }()
 	lse := xalA64LseDdFlag(tcMode)
+	dp := xalA64DpDdFlag(tcMode)
 	b5 := func() any { if alTruthy(lse) { return append(b4, []any{lse}) }; return b4 }()
-	return append(b5, []any{inFlag, inVal})
+	b6 := func() any { if alTruthy(dp) { return append(b5, []any{dp}) }; return b5 }()
+	return append(b6, []any{inFlag, inVal})
 }
 
 // Join manifest file paths with trailing newlines for temporary ordered compilation manifests.

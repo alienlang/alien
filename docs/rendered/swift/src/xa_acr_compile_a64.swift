@@ -1099,7 +1099,10 @@ func xaAcrCompileUserFormsA64(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?, _ ca
         if (nth(0, ver)) == nil {
             fatalError("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1, ver)))
         } else {
-            let cmod0p = xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP())
+            let cmod0p = xaBeA64CmodWithDotprod(
+                xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP()),
+                xaBeA64CliDotprodP()
+            )
             let fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
             let raTgt = xaAirRaTargetA64()
             let svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap)

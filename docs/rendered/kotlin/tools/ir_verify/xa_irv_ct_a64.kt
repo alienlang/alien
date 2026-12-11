@@ -1278,7 +1278,7 @@ fun xcaSimdSrcs(ins: List<Any?>): List<Any?> {
         "v-dup-gpr" -> {
             return listOf(nth(3L, ins))
         }
-        "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha256h", "v-sha256h2", "v-sha256su1" -> {
+        "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha256h", "v-sha256h2", "v-sha256su1", "v-sdot-s4" -> {
             return listOf(xcaV(nth(1L, ins)), xcaV(nth(2L, ins)), xcaV(nth(3L, ins)))
         }
         "v-sha1su1", "v-sha256su0", "v-fcvtn2-h" -> {
@@ -1961,7 +1961,7 @@ fun xcaSimdOpP(op: Any?): Boolean {
     return (xcaFloatOpP(op) ||
         run {
             when (op) {
-                "fmov-dd", "fmov-dx", "fmov-xd", "fmov-ss", "fmov-sx", "fmov-xs", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-dup-gpr", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "v-rev32", "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha1h", "v-sha1su1", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1" -> {
+                "fmov-dd", "fmov-dx", "fmov-xd", "fmov-ss", "fmov-sx", "fmov-xs", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-dup-gpr", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "v-rev32", "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha1h", "v-sha1su1", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-sdot-s4" -> {
                     true
                 }
                 else -> {

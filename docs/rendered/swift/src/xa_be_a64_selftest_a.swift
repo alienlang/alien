@@ -208,6 +208,7 @@ func xaBeA64NeonEncTable() -> Any? {
         [["v-smull2-h8", 0, 1, 2], 1310900256],
         [["v-saddlp-s4", 0, 1], 1314924576],
         [["v-addp-s4", 0, 1, 2], 1319287840],
+        [["v-sdot-s4", 0, 1, 2], 1317180448],
         [["v-ushr", "b8", 0, 1, 1], 789513248],
         [["v-ushr", "b16", 31, 30, 7], 1862862815],
         [["v-ushr", "h4", 2, 3, 15], 789644386],
@@ -1966,7 +1967,8 @@ func xaBeA64AirElfCli() -> Any? {
     let outPath = nth(1, args)
     let pr = xaAirParseStr(readFile(inPath))
     let m = (pr.0 != nil ? pr.1 : fatalError("A64 AIR-L parse failed: " + String(pr.1)))
-    let res = xaBeA64CompileModOpts(m, [:], xaCmodNew(), nil, true)
+    let cmod = ((xaListLen(args) >= 3 && nth(2, args) == "--a64-dotprod") ? xaBeA64CmodWithDotprod(xaCmodNew(), "on") : xaCmodNew())
+    let res = xaBeA64CompileModOpts(m, [:], cmod, nil, true)
     let irs = (xaAirErrP(res) != nil ? fatalError(String(res.1)) : nth(1, res))
     let fnIr = xaObjFlattenIrsRev(irs, nil)
     let startIr = [

@@ -3918,8 +3918,10 @@ private fun xalMachoObjArgv(compBin: String, tcMode: String, inFlag: String, inV
     val b3 = if (stringFind(tcMode, "verify-ir", 0L) >= 0L) append(b2, listOf("--verify-ir")) else b2
     val b4 = if (stringFind(tcMode, "+fp-contract=fast", 0L) >= 0L) append(b3, listOf("--fp-contract=fast")) else b3
     val lse = xalA64LseDdFlag(tcMode)
+    val dp = xalA64DpDdFlag(tcMode)
     val b5 = if (lse != null) append(b4, listOf(lse)) else b4
-    return append(b5, listOf(inFlag, inVal))
+    val b6 = if (dp != null) append(b5, listOf(dp)) else b5
+    return append(b6, listOf(inFlag, inVal))
 }
 
 // Join manifest file paths with trailing newlines for temporary ordered compilation manifests.

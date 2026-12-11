@@ -3,12 +3,13 @@
 ;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
 ;;; ============================================================================
 
-;;; Options vec (15 slots):
+;;; Options vec (16 slots):
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+;;; 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
 ;; Construct the default CLI options vector expected by xal-parse-cli.
 (def- xal-default-cli-opts () -> vec
-  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil "" nil "" ""))
+  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil "" nil "" "" ""))
 
 ;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))
@@ -55,6 +56,10 @@
           (if (fx< (len opts) 15)
             (values nil "Internal error: --a64-lse requires a 15-slot options vector")
             (xal-parse-cli rem (put opts 14 (if (equal flag "--a64-lse") "on" "off")))))
+         ((or (equal flag "--a64-dotprod") (equal flag "--no-a64-dotprod"))
+          (if (fx< (len opts) 16)
+            (values nil "Internal error: --a64-dotprod requires a 16-slot options vector")
+            (xal-parse-cli rem (put opts 15 (if (equal flag "--a64-dotprod") "on" "off")))))
          ((equal flag "--strict-types")
           (if (equal (at opts 9) "notc")
             (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")

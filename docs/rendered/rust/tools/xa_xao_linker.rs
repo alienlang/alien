@@ -16,7 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Return the single-line CLI usage string for alien-link.
 pub fn xal_usage_line() -> String {
-    "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
+    "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -80,13 +80,17 @@ pub fn xa_cli_main() -> i64 {
             let bss_sz = al_at(opts, 5);
             let as_json = al_at(opts, 6);
             let a64_lse = al_vec_get_or(opts, 14, "");
-            let mode = xal_compiler_build_mode_ex(
-                al_at(opts, 9),
-                al_at(opts, 10),
-                al_vec_get_or(opts, 11, ""),
-                al_vec_get_or(opts, 12, None),
-                al_vec_get_or(opts, 13, ""),
-                a64_lse
+            let a64_dp = al_vec_get_or(opts, 15, "");
+            let mode = xal_compiler_build_mode_dp(
+                xal_compiler_build_mode_ex(
+                    al_at(opts, 9),
+                    al_at(opts, 10),
+                    al_vec_get_or(opts, 11, ""),
+                    al_vec_get_or(opts, 12, None),
+                    al_vec_get_or(opts, 13, ""),
+                    a64_lse
+                ),
+                a64_dp
             );
             let target = al_at(opts, 8);
             if ((!(a64_lse == "")) &&
@@ -95,6 +99,13 @@ pub fn xa_cli_main() -> i64 {
                     (target == "aarch64-apple-ios") ||
                     (target == "aarch64-apple-ios-sim")))) {
                 print(concat("ERROR: ", (if (a64_lse == "off") { "--no-a64-lse" } else { "--a64-lse" }), " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"));
+                1
+            } else if ((!(a64_dp == "")) &&
+                (!((target == "aarch64-linux") ||
+                    (target == "aarch64-apple-darwin") ||
+                    (target == "aarch64-apple-ios") ||
+                    (target == "aarch64-apple-ios-sim")))) {
+                print(concat("ERROR: ", (if (a64_dp == "off") { "--no-a64-dotprod" } else { "--a64-dotprod" }), " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"));
                 1
             } else if ((target == "aarch64-apple-darwin") && (!(al_vec_get_or(opts, 13, "") == ""))) {
                 print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link");

@@ -1921,13 +1921,8 @@ xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, B
     InitIr = al_cdr(Ipr),
     BcloRefs = xa_air_m4b_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(nil, Modf)),
     TmplRefs = xa_obj_x64_cacc_ref_lbls(RtCacc, #{}),
-    Udata0 = xa_build_user_data_pooled(Modf),
-    Udata = case al_truthy(SaP) of
-        true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
-        false -> Udata0
-    end,
-    PreRefs = begin
-        _Th1 = xa_obj_x64_collect_ref_lbls(Udata, TmplRefs),
+    CodeRefs = begin
+        _Th1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(Modf), TmplRefs),
         _Th2 = xa_obj_x64_collect_ref_lbls(EntryIr, _Th1),
         _Th3 = xa_obj_x64_collect_ref_lbls(CbEnterIr, _Th2),
         _Th4 = xa_obj_x64_collect_ref_lbls(ExpIr, _Th3),
@@ -1937,6 +1932,12 @@ xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, B
         _Th8 = xa_obj_x64_irs_collect_ref_lbls(UIrs, _Th7),
         xa_obj_add_bclo_flbls(BcloRefs, BcloTbl, _Th8)
     end,
+    Udata0 = xa_build_user_data_shaken(Modf, CodeRefs),
+    Udata = case al_truthy(SaP) of
+        true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
+        false -> Udata0
+    end,
+    PreRefs = xa_obj_x64_collect_ref_lbls(Udata, CodeRefs),
     TrampBase = xa_obj_x64_tramps_shaken(
         nil,
         nil,
@@ -2116,7 +2117,7 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     end,
     ExtraRoots = xa_append_fast(
         EbRoots,
-        xa_obj_rt_roots_for_opts_qs(Cmod2, LibP, HasFfi, ExactP, true, QsP, IrRefs, BcloFlbls)
+        xa_obj_rt_roots_for_opts_qs(Cmod2, LibP, HasFfi, ExactP, nil, QsP, IrRefs, BcloFlbls)
     ),
     URefs0 = case al_truthy(UsesJitP) of
         true -> nil;
@@ -2698,20 +2699,24 @@ end, ObjAlts)
                 )
             )
     end,
-    Udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(Modf), nil),
+    CodeRefs = case al_truthy(UsesJitP) of
+        true -> nil;
+        false ->
+            _Th1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(Modf), TRefs),
+            _Th2 = xa_obj_a64_collect_ref_lbls(EntryIr, _Th1),
+            _Th3 = xa_obj_a64_collect_ref_lbls(ExpIr, _Th2),
+            _Th4 = xa_obj_a64_collect_ref_lbls(CbIr, _Th3),
+            _Th5 = xa_obj_a64_collect_ref_lbls(InitIr, _Th4),
+            xa_obj_add_bclo_flbls(BcloRefs, BcloTbl, _Th5)
+    end,
+    Udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_shaken(Modf, CodeRefs), nil),
     Udata = case al_truthy(SaP) of
         true -> xa_append_fast(Udata0, xa_obj_a64_sa_anchor_data());
         false -> Udata0
     end,
     PreRefs = case al_truthy(UsesJitP) of
         true -> nil;
-        false ->
-            _Th1 = xa_obj_a64_collect_ref_lbls(Udata, TRefs),
-            _Th2 = xa_obj_a64_collect_ref_lbls(EntryIr, _Th1),
-            _Th3 = xa_obj_a64_collect_ref_lbls(ExpIr, _Th2),
-            _Th4 = xa_obj_a64_collect_ref_lbls(CbIr, _Th3),
-            _Th5 = xa_obj_a64_collect_ref_lbls(InitIr, _Th4),
-            xa_obj_add_bclo_flbls(BcloRefs, BcloTbl, _Th5)
+        false -> xa_obj_a64_collect_ref_lbls(Udata, CodeRefs)
     end,
     ShaniP = case UsesJitP of
         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
@@ -3776,17 +3781,20 @@ xa_obj_cli_parse(Av, Opts) ->
                                                                                                 true -> xa_obj_cli_parse(Rest, al_put(Opts_1, "eval-host", true));
                                                                                                 false -> case ((A =:= "--a64-lse") orelse (A =:= "--no-a64-lse")) of
                                                                                                     true -> xa_obj_cli_parse(Rest, al_put(Opts_1, "a64-lse", (A =:= "--a64-lse")));
-                                                                                                    false -> case (A =:= "--file") of
-                                                                                                        true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "file", al_car(Rest)));
-                                                                                                        false -> case (A =:= "--aln-manifest") of
-                                                                                                            true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "manifest", al_car(Rest)));
-                                                                                                            false -> case (A =:= "--mod-cache") of
-                                                                                                                true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "mod-cache", al_car(Rest)));
-                                                                                                                false -> case (A =:= "--mod-cache-comp-fp") of
-                                                                                                                    true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "mod-cache-comp-fp", al_car(Rest)));
-                                                                                                                    false -> case ((al_len(A) > 7) andalso (al_sub(A, 0, 7) =:= "--wasm-")) of
-                                                                                                                        true -> xa_obj_cli_wasm_opt(A, Rest, Opts_1);
-                                                                                                                        false -> xa_dwarf_obj_cli_opt(A, Rest, Opts_1)
+                                                                                                    false -> case ((A =:= "--a64-dotprod") orelse (A =:= "--no-a64-dotprod")) of
+                                                                                                        true -> xa_obj_cli_parse(Rest, Opts_1);
+                                                                                                        false -> case (A =:= "--file") of
+                                                                                                            true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "file", al_car(Rest)));
+                                                                                                            false -> case (A =:= "--aln-manifest") of
+                                                                                                                true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "manifest", al_car(Rest)));
+                                                                                                                false -> case (A =:= "--mod-cache") of
+                                                                                                                    true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "mod-cache", al_car(Rest)));
+                                                                                                                    false -> case (A =:= "--mod-cache-comp-fp") of
+                                                                                                                        true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "mod-cache-comp-fp", al_car(Rest)));
+                                                                                                                        false -> case ((al_len(A) > 7) andalso (al_sub(A, 0, 7) =:= "--wasm-")) of
+                                                                                                                            true -> xa_obj_cli_wasm_opt(A, Rest, Opts_1);
+                                                                                                                            false -> xa_dwarf_obj_cli_opt(A, Rest, Opts_1)
+                                                                                                                        end
                                                                                                                     end
                                                                                                                 end
                                                                                                             end

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 253 fns, 0 structs | 48 effectful]
+// [Alien pure view (cpp) | 254 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 
 #include <any>
@@ -1414,6 +1414,17 @@ template <typename A = AlVal>
     return al_cat(mode, "+a64-lse");
   } else if (al_equal(lse, "off")) {
     return al_cat(mode, "+no-a64-lse");
+  } else {
+    return mode;
+  }
+}
+
+/// Append `+a64-dotprod` or `+no-a64-dotprod` onto a compiler build mode when an AArch64 dotprod override is active.
+[[nodiscard]] std::string xal_compiler_build_mode_dp(std::string mode, std::string dp) {
+  if (al_equal(dp, "on")) {
+    return al_cat(mode, "+a64-dotprod");
+  } else if (al_equal(dp, "off")) {
+    return al_cat(mode, "+no-a64-dotprod");
   } else {
     return mode;
   }

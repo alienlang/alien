@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -706,6 +706,17 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return al_cons(xa_be_wasm_set(d, int64_t{123}, fx, al_head(r)), al_tail(r));
 }
 
+/// True when reversed local-type list `lts` contains at least one `v128` (123) local.
+[[nodiscard]] AlVal xa_be_wasm_has_v128_local_p(auto lts) {
+  if (al_is_null(lts)) {
+    return nullptr;
+  } else if (al_head(lts) == int64_t{123}) {
+    return true;
+  } else {
+    return xa_be_wasm_has_v128_local_p(al_tail(lts));
+  }
+}
+
 /// Push a signed byte dot's four pair sums from the selected half of both inputs.
 // local
 [[nodiscard]] AlVal xa_be_wasm_sdot_byte_half(auto a, auto b, auto extend, auto fx, auto mc, auto acc) {
@@ -721,80 +732,126 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return al_cons(xa_obj_wasm_simd(int64_t{186}, xa_obj_wasm_simd(extend, al_head(rb))), al_tail(rb));
 }
 
-/// Combine the selected pair sums across both halves; recompute the dots to avoid scratch locals.
+/// True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
 // local
-[[nodiscard]] AlVal xa_be_wasm_sdot_byte_shuffle(auto a, auto b, auto mask, auto fx, auto mc, auto acc) {
-  const auto lo = xa_be_wasm_sdot_byte_half(a, b, int64_t{135}, fx, mc, acc);
-  const auto hi = xa_be_wasm_sdot_byte_half(a, b, int64_t{136}, fx, al_tail(lo), al_head(lo));
-  return al_cons(xa_obj_wasm_simd_bytes(int64_t{13}, mask, al_head(hi)), al_tail(hi));
+[[nodiscard]] AlVal xa_be_wasm_insts_has_sdot_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else if (al_equal(al_str(xa_air_inst_op(xa_air_v_inst_at(insts, i))), "v.sdot")) {
+    return true;
+  } else {
+    return xa_be_wasm_insts_has_sdot_p(insts, al_fx_add(i, int64_t{1}), n);
+  }
 }
 
-/// Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition.
+/// True when any block in `blks` contains a `v.sdot` instruction.
+[[nodiscard]] AlVal xa_be_wasm_fn_has_sdot_p(auto blks, auto bi, auto nb) {
+  if (bi >= nb) {
+    return nullptr;
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
+    if (al_truthy(xa_be_wasm_insts_has_sdot_p(insts, int64_t{0}, xa_air_v_ninsts(insts)))) {
+      return true;
+    } else {
+      return xa_be_wasm_fn_has_sdot_p(blks, al_fx_add(bi, int64_t{1}), nb);
+    }
+  }
+}
+
+/// Combine cached low/high pair-sum locals (`tv0`, `tv1`) via an `i8x16.shuffle` mask.
+// local
+[[nodiscard]] AlVal xa_be_wasm_sdot_shuf_locals(auto tv0, auto tv1, auto mask, auto acc) {
+  return xa_obj_wasm_simd_bytes(
+    int64_t{13},
+    mask,
+    xa_obj_wasm_local_get(tv1, xa_obj_wasm_local_get(tv0, acc))
+  );
+}
+
+/// Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition; caches each i8 half once in tv0/tv1.
 [[nodiscard]] AlVal xa_be_wasm_emit_vsdot(auto ins, auto fx, auto mc, auto acc) {
   const auto args = xa_air_inst_args(ins);
   const auto a = al_nth(int64_t{1}, args);
   const auto b = al_nth(int64_t{2}, args);
   const auto d0 = xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins)));
   const auto ety = al_head(xa_be_wasm_vinfo(xa_be_wasm_vop_ty(a, fx)));
-  const auto r0 = xa_be_wasm_op(al_head(args), int64_t{123}, nullptr, fx, mc, acc);
-  const auto r = [&]() -> AlVal {
-    if (al_equal(ety, "i16")) {
-      return xa_be_wasm_vpush2(a, b, int64_t{186}, fx, al_tail(r0), al_head(r0));
-    } else {
-      const auto ev = xa_be_wasm_sdot_byte_shuffle(
-        a,
-        b,
-        sexp(
-          int64_t{0},
-          int64_t{1},
-          int64_t{2},
-          int64_t{3},
-          int64_t{8},
-          int64_t{9},
-          int64_t{10},
-          int64_t{11},
-          int64_t{16},
-          int64_t{17},
-          int64_t{18},
-          int64_t{19},
-          int64_t{24},
-          int64_t{25},
-          int64_t{26},
-          int64_t{27}
-        ),
-        fx,
-        al_tail(r0),
-        al_head(r0)
-      );
-      const auto od = xa_be_wasm_sdot_byte_shuffle(
-        a,
-        b,
-        sexp(
-          int64_t{4},
-          int64_t{5},
-          int64_t{6},
-          int64_t{7},
-          int64_t{12},
-          int64_t{13},
-          int64_t{14},
-          int64_t{15},
-          int64_t{20},
-          int64_t{21},
-          int64_t{22},
-          int64_t{23},
-          int64_t{28},
-          int64_t{29},
-          int64_t{30},
-          int64_t{31}
-        ),
-        fx,
-        al_tail(ev),
-        al_head(ev)
-      );
-      return al_cons(xa_obj_wasm_simd(int64_t{174}, al_head(od)), al_tail(od));
-    }
-  }();
-  return al_cons(xa_be_wasm_set(d0, int64_t{123}, fx, xa_obj_wasm_simd(int64_t{174}, al_head(r))), al_tail(r));
+  if (al_equal(ety, "i16")) {
+    const auto r0 = xa_be_wasm_op(al_head(args), int64_t{123}, nullptr, fx, mc, acc);
+    const auto r = xa_be_wasm_vpush2(a, b, int64_t{186}, fx, al_tail(r0), al_head(r0));
+    return al_cons(xa_be_wasm_set(d0, int64_t{123}, fx, xa_obj_wasm_simd(int64_t{174}, al_head(r))), al_tail(r));
+  } else {
+    const auto tv0 = al_get(fx, "tv0");
+    const auto tv1 = al_get(fx, "tv1");
+    const auto lo = xa_be_wasm_sdot_byte_half(a, b, int64_t{135}, fx, mc, acc);
+    const auto hi = xa_be_wasm_sdot_byte_half(
+      a,
+      b,
+      int64_t{136},
+      fx,
+      al_tail(lo),
+      xa_obj_wasm_local_set(tv0, al_head(lo))
+    );
+    const auto r0 = xa_be_wasm_op(
+      al_head(args),
+      int64_t{123},
+      nullptr,
+      fx,
+      al_tail(hi),
+      xa_obj_wasm_local_set(tv1, al_head(hi))
+    );
+    const auto ev = xa_be_wasm_sdot_shuf_locals(
+      tv0,
+      tv1,
+      sexp(
+        int64_t{0},
+        int64_t{1},
+        int64_t{2},
+        int64_t{3},
+        int64_t{8},
+        int64_t{9},
+        int64_t{10},
+        int64_t{11},
+        int64_t{16},
+        int64_t{17},
+        int64_t{18},
+        int64_t{19},
+        int64_t{24},
+        int64_t{25},
+        int64_t{26},
+        int64_t{27}
+      ),
+      al_head(r0)
+    );
+    const auto od = xa_be_wasm_sdot_shuf_locals(
+      tv0,
+      tv1,
+      sexp(
+        int64_t{4},
+        int64_t{5},
+        int64_t{6},
+        int64_t{7},
+        int64_t{12},
+        int64_t{13},
+        int64_t{14},
+        int64_t{15},
+        int64_t{20},
+        int64_t{21},
+        int64_t{22},
+        int64_t{23},
+        int64_t{28},
+        int64_t{29},
+        int64_t{30},
+        int64_t{31}
+      ),
+      ev
+    );
+    return al_cons(xa_be_wasm_set(
+      d0,
+      int64_t{123},
+      fx,
+      xa_obj_wasm_simd(int64_t{174}, xa_obj_wasm_simd(int64_t{174}, od))
+    ), al_tail(r0));
+  }
 }
 
 /// Lower one zero-argument AIR-L SIMD test body with the ordinary function encoder and memory-check stub.

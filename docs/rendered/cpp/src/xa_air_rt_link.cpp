@@ -2251,8 +2251,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-/// Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-/// IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+/// Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+/// explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 [[nodiscard]] AlVal xa_air_rt_qflags_to_roots(auto flags, auto f64_p, auto acc) {
   const auto a00 = al_if((!((flags & int64_t{32}) == int64_t{0})), [&]() { return al_cons("rt_f64_box", acc); }, [&]() { return acc; });
   const auto a0 = al_if((!((flags & int64_t{1}) == int64_t{0})), [&]() { return al_cons((al_truthy(f64_p) ? "rt_b_f64" : "rt_f64_box"), a00); }, [&]() { return a00; });
@@ -2592,12 +2592,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc);
       }
     } else if (al_is_f64(form)) {
-      return xa_air_rt_raw_scan_body(
-        rem,
-        target,
-        bclo_tbl,
-        al_if(al_equal(target, "x86-64"), [&]() { return al_cons("rt_b_f64", acc); }, [&]() { return acc; })
-      );
+      return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc);
     } else if (!al_is_pair(form)) {
       return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc);
     } else if (!al_truthy(xa_air_proper_list_p(form))) {
@@ -2726,12 +2721,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_if(al_is_str(nm), [&]() { return al_cons(nm, acc_2); }, [&]() { return acc_2; })
         );
       } else if (al_equal(hd, "f")) {
-        return xa_air_rt_raw_scan_body(
-          rem,
-          target,
-          bclo_tbl,
-          al_if(al_equal(target, "x86-64"), [&]() { return al_cons("rt_b_f64", acc_2); }, [&]() { return acc_2; })
-        );
+        return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc_2);
       } else if (al_equal(hd, "trap")) {
         const auto kind = xa_air_rt_kw_str(al_nth(int64_t{1}, form));
         return xa_air_rt_raw_scan_body(

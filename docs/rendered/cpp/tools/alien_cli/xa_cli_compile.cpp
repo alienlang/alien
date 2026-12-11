@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 84 effectful]
+// [Alien pure view (cpp) | 202 fns, 0 structs | 84 effectful]
 // effects: sys-exec=15
 
 #include <any>
@@ -536,6 +536,7 @@ inline int64_t al_sys_time_ns() { return 0; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
 [[nodiscard]] AlVal xac_a64_lse_flag(XacOpts opts);
+[[nodiscard]] AlVal xac_a64_dotprod_flag(XacOpts opts);
 [[nodiscard]] AlVal xac_debug_bad_map(AlVal vals);
 [[nodiscard]] XacStrlist xac_debug_pair_paths(std::string cwd, AlVal pairs, std::string entry, XacStrlist acc);
 [[nodiscard]] bool xac_str_lt_p(std::string a, std::string b, int64_t i);
@@ -1474,7 +1475,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
               const auto fpc = al_get(opts, "fp-contract");
               const auto r8 = al_if(al_is_null(fpc), [&]() { return r7; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r7); });
               const auto lse_f = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
-              const auto cmd = al_reverse(al_if(al_is_null(lse_f), [&]() { return r8; }, [&]() { return al_cons(lse_f, r8); }));
+              const auto dp_f = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_a64_dotprod_flag(opts); }, [&]() { return nullptr; });
+              const auto r9 = al_if(al_is_null(lse_f), [&]() { return r8; }, [&]() { return al_cons(lse_f, r8); });
+              const auto cmd = al_reverse(al_if(al_is_null(dp_f), [&]() { return r9; }, [&]() { return al_cons(dp_f, r9); }));
               const auto ex = al_sys_exec(cmd, "");
               const auto rc = al_nth(int64_t{0}, ex);
               const auto out = al_nth(int64_t{1}, ex);
@@ -1539,6 +1542,19 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     return "--a64-lse";
   } else if (al_equal(v, "off")) {
     return "--no-a64-lse";
+  } else {
+    return nullptr;
+  }
+}
+
+/// Return `"--a64-dotprod"`, `"--no-a64-dotprod"`, or `nil` for the effective AArch64 dotprod override in `opts`.
+// local
+[[nodiscard]] AlVal xac_a64_dotprod_flag(XacOpts opts) {
+  const auto v = al_get(opts, "a64-dotprod");
+  if (al_equal(v, "on")) {
+    return "--a64-dotprod";
+  } else if (al_equal(v, "off")) {
+    return "--no-a64-dotprod";
   } else {
     return nullptr;
   }
@@ -1946,9 +1962,10 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       }
     }();
     const auto lse_f = al_if(al_truthy(is_a64), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
+    const auto dp_f = al_if(al_truthy(is_a64), [&]() { return xac_a64_dotprod_flag(opts); }, [&]() { return nullptr; });
     const auto verify_ir = al_get(opts, "verify-ir");
     const auto fpc = al_get(opts, "fp-contract");
-    const auto extra = al_append(al_append(al_if(al_truthy(verify_ir), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; }), al_if(al_truthy(lse_f), [&]() { return al_list(lse_f); }, [&]() { return nullptr; })), al_if(al_is_null(fpc), [&]() { return nullptr; }, [&]() { return al_list(al_cat("--fp-contract=", fpc)); }));
+    const auto extra = al_append(al_append(al_append(al_if(al_truthy(verify_ir), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; }), al_if(al_truthy(lse_f), [&]() { return al_list(lse_f); }, [&]() { return nullptr; })), al_if(al_truthy(dp_f), [&]() { return al_list(dp_f); }, [&]() { return nullptr; })), al_if(al_is_null(fpc), [&]() { return nullptr; }, [&]() { return al_list(al_cat("--fp-contract=", fpc)); }));
     const auto tail = al_if((!al_list_empty(extra)), [&]() { return al_append(tail1, al_cons("--", extra)); }, [&]() { return tail1; });
     const auto cmd = [&]() -> AlVal {
       if (al_truthy(al_get(opts, "acr")) && al_is_null(al_get(opts, "acr-fastpath"))) {
@@ -2548,7 +2565,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto r2c = xac_push_opt_kv(r2b, "--emit-modulemap", al_get(opts, "emit-modulemap"));
   const auto r2s = xac_push_opt_flag(r2c, "--strict-c-abi", al_get(opts, "strict-c-abi"));
   const auto lse_f = al_if(al_truthy(xac_any_a64_target_p(opts)), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
-  const auto r2d = al_if((!al_is_null(lse_f)), [&]() { return al_cons(lse_f, r2s); }, [&]() { return r2s; });
+  const auto dp_f = al_if(al_truthy(xac_any_a64_target_p(opts)), [&]() { return xac_a64_dotprod_flag(opts); }, [&]() { return nullptr; });
+  const auto r2d0 = al_if((!al_is_null(lse_f)), [&]() { return al_cons(lse_f, r2s); }, [&]() { return r2s; });
+  const auto r2d = al_if((!al_is_null(dp_f)), [&]() { return al_cons(dp_f, r2d0); }, [&]() { return r2d0; });
   const auto fpc = al_get(opts, "fp-contract");
   const auto r2e = al_if(al_is_null(fpc), [&]() { return r2d; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r2d); });
   const auto r3 = al_cons((al_truthy(al_get(opts, "o2")) ? "-O2" : "-O1"), r2e);
@@ -2606,9 +2625,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     al_get(opts, "verify-ir")
   );
   const auto lse_f = xac_a64_lse_flag(opts);
+  const auto dp_f = xac_a64_dotprod_flag(opts);
+  const auto r10l = al_if((!al_is_null(lse_f)), [&]() { return al_cons(lse_f, r10); }, [&]() { return r10; });
   const auto r10a = xac_push_wasm_flags(
     opts,
-    al_if((!al_is_null(lse_f)), [&]() { return al_cons(lse_f, r10); }, [&]() { return r10; })
+    al_if((!al_is_null(dp_f)), [&]() { return al_cons(dp_f, r10l); }, [&]() { return r10l; })
   );
   const auto fpc = al_get(opts, "fp-contract");
   const auto r10b = al_if(al_is_null(fpc), [&]() { return r10a; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r10a); });
@@ -4042,6 +4063,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "sdk-version",
     "android-api",
     "a64-lse",
+    "a64-dotprod",
     "gc-size",
     "fp-contract",
     "acr",

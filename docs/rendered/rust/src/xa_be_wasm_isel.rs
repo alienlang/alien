@@ -3849,7 +3849,12 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let scan = xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, HashMap::new(), None, None);
     let s = nth(0, scan);
     let r = nth(1, scan);
-    let temps = vec![126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126];
+    let has_v128 = al_or(xa_be_wasm_has_v128_local_p(nth(3, al)), || xa_be_wasm_fn_has_sdot_p(blks, 0, nb));
+    let temps = if al_truthy(&(has_v128)) {
+        vec![126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126, 123, 123]
+    } else {
+        vec![126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126]
+    };
     let nat = if al_truthy(&(nth(4, scan))) {
         xa_be_wasm_native_reserve(al_wrap((np + al_wrap((xa_list_len(temps) + xa_list_len(nth(3, al)))))))
     } else {
@@ -3893,27 +3898,29 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let __th_30 = xa_be_wasm_mput("tlow", al_wrap((next + 11)), __th_29);
     let __th_31 = xa_be_wasm_mput("tprev", al_wrap((next + 12)), __th_30);
     let __th_32 = xa_be_wasm_mput("tlim8", al_wrap((next + 13)), __th_31);
-    let __th_33 = xa_be_wasm_mput("slots", head(sl), __th_32);
-    let __th_34 = xa_be_wasm_mput("slot-res", srm, __th_33);
-    let __th_35 = xa_be_wasm_mput("K", k, __th_34);
-    let __th_36 = xa_be_wasm_mput("S", s, __th_35);
-    let __th_37 = xa_be_wasm_mput("N", al_wrap((k + s)), __th_36);
-    let __th_38 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(r, 16) + nat)), __th_37);
-    let __th_39 = xa_be_wasm_mput("alloca", nth(2, scan), __th_38);
-    let __th_40 = xa_be_wasm_mput("framed", framed, __th_39);
-    let __th_41 = xa_be_wasm_mput("has-hnd", has_hnd, __th_40);
-    let __th_42 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "noguard"), __th_41);
-    let __th_43 = xa_be_wasm_mput("across", across, __th_42);
-    let __th_44 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams), __th_43);
-    let __th_45 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_44);
-    let __th_46 = xa_be_wasm_mput("bparams", bparams, __th_45);
-    let __th_47 = xa_be_wasm_mput("nb", nb, __th_46);
-    let __th_48 = xa_be_wasm_mput("back", (back.len() > 0), __th_47);
-    let __th_49 = xa_be_wasm_mput("dispatch", head(dispatch), __th_48);
-    let __th_50 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_49);
-    let __th_51 = xa_be_wasm_mput("label-levels", levels, __th_50);
-    let __th_52 = xa_be_wasm_mput("nlabels", head(layout).len(), __th_51);
-    let __th_53 = xa_be_wasm_mput(
+    let __th_33 = xa_be_wasm_mput("tv0", (if al_truthy(&(has_v128)) { al_wrap((next + 14)) } else { None }), __th_32);
+    let __th_34 = xa_be_wasm_mput("tv1", (if al_truthy(&(has_v128)) { al_wrap((next + 15)) } else { None }), __th_33);
+    let __th_35 = xa_be_wasm_mput("slots", head(sl), __th_34);
+    let __th_36 = xa_be_wasm_mput("slot-res", srm, __th_35);
+    let __th_37 = xa_be_wasm_mput("K", k, __th_36);
+    let __th_38 = xa_be_wasm_mput("S", s, __th_37);
+    let __th_39 = xa_be_wasm_mput("N", al_wrap((k + s)), __th_38);
+    let __th_40 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(r, 16) + nat)), __th_39);
+    let __th_41 = xa_be_wasm_mput("alloca", nth(2, scan), __th_40);
+    let __th_42 = xa_be_wasm_mput("framed", framed, __th_41);
+    let __th_43 = xa_be_wasm_mput("has-hnd", has_hnd, __th_42);
+    let __th_44 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "noguard"), __th_43);
+    let __th_45 = xa_be_wasm_mput("across", across, __th_44);
+    let __th_46 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams), __th_45);
+    let __th_47 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_46);
+    let __th_48 = xa_be_wasm_mput("bparams", bparams, __th_47);
+    let __th_49 = xa_be_wasm_mput("nb", nb, __th_48);
+    let __th_50 = xa_be_wasm_mput("back", (back.len() > 0), __th_49);
+    let __th_51 = xa_be_wasm_mput("dispatch", head(dispatch), __th_50);
+    let __th_52 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_51);
+    let __th_53 = xa_be_wasm_mput("label-levels", levels, __th_52);
+    let __th_54 = xa_be_wasm_mput("nlabels", head(layout).len(), __th_53);
+    let __th_55 = xa_be_wasm_mput(
         "res",
         {
             let info = (if mc.get("fns").is_none() { None } else { xa_be_wasm_fn_info(xa_air_fn_name(fn_), mc) });
@@ -3923,12 +3930,12 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
                 xa_be_wasm_info_rvts(info)
             }
         },
-        __th_52
+        __th_54
     );
-    let __th_54 = xa_be_wasm_mput("rets", rets, __th_53);
-    let __th_55 = xa_be_wasm_mput("dm", dm, __th_54);
-    let __th_56 = xa_be_wasm_mput("flm", flm, __th_55);
-    xa_be_wasm_mput("rt-p", rt_p, __th_56)
+    let __th_56 = xa_be_wasm_mput("rets", rets, __th_55);
+    let __th_57 = xa_be_wasm_mput("dm", dm, __th_56);
+    let __th_58 = xa_be_wasm_mput("flm", flm, __th_57);
+    xa_be_wasm_mput("rt-p", rt_p, __th_58)
 }
 
 /// Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.

@@ -1154,7 +1154,10 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
     if ((nth(0n, ver) === null)) {
       throw new Error(("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1n, ver))));
     } else {
-      const cmod0p = xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP());
+      const cmod0p = xaBeA64CmodWithDotprod(
+        xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP()),
+        xaBeA64CliDotprodP()
+      );
       const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
       const raTgt = xaAirRaTargetA64();
       const svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap);

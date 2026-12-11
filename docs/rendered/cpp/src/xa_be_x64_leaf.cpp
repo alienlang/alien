@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -240,6 +240,12 @@ template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
     if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
     const int64_t m = x % y;
     return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -7186,7 +7192,63 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
+/// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+// local
+[[nodiscard]] AlVal xa_be_x64_sdot_used_xmms(auto xm, int64_t i, int64_t n, int64_t mask) {
+  if (!al_is_vec(xm)) {
+    return int64_t{65535};
+  } else if (i >= n) {
+    return mask;
+  } else {
+    const auto xl = al_vec_ref(xm, i);
+    return xa_be_x64_sdot_used_xmms(
+      xm,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if((al_is_pair(xl) && al_eq(al_head(xl), al_sym("xmm"))), [&]() { return (mask | al_shl(int64_t{1}, al_tail(xl))); }, [&]() { return mask; })
+    );
+  }
+}
+
+/// Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`.
+// local
+[[nodiscard]] AlVal xa_be_x64_sdot_pick(auto pool, auto avoid, int64_t used) {
+  if (al_is_null(pool)) {
+    return xa_be_x64_sdot_temp(avoid);
+  } else if ((!(al_truthy(xa_be_x64_in_list_p(al_head(pool), avoid)))) &&
+    ((al_head(pool) == int64_t{15}) ||
+      ((used & al_shl(int64_t{1}, al_head(pool))) == int64_t{0}))) {
+    return al_head(pool);
+  } else {
+    return xa_be_x64_sdot_pick(al_tail(pool), avoid, used);
+  }
+}
+
+/// Subset of `temps` that may hold a live or callee-saved XMM value and must be preserved across `v.sdot`.
+// local
+[[nodiscard]] AlVal xa_be_x64_sdot_saves(auto temps, auto free15, int64_t used, auto acc) {
+  if (al_is_null(temps)) {
+    return al_reverse(acc);
+  } else {
+    const auto r = al_head(temps);
+    return xa_be_x64_sdot_saves(
+      al_tail(temps),
+      free15,
+      used,
+      [&]() -> AlVal {
+        if (al_truthy(free15) &&
+          ((r == int64_t{15}) || ((used & al_shl(int64_t{1}, r)) == int64_t{0}))) {
+          return acc;
+        } else {
+          return al_cons(r, acc);
+        }
+      }()
+    );
+  }
+}
+
 /// Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+/// On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
 [[nodiscard]] AlVal xa_be_x64_emit_vsdot(auto dst, auto args, auto valtbl, auto lm, auto vm, auto fr, auto dm, auto st) {
   const auto acc = al_head(args);
   const auto a = al_nth(int64_t{1}, args);
@@ -7198,26 +7260,73 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xa_be_x64_v_op_xid(a, lm, vm, fr),
     xa_be_x64_v_op_xid(b, lm, vm, fr)
   );
-  const auto ra = xa_be_x64_sdot_temp(avoid);
-  const auto rb = xa_be_x64_sdot_temp(al_cons(ra, avoid));
-  const auto ha = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_temp(al_cons(rb, al_cons(ra, avoid))); }, [&]() { return nullptr; });
-  const auto hb = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_temp(al_cons(ha, al_cons(rb, al_cons(ra, avoid)))); }, [&]() { return nullptr; });
+  const auto free15 = xa_be_x64_xmm_free_p(fr, int64_t{15});
+  const auto xm = al_at_c<25>(fr);
+  const auto used = [&]() -> AlVal {
+    if (al_truthy(free15)) {
+      return xa_be_x64_sdot_used_xmms(
+        xm,
+        int64_t{0},
+        (al_is_vec(xm) ? al_len(xm) : int64_t{0}),
+        int64_t{0}
+      );
+    } else {
+      return int64_t{65535};
+    }
+  }();
+  const auto pool = sexp(
+    int64_t{15},
+    int64_t{14},
+    int64_t{13},
+    int64_t{12},
+    int64_t{11},
+    int64_t{10},
+    int64_t{9},
+    int64_t{8},
+    int64_t{7},
+    int64_t{6},
+    int64_t{5},
+    int64_t{4},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0}
+  );
+  const auto ra = xa_be_x64_sdot_pick(pool, avoid, used);
+  const auto rb = xa_be_x64_sdot_pick(pool, al_cons(ra, avoid), used);
+  const auto ha = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_pick(pool, al_cons(rb, al_cons(ra, avoid)), used); }, [&]() { return nullptr; });
+  const auto hb = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_pick(pool, al_cons(ha, al_cons(rb, al_cons(ra, avoid))), used); }, [&]() { return nullptr; });
   const auto temps = al_if(al_truthy(i8_p), [&]() { return al_list(ra, rb, ha, hb); }, [&]() { return al_list(ra, rb); });
-  const auto nb = (al_truthy(i8_p) ? int64_t{64} : int64_t{32});
+  const auto saves = xa_be_x64_sdot_saves(temps, free15, used, nullptr);
+  const auto nb = al_fx_mul(xa_list_len(saves), int64_t{16});
+  const auto s00 = [&]() -> AlVal {
+    if (nb > int64_t{0}) {
+      [[maybe_unused]] const auto _x_th_1 = st;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{12}, int64_t{4}, nb), _x_th_1);
+      return xa_be_x64_sdot_save(saves, int64_t{0}, true, _x_th_2);
+    } else {
+      return st;
+    }
+  }();
   const auto s0 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = st;
-    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{12}, int64_t{4}, nb), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_be_x64_sdot_save(temps, int64_t{0}, true, _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, _x_th_3);
-    return xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, _x_th_4);
+    [[maybe_unused]] const auto _x_th_1 = s00;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, _x_th_1);
+    return xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, _x_th_2);
   }();
   const auto s1 = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_i8(ra, rb, ha, hb, s0); }, [&]() { return xa_be_x64_emit(al_list(int64_t{217}, ra, rb), s0); });
-  [[maybe_unused]] const auto _x_th_1 = s1;
-  [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{154}, ra, rb), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_be_x64_store_xmm(dst, ra, fr, _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = xa_be_x64_sdot_save(temps, int64_t{0}, nullptr, _x_th_4);
-  return xa_be_x64_emit(al_list(int64_t{11}, int64_t{4}, nb), _x_th_5);
+  const auto s2 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = s1;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{154}, ra, rb), _x_th_2);
+    return xa_be_x64_store_xmm(dst, ra, fr, _x_th_3);
+  }();
+  if (nb > int64_t{0}) {
+    [[maybe_unused]] const auto _x_th_1 = s2;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_sdot_save(saves, int64_t{0}, nullptr, _x_th_1);
+    return xa_be_x64_emit(al_list(int64_t{11}, int64_t{4}, nb), _x_th_2);
+  } else {
+    return s2;
+  }
 }
 
 /// Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.

@@ -473,8 +473,10 @@
 ;; appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a
 ;; symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 (def xa-compile-air-a64-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs-ro !try)
-  (let* ((cmod0 (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
-                  (xa-be-a64-cli-lse-p)))
+  (let* ((cmod0 (xa-be-a64-cmod-with-dotprod
+                  (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
+                    (xa-be-a64-cli-lse-p))
+                  (xa-be-a64-cli-dotprod-p)))
          (cap (xa-be-a64-build-elf-from-cmod (xa-cmod-upd cmod0 :dbg (xa-dws-ctx (nth 1 dbg))) prof)))
     (if (and (vecp cap) (eq (at cap 0) 'xa-dwarf-capture))
       (xa-dwarf-elf-from-capture cap dbg t)

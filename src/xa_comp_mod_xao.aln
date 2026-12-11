@@ -1829,7 +1829,9 @@
          (mod0a (xa-cmod-new))
          (cflags (if (or no-tc strict-tc) (xa-cflags-with-tc nil no-tc strict-tc) nil))
          (mod0b (if (or o2 no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list o2 nil nil cflags)) mod0a))
-         (mod0 (xa-be-a64-cmod-with-lse (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)) (xa-be-a64-cli-lse-p)))
+         (mod0 (xa-be-a64-cmod-with-dotprod
+                 (xa-be-a64-cmod-with-lse (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)) (xa-be-a64-cli-lse-p))
+                 (xa-be-a64-cli-dotprod-p)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
          (_ffi (xa-ffi-validate-mod mod1a))
@@ -1928,7 +1930,9 @@
   (let* ((rt-pr (xa-air-rt-full-mod-and-lbl-map "aarch64"))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
-         (cmod0 (xa-be-a64-cmod-with-lse (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") (xa-be-a64-cli-lse-p)))
+         (cmod0 (xa-be-a64-cmod-with-dotprod
+                  (xa-be-a64-cmod-with-lse (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") (xa-be-a64-cli-lse-p))
+                  (xa-be-a64-cli-dotprod-p)))
          (rt-res (xa-be-a64-compile-mod-par-opts rt-mod rt-fn-lbl-map cmod0 nil t nil nil))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-irs (nth 0 rt-pl))

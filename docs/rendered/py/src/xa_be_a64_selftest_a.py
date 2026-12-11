@@ -227,6 +227,7 @@ def xa_be_a64_neon_enc_table():
         [[sym("v-smull2-h8"), 0, 1, 2], 1310900256],
         [[sym("v-saddlp-s4"), 0, 1], 1314924576],
         [[sym("v-addp-s4"), 0, 1, 2], 1319287840],
+        [[sym("v-sdot-s4"), 0, 1, 2], 1317180448],
         [[sym("v-ushr"), sym("b8"), 0, 1, 1], 789513248],
         [[sym("v-ushr"), sym("b16"), 31, 30, 7], 1862862815],
         [[sym("v-ushr"), sym("h4"), 2, 3, 15], 789644386],
@@ -2491,7 +2492,12 @@ def xa_be_a64_air_elf_cli():
     out_path = nth(1, args)
     pr = xa_air_parse_str(read_file(in_path))
     m = (tail(pr) if al_truthy(head(pr)) else raise_err(("A64 AIR-L parse failed: " + str(tail(pr)))))
-    res = xa_be_a64_compile_mod_opts(m, {}, xa_cmod_new(), None, True)
+    cmod = (
+        xa_be_a64_cmod_with_dotprod(xa_cmod_new(), sym("on"))
+        if ((xa_list_len(args) >= 3) and al_equal(nth(2, args), "--a64-dotprod"))
+        else xa_cmod_new()
+    )
+    res = xa_be_a64_compile_mod_opts(m, {}, cmod, None, True)
     irs = (raise_err(str(tail(res))) if al_truthy(xa_air_err_p(res)) else nth(1, res))
     fn_ir = xa_obj_flatten_irs_rev(irs, None)
     start_ir = [
