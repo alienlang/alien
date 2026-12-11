@@ -861,14 +861,12 @@
       ((ev-true (car cs) row env) (all-true (cdr cs) row env))
       (t nil)))
 
-  ;; Join output state: rows produced so far (reversed) and their count.
-  (struct Jout (rows (list (vec SqlValue))) (n i64))
+  ;; Join output state: rows produced so far (reversed), output row count, and candidate pair evaluations.
+  (struct Jout (rows (list (vec SqlValue))) (n i64) (scanned i64))
 
   ;; Output with one more row, enforcing the row cap.
   (def- jout-add ((o Jout) (row (vec SqlValue)) (env Ctx)) -> Jout
-    (progn
-      (check-rows (fx+ (jout-n o) 1) env)
-      (make-jout (cons row (jout-rows o)) (fx+ (jout-n o) 1))))
+    (progn (check-rows (fx+ (jout-n o) 1) env) (make-jout (cons row (jout-rows o)) (fx+ (jout-n o) 1) (jout-scanned o))))
 
   ;; Fast direct IntUniqIndex join probe loop: inlines SqlInt lookup, hoists maxrows & null-row outside the loop.
   (def- join-int-probe ((kind i64) (lrows (list (vec SqlValue))) (rrows (pvec (vec SqlValue))) (nrow (vec SqlValue))
@@ -902,14 +900,18 @@
                                (cons (vcat-vec lrow nrow) acc) nc))))
           (t (join-int-probe kind (cdr lrows) rrows nrow lk0 lk-col ka0 ents rconds conds env maxr acc cnt))))))
 
-  ;; Matches of one left row against candidate right rows; returns the output and whether any matched.
+  ;; Matches of one left row against candidate right rows; enforces candidate-pair cap even when predicates reject rows.
   (def- join-cands ((lrow (vec SqlValue)) (cands (list (vec SqlValue))) (conds (list (BExpr SqlValue))) (env Ctx) (o Jout) (any bool)) -> (values Jout bool)
     (if (null cands)
       (values o any)
-      (let ((row (vcat-vec lrow (car cands))))
+      (let* ((sc (fx+ (jout-scanned o) 1))
+             (mr (env-maxrows env))
+             (_sc (if (fx> sc (if (fx> mr 100000000) 1000000000 (fx* mr 10))) (fail "row limit exceeded") t))
+             (o1 (make-jout (jout-rows o) (jout-n o) sc))
+             (row (vcat-vec lrow (car cands))))
         (if (all-true conds row env)
-          (join-cands lrow (cdr cands) conds env (jout-add o row env) t)
-          (join-cands lrow (cdr cands) conds env o any)))))
+          (join-cands lrow (cdr cands) conds env (jout-add o1 row env) t)
+          (join-cands lrow (cdr cands) conds env o1 any)))))
 
   ;; Joins left rows with right candidates (all right rows, hash bucket or index probe), null-extending
   ;; unmatched left rows of a LEFT JOIN.
@@ -974,7 +976,7 @@
     (let ((lrows (src-rows l env)))
       (bind (rok r1 _rem) (if (fx= kind 2) (eval-core-consts nil r env) (values t r nil))
         (if (not rok)
-          (join-loop kind lrows nil rw nil ka nil conds (map) nil nil env (make-jout nil 0))
+          (join-loop kind lrows nil rw nil ka nil conds (map) nil nil env (make-jout nil 0 0))
           (bind (ptb rconds) (if (fx>= probe 0) (probe-target r1 env) (values nil nil))
             (let ((pix (if ptb (find-index (table-indexes ptb) probe) nil)))
               (if (and ptb pix)
@@ -984,10 +986,10 @@
                           (lk-col (match lk0 ((BCol dp idx _af) (if (fx= dp 0) idx -1)) (_ -1)))
                           (nrow (if (fx= kind 2) (null-row rw) (vec))))
                      (join-int-probe kind lrows (table-rows ptb) nrow lk0 lk-col (car ka) ents rconds conds env (env-maxrows env) nil 0)))
-                  (_ (join-loop kind lrows nil rw lk ka rconds conds (map) pix ptb env (make-jout nil 0))))
+                  (_ (join-loop kind lrows nil rw lk ka rconds conds (map) pix ptb env (make-jout nil 0 0))))
                 (let ((rrows (src-rows r1 env)))
                   (join-loop kind lrows rrows rw lk ka nil conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil
-                             nil env (make-jout nil 0))))))))))
+                             nil env (make-jout nil 0 0))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Uncorrelated subquery hoisting
@@ -1563,8 +1565,8 @@
                   nil)))
       (if (or (null-p x) (null-p pat) (and has-esc (null-p esc)))
         (SqlNull)
-        (let ((s (to-text x)))
-          (SqlBool (like-match s (len s) p (len p) e 0 0 -1 0))))))
+        (let ((rc (like-match-eval (to-text x) p e)))
+          (if (fx< rc 0) (fail "LIKE or GLOB pattern too complex") (SqlBool (fx= rc 1)))))))
 
   ;; Hex text (uppercase) of the bytes of a value's text form.
   (def- hex-fn ((x SqlValue)) -> SqlValue
