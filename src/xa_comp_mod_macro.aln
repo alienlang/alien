@@ -165,7 +165,7 @@
 
 ;; Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 (def xa-umac-reserved-p (hn)
-  (or (equal hn "nil") (equal hn "t") (equal hn "quote") (equal hn "quasiquote") (equal hn "pack-dyn")
+  (or (equal hn "nil") (equal hn "t") (equal hn "quote") (equal hn "quasiquote") (equal hn "dyn") (equal hn "pack-dyn")
     (equal hn "unquote") (equal hn "unquote-splicing") (equal hn "if") (equal hn "cond")
     (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
     (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
