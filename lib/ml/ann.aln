@@ -48,6 +48,9 @@
   ;; Top-k result row entry (score . id).
   (type ScoreId (pair f64 i64))
 
+  ;; IVF-PQ ADC candidate entry carrying exact row index (score . (id . row)) for duplicate-id-safe reranking.
+  (type CandRow (pair f64 (pair i64 i64)))
+
   ;; Distance metric: squared L2, or inner product (scored as -dot).
   (type AnnMetric (or 'l2 'ip))
 
@@ -159,9 +162,9 @@
   (def- f64-zeros ((n i64)) -> !f64-vec
     (f64-vec-make n 0.0))
 
-  ;; Advances the MINSTD (Park-Miller, a = 48271) generator used for k-means init.
+  ;; Advances the MINSTD (Park-Miller, a = 48271) generator without 61-bit multiplication overflow.
   (def ann-minstd-next ((s i64)) -> i64
-    (fxmod (fx* s 48271) 2147483647))
+    (fxmod (fx* (fxmod s 2147483647) 48271) 2147483647))
 
   ;; Specialize the SEQ reduction to one term expression, keeping the metric branch out of the loop.
   (defmacro ann-seq-step (call-prefix j d acc bindings term)
@@ -312,10 +315,48 @@
       (assign-loop x n d cent k metric (fx+ i 1)
                    (i64-vec-set out i (best-centroid x (fx* i d) cent k d metric)))))
 
+  ;; Raises a clear error unless v holds nrows rows of width d (d >= 1, nrows >= 0) without fixnum overflow.
+  (def- check-f32-rows ((who str) (what str) (v f32-vec) (nrows i64) (d i64)) -> bool
+    (cond
+      ((fx< d 1) (error (cat who ": d must be >= 1")))
+      ((fx< nrows 0) (error (cat who ": " what " row count must be non-negative")))
+      ((fx<= nrows (fx/ (f32-vec-len v) d)) t)
+      (t (error (cat who ": " what " holds " (str (f32-vec-len v)) " floats, fewer than " (str nrows) " * " (str d))))))
+
+  ;; Raises a clear error if an optional ids vector has fewer than n entries.
+  (def- check-ids-len ((who str) (ids (? i64-vec)) (n i64)) -> bool
+    (if (or (null ids) (fx>= (i64-vec-len ids) n))
+      t
+      (error (cat who ": ids holds " (str (i64-vec-len ids)) " entries, fewer than n = " (str n)))))
+
+  ;; Raises a clear error unless nq, k >= 0 and nq * k fits within 61-bit fixnum range.
+  (def- check-topk-dims ((who str) (nq i64) (k i64)) -> bool
+    (cond
+      ((or (fx< nq 0) (fx< k 0)) (error (cat who ": nq and k must be non-negative")))
+      ((and (fx> k 0) (fx> nq (fx/ 1152921504606846975 k))) (error (cat who ": nq * k overflow")))
+      (t t)))
+
+  ;; Raises a clear error unless pm >= 1 divides d >= 1 cleanly and optional codebook cb holds pm * 256 * (d/pm) floats.
+  (def- check-pq-dims ((who str) (d i64) (pm i64) (cb (? f32-vec))) -> i64
+    (cond
+      ((fx< d 1) (error (cat who ": d must be >= 1")))
+      ((fx< pm 1) (error (cat who ": pm must be >= 1")))
+      ((not (fx= (fxmod d pm) 0)) (error (cat who ": d must be divisible by pm")))
+      (t
+       (let ((ds (fx/ d pm)))
+         (if (and (not (null cb)) (fx< (fx/ (f32-vec-len cb) 256) d))
+           (error (cat who ": codebook shorter than 256 * d"))
+           ds)))))
+
   ;; Assigns each of the n rows of x to its best centroid under metric.
   (def ann-assign ((x f32-vec) (n i64) (d i64) (cent f32-vec) (k i64) (metric sym)) -> i64-vec
-    (let (((out !i64-vec) (i64-vec-make n 0)))
-      (assign-loop x n d cent k metric 0 out)))
+    (if (fx< k 1)
+      (error "ann-assign: k must be >= 1")
+      (progn
+        (check-f32-rows "ann-assign" "x" x n d)
+        (check-f32-rows "ann-assign" "cent" cent k d)
+        (let (((out !i64-vec) (i64-vec-make n 0)))
+          (assign-loop x n d cent k metric 0 out)))))
 
   ;; Builds the identity permutation 0..n-1.
   (def- iota-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -435,14 +476,18 @@
   ;; Deterministic k-means bit-identical to the daemon: MINSTD partial Fisher-Yates init from seed,
   ;; fixed iterations, f64 sums in point order rounded to f32, empty cluster split. Requires n >= k >= 1.
   (def ann-kmeans ((x f32-vec) (n i64) (d i64) (k i64) (iters i64) (seed i64) (metric sym)) -> f32-vec
-    (if (or (fx< k 1) (fx< n k))
-      (error "ann-kmeans: needs n >= k >= 1")
-      (let* (((p0 !i64-vec) (i64-vec-make n 0))
-             ((p1 !i64-vec) (iota-loop p0 0 n))
-             (perm (shuffle-loop p1 0 k n (fx+ (fxmod seed 2147483646) 1)))
-             ((c0 !f32-vec) (f32-vec-make (fx* k d) 0.0))
-             ((cent !f32-vec) (init-cent-loop x perm c0 0 k d)))
-        (kmeans-iter-loop x n d k metric 0 iters cent))))
+    (cond
+      ((or (fx< k 1) (fx< n k)) (error "ann-kmeans: needs n >= k >= 1"))
+      ((fx< iters 0) (error "ann-kmeans: iters must be non-negative"))
+      ((fx< seed 0) (error "ann-kmeans: seed must be non-negative"))
+      (t
+       (check-f32-rows "ann-kmeans" "x" x n d)
+       (let* (((p0 !i64-vec) (i64-vec-make n 0))
+              ((p1 !i64-vec) (iota-loop p0 0 n))
+              (perm (shuffle-loop p1 0 k n (fx+ (fxmod seed 2147483646) 1)))
+              ((c0 !f32-vec) (f32-vec-make (fx* k d) 0.0))
+              ((cent !f32-vec) (init-cent-loop x perm c0 0 k d)))
+         (kmeans-iter-loop x n d k metric 0 iters cent)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact and IVF reference search
@@ -471,6 +516,10 @@
   ;; Exact SEQ-order top-k of nq queries over n rows; returns (distances f64-vec . labels i64-vec) of nq*k.
   (def ann-exact-topk ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (q f32-vec) (nq i64) (k i64)
                        (metric sym) (bm (? u8-vec))) -> (pair f64-vec i64-vec)
+    (check-topk-dims "ann-exact-topk" nq k)
+    (check-f32-rows "ann-exact-topk" "x" x n d)
+    (check-f32-rows "ann-exact-topk" "q" q nq d)
+    (check-ids-len "ann-exact-topk" ids n)
     (pack-rows (ivf-like-rows x n d ids nil nil 0 0 q nq k metric bm 0 nil) nq k metric))
 
   ;; Shared query loop for exact and IVF reference search; returns rows in query order.
@@ -502,8 +551,16 @@
   ;; IVF-Flat reference: rows assigned to cells by the index metric, nprobe best cells scanned exactly.
   (def ann-ivf-topk ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (cent f32-vec) (nlist i64)
                      (q f32-vec) (nq i64) (k i64) (nprobe i64) (metric sym) (bm (? u8-vec))) -> (pair f64-vec i64-vec)
-    (let ((member (ann-assign x n d cent nlist metric)))
-      (pack-rows (ivf-like-rows x n d ids member cent nlist nprobe q nq k metric bm 0 nil) nq k metric)))
+    (if (or (fx< nlist 1) (fx< nprobe 0))
+      (error "ann-ivf-topk: needs nlist >= 1 and nprobe >= 0")
+      (progn
+        (check-topk-dims "ann-ivf-topk" nq k)
+        (check-f32-rows "ann-ivf-topk" "x" x n d)
+        (check-f32-rows "ann-ivf-topk" "cent" cent nlist d)
+        (check-f32-rows "ann-ivf-topk" "q" q nq d)
+        (check-ids-len "ann-ivf-topk" ids n)
+        (let ((member (ann-assign x n d cent nlist metric)))
+          (pack-rows (ivf-like-rows x n d ids member cent nlist nprobe q nq k metric bm 0 nil) nq k metric)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Residual product quantization reference (8-bit codes)
@@ -541,12 +598,20 @@
   ;; Trains residual PQ codebooks (pm x 256 x ds) on the residuals of x w.r.t. trained coarse centroids.
   (def ann-pq-train ((x f32-vec) (n i64) (d i64) (cent f32-vec) (nlist i64) (pm i64) (iters i64) (seed i64)
                      (metric sym)) -> f32-vec
-    (let* ((ds (fx/ d pm))
-           (asg (ann-assign x n d cent nlist metric))
-           ((r0 !f32-vec) (f32-vec-make (fx* n d) 0.0))
-           (res (residual-loop x cent asg 0 n d r0))
-           ((cb0 !f32-vec) (f32-vec-make (fx* pm (fx* 256 ds)) 0.0)))
-      (pq-train-loop res n d pm ds 0 iters seed cb0)))
+    (cond
+      ((fx< nlist 1) (error "ann-pq-train: nlist must be >= 1"))
+      ((fx< n 256) (error "ann-pq-train: needs n >= 256 training points"))
+      ((fx< iters 0) (error "ann-pq-train: iters must be non-negative"))
+      ((fx< seed 0) (error "ann-pq-train: seed must be non-negative"))
+      (t
+       (let* ((ds (check-pq-dims "ann-pq-train" d pm nil))
+              (_cx (check-f32-rows "ann-pq-train" "x" x n d))
+              (_cc (check-f32-rows "ann-pq-train" "cent" cent nlist d))
+              (asg (ann-assign x n d cent nlist metric))
+              ((r0 !f32-vec) (f32-vec-make (fx* n d) 0.0))
+              (res (residual-loop x cent asg 0 n d r0))
+              ((cb0 !f32-vec) (f32-vec-make (fx* pm (fx* 256 ds)) 0.0)))
+         (pq-train-loop res n d pm ds 0 iters seed cb0)))))
 
   ;; Encodes rows [i, n): codes[i*pm + m] = best codeword of residual sub-vector m.
   (def- encode-loop ((res f32-vec) (cb f32-vec) (i i64) (n i64) (d i64) (pm i64) (ds i64) (m i64) (out !i64-vec)) -> !i64-vec
@@ -564,12 +629,16 @@
   ;; Encodes n rows: returns (coarse assignment i64-vec . codes i64-vec of n*pm).
   (def ann-pq-encode ((x f32-vec) (n i64) (d i64) (cent f32-vec) (nlist i64) (cb f32-vec) (pm i64)
                       (metric sym)) -> (pair i64-vec i64-vec)
-    (let* ((ds (fx/ d pm))
-           (asg (ann-assign x n d cent nlist metric))
-           ((r0 !f32-vec) (f32-vec-make (fx* n d) 0.0))
-           (res (residual-loop x cent asg 0 n d r0))
-           ((c0 !i64-vec) (i64-vec-make (fx* n pm) 0)))
-      (cons asg (encode-loop res cb 0 n d pm ds 0 c0))))
+    (if (fx< nlist 1)
+      (error "ann-pq-encode: nlist must be >= 1")
+      (let* ((ds (check-pq-dims "ann-pq-encode" d pm cb))
+             (_cx (check-f32-rows "ann-pq-encode" "x" x n d))
+             (_cc (check-f32-rows "ann-pq-encode" "cent" cent nlist d))
+             (asg (ann-assign x n d cent nlist metric))
+             ((r0 !f32-vec) (f32-vec-make (fx* n d) 0.0))
+             (res (residual-loop x cent asg 0 n d r0))
+             ((c0 !i64-vec) (i64-vec-make (fx* n pm) 0)))
+        (cons asg (encode-loop res cb 0 n d pm ds 0 c0)))))
 
   ;; Fills one lookup table lut[m*256 + c] = SEQ distance of v's sub-vector m to codeword c.
   (def- lut-loop ((v f32-vec) (cb f32-vec) (m i64) (c i64) (pm i64) (ds i64) (metric sym) (out !f64-vec)) -> !f64-vec
@@ -597,14 +666,32 @@
       (adc-loop codes i pm lut (fx+ m 1)
                 (f32r (f64+ acc (f64-vec-ref lut (fx+ (fx* m 256) (i64-vec-ref codes (fx+ (fx* i pm) m)))))))))
 
-  ;; Scans every row in list l with ADC scores into a top-kr candidate list.
+  ;; Inserts (s . (id . row)) into an ascending top-kr candidate list ordered by (s, id).
+  (def- cand-insert-loop ((xs (list CandRow)) (s f64) (id i64) (row i64) (k i64) (n i64) (acc (list CandRow))
+                          (done bool)) -> (list CandRow)
+    (cond
+      ((fx>= n k) (reverse acc))
+      ((and (null xs) done) (reverse acc))
+      ((null xs) (reverse (cons (cons s (cons id row)) acc)))
+      ((and (not done) (before-p s id (car (car xs)) (car (cdr (car xs)))))
+       (cand-insert-loop xs s id row k (fx+ n 1) (cons (cons s (cons id row)) acc) t))
+      (t (cand-insert-loop (cdr xs) s id row k (fx+ n 1) (cons (car xs) acc) done))))
+
+  ;; Strips row indices from ADC candidates when no exact re-ranking pass is requested.
+  (def- cands-to-scores ((xs (list CandRow)) (acc (list ScoreId))) -> (list ScoreId)
+    (if (null xs)
+      (reverse acc)
+      (cands-to-scores (cdr xs) (cons (cons (car (car xs)) (car (cdr (car xs)))) acc))))
+
+  ;; Scans every row in list l with ADC scores into a top-kr candidate list carrying exact row indices.
   (def- adc-scan-loop ((asg i64-vec) (codes i64-vec) (ids (? i64-vec)) (l i64) (i i64) (n i64) (pm i64)
-                       (lut f64-vec) (init f64) (kr i64) (metric sym) (bm (? u8-vec)) (acc (list ScoreId))) -> (list ScoreId)
+                       (lut f64-vec) (init f64) (kr i64) (metric sym) (bm (? u8-vec)) (acc (list CandRow))) -> (list CandRow)
     (cond
       ((fx>= i n) acc)
       ((and (fx= (i64-vec-ref asg i) l) (allowed-p bm (row-id ids i)))
        (let ((s (ann-raw-score (adc-loop codes i pm lut 0 init) metric)))
-         (adc-scan-loop asg codes ids l (fx+ i 1) n pm lut init kr metric bm (topk-insert acc s (row-id ids i) kr))))
+         (adc-scan-loop asg codes ids l (fx+ i 1) n pm lut init kr metric bm
+                        (cand-insert-loop acc s (row-id ids i) i kr 0 nil nil))))
       (t
        (adc-scan-loop asg codes ids l (fx+ i 1) n pm lut init kr metric bm acc))))
 
@@ -616,7 +703,7 @@
   ;; Accumulates ADC candidates over the probed (score . list) cells.
   (def- probe-adc-loop ((probes (list ScoreId)) (q f32-vec) (qo i64) (cent f32-vec) (cb f32-vec) (asg i64-vec)
                         (codes i64-vec) (ids (? i64-vec)) (n i64) (d i64) (pm i64) (kr i64) (metric sym)
-                        (bm (? u8-vec)) (lut-ip f64-vec) (acc (list ScoreId))) -> (list ScoreId)
+                        (bm (? u8-vec)) (lut-ip f64-vec) (acc (list CandRow))) -> (list CandRow)
     (if (null probes)
       acc
       (let* ((l (cdr (car probes)))
@@ -626,22 +713,16 @@
         (probe-adc-loop (cdr probes) q qo cent cb asg codes ids n d pm kr metric bm lut-ip
                         (adc-scan-loop asg codes ids l 0 n pm lut init kr metric bm acc)))))
 
-  ;; Finds the row index holding id (first match), or -1.
-  (def- find-row-loop ((ids (? i64-vec)) (id i64) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (row-id ids i) id) i)
-      (t (find-row-loop ids id (fx+ i 1) n))))
-
-  ;; Re-ranks candidates exactly from the stored raw rows of x.
-  (def- rerank-loop ((cands (list ScoreId)) (x f32-vec) (ids (? i64-vec)) (n i64) (q f32-vec) (qo i64) (d i64)
+  ;; Re-ranks candidates directly from their stored row indices in x, matching daemon parity even on duplicate IDs.
+  (def- rerank-loop ((cands (list CandRow)) (x f32-vec) (q f32-vec) (qo i64) (d i64)
                      (k i64) (metric sym) (acc (list ScoreId))) -> (list ScoreId)
     (if (null cands)
       acc
-      (let* ((id (cdr (car cands)))
-             (row (find-row-loop ids id 0 n))
+      (let* ((pair (cdr (car cands)))
+             (id (car pair))
+             (row (cdr pair))
              (s (ann-raw-score (ann-seq-raw q qo x (fx* row d) d metric) metric)))
-        (rerank-loop (cdr cands) x ids n q qo d k metric (topk-insert acc s id k)))))
+        (rerank-loop (cdr cands) x q qo d k metric (topk-insert acc s id k)))))
 
   ;; Query loop for the IVF-PQ reference; returns rows in query order.
   (def- ivfpq-query-loop ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (cent f32-vec) (nlist i64) (cb f32-vec)
@@ -655,7 +736,7 @@
              (lut-ip (if (eq metric 'ip) (make-lut (slice-row q qo d) cb pm (fx/ d pm) 'ip) (f64-vec-from-list (list 0.0))))
              (kr (if (fx> rerank k) rerank k))
              (cands (probe-adc-loop probes q qo cent cb asg codes ids n d pm (if (fx> rerank 0) kr k) metric bm lut-ip nil))
-             (row (if (fx> rerank 0) (rerank-loop cands x ids n q qo d k metric nil) cands)))
+             (row (if (fx> rerank 0) (rerank-loop cands x q qo d k metric nil) (cands-to-scores cands nil))))
         (ivfpq-query-loop x n d ids cent nlist cb pm asg codes q nq k nprobe rerank metric bm (fx+ qi 1)
                           (cons row acc)))))
 
@@ -664,9 +745,18 @@
   (def ann-ivfpq-topk ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (cent f32-vec) (nlist i64) (cb f32-vec)
                        (pm i64) (q f32-vec) (nq i64) (k i64) (nprobe i64) (rerank i64) (metric sym)
                        (bm (? u8-vec))) -> (pair f64-vec i64-vec)
-    (let ((enc (ann-pq-encode x n d cent nlist cb pm metric)))
-      (pack-rows (ivfpq-query-loop x n d ids cent nlist cb pm (car enc) (cdr enc) q nq k nprobe rerank metric bm 0 nil)
-                 nq k metric)))
+    (if (or (fx< nlist 1) (fx< nprobe 0) (fx< rerank 0))
+      (error "ann-ivfpq-topk: needs nlist >= 1, nprobe >= 0, rerank >= 0")
+      (progn
+        (check-pq-dims "ann-ivfpq-topk" d pm cb)
+        (check-topk-dims "ann-ivfpq-topk" nq k)
+        (check-f32-rows "ann-ivfpq-topk" "x" x n d)
+        (check-f32-rows "ann-ivfpq-topk" "cent" cent nlist d)
+        (check-f32-rows "ann-ivfpq-topk" "q" q nq d)
+        (check-ids-len "ann-ivfpq-topk" ids n)
+        (let ((enc (ann-pq-encode x n d cent nlist cb pm metric)))
+          (pack-rows (ivfpq-query-loop x n d ids cent nlist cb pm (car enc) (cdr enc) q nq k nprobe rerank metric bm 0 nil)
+                     nq k metric)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Filters and retrieval metrics
@@ -681,11 +771,12 @@
            (bitmap-loop (cdr ids) nbits
                         (u8-vec-set bm byte-i (fxor (u8-vec-ref bm byte-i) (fxshl 1 (fxand (car ids) 7)))))))))
 
-  ;; Builds an allowed-id bitmap (FAISS IDSelectorBitmap layout) covering ids [0, nbits).
+  ;; Builds an allowed-id bitmap (FAISS IDSelectorBitmap layout) covering ids [0, nbits) without ceil overflow.
   (def ann-bitmap-from-ids ((ids (list i64)) (nbits i64)) -> u8-vec
     (if (fx< nbits 0)
       (error "ann-bitmap-from-ids: nbits must be non-negative")
-      (let (((bm !u8-vec) (u8-vec-make (fx/ (fx+ nbits 7) 8) 0)))
+      (let* ((nbytes (fx+ (fxshr nbits 3) (if (fx= (fxand nbits 7) 0) 0 1)))
+             ((bm !u8-vec) (u8-vec-make nbytes 0)))
         (bitmap-loop ids nbits bm))))
 
   ;; True when v appears in row [ro, ro+k) of labels.

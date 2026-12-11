@@ -260,7 +260,10 @@
                     (err "json: invalid exponent in number")
                     (let ((tok (sub raw start p4)))
                       (if (or has-frac has-exp)
-                        (ok (cons (f64 tok) p4))
+                        (let ((fv (f64 tok)))
+                          (if (num/f64-finite-p fv)
+                            (ok (cons fv p4))
+                            (err "json: non-finite floating-point number")))
                         (let ((iv (s/parse-int-strict tok)))
                           (if (null iv)
                             (err "json: integer overflow or invalid integer")
@@ -537,6 +540,7 @@
   ;; Converts an Alien scalar value to i64 for integer/bool encoding.
   (def- val-to-i64 ((v any)) -> i64
     (cond
+      ((f64p v) (f64->int v))
       ((numberp v) v)
       ((eq v t) 1)
       (t 0)))
@@ -1318,16 +1322,20 @@
                       (if (not (ok-p oenc))
                         oenc
                         (let* ((gen-name (cat "ckpt-" (str step)))
-                               (gen-dir (sh/path-join dir gen-name)))
+                               (gen-dir (sh/path-join dir gen-name))
+                               (manifest-path (sh/path-join dir "latest.manifest")))
                           (cond
+                            ((sh/symlink-p dir)
+                             (err (cat "ckpt-save-resumable: checkpoint directory cannot be a symlink: " dir)))
                             ((not (sh/mkdir-p dir))
                              (err (cat "ckpt-save-resumable: failed to create directory " dir)))
+                            ((or (sh/symlink-p manifest-path) (sh/dir-p manifest-path))
+                             (err (cat "ckpt-save-resumable: latest.manifest cannot be a symlink or directory: " manifest-path)))
                             ((or (sh/exists-p gen-dir) (sh/symlink-p gen-dir))
                              (err (cat "ckpt-save-resumable: generation directory already exists: " gen-dir)))
                             (t
                              (let* ((tmp-name (cat ".tmp-ckpt-" (cat (str step) (cat "-" (sh/rand-hex 8)))))
                                     (tmp-dir (sh/path-join dir tmp-name))
-                                    (manifest-path (sh/path-join dir "latest.manifest"))
                                     (meta-json (resumable-meta-json step opt-step (car rng-key) (cdr rng-key) data-offset)))
                                (if (or (sh/exists-p tmp-dir) (sh/symlink-p tmp-dir) (not (sh/mkdir-p tmp-dir)))
                                  (err (cat "ckpt-save-resumable: failed to create temp directory " tmp-dir))
@@ -1368,8 +1376,8 @@
   ;; Loads the latest resumable checkpoint from dir using latest.manifest, weights, optim, and meta.json.
   (def ckpt-load-resumable ((dir str)) -> (pair sym any) (!fs-ro !try)
     (let ((manifest-path (sh/path-join dir "latest.manifest")))
-      (if (sh/symlink-p manifest-path)
-        (err "ckpt-load-resumable: latest.manifest cannot be a symlink")
+      (if (or (sh/symlink-p dir) (sh/symlink-p manifest-path))
+        (err "ckpt-load-resumable: checkpoint directory and latest.manifest cannot be symlinks")
         (let ((mm (xa-try (lambda () (mmap-file manifest-path)))))
           (if (not (and (vecp mm) (eq (at mm 0) 'ok)))
             (err (cat "ckpt-load-resumable: failed to read " manifest-path))
@@ -1424,6 +1432,8 @@
                                               (err "ckpt-load-resumable: meta.json numeric fields must be exact 61-bit integers"))
                                              ((or (fx< st 0) (fx< ost 0))
                                               (err "ckpt-load-resumable: step and opt_step must be non-negative"))
+                                             ((not (equal gen-name (cat "ckpt-" (str st))))
+                                              (err "ckpt-load-resumable: meta.json step does not match generation directory"))
                                              (t
                                               (let* ((params (car (cdr wres)))
                                                      (opt-all (car (cdr ores)))

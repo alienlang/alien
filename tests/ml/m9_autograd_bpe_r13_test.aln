@@ -288,7 +288,17 @@
     (assert-eq "out-of-order map matches reference" (ref-encode-all late-tok texts nil)
                (bpe-encode-all late-tok texts nil))
     (assert-eq "duplicate-rank map matches reference" (ref-encode-all dup-tok texts nil)
-               (bpe-encode-all dup-tok texts nil)))
+               (bpe-encode-all dup-tok texts nil))
+    ;; Hand-built maps with ranks overflowing 61-bit token IDs must error cleanly on both bucket and fallback paths.
+    (let* ((ovf (put (map) (cons 65 66) 1152921504606846975))
+           (ovf-tok (bpe/make-bpetokenizer (bpe/bpetokenizer-vocab base) (bpe/bpetokenizer-inv-vocab base) ovf 256 256))
+           (ovf-fb (put ovf (cons 67 68) 1152921504606846975))
+           (ovf-fb-tok (bpe/make-bpetokenizer (bpe/bpetokenizer-vocab base) (bpe/bpetokenizer-inv-vocab base)
+                                              ovf-fb 256 256)))
+      (assert-throws "rank overflow rejected on bucket path" "overflows 61-bit"
+                     (xa-try (lambda () (bpe/bpe-encode ovf-tok "AB"))))
+      (assert-throws "rank overflow rejected on reference fallback" "overflows 61-bit"
+                     (xa-try (lambda () (bpe/bpe-encode ovf-fb-tok "ABCD"))))))
   ;; Degenerate inputs.
   (let ((tok (bpe/bpe-train "hello hello hello" 5)))
     (assert-eq "empty encode" nil (bpe/bpe-encode tok ""))

@@ -857,7 +857,7 @@
             ,@binds)
        (accum-grad-known grads coll-p (car inputs) (fast-bop 'mul dt sh dout ,deriv))))
 
-  ;; Emit the NaN-propagating VJP of elementwise max (cmp gt) or min (cmp lt), splitting ties evenly.
+  ;; Emit the NaN-propagating VJP of elementwise max (cmp gt) or min (cmp lt), splitting ties evenly without 0*inf NaN.
   (defmacro minmax-vjp (cmp)
     `(let* ((a (car inputs))
             (b (car (cdr inputs)))
@@ -872,17 +872,14 @@
                 (nan-a (fast-bop 'ne 'bool sh a a))
                 (nan-b (fast-bop 'ne 'bool sh b b))
                 (nan-t (expand-scalar (ten/tensor-full '() dt (f64/ 0.0 0.0)) sh))
-                (half (pool-scalar half sh))
-                (one (pool-scalar one sh))
+                (half-d (fast-bop 'mul dt sh dout (pool-scalar half sh)))
                 (zero (pool-scalar zero sh))
-                (wa (fast-where dt sh eq-ab half (fast-where dt sh win-ab one zero)))
                 ((g1 (!map any ten/Tensor))
                  (accum-when a-act grads a
-                             (let ((da0 (fast-bop 'mul dt sh dout wa)))
+                             (let ((da0 (fast-where dt sh eq-ab half-d (fast-where dt sh win-ab dout zero))))
                                (fast-where dt sh nan-a nan-t (fast-where dt sh nan-b nan-t da0))))))
            (accum-when b-act g1 b
-                       (let* ((wb (fast-bop 'sub dt sh one wa))
-                              (db0 (fast-bop 'mul dt sh dout wb)))
+                       (let ((db0 (fast-where dt sh eq-ab half-d (fast-where dt sh win-ab zero dout))))
                          (fast-where dt sh nan-a nan-t (fast-where dt sh nan-b nan-t db0))))))))
 
   ;; Returns t iff list xs has at least k elements.
@@ -1180,22 +1177,21 @@
                                         (fast-where dt xsh (fast-bop 'gt 'bool xsh x z) pos1 z)))))
       (accum-grad-known grads coll-p x (fast-bop 'mul dt xsh dout sgn))))
 
-  ;; Splits the reduction cotangent evenly among inputs tied for the maximum.
+  ;; Splits the reduction cotangent evenly among tied maxima without 0*inf NaN leakage, preserving NaN inputs.
   (def- vjp-reduce-max ((out ten/Tensor) (inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor)
-                       (coll-p bool) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
+                       (coll-p bool) (dt0 sym) (cpool (? vec)) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
     (let* ((dt (ten/tensor-dtype out))
            (x (car inputs))
            (xsh (ten/tensor-shape x))
            (ax (car attrs))
            (kd (car (cdr attrs)))
-           (out-kd (if (or (null ax) kd) out (ten/t-unsqueeze out ax)))
-           (dout-kd (if (or (null ax) kd) dout (ten/t-unsqueeze dout ax)))
-           (out-exp (ten/t-expand out-kd xsh))
-           (dout-exp (ten/t-expand dout-kd xsh))
-           (mask (ops/t-cast (fast-bop 'eq 'bool xsh x out-exp) dt))
-           (cnt (if (null ax) (ops/t-sum mask nil nil) (ops/t-sum mask ax t)))
-           (dx (fast-bop 'div dt xsh (fast-bop 'mul dt xsh dout-exp mask) (ten/t-expand cnt xsh))))
-      (accum-grad-known grads coll-p x dx)))
+           (out-exp (ten/t-expand (if (or (null ax) kd) out (ten/t-unsqueeze out ax)) xsh))
+           (dout-exp (ten/t-expand (if (or (null ax) kd) dout (ten/t-unsqueeze dout ax)) xsh))
+           (eq-mask (fast-bop 'eq 'bool xsh x out-exp))
+           (cnt (if (null ax) (ops/t-sum (ops/t-cast eq-mask dt) nil nil) (ops/t-sum (ops/t-cast eq-mask dt) ax t)))
+           (scaled (fast-bop 'div dt xsh dout-exp (ten/t-expand cnt xsh)))
+           (miss (fast-where dt xsh (fast-bop 'ne 'bool xsh out-exp out-exp) out-exp (pool-scalar zero xsh))))
+      (accum-grad-known grads coll-p x (fast-where dt xsh eq-mask scaled miss))))
 
   ;; Pulls back both operands with domain-aware derivatives and exponent-first accumulation.
   (def- vjp-pow ((out ten/Tensor) (inputs (list ten/Tensor)) (dout ten/Tensor) (active any)
@@ -1405,7 +1401,7 @@
       (permute
        (accum-grad-known grads coll-p (car inputs) (ten/t-permute dout (invert-perm (car attrs)))))
       (reduce-max
-       (vjp-reduce-max out inputs attrs dout coll-p grads))
+       (vjp-reduce-max out inputs attrs dout coll-p dt0 cpool grads))
       (gather
        (let ((table (car inputs)))
          (accum-active grads table (index/gather-cotangent table (cadr inputs) dout))))
