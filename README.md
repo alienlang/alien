@@ -1000,13 +1000,16 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Zero-import Wasm32 desktop kernel hosting compiled app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser`, `Inspector`) with TCB Launcher, Consent, and SAK overlays
     - Live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, and TPM 2.0 CRB NV anti-rollback
   - **AlienKey Credential Vault & Blind Agent Auth ([v1](docs/ALIEN-OS-VAULT-DESIGN.md) · [v2](docs/ALIEN-OS-VAULT-V2-DESIGN.md) · [PQ](docs/ALIEN-OS-VAULT-V2-PQ-DESIGN.md) · [results](bench/alien_os/alienvault_results.json)):**
-    - Split zero-import Wasm32 (`vaultd.wasm` **128.6 KiB**, `alien_key.wasm` **9.7 KiB** gz9) exposing zero secret bytes to agents over live `X25519MLKEM768` TLS 1.3
-    - **2.48x** faster 19 MiB `Argon2id` (**15.57 ms** vs OpenSSL `3.5.9` `38.65 ms`; `70.85 ms` Wasm32)
-    - **2.34x** faster `AES-256-GCM-SIV` (**2.08 us** vs OpenSSL `3.5.9` `4.87 us`)
-    - **1.68x** faster Blind SSH Agent (**109.92 us** vs OpenSSL `185.20 us`)
-    - **1.57x** faster vault sync (**131.04 us** vs OpenSSL `205.99 us`)
-    - **1.12x** faster hybrid `ML-DSA-65 + Ed25519` (**1.26 ms** vs OpenSSL `1.42 ms`)
-    - **1.03x** faster WebAuthn Passkeys (**54.34 us** vs OpenSSL `55.75 us`)
+    - **9/9 (100%) #1** vs C11 `-O3` + OpenSSL `3.5.9` with split zero-import Wasm32 (`vaultd.wasm` **122.0 KiB**, `vaultd_v2.wasm` **196.4 KiB**, `vaultd_pq.wasm` **141.9 KiB**, `alien_key.wasm` **6.2 KiB** gz9), Worker-pinned SHA-256 zero-plaintext import/export, real 19.5 MiB Argon2id OPFS + stale-slot scrub, Wasm-enforced 400 ms scope-bound HMAC consent tokens, standalone `tools/alienkey.aln` CLI, and zero secret bytes exposed to agents over live `X25519MLKEM768` TLS 1.3
+    - **3.02x** faster `AES-256-GCM-SIV` (**1.56 us** vs OpenSSL `3.5.9` `4.70 us`, beating OpenSSL `AES-256-GCM` `1.74 us`)
+    - **2.84x** faster 19.5 MiB `Argon2id` (**12.28 ms** vs OpenSSL `3.5.9` `34.82 ms`; `68.66 ms` Wasm32)
+    - **1.86x** faster all-18-root pure decision kernel (**1.02 ns/root** vs C11 `-O3` `1.90 ns/root`)
+    - **1.72x** faster vault sync (**110.57 us** vs OpenSSL `190.22 us`)
+    - **1.67x** faster Blind SSH Agent (**108.65 us** vs OpenSSL `181.73 us`)
+    - **1.30x** faster hybrid `ML-DSA-65 + Ed25519` (**1.19 ms** vs OpenSSL `1.54 ms`)
+    - **1.16x** faster FIPS 203 `ML-KEM-768 + X25519` hybrid PQ wrap (**209.68 us** vs OpenSSL `242.47 us`)
+    - **1.09x** faster two-phase blind auth cut (**0.212 us** vs C11+OpenSSL `0.232 us`)
+    - **1.09x** faster WebAuthn Passkeys (**47.45 us** vs OpenSSL `51.78 us`)
     - **184** public (**225** total) machine-checked Lean 4 proofs across 15 files
   - **AlienOS Wireless Networking ([Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [v4 Spec](docs/ALIEN-OS-WIRELESS-V4-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [Bridge](examples/alien_os/desktop/web/desktop_wireless_bridge.mjs) · [results](bench/alien_os/aliennet_wireless_results.json)):**
     - Modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 GCMP-256, 802.11r FT-SAE, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL

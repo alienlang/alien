@@ -1296,8 +1296,10 @@
 
         ((and (equal opstr "h.refine") (stringp d0) (pairp args))
          (let ((cv (xa-air-opt-h-resolve-cval (car args) cval-m)))
-           (xa-air-opt-h-cfold-insts insts (fx+ i 1) n
-             (if (eq (car cv) 'vec) (put cval-m d0 cv) cval-m) cb1-m (cons ins acc) chg)))
+           (if (and (pairp cv) (eq (car cv) 'fix) (null attrs))
+             (xa-air-opt-h-cfold-insts insts (fx+ i 1) n (put cval-m d0 cv) cb1-m
+               (cons (xa-air-mk-inst dsts "h.const" (list (list 'imm-i (cdr cv))) (list "fix") src nil) acc) t)
+             (xa-air-opt-h-cfold-insts insts (fx+ i 1) n (if (not (null cv)) (put cval-m d0 cv) cval-m) cb1-m (cons ins acc) chg))))
 
         ((and (stringp d0) (pairp args)
               (or (equal opstr "h.vec.len") (equal opstr "h.vec.ref")))
@@ -2617,56 +2619,53 @@
       (xa-air-opt-h-tc-devirt-fns-loop (cdr fns) orig cand-map
         (cons nfn acc) (or chg (not (eq nfn fn)))))))
 
-;; Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-;; tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
-;; become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
-;; actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
+;; At -O2 (`loop-opt`), fold + simplify single-pred block params/merges on changed functions.
+(def- xa-air-opt-h-inline-fold-one (fn)
+  (let* ((f1 (xa-air-opt-h-fn-with-literals fn nil)) (bs (xa-air-fn-blocks f1)) (nb (vec-len bs)))
+    (if (or (fx<= nb 1) (xa-air-opt-has-handler-p bs 0 nb)) f1
+      (let ((sc (xa-air-opt-l-simp-cfg-core bs bs (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1) nil nil t)))
+        (if (null (nth 2 sc)) f1 (xa-air-opt-h-fn-with-literals (xa-air-opt-rebuild-fn-bi f1 (nth 0 sc) (nth 1 sc)) nil))))))
+
+(def- xa-air-opt-h-inline-fold-o2 (old new acc chg)
+  (if (or (null old) (null new)) (if chg (reverse acc) nil)
+    (let* ((f0 (car old)) (f1 (car new))
+           (nf (if (and (not (eq f0 f1)) (xa-air-ipa-loop-opt-p f1)) (xa-air-opt-h-inline-fold-one f1) f1)))
+      (xa-air-opt-h-inline-fold-o2 (cdr old) (cdr new) (cons nf acc) (or chg (not (eq nf f1)))))))
+
+;; Bounded multi-pass AIR-H local inlining loop (2 passes at -O1, up to 4 with inter-pass fold at -O2).
+(def- xa-air-opt-h-inline-pass-loop (funcs data-kinds rets-map cand-map rem)
+  (if (or (fx<= rem 0) (fx= (map-len cand-map) 0)) funcs
+    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
+           (cand-map2 (if (eq devirt-fns funcs) cand-map (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
+           (fix-m (if (xa-air-opt-h-mv-cands-p (map-keys cand-map2) cand-map2)
+                    (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)))
+           (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 fix-m nil nil)))
+      (if (or (eq pass1 devirt-fns) (fx<= rem 1)) pass1
+        (let* ((p1f0 (xa-air-opt-h-inline-fold-o2 devirt-fns pass1 nil nil)) (pass1b (if (null p1f0) pass1 p1f0))
+               (cand-next (xa-air-opt-h-inline-update-cands devirt-fns pass1b data-kinds rets-map cand-map2)))
+          (xa-air-opt-h-inline-pass-loop pass1b data-kinds rets-map cand-next (fx- rem 1)))))))
+
 (def xa-air-opt-h-inline-local-fns (funcs data-kinds)
   (let* ((rets-map (xa-air-opt-h-inline-build-rets-map funcs (map)))
          (cand-map (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))))
-    (if (fx= (map-len cand-map) 0)
-      funcs
-      (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
-             (cand-map2 (if (eq devirt-fns funcs) cand-map
-                          (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
-             (fix-m1 (if (xa-air-opt-h-mv-cands-p (map-keys cand-map2) cand-map2)
-                       (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil))
-                       (map)))
-             (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 fix-m1 nil nil)))
-        (if (eq pass1 devirt-fns)
-          pass1
-          (let* ((cand-p1 (xa-air-opt-h-inline-update-cands devirt-fns pass1 data-kinds rets-map cand-map2))
-                 (devirt2 (if (fx= (map-len cand-p1) 0) pass1
-                            (xa-air-opt-par-tc-devirt-fns pass1 pass1 cand-p1)))
-                 (cand-map3 (if (eq devirt2 pass1) cand-p1
-                              (xa-air-opt-h-inline-update-cands pass1 devirt2 data-kinds rets-map cand-p1)))
-                 (fix-m2 (if (xa-air-opt-h-mv-cands-p (map-keys cand-map3) cand-map3)
-                           (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt2 nil))
-                           (map))))
-            (if (fx= (map-len cand-map3) 0)
-              devirt2
-              (xa-air-opt-h-inline-fns-loop devirt2 devirt2 cand-map3 fix-m2 nil nil))))))))
+    (xa-air-opt-h-inline-pass-loop funcs data-kinds rets-map cand-map (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2))))
 
 ;; Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 (def xa-air-opt-h-known-clo-origin (opnd caller)
-  (if (not (eq (xa-air-v-op-tag opnd) 'var))
-    nil
+  (if (not (eq (xa-air-v-op-tag opnd) 'var)) nil
     (let ((ve (get (xa-air-fn-valtbl caller) (xa-air-v-op-arg1 opnd))))
-      (if (or (null ve) (not (equal (nth 5 ve) "h.clo.new")))
-        nil
+      (if (or (null ve) (not (equal (nth 5 ve) "h.clo.new"))) nil
         (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks caller) (nth 3 ve))) (nth 4 ve))))))
 
 ;; Recognize the fixed-arity, capture-free, scalar closure ABI that is interchangeable with a direct call.
 (def xa-air-opt-h-known-clo-call (args caller targets)
   (let* ((origin (xa-air-opt-h-known-clo-origin (car args) caller))
          (ca (if (null origin) nil (xa-air-inst-args origin))))
-    (if (or (null ca) (pairp (cdr ca)))
-      nil
+    (if (or (null ca) (pairp (cdr ca))) nil
       (let ((callee (get targets (xa-air-v-callee-name ca))))
         (if (and (not (null callee))
                  (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params callee) (xa-air-fn-valtbl caller)))
-          (cons (car ca) (cdr args))
-          nil)))))
+          (cons (car ca) (cdr args)) nil)))))
 
 ;; Keep only semantic-free dynamic call attributes; never bypass an explicit noinline or effect override.
 (def xa-air-opt-h-known-clo-attrs-p (attrs)
