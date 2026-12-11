@@ -308,6 +308,7 @@
     (list 'lbl "rt_proc_lock") (list 'u64 0)
     (list 'lbl "rt_proc_generation") (list 'u64 0)
     (list 'lbl "rt_rl_stdin_poison") (list 'u64 0)
+    (list 'lbl "rt_media_hw_flags") (list 'u64 0)
     (list 'lbl "rt_proc_tab") (list 'zeros 2048) (list 'lbl "rt_mmap_tab") (list 'zeros 8208) (list 'lbl "rt_uring_tab") (list 'zeros 8208)
     (list 'lbl "rt_opt_sbworker") (list 'u64 0)
     (list 'lbl "a64_opt_call_cstr") (list 'u64 0)

@@ -1432,7 +1432,7 @@ Pure (`--caps none`) Castagnoli CRC32C, IEEE 802.3 CRC-32, and RFC 1950 Adler-32
   - **Cap:** `pure`
   - **Description:** Combine two canonical RFC 1950 Adler-32 checksums where `adler2` is the suffix checksum of `len2 >= 0` bytes computed from seed `1`, returning `i64` (rejects non-canonical states and negative `len2`).
 - **Hardware acceleration control (`ALIEN_NO_HW_MEDIA`):**
-  - On Linux and Android x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the SIMD/PMULL/PCLMULQDQ checksum leaves and forces the portable fallbacks; setting `ALIEN_NO_HW_MEDIA=2` on x86-64 disables only the AVX2 Adler-32 leaf to exercise SSSE3. Windows uses the portable path and Apple targets ignore this variable.
+  - On Linux and Android x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the SIMD/PMULL/PCLMULQDQ/VPCLMULQDQ checksum leaves and forces the portable fallbacks; setting `ALIEN_NO_HW_MEDIA=2` on x86-64 disables AVX2 and VPCLMULQDQ leaves (bits 2 and 4) to exercise SSSE3 and 128-bit SSE PCLMULQDQ; setting `ALIEN_NO_HW_MEDIA=3` on x86-64 disables only the 256-bit VPCLMULQDQ leaf (bit 4) while keeping AVX2 and 128-bit PCLMULQDQ enabled. Windows uses the portable path and Apple targets ignore this variable.
 - **`bytes-find-byte-in`:**
   - **Signature:** `(bytes-find-byte-in s start end ch)`
   - **Cap:** `pure`
