@@ -519,7 +519,7 @@ pub fn xa_dwa_ffi_scan_saves(s: Val, off: Val, fnlen: Val, p: Val, fsz: Val, gma
             let so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)));
             let s1 = al_wrap((fsz - so));
             let s2 = al_wrap((fsz - al_wrap((so + 8))));
-            if ((s2 > 0) && ((s1 & 7) == 0)) {
+            if ((so >= 0) && (s2 > 0) && ((s1 & 7) == 0)) {
                 xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, (gmask | (al_wrap((1 << (al_wrap((rt - 19)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 19)) & 63))))), fmask, cons(cons(p1, cons(rt2, s2)), cons(cons(p1, cons(rt, s1)), acc)))
             } else {
                 None
@@ -530,7 +530,7 @@ pub fn xa_dwa_ffi_scan_saves(s: Val, off: Val, fnlen: Val, p: Val, fsz: Val, gma
             let so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)));
             let s1 = al_wrap((fsz - so));
             let s2 = al_wrap((fsz - al_wrap((so + 8))));
-            if ((s2 > 0) && ((s1 & 7) == 0)) {
+            if ((so >= 0) && (s2 > 0) && ((s1 & 7) == 0)) {
                 xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, gmask, (fmask | (al_wrap((1 << (al_wrap((rt - 8)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 8)) & 63))))), cons(cons(p1, cons(al_wrap((64 + rt2)), s2)), cons(cons(p1, cons(al_wrap((64 + rt)), s1)), acc)))
             } else {
                 None
@@ -657,9 +657,17 @@ pub fn xa_dwa_ffi_fn_ops(s: Val, off: Val, fnlen: Val) -> Val {
                 let p1 = al_wrap((p0 + 4));
                 let o0 = xa_dwc_uleb(fsz, cons(14, xa_dwc_emit_advance((p1 >> 2), None)));
                 let r1 = xa_dwa_ffi_emit_saves(saves, p1, o0);
-                let r2 = xa_dwa_ffi_emit_loads(loads, head(r1), tail(r1));
                 let p_end = al_wrap((add_p + 4));
-                xa_dwc_uleb(0, cons(14, xa_dwc_emit_advance((al_wrap((p_end - head(r2))) >> 2), tail(r2))))
+                if (head(head(loads)) < head(r1)) {
+                    None
+                } else {
+                    let r2 = xa_dwa_ffi_emit_loads(loads, head(r1), tail(r1));
+                    if (p_end < head(r2)) {
+                        None
+                    } else {
+                        xa_dwc_uleb(0, cons(14, xa_dwc_emit_advance((al_wrap((p_end - head(r2))) >> 2), tail(r2))))
+                    }
+                }
             }
         }
     }

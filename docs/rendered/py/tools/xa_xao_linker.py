@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 4 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 3 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -12,10 +12,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
-    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -25,7 +25,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if (a is b or a == b) else None
+    return True if a == b else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -48,20 +48,13 @@ def xal_help_arg_p(cli_args: XalStrlist) -> bool:
     arg0 = al_list_head_or(cli_args, "")
     return (al_equal(arg0, "--help") or al_equal(arg0, "-h"))
 
-# Print full CLI help text covering usage and `-g` / `--debug-prefix-map` target parity.
-# local
-# !caps: !io
-def xal_print_help():
-    print(xal_usage_line())
-    return print("Debug info (-g/--debug-info, --debug-prefix-map OLD=NEW): supported on x86_64-linux, aarch64-linux (ELF64 with synced PT_LOAD/.bss sh_size, including --acr/--acr-coop), aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim (BSD .a + link plan, or macOS clang + dsymutil <out>.dSYM), and x86_64-pc-windows-msvc (COFF .lib + .win64-link.json); Apple Silicon and Win64 reject --acr/--acr-coop.")
-
 # Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main() -> int:
     argv = sys_argv()
     cli_args = (None if (argv is None) else tail(argv))
     if al_truthy(xal_help_arg_p(cli_args)):
-        xal_print_help()
+        print(xal_usage_line())
         return 0
     else:
         opts, perr = xal_parse_cli(cli_args, xal_default_cli_opts())
@@ -69,7 +62,7 @@ def xa_cli_main() -> int:
             print(("ERROR: " + perr))
             return 1
         elif al_eq(opts, sym("help")):
-            xal_print_help()
+            print(xal_usage_line())
             return 0
         elif (al_truthy(al_at(opts, 7)) and al_truthy(al_at(opts, 10))):
             print("ERROR: --verify-ir cannot be combined with --self-test")

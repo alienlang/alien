@@ -261,9 +261,9 @@ func xalParseCli(args XalStrlist, opts []any) any {
 		tgt := alAt(opts, 8)
 		if ((stringFind(tcm, "+dmap:", 0) >= 0) && (stringFind(tcm, "+dbg", 0) < 0)) {
 			return alValues(nil, "CLI error: --debug-prefix-map requires -g")
-		} else if ((!(alEqual(alVecGetOr(opts, 13, ""), ""))) &&
+		} else if ((stringFind(tcm, "+dbg", 0) >= 0) &&
 			(!(alEqual(tgt, "x86_64-linux") || alEqual(tgt, "aarch64-linux")))) {
-			return alValues(nil, alCat("CLI error: --acr / --acr-coop is not supported on --target ", tgt, " in alien-link"))
+			return alValues(nil, alCat("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", tgt))
 		} else {
 			return alValues(opts, nil)
 		}
@@ -4019,12 +4019,7 @@ func xalRunSelfTestAll(comp string) (any, any) {
 			return alOr(
 				xalStNameEscape(),
 				func() any {
-					return alOr(
-						xalStCacheChecks(),
-						func() any {
-							return alOr(xalStA64Tests(), func() any { return xalStDbgParity() })
-						},
-					)
+					return alOr(xalStCacheChecks(), func() any { return xalStA64Tests() })
 				},
 			)
 		},

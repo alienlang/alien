@@ -211,7 +211,7 @@ func xaDwlInvWalk(_ wl: Any?, _ fname: Any?, _ pnames: Any?, _ inv: Any?, _ mut:
             let args = expr.1
             if hn == "quote" {
                 return xaDwlInvWalk(rest, fname, pnames, inv, mut)
-            } else if hn == "setq" {
+            } else if (hn == "setq" || hn == "__xa_setq") {
                 let vs = ((pairp(args) && symbolp(args.0)) ? symbolToString(args.0) : nil)
                 let idx = ((vs != nil && !(sh.index(forKey: vs) != nil)) ? xaDwlParamIdx(vs, pnames, 0) : -1)
                 let bit = ((idx >= 0 && idx < 30) ? xaDwlBit(idx) : 0)
@@ -219,7 +219,7 @@ func xaDwlInvWalk(_ wl: Any?, _ fname: Any?, _ pnames: Any?, _ inv: Any?, _ mut:
                 let mut1 = mut | bit
                 let wl1 = (pairp(args) ? xaDwlInvPushExprs(args.1, sh, rest) : rest)
                 return xaDwlInvWalk(wl1, fname, pnames, inv1, mut1)
-            } else if hn == "let" {
+            } else if (hn == "let" || hn == "par-let") {
                 if pairp(args) {
                     let lr = xaDwlInvPushLet(args.0, sh, rest, sh)
                     let wl1 = xaDwlInvPushExprs(args.1, lr.1, lr.0)
@@ -242,7 +242,7 @@ func xaDwlInvWalk(_ wl: Any?, _ fname: Any?, _ pnames: Any?, _ inv: Any?, _ mut:
                 } else {
                     return xaDwlInvWalk(rest, fname, pnames, inv, mut)
                 }
-            } else if (hn == "mv-let" || hn == "multiple-value-bind") {
+            } else if (hn == "mv-let" || hn == "bind" || hn == "multiple-value-bind") {
                 if (pairp(args) && pairp(args.1)) {
                     let wl1 = ((cadr(args), sh), rest)
                     let wl2 = xaDwlInvPushExprs(cddr(args), xaDwlShAddList(args.0, sh), wl1)
@@ -787,14 +787,14 @@ func xaDwlA64FpMemOps(_ w: Any?, _ x16o: Any?, _ x17o: Any?, _ loadP: Any?) -> A
         if (w & 4292873216) == ((loadP != nil ? 4164943872 : 4160749568)) {
             let imm9 = (w >> 12) & 511
             let d = boff + ((imm9 >= 256 ? imm9 - 512 : imm9))
-            if rt < 31 {
+            if (!(loadP != nil) || rt < 31) {
                 return [(rt, d)]
             } else {
                 return nil
             }
         } else if (w & 4290772992) == ((loadP != nil ? 4181721088 : 4177526784)) {
             let d = boff + (8 * ((w >> 10) & 4095))
-            if rt < 31 {
+            if (!(loadP != nil) || rt < 31) {
                 return [(rt, d)]
             } else {
                 return nil
@@ -802,8 +802,8 @@ func xaDwlA64FpMemOps(_ w: Any?, _ x16o: Any?, _ x17o: Any?, _ loadP: Any?) -> A
         } else if (w & 4290772992) == ((loadP != nil ? 2839543808 : 2835349504)) {
             let imm7 = (w >> 15) & 127
             let d = boff + (8 * ((imm7 >= 64 ? imm7 - 128 : imm7)))
-            let a1 = (rt2 < 31 ? [(rt2, d + 8)] : nil)
-            if rt < 31 {
+            let a1 = ((!(loadP != nil) || rt2 < 31) ? [(rt2, d + 8)] : nil)
+            if (!(loadP != nil) || rt < 31) {
                 return ((rt, d), a1)
             } else {
                 return a1
@@ -967,7 +967,7 @@ func xaDwlApplySpills(_ mask: Any?, _ slots: Any?, _ spills: Any?) -> Any? {
         let r = sp.0
         let d = sp.1
         let s1 = xaDwlSlotKillRng(slots, d, d + 8, nil)
-        let s2 = (!((mask & xaDwlBit(r)) == 0) ? xaDwlSlotAdd(s1, d, nil) : s1)
+        let s2 = ((r >= 0 && r < 31 && !((mask & xaDwlBit(r)) == 0)) ? xaDwlSlotAdd(s1, d, nil) : s1)
         return xaDwlApplySpills(mask, s2, spills.1)
     }
 }
