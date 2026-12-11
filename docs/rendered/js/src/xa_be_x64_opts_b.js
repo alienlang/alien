@@ -5991,7 +5991,7 @@ function xaBeX64CompactRawFrame(ir, airFn, fr, noguardP, hasFpGetP) {
         }
       })()
   );
-  return xaBeX64UarchPost(res, fr, hasFpGetP);
+  return xaBeX64UarchPost(xaBeX64PpAddJccPass(res), fr, hasFpGetP);
 }
 
 /**

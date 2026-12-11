@@ -4183,21 +4183,7 @@ func xaAirOptLoopFactor(lp any, iv any, fx any) any {
 		blocks,
 		[]any{nil, nil, nil},
 	)
-	if ((xaListLen(bids) > 4) ||
-		(n > 16) ||
-		alTruthy(nth(0, sum)) ||
-		alTruthy(nth(1, sum)) ||
-		alTruthy(nth(2, sum))) {
-		return 0
-	} else if (!(alTruthy(xaAirOptLoopNoColdP(bids, blocks)))) {
-		return 0
-	} else if (!(alTruthy(xaAirOptLoopClosedP(bids, alVecRef(lp, 0), alVecRef(lp, 1), blocks, alVecRef(fx, 1))))) {
-		return 0
-	} else if (n <= 10) {
-		return 4
-	} else {
-		return 2
-	}
+	return xaWordLoopUnrollFactor(bids, blocks, n, sum, lp, fx)
 }
 
 // Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
@@ -4222,7 +4208,20 @@ func xaAirOptLoopUnrollCopy(cl any, nextHn any, lp any, iv any, fx any, lm any, 
 		func() any { if alTruthy(alVecRef(iv, 11)) { return 2 }; return 1 }(),
 		xaAirTermArgs(xaAirBlkTerm(hb)),
 	)
-	hb2 := func() any { if (cu == nil) { return xaAirOptLoopWith(hb, xaAirBlkInsts(hb), xaAirOptLoopJump(tref)) }; return xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu) }()
+	hb2 := func() any {
+		if (cu == nil) {
+			return xaAirMkBlk(
+				-1,
+				xaAirBlkName(hb),
+				xaWordLoopStripRangeParams(xaAirBlkParams(hb), nil),
+				xaAirBlkInsts(hb),
+				xaAirOptLoopJump(tref),
+				xaAirBlkAttrs(hb),
+			)
+		} else {
+			return xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu)
+		}
+	}()
 	b0 := xaAirOptLoopReplaceNamed(alVecRef(cl, 0), hn, hb2, nil)
 	b1 := func() any { if (cu == nil) { return b0 }; return xaAirOptLoopMoveTick(b0, hn, nth(1, tref)) }()
 	lb := xaAirOptLoopFindNamed(b1, ln)
@@ -4840,7 +4839,9 @@ func xaAirOptLoopPhases(fn any) any {
 		6,
 		func() any { if alEq(f0, fn) { return alCons(fn, fx0) }; return nil }(),
 	)
-	f1 := func() any { if (nth(2, p1) > 0) { return xaAirOptLFnCore(nth(0, p1)) }; return nth(0, p1) }()
+	f1a := func() any { if (nth(2, p1) > 0) { return xaAirOptLFnCore(nth(0, p1)) }; return nth(0, p1) }()
+	f1b := func() any { if (nth(2, p1) > 0) { return xaWordLBceSarFn(f1a) }; return f1a }()
+	f1 := func() any { if alEq(f1b, f1a) { return f1a }; return xaAirOptLFnCore(f1b) }()
 	noVec := xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
 	pv := func() any { if alTruthy(noVec) { return []any{f1, nth(1, p1), nth(2, p1)} }; return xaAirOptLoopVecPhase(f1, nth(1, p1), nth(2, p1), 4) }()
 	vd := (nth(2, pv) > nth(2, p1))
@@ -4873,7 +4874,7 @@ func xaAirOptLoopFn(fn any) any {
 		if (nth(1, r) == 0) {
 			return fn
 		} else {
-			return xaAirOptLicmFn(xaAirOptLFnCore(nth(0, r)))
+			return xaWordLoopPostOpt(nth(0, r))
 		}
 	}
 }

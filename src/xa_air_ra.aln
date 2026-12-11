@@ -999,7 +999,8 @@
   (or (equal opstr "l.add") (equal opstr "l.sub") (equal opstr "l.and")
       (equal opstr "l.or") (equal opstr "l.xor") (equal opstr "l.shl")
       (equal opstr "l.shr") (equal opstr "l.sar") (equal opstr "l.add.ovf")
-      (equal opstr "l.sub.ovf") (equal opstr "h.fx.add") (equal opstr "h.fx.sub")
+      (equal opstr "l.sub.ovf") (equal opstr "l.add.c") (equal opstr "l.sub.c")
+      (equal opstr "h.fx.add") (equal opstr "h.fx.sub")
       (equal opstr "h.fx.and") (equal opstr "h.fx.or") (equal opstr "h.fx.xor")
       (equal opstr "l.fadd") (equal opstr "l.fsub") (equal opstr "l.fmul")
       (equal opstr "l.fdiv") (equal opstr "l.fmin") (equal opstr "l.fmax")))
@@ -1781,8 +1782,8 @@
 ;;; entry reaches through a loop, and that reads a raw value from outside the exit region after its first call, gains:
 ;;; a block a path reaches around the loop also runs on that path, a value computed after the loop would just trade a
 ;;; callee-saved register for the save traffic, and a `val` already has callee-saved root registers. That traffic grows
-;;; with every further call a value crosses, so only such blocks are marked, and only when they hold at most two calls
-;;; in all. Blocks that can reach a loop are left
+;;; with every further call a value crosses, so only such blocks are marked, and only when they hold at most 24 calls
+;;; in all (enough for multi-accumulator u64/f64 loops that box and merge lanes once on exit). Blocks that can reach a loop are left
 ;;; alone, as are functions with handlers or catch or arena regions (which never form cold safepoints).
 
 ;; Block indices named by the `blk-ref` and `sw-arm` operands of `args` (`bm`: block name -> index), consed onto `acc`.
@@ -2008,7 +2009,7 @@
     (or (and (equal nm "x86-64") (xa-air-ra-tgt-is-pinned-p target "r12")) (equal nm "aarch64"))))
 
 ;; `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-;; (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+;; (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 ;; handler, catch or arena region.
 (def xa-air-ra-xc-mark-exit-calls (air-fn target)
   (let* ((blocks (xa-air-fn-blocks air-fn))

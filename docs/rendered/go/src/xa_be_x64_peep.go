@@ -3478,6 +3478,7 @@ func xaBeX64PeepArm1(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any, c
 	s := nth(2, ins)
 	sc := func() any { if (constM == nil) { return nil }; return xaBeX64PeepAlGet(s, constM) }()
 	fcl := func() any { if (pairp(r1) && (!(d == 4)) && (!(d == 5)) && (!(d == s))) { return xaBeX64PeepFoldLeaLoad([]any{14, d, s, 0}, alHead(r1)) }; return nil }()
+	cs := func() any { if (fcl == nil) { return xaBeX64PeepTryCommSwap(d, s, r1, refM) }; return nil }()
 	if (d == s) {
 		return xaBeX64PeepRunEx(
 			r1,
@@ -3496,6 +3497,21 @@ func xaBeX64PeepArm1(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any, c
 	} else if (!(fcl == nil)) {
 		return xaBeX64PeepRunEx(
 			alCons(fcl, alTail(r1)),
+			refM,
+			safeSlotMin,
+			hasJtblP,
+			copyM,
+			andM,
+			slotM,
+			constM,
+			lastFlags,
+			backM,
+			edgeCm,
+			acc,
+		)
+	} else if (!(cs == nil)) {
+		return xaBeX64PeepRunEx(
+			alCons(cs, alTail(alTail(r1))),
 			refM,
 			safeSlotMin,
 			hasJtblP,

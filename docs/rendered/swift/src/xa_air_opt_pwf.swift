@@ -4429,6 +4429,8 @@ private func xaAirOptKdCallerConsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ cm
                 xaAirVOpTag(args.0) == "var" &&
                 (cm.index(forKey: xaAirVOpArg1(args.0)) != nil)) {
                 return cm.merging([dn: cm[xaAirVOpArg1(args.0)]]) { _, new in new }
+            } else if op == "call.rt" {
+                return xaWordKdCallerU64Const(dn, args, cm)
             } else {
                 return cm
             }

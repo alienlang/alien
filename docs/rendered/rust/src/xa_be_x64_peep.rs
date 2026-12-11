@@ -2295,10 +2295,13 @@ pub fn xa_be_x64_peep_arm_1(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val, h
     } else {
         None
     };
+    let cs = (if fcl.is_none() { xa_be_x64_peep_try_comm_swap(d, s, r1, ref_m) } else { None });
     if (d == s) {
         xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     } else if (!fcl.is_none()) {
         xa_be_x64_peep_run_ex(cons(fcl, tail(r1)), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+    } else if (!cs.is_none()) {
+        xa_be_x64_peep_run_ex(cons(cs, tail(tail(r1))), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     } else if ((!(d == 4)) &&
         (!(d == 5)) &&
         (!(d == 11)) &&

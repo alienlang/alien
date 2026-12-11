@@ -3250,7 +3250,7 @@ func xaBeX64TryMulMulh(ins0 any, ins1 any, ctx any, st any) any {
 				loXloc := xaBeX64VregLoc(xaAirVDstName(loD), locMap, vmap, fr)
 				hiXloc := xaBeX64VregLoc(xaAirVDstName(hiD), locMap, vmap, fr)
 				if alEqual(loXloc, hiXloc) {
-					return nil
+					panic("xa-be-x64-try-mul-mulh: fused lo/hi share location")
 				} else {
 					mulOp := func() any { if alEqual(func() any { if alTruthy(fwdP) { return op1 }; return op0 }(), "l.umulh") { return 63 }; return 64 }()
 					return xaBeX64EmitMulWide(mulOp, x0, y0, loXloc, hiXloc, locMap, vmap, fr, dataMap, st)
@@ -3337,6 +3337,7 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 		ins1 := func() any { if alTruthy(hasNext) { return xaAirVInstAt(insts, alWrap((i + 1))) }; return nil }()
 		vfused := func() any { if (alTruthy(hasNext) && (c0 == 118)) { return xaBeX64TryVloadWiden(ins, ins1, ctx, st) }; return nil }()
 		rot := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 115)) { return xaBeX64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
+		adc := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 97) && alEqual(opstr, "l.add.c")) { return xaBeX64TryAddcAdc(insts, i, n, ctx, st) }; return nil }()
 		lek := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 108)) { return xaBeX64FusibleLoadExtKind(ins, ins1, alAt(ctx, 8)) }; return nil }()
 		tsSt := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 116)) { return xaBeX64TryTruncStore(ins, ins1, ctx, st) }; return nil }()
 		if alEq(rmw, alSym("skip")) {
@@ -3353,6 +3354,8 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 			)
 		} else if (!(rot == nil)) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 3)), n, bstart, airFn, ctx, rot)
+		} else if (!(adc == nil)) {
+			return xaBeX64LowerBlkInsts(insts, alWrap((i + 4)), n, bstart, airFn, ctx, adc)
 		} else if (!(vfused == nil)) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, vfused)
 		} else if (!(tsSt == nil)) {
@@ -3392,7 +3395,7 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 			}()
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, st1)
 		} else {
-			mmSt := func() any { if (alTruthy(hasNext) && (c0 == 108) && ((c2 == 109) || (c2 == 117))) { return xaBeX64TryMulMulh(ins, ins1, ctx, st) }; return nil }()
+			mmSt := func() any { if ((alWrap((i + 1)) < n) && (c0 == 108) && ((c2 == 109) || (c2 == 117))) { return xaBeX64TryMulMulh(ins, xaAirVInstAt(insts, alWrap((i + 1))), ctx, st) }; return nil }()
 			if (!(mmSt == nil)) {
 				return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, mmSt)
 			} else {

@@ -4168,7 +4168,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         const auto lo_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(lo_d), loc_map, vmap, fr);
         const auto hi_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(hi_d), loc_map, vmap, fr);
         if (al_equal(lo_xloc, hi_xloc)) {
-          return nullptr;
+          throw std::runtime_error(al_str("xa-be-x64-try-mul-mulh: fused lo/hi share location"));
         } else {
           const auto mul_op = (al_equal(al_if(al_truthy(fwd_p), [&]() { return op1; }, [&]() { return op0; }), "l.umulh") ? int64_t{63} : int64_t{64});
           return xa_be_x64_emit_mul_wide(
@@ -4279,6 +4279,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto ins1 = al_if(al_truthy(has_next), [&]() { return xa_air_v_inst_at(insts, al_fx_add(i, int64_t{1})); }, [&]() { return nullptr; });
     const auto vfused = al_if((al_truthy(has_next) && (c0 == int64_t{118})), [&]() { return xa_be_x64_try_vload_widen(ins, ins1, ctx, st); }, [&]() { return nullptr; });
     const auto rot = al_if((al_truthy(has_next) && (c0 == int64_t{108}) && (c2 == int64_t{115})), [&]() { return xa_be_x64_try_rotate(insts, i, n, air_fn, ctx, st); }, [&]() { return nullptr; });
+    const auto adc = [&]() -> AlVal {
+      if (al_truthy(has_next) &&
+        (c0 == int64_t{108}) &&
+        (c2 == int64_t{97}) &&
+        al_equal(opstr, "l.add.c")) {
+        return xa_be_x64_try_addc_adc(insts, i, n, ctx, st);
+      } else {
+        return nullptr;
+      }
+    }();
     const auto lek = al_if((al_truthy(has_next) && (c0 == int64_t{108}) && (c2 == int64_t{108})), [&]() { return xa_be_x64_fusible_load_ext_kind(ins, ins1, al_at_c<8>(ctx)); }, [&]() { return nullptr; });
     const auto ts_st = al_if((al_truthy(has_next) && (c0 == int64_t{108}) && (c2 == int64_t{116})), [&]() { return xa_be_x64_try_trunc_store(ins, ins1, ctx, st); }, [&]() { return nullptr; });
     if (al_eq(rmw, al_sym("skip"))) {
@@ -4295,6 +4305,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     } else if (!al_is_null(rot)) {
       return xa_be_x64_lower_blk_insts(insts, al_fx_add(i, int64_t{3}), n, bstart, air_fn, ctx, rot);
+    } else if (!al_is_null(adc)) {
+      return xa_be_x64_lower_blk_insts(insts, al_fx_add(i, int64_t{4}), n, bstart, air_fn, ctx, adc);
     } else if (!al_is_null(vfused)) {
       return xa_be_x64_lower_blk_insts(
         insts,
@@ -4356,10 +4368,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return xa_be_x64_lower_blk_insts(insts, al_fx_add(i, int64_t{2}), n, bstart, air_fn, ctx, st1);
     } else {
       const auto mm_st = [&]() -> AlVal {
-        if (al_truthy(has_next) &&
+        if ((al_fx_add(i, int64_t{1}) < n) &&
           (c0 == int64_t{108}) &&
           ((c2 == int64_t{109}) || (c2 == int64_t{117}))) {
-          return xa_be_x64_try_mul_mulh(ins, ins1, ctx, st);
+          return xa_be_x64_try_mul_mulh(ins, xa_air_v_inst_at(insts, al_fx_add(i, int64_t{1})), ctx, st);
         } else {
           return nullptr;
         }

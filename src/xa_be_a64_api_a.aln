@@ -1094,6 +1094,8 @@
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (or (eq op 'ldr-x) (eq op 'ldur-x)) (equal (nth 2 ins) 28) (equal (nth 3 ins) 224)) nil)
+        ((and (or (eq op 'ldp-off) (eq op 'stp-off)) (equal (nth 3 ins) 28)
+              (or (equal (nth 4 ins) 27) (equal (nth 4 ins) 28))) nil)
         ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 2 ins) 28) (equal (nth 3 ins) 224)
               (not (equal (nth 1 ins) 31))) nil)
         (t (xa-be-a64-sv-nomv-safe-p (cdr xs)))))))

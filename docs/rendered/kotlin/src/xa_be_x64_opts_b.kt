@@ -5539,7 +5539,7 @@ fun xaBeX64CompactRawFrame(ir: Any?, airFn: Any?, fr: Any?, noguardP: Any?, hasF
             }
         }
     }
-    return xaBeX64UarchPost(res, fr, hasFpGetP)
+    return xaBeX64UarchPost(xaBeX64PpAddJccPass(res), fr, hasFpGetP)
 }
 
 // Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -537,7 +537,9 @@ func xaBeX64RtNogcP(rtName string) bool {
 		return nil
 	} else if (alEqual(rtName, "rt_w1d_in_nursery") ||
 		alEqual(rtName, "rt_w1d_vec_writable") ||
-		alEqual(rtName, "rt_w1d_hash_seed")) {
+		alEqual(rtName, "rt_w1d_hash_seed") ||
+		alEqual(rtName, "rt_err_i32_rng") ||
+		alEqual(rtName, "rt_err_u8_rng")) {
 		return true
 	} else if alTruthy(xaBeX64FpxSoftNogcP(rtName)) {
 		return true
@@ -1131,6 +1133,8 @@ func xaBeX64RtFixedArity2(rtName any) any {
 	case 101:
 		if alEqual(rtName, "rt_equal_bool") {
 			return 2
+		} else if (alEqual(rtName, "rt_err_i32_rng") || alEqual(rtName, "rt_err_u8_rng")) {
+			return 0
 		} else {
 			return -1
 		}
@@ -3432,7 +3436,10 @@ func xaBeX64MirLConstraints(op any, c2 any) any {
 	__xar_case_k := c2
 	switch __xar_case_k {
 	case 97:
-		if (alEqual(op, "l.add") || alEqual(op, "l.and") || alEqual(op, "l.add.ovf")) {
+		if (alEqual(op, "l.add") ||
+			alEqual(op, "l.and") ||
+			alEqual(op, "l.add.ovf") ||
+			alEqual(op, "l.add.c")) {
 			return 8
 		} else {
 			return 0
@@ -3446,7 +3453,7 @@ func xaBeX64MirLConstraints(op any, c2 any) any {
 			return 21
 		} else if (alEqual(op, "l.shl") || alEqual(op, "l.shr") || alEqual(op, "l.sar")) {
 			return 10
-		} else if (alEqual(op, "l.sub") || alEqual(op, "l.sub.ovf")) {
+		} else if (alEqual(op, "l.sub") || alEqual(op, "l.sub.ovf") || alEqual(op, "l.sub.c")) {
 			return 8
 		} else {
 			return 0
@@ -4149,6 +4156,85 @@ func xaBeX64MirInstsLoop(insts any, i any, n any, vmap any, vrepM any, target an
 	}
 }
 
+// Match adjacent fusible `(l.mul a b)` + `(l.umulh|l.mulh a b)` (same condition as `xa-be-x64-try-mul-mulh`) and
+// emit a 1-to-1 two-instruction MIR pair: `i` uses `(a, b)` and clobbers `rax`/`rdx` while `i+1` defines both
+// `lo` (any -> `%rax`) and `hi` (`fixed "rdx"`) with zero clobbers, so `lo` never steals a non-clobbered GPR.
+// local
+func xaBeX64MirTryMulMulh(ins0 any, op0 any, ins1 any, vmap any) any {
+	op1Raw := xaAirInstOp(ins1)
+	op1 := func() any { if stringp(op1Raw) { return op1Raw }; return alStr(op1Raw) }()
+	fwdP := (alEqual(op0, "l.mul") && (alEqual(op1, "l.umulh") || alEqual(op1, "l.mulh")))
+	revP := ((!alTruthy(fwdP)) &&
+		alEqual(op1, "l.mul") &&
+		(alEqual(op0, "l.umulh") || alEqual(op0, "l.mulh")))
+	if (!(alTruthy(fwdP) || alTruthy(revP))) {
+		return nil
+	} else {
+		d0s := xaAirInstDsts(ins0)
+		d1s := xaAirInstDsts(ins1)
+		if (!(pairp(d0s) &&
+			(alTail(d0s) == nil) &&
+			pairp(d1s) &&
+			(alTail(d1s) == nil) &&
+			alTruthy(xaBeX64W64P(alStr(xaAirVDstType(alHead(d0s))))) &&
+			alTruthy(xaBeX64W64P(alStr(xaAirVDstType(alHead(d1s))))))) {
+			return nil
+		} else {
+			a0s := xaAirInstArgs(ins0)
+			a1s := xaAirInstArgs(ins1)
+			x0 := nth(0, a0s)
+			y0 := nth(1, a0s)
+			x1 := nth(0, a1s)
+			y1 := nth(1, a1s)
+			if (!((alEqual(x0, x1) && alEqual(y0, y1)) || (alEqual(x0, y1) && alEqual(y0, x1)))) {
+				return nil
+			} else {
+				loD := func() any { if alTruthy(fwdP) { return alHead(d0s) }; return alHead(d1s) }()
+				hiD := func() any { if alTruthy(fwdP) { return alHead(d1s) }; return alHead(d0s) }()
+				loV := xaAirRaVmapGet(vmap, xaAirVDstName(loD))
+				hiV := xaAirRaVmapGet(vmap, xaAirVDstName(hiD))
+				if ((loV == nil) || (hiV == nil) || (loV == hiV)) {
+					return nil
+				} else {
+					u0 := func() any {
+						if alEq(xaAirVOpTag(x0), alSym("var")) {
+							v := xaAirRaVmapGet(vmap, xaAirVOpArg1(x0))
+							if (v == nil) {
+								return nil
+							} else {
+								return []any{xaAirRaMkUse(v, []any{alSym("fixed"), "rax"})}
+							}
+						} else {
+							return nil
+						}
+					}()
+					u1 := func() any {
+						if alEq(xaAirVOpTag(y0), alSym("var")) {
+							v := xaAirRaVmapGet(vmap, xaAirVOpArg1(y0))
+							if (v == nil) {
+								return u0
+							} else {
+								return xaAppendFast(u0, []any{xaAirRaMkUse(v, alSym("any"))})
+							}
+						} else {
+							return u0
+						}
+					}()
+					mi0 := xaAirRaMkMinst(op0, u1, nil, []any{"rax", "rdx"}, 0)
+					mi1 := xaAirRaMkMinst(
+						op1,
+						nil,
+						[]any{xaAirRaMkDef(loV, alSym("any")), xaAirRaMkDef(hiV, []any{alSym("fixed"), "rdx"})},
+						nil,
+						0,
+					)
+					return alCons(mi0, mi1)
+				}
+			}
+		}
+	}
+}
+
 // Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 // Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
 // cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
@@ -4162,42 +4248,67 @@ func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 		op0 := xaAirInstOp(ins)
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
-		mi0 := xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns)
-		mi := func() any {
-			if ((fmask & 13312) == 1024) {
-				return xaBeX64MirColdCall(op, mi0, nil)
-			} else if ((fmask & 13312) == 9216) {
-				return xaBeX64MirColdCall(op, mi0, true)
+		mm := func() any {
+			if ((c0 == 108) &&
+				(alWrap((i + 1)) < n) &&
+				(alEqual(op, "l.mul") || alEqual(op, "l.umulh") || alEqual(op, "l.mulh"))) {
+				return xaBeX64MirTryMulMulh(ins, op, xaAirVInstAt(insts, alWrap((i + 1))), vmap)
 			} else {
-				return mi0
+				return nil
 			}
 		}()
-		extra := func() any {
-			if ((c0 == 104) && alEqual(op, "h.case")) {
-				return 512
-			} else if ((c0 == 99) &&
-				((fmask & 3072) == 0) &&
-				(alEqual(op, "call.rt") || alEqual(op, "call") || alEqual(op, "call.u")) &&
-				alTruthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins))))) {
-				return 1024
-			} else {
-				return 0
-			}
-		}()
-		clo1 := func() any { if ((c0 == 108) && alEqual(op, "l.clo.self")) { return xaRevPrepend(xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, nil), cloRev) }; return cloRev }()
-		return xaBeX64MirInstsRev(
-			insts,
-			alWrap((i + 1)),
-			n,
-			vmap,
-			vrepM,
-			target,
-			allCallerClobs,
-			nogcFns,
-			alCons(mi, acc),
-			(fmask | (xaAirRaMinstFlags(mi) | extra)),
-			clo1,
-		)
+		if (!(mm == nil)) {
+			return xaBeX64MirInstsRev(
+				insts,
+				alWrap((i + 2)),
+				n,
+				vmap,
+				vrepM,
+				target,
+				allCallerClobs,
+				nogcFns,
+				alCons(alTail(mm), alCons(alHead(mm), acc)),
+				fmask,
+				cloRev,
+			)
+		} else {
+			mi0 := xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns)
+			mi := func() any {
+				if ((fmask & 13312) == 1024) {
+					return xaBeX64MirColdCall(op, mi0, nil)
+				} else if ((fmask & 13312) == 9216) {
+					return xaBeX64MirColdCall(op, mi0, true)
+				} else {
+					return mi0
+				}
+			}()
+			extra := func() any {
+				if ((c0 == 104) && alEqual(op, "h.case")) {
+					return 512
+				} else if ((c0 == 99) &&
+					((fmask & 3072) == 0) &&
+					(alEqual(op, "call.rt") || alEqual(op, "call") || alEqual(op, "call.u")) &&
+					alTruthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins))))) {
+					return 1024
+				} else {
+					return 0
+				}
+			}()
+			clo1 := func() any { if ((c0 == 108) && alEqual(op, "l.clo.self")) { return xaRevPrepend(xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, nil), cloRev) }; return cloRev }()
+			return xaBeX64MirInstsRev(
+				insts,
+				alWrap((i + 1)),
+				n,
+				vmap,
+				vrepM,
+				target,
+				allCallerClobs,
+				nogcFns,
+				alCons(mi, acc),
+				(fmask | (xaAirRaMinstFlags(mi) | extra)),
+				clo1,
+			)
+		}
 	}
 }
 
@@ -4932,6 +5043,451 @@ func xaBeX64Peep145Skip(w any, d any, s any, r1 any, acc any, refM any) any {
 		} else {
 			return nil
 		}
+	}
+}
+
+// Emit flag-preserving `h2 = hi + phi + CF` via `adc-rr` (opcode 29) after `add` left CF live; returns updated state
+// or nil when both operands and destination are memory slots (falling back to regular lowering).
+// local
+func xaBeX64EmitAdcPair(h2Xloc any, hiXloc any, phiXloc any, st any) any {
+	dg := xaBeX64OpGprId(h2Xloc)
+	hg := xaBeX64OpGprId(hiXloc)
+	pg := xaBeX64OpGprId(phiXloc)
+	if ((dg >= 0) && (dg == hg) && (pg >= 0)) {
+		return xaBeX64Emit([]any{29, dg, pg}, st)
+	} else if ((dg >= 0) && (dg == hg)) {
+		__th_1 := st
+		__th_2 := xaBeX64LoadGpr(phiXloc, 11, __th_1)
+		return xaBeX64Emit([]any{29, dg, 11}, __th_2)
+	} else if ((dg >= 0) && (dg == pg) && (hg >= 0)) {
+		return xaBeX64Emit([]any{29, dg, hg}, st)
+	} else if ((dg >= 0) && (dg == pg)) {
+		__th_1 := st
+		__th_2 := xaBeX64LoadGpr(hiXloc, 11, __th_1)
+		return xaBeX64Emit([]any{29, dg, 11}, __th_2)
+	} else if ((dg >= 0) && (pg >= 0)) {
+		__th_1 := st
+		__th_2 := xaBeX64LoadGpr(hiXloc, dg, __th_1)
+		return xaBeX64Emit([]any{29, dg, pg}, __th_2)
+	} else if (dg >= 0) {
+		__th_1 := st
+		__th_2 := xaBeX64LoadGpr(hiXloc, dg, __th_1)
+		__th_3 := xaBeX64LoadGpr(phiXloc, 11, __th_2)
+		return xaBeX64Emit([]any{29, dg, 11}, __th_3)
+	} else if (pg >= 0) {
+		__th_1 := st
+		__th_2 := xaBeX64LoadGpr(hiXloc, 11, __th_1)
+		__th_3 := xaBeX64Emit([]any{29, 11, pg}, __th_2)
+		return xaBeX64StoreGpr(h2Xloc, 11, __th_3)
+	} else if (hg >= 0) {
+		__th_1 := st
+		__th_2 := xaBeX64LoadGpr(phiXloc, 11, __th_1)
+		__th_3 := xaBeX64Emit([]any{29, 11, hg}, __th_2)
+		return xaBeX64StoreGpr(h2Xloc, 11, __th_3)
+	} else {
+		return nil
+	}
+}
+
+// True when `xloc` is a resolved GPR or i32-displacement rbp-relative memory slot (mov-only, preserves RFLAGS).
+// local
+func xaBeX64AddcXlocOkP(xloc any) any {
+	return alAnd(
+		pairp(xloc),
+		func() any {
+			return alOr(
+				alEq(alHead(xloc), alSym("gpr")),
+				func() any {
+					return alAnd(alEq(alHead(xloc), alSym("mem")), func() any { return xaBeX64I32Fits(alTail(xloc)) })
+				},
+			)
+		},
+	)
+}
+
+// Fuse the 4-instruction 128-bit carry-add idiom (`l.add.c` + `l.zext` + `l.add hi phi` + `l.add h1 cz`) at `i..i+3`
+// into `add` + `adc` directly on CF without `setb`/`movzx`/`and`. Returns updated state or nil.
+func xaBeX64TryAddcAdc(insts any, i any, n any, ctx any, st any) any {
+	if (alWrap((i + 3)) >= n) {
+		return nil
+	} else {
+		ins0 := xaAirVInstAt(insts, i)
+		ins1 := xaAirVInstAt(insts, alWrap((i + 1)))
+		ins2 := xaAirVInstAt(insts, alWrap((i + 2)))
+		ins3 := xaAirVInstAt(insts, alWrap((i + 3)))
+		if (!(alEqual(alStr(xaAirInstOp(ins0)), "l.add.c") &&
+			alEqual(alStr(xaAirInstOp(ins1)), "l.zext") &&
+			alEqual(alStr(xaAirInstOp(ins2)), "l.add") &&
+			alEqual(alStr(xaAirInstOp(ins3)), "l.add"))) {
+			return nil
+		} else {
+			d0s := xaAirInstDsts(ins0)
+			d1s := xaAirInstDsts(ins1)
+			d2s := xaAirInstDsts(ins2)
+			d3s := xaAirInstDsts(ins3)
+			a0s := xaAirInstArgs(ins0)
+			a1s := xaAirInstArgs(ins1)
+			a2s := xaAirInstArgs(ins2)
+			a3s := xaAirInstArgs(ins3)
+			if (!(pairp(d0s) &&
+				pairp(alTail(d0s)) &&
+				(alTail(alTail(d0s)) == nil) &&
+				pairp(d1s) &&
+				(alTail(d1s) == nil) &&
+				pairp(d2s) &&
+				(alTail(d2s) == nil) &&
+				pairp(d3s) &&
+				(alTail(d3s) == nil) &&
+				alEqual(alStr(xaAirVDstType(nth(0, d0s))), "i64") &&
+				alEqual(alStr(xaAirVDstType(nth(0, d1s))), "i64") &&
+				alEqual(alStr(xaAirVDstType(nth(0, d2s))), "i64") &&
+				alEqual(alStr(xaAirVDstType(nth(0, d3s))), "i64") &&
+				(xaListLen(a0s) == 2) &&
+				(xaListLen(a1s) == 2) &&
+				(xaListLen(a2s) == 2) &&
+				(xaListLen(a3s) == 2))) {
+				return nil
+			} else {
+				sn := xaAirVDstName(nth(0, d0s))
+				cfn := xaAirVDstName(nth(1, d0s))
+				czn := xaAirVDstName(nth(0, d1s))
+				h1n := xaAirVDstName(nth(0, d2s))
+				h2n := xaAirVDstName(nth(0, d3s))
+				uc := alAt(ctx, 8)
+				hi := nth(0, a2s)
+				phi := nth(1, a2s)
+				u30 := nth(0, a3s)
+				u31 := nth(1, a3s)
+				if (!(alEq(xaAirVOpTag(nth(1, a1s)), alSym("var")) &&
+					alEqual(xaAirVOpArg1(nth(1, a1s)), cfn) &&
+					(xaBeX64UseCnt(uc, cfn) == 1) &&
+					(xaBeX64UseCnt(uc, h1n) == 1) &&
+					(xaBeX64UseCnt(uc, czn) == 1) &&
+					alEq(xaAirVOpTag(hi), alSym("var")) &&
+					alEq(xaAirVOpTag(phi), alSym("var")) &&
+					(!(alEqual(xaAirVOpArg1(hi), sn))) &&
+					(!(alEqual(xaAirVOpArg1(phi), sn))) &&
+					(!(alEqual(xaAirVOpArg1(hi), czn))) &&
+					(!(alEqual(xaAirVOpArg1(phi), czn))) &&
+					((alEq(xaAirVOpTag(u30), alSym("var")) &&
+							alEqual(xaAirVOpArg1(u30), h1n) &&
+							alEq(xaAirVOpTag(u31), alSym("var")) &&
+							alEqual(xaAirVOpArg1(u31), czn)) ||
+						(alEq(xaAirVOpTag(u30), alSym("var")) &&
+							alEqual(xaAirVOpArg1(u30), czn) &&
+							alEq(xaAirVOpTag(u31), alSym("var")) &&
+							alEqual(xaAirVOpArg1(u31), h1n))))) {
+					return nil
+				} else {
+					dataMap := alAt(ctx, 1)
+					locMap := alAt(ctx, 2)
+					vmap := alAt(ctx, 3)
+					fr := alAt(ctx, 4)
+					sXloc := xaBeX64VregLoc(sn, locMap, vmap, fr)
+					hiXloc := xaBeX64VregLoc(xaAirVOpArg1(hi), locMap, vmap, fr)
+					phiXloc := xaBeX64VregLoc(xaAirVOpArg1(phi), locMap, vmap, fr)
+					h2Xloc := xaBeX64VregLoc(h2n, locMap, vmap, fr)
+					dg := xaBeX64OpGprId(sXloc)
+					hg := xaBeX64OpGprId(hiXloc)
+					pg := xaBeX64OpGprId(phiXloc)
+					dg2 := xaBeX64OpGprId(h2Xloc)
+					if ((!alTruthy(xaBeX64AddcXlocOkP(sXloc))) ||
+						(!alTruthy(xaBeX64AddcXlocOkP(hiXloc))) ||
+						(!alTruthy(xaBeX64AddcXlocOkP(phiXloc))) ||
+						(!alTruthy(xaBeX64AddcXlocOkP(h2Xloc))) ||
+						alEqual(sXloc, hiXloc) ||
+						alEqual(sXloc, phiXloc) ||
+						((dg2 < 0) && (hg < 0) && (pg < 0))) {
+						return nil
+					} else {
+						opA0 := nth(0, a0s)
+						opB0 := nth(1, a0s)
+						ag := func() any { if alEq(xaAirVOpTag(opA0), alSym("var")) { return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opA0), locMap, vmap, fr)) }; return -1 }()
+						bg := func() any { if alEq(xaAirVOpTag(opB0), alSym("var")) { return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opB0), locMap, vmap, fr)) }; return -1 }()
+						sw := ((dg >= 0) && (bg == dg) && (!(ag == dg)))
+						st1 := xaBeX64EmitAluOvfCore(
+							23,
+							"b",
+							sXloc,
+							nil,
+							nil,
+							func() any { if alTruthy(sw) { return opB0 }; return opA0 }(),
+							func() any { if alTruthy(sw) { return opA0 }; return opB0 }(),
+							locMap,
+							vmap,
+							fr,
+							dataMap,
+							st,
+						)
+						return xaBeX64EmitAdcPair(h2Xloc, hiXloc, phiXloc, st1)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Straight-line GPR liveness proof supporting `add`/`sub`/`adc`/`sbb`/`and`/`or`/`xor`/`imul` and unreferenced labels.
+// local
+func xaBeX64PeepDeadRrP(d any, xs any, refM any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (op == 0) {
+			if ((!(refM == nil)) && (!(alHas(alHead(refM), nth(1, ins))))) {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, fuel)
+			} else {
+				return nil
+			}
+		} else if ((op == 51) || (op == 191)) {
+			return xaBeX64PeepDeadRrP(d, alTail(xs), refM, fuel)
+		} else if (op == 21) {
+			return xaBeX64PeepDeadAtRetP(d)
+		} else if (op == 4) {
+			if (alHead(alTail(ins)) == d) {
+				return true
+			} else {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, alWrap((fuel - 1)))
+			}
+		} else if (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == nth(2, ins))) {
+			if (alHead(alTail(ins)) == d) {
+				return true
+			} else {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 1) ||
+			(op == 2) ||
+			(op == 14) ||
+			(op == 38) ||
+			(op == 135) ||
+			(op == 143) ||
+			(op == 245)) {
+			if ((alHead(alTail(ins)) == d) && (!(nth(2, ins) == d))) {
+				return true
+			} else if (nth(2, ins) == d) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 40) ||
+			(op == 42) ||
+			(op == 44) ||
+			(op == 148) ||
+			(op == 187) ||
+			(op == 246) ||
+			(op == 247)) {
+			if ((alHead(alTail(ins)) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d))) {
+				return true
+			} else if ((nth(2, ins) == d) || (nth(3, ins) == d)) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 22) ||
+			(op == 23) ||
+			(op == 24) ||
+			(op == 25) ||
+			(op == 26) ||
+			(op == 27) ||
+			(op == 28) ||
+			(op == 29) ||
+			(op == 30) ||
+			(op == 37)) {
+			if ((alHead(alTail(ins)) == d) || (nth(2, ins) == d)) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 10) ||
+			(op == 11) ||
+			(op == 12) ||
+			(op == 13) ||
+			(op == 31) ||
+			(op == 32) ||
+			(op == 33) ||
+			(op == 34) ||
+			(op == 35) ||
+			(op == 36)) {
+			if ((alHead(alTail(ins)) == d) || (!(numberp(nth(2, ins))))) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 39) || (op == 136) || (op == 144) || (op == 3)) {
+			if ((alHead(alTail(ins)) == d) || (nth(3, ins) == d)) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadRrP(d, alTail(xs), refM, alWrap((fuel - 1)))
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fold `(1 tmp dst) (1 dst src) (23/25/26/27/37 dst tmp)` -> `(op dst src)` when `tmp` is dead after the ALU op
+// (exact value and RFLAGS identity by commutativity of add/or/and/xor/imul). Returns rewritten instruction or nil.
+func xaBeX64PeepTryCommSwap(tmp any, dst any, r1 any, refM any) any {
+	if ((tmp == 4) ||
+		(tmp == 5) ||
+		(dst == 4) ||
+		(dst == 5) ||
+		(tmp == dst) ||
+		(!pairp(r1)) ||
+		(!pairp(alTail(r1)))) {
+		return nil
+	} else {
+		i1 := alHead(r1)
+		i2 := alHead(alTail(r1))
+		if ((alHead(i1) == 1) &&
+			(alHead(alTail(i1)) == dst) &&
+			alTruthy(func() any {
+				src := nth(2, i1)
+				return ((!(src == dst)) && (!(src == tmp)))
+			}()) &&
+			alTruthy(func() any {
+				op2 := alHead(i2)
+				return ((op2 == 23) || (op2 == 25) || (op2 == 26) || (op2 == 27) || (op2 == 37))
+			}()) &&
+			(alHead(alTail(i2)) == dst) &&
+			(nth(2, i2) == tmp) &&
+			alTruthy(xaBeX64PeepDeadRrP(tmp, alTail(alTail(r1)), refM, 12))) {
+			return []any{alHead(i2), dst, nth(2, i1)}
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when conditional-jump code `cc` reads only SF or ZF (never OF or CF), matching `add`/`sub` identically to `test r, r`.
+// local
+func xaBeX64PpSfZfCcP(cc any) any {
+	return (alEqual(cc, "s") || alEqual(cc, "ns") || alEqual(cc, "e") || alEqual(cc, "ne"))
+}
+
+// Like `xa-be-x64-pp-flags-dead-p`, also counting `mul`/`imul` (`63`/`64`) as flag-clobbering and following `jmp` (`7`).
+// local
+func xaBeX64PpFlagsDeadJmpP(xs any, ltM any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 63) || (op == 64)) {
+			return true
+		} else if (op == 7) {
+			return xaBeX64PpFlagsDeadJmpP(alGet(ltM, alHead(alTail(ins))), ltM, alWrap((fuel - 1)))
+		} else if alTruthy(xaBeX64PpFlagsDeadP([]any{ins}, 2)) {
+			return true
+		} else if ((op == 0) ||
+			(op == 1) ||
+			(op == 2) ||
+			(op == 3) ||
+			(op == 4) ||
+			(op == 14) ||
+			(op == 38) ||
+			(op == 39) ||
+			(op == 51) ||
+			(op == 186) ||
+			(op == 191) ||
+			(op == 148)) {
+			return xaBeX64PpFlagsDeadJmpP(alTail(xs), ltM, alWrap((fuel - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fuse `(lea/add/sub d d k) (test d d) (jcc s|ns|e|ne tgt)` into `(add/sub d k) (jcc tgt)` when flags die after `jcc`.
+// local
+func xaBeX64PpAddJccLoop(xs any, ltM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (((op == 11) ||
+				(op == 12) ||
+				((op == 14) &&
+					(alHead(alTail(ins)) == nth(2, ins)) &&
+					(!(nth(3, ins) == 0)) &&
+					alTruthy(xaBeX64I32Fits(nth(3, ins))))) &&
+			alTruthy(func() any {
+				d := alHead(alTail(ins))
+				return alAnd(
+					(!(d == 4)),
+					func() any {
+						return alAnd(
+							(!(d == 5)),
+							func() any {
+								return alAnd(
+									pairp(r1),
+									func() any {
+										return alAnd(
+											pairp(alTail(r1)),
+											func() any {
+												return func() any {
+													i1 := alHead(r1)
+													i2 := alHead(alTail(r1))
+													return alAnd(
+														(alHead(i1) == 28),
+														func() any {
+															return alAnd(
+																(alHead(alTail(i1)) == d),
+																func() any {
+																	return alAnd(
+																		(nth(2, i1) == d),
+																		func() any {
+																			return alAnd(
+																				((alHead(i2) == 5) || (alHead(i2) == 6)),
+																				func() any {
+																					return alAnd(
+																						xaBeX64PpSfZfCcP(alHead(alTail(i2))),
+																						func() any {
+																							return alAnd(
+																								xaBeX64PpFlagsDeadJmpP(alTail(alTail(r1)), ltM, 16),
+																								func() any {
+																									return xaBeX64PpFlagsDeadJmpP(alGet(ltM, nth(2, i2)), ltM, 16)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												}()
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}())) {
+			d := alHead(alTail(ins))
+			nins := func() any { if (op == 14) { return []any{11, d, nth(3, ins)} }; return ins }()
+			return xaBeX64PpAddJccLoop(alTail(alTail(r1)), ltM, alCons(alHead(alTail(r1)), alCons(nins, acc)))
+		} else {
+			return xaBeX64PpAddJccLoop(r1, ltM, alCons(ins, acc))
+		}
+	}
+}
+
+// Run the `lea/add/sub + test + js/jns/je/jne` flag-fusion pass over x86-64 MIR `ir`.
+func xaBeX64PpAddJccPass(ir any) any {
+	if (ir == nil) {
+		return ir
+	} else {
+		return xaBeX64PpAddJccLoop(ir, xaBeX64PpLblTails(ir, map[any]any{}), nil)
 	}
 }
 

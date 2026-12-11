@@ -1124,12 +1124,12 @@ private fun xaAirM4bAnyFullRtUntilP(cur: Any?, stop: Any?): Any? {
 
 // Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 // collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
-private fun xaAirM4bParFusedLowerLoop(hfuncs: Any?, dataKinds: Any?, bcloTbl: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?, acc: Any?): Any? {
+private fun xaAirM4bParFusedLowerLoop(hfuncs: Any?, dataKinds: Any?, bcloTbl: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?, kdCtx: Any?, acc: Any?): Any? {
     if (hfuncs == null) {
         return listOf(reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc)
     } else {
         val afn1 = xaAirOptHFnDk(hfuncs.first, dataKinds)
-        val afn2 = xaAirH2lFnWithData(afn1, dataKinds)
+        val afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
         val afn3 = xaAirOptLFn(afn2)
         val afn4 = if (pctx == null) afn3 else xaAirAttachProfFidOne(afn3, pctx.first, pctx.second)
         val blks = xaAirFnBlocks(afn3)
@@ -1153,6 +1153,7 @@ private fun xaAirM4bParFusedLowerLoop(hfuncs: Any?, dataKinds: Any?, bcloTbl: An
             rr.first,
             rr.second,
             pctx,
+            kdCtx,
             Pair(afn4, acc)
         )
     }
@@ -1196,12 +1197,12 @@ private fun xaAirM4bParFusedBeLoop(lfuncs: Any?, fnLblMap: Any?, dataMap: Any?, 
 
 // Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
 // codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
-private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, dataMap: Any?, bcloTbl: Any?, mod: Any?, sst: Any?, sdefs: Any?, target: Any?, nhrCtx: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?): Any? {
+private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, dataMap: Any?, bcloTbl: Any?, mod: Any?, sst: Any?, sdefs: Any?, target: Any?, nhrCtx: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?, kdCtx: Any?): Any? {
     if (hfuncs == null) {
         return listOf(mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc)
     } else {
         val afn1 = xaAirOptHFnDk(hfuncs.first, dataKinds)
-        val afn2 = xaAirH2lFnWithData(afn1, dataKinds)
+        val afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
         val afn3 = xaAirOptLFn(afn2)
         val afn4 = if (pctx == null) afn3 else xaAirAttachProfFidOne(afn3, pctx.first, pctx.second)
         val blks = xaAirFnBlocks(afn3)
@@ -1246,7 +1247,8 @@ private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: 
                 nbAcc,
                 rr.first,
                 rr.second,
-                pctx
+                pctx,
+                kdCtx
             )
         }
     }
@@ -1254,7 +1256,7 @@ private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: 
 
 // Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
 // 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-fun xaAirM4bParFusedChunkLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, dataMap: Any?, bcloTbl: Any?, mod: Any?, sst: Any?, sdefs: Any?, target: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?): Any? {
+fun xaAirM4bParFusedChunkLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, dataMap: Any?, bcloTbl: Any?, mod: Any?, sst: Any?, sdefs: Any?, target: Any?, jitP: Any?, bcloSeen: Any?, bcloAcc: Any?, rtSeen: Any?, rtAcc: Any?, pctx: Any?, kdCtx: Any?): Any? {
     if (xaListLen(hfuncs) > 32L) {
         return xaAirM4bParFusedStreamLoop(
             hfuncs,
@@ -1272,12 +1274,13 @@ fun xaAirM4bParFusedChunkLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: Any?, dat
             bcloAcc,
             rtSeen,
             rtAcc,
-            pctx
+            pctx,
+            kdCtx
         )
     } else {
         val lr = xaAirM4bParFusedLowerLoop(
             hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx,
-            null
+            kdCtx, null
         )
         val lfuncs = nth(0L, lr)
         val nogcFns = xaBeX64ComputeNogcFns(lfuncs)
@@ -2831,7 +2834,8 @@ fun xaAirM4bParFusedChunk(task: Any?): Any? {
             null,
             emptyMap(),
             null,
-            pctx
+            pctx,
+            null
         )
         val mf = nth(0L, res)
         val csst = nth(1L, res)
@@ -3756,6 +3760,7 @@ fun xaAirM4bParFusedHfuncChunk(task: Any?): Any? {
     val wt2 = wopts.second.second
     val hoistBclo = if (pairp(wt2)) wt2.first else null
     val hoistTgt = if (pairp(wt2) && pairp(wt2.second)) wt2.second.first else null
+    val kdCtx = if (pairp(wt2) && pairp(wt2.second) && pairp(cddr(wt2))) cddr(wt2).first else null
     val m0 = xaCmodUpd(
         cmodw,
         _code,
@@ -3809,7 +3814,8 @@ fun xaAirM4bParFusedHfuncChunk(task: Any?): Any? {
         null,
         emptyMap(),
         null,
-        pctx
+        pctx,
+        kdCtx
     )
     val mf = nth(0L, res)
     val csst = nth(1L, res)
@@ -4242,6 +4248,7 @@ fun xaAirM4bFinishHmodPar(cmod0: Any?, topFn: Any?, prof: Any?, hfuncs: Any?, mo
     val dataMap = xaAirBuildDataMapLoop(modData, emptyMap())
     val wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, emptyMap()))
     val dataKinds = wcr.second
+    val kdCtx = xaAirOptKdCollectSeeds(wcr.first, modData)
     val cmodp = xaAirPreinternDataLoop(modData, cmod0b)
     val fSp = xaAirSplitTopFn(wcr.first, topFn, xaCmodXcmfuns(cmodp), null, null)
     val uHfns = fSp.first
@@ -4258,7 +4265,7 @@ fun xaAirM4bFinishHmodPar(cmod0: Any?, topFn: Any?, prof: Any?, hfuncs: Any?, mo
     val uChunks = xaAirLptPartition(uWeighted, nchunks)
     val kUser = xaListLen(uChunks)
     val target = xaAirRaTargetX64()
-    val wopts = listOf(preJitP, prof, bcloTbl, target)
+    val wopts = listOf(preJitP, prof, bcloTbl, target, kdCtx)
     if (preJitP != null) {
         val uTasks = xaAirM4bMkHfnTasks(
             uChunks, 0L, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, "hfn",
@@ -4593,7 +4600,7 @@ fun xaAirM4bO2InlinePick(cmod: Any?, plan0: Any?, topFn: Any?): Any? {
     val defs = nth(1L, sr.second)
     val pureClo = xaAirLCmodPureCloP(cmod, true)
     val hd = xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo)
-    val fns = hd.first
+    val fns = xaAirLTagModLocals(hd.first, cmod, topFn, null)
     val data = hd.second
     val kinds = xaAirOptHInlineBuildDataKinds(data, emptyMap())
     val ct = xaAirM4bInlineFinalCands(

@@ -3071,6 +3071,7 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
     let s = nth(2, ins)
     let sc = (constM == nil ? nil : xaBeX64PeepAlGet(s, constM))
     let fcl = ((pairp(r1) && !(d == 4) && !(d == 5) && !(d == s)) ? xaBeX64PeepFoldLeaLoad([14, d, s, 0], r1.0) : nil)
+    let cs = (fcl == nil ? xaBeX64PeepTryCommSwap(d, s, r1, refM) : nil)
     if d == s {
         return xaBeX64PeepRunEx(
             r1,
@@ -3089,6 +3090,21 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
     } else if fcl != nil {
         return xaBeX64PeepRunEx(
             (fcl, r1.1),
+            refM,
+            safeSlotMin,
+            hasJtblP,
+            copyM,
+            andM,
+            slotM,
+            constM,
+            lastFlags,
+            backM,
+            edgeCm,
+            acc
+        )
+    } else if cs != nil {
+        return xaBeX64PeepRunEx(
+            (cs, r1.1.1),
             refM,
             safeSlotMin,
             hasJtblP,

@@ -196,7 +196,10 @@ func xaAirOptBwLsetP(_ o: Any?) -> Any? {
                 "rt_fbip_i64_vec_set",
                 "rt_fbip_i32_vec_set",
                 "rt_fbip_f32_vec_set",
-                "rt_fbip_u8_vec_set"
+                "rt_fbip_u8_vec_set",
+                "rt_fbip_u8_vec_set_u16",
+                "rt_fbip_u8_vec_set_u32",
+                "rt_fbip_u8_vec_set_u56"
             ]
         ) != nil)
 }
@@ -4404,6 +4407,7 @@ private func xaAirOptKdFp(_ rpo: Any?, _ blocks: Any?, _ blkidx: Any?, _ rn: Any
     if Int64(backM.count) == 0 {
         return wr
     } else {
+        let initM = (entrySeed == nil ? [:] : [:].merging([0: entrySeed]) { _, new in new })
         let cr = xaAirOptKdCheckHdrs(
             mapKeys(backM),
             blocks,
@@ -4412,7 +4416,7 @@ private func xaAirOptKdFp(_ rpo: Any?, _ blocks: Any?, _ blkidx: Any?, _ rn: Any
             nth(6, wr),
             entrySeed,
             step,
-            [:],
+            initM,
             true
         )
         if cr.0 != nil {
@@ -4463,7 +4467,7 @@ private func xaAirOptKdRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ rngM: A
                 pairp(rv) &&
                 rv.0 == rv.1 &&
                 xaAirLFixnumFits(rv.0) != nil &&
-                xaAirOptKbIntOpP(opstr) != nil &&
+                (xaAirOptKbIntOpP(opstr) != nil || opstr == "l.val.bits") &&
                 !(xaAirOptKbConstFormP(ins, rv.0) != nil)) {
                 return xaAirMkInst(
                     dsts,
@@ -4536,7 +4540,9 @@ private func xaAirOptKdRwBlks(_ rpo: Any?, _ blocks: Any?, _ liveM: Any?, _ rngM
 func xaAirOptKdFnSeeded(_ fn: Any?, _ entrySeed: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
-    if (nb == 0 || !(xaAirOptKdHasDivBlks(blocks, 0, nb) != nil)) {
+    if (nb == 0 ||
+        (!(xaAirOptKdHasDivBlks(blocks, 0, nb) != nil) &&
+            (entrySeed == nil || !(xaAirOptLoopEnabledP(fn) != nil) || nb > 128))) {
         return fn
     } else {
         let valtbl = xaAirFnValtbl(fn)
@@ -4550,7 +4556,8 @@ func xaAirOptKdFnSeeded(_ fn: Any?, _ entrySeed: Any?) -> Any? {
         let predM = xaAirOptKdPreds(rpo, blocks, blkidx, [:])
         let hdr0 = (entrySeed == nil ? [:] : [:].merging([0: entrySeed]) { _, new in new })
         let wr = xaAirOptKdFp(rpo, blocks, blkidx, rn, valtbl, predM, backM, specM, entrySeed, hdr0, 1)
-        if (wr == nil || (Int64((nth(1, wr)).count) == 0 && Int64((nth(2, wr)).count) == 0)) {
+        if (wr == nil ||
+            (entrySeed == nil && Int64((nth(1, wr)).count) == 0 && Int64((nth(2, wr)).count) == 0)) {
             return fn
         } else {
             let rw = xaAirOptKdRwBlks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), [:], nil)
@@ -4726,10 +4733,15 @@ func xaAirOptLhLoopSafeP(_ bids: Any?, _ bm: Any?) -> Any? {
     }
 }
 
-/// Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-/// on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+/// Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+/// 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 private func xaAirOptLhOpOkP(_ op: Any?) -> Any? {
-    return (op == "l.umulh" || op == "l.mulh" || op == "l.mul")
+    return (op == "l.umulh" ||
+        op == "l.mulh" ||
+        op == "l.mul" ||
+        op == "l.add" ||
+        op == "l.sub" ||
+        op == "l.xor")
 }
 
 private func xaAirOptLhCountInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ cntM: Any?, _ ks: Any?) -> Any? {
@@ -4749,7 +4761,7 @@ private func xaAirOptLhCountInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ cntM
             xaAirVOpTag(nth(1, args)) == "imm-i") {
             let c = xaAirVOpArg1(nth(1, args))
             if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != nil)) {
-                let w = ((op == "l.umulh" || op == "l.mulh" || op == "l.mul") ? 6 : 1)
+                let w = ((op == "l.umulh" || op == "l.mulh" || op == "l.mul") ? 6 : 2)
                 let prev = ((cntM.index(forKey: c) != nil) ? cntM[c] : 0)
                 let nks = (prev == 0 ? (c, ks) : ks)
                 return xaAirOptLhCountInsts(insts, i + 1, n, cntM.merging([c: prev + w]) { _, new in new }, nks)
@@ -4944,11 +4956,13 @@ private func xaAirOptLhLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any
         let li = xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl)
         let bids = nth(1, li)
         let pre = nth(2, li)
-        if (pre == nil || !(xaAirOptLhLoopSafeP(bids, bm) != nil)) {
+        if (pre == nil ||
+            (numberp(pre) && (hm.index(forKey: pre) != nil)) ||
+            !(xaAirOptLhLoopSafeP(bids, bm) != nil)) {
             return xaAirOptLhLoops(hdrs.1, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, chg)
         } else {
             let cr = xaAirOptLhCountBlks(bids, bm, [:], nil)
-            let pr = xaAirOptLhPickN(cr.1, cr.0, valtbl, 2, id, [:], nil)
+            let pr = xaAirOptLhPickN(cr.1, cr.0, valtbl, 4, id, [:], nil)
             let km = nth(0, pr)
             let pins = nth(1, pr)
             if pins == nil {
