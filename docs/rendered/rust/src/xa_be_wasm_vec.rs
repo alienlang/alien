@@ -1193,17 +1193,20 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
         } else {
             m3
         };
-        let m5 = if al_truthy(&(xa_be_wasm_str_has_p(nm, "f32_vec"))) {
+        let m5 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "f32_vec"))) ||
+                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32")))) {
             map_put(m4, "has-f32v", true)
         } else {
             m4
         };
-        let m6 = if al_truthy(&(xa_be_wasm_str_has_p(nm, "f64_vec"))) {
+        let m6 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "f64_vec"))) ||
+                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")))) {
             map_put(m5, "has-f64v", true)
         } else {
             m5
         };
-        let m7 = if al_truthy(&(xa_be_wasm_str_has_p(nm, "i32_vec"))) {
+        let m7 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "i32_vec"))) ||
+                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")))) {
             map_put(m6, "has-i32v", true)
         } else {
             m6

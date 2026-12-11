@@ -1068,6 +1068,15 @@ fun xaBuiltinInfoE(name: Any?): Any? {
         name == "ext-bytes-cmp-str-range" -> {
             return listOf(4L, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range")
         }
+        name == "ext-bytes-f32-dot-at" -> {
+            return listOf(4L, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at")
+        }
+        name == "ext-bytes-f32-l2-at" -> {
+            return listOf(4L, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at")
+        }
+        name == "ext-bytes-f32-dot-batch" -> {
+            return listOf(9L, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch")
+        }
         else -> {
             return null
         }
@@ -5208,7 +5217,8 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                             "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"
                         ) != null) ||
                     (argc == 3L && xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel") != null) ||
-                    (argc == 4L && hname == "f64-vec-mask-dot") ||
+                    (argc == 4L &&
+                        xaStrIn(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at") != null) ||
                     (argc == 5L && hname == "f32-vec-dot-at")) -> {
                     return "f64"
                 }
@@ -5222,6 +5232,7 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                         ) != null) ||
                     (argc == 5L && hname == "f64-vec-scatter-add") ||
                     (argc == 8L && hname == "f32-vec-dot-batch") ||
+                    (argc == 9L && hname == "ext-bytes-f32-dot-batch") ||
                     (argc == 7L && xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge") != null) ||
                     (argc == 10L && xaStrIn(hname, "f32-beam-step", "f32-beam-search") != null) ||
                     (argc == 6L && xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows") != null) ||

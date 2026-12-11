@@ -1036,6 +1036,12 @@ export function xaBuiltinInfoE(name: unknown): unknown {
     return [3n, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"];
   } else if (al_equal(name, "ext-bytes-cmp-str-range")) {
     return [4n, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"];
+  } else if (al_equal(name, "ext-bytes-f32-dot-at")) {
+    return [4n, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at"];
+  } else if (al_equal(name, "ext-bytes-f32-l2-at")) {
+    return [4n, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"];
+  } else if (al_equal(name, "ext-bytes-f32-dot-batch")) {
+    return [9n, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"];
   } else {
     return null;
   }
@@ -4157,7 +4163,8 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 2n) &&
           al_truthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"))) ||
         (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) ||
-        (al_equal(argc, 4n) && al_equal(hname, "f64-vec-mask-dot")) ||
+        (al_equal(argc, 4n) &&
+          al_truthy(xaStrIn(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))) ||
         (al_equal(argc, 5n) && al_equal(hname, "f32-vec-dot-at")))) {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
@@ -4167,6 +4174,7 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
           al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"))) ||
         (al_equal(argc, 5n) && al_equal(hname, "f64-vec-scatter-add")) ||
         (al_equal(argc, 8n) && al_equal(hname, "f32-vec-dot-batch")) ||
+        (al_equal(argc, 9n) && al_equal(hname, "ext-bytes-f32-dot-batch")) ||
         (al_equal(argc, 7n) && al_truthy(xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
         (al_equal(argc, 10n) && al_truthy(xaStrIn(hname, "f32-beam-step", "f32-beam-search"))) ||
         (al_equal(argc, 6n) && al_truthy(xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) ||

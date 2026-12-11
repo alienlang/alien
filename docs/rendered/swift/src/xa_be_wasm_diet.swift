@@ -3676,6 +3676,77 @@ private func xaBeWasmDietCompactFbipBeamRoutines() -> Any? {
         ],
         [
             "routine",
+            "rt_fbip_ext_bytes_f32_dot_batch",
+            [
+                ["q", "val"],
+                ["eb", "val"],
+                ["bo_v", "val"],
+                ["dim_v", "val"],
+                ["rs_v", "val"],
+                ["ids", "val"],
+                ["off_v", "val"],
+                ["cnt_v", "val"],
+                ["out", "val"]
+            ],
+            "->",
+            ["val"],
+            [
+                "if",
+                [
+                    "==",
+                    [
+                        "call",
+                        "rt_w1d_eb_f32_dots_chk",
+                        "q",
+                        "eb",
+                        "bo_v",
+                        "dim_v",
+                        "rs_v",
+                        "ids",
+                        "off_v",
+                        "cnt_v",
+                        "out"
+                    ],
+                    0
+                ],
+                ["ret", [nil]]
+            ],
+            [
+                "let",
+                [
+                    [
+                        "c",
+                        "val",
+                        [
+                            "if",
+                            ["!=", ["call", "rt_w1d_f64v_inplace", "out"], 0],
+                            "out",
+                            ["call", "rt_w1d_f64v_copy", "out"]
+                        ]
+                    ]
+                ],
+                [
+                    "let-mv",
+                    [["base", "i64"], ["_blen", "i64"]],
+                    ["call", "rt_ext_bytes_resolve", "eb"],
+                    [
+                        "call-void",
+                        "rt_w1d_f32_dots",
+                        ["+", ["val->i64", "q"], 11],
+                        ["+", "base", ["sar", ["val->i64", "bo_v"], 3]],
+                        ["sar", ["val->i64", "dim_v"], 3],
+                        ["sar", ["val->i64", "rs_v"], 3],
+                        ["+", ["+", ["val->i64", "ids"], 11], ["shl", ["sar", ["val->i64", "off_v"], 3], 2]],
+                        0,
+                        ["sar", ["val->i64", "cnt_v"], 3],
+                        ["+", ["val->i64", "c"], 11]
+                    ]
+                ],
+                ["ret", "c"]
+            ]
+        ],
+        [
+            "routine",
             "rt_fbip_f32_vec_rng_select",
             [
                 ["g", "val"],

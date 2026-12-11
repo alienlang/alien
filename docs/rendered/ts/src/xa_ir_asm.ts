@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1307,14 +1307,14 @@ export function xaRtCrc32cBBytes(): unknown {
 }
 
 /**
- * Emit the x86-64 SSE4.2 CRC32C leaf `rt_crc32c_hw(rdi=seed_u32, rsi=ptr, rdx=len) -> rax=crc_u32`, chaining a
- * finished CRC like `dbt/crc32c-update`. Frameless nogc leaf clobbering only rax, rsi, rdx and flags; callers gate it
- * on `rt_has_sse42` == 1, since the crc32 instructions raise #UD without SSE4.2. A negative len instead runs
- * `m4b_detect_sse42` and returns the flag it stored (1 or 2): C-hosted objects and libraries never run the static-ELF
- * startup probe, so their first CRC32C settles it (racing first calls store the same value).
+ * Emit the x86-64 SSE4.2 (+ optional PCLMULQDQ / AVX2+VPCLMULQDQ) CRC32C leaf `rt_crc32c_hw(rdi=seed_u32, rsi=ptr, rdx=len) -> rax=crc_u32`.
+ * Frameless SysV nogc leaf; callers gate on `(rt_has_sse42 & 1) != 0` (`1`=SSE4.2, `3`=SSE4.2+PCLMUL, `7`=+VPCLMUL, `2`=SW).
+ * Negative len runs `m4b_detect_sse42` and returns the flag stored.
  */
 export function xaRtCrc32cHwOnto(acc: unknown): unknown {
-  return xaAsm(acc, label("rt_crc32c_hw"), cmpRi(2n, 0n), jcc("l", ".Lrt_crc32c_hw_probe"), movRr32(0n, 7n), notR(0n), cmpRi(2n, 8n), jcc("b", ".Lrt_crc32c_hw_tail"), label(".Lrt_crc32c_hw_q"), ascii(xaRtCrc32cQBytes()), addRi(6n, 8n), subRi(2n, 8n), cmpRi(2n, 8n), jcc("ae", ".Lrt_crc32c_hw_q"), label(".Lrt_crc32c_hw_tail"), cmpRi(2n, 0n), jcc("e", ".Lrt_crc32c_hw_done"), label(".Lrt_crc32c_hw_b"), ascii(xaRtCrc32cBBytes()), addRi(6n, 1n), subRi(2n, 1n), jcc("ne", ".Lrt_crc32c_hw_b"), label(".Lrt_crc32c_hw_done"), notR(0n), movRr32(0n, 0n), ret(), label(".Lrt_crc32c_hw_probe"), call("m4b_detect_sse42"), movRrip(0n, "rt_has_sse42"), ret(), xaRtCrc32cDetectOnto);
+  const a0 = xaAsm(acc, label("rt_crc32c_hw"), cmpRi(2n, 0n), jcc("l", ".Lrt_crc32c_hw_probe"), movRr32(0n, 7n), notR(0n), movRr32(0n, 0n));
+  const a1 = xaRtCrc32cFastOnto(a0);
+  return xaAsm(a1, label(".Lrt_crc32c_hw_1w"), cmpRi(2n, 8n), jcc("b", ".Lrt_crc32c_hw_tail"), label(".Lrt_crc32c_hw_q"), ascii(xaRtCrc32cQBytes()), addRi(6n, 8n), subRi(2n, 8n), cmpRi(2n, 8n), jcc("ae", ".Lrt_crc32c_hw_q"), label(".Lrt_crc32c_hw_tail"), cmpRi(2n, 0n), jcc("e", ".Lrt_crc32c_hw_done"), label(".Lrt_crc32c_hw_b"), ascii(xaRtCrc32cBBytes()), addRi(6n, 1n), subRi(2n, 1n), jcc("ne", ".Lrt_crc32c_hw_b"), label(".Lrt_crc32c_hw_done"), notR(0n), movRr32(0n, 0n), ret(), label(".Lrt_crc32c_hw_probe"), call("m4b_detect_sse42"), movRrip(0n, "rt_has_sse42"), ret(), xaRtCrc32cDetectOnto);
 }
 
 /**
@@ -1322,7 +1322,15 @@ export function xaRtCrc32cHwOnto(acc: unknown): unknown {
  * (SSE4.2) is set and `ALIEN_NO_SSE42=1` is absent from the environment, else to 2 (portable CRC32C loop). Keeps rbx.
  */
 export function xaRtCrc32cDetectOnto(acc: unknown): unknown {
-  return xaAsm(acc, label("m4b_detect_sse42"), push(3n), movRi(0n, 1n), xorRr(1n, 1n), cpuid(), pop(3n), movRi(0n, 2n), testRi(1n, 1048576n), jcc("e", ".Lrt_sse42_store"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lrt_sse42_set"), label(".Lrt_sse42_env_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lrt_sse42_set"), addRi(8n, 8n), leaRip(10n, ".Lrt_sse42_env_key"), movRi(11n, 15n), label(".Lrt_sse42_env_cmp"), cmpRi(11n, 0n), jcc("e", ".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lrt_sse42_env_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lrt_sse42_env_cmp"), label(".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lrt_sse42_env_lp"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lrt_sse42_no"), jmp(".Lrt_sse42_env_lp"), label(".Lrt_sse42_no"), movRi(0n, 2n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_set"), movRi(0n, 1n), label(".Lrt_sse42_store"), movRipr("rt_has_sse42", 0n), ret(), label(".Lrt_sse42_env_key"), ascii("ALIEN_NO_SSE42="));
+  return xaAsm(acc, label("m4b_detect_sse42"), push(3n), movRi(0n, 1n), xorRr(1n, 1n), cpuid(), pop(3n), movRi(0n, 2n), testRi(1n, 1048576n), jcc("e", ".Lrt_sse42_store"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lrt_sse42_set"), label(".Lrt_sse42_env_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lrt_sse42_set"), addRi(8n, 8n), leaRip(10n, ".Lrt_sse42_env_key"), movRi(11n, 15n), label(".Lrt_sse42_env_cmp"), cmpRi(11n, 0n), jcc("e", ".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lrt_sse42_env_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lrt_sse42_env_cmp"), label(".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lrt_sse42_env_lp"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lrt_sse42_no"), jmp(".Lrt_sse42_env_lp"), label(".Lrt_sse42_no"), movRi(0n, 2n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_set"), movRi(0n, 1n), testRi(1n, 2n), jcc("e", ".Lrt_sse42_store"), movRi(0n, 3n), movRr(10n, 1n), andRi(10n, 402653184n), cmpRi(10n, 402653184n), jcc("ne", ".Lrt_sse42_store"), movRrip(8n, "rt_has_sse42"), cmpRi(8n, 4n), jcc("e", ".Lrt_sse42_store"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lrt_sse42_vpchk"), label(".Lrt_sse42_noavx_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lrt_sse42_vpchk"), addRi(8n, 8n), leaRip(10n, ".Lrt_sse42_noavx_key"), movRi(11n, 14n), label(".Lrt_sse42_noavx_cmp"), cmpRi(11n, 0n), jcc("e", ".Lrt_sse42_noavx_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lrt_sse42_noavx_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lrt_sse42_noavx_cmp"), label(".Lrt_sse42_noavx_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lrt_sse42_noavx_lp"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lrt_sse42_cap3"), jmp(".Lrt_sse42_noavx_lp"), label(".Lrt_sse42_cap3"), movRi(0n, 3n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_vpchk"), push(3n), movRi(0n, 0n), cpuid(), cmpRi(0n, 7n), jcc("b", ".Lrt_sse42_novp"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_sse42_novp"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lrt_sse42_novp"), testRi(1n, 1024n), jcc("e", ".Lrt_sse42_novp"), pop(3n), movRi(0n, 7n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_novp"), pop(3n), movRi(0n, 3n), label(".Lrt_sse42_store"), movRipr("rt_has_sse42", 0n), ret(), label(".Lrt_sse42_env_key"), ascii("ALIEN_NO_SSE42="), label(".Lrt_sse42_noavx_key"), ascii("ALIEN_NO_AVX2="));
+}
+
+/**
+ * Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries
+ * that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_avx2_fma` when AVX2+FMA+YMM are active. Keeps rbx.
+ */
+export function xaRtX64DetectAvx2Onto(acc: unknown): unknown {
+  return xaAsm(acc, label("rt_x64_detect_avx2_fma"), push(3n), movRi(0n, 0n), cpuid(), cmpRi(0n, 7n), jcc("b", ".Lrt_det_avx2_done"), movRi(0n, 1n), cpuid(), andRi(1n, 402657280n), cmpRi(1n, 402657280n), jcc("ne", ".Lrt_det_avx2_done"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_det_avx2_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lrt_det_avx2_done"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label(".Lrt_det_avx2_done"), pop(3n), ret());
 }
 
 /** Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately. */

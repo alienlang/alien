@@ -4296,7 +4296,9 @@ func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 				alEqual(hn, "ffi-read-f32") ||
 				alEqual(hn, "ffi-f64-dot-ptr") ||
 				alEqual(hn, "f32-vec-dot") ||
-				alEqual(hn, "f32-vec-dot-at"))
+				alEqual(hn, "f32-vec-dot-at") ||
+				alEqual(hn, "ext-bytes-f32-dot-at") ||
+				alEqual(hn, "ext-bytes-f32-l2-at"))
 		}
 	}
 }

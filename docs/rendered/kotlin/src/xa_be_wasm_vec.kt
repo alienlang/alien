@@ -1310,9 +1310,23 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
                 m3
             }
         }
-        val m5 = if (xaBeWasmStrHasP(nm, "f32_vec") != null) (m4 + ("has-f32v" to true)) else m4
-        val m6 = if (xaBeWasmStrHasP(nm, "f64_vec") != null) (m5 + ("has-f64v" to true)) else m5
-        val m7 = if (xaBeWasmStrHasP(nm, "i32_vec") != null) (m6 + ("has-i32v" to true)) else m6
+        val m5 = if (xaBeWasmStrHasP(nm, "f32_vec") != null || xaBeWasmStrHasP(nm, "ext_bytes_f32") != null) (m4 + ("has-f32v" to true)) else m4
+        val m6 = run {
+            if (xaBeWasmStrHasP(nm, "f64_vec") != null ||
+                xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch") != null) {
+                (m5 + ("has-f64v" to true))
+            } else {
+                m5
+            }
+        }
+        val m7 = run {
+            if (xaBeWasmStrHasP(nm, "i32_vec") != null ||
+                xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch") != null) {
+                (m6 + ("has-i32v" to true))
+            } else {
+                m6
+            }
+        }
         val m8 = if (xaBeWasmStrHasP(nm, "i64_vec") != null) (m7 + ("has-i64v" to true)) else m7
         val m9 = if (xaBeWasmStrHasP(nm, "u8_vec") != null || nm == "rt_b_bytes_from_tvec") (m8 + ("has-u8v" to true)) else m8
         val m10 = if (xaBeWasmStrHasP(nm, "slice") != null) (m9 + ("has-slice" to true)) else m9

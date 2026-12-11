@@ -1086,12 +1086,12 @@ def xa_air_rt_w1f_crc32c_raw_routine():
             ],
             [
                 sym("if"),
-                [sym("=="), sym("f"), 0],
+                [sym("or"), [sym("=="), sym("f"), 0], [sym("=="), sym("f"), 4]],
                 [sym("set!"), sym("f"), [sym("call"), "rt_crc32c_hw", 0, 0, -1]]
             ],
             [
                 sym("if"),
-                [sym("=="), sym("f"), 1],
+                [sym("!="), [sym("and"), sym("f"), 1], 0],
                 [sym("tailcall"), "rt_crc32c_hw", [sym("and"), sym("seed"), 4294967295], sym("base"), sym("len")]
             ],
             [sym("tailcall"), "rt_crc32c_sw", sym("seed"), sym("base"), sym("len")]

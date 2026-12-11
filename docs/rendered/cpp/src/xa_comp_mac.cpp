@@ -1508,6 +1508,12 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{3}, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at");
   } else if (al_equal(name, "ext-bytes-cmp-str-range")) {
     return al_list(int64_t{4}, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range");
+  } else if (al_equal(name, "ext-bytes-f32-dot-at")) {
+    return al_list(int64_t{4}, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at");
+  } else if (al_equal(name, "ext-bytes-f32-l2-at")) {
+    return al_list(int64_t{4}, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at");
+  } else if (al_equal(name, "ext-bytes-f32-dot-batch")) {
+    return al_list(int64_t{9}, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch");
   } else {
     return nullptr;
   }
@@ -5155,7 +5161,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
           ))) ||
         (al_equal(argc, int64_t{3}) &&
           al_truthy(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) ||
-        (al_equal(argc, int64_t{4}) && al_equal(hname, "f64-vec-mask-dot")) ||
+        (al_equal(argc, int64_t{4}) &&
+          al_truthy(xa_str_in(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))) ||
         (al_equal(argc, int64_t{5}) && al_equal(hname, "f32-vec-dot-at"))) {
         return "f64";
       } else if ((al_equal(argc, int64_t{1}) && al_equal(hname, "f64-vec-from-list")) ||
@@ -5174,6 +5181,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
           ))) ||
         (al_equal(argc, int64_t{5}) && al_equal(hname, "f64-vec-scatter-add")) ||
         (al_equal(argc, int64_t{8}) && al_equal(hname, "f32-vec-dot-batch")) ||
+        (al_equal(argc, int64_t{9}) && al_equal(hname, "ext-bytes-f32-dot-batch")) ||
         (al_equal(argc, int64_t{7}) &&
           al_truthy(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
         (al_equal(argc, int64_t{10}) &&

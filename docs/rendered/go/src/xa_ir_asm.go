@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1353,19 +1353,23 @@ func xaRtCrc32cBBytes() any {
 	return bytesConcat([]any{bytesByte(242), bytesByte(15), bytesByte(56), bytesByte(240), bytesByte(6)})
 }
 
-// Emit the x86-64 SSE4.2 CRC32C leaf `rt_crc32c_hw(rdi=seed_u32, rsi=ptr, rdx=len) -> rax=crc_u32`, chaining a
-// finished CRC like `dbt/crc32c-update`. Frameless nogc leaf clobbering only rax, rsi, rdx and flags; callers gate it
-// on `rt_has_sse42` == 1, since the crc32 instructions raise #UD without SSE4.2. A negative len instead runs
-// `m4b_detect_sse42` and returns the flag it stored (1 or 2): C-hosted objects and libraries never run the static-ELF
-// startup probe, so their first CRC32C settles it (racing first calls store the same value).
+// Emit the x86-64 SSE4.2 (+ optional PCLMULQDQ / AVX2+VPCLMULQDQ) CRC32C leaf `rt_crc32c_hw(rdi=seed_u32, rsi=ptr, rdx=len) -> rax=crc_u32`.
+// Frameless SysV nogc leaf; callers gate on `(rt_has_sse42 & 1) != 0` (`1`=SSE4.2, `3`=SSE4.2+PCLMUL, `7`=+VPCLMUL, `2`=SW).
+// Negative len runs `m4b_detect_sse42` and returns the flag stored.
 func xaRtCrc32cHwOnto(acc any) any {
-	return xaAsm(
+	a0 := xaAsm(
 		acc,
 		label("rt_crc32c_hw"),
 		cmpRi(2, 0),
 		jcc("l", ".Lrt_crc32c_hw_probe"),
 		movRr32(0, 7),
 		notR(0),
+		movRr32(0, 0),
+	)
+	a1 := xaRtCrc32cFastOnto(a0)
+	return xaAsm(
+		a1,
+		label(".Lrt_crc32c_hw_1w"),
 		cmpRi(2, 8),
 		jcc("b", ".Lrt_crc32c_hw_tail"),
 		label(".Lrt_crc32c_hw_q"),
@@ -1442,11 +1446,113 @@ func xaRtCrc32cDetectOnto(acc any) any {
 		jmp(".Lrt_sse42_store"),
 		label(".Lrt_sse42_set"),
 		movRi(0, 1),
+		testRi(1, 2),
+		jcc("e", ".Lrt_sse42_store"),
+		movRi(0, 3),
+		movRr(10, 1),
+		andRi(10, 402653184),
+		cmpRi(10, 402653184),
+		jcc("ne", ".Lrt_sse42_store"),
+		movRrip(8, "rt_has_sse42"),
+		cmpRi(8, 4),
+		jcc("e", ".Lrt_sse42_store"),
+		movRrip(8, "rt_cli_envp"),
+		cmpRi(8, 0),
+		jcc("e", ".Lrt_sse42_vpchk"),
+		label(".Lrt_sse42_noavx_lp"),
+		movRm(9, 8, 0),
+		cmpRi(9, 0),
+		jcc("e", ".Lrt_sse42_vpchk"),
+		addRi(8, 8),
+		leaRip(10, ".Lrt_sse42_noavx_key"),
+		movRi(11, 14),
+		label(".Lrt_sse42_noavx_cmp"),
+		cmpRi(11, 0),
+		jcc("e", ".Lrt_sse42_noavx_hit"),
+		movzxRm8(0, 9, 0),
+		movzxRm8(2, 10, 0),
+		cmpRr(0, 2),
+		jcc("ne", ".Lrt_sse42_noavx_lp"),
+		addRi(9, 1),
+		addRi(10, 1),
+		subRi(11, 1),
+		jmp(".Lrt_sse42_noavx_cmp"),
+		label(".Lrt_sse42_noavx_hit"),
+		movzxRm8(0, 9, 0),
+		cmpRi(0, 49),
+		jcc("ne", ".Lrt_sse42_noavx_lp"),
+		movzxRm8(0, 9, 1),
+		cmpRi(0, 0),
+		jcc("e", ".Lrt_sse42_cap3"),
+		jmp(".Lrt_sse42_noavx_lp"),
+		label(".Lrt_sse42_cap3"),
+		movRi(0, 3),
+		jmp(".Lrt_sse42_store"),
+		label(".Lrt_sse42_vpchk"),
+		push(3),
+		movRi(0, 0),
+		cpuid(),
+		cmpRi(0, 7),
+		jcc("b", ".Lrt_sse42_novp"),
+		xorRr(1, 1),
+		xgetbv(),
+		andRi(0, 6),
+		cmpRi(0, 6),
+		jcc("ne", ".Lrt_sse42_novp"),
+		movRi(0, 7),
+		xorRr(1, 1),
+		cpuid(),
+		testRi(3, 32),
+		jcc("e", ".Lrt_sse42_novp"),
+		testRi(1, 1024),
+		jcc("e", ".Lrt_sse42_novp"),
+		pop(3),
+		movRi(0, 7),
+		jmp(".Lrt_sse42_store"),
+		label(".Lrt_sse42_novp"),
+		pop(3),
+		movRi(0, 3),
 		label(".Lrt_sse42_store"),
 		movRipr("rt_has_sse42", 0),
 		ret(),
 		label(".Lrt_sse42_env_key"),
 		ascii("ALIEN_NO_SSE42="),
+		label(".Lrt_sse42_noavx_key"),
+		ascii("ALIEN_NO_AVX2="),
+	)
+}
+
+// Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries
+// that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_avx2_fma` when AVX2+FMA+YMM are active. Keeps rbx.
+func xaRtX64DetectAvx2Onto(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_x64_detect_avx2_fma"),
+		push(3),
+		movRi(0, 0),
+		cpuid(),
+		cmpRi(0, 7),
+		jcc("b", ".Lrt_det_avx2_done"),
+		movRi(0, 1),
+		cpuid(),
+		andRi(1, 402657280),
+		cmpRi(1, 402657280),
+		jcc("ne", ".Lrt_det_avx2_done"),
+		xorRr(1, 1),
+		xgetbv(),
+		andRi(0, 6),
+		cmpRi(0, 6),
+		jcc("ne", ".Lrt_det_avx2_done"),
+		movRi(0, 7),
+		xorRr(1, 1),
+		cpuid(),
+		testRi(3, 32),
+		jcc("e", ".Lrt_det_avx2_done"),
+		movRi(0, 1),
+		movRipr("rt_has_avx2_fma", 0),
+		label(".Lrt_det_avx2_done"),
+		pop(3),
+		ret(),
 	)
 }
 

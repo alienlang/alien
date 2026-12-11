@@ -4085,23 +4085,26 @@ function xaAirH2lLowerRtNumber(ins: unknown, dsts: unknown, origArgs: unknown, a
  */
 export function xaAirH2lF64vRedP(cname: unknown, args: unknown, dst: unknown, valtbl: unknown): unknown {
   return (
-    al_bool((!(dst === null))) &&
-    (
-      (
-        al_equal(cname, "rt_b_f64_vec_sum") &&
-        (al_bool((xaListLen(args) === 2n)) && al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))
-      ) ||
-      (
-        al_equal(cname, "rt_b_f64_vec_dot") &&
-        (
-          al_bool((xaListLen(args) === 3n)) &&
-          (
-            al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
-            al_equal(xaAirVOpType(nth(2n, args), valtbl), "val")
+    (!(dst === null))
+      ? (
+        (al_equal(cname, "rt_b_f64_vec_sum") &&
+          (xaListLen(args) === 2n) &&
+          al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))
+          ? true
+          : (
+            (al_equal(cname, "rt_b_f64_vec_dot") &&
+              (xaListLen(args) === 3n) &&
+              al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+              al_equal(xaAirVOpType(nth(2n, args), valtbl), "val"))
+              ? true
+              : (
+                (al_equal(cname, "rt_ext_bytes_f32_dot_at") || al_equal(cname, "rt_ext_bytes_f32_l2_at"))
+                  ? ((xaListLen(args) === 5n) ? xaAirH2lAllValOpsP(tail(args), valtbl) : null)
+                  : null
+              )
           )
-        )
       )
-    )
+      : null
   );
 }
 

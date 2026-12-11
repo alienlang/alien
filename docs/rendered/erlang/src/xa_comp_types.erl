@@ -2095,7 +2095,31 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                                         false -> 1
                                                     end
                                                 end;
-                                                false -> 0
+                                                false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))) of
+                                                    true -> case (Idx =:= 0) of
+                                                        true -> "ext-bytes";
+                                                        false -> case (Idx =:= 2) of
+                                                            true -> "f32-vec";
+                                                            false -> 1
+                                                        end
+                                                    end;
+                                                    false -> case ((Argc =:= 9) andalso (Hn =:= "ext-bytes-f32-dot-batch")) of
+                                                        true -> case (Idx =:= 0) of
+                                                            true -> "f32-vec";
+                                                            false -> case (Idx =:= 1) of
+                                                                true -> "ext-bytes";
+                                                                false -> case (Idx =:= 5) of
+                                                                    true -> "i32-vec";
+                                                                    false -> case (Idx =:= 8) of
+                                                                        true -> "f64-vec";
+                                                                        false -> 1
+                                                                    end
+                                                                end
+                                                            end
+                                                        end;
+                                                        false -> 0
+                                                    end
+                                                end
                                             end
                                         end
                                     end

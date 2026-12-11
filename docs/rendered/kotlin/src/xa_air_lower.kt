@@ -3814,6 +3814,15 @@ private fun xaAirLRtBuiltinEb(hn: Any?): Any? {
         hn == "ext-bytes-cmp-str-range" -> {
             return listOf(4L, 4L, "rt_ext_bytes_cmp_str_range", null)
         }
+        hn == "ext-bytes-f32-dot-at" -> {
+            return listOf(4L, 4L, "rt_ext_bytes_f32_dot_at", null)
+        }
+        hn == "ext-bytes-f32-l2-at" -> {
+            return listOf(4L, 4L, "rt_ext_bytes_f32_l2_at", null)
+        }
+        hn == "ext-bytes-f32-dot-batch" -> {
+            return listOf(9L, 9L, "rt_b_ext_bytes_f32_dot_batch", null)
+        }
         else -> {
             return null
         }
