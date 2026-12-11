@@ -22,6 +22,93 @@
 
   ;; Casts an erased slot only after its enclosing shape and slot tag have passed validation.
   (def- (narrow a z) ((v a)) -> z (let ((w (if (eq 0 1) 0 v))) w))
+  ;; Zero-tail-guard fixnum extractor for already-validated integer struct fields.
+  (defmacro fix-slot (x) `(let ((v# ,x)) (if (fixnump v#) (narrow v#) 0)))
+  ;; Inline zero-call integer range and overflow guards (eliminates cross-module bayes_core/fits? & in-range?).
+  (defmacro in-range? (x lo hi) `(let ((v# ,x)) (and (fixnump v#) (fx>= v# ,lo) (fx<= v# ,hi))))
+  (defmacro fits? (a b cap) `(let ((a# ,a) (b# ,b) (c# ,cap)) (and (fx> a# 0) (fx> b# 0) (fx<= a# (fx/ c# b#)))))
+  ;; Packs f64 literals or exact u64 bit words into a read-only little-endian byte table at expansion time.
+  (defmacro pack-words (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs)
+                    (cons (bytes-u64 (if (f64p (car xs)) (f64->bits (car xs)) (car xs))) acc))))))
+      (go go ws nil)))
+  ;; Exact copy of ml.math_pure's exp-tab for zero-alloc bit-exact exp-u in IMM mode updates.
+  (defmacro exp-tab ()
+    `(pack-words 0 8637904085296611328 4367149474599452526 8637928539397239605 13578739988850859101
+                 8637953126281216097 13587463954133116625 8637977846669541253 4363093389540324883 8638002701287130484
+                 13586179750647926522 8638027690862835422 4350749156061923425 8638052816129465288 4364168240100004761
+                 8638078077823808387 4366128403083131757 8638103476686653711 4363624214708482044 8638129013462812663
+                 4341116261916187857 8638154688901140898 13576667550842908171 8638180503754560283 13588862361555418382
+                 8638206458780080977 13569487443606825557 8638232554738823628 13587862706032342038 8638258792396041696
+                 4359717415120819631 8638285172521143889 13582886257094398792 8638311695887716731 13587113717893313085
+                 8638338363273547242 4362731899485115327 8638365175460645749 13589288191656061734 8638392133235268820
+                 4367063335334195040 8638419237387942314 13587333149746411677 8638446488713484573 4362421515177083789
+                 8638473888011029718 4359618604155798653 8638501436084051094 4365834109879625876 8638529133740384824
+                 4361558225371547773 8638556981792253503 4359562691856033778 8638584981056290013 13589251765121910878
+                 8638613132353561473 4360319936817113905 8638641436509593313 13564034602756980730 8638669894354393488
+                 4362641697437125300 8638698506722476811 4354440509323660175 8638727274452889430 4360414030434708406
+                 8638756198389233429 4361245865020257356 8638785279379691569 4363949802402347082 8638814518277052159
+                 13584725097160006404 8638843915938734065 13588005410925400168 8638873473226811851
+                 13589902112758771086 8638903191008041062 13578865146911274706 8638933070153883639
+                 13589920948748688149 8638963111540533477 4361066948569222253 8638993316048942114 13588224706282547594
+                 8639023684564844572 13571781710912653659 8639054217978785322 13581779622207003163 8639084917186144407
+                 4342424336897059857 8639115783087163693 4365789078613288175 8639146816586973271 4354643160121541497
+                 8639178018595618000 4365113450260533808 8639209390028084190 4356828907110576048 8639240931804326439
+                 4364865165386375287 8639272644849294605 13587241551866733454 8639304530092960935 13585071772441748297
+                 8639336588470347330 13580849621492512863 8639368820921552770 13584565421834198262 8639401228391780879
+                 4364890759862540174 8639433811831367642 4358244976955136773 8639466572195809277 4364097860734309385
+                 8639499510445790249 4338311716453074666 8639532627547211447 4365169902980743221 8639565924471218504
+                 13586485183986103967 8639599402194230281 13586291098077056424 8639633061697967493
+                 13584074153218795950 8639666903969481504 13588431951308937304 8639700930001183269 4347962289735735652
+                 8639735140790872435 13588402342996091432 8639769537341766605 13576684563168803202 8639804120662530751
+                 13574807981113846254 8639838891767306799 13583098632124532817 8639873851675743364
+                 13580639192812764879 8639909001413025652 13584807330835037616 8639944342009905524
+                 13584573029057685130 8639979874502731721 4364160436192007379 8640015599933480255 13581505024848930077
+                 8640051519349784967 4365374511615819883 8640087633804968242 4352143969406577749 8640123944358071906
+                 13585286144244043586 8640160452073888274 13588320735159072564 8640197158022991379
+                 13582960398152892190 8640234063281768365 13588719419377473390 8640271168932451053 4364178698342926848
+                 8640308476063147673 4363345029737015988 8640345985767874779 13575457177841559551 8640383699146589324
+                 4358348108421357380 8640421617305220918 13588214532259331459 8640459741355704262 13573191462042738217
+                 8640498072416011749 13577266531058891097 8640536611610186255 13587996981358557610 8640575360068374096
+                 13584486419852070475 8640614318926858170 4355455812241575463 8640653489328091280 4354367543587795899
+                 8640692872420729635 13585043422533788259 8640732469359666533 4362612029712904661 8640772281306066227
+                 13587848060628417301 8640812309427397981 4364212552380330450 8640852554897470296 4360726356711135923
+                 8640893018896465343 13583665500206833076 8640933702610973562 4362891239881388935 8640974607234028461
+                 13587495931142593018 8641015733965141606 13570968390383480506 8641057084010337787
+                 13587540456847636032 8641098658582190394 13576337421119623988 8641140458899856967
+                 13587904206984481333 8641182486189114954 4356388038631218637 8641224741682397650 13587850440691849388
+                 8641267226618830345 4355946959017544883 8641309942244266652 4363674894410448276 8641352889811325050
+                 4360857247493478828 8641396070579425611 4351547817417644647 8641439485814826933 4352565403421120872
+                 8641483136790663273 13583008314044495314 8641527024786981882 13587269216817379951 8641571151090780540
+                 13587375117699492169 8641615516996045298 4356286533989107623 8641660123803788423 13583579534434771471
+                 8641704972822086552 4363524392198705836 8641750065366119045 4360674496013757259 8641795402758206560
+                 13583653763942727199 8641840986327849823 13585436725991640521 8641886817411768617 4356306869484685523
+                 8641932897353940982 4360546482996998769 8641979227505642627 13587350259894555120 8642025809225486554
+                 13586707622498890877 8642072643879462897 4363640302291525640 8642119732840978983 4360658257139329842
+                 8642167077490899607 4362409866909812206 8642214679217587520 13586858401655940077 8642262539416944148
+                 4357102052301720989 8642310659492450520 4346824392926350473 8642359040855208433
+                 0.005415212348111709 1.2864023111638346e-14 0.4999999999999665
+                 0.16666666666665855 0.04166668112763277 0.008333335903143963))
+  ;; Cold fallback keeps ml.math_pure/exp out of the hot exp-u frame.
+  (def- exp-slow ((x f64)) -> f64 (let ((v (math/exp x))) v))
+  ;; Zero-alloc leaf e^x matching ml.math_pure/exp bit-for-bit on |x| < 88 via inline bits->f64.
+  (def- exp-u ((x f64)) -> f64
+    (if (f64< (f64* x x) 7744.0)
+      (let* ((tab (exp-tab))
+             (ks (f64+ (f64* 184.6649652337873 x) 6755399441055744.0))
+             (kd (f64- ks 6755399441055744.0))
+             (k0 (f64->int ks))
+             (k (if (fixnump k0) (fx- k0 6755399441055744) 0))
+             (r (f64- (f64- x (f64* (bytes-f64-at tab 2048) kd)) (f64* (bytes-f64-at tab 2056) kd)))
+             (j (fxshl (fxand k 127) 4)) (top (fxshr k 7))
+             (sc (bytes-f64-at tab (fx+ j 8))) (r2 (f64* r r))
+             (tmp (f64+ (f64+ (f64+ (bytes-f64-at tab j) r)
+                              (f64* (f64+ (bytes-f64-at tab 2064) (f64* (bytes-f64-at tab 2072) r)) r2))
+                        (f64* (f64* r2 r2) (f64+ (bytes-f64-at tab 2080) (f64* (bytes-f64-at tab 2088) r))))))
+        (f64* (f64+ sc (f64* sc tmp)) (bits->f64 (fxshl (fx+ top 128) 52))))
+      (exp-slow x)))
   ;; Avoids allocating boxed floats in inner loops.
   (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
   ;; 4-way FP ILP finiteness accumulator (zero runtime f64-vec-sum call on small mode vectors/matrices).
@@ -126,8 +213,8 @@
       (t (prod-rows! a b 0 rows inner cols t (f64-vec-make (fx* rows cols) 0.0)))))
   ;; Caps dense workspace and a whole mode bank before allocating a single numeric row.
   (def- bank-size? ((m int) (d int) (b0 g/NfiltBudget)) -> bool
-    (and (fixnump m) (fixnump d) (b/in-range? m 1 (at b0 1)) (b/in-range? d 1 (at b0 1))
-      (b/fits? m m (at b0 0)) (b/fits? m (fx+ d (fx* d d)) (at b0 0))))
+    (and (fixnump m) (fixnump d) (in-range? m 1 (at b0 1)) (in-range? d 1 (at b0 1))
+      (fits? m m (at b0 0)) (fits? m (fx+ d (fx* d d)) (at b0 0))))
   ;; Converts a probability lane without taking the logarithm of zero.
   (def- log-prob ((p f64)) -> f64
     (if (f64= p 0.0) (neg-inf) (let ((v (math/log p))) v)))
@@ -144,11 +231,11 @@
     (if (fx= i (len v)) (and (f64> s 0.99999999999998) (f64< s 1.00000000000002))
       (let ((p (f64-vec-ref v i)))
         (and (or (fin? p) (f64= p (neg-inf))) (not (f64> p 0.0))
-          (valid-logs? v (fx+ i 1) (f64+ s (math/exp p)))))))
+          (valid-logs? v (fx+ i 1) (f64+ s (exp-u p)))))))
   ;; Converts either direction between normalized log masses and display probabilities.
   (def- convert! ((a f64-vec) (to-log bool) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i (len a)) out
-      (let* ((x (f64-vec-ref a i)) (v (if to-log (log-prob x) (math/exp x))))
+      (let* ((x (f64-vec-ref a i)) (v (if to-log (log-prob x) (exp-u x))))
         (convert! a to-log (fx+ i 1) (f64-vec-set out i v)))))
   ;; Converts the whole mode vector using an independently initialized output.
   (def- convert ((a f64-vec) (to-log bool)) -> f64-vec
@@ -190,7 +277,7 @@
     (if (nfiltimmstate-p raw)
       (let* (((v (vec a)) (narrow raw)) (mr (at v 1)) (dr (at v 2)) (tick (at v 3)) (p (at v 4)) (ss (at v 5)))
         (if (and (fixnump mr) (fixnump dr) (b/in-range? tick 0 (at b0 2)) (f64-vecp p) (vecp ss))
-          (let ((m (b/as-fix mr)) (d (b/as-fix dr)))
+          (let (((m i64) (narrow mr)) ((d i64) (narrow dr)))
             (if (and (bank-size? m d b0) (fx= m (len p)) (fx= m (len ss)) (valid-logs? p 0 0.0))
               (let (((states (vec a)) (narrow ss)))
                 (match (get-moments states m d limits)
@@ -240,10 +327,10 @@
   (def- peak-log ((v f64-vec) (i i64) (mx f64)) -> f64
     (if (fx= i (len v)) mx
       (let ((q (f64-vec-ref v i))) (peak-log v (fx+ i 1) (if (f64> q mx) q mx)))))
-  ;; Sums centered likelihoods, preserving representable relative mass.
+  ;; Sums centered likelihoods, preserving representable relative mass (zero-alloc exp-u).
   (def- centered-sum ((v f64-vec) (peak f64) (i i64) (s f64)) -> f64
     (if (fx= i (len v)) s
-      (centered-sum v peak (fx+ i 1) (f64+ s (math/exp (f64- (f64-vec-ref v i) peak))))))
+      (centered-sum v peak (fx+ i 1) (f64+ s (exp-u (f64- (f64-vec-ref v i) peak))))))
   ;; Subtracts the two parts of the normalizer separately to keep the log probabilities centered.
   (def- center! ((v f64-vec) (peak f64) (z f64) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i (len v)) out
@@ -268,72 +355,53 @@
   (def- mix-mean! ((xs (vec Moment)) (ew f64-vec) (i i64) (d i64) (x !f64-vec)) -> f64-vec
     (if (fx= i (len xs)) x
       (mix-mean! xs ew (fx+ i 1) d (axpy-mean! x (car (at xs i)) (f64-vec-ref ew i) 0 d))))
-  ;; Generates lower-triangle mix-add updates for fixed state dimension d (zero dx allocation, mirror once at end).
-  (defmacro mix-add-fixed (out c ax mean w d)
-    (let* ((ds (lambda (self i acc)
-                 (if (fx>= i d) (reverse acc)
-                   (self self (fx+ i 1)
-                     (cons (list (sym (cat "d#" (str i))) `(f64- (f64-vec-ref ,ax ,i) (f64-vec-ref ,mean ,i))) acc)))))
-           (ws (lambda (self i acc)
-                 (if (fx>= i d) (reverse acc)
-                   (self self (fx+ i 1)
-                     (cons (list (sym (cat "w#" (str i))) `(f64* ,w ,(sym (cat "d#" (str i))))) acc)))))
-           (upd (lambda (self i j cur k)
-                  (cond ((fx>= i d) cur)
-                        ((fx> j i) (self self (fx+ i 1) 0 cur k))
-                        (t (let ((a (fx+ (fx* i d) j)) (wi (sym (cat "w#" (str i)))) (dj (sym (cat "d#" (str j))))
-                                 (nx (sym (cat "o#" (str k)))))
-                             `(let ((v# (f64+ (f64-vec-ref ,cur ,a) (f64+ (f64* ,w (f64-vec-ref ,c ,a)) (f64* ,wi ,dj)))))
-                                (let (((,nx !f64-vec) (f64-vec-set ,cur ,a v#)))
-                                  ,(self self i (fx+ j 1) nx (fx+ k 1))))))))))
-      `(let* (,@(ds ds 0 nil) ,@(ws ws 0 nil)) ,(upd upd 0 0 out 0))))
-  ;; Mirrors the lower triangle of a d x d matrix into the upper triangle once at the end of mix-cov.
-  (defmacro mirror-fixed (out d)
-    (let ((gen (lambda (self i j cur k)
-                 (cond ((fx>= i d) cur)
-                       ((fx>= j i) (self self (fx+ i 1) 0 cur k))
-                       (t (let ((a (fx+ (fx* i d) j)) (b (fx+ (fx* j d) i)) (nx (sym (cat "m#" (str k)))))
-                            `(let ((v# (f64-vec-ref ,cur ,a)))
-                               (let (((,nx !f64-vec) (f64-vec-set ,cur ,b v#)))
-                                 ,(self self i (fx+ j 1) nx (fx+ k 1))))))))))
-      (gen gen 1 0 out 0)))
-  ;; Computes the full 5D mixture covariance using pre-exponentiated weights ew, mirroring once at exit.
-  (def- mix-cov-5! ((xs (vec Moment)) (ew f64-vec) (mean f64-vec) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (len xs)) (mirror-fixed out 5)
+  ;; Fills dx[j] = ax[j] - mean[j] into caller-owned scratch (eliminates per-mode k/combine allocation).
+  (def- diff-into! ((dx !f64-vec) (ax f64-vec) (mean f64-vec) (j i64) (d i64)) -> !f64-vec
+    (if (fx>= j d) dx
+      (diff-into! (f64-vec-set dx j (f64- (f64-vec-ref ax j) (f64-vec-ref mean j))) ax mean (fx+ j 1) d)))
+  ;; Inner row update for mix-add-lo! with hoisted ri=i*d and wi=w*dx[i] (zero imul, 1 mul per column).
+  (def- mix-add-row! ((out !f64-vec) (c f64-vec) (dx &f64-vec) (w f64) (wi f64) (ri i64) (i i64) (j i64)) -> !f64-vec
+    (if (fx> j i) out
+      (let* ((a (fx+ ri j))
+             (q (f64+ (f64* w (f64-vec-ref c a)) (f64* wi (f64-vec-ref dx j))))
+             (v (f64+ (f64-vec-ref out a) q)))
+        (mix-add-row! (f64-vec-set out a v) c dx w wi ri i (fx+ j 1)))))
+  ;; Adds weighted within-mode covariance and between-mode outer product on lower triangle (compact, zero imul).
+  (def- mix-add-lo! ((out !f64-vec) (c f64-vec) (dx &f64-vec) (w f64) (d i64) (i i64) (ri i64)) -> !f64-vec
+    (if (fx>= i d) out
+      (mix-add-lo! (mix-add-row! out c dx w (f64* w (f64-vec-ref dx i)) ri i 0) c dx w d (fx+ i 1) (fx+ ri d))))
+  ;; Mirrors row i of lower triangle into column i using additive ji (zero imul).
+  (def- mirror-row! ((out !f64-vec) (d i64) (ri i64) (i i64) (j i64) (ji i64)) -> !f64-vec
+    (if (fx>= j i) out
+      (mirror-row! (f64-vec-set out ji (f64-vec-ref out (fx+ ri j))) d ri i (fx+ j 1) (fx+ ji d))))
+  ;; Mirrors the lower triangle of a d x d matrix into the upper triangle once at the end of mix-cov!.
+  (def- mirror-lo! ((out !f64-vec) (d i64) (i i64) (ri i64)) -> f64-vec
+    (if (fx>= i d) out
+      (mirror-lo! (mirror-row! out d ri i 0 i) d (fx+ i 1) (fx+ ri d))))
+  ;; Computes full mixture covariance for any d reusing one scratch dx vector and mirroring once at exit.
+  (def- mix-cov! ((xs (vec Moment)) (ew f64-vec) (mean f64-vec) (d i64) (i i64) (dx !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len xs)) (mirror-lo! out d 1 d)
       (let ((p (f64-vec-ref ew i)) (a (at xs i)))
-        (if (f64= p 0.0) (mix-cov-5! xs ew mean (fx+ i 1) out)
-          (let ((c (cdr a)) (ax (car a)))
-            (mix-cov-5! xs ew mean (fx+ i 1) (mix-add-fixed out c ax mean p 5)))))))
-  ;; Computes the full 4D mixture covariance using pre-exponentiated weights ew, mirroring once at exit.
-  (def- mix-cov-4! ((xs (vec Moment)) (ew f64-vec) (mean f64-vec) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (len xs)) (mirror-fixed out 4)
-      (let ((p (f64-vec-ref ew i)) (a (at xs i)))
-        (if (f64= p 0.0) (mix-cov-4! xs ew mean (fx+ i 1) out)
-          (let ((c (cdr a)) (ax (car a)))
-            (mix-cov-4! xs ew mean (fx+ i 1) (mix-add-fixed out c ax mean p 4)))))))
-  ;; Adds a weighted within-mode covariance and the exact between-mode outer product for general dimension d.
-  (def- mix-add! ((out !f64-vec) (c f64-vec) (dx f64-vec) (w f64) (d i64) (i i64) (j i64)) -> !f64-vec
-    (cond ((fx= i d) out) ((fx> j i) (mix-add! out c dx w d (fx+ i 1) 0))
-      (t (let* ((a (ix d i j)) (b0 (ix d j i)) (x (f64-vec-ref dx i)) (y (f64-vec-ref dx j))
-                (q (f64+ (f64* w (f64-vec-ref c a)) (f64* (f64* w x) y)))
-                (v (f64+ (f64-vec-ref out a) q)))
-           (mix-add! (f64-vec-set (f64-vec-set out a v) b0 v) c dx w d i (fx+ j 1))))))
-  ;; Computes the full mixture covariance for general d using pre-exponentiated weights ew.
-  (def- mix-cov! ((xs (vec Moment)) (ew f64-vec) (mean f64-vec) (d i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (len xs)) out
-      (let ((p (f64-vec-ref ew i)) (a (at xs i)))
-        (if (f64= p 0.0) (mix-cov! xs ew mean d (fx+ i 1) out)
-          (mix-cov! xs ew mean d (fx+ i 1) (mix-add! out (cdr a) (k/combine (car a) mean t) p d 0 0))))))
+        (if (f64= p 0.0) (mix-cov! xs ew mean d (fx+ i 1) dx out)
+          (let* (((dx1 !f64-vec) (diff-into! dx (car a) mean 0 d))
+                 ((out1 !f64-vec) (mix-add-lo! out (cdr a) dx1 p d 0 0)))
+            (mix-cov! xs ew mean d (fx+ i 1) dx1 out1))))))
   ;; Converts a normalized mixture with pre-exponentiated weights ew to a Gaussian with full between-mode uncertainty.
   (def- (mix-ew a) ((xs (vec Moment)) (ew f64-vec) (d i64) (limits a)) -> (r/Result g/NfiltState str)
     (let* ((x (mix-mean! xs ew 0 d (f64-vec-make d 0.0)))
-           (p (cond ((fx= d 5) (mix-cov-5! xs ew x 0 (f64-vec-make 25 0.0)))
-                    ((fx= d 4) (mix-cov-4! xs ew x 0 (f64-vec-make 16 0.0)))
-                    (t (mix-cov! xs ew x d 0 (f64-vec-make (fx* d d) 0.0))))))
+           (p (mix-cov! xs ew x d 0 (f64-vec-make d 0.0) (f64-vec-make (fx* d d) 0.0))))
       (g/nfilt-state x p limits)))
   ;; Packages one destination without exposing a writable raw mode-update constructor.
   (def- updated ((st g/NfiltState) (prior f64) (ll f64) (mo Moment)) -> ModeUpdate
     (let (((v ModeUpdate) (vec st prior ll mo))) v))
+  ;; Extracts (x, l) directly from a NfiltState already validated by g/nfilt-frame-data (avoids 2nd budget/state-view pass).
+  (def- (checked-post-moment a) ((post a) (d i64)) -> (r/Result Moment str)
+    (let* (((sv (vec a)) (narrow post))
+           ((px f64-vec) (narrow (at sv 1)))
+           ((pl f64-vec) (narrow (at sv 2))))
+      (if (fx= (len px) d)
+        (r/Ok (cons px (mt pl pl d d d)))
+        (r/Err "nfilt-imm: model changed common state dimension"))))
   ;; Interacts and filters each reachable destination using precomputed log Markov matrix log-p and single-pass exp.
   (def- (bank-step a) ((s NfiltImmState) (xs (vec Moment)) (log-p f64-vec) (f NfiltImmMode) (y f64-vec) (m i64) (d i64)
                         (i i64) (out (list ModeUpdate)) (limits a)) -> (r/Result (list ModeUpdate) str)
@@ -350,13 +418,11 @@
                 (match (g/nfilt-frame-data raw limits)
                   ((r/Err e) (r/Err e))
                   ((r/Ok frame)
-                   (match (g/nfilt-state-data (at frame 1) limits)
+                   (match (checked-post-moment (at frame 1) d)
                      ((r/Err e) (r/Err e))
-                     ((r/Ok v)
-                      (if (fx= (len (car v)) d)
-                        (bank-step s xs log-p f y m d (fx+ i 1)
-                          (cons (updated (at frame 1) (cdr prior) (at frame 3) (cons (car v) (mt (cdr v) (cdr v) d d d))) out) limits)
-                        (r/Err "nfilt-imm: model changed common state dimension"))))))))))))))
+                     ((r/Ok mo)
+                      (bank-step s xs log-p f y m d (fx+ i 1)
+                        (cons (updated (at frame 1) (cdr prior) (at frame 3) mo) out) limits)))))))))))))
   ;; Centers observation scores before adding log priors, so a common large observation offset cancels.
   (def- best-like ((xs (list ModeUpdate)) (a f64)) -> f64
     (if (null xs) a
@@ -393,12 +459,12 @@
                       (r/Ok (cons v xs)))))))))))))
   ;; Validates transition orientation and shape once, before running interaction or any model.
   (def- law? ((s NfiltImmState) (p f64-vec)) -> bool
-    (let ((m (b/as-fix (nfiltimmstate-modes s)))) (and (fx= (len p) (fx* m m)) (markov? p m 0))))
+    (let ((m (fix-slot (nfiltimmstate-modes s)))) (and (fx= (len p) (fx* m m)) (markov? p m 0))))
   ;; Runs the four IMM stages on a fully checked bank and precomputed log Markov matrix log-p.
   (def- (core a) ((bank BankData) (log-p f64-vec) (f NfiltImmMode) (y f64-vec) (limits a)) -> (r/Result (pair NfiltImmFrame (vec Moment)) str)
-    (let* ((s (car bank)) (m (b/as-fix (nfiltimmstate-modes s))) (d (b/as-fix (nfiltimmstate-order s))))
+    (let* ((s (car bank)) (m (fix-slot (nfiltimmstate-modes s))) (d (fix-slot (nfiltimmstate-order s))))
       (match (bank-step s (cdr bank) log-p f y m d 0 nil limits)
-        ((r/Err e) (r/Err e)) ((r/Ok xs) (combine-bank xs d m (fx+ 1 (b/as-fix (nfiltimmstate-tick s))) limits)))))
+        ((r/Err e) (r/Err e)) ((r/Ok xs) (combine-bank xs d m (fx+ 1 (fix-slot (nfiltimmstate-tick s))) limits)))))
   ;; Executes one interaction/update cycle. Pi[i,j] transitions from source i to destination j.
   (def (nfilt-imm-step a z) ((raw a) (p f64-vec) (f NfiltImmMode) (y f64-vec) (limits z)) -> (r/Result NfiltImmFrame str)
     (match (g/nfilt-budget limits)
@@ -407,7 +473,7 @@
        (match (bank-view raw b0 limits)
          ((r/Err e) (r/Err e))
          ((r/Ok bank)
-          (if (and (law? (car bank) p) (fx< (b/as-fix (nfiltimmstate-tick (car bank))) (at b0 2))
+          (if (and (law? (car bank) p) (fx< (fix-slot (nfiltimmstate-tick (car bank))) (at b0 2))
                 (b/in-range? (len y) 1 (at b0 1)) (fx<= (len y) (at b0 0)) (fin-vec? y))
             (match (core bank (convert p t) f y limits) ((r/Err e) (r/Err e)) ((r/Ok fr) (r/Ok (car fr))))
             (r/Err "nfilt-imm: invalid Markov law, observation or exhausted step budget")))))))
@@ -419,8 +485,8 @@
           (valid-logs-ew? v ew (fx+ i 1) (f64+ s (f64-vec-ref ew i)))))))
   ;; Re-admits a bank built by core from already validated states, reusing ew from the frame instead of re-calling math/exp.
   (def- next-bank ((s NfiltImmState) (ew f64-vec) (xs (vec Moment)) (b0 g/NfiltBudget)) -> (r/Result BankData str)
-    (let ((m (b/as-fix (nfiltimmstate-modes s))) (d (b/as-fix (nfiltimmstate-order s))) (p (nfiltimmstate-logs s)))
-      (cond ((not (b/in-range? (nfiltimmstate-tick s) 0 (at b0 2))) (r/Err "nfilt-imm: malformed mode bank"))
+    (let ((m (fix-slot (nfiltimmstate-modes s))) (d (fix-slot (nfiltimmstate-order s))) (p (nfiltimmstate-logs s)))
+      (cond ((not (in-range? (nfiltimmstate-tick s) 0 (at b0 2))) (r/Err "nfilt-imm: malformed mode bank"))
         ((and (bank-size? m d b0) (fx= m (len p)) (fx= m (len (nfiltimmstate-states s))) (valid-logs-ew? p ew 0 0.0))
          (r/Ok (cons s xs)))
         (t (r/Err "nfilt-imm: invalid mode probabilities or state dimensions")))))
@@ -442,8 +508,8 @@
              (r/Err "nfilt-imm: accumulated log evidence overflow")))))))
   ;; Bounds the complete retained bank tape, not just one filtering step.
   (def- trace-size? ((s NfiltImmState) (n i64) (b0 g/NfiltBudget)) -> bool
-    (let ((d (b/as-fix (nfiltimmstate-order s))) (m (b/as-fix (nfiltimmstate-modes s))))
-      (and (fx<= n (fx- (at b0 2) (b/as-fix (nfiltimmstate-tick s))))
+    (let ((d (fix-slot (nfiltimmstate-order s))) (m (fix-slot (nfiltimmstate-modes s))))
+      (and (fx<= n (fx- (at b0 2) (fix-slot (nfiltimmstate-tick s))))
         (b/fits? n (fx+ (fx+ m 1) (fx* (fx+ m 1) (fx+ d (fx* d d)))) (at b0 0)))))
   ;; Runs the IMM on time-major observations, precomputing log(p) once before the step loop.
   (def (nfilt-imm-run a z) ((raw a) (p f64-vec) (f NfiltImmMode) (ys f64-vec) (order int) (limits z)) -> (r/Result NfiltImmRun str)
