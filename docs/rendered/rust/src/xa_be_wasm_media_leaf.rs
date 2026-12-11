@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 67 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1651,6 +1651,56 @@ fn xa_be_wasm_diet_neg_fixture_a() -> Val {
                 vec![vec![sym("res"), sym("val")], vec![sym("liveflag"), sym("i64")]],
                 vec![sym("ret"), sym("res")]
             ]
+        ],
+        vec![
+            sym("func"),
+            sym("neg_veclen_shared_braw"),
+            vec![vec![sym("v"), sym("val")], vec![sym("p"), sym("b1")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), vec![sym("effects"), sym("read"), sym("div")], vec![sym("caps")]],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![vec![sym("v"), sym("val")], vec![sym("p"), sym("b1")]],
+                vec![
+                    sym("="),
+                    vec![sym("h"), sym("i64")],
+                    vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("v"), vec![sym("i"), -5]]
+                ],
+                vec![sym("="), vec![sym("s"), sym("i64")], vec![sym("l.and"), sym("h"), vec![sym("i"), 248]]],
+                vec![sym("="), vec![sym("i104"), sym("b1")], vec![sym("l.eq"), sym("s"), vec![sym("i"), 104]]],
+                vec![sym("br"), sym("i104"), sym("b104"), sym("braw")]
+            ],
+            vec![
+                sym("block"),
+                sym("b104"),
+                None,
+                vec![
+                    sym("="),
+                    vec![sym("d0"), sym("i64")],
+                    vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("v"), vec![sym("i"), 3]]
+                ],
+                vec![sym("="), vec![sym("d1"), sym("i64")], vec![sym("l.shl"), sym("d0"), vec![sym("i"), 3]]],
+                vec![sym("="), vec![sym("d2"), sym("val")], vec![sym("l.fix.word"), sym("d1")]],
+                vec![sym("jump"), sym("bj"), sym("d2")]
+            ],
+            vec![
+                sym("block"),
+                sym("braw"),
+                None,
+                vec![sym("="), vec![sym("e0"), sym("i64")], vec![sym("l.shr"), sym("h"), vec![sym("i"), 8]]],
+                vec![sym("="), vec![sym("e1"), sym("i64")], vec![sym("l.sub"), sym("e0"), vec![sym("i"), 8]]],
+                vec![sym("="), vec![sym("e2"), sym("val")], vec![sym("l.fix.word"), sym("e1")]],
+                vec![sym("jump"), sym("bj"), sym("e2")]
+            ],
+            vec![
+                sym("block"),
+                sym("bj"),
+                vec![vec![sym("res"), sym("val")]],
+                vec![sym("br"), sym("p"), sym("bret"), sym("braw")]
+            ],
+            vec![sym("block"), sym("bret"), None, vec![sym("ret"), sym("res")]]
         ]
     ]
 }
@@ -2079,6 +2129,192 @@ fn xa_be_wasm_diet_neg_fixture_b() -> Val {
                 vec![sym("="), vec![sym("ef"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("str_mf")]]],
                 vec![sym("trap"), vec![sym("sym"), sym("user")], sym("ef")]
             ]
+        ],
+        vec![
+            sym("func"),
+            sym("neg_match2_shared_ch0"),
+            vec![vec![sym("v"), sym("val")], vec![sym("vl"), sym("val")], vec![sym("p"), sym("b1")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("attrs"),
+                vec![
+                    sym("effects"),
+                    sym("read"),
+                    sym("write"),
+                    sym("alloc"),
+                    sym("move"),
+                    sym("hp"),
+                    sym("trap"),
+                    sym("div"),
+                    sym("noreturn")
+                ],
+                vec![sym("caps")]
+            ],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![vec![sym("v"), sym("val")], vec![sym("vl"), sym("val")], vec![sym("p"), sym("b1")]],
+                vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.val.bits"), sym("vl")]],
+                vec![sym("="), vec![sym("c0"), sym("b1")], vec![sym("l.ge"), sym("lb"), vec![sym("i"), 8]]],
+                vec![sym("br"), sym("c0"), sym("brt"), sym("bmf")]
+            ],
+            vec![
+                sym("block"),
+                sym("brt"),
+                None,
+                vec![
+                    sym("="),
+                    vec![sym("r"), sym("val")],
+                    vec![sym("call.rt"), vec![sym("sym"), sym("rt_wasm_vref0")], sym("v")]
+                ],
+                vec![sym("jump"), sym("bt"), sym("r")]
+            ],
+            vec![
+                sym("block"),
+                sym("bt"),
+                vec![vec![sym("tp"), sym("val")]],
+                vec![sym("="), vec![sym("eb"), sym("i64")], vec![sym("l.val.bits"), sym("tp")]],
+                vec![sym("="), vec![sym("ce0"), sym("b1")], vec![sym("l.eq"), sym("eb"), vec![sym("i"), 80]]],
+                vec![sym("br"), sym("ce0"), sym("ch0"), sym("cx1")]
+            ],
+            vec![
+                sym("block"),
+                sym("ch0"),
+                None,
+                vec![sym("="), vec![sym("ci0"), sym("b1")], vec![sym("l.eq"), sym("lb"), vec![sym("i"), 16]]],
+                vec![sym("br"), sym("ci0"), sym("a0"), sym("bma")]
+            ],
+            vec![
+                sym("block"),
+                sym("cx1"),
+                None,
+                vec![sym("="), vec![sym("xi1"), sym("b1")], vec![sym("l.eq"), sym("eb"), vec![sym("i"), 88]]],
+                vec![sym("br"), sym("xi1"), sym("ch1"), sym("bmf")]
+            ],
+            vec![
+                sym("block"),
+                sym("ch1"),
+                None,
+                vec![sym("="), vec![sym("ci1"), sym("b1")], vec![sym("l.eq"), sym("lb"), vec![sym("i"), 16]]],
+                vec![sym("br"), sym("ci1"), sym("a1"), sym("bma")]
+            ],
+            vec![sym("block"), sym("a0"), None, vec![sym("br"), sym("p"), sym("a1"), sym("ch0")]],
+            vec![sym("block"), sym("a1"), None, vec![sym("ret"), sym("vl")]],
+            vec![
+                sym("block"),
+                sym("bma"),
+                None,
+                vec![sym("="), vec![sym("em"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("str_ma")]]],
+                vec![sym("trap"), vec![sym("sym"), sym("user")], sym("em")]
+            ],
+            vec![
+                sym("block"),
+                sym("bmf"),
+                None,
+                vec![sym("="), vec![sym("ef"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("str_mf")]]],
+                vec![sym("trap"), vec![sym("sym"), sym("user")], sym("ef")]
+            ]
+        ],
+        vec![
+            sym("func"),
+            sym("pos_match2_coll"),
+            vec![
+                vec![sym("v"), sym("val")],
+                vec![sym("vl"), sym("val")],
+                vec![sym("__wm2a_0"), sym("val")],
+                vec![sym("__wm2f_0"), sym("val")],
+                vec![sym("__wm2r_0"), sym("val")],
+                vec![sym("__wm2c_0"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("attrs"),
+                vec![
+                    sym("effects"),
+                    sym("read"),
+                    sym("write"),
+                    sym("alloc"),
+                    sym("move"),
+                    sym("hp"),
+                    sym("trap"),
+                    sym("div"),
+                    sym("noreturn")
+                ],
+                vec![sym("caps")]
+            ],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![
+                    vec![sym("v"), sym("val")],
+                    vec![sym("vl"), sym("val")],
+                    vec![sym("__wm2a_0"), sym("val")],
+                    vec![sym("__wm2f_0"), sym("val")],
+                    vec![sym("__wm2r_0"), sym("val")],
+                    vec![sym("__wm2c_0"), sym("val")]
+                ],
+                vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.val.bits"), sym("vl")]],
+                vec![sym("="), vec![sym("c0"), sym("b1")], vec![sym("l.ge"), sym("lb"), vec![sym("i"), 8]]],
+                vec![sym("br"), sym("c0"), sym("brt"), sym("bmf")]
+            ],
+            vec![
+                sym("block"),
+                sym("brt"),
+                None,
+                vec![
+                    sym("="),
+                    vec![sym("r"), sym("val")],
+                    vec![sym("call.rt"), vec![sym("sym"), sym("rt_wasm_vref0")], sym("v")]
+                ],
+                vec![sym("jump"), sym("bt"), sym("r")]
+            ],
+            vec![
+                sym("block"),
+                sym("bt"),
+                vec![vec![sym("tp"), sym("val")]],
+                vec![sym("="), vec![sym("eb"), sym("i64")], vec![sym("l.val.bits"), sym("tp")]],
+                vec![sym("="), vec![sym("ce0"), sym("b1")], vec![sym("l.eq"), sym("eb"), vec![sym("i"), 80]]],
+                vec![sym("br"), sym("ce0"), sym("ch0"), sym("cx1")]
+            ],
+            vec![
+                sym("block"),
+                sym("ch0"),
+                None,
+                vec![sym("="), vec![sym("ci0"), sym("b1")], vec![sym("l.eq"), sym("lb"), vec![sym("i"), 16]]],
+                vec![sym("br"), sym("ci0"), sym("a0"), sym("bma")]
+            ],
+            vec![
+                sym("block"),
+                sym("cx1"),
+                None,
+                vec![sym("="), vec![sym("xi1"), sym("b1")], vec![sym("l.eq"), sym("eb"), vec![sym("i"), 88]]],
+                vec![sym("br"), sym("xi1"), sym("ch1"), sym("bmf")]
+            ],
+            vec![
+                sym("block"),
+                sym("ch1"),
+                None,
+                vec![sym("="), vec![sym("ci1"), sym("b1")], vec![sym("l.eq"), sym("lb"), vec![sym("i"), 16]]],
+                vec![sym("br"), sym("ci1"), sym("a1"), sym("bma")]
+            ],
+            vec![sym("block"), sym("a0"), None, vec![sym("ret"), sym("__wm2a_0")]],
+            vec![sym("block"), sym("a1"), None, vec![sym("ret"), sym("__wm2r_0")]],
+            vec![
+                sym("block"),
+                sym("bma"),
+                None,
+                vec![sym("="), vec![sym("em"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("str_ma")]]],
+                vec![sym("trap"), vec![sym("sym"), sym("user")], sym("em")]
+            ],
+            vec![
+                sym("block"),
+                sym("bmf"),
+                None,
+                vec![sym("="), vec![sym("ef"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("str_mf")]]],
+                vec![sym("trap"), vec![sym("sym"), sym("user")], sym("ef")]
+            ]
         ]
     ]
 }
@@ -2246,12 +2482,24 @@ pub fn xa_be_wasm_diet_neg_selftest_cli() -> Val {
             if (!(al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(2, fa), "rt_b_vec_len"))))) {
                 if (xa_air_v_nblks(xa_air_fn_blocks(nth(3, fa))) == 6) {
                     if (xa_air_v_nblks(xa_air_fn_blocks(nth(4, fa))) == 6) {
-                        if (!(al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(0, fb), "rt_wasm_match_adt2"))))) {
-                            if (!(al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(1, fb), "rt_wasm_chk_adt"))))) {
-                                if (xa_air_v_nblks(xa_air_fn_blocks(nth(2, fb))) == 3) {
-                                    if (xa_air_v_nblks(xa_air_fn_blocks(nth(3, fb))) == 2) {
-                                        if (xa_air_v_nblks(xa_air_fn_blocks(nth(3, fbd))) == 3) {
-                                            xa_be_wasm_diet_fn_calls_p(nth(4, fb), "rt_wasm_match_adt2")
+                        if (!(al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(5, fa), "rt_b_vec_len"))))) {
+                            if (!(al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(0, fb), "rt_wasm_match_adt2"))))) {
+                                if (!(al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(1, fb), "rt_wasm_chk_adt"))))) {
+                                    if (xa_air_v_nblks(xa_air_fn_blocks(nth(2, fb))) == 3) {
+                                        if (xa_air_v_nblks(xa_air_fn_blocks(nth(3, fb))) == 2) {
+                                            if (xa_air_v_nblks(xa_air_fn_blocks(nth(3, fbd))) == 3) {
+                                                if al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(4, fb), "rt_wasm_match_adt2"))) {
+                                                    if (!(al_truthy(&(xa_be_wasm_diet_fn_calls_p(nth(5, fb), "rt_wasm_match_adt2"))))) {
+                                                        xa_be_wasm_diet_fn_calls_p(nth(6, fb), "rt_wasm_match_adt2")
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -2989,6 +3237,8 @@ fn xa_be_wasm_gd_match2_check(is: Val, ni: Val, ta: Val, entry: Val, bmap: Val, 
                 (xa_list_len(nth(1, rt0)) == 1) &&
                 al_eq(xa_air_v_op_tag(head(nth(1, rt0))), sym("var")) &&
                 (nth(3, rt0)).is_none() &&
+                (!(rt0_nm == entry)) &&
+                (in_cnt.get(rt0_nm) == 1) &&
                 (!(bt_nm == entry)) &&
                 (in_cnt.get(bt_nm) == 1)) {
             bmap.get(bt_nm)
@@ -3066,10 +3316,22 @@ fn xa_be_wasm_gd_match2_check(is: Val, ni: Val, ta: Val, entry: Val, bmap: Val, 
             };
             let ch0_nm = (if al_truthy(&(bt_ok)) { nth(1, nth(1, tta)) } else { None });
             let cx1_nm = (if al_truthy(&(bt_ok)) { nth(1, nth(2, tta)) } else { None });
-            let m_ch0 = (if al_truthy(&(bt_ok)) { xa_be_wasm_dm_eq_br(bmap.get(ch0_nm), lb, 16, uc) } else { None });
-            let m_cx1 = (if (!m_ch0.is_none()) { xa_be_wasm_dm_eq_br(bmap.get(cx1_nm), eb, None, uc) } else { None });
+            let m_ch0 = if (al_truthy(&(bt_ok)) && (!(ch0_nm == entry)) && (in_cnt.get(ch0_nm) == 1)) {
+                xa_be_wasm_dm_eq_br(bmap.get(ch0_nm), lb, 16, uc)
+            } else {
+                None
+            };
+            let m_cx1 = if ((!m_ch0.is_none()) && (!(cx1_nm == entry)) && (in_cnt.get(cx1_nm) == 1)) {
+                xa_be_wasm_dm_eq_br(bmap.get(cx1_nm), eb, None, uc)
+            } else {
+                None
+            };
             let ch1_nm = (if ((!m_cx1.is_none()) && (nth(2, m_cx1) == err_nm)) { nth(1, m_cx1) } else { None });
-            let m_ch1 = (if ch1_nm.is_none() { None } else { xa_be_wasm_dm_eq_br(bmap.get(ch1_nm), lb, 16, uc) });
+            let m_ch1 = if ((!ch1_nm.is_none()) && (!(ch1_nm == entry)) && (in_cnt.get(ch1_nm) == 1)) {
+                xa_be_wasm_dm_eq_br(bmap.get(ch1_nm), lb, 16, uc)
+            } else {
+                None
+            };
             let ma0 = (if m_ch0.is_none() { None } else { xa_be_wasm_gd_err_str(bmap.get(nth(2, m_ch0))) });
             let ma1 = (if m_ch1.is_none() { None } else { xa_be_wasm_gd_err_str(bmap.get(nth(2, m_ch1))) });
             if (al_truthy(&(ma0)) && (ma1 == ma0)) {
@@ -3122,10 +3384,10 @@ pub fn xa_be_wasm_gd_match2_blks(blks: Val, bi: Val, nb: Val, entry: Val, bmap: 
             xa_be_wasm_gd_match2_blks(blks, al_wrap((bi + 1)), nb, entry, bmap, uc, in_cnt, vt, nid, cons(b, acc))
         } else {
             let tsrc = xa_air_term_src(tm);
-            let vma = concat("__wm2a_", nid.to_string());
-            let vmf = concat("__wm2f_", nid.to_string());
-            let vr = concat("__wm2r_", nid.to_string());
-            let vc = concat("__wm2c_", nid.to_string());
+            let vma = head(xa_be_wasm_gd_fresh("__wm2a_", vt, uc, nid));
+            let vmf = head(xa_be_wasm_gd_fresh("__wm2f_", vt, uc, nid));
+            let vr = head(xa_be_wasm_gd_fresh("__wm2r_", vt, uc, nid));
+            let vc = head(xa_be_wasm_gd_fresh("__wm2c_", vt, uc, nid));
             let p0 = xa_be_wasm_gd_prefix_rev(is, 0, al_wrap((ni - 2)), None);
             let p1 = cons(
                 xa_air_mk_inst(
@@ -4609,9 +4871,11 @@ fn xa_be_wasm_dm_pass1(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, icm: Val
         } else {
             None
         };
-        let rv = concat("__wdm_", nid.to_string());
+        let fr = xa_be_wasm_gd_fresh("__wdm_", vt, uc, nid);
+        let rv = head(fr);
+        let nid1 = tail(fr);
         if (!sbm.is_none()) {
-            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), al_wrap((nid + 1)), cons(
+            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), nid1, cons(
                 xa_be_wasm_dm_mk_blk(b, xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - nth(0, sbm))), None), rv, nth(1, sbm), nth(2, sbm), nth(3, sbm), nth(4, sbm), tsrc),
                 acc
             ))
@@ -4625,7 +4889,7 @@ fn xa_be_wasm_dm_pass1(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, icm: Val
                 uc,
                 xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None)
             );
-            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), al_wrap((nid + 1)), cons(xa_be_wasm_dm_mk_blk(b, p0, rv, nth(0, t5m), nth(1, t5m), nth(2, t5m), None, tsrc), acc))
+            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), nid1, cons(xa_be_wasm_dm_mk_blk(b, p0, rv, nth(0, t5m), nth(1, t5m), nth(2, t5m), None, tsrc), acc))
         } else if ((!lj1.is_none()) &&
             (!rtj.is_none()) &&
             (nth(3, rtj)).is_none() &&
@@ -4641,7 +4905,7 @@ fn xa_be_wasm_dm_pass1(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, icm: Val
                 ((!k.is_none()) && ((k >= 1) && (nth(1, lj1) == al_wrap((11 + al_wrap((8 * k)))))))
             }))) {
             let k = icm.get(xa_air_v_op_arg1(nth(1, nth(1, rtj))));
-            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), al_wrap((nid + 1)), cons(
+            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), nid1, cons(
                 xa_be_wasm_dm_mk_blk(b, xa_be_wasm_gd_prefix_rev(insts, 0, ni, None), rv, (if (k == 1) { "rt_wasm_vref1" } else { "rt_b_vec_ref" }), (if (k == 1) { vec![head(nth(1, rtj))] } else { nth(1, rtj) }), nth(2, lj1), None, tsrc),
                 acc
             ))
@@ -4652,7 +4916,7 @@ fn xa_be_wasm_dm_pass1(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, icm: Val
             (nth(2, lj1) == nth(2, lj2)) &&
             (nth(1, lj1) == 11) &&
             (nth(1, lj2) == 3)) {
-            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), al_wrap((nid + 1)), cons(
+            xa_be_wasm_dm_pass1(blks, al_wrap((bi + 1)), nb, bmap, uc, icm, s104m, vbitsm, usarm, fixm, map_put(vt, rv, vec![rv, "val", None]), nid1, cons(
                 xa_be_wasm_dm_mk_blk(b, xa_be_wasm_gd_prefix_rev(insts, 0, ni, None), rv, "rt_wasm_vref0", vec![vec![sym("var"), nth(0, lj1)]], nth(2, lj1), None, tsrc),
                 acc
             ))
@@ -4664,7 +4928,7 @@ fn xa_be_wasm_dm_pass1(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, icm: Val
 
 /// Pass 2 of diamond outlining: collapse known-vec `sub == 104` `vec-len` diamonds once `is104` has no external uses.
 // local
-fn xa_be_wasm_dm_pass2(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, vt: Val, nid: Val, acc: Val) -> Val {
+fn xa_be_wasm_dm_pass2(blks: Val, bi: Val, nb: Val, entry: Val, bmap: Val, uc: Val, in_cnt: Val, vt: Val, nid: Val, acc: Val) -> Val {
     if (bi >= nb) {
         vec![xa_air_list_to_vec(reverse(acc)), vt, nid]
     } else {
@@ -4692,8 +4956,9 @@ fn xa_be_wasm_dm_pass2(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, vt: Val,
                 let a0 = xa_air_inst_args(i0);
                 let a1 = xa_air_inst_args(i1);
                 let a2 = xa_air_inst_args(i2);
+                let braw_nm = nth(1, nth(2, ta));
                 let b104 = bmap.get(nth(1, nth(1, ta)));
-                let braw = bmap.get(nth(1, nth(2, ta)));
+                let braw = bmap.get(braw_nm);
                 let j = if ((!b104.is_none()) &&
                         (!xa_air_blk_term(b104).is_none()) &&
                         (xa_air_term_op(xa_air_blk_term(b104)).to_string() == "jump")) {
@@ -4706,6 +4971,8 @@ fn xa_be_wasm_dm_pass2(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, vt: Val,
                     al_truthy(&(c1)) &&
                     al_truthy(&(j)) &&
                     (xa_air_v_op_arg1(nth(0, ta)) == c1) &&
+                    (!(braw_nm == entry)) &&
+                    (in_cnt.get(braw_nm) == 1) &&
                     (uc.get(hv) == 2) &&
                     (uc.get(sv) == 1) &&
                     (uc.get(c1) == 1) &&
@@ -4737,13 +5004,14 @@ fn xa_be_wasm_dm_pass2(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, vt: Val,
             None
         };
         if (!hit.is_none()) {
-            let rv = concat("__wdm_", nid.to_string());
-            xa_be_wasm_dm_pass2(blks, al_wrap((bi + 1)), nb, bmap, uc, map_put(vt, rv, vec![rv, "val", None]), al_wrap((nid + 1)), cons(
+            let fr = xa_be_wasm_gd_fresh("__wdm_", vt, uc, nid);
+            let rv = head(fr);
+            xa_be_wasm_dm_pass2(blks, al_wrap((bi + 1)), nb, entry, bmap, uc, in_cnt, map_put(vt, rv, vec![rv, "val", None]), tail(fr), cons(
                 xa_be_wasm_dm_mk_blk(b, xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None), rv, "rt_b_vec_len", vec![vec![sym("var"), head(hit)]], tail(hit), None, xa_air_term_src(tm)),
                 acc
             ))
         } else {
-            xa_be_wasm_dm_pass2(blks, al_wrap((bi + 1)), nb, bmap, uc, vt, nid, cons(b, acc))
+            xa_be_wasm_dm_pass2(blks, al_wrap((bi + 1)), nb, entry, bmap, uc, in_cnt, vt, nid, cons(b, acc))
         }
     }
 }
@@ -4772,8 +5040,11 @@ pub fn xa_be_wasm_diet_diamonds_fns(fns: Val, acc: Val) -> Val {
                         }
                     };
                     let r1 = xa_be_wasm_dm_pass1(blks0, 0, nb, head(sc0), tail(sc0), nth(0, dm0), nth(3, dm0), nth(4, dm0), nth(5, dm0), nth(6, dm0), vt0, 0, None);
-                    let sc1 = xa_be_wasm_gd_scan_blks(nth(0, r1), 0, nb, HashMap::new(), HashMap::new());
-                    let r2 = xa_be_wasm_dm_pass2(nth(0, r1), 0, nb, head(sc1), tail(sc1), nth(1, r1), nth(2, r1), None);
+                    let blks1 = nth(0, r1);
+                    let sc1 = xa_be_wasm_gd_scan_blks(blks1, 0, nb, HashMap::new(), HashMap::new());
+                    let in1 = xa_be_wasm_gd_pred_counts(blks1, 0, nb, HashMap::new());
+                    let entry = xa_air_blk_name(xa_air_v_blk_at(blks1, 0));
+                    let r2 = xa_be_wasm_dm_pass2(blks1, 0, nb, entry, head(sc1), tail(sc1), in1, nth(1, r1), nth(2, r1), None);
                     xa_air_mk_fn(
                         xa_air_fn_name(fn_),
                         xa_air_fn_params(fn_),
@@ -4790,6 +5061,71 @@ pub fn xa_be_wasm_diet_diamonds_fns(fns: Val, acc: Val) -> Val {
             },
             acc
         ))
+    }
+}
+
+/// Merge linear jump chain starting from `head-b` (currently at `cur-b`) into `(cons merged-blk consumed-set)`.
+// local
+fn xa_be_wasm_gd_merge_chain(head_b: Val, cur_b: Val, entry: Val, bmap: Val, in_cnt: Val, emitted: Val, consumed: Val, irev: Val) -> Val {
+    let tm = xa_air_blk_term(cur_b);
+    let ta = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "jump")) {
+        xa_air_term_args(tm)
+    } else {
+        None
+    };
+    let tn = if ((xa_list_len(ta) == 1) &&
+            al_eq(head(head(ta)), sym("blk-ref")) &&
+            (nth(2, head(ta))).is_none()) {
+        nth(1, head(ta))
+    } else {
+        None
+    };
+    let tb = if ((!tn.is_none()) &&
+            (!(tn == entry)) &&
+            (!(tn == xa_air_blk_name(cur_b))) &&
+            (!(tn == xa_air_blk_name(head_b))) &&
+            emitted.get(tn).is_none() &&
+            consumed.get(tn).is_none() &&
+            (in_cnt.get(tn) == 1)) {
+        bmap.get(tn)
+    } else {
+        None
+    };
+    if ((!tb.is_none()) &&
+        xa_air_blk_params(tb).is_none() &&
+        (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(tb), "handler")))))) {
+        let tis = xa_air_blk_insts(tb);
+        let irev1 = xa_be_wasm_gd_prefix_rev(tis, 0, xa_air_v_ninsts(tis), irev);
+        xa_be_wasm_gd_merge_chain(head_b, tb, entry, bmap, in_cnt, emitted, map_put(consumed, tn, true), irev1)
+    } else {
+        cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(head_b),
+                xa_air_blk_name(head_b),
+                xa_air_blk_params(head_b),
+                xa_air_list_to_vec(reverse(irev)),
+                tm,
+                xa_air_blk_attrs(head_b)
+            ),
+            consumed
+        )
+    }
+}
+
+/// Filter `blks[bi..nb-1]` to reachable non-consumed blocks and merge single-predecessor jump chains.
+pub fn xa_be_wasm_gd_prune_merge(blks: Val, bi: Val, nb: Val, entry: Val, reach: Val, bmap: Val, in_cnt: Val, emitted: Val, consumed: Val, acc: Val) -> Val {
+    if (bi >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        if (reach.get(bn).is_none() || (!consumed.get(bn).is_none())) {
+            xa_be_wasm_gd_prune_merge(blks, al_wrap((bi + 1)), nb, entry, reach, bmap, in_cnt, emitted, consumed, acc)
+        } else {
+            let is = xa_air_blk_insts(b);
+            let pr = xa_be_wasm_gd_merge_chain(b, b, entry, bmap, in_cnt, map_put(emitted, bn, true), consumed, xa_be_wasm_gd_prefix_rev(is, 0, xa_air_v_ninsts(is), None));
+            xa_be_wasm_gd_prune_merge(blks, al_wrap((bi + 1)), nb, entry, reach, bmap, in_cnt, map_put(emitted, bn, true), tail(pr), cons(head(pr), acc))
+        }
     }
 }
 

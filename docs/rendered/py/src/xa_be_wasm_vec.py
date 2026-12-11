@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,7 +30,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -39,8 +39,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1155,7 +1155,9 @@ def xa_be_wasm_caps_rt_name(nm, m):
             al_equal(nm, "rt_cstr_to_num") or
             al_equal(nm, "rt_i64_to_val") or
             al_equal(nm, "rt_u64_to_val") or
+            al_equal(nm, "rt_w1d_u64_to_val") or
             al_equal(nm, "rt_w1d_i64_to_val") or
+            al_truthy(xa_be_wasm_str_has_p(nm, "rt_b_u64")) or
             al_equal(nm, "rt_w1d_raws_at") or
             al_equal(nm, "rt_add2") or
             al_equal(nm, "rt_sub2") or
@@ -2277,7 +2279,50 @@ def xa_be_wasm_tree_of(nm, fx):
     else:
         return tm.get(nm)
 
-# Push a binary integer ALU expression onto the Wasm stack (peepholes `& 0xffffffff`, `+ 0`, `- 0`).
+# Match a treed `l.shl`/`l.shr` half of a 64-bit rotate (`(list kind x k)` with `1 <= k <= 63`), else nil.
+# local
+def xa_be_wasm_rot_half(opnd, fx):
+    if (not al_eq(xa_air_v_op_tag(opnd), sym("var"))):
+        return None
+    else:
+        tr = xa_be_wasm_tree_of(xa_air_v_op_arg1(opnd), fx)
+        if (tr is None):
+            return None
+        else:
+            op = str(xa_air_inst_op(tr))
+            args = xa_air_inst_args(tr)
+            ds = xa_air_inst_dsts(tr)
+            if ((al_equal(op, "l.shl") or al_equal(op, "l.shr")) and
+                pairp(ds) and
+                al_equal(xa_be_wasm_tyname(xa_air_v_dst_type(head(ds))), "i64") and
+                pairp(args) and
+                pairp(tail(args)) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                numberp(xa_air_v_op_arg1(nth(1, args))) and
+                (xa_air_v_op_arg1(nth(1, args)) >= 1) and
+                (xa_air_v_op_arg1(nth(1, args)) <= 63)):
+                return [(sym("shl") if al_equal(op, "l.shl") else sym("shr")), head(args), xa_air_v_op_arg1(nth(1, args))]
+            else:
+                return None
+
+# Match `(l.or|l.xor|l.add (l.shl x k) (l.shr x (64-k)))` over treed shift halves, returning `(x . k)` or nil.
+# local
+def xa_be_wasm_rotl_pair(op64, a0, a1, fx):
+    if (not (al_num_eq(op64, 132) or al_num_eq(op64, 133) or al_num_eq(op64, 124))):
+        return None
+    else:
+        h0 = xa_be_wasm_rot_half(a0, fx)
+        h1 = (None if (h0 is None) else xa_be_wasm_rot_half(a1, fx))
+        if ((not (h1 is None)) and
+            (not al_eq(head(h0), head(h1))) and
+            al_equal(nth(1, h0), nth(1, h1)) and
+            al_num_eq(al_wrap((nth(2, h0) + nth(2, h1))), 64)):
+            return cons(nth(1, h0), nth(2, (h0 if al_eq(head(h0), sym("shl")) else h1)))
+        else:
+            return None
+
+# Push a binary integer ALU expression onto the Wasm stack (peepholes `i64.rotl`, `& 0xffffffff`, `+ 0`, `- 0`).
 def xa_be_wasm_push_alu(ins, op64, op32, fx, mc, acc):
     d = head(xa_air_inst_dsts(ins))
     dt = xa_be_wasm_tyname(xa_air_v_dst_type(d))
@@ -2285,9 +2330,13 @@ def xa_be_wasm_push_alu(ins, op64, op32, fx, mc, acc):
     args = xa_air_inst_args(ins)
     a0 = nth(0, args)
     a1 = nth(1, args)
+    rot = (xa_be_wasm_rotl_pair(op64, a0, a1, fx) if al_equal(dt, "i64") else None)
     if al_truthy(b1p):
         r = xa_be_wasm_op2(args, 127, fx, mc, acc)
         return [cons(op32, head(r)), tail(r), 127]
+    elif (not (rot is None)):
+        r = xa_be_wasm_op(head(rot), 126, None, fx, mc, acc)
+        return [cons(137, xa_obj_wasm_i64_const(tail(rot), head(r))), tail(r), 126]
     elif (al_num_eq(op64, 131) and
         al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
         al_num_eq(xa_air_v_op_arg1(a1), 4294967295)):
@@ -3934,6 +3983,7 @@ def xa_be_wasm_gd_jump_only_p(blk, tgt):
 def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
     if ((b_sub is None) or
         pairp(xa_air_blk_params(b_sub)) or
+        al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b_sub), "handler")) or
         (not al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(b_sub)), 3))):
         return None
     else:
@@ -3964,14 +4014,22 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
             al_equal(xa_air_v_op_arg1(nth(0, a0)), "i64") and
             al_eq(xa_air_v_op_tag(nth(1, a0)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(1, a0)), v) and
+            al_eq(xa_air_v_op_tag(nth(2, a0)), sym("imm-i")) and
             al_equal(xa_air_v_op_arg1(nth(2, a0)), -5) and
             al_equal(str(xa_air_inst_op(i1)), "l.and") and
+            al_num_eq(xa_list_len(a1), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, a1)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(0, a1)), hv) and
+            al_eq(xa_air_v_op_tag(nth(1, a1)), sym("imm-i")) and
             al_equal(xa_air_v_op_arg1(nth(1, a1)), 248) and
             al_equal(str(xa_air_inst_op(i2)), "l.eq") and
+            al_num_eq(xa_list_len(a2), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(0, a2)), sv) and
+            al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i")) and
             al_equal(xa_air_v_op_arg1(nth(1, a2)), 104) and
             al_num_eq(xa_list_len(ta), 3) and
+            al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(0, ta)), c1) and
             (nth(2, nth(1, ta)) is None) and
             (nth(2, nth(2, ta)) is None)):
@@ -3984,6 +4042,7 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
                 b120 = bmap.get(f1)
                 if ((not (b120 is None)) and
                     (xa_air_blk_params(b120) is None) and
+                    (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b120), "handler"))) and
                     al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(b120)), 1) and
                     al_equal(str(xa_air_term_op(xa_air_blk_term(b120))), "br")):
                     j0 = xa_air_v_inst_at(xa_air_blk_insts(b120), 0)
@@ -3995,9 +4054,13 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
                         if (al_truthy(c2) and
                             al_equal(uc.get(c2), 1) and
                             al_equal(str(xa_air_inst_op(j0)), "l.eq") and
+                            al_num_eq(xa_list_len(ja), 2) and
+                            al_eq(xa_air_v_op_tag(nth(0, ja)), sym("var")) and
                             al_equal(xa_air_v_op_arg1(nth(0, ja)), sv) and
+                            al_eq(xa_air_v_op_tag(nth(1, ja)), sym("imm-i")) and
                             al_equal(xa_air_v_op_arg1(nth(1, ja)), 120) and
                             al_num_eq(xa_list_len(jta), 3) and
+                            al_eq(xa_air_v_op_tag(nth(0, jta)), sym("var")) and
                             al_equal(xa_air_v_op_arg1(nth(0, jta)), c2) and
                             al_equal(nth(1, nth(1, jta)), err) and
                             (nth(2, nth(1, jta)) is None) and
@@ -4015,6 +4078,7 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
                         b152 = bmap.get(f2)
                         if ((not (b152 is None)) and
                             (xa_air_blk_params(b152) is None) and
+                            (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b152), "handler"))) and
                             al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(b152)), 1) and
                             al_equal(str(xa_air_term_op(xa_air_blk_term(b152))), "br")):
                             k0 = xa_air_v_inst_at(xa_air_blk_insts(b152), 0)
@@ -4024,12 +4088,18 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
                             if (al_truthy(c3) and
                                 al_equal(uc.get(c3), 1) and
                                 al_equal(str(xa_air_inst_op(k0)), "l.eq") and
+                                al_num_eq(xa_list_len(ka), 2) and
+                                al_eq(xa_air_v_op_tag(nth(0, ka)), sym("var")) and
                                 al_equal(xa_air_v_op_arg1(nth(0, ka)), sv) and
+                                al_eq(xa_air_v_op_tag(nth(1, ka)), sym("imm-i")) and
                                 al_equal(xa_air_v_op_arg1(nth(1, ka)), 152) and
                                 al_num_eq(xa_list_len(kta), 3) and
+                                al_eq(xa_air_v_op_tag(nth(0, kta)), sym("var")) and
                                 al_equal(xa_air_v_op_arg1(nth(0, kta)), c3) and
                                 al_equal(nth(1, nth(1, kta)), err) and
-                                al_equal(nth(1, nth(2, kta)), err)):
+                                (nth(2, nth(1, kta)) is None) and
+                                al_equal(nth(1, nth(2, kta)), err) and
+                                (nth(2, nth(2, kta)) is None)):
                                 return ok_nm
                             else:
                                 return None
@@ -4048,7 +4118,9 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
 def xa_be_wasm_gd_match_struct(b_len, v, err, bmap, uc):
     ni = (
         -1
-        if ((b_len is None) or pairp(xa_air_blk_params(b_len)))
+        if ((b_len is None) or
+            pairp(xa_air_blk_params(b_len)) or
+            al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b_len), "handler")))
         else xa_air_v_ninsts(xa_air_blk_insts(b_len))
     )
     if ((not al_num_eq(ni, 3)) and (not al_num_eq(ni, 2))):
@@ -4079,15 +4151,20 @@ def xa_be_wasm_gd_match_struct(b_len, v, err, bmap, uc):
                                                         (
                                                             lambda a2:
                                                                 (
-                                                                    xa_air_v_op_arg1(nth(1, a2))
+                                                                    (lambda c: (c if (numberp(c) and (not f64p(c))) else None))(xa_air_v_op_arg1(nth(1, a2)))
                                                                     if (al_truthy(lfx) and
                                                                         al_truthy(cl) and
                                                                         al_equal(uc.get(lfx), 1) and
                                                                         al_equal(uc.get(cl), 1) and
                                                                         al_equal(str(xa_air_inst_op(i1)), "l.shl") and
+                                                                        al_num_eq(xa_list_len(a1), 2) and
+                                                                        al_eq(xa_air_v_op_tag(nth(0, a1)), sym("var")) and
                                                                         al_equal(xa_air_v_op_arg1(nth(0, a1)), lv) and
+                                                                        al_eq(xa_air_v_op_tag(nth(1, a1)), sym("imm-i")) and
                                                                         al_equal(xa_air_v_op_arg1(nth(1, a1)), 3) and
                                                                         al_equal(str(xa_air_inst_op(i2)), "l.eq") and
+                                                                        al_num_eq(xa_list_len(a2), 2) and
+                                                                        al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var")) and
                                                                         al_equal(xa_air_v_op_arg1(nth(0, a2)), lfx) and
                                                                         al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i")) and
                                                                         al_equal(xa_air_v_op_arg1(nth(0, ta)), cl))
@@ -4113,11 +4190,14 @@ def xa_be_wasm_gd_match_struct(b_len, v, err, bmap, uc):
                                                     if (al_truthy(cl) and
                                                         al_equal(uc.get(cl), 1) and
                                                         al_equal(str(xa_air_inst_op(i1)), "l.eq") and
+                                                        al_num_eq(xa_list_len(a1), 2) and
+                                                        al_eq(xa_air_v_op_tag(nth(0, a1)), sym("var")) and
                                                         al_equal(xa_air_v_op_arg1(nth(0, a1)), lv) and
                                                         al_eq(xa_air_v_op_tag(nth(1, a1)), sym("imm-i")) and
                                                         numberp(rl) and
+                                                        (not f64p(rl)) and
                                                         (rl >= 0) and
-                                                        (rl < 1048576) and
+                                                        (rl <= 144115188075855871) and
                                                         al_equal(xa_air_v_op_arg1(nth(0, ta)), cl))
                                                     else None
                                                 )
@@ -4129,18 +4209,24 @@ def xa_be_wasm_gd_match_struct(b_len, v, err, bmap, uc):
             if (al_truthy(lv) and
                 al_equal(uc.get(lv), 1) and
                 al_equal(str(xa_air_inst_op(i0)), "l.load") and
+                al_num_eq(xa_list_len(a0), 3) and
                 al_equal(xa_air_v_op_arg1(nth(0, a0)), "i64") and
+                al_eq(xa_air_v_op_tag(nth(1, a0)), sym("var")) and
                 al_equal(xa_air_v_op_arg1(nth(1, a0)), v) and
+                al_eq(xa_air_v_op_tag(nth(2, a0)), sym("imm-i")) and
                 al_equal(xa_air_v_op_arg1(nth(2, a0)), 3) and
                 al_num_eq(xa_list_len(ta), 3) and
+                al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")) and
                 (nth(2, nth(1, ta)) is None) and
-                al_equal(nth(1, nth(2, ta)), err))
+                al_equal(nth(1, nth(2, ta)), err) and
+                (nth(2, nth(2, ta)) is None))
             else None
         )
         if (not (len_fx is None)):
             bt = bmap.get(nth(1, nth(1, ta)))
             if ((not (bt is None)) and
                 (xa_air_blk_params(bt) is None) and
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(bt), "handler"))) and
                 al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(bt)), 5) and
                 al_equal(str(xa_air_term_op(xa_air_blk_term(bt))), "br")):
                 tis = xa_air_blk_insts(bt)
@@ -4167,7 +4253,9 @@ def xa_be_wasm_gd_match_struct(b_len, v, err, bmap, uc):
                     al_equal(uc.get(ct), 1) and
                     al_equal(str(xa_air_inst_op(t0)), "l.load") and
                     al_equal(xa_air_v_op_arg1(nth(0, xa_air_inst_args(t0))), "val") and
+                    al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(t0))), sym("var")) and
                     al_equal(xa_air_v_op_arg1(nth(1, xa_air_inst_args(t0))), v) and
+                    al_eq(xa_air_v_op_tag(nth(2, xa_air_inst_args(t0))), sym("imm-i")) and
                     al_equal(xa_air_v_op_arg1(nth(2, xa_air_inst_args(t0))), 11) and
                     al_equal(str(xa_air_inst_op(t1)), "h.const") and
                     al_eq(xa_air_v_op_tag(head(xa_air_inst_args(t1))), sym("imm-sym")) and
@@ -4179,9 +4267,11 @@ def xa_be_wasm_gd_match_struct(b_len, v, err, bmap, uc):
                     al_equal(xa_air_v_op_arg1(nth(0, xa_air_inst_args(t4))), tb) and
                     al_equal(xa_air_v_op_arg1(nth(1, xa_air_inst_args(t4))), sb) and
                     al_num_eq(xa_list_len(tta), 3) and
+                    al_eq(xa_air_v_op_tag(nth(0, tta)), sym("var")) and
                     al_equal(xa_air_v_op_arg1(nth(0, tta)), ct) and
                     (nth(2, nth(1, tta)) is None) and
-                    al_equal(nth(1, nth(2, tta)), err)):
+                    al_equal(nth(1, nth(2, tta)), err) and
+                    (nth(2, nth(2, tta)) is None)):
                     return [len_fx, xa_air_v_op_arg1(head(xa_air_inst_args(t1))), nth(1, nth(1, tta))]
                 else:
                     return None
@@ -4218,14 +4308,29 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
             (
                 al_equal(str(xa_air_inst_op(i0)), "l.load") and
                 (
-                    al_equal(xa_air_v_op_arg1(nth(0, a0)), "i64") and
+                    al_bool(al_num_eq(xa_list_len(a0), 3)) and
                     (
-                        al_equal(xa_air_v_op_arg1(nth(1, a0)), v) and
+                        al_equal(xa_air_v_op_arg1(nth(0, a0)), "i64") and
                         (
-                            al_equal(xa_air_v_op_arg1(nth(2, a0)), 3) and
+                            al_eq(xa_air_v_op_tag(nth(1, a0)), sym("var")) and
                             (
-                                al_bool(al_num_eq(xa_list_len(ta), 3)) and
-                                (al_bool((nth(2, nth(1, ta)) is None)) and al_equal(nth(1, nth(2, ta)), err))
+                                al_equal(xa_air_v_op_arg1(nth(1, a0)), v) and
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(2, a0)), sym("imm-i")) and
+                                    (
+                                        al_equal(xa_air_v_op_arg1(nth(2, a0)), 3) and
+                                        (
+                                            al_bool(al_num_eq(xa_list_len(ta), 3)) and
+                                            (
+                                                al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")) and
+                                                (
+                                                    al_bool((nth(2, nth(1, ta)) is None)) and
+                                                    (al_equal(nth(1, nth(2, ta)), err) and al_bool((nth(2, nth(2, ta)) is None)))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -4252,9 +4357,15 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                                                                 al_truthy(cl) and
                                                                 al_equal(uc.get(cl), 1) and
                                                                 al_equal(str(xa_air_inst_op(i1)), "l.shl") and
+                                                                al_num_eq(xa_list_len(a1), 2) and
+                                                                al_eq(xa_air_v_op_tag(nth(0, a1)), sym("var")) and
                                                                 al_equal(xa_air_v_op_arg1(nth(0, a1)), lv) and
+                                                                al_eq(xa_air_v_op_tag(nth(1, a1)), sym("imm-i")) and
                                                                 al_equal(xa_air_v_op_arg1(nth(1, a1)), 3) and
                                                                 al_equal(str(xa_air_inst_op(i2)), "l.ge") and
+                                                                al_num_eq(xa_list_len(a2), 2) and
+                                                                al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var")) and
+                                                                al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i")) and
                                                                 al_equal(xa_air_v_op_arg1(nth(0, ta)), cl) and
                                                                 ((al_equal(uc.get(lv), 1) and
                                                                         al_equal(xa_air_v_op_arg1(nth(0, a2)), lfx) and
@@ -4281,7 +4392,10 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                                         al_equal(uc.get(lv), 1) and
                                         al_equal(uc.get(cl), 1) and
                                         al_equal(str(xa_air_inst_op(i1)), "l.ge") and
+                                        al_num_eq(xa_list_len(a1), 2) and
+                                        al_eq(xa_air_v_op_tag(nth(0, a1)), sym("var")) and
                                         al_equal(xa_air_v_op_arg1(nth(0, a1)), lv) and
+                                        al_eq(xa_air_v_op_tag(nth(1, a1)), sym("imm-i")) and
                                         al_equal(xa_air_v_op_arg1(nth(1, a1)), 1) and
                                         al_equal(xa_air_v_op_arg1(nth(0, ta)), cl))
                                     else None
@@ -4319,7 +4433,9 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                         al_equal(uc.get(ct0), 4) and
                         al_equal(str(xa_air_inst_op(t0)), "l.load") and
                         al_equal(xa_air_v_op_arg1(nth(0, xa_air_inst_args(t0))), "val") and
+                        al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(t0))), sym("var")) and
                         al_equal(xa_air_v_op_arg1(nth(1, xa_air_inst_args(t0))), v) and
+                        al_eq(xa_air_v_op_tag(nth(2, xa_air_inst_args(t0))), sym("imm-i")) and
                         al_equal(xa_air_v_op_arg1(nth(2, xa_air_inst_args(t0))), 11) and
                         al_equal(str(xa_air_inst_op(t1)), "l.val.bits") and
                         al_equal(xa_air_v_op_arg1(head(xa_air_inst_args(t1))), tv) and
@@ -4330,6 +4446,7 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                         al_equal(xa_air_v_op_arg1(nth(0, xa_air_inst_args(t3))), ta_v) and
                         al_equal(xa_air_v_op_arg1(nth(1, xa_air_inst_args(t3))), 0) and
                         al_num_eq(xa_list_len(tta), 3) and
+                        al_eq(xa_air_v_op_tag(nth(0, tta)), sym("var")) and
                         al_equal(xa_air_v_op_arg1(nth(0, tta)), ct0) and
                         (nth(2, nth(1, tta)) is None) and
                         (nth(2, nth(2, tta)) is None))
@@ -4353,7 +4470,9 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                             al_equal(xa_air_v_op_arg1(nth(0, xa_air_inst_args(lo0))), tb) and
                             al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(lo0))), sym("imm-i")) and
                             numberp(lo_w) and
+                            (not f64p(lo_w)) and
                             (lo_w >= 0) and
+                            (lo_w <= 1152921504606846975) and
                             al_num_eq((lo_w & 7), 0) and
                             al_num_eq(xa_list_len(lota), 3) and
                             al_equal(xa_air_v_op_arg1(nth(0, lota)), clo) and
@@ -4381,7 +4500,9 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                             al_equal(xa_air_v_op_arg1(nth(0, xa_air_inst_args(hi0))), tb) and
                             al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(hi0))), sym("imm-i")) and
                             numberp(hi_w) and
+                            (not f64p(hi_w)) and
                             (hi_w >= lo_w) and
+                            (hi_w <= 1152921504606846975) and
                             al_num_eq((hi_w & 7), 0) and
                             al_num_eq(xa_list_len(hita), 3) and
                             al_equal(xa_air_v_op_arg1(nth(0, hita)), chi) and
@@ -4565,7 +4686,15 @@ def xa_be_wasm_gd_alloc_insts(insts, i, n, uc, acc):
         else:
             return xa_be_wasm_gd_alloc_insts(insts, al_wrap((i + 1)), n, uc, cons(i0, acc))
 
-# Outline struct, ADT, scalar tag guards, and inline cons/vec1..5 allocations across `blks[bi..nb-1]`.
+# First `<pfx><n>` (n >= nid) that no valtbl entry or SSA use already names (user params keep source names), as `(name . n+1)`.
+def xa_be_wasm_gd_fresh(pfx, vt, uc, nid):
+    nm = (pfx + str(nid))
+    if ((not (vt.get(nm) is None)) or (not (uc.get(nm) is None))):
+        return xa_be_wasm_gd_fresh(pfx, vt, uc, al_wrap((nid + 1)))
+    else:
+        return cons(nm, al_wrap((nid + 1)))
+
+# Outline struct, ADT, scalar tag guards, and inline cons/vec1..8 allocations across `blks[bi..nb-1]`.
 # local
 def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
     if (bi >= nb):
@@ -4628,6 +4757,7 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                 xa_air_term_args(xa_air_blk_term(eb))
                 if ((not (eb is None)) and
                     (xa_air_blk_params(eb) is None) and
+                    (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(eb), "handler"))) and
                     al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(eb)), 0) and
                     (not (xa_air_blk_term(eb) is None)) and
                     al_equal(str(xa_air_term_op(xa_air_blk_term(eb))), "trap"))
@@ -4635,7 +4765,8 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
             )
             ekind = (str(xa_air_v_op_arg1(head(etrap))) if pairp(etrap) else "")
             if (not (st_m is None)):
-                svar = ("__wgd_" + str(nid))
+                fr = xa_be_wasm_gd_fresh("__wgd_", vt, uc, nid)
+                svar = head(fr)
                 p0 = xa_be_wasm_gd_keep_tail(insts, ni, bv, av, cv, uc, xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None))
                 p1 = cons(
                     xa_air_mk_inst(
@@ -4656,7 +4787,7 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                         p0
                     )
                 )
-                return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, map_put(vt, svar, [svar, "val", None]), al_wrap((nid + 1)), cons(
+                return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, map_put(vt, svar, [svar, "val", None]), tail(fr), cons(
                     xa_air_mk_blk(
                         xa_air_blk_id(b),
                         bn,
@@ -4669,9 +4800,10 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                 ))
             elif (not (adt_m is None)):
                 lfx0 = nth(0, adt_m)
-                dvar = (("__wgd_" + str(nid)) if (lfx0 is None) else lfx0)
+                fr = (xa_be_wasm_gd_fresh("__wgd_", vt, uc, nid) if (lfx0 is None) else cons(lfx0, nid))
+                dvar = head(fr)
                 vt1 = (map_put(vt, dvar, [dvar, "i64", None]) if (lfx0 is None) else vt)
-                nid1 = (al_wrap((nid + 1)) if (lfx0 is None) else nid)
+                nid1 = tail(fr)
                 p0 = xa_be_wasm_gd_keep_tail(insts, ni, bv, av, cv, uc, xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None))
                 p1 = cons(
                     xa_air_mk_inst(
@@ -4700,9 +4832,9 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                     ),
                     acc
                 ))
-            elif ((al_num_eq(k, 2) and al_equal(ekind, "type")) or
-                (al_num_eq(k, 1) and al_equal(ekind, "pair")) or
-                (al_num_eq(k, 0) and al_equal(ekind, "int")) or
+            elif ((al_num_eq(k, 2) and al_equal(ekind, "type") and al_num_eq(xa_list_len(etrap), 1)) or
+                (al_num_eq(k, 1) and al_equal(ekind, "pair") and al_num_eq(xa_list_len(etrap), 1)) or
+                (al_num_eq(k, 0) and al_equal(ekind, "int") and al_num_eq(xa_list_len(etrap), 1)) or
                 (al_num_eq(k, 0) and
                     al_equal(ekind, "i64") and
                     al_num_eq(xa_list_len(etrap), 2) and
@@ -4727,6 +4859,7 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                 ))
             elif (al_num_eq(k, 5) and
                 al_equal(ekind, "type") and
+                al_num_eq(xa_list_len(etrap), 1) and
                 (not (xa_be_wasm_gd_match_chk_sub(bmap.get(ok), v, err, uc) is None))):
                 sm = xa_be_wasm_gd_match_chk_sub(bmap.get(ok), v, err, uc)
                 p0 = xa_be_wasm_gd_keep_tail(insts, ni, bv, av, cv, uc, xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None))
@@ -4753,7 +4886,8 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                     acc
                 ))
             elif ((not (estr is None)) and (not al_num_eq(k, 5))):
-                mvar = ("__wgd_" + str(nid))
+                fr = xa_be_wasm_gd_fresh("__wgd_", vt, uc, nid)
+                mvar = head(fr)
                 p0 = xa_be_wasm_gd_keep_tail(insts, ni, bv, av, cv, uc, xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None))
                 p1 = cons(
                     xa_air_mk_inst(
@@ -4766,7 +4900,7 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                     ),
                     cons(xa_air_mk_inst([[mvar, "val"]], "h.const", [[sym("imm-data"), estr]], None, tsrc, None), p0)
                 )
-                return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, map_put(vt, mvar, [mvar, "val", None]), al_wrap((nid + 1)), cons(
+                return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, map_put(vt, mvar, [mvar, "val", None]), tail(fr), cons(
                     xa_air_mk_blk(
                         xa_air_blk_id(b),
                         bn,
@@ -4808,7 +4942,13 @@ def xa_be_wasm_gd_match_chk_sub(b_sub, v, err, uc):
                     al_equal(uc.get(rfd), 1) and
                     (
                         al_equal(str(xa_air_inst_op(rf)), "h.refine") and
-                        (pairp(xa_air_inst_args(rf)) and al_equal(xa_air_v_op_arg1(head(xa_air_inst_args(rf))), v))
+                        (
+                            pairp(xa_air_inst_args(rf)) and
+                            (
+                                al_eq(xa_air_v_op_tag(head(xa_air_inst_args(rf))), sym("var")) and
+                                al_equal(xa_air_v_op_arg1(head(xa_air_inst_args(rf))), v)
+                            )
+                        )
                     )
                 )
                 if al_truthy(rfd)
@@ -4837,19 +4977,29 @@ def xa_be_wasm_gd_match_chk_sub(b_sub, v, err, uc):
             al_equal(uc.get(sv), 1) and
             al_equal(uc.get(c1), 1) and
             al_equal(str(xa_air_inst_op(i0)), "l.load") and
+            al_num_eq(xa_list_len(a0), 3) and
             al_equal(xa_air_v_op_arg1(nth(0, a0)), "i64") and
+            al_eq(xa_air_v_op_tag(nth(1, a0)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(1, a0)), rfd) and
+            al_eq(xa_air_v_op_tag(nth(2, a0)), sym("imm-i")) and
             al_equal(xa_air_v_op_arg1(nth(2, a0)), -5) and
             al_equal(str(xa_air_inst_op(i1)), "l.and") and
+            al_num_eq(xa_list_len(a1), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, a1)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(0, a1)), hv) and
+            al_eq(xa_air_v_op_tag(nth(1, a1)), sym("imm-i")) and
             al_equal(xa_air_v_op_arg1(nth(1, a1)), 248) and
             al_equal(str(xa_air_inst_op(i2)), "l.eq") and
+            al_num_eq(xa_list_len(a2), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(0, a2)), sv) and
             al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i")) and
             al_num_eq(xa_list_len(ta), 3) and
+            al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")) and
             al_equal(xa_air_v_op_arg1(nth(0, ta)), c1) and
             (nth(2, nth(1, ta)) is None) and
-            al_equal(nth(1, nth(2, ta)), err)):
+            al_equal(nth(1, nth(2, ta)), err) and
+            (nth(2, nth(2, ta)) is None)):
             return cons(xa_air_v_op_arg1(nth(1, a2)), nth(1, nth(1, ta)))
         else:
             return None
@@ -5042,67 +5192,6 @@ def xa_be_wasm_gd_apply_redir(blks, bi, nb, redir, acc):
             ),
             acc
         ))
-
-# Merge linear jump chain starting from `head-b` (currently at `cur-b`) into `(cons merged-blk consumed-set)`.
-# local
-def xa_be_wasm_gd_merge_chain(head_b, cur_b, entry, bmap, in_cnt, emitted, consumed, irev):
-    tm = xa_air_blk_term(cur_b)
-    ta = (
-        xa_air_term_args(tm)
-        if ((not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "jump"))
-        else None
-    )
-    tn = (
-        nth(1, head(ta))
-        if (al_num_eq(xa_list_len(ta), 1) and
-            al_eq(head(head(ta)), sym("blk-ref")) and
-            (nth(2, head(ta)) is None))
-        else None
-    )
-    tb = (
-        bmap.get(tn)
-        if ((not (tn is None)) and
-            (not al_equal(tn, entry)) and
-            (not al_equal(tn, xa_air_blk_name(cur_b))) and
-            (not al_equal(tn, xa_air_blk_name(head_b))) and
-            (emitted.get(tn) is None) and
-            (consumed.get(tn) is None) and
-            al_equal(in_cnt.get(tn), 1))
-        else None
-    )
-    if ((not (tb is None)) and
-        (xa_air_blk_params(tb) is None) and
-        (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(tb), "handler")))):
-        tis = xa_air_blk_insts(tb)
-        irev1 = xa_be_wasm_gd_prefix_rev(tis, 0, xa_air_v_ninsts(tis), irev)
-        return xa_be_wasm_gd_merge_chain(head_b, tb, entry, bmap, in_cnt, emitted, map_put(consumed, tn, True), irev1)
-    else:
-        return cons(
-            xa_air_mk_blk(
-                xa_air_blk_id(head_b),
-                xa_air_blk_name(head_b),
-                xa_air_blk_params(head_b),
-                xa_air_list_to_vec(reverse(irev)),
-                tm,
-                xa_air_blk_attrs(head_b)
-            ),
-            consumed
-        )
-
-# Filter `blks[bi..nb-1]` to reachable non-consumed blocks and merge single-predecessor jump chains.
-# local
-def xa_be_wasm_gd_prune_merge(blks, bi, nb, entry, reach, bmap, in_cnt, emitted, consumed, acc):
-    if (bi >= nb):
-        return xa_air_list_to_vec(reverse(acc))
-    else:
-        b = xa_air_v_blk_at(blks, bi)
-        bn = xa_air_blk_name(b)
-        if ((reach.get(bn) is None) or (not (consumed.get(bn) is None))):
-            return xa_be_wasm_gd_prune_merge(blks, al_wrap((bi + 1)), nb, entry, reach, bmap, in_cnt, emitted, consumed, acc)
-        else:
-            is_ = xa_air_blk_insts(b)
-            pr = xa_be_wasm_gd_merge_chain(b, b, entry, bmap, in_cnt, map_put(emitted, bn, True), consumed, xa_be_wasm_gd_prefix_rev(is_, 0, xa_air_v_ninsts(is_), None))
-            return xa_be_wasm_gd_prune_merge(blks, al_wrap((bi + 1)), nb, entry, reach, bmap, in_cnt, map_put(emitted, bn, True), tail(pr), cons(head(pr), acc))
 
 # Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
 # local
