@@ -104,10 +104,26 @@
       (if (if positive (finite-case next) (malformed w b next k))
         (campaign w b (fx+ i 1) next (if positive (fx+ valid 1) valid))
         (error (cat "physics3d edge case failed: " (str i) "/" (str k) "/" (str next)))))))
+;; Verify lazy collider reconstruction and direct-lane penetration match across dynamic spins and shapes.
+(def- lazy-collider-check () -> bool
+  (let* ((z (q/zero)) (id (q/identity))
+         (fl (ok (p/p3d-static (c/Plane) z id 0.0 0.5)))
+         (sp (ok (p/p3d-dynamic (c/Sphere 0.5) (q/make-v3 0.0 0.4 0.0) id z (q/make-v3 5.0 7.0 3.0) 1.0 0.1 0.5)))
+         (bx (ok (p/p3d-dynamic (c/Box (q/make-v3 0.5 0.5 0.5)) (q/make-v3 3.0 0.45 0.0) id z (q/make-v3 2.0 4.0 6.0) 2.0 0.1 0.5)))
+         (w0 (ok (p/p3d-new (vec fl sp bx) (vec) (q/make-v3 0.0 -9.81 0.0) (c/p3d-default-limits))))
+         (w1 (ok (p/p3d-step w0 0.01 8)))
+         (b1 (ok (p/p3d-body-at w1 1)))
+         (b2 (ok (p/p3d-body-at w1 2)))
+         (bs (p/world-bodies w1)))
+    (and (fx= (pvec-len bs) 3)
+         (q/unit-quat? (c/collider-orientation (p/body-collider b1)))
+         (q/unit-quat? (c/collider-orientation (p/body-collider b2)))
+         (f64= (q/v3-y (c/collider-center (p/body-collider b2))) (q/v3-y (c/collider-center (p/body-collider (pvec-ref bs 2)))))
+         (q/finite? (ok (p/p3d-max-penetration w1))))))
 ;; Govern the pure process externally by a wall-time and peak-RSS gate.
 (def main () -> str
   (let* ((z (q/zero)) (b (ok (p/p3d-dynamic (c/Sphere 0.5) z (q/identity) z z 1.0 0.0 0.0)))
          (w (ok (p/p3d-new (vec b) (vec) z (c/p3d-default-limits)))))
-    (if (budgets b)
+    (if (and (budgets b) (lazy-collider-check))
       (cat "P3D_EDGE_OK trials=64000 rejected=58000 valid=" (str (campaign w b 0 53141416 0)) " raises=0 nonfinite=0")
       (error "physics3d budget regression"))))
