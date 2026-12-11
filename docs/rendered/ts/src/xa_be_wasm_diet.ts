@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7614,7 +7614,155 @@ function xaBeWasmNumVecParams(fn: unknown, cmod: unknown): unknown {
   }
 }
 
-/** Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil. */
+/** Collect AIR parameter names declared as a known ADT in `st0` (`var -> "struct:<adt>"`) under `--strict-types`. */
+// local
+function xaBeWasmAdtParamsLoop(aps: unknown, rts: unknown, st0: unknown, acc: unknown): unknown {
+  if (((aps === null) || (rts === null))) {
+    return acc;
+  } else {
+    const ap = xaAirVParamName(head(aps));
+    const rt = head(rts);
+    const tn = (stringp(rt) ? stringDowncase(rt) : ((symbolp(rt) && (!(rt === null))) ? stringDowncase(al_str(rt)) : null));
+    const isAdt = (al_bool((!(tn === null))) && al_bool((!(xaSbGetVal(("data:" + tn), st0) === null))));
+    return xaBeWasmAdtParamsLoop(tail(aps), tail(rts), st0, (al_truthy(isAdt) ? mapPut(acc, ap, ("struct:" + tn)) : acc));
+  }
+}
+
+/** Return map of parameter names in `fn` statically declared as a known ADT (`var -> "struct:<adt>"`) under `--strict-types`. */
+// local
+function xaBeWasmAdtParams(fn: unknown, cmod: unknown): unknown {
+  const tt = ((cmod === null) ? null : xaCmodTyptbl(cmod));
+  const st0 = ((tt === null) ? null : head(tail(tt)));
+  const grec = (
+    ((!(st0 === null)) && al_truthy(xaCmodStrictTypesP(cmod)))
+      ? xaSbGetVal((" ?gfn:" + stringDowncase(xaAirFnName(fn))), st0)
+      : null
+  );
+  if ((pairp(grec) && pairp(head(grec)))) {
+    return xaBeWasmAdtParamsLoop(xaAirFnParams(fn), head(grec), st0, new Map());
+  } else {
+    return new Map();
+  }
+}
+
+/** Propagate static ADT var types through `h.refine` within block instructions `i..n-1`. */
+// local
+function xaBeWasmPropAdtInsts(insts: unknown, i: unknown, n: unknown, adtp: unknown): unknown {
+  if ((i >= n)) {
+    return adtp;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const args = xaAirInstArgs(ins);
+    const adtp1 = (
+      (pairp(ds) &&
+        (tail(ds) === null) &&
+        al_equal(al_str(xaAirInstOp(ins)), "h.refine") &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("var")))
+        ? (() => {
+          const tkey = (adtp.get(xaAirVOpArg1(head(args))) ?? null);
+          if ((tkey === null)) {
+            return adtp;
+          } else {
+            return mapPut(adtp, xaAirVDstName(head(ds)), tkey);
+          }
+        })()
+        : adtp
+    );
+    return xaBeWasmPropAdtInsts(insts, al_wrap((i + 1n)), n, adtp1);
+  }
+}
+
+/** Return common ADT type key if every incoming edge passes `pn` itself or a var with the exact same ADT key in `adtp`. */
+// local
+function xaBeWasmCommonAdtKey(iedges: unknown, k: unknown, pn: unknown, adtp: unknown, acc: unknown): unknown {
+  if ((iedges === null)) {
+    return acc;
+  } else {
+    const op = nth(k, tail(head(iedges)));
+    if ((!(pairp(op) && al_eq(xaAirVOpTag(op), sym("var"))))) {
+      return null;
+    } else {
+      const vn = xaAirVOpArg1(op);
+      if (al_equal(vn, pn)) {
+        return xaBeWasmCommonAdtKey(tail(iedges), k, pn, adtp, acc);
+      } else {
+        const tk = (adtp.get(vn) ?? null);
+        if ((tk === null)) {
+          return null;
+        } else if ((acc === null)) {
+          return xaBeWasmCommonAdtKey(tail(iedges), k, pn, adtp, tk);
+        } else if (al_equal(acc, tk)) {
+          return xaBeWasmCommonAdtKey(tail(iedges), k, pn, adtp, acc);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Update `adtp` with block parameters `ps` from index `k` that unanimously carry one static ADT type key. */
+// local
+function xaBeWasmBparamAdtLoop(ps: unknown, k: unknown, iedges: unknown, adtp: unknown): unknown {
+  if ((ps === null)) {
+    return adtp;
+  } else {
+    const pn = xaAirVParamName(head(ps));
+    const tk = (((adtp.get(pn) ?? null) === null) ? xaBeWasmCommonAdtKey(iedges, k, pn, adtp, null) : null);
+    return xaBeWasmBparamAdtLoop(tail(ps), al_wrap((k + 1n)), iedges, ((tk === null) ? adtp : mapPut(adtp, pn, tk)));
+  }
+}
+
+/** One pass propagating static ADT var types across `h.refine` and block params of reachable non-handler blocks. */
+// local
+function xaBeWasmPropAdtPass(blks: unknown, bi: unknown, nb: unknown, reach: unknown, inCnt: unknown, rincs: unknown, adtp: unknown): unknown {
+  if ((bi >= nb)) {
+    return adtp;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const bn = xaAirBlkName(b);
+    if (((reach.get(bn) ?? null) === null)) {
+      return xaBeWasmPropAdtPass(blks, al_wrap((bi + 1n)), nb, reach, inCnt, rincs, adtp);
+    } else {
+      const ps = xaAirBlkParams(b);
+      const ic = (inCnt.get(bn) ?? null);
+      const iedges = (
+        ((bi === 0n) ||
+          (ps === null) ||
+          (ic === null) ||
+          al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")))
+          ? null
+          : (() => {
+            const es = (rincs.get(bn) ?? null);
+            if (((!(es === null)) && (xaListLen(es) === ic))) {
+              return es;
+            } else {
+              return null;
+            }
+          })()
+      );
+      const adtp1 = ((iedges === null) ? adtp : xaBeWasmBparamAdtLoop(ps, 0n, iedges, adtp));
+      const is = xaAirBlkInsts(b);
+      const adtp2 = xaBeWasmPropAdtInsts(is, 0n, xaAirVNinsts(is), adtp1);
+      return xaBeWasmPropAdtPass(blks, al_wrap((bi + 1n)), nb, reach, inCnt, rincs, adtp2);
+    }
+  }
+}
+
+/** Propagate static ADT var types to fixed point across reachable blocks. */
+// local
+function xaBeWasmPropAdtVars(blks: unknown, nb: unknown, reach: unknown, inCnt: unknown, rincs: unknown, adtp: unknown): unknown {
+  const adtp1 = xaBeWasmPropAdtPass(blks, 0n, nb, reach, inCnt, rincs, adtp);
+  if ((al_len(adtp1) > al_len(adtp))) {
+    return xaBeWasmPropAdtVars(blks, nb, reach, inCnt, rincs, adtp1);
+  } else {
+    return adtp1;
+  }
+}
+
+/** Look up `(cons adt-key field-type-list)` for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil. */
 // local
 function xaBeWasmAdtFtypes(tagW: unknown, st0: unknown): unknown {
   if (((st0 === null) || (!((tagW & 7n) === 0n)))) {
@@ -7632,7 +7780,7 @@ function xaBeWasmAdtFtypes(tagW: unknown, st0: unknown): unknown {
         const idx = al_wrap((tagk - head(dhit)));
         const vmeta = nth(1n, dhit);
         if (((idx >= 0n) && (idx < xaListLen(vmeta)))) {
-          return nth(3n, nth(idx, vmeta));
+          return cons(dstr, nth(3n, nth(idx, vmeta)));
         } else {
           return null;
         }
@@ -7642,8 +7790,8 @@ function xaBeWasmAdtFtypes(tagW: unknown, st0: unknown): unknown {
 }
 
 /**
- * Collect `(val -> src-vec)` map for `l.load (imm-type "val") src 11` (plain-vec slot 0) and `l.load (imm-type "val") src 3`
- * (record slot 0; excludes `(len v)` which is `l.load (imm-type "i64") src 3`), plus `(val -> imm-i)` map.
+ * Collect `(val -> (cons src field0-off))` for `l.load (imm-type "val") src 11` (plain-vec slot 0 -> field 0 at 19)
+ * and `l.load (imm-type "val") src 3` (record slot 0 -> field 0 at 11), plus `(val -> imm-i)` map.
  */
 // local
 function xaBeWasmCollectTagLoadsInsts(insts: unknown, i: unknown, n: unknown, lm: unknown, km: unknown): unknown {
@@ -7669,7 +7817,7 @@ function xaBeWasmCollectTagLoadsInsts(insts: unknown, i: unknown, n: unknown, lm
             const off = xaAirVOpArg1(nth(2n, args));
             return (al_equal(off, 11n) || al_equal(off, 3n));
           })()))
-          ? mapPut(lm, dn, xaAirVOpArg1(nth(1n, args)))
+          ? mapPut(lm, dn, cons(xaAirVOpArg1(nth(1n, args)), (al_equal(xaAirVOpArg1(nth(2n, args)), 3n) ? 11n : 19n)))
           : lm
       );
       const km1 = (
@@ -7766,11 +7914,11 @@ function xaBeWasmBparamTagLoads(blks: unknown, bi: unknown, nb: unknown, reach: 
 
 /**
  * Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
- * (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
- * `(cons 'adt (cons sv ftypes))` or nil.
+ * (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm` and `sv`'s static ADT type in
+ * `adtp` matches `tag-w`), returning `(cons 'fix v)` or `(cons 'adt (cons sv (cons field0-off ftypes)))` or nil.
  */
 // local
-function xaBeWasmBlkNumGuard(insts: unknown, i: unknown, n: unknown, condNm: unknown, st0: unknown, lm: unknown, bm: unknown, am: unknown, em: unknown): unknown {
+function xaBeWasmBlkNumGuard(insts: unknown, i: unknown, n: unknown, condNm: unknown, st0: unknown, lm: unknown, adtp: unknown, bm: unknown, am: unknown, em: unknown): unknown {
   if ((i >= n)) {
     return (em.get(condNm) ?? null);
   } else {
@@ -7806,6 +7954,7 @@ function xaBeWasmBlkNumGuard(insts: unknown, i: unknown, n: unknown, condNm: unk
       al_equal(xaAirVOpArg1(nth(1n, args)), 0n) &&
       al_truthy((am1.get(xaAirVOpArg1(head(args))) ?? null))) ? mapPut(em, dn, cons(sym("fix"), (am1.get(xaAirVOpArg1(head(args))) ?? null))) : ((al_truthy(dn) &&
       (!(st0 === null)) &&
+      (!(adtp === null)) &&
       al_equal(op, "l.eq") &&
       pairp(tail(args)) &&
       al_eq(xaAirVOpTag(head(args)), sym("var")) &&
@@ -7815,15 +7964,18 @@ function xaBeWasmBlkNumGuard(insts: unknown, i: unknown, n: unknown, condNm: unk
         return (al_bool((!(bv === null))) && al_bool((!((lm.get(bv) ?? null) === null))));
       })())) ? (() => {
       const bv = (bm1.get(xaAirVOpArg1(head(args))) ?? null);
-      const sv = (lm.get(bv) ?? null);
-      const fts = xaBeWasmAdtFtypes(xaAirVOpArg1(nth(1n, args)), st0);
-      if ((fts === null)) {
-        return em;
+      const lp = (lm.get(bv) ?? null);
+      const sv = head(lp);
+      const boff = tail(lp);
+      const svTy = (adtp.get(sv) ?? null);
+      const aft = ((svTy === null) ? null : xaBeWasmAdtFtypes(xaAirVOpArg1(nth(1n, args)), st0));
+      if (((!(aft === null)) && al_equal(head(aft), svTy))) {
+        return mapPut(em, dn, cons(sym("adt"), cons(sv, cons(boff, tail(aft)))));
       } else {
-        return mapPut(em, dn, cons(sym("adt"), cons(sv, fts)));
+        return em;
       }
     })() : em));
-    return xaBeWasmBlkNumGuard(insts, al_wrap((i + 1n)), n, condNm, st0, lm, bm1, am1, em1);
+    return xaBeWasmBlkNumGuard(insts, al_wrap((i + 1n)), n, condNm, st0, lm, adtp, bm1, am1, em1);
   }
 }
 
@@ -7890,14 +8042,14 @@ function xaBeWasmSeedSuccFx(fg: unknown, sn: unknown, entry: unknown, bn: unknow
  * plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
  */
 // local
-function xaBeWasmSeedNumGuards(blks: unknown, bi: unknown, nb: unknown, entry: unknown, reach: unknown, inCnt: unknown, st0: unknown, lm: unknown, fg: unknown, ag: unknown): unknown {
+function xaBeWasmSeedNumGuards(blks: unknown, bi: unknown, nb: unknown, entry: unknown, reach: unknown, inCnt: unknown, st0: unknown, lm: unknown, adtp: unknown, fg: unknown, ag: unknown): unknown {
   if ((bi >= nb)) {
     return cons(fg, ag);
   } else {
     const b = xaAirVBlkAt(blks, bi);
     const bn = xaAirBlkName(b);
     if (((reach.get(bn) ?? null) === null)) {
-      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, st0, lm, fg, ag);
+      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, st0, lm, adtp, fg, ag);
     } else {
       const insts = xaAirBlkInsts(b);
       const ni = xaAirVNinsts(insts);
@@ -7923,7 +8075,7 @@ function xaBeWasmSeedNumGuards(blks: unknown, bi: unknown, nb: unknown, entry: u
         const pr0 = (
           ((!(al_equal(tn, entry))) && (!(al_equal(tn, bn))) && (!(al_equal(tn, fn))) && (ic === 1n))
             ? (() => {
-              const g = xaBeWasmBlkNumGuard(insts, 0n, ni, xaAirVOpArg1(head(targs)), st0, lm, new Map(), new Map(), new Map());
+              const g = xaBeWasmBlkNumGuard(insts, 0n, ni, xaAirVOpArg1(head(targs)), st0, lm, adtp, new Map(), new Map(), new Map());
               if ((g === null)) {
                 return cons(fg, ag);
               } else if (al_eq(head(g), sym("fix"))) {
@@ -7938,7 +8090,7 @@ function xaBeWasmSeedNumGuards(blks: unknown, bi: unknown, nb: unknown, entry: u
         const fg2 = xaBeWasmSeedSuccFx(fg1, fn, entry, bn, inCnt, fxv);
         return cons(fg2, tail(pr0));
       })() : ((al_equal(top, "jmp") && pairp(targs) && al_eq(head(head(targs)), sym("blk-ref"))) ? cons(xaBeWasmSeedSuccFx(fg, nth(1n, head(targs)), entry, bn, inCnt, fxv), ag) : cons(fg, ag)));
-      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, st0, lm, head(res), tail(res));
+      return xaBeWasmSeedNumGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, st0, lm, adtp, head(res), tail(res));
     }
   }
 }
@@ -7997,19 +8149,23 @@ function xaBeWasmNmInsts(insts: unknown, i: unknown, n: unknown, nvp: unknown, k
                                                 (!(agm === null))
                                                   ? (
                                                     (!((agm.get(srcv) ?? null) === null))
-                                                      ? (
-                                                        (off >= 19n)
-                                                          ? (
-                                                            ((al_wrap((off - 19n)) & 7n) === 0n)
-                                                              ? (() => {
-                                                                const fts = (agm.get(srcv) ?? null);
-                                                                const k = (al_wrap((off - 19n)) >> 3n);
-                                                                return ((k >= 0n) ? ((k < xaListLen(fts)) ? xaBeWasmNumTyP(nth(k, fts)) : null) : null);
-                                                              })()
-                                                              : null
-                                                          )
-                                                          : null
-                                                      )
+                                                      ? (() => {
+                                                        const age = (agm.get(srcv) ?? null);
+                                                        const boff = head(age);
+                                                        const fts = tail(age);
+                                                        return (
+                                                          (off >= boff)
+                                                            ? (
+                                                              ((al_wrap((off - boff)) & 7n) === 0n)
+                                                                ? (() => {
+                                                                  const k = (al_wrap((off - boff)) >> 3n);
+                                                                  return ((k >= 0n) ? ((k < xaListLen(fts)) ? xaBeWasmNumTyP(nth(k, fts)) : null) : null);
+                                                                })()
+                                                                : null
+                                                            )
+                                                            : null
+                                                        );
+                                                      })()
                                                       : null
                                                   )
                                                   : null
@@ -8048,23 +8204,27 @@ function xaBeWasmNmInsts(insts: unknown, i: unknown, n: unknown, nvp: unknown, k
                                                       ? (
                                                         (!((agm.get(srcv) ?? null) === null))
                                                           ? (
-                                                            al_eq(xaAirVOpTag(nth(2n, args)), sym("var"))
-                                                              ? (() => {
-                                                                const iv = (km.get(xaAirVOpArg1(nth(2n, args))) ?? null);
-                                                                return (
-                                                                  numberp(iv)
-                                                                    ? (
-                                                                      (iv >= 1n)
-                                                                        ? (() => {
-                                                                          const fts = (agm.get(srcv) ?? null);
-                                                                          const k = al_wrap((iv - 1n));
-                                                                          return ((k < xaListLen(fts)) ? xaBeWasmNumTyP(nth(k, fts)) : null);
-                                                                        })()
+                                                            (head((agm.get(srcv) ?? null)) === 19n)
+                                                              ? (
+                                                                al_eq(xaAirVOpTag(nth(2n, args)), sym("var"))
+                                                                  ? (() => {
+                                                                    const iv = (km.get(xaAirVOpArg1(nth(2n, args))) ?? null);
+                                                                    return (
+                                                                      numberp(iv)
+                                                                        ? (
+                                                                          (iv >= 1n)
+                                                                            ? (() => {
+                                                                              const fts = tail((agm.get(srcv) ?? null));
+                                                                              const k = al_wrap((iv - 1n));
+                                                                              return ((k < xaListLen(fts)) ? xaBeWasmNumTyP(nth(k, fts)) : null);
+                                                                            })()
+                                                                            : null
+                                                                        )
                                                                         : null
-                                                                    )
-                                                                    : null
-                                                                );
-                                                              })()
+                                                                    );
+                                                                  })()
+                                                                  : null
+                                                              )
                                                               : null
                                                           )
                                                           : null
@@ -8384,7 +8544,13 @@ function xaBeWasmSpecF64Fns(fns: unknown, cmod: unknown, st0: unknown, acc: unkn
             const tl = xaBeWasmCollectTagLoadsBlks(blks, 0n, nb, reach, new Map(), new Map());
             const lm = xaBeWasmBparamTagLoads(blks, 0n, nb, reach, nth(0n, rcfg), nth(2n, rcfg), head(tl));
             const km = tail(tl);
-            const gs = xaBeWasmSeedNumGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), st0, lm, new Map(), new Map());
+            const adtp0 = xaBeWasmAdtParams(fn, cmod);
+            const adtp = (
+              (al_len(adtp0) === 0n)
+                ? adtp0
+                : xaBeWasmPropAdtVars(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), adtp0)
+            );
+            const gs = xaBeWasmSeedNumGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), st0, lm, adtp, new Map(), new Map());
             const fgEff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), head(gs));
             const agEff = (
               (al_len(tail(gs)) === 0n)
