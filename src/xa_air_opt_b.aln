@@ -2857,7 +2857,8 @@
     nil))
 
 ;; True when every variable link from `op` through single-pred params / `h.check` / `h.refine` to its defining box
-;; has `use-cnt == 1`, ensuring no sibling return slot, closure, or data structure observes the box's `eq` identity.
+;; has `use-cnt == 1` and is not `rt_b_f64` (which returns an existing boxed `f64` input unchanged), ensuring no
+;; sibling return slot, closure, or data structure observes the box's `eq` identity.
 (def- xa-air-ipa-chain-uniq-p (op vt blocks inc1 uc (fuel i64)) -> bool
   (cond
     ((or (null uc) (fx<= fuel 0) (not (eq (xa-air-v-op-tag op) 'var))) nil)
@@ -2871,13 +2872,18 @@
           (let* ((blk (vec-ref blocks (nth 3 ve)))
                  (args (get inc1 (xa-air-blk-name blk)))
                  (j (if (null args) -1 (xa-air-ipa-param-idx (xa-air-blk-params blk) nm 0))))
-            (if (or (fx< j 0) (fx>= j (xa-list-len args))) t
+            (if (or (fx< j 0) (fx>= j (xa-list-len args))) nil
               (xa-air-ipa-chain-uniq-p (nth j args) vt blocks inc1 uc (fx- fuel 1)))))
          ((or (equal dop "h.check") (equal dop "h.refine"))
           (let* ((ins (xa-air-ipa-def-inst nm vt blocks))
                  (args (if (null ins) nil (xa-air-inst-args ins)))
                  (src (if (equal dop "h.check") (nth 1 args) (car args))))
-            (if (null src) t (xa-air-ipa-chain-uniq-p src vt blocks inc1 uc (fx- fuel 1)))))
+            (if (null src) nil (xa-air-ipa-chain-uniq-p src vt blocks inc1 uc (fx- fuel 1)))))
+         ((equal dop "call.rt")
+          (let* ((ins (xa-air-ipa-def-inst nm vt blocks))
+                 (args (if (null ins) nil (xa-air-inst-args ins))))
+            (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                      (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64")))))
          (t t))))))
 
 ;; Classifies a freshly allocated `f64` box operand as `'fresh` only when its entire use chain is single-use, else `'f64`.
@@ -2886,3 +2892,20 @@
     (if (or (null uc) (xa-air-ipa-chain-uniq-p op (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) uc 16))
       'fresh
       'f64)))
+
+;; True when no subsequent `h.refine` in `insts[i..n)` would remain pinned after folding an earlier `h.refine` to `h.const`.
+(def xa-air-opt-h-refine-prefix-ok-p (insts i n cval-m)
+  (if (fx>= i n)
+    t
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-inst-op ins))
+           (opstr (if (stringp op) op (str op))))
+      (if (not (equal opstr "h.refine"))
+        t
+        (let* ((dsts (xa-air-inst-dsts ins))
+               (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
+               (args (xa-air-inst-args ins))
+               (cv (if (and (stringp d0) (pairp args)) (xa-air-opt-h-resolve-cval (car args) cval-m) nil)))
+          (if (and (pairp cv) (eq (car cv) 'fix) (null (xa-air-inst-attrs ins)))
+            (xa-air-opt-h-refine-prefix-ok-p insts (fx+ i 1) n (put cval-m d0 cv))
+            nil))))))
