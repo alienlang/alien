@@ -641,6 +641,57 @@
                   "closed DotConnState rejects subsequent dot-feed fail-closed" ok)))
     ok))
 
+;; Adversarial regressions for H2 half-closed-remote TX flush -> CLOSED & RFC 9113 token field-name guards.
+(def- test-h2-flush-close-and-token-regressions () -> bool !io
+  (let* ((c0 (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
+               ((res/Ok c) c) ((res/Err e) (error e))))
+         (body70k (repeat-byte 68 70000 (strbuf-new 70000)))
+         (op (match (h2/os-net-h2-open-request c0 "POST" "a.test" "/early" nil body70k 65536)
+               ((res/Ok p) p) ((res/Err e) (error e))))
+         (c1 (car (h2/os-net-h2-take-tx (car op))))
+         (sid (cdr op))
+         ;; Peer sends early complete response (HEADERS + END_STREAM) while request body still has pending TX -> state 3.
+         (hdr-200 (repeat-byte 136 1 (strbuf-new 1)))
+         (r-es (h2/os-net-h2-feed c1 (h2/os-net-h2-encode-headers sid hdr-200 t t) 1001))
+         (c-es (h2/h2feedresult-conn r-es))
+         (s-es (h2/os-net-h2-get-stream c-es sid))
+         ;; WINDOW_UPDATE flushes remaining request body with END_STREAM -> MUST move 3 -> 4 & decrement active-streams!
+         (r-wu (h2/os-net-h2-feed c-es (h2/os-net-h2-encode-window-update 0 65535) 1002))
+         (r-wu2 (h2/os-net-h2-feed (h2/h2feedresult-conn r-wu) (h2/os-net-h2-encode-window-update sid 65535) 1003))
+         (c-cl (h2/h2feedresult-conn r-wu2))
+         (s-cl (h2/os-net-h2-get-stream c-cl sid))
+         (r-late-data (h2/os-net-h2-feed c-cl (h2/os-net-h2-encode-data sid "late" t) 1004))
+         (ok (chk (and (h2/h2feedresult-ok r-es) (not (null s-es)) (fx= (h2/h2stream-state s-es) 3)
+                       (fx= (h2/h2conn-active-streams c-es) 1)
+                       (h2/h2feedresult-ok r-wu2) (not (null s-cl)) (fx= (h2/h2stream-state s-cl) 4)
+                       (fx= (h2/h2conn-active-streams c-cl) 0)
+                       (not (h2/h2feedresult-ok r-late-data))
+                       (fx= (h2/h2feedresult-err-code r-late-data) (h2/H2-ERR-STREAM-CLOSED)))
+                  "H2 flush-stream-data transitions half-closed-remote (3) -> closed (4), decrements active-streams & blocks late DATA" t))
+         ;; Non-token HTTP/2 header names (space, colon, CTL) and non-token :method rejected per RFC 9113 Section 8.2.1.
+         (op2 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/tok" nil "" 65536)
+                ((res/Ok p) p) ((res/Err e) (error e))))
+         (c2 (car (h2/os-net-h2-take-tx (car op2))))
+         (sid2 (cdr op2))
+         (bad-resp-hdr (cat hdr-200 (h2/os-net-h2-hpack-encode-int 0 0 4)
+                            (h2/os-net-h2-hpack-encode-int 5 0 7) "x bad"
+                            (h2/os-net-h2-hpack-encode-int 1 0 7) "1"))
+         (r-bad-h (h2/os-net-h2-feed c2 (h2/os-net-h2-encode-headers sid2 bad-resp-hdr t t) 1010))
+         (c2-open (h2/h2feedresult-conn (h2/os-net-h2-feed c2 (h2/os-net-h2-encode-headers sid2 hdr-200 nil t) 1011)))
+         (bad-trl (cat (h2/os-net-h2-hpack-encode-int 0 0 4)
+                       (h2/os-net-h2-hpack-encode-int 5 0 7) "x:bad"
+                       (h2/os-net-h2-hpack-encode-int 1 0 7) "1"))
+         (r-bad-t (h2/os-net-h2-feed c2-open (h2/os-net-h2-encode-headers sid2 bad-trl t t) 1012))
+         (ok (chk (and (res/err-p (h2/os-net-h2-hpack-encode-request "G ET" "a.test" "/" nil))
+                       (res/err-p (h2/os-net-h2-hpack-encode-request "GET" "a.test" "/" (list (cons "x bad" "1"))))
+                       (res/err-p (h2/os-net-h2-hpack-encode-request "GET" "a.test" "/" (list (cons "x:bad" "1"))))
+                       (not (h2/h2feedresult-ok r-bad-h))
+                       (fx= (h2/h2feedresult-err-code r-bad-h) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (not (h2/h2feedresult-ok r-bad-t))
+                       (fx= (h2/h2feedresult-err-code r-bad-t) (h2/H2-ERR-PROTOCOL-ERROR)))
+                  "H2 rejects non-token field names (space/colon) & non-token :method in requests, responses & trailers" ok)))
+    ok))
+
 ;; Entry point for Wave anet-v3-4 HTTP/2 + DoH/DoT + T2-Native-TLS test suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let* ((ok t)
@@ -651,6 +702,7 @@
          (ok (and (test-dot-and-ticket) ok))
          (ok (and (test-h2-doh-review-regressions) ok))
          (ok (and (test-h2-doh-security-regressions) ok))
+         (ok (and (test-h2-flush-close-and-token-regressions) ok))
          (ok (and (test-t2-native-tls-smoke) ok)))
     (if ok
       (progn (print "[PASS] run_os_net_h2_doh_test: H2, DoH/DoT, RFC 8484 Age, combined ALPN/H3 & T2-Native-TLS verified") 0)

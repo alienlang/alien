@@ -1235,7 +1235,7 @@
     (print "  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     (print "  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     (print "  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
-    (print "  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)")
+    (print "  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, non-exhaustive, implicit-any, or all (off by default; comma-list or repeatable)")
     (print "  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
     (print "  --profile                 Compile instrumented ELF64 and pass --profile on run")
     (print "  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
@@ -1268,6 +1268,7 @@
     (print "  --wasm-strip              wasm32: omit the custom name section")
     (print "  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))")
     (print "  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
+    (print "  --wasm-stack-size <KiB>   wasm32: shadow root stack size in KiB, 128..16384 (default: 1024; 192 compact)")
     (print "  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
     (print "  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
     (print "                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
@@ -1497,11 +1498,28 @@
       (equal (get opts "target") "wasm32-wasi")))
 
 ;; Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-;; -import-memory/-min-pages/-max-pages) is set.
+;; -import-memory/-min-pages/-max-pages/-stack-size) is set.
 (def xac-wasm-flags-p ((opts xac-Opts)) -> bool
   (or (get opts "wasm-no-eh") (get opts "wasm-no-simd") (get opts "wasm-no-tail-call") (get opts "wasm-compact")
       (get opts "wasm-strip") (get opts "wasm-embedded") (get opts "wasm-import-memory")
-      (not (null (get opts "wasm-min-pages"))) (not (null (get opts "wasm-max-pages")))))
+      (not (null (get opts "wasm-min-pages"))) (not (null (get opts "wasm-max-pages")))
+      (not (null (get opts "wasm-stack-size")))))
+
+;; Canonical `alien-link --target` triple for the 6 XAO-capable targets (Linux, Apple Silicon, Win64), or nil.
+(def xac-xao-link-target ((opts xac-Opts)) -> any
+  (let ((tgt (xac-target-name opts)))
+    (cond
+      ((equal tgt "x86-64-linux") "x86_64-linux")
+      ((equal tgt "aarch64-linux") "aarch64-linux")
+      ((equal tgt "aarch64-apple-darwin") "aarch64-apple-darwin")
+      ((equal tgt "aarch64-apple-ios") "aarch64-apple-ios")
+      ((equal tgt "aarch64-apple-ios-sim") "aarch64-apple-ios-sim")
+      ((equal tgt "x86-64-pc-windows-msvc") "x86_64-pc-windows-msvc")
+      (t nil))))
+
+;; True when the selected target is supported by `alien-link` (`--xao-cache` / `--auto-xao`).
+(def xac-xao-target-p ((opts xac-Opts)) -> bool
+  (not (null (xac-xao-link-target opts))))
 
 ;; Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
 (def xac-elf-exe-target-p ((opts xac-Opts)) -> bool
@@ -1794,13 +1812,25 @@
         (xac-parse-args-loop (cdr rest) (put opts key (str n)))
         (cons nil (cat flag " expects a page count from 1 to 65536, got: " raw))))))
 
+;; Consume and validate --wasm-stack-size as a KiB integer in 128..16384.
+(def xac-take-wasm-stack ((flag str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag " (expected integer KiB 128..16384)"))
+    (let* ((raw (car rest))
+           (n (xac-parse-uint raw)))
+      (if (and (not (null n)) (>= n 128) (<= n 16384))
+        (xac-parse-args-loop (cdr rest) (put opts "wasm-stack-size" (str n)))
+        (cons nil (cat flag " expects a KiB stack size from 128 to 16384, got: " raw))))))
+
 ;; Map one --warn category token to its bitmask (0 on unknown).
 (def- xac-warn-cat-bit ((val str)) -> i64
   (cond
     ((equal val "unused") 1)
     ((equal val "shadow") 2)
     ((equal val "unreachable") 4)
-    ((equal val "all") 7)
+    ((equal val "non-exhaustive") 8)
+    ((equal val "implicit-any") 16)
+    ((equal val "all") 15)
     (t 0)))
 
 ;; Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`.
@@ -1811,7 +1841,7 @@
          (bit (xac-warn-cat-bit tok)))
     (cond
       ((fx= bit 0)
-       (cons nil (cat "unknown --warn category (expected unused, shadow, unreachable, or all): " tok)))
+       (cons nil (cat "unknown --warn category (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all): " tok)))
       ((fx< cm 0) (cons t (fxor cur bit)))
       (t (xac-warn-parse-list val (fx+ cm 1) n (fxor cur bit))))))
 
@@ -1826,7 +1856,7 @@
 ;; Consume the argument following --warn and merge it into the options warn-mask bitset.
 (def- xac-take-warn ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (if (null rest)
-    (cons nil "missing value for --warn (expected unused, shadow, unreachable, or all)")
+    (cons nil "missing value for --warn (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all)")
     (xac-set-warn (car rest) (cdr rest) opts)))
 
 ;; Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
@@ -1869,6 +1899,7 @@
         ((equal a "--target") (xac-take-target rest opts))
         ((equal a "--wasm-min-pages") (xac-take-wasm-pages a rest opts "wasm-min-pages"))
         ((equal a "--wasm-max-pages") (xac-take-wasm-pages a rest opts "wasm-max-pages"))
+        ((equal a "--wasm-stack-size") (xac-take-wasm-stack a rest opts))
         ((equal a "--a64-lse") (xac-parse-args-loop rest (put opts "a64-lse" "on")))
         ((equal a "--no-a64-lse") (xac-parse-args-loop rest (put opts "a64-lse" "off")))
         ((equal a "--a64-dotprod") (xac-parse-args-loop rest (put opts "a64-dotprod" "on")))
@@ -2767,8 +2798,16 @@
            (unreach-ws
              (if (not (fx= (fxand mask 4) 0))
                (xac-warn-analyze-unreachable src)
+               nil))
+           (nonex-ws
+             (if (not (fx= (fxand mask 8) 0))
+               (xac-warn-analyze-non-exhaustive src)
+               nil))
+           (impany-ws
+             (if (not (fx= (fxand mask 16) 0))
+               (xac-warn-analyze-implicit-any src)
                nil)))
-      (append base-ws unreach-ws))))
+      (append base-ws (append unreach-ws (append nonex-ws impany-ws))))))
 
 ;; Extract 1-based line `target` from `text` for warning caret rendering.
 (def- xac-warn-line-at ((text str) (i i64) (n i64) (cur i64) (target i64)) -> str

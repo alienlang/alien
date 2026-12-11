@@ -971,8 +971,9 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         true -> xac_push_opt_kv(R0, "--workers", WorkersS);
                                         false -> R0
                                     end,
-                                    R2 = case al_truthy(xac_a64_target_p(Opts)) of
-                                        true -> xac_push_opt_kv(R1, "--target", "aarch64-linux");
+                                    Xtgt = xac_xao_link_target(Opts),
+                                    R2 = case (is_list(Xtgt) andalso (not (Xtgt =:= "x86_64-linux"))) of
+                                        true -> xac_push_opt_kv(R1, "--target", Xtgt);
                                         false -> R1
                                     end,
                                     R3 = xac_push_opt_flag(R2, "--verify-ir", maps:get("verify-ir", Opts, nil)),
@@ -1040,7 +1041,7 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                                         xac_err(("xao linker produced no output: " ++ BinPath))
                                                 end;
                                                 false -> GcszS = maps:get("gc-size", Opts, nil),
-                                                Pr = case al_truthy(xac_pos_uint_str(GcszS)) of
+                                                Pr = case (al_truthy(xac_elf_exe_target_p(Opts)) andalso al_truthy(xac_pos_uint_str(GcszS))) of
                                                     true -> xac_patch_elf_gc_size(BinPath, GcszS);
                                                     false -> al_cons(true, "")
                                                 end,
@@ -1193,9 +1194,8 @@ end ++ " on Apple targets requires a macOS host with Apple clang and dsymutil (o
     false -> "--link-exe"
 end ++ " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
                             false -> case ((al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) andalso
-                                al_truthy(xac_non_x64_target_p(Opts)) andalso
-                                (not al_truthy(xac_a64_target_p(Opts)))) of
-                                true -> "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)";
+                                (not al_truthy(xac_xao_target_p(Opts)))) of
+                                true -> "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets";
                                 false -> nil
                             end
                         end

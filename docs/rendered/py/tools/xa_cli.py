@@ -938,7 +938,7 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
     elif al_truthy(opts.get("fast")):
         return cons("compile", "--acr cannot be combined with --fast")
     elif ((al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))) and
-        al_truthy(xac_a64_target_p(opts))):
+        (not al_equal(xac_xao_link_target(opts), "x86_64-linux"))):
         return cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
     elif ((al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))) and
         al_truthy(opts.get("acr-rt-qos"))):
@@ -1096,6 +1096,8 @@ def xac_first_wasm_flag(opts: XacOpts) -> Any:
         return "--wasm-min-pages"
     elif (not (opts.get("wasm-max-pages") is None)):
         return "--wasm-max-pages"
+    elif (not (opts.get("wasm-stack-size") is None)):
+        return "--wasm-stack-size"
     else:
         return None
 
@@ -1230,7 +1232,10 @@ def xac_mt_conflict_err(opts: XacOpts) -> Any:
         (not al_truthy(xac_has_action_after_assemble(opts))) and
         (not (mt_flag is None))):
         return cons("cli", (mt_flag + " cannot be combined with --assemble"))
-    elif ((not al_truthy(xac_elf_exe_target_p(opts))) and (not (opts.get("bin") is None))):
+    elif ((not al_truthy(xac_elf_exe_target_p(opts))) and
+        (not (opts.get("bin") is None)) and
+        (not (((not (opts.get("xao-cache") is None)) or al_truthy(opts.get("auto-xao"))) and
+            al_truthy(xac_xao_target_p(opts))))):
         return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xac_obj_only_hint(opts) + ")"))
     elif (al_truthy(wasm) and (not (xac_link_mode(opts) is None))):
         return cons(
@@ -1316,14 +1321,23 @@ def xac_mt_conflict_err(opts: XacOpts) -> Any:
             al_truthy(opts.get("lib")))):
         return cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib")
     elif (((not (opts.get("xao-cache") is None)) or al_truthy(opts.get("auto-xao"))) and
-        (al_truthy(xac_obj_mode_p(opts)) or (not al_truthy(xac_elf_exe_target_p(opts))))):
+        (al_truthy(xac_obj_mode_p(opts)) or (not al_truthy(xac_xao_target_p(opts))))):
         return cons(
             "compile",
-            "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)"
+            "--xao-cache/--auto-xao supports Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets (without --out-obj/--link-*/--lib)"
+        )
+    elif (((not (opts.get("xao-cache") is None)) or al_truthy(opts.get("auto-xao"))) and
+        (not al_truthy(xac_elf_exe_target_p(opts))) and
+        (not (opts.get("gc-size") is None))):
+        return cons(
+            "compile",
+            "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets"
         )
     elif ((not al_truthy(xac_elf_exe_target_p(opts))) and
         (nc_flag is None) and
         (not al_truthy(xac_obj_mode_p(opts))) and
+        (not (((not (opts.get("xao-cache") is None)) or al_truthy(opts.get("auto-xao"))) and
+            al_truthy(xac_xao_target_p(opts)))) and
         ((not (opts.get("file") is None)) or (not (opts.get("manifest") is None)))):
         return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xac_obj_only_hint(opts) + ")"))
     else:

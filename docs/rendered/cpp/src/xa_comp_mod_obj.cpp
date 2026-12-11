@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 202 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4641,9 +4641,34 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`.
+[[nodiscard]] AlVal xa_obj_cli_wasm_stack_kib(auto raw, auto flag) {
+  const auto n = [&]() -> AlVal {
+    if ((al_len(raw) == int64_t{0}) ||
+      (al_len(raw) > int64_t{10}) ||
+      (!(al_equal(al_string_find(raw, ":", int64_t{0}), int64_t{-1})))) {
+      return nullptr;
+    } else {
+      return xa_parse_uint_until(
+        al_cat(raw, ":"),
+        int64_t{0},
+        al_fx_add(al_len(raw), int64_t{1}),
+        int64_t{58},
+        int64_t{0},
+        nullptr
+      );
+    }
+  }();
+  if (al_is_null(n) || (n < int64_t{128}) || (n > int64_t{16384})) {
+    throw std::runtime_error(al_str(al_cat(flag, " expects a KiB stack size from 128 to 16384, got: ", raw)));
+  } else {
+    return n;
+  }
+}
+
 /// Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
 /// --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
-/// and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+/// --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 [[nodiscard]] AlVal xa_obj_cli_wasm_opt(auto a, auto rest, auto opts) {
   const auto wo = [&]() -> AlVal {
     const auto m = al_get(opts, "wasm");
@@ -4658,6 +4683,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto raw = al_if(al_is_null(rest), [&]() { return ""; }, [&]() { return al_head(rest); });
     const auto n = xa_obj_cli_wasm_pages(raw, a);
     return xa_obj_cli_parse(al_tail(rest), al_put(opts, "wasm", al_put(wo, k, n)));
+  } else if (al_equal(k, "stack-size")) {
+    const auto raw = al_if(al_is_null(rest), [&]() { return ""; }, [&]() { return al_head(rest); });
+    const auto n = xa_obj_cli_wasm_stack_kib(raw, a);
+    return xa_obj_cli_parse(al_tail(rest), al_put(opts, "wasm", al_put(wo, "stack-kib", n)));
   } else if (al_equal(k, "embedded")) {
     return xa_obj_cli_parse(
       rest,

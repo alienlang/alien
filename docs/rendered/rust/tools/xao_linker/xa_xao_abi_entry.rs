@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 53 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -893,9 +893,45 @@ pub fn xa_xao_ae_alias(f: Val) -> String {
     concat("__air_w_", concat(xa_xao_ae_hex(d, 0, 8, None), concat("_", nth(1, f))))
 }
 
+/// True when rep list `rs` contains at least one `f64` representation.
+// local
+fn xa_xao_ae_has_f64_p(rs: Val) -> bool {
+    if rs.is_none() {
+        None
+    } else if (head(rs).to_string() == "f64") {
+        true
+    } else {
+        xa_xao_ae_has_f64_p(tail(rs))
+    }
+}
+
+/// True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+// local
+fn xa_xao_ae_worker_kind_ok_p(k: String, ps: Val, rs: Val) -> bool {
+    let nrs = rs.len();
+    let nps = ps.len();
+    if ((k == "raw-f64") || (k == "raw-f64+unchecked")) {
+        (if (nrs == 1) { al_or(xa_xao_ae_has_f64_p(ps), || xa_xao_ae_has_f64_p(rs)) } else { None })
+    } else if (k == "unchecked") {
+        (nrs == 1)
+    } else if ((k == "raw-f64-v2") || (k == "raw-f64-v2+unchecked")) {
+        (if (nrs == 1) { (if (nps <= 32) { xa_xao_ae_has_f64_p(ps) } else { None }) } else { None })
+    } else if ((k == "raw-mv") || (k == "raw-mv+unchecked")) {
+        ((nrs >= 2) && (nrs <= 8))
+    } else if ((k == "raw-f64-v2+raw-mv") || (k == "raw-f64-v2+raw-mv+unchecked")) {
+        if (nrs >= 2) {
+            (if (nrs <= 8) { (if (nps <= 32) { xa_xao_ae_has_f64_p(ps) } else { None }) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
-/// nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind, rep lists,
-/// dropped guards) and a worker symbol equal to the recomputed alias.
+/// nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
+/// its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 pub fn xa_xao_abi_entry_form_ok_p(f: Val) -> bool {
     if pairp(f) {
         if al_truthy(&(xal_xif_proper_list_p(f))) {
@@ -909,6 +945,8 @@ pub fn xa_xao_abi_entry_form_ok_p(f: Val) -> bool {
                                     let ab = xa_xao_ae_field(fs, "abi");
                                     let ob = xa_xao_ae_field(fs, "obj");
                                     let wk = xa_xao_ae_field(fs, "worker-kind");
+                                    let ps = tail(xa_xao_ae_field(fs, "params"));
+                                    let rs = tail(xa_xao_ae_field(fs, "rets"));
                                     let k = if (pairp(wk) && pairp(tail(wk)) && symbolp(nth(1, wk))) {
                                         (nth(1, wk)).to_string()
                                     } else {
@@ -924,10 +962,10 @@ pub fn xa_xao_abi_entry_form_ok_p(f: Val) -> bool {
                                                                 if al_truthy(&(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "opts")))) {
                                                                     if al_truthy(&(xa_xao_ae_str1_p(ob))) {
                                                                         if al_truthy(&(xa_xao_ae_hex64_p(nth(1, ob)))) {
-                                                                            if tail(tail(wk)).is_none() {
-                                                                                if ((k == "raw-f64") || (k == "unchecked") || (k == "raw-f64+unchecked")) {
-                                                                                    if al_truthy(&(xa_xao_ae_reps_p(tail(xa_xao_ae_field(fs, "params"))))) {
-                                                                                        if al_truthy(&(xa_xao_ae_reps_p(tail(xa_xao_ae_field(fs, "rets"))))) {
+                                                                            if al_truthy(&(xa_xao_ae_reps_p(ps))) {
+                                                                                if al_truthy(&(xa_xao_ae_reps_p(rs))) {
+                                                                                    if tail(tail(wk)).is_none() {
+                                                                                        if al_truthy(&(xa_xao_ae_worker_kind_ok_p(k, ps, rs))) {
                                                                                             if al_truthy(&(xa_xao_ae_guards_p(tail(xa_xao_ae_field(fs, "dropped-guards"))))) {
                                                                                                 (nth(2, f) == xa_xao_ae_alias(f))
                                                                                             } else {

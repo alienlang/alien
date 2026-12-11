@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 43 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -154,9 +154,21 @@ func alStr(x any) string {
 		return ""
 	}
 }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -1304,6 +1316,440 @@ func xacWarnAnalyzeUnreachable(src string) [][]any {
 		} else {
 			info := xacWuCollectTopInfo(stops, map[any]any{}, nil, map[any]any{})
 			return xacWuWalk(xacWuPushNodes(verified, map[any]any{}, 0, nil), src, info, nil)
+		}
+	}
+}
+
+// Extract constructor names from the variant clauses of a `(data TypeName (Ctor ...) ...)` spanned node,
+// skipping `:keyword` option pairs (e.g. `:derive (...)`).
+// local
+func xacWneDataCtors(vs [][]any, acc []string) []string {
+	if (vs == nil) {
+		return reverse(acc)
+	} else {
+		v := alHead(vs)
+		k := alAt(v, 0)
+		if (alEq(k, alSym("sym")) && (alLen(alAt(v, 1)) > 0) && (alAt(alAt(v, 1), 0) == 58)) {
+			return xacWneDataCtors(
+				func() any { if pairp(alTail(vs)) { return alTail(alTail(vs)) }; return nil }(),
+				acc,
+			)
+		} else if (alEq(k, alSym("list")) &&
+			pairp(alAt(v, 1)) &&
+			alEq(alAt(alHead(alAt(v, 1)), 0), alSym("sym")) &&
+			(alLen(alAt(alHead(alAt(v, 1)), 1)) > 0) &&
+			(alAt(alAt(alHead(alAt(v, 1)), 1), 0) == 58)) {
+			return xacWneDataCtors(alTail(vs), acc)
+		} else {
+			cn := func() any {
+				if alEq(k, alSym("sym")) {
+					return alAt(v, 1)
+				} else if (alEq(k, alSym("list")) && pairp(alAt(v, 1)) && alEq(alAt(alHead(alAt(v, 1)), 0), alSym("sym"))) {
+					return alAt(alHead(alAt(v, 1)), 1)
+				} else {
+					return ""
+				}
+			}()
+			return xacWneDataCtors(
+				alTail(vs),
+				func() any { if (alLen(cn) > 0) { return alCons(cn, acc) }; return acc }(),
+			)
+		}
+	}
+}
+
+// Register constructors `ctors` for `tname` into `ctor-adt` (marking collisions across ADTs as `""`).
+// local
+func xacWneRegCtors(ctors []string, tname string, m map[any]any) map[any]any {
+	if (ctors == nil) {
+		return m
+	} else {
+		c := alHead(ctors)
+		prev := alGet(m, c)
+		val := func() any {
+			if (prev == nil) {
+				return tname
+			} else if alEqual(prev, tname) {
+				return tname
+			} else {
+				return ""
+			}
+		}()
+		return xacWneRegCtors(alTail(ctors), tname, alPut(m, c, val))
+	}
+}
+
+// Collect `(cons adt-ctors ctor-adt)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
+// duplicate ADT type names across modules are marked ambiguous (`nil`) to prevent cross-module false positives.
+// local
+func xacWneCollectAdts(forms [][]any, adtM map[any]any, c2a map[any]any) struct{ Head map[any]any; Tail map[any]any } {
+	if (forms == nil) {
+		return struct{ Head map[any]any; Tail map[any]any }{Head: adtM, Tail: c2a}
+	} else {
+		nd := alHead(forms)
+		h := xacWuHead(nd)
+		if (alEqual(h, "module") && alEq(alAt(nd, 0), alSym("list")) && pairp(alTail(alAt(nd, 1)))) {
+			sub := xacWneCollectAdts(alTail(alTail(alAt(nd, 1))), adtM, c2a)
+			return xacWneCollectAdts(alTail(forms), alHead(sub), alTail(sub))
+		} else if (alEqual(h, "data") &&
+			alEq(alAt(nd, 0), alSym("list")) &&
+			pairp(alTail(alAt(nd, 1))) &&
+			pairp(alTail(alTail(alAt(nd, 1))))) {
+			tnNd := nth(1, alAt(nd, 1))
+			tname := func() any {
+				if alEq(alAt(tnNd, 0), alSym("sym")) {
+					return alAt(tnNd, 1)
+				} else if (alEq(alAt(tnNd, 0), alSym("list")) &&
+					pairp(alAt(tnNd, 1)) &&
+					alEq(alAt(alHead(alAt(tnNd, 1)), 0), alSym("sym"))) {
+					return alAt(alHead(alAt(tnNd, 1)), 1)
+				} else {
+					return ""
+				}
+			}()
+			ctors := xacWneDataCtors(alTail(alTail(alAt(nd, 1))), nil)
+			if ((alLen(tname) > 0) && pairp(ctors)) {
+				dup := alHas(adtM, tname)
+				return xacWneCollectAdts(
+					alTail(forms),
+					alPut(adtM, tname, func() any { if alTruthy(dup) { return nil }; return ctors }()),
+					xacWneRegCtors(ctors, func() any { if alTruthy(dup) { return "" }; return tname }(), c2a),
+				)
+			} else {
+				return xacWneCollectAdts(alTail(forms), adtM, c2a)
+			}
+		} else {
+			return xacWneCollectAdts(alTail(forms), adtM, c2a)
+		}
+	}
+}
+
+// True when match arm `elems` carries a `:when` guard keyword at position 1.
+// local
+func xacWneGuardedP(elems [][]any) bool {
+	return (pairp(alTail(elems)) &&
+		alEq(alAt(nth(1, elems), 0), alSym("sym")) &&
+		alEqual(alAt(nth(1, elems), 1), ":when"))
+}
+
+// Fold one unguarded pattern worklist `pats` (expanding `(or p1 p2 ...)` subpatterns) into `(cons wild seen)`.
+// local
+func xacWneScanPats(pats [][]any, c2a map[any]any, wild bool, seen map[any]any) struct{ Head bool; Tail map[any]any } {
+	if ((pats == nil) || alTruthy(wild)) {
+		return struct{ Head bool; Tail map[any]any }{Head: wild, Tail: seen}
+	} else {
+		pat := alHead(pats)
+		pk := alAt(pat, 0)
+		if alEq(pk, alSym("sym")) {
+			nm := alAt(pat, 1)
+			if (alEqual(nm, "_") || alEqual(nm, "else") || alEqual(nm, "otherwise")) {
+				return xacWneScanPats(alTail(pats), c2a, true, seen)
+			} else if (!(alGet(c2a, nm) == nil)) {
+				return xacWneScanPats(alTail(pats), c2a, wild, alPut(seen, nm, true))
+			} else if (alEqual(nm, "nil") ||
+				alEqual(nm, "t") ||
+				alEqual(nm, "true") ||
+				alEqual(nm, "false") ||
+				((alLen(nm) > 0) && (alAt(nm, 0) == 58))) {
+				return xacWneScanPats(alTail(pats), c2a, wild, seen)
+			} else {
+				return xacWneScanPats(alTail(pats), c2a, true, seen)
+			}
+		} else if (alEq(pk, alSym("list")) &&
+			pairp(alAt(pat, 1)) &&
+			alEq(alAt(alHead(alAt(pat, 1)), 0), alSym("sym"))) {
+			cn := alAt(alHead(alAt(pat, 1)), 1)
+			if alEqual(cn, "or") {
+				return xacWneScanPats(append(alTail(alAt(pat, 1)), alTail(pats)), c2a, wild, seen)
+			} else {
+				return xacWneScanPats(
+					alTail(pats),
+					c2a,
+					wild,
+					func() any { if (!(alGet(c2a, cn) == nil)) { return alPut(seen, cn, true) }; return seen }(),
+				)
+			}
+		} else {
+			return xacWneScanPats(alTail(pats), c2a, wild, seen)
+		}
+	}
+}
+
+// Scan match arms `(pat body...)` returning `(cons has-catchall matched-ctor-set)`.
+// local
+func xacWneScanArms(arms [][]any, c2a map[any]any, wild bool, seen map[any]any) struct{ Head bool; Tail map[any]any } {
+	if ((arms == nil) || alTruthy(wild)) {
+		return struct{ Head bool; Tail map[any]any }{Head: wild, Tail: seen}
+	} else {
+		arm := alHead(arms)
+		if ((!(alEq(alAt(arm, 0), alSym("list")))) || (alAt(arm, 1) == nil)) {
+			return xacWneScanArms(alTail(arms), c2a, wild, seen)
+		} else {
+			elems := alAt(arm, 1)
+			pat := alHead(elems)
+			if alTruthy(xacWneGuardedP(elems)) {
+				return xacWneScanArms(alTail(arms), c2a, wild, seen)
+			} else {
+				pr := xacWneScanPats([]any{pat}, c2a, wild, seen)
+				return xacWneScanArms(alTail(arms), c2a, alHead(pr), alTail(pr))
+			}
+		}
+	}
+}
+
+// Resolve matched constructor keys to a single unambiguous ADT type name, or "".
+// local
+func xacWneMatchAdt(ks []string, c2a map[any]any, cur string) string {
+	if (ks == nil) {
+		return cur
+	} else {
+		tn := alMapGetOr(c2a, alHead(ks), "")
+		if alEqual(tn, "") {
+			return ""
+		} else if alEqual(cur, "") {
+			return xacWneMatchAdt(alTail(ks), c2a, tn)
+		} else if alEqual(cur, tn) {
+			return xacWneMatchAdt(alTail(ks), c2a, cur)
+		} else {
+			return ""
+		}
+	}
+}
+
+// Filter `ctors` keeping those absent from `seen`.
+// local
+func xacWneMissing(ctors []string, seen map[any]any, acc []string) []string {
+	if (ctors == nil) {
+		return reverse(acc)
+	} else {
+		return xacWneMissing(
+			alTail(ctors),
+			seen,
+			func() any { if (alGet(seen, alHead(ctors)) == nil) { return alCons(alHead(ctors), acc) }; return acc }(),
+		)
+	}
+}
+
+// Walk spanned AST stack checking `(match ...)` forms for non-exhaustive ADT coverage (skipping quoted/macro bodies).
+// local
+func xacWneWalk(stk [][]any, adtM map[any]any, c2a map[any]any, ws [][]any) [][]any {
+	if (stk == nil) {
+		return reverse(ws)
+	} else {
+		nd := alHead(stk)
+		rest := alTail(stk)
+		k := alAt(nd, 0)
+		if (!(alEq(k, alSym("list")))) {
+			return xacWneWalk(rest, adtM, c2a, ws)
+		} else {
+			elems := alAt(nd, 1)
+			h := xacWuHead(nd)
+			if (alEqual(h, "quote") || alEqual(h, "quasiquote") || alEqual(h, "defmacro")) {
+				return xacWneWalk(rest, adtM, c2a, ws)
+			} else {
+				ws1 := func() any {
+					if (alEqual(h, "match") && pairp(alTail(elems)) && pairp(alTail(alTail(elems)))) {
+						sr := xacWneScanArms(alTail(alTail(elems)), c2a, nil, map[any]any{})
+						tname := func() any { if alTruthy(alHead(sr)) { return "" }; return xacWneMatchAdt(mapKeys(alTail(sr)), c2a, "") }()
+						ctors := func() any { if alEqual(tname, "") { return nil }; return alMapGetOr(adtM, tname, nil) }()
+						miss := func() any { if (ctors == nil) { return nil }; return xacWneMissing(ctors, alTail(sr), nil) }()
+						if pairp(miss) {
+							return alCons([]any{
+								"non-exhaustive",
+								tname,
+								alCat("non-exhaustive match on ", tname, ": missing ", stringJoin(miss, ", ")),
+								alAt(nd, 2),
+								alAt(nd, 3),
+							}, ws)
+						} else {
+							return ws
+						}
+					} else {
+						return ws
+					}
+				}()
+				return xacWneWalk(append(elems, rest), adtM, c2a, ws1)
+			}
+		}
+	}
+}
+
+// Run `--warn=non-exhaustive` static ADT match exhaustiveness check on user source `src`.
+// !caps: !try
+func xacWarnAnalyzeNonExhaustive(src string) [][]any {
+	pr := xaTry(
+		func() any {
+			return xaStdParseLisp(src)
+		},
+	)
+	if (!(alEq(alAt(pr, 0), alSym("ok")))) {
+		return nil
+	} else {
+		rtops := alAt(pr, 1)
+		stops := xacWuParseLoop(src, 0, alLen(src), 1, 0, nil, nil)
+		verified := func() any { if ((stops == nil) || (!(alLen(stops) == alLen(rtops)))) { return nil }; return xacWuFilterParity(stops, rtops, nil) }()
+		if (verified == nil) {
+			return nil
+		} else {
+			adts := xacWneCollectAdts(verified, map[any]any{}, map[any]any{})
+			if (alLen(alHead(adts)) == 0) {
+				return nil
+			} else {
+				return xacWneWalk(verified, alHead(adts), alTail(adts), nil)
+			}
+		}
+	}
+}
+
+// Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters.
+// local
+func xacWiaParams(ps [][]any, fname string, ws [][]any) [][]any {
+	if (ps == nil) {
+		return ws
+	} else {
+		p := alHead(ps)
+		pk := alAt(p, 0)
+		if alEq(pk, alSym("sym")) {
+			nm := alAt(p, 1)
+			if (alEqual(nm, "&rest") ||
+				alEqual(nm, "&optional") ||
+				alEqual(nm, "&key") ||
+				alEqual(nm, "&body") ||
+				((alLen(nm) > 0) && (alAt(nm, 0) == 95))) {
+				return xacWiaParams(alTail(ps), fname, ws)
+			} else {
+				return xacWiaParams(
+					alTail(ps),
+					fname,
+					alCons([]any{
+						"implicit-any",
+						nm,
+						alCat("parameter '", nm, "' in '", fname, "' has implicit any type"),
+						alAt(p, 2),
+						alAt(p, 3),
+					}, ws),
+				)
+			}
+		} else if (alEq(pk, alSym("list")) &&
+			pairp(alAt(p, 1)) &&
+			pairp(alTail(alAt(p, 1))) &&
+			alEq(alAt(alHead(alAt(p, 1)), 0), alSym("sym"))) {
+			nm := alAt(alHead(alAt(p, 1)), 1)
+			ty := nth(1, alAt(p, 1))
+			isAny := (alEq(alAt(ty, 0), alSym("sym")) && alEqual(alAt(ty, 1), "any"))
+			return xacWiaParams(
+				alTail(ps),
+				fname,
+				func() any {
+					if alTruthy(isAny) {
+						return alCons([]any{
+							"implicit-any",
+							nm,
+							alCat("parameter '", nm, "' in '", fname, "' has explicit any type"),
+							alAt(ty, 2),
+							alAt(ty, 3),
+						}, ws)
+					} else {
+						return ws
+					}
+				}(),
+			)
+		} else {
+			return xacWiaParams(alTail(ps), fname, ws)
+		}
+	}
+}
+
+// Check top-level `def`/`def-` forms (descending into `(module ...)` bodies) for implicit/explicit `any` signatures.
+// local
+func xacWiaWalk(forms [][]any, ws [][]any) [][]any {
+	if (forms == nil) {
+		return reverse(ws)
+	} else {
+		nd := alHead(forms)
+		h := xacWuHead(nd)
+		if (alEqual(h, "module") && alEq(alAt(nd, 0), alSym("list")) && pairp(alTail(alAt(nd, 1)))) {
+			return xacWiaWalk(append(alTail(alTail(alAt(nd, 1))), alTail(forms)), ws)
+		} else if ((alEqual(h, "def") || alEqual(h, "def-")) &&
+			alEq(alAt(nd, 0), alSym("list")) &&
+			pairp(alTail(alAt(nd, 1))) &&
+			pairp(alTail(alTail(alAt(nd, 1))))) {
+			elems := alAt(nd, 1)
+			nmNd := nth(1, elems)
+			fname := func() any {
+				if alEq(alAt(nmNd, 0), alSym("sym")) {
+					return alAt(nmNd, 1)
+				} else if (alEq(alAt(nmNd, 0), alSym("list")) &&
+					pairp(alAt(nmNd, 1)) &&
+					alEq(alAt(alHead(alAt(nmNd, 1)), 0), alSym("sym"))) {
+					return alAt(alHead(alAt(nmNd, 1)), 1)
+				} else {
+					return ""
+				}
+			}()
+			pNd := nth(2, elems)
+			after := alTail(alTail(alTail(elems)))
+			if (alEqual(fname, "") || (alAt(fname, 0) == 95) || (!(alEq(alAt(pNd, 0), alSym("list"))))) {
+				return xacWiaWalk(alTail(forms), ws)
+			} else {
+				ws1 := xacWiaParams(alAt(pNd, 1), fname, ws)
+				hasArrow := (pairp(after) &&
+					pairp(alTail(after)) &&
+					alEq(alAt(alHead(after), 0), alSym("sym")) &&
+					alEqual(alAt(alHead(after), 1), "->"))
+				retAny := alAnd(
+					hasArrow,
+					func() any {
+						return (alEq(alAt(nth(1, after), 0), alSym("sym")) && alEqual(alAt(nth(1, after), 1), "any"))
+					},
+				)
+				ws2 := func() any {
+					if (!alTruthy(hasArrow)) {
+						return alCons([]any{
+							"implicit-any",
+							fname,
+							alCat("function '", fname, "' omits return type annotation (implicit any)"),
+							alAt(nd, 2),
+							alAt(nd, 3),
+						}, ws1)
+					} else if alTruthy(retAny) {
+						return alCons([]any{
+							"implicit-any",
+							fname,
+							alCat("function '", fname, "' returns explicit any"),
+							alAt(nth(1, after), 2),
+							alAt(nth(1, after), 3),
+						}, ws1)
+					} else {
+						return ws1
+					}
+				}()
+				return xacWiaWalk(alTail(forms), ws2)
+			}
+		} else {
+			return xacWiaWalk(alTail(forms), ws)
+		}
+	}
+}
+
+// Run `--warn=implicit-any` static check on user source `src` with fail-closed `xa-std-parse-lisp` parity checking.
+// !caps: !try
+func xacWarnAnalyzeImplicitAny(src string) [][]any {
+	pr := xaTry(
+		func() any {
+			return xaStdParseLisp(src)
+		},
+	)
+	if (!(alEq(alAt(pr, 0), alSym("ok")))) {
+		return nil
+	} else {
+		rtops := alAt(pr, 1)
+		stops := xacWuParseLoop(src, 0, alLen(src), 1, 0, nil, nil)
+		verified := func() any { if ((stops == nil) || (!(alLen(stops) == alLen(rtops)))) { return nil }; return xacWuFilterParity(stops, rtops, nil) }()
+		if (verified == nil) {
+			return nil
+		} else {
+			return xacWiaWalk(verified, nil)
 		}
 	}
 }

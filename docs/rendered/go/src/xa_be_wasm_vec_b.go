@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 91 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 100 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -160,6 +160,13 @@ func alPut(m any, k, v any) any {
 		return out
 	}
 	return m
+}
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
 }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
@@ -4226,6 +4233,301 @@ func xaBeWasmVerifyBinSelftestCli() any {
 				},
 			)),
 		)
+		return 1
+	}
+}
+
+// Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
+func xaBeWasmAdjPeers(u any, xs any, s any) any {
+	if (xs == nil) {
+		return s
+	} else if alEqual(alHead(xs), u) {
+		return xaBeWasmAdjPeers(u, alTail(xs), s)
+	} else {
+		return xaBeWasmAdjPeers(u, alTail(xs), alPut(s, alHead(xs), true))
+	}
+}
+
+// Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
+func xaBeWasmAdjSet(rem any, xs any, adj any) any {
+	if (rem == nil) {
+		return adj
+	} else {
+		u := alHead(rem)
+		cur := func() any {
+			v := alGet(adj, u)
+			if (v == nil) {
+				return map[any]any{}
+			} else {
+				return v
+			}
+		}()
+		return xaBeWasmAdjSet(alTail(rem), xs, alPut(adj, u, xaBeWasmAdjPeers(u, xs, cur)))
+	}
+}
+
+// Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets.
+func xaBeWasmBuildAdj(keys any, across any, adj any) any {
+	if (keys == nil) {
+		return adj
+	} else {
+		xs := alGet(across, alHead(keys))
+		return xaBeWasmBuildAdj(alTail(keys), across, xaBeWasmAdjSet(xs, xs, adj))
+	}
+}
+
+// Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`.
+func xaBeWasmUsedColors(nbrs any, m any, used any) any {
+	if (nbrs == nil) {
+		return used
+	} else {
+		c := alGet(m, alHead(nbrs))
+		return xaBeWasmUsedColors(
+			alTail(nbrs),
+			m,
+			func() any { if (c == nil) { return used }; return alPut(used, c, true) }(),
+		)
+	}
+}
+
+// Find the smallest non-negative shadow slot index absent from `used`.
+func xaBeWasmFirstFreeColor(c any, used any) any {
+	if (alGet(used, c) == nil) {
+		return c
+	} else {
+		return xaBeWasmFirstFreeColor(alWrap((c + 1)), used)
+	}
+}
+
+// Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
+func xaBeWasmColorLoop(names any, adj any, m any, base any, k any) any {
+	if (names == nil) {
+		return alCons(m, k)
+	} else if (!(alGet(m, alHead(names)) == nil)) {
+		return xaBeWasmColorLoop(alTail(names), adj, m, base, k)
+	} else {
+		u := alHead(names)
+		nbrs := func() any {
+			v := alGet(adj, u)
+			if (v == nil) {
+				return nil
+			} else {
+				return mapKeys(v)
+			}
+		}()
+		used := xaBeWasmUsedColors(nbrs, m, map[any]any{})
+		c := xaBeWasmFirstFreeColor(base, used)
+		k1 := func() any { if (c >= k) { return alWrap((c + 1)) }; return k }()
+		return xaBeWasmColorLoop(alTail(names), adj, alPut(m, u, c), base, k1)
+	}
+}
+
+// Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
+func xaBeWasmSsyncOwners(xs any, slots any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		sl := alGet(slots, alHead(xs))
+		return xaBeWasmSsyncOwners(
+			alTail(xs),
+			slots,
+			func() any { if (sl == nil) { return m }; return alPut(m, sl, alHead(xs)) }(),
+		)
+	}
+}
+
+// Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
+func xaBeWasmSsyncKillClob(ks any, s any, slots any, owners any) any {
+	if (ks == nil) {
+		return s
+	} else {
+		u := alHead(ks)
+		sl := alGet(slots, u)
+		ow := func() any { if (sl == nil) { return nil }; return alGet(owners, sl) }()
+		return xaBeWasmSsyncKillClob(
+			alTail(ks),
+			func() any { if ((!(ow == nil)) && (!(alEqual(ow, u)))) { return alDel(s, u) }; return s }(),
+			slots,
+			owners,
+		)
+	}
+}
+
+// CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+// same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+// !caps: !io
+func xaBeWasmSlotCompactSelftestCli() any {
+	seqAc := func() any {
+		__th_1 := map[any]any{}
+		__th_2 := xaBeWasmMput(1, []any{"v0"}, __th_1)
+		__th_3 := xaBeWasmMput(2, []any{"v1"}, __th_2)
+		__th_4 := xaBeWasmMput(3, []any{"v2"}, __th_3)
+		__th_5 := xaBeWasmMput(4, []any{"v3"}, __th_4)
+		__th_6 := xaBeWasmMput(5, []any{"v4"}, __th_5)
+		__th_7 := xaBeWasmMput(6, []any{"v5"}, __th_6)
+		__th_8 := xaBeWasmMput(7, []any{"v6"}, __th_7)
+		__th_9 := xaBeWasmMput(8, []any{"v7"}, __th_8)
+		__th_10 := xaBeWasmMput(9, []any{"v8"}, __th_9)
+		return xaBeWasmMput(10, []any{"v9"}, __th_10)
+	}()
+	rSeq := xaBeWasmAssignSlots(mapKeys(seqAc), seqAc, map[any]any{}, 0)
+	simAc := alPut(alPut(map[any]any{}, 1, []any{"a", "b", "c", "d"}), 2, []any{"b", "e"})
+	rSim := xaBeWasmAssignSlots(mapKeys(simAc), simAc, map[any]any{}, 0)
+	slSim := alHead(rSim)
+	slSh := alPut(alPut(alPut(map[any]any{}, "v0", 0), "v1", 0), "v2", 1)
+	sInit := alPut(alPut(map[any]any{}, "v0", true), "v2", true)
+	acSp := alPut(map[any]any{}, 5, []any{"v1"})
+	fakeCall := xaAirMkInst(nil, "call.rt", []any{[]any{alSym("imm-sym"), "rt_b_cons"}}, nil, nil, nil)
+	fakeAlloc := xaAirMkInst(nil, "l.alloc", []any{[]any{alSym("imm-i"), 16}}, nil, nil, nil)
+	sAfterCall := xaBeWasmSsyncStep(fakeCall, 5, sInit, acSp, slSh)
+	sAfterAlloc := xaBeWasmSsyncStep(fakeAlloc, 5, sInit, acSp, slSh)
+	hi512 := xaBeWasmShadowHi(alPut(map[any]any{}, "wo", alPut(map[any]any{}, "stack-kib", 512)))
+	hi2048 := xaBeWasmShadowHi(alPut(map[any]any{}, "wo", alPut(map[any]any{}, "stack-kib", 2048)))
+	obj := "0000000000000000000000000000000000000000000000000000000000000000"
+	eV2 := xaXifAbiEntryMk(
+		"k10",
+		"m1",
+		"raw-f64-v2",
+		[]any{
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+		},
+		[]any{alSym("f64")},
+		nil,
+		"x86_64-linux",
+		"o2",
+		obj,
+	)
+	eMv := xaXifAbiEntryMk(
+		"pair2",
+		"m1",
+		"raw-mv",
+		[]any{alSym("i64"), alSym("i64")},
+		[]any{alSym("i64"), alSym("i64")},
+		nil,
+		"aarch64-linux",
+		"o2",
+		obj,
+	)
+	eBad := xaXifAbiEntryMk(
+		"badk",
+		"m1",
+		"bogus-abi",
+		[]any{alSym("val")},
+		[]any{alSym("val")},
+		nil,
+		"x86_64-linux",
+		"o2",
+		obj,
+	)
+	eBadMv := xaXifAbiEntryMk(
+		"badmv",
+		"m1",
+		"raw-mv",
+		[]any{alSym("i64")},
+		[]any{alSym("i64")},
+		nil,
+		"aarch64-linux",
+		"o2",
+		obj,
+	)
+	eBadV2 := xaXifAbiEntryMk(
+		"badv2",
+		"m1",
+		"raw-f64-v2",
+		[]any{alSym("val"), alSym("val")},
+		[]any{alSym("val")},
+		nil,
+		"x86_64-linux",
+		"o2",
+		obj,
+	)
+	ok := alAnd(
+		(alTail(rSeq) == 1),
+		func() any {
+			return alAnd(
+				(alTail(rSim) == 4),
+				func() any {
+					return alAnd(
+						(!(alGet(slSim, "a") == alGet(slSim, "b"))),
+						func() any {
+							return alAnd(
+								(!(alGet(slSim, "b") == alGet(slSim, "e"))),
+								func() any {
+									return alAnd(
+										(alGet(sAfterCall, "v0") == nil),
+										func() any {
+											return alAnd(
+												(!(alGet(sAfterCall, "v1") == nil)),
+												func() any {
+													return alAnd(
+														(!(alGet(sAfterCall, "v2") == nil)),
+														func() any {
+															return alAnd(
+																(alGet(sAfterAlloc, "v0") == nil),
+																func() any {
+																	return alAnd(
+																		(alGet(sAfterAlloc, "v1") == nil),
+																		func() any {
+																			return alAnd(
+																				(!(alGet(sAfterAlloc, "v2") == nil)),
+																				func() any {
+																					return alAnd(
+																						(hi512 == alWrap((xaBeWasmShadowLo() + alWrap((512 * 1024))))),
+																						func() any {
+																							return alAnd(
+																								(hi2048 == alWrap((xaBeWasmShadowLo() + alWrap((2048 * 1024))))),
+																								func() any {
+																									return alAnd(
+																										xaXifAbiEntryValidP(eV2),
+																										func() any {
+																											return alAnd(
+																												xaXifAbiEntryValidP(eMv),
+																												func() any {
+																													return ((!alTruthy(xaXifAbiEntryValidP(eBad))) &&
+																														(!alTruthy(xaXifAbiEntryValidP(eBadMv))) &&
+																														(!alTruthy(xaXifAbiEntryValidP(eBadV2))))
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(ok) {
+		print("[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv")
+		return 0
+	} else {
+		print("[FAIL] xa-be-wasm-slot-compact-selftest-cli failed")
 		return 1
 	}
 }

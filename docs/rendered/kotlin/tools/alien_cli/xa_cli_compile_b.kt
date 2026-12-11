@@ -65,7 +65,7 @@ private fun xacMcHashedOptKeys(): XacStrlist {
         "acr-rt-qos", "acr-workers", "no-actor-fastpath", "acr-fastpath", "opt",
         "opt-laws", "opt-bin", "trace", "wasm-no-eh", "wasm-no-simd",
         "wasm-no-tail-call", "wasm-compact", "wasm-strip", "wasm-import-memory",
-        "wasm-embedded", "wasm-min-pages", "wasm-max-pages"
+        "wasm-embedded", "wasm-min-pages", "wasm-max-pages", "wasm-stack-size"
     )
 }
 
@@ -1495,6 +1495,7 @@ fun xacPushWasmFlags(opts: XacOpts, rev: XacStrlist): XacStrlist {
     val r5 = xacPushOptFlag(r4, "--wasm-strip", opts["wasm-strip"])
     val r6 = xacPushOptFlag(r5, "--wasm-import-memory", opts["wasm-import-memory"])
     val r7 = xacPushOptKv(r6, "--wasm-min-pages", opts["wasm-min-pages"])
-    return xacPushOptKv(r7, "--wasm-max-pages", opts["wasm-max-pages"])
+    val r8 = xacPushOptKv(r7, "--wasm-max-pages", opts["wasm-max-pages"])
+    return xacPushOptKv(r8, "--wasm-stack-size", opts["wasm-stack-size"])
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 91 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 100 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -438,6 +438,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
+}
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
 }
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
@@ -5218,6 +5227,315 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       al_sym("irv"),
       irv_bad
     )))));
+    return int64_t{1};
+  }
+}
+
+/// Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
+[[nodiscard]] AlVal xa_be_wasm_adj_peers(auto u, auto xs, auto s) {
+  if (al_is_null(xs)) {
+    return s;
+  } else if (al_equal(al_head(xs), u)) {
+    return xa_be_wasm_adj_peers(u, al_tail(xs), s);
+  } else {
+    return xa_be_wasm_adj_peers(u, al_tail(xs), al_put(s, al_head(xs), true));
+  }
+}
+
+/// Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
+[[nodiscard]] AlVal xa_be_wasm_adj_set(auto rem, auto xs, auto adj) {
+  if (al_is_null(rem)) {
+    return adj;
+  } else {
+    const auto u = al_head(rem);
+    const auto cur = [&]() -> AlVal {
+      const auto v = al_get(adj, u);
+      if (al_is_null(v)) {
+        return AlMap{};
+      } else {
+        return v;
+      }
+    }();
+    return xa_be_wasm_adj_set(al_tail(rem), xs, al_put(adj, u, xa_be_wasm_adj_peers(u, xs, cur)));
+  }
+}
+
+/// Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets.
+[[nodiscard]] AlVal xa_be_wasm_build_adj(auto keys, auto across, auto adj) {
+  if (al_is_null(keys)) {
+    return adj;
+  } else {
+    const auto xs = al_get(across, al_head(keys));
+    return xa_be_wasm_build_adj(al_tail(keys), across, xa_be_wasm_adj_set(xs, xs, adj));
+  }
+}
+
+/// Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`.
+[[nodiscard]] AlVal xa_be_wasm_used_colors(auto nbrs, auto m, auto used) {
+  if (al_is_null(nbrs)) {
+    return used;
+  } else {
+    const auto c = al_get(m, al_head(nbrs));
+    return xa_be_wasm_used_colors(
+      al_tail(nbrs),
+      m,
+      al_if(al_is_null(c), [&]() { return used; }, [&]() { return al_put(used, c, true); })
+    );
+  }
+}
+
+/// Find the smallest non-negative shadow slot index absent from `used`.
+[[nodiscard]] AlVal xa_be_wasm_first_free_color(auto c, auto used) {
+  if (al_is_null(al_get(used, c))) {
+    return c;
+  } else {
+    return xa_be_wasm_first_free_color(al_fx_add(c, int64_t{1}), used);
+  }
+}
+
+/// Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
+[[nodiscard]] AlVal xa_be_wasm_color_loop(auto names, auto adj, auto m, auto base, auto k) {
+  if (al_is_null(names)) {
+    return al_cons(m, k);
+  } else if (!(al_is_null(al_get(m, al_head(names))))) {
+    return xa_be_wasm_color_loop(al_tail(names), adj, m, base, k);
+  } else {
+    const auto u = al_head(names);
+    const auto nbrs = [&]() -> AlVal {
+      const auto v = al_get(adj, u);
+      if (al_is_null(v)) {
+        return nullptr;
+      } else {
+        return al_map_keys(v);
+      }
+    }();
+    const auto used = xa_be_wasm_used_colors(nbrs, m, AlMap{});
+    const auto c = xa_be_wasm_first_free_color(base, used);
+    const auto k1 = al_if((c >= k), [&]() { return al_fx_add(c, int64_t{1}); }, [&]() { return k; });
+    return xa_be_wasm_color_loop(al_tail(names), adj, al_put(m, u, c), base, k1);
+  }
+}
+
+/// Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
+[[nodiscard]] AlVal xa_be_wasm_ssync_owners(auto xs, auto slots, auto m) {
+  if (al_is_null(xs)) {
+    return m;
+  } else {
+    const auto sl = al_get(slots, al_head(xs));
+    return xa_be_wasm_ssync_owners(
+      al_tail(xs),
+      slots,
+      al_if(al_is_null(sl), [&]() { return m; }, [&]() { return al_put(m, sl, al_head(xs)); })
+    );
+  }
+}
+
+/// Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
+[[nodiscard]] AlVal xa_be_wasm_ssync_kill_clob(auto ks, auto s, auto slots, auto owners) {
+  if (al_is_null(ks)) {
+    return s;
+  } else {
+    const auto u = al_head(ks);
+    const auto sl = al_get(slots, u);
+    const auto ow = al_if(al_is_null(sl), [&]() { return nullptr; }, [&]() { return al_get(owners, sl); });
+    return xa_be_wasm_ssync_kill_clob(
+      al_tail(ks),
+      al_if(((!al_is_null(ow)) && (!(al_equal(ow, u)))), [&]() { return al_del(s, u); }, [&]() { return s; }),
+      slots,
+      owners
+    );
+  }
+}
+
+/// CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+/// same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+// effects: !io
+[[nodiscard]] AlVal xa_be_wasm_slot_compact_selftest_cli() {
+  const auto seq_ac = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = AlMap{};
+    [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput(int64_t{1}, al_list("v0"), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_mput(int64_t{2}, al_list("v1"), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_mput(int64_t{3}, al_list("v2"), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_be_wasm_mput(int64_t{4}, al_list("v3"), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_mput(int64_t{5}, al_list("v4"), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_be_wasm_mput(int64_t{6}, al_list("v5"), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = xa_be_wasm_mput(int64_t{7}, al_list("v6"), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = xa_be_wasm_mput(int64_t{8}, al_list("v7"), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = xa_be_wasm_mput(int64_t{9}, al_list("v8"), _x_th_9);
+    return xa_be_wasm_mput(int64_t{10}, al_list("v9"), _x_th_10);
+  }();
+  const auto r_seq = xa_be_wasm_assign_slots(al_map_keys(seq_ac), seq_ac, AlMap{}, int64_t{0});
+  const auto sim_ac = al_put(al_put(AlMap{}, int64_t{1}, al_list("a", "b", "c", "d")), int64_t{2}, al_list("b", "e"));
+  const auto r_sim = xa_be_wasm_assign_slots(al_map_keys(sim_ac), sim_ac, AlMap{}, int64_t{0});
+  const auto sl_sim = al_head(r_sim);
+  const auto sl_sh = al_put(al_put(al_put(AlMap{}, "v0", int64_t{0}), "v1", int64_t{0}), "v2", int64_t{1});
+  const auto s_init = al_put(al_put(AlMap{}, "v0", true), "v2", true);
+  const auto ac_sp = al_put(AlMap{}, int64_t{5}, al_list("v1"));
+  const auto fake_call = xa_air_mk_inst(
+    nullptr,
+    "call.rt",
+    al_list(al_list(al_sym("imm-sym"), "rt_b_cons")),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto fake_alloc = xa_air_mk_inst(
+    nullptr,
+    "l.alloc",
+    al_list(al_list(al_sym("imm-i"), int64_t{16})),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto s_after_call = xa_be_wasm_ssync_step(fake_call, int64_t{5}, s_init, ac_sp, sl_sh);
+  const auto s_after_alloc = xa_be_wasm_ssync_step(fake_alloc, int64_t{5}, s_init, ac_sp, sl_sh);
+  const auto hi_512 = xa_be_wasm_shadow_hi(al_put(AlMap{}, "wo", al_put(AlMap{}, "stack-kib", int64_t{512})));
+  const auto hi_2048 = xa_be_wasm_shadow_hi(al_put(AlMap{}, "wo", al_put(AlMap{}, "stack-kib", int64_t{2048})));
+  const auto obj = "0000000000000000000000000000000000000000000000000000000000000000";
+  const auto e_v2 = xa_xif_abi_entry_mk(
+    "k10",
+    "m1",
+    "raw-f64-v2",
+    al_list(
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64")
+    ),
+    al_list(al_sym("f64")),
+    nullptr,
+    "x86_64-linux",
+    "o2",
+    obj
+  );
+  const auto e_mv = xa_xif_abi_entry_mk(
+    "pair2",
+    "m1",
+    "raw-mv",
+    al_list(al_sym("i64"), al_sym("i64")),
+    al_list(al_sym("i64"), al_sym("i64")),
+    nullptr,
+    "aarch64-linux",
+    "o2",
+    obj
+  );
+  const auto e_bad = xa_xif_abi_entry_mk(
+    "badk",
+    "m1",
+    "bogus-abi",
+    al_list(al_sym("val")),
+    al_list(al_sym("val")),
+    nullptr,
+    "x86_64-linux",
+    "o2",
+    obj
+  );
+  const auto e_bad_mv = xa_xif_abi_entry_mk(
+    "badmv",
+    "m1",
+    "raw-mv",
+    al_list(al_sym("i64")),
+    al_list(al_sym("i64")),
+    nullptr,
+    "aarch64-linux",
+    "o2",
+    obj
+  );
+  const auto e_bad_v2 = xa_xif_abi_entry_mk(
+    "badv2",
+    "m1",
+    "raw-f64-v2",
+    al_list(al_sym("val"), al_sym("val")),
+    al_list(al_sym("val")),
+    nullptr,
+    "x86_64-linux",
+    "o2",
+    obj
+  );
+  const auto ok = al_and(
+    (al_tail(r_seq) == int64_t{1}),
+    [&]() -> AlVal {
+      return al_and(
+        (al_tail(r_sim) == int64_t{4}),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_get(sl_sim, "a") == al_get(sl_sim, "b"))),
+            [&]() -> AlVal {
+              return al_and(
+                (!(al_get(sl_sim, "b") == al_get(sl_sim, "e"))),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_null(al_get(s_after_call, "v0")),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (!(al_is_null(al_get(s_after_call, "v1")))),
+                        [&]() -> AlVal {
+                          return al_and(
+                            (!(al_is_null(al_get(s_after_call, "v2")))),
+                            [&]() -> AlVal {
+                              return al_and(
+                                al_is_null(al_get(s_after_alloc, "v0")),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    al_is_null(al_get(s_after_alloc, "v1")),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        (!(al_is_null(al_get(s_after_alloc, "v2")))),
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            (hi_512 == al_fx_add(xa_be_wasm_shadow_lo(), al_fx_mul(int64_t{512}, int64_t{1024}))),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                (hi_2048 == al_fx_add(xa_be_wasm_shadow_lo(), al_fx_mul(int64_t{2048}, int64_t{1024}))),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    xa_xif_abi_entry_valid_p(e_v2),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        xa_xif_abi_entry_valid_p(e_mv),
+                                                        [&]() -> AlVal {
+                                                          return ((!al_truthy(xa_xif_abi_entry_valid_p(e_bad))) &&
+                                                            (!al_truthy(xa_xif_abi_entry_valid_p(e_bad_mv))) &&
+                                                            (!al_truthy(xa_xif_abi_entry_valid_p(e_bad_v2))));
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  if (al_truthy(ok)) {
+    (void)(al_print("[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv"));
+    return int64_t{0};
+  } else {
+    (void)(al_print("[FAIL] xa-be-wasm-slot-compact-selftest-cli failed"));
     return int64_t{1};
   }
 }

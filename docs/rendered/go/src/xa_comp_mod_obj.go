@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 202 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3743,9 +3743,19 @@ func xaObjCliWasmPages(raw any, flag any) any {
 	}
 }
 
+// Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`.
+func xaObjCliWasmStackKib(raw any, flag any) any {
+	n := func() any { if ((alLen(raw) == 0) || (alLen(raw) > 10) || (!(alEqual(stringFind(raw, ":", 0), -1)))) { return nil }; return xaParseUintUntil(alCat(raw, ":"), 0, alWrap((alLen(raw) + 1)), 58, 0, nil) }()
+	if ((n == nil) || (n < 128) || (n > 16384)) {
+		panic(alCat(flag, " expects a KiB stack size from 128 to 16384, got: ", raw))
+	} else {
+		return n
+	}
+}
+
 // Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
 // --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
-// and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+// --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 func xaObjCliWasmOpt(a any, rest any, opts any) any {
 	wo := func() any {
 		m := alGet(opts, "wasm")
@@ -3760,6 +3770,10 @@ func xaObjCliWasmOpt(a any, rest any, opts any) any {
 		raw := func() any { if (rest == nil) { return "" }; return alHead(rest) }()
 		n := xaObjCliWasmPages(raw, a)
 		return xaObjCliParse(alTail(rest), alPut(opts, "wasm", alPut(wo, k, n)))
+	} else if alEqual(k, "stack-size") {
+		raw := func() any { if (rest == nil) { return "" }; return alHead(rest) }()
+		n := xaObjCliWasmStackKib(raw, a)
+		return xaObjCliParse(alTail(rest), alPut(opts, "wasm", alPut(wo, "stack-kib", n)))
 	} else if alEqual(k, "embedded") {
 		return xaObjCliParse(
 			rest,

@@ -42,8 +42,13 @@
 ;; Lowest address of the shadow root stack (1 MiB, 192 KiB under --wasm-compact; grows down from xa-be-wasm-shadow-hi).
 (def xa-be-wasm-shadow-lo () 135168)
 
-;; One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
-(def xa-be-wasm-shadow-hi (mc) (if (xa-be-wasm-o mc "compact") 331776 1183744))
+;; One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default.
+(def xa-be-wasm-shadow-hi (mc)
+  (let ((sk (xa-be-wasm-o mc "stack-kib")))
+    (cond
+      ((numberp sk) (fx+ (xa-be-wasm-shadow-lo) (fx* sk 1024)))
+      ((xa-be-wasm-o mc "compact") 331776)
+      (t 1183744))))
 
 ;; Output capture buffer used by wasm32-unknown-unknown writes, right above the shadow stack.
 (def xa-be-wasm-outbuf (mc) (xa-be-wasm-shadow-hi mc))
@@ -865,18 +870,12 @@
   (let ((ks (map-keys slots)))
     (if (null ks) (map) (xa-be-wasm-slot-res-loop ks slots (xa-be-wasm-slot-mult ks slots (map)) (xa-be-wasm-across-counts (map-keys across) across blks (map)) uses (map)))))
 
-;; Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
+;; Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
 (def xa-be-wasm-assign-slots (keys across m k)
   (if (null keys)
     (cons m k)
-    (let ((r (xa-be-wasm-assign-names (get across (car keys)) m k)))
-      (xa-be-wasm-assign-slots (cdr keys) across (car r) (cdr r)))))
-
-;; Assign slots to fresh names.
-(def xa-be-wasm-assign-names (names m k)
-  (cond ((null names) (cons m k))
-        ((not (null (get m (car names)))) (xa-be-wasm-assign-names (cdr names) m k))
-        (t (xa-be-wasm-assign-names (cdr names) (put m (car names) k) (fx+ k 1)))))
+    (let ((adj (xa-be-wasm-build-adj keys across (map))))
+      (xa-be-wasm-color-loop (map-keys adj) adj m k k))))
 
 ;;; Constant rematerialization (as on native, docs/AIR.md): an h.const of nil or of a fixnum is never a heap pointer,
 ;;; so each use can re-emit its tagged word as an i64.const instead of reading a local. Such a value then needs no
@@ -974,29 +973,32 @@
 (def xa-be-wasm-alloc-imm-p (op-n)
   (and (eq (xa-air-v-op-tag op-n) 'imm-i) (> (xa-air-v-op-arg1 op-n) 0) (<= (xa-air-v-op-arg1 op-n) 536870912)))
 
-;; Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
-;; alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
-;; instruction's destinations are redefined.
-(def xa-be-wasm-ssync-step (ins k s across)
+;; Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
+;; with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
+;; and kills redefined destinations.
+(def xa-be-wasm-ssync-step (ins k s across slots)
   (let* ((op (str (xa-air-inst-op ins)))
          (xs (get across k))
+         (s0 (if (or (null xs) (null slots) (fx= (map-len s) 0))
+               s
+               (xa-be-wasm-ssync-kill-clob (map-keys s) s slots (xa-be-wasm-ssync-owners xs slots (map)))))
          (s1 (cond
                ((equal op "h.arena.exit") (xa-be-wasm-set-add-list xs (map)))
                ((and (equal op "l.alloc") (xa-be-wasm-alloc-imm-p (car (xa-air-inst-args ins))))
-                s)
-               (t (xa-be-wasm-set-add-list xs s)))))
+                s0)
+               (t (xa-be-wasm-set-add-list xs s0)))))
     (xa-be-wasm-set-del-list (xa-be-wasm-dst-names (xa-air-inst-dsts ins) nil) s1)))
 
 ;; Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
 ;; each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-(def xa-be-wasm-ssync-insts (insts i n bi s across skip)
+(def xa-be-wasm-ssync-insts (insts i n bi s across slots skip)
   (if (fx>= i n)
     (cons s skip)
     (let* ((k (fx+ (fx* bi 100000) i))
            (xs (get across k))
            (skip1 (if (or (null skip) (null xs)) skip (put skip k (xa-be-wasm-ssync-inter xs s (map))))))
-      (xa-be-wasm-ssync-insts insts (fx+ i 1) n bi (xa-be-wasm-ssync-step (xa-air-v-inst-at insts i) k s across)
-        across skip1))))
+      (xa-be-wasm-ssync-insts insts (fx+ i 1) n bi (xa-be-wasm-ssync-step (xa-air-v-inst-at insts i) k s across slots)
+        across slots skip1))))
 
 ;; Set of the names in list ks that set map b holds.
 (def xa-be-wasm-ssync-inter (ks b acc)
@@ -1031,42 +1033,42 @@
 
 ;; One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
 ;; Sets only shrink once known, so an unchanged size means an unchanged set.
-(def xa-be-wasm-ssync-sweep (blks i n preds bparams across outs changed)
+(def xa-be-wasm-ssync-sweep (blks i n preds bparams across slots outs changed)
   (if (fx>= i n)
     (cons changed outs)
     (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
       (if (null s)
-        (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across outs changed)
+        (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across slots outs changed)
         (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i)))
-               (out (car (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across nil)))
+               (out (car (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across slots nil)))
                (old (get outs i))
                (same (and (not (null old)) (fx= (map-len (car old)) (map-len out)))))
-          (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across (if same outs (put outs i (list out)))
+          (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across slots (if same outs (put outs i (list out)))
             (or changed (not same))))))))
 
 ;; Iterate sweeps to the greatest fixed point.
-(def xa-be-wasm-ssync-fix (blks n preds bparams across outs)
-  (let ((r (xa-be-wasm-ssync-sweep blks 0 n preds bparams across outs nil)))
-    (if (car r) (xa-be-wasm-ssync-fix blks n preds bparams across (cdr r)) (cdr r))))
+(def xa-be-wasm-ssync-fix (blks n preds bparams across slots outs)
+  (let ((r (xa-be-wasm-ssync-sweep blks 0 n preds bparams across slots outs nil)))
+    (if (car r) (xa-be-wasm-ssync-fix blks n preds bparams across slots (cdr r)) (cdr r))))
 
 ;; Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-(def xa-be-wasm-ssync-record (blks i n preds bparams across outs skip)
+(def xa-be-wasm-ssync-record (blks i n preds bparams across slots outs skip)
   (if (fx>= i n)
     skip
     (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
-      (xa-be-wasm-ssync-record blks (fx+ i 1) n preds bparams across outs
+      (xa-be-wasm-ssync-record blks (fx+ i 1) n preds bparams across slots outs
         (if (null s)
           skip
           (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
-            (cdr (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across skip))))))))
+            (cdr (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across slots skip))))))))
 
 ;; Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
-(def xa-be-wasm-ssync-skip (blks infos n across bparams)
+(def xa-be-wasm-ssync-skip (blks infos n across bparams slots)
   (if (fx= (map-len across) 0)
     (map)
     (let* ((preds (xa-be-wasm-ssync-preds infos 0 n (map)))
-           (outs (xa-be-wasm-ssync-fix blks n preds bparams across (map))))
-      (xa-be-wasm-ssync-record blks 0 n preds bparams across outs (map)))))
+           (outs (xa-be-wasm-ssync-fix blks n preds bparams across slots (map))))
+      (xa-be-wasm-ssync-record blks 0 n preds bparams across slots outs (map)))))
 
 ;;; ============================================================================
 ;;; 8. Wasm helper routines (Alien-S) and hand-written wasm stubs

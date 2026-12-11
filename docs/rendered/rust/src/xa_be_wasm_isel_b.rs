@@ -1185,7 +1185,7 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let __th_43 = xa_be_wasm_mput("has-hnd", has_hnd, __th_42);
     let __th_44 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "noguard"), __th_43);
     let __th_45 = xa_be_wasm_mput("across", across, __th_44);
-    let __th_46 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams), __th_45);
+    let __th_46 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, head(sl)), __th_45);
     let __th_47 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_46);
     let __th_48 = xa_be_wasm_mput("bparams", bparams, __th_47);
     let __th_49 = xa_be_wasm_mput("nb", nb, __th_48);

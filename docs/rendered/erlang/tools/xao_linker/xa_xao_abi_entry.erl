@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 53 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_xao_ae_legacy_pfx_p/1, xa_xao_ae_modrm/3, xa_xao_ae_op1/3, xa_xao_ae_op2/2, xa_xao_ae_finish/6, xa_xao_ae_vex/4, xa_xao_ae_evex/4, xa_xao_ae_decode/3, xa_xao_ae_decode_pfx/7, xa_xao_ae_decode_0f/5, xa_xao_ae_decode_all/4, xa_xao_ae_find/4, xa_xao_ae_boundary_p/2, xa_xao_ae_field_ok_p/2, xa_xao_ae_direct_p/2, xa_xao_ae_sym_idx/5, xa_xao_ae_rels_to/4, xa_xao_ae_all_offs/3, xa_xao_ae_local_text_tgts/3, xa_xao_ae_def_offs/3, xa_xao_ae_off_not_boundary/2, xa_xao_ae_field_bad/2, xa_xao_ae_x64_layout/1, xa_xao_ae_x64_direct/4, xa_xao_ae_a64_direct/4, xa_xao_ae_provider_desc/2, xa_xao_ae_x64_layout_cached/3, xa_xao_ae_rel_diag_cached/5, xa_xao_ae_provider_diag_cached/4, xa_xao_ae_rel_diag/4, xa_xao_ae_provider_diag/3, xa_xao_ae_obj_at/2, xa_xao_abi_entry_check_at/2, xa_xao_ae_line_ok_p/3, xa_xao_ae_any_entry_p/1, xa_xao_ae_field/2, xa_xao_ae_fields_ok_p/2, xa_xao_ae_str1_p/1, xa_xao_ae_reps_p/1, xa_xao_ae_guards_p/1, xa_xao_ae_hex64_p/1, xa_xao_ae_hex_from_p/2, xa_xao_ae_hex/4, xa_xao_ae_no_obj/2, xa_xao_ae_alias/1, xa_xao_abi_entry_form_ok_p/1, xa_xao_abi_entry_check/1, xa_xao_abi_entry_rel_ok_p/6, xa_xao_abi_entry_owners_bin/5, xa_xao_abi_entry_owners/2, xa_xao_abi_entry_obj_rels/7, xa_xao_abi_entry_rels_loop/3, xa_xao_abi_entry_verify_links/2]).
 
@@ -1100,9 +1100,64 @@ xa_xao_ae_alias(F) ->
     D = sha256(format_sexp(['abi-entry' | al_cons(al_nth(1, F), xa_xao_ae_no_obj(al_cdr(al_cdr(al_cdr(F))), nil))])),
     ("__air_w_" ++ (xa_xao_ae_hex(D, 0, 8, nil) ++ ("_" ++ al_nth(1, F)))).
 
+%% True when rep list `rs` contains at least one `f64` representation.
+% local
+% -spec xa_xao_ae_has_f64_p(any()) -> boolean().
+xa_xao_ae_has_f64_p(Rs) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> nil;
+        false -> case (al_str(al_car(Rs)) =:= "f64") of
+            true -> true;
+            false -> xa_xao_ae_has_f64_p(al_cdr(Rs))
+        end
+    end.
+
+%% True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+% local
+% -spec xa_xao_ae_worker_kind_ok_p(string(), any(), any()) -> boolean().
+xa_xao_ae_worker_kind_ok_p(K, Ps, Rs) ->
+    Nrs = al_len(Rs),
+    Nps = al_len(Ps),
+    case ((K =:= "raw-f64") orelse (K =:= "raw-f64+unchecked")) of
+        true -> case (Nrs =:= 1) of
+            true ->
+                case xa_xao_ae_has_f64_p(Ps) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_xao_ae_has_f64_p(Rs)
+                end;
+            false -> nil
+        end;
+        false -> case (K =:= "unchecked") of
+            true -> (Nrs =:= 1);
+            false -> case ((K =:= "raw-f64-v2") orelse (K =:= "raw-f64-v2+unchecked")) of
+                true -> case (Nrs =:= 1) of
+                    true ->
+                        case (Nps =< 32) of true -> xa_xao_ae_has_f64_p(Ps); false -> nil end;
+                    false -> nil
+                end;
+                false -> case ((K =:= "raw-mv") orelse (K =:= "raw-mv+unchecked")) of
+                    true -> ((Nrs >= 2) andalso (Nrs =< 8));
+                    false -> case ((K =:= "raw-f64-v2+raw-mv") orelse (K =:= "raw-f64-v2+raw-mv+unchecked")) of
+                        true -> case (Nrs >= 2) of
+                            true ->
+                                case (Nrs =< 8) of
+                                    true ->
+                                        case (Nps =< 32) of true -> xa_xao_ae_has_f64_p(Ps); false -> nil end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
 %% True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
-%% nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind, rep lists,
-%% dropped guards) and a worker symbol equal to the recomputed alias.
+%% nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
+%% its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 % -spec xa_xao_abi_entry_form_ok_p(any()) -> boolean().
 xa_xao_abi_entry_form_ok_p(F) ->
     case (is_list(F) andalso F =/= []) of
@@ -1124,6 +1179,8 @@ xa_xao_abi_entry_form_ok_p(F) ->
                                                                 Ab = xa_xao_ae_field(Fs, "abi"),
                                                                 Ob = xa_xao_ae_field(Fs, "obj"),
                                                                 Wk = xa_xao_ae_field(Fs, "worker-kind"),
+                                                                Ps = al_cdr(xa_xao_ae_field(Fs, "params")),
+                                                                Rs = al_cdr(xa_xao_ae_field(Fs, "rets")),
                                                                 K = case ((is_list(Wk) andalso Wk =/= []) andalso al_pairp(al_cdr(Wk)) andalso is_atom(al_nth(1, Wk))) of
                                                                     true -> al_str(al_nth(1, Wk));
                                                                     false -> ""
@@ -1148,13 +1205,13 @@ xa_xao_abi_entry_form_ok_p(F) ->
                                                                                                                                     true ->
                                                                                                                                         case al_truthy(xa_xao_ae_hex64_p(al_nth(1, Ob))) of
                                                                                                                                             true ->
-                                                                                                                                                case al_null(al_cdr(al_cdr(Wk))) of
+                                                                                                                                                case al_truthy(xa_xao_ae_reps_p(Ps)) of
                                                                                                                                                     true ->
-                                                                                                                                                        case ((K =:= "raw-f64") orelse (K =:= "unchecked") orelse (K =:= "raw-f64+unchecked")) of
+                                                                                                                                                        case al_truthy(xa_xao_ae_reps_p(Rs)) of
                                                                                                                                                             true ->
-                                                                                                                                                                case al_truthy(xa_xao_ae_reps_p(al_cdr(xa_xao_ae_field(Fs, "params")))) of
+                                                                                                                                                                case al_null(al_cdr(al_cdr(Wk))) of
                                                                                                                                                                     true ->
-                                                                                                                                                                        case al_truthy(xa_xao_ae_reps_p(al_cdr(xa_xao_ae_field(Fs, "rets")))) of
+                                                                                                                                                                        case al_truthy(xa_xao_ae_worker_kind_ok_p(K, Ps, Rs)) of
                                                                                                                                                                             true ->
                                                                                                                                                                                 case al_truthy(xa_xao_ae_guards_p(al_cdr(xa_xao_ae_field(Fs, "dropped-guards")))) of
                                                                                                                                                                                     true ->

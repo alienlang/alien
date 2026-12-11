@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 242 fns, 0 structs | 53 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 53 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1555,7 +1555,7 @@ def xac_print_help() -> int:
     print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
-    print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)")
+    print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, non-exhaustive, implicit-any, or all (off by default; comma-list or repeatable)")
     print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
@@ -1588,6 +1588,7 @@ def xac_print_help_wasm() -> int:
     print("  --wasm-strip              wasm32: omit the custom name section")
     print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))")
     print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
+    print("  --wasm-stack-size <KiB>   wasm32: shadow root stack size in KiB, 128..16384 (default: 1024; 192 compact)")
     print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
     print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
     print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
@@ -1859,7 +1860,7 @@ def xac_wasm_target_p(opts: XacOpts) -> bool:
     )
 
 # Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-# -import-memory/-min-pages/-max-pages) is set.
+# -import-memory/-min-pages/-max-pages/-stack-size) is set.
 def xac_wasm_flags_p(opts: XacOpts) -> bool:
     return al_or(
         opts.get("wasm-no-eh"),
@@ -1877,7 +1878,10 @@ def xac_wasm_flags_p(opts: XacOpts) -> bool:
                                 opts.get("wasm-import-memory"),
                                 lambda: (
                                     al_bool((not (opts.get("wasm-min-pages") is None))) or
-                                    al_bool((not (opts.get("wasm-max-pages") is None)))
+                                    (
+                                        al_bool((not (opts.get("wasm-max-pages") is None))) or
+                                        al_bool((not (opts.get("wasm-stack-size") is None)))
+                                    )
                                 )
                             )
                         )
@@ -1886,6 +1890,28 @@ def xac_wasm_flags_p(opts: XacOpts) -> bool:
             )
         )
     )
+
+# Canonical `alien-link --target` triple for the 6 XAO-capable targets (Linux, Apple Silicon, Win64), or nil.
+def xac_xao_link_target(opts: XacOpts) -> Any:
+    tgt = xac_target_name(opts)
+    if al_equal(tgt, "x86-64-linux"):
+        return "x86_64-linux"
+    elif al_equal(tgt, "aarch64-linux"):
+        return "aarch64-linux"
+    elif al_equal(tgt, "aarch64-apple-darwin"):
+        return "aarch64-apple-darwin"
+    elif al_equal(tgt, "aarch64-apple-ios"):
+        return "aarch64-apple-ios"
+    elif al_equal(tgt, "aarch64-apple-ios-sim"):
+        return "aarch64-apple-ios-sim"
+    elif al_equal(tgt, "x86-64-pc-windows-msvc"):
+        return "x86_64-pc-windows-msvc"
+    else:
+        return None
+
+# True when the selected target is supported by `alien-link` (`--xao-cache` / `--auto-xao`).
+def xac_xao_target_p(opts: XacOpts) -> bool:
+    return al_bool((not (xac_xao_link_target(opts) is None)))
 
 # Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
 def xac_elf_exe_target_p(opts: XacOpts) -> bool:
@@ -2371,6 +2397,18 @@ def xac_take_wasm_pages(flag: str, rest: XacStrList, opts: XacOpts, key: str) ->
         else:
             return cons(None, (flag + " expects a page count from 1 to 65536, got: " + raw))
 
+# Consume and validate --wasm-stack-size as a KiB integer in 128..16384.
+def xac_take_wasm_stack(flag: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, ("missing value for " + flag + " (expected integer KiB 128..16384)"))
+    else:
+        raw = head(rest)
+        n = xac_parse_uint(raw)
+        if ((not (n is None)) and (n >= 128) and (n <= 16384)):
+            return xac_parse_args_loop(tail(rest), map_put(opts, "wasm-stack-size", str(n)))
+        else:
+            return cons(None, (flag + " expects a KiB stack size from 128 to 16384, got: " + raw))
+
 # Map one --warn category token to its bitmask (0 on unknown).
 # local
 def xac_warn_cat_bit(val: str) -> int:
@@ -2380,8 +2418,12 @@ def xac_warn_cat_bit(val: str) -> int:
         return 2
     elif al_equal(val, "unreachable"):
         return 4
+    elif al_equal(val, "non-exhaustive"):
+        return 8
+    elif al_equal(val, "implicit-any"):
+        return 16
     elif al_equal(val, "all"):
-        return 7
+        return 15
     else:
         return 0
 
@@ -2393,7 +2435,10 @@ def xac_warn_parse_list(val: str, i: int, n: int, cur: int) -> XacResult[Any]:
     tok = al_sub(val, i, end)
     bit = xac_warn_cat_bit(tok)
     if al_num_eq(bit, 0):
-        return cons(None, ("unknown --warn category (expected unused, shadow, unreachable, or all): " + tok))
+        return cons(
+            None,
+            ("unknown --warn category (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all): " + tok)
+        )
     elif (cm < 0):
         return cons(True, (cur | bit))
     else:
@@ -2413,7 +2458,10 @@ def xac_set_warn(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
 # local
 def xac_take_warn(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     if (rest is None):
-        return cons(None, "missing value for --warn (expected unused, shadow, unreachable, or all)")
+        return cons(
+            None,
+            "missing value for --warn (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all)"
+        )
     else:
         return xac_set_warn(head(rest), tail(rest), opts)
 
@@ -2483,6 +2531,8 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_wasm_pages(a, rest, opts, "wasm-min-pages")
         elif al_equal(a, "--wasm-max-pages"):
             return xac_take_wasm_pages(a, rest, opts, "wasm-max-pages")
+        elif al_equal(a, "--wasm-stack-size"):
+            return xac_take_wasm_stack(a, rest, opts)
         elif al_equal(a, "--a64-lse"):
             return xac_parse_args_loop(rest, map_put(opts, "a64-lse", "on"))
         elif al_equal(a, "--no-a64-lse"):
@@ -3701,7 +3751,9 @@ def xac_warn_analyze_src(src: str, mask: int) -> list[list[Any]]:
             )(xa_try((lambda : xa_std_parse_lisp(src))))
         )
         unreach_ws = (xac_warn_analyze_unreachable(src) if (not al_num_eq((mask & 4), 0)) else None)
-        return append(base_ws, unreach_ws)
+        nonex_ws = (xac_warn_analyze_non_exhaustive(src) if (not al_num_eq((mask & 8), 0)) else None)
+        impany_ws = (xac_warn_analyze_implicit_any(src) if (not al_num_eq((mask & 16), 0)) else None)
+        return append(base_ws, append(unreach_ws, append(nonex_ws, impany_ws)))
 
 # Extract 1-based line `target` from `text` for warning caret rendering.
 # local

@@ -160,6 +160,27 @@ static uint32_t g_hook_target_slot = ST_ND;
 static uint32_t g_hook_saw_advancing = 0U;
 static uint32_t g_hook_cut1_rc = 0U;
 
+static uint32_t g_blk_race_slot = ST_ND;
+static uint64_t g_blk_race_va = 0ULL;
+static uint64_t g_blk_race_pa = 0ULL;
+static uint32_t g_blk_race_saw_inflight = 0U;
+
+static void hook_blk_toctou_race(void) {
+  if (g_blk_race_slot >= ST_ND) {
+    return;
+  }
+  a64_spin_lock(&g_frame_lock);
+  a64_spin_lock(&g_sched_lock);
+  g_blk_race_saw_inflight = g_doms[g_blk_race_slot].move_inflight_cnt;
+  /* Simulate concurrent SMP page-move stealing g_blk_race_va away mid-I/O and repopulating its PA. */
+  (void)a64_mmu_tombstone_page(g_doms[g_blk_race_slot].l3_pt, g_blk_race_va, g_doms[g_blk_race_slot].asid);
+  if (g_blk_race_pa != 0ULL) {
+    memset((void *)(uintptr_t)A64_PA_TO_KVA(g_blk_race_pa), 0x77, A64_PG_SZ);
+  }
+  a64_spin_unlock(&g_sched_lock);
+  a64_spin_unlock(&g_frame_lock);
+}
+
 static void hook_cut1_during_advancing(void) {
   if (__atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST) == HEALTH_ADVANCING) {
     g_hook_saw_advancing = 1U;
@@ -1864,6 +1885,144 @@ int main(int argc, char **argv) {
   g_host_blk_reply_sec = NULL;
   TEST_ASSERT(g_frame_lock.locked == 0U && g_sched_lock.locked == 0U && g_permit_lock.locked == 0U,
               "Test 20: all kernel spinlocks must be unlocked after IPC/blk/taint tests");
+
+  /* ---- Test 21: Live L3 PTE anti-aliasing on sender reap, stale reply/queue purge,
+   * EL1 Region-3 sector bounds & SMP TOCTOU mid-I/O pin/race, and WRITE/CREATE taint-laundering close ---- */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 21: clean boot failed");
+  int64_t h21_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  int64_t h21_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  int64_t h21_nic1 = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h21_blk >= 0LL && h21_files >= 0LL && h21_nic1 >= 0LL, "Test 21: spawn blk/files/nic failed");
+  uint32_t s21_blk = (uint32_t)((uint64_t)h21_blk >> 52);
+  uint32_t s21_files = (uint32_t)((uint64_t)h21_files >> 52);
+  uint32_t s21_nic1 = (uint32_t)((uint64_t)h21_nic1 >> 52);
+  uint64_t g21_nic1 = g_doms[s21_nic1].dom_gen;
+
+  /* 21a: CRITICAL: nic1 moves heap page X to files; files RECEIVES & MAPS X into files->l3_pt;
+   * nic1 is reaped -> files's live L3 PTE to X MUST be tombstoned before nic2 respawns onto X! */
+  uint32_t h21_l3_idx = (uint32_t)((A64_U_HEAP_LO - A64_U_LO) >> 12);
+  uint64_t nic1_pa = g_doms[s21_nic1].l3_pt[h21_l3_idx] & 0x0000fffffffff000ULL;
+  TEST_ASSERT(nic1_pa != 0ULL, "21a: nic1 heap page 0 PA must be non-zero");
+  memset((void *)(uintptr_t)A64_PA_TO_KVA(nic1_pa), 0xcc, A64_PG_SZ);
+  TEST_ASSERT(call_svc(s21_nic1, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY | 0x0300ULL,
+                       A64_U_HEAP_LO, A64_IPC_F_REPLY | A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK,
+              "21a: nic1 -> files reply page-move failed");
+  uint64_t rx21_x1 = 0ULL, rx21_va = 0ULL;
+  TEST_ASSERT(call_svc_ex(s21_files, SYS_IPC_RECV, A64_DOM_NIC, 0ULL, 0ULL, 0ULL, &rx21_x1, &rx21_va) ==
+                (int64_t)(A64_IPC_MSG_IS_REPLY | 0x0300ULL) &&
+              rx21_va >= A64_U_HEAP_LO && rx21_va < A64_U_HEAP_HI &&
+              a64_mmu_classify_page(g_doms[s21_files].l3_pt, rx21_va) == 1LL,
+              "21a: files must map nic1 moved page live into files->l3_pt");
+  /* Also leave an unread reply from nic1 in files->ipc_rep_slot[s21_nic1] to verify 21b reap purge */
+  TEST_ASSERT(call_svc(s21_nic1, SYS_IPC_SEND_MOVE, A64_DOM_FILES, A64_IPC_MSG_IS_REPLY | 0x0302ULL,
+                       0ULL, A64_IPC_F_REPLY, NULL) == AOS_OK &&
+              g_doms[s21_files].ipc_rep_valid[s21_nic1] == 1U,
+              "21b: unread nic1 reply must sit in files->ipc_rep_slot[s21_nic1]");
+  a64_spin_lock(&g_sched_lock);
+  TEST_ASSERT(cut1_end_locked(s21_nic1, g21_nic1) == 1, "21a: cut1_end_locked nic1 failed");
+  a64_spin_unlock(&g_sched_lock);
+  g_doms[s21_nic1].loaded_cpu_mask = 0ULL;
+  TEST_ASSERT(a64_domain_reap_cut2(s21_nic1) == 0, "21a: Cut-2 reap nic1 failed");
+  TEST_ASSERT(a64_mmu_classify_page(g_doms[s21_files].l3_pt, rx21_va) == -2LL,
+              "21a: sender Cut-2 reap MUST tombstone receiver's live L3 PTE pointing into reaped RAM pool");
+  TEST_ASSERT(g_doms[s21_files].ipc_rep_valid[s21_nic1] == 0U &&
+              call_svc(s21_files, SYS_IPC_RECV, A64_DOM_NIC, 0ULL, 0ULL, 0ULL, &rx21_x1) == AOS_EBUSY,
+              "21b: sender Cut-2 reap MUST purge stale reply slot so dead-gen reply is never delivered");
+
+  /* Respawn nic2 onto same RAM pool, fill with 0x5a, confirm zero alias and zero clobber */
+  int64_t h21_nic2 = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h21_nic2 >= 0LL, "21a: respawn nic2 failed");
+  uint32_t s21_nic2 = (uint32_t)((uint64_t)h21_nic2 >> 52);
+  uint64_t nic2_pa = g_doms[s21_nic2].l3_pt[h21_l3_idx] & 0x0000fffffffff000ULL;
+  TEST_ASSERT(nic2_pa == nic1_pa, "21a: respawned nic2 should reuse nic RAM pool page");
+  memset((void *)(uintptr_t)A64_PA_TO_KVA(nic2_pa), 0x5a, A64_PG_SZ);
+  TEST_ASSERT(a64_mmu_classify_page(g_doms[s21_files].l3_pt, rx21_va) == -2LL,
+              "21a: files must STILL have no live mapping to respawned nic2 heap page");
+
+  /* 21b extra: invalid unaddressed reply/non-zero msg and self-reply wait rejected with AOS_EINVAL */
+  TEST_ASSERT(call_svc(s21_files, SYS_IPC_SEND_MOVE, 0ULL, 0ULL, A64_U_HEAP_LO,
+                       A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY, NULL) == AOS_EINVAL &&
+              call_svc(s21_files, SYS_IPC_SEND_MOVE, 0ULL, 1ULL, A64_U_HEAP_LO,
+                       A64_IPC_F_MOVE_PAGE, NULL) == AOS_EINVAL &&
+              call_svc(s21_files, SYS_IPC_RECV, A64_DOM_FILES, 0ULL, 0ULL, 0ULL, NULL) == AOS_EINVAL,
+              "21b: invalid unaddressed page-move reply/msg and self-reply wait must return AOS_EINVAL");
+
+  /* 21c: EL1 Region-3 sector bounds, sector overflow, write-buf validation & SMP TOCTOU race */
+  TEST_ASSERT(call_svc(s21_blk, SYS_BLK_IO, 0ULL, 2ULL, 0ULL, A64_U_HEAP_LO, NULL) == AOS_EPERM &&
+              call_svc(s21_blk, SYS_BLK_IO, 0ULL, 2ULL, 1025ULL * 8ULL, A64_U_HEAP_LO, NULL) == AOS_EPERM &&
+              call_svc(s21_blk, SYS_BLK_IO, 0ULL, 2ULL, 2048ULL * 8ULL, A64_U_HEAP_LO, NULL) == AOS_EPERM &&
+              call_svc(s21_blk, SYS_BLK_IO, 0ULL, 2ULL, (1ULL << 55), A64_U_HEAP_LO, NULL) == AOS_EPERM &&
+              call_svc(s21_blk, SYS_BLK_IO, 0ULL, 2ULL, 1026ULL * 8ULL + 1ULL, A64_U_HEAP_LO, NULL) == AOS_EINVAL &&
+              call_svc(s21_blk, SYS_BLK_IO, 0ULL, 3ULL, 0ULL, A64_U_HEAP_LO, NULL) == AOS_EPERM &&
+              call_svc(s21_blk, SYS_BLK_IO, 0ULL, 3ULL, 1030ULL * 8ULL, A64_U_HEAP_LO + 16ULL, NULL) == AOS_EINVAL &&
+              call_svc(s21_blk, SYS_BLK_IO, 0ULL, 3ULL, 1030ULL * 8ULL, A64_U_STACK_PG_VA, NULL) == AOS_EFAULT,
+              "21c: EL1 SYS_BLK_IO must reject out-of-Region-3, overflowed, misaligned sectors and bad write VAs");
+
+  uint64_t blk_h0_pa = g_doms[s21_blk].l3_pt[h21_l3_idx] & 0x0000fffffffff000ULL;
+  TEST_ASSERT(blk_h0_pa != 0ULL, "21c: blk heap page 0 PA must be non-zero");
+  g_blk_race_slot = s21_blk;
+  g_blk_race_va = A64_U_HEAP_LO;
+  g_blk_race_pa = blk_h0_pa;
+  g_blk_race_saw_inflight = 0U;
+  a64_host_virtio_set_sys_blk_hook(hook_blk_toctou_race);
+  int64_t rc21_race = call_svc(s21_blk, SYS_BLK_IO, 0ULL, 2ULL, 1030ULL * 8ULL, A64_U_HEAP_LO, NULL);
+  a64_host_virtio_set_sys_blk_hook(NULL);
+  TEST_ASSERT(rc21_race == AOS_ESTALE && g_blk_race_saw_inflight == 1U &&
+              g_doms[s21_blk].move_inflight_cnt == 0U,
+              "21c: mid-I/O page-move TOCTOU must observe move_inflight_cnt==1, abort with AOS_ESTALE, and unpin");
+  const uint8_t *blk_race_kva = (const uint8_t *)(uintptr_t)A64_PA_TO_KVA(blk_h0_pa);
+  uint32_t sentinel_ok = 0U;
+  for (uint32_t bi_i = 0U; bi_i < A64_PG_SZ; bi_i++) {
+    if (blk_race_kva[bi_i] == 0x77U) {
+      sentinel_ok++;
+    }
+  }
+  TEST_ASSERT(sentinel_ok == A64_PG_SZ,
+              "21c: aborted TOCTOU SYS_BLK_IO must write ZERO bytes into the concurrently moved physical page");
+
+  /* 21d: CRITICAL: Taint-laundering bypass closed on OP_FS_WRITE / OP_FS_CREATE */
+  a64_files_state_init();
+  aosk_sec[0x0a] = 1U; /* superblock flag */
+  wr32(aosk_sec, 0x0cU, 512U);
+  wr64(aosk_sec, 0x10U, 77ULL);
+  wr64(aosk_sec, 0x18U, 77ULL);
+  TEST_ASSERT(a64_files_handle_req(1U, 1ULL, ht_pack_req(HT_OP_FS_CTL_MOUNT, 0U, 77U),
+                                   aosk_sec, 4096U, &f_rep, NULL) == HT_ERR_OK,
+              "21d: mount seal failed");
+  aosk_sec[0x0a] = 0U;
+  wr64(aosk_sec, 0x10U, 20ULL);
+  wr64(aosk_sec, 0x18U, 15ULL);
+  g_host_blk_reply_sec = aosk_sec;
+  g_host_blk_reply_err = HT_ERR_OK;
+  /* FILES (ceil=0x03) reads obj 3 (cls=2, sinks=0x01) -> eff_sinks=0x01 */
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(HT_OP_FS_READ, 3U, 3U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK &&
+              a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x01U,
+              "21d: FILES read obj 3 must intersect eff_sinks to 0x01");
+  /* Attempting to launder into obj 1 (space=2 PHOTOS, cls=2, sinks=0x03 > eff_sinks=0x01) MUST FAIL */
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(HT_OP_FS_WRITE, 2U, 1U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_RIGHTS &&
+              a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(0x0102U /* CREATE */, 2U, 1U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_RIGHTS,
+              "21d: tainted FILES (eff_sinks=0x01) MUST be denied WRITE/CREATE into wider-sink obj 1 (sinks=0x03)");
+  /* Writing into obj 3 (cls=2, sinks=0x01 <= eff_sinks=0x01) remains admitted */
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 3U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK,
+              "21d: tainted FILES write to same-sink obj 3 must remain admitted");
+  /* src_dom == 0 must fail closed immediately with CAP_ERR_PERM */
+  TEST_ASSERT(a64_files_handle_req(0U, 1ULL, ht_pack_req(HT_OP_FS_READ, 3U, 3U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_PERM,
+              "21d: src_dom == 0 must fail closed with CAP_ERR_PERM");
+  g_host_blk_reply_sec = NULL;
+  TEST_ASSERT(g_frame_lock.locked == 0U && g_sched_lock.locked == 0U && g_permit_lock.locked == 0U,
+              "Test 21: all kernel spinlocks must be unlocked after IPC/TOCTOU/taint regression tests");
 
   free(disk_failover);
   free(disk_tamper_merkle);
