@@ -19,6 +19,7 @@
     emit-denan emit-denan-w emit-denan-zero emit-denan-zero-w emit-cvt
     emit-splat emit-splat-w emit-extract emit-insert emit-hadd
     stmts-eval-depth const-zero-p const-finite-nz-p expr-non-nan-p expr-in-i32-range-p
+    nn-update-var icmp-to-cc
     stmts-collect-twos stmts-collect-nn step-outs-non-nan zero-guard-f32-p expr-has-div-p)
 
   (import audio_rt.ir :as ir)
@@ -833,6 +834,12 @@
   ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^30, +2^30]`.
   (def- f32-safe-i32-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 157))
 
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^12, +2^12]` (`|x| < 4096`).
+  (def- f32-safe-s12-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 139))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^14, +2^14]` (`|x| < 16384`).
+  (def- f32-safe-s14-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 141))
+
   ;; Sound static check: true only when `e` is guaranteed never to produce a NaN lane.
   (def expr-non-nan-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (match e
@@ -859,14 +866,104 @@
       ((ir/XCvt op _ _ _) (or (equal op (ir/CvtS)) (equal op (ir/CvtU))))
       (_ nil)))
 
-  ;; True when `e` is statically clamped inside `[-2^30, +2^30]` and non-NaN.
-  (def expr-in-i32-range-p ((nn (map str bool)) (e ir/Expr)) -> bool
+  ;; True when `e` is finite and strictly inside `[-2^12, +2^12]`.
+  (def- expr-in-s12-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (match e
+      ((ir/XF32 bits) (f32-safe-s12-p bits))
+      ((ir/XVar nm) (or (map-get nn (cat "__s12_" nm)) nil))
+      ((ir/XFUn op (ir/TF32) a)
+       (and (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
+            (expr-in-s12-p nn a)))
+      ((ir/XSelect (ir/TF32) _ a b) (and (expr-in-s12-p nn a) (expr-in-s12-p nn b)))
       ((ir/XFBin (ir/FPmin) (ir/TF32) (ir/XFBin (ir/FPmax) (ir/TF32) inner (ir/XF32 lo)) (ir/XF32 hi))
-       (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi)))
+       (and (expr-non-nan-p nn inner) (f32-safe-s12-p lo) (f32-safe-s12-p hi)))
       ((ir/XFBin (ir/FPmax) (ir/TF32) (ir/XFBin (ir/FPmin) (ir/TF32) inner (ir/XF32 hi)) (ir/XF32 lo))
-       (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi)))
+       (and (expr-non-nan-p nn inner) (f32-safe-s12-p lo) (f32-safe-s12-p hi)))
       (_ nil)))
+
+  ;; True when `e` is finite and strictly inside `[-2^14, +2^14]` (incl. up to 3-term `s12` sums).
+  (def- expr-in-s14-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (cond
+      ((expr-in-s12-p nn e) t)
+      (t
+       (match e
+         ((ir/XF32 bits) (f32-safe-s14-p bits))
+         ((ir/XVar nm) (or (map-get nn (cat "__s14_" nm)) nil))
+         ((ir/XFUn op (ir/TF32) a)
+          (and (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
+               (expr-in-s14-p nn a)))
+         ((ir/XSelect (ir/TF32) _ a b) (and (expr-in-s14-p nn a) (expr-in-s14-p nn b)))
+         ((ir/XFBin op (ir/TF32) a b)
+          (cond
+            ((or (equal op (ir/FAdd)) (equal op (ir/FSub)))
+             (or (and (expr-in-s12-p nn a) (expr-in-s12-p nn b))
+                 (and (expr-in-s12-p nn b)
+                      (match a ((ir/XFBin op2 (ir/TF32) x y)
+                                (and (or (equal op2 (ir/FAdd)) (equal op2 (ir/FSub)))
+                                     (expr-in-s12-p nn x) (expr-in-s12-p nn y)))
+                        (_ nil)))
+                 (and (expr-in-s12-p nn a)
+                      (match b ((ir/XFBin op2 (ir/TF32) x y)
+                                (and (or (equal op2 (ir/FAdd)) (equal op2 (ir/FSub)))
+                                     (expr-in-s12-p nn x) (expr-in-s12-p nn y)))
+                        (_ nil)))))
+            ((equal op (ir/FPmin))
+             (match a
+               ((ir/XFBin (ir/FPmax) (ir/TF32) inner (ir/XF32 lo))
+                (match b ((ir/XF32 hi) (and (expr-non-nan-p nn inner) (f32-safe-s14-p lo) (f32-safe-s14-p hi))) (_ nil)))
+               (_ nil)))
+            ((equal op (ir/FPmax))
+             (match a
+               ((ir/XFBin (ir/FPmin) (ir/TF32) inner (ir/XF32 hi))
+                (match b ((ir/XF32 lo) (and (expr-non-nan-p nn inner) (f32-safe-s14-p lo) (f32-safe-s14-p hi))) (_ nil)))
+               (_ nil)))
+            (t nil)))
+         (_ nil)))))
+
+  ;; True when `e` is finite and guaranteed strictly inside `[-2^30, +2^30]` (safe for single `vcvttss2si`).
+  (def expr-in-i32-range-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (cond
+      ((expr-in-s14-p nn e) t)
+      (t
+       (match e
+         ((ir/XF32 bits) (f32-safe-i32-p bits))
+         ((ir/XVar nm) (or (map-get nn (cat "__i32_" nm)) nil))
+         ((ir/XFUn op (ir/TF32) a)
+          (and (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
+               (expr-in-i32-range-p nn a)))
+         ((ir/XSelect (ir/TF32) _ a b) (and (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn b)))
+         ((ir/XFBin op (ir/TF32) a b)
+          (cond
+            ((or (equal op (ir/FAdd)) (equal op (ir/FSub)) (equal op (ir/FMul)))
+             (and (expr-in-s14-p nn a) (expr-in-s14-p nn b)))
+            ((equal op (ir/FPmin))
+             (match a
+               ((ir/XFBin (ir/FPmax) (ir/TF32) inner (ir/XF32 lo))
+                (match b ((ir/XF32 hi) (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi))) (_ nil)))
+               (_ nil)))
+            ((equal op (ir/FPmax))
+             (match a
+               ((ir/XFBin (ir/FPmin) (ir/TF32) inner (ir/XF32 hi))
+                (match b ((ir/XF32 lo) (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi))) (_ nil)))
+               (_ nil)))
+            (t nil)))
+         (_ nil)))))
+
+  ;; Update non-NaN, s12-range, s14-range, and i32-range facts for binding `nm = e`.
+  (def nn-update-var ((nn (map str bool)) (nm str) (e ir/Expr)) -> (map str bool)
+    (let* ((n0 (if (expr-non-nan-p nn e) (map-put nn nm t) (map-del nn nm)))
+           (n1 (if (expr-in-s12-p nn e) (map-put n0 (cat "__s12_" nm) t) (map-del n0 (cat "__s12_" nm))))
+           (n2 (if (expr-in-s14-p nn e) (map-put n1 (cat "__s14_" nm) t) (map-del n1 (cat "__s14_" nm)))))
+      (if (expr-in-i32-range-p nn e) (map-put n2 (cat "__i32_" nm) t) (map-del n2 (cat "__i32_" nm)))))
+
+  ;; Map scalar `ICmp` opcode to x86-64 condition code (with `invert = t` for branch-if-false).
+  (def icmp-to-cc ((op ir/ICmp) (invert bool)) -> i64
+    (match op
+      ((ir/ILtS) (if invert (enc/CC-GE) (enc/CC-L)))
+      ((ir/ILtU) (if invert (enc/CC-AE) (enc/CC-B)))
+      ((ir/ILeS) (if invert (enc/CC-G) (enc/CC-LE)))
+      ((ir/ILeU) (if invert (enc/CC-A) (enc/CC-BE)))
+      (_ (if invert (enc/CC-NE) (enc/CC-E)))))
 
   ;; Collect immutable hoisted `SLet` names known to be `+2.0` (`TF32`/`TF32x4`/`TF64`).
   (def stmts-collect-twos ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)

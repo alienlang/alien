@@ -1,0 +1,286 @@
+;;; audio_rt.emit_a64_gemv -- NEON hoisted-base-pointer GEMV, dot4, and xcorr4 loop emitter
+;;; for `audio_rt.emit_a64_expr` (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md). Pure (--caps none --strict-types).
+;;; Recognizes `SFor vn n` loops for:
+;;;   1. Single-accumulator `TF32x4` dot products (`acc += r1[inv1 + 4*vn] * r2[inv2 + 4*vn]`),
+;;;   2. Multi-region `TF32x4` xcorr (`xv = src[4*vn]; acc_i += xv * r_i[inv + 4*vn]`), and
+;;;   3. Multi-accumulator `TF32x4` GEMV (`xv = splat(src[vn]); acc_i += xv * w[inv + S*vn + c_i]`).
+;;; Hoists loop-invariant base pointers into scratch GPRs (`x0`/`x1`) and indexes via bounded loop counter `w2`,
+;;; preserving 100% `a64_audit` bounds/alignment proofs and exact 0-ULP IEEE-754 parity (fused & unfused).
+(module audio_rt.emit_a64_gemv
+  (export
+    try-emit-gemv-for)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.a64_buf :as buf)
+  (import audio_rt.a64_regalloc :as ra)
+
+  ;; Parsed single accumulator update statement.
+  (struct GemvStep
+    (reg i64)
+    (wrn str)
+    (inv ir/IExpr)
+    (stride i64)
+    (coff i64)
+    (fused bool))
+
+  ;; Look up region descriptor `rn` in `rs`, or `nil`.
+  (def- find-reg-loop ((rs (list ir/Region)) (rn str)) -> (? ir/Region)
+    (cond
+      ((null rs) nil)
+      ((equal (ir/region-name (car rs)) rn) (car rs))
+      (t (find-reg-loop (cdr rs) rn))))
+
+  ;; Slab byte offset of non-const `EF32` region `rn`, or `-1`.
+  (def- slab-f32-off ((p sc/Program) (rn str)) -> i64
+    (if-some (r (find-reg-loop (ir/kernel-regions (sc/program-kernel p)) rn))
+      (if (and (equal (ir/region-elem r) (ir/EF32))
+               (not (ir/rkind-const-p (ir/region-kind r))))
+        (if-some (pl (lay/layout-find (sc/program-layout p) rn))
+          (lay/placed-offset pl) -1)
+        -1)
+      -1))
+
+  ;; True when `ix` does not mention `vn`.
+  (def- ix-free-p ((ix ir/IExpr) (vn str)) -> bool
+    (match ix
+      ((ir/IConst _) t)
+      ((ir/IVar nm) (not (equal nm vn)))
+      ((ir/IAdd a b) (and (ix-free-p a vn) (ix-free-p b vn)))
+      ((ir/IMulc _ a) (ix-free-p a vn))
+      ((ir/IMask _ a) (ix-free-p a vn))
+      ((ir/IClamp _ _ a) (ix-free-p a vn))))
+
+  ;; Split `ix` into `(inv-ix . (stride . coff))` where `ix == inv-ix + stride * vn + coff`, or `nil`.
+  (def- split-lin-ix ((ix ir/IExpr) (vn str)) -> (? (pair ir/IExpr (pair i64 i64)))
+    (match ix
+      ((ir/IConst c) (cons (ir/IConst 0) (cons 0 c)))
+      ((ir/IVar nm)
+       (if (equal nm vn) (cons (ir/IConst 0) (cons 1 0))
+         (cons ix (cons 0 0))))
+      ((ir/IMulc c a)
+       (if (ix-free-p a vn)
+         (cons ix (cons 0 0))
+         (match a
+           ((ir/IVar nm) (if (and (equal nm vn) (fx>= c 0)) (cons (ir/IConst 0) (cons c 0)) nil))
+           (_ nil))))
+      ((ir/IAdd a b)
+       (if-some (pa (split-lin-ix a vn))
+         (if-some (pb (split-lin-ix b vn))
+           (let* ((ia (car pa)) (sa (car (cdr pa))) (ca (cdr (cdr pa)))
+                  (ib (car pb)) (sb (car (cdr pb))) (cb (cdr (cdr pb)))
+                  (inv (cond
+                         ((equal ia (ir/IConst 0)) ib)
+                         ((equal ib (ir/IConst 0)) ia)
+                         (t (ir/IAdd ia ib)))))
+             (cons inv (cons (fx+ sa sb) (fx+ ca cb))))
+           nil)
+         nil))
+      (_ nil)))
+
+  ;; Match `(XLoad TF32x4 wrn ix)` paired with `(XVar xnm)` in either operand order.
+  (def- match-mul-pair ((xnm str) (a ir/Expr) (b ir/Expr)) -> (? (pair str ir/IExpr))
+    (match a
+      ((ir/XVar nm)
+       (if (equal nm xnm)
+         (match b ((ir/XLoad (ir/TF32x4) wrn ix) (cons wrn ix)) (_ nil))
+         nil))
+      ((ir/XLoad (ir/TF32x4) wrn ix)
+       (match b ((ir/XVar nm) (if (equal nm xnm) (cons wrn ix) nil)) (_ nil)))
+      (_ nil)))
+
+  ;; Match one GEMV accumulator update statement `(SSet anm (XFma|FAdd(FMul) ...))`.
+  (def- match-gemv-stmt ((env (map str ra/LocSlot)) (vn str) (xnm str) (st ir/Stmt)) -> (? GemvStep)
+    (match st
+      ((ir/SSet anm rhs)
+        (if-some (sl (map-get env anm))
+          (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)))
+            (let ((reg (ra/LocSlot-idx sl))
+                  (pr
+                    (match rhs
+                      ((ir/XFma (ir/TF32x4) u v (ir/XVar a2))
+                        (if (equal a2 anm)
+                          (if-some (mp (match-mul-pair xnm u v))
+                            (cons mp t)
+                            nil)
+                          nil))
+                      ((ir/XFBin (ir/FAdd) (ir/TF32x4) u v)
+                        (cond
+                          ((match v ((ir/XVar a2) (equal a2 anm)) (_ nil))
+                           (match u
+                             ((ir/XFBin (ir/FMul) (ir/TF32x4) m1 m2)
+                               (if-some (mp (match-mul-pair xnm m1 m2))
+                                 (cons mp nil)
+                                 nil))
+                             (_ nil)))
+                          ((match u ((ir/XVar a2) (equal a2 anm)) (_ nil))
+                           (match v
+                             ((ir/XFBin (ir/FMul) (ir/TF32x4) m1 m2)
+                               (if-some (mp (match-mul-pair xnm m1 m2))
+                                 (cons mp nil)
+                                 nil))
+                             (_ nil)))
+                          (t nil)))
+                      (_ nil))))
+              (if-some (p0 pr)
+                (let ((wrn (car (car p0))) (ix (cdr (car p0))) (fused (cdr p0)))
+                  (if-some (sp (split-lin-ix ix vn))
+                    (let ((inv (car sp)) (stride (car (cdr sp))) (coff (cdr (cdr sp))))
+                      (if (and (fx>= stride 0) (fx= (fxand stride 3) 0)
+                               (fx>= coff 0) (fx= (fxand coff 3) 0) (fx<= (fx* coff 4) 65520))
+                        (make-GemvStep reg wrn inv stride coff fused)
+                        nil))
+                    nil))
+                nil))
+            nil)
+          nil))
+      (_ nil)))
+
+  ;; Parse GEMV accumulator statements sharing `(wrn, inv, stride, fused)` with distinct regs.
+  (def- parse-gemv-steps ((env (map str ra/LocSlot)) (vn str) (xnm str) (ss (list ir/Stmt))
+                          (wrn str) (inv (? ir/IExpr)) (stride i64) (fused-opt i64)
+                          (seen (list i64)) (acc (list GemvStep))) -> (? (list GemvStep))
+    (if (null ss)
+      (if (fx>= (len acc) 2) (reverse acc) nil)
+      (if-some (gs (match-gemv-stmt env vn xnm (car ss)))
+        (let ((r (GemvStep-reg gs)) (w (GemvStep-wrn gs)) (iv (GemvStep-inv gs))
+              (st (GemvStep-stride gs)) (fu (if (GemvStep-fused gs) 1 0)))
+          (if (or (not (null (member r seen)))
+                  (and (not (equal wrn "")) (not (equal w wrn)))
+                  (and (not (null inv)) (not (equal iv inv)))
+                  (and (fx>= stride 0) (not (fx= st stride)))
+                  (and (fx>= fused-opt 0) (not (fx= fu fused-opt))))
+            nil
+            (parse-gemv-steps env vn xnm (cdr ss) w iv st fu (cons r seen) (cons gs acc))))
+        nil)))
+
+  ;; Emit `xd = x19 + base-off + inv * 4` (clobbers `x8`, `x16`, `x17`; preserves `x0..x7` except `xd`).
+  (def- emit-inv-ptr ((b buf/A64Buf) (xd i64) (base-off i64) (inv ir/IExpr)
+                      (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> buf/A64Buf
+    (match inv
+      ((ir/IConst c) (buf/b-add-off b xd 19 (fx+ base-off (fx* c 4)) 16))
+      (_ (let* ((b1 (eval-ix-fn b inv 8))
+                (b2 (buf/buf-emit b1 (enc/enc-lsl-imm 1 17 8 2)))
+                (b3 (buf/b-add-off b2 16 19 base-off 16)))
+           (buf/buf-emit b3 (enc/enc-add-reg 1 xd 16 17))))))
+
+  ;; Emit NEON `ldr q1, [x16, #(coff*4)]` + `fmla` (or `fmul` + `fadd` when unfused) for each GEMV step.
+  (def- emit-gemv-muls ((b buf/A64Buf) (gs (list GemvStep)) (fused bool)) -> buf/A64Buf
+    (if (null gs) b
+      (let* ((g (car gs)) (r (GemvStep-reg g)) (off (fx* (GemvStep-coff g) 4))
+             (b1 (buf/buf-emit b (enc/enc-ldr-fp-imm 16 1 16 off)))
+             (b2 (if fused
+                   (buf/buf-emit b1 (enc/enc-vfmla-4s r 1 0))
+                   (buf/buf-emit (buf/buf-emit b1 (enc/enc-vfmul-4s 1 1 0)) (enc/enc-vfadd-4s r r 1)))))
+        (emit-gemv-muls b2 (cdr gs) fused))))
+
+  ;; Emit canonical top-tested loop header (`l-top: cmp w2, #n; b.ge l-end`), returning `(buf . (l-top . l-end))`.
+  (def- emit-loop-hdr ((b buf/A64Buf) (n i64)) -> (pair buf/A64Buf (pair i64 i64))
+    (let* ((lt-p (buf/buf-new-lbl b)) (l-top (car lt-p)) (b1 (cdr lt-p))
+           (le-p (buf/buf-new-lbl b1)) (l-end (car le-p)) (b2 (cdr le-p))
+           (b3 (buf/buf-emit (buf/buf-def-lbl b2 l-top) (enc/enc-subs-imm 0 31 2 n 0)))
+           (b4 (buf/buf-bcond b3 (enc/CC-GE) l-end)))
+      (cons b4 (cons l-top l-end))))
+
+  ;; Emit canonical loop latch (`add w2, w2, #1; b l-top; l-end:`).
+  (def- emit-loop-latch ((b buf/A64Buf) (l-top i64) (l-end i64)) -> buf/A64Buf
+    (let* ((b1 (buf/buf-emit b (enc/enc-add-imm 0 2 2 1 0))))
+      (buf/buf-def-lbl (buf/buf-b b1 l-top) l-end)))
+
+  ;; Try emitting single-accumulator `TF32x4` dot-product loop `SFor vn n` with hoisted base pointers.
+  (def- try-emit-dot4-for ((b buf/A64Buf) (p sc/Program) (env (map str ra/LocSlot))
+                           (vn str) (n i64) (body (list ir/Stmt))
+                           (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> (? buf/A64Buf)
+    (if (or (fx< n 2) (fx> n 4095) (null body) (not (null (cdr body))))
+      nil
+      (match (car body)
+        ((ir/SSet anm rhs)
+         (if-some (sl (map-get env anm))
+           (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)))
+             (let ((acc-r (ra/LocSlot-idx sl))
+                   (pr (match rhs
+                         ((ir/XFma (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2) (ir/XVar a2))
+                          (if (equal a2 anm) (list r1 ix1 r2 ix2 t) nil))
+                         ((ir/XFBin (ir/FAdd) (ir/TF32x4)
+                                    (ir/XFBin (ir/FMul) (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2))
+                                    (ir/XVar a2))
+                          (if (equal a2 anm) (list r1 ix1 r2 ix2 nil) nil))
+                         (_ nil))))
+               (if (null pr)
+                 nil
+                 (let* ((r1 (nth 0 pr)) (ix1 (nth 1 pr)) (r2 (nth 2 pr)) (ix2 (nth 3 pr)) (fused (nth 4 pr))
+                        (o1 (slab-f32-off p r1)) (o2 (slab-f32-off p r2))
+                        (s1 (split-lin-ix ix1 vn)) (s2 (split-lin-ix ix2 vn)))
+                   (if (or (fx< o1 0) (fx< o2 0) (null s1) (null s2))
+                     nil
+                     (let* ((inv1 (car s1)) (st1 (car (cdr s1))) (c1 (cdr (cdr s1)))
+                            (inv2 (car s2)) (st2 (car (cdr s2))) (c2 (cdr (cdr s2)))
+                            (c1-p (match inv1 ((ir/IConst _) t) (_ nil)))
+                            (c2-p (match inv2 ((ir/IConst _) t) (_ nil))))
+                       (if (or (not (fx= st1 4)) (not (fx= st2 4))
+                               (fx< c1 0) (fx< c2 0)
+                               (not (fx= (fxand c1 3) 0)) (not (fx= (fxand c2 3) 0))
+                               (and (not c1-p) (not c2-p)))
+                         nil
+                         (let* ((b0 (if c1-p
+                                      (emit-inv-ptr b 1 (fx+ o2 (fx* c2 4)) inv2 eval-ix-fn)
+                                      (emit-inv-ptr b 0 (fx+ o1 (fx* c1 4)) inv1 eval-ix-fn)))
+                                (b1 (if c1-p
+                                      (emit-inv-ptr b0 0 (fx+ o1 (fx* c1 4)) inv1 eval-ix-fn)
+                                      (emit-inv-ptr b0 1 (fx+ o2 (fx* c2 4)) inv2 eval-ix-fn)))
+                                (b2 (buf/b-mov-u32 b1 0 2 0))
+                                (hp (emit-loop-hdr b2 n))
+                                (b3 (car hp)) (l-top (car (cdr hp))) (l-end (cdr (cdr hp)))
+                                (b4 (buf/buf-emit b3 (enc/enc-lsl-imm 1 17 2 4)))
+                                (b5 (buf/buf-emit b4 (enc/enc-ldr-fp-reg 16 0 0 17)))
+                                (b6 (buf/buf-emit b5 (enc/enc-ldr-fp-reg 16 1 1 17)))
+                                (b7 (if fused
+                                      (buf/buf-emit b6 (enc/enc-vfmla-4s acc-r 0 1))
+                                      (buf/buf-emit (buf/buf-emit b6 (enc/enc-vfmul-4s 0 0 1))
+                                                    (enc/enc-vfadd-4s acc-r acc-r 0)))))
+                           (emit-loop-latch b7 l-top l-end))))))))
+             nil)
+           nil))
+        (_ nil))))
+
+  ;; Try emitting `SFor vn n body` as a hoisted-base-pointer NEON GEMV or `TF32x4` dot loop; returns `nil` if unmatched.
+  (def try-emit-gemv-for ((b buf/A64Buf) (p sc/Program) (env (map str ra/LocSlot))
+                          (vn str) (n i64) (body (list ir/Stmt))
+                          (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> (? buf/A64Buf)
+    (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
+      bd
+      (if (or (fx< n 2) (fx> n 4095) (null body) (null (cdr body)))
+        nil
+        (match (car body)
+          ((ir/SLet xnm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) src-rn (ir/IVar vn2))))
+           (if (not (equal vn2 vn))
+             nil
+             (let ((src-off (slab-f32-off p src-rn)))
+               (if (fx< src-off 0)
+                 nil
+                 (if-some (steps (parse-gemv-steps env vn xnm (cdr body) "" nil -1 -1 nil nil))
+                   (let* ((g0 (car steps))
+                          (w-off (slab-f32-off p (GemvStep-wrn g0)))
+                          (inv (GemvStep-inv g0))
+                          (stride (GemvStep-stride g0))
+                          (fused (GemvStep-fused g0)))
+                     (if (or (fx< w-off 0) (not (fx= (fxand w-off 15) 0)))
+                       nil
+                       (let* ((b0 (emit-inv-ptr b 1 w-off inv eval-ix-fn))
+                              (b1 (buf/b-add-off b0 0 19 src-off 16))
+                              (b2 (buf/b-mov-u32 (buf/b-mov-u32 b1 0 2 0) 0 3 (fx* stride 4)))
+                              (hp (emit-loop-hdr b2 n))
+                              (b3 (car hp)) (l-top (car (cdr hp))) (l-end (cdr (cdr hp)))
+                              (b4 (buf/buf-emit b3 (enc/enc-lsl-imm 1 17 2 2)))
+                              (b5 (buf/buf-emit b4 (enc/enc-ldr-fp-reg 4 0 0 17)))
+                              (b6 (buf/buf-emit b5 (enc/enc-vdup-4s-elem 0 0 0)))
+                              (b7 (if (fx= stride 0)
+                                    (buf/buf-emit b6 (enc/enc-add-imm 1 16 1 0 0))
+                                    (let* ((ba (buf/buf-emit b6 (enc/enc-mul 0 17 2 3))))
+                                      (buf/buf-emit ba (enc/enc-add-reg 1 16 1 17)))))
+                              (b8 (emit-gemv-muls b7 steps fused)))
+                         (emit-loop-latch b8 l-top l-end))))
+                   nil)))))
+          (_ nil))))))
