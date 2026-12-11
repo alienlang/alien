@@ -1930,25 +1930,30 @@ pub fn xa_air_ipa_any_spec_p(ks: Val, specs: Val) -> Val {
 /// Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
 /// `data-kinds` name the `f64` literals).
 pub fn xa_air_ipa_ret_sroa(funcs: Val, data_kinds: Val) -> Val {
-    let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
-    let lcs = xa_air_ipa_ret_locals(map_keys(xa_air_ipa_called_names(funcs, HashMap::new())), fm, data_kinds, HashMap::new(), HashMap::new());
-    if (lcs.len() == 0) {
+    if (pairp(funcs) &&
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "wasm-compact")))) {
         funcs
     } else {
-        let specs = xa_air_ipa_spec_fix(map_keys(lcs), lcs, HashMap::new(), fm, al_wrap((lcs.len() + 1)));
-        if (!(al_truthy(&(xa_air_ipa_any_spec_p(map_keys(specs), specs))))) {
+        let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
+        let lcs = xa_air_ipa_ret_locals(map_keys(xa_air_ipa_called_names(funcs, HashMap::new())), fm, data_kinds, HashMap::new(), HashMap::new());
+        if (lcs.len() == 0) {
             funcs
         } else {
-            let p1 = xa_air_ipa_ret_sroa_loop(funcs, true, vec![fm, specs, HashMap::new(), 0, 0, 0, None, lcs], None, None);
-            let p2 = xa_air_ipa_ret_sroa_loop(nth(0, p1), None, nth(1, p1), None, None);
-            let c1 = reverse(nth(6, nth(1, p2)));
-            let st2 = xa_air_ipa_st_new_fns(nth(1, p2), None);
-            let p3 = xa_air_ipa_ret_sroa_loop(c1, true, st2, None, None);
-            let p4 = xa_air_ipa_ret_sroa_loop(nth(0, p3), None, nth(1, p3), None, None);
-            if (al_truthy(&(nth(2, p1))) || al_truthy(&(nth(2, p2)))) {
-                xa_append_fast(nth(0, p2), xa_append_fast(nth(0, p4), reverse(nth(6, nth(1, p4)))))
-            } else {
+            let specs = xa_air_ipa_spec_fix(map_keys(lcs), lcs, HashMap::new(), fm, al_wrap((lcs.len() + 1)));
+            if (!(al_truthy(&(xa_air_ipa_any_spec_p(map_keys(specs), specs))))) {
                 funcs
+            } else {
+                let p1 = xa_air_ipa_ret_sroa_loop(funcs, true, vec![fm, specs, HashMap::new(), 0, 0, 0, None, lcs], None, None);
+                let p2 = xa_air_ipa_ret_sroa_loop(nth(0, p1), None, nth(1, p1), None, None);
+                let c1 = reverse(nth(6, nth(1, p2)));
+                let st2 = xa_air_ipa_st_new_fns(nth(1, p2), None);
+                let p3 = xa_air_ipa_ret_sroa_loop(c1, true, st2, None, None);
+                let p4 = xa_air_ipa_ret_sroa_loop(nth(0, p3), None, nth(1, p3), None, None);
+                if (al_truthy(&(nth(2, p1))) || al_truthy(&(nth(2, p2)))) {
+                    xa_append_fast(nth(0, p2), xa_append_fast(nth(0, p4), reverse(nth(6, nth(1, p4)))))
+                } else {
+                    funcs
+                }
             }
         }
     }

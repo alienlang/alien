@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3138,8 +3138,11 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		valtbl := xaAirFnValtbl(fn)
 		nrets := xaListLen(xaAirFnRets(fn))
 		pureP := alEqual(xaAirFnCaps(fn), 0)
+		compactP := xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
 		maxInsts := func() any {
-			if alTruthy(pureP) {
+			if alTruthy(compactP) {
+				return 10
+			} else if alTruthy(pureP) {
 				if (nrets > 1) {
 					return 64
 				} else {
@@ -3160,7 +3163,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 				(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler")))),
 				func() any {
 					return alAnd(
-						(alLen(insts) <= func() any { if alTruthy(pureP) { return 20 }; return 40 }()),
+						(alLen(insts) <= func() any { if alTruthy(compactP) { return 10 }; return func() any { if alTruthy(pureP) { return 20 }; return 40 }() }()),
 						func() any {
 							return alAnd(
 								xaAirOptHInlineTermOkP(term, nrets, dk1, nil, xaAirFnName(fn)),
@@ -3184,7 +3187,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 			)
 		} else if ((nb >= 2) &&
 			(nrets <= 4) &&
-			alTruthy(func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 360 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }())) {
+			alTruthy(func() any { if alTruthy(compactP) { return (nb <= 3) }; return func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 360 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }() }())) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(
@@ -5175,19 +5178,41 @@ func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
 // Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
 // sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
 // inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
+// True when any function in `fns` carries the `wasm-compact` attribute.
+// local
+func xaAirOptHAnyCompactP(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(fns)), "wasm-compact")) {
+		return true
+	} else {
+		return xaAirOptHAnyCompactP(alTail(fns))
+	}
+}
+
+// Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes).
 func xaAirOptHInlineMod(hmod any) any {
 	if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
 		return hmod
 	} else {
 		funcs := xaAirModFuncs(hmod)
+		compactP := xaAirOptHAnyCompactP(funcs)
 		dataKinds := alPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{}), alSym("keep-frames"), true)
-		nfuns := xaAirIpaPlistMod(
-			xaAirOptHMvStampFnsDk(
-				xaAirW13bPromoteMod(
-					xaAirIpaRetSroa(
-						xaAirOptHInlineLeafLoopsFns(
-							xaAirOptHInlineLocalFns(
-								xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+		nfuns := func() any {
+			if alTruthy(compactP) {
+				return xaAirOptHMvStampFnsDk(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+			} else {
+				return xaAirIpaPlistMod(
+					xaAirOptHMvStampFnsDk(
+						xaAirW13bPromoteMod(
+							xaAirIpaRetSroa(
+								xaAirOptHInlineLeafLoopsFns(
+									xaAirOptHInlineLocalFns(
+										xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+										dataKinds,
+									),
+									dataKinds,
+								),
 								dataKinds,
 							),
 							dataKinds,
@@ -5195,11 +5220,9 @@ func xaAirOptHInlineMod(hmod any) any {
 						dataKinds,
 					),
 					dataKinds,
-				),
-				dataKinds,
-			),
-			dataKinds,
-		)
+				)
+			}
+		}()
 		if alEq(nfuns, funcs) {
 			return hmod
 		} else {

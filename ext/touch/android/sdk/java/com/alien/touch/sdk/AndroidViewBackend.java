@@ -510,6 +510,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return modalPresenter.handleBackPressed();
     }
 
+    private boolean hasTintedChromeAncestor(View view) {
+        if (view == null || tintedChromeNodes.isEmpty()) return false;
+        final int tcap = tintedChromeNodes.capacity();
+        android.view.ViewParent p = view.getParent();
+        while (p instanceof View && p != rootContainer) {
+            View pv = (View) p;
+            for (int i = 0; i < tcap; i++) {
+                if (!tintedChromeNodes.isSlotOccupied(i)) continue;
+                NodeRecord r = nodes.get(tintedChromeNodes.keyAt(i));
+                if (r != null && r.view == pv && AndroidViewTypes.isTintedChromeRole(r.chromeRole)) {
+                    return true;
+                }
+            }
+            p = pv.getParent();
+        }
+        return false;
+    }
+
     private void applyChromeRole(long nodeId, NodeRecord rec, String role) {
         boolean wasTinted = AndroidViewTypes.isTintedChromeRole(rec.chromeRole);
         boolean nowTinted = AndroidViewTypes.isTintedChromeRole(role);
@@ -1022,7 +1040,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public void insertChild(long parentId, long childId, int index) {
         checkUiThread();
         NodeRecord parentRec = nodes.get(parentId);
-        if (parentRec != null && AndroidViewTypes.isTintedChromeRole(parentRec.chromeRole)) {
+        if (parentRec != null && !tintedChromeNodes.isEmpty()
+                && (AndroidViewTypes.isTintedChromeRole(parentRec.chromeRole)
+                    || hasTintedChromeAncestor(parentRec.view))) {
             chromeDirty = true;
         }
         ViewGroup vg = resolveChildHost(parentId);
@@ -1377,6 +1397,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 /* try next extension */
             } catch (IOException ignored) {
                 allNotFound = false;
+            } catch (OutOfMemoryError oom) {
+                /* Trim cached bitmaps on speculative lookahead or low-RAM decode OOM without crashing the app. */
+                allNotFound = false;
+                synchronized (assetCacheLock) {
+                    assetBitmapCache.trimToSize(assetBitmapCache.maxSize() / 2);
+                }
+                return null;
             }
         }
         /* Only negative-cache definitive FileNotFound across all extensions (never transient I/O or OOM). */

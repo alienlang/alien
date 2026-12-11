@@ -1,19 +1,29 @@
-;;; lib/acr_ets.aln -- Sharded concurrent in-memory ETS key-value table for ACR green actors
-;;; Zero external dependencies: deterministic hashing distributes operations across N typed shard actors
-;;; with recv-match TCO loops so tables handle unbounded operations with constant stack.
-;;; Semantics: each key is serialized by its shard; ets-size / ets-keys visit shards one at a time and
-;;; are not atomic snapshots across shards. A request that is still queued when its deadline passes is
-;;; dropped unapplied, and replies left over from a timed-out call are discarded by the next call.
-;;; Usage:
-;;;   (import acr_ets :as ets)
-;;;   Compile with: build/alien --acr --strict-types --lib-dir lib --file app.aln ...
+;;; lib/acr_ets.aln -- Sharded in-memory ETS key-value tables for ACR
+;;; Drop-in 100% backward-compatible replacement for the HAMT-backed ets-* API using hybrid
+;;; open-addressing shards (!i64-vec 16 B/slot meta + !u8-vec byte slab for <1 KiB values with
+;;; 1.5x growth, 1.25x compaction, and hysteresis auto-shrink + zero-copy (!vec str) side arena
+;;; for >=1 KiB values), O(1) flat shard routing, inline stale-reply discarding, keyed HashDoS
+;;; seeds, atomic capacity pre-checks, defensive batch validation, and O(1) 5-level TTL wheel.
+;;; Also re-exports packed i64->i64 sharded ETS tables (EtsI64Table / ets-i64-*).
 
 (module acr_ets
   (export
     EtsTable EtsShardCmd EtsShardReply
-    ets-new ets-put ets-get ets-has ets-del ets-get-many ets-put-many
-    ets-update-counter ets-size ets-keys ets-delete-table)
+    ets-new ets-new-cap ets-put ets-put-ttl ets-get ets-has ets-del ets-ttl ets-expire-now
+    ets-update-counter ets-get-many ets-put-many ets-size ets-keys ets-delete-table
+    EtsI64Table EtsI64Cmd EtsI64Reply
+    ets-i64-new ets-i64-new-cap ets-i64-put ets-i64-put-ttl ets-i64-get ets-i64-has ets-i64-del
+    ets-i64-ttl ets-i64-incr ets-i64-put-many ets-i64-get-many ets-i64-size ets-i64-expire-now
+    ets-i64-delete-table ets-self-check-stale)
   (import acr_ref :as ref)
+  (import acr_ets_core :as core)
+  (import acr_ets_wheel :as wh)
+  (import acr_ets_i64 :as i64m)
+
+  ;; Re-exported packed i64->i64 ETS table types.
+  (type EtsI64Table i64m/EtsI64Table)
+  (type EtsI64Cmd i64m/EtsI64Cmd)
+  (type EtsI64Reply i64m/EtsI64Reply)
 
   ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
   (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
@@ -25,11 +35,24 @@
     (let ((r (ref/acr-make-ref)))
       (if (null r) (sys-time-ns) r)))
 
+  ;; Build a 32-key HAMT map whose traversal order exposes the runtime's getrandom HashDoS seed.
+  (def- ets-seed-map ((i i64) (m (!map i64 i64))) -> (map i64 i64)
+    (if (fx>= i 32) m (ets-seed-map (fx+ i 1) (put m i i))))
+
+  ;; Derive an unpredictable non-zero 60-bit per-table HashDoS seed using only !io !actors.
+  (def- ets-fresh-seed () -> i64 (!io !actors)
+    (let* ((perm (map-fold (lambda ((acc i64) (k i64) (_v i64)) -> i64
+                             (fxand (fx+ (fx* acc 1105712113983612345) (fx+ k 31)) 1152921504606846975))
+                           17 (ets-seed-map 0 (make-map))))
+           (d (sha256 (cat (bytes-u64 perm) (bytes-u64 (sys-time-ns)) (bytes-u64 (ets-fresh-ref)))))
+           (s (fxand (fxor (bytes-u56-at d 0) (fxshl (fxand (byte d 7) 15) 56)) 1152921504606846975)))
+      (if (fx= s 0) 712545724962285505 s)))
+
   ;; ---------------------------------------------------------------------------
-  ;; Typed Shard Actor Protocol & Table Handle
+  ;; Typed String ETS Table Protocol & Handle (100% Backward Compatible)
   ;; ---------------------------------------------------------------------------
 
-  ;; Reply messages sent from a shard actor back to the calling actor.
+  ;; Reply messages sent from a string ETS shard actor back to the calling actor.
   (data EtsShardReply
     (EtsReplyOk (ref i64))
     (EtsReplyVal (ref i64) (val (? str)))
@@ -39,388 +62,1562 @@
     (EtsReplyMany (ref i64) (entries (list (pair str str))))
     (EtsReplyErr (ref i64) (reason sym)))
 
-  ;; Command messages accepted by each ETS shard actor; deadline is an absolute sys-time-ns (0 = none).
+  ;; Command messages accepted by each string ETS shard actor.
   (data EtsShardCmd
     (EtsCmdPut (key str) (val str) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
+    (EtsCmdPutTtl (key str) (val str) (ttl-ms i64) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
     (EtsCmdGet (key str) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
     (EtsCmdHas (key str) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
     (EtsCmdDel (key str) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
+    (EtsCmdTtl (key str) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
+    (EtsCmdExpireNow (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
     (EtsCmdUpdateCounter (key str) (delta i64) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
-    (EtsCmdSize (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
-    (EtsCmdKeys (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
     (EtsCmdGetMany (keys (list str)) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
     (EtsCmdPutMany (entries (list (pair str str))) (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
+    (EtsCmdSize (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
+    (EtsCmdKeys (reply-to (pid EtsShardReply)) (ref i64) (deadline i64))
     (EtsCmdStop))
 
-  ;; Sharded ETS table handle holding the list of typed shard actor pids.
+  ;; Sharded string ETS table handle keeping shards/n-shards compatible while adding O(1) vec + HashDoS seed.
   (struct EtsTable
     (shards (list (pid EtsShardCmd)))
-    (n-shards i64))
+    (n-shards i64)
+    (shard-vec (vec (pid EtsShardCmd)))
+    (seed i64))
 
   ;; ---------------------------------------------------------------------------
-  ;; Deterministic Key Hashing
+  ;; Timing & Defensive Runtime Validation Helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Accumulate a DJB2-style hash one byte at a time for string keys.
-  (def- hash-bytes-loop ((s str) (i i64) (n i64) (h i64)) -> i64
-    (if (fx>= i n)
-      h
-      (hash-bytes-loop s (fx+ i 1) n
-        (fxand (fx+ (fx+ (fxshl h 5) h) (byte s i)) 2147483647))))
-
-  ;; Deterministic non-negative shard index for a string key.
-  (def- ets-hash-key ((key str) (n-shards i64)) -> i64
-    (fxmod (hash-bytes-loop key 0 (len key) 5381) n-shards))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Checked Fixnum Counter Arithmetic
-  ;; ---------------------------------------------------------------------------
-
-  ;; Largest 61-bit fixnum; counters never leave the fixnum range so shard arithmetic cannot trap.
-  (def- ets-fx-max () -> i64 1152921504606846975)
-
-  ;; Smallest 61-bit fixnum.
-  (def- ets-fx-min () -> i64 -1152921504606846976)
-
-  ;; Accumulate a decimal magnitude with fixnum-only arithmetic, checking acc*10+d <= max before each step;
-  ;; nil on a non-digit byte or when the magnitude would exceed the largest fixnum.
-  (def- ets-parse-digits ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (if (or (fx< b 48) (fx> b 57))
-          nil
-          (let ((d (fx- b 48)))
-            (if (fx> acc (fx/ (fx- (ets-fx-max) d) 10))
-              nil
-              (ets-parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
-
-  ;; Parse an optionally negative decimal string into a fixnum; nil when malformed or out of fixnum range.
-  ;; The one magnitude above the largest fixnum, the smallest fixnum itself, is matched exactly.
-  (def- ets-parse-fixnum ((s str)) -> (? i64)
-    (let* ((n (len s))
-           (neg (and (fx> n 0) (fx= (byte s 0) 45)))
-           (start (if neg 1 0)))
-      (cond
-        ((fx>= start n) nil)
-        ((equal s "-1152921504606846976") (ets-fx-min))
-        (t
-         (let ((mag (ets-parse-digits s start n 0)))
-           (cond
-             ((null mag) nil)
-             (neg (fx- 0 mag))
-             (t mag)))))))
-
-  ;; Add delta to the counter text, returning the new fixnum or a failure symbol ('badarg / 'overflow);
-  ;; the range check runs before the addition so fixnum arithmetic never wraps.
-  (def- ets-counter-add ((cur-text (? str)) (delta i64)) -> (or i64 sym)
-    (let ((cur (if (null cur-text) 0 (ets-parse-fixnum cur-text))))
-      (cond
-        ((null cur) 'badarg)
-        ((and (fx> delta 0) (fx> cur (fx- (ets-fx-max) delta))) 'overflow)
-        ((and (fx< delta 0) (fx< cur (fx- (ets-fx-min) delta))) 'overflow)
-        (t (fx+ cur delta)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Shard Actor Loop
-  ;; ---------------------------------------------------------------------------
-
-  ;; True when a request deadline has passed, so the shard drops it without applying it.
-  (def- ets-expired-p ((deadline i64)) -> bool !io
-    (and (fx> deadline 0) (fx> (sys-time-ns) deadline)))
-
-  ;; Collect only present keys without a separate membership probe.
-  (def- ets-read-entries ((data (map str str)) (keys (list str)) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null keys)
-      acc
-      (let* ((key (car keys))
-             (value (get-or data key nil)))
-        (ets-read-entries data (cdr keys) (if (null value) acc (cons (cons key value) acc))))))
-
-  ;; Apply writes in list order so later duplicate keys win.
-  (def- ets-write-entries ((data (map str str)) (entries (list (pair str str)))) -> (map str str)
-    (if (null entries)
-      data
-      (let ((entry (car entries)))
-        (ets-write-entries (put data (car entry) (cdr entry)) (cdr entries)))))
-
-  ;; Shard actor recv-match TCO loop managing one partition of the key-value table.
-  (def- ets-shard-loop ((data (map str str))) -> sym (!io !actors)
-    (recv-match
-      ((EtsCmdPut key val from ref dl)
-       (if (ets-expired-p dl)
-         (ets-shard-loop data)
-         (progn
-           (send from (EtsReplyOk ref))
-           (ets-shard-loop (put data key val)))))
-      ((EtsCmdGet key from ref dl)
-       (if (ets-expired-p dl)
-         nil
-         (send from (EtsReplyVal ref (get-or data key nil))))
-       (ets-shard-loop data))
-      ((EtsCmdHas key from ref dl)
-       (if (ets-expired-p dl) nil (send from (EtsReplyBool ref (has data key))))
-       (ets-shard-loop data))
-      ((EtsCmdDel key from ref dl)
-       (if (ets-expired-p dl)
-         (ets-shard-loop data)
-         (let ((data1 (if (has data key) (del data key) data)))
-           (send from (EtsReplyOk ref))
-           (ets-shard-loop data1))))
-      ((EtsCmdUpdateCounter key delta from ref dl)
-       (if (ets-expired-p dl)
-         (ets-shard-loop data)
-         (let ((res (ets-counter-add (get-or data key nil) delta)))
-           (if (symbolp res)
-             (progn
-               (send from (EtsReplyErr ref res))
-               (ets-shard-loop data))
-             (let (((new-val i64) res))
-               (send from (EtsReplyInt ref new-val))
-               (ets-shard-loop (put data key (str new-val))))))))
-      ((EtsCmdSize from ref dl)
-       (if (ets-expired-p dl) nil (send from (EtsReplyInt ref (len data))))
-       (ets-shard-loop data))
-      ((EtsCmdKeys from ref dl)
-       (if (ets-expired-p dl) nil (send from (EtsReplyKeys ref (map-keys data))))
-       (ets-shard-loop data))
-      ((EtsCmdGetMany keys from ref dl)
-       (if (ets-expired-p dl) nil (send from (EtsReplyMany ref (ets-read-entries data keys nil))))
-       (ets-shard-loop data))
-      ((EtsCmdPutMany entries from ref dl)
-       (if (ets-expired-p dl)
-         (ets-shard-loop data)
-         (let ((data1 (ets-write-entries data entries)))
-           (send from (EtsReplyOk ref))
-           (ets-shard-loop data1))))
-      ((EtsCmdStop) 'stopped)
-      (_ (ets-shard-loop data))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Table Construction
-  ;; ---------------------------------------------------------------------------
-
-  ;; Spawn n shard actors and collect their typed pids.
-  (def- ets-spawn-shards ((n i64) (acc (list (pid EtsShardCmd)))) -> (list (pid EtsShardCmd)) (!io !actors)
-    (if (fx<= n 0)
-      acc
-      (let (((p (pid EtsShardCmd)) (spawn (lambda () (ets-shard-loop (map))) nil)))
-        (ets-spawn-shards (fx- n 1) (cons p acc)))))
-
-  ;; Create a new sharded ETS table with at least 1 actor shard.
-  (def ets-new ((n-shards i64)) -> EtsTable (!io !actors)
-    (let* ((n (if (fx< n-shards 1) 1 n-shards))
-           (pids (ets-spawn-shards n nil)))
-      (make-etstable pids n)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Helpers
-  ;; ---------------------------------------------------------------------------
-
-  ;; Route a key to its shard actor pid.
-  (def- ets-shard-for ((tbl EtsTable) (key str)) -> (pid EtsShardCmd)
-    (nth (ets-hash-key key (etstable-n-shards tbl)) (etstable-shards tbl)))
 
   ;; Milliseconds a request may wait in a shard queue before it is dropped unapplied.
   (def- ets-timeout-ms () -> i64 10000)
 
-  ;; Absolute deadline for a new request.
+  ;; Absolute deadline for a new request in nanoseconds.
   (def- ets-deadline () -> i64 !io
     (fx+ (sys-time-ns) (fx* (ets-timeout-ms) 1000000)))
 
-  ;; Caller wait: the request deadline plus a grace period for a reply sent just before it.
+  ;; Caller wait: request deadline plus a 2 s grace period for replies sent just before expiry.
   (def- ets-wait-ms () -> i64
     (fx+ (ets-timeout-ms) 2000))
 
-  ;; Discard replies left over from earlier timed-out calls; calls are synchronous, so none are current.
-  (def- ets-flush-stale () -> bool !actors
-    (recv-match
-      ((EtsReplyOk _) (ets-flush-stale))
-      ((EtsReplyVal _ _) (ets-flush-stale))
-      ((EtsReplyBool _ _) (ets-flush-stale))
-      ((EtsReplyInt _ _) (ets-flush-stale))
-      ((EtsReplyKeys _ _) (ets-flush-stale))
-      ((EtsReplyMany _ _) (ets-flush-stale))
-      ((EtsReplyErr _ _) (ets-flush-stale))
-      ((:after 0) t)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Public API
-  ;; ---------------------------------------------------------------------------
-
-  ;; Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
-  (defmacro ets-key-rpc (tbl key command args reply field error-reply)
-    (let* ((guard '(fx= r2# ref#))
-           (pat (if field (list reply 'r2# field) (list reply 'r2#)))
-           (ok (list pat ':when guard (if field field t)))
-           (timeout (list (list ':after (list 'ets-wait-ms)) nil))
-           (clauses (if error-reply (list ok (list (list error-reply 'r2# '_) ':when guard nil) timeout)
-                      (list ok timeout))))
-      (list 'let (list (list 'sh# (list 'ets-shard-for tbl key)))
-        (list 'if '(not (__acr_rt_pid_alive sh#))
-          nil
-          (list 'progn (list 'ets-flush-stale)
-            (list 'let* (list (list (list 'me# (list 'pid 'EtsShardReply)) '(self)) '(ref# (ets-fresh-ref)))
-              (list 'send 'sh#
-                (cons command (cons key (append args (list 'me# 'ref# (list 'ets-deadline))))))
-              (cons 'recv-match clauses)))))))
-
-  ;; Insert or update a key-value pair in the sharded ETS table.
-  (def ets-put ((tbl EtsTable) (key str) (val str)) -> bool (!io !actors)
-    (ets-key-rpc tbl key EtsCmdPut (val) EtsReplyOk nil nil))
-
-  ;; Retrieve the value for a key, or nil if absent.
-  (def ets-get ((tbl EtsTable) (key str)) -> (? str) (!io !actors)
-    (ets-key-rpc tbl key EtsCmdGet () EtsReplyVal val nil))
-
-  ;; Check whether a key exists in the sharded ETS table.
-  (def ets-has ((tbl EtsTable) (key str)) -> bool (!io !actors)
-    (ets-key-rpc tbl key EtsCmdHas () EtsReplyBool flag nil))
-
-  ;; Delete a key from the sharded ETS table.
-  (def ets-del ((tbl EtsTable) (key str)) -> bool (!io !actors)
-    (ets-key-rpc tbl key EtsCmdDel () EtsReplyOk nil nil))
-
-  ;; Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
-  (def ets-update-counter ((tbl EtsTable) (key str) (delta i64)) -> (? i64) (!io !actors)
-    (ets-key-rpc tbl key EtsCmdUpdateCounter (delta) EtsReplyInt val EtsReplyErr))
-
-  ;; Group keys by shard; a read does not need to preserve input order.
-  (def- ets-group-keys ((keys (list str)) (n i64) (groups (map i64 (list str)))) -> (map i64 (list str))
-    (if (null keys)
-      groups
-      (let* ((key (car keys))
-             (idx (ets-hash-key key n)))
-        (ets-group-keys (cdr keys) n (put groups idx (cons key (get-or groups idx nil)))))))
-
-  ;; Accumulate writes in reverse input order. Reverse each group before sending.
-  (def- ets-group-entries ((entries (list (pair str str))) (n i64) (groups (map i64 (list (pair str str))))) -> (map i64 (list (pair str str)))
-    (if (null entries)
-      groups
-      (let* ((entry (car entries))
-             (idx (ets-hash-key (car entry) n)))
-        (ets-group-entries (cdr entries) n (put groups idx (cons entry (get-or groups idx nil)))))))
-
-  ;; Bound each wait against the same batch deadline with the scalar reply grace period.
+  ;; Remaining wait in milliseconds against deadline plus the 2 s reply grace period.
   (def- ets-batch-wait ((deadline i64)) -> i64 !io
     (let ((left (fx- (fx+ deadline 2000000000) (sys-time-ns))))
       (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1))))
 
-  ;; Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
-  (def- ets-send-reads ((shards (list (pid EtsShardCmd))) (idx i64) (groups (map i64 (list str)))
-                        (me (pid EtsShardReply)) (ref i64) (deadline i64)) -> bool !actors
-    (if (null shards)
-      t
-      (let ((keys (get-or groups idx nil)))
-        (cond
-          ((null keys) (ets-send-reads (cdr shards) (fx+ idx 1) groups me ref deadline))
-          ((not (__acr_rt_pid_alive (car shards))) nil)
-          (t
-           (send (car shards) (EtsCmdGetMany keys me ref deadline))
-           (ets-send-reads (cdr shards) (fx+ idx 1) groups me ref deadline))))))
+  ;; True when a request deadline has passed (no cached clock).
+  (def- ets-expired-p ((deadline i64)) -> bool !io
+    (and (fx> deadline 0) (fx> (sys-time-ns) deadline)))
 
-  ;; Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
-  (def- ets-send-writes ((shards (list (pid EtsShardCmd))) (idx i64) (groups (map i64 (list (pair str str))))
-                         (me (pid EtsShardReply)) (ref i64) (deadline i64)) -> bool !actors
-    (if (null shards)
-      t
-      (let ((entries (get-or groups idx nil)))
-        (cond
-          ((null entries) (ets-send-writes (cdr shards) (fx+ idx 1) groups me ref deadline))
-          ((not (__acr_rt_pid_alive (car shards))) nil)
-          (t
-           (send (car shards) (EtsCmdPutMany (reverse entries) me ref deadline))
-           (ets-send-writes (cdr shards) (fx+ idx 1) groups me ref deadline))))))
+  ;; Check request deadline reusing cached now-ns (> 0) when already fetched for TTL advancement.
+  (def- ets-expired-with-p ((deadline i64) (now-ns i64)) -> bool !io
+    (if (fx<= deadline 0)
+      nil
+      (let ((t-ns (if (fx> now-ns 0) now-ns (sys-time-ns))))
+        (fx> t-ns deadline))))
 
-  ;; Merge shard replies as they arrive, discarding partial read results on timeout.
-  (def- ets-await-reads ((n i64) (ref i64) (deadline i64) (acc (map str str))) -> (? (map str str)) (!io !actors)
-    (if (fx= n 0)
-      acc
-      (recv-match
-        ((EtsReplyMany r2 entries) :when (fx= r2 ref)
-         (ets-await-reads (fx- n 1) ref deadline (ets-write-entries acc entries)))
-        ((:after (ets-batch-wait deadline)) nil))))
+  ;; Overflow-safe absolute expiration tick (now-ms + ttl-ms, clamped to ets-fx-max).
+  (def- ets-calc-exp ((now-ms i64) (ttl-ms i64)) -> i64
+    (let ((mx (core/ets-fx-max)))
+      (if (fx> ttl-ms (fx- mx now-ms)) mx (fx+ now-ms ttl-ms))))
 
-  ;; Acknowledge success only after every destination shard completes its batch.
-  (def- ets-await-writes ((n i64) (ref i64) (deadline i64)) -> bool (!io !actors)
-    (if (fx= n 0)
-      t
-      (recv-match
-        ((EtsReplyOk r2) :when (fx= r2 ref) (ets-await-writes (fx- n 1) ref deadline))
-        ((:after (ets-batch-wait deadline)) nil))))
+  ;; Compute the shard-seeded 31-bit non-zero hash tag for key.
+  (def- str-hash ((meta &i64-vec) (key str)) -> i64
+    (core/hash-str31 (core/hash-str60-seeded key (core/strt-seed meta))))
 
-  ;; Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
-  (def ets-get-many ((tbl EtsTable) (keys (list str))) -> (? (map str str)) (!io !actors)
-    (if (null keys)
-      (map)
-      (let* ((groups (ets-group-keys keys (etstable-n-shards tbl) (map)))
-             (_flushed (ets-flush-stale))
-             (ref (ets-fresh-ref))
-             (deadline (ets-deadline)))
-        (if (ets-send-reads (etstable-shards tbl) 0 groups (self) ref deadline)
-          (ets-await-reads (len groups) ref deadline (map))
-          nil))))
+  ;; Validate at runtime that xs is a proper list of strings (guards decoded parse-lisp input).
+  (def- ets-valid-keys-p ((xs (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((not (pairp xs)) nil)
+      ((not (stringp (car xs))) nil)
+      (t
+       (let ((tl (cdr xs)))
+         (cond
+           ((null tl) t)
+           ((pairp tl) (ets-valid-keys-p tl))
+           (t nil))))))
 
-  ;; Write independently across shards; last duplicate wins. Failure may leave partial writes.
-  (def ets-put-many ((tbl EtsTable) (entries (list (pair str str)))) -> bool (!io !actors)
+  ;; Validate at runtime that xs is a proper list of (str . str) pairs (guards decoded parse-lisp input).
+  (def- ets-valid-entries-p ((xs (list (pair str str)))) -> bool
+    (cond
+      ((null xs) t)
+      ((not (pairp xs)) nil)
+      (t
+       (let ((e (car xs)))
+         (if (not (and (pairp e) (stringp (car e)) (stringp (cdr e))))
+           nil
+           (let ((tl (cdr xs)))
+             (cond
+               ((null tl) t)
+               ((pairp tl) (ets-valid-entries-p tl))
+               (t nil))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; String Shard Fast Mode (Hybrid Slab + Zero-Copy Side Arena + Auto-Shrink)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shrink meta and/or slab in fast mode after deletion if occupancy fell below hysteresis thresholds.
+  (def- str-fast-shrink-core ((meta !i64-vec) (slab !u8-vec)
+                              (bigs (!vec str)) (bfree !i32-vec)) -> sym (!io !actors)
+    (let (((m1 !i64-vec) (if (core/strt-should-shrink-meta-p meta)
+                           (core/strt-meta-resize-copy meta (core/strt-shrink-meta-target meta))
+                           meta)))
+      (if (core/strt-should-shrink-slab-p m1 slab)
+        (let* (((ns !u8-vec) (core/strt-shrink-slab m1 slab))
+               ((m2 !i64-vec) (core/strt-compact-meta m1 slab)))
+          (ets-shard-loop-fast m2 ns bigs bfree))
+        (ets-shard-loop-fast m1 slab bigs bfree))))
+
+  ;; Reclaim empty side bigs vector if big-live hit 0, then check meta/slab shrink in fast mode.
+  (def- str-fast-maybe-shrink ((meta !i64-vec) (slab !u8-vec)
+                               (bigs (!vec str)) (bfree !i32-vec)) -> sym (!io !actors)
+    (if (core/strt-should-reset-bigs-p meta bigs)
+      (str-fast-shrink-core (core/strt-meta-reset-bigs meta) slab (vec-make 0 "") (i32-vec-make 0 0))
+      (str-fast-shrink-core meta slab bigs bfree)))
+
+  ;; Append inline (<1 KiB) string entry into slab (compact at 1.25x or grow at 1.5x if full), then loop.
+  (def- str-fast-write-inline ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                               (s i64) (key str) (val str) (h31 i64)
+                               (old-bytes i64) (is-new bool)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (vl (len val))
+           (need (core/strt-entry-need kl vl)))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-entry slab u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta s h31 kl vl u need old-bytes is-new)))
+           (str-fast-maybe-shrink m1 s1 bigs bfree)))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot m0 s h31 kl vl u need old-bytes is-new)))
+           (str-fast-maybe-shrink m1 s1 bigs bfree)))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta s h31 kl vl u need old-bytes is-new)))
+           (str-fast-maybe-shrink m1 s1 bigs bfree))))))
+
+  ;; Append side-arena (>=1 KiB) entry [key][u32 vid] into slab after vid was placed in bigs, then loop.
+  (def- str-fast-write-side-slab ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                                  (s i64) (key str) (vid i64) (h31 i64)
+                                  (old-bytes i64) (is-new bool)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (need (core/strt-entry-need kl (core/strt-side-thresh))))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry slab u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta s h31 kl u need old-bytes is-new)))
+           (ets-shard-loop-fast m1 s1 bigs bfree)))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot m0 s h31 kl u need old-bytes is-new)))
+           (ets-shard-loop-fast m1 s1 bigs bfree)))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta s h31 kl u need old-bytes is-new)))
+           (ets-shard-loop-fast m1 s1 bigs bfree))))))
+
+  ;; Allocate a side-arena slot in bigs (reusing bfree or growing 1.5x) and write [key][u32 vid] in slab.
+  (def- str-fast-write-side ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                             (s i64) (key str) (val str) (h31 i64)
+                             (old-bytes i64) (is-new bool)) -> sym (!io !actors)
+    (let ((bfl (core/strt-bfree-len meta)))
+      (if (fx> bfl 0)
+        (let* ((vid (i32-vec-ref bfree (fx- bfl 1)))
+               ((b1 (!vec str)) (vec-set bigs vid val))
+               ((m0 !i64-vec) (core/strt-meta-alloc-big meta t)))
+          (str-fast-write-side-slab m0 slab b1 bfree s key vid h31 old-bytes is-new))
+        (let ((vid (core/strt-big-len meta))
+              (bcap (vec-len bigs)))
+          (if (fx< vid bcap)
+            (let* (((b1 (!vec str)) (vec-set bigs vid val))
+                   ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+              (str-fast-write-side-slab m0 slab b1 bfree s key vid h31 old-bytes is-new))
+            (let* (((nb (!vec str)) (core/strt-grow-bigs bigs))
+                   (ncap (vec-len nb))
+                   ((nbf !i32-vec) (core/strt-grow-bfree bfree 0 ncap))
+                   ((b1 (!vec str)) (vec-set nb vid val))
+                   ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+              (str-fast-write-side-slab m0 slab b1 nbf s key vid h31 old-bytes is-new)))))))
+
+  ;; Execute non-TTL string put: zero-copy side arena for >=1 KiB, compact slab for <1 KiB, atomic cap check.
+  (def- str-fast-put ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                      (key str) (val str) (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((h31 (str-hash meta key))
+           (r (core/strt-find-slot meta slab key h31))
+           (kl (len key))
+           (vl (len val))
+           (is-big (fx>= vl (core/strt-side-thresh)))
+           (old-vid (if (fx>= r 0) (core/strt-slot-side-vid meta slab r) -1)))
+      (cond
+        ;; Large -> Large: zero-copy in-place overwrite inside bigs[old-vid]!
+        ((and (fx>= old-vid 0) is-big)
+         (send from (EtsReplyOk ref))
+         (ets-shard-loop-fast meta slab (vec-set bigs old-vid val) bfree))
+        ;; Small -> Small in-place overwrite inside slab!
+        ((and (fx>= r 0) (core/strt-slot-inplace-ok-p meta r vl))
+         (send from (EtsReplyOk ref))
+         (let* (((s1 !u8-vec) (core/strt-write-slab-val-inplace meta slab r val))
+                ((m1 !i64-vec) (core/strt-meta-update-inplace meta r h31 vl)))
+           (ets-shard-loop-fast m1 s1 bigs bfree)))
+        ;; Atomic capacity pre-check BEFORE acknowledging Ok
+        ((or (and (fx< r 0) (core/strt-needs-grow-p meta) (not (core/strt-can-grow-meta-p meta)))
+             (and is-big (not (core/strt-can-alloc-big-p meta)))
+             (not (core/strt-can-fit-slab-p meta slab (core/strt-entry-need kl vl))))
+         (send from (EtsReplyErr ref 'capacity))
+         (ets-shard-loop-fast meta slab bigs bfree))
+        ;; Existing Large -> Small: clear bigs[old-vid] -> "" for GC, push onto bfree, write small in slab
+        ((fx>= old-vid 0)
+         (send from (EtsReplyOk ref))
+         (let* ((ob (core/strt-slot-entry-bytes meta slab r))
+                (bfl (core/strt-bfree-len meta))
+                ((b1 (!vec str)) (vec-set bigs old-vid ""))
+                ((bf1 !i32-vec) (i32-vec-set bfree bfl old-vid))
+                ((m0 !i64-vec) (core/strt-meta-free-big meta)))
+           (str-fast-write-inline m0 slab b1 bf1 r key val h31 ob nil)))
+        ;; Existing Small -> Large or Larger Small
+        ((fx>= r 0)
+         (send from (EtsReplyOk ref))
+         (let ((ob (core/strt-slot-entry-bytes meta slab r)))
+           (if is-big
+             (str-fast-write-side meta slab bigs bfree r key val h31 ob nil)
+             (str-fast-write-inline meta slab bigs bfree r key val h31 ob nil))))
+        ;; New key requiring 2x meta grow
+        ((core/strt-needs-grow-p meta)
+         (send from (EtsReplyOk ref))
+         (let* (((m1 !i64-vec) (core/strt-meta-grow-copy meta))
+                (s2 (fx- -1 (core/strt-find-slot m1 slab key h31))))
+           (if is-big
+             (str-fast-write-side m1 slab bigs bfree s2 key val h31 0 t)
+             (str-fast-write-inline m1 slab bigs bfree s2 key val h31 0 t))))
+        ;; New key without grow
+        (t
+         (send from (EtsReplyOk ref))
+         (let ((s2 (fx- -1 r)))
+           (if is-big
+             (str-fast-write-side meta slab bigs bfree s2 key val h31 0 t)
+             (str-fast-write-inline meta slab bigs bfree s2 key val h31 0 t)))))))
+
+  ;; Execute non-TTL string counter update atomically with capacity pre-check and loop.
+  (def- str-fast-counter ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                          (key str) (delta i64) (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((h31 (str-hash meta key))
+           (r (core/strt-find-slot meta slab key h31))
+           (cur-text (if (fx>= r 0) (core/strt-slot-val-at meta slab bigs r) nil))
+           (res (core/ets-counter-add cur-text delta)))
+      (if (symbolp res)
+        (progn
+          (send from (EtsReplyErr ref res))
+          (ets-shard-loop-fast meta slab bigs bfree))
+        (let* (((nv i64) res)
+               (ns (str nv))
+               (kl (len key))
+               (vl (len ns))
+               (old-vid (if (fx>= r 0) (core/strt-slot-side-vid meta slab r) -1)))
+          (cond
+            ((and (fx>= r 0) (core/strt-slot-inplace-ok-p meta r vl))
+             (send from (EtsReplyInt ref nv))
+             (let* (((s1 !u8-vec) (core/strt-write-slab-val-inplace meta slab r ns))
+                    ((m1 !i64-vec) (core/strt-meta-update-inplace meta r h31 vl)))
+               (ets-shard-loop-fast m1 s1 bigs bfree)))
+            ((or (and (fx< r 0) (core/strt-needs-grow-p meta) (not (core/strt-can-grow-meta-p meta)))
+                 (not (core/strt-can-fit-slab-p meta slab (core/strt-entry-need kl vl))))
+             (send from (EtsReplyErr ref 'capacity))
+             (ets-shard-loop-fast meta slab bigs bfree))
+            ((fx>= old-vid 0)
+             (send from (EtsReplyInt ref nv))
+             (let* ((ob (core/strt-slot-entry-bytes meta slab r))
+                    (bfl (core/strt-bfree-len meta))
+                    ((b1 (!vec str)) (vec-set bigs old-vid ""))
+                    ((bf1 !i32-vec) (i32-vec-set bfree bfl old-vid))
+                    ((m0 !i64-vec) (core/strt-meta-free-big meta)))
+               (str-fast-write-inline m0 slab b1 bf1 r key ns h31 ob nil)))
+            ((fx>= r 0)
+             (send from (EtsReplyInt ref nv))
+             (let ((ob (core/strt-slot-entry-bytes meta slab r)))
+               (str-fast-write-inline meta slab bigs bfree r key ns h31 ob nil)))
+            ((core/strt-needs-grow-p meta)
+             (send from (EtsReplyInt ref nv))
+             (let* (((m1 !i64-vec) (core/strt-meta-grow-copy meta))
+                    (s2 (fx- -1 (core/strt-find-slot m1 slab key h31))))
+               (str-fast-write-inline m1 slab bigs bfree s2 key ns h31 0 t)))
+            (t
+             (send from (EtsReplyInt ref nv))
+             (str-fast-write-inline meta slab bigs bfree (fx- -1 r) key ns h31 0 t)))))))
+
+  ;; Delete string key in fast mode, releasing any side large value and auto-shrinking sparse arenas.
+  (def- str-fast-del ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                      (key str) (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let ((hole (core/strt-find-slot meta slab key (str-hash meta key))))
+      (send from (EtsReplyOk ref))
+      (if (fx< hole 0)
+        (ets-shard-loop-fast meta slab bigs bfree)
+        (let ((vid (core/strt-slot-side-vid meta slab hole)))
+          (if (fx>= vid 0)
+            (let* ((bfl (core/strt-bfree-len meta))
+                   ((b1 (!vec str)) (vec-set bigs vid ""))
+                   ((bf1 !i32-vec) (i32-vec-set bfree bfl vid))
+                   ((m0 !i64-vec) (core/strt-meta-free-big meta))
+                   ((m1 !i64-vec) (core/strt-del-slot m0 slab hole)))
+              (str-fast-maybe-shrink m1 slab b1 bf1))
+            (str-fast-maybe-shrink (core/strt-del-slot meta slab hole) slab bigs bfree))))))
+
+  ;; Write one side-val batch item in fast mode into slab and continue batch.
+  (def- str-fast-pm-side-slab ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                               (slot i64) (key str) (vid i64) (h31 i64) (ob i64) (is-new bool)
+                               (rest (list (pair str str))) (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (need (core/strt-entry-need kl (core/strt-side-thresh))))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry slab u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta slot h31 kl u need ob is-new)))
+           (str-fast-put-many m1 s1 bigs bfree rest from ref)))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot m0 slot h31 kl u need ob is-new)))
+           (str-fast-put-many m1 s1 bigs bfree rest from ref)))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta slot h31 kl u need ob is-new)))
+           (str-fast-put-many m1 s1 bigs bfree rest from ref))))))
+
+  ;; Write one inline batch item in fast mode into slab and continue batch.
+  (def- str-fast-pm-inline ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                            (slot i64) (key str) (val str) (h31 i64) (ob i64) (is-new bool)
+                            (rest (list (pair str str))) (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (vl (len val))
+           (need (core/strt-entry-need kl vl)))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-entry slab u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta slot h31 kl vl u need ob is-new)))
+           (str-fast-put-many m1 s1 bigs bfree rest from ref)))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot m0 slot h31 kl vl u need ob is-new)))
+           (str-fast-put-many m1 s1 bigs bfree rest from ref)))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta slot h31 kl vl u need ob is-new)))
+           (str-fast-put-many m1 s1 bigs bfree rest from ref))))))
+
+  ;; Apply one validated ordered batch of string writes in non-TTL fast mode, then reply Ok.
+  (def- str-fast-put-many ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                           (entries (list (pair str str)))
+                           (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
     (if (null entries)
+      (progn
+        (send from (EtsReplyOk ref))
+        (str-fast-maybe-shrink meta slab bigs bfree))
+      (let* ((entry (car entries))
+             (rest (cdr entries))
+             (key (car entry))
+             (val (cdr entry))
+             (kl (len key))
+             (vl (len val))
+             (is-big (fx>= vl (core/strt-side-thresh)))
+             (h31 (str-hash meta key))
+             (r (core/strt-find-slot meta slab key h31))
+             (old-vid (if (fx>= r 0) (core/strt-slot-side-vid meta slab r) -1)))
+        (cond
+          ((and (fx>= old-vid 0) is-big)
+           (str-fast-put-many meta slab (vec-set bigs old-vid val) bfree rest from ref))
+          ((and (fx>= r 0) (core/strt-slot-inplace-ok-p meta r vl))
+           (let* (((s1 !u8-vec) (core/strt-write-slab-val-inplace meta slab r val))
+                  ((m1 !i64-vec) (core/strt-meta-update-inplace meta r h31 vl)))
+             (str-fast-put-many m1 s1 bigs bfree rest from ref)))
+          ((and (fx< r 0) (core/strt-needs-grow-p meta))
+           (if (not (core/strt-can-grow-meta-p meta))
+             (progn
+               (send from (EtsReplyErr ref 'capacity))
+               (ets-shard-loop-fast meta slab bigs bfree))
+             (str-fast-put-many (core/strt-meta-grow-copy meta) slab bigs bfree entries from ref)))
+          ((or (and is-big (not (core/strt-can-alloc-big-p meta)))
+               (not (core/strt-can-fit-slab-p meta slab (core/strt-entry-need kl vl))))
+           (send from (EtsReplyErr ref 'capacity))
+           (ets-shard-loop-fast meta slab bigs bfree))
+          ((fx>= old-vid 0)
+           (let* ((ob (core/strt-slot-entry-bytes meta slab r))
+                  (bfl (core/strt-bfree-len meta))
+                  ((b1 (!vec str)) (vec-set bigs old-vid ""))
+                  ((bf1 !i32-vec) (i32-vec-set bfree bfl old-vid))
+                  ((m0 !i64-vec) (core/strt-meta-free-big meta)))
+             (str-fast-pm-inline m0 slab b1 bf1 r key val h31 ob nil rest from ref)))
+          (is-big
+           (let* ((is-new (fx< r 0))
+                  (slot (if is-new (fx- -1 r) r))
+                  (ob (if is-new 0 (core/strt-slot-entry-bytes meta slab slot)))
+                  (bfl (core/strt-bfree-len meta)))
+             (if (fx> bfl 0)
+               (let* ((vid (i32-vec-ref bfree (fx- bfl 1)))
+                      ((b1 (!vec str)) (vec-set bigs vid val))
+                      ((m0 !i64-vec) (core/strt-meta-alloc-big meta t)))
+                 (str-fast-pm-side-slab m0 slab b1 bfree slot key vid h31 ob is-new rest from ref))
+               (let ((vid (core/strt-big-len meta))
+                     (bcap (vec-len bigs)))
+                 (if (fx< vid bcap)
+                   (let* (((b1 (!vec str)) (vec-set bigs vid val))
+                          ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+                     (str-fast-pm-side-slab m0 slab b1 bfree slot key vid h31 ob is-new rest from ref))
+                   (let* (((nb (!vec str)) (core/strt-grow-bigs bigs))
+                          (ncap (vec-len nb))
+                          ((nbf !i32-vec) (core/strt-grow-bfree bfree 0 ncap))
+                          ((b1 (!vec str)) (vec-set nb vid val))
+                          ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+                     (str-fast-pm-side-slab m0 slab b1 nbf slot key vid h31 ob is-new rest from ref)))))))
+          (t
+           (let* ((is-new (fx< r 0))
+                  (slot (if is-new (fx- -1 r) r))
+                  (ob (if is-new 0 (core/strt-slot-entry-bytes meta slab slot))))
+             (str-fast-pm-inline meta slab bigs bfree slot key val h31 ob is-new rest from ref)))))))
+
+  ;; Zero-TTL-overhead string shard TCO loop; promotes seamlessly to TTL mode on first EtsCmdPutTtl.
+  (def- ets-shard-loop-fast ((meta !i64-vec) (slab !u8-vec)
+                              (bigs (!vec str)) (bfree !i32-vec)) -> sym (!io !actors)
+    (recv-match
+      ((EtsCmdGet key from ref dl)
+       (cond
+         ((ets-expired-p dl) nil)
+         ((not (stringp key)) (send from (EtsReplyErr ref 'badarg)))
+         (t (send from (EtsReplyVal ref (core/strt-get meta slab bigs key (str-hash meta key))))))
+       (ets-shard-loop-fast meta slab bigs bfree))
+      ((EtsCmdPut key val from ref dl)
+       (cond
+         ((ets-expired-p dl) (ets-shard-loop-fast meta slab bigs bfree))
+         ((not (and (stringp key) (stringp val)))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-fast meta slab bigs bfree))
+         (t (str-fast-put meta slab bigs bfree key val from ref))))
+      ((EtsCmdHas key from ref dl)
+       (cond
+         ((ets-expired-p dl) nil)
+         ((not (stringp key)) (send from (EtsReplyErr ref 'badarg)))
+         (t (send from (EtsReplyBool ref (core/strt-has meta slab key (str-hash meta key))))))
+       (ets-shard-loop-fast meta slab bigs bfree))
+      ((EtsCmdDel key from ref dl)
+       (cond
+         ((ets-expired-p dl) (ets-shard-loop-fast meta slab bigs bfree))
+         ((not (stringp key))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-fast meta slab bigs bfree))
+         (t (str-fast-del meta slab bigs bfree key from ref))))
+      ((EtsCmdPutMany entries from ref dl)
+       (cond
+         ((ets-expired-p dl) (ets-shard-loop-fast meta slab bigs bfree))
+         ((not (ets-valid-entries-p entries))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-fast meta slab bigs bfree))
+         (t (str-fast-put-many meta slab bigs bfree entries from ref))))
+      ((EtsCmdGetMany keys from ref dl)
+       (cond
+         ((ets-expired-p dl) nil)
+         ((not (ets-valid-keys-p keys)) (send from (EtsReplyErr ref 'badarg)))
+         (t (send from (EtsReplyMany ref (core/strt-read-many meta slab bigs keys nil)))))
+       (ets-shard-loop-fast meta slab bigs bfree))
+      ((EtsCmdUpdateCounter key delta from ref dl)
+       (cond
+         ((ets-expired-p dl) (ets-shard-loop-fast meta slab bigs bfree))
+         ((not (stringp key))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-fast meta slab bigs bfree))
+         (t (str-fast-counter meta slab bigs bfree key delta from ref))))
+      ((EtsCmdSize from ref dl)
+       (if (ets-expired-p dl) nil (send from (EtsReplyInt ref (core/strt-size meta))))
+       (ets-shard-loop-fast meta slab bigs bfree))
+      ((EtsCmdKeys from ref dl)
+       (if (ets-expired-p dl) nil (send from (EtsReplyKeys ref (core/strt-keys meta slab))))
+       (ets-shard-loop-fast meta slab bigs bfree))
+      ((EtsCmdTtl key from ref dl)
+       (cond
+         ((ets-expired-p dl) nil)
+         ((not (stringp key)) (send from (EtsReplyErr ref 'badarg)))
+         (t
+          (let ((hit (core/strt-has meta slab key (str-hash meta key))))
+            (send from (EtsReplyInt ref (if hit -1 -2))))))
+       (ets-shard-loop-fast meta slab bigs bfree))
+      ((EtsCmdExpireNow from ref dl)
+       (if (ets-expired-p dl) nil (send from (EtsReplyInt ref 0)))
+       (ets-shard-loop-fast meta slab bigs bfree))
+      ((EtsCmdPutTtl key val ttl-ms from ref dl)
+        (cond
+          ((ets-expired-p dl) (ets-shard-loop-fast meta slab bigs bfree))
+          ((not (and (stringp key) (stringp val)))
+           (send from (EtsReplyErr ref 'badarg))
+           (ets-shard-loop-fast meta slab bigs bfree))
+          ((fx<= ttl-ms 0) (str-fast-del meta slab bigs bfree key from ref))
+          (t
+           (let* ((nms (fx/ (sys-time-ns) 1000000))
+                  (cap (core/strt-cap meta)))
+             (str-ttl-put meta slab bigs bfree (i32-vec-make cap -1) (wh/wheel-new nms 16)
+               key val t (ets-calc-exp nms ttl-ms) from ref)))))
+      ((EtsCmdStop) 'stopped)
+      (_ (ets-shard-loop-fast meta slab bigs bfree))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; String Shard TTL Mode (Hybrid Slab + Side Arena + O(1) Wheel + Auto-Shrink)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shrink meta (remapping tn/w) and/or slab in TTL mode if occupancy fell below hysteresis thresholds.
+  (def- str-ttl-shrink-core ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                             (tn !i32-vec) (w !i64-vec)) -> sym (!io !actors)
+    (cond
+      ((core/strt-should-shrink-meta-p meta)
+       (let* ((ocap (core/strt-cap meta))
+              (ncap (core/strt-shrink-meta-target meta))
+              ((nm !i64-vec) (core/strt-meta-resize-copy meta ncap))
+              ((ntn !i32-vec) (core/strt-remap-tnodes meta nm tn (i32-vec-make ncap -1) 0 ocap))
+              ((nw !i64-vec) (core/strt-remap-wheel meta nm tn w 0 ocap)))
+         (if (core/strt-should-shrink-slab-p nm slab)
+           (let* (((ns !u8-vec) (core/strt-shrink-slab nm slab))
+                  ((nm2 !i64-vec) (core/strt-compact-meta nm slab)))
+             (ets-shard-loop-ttl nm2 ns bigs bfree ntn nw))
+           (ets-shard-loop-ttl nm slab bigs bfree ntn nw))))
+      ((core/strt-should-shrink-slab-p meta slab)
+       (let* (((ns !u8-vec) (core/strt-shrink-slab meta slab))
+              ((m2 !i64-vec) (core/strt-compact-meta meta slab)))
+         (ets-shard-loop-ttl m2 ns bigs bfree tn w)))
+      (t (ets-shard-loop-ttl meta slab bigs bfree tn w))))
+
+  ;; Reclaim empty side bigs vector if big-live hit 0, then check meta/slab shrink in TTL mode.
+  (def- str-ttl-maybe-shrink ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                              (tn !i32-vec) (w !i64-vec)) -> sym (!io !actors)
+    (if (core/strt-should-reset-bigs-p meta bigs)
+      (str-ttl-shrink-core (core/strt-meta-reset-bigs meta) slab (vec-make 0 "") (i32-vec-make 0 0) tn w)
+      (str-ttl-shrink-core meta slab bigs bfree tn w)))
+
+  ;; After draining expired TTL entries, shrink sparse arenas before dispatching cmd.
+  (def- str-ttl-drain-done ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                            (tn !i32-vec) (w !i64-vec) (cmd EtsShardCmd)
+                            (now-ns i64) (now-ms i64) (evicted i64)) -> sym (!io !actors)
+    (let* ((rst (core/strt-should-reset-bigs-p meta bigs))
+           ((m0 !i64-vec) (if rst (core/strt-meta-reset-bigs meta) meta))
+           ((b0 (!vec str)) (if rst (vec-make 0 "") bigs))
+           ((bf0 !i32-vec) (if rst (i32-vec-make 0 0) bfree)))
+      (cond
+        ((core/strt-should-shrink-meta-p m0)
+         (let* ((ocap (core/strt-cap m0))
+                (ncap (core/strt-shrink-meta-target m0))
+                ((nm !i64-vec) (core/strt-meta-resize-copy m0 ncap))
+                ((ntn !i32-vec) (core/strt-remap-tnodes m0 nm tn (i32-vec-make ncap -1) 0 ocap))
+                ((nw !i64-vec) (core/strt-remap-wheel m0 nm tn w 0 ocap)))
+           (if (core/strt-should-shrink-slab-p nm slab)
+             (let* (((ns !u8-vec) (core/strt-shrink-slab nm slab))
+                    ((nm2 !i64-vec) (core/strt-compact-meta nm slab)))
+               (str-ttl-dispatch nm2 ns b0 bf0 ntn nw cmd now-ns now-ms evicted))
+             (str-ttl-dispatch nm slab b0 bf0 ntn nw cmd now-ns now-ms evicted))))
+        ((core/strt-should-shrink-slab-p m0 slab)
+         (let* (((ns !u8-vec) (core/strt-shrink-slab m0 slab))
+                ((m2 !i64-vec) (core/strt-compact-meta m0 slab)))
+           (str-ttl-dispatch m2 ns b0 bf0 tn w cmd now-ns now-ms evicted)))
+        (t (str-ttl-dispatch m0 slab b0 bf0 tn w cmd now-ns now-ms evicted)))))
+
+  ;; Drain all due entries from wheel W-EXP-HEAD via 3-pass backward-shift (freeing side bigs), then dispatch.
+  (def- str-ttl-drain ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                       (tn !i32-vec) (w !i64-vec) (cmd EtsShardCmd)
+                       (now-ns i64) (now-ms i64) (evicted i64)) -> sym (!io !actors)
+    (if (fx< (wh/wheel-exp-head w) 0)
+      (str-ttl-drain-done meta slab bigs bfree tn w cmd now-ns now-ms evicted)
+      (let* (((w1 !i64-vec) (wh/wheel-pop-expired w))
+             (hole (wh/wheel-ret0 w1)))
+        (if (or (fx< hole 0) (fx>= hole (core/strt-cap meta)))
+          (str-ttl-drain meta slab bigs bfree tn w1 cmd now-ns now-ms evicted)
+          (let* ((vid (core/strt-slot-side-vid meta slab hole))
+                 ((tn0 !i32-vec) (i32-vec-set tn hole -1))
+                 ((w2 !i64-vec) (core/strt-shift-wheel meta tn0 w1 hole))
+                 ((tn1 !i32-vec) (core/strt-shift-tnodes meta tn0 hole)))
+            (if (fx>= vid 0)
+              (let* ((bfl (core/strt-bfree-len meta))
+                     ((b1 (!vec str)) (vec-set bigs vid ""))
+                     ((bf1 !i32-vec) (i32-vec-set bfree bfl vid))
+                     ((m0 !i64-vec) (core/strt-meta-free-big meta))
+                     ((m1 !i64-vec) (core/strt-del-slot m0 slab hole)))
+                (str-ttl-drain m1 slab b1 bf1 tn1 w2 cmd now-ns now-ms (fx+ evicted 1)))
+              (str-ttl-drain (core/strt-del-slot meta slab hole) slab bigs bfree
+                tn1 w2 cmd now-ns now-ms (fx+ evicted 1))))))))
+
+  ;; Schedule or cancel wheel node for slot s after a TTL-mode string write, then loop.
+  (def- str-ttl-finish-link ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                             (tn !i32-vec) (w !i64-vec) (s i64) (with-ttl bool) (exp-ms i64)) -> sym (!io !actors)
+    (let ((old-nid (i32-vec-ref tn s)))
+      (cond
+        (with-ttl
+         (let* (((w1 !i64-vec) (wh/wheel-schedule w old-nid s exp-ms))
+                ((tn1 !i32-vec) (i32-vec-set tn s (wh/wheel-ret0 w1))))
+           (str-ttl-maybe-shrink meta slab bigs bfree tn1 w1)))
+        ((fx>= old-nid 0)
+         (let* (((w1 !i64-vec) (wh/wheel-cancel w old-nid))
+                ((tn1 !i32-vec) (i32-vec-set tn s -1)))
+           (str-ttl-maybe-shrink meta slab bigs bfree tn1 w1)))
+        (t (str-ttl-maybe-shrink meta slab bigs bfree tn w)))))
+
+  ;; Append inline string entry in TTL mode and finish wheel scheduling (or preserve TTL for counters).
+  (def- str-ttl-write-inline ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                              (tn !i32-vec) (w !i64-vec) (s i64) (key str) (val str) (h31 i64)
+                              (old-bytes i64) (is-new bool) (with-ttl bool) (exp-ms i64)
+                              (preserve-ttl bool)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (vl (len val))
+           (need (core/strt-entry-need kl vl)))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-entry slab u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta s h31 kl vl u need old-bytes is-new)))
+           (if preserve-ttl (str-ttl-maybe-shrink m1 s1 bigs bfree tn w)
+             (str-ttl-finish-link m1 s1 bigs bfree tn w s with-ttl exp-ms))))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot m0 s h31 kl vl u need old-bytes is-new)))
+           (if preserve-ttl (str-ttl-maybe-shrink m1 s1 bigs bfree tn w)
+             (str-ttl-finish-link m1 s1 bigs bfree tn w s with-ttl exp-ms))))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta s h31 kl vl u need old-bytes is-new)))
+           (if preserve-ttl (str-ttl-maybe-shrink m1 s1 bigs bfree tn w)
+             (str-ttl-finish-link m1 s1 bigs bfree tn w s with-ttl exp-ms)))))))
+
+  ;; Append side-arena (>=1 KiB) entry [key][u32 vid] into slab in TTL mode, then finish wheel link.
+  (def- str-ttl-write-side-slab ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                                 (tn !i32-vec) (w !i64-vec) (s i64) (key str) (vid i64) (h31 i64)
+                                 (old-bytes i64) (is-new bool) (with-ttl bool) (exp-ms i64)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (need (core/strt-entry-need kl (core/strt-side-thresh))))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry slab u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta s h31 kl u need old-bytes is-new)))
+           (str-ttl-finish-link m1 s1 bigs bfree tn w s with-ttl exp-ms)))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot m0 s h31 kl u need old-bytes is-new)))
+           (str-ttl-finish-link m1 s1 bigs bfree tn w s with-ttl exp-ms)))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta s h31 kl u need old-bytes is-new)))
+           (str-ttl-finish-link m1 s1 bigs bfree tn w s with-ttl exp-ms))))))
+
+  ;; Allocate a side-arena slot in TTL mode and write [key][u32 vid] into slab.
+  (def- str-ttl-write-side ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                            (tn !i32-vec) (w !i64-vec) (s i64) (key str) (val str) (h31 i64)
+                            (old-bytes i64) (is-new bool) (with-ttl bool) (exp-ms i64)) -> sym (!io !actors)
+    (let ((bfl (core/strt-bfree-len meta)))
+      (if (fx> bfl 0)
+        (let* ((vid (i32-vec-ref bfree (fx- bfl 1)))
+               ((b1 (!vec str)) (vec-set bigs vid val))
+               ((m0 !i64-vec) (core/strt-meta-alloc-big meta t)))
+          (str-ttl-write-side-slab m0 slab b1 bfree tn w s key vid h31 old-bytes is-new with-ttl exp-ms))
+        (let ((vid (core/strt-big-len meta))
+              (bcap (vec-len bigs)))
+          (if (fx< vid bcap)
+            (let* (((b1 (!vec str)) (vec-set bigs vid val))
+                   ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+              (str-ttl-write-side-slab m0 slab b1 bfree tn w s key vid h31 old-bytes is-new with-ttl exp-ms))
+            (let* (((nb (!vec str)) (core/strt-grow-bigs bigs))
+                   (ncap (vec-len nb))
+                   ((nbf !i32-vec) (core/strt-grow-bfree bfree 0 ncap))
+                   ((b1 (!vec str)) (vec-set nb vid val))
+                   ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+              (str-ttl-write-side-slab m0 slab b1 nbf tn w s key vid h31 old-bytes is-new with-ttl exp-ms)))))))
+
+  ;; Put or put-ttl in TTL mode with atomic capacity pre-check, zero-copy side arena, and 2x growth/remap.
+  (def- str-ttl-put ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                     (tn !i32-vec) (w !i64-vec) (key str) (val str) (with-ttl bool) (exp-ms i64)
+                     (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((h31 (str-hash meta key))
+           (r (core/strt-find-slot meta slab key h31))
+           (kl (len key))
+           (vl (len val))
+           (is-big (fx>= vl (core/strt-side-thresh)))
+           (old-vid (if (fx>= r 0) (core/strt-slot-side-vid meta slab r) -1))
+           (needs-wn (and with-ttl (or (fx< r 0) (fx< (i32-vec-ref tn r) 0))))
+           (inpl (and (fx>= r 0) (core/strt-slot-inplace-ok-p meta r vl))))
+      (cond
+        ((and needs-wn (not (wh/wheel-can-alloc-p w)))
+         (send from (EtsReplyErr ref 'capacity))
+         (ets-shard-loop-ttl meta slab bigs bfree tn w))
+        ((and (fx>= old-vid 0) is-big)
+         (send from (EtsReplyOk ref))
+         (str-ttl-finish-link meta slab (vec-set bigs old-vid val) bfree tn w r with-ttl exp-ms))
+        (inpl
+         (send from (EtsReplyOk ref))
+         (let* (((s1 !u8-vec) (core/strt-write-slab-val-inplace meta slab r val))
+                ((m1 !i64-vec) (core/strt-meta-update-inplace meta r h31 vl)))
+           (str-ttl-finish-link m1 s1 bigs bfree tn w r with-ttl exp-ms)))
+        ((or (and (fx< r 0) (core/strt-needs-grow-p meta) (not (core/strt-can-grow-meta-p meta)))
+             (and is-big (not (core/strt-can-alloc-big-p meta)))
+             (not (core/strt-can-fit-slab-p meta slab (core/strt-entry-need kl vl))))
+         (send from (EtsReplyErr ref 'capacity))
+         (ets-shard-loop-ttl meta slab bigs bfree tn w))
+        ((fx>= old-vid 0)
+         (send from (EtsReplyOk ref))
+         (let* ((ob (core/strt-slot-entry-bytes meta slab r))
+                (bfl (core/strt-bfree-len meta))
+                ((b1 (!vec str)) (vec-set bigs old-vid ""))
+                ((bf1 !i32-vec) (i32-vec-set bfree bfl old-vid))
+                ((m0 !i64-vec) (core/strt-meta-free-big meta)))
+           (str-ttl-write-inline m0 slab b1 bf1 tn w r key val h31 ob nil with-ttl exp-ms nil)))
+        ((fx>= r 0)
+         (send from (EtsReplyOk ref))
+         (let ((ob (core/strt-slot-entry-bytes meta slab r)))
+           (if is-big
+             (str-ttl-write-side meta slab bigs bfree tn w r key val h31 ob nil with-ttl exp-ms)
+             (str-ttl-write-inline meta slab bigs bfree tn w r key val h31 ob nil with-ttl exp-ms nil))))
+        ((core/strt-needs-grow-p meta)
+         (send from (EtsReplyOk ref))
+         (let* ((ocap (core/strt-cap meta))
+                ((nm !i64-vec) (core/strt-meta-grow-copy meta))
+                (ncap (core/strt-cap nm))
+                ((ntn !i32-vec) (core/strt-remap-tnodes meta nm tn (i32-vec-make ncap -1) 0 ocap))
+                ((nw !i64-vec) (core/strt-remap-wheel meta nm tn w 0 ocap))
+                (s2 (fx- -1 (core/strt-find-slot nm slab key h31))))
+           (if is-big
+             (str-ttl-write-side nm slab bigs bfree ntn nw s2 key val h31 0 t with-ttl exp-ms)
+             (str-ttl-write-inline nm slab bigs bfree ntn nw s2 key val h31 0 t with-ttl exp-ms nil))))
+        (t
+         (send from (EtsReplyOk ref))
+         (let ((s2 (fx- -1 r)))
+           (if is-big
+             (str-ttl-write-side meta slab bigs bfree tn w s2 key val h31 0 t with-ttl exp-ms)
+             (str-ttl-write-inline meta slab bigs bfree tn w s2 key val h31 0 t with-ttl exp-ms nil)))))))
+
+  ;; Delete string key in TTL mode via 3-pass backward-shift, freeing any side value and shrinking if sparse.
+  (def- str-ttl-del ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                     (tn !i32-vec) (w !i64-vec) (key str)
+                     (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let ((hole (core/strt-find-slot meta slab key (str-hash meta key))))
+      (send from (EtsReplyOk ref))
+      (if (fx< hole 0)
+        (ets-shard-loop-ttl meta slab bigs bfree tn w)
+        (let* ((old-nid (i32-vec-ref tn hole))
+               (vid (core/strt-slot-side-vid meta slab hole))
+               ((w1 !i64-vec) (if (fx>= old-nid 0) (wh/wheel-cancel w old-nid) w))
+               ((tn0 !i32-vec) (i32-vec-set tn hole -1))
+               ((w2 !i64-vec) (core/strt-shift-wheel meta tn0 w1 hole))
+               ((tn1 !i32-vec) (core/strt-shift-tnodes meta tn0 hole)))
+          (if (fx>= vid 0)
+            (let* ((bfl (core/strt-bfree-len meta))
+                   ((b1 (!vec str)) (vec-set bigs vid ""))
+                   ((bf1 !i32-vec) (i32-vec-set bfree bfl vid))
+                   ((m0 !i64-vec) (core/strt-meta-free-big meta))
+                   ((m1 !i64-vec) (core/strt-del-slot m0 slab hole)))
+              (str-ttl-maybe-shrink m1 slab b1 bf1 tn1 w2))
+            (str-ttl-maybe-shrink (core/strt-del-slot meta slab hole) slab bigs bfree tn1 w2))))))
+
+  ;; Update counter in TTL mode with capacity pre-check, preserving any existing TTL on live keys.
+  (def- str-ttl-counter ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                         (tn !i32-vec) (w !i64-vec) (key str) (delta i64)
+                         (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((h31 (str-hash meta key))
+           (r (core/strt-find-slot meta slab key h31))
+           (cur-text (if (fx>= r 0) (core/strt-slot-val-at meta slab bigs r) nil))
+           (res (core/ets-counter-add cur-text delta)))
+      (if (symbolp res)
+        (progn
+          (send from (EtsReplyErr ref res))
+          (ets-shard-loop-ttl meta slab bigs bfree tn w))
+        (let* (((nv i64) res)
+               (ns (str nv))
+               (kl (len key))
+               (vl (len ns))
+               (old-vid (if (fx>= r 0) (core/strt-slot-side-vid meta slab r) -1)))
+          (cond
+            ((and (fx>= r 0) (core/strt-slot-inplace-ok-p meta r vl))
+             (send from (EtsReplyInt ref nv))
+             (let* (((s1 !u8-vec) (core/strt-write-slab-val-inplace meta slab r ns))
+                    ((m1 !i64-vec) (core/strt-meta-update-inplace meta r h31 vl)))
+               (ets-shard-loop-ttl m1 s1 bigs bfree tn w)))
+            ((or (and (fx< r 0) (core/strt-needs-grow-p meta) (not (core/strt-can-grow-meta-p meta)))
+                 (not (core/strt-can-fit-slab-p meta slab (core/strt-entry-need kl vl))))
+             (send from (EtsReplyErr ref 'capacity))
+             (ets-shard-loop-ttl meta slab bigs bfree tn w))
+            ((fx>= old-vid 0)
+             (send from (EtsReplyInt ref nv))
+             (let* ((ob (core/strt-slot-entry-bytes meta slab r))
+                    (bfl (core/strt-bfree-len meta))
+                    ((b1 (!vec str)) (vec-set bigs old-vid ""))
+                    ((bf1 !i32-vec) (i32-vec-set bfree bfl old-vid))
+                    ((m0 !i64-vec) (core/strt-meta-free-big meta)))
+               (str-ttl-write-inline m0 slab b1 bf1 tn w r key ns h31 ob nil nil 0 t)))
+            ((fx>= r 0)
+             (send from (EtsReplyInt ref nv))
+             (let ((ob (core/strt-slot-entry-bytes meta slab r)))
+               (str-ttl-write-inline meta slab bigs bfree tn w r key ns h31 ob nil nil 0 t)))
+            ((core/strt-needs-grow-p meta)
+             (send from (EtsReplyInt ref nv))
+             (let* ((ocap (core/strt-cap meta))
+                    ((nm !i64-vec) (core/strt-meta-grow-copy meta))
+                    (ncap (core/strt-cap nm))
+                    ((ntn !i32-vec) (core/strt-remap-tnodes meta nm tn (i32-vec-make ncap -1) 0 ocap))
+                    ((nw !i64-vec) (core/strt-remap-wheel meta nm tn w 0 ocap))
+                    (s2 (fx- -1 (core/strt-find-slot nm slab key h31))))
+               (str-ttl-write-inline nm slab bigs bfree ntn nw s2 key ns h31 0 t nil 0 t)))
+            (t
+             (send from (EtsReplyInt ref nv))
+             (str-ttl-write-inline meta slab bigs bfree tn w (fx- -1 r) key ns h31 0 t nil 0 t)))))))
+
+  ;; Write one side-val batch item in TTL mode into slab (TTL already cancelled) and continue batch.
+  (def- str-ttl-pm-side-slab ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                              (tn !i32-vec) (w !i64-vec) (slot i64) (key str) (vid i64) (h31 i64)
+                              (ob i64) (is-new bool) (rest (list (pair str str)))
+                              (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (need (core/strt-entry-need kl (core/strt-side-thresh))))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry slab u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta slot h31 kl u need ob is-new)))
+           (str-ttl-put-many m1 s1 bigs bfree tn w rest from ref)))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot m0 slot h31 kl u need ob is-new)))
+           (str-ttl-put-many m1 s1 bigs bfree tn w rest from ref)))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-side-entry ns0 u key vid))
+                ((m1 !i64-vec) (core/strt-meta-write-side-slot meta slot h31 kl u need ob is-new)))
+           (str-ttl-put-many m1 s1 bigs bfree tn w rest from ref))))))
+
+  ;; Write one inline batch item in TTL mode into slab (TTL already cancelled) and continue batch.
+  (def- str-ttl-pm-inline ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                           (tn !i32-vec) (w !i64-vec) (slot i64) (key str) (val str) (h31 i64)
+                           (ob i64) (is-new bool) (rest (list (pair str str)))
+                           (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (let* ((kl (len key))
+           (vl (len val))
+           (need (core/strt-entry-need kl vl)))
+      (cond
+        ((core/strt-slab-fits-p meta slab need)
+         (let* ((u (core/strt-used meta))
+                ((s1 !u8-vec) (core/strt-write-slab-entry slab u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta slot h31 kl vl u need ob is-new)))
+           (str-ttl-put-many m1 s1 bigs bfree tn w rest from ref)))
+        ((core/strt-slab-should-compact-p meta slab need)
+         (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                ((m0 !i64-vec) (core/strt-compact-meta meta slab))
+                (u (core/strt-used m0))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot m0 slot h31 kl vl u need ob is-new)))
+           (str-ttl-put-many m1 s1 bigs bfree tn w rest from ref)))
+        (t
+         (let* ((u (core/strt-used meta))
+                ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                ((s1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                ((m1 !i64-vec) (core/strt-meta-write-slot meta slot h31 kl vl u need ob is-new)))
+           (str-ttl-put-many m1 s1 bigs bfree tn w rest from ref))))))
+
+  ;; Apply one validated ordered write batch in TTL mode (cancelling overwritten TTLs), then reply Ok.
+  (def- str-ttl-put-many ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                          (tn !i32-vec) (w !i64-vec) (entries (list (pair str str)))
+                          (from (pid EtsShardReply)) (ref i64)) -> sym (!io !actors)
+    (if (null entries)
+      (progn
+        (send from (EtsReplyOk ref))
+        (str-ttl-maybe-shrink meta slab bigs bfree tn w))
+      (let* ((entry (car entries))
+             (rest (cdr entries))
+             (key (car entry))
+             (val (cdr entry))
+             (kl (len key))
+             (vl (len val))
+             (is-big (fx>= vl (core/strt-side-thresh)))
+             (h31 (str-hash meta key))
+             (r (core/strt-find-slot meta slab key h31))
+             (old-vid (if (fx>= r 0) (core/strt-slot-side-vid meta slab r) -1)))
+        (cond
+          ((and (fx< r 0) (core/strt-needs-grow-p meta))
+           (if (not (core/strt-can-grow-meta-p meta))
+             (progn
+               (send from (EtsReplyErr ref 'capacity))
+               (ets-shard-loop-ttl meta slab bigs bfree tn w))
+             (let* ((ocap (core/strt-cap meta))
+                    ((nm !i64-vec) (core/strt-meta-grow-copy meta))
+                    (ncap (core/strt-cap nm))
+                    ((ntn !i32-vec) (core/strt-remap-tnodes meta nm tn (i32-vec-make ncap -1) 0 ocap))
+                    ((nw !i64-vec) (core/strt-remap-wheel meta nm tn w 0 ocap)))
+               (str-ttl-put-many nm slab bigs bfree ntn nw entries from ref))))
+          ((and (fx>= old-vid 0) is-big)
+           (let* (((b1 (!vec str)) (vec-set bigs old-vid val))
+                  (old-nid (i32-vec-ref tn r)))
+             (if (fx>= old-nid 0)
+               (str-ttl-put-many meta slab b1 bfree (i32-vec-set tn r -1) (wh/wheel-cancel w old-nid) rest from ref)
+               (str-ttl-put-many meta slab b1 bfree tn w rest from ref))))
+          ((and (fx>= r 0) (core/strt-slot-inplace-ok-p meta r vl))
+           (let* (((s1 !u8-vec) (core/strt-write-slab-val-inplace meta slab r val))
+                  ((m1 !i64-vec) (core/strt-meta-update-inplace meta r h31 vl))
+                  (old-nid (i32-vec-ref tn r)))
+             (if (fx>= old-nid 0)
+               (str-ttl-put-many m1 s1 bigs bfree (i32-vec-set tn r -1) (wh/wheel-cancel w old-nid) rest from ref)
+               (str-ttl-put-many m1 s1 bigs bfree tn w rest from ref))))
+          ((or (and is-big (not (core/strt-can-alloc-big-p meta)))
+               (not (core/strt-can-fit-slab-p meta slab (core/strt-entry-need kl vl))))
+           (send from (EtsReplyErr ref 'capacity))
+           (ets-shard-loop-ttl meta slab bigs bfree tn w))
+          (t
+           (let* ((is-new (fx< r 0))
+                  (slot (if is-new (fx- -1 r) r))
+                  (ob (if is-new 0 (core/strt-slot-entry-bytes meta slab slot)))
+                  (old-nid (if is-new -1 (i32-vec-ref tn slot)))
+                  ((w1 !i64-vec) (if (fx>= old-nid 0) (wh/wheel-cancel w old-nid) w))
+                  ((tn1 !i32-vec) (if (fx>= old-nid 0) (i32-vec-set tn slot -1) tn)))
+             (cond
+               ((fx>= old-vid 0)
+                (let* ((bfl (core/strt-bfree-len meta))
+                       ((b1 (!vec str)) (vec-set bigs old-vid ""))
+                       ((bf1 !i32-vec) (i32-vec-set bfree bfl old-vid))
+                       ((m0 !i64-vec) (core/strt-meta-free-big meta)))
+                  (str-ttl-pm-inline m0 slab b1 bf1 tn1 w1 slot key val h31 ob nil rest from ref)))
+               (is-big
+                (let ((bfl (core/strt-bfree-len meta)))
+                  (if (fx> bfl 0)
+                    (let* ((vid (i32-vec-ref bfree (fx- bfl 1)))
+                           ((b1 (!vec str)) (vec-set bigs vid val))
+                           ((m0 !i64-vec) (core/strt-meta-alloc-big meta t)))
+                      (str-ttl-pm-side-slab m0 slab b1 bfree tn1 w1 slot key vid h31 ob is-new rest from ref))
+                    (let ((vid (core/strt-big-len meta))
+                          (bcap (vec-len bigs)))
+                      (if (fx< vid bcap)
+                        (let* (((b1 (!vec str)) (vec-set bigs vid val))
+                               ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+                          (str-ttl-pm-side-slab m0 slab b1 bfree tn1 w1 slot key vid h31 ob is-new rest from ref))
+                        (let* (((nb (!vec str)) (core/strt-grow-bigs bigs))
+                               (ncap (vec-len nb))
+                               ((nbf !i32-vec) (core/strt-grow-bfree bfree 0 ncap))
+                               ((b1 (!vec str)) (vec-set nb vid val))
+                               ((m0 !i64-vec) (core/strt-meta-alloc-big meta nil)))
+                          (str-ttl-pm-side-slab m0 slab b1 nbf tn1 w1 slot key vid h31 ob is-new rest from ref)))))))
+               (t (str-ttl-pm-inline meta slab bigs bfree tn1 w1 slot key val h31 ob is-new rest from ref)))))))))
+
+  ;; Compute remaining TTL in ms for a string key in TTL mode (>0 expiring, -1 persistent, -2 absent).
+  (def- str-ttl-of ((meta &i64-vec) (slab &u8-vec) (tn &i32-vec) (w &i64-vec)
+                     (key str) (now-ms i64)) -> i64
+    (let ((r (core/strt-find-slot meta slab key (str-hash meta key))))
+      (if (fx< r 0)
+        -2
+        (let ((nid (i32-vec-ref tn r)))
+          (if (fx< nid 0)
+            -1
+            (let ((rem (fx- (wh/wheel-node-exp w nid) now-ms)))
+              (if (fx> rem 0) rem 1)))))))
+
+  ;; Dispatch one string shard command in TTL mode after due expirations have been drained.
+  (def- str-ttl-dispatch ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                          (tn !i32-vec) (w !i64-vec) (cmd EtsShardCmd)
+                          (now-ns i64) (now-ms i64) (evicted i64)) -> sym (!io !actors)
+    (match cmd
+      ((EtsCmdPut key val from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         ((not (and (stringp key) (stringp val)))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         (t (str-ttl-put meta slab bigs bfree tn w key val nil 0 from ref))))
+      ((EtsCmdPutTtl key val ttl-ms from ref dl)
+        (cond
+          ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+          ((not (and (stringp key) (stringp val)))
+           (send from (EtsReplyErr ref 'badarg))
+           (ets-shard-loop-ttl meta slab bigs bfree tn w))
+          ((fx<= ttl-ms 0) (str-ttl-del meta slab bigs bfree tn w key from ref))
+          (t
+           (let* ((nms (if (fx> now-ns 0) now-ms (fx/ (sys-time-ns) 1000000)))
+                  ((w1 !i64-vec) (wh/wheel-advance w nms)))
+             (str-ttl-put meta slab bigs bfree tn w1 key val t (ets-calc-exp nms ttl-ms) from ref)))))
+      ((EtsCmdGet key from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) nil)
+         ((not (stringp key)) (send from (EtsReplyErr ref 'badarg)))
+         (t (send from (EtsReplyVal ref (core/strt-get meta slab bigs key (str-hash meta key))))))
+       (ets-shard-loop-ttl meta slab bigs bfree tn w))
+      ((EtsCmdHas key from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) nil)
+         ((not (stringp key)) (send from (EtsReplyErr ref 'badarg)))
+         (t (send from (EtsReplyBool ref (core/strt-has meta slab key (str-hash meta key))))))
+       (ets-shard-loop-ttl meta slab bigs bfree tn w))
+      ((EtsCmdDel key from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         ((not (stringp key))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         (t (str-ttl-del meta slab bigs bfree tn w key from ref))))
+      ((EtsCmdUpdateCounter key delta from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         ((not (stringp key))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         (t (str-ttl-counter meta slab bigs bfree tn w key delta from ref))))
+      ((EtsCmdSize from ref dl)
+       (if (ets-expired-with-p dl now-ns) nil (send from (EtsReplyInt ref (core/strt-size meta))))
+       (ets-shard-loop-ttl meta slab bigs bfree tn w))
+      ((EtsCmdKeys from ref dl)
+       (if (ets-expired-with-p dl now-ns) nil (send from (EtsReplyKeys ref (core/strt-keys meta slab))))
+       (ets-shard-loop-ttl meta slab bigs bfree tn w))
+      ((EtsCmdGetMany keys from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) nil)
+         ((not (ets-valid-keys-p keys)) (send from (EtsReplyErr ref 'badarg)))
+         (t (send from (EtsReplyMany ref (core/strt-read-many meta slab bigs keys nil)))))
+       (ets-shard-loop-ttl meta slab bigs bfree tn w))
+      ((EtsCmdPutMany entries from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         ((not (ets-valid-entries-p entries))
+          (send from (EtsReplyErr ref 'badarg))
+          (ets-shard-loop-ttl meta slab bigs bfree tn w))
+         (t (str-ttl-put-many meta slab bigs bfree tn w entries from ref))))
+      ((EtsCmdTtl key from ref dl)
+       (cond
+         ((ets-expired-with-p dl now-ns) nil)
+         ((not (stringp key)) (send from (EtsReplyErr ref 'badarg)))
+         (t
+          (let ((nms (if (fx> now-ns 0) now-ms (fx/ (sys-time-ns) 1000000))))
+            (send from (EtsReplyInt ref (str-ttl-of meta slab tn w key nms))))))
+       (ets-shard-loop-ttl meta slab bigs bfree tn w))
+      ((EtsCmdExpireNow from ref dl)
+       (if (ets-expired-with-p dl now-ns) nil (send from (EtsReplyInt ref evicted)))
+       (ets-shard-loop-ttl meta slab bigs bfree tn w))
+      (_ (ets-shard-loop-ttl meta slab bigs bfree tn w))))
+
+  ;; TTL-mode string shard TCO loop; advances the O(1) wheel whenever live TTLs exist.
+  (def- ets-shard-loop-ttl ((meta !i64-vec) (slab !u8-vec) (bigs (!vec str)) (bfree !i32-vec)
+                             (tn !i32-vec) (w !i64-vec)) -> sym (!io !actors)
+    (recv-match
+      ((EtsCmdStop) 'stopped)
+      (cmd
+       (if (fx> (wh/wheel-live w) 0)
+         (let* ((now-ns (sys-time-ns))
+                (now-ms (fx/ now-ns 1000000))
+                ((w1 !i64-vec) (wh/wheel-advance w now-ms)))
+           (if (fx> (wh/wheel-exp-cnt w1) 0)
+             (str-ttl-drain meta slab bigs bfree tn w1 cmd now-ns now-ms 0)
+             (str-ttl-dispatch meta slab bigs bfree tn w1 cmd now-ns now-ms 0)))
+         (str-ttl-dispatch meta slab bigs bfree tn w cmd 0 0 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; String Table Construction & Caller RPC Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Spawn n string shard actors with initial capacity init-cap, capped initial slab, and HashDoS seed.
+  (def- ets-spawn-shards ((n i64) (i i64) (init-cap i64) (init-slab i64) (seed i64) (sseed i64)
+                          (sv (!vec (pid EtsShardCmd))) (acc (list (pid EtsShardCmd)))) -> EtsTable (!io !actors)
+    (if (fx< i 0)
+      (make-etstable acc n sv seed)
+      (let* (((p (pid EtsShardCmd))
+              (spawn (lambda ()
+                (ets-shard-loop-fast (core/strt-new-meta-seeded init-cap init-slab sseed)
+                  (core/strt-new-slab init-slab) (vec-make 0 "") (i32-vec-make 0 0)))
+                nil))
+             ((sv1 (!vec (pid EtsShardCmd))) (vec-set sv i p)))
+        (ets-spawn-shards n (fx- i 1) init-cap init-slab seed sseed sv1 (cons p acc)))))
+
+  ;; Create a new sharded string ETS table with explicit initial per-shard slot capacity (slab capped <= 4 MiB).
+  (def ets-new-cap ((n-shards i64) (init-shard-cap i64)) -> EtsTable (!io !actors)
+    (let* ((n (if (fx< n-shards 1) 1 n-shards))
+           (cap (core/ets-pow2-cap init-shard-cap 8388608))
+           (raw-slab (fxshl cap 4))
+           (init-slab (if (fx> raw-slab 4194304) 4194304 raw-slab))
+           (seed (ets-fresh-seed))
+           (sseed (core/splitmix61-seeded seed 712545724962285505))
+           ((p0 (pid EtsShardCmd))
+            (spawn (lambda ()
+              (ets-shard-loop-fast (core/strt-new-meta-seeded cap init-slab sseed)
+                (core/strt-new-slab init-slab) (vec-make 0 "") (i32-vec-make 0 0)))
+              nil))
+           ((sv0 (!vec (pid EtsShardCmd))) (vec-make n p0)))
+      (ets-spawn-shards n (fx- n 2) cap init-slab seed sseed sv0 (list p0))))
+
+  ;; Create a new sharded string ETS table with at least 1 actor shard (16 initial slots/shard).
+  (def ets-new ((n-shards i64)) -> EtsTable (!io !actors)
+    (ets-new-cap n-shards 16))
+
+  ;; Route a string key to its shard actor pid in O(1) via keyed Lemire fastrange + flat vector lookup.
+  (def- ets-shard-for ((tbl EtsTable) (key str)) -> (pid EtsShardCmd)
+    (vec-ref (etstable-shard-vec tbl)
+      (core/ets-shard-idx-str-seeded key (etstable-n-shards tbl) (etstable-seed tbl))))
+
+  ;; Await EtsReplyOk matching ref, discarding stale EtsReply* messages inline without a pre-flush.
+  (def- ets-await-ok ((ref i64) (dl i64) (wait-ms i64)) -> bool (!io !actors)
+    (recv-match
+      ((EtsReplyOk r2) (if (fx= r2 ref) t (ets-await-ok ref dl (ets-batch-wait dl))))
+      ((EtsReplyVal r2 _) (if (fx= r2 ref) nil (ets-await-ok ref dl (ets-batch-wait dl))))
+      ((EtsReplyBool r2 _) (if (fx= r2 ref) nil (ets-await-ok ref dl (ets-batch-wait dl))))
+      ((EtsReplyInt r2 _) (if (fx= r2 ref) nil (ets-await-ok ref dl (ets-batch-wait dl))))
+      ((EtsReplyKeys r2 _) (if (fx= r2 ref) nil (ets-await-ok ref dl (ets-batch-wait dl))))
+      ((EtsReplyMany r2 _) (if (fx= r2 ref) nil (ets-await-ok ref dl (ets-batch-wait dl))))
+      ((EtsReplyErr r2 _) (if (fx= r2 ref) nil (ets-await-ok ref dl (ets-batch-wait dl))))
+      ((:after wait-ms) nil)))
+
+  ;; Await EtsReplyVal matching ref, discarding stale EtsReply* messages inline.
+  (def- ets-await-val ((ref i64) (dl i64) (wait-ms i64)) -> (? str) (!io !actors)
+    (recv-match
+      ((EtsReplyVal r2 val) (if (fx= r2 ref) val (ets-await-val ref dl (ets-batch-wait dl))))
+      ((EtsReplyOk r2) (if (fx= r2 ref) nil (ets-await-val ref dl (ets-batch-wait dl))))
+      ((EtsReplyBool r2 _) (if (fx= r2 ref) nil (ets-await-val ref dl (ets-batch-wait dl))))
+      ((EtsReplyInt r2 _) (if (fx= r2 ref) nil (ets-await-val ref dl (ets-batch-wait dl))))
+      ((EtsReplyKeys r2 _) (if (fx= r2 ref) nil (ets-await-val ref dl (ets-batch-wait dl))))
+      ((EtsReplyMany r2 _) (if (fx= r2 ref) nil (ets-await-val ref dl (ets-batch-wait dl))))
+      ((EtsReplyErr r2 _) (if (fx= r2 ref) nil (ets-await-val ref dl (ets-batch-wait dl))))
+      ((:after wait-ms) nil)))
+
+  ;; Await EtsReplyBool matching ref, discarding stale EtsReply* messages inline.
+  (def- ets-await-bool ((ref i64) (dl i64) (wait-ms i64)) -> bool (!io !actors)
+    (recv-match
+      ((EtsReplyBool r2 flag) (if (fx= r2 ref) flag (ets-await-bool ref dl (ets-batch-wait dl))))
+      ((EtsReplyOk r2) (if (fx= r2 ref) nil (ets-await-bool ref dl (ets-batch-wait dl))))
+      ((EtsReplyVal r2 _) (if (fx= r2 ref) nil (ets-await-bool ref dl (ets-batch-wait dl))))
+      ((EtsReplyInt r2 _) (if (fx= r2 ref) nil (ets-await-bool ref dl (ets-batch-wait dl))))
+      ((EtsReplyKeys r2 _) (if (fx= r2 ref) nil (ets-await-bool ref dl (ets-batch-wait dl))))
+      ((EtsReplyMany r2 _) (if (fx= r2 ref) nil (ets-await-bool ref dl (ets-batch-wait dl))))
+      ((EtsReplyErr r2 _) (if (fx= r2 ref) nil (ets-await-bool ref dl (ets-batch-wait dl))))
+      ((:after wait-ms) nil)))
+
+  ;; Await EtsReplyInt (or EtsReplyErr -> nil) matching ref, discarding stale EtsReply* messages inline.
+  (def- ets-await-int ((ref i64) (dl i64) (wait-ms i64)) -> (? i64) (!io !actors)
+    (recv-match
+      ((EtsReplyInt r2 num) (if (fx= r2 ref) num (ets-await-int ref dl (ets-batch-wait dl))))
+      ((EtsReplyErr r2 _) (if (fx= r2 ref) nil (ets-await-int ref dl (ets-batch-wait dl))))
+      ((EtsReplyOk r2) (if (fx= r2 ref) nil (ets-await-int ref dl (ets-batch-wait dl))))
+      ((EtsReplyVal r2 _) (if (fx= r2 ref) nil (ets-await-int ref dl (ets-batch-wait dl))))
+      ((EtsReplyBool r2 _) (if (fx= r2 ref) nil (ets-await-int ref dl (ets-batch-wait dl))))
+      ((EtsReplyKeys r2 _) (if (fx= r2 ref) nil (ets-await-int ref dl (ets-batch-wait dl))))
+      ((EtsReplyMany r2 _) (if (fx= r2 ref) nil (ets-await-int ref dl (ets-batch-wait dl))))
+      ((:after wait-ms) nil)))
+
+  ;; Insert or update a persistent string key-value pair (cancels any prior TTL); returns nil on dead/badarg.
+  (def ets-put ((tbl EtsTable) (key str) (val str)) -> bool (!io !actors)
+    (if (not (and (stringp key) (stringp val)))
+      nil
+      (let ((sh (ets-shard-for tbl key)))
+        (if (not (__acr_rt_pid_alive sh))
+          nil
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (dl (ets-deadline)))
+            (send sh (EtsCmdPut key val me ref dl))
+            (ets-await-ok ref dl (ets-wait-ms)))))))
+
+  ;; Insert or update a string key-value pair expiring after ttl-ms ms (ttl-ms <= 0 deletes).
+  (def ets-put-ttl ((tbl EtsTable) (key str) (val str) (ttl-ms i64)) -> bool (!io !actors)
+    (if (not (and (stringp key) (stringp val)))
+      nil
+      (let ((sh (ets-shard-for tbl key)))
+        (if (not (__acr_rt_pid_alive sh))
+          nil
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (dl (ets-deadline)))
+            (send sh (EtsCmdPutTtl key val ttl-ms me ref dl))
+            (ets-await-ok ref dl (ets-wait-ms)))))))
+
+  ;; Retrieve the value for key, or nil if absent, expired, malformed, or dead shard (zero-copy for >=1 KiB).
+  (def ets-get ((tbl EtsTable) (key str)) -> (? str) (!io !actors)
+    (if (not (stringp key))
+      nil
+      (let ((sh (ets-shard-for tbl key)))
+        (if (not (__acr_rt_pid_alive sh))
+          nil
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (dl (ets-deadline)))
+            (send sh (EtsCmdGet key me ref dl))
+            (ets-await-val ref dl (ets-wait-ms)))))))
+
+  ;; Check whether a live string key exists in the table.
+  (def ets-has ((tbl EtsTable) (key str)) -> bool (!io !actors)
+    (if (not (stringp key))
+      nil
+      (let ((sh (ets-shard-for tbl key)))
+        (if (not (__acr_rt_pid_alive sh))
+          nil
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (dl (ets-deadline)))
+            (send sh (EtsCmdHas key me ref dl))
+            (ets-await-bool ref dl (ets-wait-ms)))))))
+
+  ;; Delete a string key from the table via backward-shift deletion.
+  (def ets-del ((tbl EtsTable) (key str)) -> bool (!io !actors)
+    (if (not (stringp key))
+      nil
+      (let ((sh (ets-shard-for tbl key)))
+        (if (not (__acr_rt_pid_alive sh))
+          nil
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (dl (ets-deadline)))
+            (send sh (EtsCmdDel key me ref dl))
+            (ets-await-ok ref dl (ets-wait-ms)))))))
+
+  ;; Query remaining TTL in ms for a string key (>0 expiring, -1 persistent, -2 absent/dead/badarg).
+  (def ets-ttl ((tbl EtsTable) (key str)) -> i64 (!io !actors)
+    (if (not (stringp key))
+      -2
+      (let ((sh (ets-shard-for tbl key)))
+        (if (not (__acr_rt_pid_alive sh))
+          -2
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (dl (ets-deadline))
+                 (_s (send sh (EtsCmdTtl key me ref dl)))
+                 (res (ets-await-int ref dl (ets-wait-ms))))
+            (if (null res) -2 res))))))
+
+  ;; Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
+  (def ets-update-counter ((tbl EtsTable) (key str) (delta i64)) -> (? i64) (!io !actors)
+    (if (not (stringp key))
+      nil
+      (let ((sh (ets-shard-for tbl key)))
+        (if (not (__acr_rt_pid_alive sh))
+          nil
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (dl (ets-deadline)))
+            (send sh (EtsCmdUpdateCounter key delta me ref dl))
+            (ets-await-int ref dl (ets-wait-ms)))))))
+
+  ;; Group validated read keys into a flat affine vector of per-shard lists using the table's HashDoS seed.
+  (def- ets-group-keys ((keys (list str)) (n i64) (seed i64) (groups (!vec (list str)))) -> (vec (list str))
+    (if (null keys)
+      groups
+      (let* ((key (car keys))
+             (idx (core/ets-shard-idx-str-seeded key n seed))
+             (cur (vec-ref groups idx)))
+        (ets-group-keys (cdr keys) n seed (vec-set groups idx (cons key cur))))))
+
+  ;; Group validated write entries into a flat affine vector of per-shard reversed lists.
+  (def- ets-group-entries ((entries (list (pair str str))) (n i64) (seed i64)
+                            (groups (!vec (list (pair str str))))) -> (vec (list (pair str str)))
+    (if (null entries)
+      groups
+      (let* ((entry (car entries))
+             (idx (core/ets-shard-idx-str-seeded (car entry) n seed))
+             (cur (vec-ref groups idx)))
+        (ets-group-entries (cdr entries) n seed (vec-set groups idx (cons entry cur))))))
+
+  ;; Send one read batch per occupied shard; returns sent count or -1 if any target shard is dead.
+  (def- ets-send-reads ((svec (vec (pid EtsShardCmd))) (groups (vec (list str))) (i i64) (n i64)
+                        (me (pid EtsShardReply)) (ref i64) (dl i64) (sent i64)) -> i64 !actors
+    (if (fx>= i n)
+      sent
+      (let ((ks (vec-ref groups i)))
+        (if (null ks)
+          (ets-send-reads svec groups (fx+ i 1) n me ref dl sent)
+          (let ((sh (vec-ref svec i)))
+            (if (not (__acr_rt_pid_alive sh))
+              -1
+              (progn
+                (send sh (EtsCmdGetMany ks me ref dl))
+                (ets-send-reads svec groups (fx+ i 1) n me ref dl (fx+ sent 1)))))))))
+
+  ;; Send one ordered write batch per occupied shard; returns sent count or -1 if any target shard is dead.
+  (def- ets-send-writes ((svec (vec (pid EtsShardCmd))) (groups (vec (list (pair str str)))) (i i64) (n i64)
+                         (me (pid EtsShardReply)) (ref i64) (dl i64) (sent i64)) -> i64 !actors
+    (if (fx>= i n)
+      sent
+      (let ((es (vec-ref groups i)))
+        (if (null es)
+          (ets-send-writes svec groups (fx+ i 1) n me ref dl sent)
+          (let ((sh (vec-ref svec i)))
+            (if (not (__acr_rt_pid_alive sh))
+              -1
+              (progn
+                (send sh (EtsCmdPutMany (reverse es) me ref dl))
+                (ets-send-writes svec groups (fx+ i 1) n me ref dl (fx+ sent 1)))))))))
+
+  ;; Merge (key . val) pairs into an affine !map in place via FBIP.
+  (def- ets-merge-pairs ((acc (!map str str)) (entries (list (pair str str)))) -> (!map str str)
+    (if (null entries)
+      acc
+      (let ((e (car entries)))
+        (ets-merge-pairs (put acc (car e) (cdr e)) (cdr entries)))))
+
+  ;; Await n EtsReplyMany batch responses, discarding stale EtsReply* messages inline.
+  (def- ets-await-reads ((n i64) (ref i64) (dl i64) (acc (!map str str))) -> (? (map str str)) (!io !actors)
+    (if (fx<= n 0)
+      acc
+      (recv-match
+        ((EtsReplyMany r2 entries)
+         (if (fx= r2 ref)
+           (ets-await-reads (fx- n 1) ref dl (ets-merge-pairs acc entries))
+           (ets-await-reads n ref dl acc)))
+        ((EtsReplyOk r2) (if (fx= r2 ref) nil (ets-await-reads n ref dl acc)))
+        ((EtsReplyVal r2 _) (if (fx= r2 ref) nil (ets-await-reads n ref dl acc)))
+        ((EtsReplyBool r2 _) (if (fx= r2 ref) nil (ets-await-reads n ref dl acc)))
+        ((EtsReplyInt r2 _) (if (fx= r2 ref) nil (ets-await-reads n ref dl acc)))
+        ((EtsReplyKeys r2 _) (if (fx= r2 ref) nil (ets-await-reads n ref dl acc)))
+        ((EtsReplyErr r2 _) (if (fx= r2 ref) nil (ets-await-reads n ref dl acc)))
+        ((:after (ets-batch-wait dl)) nil))))
+
+  ;; Await n EtsReplyOk batch acknowledgements, discarding stale EtsReply* messages inline.
+  (def- ets-await-writes ((n i64) (ref i64) (dl i64)) -> bool (!io !actors)
+    (if (fx<= n 0)
       t
-      (let* ((groups (ets-group-entries entries (etstable-n-shards tbl) (map)))
-             (_flushed (ets-flush-stale))
-             (ref (ets-fresh-ref))
-             (deadline (ets-deadline)))
-        (if (ets-send-writes (etstable-shards tbl) 0 groups (self) ref deadline)
-          (ets-await-writes (len groups) ref deadline)
-          nil))))
+      (recv-match
+        ((EtsReplyOk r2) (if (fx= r2 ref) (ets-await-writes (fx- n 1) ref dl) (ets-await-writes n ref dl)))
+        ((EtsReplyVal r2 _) (if (fx= r2 ref) nil (ets-await-writes n ref dl)))
+        ((EtsReplyBool r2 _) (if (fx= r2 ref) nil (ets-await-writes n ref dl)))
+        ((EtsReplyInt r2 _) (if (fx= r2 ref) nil (ets-await-writes n ref dl)))
+        ((EtsReplyKeys r2 _) (if (fx= r2 ref) nil (ets-await-writes n ref dl)))
+        ((EtsReplyMany r2 _) (if (fx= r2 ref) nil (ets-await-writes n ref dl)))
+        ((EtsReplyErr r2 _) (if (fx= r2 ref) nil (ets-await-writes n ref dl)))
+        ((:after (ets-batch-wait dl)) nil))))
 
-  ;; Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
-  (def- ets-size-loop ((tbl EtsTable) (i i64) (n i64) (acc i64)) -> i64 (!io !actors)
+  ;; Read one snapshot per occupied shard in parallel, omitting missing keys; nil on malformed/dead/timeout.
+  (def ets-get-many ((tbl EtsTable) (keys (list str))) -> (? (map str str)) (!io !actors)
+    (cond
+      ((null keys) (map))
+      ((not (ets-valid-keys-p keys)) nil)
+      (t
+       (let* ((n (etstable-n-shards tbl))
+              (svec (etstable-shard-vec tbl))
+              ((me (pid EtsShardReply)) (self))
+              (ref (ets-fresh-ref))
+              (dl (ets-deadline)))
+         (if (fx= n 1)
+           (let ((sh (vec-ref svec 0)))
+             (if (not (__acr_rt_pid_alive sh))
+               nil
+               (progn
+                 (send sh (EtsCmdGetMany keys me ref dl))
+                 (ets-await-reads 1 ref dl (make-map)))))
+           (let* ((groups (ets-group-keys keys n (etstable-seed tbl) (vec-make n nil)))
+                  (sent (ets-send-reads svec groups 0 n me ref dl 0)))
+             (if (fx< sent 0)
+               nil
+               (ets-await-reads sent ref dl (make-map)))))))))
+
+  ;; Write independently across shards in parallel; last duplicate wins. Failure may leave partial writes.
+  (def ets-put-many ((tbl EtsTable) (entries (list (pair str str)))) -> bool (!io !actors)
+    (cond
+      ((null entries) t)
+      ((not (ets-valid-entries-p entries)) nil)
+      (t
+       (let* ((n (etstable-n-shards tbl))
+              (svec (etstable-shard-vec tbl))
+              ((me (pid EtsShardReply)) (self))
+              (ref (ets-fresh-ref))
+              (dl (ets-deadline)))
+         (if (fx= n 1)
+           (let ((sh (vec-ref svec 0)))
+             (if (not (__acr_rt_pid_alive sh))
+               nil
+               (progn
+                 (send sh (EtsCmdPutMany entries me ref dl))
+                 (ets-await-writes 1 ref dl))))
+           (let* ((groups (ets-group-entries entries n (etstable-seed tbl) (vec-make n nil)))
+                  (sent (ets-send-writes svec groups 0 n me ref dl 0)))
+             (if (fx< sent 0) nil (ets-await-writes sent ref dl))))))))
+
+  ;; Fan out an integer query (kind 0 = size, 1 = expire-now) across all live string shards in parallel.
+  (def- ets-fanout-int ((svec (vec (pid EtsShardCmd))) (i i64) (n i64) (kind i64)
+                        (me (pid EtsShardReply)) (ref i64) (dl i64) (sent i64)) -> i64 !actors
     (if (fx>= i n)
-      acc
-      (let ((shard (nth i (etstable-shards tbl))))
-        (if (not (__acr_rt_pid_alive shard))
-          (ets-size-loop tbl (fx+ i 1) n acc)
-          (let* (((me (pid EtsShardReply)) (self))
-                 (ref (ets-fresh-ref))
-                 (_s (send shard (EtsCmdSize me ref (ets-deadline))))
-                 (sz (recv-match
-                       ((EtsReplyInt r2 val) :when (fx= r2 ref) val)
-                       ((:after (ets-wait-ms)) 0))))
-            (ets-size-loop tbl (fx+ i 1) n (fx+ acc sz)))))))
+      sent
+      (let ((sh (vec-ref svec i)))
+        (if (not (__acr_rt_pid_alive sh))
+          (ets-fanout-int svec (fx+ i 1) n kind me ref dl sent)
+          (progn
+            (send sh (if (fx= kind 0) (EtsCmdSize me ref dl) (EtsCmdExpireNow me ref dl)))
+            (ets-fanout-int svec (fx+ i 1) n kind me ref dl (fx+ sent 1)))))))
 
-  ;; Return the total number of entries across all shards (not an atomic cross-shard snapshot).
+  ;; Collect and sum n EtsReplyInt responses, discarding stale EtsReply* messages inline.
+  (def- ets-await-sum ((n i64) (ref i64) (dl i64) (acc i64)) -> i64 (!io !actors)
+    (if (fx<= n 0)
+      acc
+      (recv-match
+        ((EtsReplyInt r2 val)
+         (if (fx= r2 ref) (ets-await-sum (fx- n 1) ref dl (fx+ acc val)) (ets-await-sum n ref dl acc)))
+        ((EtsReplyOk r2) (if (fx= r2 ref) acc (ets-await-sum n ref dl acc)))
+        ((EtsReplyVal r2 _) (if (fx= r2 ref) acc (ets-await-sum n ref dl acc)))
+        ((EtsReplyBool r2 _) (if (fx= r2 ref) acc (ets-await-sum n ref dl acc)))
+        ((EtsReplyKeys r2 _) (if (fx= r2 ref) acc (ets-await-sum n ref dl acc)))
+        ((EtsReplyMany r2 _) (if (fx= r2 ref) acc (ets-await-sum n ref dl acc)))
+        ((EtsReplyErr r2 _) (if (fx= r2 ref) acc (ets-await-sum n ref dl acc)))
+        ((:after (ets-batch-wait dl)) acc))))
+
+  ;; Return the total number of live entries across all string shards via 1-RTT parallel fan-out.
   (def ets-size ((tbl EtsTable)) -> i64 (!io !actors)
-    (ets-flush-stale)
-    (ets-size-loop tbl 0 (etstable-n-shards tbl) 0))
+    (let* (((me (pid EtsShardReply)) (self))
+           (ref (ets-fresh-ref))
+           (dl (ets-deadline))
+           (sent (ets-fanout-int (etstable-shard-vec tbl) 0 (etstable-n-shards tbl) 0 me ref dl 0)))
+      (if (fx<= sent 0) 0 (ets-await-sum sent ref dl 0))))
 
-  ;; Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
-  (def- ets-keys-loop ((tbl EtsTable) (i i64) (n i64) (acc (list str))) -> (list str) (!io !actors)
+  ;; Advance every live string shard's timing wheel to now and return total expired entries evicted.
+  (def ets-expire-now ((tbl EtsTable)) -> i64 (!io !actors)
+    (let* (((me (pid EtsShardReply)) (self))
+           (ref (ets-fresh-ref))
+           (dl (ets-deadline))
+           (sent (ets-fanout-int (etstable-shard-vec tbl) 0 (etstable-n-shards tbl) 1 me ref dl 0)))
+      (if (fx<= sent 0) 0 (ets-await-sum sent ref dl 0))))
+
+  ;; Fan out EtsCmdKeys across all live string shards in parallel.
+  (def- ets-fanout-keys ((svec (vec (pid EtsShardCmd))) (i i64) (n i64)
+                         (me (pid EtsShardReply)) (ref i64) (dl i64) (sent i64)) -> i64 !actors
     (if (fx>= i n)
+      sent
+      (let ((sh (vec-ref svec i)))
+        (if (not (__acr_rt_pid_alive sh))
+          (ets-fanout-keys svec (fx+ i 1) n me ref dl sent)
+          (progn
+            (send sh (EtsCmdKeys me ref dl))
+            (ets-fanout-keys svec (fx+ i 1) n me ref dl (fx+ sent 1)))))))
+
+  ;; Prepend every element of ks onto acc in O(len ks) without intermediate list copies.
+  (def- ets-prepend-keys ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks) acc (ets-prepend-keys (cdr ks) (cons (car ks) acc))))
+
+  ;; Collect n EtsReplyKeys responses in parallel, discarding stale EtsReply* messages inline.
+  (def- ets-await-keys ((n i64) (ref i64) (dl i64) (acc (list str))) -> (list str) (!io !actors)
+    (if (fx<= n 0)
       acc
-      (let ((shard (nth i (etstable-shards tbl))))
-        (if (not (__acr_rt_pid_alive shard))
-          (ets-keys-loop tbl (fx+ i 1) n acc)
-          (let* (((me (pid EtsShardReply)) (self))
-                 (ref (ets-fresh-ref))
-                 (_s (send shard (EtsCmdKeys me ref (ets-deadline))))
-                 (ks (recv-match
-                       ((EtsReplyKeys r2 val) :when (fx= r2 ref) val)
-                       ((:after (ets-wait-ms)) nil))))
-            (ets-keys-loop tbl (fx+ i 1) n (append acc ks)))))))
+      (recv-match
+        ((EtsReplyKeys r2 ks)
+         (if (fx= r2 ref)
+           (ets-await-keys (fx- n 1) ref dl (ets-prepend-keys ks acc))
+           (ets-await-keys n ref dl acc)))
+        ((EtsReplyOk r2) (if (fx= r2 ref) acc (ets-await-keys n ref dl acc)))
+        ((EtsReplyVal r2 _) (if (fx= r2 ref) acc (ets-await-keys n ref dl acc)))
+        ((EtsReplyBool r2 _) (if (fx= r2 ref) acc (ets-await-keys n ref dl acc)))
+        ((EtsReplyInt r2 _) (if (fx= r2 ref) acc (ets-await-keys n ref dl acc)))
+        ((EtsReplyMany r2 _) (if (fx= r2 ref) acc (ets-await-keys n ref dl acc)))
+        ((EtsReplyErr r2 _) (if (fx= r2 ref) acc (ets-await-keys n ref dl acc)))
+        ((:after (ets-batch-wait dl)) acc))))
 
-  ;; Return all keys across all shards as a single flat list (not an atomic cross-shard snapshot).
+  ;; Collect all live string keys across all shards via 1-RTT parallel fan-out.
   (def ets-keys ((tbl EtsTable)) -> (list str) (!io !actors)
-    (ets-flush-stale)
-    (ets-keys-loop tbl 0 (etstable-n-shards tbl) nil))
+    (let* (((me (pid EtsShardReply)) (self))
+           (ref (ets-fresh-ref))
+           (dl (ets-deadline))
+           (sent (ets-fanout-keys (etstable-shard-vec tbl) 0 (etstable-n-shards tbl) me ref dl 0)))
+      (if (fx<= sent 0) nil (ets-await-keys sent ref dl nil))))
 
-  ;; Send stop signal to each shard actor in the list.
-  (def- ets-delete-shards ((shards (list (pid EtsShardCmd)))) -> bool !actors
-    (if (null shards)
+  ;; Send stop signal to each string shard actor.
+  (def- ets-stop-vec ((svec (vec (pid EtsShardCmd))) (i i64) (n i64)) -> bool !actors
+    (if (fx>= i n)
       t
       (progn
-        (send (car shards) (EtsCmdStop))
-        (ets-delete-shards (cdr shards)))))
+        (send (vec-ref svec i) (EtsCmdStop))
+        (ets-stop-vec svec (fx+ i 1) n))))
 
-  ;; Delete the entire ETS table by asking every shard actor to stop (asynchronous; no exit barrier).
+  ;; Delete the entire string ETS table by stopping every shard actor asynchronously.
   (def ets-delete-table ((tbl EtsTable)) -> bool !actors
-    (ets-delete-shards (etstable-shards tbl))))
+    (ets-stop-vec (etstable-shard-vec tbl) 0 (etstable-n-shards tbl)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Packed i64->i64 Public API Re-Exports (delegating to lib/acr_ets_i64.aln)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create a keyed packed i64->i64 sharded ETS table with explicit initial per-shard slot capacity.
+  (def ets-i64-new-cap ((n-shards i64) (init-shard-cap i64)) -> EtsI64Table (!io !actors)
+    (i64m/ets-i64-new-cap n-shards init-shard-cap))
+
+  ;; Create a packed i64->i64 sharded ETS table with default 16 initial slots per shard.
+  (def ets-i64-new ((n-shards i64)) -> EtsI64Table (!io !actors)
+    (i64m/ets-i64-new n-shards))
+
+  ;; Insert or update a persistent i64 key-value pair (cancels any prior TTL).
+  (def ets-i64-put ((tbl EtsI64Table) (key i64) (val i64)) -> bool (!io !actors)
+    (i64m/ets-i64-put tbl key val))
+
+  ;; Insert or update an i64 key-value pair expiring after ttl-ms ms (ttl-ms <= 0 deletes).
+  (def ets-i64-put-ttl ((tbl EtsI64Table) (key i64) (val i64) (ttl-ms i64)) -> bool (!io !actors)
+    (i64m/ets-i64-put-ttl tbl key val ttl-ms))
+
+  ;; Retrieve the i64 value for key, or nil if absent, expired, or dead shard.
+  (def ets-i64-get ((tbl EtsI64Table) (key i64)) -> (? i64) (!io !actors)
+    (i64m/ets-i64-get tbl key))
+
+  ;; Check whether a live i64 key exists in the packed table.
+  (def ets-i64-has ((tbl EtsI64Table) (key i64)) -> bool (!io !actors)
+    (i64m/ets-i64-has tbl key))
+
+  ;; Delete an i64 key via backward-shift deletion with hysteresis auto-shrink.
+  (def ets-i64-del ((tbl EtsI64Table) (key i64)) -> bool (!io !actors)
+    (i64m/ets-i64-del tbl key))
+
+  ;; Query remaining TTL in ms for an i64 key (>0 expiring, -1 persistent, -2 absent/dead).
+  (def ets-i64-ttl ((tbl EtsI64Table) (key i64)) -> i64 (!io !actors)
+    (i64m/ets-i64-ttl tbl key))
+
+  ;; Atomically add delta to an i64 counter key, returning nil on 61-bit overflow or timeout.
+  (def ets-i64-incr ((tbl EtsI64Table) (key i64) (delta i64)) -> (? i64) (!io !actors)
+    (i64m/ets-i64-incr tbl key delta))
+
+  ;; Write packed i64-vec (keys, vals) across shards in parallel via O(N) chunked scatter.
+  (def ets-i64-put-many ((tbl EtsI64Table) (keys i64-vec) (vals i64-vec)) -> bool (!io !actors)
+    (i64m/ets-i64-put-many tbl keys vals))
+
+  ;; Read packed i64-vec keys across shards in parallel via O(N) chunked scatter.
+  (def ets-i64-get-many ((tbl EtsI64Table) (keys i64-vec)) -> (? (pair i64-vec i64-vec)) (!io !actors)
+    (i64m/ets-i64-get-many tbl keys))
+
+  ;; Return the total number of live entries across all packed i64 shards via 1-RTT fan-out.
+  (def ets-i64-size ((tbl EtsI64Table)) -> i64 (!io !actors)
+    (i64m/ets-i64-size tbl))
+
+  ;; Advance every live i64 shard's timing wheel to now and return total expired entries evicted.
+  (def ets-i64-expire-now ((tbl EtsI64Table)) -> i64 (!io !actors)
+    (i64m/ets-i64-expire-now tbl))
+
+  ;; Delete the entire packed i64 ETS table by stopping every shard actor asynchronously.
+  (def ets-i64-delete-table ((tbl EtsI64Table)) -> bool !actors
+    (i64m/ets-i64-delete-table tbl))
+
+  ;; Self-check: stale EtsReply* / EtsI64Reply* messages are discarded inline while unrelated messages stay queued.
+  (def ets-self-check-stale () -> bool (!io !actors)
+    (let* (((me-s (pid EtsShardReply)) (self))
+           ((me-t (pid sym)) (self))
+           (st (ets-new 2)))
+      (ets-put st "k" "real")
+      (send me-t 'keep-str)
+      (send me-s (EtsReplyVal 1 "stale-1"))
+      (send me-s (EtsReplyOk 2))
+      (let* ((g1 (equal (ets-get st "k") "real"))
+             (kept (recv-match ('keep-str t) ((:after 500) nil))))
+        (ets-delete-table st)
+        (and g1 kept (i64m/i64-self-check-stale))))))

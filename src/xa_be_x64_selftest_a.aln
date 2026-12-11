@@ -956,6 +956,7 @@
          (_dss-nhr-check (xa-be-x64-dss-nhr-selftest))
          (_vsib-check (xa-be-x64-vsib-selftest))
          (_raw-mv-peep-check (xa-be-x64-raw-mv-peep-selftest))
+         (_noop-tmpsave-check (xa-be-x64-noop-tmpsave-selftest))
          (_word-abi-check (xa-word-abi-selftest))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
          (abi-vec (xa-be-x64-rt-abi "rt_b_vec"))

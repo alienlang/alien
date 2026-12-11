@@ -1,9 +1,10 @@
 ;; regress: modes=o1,o2,gc64k,eval
 ;; Regression coverage for AVX2 byte-range equality (`rt_w1x_eq_bytes_avx_val`, exhaustive per-offset mismatch
-;; sweep across sizes 64..512), 32B-aligned 256B AVX2 `u8-vec-copy`/`u8-vec-fill` (scalar oracle over full spans
-;; with 0x00/0x80/0xff + overlap), `a`-first error diagnostic parity, static vector literal `$vl`/`$vf` immutability,
-;; `h.str.len`+`h.str.byte` relational BCE on multibyte UTF-8, `GC64K` raw-f64 struct read between affine `!u8-vec`
-;; writes, and single-pred AIR-L immutable-fixnum block-param folding.
+;; sweep across sizes 64..512), 32B-aligned 256B AVX2 `u8-vec-copy`/`u8-vec-fill`/`u8-vec-blit-2d` (scalar oracle
+;; with non-256-periodic high-bit mixing, 0x00/0x80/0xff, overlap, dst==0, and dst<w), `a`-first error diagnostic
+;; parity, static vector literal `$vl`/`$vf` immutability, `h.str.len`+`h.str.byte` relational BCE on multibyte UTF-8,
+;; `GC64K` raw-f64 struct read between affine `!u8-vec` writes, multi-byte `u8-vec-set-u32` Loop BCE + BW coalescing
+;; + OOB trap safety (`len < 4`), and same-target `br` -> `l.select` if-conversion.
 
 (struct RawPair (x f64) (y f64))
 
@@ -94,6 +95,93 @@
            (_2 (test-copy-fill-byte sz doff soff 255)))
       (test-cf-sizes (cdr szs)))))
 
+;; Fill u8-vec `v[i..n)` with non-256-periodic deterministic pattern mixing high index bits.
+(def- pat-fill ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let ((b (fxand (fx+ (fx+ (fx* i seed) (fxshr i 8)) (fx+ (fxshr i 5) 17)) 255)))
+      (pat-fill (u8-vec-set v i b) (fx+ i 1) n seed))))
+
+;; Scalar byte-by-byte 2D blit reference for one row `j..w`.
+(def- ref-row ((d !u8-vec) (doff i64) (s u8-vec) (soff i64) (j i64) (w i64)) -> !u8-vec
+  (if (fx>= j w)
+    d
+    (ref-row (u8-vec-set d (fx+ doff j) (u8-vec-ref s (fx+ soff j))) doff s soff (fx+ j 1) w)))
+
+;; Scalar byte-by-byte 2D blit reference matching `u8-vec-blit-2d` semantics for rows `r..rows`.
+(def- ref-blit2d ((d !u8-vec) (doff i64) (dst i64) (s u8-vec) (soff i64) (sst i64)
+                  (w i64) (r i64) (rows i64)) -> !u8-vec
+  (if (fx>= r rows)
+    d
+    (ref-blit2d (ref-row d (fx+ doff (fx* r dst)) s (fx+ soff (fx* r sst)) 0 w)
+                doff dst s soff sst w (fx+ r 1) rows)))
+
+;; Assert byte-for-byte equality of `u8-vec-blit-2d` against `ref-blit2d` across the full destination buffer.
+(def- chk-blit ((dlen i64) (doff i64) (dst i64) (slen i64) (soff i64) (sst i64) (w i64) (rows i64) (lbl str)) -> i64
+  (let* (((d0 !u8-vec) (pat-fill (u8-vec-make dlen 0) 0 dlen 7))
+         ((d1 !u8-vec) (pat-fill (u8-vec-make dlen 0) 0 dlen 7))
+         ((s0 !u8-vec) (pat-fill (u8-vec-make slen 0) 0 slen 13))
+         (s (u8-vec-copy s0 0 s0 0 0))
+         ((got !u8-vec) (u8-vec-blit-2d d0 doff dst s soff sst w rows))
+         ((exp !u8-vec) (ref-blit2d d1 doff dst s soff sst w 0 rows)))
+    (chk (u8-vec-eq-range got 0 exp 0 dlen) (cat "blit2d-" lbl))))
+
+;; Exercise AVX2 2D row blit across widths 31..1600, unaligned offsets, `dst==0`, and `dst<w` overlaps.
+(def- test-blit2d () -> i64
+  (let* ((_0 (chk-blit 256 0 0 512 3 40 31 4 "dst0-31"))
+         (_1 (chk-blit 256 5 0 512 1 40 32 4 "dst0-32"))
+         (_2 (chk-blit 512 7 0 512 3 64 160 3 "dst0-160"))
+         (_3 (chk-blit 640 3 20 640 1 64 48 5 "dstlt-20"))
+         (_4 (chk-blit 1024 11 32 1024 5 80 64 5 "dstlt-32"))
+         (_5 (chk-blit 1024 13 33 1024 7 80 64 5 "dstlt-33"))
+         (_6 (chk-blit 2048 13 96 2048 7 160 160 5 "dstlt-96"))
+         (_7 (chk-blit 2048 17 127 2048 5 160 160 4 "dstlt-127"))
+         (_8 (chk-blit 2048 1 128 2048 11 160 160 4 "dstlt-128"))
+         (_9 (chk-blit 2048 19 159 2048 3 200 200 4 "dstlt-159"))
+         (_10 (chk-blit 1024 1 64 1024 9 64 32 6 "eq-32"))
+         (_11 (chk-blit 1024 15 96 1024 2 96 65 5 "eq-65"))
+         (_12 (chk-blit 2048 17 160 2048 5 160 127 5 "eq-127"))
+         (_13 (chk-blit 2048 1 160 2048 11 160 128 5 "eq-128"))
+         (_14 (chk-blit 2048 3 160 2048 7 160 129 5 "eq-129"))
+         (_15 (chk-blit 4096 29 300 4096 13 300 257 6 "eq-257"))
+         (_16 (chk-blit 8192 5 600 8192 21 600 513 6 "eq-513"))
+         (_17 (chk-blit 16384 19 1600 16384 11 1600 1600 8 "eq-1600-unaligned")))
+    0))
+
+;; 5-store `u8-vec-set-u32` loop with same-target `if` color selection (Loop BCE, min-trips=3, `__pwf`, `l.select`).
+(def- paint-5px! ((row !u8-vec) (base i64) (i i64) (n i64) (le-bg i64) (le-fg i64)) -> !u8-vec
+  (if (fx>= i n)
+    row
+    (let* ((off (fx+ base (fxshl i 5)))
+           (b5 (fxand (fx+ (fx* i 7) 3) 31))
+           ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand b5 16) 0) le-bg le-fg)))
+           ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand b5 8) 0) le-bg le-fg)))
+           ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand b5 4) 0) le-bg le-fg)))
+           ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand b5 2) 0) le-bg le-fg)))
+           ((r5 !u8-vec) (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand b5 1) 0) le-bg le-fg))))
+      (paint-5px! r5 base (fx+ i 1) n le-bg le-fg))))
+
+;; Verify `paint-5px!` output pixels for `i..n` against expected `le-bg`/`le-fg` bit pattern.
+(def- chk-5px ((row u8-vec) (base i64) (i i64) (n i64) (le-bg i64) (le-fg i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((off (fx+ base (fxshl i 5)))
+           (b5 (fxand (fx+ (fx* i 7) 3) 31))
+           (ok (and (fx= (u8-vec-u32-at row (fx+ off 4)) (if (fx= (fxand b5 16) 0) le-bg le-fg))
+                    (fx= (u8-vec-u32-at row (fx+ off 8)) (if (fx= (fxand b5 8) 0) le-bg le-fg))
+                    (fx= (u8-vec-u32-at row (fx+ off 12)) (if (fx= (fxand b5 4) 0) le-bg le-fg))
+                    (fx= (u8-vec-u32-at row (fx+ off 16)) (if (fx= (fxand b5 2) 0) le-bg le-fg))
+                    (fx= (u8-vec-u32-at row (fx+ off 20)) (if (fx= (fxand b5 1) 0) le-bg le-fg)))))
+      (if ok (chk-5px row base (fx+ i 1) n le-bg le-fg) nil))))
+
+;; Exercise same-target `if` selection alongside checked arithmetic (multi-result `l.add.ovf` live SSA names).
+(def- ovf-select-sum ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((s (+ i 100))
+           (v (if (fx= (fxand i 1) 0) s (+ i 200))))
+      (ovf-select-sum (fx+ i 1) n (fx+ acc v)))))
+
 ;; Affine `!u8-vec` loop reading a raw-f64 struct field (`rt_b_vec_ref` -> `rt_f64_box` GC under `GC64K`)
 ;; between two `u8-vec-set-u32` stores (guards Sol #1: `rt_b_vec_ref` must not be whitelisted in `__pwf`).
 (def- gc-raw-f64-between-writes ((buf !u8-vec) (rp RawPair) (i i64) (acc f64)) -> !u8-vec
@@ -111,10 +199,11 @@
 (def- inl-const-fold ((k i64) (a i64) (b i64) (c i64)) -> i64
   (if (fx= k 0) 0 (fx+ (fx+ a b) (fx+ c k))))
 
-;; Run exhaustive AVX2 equality/copy/fill, error-order, static-vec immutability, UTF-8 BCE, and GC64K checks.
+;; Run exhaustive AVX2 equality/copy/fill/blit2d, error-order, static-vec immutability, UTF-8 BCE, GC64K, and Loop BCE/select checks.
 (def main () -> str !try
   (let* ((_a (sweep-eq-sizes (list 0 1 31 32 63 64 65 95 96 127 128 129 255 256 257 320 512)))
          (_b (test-cf-sizes (list 0 1 15 16 31 32 63 64 95 96 127 128 129 255 256 257 384 640)))
+         (_bl (test-blit2d))
          ((b0 !u8-vec) (u8-vec-make 600 0))
          ((b1 !u8-vec) (u8-vec-fill b0 0 200 11))
          ((b2 !u8-vec) (u8-vec-fill b1 200 200 22))
@@ -124,27 +213,37 @@
          ((b4 !u8-vec) (u8-vec-fill b3 0 160 199))
          ((b5 !u8-vec) (u8-vec-copy b4 160 b4 0 160))
          (_o1 (chk (u8-vec-eq-range b5 0 b5 160 160) "disjoint-same-buf"))
-         ;; Exact a-first diagnostic parity when `a` has tag 5 wrong subtag and `b` has wrong tag (Sol #2 / Opus M3).
          (ea (xa-try (lambda () (u8-vec-eq-range (as-any #(1)) 0 (u8-vec-make 1 0) 0 0))))
          (eab (xa-try (lambda () (u8-vec-eq-range (as-any #(1)) 0 (as-any 0) 0 0))))
          (_eo (chk (and (eq (vec-ref ea 0) 'err) (eq (vec-ref eab 0) 'err)
                         (equal (vec-ref ea 1) (vec-ref eab 1))) "eq-range-err-order"))
-         ;; Static-vec literal immutability: `vec-set` copies on write and never mutates static `.data` (Opus H1).
          (mut-v (vec-set (as-any (fix-lut)) 0 "x"))
          (_d (chk (and (equal (vec-ref mut-v 0) "x") (fx= (vec-ref (fix-lut) 0) 10)
                        (fx= (vec-ref (fix-lut) 15) 160)) "fix-lut-immut"))
          (_e (chk (equal (vec-ref (mix-lut) 1) "two") "mix-lut-str"))
          (_f (chk (equal (vec-ref (big-lut) 0) 999999999999999999999999999999) "big-lut"))
          (_g (chk (eq (vec-ref (xa-try (lambda () (vec-ref (fix-lut) 16))) 0) 'err) "fix-lut-oob"))
-         ;; String relational BCE including multibyte UTF-8 last byte (Opus L7).
          (_h (chk (fx= (sum-str-lut "" 0 0) 0) "str-empty"))
          (_i (chk (fx= (sum-str-lut "ABC" 0 0) 198) "str-abc"))
          (_j (chk (fx= (sum-str-lut "Keys: AlienPic" 0 0) 1275) "str-long"))
          (u8s "héllo")
          (_u8 (chk (and (fx= (len u8s) 6) (fx= (byte u8s 5) 111) (fx= (sum-str-lut u8s 0 0) 795)) "str-utf8"))
          (_k (chk (eq (vec-ref (xa-try (lambda () (byte "AB" 2))) 0) 'err) "str-oob"))
-         ;; GC64K raw-f64 struct read between affine u8-vec-set-u32 writes (Sol #1).
          ((gb !u8-vec) (gc-raw-f64-between-writes (u8-vec-make 16 0) (make-rawpair 1.5 2.25) 0 0.0))
          (_gc (chk (and (fx= (u8-vec-u32-at gb 0) 1600) (fx= (u8-vec-u32-at gb 4) 1601)) "gc-raw-f64-u8w"))
-         (_l (chk (fx= (fx+ (inl-const-fold 0 10 20 30) (inl-const-fold 5 10 20 30)) 65) "inl-const-fold")))
+         (_l (chk (fx= (fx+ (inl-const-fold 0 10 20 30) (inl-const-fold 5 10 20 30)) 65) "inl-const-fold"))
+         ;; Track 1 Loop BCE + BW coalescing + l.select + len<4 OOB traps + multi-result ovf select.
+         (bg 4280490506)
+         (fg 4294639103)
+         ((v3 !u8-vec) (paint-5px! (u8-vec-make 128 0) 0 0 3 bg fg))
+         ((v5 !u8-vec) (paint-5px! (u8-vec-make 256 0) 16 0 5 bg fg))
+         ((v32 !u8-vec) (paint-5px! (u8-vec-make 1280 0) 32 0 32 bg fg))
+         (_p3 (chk (chk-5px v3 0 0 3 bg fg) "paint5-3"))
+         (_p5 (chk (chk-5px v5 16 0 5 bg fg) "paint5-5"))
+         (_p32 (chk (chk-5px v32 32 0 32 bg fg) "paint5-32"))
+         (_ob0 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 0 0) 0 0 1 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob0"))
+         (_ob2 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 2 0) 0 0 3 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob2"))
+         (_ob23 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 23 0) 0 0 1 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob23"))
+         (_ob87 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 87 0) 0 0 3 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob87"))
+         (_os (chk (fx= (ovf-select-sum 0 10 0) 1545) "ovf-select-sum")))
     "DESKTOP_AVX2_BCE_PARITY_OK"))

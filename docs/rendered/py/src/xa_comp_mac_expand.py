@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 88 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 94 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -11,6 +11,7 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -65,38 +66,38 @@ def xa_qq_const_val(e):
     else:
         return e
 
-# Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into `list` (<=64
-# args) or `append`.
+# Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into shadow-proof
+# `__xa_b_list` (<=64 args) or `__xa_b_append`.
 def xa_qq_mk_cons(a, b):
     if (al_truthy(xa_qq_const_p(a)) and al_truthy(xa_qq_const_p(b))):
         return [sym("quote"), cons(xa_qq_const_val(a), xa_qq_const_val(b))]
     elif (b is None):
-        return [sym("list"), a]
-    elif (pairp(b) and al_eq(head(b), sym("list")) and (xa_list_len(tail(b)) < 64)):
-        return cons(sym("list"), cons(a, tail(b)))
-    elif (pairp(b) and al_eq(head(b), sym("list"))):
-        return [sym("append"), [sym("list"), a], b]
+        return [sym("__xa_b_list"), a]
+    elif (pairp(b) and al_eq(head(b), sym("__xa_b_list")) and (xa_list_len(tail(b)) < 64)):
+        return cons(sym("__xa_b_list"), cons(a, tail(b)))
+    elif (pairp(b) and al_eq(head(b), sym("__xa_b_list"))):
+        return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b]
     elif (pairp(b) and
-        al_eq(head(b), sym("append")) and
+        al_eq(head(b), sym("__xa_b_append")) and
         pairp(tail(b)) and
         pairp(tail(tail(b))) and
         (tail(tail(tail(b))) is None) and
         pairp(nth(1, b)) and
-        al_eq(head(nth(1, b)), sym("list"))):
+        al_eq(head(nth(1, b)), sym("__xa_b_list"))):
         if (xa_list_len(tail(nth(1, b))) < 64):
-            return [sym("append"), cons(sym("list"), cons(a, tail(nth(1, b)))), nth(2, b)]
+            return [sym("__xa_b_append"), cons(sym("__xa_b_list"), cons(a, tail(nth(1, b)))), nth(2, b)]
         else:
-            return [sym("append"), [sym("list"), a], b]
-    elif (pairp(b) and al_eq(head(b), sym("append"))):
-        return [sym("append"), [sym("list"), a], b]
+            return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b]
+    elif (pairp(b) and al_eq(head(b), sym("__xa_b_append"))):
+        return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b]
     elif (pairp(b) and
         al_eq(head(b), sym("quote")) and
         pairp(tail(b)) and
         (tail(tail(b)) is None) and
         al_truthy(xa_proper_list_p(nth(1, b)))):
-        return [sym("append"), [sym("list"), a], b]
+        return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b]
     else:
-        return [sym("cons"), a, b]
+        return [sym("__xa_b_cons"), a, b]
 
 # Checks that `quasiquote`, `unquote`, or `unquote-splicing` carries exactly one operand.
 def xa_qq_one_arg_p(tl):
@@ -191,12 +192,12 @@ def xa_qq_cont(val, kstk):
             return xa_qq_cont(xa_qq_mk_cons(nth(1, fr), val), rem)
         elif al_equal(kind, 2):
             spl = xa_qq_splice_chk(nth(1, fr))
-            return xa_qq_cont((spl if (val is None) else [sym("append"), spl, val]), rem)
+            return xa_qq_cont((spl if (val is None) else [sym("__xa_b_append"), spl, val]), rem)
         elif al_equal(kind, 4):
             vres = (
                 cons(sym("__xa_vec_lit"), xa_qq_const_val(val))
                 if al_truthy(xa_qq_const_p(val))
-                else [sym("apply"), sym("vec"), val]
+                else [sym("__xa_b_apply"), sym("__xa_b_vec"), val]
             )
             return xa_qq_cont(vres, rem)
         elif al_equal(kind, 5):
@@ -214,8 +215,12 @@ def xa_qq_splice_chk(x):
             [sym("xa-std-proper-list-p"), sym("__xa_qs")],
             sym("__xa_qs"),
             [
-                sym("error"),
-                [sym("cat"), "unquote-splicing: expected proper list, got ", [sym("format-sexp"), sym("__xa_qs")]]
+                sym("__xa_b_error"),
+                [
+                    sym("__xa_b_cat"),
+                    "unquote-splicing: expected proper list, got ",
+                    [sym("__xa_b_format-sexp"), sym("__xa_qs")]
+                ]
             ]
         ]
     ]
@@ -232,6 +237,62 @@ def xa_mac_rw_qq(args, kstk, stbl, gid):
     form = xa_qq_expand_args(args)
     _sbx = xa_mac_sbx_chk(form, stbl)
     return xa_mac_rw_eval(form, kstk, stbl, gid)
+
+# True when `x` is the symbol `map` (case-insensitive).
+def xa_mac_sym_is_map_p(x):
+    return (symbolp(x) and (al_bool((not (x is None))) and al_equal(string_downcase(str(x)), "map")))
+
+# True when a parameter list (`x`, `(x T ...)`, or dotted rest) binds the name `map`.
+def xa_mac_params_bind_map_p(ps):
+    if (ps is None):
+        return None
+    elif symbolp(ps):
+        return xa_mac_sym_is_map_p(ps)
+    elif (pairp(ps) is None):
+        return None
+    elif al_truthy((
+        lambda p:
+            al_or(xa_mac_sym_is_map_p(p), lambda: (xa_mac_sym_is_map_p(head(p)) if pairp(p) else None))
+    )(head(ps))):
+        return True
+    else:
+        return xa_mac_params_bind_map_p(tail(ps))
+
+# True when any binding in a `let`/`let*`/`par-let` binding list binds `map`.
+def xa_mac_bnds_bind_map_p(bs):
+    if (pairp(bs) is None):
+        return None
+    elif al_truthy((lambda b: (xa_mac_sym_is_map_p(xa_mac_bnd_var(b)) if pairp(b) else None))(head(bs))):
+        return True
+    else:
+        return xa_mac_bnds_bind_map_p(tail(bs))
+
+# True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun).
+def xa_mac_pat_binds_map_p(pat):
+    return al_bool((not (xa_sb_has_p("map", xa_mac_pat_syms_avl([pat], None)) is None)))
+
+# True when any top-level definition in `forms` defines a bare function or global named `map`.
+def xa_mac_forms_def_map_p(forms):
+    if (pairp(forms) is None):
+        return None
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            pairp(tail(f)) and
+            al_truthy(xa_str_in(string_downcase(str(head(f))), "def", "def-", "defun", "defun-local", "defvar")) and
+            al_truthy(xa_mac_sym_is_map_p(xa_def_hdr_name(nth(1, f))))):
+            return True
+        else:
+            return xa_mac_forms_def_map_p(tail(forms))
+
+# Returns `(stbl' . kstk')`: when `cond-p` holds and `map` is not already shadowed in `stbl`, marks
+# `" ?map_shad"` and pushes a restore frame (`kind 13`) onto `kstk`.
+def xa_mac_with_map_shad(cond_p, stbl, kstk):
+    if (al_truthy(cond_p) and (xa_sb_get_val(" ?map_shad", stbl) is None)):
+        return cons(xa_avl_put(" ?map_shad", True, stbl), cons([13, stbl], kstk))
+    else:
+        return cons(stbl, kstk)
 
 # Main explicit-stack macro-expansion evaluator dispatching special forms, `match`, `recv-match`,
 # `par-let`, `->>`, and `map`.
@@ -266,10 +327,14 @@ def xa_mac_rw_eval(expr, kstk, stbl, gid):
             elif al_equal(hn, "lambda"):
                 lh = xa_parse_lambda_hdr(args)
                 pfx = ([hd, nth(0, lh), sym("->"), nth(3, lh)] if al_truthy(nth(2, lh)) else [hd, nth(0, lh)])
-                return xa_mac_rw_list(nth(4, lh), cons([1, pfx], kstk), stbl, gid)
+                sc = xa_mac_with_map_shad(xa_mac_params_bind_map_p(nth(0, lh)), stbl, cons([1, pfx], kstk))
+                return xa_mac_rw_list(nth(4, lh), tail(sc), head(sc), gid)
             elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
                 nhd = (sym("mv-let") if al_equal(hn, "bind") else hd)
-                return xa_mac_rw_list(tail(args), cons([1, [nhd, head(args)]], kstk), stbl, gid)
+                if (pairp(args) and pairp(tail(args)) and al_truthy(xa_mac_params_bind_map_p(head(args)))):
+                    return xa_mac_rw_eval(nth(1, args), cons([14, nhd, head(args), tail(tail(args))], kstk), stbl, gid)
+                else:
+                    return xa_mac_rw_list(tail(args), cons([1, [nhd, head(args)]], kstk), stbl, gid)
             elif al_equal(hn, "__xa_setq"):
                 return xa_mac_rw_list(tail(args), cons([1, [hd, head(args)]], kstk), stbl, gid)
             elif al_equal(hn, "case"):
@@ -281,10 +346,12 @@ def xa_mac_rw_eval(expr, kstk, stbl, gid):
                 return xa_mac_rw_eval(head(bf), kstk, stbl, tail(bf))
             elif al_equal(hn, "recv-match"):
                 parsed = xa_mac_parse_recv_raw(args, None, None, None)
-                return xa_mac_rw_clauses(xa_mac_recv_to_clauses(parsed), cons([9], kstk), stbl, gid)
-            elif (al_equal(hn, "map") and al_truthy(xa_mac_even_len_p(args))):
+                return xa_mac_rw_clauses_mode(xa_mac_recv_to_clauses(parsed), True, cons([9], kstk), stbl, gid)
+            elif (al_equal(hn, "map") and
+                al_truthy(xa_mac_even_len_p(args)) and
+                (xa_sb_get_val(" ?map_shad", stbl) is None)):
                 if (args is None):
-                    return xa_mac_rw_cont([sym("make-map")], kstk, stbl, gid)
+                    return xa_mac_rw_cont([sym("__xa_b_make-map")], kstk, stbl, gid)
                 else:
                     return xa_mac_rw_list(args, cons([8], kstk), stbl, gid)
             else:
@@ -315,11 +382,17 @@ def xa_mac_rw_cont(val, kstk, stbl, gid):
             ndone = cons([nth(5, fr), bval], nth(2, fr))
             btodo = nth(3, fr)
             body = nth(4, fr)
+            is_star = al_equal(string_downcase(str(hd)), "let*")
             if (btodo is None):
-                return xa_mac_rw_list(body, cons([1, [hd, reverse(ndone)]], rem), stbl, gid)
+                sc = xa_mac_with_map_shad((xa_mac_sym_is_map_p(nth(5, fr)) if al_truthy(is_star) else xa_mac_bnds_bind_map_p(ndone)), stbl, cons([1, [hd, reverse(ndone)]], rem))
+                return xa_mac_rw_list(body, tail(sc), head(sc), gid)
             else:
                 bn = head(btodo)
-                return xa_mac_rw_eval(nth(1, bn), cons([2, hd, ndone, tail(btodo), body, xa_mac_bnd_var(bn), xa_mac_rw_bnd_type_in(bn, stbl)], rem), stbl, gid)
+                sc = xa_mac_with_map_shad((xa_mac_sym_is_map_p(nth(5, fr)) if al_truthy(is_star) else None), stbl, rem)
+                return xa_mac_rw_eval(nth(1, bn), cons(
+                    [2, hd, ndone, tail(btodo), body, xa_mac_bnd_var(bn), xa_mac_rw_bnd_type_in(bn, head(sc))],
+                    tail(sc)
+                ), head(sc), gid)
         elif al_equal(kind, 3):
             ndone = cons(val, nth(1, fr))
             todo = nth(2, fr)
@@ -331,20 +404,23 @@ def xa_mac_rw_cont(val, kstk, stbl, gid):
             ncl = cons(nth(3, fr), val)
             ndone = cons(ncl, nth(1, fr))
             todo = nth(2, fr)
+            pat_p = xa_nth_safe(4, fr)
             if (todo is None):
                 return xa_mac_rw_cont(reverse(ndone), rem, stbl, gid)
             else:
                 nxt = head(todo)
-                return xa_mac_rw_list(tail(nxt), cons([4, ndone, tail(todo), head(nxt)], rem), stbl, gid)
+                k1 = cons([4, ndone, tail(todo), head(nxt), pat_p], rem)
+                sc = xa_mac_with_map_shad((xa_mac_pat_binds_map_p(head(nxt)) if al_truthy(pat_p) else None), stbl, k1)
+                return xa_mac_rw_list(tail(nxt), tail(sc), head(sc), gid)
         elif al_equal(kind, 5):
             return xa_mac_rw_clauses(nth(2, fr), cons([1, [nth(1, fr), val]], rem), stbl, gid)
         elif al_equal(kind, 6):
-            return xa_mac_rw_clauses(nth(1, fr), cons([7, val], rem), stbl, gid)
+            return xa_mac_rw_clauses_mode(nth(1, fr), True, cons([7, val], rem), stbl, gid)
         elif al_equal(kind, 7):
             mr = xa_mac_expand_match(nth(1, fr), val, stbl, gid)
             return xa_mac_rw_cont(head(mr), rem, stbl, tail(mr))
         elif al_equal(kind, 8):
-            return xa_mac_rw_cont(xa_mac_build_map_put(val, [sym("make-map")]), rem, stbl, gid)
+            return xa_mac_rw_cont(xa_mac_build_map_put(val, [sym("__xa_b_make-map")]), rem, stbl, gid)
         elif al_equal(kind, 9):
             mr = xa_mac_expand_recv_match(val, stbl, gid)
             return xa_mac_rw_cont(head(mr), rem, stbl, tail(mr))
@@ -358,10 +434,16 @@ def xa_mac_rw_cont(val, kstk, stbl, gid):
             lhss = nth(3, fr)
             body = nth(4, fr)
             if (btodo is None):
-                return xa_mac_rw_list(body, cons([12, reverse(lhss), reverse(ndone)], rem), stbl, gid)
+                sc = xa_mac_with_map_shad(xa_mac_params_bind_map_p(lhss), stbl, cons([12, reverse(lhss), reverse(ndone)], rem))
+                return xa_mac_rw_list(body, tail(sc), head(sc), gid)
             else:
                 bn = head(btodo)
                 return xa_mac_rw_eval(nth(1, bn), cons([11, ndone, tail(btodo), cons(head(bn), lhss), body], rem), stbl, gid)
+        elif al_equal(kind, 13):
+            return xa_mac_rw_cont(val, rem, nth(1, fr), gid)
+        elif al_equal(kind, 14):
+            sc = xa_mac_with_map_shad(True, stbl, cons([1, [nth(1, fr), nth(2, fr), val]], rem))
+            return xa_mac_rw_list(nth(3, fr), tail(sc), head(sc), gid)
         else:
             lhss = nth(1, fr)
             vals = nth(2, fr)
@@ -653,8 +735,16 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
                 else:
                     rwp = xa_mac_rw_param_preds(nth(2, f), fnstbl, gid, None)
                     rwr = xa_mac_rw_ret_pred(hasret, rawret, fnstbl, tail(rwp))
+                    body_stbl = (
+                        lambda s0:
+                            (
+                                xa_avl_put(" ?map_shad", True, s0)
+                                if (al_truthy(xa_mac_params_bind_map_p(nth(2, f))) and (xa_sb_get_val(" ?map_shad", s0) is None))
+                                else s0
+                            )
+                    )(xa_mac_def_scope_stbl(nth(2, f), body, fnstbl))
                     rw = (
-                        xa_mac_rw_list(body, None, xa_mac_def_scope_stbl(nth(2, f), body, fnstbl), tail(rwr))
+                        xa_mac_rw_list(body, None, body_stbl, tail(rwr))
                         if al_truthy(body_needs)
                         else cons(body, tail(rwr))
                     )
@@ -675,13 +765,18 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
 
 # Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 def xa_mac_expand_top_loop(forms, stbl, gid, acc):
-    hit = xa_avl_get("__sbx_nodelim", stbl)
+    stbl1 = (
+        xa_avl_put(" ?map_shad", True, stbl)
+        if (al_truthy(xa_mac_forms_def_map_p(forms)) and (xa_sb_get_val(" ?map_shad", stbl) is None))
+        else stbl
+    )
+    hit = xa_avl_get("__sbx_nodelim", stbl1)
     lim = tail(hit)
     cnt = (0 if (hit is None) else xa_mac_count_nodes_spine(acc, None, 0, lim))
     if (al_truthy(hit) and (cnt > lim)):
         raise RuntimeError("Sandbox error: expanded expression too large")
     else:
-        return xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt)
+        return xa_mac_expand_top_counted(forms, stbl1, gid, acc, lim, cnt)
 
 # Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 def xa_internal_op_name_p(hn):

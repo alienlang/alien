@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3819,8 +3819,11 @@ inline std::string al_string_downcase(std::string s) {
     const auto valtbl = xa_air_fn_valtbl(fn);
     const auto nrets = xa_list_len(xa_air_fn_rets(fn));
     const auto pure_p = al_equal(xa_air_fn_caps(fn), int64_t{0});
+    const auto compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact");
     const auto max_insts = [&]() -> AlVal {
-      if (al_truthy(pure_p)) {
+      if (al_truthy(compact_p)) {
+        return int64_t{10};
+      } else if (al_truthy(pure_p)) {
         if (nrets > int64_t{1}) {
           return int64_t{64};
         } else {
@@ -3841,7 +3844,15 @@ inline std::string al_string_downcase(std::string s) {
         (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))),
         [&]() -> AlVal {
           return al_and(
-            (al_len(insts) <= (al_truthy(pure_p) ? int64_t{20} : int64_t{40})),
+            (al_len(insts) <= [&]() -> AlVal {
+              if (al_truthy(compact_p)) {
+                return int64_t{10};
+              } else if (al_truthy(pure_p)) {
+                return int64_t{20};
+              } else {
+                return int64_t{40};
+              }
+            }()),
             [&]() -> AlVal {
               return al_and(
                 xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, nullptr, xa_air_fn_name(fn)),
@@ -3873,7 +3884,15 @@ inline std::string al_string_downcase(std::string s) {
       );
     } else if ((nb >= int64_t{2}) &&
       (nrets <= int64_t{4}) &&
-      al_truthy((al_truthy(pure_p) ? (nb <= ((nrets > int64_t{1}) ? int64_t{12} : int64_t{360})) : (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}))))) {
+      al_truthy([&]() -> AlVal {
+        if (al_truthy(compact_p)) {
+          return (nb <= int64_t{3});
+        } else if (al_truthy(pure_p)) {
+          return (nb <= ((nrets > int64_t{1}) ? int64_t{12} : int64_t{360}));
+        } else {
+          return (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}));
+        }
+      }())) {
       const auto blk0 = al_at_c<0>(blocks);
       const auto blkidx = xa_air_fn_blkidx(fn);
       return al_and(
@@ -6139,19 +6158,41 @@ inline std::string al_string_downcase(std::string s) {
 /// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
 /// sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
 /// inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
+/// True when any function in `fns` carries the `wasm-compact` attribute.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_any_compact_p(auto fns) {
+  if (al_is_null(fns)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_head(fns)), "wasm-compact"))) {
+    return true;
+  } else {
+    return xa_air_opt_h_any_compact_p(al_tail(fns));
+  }
+}
+
+/// Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes).
 [[nodiscard]] AlVal xa_air_opt_h_inline_mod(auto hmod) {
   if (!(al_is_pair(hmod) && al_eq(al_head(hmod), al_sym("air-mod")))) {
     return hmod;
   } else {
     const auto funcs = xa_air_mod_funcs(hmod);
+    const auto compact_p = xa_air_opt_h_any_compact_p(funcs);
     const auto data_kinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{}), al_sym("keep-frames"), true);
-    const auto nfuns = xa_air_ipa_plist_mod(
-      xa_air_opt_h_mv_stamp_fns_dk(
-        xa_air_w13b_promote_mod(
-          xa_air_ipa_ret_sroa(
-            xa_air_opt_h_inline_leaf_loops_fns(
-              xa_air_opt_h_inline_local_fns(
-                xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+    const auto nfuns = [&]() -> AlVal {
+      if (al_truthy(compact_p)) {
+        return xa_air_opt_h_mv_stamp_fns_dk(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds);
+      } else {
+        return xa_air_ipa_plist_mod(
+          xa_air_opt_h_mv_stamp_fns_dk(
+            xa_air_w13b_promote_mod(
+              xa_air_ipa_ret_sroa(
+                xa_air_opt_h_inline_leaf_loops_fns(
+                  xa_air_opt_h_inline_local_fns(
+                    xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+                    data_kinds
+                  ),
+                  data_kinds
+                ),
                 data_kinds
               ),
               data_kinds
@@ -6159,11 +6200,9 @@ inline std::string al_string_downcase(std::string s) {
             data_kinds
           ),
           data_kinds
-        ),
-        data_kinds
-      ),
-      data_kinds
-    );
+        );
+      }
+    }();
     if (al_eq(nfuns, funcs)) {
       return hmod;
     } else {

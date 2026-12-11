@@ -903,10 +903,16 @@ export function runMetric3Controls(wasmBytes) {
 }
 
 async function tryImportPlaywright() {
-  for (const modName of ['playwright', 'playwright-core']) {
+  const envPath = process.env.PLAYWRIGHT_CORE_PATH;
+  const specs = envPath
+    ? [envPath.endsWith('.js') || envPath.endsWith('.mjs') ? envPath : path.join(envPath, 'index.mjs'),
+       path.join(envPath, 'index.js'), 'playwright', 'playwright-core']
+    : ['playwright', 'playwright-core'];
+  for (const modName of specs) {
     try {
       const m = await import(modName);
       if (m && m.chromium) return m.chromium;
+      if (m && m.default && m.default.chromium) return m.default.chromium;
     } catch (_err) {
       // Not installed.
     }

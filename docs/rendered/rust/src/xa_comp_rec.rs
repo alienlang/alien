@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 252 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 267 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4571,6 +4571,96 @@ fn xa_air_ptw_b0_kind_ok_p(rec: Val, exits: Val) -> Val {
     }
 }
 
+/// Inside a `<fn>__pwf` twin's `lv-wdisp` loop-versioning dispatch block, fold `l.tc.load sandbox` to `0` and
+/// `(call.rt rt_w1d_vec_writable (l.sub (l.val.bits V) 5))` to `1` when `V` is proven writable at block entry (`b-st`).
+// local
+fn xa_air_ptw_elide_wdisp_insts(insts: Val, i: Val, n: Val, b_st: Val, bits_m: Val, ob_m: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_pwf_op(ins);
+        let args = xa_air_inst_args(ins);
+        let dst = xa_air_pwf_dst(ins);
+        let bits_m1 = if ((op == "l.val.bits") &&
+                pairp(args) &&
+                (!dst.is_none()) &&
+                (!xa_air_pwf_var(head(args)).is_none())) {
+            map_put(bits_m, dst, xa_air_pwf_var(head(args)))
+        } else {
+            bits_m
+        };
+        let ob_m1 = if ((op == "l.sub") &&
+                (xa_list_len(args) == 2) &&
+                (!dst.is_none()) &&
+                (nth(1, args) == vec![sym("imm-i"), 5]) &&
+                (!xa_air_pwf_var(head(args)).is_none()) &&
+                bits_m1.contains_key(xa_air_pwf_var(head(args)))) {
+            map_put(ob_m, dst, bits_m1.get(xa_air_pwf_var(head(args))))
+        } else {
+            ob_m
+        };
+        let nins = (if ((op == "l.tc.load") &&
+            (xa_list_len(args) == 2) &&
+            (nth(1, args) == vec![sym("imm-sym"), "sandbox"]) &&
+            (!dst.is_none())) { xa_air_mk_inst(
+            xa_air_inst_dsts(ins),
+            "l.add",
+            vec![vec![sym("imm-i"), 0], vec![sym("imm-i"), 0]],
+            None,
+            None,
+            None
+        ) } else { (if ((op == "call.rt") &&
+            (xa_list_len(args) == 2) &&
+            (xa_air_v_callee_name(args) == "rt_w1d_vec_writable") &&
+            (!dst.is_none()) &&
+            (!(xa_air_pwf_var(nth(1, args))).is_none()) &&
+            al_truthy(&({
+                let vn = ob_m1.get(xa_air_pwf_var(nth(1, args)));
+                ((!vn.is_none()) && b_st.contains_key(vn))
+            }))) { xa_air_mk_inst(
+            xa_air_inst_dsts(ins),
+            "l.add",
+            vec![vec![sym("imm-i"), 1], vec![sym("imm-i"), 0]],
+            None,
+            None,
+            None
+        ) } else { ins }) });
+        xa_air_ptw_elide_wdisp_insts(insts, al_wrap((i + 1)), n, b_st, bits_m1, ob_m1, cons(nins, acc))
+    }
+}
+
+/// Apply `xa-air-ptw-elide-wdisp-insts` to every `lv-wdisp` block of a `<fn>__pwf` twin.
+// local
+fn xa_air_ptw_elide_lv_wdisp(blocks: Val, i: Val, nb: Val, nst: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, i);
+        let b_st = if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-wdisp"))) {
+            nst.get(xa_air_blk_name(blk))
+        } else {
+            None
+        };
+        let nblk = if b_st.is_none() {
+            blk
+        } else {
+            {
+                let insts = xa_air_blk_insts(blk);
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_ptw_elide_wdisp_insts(insts, 0, xa_air_v_ninsts(insts), b_st, HashMap::new(), HashMap::new(), None),
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+            }
+        };
+        xa_air_ptw_elide_lv_wdisp(blocks, al_wrap((i + 1)), nb, nst, cons(nblk, acc))
+    }
+}
+
 // local
 fn xa_air_ptw_build_twin(rec: Val, twins: Val, conv: Val, retp: Val) -> Val {
     let fn_ = rec[0];
@@ -4628,8 +4718,9 @@ fn xa_air_ptw_build_twin(rec: Val, twins: Val, conv: Val, retp: Val) -> Val {
         HashMap::new()
     };
     let b1 = xa_air_fn_blocks(tfn1);
-    let uses1 = xa_air_pwf_uses(b1, 0, b1.len(), HashMap::new());
-    let b2 = xa_air_ptw_inline_cold_blks(b1, 0, b1.len(), rec[3], nst, uses1, None, None);
+    let b1b = xa_air_ptw_elide_lv_wdisp(b1, 0, b1.len(), nst, None);
+    let uses1 = xa_air_pwf_uses(b1b, 0, b1b.len(), HashMap::new());
+    let b2 = xa_air_ptw_inline_cold_blks(b1b, 0, b1b.len(), rec[3], nst, uses1, None, None);
     let tfn2 = xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(tfn1, b2));
     xa_air_opt_l_cfg_dce(xa_air_opt_bw_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_core(xa_air_opt_l_cfg_dce(tfn2)))))
 }
@@ -4874,8 +4965,249 @@ fn xa_air_ptw_apply_fns(fns: Val, twins: Val, conv: Val, retp: Val, acc: Val, ex
     }
 }
 
+/// Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
+// local
+fn xa_air_brs_taken_insts(insts: Val, i: i64, n: i64, taken: Val) -> Val {
+    if (i >= n) {
+        taken
+    } else {
+        let ds = xa_air_inst_dsts(xa_air_v_inst_at(insts, i));
+        xa_air_brs_taken_insts(insts, al_wrap((i + 1)), n, (if pairp(ds) { xa_air_brs_taken_params(ds, taken) } else { taken }))
+    }
+}
+
+/// Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
+// local
+fn xa_air_brs_taken_blks(blocks: Val, i: i64, nb: i64, taken: Val) -> Val {
+    if (i >= nb) {
+        taken
+    } else {
+        let blk = al_vec_ref(blocks, i);
+        let t1 = xa_air_brs_taken_params(xa_air_blk_params(blk), taken);
+        let insts = xa_air_blk_insts(blk);
+        xa_air_brs_taken_blks(blocks, al_wrap((i + 1)), nb, xa_air_brs_taken_insts(insts, 0, xa_air_v_ninsts(insts), t1))
+    }
+}
+
+/// Insert block parameter names into `taken`.
+// local
+fn xa_air_brs_taken_params(ps: Val, taken: Val) -> Val {
+    if ps.is_none() {
+        taken
+    } else {
+        xa_air_brs_taken_params(tail(ps), map_put(taken, xa_air_v_dst_name(head(ps)), true))
+    }
+}
+
+/// Build a map from block name to block vector for `blocks[i..nb-1]`.
+// local
+fn xa_air_brs_blk_map(blocks: Val, i: i64, nb: i64, m: Val) -> Val {
+    if (i >= nb) {
+        m
+    } else {
+        let blk = al_vec_ref(blocks, i);
+        xa_air_brs_blk_map(blocks, al_wrap((i + 1)), nb, map_put(m, xa_air_blk_name(blk), blk))
+    }
+}
+
+/// Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
+// local
+fn xa_air_brs_fresh(k: i64, taken: Val) -> Val {
+    let nm = concat("brc_", number_to_string(k));
+    if taken.contains_key(nm) {
+        xa_air_brs_fresh(al_wrap((k + 1)), taken)
+    } else {
+        vec![nm, al_wrap((k + 1)), map_put(taken, nm, true)]
+    }
+}
+
+/// Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil.
+// local
+fn xa_air_brs_match(cond_op: Val, tps: Val, targs: Val, fargs: Val, ndiff: i64, k: i64, taken: Val, sels: Val, rargs: Val) -> Val {
+    if (tps.is_none() && targs.is_none() && fargs.is_none()) {
+        vec![reverse(sels), reverse(rargs), k, taken]
+    } else if (tps.is_none() || targs.is_none() || fargs.is_none()) {
+        None
+    } else if (head(targs) == head(fargs)) {
+        xa_air_brs_match(cond_op, tail(tps), tail(targs), tail(fargs), ndiff, k, taken, sels, cons(head(targs), rargs))
+    } else if (ndiff >= 2) {
+        None
+    } else {
+        let p = head(tps);
+        let ty = xa_air_opt_licm_opstr(nth(1, p));
+        let no_facts = ((xa_list_len(p) < 3) || (nth(2, p)).is_none());
+        let ta = head(targs);
+        let fa = head(fargs);
+        if (al_truthy(&(no_facts)) &&
+            ((ty == "val") || (ty == "i64")) &&
+            al_truthy(&(xa_air_opt_licm_var_p(ta))) &&
+            al_truthy(&(xa_air_opt_licm_var_p(fa)))) {
+            let fr = xa_air_brs_fresh(k, taken);
+            let nm = nth(0, fr);
+            let ins = xa_air_mk_inst(vec![vec![nm, ty]], "l.select", vec![cond_op, ta, fa], None, None, None);
+            xa_air_brs_match(cond_op, tail(tps), tail(targs), tail(fargs), al_wrap((ndiff + 1)), nth(1, fr), nth(2, fr), cons(ins, sels), cons(vec![sym("var"), nm], rargs))
+        } else {
+            None
+        }
+    }
+}
+
+/// Append a small list of `l.select` instructions onto `insts` (vector).
+// local
+fn xa_air_brs_append_insts(insts: Val, extra: Val) -> Val {
+    if extra.is_none() {
+        insts
+    } else {
+        let n = xa_air_v_ninsts(insts);
+        let lst = xa_air_brs_insts_to_list(insts, 0, n, None);
+        xa_air_list_to_vec(xa_append_fast(lst, extra))
+    }
+}
+
+/// Convert instruction vector `insts[i..n-1]` into a list.
+// local
+fn xa_air_brs_insts_to_list(insts: Val, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        xa_air_brs_insts_to_list(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+    }
+}
+
+/// Rewrite same-target `(br c (T a...) (T b...))` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (T r...))`.
+// local
+fn xa_air_brs_rewrite_blks(blocks: Val, i: i64, nb: i64, bmap: Val, k: i64, taken: Val, acc: Val, changed: Val) -> Val {
+    if (i >= nb) {
+        cons(changed, xa_air_list_to_vec(reverse(acc)))
+    } else {
+        let blk = al_vec_ref(blocks, i);
+        let term = xa_air_blk_term(blk);
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        let same_br = if (!term.is_none()) {
+            if (xa_air_opt_licm_opstr(xa_air_term_op(term)) == "br") {
+                if (xa_list_len(targs) == 3) {
+                    if al_truthy(&(xa_air_opt_licm_var_p(nth(0, targs)))) {
+                        (
+                            pairp(nth(1, targs)) &&
+                            (
+                                al_eq(head(nth(1, targs)), sym("blk-ref")) &&
+                                (
+                                    pairp(nth(2, targs)) &&
+                                    (
+                                        al_eq(head(nth(2, targs)), sym("blk-ref")) &&
+                                        (
+                                            (nth(1, nth(1, targs)) == nth(1, nth(2, targs))) &&
+                                            (!(nth(1, nth(1, targs)) == xa_air_blk_name(blk)))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let tblk = (if al_truthy(&(same_br)) { bmap.get(nth(1, nth(1, targs))) } else { None });
+        let m = if tblk.is_none() {
+            None
+        } else {
+            xa_air_brs_match(nth(0, targs), xa_air_blk_params(tblk), nth(2, nth(1, targs)), nth(2, nth(2, targs)), 0, k, taken, None, None)
+        };
+        if m.is_none() {
+            xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, k, taken, cons(blk, acc), changed)
+        } else {
+            let ninsts = xa_air_brs_append_insts(xa_air_blk_insts(blk), nth(0, m));
+            let nterm = xa_air_opt_loop_jump(vec![sym("blk-ref"), nth(1, nth(1, targs)), nth(1, m)]);
+            let nblk = xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ninsts,
+                nterm,
+                xa_air_blk_attrs(blk)
+            );
+            xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, nth(2, m), nth(3, m), cons(nblk, acc), true)
+        }
+    }
+}
+
+/// Same-target `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
+pub fn xa_air_opt_br_select_fn(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let bmap = xa_air_brs_blk_map(blocks, 0, nb, HashMap::new());
+    let taken = xa_air_brs_taken_blks(blocks, 0, nb, xa_air_brs_taken_params(xa_air_fn_params(fn_), HashMap::new()));
+    let res = xa_air_brs_rewrite_blks(blocks, 0, nb, bmap, 0, taken, None, None);
+    if al_truthy(&(head(res))) {
+        xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn_, tail(res)))
+    } else {
+        fn_
+    }
+}
+
+/// Re-optimize newly created `__pwf` twins after writable-check elision so LICM, Loop BCE, and BW coalescing fire.
+// local
+fn xa_air_opt_l_pwf_reopt(fn_: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let nl = nm.len();
+    if ((nl > 5) &&
+        ((&nm[al_wrap((nl - 5))..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__pwf") &&
+        al_truthy(&(xa_air_opt_loop_enabled_p(fn_)))) {
+        let f0 = xa_air_opt_l_fn_core(xa_air_opt_br_select_fn(fn_));
+        let f1 = xa_air_opt_licm_fn(f0);
+        let f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1));
+        xa_air_opt_l_o2_post(xa_air_opt_br_select_fn(f2))
+    } else {
+        fn_
+    }
+}
+
+/// True when a dominator of block `b` (up to `n` steps) proves `k <=u len(vr)` via `(br (l.ule (i k2) N) ...)` with `k2 >= k`.
+pub fn xa_air_opt_bw_ule_dom_p(vr: Val, k: i64, b: i64, cx: Val, n: i64) -> Val {
+    let p = cx[5].get(b);
+    let tm = (if (p.is_none() || (p == b)) { None } else { xa_air_blk_term(xa_air_opt_bw_blk(p, cx)) });
+    let as_ = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+    if (tm.is_none() || (n <= 0)) {
+        None
+    } else if ((xa_air_opt_licm_opstr(xa_air_term_op(tm)) == "br") &&
+        (xa_list_len(as_) == 3) &&
+        (xa_air_opt_bw_rid(nth(1, as_), cx) == b) &&
+        (!(xa_air_opt_bw_rid(nth(2, as_), cx) == b)) &&
+        (cx[3].get(b) == vec![p]) &&
+        (xa_air_opt_loop_def_op(nth(0, as_), cx) == "l.ule") &&
+        al_truthy(&({
+            let ca = xa_air_opt_loop_def_args(nth(0, as_), cx);
+            let k2 = (if (xa_list_len(ca) == 2) { xa_air_opt_loop_imm(nth(0, ca)) } else { None });
+            if numberp(k2) {
+                if (k2 >= k) {
+                    if al_truthy(&(xa_air_opt_licm_var_p(nth(1, ca)))) {
+                        (xa_air_opt_bw_count(nth(1, ca), p, cx) == vr)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        true
+    } else {
+        xa_air_opt_bw_ule_dom_p(vr, k, p, cx, al_wrap((n - 1)))
+    }
+}
+
 pub fn xa_air_opt_l_fn_post(fn_: Val) -> Val {
-    xa_air_wproof_l_check(xa_air_opt_lv_id_tramp_fn(xa_air_opt_pwf_fn(fn_)))
+    xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn(fn_)))))
 }
 
 pub fn xa_air_opt_l_fns_pre_loop(fns: Val, acc: Val) -> Val {
@@ -4886,9 +5218,22 @@ pub fn xa_air_opt_l_fns_pre_loop(fns: Val, acc: Val) -> Val {
     }
 }
 
-/// Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+/// Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA.
+// local
+fn xa_air_wproof_l_check_pre_ipa(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        xa_air_wproof_l_check_pre_ipa(tail(fns), cons((if xa_air_wproof_calls_of(fn_).is_none() { fn_ } else { xa_air_wproof_l_check(fn_) }), acc))
+    }
+}
+
+/// Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+/// before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
 pub fn xa_air_ptw_post_fns_data(fns: Val, mod_data: Val) -> Val {
-    let fns1 = xa_air_ipa_len_range_l_mod(fns, mod_data);
+    let fns0 = xa_air_wproof_l_check_pre_ipa(fns, None);
+    let fns1 = xa_air_ipa_len_range_l_mod(fns0, mod_data);
     let fns2 = xa_air_ipa_svnm_promote_x64(fns1);
     xa_air_ptw_post_fns(fns2, None)
 }
@@ -4929,8 +5274,8 @@ fn xa_air_opt_loop_range_lo(fs: Val) -> Val {
     }
 }
 
-/// True when constant loop limit `lim` minus known IV lower bound is statically `< 8 * c` (versioned loop is dead).
-pub fn xa_air_opt_loop_short_trip_p(lim: Val, iv: Val, fx: Val, c: i64) -> Val {
+/// True when constant loop limit `lim` minus known IV lower bound is statically `< mt * c` (versioned loop is dead).
+pub fn xa_air_opt_loop_short_trip_p(lim: Val, iv: Val, fx: Val, c: i64, mt: i64) -> Val {
     let lv = xa_air_opt_loop_imm(lim);
     if lv.is_none() {
         None
@@ -4939,7 +5284,7 @@ pub fn xa_air_opt_loop_short_trip_p(lim: Val, iv: Val, fx: Val, c: i64) -> Val {
         let pval = iv[2];
         let lo0 = xa_air_opt_loop_range_lo(xa_air_v_val_facts(pnm, fx[2]));
         let lo = (if lo0.is_none() { None } else { (if al_truthy(&(pval)) { (lo0 * 8) } else { lo0 }) });
-        ((!lo.is_none()) && ((lv - lo) < al_wrap((8 * c))))
+        ((!lo.is_none()) && ((lv - lo) < al_wrap((mt * c))))
     }
 }
 

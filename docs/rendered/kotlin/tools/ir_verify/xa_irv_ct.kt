@@ -2343,7 +2343,10 @@ fun xcbPureTailP(c: XaiCfgMap, i: Long, n: Long): Boolean {
         (op == 2L && (nth(2L, ins) == 5L || nth(2L, ins) == 4L)) -> {
             return xcbPureTailP(c, i + 1L, n + 1L)
         }
-        ((op == 7L || op == 8L) && numberp(nth(1L, ins)) && c["lmap"].containsKey(nth(1L, ins))) -> {
+        ((op == 7L || op == 8L) &&
+            (numberp(nth(1L, ins)) ||
+                (stringp(nth(1L, ins)) && xavStrStartsWithP(nth(1L, ins), ".") != null)) &&
+            c["lmap"].containsKey(nth(1L, ins))) -> {
             return xcbPureTailP(c, c["lmap"][nth(1L, ins)], n + 1L)
         }
         else -> {
@@ -2358,7 +2361,8 @@ fun xcbStepJcc(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val fl = xcbFlags(st)
     val dec = xcbDecide(nth(1L, ins), fl[1])
     val tgt = nth(2L, ins)
-    val local = (numberp(tgt) && c["lmap"].containsKey(tgt))
+    val local = ((numberp(tgt) || (stringp(tgt) && xavStrStartsWithP(tgt, ".") != null)) &&
+        c["lmap"].containsKey(tgt))
     val sel = (local != null &&
         xctDeclassP(c, c["fnname"]) != null &&
         xcbPureTailP(c, c["lmap"][tgt], 0L) &&
@@ -2512,7 +2516,10 @@ fun xcbStepJmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 )
             }
         }
-        ((op == 7L || op == 8L) && numberp(nth(1L, ins)) && c["lmap"].containsKey(nth(1L, ins))) -> {
+        ((op == 7L || op == 8L) &&
+            (numberp(nth(1L, ins)) ||
+                (stringp(nth(1L, ins)) && xavStrStartsWithP(nth(1L, ins), ".") != null)) &&
+            c["lmap"].containsKey(nth(1L, ins))) -> {
             return listOf(c, st, 2L, c["lmap"][nth(1L, ins)])
         }
         (op == 7L && stringp(nth(1L, ins))) -> {

@@ -89,9 +89,6 @@ final class AndroidViewChromeStyle {
                     if (cur == AndroidViewTypes.M3_TINT_DARK || cur == AndroidViewTypes.M3_TINT_LIGHT) {
                         iv.setImageTintList(null);
                     }
-                    if (iv.getColorFilter() != null) {
-                        iv.clearColorFilter();
-                    }
                 }
                 clearM3ChildTints(c);
             }
@@ -158,6 +155,8 @@ final class AndroidViewChromeStyle {
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF332D41 : 0xFFE8DEF8;
             applyBackground(rec);
+            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
+                isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT);
         } else if ("chrome:fab".equals(role)) {
             /* Material 3 Primary Container Floating Action Button (16dp squircle) */
             rec.hasBgColor = true;

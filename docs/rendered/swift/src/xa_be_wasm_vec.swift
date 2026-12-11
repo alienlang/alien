@@ -2375,7 +2375,12 @@ private func xaBeWasmTreeScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bi: An
         let ep1 = (xaBeWasmTreeBarrierP(op) != nil ? ep0 + 1 : ep0)
         let ds = xaAirInstDsts(ins)
         let dst1 = ({
-            if (pairp(ds) && ds.1 == nil && xaBeWasmTreeableInstP(op, xaAirVDstType(ds.0)) != nil) {
+            if (pairp(ds) &&
+                ds.1 == nil &&
+                xaBeWasmTreeableInstP(op, xaAirVDstType(ds.0)) != nil &&
+                !(op == "l.fix.word" &&
+                    (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != nil &&
+                    !(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != nil))) {
                 let nm = xaAirVDstName(ds.0)
                 return [
                     (nth(0, dst)).merging([nm: bi]) { _, new in new },

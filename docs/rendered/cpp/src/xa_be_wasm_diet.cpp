@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 150 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2469,152 +2469,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       )
     );
   }
-}
-
-/// Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
-// local
-[[nodiscard]] AlVal xa_be_wasm_diet_strbuf_i64_routines() {
-  return sexp(
-    sexp(
-      al_sym("routine"),
-      "rt_w1d_strbuf_push_i64",
-      sexp(
-        sexp(al_sym("sb"), al_sym("val")),
-        sexp(al_sym("value"), al_sym("val")),
-        sexp(al_sym("unique"), al_sym("i64"))
-      ),
-      al_sym("->"),
-      sexp(al_sym("val")),
-      sexp(
-        al_sym("let*"),
-        sexp(
-          sexp(
-            al_sym("x"),
-            al_sym("i64"),
-            sexp(al_sym("call"), "rt_w1d_val_to_i64", al_sym("value"))
-          ),
-          sexp(
-            al_sym("neg"),
-            al_sym("i64"),
-            sexp(al_sym("if"), sexp(al_sym("<"), al_sym("x"), int64_t{0}), int64_t{1}, int64_t{0})
-          ),
-          sexp(
-            al_sym("u"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("<"), al_sym("x"), int64_t{0}),
-              sexp(al_sym("-"), int64_t{0}, al_sym("x")),
-              al_sym("x")
-            )
-          ),
-          sexp(al_sym("buf"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{24})),
-          sexp(al_sym("idx"), al_sym("i64"), int64_t{24})
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), al_sym("u"), int64_t{0}),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("set!"), al_sym("idx"), int64_t{23}),
-            sexp(
-              al_sym("store"),
-              al_sym("i8"),
-              al_sym("buf"),
-              int64_t{23},
-              sexp(al_sym("trunc"), al_sym("i8"), int64_t{48})
-            )
-          ),
-          sexp(
-            al_sym("while"),
-            sexp(al_sym("!="), al_sym("u"), int64_t{0}),
-            sexp(al_sym("set!"), al_sym("idx"), sexp(al_sym("-"), al_sym("idx"), int64_t{1})),
-            sexp(
-              al_sym("store"),
-              al_sym("i8"),
-              al_sym("buf"),
-              al_sym("idx"),
-              sexp(
-                al_sym("trunc"),
-                al_sym("i8"),
-                sexp(al_sym("+"), sexp(al_sym("urem"), al_sym("u"), int64_t{10}), int64_t{48})
-              )
-            ),
-            sexp(al_sym("set!"), al_sym("u"), sexp(al_sym("udiv"), al_sym("u"), int64_t{10}))
-          )
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("!="), al_sym("neg"), int64_t{0}),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("set!"), al_sym("idx"), sexp(al_sym("-"), al_sym("idx"), int64_t{1})),
-            sexp(
-              al_sym("store"),
-              al_sym("i8"),
-              al_sym("buf"),
-              al_sym("idx"),
-              sexp(al_sym("trunc"), al_sym("i8"), int64_t{45})
-            )
-          )
-        ),
-        sexp(
-          al_sym("let"),
-          sexp(sexp(al_sym("cnt"), al_sym("i64"), sexp(al_sym("-"), int64_t{24}, al_sym("idx")))),
-          sexp(
-            al_sym("let-mv"),
-            sexp(sexp(al_sym("out"), al_sym("val")), sexp(al_sym("n"), al_sym("i64"))),
-            sexp(
-              al_sym("call"),
-              "rt_w1d_strbuf_reserve",
-              al_sym("sb"),
-              al_sym("cnt"),
-              al_sym("unique")
-            ),
-            sexp(
-              al_sym("let"),
-              sexp(
-                sexp(
-                  al_sym("p"),
-                  al_sym("ptr"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("val->i64"), al_sym("out")))
-                )
-              ),
-              sexp(
-                al_sym("memcpy"),
-                sexp(al_sym("ptr+"), al_sym("p"), sexp(al_sym("+"), al_sym("n"), int64_t{19})),
-                sexp(al_sym("ptr+"), al_sym("buf"), al_sym("idx")),
-                al_sym("cnt")
-              ),
-              sexp(
-                al_sym("store"),
-                al_sym("i64"),
-                al_sym("p"),
-                int64_t{3},
-                sexp(al_sym("+"), al_sym("n"), al_sym("cnt"))
-              ),
-              sexp(al_sym("ret"), al_sym("out"))
-            )
-          )
-        )
-      )
-    ),
-    sexp(
-      al_sym("routine"),
-      "rt_fbip_strbuf_push_i64",
-      sexp(sexp(al_sym("sb"), al_sym("val")), sexp(al_sym("x"), al_sym("val"))),
-      al_sym("->"),
-      sexp(al_sym("val")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
-      sexp(
-        al_sym("tailcall"),
-        "rt_w1d_strbuf_push_i64",
-        al_sym("sb"),
-        al_sym("x"),
-        int64_t{1}
-      )
-    )
-  );
 }
 
 /// Compact Wasm32 `rt_crc32c_sw` building its 4x256 slice-by-4 Castagnoli table lazily in BSS (0 B in `.data`, full speed).
@@ -11811,7 +11665,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         xa_be_wasm_diet_crc32c_routines(),
         xa_append_fast(
           xa_be_wasm_diet_error_routines(),
-          xa_append_fast(xa_be_wasm_diet_has_nan_routines(has_flt), r2)
+          xa_append_fast(
+            xa_be_wasm_diet_sget_routines(),
+            xa_append_fast(xa_be_wasm_diet_has_nan_routines(has_flt), r2)
+          )
         )
       )
     )

@@ -2507,6 +2507,7 @@ xa_air_rt_w1d_hamt_part_08() ->
                 [
                     'let*',
                     [
+                        [bm, i64, [load, i64, ['i64->ptr', rw], 3]],
                         [seed, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]],
                         [sn, i64, ['*', ['xor', seed, slen], -1800455987208640293]],
                         [h, i64, 0]
@@ -2576,8 +2577,8 @@ xa_air_rt_w1d_hamt_part_08() ->
                         ]
                     ],
                     [
-                        'let*',
-                        [[cur_w, i64, rw], [bm, i64, [load, i64, ['i64->ptr', cur_w], 3]]],
+                        'let',
+                        [[cur_w, i64, rw]],
                         [
                             'if',
                             ['==', [trunc, i32, bm], -1],
@@ -2812,6 +2813,7 @@ xa_air_rt_w1d_hamt_part_09() ->
                 [
                     'let*',
                     [
+                        [bm, i64, [load, i64, ['i64->ptr', rw], 3]],
                         [seed, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]],
                         [sn, i64, ['*', ['xor', seed, slen], -1800455987208640293]],
                         [h, i64, 0]
@@ -2881,8 +2883,8 @@ xa_air_rt_w1d_hamt_part_09() ->
                         ]
                     ],
                     [
-                        'let*',
-                        [[cur_w, i64, rw], [bm, i64, [load, i64, ['i64->ptr', cur_w], 3]]],
+                        'let',
+                        [[cur_w, i64, rw]],
                         [
                             'if',
                             ['==', [trunc, i32, bm], -1],

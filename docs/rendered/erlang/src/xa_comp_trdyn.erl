@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 171 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_plain_trait_p/1, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_collect/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_qq_form_p/1, xa_trdyn_qq_holes/2, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_rw_qq/3, xa_trdyn_rw_qq_elems/4, xa_trdyn_rw_qq1/3, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/4, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_xctor_p/3, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
+-export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_plain_trait_p/1, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_tag_mode/3, xa_trdyn_push_mode/3, xa_trdyn_col_params/2, xa_trdyn_col_bnds/2, xa_trdyn_col_some/2, xa_trdyn_col_sig_tail/2, xa_trdyn_col_sfields1/2, xa_trdyn_col_sfields/2, xa_trdyn_col_dvars/2, xa_trdyn_col_case_cls/2, xa_trdyn_col_mcls/3, xa_trdyn_col_rec_items/2, xa_trdyn_col_impl/2, xa_trdyn_col_expr_step/4, xa_trdyn_collect_m/3, xa_trdyn_collect/3, xa_trdyn_collect_ty/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_qq_form_p/1, xa_trdyn_qq_holes/2, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw_ty/2, xa_trdyn_rw_ty_elems/3, xa_trdyn_rw_ty1/2, xa_trdyn_rw_params/3, xa_trdyn_rw_bnds/3, xa_trdyn_rw_some/2, xa_trdyn_rw_sig_tail/2, xa_trdyn_rw_sfields1/2, xa_trdyn_rw_sfields/3, xa_trdyn_rw_dvars/3, xa_trdyn_rw_case_cls/3, xa_trdyn_rw_pat/2, xa_trdyn_rw_pat1/2, xa_trdyn_rw_pat_elems/3, xa_trdyn_rw_rec_items/3, xa_trdyn_rw_mcls/4, xa_trdyn_rw_impl/3, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_rw_qq/3, xa_trdyn_rw_qq_elems/4, xa_trdyn_rw_qq1/3, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/4, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_xctor_p/3, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
 
 %% Tests whether a lowercase name is one of the two Wave-T18 dyn names a definition, macro or type may not take.
 xa_trdyn_reserved_name_p(Nm) ->
@@ -494,35 +494,395 @@ xa_trdyn_assoc_declared_p(Nm, Assocs) ->
         end
     end.
 
-%% Every dyn spec written anywhere in a form list (`(dyn spec)` types and `(pack-dyn spec e)` coercions), quoted
-%% data excluded.
-xa_trdyn_collect(Stk, Acc, Ctx) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> Acc;
-        false -> case al_null(al_pairp(al_car(Stk))) of
-            true -> xa_trdyn_collect(al_cdr(Stk), Acc, Ctx);
-            false -> case al_truthy(xa_trdyn_head_p(al_car(Stk), "quote")) of
-                true -> xa_trdyn_collect(al_cdr(Stk), Acc, Ctx);
-                false -> case al_truthy(xa_trdyn_qq_form_p(al_car(Stk))) of
-                    true -> xa_trdyn_collect(xa_trdyn_qq_holes(al_car(Stk), al_cdr(Stk)), Acc, Ctx);
-                    false -> case al_truthy(xa_trdyn_dyn_ty_p(al_car(Stk), Ctx)) of
-                        true -> xa_trdyn_collect(al_cdr(Stk), al_cons(al_nth(1, al_car(Stk)), Acc), Ctx);
-                        false -> case al_truthy(xa_trdyn_pack_form_p(al_car(Stk))) of
-                            true -> xa_trdyn_collect(
-                                xa_append_fast(al_cdr(al_cdr(al_car(Stk))), al_cdr(Stk)),
-                                case al_truthy(xa_trdyn_ty_name(al_nth(1, al_car(Stk)))) of
-                                    true -> Acc;
-                                    false -> al_cons(al_nth(1, al_car(Stk)), Acc)
-                                end,
+%% Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
+xa_trdyn_tag_mode(Xs, Mode, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xa_trdyn_tag_mode(al_cdr(Xs), Mode, al_cons(al_cons(al_car(Xs), Mode), Acc));
+        false -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> lists:reverse(Acc);
+            false -> lists:reverse(al_cons(al_cons(Xs, Mode), Acc))
+        end
+    end.
+
+%% Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
+xa_trdyn_push_mode(Xs, Mode, Rem) ->
+    case al_truthy(xa_proper_list_p(Xs)) of
+        true -> xa_append_fast(xa_trdyn_tag_mode(Xs, Mode, nil), Rem);
+        false -> [al_cons(al_car(Xs), Mode) | al_cons(al_cons(al_cdr(Xs), Mode), Rem)]
+    end.
+
+%% Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
+xa_trdyn_col_params(Ps, Rem) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Rem;
+        false ->
+            P = al_car(Ps),
+            R1 = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                true -> al_cons(al_cons(al_nth(1, P), ty), xa_trdyn_push_mode(al_cdr(al_cdr(P)), expr, Rem));
+                false -> Rem
+            end,
+            xa_trdyn_col_params(al_cdr(Ps), R1)
+    end.
+
+%% Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
+%% typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
+xa_trdyn_col_bnds(Bs, Rem) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> Rem;
+        false ->
+            B = al_car(Bs),
+            R1 = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
+                true -> R0 = al_cons(al_cons(al_nth(1, B), expr), Rem),
+                case (al_pairp(al_car(B)) andalso al_pairp(al_cdr(al_car(B)))) of
+                    true -> al_cons(al_cons(al_nth(1, al_car(B)), ty), xa_trdyn_push_mode(al_cdr(al_cdr(al_car(B))), expr, R0));
+                    false -> R0
+                end;
+                false -> al_cons(al_cons(B, expr), Rem)
+            end,
+            xa_trdyn_col_bnds(al_cdr(Bs), R1)
+    end.
+
+%% Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
+xa_trdyn_col_some(Spec, Rem) ->
+    case (not (is_list(Spec) andalso Spec =/= [])) of
+        true -> Rem;
+        false -> case is_atom(al_car(Spec)) of
+            true -> xa_trdyn_col_bnds([Spec], Rem);
+            false -> case (al_pairp(al_car(Spec)) andalso
+                al_pairp(al_cdr(Spec)) andalso
+                al_null(al_cdr(al_cdr(Spec))) andalso
+                is_atom(al_car(al_car(Spec))) andalso
+                al_pairp(al_cdr(al_car(Spec))) andalso
+                al_null(al_cdr(al_cdr(al_car(Spec)))) andalso
+                (not (al_pairp(al_nth(1, Spec)) andalso
+                    al_pairp(al_cdr(al_nth(1, Spec))) andalso
+                    al_null(al_cdr(al_cdr(al_nth(1, Spec))))))) of
+                true -> xa_trdyn_col_bnds([Spec], Rem);
+                false -> xa_trdyn_col_bnds(Spec, Rem)
+            end
+        end
+    end.
+
+%% Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
+xa_trdyn_col_sig_tail(Xs, Rem) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        is_atom(al_car(Xs)) andalso
+        (not al_null(al_car(Xs))) andalso
+        (al_str(al_car(Xs)) =:= "->") andalso
+        al_pairp(al_cdr(Xs))) of
+        true -> al_cons(al_cons(al_nth(1, Xs), ty), xa_trdyn_push_mode(al_cdr(al_cdr(Xs)), expr, Rem));
+        false -> xa_trdyn_push_mode(Xs, expr, Rem)
+    end.
+
+%% Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
+xa_trdyn_col_sfields1(Fs, Rem) ->
+    xa_trdyn_col_sfields(Fs, Rem).
+
+%% Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
+xa_trdyn_col_sfields(Fs, Rem) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> Rem;
+        false ->
+            F = al_car(Fs),
+            R1 = case (not (is_list(F) andalso F =/= [])) of
+                true -> Rem;
+                false -> case al_pairp(al_car(F)) of
+                    true -> xa_trdyn_col_sfields1(F, Rem);
+                    false -> case al_pairp(al_cdr(F)) of
+                        true -> al_cons(al_cons(al_nth(1, F), ty), xa_trdyn_push_mode(al_cdr(al_cdr(F)), expr, Rem));
+                        false -> Rem
+                    end
+                end
+            end,
+            xa_trdyn_col_sfields(al_cdr(Fs), R1)
+    end.
+
+%% Pushes `data` variant specs `(V field...)` onto `rem`.
+xa_trdyn_col_dvars(Vs, Rem) ->
+    case (not (is_list(Vs) andalso Vs =/= [])) of
+        true -> Rem;
+        false ->
+            V = al_car(Vs),
+            xa_trdyn_col_dvars(
+                al_cdr(Vs),
+                case (is_list(V) andalso V =/= []) of
+                    true -> xa_trdyn_col_sfields(al_cdr(V), Rem);
+                    false -> Rem
+                end
+            )
+    end.
+
+%% Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
+xa_trdyn_col_case_cls(Cls, Rem) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Rem;
+        false ->
+            Cl = al_car(Cls),
+            xa_trdyn_col_case_cls(
+                al_cdr(Cls),
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xa_trdyn_push_mode(al_cdr(Cl), expr, Rem);
+                    false -> Rem
+                end
+            )
+    end.
+
+%% Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
+xa_trdyn_col_mcls(Cls, RecvP, Rem) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Rem;
+        false ->
+            Cl = al_car(Cls),
+            R1 = case (is_list(Cl) andalso Cl =/= []) of
+                true ->
+                    Pat = al_car(Cl),
+                    R0 = xa_trdyn_push_mode(al_cdr(Cl), expr, Rem),
+                    case (al_truthy(RecvP) andalso al_truthy(xa_trdyn_head_p(Pat, ":after"))) of
+                        true -> xa_trdyn_push_mode(al_cdr(Pat), expr, R0);
+                        false -> al_cons(al_cons(Pat, pat), R0)
+                    end;
+                false -> Rem
+            end,
+            xa_trdyn_col_mcls(al_cdr(Cls), RecvP, R1)
+    end.
+
+%% Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
+xa_trdyn_col_rec_items(Its, Rem) ->
+    case (not (is_list(Its) andalso Its =/= [])) of
+        true -> Rem;
+        false ->
+            It = al_car(Its),
+            R1 = case (not ((is_list(It) andalso It =/= []) andalso al_truthy(xa_proper_list_p(It)))) of
+                true -> Rem;
+                false ->
+                    N = xa_list_len(It),
+                    case (N =:= 4) of
+                        true -> al_cons(al_cons(al_nth(3, It), expr), Rem);
+                        false -> case (N =:= 3) of
+                            true -> al_cons(al_cons(al_nth(2, It), pat), Rem);
+                            false -> case (N =:= 2) of
+                                true -> al_cons(al_cons(al_nth(1, It), pat), Rem);
+                                false -> Rem
+                            end
+                        end
+                    end
+            end,
+            xa_trdyn_col_rec_items(al_cdr(Its), R1)
+    end.
+
+%% Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
+xa_trdyn_col_impl(Es, Rem) ->
+    case (not (is_list(Es) andalso Es =/= [])) of
+        true -> Rem;
+        false ->
+            E = al_car(Es),
+            R1 = case (al_truthy(xa_trdyn_head_p(E, ":type")) andalso
+                al_pairp(al_cdr(E)) andalso
+                al_pairp(al_cdr(al_cdr(E)))) of
+                true -> al_cons(al_cons(al_nth(2, E), ty), Rem);
+                false -> al_cons(al_cons(E, expr), Rem)
+            end,
+            xa_trdyn_col_impl(al_cdr(Es), R1)
+    end.
+
+%% Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
+xa_trdyn_col_expr_step(X, Rem, Acc, Ctx) ->
+    case (not (is_atom(al_car(X)) andalso (not al_null(al_car(X))))) of
+        true -> xa_trdyn_collect_m(xa_trdyn_push_mode(X, expr, Rem), Acc, Ctx);
+        false ->
+            Hn = string:lowercase(al_str(al_car(X))),
+            Args = al_cdr(X),
+            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                true -> xa_trdyn_collect_m(Rem, Acc, Ctx);
+                false -> case al_truthy(xa_trdyn_qq_form_p(X)) of
+                    true -> xa_trdyn_collect_m(xa_trdyn_push_mode(xa_trdyn_qq_holes(X, nil), expr, Rem), Acc, Ctx);
+                    false -> case al_truthy(xa_trdyn_pack_form_p(X)) of
+                        true -> xa_trdyn_collect_m(
+                            xa_trdyn_push_mode(al_cdr(Args), expr, Rem),
+                            case al_truthy(xa_trdyn_ty_name(al_car(Args))) of
+                                true -> Acc;
+                                false -> al_cons(al_car(Args), Acc)
+                            end,
+                            Ctx
+                        );
+                        false -> case ((Hn =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
+                            true -> xa_trdyn_collect_m(
+                                al_cons(al_cons(al_car(Args), expr), xa_trdyn_col_case_cls(al_cdr(Args), Rem)),
+                                Acc,
                                 Ctx
                             );
-                            false -> xa_trdyn_collect(xa_trdyn_push_elems(al_car(Stk), al_cdr(Stk)), Acc, Ctx)
+                            false -> case (al_truthy(xa_str_in(Hn, "let", "let*", "par-let")) andalso (is_list(Args) andalso Args =/= [])) of
+                                true -> xa_trdyn_collect_m(
+                                    xa_trdyn_col_bnds(al_car(Args), xa_trdyn_push_mode(al_cdr(Args), expr, Rem)),
+                                    Acc,
+                                    Ctx
+                                );
+                                false -> case (al_truthy(xa_str_in(Hn, "mv-let", "bind")) andalso (is_list(Args) andalso Args =/= [])) of
+                                    true -> xa_trdyn_collect_m(
+                                        xa_trdyn_col_params(al_car(Args), xa_trdyn_push_mode(al_cdr(Args), expr, Rem)),
+                                        Acc,
+                                        Ctx
+                                    );
+                                    false -> case (al_truthy(xa_str_in(Hn, "if-some", "when-some")) andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> xa_trdyn_collect_m(
+                                            xa_trdyn_col_some(al_car(Args), xa_trdyn_push_mode(al_cdr(Args), expr, Rem)),
+                                            Acc,
+                                            Ctx
+                                        );
+                                        false -> case ((Hn =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
+                                            true -> xa_trdyn_collect_m(
+                                                al_cons(al_cons(al_car(Args), expr), xa_trdyn_col_mcls(al_cdr(Args), nil, Rem)),
+                                                Acc,
+                                                Ctx
+                                            );
+                                            false -> case (Hn =:= "recv-match") of
+                                                true -> xa_trdyn_collect_m(xa_trdyn_col_mcls(Args, true, Rem), Acc, Ctx);
+                                                false -> case (al_truthy(xa_str_in(Hn, "if-match", "when-match")) andalso (is_list(Args) andalso Args =/= [])) of
+                                                    true -> xa_trdyn_collect_m(
+                                                        al_cons(al_cons(al_car(Args), pat), xa_trdyn_push_mode(al_cdr(Args), expr, Rem)),
+                                                        Acc,
+                                                        Ctx
+                                                    );
+                                                    false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
+                                                        true -> xa_trdyn_collect_m(
+                                                            xa_trdyn_col_params(al_car(Args), xa_trdyn_col_sig_tail(al_cdr(Args), Rem)),
+                                                            Acc,
+                                                            Ctx
+                                                        );
+                                                        false -> case (al_truthy(xa_str_in(Hn, "def", "def-", "defun", "defun-local")) andalso
+                                                            (is_list(Args) andalso Args =/= []) andalso
+                                                            al_pairp(al_cdr(Args))) of
+                                                            true -> R1 = xa_trdyn_col_params(al_nth(1, Args), xa_trdyn_col_sig_tail(al_cdr(al_cdr(Args)), Rem)),
+                                                            R2 = case al_pairp(al_car(Args)) of
+                                                                true -> xa_trdyn_push_mode(al_cdr(al_car(Args)), ty, R1);
+                                                                false -> R1
+                                                            end,
+                                                            xa_trdyn_collect_m(R2, Acc, Ctx);
+                                                            false -> case (al_truthy(xa_str_in(Hn, "struct", "defstruct")) andalso (is_list(Args) andalso Args =/= [])) of
+                                                                true -> xa_trdyn_collect_m(xa_trdyn_col_sfields(al_cdr(Args), Rem), Acc, Ctx);
+                                                                false -> case ((Hn =:= "data") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                    true -> xa_trdyn_collect_m(xa_trdyn_col_dvars(al_cdr(Args), Rem), Acc, Ctx);
+                                                                    false -> case (al_truthy(xa_str_in(Hn, "type", "newtype")) andalso
+                                                                        (is_list(Args) andalso Args =/= []) andalso
+                                                                        al_pairp(al_cdr(Args))) of
+                                                                        true -> xa_trdyn_collect_m(al_cons(al_cons(al_nth(1, Args), ty), Rem), Acc, Ctx);
+                                                                        false -> case ((Hn =:= "impl") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                            true -> xa_trdyn_collect_m(xa_trdyn_col_impl(al_cdr(Args), Rem), Acc, Ctx);
+                                                                            false -> case ((Hn =:= "__xa_mod_top") andalso
+                                                                                (is_list(Args) andalso Args =/= []) andalso
+                                                                                al_pairp(al_cdr(Args))) of
+                                                                                true -> xa_trdyn_collect_m(al_cons(al_cons(al_nth(1, Args), expr), Rem), Acc, Ctx);
+                                                                                false -> case al_truthy(xa_str_in(
+                                                                                    Hn,
+                                                                                    "__xa_struct_meta",
+                                                                                    "__xa_data_meta",
+                                                                                    "__xa_type_meta",
+                                                                                    "__xa_newtype_meta",
+                                                                                    "__xa_trait_meta",
+                                                                                    "__xa_trait_meta2"
+                                                                                )) of
+                                                                                    true -> xa_trdyn_collect_m(xa_trdyn_push_mode(Args, ty, Rem), Acc, Ctx);
+                                                                                    false -> case ((Hn =:= "__xa_uniq") andalso
+                                                                                        (is_list(Args) andalso Args =/= []) andalso
+                                                                                        al_pairp(al_cdr(Args))) of
+                                                                                        true -> Q = xa_nth_safe(2, Args),
+                                                                                        R1_1 = case (al_truthy(xa_trdyn_head_p(Q, "quote")) andalso al_pairp(al_cdr(Q))) of
+                                                                                            true -> al_cons(al_cons(al_nth(1, Q), ty), Rem);
+                                                                                            false -> Rem
+                                                                                        end,
+                                                                                        xa_trdyn_collect_m(al_cons(al_cons(al_nth(1, Args), expr), R1_1), Acc, Ctx);
+                                                                                        false -> case (al_truthy(xa_str_in(Hn, "law", "bidi-law", "verify-theorem")) andalso
+                                                                                            (is_list(Args) andalso Args =/= []) andalso
+                                                                                            al_pairp(al_cdr(Args))) of
+                                                                                            true -> xa_trdyn_collect_m(
+                                                                                                xa_trdyn_col_params(al_nth(1, Args), xa_trdyn_push_mode(al_cdr(al_cdr(Args)), expr, Rem)),
+                                                                                                Acc,
+                                                                                                Ctx
+                                                                                            );
+                                                                                            false -> xa_trdyn_collect_m(xa_trdyn_push_mode(Args, expr, Rem), Acc, Ctx)
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                         end
                     end
                 end
             end
-        end
     end.
+
+%% Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
+%% and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
+%% datum lists as dyn types.
+xa_trdyn_collect_m(Stk, Acc, Ctx) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            It = al_car(Stk),
+            X = al_car(It),
+            Mode = al_cdr(It),
+            Rem = al_cdr(Stk),
+            case al_null((is_list(X) andalso X =/= [])) of
+                true -> xa_trdyn_collect_m(Rem, Acc, Ctx);
+                false -> case (Mode =:= ty) of
+                    true -> case (al_truthy(xa_trdyn_head_p(X, "quote")) orelse al_truthy(xa_trdyn_head_p(X, "__xa_vec_lit"))) of
+                        true -> xa_trdyn_collect_m(Rem, Acc, Ctx);
+                        false -> case al_truthy(xa_trdyn_qq_form_p(X)) of
+                            true -> xa_trdyn_collect_m(xa_trdyn_push_mode(xa_trdyn_qq_holes(X, nil), expr, Rem), Acc, Ctx);
+                            false -> case al_truthy(xa_trdyn_dyn_ty_p(X, Ctx)) of
+                                true -> xa_trdyn_collect_m(Rem, al_cons(al_nth(1, X), Acc), Ctx);
+                                false -> case al_truthy(xa_trdyn_pack_form_p(X)) of
+                                    true -> xa_trdyn_collect_m(
+                                        xa_trdyn_push_mode(al_cdr(al_cdr(X)), expr, Rem),
+                                        case al_truthy(xa_trdyn_ty_name(al_nth(1, X))) of
+                                            true -> Acc;
+                                            false -> al_cons(al_nth(1, X), Acc)
+                                        end,
+                                        Ctx
+                                    );
+                                    false -> xa_trdyn_collect_m(xa_trdyn_push_mode(X, ty, Rem), Acc, Ctx)
+                                end
+                            end
+                        end
+                    end;
+                    false -> case (Mode =:= pat) of
+                        true -> case (al_truthy(xa_trdyn_head_p(X, "quote")) orelse al_truthy(xa_trdyn_head_p(X, "__xa_vec_lit"))) of
+                            true -> xa_trdyn_collect_m(Rem, Acc, Ctx);
+                            false -> case (al_truthy(xa_trdyn_head_p(X, ":")) andalso
+                                al_truthy(xa_proper_list_p(X)) andalso
+                                (xa_list_len(X) =:= 3)) of
+                                true -> xa_trdyn_collect_m([al_cons(al_nth(1, X), pat) | al_cons(al_cons(al_nth(2, X), ty), Rem)], Acc, Ctx);
+                                false -> case al_truthy(xa_trdyn_head_p(X, "record")) of
+                                    true -> xa_trdyn_collect_m(xa_trdyn_col_rec_items(al_cdr(X), Rem), Acc, Ctx);
+                                    false -> xa_trdyn_collect_m(xa_trdyn_push_mode(al_cdr(X), pat, Rem), Acc, Ctx)
+                                end
+                            end
+                        end;
+                        false -> xa_trdyn_col_expr_step(X, Rem, Acc, Ctx)
+                    end
+                end
+            end
+    end.
+
+%% Every dyn spec written in type positions or `(pack-dyn spec e)` coercions of a form list, quoted data and
+%% non-type positions (`let` bindings, `case` keys, expression calls) excluded.
+xa_trdyn_collect(Stk, Acc, Ctx) ->
+    xa_trdyn_collect_m(xa_trdyn_tag_mode(Stk, expr, nil), Acc, Ctx).
+
+%% Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
+xa_trdyn_collect_ty(Stk, Acc, Ctx) ->
+    xa_trdyn_collect_m(xa_trdyn_tag_mode(Stk, ty, nil), Acc, Ctx).
 
 %% Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 %% `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
@@ -731,12 +1091,11 @@ xa_trdyn_method_fty(Ent, Selft, Binds, Ctx, Sigma) ->
     Ret = xa_tref_subst(xa_trdyn_bind_ty(al_nth(3, R), Binds, Tp), Sigma),
     [fn, al_cons(Selft, Ps), Ret, xa_tref_render(xa_tref_norm(al_nth(4, R), Sigma))].
 
-%% Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-%% `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
-xa_trdyn_rw(X, Ctx) ->
+%% Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
+xa_trdyn_rw_ty(X, Ctx) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> X;
-        false -> case al_truthy(xa_trdyn_head_p(X, "quote")) of
+        false -> case (al_truthy(xa_trdyn_head_p(X, "quote")) orelse al_truthy(xa_trdyn_head_p(X, "__xa_vec_lit"))) of
             true -> X;
             false -> case al_truthy(xa_trdyn_qq_form_p(X)) of
                 true -> [al_car(X), xa_trdyn_rw_qq(al_nth(1, X), 0, Ctx)];
@@ -744,7 +1103,320 @@ xa_trdyn_rw(X, Ctx) ->
                     true -> xa_trdyn_spec_type(al_nth(1, X), Ctx);
                     false -> case al_truthy(xa_trdyn_pack_form_p(X)) of
                         true -> [al_car(X) | al_cons(xa_trdyn_nominal(al_nth(1, X), Ctx), xa_trdyn_rw_elems(al_cdr(al_cdr(X)), Ctx, nil))];
-                        false -> xa_trdyn_rw_elems(X, Ctx, nil)
+                        false -> xa_trdyn_rw_ty_elems(X, Ctx, nil)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
+xa_trdyn_rw_ty_elems(Xs, Ctx, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xa_trdyn_rw_ty_elems(al_cdr(Xs), Ctx, al_cons(xa_trdyn_rw_ty1(al_car(Xs), Ctx), Acc));
+        false -> xa_rev_prepend(Acc, Xs)
+    end.
+
+%% Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
+xa_trdyn_rw_ty1(X, Ctx) ->
+    xa_trdyn_rw_ty(X, Ctx).
+
+%% Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
+xa_trdyn_rw_params(Ps, Ctx, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> xa_rev_prepend(Acc, Ps);
+        false ->
+            P = al_car(Ps),
+            Np = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                true -> [al_car(P) | al_cons(xa_trdyn_rw_ty1(al_nth(1, P), Ctx), xa_trdyn_rw_elems(al_cdr(al_cdr(P)), Ctx, nil))];
+                false -> P
+            end,
+            xa_trdyn_rw_params(al_cdr(Ps), Ctx, al_cons(Np, Acc))
+    end.
+
+%% Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
+xa_trdyn_rw_bnds(Bs, Ctx, Acc) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> xa_rev_prepend(Acc, Bs);
+        false ->
+            B = al_car(Bs),
+            Nb = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
+                true -> Nlhs = case (al_pairp(al_car(B)) andalso al_pairp(al_cdr(al_car(B)))) of
+                    true -> [al_car(al_car(B)) | al_cons(xa_trdyn_rw_ty1(al_nth(1, al_car(B)), Ctx), xa_trdyn_rw_elems(al_cdr(al_cdr(al_car(B))), Ctx, nil))];
+                    false -> al_car(B)
+                end,
+                [Nlhs, xa_trdyn_rw1(al_nth(1, B), Ctx)];
+                false -> xa_trdyn_rw1(B, Ctx)
+            end,
+            xa_trdyn_rw_bnds(al_cdr(Bs), Ctx, al_cons(Nb, Acc))
+    end.
+
+%% Rewrites `if-some`/`when-some` binding spec.
+xa_trdyn_rw_some(Spec, Ctx) ->
+    case (not (is_list(Spec) andalso Spec =/= [])) of
+        true -> Spec;
+        false -> case is_atom(al_car(Spec)) of
+            true -> al_car(xa_trdyn_rw_bnds([Spec], Ctx, nil));
+            false -> case (al_pairp(al_car(Spec)) andalso
+                al_pairp(al_cdr(Spec)) andalso
+                al_null(al_cdr(al_cdr(Spec))) andalso
+                is_atom(al_car(al_car(Spec))) andalso
+                al_pairp(al_cdr(al_car(Spec))) andalso
+                al_null(al_cdr(al_cdr(al_car(Spec)))) andalso
+                (not (al_pairp(al_nth(1, Spec)) andalso
+                    al_pairp(al_cdr(al_nth(1, Spec))) andalso
+                    al_null(al_cdr(al_cdr(al_nth(1, Spec))))))) of
+                true -> al_car(xa_trdyn_rw_bnds([Spec], Ctx, nil));
+                false -> xa_trdyn_rw_bnds(Spec, Ctx, nil)
+            end
+        end
+    end.
+
+%% Rewrites `[-> ret] body...` tail of `def`/`lambda`.
+xa_trdyn_rw_sig_tail(Xs, Ctx) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        is_atom(al_car(Xs)) andalso
+        (not al_null(al_car(Xs))) andalso
+        (al_str(al_car(Xs)) =:= "->") andalso
+        al_pairp(al_cdr(Xs))) of
+        true -> [al_car(Xs) | al_cons(xa_trdyn_rw_ty1(al_nth(1, Xs), Ctx), xa_trdyn_rw_elems(al_cdr(al_cdr(Xs)), Ctx, nil))];
+        false -> xa_trdyn_rw_elems(Xs, Ctx, nil)
+    end.
+
+%% Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
+xa_trdyn_rw_sfields1(Fs, Ctx) ->
+    xa_trdyn_rw_sfields(Fs, Ctx, nil).
+
+%% Rewrites `struct`/`defstruct` or `data`-variant field specs.
+xa_trdyn_rw_sfields(Fs, Ctx, Acc) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> xa_rev_prepend(Acc, Fs);
+        false ->
+            F = al_car(Fs),
+            Nf = case (not (is_list(F) andalso F =/= [])) of
+                true -> F;
+                false -> case al_pairp(al_car(F)) of
+                    true -> xa_trdyn_rw_sfields1(F, Ctx);
+                    false -> case al_pairp(al_cdr(F)) of
+                        true -> [al_car(F) | al_cons(xa_trdyn_rw_ty1(al_nth(1, F), Ctx), xa_trdyn_rw_elems(al_cdr(al_cdr(F)), Ctx, nil))];
+                        false -> F
+                    end
+                end
+            end,
+            xa_trdyn_rw_sfields(al_cdr(Fs), Ctx, al_cons(Nf, Acc))
+    end.
+
+%% Rewrites `data` variant specs `(V field...)`.
+xa_trdyn_rw_dvars(Vs, Ctx, Acc) ->
+    case (not (is_list(Vs) andalso Vs =/= [])) of
+        true -> xa_rev_prepend(Acc, Vs);
+        false ->
+            V = al_car(Vs),
+            Nv = case (is_list(V) andalso V =/= []) of
+                true -> al_cons(al_car(V), xa_trdyn_rw_sfields(al_cdr(V), Ctx, nil));
+                false -> V
+            end,
+            xa_trdyn_rw_dvars(al_cdr(Vs), Ctx, al_cons(Nv, Acc))
+    end.
+
+%% Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
+xa_trdyn_rw_case_cls(Cls, Ctx, Acc) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> xa_rev_prepend(Acc, Cls);
+        false ->
+            Cl = al_car(Cls),
+            Ncl = case (is_list(Cl) andalso Cl =/= []) of
+                true -> al_cons(al_car(Cl), xa_trdyn_rw_elems(al_cdr(Cl), Ctx, nil));
+                false -> Cl
+            end,
+            xa_trdyn_rw_case_cls(al_cdr(Cls), Ctx, al_cons(Ncl, Acc))
+    end.
+
+%% Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
+xa_trdyn_rw_pat(P, Ctx) ->
+    case (not (is_list(P) andalso P =/= [])) of
+        true -> P;
+        false -> case (al_truthy(xa_trdyn_head_p(P, "quote")) orelse al_truthy(xa_trdyn_head_p(P, "__xa_vec_lit"))) of
+            true -> P;
+            false -> case (al_truthy(xa_trdyn_head_p(P, ":")) andalso
+                al_truthy(xa_proper_list_p(P)) andalso
+                (xa_list_len(P) =:= 3)) of
+                true -> [al_car(P), xa_trdyn_rw_pat1(al_nth(1, P), Ctx), xa_trdyn_rw_ty1(al_nth(2, P), Ctx)];
+                false -> case al_truthy(xa_trdyn_head_p(P, "record")) of
+                    true -> al_cons(al_car(P), xa_trdyn_rw_rec_items(al_cdr(P), Ctx, nil));
+                    false -> al_cons(al_car(P), xa_trdyn_rw_pat_elems(al_cdr(P), Ctx, nil))
+                end
+            end
+        end
+    end.
+
+%% Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
+xa_trdyn_rw_pat1(P, Ctx) ->
+    xa_trdyn_rw_pat(P, Ctx).
+
+%% Rewrites sub-pattern list elements in `'pat` mode.
+xa_trdyn_rw_pat_elems(Xs, Ctx, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xa_trdyn_rw_pat_elems(al_cdr(Xs), Ctx, al_cons(xa_trdyn_rw_pat1(al_car(Xs), Ctx), Acc));
+        false -> xa_rev_prepend(Acc, Xs)
+    end.
+
+%% Rewrites `(record ...)` pattern field items.
+xa_trdyn_rw_rec_items(Its, Ctx, Acc) ->
+    case (not (is_list(Its) andalso Its =/= [])) of
+        true -> xa_rev_prepend(Acc, Its);
+        false ->
+            It = al_car(Its),
+            Nit = case (not ((is_list(It) andalso It =/= []) andalso al_truthy(xa_proper_list_p(It)))) of
+                true -> It;
+                false ->
+                    N = xa_list_len(It),
+                    case (N =:= 4) of
+                        true -> [al_nth(0, It), al_nth(1, It), al_nth(2, It), xa_trdyn_rw1(al_nth(3, It), Ctx)];
+                        false -> case (N =:= 3) of
+                            true -> [al_nth(0, It), al_nth(1, It), xa_trdyn_rw_pat1(al_nth(2, It), Ctx)];
+                            false -> case (N =:= 2) of
+                                true -> [al_nth(0, It), xa_trdyn_rw_pat1(al_nth(1, It), Ctx)];
+                                false -> It
+                            end
+                        end
+                    end
+            end,
+            xa_trdyn_rw_rec_items(al_cdr(Its), Ctx, al_cons(Nit, Acc))
+    end.
+
+%% Rewrites `match` / `recv-match` clauses.
+xa_trdyn_rw_mcls(Cls, RecvP, Ctx, Acc) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> xa_rev_prepend(Acc, Cls);
+        false ->
+            Cl = al_car(Cls),
+            Ncl = case (is_list(Cl) andalso Cl =/= []) of
+                true ->
+                    Pat = al_car(Cl),
+                    al_cons(case (al_truthy(RecvP) andalso al_truthy(xa_trdyn_head_p(Pat, ":after"))) of
+    true -> al_cons(al_car(Pat), xa_trdyn_rw_elems(al_cdr(Pat), Ctx, nil));
+    false -> xa_trdyn_rw_pat1(Pat, Ctx)
+end, xa_trdyn_rw_elems(al_cdr(Cl), Ctx, nil));
+                false -> Cl
+            end,
+            xa_trdyn_rw_mcls(al_cdr(Cls), RecvP, Ctx, al_cons(Ncl, Acc))
+    end.
+
+%% Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
+xa_trdyn_rw_impl(Es, Ctx, Acc) ->
+    case (not (is_list(Es) andalso Es =/= [])) of
+        true -> xa_rev_prepend(Acc, Es);
+        false ->
+            E = al_car(Es),
+            Ne = case (al_truthy(xa_trdyn_head_p(E, ":type")) andalso
+                al_pairp(al_cdr(E)) andalso
+                al_pairp(al_cdr(al_cdr(E)))) of
+                true -> [al_nth(0, E), al_nth(1, E), xa_trdyn_rw_ty1(al_nth(2, E), Ctx)];
+                false -> xa_trdyn_rw1(E, Ctx)
+            end,
+            xa_trdyn_rw_impl(al_cdr(Es), Ctx, al_cons(Ne, Acc))
+    end.
+
+%% Rewrites `(dyn spec)` in type positions and `(pack-dyn spec e)` in expressions of a form/expression tree,
+%% leaving quoted data, quasiquote templates (outside holes), `case` datum lists, `let` binder pairs, and
+%% expression calls `(dyn ...)` untouched.
+xa_trdyn_rw(X, Ctx) ->
+    case al_null((is_list(X) andalso X =/= [])) of
+        true -> X;
+        false -> case (not (is_atom(al_car(X)) andalso (not al_null(al_car(X))))) of
+            true -> xa_trdyn_rw_elems(X, Ctx, nil);
+            false -> Hd = al_car(X),
+            Hn = string:lowercase(al_str(al_car(X))),
+            Args = al_cdr(X),
+            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                true -> X;
+                false -> case al_truthy(xa_trdyn_qq_form_p(X)) of
+                    true -> [Hd, xa_trdyn_rw_qq(al_car(Args), 0, Ctx)];
+                    false -> case al_truthy(xa_trdyn_pack_form_p(X)) of
+                        true -> [Hd | al_cons(xa_trdyn_nominal(al_car(Args), Ctx), xa_trdyn_rw_elems(al_cdr(Args), Ctx, nil))];
+                        false -> case ((Hn =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
+                            true -> [Hd | al_cons(xa_trdyn_rw1(al_car(Args), Ctx), xa_trdyn_rw_case_cls(al_cdr(Args), Ctx, nil))];
+                            false -> case (al_truthy(xa_str_in(Hn, "let", "let*", "par-let")) andalso (is_list(Args) andalso Args =/= [])) of
+                                true -> [Hd | al_cons(xa_trdyn_rw_bnds(al_car(Args), Ctx, nil), xa_trdyn_rw_elems(al_cdr(Args), Ctx, nil))];
+                                false -> case (al_truthy(xa_str_in(Hn, "mv-let", "bind")) andalso (is_list(Args) andalso Args =/= [])) of
+                                    true -> [Hd | al_cons(xa_trdyn_rw_params(al_car(Args), Ctx, nil), xa_trdyn_rw_elems(al_cdr(Args), Ctx, nil))];
+                                    false -> case (al_truthy(xa_str_in(Hn, "if-some", "when-some")) andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> [Hd | al_cons(xa_trdyn_rw_some(al_car(Args), Ctx), xa_trdyn_rw_elems(al_cdr(Args), Ctx, nil))];
+                                        false -> case ((Hn =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
+                                            true -> [Hd | al_cons(xa_trdyn_rw1(al_car(Args), Ctx), xa_trdyn_rw_mcls(al_cdr(Args), nil, Ctx, nil))];
+                                            false -> case (Hn =:= "recv-match") of
+                                                true -> al_cons(Hd, xa_trdyn_rw_mcls(Args, true, Ctx, nil));
+                                                false -> case (al_truthy(xa_str_in(Hn, "if-match", "when-match")) andalso (is_list(Args) andalso Args =/= [])) of
+                                                    true -> [Hd | al_cons(xa_trdyn_rw_pat1(al_car(Args), Ctx), xa_trdyn_rw_elems(al_cdr(Args), Ctx, nil))];
+                                                    false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
+                                                        true -> [Hd | al_cons(xa_trdyn_rw_params(al_car(Args), Ctx, nil), xa_trdyn_rw_sig_tail(al_cdr(Args), Ctx))];
+                                                        false -> case (al_truthy(xa_str_in(Hn, "def", "def-", "defun", "defun-local")) andalso
+                                                            (is_list(Args) andalso Args =/= []) andalso
+                                                            al_pairp(al_cdr(Args))) of
+                                                            true -> Nhdr = case al_pairp(al_car(Args)) of
+                                                                true -> al_cons(al_car(al_car(Args)), xa_trdyn_rw_ty_elems(al_cdr(al_car(Args)), Ctx, nil));
+                                                                false -> al_car(Args)
+                                                            end,
+                                                            [Hd | [Nhdr | al_cons(xa_trdyn_rw_params(al_nth(1, Args), Ctx, nil), xa_trdyn_rw_sig_tail(al_cdr(al_cdr(Args)), Ctx))]];
+                                                            false -> case (al_truthy(xa_str_in(Hn, "struct", "defstruct")) andalso (is_list(Args) andalso Args =/= [])) of
+                                                                true -> [Hd | al_cons(al_car(Args), xa_trdyn_rw_sfields(al_cdr(Args), Ctx, nil))];
+                                                                false -> case ((Hn =:= "data") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                    true -> [Hd | al_cons(al_car(Args), xa_trdyn_rw_dvars(al_cdr(Args), Ctx, nil))];
+                                                                    false -> case (al_truthy(xa_str_in(Hn, "type", "newtype")) andalso
+                                                                        (is_list(Args) andalso Args =/= []) andalso
+                                                                        al_pairp(al_cdr(Args))) of
+                                                                        true -> [Hd | [al_car(Args) | al_cons(xa_trdyn_rw_ty1(al_nth(1, Args), Ctx), al_cdr(al_cdr(Args)))]];
+                                                                        false -> case ((Hn =:= "impl") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                            true -> [Hd | al_cons(al_car(Args), xa_trdyn_rw_impl(al_cdr(Args), Ctx, nil))];
+                                                                            false -> case ((Hn =:= "__xa_mod_top") andalso
+                                                                                (is_list(Args) andalso Args =/= []) andalso
+                                                                                al_pairp(al_cdr(Args))) of
+                                                                                true -> [Hd, al_car(Args), xa_trdyn_rw1(al_nth(1, Args), Ctx)];
+                                                                                false -> case al_truthy(xa_str_in(
+                                                                                    Hn,
+                                                                                    "__xa_struct_meta",
+                                                                                    "__xa_data_meta",
+                                                                                    "__xa_type_meta",
+                                                                                    "__xa_newtype_meta",
+                                                                                    "__xa_trait_meta",
+                                                                                    "__xa_trait_meta2"
+                                                                                )) of
+                                                                                    true -> al_cons(Hd, xa_trdyn_rw_ty_elems(Args, Ctx, nil));
+                                                                                    false -> case ((Hn =:= "__xa_uniq") andalso
+                                                                                        (is_list(Args) andalso Args =/= []) andalso
+                                                                                        al_pairp(al_cdr(Args))) of
+                                                                                        true -> Q = xa_nth_safe(2, Args),
+                                                                                        Nq = case (al_truthy(xa_trdyn_head_p(Q, "quote")) andalso al_pairp(al_cdr(Q))) of
+                                                                                            true -> [al_car(Q), xa_trdyn_rw_ty1(al_nth(1, Q), Ctx)];
+                                                                                            false -> Q
+                                                                                        end,
+                                                                                        case al_pairp(al_cdr(al_cdr(Args))) of
+                                                                                            true -> [Hd | [al_car(Args) | [xa_trdyn_rw1(al_nth(1, Args), Ctx) | al_cons(Nq, al_cdr(al_cdr(al_cdr(Args))))]]];
+                                                                                            false -> [Hd, al_car(Args), xa_trdyn_rw1(al_nth(1, Args), Ctx)]
+                                                                                        end;
+                                                                                        false -> case (al_truthy(xa_str_in(Hn, "law", "bidi-law", "verify-theorem")) andalso
+                                                                                            (is_list(Args) andalso Args =/= []) andalso
+                                                                                            al_pairp(al_cdr(Args))) of
+                                                                                            true -> [Hd | [al_car(Args) | al_cons(xa_trdyn_rw_params(al_nth(1, Args), Ctx, nil), xa_trdyn_rw_elems(al_cdr(al_cdr(Args)), Ctx, nil))]];
+                                                                                            false -> al_cons(Hd, xa_trdyn_rw_elems(Args, Ctx, nil))
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -875,7 +1547,7 @@ xa_trdyn_trec_specs(Tns, Ctx, Acc) ->
             xa_trdyn_trec_specs(
                 al_cdr(Tns),
                 Ctx,
-                xa_trdyn_collect(xa_trdyn_trec_types(xa_trmp_trec(al_car(Tns), Ctx)), Acc, Ctx)
+                xa_trdyn_collect_ty(xa_trdyn_trec_types(xa_trmp_trec(al_car(Tns), Ctx)), Acc, Ctx)
             )
     end.
 
@@ -940,7 +1612,7 @@ xa_trdyn_rw_mrecs(Recs, Ctx, Acc) ->
                         xa_tref_put_nth(
                             xa_tref_put_nth(R, 2, xa_trdyn_rw_ps(al_nth(2, R), Ctx, nil), nil),
                             3,
-                            xa_trdyn_rw(al_nth(3, R), Ctx),
+                            xa_trdyn_rw_ty(al_nth(3, R), Ctx),
                             nil
                         );
                     false -> R
@@ -957,7 +1629,7 @@ xa_trdyn_rw_ps(Ps, Ctx, Acc) ->
                 al_cdr(Ps),
                 Ctx,
                 al_cons(case al_pairp(al_car(Ps)) of
-                    true -> al_cons(al_car(al_car(Ps)), xa_trdyn_rw(al_cdr(al_car(Ps)), Ctx));
+                    true -> al_cons(al_car(al_car(Ps)), xa_trdyn_rw_ty(al_cdr(al_car(Ps)), Ctx));
                     false -> al_car(Ps)
                 end, Acc)
             )
@@ -974,7 +1646,7 @@ xa_trdyn_rw_trecs(Tns, Ctx0, Ctx) ->
                 al_cdr(Tns),
                 Ctx0,
                 case ((Tr =:= nil orelse Tr =:= []) orelse
-                    al_null(xa_trdyn_collect(xa_trdyn_trec_types(Tr), nil, Ctx0))) of
+                    al_null(xa_trdyn_collect_ty(xa_trdyn_trec_types(Tr), nil, Ctx0))) of
                     true -> Ctx;
                     false -> xa_avl_put(("t:" ++ al_car(Tns)), xa_trdyn_rw_trec(Tr, Ctx0), Ctx)
                 end

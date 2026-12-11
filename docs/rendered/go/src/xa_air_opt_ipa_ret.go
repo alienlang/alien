@@ -2430,31 +2430,35 @@ func xaAirIpaAnySpecP(ks any, specs any) any {
 // Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
 // `data-kinds` name the `f64` literals).
 func xaAirIpaRetSroa(funcs any, dataKinds any) any {
-	fm := xaAirSroaFnMap(funcs, map[any]any{})
-	lcs := xaAirIpaRetLocals(
-		mapKeys(xaAirIpaCalledNames(funcs, map[any]any{})),
-		fm,
-		dataKinds,
-		map[any]any{},
-		map[any]any{},
-	)
-	if (alLen(lcs) == 0) {
+	if (pairp(funcs) && alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "wasm-compact"))) {
 		return funcs
 	} else {
-		specs := xaAirIpaSpecFix(mapKeys(lcs), lcs, map[any]any{}, fm, alWrap((alLen(lcs) + 1)))
-		if (!(alTruthy(xaAirIpaAnySpecP(mapKeys(specs), specs)))) {
+		fm := xaAirSroaFnMap(funcs, map[any]any{})
+		lcs := xaAirIpaRetLocals(
+			mapKeys(xaAirIpaCalledNames(funcs, map[any]any{})),
+			fm,
+			dataKinds,
+			map[any]any{},
+			map[any]any{},
+		)
+		if (alLen(lcs) == 0) {
 			return funcs
 		} else {
-			p1 := xaAirIpaRetSroaLoop(funcs, true, []any{fm, specs, map[any]any{}, 0, 0, 0, nil, lcs}, nil, nil)
-			p2 := xaAirIpaRetSroaLoop(nth(0, p1), nil, nth(1, p1), nil, nil)
-			c1 := reverse(nth(6, nth(1, p2)))
-			st2 := xaAirIpaStNewFns(nth(1, p2), nil)
-			p3 := xaAirIpaRetSroaLoop(c1, true, st2, nil, nil)
-			p4 := xaAirIpaRetSroaLoop(nth(0, p3), nil, nth(1, p3), nil, nil)
-			if (alTruthy(nth(2, p1)) || alTruthy(nth(2, p2))) {
-				return xaAppendFast(nth(0, p2), xaAppendFast(nth(0, p4), reverse(nth(6, nth(1, p4)))))
-			} else {
+			specs := xaAirIpaSpecFix(mapKeys(lcs), lcs, map[any]any{}, fm, alWrap((alLen(lcs) + 1)))
+			if (!(alTruthy(xaAirIpaAnySpecP(mapKeys(specs), specs)))) {
 				return funcs
+			} else {
+				p1 := xaAirIpaRetSroaLoop(funcs, true, []any{fm, specs, map[any]any{}, 0, 0, 0, nil, lcs}, nil, nil)
+				p2 := xaAirIpaRetSroaLoop(nth(0, p1), nil, nth(1, p1), nil, nil)
+				c1 := reverse(nth(6, nth(1, p2)))
+				st2 := xaAirIpaStNewFns(nth(1, p2), nil)
+				p3 := xaAirIpaRetSroaLoop(c1, true, st2, nil, nil)
+				p4 := xaAirIpaRetSroaLoop(nth(0, p3), nil, nth(1, p3), nil, nil)
+				if (alTruthy(nth(2, p1)) || alTruthy(nth(2, p2))) {
+					return xaAppendFast(nth(0, p2), xaAppendFast(nth(0, p4), reverse(nth(6, nth(1, p4)))))
+				} else {
+					return funcs
+				}
 			}
 		}
 	}

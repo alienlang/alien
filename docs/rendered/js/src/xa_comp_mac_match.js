@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2501,13 +2501,15 @@ function xaMacRwList(xs, kstk, stbl, gid) {
   }
 }
 
-/** Explicit-stack continuation helper macro-expanding `case` clause bodies while leaving key datums intact. */
+/**
+ * Explicit-stack continuation helper macro-expanding `case` clause bodies while leaving key datums intact.
+ * Delegates to `xa-mac-rw-clauses-mode` with `pat-p` nil so literal `case` datum keys never shadow `map`.
+ */
 function xaMacRwClauses(cls, kstk, stbl, gid) {
   if ((cls === null)) {
     return xaMacRwCont(null, kstk, stbl, gid);
   } else {
-    const cl0 = head(cls);
-    return xaMacRwList(tail(cl0), cons([4n, null, tail(cls), head(cl0)], kstk), stbl, gid);
+    return xaMacRwClausesMode(cls, null, kstk, stbl, gid);
   }
 }
 
@@ -3385,6 +3387,21 @@ function xaMacRwThread(args, kstk, stbl, gid) {
       const _sbx = xaMacSbxChk(form, stbl);
       return xaMacRwEval(form, kstk, stbl, gid1);
     }
+  }
+}
+
+/**
+ * Continuation helper for `case` (`pat-p` nil) and `match`/`recv-match` (`pat-p` t) clauses; when a pattern
+ * binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
+ */
+function xaMacRwClausesMode(cls, patP, kstk, stbl, gid) {
+  if ((cls === null)) {
+    return xaMacRwCont(null, kstk, stbl, gid);
+  } else {
+    const cl0 = head(cls);
+    const k1 = cons([4n, null, tail(cls), head(cl0), patP], kstk);
+    const sc = xaMacWithMapShad((al_truthy(patP) ? xaMacPatBindsMapP(head(cl0)) : null), stbl, k1);
+    return xaMacRwList(tail(cl0), tail(sc), head(sc), gid);
   }
 }
 

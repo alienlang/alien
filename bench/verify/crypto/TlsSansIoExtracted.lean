@@ -338,4 +338,24 @@ def qso_space_1rtt_int : Int :=
 @[simp] def qso_space_1rtt_typed : Int :=
   2
 
+/-- Alien type: Int -/
+def max_hs_buf : AVal :=
+  (aRet61 (AVal.int 16384))
+
+def max_hs_buf_int : Int :=
+  16384
+
+@[simp] def max_hs_buf_typed : Int :=
+  16384
+
+/-- Alien type: (x : Int) -> Int -/
+def bswap32 (__xal_var_x : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_x) (aRet61 (aFxOr (aFxShl (aFxAnd __xal_var_x (AVal.int 255)) (AVal.int 24)) (aFxOr (aFxShl (aFxAnd (aFxShr __xal_var_x (AVal.int 8)) (AVal.int 255)) (AVal.int 16)) (aFxOr (aFxShl (aFxAnd (aFxShr __xal_var_x (AVal.int 16)) (AVal.int 255)) (AVal.int 8)) (aFxAnd (aFxShr __xal_var_x (AVal.int 24)) (AVal.int 255)))))))
+
+def bswap32_int (__xal_var_x : Int) : Int :=
+  (aFxOrInt (aFxShlInt (aFxAndInt __xal_var_x 255) 24) (aFxOrInt (aFxShlInt (aFxAndInt (aFxShrInt __xal_var_x 8) 255) 16) (aFxOrInt (aFxShlInt (aFxAndInt (aFxShrInt __xal_var_x 16) 255) 8) (aFxAndInt (aFxShrInt __xal_var_x 24) 255))))
+
+@[simp] def bswap32_typed (__xal_var_x : Int) : Int :=
+  (aFxOrInt (aFxShlInt (aFxAndInt __xal_var_x 255) 24) (aFxOrInt (aFxShlInt (aFxAndInt (aFxShrInt __xal_var_x 8) 255) 16) (aFxOrInt (aFxShlInt (aFxAndInt (aFxShrInt __xal_var_x 16) 255) 8) (aFxAndInt (aFxShrInt __xal_var_x 24) 255))))
+
 end TlsSansIoExtracted

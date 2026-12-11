@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2788,14 +2788,15 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         let valtbl = xa_air_fn_valtbl(fn_);
         let nrets = xa_list_len(xa_air_fn_rets(fn_));
         let pure_p = (xa_air_fn_caps(fn_) == 0);
-        let max_insts = (if al_truthy(&(pure_p)) { (if (nrets > 1) { 64 } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) });
+        let compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact");
+        let max_insts = (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(pure_p)) { (if (nrets > 1) { 64 } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) }) });
         if (nb == 1) {
             let blk0 = blocks[0];
             let insts = xa_air_blk_insts(blk0);
             let term = xa_air_blk_term(blk0);
             let dk1 = xa_air_opt_sroa_inl_kinds(fn_, data_kinds);
             if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler"))))) {
-                if (insts.len() <= (if al_truthy(&(pure_p)) { 20 } else { 40 })) {
+                if (insts.len() <= (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(pure_p)) { 20 } else { 40 }) })) {
                     if al_truthy(&(xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, None, xa_air_fn_name(fn_)))) {
                         if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
                             if al_truthy(&(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn_), valtbl))) {
@@ -2817,10 +2818,14 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             }
         } else if ((nb >= 2) &&
             (nrets <= 4) &&
-            al_truthy(&(if al_truthy(&(pure_p)) {
-                (nb <= (if (nrets > 1) { 12 } else { 360 }))
+            al_truthy(&(if al_truthy(&(compact_p)) {
+                (nb <= 3)
             } else {
-                (nb <= (if (nrets > 1) { 28 } else { 36 }))
+                if al_truthy(&(pure_p)) {
+                    (nb <= (if (nrets > 1) { 12 } else { 360 }))
+                } else {
+                    (nb <= (if (nrets > 1) { 28 } else { 36 }))
+                }
             }))) {
             let blk0 = blocks[0];
             let blkidx = xa_air_fn_blkidx(fn_);
@@ -4376,18 +4381,37 @@ pub fn xa_air_opt_h_inline_m4b_fns(funcs: Val, data_kinds: Val) -> Val {
 /// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
 /// sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
 /// inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
+/// True when any function in `fns` carries the `wasm-compact` attribute.
+// local
+fn xa_air_opt_h_any_compact_p(fns: Val) -> Val {
+    if fns.is_none() {
+        None
+    } else if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "wasm-compact"))) {
+        true
+    } else {
+        xa_air_opt_h_any_compact_p(tail(fns))
+    }
+}
+
+/// Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes).
 pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
     if (!(pairp(hmod) && al_eq(head(hmod), sym("air-mod")))) {
         hmod
     } else {
         let funcs = xa_air_mod_funcs(hmod);
+        let compact_p = xa_air_opt_h_any_compact_p(funcs);
         let data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new()), sym("keep-frames"), true);
-        let nfuns = xa_air_ipa_plist_mod(
-            xa_air_opt_h_mv_stamp_fns_dk(
-                xa_air_w13b_promote_mod(
-                    xa_air_ipa_ret_sroa(
-                        xa_air_opt_h_inline_leaf_loops_fns(
-                            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+        let nfuns = if al_truthy(&(compact_p)) {
+            xa_air_opt_h_mv_stamp_fns_dk(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds)
+        } else {
+            xa_air_ipa_plist_mod(
+                xa_air_opt_h_mv_stamp_fns_dk(
+                    xa_air_w13b_promote_mod(
+                        xa_air_ipa_ret_sroa(
+                            xa_air_opt_h_inline_leaf_loops_fns(
+                                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                                data_kinds
+                            ),
                             data_kinds
                         ),
                         data_kinds
@@ -4395,9 +4419,8 @@ pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
                     data_kinds
                 ),
                 data_kinds
-            ),
-            data_kinds
-        );
+            )
+        };
         if al_eq(nfuns, funcs) {
             hmod
         } else {

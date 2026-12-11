@@ -47,6 +47,26 @@
       whenever `tmax ≥ 2` (hence for `tmax ≥ 12`), so the mb=2 halves `b / 2`
       lose zero tokens; out-of-range `tmax` fails closed and `tp4-buckets` covers
       every step size up to `tmax`.
+   6. LIFO KV-pressure preemption (`preempt-seq`, `relieve-kv`, `plan-decodes`).
+      The victim's `release-seq` (drop its pending nodes, release its ready
+      references, free its private blocks) leaves it live with zero blocks and zero
+      references, touches no other sequence and always exists (`release_seq`,
+      `preempt_exists`: at least its private blocks return to the free list), so
+      every interleaving of transitions and preemptions from the empty pool keeps
+      `PoolInv` and drains to `free = total` (`kv_zero_leak_preempt`,
+      `kv_drain_after_preempts`).  The allocation-retry loop is total for ANY
+      allocator outcome, including victims that free zero blocks: every `'retry`
+      shortens `running` by one, so at most `running.length` victims are
+      preempted before the block is allocated, `rid` itself is requeued (`'self`)
+      or finished with "length" (`'fail`), and `rid` is never a retry victim
+      (`relieve_retries_le`, `relieve_accounting`, `relieve_rid`).  Folding the
+      `gen - gbase` outstanding tokens of the newest-first `'out` into the prompt
+      makes it exactly `prompt ++ generated` (zero lost or duplicated tokens),
+      with `new_plen + (max_new - gen) = orig_plen + max_new` and an unchanged next
+      decode position `plen + (gen - gbase) - 1` (`preempt_toks_exact`,
+      `preempt_budget`, `preempt_decode_pos`, `tok_conserved`), and within one
+      `plan-decodes` pass the LIFO victim never already holds a decode segment
+      (`lifo_victim_not_scheduled`, `lifo_retry_shape`).
 
    Abstraction boundary (what the model does not cover):
    - Admission.  `admit-waiting` / `try-admit-one` may admit a later request before
@@ -66,6 +86,18 @@
      equal node, free the block, acquire the node) is the net `acquire`.
    - Fixnum bounds.  `rem`, `rate` and the step counters are assumed to be
      non-negative fixnums, as they are in the scheduler.
+   - Preemption.  `Preempt` abstracts `release-seq` by its effect on the pool (a
+     run of drops, releases and the private free for one sequence); the queue
+     moves (`'running` to the head of `'waiting`) and the re-admission are the
+     scheduler bookkeeping above.  A sequence's `'blocks` are laid out as
+     `radix ++ pend ++ private` (`'nodes` blocks, then `'pend-nodes` blocks, then
+     private blocks), so `release-seq` frees exactly
+     `drop (|nodes| + |pend-nodes|) blocks` as private blocks, after `rx-drop` of
+     the pending nodes and `rx-release` of the radix nodes; `Req.priv` counts that
+     private suffix and `Req.refs` the two node lists.  `relieveLoop` abstracts `ensure-decode-block`
+     as an arbitrary oracle on the running list and assumes unique running ids
+     for `relieve_rid`.  The token model assumes `'out` holds every generated
+     token newest-first (`'gen = |out|`).
 -/
 
 namespace AlienML.ServingSafety
@@ -1638,4 +1670,374 @@ theorem ceil_bucket_half_split (t : Int) (h1 : 12 ≤ t) (h2 : t ≤ 2048) :
 /-- Non-vacuity: the odd bucket `1` exists and is exactly what `tmax = 1` selects,
     so the `tmax ≥ 2` evenness bound is tight. -/
 theorem ceil_bucket_one : ceilBucket 1 = some 1 := by decide
+/-! ## 6. LIFO KV-pressure preemption (`preempt-seq`, `relieve-kv`, `plan-decodes`) -/
+
+/-! ### Pool: the victim's `release-seq` without retiring it -/
+
+/-- A sequence's references on node `n` are part of its refcount. -/
+theorem count_le_refCount (n : Nat) (rs : List Req) (x : Req) (hx : x ∈ rs) :
+    x.refs.count n ≤ refCount n rs := by
+  induction rs with
+  | nil => simp at hx
+  | cons y ys ih =>
+    simp only [refCount]
+    rw [List.mem_cons] at hx
+    rcases hx with rfl | hx
+    · omega
+    · have := ih hx; omega
+
+/-- A pending node held by `r` is owned by `r`: its refcount is 1, so no other sequence holds it and the
+    invariant's owner witness is `r` itself. -/
+theorem pending_owner (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1 ++ r :: l2)
+    (hi : PoolInv p) (nd : RNode) (hnd : nd ∈ p.nodes) (hp : nd.ready = false) (hn : nd.nid ∈ r.refs) :
+    nd.owner = r.rid := by
+  obtain ⟨h1, x, hx, hxo, hxn⟩ := hi.2.2.2.2 nd hnd hp
+  have hrc := hi.2.1 nd hnd
+  rw [he] at hrc hx
+  rcases mem_split x r l1 l2 hx with rfl | hx'
+  · exact hxo.symm
+  · exfalso
+    have hc : 0 < r.refs.count nd.nid := List.count_pos_iff.mpr hn
+    have hxc : 0 < x.refs.count nd.nid := List.count_pos_iff.mpr hxn
+    have hle := count_le_refCount nd.nid (l1 ++ l2) x hx'
+    simp only [refCount_append, refCount] at hrc hle
+    omega
+
+/-- `release-seq` of one sequence (a preemption victim, or a finished or aborted sequence): every held reference
+    is given back one at a time (`rx-drop` of a pending node it owns, `rx-release` of a ready node), then its
+    private blocks are freed. It ends live with zero blocks and zero references, every other sequence is
+    untouched, no radix node is added, and the invariant holds throughout. -/
+theorem release_seq (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1 ++ r :: l2) (hi : PoolInv p) :
+    ∃ q, PSteps p q ∧ q.reqs = l1 ++ ⟨r.rid, 0, []⟩ :: l2 ∧ q.total = p.total ∧ PoolInv q ∧
+      q.nodes.length ≤ p.nodes.length := by
+  have h1 : ∃ q, PSteps p q ∧ q.reqs = l1 ++ ⟨r.rid, r.priv, []⟩ :: l2 ∧ q.total = p.total ∧ PoolInv q ∧
+      q.nodes.length ≤ p.nodes.length := by
+    induction hrf : r.refs generalizing p r with
+    | nil =>
+      refine ⟨p, PSteps.refl p, ?_, rfl, hi, Nat.le_refl _⟩
+      rw [he]; cases r; simp only at hrf; rw [hrf]
+    | cons n rest ih =>
+      have hn : n ∈ r.refs := by rw [hrf]; simp
+      have he1 : r.refs.erase n = rest := by rw [hrf]; simp
+      obtain ⟨o, ho, hon⟩ := hi.2.2.1 r (by rw [he]; simp) n hn
+      cases hrd : o.ready with
+      | true =>
+        have s1 := PStep.unref p l1 l2 r n he hn ⟨o, ho, hon, hrd⟩
+        obtain ⟨q, hq, hqr, hqt, hqi, hql⟩ :=
+          ih _ ⟨r.rid, r.priv, r.refs.erase n⟩ rfl (pstep_inv _ _ s1 hi) he1
+        refine ⟨q, psteps_trans _ _ _ (psteps_one _ _ s1) hq, hqr, hqt, hqi, ?_⟩
+        simp only [length_bumpRc] at hql; exact hql
+      | false =>
+        subst hon
+        obtain ⟨m1, m2, hm⟩ := List.append_of_mem ho
+        have hown := pending_owner p l1 l2 r he hi o ho hrd hn
+        have s1 := PStep.drop p l1 l2 r m1 m2 o he hm hrd hown hn
+        obtain ⟨q, hq, hqr, hqt, hqi, hql⟩ :=
+          ih _ ⟨r.rid, r.priv, r.refs.erase o.nid⟩ rfl (pstep_inv _ _ s1 hi) he1
+        refine ⟨q, psteps_trans _ _ _ (psteps_one _ _ s1) hq, hqr, hqt, hqi, ?_⟩
+        rw [hm]; simp only [List.length_append, List.length_cons] at hql ⊢; omega
+  obtain ⟨q1, hq1, hq1r, hq1t, hq1i, hq1l⟩ := h1
+  have s2 := PStep.freePriv q1 l1 l2 ⟨r.rid, r.priv, []⟩ hq1r
+  exact ⟨_, PSteps.tail _ _ _ hq1 s2, rfl, hq1t, pstep_inv _ _ s2 hq1i, hq1l⟩
+
+/-- `preempt-seq` on the pool: the victim's `release-seq` (pending nodes dropped, ready references released,
+    private blocks freed), after which it stays a live sequence with zero blocks and zero references, requeued at
+    the head of the waiting queue for recompute (`try-admit-one` re-admits it like a fresh submission). -/
+def Preempt (p q : Pool) : Prop :=
+  ∃ l1 l2 r, p.reqs = l1 ++ r :: l2 ∧ PSteps p q ∧ q.reqs = l1 ++ ⟨r.rid, 0, []⟩ :: l2
+
+/-- Preemption is always possible: from every invariant state, any live sequence can be preempted, the
+    invariant holds afterwards, and at least the victim's private blocks are back on the free list. -/
+theorem preempt_exists (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1 ++ r :: l2) (hi : PoolInv p) :
+    ∃ q, Preempt p q ∧ q.reqs = l1 ++ ⟨r.rid, 0, []⟩ :: l2 ∧ PoolInv q ∧ q.total = p.total ∧
+      p.free + r.priv ≤ q.free := by
+  obtain ⟨q, hq, hqr, hqt, hqi, hql⟩ := release_seq p l1 l2 r he hi
+  refine ⟨q, ⟨l1, l2, r, he, hq, hqr⟩, hqr, hqi, hqt, ?_⟩
+  have cp := hi.1
+  have cq := hqi.1
+  rw [he, privSum_append] at cp
+  rw [hqr, privSum_append] at cq
+  simp only [privSum] at cp cq
+  omega
+
+/-- `PoolInv` is preserved by every preemption. -/
+theorem preempt_inv (p q : Pool) (h : Preempt p q) (hi : PoolInv p) : PoolInv q := by
+  obtain ⟨_, _, _, _, hs, _⟩ := h
+  exact psteps_inv p q hs hi
+
+/-- Scheduler steps with KV-pressure preemption: every pool transition, or a preemption. -/
+inductive SStep : Pool → Pool → Prop where
+  | step (p q : Pool) : PStep p q → SStep p q
+  | preempt (p q : Pool) : Preempt p q → SStep p q
+
+/-- Reflexive-transitive closure of `SStep`: arbitrary interleavings of admissions, prefill, decode,
+    finishing, aborts, eviction and preemptions. -/
+inductive SSteps : Pool → Pool → Prop where
+  | refl (p : Pool) : SSteps p p
+  | tail (p q s : Pool) : SSteps p q → SStep q s → SSteps p s
+
+/-- Every interleaving with preemptions is itself a run of pool transitions. -/
+theorem ssteps_psteps (p q : Pool) (h : SSteps p q) : PSteps p q := by
+  induction h with
+  | refl => exact PSteps.refl _
+  | tail q s _ hqs ih =>
+    cases hqs with
+    | step hs => exact PSteps.tail _ _ _ ih hs
+    | preempt hp =>
+      obtain ⟨_, _, _, _, hs, _⟩ := hp
+      exact psteps_trans _ _ _ ih hs
+
+/-- Zero KV block leaks across arbitrary preemption interleavings: every state reachable from the empty pool
+    satisfies the invariant (exact conservation `free + Σ private + #nodes = total`, exact refcounts, no
+    dangling reference, unique ids, pending nodes held once by their owner)... -/
+theorem kv_zero_leak_preempt (N : Nat) (q : Pool) (h : SSteps ⟨N, N, [], []⟩ q) :
+    PoolInv q ∧ q.free + privSum q.reqs + q.nodes.length = N :=
+  kv_zero_leak N q (ssteps_psteps _ q h)
+
+/-- ... and draining after any such interleaving (preempted sequences included) returns every block. -/
+theorem kv_drain_after_preempts (N : Nat) (q : Pool) (h : SSteps ⟨N, N, [], []⟩ q) :
+    ∃ s, PSteps q s ∧ s.reqs = [] ∧ s.nodes = [] ∧ s.free = N := by
+  have hz := kv_zero_leak_preempt N q h
+  have ht : q.total = N := psteps_total _ q (ssteps_psteps _ q h)
+  obtain ⟨s, hs, hsr, hsn, hsf⟩ := kv_drain_restores_all q hz.1
+  exact ⟨s, hs, hsr, hsn, ht ▸ hsf⟩
+
+/-! ### Retry loop termination (`relieve-kv` inside `plan-decodes`) -/
+
+/-- Outcome of `plan-decodes` for one sequence `rid` whose decode block allocation failed: `ok` (the block was
+    allocated after preempting newer sequences), `self` (`rid` was the newest running sequence and was preempted
+    itself), `fail` (`rid` was the sole running sequence: `force-finish`, finish reason "length"). -/
+inductive Relief where
+  | ok
+  | self
+  | fail
+  deriving DecidableEq
+
+/-- The allocation-retry loop of `plan-decodes` / `relieve-kv`, returning (outcome, running list, number of
+    `'retry` preemptions). `canAlloc run` is an arbitrary oracle for "`ensure-decode-block` succeeds with the
+    running set `run`": nothing is assumed about how many blocks a victim frees (possibly zero, when all its
+    blocks are radix nodes still shared with other sequences). The victim is the newest running sequence (LIFO). -/
+def relieveLoop (canAlloc : List Nat → Bool) (rid : Nat) (run : List Nat) : Relief × List Nat × Nat :=
+  if canAlloc run then (Relief.ok, run, 0) else
+  match h : run.getLast? with
+  | none => (Relief.fail, run, 0)
+  | some v =>
+    if v = rid then
+      (if run.length = 1 then (Relief.fail, run.erase rid, 0) else (Relief.self, run.erase rid, 0))
+    else
+      let r := relieveLoop canAlloc rid (run.erase v)
+      (r.1, r.2.1, r.2.2 + 1)
+termination_by run.length
+decreasing_by
+  have hv := List.mem_of_getLast? h
+  rw [List.length_erase_of_mem hv]
+  have : 0 < run.length := List.length_pos_of_mem hv
+  omega
+
+/-- Every `'retry` strictly shortens the running list. -/
+theorem retry_decreases (run : List Nat) (v : Nat) (h : run.getLast? = some v) :
+    (run.erase v).length < run.length := by
+  have hv := List.mem_of_getLast? h
+  rw [List.length_erase_of_mem hv]
+  have : 0 < run.length := List.length_pos_of_mem hv
+  omega
+
+/-- The loop preempts at most `running.length` victims: no infinite preemption loop, whatever the allocator
+    does (`relieveLoop` itself is a total function, accepted by Lean's termination checker). -/
+theorem relieve_retries_le (c : List Nat → Bool) (rid : Nat) (run : List Nat) :
+    (relieveLoop c rid run).2.2 ≤ run.length := by
+  fun_induction relieveLoop c rid run with
+  | case1 => simp
+  | case2 => simp
+  | case3 => simp
+  | case4 => simp
+  | case5 run hc v h hne r ih =>
+    have := retry_decreases run v h
+    simp only [r]; omega
+
+/-- Each preemption removes exactly one running sequence: the final running list plus the preempted victims
+    (and `rid` itself on `self` / `fail`) account for the whole running list. -/
+theorem relieve_accounting (c : List Nat → Bool) (rid : Nat) (run : List Nat) (hr : rid ∈ run) :
+    (relieveLoop c rid run).2.1.length + (relieveLoop c rid run).2.2 +
+      (if (relieveLoop c rid run).1 = Relief.ok then 0 else 1) = run.length := by
+  fun_induction relieveLoop c rid run with
+  | case1 => simp
+  | case2 run hc h => simp [List.getLast?_eq_none_iff] at h; subst h; simp at hr
+  | case3 run hc hl h =>
+    have hm := List.mem_of_getLast? h
+    simp [List.length_erase_of_mem hm]; omega
+  | case4 run hc hl h =>
+    have hm := List.mem_of_getLast? h
+    simp [List.length_erase_of_mem hm]
+    have : 0 < run.length := List.length_pos_of_mem hm
+    omega
+  | case5 run hc v h hne r ih =>
+    have hm := List.mem_of_getLast? h
+    have hr' : rid ∈ run.erase v := (List.mem_erase_of_ne (Ne.symm hne)).mpr hr
+    have hih := ih hr'
+    rw [List.length_erase_of_mem hm] at hih
+    have hpos : 0 < run.length := List.length_pos_of_mem hm
+    simp only [r]
+    by_cases hk : (relieveLoop c rid (run.erase v)).1 = Relief.ok
+    · simp only [hk, ite_true] at hih ⊢; omega
+    · simp only [hk, ite_false] at hih ⊢; omega
+
+/-- `rid` is never a `'retry` victim: on `ok` it is still running (and holds its decode block); on `self` and
+    `fail` it leaves the running list (requeued, or finished with "length"), given unique running ids. -/
+theorem relieve_rid (c : List Nat → Bool) (rid : Nat) (run : List Nat) (hr : rid ∈ run) (hnd : run.Nodup) :
+    ((relieveLoop c rid run).1 = Relief.ok → rid ∈ (relieveLoop c rid run).2.1) ∧
+    ((relieveLoop c rid run).1 ≠ Relief.ok → rid ∉ (relieveLoop c rid run).2.1) := by
+  fun_induction relieveLoop c rid run with
+  | case1 => simp [hr]
+  | case2 run hc h => simp [List.getLast?_eq_none_iff] at h; subst h; simp at hr
+  | case3 run hc hl h => simp [List.Nodup.mem_erase_iff hnd]
+  | case4 run hc hl h => simp [List.Nodup.mem_erase_iff hnd]
+  | case5 run hc v h hne r ih =>
+    have hr' : rid ∈ run.erase v := (List.mem_erase_of_ne (Ne.symm hne)).mpr hr
+    exact ih hr' (hnd.erase v)
+
+/-- The loop never runs out of victims: with `rid` running, the newest running sequence always exists. -/
+theorem relieve_victim_exists (run : List Nat) (rid : Nat) (hr : rid ∈ run) : ∃ v, run.getLast? = some v := by
+  cases h : run.getLast? with
+  | none => simp [List.getLast?_eq_none_iff] at h; subst h; simp at hr
+  | some v => exact ⟨v, rfl⟩
+
+/-- Within one `plan-decodes` pass over `rids = running`, the running list has the shape `done ++ rest`: `done`
+    are the already-visited sequences still running (each got its decode segment), `rest` starts at the sequence
+    `rid` being placed. Admissions never happen inside the pass and preemption only removes, so the order of
+    `rids` is kept. The LIFO victim (newest running sequence) then lies in `rest`: a sequence that already
+    received a decode segment in this pass is never preempted by it. -/
+theorem lifo_victim_not_scheduled (done rest : List Nat) (rid v : Nat) (hnd : (done ++ rest).Nodup)
+    (hr : rid ∈ rest) (hv : (done ++ rest).getLast? = some v) : v ∈ rest ∧ v ∉ done := by
+  have hne : rest ≠ [] := List.ne_nil_of_mem hr
+  have hl : (done ++ rest).getLast? = rest.getLast? := by
+    rw [List.getLast?_append]
+    cases hb : rest.getLast? with
+    | none => simp [List.getLast?_eq_none_iff] at hb; exact absurd hb hne
+    | some x => simp
+  rw [hl] at hv
+  have hvr : v ∈ rest := List.mem_of_getLast? hv
+  refine ⟨hvr, fun hvd => ?_⟩
+  rw [List.nodup_append] at hnd
+  exact hnd.2.2 v hvd v hvr rfl
+
+/-- The pass shape survives a `'retry`: removing the victim `v ≠ rid` from `rest` keeps `done` intact, keeps `rid`
+    in `rest` and keeps ids unique, so `lifo_victim_not_scheduled` applies to every retry of the pass. -/
+theorem lifo_retry_shape (done rest : List Nat) (rid v : Nat) (hnd : (done ++ rest).Nodup) (hr : rid ∈ rest)
+    (hv : (done ++ rest).getLast? = some v) (hne : v ≠ rid) :
+    (done ++ rest).erase v = done ++ rest.erase v ∧ rid ∈ rest.erase v ∧ (done ++ rest.erase v).Nodup := by
+  have hvd := (lifo_victim_not_scheduled done rest rid v hnd hr hv).2
+  refine ⟨List.erase_append_right _ hvd, (List.mem_erase_of_ne (Ne.symm hne)).mpr hr, ?_⟩
+  rw [List.nodup_append] at hnd ⊢
+  exact ⟨hnd.1, hnd.2.1.erase v, fun a ha b hb => hnd.2.2 a ha b (List.mem_of_mem_erase hb)⟩
+
+/-! ### Victim token and position conservation (`preempt-seq` recompute-on-requeue) -/
+
+/-- Token state of one sequence: the original prompt `p0` (`'plen0` tokens), the generated tokens `G` in order
+    (the code keeps them newest-first in `'out`, `'gen = |G|`), the number `gbase` already folded into the prompt
+    `toks` (`'toks`, `'plen = |toks|`), and `max_new`. -/
+structure SeqTok where
+  p0 : List Nat
+  G : List Nat
+  gbase : Nat
+  toks : List Nat
+  maxNew : Nat
+
+/-- Token invariant: `toks = p0 ++ take gbase G` and `gbase ≤ gen ≤ max_new`. -/
+def TokInv (s : SeqTok) : Prop :=
+  s.toks = s.p0 ++ s.G.take s.gbase ∧ s.gbase ≤ s.G.length ∧ s.G.length ≤ s.maxNew
+
+/-- Position of the next decode token in `plan-decodes`: `pos = plen + (gen - gbase) - 1`. -/
+def decodePos (s : SeqTok) : Nat := s.toks.length + (s.G.length - s.gbase) - 1
+
+/-- `preempt-seq`: `fresh = reverse (take (gen - gbase) out)` with `out = reverse G`, `toks := toks ++ fresh`,
+    `plen := plen + |fresh|`, `gbase := gen`. -/
+def preemptTok (s : SeqTok) : SeqTok :=
+  ⟨s.p0, s.G, s.G.length, s.toks ++ (s.G.reverse.take (s.G.length - s.gbase)).reverse, s.maxNew⟩
+
+/-- One decoded token `t` (`'gen + 1`, `'out := t :: out`). -/
+def decodeTok (s : SeqTok) (t : Nat) : SeqTok := ⟨s.p0, s.G ++ [t], s.gbase, s.toks, s.maxNew⟩
+
+/-- A fresh submission: nothing generated, nothing folded. -/
+def freshTok (p0 : List Nat) (maxNew : Nat) : SeqTok := ⟨p0, [], 0, p0, maxNew⟩
+
+/-- The folded tokens are exactly the generated tokens not yet in the prompt, oldest first. -/
+theorem fresh_eq_drop (s : SeqTok) : (s.G.reverse.take (s.G.length - s.gbase)).reverse = s.G.drop s.gbase := by
+  rw [List.reverse_take]
+  simp only [List.length_reverse, List.reverse_reverse]
+  by_cases h : s.gbase ≤ s.G.length
+  · congr 1; omega
+  · rw [List.drop_eq_nil_of_le (by omega), List.drop_eq_nil_of_le (by omega)]
+
+/-- After a preemption the prompt is the original prompt followed by EVERY generated token, in order: zero lost
+    and zero duplicated tokens. -/
+theorem preempt_toks_exact (s : SeqTok) (h : TokInv s) : (preemptTok s).toks = s.p0 ++ s.G := by
+  simp only [preemptTok, fresh_eq_drop, h.1, List.append_assoc, List.take_append_drop]
+
+theorem plen_eq (s : SeqTok) (h : TokInv s) : s.toks.length = s.p0.length + s.gbase := by
+  rw [h.1, List.length_append, List.length_take]; have := h.2.1; omega
+
+/-- A preemption preserves the token invariant. -/
+theorem preempt_tokinv (s : SeqTok) (h : TokInv s) : TokInv (preemptTok s) := by
+  refine ⟨?_, Nat.le_refl _, h.2.2⟩
+  rw [preempt_toks_exact s h]; simp [preemptTok]
+
+/-- The token budget is conserved: `new_plen + (max_new - gen) = orig_plen + max_new`. -/
+theorem preempt_budget (s : SeqTok) (h : TokInv s) :
+    (preemptTok s).toks.length + (s.maxNew - s.G.length) = s.p0.length + s.maxNew := by
+  rw [preempt_toks_exact s h, List.length_append]; have := h.2.2; omega
+
+/-- The decode position is conserved: after the recompute prefill the next token goes to the same position,
+    `decode_pos = plen + (gen - gbase) - 1 = orig_plen + gen - 1`, with no truncated subtraction (a scheduled
+    sequence has a non-empty prompt, `plen > 0`). -/
+theorem preempt_decode_pos (s : SeqTok) (h : TokInv s) (hp0 : 0 < s.toks.length) :
+    decodePos (preemptTok s) = decodePos s ∧ decodePos s = s.p0.length + s.G.length - 1 ∧
+      decodePos s + 1 = s.toks.length + (s.G.length - s.gbase) := by
+  have hp := plen_eq s h
+  have hq := plen_eq (preemptTok s) (preempt_tokinv s h)
+  simp only [decodePos, preemptTok] at hq ⊢
+  have := h.2.1
+  refine ⟨?_, ?_, ?_⟩ <;> omega
+
+/-- Preempting again before any new token folds nothing. -/
+theorem preempt_idem (s : SeqTok) : preemptTok (preemptTok s) = preemptTok s := by
+  simp [preemptTok]
+
+/-- Decoding a token below `max_new` preserves the token invariant. -/
+theorem decode_tokinv (s : SeqTok) (t : Nat) (h : TokInv s) (hlt : s.G.length < s.maxNew) :
+    TokInv (decodeTok s t) := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp only [decodeTok, h.1, List.take_append_of_le_length h.2.1]
+  · simp only [decodeTok, List.length_append, List.length_singleton]; have := h.2.1; omega
+  · simp only [decodeTok, List.length_append, List.length_singleton]; omega
+
+/-- Arbitrary interleavings of decodes (below `max_new`) and preemptions of one sequence. -/
+inductive TokSteps : SeqTok → SeqTok → Prop where
+  | refl (s : SeqTok) : TokSteps s s
+  | decode (s u : SeqTok) (t : Nat) : TokSteps s u → u.G.length < u.maxNew → TokSteps s (decodeTok u t)
+  | preempt (s u : SeqTok) : TokSteps s u → TokSteps s (preemptTok u)
+
+/-- From a fresh submission, after ANY interleaving of decodes and preemptions, the prompt is the original prompt
+    followed by the first `gbase` generated tokens, the budget and the decode position are exact, and the next
+    preemption folds every outstanding token. -/
+theorem tok_conserved (p0 : List Nat) (maxNew : Nat) (u : SeqTok) (h : TokSteps (freshTok p0 maxNew) u) :
+    TokInv u ∧ u.p0 = p0 ∧ u.maxNew = maxNew ∧ (preemptTok u).toks = p0 ++ u.G ∧
+      (preemptTok u).toks.length + (maxNew - u.G.length) = p0.length + maxNew := by
+  have hi : TokInv u ∧ u.p0 = p0 ∧ u.maxNew = maxNew := by
+    induction h with
+    | refl => exact ⟨⟨by simp [freshTok], by simp [freshTok], by simp [freshTok]⟩, rfl, rfl⟩
+    | decode u t _ hlt ih => exact ⟨decode_tokinv u t ih.1 hlt, ih.2.1, ih.2.2⟩
+    | preempt u _ ih => exact ⟨preempt_tokinv u ih.1, ih.2.1, ih.2.2⟩
+  obtain ⟨hinv, hp0, hmx⟩ := hi
+  refine ⟨hinv, hp0, hmx, ?_, ?_⟩
+  · rw [preempt_toks_exact u hinv, hp0]
+  · rw [← hp0, ← hmx]; exact preempt_budget u hinv
+
+/-- Non-vacuity: folding `'out` without reversing it (newest-first) would scramble the recomputed prompt, so the
+    `reverse` in `preempt-seq` is necessary. -/
+theorem unreversed_fold_detected :
+    let s : SeqTok := ⟨[9], [1, 2], 0, [9], 4⟩
+    TokInv s ∧ s.toks ++ s.G.reverse.take (s.G.length - s.gbase) ≠ s.p0 ++ s.G := by
+  refine ⟨⟨rfl, by decide, by decide⟩, by decide⟩
+
 end AlienML.ServingSafety

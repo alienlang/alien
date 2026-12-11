@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 165 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 166 fns, 0 structs | 9 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2747,6 +2747,45 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_be_a64_compile_elf_packed(auto forms) {
   return xa_be_a64_build_elf_from_air(forms, "all", true, true, nullptr);
+}
+
+/// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed Linux AArch64 ELF64 binary with the host actor
+/// stash ops (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_be_a64_compile_elf_eval(auto forms) {
+  const auto tc_mode = [&]() -> AlVal {
+    if (al_truthy(xa_cli_no_typecheck_p())) {
+      return true;
+    } else if (al_truthy(xa_cli_strict_types_p())) {
+      return al_sym("strict");
+    } else {
+      return nullptr;
+    }
+  }();
+  return xa_be_a64_build_elf_from_cmod(
+    xa_be_a64_cmod_with_dotprod(
+      xa_be_a64_cmod_with_lse(
+        xa_air_prep_cmod_core(
+          forms,
+          "all",
+          true,
+          nullptr,
+          true,
+          nullptr,
+          nullptr,
+          nullptr,
+          true,
+          tc_mode,
+          nullptr,
+          true,
+          nullptr
+        ),
+        xa_be_a64_cli_lse_p()
+      ),
+      xa_be_a64_cli_dotprod_p()
+    ),
+    nullptr
+  );
 }
 
 /// Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk.

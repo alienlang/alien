@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_csp_own_peep_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_air_elf_cli/0]).
+-export([xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_csp_own_peep_selftest/0, xa_be_a64_td_x1617_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_air_elf_cli/0]).
 
 %% Selftest helper: check whether an AArch64 IR list contains any instruction with mnemonic `op`.
 xa_be_a64_ir_has_op_p(Ir, Op) ->
@@ -2294,14 +2294,99 @@ xa_be_a64_csp_own_peep_selftest() ->
     SwOout = xa_be_a64_own_step(BrIn, BrOin, [IBl, ['cmp-i', 0, 7], [cbnz, 0, 21], ILbl16]),
     Cm = [[10 | 3], [12 | 3]],
     Fpd8 = xa_be_a64_peep_gbit(8),
-    ((al_nth(1, CselOout) =:= O8) andalso
-        (al_nth(1, CsnegOout) =:= O8) andalso
-        (al_nth(1, BrOout) =:= O12c) andalso
-        al_null(al_nth(2, SwOout)) andalso
-        (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 17, 0], Cm, 0) =:= ['str-x', 10, 17, 0]) andalso
-        (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 8, 0], Cm, Fpd8) =:= ['str-x', 10, 8, 0]) andalso
-        (xa_be_a64_peep_copy_prop_fpd(['stp-off', 10, 12, 8, -2], Cm, Fpd8) =:= ['stp-off', 10, 12, 8, -2]) andalso
-        (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 5, 0], Cm, Fpd8) =:= ['str-x', 3, 5, 0])).
+    case (al_nth(1, CselOout) =:= O8) of
+        true ->
+            case (al_nth(1, CsnegOout) =:= O8) of
+                true ->
+                    case (al_nth(1, BrOout) =:= O12c) of
+                        true ->
+                            case al_null(al_nth(2, SwOout)) of
+                                true ->
+                                    case (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 17, 0], Cm, 0) =:= ['str-x', 10, 17, 0]) of
+                                        true ->
+                                            case (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 8, 0], Cm, Fpd8) =:= ['str-x', 10, 8, 0]) of
+                                                true ->
+                                                    case (xa_be_a64_peep_copy_prop_fpd(['stp-off', 10, 12, 8, -2], Cm, Fpd8) =:= ['stp-off', 10, 12, 8, -2]) of
+                                                        true ->
+                                                            case (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 5, 0], Cm, Fpd8) =:= ['str-x', 3, 5, 0]) of
+                                                                true ->
+                                                                    xa_be_a64_td_x1617_selftest();
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Verify `xa-be-a64-peep-fold-tail-diamond` rejects upward-exposed `x16`/`x17`/`movk` reads in `seq-s` while allowing
+%% internal `x16` definitions and non-scratch `seq-s`, plus `xa-be-a64-own-step` dst-retarget same-tail ownership.
+xa_be_a64_td_x1617_selftest() ->
+    Ref = al_put(#{}, 10, 1),
+    Bm = #{},
+    Br = [bcond, "gt", 10],
+    TdX16 = [['mov-rr', 0, 16], [b, 11], [lbl, 10], ['ldur-x', 16, 29, -64], ['mov-rr', 0, 16], [lbl, 11]],
+    TdX17 = [['mov-rr', 0, 17], [b, 11], [lbl, 10], ['ldur-x', 17, 29, -64], ['mov-rr', 0, 17], [lbl, 11]],
+    TdMovk = [[movk, 16, 1, 1], [b, 11], [lbl, 10], ['ldur-x', 16, 29, -64], [movk, 16, 1, 1], [lbl, 11]],
+    TdDef16 = [
+        [movz, 16, 42, 0],
+        ['mov-rr', 0, 16],
+        [b, 11],
+        [lbl, 10],
+        ['neg-r', 2, 2],
+        [movz, 16, 42, 0],
+        ['mov-rr', 0, 16],
+        [lbl, 11]
+    ],
+    TdDef16k = [
+        [movz, 16, 42, 0],
+        [movk, 16, 1, 1],
+        ['mov-rr', 0, 16],
+        [b, 11],
+        [lbl, 10],
+        ['neg-r', 2, 2],
+        [movz, 16, 42, 0],
+        [movk, 16, 1, 1],
+        ['mov-rr', 0, 16],
+        [lbl, 11]
+    ],
+    TdOk = [['mov-rr', 0, 1], [b, 11], [lbl, 10], ['neg-r', 1, 1], ['mov-rr', 0, 1], [lbl, 11]],
+    ISt = ['stur-x', 1, 0, 24],
+    IB = [b, 3],
+    O4 = al_vec([6, 4, nil]),
+    O5 = al_vec([6, 5, nil]),
+    O6 = al_vec([6, 6, nil]),
+    O8 = al_vec([6, 8, nil]),
+    O10 = al_vec([6, 10, nil]),
+    OwnIn = [
+        ISt,
+        ['add-i', 1, 0, 5],
+        ['ldur-x', 19, 1, 19],
+        ['mov-rr', 2, 20],
+        ['add-i', 2, 2, 8],
+        ['mov-rr', 20, 2],
+        IB
+    ],
+    OwnOin = [O4, O5, O6, al_vec([6, 7, nil]), O8, O10, O10],
+    OwnOut = [ISt, ['ldr-x', 19, 0, 24], ['add-i', 20, 20, 8], IB],
+    OwnRes = xa_be_a64_own_step(OwnIn, OwnOin, OwnOut),
+    (al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX16, 10, Ref, Bm)) andalso
+        al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX17, 10, Ref, Bm)) andalso
+        al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdMovk, 10, Ref, Bm)) andalso
+        al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdDef16, 10, Ref, Bm)) andalso
+        al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdDef16k, 10, Ref, Bm)) andalso
+        al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdOk, 10, Ref, Bm)) andalso
+        (al_nth(1, OwnRes) =:= O6) andalso
+        (al_nth(2, OwnRes) =:= O8)).
 
 %% Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
 %% initially holds the location itself as a unique token.

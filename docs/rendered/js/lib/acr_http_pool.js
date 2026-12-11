@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 109 fns, 17 structs | 70 effectful]
+// [Alien pure view (js) | 110 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -371,6 +371,27 @@ function acr_http_pool__stripHostHeaders(hdrs, ks, acc) {
         ? acc
         : mapPut(acc, k, (hdrs.get(k) ?? null))
     ));
+  }
+}
+
+/**
+ * Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
+ * caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+ */
+// local
+/** @param {ReadonlyMap<string, string>} headers @param {readonly string[]} keys @returns {boolean} */
+function acr_http_pool__poolH1HeadersSafeP(headers, keys) {
+  if ((keys === null)) {
+    return true;
+  } else {
+    const name = hp.httpAsciiLower(hp.httpTrimOws(head(keys)));
+    return (
+      (!(al_equal(name, "transfer-encoding") ||
+        al_equal(name, "content-length") ||
+        al_equal(name, "connection")))
+        ? acr_http_pool__poolH1HeadersSafeP(headers, tail(keys))
+        : null
+    );
   }
 }
 
@@ -1135,12 +1156,14 @@ function acr_http_pool__coordCheckoutH1(st, origin, replyTo, tok, now) {
       } else {
         return acr_http_pool__abandonH1(head(g), origin, replyTo, tok, null);
       }
-    } else {
+    } else if (al_truthy(acr_http_pool____acr_rt_pid_alive(replyTo))) {
       const o1 = acr_http_pool__originstWithWaiters(
         o,
         append(acr_http_pool__originstWaiters(o), [cons(replyTo, tok)])
       );
       return acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1));
+    } else {
+      return st0;
     }
   }
 }
@@ -1160,24 +1183,28 @@ function acr_http_pool__coordCheckoutH2(st, origin, replyTo, tok, now) {
     const liveCnt = acr_http_pool__h2LiveSlotCount(acr_http_pool__originstH2Slots(o), 0n);
     const acq = acr_http_pool__h2AcquireSlot(acr_http_pool__originstH2Slots(o), maxS, now, null);
     const slot = head(acq);
-    if ((!(slot === null))) {
-      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
-        acr_http_pool__poolstWithReuses(
-          acr_http_pool__poolstWithOrigins(
-            st0,
-            mapPut(acr_http_pool__poolstOrigins(st0), origin, acr_http_pool__originstWithH2Slots(o, tail(acq)))
-          ),
-          al_wrap((acr_http_pool__poolstReuses(st0) + 1n))
-        ),
-        al_wrap((acr_http_pool__poolstH2StreamsMuxed(st0) + 1n))
-      ), replyTo, tok, AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slotId(slot)));
-      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Use(
+    if ((!al_truthy(acr_http_pool____acr_rt_pid_alive(replyTo)))) {
+      return st0;
+    } else if ((!(slot === null))) {
+      if (al_truthy(acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Use(
         tok,
         acr_http_pool__h2slotId(slot),
         acr_http_pool__h2slotClient(slot),
         true
-      ));
-      return st1;
+      )))) {
+        return acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
+          acr_http_pool__poolstWithReuses(
+            acr_http_pool__poolstWithOrigins(
+              st0,
+              mapPut(acr_http_pool__poolstOrigins(st0), origin, acr_http_pool__originstWithH2Slots(o, tail(acq)))
+            ),
+            al_wrap((acr_http_pool__poolstReuses(st0) + 1n))
+          ),
+          al_wrap((acr_http_pool__poolstH2StreamsMuxed(st0) + 1n))
+        ), replyTo, tok, AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slotId(slot)));
+      } else {
+        return st0;
+      }
     } else if (((liveCnt === 0n) && (acr_http_pool__originstH2Connecting(o) > 0n))) {
       const o1 = acr_http_pool__originstWithH2Waiters(
         o,
@@ -1185,10 +1212,12 @@ function acr_http_pool__coordCheckoutH2(st, origin, replyTo, tok, now) {
       );
       return acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1));
     } else if ((al_wrap((liveCnt + acr_http_pool__originstH2Connecting(o))) < maxC)) {
-      const o1 = acr_http_pool__originstWithH2Connecting(o, al_wrap((acr_http_pool__originstH2Connecting(o) + 1n)));
-      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1)), replyTo, tok, AcrHttpPool__LeaseH2Conn(origin));
-      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Connect(tok, acr_http_pool__originstTicket(o)));
-      return st1;
+      if (al_truthy(acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Connect(tok, acr_http_pool__originstTicket(o))))) {
+        const o1 = acr_http_pool__originstWithH2Connecting(o, al_wrap((acr_http_pool__originstH2Connecting(o) + 1n)));
+        return acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1)), replyTo, tok, AcrHttpPool__LeaseH2Conn(origin));
+      } else {
+        return st0;
+      }
     } else {
       const o1 = acr_http_pool__originstWithH2Waiters(
         o,
@@ -1213,24 +1242,31 @@ function acr_http_pool__h2WakeWaiters(st, origin, o, now) {
     const liveCnt = acr_http_pool__h2LiveSlotCount(acr_http_pool__originstH2Slots(o), 0n);
     const acq = acr_http_pool__h2AcquireSlot(acr_http_pool__originstH2Slots(o), maxS, now, null);
     const slot = head(acq);
-    if ((!(slot === null))) {
-      const o1 = acr_http_pool__originstWithH2Waiters(acr_http_pool__originstWithH2Slots(o, tail(acq)), tail(ws));
-      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
-        acr_http_pool__poolstWithReuses(st, al_wrap((acr_http_pool__poolstReuses(st) + 1n))),
-        al_wrap((acr_http_pool__poolstH2StreamsMuxed(st) + 1n))
-      ), head(w), tail(w), AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slotId(slot)));
-      acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutH2Use(
+    if ((!al_truthy(acr_http_pool____acr_rt_pid_alive(head(w))))) {
+      return acr_http_pool__h2WakeWaiters(st, origin, acr_http_pool__originstWithH2Waiters(o, tail(ws)), now);
+    } else if ((!(slot === null))) {
+      if (al_truthy(acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutH2Use(
         tail(w),
         acr_http_pool__h2slotId(slot),
         acr_http_pool__h2slotClient(slot),
         true
-      ));
-      return acr_http_pool__h2WakeWaiters(st1, origin, o1, now);
+      )))) {
+        const o1 = acr_http_pool__originstWithH2Waiters(acr_http_pool__originstWithH2Slots(o, tail(acq)), tail(ws));
+        const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
+          acr_http_pool__poolstWithReuses(st, al_wrap((acr_http_pool__poolstReuses(st) + 1n))),
+          al_wrap((acr_http_pool__poolstH2StreamsMuxed(st) + 1n))
+        ), head(w), tail(w), AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slotId(slot)));
+        return acr_http_pool__h2WakeWaiters(st1, origin, o1, now);
+      } else {
+        return acr_http_pool__h2WakeWaiters(st, origin, acr_http_pool__originstWithH2Waiters(o, tail(ws)), now);
+      }
     } else if (((acr_http_pool__originstH2Connecting(o) === 0n) && (liveCnt < maxC))) {
-      const o1 = acr_http_pool__originstWithH2Connecting(acr_http_pool__originstWithH2Waiters(o, tail(ws)), 1n);
-      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o1)), head(w), tail(w), AcrHttpPool__LeaseH2Conn(origin));
-      acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutH2Connect(tail(w), acr_http_pool__originstTicket(o)));
-      return st1;
+      if (al_truthy(acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutH2Connect(tail(w), acr_http_pool__originstTicket(o))))) {
+        const o1 = acr_http_pool__originstWithH2Connecting(acr_http_pool__originstWithH2Waiters(o, tail(ws)), 1n);
+        return acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o1)), head(w), tail(w), AcrHttpPool__LeaseH2Conn(origin));
+      } else {
+        return acr_http_pool__h2WakeWaiters(st, origin, acr_http_pool__originstWithH2Waiters(o, tail(ws)), now);
+      }
     } else {
       return acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o));
     }
@@ -1416,26 +1452,35 @@ function acr_http_pool__coordH2Register(st, origin, client, resumed, ticket, rep
       return acr_http_pool__h2WakeWaiters(st0, origin, o1, now);
     } else {
       const sid = acr_http_pool__poolstNextH2Id(st0);
-      const slot = acr_http_pool__makeH2slot(sid, client, 1n, now, null);
+      const delivered = (
+        al_truthy(acr_http_pool____acr_rt_pid_alive(replyTo))
+          ? acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Use(regTok, sid, client, null))
+          : null
+      );
+      const slot = acr_http_pool__makeH2slot(sid, client, (al_truthy(delivered) ? 1n : 0n), now, null);
       const o2 = acr_http_pool__originstWithH2Slots(o1, cons(slot, acr_http_pool__originstH2Slots(o1)));
-      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
-        acr_http_pool__poolstWithH2ConnsOpened(
-          acr_http_pool__poolstWithPskResumptions(
-            acr_http_pool__poolstWithConnects(
-              acr_http_pool__poolstWithNextH2Id(st0, al_wrap((sid + 1n))),
-              al_wrap((acr_http_pool__poolstConnects(st0) + 1n))
-            ),
-            (
-              al_truthy(resumed)
-                ? al_wrap((acr_http_pool__poolstPskResumptions(st0) + 1n))
-                : acr_http_pool__poolstPskResumptions(st0)
-            )
+      const stBase = acr_http_pool__poolstWithH2ConnsOpened(
+        acr_http_pool__poolstWithPskResumptions(
+          acr_http_pool__poolstWithConnects(
+            acr_http_pool__poolstWithNextH2Id(st0, al_wrap((sid + 1n))),
+            al_wrap((acr_http_pool__poolstConnects(st0) + 1n))
           ),
-          al_wrap((acr_http_pool__poolstH2ConnsOpened(st0) + 1n))
+          (
+            al_truthy(resumed)
+              ? al_wrap((acr_http_pool__poolstPskResumptions(st0) + 1n))
+              : acr_http_pool__poolstPskResumptions(st0)
+          )
         ),
-        al_wrap((acr_http_pool__poolstH2StreamsMuxed(st0) + 1n))
-      ), replyTo, regTok, AcrHttpPool__LeaseH2Stream(origin, sid));
-      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Use(regTok, sid, client, null));
+        al_wrap((acr_http_pool__poolstH2ConnsOpened(st0) + 1n))
+      );
+      const st1 = (
+        al_truthy(delivered)
+          ? acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
+            stBase,
+            al_wrap((acr_http_pool__poolstH2StreamsMuxed(stBase) + 1n))
+          ), replyTo, regTok, AcrHttpPool__LeaseH2Stream(origin, sid))
+          : stBase
+      );
       return acr_http_pool__h2WakeWaiters(st1, origin, o2, now);
     }
   }
@@ -2424,8 +2469,13 @@ function acr_http_pool__execH2(pool, origin, tlsP, host, auth, port, method, pat
       const tkt1 = al_at(cr, 2n);
       const tok2 = acr_http_pool__nextTok(pool);
       const rMs = acr_http_pool__msLeft(deadlineNs);
-      if (((tok2 < 0n) ||
-        (!(al_truthy(acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2))))))) {
+      if ((tok2 < 0n)) {
+        if ((!(cli === null))) {
+          acr_http_pool__closeH2Async(cli);
+        }
+        acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Register(origin, null, null, "", me, tok, 0n));
+        return null;
+      } else if ((!(al_truthy(acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2)))))) {
         if ((!(cli === null))) {
           acr_http_pool__closeH2Async(cli);
         }
@@ -2434,6 +2484,8 @@ function acr_http_pool__execH2(pool, origin, tlsP, host, auth, port, method, pat
         const reg = (() => {
           const __xar_msg = recvTimeout(((rMs > 0n) ? rMs : 500n)); // recv-match
           if (__xar_msg === null) {
+            acr_http_pool__safeSend(coord, AcrHttpPool__PoolWaitCancel(origin, true, me, tok2));
+            acr_http_pool__drainCancelH2(coord, origin, me, tok2);
             return AcrHttpPool__CheckoutDenied(tok2, "register timeout");
           } else {
             const __xar_m_2 = __xar_msg[1];
@@ -2633,9 +2685,17 @@ function acr_http_pool__poolDispatch(pool, scheme, origin, host, auth, port, met
     (port > 0n)))) {
     return null;
   } else if (al_equal(scheme, "http")) {
-    return acr_http_pool__execH1(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+    if (al_truthy(acr_http_pool__poolH1HeadersSafeP(headers, mapKeys(headers)))) {
+      return acr_http_pool__execH1(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+    } else {
+      return null;
+    }
   } else if (al_equal(scheme, "https")) {
-    return acr_http_pool__execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+    if (al_truthy(acr_http_pool__poolH1HeadersSafeP(headers, mapKeys(headers)))) {
+      return acr_http_pool__execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+    } else {
+      return null;
+    }
   } else if (al_equal(scheme, "h2c")) {
     return acr_http_pool__execH2(pool, origin, null, host, auth, port, method, reqPath, headers, body, deadlineNs, cap, topts, true);
   } else if (al_equal(scheme, "h2")) {
@@ -3224,7 +3284,8 @@ function acr_http_pool__httpPoolRequestPinnedEx(pool, scheme, d, port, method, p
     return res.err(AcrHttpPool__PoolErrInvalid("ERR_POOL_SCHEME"));
   } else if ((!(al_truthy(hp.httpTokenRangeP(method, 0n, al_len(method))) &&
     (!(al_equal(method, "CONNECT"))) &&
-    al_truthy(hp.wireAtomP(reqPath))))) {
+    al_truthy(hp.wireAtomP(reqPath)) &&
+    al_truthy(acr_http_pool__poolH1HeadersSafeP(headers, mapKeys(headers)))))) {
     return res.err(AcrHttpPool__PoolErrInvalid("ERR_POOL_REQUEST"));
   } else if (((mh < 64n) || (mh > 1048576n) || (mb0 < 0n) || (mb0 > 1073741824n) || (mb > 1073741824n))) {
     return res.err(AcrHttpPool__PoolErrInvalid("ERR_POOL_LIMIT"));

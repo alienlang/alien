@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 78 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 79 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -68,7 +68,7 @@ import * as h2 from "./acr_h2";
 import * as h1x from "./http1_lex";
 
 export namespace acr_grpc_codec {
-  // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+  // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
   /** Smaller of two integers. */
   export function imin(a: bigint, b: bigint): bigint {
@@ -807,6 +807,15 @@ export namespace acr_grpc_codec {
       return -1n;
     } else {
       return parseDigits(v, 0n, al_len(v), 0n);
+    }
+  }
+
+  /** Declared request content-length from validated headers, or -1 when absent. */
+  export function gsHdrClen(hs: ReadonlyMap<string, string>): bigint {
+    if (hs.has("content-length")) {
+      return gsParseClen((hs.get("content-length") ?? null));
+    } else {
+      return -1n;
     }
   }
 

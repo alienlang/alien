@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4031,6 +4031,26 @@ fn xa_be_a64_peep_td_scan_t(xs: Val, br: Val, tgt: Val, seq_s: Val, ljoin: Val, 
     }
 }
 
+/// True when `xs` (`seq-s` of a tail-diamond) has no upward-exposed read of AArch64 IP0/IP1 scratch `x16`/`x17`
+/// (mask `196608`), treating `movk` as read+write so factoring `seq-s` below `(lbl tgt)` never leaves `x16`/`x17` live across a label.
+// local
+fn xa_be_a64_peep_td_s_no_x1617_ue_p(xs: Val, defd: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let ud = xa_be_a64_peep_live_ud(ins, 477630463, 477626369, None);
+        let u = (ud & 536870911);
+        let d = (if al_eq(op, sym("movk")) { xa_be_a64_peep_gbit(nth(1, ins)) } else { (ud >> 29) });
+        if ((ud == 536870911) || (!(((u & (defd ^ 536870911)) & 196608) == 0))) {
+            None
+        } else {
+            xa_be_a64_peep_td_s_no_x1617_ue_p(tail(xs), (defd | d))
+        }
+    }
+}
+
 /// Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 /// `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 pub fn xa_be_a64_peep_fold_tail_diamond(br: Val, r1: Val, tgt: Val, ref_m: Val, back_m: Val) -> Val {
@@ -4042,7 +4062,7 @@ pub fn xa_be_a64_peep_fold_tail_diamond(br: Val, r1: Val, tgt: Val, ref_m: Val, 
         None
     } else {
         let sp = xa_be_a64_peep_td_take_s(r1, tgt, 4, None);
-        if sp.is_none() {
+        if (sp.is_none() || (!(al_truthy(&(xa_be_a64_peep_td_s_no_x1617_ue_p(nth(0, sp), 0)))))) {
             None
         } else {
             xa_be_a64_peep_td_scan_t(nth(2, sp), br, tgt, nth(0, sp), nth(1, sp), 6, None)

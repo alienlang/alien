@@ -316,8 +316,14 @@ function xaBeWasmOp(op, want, boxed, fx, mc, acc) {
         const srm = (fx.get("slot-res") ?? null);
         const sk = ((srm === null) ? null : (srm.get(a1) ?? null));
         if ((!(sk === null))) {
+          const rm = (fx.get("rslot-m") ?? null);
+          const rf = ((rm === null) ? null : (rm.get(sk) ?? null));
           return cons(
-            xaBeWasmConv(126n, want, xaObjWasmMem(41n, 3n, al_wrap((8n * sk)), xaObjWasmLocalGet((fx.get("tsb") ?? null), acc))),
+            xaBeWasmConv(126n, want, (
+              (!(rf === null))
+                ? xaObjWasmCall(rf, acc)
+                : xaObjWasmMem(41n, 3n, al_wrap((8n * sk)), xaObjWasmLocalGet((fx.get("tsb") ?? null), acc))
+            )),
             mc
           );
         } else {
@@ -391,12 +397,19 @@ function xaBeWasmSet(name, from, fx, acc) {
   const srm = (fx.get("slot-res") ?? null);
   const sk = ((srm === null) ? null : (srm.get(name) ?? null));
   if ((!(sk === null))) {
-    const ta = (fx.get("ta") ?? null);
-    const __th_1 = xaBeWasmConv(from, 126n, acc);
-    const __th_2 = xaObjWasmLocalSet(ta, __th_1);
-    const __th_3 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_2);
-    const __th_4 = xaObjWasmLocalGet(ta, __th_3);
-    return xaObjWasmMem(55n, 3n, al_wrap((8n * sk)), __th_4);
+    const wm = (fx.get("wslot-m") ?? null);
+    const wf = ((wm === null) ? null : (wm.get(sk) ?? null));
+    const a0 = xaBeWasmConv(from, 126n, acc);
+    if ((!(wf === null))) {
+      return xaObjWasmCall(wf, a0);
+    } else {
+      const ta = (fx.get("ta") ?? null);
+      const __th_1 = a0;
+      const __th_2 = xaObjWasmLocalSet(ta, __th_1);
+      const __th_3 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_2);
+      const __th_4 = xaObjWasmLocalGet(ta, __th_3);
+      return xaObjWasmMem(55n, 3n, al_wrap((8n * sk)), __th_4);
+    }
   } else {
     return xaObjWasmLocalSet(xaBeWasmLoc(name, fx), xaBeWasmConv(from, xaBeWasmLvt(name, fx), acc));
   }
@@ -773,12 +786,18 @@ function xaBeWasmSpill(names, fx, acc) {
       return xaBeWasmSpill(tail(names), fx, acc);
     } else {
       const k = ((fx.get("slots") ?? null).get(nm) ?? null);
-      return xaBeWasmSpill(tail(names), fx, (() => {
-        const __th_1 = acc;
-        const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
-        const __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2);
-        return xaObjWasmMem(55n, 3n, al_wrap((8n * k)), __th_3);
-      })());
+      const wm = (fx.get("wslot-m") ?? null);
+      const wf = ((wm === null) ? null : (wm.get(k) ?? null));
+      return xaBeWasmSpill(tail(names), fx, (
+        (!(wf === null))
+          ? xaObjWasmCall(wf, xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), acc))
+          : (() => {
+            const __th_1 = acc;
+            const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
+            const __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2);
+            return xaObjWasmMem(55n, 3n, al_wrap((8n * k)), __th_3);
+          })()
+      ));
     }
   }
 }
@@ -794,12 +813,18 @@ function xaBeWasmReload(names, fx, acc) {
       return xaBeWasmReload(tail(names), fx, acc);
     } else {
       const k = ((fx.get("slots") ?? null).get(nm) ?? null);
-      return xaBeWasmReload(tail(names), fx, (() => {
-        const __th_1 = acc;
-        const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
-        const __th_3 = xaObjWasmMem(41n, 3n, al_wrap((8n * k)), __th_2);
-        return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3);
-      })());
+      const rm = (fx.get("rslot-m") ?? null);
+      const rf = ((rm === null) ? null : (rm.get(k) ?? null));
+      return xaBeWasmReload(tail(names), fx, (
+        (!(rf === null))
+          ? xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), xaObjWasmCall(rf, acc))
+          : (() => {
+            const __th_1 = acc;
+            const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
+            const __th_3 = xaObjWasmMem(41n, 3n, al_wrap((8n * k)), __th_2);
+            return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3);
+          })()
+      ));
     }
   }
 }

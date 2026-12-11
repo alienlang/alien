@@ -22,7 +22,7 @@
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
-        "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
+        "desktop_store_bridge.mjs" "desktop_v2_shell.mjs" "desktop_v2_term.mjs" "desktop_v2_store_ui.mjs"
         "desktop_adsp_processor.mjs" "desktop_audio_monitor_ui.mjs"
         "desktop_wireless_bridge.mjs"
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"
@@ -34,13 +34,13 @@
         "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm" "alien_key.wasm"
         "desktop_manifest.json" "manifest.json"))
 
-;; Ordered list of the 26 static web assets pinned in desktop_manifest.json.
+;; Ordered list of the 28 static web assets pinned in desktop_manifest.json.
 (def- required-web-assets () -> (list str)
   (list "index.html" "desktop.css" "alien-os-icon-dark.svg" "desktop_host.mjs" "desktop_wm_input.mjs"
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
-        "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
+        "desktop_store_bridge.mjs" "desktop_v2_shell.mjs" "desktop_v2_term.mjs" "desktop_v2_store_ui.mjs"
         "desktop_adsp_processor.mjs" "desktop_audio_monitor_ui.mjs"
         "desktop_wireless_bridge.mjs" "wireless_lab.wasm"
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"

@@ -1085,8 +1085,31 @@ func xaBeA64R12Selftest() -> Any? {
             ["ret"]
         ]
     )
+    let thrBpIr = xaBeA64PeepThreadJmpsBp(
+        [
+            ["tbnz", 23, 63, 10],
+            ["tbnz", 23, 63, 30],
+            ["tbnz", 23, 63, 40],
+            ["ret"],
+            ["lbl", 10],
+            ["tbnz", 23, 63, 20],
+            ["ret"],
+            ["lbl", 30],
+            ["tbnz", 23, 63, 20],
+            ["ret"],
+            ["lbl", 40],
+            ["tbnz", 23, 63, 10],
+            ["ret"],
+            ["lbl", 20],
+            ["ret"]
+        ],
+        [:].merging([10: true]) { _, new in new }
+    )
     let thrOk = (xaBeA64IrHasExactOpP(thrIr, ["cbnz", 0, 11]) != nil &&
-        xaBeA64IrHasExactOpP(thrIr, ["cbz", 0, 20]) != nil)
+        xaBeA64IrHasExactOpP(thrIr, ["cbz", 0, 20]) != nil &&
+        xaBeA64IrHasExactOpP(thrBpIr, ["tbnz", 23, 63, 10]) != nil &&
+        xaBeA64IrHasExactOpP(thrBpIr, ["tbnz", 23, 63, 20]) != nil &&
+        xaBeA64IrHasExactOpP(thrBpIr, ["tbnz", 23, 63, 40]) != nil)
     let smOut = xaBeA64Peephole(
         [
             ["movz", 5, 7, 0],

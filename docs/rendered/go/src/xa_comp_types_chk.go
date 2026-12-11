@@ -3906,7 +3906,17 @@ func xaInferTypesModCore(mod any, doChk any, doF64abi any, defer_ any) any {
 													return alOr(
 														xaSbHasP(" ?has_gen", st0),
 														func() any {
-															return alOr(xaSbHasP(" ?has_ho", st0), func() any { return xaSbHasP(" ?has_ho_strong", st0) })
+															return alOr(
+																xaSbHasP(" ?has_ho", st0),
+																func() any {
+																	return alOr(
+																		xaSbHasP(" ?has_ho_strong", st0),
+																		func() any {
+																			return alAnd(xaNteNeededP(st0), func() any { return (xaSbHasP(" ?nt_erased", st0) == nil) })
+																		},
+																	)
+																},
+															)
 														},
 													)
 												},

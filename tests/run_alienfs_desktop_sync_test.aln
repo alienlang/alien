@@ -933,10 +933,10 @@
          (alien-bin (sh/path-join root "build/alien"))
          (ver (if (null node-bin) "" (s/trim (at (sh/exec-cmd (list node-bin "-p" "process.versions.node.split('.')[0]") "") 1))))
          (major (if (and (fx> (len ver) 0) (fx< (len ver) 4)) (int ver) 0)))
-    (if (or (null node-bin) (fx< major 24))
+    (if (or (null node-bin) (fx< major 22))
       (if req-node
-        (progn (print-err (cat "[FAIL] alienfs_desktop_sync: Node >= 24 required (--require-node) but found '" ver "'")) (cons nil 0))
-        (progn (print (cat "[SKIP] Node v24 Wasm32 desktop persistence E2E: node >= 24 not found ('" ver "')")) (cons t 1)))
+        (progn (print-err (cat "[FAIL] alienfs_desktop_sync: Node >= 22 required (--require-node) but found '" ver "'")) (cons nil 0))
+        (progn (print (cat "[SKIP] Node Wasm32 desktop persistence E2E: node >= 22 not found ('" ver "')")) (cons t 1)))
       (sh/with-temp-dir "alienfs-desktop-sync"
         (lambda ((tdir str)) -> (pair bool i64)
           (let* ((lib-dir (sh/path-join root "lib"))

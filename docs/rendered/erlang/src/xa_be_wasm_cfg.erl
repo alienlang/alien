@@ -1409,7 +1409,7 @@ xa_be_wasm_mchk_aff_inst(Ins, Aff) ->
             case ((Op =:= "l.val.bits") orelse
                 (Op =:= "l.val.from.i64") orelse
                 (Op =:= "l.mov") orelse
-                ((Op =:= "l.fix.word") andalso (not al_null(xa_air_v_get_attr(xa_air_inst_attrs(Ins), "tag0"))))) of
+                ((Op =:= "l.fix.word") andalso al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(Ins), "tag0")))) of
                 true -> case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= var)) of
                     true ->
                         Vn = al_str(xa_air_v_op_arg1(al_car(Args))),
