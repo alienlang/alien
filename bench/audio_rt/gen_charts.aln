@@ -7,6 +7,7 @@
 ;;; `>= 15.0px` titles):
 ;;;   - `docs/assets/bench/audio-rt-mac-{light,dark}.svg`
 ;;;   - `docs/assets/bench/audio-rt-voice-{light,dark}.svg`
+;;;   - `docs/assets/bench/audio-rt-phase3-{light,dark}.svg`
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/audio_rt/gen_charts.aln [--check]
 (import sh :as sh)
@@ -165,6 +166,44 @@
       "  <text x=\"16\" y=\"446\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_w45.json</text>\n"
       "</svg>\n")))
 
+;; Render Phase 3 Neural Speech Enhancer (`W8b_neural_ns` vs `xiph/rnnoise`) & Opus DSP (`libopus 1.5.2`) chart
+;; directly from parsed `results.json` and `results_mac_a64.json`.
+(def- render-phase3-svg ((dark-p bool) (lin-doc (map str any)) (mac-doc (map str any))) -> str
+  (let* ((th (mk-theme dark-p))
+         (p3l (sj/jget-map lin-doc "phase3_linux_x64" (map)))
+         (rn (sj/jget-map p3l "rnnoise_vs_xiph_v0_1_1" (map)))
+         (op (sj/jget-map p3l "opus_vs_libopus_1_5_2" (map)))
+         (opk (sj/jget-map op "audited_dsp_kernels_us_median" (map)))
+         (rs16 (sj/jget-map opk "silk_resamp_16k" (map)))
+         (p3m (sj/jget-map mac-doc "phase3_mac_a64" (map)))
+         (rnm (sj/jget-map p3m "w8b_neural_ns_vs_xiph_rnnoise" (map)))
+         (lx64 (sj/jget-f64 rn "x64_direct_us_median" 0.0))
+         (lc11 (sj/jget-f64 rn "c11_native_us_median" 0.0))
+         (lwsm (sj/jget-f64 rn "wasm_v8_us_median" 0.0))
+         (lxc  (sj/jget-f64 rn "xiph_c_us_median" 0.0))
+         (ma64 (sj/jget-f64 rnm "a64_direct_neon_us_median" 0.0))
+         (mc   (sj/jget-f64 rnm "xiph_c_us_median" 0.0))
+         (ox64 (sj/jget-f64 rs16 "x64_direct" 0.0))
+         (olib (sj/jget-f64 rs16 "libopus_avx2" 0.0))
+         (_chk (if (and (f64> lx64 0.0) (f64> lc11 0.0) (f64> lwsm 0.0) (f64> lxc 0.0)
+                        (f64> ma64 0.0) (f64> mc 0.0) (f64> ox64 0.0) (f64> olib 0.0))
+                 t
+                 (error "gen_charts: missing or non-positive phase3_linux_x64 / phase3_mac_a64 metrics"))))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 526\" width=\"390\" height=\"526\" role=\"img\" aria-label=\"Alien Audio DSP Neural RNNoise and Opus SIMD Performance\">\n"
+      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
+      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"526\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
+      "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Neural &amp; Opus</text>\n"
+      "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W8b Neural NS vs xiph/rnnoise &amp; Opus vs libopus</text>\n"
+      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">48 kHz real-time; lower us/frame is faster</text>\n"
+      (svg-row th 88 "RNNoise x64 Direct AVX2" "Alien" lx64 "xiph C" lxc (f64* lxc 1.1) "us" (cat (fmt2 (f64/ lxc lx64)) "x vs C"))
+      (svg-row th 170 "RNNoise Linux C11" "Alien" lc11 "xiph C" lxc (f64* lxc 1.1) "us" (cat (fmt2 (f64/ lxc lc11)) "x vs C"))
+      (svg-row th 252 "RNNoise Browser Wasm32" "Wasm" lwsm "xiph C" lxc (f64* lxc 1.1) "us" (cat (fmt2 (f64/ lxc lwsm)) "x vs C"))
+      (svg-row th 334 "RNNoise M4 Pro NEON" "NEON" ma64 "xiph C" mc (f64* mc 1.1) "us" (cat (fmt2 (f64/ mc ma64)) "x vs C"))
+      (svg-row th 416 "Opus SILK 16k Resamp" "x64" ox64 "libopus" olib (f64* olib 1.1) "us" (cat (fmt2 (f64/ olib ox64)) "x libopus"))
+      "  <text x=\"16\" y=\"510\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results*.json (83.1 dB SNR)</text>\n"
+      "</svg>\n")))
+
 ;; Write or check one SVG file at `path`.
 (def- sync-one ((path str) (want str) (check-p bool)) -> i64 (!io !fs !fs-ro)
   (if check-p
@@ -191,6 +230,7 @@
   (let* ((args (cdr (sys-argv)))
          (check-p (not (null (member "--check" args))))
          (root (parse-root args "."))
+         (lin-doc (load-json (sh/path-join root "bench/audio_rt/results.json")))
          (mac-doc (load-json (sh/path-join root "bench/audio_rt/results_mac_a64.json")))
          (w45-doc (load-json (sh/path-join root "bench/audio_rt/results_w45.json")))
          (dir (sh/path-join root "docs/assets/bench"))
@@ -198,7 +238,9 @@
          (r1 (sync-one (sh/path-join dir "audio-rt-mac-light.svg") (render-mac-svg nil mac-doc) check-p))
          (r2 (sync-one (sh/path-join dir "audio-rt-mac-dark.svg") (render-mac-svg t mac-doc) check-p))
          (r3 (sync-one (sh/path-join dir "audio-rt-voice-light.svg") (render-voice-svg nil w45-doc) check-p))
-         (r4 (sync-one (sh/path-join dir "audio-rt-voice-dark.svg") (render-voice-svg t w45-doc) check-p)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0))
-      (progn (if check-p (print "[OK] all 4 audio_rt SVG charts are up to date") nil) 0)
+         (r4 (sync-one (sh/path-join dir "audio-rt-voice-dark.svg") (render-voice-svg t w45-doc) check-p))
+         (r5 (sync-one (sh/path-join dir "audio-rt-phase3-light.svg") (render-phase3-svg nil lin-doc mac-doc) check-p))
+         (r6 (sync-one (sh/path-join dir "audio-rt-phase3-dark.svg") (render-phase3-svg t lin-doc mac-doc) check-p)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0))
+      (progn (if check-p (print "[OK] all 6 audio_rt SVG charts are up to date") nil) 0)
       1)))
