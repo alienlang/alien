@@ -362,10 +362,10 @@
     (else (cat fn-name "@" (str idx) ": unknown or disallowed AArch64 opcode: " (str op)))))
 
 ;; Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-(def xav-a64-check-inst-op (ins (fn-name str) (idx i64) (prev-trap-bl bool) (strict-p bool)) -> str
+(def xav-a64-check-inst-op (ins (fn-name str) (idx i64) (prev-trap-bl bool) (strict-p bool) (allow-priv bool)) -> str
   (cond
     ((not (pairp ins)) (cat fn-name "@" (str idx) ": non-list AArch64 instruction"))
-    ((xav-a64-d4a-priv-op-p (car ins)) (xav-a64-chk-d4a-op ins fn-name idx strict-p))
+    ((xav-a64-d4a-priv-op-p (car ins)) (xav-a64-chk-d4a-op ins fn-name idx strict-p allow-priv))
     ((xav-a64-priv-op-p (car ins))
      (cat fn-name "@" (str idx) ": forbidden privileged/system instruction: " (str (car ins))))
     ((and (eq (car ins) 'brk) (not prev-trap-bl))
@@ -2128,16 +2128,20 @@
            (ll1 (if is-lbl (put llbls lk t) llbls)))
       (xav-a64-index-loop (cdr insts) (fx+ idx 1) ns nb1 (xav-a64-term-op-p op) blks1 l2b1 ll1))))
 
-;; Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
-(def- xav-a64-precheck-loop ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str) (strict-p bool)) -> str
+;; Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`).
+(def- xav-a64-precheck-loop-opts ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str) (strict-p bool) (allow-priv bool)) -> str
   (if (fx>= i n)
     ""
     (let* ((ins (at imap i))
-           (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl strict-p)))
+           (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl strict-p allow-priv)))
       (if (not (equal e ""))
         e
         (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins)))))
-          (xav-a64-precheck-loop imap (fx+ i 1) n is-trap-bl fn-name strict-p))))))
+          (xav-a64-precheck-loop-opts imap (fx+ i 1) n is-trap-bl fn-name strict-p allow-priv))))))
+
+;; Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint).
+(def- xav-a64-precheck-loop ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str) (strict-p bool)) -> str
+  (xav-a64-precheck-loop-opts imap i n prev-trap-bl fn-name strict-p nil))
 
 ;; Clone an AArch64 34-slot abstract state vector for an edge refinement.
 (def- xav-a64-st-clone ((st vec)) -> vec
@@ -2781,7 +2785,9 @@
                  (entry-ins (if has-align (at imap 1) i0)))
             (if (not (and (pairp entry-ins) (eq (car entry-ins) 'lbl) (equal (nth 1 entry-ins) fn-name)))
               (values nil (cat fn-name ": AArch64 function must start with (lbl \"" fn-name "\")") 0)
-              (let ((pe (if (pairp cfg) "" (xav-a64-precheck-loop imap 0 n nil fn-name strict-p))))
+              (let* ((allow-priv (and (fx> (vec-len ctx) 11) (not (null (at ctx 11)))))
+                     (pe (if (and (pairp cfg) (not allow-priv)) ""
+                           (xav-a64-precheck-loop-opts imap 0 n nil fn-name strict-p allow-priv))))
                 (if (not (equal pe ""))
                   (values nil pe 0)
                   (let* ((ix (if (pairp cfg) nil (xav-a64-index-loop insts 0 0 0 nil nil (map) (map))))
@@ -2806,7 +2812,7 @@
                     (bind (ok msg)
                       (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
                         fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
-                        (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name)))
+                        (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv))
                       (bind (ok1 msg1) (if ok (xav-a64-csp-check fent imap cfg lmod) (values ok msg))
                         (values ok1 msg1 n)))))))))))))
 
@@ -2860,7 +2866,8 @@
            (hmod (nth 2 form))
            (lmod (nth 3 form))
            (mir-fns (nth 4 form))
-           (strict-p (xav-rt-strict-unpriv-p rt-tbls)))
+           (strict-p (xav-rt-strict-unpriv-p rt-tbls))
+           (allow-priv (xav-rt-allow-priv-isa-p rt-tbls)))
        (bind (ok-h msg-h nf-h)
          (if (null hmod) (values t "OK" 0) (xav-air-verify-mod-opts hmod (null mir-fns)))
          (if (null ok-h)
@@ -2878,7 +2885,7 @@
                                  (xav-a64-check-unpriv-d4a-fns mir-fns) nil))))
                   (if (not (null dup))
                     (values nil (cat "[" mode " A64-MIR] " dup) (fx+ nf-h nf-l) 0 0)
-                    (bind (cfgs env1 added) (xav-a64-env-cfgs mir-fns (xav-a64-collect-entries mir-fns (map)) strict-p)
+                    (bind (cfgs env1 added) (xav-a64-env-cfgs mir-fns (xav-a64-collect-entries mir-fns (map)) (and strict-p (not allow-priv)))
                       (let ((entries (if (fx= (map-len added) 0) env1 (xav-a64-env-fix-rounds cfgs env1 added 63))))
                         (bind (roots am) (xav-a64-alloc-roots-am cfgs entries (xav-a64-env-extents cfgs entries (map)) strict-p
                                            (xav-a64-env-roots cfgs entries strict-p))
@@ -2894,7 +2901,7 @@
                                  (v2-p (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2)))
                             (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
                               (let* ((sa-info (xav-a64-build-sa-ret cfgs cfgm mv-sets rmv-m mir-fns lmod))
-                                     (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod))))
+                                     (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv)))
                                 (bind (ok-m msg-m mf mi)
                                   (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
                                     (xav-a64-csp-prep-form form lmod mir-fns rt-tbls))
