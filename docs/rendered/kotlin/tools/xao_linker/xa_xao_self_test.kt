@@ -2541,6 +2541,33 @@ fun xalStDbgParity(): String? {
         } -> {
             return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
         }
+        (xaXaoAeWorkerKindOkP(
+                "raw-f64-v2",
+                "x86_64-pc-windows-msvc",
+                listOf("f64", "f64"),
+                listOf("f64")
+            ) != null ||
+            xaXaoAeWorkerKindOkP(
+                "raw-mv",
+                "x86_64-linux",
+                listOf("i64"),
+                listOf("i64", "i64", "i64", "i64", "i64")
+            ) != null ||
+            xaXaoAeWorkerKindOkP(
+                "raw-mv",
+                "x86_64-pc-windows-msvc",
+                listOf("f64"),
+                listOf("f64", "f64", "f64", "f64", "f64", "f64", "f64")
+            ) != null ||
+            !(xaXaoAeWorkerKindOkP(
+                "raw-mv",
+                "aarch64-linux",
+                listOf("i64"),
+                listOf("i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64")
+            ) != null) ||
+            !(xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-linux", listOf("f64", "f64"), listOf("f64")) != null)) -> {
+            return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
+        }
         else -> {
             return null
         }

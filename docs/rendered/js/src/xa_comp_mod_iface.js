@@ -4424,31 +4424,60 @@ function xaXifAbiGuardsP(xs) {
   }
 }
 
-/** True when rep list `rs` contains at least one `f64` representation. */
-function xaXifAbiHasF64P(rs) {
+/** Count `(ngpr . nfp)` representations in rep list `rs`. */
+function xaXifAbiCntReps(rs, ng, nf) {
   if ((rs === null)) {
-    return null;
+    return cons(ng, nf);
   } else if (al_equal(al_str(head(rs)), "f64")) {
-    return true;
+    return xaXifAbiCntReps(tail(rs), ng, al_wrap((nf + 1n)));
   } else {
-    return xaXifAbiHasF64P(tail(rs));
+    return xaXifAbiCntReps(tail(rs), al_wrap((ng + 1n)), nf);
   }
 }
 
-/** True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param). */
-function xaXifAbiWorkerKindOkP(k, ps, rs) {
+/** True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency. */
+function xaXifAbiWorkerKindOkP(k, tgt, ps, rs) {
   const nrs = xaListLen(rs);
   const nps = xaListLen(ps);
+  const rc = xaXifAbiCntReps(rs, 0n, 0n);
+  const ng = head(rc);
+  const nf = tail(rc);
+  const win64 = (al_bool((stringFind(tgt, "windows", 0n) >= 0n)) || al_equal(tgt, "win64"));
+  const x64 = (
+    al_truthy(win64)
+      ? win64
+      : (
+        al_bool((stringFind(tgt, "x86_64", 0n) >= 0n)) ||
+        al_bool((stringFind(tgt, "x86-64", 0n) >= 0n))
+      )
+  );
+  const mvOk = (
+    al_bool((nrs >= 2n)) &&
+    (
+      al_bool((nrs <= 8n)) &&
+      (
+        (al_bool((!al_truthy(x64))) || al_bool((ng <= 4n))) &&
+        (al_bool((!al_truthy(win64))) || al_bool((nf <= 6n)))
+      )
+    )
+  );
+  const v2Ok = (
+    al_bool((!al_truthy(win64))) &&
+    (al_bool((nps <= 32n)) && al_bool((tail(xaXifAbiCntReps(ps, 0n, 0n)) > 0n)))
+  );
   if ((al_equal(k, "raw-f64") || al_equal(k, "raw-f64+unchecked"))) {
-    return ((nrs === 1n) ? al_or(xaXifAbiHasF64P(ps), () => xaXifAbiHasF64P(rs)) : null);
+    return (
+      al_bool((nrs === 1n)) &&
+      (al_bool((tail(xaXifAbiCntReps(ps, 0n, 0n)) > 0n)) || al_bool((nf > 0n)))
+    );
   } else if (al_equal(k, "unchecked")) {
     return al_bool((nrs === 1n));
   } else if ((al_equal(k, "raw-f64-v2") || al_equal(k, "raw-f64-v2+unchecked"))) {
-    return ((nrs === 1n) ? ((nps <= 32n) ? xaXifAbiHasF64P(ps) : null) : null);
+    return ((nrs === 1n) ? v2Ok : null);
   } else if ((al_equal(k, "raw-mv") || al_equal(k, "raw-mv+unchecked"))) {
-    return (al_bool((nrs >= 2n)) && al_bool((nrs <= 8n)));
+    return mvOk;
   } else if ((al_equal(k, "raw-f64-v2+raw-mv") || al_equal(k, "raw-f64-v2+raw-mv+unchecked"))) {
-    return ((nrs >= 2n) ? ((nrs <= 8n) ? ((nps <= 32n) ? xaXifAbiHasF64P(ps) : null) : null) : null);
+    return (al_truthy(mvOk) ? v2Ok : null);
   } else {
     return null;
   }
@@ -4456,7 +4485,7 @@ function xaXifAbiWorkerKindOkP(k, ps, rs) {
 
 /**
  * True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
- * `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+ * `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
  */
 function xaXifAbiEntryValidP(m) {
   const ab = xaXifAbiField(m, "abi");
@@ -4515,8 +4544,20 @@ function xaXifAbiEntryValidP(m) {
                                                                                           ? (
                                                                                             pairp(wk)
                                                                                               ? (
-                                                                                                al_truthy(xaXifAbiWorkerKindOkP(al_str(nth(1n, wk)), tail(ps), tail(rs)))
-                                                                                                  ? al_equal(nth(2n, m), xaXifAbiEntryWsym(m))
+                                                                                                pairp(tail(wk))
+                                                                                                  ? (
+                                                                                                    (tail(tail(wk)) === null)
+                                                                                                      ? (
+                                                                                                        symbolp(nth(1n, wk))
+                                                                                                          ? (
+                                                                                                            al_truthy(xaXifAbiWorkerKindOkP(al_str(nth(1n, wk)), nth(1n, tg), tail(ps), tail(rs)))
+                                                                                                              ? al_equal(nth(2n, m), xaXifAbiEntryWsym(m))
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
                                                                                                   : null
                                                                                               )
                                                                                               : null
@@ -4625,6 +4666,13 @@ function xaXifAbiEntrySelftest() {
   const r2 = xaXifAbiEntryMk("rows", "m2", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0n, [sym("len-lin"), 1n, [1n, 1n]]]], "x86_64-linux", "o2", obj);
   const badName = cons(sym("abi-entry"), cons("other", tail(tail(r))));
   const badAbi = xaXifAbiStSet(r, "abi", [sym("abi"), 2n]);
+  const badW64V2 = xaXifAbiEntryMk("k", "m1", "raw-f64-v2", [sym("f64"), sym("f64")], [sym("f64")], null, "x86_64-pc-windows-msvc", "o2", obj);
+  const badX64Mv = xaXifAbiEntryMk("k", "m1", "raw-mv", [sym("i64")], [sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")], null, "x86_64-linux", "o2", obj);
+  const badW64Mvf = xaXifAbiEntryMk("k", "m1", "raw-mv", [sym("f64")], [sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64")], null, "x86_64-pc-windows-msvc", "o2", obj);
+  const wkStr0 = xaXifAbiStSet(r, "worker-kind", [sym("worker-kind"), "unchecked"]);
+  const wkStr = cons(sym("abi-entry"), cons("rows", cons(xaXifAbiEntryWsym(wkStr0), tail(tail(tail(wkStr0))))));
+  const wkExt0 = xaXifAbiStSet(r, "worker-kind", [sym("worker-kind"), sym("unchecked"), sym("extra")]);
+  const wkExt = cons(sym("abi-entry"), cons("rows", cons(xaXifAbiEntryWsym(wkExt0), tail(tail(tail(wkExt0))))));
   const items = [
     [sym("xif-meta"), r],
     [sym("xif-sig"), "f", 1n, null],
@@ -4664,6 +4712,11 @@ function xaXifAbiEntrySelftest() {
     ),
     cons("tampered", al_bool((!al_truthy(xaXifAbiEntryValidP(badName))))),
     cons("version", al_bool((!al_truthy(xaXifAbiEntryValidP(badAbi))))),
+    cons("win64-v2", al_bool((!al_truthy(xaXifAbiEntryValidP(badW64V2))))),
+    cons("x64-mv5g", al_bool((!al_truthy(xaXifAbiEntryValidP(badX64Mv))))),
+    cons("win64-mv7f", al_bool((!al_truthy(xaXifAbiEntryValidP(badW64Mvf))))),
+    cons("wk-str", al_bool((!al_truthy(xaXifAbiEntryValidP(wkStr))))),
+    cons("wk-extra", al_bool((!al_truthy(xaXifAbiEntryValidP(wkExt))))),
     cons("stale", al_equal(xaXifAbiEntryStaleItems(items), [head(items), nth(1n, items)])),
     cons(
       "no-records-eq",

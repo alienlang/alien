@@ -1078,14 +1078,14 @@ func xacUnsupportedSecFlagsErr(opts XacOpts, mode string) any {
 	}
 }
 
-// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
-// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+// or non-x86-64-linux --acr) unsupported by XAO linker mode.
 func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 	secErr := xacUnsupportedSecFlagsErr(opts, mode)
 	if (!(secErr == nil)) {
 		return secErr
-	} else if (alTruthy(alGet(opts, "acr")) && alTruthy(xacA64TargetP(opts))) {
-		return alCat(mode, " does not support --acr for aarch64-linux yet")
+	} else if (alTruthy(alGet(opts, "acr")) && (!(alEqual(xacXaoLinkTarget(opts), "x86_64-linux")))) {
+		return alCat(mode, " does not support --acr for non-x86-64-linux targets")
 	} else if (alTruthy(alGet(opts, "acr")) && alTruthy(alGet(opts, "acr-rt-qos"))) {
 		return alCat(mode, " does not support --acr-rt-qos")
 	} else if alTruthy(alGet(opts, "shake")) {
@@ -1094,6 +1094,12 @@ func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 		return alCat(mode, " does not support --profile / --profile-json")
 	} else if (!(alGet(opts, "trace") == nil)) {
 		return alCat(mode, " does not support --trace")
+	} else if (!(alGet(opts, "minos") == nil)) {
+		return alCat(mode, " does not support --minos")
+	} else if (!(alGet(opts, "sdk-version") == nil)) {
+		return alCat(mode, " does not support --sdk-version")
+	} else if (!(alGet(opts, "lib-prefix") == nil)) {
+		return alCat(mode, " does not support --lib-prefix")
 	} else {
 		return nil
 	}

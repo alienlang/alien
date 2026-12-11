@@ -992,11 +992,11 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         true -> R7;
                                         false -> al_cons(("--fp-contract=" ++ Fpc), R7)
                                     end,
-                                    LseF = case al_truthy(xac_a64_target_p(Opts)) of
+                                    LseF = case al_truthy(xac_any_a64_target_p(Opts)) of
                                         true -> xac_a64_lse_flag(Opts);
                                         false -> nil
                                     end,
-                                    DpF = case al_truthy(xac_a64_target_p(Opts)) of
+                                    DpF = case al_truthy(xac_any_a64_target_p(Opts)) of
                                         true -> xac_a64_dotprod_flag(Opts);
                                         false -> nil
                                     end,
@@ -1017,6 +1017,7 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                     Err = al_nth(2, Ex),
                                     xac_rm_temp_dir('tmp-dir'),
                                     case ((not (Rc =:= 0)) andalso
+                                        al_truthy(xac_elf_exe_target_p(Opts)) andalso
                                         al_truthy(maps:get("xao-nan-fallback", Opts, nil)) andalso
                                         (ManOpt =:= nil orelse ManOpt =:= []) andalso
                                         al_truthy(begin

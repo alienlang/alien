@@ -751,8 +751,8 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
                             }())
                             let fpc = opts["fp-contract"]
                             let r8 = (fpc == nil ? r7 : ("--fp-contract=" + fpc, r7))
-                            let lseF = (xacA64TargetP(opts) != nil ? xacA64LseFlag(opts) : nil)
-                            let dpF = (xacA64TargetP(opts) != nil ? xacA64DotprodFlag(opts) : nil)
+                            let lseF = (xacAnyA64TargetP(opts) != nil ? xacA64LseFlag(opts) : nil)
+                            let dpF = (xacAnyA64TargetP(opts) != nil ? xacA64DotprodFlag(opts) : nil)
                             let r9 = (lseF == nil ? r8 : (lseF, r8))
                             let r9b = (dpF == nil ? r9 : (dpF, r9))
                             let r10 = xacPushOptFlag(r9b, "-g", opts["debug-info"])
@@ -764,6 +764,7 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
                             let err = nth(2, ex)
                             xacRmTempDir(tmpDir)
                             if (!(rc == 0) &&
+                                xacElfExeTargetP(opts) != nil &&
                                 opts["xao-nan-fallback"] != nil &&
                                 manOpt == nil &&
                                 ({

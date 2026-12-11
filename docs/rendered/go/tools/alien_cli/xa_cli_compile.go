@@ -1040,8 +1040,8 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							}()
 							fpc := alGet(opts, "fp-contract")
 							r8 := func() any { if (fpc == nil) { return r7 }; return alCons(alCat("--fp-contract=", fpc), r7) }()
-							lseF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
-							dpF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64DotprodFlag(opts) }; return nil }()
+							lseF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
+							dpF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64DotprodFlag(opts) }; return nil }()
 							r9 := func() any { if (lseF == nil) { return r8 }; return alCons(lseF, r8) }()
 							r9b := func() any { if (dpF == nil) { return r9 }; return alCons(dpF, r9) }()
 							r10 := xacPushOptFlag(r9b, "-g", alGet(opts, "debug-info"))
@@ -1053,6 +1053,7 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							err := nth(2, ex)
 							xacRmTempDir(tmpDir)
 							if ((!(rc == 0)) &&
+								alTruthy(xacElfExeTargetP(opts)) &&
 								alTruthy(alGet(opts, "xao-nan-fallback")) &&
 								(manOpt == nil) &&
 								alTruthy(func() any {

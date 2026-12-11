@@ -1476,8 +1476,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
               }();
               const auto fpc = al_get(opts, "fp-contract");
               const auto r8 = al_if(al_is_null(fpc), [&]() { return r7; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r7); });
-              const auto lse_f = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
-              const auto dp_f = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_a64_dotprod_flag(opts); }, [&]() { return nullptr; });
+              const auto lse_f = al_if(al_truthy(xac_any_a64_target_p(opts)), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
+              const auto dp_f = al_if(al_truthy(xac_any_a64_target_p(opts)), [&]() { return xac_a64_dotprod_flag(opts); }, [&]() { return nullptr; });
               const auto r9 = al_if(al_is_null(lse_f), [&]() { return r8; }, [&]() { return al_cons(lse_f, r8); });
               const auto r9b = al_if(al_is_null(dp_f), [&]() { return r9; }, [&]() { return al_cons(dp_f, r9); });
               const auto r10 = xac_push_opt_flag(r9b, "-g", al_get(opts, "debug-info"));
@@ -1489,6 +1489,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
               const auto err = al_nth(int64_t{2}, ex);
               (void)(xac_rm_temp_dir(tmp_dir));
               if ((!(rc == int64_t{0})) &&
+                al_truthy(xac_elf_exe_target_p(opts)) &&
                 al_truthy(al_get(opts, "xao-nan-fallback")) &&
                 al_is_null(man_opt) &&
                 al_truthy([&]() -> AlVal {

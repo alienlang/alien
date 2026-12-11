@@ -945,6 +945,7 @@ func xaFfiCliObjValFlagP(_ a: Any?) -> Any? {
             "--aln-manifest",
             "--wasm-min-pages",
             "--wasm-max-pages",
+            "--wasm-stack-size",
             "--debug-comp-dir",
             "--debug-src",
             "--debug-rt",

@@ -963,15 +963,16 @@ xac_unsupported_sec_flags_err(Opts, Mode) ->
         end
     end.
 
-%% Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
-%% XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+%% Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+%% or non-x86-64-linux --acr) unsupported by XAO linker mode.
 % -spec xac_unsupported_xao_flags_err(xac_opts(), string()) -> any().
 xac_unsupported_xao_flags_err(Opts, Mode) ->
     SecErr = xac_unsupported_sec_flags_err(Opts, Mode),
     case (not (SecErr =:= nil orelse SecErr =:= [])) of
         true -> SecErr;
-        false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(xac_a64_target_p(Opts))) of
-            true -> (Mode ++ " does not support --acr for aarch64-linux yet");
+        false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso
+            (not (xac_xao_link_target(Opts) =:= "x86_64-linux"))) of
+            true -> (Mode ++ " does not support --acr for non-x86-64-linux targets");
             false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(maps:get("acr-rt-qos", Opts, nil))) of
                 true -> (Mode ++ " does not support --acr-rt-qos");
                 false -> case al_truthy(maps:get("shake", Opts, nil)) of
@@ -980,7 +981,16 @@ xac_unsupported_xao_flags_err(Opts, Mode) ->
                         true -> (Mode ++ " does not support --profile / --profile-json");
                         false -> case (not al_null(maps:get("trace", Opts, nil))) of
                             true -> (Mode ++ " does not support --trace");
-                            false -> nil
+                            false -> case (not al_null(maps:get("minos", Opts, nil))) of
+                                true -> (Mode ++ " does not support --minos");
+                                false -> case (not al_null(maps:get("sdk-version", Opts, nil))) of
+                                    true -> (Mode ++ " does not support --sdk-version");
+                                    false -> case (not al_null(maps:get("lib-prefix", Opts, nil))) of
+                                        true -> (Mode ++ " does not support --lib-prefix");
+                                        false -> nil
+                                    end
+                                end
+                            end
                         end
                     end
                 end

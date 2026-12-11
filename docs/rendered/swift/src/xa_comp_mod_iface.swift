@@ -3980,38 +3980,45 @@ func xaXifAbiGuardsP(_ xs: Any?) -> Any? {
     }
 }
 
-/// True when rep list `rs` contains at least one `f64` representation.
-func xaXifAbiHasF64P(_ rs: Any?) -> Any? {
+/// Count `(ngpr . nfp)` representations in rep list `rs`.
+func xaXifAbiCntReps(_ rs: Any?, _ ng: Any?, _ nf: Any?) -> Any? {
     if rs == nil {
-        return nil
+        return (ng, nf)
     } else if String(rs.0) == "f64" {
-        return true
+        return xaXifAbiCntReps(rs.1, ng, nf + 1)
     } else {
-        return xaXifAbiHasF64P(rs.1)
+        return xaXifAbiCntReps(rs.1, ng + 1, nf)
     }
 }
 
-/// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-func xaXifAbiWorkerKindOkP(_ k: Any?, _ ps: Any?, _ rs: Any?) -> Any? {
+/// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+func xaXifAbiWorkerKindOkP(_ k: Any?, _ tgt: Any?, _ ps: Any?, _ rs: Any?) -> Any? {
     let nrs = xaListLen(rs)
     let nps = xaListLen(ps)
+    let rc = xaXifAbiCntReps(rs, 0, 0)
+    let ng = rc.0
+    let nf = rc.1
+    let win64 = (stringFind(tgt, "windows", 0) >= 0 || tgt == "win64")
+    let x64 = (win64 != nil || stringFind(tgt, "x86_64", 0) >= 0 || stringFind(tgt, "x86-64", 0) >= 0)
+    let mvOk = (nrs >= 2 && nrs <= 8 && (!(x64 != nil) || ng <= 4) && (!(win64 != nil) || nf <= 6))
+    let v2Ok = (!(win64 != nil) && nps <= 32 && (xaXifAbiCntReps(ps, 0, 0)).1 > 0)
     if (k == "raw-f64" || k == "raw-f64+unchecked") {
-        return (nrs == 1 && (xaXifAbiHasF64P(ps) != nil || xaXifAbiHasF64P(rs) != nil))
+        return (nrs == 1 && ((xaXifAbiCntReps(ps, 0, 0)).1 > 0 || nf > 0))
     } else if k == "unchecked" {
         return nrs == 1
     } else if (k == "raw-f64-v2" || k == "raw-f64-v2+unchecked") {
-        return (nrs == 1 && nps <= 32 && xaXifAbiHasF64P(ps) != nil)
+        return (nrs == 1 && v2Ok != nil)
     } else if (k == "raw-mv" || k == "raw-mv+unchecked") {
-        return (nrs >= 2 && nrs <= 8)
+        return mvOk
     } else if (k == "raw-f64-v2+raw-mv" || k == "raw-f64-v2+raw-mv+unchecked") {
-        return (nrs >= 2 && nrs <= 8 && nps <= 32 && xaXifAbiHasF64P(ps) != nil)
+        return (mvOk != nil && v2Ok != nil)
     } else {
         return nil
     }
 }
 
 /// True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-/// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+/// `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
 func xaXifAbiEntryValidP(_ m: Any?) -> Any? {
     let ab = xaXifAbiField(m, "abi")
     let pv = xaXifAbiField(m, "provider")
@@ -4045,7 +4052,10 @@ func xaXifAbiEntryValidP(_ m: Any?) -> Any? {
         pairp(dg) &&
         xaXifAbiGuardsP(dg.1) != nil &&
         pairp(wk) &&
-        xaXifAbiWorkerKindOkP(String(nth(1, wk)), ps.1, rs.1) != nil &&
+        pairp(wk.1) &&
+        wk.1.1 == nil &&
+        symbolp(nth(1, wk)) &&
+        xaXifAbiWorkerKindOkP(String(nth(1, wk)), nth(1, tg), ps.1, rs.1) != nil &&
         nth(2, m) == xaXifAbiEntryWsym(m))
 }
 
@@ -4116,6 +4126,43 @@ func xaXifAbiEntrySelftest() -> Any? {
     )
     let badName = ("abi-entry", ("other", r.1.1))
     let badAbi = xaXifAbiStSet(r, "abi", ["abi", 2])
+    let badW64V2 = xaXifAbiEntryMk(
+        "k",
+        "m1",
+        "raw-f64-v2",
+        ["f64", "f64"],
+        ["f64"],
+        nil,
+        "x86_64-pc-windows-msvc",
+        "o2",
+        obj
+    )
+    let badX64Mv = xaXifAbiEntryMk(
+        "k",
+        "m1",
+        "raw-mv",
+        ["i64"],
+        ["i64", "i64", "i64", "i64", "i64"],
+        nil,
+        "x86_64-linux",
+        "o2",
+        obj
+    )
+    let badW64Mvf = xaXifAbiEntryMk(
+        "k",
+        "m1",
+        "raw-mv",
+        ["f64"],
+        ["f64", "f64", "f64", "f64", "f64", "f64", "f64"],
+        nil,
+        "x86_64-pc-windows-msvc",
+        "o2",
+        obj
+    )
+    let wkStr0 = xaXifAbiStSet(r, "worker-kind", ["worker-kind", "unchecked"])
+    let wkStr = ("abi-entry", ("rows", (xaXifAbiEntryWsym(wkStr0), wkStr0.1.1.1)))
+    let wkExt0 = xaXifAbiStSet(r, "worker-kind", ["worker-kind", "unchecked", "extra"])
+    let wkExt = ("abi-entry", ("rows", (xaXifAbiEntryWsym(wkExt0), wkExt0.1.1.1)))
     let items = [["xif-meta", r], ["xif-sig", "f", 1, nil], ["xif-meta", badName], ["xif-meta", badAbi]]
     let cs = [
         ("sha-empty", xaXifSha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
@@ -4135,6 +4182,11 @@ func xaXifAbiEntrySelftest() -> Any? {
         ("no-provider", !(xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", ["provider", ""])) != nil)),
         ("tampered", !(xaXifAbiEntryValidP(badName) != nil)),
         ("version", !(xaXifAbiEntryValidP(badAbi) != nil)),
+        ("win64-v2", !(xaXifAbiEntryValidP(badW64V2) != nil)),
+        ("x64-mv5g", !(xaXifAbiEntryValidP(badX64Mv) != nil)),
+        ("win64-mv7f", !(xaXifAbiEntryValidP(badW64Mvf) != nil)),
+        ("wk-str", !(xaXifAbiEntryValidP(wkStr) != nil)),
+        ("wk-extra", !(xaXifAbiEntryValidP(wkExt) != nil)),
         ("stale", xaXifAbiEntryStaleItems(items) == [items.0, nth(1, items)]),
         ("no-records-eq", ({
             let xs = [["xif-sig", "f", 1, nil]]

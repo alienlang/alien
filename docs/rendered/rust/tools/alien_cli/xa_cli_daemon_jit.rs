@@ -929,14 +929,14 @@ pub fn xac_unsupported_sec_flags_err(opts: XacOpts, mode: String) -> Val {
     }
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
-/// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+/// or non-x86-64-linux --acr) unsupported by XAO linker mode.
 pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
     let sec_err = xac_unsupported_sec_flags_err(opts, mode);
     if (!sec_err.is_none()) {
         sec_err
-    } else if (al_truthy(&(opts.get("acr"))) && al_truthy(&(xac_a64_target_p(opts)))) {
-        concat(mode, " does not support --acr for aarch64-linux yet")
+    } else if (al_truthy(&(opts.get("acr"))) && (!(xac_xao_link_target(opts) == "x86_64-linux"))) {
+        concat(mode, " does not support --acr for non-x86-64-linux targets")
     } else if (al_truthy(&(opts.get("acr"))) && al_truthy(&(opts.get("acr-rt-qos")))) {
         concat(mode, " does not support --acr-rt-qos")
     } else if al_truthy(&(opts.get("shake"))) {
@@ -945,6 +945,12 @@ pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
         concat(mode, " does not support --profile / --profile-json")
     } else if (!opts.get("trace").is_none()) {
         concat(mode, " does not support --trace")
+    } else if (!opts.get("minos").is_none()) {
+        concat(mode, " does not support --minos")
+    } else if (!opts.get("sdk-version").is_none()) {
+        concat(mode, " does not support --sdk-version")
+    } else if (!opts.get("lib-prefix").is_none()) {
+        concat(mode, " does not support --lib-prefix")
     } else {
         None
     }
