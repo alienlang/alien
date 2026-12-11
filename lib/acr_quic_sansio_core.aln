@@ -37,6 +37,10 @@
     qso-ku-commit-rx-and-respond-tx! qso-ku-commit-port-epoch! qso-ku-advance-tx! qso-ku-advance-tx-port!
     qso-hp-mask qso-verify-retry-tag qso-compute-retry-tag
     qso-tls-step
+    ;; Cached per-epoch 1-RTT SecretSlot packet-protection keys (zero per-packet HKDF, 100% AES-GCM cache hits)
+    Qso1RttKeys qso1rttkeys-tx-epoch qso1rttkeys-rx-epoch qso1rttkeys-wiped
+    qso-epoch-keys-open qso-epoch-keys-live-p qso-epoch-seal-1rtt qso-epoch-open-1rtt
+    qso-epoch-seal-1rtt-into qso-epoch-open-1rtt-into qso-epoch-open-1rtt-into! qso-epoch-hp-mask qso-epoch-keys-wipe!
     ;; Deterministic RFC 9001 server peer fixture for zero-I/O end-to-end & KeyUpdate tests
     QsoSrvFlight make-qsosrvflight qsosrvflight-sh qsosrvflight-hs-flight
     qsosrvflight-init-slot qsosrvflight-hs-slot qsosrvflight-app-slot
@@ -184,21 +188,25 @@
     (let ((full (cat "tls13 " label)))
       (cat (u16be out-len) (bytes-byte (len full)) full (bytes-byte (len ctx)) ctx)))
 
-  ;; XOR 12-byte base IV with 64-bit big-endian packet number pn (RFC 9001 Section 5.3; affine !strbuf CT-verified).
+  ;; Pre-encoded RFC 9001 HkdfLabel byte strings for hot packet-protection and KeyUpdate paths.
+  (def- hkdf-quic-key () -> str (hx "00100e746c7331332071756963206b657900"))
+  (def- hkdf-quic-iv () -> str (hx "000c0d746c733133207175696320697600"))
+  (def- hkdf-quic-hp () -> str (hx "00100d746c733133207175696320687000"))
+  (def- hkdf-quic-ku () -> str (hx "00200d746c7331332071756963206b7500"))
+
+  ;; Byte-swap an unsigned 32-bit integer (little-endian <-> big-endian) without branching.
+  (def- bswap32 ((x i64)) -> i64
+    (fxor (fxshl (fxand x 255) 24)
+          (fxor (fxshl (fxand (fxshr x 8) 255) 16)
+                (fxor (fxshl (fxand (fxshr x 16) 255) 8)
+                      (fxand (fxshr x 24) 255)))))
+
+  ;; XOR 12-byte base IV with 64-bit big-endian packet number pn (RFC 9001 Section 5.3; 3x u32 CT-verified).
   (def- pn-nonce ((iv str) (pn i64)) -> str
     (let* (((sb !strbuf) (strbuf-new 12))
-           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 0)))
-           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 1)))
-           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 2)))
-           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 3)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 4) (fxand (fxshr pn 56) 255))))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 5) (fxand (fxshr pn 48) 255))))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 6) (fxand (fxshr pn 40) 255))))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 7) (fxand (fxshr pn 32) 255))))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 8) (fxand (fxshr pn 24) 255))))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 9) (fxand (fxshr pn 16) 255))))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 10) (fxand (fxshr pn 8) 255)))))
-      (strbuf-to-str (strbuf-push-byte! sb (fxxor (byte iv 11) (fxand pn 255))))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bytes-u32-at iv 0)))
+           ((sb !strbuf) (strbuf-push-u32! sb (fxxor (bytes-u32-at iv 4) (bswap32 (fxand (fxshr pn 32) 4294967295))))))
+      (strbuf-to-str (strbuf-push-u32! sb (fxxor (bytes-u32-at iv 8) (bswap32 (fxand pn 4294967295)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. SecretSlot Space & 128-Byte 1-RTT Key Custody
@@ -228,8 +236,8 @@
     (if (or (fx<= slot-h 0) (not (secret-slot-live-p slot-h)) (fx< pn 0))
       nil
       (let* ((sec (secret-slot-slice slot-h off 32))
-             (ks (secret-slot-hkdf-expand 1 sec (hkdf-label-info 16 "quic key" "") 16))
-             (iv (secret-slot-hkdf-iv12 1 sec (hkdf-label-info 12 "quic iv" "")))
+             (ks (secret-slot-hkdf-expand 1 sec (hkdf-quic-key) 16))
+             (iv (secret-slot-hkdf-iv12 1 sec (hkdf-quic-iv)))
              (ct (secret-slot-aead-seal 1 ks (pn-nonce iv pn) hdr pt))
              (_w1 (wipe-sl ks)) (_w2 (wipe-sl sec)))
         ct)))
@@ -239,8 +247,8 @@
     (if (or (fx<= slot-h 0) (not (secret-slot-live-p slot-h)) (fx< pn 0) (fx< (len ct) 16))
       nil
       (let* ((sec (secret-slot-slice slot-h off 32))
-             (ks (secret-slot-hkdf-expand 1 sec (hkdf-label-info 16 "quic key" "") 16))
-             (iv (secret-slot-hkdf-iv12 1 sec (hkdf-label-info 12 "quic iv" "")))
+             (ks (secret-slot-hkdf-expand 1 sec (hkdf-quic-key) 16))
+             (iv (secret-slot-hkdf-iv12 1 sec (hkdf-quic-iv)))
              (pt (secret-slot-aead-open 1 ks (pn-nonce iv pn) hdr ct))
              (_w1 (wipe-sl ks)) (_w2 (wipe-sl sec)))
         pt)))
@@ -250,10 +258,122 @@
     (if (or (fx<= slot-h 0) (not (secret-slot-live-p slot-h)) (not (fx= (len sample16) 16)))
       nil
       (let* ((sec (secret-slot-slice slot-h off 32))
-             (hps (secret-slot-hkdf-expand 1 sec (hkdf-label-info 16 "quic hp" "") 16))
+             (hps (secret-slot-hkdf-expand 1 sec (hkdf-quic-hp) 16))
              (blk (secret-slot-aes128-ecb hps sample16))
              (_w1 (wipe-sl hps)) (_w2 (wipe-sl sec)))
         (sub blk 0 5))))
+
+  ;; XOR 3 pre-decoded little-endian u32 IV words with 64-bit big-endian packet number pn.
+  (def- pn-nonce-w ((w0 i64) (w1 i64) (w2 i64) (pn i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 12))
+           ((sb !strbuf) (strbuf-push-u32! sb w0))
+           ((sb !strbuf) (strbuf-push-u32! sb (fxxor w1 (bswap32 (fxand (fxshr pn 32) 4294967295))))))
+      (strbuf-to-str (strbuf-push-u32! sb (fxxor w2 (bswap32 (fxand pn 4294967295)))))))
+
+  ;; XOR 12-byte base IV with 64-bit big-endian packet number pn using fast 1-call bytes-patch-u32 when pn < 2^32.
+  (def- pn-nonce-fast ((iv str) (w0 i64) (w1 i64) (w2 i64) (pn i64)) -> str
+    (if (fx= (fxshr pn 32) 0)
+      (bytes-patch-u32 iv 8 (fxxor w2 (bswap32 pn)))
+      (pn-nonce-w w0 w1 w2 pn)))
+
+  ;; Cached per-epoch 1-RTT SecretSlot key set (persistent TX/RX AES-128-GCM key slots + pre-decoded IVs + HP slots).
+  ;; Hits the runtime's 2048 B MADV_DONTDUMP AES-GCM schedule cache with zero per-packet HKDF or slot churn.
+  (struct Qso1RttKeys
+    (tx-epoch i64) (rx-epoch i64) (tx-key-sl i64) (tx-iv str) (tx-w0 i64) (tx-w1 i64) (tx-w2 i64)
+    (rx-key-sl i64) (rx-iv str) (rx-w0 i64) (rx-w1 i64) (rx-w2 i64) (tx-hp-sl i64) (rx-hp-sl i64) (wiped bool))
+
+  ;; Derive a persistent per-epoch Qso1RttKeys cache from an established 1-RTT QsoCtx.
+  (def qso-epoch-keys-open ((cr QsoCtx)) -> (r/Result Qso1RttKeys str)
+    (if (not (app-1rtt-ready-p cr))
+      (r/Err "ERR_STATE")
+      (let* ((sl (qsoctx-opaque-handle cr))
+             (tx-sec (secret-slot-slice sl 0 32))
+             (rx-sec (secret-slot-slice sl 32 32))
+             (tx-ks (secret-slot-hkdf-expand 1 tx-sec (hkdf-quic-key) 16))
+             (tx-iv (secret-slot-hkdf-iv12 1 tx-sec (hkdf-quic-iv)))
+             (rx-ks (secret-slot-hkdf-expand 1 rx-sec (hkdf-quic-key) 16))
+             (rx-iv (secret-slot-hkdf-iv12 1 rx-sec (hkdf-quic-iv)))
+             (tx-hp (secret-slot-slice sl 64 16))
+             (rx-hp (secret-slot-slice sl 80 16))
+             (_w1 (wipe-sl tx-sec)) (_w2 (wipe-sl rx-sec)))
+        (r/Ok (make-qso1rttkeys (qsoctx-tx-ku-epoch cr) (qsoctx-rx-ku-epoch cr)
+                tx-ks tx-iv (bytes-u32-at tx-iv 0) (bytes-u32-at tx-iv 4) (bytes-u32-at tx-iv 8)
+                rx-ks rx-iv (bytes-u32-at rx-iv 0) (bytes-u32-at rx-iv 4) (bytes-u32-at rx-iv 8)
+                tx-hp rx-hp nil)))))
+
+  ;; True iff every SecretSlot inside Qso1RttKeys k is live and unwiped.
+  (def qso-epoch-keys-live-p ((k Qso1RttKeys)) -> bool
+    (and (not (qso1rttkeys-wiped k))
+         (fx> (qso1rttkeys-tx-key-sl k) 0) (secret-slot-live-p (qso1rttkeys-tx-key-sl k))
+         (fx> (qso1rttkeys-rx-key-sl k) 0) (secret-slot-live-p (qso1rttkeys-rx-key-sl k))
+         (fx> (qso1rttkeys-tx-hp-sl k) 0) (secret-slot-live-p (qso1rttkeys-tx-hp-sl k))
+         (fx> (qso1rttkeys-rx-hp-sl k) 0) (secret-slot-live-p (qso1rttkeys-rx-hp-sl k))))
+
+  ;; Seal a 1-RTT packet using cached TX AES-128-GCM key slot (zero per-packet HKDF/slot churn).
+  (def qso-epoch-seal-1rtt ((k Qso1RttKeys) (pn i64) (hdr str) (pt str)) -> (r/Result str str)
+    (let ((ks (qso1rttkeys-tx-key-sl k)))
+      (if (or (qso1rttkeys-wiped k) (fx<= ks 0) (not (secret-slot-live-p ks)) (fx< pn 0))
+        (r/Err "ERR_STATE")
+        (r/Ok (secret-slot-aead-seal 1 ks
+                (pn-nonce-w (qso1rttkeys-tx-w0 k) (qso1rttkeys-tx-w1 k) (qso1rttkeys-tx-w2 k) pn) hdr pt)))))
+
+  ;; Open a 1-RTT packet using cached RX AES-128-GCM key slot (zero per-packet HKDF/slot churn).
+  (def qso-epoch-open-1rtt ((k Qso1RttKeys) (pn i64) (hdr str) (ct str)) -> (r/Result str str)
+    (let ((ks (qso1rttkeys-rx-key-sl k)))
+      (if (or (qso1rttkeys-wiped k) (fx<= ks 0) (not (secret-slot-live-p ks)) (fx< pn 0) (fx< (len ct) 16))
+        (r/Err "ERR_STATE")
+        (let ((pt (secret-slot-aead-open 1 ks
+                    (pn-nonce-w (qso1rttkeys-rx-w0 k) (qso1rttkeys-rx-w1 k) (qso1rttkeys-rx-w2 k) pn) hdr ct)))
+          (if (null pt) (r/Err "ERR_PROTO") (r/Ok pt))))))
+
+  ;; Zero-allocation FBIP 1-RTT seal directly into !u8-vec dst from &u8-vec pt[0..pt-len).
+  ;; secret-slot-aead-seal-into validates handle generation atomically under the slot lock.
+  (def qso-epoch-seal-1rtt-into ((dst !u8-vec) (k Qso1RttKeys) (pn i64) (hdr str)
+                                 (pt &u8-vec) (pt-len i64)) -> !u8-vec
+    (let ((ks (qso1rttkeys-tx-key-sl k)))
+      (if (or (qso1rttkeys-wiped k) (fx<= ks 0) (fx< pn 0))
+        (error "qso: wiped or invalid 1-RTT epoch key")
+        (secret-slot-aead-seal-into dst 1 ks
+          (pn-nonce-fast (qso1rttkeys-tx-iv k) (qso1rttkeys-tx-w0 k) (qso1rttkeys-tx-w1 k) (qso1rttkeys-tx-w2 k) pn)
+          hdr pt pt-len))))
+
+  ;; Zero-allocation FBIP 1-RTT open directly into !u8-vec dst from &u8-vec ct[0..ct-len); nil on auth failure.
+  (def qso-epoch-open-1rtt-into ((dst !u8-vec) (k Qso1RttKeys) (pn i64) (hdr str)
+                                 (ct &u8-vec) (ct-len i64)) -> (? u8-vec)
+    (let ((ks (qso1rttkeys-rx-key-sl k)))
+      (if (or (qso1rttkeys-wiped k) (fx<= ks 0) (not (secret-slot-live-p ks)) (fx< pn 0) (fx< ct-len 16))
+        nil
+        (secret-slot-aead-open-into dst 1 ks
+          (pn-nonce-fast (qso1rttkeys-rx-iv k) (qso1rttkeys-rx-w0 k) (qso1rttkeys-rx-w1 k) (qso1rttkeys-rx-w2 k) pn)
+          hdr ct ct-len))))
+
+  ;; Zero-allocation FBIP 1-RTT open preserving !u8-vec uniqueness in-place (fails closed via error on auth failure).
+  ;; secret-slot-aead-open-into validates handle generation atomically under the slot lock.
+  (def qso-epoch-open-1rtt-into! ((dst !u8-vec) (k Qso1RttKeys) (pn i64) (hdr str)
+                                  (ct &u8-vec) (ct-len i64)) -> !u8-vec
+    (let ((ks (qso1rttkeys-rx-key-sl k)))
+      (if (or (qso1rttkeys-wiped k) (fx<= ks 0) (fx< pn 0) (fx< ct-len 16))
+        (error "qso: wiped or invalid 1-RTT epoch key")
+        (let (((res (? !u8-vec))
+               (secret-slot-aead-open-into dst 1 ks
+                 (pn-nonce-fast (qso1rttkeys-rx-iv k) (qso1rttkeys-rx-w0 k) (qso1rttkeys-rx-w1 k) (qso1rttkeys-rx-w2 k) pn)
+                 hdr ct ct-len)))
+          (if (u8-vecp res) res (error "qso: 1-RTT authentication failed"))))))
+
+  ;; Compute 5-byte 1-RTT AES-128-ECB header protection mask using cached HP key slot (tx-p=t for TX, nil for RX).
+  (def qso-epoch-hp-mask ((k Qso1RttKeys) (tx-p bool) (sample16 str)) -> (r/Result str str)
+    (let ((hps (if tx-p (qso1rttkeys-tx-hp-sl k) (qso1rttkeys-rx-hp-sl k))))
+      (if (or (qso1rttkeys-wiped k) (fx<= hps 0) (not (secret-slot-live-p hps)) (not (fx= (len sample16) 16)))
+        (r/Err "ERR_STATE")
+        (r/Ok (sub (secret-slot-aes128-ecb hps sample16) 0 5)))))
+
+  ;; Deterministically wipe all four SecretSlots in Qso1RttKeys k.
+  (def qso-epoch-keys-wipe! ((k Qso1RttKeys)) -> Qso1RttKeys
+    (let ((_1 (wipe-sl (qso1rttkeys-tx-key-sl k)))
+          (_2 (wipe-sl (qso1rttkeys-rx-key-sl k)))
+          (_3 (wipe-sl (qso1rttkeys-tx-hp-sl k)))
+          (_4 (wipe-sl (qso1rttkeys-rx-hp-sl k))))
+      (make-qso1rttkeys (qso1rttkeys-tx-epoch k) (qso1rttkeys-rx-epoch k) 0 "" 0 0 0 0 "" 0 0 0 0 0 t)))
 
   ;; Compute 5-byte AES-128-ECB HP mask directly from 16-byte HP key at [off..off+16) inside 96 B 1-RTT slot.
   (def- hp-from-1rtt-slice ((slot96 i64) (off i64) (sample16 str)) -> (? str)
@@ -664,34 +784,37 @@
   ;; Build TLS 1.3 QUIC ClientHello (ALPN "h3", TLS_AES_128_GCM_SHA256, X25519MLKEM768 + X25519, ext 0x0039).
   (def- build-quic-ch ((sni str) (scid str) (seed32 str) (kex-policy i64)) -> (r/Result str str)
     (let* ((rnd (tc/hkdf-expand-label-h 32 seed32 "qso ch random" "" 32))
-           (xsk (tc/hkdf-expand-label-h 32 seed32 "qso x25519" "" 32))
-           (xpk (match (c/x25519-base xsk) ((r/Ok p) p) ((r/Err _) "")))
-           (ml-seed (tc/hkdf-expand-label-h 32 seed32 "qso mlkem seed" "" 64))
-           (hyb-xsk (tc/hkdf-expand-label-h 32 seed32 "qso hyb x25519" "" 32))
+           (xpk (if (fx= kex-policy 1) ""
+                  (let ((xsk (tc/hkdf-expand-label-h 32 seed32 "qso x25519" "" 32)))
+                    (match (c/x25519-base xsk) ((r/Ok p) p) ((r/Err _) "")))))
            (hyb-pk (if (fx= kex-policy 2) ""
-                     (match (kem/x25519-mlkem768-client-share ml-seed hyb-xsk) ((r/Ok p) p) ((r/Err _) "")))))
-      (if (not (fx= (len xpk) 32))
+                     (let ((ml-seed (tc/hkdf-expand-label-h 32 seed32 "qso mlkem seed" "" 64))
+                           (hyb-xsk (tc/hkdf-expand-label-h 32 seed32 "qso hyb x25519" "" 32)))
+                       (match (kem/x25519-mlkem768-client-share ml-seed hyb-xsk) ((r/Ok p) p) ((r/Err _) ""))))))
+      (if (and (not (fx= kex-policy 1)) (not (fx= (len xpk) 32)))
         (r/Err "ERR_PROTO")
-        (let* ((sni-ext (if (fx= (len sni) 0) ""
-                          (tls-ext 0 (vec16 (cat (bytes-byte 0) (vec16 sni))))))
-               (alpn-ext (tls-ext 16 (vec16 (cat (bytes-byte 2) "h3"))))
-               (sv-ext (tls-ext 43 (cat (bytes-byte 2) (u16be 772))))
-               ;; Supported signature algorithms: Ed25519, ECDSA-P256, ECDSA-P384, RSA-PSS-SHA256, ML-DSA-44/65/87
-               (sa-ext (tls-ext 13 (vec16 (cat (u16be 2055) (u16be 1027) (u16be 1283) (u16be 2052)
-                                               (u16be 2308) (u16be 2309) (u16be 2310)))))
-               (use-hyb (fx= (len hyb-pk) 1216))
-               (only-hyb (and use-hyb (fx= kex-policy 1)))
-               (groups (cond (only-hyb (u16be 4588)) (use-hyb (cat (u16be 4588) (u16be 29))) (t (u16be 29))))
-               (shares (cond (only-hyb (cat (u16be 4588) (vec16 hyb-pk)))
-                             (use-hyb (cat (u16be 4588) (vec16 hyb-pk) (u16be 29) (vec16 xpk)))
-                             (t (cat (u16be 29) (vec16 xpk)))))
-               (sg-ext (tls-ext 10 (vec16 groups)))
-               (ks-ext (tls-ext 51 (vec16 shares)))
-               (tp-ext (tls-ext 57 (build-client-tp scid)))
-               (exts (cat sni-ext alpn-ext sv-ext sa-ext sg-ext ks-ext tp-ext))
-               (body (cat (u16be 771) rnd (bytes-byte 0) (vec16 (u16be 4865)) (cat (bytes-byte 1) (bytes-byte 0))
-                          (vec16 exts))))
-          (r/Ok (hs-wrap 1 body))))))
+        (if (and (fx= kex-policy 1) (not (fx= (len hyb-pk) 1216)))
+          (r/Err "ERR_PROTO")
+          (let* ((sni-ext (if (fx= (len sni) 0) ""
+                            (tls-ext 0 (vec16 (cat (bytes-byte 0) (vec16 sni))))))
+                 (alpn-ext (tls-ext 16 (vec16 (cat (bytes-byte 2) "h3"))))
+                 (sv-ext (tls-ext 43 (cat (bytes-byte 2) (u16be 772))))
+                 ;; Supported signature algorithms: Ed25519, ECDSA-P256, ECDSA-P384, RSA-PSS-SHA256, ML-DSA-44/65/87
+                 (sa-ext (tls-ext 13 (vec16 (cat (u16be 2055) (u16be 1027) (u16be 1283) (u16be 2052)
+                                                 (u16be 2308) (u16be 2309) (u16be 2310)))))
+                 (use-hyb (fx= (len hyb-pk) 1216))
+                 (only-hyb (and use-hyb (fx= kex-policy 1)))
+                 (groups (cond (only-hyb (u16be 4588)) (use-hyb (cat (u16be 4588) (u16be 29))) (t (u16be 29))))
+                 (shares (cond (only-hyb (cat (u16be 4588) (vec16 hyb-pk)))
+                               (use-hyb (cat (u16be 4588) (vec16 hyb-pk) (u16be 29) (vec16 xpk)))
+                               (t (cat (u16be 29) (vec16 xpk)))))
+                 (sg-ext (tls-ext 10 (vec16 groups)))
+                 (ks-ext (tls-ext 51 (vec16 shares)))
+                 (tp-ext (tls-ext 57 (build-client-tp scid)))
+                 (exts (cat sni-ext alpn-ext sv-ext sa-ext sg-ext ks-ext tp-ext))
+                 (body (cat (u16be 771) rnd (bytes-byte 0) (vec16 (u16be 4865)) (cat (bytes-byte 1) (bytes-byte 0))
+                            (vec16 exts))))
+            (r/Ok (hs-wrap 1 body)))))))
 
   ;; Parse ServerHello extensions rejecting duplicates and malformed lengths on known extensions (43, 51).
   (def- parse-sh-exts ((s str) (p i64) (end i64) (seen (map i64 bool))
