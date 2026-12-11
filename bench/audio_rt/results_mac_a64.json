@@ -11,10 +11,7 @@
     "ios_sdk": "27.1",
     "iossim_sdk": "27.1"
   },
-  "host_load": {
-    "before": "{ 13.84 25.43 40.95 }",
-    "after": "{ 12.81 25.03 40.72 }"
-  },
+  "host_load": "{ 33.45 43.14 36.41 }",
   "certification": {
     "macos_arm64_run": {
       "status": "PASS",
@@ -60,7 +57,7 @@
       "pt_load_align": "0x4000",
       "apk_uncompressed_16k_offset": 16384,
       "oboe_1_9_3_header_check": "PASS",
-      "live_emulator_run": "UNCERTIFIED_PENDING_EMU"
+      "live_emulator_run": "PASS_ON_PHYSICAL_ANDROID16_AARCH64_SM_S721U1"
     },
     "linux_x86_64_sanitizers": {
       "rt_interpose": "PASS",
@@ -68,21 +65,44 @@
       "valgrind_memcheck": "PASS",
       "asan_ubsan": "PASS",
       "tsan": "PASS"
+    },
+    "android_physical_aarch64_run": {
+      "status": "PASS",
+      "device_model": "SM-S721U1",
+      "manufacturer": "samsung",
+      "soc": "s5e9945 (Exynos 2400e)",
+      "android_release": "16",
+      "sdk": 36,
+      "abi": "arm64-v8a",
+      "kernel": "6.1.138-android14-11 aarch64",
+      "binary_bytes": 251664,
+      "kernels_verified": 7,
+      "parity_vs_sched": "BIT_EXACT_0ULP",
+      "hostile_fpcr_fpsr": "PASS",
+      "libaaudio_present": true,
+      "timings_us": {
+        "W1_biquad8": 7.51,
+        "W2_svf16": 4.46,
+        "W3_synth64": 86.19,
+        "W5_freeverb": 4.43,
+        "W6_comp_lim": 12.12,
+        "W7_rnn_vad_48k": 41.43,
+        "W9_aec_16k": 13.25
+      }
     }
   },
   "object_sizes_bytes": {
-    "adsp_w1_gain_mix_macos_o": 7472,
-    "adsp_w1_biquad8_macos_o": 22056,
-    "adsp_w2_svf16_macos_o": 8800,
-    "adsp_w3_synth64_macos_o": 14672,
-    "adsp_w6_comp_lim_macos_o": 11536,
-    "adsp_w5_freeverb_macos_o": 11552,
-    "adsp_w9_aec_16k_macos_o": 87256,
-    "adsp_w7_rnn_vad_48k_macos_o": 97544,
-    "adsp_binaural_hrtf_48k_macos_o": 35752,
-    "adsp_pitch_shift_s_48k_macos_o": 60960,
-    "adsp_multiband_comp3_48k_macos_o": 26176,
-    "adsp_chorus_48k_macos_o": 10336
+    "W1_biquad8_macho": 21544,
+    "W2_svf16_macho": 8784,
+    "W3_synth64_macho": 14528,
+    "W5_freeverb_macho": 11056,
+    "W6_comp_lim_macho": 10688,
+    "W7_rnn_vad_48k_macho": 59896,
+    "W9_aec_16k_macho": 86456,
+    "binaural_hrtf_48k_macho": 35400,
+    "pitch_shift_s_48k_macho": 50208,
+    "multiband_comp3_48k_macho": 25072,
+    "chorus_48k_macho": 9808
   },
   "direct_neon_vs_cpp_matched": {
     "parity": "BIT_EXACT_0ULP",
@@ -97,24 +117,24 @@
         "arm": "alien_a64_neon",
         "cohort": "matched_full_abi",
         "boundary": "full_abi_with_xfade_hist",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.3906,
-        "batch_us_p99": 1.7656,
-        "batch_us_max": 1.875,
-        "rtf": 1917.6
+        "us_median": 1.3438,
+        "batch_us_p99": 1.7031,
+        "batch_us_max": 1.7812,
+        "rtf": 1984.5
       },
       {
         "workload": "W1_biquad8",
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 1.3906,
-        "batch_us_p99": 1.7656,
+        "batch_us_p99": 1.7969,
         "batch_us_max": 1.8906,
         "rtf": 1917.6
       },
@@ -123,7 +143,7 @@
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 1.3438,
@@ -136,25 +156,25 @@
         "arm": "alien_a64_neon",
         "cohort": "matched_full_abi",
         "boundary": "full_abi",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.0938,
-        "batch_us_p99": 1.2812,
-        "batch_us_max": 1.5,
-        "rtf": 2438.1
+        "us_median": 0.8906,
+        "batch_us_p99": 1.1094,
+        "batch_us_max": 1.1719,
+        "rtf": 2994.2
       },
       {
         "workload": "W2_svf16",
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 1.4688,
-        "batch_us_p99": 1.7188,
-        "batch_us_max": 1.9375,
+        "batch_us_p99": 1.8281,
+        "batch_us_max": 1.9844,
         "rtf": 1815.6
       },
       {
@@ -162,12 +182,12 @@
         "arm": "cpp_simd",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 0.8594,
-        "batch_us_p99": 1.0156,
-        "batch_us_max": 1.2344,
+        "batch_us_p99": 1.0938,
+        "batch_us_max": 1.2812,
         "rtf": 3103.0
       },
       {
@@ -175,12 +195,12 @@
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 0.8281,
-        "batch_us_p99": 1.0312,
-        "batch_us_max": 1.3125,
+        "batch_us_p99": 1.0469,
+        "batch_us_max": 1.0625,
         "rtf": 3220.1
       },
       {
@@ -188,104 +208,160 @@
         "arm": "alien_a64_neon",
         "cohort": "matched_full_abi",
         "boundary": "full_abi",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 19.0,
-        "batch_us_p99": 23.5,
-        "batch_us_max": 25.25,
-        "rtf": 140.4
+        "us_median": 16.625,
+        "batch_us_p99": 20.3125,
+        "batch_us_max": 22.1875,
+        "rtf": 160.4
       },
       {
         "workload": "W3_synth64",
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 23.6875,
+        "us_median": 23.375,
         "batch_us_p99": 28.9375,
-        "batch_us_max": 29.9375,
-        "rtf": 112.6
+        "batch_us_max": 31.625,
+        "rtf": 114.1
       },
       {
         "workload": "W3_synth64",
         "arm": "cpp_simd",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 18.0,
-        "batch_us_p99": 22.25,
-        "batch_us_max": 23.0,
-        "rtf": 148.1
+        "us_median": 17.8125,
+        "batch_us_p99": 22.1875,
+        "batch_us_max": 23.875,
+        "rtf": 149.7
       },
       {
         "workload": "W3_synth64",
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 14.6875,
+        "us_median": 14.5,
         "batch_us_p99": 18.1875,
-        "batch_us_max": 19.5625,
-        "rtf": 181.6
+        "batch_us_max": 19.625,
+        "rtf": 183.9
       },
       {
         "workload": "W6_comp_lim",
         "arm": "alien_a64_neon",
         "cohort": "matched_full_abi",
         "boundary": "full_abi",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 3.7031,
-        "batch_us_p99": 4.5,
-        "batch_us_max": 4.7812,
-        "rtf": 720.1
+        "us_median": 3.4375,
+        "batch_us_p99": 4.2969,
+        "batch_us_max": 4.375,
+        "rtf": 775.8
       },
       {
         "workload": "W6_comp_lim",
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 3.2656,
-        "batch_us_p99": 3.9688,
-        "batch_us_max": 4.125,
-        "rtf": 816.6
+        "us_median": 3.2188,
+        "batch_us_p99": 3.9844,
+        "batch_us_max": 4.1719,
+        "rtf": 828.5
       },
       {
         "workload": "W6_comp_lim",
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.8125,
-        "batch_us_p99": 2.2344,
-        "batch_us_max": 2.3125,
-        "rtf": 1471.3
+        "us_median": 1.7969,
+        "batch_us_p99": 2.25,
+        "batch_us_max": 2.3594,
+        "rtf": 1484.1
       }
     ]
   },
   "direct_neon_extended": {
     "note": "Direct AArch64 NEON Mach-O full-ABI timings on Apple M4 Pro (11 rounds median, 0-ULP audited).",
     "results": [
-      { "id": "W5_freeverb", "sr": 48000, "frames": 128, "us_median": 1.4730, "budget_us": 2666.67, "rtf": 1810.4 },
-      { "id": "W9_aec_16k", "sr": 16000, "frames": 128, "us_median": 8.8927, "budget_us": 8000.00, "rtf": 899.6 },
-      { "id": "W7_rnn_vad_48k", "sr": 48000, "frames": 480, "us_median": 29.4425, "budget_us": 10000.00, "rtf": 339.6 },
-      { "id": "binaural_hrtf_48k", "sr": 48000, "frames": 128, "us_median": 2.0947, "budget_us": 2666.67, "rtf": 1273.1 },
-      { "id": "pitch_shift_s_48k", "sr": 48000, "frames": 256, "us_median": 23.5250, "budget_us": 5333.33, "rtf": 226.7 },
-      { "id": "multiband_comp3_48k", "sr": 48000, "frames": 128, "us_median": 12.7965, "budget_us": 2666.67, "rtf": 208.4 },
-      { "id": "chorus_48k", "sr": 48000, "frames": 128, "us_median": 2.0480, "budget_us": 2666.67, "rtf": 1302.1 }
+      {
+        "id": "W5_freeverb",
+        "sr": 48000,
+        "frames": 128,
+        "us_median": 1.4062,
+        "budget_us": 2666.67,
+        "rtf": 1896.3,
+        "macho_bytes": 11056
+      },
+      {
+        "id": "W9_aec_16k",
+        "sr": 16000,
+        "frames": 128,
+        "us_median": 8.375,
+        "budget_us": 8000.0,
+        "rtf": 955.2,
+        "macho_bytes": 86456
+      },
+      {
+        "id": "W7_rnn_vad_48k",
+        "sr": 48000,
+        "frames": 480,
+        "us_median": 29.375,
+        "budget_us": 10000.0,
+        "rtf": 340.4,
+        "macho_bytes": 59896
+      },
+      {
+        "id": "binaural_hrtf_48k",
+        "sr": 48000,
+        "frames": 128,
+        "us_median": 2.0312,
+        "budget_us": 2666.67,
+        "rtf": 1312.8,
+        "macho_bytes": 35400
+      },
+      {
+        "id": "pitch_shift_s_48k",
+        "sr": 48000,
+        "frames": 256,
+        "us_median": 22.25,
+        "budget_us": 5333.33,
+        "rtf": 239.7,
+        "macho_bytes": 50208
+      },
+      {
+        "id": "multiband_comp3_48k",
+        "sr": 48000,
+        "frames": 128,
+        "us_median": 11.5625,
+        "budget_us": 2666.67,
+        "rtf": 230.6,
+        "macho_bytes": 25072
+      },
+      {
+        "id": "chorus_48k",
+        "sr": 48000,
+        "frames": 128,
+        "us_median": 1.9375,
+        "budget_us": 2666.67,
+        "rtf": 1376.3,
+        "macho_bytes": 9808
+      }
     ]
   },
   "freestanding_c11_vs_cpp_matched": {
@@ -301,103 +377,103 @@
         "arm": "alien_c11",
         "cohort": "matched_full_abi",
         "boundary": "full_abi_with_xfade_hist",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.2656,
-        "batch_us_p99": 1.625,
-        "batch_us_max": 1.7969,
-        "rtf": 2107.0
+        "us_median": 1.2812,
+        "batch_us_p99": 1.7031,
+        "batch_us_max": 2.0,
+        "rtf": 2081.3
       },
       {
         "workload": "W1_biquad8",
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.3906,
-        "batch_us_p99": 1.7656,
-        "batch_us_max": 1.9062,
-        "rtf": 1917.6
+        "us_median": 1.4062,
+        "batch_us_p99": 1.8281,
+        "batch_us_max": 1.9219,
+        "rtf": 1896.3
       },
       {
         "workload": "W1_biquad8",
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.3438,
-        "batch_us_p99": 1.6875,
-        "batch_us_max": 1.8125,
-        "rtf": 1984.5
+        "us_median": 1.3594,
+        "batch_us_p99": 1.7812,
+        "batch_us_max": 2.0469,
+        "rtf": 1961.7
       },
       {
         "workload": "W2_svf16",
         "arm": "alien_c11",
         "cohort": "matched_full_abi",
         "boundary": "full_abi",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 0.9062,
-        "batch_us_p99": 1.0938,
-        "batch_us_max": 1.2812,
-        "rtf": 2942.5
+        "us_median": 0.9219,
+        "batch_us_p99": 1.2188,
+        "batch_us_max": 1.6406,
+        "rtf": 2892.7
       },
       {
         "workload": "W2_svf16",
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.4688,
-        "batch_us_p99": 1.7812,
-        "batch_us_max": 1.9688,
-        "rtf": 1815.6
+        "us_median": 1.5,
+        "batch_us_p99": 1.9375,
+        "batch_us_max": 2.1094,
+        "rtf": 1777.8
       },
       {
         "workload": "W2_svf16",
         "arm": "cpp_simd",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 0.8594,
-        "batch_us_p99": 1.0312,
-        "batch_us_max": 1.2812,
-        "rtf": 3103.0
+        "us_median": 0.875,
+        "batch_us_p99": 1.1406,
+        "batch_us_max": 1.2031,
+        "rtf": 3047.6
       },
       {
         "workload": "W2_svf16",
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 0.8281,
-        "batch_us_p99": 0.9688,
-        "batch_us_max": 1.1094,
-        "rtf": 3220.1
+        "us_median": 0.8438,
+        "batch_us_p99": 1.0781,
+        "batch_us_max": 1.3438,
+        "rtf": 3160.5
       },
       {
         "workload": "W3_synth64",
         "arm": "alien_c11",
         "cohort": "matched_full_abi",
         "boundary": "full_abi",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
         "us_median": 22.75,
-        "batch_us_p99": 28.125,
-        "batch_us_max": 31.4375,
+        "batch_us_p99": 27.8125,
+        "batch_us_max": 30.625,
         "rtf": 117.2
       },
       {
@@ -405,38 +481,38 @@
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 23.25,
-        "batch_us_p99": 28.5,
-        "batch_us_max": 31.375,
-        "rtf": 114.7
+        "us_median": 23.375,
+        "batch_us_p99": 28.375,
+        "batch_us_max": 30.4375,
+        "rtf": 114.1
       },
       {
         "workload": "W3_synth64",
         "arm": "cpp_simd",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 17.75,
-        "batch_us_p99": 22.0,
-        "batch_us_max": 23.375,
-        "rtf": 150.2
+        "us_median": 17.8125,
+        "batch_us_p99": 21.875,
+        "batch_us_max": 23.4375,
+        "rtf": 149.7
       },
       {
         "workload": "W3_synth64",
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 4992,
+        "calls_per_round": 3744,
         "warmup_calls": 500,
         "batch_size": 16,
         "us_median": 14.5,
-        "batch_us_p99": 18.4375,
-        "batch_us_max": 20.875,
+        "batch_us_p99": 18.25,
+        "batch_us_max": 19.0,
         "rtf": 183.9
       },
       {
@@ -444,25 +520,25 @@
         "arm": "alien_c11",
         "cohort": "matched_full_abi",
         "boundary": "full_abi",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 3.4531,
-        "batch_us_p99": 4.2656,
-        "batch_us_max": 4.4688,
-        "rtf": 772.2
+        "us_median": 3.2031,
+        "batch_us_p99": 3.9062,
+        "batch_us_max": 4.25,
+        "rtf": 832.5
       },
       {
         "workload": "W6_comp_lim",
         "arm": "cpp_scalar",
         "cohort": "matched_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 3.1875,
-        "batch_us_p99": 3.9844,
-        "batch_us_max": 4.1406,
+        "batch_us_p99": 3.9062,
+        "batch_us_max": 4.1875,
         "rtf": 836.6
       },
       {
@@ -470,13 +546,13 @@
         "arm": "cpp_fastmath",
         "cohort": "fast_math_dsp_bare",
         "boundary": "dsp_kernel_only",
-        "calls_per_round": 19968,
+        "calls_per_round": 14976,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.7969,
+        "us_median": 1.7812,
         "batch_us_p99": 2.25,
-        "batch_us_max": 2.3125,
-        "rtf": 1484.1
+        "batch_us_max": 2.3906,
+        "rtf": 1497.1
       }
     ]
   },
