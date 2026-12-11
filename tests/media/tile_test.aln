@@ -12,7 +12,11 @@
 (import media_frame :as mf)
 (import media_image :as mimg)
 (import media_tile_geom :as mtg)
+(import jpeg_thumb_geom :as jtg)
 (import media_tile :as mt)
+(import webp :as webp)
+(import webp_lossless :as wll)
+(import webp_vp8_enc :as vp8e)
 
 ;; ---------------------------------------------------------------------------
 ;; Small test assertion and binary construction helpers
@@ -830,8 +834,71 @@
     (check-err (mt/media-decode-region p-trail 0 0 1 1 lim-tail) "decode-region validate-tail rejects bytes after IEND"))
   0)
 
-;; Entrypoint executing all Wave 12 Part C tests and returning "MEDIA_TILE_OK".
-(def main () -> str (!io)
+;; Builds a minimal valid SOF2 progressive JPEG with DC scan (Ss=0, Se=0) of (w x h) 4:2:0.
+(def- make-sof2-420 ((w i64) (h i64)) -> str
+  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (repeat-byte 16 64))))
+         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (repeat-byte 0 15) (bytes-byte 0))))
+         (sof2 (jpg-seg 194 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
+                                 (bytes-byte 1) (bytes-byte 34) (bytes-byte 0)
+                                 (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                 (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+         (sos (jpg-seg 218 (cat (bytes-byte 3) (bytes-byte 1) (bytes-byte 0)
+                                (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0)
+                                (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+         (mcols (fx/ (fx+ w 15) 16))
+         (mrows (fx/ (fx+ h 15) 16))
+         (nbytes (fx+ (fx/ (fx+ (fx* (fx* mcols mrows) 6) 7) 8) 2)))
+    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc sof2 sos
+         (repeat-byte 0 nbytes) (bytes-byte 255) (bytes-byte 217))))
+
+;; Wave 13 Part C: SOF2 progressive JPEG, VP8 lossy WebP, and VP8L lossless WebP region decode tests.
+(def- test-w13c-sof2-vp8-vp8l () -> i64 (!io !fs-ro)
+  (let ((lim (mt/tile-default-limits))
+        (lim-tail (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t)))
+    ;; 1. SOF2 progressive JPEG: odd dims 33x25 ROI parity vs full decode + 12MP 40 MiB accept vs 16 MiB reject
+    (let* ((p33 (make-sof2-420 33 25))
+           (full33 (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode p33) "full sof2 33x25"))))
+      (verify-roi-vs-image p33 full33 5 7 19 13 lim "sof2-33x25-roi"))
+    (let* ((p12m (make-sof2-420 4000 3000))
+           (lim40 (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 41943040 536870912 nil)))
+      (check-err (mt/media-decode-region p12m 100 100 64 64 lim) "12MP SOF2 rejected at 16 MiB")
+      (let ((fr (unwrap-ok (mt/media-decode-region p12m 100 100 64 64 lim40) "12MP SOF2 accepted at 40 MiB")))
+        (check (and (fx= (mf/frame-width fr) 64) (fx= (mf/frame-height fr) 64)) "12MP SOF2 64x64")))
+    ;; 2. VP8 lossy WebP: crops across MB boundary y1=9, 10, 14 with non-flat chroma (0-diff vs full decode)
+    (let* ((im (make-pattern-image 48 48 3))
+           (vp8-b (unwrap-ok (vp8e/webp-encode-vp8 im 75) "enc vp8 48x48"))
+           (full-vp8 (unwrap-ok (webp/webp-decode vp8-b) "dec vp8 48x48")))
+      (verify-roi-vs-image vp8-b full-vp8 3 0 21 9 lim "vp8-y1-9")
+      (verify-roi-vs-image vp8-b full-vp8 3 0 21 10 lim "vp8-y1-10")
+      (verify-roi-vs-image vp8-b full-vp8 3 0 21 14 lim "vp8-y1-14")
+      (verify-roi-vs-image vp8-b full-vp8 11 13 23 19 lim-tail "vp8-mid-tail")
+      ;; Below-crop token truncation: validate-tail=nil succeeds on top row, validate-tail=t rejects
+      (let* ((trunc-len (fx- (len vp8-b) 8))
+             (rlen (fx- trunc-len 8))
+             (clen (fx- trunc-len 20))
+             (vp8-bad (cat "RIFF" (u32le rlen) "WEBPVP8 " (u32le clen) (sub vp8-b 20 trunc-len))))
+        (check-err (mt/media-decode-region vp8-bad 0 0 8 4 lim-tail) "vp8 validate-tail catches below-crop truncation"))
+      ;; Wide shallow geometry admission check (mb_w=1024, mb_end=1 fits 16 MiB; mb_end=1024 rejected)
+      (check (mtg/tile-vp8-work-ok? 1024 1 16777216) "vp8 wide shallow mb_w=1024 fits 16 MiB")
+      (check (not (mtg/tile-vp8-work-ok? 1024 1024 16777216)) "vp8 1024x1024 rejected at 16 MiB"))
+    ;; 3. VP8L lossless WebP: crops across direct/palette/green variants (0-diff vs full decode) + skinny 1x16384
+    (let* ((im4 (make-pattern-image 40 36 4))
+           (vp8l-b (unwrap-ok (wll/webp-lossless-encode im4) "enc vp8l 40x36"))
+           (full-ll (unwrap-ok (wll/webp-lossless-decode vp8l-b) "dec vp8l 40x36")))
+      (verify-roi-vs-image vp8l-b full-ll 5 7 19 15 lim "vp8l-roi-mid")
+      (verify-roi-vs-image vp8l-b full-ll 0 0 40 36 lim "vp8l-roi-full"))
+    (let* ((pal-fx (read-file "tests/data/media/vp8l_colors200.webp"))
+           (full-pal (unwrap-ok (wll/webp-lossless-decode pal-fx) "dec vp8l pal")))
+      (verify-roi-vs-image pal-fx full-pal 1 1 8 8 lim "vp8l-pal-roi"))
+    (let* ((cc-fx (read-file "tests/data/media/vp8l_cache11_len15.webp"))
+           (full-cc (unwrap-ok (wll/webp-lossless-decode cc-fx) "dec vp8l cache11")))
+      (verify-roi-vs-image cc-fx full-cc 0 0 (img/image-width full-cc) (img/image-height full-cc) lim "vp8l-cache11-roi"))
+    (check (mtg/tile-vp8l-work-ok? 1 16384 t 16777216) "vp8l skinny 1x16384 fits 16 MiB")
+    (check (not (mtg/tile-vp8l-work-ok? 4096 4096 t 16777216)) "vp8l 4096x4096 rejected at 16 MiB"))
+  0)
+
+;; Entrypoint executing all Wave 12+13 Part C tests and returning "MEDIA_TILE_OK".
+(def main () -> str (!io !fs-ro)
   (test-geom)
   (test-png-roi-parity)
   (test-jpeg-roi-parity)
@@ -841,4 +908,5 @@
   (test-decode-strips)
   (test-probe-and-refusals)
   (test-adversarial-tile-hardening)
+  (test-w13c-sof2-vp8-vp8l)
   "MEDIA_TILE_OK")

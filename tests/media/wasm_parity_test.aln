@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tests/media/wasm_parity_test.aln -- Mobile Media Wasm32 codec & media promotion suite (Waves 5..12).
-;;; Builds and runs all 46 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
+;;; tests/media/wasm_parity_test.aln -- Mobile Media Wasm32 codec & media promotion suite (Waves 5..13).
+;;; Builds and runs all 48 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
 ;;; under explicit --wasm-max-pages 4096 on pinned Node (v24.19.0) and Bun (1.3.11), comparing canonical
 ;;; UTF-8 SHA-256 transcripts against BOTH live native x86-64 -O2 AND pinned digest constants, plus 4
 ;;; automated negative transport/version self-tests.
@@ -526,9 +526,21 @@
                "(str (mf/frame-width fr)) \"x\" (str (mf/frame-height fr)) \":\" "
                "(psha (bytes-from-tvec b 0 (u8-vec-len b))))))))))))) "
                "(cat g \"|\" r))")
-          "7e616b35808892e5004f09015240d6eed2f1c6bcafc64008674452b80bbbf4a4")))
+          "7e616b35808892e5004f09015240d6eed2f1c6bcafc64008674452b80bbbf4a4")
+    (list "w13_jpeg_thumb"
+          (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as j)\n"
+               "(import jpeg_enc :as je)\n(import jpeg_thumb_geom :as jtg)\n(import jpeg_thumb :as jth)\n")
+          (cat "(let* ((g (cat (if (jtg/jpeg-scale-ok? 4) \"1\" \"0\") \":\" (str (jtg/jpeg-scaled-dim 17 2)) \":\" "
+               "(str (jtg/jpeg-choose-scale 4000 3000 6 t 200 200)) \":\" (str (jth/scaled-stride4 5 2)))) "
+               "(im (match (img/image-make 16 12 3 8 (u8-vec-make 576 120)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(r (match (je/jpeg-encode im 85) ((res/Err e) e) "
+               "((res/Ok enc) (match (j/jpeg-decode-scaled enc 2 (img/image-default-limits)) ((res/Err e) e) "
+               "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
+               "(str (img/image-byte-at dec 0))))))))) "
+               "(cat g \"|\" r))")
+          "174541712dc3662278cd7c8fbbd656370725bf8ed9644c77348b5ddb3ef182de")))
 
-;; All 35 promoted Wasm32 parity probes (covering 46 promoted modules).
+;; All 36 promoted Wasm32 parity probes (covering 48 promoted modules).
 (def- promoted-probes () -> (list (list str)) !fs-ro
   (append (promoted-codec-probes)
           (append (promoted-jpeg-probes)
@@ -1503,8 +1515,8 @@
          (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/media_mobile/web/build_web.aln" dist alien) "")))
     (if (not (= (at b 0) 0))
       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0))
-      (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 895000 385000)
-                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1750000 750000))))
+      (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 789414 302273)
+                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1423193 553989))))
         (cond
           ((not (= f-sz 0)) (list f-sz 0))
           ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
@@ -1522,7 +1534,7 @@
                   (f (+ (run1 node-st "node") (run1 bun-st "bun")))
                   (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
              (if (= f 0)
-               (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/25 exports, raw+bridge) on " eng-label)) (list 0 1))
+               (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/26 exports, raw+bridge) on " eng-label)) (list 0 1))
                (list f 0)))))))))
 
 ;; Entry point.
@@ -1559,7 +1571,7 @@
              (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (+ f-websdk (nth 0 f-neg-l))))))))))))))
         (if (= tot 0)
           (progn
-            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=46 cells=4 h4=1 websdk="
+            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=48 cells=4 h4=1 websdk="
                         (if (= websdk-rt 1) "rt" "build-only") " neg=4"))
             0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))

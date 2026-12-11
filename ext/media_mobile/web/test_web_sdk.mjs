@@ -65,6 +65,7 @@ const INDEPENDENT_FULL_EXPORTS = [
   'amm_wasm_probe',
   'amm_wasm_decode_region',
   'amm_wasm_extract_meta',
+  'amm_wasm_decode_thumbnail',
 ];
 
 const distDir = process.argv[2] || 'ext/media_mobile/web/dist';
@@ -1031,11 +1032,98 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     }
   }
 
-  // Live OOB trap (0n sentinel) on all 3 Wave 12 exports
+  // Live OOB trap (0n sentinel) on all Wave 12 + Wave 13 exports
   const oobPtr = e.memory.buffer.byteLength - 1;
   assert.equal(e.amm_wasm_probe(oobPtr, 2n, meta8Ptr), 0n);
   assert.equal(e.amm_wasm_decode_region(oobPtr, 2n, 0n, 0n, 1n, 1n, outPtr, 64n, meta8Ptr), 0n);
   assert.equal(e.amm_wasm_extract_meta(oobPtr, 2n, outPtr, 64n, meta8Ptr), 0n);
+  assert.equal(e.amm_wasm_decode_thumbnail(oobPtr, 2n, 8n, 8n, 1n, outPtr, 64n, meta8Ptr), 0n);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Wave 13 amm_wasm_decode_thumbnail contract & high-level decodeThumbnail
+// ---------------------------------------------------------------------------
+{
+  // Decode-only profile must throw AMM_ERR_PROFILE_DISABLED on decodeThumbnail
+  const mDec = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
+  assert.throws(
+    () => mDec.decodeThumbnail(jpegOri6, 8, 8),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_PROFILE_DISABLED,
+  );
+  mDec.dispose();
+
+  // High-level decodeThumbnail with autoOrient=true and autoOrient=false + size-discovery retry
+  const mFull = new AlienMediaWasm(fullBytes, { expectedProfile: 1, inCap: 65536, outCap: 16 });
+  const thAuto = mFull.decodeThumbnail(jpegOri6, 8, 8, { autoOrient: true });
+  assert.ok(thAuto.width >= 1 && thAuto.width <= 8);
+  assert.ok(thAuto.height >= 1 && thAuto.height <= 8);
+  assert.equal(thAuto.orientation, 6);
+  assert.equal(thAuto.orientationApplied, true);
+  assert.equal(thAuto.pixels.byteLength, thAuto.width * thAuto.height * thAuto.channels);
+
+  const thRaw = mFull.decodeThumbnail(jpegOri6, 8, 8, { autoOrient: false });
+  assert.equal(thRaw.width, thAuto.height);
+  assert.equal(thRaw.height, thAuto.width);
+  assert.equal(thRaw.orientation, 6);
+  assert.equal(thRaw.orientationApplied, false);
+  mFull.dispose();
+
+  // Raw Wasm32 contract checks: invalid span no-write, >256 MiB (-1 no-write), post-span invalid flags/dims (-1 zeroed),
+  // out_cap < required_bytes (-3 with required_bytes > 0 at +24), and +1 success.
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(fullBytes), {});
+  const e = inst.exports;
+  assert.equal(Number(e.alien_lib_init()), 0);
+  const inPtr = Number(e.alien_wasm_alloc(65536)) >>> 0;
+  const outPtr = Number(e.alien_wasm_alloc(65536)) >>> 0;
+  const meta8Ptr = Number(e.alien_wasm_alloc(32)) >>> 0;
+  new Uint8Array(e.memory.buffer, inPtr, jpegOri6.length).set(jpegOri6);
+
+  // Overlapping out_ptr / meta8Ptr -> -1 with ZERO bytes written to meta8Ptr
+  new Uint8Array(e.memory.buffer, meta8Ptr, 32).fill(0xaa);
+  assert.equal(
+    e.amm_wasm_decode_thumbnail(inPtr, BigInt(jpegOri6.length), 8n, 8n, 1n, meta8Ptr, 32n, meta8Ptr),
+    -1n,
+  );
+  assert.ok(new Uint8Array(e.memory.buffer, meta8Ptr, 32).every((b) => b === 0xaa));
+
+  // > 256 MiB input -> -1 with ZERO bytes written to meta8Ptr
+  new Uint8Array(e.memory.buffer, meta8Ptr, 32).fill(0xbb);
+  assert.equal(
+    e.amm_wasm_decode_thumbnail(inPtr, 268435457n, 8n, 8n, 1n, outPtr, 65536n, meta8Ptr),
+    -1n,
+  );
+  assert.ok(new Uint8Array(e.memory.buffer, meta8Ptr, 32).every((b) => b === 0xbb));
+
+  // Post-span invalid flags=2 -> -1 with meta8Ptr zeroed
+  new Uint8Array(e.memory.buffer, meta8Ptr, 32).fill(0xcc);
+  assert.equal(
+    e.amm_wasm_decode_thumbnail(inPtr, BigInt(jpegOri6.length), 8n, 8n, 2n, outPtr, 65536n, meta8Ptr),
+    -1n,
+  );
+  assert.ok(new Uint8Array(e.memory.buffer, meta8Ptr, 32).every((b) => b === 0));
+
+  // Post-span invalid max_w=0 -> -1 with meta8Ptr zeroed
+  new Uint8Array(e.memory.buffer, meta8Ptr, 32).fill(0xdd);
+  assert.equal(
+    e.amm_wasm_decode_thumbnail(inPtr, BigInt(jpegOri6.length), 0n, 8n, 1n, outPtr, 65536n, meta8Ptr),
+    -1n,
+  );
+  assert.ok(new Uint8Array(e.memory.buffer, meta8Ptr, 32).every((b) => b === 0));
+
+  // out_cap < required_bytes -> -3 with required_bytes > 0 at +24
+  assert.equal(
+    e.amm_wasm_decode_thumbnail(inPtr, BigInt(jpegOri6.length), 8n, 8n, 1n, outPtr, 4n, meta8Ptr),
+    -3n,
+  );
+  const dvNeed = new DataView(e.memory.buffer, meta8Ptr, 32);
+  const reqBytes = dvNeed.getUint32(24, true);
+  assert.ok(reqBytes > 4);
+
+  // Success -> +1
+  assert.equal(
+    e.amm_wasm_decode_thumbnail(inPtr, BigInt(jpegOri6.length), 8n, 8n, 1n, outPtr, BigInt(reqBytes), meta8Ptr),
+    1n,
+  );
 }
 
 // Verify frozen format constants 1..7
