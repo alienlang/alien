@@ -120,6 +120,9 @@ typedef enum {
     AM_PROP_ANIM_DURATION_MS = 27,
     AM_PROP_ANIM_CURVE = 28,
     AM_PROP_SHEET_DETENT = 29,
+    AM_PROP_INPUT_TYPE = 30,
+    AM_PROP_RETURN_KEY = 31,
+    AM_PROP_FOCUSED = 32,
     AM_PROP_TEXT = 100,
     AM_PROP_PLACEHOLDER = 101,
     AM_PROP_ASSET_ID = 102,
@@ -153,7 +156,8 @@ typedef enum {
     AM_EV_PAN = 16,
     AM_EV_DOUBLE_TAP = 17,
     AM_EV_NATIVE_EVENT = 18,
-    AM_EV_KIND_MAX_UI = 18
+    AM_EV_KIND_MAX_UI = 18,
+    AM_EV_LIFECYCLE = 19
 } AmEventKind;
 
 typedef enum {
@@ -177,6 +181,30 @@ typedef enum {
     AM_SHEET_DETENT_MEDIUM = 1,
     AM_SHEET_DETENT_MEDIUM_AND_LARGE = 2
 } AmSheetDetent;
+
+typedef enum {
+    AM_INPUT_TEXT = 0,
+    AM_INPUT_EMAIL = 1,
+    AM_INPUT_NUMBER = 2,
+    AM_INPUT_SEARCH = 3,
+    AM_INPUT_PASSWORD = 4
+} AmInputType;
+
+typedef enum {
+    AM_RETURN_DEFAULT = 0,
+    AM_RETURN_DONE = 1,
+    AM_RETURN_NEXT = 2,
+    AM_RETURN_SEARCH = 3,
+    AM_RETURN_SEND = 4
+} AmReturnKey;
+
+typedef enum {
+    AM_LIFECYCLE_FOREGROUND = 0,
+    AM_LIFECYCLE_BACKGROUND = 1,
+    AM_LIFECYCLE_MEMORY_WARN = 2,
+    AM_LIFECYCLE_THEME_LIGHT = 3,
+    AM_LIFECYCLE_THEME_DARK = 4
+} AmLifecycleKind;
 
 typedef enum {
     AM_GEST_PHASE_BEGIN = 0,
@@ -210,7 +238,7 @@ static inline bool am_profile_view_admitted(uint32_t profile, uint32_t kind) {
 static inline bool am_profile_prop_i32_admitted(uint32_t profile, uint16_t prop_id) {
     if (profile == AM_PROFILE_LEGACY_V1) return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_SCROLL_CONTENT_H;
     if (profile == AM_PROFILE_WAVE3_V1)  return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_A11Y_TRAITS;
-    if (profile == AM_PROFILE_UI_V1)     return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_SHEET_DETENT;
+    if (profile == AM_PROFILE_UI_V1)     return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_FOCUSED;
     return false;
 }
 
@@ -228,7 +256,7 @@ AM_OUT_LINK bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind) {
     bool legacy = (ev_kind >= AM_EV_VIEWPORT && ev_kind <= AM_EV_EFFECT_RESULT);
     if (profile == AM_PROFILE_LEGACY_V1) return legacy;
     if (profile == AM_PROFILE_WAVE3_V1)  return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_DEEP_LINK);
-    if (profile == AM_PROFILE_UI_V1)     return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_NATIVE_EVENT);
+    if (profile == AM_PROFILE_UI_V1)     return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_LIFECYCLE);
     return false;
 }
 #endif
@@ -423,7 +451,7 @@ AM_OUT_LINK int32_t am_prop_i32_default(uint16_t prop_id) {
 AM_OUT_LINK
 #else
 static inline int32_t am_prop_i32_default(uint16_t prop_id) {
-    static const int32_t k_def[30] = {
+    static const int32_t k_def[33] = {
         0,                  /* 0: unused */
         0,                  /* 1: BG_RGBA */
         (int32_t)0x000000FFU, /* 2: FG_RGBA */
@@ -453,15 +481,18 @@ static inline int32_t am_prop_i32_default(uint16_t prop_id) {
         0,                  /* 26: ROTATE_Q4 */
         0,                  /* 27: ANIM_DURATION_MS */
         0,                  /* 28: ANIM_CURVE */
-        0                   /* 29: SHEET_DETENT */
+        0,                  /* 29: SHEET_DETENT */
+        0,                  /* 30: INPUT_TYPE */
+        0,                  /* 31: RETURN_KEY */
+        0                   /* 32: FOCUSED */
     };
-    return (prop_id < 30U) ? k_def[prop_id] : 0;
+    return (prop_id < 33U) ? k_def[prop_id] : 0;
 }
 
 static inline
 #endif
 bool am_prop_i32_valid(uint16_t prop_id, int32_t val) {
-    static const int32_t k_rng[30][2] = {
+    static const int32_t k_rng[33][2] = {
         { 1, -1 },                                  /* 0: unused -> always false */
         { INT32_MIN, INT32_MAX },                   /* 1: BG_RGBA */
         { INT32_MIN, INT32_MAX },                   /* 2: FG_RGBA */
@@ -491,9 +522,12 @@ bool am_prop_i32_valid(uint16_t prop_id, int32_t val) {
         { -5760, 5760 },                            /* 26: ROTATE_Q4 */
         { 0, 10000 },                               /* 27: ANIM_DURATION_MS */
         { 0, 3 },                                   /* 28: ANIM_CURVE */
-        { 0, 2 }                                    /* 29: SHEET_DETENT */
+        { 0, 2 },                                   /* 29: SHEET_DETENT */
+        { 0, 4 },                                   /* 30: INPUT_TYPE */
+        { 0, 4 },                                   /* 31: RETURN_KEY */
+        { 0, 1 }                                    /* 32: FOCUSED */
     };
-    if (prop_id == 0U || prop_id >= 30U) return false;
+    if (prop_id == 0U || prop_id >= 33U) return false;
     return val >= k_rng[prop_id][0] && val <= k_rng[prop_id][1];
 }
 #endif
