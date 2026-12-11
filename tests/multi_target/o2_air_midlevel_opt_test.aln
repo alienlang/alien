@@ -110,15 +110,32 @@
     "    (values (f64+ a b) (f64- a b))))\n"
     "(def- ipa-cons-const-f64 ((n i64)) -> any\n"
     "  (if (fx> n 0) (ipa-cons-const-f64 (fx- n 1)) (let ((x 2.5)) (cons x x))))\n"
+    "(def- ipa-cons-const-pair ((n i64)) -> any\n"
+    "  (if (fx> n 0) (ipa-cons-const-pair (fx- n 1)) (cons 2.5 2.5)))\n"
+    "(def- ipa-cons-const-mix ((n i64)) -> any\n"
+    "  (if (fx> n 0) (ipa-cons-const-mix (fx- n 1)) (cons 2.5 3.5)))\n"
+    "(def- ipa-id-any ((x any)) -> any x)\n"
+    "(def- ipa-mv-rtbf64 ((x any) (n i64)) -> (values f64 any)\n"
+    "  (if (fx> n 0) (ipa-mv-rtbf64 x (fx- n 1)) (values (f64 x) (list x))))\n"
     "(def- check-ipa-eq ((a f64) (b f64)) -> i64\n"
     "  (bind (p l) (ipa-mv-shared-f64 a b 2)\n"
     "    (let* ((pr (ipa-cons-shared-f64 a b 2))\n"
     "           (pc (ipa-cons-const-f64 2))\n"
+    "           (fx0 (f64+ a b))\n"
     "           (e1 (if (eq p (car l)) 1 0))\n"
     "           (e2 (if (eq (car pr) (cdr pr)) 2 0))\n"
     "           (e3 (if (eq (car pc) (cdr pc)) 8 0)))\n"
-    "      (bind (s d) (ipa-mv-fresh-f64 a b 2)\n"
-    "        (fx+ (fx+ (fx+ e1 e2) e3) (if (f64= (f64+ s d) (f64* (f64+ a 0.5) 2.0)) 4 0))))))\n"
+    "      (bind (r1 rl) (ipa-mv-rtbf64 (ipa-id-any fx0) 2)\n"
+    "        (let ((e6 (if (and (eq r1 (car rl)) (eq r1 fx0)) 64 0)))\n"
+    "          (bind (s d) (ipa-mv-fresh-f64 a b 2)\n"
+    "            (fx+ (fx+ (fx+ (fx+ e1 e2) e3) e6)\n"
+    "                 (if (f64= (f64+ s d) (f64* (f64+ a 0.5) 2.0)) 4 0))))))))\n"
+    "(def- check-ipa-const-eq () -> i64\n"
+    "  (let* ((pc2 (ipa-cons-const-pair 2))\n"
+    "         (pm (ipa-cons-const-mix 2))\n"
+    "         (e4 (if (and (eq (car pc2) (cdr pc2)) (eq (car pc2) 2.5)) 16 0))\n"
+    "         (e5 (if (eq (car pm) 2.5) 32 0)))\n"
+    "    (fx+ e4 e5)))\n"
     "(def- try-ok (f) -> str !try\n"
     "  (let ((r (xa-try f)))\n"
     "    (if (eq (vec-ref r 0) 'ok) (cat \"OK:\" (str (vec-ref r 1))) \"ERR\")))\n"))
@@ -148,11 +165,12 @@
     (src-part1) (src-part2) (src-core)
     "(def run-all () -> i64 (!io !try)\n"
     "  (let* ((base (run-air))\n"
+    "         (ceq (check-ipa-const-eq))\n"
     "         (t1 (try-ok (lambda () (lut-scan-loop \"ab\" 0 5 0))))\n"
     "         (t2 (try-ok (lambda () (run-ptw-walk 16 20 32768))))\n"
     "         (t3 (try-ok (lambda () (multi-lut-loop \"abcd\" (mk-str 32 1) (mk-str 85 2) 0 4 0))))\n"
     "         (t4 (try-ok (lambda () (multi-lut-loop \"abcd\" (mk-str 10 1) (mk-str 128 2) 0 4 0)))))\n"
-    "    (print (cat base \"|\" t1 \"|\" t2 \"|\" t3 \"|\" t4))\n"
+    "    (print (cat base \"|\" t1 \"|\" t2 \"|\" t3 \"|\" t4 \"|CEQ:\" (str ceq)))\n"
     "    0))\n"
     "(run-all)\n"))
 
@@ -190,7 +208,7 @@
                   (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir parity"
                       (cat "o1=" (cat out1 (cat " o2=" (cdr r2)))))))
          (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1)) "x86-64 -O2 GC64K parity" (cdr rg))
-                          (ck (s/ends-with out1 "|15|ERR|ERR|ERR|ERR") "x86-64 pinned ipa-eq=15 & OOB trap parity" out1))))
+                          (ck (s/ends-with out1 "|79|ERR|ERR|ERR|ERR|CEQ:48") "x86-64 pinned ipa-eq=79+ceq=48 & OOB trap parity" out1))))
          (airl (if (fx= (at cl 0) 0) (read-file al) ""))
          (fn-lut (extract-air-fn airl "lut-scan-loop"))
          (fn-shl (extract-air-fn airl "shl-scale4-loop"))
