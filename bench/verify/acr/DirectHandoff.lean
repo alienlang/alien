@@ -40,7 +40,7 @@
         each target actor's refcount equals the exact count of active cache pins
         (0 leaks, 0 double-releases / UAF).
    4. `ReactorUring` (multishot `io_uring` 43-bit per-ring generation tokens,
-      owner check, closing bit `131072`, and live `io_uring -> epoll` migration,
+      owner check, closing bit `2097152`, and live `io_uring -> epoll` migration,
       `rt_acr_uring_watch_locked` (`src/xa_acr_reactor_uring.aln:690-701`),
       `rt_acr_uring_migrate_locked` (`:756`), `rt_acr_uring_harvest_locked`
       (`:798`), `rt_acr_reactor_del_fd` (`src/xa_acr_reactor_core.aln:656`),
@@ -59,7 +59,7 @@
         per-ring in `rt_acr_uring_watch_locked`; CQE dispatch checks both
         `slot.owner == some ring` and `slot.watchToken == some tok`, rejecting
         stale CQEs from an old ring or an old generation on the same ring.
-      - `close_then_zero_read_is_closed`: `markClosing` sets bit `131072` in
+      - `close_then_zero_read_is_closed`: `markClosing` sets bit `2097152` in
         `slotWord`, directly forcing `classifyRead 0 slotWord = .closed` while
         an open slot maps 0-byte read to `.eof`.
       - `migration_no_dropped_waiters`, `migration_clears_uring_waiters`, and
@@ -1255,8 +1255,8 @@ theorem MAX_GEN_eq : MAX_GEN = 2 ^ 43 := by decide
     `(u< fd 65536)` at `src/xa_acr_reactor_uring.aln:833`). -/
 def MAX_FD : Nat := 65536
 
-/-- Closing bit in the packed TCP handle word (`1 << 17 = 131072`, `src/xa_acr_reactor.aln:3870`). -/
-def CLOSING_BIT : Nat := 131072
+/-- Closing bit in the packed TCP handle word (`1 << 21 = 2097152`, `src/xa_acr_reactor_net.aln`). -/
+def CLOSING_BIT : Nat := 2097152
 
 /-- 64-bit unsigned ceiling (`2^64`). Positive signed `i64` tokens stay `< 2^63 < 2^64`. -/
 def U64_LIMIT : Nat := 18446744073709551616
@@ -1316,11 +1316,11 @@ inductive ReadOutcome where
   | closed
   deriving DecidableEq, Repr
 
-/-- Bit 17 (`131072`) predicate on the packed handle status word. -/
+/-- Bit 21 (`2097152`) predicate on the packed handle status word. -/
 def isClosingBit (word : Nat) : Bool :=
   decide ((word / CLOSING_BIT) % 2 = 1)
 
-/-- Set bit 17 (`CLOSING_BIT = 131072`) in the packed handle status word. -/
+/-- Set bit 21 (`CLOSING_BIT = 2097152`) in the packed handle status word. -/
 def setClosingBit (word : Nat) : Nat :=
   if isClosingBit word then word else word + CLOSING_BIT
 
@@ -1844,8 +1844,8 @@ inductive ReactorStep : ReactorState → ReactorState → Prop where
         timerHeap := match w.deadline with
           | some dl => heapPush ⟨w.actor, dl⟩ s.timerHeap
           | none => s.timerHeap }
-  /-- Mark TCP handle closing (`CLOSING_BIT = 131072`) after `shutdown(fd, SHUT_RDWR)`
-      (`src/xa_acr_reactor.aln:3870`). -/
+  /-- Mark TCP handle closing (`CLOSING_BIT = 2097152`) after `shutdown(fd, SHUT_RDWR)`
+      (`src/xa_acr_reactor_net.aln`). -/
   | markClosing (s : ReactorState) (fd : Nat) :
       ReactorStep s { s with
         slots := upd s.slots fd {
@@ -2103,7 +2103,7 @@ theorem delFd_then_rehome_or_reuse_rejects_stale_cqe {s0 : ReactorState}
   · exact (stale_cqe_rejected_on_rehome_or_reuse hrRehome).1 (mkToken g1 fd) (by simp [sRehome, hne])
 
 /-- Pillar 4 Theorem (L1): state-transition connection between `ReactorStep.markClosing`
-    and `classifyRead`. Setting bit `131072` via `markClosing` forces a 0-byte read
+    and `classifyRead`. Setting bit `2097152` via `markClosing` forces a 0-byte read
     to return `ReadOutcome.closed`, while a fresh open watch (`armWatch`) maps a
     0-byte read to `ReadOutcome.eof`. -/
 theorem close_then_zero_read_is_closed (s : ReactorState) (fd : Nat) :

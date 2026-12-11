@@ -841,19 +841,20 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     [[maybe_unused]] const auto _x_th_2 = xa_acr_rt_data_config_ir(_x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_acr_rt_data_shared_ir(_x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_acr_rt_data_w12d_ir(_x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = xa_rt_data_bclo("acr_apply_list_clo", "rt_acr_apply_list_entry", int64_t{0}, _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = xa_rt_data_bclo("rt_acr_clo_self", "rt_acr_self", int64_t{0}, _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = xa_rt_data_bclo("rt_acr_clo_spawn", "rt_acr_spawn", int64_t{2}, _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = xa_rt_data_bclo("rt_acr_clo_send", "rt_acr_send", int64_t{2}, _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = xa_rt_data_bclo("rt_acr_clo_recv", "rt_acr_recv", int64_t{0}, _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = xa_rt_data_bclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", int64_t{1}, _x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = xa_rt_data_bclo(
+    [[maybe_unused]] const auto _x_th_5 = xa_acr_rt_data_sleep_ir(_x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_rt_data_bclo("acr_apply_list_clo", "rt_acr_apply_list_entry", int64_t{0}, _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_rt_data_bclo("rt_acr_clo_self", "rt_acr_self", int64_t{0}, _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = xa_rt_data_bclo("rt_acr_clo_spawn", "rt_acr_spawn", int64_t{2}, _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = xa_rt_data_bclo("rt_acr_clo_send", "rt_acr_send", int64_t{2}, _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = xa_rt_data_bclo("rt_acr_clo_recv", "rt_acr_recv", int64_t{0}, _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = xa_rt_data_bclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", int64_t{1}, _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = xa_rt_data_bclo(
       "rt_acr_clo_recv_mbox_raw",
       "rt_acr_recv_mbox_raw",
       int64_t{1},
-      _x_th_10
+      _x_th_11
     );
-    return xa_rt_data_bclo("rt_acr_clo_monitor", "rt_acr_monitor", int64_t{1}, _x_th_11);
+    return xa_rt_data_bclo("rt_acr_clo_monitor", "rt_acr_monitor", int64_t{1}, _x_th_12);
   }());
 }
 
@@ -934,6 +935,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     "acr_sim_tc_oom",
     "acr_idle_sleepers",
     "acr_idle_nappers",
+    "acr_sleep_bits",
     "acr_idle_spinner",
     "acr_rmon_lock",
     "acr_rmon_head",
@@ -2687,8 +2689,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
             int64_t{33554432},
             sexp(
               al_sym("if"),
-              sexp(al_sym(">"), al_sym("nw"), int64_t{8}),
-              int64_t{67108864},
+              sexp(al_sym(">"), al_sym("nw"), int64_t{64}),
+              int64_t{536870912},
               sexp(al_sym("shl"), al_sym("nw"), int64_t{23})
             )
           )
@@ -7236,20 +7238,27 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                   sexp(al_sym(">="), al_sym("max_l"), int64_t{1024})
                 ),
                 sexp(
-                  al_sym("let"),
+                  al_sym("let*"),
                   sexp(
                     sexp(
-                      al_sym("guard"),
+                      al_sym("nw_l"),
                       al_sym("i64"),
                       sexp(
-                        al_sym("*"),
-                        sexp(
-                          al_sym("load-acq"),
-                          al_sym("i64"),
-                          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_nworkers")),
-                          int64_t{0}
-                        ),
-                        int64_t{96}
+                        al_sym("load-acq"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_nworkers")),
+                        int64_t{0}
+                      )
+                    ),
+                    sexp(al_sym("guard"), al_sym("i64"), sexp(al_sym("*"), al_sym("nw_l"), int64_t{96})),
+                    sexp(
+                      al_sym("efl"),
+                      al_sym("i64"),
+                      sexp(
+                        al_sym("if"),
+                        sexp(al_sym(">"), al_sym("nw_l"), int64_t{32}),
+                        sexp(al_sym("shl"), al_sym("nw_l"), int64_t{1}),
+                        int64_t{64}
                       )
                     )
                   ),
@@ -7294,7 +7303,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                             al_sym("if"),
                             sexp(
                               al_sym("and"),
-                              sexp(al_sym(">"), al_sym("tc_c"), int64_t{64}),
+                              sexp(al_sym(">"), al_sym("tc_c"), al_sym("efl")),
                               sexp(
                                 al_sym(">"),
                                 sexp(al_sym("+"), al_sym("cur0"), int64_t{32}),
@@ -7308,7 +7317,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                                   sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tc_eff_cap")),
                                   int64_t{0}
                                 ),
-                                int64_t{64}
+                                al_sym("efl")
                               )
                             ),
                             sexp(
@@ -7316,7 +7325,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                               al_sym("i64"),
                               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tc_eff_cap")),
                               int64_t{0},
-                              int64_t{64}
+                              al_sym("efl")
                             )
                           ),
                           sexp(al_sym("ret"), al_sym("cur0"))
@@ -7331,7 +7340,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
           )
         ),
         sexp(
-          al_sym("let"),
+          al_sym("let*"),
           sexp(
             sexp(
               al_sym("tc_c"),
@@ -7341,6 +7350,26 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                 al_sym("i64"),
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tc_cache")),
                 int64_t{0}
+              )
+            ),
+            sexp(
+              al_sym("nw_s"),
+              al_sym("i64"),
+              sexp(
+                al_sym("load-acq"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_nworkers")),
+                int64_t{0}
+              )
+            ),
+            sexp(
+              al_sym("efl"),
+              al_sym("i64"),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym(">"), al_sym("nw_s"), int64_t{32}),
+                sexp(al_sym("shl"), al_sym("nw_s"), int64_t{1}),
+                int64_t{64}
               )
             )
           ),
@@ -7380,7 +7409,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                         sexp(
                           al_sym("and"),
                           sexp(al_sym(">"), al_sym("cur"), sexp(al_sym("+"), al_sym("tc_c"), int64_t{128})),
-                          sexp(al_sym(">"), al_sym("tc_c"), int64_t{64}),
+                          sexp(al_sym(">"), al_sym("tc_c"), al_sym("efl")),
                           sexp(
                             al_sym(">"),
                             sexp(
@@ -7389,7 +7418,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tc_eff_cap")),
                               int64_t{0}
                             ),
-                            int64_t{64}
+                            al_sym("efl")
                           )
                         ),
                         sexp(
@@ -7397,7 +7426,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                           al_sym("i64"),
                           sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tc_eff_cap")),
                           int64_t{0},
-                          int64_t{64}
+                          al_sym("efl")
                         )
                       ),
                       sexp(al_sym("ret"), al_sym("cur"))
@@ -13107,10 +13136,11 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
         al_list("rt_acr_pop_ready", al_list("i64"), al_list("i64")),
         al_list("rt_acr_wake_sleeping_peer", al_list("i64"), nullptr),
         al_list("rt_acr_wake_sleeping_peer_io", al_list("i64"), nullptr),
+        al_list("rt_acr_sleep_bit", al_list("i64", "i64"), nullptr),
         al_list("rt_acr_signal_sleeping_peer", al_list("i64"), nullptr),
         al_list("rt_acr_peer_runnext_locked", al_list("i64"), al_list("i64")),
         al_list("rt_acr_rn_tag", al_list("i64"), al_list("i64")),
-        al_list("rt_acr_try_steal", al_list("i64"), al_list("i64")),
+        al_list("rt_acr_try_steal", al_list("i64", "i64"), al_list("i64")),
         al_list("rt_acr_no_thp_main", nullptr, nullptr),
         al_list("rt_acr_ensure_main", nullptr, al_list("i64")),
         al_list("rt_acr_current_actor", nullptr, al_list("i64")),

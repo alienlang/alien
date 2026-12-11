@@ -5022,7 +5022,7 @@ func xaAirOptLFnCore(_ fn0: Any?) -> Any? {
     }())
     let tr0 = ((sp.1 != nil || sp2.1 != nil || sp3.1 != nil) ? xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase) : (spBlks2, nil))
     let rr1 = ((sp.1 != nil || sp2.1 != nil || sp3.1 != nil) ? nil : rr0)
-    let sc = ({
+    let sc0 = ({
         if sp2Nb <= 1 {
             return [tr0.0, blkidx2, nil, (sp2Nb == 1 ? ([0], [:].merging([0: 0]) { _, new in new }) : nil)]
         } else {
@@ -5037,12 +5037,25 @@ func xaAirOptLFnCore(_ fn0: Any?) -> Any? {
             )
         }
     }())
+    let o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
+    let sc = ((o2P != nil && nth(2, sc0) != nil && Int64((nth(0, sc0)).count) > 1) ? xaAirOptLScSrCascade(nth(0, sc0), nth(1, sc0), valtbl2, nth(3, sc0), hasHnd, hasHcase, true, 6) : sc0)
     let scBlks = nth(0, sc)
     let scBlkidx = nth(1, sc)
     let scChg = nth(2, sc)
     let scRr = nth(3, sc)
-    let o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
-    let gv = xaAirOptGvnJtV(scBlks, scBlkidx, scRr, nil, valtbl2, hasHnd, hasHcase, o2P)
+    let valtbl3 = ({
+        if sc == sc0 {
+            return valtbl2
+        } else {
+            let vr3 = xaAirOptRebuildVtLoop(scBlks, 0, Int64(scBlks.count), [:], nil, 0)
+            if vr3 == nil {
+                return valtbl2
+            } else {
+                return nth(0, vr3)
+            }
+        }
+    }())
+    let gv = xaAirOptGvnJtV(scBlks, scBlkidx, scRr, nil, valtbl3, hasHnd, hasHcase, o2P)
     let tr1 = (nth(2, gv) != nil ? xaAirOptLJumpThreadCoreOpt(gv.0, hasHcase) : (gv.0, nil))
     let fd = xaAirOptLFuseDiamondsCore(tr1.0, scBlkidx, hasHnd, hasHcase)
     let pr = xaAirOptPruneUnreachableWithRpo(
@@ -5117,7 +5130,10 @@ func xaAirOptLMod(_ lmod: Any?) -> Any? {
         return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
     } else {
         let fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-        let fns1 = xaAirPtwPostFns(xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod)), nil)
+        let fns1 = xaAirPtwPostFnsData(
+            xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod)),
+            xaAirModData(lmod)
+        )
         let privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         let fns = xaAirLFixEffectsOpts(fns1, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
@@ -5214,7 +5230,8 @@ func xaAirOptLSrVoidInst(_ insts: Any?, _ i: Any?, _ n: Any?, _ valtbl: Any?, _ 
         }
     }())
     let next = ((nfstore == fstoreM && nalloc == allocM) ? ext : [fit61M, nalloc, nfstore])
-    let sxf = (opstr == "l.storex" ? xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M) : nil)
+    let sxf0 = (opstr == "l.storex" ? xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M) : nil)
+    let sxf = ((sxf0 == nil && opstr == "l.storex") ? xaWordLFoldStorexAdd(iargs, ifacts, isrc, iattrs, defM) : sxf0)
     let ins1 = (sxf == nil ? ins : sxf)
     let schg1 = (subChg != nil || sxf != nil)
     return xaAirOptLSrInsts(

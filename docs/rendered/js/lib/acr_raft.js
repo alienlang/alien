@@ -734,40 +734,43 @@ function acr_raft__raftBecomeLeader(st, n) {
 
 /**
  * Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
- * or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+ * or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
  */
 // local
-/** @param {AcrRaft__RaftNodeState} st @param {readonly AcrRaft__RaftLogEntry[]} entries @param {bigint} expectedIndex @returns {([AcrRaft__RaftNodeState, bigint] | null)} */
-function acr_raft__mergeContiguous(st, entries, expectedIndex) {
+/** @param {AcrRaft__RaftNodeState} st @param {readonly AcrRaft__RaftLogEntry[]} entries @param {bigint} expectedIndex @param {bigint} rpcTerm @returns {([AcrRaft__RaftNodeState, bigint] | null)} */
+function acr_raft__mergeContiguous(st, entries, expectedIndex, rpcTerm) {
   if ((entries === null)) {
     return cons(st, al_wrap((expectedIndex - 1n)));
   } else {
     const e = head(entries);
     const i = acr_raft__raftlogentryIndex(e);
-    if ((!(i === expectedIndex))) {
+    const et = acr_raft__raftlogentryTerm(e);
+    if (((!(i === expectedIndex)) || (et < 0n))) {
       return null;
     } else {
       const snap = acr_raft__raftnodestateSnapshotIndex(st);
       const last = acr_raft__raftnodestateLastIndex(st);
       const nextExp = al_wrap((expectedIndex + 1n));
       if ((i < snap)) {
-        return acr_raft__mergeContiguous(st, tail(entries), nextExp);
+        return acr_raft__mergeContiguous(st, tail(entries), nextExp, rpcTerm);
+      } else if ((et > rpcTerm)) {
+        return null;
       } else if ((i === snap)) {
-        if ((acr_raft__raftlogentryTerm(e) === acr_raft__raftnodestateSnapshotTerm(st))) {
-          return acr_raft__mergeContiguous(st, tail(entries), nextExp);
+        if ((et === acr_raft__raftnodestateSnapshotTerm(st))) {
+          return acr_raft__mergeContiguous(st, tail(entries), nextExp, rpcTerm);
         } else {
           return null;
         }
       } else if ((i > al_wrap((last + 1n)))) {
         return null;
       } else if ((i === al_wrap((last + 1n)))) {
-        return acr_raft__mergeContiguous(acr_raft__stAppend(st, e), tail(entries), nextExp);
-      } else if ((acr_raft__raftTermAt(st, i) === acr_raft__raftlogentryTerm(e))) {
-        return acr_raft__mergeContiguous(st, tail(entries), nextExp);
+        return acr_raft__mergeContiguous(acr_raft__stAppend(st, e), tail(entries), nextExp, rpcTerm);
+      } else if ((acr_raft__raftTermAt(st, i) === et)) {
+        return acr_raft__mergeContiguous(st, tail(entries), nextExp, rpcTerm);
       } else if ((i <= acr_raft__raftnodestateCommitIndex(st))) {
         return null;
       } else {
-        return acr_raft__mergeContiguous(acr_raft__stAppend(acr_raft__stTruncateAfter(st, al_wrap((i - 1n))), e), tail(entries), nextExp);
+        return acr_raft__mergeContiguous(acr_raft__stAppend(acr_raft__stTruncateAfter(st, al_wrap((i - 1n))), e), tail(entries), nextExp, rpcTerm);
       }
     }
   }
@@ -783,13 +786,13 @@ function acr_raft__raftAppendEntries(st, term, prevIndex, prevTerm, entries, lea
     return cons(st, null);
   } else {
     const st1 = acr_raft__becomeFollower(acr_raft__stepDownIfHigher(st, term));
-    if ((prevIndex < 0n)) {
+    if (((prevIndex < 0n) || (prevTerm < 0n) || (prevIndex > acr_raft__raftnodestateLastIndex(st1)))) {
       return cons(st1, null);
     } else if (((prevIndex >= acr_raft__raftnodestateSnapshotIndex(st1)) &&
       (!(acr_raft__raftTermAt(st1, prevIndex) === prevTerm)))) {
       return cons(st1, null);
     } else {
-      const res = acr_raft__mergeContiguous(st1, entries, al_wrap((prevIndex + 1n)));
+      const res = acr_raft__mergeContiguous(st1, entries, al_wrap((prevIndex + 1n)), term);
       if ((res === null)) {
         return cons(st1, null);
       } else {
@@ -1807,12 +1810,20 @@ function acr_raft__persistAfterAppend(rt, old, st1, prevIndex, entries, ok) {
     return mpr;
   } else {
     const rt2 = head(mpr);
+    const failRt = (
+      al_truthy(metaChg)
+        ? acr_raft__raftnodertWithSt(
+          rt,
+          acr_raft__becomeFollower(acr_raft__stepDownIfHigher(old, acr_raft__raftnodestateTerm(st1)))
+        )
+        : rt
+    );
     const oldLast = acr_raft__raftnodestateLastIndex(old);
     const newLast = acr_raft__raftnodestateLastIndex(st1);
     const conflict = ((prevIndex < oldLast) ? acr_raft__firstConflict(old, entries) : 0n);
     const tpr = ((conflict > 0n) ? acr_raft__persistTruncate(rt2, al_wrap((conflict - 1n))) : cons(rt2, true));
     if ((!al_truthy(tail(tpr)))) {
-      return cons(acr_raft__raftnodertWithStoreSeq(rt, acr_raft__raftnodertStoreSeq(head(tpr))), null);
+      return cons(acr_raft__raftnodertWithStoreSeq(failRt, acr_raft__raftnodertStoreSeq(head(tpr))), null);
     } else {
       const rt3 = head(tpr);
       const appendFrom = ((conflict > 0n) ? conflict : al_wrap((oldLast + 1n)));
@@ -1823,7 +1834,7 @@ function acr_raft__persistAfterAppend(rt, old, st1, prevIndex, entries, ok) {
       );
       const apr = acr_raft__persistAppend(rt3, toWrite);
       if ((!al_truthy(tail(apr)))) {
-        return cons(acr_raft__raftnodertWithStoreSeq(rt, acr_raft__raftnodertStoreSeq(head(apr))), null);
+        return cons(acr_raft__raftnodertWithStoreSeq(failRt, acr_raft__raftnodertStoreSeq(head(apr))), null);
       } else {
         return apr;
       }

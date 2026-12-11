@@ -2060,11 +2060,21 @@ function xctRtSslotTls13(c, opn, name, args, site, where) {
   const sids = xctBaseIds(strA);
   const [ms, _mfx] = xctRgReadMeta(c2, sids);
   const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret length passed to " + name)) : c2);
-  const c4 = xctRgPut(c3, site, null, true, null, "str");
+  const bsite = (site + "_b");
+  const c4 = (
+    al_truthy(opn)
+      ? (() => {
+        const cb = xctRgPut(c3, bsite, true, true, null, "str");
+        const cp = xctRgPut(cb, site, null, true, null, "obj");
+        const fm = mapPut(mapPut(new Map(), 8n, xctMk(true, 0n, 0n, null, true, null, null)), 16n, xctWithRs(xctPtrAv(bsite, "str"), mapPut(new Map(), bsite, true), null));
+        return xctFldInit(cp, site, fm);
+      })()
+      : xctRgPut(c3, site, null, true, null, "str")
+  );
   const rs = mapPut(new Map(), site, true);
   const ret = (
     al_truthy(opn)
-      ? xctWithPo(xctMk(null, 0n, 0n, null, null, rs, null), 2n)
+      ? xctWithPo(xctMk(null, 0n, 0n, null, null, rs, null), 1n)
       : xctWithRs(xctPtrAv(site, "str"), rs, null)
   );
   return [c4, ret];

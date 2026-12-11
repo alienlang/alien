@@ -60,6 +60,8 @@ import acr_tls as tls
 
 import acr_ws_wire as wire
 
+import http1_lex as h1x
+
 # Configuration options for WebSocket servers, upgrades, and clients.
 # max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
 @dataclass(frozen=True)
@@ -874,12 +876,12 @@ def acr_ws__parse_ws_req_line(line: str) -> str | None:
             else:
                 return None
 
-# Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+# Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
 # local
 def acr_ws__ws_valid_host_p(host: str) -> bool:
     trimmed = wire.trim_ows(host)
     return (
-        (wire.wire_atom_p(trimmed) if al_equal(trimmed, host) else None)
+        (h1x.valid_host_value_p(trimmed) if al_equal(trimmed, host) else None)
         if (al_len(trimmed) > 0)
         else None
     )
@@ -959,7 +961,7 @@ def acr_ws__ws_upgrade_impl(fd: int, opts: AcrWs__WsOpts, owner: Pid[AcrWs__WsCo
 def acr_ws__acr_ws_upgrade(fd: int, opts: AcrWs__WsOpts) -> AcrWs__WsConn | None:
     return acr_ws__ws_upgrade_impl(fd, opts, None)
 
-# Validate HTTP/1.1 101 Switching Protocols response status line.
+# Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
 # local
 def acr_ws__ws_status_101_p(line: str) -> bool:
     sp1 = bytes_find_byte(line, 0, 32)
@@ -973,7 +975,15 @@ def acr_ws__ws_status_101_p(line: str) -> bool:
             if (sp2 >= 0)
             else al_sub(line, al_wrap((sp1 + 1)), al_len(line))
         )
-        return (al_equal(ver, "HTTP/1.1") and al_equal(code, "101"))
+        return (
+            (
+                (True if (sp2 < 0) else h1x.all_field_bytes_loop(line, al_wrap((sp2 + 1)), al_len(line)))
+                if al_equal(code, "101")
+                else None
+            )
+            if al_equal(ver, "HTTP/1.1")
+            else None
+        )
 
 # Connect as a WebSocket client to host:port at path with custom WsOpts.
 # Generates a cryptographic 16-byte Sec-WebSocket-Key and verifies 101 + Sec-WebSocket-Accept exact match.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 16 structs | 59 effectful]
+// [Alien pure view (cpp) | 162 fns, 16 structs | 59 effectful]
 // effects: spawn=9
 
 #include <any>
@@ -598,6 +598,7 @@ using H3Ack = std::variant<H3Ok, H3EncReply, H3DecReply, H3Pair>;
 // namespace q = acr_quic  (import acr_quic)
 // namespace qw = acr_quic_wire  (import acr_quic_wire)
 // namespace qp = acr_h3_qpack  (import acr_h3_qpack)
+// namespace h1x = http1_lex  (import http1_lex)
 // namespace res = result  (import result)
 
 /// HTTP/3 frames; H3Unknown keeps reserved/unknown frame types so receivers can skip them.
@@ -1386,15 +1387,26 @@ struct H3Budget;
     (al_bytes_find_byte(s, int64_t{0}, int64_t{9}) >= int64_t{0}));
 }
 
-/// True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+/// True when s is a well-formed RFC 9114 Section 4.3.1 :authority or host value (non-empty host[:port]).
 // local
 [[nodiscard]] bool authority_ok(std::string s) {
-  return ((al_len(s) > int64_t{0}) &&
-    (!has_ws(s)) &&
-    (al_bytes_find_byte(s, int64_t{0}, int64_t{64}) < int64_t{0}) &&
-    (al_bytes_find_byte(s, int64_t{0}, int64_t{47}) < int64_t{0}) &&
-    (al_bytes_find_byte(s, int64_t{0}, int64_t{63}) < int64_t{0}) &&
-    (al_bytes_find_byte(s, int64_t{0}, int64_t{35}) < int64_t{0}));
+  return ((al_len(s) > int64_t{0}) && al_truthy(h1x::valid_host_value_p(s)));
+}
+
+/// True when validated authority a carries an explicit ":port" suffix (RFC 9114 Section 4.4 CONNECT).
+// local
+[[nodiscard]] bool has_port_p(std::string a) {
+  const auto n = al_len(a);
+  if (n == int64_t{0}) {
+    return false;
+  } else if (al_at_c<0>(a) == int64_t{91}) {
+    const auto rb = al_bytes_find_byte(a, int64_t{1}, int64_t{93});
+    return ((rb > int64_t{1}) &&
+      (al_fx_add(rb, int64_t{2}) < n) &&
+      (al_at(a, al_fx_add(rb, int64_t{1})) == int64_t{58}));
+  } else {
+    return (al_bytes_find_byte(a, int64_t{0}, int64_t{58}) > int64_t{0});
+  }
 }
 
 /// True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
@@ -1477,8 +1489,8 @@ struct H3Budget;
     (al_equal(n, "te") && (!(al_equal(v, "trailers")))));
 }
 
-/// True when every pseudo-header is one of allowed and appears once, and no connection-specific
-/// field is present (RFC 9114 Sections 4.2 and 4.3).
+/// True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
+/// and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
 // local
 [[nodiscard]] bool fields_allowed(std::vector<std::pair<std::string, std::string>> fs, std::vector<std::string> allowed, std::vector<std::string> seen) {
   if (al_list_empty(fs)) {
@@ -1487,6 +1499,12 @@ struct H3Budget;
     const auto n = al_head(al_head(fs));
     if (conn_specific(n, al_tail(al_head(fs)))) {
       return false;
+    } else if (al_equal(n, "te")) {
+      if (!(al_is_null(al_member("te", seen)))) {
+        return false;
+      } else {
+        return fields_allowed(al_tail(fs), allowed, al_cons("te", seen));
+      }
     } else if (pseudo_p(n)) {
       if (al_is_null(al_member(n, allowed)) || (!(al_is_null(al_member(n, seen))))) {
         return false;
@@ -1558,7 +1576,8 @@ struct H3Budget;
       if (al_equal(m, "CONNECT")) {
         return ((count_field(fs, ":scheme", int64_t{0}) == int64_t{0}) &&
           (count_field(fs, ":path", int64_t{0}) == int64_t{0}) &&
-          (count_field(fs, ":authority", int64_t{0}) == int64_t{1}));
+          (count_field(fs, ":authority", int64_t{0}) == int64_t{1}) &&
+          has_port_p(h3_header_get(fs, ":authority")));
       } else {
         return (scheme_ok(sc) && path_ok(m, sc, p));
       }
@@ -1573,11 +1592,16 @@ struct H3Budget;
     (count_field(fs, ":status", int64_t{0}) == int64_t{1}));
 }
 
-/// True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
-/// connection-specific fields (RFC 9114 Section 4.1).
+/// True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
+/// connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
 // local
 [[nodiscard]] bool trailers_fields_ok(std::optional<std::vector<std::pair<std::string, std::string>>> fs) {
-  return ((!al_list_empty(fs)) && fields_valid((*fs), false) && fields_allowed((*fs), {}, {}));
+  return ((!al_list_empty(fs)) &&
+    fields_valid((*fs), false) &&
+    fields_allowed((*fs), {}, {}) &&
+    (count_field((*fs), "content-length", int64_t{0}) == int64_t{0}) &&
+    (count_field((*fs), "host", int64_t{0}) == int64_t{0}) &&
+    (count_field((*fs), "te", int64_t{0}) == int64_t{0}));
 }
 
 /// Regular (non-pseudo) fields in order.

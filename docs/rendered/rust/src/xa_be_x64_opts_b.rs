@@ -4765,7 +4765,7 @@ fn xa_be_x64_single_ret_fn_p(air_fn: Val) -> Val {
 /// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
 /// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val, has_fp_get_p: Val) -> Val {
-    let ir0 = xa_be_x64_strip_sv_nomv(ir, air_fn);
+    let ir0 = xa_be_x64_dedup_lea_r11(xa_be_x64_strip_sv_nomv(ir, air_fn));
     let no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "no-tc");
     let raw_ok = (if al_truthy(&(noguard_p)) { no_tc_p } else { None });
     let fname = xa_air_fn_name(air_fn);

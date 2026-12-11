@@ -138,52 +138,62 @@ xar_run_render_file(Opts) ->
         false -> case (not al_truthy(xar_regular_file_p(InPath))) of
             true -> xar_err(("input file not found: " ++ InPath));
             false -> T0 = sys_time_ns(),
-            Src = read_file(InPath),
-            Pres = xar_parse_lisp(Src),
-            case al_null(al_car(Pres)) of
-                true -> xar_err(("parse error in " ++ InPath ++ ": " ++ al_cdr(Pres)));
+            Rd = al_try(fun() -> read_file(InPath) end),
+            case (not ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok))) of
+                true -> xar_err(("cannot read input file: " ++ InPath));
                 false ->
-                    Lang = al_map_get_or(Opts, "lang", "py"),
-                    OutPath = maps:get("out", Opts, nil),
-                    WantAnn = maps:get("annotate", Opts, nil),
-                    WantStats = maps:get("stats", Opts, nil),
-                    Tr = al_try(fun() -> {values, Out, Df, St, Ef, Lines} = case (Lang =:= "compact") of
+                    Src = al_at(Rd, 1),
+                    Pres = xar_parse_lisp(Src),
+                    case al_null(al_car(Pres)) of
+                        true -> xar_err(("parse error in " ++ InPath ++ ": " ++ al_cdr(Pres)));
+                        false ->
+                            Lang = al_map_get_or(Opts, "lang", "py"),
+                            OutPath = maps:get("out", Opts, nil),
+                            WantAnn = maps:get("annotate", Opts, nil),
+                            WantStats = maps:get("stats", Opts, nil),
+                            Tr = al_try(fun() -> {values, Out, Df, St, Ef, Lines} = case (Lang =:= "compact") of
         true -> xar_render_compact_src(Src, al_cdr(Pres), Opts);
         false -> xar_render_program_src(Src, al_cdr(Pres), Lang, WantAnn)
     end,
     al_vec([Out, Df, St, Ef, Lines]) end),
-                    case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
-                        true ->
-                            xar_err(
-                                ("render error in " ++ InPath ++ ": " ++ al_str(case (is_tuple(Tr) andalso element(1, Tr) =:= al_vec) of
-                                    true -> al_at(Tr, 1);
-                                    false -> Tr
-                                end))
-                            );
-                        false ->
-                            Res = al_at(Tr, 1),
-                            Out_1 = al_at(Res, 0),
-                            Df_1 = al_at(Res, 1),
-                            St_1 = al_at(Res, 2),
-                            Ef_1 = al_at(Res, 3),
-                            Lines_1 = al_at(Res, 4),
-                            Ms = xar_ms_since(T0),
-                            StLine = xar_format_stats(Lang, Df_1, St_1, Ef_1, Lines_1, Ms),
-                            case (not (OutPath =:= nil orelse OutPath =:= [])) of
+                            case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
                                 true ->
-                                    write_file(OutPath, Out_1),
-                                    case al_truthy(WantStats) of
-                                        true -> print(StLine);
-                                        false -> nil
-                                    end;
+                                    xar_err(
+                                        ("render error in " ++ InPath ++ ": " ++ al_str(case (is_tuple(Tr) andalso element(1, Tr) =:= al_vec) of
+                                            true -> al_at(Tr, 1);
+                                            false -> Tr
+                                        end))
+                                    );
                                 false ->
-                                    xar_write_stdout(Out_1),
-                                    case al_truthy(WantStats) of
-                                        true -> xar_write_stderr((StLine ++ "\n"));
-                                        false -> nil
+                                    Res = al_at(Tr, 1),
+                                    Out_1 = al_at(Res, 0),
+                                    Df_1 = al_at(Res, 1),
+                                    St_1 = al_at(Res, 2),
+                                    Ef_1 = al_at(Res, 3),
+                                    Lines_1 = al_at(Res, 4),
+                                    Ms = xar_ms_since(T0),
+                                    StLine = xar_format_stats(Lang, Df_1, St_1, Ef_1, Lines_1, Ms),
+                                    case (not (OutPath =:= nil orelse OutPath =:= [])) of
+                                        true ->
+                                            Wr = al_try(fun() -> write_file(OutPath, Out_1) end),
+                                            case (not ((is_tuple(Wr) andalso element(1, Wr) =:= al_vec) andalso (al_at(Wr, 0) =:= ok))) of
+                                                true -> xar_err(("cannot write output file: " ++ OutPath));
+                                                false ->
+                                                    case al_truthy(WantStats) of
+                                                        true -> print(StLine);
+                                                        false -> nil
+                                                    end,
+                                                    0
+                                            end;
+                                        false ->
+                                            xar_write_stdout(Out_1),
+                                            case al_truthy(WantStats) of
+                                                true -> xar_write_stderr((StLine ++ "\n"));
+                                                false -> nil
+                                            end,
+                                            0
                                     end
-                            end,
-                            0
+                            end
                     end
             end
         end

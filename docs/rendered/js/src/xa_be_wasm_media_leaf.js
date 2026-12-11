@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 148 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 150 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5359,13 +5359,57 @@ function xaBeWasmScfgEmitRange(blks, cur, hdrBi, endBi, nlbl, inlif, iskip, lsta
   }
 }
 
-/** Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`. */
+/**
+ * Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+ * Map `iv-nm` and all zero-offset affine copy aliases of `iv-nm` in `aff` to `tiv32` in `bm`.
+ */
 // local
-function xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsBase, fx_2, mc, acc) {
+function xaBeWasmHoistIvAliases(ks, aff, ivNm, tiv32, bm) {
+  if ((ks === null)) {
+    return bm;
+  } else {
+    const k = head(ks);
+    const ap = (aff.get(k) ?? null);
+    return xaBeWasmHoistIvAliases(tail(ks), aff, ivNm, tiv32, (
+      ((!(ap === null)) && al_equal(head(ap), ivNm) && (tail(ap) === 0n))
+        ? mapPut(bm, k, tiv32)
+        : bm
+    ));
+  }
+}
+
+/** Hoist up to 2 unique loop-invariant base pointers from `hlst` into `tb32a`/`tb32b` before entering a fast loop. */
+// local
+function xaBeWasmHoistB32Bases(hlst, slots, bm, fx_2, mc, acc) {
+  if (((hlst === null) || (slots === null))) {
+    return [bm, acc, mc];
+  } else {
+    const bsym = nth(0n, head(hlst));
+    const bnm = al_str(bsym);
+    if ((!((bm.get(bnm) ?? null) === null))) {
+      return xaBeWasmHoistB32Bases(tail(hlst), slots, bm, fx_2, mc, acc);
+    } else {
+      const r = xaBeWasmOp([sym("var"), bsym], 126n, null, fx_2, mc, acc);
+      const a1 = xaObjWasmLocalSet(head(slots), xaObjWasmOp(167n, head(r)));
+      return xaBeWasmHoistB32Bases(tail(hlst), tail(slots), mapPut(bm, bnm, head(slots)), fx_2, tail(r), a1);
+    }
+  }
+}
+
+// local
+function xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsBase, fx_2, mc, acc, ivSym) {
   const ls2 = cons(cons(sym("loop"), bi), lsBase);
   const a2 = xaObjWasmLoop(64n, acc);
-  const opn = xaBeWasmScfgOpenBlks((stgts.get(bi) ?? null), ls2, a2);
-  const rr = xaBeWasmScfgEmitRange(blks, bi, bi, le, nlbl, inlif, iskip, head(opn), fx_2, mc, tail(opn));
+  const ivR = (
+    ((!(ivSym === null)) && (!((fx_2.get("tiv32") ?? null) === null)))
+      ? (() => {
+        const r = xaBeWasmOp([sym("var"), ivSym], 126n, null, fx_2, mc, a2);
+        return cons(xaObjWasmLocalSet((fx_2.get("tiv32") ?? null), xaObjWasmOp(167n, head(r))), tail(r));
+      })()
+      : cons(a2, mc)
+  );
+  const opn = xaBeWasmScfgOpenBlks((stgts.get(bi) ?? null), ls2, head(ivR));
+  const rr = xaBeWasmScfgEmitRange(blks, bi, bi, le, nlbl, inlif, iskip, head(opn), fx_2, tail(ivR), tail(opn));
   const lsEnd = nth(0n, rr);
   if ((pairp(lsEnd) && al_eq(head(head(lsEnd)), sym("loop")) && (tail(head(lsEnd)) === bi))) {
     return cons(xaObjWasmEnd(nth(1n, rr)), nth(2n, rr));
@@ -5401,9 +5445,40 @@ function xaBeWasmScfgEmitGuardedLoop(blks, bi, le, lend, nlbl, stgts, inlif, isk
     }
   })();
   const vpFast = xaBeWasmLhMergeMap(mapKeys(fvp), fvp, vp0);
-  const fxFast = mapPut(mapPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast);
-  const rf = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fxFast, tail(gr), aIf);
-  const rs = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fx_2, tail(rf), xaObjWasmElse(head(rf)));
+  const canB32 = (
+    al_bool(((fx_2.get("b32-map") ?? null) === null)) &&
+    (al_bool((!((fx_2.get("tb32a") ?? null) === null))) && pairp(hlst))
+  );
+  const hb = (
+    al_truthy(canB32)
+      ? xaBeWasmHoistB32Bases(hlst, [(fx_2.get("tb32a") ?? null), (fx_2.get("tb32b") ?? null)], new Map(), fx_2, tail(gr), aIf)
+      : [null, aIf, tail(gr)]
+  );
+  const ivSym = (al_truthy(canB32) ? nth(1n, head(hlst)) : null);
+  const aff0 = (() => {
+    const sp = (fx_2.get("mchk-span") ?? null);
+    if ((sp === null)) {
+      return null;
+    } else {
+      return (sp.get("aff") ?? null);
+    }
+  })();
+  const bm1 = (
+    (al_truthy(canB32) && (!(ivSym === null)) && (!((fx_2.get("tiv32") ?? null) === null)))
+      ? (() => {
+        const bm0 = mapPut(nth(0n, hb), al_str(ivSym), (fx_2.get("tiv32") ?? null));
+        if ((aff0 === null)) {
+          return bm0;
+        } else {
+          return xaBeWasmHoistIvAliases(mapKeys(aff0), aff0, al_str(ivSym), (fx_2.get("tiv32") ?? null), bm0);
+        }
+      })()
+      : nth(0n, hb)
+  );
+  const fxFast0 = mapPut(mapPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast);
+  const fxFast = ((!(bm1 === null)) ? mapPut(fxFast0, "b32-map", bm1) : fxFast0);
+  const rf = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fxFast, nth(2n, hb), nth(1n, hb), ivSym);
+  const rs = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fx_2, tail(rf), xaObjWasmElse(head(rf)), null);
   const aEnd = xaObjWasmEnd(head(rs));
   const cl = xaBeWasmScfgCloseLoops(le, lend, ls1, aEnd);
   return [head(cl), tail(cl), tail(rs)];

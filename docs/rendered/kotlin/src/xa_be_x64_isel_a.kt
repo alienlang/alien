@@ -1920,53 +1920,87 @@ fun xaBeX64EmitIdxAddrClean(areg: Any?, opBase: Any?, opIdx: Any?, opSc: Any?, o
             }
         }
     }
-    val forb0 = if (bg >= 0L) listOf(areg, bg) else listOf(areg)
-    val forb1 = if (sg >= 0L) Pair(sg, forb0) else forb0
-    val forb = if (dg >= 0L) Pair(dg, forb1) else forb1
-    val t0 = xaBeX64PickGprTemp(forb)
-    val tmp1 = xaBeX64FrTmp1(fr)
-    val st0 = xaBeX64Emit(listOf(3L, 5L, tmp1, t0), st)
-    val st1 = xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, st0)
-    val st2 = run {
+    val lsc = run {
         when {
             scVal == 1L -> {
-                st1
+                0L
             }
             scVal == 2L -> {
-                xaBeX64Emit(listOf(34L, t0, 1L), st1)
+                1L
             }
             scVal == 4L -> {
-                xaBeX64Emit(listOf(34L, t0, 2L), st1)
+                2L
             }
             scVal == 8L -> {
-                xaBeX64Emit(listOf(34L, t0, 3L), st1)
-            }
-            (scVal >= 0L && xaBeX64I32Fits(scVal) != null) -> {
-                xaBeX64Emit(listOf(77L, t0, t0, scVal), st1)
+                3L
             }
             else -> {
-                val __th_1 = st1
-                val __th_2 = xaBeX64LoadOpGpr(opSc, 11L, locMap, vmap, fr, null, dataMap, __th_1)
-                xaBeX64Emit(listOf(37L, t0, 11L), __th_2)
+                -1L
             }
         }
     }
-    val st3 = run {
-        if (opDisp != null && !(dispImmOk != null)) {
-            val __th_1 = st2
-            val __th_2 = xaBeX64LoadOpGpr(opDisp, 11L, locMap, vmap, fr, null, dataMap, __th_1)
-            xaBeX64Emit(listOf(23L, t0, 11L), __th_2)
+    val useR11T0 = (!(areg == 11L) &&
+        !(bg == 11L) &&
+        scVal >= 0L &&
+        xaBeX64I32Fits(scVal) != null &&
+        dispImmOk != null)
+    if (bg >= 0L && !(bg == 11L) && lsc >= 0L && dispImmOk != null) {
+        val __th_1 = st
+        val __th_2 = xaBeX64LoadOpGpr(opIdx, 11L, locMap, vmap, fr, null, dataMap, __th_1)
+        return xaBeX64Emit(listOf(148L, areg, bg, 11L, lsc, dispVal), __th_2)
+    } else {
+        val forb0 = if (bg >= 0L) listOf(areg, bg) else listOf(areg)
+        val forb1 = if (sg >= 0L) Pair(sg, forb0) else forb0
+        val forb = if (dg >= 0L) Pair(dg, forb1) else forb1
+        val t0 = if (useR11T0 != null) 11L else xaBeX64PickGprTemp(forb)
+        val tmp1 = xaBeX64FrTmp1(fr)
+        val st0 = if (useR11T0 != null) st else xaBeX64Emit(listOf(3L, 5L, tmp1, t0), st)
+        val st1 = xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, st0)
+        val st2 = run {
+            when {
+                scVal == 1L -> {
+                    st1
+                }
+                scVal == 2L -> {
+                    xaBeX64Emit(listOf(34L, t0, 1L), st1)
+                }
+                scVal == 4L -> {
+                    xaBeX64Emit(listOf(34L, t0, 2L), st1)
+                }
+                scVal == 8L -> {
+                    xaBeX64Emit(listOf(34L, t0, 3L), st1)
+                }
+                (scVal >= 0L && xaBeX64I32Fits(scVal) != null) -> {
+                    xaBeX64Emit(listOf(77L, t0, t0, scVal), st1)
+                }
+                else -> {
+                    val __th_1 = st1
+                    val __th_2 = xaBeX64LoadOpGpr(opSc, 11L, locMap, vmap, fr, null, dataMap, __th_1)
+                    xaBeX64Emit(listOf(37L, t0, 11L), __th_2)
+                }
+            }
+        }
+        val st3 = run {
+            if (opDisp != null && !(dispImmOk != null)) {
+                val __th_1 = st2
+                val __th_2 = xaBeX64LoadOpGpr(opDisp, 11L, locMap, vmap, fr, null, dataMap, __th_1)
+                xaBeX64Emit(listOf(23L, t0, 11L), __th_2)
+            } else {
+                st2
+            }
+        }
+        val st4 = run {
+            val __th_1 = st3
+            val __th_2 = xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1)
+            xaBeX64Emit(listOf(23L, areg, t0), __th_2)
+        }
+        val st5 = if (dispImmOk != null && !(dispVal == 0L)) xaBeX64Emit(listOf(11L, areg, dispVal), st4) else st4
+        if (useR11T0 != null) {
+            return st5
         } else {
-            st2
+            return xaBeX64Emit(listOf(2L, t0, 5L, tmp1), st5)
         }
     }
-    val st4 = run {
-        val __th_1 = st3
-        val __th_2 = xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1)
-        xaBeX64Emit(listOf(23L, areg, t0), __th_2)
-    }
-    val st5 = if (dispImmOk != null && !(dispVal == 0L)) xaBeX64Emit(listOf(11L, areg, dispVal), st4) else st4
-    return xaBeX64Emit(listOf(2L, t0, 5L, tmp1), st5)
 }
 
 // Extract an optional disp32 displacement for x86-64 SIB addressing, or nil if dynamic/out-of-range.

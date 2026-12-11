@@ -130,7 +130,7 @@ export function xaBeX64EmitStorex(args: unknown, valtbl: unknown, locMap: unknow
     }
   } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
     al_truthy(vVarP) &&
-    (xaBeX64OpXmmId(vXloc) >= 0n) &&
+    (vg < 0n) &&
     al_truthy(sibBoth) &&
     (!(dispVal === null)) &&
     al_truthy(xaBeX64LeaScaleP(scVal)))) {
@@ -146,9 +146,7 @@ export function xaBeX64EmitStorex(args: unknown, valtbl: unknown, locMap: unknow
       dataMap,
       xaBeX64EmitLeaScaled(bg, ig, scVal, st)
     );
-  } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
-    al_truthy(vVarP) &&
-    (xaBeX64OpXmmId(vXloc) >= 0n))) {
+  } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) && al_truthy(vVarP) && (vg < 0n))) {
     const __th_1 = st;
     const __th_2 = xaBeX64EmitIdxAddrClean(11n, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, __th_1);
     return xaBeX64StoreToMem(mty, 11n, 0n, opVal, null, locMap, vmap, fr, dataMap, __th_2);

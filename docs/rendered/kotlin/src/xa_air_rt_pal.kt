@@ -235,7 +235,7 @@ private fun xaAirRtPalCoreOpenFlags(): Any? {
                 "impl",
                 listOf("static", listOf("ret")),
                 listOf(
-                    "x86-64-linux",
+                    "x86-64",
                     listOf(
                         "let*",
                         listOf(

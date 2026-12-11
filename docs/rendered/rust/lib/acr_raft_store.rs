@@ -123,7 +123,7 @@ pub mod acr_raft_store {
         }
     }
 
-    /// Parse a non-negative decimal node ID string, or -1 if malformed.
+    /// Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
     // local
     fn parse_node_id_loop(s: String, i: i64, n: i64, acc: i64) -> i64 {
         if (i >= n) {
@@ -131,7 +131,12 @@ pub mod acr_raft_store {
         } else {
             let c = al_at(s, i);
             if ((c >= 48) && (c <= 57)) {
-                parse_node_id_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+                let d = al_wrap((c - 48));
+                if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                    -1
+                } else {
+                    parse_node_id_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+                }
             } else {
                 -1
             }
@@ -693,13 +698,24 @@ pub mod acr_raft_store {
                 if (mr.is_none() || (!(al_at(mr, 3) == n))) {
                     None
                 } else {
-                    make_replayacc(
-                        al_at(mr, 0),
-                        al_at(mr, 1),
-                        al_at(mr, 2),
-                        replayacc_log(acc),
-                        replayacc_last_idx(acc)
-                    )
+                    let nt = al_at(mr, 0);
+                    let nv = al_at(mr, 1);
+                    let nvs = al_at(mr, 2);
+                    let ct = replayacc_term(acc);
+                    let cv = replayacc_voted_for(acc);
+                    if (nt < ct) {
+                        acc
+                    } else if (nt > ct) {
+                        make_replayacc(nt, nv, nvs, replayacc_log(acc), replayacc_last_idx(acc))
+                    } else {
+                        make_replayacc(
+                            ct,
+                            (if cv.is_none() { nv } else { cv }),
+                            nvs,
+                            replayacc_log(acc),
+                            replayacc_last_idx(acc)
+                        )
+                    }
                 }
             } else if (typ == 2) {
                 if (n < 5) {

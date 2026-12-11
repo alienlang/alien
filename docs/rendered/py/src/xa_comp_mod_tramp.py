@@ -2310,6 +2310,11 @@ def xa_air_m4b_tramp_shani_only_ir(acc):
         lea_rip(8, "m4b_shani_shuf"),
         movdqu_xm(8, 8, 0),
         lea_rip(8, "m4b_shani_k32"),
+        movdqu_xm(11, 8, 0),
+        movdqu_xm(12, 8, 16),
+        movdqu_xm(13, 8, 32),
+        movdqu_xm(14, 8, 48),
+        align16(),
         label(".Lm4b_shani_blk_lp"),
         xa_rt_act_emit_shani_64rounds_onto,
         add_ri(6, 64),
@@ -2334,6 +2339,10 @@ def xa_air_m4b_tramp_shani_only_ir(acc):
         pxor_xx(8, 8),
         pxor_xx(9, 9),
         pxor_xx(10, 10),
+        pxor_xx(11, 11),
+        pxor_xx(12, 12),
+        pxor_xx(13, 13),
+        pxor_xx(14, 14),
         label(".Lm4b_shani_ret"),
         ret()
     )

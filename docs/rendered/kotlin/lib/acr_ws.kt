@@ -13,6 +13,8 @@ object AcrWs {
 
     // import acr_ws_wire as wire
 
+    // import http1_lex as h1x
+
     // Configuration options for WebSocket servers, upgrades, and clients.
     // max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
     data class WsOpts(
@@ -865,10 +867,10 @@ object AcrWs {
         }
     }
 
-    // Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+    // Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
     private fun wsValidHostP(host: String): Boolean {
         val trimmed = Wire.trimOws(host)
-        return (trimmed.size > 0L && trimmed == host && Wire.wireAtomP(trimmed) != null)
+        return (trimmed.size > 0L && trimmed == host && H1x.validHostValueP(trimmed) != null)
     }
 
     // Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
@@ -1092,7 +1094,7 @@ object AcrWs {
         return wsUpgradeImpl(fd, opts, null)
     }
 
-    // Validate HTTP/1.1 101 Switching Protocols response status line.
+    // Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
     private fun wsStatus101P(line: String): Boolean {
         val sp1 = bytesFindByte(line, 0L, 32L)
         if (sp1 <= 0L) {
@@ -1101,7 +1103,9 @@ object AcrWs {
             val ver = sub(line, 0L, sp1)
             val sp2 = bytesFindByte(line, sp1 + 1L, 32L)
             val code = if (sp2 >= 0L) sub(line, sp1 + 1L, sp2) else sub(line, sp1 + 1L, line.length)
-            return (ver == "HTTP/1.1" && code == "101")
+            return (ver == "HTTP/1.1" &&
+                code == "101" &&
+                (sp2 < 0L || H1x.allFieldBytesLoop(line, sp2 + 1L, line.length) != null))
         }
     }
 

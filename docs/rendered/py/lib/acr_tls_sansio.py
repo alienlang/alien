@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 13 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 16 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -8,7 +8,7 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 
 # module acr_tls_sansio
 
-# export: acr-tls-sansio-port-v2, acr-tls-sansio-port-v2-with-fixture, acr-tls-sansio-self-test-p, acr-tls-sansio-pubkey-pin, acr-tls-sansio-build-server-flight
+# export: acr-tls-sansio-port-v2, acr-tls-sansio-port-v2-mtls, acr-tls-sansio-port-v2-with-fixture, acr-tls-sansio-port-v2-with-fixture-mtls, acr-tls-sansio-make-client-cred, acr-tls-sansio-self-test-p, acr-tls-sansio-pubkey-pin, acr-tls-sansio-build-server-flight
 
 import result as res
 
@@ -165,8 +165,12 @@ def acr_tls_sansio__map_step_outcome(step: core.Sansiostep, orig_ctx: tls.Tlscry
     else:
         return None
 
-# Construct a live affine TlsSansIoPortV2 provider backed by explicit self-test flight & pin fixtures.
-def acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture(hs_rec: str, pin: str) -> tls.Tlssansioportv2:
+# Construct an opt-in Ed25519 mTLS client credential (leaf DER + 32-byte seed) for TlsSansIoPortV2.
+def acr_tls_sansio__acr_tls_sansio_make_client_cred(cert_der: str, ed25519_seed32: str) -> core.Sansioclientcred:
+    return core.make_sansioclientcred(cert_der, ed25519_seed32)
+
+# Construct a live affine TlsSansIoPortV2 provider with explicit self-test fixtures and optional mTLS client cred.
+def acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture_mtls(hs_rec: str, pin: str, cred: core.Sansioclientcred | None) -> tls.Tlssansioportv2:
     init_fn = (lambda cfg, seed32, out_sp, out_cap: (
         lambda cap:
             (lambda __xar_m: (
@@ -190,9 +194,10 @@ def acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture(hs_rec: str, pin: str) -
     )(acr_tls_sansio__eff_out_cap(out_sp, out_cap)))
     hs_fn = (lambda ctx, cfg, rec, iv, out_sp, out_cap: (
         lambda cap:
-            acr_tls_sansio__map_step_outcome(core.sansio_on_hs_record(
+            acr_tls_sansio__map_step_outcome(core.sansio_on_hs_record_mtls(
                 acr_tls_sansio__to_core_ctx(ctx),
                 acr_tls_sansio__to_core_cfg(cfg),
+                cred,
                 rec,
                 abi.nettimeinterval_quality(iv),
                 abi.nettimeinterval_lo_ms(iv),
@@ -233,11 +238,19 @@ def acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture(hs_rec: str, pin: str) -
         pin
     )
 
+# Construct a live affine TlsSansIoPortV2 provider backed by explicit self-test flight & pin fixtures.
+def acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture(hs_rec: str, pin: str) -> tls.Tlssansioportv2:
+    return acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture_mtls(hs_rec, pin, None)
+
+# Construct the production live affine TlsSansIoPortV2 provider with opt-in Ed25519 mTLS client auth.
+def acr_tls_sansio__acr_tls_sansio_port_v2_mtls(cred: core.Sansioclientcred | None) -> tls.Tlssansioportv2:
+    fx = core.sansio_self_test_fixture()
+    return acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture_mtls(tail(fx), head(fx), cred)
+
 # Construct the production crypto-owned live affine TlsSansIoPortV2 provider with its
 # deterministic RFC 8446 + X25519MLKEM768 boot self-test transcript and AOSN1-PK-V1 pin.
 def acr_tls_sansio__acr_tls_sansio_port_v2() -> tls.Tlssansioportv2:
-    fx = core.sansio_self_test_fixture()
-    return acr_tls_sansio__acr_tls_sansio_port_v2_with_fixture(tail(fx), head(fx))
+    return acr_tls_sansio__acr_tls_sansio_port_v2_mtls(None)
 
 # Run os_net_tls_native's mandatory boot-time qualification gate against acr-tls-sansio-port-v2.
 def acr_tls_sansio__acr_tls_sansio_self_test_p() -> bool:

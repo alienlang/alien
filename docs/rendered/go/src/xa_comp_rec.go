@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 251 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 252 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2640,29 +2640,28 @@ func xaCwhApplyDefs(defs any, sqs any, eh any, acc any) any {
 	}
 }
 
-// Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+// Parameter specs with `(kind map)` / `(kind list)` added for verified record / proper-list hypotheses.
 func xaCwhMapFacts(ps any, hs any, acc any) any {
 	if (!pairp(ps)) {
 		return reverse(acc)
 	} else {
 		p := alHead(ps)
 		f0 := func() any { if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return nth(2, p) }; return nil }()
-		mf := []any{"kind", "map"}
-		recP := alAnd(
-			pairp(hs),
-			func() any {
-				return alAnd(
-					xaRecCwKP(alHead(hs)),
-					func() any {
-						return (pairp(p) && pairp(alTail(p)) && (!(alTruthy(xaAirH2lBceMemFactP(mf, f0)))))
-					},
-				)
-			},
-		)
+		h := func() any { if pairp(hs) { return alHead(hs) }; return nil }()
+		nf := func() any {
+			if alTruthy(xaRecCwKP(h)) {
+				return []any{"kind", "map"}
+			} else if alEqual(h, "plist") {
+				return []any{"kind", "list"}
+			} else {
+				return nil
+			}
+		}()
+		addP := ((!(nf == nil)) && pairp(p) && pairp(alTail(p)) && (!(alTruthy(xaAirH2lBceMemFactP(nf, f0)))))
 		return xaCwhMapFacts(
 			alTail(ps),
 			func() any { if pairp(hs) { return alTail(hs) }; return nil }(),
-			alCons(func() any { if alTruthy(recP) { return []any{nth(0, p), nth(1, p), alCons(mf, f0)} }; return p }(), acc),
+			alCons(func() any { if alTruthy(addP) { return []any{nth(0, p), nth(1, p), alCons(nf, f0)} }; return p }(), acc),
 		)
 	}
 }
@@ -5457,6 +5456,13 @@ func xaAirOptLFnsPreLoop(fns any, acc any) any {
 	}
 }
 
+// Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+func xaAirPtwPostFnsData(fns any, modData any) any {
+	fns1 := xaAirIpaLenRangeLMod(fns, modData)
+	fns2 := xaAirIpaSvnmPromoteX64(fns1)
+	return xaAirPtwPostFns(fns2, nil)
+}
+
 func xaAirPtwPostFns(fns any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
@@ -5794,7 +5800,7 @@ func xaAirOptLMatchSar3Add(a0 any, defM any, valtbl any, blocks any) any {
 				alEq(xaAirVOpTag(nth(1, ds)), alSym("var"))) {
 				xnm := xaAirVOpArg1(nth(1, ds))
 				ent := alGet(valtbl, xnm)
-				dty := func() any { if (pairp(ent) && (!(nth(0, ent) == nil))) { return alStr(nth(0, ent)) }; return "" }()
+				dty := func() any { if (pairp(ent) && (!(nth(1, ent) == nil))) { return alStr(nth(1, ent)) }; return "" }()
 				dop := func() any { if (pairp(ent) && (!(nth(5, ent) == nil))) { return alStr(nth(5, ent)) }; return "" }()
 				site := func() any { if (alEqual(dty, "i64") && (alEqual(dop, "l.sext") || alEqual(dop, "l.zext"))) { return xaAirOptLicmSite(xnm, valtbl, blocks) }; return nil }()
 				sargs := func() any { if ((!(site == nil)) && (!(nth(1, site) == nil))) { return xaAirInstArgs(nth(1, site)) }; return nil }()

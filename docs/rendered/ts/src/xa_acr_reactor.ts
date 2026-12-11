@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 41 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41,6 +41,75 @@ export function xaAcrReactorConcat(groups: unknown): unknown {
   return reverse(xaAcrReactorConcatRev(groups, null));
 }
 
+/** Append n cache lines (n * 8 zero quads) onto reversed static .data accumulator acc. */
+// local
+function xaAcrReactorZeroLines(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaAcrReactorZeroLines((n - 1n), xaAsm(
+      acc,
+      quadData(0n),
+      quadData(0n),
+      quadData(0n),
+      quadData(0n),
+      quadData(0n),
+      quadData(0n),
+      quadData(0n),
+      quadData(0n)
+    ));
+  }
+}
+
+/** Append the trailing reactor data globals (handle table, control queue, pins, UDP cache, shutdown state) onto acc. */
+// local
+function xaAcrReactorDataTailIr(acc: unknown): unknown {
+  return xaAsm(
+    acc,
+    label("acr_tcp_fd_tbl"),
+    quadData(0n),
+    label("acr_tcp_fd_hi"),
+    quadData(0n),
+    label("acr_node_listen_claimed"),
+    quadData(0n),
+    label("acr_ctrl_inited"),
+    quadData(0n),
+    label("acr_ctrl_init_lock"),
+    quadData(0n),
+    label("acr_ctrl_q_lock"),
+    quadData(0n),
+    label("acr_ctrl_q_head"),
+    quadData(0n),
+    label("acr_ctrl_q_tail"),
+    quadData(0n),
+    label("acr_ctrl_q_futex"),
+    quadData(0n),
+    label("acr_ctrl_q_len"),
+    quadData(0n),
+    label("acr_ctrl_fl_lock"),
+    quadData(0n),
+    label("acr_ctrl_fl_head"),
+    quadData(0n),
+    label("acr_tcp_rbufs"),
+    quadData(0n),
+    label("acr_tcp_fd_pins"),
+    quadData(0n),
+    label("acr_tcp_fd_pins_raw"),
+    quadData(0n),
+    label("acr_udp_batch_cache"),
+    quadData(0n),
+    quadData(0n),
+    quadData(0n),
+    quadData(0n),
+    label("acr_shutdown_pending"),
+    quadData(0n),
+    label("acr_shutdown_armed"),
+    quadData(0n),
+    label("acr_shutdown_lock"),
+    quadData(0n)
+  );
+}
+
 /** Emit forward normalized static .data IR for reactor state, 8 unix-* closures, and 2 node closures. */
 export function xaAcrReactorDataIr(): unknown {
   return reverse(
@@ -68,121 +137,20 @@ export function xaAcrReactorDataIr(): unknown {
         quadData(0n),
         label("acr_tcp_fd_lock"),
         quadData(0n),
-        label("acr_tcp_fd_locks"),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        label("acr_tcp_fd_tbl"),
-        quadData(0n),
-        label("acr_node_listen_claimed"),
-        quadData(0n),
-        label("acr_ctrl_inited"),
-        quadData(0n),
-        label("acr_ctrl_init_lock"),
-        quadData(0n),
-        label("acr_ctrl_q_lock"),
-        quadData(0n),
-        label("acr_ctrl_q_head"),
-        quadData(0n),
-        label("acr_ctrl_q_tail"),
-        quadData(0n),
-        label("acr_ctrl_q_futex"),
-        quadData(0n),
-        label("acr_ctrl_q_len"),
-        quadData(0n),
-        label("acr_ctrl_fl_lock"),
-        quadData(0n),
-        label("acr_ctrl_fl_head"),
-        quadData(0n),
-        label("acr_tcp_rbufs"),
-        quadData(0n),
-        label("acr_tcp_fd_pins"),
-        quadData(0n),
-        label("acr_tcp_fd_pins_raw"),
-        quadData(0n),
-        label("acr_udp_batch_cache"),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        quadData(0n),
-        label("acr_shutdown_pending"),
-        quadData(0n),
-        label("acr_shutdown_armed"),
-        quadData(0n),
-        label("acr_shutdown_lock"),
-        quadData(0n)
+        label("acr_tcp_fd_locks")
       );
-      const __th_2 = xaRtDataBclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1n, __th_1);
-      const __th_3 = xaRtDataBclo("rt_acr_clo_unix_connect", "rt_acr_unix_connect", 1n, __th_2);
-      const __th_4 = xaRtDataBclo("rt_acr_clo_unix_accept", "rt_acr_unix_accept", 1n, __th_3);
-      const __th_5 = xaRtDataBclo("rt_acr_clo_unix_read_line", "rt_acr_unix_read_line", 1n, __th_4);
-      const __th_6 = xaRtDataBclo("rt_acr_clo_unix_read_line_bounded", "rt_acr_unix_read_line_bounded", 3n, __th_5);
-      const __th_7 = xaRtDataBclo("rt_acr_clo_unix_write", "rt_acr_unix_write", 2n, __th_6);
-      const __th_8 = xaRtDataBclo("rt_acr_clo_unix_write_bounded", "rt_acr_unix_write_bounded", 3n, __th_7);
-      const __th_9 = xaRtDataBclo("rt_acr_clo_unix_close", "rt_acr_unix_close", 1n, __th_8);
-      const __th_10 = xaRtDataBclo("rt_acr_clo_node_listen", "rt_acr_node_listen", 2n, __th_9);
-      return xaRtDataBclo("rt_acr_clo_node_connect", "rt_acr_node_connect", 3n, __th_10);
+      const __th_2 = xaAcrReactorZeroLines(64n, __th_1);
+      const __th_3 = xaAcrReactorDataTailIr(__th_2);
+      const __th_4 = xaRtDataBclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1n, __th_3);
+      const __th_5 = xaRtDataBclo("rt_acr_clo_unix_connect", "rt_acr_unix_connect", 1n, __th_4);
+      const __th_6 = xaRtDataBclo("rt_acr_clo_unix_accept", "rt_acr_unix_accept", 1n, __th_5);
+      const __th_7 = xaRtDataBclo("rt_acr_clo_unix_read_line", "rt_acr_unix_read_line", 1n, __th_6);
+      const __th_8 = xaRtDataBclo("rt_acr_clo_unix_read_line_bounded", "rt_acr_unix_read_line_bounded", 3n, __th_7);
+      const __th_9 = xaRtDataBclo("rt_acr_clo_unix_write", "rt_acr_unix_write", 2n, __th_8);
+      const __th_10 = xaRtDataBclo("rt_acr_clo_unix_write_bounded", "rt_acr_unix_write_bounded", 3n, __th_9);
+      const __th_11 = xaRtDataBclo("rt_acr_clo_unix_close", "rt_acr_unix_close", 1n, __th_10);
+      const __th_12 = xaRtDataBclo("rt_acr_clo_node_listen", "rt_acr_node_listen", 2n, __th_11);
+      return xaRtDataBclo("rt_acr_clo_node_connect", "rt_acr_node_connect", 3n, __th_12);
     })()
   );
 }
@@ -202,6 +170,7 @@ export function xaAcrReactorDataLabels(): unknown {
     "acr_tcp_fd_lock",
     "acr_tcp_fd_locks",
     "acr_tcp_fd_tbl",
+    "acr_tcp_fd_hi",
     "acr_node_listen_claimed",
     "acr_ctrl_inited",
     "acr_ctrl_init_lock",

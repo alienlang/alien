@@ -3970,7 +3970,25 @@ xar_cpp_render_compound_call(Expr, Hn, Args, N, Env, Stbl) ->
             (Hn =:= "match") orelse
             (Hn =:= "recv-match") orelse
             (Hn =:= "setq") orelse
-            (Hn =:= "while")))(xar_cpp_render_iife(Expr, Env, Stbl)),
+            (Hn =:= "while")))(case ((Hn =:= "setq") andalso
+            (not ((xar_proper_list_len(Args) =:= 2) andalso is_atom(al_car(Args))))) of
+            true -> "nullptr";
+            false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
+                (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))))) of
+                true -> "nullptr";
+                false -> case (((Hn =:= "let") orelse
+                        (Hn =:= "par-let") orelse
+                        (Hn =:= "let*") orelse
+                        (Hn =:= "case") orelse
+                        (Hn =:= "match") orelse
+                        (Hn =:= "recv-match") orelse
+                        (Hn =:= "while")) andalso
+                    (not (is_list(Args) andalso Args =/= []))) of
+                    true -> "nullptr";
+                    false -> xar_cpp_render_iife(Expr, Env, Stbl)
+                end
+            end
+        end),
         (xar_t21a_call_p(Hn, Env, Stbl))(xar_t21a_cpp_call(Hn, Args, Env, Stbl)),
         (xar_adt_ctor_head_p(Hn, Env, Stbl))(xar_cpp_render_adt_lit(Hn, Args, Env, Stbl)),
         t(

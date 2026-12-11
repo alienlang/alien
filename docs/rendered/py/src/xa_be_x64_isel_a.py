@@ -1826,44 +1826,62 @@ def xa_be_x64_emit_idx_addr_clean(areg, op_base, op_idx, op_sc, op_disp, loc_map
         )
     )
     disp_val = (0 if (op_disp is None) else (xa_air_v_op_arg1(op_disp) if al_truthy(disp_imm_ok) else 0))
-    forb0 = ([areg, bg] if (bg >= 0) else [areg])
-    forb1 = (cons(sg, forb0) if (sg >= 0) else forb0)
-    forb = (cons(dg, forb1) if (dg >= 0) else forb1)
-    t0 = xa_be_x64_pick_gpr_temp(forb)
-    tmp1 = xa_be_x64_fr_tmp1(fr)
-    st0 = xa_be_x64_emit([3, 5, tmp1, t0], st)
-    st1 = xa_be_x64_load_op_gpr(op_idx, t0, loc_map, vmap, fr, None, data_map, st0)
-    st2 = (st1 if al_num_eq(sc_val, 1) else (xa_be_x64_emit([34, t0, 1], st1) if al_num_eq(sc_val, 2) else (xa_be_x64_emit([34, t0, 2], st1) if al_num_eq(sc_val, 4) else (xa_be_x64_emit([34, t0, 3], st1) if al_num_eq(sc_val, 8) else (xa_be_x64_emit([77, t0, t0, sc_val], st1) if ((sc_val >= 0) and al_truthy(xa_be_x64_i32_fits(sc_val))) else (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    xa_be_x64_emit([37, t0, 11], __th_2)
-            )(xa_be_x64_load_op_gpr(op_sc, 11, loc_map, vmap, fr, None, data_map, __th_1))
-    )(st1))))))
-    st3 = (
+    lsc = (0 if al_num_eq(sc_val, 1) else (1 if al_num_eq(sc_val, 2) else (2 if al_num_eq(sc_val, 4) else (3 if al_num_eq(sc_val, 8) else -1))))
+    use_r11_t0 = (
         (
+            ((disp_imm_ok if al_truthy(xa_be_x64_i32_fits(sc_val)) else None) if (sc_val >= 0) else None)
+            if (not al_num_eq(bg, 11))
+            else None
+        )
+        if (not al_num_eq(areg, 11))
+        else None
+    )
+    if ((bg >= 0) and (not al_num_eq(bg, 11)) and (lsc >= 0) and al_truthy(disp_imm_ok)):
+        __th_1 = st
+        __th_2 = xa_be_x64_load_op_gpr(op_idx, 11, loc_map, vmap, fr, None, data_map, __th_1)
+        return xa_be_x64_emit([148, areg, bg, 11, lsc, disp_val], __th_2)
+    else:
+        forb0 = ([areg, bg] if (bg >= 0) else [areg])
+        forb1 = (cons(sg, forb0) if (sg >= 0) else forb0)
+        forb = (cons(dg, forb1) if (dg >= 0) else forb1)
+        t0 = (11 if al_truthy(use_r11_t0) else xa_be_x64_pick_gpr_temp(forb))
+        tmp1 = xa_be_x64_fr_tmp1(fr)
+        st0 = (st if al_truthy(use_r11_t0) else xa_be_x64_emit([3, 5, tmp1, t0], st))
+        st1 = xa_be_x64_load_op_gpr(op_idx, t0, loc_map, vmap, fr, None, data_map, st0)
+        st2 = (st1 if al_num_eq(sc_val, 1) else (xa_be_x64_emit([34, t0, 1], st1) if al_num_eq(sc_val, 2) else (xa_be_x64_emit([34, t0, 2], st1) if al_num_eq(sc_val, 4) else (xa_be_x64_emit([34, t0, 3], st1) if al_num_eq(sc_val, 8) else (xa_be_x64_emit([77, t0, t0, sc_val], st1) if ((sc_val >= 0) and al_truthy(xa_be_x64_i32_fits(sc_val))) else (
             lambda __th_1:
                 (
                     lambda __th_2:
-                        xa_be_x64_emit([23, t0, 11], __th_2)
-                )(xa_be_x64_load_op_gpr(op_disp, 11, loc_map, vmap, fr, None, data_map, __th_1))
-        )(st2)
-        if ((not (op_disp is None)) and (not al_truthy(disp_imm_ok)))
-        else st2
-    )
-    st4 = (
-        lambda __th_1:
+                        xa_be_x64_emit([37, t0, 11], __th_2)
+                )(xa_be_x64_load_op_gpr(op_sc, 11, loc_map, vmap, fr, None, data_map, __th_1))
+        )(st1))))))
+        st3 = (
             (
-                lambda __th_2:
-                    xa_be_x64_emit([23, areg, t0], __th_2)
-            )(xa_be_x64_load_op_gpr(op_base, areg, loc_map, vmap, fr, None, data_map, __th_1))
-    )(st3)
-    st5 = (
-        xa_be_x64_emit([11, areg, disp_val], st4)
-        if (al_truthy(disp_imm_ok) and (not al_num_eq(disp_val, 0)))
-        else st4
-    )
-    return xa_be_x64_emit([2, t0, 5, tmp1], st5)
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            xa_be_x64_emit([23, t0, 11], __th_2)
+                    )(xa_be_x64_load_op_gpr(op_disp, 11, loc_map, vmap, fr, None, data_map, __th_1))
+            )(st2)
+            if ((not (op_disp is None)) and (not al_truthy(disp_imm_ok)))
+            else st2
+        )
+        st4 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_x64_emit([23, areg, t0], __th_2)
+                )(xa_be_x64_load_op_gpr(op_base, areg, loc_map, vmap, fr, None, data_map, __th_1))
+        )(st3)
+        st5 = (
+            xa_be_x64_emit([11, areg, disp_val], st4)
+            if (al_truthy(disp_imm_ok) and (not al_num_eq(disp_val, 0)))
+            else st4
+        )
+        if al_truthy(use_r11_t0):
+            return st5
+        else:
+            return xa_be_x64_emit([2, t0, 5, tmp1], st5)
 
 # Extract an optional disp32 displacement for x86-64 SIB addressing, or nil if dynamic/out-of-range.
 def xa_be_x64_sib_disp_val(op_disp):

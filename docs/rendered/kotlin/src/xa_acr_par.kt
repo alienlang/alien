@@ -1176,7 +1176,7 @@ private fun xaAcrParMapAbi(): Any? {
                             listOf(
                                 "nc1",
                                 "i64",
-                                listOf("if", listOf("<", "nc0", 2L), 2L, listOf("if", listOf(">", "nc0", 64L), 64L, "nc0"))
+                                listOf("if", listOf("<", "nc0", 2L), 2L, listOf("if", listOf(">", "nc0", 256L), 256L, "nc0"))
                             ),
                             listOf("nchunks", "i64", listOf("if", listOf(">", "nc1", "n"), "n", "nc1")),
                             listOf("cfuts", "val", listOf("call", "rt_w2p_alloc_vec_nil", "nchunks")),
@@ -1792,7 +1792,7 @@ private fun xaAcrParFoldPar(): Any? {
                             "if",
                             listOf("<", "max_g0", 2L),
                             2L,
-                            listOf("if", listOf(">", "max_g0", 64L), 64L, "max_g0")
+                            listOf("if", listOf(">", "max_g0", 256L), 256L, "max_g0")
                         )
                     ),
                     listOf("k0", "i64", listOf("shr", "n", 5L)),
@@ -2448,7 +2448,7 @@ private fun xaAcrParRunAbi(): Any? {
                                     "if",
                                     listOf("<", "max_dir0", 16L),
                                     16L,
-                                    listOf("if", listOf(">", "max_dir0", 64L), 64L, "max_dir0")
+                                    listOf("if", listOf(">", "max_dir0", 256L), 256L, "max_dir0")
                                 )
                             )
                         ),

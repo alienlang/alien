@@ -464,9 +464,19 @@ func swimRelayCap() int64 {
 	return 64
 }
 
-// DEAD records are retired once dead for 20x the configured suspicion timeout.
+// DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
 func swimDeadRetentionNs(cfg SwimConfig) int64 {
-	return alWrap((alWrap((20 * swimconfigSuspectTimeoutMs(cfg))) * 1000000))
+	ms0 := swimconfigSuspectTimeoutMs(cfg)
+	ms := func() any {
+		if (ms0 <= 0) {
+			return 0
+		} else if (ms0 > 2882303761) {
+			return 2882303761
+		} else {
+			return ms0
+		}
+	}()
+	return alWrap((alWrap((20 * ms)) * 1000000))
 }
 
 // Return default SWIM protocol timings suitable for local and emulated clusters.
@@ -613,10 +623,16 @@ func statusRank(st SwimStatus) int64 {
 	}
 }
 
-// Convert milliseconds to nanoseconds.
+// Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
 // local
 func msToNs(ms int64) int64 {
-	return alWrap((ms * 1000000))
+	if (ms <= 0) {
+		return 0
+	} else if (ms > 57646075230) {
+		return 57646075230000000
+	} else {
+		return alWrap((ms * 1000000))
+	}
 }
 
 // Return the minimum of two fixnums.

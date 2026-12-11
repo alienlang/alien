@@ -777,7 +777,7 @@ func xarGoRenderRecvMatchStmt(clauses any, mode any, lvl any, env any, stbl any,
 // Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode, wrapping
 // non-tail binding blocks in `{ ... }` so sequential `let`/`let*` bindings never redeclare Go locals.
 func xarGoRenderStmts(stmts any, mode any, lvl any, env any, stbl any, multiRet any, acc any) any {
-	if (stmts == nil) {
+	if (!pairp(stmts)) {
 		return bytesConcat(reverse(alCons(xarGoEmitPass(mode, lvl, multiRet), acc)))
 	} else {
 		cur := alHead(stmts)
@@ -1791,7 +1791,7 @@ func xarGoFmtTparamsUse(tvars any) any {
 
 // Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields.
 func xarGoPrepStructFields(fields any, env any, stbl any, kw any, slow any, tpset any, accFn any, accPn any, accT any, seenF any) (any, any, any) {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return reverse(accFn), reverse(accPn), reverse(accT)
 	} else {
 		fsym, hasTy, ty := xarSplitTypedItem(alHead(fields))

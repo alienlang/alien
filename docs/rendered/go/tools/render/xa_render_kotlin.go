@@ -679,7 +679,7 @@ func xarKtPrimVecType(hn string) string {
 
 // Translate a list of Alien type expressions into Kotlin type strings.
 func xarKtRenderTypeList(tys any, kw any, env any, stbl any, tpset any, acc any) any {
-	if (tys == nil) {
+	if (!pairp(tys)) {
 		return reverse(acc)
 	} else {
 		return xarKtRenderTypeList(
@@ -1253,7 +1253,7 @@ func xarKtRenderInfixArg(arg any, env any, stbl any) string {
 // Render a list of infix operands in Kotlin with precedence-safe parenthesization.
 // local
 func xarKtRenderInfixArgs(xs any, env any, stbl any, acc any) any {
-	if (xs == nil) {
+	if (!pairp(xs)) {
 		return reverse(acc)
 	} else {
 		return xarKtRenderInfixArgs(

@@ -1061,7 +1061,7 @@ fn xa_acr_lib_thread_routines() -> Val {
                                 vec![sym("=="), sym("tab"), 0],
                                 vec![
                                     sym("progn"),
-                                    vec![sym("set!"), sym("tab"), vec![sym("call"), "rt_pal_mmap_anon_raw", 4096]],
+                                    vec![sym("set!"), sym("tab"), vec![sym("call"), "rt_pal_mmap_anon_raw", 8192]],
                                     vec![
                                         sym("if"),
                                         vec![sym("or"), vec![sym("<="), sym("tab"), 0], vec![sym("u>"), sym("tab"), -4096]],
@@ -1072,7 +1072,7 @@ fn xa_acr_lib_thread_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym(">="), sym("n"), 256],
+                                vec![sym(">="), sym("n"), 512],
                                 vec![sym("progn"), vec![sym("call-void"), "rt_spin_unlock", sym("lk")], vec![sym("ret"), -11]]
                             ],
                             vec![
@@ -1798,17 +1798,17 @@ fn xa_acr_lib_free_reactor_routines() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("!="), sym("fst"), 0],
-                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("fst"), 4194304]
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("fst"), 67108864]
                 ],
                 vec![
                     sym("if"),
                     vec![sym("!="), sym("rbufs"), 0],
-                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840]
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 50200576]
                 ],
                 vec![
                     sym("if"),
                     vec![sym("!="), sym("pins"), 0],
-                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 4096]
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 16384]
                 ],
                 vec![
                     sym("let"),
@@ -1847,10 +1847,22 @@ fn xa_acr_lib_free_reactor_routines() -> Val {
                     sym("if"),
                     vec![sym("!="), sym("tbl"), 0],
                     vec![
-                        sym("progn"),
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("hi0"),
+                                sym("i64"),
+                                vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_hi"]], 0]
+                            ],
+                            vec![
+                                sym("hi"),
+                                sym("i64"),
+                                vec![sym("if"), vec![sym("u>"), sym("hi0"), 1048576], 1048576, sym("hi0")]
+                            ]
+                        ],
                         vec![
                             sym("while"),
-                            vec![sym("<"), sym("i"), 4096],
+                            vec![sym("<"), sym("i"), sym("hi")],
                             vec![
                                 sym("let*"),
                                 vec![
@@ -1858,7 +1870,7 @@ fn xa_acr_lib_free_reactor_routines() -> Val {
                                     vec![
                                         sym("fd1"),
                                         sym("i64"),
-                                        vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("slot")], 8], 131071]
+                                        vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("slot")], 8], 2097151]
                                     ]
                                 ],
                                 vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("slot")],
@@ -1870,7 +1882,7 @@ fn xa_acr_lib_free_reactor_routines() -> Val {
                             ],
                             vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                         ],
-                        vec![sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 262144]
+                        vec![sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 67108864]
                     ]
                 ],
                 vec![sym("call-void"), "rt_acr_upb_stg_drain"],
@@ -1927,6 +1939,13 @@ fn xa_acr_lib_free_reactor_routines() -> Val {
                     sym("store-rel"),
                     sym("i64"),
                     vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_hi"]],
                     0,
                     0
                 ],
@@ -2272,7 +2291,7 @@ fn xa_acr_lib_free_sched_routines() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("!="), sym("tab"), 0],
-                        vec![sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 4096]
+                        vec![sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 8192]
                     ]
                 ],
                 vec![sym("call-void"), "rt_acr_msg_pool_drain"],
@@ -2297,6 +2316,7 @@ fn xa_acr_lib_gate_routines() -> Val {
             vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("sym-addr"), "acr_cblk_free"], 32],
             vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("sym-addr"), "acr_cblk_batches"], 32],
             vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("sym-addr"), "acr_dimg_hints"], 64],
+            vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("sym-addr"), "acr_sleep_bits"], 32],
             vec![
                 sym("store-rel"),
                 sym("i64"),

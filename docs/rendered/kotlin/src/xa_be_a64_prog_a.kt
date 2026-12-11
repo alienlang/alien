@@ -245,7 +245,22 @@ private fun xaBeA64RtDataHwTailOpts(tgtDesc: Any?, minos: Any?, shaniP: Any?): A
             listOf("lbl", "rt_has_sha_ni"),
             listOf("u64", if (appleP != null) 1L else 0L),
             listOf("lbl", "rt_has_sse42"),
-            listOf("u64", if (crc32P != null) 1L else 2L)
+            listOf(
+                "u64",
+                run {
+                    when {
+                        crc32P != null -> {
+                            1L
+                        }
+                        (tgtDesc != null && xaTgtLinuxKernelP(tgtDesc) != null) -> {
+                            0L
+                        }
+                        else -> {
+                            2L
+                        }
+                    }
+                }
+            )
         ),
         xaAppendFast(
             run {

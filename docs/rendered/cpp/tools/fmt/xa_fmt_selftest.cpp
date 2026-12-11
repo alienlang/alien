@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 49 fns, 0 structs | 45 effectful]
+// [Alien pure view (cpp) | 50 fns, 0 structs | 46 effectful]
 // effects: sys-exec=21
 
 #include <any>
@@ -3165,6 +3165,20 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   );
 }
 
+/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+// local
+// effects: (!io !fs-ro !try)
+[[nodiscard]] AlVal xaf_st_io_errors() {
+  const auto [ok_dir, msg_dir] = xaf_read_source_safe("/tmp");
+  const auto [ok_miss, msg_miss] = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln");
+  const auto ok = (al_is_null(ok_dir) &&
+    (al_string_find(msg_dir, "directory", int64_t{0}) >= int64_t{0}) &&
+    al_is_null(ok_miss) &&
+    (al_string_find(msg_miss, "not found", int64_t{0}) >= int64_t{0}));
+  (void)(al_print(al_cat((al_truthy(ok) ? "  [PASS] " : "[FAIL] "), "io-errors-clean-no-backtrace")));
+  return ok;
+}
+
 /// Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // effects: (!io !fs !exec !try)
 [[nodiscard]] AlVal xaf_run_self_test() {
@@ -3174,6 +3188,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     xaf_st_core_reader(),
     xaf_st_indent_canon(),
     xaf_st_splice_literals(),
+    xaf_st_io_errors(),
     xaf_st_atomic_guards(),
     xaf_st_shebang_eof_stdout(),
     xaf_st_cli_discovery_modes(),

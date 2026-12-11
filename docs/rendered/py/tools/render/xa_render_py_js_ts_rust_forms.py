@@ -1215,7 +1215,7 @@ def xar_render_stmt_catch_return(args, mode, lvl: int, env, stbl, lang: str, acc
 
 # Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 def xar_render_stmts(stmts, mode, lvl, env, stbl, lang, acc):
-    if (stmts is None):
+    if (not pairp(stmts)):
         return bytes_concat(reverse(cons(xar_emit_pass(mode, lvl, lang), acc)))
     else:
         cur = head(stmts)
@@ -1886,7 +1886,7 @@ def xar_render_defun_env(form, is_local, env0, stbl, lang):
 # Sanitize struct/variant field names and render their optional gradual types within the active
 # scope.
 def xar_prep_struct_fields_in(fields, env, stbl, lang, kw, acc_n, acc_t):
-    if (fields is None):
+    if (not pairp(fields)):
         return (reverse(acc_n), reverse(acc_t))
     else:
         fsym, has_ty, ty = xar_split_typed_item(head(fields))

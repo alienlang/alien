@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 29 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -21,18 +21,53 @@ func xaAirRtW1r5PushU32(w any, acc any) any {
 	return alCons((alShr(w, 24) & 255), alCons((alShr(w, 16) & 255), alCons((alShr(w, 8) & 255), alCons((w & 255), acc))))
 }
 
-// Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0).
+// Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table.
+// local
+func xaAirRtW1r5N2zOne(nat any) any {
+	r := alShr(nat, 3)
+	c := (nat & 7)
+	s := alWrap((r + c))
+	if (s <= 7) {
+		tri := alShr(alWrap((s * alWrap((s + 1)))), 1)
+		if ((s & 1) == 0) {
+			return alWrap((tri + c))
+		} else {
+			return alWrap((tri + r))
+		}
+	} else {
+		s2 := alWrap((14 - s))
+		tri := alWrap((64 - alShr(alWrap((alWrap((s2 + 1)) * alWrap((s2 + 2)))), 1)))
+		if ((s & 1) == 0) {
+			return alWrap((tri + alWrap((c - alWrap((s - 7))))))
+		} else {
+			return alWrap((tri + alWrap((r - alWrap((s - 7))))))
+		}
+	}
+}
+
+// Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip).
+// local
+func xaAirRtW1r5N2zLoop(i any, acc any) any {
+	if (i >= 64) {
+		return reverse(acc)
+	} else {
+		return xaAirRtW1r5N2zLoop(alWrap((i + 1)), alCons(xaAirRtW1r5N2zOne(i), acc))
+	}
+}
+
+// Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+// followed by 64-byte nat->zz lookup table at byte offset 1024.
 // local
 func xaAirRtW1r5QrecipLoop(q any, acc any) any {
 	if (q >= 256) {
-		return reverse(acc)
+		return xaAirRtW1r5N2zLoop(0, acc)
 	} else {
 		r := func() any { if (q == 0) { return 0 }; return alDiv(alWrap((16777215 + q)), q) }()
 		return xaAirRtW1r5QrecipLoop(alWrap((q + 1)), xaAirRtW1r5PushU32(r, acc))
 	}
 }
 
-// Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255).
+// Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024).
 func xaAirRtW1r5QrecipBytes() any {
 	return xaAirRtW1r5QrecipLoop(0, nil)
 }
@@ -4119,31 +4154,90 @@ func xaAirRtW1r5FdctRoutine() any {
 							[]any{alSym("+"), []any{alSym("+"), alSym("qw"), 11}, []any{alSym("shl"), alSym("qoff"), 3}},
 						},
 						[]any{alSym("k"), alSym("i64"), 0},
+						[]any{alSym("qacc"), alSym("i64"), 0},
 					},
 					[]any{
 						alSym("while"),
-						[]any{alSym("<"), alSym("k"), 64},
+						[]any{alSym("<"), alSym("k"), 512},
 						[]any{
-							alSym("let"),
+							alSym("let*"),
 							[]any{
 								[]any{
-									alSym("qv"),
+									alSym("q0"),
+									alSym("i64"),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("qp0")}, alSym("k")},
+								},
+								[]any{
+									alSym("q1"),
 									alSym("i64"),
 									[]any{
 										alSym("load"),
 										alSym("i64"),
 										[]any{alSym("i64->ptr"), alSym("qp0")},
-										[]any{alSym("shl"), alSym("k"), 3},
+										[]any{alSym("+"), alSym("k"), 8},
 									},
+								},
+								[]any{
+									alSym("q2"),
+									alSym("i64"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), alSym("qp0")},
+										[]any{alSym("+"), alSym("k"), 16},
+									},
+								},
+								[]any{
+									alSym("q3"),
+									alSym("i64"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), alSym("qp0")},
+										[]any{alSym("+"), alSym("k"), 24},
+									},
+								},
+								[]any{
+									alSym("m0"),
+									alSym("i64"),
+									[]any{alSym("or"), []any{alSym("-"), alSym("q0"), 1}, []any{alSym("-"), 255, alSym("q0")}},
+								},
+								[]any{
+									alSym("m1"),
+									alSym("i64"),
+									[]any{alSym("or"), []any{alSym("-"), alSym("q1"), 1}, []any{alSym("-"), 255, alSym("q1")}},
+								},
+								[]any{
+									alSym("m2"),
+									alSym("i64"),
+									[]any{alSym("or"), []any{alSym("-"), alSym("q2"), 1}, []any{alSym("-"), 255, alSym("q2")}},
+								},
+								[]any{
+									alSym("m3"),
+									alSym("i64"),
+									[]any{alSym("or"), []any{alSym("-"), alSym("q3"), 1}, []any{alSym("-"), 255, alSym("q3")}},
 								},
 							},
 							[]any{
-								alSym("if"),
-								[]any{alSym("or"), []any{alSym("<"), alSym("qv"), 1}, []any{alSym(">"), alSym("qv"), 255}},
-								[]any{alSym("tailcall"), "rt_prim_oob_val"},
+								alSym("set!"),
+								alSym("qacc"),
+								[]any{
+									alSym("or"),
+									alSym("qacc"),
+									[]any{
+										alSym("or"),
+										[]any{alSym("or"), alSym("m0"), alSym("m1")},
+										[]any{alSym("or"), alSym("m2"), alSym("m3")},
+									},
+								},
 							},
 						},
-						[]any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}},
+						[]any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 32}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("<"), alSym("qacc"), 0},
+						[]any{alSym("tailcall"), "rt_prim_oob_val"},
 					},
 				},
 				[]any{

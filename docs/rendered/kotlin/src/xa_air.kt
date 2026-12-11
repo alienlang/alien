@@ -1536,7 +1536,7 @@ fun xaAirFactValidP(f: Any?): Any? {
             val n = xaListLen(f)
             when {
                 (hd == "kind" && n == 2L) -> {
-                    return (stringp(nth(1L, f)) && (xaAirKindInfo(nth(1L, f))) != null)
+                    return (stringp(nth(1L, f)) && (nth(1L, f) == "list" || (xaAirKindInfo(nth(1L, f))) != null))
                 }
                 (hd == "tag" && n == 2L) -> {
                     val tg = nth(1L, f)

@@ -1362,7 +1362,7 @@ pub fn xar_split_typed_param(item: Val) -> Val {
     if (pairp(item) && symbolp(head(item)) && pairp(tail(item))) {
         if tail(tail(item)).is_none() {
             (head(item), true, head(tail(item)), None, None)
-        } else if tail(tail(tail(item))).is_none() {
+        } else if (pairp(tail(tail(item))) && tail(tail(tail(item))).is_none()) {
             (head(item), true, head(tail(item)), true, head(tail(tail(item))))
         } else {
             (sym("_"), None, None, None, None)
@@ -1597,7 +1597,7 @@ pub fn xar_strip_blk_cmts_list(xs: Val, acc: Val) -> Val {
 
 /// Render a list of Alien type expressions into target-language type strings in order.
 pub fn xar_render_type_list_in(tys: Val, lang: Val, kw: Val, env: Val, stbl: Val, acc: Val) -> Val {
-    if tys.is_none() {
+    if (!pairp(tys)) {
         reverse(acc)
     } else {
         xar_render_type_list_in(tail(tys), lang, kw, env, stbl, cons(xar_render_type_in(head(tys), lang, kw, env, stbl), acc))
@@ -2044,7 +2044,7 @@ pub fn xar_struct_fields(form: Val, stbl: Val) -> Val {
 
 /// Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 pub fn xar_field_names_loop(fields: Val, acc: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         reverse(acc)
     } else {
         let (fnm, _has, _ty) = xar_split_typed_item(head(fields));
@@ -2054,7 +2054,7 @@ pub fn xar_field_names_loop(fields: Val, acc: Val) -> Val {
 
 /// Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 pub fn xar_field_tys_loop(fields: Val, tpset: Val, acc: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         reverse(acc)
     } else {
         let (_fnm, has_ty, ty) = xar_split_typed_item(head(fields));
@@ -2426,7 +2426,7 @@ pub fn xar_prescan_expr_loop(stk: Val, sx: Val, jt: Val, sp: Val, pm: Val, io: V
 /// Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 /// name.
 pub fn xar_data_fields_have_name_p(fields: Val, target: Val, kw: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         None
     } else {
         let (fsym, _has, _ty) = xar_split_typed_item(head(fields));
@@ -2441,7 +2441,7 @@ pub fn xar_data_fields_have_name_p(fields: Val, target: Val, kw: Val) -> Val {
 
 /// Check whether any variant of an ADT already uses a candidate discriminant property name.
 pub fn xar_data_variants_have_field_p(variants: Val, target: Val, kw: Val) -> Val {
-    if variants.is_none() {
+    if (!pairp(variants)) {
         None
     } else {
         let v = head(variants);
@@ -2471,7 +2471,7 @@ pub fn xar_data_pick_dtag(variants: Val) -> Val {
 /// Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 /// `Box<T>`.
 pub fn xar_data_self_flags(fields: Val, tlow: Val, acc: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         reverse(acc)
     } else {
         let (_fsym, has_ty, ty) = xar_split_typed_item(head(fields));
@@ -2848,7 +2848,7 @@ pub fn xar_mod_add_struct_def_names(mdefs: Val, slow: Val, fnames: Val) -> Val {
 /// Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 /// module's definition set.
 pub fn xar_mod_add_data_var_defs(mdefs: Val, variants: Val) -> Val {
-    if variants.is_none() {
+    if (!pairp(variants)) {
         mdefs
     } else {
         let v = head(variants);
@@ -2925,7 +2925,7 @@ pub fn xar_data_var_raws(vs: Val, acc: Val) -> Val {
 /// Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 /// flags, and PascalCase base.
 pub fn xar_prescan_data_variants(tlow: Val, variants: Val, stbl: Val, cases: Val, mod_pfx: Val) -> Val {
-    if variants.is_none() {
+    if (!pairp(variants)) {
         stbl
     } else {
         let v = head(variants);
@@ -3390,7 +3390,7 @@ pub fn xar_trait_pascal(traw: Val, stbl: Val, kw: Val) -> String {
 /// First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 /// parameters, and ADT variants.
 pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Val) -> Val {
-    if forms.is_none() {
+    if (!pairp(forms)) {
         stbl
     } else {
         let f = head(forms);
@@ -3554,7 +3554,7 @@ pub fn xar_mod_ctx_apply_import(ctx: Val, f: Val, stbl: Val) -> Val {
 /// Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 /// registering struct accessors.
 pub fn xar_prescan_type_fields_loop(forms: Val, stbl: Val, mod_ctx: Val, mod_pfx: Val) -> Val {
-    if forms.is_none() {
+    if (!pairp(forms)) {
         stbl
     } else {
         let f = head(forms);
@@ -3614,7 +3614,7 @@ pub fn xar_prescan_param_preds(ps: Val, acc: Val) -> Val {
 /// Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 /// across top-level and module bodies.
 pub fn xar_prescan_top_loop_mod(forms: Val, df: Val, st: Val, ef: Val, sx: Val, jt: Val, sp: Val, pm: Val, io: Val, stbl: Val, cases: Val, mod_ctx: Val, mod_pfx: Val) -> Val {
-    if forms.is_none() {
+    if (!pairp(forms)) {
         vec![df, st, ef, sx, jt, sp, pm, stbl, io]
     } else {
         let f = head(forms);

@@ -1962,46 +1962,85 @@ func xaBeX64EmitIdxAddrClean(areg any, opBase any, opIdx any, opSc any, opDisp a
 			return 0
 		}
 	}()
-	forb0 := func() any { if (bg >= 0) { return []any{areg, bg} }; return []any{areg} }()
-	forb1 := func() any { if (sg >= 0) { return alCons(sg, forb0) }; return forb0 }()
-	forb := func() any { if (dg >= 0) { return alCons(dg, forb1) }; return forb1 }()
-	t0 := xaBeX64PickGprTemp(forb)
-	tmp1 := xaBeX64FrTmp1(fr)
-	st0 := xaBeX64Emit([]any{3, 5, tmp1, t0}, st)
-	st1 := xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, st0)
-	st2 := func() any {
+	lsc := func() any {
 		if (scVal == 1) {
-			return st1
+			return 0
 		} else if (scVal == 2) {
-			return xaBeX64Emit([]any{34, t0, 1}, st1)
+			return 1
 		} else if (scVal == 4) {
-			return xaBeX64Emit([]any{34, t0, 2}, st1)
+			return 2
 		} else if (scVal == 8) {
-			return xaBeX64Emit([]any{34, t0, 3}, st1)
-		} else if ((scVal >= 0) && alTruthy(xaBeX64I32Fits(scVal))) {
-			return xaBeX64Emit([]any{77, t0, t0, scVal}, st1)
+			return 3
 		} else {
-			__th_1 := st1
-			__th_2 := xaBeX64LoadOpGpr(opSc, 11, locMap, vmap, fr, nil, dataMap, __th_1)
-			return xaBeX64Emit([]any{37, t0, 11}, __th_2)
+			return -1
 		}
 	}()
-	st3 := func() any {
-		if ((!(opDisp == nil)) && (!alTruthy(dispImmOk))) {
-			__th_1 := st2
-			__th_2 := xaBeX64LoadOpGpr(opDisp, 11, locMap, vmap, fr, nil, dataMap, __th_1)
-			return xaBeX64Emit([]any{23, t0, 11}, __th_2)
+	useR11T0 := alAnd(
+		(!(areg == 11)),
+		func() any {
+			return alAnd(
+				(!(bg == 11)),
+				func() any {
+					return alAnd(
+						(scVal >= 0),
+						func() any {
+							return alAnd(xaBeX64I32Fits(scVal), func() any { return dispImmOk })
+						},
+					)
+				},
+			)
+		},
+	)
+	if ((bg >= 0) && (!(bg == 11)) && (lsc >= 0) && alTruthy(dispImmOk)) {
+		__th_1 := st
+		__th_2 := xaBeX64LoadOpGpr(opIdx, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+		return xaBeX64Emit([]any{148, areg, bg, 11, lsc, dispVal}, __th_2)
+	} else {
+		forb0 := func() any { if (bg >= 0) { return []any{areg, bg} }; return []any{areg} }()
+		forb1 := func() any { if (sg >= 0) { return alCons(sg, forb0) }; return forb0 }()
+		forb := func() any { if (dg >= 0) { return alCons(dg, forb1) }; return forb1 }()
+		t0 := func() any { if alTruthy(useR11T0) { return 11 }; return xaBeX64PickGprTemp(forb) }()
+		tmp1 := xaBeX64FrTmp1(fr)
+		st0 := func() any { if alTruthy(useR11T0) { return st }; return xaBeX64Emit([]any{3, 5, tmp1, t0}, st) }()
+		st1 := xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, st0)
+		st2 := func() any {
+			if (scVal == 1) {
+				return st1
+			} else if (scVal == 2) {
+				return xaBeX64Emit([]any{34, t0, 1}, st1)
+			} else if (scVal == 4) {
+				return xaBeX64Emit([]any{34, t0, 2}, st1)
+			} else if (scVal == 8) {
+				return xaBeX64Emit([]any{34, t0, 3}, st1)
+			} else if ((scVal >= 0) && alTruthy(xaBeX64I32Fits(scVal))) {
+				return xaBeX64Emit([]any{77, t0, t0, scVal}, st1)
+			} else {
+				__th_1 := st1
+				__th_2 := xaBeX64LoadOpGpr(opSc, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+				return xaBeX64Emit([]any{37, t0, 11}, __th_2)
+			}
+		}()
+		st3 := func() any {
+			if ((!(opDisp == nil)) && (!alTruthy(dispImmOk))) {
+				__th_1 := st2
+				__th_2 := xaBeX64LoadOpGpr(opDisp, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+				return xaBeX64Emit([]any{23, t0, 11}, __th_2)
+			} else {
+				return st2
+			}
+		}()
+		st4 := func() any {
+			__th_1 := st3
+			__th_2 := xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, nil, dataMap, __th_1)
+			return xaBeX64Emit([]any{23, areg, t0}, __th_2)
+		}()
+		st5 := func() any { if (alTruthy(dispImmOk) && (!(dispVal == 0))) { return xaBeX64Emit([]any{11, areg, dispVal}, st4) }; return st4 }()
+		if alTruthy(useR11T0) {
+			return st5
 		} else {
-			return st2
+			return xaBeX64Emit([]any{2, t0, 5, tmp1}, st5)
 		}
-	}()
-	st4 := func() any {
-		__th_1 := st3
-		__th_2 := xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, nil, dataMap, __th_1)
-		return xaBeX64Emit([]any{23, areg, t0}, __th_2)
-	}()
-	st5 := func() any { if (alTruthy(dispImmOk) && (!(dispVal == 0))) { return xaBeX64Emit([]any{11, areg, dispVal}, st4) }; return st4 }()
-	return xaBeX64Emit([]any{2, t0, 5, tmp1}, st5)
+	}
 }
 
 // Extract an optional disp32 displacement for x86-64 SIB addressing, or nil if dynamic/out-of-range.

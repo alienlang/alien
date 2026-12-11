@@ -3046,7 +3046,7 @@ function xaAirOptHlFnsOpts(fns0, dataKinds0, modData, minN, minW) {
         return xaAirOptParStripIdx(tail(m), null);
       })()
   );
-  return xaAirPtwPostFns(xaAirPtwModPassSafe(pre, modData), null);
+  return xaAirPtwPostFnsData(xaAirPtwModPassSafe(pre, modData), modData);
 }
 
 /**

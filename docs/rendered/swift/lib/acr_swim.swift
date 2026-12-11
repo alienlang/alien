@@ -131,9 +131,19 @@ enum AcrSwim {
         return 64
     }
 
-    /// DEAD records are retired once dead for 20x the configured suspicion timeout.
+    /// DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
     static func swimDeadRetentionNs(_ cfg: SwimConfig) -> Int64 {
-        return (20 * cfg.suspectTimeoutMs) * 1000000
+        let ms0 = cfg.suspectTimeoutMs
+        let ms = ({
+            if ms0 <= 0 {
+                return 0
+            } else if ms0 > 2882303761 {
+                return 2882303761
+            } else {
+                return ms0
+            }
+        }())
+        return (20 * ms) * 1000000
     }
 
     /// Return default SWIM protocol timings suitable for local and emulated clusters.
@@ -281,9 +291,15 @@ enum AcrSwim {
         }
     }
 
-    /// Convert milliseconds to nanoseconds.
+    /// Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
     private static func msToNs(_ ms: Int64) -> Int64 {
-        return ms * 1000000
+        if ms <= 0 {
+            return 0
+        } else if ms > 57646075230 {
+            return 57646075230000000
+        } else {
+            return ms * 1000000
+        }
     }
 
     /// Return the minimum of two fixnums.

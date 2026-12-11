@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 25 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2268,27 +2268,43 @@ def xa_air_rt_w1s_gc_arena_routines_part_03():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
+                sym("let*"),
                 [
+                    [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
                     [
                         sym("rb"),
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
+                    ],
+                    [sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [
+                        sym("eff"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u<"), sym("mcap"), sym("nsz")]],
+                            sym("mcap"),
+                            sym("nsz")
+                        ]
+                    ]
+                ],
+                [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2], [sym("ret"), sym("ne")]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("=="), sym("rb"), 0], [sym("!="), sym("ns"), sym("rb")]],
+                    [
+                        sym("ret"),
+                        [
+                            sym("if"),
+                            [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u>"), [sym("-"), sym("ne"), sym("ns")], sym("mcap")]],
+                            [sym("+"), sym("ns"), sym("mcap")],
+                            sym("ne")
+                        ]
                     ]
                 ],
                 [
-                    sym("if"),
-                    [
-                        sym("or"),
-                        [sym("=="), sym("rb"), 0],
-                        [sym("!="), sym("ns"), sym("rb")],
-                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2]
-                    ],
-                    [sym("ret"), sym("ne")]
-                ],
-                [
                     sym("let"),
-                    [[sym("se"), sym("i64"), [sym("+"), sym("ns"), [sym("tc-load"), sym("nursery-size")]]]],
+                    [[sym("se"), sym("i64"), [sym("+"), sym("ns"), sym("eff")]]],
                     [sym("ret"), [sym("if"), [sym("u<"), sym("se"), sym("ne")], sym("se"), sym("ne")]]
                 ]
             ]
@@ -2471,6 +2487,15 @@ def xa_air_rt_w1s_gc_arena_routines_part_03():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
+                [[sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]]],
+                [
+                    sym("if"),
+                    [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u>"), sym("isz"), sym("mcap")]],
+                    [sym("ret"), 0]
+                ]
+            ],
+            [
+                sym("let"),
                 [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("isz"), 3, 34, -1, 0]]],
                 [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
                 [sym("call-void"), "rt_w1s_thp_hint", sym("m"), sym("isz"), 2097152],
@@ -2512,7 +2537,13 @@ def xa_air_rt_w1s_gc_arena_routines_part_04():
                         sym("i64"),
                         [sym("if"), [sym("<="), sym("nbytes"), 0], 8, [sym("and"), [sym("+"), sym("nbytes"), 7], -8]]
                     ],
+                    [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
                     [sym("os"), sym("i64"), [sym("tc-load"), sym("old-start")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u>"), sym("sz"), sym("mcap")]],
+                    [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), 0]]
                 ],
                 [
                     sym("if"),
@@ -4777,14 +4808,27 @@ def xa_air_rt_w1s_old_sizing_routines():
                         sym("i64"),
                         [sym("and"), [sym("+"), sym("sz"), sym("pgmask")], [sym("xor"), sym("pgmask"), -1]]
                     ],
+                    [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
                     [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]
                 ],
                 [
                     sym("if"),
                     [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888]], 0], 0],
                     [
-                        sym("let"),
-                        [[sym("base_sz"), sym("i64"), [sym("if"), [sym("u>"), sym("nsz"), 1048576], sym("nsz"), 1048576]]],
+                        sym("let*"),
+                        [
+                            [sym("base0"), sym("i64"), [sym("if"), [sym("u>"), sym("nsz"), 1048576], sym("nsz"), 1048576]],
+                            [
+                                sym("base_sz"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u>"), sym("base0"), sym("mcap")]],
+                                    sym("mcap"),
+                                    sym("base0")
+                                ]
+                            ]
+                        ],
                         [
                             sym("ret"),
                             [sym("if"), [sym("u<"), sym("base_sz"), sym("need_sz")], sym("need_sz"), sym("base_sz")]
@@ -4798,8 +4842,20 @@ def xa_air_rt_w1s_old_sizing_routines():
                 ],
                 [sym("if"), [sym("u>"), sym("need_sz"), 2097152], [sym("ret"), sym("need_sz")]],
                 [
-                    sym("let"),
-                    [[sym("want"), sym("i64"), [sym("+"), [sym("+"), [sym("shl"), sym("sz"), 2], sym("nsz")], 4096]]],
+                    sym("let*"),
+                    [
+                        [sym("want0"), sym("i64"), [sym("+"), [sym("+"), [sym("shl"), sym("sz"), 2], sym("nsz")], 4096]],
+                        [
+                            sym("want"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u>"), sym("want0"), sym("mcap")]],
+                                [sym("if"), [sym("u>"), sym("need_sz"), sym("mcap")], sym("need_sz"), sym("mcap")],
+                                sym("want0")
+                            ]
+                        ]
+                    ],
                     [sym("if"), [sym("u<="), sym("want"), 65536], [sym("ret"), 65536]],
                     [sym("if"), [sym("u<="), sym("want"), 131072], [sym("ret"), 131072]],
                     [sym("if"), [sym("u<="), sym("want"), 262144], [sym("ret"), 262144]],
@@ -4822,6 +4878,15 @@ def xa_air_rt_w1s_old_sizing_routines():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]]],
+                [
+                    sym("if"),
+                    [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u>"), [sym("-"), sym("oe"), sym("os")], sym("mcap")]],
+                    [sym("set!"), sym("oe"), [sym("+"), sym("os"), sym("mcap")]]
+                ]
+            ],
             [
                 sym("if"),
                 [
@@ -6070,7 +6135,7 @@ def xa_air_rt_w1s_gc_arena_routines():
         xa_air_rt_w1s_sbin_routines(),
         xa_air_rt_w1s_los_routines(),
         xa_air_rt_w1s_old_sizing_routines(),
-        xa_air_rt_w1s_gc_future_release(),
+        append(xa_air_rt_w1s_gc_future_release(), xa_air_rt_w1s_max_heap_routines()),
         xa_air_rt_w1s_gc_arena_routines_part_09(),
         xa_air_rt_w1s_gc_arena_routines_part_10(),
         xa_air_rt_w1s_gc_arena_routines_part_11(),
@@ -6090,6 +6155,15 @@ def xa_air_rt_w1s_nursery_routines():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]]],
+                [
+                    sym("if"),
+                    [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u<"), sym("mcap"), sym("nsz")]],
+                    [sym("ret"), sym("mcap")]
+                ]
+            ],
             [
                 sym("if"),
                 [sym("or"), [sym("u<"), sym("nsz"), 1048576], [sym("!="), [sym("call"), "rt_w1s_compile_run_p"], 0]],
@@ -6112,7 +6186,18 @@ def xa_air_rt_w1s_nursery_routines():
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
                     ],
-                    [sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
+                    [sym("nsz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [
+                        sym("nsz"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u<"), sym("mcap"), sym("nsz0")]],
+                            sym("mcap"),
+                            sym("nsz0")
+                        ]
+                    ],
                     [sym("cur"), sym("i64"), [sym("-"), sym("ne"), sym("ns")]]
                 ],
                 [
@@ -6212,7 +6297,18 @@ def xa_air_rt_w1s_nursery_routines():
                 [
                     [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
                     [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
-                    [sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
+                    [sym("nsz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [
+                        sym("nsz"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("and"), [sym(">"), sym("mcap"), 0], [sym("u<"), sym("mcap"), sym("nsz0")]],
+                            sym("mcap"),
+                            sym("nsz0")
+                        ]
+                    ],
                     [sym("full"), sym("i64"), [sym("+"), sym("ns"), sym("nsz")]],
                     [
                         sym("rb"),
@@ -6330,6 +6426,204 @@ def xa_air_rt_w1s_nursery_routines():
                     [sym("_pid"), sym("i64"), [sym("call"), "rt_w1s_helper_spawn", 1, sym("lo"), sym("end")]]
                 ],
                 [sym("ret")]
+            ]
+        ]
+    ]
+
+# Opt-in hard old-gen heap cap helpers (compile-time `--gc-max-heap` baked constant + `ALIEN_MAX_HEAP=<bytes>` env).
+# local
+def xa_air_rt_w1s_max_heap_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_w1s_baked_max_heap",
+            [[sym("probe"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("m"),
+                        sym("i64"),
+                        [sym("if"), [sym("=="), sym("probe"), 1], 744023336510881794, 744023336510881793]
+                    ],
+                    [sym("raw"), sym("i64"), [sym("and"), sym("m"), 4294967295]]
+                ],
+                [sym("if"), [sym("u>"), sym("raw"), 1048576], [sym("ret"), 0]],
+                [sym("ret"), [sym("shl"), sym("raw"), 12]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_env_max_heap",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("envp"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_envp"]], 0]
+                    ],
+                    [sym("idx"), sym("i64"), 0]
+                ],
+                [sym("if"), [sym("=="), sym("envp"), 0], [sym("ret"), -1]],
+                [
+                    sym("while"),
+                    [sym("=="), 1, 1],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("ent"),
+                                sym("i64"),
+                                [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("envp")], sym("idx"), 8, 0]
+                            ]
+                        ],
+                        [sym("if"), [sym("=="), sym("ent"), 0], [sym("ret"), -1]],
+                        [
+                            sym("let"),
+                            [[sym("ep"), sym("ptr"), [sym("i64->ptr"), sym("ent")]]],
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 0]], 65],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 1]], 76],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 2]], 73],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 3]], 69],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 4]], 78],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 5]], 95],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 6]], 77],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 7]], 65],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 8]], 88],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 9]], 95],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 10]], 72],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 11]], 69],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 12]], 65],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 13]], 80],
+                                    [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), 14]], 61]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[sym("k"), sym("i64"), 15], [sym("v"), sym("i64"), 0], [sym("ndig"), sym("i64"), 0]],
+                                    [
+                                        sym("while"),
+                                        [sym("=="), 1, 1],
+                                        [
+                                            sym("let"),
+                                            [[sym("ch"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ep"), sym("k")]]]],
+                                            [sym("if"), [sym("=="), sym("ch"), 0], [sym("break")]],
+                                            [
+                                                sym("if"),
+                                                [sym("or"), [sym("<"), sym("ch"), 48], [sym(">"), sym("ch"), 57]],
+                                                [sym("progn"), [sym("set!"), sym("ndig"), 0], [sym("break")]]
+                                            ],
+                                            [sym("set!"), sym("ndig"), [sym("+"), sym("ndig"), 1]],
+                                            [
+                                                sym("if"),
+                                                [sym("u<"), sym("v"), 4294967296],
+                                                [
+                                                    sym("let"),
+                                                    [
+                                                        [
+                                                            sym("nv"),
+                                                            sym("i64"),
+                                                            [
+                                                                sym("+"),
+                                                                [sym("+"), [sym("shl"), sym("v"), 3], [sym("shl"), sym("v"), 1]],
+                                                                [sym("-"), sym("ch"), 48]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    [sym("set!"), sym("v"), [sym("if"), [sym("u>"), sym("nv"), 4294967296], 4294967296, sym("nv")]]
+                                                ]
+                                            ],
+                                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym(">"), sym("ndig"), 0],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("v"), 0],
+                                            [sym("ret"), 0],
+                                            [
+                                                sym("let*"),
+                                                [
+                                                    [sym("v0"), sym("i64"), [sym("if"), [sym("u<"), sym("v"), 65536], 65536, sym("v")]],
+                                                    [
+                                                        sym("v1"),
+                                                        sym("i64"),
+                                                        [
+                                                            sym("if"),
+                                                            [sym("=="), [sym("arch-id")], 1],
+                                                            [sym("and"), [sym("+"), sym("v0"), 16383], -16384],
+                                                            [sym("and"), [sym("+"), sym("v0"), 4095], -4096]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [sym("ret"), [sym("if"), [sym("u>"), sym("v1"), 4294967296], 4294967296, sym("v1")]]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1]]
+                    ]
+                ],
+                [sym("ret"), -1]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_max_heap_cap",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                [sym("if"), [sym("=="), sym("tc"), 0], [sym("ret"), 0]],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("cached"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70128]], 0]
+                        ]
+                    ],
+                    [sym("if"), [sym("<"), sym("cached"), 0], [sym("ret"), 0]],
+                    [sym("if"), [sym(">"), sym("cached"), 0], [sym("ret"), sym("cached")]],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("ev"), sym("i64"), [sym("call"), "rt_w1s_env_max_heap"]],
+                            [
+                                sym("cap"),
+                                sym("i64"),
+                                [sym("if"), [sym(">="), sym("ev"), 0], sym("ev"), [sym("call"), "rt_w1s_baked_max_heap", sym("tc")]]
+                            ]
+                        ],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("+"), sym("tc"), 70128]],
+                            0,
+                            [sym("if"), [sym(">"), sym("cap"), 0], sym("cap"), -1]
+                        ],
+                        [sym("ret"), sym("cap")]
+                    ]
+                ]
             ]
         ]
     ]

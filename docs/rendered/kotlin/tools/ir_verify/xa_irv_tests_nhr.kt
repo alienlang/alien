@@ -2958,6 +2958,109 @@ private fun xavPolNegS1NhrFphdrCases(): List<Any?> {
                 "xfn_s1n129@8:" + v + "rt_err_type" + bh
             ),
             listOf(
+                "s1-neg-r387-compact-post-push-sguard",
+                null,
+                xavPolDump(
+                    "xfn_r387n1",
+                    0L,
+                    listOf(
+                        listOf(0L, "xfn_r387n1"),
+                        listOf(18L, 12L),
+                        listOf(70L, 11L, 504L),
+                        listOf(22L, 4L, 11L),
+                        listOf(5L, "be", "rt_sb_stack_err"),
+                        listOf(4L, 12L, 9L),
+                        listOf(1L, 0L, 12L),
+                        listOf(19L, 12L),
+                        listOf(21L)
+                    )
+                ),
+                "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+            ),
+            listOf(
+                "s1-neg-r387-compact-backedge-entry-sguard",
+                null,
+                xavPolDump(
+                    "xfn_r387n2",
+                    0L,
+                    listOf(
+                        listOf(0L, "xfn_r387n2"),
+                        listOf(70L, 11L, 504L),
+                        listOf(22L, 4L, 11L),
+                        listOf(5L, "be", "rt_sb_stack_err"),
+                        listOf(18L, 12L),
+                        listOf(4L, 12L, 9L),
+                        listOf(10L, 7L, 0L),
+                        listOf(5L, "ne", "xfn_r387n2"),
+                        listOf(1L, 0L, 12L),
+                        listOf(19L, 12L),
+                        listOf(21L)
+                    )
+                ),
+                "MIR stack depth mismatch at merge"
+            ),
+            listOf(
+                "s1-neg-r387-compact-calls-entry-sguard-callee",
+                null,
+                xavPolFnsDump(
+                    listOf(
+                        listOf(
+                            "xfn_r387n3",
+                            0L,
+                            80L,
+                            true,
+                            listOf(
+                                listOf(0L, "xfn_r387n3"),
+                                listOf(18L, 12L),
+                                listOf(4L, 12L, 9L),
+                                listOf(9L, "xfn_r387n3_c"),
+                                listOf(19L, 12L),
+                                listOf(21L)
+                            )
+                        ),
+                        listOf(
+                            "xfn_r387n3_c",
+                            0L,
+                            80L,
+                            true,
+                            listOf(
+                                listOf(0L, "xfn_r387n3_c"),
+                                listOf(70L, 11L, 504L),
+                                listOf(22L, 4L, 11L),
+                                listOf(5L, "be", "rt_sb_stack_err"),
+                                listOf(18L, 12L),
+                                listOf(4L, 12L, 9L),
+                                listOf(1L, 0L, 12L),
+                                listOf(19L, 12L),
+                                listOf(21L)
+                            )
+                        )
+                    )
+                ),
+                "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+            ),
+            listOf(
+                "s1-neg-r387-compact-selfrec-entry-sguard",
+                null,
+                xavPolDump(
+                    "xfn_r387n4",
+                    0L,
+                    listOf(
+                        listOf(0L, "xfn_r387n4"),
+                        listOf(70L, 11L, 504L),
+                        listOf(22L, 4L, 11L),
+                        listOf(5L, "be", "rt_sb_stack_err"),
+                        listOf(18L, 12L),
+                        listOf(4L, 12L, 9L),
+                        listOf(9L, "xfn_r387n4"),
+                        listOf(1L, 0L, 12L),
+                        listOf(19L, 12L),
+                        listOf(21L)
+                    )
+                ),
+                "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+            ),
+            listOf(
                 "s1-neg-fphdr-way-b-jcc-trap-gc",
                 null,
                 xavPolDump(
@@ -4222,6 +4325,79 @@ private fun xavPolPosS1NhrFphdrCases(): List<Any?> {
                     listOf(9L, "rt_alloc"),
                     listOf(14L, 12L, 0L, 16L),
                     listOf(7L, 9531L)
+                )
+            )
+        ),
+        listOf(
+            "s1-pos-r387-compact-entry-sguard",
+            null,
+            xavPolDump(
+                "xfn_r387p1",
+                0L,
+                listOf(
+                    listOf(0L, "xfn_r387p1"),
+                    listOf(70L, 11L, 504L),
+                    listOf(22L, 4L, 11L),
+                    listOf(5L, "be", "rt_sb_stack_err"),
+                    listOf(18L, 14L),
+                    listOf(18L, 15L),
+                    listOf(18L, 12L),
+                    listOf(18L, 13L),
+                    listOf(4L, 12L, 16L),
+                    listOf(4L, 13L, 8L),
+                    listOf(1L, 0L, 12L),
+                    listOf(19L, 13L),
+                    listOf(19L, 12L),
+                    listOf(19L, 15L),
+                    listOf(19L, 14L),
+                    listOf(21L)
+                )
+            )
+        ),
+        listOf(
+            "s1-pos-r387-framed-calls-compact-entry-sguard",
+            null,
+            xavPolFnsDump(
+                listOf(
+                    listOf(
+                        "xfn_r387p2_top",
+                        0L,
+                        80L,
+                        true,
+                        listOf(
+                            listOf(0L, "xfn_r387p2_top"),
+                            listOf(18L, 5L),
+                            listOf(1L, 5L, 4L),
+                            listOf(20L, 1515870755L),
+                            listOf(12L, 4L, 24L),
+                            listOf(3L, 5L, -16L, 12L),
+                            listOf(3L, 5L, -24L, 13L),
+                            listOf(4L, 12L, 16L),
+                            listOf(9L, "xfn_r387p2_leaf"),
+                            listOf(2L, 12L, 5L, -16L),
+                            listOf(2L, 13L, 5L, -24L),
+                            listOf(1L, 4L, 5L),
+                            listOf(19L, 5L),
+                            listOf(21L)
+                        )
+                    ),
+                    listOf(
+                        "xfn_r387p2_leaf",
+                        0L,
+                        80L,
+                        true,
+                        listOf(
+                            listOf(0L, "xfn_r387p2_leaf"),
+                            listOf(70L, 11L, 504L),
+                            listOf(22L, 4L, 11L),
+                            listOf(5L, "be", "rt_sb_stack_err"),
+                            listOf(18L, 12L),
+                            listOf(4L, 12L, 16L),
+                            listOf(1L, 0L, 12L),
+                            listOf(19L, 12L),
+                            listOf(21L)
+                        )
+                    )
                 )
             )
         )

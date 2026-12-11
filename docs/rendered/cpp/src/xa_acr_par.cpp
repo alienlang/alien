@@ -2325,8 +2325,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   int64_t{2},
                   sexp(
                     al_sym("if"),
-                    sexp(al_sym(">"), al_sym("nc0"), int64_t{64}),
-                    int64_t{64},
+                    sexp(al_sym(">"), al_sym("nc0"), int64_t{256}),
+                    int64_t{256},
                     al_sym("nc0")
                   )
                 )
@@ -3357,8 +3357,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
               int64_t{2},
               sexp(
                 al_sym("if"),
-                sexp(al_sym(">"), al_sym("max_g0"), int64_t{64}),
-                int64_t{64},
+                sexp(al_sym(">"), al_sym("max_g0"), int64_t{256}),
+                int64_t{256},
                 al_sym("max_g0")
               )
             )
@@ -4393,8 +4393,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   int64_t{16},
                   sexp(
                     al_sym("if"),
-                    sexp(al_sym(">"), al_sym("max_dir0"), int64_t{64}),
-                    int64_t{64},
+                    sexp(al_sym(">"), al_sym("max_dir0"), int64_t{256}),
+                    int64_t{256},
                     al_sym("max_dir0")
                   )
                 )

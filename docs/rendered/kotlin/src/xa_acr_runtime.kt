@@ -519,14 +519,15 @@ fun xaAcrRtDataIr(): Any? {
             val __th_2 = xaAcrRtDataConfigIr(__th_1)
             val __th_3 = xaAcrRtDataSharedIr(__th_2)
             val __th_4 = xaAcrRtDataW12dIr(__th_3)
-            val __th_5 = xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0L, __th_4)
-            val __th_6 = xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0L, __th_5)
-            val __th_7 = xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2L, __th_6)
-            val __th_8 = xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2L, __th_7)
-            val __th_9 = xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0L, __th_8)
-            val __th_10 = xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1L, __th_9)
-            val __th_11 = xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1L, __th_10)
-            xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1L, __th_11)
+            val __th_5 = xaAcrRtDataSleepIr(__th_4)
+            val __th_6 = xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0L, __th_5)
+            val __th_7 = xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0L, __th_6)
+            val __th_8 = xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2L, __th_7)
+            val __th_9 = xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2L, __th_8)
+            val __th_10 = xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0L, __th_9)
+            val __th_11 = xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1L, __th_10)
+            val __th_12 = xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1L, __th_11)
+            xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1L, __th_12)
         }
     )
 }
@@ -608,6 +609,7 @@ fun xaAcrRtDataLabels(): Any? {
         "acr_sim_tc_oom",
         "acr_idle_sleepers",
         "acr_idle_nappers",
+        "acr_sleep_bits",
         "acr_idle_spinner",
         "acr_rmon_lock",
         "acr_rmon_head",
@@ -1618,7 +1620,7 @@ fun xaAcrRtOldPoolMaint(): Any? {
                         "if",
                         listOf("<", "nw", 4L),
                         33554432L,
-                        listOf("if", listOf(">", "nw", 8L), 67108864L, listOf("shl", "nw", 23L))
+                        listOf("if", listOf(">", "nw", 64L), 536870912L, listOf("shl", "nw", 23L))
                     )
                 )
             )
@@ -3824,17 +3826,15 @@ private fun xaAcrRtAbiSpawnHelpers(): Any? {
                                 "if",
                                 listOf("and", listOf(">", "cur0", 256L), listOf(">=", "max_l", 1024L)),
                                 listOf(
-                                    "let",
+                                    "let*",
                                     listOf(
                                         listOf(
-                                            "guard",
+                                            "nw_l",
                                             "i64",
-                                            listOf(
-                                                "*",
-                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L),
-                                                96L
-                                            )
-                                        )
+                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L)
+                                        ),
+                                        listOf("guard", "i64", listOf("*", "nw_l", 96L)),
+                                        listOf("efl", "i64", listOf("if", listOf(">", "nw_l", 32L), listOf("shl", "nw_l", 1L), 64L))
                                     ),
                                     listOf(
                                         "while",
@@ -3865,15 +3865,15 @@ private fun xaAcrRtAbiSpawnHelpers(): Any? {
                                                         "if",
                                                         listOf(
                                                             "and",
-                                                            listOf(">", "tc_c", 64L),
+                                                            listOf(">", "tc_c", "efl"),
                                                             listOf(">", listOf("+", "cur0", 32L), listOf("+", "tc_c", 128L)),
                                                             listOf(
                                                                 ">",
                                                                 listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_eff_cap")), 0L),
-                                                                64L
+                                                                "efl"
                                                             )
                                                         ),
-                                                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_eff_cap")), 0L, 64L)
+                                                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_eff_cap")), 0L, "efl")
                                                     ),
                                                     listOf("ret", "cur0")
                                                 ),
@@ -3887,13 +3887,19 @@ private fun xaAcrRtAbiSpawnHelpers(): Any? {
                     )
                 ),
                 listOf(
-                    "let",
+                    "let*",
                     listOf(
                         listOf(
                             "tc_c",
                             "i64",
                             listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_cache")), 0L)
-                        )
+                        ),
+                        listOf(
+                            "nw_s",
+                            "i64",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L)
+                        ),
+                        listOf("efl", "i64", listOf("if", listOf(">", "nw_s", 32L), listOf("shl", "nw_s", 1L), 64L))
                     ),
                     listOf(
                         "while",
@@ -3918,14 +3924,14 @@ private fun xaAcrRtAbiSpawnHelpers(): Any? {
                                                 listOf(
                                                     "and",
                                                     listOf(">", "cur", listOf("+", "tc_c", 128L)),
-                                                    listOf(">", "tc_c", 64L),
+                                                    listOf(">", "tc_c", "efl"),
                                                     listOf(
                                                         ">",
                                                         listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_eff_cap")), 0L),
-                                                        64L
+                                                        "efl"
                                                     )
                                                 ),
-                                                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_eff_cap")), 0L, 64L)
+                                                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_eff_cap")), 0L, "efl")
                                             ),
                                             listOf("ret", "cur")
                                         ),
@@ -7187,10 +7193,11 @@ fun xaAcrRtExpectedSigs(): Any? {
                 listOf("rt_acr_pop_ready", listOf("i64"), listOf("i64")),
                 listOf("rt_acr_wake_sleeping_peer", listOf("i64"), null),
                 listOf("rt_acr_wake_sleeping_peer_io", listOf("i64"), null),
+                listOf("rt_acr_sleep_bit", listOf("i64", "i64"), null),
                 listOf("rt_acr_signal_sleeping_peer", listOf("i64"), null),
                 listOf("rt_acr_peer_runnext_locked", listOf("i64"), listOf("i64")),
                 listOf("rt_acr_rn_tag", listOf("i64"), listOf("i64")),
-                listOf("rt_acr_try_steal", listOf("i64"), listOf("i64")),
+                listOf("rt_acr_try_steal", listOf("i64", "i64"), listOf("i64")),
                 listOf("rt_acr_no_thp_main", null, null),
                 listOf("rt_acr_ensure_main", null, listOf("i64")),
                 listOf("rt_acr_current_actor", null, listOf("i64")),

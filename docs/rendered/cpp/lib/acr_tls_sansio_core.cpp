@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 118 fns, 8 structs | 0 effectful]
+// [Alien pure view (cpp) | 131 fns, 10 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -493,7 +493,7 @@ using AlInt = int64_t;
 
 namespace acr_tls_sansio_core {
 
-// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
 
 // namespace r = result  (import result)
 // namespace tc = acr_tls_crypto  (import acr_tls_crypto)
@@ -505,6 +505,16 @@ namespace acr_tls_sansio_core {
 // namespace xver = x509_verify  (import x509_verify)
 // namespace xc = x509_crypto  (import x509_crypto)
 // namespace xpqc = x509_pqc  (import x509_pqc)
+
+/// Opt-in mTLS client identity (leaf X.509 DER certificate and 32-byte Ed25519 private seed).
+struct SansIoClientCred {
+  std::string cert_der;
+  std::string ed25519_seed;
+};
+
+[[nodiscard]] inline SansIoClientCred make_sansioclientcred(std::string cert_der, std::string ed25519_seed) {
+  return SansIoClientCred{std::move(cert_der), std::move(ed25519_seed)};
+}
 
 /// Client configuration projected from TlsSansIoConfig.
 struct SansIoCfg {
@@ -605,7 +615,7 @@ struct SansStepFatal {
 
 using SansIoStep = std::variant<SansStepOk, SansStepDone, SansStepRetry, SansStepFatal>;
 
-/// Internal unpacked handshake progress blob (zero plaintext secret keys).
+/// Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx).
 struct HsState {
   int64_t stage;
   bool kex_hybrid;
@@ -616,10 +626,11 @@ struct HsState {
   std::string alpn;
   std::vector<std::string> cert_ders;
   std::string cv_pubkey;
+  std::string cr_ctx;
 };
 
-[[nodiscard]] inline HsState make_hsstate(int64_t stage, bool kex_hybrid, int64_t hs_rx_seq, std::string wrapped_sec, std::string transcript, std::string frag_buf, std::string alpn, std::vector<std::string> cert_ders, std::string cv_pubkey) {
-  return HsState{std::move(stage), std::move(kex_hybrid), std::move(hs_rx_seq), std::move(wrapped_sec), std::move(transcript), std::move(frag_buf), std::move(alpn), std::move(cert_ders), std::move(cv_pubkey)};
+[[nodiscard]] inline HsState make_hsstate(int64_t stage, bool kex_hybrid, int64_t hs_rx_seq, std::string wrapped_sec, std::string transcript, std::string frag_buf, std::string alpn, std::vector<std::string> cert_ders, std::string cv_pubkey, std::string cr_ctx) {
+  return HsState{std::move(stage), std::move(kex_hybrid), std::move(hs_rx_seq), std::move(wrapped_sec), std::move(transcript), std::move(frag_buf), std::move(alpn), std::move(cert_ders), std::move(cv_pubkey), std::move(cr_ctx)};
 }
 
 /// Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
@@ -635,6 +646,17 @@ struct SlotBag {
   return SlotBag{std::move(ctag), std::move(s0), std::move(s1), std::move(s2), std::move(s3)};
 }
 
+/// Parsed HelloRetryRequest fields (cipher, optional selected-group or 0, optional cookie or "").
+struct ParsedHrr {
+  int64_t cipher;
+  int64_t group;
+  std::string cookie;
+};
+
+[[nodiscard]] inline ParsedHrr make_parsedhrr(int64_t cipher, int64_t group, std::string cookie) {
+  return ParsedHrr{std::move(cipher), std::move(group), std::move(cookie)};
+}
+
 /// Parsed ServerHello fields (cipher, named-group, peer key_exchange bytes).
 struct ParsedSH {
   int64_t cipher;
@@ -646,12 +668,16 @@ struct ParsedSH {
   return ParsedSH{std::move(cipher), std::move(group), std::move(share)};
 }
 
+struct SansIoClientCred;
 struct SansIoCfg;
 struct SansIoPeerInfo;
 struct SansIoCoreCtx;
 struct HsState;
 struct SlotBag;
+struct ParsedHrr;
 struct ParsedSH;
+[[nodiscard]] int64_t max_ciphertext();
+[[nodiscard]] bool u16_list_has_p(std::string s, int64_t i, int64_t end, int64_t target);
 [[nodiscard]] SansIoCoreCtx sansio_scrub_ctx_bang(SansIoCoreCtx ctx);
 
 /// IANA TLS 1.3 cipher suite identifiers.
@@ -717,6 +743,29 @@ struct ParsedSH;
 /// Handshake complete; application SecretSlots installed.
 [[nodiscard]] int64_t sansio_stage_ready() {
   return int64_t{6};
+}
+
+/// HelloRetryRequest processed and ClientHello2 emitted (forbids any second HRR per RFC 8446 Section 4.1.4).
+[[nodiscard]] int64_t sansio_stage_hrr_sent() {
+  return int64_t{7};
+}
+
+/// Server CertificateRequest (mTLS, type 13) received after EncryptedExtensions.
+[[nodiscard]] int64_t sansio_stage_cr_done() {
+  return int64_t{8};
+}
+
+/// Pure guard (Lean-extracted): HelloRetryRequest is permitted ONLY in stage CH_SENT (single-HRR invariant).
+[[nodiscard]] bool sansio_hrr_stage_ok_p(int64_t stage) {
+  return (stage == sansio_stage_ch_sent());
+}
+
+/// Pure guard (Lean-extracted): TLS 1.3 outer record length rlen and u16 header length wlen lie within RFC 8446 bounds.
+[[nodiscard]] bool sansio_record_len_ok_p(int64_t rlen, int64_t wlen) {
+  return ((rlen >= int64_t{22}) &&
+    (rlen <= int64_t{16645}) &&
+    (al_fx_add(int64_t{5}, wlen) == rlen) &&
+    (wlen <= max_ciphertext()));
 }
 
 /// Hard resource caps aligned with RFC 8446 and os_net_tls_native.
@@ -1077,24 +1126,41 @@ struct ParsedSH;
 }
 
 /// Strip RFC 8446 Section 5.4 trailing zero padding from decrypted TLSInnerPlaintext; returns (ct . body).
+/// Branchless constant-time scan over inner[0..i] tracking the rightmost non-zero byte (ict) and its index (pos).
 // local
-[[nodiscard]] std::optional<std::pair<int64_t, std::string>> strip_inner_loop(std::string inner, int64_t i) {
+[[nodiscard]] std::pair<int64_t, int64_t> strip_inner_ct_loop(std::string inner, int64_t i, int64_t found, int64_t ict, int64_t pos) {
   if (i < int64_t{0}) {
-    return std::nullopt;
-  } else if (al_at(inner, i) == int64_t{0}) {
-    return strip_inner_loop(inner, al_fx_sub(i, int64_t{1}));
+    return std::pair<int64_t, int64_t>{ict, pos};
   } else {
-    return al_cons(al_at(inner, i), al_sub(inner, int64_t{0}, i));
+    const auto b = al_at(inner, i);
+    const auto nz_m = al_shr((b | al_fx_sub(int64_t{0}, b)), int64_t{60});
+    const auto take = ((found ^ int64_t{-1}) & nz_m);
+    const auto nfound = (found | take);
+    const auto nict = ((take & b) | ((take ^ int64_t{-1}) & ict));
+    const auto npos = ((take & i) | ((take ^ int64_t{-1}) & pos));
+    return strip_inner_ct_loop(inner, al_fx_sub(i, int64_t{1}), nfound, nict, npos);
+  }
+}
+
+/// Strictly constant-time RFC 8446 Section 5.4 trailing-zero strip returning (ict . body-len),
+/// or (0 . 0) for empty/all-zero inner plaintext (zero secret-dependent branches; CT-taint audited).
+[[nodiscard]] std::pair<int64_t, int64_t> sansio_strip_inner_ct(std::string inner) {
+  const auto n = al_len(inner);
+  if (n <= int64_t{0}) {
+    return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
+  } else {
+    return strip_inner_ct_loop(inner, al_fx_sub(n, int64_t{1}), int64_t{0}, int64_t{0}, int64_t{0});
   }
 }
 
 /// Parse decrypted TLSInnerPlaintext into (content-type . body) or nil if empty/all-zero.
 // local
 [[nodiscard]] std::optional<std::pair<int64_t, std::string>> strip_inner(std::string inner) {
-  if (al_len(inner) == int64_t{0}) {
+  const auto p = sansio_strip_inner_ct(inner);
+  if (al_head(p) == int64_t{0}) {
     return std::nullopt;
   } else {
-    return strip_inner_loop(inner, al_fx_sub(al_len(inner), int64_t{1}));
+    return al_cons(al_head(p), al_sub(inner, int64_t{0}, al_tail(p)));
   }
 }
 
@@ -1177,7 +1243,8 @@ struct ParsedSH;
   const Strbuf sb_8 = push_lv32(sb_7, hs.alpn); // !unique
   const Strbuf sb_9 = push_lv32(sb_8, cd_blob); // !unique
   const Strbuf sb_10 = push_lv32(sb_9, hs.cv_pubkey); // !unique
-  return strbuf_to_str(sb_10);
+  const Strbuf sb_11 = push_lv32(sb_10, hs.cr_ctx); // !unique
+  return strbuf_to_str(sb_11);
 }
 
 /// Encode 34-byte 'H' SlotBag + non-secret HsState into opaque hs-state string.
@@ -1196,52 +1263,41 @@ struct ParsedSH;
     const auto hyb = (al_at_c<1>(s) == int64_t{1});
     const auto rx_seq = u32_be_at(s, int64_t{2});
     const auto p1 = read_lv32(s, int64_t{6});
-    if (al_is_null(p1)) {
+    const auto p2 = al_if(al_is_null(p1), [&]() { return nullptr; }, [&]() { return read_lv32(s, al_tail(p1)); });
+    const auto p3 = al_if(al_is_null(p2), [&]() { return nullptr; }, [&]() { return read_lv32(s, al_tail(p2)); });
+    const auto p4 = al_if(al_is_null(p3), [&]() { return nullptr; }, [&]() { return read_lv32(s, al_tail(p3)); });
+    const auto p5 = al_if(al_is_null(p4), [&]() { return nullptr; }, [&]() { return read_lv32(s, al_tail(p4)); });
+    const auto p6 = al_if(al_is_null(p5), [&]() { return nullptr; }, [&]() { return read_lv32(s, al_tail(p5)); });
+    const auto p7 = al_if(al_is_null(p6), [&]() { return nullptr; }, [&]() { return read_lv32(s, al_tail(p6)); });
+    if (al_is_null(p1) ||
+      al_is_null(p2) ||
+      al_is_null(p3) ||
+      al_is_null(p4) ||
+      al_is_null(p5) ||
+      al_is_null(p6) ||
+      al_is_null(p7) ||
+      (!(al_tail(p7) == al_len(s)))) {
       return std::nullopt;
     } else {
-      const auto p2 = read_lv32(s, al_tail(p1));
-      if (al_is_null(p2)) {
+      (void)(decode_der_list(al_head(p5)));
+      if (false) {
         return std::nullopt;
-      } else {
-        const auto p3 = read_lv32(s, al_tail(p2));
-        if (al_is_null(p3)) {
-          return std::nullopt;
-        } else {
-          const auto p4 = read_lv32(s, al_tail(p3));
-          if (al_is_null(p4)) {
-            return std::nullopt;
-          } else {
-            const auto p5 = read_lv32(s, al_tail(p4));
-            if (al_is_null(p5)) {
-              return std::nullopt;
-            } else {
-              const auto p6 = read_lv32(s, al_tail(p5));
-              if (al_is_null(p6) || (!(al_tail(p6) == al_len(s)))) {
-                return std::nullopt;
-              } else {
-                (void)(decode_der_list(al_head(p5)));
-                if (false) {
-                  return std::nullopt;
-                }
-                if (false) {
-                  return make_hsstate(
-                    stage,
-                    hyb,
-                    rx_seq,
-                    al_head(p1),
-                    al_head(p2),
-                    al_head(p3),
-                    al_head(p4),
-                    ders,
-                    al_head(p6)
-                  );
-                }
-                return std::nullopt;
-              }
-            }
-          }
-        }
       }
+      if (false) {
+        return make_hsstate(
+          stage,
+          hyb,
+          rx_seq,
+          al_head(p1),
+          al_head(p2),
+          al_head(p3),
+          al_head(p4),
+          ders,
+          al_head(p6),
+          al_head(p7)
+        );
+      }
+      return std::nullopt;
     }
   }
 }
@@ -1358,38 +1414,32 @@ struct ParsedSH;
   return strbuf_to_str(sb_4);
 }
 
-/// Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed).
+/// Build RFC 8446 ClientHello (CH1 when sel-grp == 0; HRR CH2 with sel-grp key share & optional cookie).
+/// kex-policy: 0 = hybrid-preferred (X25519MLKEM768 + X25519), 1 = hybrid-only, 2 = classic X25519-only.
 // local
-[[nodiscard]] std::string build_client_hello(std::string ch_rand, std::string hyb_share, std::string x_share, int64_t kex_policy, std::string sni, std::string alpn) {
+[[nodiscard]] std::string build_client_hello_opts(std::string ch_rand, std::string hyb_share, std::string x_share, int64_t kex_policy, std::string sni, std::string alpn, int64_t sel_grp, std::string cookie) {
   const auto groups_body = [&]() -> AlVal {
     if (kex_policy == int64_t{1}) {
-      const Strbuf sb = strbuf_new(int64_t{4}); // !unique
-      const Strbuf sb_2 = push_u16_be(sb, int64_t{2}); // !unique
-      const Strbuf sb_3 = push_u16_be(sb_2, grp_x25519_mlkem768()); // !unique
-      return strbuf_to_str(sb_3);
+      return al_cat(tc::bytes_u16_be(int64_t{2}), tc::bytes_u16_be(grp_x25519_mlkem768()));
+    } else if (kex_policy == int64_t{2}) {
+      return al_cat(tc::bytes_u16_be(int64_t{2}), tc::bytes_u16_be(grp_x25519()));
     } else {
-      const Strbuf sb = strbuf_new(int64_t{6}); // !unique
-      const Strbuf sb_2 = push_u16_be(sb, int64_t{4}); // !unique
-      const Strbuf sb_3 = push_u16_be(sb_2, grp_x25519_mlkem768()); // !unique
-      const Strbuf sb_4 = push_u16_be(sb_3, grp_x25519()); // !unique
-      return strbuf_to_str(sb_4);
+      return al_cat(tc::bytes_u16_be(int64_t{4}), al_cat(tc::bytes_u16_be(grp_x25519_mlkem768()), tc::bytes_u16_be(grp_x25519())));
     }
   }();
-  const auto ks_entries = al_if((kex_policy == int64_t{1}), [&]() { return encode_key_share_entry(grp_x25519_mlkem768(), hyb_share); }, [&]() { return al_cat(encode_key_share_entry(grp_x25519_mlkem768(), hyb_share), encode_key_share_entry(grp_x25519(), x_share)); });
-  const auto ks_body = [&]() -> AlVal {
-    const Strbuf sb = strbuf_new(al_fx_add(int64_t{2}, al_len(ks_entries))); // !unique
-    const Strbuf sb_2 = push_u16_be(sb, al_len(ks_entries)); // !unique
-    const Strbuf sb_3 = strbuf_push_str_bang(sb_2, ks_entries); // !unique
-    return strbuf_to_str(sb_3);
+  const auto ks_entries = [&]() -> AlVal {
+    if ((sel_grp == grp_x25519()) || (kex_policy == int64_t{2})) {
+      return encode_key_share_entry(grp_x25519(), x_share);
+    } else if ((sel_grp == grp_x25519_mlkem768()) || (kex_policy == int64_t{1})) {
+      return encode_key_share_entry(grp_x25519_mlkem768(), hyb_share);
+    } else {
+      return al_cat(encode_key_share_entry(grp_x25519_mlkem768(), hyb_share), encode_key_share_entry(grp_x25519(), x_share));
+    }
   }();
-  const auto sv_body = [&]() -> AlVal {
-    const Strbuf sb = strbuf_new(int64_t{3}); // !unique
-    const Strbuf sb_2 = strbuf_push_byte_bang(sb, int64_t{2}); // !unique
-    const Strbuf sb_3 = strbuf_push_byte_bang(sb_2, int64_t{3}); // !unique
-    const Strbuf sb_4 = strbuf_push_byte_bang(sb_3, int64_t{4}); // !unique
-    return strbuf_to_str(sb_4);
-  }();
-  const auto exts = al_cat(build_sni_ext(sni), al_cat(tls_ext(int64_t{43}, sv_body), al_cat(tls_ext(int64_t{10}, groups_body), al_cat(tls_ext(int64_t{51}, ks_body), al_cat(build_sigalgs_ext(), build_alpn_ext(alpn))))));
+  const auto ks_body = al_cat(tc::bytes_u16_be(al_len(ks_entries)), ks_entries);
+  const auto ck_ext = al_if((al_len(cookie) == int64_t{0}), [&]() { return ""; }, [&]() { return tls_ext(int64_t{44}, al_cat(tc::bytes_u16_be(al_len(cookie)), cookie)); });
+  const auto sv_body = al_cat(al_bytes_byte(int64_t{2}), al_cat(al_bytes_byte(int64_t{3}), al_bytes_byte(int64_t{4})));
+  const auto exts = al_cat(build_sni_ext(sni), al_cat(tls_ext(int64_t{43}, sv_body), al_cat(tls_ext(int64_t{10}, groups_body), al_cat(tls_ext(int64_t{51}, ks_body), al_cat(ck_ext, al_cat(build_sigalgs_ext(), build_alpn_ext(alpn)))))));
   const Strbuf sb = strbuf_new(al_fx_add(int64_t{64}, al_len(exts))); // !unique
   const Strbuf sb_2 = strbuf_push_byte_bang(sb, int64_t{3}); // !unique
   const Strbuf sb_3 = strbuf_push_byte_bang(sb_2, int64_t{3}); // !unique
@@ -1404,6 +1454,21 @@ struct ParsedSH;
   const Strbuf sb_12 = push_u16_be(sb_11, al_len(exts)); // !unique
   const Strbuf sb_13 = strbuf_push_str_bang(sb_12, exts); // !unique
   return hs_msg(int64_t{1}, strbuf_to_str(sb_13));
+}
+
+/// Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed).
+// local
+[[nodiscard]] std::string build_client_hello(std::string ch_rand, std::string hyb_share, std::string x_share, int64_t kex_policy, std::string sni, std::string alpn) {
+  return build_client_hello_opts(
+    ch_rand,
+    hyb_share,
+    x_share,
+    kex_policy,
+    sni,
+    alpn,
+    int64_t{0},
+    ""
+  );
 }
 
 /// Parse a length-prefixed TLS extension block starting at off into a map (rejects duplicates/truncation).
@@ -1444,19 +1509,10 @@ struct ParsedSH;
   }
 }
 
-/// RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel (32 bytes).
+/// RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel = SHA-256("HelloRetryRequest").
 // local
 [[nodiscard]] std::string hrr_magic_random() {
-  const Strbuf sb = strbuf_new(int64_t{32}); // !unique
-  const Strbuf sb_2 = push_u32_be(sb, int64_t{3475090804LL}); // !unique
-  const Strbuf sb_3 = push_u32_be(sb_2, int64_t{3852067089LL}); // !unique
-  const Strbuf sb_4 = push_u32_be(sb_3, int64_t{3189574658LL}); // !unique
-  const Strbuf sb_5 = push_u32_be(sb_4, int64_t{510048401}); // !unique
-  const Strbuf sb_6 = push_u32_be(sb_5, int64_t{3265368342LL}); // !unique
-  const Strbuf sb_7 = push_u32_be(sb_6, int64_t{2060159582}); // !unique
-  const Strbuf sb_8 = push_u32_be(sb_7, int64_t{127797730}); // !unique
-  const Strbuf sb_9 = push_u32_be(sb_8, int64_t{3366466460LL}); // !unique
-  return strbuf_to_str(sb_9);
+  return tc::tls_hash(int64_t{32}, "HelloRetryRequest");
 }
 
 /// True iff server_random carries RFC 8446 Section 4.1.3 HRR magic or TLS 1.1/1.2 downgrade sentinel.
@@ -1466,6 +1522,127 @@ struct ParsedSH;
     al_equal(rnd, hrr_magic_random()) ||
     (al_equal(al_sub(rnd, int64_t{24}, int64_t{31}), "DOWNGRD") &&
       ((al_at_c<31>(rnd) == int64_t{0}) || (al_at_c<31>(rnd) == int64_t{1}))));
+}
+
+/// Parse and validate an RFC 8446 Section 4.1.4 HelloRetryRequest against kex-policy, or nil.
+// local
+[[nodiscard]] std::optional<ParsedHrr> parse_hrr(std::string msg, int64_t kex_policy) {
+  const auto n = al_len(msg);
+  if ((n < int64_t{42}) ||
+    (!(al_at_c<0>(msg) == int64_t{2})) ||
+    (!(al_fx_add(int64_t{4}, tc::u24_be_at(msg, int64_t{1})) == n)) ||
+    (!(al_at_c<4>(msg) == int64_t{3})) ||
+    (!(al_at_c<5>(msg) == int64_t{3}))) {
+    return std::nullopt;
+  } else {
+    const auto rnd = al_sub(msg, int64_t{6}, int64_t{38});
+    const auto sid_len = al_at_c<38>(msg);
+    const auto cs_off = al_fx_add(int64_t{39}, sid_len);
+    if ((!(al_equal(rnd, hrr_magic_random()))) ||
+      (!(sid_len == int64_t{0})) ||
+      (al_fx_add(cs_off, int64_t{3}) > n)) {
+      return std::nullopt;
+    } else {
+      const auto cipher = tc::u16_be_at(msg, cs_off);
+      const auto comp = al_at(msg, al_fx_add(cs_off, int64_t{2}));
+      const auto exts = parse_exts_exact(msg, al_fx_add(cs_off, int64_t{3}));
+      if ((!(comp == int64_t{0})) ||
+        (cipher_to_ctag(cipher) == int64_t{0}) ||
+        al_is_null(exts) ||
+        (!(al_has(exts, int64_t{43})))) {
+        return std::nullopt;
+      } else {
+        const auto sv = al_get(exts, int64_t{43});
+        const auto has_ks = al_has(exts, int64_t{51});
+        const auto has_ck = al_has(exts, int64_t{44});
+        const auto exp_n = al_fx_add(int64_t{1}, al_fx_add((al_truthy(has_ks) ? int64_t{1} : int64_t{0}), (al_truthy(has_ck) ? int64_t{1} : int64_t{0})));
+        const auto sv_ok = ((al_len(sv) == int64_t{2}) &&
+          (al_at_c<0>(sv) == int64_t{3}) &&
+          (al_at_c<1>(sv) == int64_t{4}));
+        const auto grp = [&]() -> AlVal {
+          if (al_truthy(has_ks)) {
+            const auto ks = al_get(exts, int64_t{51});
+            if (al_len(ks) == int64_t{2}) {
+              return tc::u16_be_at(ks, int64_t{0});
+            } else {
+              return int64_t{-1};
+            }
+          } else {
+            return int64_t{0};
+          }
+        }();
+        const auto grp_ok = ((grp == int64_t{0}) ||
+          ((!(kex_policy == int64_t{2})) && (grp == grp_x25519_mlkem768())) ||
+          ((!(kex_policy == int64_t{1})) && (grp == grp_x25519())));
+        const auto ck = [&]() -> AlVal {
+          if (al_truthy(has_ck)) {
+            const auto cb = al_get(exts, int64_t{44});
+            if ((al_len(cb) >= int64_t{3}) &&
+              (al_fx_add(int64_t{2}, tc::u16_be_at(cb, int64_t{0})) == al_len(cb))) {
+              return al_sub(cb, int64_t{2}, al_len(cb));
+            } else {
+              return nullptr;
+            }
+          } else {
+            return "";
+          }
+        }();
+        if ((!al_truthy(sv_ok)) ||
+          (!al_truthy(grp_ok)) ||
+          al_is_null(ck) ||
+          (!(al_len(exts) == exp_n)) ||
+          ((!al_truthy(has_ks)) && (!al_truthy(has_ck)))) {
+          return std::nullopt;
+        } else {
+          return make_parsedhrr(cipher, grp, ck);
+        }
+      }
+    }
+  }
+}
+
+/// Parse RFC 8446 Section 4.3.2 CertificateRequest (msg_type = 13), returning (ctx . offers-ed25519) or nil.
+// local
+[[nodiscard]] std::optional<std::pair<std::string, bool>> parse_cert_req(std::string msg) {
+  const auto n = al_len(msg);
+  if ((n < int64_t{7}) ||
+    (!(al_at_c<0>(msg) == int64_t{13})) ||
+    (!(al_fx_add(int64_t{4}, tc::u24_be_at(msg, int64_t{1})) == n))) {
+    return std::nullopt;
+  } else {
+    const auto clen = al_at_c<4>(msg);
+    const auto eoff = al_fx_add(int64_t{5}, clen);
+    if (al_fx_add(eoff, int64_t{2}) > n) {
+      return std::nullopt;
+    } else {
+      const auto exts = parse_exts_exact(msg, eoff);
+      if (al_is_null(exts) || (!(al_has(exts, int64_t{13})))) {
+        return std::nullopt;
+      } else {
+        const auto sa = al_get(exts, int64_t{13});
+        const auto sal = al_len(sa);
+        if ((sal < int64_t{4}) ||
+          (!(al_fx_add(int64_t{2}, tc::u16_be_at(sa, int64_t{0})) == sal)) ||
+          (!((sal & int64_t{1}) == int64_t{0}))) {
+          return std::nullopt;
+        } else {
+          return al_cons(al_sub(msg, int64_t{5}, eoff), u16_list_has_p(sa, int64_t{2}, sal, int64_t{2055}));
+        }
+      }
+    }
+  }
+}
+
+/// True iff big-endian u16 array s[i..end) contains target.
+// local
+[[nodiscard]] bool u16_list_has_p(std::string s, int64_t i, int64_t end, int64_t target) {
+  if (i >= end) {
+    return false;
+  } else if (tc::u16_be_at(s, i) == target) {
+    return true;
+  } else {
+    return u16_list_has_p(s, al_fx_add(i, int64_t{2}), end, target);
+  }
 }
 
 /// Parse and strictly validate an RFC 8446 ServerHello handshake message against kex-policy.
@@ -1509,11 +1686,12 @@ struct ParsedSH;
           const auto grp = tc::u16_be_at(ks, int64_t{0});
           const auto klen = tc::u16_be_at(ks, int64_t{2});
           const auto share = al_if((al_fx_add(int64_t{4}, klen) == al_len(ks)), [&]() { return al_sub(ks, int64_t{4}, al_len(ks)); }, [&]() { return ""; });
-          if ((grp == grp_x25519_mlkem768()) &&
+          if ((!(kex_policy == int64_t{2})) &&
+            (grp == grp_x25519_mlkem768()) &&
             (klen == int64_t{1120}) &&
             (al_len(share) == int64_t{1120})) {
             return make_parsedsh(cipher, grp, share);
-          } else if ((kex_policy == int64_t{0}) &&
+          } else if ((!(kex_policy == int64_t{1})) &&
             (grp == grp_x25519()) &&
             (klen == int64_t{32}) &&
             (al_len(share) == int64_t{32})) {
@@ -2050,7 +2228,6 @@ struct ParsedSH;
           return r::err("ERR_ARG");
         } else {
           const auto lo_s = al_fx_div(lo_ms, int64_t{1000});
-          const auto hi_s = al_fx_div(al_fx_add(hi_ms, int64_t{999}), int64_t{1000});
           const auto h_opt = al_if((al_len(sni) > int64_t{0}), [&]() { return sni; }, [&]() { return nullptr; });
           const auto opts_lo = xver::verifyopts_with_min_rsa_bits(
             xver::verifyopts_with_strict_san(
@@ -2062,59 +2239,41 @@ struct ParsedSH;
             ),
             int64_t{2048}
           );
-          const auto opts_hi = xver::verifyopts_with_min_rsa_bits(
-            xver::verifyopts_with_strict_san(
-              xver::verifyopts_with_eku(
-                xver::verifyopts_with_hostname(xver::x509_verify_opts(hi_s), h_opt),
-                xext::oid_eku_server_auth()
-              ),
-              true
-            ),
-            int64_t{2048}
-          );
           const auto r_lo = xver::x509_verify_chain(leaf, inters, roots, opts_lo);
-          const auto r_hi = xver::x509_verify_chain(leaf, inters, roots, opts_hi);
           (void)(r_lo);
           if (false) {
             return r::err("ERR_NET_PROTO");
           }
           if (false) {
-            (void)(r_hi);
-            if (false) {
+            const auto vchain = xver::verifyresult_chain(vr_lo);
+            const auto vbounds = certs_to_bounds_ms(vchain, {});
+            if (!(bounds_cover_interval_p(vbounds, lo_ms, hi_ms))) {
+              return r::err("ERR_STATE");
+            } else if ((mode == int64_t{2}) && (!al_truthy(pin_ok))) {
               return r::err("ERR_NET_PROTO");
+            } else if (!al_truthy(san_ok)) {
+              return r::err("ERR_NET_PROTO");
+            } else {
+              return r::ok(
+                make_sansiopeerinfo(
+                  leaf_pk,
+                  cv_pk,
+                  xext::subjectaltname_dns_names(san),
+                  xext::subjectaltname_ip_strings(san),
+                  true,
+                  true,
+                  pin_ok,
+                  hs.kex_hybrid,
+                  hs.alpn,
+                  al_fx_mul(xext::x509cert_not_before_unix(leaf), int64_t{1000}),
+                  al_fx_mul(xext::x509cert_not_after_unix(leaf), int64_t{1000}),
+                  al_len(vchain),
+                  tot_bytes,
+                  vbounds,
+                  aead_lim
+                )
+              );
             }
-            if (false) {
-              const auto vchain = xver::verifyresult_chain(vr_lo);
-              const auto vbounds = certs_to_bounds_ms(vchain, {});
-              if (!(bounds_cover_interval_p(vbounds, lo_ms, hi_ms))) {
-                return r::err("ERR_STATE");
-              } else if ((mode == int64_t{2}) && (!al_truthy(pin_ok))) {
-                return r::err("ERR_NET_PROTO");
-              } else if (!al_truthy(san_ok)) {
-                return r::err("ERR_NET_PROTO");
-              } else {
-                return r::ok(
-                  make_sansiopeerinfo(
-                    leaf_pk,
-                    cv_pk,
-                    xext::subjectaltname_dns_names(san),
-                    xext::subjectaltname_ip_strings(san),
-                    true,
-                    true,
-                    pin_ok,
-                    hs.kex_hybrid,
-                    hs.alpn,
-                    al_fx_mul(xext::x509cert_not_before_unix(leaf), int64_t{1000}),
-                    al_fx_mul(xext::x509cert_not_after_unix(leaf), int64_t{1000}),
-                    al_len(vchain),
-                    tot_bytes,
-                    vbounds,
-                    aead_lim
-                  )
-                );
-              }
-            }
-            return {};
           }
           return {};
         }
@@ -2173,67 +2332,80 @@ struct ParsedSH;
     const auto ml_seed = al_at_c<1>(mats);
     const auto ch_rand = al_at_c<2>(mats);
     const auto kex_pol = cfg.kex_policy;
-    const auto hyb_r = [&]() -> AlVal {
-      // with-arena
-      return kem::x25519_mlkem768_client_share(ml_seed, x_sk);
+    const auto shares_r = [&]() -> AlVal {
+      if (kex_pol == int64_t{2}) {
+        (void)([&]() -> AlVal {
+          // with-arena
+          return c::x25519_base(x_sk);
+        }());
+        if (false) {
+          return r::err("ERR_STATE");
+        }
+        if (false) {
+          return r::ok(al_cons("", xp));
+        }
+        return nullptr;
+      } else {
+        (void)([&]() -> AlVal {
+          // with-arena
+          return kem::x25519_mlkem768_client_share(ml_seed, x_sk);
+        }());
+        if (false) {
+          return r::err("ERR_STATE");
+        }
+        if (false) {
+          return r::ok(al_cons(hs, al_sub(hs, int64_t{1184}, int64_t{1216})));
+        }
+        return nullptr;
+      }
     }();
-    const auto x_r = [&]() -> AlVal {
-      // with-arena
-      return c::x25519_base(x_sk);
-    }();
-    (void)(hyb_r);
+    (void)(shares_r);
     if (false) {
       return r::err("ERR_STATE");
     }
     if (false) {
-      (void)(x_r);
-      if (false) {
-        return r::err("ERR_STATE");
-      }
-      if (false) {
-        const auto ch_msg = build_client_hello(ch_rand, hyb_share, x_pub, kex_pol, cfg.sni, cfg.alpn);
-        const auto ch_rec = sansio_build_record(int64_t{22}, int64_t{1}, ch_msg);
-        if (out_cap < al_len(ch_rec)) {
-          return r::err("ERR_SIZE");
-        } else {
-          const auto wrap_key = al_sha256(al_cat("AOS-TLS13-SANSIO-EPH-WRAP-V1", seed32));
-          const auto eph_slot = secret_slot_from_bytes(wrap_key);
-          const auto wrapped = al_if((eph_slot > int64_t{0}), [&]() { return secret_slot_aead_seal(int64_t{3}, eph_slot, eph_wrap_nonce(), eph_wrap_aad(), seed32); }, [&]() { return ""; });
-          if ((eph_slot <= int64_t{0}) || (!(al_len(wrapped) == int64_t{48}))) {
-            if (eph_slot > int64_t{0}) {
-              (void)(secret_slot_wipe_bang(eph_slot));
-            }
-            return r::err("ERR_STATE");
-          } else {
-            const auto cid = seed_to_ctx_id(seed32);
-            const auto bag0 = make_slotbag(int64_t{0}, eph_slot, int64_t{0}, int64_t{0}, int64_t{0});
-            const auto hs0 = make_hsstate(
-              sansio_stage_ch_sent(),
-              nullptr,
-              int64_t{0},
-              wrapped,
-              ch_msg,
-              "",
-              "",
-              nullptr,
-              ""
-            );
-            const auto ctx0 = make_sansiocorectx(
-              cid,
-              int64_t{0},
-              int64_t{0},
-              int64_t{0},
-              sansio_limit_gcm(),
-              sansio_suite_gcm(),
-              nullptr,
-              eph_slot,
-              encode_hs_blob(bag0, hs0)
-            );
-            return r::ok(al_cons(ctx0, ch_rec));
+      const auto ch_msg = build_client_hello(ch_rand, al_head(sp), al_tail(sp), kex_pol, cfg.sni, cfg.alpn);
+      const auto ch_rec = sansio_build_record(int64_t{22}, int64_t{1}, ch_msg);
+      if (out_cap < al_len(ch_rec)) {
+        return r::err("ERR_SIZE");
+      } else {
+        const auto wrap_key = al_sha256(al_cat("AOS-TLS13-SANSIO-EPH-WRAP-V1", seed32));
+        const auto eph_slot = secret_slot_from_bytes(wrap_key);
+        const auto wrapped = al_if((eph_slot > int64_t{0}), [&]() { return secret_slot_aead_seal(int64_t{3}, eph_slot, eph_wrap_nonce(), eph_wrap_aad(), seed32); }, [&]() { return ""; });
+        if ((eph_slot <= int64_t{0}) || (!(al_len(wrapped) == int64_t{48}))) {
+          if (eph_slot > int64_t{0}) {
+            (void)(secret_slot_wipe_bang(eph_slot));
           }
+          return r::err("ERR_STATE");
+        } else {
+          const auto cid = seed_to_ctx_id(seed32);
+          const auto bag0 = make_slotbag(int64_t{0}, eph_slot, int64_t{0}, int64_t{0}, int64_t{0});
+          const auto hs0 = make_hsstate(
+            sansio_stage_ch_sent(),
+            nullptr,
+            int64_t{0},
+            wrapped,
+            ch_msg,
+            "",
+            "",
+            nullptr,
+            "",
+            ""
+          );
+          const auto ctx0 = make_sansiocorectx(
+            cid,
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sansio_limit_gcm(),
+            sansio_suite_gcm(),
+            nullptr,
+            eph_slot,
+            encode_hs_blob(bag0, hs0)
+          );
+          return r::ok(al_cons(ctx0, ch_rec));
         }
       }
-      return {};
     }
     return {};
   }
@@ -2253,9 +2425,122 @@ struct ParsedSH;
   }
 }
 
-/// Process a plaintext ServerHello record (type 22) in stage CH_SENT, installing handshake SecretSlots.
+/// Process an RFC 8446 Section 4.1.4 HelloRetryRequest in stage CH_SENT (rejects second HRR fail-closed),
+/// emitting ClientHello2 with message_hash transcript replacement while keeping eph-slot live for SH2.
 // local
-[[nodiscard]] SansIoStep step_server_hello(SansIoCoreCtx ctx, SansIoCfg cfg, SlotBag bag0, HsState hs, std::string rec) {
+[[nodiscard]] SansIoStep step_hrr(SansIoCoreCtx ctx, SansIoCfg cfg, SlotBag bag0, HsState hs, std::string sh_msg, int64_t out_cap) {
+  const auto cid = ctx.ctx_id;
+  const auto eph_slot = bag0.s0;
+  const auto ph = al_if(sansio_hrr_stage_ok_p(hs.stage), [&]() { return parse_hrr(sh_msg, cfg.kex_policy); }, [&]() { return nullptr; });
+  if (al_is_null(ph)) {
+    (void)(wipe_slot_bag_bang(bag0));
+    return SansStepFatal{cid, "ERR_NET_PROTO"};
+  } else {
+    const auto seed_opt = secret_slot_aead_open(
+      int64_t{3},
+      eph_slot,
+      eph_wrap_nonce(),
+      eph_wrap_aad(),
+      hs.wrapped_sec
+    );
+    if (al_is_null(seed_opt) || (!(al_len(seed_opt) == int64_t{32}))) {
+      (void)(wipe_slot_bag_bang(bag0));
+      return SansStepFatal{cid, "ERR_STATE"};
+    } else {
+      const auto mats = [&]() -> AlVal {
+        // with-arena
+        return derive_eph_materials(seed_opt);
+      }();
+      const auto x_sk = al_at_c<0>(mats);
+      const auto ml_seed = al_at_c<1>(mats);
+      const auto ch_rand = al_at_c<2>(mats);
+      const auto cipher = ph.cipher;
+      const auto grp = ph.group;
+      const auto shares_r = [&]() -> AlVal {
+        if ((grp == grp_x25519()) || (cfg.kex_policy == int64_t{2})) {
+          (void)([&]() -> AlVal {
+            // with-arena
+            return c::x25519_base(x_sk);
+          }());
+          if (false) {
+            return r::err("ERR_STATE");
+          }
+          if (false) {
+            return r::ok(al_cons("", xp));
+          }
+          return nullptr;
+        } else {
+          (void)([&]() -> AlVal {
+            // with-arena
+            return kem::x25519_mlkem768_client_share(ml_seed, x_sk);
+          }());
+          if (false) {
+            return r::err("ERR_STATE");
+          }
+          if (false) {
+            return r::ok(al_cons(hs, al_sub(hs, int64_t{1184}, int64_t{1216})));
+          }
+          return nullptr;
+        }
+      }();
+      (void)(shares_r);
+      if (false) {
+        (void)(wipe_slot_bag_bang(bag0));
+        return SansStepFatal{cid, "ERR_STATE"};
+      }
+      if (false) {
+        const auto hl = tc::tls_cipher_hash_len(cipher);
+        const auto ch2_msg = build_client_hello_opts(
+          ch_rand,
+          al_head(sp),
+          al_tail(sp),
+          cfg.kex_policy,
+          cfg.sni,
+          cfg.alpn,
+          grp,
+          ph.cookie
+        );
+        const auto ch2_rec = sansio_build_record(int64_t{22}, int64_t{3}, ch2_msg);
+        if (out_cap < al_len(ch2_rec)) {
+          return SansStepRetry{ctx, "ERR_SIZE"};
+        } else {
+          const auto mh_msg = hs_msg(int64_t{254}, tc::tls_hash(hl, hs.transcript));
+          const auto tr_hrr = al_cat(mh_msg, al_cat(sh_msg, ch2_msg));
+          const auto hrr_pin = (al_shl(cipher, int64_t{16}) | grp);
+          const auto hs1 = make_hsstate(
+            sansio_stage_hrr_sent(),
+            nullptr,
+            hrr_pin,
+            hs.wrapped_sec,
+            tr_hrr,
+            "",
+            "",
+            nullptr,
+            "",
+            ""
+          );
+          const auto ctx1 = make_sansiocorectx(
+            cid,
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            cipher_to_aead_limit(cipher),
+            cipher_to_suite_id(cipher),
+            nullptr,
+            eph_slot,
+            encode_hs_blob(bag0, hs1)
+          );
+          return SansStepOk{ctx1, ch2_rec, SansEvNone{}};
+        }
+      }
+      return {};
+    }
+  }
+}
+
+/// Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT.
+// local
+[[nodiscard]] SansIoStep step_server_hello(SansIoCoreCtx ctx, SansIoCfg cfg, SlotBag bag0, HsState hs, std::string rec, int64_t out_cap) {
   const auto cid = ctx.ctx_id;
   const auto eph_slot = bag0.s0;
   const auto fail_bang = [=](std::string code) -> SansIoStep {
@@ -2273,88 +2558,100 @@ struct ParsedSH;
     return fail_bang("ERR_NET_PROTO");
   } else {
     const auto sh_msg = al_sub(rec, int64_t{5}, al_len(rec));
-    const auto psh = parse_server_hello(sh_msg, cfg.kex_policy);
-    if (al_is_null(psh)) {
-      return fail_bang("ERR_NET_PROTO");
+    if ((al_len(sh_msg) >= int64_t{38}) &&
+      al_equal(al_sub(sh_msg, int64_t{6}, int64_t{38}), hrr_magic_random())) {
+      return step_hrr(ctx, cfg, bag0, hs, sh_msg, out_cap);
     } else {
-      const auto seed_opt = secret_slot_aead_open(
-        int64_t{3},
-        eph_slot,
-        eph_wrap_nonce(),
-        eph_wrap_aad(),
-        hs.wrapped_sec
-      );
-      (void)(secret_slot_wipe_bang(eph_slot));
-      if (al_is_null(seed_opt) || (!(al_len(seed_opt) == int64_t{32}))) {
-        return SansStepFatal{cid, "ERR_STATE"};
+      const auto psh = parse_server_hello(sh_msg, cfg.kex_policy);
+      if (al_is_null(psh) ||
+        ((hs.stage == sansio_stage_hrr_sent()) &&
+          al_truthy([&]() -> AlVal {
+            const auto hc = al_shr(hs.hs_rx_seq, int64_t{16});
+            const auto hg = (hs.hs_rx_seq & int64_t{65535});
+            return ((!(psh.cipher == hc)) || ((hg > int64_t{0}) && (!(psh.group == hg))));
+          }()))) {
+        return fail_bang("ERR_NET_PROTO");
       } else {
-        (void)(compute_kex_shared(seed_opt, psh.group, psh.share));
-        if (false) {
-          return SansStepFatal{cid, "ERR_NET_PROTO"};
-        }
-        if (false) {
-          const auto cipher = psh.cipher;
-          const auto ctag = cipher_to_ctag(cipher);
-          const auto hl = tc::tls_cipher_hash_len(cipher);
-          const auto halg = cipher_to_halg(cipher);
-          const auto kl = ((cipher == sansio_cs_aes128_gcm()) ? int64_t{16} : int64_t{32});
-          const auto tr1 = al_cat(hs.transcript, sh_msg);
-          const auto slots_and_wrap = [&]() -> AlVal {
-            // with-arena
-            const auto th_sh = tc::tls_hash(hl, tr1);
-            const auto empty_h = tc::tls_hash(hl, "");
-            const auto z = tc::zero_bytes(hl);
-            const auto early = tc::hkdf_extract_h(hl, z, z);
-            const auto d_early = tc::hkdf_expand_label_h(hl, early, "derived", empty_h, hl);
-            const auto hs_sec = tc::hkdf_extract_h(hl, d_early, shared);
-            const auto c_hs = tc::hkdf_expand_label_h(hl, hs_sec, "c hs traffic", th_sh, hl);
-            const auto s_hs = tc::hkdf_expand_label_h(hl, hs_sec, "s hs traffic", th_sh, hl);
-            const auto d_hs = tc::hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl);
-            const auto master = tc::hkdf_extract_h(hl, d_hs, z);
-            const auto cf_wrap_k = tc::hkdf_expand_label_h(hl, c_hs, "alien cf wrap", "", int64_t{32});
-            const auto s_master = secret_slot_from_bytes(master);
-            const auto s_cfw = secret_slot_from_bytes(cf_wrap_k);
-            const auto s_shs = secret_slot_from_bytes(s_hs);
-            const auto s_shk = al_if((s_shs > int64_t{0}), [&]() { return secret_slot_hkdf_expand(halg, s_shs, sansio_hkdf_label(kl, "key", ""), kl); }, [&]() { return int64_t{0}; });
-            const auto wchs = al_if((s_cfw > int64_t{0}), [&]() { return secret_slot_aead_seal(int64_t{3}, s_cfw, cf_wrap_nonce(), cf_wrap_aad(), c_hs); }, [&]() { return ""; });
-            return al_cons(make_slotbag(ctag, s_master, s_cfw, s_shs, s_shk), wchs);
-          }();
-          const auto bag1 = al_head(slots_and_wrap);
-          const auto wrapped_chs = al_tail(slots_and_wrap);
-          if ((bag1.s0 <= int64_t{0}) ||
-            (bag1.s1 <= int64_t{0}) ||
-            (bag1.s2 <= int64_t{0}) ||
-            (bag1.s3 <= int64_t{0}) ||
-            (!(al_len(wrapped_chs) == al_fx_add(hl, int64_t{16})))) {
-            (void)(wipe_slot_bag_bang(bag1));
-            return SansStepFatal{cid, "ERR_STATE"};
-          } else {
-            const auto hs1 = make_hsstate(
-              sansio_stage_sh_done(),
-              (psh.group == grp_x25519_mlkem768()),
-              int64_t{0},
-              wrapped_chs,
-              tr1,
-              "",
-              "",
-              nullptr,
-              ""
-            );
-            const auto ctx1 = make_sansiocorectx(
-              cid,
-              int64_t{0},
-              int64_t{0},
-              int64_t{0},
-              cipher_to_aead_limit(cipher),
-              cipher_to_suite_id(cipher),
-              nullptr,
-              bag1.s3,
-              encode_hs_blob(bag1, hs1)
-            );
-            return SansStepOk{ctx1, "", SansEvNone{}};
+        const auto seed_opt = secret_slot_aead_open(
+          int64_t{3},
+          eph_slot,
+          eph_wrap_nonce(),
+          eph_wrap_aad(),
+          hs.wrapped_sec
+        );
+        (void)(secret_slot_wipe_bang(eph_slot));
+        if (al_is_null(seed_opt) || (!(al_len(seed_opt) == int64_t{32}))) {
+          return SansStepFatal{cid, "ERR_STATE"};
+        } else {
+          (void)(compute_kex_shared(seed_opt, psh.group, psh.share));
+          if (false) {
+            return SansStepFatal{cid, "ERR_NET_PROTO"};
           }
+          if (false) {
+            const auto cipher = psh.cipher;
+            const auto ctag = cipher_to_ctag(cipher);
+            const auto hl = tc::tls_cipher_hash_len(cipher);
+            const auto halg = cipher_to_halg(cipher);
+            const auto kl = ((cipher == sansio_cs_aes128_gcm()) ? int64_t{16} : int64_t{32});
+            const auto tr1 = al_cat(hs.transcript, sh_msg);
+            const auto slots_and_wrap = [&]() -> AlVal {
+              // with-arena
+              const auto th_sh = tc::tls_hash(hl, tr1);
+              const auto empty_h = tc::tls_hash(hl, "");
+              const auto z = tc::zero_bytes(hl);
+              const auto early = tc::hkdf_extract_h(hl, z, z);
+              const auto d_early = tc::hkdf_expand_label_h(hl, early, "derived", empty_h, hl);
+              const auto hs_sec = tc::hkdf_extract_h(hl, d_early, shared);
+              const auto c_hs = tc::hkdf_expand_label_h(hl, hs_sec, "c hs traffic", th_sh, hl);
+              const auto s_hs = tc::hkdf_expand_label_h(hl, hs_sec, "s hs traffic", th_sh, hl);
+              const auto d_hs = tc::hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl);
+              const auto master = tc::hkdf_extract_h(hl, d_hs, z);
+              const auto cf_wrap_k = tc::hkdf_expand_label_h(hl, c_hs, "alien cf wrap", "", int64_t{32});
+              const auto s_master = secret_slot_from_bytes(master);
+              const auto s_cfw = secret_slot_from_bytes(cf_wrap_k);
+              const auto s_shs = secret_slot_from_bytes(s_hs);
+              const auto s_shk = al_if((s_shs > int64_t{0}), [&]() { return secret_slot_hkdf_expand(halg, s_shs, sansio_hkdf_label(kl, "key", ""), kl); }, [&]() { return int64_t{0}; });
+              const auto wchs = al_if((s_cfw > int64_t{0}), [&]() { return secret_slot_aead_seal(int64_t{3}, s_cfw, cf_wrap_nonce(), cf_wrap_aad(), c_hs); }, [&]() { return ""; });
+              return al_cons(make_slotbag(ctag, s_master, s_cfw, s_shs, s_shk), wchs);
+            }();
+            const auto bag1 = al_head(slots_and_wrap);
+            const auto wrapped_chs = al_tail(slots_and_wrap);
+            if ((bag1.s0 <= int64_t{0}) ||
+              (bag1.s1 <= int64_t{0}) ||
+              (bag1.s2 <= int64_t{0}) ||
+              (bag1.s3 <= int64_t{0}) ||
+              (!(al_len(wrapped_chs) == al_fx_add(hl, int64_t{16})))) {
+              (void)(wipe_slot_bag_bang(bag1));
+              return SansStepFatal{cid, "ERR_STATE"};
+            } else {
+              const auto hs1 = make_hsstate(
+                sansio_stage_sh_done(),
+                (psh.group == grp_x25519_mlkem768()),
+                int64_t{0},
+                wrapped_chs,
+                tr1,
+                "",
+                "",
+                nullptr,
+                "",
+                ""
+              );
+              const auto ctx1 = make_sansiocorectx(
+                cid,
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                cipher_to_aead_limit(cipher),
+                cipher_to_suite_id(cipher),
+                nullptr,
+                bag1.s3,
+                encode_hs_blob(bag1, hs1)
+              );
+              return SansStepOk{ctx1, "", SansEvNone{}};
+            }
+          }
+          return {};
         }
-        return {};
       }
     }
   }
@@ -2379,37 +2676,95 @@ struct ParsedSH;
   }
 }
 
-/// Build encrypted Client Finished record (type 23) from unwrapped c_hs_traffic and th_sf.
+/// Build encrypted Client flight record (optional mTLS Certificate + CertificateVerify, plus Client Finished).
 // local
-[[nodiscard]] std::optional<std::string> build_client_finished_rec(int64_t cipher, std::string c_hs, std::string th_sf) {
-  const auto hl = tc::tls_cipher_hash_len(cipher);
-  const auto fk = tc::hkdf_expand_label_h(hl, c_hs, "finished", "", hl);
-  const auto vd = tc::tls_hmac(hl, fk, th_sf);
-  const auto fin_msg = hs_msg(int64_t{20}, vd);
-  const auto inner = al_cat(fin_msg, al_bytes_byte(int64_t{22}));
-  const auto ckey_sl = pqc::tls_slot_from_key(tc::tls_traffic_key(cipher, c_hs));
-  const auto civ = tc::tls_traffic_iv(cipher, c_hs);
-  const auto hdr = sansio_build_record(int64_t{23}, int64_t{3}, tc::zero_bytes(int64_t{0}));
-  const auto aad = al_cat(al_sub(hdr, int64_t{0}, int64_t{3}), tc::bytes_u16_be(al_fx_add(al_len(inner), int64_t{16})));
-  if ((ckey_sl <= int64_t{0}) || (!(al_len(civ) == int64_t{12}))) {
-    if (ckey_sl > int64_t{0}) {
-      (void)(secret_slot_wipe_bang(ckey_sl));
-    }
+[[nodiscard]] std::optional<std::string> build_client_flight_rec(int64_t cipher, std::string c_hs, std::string tr_sf, std::string cr_ctx, std::optional<SansIoClientCred> cred) {
+  if ((!al_is_null(cred)) &&
+    ((al_len(cred.cert_der) <= int64_t{0}) || (!(al_len(cred.ed25519_seed) == int64_t{32})))) {
     return std::nullopt;
   } else {
-    const auto ct = pqc::tls_slot_seal(cipher, ckey_sl, sansio_tls_nonce(civ, int64_t{0}), aad, inner);
-    [[maybe_unused]] const auto _w = secret_slot_wipe_bang(ckey_sl);
-    if (!(al_len(ct) == al_fx_add(al_len(inner), int64_t{16}))) {
+    const auto hl = tc::tls_cipher_hash_len(cipher);
+    const auto mtls_p = (al_len(cr_ctx) > int64_t{0});
+    const auto raw_ctx = al_if(al_truthy(mtls_p), [&]() { return al_sub(cr_ctx, int64_t{1}, al_len(cr_ctx)); }, [&]() { return ""; });
+    const auto cc_msg = [&]() -> AlVal {
+      if (!al_truthy(mtls_p)) {
+        return "";
+      } else {
+        const auto entries = [&]() -> AlVal {
+          if (al_is_null(cred)) {
+            return "";
+          } else {
+            const auto d = cred.cert_der;
+            const Strbuf sb = strbuf_new(al_fx_add(int64_t{5}, al_len(d))); // !unique
+            const Strbuf sb_2 = push_u24_be(sb, al_len(d)); // !unique
+            const Strbuf sb_3 = strbuf_push_str_bang(sb_2, d); // !unique
+            const Strbuf sb_4 = push_u16_be(sb_3, int64_t{0}); // !unique
+            return strbuf_to_str(sb_4);
+          }
+        }();
+        const Strbuf sb = strbuf_new(al_fx_add(int64_t{4}, al_fx_add(al_len(raw_ctx), al_len(entries)))); // !unique
+        const Strbuf sb_2 = strbuf_push_byte_bang(sb, al_len(raw_ctx)); // !unique
+        const Strbuf sb_3 = strbuf_push_str_bang(sb_2, raw_ctx); // !unique
+        const Strbuf sb_4 = push_u24_be(sb_3, al_len(entries)); // !unique
+        const Strbuf sb_5 = strbuf_push_str_bang(sb_4, entries); // !unique
+        return hs_msg(int64_t{11}, strbuf_to_str(sb_5));
+      }
+    }();
+    const auto tr_cc = al_cat(tr_sf, cc_msg);
+    const auto ccv_msg = [&]() -> AlVal {
+      if ((!al_truthy(mtls_p)) || al_is_null(cred)) {
+        return "";
+      } else {
+        const auto cv_in = al_cat("                                                                ", "TLS 1.3, client CertificateVerify", al_bytes_byte(int64_t{0}), tc::tls_hash(hl, tr_cc));
+        (void)(c::ed25519_sign(cred.ed25519_seed, cv_in));
+        if (false) {
+          return "ERR";
+        }
+        if (false) {
+          const Strbuf sb = strbuf_new(al_fx_add(int64_t{4}, al_len(sig))); // !unique
+          const Strbuf sb_2 = push_u16_be(sb, int64_t{2055}); // !unique
+          const Strbuf sb_3 = push_u16_be(sb_2, al_len(sig)); // !unique
+          const Strbuf sb_4 = strbuf_push_str_bang(sb_3, sig); // !unique
+          return hs_msg(int64_t{15}, strbuf_to_str(sb_4));
+        }
+        return nullptr;
+      }
+    }();
+    if (al_equal(ccv_msg, "ERR")) {
       return std::nullopt;
     } else {
-      return al_cat(aad, ct);
+      const auto tr_fin = al_cat(tr_cc, ccv_msg);
+      const auto fk = tc::hkdf_expand_label_h(hl, c_hs, "finished", "", hl);
+      const auto vd = tc::tls_hmac(hl, fk, tc::tls_hash(hl, tr_fin));
+      const auto flight = al_cat(cc_msg, al_cat(ccv_msg, hs_msg(int64_t{20}, vd)));
+      const auto inner = al_cat(flight, al_bytes_byte(int64_t{22}));
+      const auto ckey_sl = pqc::tls_slot_from_key(tc::tls_traffic_key(cipher, c_hs));
+      const auto civ = tc::tls_traffic_iv(cipher, c_hs);
+      const auto hdr = sansio_build_record(int64_t{23}, int64_t{3}, tc::zero_bytes(int64_t{0}));
+      const auto aad = al_cat(al_sub(hdr, int64_t{0}, int64_t{3}), tc::bytes_u16_be(al_fx_add(al_len(inner), int64_t{16})));
+      if ((ckey_sl <= int64_t{0}) ||
+        (!(al_len(civ) == int64_t{12})) ||
+        (al_len(flight) > max_plaintext())) {
+        if (ckey_sl > int64_t{0}) {
+          (void)(secret_slot_wipe_bang(ckey_sl));
+        }
+        return std::nullopt;
+      } else {
+        const auto ct = pqc::tls_slot_seal(cipher, ckey_sl, sansio_tls_nonce(civ, int64_t{0}), aad, inner);
+        [[maybe_unused]] const auto _w = secret_slot_wipe_bang(ckey_sl);
+        if (!(al_len(ct) == al_fx_add(al_len(inner), int64_t{16}))) {
+          return std::nullopt;
+        } else {
+          return al_cat(aad, ct);
+        }
+      }
     }
   }
 }
 
-/// Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client Finished.
+/// Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client flight.
 // local
-[[nodiscard]] SansIoStep finish_handshake(SansIoCoreCtx ctx, SansIoCfg cfg, SlotBag bag0, HsState hs, std::string fin_msg, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] SansIoStep finish_handshake(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, std::string fin_msg, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto cid = ctx.ctx_id;
   const auto s_master = bag0.s0;
   const auto s_cfw = bag0.s1;
@@ -2418,7 +2773,6 @@ struct ParsedSH;
   const auto cipher = ctag_to_cipher(ctag);
   const auto hl = tc::tls_cipher_hash_len(cipher);
   const auto halg = cipher_to_halg(cipher);
-  const auto kl = ((cipher == sansio_cs_aes128_gcm()) ? int64_t{16} : int64_t{32});
   const auto fail_bang = [=](std::string code) -> SansIoStep {
     (void)(wipe_slot_bag_bang(bag0));
     return SansStepFatal{cid, code};
@@ -2438,7 +2792,9 @@ struct ParsedSH;
         return fail_bang(e);
       }
       if (false) {
-        const auto need_out = al_fx_add(int64_t{26}, hl);
+        const auto cr_ctx = hs.cr_ctx;
+        const auto extra = al_if((al_len(cr_ctx) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(int64_t{16}, al_fx_add(al_len(cr_ctx), al_if(al_is_null(cred), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(int64_t{76}, al_len(cred.cert_der)); }))); });
+        const auto need_out = al_fx_add(al_fx_add(int64_t{26}, hl), extra);
         if (out_cap < need_out) {
           return SansStepRetry{ctx, "ERR_SIZE"};
         } else {
@@ -2448,7 +2804,7 @@ struct ParsedSH;
           const auto cfin_rec = [&]() -> AlVal {
             if ((!al_is_null(chs_opt)) && (al_len(chs_opt) == hl)) {
               // with-arena
-              return build_client_finished_rec(cipher, chs_opt, th_sf);
+              return build_client_flight_rec(cipher, chs_opt, tr_sf, cr_ctx, cred);
             } else {
               return nullptr;
             }
@@ -2501,9 +2857,9 @@ struct ParsedSH;
   }
 }
 
-/// Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order.
+/// Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR).
 // local
-[[nodiscard]] r::Result<std::pair<HsState, r::Option<SansIoStep>>, std::string> apply_enc_hs_msg(SansIoCoreCtx ctx, SansIoCfg cfg, SlotBag bag0, HsState hs, std::string msg, std::string rest_frag, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] r::Result<std::pair<HsState, r::Option<SansIoStep>>, std::string> apply_enc_hs_msg(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, std::string msg, std::string rest_frag, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto stage = hs.stage;
   const auto typ = al_at_c<0>(msg);
   const auto tr0 = hs.transcript;
@@ -2525,11 +2881,33 @@ struct ParsedSH;
           rest_frag,
           alpn,
           nullptr,
+          "",
           ""
         ), r::none())
       );
     }
-  } else if ((stage == sansio_stage_ee_done()) && (typ == int64_t{11})) {
+  } else if ((stage == sansio_stage_ee_done()) && (typ == int64_t{13})) {
+    const auto cr = parse_cert_req(msg);
+    if (al_is_null(cr) || ((!al_is_null(cred)) && (!al_truthy(al_tail(cr))))) {
+      return r::err("ERR_NET_PROTO");
+    } else {
+      return r::ok(
+        al_cons(make_hsstate(
+          sansio_stage_cr_done(),
+          hs.kex_hybrid,
+          hs.hs_rx_seq,
+          hs.wrapped_sec,
+          tr1,
+          rest_frag,
+          hs.alpn,
+          nullptr,
+          "",
+          al_cat("1", al_head(cr))
+        ), r::none())
+      );
+    }
+  } else if (((stage == sansio_stage_ee_done()) || (stage == sansio_stage_cr_done())) &&
+    (typ == int64_t{11})) {
     const auto ders = parse_cert_msg(msg);
     if (al_list_empty(ders)) {
       return r::err("ERR_NET_PROTO");
@@ -2544,7 +2922,8 @@ struct ParsedSH;
           rest_frag,
           hs.alpn,
           ders,
-          ""
+          "",
+          hs.cr_ctx
         ), r::none())
       );
     }
@@ -2575,7 +2954,8 @@ struct ParsedSH;
               rest_frag,
               hs.alpn,
               ders,
-              spki_canonical_bytes(pub)
+              spki_canonical_bytes(pub),
+              hs.cr_ctx
             ), r::none())
           );
         }
@@ -2586,7 +2966,7 @@ struct ParsedSH;
     if (al_len(rest_frag) > int64_t{0}) {
       return r::err("ERR_NET_PROTO");
     } else {
-      return r::ok(al_cons(hs, r::some(finish_handshake(ctx, cfg, bag0, hs, msg, tq, lo_ms, hi_ms, out_cap))));
+      return r::ok(al_cons(hs, r::some(finish_handshake(ctx, cfg, cred, bag0, hs, msg, tq, lo_ms, hi_ms, out_cap))));
     }
   } else {
     return r::err("ERR_NET_PROTO");
@@ -2595,7 +2975,7 @@ struct ParsedSH;
 
 /// Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
 // local
-[[nodiscard]] SansIoStep drain_enc_hs_msgs(SansIoCoreCtx ctx, SansIoCfg cfg, SlotBag bag0, HsState hs, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] SansIoStep drain_enc_hs_msgs(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto fb = hs.frag_buf;
   const auto fl = al_len(fb);
   const auto cid = ctx.ctx_id;
@@ -2634,7 +3014,7 @@ struct ParsedSH;
     } else {
       const auto msg = al_sub(fb, int64_t{0}, mlen);
       const auto rest = al_sub(fb, mlen, fl);
-      (void)(apply_enc_hs_msg(ctx, cfg, bag0, hs, msg, rest, tq, lo_ms, hi_ms, out_cap));
+      (void)(apply_enc_hs_msg(ctx, cfg, cred, bag0, hs, msg, rest, tq, lo_ms, hi_ms, out_cap));
       if (false) {
         (void)(wipe_slot_bag_bang(bag0));
         return SansStepFatal{cid, e};
@@ -2645,7 +3025,7 @@ struct ParsedSH;
           return done;
         }
         if (false) {
-          return drain_enc_hs_msgs(ctx, cfg, bag0, al_head(pr), tq, lo_ms, hi_ms, out_cap);
+          return drain_enc_hs_msgs(ctx, cfg, cred, bag0, al_head(pr), tq, lo_ms, hi_ms, out_cap);
         }
         return {};
       }
@@ -2656,7 +3036,7 @@ struct ParsedSH;
 
 /// Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
 // local
-[[nodiscard]] SansIoStep step_enc_hs_record(SansIoCoreCtx ctx, SansIoCfg cfg, SlotBag bag0, HsState hs, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] SansIoStep step_enc_hs_record(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto cid = ctx.ctx_id;
   const auto ctag = bag0.ctag;
   const auto cipher = ctag_to_cipher(ctag);
@@ -2709,9 +3089,10 @@ struct ParsedSH;
           al_cat(hs.frag_buf, al_tail(sp)),
           hs.alpn,
           hs.cert_ders,
-          hs.cv_pubkey
+          hs.cv_pubkey,
+          hs.cr_ctx
         );
-        return drain_enc_hs_msgs(ctx, cfg, bag0, hs1, tq, lo_ms, hi_ms, out_cap);
+        return drain_enc_hs_msgs(ctx, cfg, cred, bag0, hs1, tq, lo_ms, hi_ms, out_cap);
       }
     }
   }
@@ -2719,7 +3100,7 @@ struct ParsedSH;
 
 /// Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
 // local
-[[nodiscard]] SansIoStep step_single_hs_rec(SansIoCoreCtx ctx, SansIoCfg cfg, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] SansIoStep step_single_hs_rec(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto cid = ctx.ctx_id;
   if (al_truthy(ctx.wiped) || (ctx.epoch > int64_t{0}) || (ctx.slot_handle <= int64_t{0})) {
     (void)(sansio_wipe_ctx_slots_bang(ctx));
@@ -2740,23 +3121,35 @@ struct ParsedSH;
     } else {
       const auto bag0 = al_head(dec);
       const auto hs = al_tail(dec);
-      if (hs.stage == sansio_stage_ch_sent()) {
-        return step_server_hello(ctx, cfg, bag0, hs, rec);
+      if ((hs.stage == sansio_stage_ch_sent()) || (hs.stage == sansio_stage_hrr_sent())) {
+        return step_server_hello(ctx, cfg, bag0, hs, rec, out_cap);
       } else {
-        return step_enc_hs_record(ctx, cfg, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap);
+        return step_enc_hs_record(ctx, cfg, cred, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap);
       }
     }
   }
 }
 
-/// Loop over one or more concatenated 5-byte-framed handshake records (supports single-record wire
-/// feeding AND concatenated multi-record flights such as tls-sans-io-port-self-test-p).
+/// True iff rec is the 6-byte RFC 8446 Section D.4 middlebox ChangeCipherSpec dummy record.
 // local
-[[nodiscard]] SansIoStep on_hs_records_loop(SansIoCoreCtx ctx, SansIoCfg cfg, std::string buf, int64_t off, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] bool ccs_record_p(std::string rec) {
+  return ((al_len(rec) == int64_t{6}) &&
+    (al_at_c<0>(rec) == int64_t{20}) &&
+    (al_at_c<1>(rec) == int64_t{3}) &&
+    (al_at_c<2>(rec) == int64_t{3}) &&
+    (al_at_c<3>(rec) == int64_t{0}) &&
+    (al_at_c<4>(rec) == int64_t{1}) &&
+    (al_at_c<5>(rec) == int64_t{1}));
+}
+
+/// Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
+/// only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
+// local
+[[nodiscard]] SansIoStep on_hs_records_loop(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, std::string buf, int64_t off, std::string out_acc, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto n = al_len(buf);
   const auto cid = ctx.ctx_id;
   if (off == n) {
-    return SansStepOk{ctx, "", SansEvNone{}};
+    return SansStepOk{ctx, out_acc, SansEvNone{}};
   } else if (al_fx_add(off, int64_t{5}) > n) {
     (void)(sansio_wipe_ctx_slots_bang(ctx));
     return SansStepFatal{cid, "ERR_NET_PROTO"};
@@ -2768,55 +3161,68 @@ struct ParsedSH;
       return SansStepFatal{cid, "ERR_NET_PROTO"};
     } else {
       const auto rec = al_sub(buf, off, end);
-      const auto xar_m = step_single_hs_rec(ctx, cfg, rec, tq, lo_ms, hi_ms, out_cap);
-      if (const auto* xar_v = al_get_if<SansStepOk>(xar_m)) {
-        const auto ctx1 = xar_v->ctx;
-        if (end == n) {
-          return SansStepOk{ctx1, "", SansEvNone{}};
-        } else {
-          return on_hs_records_loop(ctx1, cfg, buf, end, tq, lo_ms, hi_ms, out_cap);
+      if ((al_len(out_acc) > int64_t{0}) && (!ccs_record_p(rec))) {
+        (void)(sansio_wipe_ctx_slots_bang(ctx));
+        return SansStepFatal{cid, "ERR_NET_PROTO"};
+      } else {
+        const auto xar_m = step_single_hs_rec(ctx, cfg, cred, rec, tq, lo_ms, hi_ms, out_cap);
+        if (const auto* xar_v = al_get_if<SansStepOk>(xar_m)) {
+          const auto ctx1 = xar_v->ctx;
+          const auto out1 = xar_v->out_bytes;
+          const auto acc1 = al_if((al_len(out1) == int64_t{0}), [&]() { return out_acc; }, [&]() { return al_cat(out_acc, out1); });
+          if (end == n) {
+            return SansStepOk{ctx1, acc1, SansEvNone{}};
+          } else {
+            return on_hs_records_loop(ctx1, cfg, cred, buf, end, acc1, tq, lo_ms, hi_ms, out_cap);
+          }
         }
-      }
-      if (const auto* xar_v = al_get_if<SansStepDone>(xar_m)) {
-        const auto ctx_rdy = xar_v->ctx;
-        const auto cfin = xar_v->out_bytes;
-        const auto pinfo = xar_v->peer;
-        if (end == n) {
-          return SansStepDone{ctx_rdy, cfin, pinfo};
-        } else {
-          (void)(sansio_wipe_ctx_slots_bang(ctx_rdy));
-          return SansStepFatal{cid, "ERR_NET_PROTO"};
+        if (const auto* xar_v = al_get_if<SansStepDone>(xar_m)) {
+          const auto ctx_rdy = xar_v->ctx;
+          const auto cfin = xar_v->out_bytes;
+          const auto pinfo = xar_v->peer;
+          if ((end == n) && (al_len(out_acc) == int64_t{0})) {
+            return SansStepDone{ctx_rdy, cfin, pinfo};
+          } else {
+            (void)(sansio_wipe_ctx_slots_bang(ctx_rdy));
+            return SansStepFatal{cid, "ERR_NET_PROTO"};
+          }
         }
+        if (const auto* xar_v = al_get_if<SansStepRetry>(xar_m)) {
+          const auto ctx_r = xar_v->ctx;
+          const auto code = xar_v->code;
+          return SansStepRetry{ctx_r, code};
+        }
+        if (const auto* xar_v = al_get_if<SansStepFatal>(xar_m)) {
+          const auto fid = xar_v->ctx_id;
+          const auto code = xar_v->code;
+          return SansStepFatal{fid, code};
+        }
+        return {};
       }
-      if (const auto* xar_v = al_get_if<SansStepRetry>(xar_m)) {
-        const auto ctx_r = xar_v->ctx;
-        const auto code = xar_v->code;
-        return SansStepRetry{ctx_r, code};
-      }
-      if (const auto* xar_v = al_get_if<SansStepFatal>(xar_m)) {
-        const auto fid = xar_v->ctx_id;
-        const auto code = xar_v->code;
-        return SansStepFatal{fid, code};
-      }
-      return {};
     }
   }
 }
 
-/// Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
-[[nodiscard]] SansIoStep sansio_on_hs_record(SansIoCoreCtx ctx, SansIoCfg cfg, std::string rec_bytes, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+/// Advance the sans-I/O TLS 1.3 handshake with optional mTLS client credential (handles HRR and CertificateRequest).
+[[nodiscard]] SansIoStep sansio_on_hs_record_mtls(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, std::string rec_bytes, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   if (al_len(rec_bytes) <= int64_t{0}) {
     (void)(sansio_wipe_ctx_slots_bang(ctx));
     return SansStepFatal{ctx.ctx_id, "ERR_NET_PROTO"};
   } else {
     const auto multi = ((al_len(rec_bytes) >= int64_t{5}) &&
       (al_fx_add(int64_t{5}, tc::u16_be_at(rec_bytes, int64_t{3})) < al_len(rec_bytes)));
-    if (al_truthy(multi) && (out_cap < int64_t{80})) {
+    const auto min_cap = al_if(al_is_null(cred), [&]() { return int64_t{352}; }, [&]() { return al_fx_add(int64_t{432}, al_len(cred.cert_der)); });
+    if (al_truthy(multi) && (out_cap < min_cap)) {
       return SansStepRetry{ctx, "ERR_SIZE"};
     } else {
-      return on_hs_records_loop(ctx, cfg, rec_bytes, int64_t{0}, tq, lo_ms, hi_ms, out_cap);
+      return on_hs_records_loop(ctx, cfg, cred, rec_bytes, int64_t{0}, "", tq, lo_ms, hi_ms, out_cap);
     }
   }
+}
+
+/// Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
+[[nodiscard]] SansIoStep sansio_on_hs_record(SansIoCoreCtx ctx, SansIoCfg cfg, std::string rec_bytes, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+  return sansio_on_hs_record_mtls(ctx, cfg, std::nullopt, rec_bytes, tq, lo_ms, hi_ms, out_cap);
 }
 
 /// Validate one or more coalesced RFC 8446 Section 4.6.1 NewSessionTicket messages in body.
@@ -2857,38 +3263,41 @@ struct ParsedSH;
   return valid_nst_loop(body, int64_t{0}, al_len(body), int64_t{0});
 }
 
+/// Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+// local
+[[nodiscard]] SansIoStep fail_step(SansIoCoreCtx ctx, std::string code) {
+  (void)(sansio_wipe_ctx_slots_bang(ctx));
+  return SansStepFatal{ctx.ctx_id, code};
+}
+
 /// Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
-/// Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
+/// Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
+/// secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
 [[nodiscard]] SansIoStep sansio_open_app(SansIoCoreCtx ctx, std::string rec_bytes, int64_t out_cap) {
   const auto cid = ctx.ctx_id;
   const auto pair_sl = ctx.slot_handle;
   const auto stag = ready_slot_stag(ctx);
-  const auto fail_bang = [=](std::string code) -> SansIoStep {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, code};
-  };
   if (stag <= int64_t{0}) {
-    return fail_bang("ERR_STATE");
+    return fail_step(ctx, "ERR_STATE");
   } else if ((ctx.rx_seq < int64_t{0}) || (ctx.rx_seq >= ctx.aead_limit)) {
-    return fail_bang("ERR_LIMIT");
+    return fail_step(ctx, "ERR_LIMIT");
   } else if ((al_len(rec_bytes) < int64_t{22}) ||
     (!(al_at_c<0>(rec_bytes) == int64_t{23})) ||
     (!(al_at_c<1>(rec_bytes) == int64_t{3})) ||
     (!(al_at_c<2>(rec_bytes) == int64_t{3})) ||
     (!(al_fx_add(int64_t{5}, tc::u16_be_at(rec_bytes, int64_t{3})) == al_len(rec_bytes))) ||
     (tc::u16_be_at(rec_bytes, int64_t{3}) > max_ciphertext())) {
-    return fail_bang("ERR_NET_PROTO");
+    return fail_step(ctx, "ERR_NET_PROTO");
   } else {
-    const auto inner = secret_slot_tls13_open(stag, pair_sl, ctx.rx_seq, rec_bytes);
-    if (al_is_null(inner)) {
-      return fail_bang("ERR_TLS_BAD_RECORD_MAC");
+    const auto sp = secret_slot_tls13_open(stag, pair_sl, ctx.rx_seq, rec_bytes);
+    if (al_is_null(sp)) {
+      return fail_step(ctx, "ERR_TLS_BAD_RECORD_MAC");
     } else {
-      const auto sp = strip_inner(inner);
-      if (al_is_null(sp)) {
-        return fail_bang("ERR_NET_PROTO");
+      const auto ict = al_head(sp);
+      const auto body = al_tail(sp);
+      if (ict == int64_t{0}) {
+        return fail_step(ctx, "ERR_NET_PROTO");
       } else {
-        const auto ict = al_head(sp);
-        const auto body = al_tail(sp);
         const auto ctx_next = make_sansiocorectx(
           cid,
           ctx.epoch,
@@ -2902,7 +3311,7 @@ struct ParsedSH;
         );
         if (ict == int64_t{23}) {
           if (al_len(body) > max_plaintext()) {
-            return fail_bang("ERR_NET_PROTO");
+            return fail_step(ctx, "ERR_NET_PROTO");
           } else if (al_len(body) > out_cap) {
             return SansStepRetry{ctx, "ERR_SIZE"};
           } else {
@@ -2910,12 +3319,12 @@ struct ParsedSH;
           }
         } else if (ict == int64_t{21}) {
           if (!(al_len(body) == int64_t{2})) {
-            return fail_bang("ERR_NET_PROTO");
+            return fail_step(ctx, "ERR_NET_PROTO");
           } else {
             const auto lvl = al_at_c<0>(body);
             const auto desc = al_at_c<1>(body);
             if (!((lvl == int64_t{1}) || (lvl == int64_t{2}))) {
-              return fail_bang("ERR_NET_PROTO");
+              return fail_step(ctx, "ERR_NET_PROTO");
             } else if (desc == int64_t{0}) {
               return SansStepOk{ctx_next, "", SansEvCloseNotify{}};
             } else if ((lvl == int64_t{1}) && (desc == int64_t{90})) {
@@ -2940,7 +3349,7 @@ struct ParsedSH;
             const auto new_pair = al_if(((tx_sec > int64_t{0}) && (nrx_sec > int64_t{0})), [&]() { return secret_slot_concat(tx_sec, nrx_sec); }, [&]() { return int64_t{0}; });
             [[maybe_unused]] const auto _w = pqc::tls_slot_wipe_all_bang(tx_sec, rx_sec, nrx_sec, int64_t{0});
             if (new_pair <= int64_t{0}) {
-              return fail_bang("ERR_STATE");
+              return fail_step(ctx, "ERR_STATE");
             } else {
               (void)(secret_slot_wipe_bang(pair_sl));
               const auto ctx_ku = make_sansiocorectx(
@@ -2959,10 +3368,10 @@ struct ParsedSH;
           } else if (valid_nst_p(body)) {
             return SansStepOk{ctx_next, "", SansEvNone{}};
           } else {
-            return fail_bang("ERR_NET_PROTO");
+            return fail_step(ctx, "ERR_NET_PROTO");
           }
         } else {
-          return fail_bang("ERR_NET_PROTO");
+          return fail_step(ctx, "ERR_NET_PROTO");
         }
       }
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 91 fns, 16 structs | 28 effectful]
+// [Alien pure view (rust) | 92 fns, 16 structs | 28 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -23,6 +23,8 @@ pub mod acr_h2_conn {
     use acr_net as net;
 
     use acr_h2_hpack::*;
+
+    use http1_lex as h1x;
 
     /// Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
     pub struct H2RespHpCache {
@@ -401,25 +403,30 @@ pub mod acr_h2_conn {
         }
     }
 
-    /// Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+    /// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]).
     // local
-    fn authority_loop(s: String, i: i64, n: i64) -> bool {
-        if (i >= n) {
-            true
+    fn authority_ok(s: String) -> bool {
+        (if (s.len() > 0) { h1x::valid_host_value_p(s) } else { None })
+    }
+
+    /// Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT).
+    // local
+    fn has_port_p(a: String) -> bool {
+        let n = a.len();
+        if (n == 0) {
+            None
+        } else if (al_at(a, 0) == 91) {
+            let rb = bytes_find_byte(a, 1, 93);
+            ((rb > 1) && ((al_wrap((rb + 2)) < n) && (al_at(a, al_wrap((rb + 1))) == 58)))
         } else {
-            let c = al_at(s, i);
-            if ((c == 32) || (c == 9) || (c == 64) || (c == 47) || (c == 63) || (c == 35)) {
-                None
-            } else {
-                authority_loop(s, al_wrap((i + 1)), n)
-            }
+            (bytes_find_byte(a, 0, 58) > 0)
         }
     }
 
-    /// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+    /// Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1).
     // local
-    fn authority_ok(s: String) -> bool {
-        (if (s.len() > 0) { authority_loop(s, 0, s.len()) } else { None })
+    fn forbidden_trailer_p(k: String) -> bool {
+        ((k == "content-length") || ((k == "host") || (k == "te")))
     }
 
     /// Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
@@ -627,6 +634,8 @@ pub mod acr_h2_conn {
                 }
             } else if al_truthy(&(conn_specific_hdr_p(k))) {
                 ph_fail(ph, concat("connection-specific header ", k))
+            } else if ((mode == 2) && al_truthy(&(forbidden_trailer_p(k)))) {
+                ph_fail(ph, concat("forbidden trailer header ", k))
             } else if (k == "te") {
                 if ((!(v == "trailers")) || frags.contains_key("te")) {
                     ph_fail(ph, "TE other than single trailers")
@@ -657,8 +666,11 @@ pub mod acr_h2_conn {
         let hdrs = h2parsedheaders_headers(ph);
         let host_v = (if hdrs.contains_key("host") { hdrs.get("host") } else { "" });
         if (mode == 1) {
-            if (h2parsedheaders_status(ph) < 100) {
+            let st = h2parsedheaders_status(ph);
+            if (st < 100) {
                 ph_fail(ph, "missing or invalid :status")
+            } else if ((h2parsedheaders_clen(ph) >= 0) && ((st < 200) || (st == 204))) {
+                ph_fail(ph, "content-length forbidden on 1xx/204 response")
             } else {
                 ph
             }
@@ -671,7 +683,9 @@ pub mod acr_h2_conn {
             (!(al_truthy(&(ascii_ci_eq(auth, host_v)))))) {
             ph_fail(ph, "conflicting :authority and host")
         } else if (method == "CONNECT") {
-            if (seen.contains_key(":scheme") || seen.contains_key(":path") || (auth.len() == 0)) {
+            if (seen.contains_key(":scheme") ||
+                seen.contains_key(":path") ||
+                (!al_truthy(&(has_port_p(auth))))) {
                 ph_fail(ph, "malformed CONNECT request")
             } else {
                 ph
@@ -1495,11 +1509,11 @@ pub mod acr_h2_conn {
     // !caps: !actors
     pub fn srv_send_resp(writer: Pid<H2WriterCmd>, sid: i64, status: i64, headers: HashMap<String, String>, body: String) -> bool {
         {
-            let __xar_t18_tmp486 = resp_early_hints_info(status, headers);
-            if (__xar_t18_tmp486).is_none() {
+            let __xar_t18_tmp492 = resp_early_hints_info(status, headers);
+            if (__xar_t18_tmp492).is_none() {
                 None;
             } else {
-                let info = __xar_t18_tmp486;
+                let info = __xar_t18_tmp492;
                 send(writer, acr_h2_conn::H2WriterCmd::H2WSendInfo(sid, info));
             }
         }

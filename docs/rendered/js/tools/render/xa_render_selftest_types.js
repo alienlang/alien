@@ -3198,7 +3198,8 @@ function xarStRunOne(idx, td) {
       const a = xarStRevParity(td);
       const b = xarStAuditLenNan(td);
       const c = xarStRenderEscInject(td);
-      return (al_truthy(a) ? (al_truthy(b) ? c : null) : null);
+      const d = xarStRenderMalformed();
+      return (al_truthy(a) ? (al_truthy(b) ? (al_truthy(c) ? d : null) : null) : null);
     }
     case 27n:
     {

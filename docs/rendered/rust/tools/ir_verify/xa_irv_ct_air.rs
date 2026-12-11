@@ -1955,10 +1955,20 @@ pub fn xct_rt_sslot_tls13(c: XaiCfgMap, opn: bool, name: String, args: Vec<Val>,
     } else {
         c2
     };
-    let c4 = xct_rg_put(c3, site, None, true, None, "str");
+    let bsite = concat(site, "_b");
+    let c4 = if al_truthy(&(opn)) {
+        {
+            let cb = xct_rg_put(c3, bsite, true, true, None, "str");
+            let cp = xct_rg_put(cb, site, None, true, None, "obj");
+            let fm = map_put(map_put(HashMap::new(), 8, xct_mk(true, 0, 0, None, true, None, None)), 16, xct_with_rs(xct_ptr_av(bsite, "str"), map_put(HashMap::new(), bsite, true), None));
+            xct_fld_init(cp, site, fm)
+        }
+    } else {
+        xct_rg_put(c3, site, None, true, None, "str")
+    };
     let rs = map_put(HashMap::new(), site, true);
     let ret = if al_truthy(&(opn)) {
-        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 2)
+        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 1)
     } else {
         xct_with_rs(xct_ptr_av(site, "str"), rs, None)
     };

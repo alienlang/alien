@@ -540,14 +540,15 @@ export function xaAcrRtDataIr(): unknown {
       const __th_2 = xaAcrRtDataConfigIr(__th_1);
       const __th_3 = xaAcrRtDataSharedIr(__th_2);
       const __th_4 = xaAcrRtDataW12dIr(__th_3);
-      const __th_5 = xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0n, __th_4);
-      const __th_6 = xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0n, __th_5);
-      const __th_7 = xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2n, __th_6);
-      const __th_8 = xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2n, __th_7);
-      const __th_9 = xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0n, __th_8);
-      const __th_10 = xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1n, __th_9);
-      const __th_11 = xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1n, __th_10);
-      return xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1n, __th_11);
+      const __th_5 = xaAcrRtDataSleepIr(__th_4);
+      const __th_6 = xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0n, __th_5);
+      const __th_7 = xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0n, __th_6);
+      const __th_8 = xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2n, __th_7);
+      const __th_9 = xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2n, __th_8);
+      const __th_10 = xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0n, __th_9);
+      const __th_11 = xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1n, __th_10);
+      const __th_12 = xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1n, __th_11);
+      return xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1n, __th_12);
     })()
   );
 }
@@ -629,6 +630,7 @@ export function xaAcrRtDataLabels(): unknown {
     "acr_sim_tc_oom",
     "acr_idle_sleepers",
     "acr_idle_nappers",
+    "acr_sleep_bits",
     "acr_idle_spinner",
     "acr_rmon_lock",
     "acr_rmon_head",
@@ -1596,7 +1598,7 @@ export function xaAcrRtOldPoolMaint(): unknown {
             sym("if"),
             [sym("<"), sym("nw"), 4n],
             33554432n,
-            [sym("if"), [sym(">"), sym("nw"), 8n], 67108864n, [sym("shl"), sym("nw"), 23n]]
+            [sym("if"), [sym(">"), sym("nw"), 64n], 536870912n, [sym("shl"), sym("nw"), 23n]]
           ]
         ]
       ]
@@ -3537,16 +3539,18 @@ function xaAcrRtAbiSpawnHelpers(): unknown {
                 sym("if"),
                 [sym("and"), [sym(">"), sym("cur0"), 256n], [sym(">="), sym("max_l"), 1024n]],
                 [
-                  sym("let"),
+                  sym("let*"),
                   [
                     [
-                      sym("guard"),
+                      sym("nw_l"),
                       sym("i64"),
-                      [
-                        sym("*"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0n],
-                        96n
-                      ]
+                      [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0n]
+                    ],
+                    [sym("guard"), sym("i64"), [sym("*"), sym("nw_l"), 96n]],
+                    [
+                      sym("efl"),
+                      sym("i64"),
+                      [sym("if"), [sym(">"), sym("nw_l"), 32n], [sym("shl"), sym("nw_l"), 1n], 64n]
                     ]
                   ],
                   [
@@ -3578,15 +3582,21 @@ function xaAcrRtAbiSpawnHelpers(): unknown {
                             sym("if"),
                             [
                               sym("and"),
-                              [sym(">"), sym("tc_c"), 64n],
+                              [sym(">"), sym("tc_c"), sym("efl")],
                               [sym(">"), [sym("+"), sym("cur0"), 32n], [sym("+"), sym("tc_c"), 128n]],
                               [
                                 sym(">"),
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0n],
-                                64n
+                                sym("efl")
                               ]
                             ],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0n, 64n]
+                            [
+                              sym("store-rel"),
+                              sym("i64"),
+                              [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]],
+                              0n,
+                              sym("efl")
+                            ]
                           ],
                           [sym("ret"), sym("cur0")]
                         ],
@@ -3600,12 +3610,22 @@ function xaAcrRtAbiSpawnHelpers(): unknown {
           ]
         ],
         [
-          sym("let"),
+          sym("let*"),
           [
             [
               sym("tc_c"),
               sym("i64"),
               [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_cache"]], 0n]
+            ],
+            [
+              sym("nw_s"),
+              sym("i64"),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0n]
+            ],
+            [
+              sym("efl"),
+              sym("i64"),
+              [sym("if"), [sym(">"), sym("nw_s"), 32n], [sym("shl"), sym("nw_s"), 1n], 64n]
             ]
           ],
           [
@@ -3631,14 +3651,20 @@ function xaAcrRtAbiSpawnHelpers(): unknown {
                         [
                           sym("and"),
                           [sym(">"), sym("cur"), [sym("+"), sym("tc_c"), 128n]],
-                          [sym(">"), sym("tc_c"), 64n],
+                          [sym(">"), sym("tc_c"), sym("efl")],
                           [
                             sym(">"),
                             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0n],
-                            64n
+                            sym("efl")
                           ]
                         ],
-                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0n, 64n]
+                        [
+                          sym("store-rel"),
+                          sym("i64"),
+                          [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]],
+                          0n,
+                          sym("efl")
+                        ]
                       ],
                       [sym("ret"), sym("cur")]
                     ],
@@ -6682,10 +6708,11 @@ export function xaAcrRtExpectedSigs(): unknown {
         ["rt_acr_pop_ready", ["i64"], ["i64"]],
         ["rt_acr_wake_sleeping_peer", ["i64"], null],
         ["rt_acr_wake_sleeping_peer_io", ["i64"], null],
+        ["rt_acr_sleep_bit", ["i64", "i64"], null],
         ["rt_acr_signal_sleeping_peer", ["i64"], null],
         ["rt_acr_peer_runnext_locked", ["i64"], ["i64"]],
         ["rt_acr_rn_tag", ["i64"], ["i64"]],
-        ["rt_acr_try_steal", ["i64"], ["i64"]],
+        ["rt_acr_try_steal", ["i64", "i64"], ["i64"]],
         ["rt_acr_no_thp_main", null, null],
         ["rt_acr_ensure_main", null, ["i64"]],
         ["rt_acr_current_actor", null, ["i64"]],

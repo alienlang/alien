@@ -780,7 +780,7 @@ xar_sw_prim_vec_elem(Hn) ->
 
 %% Translate a list of Alien type expressions into Swift type strings.
 xar_sw_render_type_list(Tys, Kw, Env, Stbl, Tpset, Acc) ->
-    case (Tys =:= nil orelse Tys =:= []) of
+    case (not (is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             xar_sw_render_type_list(
@@ -1378,7 +1378,7 @@ xar_sw_render_infix_arg(Arg, Env, Stbl) ->
 %% Render a list of infix operands in Swift with precedence-safe parenthesization.
 % local
 xar_sw_render_infix_args(Xs, Env, Stbl, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
+    case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             xar_sw_render_infix_args(

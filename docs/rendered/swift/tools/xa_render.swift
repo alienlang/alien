@@ -128,44 +128,54 @@ func xarRunRenderFile(_ opts: [AnyHashable: Any]) -> Int64 {
         return xarErr("input file not found: " + inPath)
     } else {
         let t0 = sysTimeNs()
-        let src = readFile(inPath)
-        let pres = xarParseLisp(src)
-        if pres.0 == nil {
-            return xarErr("parse error in " + inPath + ": " + pres.1)
+        let rd = xaTry({ readFile(inPath) })
+        if !(vecp(rd) && rd[0] == "ok") {
+            return xarErr("cannot read input file: " + inPath)
         } else {
-            let lang = opts["lang", default: "py"]
-            let outPath = opts["out"]
-            let wantAnn = opts["annotate"]
-            let wantStats = opts["stats"]
-            let tr = xaTry(
-                {
-                    let (out, df, st, ef, lines) = (lang == "compact" ? xarRenderCompactSrc(src, pres.1, opts) : xarRenderProgramSrc(src, pres.1, lang, wantAnn))
-                    return [out, df, st, ef, lines]
-                }
-            )
-            if !(vecp(tr) && tr[0] == "ok") {
-                return xarErr("render error in " + inPath + ": " + String((vecp(tr) ? tr[1] : tr)))
+            let src = rd[1]
+            let pres = xarParseLisp(src)
+            if pres.0 == nil {
+                return xarErr("parse error in " + inPath + ": " + pres.1)
             } else {
-                let res = tr[1]
-                let out = res[0]
-                let df = res[1]
-                let st = res[2]
-                let ef = res[3]
-                let lines = res[4]
-                let ms = xarMsSince(t0)
-                let stLine = xarFormatStats(lang, df, st, ef, lines, ms)
-                if outPath != nil {
-                    writeFile(outPath, out)
-                    if wantStats != nil {
-                        print(stLine)
+                let lang = opts["lang", default: "py"]
+                let outPath = opts["out"]
+                let wantAnn = opts["annotate"]
+                let wantStats = opts["stats"]
+                let tr = xaTry(
+                    {
+                        let (out, df, st, ef, lines) = (lang == "compact" ? xarRenderCompactSrc(src, pres.1, opts) : xarRenderProgramSrc(src, pres.1, lang, wantAnn))
+                        return [out, df, st, ef, lines]
                     }
+                )
+                if !(vecp(tr) && tr[0] == "ok") {
+                    return xarErr("render error in " + inPath + ": " + String((vecp(tr) ? tr[1] : tr)))
                 } else {
-                    xarWriteStdout(out)
-                    if wantStats != nil {
-                        xarWriteStderr(stLine + "\n")
+                    let res = tr[1]
+                    let out = res[0]
+                    let df = res[1]
+                    let st = res[2]
+                    let ef = res[3]
+                    let lines = res[4]
+                    let ms = xarMsSince(t0)
+                    let stLine = xarFormatStats(lang, df, st, ef, lines, ms)
+                    if outPath != nil {
+                        let wr = xaTry({ writeFile(outPath, out) })
+                        if !(vecp(wr) && wr[0] == "ok") {
+                            return xarErr("cannot write output file: " + outPath)
+                        } else {
+                            if wantStats != nil {
+                                print(stLine)
+                            }
+                            return 0
+                        }
+                    } else {
+                        xarWriteStdout(out)
+                        if wantStats != nil {
+                            xarWriteStderr(stLine + "\n")
+                        }
+                        return 0
                     }
                 }
-                return 0
             }
         }
     }

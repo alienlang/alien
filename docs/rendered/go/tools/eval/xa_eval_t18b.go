@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 227 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3376,6 +3376,89 @@ func xaeT18bInferTy(e any, env any, tpset any, ctx any) any {
 	}
 }
 
+// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
+// local
+func xaeT18bInferCond(cls any, env any, tpset any, ctx any, first any) any {
+	if (!pairp(cls)) {
+		return nil
+	} else {
+		cl := alHead(cls)
+		rem := alTail(cls)
+		if (!(pairp(cl) && alTruthy(xaeProperListP(cl)) && pairp(alTail(cl)))) {
+			return nil
+		} else {
+			ty := xaeT18bInferSeq(alTail(cl), env, tpset, ctx)
+			if (ty == nil) {
+				return nil
+			} else if ((!(first == nil)) &&
+				(!(alEqual(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first)))))) {
+				return nil
+			} else if (rem == nil) {
+				if (symbolp(alHead(cl)) &&
+					(!(alHead(cl) == nil)) &&
+					alTruthy(func() any {
+						s := stringDowncase(alStr(alHead(cl)))
+						return ((alEqual(s, "t") || alEqual(s, "else")) && (!(alHas(env, s))))
+					}())) {
+					return ty
+				} else {
+					return nil
+				}
+			} else {
+				return xaeT18bInferCond(
+					rem,
+					env,
+					tpset,
+					ctx,
+					func() any { if (first == nil) { return ty }; return first }(),
+				)
+			}
+		}
+	}
+}
+
+// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
+// local
+func xaeT18bInferMatch(cls any, env any, tpset any, ctx any, first any) any {
+	if (!pairp(cls)) {
+		return first
+	} else {
+		cl := alHead(cls)
+		if (!(pairp(cl) && alTruthy(xaeProperListP(cl)) && pairp(alTail(cl)))) {
+			return nil
+		} else {
+			env2 := xaeT18bShadowPat(alHead(cl), env)
+			rest := alTail(cl)
+			body := func() any {
+				if (pairp(rest) &&
+					symbolp(alHead(rest)) &&
+					(!(alHead(rest) == nil)) &&
+					alEqual(stringDowncase(alStr(alHead(rest))), ":when") &&
+					pairp(alTail(rest))) {
+					return alTail(alTail(rest))
+				} else {
+					return rest
+				}
+			}()
+			ty := xaeT18bInferSeq(body, env2, tpset, ctx)
+			if (ty == nil) {
+				return nil
+			} else if ((!(first == nil)) &&
+				(!(alEqual(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first)))))) {
+				return nil
+			} else {
+				return xaeT18bInferMatch(
+					alTail(cls),
+					env,
+					tpset,
+					ctx,
+					func() any { if (first == nil) { return ty }; return first }(),
+				)
+			}
+		}
+	}
+}
+
 // Infers the raw surface type of a call or special form for `pack-dyn` and `:where` auditing.
 // local
 func xaeT18bInferCall(h string, args any, env any, tpset any, ctx any) any {
@@ -3425,6 +3508,10 @@ func xaeT18bInferCall(h string, args any, env any, tpset any, ctx any) any {
 		} else {
 			return nil
 		}
+	} else if alEqual(h, "cond") {
+		return xaeT18bInferCond(args, env, tpset, ctx, nil)
+	} else if (alEqual(h, "match") && pairp(args) && pairp(alTail(args))) {
+		return xaeT18bInferMatch(alTail(args), env, tpset, ctx, nil)
 	} else if (alEqual(h, "car") ||
 		alEqual(h, "first") ||
 		alEqual(h, "list-head-or") ||

@@ -1343,7 +1343,7 @@ def xar_export_names(args, acc: XarStrlist) -> XarStrlist:
 # Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 # `Box<...>`.
 def xar_prep_data_fields_in(fields, env, stbl, lang, kw, tlow, acc_n, acc_t, acc_rt):
-    if (fields is None):
+    if (not pairp(fields)):
         return (reverse(acc_n), reverse(acc_t), reverse(acc_rt))
     else:
         fsym, has_ty, ty = xar_split_typed_item(head(fields))
@@ -1547,7 +1547,7 @@ def xar_indent_block(s, pad):
 
 # Parse optional `:as <alias>` and `:only (<syms>)` modifiers from an `(import ...)` form.
 def xar_parse_import_opts(opts, has_al, alias, has_on, onlys):
-    if (opts is None):
+    if (not pairp(opts)):
         return (has_al, alias, has_on, onlys)
     else:
         kw = head(opts)

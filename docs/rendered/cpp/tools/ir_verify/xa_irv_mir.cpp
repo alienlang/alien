@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 159 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2816,14 +2816,30 @@ template <typename V = AlVal>
   }
 }
 
+/// True when `insts` opens with the canonical pre-prologue entry stack guard
+/// `@0: (0 nm) @1: (70 11 504) @2: (22 4 11) @3: (5 "be" "rt_sb_stack_err")` before any `r12`/`r13` save or write.
+// local
+[[nodiscard]] bool xav_amir_nhr_entry_sguard_p(std::vector<AlVal> insts, std::string nm) {
+  return (al_is_pair(insts) &&
+    al_is_pair(al_tail(insts)) &&
+    al_is_pair(al_tail(al_tail(insts))) &&
+    al_is_pair(al_tail(al_tail(al_tail(insts)))) &&
+    xav_amir_ins2_p(al_nth(int64_t{0}, insts), int64_t{0}, nm) &&
+    xav_amir_ins3_p(al_nth(int64_t{1}, insts), int64_t{70}, int64_t{11}, int64_t{504}) &&
+    xav_amir_ins3_p(al_nth(int64_t{2}, insts), int64_t{22}, int64_t{4}, int64_t{11}) &&
+    xav_amir_ins3_p(al_nth(int64_t{3}, insts), int64_t{5}, "be", "rt_sb_stack_err"));
+}
+
 /// Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility; returns
 /// `(values deps trap-kind)` where `deps` is `t` (no user-call deps), a callee-label list, or `nil` if disqualified,
 /// and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
 /// Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
 /// (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
-/// and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`).
+/// and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`), except
+/// the canonical pre-prologue entry stack guard at `@3` (`has-entry-sg`, whose caller-visible `tk=2` is still
+/// enforced via `entry-sg-set` and whose post-push reachability is still rejected path-sensitively by `nhr-call-err`).
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_nhr_scan_insts(std::vector<AlVal> insts, int64_t idx, int64_t blk_start, auto imap, XaiStrSet l2b, XaiStrSet strict_noalloc, int64_t allow_r1213, bool has_framed_hdr, auto jtbls, auto deps, int64_t tk) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_nhr_scan_insts(std::vector<AlVal> insts, int64_t idx, int64_t blk_start, auto imap, XaiStrSet l2b, XaiStrSet strict_noalloc, int64_t allow_r1213, bool has_framed_hdr, bool has_entry_sg, auto jtbls, auto deps, int64_t tk) {
   if (al_is_null(deps) || al_list_empty(insts)) {
     return std::make_tuple(deps, tk);
   } else if (!al_is_pair(al_head(insts))) {
@@ -2912,6 +2928,8 @@ template <typename V = AlVal>
           } else if (xav_amir_nhr_fatal_trap_p(tgt)) {
             if (has_framed_hdr || (allow_r1213 == int64_t{0})) {
               return std::make_tuple(deps, int64_t{2});
+            } else if (has_entry_sg && (idx == int64_t{3}) && al_equal(tgt, "rt_sb_stack_err")) {
+              return std::make_tuple(deps, tk);
             } else {
               return std::make_tuple(nullptr, int64_t{0});
             }
@@ -2938,6 +2956,7 @@ template <typename V = AlVal>
         strict_noalloc,
         allow_r1213,
         has_framed_hdr,
+        has_entry_sg,
         jtbls,
         d1,
         tk1
@@ -2946,12 +2965,13 @@ template <typename V = AlVal>
   }
 }
 
-/// Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> trap-kind `0`/`1`/`2`), user-callee edges,
-/// and `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header).
+/// Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> body trap-kind `0`/`1`/`2`), user-callee edges,
+/// `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header), and
+/// `entry-sg-set` (compact candidates with a canonical pre-prologue `rt_sb_stack_err` guard, caller-visible `tk=2`).
 // local
-[[nodiscard]] std::tuple<XaiStrIntMap, std::vector<AlVal>, XaiStrSet> xav_amir_nhr_init(std::vector<AlVal> fents, XaiStrSet strict_noalloc, AlMap icache, XaiStrIntMap cands, std::vector<AlVal> edges, XaiStrSet compact_set) {
+[[nodiscard]] std::tuple<XaiStrIntMap, std::vector<AlVal>, XaiStrSet, XaiStrSet> xav_amir_nhr_init(std::vector<AlVal> fents, XaiStrSet strict_noalloc, AlMap icache, XaiStrIntMap cands, std::vector<AlVal> edges, XaiStrSet compact_set, XaiStrSet entry_sg_set) {
   if (al_list_empty(fents)) {
-    return std::make_tuple(cands, edges, compact_set);
+    return std::make_tuple(cands, edges, compact_set, entry_sg_set);
   } else {
     const auto fe = al_head(fents);
     const auto flen = al_if(al_is_pair(fe), [&]() { return xav_list_len(fe); }, [&]() { return int64_t{-1}; });
@@ -2961,10 +2981,20 @@ template <typename V = AlVal>
     const auto jtbls = al_if((flen == int64_t{6}), [&]() { return al_nth(int64_t{5}, fe); }, [&]() { return nullptr; });
     const auto imap = al_if(((!al_is_null(nm)) && (!al_is_null(icache)) && al_has(icache, nm)), [&]() { return al_nth(int64_t{1}, al_get(icache, nm)); }, [&]() { return nullptr; });
     if (al_is_null(nm) || (!(ngc == int64_t{0}))) {
-      return xav_amir_nhr_init(al_tail(fents), strict_noalloc, icache, cands, edges, compact_set);
+      return xav_amir_nhr_init(
+        al_tail(fents),
+        strict_noalloc,
+        icache,
+        cands,
+        edges,
+        compact_set,
+        entry_sg_set
+      );
     } else {
       const auto has_framed_hdr = (xav_amir_nhr_pro_hdr(insts) > int64_t{0});
       const auto allow_r1213 = xav_amir_nhr_allowed_mask(insts);
+      const auto is_compact = ((!al_truthy(has_framed_hdr)) && (!(allow_r1213 == int64_t{0})));
+      const auto has_entry_sg = al_and(is_compact, [&]() -> AlVal { return xav_amir_nhr_entry_sguard_p(insts, nm); });
       const auto [deps, tk] = xav_amir_nhr_scan_insts(
         insts,
         int64_t{0},
@@ -2974,6 +3004,7 @@ template <typename V = AlVal>
         strict_noalloc,
         allow_r1213,
         al_truthy(has_framed_hdr),
+        al_truthy(has_entry_sg),
         jtbls,
         true,
         int64_t{0}
@@ -2984,7 +3015,8 @@ template <typename V = AlVal>
         icache,
         al_if(al_truthy(deps), [&]() { return al_put(cands, nm, tk); }, [&]() { return cands; }),
         al_if(al_is_pair(deps), [&]() { return al_cons(al_cons(nm, deps), edges); }, [&]() { return edges; }),
-        al_if((al_truthy(deps) && (!al_truthy(has_framed_hdr)) && (!(allow_r1213 == int64_t{0}))), [&]() { return al_put(compact_set, nm, true); }, [&]() { return compact_set; })
+        al_if((al_truthy(deps) && al_truthy(is_compact)), [&]() { return al_put(compact_set, nm, true); }, [&]() { return compact_set; }),
+        al_if((al_truthy(deps) && al_truthy(has_entry_sg)), [&]() { return al_put(entry_sg_set, nm, true); }, [&]() { return entry_sg_set; })
       );
     }
   }
@@ -3031,55 +3063,57 @@ template <typename V = AlVal>
   }
 }
 
-/// Maximum transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`.
+/// Maximum caller-visible transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`; callees
+/// carrying a pre-prologue entry stack guard (`entry-sg-set`) expose caller-visible `tk=2`.
 // local
-[[nodiscard]] int64_t xav_amir_nhr_max_tk(std::vector<AlVal> ds, XaiStrIntMap cands, int64_t acc) {
+[[nodiscard]] int64_t xav_amir_nhr_max_tk(std::vector<AlVal> ds, XaiStrIntMap cands, XaiStrSet entry_sg_set, int64_t acc) {
   if (al_list_empty(ds)) {
     return acc;
   } else {
-    const auto v = al_map_get_or(cands, al_head(ds), int64_t{2});
+    const auto v = al_if(al_has(entry_sg_set, al_head(ds)), [&]() { return int64_t{2}; }, [&]() { return al_map_get_or(cands, al_head(ds), int64_t{2}); });
     return xav_amir_nhr_max_tk(
       al_tail(ds),
       cands,
+      entry_sg_set,
       al_if((v > acc), [&]() { return v; }, [&]() { return acc; })
     );
   }
 }
 
-/// One LFP pass propagating transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
+/// One LFP pass propagating caller-visible transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
 // local
-[[nodiscard]] std::tuple<XaiStrIntMap, bool> xav_amir_nhr_tk_pass(std::vector<AlVal> edges, XaiStrIntMap cands, bool chg) {
+[[nodiscard]] std::tuple<XaiStrIntMap, bool> xav_amir_nhr_tk_pass(std::vector<AlVal> edges, XaiStrIntMap cands, XaiStrSet entry_sg_set, bool chg) {
   if (al_list_empty(edges)) {
     return std::make_tuple(cands, chg);
   } else {
     const auto e = al_head(edges);
     const auto nm = al_head(e);
     const auto ov = al_map_get_or(cands, nm, int64_t{2});
-    const auto nv = xav_amir_nhr_max_tk(al_tail(e), cands, ov);
+    const auto nv = xav_amir_nhr_max_tk(al_tail(e), cands, entry_sg_set, ov);
     if (nv == ov) {
-      return xav_amir_nhr_tk_pass(al_tail(edges), cands, chg);
+      return xav_amir_nhr_tk_pass(al_tail(edges), cands, entry_sg_set, chg);
     } else {
-      return xav_amir_nhr_tk_pass(al_tail(edges), al_put(cands, nm, nv), true);
+      return xav_amir_nhr_tk_pass(al_tail(edges), al_put(cands, nm, nv), entry_sg_set, true);
     }
   }
 }
 
 /// Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires.
 // local
-[[nodiscard]] XaiStrIntMap xav_amir_nhr_tk_fix(std::vector<AlVal> edges, XaiStrIntMap cands, int64_t steps) {
+[[nodiscard]] XaiStrIntMap xav_amir_nhr_tk_fix(std::vector<AlVal> edges, XaiStrIntMap cands, XaiStrSet entry_sg_set, int64_t steps) {
   if (steps <= int64_t{0}) {
     return AlMap{};
   } else {
-    const auto [c2, chg] = xav_amir_nhr_tk_pass(edges, cands, false);
+    const auto [c2, chg] = xav_amir_nhr_tk_pass(edges, cands, entry_sg_set, false);
     if (al_truthy(chg)) {
-      return xav_amir_nhr_tk_fix(edges, c2, al_fx_sub(steps, int64_t{1}));
+      return xav_amir_nhr_tk_fix(edges, c2, entry_sg_set, al_fx_sub(steps, int64_t{1}));
     } else {
       return c2;
     }
   }
 }
 
-/// Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged transitive trap kind reached `2`
+/// Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged body trap kind reached `2`
 /// (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
 // local
 [[nodiscard]] std::tuple<XaiStrIntMap, bool> xav_amir_nhr_drop_compact_tk2(std::vector<AlVal> ks, XaiStrIntMap cands, bool chg) {
@@ -3093,21 +3127,45 @@ template <typename V = AlVal>
   }
 }
 
-/// Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
-/// compact `r12`/`r13` candidate with `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+/// Promote every surviving entry-stack-guard function in `ks` to caller-visible `tk=2` in the final `mir-nhr` map
+/// so `xav-amir-nhr-call-err` allows framed NHR callers while rejecting compact unframed `push r12/r13` callers.
 // local
-[[nodiscard]] XaiStrIntMap xav_amir_nhr_joint_fix(std::vector<AlVal> edges, XaiStrIntMap cands, XaiStrSet compact_set, int64_t steps) {
+[[nodiscard]] XaiStrIntMap xav_amir_nhr_mark_entry_sg_tk2(std::vector<AlVal> ks, XaiStrIntMap cands) {
+  if (al_list_empty(ks)) {
+    return cands;
+  } else if (al_has(cands, al_head(ks))) {
+    return xav_amir_nhr_mark_entry_sg_tk2(al_tail(ks), al_put(cands, al_head(ks), int64_t{2}));
+  } else {
+    return xav_amir_nhr_mark_entry_sg_tk2(al_tail(ks), cands);
+  }
+}
+
+/// Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
+/// compact `r12`/`r13` candidate with body `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+// local
+[[nodiscard]] XaiStrIntMap xav_amir_nhr_joint_fix(std::vector<AlVal> edges, XaiStrIntMap cands, XaiStrSet compact_set, XaiStrSet entry_sg_set, int64_t steps) {
   if (steps <= int64_t{0}) {
     return AlMap{};
   } else {
     const auto [c1, e1] = xav_amir_nhr_fix(edges, cands);
-    const auto c2 = al_if(al_is_null(e1), [&]() { return c1; }, [&]() { return xav_amir_nhr_tk_fix(e1, c1, al_fx_add(int64_t{2}, al_fx_mul(int64_t{4}, al_len(c1)))); });
+    const auto c2 = [&]() -> AlVal {
+      if (al_is_null(e1)) {
+        return c1;
+      } else {
+        return xav_amir_nhr_tk_fix(
+          e1,
+          c1,
+          entry_sg_set,
+          al_fx_add(int64_t{2}, al_fx_mul(int64_t{4}, al_len(c1)))
+        );
+      }
+    }();
     if (al_len(compact_set) == int64_t{0}) {
       return c2;
     } else {
       const auto [c3, chg] = xav_amir_nhr_drop_compact_tk2(al_map_keys(compact_set), c2, false);
       if (al_truthy(chg)) {
-        return xav_amir_nhr_joint_fix(e1, c3, compact_set, al_fx_sub(steps, int64_t{1}));
+        return xav_amir_nhr_joint_fix(e1, c3, compact_set, entry_sg_set, al_fx_sub(steps, int64_t{1}));
       } else {
         return c3;
       }
@@ -3116,20 +3174,27 @@ template <typename V = AlVal>
 }
 
 /// Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
-/// `r12`/`r13` use, mapping each qualifying function name to its transitive trap kind (`0`=trap-free,
-/// `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps). Compact unframed `r12`/`r13` candidates whose
-/// transitive trap kind reaches `2` (and their cascading callers) are pruned to a joint fixpoint.
+/// `r12`/`r13` use, mapping each qualifying function name to its caller-visible transitive trap kind (`0`=trap-free,
+/// `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps or pre-prologue entry stack guard). Compact unframed
+/// `r12`/`r13` candidates whose body transitive trap kind reaches `2` (and their cascading callers) are pruned.
 [[nodiscard]] XaiStrIntMap xav_amir_compute_nhr_set(std::vector<AlVal> fents, XaiStrSet strict_noalloc, AlMap icache) {
-  const auto [c0, e0, cmp0] = xav_amir_nhr_init(fents, strict_noalloc, icache, AlMap{}, {}, AlMap{});
-  if (al_is_null(e0)) {
-    if (al_len(cmp0) == int64_t{0}) {
-      return c0;
+  const auto [c0, e0, cmp0, esg0] = xav_amir_nhr_init(fents, strict_noalloc, icache, AlMap{}, {}, AlMap{}, AlMap{});
+  const auto res = [&]() -> AlVal {
+    if (al_is_null(e0)) {
+      if (al_len(cmp0) == int64_t{0}) {
+        return c0;
+      } else {
+        const auto [c1, _chg] = xav_amir_nhr_drop_compact_tk2(al_map_keys(cmp0), c0, false);
+        return c1;
+      }
     } else {
-      const auto [c1, _chg] = xav_amir_nhr_drop_compact_tk2(al_map_keys(cmp0), c0, false);
-      return c1;
+      return xav_amir_nhr_joint_fix(e0, c0, cmp0, esg0, al_fx_add(int64_t{2}, al_len(c0)));
     }
+  }();
+  if (al_len(esg0) == int64_t{0}) {
+    return res;
   } else {
-    return xav_amir_nhr_joint_fix(e0, c0, cmp0, al_fx_add(int64_t{2}, al_len(c0)));
+    return xav_amir_nhr_mark_entry_sg_tk2(al_map_keys(esg0), res);
   }
 }
 

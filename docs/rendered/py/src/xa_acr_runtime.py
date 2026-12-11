@@ -559,14 +559,17 @@ def xa_acr_rt_data_ir():
                                                                                     lambda __th_10:
                                                                                         (
                                                                                             lambda __th_11:
-                                                                                                xa_rt_data_bclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_11)
-                                                                                        )(xa_rt_data_bclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_10))
-                                                                                )(xa_rt_data_bclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_9))
-                                                                        )(xa_rt_data_bclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_8))
-                                                                )(xa_rt_data_bclo("rt_acr_clo_send", "rt_acr_send", 2, __th_7))
-                                                        )(xa_rt_data_bclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_6))
-                                                )(xa_rt_data_bclo("rt_acr_clo_self", "rt_acr_self", 0, __th_5))
-                                        )(xa_rt_data_bclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_4))
+                                                                                                (
+                                                                                                    lambda __th_12:
+                                                                                                        xa_rt_data_bclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_12)
+                                                                                                )(xa_rt_data_bclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_11))
+                                                                                        )(xa_rt_data_bclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_10))
+                                                                                )(xa_rt_data_bclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_9))
+                                                                        )(xa_rt_data_bclo("rt_acr_clo_send", "rt_acr_send", 2, __th_8))
+                                                                )(xa_rt_data_bclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_7))
+                                                        )(xa_rt_data_bclo("rt_acr_clo_self", "rt_acr_self", 0, __th_6))
+                                                )(xa_rt_data_bclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_5))
+                                        )(xa_acr_rt_data_sleep_ir(__th_4))
                                 )(xa_acr_rt_data_w12d_ir(__th_3))
                         )(xa_acr_rt_data_shared_ir(__th_2))
                 )(xa_acr_rt_data_config_ir(__th_1))
@@ -650,6 +653,7 @@ def xa_acr_rt_data_labels():
         "acr_sim_tc_oom",
         "acr_idle_sleepers",
         "acr_idle_nappers",
+        "acr_sleep_bits",
         "acr_idle_spinner",
         "acr_rmon_lock",
         "acr_rmon_head",
@@ -1599,7 +1603,7 @@ def xa_acr_rt_old_pool_maint():
                         sym("if"),
                         [sym("<"), sym("nw"), 4],
                         33554432,
-                        [sym("if"), [sym(">"), sym("nw"), 8], 67108864, [sym("shl"), sym("nw"), 23]]
+                        [sym("if"), [sym(">"), sym("nw"), 64], 536870912, [sym("shl"), sym("nw"), 23]]
                     ]
                 ]
             ]
@@ -3497,17 +3501,15 @@ def xa_acr_rt_abi_spawn_helpers():
                                 sym("if"),
                                 [sym("and"), [sym(">"), sym("cur0"), 256], [sym(">="), sym("max_l"), 1024]],
                                 [
-                                    sym("let"),
+                                    sym("let*"),
                                     [
                                         [
-                                            sym("guard"),
+                                            sym("nw_l"),
                                             sym("i64"),
-                                            [
-                                                sym("*"),
-                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0],
-                                                96
-                                            ]
-                                        ]
+                                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0]
+                                        ],
+                                        [sym("guard"), sym("i64"), [sym("*"), sym("nw_l"), 96]],
+                                        [sym("efl"), sym("i64"), [sym("if"), [sym(">"), sym("nw_l"), 32], [sym("shl"), sym("nw_l"), 1], 64]]
                                     ],
                                     [
                                         sym("while"),
@@ -3538,11 +3540,21 @@ def xa_acr_rt_abi_spawn_helpers():
                                                         sym("if"),
                                                         [
                                                             sym("and"),
-                                                            [sym(">"), sym("tc_c"), 64],
+                                                            [sym(">"), sym("tc_c"), sym("efl")],
                                                             [sym(">"), [sym("+"), sym("cur0"), 32], [sym("+"), sym("tc_c"), 128]],
-                                                            [sym(">"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0], 64]
+                                                            [
+                                                                sym(">"),
+                                                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0],
+                                                                sym("efl")
+                                                            ]
                                                         ],
-                                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0, 64]
+                                                        [
+                                                            sym("store-rel"),
+                                                            sym("i64"),
+                                                            [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]],
+                                                            0,
+                                                            sym("efl")
+                                                        ]
                                                     ],
                                                     [sym("ret"), sym("cur0")]
                                                 ],
@@ -3556,13 +3568,19 @@ def xa_acr_rt_abi_spawn_helpers():
                     ]
                 ],
                 [
-                    sym("let"),
+                    sym("let*"),
                     [
                         [
                             sym("tc_c"),
                             sym("i64"),
                             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_cache"]], 0]
-                        ]
+                        ],
+                        [
+                            sym("nw_s"),
+                            sym("i64"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0]
+                        ],
+                        [sym("efl"), sym("i64"), [sym("if"), [sym(">"), sym("nw_s"), 32], [sym("shl"), sym("nw_s"), 1], 64]]
                     ],
                     [
                         sym("while"),
@@ -3587,10 +3605,20 @@ def xa_acr_rt_abi_spawn_helpers():
                                                 [
                                                     sym("and"),
                                                     [sym(">"), sym("cur"), [sym("+"), sym("tc_c"), 128]],
-                                                    [sym(">"), sym("tc_c"), 64],
-                                                    [sym(">"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0], 64]
+                                                    [sym(">"), sym("tc_c"), sym("efl")],
+                                                    [
+                                                        sym(">"),
+                                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0],
+                                                        sym("efl")
+                                                    ]
                                                 ],
-                                                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0, 64]
+                                                [
+                                                    sym("store-rel"),
+                                                    sym("i64"),
+                                                    [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]],
+                                                    0,
+                                                    sym("efl")
+                                                ]
                                             ],
                                             [sym("ret"), sym("cur")]
                                         ],
@@ -6575,10 +6603,11 @@ def xa_acr_rt_expected_sigs():
                 ["rt_acr_pop_ready", ["i64"], ["i64"]],
                 ["rt_acr_wake_sleeping_peer", ["i64"], None],
                 ["rt_acr_wake_sleeping_peer_io", ["i64"], None],
+                ["rt_acr_sleep_bit", ["i64", "i64"], None],
                 ["rt_acr_signal_sleeping_peer", ["i64"], None],
                 ["rt_acr_peer_runnext_locked", ["i64"], ["i64"]],
                 ["rt_acr_rn_tag", ["i64"], ["i64"]],
-                ["rt_acr_try_steal", ["i64"], ["i64"]],
+                ["rt_acr_try_steal", ["i64", "i64"], ["i64"]],
                 ["rt_acr_no_thp_main", None, None],
                 ["rt_acr_ensure_main", None, ["i64"]],
                 ["rt_acr_current_actor", None, ["i64"]],

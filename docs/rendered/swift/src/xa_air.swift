@@ -1322,7 +1322,7 @@ func xaAirFactValidP(_ f: Any?) -> Any? {
         let hd = f.0
         let n = xaListLen(f)
         if (hd == "kind" && n == 2) {
-            return (stringp(nth(1, f)) && (xaAirKindInfo(nth(1, f))) != nil)
+            return (stringp(nth(1, f)) && (nth(1, f) == "list" || (xaAirKindInfo(nth(1, f))) != nil))
         } else if (hd == "tag" && n == 2) {
             let tg = nth(1, f)
             return (numberp(tg) && tg >= 0 && tg <= 7)

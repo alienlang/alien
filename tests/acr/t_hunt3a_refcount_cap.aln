@@ -1,7 +1,7 @@
 ;;; tests/acr/t_hunt3a_refcount_cap.aln -- Verify TCP handle refcount cap reserves closer's reference
-;;; Bug: rt_acr_tcp_fd_get allowed refcount up to 4294967294, so rt_acr_tcp_fd_take adding the
-;;; closer's reference could wrap bit 52 (the ref field is bits 20..51 of the state word).
-;;; Fix: cap rt_acr_tcp_fd_get at >= 4294967294 (not == 4294967295), reserving one ref for closer.
+;;; Bug: rt_acr_tcp_fd_get previously allowed refcount up to max_refs, so rt_acr_tcp_fd_take adding the
+;;; closer's reference could wrap into the next bitfield (now 28-bit refs at bits 23..50, max 268435455).
+;;; Fix: cap rt_acr_tcp_fd_get at >= 268435454 (2^28 - 2), reserving one ref for closer (2^28 - 1).
 ;;; This test verifies basic TCP handle get/put semantics under concurrent operations and that
 ;;; the handle table correctly tracks and closes handles after concurrent borrows complete.
 

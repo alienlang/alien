@@ -520,7 +520,7 @@ function xarKtPrimVecType(hn) {
 
 /** Translate a list of Alien type expressions into Kotlin type strings. */
 function xarKtRenderTypeList(tys, kw, env, stbl, tpset, acc) {
-  if ((tys === null)) {
+  if ((!pairp(tys))) {
     return reverse(acc);
   } else {
     return xarKtRenderTypeList(tail(tys), kw, env, stbl, tpset, cons(xarKtRenderTypeTp(head(tys), kw, env, stbl, tpset), acc));
@@ -1168,7 +1168,7 @@ function xarKtRenderInfixArg(arg, env, stbl) {
 /** Render a list of infix operands in Kotlin with precedence-safe parenthesization. */
 // local
 function xarKtRenderInfixArgs(xs, env, stbl, acc) {
-  if ((xs === null)) {
+  if ((!pairp(xs))) {
     return reverse(acc);
   } else {
     return xarKtRenderInfixArgs(tail(xs), env, stbl, cons(xarKtRenderInfixArg(head(xs), env, stbl), acc));

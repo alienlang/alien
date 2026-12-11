@@ -3258,28 +3258,37 @@ func xafDiscoverSources(srcPairs []struct{ Head string; Tail string }, dcfg []an
 	}
 }
 
-// Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-// !caps: !fs
-func xafDiscReadFiles(files XafStrlist, acc []struct{ Head string; Tail string }) []struct{ Head string; Tail string } {
+// Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors.
+// !caps: (!fs-ro !try)
+func xafDiscReadFiles(files XafStrlist, acc []struct{ Head string; Tail string }) (any, any) {
 	if (files == nil) {
-		return reverse(acc)
+		return true, reverse(acc)
 	} else {
 		path := alHead(files)
-		src := readFile(path)
-		return xafDiscReadFiles(alTail(files), alCons(alCons(path, src), acc))
+		rok, src := xafReadSourceSafe(path)
+		if (rok == nil) {
+			return nil, src
+		} else {
+			return xafDiscReadFiles(alTail(files), alCons(alCons(path, src), acc))
+		}
 	}
 }
 
 // CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-// !caps: (!io !fs)
+// !caps: (!io !fs-ro !try)
 func xafDiscoverFiles(files XafStrlist, dcfg []any) int64 {
-	srcPairs := xafDiscReadFiles(files, nil)
-	ok, out, _ := xafDiscoverSources(srcPairs, dcfg)
-	if (ok == nil) {
-		panic(out)
+	rok, srcPairs := xafDiscReadFiles(files, nil)
+	if (rok == nil) {
+		printErr(alCat("alien-fmt: ", srcPairs))
+		return 1
 	} else {
-		print(out)
-		return 0
+		ok, out, _ := xafDiscoverSources(srcPairs, dcfg)
+		if (ok == nil) {
+			panic(out)
+		} else {
+			print(out)
+			return 0
+		}
 	}
 }
 

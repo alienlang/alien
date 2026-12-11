@@ -1785,8 +1785,8 @@ func xctRtSha256Mid(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: Strin
     let (cs0, cfx0) = xctRgReadLoop(c2, i0, 16, nil, true)
     let (cs1, cfx1) = xctRgReadLoop(c2, i1, 16, nil, true)
     let (cs2, cfx2) = xctRgReadLoop(c2, i2, 16, nil, true)
-    let ms = (ms0 != nil || (ms1 != nil || ms2 != nil))
-    let cs = (cs0 != nil || (cs1 != nil || cs2 != nil))
+    let ms = (ms0 != nil || ms1 != nil || ms2 != nil)
+    let cs = (cs0 != nil || cs1 != nil || cs2 != nil)
     return (xctRgPut(
         (ms != nil ? xctViol(c2, `where` + ": secret string length passed to " + name) : c2),
         site,
@@ -2045,9 +2045,19 @@ func xctRtSslotTls13(_ c: XaiCfgMap, _ opn: Bool, _ name: String, _ args: [Any],
     let sids = xctBaseIds(strA)
     let (ms, _mfx) = xctRgReadMeta(c2, sids)
     let c3 = (ms != nil ? xctViol(c2, `where` + ": secret length passed to " + name) : c2)
-    let c4 = xctRgPut(c3, site, nil, true, nil, "str")
+    let bsite = site + "_b"
+    let c4 = ({
+        if opn {
+            let cb = xctRgPut(c3, bsite, true, true, nil, "str")
+            let cp = xctRgPut(cb, site, nil, true, nil, "obj")
+            let fm = ([:].merging([8: xctMk(true, 0, 0, nil, true, nil, nil)]) { _, new in new }).merging([16: xctWithRs(xctPtrAv(bsite, "str"), [:].merging([bsite: true]) { _, new in new }, nil)]) { _, new in new }
+            return xctFldInit(cp, site, fm)
+        } else {
+            return xctRgPut(c3, site, nil, true, nil, "str")
+        }
+    }())
     let rs = [:].merging([site: true]) { _, new in new }
-    let ret = (opn ? xctWithPo(xctMk(nil, 0, 0, nil, nil, rs, nil), 2) : xctWithRs(xctPtrAv(site, "str"), rs, nil))
+    let ret = (opn ? xctWithPo(xctMk(nil, 0, 0, nil, nil, rs, nil), 1) : xctWithRs(xctPtrAv(site, "str"), rs, nil))
     return (c4, ret)
 }
 

@@ -201,6 +201,8 @@ func alUnquoteSplice(x any) any { return x }
 
 // import acr_ws_wire as wire
 
+// import http1_lex as h1x
+
 // Configuration options for WebSocket servers, upgrades, and clients.
 // max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
 type WsOpts struct {
@@ -1317,11 +1319,11 @@ func parseWsReqLine(line string) *string {
 	}
 }
 
-// Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+// Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
 // local
 func wsValidHostP(host string) bool {
 	trimmed := wire.trimOws(host)
-	return ((alLen(trimmed) > 0) && alEqual(trimmed, host) && alTruthy(wire.wireAtomP(trimmed)))
+	return ((alLen(trimmed) > 0) && alEqual(trimmed, host) && alTruthy(h1x.validHostValueP(trimmed)))
 }
 
 // Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
@@ -1430,7 +1432,7 @@ func acrWsUpgrade(fd int64, opts WsOpts) *WsConn {
 	return wsUpgradeImpl(fd, opts, nil)
 }
 
-// Validate HTTP/1.1 101 Switching Protocols response status line.
+// Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
 // local
 func wsStatus101P(line string) bool {
 	sp1 := bytesFindByte(line, 0, 32)
@@ -1440,7 +1442,9 @@ func wsStatus101P(line string) bool {
 		ver := alSub(line, 0, sp1)
 		sp2 := bytesFindByte(line, alWrap((sp1 + 1)), 32)
 		code := func() any { if (sp2 >= 0) { return alSub(line, alWrap((sp1 + 1)), sp2) }; return alSub(line, alWrap((sp1 + 1)), alLen(line)) }()
-		return (alEqual(ver, "HTTP/1.1") && alEqual(code, "101"))
+		return (alEqual(ver, "HTTP/1.1") &&
+			alEqual(code, "101") &&
+			((sp2 < 0) || alTruthy(h1x.allFieldBytesLoop(line, alWrap((sp2 + 1)), alLen(line)))))
 	}
 }
 

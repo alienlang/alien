@@ -1441,7 +1441,7 @@ xar_sw_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
 %% Render a sequence of Alien body forms into Swift statements in return or void mode.
 % -spec xar_sw_render_stmts(any(), string(), integer(), any(), any(), any()) -> string().
 xar_sw_render_stmts(Stmts, Mode, Lvl, Env, Stbl, Acc) ->
-    case (Stmts =:= nil orelse Stmts =:= []) of
+    case (not (is_list(Stmts) andalso Stmts =/= [])) of
         true -> bytes_concat(lists:reverse(al_cons(xar_sw_emit_pass(Mode, Lvl), Acc)));
         false ->
             Cur = al_car(Stmts),
@@ -1695,7 +1695,7 @@ xar_sw_render_defun_env(Form, KindTag, Lvl, InMod, Env0, Stbl) ->
 % local
 % -spec xar_sw_struct_field_lines(any(), integer(), any(), any(), any(), any(), any()) -> string().
 xar_sw_struct_field_lines(Fields, Lvl, Env, Stbl, Kw, Tpset, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             {values, Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),
@@ -1778,7 +1778,7 @@ xar_sw_data_recursive_p(Variants, Tlow) ->
 % local
 % -spec xar_sw_enum_case_types(any(), any(), any(), any(), any(), any()) -> string().
 xar_sw_enum_case_types(Fields, Env, Stbl, Kw, Tpset, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> string_join(lists:reverse(Acc), ", ");
         false ->
             {values, _Fs, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),

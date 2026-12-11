@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 228 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2356,10 +2356,8 @@ fn xae_t15_collect_loop(forms: Val, smap: Val, traits: Val, impls: Val, methods:
             xae_t15_collect_loop(tail(forms), smap, traits, ni, methods, fsigs)
         } else if (((h == "struct") || (h == "defstruct")) && pairp(tail(f))) {
             xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, xae_t18b_reg_struct_ctor(f, smap)), traits, impls, methods, fsigs)
-        } else if ((h == "data") && pairp(tail(f)) && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
-            let dn = string_downcase(head(tail(f)).to_string());
-            let smap2 = xae_t15_reg_data_ctors(tail(tail(f)), dn, smap);
-            xae_t15_collect_loop(tail(forms), smap2, traits, impls, methods, fsigs)
+        } else if ((h == "data") && pairp(tail(f))) {
+            xae_t15_collect_loop(tail(forms), xae_t15_reg_data_form(f, smap), traits, impls, methods, fsigs)
         } else if (al_truthy(&(xae_impl_def_head_p((if pairp(f) { head(f) } else { None })))) &&
             pairp(tail(f)) &&
             pairp(tail(tail(f)))) {
@@ -2372,23 +2370,6 @@ fn xae_t15_collect_loop(forms: Val, smap: Val, traits: Val, impls: Val, methods:
         } else {
             xae_t15_collect_loop(tail(forms), smap, traits, impls, methods, fsigs)
         }
-    }
-}
-
-/// Registers non-generic ADT variant constructors into `smap` under `__t15_ctor:<vname>` for raw type inference.
-// local
-fn xae_t15_reg_data_ctors(vs: Val, dn: String, smap: Val) -> Val {
-    if (!pairp(vs)) {
-        smap
-    } else {
-        let v = head(vs);
-        let vsym = (if (pairp(v) && symbolp(head(v)) && (!head(v).is_none())) { head(v) } else { (if (symbolp(v) && (!v.is_none())) { v } else { None }) });
-        let sm2 = if vsym.is_none() {
-            smap
-        } else {
-            map_put(smap, string_to_symbol(concat("__t15_ctor:", string_downcase(vsym.to_string()))), string_to_symbol(dn))
-        };
-        xae_t15_reg_data_ctors(tail(vs), dn, sm2)
     }
 }
 
@@ -4087,17 +4068,17 @@ fn xae_t15_stamp_case_cls(cls: Val, env: Val, want: Val, scope: Val, ctx: Val, a
     }
 }
 
-/// Stamps `match`/`recv-match` arms, shadowing pattern variables and threading `want` into each arm body.
+/// Stamps `match`/`recv-match` arms, binding pattern variables against `scr-ty` and threading `want` into each arm body.
 // local
-fn xae_t15_stamp_match_cls(cls: Val, env: Val, want: Val, scope: Val, ctx: Val, acc: Val) -> Val {
+fn xae_t15_stamp_match_cls(scr_ty: Val, cls: Val, env: Val, want: Val, scope: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(cls)) {
         reverse(acc)
     } else {
         let cl = head(cls);
-        xae_t15_stamp_match_cls(tail(cls), env, want, scope, ctx, cons(
+        xae_t15_stamp_match_cls(scr_ty, tail(cls), env, want, scope, ctx, cons(
             if (pairp(cl) && pairp(tail(cl))) {
                 {
-                    let env2 = xae_t15_shadow_pat_vars(head(cl), env);
+                    let env2 = xae_t15_bind_pat_env(head(cl), scr_ty, env, ctx);
                     cons(head(cl), xae_t15_stamp_seq(tail(cl), env2, want, scope, ctx, None))
                 }
             } else {
@@ -4580,18 +4561,63 @@ fn xae_t15_stamp_expr(e: Val, env: Val, want: Val, scope: Val, ctx: Val) -> Val 
             }
         } else if (h == "match") {
             if pairp(args) {
-                cons(
-                    head(e),
-                    cons(
-                        xae_t15_stamp_expr(head(args), env, None, scope, ctx),
-                        xae_t15_stamp_match_cls(tail(args), env, want, scope, ctx, None)
-                    )
-                )
+                let sscr = xae_t15_stamp_expr(head(args), env, None, scope, ctx);
+                let scr_ty = xae_t15_infer_raw_ty(sscr, env, ctx);
+                cons(head(e), cons(sscr, xae_t15_stamp_match_cls(scr_ty, tail(args), env, want, scope, ctx, None)))
             } else {
                 e
             }
         } else if (h == "recv-match") {
-            cons(head(e), xae_t15_stamp_match_cls(args, env, want, scope, ctx, None))
+            cons(head(e), xae_t15_stamp_match_cls(None, args, env, want, scope, ctx, None))
+        } else if ((h == "if-some") || (h == "when-some")) {
+            if (pairp(args) && pairp(head(args))) {
+                let spec = head(args);
+                let env2 = xae_t15_bind_some_env(spec, env, ctx);
+                if ((h == "if-some") && pairp(tail(args))) {
+                    cons(
+                        head(e),
+                        cons(
+                            spec,
+                            cons(
+                                xae_t15_stamp_expr(head(tail(args)), env2, want, scope, ctx),
+                                xae_t15_stamp_seq(tail(tail(args)), env, want, scope, ctx, None)
+                            )
+                        )
+                    )
+                } else {
+                    cons(head(e), cons(spec, xae_t15_stamp_seq(tail(args), env2, w, scope, ctx, None)))
+                }
+            } else {
+                e
+            }
+        } else if ((h == "if-match") || (h == "when-match")) {
+            if (pairp(args) && pairp(tail(args))) {
+                let sscr = xae_t15_stamp_expr(head(tail(args)), env, None, scope, ctx);
+                let scr_ty = xae_t15_infer_raw_ty(sscr, env, ctx);
+                let env2 = xae_t15_bind_pat_env(head(args), scr_ty, env, ctx);
+                if ((h == "if-match") && pairp(tail(tail(args)))) {
+                    cons(
+                        head(e),
+                        cons(
+                            head(args),
+                            cons(
+                                sscr,
+                                cons(
+                                    xae_t15_stamp_expr(nth(2, args), env2, want, scope, ctx),
+                                    xae_t15_stamp_seq(tail(tail(tail(args))), env, want, scope, ctx, None)
+                                )
+                            )
+                        )
+                    )
+                } else {
+                    cons(
+                        head(e),
+                        cons(head(args), cons(sscr, xae_t15_stamp_seq(tail(tail(args)), env2, w, scope, ctx, None)))
+                    )
+                }
+            } else {
+                e
+            }
         } else if ((h == "when") || (h == "unless")) {
             if pairp(args) {
                 cons(

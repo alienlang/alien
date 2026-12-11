@@ -1274,7 +1274,7 @@ function xaAcrParMapAbi() {
                   sym("if"),
                   [sym("<"), sym("nc0"), 2n],
                   2n,
-                  [sym("if"), [sym(">"), sym("nc0"), 64n], 64n, sym("nc0")]
+                  [sym("if"), [sym(">"), sym("nc0"), 256n], 256n, sym("nc0")]
                 ]
               ],
               [sym("nchunks"), sym("i64"), [sym("if"), [sym(">"), sym("nc1"), sym("n")], sym("n"), sym("nc1")]],
@@ -1912,7 +1912,7 @@ function xaAcrParFoldPar() {
               sym("if"),
               [sym("<"), sym("max_g0"), 2n],
               2n,
-              [sym("if"), [sym(">"), sym("max_g0"), 64n], 64n, sym("max_g0")]
+              [sym("if"), [sym(">"), sym("max_g0"), 256n], 256n, sym("max_g0")]
             ]
           ],
           [sym("k0"), sym("i64"), [sym("shr"), sym("n"), 5n]],
@@ -2593,7 +2593,7 @@ function xaAcrParRunAbi() {
                   sym("if"),
                   [sym("<"), sym("max_dir0"), 16n],
                   16n,
-                  [sym("if"), [sym(">"), sym("max_dir0"), 64n], 64n, sym("max_dir0")]
+                  [sym("if"), [sym(">"), sym("max_dir0"), 256n], 256n, sym("max_dir0")]
                 ]
               ]
             ],

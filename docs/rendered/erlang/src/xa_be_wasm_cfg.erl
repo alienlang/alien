@@ -3088,7 +3088,11 @@ xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, Ng, Valtbl, VpPos) ->
         true -> al_put(Sp3, "vlh", Vlh);
         false -> Sp3
     end,
-    al_cons(al_car(Res), Sp4).
+    Sp5 = case (al_len(Aff) > 0) of
+        true -> al_put(Sp4, "aff", Aff);
+        false -> Sp4
+    end,
+    al_cons(al_car(Res), Sp5).
 
 %% True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 xa_be_wasm_inline_mem_p(Bi, Fx, Mc) ->
@@ -3096,9 +3100,21 @@ xa_be_wasm_inline_mem_p(Bi, Fx, Mc) ->
         true ->
             case (not al_truthy(maps:get("rt-p", Fx, nil))) of
                 true ->
-                    begin
+                    case begin
                         Ilb = maps:get("in-loop-blks", Fx, nil),
                         ((not (Ilb =:= nil orelse Ilb =:= [])) andalso (not al_null(maps:get(Bi, Ilb, nil))))
+                    end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(maps:get("use-tlim8", Fx, nil)) of
+                                true ->
+                                    begin
+                                        Scfg = maps:get("scfg", Fx, nil),
+                                        ((not (Scfg =:= nil orelse Scfg =:= [])) andalso
+                                            (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(al_nth(0, Scfg), Bi)), "cold"))))
+                                    end;
+                                false -> nil
+                            end
                     end;
                 false -> nil
             end;
@@ -3222,12 +3238,31 @@ xa_be_wasm_unchecked_moff(K) ->
     end.
 
 %% Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+%% Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 % local
 xa_be_wasm_unchecked_addrx(Base, Idx, Scale, K, Fx, Mc, Acc) ->
-    R0 = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
-    A0 = xa_obj_wasm_op(167, al_car(R0)),
-    R1 = xa_be_wasm_op(Idx, 126, nil, Fx, al_cdr(R0), A0),
-    A1 = xa_obj_wasm_op(167, al_car(R1)),
+    Bm = maps:get("b32-map", Fx, nil),
+    Bl = case ((not (Bm =:= nil orelse Bm =:= [])) andalso (xa_air_v_op_tag(Base) =:= var)) of
+        true -> maps:get(al_str(xa_air_v_op_arg1(Base)), Bm, nil);
+        false -> nil
+    end,
+    R0 = case (not (Bl =:= nil orelse Bl =:= [])) of
+        true -> al_cons(xa_obj_wasm_local_get(Bl, Acc), Mc);
+        false ->
+            Rb = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
+            al_cons(xa_obj_wasm_op(167, al_car(Rb)), al_cdr(Rb))
+    end,
+    Il = case ((not (Bm =:= nil orelse Bm =:= [])) andalso (xa_air_v_op_tag(Idx) =:= var)) of
+        true -> maps:get(al_str(xa_air_v_op_arg1(Idx)), Bm, nil);
+        false -> nil
+    end,
+    R1 = case (not (Il =:= nil orelse Il =:= [])) of
+        true -> al_cons(xa_obj_wasm_local_get(Il, al_car(R0)), al_cdr(R0));
+        false ->
+            Ri = xa_be_wasm_op(Idx, 126, nil, Fx, al_cdr(R0), al_car(R0)),
+            al_cons(xa_obj_wasm_op(167, al_car(Ri)), al_cdr(Ri))
+    end,
+    A1 = al_car(R1),
     Sk = case (xa_air_v_op_tag(Scale) =:= 'imm-i') of
         true -> xa_air_v_op_arg1(Scale);
         false -> 0

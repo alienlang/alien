@@ -959,7 +959,7 @@ fun xarErlBindParamsEx(ps: Any?, isMacro: Any?, env: Any?, stbl: Any?, accN: Any
 
 // Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 fun xarErlRenderTypeList(tys: Any?, env: Any?, stbl: Any?, tpset: Any?, acc: Any?): Any? {
-    if (tys == null) {
+    if (!pairp(tys)) {
         return reverse(acc)
     } else {
         return xarErlRenderTypeList(
@@ -2303,10 +2303,10 @@ fun xarErlCmpOp(hn: Any?): Any? {
 
 // Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 fun xarErlRenderSeqItems(exprs: Any?, env: Any?, stbl: Any?, lvl: Any?, acc: Any?): Any? {
-    if (exprs == null) {
+    if (!pairp(exprs)) {
         return Pair(reverse(acc), xarErlEnvUsed(env))
     } else {
-        val isLast = exprs.second == null
+        val isLast = !pairp(exprs.second)
         val (s, u1) = xarErlExpr(exprs.first, env, stbl, isLast, lvl)
         return xarErlRenderSeqItems(exprs.second, xarErlEnvWithUsed(env, u1), stbl, lvl, Pair(s, acc))
     }
@@ -2316,10 +2316,10 @@ fun xarErlRenderSeqItems(exprs: Any?, env: Any?, stbl: Any?, lvl: Any?, acc: Any
 fun xarErlRenderBody(exprs: Any?, env: Any?, stbl: Any?, inSeq: Any?, lvl: Any?): Any? {
     val pad = xarIndent(lvl)
     when {
-        exprs == null -> {
+        !pairp(exprs) -> {
             return Pair("nil", xarErlEnvUsed(env))
         }
-        exprs.second == null -> {
+        !pairp(exprs.second) -> {
             return xarErlExpr(exprs.first, env, stbl, inSeq, lvl)
         }
         else -> {

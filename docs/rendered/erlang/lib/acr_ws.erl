@@ -887,14 +887,14 @@ parse_ws_req_line(Line) ->
             end
     end.
 
-%% Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+%% Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
 % local
 % -spec ws_valid_host_p(string()) -> boolean().
 ws_valid_host_p(Host) ->
     Trimmed = acr_ws_wire:trim_ows(Host),
     case (al_len(Trimmed) > 0) of
         true ->
-            case (Trimmed =:= Host) of true -> acr_ws_wire:wire_atom_p(Trimmed); false -> nil end;
+            case (Trimmed =:= Host) of true -> http1_lex:valid_host_value_p(Trimmed); false -> nil end;
         false -> nil
     end.
 
@@ -991,7 +991,7 @@ ws_upgrade_impl(Fd, Opts, Owner) ->
 acr_ws_upgrade(Fd, Opts) ->
     ws_upgrade_impl(Fd, Opts, nil).
 
-%% Validate HTTP/1.1 101 Switching Protocols response status line.
+%% Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
 % local
 % -spec ws_status_101_p(string()) -> boolean().
 ws_status_101_p(Line) ->
@@ -1005,7 +1005,19 @@ ws_status_101_p(Line) ->
                 true -> al_sub(Line, al_wrap((Sp1 + 1)), Sp2);
                 false -> al_sub(Line, al_wrap((Sp1 + 1)), al_len(Line))
             end,
-            ((Ver =:= "HTTP/1.1") andalso (Code =:= "101"))
+            case (Ver =:= "HTTP/1.1") of
+                true ->
+                    case (Code =:= "101") of
+                        true ->
+                            case (Sp2 < 0) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    http1_lex:all_field_bytes_loop(Line, al_wrap((Sp2 + 1)), al_len(Line))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
     end.
 
 %% Connect as a WebSocket client to host:port at path with custom WsOpts.

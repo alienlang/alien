@@ -104,7 +104,7 @@ pub fn xa_be_x64_emit_storex(args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr
         }
     } else if (((mty == "f64") || (mty == "f32")) &&
         al_truthy(&(v_var_p)) &&
-        (xa_be_x64_op_xmm_id(v_xloc) >= 0) &&
+        (vg < 0) &&
         al_truthy(&(sib_both)) &&
         (!disp_val.is_none()) &&
         al_truthy(&(xa_be_x64_lea_scale_p(sc_val)))) {
@@ -120,9 +120,7 @@ pub fn xa_be_x64_emit_storex(args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr
             data_map,
             xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st)
         )
-    } else if (((mty == "f64") || (mty == "f32")) &&
-        al_truthy(&(v_var_p)) &&
-        (xa_be_x64_op_xmm_id(v_xloc) >= 0)) {
+    } else if (((mty == "f64") || (mty == "f32")) && al_truthy(&(v_var_p)) && (vg < 0)) {
         let __th_1 = st;
         let __th_2 = xa_be_x64_emit_idx_addr_clean(
             11,

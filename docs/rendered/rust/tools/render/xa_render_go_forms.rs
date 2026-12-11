@@ -394,7 +394,7 @@ pub fn xar_go_render_recv_match_stmt(clauses: Val, mode: Val, lvl: Val, env: Val
 /// Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode, wrapping
 /// non-tail binding blocks in `{ ... }` so sequential `let`/`let*` bindings never redeclare Go locals.
 pub fn xar_go_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, multi_ret: Val, acc: Val) -> Val {
-    if stmts.is_none() {
+    if (!pairp(stmts)) {
         bytes_concat(reverse(cons(xar_go_emit_pass(mode, lvl, multi_ret), acc)))
     } else {
         let cur = head(stmts);
@@ -1272,7 +1272,7 @@ pub fn xar_go_fmt_tparams_use(tvars: Val) -> Val {
 
 /// Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields.
 pub fn xar_go_prep_struct_fields(fields: Val, env: Val, stbl: Val, kw: Val, slow: Val, tpset: Val, acc_fn: Val, acc_pn: Val, acc_t: Val, seen_f: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         (reverse(acc_fn), reverse(acc_pn), reverse(acc_t))
     } else {
         let (fsym, has_ty, ty) = xar_split_typed_item(head(fields));

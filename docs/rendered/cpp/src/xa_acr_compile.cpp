@@ -4263,7 +4263,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                   sexp(
                     al_sym("set!"),
                     al_sym("tab"),
-                    sexp(al_sym("call"), "rt_pal_mmap_anon_raw", int64_t{4096})
+                    sexp(al_sym("call"), "rt_pal_mmap_anon_raw", int64_t{8192})
                   ),
                   sexp(
                     al_sym("if"),
@@ -4289,7 +4289,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym(">="), al_sym("n"), int64_t{256}),
+                sexp(al_sym(">="), al_sym("n"), int64_t{512}),
                 sexp(
                   al_sym("progn"),
                   sexp(al_sym("call-void"), "rt_spin_unlock", al_sym("lk")),
@@ -5381,17 +5381,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         sexp(
           al_sym("if"),
           sexp(al_sym("!="), al_sym("fst"), int64_t{0}),
-          sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("fst"), int64_t{4194304})
+          sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("fst"), int64_t{67108864})
         ),
         sexp(
           al_sym("if"),
           sexp(al_sym("!="), al_sym("rbufs"), int64_t{0}),
-          sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("rbufs"), int64_t{12451840})
+          sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("rbufs"), int64_t{50200576})
         ),
         sexp(
           al_sym("if"),
           sexp(al_sym("!="), al_sym("pins"), int64_t{0}),
-          sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("pins"), int64_t{4096})
+          sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("pins"), int64_t{16384})
         ),
         sexp(
           al_sym("let"),
@@ -5433,10 +5433,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           al_sym("if"),
           sexp(al_sym("!="), al_sym("tbl"), int64_t{0}),
           sexp(
-            al_sym("progn"),
+            al_sym("let*"),
+            sexp(
+              sexp(
+                al_sym("hi0"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("load-acq"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_hi")),
+                  int64_t{0}
+                )
+              ),
+              sexp(
+                al_sym("hi"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("u>"), al_sym("hi0"), int64_t{1048576}),
+                  int64_t{1048576},
+                  al_sym("hi0")
+                )
+              )
+            ),
             sexp(
               al_sym("while"),
-              sexp(al_sym("<"), al_sym("i"), int64_t{4096}),
+              sexp(al_sym("<"), al_sym("i"), al_sym("hi")),
               sexp(
                 al_sym("let*"),
                 sexp(
@@ -5456,7 +5478,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                         sexp(al_sym("i64->ptr"), al_sym("slot")),
                         int64_t{8}
                       ),
-                      int64_t{131071}
+                      int64_t{2097151}
                     )
                   )
                 ),
@@ -5469,7 +5491,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               ),
               sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), int64_t{1}))
             ),
-            sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("tbl"), int64_t{262144})
+            sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("tbl"), int64_t{67108864})
           )
         ),
         sexp(al_sym("call-void"), "rt_acr_upb_stg_drain"),
@@ -5526,6 +5548,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           al_sym("store-rel"),
           al_sym("i64"),
           sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
+          int64_t{0},
+          int64_t{0}
+        ),
+        sexp(
+          al_sym("store-rel"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_hi")),
           int64_t{0},
           int64_t{0}
         ),
@@ -5997,7 +6026,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           sexp(
             al_sym("if"),
             sexp(al_sym("!="), al_sym("tab"), int64_t{0}),
-            sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("tab"), int64_t{4096})
+            sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("tab"), int64_t{8192})
           )
         ),
         sexp(al_sym("call-void"), "rt_acr_msg_pool_drain"),
@@ -6036,6 +6065,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         "rt_acr_lib_zero_words",
         sexp(al_sym("sym-addr"), "acr_dimg_hints"),
         int64_t{64}
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_acr_lib_zero_words",
+        sexp(al_sym("sym-addr"), "acr_sleep_bits"),
+        int64_t{32}
       ),
       sexp(
         al_sym("store-rel"),

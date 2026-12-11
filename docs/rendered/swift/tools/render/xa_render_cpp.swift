@@ -3279,7 +3279,26 @@ private func xarCppRenderCompoundCall(_ expr: Any?, _ hn: String, _ args: Any?, 
             hn == "match" ||
             hn == "recv-match" ||
             hn == "setq" ||
-            hn == "while")(xarCppRenderIife(expr, env, stbl)),
+            hn == "while")(
+            ({
+                if (hn == "setq" && !(xarProperListLen(args) == 2 && symbolp(args.0))) {
+                    return "nullptr"
+                } else if (xarStrEq2(hn, "mv-let", "bind") != nil && !(pairp(args) && pairp(args.1))) {
+                    return "nullptr"
+                } else if ((hn == "let" ||
+                        hn == "par-let" ||
+                        hn == "let*" ||
+                        hn == "case" ||
+                        hn == "match" ||
+                        hn == "recv-match" ||
+                        hn == "while") &&
+                    !pairp(args)) {
+                    return "nullptr"
+                } else {
+                    return xarCppRenderIife(expr, env, stbl)
+                }
+            }())
+        ),
         (xarT21aCallP(hn, env, stbl))(xarT21aCppCall(hn, args, env, stbl)),
         (xarAdtCtorHeadP(hn, env, stbl))(xarCppRenderAdtLit(hn, args, env, stbl)),
         t(

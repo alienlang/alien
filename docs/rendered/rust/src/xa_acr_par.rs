@@ -1463,7 +1463,7 @@ fn xa_acr_par_map_abi() -> Val {
                                     sym("if"),
                                     vec![sym("<"), sym("nc0"), 2],
                                     2,
-                                    vec![sym("if"), vec![sym(">"), sym("nc0"), 64], 64, sym("nc0")]
+                                    vec![sym("if"), vec![sym(">"), sym("nc0"), 256], 256, sym("nc0")]
                                 ]
                             ],
                             vec![
@@ -2203,7 +2203,7 @@ fn xa_acr_par_fold_par() -> Val {
                             sym("if"),
                             vec![sym("<"), sym("max_g0"), 2],
                             2,
-                            vec![sym("if"), vec![sym(">"), sym("max_g0"), 64], 64, sym("max_g0")]
+                            vec![sym("if"), vec![sym(">"), sym("max_g0"), 256], 256, sym("max_g0")]
                         ]
                     ],
                     vec![sym("k0"), sym("i64"), vec![sym("shr"), sym("n"), 5]],
@@ -2958,7 +2958,7 @@ fn xa_acr_par_run_abi() -> Val {
                                     sym("if"),
                                     vec![sym("<"), sym("max_dir0"), 16],
                                     16,
-                                    vec![sym("if"), vec![sym(">"), sym("max_dir0"), 64], 64, sym("max_dir0")]
+                                    vec![sym("if"), vec![sym(">"), sym("max_dir0"), 256], 256, sym("max_dir0")]
                                 ]
                             ]
                         ],

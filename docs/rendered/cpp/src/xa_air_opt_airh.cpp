@@ -1656,7 +1656,9 @@ inline std::string al_string_downcase(std::string s) {
         const auto a0 = al_head(args);
         const auto f0 = xa_air_opt_h_op_facts(a0, fm);
         const auto v = al_if(al_eq(xa_air_v_op_tag(a0), al_sym("var")), [&]() { return xa_air_v_op_arg1(a0); }, [&]() { return nullptr; });
-        if (al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "pair"))) {
+        if (al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "pair")) ||
+          (al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "list")) &&
+            al_truthy(xa_air_opt_h_facts_non_nil_p(f0)))) {
           return al_cons(xa_air_opt_attrs_set(attrs, "k0", "pair"), nullptr);
         } else if (al_truthy(xa_air_opt_h_facts_non_nil_p(f0))) {
           return al_cons(xa_air_opt_attrs_set(attrs, "non-nil", true), al_if(al_is_null(v), [&]() { return nullptr; }, [&]() { return al_cons(v, "pair"); }));
@@ -3822,7 +3824,7 @@ inline std::string al_string_downcase(std::string s) {
         if (nrets > int64_t{1}) {
           return int64_t{64};
         } else {
-          return int64_t{360};
+          return int64_t{720};
         }
       } else if (nrets > int64_t{1}) {
         return int64_t{160};
@@ -3871,7 +3873,7 @@ inline std::string al_string_downcase(std::string s) {
       );
     } else if ((nb >= int64_t{2}) &&
       (nrets <= int64_t{4}) &&
-      al_truthy((al_truthy(pure_p) ? (nb <= ((nrets > int64_t{1}) ? int64_t{12} : int64_t{180})) : (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}))))) {
+      al_truthy((al_truthy(pure_p) ? (nb <= ((nrets > int64_t{1}) ? int64_t{12} : int64_t{360})) : (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}))))) {
       const auto blk0 = al_at_c<0>(blocks);
       const auto blkidx = xa_air_fn_blkidx(fn);
       return al_and(
@@ -6106,19 +6108,23 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 /// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+/// Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
 [[nodiscard]] AlVal xa_air_opt_h_inline_m4b_fns(auto funcs, auto data_kinds) {
-  return xa_air_opt_h_mv_stamp_fns_dk(
-    xa_air_w13b_promote_mod(
-      xa_air_ipa_ret_sroa(
-        xa_air_opt_h_inline_leaf_loops_fns(
-          xa_air_ipa_spec_fixnum(
-            xa_air_opt_h_inline_local_fns(
-              xa_air_ipa_spec_hof(
-                xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+  return xa_air_ipa_plist_mod(
+    xa_air_opt_h_mv_stamp_fns_dk(
+      xa_air_w13b_promote_mod(
+        xa_air_ipa_ret_sroa(
+          xa_air_opt_h_inline_leaf_loops_fns(
+            xa_air_ipa_spec_fixnum(
+              xa_air_opt_h_inline_local_fns(
+                xa_air_ipa_spec_hof(
+                  xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                  data_kinds
+                ),
                 data_kinds
-              ),
-              data_kinds
-            )
+              )
+            ),
+            data_kinds
           ),
           data_kinds
         ),
@@ -6139,12 +6145,15 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto funcs = xa_air_mod_funcs(hmod);
     const auto data_kinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{}), al_sym("keep-frames"), true);
-    const auto nfuns = xa_air_opt_h_mv_stamp_fns_dk(
-      xa_air_w13b_promote_mod(
-        xa_air_ipa_ret_sroa(
-          xa_air_opt_h_inline_leaf_loops_fns(
-            xa_air_opt_h_inline_local_fns(
-              xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+    const auto nfuns = xa_air_ipa_plist_mod(
+      xa_air_opt_h_mv_stamp_fns_dk(
+        xa_air_w13b_promote_mod(
+          xa_air_ipa_ret_sroa(
+            xa_air_opt_h_inline_leaf_loops_fns(
+              xa_air_opt_h_inline_local_fns(
+                xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+                data_kinds
+              ),
               data_kinds
             ),
             data_kinds
