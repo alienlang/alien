@@ -844,29 +844,42 @@
       ((po/PArr xs) (if (fx> (len xs) 0) (po/obj-name (resolve-dict d (at xs 0))) ""))
       (_ "")))
 
-  ;; Collects the image XObjects of a resource dictionary, descending into form XObjects (cycle-guarded by object
-  ;; number, at most 8 levels).
-  (def- images-in ((d Doc) (res po/Obj) (prefix str) (seen (list i64)) (depth i64) (acc (list Image))) -> (list Image)
-    (let ((xo (dict-res d res "XObject")))
-      (match xo
-        ((po/PDict kv) (if (fx> depth 8) acc (images-kv d kv prefix seen depth acc)))
-        (_ acc))))
+  ;; Global cap on XObject entries inspected per page-images call so Form XObject DAGs cannot blow up exponentially.
+  (def- max-page-image-visits () -> i64 1000)
 
-  ;; Walks the XObject resource entries in file order.
-  (def- images-kv ((d Doc) (kv (list (pair str po/Obj))) (prefix str) (seen (list i64)) (depth i64) (acc (list Image))) -> (list Image)
-    (if (null kv) acc
-      (let* ((nm (car (car kv))) (ref (cdr (car kv))) (num (match ref ((po/PRef n _) n) (_ -1))) (o (resolve d ref))
-             (sub-type (po/dict-name o "Subtype" "")))
-        (images-kv d (cdr kv) prefix seen depth
-                   (cond
-                     ((equal sub-type "Image")
-                      (cons (make-image (cat prefix nm) (po/obj-int (dict-res d o "Width") 0) (po/obj-int (dict-res d o "Height") 0)
-                                        (cs-label d (po/dict-get-or-null o "ColorSpace")) (po/obj-int (dict-res d o "BitsPerComponent") 8)
-                                        (image-codec d o) (po/dict-has? o "SMask") o)
-                            acc))
-                     ((and (equal sub-type "Form") (or (fx< num 0) (null (member num seen))))
-                      (images-in d (dict-res d o "Resources") (cat prefix nm "/") (cons num seen) (fx+ depth 1) acc))
-                     (t acc))))))
+  ;; Collects the image XObjects of a resource dictionary, descending into form XObjects (cycle-guarded by object
+  ;; number, at most 8 levels, and bounded by the shared per-page visit budget rem).
+  (def- images-in ((d Doc) (res po/Obj) (prefix str) (seen (list i64)) (depth i64) (acc (list Image)) (rem i64))
+    -> (values (list Image) i64)
+    (if (or (fx> depth 8) (fx<= rem 0))
+      (values acc rem)
+      (match (dict-res d res "XObject")
+        ((po/PDict kv) (images-kv d kv prefix seen depth acc rem))
+        (_ (values acc rem)))))
+
+  ;; Walks XObject resource entries in file order, inspecting headers via resolve-dict before resolving image streams.
+  (def- images-kv ((d Doc) (kv (list (pair str po/Obj))) (prefix str) (seen (list i64)) (depth i64)
+                   (acc (list Image)) (rem i64)) -> (values (list Image) i64)
+    (if (or (null kv) (fx<= rem 0))
+      (values acc rem)
+      (let* ((nm (car (car kv))) (ref (cdr (car kv))) (num (match ref ((po/PRef n _) n) (_ -1)))
+             (hdr (resolve-dict d ref)) (sub-type (po/dict-name hdr "Subtype" "")) (rem1 (fx- rem 1)))
+        (cond
+          ((equal sub-type "Image")
+           (let ((o (resolve d ref)))
+             (images-kv d (cdr kv) prefix seen depth
+                        (if (equal (po/dict-name o "Subtype" "") "Image")
+                          (cons (make-image (cat prefix nm) (po/obj-int (dict-res d o "Width") 0) (po/obj-int (dict-res d o "Height") 0)
+                                            (cs-label d (po/dict-get-or-null o "ColorSpace")) (po/obj-int (dict-res d o "BitsPerComponent") 8)
+                                            (image-codec d o) (po/dict-has? o "SMask") o)
+                                acc)
+                          acc)
+                        rem1)))
+          ((and (equal sub-type "Form") (or (fx< num 0) (null (member num seen))))
+           (bind ((acc1 (list Image)) (rem2 i64))
+                 (images-in d (dict-res d hdr "Resources") (cat prefix nm "/") (cons num seen) (fx+ depth 1) acc rem1)
+             (images-kv d (cdr kv) prefix seen depth acc1 rem2)))
+          (t (images-kv d (cdr kv) prefix seen depth acc rem1))))))
 
   ;; The trailing image codec of a stream's filter chain, or "".
   (def- image-codec ((d Doc) (o po/Obj)) -> str
@@ -875,7 +888,9 @@
 
   ;; The image XObjects reachable from a page's resources (form XObjects included), in resource order.
   (def page-images ((d Doc) (p Page)) -> (list Image)
-    (reverse (images-in d (page-resources p) "" (if (fx>= (page-num p) 0) (list (page-num p)) nil) 0 nil)))
+    (bind ((acc (list Image)) (_rem i64))
+          (images-in d (page-resources p) "" (if (fx>= (page-num p) 0) (list (page-num p)) nil) 0 nil (max-page-image-visits))
+      (reverse acc)))
 
   ;; The image's stream bytes with every non-codec filter applied (raw JPEG bytes for DCTDecode).
   (def image-data ((d Doc) (img Image)) -> (r/Result str str)

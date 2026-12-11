@@ -3,7 +3,7 @@
 
 (module sql_text
   (export split-on char-count skip-chars ascii-case substr-adjust char-list trim-left trim-right count-occ
-          like-match char-count-all)
+          like-match like-match-eval char-count-all)
 
   ;; Pieces of s between occurrences of sep.
   (def split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
@@ -128,6 +128,127 @@
            (if (like-char-eq s si li p pj lj)
              (like-match s ns p np esc (fx+ si li) (fx+ pj lj) sp ss)
              (like-retry s ns p np esc sp ss))))))
+
+  ;; Scans LIKE pattern for unescaped '_' and validates no trailing dangling escape; returns (values has-us valid).
+  (def- like-scan-pat ((p str) (i i64) (np i64) (esc str) (elen i64) (has-us bool)) -> (values bool bool)
+    (cond
+      ((fx>= i np) (values has-us t))
+      ((and (fx> elen 0) (string-eq-at p i esc))
+       (let ((j2 (fx+ i elen)))
+         (if (fx>= j2 np)
+           (values has-us nil)
+           (like-scan-pat p (fx+ j2 (char-len p j2 np)) np esc elen has-us))))
+      ((fx= (byte p i) 95) (like-scan-pat p (fx+ i 1) np esc elen t))
+      (t (like-scan-pat p (fx+ i (char-len p i np)) np esc elen has-us))))
+
+  ;; Skips consecutive unescaped '%' bytes starting at i.
+  (def- like-skip-pct ((p str) (i i64) (np i64) (esc str) (elen i64)) -> i64
+    (if (and (fx< i np) (not (and (fx> elen 0) (string-eq-at p i esc))) (fx= (byte p i) 37))
+      (like-skip-pct p (fx+ i 1) np esc elen)
+      i))
+
+  ;; Extracts one ASCII-lowercased literal segment from p[i .. np) up to the next unescaped '%' or end.
+  (def- like-next-seg ((p str) (i i64) (np i64) (esc str) (elen i64) (sb !strbuf)) -> (values str i64)
+    (cond
+      ((fx>= i np) (values (strbuf-to-str sb) i))
+      ((and (fx> elen 0) (string-eq-at p i esc))
+       (let* ((j2 (fx+ i elen))
+              (lj (char-len p j2 np)))
+         (if (fx= lj 1)
+           (let ((c (byte p j2)))
+             (like-next-seg p (fx+ j2 1) np esc elen (strbuf-push-byte! sb (if (upper-p c) (fx+ c 32) c))))
+           (like-next-seg p (fx+ j2 lj) np esc elen (strbuf-push-slice! sb p j2 (fx+ j2 lj))))))
+      ((fx= (byte p i) 37) (values (strbuf-to-str sb) i))
+      (t (let ((lj (char-len p i np)))
+           (if (fx= lj 1)
+             (let ((c (byte p i)))
+               (like-next-seg p (fx+ i 1) np esc elen (strbuf-push-byte! sb (if (upper-p c) (fx+ c 32) c))))
+             (like-next-seg p (fx+ i lj) np esc elen (strbuf-push-slice! sb p i (fx+ i lj))))))))
+
+  ;; Splits a '_'-free LIKE pattern into unescaped ASCII-lowercased segments plus leading/trailing '%' flags.
+  (def- like-split-segs ((p str) (i i64) (np i64) (esc str) (elen i64) (acc (list str)) (ended-pct bool))
+    -> (values (list str) bool)
+    (let ((j (like-skip-pct p i np esc elen)))
+      (if (fx>= j np)
+        (values (reverse acc) (or ended-pct (fx> j i)))
+        (bind (seg k) (like-next-seg p j np esc elen (strbuf-new 32))
+          (like-split-segs p k np esc elen (cons seg acc) nil)))))
+
+  ;; Splits a non-empty list into (values init-list last-element).
+  (def- like-split-last ((xs (list str)) (acc (list str))) -> (values (list str) str)
+    (if (null (cdr xs)) (values (reverse acc) (car xs)) (like-split-last (cdr xs) (cons (car xs) acc))))
+
+  ;; Finds middle literal segments sequentially in lo[pos .. end) in O(N + M) time via SIMD string-find.
+  (def- like-find-mids ((lo str) (pos i64) (end i64) (segs (list str))) -> bool
+    (if (null segs)
+      t
+      (let* ((seg (car segs)) (sl (len seg)) (k (string-find lo seg pos)))
+        (if (or (fx< k 0) (fx> (fx+ k sl) end)) nil (like-find-mids lo (fx+ k sl) end (cdr segs))))))
+
+  ;; Linear-time O(N + M) LIKE matcher for patterns without unescaped '_' wildcards.
+  (def- like-match-pct-only ((s str) (p str) (esc str)) -> bool
+    (let* ((np (len p))
+           (ns (len s))
+           (elen (len esc))
+           (lead-pct (and (fx> np 0) (not (and (fx> elen 0) (string-eq-at p 0 esc))) (fx= (byte p 0) 37))))
+      (bind (segs trail-pct) (like-split-segs p 0 np esc elen nil nil)
+        (if (null segs)
+          (or lead-pct (fx= ns 0))
+          (let ((lo (string-downcase s)))
+            (if (and (not lead-pct) (not trail-pct) (null (cdr segs)))
+              (equal lo (car segs))
+              (let* ((p0 (if lead-pct 0 (len (car segs))))
+                     (ok-head (or lead-pct (and (fx<= p0 ns) (string-eq-at lo 0 (car segs)))))
+                     (rem1 (if lead-pct segs (cdr segs))))
+                (cond
+                  ((not ok-head) nil)
+                  ((or trail-pct (null rem1)) (like-find-mids lo p0 ns rem1))
+                  (t
+                   (bind (mids last-seg) (like-split-last rem1 nil)
+                     (let ((ll (len last-seg)))
+                       (if (or (fx> (fx+ p0 ll) ns) (not (string-eq-at lo (fx- ns ll) last-seg)))
+                         nil
+                         (like-find-mids lo p0 (fx- ns ll) mids)))))))))))))
+
+  ;; Resumes budgeted LIKE matching after a mismatch: returns 1 match, 0 mismatch, -1 step limit exceeded.
+  (def- like-retry-lim ((s str) (ns i64) (p str) (np i64) (esc str) (sp i64) (ss i64) (rem i64)) -> i64
+    (if (and (fx>= sp 0) (fx< ss ns))
+      (let ((ss2 (fx+ ss (char-len s ss ns))))
+        (like-match-lim s ns p np esc ss2 sp sp ss2 (fx- rem 1)))
+      0))
+
+  ;; Step-budgeted LIKE matcher for '_' patterns: returns 1 match, 0 mismatch, or -1 if step budget exhausted.
+  (def- like-match-lim ((s str) (ns i64) (p str) (np i64) (esc str) (si i64) (pj i64) (sp i64) (ss i64) (rem i64)) -> i64
+    (cond
+      ((fx<= rem 0) -1)
+      ((fx>= pj np) (if (fx>= si ns) 1 (like-retry-lim s ns p np esc sp ss rem)))
+      ((and (fx> (len esc) 0) (string-eq-at p pj esc))
+       (let ((j2 (fx+ pj (len esc))))
+         (cond
+           ((fx>= j2 np) 0)
+           ((fx>= si ns) (like-retry-lim s ns p np esc sp ss rem))
+           (t (let ((lj (char-len p j2 np)) (li (char-len s si ns)))
+                (if (like-char-eq s si li p j2 lj)
+                  (like-match-lim s ns p np esc (fx+ si li) (fx+ j2 lj) sp ss (fx- rem 1))
+                  (like-retry-lim s ns p np esc sp ss rem)))))))
+      ((fx= (byte p pj) 37) (like-match-lim s ns p np esc si (fx+ pj 1) (fx+ pj 1) si (fx- rem 1)))
+      ((fx= (byte p pj) 95)
+       (if (fx< si ns)
+         (like-match-lim s ns p np esc (fx+ si (char-len s si ns)) (fx+ pj 1) sp ss (fx- rem 1))
+         (like-retry-lim s ns p np esc sp ss rem)))
+      ((fx>= si ns) (like-retry-lim s ns p np esc sp ss rem))
+      (t (let ((lj (char-len p pj np)) (li (char-len s si ns)))
+           (if (like-char-eq s si li p pj lj)
+             (like-match-lim s ns p np esc (fx+ si li) (fx+ pj lj) sp ss (fx- rem 1))
+             (like-retry-lim s ns p np esc sp ss rem))))))
+
+  ;; Evaluates SQL LIKE with O(N + M) linear matching for '%'-only patterns and a 32M-step cap for '_' patterns.
+  (def like-match-eval ((s str) (p str) (esc str)) -> i64
+    (bind (has-us valid) (like-scan-pat p 0 (len p) esc (len esc) nil)
+      (cond
+        ((not valid) 0)
+        ((not has-us) (if (like-match-pct-only s p esc) 1 0))
+        (t (like-match-lim s (len s) p (len p) esc 0 0 -1 0 33554432)))))
 
   ;; Number of UTF-8 characters in s[i, n), NUL bytes included.
   (def char-count-all ((s str) (i i64) (n i64) (k i64)) -> i64
