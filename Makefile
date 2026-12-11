@@ -1927,7 +1927,7 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 verify-ml: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs ServingSafetyProofs; do \
+	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs ServingSafetyProofs RecSysProofs; do \
 		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \

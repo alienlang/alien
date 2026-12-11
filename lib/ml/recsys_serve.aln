@@ -820,6 +820,8 @@
          (cons 'err "binary predict: invalid server feature or batch configuration"))
         ((fx< total-len 20)
          (cons 'err "binary predict: payload shorter than 20-byte header"))
+        ((and (not (null table-sizes)) (not (fx= (len table-sizes) num-sparse)))
+         (cons 'err "binary predict: table_sizes length mismatch with num_sparse"))
         ((fx> total-len 8388608)
          (cons 'err "binary predict: payload exceeds maximum 8 MiB limit"))
         ((not (equal (sub raw 0 4) "AREC"))

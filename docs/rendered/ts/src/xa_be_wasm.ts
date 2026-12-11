@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 260 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -64,9 +64,12 @@ export function xaBeWasmShadowLo(): unknown {
   return 135168n;
 }
 
-/** One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact. */
+/** One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default. */
 export function xaBeWasmShadowHi(mc: unknown): unknown {
-  if (al_truthy(xaBeWasmO(mc, "compact"))) {
+  const sk = xaBeWasmO(mc, "stack-kib");
+  if (numberp(sk)) {
+    return al_wrap((xaBeWasmShadowLo() + al_wrap((sk * 1024n))));
+  } else if (al_truthy(xaBeWasmO(mc, "compact"))) {
     return 331776n;
   } else {
     return 1183744n;
@@ -1656,24 +1659,13 @@ export function xaBeWasmSlotResMap(slots: unknown, across: unknown, uses: unknow
   }
 }
 
-/** Assign one shadow slot per val name appearing in any across set, returning (slot-map . K). */
+/** Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`. */
 export function xaBeWasmAssignSlots(keys: unknown, across: unknown, m: unknown, k: unknown): unknown {
   if ((keys === null)) {
     return cons(m, k);
   } else {
-    const r = xaBeWasmAssignNames((across.get(head(keys)) ?? null), m, k);
-    return xaBeWasmAssignSlots(tail(keys), across, head(r), tail(r));
-  }
-}
-
-/** Assign slots to fresh names. */
-export function xaBeWasmAssignNames(names: unknown, m: unknown, k: unknown): unknown {
-  if ((names === null)) {
-    return cons(m, k);
-  } else if ((!((m.get(head(names)) ?? null) === null))) {
-    return xaBeWasmAssignNames(tail(names), m, k);
-  } else {
-    return xaBeWasmAssignNames(tail(names), mapPut(m, head(names), k), al_wrap((k + 1n)));
+    const adj = xaBeWasmBuildAdj(keys, across, new Map());
+    return xaBeWasmColorLoop(mapKeys(adj), adj, m, k, k);
   }
 }
 
@@ -1831,14 +1823,19 @@ export function xaBeWasmAllocImmP(opN: unknown): unknown {
 }
 
 /**
- * Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
- * alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
- * instruction's destinations are redefined.
+ * Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
+ * with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
+ * and kills redefined destinations.
  */
-export function xaBeWasmSsyncStep(ins: unknown, k: unknown, s: unknown, across: unknown): unknown {
+export function xaBeWasmSsyncStep(ins: unknown, k: unknown, s: unknown, across: unknown, slots: unknown): unknown {
   const op = al_str(xaAirInstOp(ins));
   const xs = (across.get(k) ?? null);
-  const s1 = (al_equal(op, "h.arena.exit") ? xaBeWasmSetAddList(xs, new Map()) : ((al_equal(op, "l.alloc") && al_truthy(xaBeWasmAllocImmP(head(xaAirInstArgs(ins))))) ? s : xaBeWasmSetAddList(xs, s)));
+  const s0 = (
+    ((xs === null) || (slots === null) || (al_len(s) === 0n))
+      ? s
+      : xaBeWasmSsyncKillClob(mapKeys(s), s, slots, xaBeWasmSsyncOwners(xs, slots, new Map()))
+  );
+  const s1 = (al_equal(op, "h.arena.exit") ? xaBeWasmSetAddList(xs, new Map()) : ((al_equal(op, "l.alloc") && al_truthy(xaBeWasmAllocImmP(head(xaAirInstArgs(ins))))) ? s0 : xaBeWasmSetAddList(xs, s0)));
   return xaBeWasmSetDelList(xaBeWasmDstNames(xaAirInstDsts(ins), null), s1);
 }
 
@@ -1846,7 +1843,7 @@ export function xaBeWasmSsyncStep(ins: unknown, k: unknown, s: unknown, across: 
  * Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
  * each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
  */
-export function xaBeWasmSsyncInsts(insts: unknown, i: unknown, n: unknown, bi: unknown, s: unknown, across: unknown, skip: unknown): unknown {
+export function xaBeWasmSsyncInsts(insts: unknown, i: unknown, n: unknown, bi: unknown, s: unknown, across: unknown, slots: unknown, skip: unknown): unknown {
   if ((i >= n)) {
     return cons(s, skip);
   } else {
@@ -1857,7 +1854,7 @@ export function xaBeWasmSsyncInsts(insts: unknown, i: unknown, n: unknown, bi: u
         ? skip
         : mapPut(skip, k, xaBeWasmSsyncInter(xs, s, new Map()))
     );
-    return xaBeWasmSsyncInsts(insts, al_wrap((i + 1n)), n, bi, xaBeWasmSsyncStep(xaAirVInstAt(insts, i), k, s, across), across, skip1);
+    return xaBeWasmSsyncInsts(insts, al_wrap((i + 1n)), n, bi, xaBeWasmSsyncStep(xaAirVInstAt(insts, i), k, s, across, slots), across, slots, skip1);
   }
 }
 
@@ -1916,58 +1913,58 @@ export function xaBeWasmSsyncPreds(infos: unknown, i: unknown, n: unknown, m: un
  * One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
  * Sets only shrink once known, so an unchanged size means an unchanged set.
  */
-export function xaBeWasmSsyncSweep(blks: unknown, i: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, outs: unknown, changed: unknown): unknown {
+export function xaBeWasmSsyncSweep(blks: unknown, i: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, slots: unknown, outs: unknown, changed: unknown): unknown {
   if ((i >= n)) {
     return cons(changed, outs);
   } else {
     const s = xaBeWasmSsyncIn(i, preds, outs, bparams);
     if ((s === null)) {
-      return xaBeWasmSsyncSweep(blks, al_wrap((i + 1n)), n, preds, bparams, across, outs, changed);
+      return xaBeWasmSsyncSweep(blks, al_wrap((i + 1n)), n, preds, bparams, across, slots, outs, changed);
     } else {
       const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
-      const out = head(xaBeWasmSsyncInsts(insts, 0n, xaAirVNinsts(insts), i, s, across, null));
+      const out = head(xaBeWasmSsyncInsts(insts, 0n, xaAirVNinsts(insts), i, s, across, slots, null));
       const old = (outs.get(i) ?? null);
       const same = (al_bool((!(old === null))) && al_bool((al_len(head(old)) === al_len(out))));
-      return xaBeWasmSsyncSweep(blks, al_wrap((i + 1n)), n, preds, bparams, across, (al_truthy(same) ? outs : mapPut(outs, i, [out])), (al_truthy(changed) ? changed : al_bool((!al_truthy(same)))));
+      return xaBeWasmSsyncSweep(blks, al_wrap((i + 1n)), n, preds, bparams, across, slots, (al_truthy(same) ? outs : mapPut(outs, i, [out])), (al_truthy(changed) ? changed : al_bool((!al_truthy(same)))));
     }
   }
 }
 
 /** Iterate sweeps to the greatest fixed point. */
-export function xaBeWasmSsyncFix(blks: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, outs: unknown): unknown {
-  const r = xaBeWasmSsyncSweep(blks, 0n, n, preds, bparams, across, outs, null);
+export function xaBeWasmSsyncFix(blks: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, slots: unknown, outs: unknown): unknown {
+  const r = xaBeWasmSsyncSweep(blks, 0n, n, preds, bparams, across, slots, outs, null);
   if (al_truthy(head(r))) {
-    return xaBeWasmSsyncFix(blks, n, preds, bparams, across, tail(r));
+    return xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, tail(r));
   } else {
     return tail(r);
   }
 }
 
 /** Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable). */
-export function xaBeWasmSsyncRecord(blks: unknown, i: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, outs: unknown, skip: unknown): unknown {
+export function xaBeWasmSsyncRecord(blks: unknown, i: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, slots: unknown, outs: unknown, skip: unknown): unknown {
   if ((i >= n)) {
     return skip;
   } else {
     const s = xaBeWasmSsyncIn(i, preds, outs, bparams);
-    return xaBeWasmSsyncRecord(blks, al_wrap((i + 1n)), n, preds, bparams, across, outs, (
+    return xaBeWasmSsyncRecord(blks, al_wrap((i + 1n)), n, preds, bparams, across, slots, outs, (
       (s === null)
         ? skip
         : (() => {
           const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
-          return tail(xaBeWasmSsyncInsts(insts, 0n, xaAirVNinsts(insts), i, s, across, skip));
+          return tail(xaBeWasmSsyncInsts(insts, 0n, xaAirVNinsts(insts), i, s, across, slots, skip));
         })()
     ));
   }
 }
 
 /** Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed). */
-export function xaBeWasmSsyncSkip(blks: unknown, infos: unknown, n: unknown, across: unknown, bparams: unknown): unknown {
+export function xaBeWasmSsyncSkip(blks: unknown, infos: unknown, n: unknown, across: unknown, bparams: unknown, slots: unknown): unknown {
   if ((al_len(across) === 0n)) {
     return new Map();
   } else {
     const preds = xaBeWasmSsyncPreds(infos, 0n, n, new Map());
-    const outs = xaBeWasmSsyncFix(blks, n, preds, bparams, across, new Map());
-    return xaBeWasmSsyncRecord(blks, 0n, n, preds, bparams, across, outs, new Map());
+    const outs = xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, new Map());
+    return xaBeWasmSsyncRecord(blks, 0n, n, preds, bparams, across, slots, outs, new Map());
   }
 }
 

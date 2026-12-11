@@ -1459,7 +1459,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 xao_dir
               ));
               const auto r1 = al_if(al_truthy(xac_pos_uint_str(workers_s)), [&]() { return xac_push_opt_kv(r0, "--workers", workers_s); }, [&]() { return r0; });
-              const auto r2 = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_push_opt_kv(r1, "--target", "aarch64-linux"); }, [&]() { return r1; });
+              const auto xtgt = xac_xao_link_target(opts);
+              const auto r2 = al_if((al_is_str(xtgt) && (!(al_equal(xtgt, "x86_64-linux")))), [&]() { return xac_push_opt_kv(r1, "--target", xtgt); }, [&]() { return r1; });
               const auto r3 = xac_push_opt_flag(r2, "--verify-ir", al_get(opts, "verify-ir"));
               const auto r4 = xac_push_opt_flag(r3, "--strict-types", al_get(opts, "strict-types"));
               const auto r5 = xac_push_opt_flag(r4, "--no-typecheck", al_get(opts, "no-typecheck"));
@@ -1512,7 +1513,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 }
               } else {
                 const auto gcsz_s = al_get(opts, "gc-size");
-                const auto pr = al_if(al_truthy(xac_pos_uint_str(gcsz_s)), [&]() { return xac_patch_elf_gc_size(bin_path, gcsz_s); }, [&]() { return al_cons(true, ""); });
+                const auto pr = al_if((al_truthy(xac_elf_exe_target_p(opts)) && al_truthy(xac_pos_uint_str(gcsz_s))), [&]() { return xac_patch_elf_gc_size(bin_path, gcsz_s); }, [&]() { return al_cons(true, ""); });
                 if (al_is_null(al_head(pr))) {
                   return xac_err_opts(opts, "compile", al_tail(pr), int64_t{1}, t0);
                 } else {
@@ -1629,9 +1630,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     ((!(al_is_null(al_get(opts, "link-exe")))) || (!(al_is_null(al_get(opts, "link-shared")))))) {
     return al_cat("-g is not supported with ", ((!(al_is_null(al_get(opts, "link-shared")))) ? "--link-shared" : "--link-exe"), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
   } else if ((al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) &&
-    al_truthy(xac_non_x64_target_p(opts)) &&
-    (!al_truthy(xac_a64_target_p(opts)))) {
-    return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)";
+    (!al_truthy(xac_xao_target_p(opts)))) {
+    return "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets";
   } else {
     return nullptr;
   }

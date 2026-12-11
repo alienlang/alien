@@ -1426,7 +1426,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	__th_43 := xaBeWasmMput("has-hnd", hasHnd, __th_42)
 	__th_44 := xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_43)
 	__th_45 := xaBeWasmMput("across", across, __th_44)
-	__th_46 := xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_45)
+	__th_46 := xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, alHead(sl)), __th_45)
 	__th_47 := xaBeWasmMput("bidx", nth(1, cfg), __th_46)
 	__th_48 := xaBeWasmMput("bparams", bparams, __th_47)
 	__th_49 := xaBeWasmMput("nb", nb, __th_48)

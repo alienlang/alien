@@ -154,7 +154,8 @@ def xac_mc_hashed_opt_keys() -> XacStrlist:
         "wasm-import-memory",
         "wasm-embedded",
         "wasm-min-pages",
-        "wasm-max-pages"
+        "wasm-max-pages",
+        "wasm-stack-size"
     ]
 
 # Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
@@ -1393,5 +1394,6 @@ def xac_push_wasm_flags(opts: XacOpts, rev: XacStrlist) -> XacStrlist:
     r5 = xac_push_opt_flag(r4, "--wasm-strip", opts.get("wasm-strip"))
     r6 = xac_push_opt_flag(r5, "--wasm-import-memory", opts.get("wasm-import-memory"))
     r7 = xac_push_opt_kv(r6, "--wasm-min-pages", opts.get("wasm-min-pages"))
-    return xac_push_opt_kv(r7, "--wasm-max-pages", opts.get("wasm-max-pages"))
+    r8 = xac_push_opt_kv(r7, "--wasm-max-pages", opts.get("wasm-max-pages"))
+    return xac_push_opt_kv(r8, "--wasm-stack-size", opts.get("wasm-stack-size"))
 

@@ -36,6 +36,22 @@ static int64_t blk_exec_io(uint64_t blk_op, uint64_t sector, uint64_t buf_va) {
   return u_sys_blk_io(0ULL, A64_BLK_OP_STATUS, 0ULL, 0ULL);
 }
 
+static void blk_send_reply(uint32_t dst_dom, uint64_t rep_msg, uint64_t rx_page_va) {
+  uint64_t rep_flags = (rx_page_va != 0ULL) ? (A64_IPC_F_REPLY | A64_IPC_F_MOVE_PAGE) : A64_IPC_F_REPLY;
+  int64_t rc = A64_EBUSY;
+  for (uint32_t tries = 0U; tries < 1024U; tries++) {
+    rc = u_sys_ipc_send_move((uint64_t)dst_dom, rep_msg, rx_page_va, rep_flags);
+    if (rc != A64_EBUSY) {
+      break;
+    }
+    u_cpu_yield();
+  }
+  if (rc != A64_OK && rx_page_va != 0ULL) {
+    u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
+    (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
+  }
+}
+
 int main(void) {
   if (u_sys_dom_ident() != (int64_t)A64_DOM_BLK) {
     return 10;
@@ -73,22 +89,25 @@ int main(void) {
     }
     uint16_t op = a64_ipc_msg_op(msg);
     uint32_t arg = a64_ipc_msg_arg30(msg);
-    uint64_t rep_flags = (rx_page_va != 0ULL) ? (A64_IPC_F_REPLY | A64_IPC_F_MOVE_PAGE) : A64_IPC_F_REPLY;
     uint32_t err = a64_blk_admit_request(src_dom, op, arg);
     if (err != CAP_ERR_OK) {
       g_blk_ops_err++;
       if (rx_page_va != 0ULL) {
         u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
       }
-      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, (uint16_t)err, A64_OUTCOME_CLEAN_NONE, 0U),
-                                rx_page_va, rep_flags);
+      blk_send_reply(src_dom, a64_ipc_pack_rep(op, (uint16_t)err, A64_OUTCOME_CLEAN_NONE, 0U), rx_page_va);
       continue;
     }
 
     if (op == OP_BLK_PING) {
       g_blk_ops_ok++;
-      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_CLEAN_NONE, arg),
-                                rx_page_va, rep_flags);
+      blk_send_reply(src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_CLEAN_NONE, arg), rx_page_va);
+      continue;
+    }
+
+    if (op == OP_BLK_READ_4K && rx_page_va == 0ULL) {
+      g_blk_ops_err++;
+      blk_send_reply(src_dom, a64_ipc_pack_rep(op, CAP_ERR_ARG, A64_OUTCOME_CLEAN_NONE, 0U), 0ULL);
       continue;
     }
 
@@ -103,8 +122,7 @@ int main(void) {
 
     if (io_rc >= 0LL) {
       g_blk_ops_ok++;
-      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, 0U),
-                                rx_page_va, rep_flags);
+      blk_send_reply(src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, 0U), rx_page_va);
     } else {
       g_blk_ops_err++;
       if (rx_page_va != 0ULL) {
@@ -112,8 +130,7 @@ int main(void) {
       }
       uint32_t oc = (op == OP_BLK_READ_4K) ? (uint32_t)A64_OUTCOME_CLEAN_NONE
                                            : (uint32_t)A64_OUTCOME_INDETERMINATE;
-      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_DEV_FAULT, oc, 0U),
-                                rx_page_va, rep_flags);
+      blk_send_reply(src_dom, a64_ipc_pack_rep(op, CAP_ERR_DEV_FAULT, oc, 0U), rx_page_va);
     }
   }
 }

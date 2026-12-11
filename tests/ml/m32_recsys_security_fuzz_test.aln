@@ -1,0 +1,281 @@
+;;; tests/ml/m32_recsys_security_fuzz_test.aln -- Adversarial security hardening & deterministic fuzz suite
+;;; Covers lib/ml/recsys_serve_codec.aln, lib/ml/recsys_serve_bundle.aln, and lib/ml/recsys_dataloader.aln
+;;; with >= 60 deterministic adversarial/fuzz inputs plus valid round-trip parity controls.
+
+(import str :as strx)
+(import ml.recsys_serve :as rs)
+(import ml.recsys_serve_codec :as codec)
+(import ml.recsys_serve_bundle :as bundle)
+(import ml.recsys_dataloader :as dl)
+
+;; Checks that res is (err . msg), returning 1 on pass or signaling failure.
+(def- expect-err ((label str) (res any)) -> i64
+  (if (and (pairp res) (eq (car res) 'err) (stringp (cdr res)) (fx> (len (cdr res)) 0))
+    1
+    (error (cat "FAIL expect-err [" label "]: got " (str res)))))
+
+;; Checks that two (err . msg) results have identical error strings, returning 1 on pass.
+(def- expect-same-err ((label str) (r1 any) (r2 any)) -> i64
+  (if (and (pairp r1) (eq (car r1) 'err) (pairp r2) (eq (car r2) 'err) (equal (cdr r1) (cdr r2)))
+    1
+    (error (cat "FAIL expect-same-err [" label "]: r1=" (str r1) " r2=" (str r2)))))
+
+;; Checks that res is (ok . val), returning 1 on pass or signaling failure.
+(def- expect-ok ((label str) (res any)) -> i64
+  (if (and (pairp res) (eq (car res) 'ok))
+    1
+    (error (cat "FAIL expect-ok [" label "]: got " (str res)))))
+
+;; Checks that res is either (ok . _) or (err . _), confirming fail-closed fuzz safety without crash.
+(def- expect-result ((label str) (res any)) -> i64
+  (if (and (pairp res) (or (eq (car res) 'ok) (eq (car res) 'err)))
+    1
+    (error (cat "FAIL expect-result [" label "]: got " (str res)))))
+
+;; Builds a valid AREC binary predict frame for B=2, num_dense=2, num_sparse=2.
+(def- make-valid-arec () -> str
+  (bytes-concat
+   (list "AREC"
+         (bytes-u32 1) (bytes-u32 2) (bytes-u32 2) (bytes-u32 2)
+         ;; Dense: 4 finite f32s (1.0, 2.0, -1.0, 0.5)
+         (bytes-u32 1065353216) (bytes-u32 1073741824)
+         (bytes-u32 3212836864) (bytes-u32 1056964608)
+         ;; Sparse table 0: offs=[0, 1, 2], vals=[3, 7]
+         (bytes-u64 0) (bytes-u64 1) (bytes-u64 2)
+         (bytes-u64 3) (bytes-u64 7)
+         ;; Sparse table 1: offs=[0, 2, 2], vals=[1, 4]
+         (bytes-u64 0) (bytes-u64 2) (bytes-u64 2)
+         (bytes-u64 1) (bytes-u64 4))))
+
+;; Builds a valid ARES binary response frame for B=2.
+(def- make-valid-ares ((ver i64) (b i64) (bsz i64) (bver i64) (lat i64)
+                       (l0 i64) (l1 i64) (p0 i64) (p1 i64)) -> str
+  (bytes-concat
+   (list "ARES"
+         (bytes-u32 ver) (bytes-u32 b) (bytes-u32 bsz)
+         (bytes-u64 bver) (bytes-u64 lat)
+         (bytes-u32 l0) (bytes-u32 l1)
+         (bytes-u32 p0) (bytes-u32 p1))))
+
+;; Replaces byte at index idx in raw with val (mod 256).
+(def- mutate-byte ((raw str) (idx i64) (val i64)) -> str
+  (let ((n (len raw)))
+    (bytes-concat (list (sub raw 0 idx) (bytes-byte (fxand val 255)) (sub raw (fx+ idx 1) n)))))
+
+;; Runs deterministic byte-mutation fuzzing over a valid AREC frame and ARES frame.
+(def- fuzz-wire-loop ((arec str) (ares str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((p1 (fxmod (fx* (fx+ i 1) 17) (len arec)))
+           (m1 (mutate-byte arec p1 (fx+ (fx* i 53) 255)))
+           (p2 (fxmod (fx* (fx+ i 3) 13) (len ares)))
+           (m2 (mutate-byte ares p2 (fx+ (fx* i 97) 128)))
+           (c1 (expect-result (cat "fuzz-arec-" (str i))
+                              (codec/scan-predict-binary-impl m1 2 2 16 (list 10 10))))
+           (c2 (expect-result (cat "fuzz-ares-" (str i))
+                              (codec/decode-predict-response-binary-impl m2))))
+      (fuzz-wire-loop arec ares (fx+ i 1) n (fx+ acc (fx+ c1 c2))))))
+
+;; Tests adversarial inputs and valid parity controls for ml.recsys_serve_codec (AREC request scanner).
+(def- test-codec-arec () -> i64
+  (let* ((ok-frame (make-valid-arec))
+         (ts (list 10 10))
+         (hdr (sub ok-frame 0 20))
+         (bad-nan (bytes-concat (list hdr (bytes-u32 2143289344) (sub ok-frame 24 (len ok-frame)))))
+         (bad-inf (bytes-concat (list hdr (bytes-u32 2139095040) (sub ok-frame 24 (len ok-frame)))))
+         (bad-ninf (bytes-concat (list hdr (bytes-u32 4286578688) (sub ok-frame 24 (len ok-frame)))))
+         (bad-off0 (bytes-concat (list (sub ok-frame 0 36) (bytes-u64 1) (sub ok-frame 44 (len ok-frame)))))
+         (bad-mono (bytes-concat (list (sub ok-frame 0 44) (bytes-u64 3) (bytes-u64 2) (sub ok-frame 60 (len ok-frame)))))
+         (bad-bag (bytes-concat (list (sub ok-frame 0 44) (bytes-u64 4097) (sub ok-frame 52 (len ok-frame)))))
+         (bad-negid (bytes-concat (list (sub ok-frame 0 60) (bytes-u64 -1) (sub ok-frame 68 (len ok-frame)))))
+         (bad-vocab (bytes-concat (list (sub ok-frame 0 60) (bytes-u64 10) (sub ok-frame 68 (len ok-frame)))))
+         (bad-trail (cat ok-frame "X"))
+         (bad-magic (cat "NOPE" (sub ok-frame 4 (len ok-frame))))
+         (bad-ver (bytes-concat (list "AREC" (bytes-u32 2) (sub ok-frame 8 (len ok-frame)))))
+         (bad-b0 (bytes-concat (list "AREC" (bytes-u32 1) (bytes-u32 0) (sub ok-frame 12 (len ok-frame)))))
+         (bad-bhi (bytes-concat (list "AREC" (bytes-u32 1) (bytes-u32 99) (sub ok-frame 12 (len ok-frame)))))
+         (c 0)
+         (c (fx+ c (expect-ok "arec-valid" (codec/scan-predict-binary-impl ok-frame 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-empty" (codec/scan-predict-binary-impl "" 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-trunc-hdr" (codec/scan-predict-binary-impl (sub ok-frame 0 19) 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-bad-cfg" (codec/scan-predict-binary-impl ok-frame 0 2 16 ts))))
+         (c (fx+ c (expect-err "arec-ts-mismatch" (codec/scan-predict-binary-impl ok-frame 2 2 16 (list 10)))))
+         (c (fx+ c (expect-same-err "arec-parity-ts-mismatch"
+                                    (codec/scan-predict-binary-impl ok-frame 2 2 16 (list 10))
+                                    (rs/decode-predict-binary ok-frame 2 2 16 (list 10)))))
+         (c (fx+ c (expect-same-err "arec-parity-trunc-before-ts"
+                                    (codec/scan-predict-binary-impl (sub ok-frame 0 19) 2 2 16 (list 10))
+                                    (rs/decode-predict-binary (sub ok-frame 0 19) 2 2 16 (list 10)))))
+         (c (fx+ c (expect-err "arec-bad-magic" (codec/scan-predict-binary-impl bad-magic 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-bad-ver" (codec/scan-predict-binary-impl bad-ver 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-b0" (codec/scan-predict-binary-impl bad-b0 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-bhi" (codec/scan-predict-binary-impl bad-bhi 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-nd-mismatch" (codec/scan-predict-binary-impl ok-frame 3 2 16 ts))))
+         (c (fx+ c (expect-err "arec-ns-mismatch" (codec/scan-predict-binary-impl ok-frame 2 1 16 (list 10)))))
+         (c (fx+ c (expect-err "arec-trunc-dense" (codec/scan-predict-binary-impl (sub ok-frame 0 28) 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-nan" (codec/scan-predict-binary-impl bad-nan 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-inf" (codec/scan-predict-binary-impl bad-inf 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-ninf" (codec/scan-predict-binary-impl bad-ninf 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-trunc-offs" (codec/scan-predict-binary-impl (sub ok-frame 0 40) 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-off0-nz" (codec/scan-predict-binary-impl bad-off0 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-non-mono" (codec/scan-predict-binary-impl bad-mono 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-bag-4097" (codec/scan-predict-binary-impl bad-bag 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-trunc-vals" (codec/scan-predict-binary-impl (sub ok-frame 0 64) 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-neg-id" (codec/scan-predict-binary-impl bad-negid 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-oob-vocab" (codec/scan-predict-binary-impl bad-vocab 2 2 16 ts))))
+         (c (fx+ c (expect-err "arec-trailing" (codec/scan-predict-binary-impl bad-trail 2 2 16 ts)))))
+    c))
+
+;; Tests adversarial inputs for ARES response decoder and direct codec helpers.
+(def- test-codec-ares-and-helpers () -> i64
+  (let* ((f-half 1056964608)
+         (f-one 1065353216)
+         (f-neg 3204448256)
+         (f-two 1073741824)
+         (f-nan 2143289344)
+         (f-inf 2139095040)
+         (ok-ares (make-valid-ares 1 2 4 7 125 f-one f-half f-half f-one))
+         (mmoe-ares (rs/encode-predict-response-binary '(0.1 0.2 0.3 0.4) '(0.52 0.55 0.57 0.60) 7 2 100))
+         (c 0)
+         (c (fx+ c (expect-ok "ares-valid" (codec/decode-predict-response-binary-impl ok-ares))))
+         (c (fx+ c (expect-ok "ares-mmoe-multitask" (codec/decode-predict-response-binary-impl mmoe-ares))))
+         (c (fx+ c (expect-err "ares-trunc" (codec/decode-predict-response-binary-impl (sub ok-ares 0 20)))))
+         (c (fx+ c (expect-err "ares-magic" (codec/decode-predict-response-binary-impl (cat "XXXX" (sub ok-ares 4 48))))))
+         (c (fx+ c (expect-err "ares-ver" (codec/decode-predict-response-binary-impl (make-valid-ares 2 2 2 1 1 f-one f-half f-half f-half)))))
+         (c (fx+ c (expect-err "ares-b0" (codec/decode-predict-response-binary-impl (make-valid-ares 1 0 2 1 1 f-one f-half f-half f-half)))))
+         (c (fx+ c (expect-err "ares-bsz-0" (codec/decode-predict-response-binary-impl (make-valid-ares 1 2 0 1 1 f-one f-half f-half f-half)))))
+         (c (fx+ c (expect-err "ares-neg-bver" (codec/decode-predict-response-binary-impl (make-valid-ares 1 2 2 -1 1 f-one f-half f-half f-half)))))
+         (c (fx+ c (expect-err "ares-neg-lat" (codec/decode-predict-response-binary-impl (make-valid-ares 1 2 2 1 -5 f-one f-half f-half f-half)))))
+         (c (fx+ c (expect-err "ares-len-mismatch" (codec/decode-predict-response-binary-impl (cat ok-ares "Z")))))
+         (c (fx+ c (expect-err "ares-nan-logit" (codec/decode-predict-response-binary-impl (make-valid-ares 1 2 2 1 1 f-nan f-half f-half f-half)))))
+         (c (fx+ c (expect-err "ares-inf-prob" (codec/decode-predict-response-binary-impl (make-valid-ares 1 2 2 1 1 f-one f-half f-inf f-half)))))
+         (c (fx+ c (expect-err "ares-prob-neg" (codec/decode-predict-response-binary-impl (make-valid-ares 1 2 2 1 1 f-one f-half f-neg f-half)))))
+         (c (fx+ c (expect-err "ares-prob-gt1" (codec/decode-predict-response-binary-impl (make-valid-ares 1 2 2 1 1 f-one f-half f-two f-half)))))
+         (c (fx+ c (expect-err "unpack-trunc" (codec/unpack-f32-list-checked "123" 0 "w" nil))))
+         (c (fx+ c (expect-err "dense-rows-trunc" (codec/decode-bin-dense-rows "1234" 0 2 2 nil))))
+         (c (fx+ c (expect-err "dense-rows-neg-pos" (codec/decode-bin-dense-rows "12345678" -4 1 1 nil))))
+         (c (fx+ c (expect-err "sparse-neg-pos" (codec/decode-bin-all-sparse "1234" -1 4 1 0 1 nil nil))))
+         (c (fx+ c (expect-err "sparse-oob-tot" (codec/decode-bin-all-sparse "1234" 0 99 1 0 1 nil nil))))
+         (c (fx+ c (fuzz-wire-loop (make-valid-arec) ok-ares 0 12 0))))
+    c))
+
+;; Builds a minimal valid safetensors payload for a single 1x1 F32 weight tensor.
+(def- make-st-bytes ((hdr-json str) (data str)) -> str
+  (cat (bytes-u64 (len hdr-json)) (cat hdr-json data)))
+
+;; Builds a minimal valid DLRM safetensors + manifest pair (nd=1, d=1, table="t0" size=1).
+(def- make-valid-bundle-pair () -> (pair str str)
+  (let* ((f1 (bytes-u32 1065353216))
+         (hdr "{\"sparse.t0\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]},\"dense.dense_arch.0.w\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[4,8]},\"dense.over_arch.0.w\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[8,16]}}")
+         (wb (make-st-bytes hdr (bytes-concat (list f1 f1 f1 f1))))
+         (sha (strx/bytes-to-hex (sha256 wb)))
+         (man (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\""
+                   sha
+                   "\",\"config\":{\"num_dense_features\":1,\"embedding_dim\":1,\"table_names\":[\"t0\"],\"table_sizes\":[1],\"dense_arch_layers\":[1],\"over_arch_layers\":[1]}}")))
+    (cons man wb)))
+
+;; Builds a sharded manifest JSON string with a custom shards array JSON snippet.
+(def- make-sharded-man ((shards-json str)) -> str
+  (cat "{\"format\":\"alien-infer-v1-sharded\",\"arch\":\"DLRM\",\"version\":1,\"weights_shards\":"
+       shards-json
+       ",\"config\":{\"num_dense_features\":1,\"embedding_dim\":1,\"table_names\":[\"t0\"],\"table_sizes\":[1],\"dense_arch_layers\":[1],\"over_arch_layers\":[1]}}"))
+
+;; Tests adversarial manifest, safetensors, path-injection, and OOM-bomb cases for ml.recsys_serve_bundle.
+(def- test-bundle-security () -> i64
+  (let* ((vp (make-valid-bundle-pair))
+         (v-man (car vp))
+         (v-wb (cdr vp))
+         (z64 "0000000000000000000000000000000000000000000000000000000000000000")
+         (nan-st (make-st-bytes "{\"sparse.t0\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]}}"
+                                (bytes-u32 2143289344)))
+         (ovl-st (make-st-bytes "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[2,6]}}"
+                                "123456"))
+         (gap-st (make-st-bytes "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}"
+                                "12345678"))
+         (big-hdr-st (cat (bytes-u64 67108865) "{}"))
+         (c 0)
+         (c (fx+ c (expect-ok "bundle-valid" (bundle/decode-infer-bundle-bytes-impl v-man v-wb))))
+         (c (fx+ c (expect-ok "bundle-raw-valid" (bundle/decode-infer-bundle-raw-impl v-man v-wb))))
+         (c (fx+ c (expect-ok "sharded-valid" (bundle/parse-bundle-manifest-meta-impl
+                                                (make-sharded-man (cat "[{\"file\":\"s0.st\",\"sha256\":\"" z64 "\"}]"))))))
+         (c (fx+ c (expect-err "bundle-bad-json" (bundle/decode-infer-bundle-bytes-impl "{bad" v-wb))))
+         (c (fx+ c (expect-err "bundle-arr-man" (bundle/decode-infer-bundle-bytes-impl "[]" v-wb))))
+         (c (fx+ c (expect-err "bundle-bad-fmt" (bundle/parse-bundle-manifest-meta-impl "{\"format\":\"v9\",\"arch\":\"DLRM\",\"version\":1}"))))
+         (c (fx+ c (expect-err "bundle-bad-arch" (bundle/parse-bundle-manifest-meta-impl "{\"format\":\"alien-infer-v1\",\"arch\":\"EVIL\",\"version\":1}"))))
+         (c (fx+ c (expect-err "bundle-neg-ver" (bundle/parse-bundle-manifest-meta-impl "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":-1}"))))
+         (c (fx+ c (expect-err "bundle-short-sha" (bundle/decode-infer-bundle-bytes-impl
+                                                    "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\"abcd\",\"config\":{}}" v-wb))))
+         (c (fx+ c (expect-err "bundle-upper-sha" (bundle/decode-infer-bundle-bytes-impl
+                                                    "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"config\":{}}" v-wb))))
+         (c (fx+ c (expect-err "bundle-sha-mismatch" (bundle/decode-infer-bundle-bytes-impl v-man (cat v-wb "X")))))
+         (c (fx+ c (expect-err "st-nan-weight" (bundle/decode-safetensors-raw-shard-impl nan-st (strx/bytes-to-hex (sha256 nan-st))))))
+         (c (fx+ c (expect-err "st-overlap" (bundle/decode-safetensors-raw-shard-impl ovl-st (strx/bytes-to-hex (sha256 ovl-st))))))
+         (c (fx+ c (expect-err "st-gap" (bundle/decode-safetensors-raw-shard-impl gap-st (strx/bytes-to-hex (sha256 gap-st))))))
+         (c (fx+ c (expect-err "st-hdr-64m-bomb" (bundle/decode-safetensors-raw-shard-impl big-hdr-st (strx/bytes-to-hex (sha256 big-hdr-st))))))
+         (c (fx+ c (expect-err "shard-dotdot" (bundle/parse-bundle-manifest-meta-impl
+                                                (make-sharded-man (cat "[{\"file\":\"../evil.st\",\"sha256\":\"" z64 "\"}]"))))))
+         (c (fx+ c (expect-err "shard-slash" (bundle/parse-bundle-manifest-meta-impl
+                                               (make-sharded-man (cat "[{\"file\":\"sub/a.st\",\"sha256\":\"" z64 "\"}]"))))))
+         (c (fx+ c (expect-err "shard-backslash" (bundle/parse-bundle-manifest-meta-impl
+                                                   (make-sharded-man (cat "[{\"file\":\"sub\\\\a.st\",\"sha256\":\"" z64 "\"}]"))))))
+         (c (fx+ c (expect-err "shard-leading-dot" (bundle/parse-bundle-manifest-meta-impl
+                                                     (make-sharded-man (cat "[{\"file\":\".hidden\",\"sha256\":\"" z64 "\"}]"))))))
+         (c (fx+ c (expect-err "shard-dup" (bundle/parse-bundle-manifest-meta-impl
+                                             (make-sharded-man (cat "[{\"file\":\"s0.st\",\"sha256\":\"" z64 "\"},{\"file\":\"s0.st\",\"sha256\":\"" z64 "\"}]"))))))
+         (c (fx+ c (expect-err "shard-bad-sha" (bundle/parse-bundle-manifest-meta-impl
+                                                 (make-sharded-man "[{\"file\":\"s0.st\",\"sha256\":\"not-hex\"}]")))))
+         (c (fx+ c (expect-ok "cfg-dotted-tname-ok" (bundle/parse-bundle-manifest-meta-impl
+                                                      (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\"" z64
+                                                           "\",\"config\":{\"num_dense_features\":1,\"embedding_dim\":1,\"table_names\":[\"emb.user_id\"],\"table_sizes\":[1],\"dense_arch_layers\":[1],\"over_arch_layers\":[1]}}")))))
+         (c (fx+ c (expect-err "cfg-dotdot-tname" (bundle/parse-bundle-manifest-meta-impl
+                                                    (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\"" z64
+                                                         "\",\"config\":{\"num_dense_features\":1,\"embedding_dim\":1,\"table_names\":[\"emb..user\"],\"table_sizes\":[1],\"dense_arch_layers\":[1],\"over_arch_layers\":[1]}}")))))
+         (c (fx+ c (expect-err "cfg-leading-dot-tname" (bundle/parse-bundle-manifest-meta-impl
+                                                         (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\"" z64
+                                                              "\",\"config\":{\"num_dense_features\":1,\"embedding_dim\":1,\"table_names\":[\".user_id\"],\"table_sizes\":[1],\"dense_arch_layers\":[1],\"over_arch_layers\":[1]}}")))))
+         (c (fx+ c (expect-ok "cfg-multitable-gt-2p28-ok" (bundle/parse-bundle-manifest-meta-impl
+                                                            (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\"" z64
+                                                                 "\",\"config\":{\"num_dense_features\":1,\"embedding_dim\":4,\"table_names\":[\"t0\",\"t1\"],\"table_sizes\":[67108864,67108864],\"dense_arch_layers\":[4],\"over_arch_layers\":[1]}}")))))
+         (c (fx+ c (expect-err "cfg-cumul-oom" (bundle/parse-bundle-manifest-meta-impl
+                                                 (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\"" z64
+                                                      "\",\"config\":{\"num_dense_features\":1,\"embedding_dim\":4,\"table_names\":[\"t0\",\"t1\",\"t2\",\"t3\",\"t4\",\"t5\",\"t6\",\"t7\",\"t8\"],\"table_sizes\":[67108864,67108864,67108864,67108864,67108864,67108864,67108864,67108864,1],\"dense_arch_layers\":[4],\"over_arch_layers\":[1]}}")))))
+         (c (fx+ c (expect-err "cfg-pos-nonmap" (bundle/cfg-pos-int 42 "k" 10))))
+         (c (fx+ c (expect-err "cfg-layers-nonmap" (bundle/cfg-layer-list "bad" "k" nil))))
+         (c (fx+ c (expect-err "parse-emb-nonmap" (bundle/parse-emb-fields nil)))))
+    c))
+
+;; Tests adversarial OOM-bomb and invalid dimension configs for ml.recsys_dataloader.
+(def- test-dataloader-security () -> i64
+  (let* ((c 0)
+         (c (fx+ c (expect-ok "dlrm-valid-f32" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 16 8 4 128 4 'f32 42 t t)))))
+         (c (fx+ c (expect-ok "dlrm-valid-bf16" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 16 8 4 128 4 'bf16 -999 nil nil)))))
+         (c (fx+ c (expect-ok "hstu-valid-f16" (dl/hstu-data-cfg-validate (dl/make-hstudatacfg 32 8 16 4 12 'f16 7 t t)))))
+         (c (fx+ c (expect-err "dlrm-wrong-type" (dl/dlrm-data-cfg-validate "not-a-cfg"))))
+         (c (fx+ c (expect-err "hstu-wrong-type" (dl/hstu-data-cfg-validate 123))))
+         (c (fx+ c (expect-err "dlrm-ns-0" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 0 16 8 4 128 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-ns-oom" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 40000000 16 8 4 128 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-b-neg" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 -1 8 4 128 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-ns-lt-b" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 8 16 8 4 128 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-indim-0" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 16 0 4 128 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-nt-0" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 16 8 0 128 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-vocab-i32" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 16 8 4 2147483648 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-bag-0" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 16 8 4 128 0 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-bad-dt" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 64 16 8 4 128 4 'f64 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-bf16-host-oom" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 1000000 1000000 20 1 128 1 'bf16 1 t nil)))))
+         (c (fx+ c (expect-err "dlrm-csr-nnz-oom" (dl/dlrm-data-cfg-validate (dl/make-dlrmdatacfg 10000 10000 4 100 128 20 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "hstu-dmodel-0" (dl/hstu-data-cfg-validate (dl/make-hstudatacfg 32 8 0 4 12 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "hstu-min-0" (dl/hstu-data-cfg-validate (dl/make-hstudatacfg 32 8 16 0 12 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "hstu-max-lt-min" (dl/hstu-data-cfg-validate (dl/make-hstudatacfg 32 8 16 12 4 'f32 1 t nil)))))
+         (c (fx+ c (expect-err "hstu-bad-dt" (dl/hstu-data-cfg-validate (dl/make-hstudatacfg 32 8 16 4 12 'i32 1 t nil)))))
+         (c (fx+ c (expect-err "hstu-bf16-tok-oom" (dl/hstu-data-cfg-validate (dl/make-hstudatacfg 10000 10000 32 1 64 'bf16 1 t nil))))))
+    c))
+
+;; Entrypoint executing all RecSys adversarial security and fuzz checks.
+(def main () -> i64 !io
+  (let* ((c1 (test-codec-arec))
+         (c2 (test-codec-ares-and-helpers))
+         (c3 (test-bundle-security))
+         (c4 (test-dataloader-security))
+         (tot (fx+ (fx+ c1 c2) (fx+ c3 c4))))
+    (print (cat "M32_RECSYS_SECURITY_FUZZ_OK (" (str tot) " checks passed)"))
+    0))

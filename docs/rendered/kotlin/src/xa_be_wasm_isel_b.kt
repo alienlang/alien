@@ -1222,7 +1222,7 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
     val __th_43 = xaBeWasmMput("has-hnd", hasHnd, __th_42)
     val __th_44 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_43)
     val __th_45 = xaBeWasmMput("across", across, __th_44)
-    val __th_46 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_45)
+    val __th_46 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, sl.first), __th_45)
     val __th_47 = xaBeWasmMput("bidx", nth(1L, cfg), __th_46)
     val __th_48 = xaBeWasmMput("bparams", bparams, __th_47)
     val __th_49 = xaBeWasmMput("nb", nb, __th_48)
