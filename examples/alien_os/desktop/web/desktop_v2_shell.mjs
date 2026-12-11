@@ -6,6 +6,11 @@
 
 import { DesktopStoreBridge, copyPrivateBytes } from './desktop_store_bridge.mjs';
 import { validateWorkerWasmSchema } from './desktop_worker.mjs';
+import {
+  MediaSlotController, DesktopAdspObserver,
+  SENSOR_CAMERA, SENSOR_MIC, SLOT_IDLE, SLOT_ACTIVE,
+} from './desktop_media_bridge.mjs';
+import { mountAudioMonitorPanel } from './desktop_audio_monitor_ui.mjs';
 
 export const WM_SNAP_NONE = 0;
 export const WM_SNAP_LEFT = 1;
@@ -22,7 +27,119 @@ export const WM_EV_UP = 3;
 export const WM_EV_CANCEL = 4;
 export const WM_EV_RETIRE = 5;
 
-const DOM_TO_EP = { 3: 'alien-files', 5: 'alien-browser', 6: 'alien-pic', 11: 'sec-inspector' };
+const DOM_TO_EP = { 3: 'alien-files', 4: 'alien-term', 5: 'alien-browser', 6: 'alien-pic', 11: 'sec-inspector' };
+export const WORKLET_SHA256_PIN = '42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9';
+const TERM_I64_MAX = 1152921504606846975n; // 2^60 - 1 (exact Alien fixnum range)
+const TERM_I64_MIN = -1152921504606846976n; // -2^60
+const TERM_WATCHDOG_MS = 250;
+const TERM_RESTART_LIMIT = 3;
+const TERM_RESTART_WINDOW_MS = 60000;
+const TERM_DEFAULT_LINES = [
+  'AlienOS Term (dom=4, --caps none, TC1)',
+  "Type 'help' for commands or 'eval (+ 20 22)'.",
+];
+
+function evalTermSexp(src, deadlineMs = Infinity) {
+  if (typeof src !== 'string' || src.length > 512) return { ok: false, err: 'ERR_LIMIT: input > 512 B' };
+  const toks = [];
+  let i = 0;
+  while (i < src.length) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) { i++; continue; }
+    if (toks.length >= 128) return { ok: false, err: 'ERR_LIMIT: tokens > 128' };
+    if (c === 40 || c === 41) { toks.push(src[i++]); continue; }
+    let j = i;
+    while (j < src.length) {
+      const ch = src.charCodeAt(j);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 40 || ch === 41) break;
+      j++;
+    }
+    toks.push(src.slice(i, j));
+    i = j;
+  }
+  if (toks.length === 0) return { ok: false, err: 'ERR_PARSE: empty expression' };
+  let pos = 0, cells = 0;
+  function parse(depth) {
+    if (depth > 32) throw new Error('ERR_LIMIT: depth > 32');
+    if (cells >= 4096) throw new Error('ERR_LIMIT: cells > 4096');
+    if (pos >= toks.length) throw new Error('ERR_PARSE: unexpected EOF');
+    const t = toks[pos++];
+    cells++;
+    if (t === ')') throw new Error('ERR_PARSE: unexpected )');
+    if (t === '(') {
+      const items = [];
+      while (pos < toks.length && toks[pos] !== ')') items.push(parse(depth + 1));
+      if (pos >= toks.length) throw new Error('ERR_PARSE: missing )');
+      pos++;
+      return items;
+    }
+    if (/^-?[0-9]+$/.test(t)) {
+      const v = BigInt(t);
+      if (v < TERM_I64_MIN || v > TERM_I64_MAX) throw new Error('ERR_OVERFLOW');
+      return v;
+    }
+    return { sym: t };
+  }
+  let steps = 0;
+  const chk = (v) => { if (v < TERM_I64_MIN || v > TERM_I64_MAX) throw new Error('ERR_OVERFLOW'); return v; };
+  function ev(node, env, depth) {
+    if (depth > 32) throw new Error('ERR_LIMIT: depth > 32');
+    if (++steps > 10000) throw new Error('ERR_LIMIT: steps > 10000');
+    if ((steps & 255) === 0 && Date.now() > deadlineMs) throw new Error('ERR_TIMEOUT: watchdog 250ms');
+    if (typeof node === 'bigint') return node;
+    if (node && typeof node === 'object' && 'sym' in node) {
+      if (Object.prototype.hasOwnProperty.call(env, node.sym)) return env[node.sym];
+      throw new Error(`ERR_EVAL: unbound ${node.sym}`);
+    }
+    if (!Array.isArray(node) || node.length === 0 || !node[0] || !('sym' in node[0])) {
+      throw new Error('ERR_EVAL: invalid application');
+    }
+    const op = node[0].sym;
+    if (op === 'if') {
+      if (node.length !== 4) throw new Error('ERR_EVAL: if arity');
+      return ev(node[1], env, depth + 1) !== 0n ? ev(node[2], env, depth + 1) : ev(node[3], env, depth + 1);
+    }
+    if (op === 'let') {
+      if (node.length !== 3 || !Array.isArray(node[1])) throw new Error('ERR_EVAL: let syntax');
+      const nextEnv = { ...env };
+      for (const b of node[1]) {
+        if (!Array.isArray(b) || b.length !== 2 || !b[0] || !('sym' in b[0])) throw new Error('ERR_EVAL: let binding');
+        nextEnv[b[0].sym] = ev(b[1], env, depth + 1);
+      }
+      return ev(node[2], nextEnv, depth + 1);
+    }
+    const args = node.slice(1).map((a) => ev(a, env, depth + 1));
+    if (op === '+') return args.reduce((a, b) => chk(a + b), 0n);
+    if (op === '*') return args.reduce((a, b) => chk(a * b), 1n);
+    if (op === '-') {
+      if (args.length === 1) return chk(-args[0]);
+      if (args.length < 2) throw new Error('ERR_EVAL: - arity');
+      return args.slice(1).reduce((a, b) => chk(a - b), args[0]);
+    }
+    if (op === '/' || op === 'mod') {
+      if (args.length !== 2) throw new Error(`ERR_EVAL: ${op} arity`);
+      if (args[1] === 0n) throw new Error('ERR_DIV0');
+      return op === '/' ? chk(args[0] / args[1]) : chk(args[0] % args[1]);
+    }
+    if (op === 'abs') { if (args.length !== 1) throw new Error('ERR_EVAL: abs arity'); return chk(args[0] < 0n ? -args[0] : args[0]); }
+    if (op === 'min' && args.length >= 1) return args.reduce((a, b) => (a < b ? a : b));
+    if (op === 'max' && args.length >= 1) return args.reduce((a, b) => (a > b ? a : b));
+    if (op === '=' && args.length === 2) return args[0] === args[1] ? 1n : 0n;
+    if (op === '<' && args.length === 2) return args[0] < args[1] ? 1n : 0n;
+    if (op === '>' && args.length === 2) return args[0] > args[1] ? 1n : 0n;
+    if (op === '<=' && args.length === 2) return args[0] <= args[1] ? 1n : 0n;
+    if (op === '>=' && args.length === 2) return args[0] >= args[1] ? 1n : 0n;
+    throw new Error(`ERR_EVAL: unknown op ${op}`);
+  }
+  try {
+    const ast = parse(0);
+    if (pos !== toks.length) return { ok: false, err: 'ERR_PARSE: trailing tokens' };
+    const val = ev(ast, Object.create(null), 0);
+    return { ok: true, val: val.toString() };
+  } catch (err) {
+    return { ok: false, err: String(err?.message || err) };
+  }
+}
 const CHUNK_RAW_BYTES = 131072; // 128 KiB raw -> 256 KiB hex per envelope (< 512 KiB limit)
 const MAX_STAGE_BYTES = 2097152; // 2 MiB AOSPKG2 cumulative bound
 
@@ -82,11 +199,341 @@ export class DesktopV2Shell {
     this.shim = shim;
     this.opts = opts;
     this.storeBridge = null; // Strictly lazy (V2-COLD-0): 0 cold fetches on boot!
+    this.adspObserver = null; // Strictly lazy (V2-COLD-0): 0 cold fetches on boot!
+    this.audioMonitorUi = null;
     this.viewportSuspended = false;
     this.lastSnapModes = new Map();
     this.storeWorkers = new Map();
     this.storeWasmCache = new Map();
     this._dom = null;
+    this._winListeners = null;
+    this._termLines = TERM_DEFAULT_LINES.slice();
+    this._termRestarts = [];
+    this._termWorker = null;
+    this._lastAdspMeter = null;
+    this._adspStatus = 'idle';
+    this._adspBanner = '';
+    const workletPin = () => {
+      if (typeof opts.expectedWorkletSha256 === 'string') return opts.expectedWorkletSha256;
+      const mp = this.shim?.manifest?.worklet_sha256
+        || this.shim?.manifest?.assets_sha256?.['desktop_worklet.mjs']
+        || this.shim?.manifest?.web_digests?.['desktop_worklet.mjs']
+        || '';
+      return mp && mp !== WORKLET_SHA256_PIN ? '' : WORKLET_SHA256_PIN;
+    };
+    const makePermitProvider = (sensorId) => () => {
+      if (typeof opts.getPermitState === 'function') return opts.getPermitState(sensorId);
+      return this.queryKernelPermitSnapshot(sensorId);
+    };
+    const commonMediaOpts = (sensorId) => ({
+      mode: opts.mediaMode === 'live' ? 'live' : 'fixture',
+      capGranted: false,
+      expectedWorkletSha256: workletPin(),
+      fetchFn: opts.fetchImpl || undefined,
+      nowMs: opts.nowMs || (() => this.shim?.kernel?._lastNowMs || Date.now()),
+      getRoot15Ok: () => (
+        typeof opts.getRoot15Ok === 'function'
+          ? Boolean(opts.getRoot15Ok(sensorId))
+          : Boolean(this.queryKernelPermitSnapshot(sensorId).root15Ok)
+      ),
+      getPermitState: makePermitProvider(sensorId),
+      onAuthOn: () => {
+        this._execCtrl('host_media_slot_report', [], { kind: 'on', sensor: sensorId });
+        this._syncAudioMonitorUi();
+      },
+      onAuthOff: () => {
+        this._lastAdspMeter = null;
+        this._execCtrl('host_media_slot_report', [], { kind: 'off', sensor: sensorId });
+        this._syncAudioMonitorUi();
+      },
+      onQuarantine: () => {
+        this._lastAdspMeter = null;
+        this._execCtrl('host_media_slot_report', [], { kind: 'quarantine', sensor: sensorId });
+        this._syncAudioMonitorUi();
+      },
+    });
+    this.cameraSlot = new MediaSlotController(SENSOR_CAMERA, commonMediaOpts(SENSOR_CAMERA));
+    this.micSlot = new MediaSlotController(SENSOR_MIC, commonMediaOpts(SENSOR_MIC));
+  }
+
+  _measureViewQualified() {
+    const s = this.shim;
+    if (!s) return false;
+    if (typeof s.measureViewFn === 'function') {
+      try { return s.measureViewFn()?.qualified === true; } catch (_) { return false; }
+    }
+    return s.input?.lastView?.qualified === true;
+  }
+
+  // Query REAL kernel CapturePermit + CapTable + Root 15 directly from UiKernelState (zero fabrication).
+  queryKernelPermitSnapshot(sensorId) {
+    const s = this.shim;
+    const viewQual = this._measureViewQualified() ? 1 : 0;
+    const unlocked = s && !s.halted && !s.framedRo && !s.locked ? 1 : 0;
+    const snap = this._execCtrl('host_media_permit_snapshot', [], {
+      sensor: sensorId,
+      view_qualified: viewQual === 1,
+    });
+    if (!snap || !snap.ok) {
+      return {
+        unlocked: 0, framedRo: s?.framedRo ? 1 : 0, quarantined: 1,
+        capGranted: false, root15Ok: false,
+        permitSeqlockOk: 0, permitValid: 0,
+        permitBoot: 0, liveBoot: 0, permitSensor: 0, reqSensor: sensorId,
+        permitSess: 0, liveSess: 0, permitSessEp: 0, liveSessEp: 0,
+        permitDispEp: 0, liveDispEp: 0, permitRevGen: 0, liveRevGen: 0,
+        permitPowerEp: 0, livePowerEp: 0, permitExpiresMs: 0, viewQualified: 0,
+      };
+    }
+    const capGranted = snap.cap_granted === true;
+    const root15Ok = snap.root15_ok === true && unlocked === 1 && viewQual === 1;
+    const slot = sensorId === SENSOR_CAMERA ? this.cameraSlot : this.micSlot;
+    if (slot && !capGranted) slot.capGranted = false;
+    return {
+      unlocked, framedRo: s?.framedRo ? 1 : 0, quarantined: s?.halted ? 1 : 0,
+      capGranted, root15Ok,
+      permitSeqlockOk: snap.permit_seqlock_ok === true ? 1 : 0,
+      permitValid: snap.permit_valid === 1 ? 1 : 0,
+      permitBoot: snap.permit_boot || 0, liveBoot: snap.live_boot || 0,
+      permitSensor: snap.permit_sensor || 0, reqSensor: sensorId,
+      permitSess: snap.permit_sess || 0, liveSess: snap.live_sess || 0,
+      permitSessEp: snap.permit_sess_ep || 0, liveSessEp: snap.live_sess_ep || 0,
+      permitDispEp: snap.permit_disp_ep || 0, liveDispEp: snap.live_disp_ep || 0,
+      permitRevGen: snap.permit_rev_gen || 0, liveRevGen: snap.live_rev_gen || 0,
+      permitPowerEp: snap.permit_power_ep || 0, livePowerEp: snap.live_power_ep || 0,
+      permitExpiresMs: snap.permit_expires_ms || 0, viewQualified: viewQual,
+    };
+  }
+
+  // Real production sensor slot start: verify kernel permit & Root 15, start slot, and auto-attach lazy ADSP for mic.
+  async startSensorSlot(sensorId, opts = {}) {
+    const slot = sensorId === SENSOR_CAMERA ? this.cameraSlot : this.micSlot;
+    const snap = this.queryKernelPermitSnapshot(sensorId);
+    if (!snap.capGranted) return { ok: false, code: 'ERR_CAP_REVOKED', slotState: slot.slotState };
+    if (!snap.root15Ok || snap.permitValid !== 1) return { ok: false, code: 'ERR_PERMIT', slotState: slot.slotState };
+    slot.grantCap();
+    const res = await slot.start(opts);
+    let adsp = null;
+    if (sensorId === SENSOR_MIC && res && res.ok && slot.slotState === SLOT_ACTIVE && opts.autoAttachAdsp !== false) {
+      adsp = await this.attachLazyAdsp(opts.adspOpts || {});
+    }
+    this._syncAudioMonitorUi();
+    return { ...res, adsp };
+  }
+
+  // Real production sensor slot stop routed cleanly through handleDisposition -> kernel host_media_slot_report.
+  async stopSensorSlot(sensorId, cause = 'user_stop') {
+    const slot = sensorId === SENSOR_CAMERA ? this.cameraSlot : this.micSlot;
+    const res = await slot.handleDisposition(cause);
+    this._syncAudioMonitorUi();
+    return res;
+  }
+
+  // Self-only kernel metadata projection ui_self_info (ZERO boot_id/global counters/foreign state).
+  selfInfo(epOrDom = 'alien-term') {
+    return this._execApp(epOrDom, 'ui_self_info', []);
+  }
+
+  // Lazily instantiate and attach DesktopAdspObserver strictly AFTER micSlot reaches SLOT_ACTIVE (2).
+  async attachLazyAdsp(opts = {}) {
+    if (this.micSlot.slotState !== SLOT_ACTIVE) {
+      return { ok: false, code: 'ERR_NOT_ACTIVE', status: 'idle', banner: '' };
+    }
+    const man = this.shim?.manifest || {};
+    const procSha = opts.expectedProcessorSha256
+      || man.adsp_processor_sha256
+      || man.assets_sha256?.['desktop_adsp_processor.mjs']
+      || man.web_digests?.['desktop_adsp_processor.mjs']
+      || '';
+    const wasmSha = opts.expectedWasmSha256 || man.audio_dsp?.cid || '';
+    this.adspObserver = new DesktopAdspObserver({
+      fetchFn: opts.fetchFn || this.opts.fetchImpl || ((u) => globalThis.fetch(u)),
+      expectedProcessorSha256: procSha,
+      expectedWasmSha256: wasmSha,
+      processorPath: opts.processorPath || './desktop_adsp_processor.mjs',
+      wasmPath: opts.wasmPath || `./${man.audio_dsp?.file || 'alien_audio_dsp.unshared.wasm'}`,
+      AudioWorkletNodeCtor: opts.AudioWorkletNodeCtor,
+      createBlobUrl: opts.createBlobUrl,
+      readinessTimeoutMs: opts.readinessTimeoutMs ?? 2000,
+      isMeterAllowed: () => this.micSlot.slotState === SLOT_ACTIVE && !this.shim?.locked && !this.shim?.halted,
+      onMeter: (m) => { this._lastAdspMeter = m; this._syncAudioMonitorUi(); },
+      onStatusChange: (st, ban) => {
+        this._adspStatus = st;
+        this._adspBanner = ban || '';
+        this._syncAudioMonitorUi();
+      },
+    });
+    const res = await this.micSlot.attachLazyAdsp(this.adspObserver);
+    this._syncAudioMonitorUi();
+    return res;
+  }
+
+  _syncAudioMonitorUi() {
+    if (!this.audioMonitorUi) return;
+    this.audioMonitorUi.update({
+      mode: this.micSlot.mode,
+      slotState: this.micSlot.slotState,
+      dspStatus: this._adspStatus,
+      dspBanner: this._adspBanner,
+      meter: this.micSlot.slotState === SLOT_ACTIVE ? this._lastAdspMeter : null,
+    });
+  }
+
+  // Lifecycle disposition hooks for visibilitychange, pagehide, and pageshow (bfcache).
+  onVisibilityChange(visible) {
+    if (!visible) {
+      this._lastAdspMeter = null;
+      this.adspObserver?.clearMeters();
+      void this.cameraSlot.handleDisposition('visibilitychange_hidden');
+      void this.micSlot.handleDisposition('visibilitychange_hidden');
+      this._syncAudioMonitorUi();
+    }
+  }
+
+  onPageHide() {
+    this._lastAdspMeter = null;
+    this.adspObserver?.disconnect();
+    void this.cameraSlot.handleDisposition('pagehide');
+    void this.micSlot.handleDisposition('pagehide');
+    this._syncAudioMonitorUi();
+  }
+
+  onPageShow(persisted = false) {
+    if (persisted) {
+      this._lastAdspMeter = null;
+      this.adspObserver?.disconnect();
+      void this.cameraSlot.handleDisposition('pageshow_bfcache');
+      void this.micSlot.handleDisposition('pageshow_bfcache');
+      this._syncAudioMonitorUi();
+    }
+  }
+
+  _clearTermState() {
+    if (this._termWorker) { try { this._termWorker.terminate(); } catch (_) {} this._termWorker = null; }
+    this._termLines = [];
+    if (this._dom?.termInput) this._dom.termInput.value = '';
+    this._renderTermPanel();
+  }
+
+  onTermWindowClosed() {
+    this._clearTermState();
+    if (this._dom?.termPanel) this._dom.termPanel.hidden = true;
+  }
+
+  // Isolated 64-page Worker evaluator with hard 250 ms watchdog in browser environments (step-bounded fallback in Node).
+  async evalTermIsolatedAsync(expr, opts = {}) {
+    const now = opts.nowMs ?? Date.now();
+    this._termRestarts = this._termRestarts.filter((t) => now - t < TERM_RESTART_WINDOW_MS);
+    if (this._termRestarts.length >= TERM_RESTART_LIMIT) {
+      return { ok: false, code: 'ERR_BUDGET', out: 'ERR_BUDGET: 3 restarts in 60s exceeded' };
+    }
+    const WorkerCtor = opts.WorkerCtor ?? (typeof Worker === 'function' ? Worker : null);
+    if (WorkerCtor && typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !opts.forceSync) {
+      const code = `const F = ${evalTermSexp.toString()}; self.onmessage = (e) => { const r = F(e.data.expr, Date.now() + ${TERM_WATCHDOG_MS}); self.postMessage(r); };`;
+      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      const w = new WorkerCtor(url);
+      this._termWorker = w;
+      return await new Promise((resolve) => {
+        let done = false;
+        const finish = (res) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try { w.terminate(); } catch (_) {}
+          try { URL.revokeObjectURL(url); } catch (_) {}
+          if (this._termWorker === w) this._termWorker = null;
+          resolve(res);
+        };
+        const timer = setTimeout(() => {
+          this._termRestarts.push(now);
+          finish({ ok: false, code: 'ERR_TIMEOUT', out: 'ERR_TIMEOUT: watchdog 250ms' });
+        }, opts.watchdogMs ?? TERM_WATCHDOG_MS);
+        w.onmessage = (ev) => {
+          const r = ev.data || { ok: false, err: 'ERR_EVAL' };
+          if (!r.ok && String(r.err || '').startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
+          finish(r.ok ? { ok: true, out: r.val } : { ok: false, code: String(r.err || '').split(':')[0], out: r.err });
+        };
+        w.onerror = () => { this._termRestarts.push(now); finish({ ok: false, code: 'ERR_TRAP', out: 'ERR_TRAP: worker terminated' }); };
+        w.postMessage({ expr });
+      });
+    }
+    const ev = opts.simulateTimeout ? { ok: false, err: 'ERR_TIMEOUT: watchdog 250ms' } : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
+    if (!ev.ok && ev.err.startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
+    return ev.ok ? { ok: true, out: ev.val } : { ok: false, code: ev.err.split(':')[0], out: ev.err };
+  }
+
+  // AlienTerm (dom=4) interactive command runner with ui_self_info, 250 ms watchdog, and enforced 3/60s restart budget.
+  runTermCommand(rawCmd, opts = {}) {
+    if (!this.shim || this.shim.locked || this.shim.halted || this.shim.framedRo || !this.shim.appWindows?.has('alien-term')) {
+      const msg = 'ERR_STATE: AlienTerm (dom=4) requires an open window in an unlocked session';
+      return { ok: false, code: 'ERR_STATE', out: msg, output: [msg] };
+    }
+    const now = opts.nowMs ?? Date.now();
+    this._termRestarts = this._termRestarts.filter((t) => now - t < TERM_RESTART_WINDOW_MS);
+    const cmd = String(rawCmd || '').trim();
+    if (!cmd) return { ok: true, output: [] };
+    let out = [];
+    if (cmd === 'help') {
+      out = [
+        'Commands: help | clear | whoami | caps | wm | clip | fs ls | fs cat <name> | eval <expr> | lock',
+      ];
+    } else if (cmd === 'clear') {
+      this._termLines = [];
+      this._renderTermPanel();
+      return { ok: true, output: [] };
+    } else if (cmd === 'whoami' || cmd === 'caps' || cmd === 'wm') {
+      const si = this.selfInfo('alien-term');
+      if (!si || !si.ok) {
+        out = [`ERR: ${si?.code || 'ERR_STATE'}`];
+      } else if (cmd === 'whoami') {
+        out = [si.self_label || 'alien-term (dom=4)'];
+      } else if (cmd === 'caps') {
+        out = [`caps: ${(Array.isArray(si.active_caps) ? si.active_caps : []).join(', ')}`];
+      } else {
+        const g = si.own_window_geom || { x: 0, y: 0, w: 0, h: 0 };
+        out = [`own_window: x=${g.x} y=${g.y} w=${g.w} h=${g.h}`];
+      }
+    } else if (cmd === 'clip') {
+      const lr = this.clipRead('alien-term', 0);
+      out = [lr?.ok ? `local_clip: ${lr.payload || '(empty)'}` : 'local_clip: (empty)'];
+    } else if (cmd === 'fs ls' || cmd.startsWith('fs cat')) {
+      out = ['ERR_PERM: AlienTerm (dom=4) holds zero AlienFS caps'];
+    } else if (cmd === 'lock') {
+      out = ['Hint: Press Ctrl+Alt+L or click Lock / SAK (dom=4 cannot trigger SAK directly).'];
+    } else if (cmd.startsWith('eval ')) {
+      if (this._termRestarts.length >= TERM_RESTART_LIMIT) {
+        const msg = 'ERR_BUDGET: 3 restarts in 60s exceeded';
+        this._termLines.push(`> ${cmd.slice(0, 64)}`, msg);
+        if (this._termLines.length > 64) this._termLines = this._termLines.slice(-64);
+        this._renderTermPanel();
+        return { ok: false, code: 'ERR_BUDGET', out: msg, output: [msg], restartsInWindow: this._termRestarts.length };
+      }
+      const expr = cmd.slice(5).trim();
+      const ev = opts.simulateTimeout
+        ? { ok: false, err: 'ERR_TIMEOUT: watchdog 250ms' }
+        : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
+      if (ev.ok) {
+        out = [ev.val];
+      } else {
+        if (ev.err.startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
+        out = [ev.err];
+      }
+    } else {
+      out = [`ERR_CMD: unknown command '${cmd.slice(0, 32)}'`];
+    }
+    this._termLines.push(`> ${cmd.slice(0, 64)}`, ...out);
+    if (this._termLines.length > 64) this._termLines = this._termLines.slice(-64);
+    this._renderTermPanel();
+    return { ok: true, output: out, restartsInWindow: this._termRestarts.length };
+  }
+
+  _renderTermPanel() {
+    if (!this._dom || !this._dom.termOut) return;
+    const doc = this._dom.doc;
+    while (this._dom.termOut.firstChild) this._dom.termOut.removeChild(this._dom.termOut.firstChild);
+    for (const line of this._termLines.slice(-24)) {
+      this._dom.termOut.appendChild(el(doc, 'div', line));
+    }
   }
 
   _execCtrl(op, args, extra = {}) {
@@ -370,13 +817,24 @@ export class DesktopV2Shell {
     return this._execCtrl('ui_store_list', []);
   }
 
-  // Terminate and clear all Store Workers and hide V2 overlays on lock/SAK/watchdog/teardown fence.
+  // Terminate and clear all Store Workers, retire media slots/ADSP, and hide V2 overlays on lock/SAK/watchdog/teardown fence.
   onLockFence() {
     for (const w of this.storeWorkers.values()) {
       if (w && typeof w.terminate === 'function') { try { w.terminate(); } catch (_) {} }
     }
     this.storeWorkers.clear();
-    if (this._dom && this._dom.drawer) this._dom.drawer.hidden = true;
+    this._lastAdspMeter = null;
+    this.adspObserver?.disconnect();
+    this._clearTermState();
+    void this.cameraSlot.handleDisposition('lock_fence');
+    void this.micSlot.handleDisposition('lock_fence');
+    this._syncAudioMonitorUi();
+    if (this._dom) {
+      if (this._dom.drawer) this._dom.drawer.hidden = true;
+      if (this._dom.audioPanel) this._dom.audioPanel.hidden = true;
+      if (this._dom.termPanel) this._dom.termPanel.hidden = true;
+      if (this._dom.btnAudio) this._dom.btnAudio.setAttribute('aria-expanded', 'false');
+    }
   }
 
   _clearDrawer() {
@@ -487,13 +945,75 @@ export class DesktopV2Shell {
 
   bindDom(doc = globalThis.document) {
     if (!doc || typeof doc.getElementById !== 'function') return;
+    const audioPanel = doc.getElementById('audio-monitor-panel');
+    const termPanel = doc.getElementById('alien-term-panel');
+    const btnTerm = doc.getElementById('btn-launch-term');
+    const btnAudio = doc.getElementById('btn-audio-monitor');
+    let termOut = null;
+    let termInput = null;
+    if (termPanel && !termPanel.firstChild) {
+      termPanel.appendChild(el(doc, 'div', 'AlienTerm (dom=4, --caps none)', 'v2-modal-title'));
+      termOut = el(doc, 'div', null, 'v2-term-out');
+      const row = el(doc, 'div', null, 'v2-term-row');
+      const inp = doc.createElement('input');
+      inp.type = 'text';
+      inp.className = 'v2-term-input';
+      inp.setAttribute('aria-label', 'AlienTerm command');
+      inp.placeholder = 'help | whoami | eval (+ 20 22)';
+      termInput = inp;
+      const runBtn = el(doc, 'button', 'Run', 'v2-btn-confirm');
+      const execInput = () => {
+        const v = inp.value;
+        inp.value = '';
+        this.runTermCommand(v);
+      };
+      runBtn.addEventListener('click', execInput);
+      inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') execInput(); });
+      row.appendChild(inp);
+      row.appendChild(runBtn);
+      termPanel.appendChild(termOut);
+      termPanel.appendChild(row);
+    }
     this._dom = {
       doc,
       banner: doc.getElementById('viewport-too-small-banner'),
       btnStore: doc.getElementById('btn-alien-store'),
       btnPaste: doc.getElementById('btn-tcb-paste'),
+      btnTerm,
+      btnAudio,
       drawer: doc.getElementById('v2-shell-drawer'),
+      audioPanel,
+      termPanel,
+      termOut,
+      termInput,
     };
+    if (audioPanel && !this.audioMonitorUi) {
+      this.audioMonitorUi = mountAudioMonitorPanel(audioPanel, {
+        document: doc,
+        initialState: { mode: this.micSlot.mode, slotState: this.micSlot.slotState, dspStatus: this._adspStatus, dspBanner: this._adspBanner },
+        onToggleMode: (nextMode) => {
+          this.micSlot.setMode(nextMode);
+          this._syncAudioMonitorUi();
+        },
+      });
+      const ctrlRow = el(doc, 'div', null, 'v2-modal-actions');
+      const btnMicStart = el(doc, 'button', 'Start Mic', 'v2-btn-confirm');
+      const btnMicStop = el(doc, 'button', 'Stop Mic', 'v2-btn-cancel');
+      btnMicStart.addEventListener('click', () => {
+        if (this.shim?.locked || this.shim?.halted || this.shim?.framedRo) return;
+        const snap = this.queryKernelPermitSnapshot(SENSOR_MIC);
+        if (snap.capGranted && snap.root15Ok && snap.permitValid === 1) {
+          void this.startSensorSlot(SENSOR_MIC);
+        } else {
+          if (!this.shim.appWindows.has('alien-pic')) this.shim.launchApp('alien-pic');
+          this.shim.openOverlay('consent_mic', 0);
+        }
+      });
+      btnMicStop.addEventListener('click', () => { void this.stopSensorSlot(SENSOR_MIC, 'user_stop'); });
+      ctrlRow.appendChild(btnMicStart);
+      ctrlRow.appendChild(btnMicStop);
+      audioPanel.appendChild(ctrlRow);
+    }
     if (this._dom.btnPaste) {
       this._dom.btnPaste.addEventListener('click', () => { this._openPasteModal(); });
     }
@@ -504,6 +1024,33 @@ export class DesktopV2Shell {
         if (show) this.renderStoreCatalog();
       });
     }
+    if (btnAudio && audioPanel) {
+      btnAudio.addEventListener('click', () => {
+        if (this.shim?.locked || this.shim?.halted || this.shim?.framedRo) return;
+        const show = audioPanel.hidden;
+        audioPanel.hidden = !show;
+        btnAudio.setAttribute('aria-expanded', show ? 'true' : 'false');
+        this._syncAudioMonitorUi();
+      });
+    }
+    if (btnTerm) {
+      btnTerm.addEventListener('click', () => {
+        if (this.shim?.locked || this.shim?.halted || this.shim?.framedRo) return;
+        this.shim.launchApp('alien-term');
+        if (termPanel) {
+          termPanel.hidden = false;
+          this._renderTermPanel();
+        }
+      });
+    }
+    if (typeof globalThis.addEventListener === 'function' && !this._winListeners) {
+      const onHide = () => this.onPageHide();
+      const onShow = (ev) => this.onPageShow(Boolean(ev?.persisted));
+      globalThis.addEventListener('pagehide', onHide);
+      globalThis.addEventListener('pageshow', onShow);
+      this._winListeners = { onHide, onShow };
+    }
+    this._renderTermPanel();
     this._updateViewportBanner();
   }
 
@@ -514,6 +1061,12 @@ export class DesktopV2Shell {
   }
 
   destroy() {
+    if (this._winListeners && typeof globalThis.removeEventListener === 'function') {
+      globalThis.removeEventListener('pagehide', this._winListeners.onHide);
+      globalThis.removeEventListener('pageshow', this._winListeners.onShow);
+      this._winListeners = null;
+    }
+    if (this.audioMonitorUi) { this.audioMonitorUi.destroy(); this.audioMonitorUi = null; }
     this.onLockFence();
     this.storeWasmCache.clear();
     if (this.storeBridge) { this.storeBridge.destroy(); this.storeBridge = null; }

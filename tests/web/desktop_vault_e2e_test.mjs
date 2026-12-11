@@ -44,10 +44,10 @@ function makeLocalFetch(overrideBytes = null) {
 }
 
 await test('1. Manifest, budgets, 0-import vaultd.wasm, slim alien_key.wasm & preserved AOSD1', async () => {
-  assert.equal(manifest.aosd1_digest, 'a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4');
+  assert.equal(manifest.aosd1_digest, '6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977');
   assert.equal(manifest.kernel.exports.length, 18);
   assert.ok(manifest.kernel.gzip_bytes <= 600000, `kernel gz=${manifest.kernel.gzip_bytes}`);
-  assert.equal(Object.keys(manifest.workers).length, 5);
+  assert.equal(Object.keys(manifest.workers).length, 6);
 
   const vSpec = manifest.vaultd;
   assert.equal(vSpec.file, 'vaultd.wasm');
