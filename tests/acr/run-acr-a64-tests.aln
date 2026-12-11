@@ -951,7 +951,8 @@
               (t161 (run-a64-t72 t160 acr-comp alien-cli qemu verbose))
               (t162 (run-a64-t73 t161 acr-comp alien-cli qemu work-dir verbose))
               (t163 (run-a64-t74 t162 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t163 acr-comp alien-cli qemu verbose)))
+              (t164 (run-a64-t74-uring t163 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t164 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -1119,6 +1120,17 @@
       (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "4" 180 verbose
         (list "--strict-types" "-O2" "--gc-size" "65536") nil " O2 W=4 GC64K"))
     (record-skip tly "t74_acr_ets_packed [aarch64]: build/alien CLI not found")))
+
+;; Verify io_uring single-flight TCP RPC, grown-nursery/slab hysteresis churn, and kill/close safety on AArch64.
+(def- run-a64-t74-uring ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t74_acr_uring_rtt_slab_hyst")
+           (env (list (cons "T74_RPC_ITERS" "300") (cons "T74_CHURN_DRIVERS" "4")
+                      (cons "T74_CHURN_BATCH" "16") (cons "T74_KC_ROUNDS" "12")))
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4"))
+           (o2 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 240 verbose (list "-O2") env " O2 W=4")))
+      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " O2 W=8"))
+    (record-skip tly "t74_acr_uring_rtt_slab_hyst [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

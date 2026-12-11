@@ -1885,7 +1885,22 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto is_rm5 = ((op == int64_t{2}) && (!al_is_null(soffs)) && (xav_i2(ins) == int64_t{5}));
     const auto rm_dst = al_if(al_truthy(is_rm5), [&]() { return xav_i1(ins); }, [&]() { return int64_t{-1}; });
     const auto rm_off = al_if(al_truthy(is_rm5), [&]() { return xav_i3(ins); }, [&]() { return int64_t{0}; });
-    const auto soffs1 = al_if(al_truthy(is_uncounted_cs_save), [&]() { return xav_amir_soffs_put(soffs, xav_i3(ins), disp); }, [&]() { return soffs; });
+    const auto soffs0 = al_if(al_truthy(is_uncounted_cs_save), [&]() { return xav_amir_soffs_put(soffs, xav_i3(ins), disp); }, [&]() { return soffs; });
+    const auto is_rm_rest_3 = al_and(
+      (al_at_c<1>(st) == int64_t{0}),
+      [&]() -> AlVal {
+        return al_and(
+          (rm_dst == int64_t{3}),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto o = al_at_c<0>(soffs0);
+              return ((!(o == int64_t{0})) && (rm_off == o));
+            }();
+          }
+        );
+      }
+    );
+    const auto soffs1 = al_if(al_truthy(is_rm_rest_3), [&]() { return xav_amir_soffs_del(soffs0, int64_t{3}); }, [&]() { return soffs0; });
     const auto in_mir_nhr = xav_rt_in_nhr_p(rt_tbls, fn_name);
     const auto fpm_bare = xav_fpm_bare_p(fpm);
     const auto is_cp_push = ((op == int64_t{18}) &&
@@ -1915,7 +1930,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
           (rm_dst == int64_t{3}),
           [&]() -> AlVal {
             return [&]() -> AlVal {
-              const auto o = al_at_c<0>(soffs1);
+              const auto o = al_at_c<0>(soffs0);
               return ((!(o == int64_t{0})) && (rm_off == o));
             }();
           }
@@ -2042,7 +2057,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
         }
       }
     }();
-    const auto f4 = al_if((al_truthy(is_uncounted_cs_save) && (!(xav_amir_cs_saved_bit(xav_i3(ins)) == int64_t{0}))), [&]() { return xav_flag_set(f3c, xav_amir_cs_saved_bit(xav_i3(ins))); }, [&]() { return f3c; });
+    const auto f4 = [&]() -> AlVal {
+      if (al_truthy(is_uncounted_cs_save) && (!(xav_amir_cs_saved_bit(xav_i3(ins)) == int64_t{0}))) {
+        return xav_flag_set(f3c, xav_amir_cs_saved_bit(xav_i3(ins)));
+      } else if (al_truthy(is_rm_rest_3)) {
+        return xav_flag_clr(f3c, int64_t{8});
+      } else {
+        return f3c;
+      }
+    }();
     const auto w12 = (!((wmask & int64_t{4096}) == int64_t{0}));
     const auto w13 = (!((wmask & int64_t{8192}) == int64_t{0}));
     const auto nhr_cs0 = al_if(al_truthy(fpm_bare), [&]() { return int64_t{0}; }, [&]() { return al_map_get_or(fpm, int64_t{39}, int64_t{0}); });
@@ -5307,7 +5330,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 /// label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
 // local
-[[nodiscard]] AlVal xav_amir_fn_bounds_err(auto fent, auto ll, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, bool allow_fpx) {
+[[nodiscard]] AlVal xav_amir_fn_bounds_err(auto fent, auto ll, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, auto bopts) {
   const auto flen = al_if(al_is_pair(fent), [&]() { return xav_list_len(fent); }, [&]() { return int64_t{-1}; });
   if (!((flen == int64_t{5}) || (flen == int64_t{6}))) {
     return "malformed AIR MIR function entry";
@@ -5333,7 +5356,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         fn_entries,
         code_lbls,
         strict_p,
-        allow_fpx
+        bopts
       );
     }
   }
@@ -5923,7 +5946,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         } else {
           const auto fn_entries = xav_amir_collect_entries(mir_fns, AlMap{});
           const auto strict_p = xav_rt_strict_unpriv_p(rt_tbls);
-          const auto allow_fpx = xav_rt_image_fpx_p(rt_tbls);
+          const auto bopts = ((al_truthy(xav_rt_image_fpx_p(rt_tbls)) ? int64_t{1} : int64_t{0}) | (al_truthy(xav_rt_allow_priv_isa_p(rt_tbls)) ? int64_t{2} : int64_t{0}));
           const auto d4a_err = al_if(((!al_truthy(strict_p)) && ((!al_is_null(hmod)) || (!al_is_null(lmod)))), [&]() { return xav_amir_check_unpriv_d4a_fns(mir_fns); }, [&]() { return nullptr; });
           if (!al_is_null(d4a_err)) {
             return std::make_tuple(nullptr, al_cat("[", al_str(mode), " MIR] ", d4a_err), al_fx_add(nf_h, nf_l), int64_t{0}, int64_t{0});
@@ -5935,7 +5958,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
                 return xav_amir_compute_interproc(
                   mir_fns,
                   llmaps,
-                  al_list(fn_entries, code_lbls, strict_p, allow_fpx)
+                  al_list(fn_entries, code_lbls, strict_p, bopts)
                 );
               }
             }();

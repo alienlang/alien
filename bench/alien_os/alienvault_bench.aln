@@ -524,13 +524,13 @@
                     (_cok (if (fx= (at rc 0) 0) t (error (cat "c_ref compile failed: " (at rc 2)))))
                     (rw (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
                                            "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
-                                           "--wasm-max-pages" "1024" "--lib-dir" "lib"
+                                           "--wasm-max-pages" "2048" "--lib-dir" "lib"
                                            "--file" "examples/alien_os/desktop/vaultd_wasm.aln"
                                            "--out-obj" vwasm) ""))
                     (_wok (if (fx= (at rw 0) 0) t (error (cat "vaultd.wasm compile failed: " (at rw 2)))))
                     (rw2 (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
                                             "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
-                                            "--wasm-max-pages" "512" "--lib-dir" "lib"
+                                            "--wasm-max-pages" "1024" "--lib-dir" "lib"
                                             "--file" "examples/alien_os/desktop/vaultd_v2_wasm.aln"
                                             "--out-obj" v2wasm) ""))
                     (_w2ok (if (fx= (at rw2 0) 0) t (error (cat "vaultd_v2.wasm compile failed: " (at rw2 2)))))

@@ -2753,6 +2753,32 @@ function xaAirOptStScanIvSelftest() {
               mapPut(new Map(), 70000n, true)
             ), [[0n, "fn"], [4n, 0n, 1n], [21n], [0n, 70000n], [4n, 0n, 7n], [21n]]),
             "x64-ddb-ref0-kept"
+          ),
+          xaAirOptLicmStCheck(
+            (() => {
+              const p = xaAirParseStr(("(air-module o2fold " + "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) " + "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) " + "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) " + "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) " + "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) " + "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (r val) (call (sym m) k2 z)) (ret r))))"));
+              const hm = ((head(p) === null) ? null : tail(p));
+              const fs = ((hm === null) ? null : xaAirOptHInlineLocalFns(xaAirModFuncs(hm), new Map()));
+              const fc = ((fs === null) ? null : xaAirOptStFindFnLoop(fs, "c"));
+              const vr = ((fs === null) ? null : xaAirVerifyMod(xaAirMkMod("o2fold", null, fs, null)));
+              return (
+                (!(fc === null))
+                  ? (
+                    (!(vr === null))
+                      ? (
+                        al_truthy(head(vr))
+                          ? (
+                            al_bool((xaAirOptStCountCallee(fc, "m") === 0n)) &&
+                            al_bool((xaAirOptStCountCallee(fc, "l") === 0n))
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              );
+            })(),
+            "o2-interpass-fold-3hop-verified"
           )
         ],
         xaAirOptStSrngBinopChecks()

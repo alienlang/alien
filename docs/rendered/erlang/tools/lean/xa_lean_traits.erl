@@ -2256,10 +2256,15 @@ xal_t9c_desugar(Forms) ->
     end.
 
 %% Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
+%% Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
 % !caps: (!fs-ro !exec)
 xal_resolve_lean(Explicit) ->
-    case ((not (Explicit =:= nil orelse Explicit =:= [])) andalso al_truthy(xal_executable_p(Explicit))) of
-        true -> Explicit;
+    case (not (Explicit =:= nil orelse Explicit =:= [])) of
+        true ->
+            case al_truthy(xal_executable_p(Explicit)) of
+                true -> Explicit;
+                false -> nil
+            end;
         false ->
             ShCmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac",
             Ex = sys_exec(["/bin/sh", "-c", ShCmd], ""),

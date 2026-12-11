@@ -319,7 +319,34 @@
                 (end)
               (end)
             (else)
-              ;; Ops 2/3/4: 4px/iter i8x16.add.
+              ;; Op 14 (Cross-Color Transform): 4px/iter SIMD128 on LE 0xAARRGGBB i32-vec.
+              (lget 4) (i32 14) (op 70) (if 64)
+                (lget 7) (i32 4) (op 79) (if 64)
+                  (lget 6) (op 44) (op 0) (op 0) (i32 65535) (op 113) (xa-obj-wasm-simd 17) (lset 10)
+                  (lget 6) (op 44) (op 0) (op 1) (i32 65535) (op 113) (xa-obj-wasm-simd 17) (lset 11)
+                  (lget 6) (op 44) (op 0) (op 2) (i32 65535) (op 113) (xa-obj-wasm-simd 17) (lset 12)
+                  (i32 16711680) (xa-obj-wasm-simd 17) (lset 13)
+                  (i32 255) (xa-obj-wasm-simd 17) (lset 14)
+                  (lget 7) (i32 -4) (op 113) (ltee 8) (lset 9)
+                  (xa-obj-wasm-loop 64)
+                    (lget 5) (xa-r5w-vld 0) (ltee 15) (i32 8) (xa-obj-wasm-simd 140) (ltee 16)
+                    (lget 10) (xa-obj-wasm-simd 149) (i32 5) (xa-obj-wasm-simd 140)
+                    (i32 16) (xa-obj-wasm-simd 171) (lget 13) (xa-obj-wasm-simd 78)
+                    (lget 15) (xa-obj-wasm-simd 110) (lset 15)
+                    (lget 5)
+                    (lget 15)
+                    (lget 16) (lget 11) (xa-obj-wasm-simd 149) (i32 5) (xa-obj-wasm-simd 140)
+                    (lget 15) (i32 8) (xa-obj-wasm-simd 139) (i32 8) (xa-obj-wasm-simd 140)
+                    (i32 16) (xa-obj-wasm-simd 173)
+                    (lget 12) (xa-obj-wasm-simd 149) (i32 5) (xa-obj-wasm-simd 140)
+                    (xa-obj-wasm-simd 142) (lget 14) (xa-obj-wasm-simd 78)
+                    (xa-obj-wasm-simd 110) (xa-r5w-vst 0)
+                    (xa-r5w-add32 5 16)
+                    (lget 9) (i32 4) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+                  (end)
+                (end)
+              (else)
+                ;; Ops 2/3/4: 4px/iter i8x16.add.
               (lget 4) (i32 2) (op 70) (lget 4) (i32 3) (op 70) (op 114) (lget 4) (i32 4) (op 70) (op 114) (if 64)
                 (lget 7) (i32 4) (op 79) (if 64)
                   (lget 4) (i32 2) (op 70) (if 64) (xa-r5w-add32 6 4)
@@ -353,10 +380,11 @@
                 (end)
               (end)
             (end)
+            (end)
             (lget 8) (op 173))))
-    ;; Params: 4 i64 (0..3); Locals: 6 i32 (4..9) + 5 v128 (10..14).
+    ;; Params: 4 i64 (0..3); Locals: 6 i32 (4..9) + 7 v128 (10..16).
     (list "rt_r5_vp8l_xform_hw" (xa-r5w-rep 4 126 nil) (list 126)
-      (xa-r5w-rep 6 127 (xa-r5w-rep 5 123 nil)) body)))
+      (xa-r5w-rep 6 127 (xa-r5w-rep 7 123 nil)) body)))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Shared Wasm32 SIMD128 8x8 Transpose + IDCT/FDCT Helpers

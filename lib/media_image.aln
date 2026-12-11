@@ -14,7 +14,7 @@
 
   ;; Maps FrameLimits to ImageLimits preserving all four caps.
   (def frame-limits->image-limits ((flim mf/FrameLimits)) -> img/ImageLimits
-    (img/image-limits (mf/framelimits-max-width flim)
+    (img/image-limits-i64 (mf/framelimits-max-width flim)
                       (mf/framelimits-max-height flim)
                       (mf/framelimits-max-pixels flim)
                       (mf/framelimits-max-bytes flim)))

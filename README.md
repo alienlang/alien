@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>4/4 #1</strong> vs JS &amp; Go (<strong>1.36x</strong> JS / <strong>1.65x</strong> Go on 6.5k-entity; <strong>1.09x</strong> Bun &amp; <strong>1.37x</strong> Node on 200-circle), <strong>26.6x</strong> smaller Wasm than Go, <strong>1.76 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
+      • <strong>4/4 #1</strong> vs JS &amp; Go (<strong>1.38x</strong> JS / <strong>1.68x</strong> Go on 6.5k-entity; <strong>1.06x</strong> Bun &amp; <strong>1.35x</strong> Node on 200-circle), <strong>26.9x</strong> smaller Wasm than Go, <strong>1.72 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -149,7 +149,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **29x** smaller than Rust (`10.84 MB`), second only to dynamic C (`65 KB`)
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **218-module** compiler (**198** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
+  - **219-module** compiler (**199** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
 - **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (NIST FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, TLS 1.3, and non-moving `SecretSlot` key slabs) verified across **27** machine-checked Lean 4 proof files ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - Faster than or at parity with OpenSSL 3.5.9 (up to **3.46x**) and Go 1.27.3 (up to **4.73x**) across PQC, ECC, AEAD, and hashes ([benchmarks](bench/crypto/README.md)).
@@ -271,7 +271,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 317 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 318 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU LLM & frontier FP4 inference (A100-80GB, full numerical parity):**
   - **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast` across BF16, FP32, W8A16, and W4A16
@@ -544,14 +544,14 @@ fun view(s: State): Any? {
 It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-2 ms reactive live coding.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
-  - **8.27 ms** Node V8 (`27.56 us/tick`, **1.36x** faster than JS `11.21 ms`, **1.65x** faster than Go Wasm `13.60 ms`) across 6,512 entities x 300 ticks
-  - **9.30 ms** Bun JSC (`31.00 us/tick`, **1.20x** faster than JS `11.18 ms`, **1.46x** faster than Go Wasm) on the same 6,512-entity simulation
-  - **9.85 ms** Bun JSC (`32.84 us/tick`, **1.09x** faster than JS `10.70 ms`, **1.78x** faster than Go Wasm `17.53 ms`) on 200-circle pairwise collision (`508x` under 60 Hz budget)
-  - **10.17 ms** Node V8 (`33.91 us/tick`, **1.37x** faster than JS `13.93 ms`, **1.72x** faster than Go Wasm) on the same 200-circle collision kernel
-  - **21.9 KiB** gz9 benchmark kernel (**26.59x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
-  - **35.5-43.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (**13x-16x** smaller than Go Wasm's `583.2 KiB` benchmark kernel alone)
+  - **8.07 ms** Node V8 (`26.90 us/tick`, **1.38x** faster than JS `11.17 ms`, **1.68x** faster than Go Wasm `13.57 ms`) across 6,512 entities x 300 ticks
+  - **8.69 ms** Bun JSC (`28.95 us/tick`, **1.29x** faster than JS `11.24 ms`, **1.56x** faster than Go Wasm) on the same 6,512-entity simulation
+  - **10.16 ms** Node V8 (`33.87 us/tick`, **1.35x** faster than JS `13.68 ms`, **1.73x** faster than Go Wasm `17.59 ms`) on 200-circle pairwise collision (`492x` under 60 Hz budget)
+  - **10.22 ms** Bun JSC (`34.08 us/tick`, **1.06x** faster than JS `10.85 ms`, **1.72x** faster than Go Wasm) on the same 200-circle collision kernel (`489x` under 60 Hz budget)
+  - **21.7 KiB** gz9 benchmark kernel (**26.86x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
+  - **36.3-44.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (**13x-16x** smaller than Go Wasm's `583.2 KiB` benchmark kernel alone)
 - **Live coding, 3D graphics, rollback netcode & verification:**
-  - **1.76 ms** p50 (`6.08 ms` max, **9.5x** under one **16.67 ms** 60 Hz frame) live `.aln` mid-gameplay hot-reload via a **30.0 KiB** gz9 zero-import compiler
+  - **1.72 ms** p50 (`3.07 ms` max, **9.7x** under one **16.67 ms** 60 Hz frame) live `.aln` mid-gameplay hot-reload via a **33.0 KiB** gz9 zero-import compiler
   - Unified WebGL2 16-bit Z-buffer + dynamic point-light + HDR-bloom renderer (`11.3 KiB` gz9) and off-thread 64-voice `AudioWorklet` synth (`3.7 KiB` gz9)
   - Native `arm64` Apple Metal Z32 HDR iOS `.app` and Android `GLES3`/`AudioTrack` JNI hosts, Gamepad API, offline PWA, and bit-exact cross-ISA rollback P2P netcode
   - **140** public (**148** total) machine-checked Lean 4 proofs over 21 extracted guard kernels (`G-P1..G-P20`; [proofs](bench/verify/game/GameProofs.lean))
@@ -1000,13 +1000,16 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Zero-import Wasm32 desktop kernel hosting compiled app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser`, `Inspector`) with TCB Launcher, Consent, and SAK overlays
     - Live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, and TPM 2.0 CRB NV anti-rollback
   - **AlienKey Credential Vault & Blind Agent Auth ([v1](docs/ALIEN-OS-VAULT-DESIGN.md) · [v2](docs/ALIEN-OS-VAULT-V2-DESIGN.md) · [PQ](docs/ALIEN-OS-VAULT-V2-PQ-DESIGN.md) · [results](bench/alien_os/alienvault_results.json)):**
-    - Split zero-import Wasm32 (`vaultd.wasm` **128.6 KiB**, `alien_key.wasm` **9.7 KiB** gz9) exposing zero secret bytes to agents over live `X25519MLKEM768` TLS 1.3
-    - **2.48x** faster 19 MiB `Argon2id` (**15.57 ms** vs OpenSSL `3.5.9` `38.65 ms`; `70.85 ms` Wasm32)
-    - **2.34x** faster `AES-256-GCM-SIV` (**2.08 us** vs OpenSSL `3.5.9` `4.87 us`)
-    - **1.68x** faster Blind SSH Agent (**109.92 us** vs OpenSSL `185.20 us`)
-    - **1.57x** faster vault sync (**131.04 us** vs OpenSSL `205.99 us`)
-    - **1.12x** faster hybrid `ML-DSA-65 + Ed25519` (**1.26 ms** vs OpenSSL `1.42 ms`)
-    - **1.03x** faster WebAuthn Passkeys (**54.34 us** vs OpenSSL `55.75 us`)
+    - Split zero-import Wasm32 (`vaultd.wasm` **122.0 KiB**, `alien_key.wasm` **6.2 KiB** gz9) exposing zero secret bytes to agents over live `X25519MLKEM768` TLS 1.3
+    - **3.02x** faster `AES-256-GCM-SIV` (**1.56 us** vs OpenSSL `3.5.9` `4.70 us`, beating OpenSSL `AES-256-GCM` `1.74 us`)
+    - **2.84x** faster 19.5 MiB `Argon2id` (**12.28 ms** vs OpenSSL `3.5.9` `34.82 ms`; `68.66 ms` Wasm32)
+    - **1.86x** faster all-18-root pure decision kernel (**1.02 ns/root** vs C11 `-O3` `1.90 ns/root`)
+    - **1.72x** faster vault sync (**110.57 us** vs OpenSSL `190.22 us`)
+    - **1.67x** faster Blind SSH Agent (**108.65 us** vs OpenSSL `181.73 us`)
+    - **1.30x** faster hybrid `ML-DSA-65 + Ed25519` (**1.19 ms** vs OpenSSL `1.54 ms`)
+    - **1.16x** faster FIPS 203 `ML-KEM-768 + X25519` hybrid PQ wrap (**209.68 us** vs OpenSSL `242.47 us`)
+    - **1.09x** faster two-phase blind auth cut (**0.212 us** vs C11+OpenSSL `0.232 us`)
+    - **1.09x** faster WebAuthn Passkeys (**47.45 us** vs OpenSSL `51.78 us`)
     - **184** public (**225** total) machine-checked Lean 4 proofs across 15 files
   - **AlienOS Wireless Networking ([Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [v4 Spec](docs/ALIEN-OS-WIRELESS-V4-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [Bridge](examples/alien_os/desktop/web/desktop_wireless_bridge.mjs) · [results](bench/alien_os/aliennet_wireless_results.json)):**
     - Modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 GCMP-256, 802.11r FT-SAE, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
@@ -1198,13 +1201,13 @@ make check        # Full gate: test + examples + formal proof verification
 
 **Stack Pillars**
 - **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
-- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 55 modules) with `1.08 ms` `mmap` reopen, SIMD HNSW (`0.161 ms`), Merkle sync, [Showcase GIF](docs/assets/alien-db-mobile-showcase.gif), and 50 public Lean proofs.
+- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 55 modules) with `0.58 ms` `mmap` reopen, SIMD HNSW (`0.161 ms`), Merkle sync, [Showcase GIF](docs/assets/alien-db-mobile-showcase.gif), and 50 public Lean proofs.
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[Alien Mobile Media Guide](docs/MEDIA-GUIDE.md):** Zero-dependency PNG, WebP, JPEG, GIF, BMP, EXIF auto-orient & 3D LUT SDK (`ext/media_mobile/`), `82` public (`169` total) Lean 4 proofs, [Live Media Studio](https://alienlang.github.io/alien/media/), and [Showcase GIF](docs/assets/alien-media-showcase.gif).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`, AVX2/NEON/Wasm32 SIMD128), **7.05x** WebRTC AEC3 voice stack, pure-Alien Opus, `237` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
-- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `30.0 KiB` gz9 live compiler (`1.76 ms` p50 hot-reload), `26.6x` smaller Wasm than Go, `140` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `33.0 KiB` gz9 live compiler (`1.72 ms` p50 hot-reload), `26.9x` smaller Wasm than Go, `140` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser (`lib/browser/`, 99 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with Unicode 16.0.0 BiDi, ES6 JS-DOM, WebAuthn, `395.8 KiB` cold Wasm32 + `311.3 KiB` image sandbox, and 850 public Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 600 proofs ([RecSys Guide](docs/RECSYS.md)).
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
@@ -1218,13 +1221,13 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 218-module compiler (`198` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 219-module compiler (`199` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 218 Stage-0 compiler sources (`198` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 219 Stage-0 compiler sources (`199` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 16 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.

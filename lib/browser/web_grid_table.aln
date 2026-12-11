@@ -134,33 +134,34 @@
           ((and (fx= depth 0) (ws/ws? b)) i)
           (t (scan-grid-tok-end s (fx+ i 1) n depth))))))
 
-  ;; Parse milli-fr value from "<num>fr" (e.g. "1.5fr" -> 1500), or -1 if not an fr token.
+  ;; Parse milli-fr value from "<num>fr" (e.g. "1.5fr" -> 1500), or -1 if not a valid positive fr token.
   (def- parse-fr-milli ((tok str)) -> i64
     (let ((n (len tok)))
       (if (or (fx< n 3) (not (equal (bytes-ascii-downcase (sub tok (fx- n 2) n)) "fr")))
         -1
         (let* ((num-s (sub tok 0 (fx- n 2)))
-               (ip (parse-dec-int num-s 0 (len num-s) 0.0))
+               (nn (len num-s))
+               (ip (parse-dec-int num-s 0 nn 0.0))
                (j0 (cdr ip))
-               (fp (if (and (fx< j0 (len num-s)) (fx= (byte num-s j0) 46))
-                     (parse-dec-frac num-s (fx+ j0 1) (len num-s) 0.1 0.0)
+               (fp (if (and (fx< j0 nn) (fx= (byte num-s j0) 46))
+                     (parse-dec-frac num-s (fx+ j0 1) nn 0.1 0.0)
                      (cons 0.0 j0)))
                (v (f64+ (car ip) (car fp))))
-          (if (or (fx= (cdr fp) 0) (not (f64= v v)) (not (f64> v 0.0)))
-            1000
+          (if (or (fx= (cdr fp) 0) (not (fx= (cdr fp) nn)) (not (f64= v v)) (not (f64> v 0.0)))
+            -1
             (let ((vc (cond ((f64< v 0.0) 0.0) ((f64> v 1000.0) 1000.0) (t v))))
               (ws/clampi (f64->int (f64+ (f64* vc 1000.0) 0.5)) 1 1000000)))))))
 
-  ;; Parse a single non-repeat track token (`1fr`, `200px`, `25%`, `calc(...)`, `minmax(a, b)`, `auto`).
-  (def- parse-one-track ((tok0 str) (vars (map str str)) (fs i64) (cw i64)) -> GridTrack
+  ;; Parse a single non-repeat track token (`1fr`, `200px`, `25%`, `calc(...)`, `minmax(a, b)`, `auto`), depth-bounded.
+  (def- parse-one-track ((tok0 str) (vars (map str str)) (fs i64) (cw i64) (dep i64)) -> GridTrack
     (let* ((tok (ws/trim tok0)) (lo (bytes-ascii-downcase tok)) (n (len lo)))
       (cond
         ((or (fx= n 0) (equal lo "auto") (equal lo "min-content") (equal lo "max-content")) (make-gridtrack 1 1000))
-        ((and (fx>= n 8) (equal (sub lo 0 7) "minmax(") (fx= (byte tok (fx- n 1)) 41))
+        ((and (fx< dep 4) (fx>= n 8) (equal (sub lo 0 7) "minmax(") (fx= (byte tok (fx- n 1)) 41))
          (let ((cm (find-top-comma tok 7 (fx- n 1) 0)))
            (if (fx< cm 0)
              (make-gridtrack 1 1000)
-             (parse-one-track (sub tok (fx+ cm 1) (fx- n 1)) vars fs cw))))
+             (parse-one-track (sub tok (fx+ cm 1) (fx- n 1)) vars fs cw (fx+ dep 1)))))
         ((fx>= (parse-fr-milli tok) 0) (make-gridtrack 1 (parse-fr-milli tok)))
         ((and (fx>= n 2) (fx= (byte tok (fx- n 1)) 37))
          (let ((pct (ws/clampi (ws/len-px tok 100 100) 0 100)))
@@ -186,23 +187,25 @@
                    (ws/imax 40 (css-resolve-len-v11 inner vars fs cw)))))
       (ws/clampi (fx/ (ws/imax cw 1) minw) 1 64)))
 
-  ;; Expand a token list into concrete GridTracks (capped at 64 tracks).
-  (def- parse-tracks-go ((toks (list str)) (vars (map str str)) (fs i64) (cw i64) (acc (list GridTrack))) -> (list GridTrack)
+  ;; Expand a token list into concrete GridTracks (capped at 64 tracks; CSS Grid forbids nested `repeat()`).
+  (def- parse-tracks-go ((toks (list str)) (vars (map str str)) (fs i64) (cw i64) (dep i64) (acc (list GridTrack))) -> (list GridTrack)
     (if (or (null toks) (fx>= (len acc) 64))
       (reverse acc)
       (let* ((tk (ws/trim (car toks))) (lo (bytes-ascii-downcase tk)) (n (len lo)))
         (if (and (fx>= n 9) (equal (sub lo 0 7) "repeat(") (fx= (byte tk (fx- n 1)) 41))
-          (let ((cm (find-top-comma tk 7 (fx- n 1) 0)))
-            (if (fx< cm 0)
-              (parse-tracks-go (cdr toks) vars fs cw acc)
-              (let* ((cnt-s (bytes-ascii-downcase (ws/trim (sub tk 7 cm))))
-                     (inner (ws/trim (sub tk (fx+ cm 1) (fx- n 1))))
-                     (cnt (if (or (equal cnt-s "auto-fill") (equal cnt-s "auto-fit"))
-                            (auto-repeat-count inner vars fs cw)
-                            (ws/clampi (fx/ (css/css-milli cnt-s) 1000) 1 64)))
-                     (sub-ts (parse-tracks-go (split-grid-toks inner 0 (len inner) nil) vars fs cw nil)))
-                (parse-tracks-go (cdr toks) vars fs cw (repeat-tracks sub-ts cnt acc)))))
-          (parse-tracks-go (cdr toks) vars fs cw (cons (parse-one-track tk vars fs cw) acc))))))
+          (if (fx>= dep 1)
+            (parse-tracks-go (cdr toks) vars fs cw dep acc)
+            (let ((cm (find-top-comma tk 7 (fx- n 1) 0)))
+              (if (fx< cm 0)
+                (parse-tracks-go (cdr toks) vars fs cw dep acc)
+                (let* ((cnt-s (bytes-ascii-downcase (ws/trim (sub tk 7 cm))))
+                       (inner (ws/trim (sub tk (fx+ cm 1) (fx- n 1))))
+                       (cnt (if (or (equal cnt-s "auto-fill") (equal cnt-s "auto-fit"))
+                              (auto-repeat-count inner vars fs cw)
+                              (ws/clampi (fx/ (css/css-milli cnt-s) 1000) 1 64)))
+                       (sub-ts (parse-tracks-go (split-grid-toks inner 0 (len inner) nil) vars fs cw (fx+ dep 1) nil)))
+                  (parse-tracks-go (cdr toks) vars fs cw dep (repeat-tracks sub-ts cnt acc))))))
+          (parse-tracks-go (cdr toks) vars fs cw dep (cons (parse-one-track tk vars fs cw 0) acc))))))
 
   ;; Parse a CSS `grid-template-columns` string (supporting `repeat(N, 1fr)`, mixed `px` + `fr` + `%` + `calc()`).
   (def grid-parse-template ((raw str) (vars (map str str)) (fs i64) (cw i64)) -> (list GridTrack)
@@ -210,7 +213,7 @@
            (lo (bytes-ascii-downcase v)))
       (if (or (fx= (len v) 0) (equal lo "none"))
         nil
-        (parse-tracks-go (split-grid-toks v 0 (len v) nil) vars fs cw nil))))
+        (parse-tracks-go (split-grid-toks v 0 (len v) nil) vars fs cw 0 nil))))
 
   ;; Sum fixed track pixels and milli-fr weights: returns (fixed-px . fr-sum).
   (def- sum-tracks ((ts (list GridTrack)) (fpx i64) (frs i64)) -> (pair i64 i64)

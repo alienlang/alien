@@ -2376,6 +2376,9 @@ private fun xavA64CspRename(st: List<Any?>, pairs: List<Any?>, gcs: Map<Any?, An
                     (pairp(xavA64CspTnames(fr)) && xavA64CspTokHasP(x, xavA64CspTnames(fr).first)) -> {
                         (m + (pr.first to tn(pr)))
                     }
+                    (pairp(fr) && fr.first == "k" && x == fr) -> {
+                        (m + (pr.first to tn(pr)))
+                    }
                     (pairp(fr) && fr.first == "c" && xavA64CspGcSafeP(x, fr.second)) -> {
                         (m + (pr.first to tn(pr)))
                     }

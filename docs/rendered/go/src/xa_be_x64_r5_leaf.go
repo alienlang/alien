@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -261,19 +261,11 @@ func xaR5xSplat32(acc any, xmm any, tmp any, imm any) any {
 	return xaAsm(xaR5xSse2(xaAsm(acc, movRi(tmp, imm)), 110, xmm, tmp), pshufdXxi(xmm, xmm, 0))
 }
 
-// Emit one bpp in {2, 3, 4} pixel store of low bytes of xmm `src` to [rsi], then advance ptrs by bpp (r9).
+// Emit fast 4-byte `movd [rsi], xmm` store + pointer advance by bpp (r9) when disjoint==1 or bpp==4.
 // local
-func xaR5xPngStorePx(acc any, src any, l23 any, lnext any) any {
-	a0 := xaR5xSse2(acc, 126, src, 0)
-	a1 := xaAsm(a0, cmpRi(9, 4), jcc("ne", l23), movMr32(6, 0, 0), jmp(lnext), label(l23))
-	a2 := xaR5xSt16(a1, 6, 0, 0)
+func xaR5xPngStoreD4(acc any, src any) any {
 	return xaAsm(
-		a2,
-		cmpRi(9, 2),
-		jcc("e", lnext),
-		shrRi(0, 16),
-		movMr8(6, 2, 0),
-		label(lnext),
+		xaR5xMovdMx(acc, 6, 0, src),
 		addRr(6, 9),
 		addRr(2, 9),
 		addRr(1, 9),
@@ -290,6 +282,7 @@ func xaR5xPngUpOnto(acc any) any {
 	a0 := xaAsm(
 		acc,
 		label(1),
+		andRi(11, 15),
 		cmpRi(11, 2),
 		jcc("ne", 3),
 		cmpRi(8, 32),
@@ -335,38 +328,94 @@ func xaR5xPngUpOnto(acc any) any {
 	)
 }
 
-// Emit PNG Sub (1/6) and Avg (3/5) loops for bpp in {3, 4} (exact 3-byte stores for bpp=3).
+// Emit PNG Sub (bpp=3 12B Hillis-Steele, bpp=4 16B Hillis-Steele, 1px fallback) and byte-domain Avg/FirstRowAvg.
 // local
 func xaR5xPngSubAvgOnto(acc any) any {
-	a0 := xaAsm(acc, label(5), pxorXx(0, 0), xorRr(10, 10), label(6))
-	a1 := xaR5xSse2(xaR5xMovdXm(a0, 1, 2, 0), 252, 0, 1)
-	a2 := xaAsm(xaR5xPngStorePx(a1, 0, 7, 8), jcc("be", 6), movRr(0, 10), jmp(29))
-	a3 := xaR5xSplat32(xaAsm(a2, label(9), pxorXx(0, 0), pxorXx(7, 7), xorRr(10, 10)), 6, 0, 16711935)
-	a4 := xaR5xSse2(
-		xaR5xMovdXm(xaR5xSse2(xaR5xMovdXm(xaAsm(a3, label(10)), 1, 2, 0), 96, 1, 7), 2, 1, 0),
-		96,
-		2,
-		7,
+	a0 := xaAsm(
+		xaR5xLd128(
+			xaAsm(acc, label(5), cmpRi(8, 16), jcc("b", 11), subRi(4, 16)),
+			3,
+			11,
+			0,
+			[]any{151718409, 168364810, 185207051, 0},
+		),
+		addRi(4, 16),
+		pxorXx(2, 2),
+		xorRr(10, 10),
+		label(6),
+		movdquXm(0, 2, 0),
+		movdqaXx(1, 0),
 	)
-	a5 := xaR5xSse2(xaR5xSse2(xaR5xSseImm(xaR5xSse2(a4, 253, 0, 2), 113, 2, 0, 1), 253, 0, 1), 219, 0, 6)
-	a6 := xaR5xSse2(xaAsm(a5, movdqaXx(3, 0)), 103, 3, 3)
-	a7 := xaAsm(xaR5xPngStorePx(a6, 3, 11, 12), jcc("be", 10), movRr(0, 10), jmp(29))
-	a8 := xaR5xSplat32(xaAsm(a7, label(13), pxorXx(0, 0), pxorXx(7, 7), xorRr(10, 10)), 6, 0, 16711935)
-	a9 := xaR5xSse2(xaR5xMovdXm(xaAsm(a8, label(14)), 1, 2, 0), 96, 1, 7)
-	a10 := xaR5xSse2(xaR5xSse2(xaR5xSseImm(a9, 113, 2, 0, 1), 253, 0, 1), 219, 0, 6)
-	a11 := xaR5xSse2(xaAsm(a10, movdqaXx(3, 0)), 103, 3, 3)
-	return xaAsm(xaR5xPngStorePx(a11, 3, 15, 16), jcc("be", 14), movRr(0, 10), jmp(29))
+	a1 := xaR5xSse2(xaR5xSseImm(a0, 115, 7, 1, 3), 252, 0, 1)
+	a2 := xaR5xSse2(xaR5xSse2(xaR5xSseImm(xaAsm(a1, movdqaXx(1, 0)), 115, 7, 1, 6), 252, 0, 1), 252, 0, 2)
+	a3 := xaAsm(
+		xaR5xSse38(xaAsm(a2, movdquMx(6, 0, 0), movdqaXx(2, 0)), 0, 2, 3),
+		addRi(6, 12),
+		addRi(2, 12),
+		addRi(10, 12),
+		movRr(11, 10),
+		addRi(11, 16),
+		cmpRr(11, 8),
+		jcc("be", 6),
+		movRr(0, 10),
+		jmp(29),
+	)
+	a4 := xaR5xSplat32(
+		xaAsm(
+			a3,
+			label(7),
+			cmpRi(8, 16),
+			jcc("b", 11),
+			movRr(10, 8),
+			andRi(10, -16),
+			movRr(0, 10),
+			pxorXx(2, 2),
+		),
+		3,
+		11,
+		252579084,
+	)
+	a5 := xaR5xSse2(
+		xaR5xSseImm(xaAsm(a4, label(8), movdquXm(0, 2, 0), movdqaXx(1, 0)), 115, 7, 1, 4),
+		252,
+		0,
+		1,
+	)
+	a6 := xaR5xSse2(xaR5xSse2(xaR5xSseImm(xaAsm(a5, movdqaXx(1, 0)), 115, 7, 1, 8), 252, 0, 1), 252, 0, 2)
+	a7 := xaAsm(
+		xaR5xSse38(xaAsm(a6, movdquMx(6, 0, 0), movdqaXx(2, 0)), 0, 2, 3),
+		addRi(6, 16),
+		addRi(2, 16),
+		subRi(10, 16),
+		jcc("ne", 8),
+		jmp(29),
+	)
+	a8 := xaR5xSse2(
+		xaR5xMovdXm(xaAsm(a7, label(11), pxorXx(0, 0), xorRr(10, 10), label(12)), 1, 2, 0),
+		252,
+		0,
+		1,
+	)
+	a9 := xaAsm(xaR5xPngStoreD4(a8, 0), jcc("be", 12), movRr(0, 10), jmp(29))
+	a10 := xaAsm(xaR5xSse2(xaAsm(a9, label(9)), 118, 6, 6), movdqaXx(0, 6), xorRr(10, 10), label(10))
+	a11 := xaR5xSse2(xaAsm(xaR5xMovdXm(a10, 2, 1, 0), pxorXx(2, 6)), 224, 0, 2)
+	a12 := xaR5xSse2(xaAsm(xaR5xMovdXm(a11, 1, 2, 0), pxorXx(0, 6)), 252, 0, 1)
+	a13 := xaAsm(xaR5xPngStoreD4(a12, 0), pxorXx(0, 6), jcc("be", 10), movRr(0, 10), jmp(29))
+	a14 := xaR5xSplat32(xaAsm(a13, label(13), pxorXx(0, 0), xorRr(10, 10)), 6, 0, 2139062143)
+	a15 := xaR5xSse2(
+		xaR5xMovdXm(xaR5xSse2(xaR5xSseImm(xaAsm(a14, label(14)), 113, 2, 0, 1), 219, 0, 6), 1, 2, 0),
+		252,
+		0,
+		1,
+	)
+	return xaAsm(xaR5xPngStoreD4(a15, 0), jcc("be", 14), movRr(0, 10), jmp(29))
 }
 
-// Emit PNG Paeth (flt=4) SSSE3 loop for bpp in {3, 4} at label 17 (exact tie-breaking, exact 3B stores).
+// Emit PNG Paeth (flt=4) 8-cycle SSSE3 loop for bpp in {2, 3, 4} (disjoint or bpp=4) at label 17.
+// Uses pcmpgtw(pa,pb)/pcmpgtw(min_ab,pc) for parallel tie-exact selection and paddb(x_w,pr) for 1-cycle mod-256 wrap.
 // local
 func xaR5xPngPaethOnto(acc any) any {
-	a0 := xaR5xSplat32(
-		xaAsm(acc, label(17), pxorXx(0, 0), pxorXx(1, 1), pxorXx(7, 7), xorRr(10, 10)),
-		10,
-		0,
-		16711935,
-	)
+	a0 := xaAsm(acc, label(17), pxorXx(0, 0), pxorXx(1, 1), pxorXx(7, 7), xorRr(10, 10))
 	a1 := xaR5xSse2(
 		xaR5xMovdXm(xaR5xSse2(xaR5xMovdXm(xaAsm(a0, label(18)), 2, 2, 0), 96, 2, 7), 3, 1, 0),
 		96,
@@ -380,35 +429,11 @@ func xaR5xPngPaethOnto(acc any) any {
 		6,
 		6,
 	)
-	a4 := xaR5xSse2(
-		xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a3, movdqaXx(8, 4)), 234, 8, 5), 234, 8, 6), 117, 4, 8),
-		117,
-		5,
-		8,
-	)
-	a5 := xaR5xSse2(
-		xaR5xSse2(xaAsm(xaR5xSse2(xaAsm(a4, movdqaXx(9, 3)), 219, 9, 5), movdqaXx(6, 5)), 223, 6, 1),
-		235,
-		9,
-		6,
-	)
-	a6 := xaR5xSse2(
-		xaR5xSse2(xaAsm(xaR5xSse2(xaAsm(a5, movdqaXx(6, 0)), 219, 6, 4), movdqaXx(8, 4)), 223, 8, 9),
-		235,
-		6,
-		8,
-	)
-	a7 := xaR5xSse2(
-		xaAsm(
-			xaR5xSse2(xaR5xSse2(xaAsm(a6, movdqaXx(0, 2)), 253, 0, 6), 219, 0, 10),
-			movdqaXx(1, 3),
-			movdqaXx(6, 0),
-		),
-		103,
-		6,
-		6,
-	)
-	return xaAsm(xaR5xPngStorePx(a7, 6, 19, 20), jcc("be", 18), movRr(0, 10), jmp(29))
+	a4 := xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a3, movdqaXx(8, 4)), 234, 8, 5), 101, 4, 5), 101, 8, 6)
+	a5 := xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a4, movdqaXx(9, 3)), 219, 9, 4), 223, 4, 0), 235, 9, 4)
+	a6 := xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a5, movdqaXx(6, 1)), 219, 6, 8), 223, 8, 9), 235, 6, 8)
+	a7 := xaR5xSse2(xaAsm(xaR5xSse2(a6, 252, 2, 6), movdqaXx(0, 2), movdqaXx(1, 3)), 103, 2, 2)
+	return xaAsm(xaR5xPngStoreD4(a7, 2), jcc("be", 18), movRr(0, 10), jmp(29))
 }
 
 // Emit PNG bpp=1 (Sub 16B Hillis-Steele, Avg, FirstRowAvg, branchless Paeth) and bpp=2 Sub 16B Hillis-Steele.
@@ -450,10 +475,8 @@ func xaR5xPngBpp12Onto(acc any) any {
 		xaAsm(
 			a5,
 			label(25),
-			cmpRi(9, 2),
-			jcc("ne", 5),
 			cmpRi(8, 16),
-			jcc("b", 5),
+			jcc("b", 15),
 			movRr(10, 8),
 			andRi(10, -16),
 			movRr(0, 10),
@@ -478,6 +501,11 @@ func xaR5xPngBpp12Onto(acc any) any {
 		subRi(10, 16),
 		jcc("ne", 26),
 		jmp(29),
+		label(15),
+		andRi(11, 16),
+		cmpRi(11, 0),
+		jcc("e", 28),
+		jmp(11),
 	)
 	a11 := xaAsm(
 		a10,
@@ -599,17 +627,32 @@ func xaR5xPngUnfilterIr() any {
 		cmpRi(9, 4),
 		jcc("ne", 28),
 		label(21),
+		cmpRi(7, 1),
+		jcc("e", 16),
+		cmpRi(7, 6),
+		jcc("e", 16),
+		cmpRi(9, 4),
+		jcc("e", 19),
+		andRi(11, 16),
+		cmpRi(11, 0),
+		jcc("e", 28),
+		label(19),
 		cmpRi(7, 4),
 		jcc("e", 17),
-		cmpRi(7, 1),
-		jcc("e", 25),
-		cmpRi(7, 6),
-		jcc("e", 25),
 		cmpRi(7, 3),
 		jcc("e", 9),
 		cmpRi(7, 5),
 		jcc("e", 13),
 		jmp(28),
+		label(16),
+		cmpRi(9, 2),
+		jcc("e", 25),
+		cmpRi(9, 4),
+		jcc("e", 7),
+		andRi(11, 16),
+		cmpRi(11, 0),
+		jcc("e", 28),
+		jmp(5),
 	)
 	a1 := xaR5xPngBpp12Onto(xaR5xPngPaethOnto(xaR5xPngSubAvgOnto(xaR5xPngUpOnto(a0))))
 	return reverse(xaAsm(a1, label(28), xorRr(0, 0), label(29), ret()))
@@ -822,6 +865,302 @@ func xaR5xVp8lExtOnto(acc any) any {
 	return xaAsm(xaR5xMovdMx(a20, 6, 0, 0), addRi(6, 4), addRi(2, 4), subRi(1, 1), jcc("ne", 27), jmp(29))
 }
 
+// Splat signed byte [rdx + disp] into even 16-bit lanes of xmm (odd 16-bit lanes = 0).
+// local
+func xaR5xSplatS8e(acc any, xmm any, disp any) any {
+	return xaAsm(
+		xaR5xSse2(
+			xaAsm(acc, movzxRm8(0, 2, disp), shlRi(0, 56), sarRi(0, 56), andRi(0, 65535)),
+			110,
+			xmm,
+			0,
+		),
+		pshufdXxi(xmm, xmm, 0),
+	)
+}
+
+// Emit VP8L op 14 (Cross-Color Transform): AVX2 8px/iter or SSE2 4px/iter on LE 0xAARRGGBB i32-vec.
+// local
+func xaR5xVp8lCcOnto(acc any) any {
+	a0 := xaR5xSplat32(
+		xaR5xSplat32(
+			xaR5xSplatS8e(
+				xaR5xSplatS8e(
+					xaR5xSplatS8e(xaAsm(acc, label("Lr5v_cc"), cmpRi(1, 4), jcc("b", 28)), 3, 0),
+					4,
+					1,
+				),
+				5,
+				2,
+			),
+			6,
+			0,
+			16711680,
+		),
+		7,
+		0,
+		255,
+	)
+	a1 := xaAsm(
+		a0,
+		cmpRi(8, 2),
+		jcc("ne", "Lr5v_cc_sse"),
+		cmpRi(1, 8),
+		jcc("b", "Lr5v_cc_sse"),
+		movRr(9, 1),
+		andRi(9, -8),
+		movRr(0, 9),
+	)
+	a2 := xaR5xVex(
+		xaR5xVex(
+			xaR5xVex(
+				xaR5xVex(xaR5xVex(a1, 3, 0, 1, 3, 56, 3, 3, 1), 3, 0, 1, 4, 56, 4, 4, 1),
+				3,
+				0,
+				1,
+				5,
+				56,
+				5,
+				5,
+				1,
+			),
+			3,
+			0,
+			1,
+			6,
+			56,
+			6,
+			6,
+			1,
+		),
+		3,
+		0,
+		1,
+		7,
+		56,
+		7,
+		7,
+		1,
+	)
+	a3 := xaR5xVex(
+		xaR5xVex(
+			xaR5xVex(
+				xaR5xVex(
+					xaR5xVex(
+						xaR5xVex(xaAsm(a2, label("Lr5v_cc_avx"), vmovdquYm(0, 6, 0)), 1, 0, 1, 1, 113, 4, 0, 8),
+						1,
+						0,
+						1,
+						1,
+						213,
+						2,
+						3,
+						-1,
+					),
+					1,
+					0,
+					1,
+					2,
+					113,
+					4,
+					2,
+					5,
+				),
+				1,
+				0,
+				1,
+				2,
+				114,
+				6,
+				2,
+				16,
+			),
+			1,
+			0,
+			1,
+			2,
+			219,
+			2,
+			6,
+			-1,
+		),
+		1,
+		0,
+		1,
+		0,
+		252,
+		0,
+		2,
+		-1,
+	)
+	a4 := xaR5xVex(
+		xaR5xVex(
+			xaR5xVex(
+				xaR5xVex(
+					xaR5xVex(
+						xaR5xVex(
+							xaR5xVex(
+								xaR5xVex(
+									xaR5xVex(xaR5xVex(a3, 1, 0, 1, 1, 213, 1, 4, -1), 1, 0, 1, 1, 113, 4, 1, 5),
+									1,
+									0,
+									1,
+									2,
+									113,
+									6,
+									0,
+									8,
+								),
+								1,
+								0,
+								1,
+								2,
+								113,
+								4,
+								2,
+								8,
+							),
+							1,
+							0,
+							1,
+							2,
+							114,
+							2,
+							2,
+							16,
+						),
+						1,
+						0,
+						1,
+						2,
+						213,
+						2,
+						5,
+						-1,
+					),
+					1,
+					0,
+					1,
+					2,
+					113,
+					4,
+					2,
+					5,
+				),
+				1,
+				0,
+				1,
+				1,
+				253,
+				1,
+				2,
+				-1,
+			),
+			1,
+			0,
+			1,
+			1,
+			219,
+			1,
+			7,
+			-1,
+		),
+		1,
+		0,
+		1,
+		0,
+		252,
+		0,
+		1,
+		-1,
+	)
+	a5 := xaAsm(
+		a4,
+		vmovdquMy(6, 0, 0),
+		addRi(6, 32),
+		subRi(9, 8),
+		jcc("ne", "Lr5v_cc_avx"),
+		vzeroupper(),
+		jmp(29),
+		label("Lr5v_cc_sse"),
+		movRr(9, 1),
+		andRi(9, -4),
+		movRr(0, 9),
+		label("Lr5v_cc_slp"),
+		movdquXm(0, 6, 0),
+		movdqaXx(1, 0),
+	)
+	a6 := xaR5xSse2(
+		xaR5xSse2(
+			xaR5xSseImm(
+				xaR5xSseImm(
+					xaR5xSse2(xaAsm(xaR5xSseImm(a5, 113, 4, 1, 8), movdqaXx(2, 1)), 213, 2, 3),
+					113,
+					4,
+					2,
+					5,
+				),
+				114,
+				6,
+				2,
+				16,
+			),
+			219,
+			2,
+			6,
+		),
+		252,
+		0,
+		2,
+	)
+	a7 := xaR5xSse2(
+		xaR5xSse2(
+			xaR5xSse2(
+				xaR5xSseImm(
+					xaR5xSse2(
+						xaR5xSseImm(
+							xaR5xSseImm(
+								xaR5xSseImm(
+									xaAsm(xaR5xSseImm(xaR5xSse2(a6, 213, 1, 4), 113, 4, 1, 5), movdqaXx(2, 0)),
+									113,
+									6,
+									2,
+									8,
+								),
+								113,
+								4,
+								2,
+								8,
+							),
+							114,
+							2,
+							2,
+							16,
+						),
+						213,
+						2,
+						5,
+					),
+					113,
+					4,
+					2,
+					5,
+				),
+				253,
+				1,
+				2,
+			),
+			219,
+			1,
+			7,
+		),
+		252,
+		0,
+		1,
+	)
+	return xaAsm(a7, movdquMx(6, 0, 0), addRi(6, 16), subRi(9, 4), jcc("ne", "Lr5v_cc_slp"), jmp(29))
+}
+
 // Emit `rt_r5_vp8l_xform_hw(rdi=opm, rsi=dp, rdx=pp, rcx=px) -> rax=done`.
 // local
 func xaR5xVp8lXformIr() any {
@@ -834,6 +1173,8 @@ func xaR5xVp8lXformIr() any {
 		andRi(7, 255),
 		cmpRi(7, 0),
 		jcc("e", 1),
+		cmpRi(7, 14),
+		jcc("e", "Lr5v_cc"),
 		cmpRi(7, 11),
 		jcc("e", 11),
 		cmpRi(7, 1),
@@ -871,7 +1212,7 @@ func xaR5xVp8lXformIr() any {
 		addRi(2, 4),
 		jmp(7),
 	)
-	a1 := xaR5xVp8lExtOnto(xaR5xVp8lSerialOnto(xaR5xVp8lVecOnto(xaR5xVp8lGreenOnto(a0))))
+	a1 := xaR5xVp8lCcOnto(xaR5xVp8lExtOnto(xaR5xVp8lSerialOnto(xaR5xVp8lVecOnto(xaR5xVp8lGreenOnto(a0)))))
 	return reverse(xaAsm(a1, label(28), xorRr(0, 0), label(29), addRi(4, 24), ret()))
 }
 

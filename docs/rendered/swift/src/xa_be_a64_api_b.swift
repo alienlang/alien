@@ -3661,12 +3661,12 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
         let irTrim = xaBeA64TrimFrame(irDss, fr)
         let irCcsw = (isrP != nil ? irTrim : xaBeA64ColdCallSwEx(irTrim, fr, cloSelfVids, hasFp, callUseM, rawMvP, em.1))
         let swRes = ((isrP != nil || (rawMvP != nil && xaBeA64IrHasExactOpP(irCcsw, ["str-x", 31, 28, 224]) != nil)) ? (irCcsw, em.1) : xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, em.1))
-        let irScm = xaBeA64PeepSinkColdMov(swRes.0)
+        let irScm = (isrP != nil ? swRes.0 : xaBeA64PeepSinkColdMov(swRes.0))
         let irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
         let hasVol = xaBeA64FnHasVolP(blks, 0, nblks)
-        let irPost = xaBeA64PeepPost(irThr)
-        let irPair = xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls)
-        let irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
+        let irPost = (isrP != nil ? irThr : xaBeA64PeepPost(irThr))
+        let irPair = xaBeA64PeepPairLdstBp(irPost, (hasVol != nil || isrP != nil), bpLbls)
+        let irRelo = (isrP != nil ? irPair : xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil))
         let noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
         let singleRetP = (noTcP != nil &&
             !(rawMvP != nil) &&

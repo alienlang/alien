@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -128,9 +128,29 @@ pub fn xav_make_rt_tables_image() -> Vec<Val> {
     append(xav_make_rt_tables(), vec![HashMap::new(), None, true])
 }
 
-/// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+/// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7 strictly `t`).
 pub fn xav_rt_image_fpx_p(rt_tbls: Val) -> bool {
-    (!(xav_rt_tbl(rt_tbls, 7, None)).is_none())
+    al_eq(xav_rt_tbl(rt_tbls, 7, None), true)
+}
+
+/// Return true when `rt-tbls` carries the `--allow-priv-isa` marker symbol for narrow Typed Alien-S `l.isa` MIR ops.
+pub fn xav_rt_allow_priv_isa_p(rt_tbls: Val) -> bool {
+    if pairp(rt_tbls) {
+        xav_list_fold(
+            (|acc: bool, x| -> bool {
+                (if al_truthy(&(acc)) { acc } else { al_eq(x, sym("allow-priv-isa")) })
+            }),
+            None,
+            rt_tbls
+        )
+    } else {
+        None
+    }
+}
+
+/// Return `rt-tbls` marked to permit the narrow Typed Alien-S `l.isa` MIR matrix under `--strict-unpriv`.
+pub fn xav_rt_with_allow_priv_isa(rt_tbls: Vec<Val>) -> Vec<Val> {
+    append(rt_tbls, vec![sym("allow-priv-isa")])
 }
 
 /// Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.

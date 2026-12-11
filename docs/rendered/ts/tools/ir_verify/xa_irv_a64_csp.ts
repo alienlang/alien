@@ -2734,6 +2734,8 @@ function xavA64CspRename(st: readonly unknown[], pairs: readonly unknown[], gcs:
           return m;
         } else if ((pairp(xavA64CspTnames(fr)) && al_truthy(xavA64CspTokHasP(x, head(xavA64CspTnames(fr)))))) {
           return mapPut(m, head(pr), tn(pr));
+        } else if ((pairp(fr) && al_eq(head(fr), sym("k")) && al_equal(x, fr))) {
+          return mapPut(m, head(pr), tn(pr));
         } else if ((pairp(fr) && al_eq(head(fr), sym("c")) && al_truthy(xavA64CspGcSafeP(x, tail(fr))))) {
           return mapPut(m, head(pr), tn(pr));
         } else if ((pairp(fr) && al_eq(head(fr), sym("sel")) && al_truthy(xavA64CspSelMatchP(x, tail(fr), gcs)))) {

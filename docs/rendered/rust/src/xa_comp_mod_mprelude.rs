@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 219 fns, 0 structs | 38 effectful]
+// [Alien pure view (rust) | 220 fns, 0 structs | 39 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3517,10 +3517,9 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
     }
 }
 
-/// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
-/// stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
+/// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, returning chunk strings for streaming output.
 // !caps: (!jit !io !try)
-pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
+pub fn xa_dump_air_mir_sexp_chunks(forms: Val, m4b_p: Val, o2: Val) -> Val {
     let cmod0 = if al_truthy(&(m4b_p)) {
         xa_air_prep_cmod_opts(forms, "all", true, None, true, o2, None, None, true)
     } else {
@@ -3548,44 +3547,53 @@ pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
     };
     let smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, facts, (if al_truthy(&(production_p)) { xa_be_x64_ipra_init(lfuncs, nhr) } else { None }), cons("(\n", None));
     let mode_str = (if al_truthy(&(m4b_p)) { (if al_truthy(&(o2)) { "\"air-m4b-o2\"" } else { "\"air-m4b\"" }) } else { (if al_truthy(&(o2)) { "\"air-o2\"" } else { "\"air\"" }) });
-    xa_cat5(
-        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, concat("\n", sh)),
+    vec![
+        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, "\n"),
+        sh,
         "\n",
         sl,
         "\n",
-        xa_cat3(smir, xa_be_x64_mir_dump_rt_air(lmod), ")\n")
+        smir,
+        xa_be_x64_mir_dump_rt_air(lmod),
+        ")\n"
+    ]
+}
+
+/// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing into one S-expression string.
+// !caps: (!jit !io !try)
+pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
+    let cs = xa_dump_air_mir_sexp_chunks(forms, m4b_p, o2);
+    xa_cat5(
+        xa_cat3(nth(0, cs), nth(1, cs), nth(2, cs)),
+        nth(3, cs),
+        nth(4, cs),
+        nth(5, cs),
+        concat(nth(6, cs), nth(7, cs))
     )
 }
 
 /// Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 // !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_mir_to(forms: Val, out_path: Val) -> Val {
-    let src = xa_dump_air_mir_sexp_core(forms, None, None);
-    let _ = write_file(out_path, src);
-    "OK"
+    xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, None, None))
 }
 
 /// Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
 // !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_mir_o2_to(forms: Val, out_path: Val) -> Val {
-    let src = xa_dump_air_mir_sexp_core(forms, None, true);
-    let _ = write_file(out_path, src);
-    "OK"
+    xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, None, true))
 }
 
 /// Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
 // !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_m4b_mir_to(forms: Val, out_path: Val) -> Val {
-    let src = xa_dump_air_mir_sexp_core(forms, true, None);
-    let _ = write_file(out_path, src);
-    "OK"
+    xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, true, None))
 }
 
 /// Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
 // !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_m4b_mir_o2_to(forms: Val, out_path: Val) -> Val {
-    let _ = write_file(out_path, xa_dump_air_mir_sexp_core(forms, true, true));
-    "OK"
+    xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, true, true))
 }
 
 /// Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.

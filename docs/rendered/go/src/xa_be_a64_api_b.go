@@ -4421,12 +4421,12 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 				return xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, alTail(em))
 			}
 		}()
-		irScm := xaBeA64PeepSinkColdMov(alHead(swRes))
+		irScm := func() any { if alTruthy(isrP) { return alHead(swRes) }; return xaBeA64PeepSinkColdMov(alHead(swRes)) }()
 		irThr := xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
 		hasVol := xaBeA64FnHasVolP(blks, 0, nblks)
-		irPost := xaBeA64PeepPost(irThr)
-		irPair := xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls)
-		irRelo := xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
+		irPost := func() any { if alTruthy(isrP) { return irThr }; return xaBeA64PeepPost(irThr) }()
+		irPair := xaBeA64PeepPairLdstBp(irPost, alOr(hasVol, func() any { return isrP }), bpLbls)
+		irRelo := func() any { if alTruthy(isrP) { return irPair }; return xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil) }()
 		noTcP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
 		singleRetP := alAnd(
 			noTcP,

@@ -3101,9 +3101,15 @@ xav_fx_guard_slot_scan(Imap, S, J, Tr) ->
                         true -> Off_1;
                         false -> nil
                     end;
-                    false -> case al_truthy(xav_fx_slot_skip_p(Ins, Tr)) of
-                        true -> xav_fx_guard_slot_scan(Imap, S, al_wrap((J - 1)), Tr);
-                        false -> nil
+                    false -> case ((Op =:= 1) andalso
+                        (al_nth(1, Ins) =:= Tr) andalso
+                        is_number(al_nth(2, Ins)) andalso
+                        (not (al_nth(2, Ins) =:= 5))) of
+                        true -> xav_fx_guard_slot_scan(Imap, S, al_wrap((J - 1)), al_nth(2, Ins));
+                        false -> case al_truthy(xav_fx_slot_skip_p(Ins, Tr)) of
+                            true -> xav_fx_guard_slot_scan(Imap, S, al_wrap((J - 1)), Tr);
+                            false -> nil
+                        end
                     end
                 end
             end
@@ -3152,7 +3158,22 @@ xav_fx_guard_slot(Imap, S, E) ->
                     end,
                     case ((Tr < 0) orelse (Tr =:= 5) orelse (not ((KillM band xav_bitm(Tr)) =:= 0))) of
                         true -> nil;
-                        false -> xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 1)), Tr)
+                        false ->
+                            Prev = al_at(Imap, al_wrap((K - 1))),
+                            case ((al_car(Prev) =:= 25) andalso (al_nth(1, Prev) =:= Tr) andalso (al_wrap((K - 2)) >= S)) of
+                                true ->
+                                    R2 = al_nth(2, Prev),
+                                    S1 = xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 2)), Tr),
+                                    case (not (S1 =:= nil orelse S1 =:= [])) of
+                                        true -> S1;
+                                        false ->
+                                            case (is_number(R2) andalso (not (R2 =:= 5))) of
+                                                true -> xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 2)), R2);
+                                                false -> nil
+                                            end
+                                    end;
+                                false -> xav_fx_guard_slot_scan(Imap, S, al_wrap((K - 1)), Tr)
+                            end
                     end
             end
     end.

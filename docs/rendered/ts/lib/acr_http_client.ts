@@ -1,8 +1,9 @@
-// [Alien pure view (ts) | 25 fns, 2 structs | 15 effectful]
+// [Alien pure view (ts) | 31 fns, 2 structs | 19 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
 function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
@@ -60,7 +61,7 @@ import * as tls from "./acr_tls";
 import * as acr_http_parse from "./acr_http_parse";
 
 export namespace acr_http_client {
-  // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
+  // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex, httppoolidle, pool-expire-entries, pool-idle-count, pool-expire-idle, pool-exchange, pool-pop-live, pool-headers-safe-p
 
   /** Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers. */
   export type HttpClientResp = AlRecord<{ ":body": string; ":headers": ReadonlyMap<string, string | readonly string[]>; ":reason": string; ":status": bigint; ":version": string }>;
@@ -829,6 +830,89 @@ export namespace acr_http_client {
         ),
         dlresRest(br),
         dlresSrc(br)
+      );
+    }
+  }
+
+  /** Each origin has a bounded list of truly idle sockets with monotonic expiries. */
+  export type HttpPoolIdle = ReadonlyMap<string, readonly [bigint, bigint][]>;
+
+  /** Closes expired entries without probing TCP or waiting for network activity. */
+  /** @caps !io */
+  export function poolExpireEntries(entries: readonly [bigint, bigint][], now: bigint, stop: boolean): readonly [bigint, bigint][] {
+    if ((entries === null)) {
+      return null;
+    } else if ((al_truthy(stop) || (head(entries)[1] <= now))) {
+      net.acrTcpClose(head(entries)[0]);
+      return poolExpireEntries(tail(entries), now, stop);
+    } else {
+      return cons(head(entries), poolExpireEntries(tail(entries), now, stop));
+    }
+  }
+
+  /** Counts sockets rather than origins for the public idle statistic. */
+  export function poolIdleCount(idle: HttpPoolIdle, keys: readonly string[]): bigint {
+    if ((keys === null)) {
+      return 0n;
+    } else {
+      return al_wrap((al_len((idle.get(head(keys)) ?? null)) + poolIdleCount(idle, tail(keys))));
+    }
+  }
+
+  /** Releases expired sockets during a sweep, or all sockets on graceful stop. */
+  /** @caps !io */
+  export function poolExpireIdle(idle: HttpPoolIdle, keys: readonly string[], nowNs: bigint, stop: boolean): HttpPoolIdle {
+    if ((keys === null)) {
+      return idle;
+    } else {
+      const key = head(keys);
+      const entries = poolExpireEntries((idle.get(key) ?? null), nowNs, stop);
+      return poolExpireIdle(((entries === null) ? mapDel(idle, key) : mapPut(idle, key, entries)), tail(keys), nowNs, stop);
+    }
+  }
+
+  /** Reports write completion separately so stale-cache failures are not counted as hits. */
+  /** @caps !io */
+  export function poolExchange(fd: bigint, wire: string, method: string, timeoutMs: bigint): [HttpClientResp | null, boolean, boolean] {
+    const __xar_t18_tmp304 = net.acrTcpWriteOpt(fd, wire, timeoutMs);
+    if ((__xar_t18_tmp304 === null)) {
+      return [null, null, null];
+    } else {
+      const nw = __xar_t18_tmp304;
+      if ((nw === al_len(wire))) {
+        const result = readHttpResponseLoop(fd, "", method, timeoutMs, 16n);
+        return [result[0], result[1], true];
+      } else {
+        return [null, null, null];
+      }
+    }
+  }
+
+  /** Pops the first non-expired idle socket for an origin, closing any expired entries found. */
+  /** @caps !io */
+  export function poolPopLive(entries: readonly [bigint, bigint][], now: bigint): [bigint | null, readonly [bigint, bigint][]] {
+    if ((entries === null)) {
+      return cons(null, null);
+    } else if ((head(entries)[1] <= now)) {
+      net.acrTcpClose(head(entries)[0]);
+      return poolPopLive(tail(entries), now);
+    } else {
+      return cons(head(entries)[0], tail(entries));
+    }
+  }
+
+  /** Rejects caller-controlled framing and connection headers, including case aliases and lists. */
+  export function poolHeadersSafeP<K, U>(headers: ReadonlyMap<K, U>, keys: readonly K[]): boolean {
+    if ((keys === null)) {
+      return true;
+    } else {
+      const name = httpAsciiLower(httpTrimOws(al_str(head(keys))));
+      return (
+        (!(al_equal(name, "transfer-encoding") ||
+          al_equal(name, "content-length") ||
+          al_equal(name, "connection")))
+          ? poolHeadersSafeP(headers, tail(keys))
+          : null
       );
     }
   }

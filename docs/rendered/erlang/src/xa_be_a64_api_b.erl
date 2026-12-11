@@ -4187,12 +4187,25 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                 true -> al_cons(IrCcsw, al_cdr(Em));
                 false -> xa_be_a64_shrink_wrap(IrCcsw, Fr, NoguardP, HasFp, al_cdr(Em))
             end,
-            IrScm = xa_be_a64_peep_sink_cold_mov(al_car(SwRes)),
+            IrScm = case al_truthy(IsrP) of
+                true -> al_car(SwRes);
+                false -> xa_be_a64_peep_sink_cold_mov(al_car(SwRes))
+            end,
             IrThr = xa_be_a64_peep_thread_jmps_late(IrScm, BpLbls),
             HasVol = xa_be_a64_fn_has_vol_p(Blks, 0, Nblks),
-            IrPost = xa_be_a64_peep_post(IrThr),
-            IrPair = xa_be_a64_peep_pair_ldst_bp(IrPost, HasVol, BpLbls),
-            IrRelo = xa_be_a64_peep_final_reloads(IrPair, SafeSlotMin, nil),
+            IrPost = case al_truthy(IsrP) of
+                true -> IrThr;
+                false -> xa_be_a64_peep_post(IrThr)
+            end,
+            IrPair = xa_be_a64_peep_pair_ldst_bp(
+                IrPost,
+                case HasVol of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsrP end,
+                BpLbls
+            ),
+            IrRelo = case al_truthy(IsrP) of
+                true -> IrPair;
+                false -> xa_be_a64_peep_final_reloads(IrPair, SafeSlotMin, nil)
+            end,
             NoTcP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "no-tc"),
             SingleRetP = case al_truthy(NoTcP) of
                 true ->

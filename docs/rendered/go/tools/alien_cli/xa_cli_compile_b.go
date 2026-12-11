@@ -1146,83 +1146,87 @@ func xacRunStaticWarnings(opts XacOpts, fileP string, t0 int64) XacResult[any] {
 // local
 // !caps: (!io !fs !net !exec !try)
 func xacDoCompileSt(opts XacOpts, selfDir string, t0 int64, cachedFileSt any) int64 {
-	fileP := alGet(opts, "file")
-	manP := alGet(opts, "manifest")
-	fileSt := func() any { if (fileP == nil) { return nil }; return alOr(cachedFileSt, func() any { return xacTryStat(fileP) }) }()
-	if (alTruthy(alGet(opts, "sandbox")) || alTruthy(alGet(opts, "safe-jit"))) {
-		return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
-	} else if (!(xacDebugInfoErr(opts) == nil)) {
-		return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1, t0)
-	} else if ((!(alGet(opts, "gc-max-heap") == nil)) && alTruthy(xacWasmTargetP(opts))) {
-		return xacErrOpts(
-			opts,
-			"cli",
-			"--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
-			1,
-			t0,
-		)
-	} else if ((!(alGet(opts, "gc-max-heap") == nil)) &&
-		(alTruthy(xacObjModeP(opts)) || (!alTruthy(xacElfExeTargetP(opts))))) {
-		return xacErrOpts(
-			opts,
-			"cli",
-			"--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
-			1,
-			t0,
-		)
-	} else if ((fileP == nil) && (manP == nil)) {
-		return xacErrOpts(
-			opts,
-			"cli",
-			"provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
-			1,
-			t0,
-		)
-	} else if ((!(fileP == nil)) && (!alTruthy(xacStatRegularP(fileSt)))) {
-		return xacErrOpts(opts, "cli", alCat("input file not found: ", fileP), 1, t0)
-	} else if ((!(manP == nil)) && (!alTruthy(xacRegularFileP(manP)))) {
-		return xacErrOpts(opts, "cli", alCat("manifest file not found: ", manP), 1, t0)
-	} else if ((!(fileP == nil)) && alTruthy(xacRunShadowedP(fileP, alGet(opts, "run")))) {
-		return xacErrOpts(
-			opts,
-			"run",
-			alCat("--run ", alGet(opts, "run"), " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv", " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call ", alGet(opts, "run"), ")"),
-			1,
-			t0,
-		)
+	if alTruthy(xacFreestandingTargetP(opts)) {
+		return xacDispatchFreestanding(opts, selfDir, t0)
 	} else {
-		dupErr := func() any { if (manP == nil) { return nil }; return xacManifestDupErr(manP, (alGet(opts, "xao-cache") == nil)) }()
-		if stringp(dupErr) {
-			return xacErrOpts(opts, "compile", dupErr, 1, t0)
+		fileP := alGet(opts, "file")
+		manP := alGet(opts, "manifest")
+		fileSt := func() any { if (fileP == nil) { return nil }; return alOr(cachedFileSt, func() any { return xacTryStat(fileP) }) }()
+		if (alTruthy(alGet(opts, "sandbox")) || alTruthy(alGet(opts, "safe-jit"))) {
+			return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
+		} else if (!(xacDebugInfoErr(opts) == nil)) {
+			return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1, t0)
+		} else if ((!(alGet(opts, "gc-max-heap") == nil)) && alTruthy(xacWasmTargetP(opts))) {
+			return xacErrOpts(
+				opts,
+				"cli",
+				"--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+				1,
+				t0,
+			)
+		} else if ((!(alGet(opts, "gc-max-heap") == nil)) &&
+			(alTruthy(xacObjModeP(opts)) || (!alTruthy(xacElfExeTargetP(opts))))) {
+			return xacErrOpts(
+				opts,
+				"cli",
+				"--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+				1,
+				t0,
+			)
+		} else if ((fileP == nil) && (manP == nil)) {
+			return xacErrOpts(
+				opts,
+				"cli",
+				"provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
+				1,
+				t0,
+			)
+		} else if ((!(fileP == nil)) && (!alTruthy(xacStatRegularP(fileSt)))) {
+			return xacErrOpts(opts, "cli", alCat("input file not found: ", fileP), 1, t0)
+		} else if ((!(manP == nil)) && (!alTruthy(xacRegularFileP(manP)))) {
+			return xacErrOpts(opts, "cli", alCat("manifest file not found: ", manP), 1, t0)
+		} else if ((!(fileP == nil)) && alTruthy(xacRunShadowedP(fileP, alGet(opts, "run")))) {
+			return xacErrOpts(
+				opts,
+				"run",
+				alCat("--run ", alGet(opts, "run"), " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv", " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call ", alGet(opts, "run"), ")"),
+				1,
+				t0,
+			)
 		} else {
-			libErr := xacValidateLibDir(opts)
-			if (!(libErr == nil)) {
-				return xacErrOpts(opts, "cli", libErr, 1, t0)
+			dupErr := func() any { if (manP == nil) { return nil }; return xacManifestDupErr(manP, (alGet(opts, "xao-cache") == nil)) }()
+			if stringp(dupErr) {
+				return xacErrOpts(opts, "compile", dupErr, 1, t0)
 			} else {
-				return xacLetOkWith(
-					e(xacErrOpts(opts, "compile", e, 1, t0)),
-					(compPair(xacResolveCompilerSt(opts, selfDir)))(),
-					func() any {
-						compiler := alHead(compPair)
-						compSt := alTail(compPair)
-						binary := alGet(opts, "bin")
-						objErr := xacValidateObjOutputs(opts, alHead(compPair))
-						if (!(objErr == nil)) {
-							return xacErrOpts(opts, "compile", objErr, 1, t0)
-						} else if alTruthy(xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt)) {
-							return xacErrOpts(opts, "compile", "output aliases a compiler input", 1, t0)
-						} else if alTruthy(fileP) {
-							wr := xacRunStaticWarnings(opts, fileP, t0)
-							if alTruthy(alHead(wr)) {
-								return xacDoCompileFileEx(alTail(wr), fileP, compiler, selfDir, t0, true)
+				libErr := xacValidateLibDir(opts)
+				if (!(libErr == nil)) {
+					return xacErrOpts(opts, "cli", libErr, 1, t0)
+				} else {
+					return xacLetOkWith(
+						e(xacErrOpts(opts, "compile", e, 1, t0)),
+						(compPair(xacResolveCompilerSt(opts, selfDir)))(),
+						func() any {
+							compiler := alHead(compPair)
+							compSt := alTail(compPair)
+							binary := alGet(opts, "bin")
+							objErr := xacValidateObjOutputs(opts, alHead(compPair))
+							if (!(objErr == nil)) {
+								return xacErrOpts(opts, "compile", objErr, 1, t0)
+							} else if alTruthy(xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt)) {
+								return xacErrOpts(opts, "compile", "output aliases a compiler input", 1, t0)
+							} else if alTruthy(fileP) {
+								wr := xacRunStaticWarnings(opts, fileP, t0)
+								if alTruthy(alHead(wr)) {
+									return xacDoCompileFileEx(alTail(wr), fileP, compiler, selfDir, t0, true)
+								} else {
+									return alTail(wr)
+								}
 							} else {
-								return alTail(wr)
+								return xacDoCompileWith(opts, compiler, selfDir, t0)
 							}
-						} else {
-							return xacDoCompileWith(opts, compiler, selfDir, t0)
-						}
-					}(),
-				)
+						}(),
+					)
+				}
 			}
 		}
 	}

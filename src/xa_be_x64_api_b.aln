@@ -723,7 +723,8 @@
 ;; Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
 ;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
 ;; caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
-(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra acc)
+;; Optional `keep-call-trap-p` (default `nil`) enforces direct call-trap preservation for `"rt_prim_oob"`.
+(def- xa-be-x64-compile-mod-loop-facts-ex (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra keep-call-trap-p acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
     (let ((res (xa-be-x64-compile-fn-with-facts-ipra (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
@@ -731,15 +732,21 @@
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
-               (fn-ir (nth 0 payload))
+               (fn-ir (xa-be-x64-peep-keep-call-trap (nth 0 payload) keep-call-trap-p))
                (cmod1 (nth 1 payload))
                (e (if check-p
-                    (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) (xa-peephole-for-mod fn-ir cmod1) (nth 2 payload))
+                    (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs))
+                      (xa-be-x64-peep-keep-call-trap (xa-peephole-for-mod fn-ir cmod1) keep-call-trap-p) (nth 2 payload))
                     nil)))
           (if e
             (xa-air-err e)
-            (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
-              nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc))))))))
+            (xa-be-x64-compile-mod-loop-facts-ex (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
+              nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) keep-call-trap-p
+              (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc))))))))
+
+;; Default module-compilation loop with `keep-call-trap-p = nil` for hosted builds and preassembled templates.
+(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra acc)
+  (xa-be-x64-compile-mod-loop-facts-ex funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra nil acc))
 
 ;; Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
 ;; leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
@@ -765,13 +772,23 @@
 (def xa-be-x64-compile-mod-loop (funcs fn-lbl-map data-map cmod fast-ra-p acc)
   (xa-be-x64-compile-mod-loop-opts funcs fn-lbl-map data-map cmod fast-ra-p t acc))
 
-;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
-(def xa-be-x64-compile-mod-full-opts (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p)
+;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
+(def xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)
   (let ((vres (if verify-p (xa-air-verify-mod-opts air-l-mod allow-priv-p) (list t nil))))
     (if (null (nth 0 vres))
       (xa-air-err (cat "AIR module verification failed: " (xa-be-x64-join-errs (nth 1 vres))))
-      (let ((dm (xa-be-x64-build-data-map-loop (xa-air-mod-data air-l-mod) (map))))
-        (xa-be-x64-compile-mod-loop-opts (xa-air-mod-funcs air-l-mod) fn-lbl-map dm cmod fast-ra-p check-p nil)))))
+      (let* ((dm (xa-be-x64-build-data-map-loop (xa-air-mod-data air-l-mod) (map)))
+             (funcs (xa-air-mod-funcs air-l-mod))
+             (target (xa-air-ra-target-x64))
+             (sv-m (xa-be-x64-compute-sv-lbls funcs fn-lbl-map))
+             (nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
+        (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) dm cmod fast-ra-p check-p target
+          sv-m (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx))
+          keep-call-trap-p nil)))))
+
+;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
+(def xa-be-x64-compile-mod-full-opts (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p)
+  (xa-be-x64-compile-mod-full-opts-ex air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p nil))
 
 ;; Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.
 (def xa-be-x64-compile-mod-opts (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p)

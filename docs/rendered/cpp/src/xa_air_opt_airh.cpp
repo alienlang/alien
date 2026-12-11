@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -519,6 +519,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_h_facts_multi(auto blocks, auto blkidx, int64_t nb, auto mv_m);
 [[nodiscard]] AlVal xa_air_opt_facts_del_unique(auto facts);
 [[nodiscard]] AlVal xa_air_opt_h_fn_leaf_only_p(auto fn);
+[[nodiscard]] AlVal xa_air_opt_h_fn_with_literals(auto fn, auto literals);
 [[nodiscard]] AlVal xa_air_opt_h_refold_loop(auto blocks, auto blkidx, int64_t fuel, auto chg, auto literals, auto mv_m);
 [[nodiscard]] AlVal xa_air_opt_h_term_folded_p(auto old, auto new_, int64_t b, int64_t nb);
 
@@ -2861,15 +2862,34 @@ inline std::string al_string_downcase(std::string s) {
       );
     } else if (al_equal(opstr, "h.refine") && al_is_str(d0) && al_is_pair(args)) {
       const auto cv = xa_air_opt_h_resolve_cval(al_head(args), cval_m);
-      return xa_air_opt_h_cfold_insts(
-        insts,
-        al_fx_add(i, int64_t{1}),
-        n,
-        al_if(al_eq(al_head(cv), al_sym("vec")), [&]() { return al_put(cval_m, d0, cv); }, [&]() { return cval_m; }),
-        cb1_m,
-        al_cons(ins, acc),
-        chg
-      );
+      if (al_is_pair(cv) && al_eq(al_head(cv), al_sym("fix")) && al_is_null(attrs)) {
+        return xa_air_opt_h_cfold_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_put(cval_m, d0, cv),
+          cb1_m,
+          al_cons(xa_air_mk_inst(
+            dsts,
+            "h.const",
+            al_list(al_list(al_sym("imm-i"), al_tail(cv))),
+            al_list("fix"),
+            src,
+            nullptr
+          ), acc),
+          true
+        );
+      } else {
+        return xa_air_opt_h_cfold_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_if((!al_is_null(cv)), [&]() { return al_put(cval_m, d0, cv); }, [&]() { return cval_m; }),
+          cb1_m,
+          al_cons(ins, acc),
+          chg
+        );
+      }
     } else if (al_is_str(d0) &&
       al_is_pair(args) &&
       (al_equal(opstr, "h.vec.len") || al_equal(opstr, "h.vec.ref"))) {
@@ -5776,41 +5796,93 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-/// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
-/// become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
-/// actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
-[[nodiscard]] AlVal xa_air_opt_h_inline_local_fns(auto funcs, auto data_kinds) {
-  const auto rets_map = xa_air_opt_h_inline_build_rets_map(funcs, AlMap{});
-  const auto cand_map = xa_air_opt_h_inline_build_cands_loop(funcs, data_kinds, rets_map, AlMap{});
-  if (al_len(cand_map) == int64_t{0}) {
+/// At -O2 (`loop-opt`), fold + simplify single-pred block params/merges on changed functions.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_fold_one(auto fn) {
+  const auto f1 = xa_air_opt_h_fn_with_literals(fn, nullptr);
+  const auto bs = xa_air_fn_blocks(f1);
+  const auto nb = al_len(bs);
+  if ((nb <= int64_t{1}) || al_truthy(xa_air_opt_has_handler_p(bs, int64_t{0}, nb))) {
+    return f1;
+  } else {
+    const auto sc = xa_air_opt_l_simp_cfg_core(
+      bs,
+      bs,
+      xa_air_fn_blkidx(f1),
+      xa_air_fn_valtbl(f1),
+      nullptr,
+      nullptr,
+      true
+    );
+    if (al_is_null(al_nth(int64_t{2}, sc))) {
+      return f1;
+    } else {
+      return xa_air_opt_h_fn_with_literals(
+        xa_air_opt_rebuild_fn_bi(f1, al_nth(int64_t{0}, sc), al_nth(int64_t{1}, sc)),
+        nullptr
+      );
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_fold_o2(auto old, auto new_, auto acc, auto chg) {
+  if (al_is_null(old) || al_is_null(new_)) {
+    if (al_truthy(chg)) {
+      return al_reverse(acc);
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto f0 = al_head(old);
+    const auto f1 = al_head(new_);
+    const auto nf = al_if(((!(al_eq(f0, f1))) && al_truthy(xa_air_ipa_loop_opt_p(f1))), [&]() { return xa_air_opt_h_inline_fold_one(f1); }, [&]() { return f1; });
+    return xa_air_opt_h_inline_fold_o2(
+      al_tail(old),
+      al_tail(new_),
+      al_cons(nf, acc),
+      al_or(chg, [&]() -> AlVal { return (!(al_eq(nf, f1))); })
+    );
+  }
+}
+
+/// Bounded multi-pass AIR-H local inlining loop (2 passes at -O1, up to 4 with inter-pass fold at -O2).
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_pass_loop(auto funcs, auto data_kinds, auto rets_map, auto cand_map, auto rem) {
+  if ((rem <= int64_t{0}) || (al_len(cand_map) == int64_t{0})) {
     return funcs;
   } else {
     const auto devirt_fns = xa_air_opt_par_tc_devirt_fns(funcs, funcs, cand_map);
     const auto cand_map2 = al_if(al_eq(devirt_fns, funcs), [&]() { return cand_map; }, [&]() { return xa_air_opt_h_inline_update_cands(funcs, devirt_fns, data_kinds, rets_map, cand_map); });
-    const auto fix_m1 = al_if(al_truthy(xa_air_opt_h_mv_cands_p(al_map_keys(cand_map2), cand_map2)), [&]() { return xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt_fns, nullptr)); }, [&]() { return AlMap{}; });
-    const auto pass1 = xa_air_opt_h_inline_fns_loop(
-      devirt_fns,
-      devirt_fns,
-      cand_map2,
-      fix_m1,
-      nullptr,
-      nullptr
-    );
-    if (al_eq(pass1, devirt_fns)) {
+    const auto fix_m = al_if(al_truthy(xa_air_opt_h_mv_cands_p(al_map_keys(cand_map2), cand_map2)), [&]() { return xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt_fns, nullptr)); }, [&]() { return AlMap{}; });
+    const auto pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m, nullptr, nullptr);
+    if (al_eq(pass1, devirt_fns) || (rem <= int64_t{1})) {
       return pass1;
     } else {
-      const auto cand_p1 = xa_air_opt_h_inline_update_cands(devirt_fns, pass1, data_kinds, rets_map, cand_map2);
-      const auto devirt2 = al_if((al_len(cand_p1) == int64_t{0}), [&]() { return pass1; }, [&]() { return xa_air_opt_par_tc_devirt_fns(pass1, pass1, cand_p1); });
-      const auto cand_map3 = al_if(al_eq(devirt2, pass1), [&]() { return cand_p1; }, [&]() { return xa_air_opt_h_inline_update_cands(pass1, devirt2, data_kinds, rets_map, cand_p1); });
-      const auto fix_m2 = al_if(al_truthy(xa_air_opt_h_mv_cands_p(al_map_keys(cand_map3), cand_map3)), [&]() { return xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt2, nullptr)); }, [&]() { return AlMap{}; });
-      if (al_len(cand_map3) == int64_t{0}) {
-        return devirt2;
-      } else {
-        return xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, fix_m2, nullptr, nullptr);
-      }
+      const auto p1f0 = xa_air_opt_h_inline_fold_o2(devirt_fns, pass1, nullptr, nullptr);
+      const auto pass1b = al_if(al_is_null(p1f0), [&]() { return pass1; }, [&]() { return p1f0; });
+      const auto cand_next = xa_air_opt_h_inline_update_cands(devirt_fns, pass1b, data_kinds, rets_map, cand_map2);
+      return xa_air_opt_h_inline_pass_loop(
+        pass1b,
+        data_kinds,
+        rets_map,
+        cand_next,
+        al_fx_sub(rem, int64_t{1})
+      );
     }
   }
+}
+
+[[nodiscard]] AlVal xa_air_opt_h_inline_local_fns(auto funcs, auto data_kinds) {
+  const auto rets_map = xa_air_opt_h_inline_build_rets_map(funcs, AlMap{});
+  const auto cand_map = xa_air_opt_h_inline_build_cands_loop(funcs, data_kinds, rets_map, AlMap{});
+  return xa_air_opt_h_inline_pass_loop(
+    funcs,
+    data_kinds,
+    rets_map,
+    cand_map,
+    (al_truthy(xa_air_opt_par_any_loop_opt_p(funcs)) ? int64_t{4} : int64_t{2})
+  );
 }
 
 /// Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.

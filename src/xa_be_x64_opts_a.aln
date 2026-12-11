@@ -731,6 +731,7 @@
              (list rem nlive (cons nins (cdr out)) (cons l0 (cdr out-lives)))))
           ((and (or (fx= op 11) (fx= op 12)) (fx= (nth 1 ins) r)
                 (fx= (fxand l0 65536) 0)
+                (not (and (pairp rem) (fx= (car (car rem)) 15) (fx= (nth 1 (car rem)) r)))
                 (let ((disp (if (fx= op 11) (nth 2 ins) (fx- 0 (nth 2 ins)))))
                   (xa-be-x64-i32-fits disp)))
            (let* ((disp (if (fx= op 11) (nth 2 ins) (fx- 0 (nth 2 ins))))
@@ -799,7 +800,7 @@
 
 ;; Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 ;; returning `(list nlive new-out new-lives)` or nil.
-(def xa-be-x64-lv-try-mov-next2 (ins op o0 o1 l1 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def xa-be-x64-lv-try-mov-next2 (ins op rem o0 o1 l1 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let* ((op0 (car o0))
          (dst (if (pairp o1) (nth 1 o1) -1))
          (r (if (pairp o1) (nth 2 o1) -1)))
@@ -807,6 +808,7 @@
       ((and (pairp o1) (fx= (car o1) 1) (not (fx= dst r)) (not (fx= dst 4)) (not (fx= dst 5))
             (not (fx= r 4)) (not (fx= r 5)) (fx= (fxand l1 (fxshl 1 r)) 0)
             (or (fx= op 11) (fx= op 12)) (fx= (nth 1 ins) r)
+            (not (and (pairp rem) (fx= (car (car rem)) 15) (fx= (nth 1 (car rem)) r)))
             (fx= (fxand l1 65536) 0)
             (or (fx= op0 1) (fx= op0 2) (fx= op0 4) (fx= op0 14))
             (not (fx= (nth 1 o0) r)) (not (fx= (nth 1 o0) dst))
@@ -1175,7 +1177,7 @@
                      (xa-be-x64-lv-rewrite-blk (nth 0 mv1) (nth 1 mv1) (nth 2 mv1) (nth 3 mv1)
                        lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m)
                      (let ((mv2 (if (pairp (cdr out))
-                                  (xa-be-x64-lv-try-mov-next2 ins op o0 (nth 1 out) (nth 1 out-lives) out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+                                  (xa-be-x64-lv-try-mov-next2 ins op rem o0 (nth 1 out) (nth 1 out-lives) out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
                                   nil)))
                        (if (not (null mv2))
                          (xa-be-x64-lv-rewrite-blk rem (nth 0 mv2) (nth 1 mv2) (nth 2 mv2)
