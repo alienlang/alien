@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 172 fns, 0 structs | 90 effectful]
+// [Alien pure view (cpp) | 173 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 
 #include <any>
@@ -3767,10 +3767,89 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
   );
 }
 
+/// Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
+// local
+[[nodiscard]] AlVal xrt_wave1_dwarf_jobs(auto repo, auto need_cd, auto env_s) {
+  return al_list(
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "dwarf-debuginfo (-g)",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "dwarf",
+        xrt_aln_script(repo, "tests/dwarf_debuginfo_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p3-dwarf-a64-macho (-g)",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p3dwarf",
+        xrt_aln_script(repo, "tests/compiler/p3_dwarf_a64_macho_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p4-dwarf-locals-inlined (-g)",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p4dwarf",
+        xrt_aln_script(repo, "tests/compiler/p4_dwarf_locals_inlined_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p5-high-arity-leaf-inline",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p5arity",
+        xrt_aln_script(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p5-dwarf-10target-structs (-g)",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p5dwarf",
+        xrt_aln_script(repo, "tests/compiler/p5_dwarf_10target_structs_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p6-dwarf-param-ffi-cfi (-g)",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p6dwarf",
+        xrt_aln_script(repo, "tests/compiler/p6_dwarf_param_ffi_cfi_test.aln", nullptr),
+        env_s,
+      }
+    )
+  );
+}
+
 /// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 // local
 [[nodiscard]] AlVal xrt_wave1_core_jobs(auto repo, auto need_cd, auto wd, auto self_exe, auto script_path, auto env_s, auto env_m5b) {
-  return al_list(
+  return al_append(xrt_wave1_dwarf_jobs(repo, need_cd, env_s), al_list(
     xrt_cmd_job(
       "alien-runner summary-selftest",
       "",
@@ -3851,66 +3930,6 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         need_cd,
         "tlschk",
         xrt_aln_script(repo, "tests/rt3_tls_check.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "dwarf-debuginfo (-g)",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "dwarf",
-        xrt_aln_script(repo, "tests/dwarf_debuginfo_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "p3-dwarf-a64-macho (-g)",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "p3dwarf",
-        xrt_aln_script(repo, "tests/compiler/p3_dwarf_a64_macho_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "p4-dwarf-locals-inlined (-g)",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "p4dwarf",
-        xrt_aln_script(repo, "tests/compiler/p4_dwarf_locals_inlined_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "p5-high-arity-leaf-inline",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "p5arity",
-        xrt_aln_script(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "p5-dwarf-10target-structs (-g)",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "p5dwarf",
-        xrt_aln_script(repo, "tests/compiler/p5_dwarf_10target_structs_test.aln", nullptr),
         env_s,
       }
     ),
@@ -4634,7 +4653,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         env_s,
       }
     )
-  );
+  ));
 }
 
 /// Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in

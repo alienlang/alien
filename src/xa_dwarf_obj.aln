@@ -404,13 +404,14 @@
   (cond ((eq k 'text) 2) ((eq k 'abbrev) 5) ((eq k 'info) 6) ((eq k 'line) 7) ((eq k 'ranges) 8)
         ((eq k 'frame) 9) ((eq k 'loc) 10) (t 11)))
 
-;; `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
-;; written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+;; `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+;; or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
 (def xa-dwo-rela (rels acc a64)
   (if (null rels)
     (xa-dw-join (reverse acc))
     (let* ((r (car rels))
-           (ty (if a64 (if (fx= (nth 1 r) 1) 257 258) (nth 1 r))))
+           (rt (nth 1 r))
+           (ty (if a64 (cond ((fx= rt 1) 257) ((fx= rt 2) 261) (t 258)) rt)))
       (xa-dwo-rela (cdr rels)
         (cons (xa-dw-join (list (xa-dw-u64 (nth 0 r)) (xa-dw-u32 ty) (xa-dw-u32 (xa-dwo-target-sym (nth 2 r)))
                                 (xa-dw-u64 (nth 3 r))))
@@ -468,7 +469,7 @@
   (xa-dw-sec nm (at h 1) (at h 2) (at h 3) 0 (at h 5) (at h 6) (at h 7) (at h 8) (at h 9) d))
 
 ;; Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-(def xa-dwo-sections (b hs names dw frames frel symtab a64)
+(def xa-dwo-sections (b hs names dw frames frel eh ehrel symtab a64)
   (let ((h (lambda (i) (nth i hs)))
         (d (lambda (i) (xa-dwo-sec-data b (nth i hs)))))
     (list
@@ -493,7 +494,9 @@
       (xa-dw-sec ".debug_frame" 1 0 0 0 0 0 0 8 0 frames)
       (xa-dw-sec ".rela.debug_frame" 4 64 0 0 0 6 18 8 24 (xa-dwo-rela frel nil a64))
       (xa-dw-sec ".debug_loc" 1 0 0 0 0 0 0 1 0 (at dw 7))
-      (xa-dw-sec ".debug_str" 1 48 0 0 0 0 0 1 1 (at dw 8)))))
+      (xa-dw-sec ".debug_str" 1 48 0 0 0 0 0 1 1 (at dw 8))
+      (xa-dw-sec ".eh_frame" (if a64 1 1879048193) 2 0 0 0 0 0 8 0 eh)
+      (xa-dw-sec ".rela.eh_frame" 4 64 0 0 0 6 22 8 24 (xa-dwo-rela ehrel nil a64)))))
 
 ;; Lay the sections out after the original ELF header `ehdr`, put `.bss` right after `.data`, append the section
 ;; header table and point the header at it.
@@ -570,15 +573,17 @@
          (ctx (vec lmap (xa-dwo-fid-names syms data (map)) (xa-dw-lam-owners (xa-dwo-sym-names syms nil) (map)) (at sc 0)
                    (at sc 1) (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (string-length text) ctx nil) (at sc 2)))
-         (fr (xa-dwc-debug-frame text 0 (xa-dw-cfi-funcs fs 0 nil) a64))
+         (cf (xa-dw-cfi-funcs fs 0 nil))
+         (fr (xa-dw-debug-frame text 0 cf a64))
          (frel (xa-dwo-frame-rel (at fr 3) nil))
+         (eh (xa-dw-eh-frame text cf a64))
          (disp (xa-dw-display dbg))
          (ufs (xa-dw-filter-user fs t nil))
          (ex (xa-dwo-build-extra ufs text sc extra a64 nil (xa-dw-scan-structs usrcs)))
          (dw (xa-dwo-debug-sections ufs (car ex) (cdr ex) (at disp 1) (xa-dw-filter-user fs nil nil)
                (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2))))
     (xa-dwo-assemble (substring b 0 64)
-      (xa-dwo-sections b hs nil dw (xa-dwo-zero (at fr 0) frel) frel
+      (xa-dwo-sections b hs nil dw (xa-dwo-zero (at fr 0) frel) frel (at eh 0) (at eh 3)
         (xa-dwo-symtab st strs syms (xa-dwo-rec-map fs (map)) (if (null (at disp 1)) "<unknown>" (car (at disp 1))))
         a64))))
 
@@ -998,7 +1003,7 @@
            (ctx (vec lmap (at bs 1) (xa-dw-lam-owners (at bs 2) (map)) (at sc 0) (at sc 1)
                      (xa-dw-scan-rt-sources rsrcs 1 (map) t) (fx+ (length rsrcs) 1)))
            (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) text-sz ctx nil) (at sc 2)))
-           (fr0 (xa-dwc-debug-frame text 0 (xa-dw-cfi-funcs fs 0 nil) t))
+           (fr0 (xa-dw-debug-frame text 0 (xa-dw-cfi-funcs fs 0 nil) t))
            (frels (xa-dwo-m-frame-rels (at fr0 3) rel1 nil))
            (disp (xa-dw-display dbg))
            (ufs (xa-dw-filter-user fs t nil))

@@ -1,0 +1,2832 @@
+// [Alien pure view (ts) | 117 fns, 8 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+import * as r from "./result";
+
+import * as tc from "./acr_tls_crypto";
+
+import * as pqc from "./acr_tls_pqc";
+
+import * as c from "./crypto";
+
+import * as kem from "./crypto_mlkem";
+
+import * as x509 from "./x509";
+
+import * as xext from "./x509_ext";
+
+import * as xver from "./x509_verify";
+
+import * as xc from "./x509_crypto";
+
+import * as xpqc from "./x509_pqc";
+
+export namespace acr_tls_sansio_core {
+  // export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+
+  /** IANA TLS 1.3 cipher suite identifiers. */
+  export function sansioCsAes128Gcm(): bigint {
+    return 4865n;
+  }
+
+  /** IANA TLS_AES_256_GCM_SHA384 (0x1302). */
+  export function sansioCsAes256Gcm(): bigint {
+    return 4866n;
+  }
+
+  /** IANA TLS_CHACHA20_POLY1305_SHA256 (0x1303). */
+  export function sansioCsChacha20(): bigint {
+    return 4867n;
+  }
+
+  /** OsNet cipher-suite-id constants (1 = AES-GCM, 2 = ChaCha20-Poly1305). */
+  export function sansioSuiteGcm(): bigint {
+    return 1n;
+  }
+
+  /** OsNet cipher-suite-id for ChaCha20-Poly1305. */
+  export function sansioSuiteChacha(): bigint {
+    return 2n;
+  }
+
+  /** Per-key AEAD sequence ceilings matching os_net_tls_access (2^23 GCM, 2^48 - 1 ChaCha20). */
+  export function sansioLimitGcm(): bigint {
+    return 8388608n;
+  }
+
+  /** Per-key AEAD sequence ceiling for ChaCha20-Poly1305 (2^48 - 1). */
+  export function sansioLimitChacha(): bigint {
+    return 281474976710655n;
+  }
+
+  /** Handshake progression stages encoded in hs-state. */
+  export function sansioStageChSent(): bigint {
+    return 1n;
+  }
+
+  /** ServerHello verified; handshake secrets installed in SecretSlots. */
+  export function sansioStageShDone(): bigint {
+    return 2n;
+  }
+
+  /** EncryptedExtensions verified. */
+  export function sansioStageEeDone(): bigint {
+    return 3n;
+  }
+
+  /** Server Certificate message parsed. */
+  export function sansioStageCertDone(): bigint {
+    return 4n;
+  }
+
+  /** Server CertificateVerify signature verified against leaf key. */
+  export function sansioStageCvDone(): bigint {
+    return 5n;
+  }
+
+  /** Handshake complete; application SecretSlots installed. */
+  export function sansioStageReady(): bigint {
+    return 6n;
+  }
+
+  /** Hard resource caps aligned with RFC 8446 and os_net_tls_native. */
+  // local
+  function maxPlaintext(): bigint {
+    return 16384n;
+  }
+
+  // local
+  function maxCiphertext(): bigint {
+    return 16640n;
+  }
+
+  // local
+  function maxTranscript(): bigint {
+    return 24576n;
+  }
+
+  // local
+  function maxHsFrag(): bigint {
+    return 16384n;
+  }
+
+  // local
+  function maxCertChainBytes(): bigint {
+    return 12288n;
+  }
+
+  // local
+  function maxClassicalCerts(): bigint {
+    return 4n;
+  }
+
+  // local
+  function maxPqcCerts(): bigint {
+    return 2n;
+  }
+
+  /** TLS NamedGroup identifiers (RFC 8446 & draft-ietf-tls-ecdhe-mlkem). */
+  // local
+  function grpX25519(): bigint {
+    return 29n;
+  }
+
+  // local
+  function grpX25519Mlkem768(): bigint {
+    return 4588n;
+  }
+
+  /** Client configuration projected from TlsSansIoConfig. */
+  export interface SansIoCfg {
+    readonly tlsMode: bigint;
+    readonly kexPolicy: bigint;
+    readonly sni: string;
+    readonly alpn: string;
+    readonly caDers: readonly string[];
+    readonly pins: readonly string[];
+    readonly txRecordLimit: bigint;
+  }
+
+  /** Authenticated server certificate and session facts produced on HANDSHAKE_DONE. */
+  export interface SansIoPeerInfo {
+    readonly leafPubkey: string;
+    readonly certVerifyPubkey: string;
+    readonly sanDns: readonly string[];
+    readonly sanIp: readonly string[];
+    readonly sanOk: boolean;
+    readonly chainOk: boolean;
+    readonly pinOk: boolean;
+    readonly kexHybrid: boolean;
+    readonly alpn: string;
+    readonly notBeforeMs: bigint;
+    readonly notAfterMs: bigint;
+    readonly certCount: bigint;
+    readonly certChainBytes: bigint;
+    readonly certBounds: readonly [bigint, bigint][];
+    readonly aeadLimit: bigint;
+  }
+
+  /** Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state. */
+  export interface SansIoCoreCtx {
+    readonly ctxId: bigint;
+    readonly epoch: bigint;
+    readonly txSeq: bigint;
+    readonly rxSeq: bigint;
+    readonly aeadLimit: bigint;
+    readonly suiteId: bigint;
+    readonly wiped: boolean;
+    readonly slotHandle: bigint;
+    readonly hsState: string;
+  }
+
+  /** Decrypted post-handshake application/control event emitted ONLY post-AEAD. */
+  export type SansIoAppEv = { tag: "SansEvNone" } | { tag: "SansEvPlaintext"; data: string } | { tag: "SansEvCloseNotify" } | { tag: "SansEvKeyUpdate"; updateReq: boolean } | { tag: "SansEvFatalAlert"; desc: bigint };
+  export function SansEvNone(): SansIoAppEv { return { tag: "SansEvNone" }; }
+  export function SansEvPlaintext(data: string): SansIoAppEv { return { tag: "SansEvPlaintext", data }; }
+  export function SansEvCloseNotify(): SansIoAppEv { return { tag: "SansEvCloseNotify" }; }
+  export function SansEvKeyUpdate(updateReq: boolean): SansIoAppEv { return { tag: "SansEvKeyUpdate", updateReq }; }
+  export function SansEvFatalAlert(desc: bigint): SansIoAppEv { return { tag: "SansEvFatalAlert", desc }; }
+
+  /** Disjoint affine outcome for every core operation. */
+  export type SansIoStep = { tag: "SansStepOk"; ctx: SansIoCoreCtx; outBytes: string; ev: SansIoAppEv } | { tag: "SansStepDone"; ctx: SansIoCoreCtx; outBytes: string; peer: SansIoPeerInfo } | { tag: "SansStepRetry"; ctx: SansIoCoreCtx; code: string } | { tag: "SansStepFatal"; ctxId: bigint; code: string };
+  export function SansStepOk(ctx: SansIoCoreCtx, outBytes: string, ev: SansIoAppEv): SansIoStep { return { tag: "SansStepOk", ctx, outBytes, ev }; }
+  export function SansStepDone(ctx: SansIoCoreCtx, outBytes: string, peer: SansIoPeerInfo): SansIoStep { return { tag: "SansStepDone", ctx, outBytes, peer }; }
+  export function SansStepRetry(ctx: SansIoCoreCtx, code: string): SansIoStep { return { tag: "SansStepRetry", ctx, code }; }
+  export function SansStepFatal(ctxId: bigint, code: string): SansIoStep { return { tag: "SansStepFatal", ctxId, code }; }
+
+  /** Internal unpacked handshake progress blob (zero plaintext secret keys). */
+  export interface HsState {
+    readonly stage: bigint;
+    readonly kexHybrid: boolean;
+    readonly hsRxSeq: bigint;
+    readonly wrappedSec: string;
+    readonly transcript: string;
+    readonly fragBuf: string;
+    readonly alpn: string;
+    readonly certDers: readonly string[];
+    readonly cvPubkey: string;
+  }
+
+  /** Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes). */
+  export interface SlotBag {
+    readonly ctag: bigint;
+    readonly s0: bigint;
+    readonly s1: bigint;
+    readonly s2: bigint;
+    readonly s3: bigint;
+  }
+
+  /** Append a 16-bit big-endian unsigned integer to an affine strbuf. */
+  // local
+  /** @unique sb: !strbuf, -> !strbuf */
+  function pushU16Be(sb: Strbuf, v: bigint): Strbuf {
+    const s1: Strbuf = strbufPushByteBang(sb, ((v >> 8n) & 255n)); // !unique
+    return strbufPushByteBang(s1, (v & 255n));
+  }
+
+  /** Append a 24-bit big-endian unsigned integer to an affine strbuf. */
+  // local
+  /** @unique sb: !strbuf, -> !strbuf */
+  function pushU24Be(sb: Strbuf, v: bigint): Strbuf {
+    const s1: Strbuf = strbufPushByteBang(sb, ((v >> 16n) & 255n)); // !unique
+    const s2: Strbuf = strbufPushByteBang(s1, ((v >> 8n) & 255n)); // !unique
+    return strbufPushByteBang(s2, (v & 255n));
+  }
+
+  /** Append a 32-bit big-endian unsigned integer to an affine strbuf. */
+  // local
+  /** @unique sb: !strbuf, -> !strbuf */
+  function pushU32Be(sb: Strbuf, v: bigint): Strbuf {
+    const s1: Strbuf = strbufPushByteBang(sb, ((v >> 24n) & 255n)); // !unique
+    const s2: Strbuf = strbufPushByteBang(s1, ((v >> 16n) & 255n)); // !unique
+    const s3: Strbuf = strbufPushByteBang(s2, ((v >> 8n) & 255n)); // !unique
+    return strbufPushByteBang(s3, (v & 255n));
+  }
+
+  /** Append a 16-bit little-endian unsigned integer to an affine strbuf. */
+  // local
+  /** @unique sb: !strbuf, -> !strbuf */
+  function pushU16Le(sb: Strbuf, v: bigint): Strbuf {
+    const s1: Strbuf = strbufPushByteBang(sb, (v & 255n)); // !unique
+    return strbufPushByteBang(s1, ((v >> 8n) & 255n));
+  }
+
+  /** Append a 64-bit little-endian unsigned integer to an affine strbuf. */
+  // local
+  /** @unique sb: !strbuf, -> !strbuf */
+  function pushU64Le(sb: Strbuf, v: bigint): Strbuf {
+    const s1: Strbuf = strbufPushByteBang(sb, (v & 255n)); // !unique
+    const s2: Strbuf = strbufPushByteBang(s1, ((v >> 8n) & 255n)); // !unique
+    const s3: Strbuf = strbufPushByteBang(s2, ((v >> 16n) & 255n)); // !unique
+    const s4: Strbuf = strbufPushByteBang(s3, ((v >> 24n) & 255n)); // !unique
+    const s5: Strbuf = strbufPushByteBang(s4, ((v >> 32n) & 255n)); // !unique
+    const s6: Strbuf = strbufPushByteBang(s5, ((v >> 40n) & 255n)); // !unique
+    const s7: Strbuf = strbufPushByteBang(s6, ((v >> 48n) & 255n)); // !unique
+    return strbufPushByteBang(s7, ((v >> 56n) & 255n));
+  }
+
+  /** Decode an unsigned 32-bit big-endian integer from s at offset i. */
+  // local
+  function u32BeAt(s: string, i: bigint): bigint {
+    return (al_wrap((al_at(s, i) << 24n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 2n))) << 8n)) | al_at(s, al_wrap((i + 3n))))));
+  }
+
+  /** Append a 32-bit length-prefixed byte string to an affine strbuf. */
+  // local
+  /** @unique sb: !strbuf, -> !strbuf */
+  function pushLv32(sb: Strbuf, s: string): Strbuf {
+    const s1: Strbuf = pushU32Be(sb, al_len(s)); // !unique
+    return strbufPushStrBang(s1, s);
+  }
+
+  /** Read one 32-bit length-prefixed byte string from blob at off, returning (value . next-off). */
+  // local
+  function readLv32(blob: string, off: bigint): [string, bigint] | null {
+    const n = al_len(blob);
+    if ((al_wrap((off + 4n)) > n)) {
+      return null;
+    } else {
+      const l = u32BeAt(blob, off);
+      const st = al_wrap((off + 4n));
+      const en = al_wrap((st + l));
+      if (((l < 0n) || (en > n))) {
+        return null;
+      } else {
+        return cons(al_sub(blob, st, en), en);
+      }
+    }
+  }
+
+  /** Append a 64-bit big-endian integer (56-bit SecretSlot handle) to an affine strbuf. */
+  // local
+  /** @unique sb: !strbuf, -> !strbuf */
+  function pushU64Be(sb: Strbuf, v: bigint): Strbuf {
+    const s1: Strbuf = strbufPushByteBang(sb, ((v >> 56n) & 255n)); // !unique
+    const s2: Strbuf = strbufPushByteBang(s1, ((v >> 48n) & 255n)); // !unique
+    const s3: Strbuf = strbufPushByteBang(s2, ((v >> 40n) & 255n)); // !unique
+    const s4: Strbuf = strbufPushByteBang(s3, ((v >> 32n) & 255n)); // !unique
+    const s5: Strbuf = strbufPushByteBang(s4, ((v >> 24n) & 255n)); // !unique
+    const s6: Strbuf = strbufPushByteBang(s5, ((v >> 16n) & 255n)); // !unique
+    const s7: Strbuf = strbufPushByteBang(s6, ((v >> 8n) & 255n)); // !unique
+    return strbufPushByteBang(s7, (v & 255n));
+  }
+
+  /** Decode an unsigned 64-bit big-endian integer (56-bit SecretSlot handle) from s at offset i. */
+  // local
+  function u64BeAt(s: string, i: bigint): bigint {
+    const hi = u32BeAt(s, i);
+    const lo = u32BeAt(s, al_wrap((i + 4n)));
+    return (al_wrap((hi << 32n)) | lo);
+  }
+
+  /** Encode a 34-byte SlotBag header ('R' = READY or 'H' = handshake || ctag || 4 x u64_be handles). */
+  // local
+  function encodeSlotBag(tagByte: bigint, b: SlotBag): string {
+    const sb: Strbuf = strbufNew(34n); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, tagByte); // !unique
+    const sb_3: Strbuf = strbufPushByteBang(sb_2, (slotbagCtag(b) & 3n)); // !unique
+    const sb_4: Strbuf = pushU64Be(sb_3, slotbagS0(b)); // !unique
+    const sb_5: Strbuf = pushU64Be(sb_4, slotbagS1(b)); // !unique
+    const sb_6: Strbuf = pushU64Be(sb_5, slotbagS2(b)); // !unique
+    const sb_7: Strbuf = pushU64Be(sb_6, slotbagS3(b)); // !unique
+    return strbufToStr(sb_7);
+  }
+
+  /** Decode the 34-byte SlotBag prefix from hs-state when matching expected tag-byte (0 = accept 'R' or 'H'). */
+  // local
+  function decodeSlotBag(s: string, wantTag: bigint): SlotBag | null {
+    if ((al_len(s) < 34n)) {
+      return null;
+    } else {
+      const tb = al_at(s, 0n);
+      const ct = al_at(s, 1n);
+      if (((ct > 3n) ||
+        ((wantTag === 0n) && (!((tb === 82n) || (tb === 72n)))) ||
+        ((wantTag > 0n) && (!(tb === wantTag))))) {
+        return null;
+      } else {
+        return makeSlotbag(ct, u64BeAt(s, 2n), u64BeAt(s, 10n), u64BeAt(s, 18n), u64BeAt(s, 26n));
+      }
+    }
+  }
+
+  /** Map 2-bit cipher tag (1..3) to IANA TLS 1.3 cipher suite ID (4865..4867), else 0. */
+  // local
+  function ctagToCipher(ctag: bigint): bigint {
+    if ((ctag === 1n)) {
+      return sansioCsAes128Gcm();
+    } else if ((ctag === 2n)) {
+      return sansioCsAes256Gcm();
+    } else if ((ctag === 3n)) {
+      return sansioCsChacha20();
+    } else {
+      return 0n;
+    }
+  }
+
+  /** Map IANA TLS 1.3 cipher suite ID (4865..4867) to 2-bit cipher tag (1..3), else 0. */
+  // local
+  function cipherToCtag(cipher: bigint): bigint {
+    if ((cipher === sansioCsAes128Gcm())) {
+      return 1n;
+    } else if ((cipher === sansioCsAes256Gcm())) {
+      return 2n;
+    } else if ((cipher === sansioCsChacha20())) {
+      return 3n;
+    } else {
+      return 0n;
+    }
+  }
+
+  /** Map IANA cipher suite ID to SecretSlot HKDF hash algorithm ID (1=SHA-256, 2=SHA-384). */
+  // local
+  function cipherToHalg(cipher: bigint): bigint {
+    if ((cipher === sansioCsAes256Gcm())) {
+      return 2n;
+    } else {
+      return 1n;
+    }
+  }
+
+  /** Map IANA cipher suite ID to OsNet suite-id (1=GCM, 2=ChaCha20). */
+  // local
+  function cipherToSuiteId(cipher: bigint): bigint {
+    if ((cipher === sansioCsChacha20())) {
+      return sansioSuiteChacha();
+    } else {
+      return sansioSuiteGcm();
+    }
+  }
+
+  /** Map IANA cipher suite ID to its per-key AEAD sequence ceiling. */
+  // local
+  function cipherToAeadLimit(cipher: bigint): bigint {
+    if ((cipher === sansioCsChacha20())) {
+      return sansioLimitChacha();
+    } else {
+      return sansioLimitGcm();
+    }
+  }
+
+  /** Deterministically wipe all four SecretSlot handles in a SlotBag (idempotent on 0/already-wiped). */
+  // local
+  function wipeSlotBagBang(b: SlotBag): boolean {
+    return pqc.tlsSlotWipeAllBang(slotbagS0(b), slotbagS1(b), slotbagS2(b), slotbagS3(b));
+  }
+
+  /** Deterministically wipe every SecretSlot referenced by ctx (bag handles plus primary slot-handle). */
+  export function sansioWipeCtxSlotsBang(ctx: SansIoCoreCtx): boolean {
+    const sh = sansiocorectxSlotHandle(ctx);
+    const bag = decodeSlotBag(sansiocorectxHsState(ctx), 0n);
+    const _w1 = ((!(bag === null)) ? wipeSlotBagBang(bag) : true);
+    const _w2 = ((sh > 0n) ? secretSlotWipeBang(sh) : null);
+    return true;
+  }
+
+  /** Resolve IANA TLS 1.3 cipher suite ID from (suite-id, pair-slot-len) in READY mode (0 if invalid). */
+  // local
+  function readySlotCipher(suiteId: bigint, pairLen: bigint): bigint {
+    if (((suiteId === sansioSuiteGcm()) && (pairLen === 64n))) {
+      return sansioCsAes128Gcm();
+    } else if (((suiteId === sansioSuiteGcm()) && (pairLen === 96n))) {
+      return sansioCsAes256Gcm();
+    } else if (((suiteId === sansioSuiteChacha()) && (pairLen === 64n))) {
+      return sansioCsChacha20();
+    } else {
+      return 0n;
+    }
+  }
+
+  /** True iff ctx is live, post-Ready (epoch >= 1), hs-state == "", and its paired SecretSlot is live. */
+  export function sansioCtxSlotsLiveP(ctx: SansIoCoreCtx): boolean {
+    const sh = sansiocorectxSlotHandle(ctx);
+    return (
+      (!al_truthy(sansiocorectxWiped(ctx)))
+        ? (
+          (sansiocorectxEpoch(ctx) >= 1n)
+            ? (
+              al_equal(sansiocorectxHsState(ctx), "")
+                ? (
+                  (sh > 0n)
+                    ? (
+                      al_truthy(secretSlotLiveP(sh))
+                        ? al_bool((readySlotCipher(sansiocorectxSuiteId(ctx), secretSlotLen(sh)) > 0n))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /** Build a 5-byte RFC 8446 record header + payload (legacy_record_version = 0x0303 or 0x0301 for CH). */
+  export function sansioBuildRecord(recType: bigint, verLo: bigint, payload: string): string {
+    const plen = al_len(payload);
+    const sb: Strbuf = strbufNew(al_wrap((5n + plen))); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, (recType & 255n)); // !unique
+    const sb_3: Strbuf = strbufPushByteBang(sb_2, 3n); // !unique
+    const sb_4: Strbuf = strbufPushByteBang(sb_3, (verLo & 255n)); // !unique
+    const sb_5: Strbuf = pushU16Be(sb_4, plen); // !unique
+    const sb_6: Strbuf = strbufPushStrBang(sb_5, payload); // !unique
+    return strbufToStr(sb_6);
+  }
+
+  /** Build an RFC 8446 Section 7.1 HkdfLabel wire info string for secret-slot-hkdf-expand / -iv12. */
+  export function sansioHkdfLabel(outLen: bigint, label: string, context: string): string {
+    const full = ("tls13 " + label);
+    const sb: Strbuf = strbufNew(al_wrap((4n + al_wrap((al_len(full) + al_len(context)))))); // !unique
+    const sb_2: Strbuf = pushU16Be(sb, outLen); // !unique
+    const sb_3: Strbuf = strbufPushByteBang(sb_2, al_len(full)); // !unique
+    const sb_4: Strbuf = strbufPushStrBang(sb_3, full); // !unique
+    const sb_5: Strbuf = strbufPushByteBang(sb_4, al_len(context)); // !unique
+    const sb_6: Strbuf = strbufPushStrBang(sb_5, context); // !unique
+    return strbufToStr(sb_6);
+  }
+
+  /** Compute the 12-byte RFC 8446 Section 5.3 per-record AEAD nonce = iv XOR (0^4 || u64_be(seq)). */
+  export function sansioTlsNonce(iv: string, seq: bigint): string {
+    const sb: Strbuf = strbufNew(12n); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, al_at(iv, 0n)); // !unique
+    const sb_3: Strbuf = strbufPushByteBang(sb_2, al_at(iv, 1n)); // !unique
+    const sb_4: Strbuf = strbufPushByteBang(sb_3, al_at(iv, 2n)); // !unique
+    const sb_5: Strbuf = strbufPushByteBang(sb_4, al_at(iv, 3n)); // !unique
+    const sb_6: Strbuf = strbufPushByteBang(sb_5, (al_at(iv, 4n) ^ ((seq >> 56n) & 255n))); // !unique
+    const sb_7: Strbuf = strbufPushByteBang(sb_6, (al_at(iv, 5n) ^ ((seq >> 48n) & 255n))); // !unique
+    const sb_8: Strbuf = strbufPushByteBang(sb_7, (al_at(iv, 6n) ^ ((seq >> 40n) & 255n))); // !unique
+    const sb_9: Strbuf = strbufPushByteBang(sb_8, (al_at(iv, 7n) ^ ((seq >> 32n) & 255n))); // !unique
+    const sb_10: Strbuf = strbufPushByteBang(sb_9, (al_at(iv, 8n) ^ ((seq >> 24n) & 255n))); // !unique
+    const sb_11: Strbuf = strbufPushByteBang(sb_10, (al_at(iv, 9n) ^ ((seq >> 16n) & 255n))); // !unique
+    const sb_12: Strbuf = strbufPushByteBang(sb_11, (al_at(iv, 10n) ^ ((seq >> 8n) & 255n))); // !unique
+    const sb_13: Strbuf = strbufPushByteBang(sb_12, (al_at(iv, 11n) ^ (seq & 255n))); // !unique
+    return strbufToStr(sb_13);
+  }
+
+  /** Strip RFC 8446 Section 5.4 trailing zero padding from decrypted TLSInnerPlaintext; returns (ct . body). */
+  // local
+  function stripInnerLoop(inner: string, i: bigint): [bigint, string] | null {
+    if ((i < 0n)) {
+      return null;
+    } else if ((al_at(inner, i) === 0n)) {
+      return stripInnerLoop(inner, al_wrap((i - 1n)));
+    } else {
+      return cons(al_at(inner, i), al_sub(inner, 0n, i));
+    }
+  }
+
+  /** Parse decrypted TLSInnerPlaintext into (content-type . body) or nil if empty/all-zero. */
+  // local
+  function stripInner(inner: string): [bigint, string] | null {
+    if ((al_len(inner) === 0n)) {
+      return null;
+    } else {
+      return stripInnerLoop(inner, al_wrap((al_len(inner) - 1n)));
+    }
+  }
+
+  /** Derive a deterministic positive 52-bit session ctx-id from seed32 (zero secret exposure). */
+  // local
+  function seedToCtxId(seed32: string): bigint {
+    const d = sha256(("AOS-TLS13-CTXID-V1" + seed32));
+    const lo = u32BeAt(d, 0n);
+    const hi = (u32BeAt(d, 4n) & 1048575n);
+    const v = (al_wrap((hi << 32n)) | lo);
+    if ((v <= 0n)) {
+      return 1n;
+    } else {
+      return v;
+    }
+  }
+
+  /** Serialize list of certificate DER blobs as u16_be(count) || lv32(der_0) || ... */
+  // local
+  /** @unique sb: !strbuf */
+  function encodeDerListLoop(ders: readonly string[], sb: Strbuf): string {
+    if ((ders === null)) {
+      return strbufToStr(sb);
+    } else {
+      return encodeDerListLoop(tail(ders), pushLv32(sb, head(ders)));
+    }
+  }
+
+  /** Serialize list of certificate DER blobs into one length-prefixed binary blob. */
+  // local
+  function encodeDerList(ders: readonly string[]): string {
+    return encodeDerListLoop(ders, pushU16Be(strbufNew(64n), al_len(ders)));
+  }
+
+  /** Decode count length-prefixed DER blobs from blob starting at off. */
+  // local
+  function decodeDerListLoop(blob: string, off: bigint, rem: bigint, acc: readonly string[]): r.Result<readonly string[], string> {
+    if ((rem <= 0n)) {
+      if ((off === al_len(blob))) {
+        return r.ok(reverse(acc));
+      } else {
+        return r.err("ERR_STATE");
+      }
+    } else {
+      const pr = readLv32(blob, off);
+      if ((pr === null)) {
+        return r.err("ERR_STATE");
+      } else {
+        return decodeDerListLoop(blob, tail(pr), al_wrap((rem - 1n)), cons(head(pr), acc));
+      }
+    }
+  }
+
+  /** Decode an encoded DER certificate list blob. */
+  // local
+  function decodeDerList(blob: string): r.Result<readonly string[], string> {
+    if ((al_len(blob) < 2n)) {
+      return r.err("ERR_STATE");
+    } else {
+      return decodeDerListLoop(blob, 2n, tc.u16BeAt(blob, 0n), null);
+    }
+  }
+
+  /** Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake. */
+  // local
+  function encodeHsState(hs: HsState): string {
+    const cdBlob = encodeDerList(hsstateCertDers(hs));
+    const sb: Strbuf = strbufNew(256n); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, hsstateStage(hs)); // !unique
+    const sb_3: Strbuf = strbufPushByteBang(sb_2, (al_truthy(hsstateKexHybrid(hs)) ? 1n : 0n)); // !unique
+    const sb_4: Strbuf = pushU32Be(sb_3, hsstateHsRxSeq(hs)); // !unique
+    const sb_5: Strbuf = pushLv32(sb_4, hsstateWrappedSec(hs)); // !unique
+    const sb_6: Strbuf = pushLv32(sb_5, hsstateTranscript(hs)); // !unique
+    const sb_7: Strbuf = pushLv32(sb_6, hsstateFragBuf(hs)); // !unique
+    const sb_8: Strbuf = pushLv32(sb_7, hsstateAlpn(hs)); // !unique
+    const sb_9: Strbuf = pushLv32(sb_8, cdBlob); // !unique
+    const sb_10: Strbuf = pushLv32(sb_9, hsstateCvPubkey(hs)); // !unique
+    return strbufToStr(sb_10);
+  }
+
+  /** Encode 34-byte 'H' SlotBag + non-secret HsState into opaque hs-state string. */
+  // local
+  function encodeHsBlob(bag: SlotBag, hs: HsState): string {
+    return (encodeSlotBag(72n, bag) + encodeHsState(hs));
+  }
+
+  /** Decode opaque binary HsState string; returns nil on any truncation or framing error. */
+  // local
+  function decodeHsState(s: string): HsState | null {
+    if ((al_len(s) < 6n)) {
+      return null;
+    } else {
+      const stage = al_at(s, 0n);
+      const hyb = al_bool((al_at(s, 1n) === 1n));
+      const rxSeq = u32BeAt(s, 2n);
+      const p1 = readLv32(s, 6n);
+      if ((p1 === null)) {
+        return null;
+      } else {
+        const p2 = readLv32(s, tail(p1));
+        if ((p2 === null)) {
+          return null;
+        } else {
+          const p3 = readLv32(s, tail(p2));
+          if ((p3 === null)) {
+            return null;
+          } else {
+            const p4 = readLv32(s, tail(p3));
+            if ((p4 === null)) {
+              return null;
+            } else {
+              const p5 = readLv32(s, tail(p4));
+              if ((p5 === null)) {
+                return null;
+              } else {
+                const p6 = readLv32(s, tail(p5));
+                if (((p6 === null) || (!(tail(p6) === al_len(s))))) {
+                  return null;
+                } else {
+                  const __xar_m = decodeDerList(head(p5));
+                  if (false) {
+                    return null;
+                  }
+                  if (false) {
+                    return makeHsstate(stage, hyb, rxSeq, head(p1), head(p2), head(p3), head(p4), ders, head(p6));
+                  }
+                  return null;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Decode 34-byte 'H' SlotBag + HsState from ctx.hs-state; returns nil on any error. */
+  // local
+  function decodeHsBlob(s: string): [SlotBag, HsState] | null {
+    const bag = decodeSlotBag(s, 72n);
+    if ((bag === null)) {
+      return null;
+    } else {
+      const hs = decodeHsState(al_sub(s, 34n, al_len(s)));
+      if ((hs === null)) {
+        return null;
+      } else {
+        return cons(bag, hs);
+      }
+    }
+  }
+
+  /** Wrap a 4-byte RFC 8446 Handshake header (msg_type || u24_be(len)) around body. */
+  // local
+  function hsMsg(typ: bigint, body: string): string {
+    const sb: Strbuf = strbufNew(al_wrap((4n + al_len(body)))); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, (typ & 255n)); // !unique
+    const sb_3: Strbuf = pushU24Be(sb_2, al_len(body)); // !unique
+    const sb_4: Strbuf = strbufPushStrBang(sb_3, body); // !unique
+    return strbufToStr(sb_4);
+  }
+
+  /** Encode one TLS extension (u16_be(ext_type) || u16_be(len(body)) || body). */
+  // local
+  function tlsExt(typ: bigint, body: string): string {
+    const sb: Strbuf = strbufNew(al_wrap((4n + al_len(body)))); // !unique
+    const sb_2: Strbuf = pushU16Be(sb, typ); // !unique
+    const sb_3: Strbuf = pushU16Be(sb_2, al_len(body)); // !unique
+    const sb_4: Strbuf = strbufPushStrBang(sb_3, body); // !unique
+    return strbufToStr(sb_4);
+  }
+
+  /** True iff sni is non-empty and is a DNS hostname (not an IPv4/IPv6 literal, RFC 6066 §3). */
+  // local
+  function sniIsDnsP(sni: string): boolean {
+    if ((al_len(sni) === 0n)) {
+      return null;
+    } else {
+      const __xar_m = xext.x509ParseIpBytes(sni);
+      if (false) {
+        return null;
+      }
+      if (false) {
+        return true;
+      }
+      return null;
+    }
+  }
+
+  /** Build server_name (0x0000) extension for DNS hostname sni, or "" for empty/IP literal. */
+  // local
+  function buildSniExt(sni: string): string {
+    if ((!al_truthy(sniIsDnsP(sni)))) {
+      return "";
+    } else {
+      const hl = al_len(sni);
+      const sb: Strbuf = strbufNew(al_wrap((5n + hl))); // !unique
+      const sb_2: Strbuf = pushU16Be(sb, al_wrap((3n + hl))); // !unique
+      const sb_3: Strbuf = strbufPushByteBang(sb_2, 0n); // !unique
+      const sb_4: Strbuf = pushU16Be(sb_3, hl); // !unique
+      const sb_5: Strbuf = strbufPushStrBang(sb_4, sni); // !unique
+      return tlsExt(0n, strbufToStr(sb_5));
+    }
+  }
+
+  /** Build ALPN (0x0010) extension offering one protocol name, or "" when alpn is empty. */
+  // local
+  function buildAlpnExt(alpn: string): string {
+    const al = al_len(alpn);
+    if (((al <= 0n) || (al > 255n))) {
+      return "";
+    } else {
+      const sb: Strbuf = strbufNew(al_wrap((3n + al))); // !unique
+      const sb_2: Strbuf = pushU16Be(sb, al_wrap((1n + al))); // !unique
+      const sb_3: Strbuf = strbufPushByteBang(sb_2, al); // !unique
+      const sb_4: Strbuf = strbufPushStrBang(sb_3, alpn); // !unique
+      return tlsExt(16n, strbufToStr(sb_4));
+    }
+  }
+
+  /** Build signature_algorithms (0x000d) extension covering Ed25519, ECDSA, RSA-PSS, and ML-DSA. */
+  // local
+  function buildSigalgsExt(): string {
+    const sb: Strbuf = strbufNew(22n); // !unique
+    const sb_2: Strbuf = pushU16Be(sb, 20n); // !unique
+    const sb_3: Strbuf = pushU16Be(sb_2, 2055n); // !unique
+    const sb_4: Strbuf = pushU16Be(sb_3, 1027n); // !unique
+    const sb_5: Strbuf = pushU16Be(sb_4, 1283n); // !unique
+    const sb_6: Strbuf = pushU16Be(sb_5, 1539n); // !unique
+    const sb_7: Strbuf = pushU16Be(sb_6, 2052n); // !unique
+    const sb_8: Strbuf = pushU16Be(sb_7, 2053n); // !unique
+    const sb_9: Strbuf = pushU16Be(sb_8, 2054n); // !unique
+    const sb_10: Strbuf = pushU16Be(sb_9, 2308n); // !unique
+    const sb_11: Strbuf = pushU16Be(sb_10, 2309n); // !unique
+    const sb_12: Strbuf = pushU16Be(sb_11, 2310n); // !unique
+    return tlsExt(13n, strbufToStr(sb_12));
+  }
+
+  /** Encode one KeyShareEntry (u16_be(group) || u16_be(len) || key_exchange). */
+  // local
+  function encodeKeyShareEntry(grp: bigint, share: string): string {
+    const sb: Strbuf = strbufNew(al_wrap((4n + al_len(share)))); // !unique
+    const sb_2: Strbuf = pushU16Be(sb, grp); // !unique
+    const sb_3: Strbuf = pushU16Be(sb_2, al_len(share)); // !unique
+    const sb_4: Strbuf = strbufPushStrBang(sb_3, share); // !unique
+    return strbufToStr(sb_4);
+  }
+
+  /** Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed). */
+  // local
+  function buildClientHello(chRand: string, hybShare: string, xShare: string, kexPolicy: bigint, sni: string, alpn: string): string {
+    const groupsBody = (
+      (kexPolicy === 1n)
+        ? (() => {
+          const sb: Strbuf = strbufNew(4n); // !unique
+          const sb_2: Strbuf = pushU16Be(sb, 2n); // !unique
+          const sb_3: Strbuf = pushU16Be(sb_2, grpX25519Mlkem768()); // !unique
+          return strbufToStr(sb_3);
+        })()
+        : (() => {
+          const sb: Strbuf = strbufNew(6n); // !unique
+          const sb_2: Strbuf = pushU16Be(sb, 4n); // !unique
+          const sb_3: Strbuf = pushU16Be(sb_2, grpX25519Mlkem768()); // !unique
+          const sb_4: Strbuf = pushU16Be(sb_3, grpX25519()); // !unique
+          return strbufToStr(sb_4);
+        })()
+    );
+    const ksEntries = (
+      (kexPolicy === 1n)
+        ? encodeKeyShareEntry(grpX25519Mlkem768(), hybShare)
+        : (encodeKeyShareEntry(grpX25519Mlkem768(), hybShare) + encodeKeyShareEntry(grpX25519(), xShare))
+    );
+    const ksBody = (() => {
+      const sb: Strbuf = strbufNew(al_wrap((2n + al_len(ksEntries)))); // !unique
+      const sb_2: Strbuf = pushU16Be(sb, al_len(ksEntries)); // !unique
+      const sb_3: Strbuf = strbufPushStrBang(sb_2, ksEntries); // !unique
+      return strbufToStr(sb_3);
+    })();
+    const svBody = (() => {
+      const sb: Strbuf = strbufNew(3n); // !unique
+      const sb_2: Strbuf = strbufPushByteBang(sb, 2n); // !unique
+      const sb_3: Strbuf = strbufPushByteBang(sb_2, 3n); // !unique
+      const sb_4: Strbuf = strbufPushByteBang(sb_3, 4n); // !unique
+      return strbufToStr(sb_4);
+    })();
+    const exts = (buildSniExt(sni) + (tlsExt(43n, svBody) + (tlsExt(10n, groupsBody) + (tlsExt(51n, ksBody) + (buildSigalgsExt() + buildAlpnExt(alpn))))));
+    const sb: Strbuf = strbufNew(al_wrap((64n + al_len(exts)))); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, 3n); // !unique
+    const sb_3: Strbuf = strbufPushByteBang(sb_2, 3n); // !unique
+    const sb_4: Strbuf = strbufPushStrBang(sb_3, chRand); // !unique
+    const sb_5: Strbuf = strbufPushByteBang(sb_4, 0n); // !unique
+    const sb_6: Strbuf = pushU16Be(sb_5, 6n); // !unique
+    const sb_7: Strbuf = pushU16Be(sb_6, sansioCsAes128Gcm()); // !unique
+    const sb_8: Strbuf = pushU16Be(sb_7, sansioCsAes256Gcm()); // !unique
+    const sb_9: Strbuf = pushU16Be(sb_8, sansioCsChacha20()); // !unique
+    const sb_10: Strbuf = strbufPushByteBang(sb_9, 1n); // !unique
+    const sb_11: Strbuf = strbufPushByteBang(sb_10, 0n); // !unique
+    const sb_12: Strbuf = pushU16Be(sb_11, al_len(exts)); // !unique
+    const sb_13: Strbuf = strbufPushStrBang(sb_12, exts); // !unique
+    return hsMsg(1n, strbufToStr(sb_13));
+  }
+
+  /** Parse a length-prefixed TLS extension block starting at off into a map (rejects duplicates/truncation). */
+  // local
+  function parseExtsLoop(s: string, pos: bigint, end: bigint, acc: ReadonlyMap<bigint, string>): ReadonlyMap<bigint, string> | null {
+    if ((pos === end)) {
+      return acc;
+    } else if ((al_wrap((pos + 4n)) > end)) {
+      return null;
+    } else {
+      const et = tc.u16BeAt(s, pos);
+      const el = tc.u16BeAt(s, al_wrap((pos + 2n)));
+      const vs = al_wrap((pos + 4n));
+      const ve = al_wrap((vs + el));
+      if (((ve > end) || acc.has(et))) {
+        return null;
+      } else {
+        return parseExtsLoop(s, ve, end, mapPut(acc, et, al_sub(s, vs, ve)));
+      }
+    }
+  }
+
+  /** Parse u16_be(ext_len) || extensions filling exact remainder of s from off to len(s). */
+  // local
+  function parseExtsExact(s: string, off: bigint): ReadonlyMap<bigint, string> | null {
+    const n = al_len(s);
+    if ((al_wrap((off + 2n)) > n)) {
+      return null;
+    } else {
+      const el = tc.u16BeAt(s, off);
+      const st = al_wrap((off + 2n));
+      const en = al_wrap((st + el));
+      if ((!(en === n))) {
+        return null;
+      } else {
+        return parseExtsLoop(s, st, en, new Map());
+      }
+    }
+  }
+
+  /** RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel (32 bytes). */
+  // local
+  function hrrMagicRandom(): string {
+    const sb: Strbuf = strbufNew(32n); // !unique
+    const sb_2: Strbuf = pushU32Be(sb, 3475090804n); // !unique
+    const sb_3: Strbuf = pushU32Be(sb_2, 3852067089n); // !unique
+    const sb_4: Strbuf = pushU32Be(sb_3, 3189574658n); // !unique
+    const sb_5: Strbuf = pushU32Be(sb_4, 510048401n); // !unique
+    const sb_6: Strbuf = pushU32Be(sb_5, 3265368342n); // !unique
+    const sb_7: Strbuf = pushU32Be(sb_6, 2060159582n); // !unique
+    const sb_8: Strbuf = pushU32Be(sb_7, 127797730n); // !unique
+    const sb_9: Strbuf = pushU32Be(sb_8, 3366466460n); // !unique
+    return strbufToStr(sb_9);
+  }
+
+  /** True iff server_random carries RFC 8446 Section 4.1.3 HRR magic or TLS 1.1/1.2 downgrade sentinel. */
+  // local
+  function serverRandomBadP(rnd: string): boolean {
+    return (
+      al_bool((!(al_len(rnd) === 32n))) ||
+      (
+        al_equal(rnd, hrrMagicRandom()) ||
+        (
+          al_equal(al_sub(rnd, 24n, 31n), "DOWNGRD") &&
+          (al_bool((al_at(rnd, 31n) === 0n)) || al_bool((al_at(rnd, 31n) === 1n)))
+        )
+      )
+    );
+  }
+
+  /** Parsed ServerHello fields (cipher, named-group, peer key_exchange bytes). */
+  export interface ParsedSH {
+    readonly cipher: bigint;
+    readonly group: bigint;
+    readonly share: string;
+  }
+
+  /** Parse and strictly validate an RFC 8446 ServerHello handshake message against kex-policy. */
+  // local
+  function parseServerHello(msg: string, kexPolicy: bigint): ParsedSH | null {
+    const n = al_len(msg);
+    if (((n < 42n) ||
+      (!(al_at(msg, 0n) === 2n)) ||
+      (!(al_wrap((4n + tc.u24BeAt(msg, 1n))) === n)) ||
+      (!(al_at(msg, 4n) === 3n)) ||
+      (!(al_at(msg, 5n) === 3n)))) {
+      return null;
+    } else {
+      const rnd = al_sub(msg, 6n, 38n);
+      const sidLen = al_at(msg, 38n);
+      const csOff = al_wrap((39n + sidLen));
+      if ((al_truthy(serverRandomBadP(rnd)) || (!(sidLen === 0n)) || (al_wrap((csOff + 3n)) > n))) {
+        return null;
+      } else {
+        const cipher = tc.u16BeAt(msg, csOff);
+        const comp = al_at(msg, al_wrap((csOff + 2n)));
+        const exts = parseExtsExact(msg, al_wrap((csOff + 3n)));
+        if (((!(comp === 0n)) ||
+          (cipherToCtag(cipher) === 0n) ||
+          (exts === null) ||
+          (!(al_len(exts) === 2n)) ||
+          (!exts.has(43n)) ||
+          (!exts.has(51n)))) {
+          return null;
+        } else {
+          const sv = (exts.get(43n) ?? null);
+          const ks = (exts.get(51n) ?? null);
+          if (((!(al_len(sv) === 2n)) ||
+            (!(al_at(sv, 0n) === 3n)) ||
+            (!(al_at(sv, 1n) === 4n)) ||
+            (al_len(ks) < 4n))) {
+            return null;
+          } else {
+            const grp = tc.u16BeAt(ks, 0n);
+            const klen = tc.u16BeAt(ks, 2n);
+            const share = ((al_wrap((4n + klen)) === al_len(ks)) ? al_sub(ks, 4n, al_len(ks)) : "");
+            if (((grp === grpX25519Mlkem768()) && (klen === 1120n) && (al_len(share) === 1120n))) {
+              return makeParsedsh(cipher, grp, share);
+            } else if (((kexPolicy === 0n) && (grp === grpX25519()) && (klen === 32n) && (al_len(share) === 32n))) {
+              return makeParsedsh(cipher, grp, share);
+            } else {
+              return null;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Parse EncryptedExtensions (msg_type = 8), returning selected ALPN ("" when absent) or nil on violation. */
+  // local
+  function parseEncryptedExts(msg: string, offeredAlpn: string): string | null {
+    const n = al_len(msg);
+    if (((n < 6n) || (!(al_at(msg, 0n) === 8n)) || (!(al_wrap((4n + tc.u24BeAt(msg, 1n))) === n)))) {
+      return null;
+    } else {
+      const exts = parseExtsExact(msg, 4n);
+      if ((exts === null)) {
+        return null;
+      } else {
+        const hasSni = al_bool(exts.has(0n));
+        const hasGrp = al_bool(exts.has(10n));
+        const hasAlpn = al_bool(exts.has(16n));
+        const expectedN = al_wrap(((al_truthy(hasSni) ? 1n : 0n) + al_wrap(((al_truthy(hasGrp) ? 1n : 0n) + (al_truthy(hasAlpn) ? 1n : 0n)))));
+        const sniOk = (al_bool((!al_truthy(hasSni))) || al_equal((exts.get(0n) ?? null), ""));
+        const grpOk = (
+          (!al_truthy(hasGrp))
+            ? true
+            : (() => {
+              const g = (exts.get(10n) ?? null);
+              const gl = al_len(g);
+              return (
+                al_bool((gl >= 4n)) &&
+                (al_bool(((gl & 1n) === 0n)) && al_bool((tc.u16BeAt(g, 0n) === al_wrap((gl - 2n)))))
+              );
+            })()
+        );
+        if (((!(al_len(exts) === expectedN)) || (!al_truthy(sniOk)) || (!al_truthy(grpOk)))) {
+          return null;
+        } else if ((!al_truthy(hasAlpn))) {
+          return "";
+        } else {
+          const ab = (exts.get(16n) ?? null);
+          const an = al_len(ab);
+          if (((an < 4n) || (!(tc.u16BeAt(ab, 0n) === al_wrap((an - 2n)))))) {
+            return null;
+          } else {
+            const nl = al_at(ab, 2n);
+            if (((nl <= 0n) || (!(al_wrap((3n + nl)) === an)))) {
+              return null;
+            } else {
+              const sel = al_sub(ab, 3n, an);
+              if (((al_len(offeredAlpn) > 0n) && al_equal(sel, offeredAlpn))) {
+                return sel;
+              } else {
+                return null;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Parse RFC 8446 Section 4.4.2 certificate_list entries, enforcing count, byte cap, and empty cert exts. */
+  // local
+  function parseCertEntries(s: string, pos: bigint, end: bigint, cnt: bigint, tot: bigint, acc: readonly string[]): readonly string[] | null {
+    if ((pos === end)) {
+      if ((acc === null)) {
+        return null;
+      } else {
+        return reverse(acc);
+      }
+    } else if (((cnt >= maxClassicalCerts()) || (al_wrap((pos + 3n)) > end))) {
+      return null;
+    } else {
+      const clen = tc.u24BeAt(s, pos);
+      const cs = al_wrap((pos + 3n));
+      const ce = al_wrap((cs + clen));
+      if (((clen <= 0n) || (al_wrap((ce + 2n)) > end) || (al_wrap((tot + clen)) > maxCertChainBytes()))) {
+        return null;
+      } else {
+        const extLen = tc.u16BeAt(s, ce);
+        if ((!(extLen === 0n))) {
+          return null;
+        } else {
+          return parseCertEntries(s, al_wrap((ce + 2n)), end, al_wrap((cnt + 1n)), al_wrap((tot + clen)), cons(al_sub(s, cs, ce), acc));
+        }
+      }
+    }
+  }
+
+  /** Parse an RFC 8446 Certificate message (msg_type = 11), returning non-empty DER list or nil. */
+  // local
+  function parseCertMsg(msg: string): readonly string[] | null {
+    const n = al_len(msg);
+    if (((n < 8n) ||
+      (!(al_at(msg, 0n) === 11n)) ||
+      (!(al_wrap((4n + tc.u24BeAt(msg, 1n))) === n)) ||
+      (!(al_at(msg, 4n) === 0n)))) {
+      return null;
+    } else {
+      const listLen = tc.u24BeAt(msg, 5n);
+      if (((listLen <= 0n) || (!(al_wrap((8n + listLen)) === n)))) {
+        return null;
+      } else {
+        return parseCertEntries(msg, 8n, n, 0n, 0n, null);
+      }
+    }
+  }
+
+  /** Parse an RFC 8446 CertificateVerify message (msg_type = 15), returning (scheme . sig) or nil. */
+  // local
+  function parseCertVerifyMsg(msg: string): [bigint, string] | null {
+    const n = al_len(msg);
+    if (((n < 8n) || (!(al_at(msg, 0n) === 15n)) || (!(al_wrap((4n + tc.u24BeAt(msg, 1n))) === n)))) {
+      return null;
+    } else {
+      const scheme = tc.u16BeAt(msg, 4n);
+      const slen = tc.u16BeAt(msg, 6n);
+      if (((slen <= 0n) || (!(al_wrap((8n + slen)) === n)))) {
+        return null;
+      } else {
+        return cons(scheme, al_sub(msg, 8n, n));
+      }
+    }
+  }
+
+  /** Convert a positive BigInt RSA modulus to canonical big-endian bytes of exact width ceil(bits/8). */
+  // local
+  function rsaModulusBytes(n: bigint, bits: bigint): string | null {
+    const w = (al_wrap((bits + 7n)) >> 3n);
+    if ((w <= 0n)) {
+      return null;
+    } else {
+      const __xar_m = xc.uintToBytesBe(n, w);
+      if (false) {
+        return b;
+      }
+      if (false) {
+        return null;
+      }
+      return null;
+    }
+  }
+
+  /** Extract canonical AOSN1-PK-V1 (kind-str, raw-key-bytes, exponent) from an X509PublicKey. */
+  // local
+  function spkiPinTuple(pub: xext.X509publickey): [string, string, bigint] | null {
+    const __xar_m = pub;
+    if (false) {
+      if ((al_len(k) === 32n)) {
+        return ["ed25519", k, 0n];
+      } else {
+        return null;
+      }
+    }
+    if (false) {
+      if ((al_eq(curve, sym("p256")) && (al_len(pt) === 65n))) {
+        return ["p256", pt, 0n];
+      } else {
+        return null;
+      }
+    }
+    if (false) {
+      if (((e < 3n) || (e > 4294967295n))) {
+        return null;
+      } else {
+        const ei = f64ToInt(f64(e));
+        const nb = rsaModulusBytes(n, bits);
+        if (((nb === null) || ((ei & 1n) === 0n))) {
+          return null;
+        } else {
+          return ["rsa", nb, ei];
+        }
+      }
+    }
+    if (false) {
+      if (((e < 3n) || (e > 4294967295n))) {
+        return null;
+      } else {
+        const ei = f64ToInt(f64(e));
+        const nb = rsaModulusBytes(n, bits);
+        if (((nb === null) || ((ei & 1n) === 0n))) {
+          return null;
+        } else {
+          return ["rsa", nb, ei];
+        }
+      }
+    }
+    if (false) {
+      const ks = ((lvl === 44n) ? "mldsa44" : ((lvl === 65n) ? "mldsa65" : ((lvl === 87n) ? "mldsa87" : "")));
+      if (((al_len(ks) > 0n) && (al_len(k) === xpqc.mldsaPkLen(lvl)))) {
+        return [ks, k, 0n];
+      } else {
+        return null;
+      }
+    }
+    if (false) {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * Compute exact AOSN1-PK-V1 32-byte key pin matching os_net_tls_host:
+   * SHA-256("AOSN1-PK-V1" || u16_le(len(kind)) || kind || u16_le(len(key)) || key || u64_le(exp)).
+   */
+  export function sansioX509PubkeyPin(pub: xext.X509publickey): r.Result<string, string> {
+    const tup = spkiPinTuple(pub);
+    if ((tup === null)) {
+      return r.err("ERR_ARG");
+    } else {
+      const ks = al_at(tup, 0n);
+      const kb = al_at(tup, 1n);
+      const exp = al_at(tup, 2n);
+      const sb: Strbuf = strbufNew(al_wrap((23n + al_wrap((al_len(ks) + al_len(kb)))))); // !unique
+      const sb_2: Strbuf = strbufPushStrBang(sb, "AOSN1-PK-V1"); // !unique
+      const sb_3: Strbuf = pushU16Le(sb_2, al_len(ks)); // !unique
+      const sb_4: Strbuf = strbufPushStrBang(sb_3, ks); // !unique
+      const sb_5: Strbuf = pushU16Le(sb_4, al_len(kb)); // !unique
+      const sb_6: Strbuf = strbufPushStrBang(sb_5, kb); // !unique
+      const sb_7: Strbuf = pushU64Le(sb_6, exp); // !unique
+      return r.ok(sha256(strbufToStr(sb_7)));
+    }
+  }
+
+  /** Return non-empty canonical leaf public key bytes for K15 consistency checks. */
+  // local
+  function spkiCanonicalBytes(pub: xext.X509publickey): string {
+    const __xar_m = pub;
+    if (false) {
+      return k;
+    }
+    if (false) {
+      return pt;
+    }
+    if (false) {
+      const nb = rsaModulusBytes(n, bits);
+      if ((nb === null)) {
+        return "";
+      } else {
+        return nb;
+      }
+    }
+    if (false) {
+      const nb = rsaModulusBytes(n, bits);
+      if ((nb === null)) {
+        return "";
+      } else {
+        return nb;
+      }
+    }
+    if (false) {
+      return k;
+    }
+    if (false) {
+      return "";
+    }
+    return null;
+  }
+
+  /** Check whether 32-byte pin matches any 32-byte entry in pins using constant-time equality. */
+  // local
+  function pinMatchesAnyP(pin: string, pins: readonly string[]): boolean {
+    if ((pins === null)) {
+      return null;
+    } else if (((al_len(pin) === 32n) &&
+      (al_len(head(pins)) === 32n) &&
+      al_truthy(tc.bytesCtEq(pin, head(pins))))) {
+      return true;
+    } else {
+      return pinMatchesAnyP(pin, tail(pins));
+    }
+  }
+
+  /** Verify RFC 8446 Section 4.4.3 server CertificateVerify signature with strict key-type & curve binding. */
+  // local
+  function verifyServerCv(scheme: bigint, sig: string, pub: xext.X509publickey, thCert: string): boolean {
+    const cvMsg = ("                                                                " + ("TLS 1.3, server CertificateVerify" + (bytesByte(0n) + thCert)));
+    const salg = ((scheme === 2055n) ? xext.makeSigalg("", sym("ed25519"), null) : ((scheme === 1027n) ? xext.makeSigalg("", sym("ecdsa-sha256"), null) : ((scheme === 1283n) ? xext.makeSigalg("", sym("ecdsa-sha384"), null) : ((scheme === 1539n) ? xext.makeSigalg("", sym("ecdsa-sha512"), null) : ((scheme === 2052n) ? xext.makeSigalg("", sym("rsa-pss"), xext.makePssparams(sym("sha256"), sym("sha256"), 32n)) : ((scheme === 2053n) ? xext.makeSigalg("", sym("rsa-pss"), xext.makePssparams(sym("sha384"), sym("sha384"), 48n)) : ((scheme === 2054n) ? xext.makeSigalg("", sym("rsa-pss"), xext.makePssparams(sym("sha512"), sym("sha512"), 64n)) : ((scheme === 2308n) ? xext.makeSigalg("", sym("mldsa44"), null) : ((scheme === 2309n) ? xext.makeSigalg("", sym("mldsa65"), null) : ((scheme === 2310n) ? xext.makeSigalg("", sym("mldsa87"), null) : null))))))))));
+    const curveOk = (() => {
+      const __xar_m = pub;
+      if (false) {
+        if ((scheme === 1027n)) {
+          return al_eq(curve, sym("p256"));
+        } else if ((scheme === 1283n)) {
+          return al_eq(curve, sym("p384"));
+        } else if ((scheme === 1539n)) {
+          return al_eq(curve, sym("p521"));
+        } else {
+          return null;
+        }
+      }
+      return true;
+    })();
+    if (((salg === null) || (!al_truthy(curveOk)))) {
+      return null;
+    } else {
+      const __xar_m = xver.x509VerifySignature(cvMsg, salg, sig, pub, 2048n, null);
+      if (false) {
+        return ok;
+      }
+      if (false) {
+        return null;
+      }
+      return null;
+    }
+  }
+
+  /** Parse a list of raw DER certificates strictly via lib/x509.aln, capping Unix timestamps at RFC 5280 year 9999. */
+  // local
+  /** @ensures al_truthy([xext.x509cert]) */
+  function parseDerCertsLoop(ders: readonly string[], acc: readonly xext.X509cert[]): P {
+    if ((ders === null)) {
+      return reverse(acc);
+    } else {
+      const __xar_m = x509.x509ParseDer(head(ders));
+      if (false) {
+        return null;
+      }
+      if (false) {
+        const nb = xext.x509certNotBeforeUnix(cert);
+        const na = xext.x509certNotAfterUnix(cert);
+        if (((nb < 0n) || (na < 0n) || (nb > na) || (nb > 253402300799n) || (na > 253402300799n))) {
+          return null;
+        } else {
+          return parseDerCertsLoop(tail(ders), cons(cert, acc));
+        }
+      }
+      return null;
+    }
+  }
+
+  /** True iff any certificate in cs uses an ML-DSA public key (triggers 2-cert PQC chain cap). */
+  // local
+  function anyMldsaCertP(cs: readonly xext.X509cert[]): boolean {
+    if ((cs === null)) {
+      return null;
+    } else {
+      const isPq = (() => {
+        const __xar_m = xext.x509certSpki(head(cs));
+        if (false) {
+          return true;
+        }
+        return null;
+      })();
+      if (al_truthy(isPq)) {
+        return true;
+      } else {
+        return anyMldsaCertP(tail(cs));
+      }
+    }
+  }
+
+  /** Sum raw DER byte lengths across a list of DER strings. */
+  // local
+  function sumDerBytes(ders: readonly string[], acc: bigint): bigint {
+    if ((ders === null)) {
+      return acc;
+    } else {
+      return sumDerBytes(tail(ders), al_wrap((acc + al_len(head(ders)))));
+    }
+  }
+
+  /** Project (not-before-ms . not-after-ms) bounds for every certificate in a list. */
+  // local
+  function certsToBoundsMs(cs: readonly xext.X509cert[], acc: readonly [bigint, bigint][]): readonly [bigint, bigint][] {
+    if ((cs === null)) {
+      return reverse(acc);
+    } else {
+      const c0 = head(cs);
+      const nb = al_wrap((xext.x509certNotBeforeUnix(c0) * 1000n));
+      const na = al_wrap((xext.x509certNotAfterUnix(c0) * 1000n));
+      return certsToBoundsMs(tail(cs), cons(cons(nb, na), acc));
+    }
+  }
+
+  /** Verify that whole interval [lo-ms, hi-ms] lies inside [nb-ms, na-ms] for every pair in bounds. */
+  // local
+  function boundsCoverIntervalP(bounds: readonly [bigint, bigint][], loMs: bigint, hiMs: bigint): boolean {
+    if ((bounds === null)) {
+      return true;
+    } else if (((loMs < head(bounds)[0]) || (hiMs > head(bounds)[1]))) {
+      return null;
+    } else {
+      return boundsCoverIntervalP(tail(bounds), loMs, hiMs);
+    }
+  }
+
+  /** Evaluate full peer certificate, SAN, PIN, and whole-interval [lo-ms, hi-ms] CA chain verification. */
+  // local
+  function evaluatePeerInfo(cfg: SansIoCfg, hs: HsState, cipher: bigint, tq: bigint, loMs: bigint, hiMs: bigint): r.Result<SansIoPeerInfo, string> {
+    const ders = hsstateCertDers(hs);
+    const certs = parseDerCertsLoop(ders, null);
+    if (((certs === null) || (al_truthy(anyMldsaCertP(certs)) && (al_len(certs) > maxPqcCerts())))) {
+      return r.err("ERR_NET_PROTO");
+    } else {
+      const leaf = head(certs);
+      const inters = tail(certs);
+      const pub = xext.x509certSpki(leaf);
+      const leafPk = spkiCanonicalBytes(pub);
+      const cvPk = hsstateCvPubkey(hs);
+      const san = xext.x509extensionsSan(xext.x509certExtensions(leaf));
+      const sni = sansiocfgSni(cfg);
+      const sanOk = (
+        (al_len(sni) > 0n)
+          ? (() => {
+            const __xar_m = xext.x509VerifyHost(leaf, sni, true);
+            if (false) {
+              return b;
+            }
+            if (false) {
+              return null;
+            }
+            return null;
+          })()
+          : null
+      );
+      const pinOk = (() => {
+        const __xar_m = sansioX509PubkeyPin(pub);
+        if (false) {
+          return pinMatchesAnyP(lpin, sansiocfgPins(cfg));
+        }
+        if (false) {
+          return null;
+        }
+        return null;
+      })();
+      const mode = sansiocfgTlsMode(cfg);
+      const totBytes = sumDerBytes(ders, 0n);
+      const aeadLim = cipherToAeadLimit(cipher);
+      if (((al_len(leafPk) === 0n) || (!(al_equal(leafPk, cvPk))))) {
+        return r.err("ERR_NET_PROTO");
+      } else if ((mode === 3n)) {
+        if ((!al_truthy(pinOk))) {
+          return r.err("ERR_NET_PROTO");
+        } else {
+          const cbounds = certsToBoundsMs(certs, null);
+          return r.ok(
+            makeSansiopeerinfo(
+              leafPk,
+              cvPk,
+              xext.subjectaltnameDnsNames(san),
+              xext.subjectaltnameIpStrings(san),
+              sanOk,
+              null,
+              true,
+              hsstateKexHybrid(hs),
+              hsstateAlpn(hs),
+              al_wrap((xext.x509certNotBeforeUnix(leaf) * 1000n)),
+              al_wrap((xext.x509certNotAfterUnix(leaf) * 1000n)),
+              al_len(certs),
+              totBytes,
+              cbounds,
+              aeadLim
+            )
+          );
+        }
+      } else if (((mode === 1n) || (mode === 2n))) {
+        if (((!(tq === 3n)) || (loMs < 0n) || (loMs > hiMs))) {
+          return r.err("ERR_STATE");
+        } else {
+          const roots = parseDerCertsLoop(sansiocfgCaDers(cfg), null);
+          if ((roots === null)) {
+            return r.err("ERR_ARG");
+          } else {
+            const loS = al_wrap(al_div(loMs, 1000n));
+            const hiS = al_wrap(al_div(al_wrap((hiMs + 999n)), 1000n));
+            const hOpt = ((al_len(sni) > 0n) ? sni : null);
+            const optsLo = xver.verifyoptsWithMinRsaBits(
+              xver.verifyoptsWithStrictSan(
+                xver.verifyoptsWithEku(
+                  xver.verifyoptsWithHostname(xver.x509VerifyOpts(loS), hOpt),
+                  xext.oidEkuServerAuth()
+                ),
+                true
+              ),
+              2048n
+            );
+            const optsHi = xver.verifyoptsWithMinRsaBits(
+              xver.verifyoptsWithStrictSan(
+                xver.verifyoptsWithEku(
+                  xver.verifyoptsWithHostname(xver.x509VerifyOpts(hiS), hOpt),
+                  xext.oidEkuServerAuth()
+                ),
+                true
+              ),
+              2048n
+            );
+            const rLo = xver.x509VerifyChain(leaf, inters, roots, optsLo);
+            const rHi = xver.x509VerifyChain(leaf, inters, roots, optsHi);
+            const __xar_m = rLo;
+            if (false) {
+              return r.err("ERR_NET_PROTO");
+            }
+            if (false) {
+              const __xar_m_2 = rHi;
+              if (false) {
+                return r.err("ERR_NET_PROTO");
+              }
+              if (false) {
+                const vchain = xver.verifyresultChain(vrLo);
+                const vbounds = certsToBoundsMs(vchain, null);
+                if ((!(al_truthy(boundsCoverIntervalP(vbounds, loMs, hiMs))))) {
+                  return r.err("ERR_STATE");
+                } else if (((mode === 2n) && (!al_truthy(pinOk)))) {
+                  return r.err("ERR_NET_PROTO");
+                } else if ((!al_truthy(sanOk))) {
+                  return r.err("ERR_NET_PROTO");
+                } else {
+                  return r.ok(
+                    makeSansiopeerinfo(
+                      leafPk,
+                      cvPk,
+                      xext.subjectaltnameDnsNames(san),
+                      xext.subjectaltnameIpStrings(san),
+                      true,
+                      true,
+                      pinOk,
+                      hsstateKexHybrid(hs),
+                      hsstateAlpn(hs),
+                      al_wrap((xext.x509certNotBeforeUnix(leaf) * 1000n)),
+                      al_wrap((xext.x509certNotAfterUnix(leaf) * 1000n)),
+                      al_len(vchain),
+                      totBytes,
+                      vbounds,
+                      aeadLim
+                    )
+                  );
+                }
+              }
+              return null;
+            }
+            return null;
+          }
+        }
+      } else {
+        return r.err("ERR_ARG");
+      }
+    }
+  }
+
+  /** Constant domain-separated 12-byte nonce for single-use ephemeral seed wrapping in SecretSlot. */
+  // local
+  function ephWrapNonce(): string {
+    return "AOS-EPH-N12!";
+  }
+
+  /** Constant domain-separated AAD for single-use ephemeral seed wrapping in SecretSlot. */
+  // local
+  function ephWrapAad(): string {
+    return "AOS-TLS13-EPH-SEED-V1";
+  }
+
+  /** Constant domain-separated 12-byte nonce for single-use c_hs_traffic wrapping in SecretSlot. */
+  // local
+  function cfWrapNonce(): string {
+    return "AOS-CFW-N12!";
+  }
+
+  /** Constant domain-separated AAD for single-use c_hs_traffic wrapping in SecretSlot. */
+  // local
+  function cfWrapAad(): string {
+    return "AOS-TLS13-CF-WRAP-V1";
+  }
+
+  /** Derive ephemeral X25519 scalar (32 B), ML-KEM-768 seed (64 B), and CH random (32 B) from seed32. */
+  // local
+  function deriveEphMaterials(seed32: string): [string, string, string] {
+    return [
+      tc.hkdfExpandLabelH(32n, seed32, "alien x25519 sk", "", 32n),
+      tc.hkdfExpandLabelH(32n, seed32, "alien mlkem seed", "", 64n),
+      tc.hkdfExpandLabelH(32n, seed32, "alien ch random", "", 32n)
+    ];
+  }
+
+  /**
+   * Initialize a new sans-I/O client context from cfg and 32 B seed32, returning (ctx . ch-wire-record).
+   * Wraps seed32 under a fresh locked SecretSlot key so zero plaintext secrets reside in hs-state.
+   */
+  export function sansioInitCh(cfg: SansIoCfg, seed32: string, outCap: bigint): r.Result<[SansIoCoreCtx, string], string> {
+    if ((!(al_len(seed32) === 32n))) {
+      return r.err("ERR_ENTROPY");
+    } else {
+      const mats = deriveEphMaterials(seed32);
+      const xSk = al_at(mats, 0n);
+      const mlSeed = al_at(mats, 1n);
+      const chRand = al_at(mats, 2n);
+      const kexPol = sansiocfgKexPolicy(cfg);
+      const hybR = kem.x25519Mlkem768ClientShare(mlSeed, xSk);
+      const xR = c.x25519Base(xSk);
+      const __xar_m = hybR;
+      if (false) {
+        return r.err("ERR_STATE");
+      }
+      if (false) {
+        const __xar_m_2 = xR;
+        if (false) {
+          return r.err("ERR_STATE");
+        }
+        if (false) {
+          const chMsg = buildClientHello(chRand, hybShare, xPub, kexPol, sansiocfgSni(cfg), sansiocfgAlpn(cfg));
+          const chRec = sansioBuildRecord(22n, 1n, chMsg);
+          if ((outCap < al_len(chRec))) {
+            return r.err("ERR_SIZE");
+          } else {
+            const wrapKey = sha256(("AOS-TLS13-SANSIO-EPH-WRAP-V1" + seed32));
+            const ephSlot = secretSlotFromBytes(wrapKey);
+            const wrapped = ((ephSlot > 0n) ? secretSlotAeadSeal(3n, ephSlot, ephWrapNonce(), ephWrapAad(), seed32) : "");
+            if (((ephSlot <= 0n) || (!(al_len(wrapped) === 48n)))) {
+              if ((ephSlot > 0n)) {
+                secretSlotWipeBang(ephSlot);
+              }
+              return r.err("ERR_STATE");
+            } else {
+              const cid = seedToCtxId(seed32);
+              const bag0 = makeSlotbag(0n, ephSlot, 0n, 0n, 0n);
+              const hs0 = makeHsstate(sansioStageChSent(), null, 0n, wrapped, chMsg, "", "", null, "");
+              const ctx0 = makeSansiocorectx(
+                cid,
+                0n,
+                0n,
+                0n,
+                sansioLimitGcm(),
+                sansioSuiteGcm(),
+                null,
+                ephSlot,
+                encodeHsBlob(bag0, hs0)
+              );
+              return r.ok(cons(ctx0, chRec));
+            }
+          }
+        }
+        return null;
+      }
+      return null;
+    }
+  }
+
+  /** Compute KEX shared secret (X25519MLKEM768 or X25519) from unwrapped seed32 and ServerHello share. */
+  // local
+  function computeKexShared(seed32: string, grp: bigint, peerShare: string): r.Result<string, string> {
+    {
+      // with-arena
+      const mats = deriveEphMaterials(seed32);
+      const xSk = al_at(mats, 0n);
+      const mlSeed = al_at(mats, 1n);
+      if ((grp === grpX25519Mlkem768())) {
+        return kem.x25519Mlkem768ClientDecaps(mlSeed, xSk, peerShare);
+      } else {
+        return c.x25519(xSk, peerShare);
+      }
+    }
+  }
+
+  /** Process a plaintext ServerHello record (type 22) in stage CH_SENT, installing handshake SecretSlots. */
+  // local
+  function stepServerHello(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, rec: string): SansIoStep {
+    const cid = sansiocorectxCtxId(ctx);
+    const ephSlot = slotbagS0(bag0);
+    const failBang = ((code: string): SansIoStep => {
+      wipeSlotBagBang(bag0);
+      return SansStepFatal(cid, code);
+    });
+    if (((al_len(rec) < 5n) ||
+      (!(al_at(rec, 0n) === 22n)) ||
+      (!(al_at(rec, 1n) === 3n)) ||
+      (!(al_at(rec, 2n) === 3n)) ||
+      (!(al_wrap((5n + tc.u16BeAt(rec, 3n))) === al_len(rec))) ||
+      (ephSlot <= 0n) ||
+      (!al_truthy(secretSlotLiveP(ephSlot))) ||
+      (!(al_len(hsstateWrappedSec(hs)) === 48n)))) {
+      return failBang("ERR_NET_PROTO");
+    } else {
+      const shMsg = al_sub(rec, 5n, al_len(rec));
+      const psh = parseServerHello(shMsg, sansiocfgKexPolicy(cfg));
+      if ((psh === null)) {
+        return failBang("ERR_NET_PROTO");
+      } else {
+        const seedOpt = secretSlotAeadOpen(3n, ephSlot, ephWrapNonce(), ephWrapAad(), hsstateWrappedSec(hs));
+        secretSlotWipeBang(ephSlot);
+        if (((seedOpt === null) || (!(al_len(seedOpt) === 32n)))) {
+          return SansStepFatal(cid, "ERR_STATE");
+        } else {
+          const __xar_m = computeKexShared(seedOpt, parsedshGroup(psh), parsedshShare(psh));
+          if (false) {
+            return SansStepFatal(cid, "ERR_NET_PROTO");
+          }
+          if (false) {
+            const cipher = parsedshCipher(psh);
+            const ctag = cipherToCtag(cipher);
+            const hl = tc.tlsCipherHashLen(cipher);
+            const halg = cipherToHalg(cipher);
+            const kl = ((cipher === sansioCsAes128Gcm()) ? 16n : 32n);
+            const tr1 = (hsstateTranscript(hs) + shMsg);
+            const slotsAndWrap = (() => {
+              const thSh = tc.tlsHash(hl, tr1);
+              const emptyH = tc.tlsHash(hl, "");
+              const z = tc.zeroBytes(hl);
+              const early = tc.hkdfExtractH(hl, z, z);
+              const dEarly = tc.hkdfExpandLabelH(hl, early, "derived", emptyH, hl);
+              const hsSec = tc.hkdfExtractH(hl, dEarly, shared);
+              const cHs = tc.hkdfExpandLabelH(hl, hsSec, "c hs traffic", thSh, hl);
+              const sHs = tc.hkdfExpandLabelH(hl, hsSec, "s hs traffic", thSh, hl);
+              const dHs = tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl);
+              const master = tc.hkdfExtractH(hl, dHs, z);
+              const cfWrapK = tc.hkdfExpandLabelH(hl, cHs, "alien cf wrap", "", 32n);
+              const sMaster = secretSlotFromBytes(master);
+              const sCfw = secretSlotFromBytes(cfWrapK);
+              const sShs = secretSlotFromBytes(sHs);
+              const sShk = ((sShs > 0n) ? secretSlotHkdfExpand(halg, sShs, sansioHkdfLabel(kl, "key", ""), kl) : 0n);
+              const wchs = ((sCfw > 0n) ? secretSlotAeadSeal(3n, sCfw, cfWrapNonce(), cfWrapAad(), cHs) : "");
+              return cons(makeSlotbag(ctag, sMaster, sCfw, sShs, sShk), wchs);
+            })();
+            const bag1 = head(slotsAndWrap);
+            const wrappedChs = tail(slotsAndWrap);
+            if (((slotbagS0(bag1) <= 0n) ||
+              (slotbagS1(bag1) <= 0n) ||
+              (slotbagS2(bag1) <= 0n) ||
+              (slotbagS3(bag1) <= 0n) ||
+              (!(al_len(wrappedChs) === al_wrap((hl + 16n)))))) {
+              wipeSlotBagBang(bag1);
+              return SansStepFatal(cid, "ERR_STATE");
+            } else {
+              const hs1 = makeHsstate(
+                sansioStageShDone(),
+                al_bool((parsedshGroup(psh) === grpX25519Mlkem768())),
+                0n,
+                wrappedChs,
+                tr1,
+                "",
+                "",
+                null,
+                ""
+              );
+              const ctx1 = makeSansiocorectx(
+                cid,
+                0n,
+                0n,
+                0n,
+                cipherToAeadLimit(cipher),
+                cipherToSuiteId(cipher),
+                null,
+                slotbagS3(bag1),
+                encodeHsBlob(bag1, hs1)
+              );
+              return SansStepOk(ctx1, "", SansEvNone());
+            }
+          }
+          return null;
+        }
+      }
+    }
+  }
+
+  /** Verify server Finished verify_data in constant time directly inside SecretSlots. */
+  // local
+  function verifyServerFinishedSlot(cipher: bigint, sShs: bigint, thCv: string, verifyData: string): boolean {
+    const hl = tc.tlsCipherHashLen(cipher);
+    const halg = cipherToHalg(cipher);
+    if (((!(al_len(verifyData) === hl)) || (sShs <= 0n) || (!al_truthy(secretSlotLiveP(sShs))))) {
+      return null;
+    } else {
+      const fkSl = secretSlotHkdfExpand(halg, sShs, sansioHkdfLabel(hl, "finished", ""), hl);
+      const macSl = ((fkSl > 0n) ? secretSlotHmacInto(halg, fkSl, thCv) : 0n);
+      const gotSl = ((macSl > 0n) ? secretSlotFromBytes(verifyData) : 0n);
+      const ok = ((gotSl > 0n) ? secretSlotCtEq(macSl, gotSl) : null);
+      const _w = pqc.tlsSlotWipeAllBang(fkSl, macSl, gotSl, 0n);
+      return ok;
+    }
+  }
+
+  /** Build encrypted Client Finished record (type 23) from unwrapped c_hs_traffic and th_sf. */
+  // local
+  function buildClientFinishedRec(cipher: bigint, cHs: string, thSf: string): string | null {
+    const hl = tc.tlsCipherHashLen(cipher);
+    const fk = tc.hkdfExpandLabelH(hl, cHs, "finished", "", hl);
+    const vd = tc.tlsHmac(hl, fk, thSf);
+    const finMsg = hsMsg(20n, vd);
+    const inner = (finMsg + bytesByte(22n));
+    const ckeySl = pqc.tlsSlotFromKey(tc.tlsTrafficKey(cipher, cHs));
+    const civ = tc.tlsTrafficIv(cipher, cHs);
+    const hdr = sansioBuildRecord(23n, 3n, tc.zeroBytes(0n));
+    const aad = (al_sub(hdr, 0n, 3n) + tc.bytesU16Be(al_wrap((al_len(inner) + 16n))));
+    if (((ckeySl <= 0n) || (!(al_len(civ) === 12n)))) {
+      if ((ckeySl > 0n)) {
+        secretSlotWipeBang(ckeySl);
+      }
+      return null;
+    } else {
+      const ct = pqc.tlsSlotSeal(cipher, ckeySl, sansioTlsNonce(civ, 0n), aad, inner);
+      const _w = secretSlotWipeBang(ckeySl);
+      if ((!(al_len(ct) === al_wrap((al_len(inner) + 16n))))) {
+        return null;
+      } else {
+        return (aad + ct);
+      }
+    }
+  }
+
+  /** Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client Finished. */
+  // local
+  function finishHandshake(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, finMsg: string, tq: bigint, loMs: bigint, hiMs: bigint, outCap: bigint): SansIoStep {
+    const cid = sansiocorectxCtxId(ctx);
+    const sMaster = slotbagS0(bag0);
+    const sCfw = slotbagS1(bag0);
+    const sShs = slotbagS2(bag0);
+    const ctag = slotbagCtag(bag0);
+    const cipher = ctagToCipher(ctag);
+    const hl = tc.tlsCipherHashLen(cipher);
+    const halg = cipherToHalg(cipher);
+    const kl = ((cipher === sansioCsAes128Gcm()) ? 16n : 32n);
+    const failBang = ((code: string): SansIoStep => {
+      wipeSlotBagBang(bag0);
+      return SansStepFatal(cid, code);
+    });
+    if (((!(al_len(finMsg) === al_wrap((4n + hl)))) ||
+      (!(al_at(finMsg, 0n) === 20n)) ||
+      (!(tc.u24BeAt(finMsg, 1n) === hl)))) {
+      return failBang("ERR_NET_PROTO");
+    } else {
+      const thCv = tc.tlsHash(hl, hsstateTranscript(hs));
+      const vd = al_sub(finMsg, 4n, al_wrap((4n + hl)));
+      if ((!(al_truthy(verifyServerFinishedSlot(cipher, sShs, thCv, vd))))) {
+        return failBang("ERR_TLS_BAD_RECORD_MAC");
+      } else {
+        const __xar_m = evaluatePeerInfo(cfg, hs, cipher, tq, loMs, hiMs);
+        if (false) {
+          return failBang(e);
+        }
+        if (false) {
+          const needOut = al_wrap((26n + hl));
+          if ((outCap < needOut)) {
+            return SansStepRetry(ctx, "ERR_SIZE");
+          } else {
+            const trSf = (hsstateTranscript(hs) + finMsg);
+            const thSf = tc.tlsHash(hl, trSf);
+            const chsOpt = secretSlotAeadOpen(3n, sCfw, cfWrapNonce(), cfWrapAad(), hsstateWrappedSec(hs));
+            const cfinRec = (
+              ((!(chsOpt === null)) && (al_len(chsOpt) === hl))
+                ? buildClientFinishedRec(cipher, chsOpt, thSf)
+                : null
+            );
+            if ((cfinRec === null)) {
+              return failBang("ERR_STATE");
+            } else {
+              const cApSec = secretSlotHkdfExpand(halg, sMaster, sansioHkdfLabel(hl, "c ap traffic", thSf), hl);
+              const sApSec = (
+                (cApSec > 0n)
+                  ? secretSlotHkdfExpand(halg, sMaster, sansioHkdfLabel(hl, "s ap traffic", thSf), hl)
+                  : 0n
+              );
+              const pairSl = (((cApSec > 0n) && (sApSec > 0n)) ? secretSlotConcat(cApSec, sApSec) : 0n);
+              const _wt = pqc.tlsSlotWipeAllBang(cApSec, sApSec, 0n, 0n);
+              wipeSlotBagBang(bag0);
+              if ((pairSl <= 0n)) {
+                return SansStepFatal(cid, "ERR_STATE");
+              } else {
+                const ctxRdy = makeSansiocorectx(
+                  cid,
+                  1n,
+                  0n,
+                  0n,
+                  cipherToAeadLimit(cipher),
+                  cipherToSuiteId(cipher),
+                  null,
+                  pairSl,
+                  ""
+                );
+                return SansStepDone(ctxRdy, cfinRec, pinfo);
+              }
+            }
+          }
+        }
+        return null;
+      }
+    }
+  }
+
+  /** Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order. */
+  // local
+  function applyEncHsMsg(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, msg: string, restFrag: string, tq: bigint, loMs: bigint, hiMs: bigint, outCap: bigint): r.Result<[HsState, r.Option<SansIoStep>], string> {
+    const stage = hsstateStage(hs);
+    const typ = al_at(msg, 0n);
+    const tr0 = hsstateTranscript(hs);
+    const tr1 = (tr0 + msg);
+    if ((al_len(tr1) > maxTranscript())) {
+      return r.err("ERR_SIZE");
+    } else if (((stage === sansioStageShDone()) && (typ === 8n))) {
+      const alpn = parseEncryptedExts(msg, sansiocfgAlpn(cfg));
+      if ((alpn === null)) {
+        return r.err("ERR_NET_PROTO");
+      } else {
+        return r.ok(
+          cons(
+            makeHsstate(
+              sansioStageEeDone(),
+              hsstateKexHybrid(hs),
+              hsstateHsRxSeq(hs),
+              hsstateWrappedSec(hs),
+              tr1,
+              restFrag,
+              alpn,
+              null,
+              ""
+            ),
+            r.none()
+          )
+        );
+      }
+    } else if (((stage === sansioStageEeDone()) && (typ === 11n))) {
+      const ders = parseCertMsg(msg);
+      if ((ders === null)) {
+        return r.err("ERR_NET_PROTO");
+      } else {
+        return r.ok(
+          cons(
+            makeHsstate(
+              sansioStageCertDone(),
+              hsstateKexHybrid(hs),
+              hsstateHsRxSeq(hs),
+              hsstateWrappedSec(hs),
+              tr1,
+              restFrag,
+              hsstateAlpn(hs),
+              ders,
+              ""
+            ),
+            r.none()
+          )
+        );
+      }
+    } else if (((stage === sansioStageCertDone()) && (typ === 15n))) {
+      const cv = parseCertVerifyMsg(msg);
+      const ders = hsstateCertDers(hs);
+      const hl = tc.tlsCipherHashLen(ctagToCipher(slotbagCtag(bag0)));
+      if (((cv === null) || (ders === null))) {
+        return r.err("ERR_NET_PROTO");
+      } else {
+        const __xar_m = x509.x509ParseDer(head(ders));
+        if (false) {
+          return r.err("ERR_NET_PROTO");
+        }
+        if (false) {
+          const pub = xext.x509certSpki(leaf);
+          const thCert = tc.tlsHash(hl, tr0);
+          if ((!(al_truthy(verifyServerCv(head(cv), tail(cv), pub, thCert))))) {
+            return r.err("ERR_NET_PROTO");
+          } else {
+            return r.ok(
+              cons(
+                makeHsstate(
+                  sansioStageCvDone(),
+                  hsstateKexHybrid(hs),
+                  hsstateHsRxSeq(hs),
+                  hsstateWrappedSec(hs),
+                  tr1,
+                  restFrag,
+                  hsstateAlpn(hs),
+                  ders,
+                  spkiCanonicalBytes(pub)
+                ),
+                r.none()
+              )
+            );
+          }
+        }
+        return null;
+      }
+    } else if (((stage === sansioStageCvDone()) && (typ === 20n))) {
+      if ((al_len(restFrag) > 0n)) {
+        return r.err("ERR_NET_PROTO");
+      } else {
+        return r.ok(cons(hs, r.some(finishHandshake(ctx, cfg, bag0, hs, msg, tq, loMs, hiMs, outCap))));
+      }
+    } else {
+      return r.err("ERR_NET_PROTO");
+    }
+  }
+
+  /** Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf. */
+  // local
+  function drainEncHsMsgs(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, tq: bigint, loMs: bigint, hiMs: bigint, outCap: bigint): SansIoStep {
+    const fb = hsstateFragBuf(hs);
+    const fl = al_len(fb);
+    const cid = sansiocorectxCtxId(ctx);
+    const sh = sansiocorectxSlotHandle(ctx);
+    if ((fl < 4n)) {
+      const ctx1 = makeSansiocorectx(
+        cid,
+        0n,
+        0n,
+        0n,
+        sansiocorectxAeadLimit(ctx),
+        sansiocorectxSuiteId(ctx),
+        null,
+        sh,
+        encodeHsBlob(bag0, hs)
+      );
+      return SansStepOk(ctx1, "", SansEvNone());
+    } else {
+      const mlen = al_wrap((4n + tc.u24BeAt(fb, 1n)));
+      if ((mlen > maxHsFrag())) {
+        wipeSlotBagBang(bag0);
+        return SansStepFatal(cid, "ERR_SIZE");
+      } else if ((fl < mlen)) {
+        const ctx1 = makeSansiocorectx(
+          cid,
+          0n,
+          0n,
+          0n,
+          sansiocorectxAeadLimit(ctx),
+          sansiocorectxSuiteId(ctx),
+          null,
+          sh,
+          encodeHsBlob(bag0, hs)
+        );
+        return SansStepOk(ctx1, "", SansEvNone());
+      } else {
+        const msg = al_sub(fb, 0n, mlen);
+        const rest = al_sub(fb, mlen, fl);
+        const __xar_m = applyEncHsMsg(ctx, cfg, bag0, hs, msg, rest, tq, loMs, hiMs, outCap);
+        if (false) {
+          wipeSlotBagBang(bag0);
+          return SansStepFatal(cid, e);
+        }
+        if (false) {
+          const __xar_m_2 = tail(pr);
+          if (false) {
+            return done;
+          }
+          if (false) {
+            return drainEncHsMsgs(ctx, cfg, bag0, head(pr), tq, loMs, hiMs, outCap);
+          }
+          return null;
+        }
+        return null;
+      }
+    }
+  }
+
+  /** Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler. */
+  // local
+  function stepEncHsRecord(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, rec: string, tq: bigint, loMs: bigint, hiMs: bigint, outCap: bigint): SansIoStep {
+    const cid = sansiocorectxCtxId(ctx);
+    const ctag = slotbagCtag(bag0);
+    const cipher = ctagToCipher(ctag);
+    const halg = cipherToHalg(cipher);
+    const sShs = slotbagS2(bag0);
+    const sShk = slotbagS3(bag0);
+    const failBang = ((code: string): SansIoStep => {
+      wipeSlotBagBang(bag0);
+      return SansStepFatal(cid, code);
+    });
+    if (((al_len(rec) < 22n) ||
+      (!(al_at(rec, 0n) === 23n)) ||
+      (!(al_at(rec, 1n) === 3n)) ||
+      (!(al_at(rec, 2n) === 3n)) ||
+      (!(al_wrap((5n + tc.u16BeAt(rec, 3n))) === al_len(rec))) ||
+      (tc.u16BeAt(rec, 3n) > maxCiphertext()) ||
+      (cipher <= 0n) ||
+      (sShs <= 0n) ||
+      (sShk <= 0n) ||
+      (!al_truthy(secretSlotLiveP(sShs))) ||
+      (!al_truthy(secretSlotLiveP(sShk))))) {
+      return failBang("ERR_NET_PROTO");
+    } else if ((hsstateHsRxSeq(hs) >= 64n)) {
+      return failBang("ERR_LIMIT");
+    } else {
+      const hdr = al_sub(rec, 0n, 5n);
+      const ct = al_sub(rec, 5n, al_len(rec));
+      const iv = secretSlotHkdfIv12(halg, sShs, sansioHkdfLabel(12n, "iv", ""));
+      const seq = hsstateHsRxSeq(hs);
+      const inner = ((al_len(iv) === 12n) ? pqc.tlsSlotOpen(cipher, sShk, sansioTlsNonce(iv, seq), hdr, ct) : null);
+      if ((inner === null)) {
+        return failBang("ERR_TLS_BAD_RECORD_MAC");
+      } else {
+        const sp = stripInner(inner);
+        if ((sp === null)) {
+          return failBang("ERR_NET_PROTO");
+        } else if ((!(head(sp) === 22n))) {
+          return failBang("ERR_NET_PROTO");
+        } else if (((al_len(tail(sp)) === 0n) || (al_len(tail(sp)) > maxPlaintext()))) {
+          return failBang("ERR_NET_PROTO");
+        } else if ((al_wrap((al_len(hsstateFragBuf(hs)) + al_len(tail(sp)))) > maxHsFrag())) {
+          return failBang("ERR_SIZE");
+        } else {
+          const hs1 = makeHsstate(
+            hsstateStage(hs),
+            hsstateKexHybrid(hs),
+            al_wrap((seq + 1n)),
+            hsstateWrappedSec(hs),
+            hsstateTranscript(hs),
+            (hsstateFragBuf(hs) + tail(sp)),
+            hsstateAlpn(hs),
+            hsstateCertDers(hs),
+            hsstateCvPubkey(hs)
+          );
+          return drainEncHsMsgs(ctx, cfg, bag0, hs1, tq, loMs, hiMs, outCap);
+        }
+      }
+    }
+  }
+
+  /** Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20). */
+  // local
+  function stepSingleHsRec(ctx: SansIoCoreCtx, cfg: SansIoCfg, rec: string, tq: bigint, loMs: bigint, hiMs: bigint, outCap: bigint): SansIoStep {
+    const cid = sansiocorectxCtxId(ctx);
+    if ((al_truthy(sansiocorectxWiped(ctx)) ||
+      (sansiocorectxEpoch(ctx) > 0n) ||
+      (sansiocorectxSlotHandle(ctx) <= 0n))) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, "ERR_STATE");
+    } else if (((al_len(rec) === 6n) &&
+      (al_at(rec, 0n) === 20n) &&
+      (al_at(rec, 1n) === 3n) &&
+      (al_at(rec, 2n) === 3n) &&
+      (al_at(rec, 3n) === 0n) &&
+      (al_at(rec, 4n) === 1n) &&
+      (al_at(rec, 5n) === 1n))) {
+      return SansStepOk(ctx, "", SansEvNone());
+    } else {
+      const dec = decodeHsBlob(sansiocorectxHsState(ctx));
+      if ((dec === null)) {
+        sansioWipeCtxSlotsBang(ctx);
+        return SansStepFatal(cid, "ERR_STATE");
+      } else {
+        const bag0 = head(dec);
+        const hs = tail(dec);
+        if ((hsstateStage(hs) === sansioStageChSent())) {
+          return stepServerHello(ctx, cfg, bag0, hs, rec);
+        } else {
+          return stepEncHsRecord(ctx, cfg, bag0, hs, rec, tq, loMs, hiMs, outCap);
+        }
+      }
+    }
+  }
+
+  /**
+   * Loop over one or more concatenated 5-byte-framed handshake records (supports single-record wire
+   * feeding AND concatenated multi-record flights such as tls-sans-io-port-self-test-p).
+   */
+  // local
+  function onHsRecordsLoop(ctx: SansIoCoreCtx, cfg: SansIoCfg, buf: string, off: bigint, tq: bigint, loMs: bigint, hiMs: bigint, outCap: bigint): SansIoStep {
+    const n = al_len(buf);
+    const cid = sansiocorectxCtxId(ctx);
+    if ((off === n)) {
+      return SansStepOk(ctx, "", SansEvNone());
+    } else if ((al_wrap((off + 5n)) > n)) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, "ERR_NET_PROTO");
+    } else {
+      const plen = tc.u16BeAt(buf, al_wrap((off + 3n)));
+      const end = al_wrap((al_wrap((off + 5n)) + plen));
+      if (((plen > maxCiphertext()) || (end > n))) {
+        sansioWipeCtxSlotsBang(ctx);
+        return SansStepFatal(cid, "ERR_NET_PROTO");
+      } else {
+        const rec = al_sub(buf, off, end);
+        const __xar_m = stepSingleHsRec(ctx, cfg, rec, tq, loMs, hiMs, outCap);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepOk")) {
+          const ctx1 = __xar_m.ctx;
+          if ((end === n)) {
+            return SansStepOk(ctx1, "", SansEvNone());
+          } else {
+            return onHsRecordsLoop(ctx1, cfg, buf, end, tq, loMs, hiMs, outCap);
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepDone")) {
+          const ctxRdy = __xar_m.ctx;
+          const cfin = __xar_m.outBytes;
+          const pinfo = __xar_m.peer;
+          if ((end === n)) {
+            return SansStepDone(ctxRdy, cfin, pinfo);
+          } else {
+            sansioWipeCtxSlotsBang(ctxRdy);
+            return SansStepFatal(cid, "ERR_NET_PROTO");
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepRetry")) {
+          const ctxR = __xar_m.ctx;
+          const code = __xar_m.code;
+          return SansStepRetry(ctxR, code);
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepFatal")) {
+          const fid = __xar_m.ctxId;
+          const code = __xar_m.code;
+          return SansStepFatal(fid, code);
+        }
+        return null;
+      }
+    }
+  }
+
+  /** Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight). */
+  export function sansioOnHsRecord(ctx: SansIoCoreCtx, cfg: SansIoCfg, recBytes: string, tq: bigint, loMs: bigint, hiMs: bigint, outCap: bigint): SansIoStep {
+    if ((al_len(recBytes) <= 0n)) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(sansiocorectxCtxId(ctx), "ERR_NET_PROTO");
+    } else {
+      const multi = (
+        al_bool((al_len(recBytes) >= 5n)) &&
+        al_bool((al_wrap((5n + tc.u16BeAt(recBytes, 3n))) < al_len(recBytes)))
+      );
+      if ((al_truthy(multi) && (outCap < 80n))) {
+        return SansStepRetry(ctx, "ERR_SIZE");
+      } else {
+        return onHsRecordsLoop(ctx, cfg, recBytes, 0n, tq, loMs, hiMs, outCap);
+      }
+    }
+  }
+
+  /** Validate one or more coalesced RFC 8446 Section 4.6.1 NewSessionTicket messages in body. */
+  // local
+  function validNstLoop(body: string, off: bigint, n: bigint, cnt: bigint): boolean {
+    if ((off === n)) {
+      return al_bool((cnt > 0n));
+    } else if (((cnt >= 8n) || (al_wrap((off + 17n)) > n) || (!(al_at(body, off) === 4n)))) {
+      return null;
+    } else {
+      const mlen = al_wrap((4n + tc.u24BeAt(body, al_wrap((off + 1n)))));
+      const end = al_wrap((off + mlen));
+      if (((mlen < 17n) || (end > n))) {
+        return null;
+      } else {
+        const msg = al_sub(body, off, end);
+        const tOff = al_wrap((13n + al_at(msg, 12n)));
+        if ((al_wrap((tOff + 2n)) > mlen)) {
+          return null;
+        } else {
+          const tlen = tc.u16BeAt(msg, tOff);
+          if (((tlen <= 0n) || (parseExtsExact(msg, al_wrap((al_wrap((tOff + 2n)) + tlen))) === null))) {
+            return null;
+          } else {
+            return validNstLoop(body, end, n, al_wrap((cnt + 1n)));
+          }
+        }
+      }
+    }
+  }
+
+  /** True iff body consists of 1..8 valid RFC 8446 NewSessionTicket handshake messages (discarded cleanly). */
+  // local
+  function validNstP(body: string): boolean {
+    return validNstLoop(body, 0n, al_len(body), 0n);
+  }
+
+  /**
+   * Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
+   * Advances rx-seq (or rotates RX half of pair-slot on authenticated KeyUpdate); wipes slot on fatal error/alert.
+   */
+  export function sansioOpenApp(ctx: SansIoCoreCtx, recBytes: string, outCap: bigint): SansIoStep {
+    const cid = sansiocorectxCtxId(ctx);
+    const pairSl = sansiocorectxSlotHandle(ctx);
+    const failBang = ((code: string): SansIoStep => {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, code);
+    });
+    if ((!al_truthy(sansioCtxSlotsLiveP(ctx)))) {
+      return failBang("ERR_STATE");
+    } else if (((sansiocorectxRxSeq(ctx) < 0n) || (sansiocorectxRxSeq(ctx) >= sansiocorectxAeadLimit(ctx)))) {
+      return failBang("ERR_LIMIT");
+    } else if (((al_len(recBytes) < 22n) ||
+      (!(al_at(recBytes, 0n) === 23n)) ||
+      (!(al_at(recBytes, 1n) === 3n)) ||
+      (!(al_at(recBytes, 2n) === 3n)) ||
+      (!(al_wrap((5n + tc.u16BeAt(recBytes, 3n))) === al_len(recBytes))) ||
+      (tc.u16BeAt(recBytes, 3n) > maxCiphertext()))) {
+      return failBang("ERR_NET_PROTO");
+    } else {
+      const plen = secretSlotLen(pairSl);
+      const cipher = readySlotCipher(sansiocorectxSuiteId(ctx), plen);
+      const hl = tc.tlsCipherHashLen(cipher);
+      const halg = cipherToHalg(cipher);
+      const kl = ((cipher === sansioCsAes128Gcm()) ? 16n : 32n);
+      const rxSec = secretSlotSlice(pairSl, hl, hl);
+      const rxKey = ((rxSec > 0n) ? secretSlotHkdfExpand(halg, rxSec, sansioHkdfLabel(kl, "key", ""), kl) : 0n);
+      const iv = ((rxSec > 0n) ? secretSlotHkdfIv12(halg, rxSec, sansioHkdfLabel(12n, "iv", "")) : "");
+      const hdr = al_sub(recBytes, 0n, 5n);
+      const ct = al_sub(recBytes, 5n, al_len(recBytes));
+      if (((rxSec <= 0n) || (rxKey <= 0n) || (!(al_len(iv) === 12n)))) {
+        pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+        return failBang("ERR_STATE");
+      } else {
+        const inner = pqc.tlsSlotOpen(cipher, rxKey, sansioTlsNonce(iv, sansiocorectxRxSeq(ctx)), hdr, ct);
+        if ((inner === null)) {
+          pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+          return failBang("ERR_TLS_BAD_RECORD_MAC");
+        } else {
+          const sp = stripInner(inner);
+          if ((sp === null)) {
+            pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+            return failBang("ERR_NET_PROTO");
+          } else {
+            const ict = head(sp);
+            const body = tail(sp);
+            const ctxNext = makeSansiocorectx(
+              cid,
+              sansiocorectxEpoch(ctx),
+              sansiocorectxTxSeq(ctx),
+              al_wrap((sansiocorectxRxSeq(ctx) + 1n)),
+              sansiocorectxAeadLimit(ctx),
+              sansiocorectxSuiteId(ctx),
+              null,
+              pairSl,
+              ""
+            );
+            if ((ict === 23n)) {
+              pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+              if ((al_len(body) > maxPlaintext())) {
+                return failBang("ERR_NET_PROTO");
+              } else if ((al_len(body) > outCap)) {
+                return SansStepRetry(ctx, "ERR_SIZE");
+              } else {
+                return SansStepOk(ctxNext, body, SansEvPlaintext(body));
+              }
+            } else if ((ict === 21n)) {
+              pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+              if ((!(al_len(body) === 2n))) {
+                return failBang("ERR_NET_PROTO");
+              } else {
+                const lvl = al_at(body, 0n);
+                const desc = al_at(body, 1n);
+                if ((!((lvl === 1n) || (lvl === 2n)))) {
+                  return failBang("ERR_NET_PROTO");
+                } else if ((desc === 0n)) {
+                  return SansStepOk(ctxNext, "", SansEvCloseNotify());
+                } else if (((lvl === 1n) && (desc === 90n))) {
+                  return SansStepOk(ctxNext, "", SansEvNone());
+                } else {
+                  const ctxW = sansioScrubCtxBang(ctxNext);
+                  return SansStepOk(ctxW, "", SansEvFatalAlert(desc));
+                }
+              }
+            } else if ((ict === 22n)) {
+              if (((al_len(body) === 5n) &&
+                (al_at(body, 0n) === 24n) &&
+                (tc.u24BeAt(body, 1n) === 1n) &&
+                (al_at(body, 4n) <= 1n))) {
+                const req = al_bool((al_at(body, 4n) === 1n));
+                const txSec = secretSlotSlice(pairSl, 0n, hl);
+                const nrxSec = secretSlotHkdfExpand(halg, rxSec, sansioHkdfLabel(hl, "traffic upd", ""), hl);
+                const newPair = (((txSec > 0n) && (nrxSec > 0n)) ? secretSlotConcat(txSec, nrxSec) : 0n);
+                const _w = pqc.tlsSlotWipeAllBang(rxSec, rxKey, txSec, nrxSec);
+                if ((newPair <= 0n)) {
+                  return failBang("ERR_STATE");
+                } else {
+                  secretSlotWipeBang(pairSl);
+                  const ctxKu = makeSansiocorectx(
+                    cid,
+                    al_wrap((sansiocorectxEpoch(ctx) + 1n)),
+                    sansiocorectxTxSeq(ctx),
+                    0n,
+                    sansiocorectxAeadLimit(ctx),
+                    sansiocorectxSuiteId(ctx),
+                    null,
+                    newPair,
+                    ""
+                  );
+                  return SansStepOk(ctxKu, "", SansEvKeyUpdate(req));
+                }
+              } else if (al_truthy(validNstP(body))) {
+                pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+                return SansStepOk(ctxNext, "", SansEvNone());
+              } else {
+                pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+                return failBang("ERR_NET_PROTO");
+              }
+            } else {
+              pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0n, 0n);
+              return failBang("ERR_NET_PROTO");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Seal an inner plaintext with content type ict using TX half of pair-slot at tx-seq. */
+  // local
+  function sealInnerRecord(ctx: SansIoCoreCtx, ict: bigint, body: string, outCap: bigint): SansIoStep {
+    const cid = sansiocorectxCtxId(ctx);
+    const pairSl = sansiocorectxSlotHandle(ctx);
+    const need = al_wrap((22n + al_len(body)));
+    if ((al_truthy(sansiocorectxWiped(ctx)) || (pairSl <= 0n))) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, "ERR_STATE");
+    } else if ((sansiocorectxEpoch(ctx) < 1n)) {
+      return SansStepRetry(ctx, "ERR_STATE");
+    } else if ((!al_truthy(sansioCtxSlotsLiveP(ctx)))) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, "ERR_STATE");
+    } else if (((sansiocorectxTxSeq(ctx) < 0n) || (sansiocorectxTxSeq(ctx) >= sansiocorectxAeadLimit(ctx)))) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, "ERR_LIMIT");
+    } else if ((al_len(body) > maxPlaintext())) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, "ERR_SIZE");
+    } else if ((outCap < need)) {
+      return SansStepRetry(ctx, "ERR_SIZE");
+    } else {
+      const plen = secretSlotLen(pairSl);
+      const cipher = readySlotCipher(sansiocorectxSuiteId(ctx), plen);
+      const hl = tc.tlsCipherHashLen(cipher);
+      const halg = cipherToHalg(cipher);
+      const kl = ((cipher === sansioCsAes128Gcm()) ? 16n : 32n);
+      const txSec = secretSlotSlice(pairSl, 0n, hl);
+      const txKey = ((txSec > 0n) ? secretSlotHkdfExpand(halg, txSec, sansioHkdfLabel(kl, "key", ""), kl) : 0n);
+      const iv = ((txSec > 0n) ? secretSlotHkdfIv12(halg, txSec, sansioHkdfLabel(12n, "iv", "")) : "");
+      if (((txSec <= 0n) || (txKey <= 0n) || (!(al_len(iv) === 12n)))) {
+        pqc.tlsSlotWipeAllBang(txSec, txKey, 0n, 0n);
+        sansioWipeCtxSlotsBang(ctx);
+        return SansStepFatal(cid, "ERR_STATE");
+      } else {
+        const inner = (body + bytesByte(ict));
+        const aad = (bytesByte(23n) + (bytesByte(3n) + (bytesByte(3n) + tc.bytesU16Be(al_wrap((al_len(inner) + 16n))))));
+        const ct = pqc.tlsSlotSeal(cipher, txKey, sansioTlsNonce(iv, sansiocorectxTxSeq(ctx)), aad, inner);
+        const _w = pqc.tlsSlotWipeAllBang(txSec, txKey, 0n, 0n);
+        if ((!(al_len(ct) === al_wrap((al_len(inner) + 16n))))) {
+          sansioWipeCtxSlotsBang(ctx);
+          return SansStepFatal(cid, "ERR_STATE");
+        } else {
+          const wire = (aad + ct);
+          const ctx1 = makeSansiocorectx(
+            cid,
+            sansiocorectxEpoch(ctx),
+            al_wrap((sansiocorectxTxSeq(ctx) + 1n)),
+            sansiocorectxRxSeq(ctx),
+            sansiocorectxAeadLimit(ctx),
+            sansiocorectxSuiteId(ctx),
+            null,
+            pairSl,
+            ""
+          );
+          return SansStepOk(ctx1, wire, SansEvNone());
+        }
+      }
+    }
+  }
+
+  /** Seal one application plaintext record (type 23) enforcing pre-Ready refusal, AEAD limits, and out-cap. */
+  export function sansioSealApp(ctx: SansIoCoreCtx, pt: string, outCap: bigint): SansIoStep {
+    return sealInnerRecord(ctx, 23n, pt, outCap);
+  }
+
+  /** Seal a TLS 1.3 KeyUpdate record under the current TX key, then advance TX half of pair-slot strictly after sealing. */
+  export function sansioSealKeyUpdate(ctx: SansIoCoreCtx, updateReq: boolean, outCap: bigint): SansIoStep {
+    const cid = sansiocorectxCtxId(ctx);
+    const pairSl = sansiocorectxSlotHandle(ctx);
+    const kuBody = hsMsg(24n, bytesByte((al_truthy(updateReq) ? 1n : 0n)));
+    if ((!al_truthy(sansioCtxSlotsLiveP(ctx)))) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(cid, "ERR_STATE");
+    } else if ((outCap < 27n)) {
+      return SansStepRetry(ctx, "ERR_SIZE");
+    } else {
+      const __xar_m = sealInnerRecord(ctx, 22n, kuBody, outCap);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepOk")) {
+        const wire = __xar_m.outBytes;
+        const plen = secretSlotLen(pairSl);
+        const cipher = readySlotCipher(sansiocorectxSuiteId(ctx), plen);
+        const hl = tc.tlsCipherHashLen(cipher);
+        const halg = cipherToHalg(cipher);
+        const txSec = secretSlotSlice(pairSl, 0n, hl);
+        const rxSec = secretSlotSlice(pairSl, hl, hl);
+        const ntxSec = (
+          (txSec > 0n)
+            ? secretSlotHkdfExpand(halg, txSec, sansioHkdfLabel(hl, "traffic upd", ""), hl)
+            : 0n
+        );
+        const newPair = (((ntxSec > 0n) && (rxSec > 0n)) ? secretSlotConcat(ntxSec, rxSec) : 0n);
+        const _w = pqc.tlsSlotWipeAllBang(txSec, rxSec, ntxSec, 0n);
+        if ((newPair <= 0n)) {
+          sansioWipeCtxSlotsBang(ctx);
+          return SansStepFatal(cid, "ERR_STATE");
+        } else {
+          secretSlotWipeBang(pairSl);
+          const ctx1 = makeSansiocorectx(
+            cid,
+            al_wrap((sansiocorectxEpoch(ctx) + 1n)),
+            0n,
+            sansiocorectxRxSeq(ctx),
+            sansiocorectxAeadLimit(ctx),
+            sansiocorectxSuiteId(ctx),
+            null,
+            newPair,
+            ""
+          );
+          return SansStepOk(ctx1, wire, SansEvNone());
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepRetry")) {
+        const ctxR = __xar_m.ctx;
+        const code = __xar_m.code;
+        return SansStepRetry(ctxR, code);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepFatal")) {
+        const fid = __xar_m.ctxId;
+        const code = __xar_m.code;
+        return SansStepFatal(fid, code);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SansStepDone")) {
+        sansioWipeCtxSlotsBang(ctx);
+        return SansStepFatal(cid, "ERR_STATE");
+      }
+      return null;
+    }
+  }
+
+  /** Seal a TLS 1.3 authenticated close_notify alert (level=1 warning, desc=0) under the current TX key. */
+  export function sansioSealCloseNotify(ctx: SansIoCoreCtx, outCap: bigint): SansIoStep {
+    if ((!al_truthy(sansioCtxSlotsLiveP(ctx)))) {
+      sansioWipeCtxSlotsBang(ctx);
+      return SansStepFatal(sansiocorectxCtxId(ctx), "ERR_STATE");
+    } else {
+      return sealInnerRecord(ctx, 21n, (bytesByte(1n) + bytesByte(0n)), outCap);
+    }
+  }
+
+  /** Unconditionally wipe every SecretSlot referenced by ctx and return an idempotently scrubbed ctx. */
+  export function sansioScrubCtxBang(ctx: SansIoCoreCtx): SansIoCoreCtx {
+    const _w = sansioWipeCtxSlotsBang(ctx);
+    return makeSansiocorectx(
+      sansiocorectxCtxId(ctx),
+      sansiocorectxEpoch(ctx),
+      sansiocorectxTxSeq(ctx),
+      sansiocorectxRxSeq(ctx),
+      sansiocorectxAeadLimit(ctx),
+      sansiocorectxSuiteId(ctx),
+      true,
+      0n,
+      ""
+    );
+  }
+
+  /** Build an RFC 8446 ServerHello handshake message for (sh-rand, cipher, group, server-share). */
+  // local
+  function buildServerHelloMsg(shRand: string, cipher: bigint, grp: bigint, share: string): string {
+    const svExt = tlsExt(43n, (bytesByte(3n) + bytesByte(4n)));
+    const ksExt = tlsExt(51n, encodeKeyShareEntry(grp, share));
+    const exts = (svExt + ksExt);
+    const sb: Strbuf = strbufNew(al_wrap((48n + al_len(exts)))); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, 3n); // !unique
+    const sb_3: Strbuf = strbufPushByteBang(sb_2, 3n); // !unique
+    const sb_4: Strbuf = strbufPushStrBang(sb_3, shRand); // !unique
+    const sb_5: Strbuf = strbufPushByteBang(sb_4, 0n); // !unique
+    const sb_6: Strbuf = pushU16Be(sb_5, cipher); // !unique
+    const sb_7: Strbuf = strbufPushByteBang(sb_6, 0n); // !unique
+    const sb_8: Strbuf = pushU16Be(sb_7, al_len(exts)); // !unique
+    const sb_9: Strbuf = strbufPushStrBang(sb_8, exts); // !unique
+    return hsMsg(2n, strbufToStr(sb_9));
+  }
+
+  /** Build an RFC 8446 Certificate handshake message from DER cert list. */
+  // local
+  /** @unique sb: !strbuf */
+  function buildCertEntriesLoop(ders: readonly string[], sb: Strbuf): string {
+    if ((ders === null)) {
+      return strbufToStr(sb);
+    } else {
+      const d = head(ders);
+      const s1: Strbuf = pushU24Be(sb, al_len(d)); // !unique
+      const s2: Strbuf = strbufPushStrBang(s1, d); // !unique
+      const s3: Strbuf = pushU16Be(s2, 0n); // !unique
+      return buildCertEntriesLoop(tail(ders), s3);
+    }
+  }
+
+  /** Encode an RFC 8446 Certificate handshake message with empty context. */
+  // local
+  function buildCertMsg(ders: readonly string[]): string {
+    const entries = buildCertEntriesLoop(ders, strbufNew(256n));
+    const sb: Strbuf = strbufNew(al_wrap((4n + al_len(entries)))); // !unique
+    const sb_2: Strbuf = strbufPushByteBang(sb, 0n); // !unique
+    const sb_3: Strbuf = pushU24Be(sb_2, al_len(entries)); // !unique
+    const sb_4: Strbuf = strbufPushStrBang(sb_3, entries); // !unique
+    return hsMsg(11n, strbufToStr(sb_4));
+  }
+
+  /** Parse ClientHello record header & first key_share entry with full bounds checks. */
+  // local
+  function extractChFirstKex(chRec: string): r.Result<[string, bigint, string], string> {
+    if (((al_len(chRec) < 50n) ||
+      (!(al_at(chRec, 0n) === 22n)) ||
+      (!(al_wrap((5n + tc.u16BeAt(chRec, 3n))) === al_len(chRec))))) {
+      return r.err("ERR_NET_PROTO");
+    } else {
+      const chMsg = al_sub(chRec, 5n, al_len(chRec));
+      const clen = al_len(chMsg);
+      if (((clen < 42n) ||
+        (!(al_at(chMsg, 0n) === 1n)) ||
+        (!(al_wrap((4n + tc.u24BeAt(chMsg, 1n))) === clen)))) {
+        return r.err("ERR_NET_PROTO");
+      } else {
+        const sidLen = al_at(chMsg, 38n);
+        const csOff = al_wrap((39n + sidLen));
+        if ((al_wrap((csOff + 2n)) > clen)) {
+          return r.err("ERR_NET_PROTO");
+        } else {
+          const csLen = tc.u16BeAt(chMsg, csOff);
+          const compOff = al_wrap((al_wrap((csOff + 2n)) + csLen));
+          if ((al_wrap((compOff + 1n)) > clen)) {
+            return r.err("ERR_NET_PROTO");
+          } else {
+            const compLen = al_at(chMsg, compOff);
+            const extOff = al_wrap((al_wrap((compOff + 1n)) + compLen));
+            if ((extOff > clen)) {
+              return r.err("ERR_NET_PROTO");
+            } else {
+              const exts = parseExtsExact(chMsg, extOff);
+              if (((exts === null) || (!exts.has(51n)))) {
+                return r.err("ERR_NET_PROTO");
+              } else {
+                const ks = (exts.get(51n) ?? null);
+                if ((al_len(ks) < 6n)) {
+                  return r.err("ERR_NET_PROTO");
+                } else {
+                  const grp = tc.u16BeAt(ks, 2n);
+                  const klen = tc.u16BeAt(ks, 4n);
+                  if (((klen <= 0n) || (al_wrap((6n + klen)) > al_len(ks)))) {
+                    return r.err("ERR_NET_PROTO");
+                  } else {
+                    return r.ok([chMsg, grp, al_sub(ks, 6n, al_wrap((6n + klen)))]);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Build a complete RFC 8446 + X25519MLKEM768 server flight (ServerHello rec || Encrypted EE+Cert+CV+Fin rec)
+   * answering a ClientHello record, returning (flight-wire . (s-ap-sec . c-ap-sec)) for self-tests and peer tests.
+   */
+  export function sansioBuildServerFlight(chRec: string, cipher: bigint, alpn: string, certDers: readonly string[], ed25519Seed32: string, srvSeed32: string): r.Result<[string, [string, string]], string> {
+    if (((!(al_len(ed25519Seed32) === 32n)) || (!(al_len(srvSeed32) === 32n)) || (certDers === null))) {
+      return r.err("ERR_ARG");
+    } else {
+      const __xar_m = extractChFirstKex(chRec);
+      if (false) {
+        return r.err(e);
+      }
+      if (false) {
+        const chMsg = al_at(parsed, 0n);
+        const grp = al_at(parsed, 1n);
+        const cShare = al_at(parsed, 2n);
+        const shRand = tc.hkdfExpandLabelH(32n, srvSeed32, "srv sh rand", "", 32n);
+        const sxSk = tc.hkdfExpandLabelH(32n, srvSeed32, "srv x25519 sk", "", 32n);
+        const mlM = tc.hkdfExpandLabelH(32n, srvSeed32, "srv mlkem m", "", 32n);
+        const kexR = (
+          (grp === grpX25519Mlkem768())
+            ? (() => {
+              const __xar_m_2 = kem.x25519Mlkem768ServerEncaps(cShare, mlM, sxSk);
+              if (false) {
+                return r.err(e);
+              }
+              if (false) {
+                return r.ok(cons(kem.kemencCt(enc), kem.kemencSs(enc)));
+              }
+              return null;
+            })()
+            : (() => {
+              const __xar_m_2 = c.x25519Base(sxSk);
+              if (false) {
+                return r.err(e);
+              }
+              if (false) {
+                const __xar_m_3 = c.x25519(sxSk, cShare);
+                if (false) {
+                  return r.err(e);
+                }
+                if (false) {
+                  return r.ok(cons(spub, sh));
+                }
+                return null;
+              }
+              return null;
+            })()
+        );
+        const __xar_m_2 = kexR;
+        if (false) {
+          return r.err("ERR_STATE");
+        }
+        if (false) {
+          const sShare = head(kpr);
+          const shared = tail(kpr);
+          const shMsg = buildServerHelloMsg(shRand, cipher, grp, sShare);
+          const hl = tc.tlsCipherHashLen(cipher);
+          const z = tc.zeroBytes(hl);
+          const emptyH = tc.tlsHash(hl, "");
+          const early = tc.hkdfExtractH(hl, z, z);
+          const dEarly = tc.hkdfExpandLabelH(hl, early, "derived", emptyH, hl);
+          const hsSec = tc.hkdfExtractH(hl, dEarly, shared);
+          const trSh = (chMsg + shMsg);
+          const thSh = tc.tlsHash(hl, trSh);
+          const sHs = tc.hkdfExpandLabelH(hl, hsSec, "s hs traffic", thSh, hl);
+          const dHs = tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl);
+          const master = tc.hkdfExtractH(hl, dHs, z);
+          const eeExts = buildAlpnExt(alpn);
+          const eeMsg = hsMsg(8n, (tc.bytesU16Be(al_len(eeExts)) + eeExts));
+          const certMsg = buildCertMsg(certDers);
+          const trCert = (trSh + (eeMsg + certMsg));
+          const thCert = tc.tlsHash(hl, trCert);
+          const cvInput = ("                                                                " + ("TLS 1.3, server CertificateVerify" + (bytesByte(0n) + thCert)));
+          const __xar_m_3 = c.ed25519Sign(ed25519Seed32, cvInput);
+          if (false) {
+            return r.err("ERR_STATE");
+          }
+          if (false) {
+            const cvMsg = hsMsg(15n, (tc.bytesU16Be(2055n) + (tc.bytesU16Be(al_len(cvSig)) + cvSig)));
+            const trCv = (trCert + cvMsg);
+            const thCv = tc.tlsHash(hl, trCv);
+            const sfk = tc.hkdfExpandLabelH(hl, sHs, "finished", "", hl);
+            const sfinMsg = hsMsg(20n, tc.tlsHmac(hl, sfk, thCv));
+            const trSf = (trCv + sfinMsg);
+            const thSf = tc.tlsHash(hl, trSf);
+            const sAp = tc.hkdfExpandLabelH(hl, master, "s ap traffic", thSf, hl);
+            const cAp = tc.hkdfExpandLabelH(hl, master, "c ap traffic", thSf, hl);
+            const inner = (eeMsg + (certMsg + (cvMsg + (sfinMsg + bytesByte(22n)))));
+            const skeySl = pqc.tlsSlotFromKey(tc.tlsTrafficKey(cipher, sHs));
+            const siv = tc.tlsTrafficIv(cipher, sHs);
+            const aad = (bytesByte(23n) + (bytesByte(3n) + (bytesByte(3n) + tc.bytesU16Be(al_wrap((al_len(inner) + 16n))))));
+            if (((skeySl <= 0n) || (!(al_len(siv) === 12n)))) {
+              if ((skeySl > 0n)) {
+                secretSlotWipeBang(skeySl);
+              }
+              return r.err("ERR_STATE");
+            } else {
+              const ct = pqc.tlsSlotSeal(cipher, skeySl, sansioTlsNonce(siv, 0n), aad, inner);
+              const _w = secretSlotWipeBang(skeySl);
+              if ((!(al_len(ct) === al_wrap((al_len(inner) + 16n))))) {
+                return r.err("ERR_STATE");
+              } else {
+                const shRec = sansioBuildRecord(22n, 3n, shMsg);
+                const flight = (shRec + (aad + ct));
+                return r.ok(cons(flight, cons(sAp, cAp)));
+              }
+            }
+          }
+          return null;
+        }
+        return null;
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Build the deterministic RFC 8446 + X25519MLKEM768 boot self-test fixture matching
+   * os_net_tls_native/tls-sans-io-port-self-test-p (sni="selftest.lan", alpn="http/1.1", seed32).
+   * Returns (self-test-pin32 . self-test-flight-wire).
+   */
+  export function sansioSelfTestFixture(): [string, string] {
+    const srvEdSeed = ("SelftestEd25519K" + "eySeed0123456789");
+    const srvKexSeed = ("SelftestKexSeed!" + "9876543210fedcba");
+    const cliSeed32 = ("0123456789abcdef" + "fedcba9876543210");
+    const edPub = (() => {
+      const __xar_m = c.ed25519PublicKey(srvEdSeed);
+      if (false) {
+        return p;
+      }
+      if (false) {
+        return "";
+      }
+      return null;
+    })();
+    const spec = x509.makeCertbuildspec(
+      1n,
+      [cons("CN", "selftest.lan")],
+      [cons("CN", "selftest.lan")],
+      1700000000n,
+      1700000500n,
+      null,
+      null,
+      0n,
+      xext.kuDigitalSignature(),
+      [xext.oidEkuServerAuth()],
+      ["selftest.lan"],
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    );
+    const certDer = (() => {
+      const __xar_m = x509.x509BuildSelfSigned(spec, x509.prived25519(srvEdSeed, edPub));
+      if (false) {
+        return d;
+      }
+      if (false) {
+        return "";
+      }
+      return null;
+    })();
+    const pin32 = (() => {
+      const __xar_m = sansioX509PubkeyPin(xext.pked25519(edPub));
+      if (false) {
+        return p;
+      }
+      if (false) {
+        return "";
+      }
+      return null;
+    })();
+    const cfg = makeSansiocfg(3n, 1n, "selftest.lan", "http/1.1", null, [pin32], 100n);
+    const __xar_m = sansioInitCh(cfg, cliSeed32, 4096n);
+    if (false) {
+      return cons("", "");
+    }
+    if (false) {
+      const ctx0 = head(initPr);
+      const chRec = tail(initPr);
+      const _w = sansioScrubCtxBang(ctx0);
+      const __xar_m_2 = sansioBuildServerFlight(chRec, sansioCsAes128Gcm(), "http/1.1", [certDer], srvEdSeed, srvKexSeed);
+      if (false) {
+        return cons("", "");
+      }
+      if (false) {
+        return cons(pin32, head(tup));
+      }
+      return null;
+    }
+    return null;
+  }
+
+}
+

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 190 fns, 0 structs | 7 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3229,6 +3229,397 @@ func xaDwCfiFuncs(fs any, lo any, acc any) any {
 	}
 }
 
+// True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+func xaDwX64FfiProP(s any, off any, fnlen any, p any) any {
+	return ((alWrap((p + 10)) <= fnlen) &&
+		(alAt(s, alWrap((off + p))) == 83) &&
+		(alAt(s, alWrap((off + alWrap((p + 1))))) == 85) &&
+		(alAt(s, alWrap((off + alWrap((p + 2))))) == 65) &&
+		(alAt(s, alWrap((off + alWrap((p + 3))))) == 84) &&
+		(alAt(s, alWrap((off + alWrap((p + 4))))) == 65) &&
+		(alAt(s, alWrap((off + alWrap((p + 5))))) == 85) &&
+		(alAt(s, alWrap((off + alWrap((p + 6))))) == 65) &&
+		(alAt(s, alWrap((off + alWrap((p + 7))))) == 86) &&
+		(alAt(s, alWrap((off + alWrap((p + 8))))) == 65) &&
+		(alAt(s, alWrap((off + alWrap((p + 9))))) == 87))
+}
+
+// Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+func xaDwX64FfiFindPro(s any, off any, fnlen any, evs any) any {
+	if (evs == nil) {
+		return -1
+	} else if alTruthy(func() any {
+		p := alHead(alHead(evs))
+		return alAnd(
+			(xaDwcPkKind(alTail(alHead(evs))) == 1),
+			func() any {
+				return xaDwX64FfiProP(s, off, fnlen, p)
+			},
+		)
+	}()) {
+		return alHead(alHead(evs))
+	} else {
+		return xaDwX64FfiFindPro(s, off, fnlen, alTail(evs))
+	}
+}
+
+// Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+func xaDwX64FfiBit(r any) any {
+	if (r == 3) {
+		return 1
+	} else if (r == 12) {
+		return 2
+	} else if (r == 13) {
+		return 4
+	} else if (r == 14) {
+		return 8
+	} else if (r == 15) {
+		return 16
+	} else {
+		return 0
+	}
+}
+
+// Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+func xaDwX64FfiMerge(old any, new_2 any) any {
+	if (old == nil) {
+		return new_2
+	} else if (new_2 == nil) {
+		return old
+	} else {
+		ow := xaDwcStWeakP(alHead(old))
+		nw := xaDwcStWeakP(alHead(new_2))
+		if (alTruthy(nw) && (!alTruthy(ow))) {
+			return old
+		} else if (alTruthy(ow) && (!alTruthy(nw))) {
+			return new_2
+		} else {
+			return alCons(xaDwcMerge(alHead(old), alHead(new_2)), (alTail(old) & alTail(new_2)))
+		}
+	}
+}
+
+// Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+func xaDwX64FfiBody(in any, body any) any {
+	c := alHead(in)
+	if (xaDwcStFp(c) < 0) {
+		return body
+	} else if ((!(alTail(body) == 0)) && (alTail(in) == 0)) {
+		return body
+	} else if (!alTruthy(xaDwcStWeakP(c))) {
+		return alCons(xaDwcStStrip(c), alTail(in))
+	} else if (xaDwcStFp(alHead(body)) < 0) {
+		return alCons(xaDwcStStrip(c), alTail(in))
+	} else {
+		return body
+	}
+}
+
+// Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+func xaDwX64FfiEmitCm(prevCm any, curCm any, specs any, ops any) any {
+	if (specs == nil) {
+		return ops
+	} else {
+		sp := alHead(specs)
+		b := nth(0, sp)
+		was := (!((prevCm & b) == 0))
+		now := (!((curCm & b) == 0))
+		ops1 := func() any {
+			if alEq(was, now) {
+				return ops
+			} else if alTruthy(now) {
+				return xaDwcUleb(nth(2, sp), alCons((128 | nth(1, sp)), ops))
+			} else {
+				return alCons((192 | nth(1, sp)), ops)
+			}
+		}()
+		return xaDwX64FfiEmitCm(prevCm, curCm, alTail(specs), ops1)
+	}
+}
+
+// Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+func xaDwX64FfiEmitRule(prevR any, prevCm any, curR any, curCm any, ops any) any {
+	specs := []any{[]any{1, 3, 2}, []any{2, 12, 4}, []any{4, 13, 5}, []any{8, 14, 6}, []any{16, 15, 7}}
+	cm2 := func() any { if (curR == 0) { return 0 }; return curCm }()
+	o1 := func() any { if (prevR == curR) { return ops }; return xaDwcEmitRule(prevR, curR, ops, nil, nil) }()
+	return xaDwX64FfiEmitCm(prevCm, cm2, specs, o1)
+}
+
+// Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+func xaDwX64FfiEdge(pending any, ev any, fnlen any, p any, out any) any {
+	tg := xaDwcEvTarget(ev, fnlen, nil)
+	if (tg < 0) {
+		return alCons(pending, nil)
+	} else {
+		ov := alGet(pending, tg)
+		nv := xaDwX64FfiMerge(ov, out)
+		if alEqual(ov, nv) {
+			return alCons(pending, nil)
+		} else {
+			return alCons(alPut(pending, tg, nv), (tg <= p))
+		}
+	}
+}
+
+// One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+func xaDwX64FfiSweep(pts any, evs any, all any, pending any, fnlen any, pro any, cur any, prevR any, prevCm any, loc any, body any, changed any, ops any) any {
+	if (pts == nil) {
+		return []any{ops, pending, changed}
+	} else {
+		p := alHead(pts)
+		in0 := xaDwX64FfiMerge(cur, alGet(pending, p))
+		in := func() any { if (in0 == nil) { return alCons(xaDwcStWeak(alHead(body)), alTail(body)) }; return in0 }()
+		rule := xaDwcRule(alHead(in))
+		cm := func() any { if (rule == 0) { return 0 }; return alTail(in) }()
+		moved := ((!(rule == prevR)) || (!(cm == prevCm)))
+		ops2 := func() any { if alTruthy(moved) { return xaDwX64FfiEmitRule(prevR, prevCm, rule, cm, xaDwcEmitAdvance(alWrap((p - loc)), ops)) }; return ops }()
+		body2 := xaDwX64FfiBody(in, body)
+		if (!(pairp(evs) && (alHead(alHead(evs)) == p))) {
+			return xaDwX64FfiSweep(
+				alTail(pts),
+				evs,
+				all,
+				pending,
+				fnlen,
+				pro,
+				in,
+				rule,
+				cm,
+				func() any { if alTruthy(moved) { return p }; return loc }(),
+				body2,
+				changed,
+				ops2,
+			)
+		} else {
+			pk := alTail(alHead(evs))
+			kind := xaDwcPkKind(pk)
+			arg := xaDwcPkArg(pk)
+			cfa1 := xaDwcStepEv(alHead(in), pk, kind, alTail(evs), all, fnlen, nil)
+			bit := xaDwX64FfiBit(arg)
+			cm1 := func() any {
+				if ((kind == 1) && (p >= pro) && (p < alWrap((pro + 10))) && (!(bit == 0))) {
+					return (alTail(in) | bit)
+				} else if ((kind == 2) && (!(bit == 0))) {
+					return (alTail(in) & (bit ^ 31))
+				} else {
+					return alTail(in)
+				}
+			}()
+			out := alCons(cfa1, cm1)
+			rec := xaDwX64FfiEdge(pending, alHead(evs), fnlen, p, out)
+			cur2 := func() any {
+				if alTruthy(xaDwcPathEndP(kind)) {
+					return nil
+				} else if (kind == 18) {
+					return alCons(xaDwcStWeak(cfa1), cm1)
+				} else {
+					return out
+				}
+			}()
+			return xaDwX64FfiSweep(
+				alTail(pts),
+				alTail(evs),
+				all,
+				alHead(rec),
+				fnlen,
+				pro,
+				cur2,
+				rule,
+				cm,
+				func() any { if alTruthy(moved) { return p }; return loc }(),
+				body2,
+				alOr(changed, func() any { return alTail(rec) }),
+				ops2,
+			)
+		}
+	}
+}
+
+// Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+func xaDwX64FfiFix(pts any, evs any, pending any, fnlen any, pro any, seed any, left any) any {
+	r := xaDwX64FfiSweep(
+		pts,
+		evs,
+		evs,
+		pending,
+		fnlen,
+		pro,
+		seed,
+		xaDwcRuleEntry(nil),
+		0,
+		0,
+		seed,
+		nil,
+		nil,
+	)
+	if (!(alTruthy(alAt(r, 2)))) {
+		if (alAt(r, 0) == nil) {
+			return []any{0}
+		} else {
+			return alAt(r, 0)
+		}
+	} else if (left <= 0) {
+		return nil
+	} else {
+		return xaDwX64FfiFix(pts, evs, alAt(r, 1), fnlen, pro, seed, alWrap((left - 1)))
+	}
+}
+
+// Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+func xaDwX64FfiFnOps(s any, off any, fnlen any) any {
+	dec := xaDwcFnDecode(s, off, alWrap((off + fnlen)), off, nil, nil)
+	evs := func() any { if alTruthy(alHead(dec)) { return reverse(alTail(dec)) }; return nil }()
+	pro := func() any { if (evs == nil) { return -1 }; return xaDwX64FfiFindPro(s, off, fnlen, evs) }()
+	if (pro < 0) {
+		return nil
+	} else {
+		tgts := xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs, fnlen, nil, nil)), -1, nil)
+		if (!(alTruthy(xaDwcFnCheckTargets(s, off, alWrap((off + fnlen)), off, tgts, nil)))) {
+			return nil
+		} else {
+			pts := xaDwcDedup(xaDwcMergeAsc(alCons(0, xaDwcEvPoints(evs, fnlen, nil)), tgts, nil), -1, nil)
+			return xaDwX64FfiFix(pts, evs, map[any]any{}, fnlen, pro, alCons(xaDwcStEntry(), 0), 8)
+		}
+	}
+}
+
+// Reversed CFI instructions for one function, using FFI C callee-saved CFI for `export-c` / `ffi-callback` wrappers.
+func xaDwFnOps(s any, off any, fnlen any, seedKind any, a64 any) any {
+	if ((seedKind == 0) && (fnlen > 0)) {
+		ffi := func() any { if alTruthy(a64) { return xaDwaFfiFnOps(s, off, fnlen) }; return xaDwX64FfiFnOps(s, off, fnlen) }()
+		if (!(ffi == nil)) {
+			return ffi
+		} else {
+			return xaDwcFnOps(s, off, fnlen, seedKind, a64)
+		}
+	} else {
+		return xaDwcFnOps(s, off, fnlen, seedKind, a64)
+	}
+}
+
+// Build `.debug_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed relocs)`.
+func xaDwFramesLoop(s any, base any, funcs any, pos any, acc any, rel any, nf any, nbad any, a64 any) any {
+	if (funcs == nil) {
+		return []any{
+			func() any { if (acc == nil) { return "" }; return bytesConcat(reverse(acc)) }(),
+			nf,
+			nbad,
+			reverse(rel),
+		}
+	} else {
+		f := alHead(funcs)
+		off := nth(0, f)
+		flen := nth(1, f)
+		ops := func() any { if (flen <= 0) { return nil }; return xaDwFnOps(s, off, flen, nth(2, f), a64) }()
+		if (ops == nil) {
+			return xaDwFramesLoop(
+				s,
+				base,
+				alTail(funcs),
+				pos,
+				acc,
+				rel,
+				nf,
+				func() any { if (flen <= 0) { return nbad }; return alWrap((nbad + 1)) }(),
+				a64,
+			)
+		} else {
+			fde := xaDwcFde(alWrap((base + off)), flen, ops)
+			return xaDwFramesLoop(
+				s,
+				base,
+				alTail(funcs),
+				alWrap((pos + alLen(fde))),
+				alCons(fde, acc),
+				alCons(alCons(alWrap((pos + 8)), off), rel),
+				alWrap((nf + 1)),
+				nbad,
+				a64,
+			)
+		}
+	}
+}
+
+// Assemble `.debug_frame` (including C callee-saved CFI for FFI wrappers): `#(section fde-count failed-count loc-relocs)`.
+func xaDwDebugFrame(s any, base any, funcs any, a64 any) any {
+	cie := xaDwcCie(a64)
+	r := xaDwFramesLoop(s, base, funcs, alLen(cie), nil, nil, 0, 0, a64)
+	return []any{bytesConcat([]any{cie, alAt(r, 0)}), alAt(r, 1), alAt(r, 2), alAt(r, 3)}
+}
+
+// Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+func xaDwEhCie(a64 any) any {
+	body := reverse(func() any { if alTruthy(a64) { return []any{0, 0, 0, 0, 1, 122, 82, 0, 4, 120, 30, 1, 27, 12, 31, 0, 8, 30} }; return []any{0, 0, 0, 0, 1, 122, 82, 0, 1, 120, 16, 1, 27, 12, 7, 8, 144, 1} }())
+	n := alWrap((4 + alLen(body)))
+	padded := xaDwcPad8(n, body)
+	total := alWrap((n + alWrap((alLen(padded) - alLen(body)))))
+	return xaDwcBytes(append(padded, xaDwcUint(alWrap((total - 4)), 4, nil)))
+}
+
+// One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+func xaDwEhFde(ciePtr any, flen any, ops any) any {
+	n := alWrap((17 + alLen(ops)))
+	pad := (alWrap((8 - (n & 7))) & 7)
+	hdr := xaDwcUint(
+		0,
+		1,
+		xaDwcUint(
+			flen,
+			4,
+			xaDwcUint(0, 4, xaDwcUint(ciePtr, 4, xaDwcUint(alWrap((alWrap((n + pad)) - 4)), 4, nil))),
+		),
+	)
+	return xaDwcBytes(xaDwcPad8(n, append(ops, hdr)))
+}
+
+// Build `.eh_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed pc32-relocs)`.
+func xaDwEhFramesLoop(s any, funcs any, pos any, acc any, rel any, nf any, nbad any, a64 any) any {
+	if (funcs == nil) {
+		return []any{
+			func() any { if (acc == nil) { return "" }; return bytesConcat(reverse(acc)) }(),
+			nf,
+			nbad,
+			reverse(rel),
+		}
+	} else {
+		f := alHead(funcs)
+		off := nth(0, f)
+		flen := nth(1, f)
+		ops := func() any { if (flen <= 0) { return nil }; return xaDwFnOps(s, off, flen, nth(2, f), a64) }()
+		if (ops == nil) {
+			return xaDwEhFramesLoop(
+				s,
+				alTail(funcs),
+				pos,
+				acc,
+				rel,
+				nf,
+				func() any { if (flen <= 0) { return nbad }; return alWrap((nbad + 1)) }(),
+				a64,
+			)
+		} else {
+			fde := xaDwEhFde(alWrap((pos + 4)), flen, ops)
+			return xaDwEhFramesLoop(
+				s,
+				alTail(funcs),
+				alWrap((pos + alLen(fde))),
+				alCons(fde, acc),
+				alCons([]any{alWrap((pos + 8)), 2, alSym("text"), off}, rel),
+				alWrap((nf + 1)),
+				nbad,
+				a64,
+			)
+		}
+	}
+}
+
+// Assemble `.eh_frame` for ELF64 relocatable objects (Linux and Android): `#(section fde-count failed-count pc32-relocs)`.
+func xaDwEhFrame(s any, funcs any, a64 any) any {
+	cie := xaDwEhCie(a64)
+	r := xaDwEhFramesLoop(s, funcs, alLen(cie), nil, nil, 0, 0, a64)
+	return []any{bytesConcat([]any{cie, alAt(r, 0)}), alAt(r, 1), alAt(r, 2), alAt(r, 3)}
+}
+
 // Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 // (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 // `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
@@ -3313,7 +3704,7 @@ func xaDwarfElfFromCapture(cap_2 any, dbg any, a64 any) any {
 		alWrap((alLen(rsrcs) + 1)),
 	}
 	fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), hi, ctx, nil), alAt(sc, 2))
-	frames := xaDwcDebugFrame(alSub(img, codeoff, alAt(parts, 2)), lo, xaDwCfiFuncs(fs, lo, nil), a64)
+	frames := xaDwDebugFrame(alSub(img, codeoff, alAt(parts, 2)), lo, xaDwCfiFuncs(fs, lo, nil), a64)
 	disp := xaDwDisplay(dbg)
 	ufs := xaDwFilterUser(fs, true, nil)
 	dctx := func() any { if (alLen(cap_2) > 4) { return alAt(cap_2, 4) }; return nil }()

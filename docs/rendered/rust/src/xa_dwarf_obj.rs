@@ -724,14 +724,19 @@ pub fn xa_dwo_target_sym(k: Val) -> Val {
     }
 }
 
-/// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
-/// written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+/// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+/// or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
 pub fn xa_dwo_rela(rels: Val, acc: Val, a64: Val) -> Val {
     if rels.is_none() {
         xa_dw_join(reverse(acc))
     } else {
         let r = head(rels);
-        let ty = (if al_truthy(&(a64)) { (if (nth(1, r) == 1) { 257 } else { 258 }) } else { nth(1, r) });
+        let rt = nth(1, r);
+        let ty = if al_truthy(&(a64)) {
+            (if (rt == 1) { 257 } else { (if (rt == 2) { 261 } else { 258 }) })
+        } else {
+            rt
+        };
         xa_dwo_rela(tail(rels), cons(
             xa_dw_join(
                 vec![
@@ -854,7 +859,7 @@ pub fn xa_dwo_keep(h: Val, nm: Val, d: Val) -> Val {
 }
 
 /// Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-pub fn xa_dwo_sections(b: Val, hs: Val, names: Val, dw: Val, frames: Val, frel: Val, symtab: Val, a64: Val) -> Val {
+pub fn xa_dwo_sections(b: Val, hs: Val, names: Val, dw: Val, frames: Val, frel: Val, eh: Val, ehrel: Val, symtab: Val, a64: Val) -> Val {
     let h = (|i| {
         nth(i, hs)
     });
@@ -883,7 +888,9 @@ pub fn xa_dwo_sections(b: Val, hs: Val, names: Val, dw: Val, frames: Val, frel: 
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
         xa_dw_sec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xa_dwo_rela(frel, None, a64)),
         xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 7)),
-        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(dw, 8))
+        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(dw, 8)),
+        xa_dw_sec(".eh_frame", (if al_truthy(&(a64)) { 1 } else { 1879048193 }), 2, 0, 0, 0, 0, 0, 8, 0, eh),
+        xa_dw_sec(".rela.eh_frame", 4, 64, 0, 0, 0, 6, 22, 8, 24, xa_dwo_rela(ehrel, None, a64))
     ]
 }
 
@@ -1043,13 +1050,15 @@ pub fn xa_dwo_add_checked(b: Val, hs: Val, dbg: Val, a64: Val, extra: Val) -> Va
         xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), text.len(), ctx, None),
         al_at(sc, 2)
     );
-    let fr = xa_dwc_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), a64);
+    let cf = xa_dw_cfi_funcs(fs, 0, None);
+    let fr = xa_dw_debug_frame(text, 0, cf, a64);
     let frel = xa_dwo_frame_rel(al_at(fr, 3), None);
+    let eh = xa_dw_eh_frame(text, cf, a64);
     let disp = xa_dw_display(dbg);
     let ufs = xa_dw_filter_user(fs, true, None);
     let ex = xa_dwo_build_extra(ufs, text, sc, extra, a64, None, xa_dw_scan_structs(usrcs));
     let dw = xa_dwo_debug_sections(ufs, head(ex), tail(ex), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), vec!["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2));
-    xa_dwo_assemble((&b[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */), xa_dwo_sections(b, hs, None, dw, xa_dwo_zero(al_at(fr, 0), frel), frel, xa_dwo_symtab(st, strs, syms, xa_dwo_rec_map(fs, HashMap::new()), (if (al_at(disp, 1)).is_none() { "<unknown>" } else { head(al_at(disp, 1)) })), a64))
+    xa_dwo_assemble((&b[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */), xa_dwo_sections(b, hs, None, dw, xa_dwo_zero(al_at(fr, 0), frel), frel, al_at(eh, 0), al_at(eh, 3), xa_dwo_symtab(st, strs, syms, xa_dwo_rec_map(fs, HashMap::new()), (if (al_at(disp, 1)).is_none() { "<unknown>" } else { head(al_at(disp, 1)) })), a64))
 }
 
 /// True when `b` has the exact 4-command, 3-section ARM64 `MH_OBJECT` layout of `xa-obj-macho-emit`.
@@ -1673,7 +1682,7 @@ pub fn xa_dwarf_obj_macho_add_ext(b: Val, dbg: Val, sym_info: Val, extra: Val) -
             al_wrap((rsrcs.len() + 1))
         ];
         let fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), text_sz, ctx, None), al_at(sc, 2));
-        let fr0 = xa_dwc_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), true);
+        let fr0 = xa_dw_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), true);
         let frels = xa_dwo_m_frame_rels(al_at(fr0, 3), rel1, None);
         let disp = xa_dw_display(dbg);
         let ufs = xa_dw_filter_user(fs, true, None);

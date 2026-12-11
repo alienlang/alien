@@ -873,6 +873,144 @@ xa_air_rt_w1d_sslot_builtins() ->
         ],
         [
             routine,
+            "rt_b_secret_slot_live_p",
+            [[hv, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[wh, i64, ['val->i64', hv]]],
+                ['if', ['!=', ['and', wh, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                [
+                    'let*',
+                    [[h, i64, [sar, wh, 3]], [idx, i64, ['and', h, 4095]], [gen, i64, [shr, h, 12]], [live, i64, 0]],
+                    [
+                        'if',
+                        ['and', ['>', h, 0], ['<', idx, 4096], ['>', gen, 0]],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_sslot_lock"],
+                            [
+                                'let*',
+                                [[hdr, ptr, ['i64->ptr', [call, "rt_w1d_sslot_hdr"]]], [tbl, i64, [load, i64, hdr, 8]]],
+                                [
+                                    'if',
+                                    ['!=', tbl, 0],
+                                    [
+                                        'let',
+                                        [[sp, ptr, ['i64->ptr', ['+', tbl, [shl, idx, 7]]]]],
+                                        ['if', ['and', ['==', [load, i64, sp, 0], gen], ['>', [load, i64, sp, 8], 0]], ['set!', live, 1]]
+                                    ]
+                                ]
+                            ],
+                            ['call-void', "rt_w1d_sslot_unlock"]
+                        ]
+                    ],
+                    ['if', ['==', live, 1], [ret, ['$alien:sym:true']], [ret, [nil]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_secret_slot_slice",
+            [[hv, val], [offv, val], [nv, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[wh, i64, ['val->i64', hv]], [wo, i64, ['val->i64', offv]], [wn, i64, ['val->i64', nv]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wh, 7], 0], ['or', ['!=', ['and', wo, 7], 0], ['!=', ['and', wn, 7], 0]]],
+                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                ],
+                [
+                    'let*',
+                    [
+                        [off, i64, [sar, wo, 3]],
+                        [n, i64, [sar, wn, 3]],
+                        [tmp, ptr, [alloca, 96]],
+                        [sn, i64, [call, "rt_w1d_sslot_read", [sar, wh, 3], tmp]]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['<', sn, 1],
+                            ['or', ['<', off, 0], ['or', ['<', n, 1], ['or', ['>', off, sn], ['>', n, ['-', sn, off]]]]]
+                        ],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_aead_zero_buf", tmp, 96],
+                            ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]],
+                            [ret, [nil]]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[nh, i64, [call, "rt_w1d_sslot_alloc_copy", ['+', ['ptr->i64', tmp], off], n]]],
+                        ['call-void', "rt_w1d_aead_zero_buf", tmp, 96],
+                        [
+                            'if',
+                            ['==', nh, 0],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]], [ret, [nil]]]
+                        ],
+                        [ret, ['fix-word', [shl, nh, 3]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_secret_slot_concat",
+            [[h1v, val], [h2v, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[w1, i64, ['val->i64', h1v]], [w2, i64, ['val->i64', h2v]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', w1, 7], 0], ['!=', ['and', w2, 7], 0]],
+                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                ],
+                [
+                    'let*',
+                    [
+                        [b1, ptr, [alloca, 96]],
+                        [b2, ptr, [alloca, 96]],
+                        [n1, i64, [call, "rt_w1d_sslot_read", [sar, w1, 3], b1]],
+                        [n2, i64, [call, "rt_w1d_sslot_read", [sar, w2, 3], b2]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<', n1, 1], ['or', ['<', n2, 1], ['>', ['+', n1, n2], 96]]],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_aead_zero_buf", b1, 96],
+                            ['call-void', "rt_w1d_aead_zero_buf", b2, 96],
+                            ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]],
+                            [ret, [nil]]
+                        ]
+                    ],
+                    [memcpy, ['ptr+', b1, n1], b2, n2],
+                    [
+                        'let',
+                        [[nh, i64, [call, "rt_w1d_sslot_alloc_copy", ['ptr->i64', b1], ['+', n1, n2]]]],
+                        ['call-void', "rt_w1d_aead_zero_buf", b1, 96],
+                        ['call-void', "rt_w1d_aead_zero_buf", b2, 96],
+                        [
+                            'if',
+                            ['==', nh, 0],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]], [ret, [nil]]]
+                        ],
+                        [ret, ['fix-word', [shl, nh, 3]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_b_secret_slot_wipe",
             [[hv, val]],
             '->',

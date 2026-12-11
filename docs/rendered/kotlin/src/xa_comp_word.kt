@@ -116,6 +116,15 @@ fun xaWordBuiltinInfo(name: Any?): Any? {
         name == "secret-slot-len" -> {
             return listOf(1L, "rt_b_secret_slot_len", "rt_clo_secret_slot_len")
         }
+        name == "secret-slot-live-p" -> {
+            return listOf(1L, "rt_b_secret_slot_live_p", "rt_clo_secret_slot_live_p")
+        }
+        name == "secret-slot-slice" -> {
+            return listOf(3L, "rt_b_secret_slot_slice", "rt_clo_secret_slot_slice")
+        }
+        name == "secret-slot-concat" -> {
+            return listOf(2L, "rt_b_secret_slot_concat", "rt_clo_secret_slot_concat")
+        }
         name == "secret-slot-wipe!" -> {
             return listOf(1L, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe")
         }
@@ -407,6 +416,12 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
             xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len") != null) -> {
             return 1L
         }
+        (argc == 2L && hn == "secret-slot-concat") -> {
+            return 1L
+        }
+        (argc == 3L && hn == "secret-slot-slice") -> {
+            return 1L
+        }
         (argc == 5L && hn == "secret-slot-aead-seal") -> {
             return "str"
         }
@@ -520,7 +535,13 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
             return "str"
         }
         (argc == 1L &&
-            xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!") != null) -> {
+            xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!") != null) -> {
+            return 1L
+        }
+        (argc == 2L && hn == "secret-slot-concat") -> {
+            return 1L
+        }
+        (argc == 3L && hn == "secret-slot-slice") -> {
             return 1L
         }
         (argc == 5L && xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open") != null) -> {
@@ -758,6 +779,8 @@ fun xaWordRtKind(rtn: Any?): Any? {
                 "rt_b_secret_slot_from_bytes",
                 "rt_b_secret_slot_random",
                 "rt_b_secret_slot_len",
+                "rt_b_secret_slot_slice",
+                "rt_b_secret_slot_concat",
                 "rt_b_secret_slot_hmac_into",
                 "rt_b_secret_slot_hkdf_expand"
             ) != null) -> {
@@ -906,6 +929,7 @@ fun xaWordRtArity2P(rtn: Any?): Any? {
             "rt_b_bytes_hmac_sha256_mac",
             "rt_b_secret_slot_aes128_ecb",
             "rt_b_secret_slot_ct_eq",
+            "rt_b_secret_slot_concat",
             "rt_ext_bytes_u8_at",
             "rt_ext_bytes_u16_at",
             "rt_ext_bytes_u32_at",
@@ -955,6 +979,7 @@ fun xaWordRtArity1P(rtn: Any?): Any? {
             "rt_b_secret_slot_from_bytes",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
+            "rt_b_secret_slot_live_p",
             "rt_b_secret_slot_wipe"
         ) != null)
 }
@@ -980,6 +1005,7 @@ fun xaWordRtArity3P(rtn: Any?): Any? {
         "rt_crc32_ieee_hw",
         "rt_b_secret_slot_hmac_into",
         "rt_b_secret_slot_hkdf_iv12",
+        "rt_b_secret_slot_slice",
         "rt_b_u8_vec_set_u16",
         "rt_fbip_u8_vec_set_u16",
         "rt_b_u8_vec_set_u32",

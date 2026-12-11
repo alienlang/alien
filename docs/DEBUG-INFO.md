@@ -188,9 +188,10 @@ not address order. While it is set each register is `DW_CFA_offset` at its slot 
 `r14` at `cfa-40`, `r15` at `cfa-48`), and `DW_CFA_restore` follows the teardown (and any region whose CFA is
 unknown). Blocks reached from inside the frame (cold error paths) get the rules again, and so do blocks entered only
 by an indirect jump (`case` jump-table arms): their fallback frame state is never taken from an epilogue that has
-already restored the registers. The C callee-saved registers the FFI wrappers save before their frame
-(`export-c`, `ffi-callback`) are still undescribed, so a debugger shows their current values in C frames above such
-a wrapper; unwinding itself is unaffected.
+already restored the registers. The C callee-saved registers saved by `export-c` and `ffi-callback` wrappers (`rbx`, `rbp`, `r12`..`r15` at `cfa-16`,
+`cfa-24`, `cfa-32`, `cfa-40`, `cfa-48`, `cfa-56`) are also tracked instruction-by-instruction: each prologue push emits
+`DW_CFA_offset`, the saved set is preserved across the wrapper body, `mov %r10,%rsp`, and catch handlers, and each
+epilogue pop emits `DW_CFA_restore`, so `gdb` and `lldb` restore exact C caller variables across FFI boundaries.
 
 ### AArch64
 
@@ -223,7 +224,11 @@ pc=004240cc...004241a4
 `x19`..`x28` or makes a call) for `stp`/`stur`/`str` saves of callee-saved GPRs (`x19`..`x28`) into `[x29, #off]` or
 `[sp, #off]` slots. The shared dataflow carries the saved state from the completing store until frame teardown
 (`mov sp, x29` or `ldp x29, x30, [sp], #N`), emitting `DW_CFA_offset` for each saved register (`r19`..`r28`),
-`DW_CFA_restore` at teardown, and re-establishing the rules inside cold error blocks.
+`DW_CFA_restore` at teardown, and re-establishing the rules inside cold error blocks. For AArch64 `export-c` and
+`ffi-callback` wrappers, the C-ABI trampoline prologue (`sub sp, sp, #N` followed by `stp`/`str` saves of `x29`, `x30`,
+`x19`..`x28`, and `d8`..`d15`) and epilogue (`ldp`/`ldr` restores and `add sp, sp, #N`) emit exact `DW_CFA_def_cfa_offset`,
+`DW_CFA_offset` / `DW_CFA_restore` (`x19`..`x30`), and `DW_CFA_offset_extended` / `DW_CFA_restore_extended`
+(DWARF registers `72`..`79` for `d8`..`d15`).
 
 ## 5. Formal Parameters
 
@@ -236,22 +241,24 @@ and `sp` to `31`). A function with an `f64`/`f32`/SIMD parameter gets none: a `d
 or `v` register and shift the others, so the type table is checked (aliases and refinements included); destructuring
 parameters get none either.
 
-Locations are what the final code proves. From the function entry, each argument is followed through the
-straight-line code (stepping over AArch64 widened stack-guard trap branches `b.cond .+8; b external` when the resume
-offset has no other predecessor): a 64-bit register move copies it (`mov %rsi,%rbx` on x86-64, `mov x19, x0` or
-`add x19, x0, #0` on AArch64), a write ends a register's copy, a call ends the caller-saved ones, and any instruction
-the classifier does not recognize ends all of them. A caller-saved copy ends at the call instruction itself, not after
-it: a debugger looks a caller frame up at its return address - 1, inside the call, where those registers already hold
-the callee's values, so the callee-saved copy (`rbx`, `r14`, `r15` on x86-64; `x19`..`x25` on AArch64) takes over from
-there or the parameter shows `<optimized out>`. The walk stops at the first internal branch target (another path may
-arrive there with other values, such as a self-tail-call loop's back edge), at the first instruction with no
-fall-through, or at an undecodable byte. Each parameter's `.debug_loc` list covers exactly that region, register by
-register. The location expression shows fixnums untagged: `DW_OP_breg<r> 0; dup; lit7; and; bra +2; lit3; shra;
-stack_value`, so a word whose low three bits are clear prints as `word >> 3` and any other value as the raw tagged
-word. Parameters typed as a declared `defstruct`/`struct` or `data` ADT receive a `DW_TAG_pointer_type` pointing to
-the corresponding `DW_TAG_structure_type`, with a pointer-untagging location expression (`DW_OP_breg<r> 0; lit7; not;
-and; stack_value`, or `DW_OP_fbreg off; deref; lit7; not; and; stack_value` for frame slots) that strips the 3-bit low
-heap tag so `gdb` `p *p` dereferences the live heap object directly:
+Locations are what the final code proves. From the function entry, each argument is followed across all basic blocks
+by a monotone forward dataflow over the decoded instructions (register-to-register moves copy a parameter's home,
+frame-pointer stores `mov %reg, disp(%rbp)` / `str`/`stur`/`stp` record frame spill slots while the frame pointer is
+active, loads `mov disp(%rbp), %reg` / `ldr`/`ldur`/`ldp` reload them, writes end overwritten registers or overlapping
+slots, calls end caller-saved registers while preserving callee-saved registers and frame slots, frame teardown clears
+frame slots, and any unrecognized instruction clears all homes). At every branch join, loop header, and back-edge,
+incoming edges meet by intersection of `(reg-mask, mem-slots)`, so loop-invariant and post-branch parameters keep their
+exact register or frame-slot home across loops and joins while clobbered or reassigned parameters end cleanly without
+fabricating stale locations. A caller-saved copy ends at the call instruction itself, not after it: a debugger looks a
+caller frame up at its return address - 1, inside the call, where those registers already hold the callee's values, so
+a surviving callee-saved register or frame slot takes over from there or the parameter shows `<optimized out>`. Each
+parameter's `.debug_loc` list covers every proven PC interval across x86-64 ELF, AArch64 ELF, Android ELF64, Apple
+Silicon Mach-O 64, and Windows x64 COFF. The location expression shows fixnums untagged (`DW_OP_breg<r> 0` for GPRs, or
+`DW_OP_breg6 <off>; deref` / `DW_OP_breg29 <off>; deref` for frame slots, followed by `dup; lit7; and; bra +2; lit3;
+shra; stack_value`), so a word whose low three bits are clear prints as `word >> 3` and any other value as the raw
+tagged word. Parameters typed as a declared `defstruct`/`struct` or `data` ADT receive a `DW_TAG_pointer_type` pointing
+to the corresponding `DW_TAG_structure_type`, with a pointer-untagging location expression (`lit7; not; and; stack_value`)
+that strips the 3-bit low heap tag so `gdb` `p *p` dereferences the live heap object directly:
 
 - **Unboxed all-`i64` and all-`f64` structs:** Non-generic structs with 1 to 6 fields where every field is `i64`/`fixnum` (subtag 152) or every field is `f64`/`float` (subtag 120) store raw unboxed fields starting at byte offset 16 (stride 8, `byte_size = 16 + 8 * nf`, after the 8-byte GC header and 8-byte tag symbol).
 - **Boxed and mixed structs:** All other structs (mixed field types, generic structs, empty structs, or structs with more than 6 fields) use `vec` layout with 8-byte tagged `aln_value` fields starting at byte offset 24 (`byte_size = 24 + 8 * nf`, after the GC header, length word, and slot-0 tag symbol).
@@ -296,14 +303,17 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
   - **Function model from the object itself**: function symbols of `.text` give the boundaries; `xfn_<fid>` labels are
     named through the `xen_<fid>` name strings in `.data`, lifted lambdas through their `xclo_lam_*` closure labels,
     and the source scanner supplies the lines exactly as for static ELF.
-  - **Relocations instead of addresses**: the same DWARF sections are emitted with `.text` offsets, plus
-    `.rela.debug_info`, `.rela.debug_line`, `.rela.debug_aranges` and `.rela.debug_frame`: `R_X86_64_64` against the
-    `.text` section symbol for every address (CU bases, subprogram `low_pc`, line-program `set_address`, aranges
-    tuples, FDE initial locations) and `R_X86_64_32` against the debug section symbols for cross-section offsets (the
-    abbreviation table, `stmt_list`, `DW_AT_ranges`, the aranges CU offset and each FDE's CIE pointer); AArch64 objects
-    use `R_AARCH64_ABS64` and `R_AARCH64_ABS32` and the AArch64 CFI of [section 4](#4-cfi-model-for-alien-frames). Range
-    lists stay relative to their CU's relocated base. Relocated fields hold zero and the value lives in the RELA addend,
-    as assemblers write it: a linker that adds the field's contents to the addend agrees with one that does not.
+  - **Relocations & `.eh_frame`**: the same DWARF sections are emitted with `.text` offsets, plus
+    `.rela.debug_info`, `.rela.debug_line`, `.rela.debug_aranges`, `.rela.debug_frame`, and an `SHF_ALLOC` `.eh_frame`
+    (`SHT_X86_64_UNWIND` on x86-64, `SHT_PROGBITS` on AArch64, CIE augmentation `"zR"` with `DW_EH_PE_pcrel |
+    DW_EH_PE_sdata4` = `0x1b`) with `.rela.eh_frame` (`R_X86_64_PC32` / `R_AARCH64_PREL32` against `.text`) on both
+    Linux and Android ELF64 objects. `.debug_*` relocations use `R_X86_64_64` against the `.text` section symbol for
+    every address (CU bases, subprogram `low_pc`, line-program `set_address`, aranges tuples, FDE initial locations)
+    and `R_X86_64_32` against the debug section symbols for cross-section offsets (the abbreviation table, `stmt_list`,
+    `DW_AT_ranges`, the aranges CU offset and each FDE's CIE pointer); AArch64 objects use `R_AARCH64_ABS64` and
+    `R_AARCH64_ABS32` and the AArch64 CFI of [section 4](#4-cfi-model-for-alien-frames). Range lists stay relative to
+    their CU's relocated base. Relocated fields hold zero and the value lives in the RELA addend, as assemblers write
+    it: a linker that adds the field's contents to the addend agrees with one that does not.
   - **Symbols**: an `STT_FILE` symbol naming the program source comes first (a linker otherwise synthesizes one from
     the temporary object's path), section symbols for the five referenced debug sections follow the
     `.text`/`.data`/`.bss` ones, every existing relocation is renumbered to match, and local `xfn_*` function symbols
@@ -525,9 +535,10 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   (`x86-64-pc-windows-msvc`), WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown` `--out-obj` `.wasm`
   modules, including `--wasm-compact`, emitting `.debug_abbrev`, `.debug_info`, `.debug_line`, and `.debug_str`
   custom sections for user functions with 32-bit `Code`-section-relative instruction-boundary PCs, statement-level
-  lines, formal parameters and locals via `DW_OP_WASM_location`, inlined subroutines, compound struct/ADT types, and
-  zero `Code`-section byte drift; combining `-g --wasm-strip` omits the Wasm `name` section while still writing user
-  function names into `.debug_str`/`.debug_info`), single files with imports, and manifests.
+  lines, formal parameters, PC-scoped shadowed locals (`DW_TAG_lexical_block` + `DW_TAG_variable` via
+  `DW_OP_WASM_location`), inlined subroutines, compound struct/ADT types, and zero `Code`-section byte drift; combining
+  `-g --wasm-strip` omits the Wasm `name` section while still writing user function names into
+  `.debug_str`/`.debug_info`), single files with imports, and manifests.
 - **`--acr` green-actor builds** (x86-64 and AArch64 Linux static ELF, with `-O2`, `--acr-coop`, `--acr-rt-qos`,
   `--caps`, `--check-contracts`): the same sections over the unchanged ACR image. The ACR runtime routines are
   lined to their `src/xa_acr_*.aln` sources, and the green-stack entry trampolines (`rt_acr_ctx_trampoline`,
@@ -540,8 +551,10 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   `DW_TAG_formal_parameter`, `DW_TAG_variable`, `DW_TAG_lexical_block`, `DW_TAG_structure_type` + `DW_TAG_member` +
   `DW_TAG_pointer_type`, nested `DW_TAG_inlined_subroutine` with abstract `DW_TAG_subprogram` DIEs, and deduplicated
   `.debug_str` strings across compile units.
-- **Callee-saved CFI** for x86-64 root registers (`rbx`, `r14`, `r15`) and AArch64 callee-saved GPRs (`x19`..`x28`,
-  `x29`, `x30`); not yet for the C callee-saved registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
+- **Callee-saved CFI & `.eh_frame`** for x86-64 root registers (`rbx`, `r14`, `r15`), AArch64 callee-saved GPRs
+  (`x19`..`x28`, `x29`, `x30`), and C callee-saved registers in `export-c` and `ffi-callback` wrappers (`rbx`, `rbp`,
+  `r12`..`r15` on x86-64; `x19`..`x28`, `x29`, `x30`, `d8`..`d15` on AArch64), emitted in `.debug_frame` and
+  `SHF_ALLOC` `.eh_frame` + `.rela.eh_frame` across Linux and Android ELF64 objects ([section 4](#4-cfi-model-for-alien-frames)).
 - **Rejected with a clear message**: Linux cross-host Apple `--link-exe` / `--link-shared` builds (use `--out-obj -g`
   or `--link-staticlib -g`), Windows `--link-exe` / `--link-shared` builds, `--acr` objects, `--xao-cache` /
   `--auto-xao`, and `-g` in any mode that
@@ -550,4 +563,3 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   `-g`).
 - In a `--link-exe` build whose program defines `main`, both that function and the C entry the link adds are named
   `main` (in `.symtab` and in the debug info), so `break main` stops at both.
-- **Next**: multi-block register-allocator home tracking for formal parameters across loop back-edges.
