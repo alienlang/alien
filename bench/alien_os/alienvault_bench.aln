@@ -31,6 +31,8 @@
        "(import os_vault_ui_abi :as ui)\n"
        "(import os_vault_abi :as abi)\n"
        "(import os_vault_store :as vs)\n"
+       "(import os_vault_hw_uv :as vhw)\n"
+       "(import os_vault_sync :as vsy)\n"
        "(def- b2i ((b bool)) -> i64 (if b 1 0))\n"
        "(def- loop-roots18 ((i i64) (n i64) (acc i64)) -> i64\n"
        "  (if (fx>= i n) acc\n"
@@ -114,6 +116,25 @@
        "            (r (res/ok-val (a2/argon2id \"Correct-Horse-42!\" salt 19456 2 1 32)))\n"
        "            (dt (fx- (sys-time-ns) t0)))\n"
        "       (print (cat (str dt) \" \" (str (byte r 0)))) 0))\n"
+       "    ((equal mode \"v2_sync\")\n"
+       "     (let* ((rng (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 \"sy-b\" lbl \"v2\" n)))\n"
+       "            (uuid \"0123456789abcdef\") (da \"device-A-0000001\") (db \"device-B-0000002\")\n"
+       "            (ea (cr/sha256 \"eda\")) (xa (cr/sha256 \"xa\")) (eb (cr/sha256 \"edb\")) (xb (cr/sha256 \"xb\"))\n"
+       "            (sa0 (res/ok-val (vsy/vlt-sync-genesis uuid da ea xa 192)))\n"
+       "            (epa (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of (res/ok-val (cs/ed25519-sign-key ea)))))\n"
+       "            (epb (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of (res/ok-val (cs/ed25519-sign-key eb)))))\n"
+       "            (xpa (res/ok-val (cr/x25519-base xa))) (xpb (res/ok-val (cr/x25519-base xb)))\n"
+       "            (pr (res/ok-val (vsy/vlt-sync-propose-epoch-ctrl sa0 (list (vsy/make-vaultsyncmember da epa xpa t 96 0) (vsy/make-vaultsyncmember db epb xpb t 96 0)) nil t t 1000 rng)))\n"
+       "            (sa1 (car pr)) (sb1 (res/ok-val (vsy/vlt-sync-apply-epoch-ctrl (vsy/vlt-sync-join-pending-peer sa0 db eb xb) (cdr pr) nil)))\n"
+       "            (ent (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 2000 0 0 0 0 0 0 0 0 0 \"Mail\" \"u\" \"https://mail.example\" \"/login\" \"\" \"\" \"\" \"Pw#2026\"))\n"
+       "            (run-n (lambda (self (sa vsy/VaultSyncState) (sb vsy/VaultSyncState) (i i64) (n i64) (acc i64)) -> i64\n"
+       "                     (if (fx>= i n) acc\n"
+       "                       (let* ((em (res/ok-val (vsy/vlt-sync-emit-upsert sa \"sync-uid-0000001\" ent (fx+ 3000 i) rng)))\n"
+       "                              (sb2 (res/ok-val (vsy/vlt-sync-apply-frame sb (cdr em) (fx+ 3005 i)))))\n"
+       "                         (self self (car em) sb2 (fx+ i 1) n (fx+ acc (len (cdr em))))))))\n"
+       "            (_w (run-n run-n sa1 sb1 0 5 0))\n"
+       "            (t0 (sys-time-ns)) (s (run-n run-n sa1 sb1 0 40 0)) (dt (fx- (sys-time-ns) t0)))\n"
+       "       (print (cat (str dt) \" \" (str s))) 0))\n"
        "    (t 1)))\n"
        "(def xa-cli-main () -> i64 !io\n"
        "  (let ((args (sys-argv)))\n"
@@ -227,6 +248,7 @@
          (a-a (f64 (get (get an "argon2id_19mib_ms") "p50")))
          (a-c (f64 (get (get cn "argon2id_19mib_ms") "p50")))
          (pk-a (f64 (get (get an "passkey_assert_us") "p50")))
+         (sy-a (if (has an "v2_sync_frame_us") (f64 (get (get an "v2_sync_frame_us") "p50")) 0.0))
          (w-a (f64 (get wn "argon2_unlock_ms")))
          (w-siv (f64 (get wn "entry_siv_256b_us")))
          (vgz (f64/ (f64 (get fp "vaultd_wasm_gz9_bytes")) 1024.0))
@@ -276,9 +298,9 @@
          "  <rect x=\"20\" y=\"335\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"335\" width=\"" (str (bar-w a-c mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Footer metrics (ALL >= 13.0px for iPhone 13 358px column readability!)
-         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey CAS+Ed25519: " (fmt2 pk-a) " us | Wasm SIV: " (fmt2 w-siv) " us</text>\n"
-         "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32 Argon2id: " (fmt2 w-a) " ms (0 imports, verified)</text>\n"
-         "  <text x=\"20\" y=\"416\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser-Cold | 122 Lean thms</text>\n"
+         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey Ed25519: " (fmt2 pk-a) " us | v2 Sync: " (fmt2 sy-a) " us</text>\n"
+         "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
+         "  <text x=\"20\" y=\"416\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser-Cold | 139 Lean thms</text>\n"
          "  <text x=\"20\" y=\"438\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
          "</svg>\n")))
 
@@ -447,6 +469,8 @@
                     (p-bld (abba-loop abin cbin "blind" 10000000.0 t 6 nil nil))
                     ;; passkey: 20 durable sign_count+1 CAS commits + Ed25519 COSE -8 signatures -> us/op (ns / 20000)
                     (s-pk (solo-loop abin "passkey" 20000.0 8 nil))
+                    ;; v2_sync: 40 end-to-end AOSVLTSYNC1 Ed25519 + per-sender GCM-SIV seal + verify + merge -> us/op (ns / 40000)
+                    (s-sy (solo-loop abin "v2_sync" 40000.0 8 nil))
                     ;; argon2: 19,456 KiB, t=2, p=1 -> ms/op (ns / 1000000); exact byte-0 parity enforced!
                     (p-a2 (abba-loop abin cbin "argon2" 1000000.0 t 3 nil nil))
                     ;; Wasm32 Node v24 verified unlock + 256 B GCM-SIV
@@ -465,6 +489,7 @@
                                   "entry_siv_256b_us" (stats-map (car p-siv))
                                   "blind_cut_us" (stats-map (car p-bld))
                                   "passkey_assert_us" (stats-map s-pk)
+                                  "v2_sync_frame_us" (stats-map s-sy)
                                   "argon2id_19mib_ms" (stats-map (car p-a2)))
                            "c11_o3_openssl35"
                              (map "roots18_ns" (stats-map (cdr p-r18))
