@@ -31,7 +31,23 @@
           ej-fill-byte ej-exec-format-start ej-exec-format-resume ej-exec-format ej-exec-format-qualified
           ej-exec-power-cut ej-exec-open-ro ej-exec-rotate
           ej-exec-erase ej-exec-write ej-exec-read ej-exec-is-blank ej-exec-is-erased-looking ej-exec-flush
-          ej-exec-ro-veto-p)
+          ej-exec-ro-veto-p
+          SimFlashAuth make-simflashauth simflashauth-tag
+          SiliconQualCert make-siliconqualcert siliconqualcert-board siliconqualcert-part siliconqualcert-geom-dig
+          siliconqualcert-flags siliconqualcert-rel-dig siliconqualcert-issued siliconqualcert-expires
+          siliconqualcert-rev-ep siliconqualcert-signer-id siliconqualcert-sig-ok
+          SiliconQualAuth siliconqualauth-board siliconqualauth-part siliconqualauth-attach-gen
+          siliconqualauth-rev-ep siliconqualauth-issued siliconqualauth-expires
+          RevocationFloor revocationfloor-epoch revocationfloor-fenced revocationfloor-owner
+          PhysExecReg physexecreg-id physexecreg-board physexecreg-part physexecreg-attach-gen physexecreg-floor-epoch
+          DoorbellOutcome make-doorbelloutcome doorbelloutcome-ok doorbelloutcome-cmd-err
+          doorbelloutcome-hal-indet doorbelloutcome-fs-outcome doorbelloutcome-mutated doorbelloutcome-media-fail
+          QuiesceFence make-quiescefence quiescefence-dev-id quiescefence-attach-gen quiescefence-latched
+          ej-rev-floor-new ej-rev-floor-begin-update ej-rev-floor-commit-update
+          ej-rev-floor-indeterminate-hold ej-rev-floor-resolve-readback ej-phys-register-executor
+          ej-mint-silicon-qual-auth ej-phys-doorbell-check
+          ej-key-write-preflight-ok-p ej-key-op4-ok-p ej-dev-fail-record ej-phase2-retired-ok-p
+          ej-step4-below-floor-code ej-quiesce-fence-latch ej-quiesce-can-attach-p)
 
   ;; Values come from the admitted signed store and HAL-RESERVED extents, in bytes.
   (struct EjGeometry
@@ -1601,4 +1617,180 @@
       (t (cons (ejexec-with-op-count e (fx+ (ejexec-op-count e) 1)) (res/Ok t)))))
 
   ;; True iff a hardware read-only veto latch is active on this operation/block.
-  (def ej-exec-ro-veto-p ((e EjExec) (blk i64)) -> bool (fault-hit-p e "ro-veto" blk)))
+  (def ej-exec-ro-veto-p ((e EjExec) (blk i64)) -> bool (fault-hit-p e "ro-veto" blk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Approved v4.13 Runtime Guards: Disjoint SiliconQualAuth vs SimFlashAuth,
+  ;; Floor-Scoped Two-Phase Revocation Fence, Whole-Write Key-Block Preflight,
+  ;; Device-Scoped device_failed_segs / Phase-2 Union & Quiesce Fence.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strictly simulated/emulated authorization token; zero conversion or route to physical buses.
+  (struct SimFlashAuth (tag str))
+
+  ;; Signed AOSH1-SILQUAL1 physical silicon bench-qualification certificate.
+  (struct SiliconQualCert
+    (board str) (part str) (geom-dig str) (flags i64) (rel-dig str)
+    (issued i64) (expires i64) (rev-ep i64) (signer-id str) (sig-ok bool))
+
+  ;; Unforgeable physical-bus write authorization bound to discovered hardware & live attachment_gen.
+  (struct SiliconQualAuth
+    (board str) (part str) (attach-gen i64) (rev-ep i64) (issued i64) (expires i64))
+
+  ;; Floor-scoped single-owner two-phase revocation state (protected by floor_lock; never held across NV I/O).
+  (struct RevocationFloor (epoch i64) (fenced bool) (owner i64))
+
+  ;; Physical executor registration bound to (board, part, attach-gen), inheriting floor epoch under floor_lock.
+  (struct PhysExecReg (id i64) (board str) (part str) (attach-gen i64) (floor-epoch i64))
+
+  ;; Doorbell check result separating command-level ERR_KIND veto from sticky Root-23 & parent FS outcome
+  ;; (fs-outcome: 0 OK, 1 FS-OUTCOME-ERR-CLEAN, 2 FS-OUTCOME-INDETERMINATE, 3 FS-OUTCOME-COMMITTED-REPAIR).
+  (struct DoorbellOutcome
+    (ok bool) (cmd-err str) (hal-indet bool) (fs-outcome i64) (mutated bool) (media-fail bool))
+
+  ;; Device-scoped quiesce fence blocking replacement reattach until verified drain/reset.
+  (struct QuiesceFence (dev-id str) (attach-gen i64) (latched bool))
+
+  (def ej-rev-floor-new ((epoch i64)) -> RevocationFloor
+    (make-revocationfloor epoch nil 0))
+
+  ;; Single exclusive nv_revocation_owner acquires fence before NV I/O; overlapping updaters fail closed.
+  (def ej-rev-floor-begin-update ((f RevocationFloor) (updater-id i64)) -> (res/Result RevocationFloor str)
+    (if (or (fx<= updater-id 0) (revocationfloor-fenced f) (not (fx= (revocationfloor-owner f) 0)))
+      (res/Err "ERR_STATE")
+      (res/Ok (make-revocationfloor (revocationfloor-epoch f) t updater-id))))
+
+  ;; Sole owner publishes verified monotonic floor e+1, clears fence, and releases ownership.
+  (def ej-rev-floor-commit-update ((f RevocationFloor) (updater-id i64) (new-epoch i64)) -> (res/Result RevocationFloor str)
+    (if (and (revocationfloor-fenced f) (fx= (revocationfloor-owner f) updater-id)
+             (fx> new-epoch (revocationfloor-epoch f)))
+      (res/Ok (make-revocationfloor new-epoch nil 0))
+      (res/Err "ERR_STATE")))
+
+  ;; Indeterminate NV completion keeps both fence closed and owner latched until verified NV readback.
+  (def ej-rev-floor-indeterminate-hold ((f RevocationFloor) (updater-id i64)) -> (res/Result RevocationFloor str)
+    (if (and (revocationfloor-fenced f) (fx= (revocationfloor-owner f) updater-id))
+      (res/Ok (make-revocationfloor (revocationfloor-epoch f) t updater-id))
+      (res/Err "ERR_STATE")))
+
+  ;; Verified NV readback resolves an indeterminate fence to the exact committed monotonic floor.
+  (def ej-rev-floor-resolve-readback ((f RevocationFloor) (updater-id i64) (nv-epoch i64)) -> (res/Result RevocationFloor str)
+    (if (and (revocationfloor-fenced f) (fx= (revocationfloor-owner f) updater-id)
+             (fx>= nv-epoch (revocationfloor-epoch f)))
+      (res/Ok (make-revocationfloor nv-epoch nil 0))
+      (res/Err "ERR_STATE")))
+
+  ;; Registration inheritance: new/replacement executor atomically inherits floor epoch and binds (board, part).
+  ;; Live fence status is always checked against the shared floor record inside floor_lock so clearing the floor
+  ;; fence after verified publication cleanly unblocks registered executors while keeping fenced ones blocked.
+  (def ej-phys-register-executor ((f RevocationFloor) (exec-id i64) (board str) (part str) (attach-gen i64)) -> PhysExecReg
+    (make-physexecreg exec-id board part attach-gen (revocationfloor-epoch f)))
+
+  ;; Mint SiliconQualAuth only against production trust root (rejecting dev/sim signers) + live BootHandoff,
+  ;; TimeBroker [now-lo, now-hi], KeystoreCap NV floor, and discovered hardware/geometry match.
+  (def ej-mint-silicon-qual-auth ((cert SiliconQualCert) (prod-trust-root str)
+                                  (live-board str) (live-part str) (live-geom-dig str) (req-flags i64)
+                                  (live-rel-dig str) (clock-avail bool) (now-lo i64) (now-hi i64)
+                                  (floor RevocationFloor) (attach-gen i64)) -> (res/Result SiliconQualAuth str)
+    (if (and (siliconqualcert-sig-ok cert)
+             (not (equal prod-trust-root ""))
+             (equal (siliconqualcert-signer-id cert) prod-trust-root)
+             (not (equal (siliconqualcert-signer-id cert) "dev-signer"))
+             (not (equal (siliconqualcert-signer-id cert) "sim-signer"))
+             (equal (siliconqualcert-board cert) live-board)
+             (equal (siliconqualcert-part cert) live-part)
+             (equal (siliconqualcert-geom-dig cert) live-geom-dig)
+             (fx= (fxand (siliconqualcert-flags cert) req-flags) req-flags)
+             (not (equal live-rel-dig ""))
+             (equal (siliconqualcert-rel-dig cert) live-rel-dig)
+             clock-avail (fx<= (siliconqualcert-issued cert) now-lo) (fx<= now-hi (siliconqualcert-expires cert))
+             (not (revocationfloor-fenced floor))
+             (fx>= (siliconqualcert-rev-ep cert) (revocationfloor-epoch floor))
+             (fx> attach-gen 0))
+      (res/Ok (make-siliconqualauth live-board live-part attach-gen (siliconqualcert-rev-ep cert)
+                                    (siliconqualcert-issued cert) (siliconqualcert-expires cert)))
+      (res/Err "ERR_KIND")))
+
+  ;; Doorbell check inside floor_lock before MMIO submission. Binds auth.(board, part, attach-gen) to the
+  ;; registered physical executor and checks the LIVE floor fence/epoch; command-level veto returns ERR_KIND
+  ;; with zero bus mutation and media-fail=nil (leaving device_failed_segs unchanged).
+  (def ej-phys-doorbell-check ((reg PhysExecReg) (floor RevocationFloor) (auth (? SiliconQualAuth))
+                               (live-attach i64) (clock-avail bool) (now-lo i64) (now-hi i64)
+                               (jrec-maybe-durable bool) (any-started bool) (delivered-untrusted bool)
+                               (parent-committed bool)) -> DoorbellOutcome
+    (let* ((fenced (revocationfloor-fenced floor))
+           (eff-floor (if (fx> (revocationfloor-epoch floor) (physexecreg-floor-epoch reg))
+                        (revocationfloor-epoch floor) (physexecreg-floor-epoch reg)))
+           (ok (and (not (null auth)) (not fenced) clock-avail
+                    (equal (siliconqualauth-board auth) (physexecreg-board reg))
+                    (equal (siliconqualauth-part auth) (physexecreg-part reg))
+                    (fx= (physexecreg-attach-gen reg) live-attach)
+                    (fx= (siliconqualauth-attach-gen auth) live-attach)
+                    (fx<= (siliconqualauth-issued auth) now-lo)
+                    (fx<= now-hi (siliconqualauth-expires auth))
+                    (fx>= (siliconqualauth-rev-ep auth) eff-floor)))
+           (issued (or jrec-maybe-durable any-started delivered-untrusted))
+           (fs-out (cond (ok 0) (parent-committed 3) (issued 2) (t 1))))
+      (if ok
+        (make-doorbelloutcome t "" nil 0 t nil)
+        (make-doorbelloutcome nil "ERR_KIND" issued fs-out nil nil))))
+
+  ;; Common whole-write preflight (checked BEFORE pre-operation rotation, bus evidence reads, or first PROG)
+  ;; and per-op=2 check: any non-GenesisOnly data write intersecting logical blocks 2..3 requires a
+  ;; session-authorized INTENT->DONE key-write permit and rejects provisioning-blank erase_gen=1 FRESH blocks.
+  (def ej-key-write-preflight-ok-p ((off i64) (n i64) (eb i64) (is-genesis-writer bool)
+                                    (is-prov-blank-fresh bool) (has-session-erase-permit bool)) -> (res/Result bool str)
+    (if (or (fx<= eb 0) (fx< off 0) (fx< n 0))
+      (res/Err "ERR_ARG")
+      (if (fx= n 0) (res/Ok t)
+        (let* ((b0 (fx/ off eb))
+               (b1 (fx/ (fx+ off (fx- n 1)) eb))
+               (hits-key (and (fx<= b0 3) (fx>= b1 2))))
+          (cond
+            ((not hits-key) (res/Ok t))
+            (is-genesis-writer (if is-prov-blank-fresh (res/Ok t) (res/Err "ERR_KIND")))
+            (is-prov-blank-fresh (res/Err "ERR_KIND"))
+            (has-session-erase-permit (res/Ok t))
+            (t (res/Err "ERR_KIND")))))))
+
+  ;; Erase-internal op=4 INVALIDATE-PROGRAM is strictly bound to an active verified INTENT on exact target block.
+  (def ej-key-op4-ok-p ((target-blk i64) (active-intent-blk i64) (intent-verified bool)) -> bool
+    (and intent-verified (fx>= target-blk 0) (fx= target-blk active-intent-blk)))
+
+  ;; Record a pool segment into device_failed_segs ONLY on confirmed terminal media failure (never on floor_lock veto).
+  (def ej-dev-fail-record ((dev-failed (map i64 bool)) (seg i64) (is-confirmed-media-fail bool)) -> (map i64 bool)
+    (if (and is-confirmed-media-fail (fx>= seg 0)) (put dev-failed seg t) dev-failed))
+
+  (def- map-subset-p ((ks (list i64)) (b (map i64 bool))) -> bool
+    (or (null ks) (and (has b (car ks)) (map-subset-p (cdr ks) b))))
+
+  (def- map-union-keys ((ks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks) acc (map-union-keys (cdr ks) (put acc (car ks) t))))
+
+  ;; Phase-2 exact idempotent post-state retired-set union:
+  ;; post_retired == pre_retired U prior_device_failed_segs U step12_failures U step3_retires (at >= 4 usable).
+  (def ej-phase2-retired-ok-p ((nj i64) (pre-ret (map i64 bool)) (prior-dev-fail (map i64 bool))
+                               (step12-fail (map i64 bool)) (step3-ret (map i64 bool))
+                               (post-ret (map i64 bool))) -> bool
+    (let* ((exp (map-union-keys (map-keys step3-ret)
+                  (map-union-keys (map-keys step12-fail)
+                    (map-union-keys (map-keys prior-dev-fail)
+                      (map-union-keys (map-keys pre-ret) (map))))))
+           (usable (fx- nj (len (map-keys post-ret)))))
+      (and (fx>= usable 4)
+           (map-subset-p (map-keys post-ret) exp)
+           (map-subset-p (map-keys exp) post-ret))))
+
+  ;; Precedence when BOTH step3_below_floor AND attachment-generation change occur during Step 4:
+  ;; permanent below-floor ERR_RO latch takes precedence over ERR_STALE.
+  (def ej-step4-below-floor-code ((step3-below-floor bool) (attach-changed bool)) -> str
+    (cond (step3-below-floor "ERR_RO") (attach-changed "ERR_STALE") (t "")))
+
+  ;; Device-scoped quiesce fence on uncertain drain/shutdown blocking replacement reattach until verified reset.
+  (def ej-quiesce-fence-latch ((dev-id str) (attach-gen i64)) -> QuiesceFence
+    (make-quiescefence dev-id attach-gen t))
+
+  (def ej-quiesce-can-attach-p ((f QuiesceFence) (dev-id str) (verified-drain-reset bool)) -> bool
+    (or (not (quiescefence-latched f))
+        (not (equal (quiescefence-dev-id f) dev-id))
+        verified-drain-reset)))
