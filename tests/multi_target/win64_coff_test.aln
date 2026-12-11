@@ -643,6 +643,11 @@
 (def w4-seh-imm ((tx str)) -> i64
   (w4-hex (w4-after tx "$")))
 
+;; Parse the displacement of "leaq\t0x...(%rsp), %rbp" (or "(%rsp)" as 0).
+(def w4-seh-lea-disp ((tx str)) -> i64
+  (let ((body (w4-after tx "leaq\t")))
+    (if (s/starts-with body "(%rsp)") 0 (w4-hex body))))
+
 ;; Simulate a prologue from its first instruction up to end-addr: returns (rsp . rbp) offsets relative to the
 ;; return-address slot (rsp starts at 0), with rbp = 1 when never set.
 (def w4-seh-sim ((insts (list any)) (end-addr i64) (rsp i64) (rbp i64)) -> (list i64)
@@ -653,6 +658,8 @@
         ((s/starts-with tx "push") (w4-seh-sim (cdr insts) end-addr (fx- rsp 8) rbp))
         ((and (s/starts-with tx "subq\t$") (s/ends-with tx ", %rsp")) (w4-seh-sim (cdr insts) end-addr (fx- rsp (w4-seh-imm tx)) rbp))
         ((equal tx "movq\t%rsp, %rbp") (w4-seh-sim (cdr insts) end-addr rsp rsp))
+        ((and (s/starts-with tx "leaq\t") (s/ends-with tx "(%rsp), %rbp"))
+         (w4-seh-sim (cdr insts) end-addr rsp (fx+ rsp (w4-seh-lea-disp tx))))
         (t (w4-seh-sim (cdr insts) end-addr rsp rbp))))))
 
 ;; Check one record's prologue semantically: the unwind codes must bring rsp (from rbp - 16*F with a frame
@@ -984,22 +991,41 @@
 (def w4-big-binds ((i i64) (n i64) (acc str)) -> str
   (if (fx>= i n) acc (w4-big-binds (fx+ i 1) n (cat acc "(a" (str i) " (cons n nil)) "))))
 
-;; Uses ` (sink a0) ...` that keep every binding live across the calls.
+;; Uses ` (sink a0 1) ...` that keep every binding live across non-inlinable allocating calls.
 (def w4-big-uses ((i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n) acc (w4-big-uses (fx+ i 1) n (cat acc " (sink a" (str i) ")"))))
+  (if (fx>= i n) acc (w4-big-uses (fx+ i 1) n (cat acc " (sink a" (str i) " 1)"))))
 
-;; Library whose `many` keeps n conses live across calls, so its counted rbp frame pushes about n GC slots after
-;; push rbp; mov rbp,rsp (more than 30 pushes used to overflow the 4-bit SET_FPREG offset and drop .pdata/.xdata).
+;; Library whose `many` keeps n conses live across recursive allocating `sink` calls (preventing leaf inlining and
+;; allocation-batch collapse), so its counted rbp frame pushes n+4 GC/save slots after push rbp; mov rbp,rsp
+;; (more than 30 pushes used to overflow the 4-bit SET_FPREG offset and drop .pdata/.xdata).
 (def w4-big-frame-src ((n i64)) -> str
-  (cat "(def sink ((x any)) -> i64 (if (null x) 0 1))\n(def many ((n i64)) -> i64\n  (let (" (w4-big-binds 0 n "")
+  (cat "(def sink ((x any) (k i64)) -> i64\n"
+       "  (if (<= k 0) (if (null x) 0 1) (+ (sink (cdr x) (- k 1)) (if (null (cons k x)) 0 1))))\n"
+       "(def many ((n i64)) -> i64\n  (let (" (w4-big-binds 0 n "")
        ")\n    (+ 0" (w4-big-uses 0 n "") ")))\n(export-c \"al_many\" many ((n i64)) -> i64)\n"))
 
-;; Compile each big-frame library with --lib -O1 and require the SEH checker to cover every rsp move with a verified
-;; record (one PASS/FAIL line per n).
-(def w4-big-frame-objs ((st (list i64)) (dir str) (ns (list i64))) -> (list i64) (!io !fs !exec)
-  (if (null ns)
+;; Find the FrameOffset of the unwind record belonging to symbol `fn-addr` (allowing a pre-prologue stack check), or -1.
+(def w4-seh-fn-foff ((recs (list any)) (fn-addr i64)) -> i64
+  (cond
+    ((or (null recs) (fx< fn-addr 0)) -1)
+    ((and (fx>= (nth 0 (car recs)) fn-addr) (fx< (nth 0 (car recs)) (fx+ fn-addr 64)))
+     (if (nth 3 (car recs)) (nth 4 (car recs)) -1))
+    (t (w4-seh-fn-foff (cdr recs) fn-addr))))
+
+;; Return the verified FrameOffset of function `fname` from objdump + readobj text, or -1 if missing/frameless.
+(def w4-seh-fn-foff-from ((dis str) (unw str) (fname str)) -> i64
+  (let* ((syms (w4-seh-syms (s/split-lines dis) (map)))
+         (recs (w4-seh-recs (s/split-lines unw) syms nil nil)))
+    (w4-seh-fn-foff recs (get-or syms fname -1))))
+
+;; Compile each (N . want-foff) big-frame library with --lib -O1, require the SEH checker to verify every rsp move
+;; and prologue, and assert that `xfn_2` (`many`) itself emits the exact expected FrameOffset (0xE below 30 pushes,
+;; 0xF capped at 30 pushes for N >= 28).
+(def w4-big-frame-objs ((st (list i64)) (dir str) (cases (list any))) -> (list i64) (!io !fs !exec)
+  (if (null cases)
     st
-    (let* ((n (car ns))
+    (let* ((n (car (car cases)))
+           (want-foff (cdr (car cases)))
            (src (cat dir "/big" (str n) ".aln"))
            (obj (cat dir "/big" (str n) ".obj"))
            (_w (write-file src (w4-big-frame-src n)))
@@ -1010,13 +1036,17 @@
            (u (if (fx= (nth 0 c) 0) (w4-exec (list ro-bin "--unwind" obj)) c))
            (res (w4-seh-check (nth 1 d) (nth 1 u)))
            (errs (nth 0 res))
+           (got-foff (if (and (fx= (nth 0 d) 0) (fx= (nth 0 u) 0)) (w4-seh-fn-foff-from (nth 1 d) (nth 1 u) "xfn_2") -1))
            (_ (if (pairp errs) (print (cat "    first SEH error: " (car errs))) nil))
+           (_ (if (fx= got-foff want-foff) nil
+                (print (cat "    xfn_2 FrameOffset mismatch: got=" (str got-foff) " want=" (str want-foff)))))
            (ok (and (fx= (nth 0 c) 0) (fx= (nth 0 d) 0) (fx= (nth 0 u) 0) (null errs) (fx> (nth 2 res) 50)
-                    (w4-contains-p (nth 1 u) "FrameOffset: 0xF"))))
+                    (fx= got-foff want-foff))))
       (w4-big-frame-objs
-        (w4-check st (cat "win64 SEH: N=" (str n) " live conses: " (str (nth 1 res)) " call sites in " (str (nth 2 res))
+        (w4-check st (cat "win64 SEH: N=" (str n) " live conses (xfn_2 FrameOffset=" (str got-foff) "): "
+                          (str (nth 1 res)) " call sites in " (str (nth 2 res))
                           " verified records, 0 uncovered rsp moves") ok)
-        dir (cdr ns)))))
+        dir (cdr cases)))))
 
 ;; Win64 unwind for counted rbp frames with more than 30 pushes (mt2 r15 #2): SET_FPREG(rbp, 15) closes the prolog
 ;; right after the 30th push, a nonvolatile push past it fails closed, and real objects keep their .pdata/.xdata.
@@ -1049,7 +1079,8 @@
                 (and (not (fx= (nth 0 bnofp) 0)) (w4-contains-p (nth 2 bnofp) "prologue longer than 255 bytes")))))
     (if (not (and (w4-tool-exists-p (w4-readobj)) (w4-tool-exists-p (w4-objdump))))
       (w4-skip st5 "win64 SEH: big counted frames keep verified .pdata/.xdata" "llvm-readobj+objdump")
-      (w4-big-frame-objs st5 dir (list 28 29 30 31 32 130)))))
+      (w4-big-frame-objs st5 dir
+        (list (cons 24 14) (cons 28 15) (cons 29 15) (cons 30 15) (cons 31 15) (cons 32 15) (cons 130 15))))))
 
 ;; Text of function fname in objdump output dis, up to the next function header ("" when absent).
 (def w4-fn-text ((dis str) (fname str)) -> str
