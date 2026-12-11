@@ -100,13 +100,16 @@
   (def- wrap-s32 ((x i64)) -> i64
     (fx- (fxand (fx+ x 2147483648) 4294967295) 2147483648))
 
-  ;; Local inlineable `silk_SAT16`, `silk_RSHIFT_ROUND` (`sh >= 2`), `silk_RAND`, and `silk_SMULWW`.
+  ;; Local inlineable `silk_SAT16` clamp to `[-32768, 32767]`.
   (def- sat16-fast ((x i64)) -> i64
     (cond ((fx> x 32767) 32767) ((fx< x -32768) -32768) (t x)))
+  ;; Local inlineable `silk_RSHIFT_ROUND` (`sh >= 2`).
   (def- rshift-round-fast ((a i64) (sh i64)) -> i64
     (fxshr (fx+ (fxshr a (fx- sh 1)) 1) 1))
+  ;; Local inlineable `silk_RAND` 32-bit LCG step.
   (def- rand-fast ((seed i64)) -> i64
     (wrap-s32 (fx+ 907633515 (fx* seed 196314165))))
+  ;; Local inlineable `silk_SMULWW` `(a * b) >> 16` wrapped to s32.
   (def- smulww-fast ((a i64) (b i64)) -> i64
     (let* ((ah (fxshr a 16)) (al (fxand a 65535))
            (bh (fxshr b 16)) (bl (fxand b 65535)))
@@ -565,7 +568,7 @@
                         (i64-vec-set (i64-vec-set buf s-idx (wrap-s32 (fxshl rv 1)))
                                      (fx+ res-base i) rv)))))
 
-  ;; LPC synthesis subframe loop reading `res` from `buf[res-off..res-off+slen)` (voiced) or external `exc` (unvoiced).
+  ;; LPC synthesis subframe loop reading voiced `res` from `buf[res-off..res-off+slen)`.
   (def- lpc-subfr-self ((res-off i64) (a i64-vec) (ord i64) (gain-q10 i64)
                         (i i64) (slen i64) (slpc-base i64) (xq-off i64) (buf !i64-vec)) -> !i64-vec
     (if (fx>= i slen)
