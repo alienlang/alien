@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 224 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41,6 +41,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -4081,6 +4085,932 @@ export function xaAirOptLPostDceCascade(blks: unknown, blkidx: unknown, chg: unk
       const pr = xaAirOptPruneUnreachableWithRpo(head(tr), blkidx, null);
       const dr = xaAirOptDceAfterPrune(pr, (al_truthy(hasHnd) ? hasHnd : hasHcase));
       return xaAirOptLPostDceCascade(head(dr), nth(1n, pr), true, hasHnd, hasHcase, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** True when `v` is an exact signed 32-bit integer immediate encodable in x86-64 `tc_store_imm` (op 150). */
+// local
+function xaBeX64OvfI32P(v: unknown): unknown {
+  return (
+    numberp(v) &&
+    (al_bool((!f64p(v))) && (al_bool((v >= -2147483648n)) && al_bool((v <= 2147483647n))))
+  );
+}
+
+/** Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`. */
+// local
+function xaBeX64OvfDelOverlap(keys: unknown, off: unknown, m: unknown): unknown {
+  if ((keys === null)) {
+    return m;
+  } else {
+    const k = head(keys);
+    const d = al_wrap((k - off));
+    return xaBeX64OvfDelOverlap(tail(keys), off, (((d > -8n) && (d < 8n)) ? mapDel(m, k) : m));
+  }
+}
+
+/** True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read). */
+// local
+function xaBeX64R11DeadAtP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 2n) && (nth(1n, ins) === 11n) && (!(nth(2n, ins) === 11n)))) {
+      return true;
+    } else if (((op === 1n) && (nth(1n, ins) === 11n) && (!(nth(2n, ins) === 11n)))) {
+      return true;
+    } else if ((((op === 4n) || (op === 70n)) && (nth(1n, ins) === 11n))) {
+      return true;
+    } else if (((op === 9n) || (op === 7n) || (op === 21n))) {
+      return true;
+    } else if (((op === 150n) ||
+      ((op === 1n) && (!(nth(2n, ins) === 11n))) ||
+      ((op === 2n) && (!(nth(1n, ins) === 11n)) && (!(nth(2n, ins) === 11n))) ||
+      ((op === 4n) && (!(nth(1n, ins) === 11n))) ||
+      ((op === 70n) && (!(nth(1n, ins) === 11n))) ||
+      ((op === 71n) && (!(nth(2n, ins) === 11n))) ||
+      ((op === 3n) && (!(nth(1n, ins) === 11n)) && (!(nth(3n, ins) === 11n))) ||
+      ((op === 137n) && (!(nth(1n, ins) === 11n))) ||
+      ((op === 31n) && (!(nth(1n, ins) === 11n))) ||
+      ((op === 10n) && (!(nth(1n, ins) === 11n))))) {
+      return xaBeX64R11DeadAtP(tail(xs));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Collect consecutive `(71 tc-off 11)` stores into `tc[512..]` at the head of `xs`, returning `(rev-offs . rest)`. */
+// local
+function xaBeX64OvfTakeR11Tcstores(xs: unknown, acc: unknown): unknown {
+  if ((pairp(xs) &&
+    al_truthy((() => {
+      const ins = head(xs);
+      return (
+        al_bool((head(ins) === 71n)) &&
+        (al_bool((nth(1n, ins) >= 512n)) && al_bool((nth(2n, ins) === 11n)))
+      );
+    })()))) {
+    return xaBeX64OvfTakeR11Tcstores(tail(xs), cons(nth(1n, head(xs)), acc));
+  } else {
+    return cons(acc, xs);
+  }
+}
+
+/** Emit `(150 tc-off imm)` for each offset in reversed `offs`, prepending onto `acc`. */
+// local
+function xaBeX64OvfEmitImm150s(offs: unknown, imm: unknown, acc: unknown): unknown {
+  if ((offs === null)) {
+    return acc;
+  } else {
+    return xaBeX64OvfEmitImm150s(tail(offs), imm, cons([150n, head(offs), imm], acc));
+  }
+}
+
+/** Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`. */
+// local
+function xaBeX64FwdImmOvfLoop(xs: unknown, safeSlotMin: unknown, regM: unknown, slotM: unknown, acc: unknown, chg: unknown): unknown {
+  if ((xs === null)) {
+    return cons((al_truthy(chg) ? reverse(acc) : null), chg);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if (((op === 2n) && (nth(1n, ins) === 11n) && (nth(2n, ins) === 5n) && slotM.has(nth(3n, ins)))) {
+      const imm = (slotM.get(nth(3n, ins)) ?? null);
+      const tk = xaBeX64OvfTakeR11Tcstores(r1, null);
+      const offs = head(tk);
+      const rest = tail(tk);
+      if ((pairp(offs) && al_truthy(xaBeX64R11DeadAtP(rest)))) {
+        return xaBeX64FwdImmOvfLoop(rest, safeSlotMin, mapDel(regM, 11n), slotM, xaBeX64OvfEmitImm150s(reverse(offs), imm, acc), true);
+      } else {
+        return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, mapPut(regM, 11n, imm), slotM, cons(ins, acc), chg);
+      }
+    } else if (((op === 142n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < 0n) && (nth(2n, ins) >= safeSlotMin))) {
+      const off = nth(2n, ins);
+      const imm = nth(3n, ins);
+      const sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM);
+      const sm1 = (al_truthy(xaBeX64OvfI32P(imm)) ? mapPut(sm0, off, imm) : sm0);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, regM, sm1, cons(ins, acc), chg);
+    } else if (((op === 3n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < 0n) && (nth(2n, ins) >= safeSlotMin))) {
+      const off = nth(2n, ins);
+      const src = nth(3n, ins);
+      const sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM);
+      const sm1 = (regM.has(src) ? mapPut(sm0, off, (regM.get(src) ?? null)) : sm0);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, regM, sm1, cons(ins, acc), chg);
+    } else if (((op === 4n) && (!(nth(1n, ins) === 4n)) && (!(nth(1n, ins) === 5n)))) {
+      const r = nth(1n, ins);
+      const imm = nth(2n, ins);
+      const rm1 = (al_truthy(xaBeX64OvfI32P(imm)) ? mapPut(regM, r, imm) : mapDel(regM, r));
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, rm1, slotM, cons(ins, acc), chg);
+    } else if (((op === 163n) &&
+      (nth(1n, ins) === nth(2n, ins)) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)))) {
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, mapPut(regM, nth(1n, ins), 0n), slotM, cons(ins, acc), chg);
+    } else if (((op === 0n) ||
+      (op === 5n) ||
+      (op === 6n) ||
+      (op === 7n) ||
+      (op === 8n) ||
+      (op === 9n) ||
+      (op === 21n) ||
+      (op === 53n) ||
+      (op === 59n) ||
+      (op === 60n) ||
+      (op === 18n) ||
+      (op === 19n) ||
+      (op === 20n))) {
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, new Map(), new Map(), cons(ins, acc), chg);
+    } else if (((((op === 39n) ||
+          (op === 136n) ||
+          (op === 144n) ||
+          (op === 96n) ||
+          (op === 98n) ||
+          (op === 115n) ||
+          (op === 3n) ||
+          (op === 142n)) &&
+        (nth(1n, ins) === 5n)) ||
+      (((op === 41n) || (op === 43n) || (op === 45n) || (op === 188n) || (op === 211n)) &&
+        ((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))))) {
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, new Map(), new Map(), cons(ins, acc), chg);
+    } else if (((op === 71n) || (op === 150n) || (op === 3n) || (op === 142n))) {
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, regM, slotM, cons(ins, acc), chg);
+    } else {
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, new Map(), slotM, cons(ins, acc), chg);
+    }
+  }
+}
+
+/** Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs. */
+export function xaBeX64FwdImmOvfStores(ir: unknown, safeSlotMin: unknown): unknown {
+  if (((ir === null) || (safeSlotMin >= 0n))) {
+    return ir;
+  } else {
+    const r = xaBeX64FwdImmOvfLoop(ir, safeSlotMin, new Map(), new Map(), null, null);
+    if (al_truthy(tail(r))) {
+      return head(r);
+    } else {
+      return ir;
+    }
+  }
+}
+
+/** True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `tc[512..]`. */
+// local
+function xaBeX64TcOvfNoreturnP(lbl: unknown): unknown {
+  return (
+    stringp(lbl) &&
+    (
+      (al_bool((al_len(lbl) > 7n)) && al_equal(al_sub(lbl, 0n, 7n), "rt_err_")) ||
+      (
+        al_equal(lbl, "rt_prim_oob") ||
+        (
+          al_equal(lbl, "rt_prim_oob_val") ||
+          (
+            al_equal(lbl, "rt_div_zero") ||
+            (
+              al_equal(lbl, "rt_sb_cap_err") ||
+              (
+                al_equal(lbl, "rt_sb_stack_err") ||
+                (
+                  al_equal(lbl, "rt_sandbox_fuel_err") ||
+                  (al_equal(lbl, "rt_gc_oom") || (al_equal(lbl, "rt_fatal_str") || al_equal(lbl, "rt_b_error")))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via
+ * canonical prologue/epilogue (`push`/`pop`/`mov rbp,rsp`/`mov rsp,rbp`) or aligned 64-bit `[rbp-k]` load/store.
+ */
+// local
+function xaBeX64TcOvfBadRbpOpP(op: unknown, ins: unknown): unknown {
+  const u = xaBeX64LvScRwMask(ins, 0n);
+  return al_bool((!(al_truthy(((al_equal(ins, [18n, 5n]) ||
+    al_equal(ins, [19n, 5n]) ||
+    al_equal(ins, [1n, 5n, 4n]) ||
+    al_equal(ins, [1n, 4n, 5n])) ? true : (((op === 2n) && (nth(2n, ins) === 5n)) ? (
+    al_bool((!(nth(1n, ins) === 5n))) &&
+    (al_bool((nth(3n, ins) < 0n)) && al_bool(((nth(3n, ins) & 7n) === 0n)))
+  ) : (((op === 3n) && (nth(1n, ins) === 5n)) ? (
+    al_bool((!(nth(3n, ins) === 5n))) &&
+    (al_bool((nth(2n, ins) < 0n)) && al_bool(((nth(2n, ins) & 7n) === 0n)))
+  ) : (((op === 142n) && (nth(1n, ins) === 5n)) ? (al_bool((nth(2n, ins) < 0n)) && al_bool(((nth(2n, ins) & 7n) === 0n))) : (((u >= 0n) && ((u & 32n) === 0n)) ? true : (((op === 0n) ||
+    (op === 5n) ||
+    (op === 6n) ||
+    (op === 7n) ||
+    (op === 8n) ||
+    (op === 9n) ||
+    (op === 20n) ||
+    (op === 21n) ||
+    (op === 51n) ||
+    (op === 52n) ||
+    (op === 54n) ||
+    (op === 55n) ||
+    (op === 68n) ||
+    (op === 75n) ||
+    (op === 82n) ||
+    (op === 83n) ||
+    (op === 85n) ||
+    (op === 86n) ||
+    (op === 87n) ||
+    (op === 88n) ||
+    (op === 89n) ||
+    (op === 90n) ||
+    (op === 91n) ||
+    (op === 94n) ||
+    (op === 99n) ||
+    (op === 100n) ||
+    (op === 101n) ||
+    (op === 102n) ||
+    (op === 116n) ||
+    (op === 117n) ||
+    (op === 118n) ||
+    (op === 119n) ||
+    (op === 152n) ||
+    (op === 168n) ||
+    (op === 179n) ||
+    (op === 180n) ||
+    (op === 181n) ||
+    (op === 184n) ||
+    (op === 185n) ||
+    (op === 186n) ||
+    (op === 191n) ||
+    (op === 192n) ||
+    (op === 193n) ||
+    (op === 194n) ||
+    (op === 195n) ||
+    ((op >= 198n) && (op <= 206n)) ||
+    (op === 208n) ||
+    (op === 209n) ||
+    ((op >= 212n) && (op <= 226n)) ||
+    (op === 243n) ||
+    (op === 244n)) ? true : (((op === 18n) ||
+    (op === 19n) ||
+    (op === 57n) ||
+    (op === 58n) ||
+    (op === 63n) ||
+    (op === 64n) ||
+    (op === 65n) ||
+    (op === 66n) ||
+    (op === 67n) ||
+    (op === 80n) ||
+    (op === 84n) ||
+    (op === 93n) ||
+    (op === 96n) ||
+    (op === 98n) ||
+    (op === 115n) ||
+    (op === 137n) ||
+    (op === 138n) ||
+    (op === 151n) ||
+    (op === 183n) ||
+    (op === 207n) ||
+    (op === 238n)) ? al_bool((!(nth(1n, ins) === 5n))) : (((op === 17n) ||
+    (op === 79n) ||
+    (op === 81n) ||
+    (op === 92n) ||
+    (op === 95n) ||
+    (op === 97n) ||
+    (op === 114n)) ? al_bool((!(nth(2n, ins) === 5n))) : (((op === 29n) || (op === 30n) || (op === 69n) || (op === 78n) || (op === 139n) || (op === 189n)) ? (al_bool((!(nth(1n, ins) === 5n))) && al_bool((!(nth(2n, ins) === 5n)))) : null)))))))))))));
+}
+
+/** Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok). */
+// local
+function xaBeX64TcOvfCfgBuild(xs: unknown, curLbl: unknown, defs: unknown, succsM: unknown): unknown {
+  if ((xs === null)) {
+    return succsM;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((op === 0n)) {
+      const nlbl = nth(1n, ins);
+      const sm1 = ((curLbl === null) ? succsM : mapPut(succsM, curLbl, cons(nlbl, (succsM.get(curLbl) ?? null))));
+      return xaBeX64TcOvfCfgBuild(r1, nlbl, defs, sm1);
+    } else if (((op === 5n) || (op === 6n))) {
+      const tgt = nth(2n, ins);
+      const sm1 = (
+        ((!(curLbl === null)) && defs.has(tgt))
+          ? mapPut(succsM, curLbl, cons(tgt, (succsM.get(curLbl) ?? null)))
+          : succsM
+      );
+      return xaBeX64TcOvfCfgBuild(r1, curLbl, defs, sm1);
+    } else if (((op === 7n) || (op === 8n))) {
+      const tgt = nth(1n, ins);
+      const sm1 = (
+        ((!(curLbl === null)) && defs.has(tgt))
+          ? mapPut(succsM, curLbl, cons(tgt, (succsM.get(curLbl) ?? null)))
+          : succsM
+      );
+      return xaBeX64TcOvfCfgBuild(r1, null, defs, sm1);
+    } else if (((op === 21n) || (op === 75n) || (op === 9n))) {
+      return xaBeX64TcOvfCfgBuild(r1, null, defs, succsM);
+    } else {
+      return xaBeX64TcOvfCfgBuild(r1, curLbl, defs, succsM);
+    }
+  }
+}
+
+/** Iterative three-color DFS (1=gray, 2=black) verifying a local IR CFG has zero cycles. */
+// local
+function xaBeX64TcOvfDfs(stk: unknown, color: unknown, succsM: unknown): unknown {
+  if ((stk === null)) {
+    return cons(true, color);
+  } else {
+    const top = head(stk);
+    const u = head(top);
+    const rem = tail(top);
+    if ((rem === null)) {
+      return xaBeX64TcOvfDfs(tail(stk), mapPut(color, u, 2n), succsM);
+    } else {
+      const v = head(rem);
+      const nstk = cons(cons(u, tail(rem)), tail(stk));
+      const vc = (color.get(v) ?? null);
+      if (al_equal(vc, 1n)) {
+        return cons(null, color);
+      } else if (al_equal(vc, 2n)) {
+        return xaBeX64TcOvfDfs(nstk, color, succsM);
+      } else {
+        return xaBeX64TcOvfDfs(cons(cons(v, (succsM.get(v) ?? null)), nstk), mapPut(color, v, 1n), succsM);
+      }
+    }
+  }
+}
+
+/** Run three-color cycle detection across all local labels in `ks`. */
+// local
+function xaBeX64TcOvfAcyclicP(ks: unknown, color: unknown, succsM: unknown): unknown {
+  if ((ks === null)) {
+    return true;
+  } else if ((!((color.get(head(ks)) ?? null) === null))) {
+    return xaBeX64TcOvfAcyclicP(tail(ks), color, succsM);
+  } else {
+    const u = head(ks);
+    const r = xaBeX64TcOvfDfs([cons(u, (succsM.get(u) ?? null))], mapPut(color, u, 1n), succsM);
+    if ((head(r) === null)) {
+      return null;
+    } else {
+      return xaBeX64TcOvfAcyclicP(tail(ks), tail(r), succsM);
+    }
+  }
+}
+
+/** Whole-function safety scan for acyclic call-free uncounted direct-TC overflow-arg reads; returns `(defs ref-lbls wr-cnt bad-slot)` or nil. */
+// local
+function xaBeX64TcOvfScan(xs: unknown, seenLbls: unknown, refLbls: unknown, wrCnt: unknown, badSlot: unknown, hasOvf: unknown): unknown {
+  if ((xs === null)) {
+    if (al_truthy(hasOvf)) {
+      return [seenLbls, refLbls, wrCnt, badSlot];
+    } else {
+      return null;
+    }
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 53n) || (op === 59n) || (op === 60n) || (op === 177n) || (op === 178n))) {
+      return null;
+    } else if (((op === 9n) && (!(al_truthy(xaBeX64TcOvfNoreturnP(nth(1n, ins))))))) {
+      return null;
+    } else if ((((op === 71n) || (op === 150n)) && (nth(1n, ins) >= 512n))) {
+      return null;
+    } else if (((op === 70n) && (nth(2n, ins) === 0n))) {
+      return null;
+    } else if (al_truthy(xaBeX64TcOvfBadRbpOpP(op, ins))) {
+      return null;
+    } else if ((op === 0n)) {
+      return xaBeX64TcOvfScan(tail(xs), mapPut(seenLbls, nth(1n, ins), true), refLbls, wrCnt, badSlot, hasOvf);
+    } else if (((op === 5n) || (op === 6n))) {
+      return xaBeX64TcOvfScan(tail(xs), seenLbls, mapPut(refLbls, nth(2n, ins), true), wrCnt, badSlot, hasOvf);
+    } else if (((op === 7n) || (op === 8n))) {
+      return xaBeX64TcOvfScan(tail(xs), seenLbls, mapPut(refLbls, nth(1n, ins), true), wrCnt, badSlot, hasOvf);
+    } else if (((op === 70n) && (nth(2n, ins) >= 512n))) {
+      return xaBeX64TcOvfScan(tail(xs), seenLbls, refLbls, wrCnt, badSlot, true);
+    } else if (((op === 3n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < 0n))) {
+      const disp = nth(2n, ins);
+      if ((!((disp & 7n) === 0n))) {
+        return null;
+      } else {
+        const prev = (wrCnt.get(disp) ?? null);
+        return xaBeX64TcOvfScan(tail(xs), seenLbls, refLbls, mapPut(wrCnt, disp, ((prev === null) ? 1n : al_wrap((prev + 1n)))), badSlot, hasOvf);
+      }
+    } else if (((op === 2n) && (nth(2n, ins) === 5n) && (nth(3n, ins) < 0n))) {
+      if ((!((nth(3n, ins) & 7n) === 0n))) {
+        return null;
+      } else {
+        return xaBeX64TcOvfScan(tail(xs), seenLbls, refLbls, wrCnt, badSlot, hasOvf);
+      }
+    } else if (((op === 142n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < 0n))) {
+      return xaBeX64TcOvfScan(tail(xs), seenLbls, refLbls, wrCnt, mapPut(badSlot, nth(2n, ins), true), hasOvf);
+    } else {
+      return xaBeX64TcOvfScan(tail(xs), seenLbls, refLbls, wrCnt, badSlot, hasOvf);
+    }
+  }
+}
+
+/** Walk the straight-line entry dominator prefix to map single-write `[rbp+disp]` overflow-arg spill slots to `tc[off]`. */
+// local
+function xaBeX64TcOvfFindSlots(xs: unknown, refLbls: unknown, wrCnt: unknown, badSlot: unknown, regM: unknown, slotM: unknown): unknown {
+  if ((xs === null)) {
+    return slotM;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 7n) || (op === 8n) || (op === 9n) || (op === 21n))) {
+      return slotM;
+    } else if (((op === 0n) && refLbls.has(nth(1n, ins)))) {
+      return slotM;
+    } else if (((op === 70n) && (nth(2n, ins) >= 512n))) {
+      return xaBeX64TcOvfFindSlots(tail(xs), refLbls, wrCnt, badSlot, mapPut(regM, nth(1n, ins), nth(2n, ins)), slotM);
+    } else if (((op === 2n) && (nth(2n, ins) === 5n) && slotM.has(nth(3n, ins)))) {
+      return xaBeX64TcOvfFindSlots(tail(xs), refLbls, wrCnt, badSlot, mapPut(regM, nth(1n, ins), (slotM.get(nth(3n, ins)) ?? null)), slotM);
+    } else if ((op === 1n)) {
+      const dst = nth(1n, ins);
+      const src = nth(2n, ins);
+      const rm1 = (regM.has(src) ? mapPut(regM, dst, (regM.get(src) ?? null)) : mapDel(regM, dst));
+      return xaBeX64TcOvfFindSlots(tail(xs), refLbls, wrCnt, badSlot, rm1, slotM);
+    } else if (((op === 3n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < 0n))) {
+      const disp = nth(2n, ins);
+      const src = nth(3n, ins);
+      const sm1 = (
+        ((!badSlot.has(disp)) && al_equal((wrCnt.get(disp) ?? null), 1n) && regM.has(src))
+          ? mapPut(slotM, disp, (regM.get(src) ?? null))
+          : slotM
+      );
+      return xaBeX64TcOvfFindSlots(tail(xs), refLbls, wrCnt, badSlot, regM, sm1);
+    } else if (((op === 0n) ||
+      (op === 5n) ||
+      (op === 6n) ||
+      (op === 10n) ||
+      (op === 22n) ||
+      (op === 28n) ||
+      (op === 31n) ||
+      (op === 137n) ||
+      (op === 150n) ||
+      (op === 71n) ||
+      (op === 18n) ||
+      (op === 20n) ||
+      (op === 142n) ||
+      (op === 3n))) {
+      return xaBeX64TcOvfFindSlots(tail(xs), refLbls, wrCnt, badSlot, regM, slotM);
+    } else if (((op === 2n) ||
+      (op === 4n) ||
+      (op === 11n) ||
+      (op === 12n) ||
+      (op === 16n) ||
+      (op === 70n) ||
+      ((op >= 23n) && (op <= 27n)) ||
+      ((op >= 32n) && (op <= 36n)) ||
+      (op === 163n))) {
+      return xaBeX64TcOvfFindSlots(tail(xs), refLbls, wrCnt, badSlot, mapDel(regM, nth(1n, ins)), slotM);
+    } else {
+      return xaBeX64TcOvfFindSlots(tail(xs), refLbls, wrCnt, badSlot, new Map(), slotM);
+    }
+  }
+}
+
+/** Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`. */
+// local
+function xaBeX64TcOvfRewrite(xs: unknown, slotM: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if (((op === 70n) &&
+      (nth(1n, ins) === 11n) &&
+      (nth(2n, ins) >= 512n) &&
+      pairp(r1) &&
+      al_truthy((() => {
+        const n1 = head(r1);
+        return (
+          al_bool((head(n1) === 3n)) &&
+          (
+            al_bool((nth(1n, n1) === 5n)) &&
+            (al_bool((nth(3n, n1) === 11n)) && al_bool(slotM.has(nth(2n, n1))))
+          )
+        );
+      })()) &&
+      al_truthy(xaBeX64R11DeadAtP(tail(r1))))) {
+      return xaBeX64TcOvfRewrite(tail(r1), slotM, acc);
+    } else if (((op === 3n) && (nth(1n, ins) === 5n) && slotM.has(nth(2n, ins)))) {
+      return xaBeX64TcOvfRewrite(r1, slotM, acc);
+    } else if (((op === 2n) && (nth(2n, ins) === 5n) && slotM.has(nth(3n, ins)))) {
+      return xaBeX64TcOvfRewrite(r1, slotM, cons([70n, nth(1n, ins), (slotM.get(nth(3n, ins)) ?? null)], acc));
+    } else {
+      return xaBeX64TcOvfRewrite(r1, slotM, cons(ins, acc));
+    }
+  }
+}
+
+/** Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70). */
+export function xaBeX64TcOvfLeafFwd(ir: unknown): unknown {
+  if ((ir === null)) {
+    return ir;
+  } else {
+    const sc = xaBeX64TcOvfScan(ir, new Map(), new Map(), new Map(), new Map(), null);
+    if ((sc === null)) {
+      return ir;
+    } else {
+      const defs = nth(0n, sc);
+      const succsM = xaBeX64TcOvfCfgBuild(ir, null, defs, new Map());
+      if ((!(al_truthy(xaBeX64TcOvfAcyclicP(mapKeys(defs), new Map(), succsM))))) {
+        return ir;
+      } else {
+        const slotM = xaBeX64TcOvfFindSlots(ir, nth(1n, sc), nth(2n, sc), nth(3n, sc), new Map(), new Map());
+        if ((al_len(slotM) === 0n)) {
+          return ir;
+        } else {
+          return xaBeX64TcOvfRewrite(ir, slotM, null);
+        }
+      }
+    }
+  }
+}
+
+/** Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`). */
+// local
+function xaAirIpaFixPidxMap(params: unknown, idx: bigint, acc: unknown): unknown {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const p = head(params);
+    const nm = xaAirVParamName(p);
+    const ty = al_str(xaAirVParamType(p));
+    const pf = xaAirVParamFacts(p);
+    return xaAirIpaFixPidxMap(tail(params), al_wrap((idx + 1n)), (
+      (al_equal(ty, "val") && (!(al_truthy(xaAirVHasFactP(pf, "fix")))))
+        ? mapPut(acc, nm, idx)
+        : acc
+    ));
+  }
+}
+
+/** Scan entry block instructions for `(h.check (kind fix) (var p))` guards, returning map `param-idx -> t`. */
+// local
+function xaAirIpaFixScanEntry(insts: unknown, i: bigint, n: bigint, pidxM: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const nacc = (
+      (al_equal(op, "h.check") &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-kind")) &&
+        al_equal(xaAirVOpArg1(head(args)), "fix") &&
+        al_eq(xaAirVOpTag(head(tail(args))), sym("var")))
+        ? (() => {
+          const idx = (pidxM.get(xaAirVOpArg1(head(tail(args)))) ?? null);
+          if ((idx === null)) {
+            return acc;
+          } else {
+            return mapPut(acc, idx, true);
+          }
+        })()
+        : acc
+    );
+    return xaAirIpaFixScanEntry(insts, al_wrap((i + 1n)), n, pidxM, nacc);
+  }
+}
+
+/** Collect pure single-return candidates with `>= 2` entry `h.check fix` param guards and zero entry predecessors into `fn-name -> (fn . fix-idx-m)`. */
+// local
+function xaAirIpaFixCands(funcs: unknown, acc: unknown): unknown {
+  if ((funcs === null)) {
+    return acc;
+  } else {
+    const fn = head(funcs);
+    const blks = xaAirFnBlocks(fn);
+    const nb = al_len(blks);
+    const blkidx = xaAirFnBlkidx(fn);
+    const nacc = (
+      (al_equal(xaAirFnCaps(fn), 0n) &&
+        (xaListLen(xaAirFnRets(fn)) === 1n) &&
+        (nb >= 1n) &&
+        (!(blkidx === null)) &&
+        (!al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
+        (!(al_truthy(xaAirIpaHasHandlerP(blks, 0n, nb)))) &&
+        (!(al_truthy(xaAirOptHInlineEntryHasPredP(blks, 0n, nb, blkidx)))))
+        ? (() => {
+          const blk0 = al_vec_ref(blks, 0n);
+          const pidxM = xaAirIpaFixPidxMap(xaAirBlkParams(blk0), 0n, new Map());
+          const insts = xaAirBlkInsts(blk0);
+          const fm = (
+            (al_len(pidxM) < 2n)
+              ? new Map()
+              : xaAirIpaFixScanEntry(insts, 0n, al_len(insts), pidxM, new Map())
+          );
+          if ((al_len(fm) >= 2n)) {
+            return mapPut(acc, xaAirFnName(fn), cons(fn, fm));
+          } else {
+            return acc;
+          }
+        })()
+        : acc
+    );
+    return xaAirIpaFixCands(tail(funcs), nacc);
+  }
+}
+
+/** Check whether every incoming edge operand in `edges` at param slot `pos` satisfies `xa-air-ipa-fix-op-p`. */
+// local
+function xaAirIpaFixEdgesOkP(edges: unknown, pos: bigint, blks: unknown, vt: unknown, incM: unknown, fuel: bigint): unknown {
+  if ((edges === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const args = head(edges);
+    return ((pos < xaListLen(args)) ? xaAirIpaFixOpP(nth(pos, args), blks, vt, incM, fuel) : null);
+  })())) {
+    return xaAirIpaFixEdgesOkP(tail(edges), pos, blks, vt, incM, fuel);
+  } else {
+    return null;
+  }
+}
+
+/** Find 0-based index of `nm` in block parameter list `bparams`, or -1 if absent. */
+// local
+function xaAirIpaFixBpPos(bparams: unknown, nm: unknown, i: bigint): unknown {
+  if ((bparams === null)) {
+    return -1n;
+  } else if (al_equal(xaAirVParamName(head(bparams)), nm)) {
+    return i;
+  } else {
+    return xaAirIpaFixBpPos(tail(bparams), nm, al_wrap((i + 1n)));
+  }
+}
+
+/** True when `opnd` is provably `"fix"` in `caller` (fixnum immediate, `"fix"` fact, fix-producing op, or all-fix phi). */
+// local
+function xaAirIpaFixOpP(opnd: unknown, blks: unknown, vt: unknown, incM: unknown, fuel: bigint): unknown {
+  const tag = xaAirVOpTag(opnd);
+  if (al_eq(tag, sym("imm-i"))) {
+    const v = xaAirVOpArg1(opnd);
+    return (numberp(v) ? ((!f64p(v)) ? xaAirLFixnumFits(v) : null) : null);
+  } else if (al_eq(tag, sym("var"))) {
+    const vn = xaAirVOpArg1(opnd);
+    const ve = (vt.get(vn) ?? null);
+    if ((ve === null)) {
+      return null;
+    } else if (al_truthy(xaAirVHasFactP(nth(2n, ve), "fix"))) {
+      return true;
+    } else if (((nth(3n, ve) >= 0n) && (nth(4n, ve) >= 0n))) {
+      const ins = al_vec_ref(xaAirBlkInsts(al_vec_ref(blks, nth(3n, ve))), nth(4n, ve));
+      const op = al_str(xaAirInstOp(ins));
+      const args = xaAirInstArgs(ins);
+      return (
+        al_equal(xaAirOptHDefProvenFact(op, args), "fix") ||
+        (
+          al_equal(op, "h.check") &&
+          (
+            pairp(args) &&
+            (al_eq(xaAirVOpTag(head(args)), sym("imm-kind")) && al_equal(xaAirVOpArg1(head(args)), "fix"))
+          )
+        )
+      );
+    } else if (((fuel > 0n) && (nth(3n, ve) > 0n) && (nth(4n, ve) < 0n))) {
+      const blk = al_vec_ref(blks, nth(3n, ve));
+      const pos = xaAirIpaFixBpPos(xaAirBlkParams(blk), vn, 0n);
+      const eds = (incM.get(xaAirBlkName(blk)) ?? null);
+      return (
+        (pos >= 0n)
+          ? (pairp(eds) ? xaAirIpaFixEdgesOkP(eds, pos, blks, vt, incM, al_wrap((fuel - 1n))) : null)
+          : null
+      );
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`. */
+// local
+function xaAirIpaFixArgsOkP(cargs: unknown, idx: bigint, fixIdxM: unknown, blks: unknown, vt: unknown, incM: unknown): unknown {
+  if ((cargs === null)) {
+    return true;
+  } else if ((fixIdxM.has(idx) && (!(al_truthy(xaAirIpaFixOpP(head(cargs), blks, vt, incM, 2n)))))) {
+    return null;
+  } else {
+    return xaAirIpaFixArgsOkP(tail(cargs), al_wrap((idx + 1n)), fixIdxM, blks, vt, incM);
+  }
+}
+
+/** Annotate entry parameters whose index is in `fix-idx-m` with `"fix"` fact. */
+// local
+function xaAirIpaFixAddPfacts(params: unknown, idx: bigint, fixIdxM: unknown, acc: unknown): unknown {
+  if ((params === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(params);
+    const nm = xaAirVParamName(p);
+    const ty = xaAirVParamType(p);
+    const pf = xaAirVParamFacts(p);
+    const np = (
+      (fixIdxM.has(idx) && (!(al_truthy(xaAirVHasFactP(pf, "fix")))))
+        ? [nm, ty, cons("fix", pf)]
+        : p
+    );
+    return xaAirIpaFixAddPfacts(tail(params), al_wrap((idx + 1n)), fixIdxM, cons(np, acc));
+  }
+}
+
+/** Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters. */
+// local
+function xaAirIpaFixMakeClone(fn: unknown, fixIdxM: unknown, newName: unknown): unknown {
+  const blks = xaAirFnBlocks(fn);
+  const nb = al_len(blks);
+  const blk0 = al_vec_ref(blks, 0n);
+  const nparams = xaAirIpaFixAddPfacts(xaAirBlkParams(blk0), 0n, fixIdxM, null);
+  const nblk0 = xaAirMkBlk(
+    0n,
+    xaAirBlkName(blk0),
+    nparams,
+    xaAirBlkInsts(blk0),
+    xaAirBlkTerm(blk0),
+    xaAirBlkAttrs(blk0)
+  );
+  const nblks = xaAirOptHMergeBlks(blks, 0n, nb, mapPut(new Map(), 0n, nblk0), null);
+  const nattrs = xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), null);
+  const cfn = xaAirMkFn(
+    newName,
+    nparams,
+    xaAirFnRets(fn),
+    xaAirFnEffects(fn),
+    xaAirFnCaps(fn),
+    nblks,
+    xaAirFnValtbl(fn),
+    xaAirFnValord(fn),
+    xaAirFnBlkidx(fn),
+    nattrs
+  );
+  return xaAirOptRebuildFn(cfn, nblks);
+}
+
+/** Rewrite eligible direct `call` instructions in one block to target `"fix"`-specialized clones (cap 64 clones/module). */
+// local
+function xaAirIpaFixRwInsts(insts: unknown, i: bigint, n: bigint, callerNm: unknown, blks: unknown, vt: unknown, incM: unknown, cands: unknown, st: unknown, acc: unknown, chg: unknown): unknown {
+  if ((i >= n)) {
+    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), st, chg];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const attrs = xaAirInstAttrs(ins);
+    const cn = (
+      (al_equal(op, "call") &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+        (!(al_truthy(xaAirVHasAttrP(attrs, "noinline")))) &&
+        (!(al_truthy(xaAirVHasAttrP(attrs, "ret-guard")))) &&
+        (!(al_truthy(xaAirVHasAttrP(attrs, "cap")))) &&
+        (!(al_truthy(xaAirVHasAttrP(attrs, "caps")))) &&
+        (!(al_truthy(xaAirVHasAttrP(attrs, "unique")))))
+        ? al_str(xaAirVOpArg1(head(args)))
+        : null
+    );
+    const ent = (((cn === null) || al_equal(cn, callerNm)) ? null : (cands.get(cn) ?? null));
+    if (((!(ent === null)) &&
+      (xaListLen(tail(args)) === xaListLen(xaAirFnParams(head(ent)))) &&
+      al_truthy(xaAirIpaFixArgsOkP(tail(args), 0n, tail(ent), blks, vt, incM)))) {
+      const clM = nth(0n, st);
+      const fm = nth(1n, st);
+      const clones = nth(2n, st);
+      const cnt = nth(3n, st);
+      const existing = (clM.get(cn) ?? null);
+      if ((!(existing === null))) {
+        const nins = xaAirMkInst(
+          xaAirInstDsts(ins),
+          op,
+          cons([sym("imm-sym"), existing], tail(args)),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          attrs
+        );
+        return xaAirIpaFixRwInsts(insts, al_wrap((i + 1n)), n, callerNm, blks, vt, incM, cands, st, cons(nins, acc), true);
+      } else if ((cnt >= 64n)) {
+        return xaAirIpaFixRwInsts(insts, al_wrap((i + 1n)), n, callerNm, blks, vt, incM, cands, st, cons(ins, acc), chg);
+      } else {
+        const newNm = head(xaAirIpaFreshName((cn + "__fx"), 0n, fm));
+        const cfn = xaAirIpaFixMakeClone(head(ent), tail(ent), newNm);
+        const nst = [mapPut(clM, cn, newNm), mapPut(fm, newNm, cfn), cons(cfn, clones), al_wrap((cnt + 1n))];
+        const nins = xaAirMkInst(
+          xaAirInstDsts(ins),
+          op,
+          cons([sym("imm-sym"), newNm], tail(args)),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          attrs
+        );
+        return xaAirIpaFixRwInsts(insts, al_wrap((i + 1n)), n, callerNm, blks, vt, incM, cands, nst, cons(nins, acc), true);
+      }
+    } else {
+      return xaAirIpaFixRwInsts(insts, al_wrap((i + 1n)), n, callerNm, blks, vt, incM, cands, st, cons(ins, acc), chg);
+    }
+  }
+}
+
+/** Rewrite all blocks of one caller function for `xa-air-ipa-spec-fixnum`. */
+// local
+function xaAirIpaFixRwBlks(blks: unknown, b: bigint, nb: bigint, callerNm: unknown, vt: unknown, incM: unknown, cands: unknown, st: unknown, acc: unknown, chg: unknown): unknown {
+  if ((b >= nb)) {
+    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : blks), st, chg];
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r = xaAirIpaFixRwInsts(insts, 0n, al_len(insts), callerNm, blks, vt, incM, cands, st, null, null);
+    const nblk = (
+      al_truthy(nth(2n, r))
+        ? xaAirMkBlk(
+          b,
+          xaAirBlkName(blk),
+          xaAirBlkParams(blk),
+          nth(0n, r),
+          xaAirBlkTerm(blk),
+          xaAirBlkAttrs(blk)
+        )
+        : blk
+    );
+    return xaAirIpaFixRwBlks(blks, al_wrap((b + 1n)), nb, callerNm, vt, incM, cands, nth(1n, r), cons(nblk, acc), (al_truthy(chg) ? chg : nth(2n, r)));
+  }
+}
+
+/** True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`. */
+// local
+function xaAirIpaFixHasSiteP(blks: unknown, b: bigint, nb: bigint, callerNm: unknown, cands: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy(xaAirOptHInlineInstsSiteP(xaAirBlkInsts(al_vec_ref(blks, b)), 0n, al_len(xaAirBlkInsts(al_vec_ref(blks, b))), cands, callerNm))) {
+    return true;
+  } else {
+    return xaAirIpaFixHasSiteP(blks, al_wrap((b + 1n)), nb, callerNm, cands);
+  }
+}
+
+/** Loop over all module functions rewriting provably-`"fix"` calls to specialized clones. */
+// local
+function xaAirIpaFixFnsLoop(fns: unknown, cands: unknown, st: unknown, acc: unknown, chg: unknown): unknown {
+  if ((fns === null)) {
+    return [reverse(acc), st, chg];
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nb = al_len(blks);
+    const nm = xaAirFnName(fn);
+    if ((!(al_truthy(xaAirIpaFixHasSiteP(blks, 0n, nb, nm, cands))))) {
+      return xaAirIpaFixFnsLoop(tail(fns), cands, st, cons(fn, acc), chg);
+    } else {
+      const incM = xaAirIpaCollectInc(blks, 0n, nb, new Map());
+      const r = xaAirIpaFixRwBlks(blks, 0n, nb, nm, xaAirFnValtbl(fn), incM, cands, st, null, null);
+      const nfn = (al_truthy(nth(2n, r)) ? xaAirOptRebuildFn(fn, nth(0n, r)) : fn);
+      return xaAirIpaFixFnsLoop(tail(fns), cands, nth(1n, r), cons(nfn, acc), (al_truthy(chg) ? chg : nth(2n, r)));
+    }
+  }
+}
+
+/** Count how many call-site operands in `cargs` are compile-time constants (`h.const` / imm) in `vt`. */
+export function xaAirOptHInlineConstArgs(cargs: unknown, vt: unknown, acc: bigint): unknown {
+  if ((cargs === null)) {
+    return acc;
+  } else {
+    const op = head(cargs);
+    const tag = xaAirVOpTag(op);
+    const isC = ((al_eq(tag, sym("imm-i")) || al_eq(tag, sym("imm-nil")) || al_eq(tag, sym("imm-t"))) ? true : (al_eq(tag, sym("var")) ? (() => {
+      const ve = (vt.get(xaAirVOpArg1(op)) ?? null);
+      return (al_bool((!(ve === null))) && al_equal(nth(5n, ve), "h.const"));
+    })() : null));
+    return xaAirOptHInlineConstArgs(tail(cargs), vt, (al_truthy(isC) ? al_wrap((acc + 1n)) : acc));
+  }
+}
+
+/**
+ * Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
+ * private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+ */
+export function xaAirIpaSpecFixnum(funcs: unknown): unknown {
+  const cands = xaAirIpaFixCands(funcs, new Map());
+  if ((al_len(cands) === 0n)) {
+    return funcs;
+  } else {
+    const fm = xaAirSroaFnMap(funcs, new Map());
+    const r = xaAirIpaFixFnsLoop(funcs, cands, [new Map(), fm, null, 0n], null, null);
+    if ((!(al_truthy(nth(2n, r))))) {
+      return funcs;
+    } else {
+      return xaAppendFast(nth(0n, r), reverse(nth(2n, nth(1n, r))));
     }
   }
 }

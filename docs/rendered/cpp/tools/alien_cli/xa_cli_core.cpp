@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 175 fns, 0 structs | 52 effectful]
+// [Alien pure view (cpp) | 177 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -2448,6 +2448,7 @@ template <typename A = AlVal>
   (void)(al_print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)"));
   (void)(al_print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md"));
   (void)(al_print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)"));
+  (void)(al_print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)"));
   (void)(al_print("  --profile                 Compile instrumented ELF64 and pass --profile on run"));
   (void)(al_print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run"));
   (void)(al_print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution"));
@@ -2576,6 +2577,24 @@ template <typename A = AlVal>
     return xac_parse_args_loop(rest, al_put(opts, "fp-contract", val));
   } else {
     return al_cons(nullptr, al_cat("invalid --fp-contract value: ", val, " (expected fast or off)"));
+  }
+}
+
+/// Validate and store `--diag-format=rich|plain` into opts.
+[[nodiscard]] XacResult<AlVal> xac_set_diag_format(std::string val, XacStrList rest, XacOpts opts) {
+  if (al_equal(val, "rich") || al_equal(val, "plain")) {
+    return xac_parse_args_loop(rest, al_put(opts, "diag-format", val));
+  } else {
+    return al_cons(nullptr, al_cat("invalid --diag-format value: ", val, " (expected rich or plain)"));
+  }
+}
+
+/// Consume and validate `--diag-format <rich|plain>`.
+[[nodiscard]] XacResult<AlVal> xac_take_diag_format(XacStrList rest, XacOpts opts) {
+  if (al_list_empty(rest)) {
+    return al_cons(nullptr, "missing value for --diag-format");
+  } else {
+    return xac_set_diag_format(al_head(rest), al_tail(rest), opts);
   }
 }
 
@@ -3308,6 +3327,10 @@ template <typename A = AlVal>
       return xac_set_runtime(al_sub(a, int64_t{10}, al_len(a)), rest, opts);
     } else if (xac_starts_with_p(a, "--fp-contract=")) {
       return xac_set_fp_contract(al_sub(a, int64_t{14}, al_len(a)), rest, opts);
+    } else if (al_equal(a, "--diag-format")) {
+      return xac_take_diag_format(rest, opts);
+    } else if (xac_starts_with_p(a, "--diag-format=")) {
+      return xac_set_diag_format(al_sub(a, int64_t{14}, al_len(a)), rest, opts);
     } else if (al_equal(a, "--acr-workers")) {
       return xac_take_acr_workers(rest, opts);
     } else if (xac_starts_with_p(a, "--acr-workers=")) {

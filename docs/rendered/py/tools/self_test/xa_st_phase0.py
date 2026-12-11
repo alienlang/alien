@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 18 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2003,12 +2003,18 @@ def xat_run_phase0(cfg):
                 bad_tr = xat_audit_tail_rec(forms)
                 bad_ns = xat_append_list(xat_check_ns_loop(names, None), xat_check_type_ns_loop(tnames, None))
                 bor_g = xat_phase0_t21_selfcheck(raw_forms)
+                fm_g = al_or(
+                    xat_phase0_forward_macro_selfcheck(),
+                    lambda: xat_phase0_forward_macro_guard_compiler(raw_forms)
+                )
                 t18g = al_or(
                     xat_phase0_t18c_guard_selfcheck(),
                     lambda: al_or(xat_phase0_t18c_borrow_guard(raw_forms), lambda: xat_phase0_t21a_guard(raw_forms))
                 )
                 if al_truthy(bor_g):
                     return ("Phase 0 linear length source guard: " + bor_g)
+                elif al_truthy(fm_g):
+                    return ("Phase 0 forward-macro ordering guard: " + fm_g)
                 elif al_truthy(t18g):
                     return ("Phase 0 Wave-T18 borrow source guard: " + t18g)
                 elif (not (dup_defs is None)):
@@ -2411,6 +2417,419 @@ def xat_phase0_t18c_guard_selfcheck():
         return "auditor self-check: a (&vec i64) parameter was not caught"
     elif al_truthy(xat_phase0_t18c_borrow_guard(xa_std_parse_lisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))):
         return "auditor self-check: &rest, &open or a string literal was taken for a borrow type"
+    else:
+        return None
+
+# Lowercase symbol name string, or nil when `x` is not a non-nil symbol.
+# local
+def xat_fm_sym_name(x):
+    if (symbolp(x) and (not (x is None))):
+        return string_downcase(str(x))
+    else:
+        return None
+
+# Collect `(defmacro <name> ...)` inside a `(module <name> <body...>)` form, failing on duplicate `defmacro`.
+# local
+def xat_fm_collect_mod_defs(body, idx: int, defs):
+    if (not pairp(body)):
+        return cons(True, defs)
+    else:
+        f = head(body)
+        h = (xat_fm_sym_name(head(f)) if pairp(f) else None)
+        if (al_equal(h, "defmacro") and pairp(tail(f))):
+            mn = xat_fm_sym_name(head(tail(f)))
+            if (mn is None):
+                return xat_fm_collect_mod_defs(tail(body), idx, defs)
+            elif (mn in defs):
+                return cons(
+                    None,
+                    ("duplicate defmacro " + mn + " inside module at top-level form #" + str(idx) + " (first defined at form #" + str(defs.get(mn)) + ")")
+                )
+            else:
+                return xat_fm_collect_mod_defs(tail(body), idx, map_put(defs, mn, idx))
+        else:
+            return xat_fm_collect_mod_defs(tail(body), idx, defs)
+
+# Collect top-level and module-level `(defmacro <name> ...)` first definition indices; fails on duplicate `defmacro`.
+# local
+def xat_fm_collect_defs(forms, idx: int, defs):
+    if (forms is None):
+        return cons(True, defs)
+    else:
+        f = head(forms)
+        h = (xat_fm_sym_name(head(f)) if pairp(f) else None)
+        if (al_equal(h, "defmacro") and pairp(tail(f))):
+            mn = xat_fm_sym_name(head(tail(f)))
+            if (mn is None):
+                return xat_fm_collect_defs(tail(forms), al_wrap((idx + 1)), defs)
+            elif (mn in defs):
+                return cons(
+                    None,
+                    ("duplicate defmacro " + mn + " at top-level form #" + str(idx) + " (first defined at form #" + str(defs.get(mn)) + ")")
+                )
+            else:
+                return xat_fm_collect_defs(tail(forms), al_wrap((idx + 1)), map_put(defs, mn, idx))
+        elif (al_equal(h, "module") and pairp(tail(f)) and pairp(tail(tail(f)))):
+            mr = xat_fm_collect_mod_defs(tail(tail(f)), idx, defs)
+            if (head(mr) is None):
+                return mr
+            else:
+                return xat_fm_collect_defs(tail(forms), al_wrap((idx + 1)), tail(mr))
+        else:
+            return xat_fm_collect_defs(tail(forms), al_wrap((idx + 1)), defs)
+
+# Bind parameter names from a `def`/`lambda`/`fn` parameter list (supporting typed `(p T)` and `&rest`) into `env`.
+# local
+def xat_fm_bind_params(ps, env):
+    if (not pairp(ps)):
+        return env
+    else:
+        p = head(ps)
+        pn = (xat_fm_sym_name(p) if symbolp(p) else (xat_fm_sym_name(head(p)) if (pairp(p) and symbolp(head(p))) else None))
+        if ((pn is None) or al_equal(pn, "&rest")):
+            return xat_fm_bind_params(tail(ps), env)
+        else:
+            return xat_fm_bind_params(tail(ps), map_put(env, pn, True))
+
+# Skip optional `-> <ret>` and `!cap` / `(!cap ...)` effect specs at the start of a `def` body.
+# local
+def xat_fm_skip_def_sig(body):
+    b1 = (
+        tail(tail(body))
+        if (pairp(body) and al_equal(xat_fm_sym_name(head(body)), "->") and pairp(tail(body)))
+        else body
+    )
+    h = (head(b1) if pairp(b1) else None)
+    is_eff = (
+        (
+            symbolp(h) and
+            (
+                al_bool((not (h is None))) and
+                (al_bool((al_len(str(h)) > 1)) and al_bool(al_num_eq(al_at(str(h), 0), 33)))
+            )
+        ) or
+        (
+            pairp(h) and
+            (
+                symbolp(head(h)) and
+                (
+                    al_bool((not (head(h) is None))) and
+                    (al_bool((al_len(str(head(h))) > 1)) and al_bool(al_num_eq(al_at(str(head(h)), 0), 33)))
+                )
+            )
+        )
+    )
+    if (al_truthy(is_eff) and pairp(tail(b1))):
+        return tail(b1)
+    else:
+        return b1
+
+# Push every expression in `xs` onto the forward-macro walker stack with `(env . qq-depth)`.
+# local
+def xat_fm_push_all(xs, env, qq: int, stk):
+    if (not pairp(xs)):
+        return stk
+    else:
+        return xat_fm_push_all(tail(xs), env, qq, cons([head(xs), env, qq], stk))
+
+# Push `let` binding init expressions in `env` and collect bound variable names into `env2`.
+# local
+def xat_fm_push_let(binds, env, stk, env2):
+    if (not pairp(binds)):
+        return cons(stk, env2)
+    else:
+        b = head(binds)
+        if (pairp(b) and symbolp(head(b))):
+            vn = xat_fm_sym_name(head(b))
+            stk1 = (cons([head(tail(b)), env, 0], stk) if pairp(tail(b)) else stk)
+            return xat_fm_push_let(tail(binds), env, stk1, (map_put(env2, vn, True) if al_truthy(vn) else env2))
+        elif symbolp(b):
+            vn = xat_fm_sym_name(b)
+            return xat_fm_push_let(tail(binds), env, stk, (map_put(env2, vn, True) if al_truthy(vn) else env2))
+        else:
+            return xat_fm_push_let(tail(binds), env, stk, env2)
+
+# Push `let*` binding init expressions sequentially, extending `env` after each binding.
+# local
+def xat_fm_push_let_star(binds, env, stk):
+    if (not pairp(binds)):
+        return cons(stk, env)
+    else:
+        b = head(binds)
+        if (pairp(b) and symbolp(head(b))):
+            vn = xat_fm_sym_name(head(b))
+            stk1 = (cons([head(tail(b)), env, 0], stk) if pairp(tail(b)) else stk)
+            return xat_fm_push_let_star(tail(binds), (map_put(env, vn, True) if al_truthy(vn) else env), stk1)
+        elif symbolp(b):
+            vn = xat_fm_sym_name(b)
+            return xat_fm_push_let_star(tail(binds), (map_put(env, vn, True) if al_truthy(vn) else env), stk)
+        else:
+            return xat_fm_push_let_star(tail(binds), env, stk)
+
+# Push `cond` clause test and body expressions onto `stk` without treating clause heads as calls.
+# local
+def xat_fm_push_cond(clauses, env, stk):
+    if (not pairp(clauses)):
+        return stk
+    else:
+        cl = head(clauses)
+        return xat_fm_push_cond(tail(clauses), env, (xat_fm_push_all(cl, env, 0, stk) if pairp(cl) else stk))
+
+# Push `case` clause body expressions onto `stk` while skipping quoted key datums.
+# local
+def xat_fm_push_case(clauses, env, stk):
+    if (not pairp(clauses)):
+        return stk
+    else:
+        cl = head(clauses)
+        return xat_fm_push_case(tail(clauses), env, (xat_fm_push_all(tail(cl), env, 0, stk) if (pairp(cl) and pairp(tail(cl))) else stk))
+
+# Bind pattern variable names from a `match` pattern (skipping `_`, literals, and constructor heads) into `env`.
+# local
+def xat_fm_bind_pat_stk(pstk, env):
+    if (pstk is None):
+        return env
+    else:
+        p = head(pstk)
+        rest = tail(pstk)
+        if (symbolp(p) and (not (p is None))):
+            pn = xat_fm_sym_name(p)
+            if ((pn is None) or al_equal(pn, "_") or al_equal(pn, "t") or al_equal(pn, "nil")):
+                return xat_fm_bind_pat_stk(rest, env)
+            else:
+                return xat_fm_bind_pat_stk(rest, map_put(env, pn, True))
+        elif pairp(p):
+            return xat_fm_bind_pat_stk(xat_fm_push_pat_args(tail(p), rest), env)
+        else:
+            return xat_fm_bind_pat_stk(rest, env)
+
+# Push sub-patterns of a compound `match` pattern onto the pattern-binding stack.
+# local
+def xat_fm_push_pat_args(xs, pstk):
+    if (not pairp(xs)):
+        return pstk
+    else:
+        return xat_fm_push_pat_args(tail(xs), cons(head(xs), pstk))
+
+# Push `match` clause bodies onto `stk` with each clause's pattern variables bound in `env`.
+# local
+def xat_fm_push_match(clauses, env, stk):
+    if (not pairp(clauses)):
+        return stk
+    else:
+        cl = head(clauses)
+        if (pairp(cl) and pairp(tail(cl))):
+            env2 = xat_fm_bind_pat_stk([head(cl)], env)
+            return xat_fm_push_match(tail(clauses), env, xat_fm_push_all(tail(cl), env2, 0, stk))
+        else:
+            return xat_fm_push_match(tail(clauses), env, stk)
+
+# Explicit-stack worker checking one top-level form at `idx` for calls to any `defmacro` defined at `def-idx > idx`.
+# Returns `(cons err used)` where `err` is nil on success and `used` tracks hit allowlist keys.
+# local
+def xat_fm_walk(stk, idx: int, caller: str, defs, allow, used):
+    if (stk is None):
+        return cons(None, used)
+    else:
+        item = head(stk)
+        rest = tail(stk)
+        ex = al_at(item, 0)
+        env = al_at(item, 1)
+        qq = al_at(item, 2)
+        if (not pairp(ex)):
+            return xat_fm_walk(rest, idx, caller, defs, allow, used)
+        else:
+            h = xat_fm_sym_name(head(ex))
+            args = tail(ex)
+            if (qq > 0):
+                if al_equal(h, "quasiquote"):
+                    return xat_fm_walk((cons([head(args), env, al_wrap((qq + 1))], rest) if pairp(args) else rest), idx, caller, defs, allow, used)
+                elif (al_equal(h, "unquote") or al_equal(h, "unquote-splicing")):
+                    return xat_fm_walk((cons([head(args), env, al_wrap((qq - 1))], rest) if pairp(args) else rest), idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(cons([head(ex), env, qq], cons([args, env, qq], rest)), idx, caller, defs, allow, used)
+            elif (al_equal(h, "quote") or
+                al_equal(h, "defmacro") or
+                al_equal(h, "struct") or
+                al_equal(h, "defstruct")):
+                return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif al_equal(h, "quasiquote"):
+                return xat_fm_walk((cons([head(args), env, 1], rest) if pairp(args) else rest), idx, caller, defs, allow, used)
+            elif (al_equal(h, "def") or
+                al_equal(h, "def-") or
+                al_equal(h, "defun") or
+                al_equal(h, "defun-local")):
+                if (pairp(args) and pairp(tail(args))):
+                    env2 = xat_fm_bind_params(head(tail(args)), env)
+                    body = xat_fm_skip_def_sig(tail(tail(args)))
+                    return xat_fm_walk(xat_fm_push_all(body, env2, 0, rest), idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif (al_equal(h, "lambda") or al_equal(h, "fn")):
+                if pairp(args):
+                    env2 = xat_fm_bind_params(head(args), env)
+                    return xat_fm_walk(xat_fm_push_all(tail(args), env2, 0, rest), idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif al_equal(h, "let"):
+                if pairp(args):
+                    if (symbolp(head(args)) and (not (head(args) is None)) and pairp(tail(args))):
+                        ln = xat_fm_sym_name(head(args))
+                        lr = xat_fm_push_let(head(tail(args)), env, rest, (map_put(env, ln, True) if al_truthy(ln) else env))
+                        return xat_fm_walk(xat_fm_push_all(tail(tail(args)), tail(lr), 0, head(lr)), idx, caller, defs, allow, used)
+                    else:
+                        lr = xat_fm_push_let(head(args), env, rest, env)
+                        return xat_fm_walk(xat_fm_push_all(tail(args), tail(lr), 0, head(lr)), idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif al_equal(h, "let*"):
+                if pairp(args):
+                    lr = xat_fm_push_let_star(head(args), env, rest)
+                    return xat_fm_walk(xat_fm_push_all(tail(args), tail(lr), 0, head(lr)), idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif al_equal(h, "bind"):
+                if (pairp(args) and pairp(tail(args))):
+                    env2 = xat_fm_bind_params(head(args), env)
+                    stk1 = cons([head(tail(args)), env, 0], rest)
+                    return xat_fm_walk(xat_fm_push_all(tail(tail(args)), env2, 0, stk1), idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif al_equal(h, "cond"):
+                return xat_fm_walk(xat_fm_push_cond(args, env, rest), idx, caller, defs, allow, used)
+            elif al_equal(h, "case"):
+                if pairp(args):
+                    stk1 = cons([head(args), env, 0], xat_fm_push_case(tail(args), env, rest))
+                    return xat_fm_walk(stk1, idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif al_equal(h, "match"):
+                if pairp(args):
+                    stk1 = cons([head(args), env, 0], xat_fm_push_match(tail(args), env, rest))
+                    return xat_fm_walk(stk1, idx, caller, defs, allow, used)
+                else:
+                    return xat_fm_walk(rest, idx, caller, defs, allow, used)
+            elif ((not (h is None)) and (h in defs) and (not (h in env)) and (idx < defs.get(h))):
+                akey = (caller + ":" + h)
+                if (al_truthy(allow) and (akey in allow)):
+                    return xat_fm_walk(xat_fm_push_all(args, env, 0, rest), idx, caller, defs, allow, map_put(used, akey, True))
+                else:
+                    return cons(
+                        ("forward macro call (" + h + ") in " + caller + " (top-level form #" + str(idx) + ") before (defmacro " + h + " ...) at form #" + str(defs.get(h))),
+                        used
+                    )
+            else:
+                stk1 = (cons([head(ex), env, 0], rest) if pairp(head(ex)) else rest)
+                return xat_fm_walk(xat_fm_push_all(args, env, 0, stk1), idx, caller, defs, allow, used)
+
+# Extract a human-readable top-level caller name for diagnostics.
+# local
+def xat_fm_caller_name(f, idx: int) -> str:
+    h = (xat_fm_sym_name(head(f)) if pairp(f) else None)
+    if ((al_equal(h, "def") or
+            al_equal(h, "def-") or
+            al_equal(h, "defun") or
+            al_equal(h, "defun-local")) and
+        pairp(tail(f))):
+        hdr = head(tail(f))
+        if symbolp(hdr):
+            return str(hdr)
+        elif (pairp(hdr) and symbolp(head(hdr))):
+            return str(head(hdr))
+        else:
+            return ("top-level#" + str(idx))
+    else:
+        return ("top-level#" + str(idx))
+
+# Verify every key in `allow` was exercised by the scan so stale allowlist entries fail closed as a ratchet.
+# local
+def xat_fm_check_stale_allow(keys, used):
+    if (keys is None):
+        return None
+    else:
+        k = head(keys)
+        if (not (k in used)):
+            return ("stale forward-macro allowlist entry: " + k + " (remove from allowlist)")
+        else:
+            return xat_fm_check_stale_allow(tail(keys), used)
+
+# Scan all top-level forms in order, failing on any forward macro invocation or stale allowlist entry.
+# local
+def xat_fm_scan_forms(forms, idx: int, defs, allow, used):
+    if (forms is None):
+        if al_truthy(allow):
+            return xat_fm_check_stale_allow(map_keys(allow), used)
+        else:
+            return None
+    else:
+        f = head(forms)
+        caller = xat_fm_caller_name(f, idx)
+        wr = xat_fm_walk([[f, {}, 0]], idx, caller, defs, allow, used)
+        if al_truthy(head(wr)):
+            return head(wr)
+        else:
+            return xat_fm_scan_forms(tail(forms), al_wrap((idx + 1)), defs, allow, tail(wr))
+
+# Run the forward-macro ordering guard with an optional allowlist (ratcheted for stale entries).
+# local
+def xat_fm_run_guard(raw_forms, allow):
+    dr = xat_fm_collect_defs(raw_forms, 0, {})
+    if (head(dr) is None):
+        return tail(dr)
+    elif al_num_eq(al_len(tail(dr)), 0):
+        if al_truthy(allow):
+            return xat_fm_check_stale_allow(map_keys(allow), {})
+        else:
+            return None
+    else:
+        return xat_fm_scan_forms(raw_forms, 0, tail(dr), allow, {})
+
+# Phase 0 static forward-macro ordering guard (strict, zero allowlist): every call to a `defmacro` must appear
+# after its `(defmacro ...)` definition so cold Stage-0 bootstrap never fails where warm Stage-2 passes.
+def xat_phase0_forward_macro_guard(raw_forms):
+    return xat_fm_run_guard(raw_forms, None)
+
+# Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
+# (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+def xat_phase0_forward_macro_guard_compiler(raw_forms):
+    return xat_fm_run_guard(raw_forms, {
+        "xa-obj-coff-init-program-ir-qs:xa-cmod-upd": True,
+        "xa-be-a64-compile-jit:xa-cmod-upd": True,
+        "xa-be-a64-compile-jit-sandbox:xa-cmod-upd": True,
+        "xa-be-wasm-num-ty-p:xa-str-in": True,
+        "xa-be-wasm-blk-fxcall-var:xa-str-in": True,
+        "xa-be-wasm-spec-f64-insts:xa-str-in": True
+    })
+
+# Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,
+# struct/match/named-let forms, quote/quasiquote data, duplicate defmacro (top & module), and stale allowlist.
+def xat_phase0_forward_macro_selfcheck():
+    ok_post = "(defmacro xa-m (x) x) (def xa-f (a) (xa-m a))"
+    bad_fwd = "(def xa-f (a) (xa-m a)) (defmacro xa-m (x) x)"
+    ok_shadow = "(def xa-f (xa-m) (xa-m 1)) (def xa-g (x) (let ((xa-m x)) (xa-m 1))) (def xa-h (x) (let* ((xa-m x)) (xa-m 1))) (def xa-k () (lambda (xa-m) (xa-m 1))) (defmacro xa-m (x) x)"
+    ok_forms = "(struct xa-s (xa-m i64)) (defstruct xa-s2 (xa-m i64)) (def xa-f (v) (match v ((Some xa-m) (xa-m 1)))) (def xa-g () (let xa-m ((n 0)) (if (= n 0) 0 (xa-m 0)))) (defmacro xa-m (x) x)"
+    ok_quote = "(def xa-f () (list '(xa-m 1) `(xa-m 2))) (defmacro xa-m (x) x)"
+    bad_unq = "(def xa-f () `(ok ,(xa-m 1))) (defmacro xa-m (x) x)"
+    bad_dup = "(defmacro xa-m (x) x) (defmacro xa-m (x) x)"
+    bad_mdup = "(module M (defmacro xa-m (x) x) (defmacro xa-m (y) y))"
+    if al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_post))):
+        return "forward-macro self-check: valid post-defmacro use was rejected"
+    elif (xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_fwd)) is None):
+        return "forward-macro self-check: forward macro call before defmacro was not caught"
+    elif al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_shadow))):
+        return "forward-macro self-check: lexically shadowed macro name was falsely rejected"
+    elif al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_forms))):
+        return "forward-macro self-check: struct/match/named-let binding was falsely rejected"
+    elif al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_quote))):
+        return "forward-macro self-check: quoted/quasiquoted macro name was falsely rejected"
+    elif (xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_unq)) is None):
+        return "forward-macro self-check: unquoted forward macro call inside quasiquote was not caught"
+    elif (xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_dup)) is None):
+        return "forward-macro self-check: duplicate defmacro was not caught"
+    elif (xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_mdup)) is None):
+        return "forward-macro self-check: duplicate defmacro inside module was not caught"
+    elif (xat_fm_run_guard(xa_std_parse_lisp(ok_post), {"xa-f:xa-m": True}) is None):
+        return "forward-macro self-check: stale allowlist entry was not caught"
     else:
         return None
 

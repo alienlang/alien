@@ -420,7 +420,7 @@ func xaBeX64PeepholeSvEx(_ irList: Any?, _ fr: Any?, _ hasJtblP: Any?, _ hasFpGe
         let p3 = xaBeX64PostLvBrClean(p2o, ref0, coldFirst, xaBeX64FrCountedP(fr))
         let p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut)
         let p4 = xaBeX64DeadMvClear(p3h, fr, svM)
-        let p4x = xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin)
+        let p4x = xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin)
         return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP)
     }
 }
@@ -1120,22 +1120,24 @@ private func xaBeX64RcsPatchHdr(_ xs: Any?, _ oldHdr: Any?, _ newHdr: Any?, _ ac
 /// explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
 /// callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
 /// and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-func xaBeX64RemapCalleeSavedEx(_ ir: Any?, _ fr: Any?, _ cloSelfVids: Any?, _ hasFpGetP: Any?, _ callArityM: Any?, _ mvRetP: Any?) -> Any? {
-    if (ir == nil ||
+func xaBeX64RemapCalleeSavedEx(_ ir0: Any?, _ fr: Any?, _ cloSelfVids: Any?, _ hasFpGetP: Any?, _ callArityM: Any?, _ mvRetP: Any?) -> Any? {
+    if (ir0 == nil ||
         xaBeX64FrFramelessP(fr) != nil ||
         xaBeX64FrCountedP(fr) != nil ||
         xaBeX64FrProfFid(fr) != nil ||
         xaBeX64FrHasSimd(fr) != nil ||
         xaBeX64FrAllocaBase(fr) < 0 ||
         hasFpGetP != nil) {
-        return ir
+        return ir0
     } else if xaBeX64FrSavedRawOffs(fr) == nil {
+        let ir = xaBeX64TcOvfLeafFwd(ir0)
         if xaBeX64RcsCanStripFrameP(ir, nil) != nil {
             return xaBeX64RcsStripFrame(ir, nil, nil)
         } else {
             return ir
         }
     } else {
+        let ir = xaBeX64TcOvfLeafFwd(ir0)
         let sraw = xaBeX64FrSavedRawOffs(fr)
         let sb = xaBeX64RcsBuildSaved(sraw, nil, [:], 0)
         let csList = nth(0, sb)

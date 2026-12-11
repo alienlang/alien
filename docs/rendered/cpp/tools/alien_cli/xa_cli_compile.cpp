@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 166 fns, 0 structs | 71 effectful]
-// effects: sys-exec=14
+// [Alien pure view (cpp) | 201 fns, 0 structs | 84 effectful]
+// effects: sys-exec=15
 
 #include <any>
 #include <cstddef>
@@ -170,6 +170,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -509,6 +510,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto pos = s.find(pat, static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 inline AlVal al_print(const AlVal&) { return nullptr; }
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
@@ -522,6 +527,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 }
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline AlVal al_parse_lisp(const std::string&) { return {}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
@@ -663,14 +669,728 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   return xac_finish_build_sized(opts, staged, backend, err, t0, emit_ok, int64_t{-1});
 }
 
-/// Report a compile-stage failure via structured JSON or forwarded child stdout/stderr.
-// effects: (!io !fs)
+/// True when rich diagnostic snippets/carets are disabled via `--diag-format=plain` or `ALIEN_DIAG_PLAIN=1`.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xac_diag_plain_p(XacOpts opts) {
+  return (al_equal(al_get(opts, "diag-format"), "plain") ||
+    al_equal(xac_getenv("ALIEN_DIAG_PLAIN"), "1"));
+}
+
+/// Tail-recursive helper repeating single-char string `ch` `n` times.
+// local
+[[nodiscard]] std::string xac_diag_rep_loop(std::string ch, int64_t n, XacStrlist acc) {
+  if (n <= int64_t{0}) {
+    return al_bytes_concat(acc);
+  } else {
+    return xac_diag_rep_loop(ch, al_fx_sub(n, int64_t{1}), al_cons(ch, acc));
+  }
+}
+
+/// Repeat a single-char string `ch` `n` times (clamped to `0..256`).
+// local
+[[nodiscard]] std::string xac_diag_rep(std::string ch, int64_t n) {
+  const auto c = [&]() -> AlVal {
+    if (n < int64_t{0}) {
+      return int64_t{0};
+    } else if (n > int64_t{256}) {
+      return int64_t{256};
+    } else {
+      return n;
+    }
+  }();
+  return xac_diag_rep_loop(ch, c, nullptr);
+}
+
+/// True for ASCII bytes that belong to a Lisp symbol token.
+// local
+[[nodiscard]] bool xac_diag_sym_ch_p(int64_t c) {
+  return ((c > int64_t{32}) &&
+    (c < int64_t{127}) &&
+    (!(c == int64_t{40})) &&
+    (!(c == int64_t{41})) &&
+    (!(c == int64_t{91})) &&
+    (!(c == int64_t{93})) &&
+    (!(c == int64_t{34})) &&
+    (!(c == int64_t{39})) &&
+    (!(c == int64_t{59})) &&
+    (!(c == int64_t{44})) &&
+    (!(c == int64_t{96})));
+}
+
+/// Extract 1-based line `target` from `text` (stripping trailing `\r`), or nil when out of range.
+// local
+[[nodiscard]] AlVal xac_diag_line_loop(std::string text, int64_t i, int64_t n, int64_t cur, int64_t target) {
+  if (i > n) {
+    return nullptr;
+  } else {
+    const auto nl = al_string_find(text, "\n", i);
+    const auto end = al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return nl; });
+    if (cur == target) {
+      const auto e2 = al_if(((end > i) && (al_at(text, al_fx_sub(end, int64_t{1})) == int64_t{13})), [&]() { return al_fx_sub(end, int64_t{1}); }, [&]() { return end; });
+      return al_sub(text, i, e2);
+    } else if (nl < int64_t{0}) {
+      return nullptr;
+    } else {
+      return xac_diag_line_loop(
+        text,
+        al_fx_add(nl, int64_t{1}),
+        n,
+        al_fx_add(cur, int64_t{1}),
+        target
+      );
+    }
+  }
+}
+
+/// First non-space/tab byte offset in `s` (or `len(s)` if blank).
+// local
+[[nodiscard]] int64_t xac_diag_first_nonws(std::string s, int64_t i, int64_t n) {
+  if ((i >= n) || ((!(al_at(s, i) == int64_t{32})) && (!(al_at(s, i) == int64_t{9})))) {
+    return i;
+  } else {
+    return xac_diag_first_nonws(s, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Format a source-line snippet and caret underline block for `<file>:<lineno>[:<col>]`.
+// local
+[[nodiscard]] std::string xac_diag_render_span(std::string file, int64_t lineno, int64_t col, int64_t tlen, std::string line_text) {
+  const auto lnum = al_str(lineno);
+  const auto pad = xac_diag_rep(" ", al_len(lnum));
+  const auto ln = al_len(line_text);
+  const auto c0 = al_if((col > int64_t{0}), [&]() { return al_fx_sub(col, int64_t{1}); }, [&]() { return xac_diag_first_nonws(line_text, int64_t{0}, ln); });
+  const auto c1 = al_if((c0 > ln), [&]() { return ln; }, [&]() { return c0; });
+  const auto w0 = al_if((tlen > int64_t{0}), [&]() { return tlen; }, [&]() { return al_fx_sub(ln, c1); });
+  const auto w = [&]() -> AlVal {
+    if (w0 < int64_t{1}) {
+      return int64_t{1};
+    } else if (w0 > int64_t{64}) {
+      return int64_t{64};
+    } else {
+      return w0;
+    }
+  }();
+  const auto loc = al_if((col > int64_t{0}), [&]() { return al_cat(file, ":", lnum, ":", al_str(col)); }, [&]() { return al_cat(file, ":", lnum); });
+  return al_cat("  --> ", loc, "\n", "  ", lnum, " | ", line_text, "\n", "  ", pad, " | ", xac_diag_rep(" ", c1), xac_diag_rep("^", w), "\n");
+}
+
+/// Walk backwards from `i` to find the start of a file path token in an error message.
+// local
+[[nodiscard]] int64_t xac_diag_path_start(std::string s, int64_t i) {
+  if (i <= int64_t{0}) {
+    return int64_t{0};
+  } else {
+    const auto c = al_at(s, al_fx_sub(i, int64_t{1}));
+    if ((c <= int64_t{32}) ||
+      (c == int64_t{34}) ||
+      (c == int64_t{39}) ||
+      (c == int64_t{40}) ||
+      (c == int64_t{41}) ||
+      (c == int64_t{91})) {
+      return i;
+    } else {
+      return xac_diag_path_start(s, al_fx_sub(i, int64_t{1}));
+    }
+  }
+}
+
+/// Scan decimal digits starting at `i` in `s`, returning `(cons value next-idx)` or `nil`.
+// local
+[[nodiscard]] AlVal xac_diag_scan_digits(std::string s, int64_t i, int64_t n, int64_t acc, int64_t cnt) {
+  if ((i < n) &&
+    (al_at(s, i) >= int64_t{48}) &&
+    (al_at(s, i) <= int64_t{57}) &&
+    (cnt < int64_t{9})) {
+    return xac_diag_scan_digits(
+      s,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(al_at(s, i), int64_t{48})),
+      al_fx_add(cnt, int64_t{1})
+    );
+  } else if (cnt > int64_t{0}) {
+    return al_cons(acc, i);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Parse the first `<path>.aln:<line>[:<col>]` span from `err`, returning `(vec path line col)` or `nil`.
+// local
+[[nodiscard]] AlVal xac_diag_parse_span(std::string err, int64_t from) {
+  const auto hit = al_string_find(err, ".aln:", from);
+  if (hit < int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto n = al_len(err);
+    const auto d1 = xac_diag_scan_digits(err, al_fx_add(hit, int64_t{5}), n, int64_t{0}, int64_t{0});
+    if (al_is_null(d1)) {
+      return xac_diag_parse_span(err, al_fx_add(hit, int64_t{5}));
+    } else {
+      const auto ps = xac_diag_path_start(err, hit);
+      const auto path = al_sub(err, ps, al_fx_add(hit, int64_t{4}));
+      const auto line = al_head(d1);
+      const auto p2 = al_tail(d1);
+      const auto d2 = al_if(((p2 < n) && (al_at(err, p2) == int64_t{58})), [&]() { return xac_diag_scan_digits(err, al_fx_add(p2, int64_t{1}), n, int64_t{0}, int64_t{0}); }, [&]() { return nullptr; });
+      const auto col = al_if(al_is_null(d2), [&]() { return int64_t{0}; }, [&]() { return al_head(d2); });
+      if (line > int64_t{0}) {
+        return std::vector<AlVal>{path, line, col};
+      } else {
+        return xac_diag_parse_span(err, al_fx_add(hit, int64_t{5}));
+      }
+    }
+  }
+}
+
+/// Skip a string literal starting at `i` (just after opening `"`) and return `(cons next-i next-line)`.
+// local
+[[nodiscard]] AlVal xac_diag_skip_str(std::string s, int64_t i, int64_t n, int64_t ln) {
+  if (i >= n) {
+    return al_cons(i, ln);
+  } else if (al_at(s, i) == int64_t{92}) {
+    const auto nl = al_if(((al_fx_add(i, int64_t{1}) < n) && (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{10})), [&]() { return al_fx_add(ln, int64_t{1}); }, [&]() { return ln; });
+    return xac_diag_skip_str(s, al_fx_add(i, int64_t{2}), n, nl);
+  } else if (al_at(s, i) == int64_t{34}) {
+    return al_cons(al_fx_add(i, int64_t{1}), ln);
+  } else if (al_at(s, i) == int64_t{10}) {
+    return xac_diag_skip_str(s, al_fx_add(i, int64_t{1}), n, al_fx_add(ln, int64_t{1}));
+  } else {
+    return xac_diag_skip_str(s, al_fx_add(i, int64_t{1}), n, ln);
+  }
+}
+
+/// Find the end of a symbol token starting at `i` in `s`.
+// local
+[[nodiscard]] int64_t xac_diag_sym_end(std::string s, int64_t i, int64_t n) {
+  if ((i < n) && xac_diag_sym_ch_p(al_at(s, i))) {
+    return xac_diag_sym_end(s, al_fx_add(i, int64_t{1}), n);
+  } else {
+    return i;
+  }
+}
+
+/// Find the first occurrence of standalone symbol `sym` in `text` (skipping comments/strings; optionally only after `(`).
+// local
+[[nodiscard]] AlVal xac_diag_find_tok(std::string text, int64_t i, int64_t n, int64_t ln, int64_t lstart, std::string sym, bool call_only, bool prev_lp) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto c = al_at(text, i);
+    if (c == int64_t{10}) {
+      return xac_diag_find_tok(
+        text,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_fx_add(ln, int64_t{1}),
+        al_fx_add(i, int64_t{1}),
+        sym,
+        call_only,
+        false
+      );
+    } else if (c == int64_t{59}) {
+      const auto nl = al_string_find(text, "\n", i);
+      if (nl < int64_t{0}) {
+        return nullptr;
+      } else {
+        return xac_diag_find_tok(
+          text,
+          al_fx_add(nl, int64_t{1}),
+          n,
+          al_fx_add(ln, int64_t{1}),
+          al_fx_add(nl, int64_t{1}),
+          sym,
+          call_only,
+          false
+        );
+      }
+    } else if (c == int64_t{34}) {
+      const auto sr = xac_diag_skip_str(text, al_fx_add(i, int64_t{1}), n, ln);
+      return xac_diag_find_tok(
+        text,
+        al_head(sr),
+        n,
+        al_tail(sr),
+        al_if((al_tail(sr) == ln), [&]() { return lstart; }, [&]() { return al_head(sr); }),
+        sym,
+        call_only,
+        false
+      );
+    } else if (c == int64_t{40}) {
+      return xac_diag_find_tok(text, al_fx_add(i, int64_t{1}), n, ln, lstart, sym, call_only, true);
+    } else if (xac_diag_sym_ch_p(c)) {
+      const auto e = xac_diag_sym_end(text, i, n);
+      const auto tok = al_sub(text, i, e);
+      if (al_equal(tok, sym) && ((!call_only) || prev_lp)) {
+        return std::vector<AlVal>{ln, al_fx_add(al_fx_sub(i, lstart), int64_t{1}), al_len(sym)};
+      } else {
+        return xac_diag_find_tok(text, e, n, ln, lstart, sym, call_only, false);
+      }
+    } else if ((c == int64_t{32}) || (c == int64_t{9}) || (c == int64_t{13})) {
+      return xac_diag_find_tok(
+        text,
+        al_fx_add(i, int64_t{1}),
+        n,
+        ln,
+        lstart,
+        sym,
+        call_only,
+        prev_lp
+      );
+    } else {
+      return xac_diag_find_tok(text, al_fx_add(i, int64_t{1}), n, ln, lstart, sym, call_only, false);
+    }
+  }
+}
+
+/// Advance `(i, j)` past matching bytes of `a` and `b` for CLI bounded edit distance.
+// local
+[[nodiscard]] AlVal xac_diag_skip_eq(std::string a, int64_t i, int64_t na, std::string b, int64_t j, int64_t nb) {
+  if ((i < na) && (j < nb) && (al_at(a, i) == al_at(b, j))) {
+    return xac_diag_skip_eq(a, al_fx_add(i, int64_t{1}), na, b, al_fx_add(j, int64_t{1}), nb);
+  } else {
+    return al_cons(i, j);
+  }
+}
+
+/// Tail-recursive bounded Damerau-Levenshtein distance (`<= lim`, `lim <= 2`) for CLI typo hints.
+// local
+[[nodiscard]] int64_t xac_diag_ed2_loop(auto stk, std::string a, int64_t na, std::string b, int64_t nb, int64_t lim, int64_t best) {
+  if (al_is_null(stk) || (best == int64_t{0})) {
+    return best;
+  } else {
+    const auto it = al_head(stk);
+    const auto rest = al_tail(stk);
+    const auto used = al_at_c<2>(it);
+    if (used >= best) {
+      return xac_diag_ed2_loop(rest, a, na, b, nb, lim, best);
+    } else {
+      const auto ij = xac_diag_skip_eq(a, al_at_c<0>(it), na, b, al_at_c<1>(it), nb);
+      const auto i = al_head(ij);
+      const auto j = al_tail(ij);
+      if ((i == na) && (j == nb)) {
+        return xac_diag_ed2_loop(
+          rest,
+          a,
+          na,
+          b,
+          nb,
+          lim,
+          al_if((used < best), [&]() { return used; }, [&]() { return best; })
+        );
+      } else if (al_fx_add(used, int64_t{1}) >= best) {
+        return xac_diag_ed2_loop(rest, a, na, b, nb, lim, best);
+      } else {
+        const auto u1 = al_fx_add(used, int64_t{1});
+        const auto s1 = al_if(((i < na) && (j < nb)), [&]() { return al_cons(std::vector<AlVal>{al_fx_add(i, int64_t{1}), al_fx_add(j, int64_t{1}), u1}, rest); }, [&]() { return rest; });
+        const auto s2 = al_if((i < na), [&]() { return al_cons(std::vector<AlVal>{al_fx_add(i, int64_t{1}), j, u1}, s1); }, [&]() { return s1; });
+        const auto s3 = al_if((j < nb), [&]() { return al_cons(std::vector<AlVal>{i, al_fx_add(j, int64_t{1}), u1}, s2); }, [&]() { return s2; });
+        const auto s4 = [&]() -> AlVal {
+          if ((al_fx_add(i, int64_t{1}) < na) &&
+            (al_fx_add(j, int64_t{1}) < nb) &&
+            (al_at(a, i) == al_at(b, al_fx_add(j, int64_t{1}))) &&
+            (al_at(a, al_fx_add(i, int64_t{1})) == al_at(b, j))) {
+            return al_cons(std::vector<AlVal>{al_fx_add(i, int64_t{2}), al_fx_add(j, int64_t{2}), u1}, s3);
+          } else {
+            return s3;
+          }
+        }();
+        return xac_diag_ed2_loop(s4, a, na, b, nb, lim, best);
+      }
+    }
+  }
+}
+
+/// Lexicographical byte comparison `a < b` for deterministic CLI suggestion tie-breaking.
+// local
+[[nodiscard]] bool xac_diag_str_lt(std::string a, std::string b, int64_t i, int64_t na, int64_t nb) {
+  if ((i >= na) && (i >= nb)) {
+    return false;
+  } else if (i >= na) {
+    return true;
+  } else if (i >= nb) {
+    return false;
+  } else if (al_at(a, i) < al_at(b, i)) {
+    return true;
+  } else if (al_at(a, i) > al_at(b, i)) {
+    return false;
+  } else {
+    return xac_diag_str_lt(a, b, al_fx_add(i, int64_t{1}), na, nb);
+  }
+}
+
+/// True when `s` is an internal compiler-generated symbol that should never be suggested.
+// local
+[[nodiscard]] bool xac_diag_internal_sym_p(std::string s) {
+  return ((al_len(s) == int64_t{0}) ||
+    ((al_len(s) >= int64_t{5}) && al_string_eq_at(s, int64_t{0}, "__xa_")) ||
+    ((al_len(s) >= int64_t{6}) && al_string_eq_at(s, int64_t{0}, "__xam_")) ||
+    ((al_len(s) >= int64_t{5}) && al_string_eq_at(s, int64_t{0}, "__mg_")));
+}
+
+/// Scan `text` for the closest distinct symbol to `sym` within edit distance `<= lim`, returning `(cons best-d best-s)`.
+// local
+[[nodiscard]] AlVal xac_diag_suggest_in_src(std::string text, int64_t i, int64_t n, std::string sym, int64_t lim, int64_t best_d, AlVal best_s) {
+  if (i >= n) {
+    return al_cons(best_d, best_s);
+  } else {
+    const auto c = al_at(text, i);
+    if (c == int64_t{59}) {
+      const auto nl = al_string_find(text, "\n", i);
+      if (nl < int64_t{0}) {
+        return al_cons(best_d, best_s);
+      } else {
+        return xac_diag_suggest_in_src(text, al_fx_add(nl, int64_t{1}), n, sym, lim, best_d, best_s);
+      }
+    } else if (c == int64_t{34}) {
+      const auto sr = xac_diag_skip_str(text, al_fx_add(i, int64_t{1}), n, int64_t{1});
+      return xac_diag_suggest_in_src(text, al_head(sr), n, sym, lim, best_d, best_s);
+    } else if (xac_diag_sym_ch_p(c)) {
+      const auto e = xac_diag_sym_end(text, i, n);
+      const auto tok = al_sub(text, i, e);
+      const auto na = al_len(sym);
+      const auto nb = al_len(tok);
+      const auto df = al_if((na >= nb), [&]() { return al_fx_sub(na, nb); }, [&]() { return al_fx_sub(nb, na); });
+      if (al_equal(tok, sym) ||
+        (df > lim) ||
+        xac_diag_internal_sym_p(tok) ||
+        ((nb >= int64_t{1}) && (al_at_c<0>(tok) >= int64_t{48}) && (al_at_c<0>(tok) <= int64_t{57}))) {
+        return xac_diag_suggest_in_src(text, e, n, sym, lim, best_d, best_s);
+      } else {
+        const auto d = xac_diag_ed2_loop(
+          al_list(std::vector<AlVal>{int64_t{0}, int64_t{0}, int64_t{0}}),
+          sym,
+          na,
+          tok,
+          nb,
+          lim,
+          al_fx_add(lim, int64_t{1})
+        );
+        if ((d <= lim) &&
+          ((d < best_d) ||
+            ((d == best_d) &&
+              (al_is_null(best_s) || xac_diag_str_lt(tok, best_s, int64_t{0}, nb, al_len(best_s)))))) {
+          return xac_diag_suggest_in_src(text, e, n, sym, lim, d, tok);
+        } else {
+          return xac_diag_suggest_in_src(text, e, n, sym, lim, best_d, best_s);
+        }
+      }
+    } else {
+      return xac_diag_suggest_in_src(text, al_fx_add(i, int64_t{1}), n, sym, lim, best_d, best_s);
+    }
+  }
+}
+
+/// Scan a candidate list for the closest distinct symbol to `sym` within edit distance `<= lim`.
+// local
+[[nodiscard]] AlVal xac_diag_best_in_list(std::string sym, XacStrlist cands, int64_t lim, int64_t best_d, AlVal best_s) {
+  if (al_is_null(cands)) {
+    return al_cons(best_d, best_s);
+  } else {
+    const auto c = al_head(cands);
+    const auto na = al_len(sym);
+    const auto nb = al_len(c);
+    const auto df = al_if((na >= nb), [&]() { return al_fx_sub(na, nb); }, [&]() { return al_fx_sub(nb, na); });
+    if (al_equal(c, sym) || (df > lim) || xac_diag_internal_sym_p(c)) {
+      return xac_diag_best_in_list(sym, al_tail(cands), lim, best_d, best_s);
+    } else {
+      const auto d = xac_diag_ed2_loop(
+        al_list(std::vector<AlVal>{int64_t{0}, int64_t{0}, int64_t{0}}),
+        sym,
+        na,
+        c,
+        nb,
+        lim,
+        al_fx_add(lim, int64_t{1})
+      );
+      if ((d <= lim) &&
+        ((d < best_d) ||
+          ((d == best_d) &&
+            (al_is_null(best_s) || xac_diag_str_lt(c, best_s, int64_t{0}, nb, al_len(best_s)))))) {
+        return xac_diag_best_in_list(sym, al_tail(cands), lim, d, c);
+      } else {
+        return xac_diag_best_in_list(sym, al_tail(cands), lim, best_d, best_s);
+      }
+    }
+  }
+}
+
+/// Collect `<sname>-<field>` accessor names from a `struct`/`defstruct` field list.
+// local
+[[nodiscard]] XacStrlist xac_diag_struct_fields(std::string sname, AlVal fields, XacStrlist acc) {
+  if (!al_is_pair(fields)) {
+    return acc;
+  } else {
+    const auto f = al_head(fields);
+    const auto fn = [&]() -> AlVal {
+      if (al_is_sym(f) && (!al_is_null(f))) {
+        return al_string_downcase(al_str(f));
+      } else if (al_is_pair(f) && al_is_sym(al_head(f)) && (!al_is_null(al_head(f)))) {
+        return al_string_downcase(al_str(al_head(f)));
+      } else {
+        return nullptr;
+      }
+    }();
+    return xac_diag_struct_fields(
+      sname,
+      al_tail(fields),
+      al_if(al_truthy(fn), [&]() { return al_cons(al_cat(sname, "-", fn), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Collect generated `make-<S>`, `<S>?`, and `<S>-<field>` names from top-level `struct`/`defstruct` forms.
+// local
+[[nodiscard]] XacStrlist xac_diag_struct_cands_loop(AlVal forms, XacStrlist acc) {
+  if (!al_is_pair(forms)) {
+    return acc;
+  } else {
+    const auto f = al_head(forms);
+    const auto h = al_if((al_is_pair(f) && al_is_sym(al_head(f)) && (!al_is_null(al_head(f)))), [&]() { return al_string_downcase(al_str(al_head(f))); }, [&]() { return ""; });
+    if ((al_equal(h, "struct") || al_equal(h, "defstruct")) &&
+      al_is_pair(al_tail(f)) &&
+      al_is_sym(al_head(al_tail(f))) &&
+      (!al_is_null(al_head(al_tail(f))))) {
+      const auto sn = al_string_downcase(al_str(al_head(al_tail(f))));
+      [[maybe_unused]] const auto _x_th_1 = al_cons(al_cat("make-", sn), al_cons(al_cat(sn, "?"), acc));
+      [[maybe_unused]] const auto _x_th_2 = xac_diag_struct_fields(sn, al_tail(al_tail(f)), _x_th_1);
+      return xac_diag_struct_cands_loop(al_tail(forms), _x_th_2);
+    } else {
+      return xac_diag_struct_cands_loop(al_tail(forms), acc);
+    }
+  }
+}
+
+/// Best-effort parse of `src` to collect generated struct accessor candidates (returns nil on parse errors).
+// local
+// effects: !try
+[[nodiscard]] XacStrlist xac_diag_struct_cands(std::string src) {
+  const auto tr = al_try([=]() -> AlVal {
+    return al_parse_lisp(src);
+  });
+  if (al_eq(al_at_c<0>(tr), al_sym("ok"))) {
+    return xac_diag_struct_cands_loop(al_at_c<1>(tr), nullptr);
+  } else {
+    return {};
+  }
+}
+
+/// Choose the closest "did you mean" candidate for `sym`: prefer user-defined / in-file symbols and struct
+/// accessors over builtins, require edit distance `<= 1` for length `<= 3`, and skip short builtin false positives.
+// local
+// effects: !try
+[[nodiscard]] AlVal xac_diag_suggest(std::string src, std::string sym) {
+  const auto n = al_len(sym);
+  const auto lim = ((n <= int64_t{3}) ? int64_t{1} : int64_t{2});
+  const auto r1 = xac_diag_suggest_in_src(src, int64_t{0}, al_len(src), sym, lim, int64_t{3}, nullptr);
+  const auto r2 = xac_diag_best_in_list(sym, xac_diag_struct_cands(src), lim, al_head(r1), al_tail(r1));
+  if (!al_is_null(al_tail(r2))) {
+    return al_tail(r2);
+  } else if (n < int64_t{3}) {
+    return nullptr;
+  } else {
+    return al_tail(xac_diag_best_in_list(
+      sym,
+      sexp(
+        "let",
+        "let*",
+        "cond",
+        "case",
+        "progn",
+        "lambda",
+        "list",
+        "vec",
+        "map",
+        "cat",
+        "str",
+        "len",
+        "put",
+        "get",
+        "has",
+        "del",
+        "sub",
+        "car",
+        "cdr",
+        "cons",
+        "null",
+        "not",
+        "and",
+        "equal",
+        "print",
+        "println",
+        "error",
+        "append",
+        "reverse",
+        "nth",
+        "vec-len",
+        "vec-ref",
+        "map-get",
+        "map-put",
+        "string-append",
+        "string-find"
+      ),
+      lim,
+      int64_t{3},
+      nullptr
+    ));
+  }
+}
+
+/// Extract the symbol token immediately following `needle` in `err`, or nil when absent.
+// local
+[[nodiscard]] AlVal xac_diag_ident_after(std::string err, std::string needle) {
+  const auto p = al_string_find(err, needle, int64_t{0});
+  if (p < int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto s0 = al_fx_add(p, al_len(needle));
+    const auto e = xac_diag_sym_end(err, s0, al_len(err));
+    if (e > s0) {
+      return al_sub(err, s0, e);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Stat first and safely read a small regular source file (<= 2 MiB) for diagnostic snippet rendering, or nil.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xac_diag_read_src(AlVal path) {
+  if (al_is_null(path) || (!al_is_str(path))) {
+    return nullptr;
+  } else {
+    const auto st = xac_try_stat(path);
+    if (al_is_null(st) ||
+      al_truthy(al_nth(int64_t{3}, st)) ||
+      (!((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768})) ||
+      (al_head(st) < int64_t{0}) ||
+      (al_head(st) > int64_t{2097152})) {
+      return nullptr;
+    } else {
+      const auto tr = al_try([=]() -> AlVal {
+        return al_read_file(path);
+      });
+      if (al_eq(al_at_c<0>(tr), al_sym("ok")) &&
+        al_is_str(al_at_c<1>(tr)) &&
+        (al_len(al_at_c<1>(tr)) <= int64_t{2097152})) {
+        return al_at_c<1>(tr);
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
+/// True when `p` looks like an internal CLI temp/staged/bundled/macro-expanded source file.
+// local
+[[nodiscard]] bool xac_diag_temp_path_p(std::string p) {
+  return ((al_string_find(p, "/.alien-build.", int64_t{0}) >= int64_t{0}) ||
+    (al_string_find(p, "/xa_mac_", int64_t{0}) >= int64_t{0}) ||
+    (al_string_find(p, "/xa_bundle_", int64_t{0}) >= int64_t{0}) ||
+    (al_string_find(p, "/xa_src_", int64_t{0}) >= int64_t{0}));
+}
+
+/// True when span path `sp-path` refers to the user's original source file (never a synthetic temp file).
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xac_diag_span_user_p(std::string sp_path, AlVal user_fp) {
+  if (xac_diag_temp_path_p(sp_path)) {
+    return false;
+  } else if (al_is_null(user_fp) || (!al_is_str(user_fp))) {
+    return true;
+  } else if (al_equal(sp_path, user_fp)) {
+    return true;
+  } else {
+    const auto r1 = xac_realpath(sp_path);
+    const auto r2 = xac_realpath(user_fp);
+    return (al_is_str(r1) && al_is_str(r2) && al_equal(r1, r2));
+  }
+}
+
+/// Render caret snippet and optional "did you mean" hint by searching the user's original source file `fp`.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] std::string xac_enrich_diag_from_user(AlVal fp, std::string base, std::string err) {
+  const auto src = xac_diag_read_src(fp);
+  if (al_is_null(src) || (!al_is_str(fp)) || xac_diag_temp_path_p(fp)) {
+    return err;
+  } else {
+    const auto ub = xac_diag_ident_after(err, "Unbound variable: ");
+    const auto ar = al_if(al_truthy(ub), [&]() { return nullptr; }, [&]() { return xac_diag_ident_after(err, "Arity mismatch: "); });
+    const auto te = al_if((al_truthy(ub) || al_truthy(ar)), [&]() { return nullptr; }, [&]() { return xac_diag_ident_after(err, "Type error in "); });
+    const auto te2 = [&]() -> AlVal {
+      if (al_truthy(te) &&
+        (al_len(te) > int64_t{0}) &&
+        (al_at(te, al_fx_sub(al_len(te), int64_t{1})) == int64_t{58})) {
+        return al_sub(te, int64_t{0}, al_fx_sub(al_len(te), int64_t{1}));
+      } else {
+        return te;
+      }
+    }();
+    const auto tok = al_or(ub, [&]() -> AlVal { return al_or(ar, [&]() -> AlVal { return te2; }); });
+    const auto loc = [&]() -> AlVal {
+      if (al_truthy(tok)) {
+        return xac_diag_find_tok(
+          src,
+          int64_t{0},
+          al_len(src),
+          int64_t{1},
+          int64_t{0},
+          tok,
+          (!al_is_null(ar)),
+          false
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto ltxt = al_if(al_truthy(loc), [&]() { return xac_diag_line_loop(src, int64_t{0}, al_len(src), int64_t{1}, al_at_c<0>(loc)); }, [&]() { return nullptr; });
+    const auto snip = al_if(al_truthy(ltxt), [&]() { return xac_diag_render_span(fp, al_at_c<0>(loc), al_at_c<1>(loc), al_at_c<2>(loc), ltxt); }, [&]() { return ""; });
+    const auto cand = al_if((al_truthy(ub) && (al_string_find(err, "did you mean", int64_t{0}) < int64_t{0})), [&]() { return xac_diag_suggest(src, ub); }, [&]() { return nullptr; });
+    const auto hint = al_if(al_truthy(cand), [&]() { return al_cat("  hint: did you mean '", cand, "'?\n"); }, [&]() { return ""; });
+    if ((al_len(snip) == int64_t{0}) && (al_len(hint) == int64_t{0})) {
+      return err;
+    } else {
+      return al_cat(base, snip, hint);
+    }
+  }
+}
+
+/// Append a source-line caret snippet and optional "did you mean" hint to `err` while preserving `err` intact.
+/// Always uses the original user `--file` path (`orig-file`) and never renders internal temp/expanded files.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] std::string xac_enrich_diag(XacOpts opts, std::string err) {
+  if (xac_diag_plain_p(opts) || (al_len(err) == int64_t{0})) {
+    return err;
+  } else {
+    const auto base = al_if((al_at(err, al_fx_sub(al_len(err), int64_t{1})) == int64_t{10}), [&]() { return err; }, [&]() { return al_cat(err, "\n"); });
+    const auto user_fp = xac_orig_label(opts, "file");
+    const auto sp = xac_diag_parse_span(err, int64_t{0});
+    if ((!al_is_null(sp)) && xac_diag_span_user_p(al_at_c<0>(sp), user_fp)) {
+      const auto disp = al_if((al_is_str(user_fp) && (!xac_diag_temp_path_p(user_fp))), [&]() { return user_fp; }, [&]() { return al_at_c<0>(sp); });
+      const auto src = xac_diag_read_src(disp);
+      const auto ltxt = al_if(al_truthy(src), [&]() { return xac_diag_line_loop(src, int64_t{0}, al_len(src), int64_t{1}, al_at_c<1>(sp)); }, [&]() { return nullptr; });
+      if (al_truthy(ltxt)) {
+        return al_cat(base, xac_diag_render_span(disp, al_at_c<1>(sp), al_at_c<2>(sp), int64_t{0}, ltxt));
+      } else {
+        return err;
+      }
+    } else {
+      return xac_enrich_diag_from_user(user_fp, base, err);
+    }
+  }
+}
+
+/// Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints).
+// effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_emit_build_fail(XacOpts opts, std::string out, std::string err, int64_t rc, std::string fallback, int64_t t0) {
   const auto nrc = xac_norm_rc(rc);
   if (al_truthy(al_get(opts, "json"))) {
     return xac_emit_json_err("compile", xac_pick_err_msg(out, err, fallback), nrc, t0);
   } else {
-    (void)(xac_forward_io(out, err));
+    (void)(xac_forward_io(out, xac_enrich_diag(opts, err)));
     return nrc;
   }
 }
@@ -831,9 +1551,34 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   return al_cat(al_sub(full, int64_t{0}, al_fx_sub(al_len(full), int64_t{1})), " ", spec, ")");
 }
 
+/// True when `-g` is linking a Mach-O executable or shared library on an Apple target (needs `dsymutil` before `.o` removal).
+// local
+[[nodiscard]] bool xac_apple_debug_link_p(XacOpts opts) {
+  return ((!(al_is_null(al_get(opts, "debug-info")))) &&
+    al_truthy(xac_apple_target_p(opts)) &&
+    ((!(al_is_null(al_get(opts, "link-exe")))) ||
+      (!(al_is_null(al_get(opts, "link-shared")))) ||
+      (!(al_is_null(al_get(opts, "darwin-tmp-link"))))));
+}
+
+/// True when Apple Mach-O linking can run on this host (native macOS, or explicit `ALIEN_APPLE_DSYM_TEST=1`
+/// test hook with both `$CC` and `$DSYMUTIL` set). Arbitrary `CC=gcc` on Linux is NOT treated as an Apple host.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xac_apple_link_host_ok_p() {
+  return (al_truthy(xac_host_darwin_p()) ||
+    (al_equal(xac_getenv("ALIEN_APPLE_DSYM_TEST"), "1") &&
+      al_truthy([&]() -> AlVal {
+        const auto cc = xac_getenv("CC");
+        const auto ds = xac_getenv("DSYMUTIL");
+        return (al_is_str(cc) && (al_len(cc) > int64_t{0}) && al_is_str(ds) && (al_len(ds) > int64_t{0}));
+      }())));
+}
+
 /// Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects, Apple Silicon Mach-O
-/// `--out-obj` / `--link-staticlib`, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it can
-/// or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+/// objects/archives/linked binaries on macOS, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it
+/// can or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xac_debug_info_err(XacOpts opts) {
   const auto bad_map = xac_debug_bad_map(al_get(opts, "debug-prefix-map-rev"));
   if ((!(al_is_null(al_get(opts, "debug-prefix-map-rev")))) &&
@@ -849,11 +1594,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     (!al_truthy(xac_windows_target_p(opts))) &&
     (!al_truthy(xac_wasm_target_p(opts)))) {
     return al_cat("-g is not supported for --target ", al_get(opts, "target"), " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
-  } else if (al_truthy(xac_apple_target_p(opts)) &&
-    ((!(al_is_null(al_get(opts, "link-exe")))) ||
-      (!(al_is_null(al_get(opts, "link-shared")))) ||
-      (!(al_is_null(al_get(opts, "darwin-tmp-link")))))) {
-    return al_cat("-g is not supported with ", [&]() -> AlVal {
+  } else if (xac_apple_debug_link_p(opts) && (!xac_apple_link_host_ok_p())) {
+    return al_cat("-g with ", [&]() -> AlVal {
       if (!(al_is_null(al_get(opts, "link-shared")))) {
         return "--link-shared";
       } else if (!(al_is_null(al_get(opts, "link-exe")))) {
@@ -861,7 +1603,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       } else {
         return "temporary linking";
       }
-    }(), " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)");
+    }(), " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)");
   } else if (al_truthy(xac_windows_target_p(opts)) &&
     ((!(al_is_null(al_get(opts, "link-exe")))) || (!(al_is_null(al_get(opts, "link-shared")))))) {
     return al_cat("-g is not supported with ", ((!(al_is_null(al_get(opts, "link-shared")))) ? "--link-shared" : "--link-exe"), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
@@ -2313,6 +3055,134 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Host dsymutil tool for Apple `-g` links: `$DSYMUTIL` when vetted, else `dsymutil` on PATH.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xac_find_apple_dsymutil() {
+  const auto ev = xac_getenv("DSYMUTIL");
+  const auto hit = [&]() -> AlVal {
+    if (al_is_null(ev) || (al_len(ev) == int64_t{0}) || al_truthy(xac_has_bad_path_ctrl_p(ev))) {
+      return nullptr;
+    } else if (al_truthy(xac_abs_path_p(ev))) {
+      if (al_truthy(xac_jit_safe_exec_p(ev))) {
+        return ev;
+      } else {
+        return nullptr;
+      }
+    } else if (al_string_find(ev, "/", int64_t{0}) >= int64_t{0}) {
+      return nullptr;
+    } else {
+      return xac_find_host_bin(ev);
+    }
+  }();
+  if (al_is_null(hit)) {
+    return xac_find_host_bin("dsymutil");
+  } else {
+    return hit;
+  }
+}
+
+/// Preflight `dsymutil` when Apple `-g` linking needs `.dSYM` bundle generation before deleting the temp `.o`.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] XacResult<AlVal> xac_preflight_apple_dsymutil(XacOpts opts) {
+  if (!xac_apple_debug_link_p(opts)) {
+    return al_cons(true, nullptr);
+  } else {
+    const auto ds = xac_find_apple_dsymutil();
+    if (al_is_null(ds)) {
+      return al_cons(nullptr, al_cat("-g with --", al_or(xac_link_mode(opts), [&]() -> AlVal { return "link-exe"; }), " on Apple targets requires 'dsymutil' to generate <out>.dSYM", " (not found on PATH; install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)"));
+    } else {
+      return al_cons(true, ds);
+    }
+  }
+}
+
+/// True when `path` exists as a symbolic link (via `lstat`, S_IFLNK = 0120000 = 40960).
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] bool xac_apple_symlink_p(std::string path) {
+  const auto lst = xac_try_lstat(path);
+  return ((!al_is_null(lst)) && ((al_nth(int64_t{2}, lst) & int64_t{61440}) == int64_t{40960}));
+}
+
+/// Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
+/// `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] int64_t xac_finish_apple_dsym(XacOpts opts, std::string dsymutil, std::string dest, std::string staged_obj, std::string tmp_dir, bool emit_ok, bool will_run, bool tmp_link, std::string bname, std::string lerr, int64_t t0) {
+  const auto dsym_out = al_cat(dest, ".dSYM");
+  const auto staged_dsym = al_cat(dsym_out, ".tmp.", al_str(al_sys_time_ns()));
+  if (xac_apple_symlink_p(dsym_out)) {
+    (void)(xac_safe_unlink(staged_obj));
+    (void)(xac_rm_temp_dir(tmp_dir));
+    (void)(xac_safe_unlink(dest));
+    return xac_err_opts(
+      opts,
+      "compile",
+      al_cat("refusing symlinked dSYM output: ", dsym_out),
+      int64_t{1},
+      t0
+    );
+  } else {
+    const auto dex = al_sys_exec(al_list(dsymutil, dest, "-o", staged_dsym), "");
+    const auto drc = al_nth(int64_t{0}, dex);
+    const auto dout = al_nth(int64_t{1}, dex);
+    const auto derr = al_nth(int64_t{2}, dex);
+    (void)(xac_safe_unlink(staged_obj));
+    (void)(xac_rm_temp_dir(tmp_dir));
+    if (!(drc == int64_t{0})) {
+      (void)(xac_rm_temp_dir(staged_dsym));
+      (void)(xac_safe_unlink(dest));
+      return xac_emit_build_fail(opts, dout, derr, drc, "dsymutil failed", t0);
+    } else if (al_is_null(xac_try_stat(staged_dsym))) {
+      (void)(xac_rm_temp_dir(staged_dsym));
+      (void)(xac_safe_unlink(dest));
+      return xac_err_opts(
+        opts,
+        "compile",
+        al_cat("dsymutil did not produce expected bundle: ", dsym_out),
+        int64_t{1},
+        t0
+      );
+    } else if (xac_apple_symlink_p(dsym_out)) {
+      (void)(xac_rm_temp_dir(staged_dsym));
+      (void)(xac_safe_unlink(dest));
+      return xac_err_opts(
+        opts,
+        "compile",
+        al_cat("refusing symlinked dSYM output: ", dsym_out),
+        int64_t{1},
+        t0
+      );
+    } else {
+      if (!al_is_null(xac_try_lstat(dsym_out))) {
+        (void)(xac_rm_temp_dir(dsym_out));
+      }
+      if (!(al_truthy(sys_rename(staged_dsym, dsym_out)))) {
+        (void)(xac_rm_temp_dir(staged_dsym));
+        (void)(xac_safe_unlink(dest));
+        return xac_err_opts(
+          opts,
+          "compile",
+          al_cat("could not publish dSYM bundle: ", dsym_out),
+          int64_t{1},
+          t0
+        );
+      } else {
+        if (emit_ok) {
+          (void)(xac_emit_build_ok(opts, dest, bname, lerr, t0));
+        }
+        if (will_run) {
+          return xac_run_built(opts, dest, tmp_link, bname, t0);
+        } else {
+          return int64_t{0};
+        }
+      }
+    }
+  }
+}
+
 /// `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
 /// Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
 // local
@@ -2320,7 +3190,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 [[nodiscard]] int64_t xac_do_compile_obj_at(XacOpts opts, std::string compiler, int64_t t0) {
   return xac_let_ok_with(
     e(xac_err_opts(opts, "compile", e, int64_t{1}, t0)),
-    link_tool(xac_preflight_link_tool(opts))(),
+    link_tool(xac_preflight_link_tool(opts))(dsymutil_tool(xac_preflight_apple_dsymutil(opts))),
     [&]() -> AlVal {
       const auto out_obj = al_get(opts, "out-obj");
       const auto link_exe = al_get(opts, "link-exe");
@@ -2422,11 +3292,20 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 return "link-exe";
               }
             }();
-            (void)(xac_safe_unlink(staged_obj));
+            const auto need_dsym = (!al_is_null(dsymutil_tool));
+            if (!al_truthy(need_dsym)) {
+              (void)(xac_safe_unlink(staged_obj));
+            }
             if (!(lrc == int64_t{0})) {
+              if (al_truthy(need_dsym)) {
+                (void)(xac_safe_unlink(staged_obj));
+              }
               (void)(xac_rm_temp_dir(tmp_dir));
               return xac_emit_build_fail(opts, lout, lerr, lrc, al_cat(bname, " failed"), t0);
             } else if (!al_truthy(xac_regular_file_p(staged_link))) {
+              if (al_truthy(need_dsym)) {
+                (void)(xac_safe_unlink(staged_obj));
+              }
               (void)(xac_rm_temp_dir(tmp_dir));
               if (al_truthy(al_get(opts, "json"))) {
                 return xac_emit_json_err(
@@ -2440,12 +3319,29 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 return xac_err(al_cat(bname, " produced no output"));
               }
             } else if (!(al_truthy(sys_rename(staged_link, dest)))) {
+              if (al_truthy(need_dsym)) {
+                (void)(xac_safe_unlink(staged_obj));
+              }
               (void)(xac_rm_temp_dir(tmp_dir));
               return xac_err_opts(
                 opts,
                 "compile",
                 al_cat("could not publish output: ", dest),
                 int64_t{1},
+                t0
+              );
+            } else if (al_truthy(need_dsym)) {
+              return xac_finish_apple_dsym(
+                opts,
+                dsymutil_tool,
+                dest,
+                staged_obj,
+                tmp_dir,
+                al_truthy(emit_ok),
+                al_truthy(will_run),
+                al_truthy(tmp_link),
+                bname,
+                lerr,
                 t0
               );
             } else {

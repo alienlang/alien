@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 244 fns, 0 structs | 37 effectful]
+// [Alien pure view (ts) | 245 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3875,17 +3875,30 @@ function xalMachoEnsureObj(topoIdxs: readonly bigint[], fvec: readonly unknown[]
   }
 }
 
-/** Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing. */
+/** Human-readable label for a link-plan sidecar path based on its target suffix. */
+// local
+function xalPlanLabel(planP: string): string {
+  if ((stringFind(planP, ".win64-link.json", 0n) >= 0n)) {
+    return "Win64 link plan";
+  } else if ((stringFind(planP, ".ios-link.json", 0n) >= 0n)) {
+    return "iOS link plan";
+  } else {
+    return "Darwin link plan";
+  }
+}
+
+/** Validate link-plan sidecar path against symlinks, directories, cache aliasing, and input aliasing. */
 // local
 /** @caps (!fs-ro !exec !try) */
 function xalMachoPlanSafeErr(planP: string, cacheDir: string, keyPath: unknown, stagingDir: unknown, compilerLabel: string, manifestPath: string, userPaths: XalStrList): unknown {
+  const lbl = xalPlanLabel(planP);
   if (al_truthy(xalLstatSymlinkP(planP))) {
-    return ("Refusing symlinked Darwin link plan output: " + planP);
+    return ("Refusing symlinked " + lbl + " output: " + planP);
   } else if (al_truthy((() => {
     const st = xalLstatOrErr(planP);
     return (pairp(st) ? nth(3n, st) : null);
   })())) {
-    return ("Darwin link plan output is a directory: " + planP);
+    return (lbl + " output is a directory: " + planP);
   } else {
     const [calias, cerr] = xalOutputCacheAlias(planP, cacheDir, keyPath, null, stagingDir);
     if (al_truthy(cerr)) {
@@ -3897,7 +3910,7 @@ function xalMachoPlanSafeErr(planP: string, cacheDir: string, keyPath: unknown, 
       if (al_truthy(ierr)) {
         return ierr;
       } else if (al_truthy(ialias)) {
-        return ("Darwin link plan output aliases a build input: " + ialias);
+        return (lbl + " output aliases a build input: " + ialias);
       } else {
         return null;
       }
@@ -3906,12 +3919,13 @@ function xalMachoPlanSafeErr(planP: string, cacheDir: string, keyPath: unknown, 
 }
 
 /**
- * Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+ * Publish archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
  * from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
  */
 // local
 /** @caps (!io !fs !exec !try) */
 function xalMachoPublishPair(outPath: string, arBytes: string, planP: string, planJson: string, stageInfo: unknown): unknown {
+  const lbl = xalPlanLabel(planP);
   const haveStage = (al_truthy(stageInfo) ? al_eq(al_at(stageInfo, 0n), sym("stage")) : null);
   const priv = (al_truthy(stageInfo) ? al_eq(al_at(stageInfo, 0n), sym("priv")) : null);
   const stRes = (al_truthy(haveStage) ? cons(al_at(stageInfo, 1n), null) : (al_truthy(priv) ? cons(al_at(stageInfo, 1n), null) : (() => {
@@ -3951,7 +3965,7 @@ function xalMachoPublishPair(outPath: string, arBytes: string, planP: string, pl
         )
         : [sym("err"), null]
     );
-    const err = ((!(al_eq(al_at(wAr, 0n), sym("ok")) && al_truthy(al_at(wAr, 1n)))) ? ("Cannot write Mach-O archive: " + outPath) : ((!(al_eq(al_at(wPl, 0n), sym("ok")) && al_truthy(al_at(wPl, 1n)))) ? ("Cannot write Darwin link plan: " + planP) : ((!(al_truthy(sysRename(arTmp, arDst)))) ? ("Cannot publish Mach-O archive: " + outPath) : ((!(al_truthy(sysRename(plTmp, plDst)))) ? ("Cannot publish Darwin link plan: " + planP) : null))));
+    const err = ((!(al_eq(al_at(wAr, 0n), sym("ok")) && al_truthy(al_at(wAr, 1n)))) ? ("Cannot write archive: " + outPath) : ((!(al_eq(al_at(wPl, 0n), sym("ok")) && al_truthy(al_at(wPl, 1n)))) ? ("Cannot write " + lbl + ": " + planP) : ((!(al_truthy(sysRename(arTmp, arDst)))) ? ("Cannot publish archive: " + outPath) : ((!(al_truthy(sysRename(plTmp, plDst)))) ? ("Cannot publish " + lbl + ": " + planP) : null))));
     if (al_truthy(err)) {
       xaTry(
         (() => {

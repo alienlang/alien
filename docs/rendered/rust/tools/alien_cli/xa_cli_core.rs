@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 52 effectful]
+// [Alien pure view (rust) | 177 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1826,6 +1826,7 @@ pub fn xac_print_help() -> i64 {
     print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)");
     print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md");
     print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)");
+    print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)");
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run");
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run");
     print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution");
@@ -1952,6 +1953,24 @@ pub fn xac_set_fp_contract(val: String, rest: XacStrList, opts: XacOpts) -> XacR
         xac_parse_args_loop(rest, map_put(opts, "fp-contract", val))
     } else {
         cons(None, concat("invalid --fp-contract value: ", val, " (expected fast or off)"))
+    }
+}
+
+/// Validate and store `--diag-format=rich|plain` into opts.
+pub fn xac_set_diag_format(val: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if ((val == "rich") || (val == "plain")) {
+        xac_parse_args_loop(rest, map_put(opts, "diag-format", val))
+    } else {
+        cons(None, concat("invalid --diag-format value: ", val, " (expected rich or plain)"))
+    }
+}
+
+/// Consume and validate `--diag-format <rich|plain>`.
+pub fn xac_take_diag_format(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if rest.is_none() {
+        cons(None, "missing value for --diag-format")
+    } else {
+        xac_set_diag_format(head(rest), tail(rest), opts)
     }
 }
 
@@ -2756,6 +2775,10 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_set_runtime((&a[10..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if al_truthy(&(xac_starts_with_p(a, "--fp-contract="))) {
             xac_set_fp_contract((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
+        } else if (a == "--diag-format") {
+            xac_take_diag_format(rest, opts)
+        } else if al_truthy(&(xac_starts_with_p(a, "--diag-format="))) {
+            xac_set_diag_format((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--acr-workers") {
             xac_take_acr_workers(rest, opts)
         } else if al_truthy(&(xac_starts_with_p(a, "--acr-workers="))) {

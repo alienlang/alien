@@ -857,14 +857,16 @@
     (reverse acc)
     (filter-missing-keys (cdr ks) skip (if (has skip (car ks)) acc (cons (car ks) acc)))))
 
-;; Reject uncommitted worktree tampering of .github/ALLOWED_SIGNERS outside HEAD (or anchor only when HEAD has 0 keys, BP-31/BP-35).
+;; Reject uncommitted worktree tampering or deletion of .github/ALLOWED_SIGNERS outside HEAD (or anchor only when HEAD has 0 keys, BP-31/BP-35).
 (def- check-worktree-signers ((root str) (anchor-sha str)) -> (res/Result bool str) (!fs-ro !exec)
-  (let ((sp (sh/path-join root ".github/ALLOWED_SIGNERS")))
+  (let* ((sp (sh/path-join root ".github/ALLOWED_SIGNERS"))
+         (hd (match (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) "")))
+         (hd-has-keys (has-real-signer-line? (split-lines hd))))
     (if (not (sh/file-p sp))
-      (res/Ok t)
-      (let* ((wt (read-file sp))
-             (hd (match (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) "")))
-             (hd-has-keys (has-real-signer-line? (split-lines hd))))
+      (if hd-has-keys
+        (res/Err "BP-31/BP-35: uncommitted deletion of .github/ALLOWED_SIGNERS")
+        (res/Ok t))
+      (let ((wt (read-file sp)))
         (cond
           ((equal wt hd) (res/Ok t))
           ((and (not hd-has-keys) (equal (bj/sha256-str wt) anchor-sha)) (res/Ok t))
