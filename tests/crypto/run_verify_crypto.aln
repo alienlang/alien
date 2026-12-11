@@ -76,7 +76,9 @@
         "bench/verify/crypto/SlhDsaProofs.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
-        "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"))
+        "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"
+        "bench/verify/crypto/TlsSansIoExtracted.lean"
+        "bench/verify/crypto/TlsSansIoExtractedProof.lean"))
 
 ;; All 8 required OpenSSL differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
@@ -268,8 +270,9 @@
               (g3 (step-provenance-neg g2 runner "MlDsaNttExtracted.lean" "8380417" "8380416"))
               (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128"))
               (g5 (step-provenance-neg g4 runner "ChaChaGhashExtracted.lean" "1227133513" "1227133512"))
-              (g6 (step-provenance-neg g5 runner "TlsQuicKeyScheduleExtracted.lean" "68719476704" "68719476705")))
-         (->> g6
+              (g6 (step-provenance-neg g5 runner "TlsQuicKeyScheduleExtracted.lean" "68719476704" "68719476705"))
+              (g7 (step-provenance-neg g6 runner "TlsSansIoExtracted.lean" "8388608" "8388609")))
+         (->> g7
            (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
              "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
@@ -287,7 +290,10 @@
              "[PASS] ChaCha20 and GHASH extracted Lean definitions are current")
            (step-into "TLS/QUIC extraction provenance (check-tls-quic-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-tls-quic-extraction.aln" "--check")
-             "[PASS] TlsQuicKeyScheduleExtracted matches a fresh alien-lean extraction")))))))
+             "[PASS] TlsQuicKeyScheduleExtracted matches a fresh alien-lean extraction")
+           (step-into "TLS/QUIC sans-I/O extraction provenance (check-tls-sansio-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-tls-sansio-extraction.aln" "--check")
+             "[PASS] TlsSansIoExtracted matches a fresh alien-lean extraction")))))))
 
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
