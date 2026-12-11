@@ -1596,20 +1596,102 @@
                       (is-fx (or (equal rop "l.fix.word")
                                  (and (equal rop "h.const") (pairp (cdr rhs)) (pairp (nth 1 rhs))
                                       (equal (xav-air-id (car (nth 1 rhs))) "i"))
+                                 (and (or (equal rop "h.refine") (equal rop "l.copy") (equal rop "h.copy"))
+                                      (pairp (cdr rhs))
+                                      (let ((sn (xav-air-id (nth 1 rhs)))) (and (stringp sn) (has acc sn))))
                                  (xav-a64-gc-inst-has-fix-fact-p (cdr (cdr (cdr it)))))))
                  (if (and (stringp dnm) is-fx) (put acc dnm t) acc))
                acc)))
       (xav-a64-gc-fn-fix-vars-insts (cdr insts) acc1))))
 
-;; Scan all blocks of `afn` for proven-fixnum SSA names (block params + instructions).
-(def- xav-a64-gc-fn-fix-vars-blks (blks (acc xai-str-set)) -> xai-str-set
+;; Collect all `(blk-name . arg-list)` incoming edge tuples from block-ref operands in terminator args `targs`.
+(def- xav-a64-gc-term-edges (targs acc)
+  (if (not (pairp targs))
+    acc
+    (let ((a (car targs)))
+      (xav-a64-gc-term-edges (cdr targs)
+        (if (and (pairp a) (symbolp (car a)) (not (equal (xav-air-id (car a)) "i"))
+                 (not (equal (xav-air-id (car a)) "sym")))
+          (cons (cons (xav-air-id (car a)) (cdr a)) acc)
+          acc)))))
+
+;; Collect all incoming edges `(blk-name . arg-list)` across all blocks `blks` into `acc` (`blk-name -> (arg-list ...)`).
+(def- xav-a64-gc-collect-edges (blks (acc map)) -> map
+  (if (not (pairp blks))
+    acc
+    (let ((b (car blks)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
+        (let* ((tm (xav-a64-gc-last-elem (cdr (cdr (cdr b)))))
+               (es (if (pairp tm) (xav-a64-gc-term-edges (cdr tm) nil) nil)))
+          (xav-a64-gc-collect-edges (cdr blks) (xav-a64-gc-add-edge-map es acc)))
+        (xav-a64-gc-collect-edges (cdr blks) acc)))))
+
+;; Insert edge pairs `((bn . args) ...)` into map `m` (`bn -> (args ...)`).
+(def- xav-a64-gc-add-edge-map (es (m map)) -> map
+  (if (null es) m
+    (let* ((e (car es)) (bn (car e)))
+      (xav-a64-gc-add-edge-map (cdr es) (put m bn (cons (cdr e) (get-or m bn nil)))))))
+
+;; True when every incoming edge arg list in `in-es` supplies a proven fixnum (`fvars` or `(i K)`) at index `k`.
+(def- xav-a64-gc-param-all-fix-p (in-es (k i64) (fvars xai-str-set)) -> bool
+  (if (null in-es)
+    t
+    (let ((as (car in-es)))
+      (if (and (pairp as) (fx< k (xav-list-len as)))
+        (let ((arg (nth k as)))
+          (if (or (and (pairp arg) (equal (xav-air-id (car arg)) "i"))
+                  (let ((vn (xav-air-id arg))) (and (stringp vn) (has fvars vn))))
+            (xav-a64-gc-param-all-fix-p (cdr in-es) k fvars)
+            nil))
+        nil))))
+
+;; Propagate proven fixnums into non-entry block params `ps` (from index `k`) given incoming edges `in-es`.
+(def- xav-a64-gc-prop-bparams (ps (k i64) in-es (fvars xai-str-set)) -> xai-str-set
+  (if (not (pairp ps))
+    fvars
+    (let* ((p (car ps))
+           (nm (if (pairp p) (xav-air-id (car p)) nil))
+           (ty (if (and (pairp p) (pairp (cdr p))) (xav-air-id (nth 1 p)) ""))
+           (ok (and (stringp nm) (equal ty "val") (not (has fvars nm))
+                    (xav-a64-gc-param-all-fix-p in-es k fvars))))
+      (xav-a64-gc-prop-bparams (cdr ps) (fx+ k 1) in-es (if ok (put fvars nm t) fvars)))))
+
+;; One pass propagating proven fixnums into non-entry block params across `blks`.
+(def- xav-a64-gc-prop-bparams-blks (blks (edges map) (fvars xai-str-set)) -> xai-str-set
+  (if (not (pairp blks))
+    fvars
+    (let ((b (car blks)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
+        (let* ((bn (xav-air-id (nth 1 b)))
+               (ps (nth 2 b))
+               (in-es (if (stringp bn) (get-or edges bn nil) nil))
+               (fv1 (if (and (pairp ps) (pairp in-es)) (xav-a64-gc-prop-bparams ps 0 in-es fvars) fvars)))
+          (xav-a64-gc-prop-bparams-blks (cdr blks) edges fv1))
+        (xav-a64-gc-prop-bparams-blks (cdr blks) edges fvars)))))
+
+;; Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params, instructions, and join params).
+(def- xav-a64-gc-fn-fix-vars-blks-raw (blks (acc xai-str-set)) -> xai-str-set
   (if (not (pairp blks))
     acc
     (let ((b (car blks)))
       (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
         (let ((a1 (xav-a64-gc-fn-fix-vars-params (nth 2 b) acc)))
-          (xav-a64-gc-fn-fix-vars-blks (cdr blks) (xav-a64-gc-fn-fix-vars-insts (cdr (cdr (cdr b))) a1)))
-        (xav-a64-gc-fn-fix-vars-blks (cdr blks) acc)))))
+          (xav-a64-gc-fn-fix-vars-blks-raw (cdr blks) (xav-a64-gc-fn-fix-vars-insts (cdr (cdr (cdr b))) a1)))
+        (xav-a64-gc-fn-fix-vars-blks-raw (cdr blks) acc)))))
+
+;; Iterate block-param + instruction fixnum closure to fixed point (bounded by 4 rounds).
+(def- xav-a64-gc-fn-fix-vars-fp (blks (edges map) (acc xai-str-set) (rem i64)) -> xai-str-set
+  (if (fx<= rem 0)
+    acc
+    (let* ((a1 (xav-a64-gc-fn-fix-vars-blks-raw blks acc))
+           (a2 (if (pairp blks) (xav-a64-gc-prop-bparams-blks (cdr blks) edges a1) a1)))
+      (if (fx= (map-len a2) (map-len acc)) a2 (xav-a64-gc-fn-fix-vars-fp blks edges a2 (fx- rem 1))))))
+
+(def- xav-a64-gc-fn-fix-vars-blks (blks (acc xai-str-set)) -> xai-str-set
+  (let ((a1 (xav-a64-gc-fn-fix-vars-blks-raw blks acc)))
+    (if (not (and (pairp blks) (pairp (cdr blks))))
+      a1
+      (xav-a64-gc-fn-fix-vars-fp blks (xav-a64-gc-collect-edges blks (map)) a1 4))))
 
 ;; Return the last element of non-empty list `xs`, or nil.
 (def- xav-a64-gc-last-elem (xs) -> any

@@ -3504,6 +3504,7 @@ func xaAirRaOpHintKind(op any, x64P any, oneUseP any) any {
 		if (alTruthy(oneUseP) &&
 			(n >= 10) &&
 			(((c == 118) && (alEqual(op, "l.val.bits") || alEqual(op, "l.val.from.i64"))) ||
+				((c == 102) && alEqual(op, "l.fix.word.t0")) ||
 				((c == 105) && alEqual(op, "l.i64.to.ptr")) ||
 				((c == 112) && alEqual(op, "l.ptr.to.i64")))) {
 			return 4
@@ -3560,7 +3561,8 @@ func xaAirRaCopyOpP(op any) any {
 		(alEqual(op, "l.i64.to.ptr") ||
 			alEqual(op, "l.ptr.to.i64") ||
 			alEqual(op, "l.val.bits") ||
-			alEqual(op, "l.val.from.i64")))
+			alEqual(op, "l.val.from.i64") ||
+			alEqual(op, "l.fix.word.t0")))
 }
 
 // Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's

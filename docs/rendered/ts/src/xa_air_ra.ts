@@ -2041,7 +2041,16 @@ export function xaAirRaBridgeInst(ins: unknown, vmap: unknown, vrepM: unknown, t
       : null
   );
   const defs = xaAirRaBridgeBuildDefs(defVids, 0n, vrepM, opstr, target, callP, null, tied0Ok, x64P, 0n, 0n, null);
-  return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags);
+  const mop = (
+    (al_equal(opstr, "l.fix.word") &&
+      al_truthy((() => {
+        const ta = xaAirVGetAttr(xaAirInstAttrs(ins), "tag0");
+        return (al_bool((!(ta === null))) && al_bool((!(tail(ta) === null))));
+      })()))
+      ? "l.fix.word.t0"
+      : opstr
+  );
+  return xaAirRaMkMinst(mop, uses, defs, clobbers, flags);
 }
 
 /** Lowers all body instructions of an AIR block into an ordered list of MIR instructions. */
@@ -2248,7 +2257,7 @@ export function xaAirRaBridgeBlocksLoop(blocks: unknown, i: unknown, n: unknown,
     const blk = xaAirVBlkAt(blocks, i);
     const bname = xaAirBlkName(blk);
     const battrs = xaAirBlkAttrs(blk);
-    const coldP = xaAirVHasAttrP(battrs, "cold");
+    const coldP = al_or(xaAirVHasAttrP(battrs, "cold"), () => xaAirVHasAttrP(battrs, "pwf-cold"));
     const handlerP = xaAirVHasAttrP(battrs, "handler");
     const params = al_vec_ref(bpvids, i);
     const insts = xaAirBlkInsts(blk);
