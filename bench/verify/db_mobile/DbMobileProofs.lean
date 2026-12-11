@@ -2663,6 +2663,94 @@ private theorem readU60LE_in_bounds {buf : List UInt8} {off v : Nat} {op : ReadO
     · cases h
   · cases h
 
+/-- Pure byte-slice helper `[off, off + len)` over a concrete byte buffer. -/
+def sliceBytes (buf : List UInt8) (off len : Nat) : List UInt8 :=
+  (buf.drop off).take len
+
+/-- Pure 4-byte little-endian `u32` value reader at `off` (0-padded past EOF; always paired with bounds proofs). -/
+def readU32Val (buf : List UInt8) (off : Nat) : Nat :=
+  byteAt buf off + 256 * byteAt buf (off + 1) +
+  65536 * byteAt buf (off + 2) + 16777216 * byteAt buf (off + 3)
+
+/-- Unconditional attempt-recording 1-byte reader: ALWAYS logs `⟨off, 1⟩` BEFORE bounds checking,
+    so any out-of-bounds attempted read appears in the trace and falsifies `AllReadsInBounds`! -/
+def readAttemptU8 (buf : List UInt8) (off : Nat) : Option Nat × ReadOp :=
+  let op : ReadOp := ⟨off, 1⟩
+  if off + 1 ≤ buf.length then
+    (some (byteAt buf off), op)
+  else
+    (none, op)
+
+/-- Unconditional attempt-recording 4-byte LE `u32` reader: ALWAYS logs `⟨off, 4⟩` BEFORE bounds checking! -/
+def readAttemptU32LE (buf : List UInt8) (off : Nat) : Option Nat × ReadOp :=
+  let op : ReadOp := ⟨off, 4⟩
+  if off + 4 ≤ buf.length then
+    (some (readU32Val buf off), op)
+  else
+    (none, op)
+
+/-- Unconditional attempt-recording 8-byte LE `u60` reader (`top 4 bits == 0`): ALWAYS logs `⟨off, 8⟩` BEFORE bounds checking! -/
+def readAttemptU60LE (buf : List UInt8) (off : Nat) : Option Nat × ReadOp :=
+  let op : ReadOp := ⟨off, 8⟩
+  if off + 8 ≤ buf.length then
+    let lo := readU32Val buf off
+    let hi := readU32Val buf (off + 4)
+    if hi / 268435456 = 0 then
+      (some (lo + hi * 4294967296), op)
+    else
+      (none, op)
+  else
+    (none, op)
+
+/-- Canonical signed 61-bit LE integer decoder (`[-2^60, 2^60 - 1]`) over an exact 8-byte slice. -/
+def decodeI61LE (bs : List UInt8) : Option Int :=
+  if bs.length != 8 then none
+  else
+    let u64 := readU32Val bs 0 + readU32Val bs 4 * 4294967296
+    if u64 < 1152921504606846976 then
+      some (Int.ofNat u64)
+    else if u64 ≥ 17293822569102704640 then
+      some ((Int.ofNat u64) - (Int.ofNat 18446744073709551616))
+    else
+      none
+
+private theorem readAttemptU8_op (buf : List UInt8) (off : Nat) :
+    (readAttemptU8 buf off).2 = ⟨off, 1⟩ := by
+  unfold readAttemptU8; split <;> rfl
+
+private theorem readAttemptU32LE_op (buf : List UInt8) (off : Nat) :
+    (readAttemptU32LE buf off).2 = ⟨off, 4⟩ := by
+  unfold readAttemptU32LE; split <;> rfl
+
+private theorem readAttemptU60LE_op (buf : List UInt8) (off : Nat) :
+    (readAttemptU60LE buf off).2 = ⟨off, 8⟩ := by
+  unfold readAttemptU60LE
+  split
+  · dsimp only; split <;> rfl
+  · rfl
+
+private theorem readAttemptU8_some {buf : List UInt8} {off : Nat} (h : off + 1 ≤ buf.length) :
+    (readAttemptU8 buf off).1 = some (byteAt buf off) := by
+  unfold readAttemptU8; simp only [h, ↓reduceIte]
+
+private theorem readAttemptU32LE_some {buf : List UInt8} {off : Nat} (h : off + 4 ≤ buf.length) :
+    (readAttemptU32LE buf off).1 = some (readU32Val buf off) := by
+  unfold readAttemptU32LE; simp only [h, ↓reduceIte]
+
+private theorem readAttemptU8_val {buf : List UInt8} {off v : Nat}
+    (h : (readAttemptU8 buf off).1 = some v) : v = byteAt buf off ∧ off + 1 ≤ buf.length := by
+  unfold readAttemptU8 at h
+  split at h
+  · injection h with heq; exact ⟨heq.symm, by omega⟩
+  · cases h
+
+private theorem readAttemptU32LE_val {buf : List UInt8} {off v : Nat}
+    (h : (readAttemptU32LE buf off).1 = some v) : v = readU32Val buf off ∧ off + 4 ≤ buf.length := by
+  unfold readAttemptU32LE at h
+  split at h
+  · injection h with heq; exact ⟨heq.symm, by omega⟩
+  · cases h
+
 /-- Executable byte-driven read-tracing `ADML` header decoder (`lib/db_mobile/log.aln`: 36 B = 32 B + 4 B CRC). -/
 def decAdmlHeader (crc : CrcOracle) (buf : List UInt8) : Bool × List ReadOp :=
   if buf.length < ADML_HEADER_BYTES then
@@ -5586,9 +5674,20 @@ theorem p5_row_seg_view_lookup_safe (bufLen : Nat) (td : RowSegDirModel)
   · intro ho0 ho01 ho1
     exact ⟨by omega, hEndBuf⟩
 
-/-- Validated `ADMF` v1 `SearchSegView` section layout mirroring `lib/db_mobile/search_seg.aln`. -/
+/-- 8-byte alignment helper matching `doc-stride` (`(fx+ 24 (fxand (fx+ nf 7) -8))`) in `search_attach.aln:166`. -/
+def admfAlign8 (nf : Nat) : Nat := ((nf + 7) / 8) * 8
+
+/-- Expected term-block count for `nt` distinct terms (`ceil(nt / 16)`, `0` when `nt = 0`). -/
+def admfExpNb (nt : Nat) : Nat := if nt = 0 then 0 else (nt + 15) / 16
+
+def ADMF_MAGIC_LE : Nat := 1179468865 -- "ADMF" = 65 + 256*68 + 65536*77 + 16777216*70
+
+/-- Validated `ADMF` v1 `SearchSegView` section layout mirroring live `lib/db_mobile/search_attach.aln:166,603-655`. -/
 structure SearchSegViewModel where
+  nf : Nat
+  flags : Nat
   nd : Nat
+  nt : Nat
   nb : Nat
   np12 : Nat
   stride : Nat
@@ -5598,108 +5697,376 @@ structure SearchSegViewModel where
   oPo : Nat
   oPi : Nat
   oPd : Nat
+  tid : Nat
+  dver : Nat
+  sid : Nat
   bodyEnd : Nat
   deriving DecidableEq
 
-/-- Layout invariant verified by `search-seg-open-view` in O(1). -/
+/-- Layout, header, and bounds invariant verified by `search-seg-open-view-ext` in O(1)
+    (layout/bounds verification; CRC32C hash equality over the traced `[0, bodyEnd)` and `[bodyEnd, 4)`
+    spans is checked externally and verified live on `admfCanonicalLiveFixture` in `search_seg_test.aln`). -/
 def SearchSegViewValid (bufLen : Nat) (v : SearchSegViewModel) : Prop :=
+  92 ≤ bufLen ∧ bufLen ≤ 67108864 ∧
+  1 ≤ v.nf ∧ v.nf ≤ 16 ∧
+  (v.flags = 0 ∨ v.flags = 1 ∨ v.flags = 3) ∧
+  1 ≤ v.nd ∧ v.nd ≤ 2097149 ∧
+  v.nt ≤ 4000000 ∧
+  v.nb = (if v.nt = 0 then 0 else (v.nt + 15) / 16) ∧
+  v.np12 ≤ 1000000 ∧
+  (v.nt = 0 ↔ v.np12 = 0) ∧
+  v.stride = 24 + admfAlign8 v.nf ∧
   v.oDoc = 88 ∧
   v.oTb = v.oDoc + v.nd * v.stride ∧
-  v.oTb ≤ v.oBi ∧ v.oBi ≤ v.bodyEnd ∧
+  v.oTb ≤ v.oBi ∧ v.oBi ≤ v.bodyEnd ∧ v.oBi % 4 = 0 ∧
   v.oPo = v.oBi + v.nb * 12 ∧
-  v.oPo ≤ v.oPi ∧ v.oPi ≤ v.bodyEnd ∧
+  v.oPo ≤ v.oPi ∧ v.oPi ≤ v.bodyEnd ∧ v.oPi % 4 = 0 ∧
   v.oPd = v.oPi + v.np12 * 28 ∧
   v.oPd ≤ v.bodyEnd ∧
+  1 ≤ v.tid ∧ 1 ≤ v.dver ∧ 1 ≤ v.sid ∧
   v.bodyEnd + 4 = bufLen
 
-/-- Byte-driven `ADMF` v1 open validator mirroring `search-seg-open-view` (`search_seg.aln`). -/
+/-- Byte-driven `ADMF` v1 open validator mirroring ALL live header checks in
+    `lib/db_mobile/search_attach.aln:166,603-656`:
+    `magic@0` (`"ADMF"`), `ver@4` (`1`), `nf@8`, `flags@12` (`0, 1, 3`; rejects `flags = 2` and `≥ 4`),
+    `nd@16`, `nt@20`, `nb@24`, `np12@28`, `oDoc@32`, `oTb@36`, `oBi@40`, `oPo@44`, `oPi@48`, `oPd@52`,
+    `res0@56`, `tot@60`, u60 `tid@64`, `dver@72`, `sid@80` (all `≥ 1`), `bodyEnd := buf.length - 4`,
+    `stride := 24 + align8(nf)`, and 4-byte alignment on `oBi` and `oPi`.
+    Uses unconditional attempt-recording readers (`readAttemptU32LE`/`readAttemptU60LE`) so EVERY
+    attempted read (including `[0, bodyEnd)` CRC body and `[bodyEnd, 4)` trailer) is logged. -/
 def decAdmfOpenView (buf : List UInt8) : Option SearchSegViewModel × List ReadOp :=
-  if buf.length < 92 then
+  if buf.length < 92 || buf.length > 67108864 then
     (none, [])
   else
-    let hdrOp : ReadOp := ⟨0, 88⟩
-    let crcOp : ReadOp := ⟨buf.length - 4, 4⟩
-    match readU32LE buf 28, readU32LE buf 36, readU32LE buf 40,
-          readU32LE buf 44, readU32LE buf 52, readU32LE buf 64,
-          readU32LE buf 68, readU32LE buf 72, readU32LE buf 76,
-          readU32LE buf 80, readU32LE buf 84 with
-    | some (nf, o0), some (nd, o1), some (nb, o2), some (np12, o3),
-      some (oDoc, o4), some (oTb, o5), some (oBi, o6), some (oPo, o7),
-      some (oPi, o8), some (oPd, o9), some (bodyEnd, o10) =>
-      let ops := [hdrOp, crcOp, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10]
-      let stride := 21 + nf
-      if oDoc != 88 || oTb != oDoc + nd * stride || oTb > oBi || oBi > bodyEnd ||
-         oPo != oBi + nb * 12 || oPo > oPi || oPi > bodyEnd ||
-         oPd != oPi + np12 * 28 || oPd > bodyEnd || bodyEnd + 4 != buf.length then
+    let bodyEnd := buf.length - 4
+    let rMagic := readAttemptU32LE buf 0
+    let rVer := readAttemptU32LE buf 4
+    let rNf := readAttemptU32LE buf 8
+    let rFlags := readAttemptU32LE buf 12
+    let rNd := readAttemptU32LE buf 16
+    let rNt := readAttemptU32LE buf 20
+    let rNb := readAttemptU32LE buf 24
+    let rNp12 := readAttemptU32LE buf 28
+    let rODoc := readAttemptU32LE buf 32
+    let rOTb := readAttemptU32LE buf 36
+    let rOBi := readAttemptU32LE buf 40
+    let rOPo := readAttemptU32LE buf 44
+    let rOPi := readAttemptU32LE buf 48
+    let rOPd := readAttemptU32LE buf 52
+    let rRes0 := readAttemptU32LE buf 56
+    let rTot := readAttemptU32LE buf 60
+    let rTid := readAttemptU60LE buf 64
+    let rDver := readAttemptU60LE buf 72
+    let rSid := readAttemptU60LE buf 80
+    let rCrc := readAttemptU32LE buf bodyEnd
+    let bodyCrcOp : ReadOp := ⟨0, bodyEnd⟩
+    let ops : List ReadOp :=
+      [⟨0, 88⟩, bodyCrcOp, rMagic.2, rVer.2, rNf.2, rFlags.2, rNd.2, rNt.2, rNb.2, rNp12.2,
+       rODoc.2, rOTb.2, rOBi.2, rOPo.2, rOPi.2, rOPd.2, rRes0.2, rTot.2,
+       rTid.2, rDver.2, rSid.2, rCrc.2]
+    match rMagic.1, rVer.1, rNf.1, rFlags.1, rNd.1, rNt.1, rNb.1, rNp12.1,
+          rODoc.1, rOTb.1, rOBi.1, rOPo.1, rOPi.1, rOPd.1, rRes0.1, rTot.1,
+          rTid.1, rDver.1, rSid.1, rCrc.1 with
+    | some magic, some ver, some nf, some flags, some nd, some nt, some nb, some np12,
+      some oDoc, some oTb, some oBi, some oPo, some oPi, some oPd, some res0, some tot,
+      some tid, some dver, some sid, some _crc =>
+      let stride := 24 + admfAlign8 nf
+      let expNb := admfExpNb nt
+      if magic != ADMF_MAGIC_LE || ver != 1 ||
+         nf < 1 || nf > 16 || flags > 3 || flags == 2 ||
+         nd < 1 || nd > 2097149 || nt > 4000000 ||
+         nb != expNb || np12 > 1000000 ||
+         (nt == 0 && np12 != 0) || (nt > 0 && np12 == 0) ||
+         res0 != 0 || tot != buf.length ||
+         tid < 1 || dver < 1 || sid < 1 ||
+         oDoc != 88 || oTb != oDoc + nd * stride || oTb > oBi || oBi > bodyEnd || oBi % 4 != 0 ||
+         oPo != oBi + nb * 12 || oPo > oPi || oPi > bodyEnd || oPi % 4 != 0 ||
+         oPd != oPi + np12 * 28 || oPd > bodyEnd then
         (none, ops)
       else
-        (some ⟨nd, nb, np12, stride, oDoc, oTb, oBi, oPo, oPi, oPd, bodyEnd⟩, ops)
-    | _, _, _, _, _, _, _, _, _, _, _ => (none, [hdrOp, crcOp])
+        (some ⟨nf, flags, nd, nt, nb, np12, stride, oDoc, oTb, oBi, oPo, oPi, oPd, tid, dver, sid, bodyEnd⟩, ops)
+    | _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => (none, ops)
 
-/-- P5(i): `decAdmfOpenView` NEVER reads out of bounds on ANY raw `ADMF` byte buffer and establishes
-    `SearchSegViewValid` whenever it returns `some v`. -/
+/-- Canonical 208-byte `ADMF v1` segment produced verbatim by live `sseg/search-seg-encode`
+    (`tid=7, dver=1, sid=1, nf=1, nd=1, nt=1, nb=1, np12=2`, doc `pk=42 text="hi"`, verified by
+    live `sa/search-seg-open-ext` in `tests/db_mobile/search_seg_test.aln`). -/
+def admfLiveChunk0 : List UInt8 :=
+  [ 65, 68, 77, 70, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+    88, 0, 0, 0, 120, 0, 0, 0, 128, 0, 0, 0, 140, 0, 0, 0,
+    144, 0, 0, 0 ]
+
+def admfLiveChunk1 : List UInt8 :=
+  [ 200, 0, 0, 0, 0, 0, 0, 0, 208, 0, 0, 0, 7, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0 ]
+
+def admfLiveChunk2 : List UInt8 :=
+  [ 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    2, 104, 105, 1, 0, 3, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 104, 0, 0, 0,
+    0, 0, 0, 0 ]
+
+def admfLiveChunk3 : List UInt8 :=
+  [ 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+    2, 0, 0, 0, 104, 105, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    126, 191, 123, 63 ]
+
+def admfCanonicalLiveFixture : List UInt8 :=
+  admfLiveChunk0 ++ admfLiveChunk1 ++ admfLiveChunk2 ++ admfLiveChunk3
+
+/-- Negative `ADMF` fixture: identical to `admfCanonicalLiveFixture` except `flags = 2` (`rk-desc` without `rk-has`). -/
+def admfBadFlagsChunk0 : List UInt8 :=
+  [ 65, 68, 77, 70, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+    1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+    88, 0, 0, 0, 120, 0, 0, 0, 128, 0, 0, 0, 140, 0, 0, 0,
+    144, 0, 0, 0 ]
+
+def admfBadFlagsFixture : List UInt8 :=
+  admfBadFlagsChunk0 ++ admfLiveChunk1 ++ admfLiveChunk2 ++ admfLiveChunk3
+
+/-- Negative `ADMF` fixture: identical to `admfCanonicalLiveFixture` except `tid = 0` at offset 64. -/
+def admfBadTidChunk1 : List UInt8 :=
+  [ 200, 0, 0, 0, 0, 0, 0, 0, 208, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0 ]
+
+def admfBadTidFixture : List UInt8 :=
+  admfLiveChunk0 ++ admfBadTidChunk1 ++ admfLiveChunk2 ++ admfLiveChunk3
+
+private theorem admf_chunk_fixture_len (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52) :
+    (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3).length = 208 := by
+  have h2 : admfLiveChunk2.length = 52 := rfl
+  have h3 : admfLiveChunk3.length = 52 := rfl
+  simp only [List.length_append, h0, h1, h2, h3]
+
+private theorem admf_chunk_fixture_byteAt_lo (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52)
+    (i : Nat) (hi : i < 104) :
+    byteAt (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) i = byteAt (c0 ++ c1) i := by
+  have hlen : (c0 ++ c1).length = 104 := by simp only [List.length_append, h0, h1]
+  have heq : c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3 = (c0 ++ c1) ++ (admfLiveChunk2 ++ admfLiveChunk3) := by
+    simp only [List.append_assoc]
+  unfold byteAt
+  rw [heq, List.getElem?_append_left (by omega)]
+
+private theorem admf_chunk_fixture_byteAt_hi (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52)
+    (i : Nat) (hi : 156 ≤ i) :
+    byteAt (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) i = byteAt admfLiveChunk3 (i - 156) := by
+  have h2 : admfLiveChunk2.length = 52 := rfl
+  have hlen : (c0 ++ c1 ++ admfLiveChunk2).length = 156 := by simp only [List.length_append, h0, h1, h2]
+  unfold byteAt
+  rw [List.getElem?_append_right (by omega), hlen]
+
+private theorem admf_chunk_readU32_lo (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52)
+    (off : Nat) (hoff : off + 4 ≤ 104) :
+    readAttemptU32LE (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) off =
+      (some (readU32Val (c0 ++ c1) off), ⟨off, 4⟩) := by
+  unfold readAttemptU32LE readU32Val
+  rw [admf_chunk_fixture_len c0 c1 h0 h1,
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 off (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 1) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 2) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 3) (by omega)]
+  have hle : off + 4 ≤ 208 := by omega
+  simp only [hle, ↓reduceIte]
+
+private theorem admf_chunk_readU60_lo (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52)
+    (off : Nat) (hoff : off + 8 ≤ 104) :
+    readAttemptU60LE (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) off =
+      (let lo := readU32Val (c0 ++ c1) off
+       let hi := readU32Val (c0 ++ c1) (off + 4)
+       if hi / 268435456 = 0 then (some (lo + hi * 4294967296), ⟨off, 8⟩) else (none, ⟨off, 8⟩)) := by
+  unfold readAttemptU60LE readU32Val
+  rw [admf_chunk_fixture_len c0 c1 h0 h1,
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 off (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 1) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 2) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 3) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 4) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 5) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 6) (by omega),
+      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 7) (by omega)]
+  have hle : off + 8 ≤ 208 := by omega
+  simp only [hle, ↓reduceIte]
+
+private theorem admf_chunk_readCrc (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52) :
+    readAttemptU32LE (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) 204 =
+      (some (readU32Val admfLiveChunk3 48), ⟨204, 4⟩) := by
+  unfold readAttemptU32LE readU32Val
+  rw [admf_chunk_fixture_len c0 c1 h0 h1,
+      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 204 (by omega),
+      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 205 (by omega),
+      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 206 (by omega),
+      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 207 (by omega)]
+  rfl
+
+private theorem admf_live_fixture_passes_model :
+    (decAdmfOpenView admfCanonicalLiveFixture).1 =
+      some ⟨1, 0, 1, 1, 1, 2, 32, 88, 120, 128, 140, 144, 200, 7, 1, 1, 204⟩ := by
+  unfold decAdmfOpenView admfCanonicalLiveFixture
+  have h0 : admfLiveChunk0.length = 52 := rfl
+  have h1 : admfLiveChunk1.length = 52 := rfl
+  rw [admf_chunk_fixture_len _ _ h0 h1,
+      admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
+  dsimp only
+  rw [admf_chunk_readCrc _ _ h0 h1]
+  rfl
+
+private theorem admf_bad_flags_rejected :
+    (decAdmfOpenView admfBadFlagsFixture).1 = none := by
+  unfold decAdmfOpenView admfBadFlagsFixture
+  have h0 : admfBadFlagsChunk0.length = 52 := rfl
+  have h1 : admfLiveChunk1.length = 52 := rfl
+  rw [admf_chunk_fixture_len _ _ h0 h1,
+      admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
+  dsimp only
+  rw [admf_chunk_readCrc _ _ h0 h1]
+  rfl
+
+private theorem admf_bad_tid_rejected :
+    (decAdmfOpenView admfBadTidFixture).1 = none := by
+  unfold decAdmfOpenView admfBadTidFixture
+  have h0 : admfLiveChunk0.length = 52 := rfl
+  have h1 : admfBadTidChunk1.length = 52 := rfl
+  rw [admf_chunk_fixture_len _ _ h0 h1,
+      admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
+  dsimp only
+  rw [admf_chunk_readCrc _ _ h0 h1]
+  rfl
+
+/-- P5(i): `decAdmfOpenView` (aligned to live `search_attach.aln:166,603-655` using unconditional
+    attempt-recording readers) NEVER reads out of bounds on ANY raw `ADMF` byte buffer, checks
+    `"ADMF"` magic, version `1`, `flags ∈ {0, 1, 3}`, u60 `tid`/`dver`/`sid ≥ 1`, and all section
+    offsets/alignments, accepts the canonical 208-byte live fixture, and rejects negative fixtures
+    (`flags = 2`, `tid = 0`). -/
 theorem p5_search_seg_view_open_safe (buf : List UInt8) :
     let r := decAdmfOpenView buf
     AllReadsInBounds buf.length r.2 ∧
-    (∀ v, r.1 = some v → SearchSegViewValid buf.length v) := by
-  dsimp only; unfold decAdmfOpenView
-  split
-  · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
-  · rename_i hge
-    have hBase : AllReadsInBounds buf.length [⟨0, 88⟩, ⟨buf.length - 4, 4⟩] := by
-      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl | rfl <;> (dsimp only; omega)
-    dsimp only
-    cases h0 : readU32LE buf 28 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p0 =>
-    rcases p0 with ⟨nf, o0⟩
-    cases h1 : readU32LE buf 36 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p1 =>
-    rcases p1 with ⟨nd, o1⟩
-    cases h2 : readU32LE buf 40 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p2 =>
-    rcases p2 with ⟨nb, o2⟩
-    cases h3 : readU32LE buf 44 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p3 =>
-    rcases p3 with ⟨np12, o3⟩
-    cases h4 : readU32LE buf 52 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p4 =>
-    rcases p4 with ⟨oDoc, o4⟩
-    cases h5 : readU32LE buf 64 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p5 =>
-    rcases p5 with ⟨oTb, o5⟩
-    cases h6 : readU32LE buf 68 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p6 =>
-    rcases p6 with ⟨oBi, o6⟩
-    cases h7 : readU32LE buf 72 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p7 =>
-    rcases p7 with ⟨oPo, o7⟩
-    cases h8 : readU32LE buf 76 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p8 =>
-    rcases p8 with ⟨oPi, o8⟩
-    cases h9 : readU32LE buf 80 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p9 =>
-    rcases p9 with ⟨oPd, o9⟩
-    cases h10 : readU32LE buf 84 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p10 =>
-    rcases p10 with ⟨bodyEnd, o10⟩
-    have hops : AllReadsInBounds buf.length
-        [⟨0, 88⟩, ⟨buf.length - 4, 4⟩, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10] := by
-      intro op hop
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-      · dsimp only; omega
-      · dsimp only; omega
-      · exact readU32LE_in_bounds h0
-      · exact readU32LE_in_bounds h1
-      · exact readU32LE_in_bounds h2
-      · exact readU32LE_in_bounds h3
-      · exact readU32LE_in_bounds h4
-      · exact readU32LE_in_bounds h5
-      · exact readU32LE_in_bounds h6
-      · exact readU32LE_in_bounds h7
-      · exact readU32LE_in_bounds h8
-      · exact readU32LE_in_bounds h9
-      · exact readU32LE_in_bounds h10
-    dsimp only
+    (∀ v, r.1 = some v → SearchSegViewValid buf.length v) ∧
+    (decAdmfOpenView admfCanonicalLiveFixture).1 =
+      some ⟨1, 0, 1, 1, 1, 2, 32, 88, 120, 128, 140, 144, 200, 7, 1, 1, 204⟩ ∧
+    (decAdmfOpenView admfBadFlagsFixture).1 = none ∧
+    (decAdmfOpenView admfBadTidFixture).1 = none := by
+  refine ⟨?_, ?_, admf_live_fixture_passes_model, admf_bad_flags_rejected, admf_bad_tid_rejected⟩
+  · unfold decAdmfOpenView
     split
-    · exact ⟨hops, fun _ h => by cases h⟩
-    · rename_i hOk
-      refine ⟨hops, fun v hv => ?_⟩
-      injection hv with heq; subst heq
-      simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hOk
-      unfold SearchSegViewValid
+    · exact fun _ h => by cases h
+    · rename_i hge
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hge
+      have hops : AllReadsInBounds buf.length
+          [⟨0, 88⟩, ⟨0, buf.length - 4⟩,
+           (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf 8).2,
+           (readAttemptU32LE buf 12).2, (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2,
+           (readAttemptU32LE buf 24).2, (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2,
+           (readAttemptU32LE buf 36).2, (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2,
+           (readAttemptU32LE buf 48).2, (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2,
+           (readAttemptU32LE buf 60).2, (readAttemptU60LE buf 64).2, (readAttemptU60LE buf 72).2,
+           (readAttemptU60LE buf 80).2, (readAttemptU32LE buf (buf.length - 4)).2] := by
+        intro op hop
+        rw [readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op,
+            readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op,
+            readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op,
+            readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op, readAttemptU32LE_op,
+            readAttemptU60LE_op, readAttemptU60LE_op, readAttemptU60LE_op, readAttemptU32LE_op] at hop
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+          (dsimp only; omega)
       dsimp only
-      exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+      split
+      · split <;> exact hops
+      · exact hops
+  · unfold decAdmfOpenView
+    split
+    · exact fun _ h => by cases h
+    · rename_i hge
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hge
+      dsimp only
+      split
+      · rename_i magic ver nf flags nd nt nb np12 oDoc oTb oBi oPo oPi oPd res0 tot tid dver sid _crc _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        split
+        · exact fun _ h => by cases h
+        · rename_i hOk
+          intro v hv
+          injection hv with heq; subst heq
+          simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+                     ne_eq, not_or, not_and] at hOk
+          unfold SearchSegViewValid
+          dsimp only
+          refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, ?_,
+                  by omega, ?_, rfl, by omega, by omega, by omega, by omega, by omega,
+                  by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+          · unfold admfExpNb at hOk
+            by_cases hnt0 : nt = 0
+            · simp [hnt0] at hOk ⊢; omega
+            · simp [hnt0] at hOk ⊢; omega
+          · constructor
+            · intro hnt0
+              have : ¬ (nt = 0 ∧ ¬ np12 = 0) := by
+                intro hc; exact hOk.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2 hc.1 hc.2
+              omega
+            · intro hnp0
+              have : ¬ (nt > 0 ∧ np12 = 0) := by
+                intro hc; exact hOk.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2 hc.1 hc.2
+              omega
+      · exact fun _ h => by cases h
 
 /-- Fail-closed `SearchSegView` doc-table slice accessor (`docIdx < nd`). -/
 def ssegDocSlice (v : SearchSegViewModel) (docIdx : Nat) : Option ReadOp :=
@@ -5727,8 +6094,8 @@ theorem p5_search_seg_view_accessors_safe (buf : List UInt8) (v : SearchSegViewM
     (∀ op, ssegTermBlockIdxSlice v bi = some op → op.off + op.len ≤ buf.length) ∧
     (∀ op, ssegPostingSlice v off len = some op → op.off + op.len ≤ buf.length) ∧
     AllReadsInBounds buf.length (ssegPref12Slices v p poff plen) := by
-  have hv : SearchSegViewValid buf.length v := (p5_search_seg_view_open_safe buf).2 v hopen
-  rcases hv with ⟨hDoc, hTb, hTbBi, hBiEnd, hPo, hPoPi, hPiEnd, hPd, hPdEnd, hEnd⟩
+  have hv : SearchSegViewValid buf.length v := (p5_search_seg_view_open_safe buf).2.1 v hopen
+  rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, hDoc, hTb, hTbBi, hBiEnd, _, hPo, hPoPi, hPiEnd, _, hPd, hPdEnd, _, _, _, hEnd⟩
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro op hop; unfold ssegDocSlice at hop
     split at hop
@@ -6413,6 +6780,3841 @@ theorem ext_bytes_owner_epoch_safety :
       · exact ⟨h1, h2, f0, by simp [h2f], hfo, hfi, hlo, hhi, hfl⟩
 
 -- ===========================================================================
+-- Runtime Request R2 Phase 2: ADMH v1 Vector mmap & ADMS v2 Block-CRC Proofs
+-- ===========================================================================
+
+def ADMH_MIN_BYTES : Nat := 84
+def ADMH_MAX_FILE_BYTES : Nat := 67108864
+def ADMH_HDR_BYTES : Nat := 80
+def ADMH_U32_NEG1 : Nat := 4294967295
+def ADMH_MAGIC_LE : Nat := 1213023297 -- "ADMH" = 65 + 256*68 + 65536*77 + 16777216*72
+def ADMH_I61_MAX : Nat := 1152921504606846975 -- 2^60 - 1
+
+def admhAlign4 (n : Nat) : Nat := ((n + 3) / 4) * 4
+def admhAlign8 (n : Nat) : Nat := ((n + 7) / 8) * 8
+def admhLaneBytes (flags : Nat) : Nat := if flags = 0 then 4 else 8
+
+/-- Exact prefix sum `∑_{j=0}^{k-1} byteAt buf (graphOff + j)` defining `up-base[k]` directly from buffer bytes. -/
+def admhLevelPrefixSum (buf : List UInt8) (graphOff : Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => admhLevelPrefixSum buf graphOff k + byteAt buf (graphOff + k)
+
+private theorem admhLevelPrefixSum_mono (buf : List UInt8) (graphOff : Nat) {a b : Nat} (hab : a ≤ b) :
+    admhLevelPrefixSum buf graphOff a ≤ admhLevelPrefixSum buf graphOff b := by
+  induction b with
+  | zero =>
+    have ha0 : a = 0 := by omega
+    rw [ha0]
+    exact Nat.le_refl _
+  | succ k ih =>
+    by_cases hak : a ≤ k
+    · have h1 := ih hak
+      change admhLevelPrefixSum buf graphOff a ≤ admhLevelPrefixSum buf graphOff k + byteAt buf (graphOff + k)
+      omega
+    · have haEq : a = k + 1 := by omega
+      rw [haEq]
+      exact Nat.le_refl _
+
+/-- Check that padding span `[off, off + len)` contains all zero bytes, logging every attempted 1-byte read. -/
+def admhCheckZeroSpan (buf : List UInt8) (off : Nat) : Nat → Bool × List ReadOp
+  | 0 => (true, [])
+  | n + 1 =>
+    let r := readAttemptU8 buf off
+    match r.1 with
+    | none => (false, [r.2])
+    | some b =>
+      if b != 0 then (false, [r.2])
+      else
+        let rest := admhCheckZeroSpan buf (off + 1) n
+        (rest.1, r.2 :: rest.2)
+
+private theorem admhCheckZeroSpan_in_bounds (buf : List UInt8) :
+    ∀ (n off : Nat), off + n ≤ buf.length → AllReadsInBounds buf.length (admhCheckZeroSpan buf off n).2 := by
+  intro n
+  induction n with
+  | zero => intro off _ op hop; cases hop
+  | succ k ih =>
+    intro off hle
+    unfold admhCheckZeroSpan
+    dsimp only
+    have hop1 : (readAttemptU8 buf off).2.off + (readAttemptU8 buf off).2.len ≤ buf.length := by
+      rw [readAttemptU8_op]; dsimp only; omega
+    cases hr : (readAttemptU8 buf off).1 with
+    | none =>
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl; exact hop1
+    | some b =>
+      dsimp only
+      split
+      · intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        rcases hop with rfl; exact hop1
+      · have hrest := ih (off + 1) (by omega)
+        intro op hop; simp only [List.mem_cons] at hop
+        rcases hop with rfl | htl
+        · exact hop1
+        · exact hrest op htl
+
+/-- Walk `w ∈ [i, nNodes)` reading `levels[w]` via `readAttemptU8 buf (graphOff + w)`
+    (unconditionally logging `⟨graphOff + w, 1⟩`), checking `levels[w] ≤ maxLevel`, and summing `totalUpper`. -/
+def admhCheckLevels (buf : List UInt8) (graphOff maxLevel i nNodes acc : Nat) :
+    Option Nat × List ReadOp :=
+  if _hlt : i < nNodes then
+    let r := readAttemptU8 buf (graphOff + i)
+    match r.1 with
+    | none => (none, [r.2])
+    | some lv =>
+      if lv > maxLevel then (none, [r.2])
+      else
+        let rest := admhCheckLevels buf graphOff maxLevel (i + 1) nNodes (acc + lv)
+        (rest.1, r.2 :: rest.2)
+  else
+    (some acc, [])
+termination_by nNodes - i
+decreasing_by omega
+
+private theorem admhCheckLevels_safe (buf : List UInt8) (graphOff maxLevel nNodes : Nat)
+    (hSpan : graphOff + nNodes ≤ buf.length) :
+    ∀ (rem i acc : Nat), i ≤ nNodes → nNodes - i = rem →
+      let r := admhCheckLevels buf graphOff maxLevel i nNodes acc
+      AllReadsInBounds buf.length r.2 ∧
+      (∀ tot, r.1 = some tot →
+        (∀ w, i ≤ w → w < nNodes → byteAt buf (graphOff + w) ≤ maxLevel) ∧
+        tot + admhLevelPrefixSum buf graphOff i = acc + admhLevelPrefixSum buf graphOff nNodes) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro i acc hiLe hrem
+    have hiEq : i = nNodes := by omega
+    subst hiEq
+    have hge : ¬ (i < i) := by omega
+    unfold admhCheckLevels
+    simp only [hge, ↓reduceDIte]
+    refine ⟨(fun _ h => by cases h), fun tot htot => ?_⟩
+    injection htot with heq; subst heq
+    exact ⟨fun w hw1 hw2 => by omega, rfl⟩
+  | succ k ih =>
+    intro i acc hiLe hrem
+    have hlt : i < nNodes := by omega
+    unfold admhCheckLevels
+    simp only [hlt, ↓reduceDIte]
+    have hop1 : (readAttemptU8 buf (graphOff + i)).2.off + (readAttemptU8 buf (graphOff + i)).2.len ≤ buf.length := by
+      rw [readAttemptU8_op]; dsimp only; omega
+    have hSome : (readAttemptU8 buf (graphOff + i)).1 = some (byteAt buf (graphOff + i)) :=
+      readAttemptU8_some (by omega)
+    rw [hSome]
+    dsimp only
+    split
+    · refine ⟨?_, fun _ h => by cases h⟩
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl; exact hop1
+    · rename_i hLvLe
+      have hrec := ih (i + 1) (acc + byteAt buf (graphOff + i)) (by omega) (by omega)
+      refine ⟨?_, fun tot htot => ?_⟩
+      · intro op hop; simp only [List.mem_cons] at hop
+        rcases hop with rfl | htl
+        · exact hop1
+        · exact hrec.1 op htl
+      · have ⟨hAll, hSum⟩ := hrec.2 tot htot
+        have hStep : admhLevelPrefixSum buf graphOff (i + 1) =
+            admhLevelPrefixSum buf graphOff i + byteAt buf (graphOff + i) := rfl
+        refine ⟨fun w hw1 hw2 => ?_, by omega⟩
+        by_cases hwi : w = i
+        · subst hwi; omega
+        · exact hAll w (by omega) hw2
+
+/-- Validated `ADMH v1` zero-copy vector view section layout mirroring `lib/db_mobile/vector_seg.aln`
+    and `docs/ALIEN-EXT-BYTES-R2-P2-ADDENDUM.md` Section 2.1-2.2. -/
+structure AdmhViewModel where
+  dim : Nat
+  metric : Nat
+  m : Nat
+  efCon : Nat
+  maxLevel : Nat
+  entryPoint : Nat
+  nNodes : Nat
+  nLive : Nat
+  flags : Nat
+  laneBytes : Nat
+  totalUpper : Nat
+  vecOff : Nat
+  graphOff : Nat
+  l0OffPos : Nat
+  l0NbrPos : Nat
+  e0 : Nat
+  upOffPos : Nat
+  upNbrPos : Nat
+  eu : Nat
+  pkOff : Nat
+  tombOff : Nat
+  tbytes : Nat
+  bodyLen : Nat
+  storedCrc : Nat
+  deriving DecidableEq
+
+/-- Full structural, header, CRC, byte-level `levels` certification, disjointness, and alignment
+    invariant established by `decAdmhOpenView`. -/
+def AdmhViewValid (crcFn : List UInt8 → Nat → Nat → Nat) (buf : List UInt8) (v : AdmhViewModel) : Prop :=
+  ADMH_MIN_BYTES ≤ buf.length ∧ buf.length ≤ ADMH_MAX_FILE_BYTES ∧
+  readU32Val buf 0 = ADMH_MAGIC_LE ∧
+  readU32Val buf 4 = 1 ∧
+  crcFn buf 0 (buf.length - 4) = v.storedCrc ∧
+  readU32Val buf (buf.length - 4) = v.storedCrc ∧
+  1 ≤ v.dim ∧ v.dim ≤ 4096 ∧
+  v.metric ≤ 2 ∧
+  2 ≤ v.m ∧ v.m ≤ 255 ∧
+  1 ≤ v.efCon ∧ v.efCon ≤ 65536 ∧
+  (v.flags = 0 ∨ v.flags = 1) ∧
+  v.laneBytes = admhLaneBytes v.flags ∧
+  v.nLive ≤ v.nNodes ∧
+  v.vecOff = 80 ∧
+  80 + v.nNodes * v.dim * v.laneBytes ≤ v.graphOff ∧
+  v.graphOff = admhAlign8 (80 + v.nNodes * v.dim * v.laneBytes) ∧
+  v.graphOff % 8 = 0 ∧
+  v.graphOff + v.nNodes ≤ v.l0OffPos ∧
+  v.l0OffPos = v.graphOff + admhAlign4 v.nNodes ∧
+  v.l0OffPos % 4 = 0 ∧
+  v.l0NbrPos = v.l0OffPos + (v.nNodes + 1) * 4 ∧
+  v.l0NbrPos % 4 = 0 ∧
+  v.e0 ≤ v.nNodes * (2 * v.m) ∧
+  v.upOffPos = v.l0NbrPos + v.e0 * 4 ∧
+  v.upOffPos % 4 = 0 ∧
+  v.upNbrPos = v.upOffPos + (v.totalUpper + 1) * 4 ∧
+  v.upNbrPos % 4 = 0 ∧
+  v.eu ≤ v.totalUpper * v.m ∧
+  v.upNbrPos + v.eu * 4 ≤ v.pkOff ∧
+  v.pkOff = admhAlign8 (v.upNbrPos + v.eu * 4) ∧
+  v.pkOff % 8 = 0 ∧
+  v.pkOff + v.nNodes * 36 ≤ v.tombOff ∧
+  v.tombOff = admhAlign8 (v.pkOff + v.nNodes * 36) ∧
+  v.tombOff % 8 = 0 ∧
+  v.tbytes = (v.nNodes + 7) / 8 ∧
+  v.bodyLen = v.tombOff + v.tbytes ∧
+  v.bodyLen + 4 = buf.length ∧
+  (v.nNodes = 0 → v.totalUpper = 0 ∧ v.e0 = 0 ∧ v.eu = 0 ∧ buf.length = 92) ∧
+  (v.nNodes > 0 → v.maxLevel ≤ 64 ∧ v.entryPoint < v.nNodes ∧ v.totalUpper ≤ v.nNodes * v.maxLevel ∧
+    (∀ w, w < v.nNodes → byteAt buf (v.graphOff + w) ≤ v.maxLevel) ∧
+    byteAt buf (v.graphOff + v.entryPoint) = v.maxLevel ∧
+    admhLevelPrefixSum buf v.graphOff v.nNodes = v.totalUpper)
+
+/-- Staged byte-driven `ADMH v1` open validator using unconditional attempt-recording readers:
+    checks `"ADMH"` magic (`0x484d4441`), version `1`, CRC32C over `[0, n - 4)` against the decoded
+    4-byte trailer at `n - 4` (unaligned when `tbytes % 4 ≠ 0`), header bounds, zero-padding spans,
+    levels certification (`levels[w] ≤ maxLevel` & `∑ levels = totalUpper`), and CSR/PK/tombstone spans. -/
+def decAdmhOpenView (crcFn : List UInt8 → Nat → Nat → Nat) (buf : List UInt8) :
+    Option AdmhViewModel × List ReadOp :=
+  if buf.length < ADMH_MIN_BYTES || buf.length > ADMH_MAX_FILE_BYTES then
+    (none, [])
+  else
+    let bodyEnd := buf.length - 4
+    let rMagic := readAttemptU32LE buf 0
+    let rVer := readAttemptU32LE buf 4
+    let rCrc := readAttemptU32LE buf bodyEnd
+    let rDim := readAttemptU32LE buf 16
+    let rMetric := readAttemptU32LE buf 20
+    let rM := readAttemptU32LE buf 24
+    let rEfCon := readAttemptU32LE buf 28
+    let rMaxLvl := readAttemptU32LE buf 32
+    let rEntry := readAttemptU32LE buf 36
+    let rNNodes := readAttemptU32LE buf 40
+    let rNLive := readAttemptU32LE buf 44
+    let rVecOff := readAttemptU32LE buf 48
+    let rGraphOff := readAttemptU32LE buf 52
+    let rPkOff := readAttemptU32LE buf 56
+    let rTombOff := readAttemptU32LE buf 60
+    let rFlags := readAttemptU32LE buf 64
+    let rTotUp := readAttemptU32LE buf 72
+    let rRes := readAttemptU32LE buf 76
+    let ops0 : List ReadOp :=
+      [⟨0, 80⟩, ⟨0, bodyEnd⟩, rMagic.2, rVer.2, rCrc.2,
+       rDim.2, rMetric.2, rM.2, rEfCon.2, rMaxLvl.2, rEntry.2, rNNodes.2, rNLive.2,
+       rVecOff.2, rGraphOff.2, rPkOff.2, rTombOff.2, rFlags.2, rTotUp.2, rRes.2]
+    match rMagic.1, rVer.1, rCrc.1,
+          rDim.1, rMetric.1, rM.1, rEfCon.1, rMaxLvl.1, rEntry.1, rNNodes.1, rNLive.1,
+          rVecOff.1, rGraphOff.1, rPkOff.1, rTombOff.1, rFlags.1, rTotUp.1, rRes.1 with
+    | some magic, some ver, some storedCrc,
+      some dim, some metric, some m, some efCon, some maxLevel, some entryPoint, some nNodes, some nLive,
+      some vecOff, some graphOff, some pkOff, some tombOff, some flags, some totalUpper, some reserved =>
+      let laneBytes := admhLaneBytes flags
+      if magic != ADMH_MAGIC_LE || ver != 1 || crcFn buf 0 bodyEnd != storedCrc ||
+         dim < 1 || dim > 4096 || metric > 2 || m < 2 || m > 255 ||
+         efCon < 1 || efCon > 65536 || flags > 1 || reserved != 0 ||
+         nLive > nNodes || vecOff != 80 then
+        (none, ops0)
+      else if nNodes == 0 then
+        if maxLevel != ADMH_U32_NEG1 || entryPoint != ADMH_U32_NEG1 ||
+           totalUpper != 0 || nLive != 0 || graphOff != 80 ||
+           pkOff != 88 || tombOff != 88 || buf.length != 92 then
+          (none, ops0)
+        else
+          let rl0 := readAttemptU32LE buf 80
+          let rup := readAttemptU32LE buf 84
+          let ops1 := ops0 ++ [rl0.2, rup.2]
+          match rl0.1, rup.1 with
+          | some l00, some up0 =>
+            if l00 != 0 || up0 != 0 then (none, ops1)
+            else
+              (some ⟨dim, metric, m, efCon, maxLevel, entryPoint, 0, 0, flags, laneBytes, 0,
+                     80, 80, 80, 84, 0, 84, 88, 0, 88, 88, 0, 88, storedCrc⟩, ops1)
+          | _, _ => (none, ops1)
+      else
+        let vecEnd := 80 + nNodes * dim * laneBytes
+        let pkEnd := pkOff + nNodes * 36
+        let tbytes := (nNodes + 7) / 8
+        let bodyLen := tombOff + tbytes
+        let l0OffPos := graphOff + admhAlign4 nNodes
+        let l0NbrPos := l0OffPos + (nNodes + 1) * 4
+        if maxLevel > 64 || entryPoint >= nNodes || totalUpper > nNodes * maxLevel ||
+           admhAlign8 vecEnd != graphOff || graphOff > pkOff ||
+           admhAlign8 pkEnd != tombOff || bodyLen + 4 != buf.length ||
+           l0NbrPos > pkOff then
+          (none, ops0)
+        else
+          let padVec := admhCheckZeroSpan buf vecEnd (graphOff - vecEnd)
+          let lvlRes := admhCheckLevels buf graphOff maxLevel 0 nNodes 0
+          let rEpLvl := readAttemptU8 buf (graphOff + entryPoint)
+          let padLvl := admhCheckZeroSpan buf (graphOff + nNodes) (l0OffPos - (graphOff + nNodes))
+          let rl0a := readAttemptU32LE buf l0OffPos
+          let rl0b := readAttemptU32LE buf (l0OffPos + nNodes * 4)
+          let ops1 := ops0 ++ padVec.2 ++ lvlRes.2 ++ [rEpLvl.2] ++ padLvl.2 ++ [rl0a.2, rl0b.2]
+          match lvlRes.1, rEpLvl.1, rl0a.1, rl0b.1 with
+          | some lvlSum, some epLvl, some l00, some e0 =>
+            let upOffPos := l0NbrPos + e0 * 4
+            let upNbrPos := upOffPos + (totalUpper + 1) * 4
+            if !padVec.1 || !padLvl.1 || lvlSum != totalUpper || epLvl != maxLevel ||
+               l00 != 0 || e0 > nNodes * (2 * m) || upNbrPos > pkOff then
+              (none, ops1)
+            else
+              let rupa := readAttemptU32LE buf upOffPos
+              let rupb := readAttemptU32LE buf (upOffPos + totalUpper * 4)
+              let ops2 := ops1 ++ [rupa.2, rupb.2]
+              match rupa.1, rupb.1 with
+              | some up0, some eu =>
+                if up0 != 0 || eu > totalUpper * m || admhAlign8 (upNbrPos + eu * 4) != pkOff then
+                  (none, ops2)
+                else
+                  let padUp := admhCheckZeroSpan buf (upNbrPos + eu * 4) (pkOff - (upNbrPos + eu * 4))
+                  let padPk := admhCheckZeroSpan buf pkEnd (tombOff - pkEnd)
+                  let pkSpanOp : ReadOp := ⟨pkOff, nNodes * 36⟩
+                  let tombSpanOp : ReadOp := ⟨tombOff, tbytes⟩
+                  let ops3 := ops2 ++ padUp.2 ++ [pkSpanOp] ++ padPk.2 ++ [tombSpanOp]
+                  if !padUp.1 || !padPk.1 then
+                    (none, ops3)
+                  else
+                    (some ⟨dim, metric, m, efCon, maxLevel, entryPoint, nNodes, nLive, flags,
+                           laneBytes, totalUpper, 80, graphOff, l0OffPos, l0NbrPos, e0,
+                           upOffPos, upNbrPos, eu, pkOff, tombOff, tbytes, bodyLen, storedCrc⟩, ops3)
+              | _, _ => (none, ops2)
+          | _, _, _, _ => (none, ops1)
+    | _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => (none, ops0)
+
+private theorem admh_align4_ge (n : Nat) : n ≤ admhAlign4 n ∧ admhAlign4 n % 4 = 0 := by
+  unfold admhAlign4; omega
+
+private theorem admh_align8_ge (n : Nat) : n ≤ admhAlign8 n ∧ admhAlign8 n % 8 = 0 := by
+  unfold admhAlign8; omega
+
+/-- Concrete accepted 1-node `ADMH v1` fixture (`dim=1, f32, m=2, nNodes=1, maxLevel=0, totalUpper=0,
+    vecOff=80, graphOff=88, l0OffPos=92, l0NbrPos=100, upOffPos=100, upNbrPos=104, pkOff=104,
+    tombOff=144, tbytes=1, bodyLen=145, bufLen=149`): proves the 1-node unaligned-trailer path
+    (`bodyLen = 145`, `145 % 4 = 1`) is non-vacuously inhabited! -/
+def admhOneNodeHdr : List UInt8 :=
+  [ 65, 68, 77, 72, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,   -- magic="ADMH", ver=1, tid=1, col=1
+    1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0,       -- dim=1, metric=0, m=2, efCon=8
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,       -- maxLevel=0, entry=0, nNodes=1, nLive=1
+    80, 0, 0, 0, 88, 0, 0, 0, 104, 0, 0, 0, 144, 0, 0, 0, -- vecOff=80, graphOff=88, pkOff=104, tombOff=144
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]      -- flags=0(f32), prng=0, totalUpper=0, reserved=0
+
+def admhOneNodeFixture : List UInt8 :=
+  admhOneNodeHdr ++ List.replicate 69 (0 : UInt8)
+
+private theorem admh_one_node_len : admhOneNodeFixture.length = 149 := by
+  have h0 : admhOneNodeHdr.length = 80 := rfl
+  simp only [admhOneNodeFixture, List.length_append, List.length_replicate, h0]
+
+private theorem admh_one_node_byteAt_lo (i : Nat) (hi : i < 80) :
+    byteAt admhOneNodeFixture i = byteAt admhOneNodeHdr i := by
+  have h0 : admhOneNodeHdr.length = 80 := rfl
+  unfold byteAt admhOneNodeFixture
+  rw [List.getElem?_append_left (by omega)]
+
+private theorem admh_one_node_byteAt_hi (i : Nat) (hi : 80 ≤ i) :
+    byteAt admhOneNodeFixture i = 0 := by
+  have h0 : admhOneNodeHdr.length = 80 := rfl
+  unfold byteAt admhOneNodeFixture
+  rw [List.getElem?_append_right (by omega), h0]
+  by_cases hlt : i - 80 < 69
+  · rw [List.getElem?_replicate]; simp [hlt]
+  · rw [List.getElem?_replicate]; simp [hlt]
+
+private theorem admh_one_node_readU32_lo (off : Nat) (hoff : off + 4 ≤ 80) :
+    readAttemptU32LE admhOneNodeFixture off = (some (readU32Val admhOneNodeHdr off), ⟨off, 4⟩) := by
+  unfold readAttemptU32LE readU32Val
+  rw [admh_one_node_len,
+      admh_one_node_byteAt_lo off (by omega),
+      admh_one_node_byteAt_lo (off + 1) (by omega),
+      admh_one_node_byteAt_lo (off + 2) (by omega),
+      admh_one_node_byteAt_lo (off + 3) (by omega)]
+  have hle : off + 4 ≤ 149 := by omega
+  simp only [hle, ↓reduceIte]
+
+private theorem admh_one_node_readU32_hi (off : Nat) (h1 : 80 ≤ off) (h2 : off + 4 ≤ 149) :
+    readAttemptU32LE admhOneNodeFixture off = (some 0, ⟨off, 4⟩) := by
+  unfold readAttemptU32LE readU32Val
+  rw [admh_one_node_len,
+      admh_one_node_byteAt_hi off (by omega),
+      admh_one_node_byteAt_hi (off + 1) (by omega),
+      admh_one_node_byteAt_hi (off + 2) (by omega),
+      admh_one_node_byteAt_hi (off + 3) (by omega)]
+  simp only [h2, ↓reduceIte]
+
+private theorem admh_one_node_readU8_hi (off : Nat) (h1 : 80 ≤ off) (h2 : off + 1 ≤ 149) :
+    readAttemptU8 admhOneNodeFixture off = (some 0, ⟨off, 1⟩) := by
+  unfold readAttemptU8
+  rw [admh_one_node_len, admh_one_node_byteAt_hi off (by omega)]
+  simp only [h2, ↓reduceIte]
+
+private theorem admh_one_node_zeros (off n : Nat) (h1 : 80 ≤ off) (h2 : off + n ≤ 149) :
+    (admhCheckZeroSpan admhOneNodeFixture off n).1 = true := by
+  induction n generalizing off with
+  | zero => rfl
+  | succ k ih =>
+    unfold admhCheckZeroSpan
+    rw [admh_one_node_readU8_hi off h1 (by omega)]
+    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    exact ih (off + 1) (by omega) (by omega)
+
+private theorem admh_one_node_open_eq :
+    decAdmhOpenView (fun _ _ _ => 0) admhOneNodeFixture =
+      (some ⟨1, 0, 2, 8, 0, 0, 1, 1, 0, 4, 0, 80, 88, 92, 100, 0, 100, 104, 0, 104, 144, 1, 145, 0⟩,
+       [⟨0, 80⟩, ⟨0, 145⟩, ⟨0, 4⟩, ⟨4, 4⟩, ⟨145, 4⟩,
+        ⟨16, 4⟩, ⟨20, 4⟩, ⟨24, 4⟩, ⟨28, 4⟩, ⟨32, 4⟩, ⟨36, 4⟩, ⟨40, 4⟩, ⟨44, 4⟩,
+        ⟨48, 4⟩, ⟨52, 4⟩, ⟨56, 4⟩, ⟨60, 4⟩, ⟨64, 4⟩, ⟨72, 4⟩, ⟨76, 4⟩] ++
+       (admhCheckZeroSpan admhOneNodeFixture 84 4).2 ++
+       (admhCheckLevels admhOneNodeFixture 88 0 0 1 0).2 ++
+       [⟨88, 1⟩] ++
+       (admhCheckZeroSpan admhOneNodeFixture 89 3).2 ++
+       [⟨92, 4⟩, ⟨96, 4⟩] ++
+       [⟨100, 4⟩, ⟨100, 4⟩] ++
+       (admhCheckZeroSpan admhOneNodeFixture 104 0).2 ++
+       [⟨104, 36⟩] ++
+       (admhCheckZeroSpan admhOneNodeFixture 140 4).2 ++
+       [⟨144, 1⟩]) := by
+  unfold decAdmhOpenView
+  rw [admh_one_node_len]
+  have hLenF : (149 < ADMH_MIN_BYTES || 149 > ADMH_MAX_FILE_BYTES) = false := rfl
+  simp only [hLenF, Bool.false_eq_true, ↓reduceIte]
+  rw [admh_one_node_readU32_lo 0 (by omega),
+      admh_one_node_readU32_lo 4 (by omega),
+      admh_one_node_readU32_hi 145 (by omega) (by omega),
+      admh_one_node_readU32_lo 16 (by omega),
+      admh_one_node_readU32_lo 20 (by omega),
+      admh_one_node_readU32_lo 24 (by omega),
+      admh_one_node_readU32_lo 28 (by omega),
+      admh_one_node_readU32_lo 32 (by omega),
+      admh_one_node_readU32_lo 36 (by omega),
+      admh_one_node_readU32_lo 40 (by omega),
+      admh_one_node_readU32_lo 44 (by omega),
+      admh_one_node_readU32_lo 48 (by omega),
+      admh_one_node_readU32_lo 52 (by omega),
+      admh_one_node_readU32_lo 56 (by omega),
+      admh_one_node_readU32_lo 60 (by omega),
+      admh_one_node_readU32_lo 64 (by omega),
+      admh_one_node_readU32_lo 72 (by omega),
+      admh_one_node_readU32_lo 76 (by omega)]
+  have hVals :
+      readU32Val admhOneNodeHdr 0 = 1213023297 ∧
+      readU32Val admhOneNodeHdr 4 = 1 ∧
+      readU32Val admhOneNodeHdr 16 = 1 ∧
+      readU32Val admhOneNodeHdr 20 = 0 ∧
+      readU32Val admhOneNodeHdr 24 = 2 ∧
+      readU32Val admhOneNodeHdr 28 = 8 ∧
+      readU32Val admhOneNodeHdr 32 = 0 ∧
+      readU32Val admhOneNodeHdr 36 = 0 ∧
+      readU32Val admhOneNodeHdr 40 = 1 ∧
+      readU32Val admhOneNodeHdr 44 = 1 ∧
+      readU32Val admhOneNodeHdr 48 = 80 ∧
+      readU32Val admhOneNodeHdr 52 = 88 ∧
+      readU32Val admhOneNodeHdr 56 = 104 ∧
+      readU32Val admhOneNodeHdr 60 = 144 ∧
+      readU32Val admhOneNodeHdr 64 = 0 ∧
+      readU32Val admhOneNodeHdr 72 = 0 ∧
+      readU32Val admhOneNodeHdr 76 = 0 := by
+    refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  dsimp only
+  rw [hVals.1, hVals.2.1, hVals.2.2.1, hVals.2.2.2.1, hVals.2.2.2.2.1, hVals.2.2.2.2.2.1,
+      hVals.2.2.2.2.2.2.1, hVals.2.2.2.2.2.2.2.1, hVals.2.2.2.2.2.2.2.2.1, hVals.2.2.2.2.2.2.2.2.2.1,
+      hVals.2.2.2.2.2.2.2.2.2.2.1, hVals.2.2.2.2.2.2.2.2.2.2.2.1, hVals.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hVals.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hVals.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hVals.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hVals.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2]
+  have hF1 : (1213023297 != ADMH_MAGIC_LE || 1 != 1 || 0 != 0 || 1 < 1 || 1 > 4096 || 0 > 2 ||
+              2 < 2 || 2 > 255 || 8 < 1 || 8 > 65536 || 0 > 1 || 0 != 0 || 1 > 1 || 80 != 80) = false := rfl
+  have hF2 : (1 == 0) = false := rfl
+  have hF3 : (0 > 64 || 0 >= 1 || 0 > 1 * 0 || admhAlign8 (80 + 1 * 1 * admhLaneBytes 0) != 88 || 88 > 104 ||
+              admhAlign8 (104 + 1 * 36) != 144 || 144 + (1 + 7) / 8 + 4 != 149 ||
+              88 + admhAlign4 1 + (1 + 1) * 4 > 104) = false := rfl
+  simp only [hF1, hF2, hF3, Bool.false_eq_true, ↓reduceIte]
+  have hZ1 : (admhCheckZeroSpan admhOneNodeFixture (80 + 1 * 1 * admhLaneBytes 0) (88 - (80 + 1 * 1 * admhLaneBytes 0))).1 = true :=
+    admh_one_node_zeros 84 4 (by omega) (by omega)
+  have hZ2 : (admhCheckZeroSpan admhOneNodeFixture (88 + 1) (88 + admhAlign4 1 - (88 + 1))).1 = true :=
+    admh_one_node_zeros 89 3 (by omega) (by omega)
+  have hZ3 : (admhCheckZeroSpan admhOneNodeFixture (88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + (0 + 1) * 4 + 0 * 4)
+               (104 - (88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + (0 + 1) * 4 + 0 * 4))).1 = true := rfl
+  have hZ4 : (admhCheckZeroSpan admhOneNodeFixture (104 + 1 * 36) (144 - (104 + 1 * 36))).1 = true :=
+    admh_one_node_zeros 140 4 (by omega) (by omega)
+  have hLvl : (admhCheckLevels admhOneNodeFixture 88 0 0 1 0).1 = some 0 := by
+    unfold admhCheckLevels; simp only [Nat.zero_lt_one, ↓reduceDIte]
+    rw [admh_one_node_readU8_hi 88 (by omega) (by omega)]
+    dsimp only
+    unfold admhCheckLevels; simp
+  have hR88 : readAttemptU8 admhOneNodeFixture (88 + 0) = (some 0, ⟨88, 1⟩) :=
+    admh_one_node_readU8_hi 88 (by omega) (by omega)
+  have hR92 : readAttemptU32LE admhOneNodeFixture (88 + admhAlign4 1) = (some 0, ⟨92, 4⟩) :=
+    admh_one_node_readU32_hi 92 (by omega) (by omega)
+  have hR96 : readAttemptU32LE admhOneNodeFixture (88 + admhAlign4 1 + 1 * 4) = (some 0, ⟨96, 4⟩) :=
+    admh_one_node_readU32_hi 96 (by omega) (by omega)
+  have hR100a : readAttemptU32LE admhOneNodeFixture (88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4) = (some 0, ⟨100, 4⟩) :=
+    admh_one_node_readU32_hi 100 (by omega) (by omega)
+  have hR100b : readAttemptU32LE admhOneNodeFixture (88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + 0 * 4) = (some 0, ⟨100, 4⟩) :=
+    admh_one_node_readU32_hi 100 (by omega) (by omega)
+  rw [hLvl, hR88, hR92, hR96, hZ1, hZ2]
+  dsimp only
+  have hF4 : (!true || !true || 0 != 0 || 0 != 0 || 0 != 0 || 0 > 1 * (2 * 2) ||
+              88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + (0 + 1) * 4 > 104) = false := rfl
+  simp only [hF4, Bool.false_eq_true, ↓reduceIte]
+  rw [hR100a]
+  dsimp only
+  have hF5 : (0 != 0 || 0 > 0 * 2 ||
+              admhAlign8 (88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + (0 + 1) * 4 + 0 * 4) != 104) = false := rfl
+  simp only [hF5, Bool.false_eq_true, ↓reduceIte]
+  rw [hZ3, hZ4]
+  rfl
+
+private theorem admh_one_node_fixture_accepted :
+    let r := decAdmhOpenView (fun _ _ _ => 0) admhOneNodeFixture
+    (∃ v, r.1 = some v ∧ v.nNodes = 1 ∧ v.bodyLen = 145 ∧ v.bodyLen % 4 = 1 ∧ ⟨145, 4⟩ ∈ r.2) := by
+  dsimp only
+  rw [admh_one_node_open_eq]
+  refine ⟨⟨1, 0, 2, 8, 0, 0, 1, 1, 0, 4, 0, 80, 88, 92, 100, 0, 100, 104, 0, 104, 144, 1, 145, 0⟩,
+          rfl, rfl, rfl, by decide, ?_⟩
+  dsimp only
+  have hIn : (⟨145, 4⟩ : ReadOp) ∈
+      [⟨0, 80⟩, ⟨0, 145⟩, ⟨0, 4⟩, ⟨4, 4⟩, ⟨145, 4⟩,
+       ⟨16, 4⟩, ⟨20, 4⟩, ⟨24, 4⟩, ⟨28, 4⟩, ⟨32, 4⟩, ⟨36, 4⟩, ⟨40, 4⟩, ⟨44, 4⟩,
+       ⟨48, 4⟩, ⟨52, 4⟩, ⟨56, 4⟩, ⟨60, 4⟩, ⟨64, 4⟩, ⟨72, 4⟩, ⟨76, 4⟩] :=
+    List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)))
+  simp only [List.mem_append]
+  exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl hIn)))))))))
+
+/-- R2-P2 Theorem 1: `decAdmhOpenView` (using unconditional attempt-recording readers that ALWAYS
+    log `⟨off, width⟩` BEFORE bounds checking) NEVER attempts an out-of-bounds read on ANY raw byte
+    buffer, checks `"ADMH"` magic, version `1`, trailer CRC over `[0, n - 4)`, zero-padding spans,
+    and byte-level `levels` certification (`∑ levels = totalUpper`), establishes `AdmhViewValid`
+    whenever it succeeds, guarantees overflow-free address conversions on `i61`, `UInt64`, AND
+    Wasm32 `UInt32`, AND derives the unaligned trailer load directly from ANY accepted 1-node view
+    (witnessed by `admhOneNodeFixture`). -/
+theorem admh_mmap_section_bounds_no_overflow
+    (crcFn : List UInt8 → Nat → Nat → Nat) (buf : List UInt8)
+    (base64 : UInt64) (base32 : UInt32) :
+    let r := decAdmhOpenView crcFn buf
+    AllReadsInBounds buf.length r.2 ∧
+    (∀ v, r.1 = some v → AdmhViewValid crcFn buf v) ∧
+    (∀ op ∈ r.2,
+      op.off + op.len ≤ ADMH_MAX_FILE_BYTES ∧
+      op.off + op.len ≤ ADMH_I61_MAX ∧
+      (base64.toNat + buf.length < UInt64.size →
+        base64.toNat + op.off + op.len < UInt64.size ∧
+        (base64 + UInt64.ofNat op.off).toNat + op.len < UInt64.size) ∧
+      (base32.toNat + buf.length < UInt32.size →
+        base32.toNat + op.off + op.len < UInt32.size ∧
+        (base32 + UInt32.ofNat op.off).toNat + op.len < UInt32.size)) ∧
+    -- Derived unaligned trailer load from ANY accepted 1-node ADMH view + concrete inhabited witness!
+    (∀ v, r.1 = some v → v.nNodes = 1 →
+      v.bodyLen % 4 = 1 ∧ ⟨v.bodyLen, 4⟩ ∈ r.2 ∧ v.bodyLen + 4 = buf.length) ∧
+    (∃ v, (decAdmhOpenView (fun _ _ _ => 0) admhOneNodeFixture).1 = some v ∧
+      v.nNodes = 1 ∧ v.bodyLen = 145 ∧ v.bodyLen % 4 = 1 ∧
+      ⟨145, 4⟩ ∈ (decAdmhOpenView (fun _ _ _ => 0) admhOneNodeFixture).2) := by
+  have hMain :
+      AllReadsInBounds buf.length (decAdmhOpenView crcFn buf).2 ∧
+      (∀ op ∈ (decAdmhOpenView crcFn buf).2, op.off + op.len ≤ ADMH_MAX_FILE_BYTES) ∧
+      (∀ v, (decAdmhOpenView crcFn buf).1 = some v →
+        AdmhViewValid crcFn buf v ∧ ⟨v.bodyLen, 4⟩ ∈ (decAdmhOpenView crcFn buf).2) := by
+    unfold decAdmhOpenView
+    split
+    · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h)⟩
+    · rename_i hLen
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hLen
+      unfold ADMH_MIN_BYTES ADMH_MAX_FILE_BYTES at hLen
+      have hLift : ∀ ops, AllReadsInBounds buf.length ops →
+          ∀ op ∈ ops, op.off + op.len ≤ ADMH_MAX_FILE_BYTES := by
+        intro ops hall op hop; have := hall op hop; unfold ADMH_MAX_FILE_BYTES; omega
+      have hops0 : AllReadsInBounds buf.length
+          [⟨0, 80⟩, ⟨0, buf.length - 4⟩,
+           (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
+           (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2, (readAttemptU32LE buf 24).2,
+           (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2, (readAttemptU32LE buf 36).2,
+           (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+           (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2, (readAttemptU32LE buf 60).2,
+           (readAttemptU32LE buf 64).2, (readAttemptU32LE buf 72).2, (readAttemptU32LE buf 76).2] := by
+        intro op hop
+        repeat rw [readAttemptU32LE_op] at hop
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+          (dsimp only; omega)
+      have hCrcInOps0 : ⟨buf.length - 4, 4⟩ ∈
+          [⟨0, 80⟩, ⟨0, buf.length - 4⟩,
+           (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
+           (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2, (readAttemptU32LE buf 24).2,
+           (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2, (readAttemptU32LE buf 36).2,
+           (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+           (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2, (readAttemptU32LE buf 60).2,
+           (readAttemptU32LE buf 64).2, (readAttemptU32LE buf 72).2, (readAttemptU32LE buf 76).2] := by
+        rw [readAttemptU32LE_op (off := buf.length - 4)]
+        exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)))
+      dsimp only
+      rw [readAttemptU32LE_some (off := 0) (by omega),
+          readAttemptU32LE_some (off := 4) (by omega),
+          readAttemptU32LE_some (off := buf.length - 4) (by omega),
+          readAttemptU32LE_some (off := 16) (by omega),
+          readAttemptU32LE_some (off := 20) (by omega),
+          readAttemptU32LE_some (off := 24) (by omega),
+          readAttemptU32LE_some (off := 28) (by omega),
+          readAttemptU32LE_some (off := 32) (by omega),
+          readAttemptU32LE_some (off := 36) (by omega),
+          readAttemptU32LE_some (off := 40) (by omega),
+          readAttemptU32LE_some (off := 44) (by omega),
+          readAttemptU32LE_some (off := 48) (by omega),
+          readAttemptU32LE_some (off := 52) (by omega),
+          readAttemptU32LE_some (off := 56) (by omega),
+          readAttemptU32LE_some (off := 60) (by omega),
+          readAttemptU32LE_some (off := 64) (by omega),
+          readAttemptU32LE_some (off := 72) (by omega),
+          readAttemptU32LE_some (off := 76) (by omega)]
+      dsimp only
+      let magic := readU32Val buf 0
+      let ver := readU32Val buf 4
+      let storedCrc := readU32Val buf (buf.length - 4)
+      let dim := readU32Val buf 16
+      let metric := readU32Val buf 20
+      let m := readU32Val buf 24
+      let efCon := readU32Val buf 28
+      let maxLevel := readU32Val buf 32
+      let entryPoint := readU32Val buf 36
+      let nNodes := readU32Val buf 40
+      let nLive := readU32Val buf 44
+      let vecOff := readU32Val buf 48
+      let graphOff := readU32Val buf 52
+      let pkOff := readU32Val buf 56
+      let tombOff := readU32Val buf 60
+      let flags := readU32Val buf 64
+      let totalUpper := readU32Val buf 72
+      let reserved := readU32Val buf 76
+      by_cases hHdr : (readU32Val buf 0 != ADMH_MAGIC_LE || readU32Val buf 4 != 1 ||
+                       crcFn buf 0 (buf.length - 4) != readU32Val buf (buf.length - 4) ||
+                       readU32Val buf 16 < 1 || readU32Val buf 16 > 4096 || readU32Val buf 20 > 2 ||
+                       readU32Val buf 24 < 2 || readU32Val buf 24 > 255 ||
+                       readU32Val buf 28 < 1 || readU32Val buf 28 > 65536 || readU32Val buf 64 > 1 ||
+                       readU32Val buf 76 != 0 || readU32Val buf 44 > readU32Val buf 40 ||
+                       readU32Val buf 48 != 80) = true
+      · simp only [hHdr, ↓reduceIte]
+        exact ⟨hops0, hLift _ hops0, (fun _ h => by cases h)⟩
+      · simp only [hHdr, Bool.false_eq_true, ↓reduceIte]
+        have hOrSplit : ∀ {a b : Bool}, ¬ (a || b) = true → ¬ a = true ∧ ¬ b = true :=
+          fun h => ⟨fun ha => h (by rw [ha]; rfl), fun hb => h (by rw [hb]; exact Bool.or_true _)⟩
+        have ⟨hHdr, hVecEq⟩ := hOrSplit hHdr
+        have ⟨hHdr, hLiveLe⟩ := hOrSplit hHdr
+        have ⟨hHdr, hResEq⟩ := hOrSplit hHdr
+        have ⟨hHdr, hFlagsLe⟩ := hOrSplit hHdr
+        have ⟨hHdr, hEfHi⟩ := hOrSplit hHdr
+        have ⟨hHdr, hEfLo⟩ := hOrSplit hHdr
+        have ⟨hHdr, hMHi⟩ := hOrSplit hHdr
+        have ⟨hHdr, hMLo⟩ := hOrSplit hHdr
+        have ⟨hHdr, hMetLe⟩ := hOrSplit hHdr
+        have ⟨hHdr, hDimHi⟩ := hOrSplit hHdr
+        have ⟨hHdr, hDimLo⟩ := hOrSplit hHdr
+        have ⟨hHdr, hCrcEq⟩ := hOrSplit hHdr
+        have ⟨hMagEq, hVerEq⟩ := hOrSplit hHdr
+        simp only [decide_eq_true_eq, bne_iff_ne, ne_eq] at hMagEq hVerEq hCrcEq hDimLo hDimHi hMetLe hMLo hMHi hEfLo hEfHi hFlagsLe hResEq hLiveLe hVecEq
+        split
+        · rename_i hZero
+          have hn0 : nNodes = 0 := by simpa using hZero
+          split
+          · exact ⟨hops0, hLift _ hops0, (fun _ h => by cases h)⟩
+          · rename_i hEmp
+            simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or] at hEmp
+            have hops1 : AllReadsInBounds buf.length
+                ([⟨0, 80⟩, ⟨0, buf.length - 4⟩,
+                  (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
+                  (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2, (readAttemptU32LE buf 24).2,
+                  (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2, (readAttemptU32LE buf 36).2,
+                  (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+                  (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2, (readAttemptU32LE buf 60).2,
+                  (readAttemptU32LE buf 64).2, (readAttemptU32LE buf 72).2, (readAttemptU32LE buf 76).2] ++
+                 [(readAttemptU32LE buf 80).2, (readAttemptU32LE buf 84).2]) := by
+              apply allReads_append hops0
+              intro op hop; simp only [readAttemptU32LE_op, List.mem_cons, List.not_mem_nil, or_false] at hop
+              rcases hop with rfl | rfl <;> (dsimp only; omega)
+            rw [readAttemptU32LE_some (off := 80) (by omega), readAttemptU32LE_some (off := 84) (by omega)]
+            dsimp only
+            by_cases hL0Up : (readU32Val buf 80 != 0 || readU32Val buf 84 != 0) = true
+            · simp only [hL0Up, ↓reduceIte]
+              exact ⟨hops1, hLift _ hops1, (fun _ h => by cases h)⟩
+            · simp only [hL0Up, Bool.false_eq_true, ↓reduceIte]
+              refine ⟨hops1, hLift _ hops1, fun v hv => ?_⟩
+              injection hv with heq; subst heq
+              refine ⟨?_, List.mem_append.mpr (Or.inl (by
+                have hbe : buf.length - 4 = 88 := by omega
+                rw [← hbe]; exact hCrcInOps0))⟩
+              unfold AdmhViewValid ADMH_MIN_BYTES ADMH_MAX_FILE_BYTES admhAlign4 admhAlign8
+              dsimp only
+              exact ⟨by omega, by omega, by omega, by omega, by omega, by omega,
+                     by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+                     by omega, rfl, by omega, rfl, by omega, by omega, by omega, by omega,
+                     by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+                     by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+                     by omega, by omega, by omega, by omega, by omega,
+                     fun _ => ⟨rfl, rfl, rfl, by omega⟩, fun hgt => by omega⟩
+        · rename_i hNonZero
+          have hnPos : readU32Val buf 40 > 0 := by
+            have : readU32Val buf 40 ≠ 0 := by intro hc; exact hNonZero (by simp [hc])
+            omega
+          split
+          · exact ⟨hops0, hLift _ hops0, (fun _ h => by cases h)⟩
+          · rename_i hSec
+            simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hSec
+            have hA4 := admh_align4_ge (readU32Val buf 40)
+            have hA8v := admh_align8_ge (80 + readU32Val buf 40 * readU32Val buf 16 * admhLaneBytes (readU32Val buf 64))
+            have hA8p := admh_align8_ge (readU32Val buf 56 + readU32Val buf 40 * 36)
+            have hPadVecIb : AllReadsInBounds buf.length
+                (admhCheckZeroSpan buf (80 + nNodes * dim * admhLaneBytes flags)
+                  (graphOff - (80 + nNodes * dim * admhLaneBytes flags))).2 :=
+              admhCheckZeroSpan_in_bounds buf _ _ (by dsimp only [nNodes, dim, flags, graphOff]; omega)
+            have hLvlSafe := admhCheckLevels_safe buf graphOff maxLevel nNodes (by dsimp only [nNodes, graphOff]; omega) nNodes 0 0 (Nat.zero_le _) (by omega)
+            have hPadLvlIb : AllReadsInBounds buf.length
+                (admhCheckZeroSpan buf (graphOff + nNodes)
+                  (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 :=
+              admhCheckZeroSpan_in_bounds buf _ _ (by dsimp only [nNodes, graphOff]; omega)
+            have hops1 : AllReadsInBounds buf.length
+                ([⟨0, 80⟩, ⟨0, buf.length - 4⟩,
+                  (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
+                  (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2, (readAttemptU32LE buf 24).2,
+                  (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2, (readAttemptU32LE buf 36).2,
+                  (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+                  (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2, (readAttemptU32LE buf 60).2,
+                  (readAttemptU32LE buf 64).2, (readAttemptU32LE buf 72).2, (readAttemptU32LE buf 76).2] ++
+                 (admhCheckZeroSpan buf (80 + nNodes * dim * admhLaneBytes flags)
+                   (graphOff - (80 + nNodes * dim * admhLaneBytes flags))).2 ++
+                 (admhCheckLevels buf graphOff maxLevel 0 nNodes 0).2 ++
+                 [(readAttemptU8 buf (graphOff + entryPoint)).2] ++
+                 (admhCheckZeroSpan buf (graphOff + nNodes)
+                   (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 ++
+                 [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes)).2,
+                  (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + nNodes * 4)).2]) := by
+              apply allReads_append
+              · apply allReads_append
+                · apply allReads_append
+                  · apply allReads_append
+                    · exact allReads_append hops0 hPadVecIb
+                    · exact hLvlSafe.1
+                  · intro op hop; simp only [readAttemptU8_op, List.mem_cons, List.not_mem_nil, or_false] at hop
+                    rcases hop with rfl; dsimp only [nNodes, graphOff, entryPoint]; omega
+                · exact hPadLvlIb
+              · intro op hop; simp only [readAttemptU32LE_op, List.mem_cons, List.not_mem_nil, or_false] at hop
+                rcases hop with rfl | rfl <;> (dsimp only [nNodes, graphOff]; omega)
+            rw [readAttemptU8_some (off := graphOff + entryPoint) (by dsimp only [nNodes, graphOff, entryPoint]; omega),
+                readAttemptU32LE_some (off := graphOff + admhAlign4 nNodes) (by dsimp only [nNodes, graphOff]; omega),
+                readAttemptU32LE_some (off := graphOff + admhAlign4 nNodes + nNodes * 4) (by dsimp only [nNodes, graphOff]; omega)]
+            cases hLvlSome : (admhCheckLevels buf graphOff maxLevel 0 nNodes 0).1 with
+            | none => exact ⟨hops1, hLift _ hops1, (fun _ h => by cases h)⟩
+            | some lvlSum =>
+              dsimp only
+              let e0 := readU32Val buf (graphOff + admhAlign4 nNodes + nNodes * 4)
+              split
+              · exact ⟨hops1, hLift _ hops1, (fun _ h => by cases h)⟩
+              · rename_i hL0
+                simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hL0
+                dsimp only [nNodes, graphOff, entryPoint, maxLevel, totalUpper, e0] at hL0
+                have hops2 : AllReadsInBounds buf.length
+                    (([⟨0, 80⟩, ⟨0, buf.length - 4⟩,
+                       (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
+                       (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2, (readAttemptU32LE buf 24).2,
+                       (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2, (readAttemptU32LE buf 36).2,
+                       (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+                       (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2, (readAttemptU32LE buf 60).2,
+                       (readAttemptU32LE buf 64).2, (readAttemptU32LE buf 72).2, (readAttemptU32LE buf 76).2] ++
+                      (admhCheckZeroSpan buf (80 + nNodes * dim * admhLaneBytes flags)
+                        (graphOff - (80 + nNodes * dim * admhLaneBytes flags))).2 ++
+                      (admhCheckLevels buf graphOff maxLevel 0 nNodes 0).2 ++
+                      [(readAttemptU8 buf (graphOff + entryPoint)).2] ++
+                      (admhCheckZeroSpan buf (graphOff + nNodes)
+                        (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 ++
+                      [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes)).2,
+                       (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + nNodes * 4)).2]) ++
+                     [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4)).2,
+                      (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + totalUpper * 4)).2]) := by
+                  apply allReads_append hops1
+                  intro op hop; simp only [readAttemptU32LE_op, List.mem_cons, List.not_mem_nil, or_false] at hop
+                  rcases hop with rfl | rfl <;> (dsimp only [nNodes, graphOff, totalUpper, e0]; omega)
+                rw [readAttemptU32LE_some (off := graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4) (by dsimp only [nNodes, graphOff, totalUpper, e0]; omega),
+                    readAttemptU32LE_some (off := graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + totalUpper * 4) (by dsimp only [nNodes, graphOff, totalUpper, e0]; omega)]
+                dsimp only
+                let eu := readU32Val buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + totalUpper * 4)
+                split
+                · exact ⟨hops2, hLift _ hops2, (fun _ h => by cases h)⟩
+                · rename_i hUp
+                  simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hUp
+                  dsimp only [nNodes, graphOff, pkOff, totalUpper, e0, eu] at hUp
+                  have hA8u := admh_align8_ge
+                    (readU32Val buf 52 + admhAlign4 (readU32Val buf 40) + (readU32Val buf 40 + 1) * 4 +
+                     readU32Val buf (readU32Val buf 52 + admhAlign4 (readU32Val buf 40) + readU32Val buf 40 * 4) * 4 +
+                     (readU32Val buf 72 + 1) * 4 +
+                     readU32Val buf (readU32Val buf 52 + admhAlign4 (readU32Val buf 40) + (readU32Val buf 40 + 1) * 4 +
+                       readU32Val buf (readU32Val buf 52 + admhAlign4 (readU32Val buf 40) + readU32Val buf 40 * 4) * 4 +
+                       readU32Val buf 72 * 4) * 4)
+                  have hPadUpIb := admhCheckZeroSpan_in_bounds buf
+                    (pkOff - (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + (totalUpper + 1) * 4 + eu * 4))
+                    (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + (totalUpper + 1) * 4 + eu * 4)
+                    (by dsimp only [nNodes, graphOff, pkOff, totalUpper, e0, eu]; omega)
+                  have hPadPkIb := admhCheckZeroSpan_in_bounds buf
+                    (tombOff - (pkOff + nNodes * 36)) (pkOff + nNodes * 36)
+                    (by dsimp only [nNodes, pkOff, tombOff]; omega)
+                  have hops3 : AllReadsInBounds buf.length
+                      ((([⟨0, 80⟩, ⟨0, buf.length - 4⟩,
+                          (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
+                          (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2, (readAttemptU32LE buf 24).2,
+                          (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2, (readAttemptU32LE buf 36).2,
+                          (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+                          (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2, (readAttemptU32LE buf 60).2,
+                          (readAttemptU32LE buf 64).2, (readAttemptU32LE buf 72).2, (readAttemptU32LE buf 76).2] ++
+                         (admhCheckZeroSpan buf (80 + nNodes * dim * admhLaneBytes flags)
+                           (graphOff - (80 + nNodes * dim * admhLaneBytes flags))).2 ++
+                         (admhCheckLevels buf graphOff maxLevel 0 nNodes 0).2 ++
+                         [(readAttemptU8 buf (graphOff + entryPoint)).2] ++
+                         (admhCheckZeroSpan buf (graphOff + nNodes)
+                           (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 ++
+                         [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes)).2,
+                          (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + nNodes * 4)).2]) ++
+                        [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4)).2,
+                         (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + totalUpper * 4)).2]) ++
+                       (admhCheckZeroSpan buf
+                         (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + (totalUpper + 1) * 4 + eu * 4)
+                         (pkOff - (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + (totalUpper + 1) * 4 + eu * 4))).2 ++
+                       [⟨pkOff, nNodes * 36⟩] ++
+                       (admhCheckZeroSpan buf (pkOff + nNodes * 36) (tombOff - (pkOff + nNodes * 36))).2 ++
+                       [⟨tombOff, (nNodes + 7) / 8⟩]) := by
+                    apply allReads_append
+                    · apply allReads_append
+                      · apply allReads_append
+                        · exact allReads_append hops2 hPadUpIb
+                        · intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                          rcases hop with rfl; dsimp only [nNodes, pkOff]; omega
+                      · exact hPadPkIb
+                    · intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                      rcases hop with rfl; dsimp only [nNodes, tombOff]; omega
+                  split
+                  · exact ⟨hops3, hLift _ hops3, (fun _ h => by cases h)⟩
+                  · refine ⟨hops3, hLift _ hops3, fun v hv => ?_⟩
+                    injection hv with heq; subst heq
+                    have ⟨hLvlBound, hLvlSum⟩ := hLvlSafe.2 lvlSum hLvlSome
+                    have hPref0 : admhLevelPrefixSum buf graphOff 0 = 0 := rfl
+                    have hCrcMem : ⟨tombOff + (nNodes + 7) / 8, 4⟩ ∈
+                        ((([⟨0, 80⟩, ⟨0, buf.length - 4⟩,
+                            (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
+                            (readAttemptU32LE buf 16).2, (readAttemptU32LE buf 20).2, (readAttemptU32LE buf 24).2,
+                            (readAttemptU32LE buf 28).2, (readAttemptU32LE buf 32).2, (readAttemptU32LE buf 36).2,
+                            (readAttemptU32LE buf 40).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+                            (readAttemptU32LE buf 52).2, (readAttemptU32LE buf 56).2, (readAttemptU32LE buf 60).2,
+                            (readAttemptU32LE buf 64).2, (readAttemptU32LE buf 72).2, (readAttemptU32LE buf 76).2] ++
+                           (admhCheckZeroSpan buf (80 + nNodes * dim * admhLaneBytes flags)
+                             (graphOff - (80 + nNodes * dim * admhLaneBytes flags))).2 ++
+                           (admhCheckLevels buf graphOff maxLevel 0 nNodes 0).2 ++
+                           [(readAttemptU8 buf (graphOff + entryPoint)).2] ++
+                           (admhCheckZeroSpan buf (graphOff + nNodes)
+                             (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 ++
+                           [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes)).2,
+                            (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + nNodes * 4)).2]) ++
+                          [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4)).2,
+                           (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + totalUpper * 4)).2]) ++
+                         (admhCheckZeroSpan buf
+                           (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + (totalUpper + 1) * 4 + eu * 4)
+                           (pkOff - (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + (totalUpper + 1) * 4 + eu * 4))).2 ++
+                         [⟨pkOff, nNodes * 36⟩] ++
+                         (admhCheckZeroSpan buf (pkOff + nNodes * 36) (tombOff - (pkOff + nNodes * 36))).2 ++
+                         [⟨tombOff, (nNodes + 7) / 8⟩]) := by
+                      have hbe : tombOff + (nNodes + 7) / 8 = buf.length - 4 := by dsimp only [nNodes, tombOff]; omega
+                      rw [hbe]
+                      simp only [List.mem_append]
+                      exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl hCrcInOps0)))))))))
+                    refine ⟨?_, hCrcMem⟩
+                    unfold AdmhViewValid ADMH_MIN_BYTES ADMH_MAX_FILE_BYTES
+                    dsimp only [magic, ver, storedCrc, dim, metric, m, efCon, maxLevel, entryPoint,
+                                nNodes, nLive, vecOff, graphOff, pkOff, tombOff, flags, totalUpper,
+                                reserved, e0, eu] at hA8u hLvlBound hLvlSum hPref0 ⊢
+                    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega,
+                            by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+                            by omega, rfl, by omega, rfl, by omega, by omega, by omega, by omega,
+                            rfl, by omega, rfl, by omega, by omega, rfl, by omega,
+                            rfl, by omega, by omega, by omega, by omega, by omega, by omega,
+                            by omega, by omega, rfl, rfl, by omega,
+                            fun h0c => by omega,
+                            fun _ => ⟨by omega, by omega, by omega,
+                                      fun w hw => hLvlBound w (Nat.zero_le w) hw,
+                                      by omega,
+                                      by omega⟩⟩
+  refine ⟨hMain.1, fun v hv => (hMain.2.2 v hv).1, ?_, ?_, admh_one_node_fixture_accepted⟩
+  · intro op hop
+    have hib : op.off + op.len ≤ buf.length := hMain.1 op hop
+    have hmax : op.off + op.len ≤ ADMH_MAX_FILE_BYTES := hMain.2.1 op hop
+    have hi61 : op.off + op.len ≤ ADMH_I61_MAX := by
+      unfold ADMH_MAX_FILE_BYTES at hmax; unfold ADMH_I61_MAX; omega
+    refine ⟨hmax, hi61, ?_, ?_⟩
+    · intro h64
+      have hlt : op.off < 2 ^ 64 := by
+        have : UInt64.size = 2 ^ 64 := rfl
+        omega
+      have hadd : (base64 + UInt64.ofNat op.off).toNat = base64.toNat + op.off := by
+        rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+        have : UInt64.size = 2 ^ 64 := rfl
+        exact Nat.mod_eq_of_lt (by omega)
+      exact ⟨by omega, by rw [hadd]; omega⟩
+    · intro h32
+      have hlt : op.off < 2 ^ 32 := by
+        have : UInt32.size = 2 ^ 32 := rfl
+        omega
+      have hadd : (base32 + UInt32.ofNat op.off).toNat = base32.toNat + op.off := by
+        rw [UInt32.toNat_add, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+        have : UInt32.size = 2 ^ 32 := rfl
+        exact Nat.mod_eq_of_lt (by omega)
+      exact ⟨by omega, by rw [hadd]; omega⟩
+  · intro v hv hn1
+    have ⟨hval, hmem⟩ := hMain.2.2 v hv
+    rcases hval with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+                      _, _, _, _, _, _, _, _, hTomb8, hTbytes, hBody, hEnd, _, _⟩
+    exact ⟨by omega, hmem, hEnd⟩
+
+/-- Fail-closed CSR neighbor scan over `k ∈ [k, endK)` using unconditional attempt-recording readers:
+    reads every neighbor `w` via `readAttemptU32LE buf (nbrBase + k * 4)` AND (on upper layers
+    `layerOpt = some (graphOff, layer)`, strictly after checking `w < nNodes`) reads `levels[w]`
+    directly from `readAttemptU8 buf (graphOff + w)`! Enforces range, non-self, `Nodup`, and
+    buffer-byte `levels[w] ≥ layer`. -/
+def admhScanNbrs (buf : List UInt8) (nbrBase k endK nNodes u : Nat)
+    (lvlGuard : Option (Nat × Nat)) (seen : List Nat) : Option (List Nat) × List ReadOp :=
+  if _hlt : k < endK then
+    let rw := readAttemptU32LE buf (nbrBase + k * 4)
+    match rw.1 with
+    | none => (none, [rw.2])
+    | some w =>
+      if w >= nNodes || w == u || seen.contains w then
+        (none, [rw.2])
+      else
+        match lvlGuard with
+        | none =>
+          let rest := admhScanNbrs buf nbrBase (k + 1) endK nNodes u none (w :: seen)
+          match rest.1 with
+          | none => (none, rw.2 :: rest.2)
+          | some ws => (some (w :: ws), rw.2 :: rest.2)
+        | some (graphOff, layer) =>
+          let rl := readAttemptU8 buf (graphOff + w)
+          match rl.1 with
+          | none => (none, [rw.2, rl.2])
+          | some lv =>
+            if lv < layer then
+              (none, [rw.2, rl.2])
+            else
+              let rest := admhScanNbrs buf nbrBase (k + 1) endK nNodes u (some (graphOff, layer)) (w :: seen)
+              match rest.1 with
+              | none => (none, rw.2 :: rl.2 :: rest.2)
+              | some ws => (some (w :: ws), rw.2 :: rl.2 :: rest.2)
+  else
+    (some [], [])
+termination_by endK - k
+decreasing_by all_goals omega
+
+/-- Layer-0 CSR adjacency slice reader mirroring Section 2.3 (`0 ≤ o0 ≤ o1 ≤ e0`, `o1 - o0 ≤ 2*M`)
+    using unconditional attempt-recording readers. -/
+def admhReadL0Slice (buf : List UInt8) (v : AdmhViewModel) (u : Nat) : Option (List Nat) × List ReadOp :=
+  if u >= v.nNodes then
+    (none, [])
+  else
+    let r0 := readAttemptU32LE buf (v.l0OffPos + u * 4)
+    let r1 := readAttemptU32LE buf (v.l0OffPos + (u + 1) * 4)
+    match r0.1, r1.1 with
+    | some o0, some o1 =>
+      if o0 > o1 || o1 > v.e0 || o1 - o0 > 2 * v.m then
+        (none, [r0.2, r1.2])
+      else
+        let r := admhScanNbrs buf v.l0NbrPos o0 o1 v.nNodes u none []
+        (r.1, [r0.2, r1.2] ++ r.2)
+    | _, _ => (none, [r0.2, r1.2])
+
+/-- Upper-layer (`layer ≥ 1`) CSR adjacency slice reader deriving `levels[u]` AND `up-base[u]`
+    directly from the validated buffer bytes (`blk = admhLevelPrefixSum buf v.graphOff u + layer - 1`)
+    and reading every neighbor's level from `readAttemptU8 buf (v.graphOff + w)`. -/
+def admhReadUpSlice (buf : List UInt8) (v : AdmhViewModel) (u layer : Nat) :
+    Option (List Nat) × List ReadOp :=
+  if u >= v.nNodes || layer == 0 then
+    (none, [])
+  else
+    let rul := readAttemptU8 buf (v.graphOff + u)
+    match rul.1 with
+    | none => (none, [rul.2])
+    | some uLvl =>
+      let blk := admhLevelPrefixSum buf v.graphOff u + (layer - 1)
+      if layer > uLvl || blk >= v.totalUpper then
+        (none, [rul.2])
+      else
+        let r0 := readAttemptU32LE buf (v.upOffPos + blk * 4)
+        let r1 := readAttemptU32LE buf (v.upOffPos + (blk + 1) * 4)
+        match r0.1, r1.1 with
+        | some o0, some o1 =>
+          if o0 > o1 || o1 > v.eu || o1 - o0 > v.m then
+            (none, [rul.2, r0.2, r1.2])
+          else
+            let r := admhScanNbrs buf v.upNbrPos o0 o1 v.nNodes u (some (v.graphOff, layer)) []
+            (r.1, [rul.2, r0.2, r1.2] ++ r.2)
+        | _, _ => (none, [rul.2, r0.2, r1.2])
+
+private theorem admh_list_contains_false_not_mem (seen : List Nat) (w : Nat)
+    (hc : seen.contains w = false) : w ∉ seen := by
+  induction seen with
+  | nil => intro h; cases h
+  | cons x xs ih =>
+    simp only [List.contains, List.elem] at hc
+    split at hc
+    · cases hc
+    · rename_i hne
+      intro hmem
+      simp only [List.mem_cons] at hmem
+      rcases hmem with rfl | hrest
+      · simp at hne
+      · exact ih hc hrest
+
+private theorem admhScanNbrs_safe (buf : List UInt8) (nbrBase endK nNodes u : Nat)
+    (lvlGuard : Option (Nat × Nat))
+    (hNbrSpan : nbrBase + endK * 4 ≤ buf.length)
+    (hLvlSpan : ∀ gOff layer, lvlGuard = some (gOff, layer) → gOff + nNodes ≤ buf.length) :
+    ∀ (rem k : Nat) (seen : List Nat), endK - k = rem →
+      let r := admhScanNbrs buf nbrBase k endK nNodes u lvlGuard seen
+      AllReadsInBounds buf.length r.2 ∧
+      (∀ ws, r.1 = some ws →
+        ws.length = endK - k ∧
+        ws.Nodup ∧
+        (∀ w ∈ ws, w < nNodes ∧ w ≠ u ∧ w ∉ seen ∧
+          (∀ gOff layer, lvlGuard = some (gOff, layer) → byteAt buf (gOff + w) ≥ layer))) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro k seen hrem
+    have hge : ¬ (k < endK) := by omega
+    unfold admhScanNbrs
+    simp only [hge, ↓reduceDIte]
+    refine ⟨(fun _ h => by cases h), fun ws hws => ?_⟩
+    injection hws with heq; subst heq
+    exact ⟨by simp only [List.length_nil]; omega, List.nodup_nil, (fun _ h => by cases h)⟩
+  | succ m ih =>
+    intro k seen hrem
+    have hlt : k < endK := by omega
+    unfold admhScanNbrs
+    simp only [hlt, ↓reduceDIte]
+    have hopW : (readAttemptU32LE buf (nbrBase + k * 4)).2.off +
+                (readAttemptU32LE buf (nbrBase + k * 4)).2.len ≤ buf.length := by
+      rw [readAttemptU32LE_op]; dsimp only; omega
+    have hWsome : (readAttemptU32LE buf (nbrBase + k * 4)).1 = some (readU32Val buf (nbrBase + k * 4)) :=
+      readAttemptU32LE_some (by omega)
+    rw [hWsome]
+    dsimp only
+    let w := readU32Val buf (nbrBase + k * 4)
+    split
+    · refine ⟨?_, (fun _ h => by cases h)⟩
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl; exact hopW
+    · rename_i hOk
+      simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at hOk
+      have hNotSeen : w ∉ seen := by
+        apply admh_list_contains_false_not_mem
+        cases hc : seen.contains w
+        · rfl
+        · exact False.elim (hOk.2 hc)
+      cases hlg : lvlGuard with
+      | none =>
+        have hrec := ih (k + 1) (w :: seen) (by omega)
+        rw [hlg] at hrec
+        dsimp only
+        cases hrest : (admhScanNbrs buf nbrBase (k + 1) endK nNodes u none (w :: seen)).1 with
+        | none =>
+          refine ⟨?_, (fun _ h => by cases h)⟩
+          intro op hop; simp only [List.mem_cons] at hop
+          rcases hop with rfl | htl
+          · exact hopW
+          · exact hrec.1 op htl
+        | some ws =>
+          have ⟨hlen, hnd, hmem⟩ := hrec.2 ws hrest
+          refine ⟨?_, fun out hout => ?_⟩
+          · intro op hop; simp only [List.mem_cons] at hop
+            rcases hop with rfl | htl
+            · exact hopW
+            · exact hrec.1 op htl
+          · injection hout with heq; subst heq
+            refine ⟨by simp only [List.length_cons]; omega, ?_, ?_⟩
+            · refine List.nodup_cons.mpr ⟨?_, hnd⟩
+              intro hwin
+              exact (hmem w hwin).2.2.1 List.mem_cons_self
+            · intro x hx; simp only [List.mem_cons] at hx
+              rcases hx with rfl | htail
+              · exact ⟨by omega, hOk.1.2, hNotSeen, fun _ _ hc => by cases hc⟩
+              · have ⟨h1, h2, h3, h4⟩ := hmem x htail
+                exact ⟨h1, h2, fun hxs => h3 (List.mem_cons_of_mem w hxs), h4⟩
+      | some gl =>
+        rcases gl with ⟨gOff, layer⟩
+        have hgSpan : gOff + nNodes ≤ buf.length := hLvlSpan gOff layer hlg
+        have hopL : (readAttemptU8 buf (gOff + w)).2.off + (readAttemptU8 buf (gOff + w)).2.len ≤ buf.length := by
+          rw [readAttemptU8_op]; dsimp only; omega
+        have hLsome : (readAttemptU8 buf (gOff + w)).1 = some (byteAt buf (gOff + w)) :=
+          readAttemptU8_some (by omega)
+        dsimp only
+        rw [hLsome]
+        dsimp only
+        split
+        · refine ⟨?_, (fun _ h => by cases h)⟩
+          intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+          rcases hop with rfl | rfl
+          · exact hopW
+          · exact hopL
+        · rename_i hLvGe
+          have hrec := ih (k + 1) (w :: seen) (by omega)
+          rw [hlg] at hrec
+          cases hrest : (admhScanNbrs buf nbrBase (k + 1) endK nNodes u (some (gOff, layer)) (w :: seen)).1 with
+          | none =>
+            refine ⟨?_, (fun _ h => by cases h)⟩
+            intro op hop; simp only [List.mem_cons] at hop
+            rcases hop with rfl | rfl | htl
+            · exact hopW
+            · exact hopL
+            · exact hrec.1 op htl
+          | some ws =>
+            have ⟨hlen, hnd, hmem⟩ := hrec.2 ws hrest
+            refine ⟨?_, fun out hout => ?_⟩
+            · intro op hop; simp only [List.mem_cons] at hop
+              rcases hop with rfl | rfl | htl
+              · exact hopW
+              · exact hopL
+              · exact hrec.1 op htl
+            · injection hout with heq; subst heq
+              refine ⟨by simp only [List.length_cons]; omega, ?_, ?_⟩
+              · refine List.nodup_cons.mpr ⟨?_, hnd⟩
+                intro hwin
+                exact (hmem w hwin).2.2.1 List.mem_cons_self
+              · intro x hx; simp only [List.mem_cons] at hx
+                rcases hx with rfl | htail
+                · refine ⟨by omega, hOk.1.2, hNotSeen, fun g' l' hEq => ?_⟩
+                  injection hEq with hPair
+                  have hge : g' = gOff := (congrArg Prod.fst hPair).symm
+                  have hle' : l' = layer := (congrArg Prod.snd hPair).symm
+                  rw [hge, hle']; dsimp only [w] at hLvGe ⊢; omega
+                · have ⟨h1, h2, h3, h4⟩ := hmem x htail
+                  exact ⟨h1, h2, fun hxs => h3 (List.mem_cons_of_mem w hxs), h4⟩
+
+private theorem admh_csr_l0_safe (crcFn : List UInt8 → Nat → Nat → Nat)
+    (buf : List UInt8) (v : AdmhViewModel) (hv : AdmhViewValid crcFn buf v) (u : Nat) :
+    AllReadsInBounds buf.length (admhReadL0Slice buf v u).2 ∧
+    (∀ nbrs, (admhReadL0Slice buf v u).1 = some nbrs →
+      nbrs.length ≤ 2 * v.m ∧ nbrs.Nodup ∧ (∀ w ∈ nbrs, w < v.nNodes ∧ w ≠ u)) := by
+  rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+                  _, _, hL0Nbr, _, _, hUpOff, _, hUpNbr, _, _, hUpPk, _, _, hPkTomb, _, _,
+                  _, hBody, hEnd, _, _⟩
+  unfold admhReadL0Slice
+  split
+  · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  · rename_i huLt
+    have hops : AllReadsInBounds buf.length
+        [(readAttemptU32LE buf (v.l0OffPos + u * 4)).2,
+         (readAttemptU32LE buf (v.l0OffPos + (u + 1) * 4)).2] := by
+      intro op hop; repeat rw [readAttemptU32LE_op] at hop
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl | rfl <;> (dsimp only; omega)
+    dsimp only
+    split
+    · rename_i o0 o1 _ _
+      split
+      · exact ⟨hops, (fun _ h => by cases h)⟩
+      · rename_i hDeg
+        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hDeg
+        have hsc := admhScanNbrs_safe buf v.l0NbrPos o1 v.nNodes u none (by omega)
+          (fun _ _ hc => by cases hc) (o1 - o0) o0 [] rfl
+        refine ⟨allReads_append hops hsc.1, fun nbrs hnbrs => ?_⟩
+        have ⟨hlen, hnd, hmem⟩ := hsc.2 nbrs hnbrs
+        exact ⟨by omega, hnd, fun w hw => ⟨(hmem w hw).1, (hmem w hw).2.1⟩⟩
+    · exact ⟨hops, (fun _ h => by cases h)⟩
+
+private theorem admh_csr_up_safe (crcFn : List UInt8 → Nat → Nat → Nat)
+    (buf : List UInt8) (v : AdmhViewModel) (hv : AdmhViewValid crcFn buf v) (u layer : Nat) :
+    AllReadsInBounds buf.length (admhReadUpSlice buf v u layer).2 ∧
+    (∀ nbrs, (admhReadUpSlice buf v u layer).1 = some nbrs →
+      nbrs.length ≤ v.m ∧ nbrs.Nodup ∧
+      (∀ w ∈ nbrs, w < v.nNodes ∧ w ≠ u ∧ byteAt buf (v.graphOff + w) ≥ layer)) := by
+  rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hGraphL0,
+                  _, _, hL0Nbr, _, _, hUpOff, _, hUpNbr, _, _, hUpPk, _, _, hPkTomb, _, _,
+                  _, hBody, hEnd, _, _⟩
+  unfold admhReadUpSlice
+  split
+  · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  · rename_i huL
+    simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at huL
+    have hopU : AllReadsInBounds buf.length [(readAttemptU8 buf (v.graphOff + u)).2] := by
+      intro op hop; rw [readAttemptU8_op] at hop
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl; dsimp only; omega
+    dsimp only
+    split
+    · exact ⟨hopU, (fun _ h => by cases h)⟩
+    · rename_i uLvl _
+      split
+      · exact ⟨hopU, (fun _ h => by cases h)⟩
+      · rename_i hBlk
+        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hBlk
+        let blk := admhLevelPrefixSum buf v.graphOff u + (layer - 1)
+        have hops : AllReadsInBounds buf.length
+            [(readAttemptU8 buf (v.graphOff + u)).2,
+             (readAttemptU32LE buf (v.upOffPos + blk * 4)).2,
+             (readAttemptU32LE buf (v.upOffPos + (blk + 1) * 4)).2] := by
+          intro op hop
+          rw [readAttemptU8_op] at hop; repeat rw [readAttemptU32LE_op] at hop
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+          rcases hop with rfl | rfl | rfl <;> (dsimp only; omega)
+        split
+        · rename_i o0 o1 _ _
+          split
+          · exact ⟨hops, (fun _ h => by cases h)⟩
+          · rename_i hDeg
+            simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hDeg
+            have hsc := admhScanNbrs_safe buf v.upNbrPos o1 v.nNodes u (some (v.graphOff, layer))
+              (by omega) (fun gOff _ hEq => by
+                injection hEq with hP; have := congrArg Prod.fst hP; subst this; omega)
+              (o1 - o0) o0 [] rfl
+            refine ⟨allReads_append hops hsc.1, fun nbrs hnbrs => ?_⟩
+            have ⟨hlen, hnd, hmem⟩ := hsc.2 nbrs hnbrs
+            exact ⟨by omega, hnd, fun w hw =>
+              ⟨(hmem w hw).1, (hmem w hw).2.1, (hmem w hw).2.2.2 v.graphOff layer rfl⟩⟩
+        · exact ⟨hops, (fun _ h => by cases h)⟩
+
+/-- R2-P2 Theorem 2: For ANY `ADMH v1` view opened via `decAdmhOpenView`, every attempted CSR read
+    in `admhReadL0Slice` and `admhReadUpSlice` (using unconditional attempt-recording readers AND
+    reading `levels[u]`, `levels[w]`, and `up-base[u]` directly from buffer bytes) is strictly in
+    bounds, `v.graphOff + v.nNodes ≤ v.l0OffPos`, derived `blk = upBase[u] + layer - 1 < v.totalUpper`
+    for every legal upper layer, all offset/neighbor/level loads return `some` for valid indices,
+    returned neighbor lists satisfy degree caps, `Nodup`, `w < nNodes`, `w ≠ u`, and buffer-byte
+    `byteAt buf (v.graphOff + w) ≥ layer`, and all per-node accessors stay strictly in bounds. -/
+theorem admh_csr_neighbor_in_bounds (crcFn : List UInt8 → Nat → Nat → Nat)
+    (buf : List UInt8) (v : AdmhViewModel)
+    (hopen : (decAdmhOpenView crcFn buf).1 = some v)
+    (u layer : Nat) :
+    let r0 := admhReadL0Slice buf v u
+    let ru := admhReadUpSlice buf v u layer
+    AllReadsInBounds buf.length r0.2 ∧
+    AllReadsInBounds buf.length ru.2 ∧
+    v.graphOff + v.nNodes ≤ v.l0OffPos ∧
+    -- Derived up-base bound from validated buffer levels!
+    (u < v.nNodes → 1 ≤ layer → layer ≤ byteAt buf (v.graphOff + u) →
+      admhLevelPrefixSum buf v.graphOff u + (layer - 1) < v.totalUpper) ∧
+    -- Liveness: every valid offset, neighbor, and level read returns `some`!
+    (u < v.nNodes →
+      (∃ o0, (readAttemptU32LE buf (v.l0OffPos + u * 4)).1 = some o0) ∧
+      (∃ o1, (readAttemptU32LE buf (v.l0OffPos + (u + 1) * 4)).1 = some o1) ∧
+      (∀ k, k < v.e0 → ∃ w, (readAttemptU32LE buf (v.l0NbrPos + k * 4)).1 = some w) ∧
+      (readAttemptU8 buf (v.graphOff + u)).1 = some (byteAt buf (v.graphOff + u)) ∧
+      (1 ≤ layer → layer ≤ byteAt buf (v.graphOff + u) →
+        let blk := admhLevelPrefixSum buf v.graphOff u + (layer - 1)
+        (∃ o0, (readAttemptU32LE buf (v.upOffPos + blk * 4)).1 = some o0) ∧
+        (∃ o1, (readAttemptU32LE buf (v.upOffPos + (blk + 1) * 4)).1 = some o1) ∧
+        (∀ k, k < v.eu → ∃ w, (readAttemptU32LE buf (v.upNbrPos + k * 4)).1 = some w))) ∧
+    (∀ nbrs, r0.1 = some nbrs →
+      nbrs.length ≤ 2 * v.m ∧ nbrs.Nodup ∧ (∀ w ∈ nbrs, w < v.nNodes ∧ w ≠ u)) ∧
+    (∀ nbrs, ru.1 = some nbrs →
+      nbrs.length ≤ v.m ∧ nbrs.Nodup ∧
+      (∀ w ∈ nbrs, w < v.nNodes ∧ w ≠ u ∧ byteAt buf (v.graphOff + w) ≥ layer)) ∧
+    -- Live `upper-greedy-loop` induction: entry point starts at `levels[ep] = maxLevel` and
+    -- every accepted upper-layer neighbor `w` supports `get-checked-csr-slice` on `1 ≤ layer' ≤ layer`!
+    (v.nNodes > 0 → 1 ≤ v.maxLevel →
+      v.entryPoint < v.nNodes ∧
+      byteAt buf (v.graphOff + v.entryPoint) = v.maxLevel ∧
+      admhLevelPrefixSum buf v.graphOff v.entryPoint + (v.maxLevel - 1) < v.totalUpper) ∧
+    (∀ nbrs, ru.1 = some nbrs → ∀ w ∈ nbrs, ∀ layer', 1 ≤ layer' → layer' ≤ layer →
+      layer' ≤ byteAt buf (v.graphOff + w) ∧
+      admhLevelPrefixSum buf v.graphOff w + (layer' - 1) < v.totalUpper) ∧
+    (∀ w, w < v.nNodes →
+      80 + w * (v.dim * v.laneBytes) + v.dim * v.laneBytes ≤ v.graphOff ∧
+      v.graphOff + w + 1 ≤ v.l0OffPos ∧
+      v.graphOff ≤ buf.length ∧
+      v.pkOff + w * 24 + 24 ≤ v.tombOff ∧
+      v.pkOff + v.nNodes * 24 + w * 12 + 12 ≤ v.tombOff ∧
+      v.tombOff + w / 8 + 1 ≤ v.bodyLen ∧
+      v.bodyLen + 4 = buf.length) := by
+  have hv : AdmhViewValid crcFn buf v := (admh_mmap_section_bounds_no_overflow crcFn buf 0 0).2.1 v hopen
+  have hL0 := admh_csr_l0_safe crcFn buf v hv u
+  have hUp := admh_csr_up_safe crcFn buf v hv u layer
+  rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hVecLe, _, _, hGraphL0,
+                  _, _, hL0Nbr, _, _, hUpOff, _, hUpNbr, _, _, hUpPk, _, _, hPkTomb, _, _,
+                  hTbytes, hBody, hEnd, _, hPosLvl⟩
+  have hUpBaseAny : ∀ x l, x < v.nNodes → 1 ≤ l → l ≤ byteAt buf (v.graphOff + x) →
+      admhLevelPrefixSum buf v.graphOff x + (l - 1) < v.totalUpper := by
+    intro x l hx hL1 hLLe
+    have ⟨_, _, _, _, _, hSum⟩ := hPosLvl (by omega)
+    have hMono := admhLevelPrefixSum_mono buf v.graphOff (a := x + 1) (b := v.nNodes) (by omega)
+    have hStep : admhLevelPrefixSum buf v.graphOff (x + 1) =
+        admhLevelPrefixSum buf v.graphOff x + byteAt buf (v.graphOff + x) := rfl
+    omega
+  have hUpBaseBound : u < v.nNodes → 1 ≤ layer → layer ≤ byteAt buf (v.graphOff + u) →
+      admhLevelPrefixSum buf v.graphOff u + (layer - 1) < v.totalUpper := hUpBaseAny u layer
+  refine ⟨hL0.1, hUp.1, hGraphL0, hUpBaseBound, ?_, hL0.2, hUp.2, ?_, ?_, ?_⟩
+  · intro hu
+    have hL0Lim : v.l0OffPos + (v.nNodes + 1) * 4 ≤ buf.length := by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega
+    have hL0NbrLim : v.l0NbrPos + v.e0 * 4 ≤ buf.length := by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega
+    have hLvlLim : v.graphOff + v.nNodes ≤ buf.length := by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega
+    refine ⟨⟨_, readAttemptU32LE_some (by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega)⟩,
+            ⟨_, readAttemptU32LE_some (by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega)⟩,
+            fun k hk => ⟨_, readAttemptU32LE_some (by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega)⟩,
+            readAttemptU8_some (by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega),
+            fun hL1 hLLe => ?_⟩
+    have hBlkLt := hUpBaseBound hu hL1 hLLe
+    dsimp only
+    have hUpLim : v.upOffPos + (v.totalUpper + 1) * 4 ≤ buf.length := by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega
+    have hUpNbrLim : v.upNbrPos + v.eu * 4 ≤ buf.length := by clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl hVecLe; omega
+    have hUp1 : v.upOffPos + (admhLevelPrefixSum buf v.graphOff u + (layer - 1)) * 4 + 4 ≤ buf.length := by
+      have h1 : admhLevelPrefixSum buf v.graphOff u + (layer - 1) + 1 ≤ v.totalUpper := hBlkLt
+      have h2 := Nat.mul_le_mul_right 4 h1
+      have h3 : (admhLevelPrefixSum buf v.graphOff u + (layer - 1)) * 4 + 4 =
+                (admhLevelPrefixSum buf v.graphOff u + (layer - 1) + 1) * 4 := by rw [Nat.succ_mul]
+      have h4 : (v.totalUpper + 1) * 4 = v.totalUpper * 4 + 4 := by rw [Nat.succ_mul]
+      omega
+    have hUp2 : v.upOffPos + (admhLevelPrefixSum buf v.graphOff u + (layer - 1) + 1) * 4 + 4 ≤ buf.length := by
+      have h1 : admhLevelPrefixSum buf v.graphOff u + (layer - 1) + 1 ≤ v.totalUpper := hBlkLt
+      have h2 := Nat.mul_le_mul_right 4 h1
+      have h4 : (v.totalUpper + 1) * 4 = v.totalUpper * 4 + 4 := by rw [Nat.succ_mul]
+      omega
+    exact ⟨⟨_, readAttemptU32LE_some hUp1⟩,
+           ⟨_, readAttemptU32LE_some hUp2⟩,
+           fun k hk => ⟨_, readAttemptU32LE_some (by
+             have h1 : k + 1 ≤ v.eu := hk
+             have h2 := Nat.mul_le_mul_right 4 h1
+             have h3 : k * 4 + 4 = (k + 1) * 4 := by rw [Nat.succ_mul]
+             omega)⟩⟩
+  · intro hnPos hMlPos
+    have ⟨_, hEpLt, _, _, hEpEq, _⟩ := hPosLvl hnPos
+    exact ⟨hEpLt, hEpEq, hUpBaseAny v.entryPoint v.maxLevel hEpLt hMlPos (by omega)⟩
+  · intro nbrs hnbrs w hw layer' hL1 hLLe
+    have ⟨hwLt, _, hwLvl⟩ := (hUp.2 nbrs hnbrs).2.2 w hw
+    exact ⟨by omega, hUpBaseAny w layer' hwLt hL1 (by omega)⟩
+  · intro w hw
+    clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl
+    have hPk1 : v.pkOff + w * 24 + 24 ≤ v.tombOff := by clear hVecLe; omega
+    have hPk2 : v.pkOff + v.nNodes * 24 + w * 12 + 12 ≤ v.tombOff := by clear hVecLe; omega
+    have hTmb : v.tombOff + w / 8 + 1 ≤ v.bodyLen := by clear hVecLe; omega
+    have hGraphLe : v.graphOff ≤ buf.length := by clear hVecLe; omega
+    have hLvlW : v.graphOff + w + 1 ≤ v.l0OffPos := by clear hVecLe; omega
+    have hRowMul : (w + 1) * (v.dim * v.laneBytes) ≤ v.nNodes * (v.dim * v.laneBytes) :=
+      Nat.mul_le_mul_right (v.dim * v.laneBytes) hw
+    have hRowStep : w * (v.dim * v.laneBytes) + v.dim * v.laneBytes = (w + 1) * (v.dim * v.laneBytes) := by
+      rw [Nat.succ_mul]
+    have hAssoc : v.nNodes * (v.dim * v.laneBytes) = v.nNodes * v.dim * v.laneBytes := by
+      rw [Nat.mul_assoc]
+    have hVecRow : 80 + w * (v.dim * v.laneBytes) + v.dim * v.laneBytes ≤ v.graphOff := by
+      have h1 : 80 + (w + 1) * (v.dim * v.laneBytes) ≤ 80 + v.nNodes * (v.dim * v.laneBytes) :=
+        Nat.add_le_add_left hRowMul 80
+      rw [hAssoc] at h1
+      rw [Nat.add_assoc, hRowStep]
+      exact Nat.le_trans h1 hVecLe
+    exact ⟨hVecRow, hLvlW, hGraphLe, hPk1, hPk2, hTmb, hEnd⟩
+
+-- ---------------------------------------------------------------------------
+-- R2-P2 Theorems 3 & 4: ADMS v2 64 KiB Plain 4-Byte Block-CRC32C Envelope
+-- ---------------------------------------------------------------------------
+
+def ADMS_MAGIC_LE : Nat := 1397572673 -- "ADMS" = 65 + 256*68 + 65536*77 + 16777216*83
+def ADMB_MAGIC_LE : Nat := 1112360001 -- "ADMB" = 65 + 256*68 + 65536*77 + 16777216*66
+def ADMS_V2_VERSION : Nat := 2
+def ADMS_V2_SEG_KIND_ROWS : Nat := 2
+def ADMS_V2_BLOCK_SIZE : Nat := 65536
+def ADMS_V2_MIN_BYTES : Nat := 100
+def ADMS_V2_MAX_PAYLOAD : Nat := 67108864
+def ADMS_V2_MAX_FILE_BYTES : Nat := 67113060
+
+def admsV2NumBlocks (payLen : Nat) : Nat := (payLen + 65535) / 65536
+
+/-- Decoded 4-byte LE `block_crc[b]` directly from the `ADMB` footer at `footerOff + 16 + b * 4`. -/
+def admsV2FooterBlockCrc (buf : List UInt8) (footerOff b : Nat) : Nat :=
+  readU32Val buf (footerOff + 16 + b * 4)
+
+structure AdmsV2Model where
+  kind : Nat
+  schemaVer : Nat
+  payLen : Nat
+  nBlocks : Nat
+  footerOff : Nat
+  metaCrcBytes : Nat
+  metaCrc : Nat
+  deriving DecidableEq
+
+/-- Byte-driven `ADMS v2` envelope decoder (`SEG-KIND-ROWS`, plain 4-byte `block_crc[b]` footer,
+    `entry_fmt = 0`) using unconditional attempt-recording readers: checks `"ADMS"` magic, version `2`,
+    header fields/reserved zeros, `"ADMB"` footer magic, footer fields, decodes the stored 4-byte
+    trailer at `buf.length - 4`, binds `crcChain` over the ACTUAL `[0, 80)` header and
+    `[footerOff, footerOff + footerMetaLen)` footer byte slices equal to the decoded trailer, and
+    optionally checks equality against the manifest-bound expected CRC. -/
+def decAdmsV2Segment (crcChain : List UInt8 → List UInt8 → Nat) (expManifestCrc : Option Nat)
+    (buf : List UInt8) : Option AdmsV2Model × List ReadOp :=
+  if buf.length < ADMS_V2_MIN_BYTES || buf.length > ADMS_V2_MAX_FILE_BYTES then
+    (none, [])
+  else
+    let rMag := readAttemptU32LE buf 0
+    let rVer := readAttemptU32LE buf 4
+    let rKind := readAttemptU8 buf 8
+    let rZ9 := readAttemptU8 buf 9
+    let rZ10 := readAttemptU8 buf 10
+    let rZ11 := readAttemptU8 buf 11
+    let rSVer := readAttemptU32LE buf 44
+    let rOwn := readAttemptU32LE buf 48
+    let rDVer := readAttemptU32LE buf 52
+    let rCut := readAttemptU60LE buf 56
+    let rPay := readAttemptU60LE buf 64
+    let rCid := readAttemptU60LE buf 72
+    let ops1 : List ReadOp :=
+      [⟨0, 80⟩, rMag.2, rVer.2, rKind.2, rZ9.2, rZ10.2, rZ11.2,
+       rSVer.2, rOwn.2, rDVer.2, rCut.2, rPay.2, rCid.2]
+    match rMag.1, rVer.1, rKind.1, rZ9.1, rZ10.1, rZ11.1,
+          rSVer.1, rOwn.1, rDVer.1, rCut.1, rPay.1, rCid.1 with
+    | some magic, some ver, some kind, some z9, some z10, some z11,
+      some schemaVer, some own, some dver, some _cut, some payLen, some cid =>
+      let nBlocks := admsV2NumBlocks payLen
+      let footerOff := 80 + payLen
+      let footerMetaLen := 16 + 4 * nBlocks
+      if magic != ADMS_MAGIC_LE || ver != ADMS_V2_VERSION || kind != ADMS_V2_SEG_KIND_ROWS ||
+         z9 != 0 || z10 != 0 || z11 != 0 || schemaVer < 1 ||
+         own != 0 || dver != 0 || payLen > ADMS_V2_MAX_PAYLOAD || cid < 1 ||
+         footerOff + footerMetaLen + 4 != buf.length then
+        (none, ops1)
+      else
+        let rFMag := readAttemptU32LE buf footerOff
+        let rBs := readAttemptU32LE buf (footerOff + 4)
+        let rNb := readAttemptU32LE buf (footerOff + 8)
+        let rEf := readAttemptU32LE buf (footerOff + 12)
+        let rTrl := readAttemptU32LE buf (buf.length - 4)
+        let footerOp : ReadOp := ⟨footerOff, footerMetaLen⟩
+        let ops2 := ops1 ++ [rFMag.2, rBs.2, rNb.2, rEf.2, footerOp, rTrl.2]
+        match rFMag.1, rBs.1, rNb.1, rEf.1, rTrl.1 with
+        | some fMagic, some blkSz, some fNBlk, some entryFmt, some storedCrc =>
+          let computedCrc := crcChain (sliceBytes buf 0 80) (sliceBytes buf footerOff footerMetaLen)
+          let manifestOk := match expManifestCrc with | none => true | some want => storedCrc == want
+          if fMagic != ADMB_MAGIC_LE || blkSz != ADMS_V2_BLOCK_SIZE ||
+             fNBlk != nBlocks || entryFmt != 0 ||
+             computedCrc != storedCrc || !manifestOk then
+            (none, ops2)
+          else
+            (some ⟨kind, schemaVer, payLen, nBlocks, footerOff, 80 + footerMetaLen, storedCrc⟩, ops2)
+        | _, _, _, _, _ => (none, ops2)
+    | _, _, _, _, _, _, _, _, _, _, _, _ => (none, ops1)
+
+/-- Canonical 108-byte `ADMS v2` `SEG-KIND-ROWS` segment emitted verbatim by live
+    `lib/db_mobile/segment.aln` (`adms-encode-v2`) with `schemaVer=1`, `ownerId=0`, `defVer=0`,
+    `cutLsn=1`, `payloadLen=4` (`"ABCD"`), `checkpointId=1`, `metaCrc=1012324907`, and pinned
+    against live `vv-open-lazy` in `tests/db_mobile/r2_p2_adms_v2_test.aln` (`g6`). -/
+def admsV2CanonicalLiveFixture : List UInt8 :=
+  [ 65, 68, 77, 83, 2, 0, 0, 0, 2, 0, 0, 0,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    65, 66, 67, 68,
+    65, 68, 77, 66, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    114, 136, 159, 251, 43, 218, 86, 60 ]
+
+/-- Negative mutation of `admsV2CanonicalLiveFixture` with `checkpointId = 0` at offset 72
+    (violating live `validate-seg-header` rule `cid >= 1` for non-genesis `SEG-KIND-ROWS`). -/
+def admsV2BadCidFixture : List UInt8 :=
+  [ 65, 68, 77, 83, 2, 0, 0, 0, 2, 0, 0, 0,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    65, 66, 67, 68,
+    65, 68, 77, 66, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    114, 136, 159, 251, 43, 218, 86, 60 ]
+
+private theorem adms_v2_canonical_live_accepted :
+    (decAdmsV2Segment (fun _ _ => 1012324907) (some 1012324907) admsV2CanonicalLiveFixture).1 =
+      some ⟨2, 1, 4, 1, 84, 100, 1012324907⟩ := by
+  rfl
+
+private theorem adms_v2_bad_cid_rejected :
+    (decAdmsV2Segment (fun _ _ => 1012324907) none admsV2BadCidFixture).1 = none := by
+  rfl
+
+/-- R2-P2 Theorem 3: `decAdmsV2Segment` (using unconditional attempt-recording readers and matching
+    live `lib/db_mobile/segment.aln` header offsets: `ownerId@48`, `defVer@52`, `cutLsn@56`,
+    `payLen@64`, `checkpointId@72 >= 1`) NEVER attempts an out-of-bounds read on ANY raw byte
+    buffer, and whenever decoding succeeds, proves: `100 ≤ buf.length ≤ 67113060`, `"ADMS"` magic,
+    version `2`, `kind = SEG-KIND-ROWS (2)`, `"ADMB"` footer magic, `ownerId = 0`, `defVer = 0`,
+    `checkpointId >= 1`, `nBlocks = (payLen + 65535) / 65536 ≤ 1024`,
+    `100 + payLen + 4 * nBlocks = buf.length`, `metaCrcBytes = 96 + 4 * nBlocks ≤ 4192`,
+    chained CRC over the ACTUAL `[0, 80)` and `[footerOff, footerOff + 16 + 4 * nBlocks)` byte slices
+    equals the decoded 4-byte trailer at `buf.length - 4`, AND equals `expManifestCrc` when given,
+    plus non-vacuous acceptance of the live 108-byte `admsV2CanonicalLiveFixture` and rejection of
+    `admsV2BadCidFixture` (`checkpointId = 0`). -/
+theorem p5_adms_v2_segment_decoder_safe (crcChain : List UInt8 → List UInt8 → Nat)
+    (expManifestCrc : Option Nat) (buf : List UInt8) :
+    let r := decAdmsV2Segment crcChain expManifestCrc buf
+    AllReadsInBounds buf.length r.2 ∧
+    (∀ m, r.1 = some m →
+      ADMS_V2_MIN_BYTES ≤ buf.length ∧ buf.length ≤ ADMS_V2_MAX_FILE_BYTES ∧
+      readU32Val buf 0 = ADMS_MAGIC_LE ∧
+      readU32Val buf 4 = ADMS_V2_VERSION ∧
+      readU32Val buf m.footerOff = ADMB_MAGIC_LE ∧
+      m.kind = ADMS_V2_SEG_KIND_ROWS ∧
+      1 ≤ m.schemaVer ∧
+      readU32Val buf 48 = 0 ∧
+      readU32Val buf 52 = 0 ∧
+      m.payLen ≤ ADMS_V2_MAX_PAYLOAD ∧
+      m.nBlocks = (m.payLen + 65535) / 65536 ∧
+      m.nBlocks ≤ 1024 ∧
+      m.footerOff = 80 + m.payLen ∧
+      100 + m.payLen + 4 * m.nBlocks = buf.length ∧
+      m.metaCrcBytes = 80 + 16 + 4 * m.nBlocks ∧
+      m.metaCrcBytes ≤ 4192 ∧
+      (readAttemptU32LE buf (buf.length - 4)).1 = some m.metaCrc ∧
+      crcChain (sliceBytes buf 0 80) (sliceBytes buf m.footerOff (16 + 4 * m.nBlocks)) = m.metaCrc ∧
+      (∀ want, expManifestCrc = some want → m.metaCrc = want)) ∧
+    (decAdmsV2Segment (fun _ _ => 1012324907) (some 1012324907) admsV2CanonicalLiveFixture).1 =
+      some ⟨2, 1, 4, 1, 84, 100, 1012324907⟩ ∧
+    (decAdmsV2Segment (fun _ _ => 1012324907) none admsV2BadCidFixture).1 = none := by
+  dsimp only; unfold decAdmsV2Segment
+  split
+  · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h),
+           adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
+  · rename_i hLen
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hLen
+    unfold ADMS_V2_MIN_BYTES ADMS_V2_MAX_FILE_BYTES at hLen
+    have hops1 : AllReadsInBounds buf.length
+        [⟨0, 80⟩, (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2,
+         (readAttemptU8 buf 8).2, (readAttemptU8 buf 9).2, (readAttemptU8 buf 10).2,
+         (readAttemptU8 buf 11).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+         (readAttemptU32LE buf 52).2, (readAttemptU60LE buf 56).2, (readAttemptU60LE buf 64).2,
+         (readAttemptU60LE buf 72).2] := by
+      intro op hop
+      simp only [readAttemptU8_op, readAttemptU32LE_op, readAttemptU60LE_op,
+                 List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        (dsimp only; omega)
+    dsimp only
+    rw [readAttemptU32LE_some (off := 0) (by omega),
+        readAttemptU32LE_some (off := 4) (by omega),
+        readAttemptU8_some (off := 8) (by omega),
+        readAttemptU8_some (off := 9) (by omega),
+        readAttemptU8_some (off := 10) (by omega),
+        readAttemptU8_some (off := 11) (by omega),
+        readAttemptU32LE_some (off := 44) (by omega),
+        readAttemptU32LE_some (off := 48) (by omega),
+        readAttemptU32LE_some (off := 52) (by omega)]
+    cases hCut : (readAttemptU60LE buf 56).1 with
+    | none => exact ⟨hops1, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
+    | some _cut =>
+      cases hPay : (readAttemptU60LE buf 64).1 with
+      | none => exact ⟨hops1, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
+      | some payLen =>
+        cases hCid : (readAttemptU60LE buf 72).1 with
+        | none => exact ⟨hops1, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
+        | some cid =>
+          dsimp only
+          split
+          · exact ⟨hops1, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
+          · rename_i hHdr
+            simp only [Bool.or_eq_true, not_or] at hHdr
+            simp only [decide_eq_true_eq, bne_iff_ne, ne_eq] at hHdr
+            unfold ADMS_V2_VERSION ADMS_V2_SEG_KIND_ROWS ADMS_V2_MAX_PAYLOAD at hHdr
+            have hops2 : AllReadsInBounds buf.length
+                ([⟨0, 80⟩, (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2,
+                  (readAttemptU8 buf 8).2, (readAttemptU8 buf 9).2, (readAttemptU8 buf 10).2,
+                  (readAttemptU8 buf 11).2, (readAttemptU32LE buf 44).2, (readAttemptU32LE buf 48).2,
+                  (readAttemptU32LE buf 52).2, (readAttemptU60LE buf 56).2, (readAttemptU60LE buf 64).2,
+                  (readAttemptU60LE buf 72).2] ++
+                 [(readAttemptU32LE buf (80 + payLen)).2,
+                  (readAttemptU32LE buf (80 + payLen + 4)).2,
+                  (readAttemptU32LE buf (80 + payLen + 8)).2,
+                  (readAttemptU32LE buf (80 + payLen + 12)).2,
+                  ⟨80 + payLen, 16 + 4 * admsV2NumBlocks payLen⟩,
+                  (readAttemptU32LE buf (buf.length - 4)).2]) := by
+              apply allReads_append hops1
+              intro op hop
+              repeat rw [readAttemptU32LE_op] at hop
+              simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+              rcases hop with rfl | rfl | rfl | rfl | rfl | rfl <;> (dsimp only; omega)
+            rw [readAttemptU32LE_some (off := 80 + payLen) (by omega),
+                readAttemptU32LE_some (off := 80 + payLen + 4) (by omega),
+                readAttemptU32LE_some (off := 80 + payLen + 8) (by omega),
+                readAttemptU32LE_some (off := 80 + payLen + 12) (by omega),
+                readAttemptU32LE_some (off := buf.length - 4) (by omega)]
+            dsimp only
+            by_cases hFoot : (readU32Val buf (80 + payLen) != ADMB_MAGIC_LE ||
+                              readU32Val buf (80 + payLen + 4) != ADMS_V2_BLOCK_SIZE ||
+                              readU32Val buf (80 + payLen + 8) != admsV2NumBlocks payLen ||
+                              readU32Val buf (80 + payLen + 12) != 0 ||
+                              crcChain (sliceBytes buf 0 80) (sliceBytes buf (80 + payLen) (16 + 4 * admsV2NumBlocks payLen)) != readU32Val buf (buf.length - 4) ||
+                              !(match expManifestCrc with | none => true | some want => readU32Val buf (buf.length - 4) == want)) = true
+            · simp only [hFoot, ↓reduceIte]
+              exact ⟨hops2, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
+            · simp only [hFoot, Bool.false_eq_true, ↓reduceIte]
+              have hOrS : ∀ {a b : Bool}, ¬ (a || b) = true → ¬ a = true ∧ ¬ b = true :=
+                fun h => ⟨fun ha => h (by rw [ha]; rfl), fun hb => h (by rw [hb]; exact Bool.or_true _)⟩
+              have ⟨hFoot, hManF⟩ := hOrS hFoot
+              have ⟨hFoot, hCrcF⟩ := hOrS hFoot
+              have ⟨hFoot, hEfF⟩ := hOrS hFoot
+              have ⟨hFoot, hNbF⟩ := hOrS hFoot
+              have ⟨hFMagF, hBsF⟩ := hOrS hFoot
+              simp only [bne_iff_ne, ne_eq] at hFMagF hBsF hNbF hEfF hCrcF
+              refine ⟨hops2, fun m hm => ?_, adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
+              injection hm with heq; subst heq
+              have hManOk : ∀ want, expManifestCrc = some want → readU32Val buf (buf.length - 4) = want := by
+                intro want hExp
+                rw [hExp] at hManF
+                cases hEq : (readU32Val buf (buf.length - 4) == want)
+                · exact False.elim (hManF (by simp [hEq]))
+                · simpa using hEq
+              have hCrcMatch : crcChain (sliceBytes buf 0 80) (sliceBytes buf (80 + payLen) (16 + 4 * admsV2NumBlocks payLen)) = readU32Val buf (buf.length - 4) := by
+                cases Decidable.em (crcChain (sliceBytes buf 0 80) (sliceBytes buf (80 + payLen) (16 + 4 * admsV2NumBlocks payLen)) = readU32Val buf (buf.length - 4)) with
+                | inl h => exact h
+                | inr h => exact False.elim (hCrcF h)
+              unfold ADMS_V2_MIN_BYTES ADMS_V2_MAX_FILE_BYTES ADMS_V2_VERSION
+                     ADMS_V2_SEG_KIND_ROWS ADMS_V2_MAX_PAYLOAD
+              unfold admsV2NumBlocks at hHdr hNbF hCrcMatch ⊢
+              dsimp only
+              exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+                     by omega, by omega, by omega, rfl, by omega, rfl, by omega, by omega,
+                     by omega, rfl, hCrcMatch, hManOk⟩
+
+/-- R2-P2 Theorem 4: Linked directly to `decAdmsV2Segment`: for ANY buffer `buf` accepted with
+    model `m` by `decAdmsV2Segment` and ANY valid non-empty payload slice `[off, off + len)`
+    (`1 ≤ len`, `off + len ≤ m.payLen`), `bLo ≤ bHi < m.nBlocks`, every byte `p ∈ [off, off + len)`
+    lies in a covered 64 KiB block `b ∈ [bLo, bHi]` with `[80 + blkOff, 80 + blkOff + blkLen) ⊆ [80, m.footerOff)`,
+    and every 4-byte footer entry `[m.footerOff + 16 + b * 4, +4)` lies strictly before `buf.length - 4`
+    and succeeds via `readAttemptU32LE`! -/
+theorem adms_v2_block_range_cover_sound (crcChain : List UInt8 → List UInt8 → Nat)
+    (expManifestCrc : Option Nat) (buf : List UInt8) (m : AdmsV2Model)
+    (hdec : (decAdmsV2Segment crcChain expManifestCrc buf).1 = some m)
+    (off len : Nat) (hLenPos : 1 ≤ len) (hSpan : off + len ≤ m.payLen) :
+    let bLo := off / ADMS_V2_BLOCK_SIZE
+    let bHi := (off + len - 1) / ADMS_V2_BLOCK_SIZE
+    bLo ≤ bHi ∧
+    bHi < m.nBlocks ∧
+    (∀ p, off ≤ p → p < off + len →
+      ∃ b, bLo ≤ b ∧ b ≤ bHi ∧ b < m.nBlocks ∧
+        let blkOff := b * ADMS_V2_BLOCK_SIZE
+        let blkLen := min ADMS_V2_BLOCK_SIZE (m.payLen - blkOff)
+        1 ≤ blkLen ∧ blkLen ≤ ADMS_V2_BLOCK_SIZE ∧
+        blkOff ≤ p ∧ p < blkOff + blkLen ∧
+        blkOff + blkLen ≤ m.payLen ∧
+        80 + blkOff + blkLen ≤ m.footerOff ∧
+        80 + blkOff + blkLen ≤ buf.length) ∧
+    (∀ b, bLo ≤ b → b ≤ bHi →
+      m.footerOff + 16 + b * 4 + 4 ≤ buf.length - 4 ∧
+      buf.length ≤ ADMS_V2_MAX_FILE_BYTES ∧
+      (readAttemptU32LE buf (m.footerOff + 16 + b * 4)).1 = some (admsV2FooterBlockCrc buf m.footerOff b)) := by
+  have hm := (p5_adms_v2_segment_decoder_safe crcChain expManifestCrc buf).2.1 m hdec
+  rcases hm with ⟨_, hBufMax, _, _, _, _, _, _, _, hPayMax, hNBlk, _, hFootOff, hFileLen, _, _, _, _, _⟩
+  unfold ADMS_V2_BLOCK_SIZE ADMS_V2_MAX_PAYLOAD ADMS_V2_MAX_FILE_BYTES at *
+  have hBLe : off / 65536 ≤ (off + len - 1) / 65536 := Nat.div_le_div_right (by omega)
+  have hBHi : (off + len - 1) / 65536 < m.nBlocks := by
+    rw [hNBlk]
+    have h1 : off + len - 1 + 65536 ≤ m.payLen + 65535 := by omega
+    have h2 : (off + len - 1) / 65536 + 1 = (off + len - 1 + 65536) / 65536 := by
+      rw [Nat.add_div_right _ (by decide : 0 < 65536)]
+    have h3 : (off + len - 1 + 65536) / 65536 ≤ (m.payLen + 65535) / 65536 := Nat.div_le_div_right h1
+    omega
+  refine ⟨hBLe, hBHi, ?_, ?_⟩
+  · intro p hp1 hp2
+    have hBp1 : off / 65536 ≤ p / 65536 := Nat.div_le_div_right hp1
+    have hBp2 : p / 65536 ≤ (off + len - 1) / 65536 := Nat.div_le_div_right (by omega)
+    refine ⟨p / 65536, hBp1, hBp2, by omega, ?_⟩
+    dsimp only
+    have hDiv := Nat.div_add_mod p 65536
+    have hMod := Nat.mod_lt p (by decide : 0 < 65536)
+    have hMulComm : 65536 * (p / 65536) = p / 65536 * 65536 := Nat.mul_comm _ _
+    have hBlkOffLe : p / 65536 * 65536 ≤ p := by omega
+    have hPLtBlk : p < p / 65536 * 65536 + 65536 := by omega
+    have hPLtPay : p < m.payLen := by omega
+    have hEndPay : p / 65536 * 65536 + min 65536 (m.payLen - p / 65536 * 65536) ≤ m.payLen := by
+      have h1 := Nat.add_le_add_left (Nat.min_le_right 65536 (m.payLen - p / 65536 * 65536)) (p / 65536 * 65536)
+      rw [Nat.add_sub_of_le (Nat.le_trans hBlkOffLe (Nat.le_of_lt hPLtPay))] at h1
+      exact h1
+    have hEndFoot : 80 + p / 65536 * 65536 + min 65536 (m.payLen - p / 65536 * 65536) ≤ m.footerOff := by
+      have h1 := Nat.add_le_add_left hEndPay 80
+      rw [← Nat.add_assoc, ← hFootOff] at h1
+      exact h1
+    have hEndBuf : 80 + p / 65536 * 65536 + min 65536 (m.payLen - p / 65536 * 65536) ≤ buf.length :=
+      Nat.le_trans hEndFoot (by omega)
+    refine ⟨?_, Nat.min_le_left _ _, hBlkOffLe, ?_, hEndPay, hEndFoot, hEndBuf⟩
+    · exact Nat.le_min.mpr ⟨by decide, by omega⟩
+    · by_cases hmin : 65536 ≤ m.payLen - p / 65536 * 65536
+      · rw [Nat.min_eq_left hmin]; exact hPLtBlk
+      · rw [Nat.min_eq_right (Nat.le_of_lt (Nat.lt_of_not_ge hmin))]
+        rw [Nat.add_sub_of_le (Nat.le_trans hBlkOffLe (Nat.le_of_lt hPLtPay))]
+        exact hPLtPay
+  · intro b hb1 hb2
+    have hBLt : b < m.nBlocks := by omega
+    have hFEnd : m.footerOff + 16 + b * 4 + 4 ≤ buf.length - 4 := by omega
+    refine ⟨hFEnd, hBufMax, ?_⟩
+    unfold admsV2FooterBlockCrc
+    exact readAttemptU32LE_some (by omega)
+
+-- ---------------------------------------------------------------------------
+-- R2-P2 Theorem 5: Unforgeable Opaque VerifiedView & VerifiedCache Domination
+-- ---------------------------------------------------------------------------
+
+/-- Concrete immutable host backing descriptor (`backingId` + immutable byte contents). -/
+structure VvBacking where
+  backingId : Nat
+  bytes : List UInt8
+  deriving DecidableEq
+
+/-- Cache lookup key `(ownerId, segKey, metaCrc, genTag)` (never contains `ext-bytes`). -/
+structure VvSegId where
+  ownerId : Nat
+  segKey : Nat
+  metaCrc : Nat
+  genTag : Nat
+  deriving DecidableEq
+
+/-- Immutable footer metadata carried by a lazy `VerifiedView` (decoded directly from `ADMS v2`). -/
+structure VvLazySpec where
+  segId : VvSegId
+  nBlocks : Nat
+  footerOff : Nat
+  deriving DecidableEq
+
+/-- Opaque `VerifiedView` storing full `ADMS` segment `raw` (payload reads at `80 + off`),
+    minted exclusively by byte-level `vvOpenEager` (`spec = none`) or `vvOpenLazy` (`spec = some sp`). -/
+structure VvView where
+  raw : VvBacking
+  payLen : Nat
+  spec : Option VvLazySpec
+  ownerId : Nat
+  deriving DecidableEq
+
+/-- `VerifiedCache` map value storing backing `entryRaw` in the VALUE (never as a map key)
+    together with the decoded `entryPayLen`/`entryFooterOff` and verified block bitmap `bm`. -/
+structure VvEntry where
+  entryRaw : VvBacking
+  entryPayLen : Nat
+  entryFooterOff : Nat
+  bm : Nat → Bool
+
+/-- Owner-bound opaque `VerifiedCache` (`vv-cache-new ownerId`). -/
+structure VvCache where
+  ownerId : Nat
+  nextGenTag : Nat
+  entries : List (VvSegId × VvEntry)
+
+def vvCacheNew (ownerId : Nat) : VvCache := ⟨ownerId, 1, []⟩
+
+def vvLookup (entries : List (VvSegId × VvEntry)) (id : VvSegId) : Option VvEntry :=
+  match entries with
+  | [] => none
+  | (k, v) :: rest => if k == id then some v else vvLookup rest id
+
+def vvUpsert (entries : List (VvSegId × VvEntry)) (id : VvSegId) (e : VvEntry) :
+    List (VvSegId × VvEntry) :=
+  (id, e) :: entries
+
+def vvEvictSegKey (entries : List (VvSegId × VvEntry)) (segKey : Nat) :
+    List (VvSegId × VvEntry) :=
+  entries.filter (fun p => p.1.segKey != segKey)
+
+/-- Upfront full-segment `ADMS v1` verification against the decoded 4-byte trailer at `n - 4`
+    (zero caller-selected CRC oracle!). -/
+def VvEagerV1Valid (crcBytes : List UInt8 → Nat) (expManifestCrc : Option Nat)
+    (bytes : List UInt8) (payLen : Nat) : Prop :=
+  84 ≤ bytes.length ∧
+  payLen + 84 = bytes.length ∧
+  payLen ≤ ADMS_V2_MAX_PAYLOAD ∧
+  readU32Val bytes 0 = ADMS_MAGIC_LE ∧
+  readU32Val bytes 4 = 1 ∧
+  crcBytes (sliceBytes bytes 0 (bytes.length - 4)) = readU32Val bytes (bytes.length - 4) ∧
+  (∀ want, expManifestCrc = some want → readU32Val bytes (bytes.length - 4) = want)
+
+/-- Upfront full-segment `ADMS v2` verification: `decAdmsV2Segment` succeeded against the manifest
+    CRC AND every block `b < m.nBlocks` matched its decoded `ADMB` footer word `admsV2FooterBlockCrc`! -/
+def VvEagerV2Valid (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat)
+    (expManifestCrc : Option Nat) (bytes : List UInt8) (payLen : Nat) : Prop :=
+  ∃ m, (decAdmsV2Segment crcChain expManifestCrc bytes).1 = some m ∧
+    m.payLen = payLen ∧
+    ∀ b, b < m.nBlocks →
+      let blkOff := b * ADMS_V2_BLOCK_SIZE
+      let blkLen := min ADMS_V2_BLOCK_SIZE (payLen - blkOff)
+      crcBytes (sliceBytes bytes (80 + blkOff) blkLen) = admsV2FooterBlockCrc bytes m.footerOff b
+
+/-- Joint executable `vv-open-lazy`: decodes `raw.bytes` with `decAdmsV2Segment` against
+    `manifestCrc`, mints a fresh `VvSegId` with `c.nextGenTag`, and returns BOTH the lazy
+    `VvView` AND the updated `VvCache` (with all bitmap bits initialized to `false`). -/
+def vvOpenLazy (crcChain : List UInt8 → List UInt8 → Nat) (c : VvCache)
+    (segKey manifestCrc : Nat) (raw : VvBacking) : Option (VvView × VvCache) :=
+  match (decAdmsV2Segment crcChain (some manifestCrc) raw.bytes).1 with
+  | none => none
+  | some m =>
+    let id : VvSegId := ⟨c.ownerId, segKey, m.metaCrc, c.nextGenTag⟩
+    let v : VvView := ⟨raw, m.payLen, some ⟨id, m.nBlocks, m.footerOff⟩, c.ownerId⟩
+    let c' : VvCache :=
+      ⟨c.ownerId, c.nextGenTag + 1,
+       vvUpsert c.entries id ⟨raw, m.payLen, m.footerOff, fun _ => false⟩⟩
+    some (v, c')
+
+/-- Verify and record every block `b ∈ [bCur, bHi]` against its decoded `ADMB` footer word. -/
+def vvEnsureBlocks (crcBytes : List UInt8 → Nat) (raw : VvBacking) (payLen footerOff : Nat)
+    (bm : Nat → Bool) (bCur bHi : Nat) : Option (Nat → Bool) :=
+  if hle : bCur ≤ bHi then
+    if bm bCur then
+      vvEnsureBlocks crcBytes raw payLen footerOff bm (bCur + 1) bHi
+    else
+      let blkOff := bCur * ADMS_V2_BLOCK_SIZE
+      let blkLen := min ADMS_V2_BLOCK_SIZE (payLen - blkOff)
+      if crcBytes (sliceBytes raw.bytes (80 + blkOff) blkLen) ==
+         admsV2FooterBlockCrc raw.bytes footerOff bCur then
+        let bm1 : Nat → Bool := fun k => if k == bCur then true else bm k
+        vvEnsureBlocks crcBytes raw payLen footerOff bm1 (bCur + 1) bHi
+      else
+        none
+  else
+    some bm
+termination_by bHi + 1 - bCur
+decreasing_by all_goals omega
+
+/-- Executable `vblk-ensure-range`: enforces empty/OOB precheck FIRST, checks `v.ownerId == c.ownerId`
+    and identity-only `e.entryRaw == v.raw`, and verifies every uncached block `b ∈ [bLo, bHi]`
+    against its decoded `ADMB` footer CRC word. -/
+def vvEnsureRange (crcBytes : List UInt8 → Nat) (v : VvView) (c : VvCache) (off len : Nat) :
+    Option VvCache :=
+  if off + len > v.payLen then
+    none
+  else if len == 0 then
+    some c
+  else
+    match v.spec with
+    | none => some c
+    | some sp =>
+      if v.ownerId != c.ownerId then
+        none
+      else
+        match vvLookup c.entries sp.segId with
+        | none => none
+        | some e =>
+          if e.entryRaw != v.raw || e.entryPayLen != v.payLen || e.entryFooterOff != sp.footerOff then
+            none
+          else
+            let bLo := off / ADMS_V2_BLOCK_SIZE
+            let bHi := (off + len - 1) / ADMS_V2_BLOCK_SIZE
+            match vvEnsureBlocks crcBytes e.entryRaw e.entryPayLen e.entryFooterOff e.bm bLo bHi with
+            | none => none
+            | some bm' =>
+              some ⟨c.ownerId, c.nextGenTag, vvUpsert c.entries sp.segId { e with bm := bm' }⟩
+
+/-- Executable verified byte-slice reader (`vv-read-slice`): dominates every read through `vvEnsureRange`. -/
+def vvReadSlice (crcBytes : List UInt8 → Nat) (v : VvView) (c : VvCache) (off len : Nat) :
+    Option (List UInt8 × VvCache) :=
+  match vvEnsureRange crcBytes v c off len with
+  | none => none
+  | some c' => some (sliceBytes v.raw.bytes (80 + off) len, c')
+
+/-- Sole minting rules for `VerifiedView` (bound strictly to byte-level v1/v2 decode; NO `vv-from-eager`). -/
+inductive VvViewMinted (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat) :
+    VvView → Prop where
+  | open_eager_v1 (raw : VvBacking) (payLen : Nat) (expManifestCrc : Option Nat)
+      (hVer : VvEagerV1Valid crcBytes expManifestCrc raw.bytes payLen) :
+      VvViewMinted crcBytes crcChain ⟨raw, payLen, none, 0⟩
+  | open_eager_v2 (raw : VvBacking) (payLen : Nat) (expManifestCrc : Option Nat)
+      (hVer : VvEagerV2Valid crcBytes crcChain expManifestCrc raw.bytes payLen) :
+      VvViewMinted crcBytes crcChain ⟨raw, payLen, none, 0⟩
+  | open_lazy (c : VvCache) (segKey manifestCrc : Nat) (raw : VvBacking) (v : VvView) (c' : VvCache)
+      (hOpen : vvOpenLazy crcChain c segKey manifestCrc raw = some (v, c')) :
+      VvViewMinted crcBytes crcChain v
+
+/-- Tree-shaped reachability relation over arbitrary (including forked/branched) immutable `VerifiedCache`
+    histories derived solely via `vvCacheNew`, `vvOpenLazy`, `vvEnsureRange`, and `vvEvictSegKey`. -/
+inductive VvCacheReach (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat) :
+    VvCache → Prop where
+  | cache_new (ownerId : Nat) :
+      VvCacheReach crcBytes crcChain (vvCacheNew ownerId)
+  | open_lazy (c : VvCache) (segKey manifestCrc : Nat) (raw : VvBacking) (v : VvView) (c' : VvCache)
+      (hReach : VvCacheReach crcBytes crcChain c)
+      (hOpen : vvOpenLazy crcChain c segKey manifestCrc raw = some (v, c')) :
+      VvCacheReach crcBytes crcChain c'
+  | ensure_range (c : VvCache) (v : VvView) (off len : Nat) (c' : VvCache)
+      (hReach : VvCacheReach crcBytes crcChain c)
+      (hEns : vvEnsureRange crcBytes v c off len = some c') :
+      VvCacheReach crcBytes crcChain c'
+  | evict_key (c : VvCache) (segKey : Nat)
+      (hReach : VvCacheReach crcBytes crcChain c) :
+      VvCacheReach crcBytes crcChain ⟨c.ownerId, c.nextGenTag, vvEvictSegKey c.entries segKey⟩
+
+private def vvBmValid (crcBytes : List UInt8 → Nat) (raw : VvBacking) (payLen footerOff : Nat)
+    (bm : Nat → Bool) : Prop :=
+  ∀ b, bm b = true →
+    b < admsV2NumBlocks payLen ∧
+    crcBytes (sliceBytes raw.bytes (80 + b * ADMS_V2_BLOCK_SIZE)
+      (min ADMS_V2_BLOCK_SIZE (payLen - b * ADMS_V2_BLOCK_SIZE))) =
+      admsV2FooterBlockCrc raw.bytes footerOff b
+
+private def vvCacheEntryInv (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat)
+    (c : VvCache) : Prop :=
+  ∀ id e, vvLookup c.entries id = some e →
+    id.ownerId = c.ownerId ∧
+    id.genTag < c.nextGenTag ∧
+    (∃ m, (decAdmsV2Segment crcChain (some id.metaCrc) e.entryRaw.bytes).1 = some m ∧
+      m.payLen = e.entryPayLen ∧ m.footerOff = e.entryFooterOff ∧ m.metaCrc = id.metaCrc) ∧
+    vvBmValid crcBytes e.entryRaw e.entryPayLen e.entryFooterOff e.bm
+
+private theorem vvEnsureBlocks_sound (crcBytes : List UInt8 → Nat) (raw : VvBacking)
+    (payLen footerOff bHi : Nat)
+    (hbHiLt : bHi < admsV2NumBlocks payLen) :
+    ∀ (rem bCur : Nat) (bm bm' : Nat → Bool),
+      bHi + 1 - bCur = rem →
+      vvBmValid crcBytes raw payLen footerOff bm →
+      vvEnsureBlocks crcBytes raw payLen footerOff bm bCur bHi = some bm' →
+      vvBmValid crcBytes raw payLen footerOff bm' ∧
+      (∀ k, bm k = true → bm' k = true) ∧
+      (∀ k, bCur ≤ k → k ≤ bHi → bm' k = true) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro bCur bm bm' hrem hInv hEq
+    have hgt : ¬ (bCur ≤ bHi) := by omega
+    unfold vvEnsureBlocks at hEq
+    simp only [hgt, ↓reduceDIte] at hEq
+    injection hEq with hbm; subst hbm
+    exact ⟨hInv, fun _ h => h, fun k hk1 hk2 => by omega⟩
+  | succ m ih =>
+    intro bCur bm bm' hrem hInv hEq
+    have hle : bCur ≤ bHi := by omega
+    unfold vvEnsureBlocks at hEq
+    simp only [hle, ↓reduceDIte] at hEq
+    by_cases hbm : bm bCur = true
+    · simp only [hbm, ↓reduceIte] at hEq
+      have ⟨h1, h2, h3⟩ := ih (bCur + 1) bm bm' (by omega) hInv hEq
+      refine ⟨h1, h2, fun k hk1 hk2 => ?_⟩
+      by_cases hke : k = bCur
+      · rw [hke]; exact h2 bCur hbm
+      · exact h3 k (by omega) hk2
+    · simp only [hbm, Bool.false_eq_true, ↓reduceIte] at hEq
+      split at hEq
+      · rename_i hCrc
+        have hCrcEq : crcBytes (sliceBytes raw.bytes (80 + bCur * ADMS_V2_BLOCK_SIZE)
+            (min ADMS_V2_BLOCK_SIZE (payLen - bCur * ADMS_V2_BLOCK_SIZE))) =
+            admsV2FooterBlockCrc raw.bytes footerOff bCur := by simpa using hCrc
+        let bm1 : Nat → Bool := fun k => if k == bCur then true else bm k
+        have hInv1 : vvBmValid crcBytes raw payLen footerOff bm1 := by
+          intro k hk
+          dsimp only [bm1] at hk
+          by_cases hkb : (k == bCur) = true
+          · have hke : k = bCur := by simpa using hkb
+            rw [hke]; exact ⟨by omega, hCrcEq⟩
+          · simp only [hkb, Bool.false_eq_true, ↓reduceIte] at hk
+            exact hInv k hk
+        have ⟨h1, h2, h3⟩ := ih (bCur + 1) bm1 bm' (by omega) hInv1 hEq
+        refine ⟨h1, fun k hk => ?_, fun k hk1 hk2 => ?_⟩
+        · apply h2 k
+          dsimp only [bm1]
+          split
+          · rfl
+          · exact hk
+        · by_cases hke : k = bCur
+          · rw [hke]; exact h2 bCur (by simp [bm1])
+          · exact h3 k (by omega) hk2
+      · cases hEq
+
+private theorem vvLookup_evict_sub (entries : List (VvSegId × VvEntry)) (segKey : Nat)
+    (id : VvSegId) (e : VvEntry)
+    (h : vvLookup (vvEvictSegKey entries segKey) id = some e) :
+    vvLookup entries id = some e := by
+  induction entries with
+  | nil => simp [vvEvictSegKey, vvLookup] at h
+  | cons p rest ih =>
+    rcases p with ⟨k, v⟩
+    unfold vvEvictSegKey at h
+    simp only [List.filter_cons] at h
+    by_cases hkeep : (k.segKey != segKey) = true
+    · simp only [hkeep, ↓reduceIte, vvLookup] at h
+      unfold vvLookup
+      by_cases hki : (k == id) = true
+      · simp only [hki, ↓reduceIte] at h ⊢; exact h
+      · simp only [hki, Bool.false_eq_true, ↓reduceIte] at h ⊢; exact ih h
+    · simp only [hkeep, Bool.false_eq_true, ↓reduceIte] at h
+      have hsub := ih h
+      unfold vvLookup
+      by_cases hki : (k == id) = true
+      · exfalso
+        have hkEq : k = id := by simpa using hki
+        subst hkEq
+        have hsegEq : k.segKey = segKey := by
+          simp only [bne_iff_ne, ne_eq] at hkeep
+          cases Decidable.em (k.segKey = segKey) with
+          | inl he => exact he
+          | inr hne => exact False.elim (hkeep hne)
+        have hno : ∀ xs : List (VvSegId × VvEntry),
+            vvLookup (xs.filter (fun p => p.1.segKey != segKey)) k = none := by
+          intro xs; induction xs with
+          | nil => rfl
+          | cons q qs ihq =>
+            simp only [List.filter_cons]
+            split
+            · rename_i hq
+              unfold vvLookup
+              have hne : (q.1 == k) = false := by
+                cases hqk : (q.1 == k)
+                · rfl
+                · have hqeq : q.1 = k := by simpa using hqk
+                  rw [hqeq, hsegEq] at hq; simp at hq
+              simp only [hne, Bool.false_eq_true, ↓reduceIte]; exact ihq
+            · exact ihq
+        rw [hno rest] at h; cases h
+      · simp only [hki, Bool.false_eq_true, ↓reduceIte]; exact hsub
+
+private theorem vvCacheReach_inv {crcBytes : List UInt8 → Nat}
+    {crcChain : List UInt8 → List UInt8 → Nat} {c : VvCache}
+    (h : VvCacheReach crcBytes crcChain c) : vvCacheEntryInv crcBytes crcChain c := by
+  induction h with
+  | cache_new ownerId =>
+    intro id e hl; simp [vvCacheNew, vvLookup] at hl
+  | open_lazy c segKey manifestCrc raw v c' _ hOpen ih =>
+    unfold vvOpenLazy at hOpen
+    cases hDec : (decAdmsV2Segment crcChain (some manifestCrc) raw.bytes).1 with
+    | none => rw [hDec] at hOpen; cases hOpen
+    | some m =>
+      rw [hDec] at hOpen
+      injection hOpen with hPair
+      have hc' : c' = ⟨c.ownerId, c.nextGenTag + 1,
+          vvUpsert c.entries ⟨c.ownerId, segKey, m.metaCrc, c.nextGenTag⟩
+            ⟨raw, m.payLen, m.footerOff, fun _ => false⟩⟩ := (congrArg Prod.snd hPair).symm
+      have hm := (p5_adms_v2_segment_decoder_safe crcChain (some manifestCrc) raw.bytes).2.1 m hDec
+      have hCrcEq : m.metaCrc = manifestCrc := hm.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 manifestCrc rfl
+      rw [hc']
+      intro id e hl
+      dsimp only [vvUpsert, vvLookup] at hl
+      by_cases heq : (⟨c.ownerId, segKey, m.metaCrc, c.nextGenTag⟩ == id) = true
+      · simp only [heq, ↓reduceIte] at hl
+        injection hl with he; subst he
+        have hid : id = ⟨c.ownerId, segKey, m.metaCrc, c.nextGenTag⟩ := (by simpa using heq : _ = id).symm
+        rw [hid]
+        refine ⟨rfl, by dsimp only; omega, ⟨m, ?_, rfl, rfl, rfl⟩, fun _ hbm => by cases hbm⟩
+        dsimp only; rw [hCrcEq]; exact hDec
+      · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hl
+        have ⟨h1, h2, h3, h4⟩ := ih id e hl
+        exact ⟨h1, by dsimp only; omega, h3, h4⟩
+  | ensure_range c v off len c' _ hEns ih =>
+    unfold vvEnsureRange at hEns
+    by_cases hgt : off + len > v.payLen
+    · simp only [hgt, ↓reduceIte] at hEns; cases hEns
+    · simp only [hgt, ↓reduceIte] at hEns
+      by_cases hlen0 : (len == 0) = true
+      · simp only [hlen0, ↓reduceIte] at hEns
+        injection hEns with heq; subst heq; exact ih
+      · simp only [hlen0, Bool.false_eq_true, ↓reduceIte] at hEns
+        cases hSpec : v.spec with
+        | none =>
+          rw [hSpec] at hEns; injection hEns with heq; subst heq; exact ih
+        | some sp =>
+          rw [hSpec] at hEns
+          by_cases hOwn : (v.ownerId != c.ownerId) = true
+          · simp only [hOwn, ↓reduceIte] at hEns; cases hEns
+          · simp only [hOwn, Bool.false_eq_true, ↓reduceIte] at hEns
+            cases hLook : vvLookup c.entries sp.segId with
+            | none => rw [hLook] at hEns; cases hEns
+            | some e0 =>
+              rw [hLook] at hEns
+              by_cases hBadM : (e0.entryRaw != v.raw || e0.entryPayLen != v.payLen || e0.entryFooterOff != sp.footerOff) = true
+              · simp only [hBadM, ↓reduceIte] at hEns; cases hEns
+              · simp only [hBadM, Bool.false_eq_true, ↓reduceIte] at hEns
+                have hPayV : e0.entryPayLen = v.payLen := by
+                  cases Decidable.em (e0.entryPayLen = v.payLen) with
+                  | inl h => exact h
+                  | inr h => exact False.elim (hBadM (by simp [bne_iff_ne, h]))
+                have hLenPos : 1 ≤ len := by
+                  have : len ≠ 0 := by intro hc; exact hlen0 (by simp [hc])
+                  omega
+                have ⟨h1, h2, ⟨m, hDec, hPayEq, hFootEq, hCrcEq⟩, hBm0⟩ := ih sp.segId e0 hLook
+                have hCov := adms_v2_block_range_cover_sound crcChain (some sp.segId.metaCrc)
+                  e0.entryRaw.bytes m hDec off len hLenPos (by omega)
+                have hNBlkEq : m.nBlocks = admsV2NumBlocks e0.entryPayLen := by
+                  have hm := (p5_adms_v2_segment_decoder_safe crcChain (some sp.segId.metaCrc) e0.entryRaw.bytes).2.1 m hDec
+                  rw [← hPayEq]; exact hm.2.2.2.2.2.2.2.2.2.2.1
+                cases hBlk : vvEnsureBlocks crcBytes e0.entryRaw e0.entryPayLen e0.entryFooterOff e0.bm
+                    (off / ADMS_V2_BLOCK_SIZE) ((off + len - 1) / ADMS_V2_BLOCK_SIZE) with
+                | none => rw [hBlk] at hEns; cases hEns
+                | some bm' =>
+                  rw [hBlk] at hEns
+                  injection hEns with hc'; subst hc'
+                  have hSnd := vvEnsureBlocks_sound crcBytes e0.entryRaw e0.entryPayLen e0.entryFooterOff
+                    ((off + len - 1) / ADMS_V2_BLOCK_SIZE) (by rw [← hNBlkEq]; exact hCov.2.1)
+                    ((off + len - 1) / ADMS_V2_BLOCK_SIZE + 1 - off / ADMS_V2_BLOCK_SIZE)
+                    (off / ADMS_V2_BLOCK_SIZE) e0.bm bm' rfl hBm0 hBlk
+                  intro id e hl
+                  dsimp only [vvUpsert, vvLookup] at hl
+                  by_cases heq : (sp.segId == id) = true
+                  · simp only [heq, ↓reduceIte] at hl
+                    injection hl with he; subst he
+                    have hid : id = sp.segId := (by simpa using heq : sp.segId = id).symm
+                    rw [hid]
+                    exact ⟨h1, h2, ⟨m, hDec, hPayEq, hFootEq, hCrcEq⟩, hSnd.1⟩
+                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hl
+                    exact ih id e hl
+  | evict_key c segKey _ ih =>
+    intro id e hl
+    exact ih id e (vvLookup_evict_sub c.entries segKey id e hl)
+
+/-- R2-P2 Theorem 5: Joint byte-level `VerifiedView` & `VerifiedCache` read domination:
+    (a) every eager (`open_eager_v1` / `open_eager_v2`, zero caller-selected CRC oracle!) read stays
+        within `[80, 80 + payLen)` of bytes whose whole-body v1 trailer OR all-block v2 `ADMB`
+        footer CRCs matched upfront;
+    (b) for ANY reachable (including arbitrarily forked) `VerifiedCache` and lazy `VerifiedView`,
+        every non-empty `vvReadSlice` returns a reachable `c'`, enforces `v.ownerId = c.ownerId`
+        and identity-only `e'.entryRaw = v.raw`, and guarantees every byte `p ∈ [off, off + len)`
+        lies in a block `b < sp.nBlocks` with `e'.bm b = true` whose actual bytes matched the
+        decoded `ADMB` footer word `admsV2FooterBlockCrc v.raw.bytes sp.footerOff b`;
+    (c1) cross-owner caches are always rejected (`none`);
+    (c2) sequential `vvOpenLazy` calls with identical `(segKey, manifestCrc)` mint distinct `genTag`s;
+    (c3) forked-cache non-aliasing derived strictly from REACHABLE cache histories (`c0 → cGood0 → cGood1`
+         and `c0 → cBad0` with `rawGood ≠ rawBad` minting the EXACT SAME `VvSegId`): verifying blocks
+         on `rawGood` produces a reachable `cGood1` that ALWAYS rejects non-empty reads on `vBad`!
+    (d) empty spans return `([], c)` and OOB spans return `none`. -/
+theorem adms_v2_verified_view_read_domination
+    (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat) :
+    -- (a) Eager domination (strictly bound to v1 trailer or all-block v2 ADMB footer!)
+    (∀ (v : VvView) (c : VvCache) (off len : Nat) (out : List UInt8) (c' : VvCache),
+      VvViewMinted crcBytes crcChain v → v.spec = none →
+      vvReadSlice crcBytes v c off len = some (out, c') →
+      c' = c ∧ out = sliceBytes v.raw.bytes (80 + off) len ∧
+      off + len ≤ v.payLen ∧
+      80 + v.payLen + 4 ≤ v.raw.bytes.length ∧
+      ((∃ expCrc, VvEagerV1Valid crcBytes expCrc v.raw.bytes v.payLen) ∨
+       (∃ expCrc, VvEagerV2Valid crcBytes crcChain expCrc v.raw.bytes v.payLen))) ∧
+    -- (b) Lazy read domination over arbitrary (incl. forked) reachable VerifiedCache states
+    (∀ (v : VvView) (sp : VvLazySpec) (c : VvCache) (off len : Nat) (out : List UInt8) (c' : VvCache),
+      VvViewMinted crcBytes crcChain v → v.spec = some sp →
+      VvCacheReach crcBytes crcChain c →
+      1 ≤ len →
+      vvReadSlice crcBytes v c off len = some (out, c') →
+      VvCacheReach crcBytes crcChain c' ∧
+      out = sliceBytes v.raw.bytes (80 + off) len ∧
+      v.ownerId = c.ownerId ∧
+      (∃ e', vvLookup c'.entries sp.segId = some e' ∧ e'.entryRaw = v.raw ∧
+        ∀ p, off ≤ p → p < off + len →
+          let b := p / ADMS_V2_BLOCK_SIZE
+          let blkOff := b * ADMS_V2_BLOCK_SIZE
+          let blkLen := min ADMS_V2_BLOCK_SIZE (v.payLen - blkOff)
+          b < sp.nBlocks ∧
+          e'.bm b = true ∧
+          crcBytes (sliceBytes v.raw.bytes (80 + blkOff) blkLen) =
+            admsV2FooterBlockCrc v.raw.bytes sp.footerOff b)) ∧
+    -- (c1) Cross-owner cache rejection
+    (∀ (v : VvView) (sp : VvLazySpec) (c : VvCache) (off len : Nat),
+      v.spec = some sp → v.ownerId ≠ c.ownerId → 1 ≤ len →
+      vvReadSlice crcBytes v c off len = none) ∧
+    -- (c2) Sequential opens with identical (segKey, manifestCrc) mint distinct genTags
+    (∀ (c0 : VvCache) (segKey manifestCrc : Nat) (raw1 raw2 : VvBacking)
+       (v1 v2 : VvView) (c1 c2 : VvCache) (sp1 sp2 : VvLazySpec),
+      vvOpenLazy crcChain c0 segKey manifestCrc raw1 = some (v1, c1) →
+      vvOpenLazy crcChain c1 segKey manifestCrc raw2 = some (v2, c2) →
+      v1.spec = some sp1 → v2.spec = some sp2 →
+      sp1.segId ≠ sp2.segId) ∧
+    -- (c3) Forked-cache non-aliasing strictly over REACHABLE caches!
+    (∀ (c0 : VvCache) (segKey manifestCrc off0 len0 off len : Nat)
+       (rawGood rawBad : VvBacking) (vGood vBad : VvView) (cGood0 cGood1 cBad0 : VvCache)
+       (spGood spBad : VvLazySpec),
+      VvCacheReach crcBytes crcChain c0 →
+      rawGood ≠ rawBad →
+      1 ≤ len →
+      vvOpenLazy crcChain c0 segKey manifestCrc rawGood = some (vGood, cGood0) →
+      vvOpenLazy crcChain c0 segKey manifestCrc rawBad = some (vBad, cBad0) →
+      vvEnsureRange crcBytes vGood cGood0 off0 len0 = some cGood1 →
+      vGood.spec = some spGood → vBad.spec = some spBad →
+      VvCacheReach crcBytes crcChain cGood1 ∧
+      VvCacheReach crcBytes crcChain cBad0 ∧
+      spGood.segId = spBad.segId ∧
+      vvReadSlice crcBytes vBad cGood1 off len = none) ∧
+    -- (d) Empty and invalid span prechecks
+    (∀ (v : VvView) (c : VvCache) (off len : Nat),
+      (off ≤ v.payLen → vvReadSlice crcBytes v c off 0 = some ([], c)) ∧
+      (off + len > v.payLen → vvReadSlice crcBytes v c off len = none)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro v c off len out c' hMint hSpec hRead
+    unfold vvReadSlice at hRead
+    cases hEns : vvEnsureRange crcBytes v c off len with
+    | none => rw [hEns] at hRead; cases hRead
+    | some c1 =>
+      rw [hEns] at hRead; injection hRead with hP
+      have hout : out = sliceBytes v.raw.bytes (80 + off) len := (congrArg Prod.fst hP).symm
+      have hc1Eq : c' = c1 := (congrArg Prod.snd hP).symm
+      subst hc1Eq
+      unfold vvEnsureRange at hEns
+      have hSpanLe : off + len ≤ v.payLen ∧ c' = c := by
+        by_cases hgt : off + len > v.payLen
+        · simp only [hgt, ↓reduceIte] at hEns; cases hEns
+        · simp only [hgt, ↓reduceIte] at hEns
+          by_cases hlen0 : (len == 0) = true
+          · simp only [hlen0, ↓reduceIte] at hEns
+            injection hEns with hcc; exact ⟨by omega, hcc.symm⟩
+          · simp only [hlen0, Bool.false_eq_true, ↓reduceIte, hSpec] at hEns
+            injection hEns with hcc; exact ⟨by omega, hcc.symm⟩
+      cases hMint with
+      | open_eager_v1 raw payLen expCrc hVer =>
+        have hLen : payLen + 84 = raw.bytes.length := hVer.2.1
+        dsimp only
+        exact ⟨hSpanLe.2, hout, hSpanLe.1, by omega, Or.inl ⟨expCrc, hVer⟩⟩
+      | open_eager_v2 raw payLen expCrc hVer =>
+        rcases hVer with ⟨m, hDec, hPayEq, hBlks⟩
+        have hm := (p5_adms_v2_segment_decoder_safe crcChain expCrc raw.bytes).2.1 m hDec
+        have hFile : 100 + m.payLen + 4 * m.nBlocks = raw.bytes.length := hm.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        dsimp only
+        exact ⟨hSpanLe.2, hout, hSpanLe.1, by omega, Or.inr ⟨expCrc, ⟨m, hDec, hPayEq, hBlks⟩⟩⟩
+      | open_lazy c0 segKey mCrc raw v0 c0' hOpen =>
+        unfold vvOpenLazy at hOpen
+        cases hDec : (decAdmsV2Segment crcChain (some mCrc) raw.bytes).1 with
+        | none => rw [hDec] at hOpen; cases hOpen
+        | some m =>
+          rw [hDec] at hOpen; injection hOpen with hP0
+          have hv0 := congrArg Prod.fst hP0; subst hv0; cases hSpec
+  · intro v sp c off len out c' hMint hSpec hReach hLenPos hRead
+    unfold vvReadSlice at hRead
+    cases hEns : vvEnsureRange crcBytes v c off len with
+    | none => rw [hEns] at hRead; cases hRead
+    | some c1 =>
+      rw [hEns] at hRead
+      injection hRead with hP
+      have hout : out = sliceBytes v.raw.bytes (80 + off) len := (congrArg Prod.fst hP).symm
+      have hc1 : c' = c1 := (congrArg Prod.snd hP).symm
+      subst hc1
+      have hReach' : VvCacheReach crcBytes crcChain c' := VvCacheReach.ensure_range c v off len c' hReach hEns
+      have hNBlkV : sp.nBlocks = admsV2NumBlocks v.payLen := by
+        cases hMint with
+        | open_eager_v1 _ _ _ _ => cases hSpec
+        | open_eager_v2 _ _ _ _ => cases hSpec
+        | open_lazy c0 segKey mCrc raw v0 c0' hOpen =>
+          unfold vvOpenLazy at hOpen
+          cases hDec : (decAdmsV2Segment crcChain (some mCrc) raw.bytes).1 with
+          | none => rw [hDec] at hOpen; cases hOpen
+          | some m =>
+            rw [hDec] at hOpen; injection hOpen with hP0
+            have hv0 : v = ⟨raw, m.payLen, some ⟨⟨c0.ownerId, segKey, m.metaCrc, c0.nextGenTag⟩, m.nBlocks, m.footerOff⟩, c0.ownerId⟩ :=
+              (congrArg Prod.fst hP0).symm
+            rw [hv0] at hSpec ⊢
+            injection hSpec with hsp; subst hsp
+            have hm := (p5_adms_v2_segment_decoder_safe crcChain (some mCrc) raw.bytes).2.1 m hDec
+            exact hm.2.2.2.2.2.2.2.2.2.2.1
+      unfold vvEnsureRange at hEns
+      by_cases hgt : off + len > v.payLen
+      · simp only [hgt, ↓reduceIte] at hEns; cases hEns
+      · simp only [hgt, ↓reduceIte] at hEns
+        have hLenNe0 : (len == 0) = false := by cases h : (len == 0) <;> simp_all
+        simp only [hLenNe0, Bool.false_eq_true, ↓reduceIte, hSpec] at hEns
+        by_cases hOwnNe : (v.ownerId != c.ownerId) = true
+        · simp only [hOwnNe, ↓reduceIte] at hEns; cases hEns
+        · simp only [hOwnNe, Bool.false_eq_true, ↓reduceIte] at hEns
+          have hOwnEq : v.ownerId = c.ownerId := by
+            cases Decidable.em (v.ownerId = c.ownerId) with
+            | inl h => exact h
+            | inr h => exact False.elim (hOwnNe (by simp [bne_iff_ne, h]))
+          cases hLook : vvLookup c.entries sp.segId with
+          | none => rw [hLook] at hEns; cases hEns
+          | some e0 =>
+            rw [hLook] at hEns
+            by_cases hBadM : (e0.entryRaw != v.raw || e0.entryPayLen != v.payLen || e0.entryFooterOff != sp.footerOff) = true
+            · simp only [hBadM, ↓reduceIte] at hEns; cases hEns
+            · simp only [hBadM, Bool.false_eq_true, ↓reduceIte] at hEns
+              have hRawEq : e0.entryRaw = v.raw := by
+                cases Decidable.em (e0.entryRaw = v.raw) with
+                | inl h => exact h | inr h => exact False.elim (hBadM (by simp [bne_iff_ne, h]))
+              have hPayV : e0.entryPayLen = v.payLen := by
+                cases Decidable.em (e0.entryPayLen = v.payLen) with
+                | inl h => exact h | inr h => exact False.elim (hBadM (by simp [bne_iff_ne, h]))
+              have hFootV : e0.entryFooterOff = sp.footerOff := by
+                cases Decidable.em (e0.entryFooterOff = sp.footerOff) with
+                | inl h => exact h | inr h => exact False.elim (hBadM (by simp [bne_iff_ne, h]))
+              have hInv0 := vvCacheReach_inv hReach sp.segId e0 hLook
+              rcases hInv0 with ⟨_, _, ⟨m, hDec, hPayEq, hFootEq, _⟩, hBm0⟩
+              have hCov := adms_v2_block_range_cover_sound crcChain (some sp.segId.metaCrc)
+                e0.entryRaw.bytes m hDec off len hLenPos (by omega)
+              have hNBlkEq : m.nBlocks = admsV2NumBlocks e0.entryPayLen := by
+                have hm := (p5_adms_v2_segment_decoder_safe crcChain (some sp.segId.metaCrc) e0.entryRaw.bytes).2.1 m hDec
+                rw [← hPayEq]; exact hm.2.2.2.2.2.2.2.2.2.2.1
+              cases hBlk : vvEnsureBlocks crcBytes e0.entryRaw e0.entryPayLen e0.entryFooterOff e0.bm
+                  (off / ADMS_V2_BLOCK_SIZE) ((off + len - 1) / ADMS_V2_BLOCK_SIZE) with
+              | none => rw [hBlk] at hEns; cases hEns
+              | some bm' =>
+                rw [hBlk] at hEns; injection hEns with hc1Eq; subst hc1Eq
+                have hSnd := vvEnsureBlocks_sound crcBytes e0.entryRaw e0.entryPayLen e0.entryFooterOff
+                  ((off + len - 1) / ADMS_V2_BLOCK_SIZE) (by rw [← hNBlkEq]; exact hCov.2.1)
+                  ((off + len - 1) / ADMS_V2_BLOCK_SIZE + 1 - off / ADMS_V2_BLOCK_SIZE)
+                  (off / ADMS_V2_BLOCK_SIZE) e0.bm bm' rfl hBm0 hBlk
+                refine ⟨hReach', hout, hOwnEq, { e0 with bm := bm' }, ?_, hRawEq, fun p hp1 hp2 => ?_⟩
+                · dsimp only [vvUpsert, vvLookup]; simp only [beq_self_eq_true, ↓reduceIte]
+                · have hInRange : off / ADMS_V2_BLOCK_SIZE ≤ p / ADMS_V2_BLOCK_SIZE ∧
+                                  p / ADMS_V2_BLOCK_SIZE ≤ (off + len - 1) / ADMS_V2_BLOCK_SIZE := by
+                    unfold ADMS_V2_BLOCK_SIZE; omega
+                  have hBit : bm' (p / ADMS_V2_BLOCK_SIZE) = true := hSnd.2.2 _ hInRange.1 hInRange.2
+                  have ⟨hBLt, hBCrc⟩ := hSnd.1 _ hBit
+                  rw [hNBlkV, ← hPayV]
+                  refine ⟨hBLt, hBit, ?_⟩
+                  rw [← hRawEq, ← hFootV]; exact hBCrc
+  · intro v sp c off len hSpec hNe hLenPos
+    unfold vvReadSlice vvEnsureRange
+    by_cases hgt : off + len > v.payLen
+    · simp only [hgt, ↓reduceIte]
+    · have hLenNe0 : (len == 0) = false := by cases h : (len == 0) <;> simp_all
+      have hBne : (v.ownerId != c.ownerId) = true := by simp [bne_iff_ne, hNe]
+      simp only [hgt, ↓reduceIte, hLenNe0, Bool.false_eq_true, hSpec, hBne]
+  · intro c0 segKey manifestCrc raw1 raw2 v1 v2 c1 c2 sp1 sp2 hO1 hO2 hS1 hS2
+    unfold vvOpenLazy at hO1 hO2
+    cases hD1 : (decAdmsV2Segment crcChain (some manifestCrc) raw1.bytes).1 with
+    | none => rw [hD1] at hO1; cases hO1
+    | some m1 =>
+      rw [hD1] at hO1; injection hO1 with hP1
+      have hv1 : v1 = ⟨raw1, m1.payLen, some ⟨⟨c0.ownerId, segKey, m1.metaCrc, c0.nextGenTag⟩, m1.nBlocks, m1.footerOff⟩, c0.ownerId⟩ :=
+        (congrArg Prod.fst hP1).symm
+      have hc1 : c1 = ⟨c0.ownerId, c0.nextGenTag + 1,
+          vvUpsert c0.entries ⟨c0.ownerId, segKey, m1.metaCrc, c0.nextGenTag⟩ ⟨raw1, m1.payLen, m1.footerOff, fun _ => false⟩⟩ :=
+        (congrArg Prod.snd hP1).symm
+      rw [hv1] at hS1; injection hS1 with hsp1; subst hsp1
+      subst hc1
+      cases hD2 : (decAdmsV2Segment crcChain (some manifestCrc) raw2.bytes).1 with
+      | none => rw [hD2] at hO2; cases hO2
+      | some m2 =>
+        rw [hD2] at hO2; injection hO2 with hP2
+        have hv2 : v2 = ⟨raw2, m2.payLen, some ⟨⟨c0.ownerId, segKey, m2.metaCrc, c0.nextGenTag + 1⟩, m2.nBlocks, m2.footerOff⟩, c0.ownerId⟩ :=
+          (congrArg Prod.fst hP2).symm
+        rw [hv2] at hS2; injection hS2 with hsp2; subst hsp2
+        intro hEq; injection hEq with _ _ _ hGen; omega
+  · intro c0 segKey manifestCrc off0 len0 off len rawGood rawBad vGood vBad cGood0 cGood1 cBad0
+          spGood spBad hReach0 hRawNe hLenPos hOG hOB hEnsG hSG hSB
+    have hRG0 : VvCacheReach crcBytes crcChain cGood0 := VvCacheReach.open_lazy c0 segKey manifestCrc rawGood vGood cGood0 hReach0 hOG
+    have hRG1 : VvCacheReach crcBytes crcChain cGood1 := VvCacheReach.ensure_range cGood0 vGood off0 len0 cGood1 hRG0 hEnsG
+    have hRB0 : VvCacheReach crcBytes crcChain cBad0 := VvCacheReach.open_lazy c0 segKey manifestCrc rawBad vBad cBad0 hReach0 hOB
+    unfold vvOpenLazy at hOG hOB
+    cases hDG : (decAdmsV2Segment crcChain (some manifestCrc) rawGood.bytes).1 with
+    | none => rw [hDG] at hOG; cases hOG
+    | some mG =>
+      rw [hDG] at hOG; injection hOG with hPG
+      have hvG : vGood = ⟨rawGood, mG.payLen, some ⟨⟨c0.ownerId, segKey, mG.metaCrc, c0.nextGenTag⟩, mG.nBlocks, mG.footerOff⟩, c0.ownerId⟩ :=
+        (congrArg Prod.fst hPG).symm
+      have hcG0 : cGood0 = ⟨c0.ownerId, c0.nextGenTag + 1,
+          vvUpsert c0.entries ⟨c0.ownerId, segKey, mG.metaCrc, c0.nextGenTag⟩ ⟨rawGood, mG.payLen, mG.footerOff, fun _ => false⟩⟩ :=
+        (congrArg Prod.snd hPG).symm
+      have hmG := (p5_adms_v2_segment_decoder_safe crcChain (some manifestCrc) rawGood.bytes).2.1 mG hDG
+      have hCrcG : mG.metaCrc = manifestCrc := hmG.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 manifestCrc rfl
+      cases hDB : (decAdmsV2Segment crcChain (some manifestCrc) rawBad.bytes).1 with
+      | none => rw [hDB] at hOB; cases hOB
+      | some mB =>
+        rw [hDB] at hOB; injection hOB with hPB
+        have hvB : vBad = ⟨rawBad, mB.payLen, some ⟨⟨c0.ownerId, segKey, mB.metaCrc, c0.nextGenTag⟩, mB.nBlocks, mB.footerOff⟩, c0.ownerId⟩ :=
+          (congrArg Prod.fst hPB).symm
+        have hmB := (p5_adms_v2_segment_decoder_safe crcChain (some manifestCrc) rawBad.bytes).2.1 mB hDB
+        have hCrcB : mB.metaCrc = manifestCrc := hmB.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 manifestCrc rfl
+        rw [hvG] at hSG; injection hSG with hspG; subst hspG
+        rw [hvB] at hSB; injection hSB with hspB; subst hspB
+        have hIdEq : (⟨c0.ownerId, segKey, mG.metaCrc, c0.nextGenTag⟩ : VvSegId) =
+                     ⟨c0.ownerId, segKey, mB.metaCrc, c0.nextGenTag⟩ := by rw [hCrcG, hCrcB]
+        refine ⟨hRG1, hRB0, hIdEq, ?_⟩
+        have hGoodLook : ∃ e1, vvLookup cGood1.entries ⟨c0.ownerId, segKey, mB.metaCrc, c0.nextGenTag⟩ = some e1 ∧
+            e1.entryRaw = rawGood := by
+          rw [← hIdEq]
+          unfold vvEnsureRange at hEnsG
+          subst hvG; subst hcG0
+          dsimp only at hEnsG
+          by_cases hgt0 : off0 + len0 > mG.payLen
+          · simp only [hgt0, ↓reduceIte] at hEnsG; cases hEnsG
+          · simp only [hgt0, ↓reduceIte] at hEnsG
+            by_cases hl0 : (len0 == 0) = true
+            · simp only [hl0, ↓reduceIte] at hEnsG
+              injection hEnsG with hc1; subst hc1
+              refine ⟨⟨rawGood, mG.payLen, mG.footerOff, fun _ => false⟩, ?_, rfl⟩
+              dsimp only [vvUpsert, vvLookup]; simp only [beq_self_eq_true, ↓reduceIte]
+            · simp only [hl0, Bool.false_eq_true, ↓reduceIte, bne_self_eq_false, vvUpsert, vvLookup,
+                         beq_self_eq_true, Bool.or_self] at hEnsG
+              cases hBlks : vvEnsureBlocks crcBytes rawGood mG.payLen mG.footerOff (fun _ => false)
+                  (off0 / ADMS_V2_BLOCK_SIZE) ((off0 + len0 - 1) / ADMS_V2_BLOCK_SIZE) with
+              | none => rw [hBlks] at hEnsG; cases hEnsG
+              | some bm1 =>
+                rw [hBlks] at hEnsG; injection hEnsG with hc1; subst hc1
+                refine ⟨⟨rawGood, mG.payLen, mG.footerOff, bm1⟩, ?_, rfl⟩
+                dsimp only [vvUpsert, vvLookup]; simp only [beq_self_eq_true, ↓reduceIte]
+        rcases hGoodLook with ⟨e1, hLook1, hRaw1⟩
+        unfold vvReadSlice vvEnsureRange
+        rw [hvB]; dsimp only
+        by_cases hgt : off + len > mB.payLen
+        · simp only [hgt, ↓reduceIte]
+        · have hLenNe0 : (len == 0) = false := by cases h : (len == 0) <;> simp_all
+          simp only [hgt, ↓reduceIte, hLenNe0, Bool.false_eq_true]
+          by_cases hOwnNe : (c0.ownerId != cGood1.ownerId) = true
+          · simp only [hOwnNe, ↓reduceIte]
+          · simp only [hOwnNe, Bool.false_eq_true, ↓reduceIte, hLook1]
+            have hBneRaw : (e1.entryRaw != rawBad) = true := by
+              rw [hRaw1]; simp [bne_iff_ne, hRawNe]
+            simp only [hBneRaw, Bool.true_or, ↓reduceIte]
+  · intro v c off len
+    constructor
+    · intro hoff
+      unfold vvReadSlice vvEnsureRange
+      have hNotGt : ¬ (off + 0 > v.payLen) := by omega
+      simp only [hNotGt, ↓reduceIte, beq_self_eq_true, sliceBytes, List.take_zero]
+    · intro hgt
+      unfold vvReadSlice vvEnsureRange
+      simp only [hgt, ↓reduceIte]
+
+-- ---------------------------------------------------------------------------
+-- R2-P2 Theorem 6: Exact Lazy P5 Bisect (Closed Exact + Half-Open Lower)
+-- ---------------------------------------------------------------------------
+
+private theorem nat_log2_step {w : Nat} (hw : 2 ≤ w) : Nat.log2 w = Nat.log2 (w / 2) + 1 := by
+  rw [Nat.log2_def]
+  simp only [hw, ↓reduceIte]
+
+private theorem nat_log2_mono : ∀ (b a : Nat), a ≤ b → Nat.log2 a ≤ Nat.log2 b := by
+  intro b
+  refine Nat.strongRecOn b (fun n ih a hab => ?_)
+  by_cases ha : 2 ≤ a
+  · have hn : 2 ≤ n := by omega
+    rw [nat_log2_step ha, nat_log2_step hn]
+    have hrec := ih (n / 2) (by omega) (a / 2) (by omega)
+    omega
+  · have ha0 : Nat.log2 a = 0 := by rw [Nat.log2_def]; simp only [ha, ↓reduceIte]
+    omega
+
+private theorem nat_log2_half_lt {w w' : Nat} (hw : 2 ≤ w) (hle : w' ≤ w / 2) :
+    Nat.log2 w' + 1 ≤ Nat.log2 w := by
+  rw [nat_log2_step hw]
+  have hm := nat_log2_mono (w / 2) w' hle
+  omega
+
+/-- Outcome of a lazy P5 bisect: `ok` value, or `err` (`CodecBadPayload`). -/
+inductive LazyBisectRes (α : Type) where
+  | ok (v : α)
+  | err
+  deriving DecidableEq
+
+/-- Record of one verified PK read through `vvReadSlice` on the evolving `VerifiedCache`. -/
+structure VerifiedPkRead where
+  idx : Nat
+  op : ReadOp
+  verified : Bool
+  key : Option Int
+  deriving DecidableEq
+
+/-- Record of one visited midpoint pivot check `(loBound, hiBound, mid, mpk)`. -/
+structure LazyPivotRecord where
+  loBound : Option (Nat × Int)
+  hiBound : Option (Nat × Int)
+  mid : Nat
+  mpk : Int
+  deriving DecidableEq
+
+/-- Pure byte-level decoded canonical-i61 key at slot `idx` in `v.raw.bytes`. -/
+def vvPkAt (v : VvView) (pkOff idx : Nat) : Option Int :=
+  decodeI61LE (sliceBytes v.raw.bytes (80 + pkOff + idx * 8) 8)
+
+/-- Traced verified canonical-i61 PK reader: reads `[pkOff + idx * 8, +8)` strictly through
+    `vvReadSlice` on the evolving `VerifiedCache`, threading the updated cache AND recording
+    whether verification passed (`verified = true` iff `vvReadSlice` returned `some`). -/
+def vvReadPk (crcBytes : List UInt8 → Nat) (v : VvView) (c : VvCache) (pkOff idx : Nat) :
+    Option (Int × VvCache) × VerifiedPkRead :=
+  let op : ReadOp := ⟨pkOff + idx * 8, 8⟩
+  match vvReadSlice crcBytes v c (pkOff + idx * 8) 8 with
+  | none => (none, ⟨idx, op, false, none⟩)
+  | some (bs, c') =>
+    match decodeI61LE bs with
+    | none => (none, ⟨idx, op, true, none⟩)
+    | some k => (some (k, c'), ⟨idx, op, true, some k⟩)
+
+private theorem vvReadPk_sound (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat)
+    (v : VvView) (c : VvCache) (pkOff idx : Nat) :
+    let pr := vvReadPk crcBytes v c pkOff idx
+    pr.2.idx = idx ∧
+    pr.2.op = ⟨pkOff + idx * 8, 8⟩ ∧
+    (∀ k, pr.2.key = some k → pr.2.verified = true ∧ vvPkAt v pkOff idx = some k) ∧
+    (∀ k c', pr.1 = some (k, c') →
+      pr.2.verified = true ∧
+      pr.2.key = some k ∧
+      vvPkAt v pkOff idx = some k ∧
+      (VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain c') ∧
+      vvEnsureRange crcBytes v c (pkOff + idx * 8) 8 = some c') := by
+  dsimp only; unfold vvReadPk vvReadSlice
+  cases hEns : vvEnsureRange crcBytes v c (pkOff + idx * 8) 8 with
+  | none =>
+    exact ⟨rfl, rfl, (fun _ h => by cases h), (fun _ _ h => by cases h)⟩
+  | some c2 =>
+    dsimp only
+    have hAssoc : 80 + (pkOff + idx * 8) = 80 + pkOff + idx * 8 := by omega
+    cases hDec : decodeI61LE (sliceBytes v.raw.bytes (80 + (pkOff + idx * 8)) 8) with
+    | none =>
+      exact ⟨rfl, rfl, (fun _ h => by cases h), (fun _ _ h => by cases h)⟩
+    | some k0 =>
+      have hPk : vvPkAt v pkOff idx = some k0 := by
+        unfold vvPkAt; rw [← hAssoc]; exact hDec
+      refine ⟨rfl, rfl, ?_, ?_⟩
+      · intro k hk; injection hk with heq; subst heq; exact ⟨rfl, hPk⟩
+      · intro k c' hSome; injection hSome with hP
+        have hk : k = k0 := (congrArg Prod.fst hP).symm
+        have hc' : c' = c2 := (congrArg Prod.snd hP).symm
+        rw [hk, hc']
+        exact ⟨rfl, rfl, hPk, fun hR => VvCacheReach.ensure_range c v (pkOff + idx * 8) 8 c2 hR hEns, rfl⟩
+
+/-- Trace produced by lazy P5 bisect: result, final threaded `VerifiedCache`, pivot probes,
+    recursive calls, terminal neighbor reads, all verified PK read records, all visited pivot
+    checks, and final saved bounds `(finalLoBound, finalHiBound)`. -/
+structure LazyBisectTrace (α : Type) where
+  res : LazyBisectRes α
+  cache : VvCache
+  probes : Nat
+  calls : Nat
+  nbrReads : Nat
+  reads : List VerifiedPkRead
+  pivots : List LazyPivotRecord
+  finalLoBound : Option (Nat × Int)
+  finalHiBound : Option (Nat × Int)
+
+/-- Check left pivot bound `loBound = some (loIdx, loPk)` against a key `(idx, k)`.
+    Strict `<` whenever `idx > loIdx`, non-strict `≤` if `idx = loIdx`. -/
+def checkLoBound (loBound : Option (Nat × Int)) (idx : Nat) (k : Int) : Bool :=
+  match loBound with
+  | none => true
+  | some (loIdx, loPk) => if idx > loIdx then decide (loPk < k) else decide (loPk ≤ k)
+
+/-- Check right pivot bound `hiBound = some (hiIdx, hiPk)` against a key `(idx, k)`.
+    Strict `<` whenever `idx < hiIdx`, non-strict `≤` if `idx = hiIdx`. -/
+def checkHiBound (hiBound : Option (Nat × Int)) (idx : Nat) (k : Int) : Bool :=
+  match hiBound with
+  | none => true
+  | some (hiIdx, hiPk) => if idx < hiIdx then decide (k < hiPk) else decide (k ≤ hiPk)
+
+/-- Strict pivot check `(!hasLo || loPk < mpk) && (!hasHi || mpk < hiPk)` at every visited midpoint. -/
+def checkPivotBounds (loBound hiBound : Option (Nat × Int)) (mpk : Int) : Bool :=
+  (match loBound with | none => true | some (_, loPk) => decide (loPk < mpk)) &&
+  (match hiBound with | none => true | some (_, hiPk) => decide (mpk < hiPk))
+
+/-- Closed-interval `[lo, hi]` `bsearch-exact-lazy` threading `VerifiedCache` through every
+    `vvReadPk` call, short-circuiting on left-neighbor failure, and reusing returned keys. -/
+def bsearchExactLoop (crcBytes : List UInt8 → Nat) (v : VvView) (pkOff nrows : Nat)
+    (target : Int) (lo hi : Nat) (c : VvCache)
+    (loBound hiBound : Option (Nat × Int)) : LazyBisectTrace (Option Nat) :=
+  if _hle : lo ≤ hi then
+    let mid := lo + (hi - lo) / 2
+    let pMid := vvReadPk crcBytes v c pkOff mid
+    match pMid.1 with
+    | none =>
+      ⟨.err, c, 1, 1, 0, [pMid.2], [], loBound, hiBound⟩
+    | some (mpk, c1) =>
+      let piv : LazyPivotRecord := ⟨loBound, hiBound, mid, mpk⟩
+      if !checkPivotBounds loBound hiBound mpk then
+        ⟨.err, c1, 1, 1, 0, [pMid.2], [piv], loBound, hiBound⟩
+      else if mpk == target then
+        -- Terminal neighbor checks: left first (short-circuit on error!), then right, threading cache!
+        if mid > 0 then
+          let pL := vvReadPk crcBytes v c1 pkOff (mid - 1)
+          match pL.1 with
+          | none =>
+            ⟨.err, c1, 1, 1, 1, [pMid.2, pL.2], [piv], loBound, hiBound⟩
+          | some (lpk, c2) =>
+            if !(decide (lpk < mpk) && checkLoBound loBound (mid - 1) lpk) then
+              ⟨.err, c2, 1, 1, 1, [pMid.2, pL.2], [piv], loBound, hiBound⟩
+            else if mid + 1 < nrows then
+              let pR := vvReadPk crcBytes v c2 pkOff (mid + 1)
+              match pR.1 with
+              | none =>
+                ⟨.err, c2, 1, 1, 2, [pMid.2, pL.2, pR.2], [piv], loBound, hiBound⟩
+              | some (rpk, c3) =>
+                if decide (mpk < rpk) && checkHiBound hiBound (mid + 1) rpk then
+                  ⟨.ok (some mid), c3, 1, 1, 2, [pMid.2, pL.2, pR.2], [piv], loBound, hiBound⟩
+                else
+                  ⟨.err, c3, 1, 1, 2, [pMid.2, pL.2, pR.2], [piv], loBound, hiBound⟩
+            else
+              ⟨.ok (some mid), c2, 1, 1, 1, [pMid.2, pL.2], [piv], loBound, hiBound⟩
+        else if mid + 1 < nrows then
+          let pR := vvReadPk crcBytes v c1 pkOff (mid + 1)
+          match pR.1 with
+          | none =>
+            ⟨.err, c1, 1, 1, 1, [pMid.2, pR.2], [piv], loBound, hiBound⟩
+          | some (rpk, c2) =>
+            if decide (mpk < rpk) && checkHiBound hiBound (mid + 1) rpk then
+              ⟨.ok (some mid), c2, 1, 1, 1, [pMid.2, pR.2], [piv], loBound, hiBound⟩
+            else
+              ⟨.err, c2, 1, 1, 1, [pMid.2, pR.2], [piv], loBound, hiBound⟩
+        else
+          ⟨.ok (some mid), c1, 1, 1, 0, [pMid.2], [piv], loBound, hiBound⟩
+      else if mpk < target then
+        if mid == hi then
+          ⟨.ok none, c1, 1, 2, 0, [pMid.2], [piv], some (mid, mpk), hiBound⟩
+        else
+          let sub := bsearchExactLoop crcBytes v pkOff nrows target (mid + 1) hi c1 (some (mid, mpk)) hiBound
+          ⟨sub.res, sub.cache, 1 + sub.probes, 1 + sub.calls, sub.nbrReads,
+           pMid.2 :: sub.reads, piv :: sub.pivots, sub.finalLoBound, sub.finalHiBound⟩
+      else if mid == lo then
+        ⟨.ok none, c1, 1, 2, 0, [pMid.2], [piv], loBound, some (mid, mpk)⟩
+      else
+        let sub := bsearchExactLoop crcBytes v pkOff nrows target lo (mid - 1) c1 loBound (some (mid, mpk))
+        ⟨sub.res, sub.cache, 1 + sub.probes, 1 + sub.calls, sub.nbrReads,
+         pMid.2 :: sub.reads, piv :: sub.pivots, sub.finalLoBound, sub.finalHiBound⟩
+  else
+    ⟨.ok none, c, 0, 1, 0, [], [], loBound, hiBound⟩
+termination_by hi - lo + 1
+decreasing_by
+  · have hne : mid ≠ hi := by intro hc; exact ‹¬(mid == hi) = true› (by simp [hc])
+    omega
+  · have hne : mid ≠ lo := by intro hc; exact ‹¬(mid == lo) = true› (by simp [hc])
+    omega
+
+def bsearchExactLazy (crcBytes : List UInt8 → Nat) (v : VvView) (pkOff nrows : Nat)
+    (c : VvCache) (target : Int) : LazyBisectTrace (Option Nat) :=
+  if nrows == 0 then ⟨.ok none, c, 0, 1, 0, [], [], none, none⟩
+  else bsearchExactLoop crcBytes v pkOff nrows target 0 (nrows - 1) c none none
+
+/-- Half-open `[lo, hi)` `bsearch-lower-lazy` threading `VerifiedCache` through every `vvReadPk`,
+    short-circuiting on left-neighbor failure, and REUSING checked neighbor keys `lpk` and `rpk`
+    (never re-reading or re-calling any key function, and never indexing `pk(nrows)`). -/
+def bsearchLowerLoop (crcBytes : List UInt8 → Nat) (v : VvView) (pkOff nrows : Nat)
+    (target : Int) (lo hi : Nat) (c : VvCache)
+    (loBound hiBound : Option (Nat × Int)) : LazyBisectTrace Nat :=
+  if _hlt : lo < hi then
+    let mid := lo + (hi - lo) / 2
+    let pMid := vvReadPk crcBytes v c pkOff mid
+    match pMid.1 with
+    | none =>
+      ⟨.err, c, 1, 1, 0, [pMid.2], [], loBound, hiBound⟩
+    | some (mpk, c1) =>
+      let piv : LazyPivotRecord := ⟨loBound, hiBound, mid, mpk⟩
+      if !checkPivotBounds loBound hiBound mpk then
+        ⟨.err, c1, 1, 1, 0, [pMid.2], [piv], loBound, hiBound⟩
+      else if mpk < target then
+        let sub := bsearchLowerLoop crcBytes v pkOff nrows target (mid + 1) hi c1 (some (mid, mpk)) hiBound
+        ⟨sub.res, sub.cache, 1 + sub.probes, 1 + sub.calls, sub.nbrReads,
+         pMid.2 :: sub.reads, piv :: sub.pivots, sub.finalLoBound, sub.finalHiBound⟩
+      else
+        let sub := bsearchLowerLoop crcBytes v pkOff nrows target lo mid c1 loBound (some (mid, mpk))
+        ⟨sub.res, sub.cache, 1 + sub.probes, 1 + sub.calls, sub.nbrReads,
+         pMid.2 :: sub.reads, piv :: sub.pivots, sub.finalLoBound, sub.finalHiBound⟩
+  else
+    -- Terminal checks at lo == hi: short-circuit on left failure & reuse checked lpk/rpk!
+    if lo > 0 then
+      let pL := vvReadPk crcBytes v c pkOff (lo - 1)
+      match pL.1 with
+      | none =>
+        ⟨.err, c, 0, 1, 1, [pL.2], [], loBound, hiBound⟩
+      | some (lpk, c1) =>
+        if !(decide (lpk < target) && checkLoBound loBound (lo - 1) lpk) then
+          ⟨.err, c1, 0, 1, 1, [pL.2], [], loBound, hiBound⟩
+        else if lo < nrows then
+          let pR := vvReadPk crcBytes v c1 pkOff lo
+          match pR.1 with
+          | none =>
+            ⟨.err, c1, 0, 1, 2, [pL.2, pR.2], [], loBound, hiBound⟩
+          | some (rpk, c2) =>
+            if decide (target ≤ rpk) && checkHiBound hiBound lo rpk && decide (lpk < rpk) then
+              ⟨.ok lo, c2, 0, 1, 2, [pL.2, pR.2], [], loBound, hiBound⟩
+            else
+              ⟨.err, c2, 0, 1, 2, [pL.2, pR.2], [], loBound, hiBound⟩
+        else
+          ⟨.ok lo, c1, 0, 1, 1, [pL.2], [], loBound, hiBound⟩
+    else if lo < nrows then
+      let pR := vvReadPk crcBytes v c pkOff lo
+      match pR.1 with
+      | none =>
+        ⟨.err, c, 0, 1, 1, [pR.2], [], loBound, hiBound⟩
+      | some (rpk, c1) =>
+        if decide (target ≤ rpk) && checkHiBound hiBound lo rpk then
+          ⟨.ok lo, c1, 0, 1, 1, [pR.2], [], loBound, hiBound⟩
+        else
+          ⟨.err, c1, 0, 1, 1, [pR.2], [], loBound, hiBound⟩
+    else
+      ⟨.ok lo, c, 0, 1, 0, [], [], loBound, hiBound⟩
+termination_by hi - lo
+decreasing_by all_goals omega
+
+def bsearchLowerLazy (crcBytes : List UInt8 → Nat) (v : VvView) (pkOff nrows : Nat)
+    (c : VvCache) (target : Int) : LazyBisectTrace Nat :=
+  if nrows == 0 then ⟨.ok 0, c, 0, 1, 0, [], [], none, none⟩
+  else bsearchLowerLoop crcBytes v pkOff nrows target 0 nrows c none none
+
+private def bisectReadValid (v : VvView) (pkOff rowOffsOff : Nat) (r : VerifiedPkRead) : Prop :=
+  pkOff ≤ r.op.off ∧ r.op.off + r.op.len ≤ rowOffsOff ∧ r.op.off + r.op.len ≤ v.payLen ∧
+  (∀ k, r.key = some k → r.verified = true ∧ vvPkAt v pkOff r.idx = some k)
+
+private theorem bisectReadValid_of_lt (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat)
+    (v : VvView) (c : VvCache) (pkOff nrows rowOffsOff idx : Nat)
+    (hPkSpan : pkOff + nrows * 8 ≤ rowOffsOff) (hRowLe : rowOffsOff ≤ v.payLen) (hIdx : idx < nrows) :
+    bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c pkOff idx).2 := by
+  have hs := vvReadPk_sound crcBytes crcChain v c pkOff idx
+  unfold bisectReadValid
+  rw [hs.1, hs.2.1]; dsimp only
+  exact ⟨by omega, by omega, by omega, hs.2.2.1⟩
+
+private theorem bsearchExactLoop_safe (crcBytes : List UInt8 → Nat)
+    (crcChain : List UInt8 → List UInt8 → Nat)
+    (v : VvView) (pkOff nrows rowOffsOff : Nat) (target : Int)
+    (hPkSpan : pkOff + nrows * 8 ≤ rowOffsOff) (hRowLe : rowOffsOff ≤ v.payLen) :
+    ∀ (w lo hi : Nat) (c : VvCache) (loBound hiBound : Option (Nat × Int)),
+      hi < nrows →
+      (lo ≤ hi → hi - lo + 1 = w) →
+      (lo > hi → w = 0) →
+      let tr := bsearchExactLoop crcBytes v pkOff nrows target lo hi c loBound hiBound
+      (∀ r ∈ tr.reads, bisectReadValid v pkOff rowOffsOff r) ∧
+      (VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain tr.cache) ∧
+      tr.nbrReads ≤ 2 ∧
+      (w = 0 → tr.probes = 0 ∧ tr.calls = 1) ∧
+      (1 ≤ w → tr.probes ≤ Nat.log2 w + 1 ∧ tr.calls ≤ Nat.log2 w + 2) ∧
+      (∀ resVal, tr.res = .ok resVal →
+        ∀ p ∈ tr.pivots, checkPivotBounds p.loBound p.hiBound p.mpk = true) ∧
+      (∀ idx, tr.res = .ok (some idx) →
+        idx < nrows ∧
+        vvPkAt v pkOff idx = some target ∧
+        (idx > 0 → ∃ lpk, vvPkAt v pkOff (idx - 1) = some lpk ∧
+          lpk < target ∧ checkLoBound tr.finalLoBound (idx - 1) lpk = true) ∧
+        (idx + 1 < nrows → ∃ rpk, vvPkAt v pkOff (idx + 1) = some rpk ∧
+          target < rpk ∧ checkHiBound tr.finalHiBound (idx + 1) rpk = true)) := by
+  intro w
+  refine Nat.strongRecOn w (fun w ih lo hi c loBound hiBound hHiLt hWPos hWZero => ?_)
+  dsimp only
+  rw [bsearchExactLoop]
+  by_cases hle : lo ≤ hi
+  · simp only [hle, ↓reduceDIte]
+    have hwEq : hi - lo + 1 = w := hWPos hle
+    have hMidLt : lo + (hi - lo) / 2 < nrows := by omega
+    have hMidRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c pkOff (lo + (hi - lo) / 2)).2 :=
+      bisectReadValid_of_lt crcBytes crcChain v c pkOff nrows rowOffsOff (lo + (hi - lo) / 2) hPkSpan hRowLe hMidLt
+    cases hPM : (vvReadPk crcBytes v c pkOff (lo + (hi - lo) / 2)).1 with
+    | none =>
+      dsimp only
+      refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hMidRv,
+              fun hR => hR, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+              (fun _ h => by cases h), (fun _ h => by cases h)⟩
+    | some pm =>
+      rcases pm with ⟨mpk, c1⟩
+      have hMidS := (vvReadPk_sound crcBytes crcChain v c pkOff (lo + (hi - lo) / 2)).2.2.2 mpk c1 hPM
+      dsimp only
+      by_cases hpiv : (!checkPivotBounds loBound hiBound mpk) = true
+      · simp only [hpiv, ↓reduceIte]
+        refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hMidRv,
+                hMidS.2.2.2.1, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                (fun _ h => by cases h), (fun _ h => by cases h)⟩
+      · simp only [hpiv, Bool.false_eq_true, ↓reduceIte]
+        have hPivOk : checkPivotBounds loBound hiBound mpk = true := by
+          cases hc : checkPivotBounds loBound hiBound mpk
+          · exact False.elim (hpiv (by simp [hc]))
+          · rfl
+        by_cases heq : (mpk == target) = true
+        · simp only [heq, ↓reduceIte]
+          have hTgt : mpk = target := by simpa using heq
+          by_cases hmpos : lo + (hi - lo) / 2 > 0
+          · simp only [hmpos, ↓reduceIte]
+            have hLRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c1 pkOff (lo + (hi - lo) / 2 - 1)).2 :=
+              bisectReadValid_of_lt crcBytes crcChain v c1 pkOff nrows rowOffsOff (lo + (hi - lo) / 2 - 1) hPkSpan hRowLe (by omega)
+            cases hPL : (vvReadPk crcBytes v c1 pkOff (lo + (hi - lo) / 2 - 1)).1 with
+            | none =>
+              dsimp only
+              refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                      hMidS.2.2.2.1, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                      (fun _ h => by cases h), (fun _ h => by cases h)⟩
+            | some pl =>
+              rcases pl with ⟨lpk, c2⟩
+              have hLS := (vvReadPk_sound crcBytes crcChain v c1 pkOff (lo + (hi - lo) / 2 - 1)).2.2.2 lpk c2 hPL
+              have hR2 : VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain c2 :=
+                fun hR => hLS.2.2.2.1 (hMidS.2.2.2.1 hR)
+              dsimp only
+              by_cases hlbad : (!(decide (lpk < mpk) && checkLoBound loBound (lo + (hi - lo) / 2 - 1) lpk)) = true
+              · simp only [hlbad, ↓reduceIte]
+                refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                        hR2, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                        (fun _ h => by cases h), (fun _ h => by cases h)⟩
+              · simp only [hlbad, Bool.false_eq_true, ↓reduceIte]
+                have hLOk : lpk < mpk ∧ checkLoBound loBound (lo + (hi - lo) / 2 - 1) lpk = true := by
+                  cases h1 : decide (lpk < mpk) <;> cases h2 : checkLoBound loBound (lo + (hi - lo) / 2 - 1) lpk
+                  · exact False.elim (hlbad (by simp [h1, h2]))
+                  · exact False.elim (hlbad (by simp [h1, h2]))
+                  · exact False.elim (hlbad (by simp [h1, h2]))
+                  · exact ⟨of_decide_eq_true h1, rfl⟩
+                by_cases hmrig : lo + (hi - lo) / 2 + 1 < nrows
+                · simp only [hmrig, ↓reduceIte]
+                  have hRRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c2 pkOff (lo + (hi - lo) / 2 + 1)).2 :=
+                    bisectReadValid_of_lt crcBytes crcChain v c2 pkOff nrows rowOffsOff (lo + (hi - lo) / 2 + 1) hPkSpan hRowLe (by omega)
+                  cases hPR : (vvReadPk crcBytes v c2 pkOff (lo + (hi - lo) / 2 + 1)).1 with
+                  | none =>
+                    dsimp only
+                    refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl | rfl <;> assumption,
+                            hR2, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                            (fun _ h => by cases h), (fun _ h => by cases h)⟩
+                  | some pr =>
+                    rcases pr with ⟨rpk, c3⟩
+                    have hRS := (vvReadPk_sound crcBytes crcChain v c2 pkOff (lo + (hi - lo) / 2 + 1)).2.2.2 rpk c3 hPR
+                    have hR3 : VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain c3 :=
+                      fun hR => hRS.2.2.2.1 (hR2 hR)
+                    dsimp only
+                    by_cases hrok : (decide (mpk < rpk) && checkHiBound hiBound (lo + (hi - lo) / 2 + 1) rpk) = true
+                    · simp only [hrok, ↓reduceIte]
+                      simp only [Bool.and_eq_true, decide_eq_true_eq] at hrok
+                      refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl | rfl <;> assumption,
+                              hR3, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                              fun _ _ p hp => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; subst hp; exact hPivOk,
+                              fun idx hidx => ?_⟩
+                      injection hidx with h1; injection h1 with h2; subst h2
+                      exact ⟨hMidLt, by rw [← hTgt]; exact hMidS.2.2.1,
+                             fun _ => ⟨lpk, hLS.2.2.1, by rw [← hTgt]; exact hLOk.1, hLOk.2⟩,
+                             fun _ => ⟨rpk, hRS.2.2.1, by rw [← hTgt]; exact hrok.1, hrok.2⟩⟩
+                    · simp only [hrok, Bool.false_eq_true, ↓reduceIte]
+                      refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl | rfl <;> assumption,
+                              hR3, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                              (fun _ h => by cases h), (fun _ h => by cases h)⟩
+                · simp only [hmrig, ↓reduceIte]
+                  refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                          hR2, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                          fun _ _ p hp => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; subst hp; exact hPivOk,
+                          fun idx hidx => ?_⟩
+                  injection hidx with h1; injection h1 with h2; subst h2
+                  exact ⟨hMidLt, by rw [← hTgt]; exact hMidS.2.2.1,
+                         fun _ => ⟨lpk, hLS.2.2.1, by rw [← hTgt]; exact hLOk.1, hLOk.2⟩,
+                         fun h => False.elim (hmrig h)⟩
+          · simp only [hmpos, ↓reduceIte]
+            by_cases hmrig : lo + (hi - lo) / 2 + 1 < nrows
+            · simp only [hmrig, ↓reduceIte]
+              have hRRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c1 pkOff (lo + (hi - lo) / 2 + 1)).2 :=
+                bisectReadValid_of_lt crcBytes crcChain v c1 pkOff nrows rowOffsOff (lo + (hi - lo) / 2 + 1) hPkSpan hRowLe (by omega)
+              cases hPR : (vvReadPk crcBytes v c1 pkOff (lo + (hi - lo) / 2 + 1)).1 with
+              | none =>
+                dsimp only
+                refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                        hMidS.2.2.2.1, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                        (fun _ h => by cases h), (fun _ h => by cases h)⟩
+              | some pr =>
+                rcases pr with ⟨rpk, c2⟩
+                have hRS := (vvReadPk_sound crcBytes crcChain v c1 pkOff (lo + (hi - lo) / 2 + 1)).2.2.2 rpk c2 hPR
+                have hR2 : VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain c2 :=
+                  fun hR => hRS.2.2.2.1 (hMidS.2.2.2.1 hR)
+                dsimp only
+                by_cases hrok : (decide (mpk < rpk) && checkHiBound hiBound (lo + (hi - lo) / 2 + 1) rpk) = true
+                · simp only [hrok, ↓reduceIte]
+                  simp only [Bool.and_eq_true, decide_eq_true_eq] at hrok
+                  refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                          hR2, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                          fun _ _ p hp => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; subst hp; exact hPivOk,
+                          fun idx hidx => ?_⟩
+                  injection hidx with h1; injection h1 with h2; subst h2
+                  exact ⟨hMidLt, by rw [← hTgt]; exact hMidS.2.2.1,
+                         fun h => False.elim (hmpos h),
+                         fun _ => ⟨rpk, hRS.2.2.1, by rw [← hTgt]; exact hrok.1, hrok.2⟩⟩
+                · simp only [hrok, Bool.false_eq_true, ↓reduceIte]
+                  refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                          hR2, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                          (fun _ h => by cases h), (fun _ h => by cases h)⟩
+            · simp only [hmrig, ↓reduceIte]
+              refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hMidRv,
+                      hMidS.2.2.2.1, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                      fun _ _ p hp => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; subst hp; exact hPivOk,
+                      fun idx hidx => ?_⟩
+              injection hidx with h1; injection h1 with h2; subst h2
+              exact ⟨hMidLt, by rw [← hTgt]; exact hMidS.2.2.1,
+                     fun h => False.elim (hmpos h), fun h => False.elim (hmrig h)⟩
+        · simp only [heq, Bool.false_eq_true, ↓reduceIte]
+          by_cases hlt : mpk < target
+          · simp only [hlt, ↓reduceIte]
+            by_cases hmhi : (lo + (hi - lo) / 2 == hi) = true
+            · simp only [hmhi, ↓reduceIte]
+              refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hMidRv,
+                      hMidS.2.2.2.1, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                      fun _ _ p hp => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; subst hp; exact hPivOk,
+                      (fun _ h => by cases h)⟩
+            · simp only [hmhi, Bool.false_eq_true, ↓reduceIte]
+              have hmne : lo + (hi - lo) / 2 ≠ hi := by intro hc; exact hmhi (by simp [hc])
+              have hw'lt : hi - (lo + (hi - lo) / 2 + 1) + 1 < w := by omega
+              have hw'half : hi - (lo + (hi - lo) / 2 + 1) + 1 ≤ w / 2 := by omega
+              have hw2 : 2 ≤ w := by omega
+              have hsub := ih (hi - (lo + (hi - lo) / 2 + 1) + 1) hw'lt (lo + (hi - lo) / 2 + 1) hi c1
+                (some (lo + (hi - lo) / 2, mpk)) hiBound hHiLt (fun _ => rfl) (fun h => by omega)
+              have hLog := nat_log2_half_lt hw2 hw'half
+              refine ⟨fun r hr => by simp only [List.mem_cons] at hr; rcases hr with rfl | htl; exact hMidRv; exact hsub.1 r htl,
+                      fun hR => hsub.2.1 (hMidS.2.2.2.1 hR),
+                      hsub.2.2.1, fun h0 => by omega,
+                      fun _ => by have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩,
+                      fun rv hrv p hp => by
+                        simp only [List.mem_cons] at hp
+                        rcases hp with rfl | htl
+                        · exact hPivOk
+                        · exact hsub.2.2.2.2.2.1 rv hrv p htl,
+                      hsub.2.2.2.2.2.2⟩
+          · simp only [hlt, ↓reduceIte]
+            by_cases hmlo : (lo + (hi - lo) / 2 == lo) = true
+            · simp only [hmlo, ↓reduceIte]
+              refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hMidRv,
+                      hMidS.2.2.2.1, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                      fun _ _ p hp => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; subst hp; exact hPivOk,
+                      (fun _ h => by cases h)⟩
+            · simp only [hmlo, Bool.false_eq_true, ↓reduceIte]
+              have hmne : lo + (hi - lo) / 2 ≠ lo := by intro hc; exact hmlo (by simp [hc])
+              have hw'lt : (lo + (hi - lo) / 2 - 1) - lo + 1 < w := by omega
+              have hw'half : (lo + (hi - lo) / 2 - 1) - lo + 1 ≤ w / 2 := by omega
+              have hw2 : 2 ≤ w := by omega
+              have hsub := ih ((lo + (hi - lo) / 2 - 1) - lo + 1) hw'lt lo (lo + (hi - lo) / 2 - 1) c1
+                loBound (some (lo + (hi - lo) / 2, mpk)) (by omega) (fun _ => rfl) (fun h => by omega)
+              have hLog := nat_log2_half_lt hw2 hw'half
+              refine ⟨fun r hr => by simp only [List.mem_cons] at hr; rcases hr with rfl | htl; exact hMidRv; exact hsub.1 r htl,
+                      fun hR => hsub.2.1 (hMidS.2.2.2.1 hR),
+                      hsub.2.2.1, fun h0 => by omega,
+                      fun _ => by have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩,
+                      fun rv hrv p hp => by
+                        simp only [List.mem_cons] at hp
+                        rcases hp with rfl | htl
+                        · exact hPivOk
+                        · exact hsub.2.2.2.2.2.1 rv hrv p htl,
+                      hsub.2.2.2.2.2.2⟩
+  · simp only [hle, ↓reduceDIte]
+    have hw0 : w = 0 := hWZero (by omega)
+    exact ⟨(fun _ h => by cases h), fun hR => hR, by omega, fun _ => ⟨trivial, trivial⟩,
+           fun h1 => by omega, (fun _ _ _ h => by cases h), (fun _ h => by cases h)⟩
+
+private theorem bsearchLowerLoop_safe (crcBytes : List UInt8 → Nat)
+    (crcChain : List UInt8 → List UInt8 → Nat)
+    (v : VvView) (pkOff nrows rowOffsOff : Nat) (target : Int)
+    (hPkSpan : pkOff + nrows * 8 ≤ rowOffsOff) (hRowLe : rowOffsOff ≤ v.payLen) :
+    ∀ (w lo hi : Nat) (c : VvCache) (loBound hiBound : Option (Nat × Int)),
+      lo ≤ hi → hi ≤ nrows → hi - lo = w →
+      let tr := bsearchLowerLoop crcBytes v pkOff nrows target lo hi c loBound hiBound
+      (∀ r ∈ tr.reads, bisectReadValid v pkOff rowOffsOff r) ∧
+      (VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain tr.cache) ∧
+      tr.nbrReads ≤ 2 ∧
+      (w = 0 → tr.probes = 0 ∧ tr.calls = 1) ∧
+      (1 ≤ w → tr.probes ≤ Nat.log2 w + 1 ∧ tr.calls ≤ Nat.log2 w + 2) ∧
+      (∀ pos, tr.res = .ok pos →
+        (∀ p ∈ tr.pivots, checkPivotBounds p.loBound p.hiBound p.mpk = true) ∧
+        pos ≤ nrows ∧
+        (pos > 0 → ∃ lpk, vvPkAt v pkOff (pos - 1) = some lpk ∧
+          lpk < target ∧ checkLoBound tr.finalLoBound (pos - 1) lpk = true) ∧
+        (pos < nrows → ∃ rpk, vvPkAt v pkOff pos = some rpk ∧
+          target ≤ rpk ∧ checkHiBound tr.finalHiBound pos rpk = true) ∧
+        (pos > 0 → pos < nrows → ∀ lpk rpk,
+          vvPkAt v pkOff (pos - 1) = some lpk → vvPkAt v pkOff pos = some rpk → lpk < rpk)) := by
+  intro w
+  refine Nat.strongRecOn w (fun w ih lo hi c loBound hiBound hLoHi hHiLe hW => ?_)
+  dsimp only
+  rw [bsearchLowerLoop]
+  by_cases hlt : lo < hi
+  · simp only [hlt, ↓reduceDIte]
+    have hMidLt : lo + (hi - lo) / 2 < nrows := by omega
+    have hMidRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c pkOff (lo + (hi - lo) / 2)).2 :=
+      bisectReadValid_of_lt crcBytes crcChain v c pkOff nrows rowOffsOff (lo + (hi - lo) / 2) hPkSpan hRowLe hMidLt
+    cases hPM : (vvReadPk crcBytes v c pkOff (lo + (hi - lo) / 2)).1 with
+    | none =>
+      dsimp only
+      refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hMidRv,
+              fun hR => hR, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+              fun _ h => by cases h⟩
+    | some pm =>
+      rcases pm with ⟨mpk, c1⟩
+      have hMidS := (vvReadPk_sound crcBytes crcChain v c pkOff (lo + (hi - lo) / 2)).2.2.2 mpk c1 hPM
+      dsimp only
+      by_cases hpiv : (!checkPivotBounds loBound hiBound mpk) = true
+      · simp only [hpiv, ↓reduceIte]
+        refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hMidRv,
+                hMidS.2.2.2.1, by omega, fun h0 => by omega, fun _ => ⟨by omega, by omega⟩,
+                fun _ h => by cases h⟩
+      · simp only [hpiv, Bool.false_eq_true, ↓reduceIte]
+        have hPivOk : checkPivotBounds loBound hiBound mpk = true := by
+          cases hc : checkPivotBounds loBound hiBound mpk
+          · exact False.elim (hpiv (by simp [hc]))
+          · rfl
+        by_cases hcmp : mpk < target
+        · simp only [hcmp, ↓reduceIte]
+          have hw'lt : hi - (lo + (hi - lo) / 2 + 1) < w := by omega
+          have hw'half : hi - (lo + (hi - lo) / 2 + 1) ≤ w / 2 := by omega
+          have hsub := ih (hi - (lo + (hi - lo) / 2 + 1)) hw'lt (lo + (hi - lo) / 2 + 1) hi c1
+            (some (lo + (hi - lo) / 2, mpk)) hiBound (by omega) hHiLe rfl
+          refine ⟨fun r hr => by simp only [List.mem_cons] at hr; rcases hr with rfl | htl; exact hMidRv; exact hsub.1 r htl,
+                  fun hR => hsub.2.1 (hMidS.2.2.2.1 hR),
+                  hsub.2.2.1, fun h0 => by omega, ?_, fun pos hpos => ?_⟩
+          · intro _
+            by_cases hw'0 : hi - (lo + (hi - lo) / 2 + 1) = 0
+            · have ⟨hp0, hc0⟩ := hsub.2.2.2.1 hw'0; exact ⟨by omega, by omega⟩
+            · have hLog := nat_log2_half_lt (by omega : 2 ≤ w) hw'half
+              have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩
+          · have ⟨hPivs, hRest⟩ := hsub.2.2.2.2.2 pos hpos
+            refine ⟨fun p hp => by simp only [List.mem_cons] at hp; rcases hp with rfl | htl; exact hPivOk; exact hPivs p htl, hRest⟩
+        · simp only [hcmp, ↓reduceIte]
+          have hw'lt : (lo + (hi - lo) / 2) - lo < w := by omega
+          have hw'half : (lo + (hi - lo) / 2) - lo ≤ w / 2 := by omega
+          have hsub := ih ((lo + (hi - lo) / 2) - lo) hw'lt lo (lo + (hi - lo) / 2) c1
+            loBound (some (lo + (hi - lo) / 2, mpk)) (by omega) (by omega) rfl
+          refine ⟨fun r hr => by simp only [List.mem_cons] at hr; rcases hr with rfl | htl; exact hMidRv; exact hsub.1 r htl,
+                  fun hR => hsub.2.1 (hMidS.2.2.2.1 hR),
+                  hsub.2.2.1, fun h0 => by omega, ?_, fun pos hpos => ?_⟩
+          · intro _
+            by_cases hw'0 : (lo + (hi - lo) / 2) - lo = 0
+            · have ⟨hp0, hc0⟩ := hsub.2.2.2.1 hw'0; exact ⟨by omega, by omega⟩
+            · have hLog := nat_log2_half_lt (by omega : 2 ≤ w) hw'half
+              have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩
+          · have ⟨hPivs, hRest⟩ := hsub.2.2.2.2.2 pos hpos
+            refine ⟨fun p hp => by simp only [List.mem_cons] at hp; rcases hp with rfl | htl; exact hPivOk; exact hPivs p htl, hRest⟩
+  · simp only [hlt, ↓reduceDIte]
+    have hLoLe : lo ≤ nrows := by omega
+    by_cases hlpos : lo > 0
+    · simp only [hlpos, ↓reduceIte]
+      have hLRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c pkOff (lo - 1)).2 :=
+        bisectReadValid_of_lt crcBytes crcChain v c pkOff nrows rowOffsOff (lo - 1) hPkSpan hRowLe (by omega)
+      cases hPL : (vvReadPk crcBytes v c pkOff (lo - 1)).1 with
+      | none =>
+        dsimp only
+        refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hLRv,
+                fun hR => hR, by omega, fun _ => ⟨rfl, rfl⟩, fun h1 => by omega, (fun _ h => by cases h)⟩
+      | some pl =>
+        rcases pl with ⟨lpk, c1⟩
+        have hLS := (vvReadPk_sound crcBytes crcChain v c pkOff (lo - 1)).2.2.2 lpk c1 hPL
+        dsimp only
+        by_cases hlbad : (!(decide (lpk < target) && checkLoBound loBound (lo - 1) lpk)) = true
+        · simp only [hlbad, ↓reduceIte]
+          refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hLRv,
+                  hLS.2.2.2.1, by omega, fun _ => ⟨trivial, trivial⟩, fun h1 => by omega, (fun _ h => by cases h)⟩
+        · simp only [hlbad, Bool.false_eq_true, ↓reduceIte]
+          have hLOk : lpk < target ∧ checkLoBound loBound (lo - 1) lpk = true := by
+            cases h1 : decide (lpk < target) <;> cases h2 : checkLoBound loBound (lo - 1) lpk
+            · exact False.elim (hlbad (by simp [h1, h2]))
+            · exact False.elim (hlbad (by simp [h1, h2]))
+            · exact False.elim (hlbad (by simp [h1, h2]))
+            · exact ⟨of_decide_eq_true h1, rfl⟩
+          by_cases hltN : lo < nrows
+          · simp only [hltN, ↓reduceIte]
+            have hRRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c1 pkOff lo).2 :=
+              bisectReadValid_of_lt crcBytes crcChain v c1 pkOff nrows rowOffsOff lo hPkSpan hRowLe hltN
+            cases hPR : (vvReadPk crcBytes v c1 pkOff lo).1 with
+            | none =>
+              dsimp only
+              refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                      hLS.2.2.2.1, by omega, fun _ => ⟨rfl, rfl⟩, fun h1 => by omega, (fun _ h => by cases h)⟩
+            | some pr =>
+              rcases pr with ⟨rpk, c2⟩
+              have hRS := (vvReadPk_sound crcBytes crcChain v c1 pkOff lo).2.2.2 rpk c2 hPR
+              have hR2 : VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain c2 :=
+                fun hR => hRS.2.2.2.1 (hLS.2.2.2.1 hR)
+              dsimp only
+              by_cases hAll : (decide (target ≤ rpk) && checkHiBound hiBound lo rpk && decide (lpk < rpk)) = true
+              · simp only [hAll, ↓reduceIte]
+                simp only [Bool.and_eq_true, decide_eq_true_eq] at hAll
+                refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                        hR2, by omega, fun _ => ⟨trivial, trivial⟩, fun h1 => by omega, fun pos hpos => ?_⟩
+                injection hpos with heq; subst heq
+                refine ⟨(fun _ h => by cases h), hLoLe,
+                        fun _ => ⟨lpk, hLS.2.2.1, hLOk.1, hLOk.2⟩,
+                        fun _ => ⟨rpk, hRS.2.2.1, hAll.1.1, hAll.1.2⟩,
+                        fun _ _ l' r' hl' hr' => ?_⟩
+                rw [hLS.2.2.1] at hl'; injection hl' with hle1
+                rw [hRS.2.2.1] at hr'; injection hr' with hre1
+                subst hle1; subst hre1; exact hAll.2
+              · simp only [hAll, Bool.false_eq_true, ↓reduceIte]
+                refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
+                        hR2, by omega, fun _ => ⟨trivial, trivial⟩, fun h1 => by omega, (fun _ h => by cases h)⟩
+          · simp only [hltN, ↓reduceIte]
+            refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hLRv,
+                    hLS.2.2.2.1, by omega, fun _ => ⟨trivial, trivial⟩, fun h1 => by omega, fun pos hpos => ?_⟩
+            injection hpos with heq; subst heq
+            exact ⟨(fun _ h => by cases h), hLoLe,
+                   fun _ => ⟨lpk, hLS.2.2.1, hLOk.1, hLOk.2⟩,
+                   fun h => False.elim (hltN h), fun _ h => False.elim (hltN h)⟩
+    · simp only [hlpos, ↓reduceIte]
+      by_cases hltN : lo < nrows
+      · simp only [hltN, ↓reduceIte]
+        have hRRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c pkOff lo).2 :=
+          bisectReadValid_of_lt crcBytes crcChain v c pkOff nrows rowOffsOff lo hPkSpan hRowLe hltN
+        cases hPR : (vvReadPk crcBytes v c pkOff lo).1 with
+        | none =>
+          dsimp only
+          refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hRRv,
+                  fun hR => hR, by omega, fun _ => ⟨rfl, rfl⟩, fun h1 => by omega, (fun _ h => by cases h)⟩
+        | some pr =>
+          rcases pr with ⟨rpk, c1⟩
+          have hRS := (vvReadPk_sound crcBytes crcChain v c pkOff lo).2.2.2 rpk c1 hPR
+          dsimp only
+          by_cases hROk : (decide (target ≤ rpk) && checkHiBound hiBound lo rpk) = true
+          · simp only [hROk, ↓reduceIte]
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hROk
+            refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hRRv,
+                    hRS.2.2.2.1, by omega, fun _ => ⟨trivial, trivial⟩, fun h1 => by omega, fun pos hpos => ?_⟩
+            injection hpos with heq; subst heq
+            exact ⟨(fun _ h => by cases h), hLoLe,
+                   fun h => False.elim (hlpos h),
+                   fun _ => ⟨rpk, hRS.2.2.1, hROk.1, hROk.2⟩,
+                   fun h => False.elim (hlpos h)⟩
+          · simp only [hROk, Bool.false_eq_true, ↓reduceIte]
+            refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; exact hRRv,
+                    hRS.2.2.2.1, by omega, fun _ => ⟨trivial, trivial⟩, fun h1 => by omega, (fun _ h => by cases h)⟩
+      · simp only [hltN, ↓reduceIte]
+        refine ⟨(fun _ h => by cases h), fun hR => hR, by omega, fun _ => ⟨trivial, trivial⟩, fun h1 => by omega, fun pos hpos => ?_⟩
+        injection hpos with heq; subst heq
+        exact ⟨(fun _ h => by cases h), hLoLe,
+               fun h => False.elim (hlpos h), fun h => False.elim (hltN h), fun h => False.elim (hlpos h)⟩
+
+/-- Helper to encode a small non-negative `Nat` as 8 little-endian bytes for concrete bisect fixtures. -/
+def encodeSmallU64 (n : Nat) : List UInt8 :=
+  [UInt8.ofNat (n % 256), 0, 0, 0, 0, 0, 0, 0]
+
+def mkBisectFixtureView (keys : List Nat) : VvView :=
+  let pay := keys.foldr (fun k acc => encodeSmallU64 k ++ acc) []
+  let rawBytes := List.replicate 80 (0 : UInt8) ++ pay ++ List.replicate 4 (0 : UInt8)
+  ⟨⟨1, rawBytes⟩, pay.length, none, 0⟩
+
+/-- Concrete Section 3.5 / 4.6 left-inversion byte fixture `[0, 10, 15, 30, 20, 50, 60]` (query `50`):
+    left pivot `(loIdx=3, loPk=30)` catches `pk(4)=20 < 30` fail-closed in BOTH exact and lower bisect. -/
+def bisectInversionLeftView : VvView := mkBisectFixtureView [0, 10, 15, 30, 20, 50, 60]
+
+/-- Concrete right-mirror byte fixture `[0, 10, 40, 30, 50, 60, 70]`:
+    exact bisect with query `10` AND lower bisect with query `15` both hit right pivot `(hiIdx=3, hiPk=30)`
+    and catch `pk(2)=40 > 30` fail-closed. -/
+def bisectInversionRightView : VvView := mkBisectFixtureView [0, 10, 40, 30, 50, 60, 70]
+
+private theorem bisect_left_read (idx : Nat) (h : idx < 7) :
+    (vvReadPk (fun _ => 0) bisectInversionLeftView (vvCacheNew 0) 0 idx).1 =
+      some ((match idx with | 0 => 0 | 1 => 10 | 2 => 15 | 3 => 30 | 4 => 20 | 5 => 50 | _ => 60 : Int),
+            vvCacheNew 0) := by
+  match idx with
+  | 0 => rfl | 1 => rfl | 2 => rfl | 3 => rfl | 4 => rfl | 5 => rfl | 6 => rfl
+  | n + 7 => omega
+
+private theorem bisect_right_read (idx : Nat) (h : idx < 7) :
+    (vvReadPk (fun _ => 0) bisectInversionRightView (vvCacheNew 0) 0 idx).1 =
+      some ((match idx with | 0 => 0 | 1 => 10 | 2 => 40 | 3 => 30 | 4 => 50 | 5 => 60 | _ => 70 : Int),
+            vvCacheNew 0) := by
+  match idx with
+  | 0 => rfl | 1 => rfl | 2 => rfl | 3 => rfl | 4 => rfl | 5 => rfl | 6 => rfl
+  | n + 7 => omega
+
+private theorem bisect_inversion_fixtures :
+    (bsearchExactLazy (fun _ => 0) bisectInversionLeftView 0 7 (vvCacheNew 0) 50).res = .err ∧
+    (bsearchLowerLazy (fun _ => 0) bisectInversionLeftView 0 7 (vvCacheNew 0) 50).res = .err ∧
+    (bsearchExactLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 10).res = .err ∧
+    (bsearchLowerLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 15).res = .err := by
+  have h70 : (7 == 0) = false := rfl
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold bsearchExactLazy
+    rw [h70]; simp only [Bool.false_eq_true, ↓reduceIte, Nat.reduceSub]
+    rw [bsearchExactLoop]; simp only [Nat.zero_le, ↓reduceDIte, Nat.sub_zero, Nat.reduceDiv, Nat.zero_add]
+    rw [bisect_left_read 3 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rw [bsearchExactLoop]; simp only [Nat.reduceLeDiff, ↓reduceDIte, Nat.reduceSub, Nat.reduceDiv, Nat.reduceAdd]
+    rw [bisect_left_read 5 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Int.reduceLT, decide_true, Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+               beq_self_eq_true]
+    rw [bisect_left_read 4 (by omega)]; rfl
+  · unfold bsearchLowerLazy
+    rw [h70]; simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [bsearchLowerLoop]; simp only [Nat.reduceLT, ↓reduceDIte, Nat.sub_zero, Nat.reduceDiv, Nat.zero_add]
+    rw [bisect_left_read 3 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Int.reduceLT, Nat.reduceAdd]
+    rw [bsearchLowerLoop]; simp only [Nat.reduceLT, ↓reduceDIte, Nat.reduceSub, Nat.reduceDiv, Nat.reduceAdd]
+    rw [bisect_left_read 5 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Int.reduceLT, decide_true, Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rw [bsearchLowerLoop]; simp only [Nat.reduceLT, ↓reduceDIte, Nat.reduceSub, Nat.reduceDiv, Nat.add_zero]
+    rw [bisect_left_read 4 (by omega)]; rfl
+  · unfold bsearchExactLazy
+    rw [h70]; simp only [Bool.false_eq_true, ↓reduceIte, Nat.reduceSub]
+    rw [bsearchExactLoop]; simp only [Nat.zero_le, ↓reduceDIte, Nat.sub_zero, Nat.reduceDiv, Nat.zero_add]
+    rw [bisect_right_read 3 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Int.reduceLT, Nat.reduceSub]
+    rw [bsearchExactLoop]; simp only [Nat.zero_le, ↓reduceDIte, Nat.sub_zero, Nat.reduceDiv, Nat.zero_add]
+    rw [bisect_right_read 1 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Int.reduceLT, decide_true, Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+               beq_self_eq_true, Nat.sub_self, Nat.reduceAdd, Nat.reduceLT]
+    rw [bisect_right_read 0 (by omega)]; dsimp only [checkLoBound]
+    simp only [Int.reduceLT, decide_true, Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rw [bisect_right_read 2 (by omega)]; rfl
+  · unfold bsearchLowerLazy
+    rw [h70]; simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [bsearchLowerLoop]; simp only [Nat.reduceLT, ↓reduceDIte, Nat.sub_zero, Nat.reduceDiv, Nat.zero_add]
+    rw [bisect_right_read 3 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Int.reduceLT]
+    rw [bsearchLowerLoop]; simp only [Nat.reduceLT, ↓reduceDIte, Nat.sub_zero, Nat.reduceDiv, Nat.zero_add]
+    rw [bisect_right_read 1 (by omega)]; dsimp only [checkPivotBounds]
+    simp only [Int.reduceLT, decide_true, Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceAdd]
+    rw [bsearchLowerLoop]; simp only [Nat.reduceLT, ↓reduceDIte, Nat.reduceSub, Nat.reduceDiv, Nat.add_zero]
+    rw [bisect_right_read 2 (by omega)]; rfl
+
+/-- R2-P2 Theorem 6: Both closed `[lo, hi]` `bsearch-exact-lazy` and half-open `[lo, hi)`
+    `bsearch-lower-lazy` thread verified canonical-i61 reads (`vvReadPk` via `vvReadSlice`) and the
+    evolving `VerifiedCache` through every step, short-circuit on left-neighbor failure, reuse
+    checked neighbor keys without re-reading, terminate in `≤ Nat.log2 nrows + 1` probes
+    (`≤ Nat.log2 nrows + 2` calls) plus `≤ 2` terminal neighbor reads, keep every read in
+    `[pkOff, rowOffsOff) ⊆ [0, v.payLen)` (never indexing `pk(nrows)`), prove the GENERAL
+    visited-pivot and saved-bound invariants for every `.ok` result (so ANY violated visited-pivot
+    or saved-bound comparison forces `.err`), and reject concrete left (`50`) & right (`10` exact /
+    `15` lower) inversion byte fixtures. -/
+theorem adms_v2_lazy_bisect_terminates_and_bounds_safe
+    (crcBytes : List UInt8 → Nat) (crcChain : List UInt8 → List UInt8 → Nat)
+    (v : VvView) (pkOff nrows rowOffsOff : Nat) (c0 : VvCache) (target : Int)
+    (hPkSpan : pkOff + nrows * 8 ≤ rowOffsOff)
+    (hRowLe : rowOffsOff ≤ v.payLen) :
+    let ex := bsearchExactLazy crcBytes v pkOff nrows c0 target
+    let lo := bsearchLowerLazy crcBytes v pkOff nrows c0 target
+    -- (a) Bounds safety & verified-read domination over evolving reachable VerifiedCache
+    (∀ r ∈ ex.reads, pkOff ≤ r.op.off ∧ r.op.off + r.op.len ≤ rowOffsOff ∧ r.op.off + r.op.len ≤ v.payLen ∧
+      (∀ k, r.key = some k → r.verified = true ∧ vvPkAt v pkOff r.idx = some k)) ∧
+    (∀ r ∈ lo.reads, pkOff ≤ r.op.off ∧ r.op.off + r.op.len ≤ rowOffsOff ∧ r.op.off + r.op.len ≤ v.payLen ∧
+      (∀ k, r.key = some k → r.verified = true ∧ vvPkAt v pkOff r.idx = some k)) ∧
+    (VvCacheReach crcBytes crcChain c0 →
+      VvCacheReach crcBytes crcChain ex.cache ∧ VvCacheReach crcBytes crcChain lo.cache) ∧
+    -- (b) Exact probe, recursive-call, and terminal-neighbor bounds
+    ex.nbrReads ≤ 2 ∧ lo.nbrReads ≤ 2 ∧
+    (nrows = 0 → ex.res = .ok none ∧ ex.reads = [] ∧ ex.cache = c0 ∧
+                 lo.res = .ok 0 ∧ lo.reads = [] ∧ lo.cache = c0) ∧
+    (1 ≤ nrows →
+      ex.probes ≤ Nat.log2 nrows + 1 ∧ ex.calls ≤ Nat.log2 nrows + 2 ∧
+      lo.probes ≤ Nat.log2 nrows + 1 ∧ lo.calls ≤ Nat.log2 nrows + 2) ∧
+    -- (c) General visited-pivot & terminal saved-bound invariants on EVERY .ok result
+    (∀ rv, ex.res = .ok rv → ∀ p ∈ ex.pivots, checkPivotBounds p.loBound p.hiBound p.mpk = true) ∧
+    (∀ idx, ex.res = .ok (some idx) →
+      idx < nrows ∧ vvPkAt v pkOff idx = some target ∧
+      (idx > 0 → ∃ lpk, vvPkAt v pkOff (idx - 1) = some lpk ∧
+        lpk < target ∧ checkLoBound ex.finalLoBound (idx - 1) lpk = true) ∧
+      (idx + 1 < nrows → ∃ rpk, vvPkAt v pkOff (idx + 1) = some rpk ∧
+        target < rpk ∧ checkHiBound ex.finalHiBound (idx + 1) rpk = true)) ∧
+    (∀ pos, lo.res = .ok pos →
+      (∀ p ∈ lo.pivots, checkPivotBounds p.loBound p.hiBound p.mpk = true) ∧
+      pos ≤ nrows ∧
+      (pos > 0 → ∃ lpk, vvPkAt v pkOff (pos - 1) = some lpk ∧
+        lpk < target ∧ checkLoBound lo.finalLoBound (pos - 1) lpk = true) ∧
+      (pos < nrows → ∃ rpk, vvPkAt v pkOff pos = some rpk ∧
+        target ≤ rpk ∧ checkHiBound lo.finalHiBound pos rpk = true) ∧
+      (pos > 0 → pos < nrows → ∀ lpk rpk,
+        vvPkAt v pkOff (pos - 1) = some lpk → vvPkAt v pkOff pos = some rpk → lpk < rpk)) ∧
+    -- (d) General violation => .err (any violated visited pivot or saved-bound forces .err!) + byte fixtures
+    ((∃ p ∈ ex.pivots, checkPivotBounds p.loBound p.hiBound p.mpk = false) → ex.res = .err) ∧
+    ((∃ p ∈ lo.pivots, checkPivotBounds p.loBound p.hiBound p.mpk = false) → lo.res = .err) ∧
+    (∀ idx lpk, idx > 0 → vvPkAt v pkOff (idx - 1) = some lpk →
+      (lpk ≥ target ∨ checkLoBound ex.finalLoBound (idx - 1) lpk = false) → ex.res ≠ .ok (some idx)) ∧
+    (∀ pos lpk, pos > 0 → vvPkAt v pkOff (pos - 1) = some lpk →
+      (lpk ≥ target ∨ checkLoBound lo.finalLoBound (pos - 1) lpk = false) → lo.res ≠ .ok pos) ∧
+    (∀ pos rpk, pos < nrows → vvPkAt v pkOff pos = some rpk →
+      (rpk < target ∨ checkHiBound lo.finalHiBound pos rpk = false) → lo.res ≠ .ok pos) ∧
+    ((bsearchExactLazy (fun _ => 0) bisectInversionLeftView 0 7 (vvCacheNew 0) 50).res = .err ∧
+     (bsearchLowerLazy (fun _ => 0) bisectInversionLeftView 0 7 (vvCacheNew 0) 50).res = .err ∧
+     (bsearchExactLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 10).res = .err ∧
+     (bsearchLowerLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 15).res = .err) := by
+  dsimp only; unfold bsearchExactLazy bsearchLowerLazy
+  have hFix := bisect_inversion_fixtures
+  by_cases hn0 : nrows = 0
+  · subst hn0
+    simp only [beq_self_eq_true, ↓reduceIte]
+    refine ⟨(fun _ h => by cases h), (fun _ h => by cases h), fun hR => ⟨hR, hR⟩,
+            by omega, by omega,
+            fun _ => ⟨trivial, trivial, trivial, trivial, trivial, trivial⟩, fun h1 => by omega,
+            (fun _ _ _ h => by cases h), (fun _ h => by cases h),
+            (fun pos hp => by injection hp with heq; subst heq; exact ⟨(fun _ h => by cases h), by omega, fun h => by omega, fun h => by omega, fun h => by omega⟩),
+            (fun ⟨_, h, _⟩ => by cases h), (fun ⟨_, h, _⟩ => by cases h),
+            (fun _ _ _ _ _ hc => by cases hc),
+            (fun pos _ hpos _ _ hc => by injection hc with heq; omega),
+            (fun pos _ hlt _ _ _ => by omega),
+            ⟨hFix.1, hFix.2.1, hFix.2.2.1, hFix.2.2.2⟩⟩
+  · have hne : (nrows == 0) = false := by cases h : (nrows == 0) <;> simp_all
+    simp only [hne, Bool.false_eq_true, ↓reduceIte]
+    have hEx := bsearchExactLoop_safe crcBytes crcChain v pkOff nrows rowOffsOff target hPkSpan hRowLe
+      nrows 0 (nrows - 1) c0 none none (by omega) (fun _ => by omega) (fun h => by omega)
+    have hLo := bsearchLowerLoop_safe crcBytes crcChain v pkOff nrows rowOffsOff target hPkSpan hRowLe
+      nrows 0 nrows c0 none none (by omega) (by omega) (by omega)
+    have hPos : 1 ≤ nrows := by omega
+    refine ⟨hEx.1, hLo.1, fun hR => ⟨hEx.2.1 hR, hLo.2.1 hR⟩,
+            hEx.2.2.1, hLo.2.2.1, fun hc => False.elim (hn0 hc),
+            fun _ => ⟨(hEx.2.2.2.2.1 hPos).1, (hEx.2.2.2.2.1 hPos).2,
+                      (hLo.2.2.2.2.1 hPos).1, (hLo.2.2.2.2.1 hPos).2⟩,
+            hEx.2.2.2.2.2.1, hEx.2.2.2.2.2.2, hLo.2.2.2.2.2, ?_, ?_, ?_, ?_, ?_,
+            ⟨hFix.1, hFix.2.1, hFix.2.2.1, hFix.2.2.2⟩⟩
+    · rintro ⟨p, hp, hBad⟩
+      cases hres : (bsearchExactLoop crcBytes v pkOff nrows target 0 (nrows - 1) c0 none none).res with
+      | err => rfl
+      | ok rv =>
+        have hGood := hEx.2.2.2.2.2.1 rv hres p hp
+        rw [hGood] at hBad; cases hBad
+    · rintro ⟨p, hp, hBad⟩
+      cases hres : (bsearchLowerLoop crcBytes v pkOff nrows target 0 nrows c0 none none).res with
+      | err => rfl
+      | ok pos =>
+        have hGood := (hLo.2.2.2.2.2 pos hres).1 p hp
+        rw [hGood] at hBad; cases hBad
+    · intro idx lpk hgt hPk hBad hOk
+      have ⟨l0, hl0, hlt, hcb⟩ := (hEx.2.2.2.2.2.2 idx hOk).2.2.1 hgt
+      rw [hPk] at hl0; injection hl0 with heq; subst heq
+      rcases hBad with hge | hfl
+      · omega
+      · rw [hcb] at hfl; cases hfl
+    · intro pos lpk hgt hPk hBad hOk
+      have ⟨l0, hl0, hlt, hcb⟩ := (hLo.2.2.2.2.2 pos hOk).2.2.1 hgt
+      rw [hPk] at hl0; injection hl0 with heq; subst heq
+      rcases hBad with hge | hfl
+      · omega
+      · rw [hcb] at hfl; cases hfl
+    · intro pos rpk hltN hPk hBad hOk
+      have ⟨r0, hr0, hle, hcb⟩ := (hLo.2.2.2.2.2 pos hOk).2.2.2.1 hltN
+      rw [hPk] at hr0; injection hr0 with heq; subst heq
+      rcases hBad with hlt | hfl
+      · omega
+      · rw [hcb] at hfl; cases hfl
+
+-- ---------------------------------------------------------------------------
+-- R2-P2 Theorem 7: Complete ext-bytes Lifecycle Unmap / Unlink Safety
+-- ---------------------------------------------------------------------------
+
+/-- All mapped backing kinds tracked in `h->mapped_segs`. -/
+inductive EbLifeKind where
+  | manifestRows
+  | manifestSearch
+  | vecImportCopy
+  | vecImportExternal
+  deriving DecidableEq
+
+/-- Complete 12-field live root tuple of `CoreState` / `Engine` (including `verifiedBlocks`
+    holding `CoreState.r2.verified-blocks` `entry-raw : ext-bytes` references). -/
+structure EbLifeRoots where
+  pubSnap : List Nat
+  durSnap : List Nat
+  stagedHeadSnap : List Nat
+  staged : List Nat
+  pubUnflushed : List Nat
+  cutTbls : List Nat
+  pendingFfiPayload : List Nat
+  openLoadedSegs : List Nat
+  ckptAttachedSegs : List Nat
+  searchIndexes : List Nat
+  vectors : List Nat
+  verifiedBlocks : List Nat
+
+def ebEmptyRoots : EbLifeRoots :=
+  ⟨[], [], [], [], [], [], [], [], [], [], [], []⟩
+
+/-- The 11 non-cache live roots (snapshots, staged/cut tables, pending FFI, loaded/attached segs,
+    search indexes, vectors). Core roots MUST be dropped by snapshot/state transitions BEFORE
+    `ordinary_retire` can evict `verifiedBlocks` and retire a token! -/
+def ebCoreRoots (tok : Nat) (r : EbLifeRoots) : Prop :=
+  tok ∈ r.pubSnap ∨ tok ∈ r.durSnap ∨ tok ∈ r.stagedHeadSnap ∨ tok ∈ r.staged ∨
+  tok ∈ r.pubUnflushed ∨ tok ∈ r.cutTbls ∨ tok ∈ r.pendingFfiPayload ∨
+  tok ∈ r.openLoadedSegs ∨ tok ∈ r.ckptAttachedSegs ∨ tok ∈ r.searchIndexes ∨
+  tok ∈ r.vectors
+
+def ebTokenInRoots (tok : Nat) (r : EbLifeRoots) : Prop :=
+  ebCoreRoots tok r ∨ tok ∈ r.verifiedBlocks
+
+def ebRemoveTok (tok : Nat) (xs : List Nat) : List Nat :=
+  xs.filter (fun x => x != tok)
+
+/-- Evict `tok` ONLY from `verifiedBlocks` (modeling `vblk-evict-key` during `ordinary_retire`,
+    leaving all 11 core roots untouched!). -/
+def ebEvictVerifiedBlocks (tok : Nat) (r : EbLifeRoots) : EbLifeRoots :=
+  { r with verifiedBlocks := ebRemoveTok tok r.verifiedBlocks }
+
+/-- Lifecycle record for one host-registered `ext-bytes` mapping. -/
+structure EbLifeEntry where
+  tok : Nat
+  kind : EbLifeKind
+  ownerIncarnation : Nat
+  importId : Nat
+  publishedGen : Option Nat
+  retired : Bool
+  durableManifestReplaced : Bool
+  pubUnambiguous : Bool
+  unmapAttempted : Bool
+  revokeRc : Option Nat
+  unmapped : Bool
+  unlinked : Bool
+  deriving DecidableEq
+
+/-- Combined host + engine lifecycle state with explicit handle incarnation, pending vector-import
+    receipts `(importId, tok)`, active durable manifest generation, publication uncertainty flag,
+    and `UNMAP_FAIL` quarantine flag. -/
+structure EbLifeState where
+  incarnation : Nat
+  pendingImports : List (Nat × Nat)
+  activeManifestGen : Nat
+  pubUncertain : Bool
+  unmapQuarantined : Bool
+  ffiDepth : Nat
+  poisoned : Bool
+  closed : Bool
+  roots : EbLifeRoots
+  entries : List EbLifeEntry
+
+/-- Derived unmap precondition: owner-bound, retired, zero live references across ALL 12 root
+    fields (including `verifiedBlocks`), and `TC.ffi_depth == 0`. -/
+def ebMayUnmap (s : EbLifeState) (e : EbLifeEntry) : Prop :=
+  e.ownerIncarnation = s.incarnation ∧
+  e.retired = true ∧ ¬ ebTokenInRoots e.tok s.roots ∧ s.ffiDepth = 0
+
+/-- Derived unlink precondition: NEVER holds for `vecImportExternal`; requires non-quarantined
+    edition, `may_unmap`, `unmapped = true`, AND explicit `revokeRc = some 0`; for manifest
+    segments additionally requires durable manifest replacement + unambiguous publication +
+    `pubUncertain = false`. -/
+def ebMayUnlink (s : EbLifeState) (e : EbLifeEntry) : Prop :=
+  match e.kind with
+  | .vecImportExternal => False
+  | .vecImportCopy =>
+      ebMayUnmap s e ∧ s.unmapQuarantined = false ∧ e.unmapped = true ∧ e.revokeRc = some 0
+  | .manifestRows | .manifestSearch =>
+      ebMayUnmap s e ∧ s.unmapQuarantined = false ∧ e.unmapped = true ∧ e.revokeRc = some 0 ∧
+      e.durableManifestReplaced = true ∧ e.pubUnambiguous = true ∧ s.pubUncertain = false
+
+def ebInitialPubGen (kind : EbLifeKind) (gen : Nat) : Option Nat :=
+  match kind with
+  | .manifestRows | .manifestSearch => some gen
+  | .vecImportCopy | .vecImportExternal => none
+
+/-- Next state produced by `unmap_attempt`: `rc = 0` marks `unmapped := true, revokeRc := some 0`,
+    while `rc ≠ 0` (`ADM_EXT_BYTES_ERR_UNMAP_FAIL`) leaves `unmapped := false` and sets `unmapQuarantined := true`. -/
+def ebUnmapNextState (s : EbLifeState) (e : EbLifeEntry) (es1 es2 : List EbLifeEntry) (rc : Nat) :
+    EbLifeState :=
+  if rc = 0 then
+    { s with entries := es1 ++ { e with unmapAttempted := true,
+                                        revokeRc := some 0,
+                                        unmapped := true } :: es2 }
+  else
+    { s with unmapQuarantined := true,
+             entries := es1 ++ { e with unmapAttempted := true,
+                                        revokeRc := some rc,
+                                        unmapped := false } :: es2 }
+
+/-- Non-tautological lifecycle transition system:
+    - `stage_import` creates `(importId, tok)` host receipts for vector imports;
+    - `attach_commit` constrains `newRoots ⊆ s.roots ∪ {tok}` (NO assumed `hPreserve`!) and checks
+      `(importId, tok) ∈ s.pendingImports` for imports;
+    - `snapshot_drop_core_roots` models monotone shrinking of core roots (leaving `verifiedBlocks`
+      intact until eviction);
+    - `publish_manifest_durable` / `publish_manifest_uncertain` explicitly drive manifest generation
+      advancement & `durableManifestReplaced`/`pubUnambiguous` (NEVER manufactured from arbitrary Bools!);
+    - `ordinary_retire` REQUIRES `¬ ebCoreRoots e.tok s.roots` BEFORE retiring and evicts `e.tok`
+      from `verifiedBlocks`;
+    - `trap_or_failed_open_drain` & `terminal_close` REQUIRE `s.ffiDepth = 0` (FFI must unwind first!);
+    - `reopen_new_incarnation` rotates `incarnation` strictly upward after full close & unmap;
+    - `unmap_attempt` splits `revokeRc == 0` (sets `unmapped := true`) vs `revokeRc ≠ 0`
+      (`ADM_EXT_BYTES_ERR_UNMAP_FAIL`: leaves `unmapped := false`, sets `unmapQuarantined := true`!). -/
+inductive EbLifeStep : EbLifeState → EbLifeState → Prop where
+  | stage_import (s : EbLifeState) (tok importId : Nat)
+      (hNotClosed : s.closed = false)
+      (hNotPoisoned : s.poisoned = false)
+      (hImpPos : importId > 0)
+      (hFreshTok : ∀ e ∈ s.entries, e.tok ≠ tok) :
+      EbLifeStep s { s with pendingImports := (importId, tok) :: s.pendingImports }
+  | attach_commit (s : EbLifeState) (tok importId : Nat) (kind : EbLifeKind) (newRoots : EbLifeRoots)
+      (hNotClosed : s.closed = false)
+      (hNotPoisoned : s.poisoned = false)
+      (hFresh : ∀ e ∈ s.entries, e.tok ≠ tok)
+      (hRootsSub : ∀ x, ebTokenInRoots x newRoots → ebTokenInRoots x s.roots ∨ x = tok)
+      (hImportReceipt : (kind = .vecImportCopy ∨ kind = .vecImportExternal) →
+        (importId, tok) ∈ s.pendingImports ∧ importId > 0) :
+      EbLifeStep s
+        { s with pendingImports := s.pendingImports.filter (fun p => p != (importId, tok)),
+                 roots := newRoots,
+                 entries := ⟨tok, kind, s.incarnation, importId, ebInitialPubGen kind s.activeManifestGen,
+                             false, false, false, false, none, false, false⟩ :: s.entries }
+  | ffi_enter (s : EbLifeState) :
+      EbLifeStep s { s with ffiDepth := s.ffiDepth + 1 }
+  | ffi_exit (s : EbLifeState) (d : Nat) (hd : s.ffiDepth = d + 1) :
+      EbLifeStep s { s with ffiDepth := d }
+  | snapshot_drop_core_roots (s : EbLifeState) (newRoots : EbLifeRoots)
+      (hShrink : ∀ x, ebTokenInRoots x newRoots → ebTokenInRoots x s.roots)
+      (hVbSame : newRoots.verifiedBlocks = s.roots.verifiedBlocks) :
+      EbLifeStep s { s with roots := newRoots }
+  | publish_manifest_durable (s : EbLifeState) (newGen : Nat)
+      (hNotClosed : s.closed = false)
+      (hNotPoisoned : s.poisoned = false)
+      (hGenAdv : newGen > s.activeManifestGen) :
+      EbLifeStep s
+        { s with activeManifestGen := newGen,
+                 pubUncertain := false,
+                 entries := s.entries.map (fun e =>
+                   match e.kind, e.publishedGen with
+                   | .manifestRows, some g | .manifestSearch, some g =>
+                     if g < newGen then
+                       { e with durableManifestReplaced := true, pubUnambiguous := true }
+                     else e
+                   | _, _ => e) }
+  | publish_manifest_uncertain (s : EbLifeState) :
+      EbLifeStep s { s with pubUncertain := true }
+  | ordinary_retire (s : EbLifeState) (e : EbLifeEntry) (es1 es2 : List EbLifeEntry)
+      (heq : s.entries = es1 ++ e :: es2)
+      (hNoCore : ¬ ebCoreRoots e.tok s.roots)
+      (hNotUnlinked : e.unlinked = false) :
+      EbLifeStep s { s with roots := ebEvictVerifiedBlocks e.tok s.roots,
+                            entries := es1 ++ { e with retired := true } :: es2 }
+  | typed_abort (s : EbLifeState) (e : EbLifeEntry) (es1 es2 : List EbLifeEntry)
+      (heq : s.entries = es1 ++ e :: es2)
+      (hNoRoot : ¬ ebTokenInRoots e.tok s.roots)
+      (hDepth : s.ffiDepth = 0)
+      (hNotUnlinked : e.unlinked = false) :
+      EbLifeStep s { s with entries := es1 ++ { e with retired := true } :: es2 }
+  | pre_commit_trap (s : EbLifeState) :
+      EbLifeStep s { s with poisoned := true }
+  | trap_or_failed_open_drain (s : EbLifeState)
+      (hPoisoned : s.poisoned = true)
+      (hDepth : s.ffiDepth = 0) :
+      EbLifeStep s { s with roots := ebEmptyRoots,
+                            entries := s.entries.map (fun e => { e with retired := true }) }
+  | terminal_close (s : EbLifeState) (hDepth : s.ffiDepth = 0) :
+      EbLifeStep s { s with closed := true,
+                            roots := ebEmptyRoots,
+                            entries := s.entries.map (fun e => { e with retired := true }) }
+  | reopen_new_incarnation (s : EbLifeState) (newInc : Nat)
+      (hClosed : s.closed = true)
+      (hDepth : s.ffiDepth = 0)
+      (hAllUnmapped : ∀ e ∈ s.entries, e.unmapped = true)
+      (hIncGt : newInc > s.incarnation) :
+      EbLifeStep s ⟨newInc, [], s.activeManifestGen, false, false, 0, false, false, ebEmptyRoots, []⟩
+  | unmap_attempt (s : EbLifeState) (e : EbLifeEntry) (es1 es2 : List EbLifeEntry) (rc : Nat)
+      (heq : s.entries = es1 ++ e :: es2)
+      (hNotUnmapped : e.unmapped = false)
+      (hMay : ebMayUnmap s e) :
+      EbLifeStep s (ebUnmapNextState s e es1 es2 rc)
+  | unlink_file (s : EbLifeState) (e : EbLifeEntry) (es1 es2 : List EbLifeEntry)
+      (heq : s.entries = es1 ++ e :: es2)
+      (hMay : ebMayUnlink s e) :
+      EbLifeStep s { s with entries := es1 ++ { e with unlinked := true } :: es2 }
+
+inductive EbLifeStar : EbLifeState → EbLifeState → Prop where
+  | refl (s : EbLifeState) : EbLifeStar s s
+  | step {s1 s2 s3 : EbLifeState} (h1 : EbLifeStep s1 s2) (h2 : EbLifeStar s2 s3) : EbLifeStar s1 s3
+
+/-- Reachable safety invariant preserved by every lifecycle transition across handle incarnations. -/
+def ebLifeInv (s : EbLifeState) : Prop :=
+  ∀ e ∈ s.entries,
+    e.ownerIncarnation = s.incarnation ∧
+    ((e.kind = .manifestRows ∨ e.kind = .manifestSearch) →
+      ∃ g, e.publishedGen = some g ∧ g ≤ s.activeManifestGen ∧
+        (e.durableManifestReplaced = true → g < s.activeManifestGen)) ∧
+    ((e.kind = .vecImportCopy ∨ e.kind = .vecImportExternal) → e.importId > 0) ∧
+    (e.unmapped = true →
+      e.retired = true ∧ e.revokeRc = some 0 ∧ ¬ ebTokenInRoots e.tok s.roots) ∧
+    (∀ rc, e.revokeRc = some rc → rc ≠ 0 →
+      e.unmapped = false ∧ e.unlinked = false ∧ s.unmapQuarantined = true) ∧
+    (e.unlinked = true →
+      e.kind ≠ .vecImportExternal ∧
+      e.unmapped = true ∧
+      e.revokeRc = some 0 ∧
+      e.retired = true ∧
+      ¬ ebTokenInRoots e.tok s.roots ∧
+      ((e.kind = .manifestRows ∨ e.kind = .manifestSearch) →
+        e.durableManifestReplaced = true ∧ e.pubUnambiguous = true ∧
+        ∃ g, e.publishedGen = some g ∧ g < s.activeManifestGen))
+
+private theorem ebRemoveTok_not_mem (tok : Nat) (xs : List Nat) : tok ∉ ebRemoveTok tok xs := by
+  induction xs with
+  | nil => intro h; cases h
+  | cons y ys ih =>
+    unfold ebRemoveTok at ih ⊢
+    simp only [List.filter_cons]
+    split
+    · rename_i hne
+      intro hm; simp only [List.mem_cons] at hm
+      rcases hm with rfl | htl
+      · simp at hne
+      · exact ih htl
+    · exact ih
+
+private theorem ebRemoveTok_sub {tok x : Nat} {xs : List Nat} (h : x ∈ ebRemoveTok tok xs) : x ∈ xs := by
+  induction xs with
+  | nil => simp [ebRemoveTok] at h
+  | cons y ys ih =>
+    unfold ebRemoveTok at h
+    simp only [List.filter_cons] at h
+    split at h
+    · simp only [List.mem_cons] at h ⊢
+      rcases h with rfl | htl
+      · exact Or.inl rfl
+      · exact Or.inr (ih htl)
+    · exact List.mem_cons_of_mem y (ih h)
+
+private theorem ebEvictVerifiedBlocks_mono {tok x : Nat} {r : EbLifeRoots}
+    (h : ¬ ebTokenInRoots x r) : ¬ ebTokenInRoots x (ebEvictVerifiedBlocks tok r) := by
+  intro hx
+  apply h
+  unfold ebTokenInRoots at hx ⊢
+  unfold ebEvictVerifiedBlocks at hx
+  rcases hx with hcore | hvb
+  · exact Or.inl hcore
+  · exact Or.inr (ebRemoveTok_sub hvb)
+
+private theorem ebEvictVerifiedBlocks_clears {tok : Nat} {r : EbLifeRoots}
+    (hNoCore : ¬ ebCoreRoots tok r) : ¬ ebTokenInRoots tok (ebEvictVerifiedBlocks tok r) := by
+  intro h
+  unfold ebTokenInRoots ebEvictVerifiedBlocks at h
+  rcases h with hcore | hvb
+  · exact hNoCore hcore
+  · exact ebRemoveTok_not_mem tok r.verifiedBlocks hvb
+
+private theorem ebEmptyRoots_not_in (tok : Nat) : ¬ ebTokenInRoots tok ebEmptyRoots := by
+  intro h
+  unfold ebTokenInRoots ebCoreRoots ebEmptyRoots at h
+  dsimp only at h
+  rcases h with (h | h | h | h | h | h | h | h | h | h | h) | h <;> cases h
+
+private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
+    (hInv : ebLifeInv s1) (hStep : EbLifeStep s1 s2) : ebLifeInv s2 := by
+  cases hStep with
+  | stage_import => exact hInv
+  | attach_commit tok importId kind newRoots _ _ hFresh hRootsSub hImp =>
+    intro e he
+    dsimp only at he
+    simp only [List.mem_cons] at he
+    rcases he with rfl | hOld
+    · refine ⟨rfl, ?_, ?_, (fun h => by cases h), (fun _ h => by cases h), (fun h => by cases h)⟩
+      · intro hman
+        dsimp only at hman ⊢
+        rcases hman with h | h <;> (rw [h]; exact ⟨s1.activeManifestGen, rfl, Nat.le_refl _, fun hc => by cases hc⟩)
+      · intro himp; dsimp only at himp ⊢; exact (hImp himp).2
+    · have ⟨hInc, hMan, hImpOld, hUnm, hFail, hUnl⟩ := hInv e hOld
+      have hTokNe : e.tok ≠ tok := hFresh e hOld
+      have hNotInNew : ∀ (hOldNot : ¬ ebTokenInRoots e.tok s1.roots), ¬ ebTokenInRoots e.tok newRoots := by
+        intro hOldNot hInNew
+        rcases hRootsSub e.tok hInNew with hInOld | hEq
+        · exact hOldNot hInOld
+        · exact hTokNe hEq
+      refine ⟨hInc, hMan, hImpOld,
+              fun hu => ⟨(hUnm hu).1, (hUnm hu).2.1, hNotInNew (hUnm hu).2.2⟩,
+              hFail,
+              fun hl => ?_⟩
+      have ⟨hk, hu, hr, hret, hnr, hman⟩ := hUnl hl
+      exact ⟨hk, hu, hr, hret, hNotInNew hnr, hman⟩
+  | ffi_enter => exact hInv
+  | ffi_exit d _ => exact hInv
+  | snapshot_drop_core_roots newRoots hShrink _ =>
+    intro e he
+    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e he
+    refine ⟨hInc, hMan, hImp,
+            fun hu => ⟨(hUnm hu).1, (hUnm hu).2.1, fun hIn => (hUnm hu).2.2 (hShrink e.tok hIn)⟩,
+            hFail,
+            fun hl => ?_⟩
+    have ⟨hk, hu, hr, hret, hnr, hman⟩ := hUnl hl
+    exact ⟨hk, hu, hr, hret, fun hIn => hnr (hShrink e.tok hIn), hman⟩
+  | publish_manifest_durable newGen _ _ hGenAdv =>
+    intro e he
+    dsimp only at he
+    simp only [List.mem_map] at he
+    rcases he with ⟨e0, h0, rfl⟩
+    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e0 h0
+    cases hk0 : e0.kind with
+    | manifestRows | manifestSearch =>
+      have ⟨g0, hg0, hgle, hrep⟩ := hMan (by rw [hk0]; first | exact Or.inl rfl | exact Or.inr rfl)
+      rw [hg0]; dsimp only
+      split
+      · rename_i hlt
+        refine ⟨hInc, (fun _ => ⟨g0, rfl, by omega, fun _ => hlt⟩),
+                (fun hi => by dsimp only at hi; rcases hi with h | h <;> cases h),
+                hUnm, hFail, fun hl => ?_⟩
+        have ⟨_, h2, h3, h4, h5, _⟩ := hUnl hl
+        exact ⟨(by intro hc; cases hc), h2, h3, h4, h5, fun _ => ⟨rfl, rfl, g0, rfl, hlt⟩⟩
+      · refine ⟨hInc, (fun _ => ⟨g0, hg0, by omega, fun hr => by have := hrep hr; omega⟩),
+                (fun hi => by rw [hk0] at hi; rcases hi with h | h <;> cases h),
+                hUnm, hFail, fun hl => ?_⟩
+        have ⟨h1, h2, h3, h4, h5, h6⟩ := hUnl hl
+        exact ⟨h1, h2, h3, h4, h5, fun hm => by
+          have ⟨a, b, g1, hg1, hglt⟩ := h6 hm
+          exact ⟨a, b, g1, hg1, by omega⟩⟩
+    | vecImportCopy | vecImportExternal =>
+      dsimp only
+      refine ⟨hInc, (fun hm => by rw [hk0] at hm; rcases hm with h | h <;> cases h),
+              (fun _ => hImp (by rw [hk0]; first | exact Or.inl rfl | exact Or.inr rfl)),
+              hUnm, hFail, fun hl => ?_⟩
+      have ⟨h1, h2, h3, h4, h5, h6⟩ := hUnl hl
+      exact ⟨h1, h2, h3, h4, h5, fun hm => by
+        have ⟨a, b, g1, hg1, hglt⟩ := h6 hm
+        exact ⟨a, b, g1, hg1, by omega⟩⟩
+  | publish_manifest_uncertain => exact hInv
+  | ordinary_retire e0 es1 es2 heq hNoCore hNotUnl =>
+    intro e he
+    dsimp only at he
+    simp only [List.mem_append, List.mem_cons] at he
+    rcases he with h1 | rfl | h2
+    · have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e (by rw [heq]; simp [h1])
+      refine ⟨hInc, hMan, hImp,
+              fun hu => ⟨(hUnm hu).1, (hUnm hu).2.1, ebEvictVerifiedBlocks_mono (hUnm hu).2.2⟩,
+              hFail, fun hl => ?_⟩
+      have ⟨hk, hu, hr, hret, hnr, hman⟩ := hUnl hl
+      exact ⟨hk, hu, hr, hret, ebEvictVerifiedBlocks_mono hnr, hman⟩
+    · have ⟨hInc, hMan, hImp, hUnm, hFail, _⟩ := hInv e0 (by rw [heq]; simp)
+      refine ⟨hInc, hMan, hImp,
+              fun hu => ⟨rfl, (hUnm hu).2.1, ebEvictVerifiedBlocks_clears hNoCore⟩,
+              hFail, fun hl => ?_⟩
+      dsimp only at hl; rw [hNotUnl] at hl; cases hl
+    · have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e (by rw [heq]; simp [h2])
+      refine ⟨hInc, hMan, hImp,
+              fun hu => ⟨(hUnm hu).1, (hUnm hu).2.1, ebEvictVerifiedBlocks_mono (hUnm hu).2.2⟩,
+              hFail, fun hl => ?_⟩
+      have ⟨hk, hu, hr, hret, hnr, hman⟩ := hUnl hl
+      exact ⟨hk, hu, hr, hret, ebEvictVerifiedBlocks_mono hnr, hman⟩
+  | typed_abort e0 es1 es2 heq hNoRoot _ hNotUnl =>
+    intro e he
+    dsimp only at he
+    simp only [List.mem_append, List.mem_cons] at he
+    rcases he with h1 | rfl | h2
+    · exact hInv e (by rw [heq]; simp [h1])
+    · have ⟨hInc, hMan, hImp, hUnm, hFail, _⟩ := hInv e0 (by rw [heq]; simp)
+      refine ⟨hInc, hMan, hImp, fun hu => ⟨rfl, (hUnm hu).2.1, hNoRoot⟩, hFail, fun hl => ?_⟩
+      dsimp only at hl; rw [hNotUnl] at hl; cases hl
+    · exact hInv e (by rw [heq]; simp [h2])
+  | pre_commit_trap => exact hInv
+  | trap_or_failed_open_drain _ _ =>
+    intro e he
+    dsimp only at he
+    simp only [List.mem_map] at he
+    rcases he with ⟨e0, h0, rfl⟩
+    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e0 h0
+    refine ⟨hInc, hMan, hImp,
+            fun hu => ⟨rfl, (hUnm hu).2.1, ebEmptyRoots_not_in e0.tok⟩,
+            hFail, fun hl => ?_⟩
+    have ⟨hk, hu, hr, _, _, hman⟩ := hUnl hl
+    exact ⟨hk, hu, hr, rfl, ebEmptyRoots_not_in e0.tok, hman⟩
+  | terminal_close _ =>
+    intro e he
+    dsimp only at he
+    simp only [List.mem_map] at he
+    rcases he with ⟨e0, h0, rfl⟩
+    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e0 h0
+    refine ⟨hInc, hMan, hImp,
+            fun hu => ⟨rfl, (hUnm hu).2.1, ebEmptyRoots_not_in e0.tok⟩,
+            hFail, fun hl => ?_⟩
+    have ⟨hk, hu, hr, _, _, hman⟩ := hUnl hl
+    exact ⟨hk, hu, hr, rfl, ebEmptyRoots_not_in e0.tok, hman⟩
+  | reopen_new_incarnation newInc _ _ _ _ =>
+    intro e he; cases he
+  | unmap_attempt e0 es1 es2 rc heq hNotUnm hMay =>
+    unfold ebUnmapNextState
+    by_cases hrc : rc = 0
+    · simp only [hrc, ↓reduceIte]
+      intro e he
+      dsimp only at he
+      simp only [List.mem_append, List.mem_cons] at he
+      rcases he with h1 | rfl | h2
+      · exact hInv e (by rw [heq]; simp [h1])
+      · have ⟨hInc, hMan, hImp, _, _, hUnl⟩ := hInv e0 (by rw [heq]; simp)
+        refine ⟨hInc, hMan, hImp,
+                fun _ => ⟨hMay.2.1, rfl, hMay.2.2.1⟩,
+                fun r' hr' hne => by injection hr' with h0; exact False.elim (hne h0.symm),
+                fun hl => ?_⟩
+        have ⟨hk, hu0, _, _, _, _⟩ := hUnl hl
+        rw [hNotUnm] at hu0; cases hu0
+      · exact hInv e (by rw [heq]; simp [h2])
+    · simp only [hrc, ↓reduceIte]
+      intro e he
+      dsimp only at he
+      simp only [List.mem_append, List.mem_cons] at he
+      rcases he with h1 | rfl | h2
+      · have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e (by rw [heq]; simp [h1])
+        exact ⟨hInc, hMan, hImp, hUnm, fun r' hr' hne => ⟨(hFail r' hr' hne).1, (hFail r' hr' hne).2.1, rfl⟩, hUnl⟩
+      · have ⟨hInc, hMan, hImp, _, _, hUnl⟩ := hInv e0 (by rw [heq]; simp)
+        have hNotUnl : e0.unlinked = false := by
+          cases hu : e0.unlinked
+          · rfl
+          · have := (hUnl hu).2.1; rw [hNotUnm] at this; cases this
+        exact ⟨hInc, hMan, hImp, (fun hu => by cases hu), (fun _ _ _ => ⟨rfl, hNotUnl, rfl⟩),
+               (fun hl => by rw [hNotUnl] at hl; cases hl)⟩
+      · have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e (by rw [heq]; simp [h2])
+        exact ⟨hInc, hMan, hImp, hUnm, fun r' hr' hne => ⟨(hFail r' hr' hne).1, (hFail r' hr' hne).2.1, rfl⟩, hUnl⟩
+  | unlink_file e0 es1 es2 heq hMay =>
+    intro e he
+    dsimp only at he
+    simp only [List.mem_append, List.mem_cons] at he
+    rcases he with h1 | rfl | h2
+    · exact hInv e (by rw [heq]; simp [h1])
+    · have ⟨hInc, hMan, hImp, hUnm, hFail, _⟩ := hInv e0 (by rw [heq]; simp)
+      cases hkd : e0.kind with
+      | vecImportExternal =>
+        unfold ebMayUnlink at hMay; rw [hkd] at hMay; exact False.elim hMay
+      | vecImportCopy =>
+        unfold ebMayUnlink at hMay; rw [hkd] at hMay hMan hImp
+        refine ⟨hInc, hMan, hImp, hUnm,
+                (fun r' hr' hne => by
+                  rw [hMay.2.2.2] at hr'; injection hr' with h0; exact False.elim (hne h0.symm)),
+                fun _ => ⟨(by intro hc; cases hc), hMay.2.2.1, hMay.2.2.2, hMay.1.2.1, hMay.1.2.2.1,
+                          fun hman => by rcases hman with h | h <;> cases h⟩⟩
+      | manifestRows =>
+        unfold ebMayUnlink at hMay; rw [hkd] at hMay
+        have ⟨g, hg, _, hrep⟩ := hMan (Or.inl hkd)
+        rw [hkd] at hMan hImp
+        refine ⟨hInc, hMan, hImp, hUnm,
+                (fun r' hr' hne => by
+                  rw [hMay.2.2.2.1] at hr'; injection hr' with h0; exact False.elim (hne h0.symm)),
+                fun _ => ⟨(by intro hc; cases hc), hMay.2.2.1, hMay.2.2.2.1, hMay.1.2.1, hMay.1.2.2.1,
+                          fun _ => ⟨hMay.2.2.2.2.1, hMay.2.2.2.2.2.1, g, hg, hrep hMay.2.2.2.2.1⟩⟩⟩
+      | manifestSearch =>
+        unfold ebMayUnlink at hMay; rw [hkd] at hMay
+        have ⟨g, hg, _, hrep⟩ := hMan (Or.inr hkd)
+        rw [hkd] at hMan hImp
+        refine ⟨hInc, hMan, hImp, hUnm,
+                (fun r' hr' hne => by
+                  rw [hMay.2.2.2.1] at hr'; injection hr' with h0; exact False.elim (hne h0.symm)),
+                fun _ => ⟨(by intro hc; cases hc), hMay.2.2.1, hMay.2.2.2.1, hMay.1.2.1, hMay.1.2.2.1,
+                          fun _ => ⟨hMay.2.2.2.2.1, hMay.2.2.2.2.2.1, g, hg, hrep hMay.2.2.2.2.1⟩⟩⟩
+    · exact hInv e (by rw [heq]; simp [h2])
+
+private theorem ebLifeStar_preserves_inv {s1 s2 : EbLifeState}
+    (hInv : ebLifeInv s1) (hStar : EbLifeStar s1 s2) : ebLifeInv s2 := by
+  induction hStar with
+  | refl _ => exact hInv
+  | step h1 _ ih => exact ih (ebLifeStep_preserves_inv hInv h1)
+
+/-- R2-P2 Theorem 7: Complete non-tautological `ext-bytes` lifecycle safety across `stage_import`,
+    constrained `attach_commit` (`newRoots ⊆ roots ∪ {tok}` + `importId` receipt), `snapshot_drop_core_roots`,
+    explicit `publish_manifest_durable`/`publish_manifest_uncertain`, `ordinary_retire` (requiring
+    unreferenced core roots + evicting `verifiedBlocks`), `typed_abort`, `trap_or_failed_open_drain`
+    (requiring `ffiDepth = 0`), `terminal_close`, `reopen_new_incarnation` (distinct handle incarnations),
+    split `unmap_attempt` (`revokeRc = 0` vs `UNMAP_FAIL` quarantine), and `unlink_file`:
+    (1) multi-step reachability preserves `ebLifeInv` across arbitrary handle incarnations;
+    (2) any unmapped entry in ANY reachable state has `ownerIncarnation = s.incarnation`, `retired = true`,
+        `revokeRc = some 0`, AND zero live references in all 12 roots (incl. `verifiedBlocks`);
+    (3) any failed `unmap_attempt` (`rc ≠ 0`) NEVER sets `unmapped = true` or `unlinked = true` AND
+        quarantines the edition (`unmapQuarantined = true`);
+    (4) `vecImportExternal` is NEVER unlinked in any reachable state and NEVER satisfies `ebMayUnlink`;
+    (5) every unlinked manifest segment in ANY reachable state strictly required an actual prior
+        `publish_manifest_durable` step (`publishedGen = some g < s.activeManifestGen`), confirmed
+        `revokeRc = some 0`, `unmapped = true`, and zero live roots! -/
+theorem ext_bytes_lifecycle_unmap_unlink_safe :
+    -- (1) Multi-step reachability preserves ebLifeInv from any initial handle incarnation & manifest gen
+    (∀ (inc gen0 : Nat) (s : EbLifeState),
+      EbLifeStar ⟨inc, [], gen0, false, false, 0, false, false, ebEmptyRoots, []⟩ s → ebLifeInv s) ∧
+    -- (2) Derived from reachability: every unmapped entry is owner-bound, retired, revokeRc=0, and unreferenced (incl. verifiedBlocks)
+    (∀ (inc gen0 : Nat) (s : EbLifeState) (e : EbLifeEntry),
+      EbLifeStar ⟨inc, [], gen0, false, false, 0, false, false, ebEmptyRoots, []⟩ s →
+      e ∈ s.entries → e.unmapped = true →
+      e.ownerIncarnation = s.incarnation ∧ e.retired = true ∧ e.revokeRc = some 0 ∧
+      ¬ ebTokenInRoots e.tok s.roots ∧ e.tok ∉ s.roots.verifiedBlocks) ∧
+    -- (3) Failed unmap (UNMAP_FAIL, rc ≠ 0) quarantines edition and NEVER unmaps or unlinks
+    (∀ (inc gen0 : Nat) (s : EbLifeState) (e : EbLifeEntry) (rc : Nat),
+      EbLifeStar ⟨inc, [], gen0, false, false, 0, false, false, ebEmptyRoots, []⟩ s →
+      e ∈ s.entries → e.revokeRc = some rc → rc ≠ 0 →
+      e.unmapped = false ∧ e.unlinked = false ∧ s.unmapQuarantined = true) ∧
+    -- (4) vecImportExternal NEVER satisfies may_unlink and is NEVER unlinked in any reachable state
+    (∀ (s : EbLifeState) (e : EbLifeEntry),
+      e.kind = .vecImportExternal → ¬ ebMayUnlink s e) ∧
+    (∀ (inc gen0 : Nat) (s : EbLifeState) (e : EbLifeEntry),
+      EbLifeStar ⟨inc, [], gen0, false, false, 0, false, false, ebEmptyRoots, []⟩ s →
+      e ∈ s.entries → e.kind = .vecImportExternal → e.unlinked = false) ∧
+    -- (5) Derived from reachability: unlinking a manifest segment requires prior durable manifest advance (g < activeManifestGen) + revokeRc = 0
+    (∀ (inc gen0 : Nat) (s : EbLifeState) (e : EbLifeEntry),
+      EbLifeStar ⟨inc, [], gen0, false, false, 0, false, false, ebEmptyRoots, []⟩ s →
+      e ∈ s.entries → (e.kind = .manifestRows ∨ e.kind = .manifestSearch) → e.unlinked = true →
+      e.unmapped = true ∧ e.revokeRc = some 0 ∧ e.durableManifestReplaced = true ∧
+      e.pubUnambiguous = true ∧ ¬ ebTokenInRoots e.tok s.roots ∧
+      ∃ g, e.publishedGen = some g ∧ g < s.activeManifestGen) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro inc gen0 s hStar
+    exact ebLifeStar_preserves_inv (fun _ h => by cases h) hStar
+  · intro inc gen0 s e hStar he hUnm
+    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+    have ⟨hRet, hRc, hNoRoot⟩ := hInv.2.2.2.1 hUnm
+    exact ⟨hInv.1, hRet, hRc, hNoRoot, fun hvb => hNoRoot (Or.inr hvb)⟩
+  · intro inc gen0 s e rc hStar he hRc hNe
+    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+    exact hInv.2.2.2.2.1 rc hRc hNe
+  · intro s e hkd hMay
+    unfold ebMayUnlink at hMay; rw [hkd] at hMay; exact hMay
+  · intro inc gen0 s e hStar he hkd
+    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+    cases hu : e.unlinked
+    · rfl
+    · exact False.elim ((hInv.2.2.2.2.2 hu).1 hkd)
+  · intro inc gen0 s e hStar he hMan hUnl
+    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+    have ⟨_, hUnm, hRc, _, hNoRoot, hM⟩ := hInv.2.2.2.2.2 hUnl
+    have ⟨hDur, hPub, hGen⟩ := hM hMan
+    exact ⟨hUnm, hRc, hDur, hPub, hNoRoot, hGen⟩
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -6449,5 +10651,12 @@ theorem ext_bytes_owner_epoch_safety :
 #print axioms p6_second_crash_before_and_after_stabilization
 #print axioms ext_bytes_bounds_u64_no_overflow
 #print axioms ext_bytes_owner_epoch_safety
+#print axioms admh_mmap_section_bounds_no_overflow
+#print axioms admh_csr_neighbor_in_bounds
+#print axioms p5_adms_v2_segment_decoder_safe
+#print axioms adms_v2_block_range_cover_sound
+#print axioms adms_v2_verified_view_read_domination
+#print axioms adms_v2_lazy_bisect_terminates_and_bounds_safe
+#print axioms ext_bytes_lifecycle_unmap_unlink_safe
 
 end DbMobileProofs
