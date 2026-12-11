@@ -1988,6 +1988,13 @@
   (if (fx>= i n) stk (xac-warn-push-vec v (fx+ i 1) n (cons (at v i) stk))))
 
 ;; Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes.
+;; Index of the last `/` byte in `s`, or -1 when absent.
+(def- xac-warn-last-slash ((s str) (i i64) (n i64) (last i64)) -> i64
+  (if (fx>= i n)
+    last
+    (xac-warn-last-slash s (fx+ i 1) n (if (fx= (at s i) 47) i last))))
+
+;; Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus module qualifiers.
 (def- xac-warn-collect-syms-stk ((stk (list any)) (acc xac-StrSet)) -> xac-StrSet
   (if (null stk)
     acc
@@ -1996,7 +2003,7 @@
       (cond
         ((and (symbolp x) (not (null x)))
          (let* ((s (string-downcase (str x)))
-                (sl (string-find s "/" 0))
+                (sl (xac-warn-last-slash s 0 (len s) -1))
                 (a1 (put acc s t))
                 (a2 (if (fx> sl 0) (put a1 (cat "@pfx:" (sub s 0 (fx+ sl 1))) t) a1)))
            (xac-warn-collect-syms-stk rest a2)))
@@ -2026,23 +2033,26 @@
          (xac-warn-flatten-top (cdr forms) (cons f acc) (xac-warn-collect-syms-stk (cdr f) exps)))
         (t (xac-warn-flatten-top (cdr forms) (cons f acc) exps))))))
 
-;; Build per-form symbol presence counts across all top-level forms.
+;; Build per-form symbol presence counts across all non-import top-level forms so imports never self-count.
 (def- xac-warn-count-forms ((forms (list any)) (cnts xac-StrIntMap)) -> xac-StrIntMap
-  (if (null forms)
-    cnts
-    (let ((fset (xac-warn-collect-syms-stk (list (car forms)) (map))))
-      (xac-warn-count-forms (cdr forms) (xac-warn-bump-counts (map-keys fset) cnts)))))
+  (cond
+    ((null forms) cnts)
+    ((equal (xac-warn-head (car forms)) "import")
+     (xac-warn-count-forms (cdr forms) cnts))
+    (t
+     (let ((fset (xac-warn-collect-syms-stk (list (car forms)) (map))))
+       (xac-warn-count-forms (cdr forms) (xac-warn-bump-counts (map-keys fset) cnts))))))
 
-;; True when any symbol in `:only` list `xs` has ref-count > 1 in `cnts`.
+;; True when any symbol in `:only` list `xs` appears in at least one non-import top-level form.
 (def- xac-warn-any-only-used-p ((xs any) (cnts xac-StrIntMap)) -> bool
   (if (not (pairp xs))
     nil
     (let ((nm (xac-warn-sym-str (car xs))))
-      (if (and (fx> (len nm) 0) (fx> (map-get-or cnts nm 0) 1))
+      (if (and (fx> (len nm) 0) (fx> (map-get-or cnts nm 0) 0))
         t
         (xac-warn-any-only-used-p (cdr xs) cnts)))))
 
-;; Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "")` or nil.
+;; Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "" 'import)` or nil.
 (def- xac-warn-check-import ((f any) (cnts xac-StrIntMap) (exps xac-StrSet)) -> any
   (if (not (and (pairp (cdr f)) (pairp (cdr (cdr f)))))
     nil
@@ -2055,12 +2065,12 @@
            (if (and (not (xac-warn-ignored-p al))
                     (fx= (map-get-or cnts (cat "@pfx:" al "/") 0) 0)
                     (not (has exps al)))
-             (vec "unused" mod-nm (cat "unused import '" mod-nm "' (alias '" al "')") "")
+             (vec "unused" mod-nm (cat "unused import '" mod-nm "' (alias '" al "')") "" 'import)
              nil)))
         ((and (equal kw ":only") (pairp arg))
          (if (and (not (xac-warn-any-only-used-p arg cnts))
                   (fx= (map-get-or cnts (cat "@pfx:" mod-nm "/") 0) 0))
-           (vec "unused" mod-nm (cat "unused import '" mod-nm "'") "")
+           (vec "unused" mod-nm (cat "unused import '" mod-nm "'") "" 'import)
            nil))
         (t nil)))))
 
@@ -2079,29 +2089,64 @@
                     (not (has exps nm))
                     (fx<= (map-get-or cnts nm 0) 1))
              (xac-warn-top-unused (cdr forms) cnts exps
-               (cons (vec "unused" nm (cat "unused private function '" nm "'") "") acc))
+               (cons (vec "unused" nm (cat "unused private function '" nm "'") "" 'def) acc))
              (xac-warn-top-unused (cdr forms) cnts exps acc))))
         ((equal h "import")
          (let ((w (xac-warn-check-import f cnts exps)))
            (xac-warn-top-unused (cdr forms) cnts exps (if w (cons w acc) acc))))
         (t (xac-warn-top-unused (cdr forms) cnts exps acc))))))
 
+;; Collect bare nullary constructor names from `(data TypeName Ctor1 (Ctor2 ...) ...)` clauses into `acc`.
+(def- xac-warn-add-data-ctors ((cs any) (acc xac-StrSet)) -> xac-StrSet
+  (if (not (pairp cs))
+    acc
+    (let ((c (car cs)))
+      (xac-warn-add-data-ctors (cdr cs)
+        (if (and (symbolp c) (not (null c))) (put acc (string-downcase (str c)) t) acc)))))
+
+;; Collect all nullary `(data ...)` constructor names declared in `forms` into a lowercase name set.
+(def- xac-warn-collect-ctors ((forms (list any)) (acc xac-StrSet)) -> xac-StrSet
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (h (xac-warn-head f)))
+      (if (and (equal h "data") (pairp (cdr f)) (pairp (cdr (cdr f))))
+        (xac-warn-collect-ctors (cdr forms) (xac-warn-add-data-ctors (cdr (cdr f)) acc))
+        (xac-warn-collect-ctors (cdr forms) acc)))))
+
+;; True when symbol `p` in a `match` pattern binds a local variable (not wildcard, bool, keyword, qualified, or nullary ctor).
+(def- xac-warn-pat-var-p ((p any) (ctors xac-StrSet)) -> bool
+  (if (not (and (symbolp p) (not (null p))))
+    nil
+    (let ((raw (str p)))
+      (if (fx= (len raw) 0)
+        nil
+        (let ((c0 (at raw 0))
+              (low (string-downcase raw)))
+          (and (not (fx= c0 58))
+               (fx< (string-find raw "/" 0) 0)
+               (not (has ctors low))
+               (not (equal low "_"))
+               (not (equal low "t"))
+               (not (equal low "nil"))
+               (not (equal low "else"))
+               (not (equal low "&rest"))))))))
+
 ;; Bind pattern variables from a `match` pattern into `env`.
-(def- xac-warn-bind-pat-stk ((stk (list any)) (env xac-StrSet)) -> xac-StrSet
+(def- xac-warn-bind-pat-stk ((stk (list any)) (ctors xac-StrSet) (env xac-StrSet)) -> xac-StrSet
   (if (null stk)
     env
     (let ((p (car stk))
           (rest (cdr stk)))
       (cond
-        ((and (symbolp p) (not (null p)))
-         (let ((nm (string-downcase (str p))))
-           (xac-warn-bind-pat-stk rest (if (equal nm "_") env (put env nm t)))))
+        ((xac-warn-pat-var-p p ctors)
+         (xac-warn-bind-pat-stk rest ctors (put env (string-downcase (str p)) t)))
         ((pairp p)
          (let ((h (xac-warn-sym-str (car p))))
            (if (or (equal h "quote") (equal h "quasiquote"))
-             (xac-warn-bind-pat-stk rest env)
-             (xac-warn-bind-pat-stk (xac-warn-push-list (cdr p) rest) env))))
-        (t (xac-warn-bind-pat-stk rest env))))))
+             (xac-warn-bind-pat-stk rest ctors env)
+             (xac-warn-bind-pat-stk (xac-warn-push-list (cdr p) rest) ctors env))))
+        (t (xac-warn-bind-pat-stk rest ctors env))))))
 
 ;; True when `target` is bound by any pair in `bnds` (let binding list).
 (def- xac-warn-bnds-bind-p ((bnds any) (target str)) -> bool
@@ -2134,14 +2179,22 @@
 (def- xac-warn-push-qlist ((xs any) (qq i64) (stk (list any))) -> (list any)
   (if (not (pairp xs)) stk (xac-warn-push-qlist (cdr xs) qq (cons (cons (car xs) qq) stk))))
 
-;; Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
-(def- xac-warn-push-match-free ((cls any) (target str) (stk (list any))) -> (list any)
+;; Push `case` clause body expressions onto `stk`, skipping quoted key datums.
+(def- xac-warn-push-case-free ((cls any) (stk (list any))) -> (list any)
   (if (not (pairp cls))
     stk
     (let ((cl (car cls)))
-      (if (and (pairp cl) (not (has (xac-warn-bind-pat-stk (list (car cl)) (map)) target)))
-        (xac-warn-push-match-free (cdr cls) target (xac-warn-push-qlist (cdr cl) 0 stk))
-        (xac-warn-push-match-free (cdr cls) target stk)))))
+      (xac-warn-push-case-free (cdr cls)
+        (if (and (pairp cl) (pairp (cdr cl))) (xac-warn-push-qlist (cdr cl) 0 stk) stk)))))
+
+;; Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+(def- xac-warn-push-match-free ((cls any) (target str) (ctors xac-StrSet) (stk (list any))) -> (list any)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (not (has (xac-warn-bind-pat-stk (list (car cl)) ctors (map)) target)))
+        (xac-warn-push-match-free (cdr cls) target ctors (xac-warn-push-qlist (cdr cl) 0 stk))
+        (xac-warn-push-match-free (cdr cls) target ctors stk)))))
 
 ;; Collect all locally defined `defmacro` names in `forms` into a lowercase name set.
 (def- xac-warn-collect-local-macros ((forms (list any)) (acc xac-StrSet)) -> xac-StrSet
@@ -2155,7 +2208,7 @@
         (xac-warn-collect-local-macros (cdr forms) acc)))))
 
 ;; Explicit-stack lexical free-variable check: true when `target` appears free in `stk` (or a local macro call could capture it).
-(def- xac-warn-free-stk ((target str) (macs xac-StrSet) (stk (list any))) -> bool
+(def- xac-warn-free-stk ((target str) (ctx (pair xac-StrSet xac-StrSet)) (stk (list any))) -> bool
   (if (null stk)
     nil
     (let* ((it (car stk))
@@ -2164,24 +2217,24 @@
            (rest (cdr stk)))
       (cond
         ((and (symbolp ex) (not (null ex)))
-         (if (and (fx= qq 0) (equal (string-downcase (str ex)) target)) t (xac-warn-free-stk target macs rest)))
-        ((not (pairp ex)) (xac-warn-free-stk target macs rest))
+         (if (and (fx= qq 0) (equal (string-downcase (str ex)) target)) t (xac-warn-free-stk target ctx rest)))
+        ((not (pairp ex)) (xac-warn-free-stk target ctx rest))
         (t
          (let ((h (xac-warn-sym-str (car ex)))
                (args (cdr ex)))
            (cond
-             ((equal h "quote") (xac-warn-free-stk target macs rest))
+             ((and (fx= qq 0) (equal h "quote")) (xac-warn-free-stk target ctx rest))
              ((equal h "quasiquote")
-              (xac-warn-free-stk target macs (xac-warn-push-qlist args (fx+ qq 1) rest)))
+              (xac-warn-free-stk target ctx (xac-warn-push-qlist args (fx+ qq 1) rest)))
              ((or (equal h "unquote") (equal h "unquote-splicing"))
               (if (fx> qq 0)
-                (xac-warn-free-stk target macs (xac-warn-push-qlist args (fx- qq 1) rest))
-                (xac-warn-free-stk target macs rest)))
+                (xac-warn-free-stk target ctx (xac-warn-push-qlist args (fx- qq 1) rest))
+                (xac-warn-free-stk target ctx rest)))
              ((fx> qq 0)
-              (xac-warn-free-stk target macs (cons (cons (car ex) qq) (cons (cons (cdr ex) qq) rest))))
-             ((has macs h) t)
-             ((and (equal h "let") (pairp args))
-              (let* ((named (and (symbolp (car args)) (not (null (car args))) (pairp (cdr args))))
+              (xac-warn-free-stk target ctx (cons (cons (car ex) qq) (cons (cons (cdr ex) qq) rest))))
+             ((has (car ctx) h) t)
+             ((and (or (equal h "let") (equal h "par-let")) (pairp args))
+              (let* ((named (and (equal h "let") (symbolp (car args)) (not (null (car args))) (pairp (cdr args))))
                      (lname (if named (xac-warn-sym-str (car args)) ""))
                      (bnds (if named (nth 1 args) (car args)))
                      (body (if named (cdr (cdr args)) (cdr args)))
@@ -2189,123 +2242,149 @@
                      (s2 (if (or (equal lname target) (xac-warn-bnds-bind-p bnds target))
                            s1
                            (xac-warn-push-qlist body 0 s1))))
-                (xac-warn-free-stk target macs s2)))
+                (xac-warn-free-stk target ctx s2)))
              ((and (equal h "let*") (pairp args))
-              (xac-warn-free-stk target macs (xac-warn-push-letstar-free (car args) (cdr args) target rest)))
+              (xac-warn-free-stk target ctx (xac-warn-push-letstar-free (car args) (cdr args) target rest)))
              ((and (equal h "lambda") (pairp args))
               (if (has (xac-warn-bind-params (car args) (map)) target)
-                (xac-warn-free-stk target macs rest)
-                (xac-warn-free-stk target macs (xac-warn-push-qlist (xac-warn-skip-ret-eff (cdr args)) 0 rest))))
+                (xac-warn-free-stk target ctx rest)
+                (xac-warn-free-stk target ctx (xac-warn-push-qlist (xac-warn-skip-ret-eff (cdr args)) 0 rest))))
              ((and (or (equal h "bind") (equal h "mv-let")) (pairp args) (pairp (cdr args)))
               (let* ((s1 (cons (cons (nth 1 args) 0) rest))
                      (s2 (if (has (xac-warn-bind-params (car args) (map)) target)
                            s1
                            (xac-warn-push-qlist (cdr (cdr args)) 0 s1))))
-                (xac-warn-free-stk target macs s2)))
-             ((and (equal h "match") (pairp args))
-              (xac-warn-free-stk target macs (cons (cons (car args) 0) (xac-warn-push-match-free (cdr args) target rest))))
-             (t (xac-warn-free-stk target macs (xac-warn-push-qlist ex 0 rest))))))))))
+                (xac-warn-free-stk target ctx s2)))
+             ((and (equal h "case") (pairp args))
+              (xac-warn-free-stk target ctx (cons (cons (car args) 0) (xac-warn-push-case-free (cdr args) rest))))
+             ((and (or (equal h "match") (equal h "recv-match-timeout")) (pairp args))
+              (xac-warn-free-stk target ctx (cons (cons (car args) 0) (xac-warn-push-match-free (cdr args) target (cdr ctx) rest))))
+             ((equal h "recv-match")
+              (xac-warn-free-stk target ctx (xac-warn-push-match-free args target (cdr ctx) rest)))
+             (t (xac-warn-free-stk target ctx (xac-warn-push-qlist ex 0 rest))))))))))
 
-;; Push `(vec expr env qq)` frames for a list of expressions onto `stk`.
-(def- xac-warn-push-frames ((xs any) (env xac-StrSet) (qq i64) (stk (list vec))) -> (list vec)
-  (if (not (pairp xs)) stk (xac-warn-push-frames (cdr xs) env qq (cons (vec (car xs) env qq) stk))))
+;; Push `(vec expr env qq lenv)` frames for a list of expressions onto `stk`.
+(def- xac-warn-push-frames ((xs any) (env xac-StrSet) (qq i64) (lenv xac-StrSet) (stk (list vec))) -> (list vec)
+  (if (not (pairp xs)) stk (xac-warn-push-frames (cdr xs) env qq lenv (cons (vec (car xs) env qq lenv) stk))))
 
-;; Check all bindings of one `let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
-(def- xac-warn-check-let ((bnds any) (body any) (env xac-StrSet) (benv xac-StrSet) (mask i64) (macs xac-StrSet) (fn str)
-                          (stk (list vec)) (warns (list vec))) -> vec
+;; Check all bindings of one `let`/`par-let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
+(def- xac-warn-check-let ((bnds any) (body any) (env xac-StrSet) (benv xac-StrSet) (lenv xac-StrSet) (blenv xac-StrSet)
+                          (mask i64) (ctx (pair xac-StrSet xac-StrSet)) (fn str) (lbl str) (stk (list vec)) (warns (list vec))) -> vec
   (if (not (pairp bnds))
-    (vec benv (xac-warn-push-frames body benv 0 stk) warns)
+    (vec benv (xac-warn-push-frames body benv 0 blenv stk) warns)
     (let ((b (car bnds)))
       (if (not (and (pairp b) (pairp (cdr b))))
-        (xac-warn-check-let (cdr bnds) body env benv mask macs fn stk warns)
+        (xac-warn-check-let (cdr bnds) body env benv lenv blenv mask ctx fn lbl stk warns)
         (let* ((nm (xac-warn-binder-name (car b)))
                (ign (xac-warn-ignored-p nm))
+               (stag (if (has lenv nm) 'shadow-local 'shadow-param))
                (w1 (if (and (not ign) (not (fx= (fxand mask 2) 0)) (has env nm))
-                     (cons (vec "shadow" nm (cat "variable '" nm "' shadows outer binding") fn) warns)
+                     (cons (vec "shadow" nm (cat "variable '" nm "' shadows outer binding") fn stag) warns)
                      warns))
                (w2 (if (and (not ign) (not (fx= (fxand mask 1) 0))
-                            (not (xac-warn-free-stk nm macs (xac-warn-push-qlist body 0 nil))))
-                     (cons (vec "unused" nm (cat "unused variable '" nm "' in let") fn) w1)
+                            (not (xac-warn-free-stk nm ctx (xac-warn-push-qlist body 0 nil))))
+                     (cons (vec "unused" nm (cat "unused variable '" nm "' in " lbl) fn 'unused) w1)
                      w1))
-               (benv2 (if (equal nm "") benv (put benv nm t))))
-          (xac-warn-check-let (cdr bnds) body env benv2 mask macs fn (cons (vec (nth 1 b) env 0) stk) w2))))))
+               (benv2 (if (equal nm "") benv (put benv nm t)))
+               (blenv2 (if (equal nm "") blenv (put blenv nm t))))
+          (xac-warn-check-let (cdr bnds) body env benv2 lenv blenv2 mask ctx fn lbl
+            (cons (vec (nth 1 b) env 0 lenv) stk) w2))))))
 
 ;; Check all bindings of one `let*` form sequentially for unused/shadow warnings and return `(vec new-stk new-warns)`.
-(def- xac-warn-check-letstar ((bnds any) (body any) (env xac-StrSet) (mask i64) (macs xac-StrSet) (fn str)
-                              (stk (list vec)) (warns (list vec))) -> vec
+(def- xac-warn-check-letstar ((bnds any) (body any) (env xac-StrSet) (lenv xac-StrSet) (mask i64)
+                              (ctx (pair xac-StrSet xac-StrSet)) (fn str) (stk (list vec)) (warns (list vec))) -> vec
   (if (not (pairp bnds))
-    (vec (xac-warn-push-frames body env 0 stk) warns)
+    (vec (xac-warn-push-frames body env 0 lenv stk) warns)
     (let ((b (car bnds)))
       (if (not (and (pairp b) (pairp (cdr b))))
-        (xac-warn-check-letstar (cdr bnds) body env mask macs fn stk warns)
+        (xac-warn-check-letstar (cdr bnds) body env lenv mask ctx fn stk warns)
         (let* ((nm (xac-warn-binder-name (car b)))
                (ign (xac-warn-ignored-p nm))
+               (stag (if (has lenv nm) 'shadow-local 'shadow-param))
                (w1 (if (and (not ign) (not (fx= (fxand mask 2) 0)) (has env nm))
-                     (cons (vec "shadow" nm (cat "variable '" nm "' shadows outer binding") fn) warns)
+                     (cons (vec "shadow" nm (cat "variable '" nm "' shadows outer binding") fn stag) warns)
                      warns))
                (w2 (if (and (not ign) (not (fx= (fxand mask 1) 0))
-                            (not (xac-warn-free-stk nm macs (xac-warn-push-letstar-free (cdr bnds) body nm nil))))
-                     (cons (vec "unused" nm (cat "unused variable '" nm "' in let*") fn) w1)
+                            (not (xac-warn-free-stk nm ctx (xac-warn-push-letstar-free (cdr bnds) body nm nil))))
+                     (cons (vec "unused" nm (cat "unused variable '" nm "' in let*") fn 'unused) w1)
                      w1))
-               (env2 (if (equal nm "") env (put env nm t))))
-          (xac-warn-check-letstar (cdr bnds) body env2 mask macs fn (cons (vec (nth 1 b) env 0) stk) w2))))))
+               (env2 (if (equal nm "") env (put env nm t)))
+               (lenv2 (if (equal nm "") lenv (put lenv nm t))))
+          (xac-warn-check-letstar (cdr bnds) body env2 lenv2 mask ctx fn (cons (vec (nth 1 b) env 0 lenv) stk) w2))))))
+
+;; Push `case` clause body frames onto `stk`, skipping quoted key datums.
+(def- xac-warn-push-case-frames ((cls any) (env xac-StrSet) (lenv xac-StrSet) (stk (list vec))) -> (list vec)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xac-warn-push-case-frames (cdr cls) env lenv
+        (if (and (pairp cl) (pairp (cdr cl))) (xac-warn-push-frames (cdr cl) env 0 lenv stk) stk)))))
 
 ;; Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
-(def- xac-warn-push-match-frames ((cls any) (env xac-StrSet) (stk (list vec))) -> (list vec)
+(def- xac-warn-push-match-frames ((cls any) (env xac-StrSet) (lenv xac-StrSet) (ctors xac-StrSet) (stk (list vec))) -> (list vec)
   (if (not (pairp cls))
     stk
     (let ((cl (car cls)))
       (if (pairp cl)
-        (let ((env2 (xac-warn-bind-pat-stk (list (car cl)) env)))
-          (xac-warn-push-match-frames (cdr cls) env (xac-warn-push-frames (cdr cl) env2 0 stk)))
-        (xac-warn-push-match-frames (cdr cls) env stk)))))
+        (let ((env2 (xac-warn-bind-pat-stk (list (car cl)) ctors env))
+              (lenv2 (xac-warn-bind-pat-stk (list (car cl)) ctors lenv)))
+          (xac-warn-push-match-frames (cdr cls) env lenv ctors (xac-warn-push-frames (cdr cl) env2 0 lenv2 stk)))
+        (xac-warn-push-match-frames (cdr cls) env lenv ctors stk)))))
 
 ;; Explicit-stack body walker collecting unused/shadow warnings for one function.
-(def- xac-warn-walk-fn ((stk (list vec)) (mask i64) (macs xac-StrSet) (fn str) (warns (list vec))) -> (list vec)
+(def- xac-warn-walk-fn ((stk (list vec)) (mask i64) (ctx (pair xac-StrSet xac-StrSet)) (fn str) (warns (list vec))) -> (list vec)
   (if (null stk)
     warns
     (let* ((fr (car stk))
            (ex (at fr 0))
            (env (at fr 1))
            (qq (at fr 2))
+           (lenv (at fr 3))
            (rest (cdr stk)))
       (if (not (pairp ex))
-        (xac-warn-walk-fn rest mask macs fn warns)
+        (xac-warn-walk-fn rest mask ctx fn warns)
         (let ((h (xac-warn-sym-str (car ex)))
               (args (cdr ex)))
           (cond
-            ((equal h "quote") (xac-warn-walk-fn rest mask macs fn warns))
+            ((and (fx= qq 0) (equal h "quote")) (xac-warn-walk-fn rest mask ctx fn warns))
             ((equal h "quasiquote")
-             (xac-warn-walk-fn (xac-warn-push-frames args env (fx+ qq 1) rest) mask macs fn warns))
+             (xac-warn-walk-fn (xac-warn-push-frames args env (fx+ qq 1) lenv rest) mask ctx fn warns))
             ((or (equal h "unquote") (equal h "unquote-splicing"))
              (if (fx> qq 0)
-               (xac-warn-walk-fn (xac-warn-push-frames args env (fx- qq 1) rest) mask macs fn warns)
-               (xac-warn-walk-fn rest mask macs fn warns)))
+               (xac-warn-walk-fn (xac-warn-push-frames args env (fx- qq 1) lenv rest) mask ctx fn warns)
+               (xac-warn-walk-fn rest mask ctx fn warns)))
             ((fx> qq 0)
-             (xac-warn-walk-fn (cons (vec (car ex) env qq) (cons (vec (cdr ex) env qq) rest)) mask macs fn warns))
-            ((and (equal h "let") (pairp args))
-             (let* ((named (and (symbolp (car args)) (not (null (car args))) (pairp (cdr args))))
+             (xac-warn-walk-fn (cons (vec (car ex) env qq lenv) (cons (vec (cdr ex) env qq lenv) rest)) mask ctx fn warns))
+            ((and (or (equal h "let") (equal h "par-let")) (pairp args))
+             (let* ((named (and (equal h "let") (symbolp (car args)) (not (null (car args))) (pairp (cdr args))))
                     (lname (if named (xac-warn-sym-str (car args)) ""))
                     (bnds (if named (nth 1 args) (car args)))
                     (body (if named (cdr (cdr args)) (cdr args)))
                     (benv0 (if (equal lname "") env (put env lname t)))
-                    (r (xac-warn-check-let bnds body env benv0 mask macs fn rest warns)))
-               (xac-warn-walk-fn (at r 1) mask macs fn (at r 2))))
+                    (blenv0 (if (equal lname "") lenv (put lenv lname t)))
+                    (r (xac-warn-check-let bnds body env benv0 lenv blenv0 mask ctx fn h rest warns)))
+               (xac-warn-walk-fn (at r 1) mask ctx fn (at r 2))))
             ((and (equal h "let*") (pairp args))
-             (let ((r (xac-warn-check-letstar (car args) (cdr args) env mask macs fn rest warns)))
-               (xac-warn-walk-fn (at r 0) mask macs fn (at r 1))))
+             (let ((r (xac-warn-check-letstar (car args) (cdr args) env lenv mask ctx fn rest warns)))
+               (xac-warn-walk-fn (at r 0) mask ctx fn (at r 1))))
             ((and (equal h "lambda") (pairp args))
-             (let ((env2 (xac-warn-bind-params (car args) env)))
-               (xac-warn-walk-fn (xac-warn-push-frames (xac-warn-skip-ret-eff (cdr args)) env2 0 rest) mask macs fn warns)))
+             (let ((env2 (xac-warn-bind-params (car args) env))
+                   (lenv2 (xac-warn-bind-params (car args) lenv)))
+               (xac-warn-walk-fn (xac-warn-push-frames (xac-warn-skip-ret-eff (cdr args)) env2 0 lenv2 rest) mask ctx fn warns)))
             ((and (or (equal h "bind") (equal h "mv-let")) (pairp args) (pairp (cdr args)))
-             (let ((env2 (xac-warn-bind-params (car args) env)))
-               (xac-warn-walk-fn (cons (vec (nth 1 args) env 0) (xac-warn-push-frames (cdr (cdr args)) env2 0 rest)) mask macs fn warns)))
-            ((and (equal h "match") (pairp args))
-             (xac-warn-walk-fn (cons (vec (car args) env 0) (xac-warn-push-match-frames (cdr args) env rest)) mask macs fn warns))
-            (t (xac-warn-walk-fn (xac-warn-push-frames ex env 0 rest) mask macs fn warns))))))))
+             (let ((env2 (xac-warn-bind-params (car args) env))
+                   (lenv2 (xac-warn-bind-params (car args) lenv)))
+               (xac-warn-walk-fn (cons (vec (nth 1 args) env 0 lenv) (xac-warn-push-frames (cdr (cdr args)) env2 0 lenv2 rest)) mask ctx fn warns)))
+            ((and (equal h "case") (pairp args))
+             (xac-warn-walk-fn (cons (vec (car args) env 0 lenv) (xac-warn-push-case-frames (cdr args) env lenv rest)) mask ctx fn warns))
+            ((and (or (equal h "match") (equal h "recv-match-timeout")) (pairp args))
+             (xac-warn-walk-fn (cons (vec (car args) env 0 lenv) (xac-warn-push-match-frames (cdr args) env lenv (cdr ctx) rest)) mask ctx fn warns))
+            ((equal h "recv-match")
+             (xac-warn-walk-fn (xac-warn-push-match-frames args env lenv (cdr ctx) rest) mask ctx fn warns))
+            (t (xac-warn-walk-fn (xac-warn-push-frames ex env 0 lenv rest) mask ctx fn warns))))))))
 
 ;; Walk all function definitions (including `(impl ...)` bodies) to collect local unused/shadow warnings.
-(def- xac-warn-walk-defs ((forms (list any)) (mask i64) (macs xac-StrSet) (acc (list vec))) -> (list vec)
+(def- xac-warn-walk-defs ((forms (list any)) (mask i64) (ctx (pair xac-StrSet xac-StrSet)) (acc (list vec))) -> (list vec)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
@@ -2316,11 +2395,11 @@
          (let* ((fn (xac-warn-def-name (nth 1 f)))
                 (env0 (xac-warn-bind-params (nth 2 f) (map)))
                 (body (xac-warn-skip-ret-eff (cdr (cdr (cdr f)))))
-                (ws (xac-warn-walk-fn (xac-warn-push-frames body env0 0 nil) mask macs fn acc)))
-           (xac-warn-walk-defs (cdr forms) mask macs ws)))
+                (ws (xac-warn-walk-fn (xac-warn-push-frames body env0 0 (map) nil) mask ctx fn acc)))
+           (xac-warn-walk-defs (cdr forms) mask ctx ws)))
         ((and (equal h "impl") (pairp (cdr f)) (pairp (cdr (cdr f))))
-         (xac-warn-walk-defs (append (cdr (cdr f)) (cdr forms)) mask macs acc))
-        (t (xac-warn-walk-defs (cdr forms) mask macs acc))))))
+         (xac-warn-walk-defs (append (cdr (cdr f)) (cdr forms)) mask ctx acc))
+        (t (xac-warn-walk-defs (cdr forms) mask ctx acc))))))
 
 ;; True for ASCII bytes that belong to a bare Lisp symbol token.
 (def- xac-warn-sym-ch-p ((c i64)) -> bool
@@ -2329,16 +2408,17 @@
        (not (fx= c 34)) (not (fx= c 39)) (not (fx= c 59)) (not (fx= c 44))
        (not (fx= c 96)) (not (fx= c 124))))
 
-;; Skip a double-quoted string literal starting at `i`, returning `(cons next-i next-line)`.
-(def- xac-warn-skip-str ((s str) (i i64) (n i64) (ln i64)) -> any
+;; Skip a double-quoted string literal starting at `i`, returning `(vec next-i next-ln next-ls)`.
+(def- xac-warn-skip-str ((s str) (i i64) (n i64) (ln i64) (ls i64)) -> vec
   (cond
-    ((fx>= i n) (cons i ln))
+    ((fx>= i n) (vec i ln ls))
     ((fx= (at s i) 92)
-     (let ((nl (if (and (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 10)) (fx+ ln 1) ln)))
-       (xac-warn-skip-str s (fx+ i 2) n nl)))
-    ((fx= (at s i) 34) (cons (fx+ i 1) ln))
-    ((fx= (at s i) 10) (xac-warn-skip-str s (fx+ i 1) n (fx+ ln 1)))
-    (t (xac-warn-skip-str s (fx+ i 1) n ln))))
+     (if (and (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 10))
+       (xac-warn-skip-str s (fx+ i 2) n (fx+ ln 1) (fx+ i 2))
+       (xac-warn-skip-str s (fx+ i 2) n ln ls)))
+    ((fx= (at s i) 34) (vec (fx+ i 1) ln ls))
+    ((fx= (at s i) 10) (xac-warn-skip-str s (fx+ i 1) n (fx+ ln 1) (fx+ i 1)))
+    (t (xac-warn-skip-str s (fx+ i 1) n ln ls))))
 
 ;; Scan a `|...|` escaped symbol starting right after the opening `|`, returning `(vec next-i next-ln next-ls content)`.
 (def- xac-warn-read-pipe-sym ((s str) (i i64) (n i64) (ln i64) (ls i64) (acc xac-StrList)) -> vec
@@ -2362,6 +2442,137 @@
 (def- xac-warn-sym-end ((s str) (i i64) (n i64)) -> i64
   (if (and (fx< i n) (xac-warn-sym-ch-p (at s i))) (xac-warn-sym-end s (fx+ i 1) n) i))
 
+;; Skip ASCII whitespace and `;` line comments from `i`, returning `(vec next-i next-ln next-ls)`.
+(def- xac-warn-skip-ws ((s str) (i i64) (n i64) (ln i64) (ls i64)) -> vec
+  (if (fx>= i n)
+    (vec i ln ls)
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 10) (xac-warn-skip-ws s (fx+ i 1) n (fx+ ln 1) (fx+ i 1)))
+        ((fx<= c 32) (xac-warn-skip-ws s (fx+ i 1) n ln ls))
+        ((fx= c 59)
+         (let ((nl (string-find s "\n" i)))
+           (if (fx< nl 0) (vec n ln ls) (xac-warn-skip-ws s (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1)))))
+        (t (vec i ln ls))))))
+
+;; Read one bare or `|...|` symbol at `i`, returning `(vec low start-i ln col end-i end-ln end-ls)` or nil.
+(def- xac-warn-read-sym ((s str) (i i64) (n i64) (ln i64) (ls i64)) -> any
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 124)
+         (let ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil)))
+           (vec (string-downcase (at r 3)) i ln (fx+ (fx- i ls) 1) (at r 0) (at r 1) (at r 2))))
+        ((xac-warn-sym-ch-p c)
+         (let ((e (xac-warn-sym-end s i n)))
+           (vec (string-downcase (sub s i e)) i ln (fx+ (fx- i ls) 1) e ln ls)))
+        (t nil)))))
+
+;; Skip one balanced S-expression starting at `i` (call with `depth=0`), returning `(vec next-i next-ln next-ls)`.
+(def- xac-warn-skip-sexp ((s str) (i i64) (n i64) (ln i64) (ls i64) (depth i64)) -> vec
+  (if (fx>= i n)
+    (vec i ln ls)
+    (let ((c (at s i)))
+      (cond
+        ((fx= depth 0)
+         (cond
+           ((or (fx= c 40) (fx= c 91)) (xac-warn-skip-sexp s (fx+ i 1) n ln ls 1))
+           ((fx= c 34) (xac-warn-skip-str s (fx+ i 1) n ln ls))
+           ((fx= c 124)
+            (let ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil)))
+              (vec (at r 0) (at r 1) (at r 2))))
+           ((xac-warn-sym-ch-p c) (vec (xac-warn-sym-end s i n) ln ls))
+           (t (vec (fx+ i 1) ln ls))))
+        ((fx= c 10) (xac-warn-skip-sexp s (fx+ i 1) n (fx+ ln 1) (fx+ i 1) depth))
+        ((fx= c 59)
+         (let ((nl (string-find s "\n" i)))
+           (if (fx< nl 0) (vec n ln ls) (xac-warn-skip-sexp s (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1) depth))))
+        ((fx= c 34)
+         (let ((r (xac-warn-skip-str s (fx+ i 1) n ln ls)))
+           (xac-warn-skip-sexp s (at r 0) n (at r 1) (at r 2) depth)))
+        ((fx= c 124)
+         (let ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil)))
+           (xac-warn-skip-sexp s (at r 0) n (at r 1) (at r 2) depth)))
+        ((or (fx= c 40) (fx= c 91)) (xac-warn-skip-sexp s (fx+ i 1) n ln ls (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93))
+         (if (fx= depth 1) (vec (fx+ i 1) ln ls) (xac-warn-skip-sexp s (fx+ i 1) n ln ls (fx- depth 1))))
+        (t (xac-warn-skip-sexp s (fx+ i 1) n ln ls depth))))))
+
+;; True when `kw` introduces a top-level or impl function/macro definition.
+(def- xac-warn-def-kw-p ((kw str)) -> bool
+  (or (equal kw "def") (equal kw "def-") (equal kw "defun") (equal kw "defun-local") (equal kw "defmacro")))
+
+;; Match `(def <fn> ...)` or `(def (<fn> ...) ...)` at opening `(` offset `i`, returning header loc or body start `(vec i ln ls)`.
+(def- xac-warn-match-def-at ((s str) (fn str) (want-hdr bool) (i i64) (n i64) (ln i64) (ls i64)) -> any
+  (let* ((w1 (xac-warn-skip-ws s (fx+ i 1) n ln ls))
+         (kw (xac-warn-read-sym s (at w1 0) n (at w1 1) (at w1 2))))
+    (if (or (null kw) (not (xac-warn-def-kw-p (at kw 0))))
+      nil
+      (let* ((w2 (xac-warn-skip-ws s (at kw 4) n (at kw 5) (at kw 6)))
+             (j (at w2 0))
+             (gen (and (fx< j n) (fx= (at s j) 40)))
+             (w3 (if gen (xac-warn-skip-ws s (fx+ j 1) n (at w2 1) (at w2 2)) w2))
+             (nm (xac-warn-read-sym s (at w3 0) n (at w3 1) (at w3 2))))
+        (cond
+          ((or (null nm) (not (equal (at nm 0) fn))) nil)
+          (want-hdr (vec (at nm 1) (at nm 2) (at nm 3)))
+          (t
+           (let* ((after-hdr (if gen
+                               (xac-warn-skip-sexp s j n (at w2 1) (at w2 2) 0)
+                               (vec (at nm 4) (at nm 5) (at nm 6))))
+                  (wp (xac-warn-skip-ws s (at after-hdr 0) n (at after-hdr 1) (at after-hdr 2))))
+             (xac-warn-skip-sexp s (at wp 0) n (at wp 1) (at wp 2) 0))))))))
+
+;; Scan `s` for `(def* fn ...)` (respecting strings/comments/`|...|`), returning header loc or post-params body start.
+(def- xac-warn-find-def ((s str) (fn str) (want-hdr bool) (i i64) (n i64) (ln i64) (ls i64)) -> any
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 10) (xac-warn-find-def s fn want-hdr (fx+ i 1) n (fx+ ln 1) (fx+ i 1)))
+        ((fx= c 59)
+         (let ((nl (string-find s "\n" i)))
+           (if (fx< nl 0) nil (xac-warn-find-def s fn want-hdr (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1)))))
+        ((fx= c 34)
+         (let ((r (xac-warn-skip-str s (fx+ i 1) n ln ls)))
+           (xac-warn-find-def s fn want-hdr (at r 0) n (at r 1) (at r 2))))
+        ((fx= c 124)
+         (let ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil)))
+           (xac-warn-find-def s fn want-hdr (at r 0) n (at r 1) (at r 2))))
+        ((fx= c 40)
+         (let ((hit (xac-warn-match-def-at s fn want-hdr i n ln ls)))
+           (if hit hit (xac-warn-find-def s fn want-hdr (fx+ i 1) n ln ls))))
+        (t (xac-warn-find-def s fn want-hdr (fx+ i 1) n ln ls))))))
+
+;; Scan `s` for `(import mod-nm ...)`, returning `(vec start-i ln col)` of `mod-nm` or nil.
+(def- xac-warn-find-import ((s str) (mod-nm str) (i i64) (n i64) (ln i64) (ls i64)) -> any
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 10) (xac-warn-find-import s mod-nm (fx+ i 1) n (fx+ ln 1) (fx+ i 1)))
+        ((fx= c 59)
+         (let ((nl (string-find s "\n" i)))
+           (if (fx< nl 0) nil (xac-warn-find-import s mod-nm (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1)))))
+        ((fx= c 34)
+         (let ((r (xac-warn-skip-str s (fx+ i 1) n ln ls)))
+           (xac-warn-find-import s mod-nm (at r 0) n (at r 1) (at r 2))))
+        ((fx= c 124)
+         (let ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil)))
+           (xac-warn-find-import s mod-nm (at r 0) n (at r 1) (at r 2))))
+        ((fx= c 40)
+         (let* ((w1 (xac-warn-skip-ws s (fx+ i 1) n ln ls))
+                (kw (xac-warn-read-sym s (at w1 0) n (at w1 1) (at w1 2))))
+           (if (and kw (equal (at kw 0) "import"))
+             (let* ((w2 (xac-warn-skip-ws s (at kw 4) n (at kw 5) (at kw 6)))
+                    (nm (xac-warn-read-sym s (at w2 0) n (at w2 1) (at w2 2))))
+               (if (and nm (equal (at nm 0) mod-nm))
+                 (vec (at nm 1) (at nm 2) (at nm 3))
+                 (xac-warn-find-import s mod-nm (fx+ i 1) n ln ls)))
+             (xac-warn-find-import s mod-nm (fx+ i 1) n ln ls))))
+        (t (xac-warn-find-import s mod-nm (fx+ i 1) n ln ls))))))
+
 ;; Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`.
 (def- xac-warn-find-tok ((s str) (sym str) (i i64) (n i64) (ln i64) (ls i64) (need-lp bool)) -> any
   (if (fx>= i n)
@@ -2373,8 +2584,8 @@
          (let ((nl (string-find s "\n" i)))
            (if (fx< nl 0) nil (xac-warn-find-tok s sym (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1) need-lp))))
         ((fx= c 34)
-         (let ((r (xac-warn-skip-str s (fx+ i 1) n ln)))
-           (xac-warn-find-tok s sym (car r) n (cdr r) (if (fx= (cdr r) ln) ls (car r)) need-lp)))
+         (let ((r (xac-warn-skip-str s (fx+ i 1) n ln ls)))
+           (xac-warn-find-tok s sym (at r 0) n (at r 1) (at r 2) need-lp)))
         ((fx= c 124)
          (let* ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil))
                 (tok (string-downcase (at r 3))))
@@ -2391,23 +2602,31 @@
              (xac-warn-find-tok s sym e n ln ls need-lp))))
         (t (xac-warn-find-tok s sym (fx+ i 1) n ln ls need-lp))))))
 
-;; Locate `(vec line col)` for a warning `(vec kind sym msg fn)` in source text `src`.
+;; Locate `(vec line col)` for a warning `(vec kind sym msg fn tag)` in source text `src`.
 (def- xac-warn-locate ((src str) (w vec)) -> vec
   (let* ((n (len src))
-         (kind (at w 0))
          (sym (at w 1))
          (fn (at w 3))
-         (fn-hit (if (fx> (len fn) 0) (xac-warn-find-tok src fn 0 n 1 0 nil) nil))
-         (i0 (if fn-hit (at fn-hit 0) 0))
-         (ln0 (if fn-hit (at fn-hit 1) 1))
-         (ls0 (if fn-hit (fx- (at fn-hit 0) (fx- (at fn-hit 2) 1)) 0))
-         (h1 (xac-warn-find-tok src sym i0 n ln0 ls0 (fx> (len fn) 0)))
-         (hit (if (and (equal kind "shadow") h1)
-                (or (xac-warn-find-tok src sym (at h1 3) n (at h1 4) (at h1 5) t) h1)
-                (or h1
-                    (xac-warn-find-tok src sym i0 n ln0 ls0 nil)
-                    (xac-warn-find-tok src sym 0 n 1 0 nil)))))
-    (if hit (vec (at hit 1) (at hit 2)) (vec 1 1))))
+         (tag (at w 4)))
+    (cond
+      ((eq tag 'import)
+       (let ((hit (or (xac-warn-find-import src sym 0 n 1 0) (xac-warn-find-tok src sym 0 n 1 0 nil))))
+         (if hit (vec (at hit 1) (at hit 2)) (vec 1 1))))
+      ((eq tag 'def)
+       (let ((hit (or (xac-warn-find-def src sym t 0 n 1 0) (xac-warn-find-tok src sym 0 n 1 0 nil))))
+         (if hit (vec (at hit 1) (at hit 2)) (vec 1 1))))
+      (t
+       (let* ((bpos (if (fx> (len fn) 0) (xac-warn-find-def src fn nil 0 n 1 0) nil))
+              (i0 (if bpos (at bpos 0) 0))
+              (ln0 (if bpos (at bpos 1) 1))
+              (ls0 (if bpos (at bpos 2) 0))
+              (h1 (xac-warn-find-tok src sym i0 n ln0 ls0 (fx> (len fn) 0)))
+              (hit (if (and (eq tag 'shadow-local) h1)
+                     (or (xac-warn-find-tok src sym (at h1 3) n (at h1 4) (at h1 5) t) h1)
+                     (or h1
+                         (xac-warn-find-tok src sym i0 n ln0 ls0 nil)
+                         (xac-warn-find-tok src sym 0 n 1 0 nil)))))
+         (if hit (vec (at hit 1) (at hit 2)) (vec 1 1)))))))
 
 ;; Attach `(line, col)` spans to raw warnings, returning `(vec kind sym msg line col)` entries.
 (def- xac-warn-attach-locs ((src str) (ws (list vec)) (acc (list vec))) -> (list vec)
@@ -2429,10 +2648,11 @@
                (forms (car fl))
                (exps (cdr fl))
                (macs (xac-warn-collect-local-macros forms (map)))
+               (ctors (xac-warn-collect-ctors forms (map)))
                (top-ws (if (not (fx= (fxand mask 1) 0))
                          (xac-warn-top-unused forms (xac-warn-count-forms forms (map)) exps nil)
                          nil))
-               (fn-ws (xac-warn-walk-defs forms mask macs nil)))
+               (fn-ws (xac-warn-walk-defs forms mask (cons macs ctors) nil)))
           (xac-warn-attach-locs src (append top-ws fn-ws) nil))))))
 
 ;; Extract 1-based line `target` from `text` for warning caret rendering.
@@ -2450,7 +2670,9 @@
 
 ;; Repeat single-character string `ch` `n` times (clamped to 0..256).
 (def- xac-warn-rep ((ch str) (n i64) (acc xac-StrList)) -> str
-  (if (fx<= n 0) (bytes-concat acc) (xac-warn-rep ch (fx- n 1) (cons ch acc))))
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (xac-warn-rep ch (fx- (if (fx> n 256) 256 n) 1) (cons ch acc))))
 
 ;; Format located warnings for stderr in rich caret format or plain single-line format.
 (def xac-warn-format-text ((file str) (src str) (ws (list vec)) (plain bool) (acc xac-StrList)) -> str
