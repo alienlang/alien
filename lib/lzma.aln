@@ -433,14 +433,16 @@
 
   ;; Reads one LZMA2 block inside a container boundary, leaving the cursor just after its end marker.
   (def decode-block ((s str) (p i64) (end i64) (dict i64) (cap i64)) -> out/Emit
-    (match (c/scan s p end cap)
-      ((res/Err msg) (out/Invalid msg))
-      ((res/Ok sz)
-       (let ((n (cdr sz)) (q (car sz)))
-         (if (fx= n 0) (out/Decoded "" q)
-           (let ((win (b/min-size dict n)))
-             (chunks s p q 0 (m/make-props 3 0 2 93) win (i32-vec-make 16 0) (first-ring win (fx- q p))
-                     (strbuf-new (b/min-size n (b/min-size 16777216 (fx+ 65536 (fxshl (fx- q p) 5))))))))))))
+    (if (or (fx< p 0) (fx> end (len s)) (fx< dict 4096) (fx< cap 0) (fx> cap 67108864))
+      (out/Invalid "lzma2: invalid decode parameters")
+      (match (c/scan s p end cap)
+        ((res/Err msg) (out/Invalid msg))
+        ((res/Ok sz)
+         (let ((n (cdr sz)) (q (car sz)))
+           (if (fx= n 0) (out/Decoded "" q)
+             (let ((win (b/min-size dict n)))
+               (chunks s p q 0 (m/make-props 3 0 2 93) win (i32-vec-make 16 0) (first-ring win (fx- q p))
+                       (strbuf-new (b/min-size n (b/min-size 16777216 (fx+ 65536 (fxshl (fx- q p) 5)))))))))))))
 
   ;; Limits raw LZMA2 output and requires the end marker to terminate the supplied input.
   (def lzma2-decode-opts ((s str) (prop i64) (lim lim/CodecLimits)) -> (res/Result str str)
