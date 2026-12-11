@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 267 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5218,9 +5218,22 @@ pub fn xa_air_opt_l_fns_pre_loop(fns: Val, acc: Val) -> Val {
     }
 }
 
-/// Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+/// Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA.
+// local
+fn xa_air_wproof_l_check_pre_ipa(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        xa_air_wproof_l_check_pre_ipa(tail(fns), cons((if xa_air_wproof_calls_of(fn_).is_none() { fn_ } else { xa_air_wproof_l_check(fn_) }), acc))
+    }
+}
+
+/// Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+/// before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
 pub fn xa_air_ptw_post_fns_data(fns: Val, mod_data: Val) -> Val {
-    let fns1 = xa_air_ipa_len_range_l_mod(fns, mod_data);
+    let fns0 = xa_air_wproof_l_check_pre_ipa(fns, None);
+    let fns1 = xa_air_ipa_len_range_l_mod(fns0, mod_data);
     let fns2 = xa_air_ipa_svnm_promote_x64(fns1);
     xa_air_ptw_post_fns(fns2, None)
 }

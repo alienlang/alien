@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 261 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5085,7 +5085,7 @@ func xaAirLTagModLocals(fns any, cmod any, tfn any, cbMap any) any {
 	return xaAirLTagModLocalsLoop(fns, locals, exports, expcM, cbSet, tfn, nil)
 }
 
-// Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+// Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped.
 // local
 func xaAirOptKdMarkEscOps(stk any, escM any) any {
 	if (stk == nil) {
@@ -5095,7 +5095,13 @@ func xaAirOptKdMarkEscOps(stk any, escM any) any {
 		r := alTail(stk)
 		tg := xaAirVOpTag(a)
 		if alEq(tg, alSym("imm-sym")) {
-			return xaAirOptKdMarkEscOps(r, alPut(escM, alStr(xaAirVOpArg1(a)), true))
+			s := alStr(xaAirVOpArg1(a))
+			pt := xaAirWproofPartner(s)
+			e1 := alPut(escM, s, true)
+			return xaAirOptKdMarkEscOps(
+				r,
+				func() any { if (pt == nil) { return e1 }; return alPut(e1, pt, true) }(),
+			)
 		} else if alEq(tg, alSym("blk-ref")) {
 			return xaAirOptKdMarkEscOps(xaAppendFast(xaAirVOpArg2(a), r), escM)
 		} else if alEq(tg, alSym("sw-arm")) {
@@ -5203,18 +5209,30 @@ func xaAirOptKdJoinTuples(a any, b any, acc any) any {
 	}
 }
 
-// Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
+// Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
 // local
-func xaAirOptKdAddSeed(tgt any, tup any, seedM any) any {
+func xaAirOptKdAddOne(tgt any, tup any, seedM any) any {
 	if (!(alHas(seedM, tgt))) {
 		return alPut(seedM, tgt, tup)
 	} else {
 		old := alGet(seedM, tgt)
-		if (xaListLen(old) == xaListLen(tup)) {
+		if ((!(alEq(old, alSym("bad")))) && (xaListLen(old) == xaListLen(tup))) {
 			return alPut(seedM, tgt, xaAirOptKdJoinTuples(old, tup, nil))
 		} else {
 			return alPut(seedM, tgt, alSym("bad"))
 		}
+	}
+}
+
+// Record one external direct call to `tgt` (and its checked wproof fallback partner, if `tgt` is a worker symbol).
+// local
+func xaAirOptKdAddSeed(tgt any, tup any, seedM any) any {
+	sm1 := xaAirOptKdAddOne(tgt, tup, seedM)
+	pt := xaAirWproofPartner(tgt)
+	if (pt == nil) {
+		return sm1
+	} else {
+		return xaAirOptKdAddOne(pt, tup, sm1)
 	}
 }
 

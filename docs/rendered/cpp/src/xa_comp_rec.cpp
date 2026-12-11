@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 267 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6761,9 +6761,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+/// Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA.
+// local
+[[nodiscard]] AlVal xa_air_wproof_l_check_pre_ipa(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return al_reverse(acc);
+  } else {
+    const auto fn = al_head(fns);
+    return xa_air_wproof_l_check_pre_ipa(
+      al_tail(fns),
+      al_cons(al_if(al_is_null(xa_air_wproof_calls_of(fn)), [&]() { return fn; }, [&]() { return xa_air_wproof_l_check(fn); }), acc)
+    );
+  }
+}
+
+/// Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+/// before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
 [[nodiscard]] AlVal xa_air_ptw_post_fns_data(auto fns, auto mod_data) {
-  const auto fns1 = xa_air_ipa_len_range_l_mod(fns, mod_data);
+  const auto fns0 = xa_air_wproof_l_check_pre_ipa(fns, nullptr);
+  const auto fns1 = xa_air_ipa_len_range_l_mod(fns0, mod_data);
   const auto fns2 = xa_air_ipa_svnm_promote_x64(fns1);
   return xa_air_ptw_post_fns(fns2, nullptr);
 }
