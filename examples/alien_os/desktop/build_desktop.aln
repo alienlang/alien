@@ -414,11 +414,12 @@
          (h-adsp (copy-web-asset web-dir out-dir "desktop_adsp_processor.mjs"))
          (h-amui (copy-web-asset web-dir out-dir "desktop_audio_monitor_ui.mjs"))
          (h-wlbr (copy-web-asset web-dir out-dir "desktop_wireless_bridge.mjs"))
-         (_wl-wasm (let ((w-out (sh/path-join out-dir "wireless_lab.wasm")))
-                     (sh/exec-cmd (list "build/alien" "--target" "wasm32" "--wasm-target" "web"
-                                        "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"
-                                        "--file" "examples/alien_os/wireless_lab/wireless_lab_wasm.aln"
-                                        "--bin" w-out) "")
+         (_wl-wasm (let* ((w-out (sh/path-join out-dir "wireless_lab.wasm"))
+                          (rwl (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
+                                                  "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"
+                                                  "--file" "examples/alien_os/wireless_lab/wireless_lab_wasm.aln"
+                                                  "--out-obj" w-out) "")))
+                     (need (fx= (at rwl 0) 0) (cat "compile failed for wireless_lab.wasm: " (at rwl 2)))
                      w-out))
          (h-wlw (prof/os-ui-prof-bytes-to-hex (sha256 (read-file _wl-wasm))))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
