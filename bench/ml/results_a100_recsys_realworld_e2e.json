@@ -1,0 +1,98 @@
+{
+  "suite": "recsys_realworld_e2e_v1",
+  "git_commit": "ffe121cbe",
+  "backend": "cuda",
+  "pytorch_device": "cuda",
+  "torch_version": "2.17.0a0",
+  "repro_cmd": "./build/alien -O1 --lib-dir lib --file bench/ml/bench_recsys_realworld_e2e.aln --out-elf /tmp/bench_rw_e2e && /tmp/bench_rw_e2e --backend cuda --out-json bench/ml/results_a100_recsys_realworld_e2e.json",
+  "stage_a_dlrm_v2": {
+    "dataset": "synthetic_criteo_zipf115",
+    "warmup_epochs": 1,
+    "epochs": 3,
+    "alien": {
+      "init_val_logloss": 0.6931110496458659,
+      "init_val_auc": 0.49513861926156005,
+      "final_val_logloss": 0.4257592387239126,
+      "final_val_ne": 0.7059998336336026,
+      "final_val_auc": 0.8586374729602307,
+      "epoch_losses": [0.6000265078619123, 0.46732223918661475, 0.3866334115155041],
+      "epoch_wall_ms": 40.25924633333333,
+      "total_train_ms": 120.777739
+    },
+    "pytorch": {
+      "init_val_logloss": 0.6931110496454971,
+      "init_val_auc": 0.49513861926156005,
+      "final_val_logloss": 0.4257592407487282,
+      "final_val_ne": 0.7059998369911797,
+      "final_val_auc": 0.8586374729602307,
+      "epoch_wall_ms": 218.58205033155778,
+      "total_train_ms": 655.7461509946734
+    },
+    "parity": {
+      "logloss_diff": 2.0248155929714073e-9,
+      "auc_diff": 0.0,
+      "speedup_vs_pytorch": 5.4293626989877115
+    }
+  },
+  "stage_a_hstu_seq": {
+    "dataset": "synthetic_movielens_jagged",
+    "warmup_epochs": 1,
+    "epochs": 8,
+    "alien": {
+      "init_val_logloss": 0.6931470159244928,
+      "init_val_auc": 0.502390604397551,
+      "init_val_ndcg10": 0.5418182483995472,
+      "final_val_logloss": 0.515434838197893,
+      "final_val_auc": 0.8085546238789936,
+      "final_val_ndcg10": 0.8388085054994386,
+      "epoch_losses": [0.687632873596429, 0.6397706917646132, 0.5792896765802749, 0.539019299472062, 0.5085551704843687, 0.48601202541059213, 0.46527483669410463, 0.4475309165460912],
+      "epoch_wall_ms": 45.8621,
+      "total_train_ms": 366.8968
+    },
+    "pytorch": {
+      "init_val_logloss": 0.6931470159245039,
+      "init_val_auc": 0.502390604397551,
+      "init_val_ndcg10": 0.5418182483995472,
+      "final_val_logloss": 0.5154348412527799,
+      "final_val_auc": 0.808554562899632,
+      "final_val_ndcg10": 0.8388085054994389,
+      "epoch_wall_ms": 128.58607425005175,
+      "total_train_ms": 1028.688594000414
+    },
+    "parity": {
+      "logloss_diff": 3.054886899001019e-9,
+      "auc_diff": 6.097936156024275e-8,
+      "ndcg10_diff": 2.220446049250313e-16,
+      "speedup_vs_pytorch": 2.8037546089265812
+    }
+  },
+  "stage_b_checkpoint_resume": {
+    "loss_diff": 0.0,
+    "max_param_diff": 0.0
+  },
+  "stage_c_quantization": {
+    "eval_ref": "quant-dlrm-cpu-fp64-ref",
+    "fp32_val_auc": 0.8586374729602307,
+    "int8_val_auc": 0.8586825392423318,
+    "int8_auc_delta": 4.506628210110275e-5,
+    "int8_compression_vs_fp32": 2.8296259781871957,
+    "int4_val_auc": 0.8586293841403665,
+    "int4_auc_delta": 8.088819864249253e-6,
+    "int4_compression_vs_fp32": 3.7848842001153877
+  },
+  "stage_d_http_serving_soak": {
+    "serving_backend": "cpu",
+    "requests_ok": 2048,
+    "requests_failed": 0,
+    "served_v1": 1028,
+    "served_v2": 1020,
+    "hot_reload_ok": true,
+    "max_score_drift": 1.9073486328125e-6,
+    "p50_ms": 3.893,
+    "p95_ms": 4.362,
+    "p99_ms": 4.811,
+    "p999_ms": 13.938,
+    "max_ms": 14.184,
+    "throughput_rps": 3999.1095732590793
+  }
+}
