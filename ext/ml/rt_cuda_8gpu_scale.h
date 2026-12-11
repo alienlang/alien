@@ -667,6 +667,24 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
     return true;
 }
 
+static bool rt_scale8_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (a->numel < 0 || b->numel < 0) return true;
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
+    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
+    uint64_t an = 0, bn = 0;
+    if (__builtin_mul_overflow((uint64_t)a->numel, (uint64_t)rt_dtype_size(a->dtype), &an)) return true;
+    if (__builtin_mul_overflow((uint64_t)b->numel, (uint64_t)rt_dtype_size(b->dtype), &bn)) return true;
+    if (an > alen) alen = an;
+    if (bn > blen) blen = bn;
+    if (alen == 0u || blen == 0u) return false;
+    uint64_t a1 = (a0 <= UINT64_MAX - alen) ? (a0 + alen) : UINT64_MAX;
+    uint64_t b1 = (b0 <= UINT64_MAX - blen) ? (b0 + blen) : UINT64_MAX;
+    return a0 < b1 && b0 < a1;
+}
+
 static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, int64_t n,
                                   char *errcode, char *errbuf, size_t errsz) {
     if (n < 0) {
@@ -681,13 +699,16 @@ static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, i
         snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: stale handle");
         return false;
     }
+    size_t es = rt_dtype_size(dst->dtype);
     if (!dst->is_cuda || !src->is_cuda || dst->dtype != src->dtype ||
-        (dst->dtype != DT_F32 && dst->dtype != DT_BF16) || dst->numel < n || src->numel < n) {
+        (dst->dtype != DT_F32 && dst->dtype != DT_BF16) || dst->numel < n || src->numel < n ||
+        (es > 1u && ((((uint64_t)dst->dev_ptr & (uint64_t)(es - 1u)) != 0ULL) ||
+                     (((uint64_t)src->dev_ptr & (uint64_t)(es - 1u)) != 0ULL)))) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: incompatible slots or dtype");
+        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: incompatible slots, alignment or dtype");
         return false;
     }
-    if (dst == src || dst->dev_ptr == src->dev_ptr) {
+    if (rt_scale8_overlap(dst, src)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: dst and src must not alias");
         return false;
@@ -1589,14 +1610,18 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
             return -1;
         }
         int64_t need_od = 0;
+        size_t ob_align = (ob->dtype == DT_BF16) ? 2u : 4u;
         if (!oa->is_cuda || !la->is_cuda || !ob->is_cuda || !lb->is_cuda ||
             oa->dtype != DT_F32 || la->dtype != DT_F32 || lb->dtype != DT_F32 ||
             (ob->dtype != DT_F32 && ob->dtype != DT_BF16) ||
             __builtin_mul_overflow(rows, (int64_t)d, &need_od) ||
             oa->numel < need_od || ob->numel < need_od || la->numel < rows || lb->numel < rows ||
-            oa == la || oa == ob || oa == lb || la == ob || la == lb) {
+            (((uint64_t)oa->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)la->dev_ptr & 3ULL) != 0ULL) ||
+            (((uint64_t)lb->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)ob->dev_ptr & (uint64_t)(ob_align - 1u)) != 0ULL) ||
+            rt_scale8_overlap(oa, la) || rt_scale8_overlap(oa, ob) || rt_scale8_overlap(oa, lb) ||
+            rt_scale8_overlap(la, ob) || rt_scale8_overlap(la, lb)) {
             strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "RING_ATTN_MERGE: invalid slot dtype, size, or aliasing");
+            snprintf(errbuf, errsz, "RING_ATTN_MERGE: invalid slot dtype, size, alignment, or aliasing");
             return -1;
         }
         if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return -1;
@@ -1646,10 +1671,11 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         }
         int64_t need_norm = 0;
         if (!sl->is_cuda || !sn->is_cuda || sl->dtype != DT_F32 || sn->dtype != DT_F32 ||
-            sl == sn || __builtin_mul_overflow(rows, (int64_t)2, &need_norm) ||
+            (((uint64_t)sl->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)sn->dev_ptr & 7ULL) != 0ULL) ||
+            rt_scale8_overlap(sl, sn) || __builtin_mul_overflow(rows, (int64_t)2, &need_norm) ||
             sl->numel < rows || sn->numel < need_norm) {
             strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "RING_ATTN_LSE_TO_NORM: invalid slot dtype, size, or aliasing");
+            snprintf(errbuf, errsz, "RING_ATTN_LSE_TO_NORM: invalid slot dtype, size, alignment, or aliasing");
             return -1;
         }
         if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return -1;
@@ -1707,7 +1733,8 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         size_t es = rt_dtype_size(sslot->dtype);
         int64_t src_bh_s = 0, src_need = 0, dst_bh_s = 0, dst_need = 0;
         uint64_t d_bytes = 0;
-        if (!sslot->is_cuda || !dslot->is_cuda || sslot == dslot || sslot->dtype != dslot->dtype ||
+        if (!sslot->is_cuda || !dslot->is_cuda || rt_scale8_overlap(sslot, dslot) || sslot->dtype != dslot->dtype ||
+            (((uint64_t)sslot->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)dslot->dev_ptr & 3ULL) != 0ULL) ||
             __builtin_mul_overflow((uint64_t)d, (uint64_t)es, &d_bytes) || (d_bytes % 4ULL) != 0ULL ||
             __builtin_mul_overflow(bh, s_src, &src_bh_s) || __builtin_mul_overflow(src_bh_s, d, &src_need) ||
             __builtin_mul_overflow(bh, s_dst, &dst_bh_s) || __builtin_mul_overflow(dst_bh_s, d, &dst_need) ||
