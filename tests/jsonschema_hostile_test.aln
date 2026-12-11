@@ -77,6 +77,22 @@
 (def- deep-arr ((n i64) (leaf jp/JVal)) -> jp/JVal
   (if (fx<= n 0) leaf (deep-arr (fx- n 1) (jp/JArr (vec leaf)))))
 
+;; Builds a flat depth-3 $ref chain schema of n hops terminating at false (optional extra top-level prefix).
+(def- ref-chain-text ((n i64) (prefix str)) -> str
+  (ref-chain-loop 0 n (strbuf-push-str! (strbuf-new (fx* n 40)) (cat "{" prefix "\"$ref\":\"#/$defs/n0\",\"$defs\":{"))))
+
+;; Appends $defs entries n0..nN to sb for ref-chain-text.
+(def- ref-chain-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx= i n)
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\"n") (str i)) "\":false}}"))
+    (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\"n") (str i)) "\":{\"$ref\":\"#/$defs/n"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 (str (fx+ i 1))) "\"},")))
+      (ref-chain-loop (fx+ i 1) n s2))))
+
+;; A nested object value of depth n around leaf.
+(def- deep-obj ((n i64) (leaf jp/JVal)) -> jp/JVal
+  (if (fx<= n 0) leaf (deep-obj (fx- n 1) (jp/JObj (map "a" leaf)))))
+
 ;; A schema nesting {"not": ...} n times.
 (def- deep-not ((n i64) (acc jp/JVal)) -> jp/JVal
   (if (fx<= n 0) acc (deep-not (fx- n 1) (jp/JObj (map "not" acc)))))
@@ -123,6 +139,22 @@
          (check (and (js/js-valid? nums (jp/JFloat 1.0e300)) (not (js/js-valid? nums (jp/JFloat 1.0e-301)))) "multipleOf 1e-300 extremes")
          (check (js/js-valid? bigm (jp/JBig (cat "7" (rep "0" 4000)))) "multipleOf on a 4,001-digit integer")
          (check (err? (js/js-compile (deep-not 10000 (jp/JBool t)))) "10,000-level schema is rejected")
+         (check (match (js/js-compile-text (cat (rep "{\"not\":" 127) "true" (rep "}" 127)))
+                  ((res/Ok s) (not (js/js-valid? s (jp/JInt 1))))
+                  ((res/Err _) nil)) "127-level not JSON text compiles and rejects")
+         (check (match (js/js-compile (deep-not 512 (jp/JBool t)))
+                  ((res/Ok s) (res/ok-p (js/js-validate s (jp/JInt 1))))
+                  ((res/Err _) nil)) "512-level programmatic not schema compiles and validates")
+         (check (match (js/js-compile-text (ref-chain-text 1400 ""))
+                  ((res/Ok s) (equal (first-kw (js/js-validate s (jp/JInt 1))) "$ref"))
+                  ((res/Err _) nil)) "flat 1,400-hop $ref chain validates and collects error")
+         (check (match (js/js-compile-text (ref-chain-text 1400 "\"unevaluatedProperties\":false,"))
+                  ((res/Ok s) (equal (first-kw (js/js-validate s (jp/JObj (map)))) "$ref"))
+                  ((res/Err _) nil)) "flat 1,400-hop $ref chain validates in full VCx mode")
+         (check (match (js/js-compile-text "{\"properties\":{\"a\":{\"$ref\":\"#\"}}}")
+                  ((res/Ok s) (and (js/js-valid? s (deep-obj 500 (jp/JInt 1)))
+                                   (res/ok-p (js/js-validate s (deep-obj 500 (jp/JInt 1))))))
+                  ((res/Err _) nil)) "500-level recursive properties/$ref validates cleanly")
          (check (err? (js/js-compile-opts (jp/JObj (map "properties" (jp/JObj (map-from-pairs (props-to 3000 nil)))))
                                           (js/jsopts-with-max-nodes (js/default-js-opts) 1000))) "max-nodes caps the schema")
          (check (err? (js/js-compile-opts (pj "{'$ref': 'http://example.com/nowhere.json'}") (js/default-js-opts))) "unknown remote is an Err"))))
