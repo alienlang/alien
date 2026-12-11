@@ -2049,6 +2049,72 @@ test("wave25c: unreachable node, zero-id AMEF, ModalHistory.dispose, GestureCont
   await Promise.resolve(); await Promise.resolve();
   ok(doneCalls.length === 2 && doneCalls[0][0] === 1 && doneCalls[0][1] === -26 && doneCalls[1][0] === 2 && doneCalls[1][1] === -26, "dispatch must complete throwing & rejecting effects with -26");
 });
+test("wave26d: form input_type/return_key/focused props, IME composition guard, and AM_EV_LIFECYCLE singleton", async () => {
+  // 1. Codec & protocol validation for props 30..32 and event 19
+  ok(P.propValid(2, 30, 0) && P.propValid(2, 30, 4) && !P.propValid(2, 30, 5) && !P.propValid(1, 30, 0), "INPUT_TYPE bounds & profile gate");
+  ok(P.propValid(2, 31, 0) && P.propValid(2, 31, 4) && !P.propValid(2, 31, 5) && !P.propValid(1, 31, 0), "RETURN_KEY bounds & profile gate");
+  ok(P.propValid(2, 32, 0) && P.propValid(2, 32, 1) && !P.propValid(2, 32, 2) && !P.propValid(1, 32, 0), "FOCUSED bounds & profile gate");
+  ok(P.AM.amProfileEventAdmitted(2, 19) && !P.AM.amProfileEventAdmitted(1, 19) && !P.AM.amProfileEventAdmitted(2, 20), "AM_EV_LIFECYCLE profile gate");
+  eq(P.AM.amPropI32Default("constructor"), 0, "amPropI32Default rejects prototype keys");
+  eq(P.AM.amPropI32Default(23), 256, "amPropI32Default(SCALE_Q8) == 256");
+  // 2. Reconciler form props + focus/blur transition + IME composition guard
+  const doc = new FakeDoc(), mount = doc.createElement("div"), hostRecs = [];
+  const gHost = { mount, bound: (_id, k) => (k === 4 ? 7 : 0), epoch: () => 1, emitDirect: (r) => hostRecs.push(r) };
+  const gc = new G.GestureController(gHost, { now: () => 1 });
+  const rec = new R.Reconciler({ doc, mount, gestures: gc, measurer: { planFor: () => ({ lines: [""], lineH: 20 }), unpin: () => {} }, cb: { modalChanged() {}, now: () => 1 } });
+  const tf = (it, rk, fc, txt) => [
+    { op: 1, id: 1, kind: 6 }, { op: 2, id: 1 }, { op: 11, id: 1, ev: 4, handler: 7 },
+    { op: 8, id: 1, prop: 30, val: it }, { op: 8, id: 1, prop: 31, val: rk }, { op: 8, id: 1, prop: 32, val: fc },
+    { op: 9, id: 1, prop: 100, str: txt }, { op: 12, id: 1, x: 0, y: 0, w: 3200, h: 640 },
+  ];
+  rec.publish(R.prepare({ reset: true, viewEpoch: 1, frameSeq: 1, ops: tf(4, 4, 1, "init") }, R.emptyShadow()));
+  const el = rec.els.get(1).el;
+  let focusN = 0, blurN = 0; el.focus = () => focusN++; el.blur = () => blurN++;
+  eq(el.type, "password", "INPUT_PASSWORD -> type=password");
+  eq(el.enterKeyHint, "send", "RETURN_SEND -> enterKeyHint=send");
+  eq(el.value, "init", "initial text applied");
+  // Transition focused 1 -> 0 -> 1 and verify number inputMode
+  rec.publish(R.prepare({ reset: false, viewEpoch: 1, frameSeq: 2, ops: [{ op: 8, id: 1, prop: 30, val: 2 }, { op: 8, id: 1, prop: 32, val: 0 }] }, rec.committed));
+  eq(el.type, "text", "INPUT_NUMBER -> type=text"); eq(el.inputMode, "numeric", "INPUT_NUMBER -> inputMode=numeric");
+  eq(blurN, 1, "focused 1->0 triggers blur()");
+  rec.publish(R.prepare({ reset: false, viewEpoch: 1, frameSeq: 3, ops: [{ op: 8, id: 1, prop: 32, val: 1 }] }, rec.committed));
+  eq(focusN, 1, "focused 0->1 triggers focus()");
+  // IME compositionstart suppresses intermediate input & shields DOM .value; compositionend flushes once
+  el.value = "nihon";
+  el.dispatch("compositionstart");
+  el.dispatch("input");
+  eq(hostRecs.length, 0, "mid-IME input must not emit TEXT_CHANGE");
+  rec.publish(R.prepare({ reset: false, viewEpoch: 1, frameSeq: 4, ops: [{ op: 9, id: 1, prop: 100, str: "clobber" }] }, rec.committed));
+  eq(el.value, "nihon", "mid-IME patch must not clobber active composition buffer");
+  el.value = "日本";
+  el.dispatch("compositionend");
+  eq(hostRecs.length, 1, "compositionend emits final committed TEXT_CHANGE once");
+  eq(hostRecs[0].str, "日本", "compositionend carries committed UTF-8 string");
+  // Changing el.type mid-composition clears amIme so subsequent input is not permanently stuck (L2)
+  el.dispatch("compositionstart");
+  rec.publish(R.prepare({ reset: false, viewEpoch: 1, frameSeq: 5, ops: [{ op: 8, id: 1, prop: 30, val: 1 }] }, rec.committed));
+  eq(el.type, "email", "INPUT_EMAIL -> type=email");
+  el.value = "a@b.c"; el.dispatch("input");
+  eq(hostRecs.length, 2, "type change clears stuck amIme so input resumes cleanly");
+  // 3. AlienWebHost.lifecycle(k) validation, busy queueing & destroyed fail-closed
+  const r = await booted();
+  const before = r.core.batches.length;
+  eq(r.host.lifecycle(-1), false, "lifecycle(-1) rejected");
+  eq(r.host.lifecycle(5), false, "lifecycle(5) rejected");
+  eq(r.host.lifecycle(1.5), false, "lifecycle(1.5) rejected");
+  r.host.busy = true;
+  eq(r.host.lifecycle(1), true, "lifecycle(BACKGROUND=1) queues cleanly while busy");
+  r.host.busy = false;
+  eq(r.host.lifecycle(4), true, "lifecycle(THEME_DARK=4) accepted");
+  await tick();
+  const lcBatches = recsOf(r, before);
+  ok(lcBatches.length >= 2 && lcBatches[0].length === 1 && lcBatches[0][0].kind === 19 && lcBatches[0][0].arg0 === 1,
+     "AM_EV_LIFECYCLE dispatched as flags-0 singleton batch with arg0=1");
+  ok(lcBatches[1].length === 1 && lcBatches[1][0].kind === 19 && lcBatches[1][0].arg0 === 4,
+     "AM_EV_LIFECYCLE(THEME_DARK=4) dispatched as singleton batch");
+  r.host.destroy();
+  eq(r.host.lifecycle(0), false, "lifecycle rejected after destroy()");
+});
 test("static: combined seven core modules <= 24 KiB gzip (gzip -9 and -6)", () => {
   let t9 = 0, t6 = 0;
   for (const f of CORE) {
