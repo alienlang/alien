@@ -60,9 +60,13 @@
   (def- iabs ((a i64)) -> i64 (if (fx< a 0) (fx- 0 a) a))
 
   ;; DPR-scaled composed filter/shadow reach in backing pixels:
-  ;; fail-closed (-1) when composed reach exceeds V18-MAX-REACH-PX (96 px).
+  ;; fail-closed (-1) when any input component or composed reach exceeds V18-MAX-REACH-PX (96 px).
   (def v18-composed-reach ((blur-css i64) (spread-css i64) (ox-css i64) (oy-css i64) (dpr-q4 i64)) -> i64
-    (if (or (fx< blur-css 0) (fx< spread-css 0) (fx< dpr-q4 16) (fx> dpr-q4 64))
+    (if (or (fx< blur-css 0) (fx> blur-css (V18-MAX-REACH-PX))
+            (fx< spread-css 0) (fx> spread-css (V18-MAX-REACH-PX))
+            (fx< ox-css (fx- 0 (V18-MAX-REACH-PX))) (fx> ox-css (V18-MAX-REACH-PX))
+            (fx< oy-css (fx- 0 (V18-MAX-REACH-PX))) (fx> oy-css (V18-MAX-REACH-PX))
+            (fx< dpr-q4 16) (fx> dpr-q4 64))
       -1
       (let* ((base (fx+ (fx+ (fx* 3 blur-css) spread-css) (imax (iabs ox-css) (iabs oy-css))))
              (px (fxshr (fx+ (fx* base dpr-q4) 15) 4)))
@@ -168,21 +172,27 @@
   ;; `(delta-css * dpr-q4) mod 16 == 0` with `0 < |dy-px| < bh`. Otherwise forces full-frame repaint.
   (def v18-scroll-shift-plan ((same-env bool) (has-overlay bool) (has-bg-fixed bool) (reach i64)
                               (old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64)) -> ScrollPlanV18
-    (let* ((dcss (fx- new-sy old-sy))
-           (num (fx* dcss dpr-q4))
-           (rem (fxand num 15))
-           (dy (fx/ num 16))
-           (ady (iabs dy)))
-      (if (or (not same-env) has-overlay has-bg-fixed (not (fx= reach 0))
-              (fx< dpr-q4 16) (fx> dpr-q4 64) (fx<= bh 0)
-              (not (fx= rem 0)) (fx<= ady 0) (fx>= ady bh))
-        (make-scrollplanv18 nil 0 0 0 0 bh)
-        (let ((ch (fx- bh ady)))
-          (if (fx> dy 0)
-            ;; Scrolling down: shift rows [dy, bh) up to [0, ch), repaint bottom [ch, bh).
-            (make-scrollplanv18 t dy 0 ch ch bh)
-            ;; Scrolling up: shift rows [0, ch) down to [ady, bh), repaint top [0, ady).
-            (make-scrollplanv18 t 0 ady ch 0 ady))))))
+    (if (or (not same-env) has-overlay has-bg-fixed (not (fx= reach 0))
+            (fx< dpr-q4 16) (fx> dpr-q4 64) (fx<= bh 0) (fx> bh 1600)
+            (fx< old-sy -1073741824) (fx> old-sy 1073741824)
+            (fx< new-sy -1073741824) (fx> new-sy 1073741824))
+      (make-scrollplanv18 nil 0 0 0 0 (imax 0 bh))
+      (let* ((dcss (fx- new-sy old-sy))
+             (adcss (iabs dcss)))
+        (if (or (fx<= adcss 0) (fx>= adcss bh))
+          (make-scrollplanv18 nil 0 0 0 0 bh)
+          (let* ((num (fx* dcss dpr-q4))
+                 (rem (fxand num 15))
+                 (dy (fx/ num 16))
+                 (ady (iabs dy)))
+            (if (or (not (fx= rem 0)) (fx<= ady 0) (fx>= ady bh))
+              (make-scrollplanv18 nil 0 0 0 0 bh)
+              (let ((ch (fx- bh ady)))
+                (if (fx> dy 0)
+                  ;; Scrolling down: shift rows [dy, bh) up to [0, ch), repaint bottom [ch, bh).
+                  (make-scrollplanv18 t dy 0 ch ch bh)
+                  ;; Scrolling up: shift rows [0, ch) down to [ady, bh), repaint top [0, ady).
+                  (make-scrollplanv18 t 0 ady ch 0 ady)))))))))
 
   ;; --- 4-Pixel Unrolled Word-Wide (u32) Opaque & Straight-Alpha Span Writers ---
 
