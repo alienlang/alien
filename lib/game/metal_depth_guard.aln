@@ -1,0 +1,44 @@
+;;; lib/game/metal_depth_guard.aln -- Pure float-free native Metal / GLES3 Z-buffer, audio & gamepad guards (G-P13).
+;;; Extracted directly into Lean 4 (`bench/verify/game/GameExtracted.lean`).
+
+(module game.metal_depth_guard
+  (export g13-depth32-u16-valid g13-metal-vert-cap g13-audio-pcm-frames
+          g13-audio-sr-clamp g13-sfx-freq-hz g13-game-slot-mod
+          g13-gles3-dl-bounds g13-gamepad-mask-valid)
+
+  ;; Nonzero 16-bit depth tags [1, 65535] route to the hardware Z-buffer pass; 0 stays in 2D painter order.
+  (def g13-depth32-u16-valid ((z16 i64)) -> i64
+    (if (and (fx>= z16 1) (fx<= z16 65535)) 1 0))
+
+  ;; Bounded vertex count for native Metal / GLES3 triangle batches (cap 16384 tris = 49152 verts).
+  (def g13-metal-vert-cap ((tris i64)) -> i64
+    (if (fx< tris 0) 0
+      (if (fx> tris 16384) 49152 (fx* tris 3))))
+
+  ;; Clamps native AudioTrack / CoreAudio synth render chunks to [64, 16384] frames.
+  (def g13-audio-pcm-frames ((frames i64)) -> i64
+    (if (fx< frames 64) 64
+      (if (fx> frames 16384) 16384 frames)))
+
+  ;; Clamps native hardware sample rates to [8000, 96000] Hz.
+  (def g13-audio-sr-clamp ((sr i64)) -> i64
+    (if (fx< sr 8000) 44100
+      (if (fx> sr 96000) 96000 sr)))
+
+  ;; Deterministic native FM SFX frequency in Hz for sfx_id in [1, 32] (strictly below Nyquist).
+  (def g13-sfx-freq-hz ((sfx-id i64)) -> i64
+    (if (or (fx< sfx-id 1) (fx> sfx-id 32)) -1
+      (fx+ 220 (fx* sfx-id 95))))
+
+  ;; Overflow-safe 3-game native switcher slot (0=Hyperion 3D, 1=Aether Drift 3D, 2=Void Sentinel 3D).
+  (def g13-game-slot-mod ((seed i64)) -> i64
+    (if (or (fx< seed 0) (fx> seed 2147483647)) 0
+      (fxmod seed 3)))
+
+  ;; Validates AGDL v1 display-list byte length before native C11/Swift parsing ([40, 524288]).
+  (def g13-gles3-dl-bounds ((n i64)) -> i64
+    (if (and (fx>= n 40) (fx<= n 524288)) 1 0))
+
+  ;; Validates canonical 5-bit AGIN Gamepad API key bitmask ([0, 31]).
+  (def g13-gamepad-mask-valid ((mask i64)) -> i64
+    (if (and (fx>= mask 0) (fx<= mask 31)) mask 0)))

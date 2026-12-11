@@ -188,6 +188,14 @@ export class AlienAudioRtEngine {
     if (this.ctx && this.ctx.state === 'suspended') {
       try { this.ctx.resume(); } catch (_) {}
     }
+    if (!this._visBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._visBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && this.ctx && !this.muted && this.ctx.state === 'suspended') {
+          try { Promise.resolve(this.ctx.resume()).catch(() => {}); } catch (_) {}
+        }
+      });
+    }
     if (this.ctx && this.wasmModule && !this.workletNode) this._initWorklet();
     this.enabled = true;
     return !!this.ctx;
