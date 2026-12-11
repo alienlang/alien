@@ -168,7 +168,7 @@
   (assert-true "g1b-elig-f32" (not (bfm/bfm-tc-eligible-p 'f32 32 64 32)))
   (assert-raises "g1b-bad-arch" (lambda () (bfm/bfm-tc-fwd-ptx-for "sm_75" 'bf16 nil)))
   (assert-raises "g1b-bad-dt" (lambda () (bfm/bfm-tc-bwd-dx-ptx 'f32)))
-  (assert-true "g1b-grid-fwd" (equal (bfm/bfm-tc-fwd-grid 65 128) (list 2 2 1)))
+  (assert-true "g1b-grid-fwd" (equal (bfm/bfm-tc-fwd-grid 65 128) (list 2 3 1)))
   (assert-true "g1b-grid-dx" (equal (bfm/bfm-tc-bwd-dx-grid 19 64) (list 1 1 1)))
   (assert-true "g1b-sk-range"
     (let ((sk (bfm/bfm-tc-dv-splits 4096 1024 128))) (and (fx>= sk 1) (fx<= sk 32))))
@@ -392,10 +392,10 @@
          (pdx (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16))
          (ps1 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16) "p_Sk" 1))
          (ps2 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4096 (map)) "p_N" 256) "p_Sk" 1)))
-    (assert-true "g1d-fi-ok" (not (eval-guard-ptx p-fi pf 1 1 1 128)))
-    (chk-null-ptrs! "g1d-fi" p-fi pf (list "x" "v" "out") 1 1 1 128)
-    (assert-true "g1d-ft-ok" (not (eval-guard-ptx p-ft pf 1 1 1 128)))
-    (chk-null-ptrs! "g1d-ft" p-ft pf (list "x" "v" "out" "xv") 1 1 1 128)
+    (assert-true "g1d-fi-ok" (not (eval-guard-ptx p-fi pf 1 1 1 64)))
+    (chk-null-ptrs! "g1d-fi" p-fi pf (list "x" "v" "out") 1 1 1 64)
+    (assert-true "g1d-ft-ok" (not (eval-guard-ptx p-ft pf 1 1 1 64)))
+    (chk-null-ptrs! "g1d-ft" p-ft pf (list "x" "v" "out" "xv") 1 1 1 64)
     (assert-true "g1d-dx-ok" (not (eval-guard-ptx p-dx pdx 1 1 1 128)))
     (chk-null-ptrs! "g1d-dx" p-dx pdx (list "dy" "xv" "v" "x" "dx") 1 1 1 128)
     (assert-true "g1d-s1-ok" (not (eval-guard-ptx p-s1 ps1 1 1 1 128)))
@@ -418,7 +418,7 @@
            (pb3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
            (pb4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
       (assert-true "g1d-host-elig-maxb" (bfm/bfm-tc-eligible-p 'bf16 bb dd rr))
-      (assert-true "g1d-parity-fwd" (not (eval-guard-ptx p-fi pb1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 128)))
+      (assert-true "g1d-parity-fwd" (not (eval-guard-ptx p-fi pb1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 64)))
       (assert-true "g1d-parity-dx" (not (eval-guard-ptx p-dx pb2 (nth 0 g-dx) (nth 1 g-dx) (nth 2 g-dx) 128)))
       (assert-true "g1d-parity-s1" (not (eval-guard-ptx p-s1 pb3 (nth 0 g-s1) (nth 1 g-s1) (nth 2 g-s1) 128)))
       (assert-true "g1d-parity-s2" (not (eval-guard-ptx p-s2 pb4 (nth 0 g-s2) (nth 1 g-s2) (nth 2 g-s2) 256))))
@@ -433,8 +433,8 @@
                                    "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
            (pr4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
       (assert-true "g1d-real-elig" (bfm/bfm-tc-eligible-p 'bf16 bb dd rr))
-      (assert-true "g1d-real-fwd" (not (eval-guard-ptx p-fi pr1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 128)))
-      (assert-true "g1d-real-fwd-gx-1" (eval-guard-ptx p-fi pr1 (fx- (nth 0 g-f) 1) (nth 1 g-f) (nth 2 g-f) 128))
+      (assert-true "g1d-real-fwd" (not (eval-guard-ptx p-fi pr1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 64)))
+      (assert-true "g1d-real-fwd-gx-1" (eval-guard-ptx p-fi pr1 (fx- (nth 0 g-f) 1) (nth 1 g-f) (nth 2 g-f) 64))
       (assert-true "g1d-real-dx" (not (eval-guard-ptx p-dx pr2 (nth 0 g-dx) (nth 1 g-dx) (nth 2 g-dx) 128)))
       (assert-true "g1d-real-s1" (not (eval-guard-ptx p-s1 pr3 (nth 0 g-s1) (nth 1 g-s1) (nth 2 g-s1) 128)))
       (assert-true "g1d-real-s2" (not (eval-guard-ptx p-s2 pr4 (nth 0 g-s2) (nth 1 g-s2) (nth 2 g-s2) 256)))
@@ -444,10 +444,10 @@
            (pm (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") 256 (map)) "p_B" 1) "p_D" 16) "p_R" 16))
            (g-tl (bfm/bfm-tc-fwd-grid 129 192))
            (pt (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") (fx* 129 192) (map)) "p_B" 129) "p_D" 112) "p_R" 192)))
-      (assert-true "g1d-min-fwd-ok" (not (eval-guard-ptx p-fi pm (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 128)))
-      (assert-true "g1d-min-fwd-short-x" (eval-guard-ptx p-fi (put pm "p_x_len" 15) (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 128))
-      (assert-true "g1d-tail-fwd-ok" (not (eval-guard-ptx p-ft pt (nth 0 g-tl) (nth 1 g-tl) (nth 2 g-tl) 128)))
-      (assert-true "g1d-tail-fwd-gy-1" (eval-guard-ptx p-ft pt (nth 0 g-tl) (fx- (nth 1 g-tl) 1) (nth 2 g-tl) 128)))
+      (assert-true "g1d-min-fwd-ok" (not (eval-guard-ptx p-fi pm (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 64)))
+      (assert-true "g1d-min-fwd-short-x" (eval-guard-ptx p-fi (put pm "p_x_len" 15) (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 64))
+      (assert-true "g1d-tail-fwd-ok" (not (eval-guard-ptx p-ft pt (nth 0 g-tl) (nth 1 g-tl) (nth 2 g-tl) 64)))
+      (assert-true "g1d-tail-fwd-gy-1" (eval-guard-ptx p-ft pt (nth 0 g-tl) (fx- (nth 1 g-tl) 1) (nth 2 g-tl) 64)))
     t))
 
 ;; Upload f32-vec and cast to target half dtype (bf16/f16) on GPU.
@@ -569,11 +569,11 @@
          (_c0 (assert-true (cat lbl " has-p20-pred") (fx= (count-sub ptx0 old-pred 0 0) 1)))
          (ptx1 (s/replace-all (s/replace-all ptx0 old-pred new-pred) orig-nm slow-nm))
          (_c1 (assert-true (cat lbl " flipped-p20-pred") (fx= (count-sub ptx1 new-pred 0 0) 1)))
-         (kid (unwrap (cat lbl "-load") (load-ptx! sess slow-nm ptx1 128)))
+         (kid (unwrap (cat lbl "-load") (load-ptx! sess slow-nm ptx1 64)))
          (g (bfm/bfm-tc-fwd-grid bb rr))
          (dts (str dt))
          (out-n (str (fx* bb rr)))
-         (launch (cat "KERNEL_LAUNCH " (str kid) " " (str (nth 0 g)) " " (str (nth 1 g)) " 1 128 1 1 0 "
+         (launch (cat "KERNEL_LAUNCH " (str kid) " " (str (nth 0 g)) " " (str (nth 1 g)) " 1 64 1 1 0 "
                       (if train-p "7 " "6 ")
                       "r:" dts ":p:0 r:" dts ":p:1 w:" dts ":r:0 "
                       (if train-p (cat "w:" dts ":r:1 ") "")
@@ -676,14 +676,14 @@
 
 (def- gate-2c! ((bin str)) -> bool (!io !fs !net !exec !try)
   ;; 1. fwd_infer: D=15 (not multiple of 16) -> 719
-  (check-trap-case! bin "trap-fwd-odd-d" (bfm/bfm-tc-fwd-name 'bf16 nil) (bfm/bfm-tc-fwd-ptx 'bf16 nil) 128
-    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 6 r:bf16:p:0 r:bf16:p:1 w:bf16:r:0 s:u32:16 s:u32:16 s:u32:16")
-    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 6 r:bf16:p:0 r:bf16:p:1 w:bf16:r:0 s:u32:16 s:u32:15 s:u32:16")
+  (check-trap-case! bin "trap-fwd-odd-d" (bfm/bfm-tc-fwd-name 'bf16 nil) (bfm/bfm-tc-fwd-ptx 'bf16 nil) 64
+    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 6 r:bf16:p:0 r:bf16:p:1 w:bf16:r:0 s:u32:16 s:u32:16 s:u32:16")
+    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 6 r:bf16:p:0 r:bf16:p:1 w:bf16:r:0 s:u32:16 s:u32:15 s:u32:16")
     (list (cons 'bf16 256) (cons 'bf16 256)))
   ;; 2. fwd_train: undersized output slice (255 < 256) -> 719
-  (check-trap-case! bin "trap-fwd-short" (bfm/bfm-tc-fwd-name 'f16 t) (bfm/bfm-tc-fwd-ptx 'f16 t) 128
-    (list "ALLOC f16 256" "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 7 r:f16:p:0 r:f16:p:1 w:f16:r:0 w:f16:r:1 s:u32:16 s:u32:16 s:u32:16")
-    (list "ALLOC f16 255" "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 7 r:f16:p:0 r:f16:p:1 w:f16:r:0 w:f16:r:1 s:u32:16 s:u32:16 s:u32:16")
+  (check-trap-case! bin "trap-fwd-short" (bfm/bfm-tc-fwd-name 'f16 t) (bfm/bfm-tc-fwd-ptx 'f16 t) 64
+    (list "ALLOC f16 256" "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 7 r:f16:p:0 r:f16:p:1 w:f16:r:0 w:f16:r:1 s:u32:16 s:u32:16 s:u32:16")
+    (list "ALLOC f16 255" "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 7 r:f16:p:0 r:f16:p:1 w:f16:r:0 w:f16:r:1 s:u32:16 s:u32:16 s:u32:16")
     (list (cons 'f16 256) (cons 'f16 256)))
   ;; 3. bwd_dx: bad grid (gx=2 for D=16) -> 719
   (check-trap-case! bin "trap-dx-grid" (bfm/bfm-tc-bwd-dx-name 'bf16) (bfm/bfm-tc-bwd-dx-ptx 'bf16) 128
@@ -701,6 +701,47 @@
     (list "ALLOC f16 255" "KERNEL_LAUNCH 1 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f16:p:2 w:f16:r:0 s:u32:256 s:u32:1")
     (list (cons 'f32 256) (cons 'f32 256) (cons 'f16 256)))
   t)
+
+;; Computes exact FP64 BFM forward for one output element (row b, col r): 0.5 * ((x.v)^2 - (x^2.v^2)).
+(def- bfm-elem-f64 ((x f32-vec) (v f32-vec) (dd i64) (rr i64) (b i64) (r i64) (k i64) (xv f64) (s2 f64)) -> f64
+  (if (fx>= k dd) (f64* 0.5 (f64- (f64* xv xv) s2))
+    (let ((xk (f64 (f32-vec-ref x (fx+ (fx* b dd) k))))
+          (vk (f64 (f32-vec-ref v (fx+ (fx* k rr) r)))))
+      (bfm-elem-f64 x v dd rr b r (fx+ k 1)
+                    (f64+ xv (f64* xk vk))
+                    (f64+ s2 (f64* (f64* xk xk) (f64* vk vk)))))))
+
+;; Accumulates squared error and reference energy across all R columns of sampled rows.
+(def- bfm-rows-err ((go f32-vec) (x f32-vec) (v f32-vec) (dd i64) (rr i64)
+                    (rows (list i64)) (r i64) (se f64) (sr f64)) -> f64
+  (cond
+    ((null rows) (if (f64< sr 1e-12) 0.0 (f64sqrt (f64/ se sr))))
+    ((fx>= r rr) (bfm-rows-err go x v dd rr (cdr rows) 0 se sr))
+    (t (let* ((b (car rows))
+              (ref (bfm-elem-f64 x v dd rr b r 0 0.0 0.0))
+              (got (f64 (f32-vec-ref go (fx+ (fx* b rr) r))))
+              (d (f64- got ref)))
+         (bfm-rows-err go x v dd rr rows (fx+ r 1) (f64+ se (f64* d d)) (f64+ sr (f64* ref ref)))))))
+
+;; Exact benchmark shape 4096x1024x128 check with random det-f32 inputs and FP64 sampled-row oracle.
+(def- check-4096-sampled! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 4096) (dd 1024) (rr 128) (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (x (det-f32 (fx* bb dd) 131 0.25))
+         (v (det-f32 (fx* dd rr) 257 0.25))
+         (hx (upload-dt! sess 'bf16 x))
+         (hv (upload-dt! sess 'bf16 v))
+         (hf (unwrap "hf4k" (rc/rc-bfm-fwd-plan-compile!
+                              (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                              (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                              cfg (put (put (map) "x" "p:0") "v" "p:1") 2)))
+         (of (unwrap "rf4k" (rc/rc-plan-run! (lambda ((pid i64) (i (list i64)) (o (list i64))) (rt/rt-plan-run sess pid i o)) hf (list hx hv) nil)))
+         (go (dl-f32! sess (at of 0)))
+         (rows '(0 1 15 31 32 511 2047 4095))
+         (err (bfm-rows-err go x v dd rr rows 0 0.0 0.0)))
+    (assert-true (cat "bf16_4096x1024x128_sampled_rel_l2=" (str err)) (f64< err 0.03))
+    (rt/rt-free sess (at of 0)) (rt/rt-free sess hx) (rt/rt-free sess hv)
+    (unwrap "pf4k" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hf))
+    t))
 
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
   (let* ((_g1a (gate-1a!))
@@ -730,6 +771,8 @@
              (_c8 (check-live-case! sess "f16_B200_D176_R80"   'f16  200 176 80))
              (_cs1 (check-fwd-slow-path! sess "slow_bf16_B129_D112_R192" 'bf16 nil 129 112 192))
              (_cs2 (check-fwd-slow-path! sess "slow_f16_B200_D176_R80"   'f16  t   200 176 80))
+             ;; Exact benchmark shape 4096x1024x128 random det-f32 parity check across 8 sampled rows x 128 cols
+             (_c4k (check-4096-sampled! sess))
              (_p2a (print "[PASS] Gate 2a: live GPU FP64 parity (bf16/f16, fwd_infer+train, interior M/N+D%64!=0, forced L_FWD_SLOW)\n"))
              (_g2b (gate-2b! sess))
              (_p2b (print "[PASS] Gate 2b: A/B/A CUDA Graph replay (cgraph=1, A1/B parity, B!=A1, raw-bit A2==A1, 0 leaks)\n"))
