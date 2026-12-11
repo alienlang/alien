@@ -270,6 +270,8 @@
   ;; dom_id when launcher is open and (x, y) hits an in-viewport 112 x 112 tile, else 0.
   (def os-shell-launcher-hit ((sh UiShell) (screen-w i64) (screen-h i64) (strip-h i64) (x i64) (y i64)) -> i64
     (if (or (not (uishell-launcher-open sh))
+            (fx<= screen-w 0) (fx< screen-h (UI-DOCK-H)) (fx< strip-h 0)
+            (fx> screen-w (ui/UI-MAX-ID)) (fx> screen-h (ui/UI-MAX-ID)) (fx> strip-h (ui/UI-MAX-ID))
             (fx< x 0) (fx>= x screen-w) (fx< y strip-h) (fx>= y (fx- screen-h (UI-DOCK-H))))
       0
       (launcher-hit-loop (uishell-entries sh) screen-w (fx- screen-h (UI-DOCK-H)) strip-h x y 0)))
@@ -286,13 +288,16 @@
 
   ;; Hit-test dock point (x, y) inside bottom band [screen-h - UI-DOCK-H, screen-h) clipped to [0, screen-w).
   (def os-shell-dock-hit ((sh UiShell) (screen-w i64) (screen-h i64) (x i64) (y i64)) -> i64
-    (let ((dy (fx- screen-h (UI-DOCK-H))))
-      (cond
-        ((or (fx< screen-h (UI-DOCK-H)) (fx< x 0) (fx>= x screen-w) (fx< y dy) (fx>= y screen-h)) (DOCK-HIT-NONE))
-        ((and (fx<= (fx+ 8 (UI-DOCK-BTN-W)) screen-w)
-              (in-box x y 8 (fx+ dy 6) (UI-DOCK-BTN-W) (fx- (UI-DOCK-H) 12)))
-         (DOCK-HIT-LAUNCHER))
-        (t (dock-hit-loop (uishell-entries sh) screen-w dy x y 0)))))
+    (if (or (fx<= screen-w 0) (fx< screen-h (UI-DOCK-H))
+            (fx> screen-w (ui/UI-MAX-ID)) (fx> screen-h (ui/UI-MAX-ID)))
+      (DOCK-HIT-NONE)
+      (let ((dy (fx- screen-h (UI-DOCK-H))))
+        (cond
+          ((or (fx< x 0) (fx>= x screen-w) (fx< y dy) (fx>= y screen-h)) (DOCK-HIT-NONE))
+          ((and (fx<= (fx+ 8 (UI-DOCK-BTN-W)) screen-w)
+                (in-box x y 8 (fx+ dy 6) (UI-DOCK-BTN-W) (fx- (UI-DOCK-H) 12)))
+           (DOCK-HIT-LAUNCHER))
+          (t (dock-hit-loop (uishell-entries sh) screen-w dy x y 0))))))
 
   ;; Loop behind os-shell-dock-hit.
   (def- dock-hit-loop ((es (list UiShellEntry)) (sw i64) (dy i64) (x i64) (y i64) (i i64)) -> i64

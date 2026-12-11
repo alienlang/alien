@@ -250,27 +250,33 @@
   ;; embedded sequence/size binding, publication).
   (def os-display-commit-compact ((d ds/UiDisplay) (sid i64) (dom i64) (gen i64) (frame-seq i64) (raw str)
                                   (now-us i64)) -> (res/Result ds/UiDisplay str)
-    (let ((br (bind-surface d sid frame-seq now-us)))
-      (if (res/err-p br)
-        (res/Err (res/err-err br))
-        (let ((b (res/ok-val br)))
-          (if (fx> (len raw) (ds/UI-COMPACT-MAX-BYTES))
-            (res/Err (ds/err "ERR_SIZE" "compact frame exceeds 3900 byte limit"))
-            (let ((rr (check-rate d sid now-us)))
-              (if (res/err-p rr)
-                (res/Err (res/err-err rr))
-                (let ((fr (decode-compact-frame raw (vec-ref b 1) (vec-ref b 2))))
-                  (if (res/err-p fr)
-                    (res/Err (os-display-map-decoder-error (res/err-err fr)))
-                    (let ((f (res/ok-val fr)))
-                      (if (and (fx= (vec-ref f 0) frame-seq)
-                               (fx= (vec-ref f 1) (vec-ref b 1))
-                               (fx= (vec-ref f 2) (vec-ref b 2)))
-                        (res/Ok (publish d sid
-                                         (ds/make-uiframe (FMT-COMPACT) frame-seq (vec-ref b 1) (vec-ref b 2)
-                                                       (vec-ref b 0) (vec-ref f 3) nil (vec-ref f 4) "" (vec))
-                                         (res/ok-val rr)))
-                        (res/Err (ds/err "ERR_ARG" "frame sequence or size differs from the acknowledged configure")))))))))))))
+    (let ((sr (ds/os-display-surface d sid)))
+      (if (res/err-p sr)
+        (res/Err (res/err-err sr))
+        (let ((s (res/ok-val sr)))
+          (if (not (and (fx= (ds/surface-owner-dom s) dom) (fx= (ds/surface-owner-gen s) gen)))
+            (res/Err (ds/err "ERR_PERM" "surface owner or generation mismatch"))
+            (let ((br (bind-surface d sid frame-seq now-us)))
+              (if (res/err-p br)
+                (res/Err (res/err-err br))
+                (let ((b (res/ok-val br)))
+                  (if (fx> (len raw) (ds/UI-COMPACT-MAX-BYTES))
+                    (res/Err (ds/err "ERR_SIZE" "compact frame exceeds 3900 byte limit"))
+                    (let ((rr (check-rate d sid now-us)))
+                      (if (res/err-p rr)
+                        (res/Err (res/err-err rr))
+                        (let ((fr (decode-compact-frame raw (vec-ref b 1) (vec-ref b 2))))
+                          (if (res/err-p fr)
+                            (res/Err (os-display-map-decoder-error (res/err-err fr)))
+                            (let ((f (res/ok-val fr)))
+                              (if (and (fx= (vec-ref f 0) frame-seq)
+                                       (fx= (vec-ref f 1) (vec-ref b 1))
+                                       (fx= (vec-ref f 2) (vec-ref b 2)))
+                                (res/Ok (publish d sid
+                                                 (ds/make-uiframe (FMT-COMPACT) frame-seq (vec-ref b 1) (vec-ref b 2)
+                                                               (vec-ref b 0) (vec-ref f 3) nil (vec-ref f 4) "" (vec))
+                                                 (res/ok-val rr)))
+                                (res/Err (ds/err "ERR_ARG" "frame sequence or size differs from the acknowledged configure")))))))))))))))))
 
   ;; True when the flattened damage rectangles ds are at most 16, each with coordinates and endpoints in 0..M.
   (def- damage-ok-p ((ds (vec i64))) -> bool
@@ -473,9 +479,12 @@
 
   ;; Exact ownership partition of tile k including placeholder classes (skipping skip-sid when > 0).
   (def- tile-sig-core ((sc UiScene) (phs (list i64)) (skip-sid i64) (k i64)) -> str
-    (let* ((ta (tiles-across sc)) (tx (fx* 64 (fxmod k ta))) (ty (fx* 64 (fx/ k ta)))
-           (x1 (ds/min-i (fx+ tx 64) (uiscene-screen-w sc))) (y1 (ds/min-i (fx+ ty 64) (uiscene-screen-h sc))))
-      (sig-rows sc (reverse (uiscene-paints sc)) phs skip-sid tx x1 ty y1 (strbuf-new 256))))
+    (let ((tc (os-display-tile-count sc)))
+      (if (or (fx< k 0) (and (fx> tc 0) (fx>= k tc)))
+        ""
+        (let* ((ta (tiles-across sc)) (tx (fx* 64 (fxmod k ta))) (ty (fx* 64 (fx/ k ta)))
+               (x1 (ds/min-i (fx+ tx 64) (uiscene-screen-w sc))) (y1 (ds/min-i (fx+ ty 64) (uiscene-screen-h sc))))
+          (sig-rows sc (reverse (uiscene-paints sc)) phs skip-sid tx x1 ty y1 (strbuf-new 256))))))
 
   ;; Exact ownership partition of tile k distinguishing placeholder surfaces in phs from content (Section 5.3).
   (def os-display-tile-signature-ph ((sc UiScene) (phs (list i64)) (k i64)) -> str
