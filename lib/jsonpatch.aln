@@ -604,10 +604,10 @@
 
   ;; Canonical equality key of v: two values have the same key exactly when json-equal? holds (an integral float keys
   ;; as its exact integer, strings are length-prefixed, object members sorted), so keys hash JSON values for O(N)
-  ;; uniqueness checks. nil once the key would pass max-bytes (any exact integer, clamped to [0, 2^58]), which bounds
-  ;; the work on shared (DAG) values too.
+  ;; uniqueness checks. nil once the key would pass max-bytes (any exact integer, clamped to [0, 64 MiB]), checked
+  ;; before growing the buffer so shared (DAG) or oversized values never exceed the budget or runtime string limit.
   (def json-canonical-key ((v jp/JVal) (max-bytes int)) -> (? str)
-    (ck-run (list (CkVal v)) (strbuf-new 64) 0 (clamp-int max-bytes 0 288230376151711744)))
+    (ck-run (list (CkVal v)) (strbuf-new 64) 0 (clamp-int max-bytes 0 67108864)))
 
   ;; x clamped into [lo, hi] as a fixnum, for caps given as exact integers of any size.
   (def- (clamp-int a) ((x a) (lo i64) (hi i64)) -> i64
@@ -617,7 +617,7 @@
         ((> v hi) hi)
         (t v))))
 
-  ;; Drains the work stack into out; nil once out passes max-bytes.
+  ;; Drains the work stack into out; nil before out would pass cap.
   (def- ck-run ((work (list CkWork)) (out !strbuf) (used i64) (cap i64)) -> (? str)
     (cond
       ((fx> used cap) nil)
@@ -625,36 +625,51 @@
       (t
        (let ((rest (cdr work)))
          (match (car work)
-           ((CkLit s) (ck-run rest (strbuf-push-str! out s) (fx+ used (len s)) cap))
+           ((CkLit s)
+            (if (fx> (len s) (fx- cap used))
+              nil
+              (ck-run rest (strbuf-push-str! out s) (fx+ used (len s)) cap)))
            ((CkArr xs i)
             (cond
-              ((fx>= i (len xs)) (ck-run rest (strbuf-push-byte! out 93) (fx+ used 1) cap))
+              ((fx>= i (len xs))
+               (if (fx>= used cap) nil (ck-run rest (strbuf-push-byte! out 93) (fx+ used 1) cap)))
               ((fx= i 0) (ck-run (cons (CkVal (at xs 0)) (cons (CkArr xs 1) rest)) out used cap))
+              ((fx>= used cap) nil)
               (t (ck-run (cons (CkVal (at xs i)) (cons (CkArr xs (fx+ i 1)) rest)) (strbuf-push-byte! out 44) (fx+ used 1) cap))))
            ((CkObj m ks first)
             (if (null ks)
-              (ck-run rest (strbuf-push-byte! out 125) (fx+ used 1) cap)
-              (let* ((k (car ks))
-                     ((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
-                     ((o2 !strbuf) (ck-str o1 k)))
-                (ck-run (cons (CkVal (get m k)) (cons (CkObj m (cdr ks) nil) rest)) (strbuf-push-byte! o2 61)
-                        (fx+ used (fx+ (len k) 24)) cap))))
+              (if (fx>= used cap) nil (ck-run rest (strbuf-push-byte! out 125) (fx+ used 1) cap))
+              (let ((k (car ks)))
+                (if (fx> (fx+ (len k) 24) (fx- cap used))
+                  nil
+                  (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+                         ((o2 !strbuf) (ck-str o1 k)))
+                    (ck-run (cons (CkVal (get m k)) (cons (CkObj m (cdr ks) nil) rest)) (strbuf-push-byte! o2 61)
+                            (fx+ used (fx+ (len k) 24)) cap))))))
            ((CkVal v) (ck-val v rest out used cap)))))))
 
-  ;; Emits one value's key head and schedules its children.
+  ;; Emits one value's key head and schedules its children, stopping before exceeding cap.
   (def- ck-val ((v jp/JVal) (rest (list CkWork)) (out !strbuf) (used i64) (cap i64)) -> (? str)
     (match v
-      ((jp/JNull) (ck-run rest (strbuf-push-byte! out 110) (fx+ used 1) cap))
-      ((jp/JBool b) (ck-run rest (strbuf-push-byte! out (if b 116 102)) (fx+ used 1) cap))
-      ((jp/JInt n) (ck-run (cons (CkLit (str n)) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
-      ((jp/JBig d) (ck-run (cons (CkLit d) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
-      ((jp/JFloat x)
-       (if (and (f64-finite? x) (f64-integral? x))
-         (ck-run (cons (CkLit (str (f64-floor-int x))) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap)
-         (ck-run (cons (CkLit (str x)) rest) (strbuf-push-byte! out 100) (fx+ used 1) cap)))
-      ((jp/JStr s) (ck-run rest (ck-str out s) (fx+ used (fx+ (len s) 24)) cap))
-      ((jp/JArr xs) (ck-run (cons (CkArr xs 0) rest) (strbuf-push-byte! out 91) (fx+ used 1) cap))
-      ((jp/JObj m) (ck-run (cons (CkObj m (map-keys m) t) rest) (strbuf-push-byte! out 123) (fx+ used 1) cap))))
+      ((jp/JStr s)
+       (if (fx> (fx+ (len s) 24) (fx- cap used))
+         nil
+         (ck-run rest (ck-str out s) (fx+ used (fx+ (len s) 24)) cap)))
+      (_
+       (if (fx>= used cap)
+         nil
+         (match v
+           ((jp/JNull) (ck-run rest (strbuf-push-byte! out 110) (fx+ used 1) cap))
+           ((jp/JBool b) (ck-run rest (strbuf-push-byte! out (if b 116 102)) (fx+ used 1) cap))
+           ((jp/JInt n) (ck-run (cons (CkLit (str n)) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
+           ((jp/JBig d) (ck-run (cons (CkLit d) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
+           ((jp/JFloat x)
+            (if (and (f64-finite? x) (f64-integral? x))
+              (ck-run (cons (CkLit (str (f64-floor-int x))) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap)
+              (ck-run (cons (CkLit (str x)) rest) (strbuf-push-byte! out 100) (fx+ used 1) cap)))
+           ((jp/JArr xs) (ck-run (cons (CkArr xs 0) rest) (strbuf-push-byte! out 91) (fx+ used 1) cap))
+           ((jp/JObj m) (ck-run (cons (CkObj m (map-keys m) t) rest) (strbuf-push-byte! out 123) (fx+ used 1) cap))
+           (_ nil))))))
 
   ;; Appends a length-prefixed string key: s, the byte length, a colon and the bytes.
   (def- ck-str ((out !strbuf) (s str)) -> !strbuf

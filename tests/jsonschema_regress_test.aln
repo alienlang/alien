@@ -319,8 +319,31 @@
         (cv s "255-octet address" (jp/JStr (cat (rep "y" (fx- 255 (fx+ 1 (len dom)))) "@" dom)) nil)
         (cv s "plain address" (jp/JStr "joe.bloggs@example.com") t)))))
 
+;; Canonical keys check budget and the 64 MiB string cap before pushing; JMESPath join counts N-1 separators and steps before joining.
+(def case-r306 () -> str
+  (let* ((s64 (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 67108864) 97) 1 67108863)))
+         (s34 (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 35000000) 98) 1 34999999)))
+         (j1 (jm/jmes-search "join(',', @)" (jp/JArr (vec (jp/JStr s64)))))
+         (j2 (jm/jmes-search "join(',', @)" (jp/JArr (vec (jp/JStr s34) (jp/JStr s34)))))
+         (j3 (jm/jmes-search-opts "join(',', @)" (jp/JArr (vec (jp/JStr "aaaaaaaaaa") (jp/JStr "bbbbbbbbbb")))
+                                  (jm/jmopts-with-max-steps (jm/default-jm-opts) 3))))
+    (verdict "R306"
+      (->> nil
+        (ck (null (jpt/json-canonical-key (jp/JStr s64) 100000000))
+            "json-canonical-key on a 64 MiB string with cap=100M must return nil without raising")
+        (ck (null (jpt/json-canonical-key (jp/JArr (vec (jp/JStr s34) (jp/JStr s34))) 100000000))
+            "json-canonical-key on 2x35 MiB strings must return nil without raising")
+        (ck (null (jpt/json-canonical-key (jp/JStr "hello") 10))
+            "json-canonical-key must return nil before exceeding a tight cap")
+        (ck (not (null (jpt/json-canonical-key (jp/JStr "hello") 100)))
+            "json-canonical-key must still succeed within cap")
+        (ck (match j1 ((res/Ok (jp/JStr out)) (fx= (len out) 67108864)) (_ nil))
+            "join(',', [64 MiB]) has 0 separators and must succeed")
+        (ck (err? j2) "join(',', [35 MiB, 35 MiB]) must fail with 64 MiB limit")
+        (ck (err? j3) "join exceeding max-steps must fail closed")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306)
     "ALL_TESTS_PASSED"))
