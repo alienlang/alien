@@ -510,6 +510,114 @@ static uint64_t run_v2_sync_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, doub
     return acc;
 }
 
+/* Fair OpenSSL 3.5.9 FIPS 203 Hybrid PQ Epoch Wrap/Unwrap twin:
+ * ML-KEM-768 encaps+decaps + X25519 ephemeral DH + HKDF-SHA256 + AES-256-GCM-SIV wrap/unwrap + cleanse. */
+static uint64_t run_pq_wrap_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, double *dt_out) {
+    EVP_PKEY *kem_kp = EVP_PKEY_Q_keygen(NULL, NULL, "ML-KEM-768");
+    EVP_PKEY *x_recip = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
+    EVP_PKEY_CTX *ectx = kem_kp ? EVP_PKEY_CTX_new_from_pkey(NULL, kem_kp, NULL) : NULL;
+    EVP_PKEY_CTX *dctx = kem_kp ? EVP_PKEY_CTX_new_from_pkey(NULL, kem_kp, NULL) : NULL;
+    EVP_PKEY_CTX *dh2 = x_recip ? EVP_PKEY_CTX_new_from_pkey(NULL, x_recip, NULL) : NULL;
+    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
+    if (!kem_kp || !x_recip || !ectx || !dctx || !dh2 || !ec || !dc) {
+        fprintf(stderr, "pq_wrap setup fail\n"); exit(2);
+    }
+    uint8_t kct[1088], ss_m1[32], ss_m2[32], ss_x1[32], ss_x2[32], wk[32], ek[32], wek[48], dec_ek[48], nonce[12], aad[64], tag[16];
+    memset(ek, 0x7E, sizeof(ek)); memset(nonce, 0x24, sizeof(nonce)); memset(aad, 0x44, sizeof(aad));
+    uint64_t acc = 0;
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        size_t kct_l = sizeof(kct), ssm_l = sizeof(ss_m1), ssx_l = sizeof(ss_x1);
+        nonce[0] = (uint8_t)(i & 255);
+        EVP_PKEY *x_eph = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
+        EVP_PKEY_CTX *dh1 = x_eph ? EVP_PKEY_CTX_new_from_pkey(NULL, x_eph, NULL) : NULL;
+        if (!x_eph || !dh1) { fprintf(stderr, "x25519 eph keygen fail\n"); exit(2); }
+        if (EVP_PKEY_encapsulate_init(ectx, NULL) != 1 ||
+            EVP_PKEY_encapsulate(ectx, kct, &kct_l, ss_m1, &ssm_l) != 1 || kct_l != 1088) {
+            fprintf(stderr, "mlkem encaps fail\n"); exit(2);
+        }
+        if (EVP_PKEY_derive_init(dh1) != 1 || EVP_PKEY_derive_set_peer(dh1, x_recip) != 1 ||
+            EVP_PKEY_derive(dh1, ss_x1, &ssx_l) != 1) { fprintf(stderr, "x25519 #1 fail\n"); exit(2); }
+        EVP_PKEY_CTX_free(dh1);
+        EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(hkdf);
+        OSSL_PARAM kp[5] = {
+            OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0),
+            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, ss_m1, 32),
+            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, ss_x1, 32),
+            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, aad, 32),
+            OSSL_PARAM_construct_end()
+        };
+        if (!kctx || EVP_KDF_derive(kctx, wk, 32, kp) != 1) { fprintf(stderr, "pq hkdf fail\n"); exit(2); }
+        EVP_KDF_CTX_free(kctx);
+        int l1 = 0, l2 = 0, d1 = 0, d2 = 0;
+        if (EVP_EncryptInit_ex2(ec, siv, wk, nonce, NULL) != 1 ||
+            EVP_EncryptUpdate(ec, NULL, &l1, aad, (int)sizeof(aad)) != 1 ||
+            EVP_EncryptUpdate(ec, wek, &l1, ek, 32) != 1 ||
+            EVP_EncryptFinal_ex(ec, wek + l1, &l2) != 1) { fprintf(stderr, "pq wrap seal fail\n"); exit(2); }
+        OSSL_PARAM tp[2] = { OSSL_PARAM_construct_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG, tag, 16), OSSL_PARAM_construct_end() };
+        if (EVP_CIPHER_CTX_get_params(ec, tp) != 1) { fprintf(stderr, "pq wrap tag fail\n"); exit(2); }
+        ssm_l = sizeof(ss_m2); ssx_l = sizeof(ss_x2);
+        if (EVP_PKEY_decapsulate_init(dctx, NULL) != 1 ||
+            EVP_PKEY_decapsulate(dctx, ss_m2, &ssm_l, kct, kct_l) != 1 || memcmp(ss_m1, ss_m2, 32) != 0) {
+            fprintf(stderr, "mlkem decaps fail\n"); exit(2);
+        }
+        if (EVP_PKEY_derive_init(dh2) != 1 || EVP_PKEY_derive_set_peer(dh2, x_eph) != 1 ||
+            EVP_PKEY_derive(dh2, ss_x2, &ssx_l) != 1 || memcmp(ss_x1, ss_x2, 32) != 0) {
+            fprintf(stderr, "x25519 #2 fail\n"); exit(2);
+        }
+        EVP_PKEY_free(x_eph);
+        if (EVP_DecryptInit_ex2(dc, siv, wk, nonce, NULL) != 1 ||
+            EVP_CIPHER_CTX_set_params(dc, tp) != 1 ||
+            EVP_DecryptUpdate(dc, NULL, &d1, aad, (int)sizeof(aad)) != 1 ||
+            EVP_DecryptUpdate(dc, dec_ek, &d1, wek, l1 + l2) != 1 ||
+            EVP_DecryptFinal_ex(dc, dec_ek + d1, &d2) != 1 || memcmp(dec_ek, ek, 32) != 0) {
+            fprintf(stderr, "pq wrap open fail\n"); exit(2);
+        }
+        OPENSSL_cleanse(wk, sizeof(wk)); OPENSSL_cleanse(ss_m1, sizeof(ss_m1)); OPENSSL_cleanse(ss_m2, sizeof(ss_m2));
+        acc += (uint64_t)dec_ek[0] + (uint64_t)kct[0];
+    }
+    *dt_out = now_ns() - t0;
+    EVP_CIPHER_CTX_free(dc); EVP_CIPHER_CTX_free(ec);
+    EVP_PKEY_CTX_free(dh2); EVP_PKEY_CTX_free(dctx); EVP_PKEY_CTX_free(ectx);
+    EVP_PKEY_free(x_recip); EVP_PKEY_free(kem_kp);
+    g_sink ^= acc;
+    return acc;
+}
+
+/* Fair OpenSSL 3.5.9 FIPS 204 Dual Control-Plane Signature twin: ML-DSA-65 + Ed25519 sign & verify. */
+static uint64_t run_pq_sig_once(int iters, double *dt_out) {
+    EVP_PKEY *dsa_kp = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+    uint8_t ed_seed[32]; memset(ed_seed, 0x5A, sizeof(ed_seed));
+    EVP_PKEY *ed_kp = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, ed_seed, 32);
+    EVP_MD_CTX *sc = EVP_MD_CTX_new();
+    EVP_MD_CTX *vc = EVP_MD_CTX_new();
+    EVP_MD_CTX *esc = EVP_MD_CTX_new();
+    EVP_MD_CTX *evc = EVP_MD_CTX_new();
+    if (!dsa_kp || !ed_kp || !sc || !vc || !esc || !evc) { fprintf(stderr, "pq_sig setup fail\n"); exit(2); }
+    uint8_t msg[32], sig_dsa[4096], sig_ed[64];
+    memset(msg, 0x91, sizeof(msg));
+    uint64_t acc = 0;
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        msg[0] = (uint8_t)(i & 255);
+        size_t dl = sizeof(sig_dsa), el = sizeof(sig_ed);
+        if (EVP_DigestSignInit_ex(sc, NULL, NULL, NULL, NULL, dsa_kp, NULL) != 1 ||
+            EVP_DigestSign(sc, sig_dsa, &dl, msg, sizeof(msg)) != 1) { fprintf(stderr, "mldsa sign fail\n"); exit(2); }
+        if (EVP_DigestVerifyInit_ex(vc, NULL, NULL, NULL, NULL, dsa_kp, NULL) != 1 ||
+            EVP_DigestVerify(vc, sig_dsa, dl, msg, sizeof(msg)) != 1) { fprintf(stderr, "mldsa ver fail\n"); exit(2); }
+        if (EVP_DigestSignInit_ex(esc, NULL, NULL, NULL, NULL, ed_kp, NULL) != 1 ||
+            EVP_DigestSign(esc, sig_ed, &el, msg, sizeof(msg)) != 1) { fprintf(stderr, "ed sign fail\n"); exit(2); }
+        if (EVP_DigestVerifyInit_ex(evc, NULL, NULL, NULL, NULL, ed_kp, NULL) != 1 ||
+            EVP_DigestVerify(evc, sig_ed, el, msg, sizeof(msg)) != 1) { fprintf(stderr, "ed ver fail\n"); exit(2); }
+        acc += (uint64_t)sig_dsa[0] + (uint64_t)sig_ed[0];
+    }
+    *dt_out = now_ns() - t0;
+    EVP_MD_CTX_free(evc); EVP_MD_CTX_free(esc); EVP_MD_CTX_free(vc); EVP_MD_CTX_free(sc); EVP_PKEY_free(ed_kp); EVP_PKEY_free(dsa_kp);
+    g_sink ^= acc;
+    return acc;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "roots18";
     if (strcmp(mode, "version") == 0) {
@@ -580,6 +688,22 @@ int main(int argc, char **argv) {
         (void)run_argon2_once(a2, &dt);
         sum = run_argon2_once(a2, &dt);
         EVP_KDF_free(a2);
+        printf("%.0f %llu\n", dt, (unsigned long long)sum);
+        return 0;
+    }
+    if (strcmp(mode, "pq_wrap") == 0) {
+        EVP_KDF *hkdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+        EVP_CIPHER *siv = EVP_CIPHER_fetch(NULL, "AES-256-GCM-SIV", NULL);
+        if (!hkdf || !siv || !verify_rfc8452_kat(siv)) return 2;
+        (void)run_pq_wrap_once(hkdf, siv, 2, &dt);
+        sum = run_pq_wrap_once(hkdf, siv, 20, &dt);
+        EVP_CIPHER_free(siv); EVP_KDF_free(hkdf);
+        printf("%.0f %llu\n", dt, (unsigned long long)sum);
+        return 0;
+    }
+    if (strcmp(mode, "pq_sig") == 0) {
+        (void)run_pq_sig_once(2, &dt);
+        sum = run_pq_sig_once(10, &dt);
         printf("%.0f %llu\n", dt, (unsigned long long)sum);
         return 0;
     }
