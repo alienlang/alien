@@ -863,14 +863,38 @@ static int64_t mock_serve_loop(void *ctx) {
                 mb_list(&body, 1u);
                 mb_list(&body, 0u);
             } else if (req_op == 70u) {
-                /* OP-MAINTAIN action 1 (ckpt-start): return valid 7-element response */
+                /* OP-MAINTAIN action 1 (ckpt-start): return valid 7-element response with real ADMS v1 + ADRS v2 */
                 uint8_t *mslot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
                 uint64_t mg = g_mock_ckpt_mgen++;
-                make_valid_slot(mslot, mg, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u);
                 uint8_t sbuf[128];
-                memset(sbuf, 0x33, sizeof(sbuf));
+                memset(sbuf, 0, sizeof(sbuf));
+                memcpy(sbuf, "ADMS", 4u);
+                adm_put_le32(sbuf + 4u, 1u);
+                sbuf[8] = 1u; /* SEG-KIND-ROWS */
+                adm_put_le32(sbuf + 68u, 44u); /* payload_len */
+                memcpy(sbuf + 80u, "ADRS", 4u);
+                adm_put_le32(sbuf + 84u, 2u); /* ADRS v2 */
+                adm_put_le32(sbuf + 88u, 0u); /* nt = 0 */
+                adm_put_le32(sbuf + 92u, 44u); /* dir_off = 24 + 20 */
+                adm_put_le32(sbuf + 96u, 44u); /* rows_off */
+                adm_put_le32(sbuf + 100u, 20u); /* slen */
+                memcpy(sbuf + 104u, "ADSC", 4u);
+                adm_put_le32(sbuf + 108u, 1u);
+                uint32_t scrc = adm_crc32c(sbuf, sizeof(sbuf) - 4u);
+                adm_put_le32(sbuf + sizeof(sbuf) - 4u, scrc);
                 char sname[32];
                 snprintf(sname, sizeof(sname), "seg-%llu-0.adms", (unsigned long long)mg);
+                size_t snlen = strlen(sname);
+                make_valid_slot(mslot, mg, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u);
+                /* Embed 1 SegEntry at offset 96 (ns=0, ng=1) and recompute ADMN CRC32C. */
+                adm_put_le16(mslot + 90u, 1u);
+                mslot[96u] = 1u; /* SEG-KIND-ROWS */
+                adm_put_le16(mslot + 96u + 4u, (uint16_t)snlen);
+                memcpy(mslot + 96u + 6u, sname, snlen);
+                adm_put_le64(mslot + 96u + 40u, (uint64_t)sizeof(sbuf));
+                adm_put_le32(mslot + 96u + 48u, scrc);
+                uint32_t mcrc = adm_crc32c(mslot, ADM_ADMN_SLOT_BYTES - 4u);
+                adm_put_le32(mslot + ADM_ADMN_SLOT_BYTES - 4u, mcrc);
                 mb_list(&body, 7u);
                 mb_str(&body, sname);
                 mb_bytes(&body, sbuf, sizeof(sbuf));
