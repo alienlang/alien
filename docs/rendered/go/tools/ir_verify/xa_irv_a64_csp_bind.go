@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1521,6 +1535,8 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_add2",
 				"rt_alloc_clo",
 				"rt_b_add",
+				"rt_b_adler32_combine",
+				"rt_b_adler32_update",
 				"rt_b_append",
 				"rt_b_append_file",
 				"rt_b_apply",
@@ -1544,6 +1560,7 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_bytes_f64be_at",
 				"rt_b_bytes_find_byte",
 				"rt_b_bytes_find_byte_in",
+				"rt_b_bytes_find_html_special",
 				"rt_b_bytes_find_json_special",
 				"rt_b_bytes_find_non_ascii",
 				"rt_b_bytes_from_tvec",
@@ -1555,6 +1572,8 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_bytes_keccak_xof4x",
 				"rt_b_bytes_patch_u32",
 				"rt_b_bytes_scan_atom",
+				"rt_b_bytes_sha256_from_midstate",
+				"rt_b_bytes_sha256_midstate",
 				"rt_b_bytes_sha384",
 				"rt_b_bytes_sha512",
 				"rt_b_bytes_skip_json_ws",
@@ -1585,6 +1604,8 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_char_code_at",
 				"rt_b_cli_args",
 				"rt_b_cons",
+				"rt_b_crc32_ieee_str",
+				"rt_b_crc32_ieee_u8_vec",
 				"rt_b_crc32c_str",
 				"rt_b_crc32c_u8_vec",
 				"rt_b_elt",
@@ -1737,7 +1758,9 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_map_fold",
 				"rt_b_map_from_pairs",
 				"rt_b_map_get",
+				"rt_b_map_get_id_sub",
 				"rt_b_map_get_raw",
+				"rt_b_map_get_str_sub",
 				"rt_b_map_get_sym_raw",
 				"rt_b_map_has",
 				"rt_b_map_has_raw",
@@ -1849,6 +1872,33 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_sys_time_ns",
 				"rt_b_sys_unlink",
 				"rt_b_sys_wall_seconds",
+				"rt_b_u64",
+				"rt_b_u64_to_i64",
+				"rt_b_u64_not",
+				"rt_b_u64_bswap",
+				"rt_b_u64_add",
+				"rt_b_u64_sub",
+				"rt_b_u64_mul",
+				"rt_b_u64_mulhi",
+				"rt_b_u64_div",
+				"rt_b_u64_rem",
+				"rt_b_u64_add_carry",
+				"rt_b_u64_sub_borrow",
+				"rt_b_u64_and",
+				"rt_b_u64_or",
+				"rt_b_u64_xor",
+				"rt_b_u64_shl",
+				"rt_b_u64_shr",
+				"rt_b_u64_sar",
+				"rt_b_u64_rotl",
+				"rt_b_u64_rotr",
+				"rt_b_u64_eq",
+				"rt_b_u64_lt",
+				"rt_b_u64_le",
+				"rt_b_u64_gt",
+				"rt_b_u64_ge",
+				"rt_w1d_u64_to_val",
+				"rt_w1d_i64_to_val",
 				"rt_b_u8_vec_adc_rows",
 				"rt_b_u8_vec_copy_str",
 				"rt_b_u8_vec_find",
@@ -1859,6 +1909,9 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_u8_vec_ref",
 				"rt_b_u8_vec_set",
 				"rt_b_u8_vec_sum",
+				"rt_b_u8_vec_u16_at",
+				"rt_b_u8_vec_u32_at",
+				"rt_b_u8_vec_u56_at",
 				"rt_b_u8_vecp",
 				"rt_b_unix_accept",
 				"rt_b_unix_close",
@@ -1897,6 +1950,14 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_xa_try",
 				"rt_call_clo",
 				"rt_div2",
+				"rt_ext_bytes_cmp_str_range",
+				"rt_ext_bytes_crc32c",
+				"rt_ext_bytes_eq",
+				"rt_ext_bytes_eq_str_at",
+				"rt_ext_bytes_len",
+				"rt_ext_bytes_u16_at",
+				"rt_ext_bytes_u32_at",
+				"rt_ext_bytes_u8_at",
 				"rt_i64_to_val",
 				"rt_mod2",
 				"rt_mul2",

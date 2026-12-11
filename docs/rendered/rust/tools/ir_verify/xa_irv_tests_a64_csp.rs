@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1993,16 +1993,24 @@ fn xav_a64_csp_bind_muts(form: Vec<Val>, e: i64) -> Vec<Val> {
     ]
 }
 
-/// Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
-/// diagnostic string when the dump cannot be produced.
+/// Kernel exercising -O2 PTW cold range traps (`rt_err_i32_rng`, `rt_err_u8_rng`) and nogc `u8-vec-u16-at` under [A-CSP].
+// local
+fn xav_a64_csp_ptw_rng_src() -> String {
+    concat("(def noinl-id ((x i64)) -> i64 (if (fx= x 999999999) (fx+ x 1) x))\n", "(def i32-fill ((v !i32-vec) (i i64) (n i64) (b i64)) -> !i32-vec\n", "  (if (fx>= i n) v (i32-fill (i32-vec-set v i (fx- b (fx* i 17))) (fx+ i 1) n b)))\n", "(def u8-fill ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n", "  (if (fx>= i n) v (u8-fill (u8-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n", "(def main () -> i64\n", "  (let ((a (i32-fill (i32-vec-make 8 0) 0 8 (noinl-id 77)))\n", "        (u (u8-fill (u8-vec-make 8 0) 0 8 (noinl-id 7))))\n", "    (fx+ (i32-vec-ref a 0) (u8-vec-u16-at u 0))))\n", "(main)\n")
+}
+
+/// Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 // !caps: (!fs !exec !try)
 pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
-    let fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src());
-    let fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src());
+    let fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src(), None);
+    let fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src(), None);
+    let fc = xav_a64_csp_real_dump(comp, td, "a64_csp_ptw_rng", xav_a64_csp_ptw_rng_src(), true);
     if stringp(fa) {
         fa
     } else if stringp(fb) {
         fb
+    } else if stringp(fc) {
+        fc
     } else {
         let pick = xav_a64_csp_pick_site(nth(4, fa), 0);
         let pfar = xav_a64_csp_pick_far(nth(4, fb), 0);
@@ -2013,7 +2021,10 @@ pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
         } else {
             let far = xav_a64_csp_far_muts(fb, pfar);
             vec![
-                cons(vec!["a64-csp-real-pos", None, fa], nth(0, far)),
+                cons(
+                    vec!["a64-csp-real-pos", None, fa],
+                    cons(vec!["a64-csp-real-ptw-rng-o2", None, fc], nth(0, far))
+                ),
                 append(
                     xav_a64_csp_site_muts(fa, pick),
                     append(
@@ -2033,17 +2044,15 @@ pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
     }
 }
 
-/// Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
+/// Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td` (`o2` selects `-O2`), or a diagnostic.
 // local
 // !caps: (!fs !exec !try)
-fn xav_a64_csp_real_dump(comp: String, td: String, nm: String, src: String) -> Val {
+fn xav_a64_csp_real_dump(comp: String, td: String, nm: String, src: String, o2: bool) -> Val {
     let sp = xav_path_join(td, concat(nm, ".aln"));
     let dp = xav_path_join(td, concat(nm, ".a64dump"));
     let _w = write_file(sp, src);
-    let (ok, msg) = xav_run_cmd(
-    vec![comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp],
-    concat("dump-a64 ", nm)
-);
+    let fn_ = (if al_truthy(&(o2)) { "xa-dump-air-a64-mir-o2-to" } else { "xa-dump-air-a64-mir-to" });
+    let (ok, msg) = xav_run_cmd(vec![comp, "--call", fn_, "--aln-file-arg", sp, "--arg", dp], concat("dump-a64 ", nm));
     if (!al_truthy(&(ok))) {
         msg
     } else {

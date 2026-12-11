@@ -300,8 +300,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -433,7 +432,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1924,6 +1928,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_add2",
       "rt_alloc_clo",
       "rt_b_add",
+      "rt_b_adler32_combine",
+      "rt_b_adler32_update",
       "rt_b_append",
       "rt_b_append_file",
       "rt_b_apply",
@@ -1947,6 +1953,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_bytes_f64be_at",
       "rt_b_bytes_find_byte",
       "rt_b_bytes_find_byte_in",
+      "rt_b_bytes_find_html_special",
       "rt_b_bytes_find_json_special",
       "rt_b_bytes_find_non_ascii",
       "rt_b_bytes_from_tvec",
@@ -1958,6 +1965,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_bytes_keccak_xof4x",
       "rt_b_bytes_patch_u32",
       "rt_b_bytes_scan_atom",
+      "rt_b_bytes_sha256_from_midstate",
+      "rt_b_bytes_sha256_midstate",
       "rt_b_bytes_sha384",
       "rt_b_bytes_sha512",
       "rt_b_bytes_skip_json_ws",
@@ -1988,6 +1997,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_char_code_at",
       "rt_b_cli_args",
       "rt_b_cons",
+      "rt_b_crc32_ieee_str",
+      "rt_b_crc32_ieee_u8_vec",
       "rt_b_crc32c_str",
       "rt_b_crc32c_u8_vec",
       "rt_b_elt",
@@ -2140,7 +2151,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_map_fold",
       "rt_b_map_from_pairs",
       "rt_b_map_get",
+      "rt_b_map_get_id_sub",
       "rt_b_map_get_raw",
+      "rt_b_map_get_str_sub",
       "rt_b_map_get_sym_raw",
       "rt_b_map_has",
       "rt_b_map_has_raw",
@@ -2252,6 +2265,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_sys_time_ns",
       "rt_b_sys_unlink",
       "rt_b_sys_wall_seconds",
+      "rt_b_u64",
+      "rt_b_u64_to_i64",
+      "rt_b_u64_not",
+      "rt_b_u64_bswap",
+      "rt_b_u64_add",
+      "rt_b_u64_sub",
+      "rt_b_u64_mul",
+      "rt_b_u64_mulhi",
+      "rt_b_u64_div",
+      "rt_b_u64_rem",
+      "rt_b_u64_add_carry",
+      "rt_b_u64_sub_borrow",
+      "rt_b_u64_and",
+      "rt_b_u64_or",
+      "rt_b_u64_xor",
+      "rt_b_u64_shl",
+      "rt_b_u64_shr",
+      "rt_b_u64_sar",
+      "rt_b_u64_rotl",
+      "rt_b_u64_rotr",
+      "rt_b_u64_eq",
+      "rt_b_u64_lt",
+      "rt_b_u64_le",
+      "rt_b_u64_gt",
+      "rt_b_u64_ge",
+      "rt_w1d_u64_to_val",
+      "rt_w1d_i64_to_val",
       "rt_b_u8_vec_adc_rows",
       "rt_b_u8_vec_copy_str",
       "rt_b_u8_vec_find",
@@ -2262,6 +2302,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_u8_vec_ref",
       "rt_b_u8_vec_set",
       "rt_b_u8_vec_sum",
+      "rt_b_u8_vec_u16_at",
+      "rt_b_u8_vec_u32_at",
+      "rt_b_u8_vec_u56_at",
       "rt_b_u8_vecp",
       "rt_b_unix_accept",
       "rt_b_unix_close",
@@ -2300,6 +2343,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_xa_try",
       "rt_call_clo",
       "rt_div2",
+      "rt_ext_bytes_cmp_str_range",
+      "rt_ext_bytes_crc32c",
+      "rt_ext_bytes_eq",
+      "rt_ext_bytes_eq_str_at",
+      "rt_ext_bytes_len",
+      "rt_ext_bytes_u16_at",
+      "rt_ext_bytes_u32_at",
+      "rt_ext_bytes_u8_at",
       "rt_i64_to_val",
       "rt_mod2",
       "rt_mul2",
