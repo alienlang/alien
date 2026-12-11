@@ -3,6 +3,8 @@
 (import milp :as m)
 (import milp_simplex :as lp)
 (import milp_cut :as cut)
+(import milp_exact :as ex)
+(import milp_lp :as mlp)
 
 ;; Fails explicitly if a hand-written valid fixture does not build.
 (def- (unwrap v) ((result (r/Result v str))) -> v
@@ -93,8 +95,23 @@
 (def- fuzz ((i i64) (l m/MilpLimits)) -> bool
   (or (fx= i 51200) (and (rejection i l) (fuzz (fx+ i 1) l))))
 
+;; Regression checks: clamp-continuous-box rejects forged/mis-sized inputs; exact-cross-eq? & floor-f/ceil-f handle NaN/Inf.
+(def- api-hardening? ((l m/MilpLimits)) -> bool
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (valid (single (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 1.0 0.0 1.0 0))
+         (fn1 (mlp/floor-f nan)) (cn1 (mlp/ceil-f nan)))
+    (and (null (lp/clamp-continuous-box (vec 1 2) (f64-vec-from-list (list 1.0)) t))
+         (null (lp/clamp-continuous-box valid (f64-vec-from-list (list 0.5 0.5)) nil))
+         (not (ex/exact-cross-eq? nan 1.0 nan 1.0))
+         (not (ex/exact-cross-eq? nan 0.0 0.0 0.0))
+         (not (ex/exact-cross-eq? inf 1.0 inf 1.0))
+         (not (f64= fn1 fn1))
+         (not (f64= cn1 cn1))
+         (f64= (mlp/floor-f inf) inf)
+         (f64= (mlp/ceil-f inf) inf))))
+
 ;; Run all adversarial inputs with the same API and no exception handlers.
 (def main () -> str
   (let ((l (m/default-milp-limits)))
-    (if (and (empty-cases l) (integer-conflicts l) (stops) (rays l) (fuzz 0 l))
+    (if (and (empty-cases l) (integer-conflicts l) (stops) (rays l) (api-hardening? l) (fuzz 0 l))
       "MILP_EDGE_OK TRIALS=51200 0_RAISES ALL_TESTS_PASSED" (error "MILP edge validation failed"))))
