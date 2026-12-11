@@ -150,20 +150,22 @@
   (def- apply-redundancy ((pcm f64-vec) (celt0 cdec/CeltDecState) (pkt str) (red-off i64) (red-bytes i64)
                           (c2s bool) (last-m i64) (prev-red bool) (nsam i64) (cc i64) (sch i64) (end-b i64))
     -> (values f64-vec cdec/CeltDecState bool)
-    (let* ((win (ct/celt-window120))
-           (tot (fx* nsam cc))
-           (celt-in (if c2s celt0 (cdec/celt-dec-reset celt0)))
-           (rdec (rc/ec-dec-init-slice pkt red-off red-bytes)))
-      (bind (rpcm celt1 _rd) (cdec/celt-decode-frame celt-in rdec red-bytes 1 0 end-b sch nil)
-        (if c2s
-          (if (or (not (fx= last-m 1)) prev-red)
+    (if (or (fx< red-off 0) (fx< red-bytes 2) (fx> (fx+ red-off red-bytes) (len pkt)) (fx< nsam 240))
+      (values pcm celt0 nil)
+      (let* ((win (ct/celt-window120))
+             (tot (fx* nsam cc))
+             (celt-in (if c2s celt0 (cdec/celt-dec-reset celt0)))
+             (rdec (rc/ec-dec-init-slice pkt red-off red-bytes)))
+        (bind (rpcm celt1 _rd) (cdec/celt-decode-frame celt-in rdec red-bytes 1 0 end-b sch nil)
+          (if c2s
+            (if (or (not (fx= last-m 1)) prev-red)
+              (let* (((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot))
+                     ((p1 !f64-vec) (copy-f64-into p0 0 rpcm 0 (fx* 120 cc))))
+                (values (smooth-fade-loop rpcm (fx* 120 cc) pcm (fx* 120 cc) p1 (fx* 120 cc) win 0 cc) celt1 nil))
+              (values pcm celt1 nil))
             (let* (((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot))
-                   ((p1 !f64-vec) (copy-f64-into p0 0 rpcm 0 (fx* 120 cc))))
-              (values (smooth-fade-loop rpcm (fx* 120 cc) pcm (fx* 120 cc) p1 (fx* 120 cc) win 0 cc) celt1 nil))
-            (values pcm celt1 nil))
-          (let* (((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot))
-                 (tail-off (fx* (fx- nsam 120) cc)))
-            (values (smooth-fade-loop pcm tail-off rpcm (fx* 120 cc) p0 tail-off win 0 cc) celt1 t))))))
+                   (tail-off (fx* (fx- nsam 120) cc)))
+              (values (smooth-fade-loop pcm tail-off rpcm (fx* 120 cc) p0 tail-off win 0 cc) celt1 t)))))))
 
   ;; Decode one Opus frame slice (`pkt[off..off+flen)`) according to `tc`.
   (def- decode-one-frame ((st OpusDecoder) (pkt str) (off i64) (flen i64) (tc toc/OpusToc)) -> (values f64-vec OpusDecoder)
@@ -195,15 +197,18 @@
               (let ((has-red (fx<= (fx+ (rc/ec-dec-tell d1) 17) (fxshl flen 3))))
                 (cond
                   (has-red
-                   (bind (c2s-b d2) (rc/ec-dec-bit-logp d1 1)
-                     (let* ((red-bytes (fx- flen (fxshr (fx+ (rc/ec-dec-tell d2) 7) 3)))
-                            (c2s (not (fx= c2s-b 0))))
-                       (if (fx>= red-bytes 2)
-                         (bind (pcm1 celt1 new-pr)
-                           (apply-redundancy pcm0 celt0 pkt (fx+ off (fx- flen red-bytes)) red-bytes
-                                             c2s last-m prev-red nsam cc sch bw-end)
-                           (values pcm1 (make-opusdecoder cc 48000 silk1 celt1 1 nsam new-pr)))
-                         (values pcm0 (make-opusdecoder cc 48000 silk1 celt0 1 nsam nil))))))
+                   (bind (rb da) (rc/ec-dec-bit-logp d1 12)
+                     (if (fx= rb 0)
+                       (values pcm0 (make-opusdecoder cc 48000 silk1 celt0 1 nsam nil))
+                       (bind (c2s-b d2) (rc/ec-dec-bit-logp da 1)
+                         (let* ((red-bytes (fx- flen (fxshr (fx+ (rc/ec-dec-tell d2) 7) 3)))
+                                (c2s (not (fx= c2s-b 0))))
+                           (if (and (fx>= red-bytes 2) (fx<= red-bytes flen))
+                             (bind (pcm1 celt1 new-pr)
+                               (apply-redundancy pcm0 celt0 pkt (fx+ off (fx- flen red-bytes)) red-bytes
+                                                 c2s last-m prev-red nsam cc sch bw-end)
+                               (values pcm1 (make-opusdecoder cc 48000 silk1 celt1 1 nsam new-pr)))
+                             (values pcm0 (make-opusdecoder cc 48000 silk1 celt0 1 nsam nil))))))))
                   ((fx= last-m 2)
                    (bind (fade-pcm celt1 _df) (cdec/celt-decode-frame celt0 (rc/ec-dec-init "\xFF\xFF") 2 0 0 bw-end sch nil)
                      (let* ((tot (fx* nsam cc))
@@ -289,6 +294,15 @@
   ;; Frame & Packet Encoding (CELT, SILK, Hybrid)
   ;; ===========================================================================
 
+  ;; True when every float sample in `pcm[i..n)` is finite (not NaN or +/-Inf).
+  (def- pcm-all-finite-p ((pcm f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((v (f64-vec-ref pcm i)))
+        (if (and (f64= v v) (f64= (f64- v v) 0.0))
+          (pcm-all-finite-p pcm (fx+ i 1) n)
+          nil))))
+
   ;; Map 48 kHz frame sample count (`120, 240, 480, 960`) to half-ms duration (`5, 10, 20, 40`).
   (def- samples-to-half-ms ((nsam i64)) -> i64
     (case nsam (120 5) (240 10) (480 20) (960 40) (else -1)))
@@ -303,6 +317,7 @@
       (cond
         ((fx< dur 0) (res/Err "opus: encoder frame size must be 120, 240, 480, or 960"))
         ((fx< (f64-vec-len pcm) (fx* frame-samples cc)) (res/Err "opus: input PCM shorter than frame_samples * channels"))
+        ((not (pcm-all-finite-p pcm 0 (fx* frame-samples cc))) (res/Err "opus: input PCM contains non-finite sample"))
         (t
          (match (toc/opus-config-for mode bw dur)
            ((res/Err e) (res/Err e))
