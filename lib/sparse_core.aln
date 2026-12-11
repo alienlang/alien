@@ -840,58 +840,54 @@
       (let ((key (i32-vec-ref tv i)))
         (spmm-sort-small (spmm-ins-shift tv (fx- i 1) key) (fx+ i 1) nt))))
 
-  ;; Accumulates a_ik * B[k, :] for B lanes [kb, kend) into the dense accumulator, then resumes the A row walk.
-  (def- spmm-blanes ((a CsrMatrix) (b CsrMatrix) (i i64) (ka i64) (kb i64) (kend i64) (av f64) (nt i64) (w i64)
-                     (sorted-p bool) (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
-      -> (tuple i32-vec i32-vec f64-vec i64 bool)
-    (if (fx>= kb kend)
-      (spmm-alanes a b i (fx+ ka 1) nt w sorted-p cp ci cd acc mark touched)
-      (let ((j (i32-vec-ref (csrmatrix-indices b) kb))
-            (bv (f64-vec-ref (csrmatrix-data b) kb)))
-        (cond
-          ((or (fx< j 0) (fx>= j (csrmatrix-ncols b)))
-           (spmm-blanes a b i ka (fx+ kb 1) kend av nt w sorted-p cp ci cd acc mark touched))
-          ((fx= (i32-vec-ref mark j) i)
-           (spmm-blanes a b i ka (fx+ kb 1) kend av nt w sorted-p cp ci cd
-             (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* av bv))) mark touched))
-          (t
-           (spmm-blanes a b i ka (fx+ kb 1) kend av (fx+ nt 1) w sorted-p cp ci cd
-             (f64-vec-set acc j (f64* av bv)) (i32-vec-set mark j i) (i32-vec-set touched nt j)))))))
-
-  ;; Walks the lanes of A row i from ka, dispatching each to spmm-blanes, then sorts small rows and emits the row.
-  (def- spmm-alanes ((a CsrMatrix) (b CsrMatrix) (i i64) (ka i64) (nt i64) (w i64) (sorted-p bool)
-                     (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
-      -> (tuple i32-vec i32-vec f64-vec i64 bool)
-    (if (fx>= ka (i32-vec-ref (csrmatrix-indptr a) (fx+ i 1)))
-      (if (and sorted-p (fx<= nt 32))
-        (spmm-emit a b i 0 nt w t cp ci cd acc mark (if (fx> nt 1) (spmm-sort-small touched 1 nt) touched))
-        (spmm-emit a b i 0 nt w nil cp ci cd acc mark touched))
-      (let ((kk (i32-vec-ref (csrmatrix-indices a) ka))
-            (bp (csrmatrix-indptr b)))
-        (if (or (fx< kk 0) (fx>= kk (csrmatrix-nrows b)))
-          (spmm-alanes a b i (fx+ ka 1) nt w sorted-p cp ci cd acc mark touched)
-          (spmm-blanes a b i ka (i32-vec-ref bp kk) (i32-vec-ref bp (fx+ kk 1)) (f64-vec-ref (csrmatrix-data a) ka)
-                       nt w sorted-p cp ci cd acc mark touched)))))
-
-  ;; Emits row i's touched columns with non-zero sums (scipy csr_matmat drops exact zeros), then starts row i + 1.
-  (def- spmm-emit ((a CsrMatrix) (b CsrMatrix) (i i64) (te i64) (nt i64) (w i64) (sorted-p bool)
+  ;; Pure self-tail-recursive Gustavson CSR SpMM state machine (phase 0=row, 1=alanes, 2=blanes, 3=emit; O(1) stack).
+  (def- spmm-loop ((phase i64) (a CsrMatrix) (b CsrMatrix) (i i64) (ka i64) (kb i64) (kend i64) (av f64)
+                   (te i64) (nt i64) (w i64) (sorted-p bool)
                    (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
       -> (tuple i32-vec i32-vec f64-vec i64 bool)
-    (if (fx>= te nt)
-      (spmm-row a b (fx+ i 1) w sorted-p cp ci cd acc mark touched)
-      (let* ((j (i32-vec-ref touched te))
-             (v (f64-vec-ref acc j)))
-        (if (f64= v 0.0)
-          (spmm-emit a b i (fx+ te 1) nt w sorted-p cp ci cd acc mark touched)
-          (spmm-emit a b i (fx+ te 1) nt (fx+ w 1) sorted-p cp (i32-vec-set ci w j) (f64-vec-set cd w v) acc mark touched)))))
+    (cond
+      ((fx= phase 0)
+       (if (fx>= i (csrmatrix-nrows a))
+         (vec (i32-vec-set cp i w) ci cd w sorted-p)
+         (spmm-loop 1 a b i (i32-vec-ref (csrmatrix-indptr a) i) 0 0 0.0 0 0 w sorted-p
+                    (i32-vec-set cp i w) ci cd acc mark touched)))
+      ((fx= phase 1)
+       (if (fx>= ka (i32-vec-ref (csrmatrix-indptr a) (fx+ i 1)))
+         (if (and sorted-p (fx<= nt 32))
+           (spmm-loop 3 a b i ka 0 0 0.0 0 nt w t cp ci cd acc mark (if (fx> nt 1) (spmm-sort-small touched 1 nt) touched))
+           (spmm-loop 3 a b i ka 0 0 0.0 0 nt w nil cp ci cd acc mark touched))
+         (let ((kk (i32-vec-ref (csrmatrix-indices a) ka)) (bp (csrmatrix-indptr b)))
+           (if (or (fx< kk 0) (fx>= kk (csrmatrix-nrows b)))
+             (spmm-loop 1 a b i (fx+ ka 1) 0 0 0.0 0 nt w sorted-p cp ci cd acc mark touched)
+             (spmm-loop 2 a b i ka (i32-vec-ref bp kk) (i32-vec-ref bp (fx+ kk 1)) (f64-vec-ref (csrmatrix-data a) ka)
+                        0 nt w sorted-p cp ci cd acc mark touched)))))
+      ((fx= phase 2)
+       (if (fx>= kb kend)
+         (spmm-loop 1 a b i (fx+ ka 1) 0 0 0.0 0 nt w sorted-p cp ci cd acc mark touched)
+         (let ((j (i32-vec-ref (csrmatrix-indices b) kb)) (bv (f64-vec-ref (csrmatrix-data b) kb)))
+           (cond
+             ((or (fx< j 0) (fx>= j (csrmatrix-ncols b)))
+              (spmm-loop 2 a b i ka (fx+ kb 1) kend av 0 nt w sorted-p cp ci cd acc mark touched))
+             ((fx= (i32-vec-ref mark j) i)
+              (spmm-loop 2 a b i ka (fx+ kb 1) kend av 0 nt w sorted-p cp ci cd
+                         (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* av bv))) mark touched))
+             (t
+              (spmm-loop 2 a b i ka (fx+ kb 1) kend av 0 (fx+ nt 1) w sorted-p cp ci cd
+                         (f64-vec-set acc j (f64* av bv)) (i32-vec-set mark j i) (i32-vec-set touched nt j)))))))
+      (t
+       (if (fx>= te nt)
+         (spmm-loop 0 a b (fx+ i 1) 0 0 0 0.0 0 0 w sorted-p cp ci cd acc mark touched)
+         (let* ((j (i32-vec-ref touched te)) (v (f64-vec-ref acc j)))
+           (if (f64= v 0.0)
+             (spmm-loop 3 a b i ka 0 0 0.0 (fx+ te 1) nt w sorted-p cp ci cd acc mark touched)
+             (spmm-loop 3 a b i ka 0 0 0.0 (fx+ te 1) nt (fx+ w 1) sorted-p cp
+                        (i32-vec-set ci w j) (f64-vec-set cd w v) acc mark touched)))))))
 
-  ;; Starts output row i (records its pointer) or finishes after the last row.
+  ;; Starts output row i using the pure O(1)-stack SpMM state machine.
   (def- spmm-row ((a CsrMatrix) (b CsrMatrix) (i i64) (w i64) (sorted-p bool)
                   (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
       -> (tuple i32-vec i32-vec f64-vec i64 bool)
-    (if (fx>= i (csrmatrix-nrows a))
-      (vec (i32-vec-set cp i w) ci cd w sorted-p)
-      (spmm-alanes a b i (i32-vec-ref (csrmatrix-indptr a) i) 0 w sorted-p (i32-vec-set cp i w) ci cd acc mark touched)))
+    (spmm-loop 0 a b i 0 0 0 0.0 0 0 w sorted-p cp ci cd acc mark touched))
 
   ;; Computes C = A B with Gustavson's row-by-row sparse accumulator (scipy csr_matmat accumulation order): the
   ;; multiply-add work is bounded, then a symbolic pass counts the structural result size (Err past the nnz limit)
