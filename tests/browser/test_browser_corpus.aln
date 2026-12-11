@@ -72,6 +72,14 @@
 (import browser.web_v17 :as w17)
 (import browser.web_live_v17 :as wl17)
 (import browser.web_native_v17 :as wn17)
+(import browser.web_media_cold :as wmcd)
+(import browser.web_v18_paint :as p18)
+(import browser.web_v18 :as w18)
+(import browser.web_v18_bidi :as bd18)
+(import browser.js_es6_desugar :as es6)
+(import browser.js_dom_v18 :as d18)
+(import browser.js_sched_v18 :as sch18)
+(import browser.js_vm :as jsvm)
 (import browser.legacy_parse :as lp)
 (import browser.web_media_core :as wmc)
 (import browser.js_dom_v16 :as jd16)
@@ -275,7 +283,8 @@
          (p (run-v14-corpus-79-82 p lims))
          (p (run-v15-corpus-83-92 p lims))
          (p (run-v16-corpus-93-100 p lims))
-         (p (run-v17-corpus-101-120 p lims)))
+         (p (run-v17-corpus-101-120 p lims))
+         (p (run-v18-corpus-121-150 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -2067,4 +2076,144 @@
          (r120 (v8-corpus-run "https://v17.alien.dev/full-v17" h120 t lims))
          (p (check (and (cdr r120) (w17/v17-live-fx-budget-ok? 2 2 1 1 1 65536 1 16777216 131072 128 t t)
                         (w17/v17-gif-meta-ok? 640 400 24 8 360000)) "120-v17-full-stack-composition" p)))
+    p))
+
+(def- v18-c-u2 ((b0 i64) (b1 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
+
+(def- v18-c-u3 ((b0 i64) (b1 i64) (b2 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) b0) b1) b2)))
+
+;; V18 Real-World Corpus Pages 121..150 (150 total!).
+(def- run-v18-corpus-121-150 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* ((h121 "<!doctype html><html><head><title>V18 Linear Gradient</title><style>.hero{background:linear-gradient(135deg,#0ea5e9,#6366f1);padding:24px;color:#fff}</style></head><body><div class='hero'><h1>V18 Gradients</h1></div></body></html>")
+         (r121 (v8-corpus-run "https://v18.alien.dev/grad-linear" h121 t lims))
+         (p (check (and (cdr r121) (not (null (w18/v18-parse-gradient "linear-gradient(135deg, #0ea5e9, #6366f1)")))) "121-v18-linear-gradient" p0))
+
+         (h122 "<!doctype html><html><head><title>V18 Radial Gradient</title><style>.orb{background:radial-gradient(#38bdf8,#0f172a);width:200px;height:200px}</style></head><body><div class='orb'>Radial</div></body></html>")
+         (r122 (v8-corpus-run "https://v18.alien.dev/grad-radial" h122 t lims))
+         (p (check (and (cdr r122) (not (null (w18/v18-parse-gradient "radial-gradient(#38bdf8, #0f172a)")))) "122-v18-radial-gradient" p))
+
+         (h123 "<!doctype html><html><head><title>V18 Multi-Stop Gradient</title><style>.bar{background:linear-gradient(90deg,#ef4444 0%,#f59e0b 33%,#10b981 66%,#3b82f6 100%)}</style></head><body><div class='bar'>Spectrum</div></body></html>")
+         (r123 (v8-corpus-run "https://v18.alien.dev/grad-multi" h123 nil lims))
+         (g123 (w18/v18-parse-gradient "linear-gradient(90deg, #ef4444 0%, #f59e0b 33%, #10b981 66%, #3b82f6 100%)"))
+         (p (check (and (cdr r123) (not (null g123)) (= (len (w18/gradv18-stops g123)) 4)) "123-v18-multistop-gradient" p))
+
+         (h124 "<!doctype html><html><head><title>V18 Box Shadows</title><style>.card{box-shadow:0 4px 12px #00000033, inset 0 1px 0 #ffffff22;padding:16px}</style></head><body><div class='card'>Layered Elevation</div></body></html>")
+         (r124 (v8-corpus-run "https://v18.alien.dev/shadows" h124 t lims))
+         (p (check (and (cdr r124) (= (len (w18/v18-parse-box-shadows "0 4px 12px #00000033, inset 0 1px 0 #ffffff22")) 2)) "124-v18-multi-box-shadow-inset" p))
+
+         (h125 "<!doctype html><html><head><title>V18 Text Shadow</title><style>h1{text-shadow:1px 2px 4px #00000080}</style></head><body><h1>Crisp Headline Shadow</h1></body></html>")
+         (r125 (v8-corpus-run "https://v18.alien.dev/text-shadow" h125 t lims))
+         (p (check (and (cdr r125) (not (null (w18/v18-parse-text-shadow "1px 2px 4px #00000080")))) "125-v18-text-shadow" p))
+
+         (h126 "<!doctype html><html><head><title>V18 Circular Border-Radius</title><style>.pill{width:120px;height:40px;border-radius:999px;background:#0ea5e9}</style></head><body><div class='pill'>Pill Button</div></body></html>")
+         (r126 (v8-corpus-run "https://v18.alien.dev/pill-radius" h126 nil lims))
+         (rr126 (w18/v18-norm-radii 0 0 120 40 999 999 999 999))
+         (p (check (and (cdr r126) (>= (w18/rrectv18-tl rr126) 19) (<= (w18/rrectv18-tl rr126) 20) (not (w18/v18-point-in-rrect-q16? rr126 (fxshl 1 16) (fxshl 1 16)))) "126-v18-pill-border-radius-sdf" p))
+
+         (h127 "<!doctype html><html><head><title>V18 Asymmetric Corners</title><style>.tab{border-radius:16px 16px 0 0;background:#1e293b;color:#fff;padding:10px}</style></head><body><div class='tab'>Browser Tab</div></body></html>")
+         (r127 (v8-corpus-run "https://v18.alien.dev/asym-radius" h127 t lims))
+         (rr127 (w18/v18-norm-radii 0 0 160 40 16 16 0 0))
+         (p (check (and (cdr r127) (w18/v18-point-in-rrect-q16? rr127 (fxshl 1 16) (fxshl 38 16))
+                        (not (w18/v18-point-in-rrect-q16? rr127 (fxshl 1 16) (fxshl 1 16)))) "127-v18-asymmetric-corners" p))
+
+         (h128 "<!doctype html><html><head><title>V18 Nested Clip Stack</title><style>.c{overflow:hidden;border-radius:12px;padding:8px}</style></head><body><div class='c'><div class='c'><div class='c'>Clipped</div></div></div></body></html>")
+         (r128 (v8-corpus-run "https://v18.alien.dev/clip-stack" h128 nil lims))
+         (cs128 (w18/v18-clip-stack-push (w18/v18-clip-stack-empty) (w18/v18-norm-radii 0 0 100 100 12 12 12 12)))
+         (p (check (and (cdr r128) (w18/v18-clip-stack-hit? cs128 (fxshl 50 16) (fxshl 50 16))) "128-v18-nested-rounded-clip" p))
+
+         (h129 "<!doctype html><html><head><title>V18 Group Opacity</title><style>.card{opacity:0.65;background:#1e293b;color:#fff;padding:12px}</style></head><body><div class='card'>Group Opacity Surface</div></body></html>")
+         (r129 (v8-corpus-run "https://v18.alien.dev/group-opacity" h129 t lims))
+         (p (check (and (cdr r129) (car (w18/v18-offscreen-reserve (w18/v18-offscreen-ledger-new) 400 200))) "129-v18-group-opacity-ledger" p))
+
+         (h130 "<!doctype html><html><head><title>V18 Keyframes Fade</title><style>@keyframes fade{from{opacity:0}to{opacity:1}}.f{animation:fade 400ms}</style></head><body><div class='f'>Animated</div></body></html>")
+         (r130 (v8-corpus-run "https://v18.alien.dev/keyframes" h130 t lims))
+         (an130 (w18/make-animspecv18 "opacity" 400 0 1 nil (list (w18/make-animkeyframev18 0 0) (w18/make-animkeyframev18 65536 65536))))
+         (p (check (and (cdr r130) (= (w18/v18-anim-eval-q16 an130 200 nil) 32768)) "130-v18-keyframes-midpoint" p))
+
+         (h131 "<!doctype html><html><head><title>V18 Reduced Motion</title><style>@media (prefers-reduced-motion: reduce){.f{animation:none}}</style></head><body><div class='f'>Instant End State</div></body></html>")
+         (r131 (v8-corpus-run "https://v18.alien.dev/reduced-motion" h131 nil lims))
+         (p (check (and (cdr r131) (= (w18/v18-anim-eval-q16 an130 1 t) 65536)) "131-v18-prefers-reduced-motion" p))
+
+         (heb132 (cat (v18-c-u2 215 169) (v18-c-u2 215 156) (v18-c-u2 215 149) (v18-c-u2 215 157)))
+         (h132 (cat "<!doctype html><html dir='rtl' lang='he'><head><title>Hebrew RTL</title></head><body><p>" heb132 " 2026</p></body></html>"))
+         (r132 (v8-corpus-run "https://v18.alien.dev/bidi-hebrew" h132 nil lims))
+         (p (check (and (cdr r132) (>= (len (bd18/v18-bidi-reorder-runs (bd18/v18-bidi-resolve-levels (cat heb132 " 2026") t))) 1)) "132-v18-bidi-hebrew-rtl" p))
+
+         (ara133 (cat (v18-c-u2 216 179) (v18-c-u2 217 132) (v18-c-u2 216 167) (v18-c-u2 217 133)))
+         (h133 (cat "<!doctype html><html dir='rtl' lang='ar'><head><title>Arabic RTL</title></head><body><p>" ara133 " AlienBrowser</p></body></html>"))
+         (r133 (v8-corpus-run "https://v18.alien.dev/bidi-arabic" h133 t lims))
+         (p (check (and (cdr r133) (>= (len (bd18/v18-bidi-reorder-runs (bd18/v18-bidi-resolve-levels (cat ara133 " Alien") t))) 2)) "133-v18-bidi-arabic-mixed" p))
+
+         (h134 "<!doctype html><html><head><title>V18 BiDi Isolate</title></head><body><p>User: <bdi>abc</bdi> score 99</p></body></html>")
+         (r134 (v8-corpus-run "https://v18.alien.dev/bidi-bdi" h134 nil lims))
+         (p (check (and (cdr r134) (equal (bd18/v18-strip-chrome-bidi (cat "safe" (v18-c-u3 226 128 174) "url")) "safeurl")) "134-v18-bidi-chrome-trojan-strip" p))
+
+         (h135 "<!doctype html><html><head><title>V18 ES6 Template</title></head><body><p>ES6 Templates</p></body></html>")
+         (r135 (v8-corpus-run "https://v18.alien.dev/es6-tpl" h135 nil lims))
+         (p (check (and (cdr r135) (res/ok-p (es6/v18-es6-desugar "var m = `V${10+8}`;"))) "135-v18-es6-template-literal" p))
+
+         (h136 "<!doctype html><html><head><title>V18 ES6 Arrows</title></head><body><p>ES6 Arrows</p></body></html>")
+         (r136 (v8-corpus-run "https://v18.alien.dev/es6-arrow" h136 t lims))
+         (p (check (and (cdr r136) (res/ok-p (es6/v18-es6-desugar "var sq = x => x * x;"))) "136-v18-es6-arrow-fn" p))
+
+         (h137 "<!doctype html><html><head><title>V18 ES6 For-Of</title></head><body><p>ES6 For-Of</p></body></html>")
+         (r137 (v8-corpus-run "https://v18.alien.dev/es6-forof" h137 nil lims))
+         (p (check (and (cdr r137) (res/ok-p (es6/v18-es6-desugar "for (const n of [1,2,3]) { console.log(n); }"))) "137-v18-es6-for-of" p))
+
+         (h138 "<!doctype html><html><head><title>V18 Microtask Priority</title></head><body><p>Event Loop</p></body></html>")
+         (r138 (v8-corpus-run "https://v18.alien.dev/evloop-micro" h138 t lims))
+         (ev138 (res/ok-val (sch18/v18-sched-enqueue-micro (sch18/v18-sched-new "https://v18.alien.dev" "https://v18.alien.dev" nil nil) "console.log('ok');")))
+         (p (check (and (cdr r138) (res/ok-p (sch18/v18-sched-drain ev138 (jsvm/js-realm-new (map)) lims t))) "138-v18-event-loop-microtask" p))
+
+         (h139 "<!doctype html><html><head><title>V18 MutationObserver</title></head><body><div id='obs'>Target</div></body></html>")
+         (r139 (v8-corpus-run "https://v18.alien.dev/mut-obs" h139 nil lims))
+         (ev139 (sch18/v18-sched-notify-mutation (res/ok-val (sch18/v18-sched-add-observer (sch18/v18-sched-new "https://v18.alien.dev" "https://v18.alien.dev" nil nil) "obs" "console.log('mut');" t t nil)) "attributes" "obs" "data-x" ""))
+         (p (check (and (cdr r139) (equal (car (jsvm/jsrealm-logs (cdr (res/ok-val (sch18/v18-sched-drain ev139 (jsvm/js-realm-new (map)) lims nil))))) "mut")) "139-v18-mutation-observer" p))
+
+         (h140 "<!doctype html><html><head><title>V18 URL & SearchParams</title></head><body><p>URL API</p></body></html>")
+         (r140 (v8-corpus-run "https://v18.alien.dev/url-api" h140 t lims))
+         (p (check (and (cdr r140) (equal (d18/v18-url-search-get (res/ok-val (d18/v18-url-parse "https://v18.alien.dev/?tab=home" "")) "tab") "home")) "140-v18-url-searchparams" p))
+
+         (h141 "<!doctype html><html><head><title>V18 Headers Guard</title></head><body><p>Fetch Headers</p></body></html>")
+         (r141 (v8-corpus-run "https://v18.alien.dev/headers" h141 nil lims))
+         (p (check (and (cdr r141) (res/err-p (d18/v18-headers-set (d18/v18-headers-new) "Cookie" "a=1"))) "141-v18-headers-forbidden" p))
+
+         (h142 "<!doctype html><html><head><title>V18 FormData</title></head><body><form><input name='q' value='alien'></form></body></html>")
+         (r142 (v8-corpus-run "https://v18.alien.dev/formdata" h142 nil lims))
+         (p (check (and (cdr r142) (equal (d18/v18-formdata-encode (res/ok-val (d18/v18-formdata-append (d18/v18-formdata-new) "q" "alien"))) "q=alien")) "142-v18-formdata" p))
+
+         (h143 "<!doctype html><html><head><title>V18 Storage Partition</title></head><body><p>localStorage Isolation</p></body></html>")
+         (r143 (v8-corpus-run "https://v18.alien.dev/storage" h143 t lims))
+         (p (check (and (cdr r143) (res/ok-p (d18/v18-storage-set (d18/v18-storage-new "https://v18.alien.dev" "https://v18.alien.dev" nil nil) "theme" "dark"))) "143-v18-storage-partition" p))
+
+         (h144 "<!doctype html><html><head><title>V18 Tile Cache Grid</title></head><body><section><p>256x256 Exact Tile Reuse</p></section></body></html>")
+         (r144 (v8-corpus-run "https://v18.alien.dev/tile-cache" h144 nil lims))
+         (p (check (and (cdr r144) (= (p18/v18-tile-count 1280 720) 15)) "144-v18-tile-grid-1280x720" p))
+
+         (h145 "<!doctype html><html><head><title>V18 Scroll Shift Reuse</title></head><body><p>Row Shift</p></body></html>")
+         (r145 (v8-corpus-run "https://v18.alien.dev/scroll-shift" h145 t lims))
+         (p (check (and (cdr r145) (p18/scrollplanv18-reuse (p18/v18-scroll-shift-plan t nil nil 0 0 16 32 720))) "145-v18-scroll-shift-2x" p))
+
+         (h146 "<!doctype html><html><head><title>V18 Inline SVG Lazy Split</title></head><body><svg width='40' height='40'><circle cx='20' cy='20' r='16' fill='#0ea5e9'/></svg></body></html>")
+         (r146 (v8-corpus-run "https://v18.alien.dev/inline-svg" h146 nil lims))
+         (p (check (and (cdr r146) (wmcd/web-h5-has-inline-media? h146)) "146-v18-inline-svg-cold-detect" p))
+
+         (h147 "<!doctype html><html><head><title>V18 Data URI Cap</title></head><body><img src='data:image/png;base64,iVBORw0KGgo=' alt='dot'></body></html>")
+         (r147 (v8-corpus-run "https://v18.alien.dev/data-uri" h147 t lims))
+         (p (check (and (cdr r147) (wmcd/web-h5-has-inline-media? h147)) "147-v18-data-uri-cold-detect" p))
+
+         (h148 "<!doctype html><html><head><title>V18 No Inline Media Zero Fetch</title></head><body><article><h1>Pure Text</h1><p>Zero lazy Wasm fetch on cold start.</p></article></body></html>")
+         (r148 (v8-corpus-run "https://v18.alien.dev/pure-text" h148 nil lims))
+         (p (check (and (cdr r148) (not (wmcd/web-h5-has-inline-media? h148))) "148-v18-pure-text-no-inline-media" p))
+
+         (h149 "<!doctype html><html><head><title>V18 Dashboard Card Grid</title><style>.dash{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.c{background:linear-gradient(180deg,#1e293b,#0f172a);border-radius:12px;box-shadow:0 4px 12px #00000040;padding:16px;color:#f8fafc}</style></head><body><div class='dash'><div class='c'><h3>850 Proofs</h3><p>0 sorry</p></div><div class='c'><h3>439 KiB</h3><p>Cold Wasm32</p></div><div class='c'><h3>64 MiB</h3><p>ImgDec Sandbox</p></div></div></body></html>")
+         (r149 (v8-corpus-run "https://v18.alien.dev/dashboard" h149 t lims))
+         (p (check (cdr r149) "149-v18-dashboard-card-grid" p))
+
+         (h150 "<!doctype html><html><head><title>V18 Full Stack Showcase</title><style>body{background:#050c11;color:#e2f1ef}.hero{background:linear-gradient(135deg,#0f172a,#1e293b);border-radius:16px;box-shadow:0 8px 24px #00000066;padding:24px}</style></head><body><div class='hero'><h1>AlienBrowser V18</h1><p>850 public / 871 total Lean 4.36.0 proofs, 439 KiB cold Wasm32, 64 MiB image sandbox, atomic PresentedFrame, live COSE UV=1 WebAuthn.</p></div></body></html>")
+         (r150 (v8-corpus-run "https://v18.alien.dev/full-v18" h150 t lims))
+         (p (check (and (cdr r150) (= (p18/v18-composed-reach 8 4 0 0 32) 56)
+                        (w18/v18-point-in-rrect-q16? (w18/v18-norm-radii 0 0 200 100 16 16 16 16) (fxshl 100 16) (fxshl 50 16))) "150-v18-full-stack-composition" p)))
     p))
