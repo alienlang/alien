@@ -1961,7 +1961,7 @@
     (xrt-mk-job 'temp-cmd "p3-par-o2-a64-xao" ""
       (vec repo need-cd "p3t4" (xrt-aln-script repo "tests/compiler/p3_par_o2_a64_xao_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p4-modcache-macho" ""
-      (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s))))
+      (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s)))))
 
 ;; Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
 (def- xrt-wave1-core-tail-jobs (repo need-cd env-s)
@@ -1975,7 +1975,7 @@
     (xrt-mk-job 'temp-cmd "o2-gvn-shl3-gcd-opt" ""
       (vec repo need-cd "o2gvnshl3" (xrt-aln-script repo "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-uarch-codegen" ""
-      (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s)))))
+      (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
