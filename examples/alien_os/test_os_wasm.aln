@@ -946,6 +946,17 @@
          (r-trec (shell/os-exec-cmd st-tamp "cap ks-recover"))
          (_ (need (and (has-sub-p (at r-trec 1) "ERR_STATE: recovery anchor verification failed")
                        (fx= (get (get (get (at r-trec 0) "capstone") "v21") "hw_frozen") 1)) "L1: ks-recover rejects tampered anchor"))
+         ;; SEALED-phase freeze recovery: ks-mint -> ks-seal -> vtpm-lab replay -> ks-recover -> ks-commit
+         (st-m (at (shell/os-exec-cmd st-s6 "cap ks-mint") 0))
+         (st-sl (at (shell/os-exec-cmd st-m "cap ks-seal sealed.log") 0))
+         (st-sf (at (shell/os-exec-cmd st-sl "cap vtpm-lab replay") 0))
+         (r-srec (shell/os-exec-cmd st-sf "cap ks-recover"))
+         (r-scom (shell/os-exec-cmd (at r-srec 0) "cap ks-commit sealed.log"))
+         (_ (need (and (has-sub-p (at r-srec 1) "AOSKBLK1 RECOVER OK")
+                       (fx= (get (get (get (at r-srec 0) "capstone") "v21") "hw_frozen") 0)
+                       (has-sub-p (at r-scom 1) "AOSKBLK1 COMMIT OK")
+                       (fx= (get (get (get (at r-scom 0) "capstone") "v21") "fresh_gen") 2))
+                  "SEALED-phase ks-recover + ks-commit succeeds without deadlock"))
          ;; 4. aosk-mount-format-check: both valid and both invalid directions
          (m1 (cap/aosk-mount-format-check 1 "AOSKBLK1"))
          (m2 (cap/aosk-mount-format-check 0 "AOSB"))
