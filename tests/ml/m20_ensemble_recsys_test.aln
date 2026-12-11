@@ -604,5 +604,12 @@
          (_12 (test-boundary-active-set))
          (_13 (test-simplex-guards))
          (_14 (test-behavioral-regressions))
-         (_15 (test-simplex-dense-and-order)))
+         (_15 (test-simplex-dense-and-order))
+         (_16 (assert-true
+                (fails-with-p
+                  (lambda () (ens/fit-group-platt-calibration (mk-f64 '(0.0 0.0))
+                               (mk-f64 '(0.0 1.0)) (mk-f64 '(1.0 1.0))
+                               (mk-i64 '(0 0)) 33554433 1.0 5))
+                  "fit-group-platt-calibration:")
+                "group-platt-ceiling")))
     "M20_ENSEMBLE_RECSYS_OK"))
