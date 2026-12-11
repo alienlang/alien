@@ -1319,7 +1319,8 @@ verify-os-capstone: build/alien-compiler build/alien build/alien-run
 # Run standalone native AlienFS runtime, crash-consistency, fast-log, GC & AlienPic demo suite (no Lean required).
 test-alienfs: build/alien-compiler build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_alienfs_test.aln
+	build/alien-run --lib-dir lib tests/run_alienfs_test.aln && \
+	build/alien-run --lib-dir lib tests/run_alienfs_fuzz_test.aln
 
 test-alienfs-hw-storage: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
