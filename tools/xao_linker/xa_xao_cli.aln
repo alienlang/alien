@@ -16,6 +16,13 @@
         (cons (xalj-hex-nibble (fxand b 15))
           (cons (xalj-hex-nibble (fxand (fxshr b 4) 15)) acc))))))
 
+;; True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`.
+(def- xal-dbg-ctrl-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((or (fx< (at s i) 32) (fx= (at s i) 127)) t)
+    (t (xal-dbg-ctrl-p s (fx+ i 1) n))))
+
 ;; Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
 (def- xal-tc-set-prefix ((cur str) (pfx str)) -> str
   (let ((p (string-find cur "+" 0)))
@@ -101,9 +108,12 @@
           (if (null rem)
             (values nil "Missing value for --debug-prefix-map")
             (let ((v (car rem)))
-              (if (fx<= (string-find v "=" 0) 0)
-                (values nil (cat "Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " v))
-                (xal-parse-cli (cdr rem) (put opts 9 (cat (at opts 9) "+dmap:" (xal-hex-encode-loop v 0 (len v) nil))))))))
+              (cond
+                ((fx<= (string-find v "=" 0) 0)
+                 (values nil (cat "Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " v)))
+                ((xal-dbg-ctrl-p v 0 (len v))
+                 (values nil "Invalid --debug-prefix-map (control characters are not allowed)"))
+                (t (xal-parse-cli (cdr rem) (put opts 9 (cat (at opts 9) "+dmap:" (xal-hex-encode-loop v 0 (len v) nil)))))))))
          ((equal flag "--manifest")
           (if (null rem) (values nil "Missing value for --manifest")
             (xal-parse-cli (cdr rem) (put opts 0 (car rem)))))
