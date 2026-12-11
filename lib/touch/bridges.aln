@@ -128,7 +128,7 @@
         ((not (or (fx= blk 64) (fx= blk 128) (fx= blk 256) (fx= blk 512)))
          (BridgeErr (BRIDGE-ERR-BAD-PARAM) "audio block-frames must be 64, 128, 256, or 512"))
         (t
-         (let ((budget-us (/ (* blk 1000000) sr)))
+         (let ((budget-us (fx/ (fx* blk 1000000) sr)))
            (BridgeOk
              (make-bridgespec
                (BRIDGE-KIND-AUDIO)

@@ -583,6 +583,7 @@ typedef struct {
     bool       record_mismatch;
     bool       is_reload;
     bool       mcache_evicted;     /* a capacity flush already ran this turn */
+    uint8_t    fast_scroll_state;  /* 0=eligible, 1=blocked, 2=staged in-place */
     AmEfWriter ef;
 } AmTurn;
 

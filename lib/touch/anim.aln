@@ -390,11 +390,11 @@
       best-idx
       (let ((d (at detents i)))
         (if (not (f-finite? d))
-          (pick-detent-loop proj detents (+ i 1) n found best-idx best-hdist)
+          (pick-detent-loop proj detents (fx+ i 1) n found best-idx best-hdist)
           (let ((hdist (f-abs (f64- (f64* d 0.5) (f64* proj 0.5)))))
             (if (or (not found) (f64< hdist best-hdist))
-              (pick-detent-loop proj detents (+ i 1) n t i hdist)
-              (pick-detent-loop proj detents (+ i 1) n found best-idx best-hdist)))))))
+              (pick-detent-loop proj detents (fx+ i 1) n t i hdist)
+              (pick-detent-loop proj detents (fx+ i 1) n found best-idx best-hdist)))))))
 
   ;; Return the index of the detent nearest to the velocity-projected resting point.
   (def pick-detent ((pos f64) (vel f64) (decel-per-ms f64) (detents (vec f64))) -> i64
@@ -473,15 +473,15 @@
       (let ((xi (at inputs i))
             (yi (at outputs i)))
         (if (or (not (f-finite? xi)) (not (f-finite? yi))
-                (and (> i 0) (f64< xi (at inputs (- i 1)))))
+                (and (> i 0) (f64< xi (at inputs (fx- i 1)))))
           nil
-          (keyframes-valid? inputs outputs (+ i 1) n)))))
+          (keyframes-valid? inputs outputs (fx+ i 1) n)))))
 
   ;; Binary search returning index lo such that inputs[lo] <= x < inputs[lo + 1].
   (def- find-segment ((x f64) (inputs (vec f64)) (lo i64) (hi i64)) -> i64
-    (if (<= (- hi lo) 1)
+    (if (<= (fx- hi lo) 1)
       lo
-      (let ((mid (+ lo (/ (- hi lo) 2))))
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
         (if (f<= (at inputs mid) x)
           (find-segment x inputs mid hi)
           (find-segment x inputs lo mid)))))
@@ -514,18 +514,18 @@
          (if (equal mode 'extend)
            (extrap-edge x (at inputs 0) (at inputs 1) (at outputs 0) (at outputs 1) (at inputs 0) (at outputs 0))
            (at outputs 0)))
-        ((f>= x (at inputs (- n 1)))
-         (let ((last (- n 1)))
+        ((f>= x (at inputs (fx- n 1)))
+         (let ((last (fx- n 1)))
            (if (equal mode 'extend)
-             (extrap-edge x (at inputs (- last 1)) (at inputs last)
-                          (at outputs (- last 1)) (at outputs last) (at inputs last) (at outputs last))
+             (extrap-edge x (at inputs (fx- last 1)) (at inputs last)
+                          (at outputs (fx- last 1)) (at outputs last) (at inputs last) (at outputs last))
              (at outputs last))))
         (t
-         (let* ((lo (find-segment x inputs 0 (- n 1)))
+         (let* ((lo (find-segment x inputs 0 (fx- n 1)))
                 (x0 (at inputs lo))
-                (x1 (at inputs (+ lo 1)))
+                (x1 (at inputs (fx+ lo 1)))
                 (y0 (at outputs lo))
-                (y1 (at outputs (+ lo 1)))
+                (y1 (at outputs (fx+ lo 1)))
                 (span (f64- x1 x0))
                 (t-norm (cond
                           ((not (f-finite? span))

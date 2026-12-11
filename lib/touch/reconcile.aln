@@ -180,32 +180,34 @@
     (cond
       ((null xs) nil)
       ((<= rem 0) t)
-      (t (list-longer-than? (cdr xs) (- rem 1)))))
+      (t (list-longer-than? (cdr xs) (fx- rem 1)))))
 
-  ;; Fast-path sibling uniqueness via an i64-keyed set on vnode-key alone.
-  ;; Returns #t = unique (safe), #f = key collision (caller falls back to the
-  ;; tuple-keyed slow path so same-key-different-kind siblings still verify).
-  (def- check-sibling-keys-unique-i64 ((cs (list lay/LayoutNode))
-                                       (seen (!map i64 bool))) -> bool
+  ;; Fast-path sibling uniqueness via a flat open-addressed i64-vec table on vnode-key alone.
+  ;; Returns #t = unique (safe), #f = key collision (caller falls back to tuple-keyed slow path).
+  (def- check-sibling-keys-ht ((cs (list lay/LayoutNode)) (ht !i64-vec)
+                               (mask i64) (status-slot i64)) -> bool
     (if (null cs)
       t
-      (let* ((vn (lay/layoutnode-vnode (car cs)))
-             (k (ui/vnode-key vn)))
-        (if (has seen k)
+      (let* ((k (ui/vnode-key (lay/layoutnode-vnode (car cs))))
+             ((ht1 !i64-vec) (rw/ht-nz-put ht mask status-slot k 1)))
+        (if (= (i64-vec-ref ht1 status-slot) 1)
           nil
-          (check-sibling-keys-unique-i64 (cdr cs) (put seen k t))))))
+          (check-sibling-keys-ht (cdr cs) ht1 mask status-slot)))))
 
   ;; Validate sibling key uniqueness under one parent in O(N).
   (def- check-sibling-keys ((cs (list lay/LayoutNode))) -> (res/Result i64 i64)
     (cond
       ((or (null cs) (null (cdr cs))) (res/Ok 0))
       ((list-longer-than? cs 8)
-       ;; Try the i64-key fast path (avoids 4-tuple alloc per sibling); fall
-       ;; back to the full tuple-keyed map only when a vnode-key collision
-       ;; is detected (same-key siblings with different kinds are legal).
-       (if (check-sibling-keys-unique-i64 cs (map))
-         (res/Ok 0)
-         (check-sibling-keys-map cs (map))))
+       ;; Try the flat i64-vec open-addressed set first (zero HAMT allocs); fall
+       ;; back to the full tuple-keyed map only when a vnode-key collision occurs.
+       (let* ((n (len cs))
+              (cap (rw/ht-pow2 16 (fxshl n 1)))
+              (mask (fx- cap 1))
+              (sslot (fxshl cap 1)))
+         (if (check-sibling-keys-ht cs (i64-vec-make (fx+ sslot 1) 0) mask sslot)
+           (res/Ok 0)
+           (check-sibling-keys-map cs (map)))))
       (t (check-sibling-keys-small cs nil))))
 
   ;; Validate tree depth (roots are depth 1; deeper than AM_MAX_TREE_DEPTH is INVALID, as am_layout.c lay_fill),
@@ -238,7 +240,7 @@
                        st1
                        (match (check-sibling-keys kids)
                          ((res/Err e) (res/Err e))
-                         ((res/Ok _) (validate-layout-children kids (+ depth 1) st1)))))))))))
+                         ((res/Ok _) (validate-layout-children kids (fx+ depth 1) st1)))))))))))
           (is-ll
            (let ((lid (ui/vnode-get-list-id vn)))
              (match st
@@ -254,14 +256,14 @@
                        st1
                        (match (check-sibling-keys kids)
                          ((res/Err e) (res/Err e))
-                         ((res/Ok _) (validate-layout-children kids (+ depth 1) st1)))))))))))
+                         ((res/Ok _) (validate-layout-children kids (fx+ depth 1) st1)))))))))))
           (t
            (let ((kids (lay/layoutnode-children ln)))
              (if (null kids)
                st
                (match (check-sibling-keys kids)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok _) (validate-layout-children kids (+ depth 1) st))))))))))
+                 ((res/Ok _) (validate-layout-children kids (fx+ depth 1) st))))))))))
 
   ;; Recursively validate a list of child LayoutNodes.
   (def- validate-layout-children ((cs (list lay/LayoutNode)) (depth i64)
@@ -330,7 +332,7 @@
         (if (not (= e 0))
           (cons e agg)
           (let ((r (profile-admit-nodes profile (lay/layoutnode-children (car ns))
-                                        (+ agg (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-CONFIG)))))))
+                                        (fx+ agg (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-CONFIG)))))))
             (if (= (car r) 0) (profile-admit-nodes profile (cdr ns) (cdr r)) r))))))
 
   ;; Admit each presentation entry in stack order the way the view builds it, its title string (am_rt_mk_str,
@@ -630,8 +632,8 @@
     (let* ((nid (diffacc-next-id acc))
            (vn (lay/layoutnode-vnode ln))
            (kind (ui/vnode-kind vn))
-           (need-rst (or (diffacc-needs-reset acc) (>= (+ nid 1) (p/AM-ROLLOVER-LIMIT))))
-           (acc1 (make-diffacc (+ nid 1)
+           (need-rst (or (diffacc-needs-reset acc) (>= (fx+ nid 1) (p/AM-ROLLOVER-LIMIT))))
+           (acc1 (make-diffacc (fx+ nid 1)
                                (cons (cod/BpCreate nid kind) (diffacc-creates acc))
                                (diffacc-removes acc) (diffacc-destroys acc)
                                (diffacc-child-ops acc) (diffacc-node-patches acc) need-rst))
@@ -681,7 +683,7 @@
                                  (cons (cod/BpInsertChild parent-id (mountednode-node-id mchild) idx)
                                        (diffacc-child-ops acc1))
                                  (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
-        (mount-fresh-children parent-id (cdr cs) (+ idx 1) is-reset acc2 (cons mchild acc-kids)))))
+        (mount-fresh-children parent-id (cdr cs) (fx+ idx 1) is-reset acc2 (cons mchild acc-kids)))))
 
   ;; Return string property pid from a MountedNode's prop list, or "" if absent.
   (def- mounted-str-prop ((ps (list ui/PropStr)) (pid i64)) -> str
@@ -736,28 +738,20 @@
              (k (vec (mountednode-kind oc) (mountednode-key oc)
                      (mountednode-field-id oc) (mountednode-list-id oc))))
         (if (has m k)
-          (build-old-child-map (cdr cs) (+ idx 1) m)
-          (build-old-child-map (cdr cs) (+ idx 1) (put m k (res/Some (cons oc idx))))))))
+          (build-old-child-map (cdr cs) (fx+ idx 1) m)
+          (build-old-child-map (cdr cs) (fx+ idx 1) (put m k (res/Some (cons oc idx))))))))
 
-  ;; Fast path: index old children by vnode-key alone when sibling keys are
-  ;; unique and no two siblings share the same key with different kinds. The
-  ;; returned pair's cdr is #t when a vnode-key collision was detected, so the
-  ;; caller can fall back to the full tuple-keyed slow path above. This elides
-  ;; the per-child 4-tuple allocation (cuts ~1000 heap allocs per W2 frame).
-  (def- build-old-child-map-i64 ((cs (list MountedNode)) (idx i64)
-                                 (m (!map i64 (res/Option (pair MountedNode i64))))
-                                 (collision bool))
-    -> (pair (map i64 (res/Option (pair MountedNode i64))) bool)
-    (cond
-      ((null cs) (cons m collision))
-      (collision (cons m t))
-      (t
-       (let* ((oc (car cs))
-              (k (mountednode-key oc)))
-         (if (has m k)
-           (cons m t)
-           (build-old-child-map-i64 (cdr cs) (+ idx 1)
-                                    (put m k (res/Some (cons oc idx))) collision))))))
+  ;; Fast path: index old children into a flat open-addressed i64-vec table (key -> idx+1, 0=empty)
+  ;; with zero HAMT/pair/Option allocations; sets status-slot=1 on duplicate vnode-key collision.
+  (def- build-old-child-ht-i64 ((cs (list MountedNode)) (idx i64)
+                                (ht !i64-vec) (mask i64) (status-slot i64)) -> !i64-vec
+    (if (null cs)
+      ht
+      (let* ((k (mountednode-key (car cs)))
+             ((ht1 !i64-vec) (rw/ht-nz-put ht mask status-slot k (fx+ idx 1))))
+        (if (= (i64-vec-ref ht1 status-slot) 1)
+          ht1
+          (build-old-child-ht-i64 (cdr cs) (fx+ idx 1) ht1 mask status-slot)))))
 
   ;; Verify a key-only candidate match: new-vn must agree with the mounted
   ;; node on (kind, field-id, list-id). Returns #t only when all three match.
@@ -766,43 +760,39 @@
          (= (mountednode-field-id oc) (norm-field-id vn))
          (= (mountednode-list-id oc) (ui/vnode-get-list-id vn))))
 
-  ;; Fast-path match pass: look up each new child by vnode-key in an i64-keyed
-  ;; map, then verify (kind, field-id, list-id) and NATIVE_KIND agree before
-  ;; retaining it. Mirrors match-new-against-old exactly but skips 4-tuple
-  ;; allocation per lookup (cuts ~500 heap allocs per W2 frame).
-  (def- match-new-against-old-i64 ((new-cs (list lay/LayoutNode))
-                                   (old-map (map i64 (res/Option (pair MountedNode i64))))
-                                   (ret-flags !i64-vec) (m i64)
-                                   (acc-opts (list (res/Option MountedNode)))
-                                   (acc-idx (list i64)) (acc-id (list i64))
-                                   (prev-idx i64) (is-asc bool))
+  ;; Fast-path match pass: look up each new child by vnode-key in the flat i64-vec hash table
+  ;; and fetch its MountedNode directly from old-vec in O(1) (zero HAMT/tuple/pair allocations).
+  (def- match-new-against-old-ht ((new-cs (list lay/LayoutNode))
+                                  (old-vec (vec MountedNode)) (old-ht i64-vec) (mask i64)
+                                  (ret-flags !i64-vec) (m i64)
+                                  (acc-opts (list (res/Option MountedNode)))
+                                  (acc-idx (list i64)) (acc-id (list i64))
+                                  (prev-idx i64) (is-asc bool))
     -> (tuple (list (res/Option MountedNode)) (list i64) (list i64) bool i64-vec)
     (if (null new-cs)
       (vec (reverse acc-opts) acc-idx acc-id is-asc ret-flags)
       (let* ((ln (car new-cs))
              (vn (lay/layoutnode-vnode ln))
-             (k (ui/vnode-key vn)))
-        (match (get-or old-map k (res/None))
-          ((res/None)
-           (match-new-against-old-i64 (cdr new-cs) old-map ret-flags m
-                                      (cons (res/None) acc-opts)
-                                      acc-idx acc-id prev-idx is-asc))
-          ((res/Some pr)
-           (let* ((oc (car pr))
-                  (oidx (cdr pr)))
-             (if (or (not (vnode-identity-match? oc vn))
-                     (not (native-kind-matches? oc ln)))
-               (match-new-against-old-i64 (cdr new-cs) old-map ret-flags m
-                                          (cons (res/None) acc-opts)
-                                          acc-idx acc-id prev-idx is-asc)
-               (let* ((asc1 (and is-asc (> oidx prev-idx)))
-                      (cnt (+ (i64-vec-ref ret-flags m) 1))
-                      ((rf1 !i64-vec) (i64-vec-set ret-flags oidx 1))
-                      ((rf2 !i64-vec) (i64-vec-set rf1 m cnt)))
-                 (match-new-against-old-i64 (cdr new-cs) old-map rf2 m
-                                            (cons (res/Some oc) acc-opts)
-                                            (cons oidx acc-idx) (cons (mountednode-node-id oc) acc-id)
-                                            oidx asc1))))))))) 
+             (hit (rw/ht-nz-get old-ht mask (ui/vnode-key vn))))
+        (if (= hit 0)
+          (match-new-against-old-ht (cdr new-cs) old-vec old-ht mask ret-flags m
+                                    (cons (res/None) acc-opts)
+                                    acc-idx acc-id prev-idx is-asc)
+          (let* ((oidx (fx- hit 1))
+                 (oc (at old-vec oidx)))
+            (if (or (not (vnode-identity-match? oc vn))
+                    (not (native-kind-matches? oc ln)))
+              (match-new-against-old-ht (cdr new-cs) old-vec old-ht mask ret-flags m
+                                        (cons (res/None) acc-opts)
+                                        acc-idx acc-id prev-idx is-asc)
+              (let* ((asc1 (and is-asc (> oidx prev-idx)))
+                     (cnt (fx+ (i64-vec-ref ret-flags m) 1))
+                     ((rf1 !i64-vec) (i64-vec-set ret-flags oidx 1))
+                     ((rf2 !i64-vec) (i64-vec-set rf1 m cnt)))
+                (match-new-against-old-ht (cdr new-cs) old-vec old-ht mask rf2 m
+                                          (cons (res/Some oc) acc-opts)
+                                          (cons oidx acc-idx) (cons (mountednode-node-id oc) acc-id)
+                                          oidx asc1)))))))) 
 
   ;; Match all target children against old-map in one O(N) pass, marking retained flags in-place.
   (def- match-new-against-old ((new-cs (list lay/LayoutNode))
@@ -828,7 +818,7 @@
                                       (cons (res/None) acc-opts)
                                       acc-idx acc-id prev-idx is-asc)
                (let* ((asc1 (and is-asc (> oidx prev-idx)))
-                      (cnt (+ (i64-vec-ref ret-flags m) 1))
+                      (cnt (fx+ (i64-vec-ref ret-flags m) 1))
                       ((rf1 !i64-vec) (i64-vec-set ret-flags oidx 1))
                       ((rf2 !i64-vec) (i64-vec-set rf1 m cnt)))
                  (match-new-against-old (cdr new-cs) old-map rf2 m
@@ -842,8 +832,8 @@
     (cond
       ((>= i m) o2k)
       ((= (i64-vec-ref ret-flags i) 1)
-       (build-old-to-kept ret-flags (+ i 1) m (+ ki 1) (i64-vec-set o2k i ki)))
-      (t (build-old-to-kept ret-flags (+ i 1) m ki o2k))))
+       (build-old-to-kept ret-flags (fx+ i 1) m (fx+ ki 1) (i64-vec-set o2k i ki)))
+      (t (build-old-to-kept ret-flags (fx+ i 1) m ki o2k))))
 
   ;; Remove and destroy unretained old children using O(1) retained-flag lookup.
   (def- destroy-unretained-flags ((parent-id i64) (old-cs (list MountedNode))
@@ -851,7 +841,7 @@
     (cond
       ((null old-cs) acc)
       ((= (i64-vec-ref ret-flags i) 1)
-       (destroy-unretained-flags parent-id (cdr old-cs) ret-flags (+ i 1) acc))
+       (destroy-unretained-flags parent-id (cdr old-cs) ret-flags (fx+ i 1) acc))
       (t
        (let* ((oc (car old-cs))
               (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
@@ -860,7 +850,7 @@
                                   (diffacc-destroys acc) (diffacc-child-ops acc)
                                   (diffacc-node-patches acc) (diffacc-needs-reset acc)))
               (acc2 (destroy-subtree oc acc1)))
-         (destroy-unretained-flags parent-id (cdr old-cs) ret-flags (+ i 1) acc2)))))
+         (destroy-unretained-flags parent-id (cdr old-cs) ret-flags (fx+ i 1) acc2)))))
 
   ;; Remap reversed orig-old-idxs through o2k into forward kept-idx order.
   (def- remap-idxs-to-fwd ((rev-idxs (list i64)) (o2k i64-vec) (acc (list i64))) -> (list i64)
@@ -893,7 +883,7 @@
            (let* ((res1 (diff-matched-node oc nc edits acc))
                   (mchild (car res1))
                   (acc1 (cdr res1)))
-             (reconcile-matched-loop parent-id (cdr new-cs) (cdr matched-opts) (+ idx 1)
+             (reconcile-matched-loop parent-id (cdr new-cs) (cdr matched-opts) (fx+ idx 1)
                                      edits acc1 (cons mchild acc-kids))))
           ((res/None)
            (let* ((res1 (mount-fresh-node nc nil acc))
@@ -904,7 +894,7 @@
                                       (cons (cod/BpInsertChild parent-id (mountednode-node-id mchild) idx)
                                             (diffacc-child-ops acc1))
                                       (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
-             (reconcile-matched-loop parent-id (cdr new-cs) (cdr matched-opts) (+ idx 1)
+             (reconcile-matched-loop parent-id (cdr new-cs) (cdr matched-opts) (fx+ idx 1)
                                      edits acc2 (cons mchild acc-kids))))))))
 
   ;; Reconcile children of a matched parent using leaf, same-order, or O(N log N) single-map paths.
@@ -923,18 +913,16 @@
        (diff-children-zip old-cs new-cs edits acc nil))
       (t
        (let* ((m (len old-cs))
-              ;; Try the i64-key fast path first; fall back to the tuple-keyed
-              ;; slow path when a vnode-key collision is detected (rare case
-              ;; of same-key siblings with different kinds/field-ids/list-ids).
-              (i64-pair (build-old-child-map-i64 old-cs 0 (map) nil))
-              (use-i64 (not (cdr i64-pair)))
-              (old-map-i64 (car i64-pair))
-              (old-map (if use-i64 (map) (build-old-child-map old-cs 0 (map))))
+              (cap (rw/ht-pow2 4 (fxshl m 1)))
+              (mask (fx- cap 1))
+              (sslot (fxshl cap 1))
+              (old-ht (build-old-child-ht-i64 old-cs 0 (i64-vec-make (fx+ sslot 1) 0) mask sslot))
+              (use-i64 (= (i64-vec-ref old-ht sslot) 0))
               (mres (if use-i64
-                      (match-new-against-old-i64 new-cs old-map-i64
-                                                 (i64-vec-make (+ m 1) 0) m nil nil nil -1 t)
-                      (match-new-against-old new-cs old-map
-                                             (i64-vec-make (+ m 1) 0) m nil nil nil -1 t)))
+                      (match-new-against-old-ht new-cs (apply vec old-cs) old-ht mask
+                                                (i64-vec-make (fx+ m 1) 0) m nil nil nil -1 t)
+                      (match-new-against-old new-cs (build-old-child-map old-cs 0 (map))
+                                             (i64-vec-make (fx+ m 1) 0) m nil nil nil -1 t)))
               (matched-opts (at mres 0))
               (rev-orig-idxs (at mres 1))
               (rev-ret-ids (at mres 2))
@@ -952,7 +940,7 @@
                                                             nil)))
                              (rev-idxs (if all-kept rev-orig-idxs (reverse fwd-idxs)))
                              (in-lis (rw/compute-lis-mask fwd-idxs kept-cnt))
-                             ((bit0 !i64-vec) (rw/bit-init (i64-vec-make (+ kept-cnt 1) 0) 1 kept-cnt))
+                             ((bit0 !i64-vec) (rw/bit-init (i64-vec-make (fx+ kept-cnt 1) 0) 1 kept-cnt))
                              (moves (rw/plan-moves-bit rev-ret-ids rev-idxs in-lis bit0 kept-cnt -1 0 nil)))
                         (append-move-ops nid moves acc2)))))
          (reconcile-matched-loop nid new-cs matched-opts 0 edits acc3 nil)))))
@@ -980,7 +968,7 @@
                              ((res/Some pr) (cdr pr))))
            (force-text (and is-tf (not (equal cur-text submitted-text))))
            (next-core-rev (if force-text
-                            (fxor (+ (rw/max2 host-rev (mountednode-last-core-rev old)) 1) 1)
+                            (fxor (fx+ (rw/max2 host-rev (mountednode-last-core-rev old)) 1) 1)
                             (mountednode-last-core-rev old)))
            (rev-rollover (and is-tf (>= next-core-rev (p/AM-ROLLOVER-LIMIT))))
            (sgen-rollover (match (lay/layoutnode-list-window ln)
@@ -1009,9 +997,11 @@
                      ((and (not is-tf)
                            (not (null old-ps)) (null (cdr old-ps))
                            (not (null ps0)) (null (cdr ps0))
-                           (= (ui/propstr-prop-id (car old-ps)) (ui/propstr-prop-id (car ps0)))
-                           (equal (ui/propstr-val (car old-ps)) (ui/propstr-val (car ps0))))
-                      nil)
+                           (= (ui/propstr-prop-id (car old-ps)) (ui/propstr-prop-id (car ps0))))
+                      (let ((cv (ui/propstr-val (car ps0))))
+                        (if (equal (ui/propstr-val (car old-ps)) cv)
+                          nil
+                          (list (cod/BpSetPropStr nid (ui/propstr-prop-id (car ps0)) cv)))))
                      (t (diff-props-str nid is-tf force-text old-ps ps0 nil))))
            (prop-ops (cond
                        ((null pi-ops) ps-ops)
@@ -1369,7 +1359,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok reset-tup)
        (res/Ok (make-reconcileoutput (at reset-tup 0) (at reset-tup 1)
-                                     (at reset-tup 2) t (+ next-view-epoch 1))))))
+                                     (at reset-tup 2) t (fx+ next-view-epoch 1))))))
 
   ;; Run the incremental pass after proving reset is possible. Reuse any
   ;; reset packet the exact precheck already built if promotion is required.
@@ -1379,7 +1369,7 @@
                                (edits (list (tuple i64 i64 str)))
                                (reset (res/Option ReconcileOutput))) -> (res/Result ReconcileOutput i64)
     (match (run-reconcile-pass profile prev next-root next-pres nil (treesnapshot-view-epoch prev)
-                               (+ (treesnapshot-frame-seq prev) 1) measure-env-gen edits nil)
+                               (fx+ (treesnapshot-frame-seq prev) 1) measure-env-gen edits nil)
       ((res/Err e)
        (if (= e (p/AM-ERR-FRAME-LIMIT))
          (match reset
@@ -1410,7 +1400,7 @@
           (res/Err (p/AM-ERR-EPOCH-EXHAUSTED))
           (let ((must-reset (or force-full-reset
                                 (= (treesnapshot-view-epoch prev) 0)
-                                (>= (+ (treesnapshot-frame-seq prev) 1) (p/AM-ROLLOVER-LIMIT))
+                                (>= (fx+ (treesnapshot-frame-seq prev) 1) (p/AM-ROLLOVER-LIMIT))
                                 (>= (treesnapshot-next-node-id prev) (p/AM-ROLLOVER-LIMIT)))))
             (cond
               (must-reset
@@ -1523,7 +1513,7 @@
           ((res/Err e) (res/Err e))
           ((res/Ok tup)
            (res/Ok (make-reconcileoutput (at tup 0) (at tup 1) (at tup 2)
-                                         t (+ next-view-epoch 1))))))))
+                                         t (fx+ next-view-epoch 1))))))))
 
   ;; Emit direct FULL_RESET recovery patch from committed snapshot under AM_PROFILE_LEGACY_V1.
   (def emit-recovery-reset-patch ((committed TreeSnapshot) (next-view-epoch i64)) -> (res/Result ReconcileOutput i64)

@@ -136,23 +136,23 @@
 
   ;; Return the absolute value of integer x.
   (def- abs-i64 ((x i64)) -> i64
-    (if (< x 0) (- 0 x) x))
+    (if (< x 0) (fx- 0 x) x))
 
   ;; Deterministic monospace text measurer (8*font_size/16 per codepoint, 5/4 line height).
   (def default-measure-text ((text str) (font-id i64) (font-weight i64)
                              (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)
     (let* ((cp (cod/utf8-codepoints text))
-           (raw-cw (/ (* 8 font-size-q4) 16))
+           (raw-cw (fx/ (fx* 8 font-size-q4) 16))
            (char-w (if (and (> font-size-q4 0) (<= raw-cw 0)) 1 raw-cw))
-           (line-h (/ (* font-size-q4 5) 4))
-           (raw-w (* cp char-w)))
+           (line-h (fx/ (fx* font-size-q4 5) 4))
+           (raw-w (fx* cp char-w)))
       (if (or (<= max-w-q4 0) (<= raw-w max-w-q4) (= cp 0))
         (cons (p/am-clamp-i64 raw-w 0 (p/AM-Q4-COORD-MAX))
               (p/am-clamp-i64 line-h 0 (p/AM-Q4-COORD-MAX)))
-        (let* ((cpl (max2 1 (/ max-w-q4 (max2 1 char-w))))
-               (lines (/ (+ cp (- cpl 1)) cpl))
+        (let* ((cpl (max2 1 (fx/ max-w-q4 (max2 1 char-w))))
+               (lines (fx/ (fx+ cp (fx- cpl 1)) cpl))
                (w (p/am-clamp-i64 max-w-q4 0 (p/AM-Q4-COORD-MAX)))
-               (h (p/am-clamp-i64 (* lines line-h) 0 (p/AM-Q4-COORD-MAX))))
+               (h (p/am-clamp-i64 (fx* lines line-h) 0 (p/AM-Q4-COORD-MAX))))
           (cons w h)))))
 
   ;; Build a default AM_PROFILE_LEGACY_V1 LayoutCtx at display-scale-q4 using the monospace text measurer.
@@ -196,11 +196,11 @@
 
   ;; Position an aligned child, rounding toward negative infinity for centered overflow.
   (def- cross-offset ((inner i64) (size i64) (align i64)) -> i64
-    (let ((delta (- inner size)))
+    (let ((delta (fx- inner size)))
       (cond
         ((= align (p/AM-ALIGN-END)) delta)
         ((= align (p/AM-ALIGN-CENTER))
-         (if (>= delta 0) (/ delta 2) (- 0 (/ (+ (- 0 delta) 1) 2))))
+         (if (>= delta 0) (fx/ delta 2) (fx- 0 (fx/ (fx+ (fx- 0 delta) 1) 2))))
         (t 0))))
 
   ;; Intrinsic text sizing is shared across the three text-bearing controls.
@@ -260,7 +260,7 @@
           (js (ui/lazyspec-jump-seq sp)))
       (or (<= lid 0) (> lid 4294967295) (< total 0) (> total (p/AM-MAX-LAZY-TOTAL))
           (< item-h (p/AM-LAZY-ITEM-H-MIN)) (> item-h (p/AM-LAZY-ITEM-H-MAX))
-          (< bov 0) (< mov 0) (> (+ bov mov) (p/AM-LAZY-OVERSCAN-MAX))
+          (< bov 0) (< mov 0) (> (fx+ bov mov) (p/AM-LAZY-OVERSCAN-MAX))
           (< (ui/lazyspec-jump-target-y-q4 sp) 0) (< js 0) (> js 4294967295))))
 
   ;; True iff n's kind-specific spec breaks am_rt_mk_vnode's extra rules: a lazy or scroll spec on any other kind,
@@ -287,7 +287,7 @@
           (bs (ui/vnode-binds n)))
       (or (and (not (null cs))
                (or (not (container-kind? (ui/vnode-kind n))) (> (len cs) (p/AM-MAX-CHILDREN))))
-          (> (+ (len pi) (len ps)) 64)
+          (> (fx+ (len pi) (len ps)) 64)
           (> (len bs) 16)
           (has-prop-i32? pi (p/AM-PROP-TEXT-REV))
           (has-prop-i32? pi (p/AM-PROP-SCROLL-CONTENT-H))
@@ -323,7 +323,7 @@
            (or (not (= pid (p/AM-PROP-FIELD-ID))) (and (= kind (p/AM-VIEW-TEXT-FIELD)) (not (= val 0))))
            (>= val -2147483648)
            (<= val (if raw-u32 4294967295 2147483647))
-           (p/am-prop-i32-valid-p pid (if (> val 2147483647) (- val 4294967296) val)))))
+           (p/am-prop-i32-valid-p pid (if (> val 2147483647) (fx- val 4294967296) val)))))
 
   ;; Return AM_ERR_INVALID for the first scalar prop am_rt_mk_vnode would reject on view kind, else 0.
   (def- vnode-props-i32-err ((profile i64) (kind i64) (ps (list ui/PropI32))) -> i64
@@ -428,8 +428,8 @@
                  (rest (cons (cons (cdr pending) parent) (cdr frames))))
              (if (null (ui/vnode-children c))
                (let ((e (node-admit-err profile c)))
-                 (if (= e 0) (admit-frames profile rest (- rem 1)) (cons e (- rem 1))))
-               (admit-frames profile (cons (cons (ui/vnode-children c) c) rest) (- rem 1)))))))))
+                 (if (= e 0) (admit-frames profile rest (fx- rem 1)) (cons e (fx- rem 1))))
+               (admit-frames profile (cons (cons (ui/vnode-children c) c) rest) (fx- rem 1)))))))))
 
   ;; First construction error among the subtrees cs, in order, at depth, threading remaining visit budget `rem`.
   (def- admit-kids ((profile i64) (cs (list ui/VNode)) (depth i64) (rem i64)) -> (pair i64 i64)
@@ -440,7 +440,7 @@
        (let* ((c (car cs))
               (r (if (null (ui/vnode-children c))
                    (let ((e (node-admit-err profile c)))
-                     (cons e (- rem 1)))
+                     (cons e (fx- rem 1)))
                    (admit-subtree profile c depth rem))))
          (if (= (car r) 0) (admit-kids profile (cdr cs) depth (cdr r)) r)))))
 
@@ -449,9 +449,9 @@
   (def- admit-subtree ((profile i64) (n ui/VNode) (depth i64) (rem i64)) -> (pair i64 i64)
     (cond
       ((<= rem 0) (cons (p/AM-ERR-OOM) 0))
-      ((>= depth 64) (admit-frames profile (list (cons (ui/vnode-children n) n)) (- rem 1)))
+      ((>= depth 64) (admit-frames profile (list (cons (ui/vnode-children n) n)) (fx- rem 1)))
       (t
-       (let ((r (admit-kids profile (ui/vnode-children n) (+ depth 1) (- rem 1))))
+       (let ((r (admit-kids profile (ui/vnode-children n) (fx+ depth 1) (fx- rem 1))))
          (if (not (= (car r) 0))
            r
            (cons (node-admit-err profile n) (cdr r)))))))
@@ -476,9 +476,9 @@
         ((> depth (p/AM-MAX-TREE-DEPTH)) (cons (p/AM-ERR-INVALID) agg))
         ((and in-row (or (= kind (p/AM-VIEW-LAZY-LIST)) (= kind (p/AM-VIEW-NATIVE)))) (cons (p/AM-ERR-INVALID) agg))
         ((= kind (p/AM-VIEW-NATIVE))
-         (let ((agg1 (+ agg (len (ui/vnode-get-str n (p/AM-PROP-NATIVE-CONFIG))))))
+         (let ((agg1 (fx+ agg (len (ui/vnode-get-str n (p/AM-PROP-NATIVE-CONFIG))))))
            (cons (if (> agg1 (p/AM-NATIVE-CONFIG-AGG-LARGE)) (p/AM-ERR-OOM) 0) agg1)))
-        (t (fill-kids-err (ui/vnode-children n) (+ depth 1) in-row agg)))))
+        (t (fill-kids-err (ui/vnode-children n) (fx+ depth 1) in-row agg)))))
 
   ;; fill-err over the sibling subtrees ns in order, stopping at the first error.
   (def- fill-kids-err ((ns (list ui/VNode)) (depth i64) (in-row bool) (agg i64)) -> (pair i64 i64)
@@ -559,18 +559,18 @@
            (let* ((content (cond (is-txt (car measure))
                                  ((= kind (p/AM-VIEW-TOGGLE)) 816)
                                  (t 0)))
-                  (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+                  (basis (if (>= w 0) w (fx+ (fx+ content (ui/style-pad-left-q4 st)) (ui/style-pad-right-q4 st)))))
              (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
                (res/Err (p/AM-ERR-OVERFLOW))
                (res/Ok (make-widthplan n basis (car measure) (cdr measure) nil))))
            (let ((gap (ui/style-gap-q4 st)))
-             (match (plan-child-widths cs (= kind (p/AM-VIEW-HSTACK)) gap ctx (+ depth 1) in-row 0 nil)
+             (match (plan-child-widths cs (= kind (p/AM-VIEW-HSTACK)) gap ctx (fx+ depth 1) in-row 0 nil)
                ((res/Err e) (res/Err e))
                ((res/Ok data)
                 (let* ((content (cond (is-txt (car measure))
                                       ((= kind (p/AM-VIEW-TOGGLE)) 816)
                                       (t (cdr data))))
-                       (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+                       (basis (if (>= w 0) w (fx+ (fx+ content (ui/style-pad-left-q4 st)) (ui/style-pad-right-q4 st)))))
                   (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
                     (res/Err (p/AM-ERR-OVERFLOW))
                     (res/Ok (make-widthplan n basis (car measure) (cdr measure) (car data)))))))))))))
@@ -589,7 +589,7 @@
           (let* ((st (ui/vnode-style (widthplan-node wp)))
                  (mn (ui/style-min-w-q4 st))
                  (cw (p/am-clamp-i64 (widthplan-basis wp) mn (max2 mn (ui/style-max-w-q4 st))))
-                 (next (if row (+ acc cw (if (null plans) 0 gap)) (max2 acc cw))))
+                 (next (if row (fx+ (fx+ acc cw) (if (null plans) 0 gap)) (max2 acc cw))))
             (plan-child-widths (cdr cs) row gap ctx depth in-row next (cons wp plans))))))))
 
   ;; Resolve horizontal sizes top-down, then build wrapped height bases bottom-up.
@@ -602,24 +602,24 @@
       (if (null ps)
         (let ((basis (if (>= h 0)
                        h
-                       (let* ((inner (max2 0 (- w (+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+                       (let* ((inner (max2 0 (fx- w (fx+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
                               (content (cond ((text-kind-p kind)
                                               (if (< inner (widthplan-text-w wp))
                                                 (cdr (text-metrics n inner ctx))
                                                 (widthplan-text-h wp)))
                                              ((= kind (p/AM-VIEW-TOGGLE)) 496)
                                              (t 0))))
-                         (+ content (ui/style-pad-top-q4 st) (ui/style-pad-bot-q4 st))))))
+                         (fx+ (fx+ content (ui/style-pad-top-q4 st)) (ui/style-pad-bot-q4 st))))))
           (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
             (res/Err (p/AM-ERR-OVERFLOW))
             (res/Ok (make-nodeplan w wp basis nil))))
         (let* ((row (= kind (p/AM-VIEW-HSTACK)))
                (column (or (= kind (p/AM-VIEW-VSTACK)) (= kind (p/AM-VIEW-SCROLL-VIEW))))
-               (inner (max2 0 (- w (+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+               (inner (max2 0 (fx- w (fx+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
                (gap (ui/style-gap-q4 st))
                (align (ui/style-align-items st))
                (widths (if row
-                         (solve-flex-row ps inner (* gap (max2 0 (- (len ps) 1))))
+                         (solve-flex-row ps inner (fx* gap (max2 0 (fx- (len ps) 1))))
                          (res/Ok (i64-vec-make 0 0)))))
           (match widths
             ((res/Err e) (res/Err e))
@@ -635,7 +635,7 @@
                                                        (widthplan-text-h wp)))
                                                     ((= kind (p/AM-VIEW-TOGGLE)) 496)
                                                     (t (cdr data)))))
-                                 (+ content (ui/style-pad-top-q4 st) (ui/style-pad-bot-q4 st))))))
+                                 (fx+ (fx+ content (ui/style-pad-top-q4 st)) (ui/style-pad-bot-q4 st))))))
                   (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
                     (res/Err (p/AM-ERR-OVERFLOW))
                     (res/Ok (make-nodeplan w wp basis (car data)))))))))))))
@@ -656,14 +656,14 @@
       (t
        (let* ((wp (car ps))
               (w (if use-fv
-                   (i64-vec-ref fv (+ (* idx 8) 6))
+                   (i64-vec-ref fv (fx+ (fx* idx 8) 6))
                    (child-width (ui/vnode-style (widthplan-node wp)) (widthplan-basis wp) inner align))))
          (match (plan-heights wp w ctx)
            ((res/Err e) (res/Err e))
            ((res/Ok np)
             (let* ((ch (clamped-plan-height np))
-                   (next (if column (+ acc ch (if (null plans) 0 gap)) (max2 acc ch))))
-              (plan-child-heights (cdr ps) fv use-fv (+ idx 1) column inner align gap ctx next (cons np plans)))))))))
+                   (next (if column (fx+ (fx+ acc ch) (if (null plans) 0 gap)) (max2 acc ch))))
+              (plan-child-heights (cdr ps) fv use-fv (fx+ idx 1) column inner align gap ctx next (cons np plans)))))))))
 
   ;; Resolve explicit align-self (0..3) or inherit parent-align on auto (255 or -1).
   (def- effective-align ((aself i64) (parent-align i64)) -> i64
@@ -684,10 +684,10 @@
   (def- fv-set-item ((fv !i64-vec) (i i64) (n i64) (st ui/Style) (nat i64) (is-row bool)) -> !i64-vec
     (let ((gr (ui/style-flex-grow st))
           (sh (ui/style-flex-shrink st))
-          (sbase (* n 8)))
+          (sbase (fx* n 8)))
       (if (or (< gr 0) (> gr (p/AM-FLEX-WEIGHT-MAX))
               (< sh 0) (> sh (p/AM-FLEX-WEIGHT-MAX)))
-        (i64-vec-set fv (+ sbase 3) (p/AM-ERR-INVALID))
+        (i64-vec-set fv (fx+ sbase 3) (p/AM-ERR-INVALID))
         (let* ((basis (ui/style-flex-basis-q4 st))
                (min-raw (if is-row (ui/style-min-w-q4 st) (ui/style-min-h-q4 st)))
                (max-raw (if is-row (ui/style-max-w-q4 st) (ui/style-max-h-q4 st)))
@@ -695,188 +695,208 @@
                (max-sz (max2 min-sz (p/am-clamp-i64 max-raw 0 (p/AM-Q4-COORD-MAX))))
                (base (if (>= basis 0) basis nat))
                (prev-sum (i64-vec-ref fv sbase))
-               (nsum (+ prev-sum base)))
+               (nsum (fx+ prev-sum base)))
           (if (or (< base 0) (> base (p/AM-Q4-COORD-MAX)) (> nsum (p/AM-Q4-COORD-MAX)))
-            (i64-vec-set fv (+ sbase 3) (p/AM-ERR-OVERFLOW))
-            (let* ((off (* i 8))
-                   (hyp (+ (i64-vec-ref fv (+ sbase 1)) (p/am-clamp-i64 base min-sz max-sz)))
+            (i64-vec-set fv (fx+ sbase 3) (p/AM-ERR-OVERFLOW))
+            (let* ((off (fx* i 8))
+                   (hyp (fx+ (i64-vec-ref fv (fx+ sbase 1)) (p/am-clamp-i64 base min-sz max-sz)))
                    ((v1 !i64-vec) (i64-vec-set fv off base))
-                   ((v2 !i64-vec) (i64-vec-set v1 (+ off 1) min-sz))
-                   ((v3 !i64-vec) (i64-vec-set v2 (+ off 2) max-sz))
-                   ((v4 !i64-vec) (i64-vec-set v3 (+ off 3) gr))
-                   ((v5 !i64-vec) (i64-vec-set v4 (+ off 4) sh))
+                   ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 1) min-sz))
+                   ((v3 !i64-vec) (i64-vec-set v2 (fx+ off 2) max-sz))
+                   ((v4 !i64-vec) (i64-vec-set v3 (fx+ off 3) gr))
+                   ((v5 !i64-vec) (i64-vec-set v4 (fx+ off 4) sh))
                    ((v6 !i64-vec) (i64-vec-set v5 sbase nsum)))
-              (i64-vec-set v6 (+ sbase 1) hyp)))))))
+              (i64-vec-set v6 (fx+ sbase 1) hyp)))))))
 
   ;; Fill packed flex vector from WidthPlan list (horizontal flex).
   (def- fv-fill-row ((ps (list WidthPlan)) (i i64) (n i64) (fv !i64-vec)) -> !i64-vec
-    (if (or (null ps) (not (= (i64-vec-ref fv (+ (* n 8) 3)) 0)))
+    (if (or (null ps) (not (= (i64-vec-ref fv (fx+ (fx* n 8) 3)) 0)))
       fv
       (let* ((wp (car ps))
              (st (ui/vnode-style (widthplan-node wp))))
-        (fv-fill-row (cdr ps) (+ i 1) n (fv-set-item fv i n st (widthplan-basis wp) t)))))
+        (fv-fill-row (cdr ps) (fx+ i 1) n (fv-set-item fv i n st (widthplan-basis wp) t)))))
 
   ;; Fill packed flex vector from NodePlan list (vertical flex).
   (def- fv-fill-col ((ps (list NodePlan)) (i i64) (n i64) (fv !i64-vec)) -> !i64-vec
-    (if (or (null ps) (not (= (i64-vec-ref fv (+ (* n 8) 3)) 0)))
+    (if (or (null ps) (not (= (i64-vec-ref fv (fx+ (fx* n 8) 3)) 0)))
       fv
       (let* ((np (car ps))
              (st (ui/vnode-style (widthplan-node (nodeplan-width-plan np)))))
-        (fv-fill-col (cdr ps) (+ i 1) n (fv-set-item fv i n st (nodeplan-height-basis np) nil)))))
+        (fv-fill-col (cdr ps) (fx+ i 1) n (fv-set-item fv i n st (nodeplan-height-basis np) nil)))))
 
   ;; Apply step 2 initial freeze in-place and write [s-frozen, s-unfrozen, unfrozen-cnt] into scratch.
   (def- fv-initial-freeze ((fv !i64-vec) (i i64) (n i64) (init-free i64)
                            (sf i64) (su i64) (uc i64)) -> !i64-vec
     (if (>= i n)
-      (let* ((sb (* n 8))
+      (let* ((sb (fx* n 8))
              ((v1 !i64-vec) (i64-vec-set fv sb sf))
-             ((v2 !i64-vec) (i64-vec-set v1 (+ sb 1) su)))
-        (i64-vec-set v2 (+ sb 2) uc))
-      (let* ((off (* i 8))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ sb 1) su)))
+        (i64-vec-set v2 (fx+ sb 2) uc))
+      (let* ((off (fx* i 8))
              (base (i64-vec-ref fv off))
-             (min-sz (i64-vec-ref fv (+ off 1)))
-             (max-sz (i64-vec-ref fv (+ off 2)))
-             (gr (i64-vec-ref fv (+ off 3)))
-             (sh (i64-vec-ref fv (+ off 4)))
+             (min-sz (i64-vec-ref fv (fx+ off 1)))
+             (max-sz (i64-vec-ref fv (fx+ off 2)))
+             (gr (i64-vec-ref fv (fx+ off 3)))
+             (sh (i64-vec-ref fv (fx+ off 4)))
              (should-freeze (or (= min-sz max-sz)
                                 (= init-free 0)
                                 (and (> init-free 0) (= gr 0))
                                 (and (< init-free 0) (= sh 0)))))
         (if should-freeze
           (let* ((clamped (p/am-clamp-i64 base min-sz max-sz))
-                 ((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
-                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 6) clamped)))
-            (fv-initial-freeze v2 (+ i 1) n init-free (+ sf clamped) su uc))
-          (fv-initial-freeze fv (+ i 1) n init-free sf (+ su base) (+ uc 1))))))
+                 ((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
+                 ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 6) clamped)))
+            (fv-initial-freeze v2 (fx+ i 1) n init-free (fx+ sf clamped) su uc))
+          (fv-initial-freeze fv (fx+ i 1) n init-free sf (fx+ su base) (fx+ uc 1))))))
 
   ;; Sum active flex weights over unfrozen items, storing sum-w in scratch slot sbase+2.
   (def- fv-sum-weights ((fv !i64-vec) (i i64) (n i64) (rem-free i64) (acc i64)) -> !i64-vec
     (if (>= i n)
-      (i64-vec-set fv (+ (* n 8) 2) acc)
-      (let ((off (* i 8)))
-        (if (= (i64-vec-ref fv (+ off 5)) 1)
-          (fv-sum-weights fv (+ i 1) n rem-free acc)
+      (i64-vec-set fv (fx+ (fx* n 8) 2) acc)
+      (let ((off (fx* i 8)))
+        (if (= (i64-vec-ref fv (fx+ off 5)) 1)
+          (fv-sum-weights fv (fx+ i 1) n rem-free acc)
           (let ((w (if (> rem-free 0)
-                     (i64-vec-ref fv (+ off 3))
-                     (* (i64-vec-ref fv (+ off 4)) (i64-vec-ref fv off)))))
-            (fv-sum-weights fv (+ i 1) n rem-free (+ acc w)))))))
+                     (i64-vec-ref fv (fx+ off 3))
+                     (fx* (i64-vec-ref fv (fx+ off 4)) (i64-vec-ref fv off)))))
+            (fv-sum-weights fv (fx+ i 1) n rem-free (fx+ acc w)))))))
 
   ;; Freeze all remaining unfrozen items at clamped base with in_e=0, updating s-frozen in scratch.
   (def- fv-freeze-all-base ((fv !i64-vec) (i i64) (n i64) (sf i64)) -> !i64-vec
     (if (>= i n)
-      (i64-vec-set fv (* n 8) sf)
-      (let ((off (* i 8)))
-        (if (= (i64-vec-ref fv (+ off 5)) 1)
-          (let ((sz (i64-vec-ref fv (+ off 6))))
-            (fv-freeze-all-base fv (+ i 1) n (+ sf sz)))
+      (i64-vec-set fv (fx* n 8) sf)
+      (let ((off (fx* i 8)))
+        (if (= (i64-vec-ref fv (fx+ off 5)) 1)
+          (let ((sz (i64-vec-ref fv (fx+ off 6))))
+            (fv-freeze-all-base fv (fx+ i 1) n (fx+ sf sz)))
           (let* ((clamped (p/am-clamp-i64 (i64-vec-ref fv off)
-                                          (i64-vec-ref fv (+ off 1))
-                                          (i64-vec-ref fv (+ off 2))))
-                 ((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
-                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 6) clamped))
-                 ((v3 !i64-vec) (i64-vec-set v2 (+ off 7) 0)))
-            (fv-freeze-all-base v3 (+ i 1) n (+ sf clamped)))))))
+                                          (i64-vec-ref fv (fx+ off 1))
+                                          (i64-vec-ref fv (fx+ off 2))))
+                 ((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
+                 ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 6) clamped))
+                 ((v3 !i64-vec) (i64-vec-set v2 (fx+ off 7) 0)))
+            (fv-freeze-all-base v3 (fx+ i 1) n (fx+ sf clamped)))))))
+
+  ;; Exact overflow-free Russian-peasant floor((a * cur + rem) / d) + q for all 0 <= cur, rem < d <= 2^60-1.
+  (def- fx-muldiv-loop ((a i64) (cur i64) (d i64) (rem i64) (q i64)) -> i64
+    (if (= a 0)
+      q
+      (let* ((a2 (fxshr a 1))
+             (odd (not (= (fxand a 1) 0)))
+             (d-cur (fx- d cur))
+             (rem1 (if odd (if (>= rem d-cur) (fx- rem d-cur) (fx+ rem cur)) rem))
+             (q1 (if (and odd (>= rem d-cur)) (fx+ q 1) q))
+             (cur1 (if (>= cur d-cur) (fx- cur d-cur) (fx+ cur cur)))
+             (q2 (if (>= cur d-cur) (fx+ q1 a2) q1)))
+        (fx-muldiv-loop a2 cur1 d rem1 q2))))
+
+  ;; Exact floor((a * b) / d) for nonnegative 61-bit fixnums (0 <= b <= d < 2^59) without BigInt.
+  (def- fx-muldiv-floor ((a i64) (b i64) (d i64)) -> i64
+    (cond
+      ((or (<= a 0) (<= b 0)) 0)
+      ((<= a (fx/ 1152921504606846975 b)) (fx/ (fx* a b) d))
+      (t (fx-muldiv-loop a (fxmod b d) d 0 (fx* a (fx/ b d))))))
 
   ;; Evaluate all unfrozen items, storing clamped in size slot, target in in_e slot, and tot-viol in sbase+0.
   (def- fv-eval-pass ((fv !i64-vec) (i i64) (n i64) (rem-free i64) (abs-rem i64)
                       (sum-w i64) (tot-viol i64)) -> !i64-vec
     (if (>= i n)
-      (i64-vec-set fv (* n 8) tot-viol)
-      (let ((off (* i 8)))
-        (if (= (i64-vec-ref fv (+ off 5)) 1)
-          (fv-eval-pass fv (+ i 1) n rem-free abs-rem sum-w tot-viol)
+      (i64-vec-set fv (fx* n 8) tot-viol)
+      (let ((off (fx* i 8)))
+        (if (= (i64-vec-ref fv (fx+ off 5)) 1)
+          (fv-eval-pass fv (fx+ i 1) n rem-free abs-rem sum-w tot-viol)
           (let* ((base (i64-vec-ref fv off))
-                 (min-sz (i64-vec-ref fv (+ off 1)))
-                 (max-sz (i64-vec-ref fv (+ off 2)))
+                 (min-sz (i64-vec-ref fv (fx+ off 1)))
+                 (max-sz (i64-vec-ref fv (fx+ off 2)))
                  (w (if (> rem-free 0)
-                      (i64-vec-ref fv (+ off 3))
-                      (* (i64-vec-ref fv (+ off 4)) base)))
-                 (delta (/ (* abs-rem w) sum-w))
-                 (target (if (> rem-free 0) (+ base delta) (- base delta)))
+                      (i64-vec-ref fv (fx+ off 3))
+                      (fx* (i64-vec-ref fv (fx+ off 4)) base)))
+                 (delta (fx-muldiv-floor abs-rem w sum-w))
+                 (target (if (> rem-free 0) (fx+ base delta) (fx- base delta)))
                  (clamped (p/am-clamp-i64 target min-sz max-sz))
-                 (viol (- clamped target))
-                 ((v1 !i64-vec) (i64-vec-set fv (+ off 6) clamped))
-                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) target)))
-            (fv-eval-pass v2 (+ i 1) n rem-free abs-rem sum-w (+ tot-viol viol)))))))
+                 (viol (fx- clamped target))
+                 ((v1 !i64-vec) (i64-vec-set fv (fx+ off 6) clamped))
+                 ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) target)))
+            (fv-eval-pass v2 (fx+ i 1) n rem-free abs-rem sum-w (fx+ tot-viol viol)))))))
 
   ;; Apply freeze decisions after eval pass and update [s-frozen, s-unfrozen, unfrozen-cnt] in scratch.
   (def- fv-apply-freeze ((fv !i64-vec) (i i64) (n i64) (tot-viol i64)
                          (sf i64) (su i64) (uc i64)) -> !i64-vec
     (if (>= i n)
-      (let* ((sb (* n 8))
+      (let* ((sb (fx* n 8))
              ((v1 !i64-vec) (i64-vec-set fv sb sf))
-             ((v2 !i64-vec) (i64-vec-set v1 (+ sb 1) su)))
-        (i64-vec-set v2 (+ sb 2) uc))
-      (let ((off (* i 8)))
-        (if (= (i64-vec-ref fv (+ off 5)) 1)
-          (let ((sz (i64-vec-ref fv (+ off 6))))
-            (fv-apply-freeze fv (+ i 1) n tot-viol (+ sf sz) su uc))
-          (let ((clamped (i64-vec-ref fv (+ off 6)))
-                (target (i64-vec-ref fv (+ off 7))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ sb 1) su)))
+        (i64-vec-set v2 (fx+ sb 2) uc))
+      (let ((off (fx* i 8)))
+        (if (= (i64-vec-ref fv (fx+ off 5)) 1)
+          (let ((sz (i64-vec-ref fv (fx+ off 6))))
+            (fv-apply-freeze fv (fx+ i 1) n tot-viol (fx+ sf sz) su uc))
+          (let ((clamped (i64-vec-ref fv (fx+ off 6)))
+                (target (i64-vec-ref fv (fx+ off 7))))
             (cond
               ((= tot-viol 0)
-               (let* (((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
-                      ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) 1)))
-                 (fv-apply-freeze v2 (+ i 1) n tot-viol (+ sf clamped) su uc)))
+               (let* (((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
+                      ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) 1)))
+                 (fv-apply-freeze v2 (fx+ i 1) n tot-viol (fx+ sf clamped) su uc)))
               ((or (and (> tot-viol 0) (> clamped target))
                    (and (< tot-viol 0) (< clamped target)))
-               (let* (((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
-                      ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) 0)))
-                 (fv-apply-freeze v2 (+ i 1) n tot-viol (+ sf clamped) su uc)))
+               (let* (((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
+                      ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) 0)))
+                 (fv-apply-freeze v2 (fx+ i 1) n tot-viol (fx+ sf clamped) su uc)))
               (t
                (let* ((base (i64-vec-ref fv off))
-                      ((v1 !i64-vec) (i64-vec-set fv (+ off 7) 0)))
-                 (fv-apply-freeze v1 (+ i 1) n tot-viol sf (+ su base) (+ uc 1))))))))))
+                      ((v1 !i64-vec) (i64-vec-set fv (fx+ off 7) 0)))
+                 (fv-apply-freeze v1 (fx+ i 1) n tot-viol sf (fx+ su base) (fx+ uc 1))))))))))
 
   ;; Run the iterative frozen Flexbox loop in-place until all items converge or freeze.
   ;; Sets scratch[3] to 1 iff any item entered E (requiring remainder distribution).
   (def- fv-freeze-loop ((fv !i64-vec) (n i64) (inner-main i64) (gaps i64) (iters-left i64)) -> !i64-vec
-    (let* ((sb (* n 8))
+    (let* ((sb (fx* n 8))
            (sf (i64-vec-ref fv sb))
-           (su (i64-vec-ref fv (+ sb 1)))
-           (uc (i64-vec-ref fv (+ sb 2))))
+           (su (i64-vec-ref fv (fx+ sb 1)))
+           (uc (i64-vec-ref fv (fx+ sb 2))))
       (if (or (<= uc 0) (<= iters-left 0))
         (fv-freeze-all-base fv 0 n 0)
-        (let ((rem-free (- inner-main (+ sf su gaps))))
+        (let ((rem-free (fx- inner-main (fx+ (fx+ sf su) gaps))))
           (if (= rem-free 0)
             (fv-freeze-all-base fv 0 n 0)
             (let* (((v1 !i64-vec) (fv-sum-weights fv 0 n rem-free 0))
-                   (sum-w (i64-vec-ref v1 (+ sb 2))))
+                   (sum-w (i64-vec-ref v1 (fx+ sb 2))))
               (if (= sum-w 0)
                 (fv-freeze-all-base v1 0 n 0)
                 (let* (((v2 !i64-vec) (fv-eval-pass v1 0 n rem-free (abs-i64 rem-free) sum-w 0))
                        (tot-viol (i64-vec-ref v2 sb))
                        ((v3 !i64-vec) (fv-apply-freeze v2 0 n tot-viol 0 0 0)))
                   (if (= tot-viol 0)
-                    (i64-vec-set v3 (+ sb 3) 1)
-                    (fv-freeze-loop v3 n inner-main gaps (- iters-left 1)))))))))))
+                    (i64-vec-set v3 (fx+ sb 3) 1)
+                    (fv-freeze-loop v3 n inner-main gaps (fx- iters-left 1)))))))))))
 
   ;; One DOM-order remainder sweep in-place; writes [rem, changed] into scratch[0..1].
   (def- fv-rem-sweep ((fv !i64-vec) (i i64) (n i64) (rem i64) (changed i64)) -> !i64-vec
     (if (or (>= i n) (= rem 0))
-      (let* ((sb (* n 8))
+      (let* ((sb (fx* n 8))
              ((v1 !i64-vec) (i64-vec-set fv sb rem)))
-        (i64-vec-set v1 (+ sb 1) changed))
-      (let* ((off (* i 8))
-             (in-e (i64-vec-ref fv (+ off 7))))
+        (i64-vec-set v1 (fx+ sb 1) changed))
+      (let* ((off (fx* i 8))
+             (in-e (i64-vec-ref fv (fx+ off 7))))
         (if (= in-e 0)
-          (fv-rem-sweep fv (+ i 1) n rem changed)
-          (let ((sz (i64-vec-ref fv (+ off 6))))
+          (fv-rem-sweep fv (fx+ i 1) n rem changed)
+          (let ((sz (i64-vec-ref fv (fx+ off 6))))
             (cond
-              ((and (> rem 0) (< sz (i64-vec-ref fv (+ off 2))))
-               (fv-rem-sweep (i64-vec-set fv (+ off 6) (+ sz 1)) (+ i 1) n (- rem 1) 1))
-              ((and (< rem 0) (> sz (i64-vec-ref fv (+ off 1))))
-               (fv-rem-sweep (i64-vec-set fv (+ off 6) (- sz 1)) (+ i 1) n (+ rem 1) 1))
-              (t (fv-rem-sweep fv (+ i 1) n rem changed))))))))
+              ((and (> rem 0) (< sz (i64-vec-ref fv (fx+ off 2))))
+               (fv-rem-sweep (i64-vec-set fv (fx+ off 6) (fx+ sz 1)) (fx+ i 1) n (fx- rem 1) 1))
+              ((and (< rem 0) (> sz (i64-vec-ref fv (fx+ off 1))))
+               (fv-rem-sweep (i64-vec-set fv (fx+ off 6) (fx- sz 1)) (fx+ i 1) n (fx+ rem 1) 1))
+              (t (fv-rem-sweep fv (fx+ i 1) n rem changed))))))))
 
   ;; Repeat remainder sweeps over E until rem == 0 or no item in E has slack.
   (def- fv-distribute-rem ((fv !i64-vec) (n i64) (rem i64)) -> !i64-vec
     (if (= rem 0)
       fv
-      (let* ((sb (* n 8))
+      (let* ((sb (fx* n 8))
              ((v1 !i64-vec) (fv-rem-sweep fv 0 n rem 0))
              (nrem (i64-vec-ref v1 sb))
-             (chg (i64-vec-ref v1 (+ sb 1))))
+             (chg (i64-vec-ref v1 (fx+ sb 1))))
         (if (or (= nrem 0) (= chg 0))
           v1
           (fv-distribute-rem v1 n nrem)))))
@@ -885,32 +905,32 @@
   (def- fv-sum-sizes ((fv i64-vec) (i i64) (n i64) (acc i64)) -> i64
     (if (>= i n)
       acc
-      (fv-sum-sizes fv (+ i 1) n (+ acc (i64-vec-ref fv (+ (* i 8) 6))))))
+      (fv-sum-sizes fv (fx+ i 1) n (fx+ acc (i64-vec-ref fv (fx+ (fx* i 8) 6))))))
 
   ;; Sum resolved widths of NodePlans for horizontal flex justify-content.
   (def- sum-nodeplan-widths ((ps (list NodePlan)) (acc i64)) -> i64
     (if (null ps)
       acc
-      (sum-nodeplan-widths (cdr ps) (+ acc (nodeplan-width (car ps))))))
+      (sum-nodeplan-widths (cdr ps) (fx+ acc (nodeplan-width (car ps))))))
 
   ;; Run initial freeze, freeze loop, and remainder distribution on an initialized fv.
   (def- fv-solve ((fv !i64-vec) (n i64) (inner-main i64) (gaps i64)) -> (res/Result i64-vec i64)
-    (let* ((sb (* n 8))
-           (err (i64-vec-ref fv (+ sb 3))))
+    (let* ((sb (fx* n 8))
+           (err (i64-vec-ref fv (fx+ sb 3))))
       (if (not (= err 0))
         (res/Err err)
-        (let* ((hyp-sum (i64-vec-ref fv (+ sb 1)))
-               (init-free (- inner-main (+ hyp-sum gaps)))
+        (let* ((hyp-sum (i64-vec-ref fv (fx+ sb 1)))
+               (init-free (fx- inner-main (fx+ hyp-sum gaps)))
                ((v1 !i64-vec) (fv-initial-freeze fv 0 n init-free 0 0 0))
-               (uc (i64-vec-ref v1 (+ sb 2))))
+               (uc (i64-vec-ref v1 (fx+ sb 2))))
           (if (= uc 0)
             (res/Ok v1)
             (let* (((v2 !i64-vec) (fv-freeze-loop v1 n inner-main gaps n))
-                   (any-e (i64-vec-ref v2 (+ sb 3))))
+                   (any-e (i64-vec-ref v2 (fx+ sb 3))))
               (if (= any-e 0)
                 (res/Ok v2)
                 (let* ((sum-sz (i64-vec-ref v2 sb))
-                       (rem (- inner-main (+ sum-sz gaps))))
+                       (rem (fx- inner-main (fx+ sum-sz gaps))))
                   (res/Ok (fv-distribute-rem v2 n rem))))))))))
 
   ;; Solve horizontal flex item widths directly from WidthPlan list in a single !i64-vec.
@@ -918,7 +938,7 @@
     (let ((n (len ps)))
       (if (= n 0)
         (res/Ok (i64-vec-make 0 0))
-        (let (((fv0 !i64-vec) (fv-fill-row ps 0 n (i64-vec-make (+ (* n 8) 4) 0))))
+        (let (((fv0 !i64-vec) (fv-fill-row ps 0 n (i64-vec-make (fx+ (fx* n 8) 4) 0))))
           (fv-solve fv0 n inner-main gaps)))))
 
   ;; Solve vertical flex item heights directly from NodePlan list in a single !i64-vec.
@@ -926,7 +946,7 @@
     (let ((n (len ps)))
       (if (= n 0)
         (res/Ok (i64-vec-make 0 0))
-        (let (((fv0 !i64-vec) (fv-fill-col ps 0 n (i64-vec-make (+ (* n 8) 4) 0))))
+        (let (((fv0 !i64-vec) (fv-fill-col ps 0 n (i64-vec-make (fx+ (fx* n 8) 4) 0))))
           (fv-solve fv0 n inner-main gaps)))))
 
   ;; Position and recursively lay out flex children along main and cross axes.
@@ -941,7 +961,7 @@
       (let* ((np (car plans))
              (c (widthplan-node (nodeplan-width-plan np)))
              (cst (ui/vnode-style c))
-             (main-sz (if is-row (nodeplan-width np) (i64-vec-ref fv (+ (* idx 8) 6))))
+             (main-sz (if is-row (nodeplan-width np) (i64-vec-ref fv (fx+ (fx* idx 8) 6))))
              (aself (ui/style-align-self cst))
              (align (effective-align aself parent-align))
              (exp-cross (if is-row (ui/style-h-q4 cst) (ui/style-w-q4 cst)))
@@ -950,20 +970,20 @@
              (cross-sz (if is-row
                          (resolve-cross-size exp-cross (nodeplan-height-basis np) inner-cross min-cross max-cross align)
                          (nodeplan-width np)))
-             (cross-pos (+ pad-cross-start (cross-offset inner-cross cross-sz align)))
+             (cross-pos (fx+ pad-cross-start (cross-offset inner-cross cross-sz align)))
              (cx (if is-row pos-main cross-pos))
              (cy (if is-row cross-pos pos-main))
              (ch (if is-row cross-sz main-sz)))
-        (match (place-node np cx cy ch ctx (+ depth 1))
+        (match (place-node np cx cy ch ctx (fx+ depth 1))
           ((res/Err e) (res/Err e))
           ((res/Ok lnode)
-           (let* ((slot (+ extra-gap (if (< gap-idx gap-rem) 1 0)))
-                  (next-slot (+ extra-gap (if (< (+ gap-idx 1) gap-rem) 1 0)))
-                  (spacing (if around (+ (- slot (/ slot 2)) (/ next-slot 2)) slot))
-                  (next-pos (+ pos-main main-sz base-gap spacing)))
-             (flex-layout-children (cdr plans) fv (+ idx 1) is-row inner-cross pad-cross-start
+           (let* ((slot (fx+ extra-gap (if (< gap-idx gap-rem) 1 0)))
+                  (next-slot (fx+ extra-gap (if (< (fx+ gap-idx 1) gap-rem) 1 0)))
+                  (spacing (if around (fx+ (fx- slot (fx/ slot 2)) (fx/ next-slot 2)) slot))
+                  (next-pos (fx+ (fx+ (fx+ pos-main main-sz) base-gap) spacing)))
+             (flex-layout-children (cdr plans) fv (fx+ idx 1) is-row inner-cross pad-cross-start
                                    parent-align next-pos base-gap extra-gap
-                                   gap-rem (+ gap-idx 1) around ctx depth (cons lnode acc))))))))
+                                   gap-rem (fx+ gap-idx 1) around ctx depth (cons lnode acc))))))))
 
   ;; Lay out a VSTACK or HSTACK Flexbox container.
   (def- layout-flex-container ((plan NodePlan) (x i64) (y i64) (w i64) (h i64)
@@ -978,10 +998,10 @@
                (pad-main-e (if is-row (ui/style-pad-right-q4 st) (ui/style-pad-bot-q4 st)))
                (pad-cross-s (if is-row (ui/style-pad-top-q4 st) (ui/style-pad-left-q4 st)))
                (pad-cross-e (if is-row (ui/style-pad-bot-q4 st) (ui/style-pad-right-q4 st)))
-               (inner-main (max2 0 (- (if is-row w h) (+ pad-main-s pad-main-e))))
-               (inner-cross (max2 0 (- (if is-row h w) (+ pad-cross-s pad-cross-e))))
+               (inner-main (max2 0 (fx- (if is-row w h) (fx+ pad-main-s pad-main-e))))
+               (inner-cross (max2 0 (fx- (if is-row h w) (fx+ pad-cross-s pad-cross-e))))
                (gap (ui/style-gap-q4 st))
-               (total-gaps (if (> n 1) (* (- n 1) gap) 0)))
+               (total-gaps (if (> n 1) (fx* (fx- n 1) gap) 0)))
           (if (or (< gap 0) (> total-gaps (p/AM-Q4-COORD-MAX)))
             (res/Err (p/AM-ERR-OVERFLOW))
             (match (if is-row
@@ -990,25 +1010,25 @@
               ((res/Err e) (res/Err e))
               ((res/Ok fv)
                (let* ((sum-sz3 (if is-row (sum-nodeplan-widths cs 0) (fv-sum-sizes fv 0 n 0)))
-                      (leftover (max2 0 (- inner-main (+ sum-sz3 total-gaps))))
+                      (leftover (max2 0 (fx- inner-main (fx+ sum-sz3 total-gaps))))
                       (just (ui/style-justify-content st))
                       (jp (cond
                             ((= just (p/AM-JUSTIFY-CENTER))
-                             (vec (+ pad-main-s (/ leftover 2)) 0 0 0))
+                             (vec (fx+ pad-main-s (fx/ leftover 2)) 0 0 0))
                             ((= just (p/AM-JUSTIFY-END))
-                             (vec (+ pad-main-s leftover) 0 0 0))
+                             (vec (fx+ pad-main-s leftover) 0 0 0))
                             ((and (= just (p/AM-JUSTIFY-BETWEEN)) (> n 1))
-                             (let ((g (- n 1)))
-                               (vec pad-main-s (/ leftover g) (mod leftover g) 0)))
+                             (let ((g (fx- n 1)))
+                               (vec pad-main-s (fx/ leftover g) (fxmod leftover g) 0)))
                             ((and (= just (p/AM-JUSTIFY-AROUND)) (> n 0))
-                             (let ((per (/ leftover n))
-                                   (r (mod leftover n)))
-                               (vec (+ pad-main-s (/ (+ per (if (> r 0) 1 0)) 2)) per r 0)))
+                             (let ((per (fx/ leftover n))
+                                   (r (fxmod leftover n)))
+                               (vec (fx+ pad-main-s (fx/ (fx+ per (if (> r 0) 1 0)) 2)) per r 0)))
                             ((and (= just (p/AM-JUSTIFY-EVENLY)) (> n 0))
-                             (let* ((slots (+ n 1))
-                                    (q (/ leftover slots))
-                                    (r (mod leftover slots))
-                                    (st0 (+ pad-main-s q (if (> r 0) 1 0))))
+                             (let* ((slots (fx+ n 1))
+                                    (q (fx/ leftover slots))
+                                    (r (fxmod leftover slots))
+                                    (st0 (fx+ (fx+ pad-main-s q) (if (> r 0) 1 0))))
                                (vec st0 q r 1)))
                             (t (vec pad-main-s 0 0 0)))))
                  (match (flex-layout-children cs fv 0 is-row inner-cross pad-cross-s
@@ -1038,9 +1058,9 @@
              (natural-h (nodeplan-height-basis np))
              (ch (resolve-cross-size (ui/style-h-q4 cst) natural-h inner-h
                                      (ui/style-min-h-q4 cst) (ui/style-max-h-q4 cst) align))
-             (cx (+ pad-l (cross-offset inner-w cw align)))
-             (cy (+ pad-t (cross-offset inner-h ch align))))
-        (match (place-node np cx cy ch ctx (+ depth 1))
+             (cx (fx+ pad-l (cross-offset inner-w cw align)))
+             (cy (fx+ pad-t (cross-offset inner-h ch align))))
+        (match (place-node np cx cy ch ctx (fx+ depth 1))
           ((res/Err e) (res/Err e))
           ((res/Ok lnode)
            (layout-overlay-children (cdr cs) pad-l pad-t inner-w inner-h parent-align
@@ -1059,16 +1079,16 @@
              (align (effective-align aself parent-align))
              (cw (nodeplan-width np))
              (ch (clamped-plan-height np))
-             (cx (+ pad-l (cross-offset inner-w cw align)))
-             (cy (if (> cnt 0) (+ cur-y gap) cur-y))
-             (bot (+ cy ch)))
+             (cx (fx+ pad-l (cross-offset inner-w cw align)))
+             (cy (if (> cnt 0) (fx+ cur-y gap) cur-y))
+             (bot (fx+ cy ch)))
         (if (> bot (p/AM-Q4-COORD-MAX))
           (res/Err (p/AM-ERR-OVERFLOW))
-          (match (place-node np cx cy ch ctx (+ depth 1))
+          (match (place-node np cx cy ch ctx (fx+ depth 1))
             ((res/Err e) (res/Err e))
             ((res/Ok lnode)
              (layout-scroll-children (cdr cs) pad-l inner-w bot gap (max2 max-bot bot)
-                                     (+ cnt 1) parent-align ctx depth (cons lnode acc))))))))
+                                     (fx+ cnt 1) parent-align ctx depth (cons lnode acc))))))))
 
   ;; Lay out an ordinary SCROLL_VIEW and compute scale-checked PROP_SCROLL_CONTENT_H.
   (def- layout-scroll-view ((plan NodePlan) (x i64) (y i64) (w i64) (h i64)
@@ -1079,7 +1099,7 @@
            (pad-b (ui/style-pad-bot-q4 st))
            (pad-l (ui/style-pad-left-q4 st))
            (pad-r (ui/style-pad-right-q4 st))
-           (inner-w (max2 0 (- w (+ pad-l pad-r))))
+           (inner-w (max2 0 (fx- w (fx+ pad-l pad-r))))
            (gap (ui/style-gap-q4 st))
            (cs (nodeplan-children plan)))
       (match (layout-scroll-children cs pad-l inner-w pad-t gap 0 0 (ui/style-align-items st) ctx depth nil)
@@ -1087,14 +1107,14 @@
         ((res/Ok pr)
          (let* ((lcs (car pr))
                 (max-bot (cdr pr))
-                (empty-h (+ pad-t pad-b))
-                (content-h (if (null cs) empty-h (max2 empty-h (+ max-bot pad-b))))
+                (empty-h (fx+ pad-t pad-b))
+                (content-h (if (null cs) empty-h (max2 empty-h (fx+ max-bot pad-b))))
                 (scale (layoutctx-display-scale-q4 ctx)))
            (if (or (> content-h (p/AM-Q4-COORD-MAX))
-                   (> (* content-h scale) (* (p/AM-PHYS-SCROLL-MAX-PX) 256)))
+                   (> (fx* content-h scale) (fx* (p/AM-PHYS-SCROLL-MAX-PX) 256)))
              (res/Err (p/AM-ERR-OVERFLOW))
              (let* ((svst (find-scroll-state (layoutctx-scroll-states ctx) (ui/vnode-key node)))
-                    (max-scroll (max2 0 (- content-h h)))
+                    (max-scroll (max2 0 (fx- content-h h)))
                     (sp-jseq (match (ui/vnode-scroll-spec node)
                                ((res/None) 0)
                                ((res/Some sp) (ui/scrollspec-jump-seq sp))))
@@ -1129,9 +1149,9 @@
          (let ((e (tree-admit-err (layoutctx-profile ctx) raw-row)))
            (cond
              ((not (= e 0)) (res/Err e))
-             ((not (= (car (fill-err raw-row (+ depth 1) t 0)) 0)) (res/Err (p/AM-ERR-INVALID)))
+             ((not (= (car (fill-err raw-row (fx+ depth 1) t 0)) 0)) (res/Err (p/AM-ERR-INVALID)))
              ((not (= lerr 0))
-              (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx row-w item-h-q4 rfn ctx depth lerr acc))
+              (materialize-lazy-rows list-id first-idx (fx+ idx 1) end-idx row-w item-h-q4 rfn ctx depth lerr acc))
              (t
               (let ((row-node (ui/make-vnode (ui/vnode-kind raw-row) idx
                                              (ui/vnode-style raw-row)
@@ -1141,11 +1161,11 @@
                                              (ui/vnode-children raw-row)
                                              (ui/vnode-lazy-spec raw-row)
                                              (ui/vnode-scroll-spec raw-row))))
-                (match (layout-node row-node 0 (* (- idx first-idx) item-h-q4) row-w item-h-q4 ctx (+ depth 1) t)
+                (match (layout-node row-node 0 (fx* (fx- idx first-idx) item-h-q4) row-w item-h-q4 ctx (fx+ depth 1) t)
                   ((res/Err le)
-                   (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx row-w item-h-q4 rfn ctx depth le acc))
+                   (materialize-lazy-rows list-id first-idx (fx+ idx 1) end-idx row-w item-h-q4 rfn ctx depth le acc))
                   ((res/Ok lrow)
-                   (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx row-w item-h-q4 rfn ctx depth 0
+                   (materialize-lazy-rows list-id first-idx (fx+ idx 1) end-idx row-w item-h-q4 rfn ctx depth 0
                                           (cons lrow acc))))))))))))
 
   ;; The window am_lazy_compute_window gives a LAZY_LIST of spec sp and frame height h under ctx (list_id in
@@ -1257,8 +1277,8 @@
          (let ((e (tree-admit-err (layoutctx-profile ctx) row)))
            (cond
              ((not (= e 0)) e)
-             ((not (= (car (fill-err row (+ depth 1) t 0)) 0)) (p/AM-ERR-INVALID))
-             (t (rows-fill-err lid (+ idx 1) end-idx rfn ctx depth))))))))
+             ((not (= (car (fill-err row (fx+ depth 1) t 0)) 0)) (p/AM-ERR-INVALID))
+             (t (rows-fill-err lid (fx+ idx 1) end-idx rfn ctx depth))))))))
 
   ;; lay_lists' error for list v at depth laid out (deferred) as ln, else 0: its window (VIEWPORT_ROWS), the row
   ;; renderer it needs (NO_ROW_RENDERER), then each row's construction and fill.
@@ -1296,7 +1316,7 @@
       0
       (let ((e (if (null (ui/vnode-children (car vs)))
                  0
-                 (block-lists-err (ui/vnode-children (car vs)) (layoutnode-children (car ls)) (+ depth 1) ctx))))
+                 (block-lists-err (ui/vnode-children (car vs)) (layoutnode-children (car ls)) (fx+ depth 1) ctx))))
         (if (= e 0) (kid-blocks-err (cdr vs) (cdr ls) depth ctx) e))))
 
   ;; Lay out every (root width height) of roots with its lists deferred (lay_subtrees), returning the laid-out roots in
@@ -1362,8 +1382,8 @@
             (let* ((st (ui/vnode-style node))
                    (pl (ui/style-pad-left-q4 st))
                    (pt (ui/style-pad-top-q4 st))
-                   (iw (max2 0 (- w (+ pl (ui/style-pad-right-q4 st)))))
-                   (ih (max2 0 (- h (+ pt (ui/style-pad-bot-q4 st))))))
+                   (iw (max2 0 (fx- w (fx+ pl (ui/style-pad-right-q4 st)))))
+                   (ih (max2 0 (fx- h (fx+ pt (ui/style-pad-bot-q4 st))))))
               (match (layout-overlay-children (nodeplan-children plan) pl pt iw ih (ui/style-align-items st) ctx depth nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok lcs)
@@ -1381,7 +1401,7 @@
   ;; max(0, vp-h - AM_SHEET_TOP_MARGIN_Q4) like am_layout.c (this engine models zero safe insets).
   (def pres-root-h-q4 ((profile i64) (pres-kind i64) (vp-h-q4 i64)) -> i64
     (if (and (= profile (p/AM-PROFILE-UI-V1)) (= pres-kind (p/AM-PRES-SHEET)))
-      (p/am-clamp-i64 (- vp-h-q4 (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
+      (p/am-clamp-i64 (fx- vp-h-q4 (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
       vp-h-q4))
 
   ;; Lay out root at explicit origin (rx-q4, ry-q4) and offered size (vp-w-q4, vp-h-q4) at depth 1.

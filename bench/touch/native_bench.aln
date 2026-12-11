@@ -76,7 +76,7 @@
   -> (res/Result (pair BenchState (list ui/Effect)) i64)
   (if (and (= (cod/amevrecord-kind ev) (p/AM-EV-TAP))
            (= (cod/amevrecord-handler-id ev) 1))
-    (res/Ok (cons (make-benchstate (+ (benchstate-counter st) 1)) nil))
+    (res/Ok (cons (make-benchstate (fx+ (benchstate-counter st) 1)) nil))
     (res/Ok (cons st nil))))
 
 ;; W3 (lazy-list) update: passthrough (scroll events go through app machinery).
@@ -90,8 +90,8 @@
                      (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)
   (let* ((_f font-id) (_w font-weight) (_m max-w-q4)
          (n (len text))
-         (w (/ (* n font-size-q4) 2))
-         (h (/ (* font-size-q4 5) 4)))
+         (w (fx/ (fx* n font-size-q4) 2))
+         (h (fx/ (fx* font-size-q4 5) 4)))
     (cons w h)))
 
 ;; ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@
 
 ;; Helper `w1-cell-style`.
 (def- w1-cell-style ((tick i64) (row i64) (col i64)) -> ui/Style
-  (let ((pad (+ 16 (* 16 (mod (+ tick row col) 4)))))
+  (let ((pad (fx+ 16 (fx* 16 (fxmod (fx+ (fx+ tick row) col) 4)))))
     (mks 1600 240 0 536870911 0 536870911
          pad pad pad pad 16 1 0 -1 3 0 255)))
 
@@ -111,7 +111,7 @@
 
 ;; W1 per-card VSTACK style with tick-varying padding cycle.
 (def- w1-card-style ((tick i64) (card i64)) -> ui/Style
-  (let ((pad (+ 16 (* 16 (mod (+ tick card) 3)))))
+  (let ((pad (fx+ 16 (fx* 16 (fxmod (fx+ tick card) 3)))))
     (mks -1 -1 0 536870911 0 536870911 pad pad pad pad 8 1 0 -1 3 0 255)))
 
 ;; W1 outer VSTACK style: fills viewport, no padding, gap=8q4.
@@ -130,8 +130,8 @@
   -> (list ui/VNode)
   (if (>= col 9)
     (reverse acc)
-    (w1-build-cells tick row (+ col 1)
-      (cons (ui/v-text (+ (* row 16) col) (w1-cell-style tick row col)
+    (w1-build-cells tick row (fx+ col 1)
+      (cons (ui/v-text (fx+ (fx* row 16) col) (w1-cell-style tick row col)
                        (cat "C" (str col))) acc))))
 
 ;; Build one 9-cell HSTACK row for the W1 flex-layout workload.
@@ -143,19 +143,19 @@
   -> (list ui/VNode)
   (if (>= row 10)
     (reverse acc)
-    (w1-build-rows tick card (+ row 1)
-      (cons (w1-build-row tick (+ (* card 10) row)) acc))))
+    (w1-build-rows tick card (fx+ row 1)
+      (cons (w1-build-row tick (fx+ (fx* card 10) row)) acc))))
 
 ;; Build one W1 card: VSTACK of 10 rows keyed by card index.
 (def- w1-build-card ((tick i64) (card i64)) -> ui/VNode
-  (ui/v-vstack (+ 10000 card) (w1-card-style tick card)
+  (ui/v-vstack (fx+ 10000 card) (w1-card-style tick card)
                (w1-build-rows tick card 0 nil)))
 
 ;; Build all 5 W1 cards into one list via tail recursion.
 (def- w1-build-cards ((tick i64) (card i64) (acc (list ui/VNode))) -> (list ui/VNode)
   (if (>= card 5)
     (reverse acc)
-    (w1-build-cards tick (+ card 1) (cons (w1-build-card tick card) acc))))
+    (w1-build-cards tick (fx+ card 1) (cons (w1-build-card tick card) acc))))
 
 ;; W1 view: 1 BUTTON header bound to (AM_EV_TAP, handler 1) + 5 feed cards.
 (def- w1-view ((st BenchState)) -> ui/ViewTree
@@ -174,7 +174,7 @@
 
 ;; Helper `w2-key-at`.
 (def- w2-key-at ((tick i64) (grp i64) (idx i64)) -> i64
-  (+ (* grp 1000) (mod (+ idx tick) 100)))
+  (fx+ (fx* grp 1000) (fxmod (fx+ idx tick) 100)))
 
 ;; W2 per-row TEXT style: tick-independent so layout stays cheap.
 (def- w2-row-style () -> ui/Style
@@ -189,19 +189,19 @@
   -> (list ui/VNode)
   (if (>= n 100)
     (reverse acc)
-    (w2-build-children tick grp (+ n 1)
+    (w2-build-children tick grp (fx+ n 1)
       (cons (ui/v-text (w2-key-at tick grp n) (w2-row-style) (str n)) acc))))
 
 ;; Build one W2 inner VSTACK of 100 permuted children keyed by (grp, pos).
 (def- w2-build-stack ((tick i64) (grp i64)) -> ui/VNode
-  (ui/v-vstack (+ 10000 grp) (w2-stack-style)
+  (ui/v-vstack (fx+ 10000 grp) (w2-stack-style)
                (w2-build-children tick grp 0 nil)))
 
 ;; Build all 5 W2 inner VSTACKs into one list via tail recursion.
 (def- w2-build-stacks ((tick i64) (grp i64) (acc (list ui/VNode))) -> (list ui/VNode)
   (if (>= grp 5)
     (reverse acc)
-    (w2-build-stacks tick (+ grp 1) (cons (w2-build-stack tick grp) acc))))
+    (w2-build-stacks tick (fx+ grp 1) (cons (w2-build-stack tick grp) acc))))
 
 ;; W2 header BUTTON style: fills width, bound to tap handler 1.
 (def- w2-header-button-style () -> ui/Style
@@ -282,8 +282,8 @@
 (def- w5-build-msgs ((total i64) (n i64) (acc (list ui/VNode))) -> (list ui/VNode)
   (if (<= n 0)
     (reverse acc)
-    (let* ((off (- n 1))
-           (id (- total off)))
+    (let* ((off (fx- n 1))
+           (id (fx- total off)))
       (w5-build-msgs total off
         (cons (ui/v-text id (w5-msg-style) (cat "Msg #" (str id))) acc)))))
 
@@ -407,11 +407,11 @@
 
 ;; One FNV-1a multiply step on the split (hi32, lo32) state, mod 2^64.
 (def- fnv-mul-prime ((hi i64) (lo i64)) -> (pair i64 i64)
-  (let* ((prod-lo-full (* lo (FNV-PRIME-LO)))
+  (let* ((prod-lo-full (fx* lo (FNV-PRIME-LO)))
          (new-lo (fxand prod-lo-full (MASK32)))
-         (carry (/ prod-lo-full (SHIFT32)))
-         (hi-mix (+ (* hi (FNV-PRIME-LO)) (* lo (FNV-PRIME-HI))))
-         (new-hi (fxand (+ hi-mix carry) (MASK32))))
+         (carry (fx/ prod-lo-full (SHIFT32)))
+         (hi-mix (fx+ (fx* hi (FNV-PRIME-LO)) (fx* lo (FNV-PRIME-HI))))
+         (new-hi (fxand (fx+ hi-mix carry) (MASK32))))
     (cons new-hi new-lo)))
 
 ;; FNV-1a step: xor one byte into lo, then multiply by the FNV prime.
@@ -424,7 +424,7 @@
   (if (>= i n)
     (cons hi lo)
     (let ((step (fnv1a-step hi lo (at s i))))
-      (fnv1a-loop s (+ i 1) n (car step) (cdr step)))))
+      (fnv1a-loop s (fx+ i 1) n (car step) (cdr step)))))
 
 ;; Fold FNV-1a over all bytes of `s`, starting from accumulator `acc`.
 (def- fnv1a ((acc (pair i64 i64)) (s str)) -> (pair i64 i64)
@@ -436,13 +436,13 @@
 
 ;; Byte for one hex nibble (0..15 -> '0'..'9' | 'a'..'f').
 (def- hex-nib ((x i64)) -> i64
-  (if (< x 10) (+ 48 x) (+ 87 x)))
+  (if (< x 10) (fx+ 48 x) (fx+ 87 x)))
 
 ;; Convert one u32 to 8 hex nibbles (lowercase) into a prepended accumulator.
 (def- hex-u32-loop ((x i64) (shift i64) (acc (list i64))) -> str
   (if (> shift 28)
     (bytes-concat (map-byte acc nil))
-    (hex-u32-loop x (+ shift 4)
+    (hex-u32-loop x (fx+ shift 4)
       (cons (hex-nib (fxand (fxshr x shift) 15)) acc))))
 
 ;; Project each i64 byte into a 1-byte string (helper for fmt-hex-16).
@@ -516,7 +516,7 @@
 (def- run-once ((spec (app/AppSpec BenchState)) (wid str)
                 (warm i64) (samples i64) (list-id i64))
   -> RunRes !io
-  (let* ((total (+ warm samples))
+  (let* ((total (fx+ warm samples))
          (rt0 (app/app-init spec))
          (vp (vp-dims wid)))
     (run-loop rt0 wid 0 total warm samples (car vp) (cdr vp) list-id 0 0 0
@@ -543,13 +543,13 @@
                    ((= turn 0)
                     (mk-viewport-amev vep fseq 1 vp-w vp-h))
                    ((scroll-driven? wid)
-                    (mk-scroll-amev vep fseq lazy-node (* (* turn 11) 640)
+                    (mk-scroll-amev vep fseq lazy-node (fx* (fx* turn 11) 640)
                                     vp-h scroll-gen turn))
                    (t (mk-tap-amev vep fseq tap-node 1 turn))))
            (t0 (sys-time-ns))
            (sr (app/app-step rt amev))
            (t1 (sys-time-ns))
-           (step-ns (- t1 t0)))
+           (step-ns (fx- t1 t0)))
       (match sr
         ((res/Err e)
          (progn (error (cat "app-step failed turn=" (str turn) " rc=" (str e)))
@@ -586,8 +586,8 @@
                 (t2 (sys-time-ns))
                 (cr (app/app-commit rt1 tok))
                 (t3 (sys-time-ns))
-                (cns (- t3 t2))
-                (total-ns (+ step-ns cns)))
+                (cns (fx- t3 t2))
+                (total-ns (fx+ step-ns cns)))
            (match cr
              ((res/Err e)
               (progn (error (cat "app-commit failed turn=" (str turn) " rc=" (str e)))
@@ -597,10 +597,10 @@
               (let ((frames1
                       (if (> turn warm) (cons total-ns frames) frames))
                     (pb (len patch-bytes)))
-                (run-loop rt2 wid (+ turn 1) total warm samples vp-w vp-h
+                (run-loop rt2 wid (fx+ turn 1) total warm samples vp-w vp-h
                           list-id (car nw) (cdr nw) tap-node1
                           (car acc1) (cdr acc1) frames1 steady-ok1
-                          op-count pb (+ total-bytes pb)))))))))))
+                          op-count pb (fx+ total-bytes pb)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; List-based sort and quantile helpers.
@@ -627,12 +627,12 @@
   (cond
     ((null xs) 0)
     ((<= i 0) (car xs))
-    (t (list-at (cdr xs) (- i 1)))))
+    (t (list-at (cdr xs) (fx- i 1)))))
 
 ;; Return the ceil-based quantile (num/den) from a sorted list i64.
 (def- quantile-at ((sorted (list i64)) (num i64) (den i64)) -> i64
   (let ((n (len sorted)))
-    (if (= n 0) 0 (list-at sorted (mob-min (- n 1) (/ (* n num) den))))))
+    (if (= n 0) 0 (list-at sorted (mob-min (fx- n 1) (fx/ (fx* n num) den))))))
 
 ;; Minimum of two i64 values.
 (def- mob-min ((a i64) (b i64)) -> i64 (if (< a b) a b))
@@ -726,7 +726,7 @@
   (if (>= run runs)
     (reverse acc)
     (let ((r (run-once spec wid warm samples list-id)))
-      (run-all-runs spec wid warm samples runs list-id (cons r acc) (+ run 1)))))
+      (run-all-runs spec wid warm samples runs list-id (cons r acc) (fx+ run 1)))))
 
 ;; True iff every RunRes in `rs` has (trace-hi, trace-lo) equal to `want`.
 (def- all-match-trace ((rs (list RunRes)) (want (pair i64 i64)) (ok bool)) -> bool
@@ -757,5 +757,5 @@
     (reverse acc)
     (let* ((sorted (qs (runres-frames (car rs))))
            (n (len sorted))
-           (m (if (= n 0) 0 (list-at sorted (/ n 2)))))
+           (m (if (= n 0) 0 (list-at sorted (fx/ n 2)))))
       (collect-medians (cdr rs) (cons m acc)))))

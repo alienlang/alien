@@ -197,7 +197,7 @@
                  (cur1 (make-offlinecursor (offlinecursor-channel cur)
                                            (offlinecursor-last-seq cur)
                                            (offlinecursor-needs-resync cur)
-                                           (+ cseq 1))))
+                                           (fx+ cseq 1))))
              (match (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))
                ((res/Err e) (res/Err e))
                ((res/Ok t1)
@@ -231,7 +231,7 @@
       (cond
         ((offlinecursor-needs-resync cur) (res/Ok (cons tx nil)))
         ((<= server-seq last) (res/Ok (cons tx nil)))
-        ((> server-seq (+ last 1))
+        ((> server-seq (fx+ last 1))
          (match (offline-put-cursor tx (make-offlinecursor (offlinecursor-channel cur) last t
                                                            (offlinecursor-next-client-seq cur)))
            ((res/Err e) (res/Err e))
@@ -326,7 +326,7 @@
               (match (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))
                 ((res/Err e) (res/Err e))
                 ((res/Ok t1)
-                 (hydrate-ops-loop t1 rows (+ i 1) next (put seqs seq t) (put ids oid t)))))))))))
+                 (hydrate-ops-loop t1 rows (fx+ i 1) next (put seqs seq t) (put ids oid t)))))))))))
 
   ;; Return the staged cursor and outbox only if the whole snapshot is valid.
   (def- (hydrate-v1 v) ((tx st/DbTxn) (obj (map str v))) -> (res/Result st/DbTxn dbt/DbErr)

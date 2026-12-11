@@ -76,16 +76,16 @@
       (cond
         ((<= capped 0) 0)
         ((< idx 0) 0)
-        ((>= idx capped) (- capped 1))
+        ((>= idx capped) (fx- capped 1))
         (t idx))))
 
   ;; Return integer tenths-of-percent of the 8,333 us 120 Hz frame budget (e.g. 125 = 12.5%).
   (def devtools-frame-budget-x10 ((step-us i64)) -> i64
-    (if (<= step-us 0) 0 (/ (* step-us 1000) (DEV-BUDGET-120HZ-US))))
+    (if (<= step-us 0) 0 (fx/ (fx* step-us 1000) (DEV-BUDGET-120HZ-US))))
 
   ;; Lowercase hex nibble byte for JSON \u00XX control escapes.
   (def- hex-byte ((n i64)) -> i64
-    (if (< n 10) (+ 48 n) (+ 87 n)))
+    (if (< n 10) (fx+ 48 n) (fx+ 87 n)))
 
   ;; Join strings with separator in linear time via !strbuf (preserves empty elements).
   (def- join-sep-go ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
@@ -105,26 +105,26 @@
       (strbuf-to-str sb)
       (let ((b (byte txt i)))
         (cond
-          ((= b 34) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((= b 92) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\\")))
-          ((= b 60) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\u003c")))
-          ((= b 10) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\n")))
-          ((= b 13) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\r")))
-          ((= b 9) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((= b 34) (esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((= b 92) (esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((= b 60) (esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\u003c")))
+          ((= b 10) (esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((= b 13) (esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((= b 9) (esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\t")))
           ((< b 32)
            (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
                   ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxshr b 4))))
                   ((s3 !strbuf) (strbuf-push-byte! s2 (hex-byte (fxand b 15)))))
-             (esc-loop txt (+ i 1) n s3)))
-          ((and (= b 226) (< (+ i 2) n) (= (byte txt (+ i 1)) 128)
-                (or (= (byte txt (+ i 2)) 168) (= (byte txt (+ i 2)) 169)))
-           (esc-loop txt (+ i 3) n
-             (strbuf-push-str! sb (if (= (byte txt (+ i 2)) 168) "\\u2028" "\\u2029"))))
-          (t (esc-loop txt (+ i 1) n (strbuf-push-byte! sb b)))))))
+             (esc-loop txt (fx+ i 1) n s3)))
+          ((and (= b 226) (< (fx+ i 2) n) (= (byte txt (fx+ i 1)) 128)
+                (or (= (byte txt (fx+ i 2)) 168) (= (byte txt (fx+ i 2)) 169)))
+           (esc-loop txt (fx+ i 3) n
+             (strbuf-push-str! sb (if (= (byte txt (fx+ i 2)) 168) "\\u2028" "\\u2029"))))
+          (t (esc-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 
   ;; Escape arbitrary UTF-8 string for strict JSON string literal inclusion (inline <script> safe).
   (def devtools-json-escape ((txt str)) -> str
-    (esc-loop txt 0 (len txt) (strbuf-new (+ (len txt) 16))))
+    (esc-loop txt 0 (len txt) (strbuf-new (fx+ (len txt) 16))))
 
   ;; Escape string for Alien source string literals & single-line header comments (keeps '<' verbatim, blocks control breakouts).
   (def- aln-esc-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -132,13 +132,13 @@
       (strbuf-to-str sb)
       (let ((b (byte txt i)))
         (cond
-          ((= b 34) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((= b 92) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\\")))
-          ((= b 10) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\n")))
-          ((= b 13) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\r")))
-          ((= b 9) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\t")))
-          ((or (< b 32) (= b 127)) (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb 32)))
-          (t (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb b)))))))
+          ((= b 34) (aln-esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((= b 92) (aln-esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((= b 10) (aln-esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((= b 13) (aln-esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((= b 9) (aln-esc-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((or (< b 32) (= b 127)) (aln-esc-loop txt (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          (t (aln-esc-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 
   ;; Clamp widget nesting depth into [0, 64] to bound JSON and HTML indentation.
   (def- clamp-depth ((d i64)) -> i64
@@ -200,7 +200,7 @@
     (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
       (cat "[" (join-sep (reverse acc) ",") "]")
       (let ((t1 (car ts)))
-        (tape-json (cdr ts) (+ n 1)
+        (tape-json (cdr ts) (fx+ n 1)
                    (cons (cat "{\"turn\":" (str (devtapeturn-turn-idx t1))
                               ",\"ev\":" (str (devtapeturn-ev-kind t1))
                               ",\"node\":" (str (devtapeturn-node-id t1))
@@ -224,7 +224,7 @@
     (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
       (join-sep (reverse acc) "\n")
       (let ((t1 (car ts)))
-        (tape-turn-lines (cdr ts) (+ n 1)
+        (tape-turn-lines (cdr ts) (fx+ n 1)
                          (cons (cat "      (list " (str (devtapeturn-ev-kind t1)) " "
                                     (str (devtapeturn-node-id t1)) " "
                                     (str (devtapeturn-arg0 t1)) " "
@@ -234,7 +234,7 @@
 
   ;; Export recorded AmDevTape turns as a deterministic pure-Alien regression test snippet.
   (def devtools-export-tape-test ((app-name str) (turns (list DevTapeTurn))) -> str
-    (let ((safe-app (aln-esc-loop app-name 0 (len app-name) (strbuf-new (+ (len app-name) 8))))
+    (let ((safe-app (aln-esc-loop app-name 0 (len app-name) (strbuf-new (fx+ (len app-name) 8))))
           (body (if (null turns) "  nil" (cat "  (list\n" (tape-turn-lines turns 0 nil) ")"))))
       (cat ";;; Auto-exported AlienTouch AmDevTape regression test for " safe-app "\n"
            "(def tape-regression-turns () -> (list (list i64))\n"

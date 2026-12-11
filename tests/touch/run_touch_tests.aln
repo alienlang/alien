@@ -463,7 +463,10 @@
                      "ext/touch/android/src/main/java/com/alien/touch/AlienImageLruCache.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AlienImageUriValidator.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AlienInsetsTracker.java"
+                     "ext/touch/android/src/main/java/com/alien/touch/AlienNavTransition.java"
+                     "ext/touch/android/src/main/java/com/alien/touch/AlienViewBackend.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
+                     "ext/touch/android/sdk/java/com/alien/touch/sdk/TextMeasureCache.java"
                      "ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidWave3ImageLoader.java"
                      "tests/touch/wave3_loader_test/com/alien/touch/sdk/AndroidWave3ImageLoaderTest.java"))))
     (if (= lc 0)

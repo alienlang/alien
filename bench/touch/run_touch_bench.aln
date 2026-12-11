@@ -95,13 +95,13 @@
 ;; on presence and print clean [SKIP] markers for the missing arms.
 (def- run-preflight () -> Pre (!exec !fs-ro)
   (make-Pre
-    (sh/sys-which "clang")
-    (sh/sys-which "clang++")
-    (sh/sys-which "node")
+    (or (sh/sys-which "clang") (sh/which "clang"))
+    (or (sh/sys-which "clang++") (sh/which "clang++"))
+    (or (sh/sys-which "node") (sh/which "node"))
     (find-javac)
     (find-java)
-    (sh/sys-which "go")
-    (sh/sys-which "rustc")))
+    (or (sh/sys-which "go") (sh/which "go"))
+    (or (sh/sys-which "rustc") (sh/which "rustc"))))
 
 ;; Format one preflight line: `[OK] <name> -> <path>` or `[SKIP] <name>: not found`.
 (def- fmt-tool ((name str) (path (? str))) -> str
@@ -319,13 +319,14 @@
       (progn (print (cat "[arm] " label " " wid)) (at res 1))
       (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))))
 
-;; Invoke the 100% pure-Alien native bench driver for one workload.
-(def- arm-alien-native ((wid str) (warm str) (frames str) (runs str)
+;; Invoke the 100% pure-Alien -O2 native bench driver for one workload.
+(def- arm-alien-native ((native-bin (? str)) (wid str) (warm str) (frames str) (runs str)
                         (label str) (end-to-end bool))
   -> (? str) (!io !exec)
-  (let* ((argv (list "build/alien-run" "--lib-dir" "lib"
-                     "bench/touch/native_bench.aln" wid label
-                     warm frames runs))
+  (let* ((base (if (null native-bin)
+                 (list "build/alien-run" "--lib-dir" "lib" "bench/touch/native_bench.aln")
+                 (list native-bin)))
+         (argv (append base (list wid label warm frames runs)))
          (argv2 (argv-with-flag argv (if end-to-end "--end-to-end" nil)))
          (res (sh/exec-cmd argv2 nil)))
     (if (= (at res 0) 0)
@@ -1571,8 +1572,8 @@
 ;; GATED-ON (tool present) BUT FAILED (returned nil / non-zero exit) so the
 ;; top-level driver can fail-closed on any silently-dropped arm (Neon R2 H-2).
 (def- run-arms-for-wl ((pre Pre) (engine (? str)) (addon (? str))
-                       (aot-bins (list (pair str str))) (wl (vec str))
-                       (warm str) (runs str) (ambc str)
+                       (aot-bins (list (pair str str))) (native-bin (? str))
+                       (wl (vec str)) (warm str) (runs str) (ambc str)
                        (acc-pair (pair (list (vec str)) i64)))
   -> (pair (list (vec str)) i64) (!io !exec)
   (let* ((wid (at wl 0))
@@ -1599,7 +1600,7 @@
                                "alien-aot-release-e2e" "aot-vtable" t))
                  "alien-aot-release-e2e"))
          (acc5 (add-arm acc4 "yes" wid
-                 (arm-alien-native wid warm frames runs "alien-native" nil)
+                 (arm-alien-native native-bin wid warm frames runs "alien-native" nil)
                  "alien-native"))
          (node-ok (if (null (Pre-node pre)) nil "yes"))
          (acc6 (add-arm acc5 (and-both node-ok addon) wid
@@ -1670,26 +1671,27 @@
 ;; Drive every workload through every arm. Returns `(pair (list entries)
 ;; failed-arm-count)` with entries in top-to-bottom workload order (Neon R2 H-2).
 (def- run-all-arms ((pre Pre) (engine (? str)) (addon (? str))
-                    (aot-bins (list (pair str str)))
+                    (aot-bins (list (pair str str))) (native-bin (? str))
                     (wls (list (vec str))) (ambc-base str)
                     (warm str) (runs str))
   -> (pair (list (vec str)) i64) (!io !exec)
-  (let ((rv (run-wls pre engine addon aot-bins wls ambc-base warm runs
+  (let ((rv (run-wls pre engine addon aot-bins native-bin wls ambc-base warm runs
                      (cons nil 0))))
     (cons (reverse (car rv)) (cdr rv))))
 
 ;; Per-workload fold over the arm list, threading (entries . failed-arms).
 (def- run-wls ((pre Pre) (engine (? str)) (addon (? str))
-               (aot-bins (list (pair str str))) (wls (list (vec str)))
-               (ambc-base str) (warm str) (runs str)
+               (aot-bins (list (pair str str))) (native-bin (? str))
+               (wls (list (vec str))) (ambc-base str)
+               (warm str) (runs str)
                (acc-pair (pair (list (vec str)) i64)))
   -> (pair (list (vec str)) i64) (!io !exec)
   (if (null wls)
     acc-pair
     (let* ((wl (car wls))
            (ambc (cat ambc-base "/" (at wl 0) ".ambc")))
-      (run-wls pre engine addon aot-bins (cdr wls) ambc-base warm runs
-        (run-arms-for-wl pre engine addon aot-bins wl warm runs ambc acc-pair)))))
+      (run-wls pre engine addon aot-bins native-bin (cdr wls) ambc-base warm runs
+        (run-arms-for-wl pre engine addon aot-bins native-bin wl warm runs ambc acc-pair)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Hash-parity verification
@@ -1919,9 +1921,12 @@
                          (str (len wls)) " workloads: ambc + aot_c emitted")))
          (engine (build-bench-engine pre out-dir))
          (aot-bins (build-all-aot-bins pre out-dir wls))
+         (native-bin-path (cat out-dir "/native-bench"))
+         (native-bin (if (prebuild-tool "bench/touch/native_bench.aln" native-bin-path)
+                       native-bin-path nil))
          (addon (build-napi-addon pre out-dir))
          (reload-iter (build-reload-iter pre out-dir))
-         (arm-pair (run-all-arms pre engine addon aot-bins wls out-dir
+         (arm-pair (run-all-arms pre engine addon aot-bins native-bin wls out-dir
                                  warm runs-s))
          (arm-triples (car arm-pair))
          (failed-arms (cdr arm-pair))

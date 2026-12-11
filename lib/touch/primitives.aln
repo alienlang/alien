@@ -57,25 +57,25 @@
   ;; Exact content height includes the final partial row but no trailing gap.
   (def grid-height ((g Grid)) -> i64
     (let ((n (Grid-count g)) (c (Grid-columns g)))
-      (if (= n 0) 0 (+ (Grid-cell-height g) (* (/ (- n 1) c) (+ (Grid-cell-height g) (Grid-y-gap g)))))))
+      (if (= n 0) 0 (fx+ (Grid-cell-height g) (fx* (fx/ (fx- n 1) c) (fx+ (Grid-cell-height g) (Grid-y-gap g)))))))
 
   ;; Resolve an index without reading any layout cache, or nil outside the grid.
   (def grid-item ((g Grid) (i i64)) -> (? ItemRect)
     (if (or (< i 0) (>= i (Grid-count g))) nil
-      (let* ((row (/ i (Grid-columns g))) (col (fxmod i (Grid-columns g))))
-        (make-ItemRect row col (* col (+ (Grid-width g) (Grid-x-gap g)))
-                       (* row (+ (Grid-cell-height g) (Grid-y-gap g))) (Grid-width g) (Grid-cell-height g)))))
+      (let* ((row (fx/ i (Grid-columns g))) (col (fxmod i (Grid-columns g))))
+        (make-ItemRect row col (fx* col (fx+ (Grid-width g) (Grid-x-gap g)))
+                       (fx* row (fx+ (Grid-cell-height g) (Grid-y-gap g))) (Grid-width g) (Grid-cell-height g)))))
 
   ;; Window whole rows intersecting the vertically overscanned viewport, excluding gaps.
   (def grid-window ((g Grid) (y i64) (height i64) (overscan i64)) -> Range
     (if (<= height 0) (make-Range 0 0)
-      (let* ((pad (extent overscan)) (lo (- (scroll y) pad)) (hi (+ (scroll y) (extent height) pad))
-             (step (+ (Grid-cell-height g) (Grid-y-gap g))) (c (Grid-columns g)) (n (Grid-count g))
-             (first (if (< lo 0) 0 (/ (+ lo (Grid-y-gap g)) step)))
-             (end (if (<= hi 0) 0 (+ 1 (/ (- hi 1) step))))
+      (let* ((pad (extent overscan)) (lo (fx- (scroll y) pad)) (hi (fx+ (fx+ (scroll y) (extent height)) pad))
+             (step (fx+ (Grid-cell-height g) (Grid-y-gap g))) (c (Grid-columns g)) (n (Grid-count g))
+             (first (if (< lo 0) 0 (fx/ (fx+ lo (Grid-y-gap g)) step)))
+             (end (if (<= hi 0) 0 (fx+ 1 (fx/ (fx- hi 1) step))))
              ;; Clamp row indices before multiplication, even for a distant scroll position.
-             (rows (+ 1 (/ (max2 0 (- n 1)) c))))
-        (make-Range (min2 n (* c (min2 rows first))) (min2 n (* c (min2 rows end)))))))
+             (rows (fx+ 1 (fx/ (max2 0 (fx- n 1)) c))))
+        (make-Range (min2 n (fx* c (min2 rows first))) (min2 n (fx* c (min2 rows end)))))))
 
   ;; Each item stores (column, row, top, bottom, prefix-max-bottom). Column windows use a second,
   ;; compact column-major index; starts holds the offsets of its contiguous column slices.
@@ -84,14 +84,14 @@
 
   ;; Column heap entries are (next-top, column, row); ties go to the leftmost column.
   (def- heap-write ((heap !i64-vec) (i i64) (y i64) (c i64) (row i64)) -> !i64-vec
-    (let* ((off (* i 3))
+    (let* ((off (fx* i 3))
            ((a !i64-vec) (i64-vec-set heap off y))
-           ((b !i64-vec) (i64-vec-set a (+ off 1) c)))
-      (i64-vec-set b (+ off 2) row)))
+           ((b !i64-vec) (i64-vec-set a (fx+ off 1) c)))
+      (i64-vec-set b (fx+ off 2) row)))
 
   ;; Initially all columns are empty and ID order already satisfies the heap invariant.
   (def- heap-init ((i i64) (n i64) (heap !i64-vec)) -> !i64-vec
-    (if (= i n) heap (heap-init (+ i 1) n (heap-write heap i 0 i 0))))
+    (if (= i n) heap (heap-init (fx+ i 1) n (heap-write heap i 0 i 0))))
 
   ;; Compare the heap key without packing coordinates or losing tie precision.
   (def- column-before? ((ay i64) (ac i64) (by i64) (bc i64)) -> bool
@@ -99,12 +99,12 @@
 
   ;; The only changed key increased; sift it down from the root in O(log columns).
   (def- heap-drop ((heap !i64-vec) (i i64) (n i64) (y i64) (c i64) (row i64)) -> !i64-vec
-    (let ((left (+ (* i 2) 1)))
+    (let ((left (fx+ (fx* i 2) 1)))
       (if (>= left n) (heap-write heap i y c row)
-        (let* ((right (+ left 1)) (a (* left 3)) (b (* right 3))
-               (child (if (and (< right n) (column-before? (at heap b) (at heap (+ b 1))
-                                                          (at heap a) (at heap (+ a 1)))) right left))
-               (off (* child 3)) (cy (at heap off)) (cc (at heap (+ off 1))) (cr (at heap (+ off 2))))
+        (let* ((right (fx+ left 1)) (a (fx* left 3)) (b (fx* right 3))
+               (child (if (and (< right n) (column-before? (at heap b) (at heap (fx+ b 1))
+                                                          (at heap a) (at heap (fx+ a 1)))) right left))
+               (off (fx* child 3)) (cy (at heap off)) (cc (at heap (fx+ off 1))) (cr (at heap (fx+ off 2))))
           (if (column-before? cy cc y c)
             (heap-drop (heap-write heap i cy cc cr) child n y c row)
             (heap-write heap i y c row))))))
@@ -114,41 +114,41 @@
                (heap !i64-vec) (items !i64-vec)) -> i64-vec
     (if (= i n) items
       (let* ((y (at heap 0)) (c (at heap 1)) (row (at heap 2))
-             (bottom (+ y (max2 1 (extent (at hs i))))) (peak (max2 highest bottom)) (o (* i 5))
-             ((next !i64-vec) (heap-drop heap 0 columns (+ bottom gap) c (+ row 1)))
+             (bottom (fx+ y (max2 1 (extent (at hs i))))) (peak (max2 highest bottom)) (o (fx* i 5))
+             ((next !i64-vec) (heap-drop heap 0 columns (fx+ bottom gap) c (fx+ row 1)))
              ((a !i64-vec) (i64-vec-set items o c))
-             ((b !i64-vec) (i64-vec-set a (+ o 1) row))
-             ((d !i64-vec) (i64-vec-set b (+ o 2) y))
-             ((e !i64-vec) (i64-vec-set d (+ o 3) bottom))
-             ((f !i64-vec) (i64-vec-set e (+ o 4) peak)))
-        (place hs (+ i 1) n columns gap peak next f))))
+             ((b !i64-vec) (i64-vec-set a (fx+ o 1) row))
+             ((d !i64-vec) (i64-vec-set b (fx+ o 2) y))
+             ((e !i64-vec) (i64-vec-set d (fx+ o 3) bottom))
+             ((f !i64-vec) (i64-vec-set e (fx+ o 4) peak)))
+        (place hs (fx+ i 1) n columns gap peak next f))))
 
   ;; Count column membership for the compact index, including empty columns.
   (def- count-columns ((items i64-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
     (if (= i n) out
-      (let* ((c (at items (* i 5))) (v (+ 1 (at out c))))
-        (count-columns items (+ i 1) n (i64-vec-set out c v)))))
+      (let* ((c (at items (fx* i 5))) (v (fx+ 1 (at out c))))
+        (count-columns items (fx+ i 1) n (i64-vec-set out c v)))))
 
   ;; Use prefix sums to partition the column-major index.
   (def- column-starts ((counts i64-vec) (i i64) (n i64) (pos i64) (out !i64-vec)) -> i64-vec
     (if (= i n) (i64-vec-set out i pos)
-      (column-starts counts (+ i 1) n (+ pos (at counts i)) (i64-vec-set out i pos))))
+      (column-starts counts (fx+ i 1) n (fx+ pos (at counts i)) (i64-vec-set out i pos))))
 
   ;; Map column-local ordinal back to the original item index in O(1).
   (def- column-indices ((items i64-vec) (starts i64-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
     (if (= i n) out
-      (let* ((o (* i 5)) (c (at items o)) (row (at items (+ o 1))))
-        (column-indices items starts (+ i 1) n (i64-vec-set out (+ (at starts c) row) i)))))
+      (let* ((o (fx* i 5)) (c (at items o)) (row (at items (fx+ o 1))))
+        (column-indices items starts (fx+ i 1) n (i64-vec-set out (fx+ (at starts c) row) i)))))
 
   ;; Build once in O(items × log(columns + 1)), with O(items) storage. Scroll never rebuilds it.
   (def masonry ((heights i64-vec) (columns i64) (width i64) (x-gap i64) (y-gap i64)) -> Masonry
     (let* ((n (min2 (len heights) 16777216)) (c (clamp columns 1 (max2 1 n)))
-           ((heap !i64-vec) (heap-init 0 c (i64-vec-make (* c 3) 0)))
-           (items (place heights 0 n c (extent y-gap) 0 heap (i64-vec-make (* n 5) 0)))
+           ((heap !i64-vec) (heap-init 0 c (i64-vec-make (fx* c 3) 0)))
+           (items (place heights 0 n c (extent y-gap) 0 heap (i64-vec-make (fx* n 5) 0)))
            (counts (count-columns items 0 n (i64-vec-make c 0)))
-           (starts (column-starts counts 0 c 0 (i64-vec-make (+ c 1) 0))))
+           (starts (column-starts counts 0 c 0 (i64-vec-make (fx+ c 1) 0))))
       (make-Masonry n c (max2 1 (extent width)) (extent x-gap)
-        (if (= n 0) 0 (at items (- (* n 5) 1))) items starts
+        (if (= n 0) 0 (at items (fx- (fx* n 5) 1))) items starts
         (column-indices items starts 0 n (i64-vec-make n 0)))))
 
   ;; Retrieve content height without walking column tails.
@@ -157,39 +157,39 @@
   ;; Resolve one waterfall item in constant time, or nil outside the layout.
   (def masonry-item ((m Masonry) (i i64)) -> (? ItemRect)
     (if (or (< i 0) (>= i (Masonry-count m))) nil
-      (let* ((items (Masonry-items m)) (o (* i 5)) (c (at items o)) (y (at items (+ o 2))))
-        (make-ItemRect (at items (+ o 1)) c (* c (+ (Masonry-width m) (Masonry-x-gap m))) y
-                       (Masonry-width m) (- (at items (+ o 3)) y)))))
+      (let* ((items (Masonry-items m)) (o (fx* i 5)) (c (at items o)) (y (at items (fx+ o 2))))
+        (make-ItemRect (at items (fx+ o 1)) c (fx* c (fx+ (Masonry-width m) (Masonry-x-gap m))) y
+                       (Masonry-width m) (fx- (at items (fx+ o 3)) y)))))
 
   ;; Upper bound on a monotone field. A column search dereferences its index slice.
   (def- masonry-search ((m Masonry) (lo i64) (hi i64) (field i64) (key i64) (by-column bool)) -> i64
     (if (>= lo hi) lo
-      (let* ((mid (+ lo (/ (- hi lo) 2))) (i (if by-column (at (Masonry-indices m) mid) mid))
-             (v (at (Masonry-items m) (+ (* i 5) field))))
-        (if (<= v key) (masonry-search m (+ mid 1) hi field key by-column)
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2))) (i (if by-column (at (Masonry-indices m) mid) mid))
+             (v (at (Masonry-items m) (fx+ (fx* i 5) field))))
+        (if (<= v key) (masonry-search m (fx+ mid 1) hi field key by-column)
           (masonry-search m lo mid field key by-column)))))
 
   ;; O(log items) enclosing range. An earlier tall item can enclose offscreen items in other columns.
   ;; For exact visibility without scanning that envelope, use masonry-column-window on each column.
   (def masonry-window ((m Masonry) (y i64) (height i64) (overscan i64)) -> Range
     (if (<= height 0) (make-Range 0 0)
-      (let* ((pad (extent overscan)) (lo (- (scroll y) pad)) (hi (+ (scroll y) (extent height) pad))
-             (n (Masonry-count m)) (end (masonry-search m 0 n 2 (- hi 1) nil)))
+      (let* ((pad (extent overscan)) (lo (fx- (scroll y) pad)) (hi (fx+ (fx+ (scroll y) (extent height)) pad))
+             (n (Masonry-count m)) (end (masonry-search m 0 n 2 (fx- hi 1) nil)))
         (make-Range (masonry-search m 0 end 4 lo nil) end))))
 
   ;; O(log items-in-column) exact visible range, in column-local ordinals.
   (def masonry-column-window ((m Masonry) (column i64) (y i64) (height i64) (overscan i64)) -> Range
     (if (or (<= height 0) (< column 0) (>= column (Masonry-columns m))) (make-Range 0 0)
-      (let* ((starts (Masonry-starts m)) (start (at starts column)) (stop (at starts (+ column 1)))
-             (pad (extent overscan)) (lo (- (scroll y) pad)) (hi (+ (scroll y) (extent height) pad))
-             (end (masonry-search m start stop 2 (- hi 1) t)))
-        (make-Range (- (masonry-search m start end 3 lo t) start) (- end start)))))
+      (let* ((starts (Masonry-starts m)) (start (at starts column)) (stop (at starts (fx+ column 1)))
+             (pad (extent overscan)) (lo (fx- (scroll y) pad)) (hi (fx+ (fx+ (scroll y) (extent height)) pad))
+             (end (masonry-search m start stop 2 (fx- hi 1) t)))
+        (make-Range (fx- (masonry-search m start end 3 lo t) start) (fx- end start)))))
 
   ;; Translate an ordinal from a column window to a data-source index; -1 for bad coordinates.
   (def masonry-column-index ((m Masonry) (column i64) (row i64)) -> i64
     (if (or (< column 0) (>= column (Masonry-columns m)) (< row 0)) -1
-      (let* ((s (Masonry-starts m)) (base (at s column)) (count (- (at s (+ column 1)) base)))
-        (if (>= row count) -1 (at (Masonry-indices m) (+ base row))))))
+      (let* ((s (Masonry-starts m)) (base (at s column)) (count (fx- (at s (fx+ column 1)) base)))
+        (if (>= row count) -1 (at (Masonry-indices m) (fx+ base row))))))
 
   ;; Input headers are sorted by content offset. Equal starts select the later entry.
   (struct Section (id i64) (top-q4 i64) (height-q4 i64))
@@ -200,18 +200,18 @@
   ;; Find the first section strictly after the viewport origin.
   (def- section-end ((xs (vec Section)) (y i64) (lo i64) (hi i64)) -> i64
     (if (>= lo hi) lo
-      (let ((mid (+ lo (/ (- hi lo) 2))))
-        (if (<= (Section-top-q4 (at xs mid)) y) (section-end xs y (+ mid 1) hi)
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (if (<= (Section-top-q4 (at xs mid)) y) (section-end xs y (fx+ mid 1) hi)
           (section-end xs y lo mid)))))
 
   ;; Pin the active header at zero until the next header pushes its bottom out of the way.
   (def sticky-header ((xs (vec Section)) (y i64)) -> (? PinnedHeader)
     (let ((i (section-end xs y 0 (len xs))))
       (if (= i 0) nil
-        (let* ((current (at xs (- i 1))) (h (extent (Section-height-q4 current)))
+        (let* ((current (at xs (fx- i 1))) (h (extent (Section-height-q4 current)))
                (push (if (= i (len xs)) 0
-                       (let ((distance (- (Section-top-q4 (at xs i)) y)))
-                         (if (>= distance h) 0 (- distance h))))))
+                       (let ((distance (fx- (Section-top-q4 (at xs i)) y)))
+                         (if (>= distance h) 0 (fx- distance h))))))
           (make-PinnedHeader (Section-id current) push)))))
 
   ;; Attributed runs are retained by the caller; line ranges address their concatenated UTF-8 bytes.
@@ -234,10 +234,10 @@
   (def- text-source ((spans (list TextSpan)) (pos i64) (buf !strbuf) (runs (list Run)))
     -> (res/Result (pair str (list Run)) str)
     (if (null spans) (res/Ok (cons (strbuf-to-str buf) (reverse runs)))
-      (let* ((s (car spans)) (txt (TextSpan-text s)) (n (len txt)) (end (+ pos n))
+      (let* ((s (car spans)) (txt (TextSpan-text s)) (n (len txt)) (end (fx+ pos n))
              (em (clamp (TextSpan-font-size-q4 s) 1 65536))
-             (extra (+ (if (TextSpan-bold s) (/ (+ em 15) 16) 0)
-                       (if (TextSpan-italic s) (/ (+ em 31) 32) 0))))
+             (extra (fx+ (if (TextSpan-bold s) (fx/ (fx+ em 15) 16) 0)
+                       (if (TextSpan-italic s) (fx/ (fx+ em 31) 32) 0))))
         (cond
           ((= n 0) (text-source (cdr spans) pos buf runs))
           ((> end (utf/max-bytes)) (res/Err "touch text exceeds 64 MiB"))
@@ -262,17 +262,17 @@
   ;; Approximate one glyph. Tabs are four narrow spaces, wide/emoji scalars one em.
   (def- advance ((cp i64) (em i64) (extra i64)) -> i64
     (let ((cols (cond ((= cp 9) 4) ((and (>= cp 127462) (<= cp 127487)) 2) (t (uc/cp-width cp)))))
-      (if (<= cols 0) 0 (+ (/ (+ (* cols em) 1) 2) extra))))
+      (if (<= cols 0) 0 (fx+ (fx/ (fx+ (fx* cols em) 1) 2) extra))))
 
   ;; Fold the full grapheme, counting joined emoji once and keeping the tallest intersecting style.
   (def- cluster-metrics ((s str) (i i64) (end i64) (runs (list Run)) (emoji-base bool)
                          (width i64) (height i64)) -> (pair (list Run) (pair i64 i64))
     (if (>= i end) (cons runs (cons width height))
       (let* ((rs (run-at runs i)) (run (car rs)) (em (Run-em run)) (d (utf/dec s i end))
-             (cp (fxshr d 3)) (w (if (and emoji-base (= cp 65039)) (+ em (Run-extra run))
+             (cp (fxshr d 3)) (w (if (and emoji-base (= cp 65039)) (fx+ em (Run-extra run))
                                     (advance cp em (Run-extra run)))))
-        (cluster-metrics s (+ i (fxand d 7)) end rs emoji-base (max2 width w)
-                         (max2 height (/ (+ (* em 5) 3) 4))))))
+        (cluster-metrics s (fx+ i (fxand d 7)) end rs emoji-base (max2 width w)
+                         (max2 height (fx/ (fx+ (fx* em 5) 3) 4))))))
 
   ;; Consume Unicode word boundaries up to the current grapheme position.
   (def- words-at ((words (list i64)) (i i64)) -> (list i64)
@@ -322,7 +322,7 @@
   (def- fit-line ((xs (list TextCluster)) (limit i64) (raw i64) (raw-h i64) (seen bool)
                   (fit Fit) (checkpoint (? Fit))) -> Fit
     (if (null xs) (fit-continue fit nil)
-      (let* ((c (car xs)) (kind (TextCluster-kind c)) (width (+ raw (TextCluster-width c)))
+      (let* ((c (car xs)) (kind (TextCluster-kind c)) (width (fx+ raw (TextCluster-width c)))
              (h (max2 raw-h (TextCluster-height c)))
              (break (if (and seen (TextCluster-break-before c)) (fit-continue fit xs) checkpoint)))
         (cond
@@ -339,7 +339,7 @@
   ;; Refit a prefix of the final line with space reserved for the ellipsis, without trimming mid-grapheme.
   (def- ellipsis-fit ((xs (list TextCluster)) (end i64) (limit i64) (w i64) (h i64) (fit Fit)) -> Fit
     (if (null xs) fit
-      (let* ((c (car xs)) (width (+ w (TextCluster-width c))) (height (max2 h (TextCluster-height c))))
+      (let* ((c (car xs)) (width (fx+ w (TextCluster-width c))) (height (max2 h (TextCluster-height c))))
         (if (or (> (TextCluster-end c) end) (> width limit) (= (TextCluster-kind c) 2)) fit
           (ellipsis-fit (cdr xs) end limit width height
             (if (= (TextCluster-kind c) 1) fit (make-Fit (TextCluster-end c) width height nil nil)))))))
@@ -352,17 +352,17 @@
              (start (TextCluster-start c)) (base (TextCluster-height c))
              (fit (fit-line head limit 0 0 nil (make-Fit start 0 base nil nil) nil))
              (next (Fit-next fit)) (tail (Fit-break-tail fit)) (more (or (not (null next)) (not (null tail))))
-             (cut (and (= (+ n 1) max-lines) more)) (ew (TextCluster-ellipsis-width c))
+             (cut (and (= (fx+ n 1) max-lines) more)) (ew (TextCluster-ellipsis-width c))
              (dots (and cut (<= ew limit)))
-             (part (if dots (ellipsis-fit head (Fit-end fit) (- limit ew) 0 0 (make-Fit start 0 0 nil nil)) fit))
-             (lw (+ (Fit-width part) (if dots ew 0))) (lh (if dots (max2 base (Fit-height part)) (Fit-height part)))
+             (part (if dots (ellipsis-fit head (Fit-end fit) (fx- limit ew) 0 0 (make-Fit start 0 0 nil nil)) fit))
+             (lw (fx+ (Fit-width part) (if dots ew 0))) (lh (if dots (max2 base (Fit-height part)) (Fit-height part)))
              (line (make-TextLine start (Fit-end part) lw lh dots))
-             (lines (cons line acc)) (width (max2 w lw)) (height (+ h lh)) (count (+ n 1)))
+             (lines (cons line acc)) (width (max2 w lw)) (height (fx+ h lh)) (count (fx+ n 1)))
         (cond
           (cut (make-TextMeasure width height count t (reverse lines)))
           ((and (null next) (not (null tail)))
            (let ((end (TextCluster-end tail)) (blank (TextCluster-height tail)))
-             (make-TextMeasure width (+ height blank) (+ count 1) nil
+             (make-TextMeasure width (fx+ height blank) (fx+ count 1) nil
                (reverse (cons (make-TextLine end end 0 blank nil) lines)))))
           (t (measure-lines next limit max-lines count width height lines))))))
 
@@ -504,13 +504,13 @@
 
   ;; Split a contiguous prefix so ties retain author order across the merge.
   (def- a11y-split ((xs (list A11yNode)) (n i64) (acc (list A11yNode))) -> (pair (list A11yNode) (list A11yNode))
-    (if (= n 0) (cons (reverse acc) xs) (a11y-split (cdr xs) (- n 1) (cons (car xs) acc))))
+    (if (= n 0) (cons (reverse acc) xs) (a11y-split (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Sort siblings in O(k log k), never reordering children across semantic groups.
   (def- a11y-sort ((xs (list A11yNode)) (n i64)) -> (list A11yNode)
     (if (<= n 1) xs
-      (let* ((mid (/ n 2)) (parts (a11y-split xs mid nil)))
-        (a11y-merge (a11y-sort (car parts) mid) (a11y-sort (cdr parts) (- n mid)) nil))))
+      (let* ((mid (fx/ n 2)) (parts (a11y-split xs mid nil)))
+        (a11y-merge (a11y-sort (car parts) mid) (a11y-sort (cdr parts) (fx- n mid)) nil))))
 
   ;; Select the first (topmost) visible trap, preferring nested overlays within that branch.
   (def- find-trap ((xs (list A11yNode))) -> (? A11yNode)
@@ -546,7 +546,7 @@
     (if (>= i end) t
       (let* ((d (utf/dec s i end)) (cp (fxshr d 3)))
         (and (>= d 0) (or (not (= (cluster-kind cp) 0)) (glue? cp) (uc/default-ignorable? cp))
-             (blank-label? s (+ i (fxand d 7)) end)))))
+             (blank-label? s (fx+ i (fxand d 7)) end)))))
 
   ;; Accumulate individual label, role, mobile target size, and modal containment failures.
   (def- lint-node ((n A11yNode) (issues (list A11yIssue))) -> (list A11yIssue)
@@ -570,7 +570,7 @@
           (let* ((modal (A11yNode-modal n)) (prev (if modal 0 level)) (rank (A11yNode-heading-level n))
                  (heading (eq (A11yNode-role n) 'heading)) (valid (and heading (>= rank 1) (<= rank 6)))
                  (a (lint-node n issues))
-                 (b (if (and (or heading (not (= rank 0))) (or (not valid) (> rank (+ prev 1))))
+                 (b (if (and (or heading (not (= rank 0))) (or (not valid) (> rank (fx+ prev 1))))
                       (cons (make-A11yIssue (A11yNode-id n) 'heading-hierarchy) a) a))
                  (kids (A11yNode-children n))
                  (next (lint-go (a11y-sort kids (len kids)) (if valid rank prev) b)))

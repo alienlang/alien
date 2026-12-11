@@ -119,8 +119,17 @@ public final class BackendReuseTest extends Instrumentation {
         check(text.getTag() == null && text.isEnabled() && text.getAlpha() == 1f
             && text.getRotation() == 0f && text.getScaleX() == 1f && text.getScaleY() == 1f
             && !text.isPivotSet(), "restore common defaults and implicit pivot");
+        /* Lazy-pivot verification: untransformed view never pins an explicit pivot on setFrame;
+         * activating scale/rotate AFTER setFrame lazily centers the pivot on demand. */
+        backend.setFrame(2, 0, 0, 320, 160);
+        check(!text.isPivotSet(), "lazy-pivot skips explicit setPivot on untransformed view");
+        backend.setPropInt(2, AmProtocol.PROP_SCALE_Q8, 512);
+        check(text.isPivotSet(), "lazy-pivot materializes explicit pivot when scale activates");
+        checkPivot(text);
         backend.destroyView(2);
         backend.destroyView(3);
+        backend.onTrimMemory(15);
+        backend.onTrimMemory(40);
     }
 
     private void checkPivot(View view) {
