@@ -64,7 +64,7 @@
 
   <script type="module">
     import {
-      AlienGameHost, encodeAgmpShareUrl, decodeAgmpFromLocation,
+      AlienGameHost, FramePacer, encodeAgmpShareUrl, decodeAgmpFromLocation,
       encodeReplayShareUrl, decodeReplayFromLocation
     } from '../assets/alien_game_host.mjs';
     import { AlienAudioRtEngine } from '../assets/game_audio.mjs';
@@ -96,6 +96,7 @@
     const audio = new AlienAudioRtEngine();
     audio.muted = true;
     const store = new AlienGameStore('alien_games_hyperion_3d');
+    const pacer = new FramePacer(120);
     const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640, bloom: true, bloomStrength: 0.88 });
     host.audio.muted = true;
     glPill.textContent = host.renderer?.usingWebGL2 ? 'WebGL2 3D' : 'Canvas2D';
@@ -272,11 +273,11 @@
         }, 900);
       }
 
-      let lastTs = performance.now(), fpsF = 0, fpsA = 0;
+      let lastTs = performance.now(), fpsA = 0;
       async function frame(now) {
-        const dtMs = Math.min(100, Math.max(0, now - lastTs)); lastTs = now;
-        fpsF++; fpsA += dtMs;
-        if (fpsA >= 500) { fpsPill.textContent = `${Math.round((fpsF * 1000) / fpsA)} FPS`; fpsF = 0; fpsA = 0; }
+        const dtMs = pacer.tick(now) || Math.min(100, Math.max(0, now - lastTs)); lastTs = now;
+        fpsA += dtMs;
+        if (fpsA >= 500) { fpsPill.textContent = pacer.formatBadge(); fpsA = 0; }
         const dtUs = Math.round(dtMs * 1000);
         if (recordedInputs.length < 3600) recordedInputs.push([keysDown, keysPressed, ptrX, ptrY, dtUs]);
         const ovr = pendingAgov; pendingAgov = null;
