@@ -602,7 +602,8 @@ public actor AlienDB {
         )
     }
 
-    /// Open an existing database with R2 options (mmap override and optional pre-replay OP-OPEN-DEFS SearchDefs).
+    /// Open an existing database with R2 options (mmap override, openVerify, segFormat, and pre-replay SearchDefs)
+    /// via the versioned `adm_db_open_with_opts2` ABI. A corrupt open after downgrade must never trigger recreation.
     public func open(name: String, options: AlienDBOpenOptions) async throws -> AlienDBOpenResult {
         let s = try ensureShell()
         guard handle == nil else { throw AlienDBError.locked }
@@ -614,23 +615,31 @@ public actor AlienDB {
         var outDegraded: Int32 = 0
         let status: Int32 = name.withCString { cName in
             if openDefsBytes.isEmpty {
-                var cOpts = AdmOpenOpts(
+                var cOpts = AdmOpenOptsV2(
+                    struct_size: UInt32(MemoryLayout<AdmOpenOptsV2>.size),
+                    abi_version: UInt32(ADM_OPEN_OPTS_V2_VERSION),
                     require_writable: options.requireWritable ? 1 : 0,
                     mmap_override: options.mmapOverride.rawValue,
                     open_defs_mv: nil,
-                    open_defs_mv_len: 0
+                    open_defs_mv_len: 0,
+                    open_verify: options.openVerify.rawValue,
+                    seg_format_override: options.segFormat.rawValue
                 )
-                return adm_db_open_with_opts(s, cName, &cOpts, &newHandle, &outWritable, &outDegraded)
+                return adm_db_open_with_opts2(s, cName, &cOpts, &newHandle, &outWritable, &outDegraded)
             }
             return openDefsBytes.withUnsafeBytes { defsPtr in
                 let base = defsPtr.bindMemory(to: UInt8.self).baseAddress
-                var cOpts = AdmOpenOpts(
+                var cOpts = AdmOpenOptsV2(
+                    struct_size: UInt32(MemoryLayout<AdmOpenOptsV2>.size),
+                    abi_version: UInt32(ADM_OPEN_OPTS_V2_VERSION),
                     require_writable: options.requireWritable ? 1 : 0,
                     mmap_override: options.mmapOverride.rawValue,
                     open_defs_mv: base,
-                    open_defs_mv_len: openDefsBytes.count
+                    open_defs_mv_len: openDefsBytes.count,
+                    open_verify: options.openVerify.rawValue,
+                    seg_format_override: options.segFormat.rawValue
                 )
-                return adm_db_open_with_opts(s, cName, &cOpts, &newHandle, &outWritable, &outDegraded)
+                return adm_db_open_with_opts2(s, cName, &cOpts, &newHandle, &outWritable, &outDegraded)
             }
         }
         try AlienDBError.throwIfError(status)
@@ -655,6 +664,19 @@ public actor AlienDB {
             durabilityDegraded: outDegraded != 0,
             manifestGeneration: outGen
         )
+    }
+
+    /// Atomically change the runtime ADMS checkpoint segment format (`.v1` or `.v2`) on the open handle
+    /// via `adm_db_set_seg_format`. Rejects `.defaultFormat` with `AlienDBError.badArg`.
+    public func setSegFormat(_ segFormat: AlienDBSegFormat) async throws {
+        guard segFormat == .v1 || segFormat == .v2 else {
+            throw AlienDBError.badArg
+        }
+        guard let h = handle else {
+            throw AlienDBError.notOpen
+        }
+        let status = adm_db_set_seg_format(h, segFormat.rawValue)
+        try AlienDBError.throwIfError(status)
     }
 
     /// Create a new ADME v1 sealed database under the private container root.

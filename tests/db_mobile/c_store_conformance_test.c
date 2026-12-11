@@ -845,7 +845,7 @@ static int64_t mock_serve_loop(void *ctx) {
                 mb_list(&body, 8u);
                 mb_bool(&body, true); mb_bool(&body, false); mb_int(&body, 1);
                 mb_bytes(&body, m1, ADM_ADMN_SLOT_BYTES); mb_str(&body, "log-2.adml"); mb_bytes(&body, l2, sizeof(l2));
-                mb_list(&body, 0u); mb_int(&body, 0);
+                mb_list(&body, 0u); mb_bool(&body, false);
                 free(m1);
             } else if (req_op == 68u) {
                 /* OP-MANIFEST-PUBLISHED */

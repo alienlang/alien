@@ -119,11 +119,8 @@
                                                                      (vv/vblkresult-corrupt-id rm))))
                              (match (vv/vblkresult-val rm)
                                ((res/Err ee)
-                                (let ((c-q (match ee
-                                             ((en/EngBadPayload) (ss/core-state-latch-table-corrupt c-vc))
-                                             (_ c-vc))))
-                                  (fail-out (search-state-with-core st c-q) (sc/status-from-eng ee)
-                                            (en/eng-err-msg ee))))
+                                (fail-out (search-state-with-core st c-vc) (sc/status-from-eng ee)
+                                          (en/eng-err-msg ee)))
                                ((res/Ok rows)
                                 (match (backfill-rows-loop idx0 rows (cd/sort-i64 (map-keys rows) nil))
                                   ((res/Err se) (fail-out (search-state-with-core st c-vc)
@@ -564,6 +561,8 @@
            (cond
              ((and (not (null xs)) (not (null act)) (fx>= act 10) (fx<= act 15))
               (handle-search-maintain st act xs))
+             ((and (not (null xs)) (not (null act)) (fx= act 1) (ss/core-state-quarantined-p c))
+              (fail-out st (sc/STATUS-CORRUPT) "adms: handle quarantined after corruption"))
              ((and (not (null xs)) (not (null act)) (fx= act 1)
                    (any-search-unpersisted-p (map-keys (searchstate-indexes st)) (searchstate-indexes st)))
               (fail-out st (sc/status-from-eng (en/EngInvalidState))

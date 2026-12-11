@@ -20,7 +20,7 @@
     u60-to-dec parse-log-seq parse-seg-ckpt-id
     genesis-payload-encode genesis-payload-decode
     open-select inspect-dir check-higher-unlisted-log verify-segments verify-segments-ext verify-segments-ext-v2
-    verify-sealed-outer-ext replay-log-chain build-open-end-manifest
+    verify-segments-ext-v2-views verify-sealed-outer-ext replay-log-chain build-open-end-manifest
     split-replaced-segs append-seg-end split-logs-at-cut append-str-lists find-seg-by-name filter-obs-keep-rows
     sum-replaceable-segs sum-closed-logs last-log-matches-p salt-in-logs-p close-and-append-log last-log-first-lsn)
 
@@ -28,6 +28,7 @@
   (import db.types :as dbt)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
+  (import db_mobile.verified_view :as vv)
 
   ;; Genesis segment creation-identity payload format version (ADMG v1, sections 6.5, 6.10 S7, 9.3).
   (def GENESIS-PAYLOAD-VERSION () -> i64 1)
@@ -408,11 +409,10 @@
              ((not (fx= (sg/segheader-cut-lsn h) mcut)) (RecSegmentCorrupt))
              (t nil))))))
 
-  ;; Verify one listed SegEntry directly in place over an ext-bytes view (ADMS v1 or v2).
-  ;; Under open-verify == 2 (lazy-block) on ADMS v2 SEG-KIND-ROWS, verifies header + ADMB footer + meta_crc32c
-  ;; without sweeping payload blocks; otherwise verifies full CRC / all blocks eagerly. Returns (Ok ver) or Err.
-  (def- verify-one-seg-ext-v2 ((m sg/Manifest) (se sg/SegEntry) (seg-map (map str ext-bytes)) (open-verify i64))
-      -> (res/Result i64 RecErr)
+  ;; Verify one listed SegEntry directly in place over an ext-bytes view (ADMS v1 or v2), returning (ver . opt-vv).
+  ;; Under open-verify == 2 (lazy-block) on ADMS v2 SEG-KIND-ROWS, verifies header + ADMB footer + meta_crc32c only;
+  ;; on eager SEG-KIND-ROWS, calls vv-open-eager ONCE so downstream open reuses the verified view (zero double CRC).
+  (def- verify-one-seg-ext-v2 ((m sg/Manifest) (se sg/SegEntry) (seg-map (map str ext-bytes)) (open-verify i64)) -> (res/Result (pair i64 (? (pair sg/SegHeader vv/VerifiedView))) RecErr)
     (let ((nm (sg/segentry-name se))
           (ek (sg/segentry-kind se)))
       (cond
@@ -430,21 +430,32 @@
                   (res/Err (RecSegmentCorrupt)))
                  ((fx= ver (sg/ADMS-V2-VERSION))
                   (let ((has-feat (not (fx= (fxand (sg/manifest-feat-flags m) (sg/ADMN-FEAT-ADMS-V2)) 0))))
-                    (if (or (not has-feat) (not (fx= ek (sg/SEG-KIND-ROWS))))
-                      (res/Err (RecSegmentCorrupt))
-                      (match (sg/adms-header-decode-ext b)
-                        ((res/Err _) (res/Err (RecSegmentCorrupt)))
-                        ((res/Ok h)
-                         (match (sg/adms-v2-verify-footer-ext b h)
-                           ((res/Err _) (res/Err (RecSegmentCorrupt)))
-                           ((res/Ok mcrc)
-                            (cond
-                              ((not (fx= mcrc (sg/segentry-crc32c se))) (res/Err (RecSegmentCorrupt)))
-                              ((and (not (fx= open-verify 2))
-                                    (match (sg/adms-decode-ext b) ((res/Err _) t) ((res/Ok _) nil)))
-                               (res/Err (RecSegmentCorrupt)))
-                              (t (let ((he (verify-seg-header-against-manifest m se b h)))
-                                   (if (not (null he)) (res/Err he) (res/Ok (sg/ADMS-V2-VERSION)))))))))))))
+                    (cond
+                      ((or (not has-feat) (not (fx= ek (sg/SEG-KIND-ROWS))))
+                       (res/Err (RecSegmentCorrupt)))
+                      ((not (fx= open-verify 2))
+                       (match (vv/vv-open-eager b (sg/segentry-crc32c se) ek)
+                         ((res/Err _) (res/Err (RecSegmentCorrupt)))
+                         ((res/Ok pr)
+                          (let ((he (verify-seg-header-against-manifest m se b (car pr))))
+                            (if (not (null he)) (res/Err he) (res/Ok (cons (sg/ADMS-V2-VERSION) pr)))))))
+                      (t
+                       (match (sg/adms-header-decode-ext b)
+                         ((res/Err _) (res/Err (RecSegmentCorrupt)))
+                         ((res/Ok h)
+                          (match (sg/adms-v2-verify-footer-ext b h)
+                            ((res/Err _) (res/Err (RecSegmentCorrupt)))
+                            ((res/Ok mcrc)
+                             (if (not (fx= mcrc (sg/segentry-crc32c se)))
+                               (res/Err (RecSegmentCorrupt))
+                               (let ((he (verify-seg-header-against-manifest m se b h)))
+                                 (if (not (null he)) (res/Err he) (res/Ok (cons (sg/ADMS-V2-VERSION) nil)))))))))))))
+                 ((fx= ek (sg/SEG-KIND-ROWS))
+                  (match (vv/vv-open-eager b (sg/segentry-crc32c se) ek)
+                    ((res/Err _) (res/Err (RecSegmentCorrupt)))
+                    ((res/Ok pr)
+                     (let ((he (verify-seg-header-against-manifest m se b (car pr))))
+                       (if (not (null he)) (res/Err he) (res/Ok (cons (sg/ADMS-VERSION) pr)))))))
                  (t
                   (let* ((crc-len (fx- n (sg/ADMS-TRAILER-BYTES)))
                          (computed (ext-bytes-crc32c 0 b 0 crc-len))
@@ -458,32 +469,44 @@
                             (if (not (fx= (fx+ (sg/ADMS-MIN-BYTES) (sg/segheader-payload-len h)) n))
                               (res/Err (RecSegmentCorrupt))
                               (let ((he (verify-seg-header-against-manifest m se b h)))
-                                (if (not (null he)) (res/Err he) (res/Ok (sg/ADMS-VERSION)))))))))))))))))))
+                                (if (not (null he)) (res/Err he) (res/Ok (cons (sg/ADMS-VERSION) nil)))))))))))))))))))
 
   ;; Verify every listed segment in manifest against an ext-bytes map, enforcing bidirectional ADMN-FEAT-ADMS-V2
-  ;; (`r1 & 1 == 1 <=> at least one listed segment is ADMS v2`) and returning seg-name -> envelope-version map.
+  ;; and returning (vers . pre-verified-eager-row-views).
   (def- verify-segs-loop-ext-v2 ((m sg/Manifest) (segs (list sg/SegEntry)) (seg-map (map str ext-bytes))
-                                 (open-verify i64) (saw-gen bool) (saw-v2 bool) (vers (!map str i64)))
-      -> (res/Result (map str i64) RecErr)
+                                 (open-verify i64) (saw-gen bool) (saw-v2 bool) (vers (map str i64))
+                                 (views (map str (pair sg/SegHeader vv/VerifiedView))))
+      -> (res/Result (pair (map str i64) (map str (pair sg/SegHeader vv/VerifiedView))) RecErr)
     (if (null segs)
       (let ((has-feat (not (fx= (fxand (sg/manifest-feat-flags m) (sg/ADMN-FEAT-ADMS-V2)) 0))))
         (cond
           ((not saw-gen) (res/Err (RecInconsistentManifest)))
           ((not (eq has-feat saw-v2)) (res/Err (RecSegmentCorrupt)))
-          (t (res/Ok vers))))
+          (t (res/Ok (cons vers views)))))
       (let ((se (car segs)))
         (match (verify-one-seg-ext-v2 m se seg-map open-verify)
           ((res/Err e) (res/Err e))
-          ((res/Ok ver)
-           (verify-segs-loop-ext-v2 m (cdr segs) seg-map open-verify
-                                    (or saw-gen (fx= (sg/segentry-kind se) (sg/SEG-KIND-GENESIS)))
-                                    (or saw-v2 (fx= ver (sg/ADMS-V2-VERSION)))
-                                    (put vers (sg/segentry-name se) ver)))))))
+          ((res/Ok pr)
+           (let* ((ver (car pr))
+                  (vp (cdr pr))
+                  (nm (sg/segentry-name se))
+                  (views1 (if (null vp) views (put views nm vp))))
+             (verify-segs-loop-ext-v2 m (cdr segs) seg-map open-verify
+                                      (or saw-gen (fx= (sg/segentry-kind se) (sg/SEG-KIND-GENESIS)))
+                                      (or saw-v2 (fx= ver (sg/ADMS-V2-VERSION)))
+                                      (put vers nm ver) views1)))))))
+
+  ;; Verify all listed segments with explicit open-verify mode, returning (seg-vers . eager-row-views) (1x CRC!).
+  (def verify-segments-ext-v2-views ((m sg/Manifest) (seg-map (map str ext-bytes)) (open-verify i64))
+      -> (res/Result (pair (map str i64) (map str (pair sg/SegHeader vv/VerifiedView))) RecErr)
+    (verify-segs-loop-ext-v2 m (sg/manifest-segs m) seg-map open-verify nil nil (map) (map)))
 
   ;; Verify all listed segments in manifest with explicit open-verify mode (0/1=full, 2=lazy-block), returning versions.
   (def verify-segments-ext-v2 ((m sg/Manifest) (seg-map (map str ext-bytes)) (open-verify i64))
       -> (res/Result (map str i64) RecErr)
-    (verify-segs-loop-ext-v2 m (sg/manifest-segs m) seg-map open-verify nil nil (map)))
+    (match (verify-segments-ext-v2-views m seg-map open-verify)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; Verify all listed segments in manifest directly in place over ext-bytes views (eager full verification).
   (def verify-segments-ext ((m sg/Manifest) (seg-map (map str ext-bytes))) -> (res/Result i64 RecErr)

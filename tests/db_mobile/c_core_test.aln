@@ -73,6 +73,7 @@
                          (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
                          obj))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append srcs (list "-pthread" "-lm" "-o" exe))))
              (rc2 (sh/exec-cmd cmd "")))

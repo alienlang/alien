@@ -280,29 +280,33 @@
            (diff-table-keys rep tid (cdr pks) snap-rows (cons (cd/OpPut tid vis) acc)))
           (t (diff-table-keys rep tid (cdr pks) snap-rows acc))))))
 
-  ;; Diff all synced tables of rep against DbSnap using fail-closed tablesnap-rows-checked-vcache.
+  ;; Diff all synced tables of rep against DbSnap using fail-closed tablesnap-rows-checked-vcache,
+  ;; preserving partial VerifiedCache progress, dirty flag, and exact corrupt-id on failure.
   (def- diff-tables-loop ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap))
-                          (acc (list cd/WriteOp)) (vc vv/VerifiedCache))
-      -> (res/Result (pair (list cd/WriteOp) vv/VerifiedCache) i64)
+                          (acc (list cd/WriteOp)) (vc vv/VerifiedCache) (dirty bool))
+      -> (vv/VblkResult (res/Result (list cd/WriteOp) i64))
     (if (null tids)
-      (res/Ok (cons (reverse acc) vc))
+      (vv/make-vblkresult vc dirty nil (res/Ok (reverse acc)))
       (let* ((tid (car tids))
              (st (get (sy/syncreplica-tables rep) tid))
              (pks (cd/sort-i64 (append (map-keys (sy/synctable-cell-rows st))
                                        (map-keys (sy/synctable-row-rows st))) nil)))
         (if (not (has dtbls tid))
-          (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks (map) acc) vc)
-          (let ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)))
+          (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks (map) acc) vc dirty)
+          (let* ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc))
+                 (d1 (or dirty (vv/vblkresult-dirty rm))))
             (match (vv/vblkresult-val rm)
-              ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+              ((res/Err ee)
+               (vv/make-vblkresult (vv/vblkresult-vcache rm) d1 (vv/vblkresult-corrupt-id rm)
+                                   (res/Err (sc/status-from-eng ee))))
               ((res/Ok srows)
                (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks srows acc)
-                                 (vv/vblkresult-vcache rm)))))))))
+                                 (vv/vblkresult-vcache rm) d1))))))))
 
-  ;; Compute exact visible WriteOps needed to bring DbSnap in sync with SyncReplica rep (fail-closed on corruption).
+  ;; Compute exact visible WriteOps needed to bring DbSnap in sync with SyncReplica rep (fail-closed + VblkResult).
   (def sync-diff-write-ops ((rep sy/SyncReplica) (snap en/DbSnap) (vc vv/VerifiedCache))
-      -> (res/Result (pair (list cd/WriteOp) vv/VerifiedCache) i64)
-    (diff-tables-loop rep (sy/syncreplica-table-ids rep) (en/dbsnap-tables snap) nil vc))
+      -> (vv/VblkResult (res/Result (list cd/WriteOp) i64))
+    (diff-tables-loop rep (sy/syncreplica-table-ids rep) (en/dbsnap-tables snap) nil vc nil))
 
   ;; Collect changed SyncRows in one table comparing new-st against old-st (100% tail-recursive).
   (def- diff-cell-rows ((tid i64) (pks (list i64)) (old-m (map i64 rg/CellRow)) (new-m (map i64 rg/CellRow))

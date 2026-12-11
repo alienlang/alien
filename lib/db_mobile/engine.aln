@@ -19,7 +19,8 @@
     engine-open-phase engine-rebuild-fence-lsn engine-rebuild-fence-pending engine-published-lsn
     engine-durable-frontier engine-cut-lsn engine-cut-schema-fp engine-cut-schema-version engine-next-lsn
     engine-manifest-gen engine-selected-slot engine-last-ckpt-id engine-last-log-seq engine-pending-pub
-    engine-pub-snap engine-dur-snap engine-staged-head-snap engine-storage-ledger engine-stage-state engine-heap-ledger
+    engine-pub-snap engine-dur-snap engine-staged-head-snap engine-staged engine-pub-unflushed
+    StagedEntry PubUnflushed stagedentry-snap pubunflushed-snap engine-storage-ledger engine-stage-state engine-heap-ledger
     engine-active-log-seq engine-listed-logs engine-listed-segs engine-log-sizes
     engine-v2 engine-feat-flags engine-listed-seg-vers engine-seg-format engine-vcache
     eng-with-vcache eng-with-v2-meta eng-set-seg-format
@@ -33,15 +34,16 @@
     ManifestPubResult manifestpubresult-engine manifestpubresult-obsolete-files
     ManifestFailResult manifestfailresult-engine manifestfailresult-obsolete-files
     snap-ckpt-est snap-ckpt-est-for-fmt eng-create eng-open-for-recovery eng-open-for-recovery-v2
-    eng-finish-open-phase eng-set-rebuild-fence
+    eng-promote-writable-open eng-finish-open-phase eng-set-rebuild-fence
     eng-get-row eng-get-row-vcache eng-get-staged-row eng-get-staged-row-vcache eng-table-row-count
-    eng-stage-write eng-stage-write-drops eng-stage-custom-frame eng-stage-custom-frame-drops
+    eng-stage-write eng-stage-write-drops eng-stage-write-vcache eng-stage-write-drops-vcache
+    eng-stage-custom-frame eng-stage-custom-frame-drops eng-stage-custom-frame-vcache eng-stage-custom-frame-drops-vcache
     eng-on-append-ok eng-on-flush-ok eng-on-io-fail
-    eng-rotate-start eng-ckpt-start eng-ckpt-start-v2 eng-ckpt-seg-written eng-ckpt-abandon eng-on-manifest-published
-    eng-on-manifest-published-rebase eng-validate-ckpt-row-view eng-has-host-mapped-view-p
+    eng-rotate-start eng-ckpt-start eng-ckpt-start-v2 eng-ckpt-start-v2-vcache eng-ckpt-seg-written eng-ckpt-abandon
+    eng-on-manifest-published eng-on-manifest-published-rebase eng-validate-ckpt-row-view eng-has-host-mapped-view-p
     eng-on-manifest-failed eng-on-abandoned-step-done eng-on-obsolete-deleted
     eng-migrate-add-nullable-col eng-load-row-segment eng-load-row-segment-ext eng-load-row-segment-ext-v2
-    eng-rebase-row-view eng-apply-replay-frame eng-apply-replay-frame-checked)
+    eng-load-row-segment-ext-v2-pre eng-apply-replay-frame eng-apply-replay-frame-checked)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -68,17 +70,13 @@
   ;; Constant error text (no value is formatted).
   (def eng-err-msg ((e EngErr)) -> str
     (match e
-      ((EngBadArg) "adme: invalid engine argument")
-      ((EngSchemaErr) "adme: schema or row validation failed")
-      ((EngNotFound) "adme: table or row not found")
-      ((EngReadOnly) "adme: database handle is read-only")
+      ((EngBadArg) "adme: invalid engine argument") ((EngSchemaErr) "adme: schema or row validation failed")
+      ((EngNotFound) "adme: table or row not found") ((EngReadOnly) "adme: database handle is read-only")
       ((EngPoisoned) "adme: database handle poisoned by storage error")
       ((EngInvalidState) "adme: operation invalid in current engine phase")
       ((EngRebuildFenceRequired) "adme: rebuild migration fence checkpoint required before writes")
-      ((EngAdmitPersistBacklog) "adme: persist-backlog")
-      ((EngAdmitMaintenanceRequired) "adme: maintenance-required")
-      ((EngAdmitStorageFull) "adme: storage-full")
-      ((EngAdmitCapacityExceeded) "adme: capacity-exceeded")
+      ((EngAdmitPersistBacklog) "adme: persist-backlog") ((EngAdmitMaintenanceRequired) "adme: maintenance-required")
+      ((EngAdmitStorageFull) "adme: storage-full") ((EngAdmitCapacityExceeded) "adme: capacity-exceeded")
       ((EngBadPayload) "adme: corrupt ADMW, ADMM, ADSC, or ADRS binary payload")
       ((EngFrameTooLarge) "adme: encoded frame exceeds 3.5 MiB limit")
       ((EngInvariantErr) "adme: engine invariant violation")))
@@ -240,19 +238,12 @@
   ;; Map AdmitErr to EngErr.
   (def- map-admit-err ((e ad/AdmitErr)) -> EngErr
     (match e
-      ((ad/AdmitPersistBacklog) (EngAdmitPersistBacklog))
-      ((ad/AdmitMaintenanceRequired) (EngAdmitMaintenanceRequired))
-      ((ad/AdmitStorageFull) (EngAdmitStorageFull))
-      ((ad/AdmitCapacityExceeded) (EngAdmitCapacityExceeded))
+      ((ad/AdmitPersistBacklog) (EngAdmitPersistBacklog)) ((ad/AdmitMaintenanceRequired) (EngAdmitMaintenanceRequired))
+      ((ad/AdmitStorageFull) (EngAdmitStorageFull)) ((ad/AdmitCapacityExceeded) (EngAdmitCapacityExceeded))
       ((ad/AdmitBadInput) (EngBadArg))))
-
   ;; Map CodecErr to EngErr.
   (def- map-codec-err ((e cd/CodecErr)) -> EngErr
-    (match e
-      ((cd/CodecBadArg) (EngBadArg))
-      ((cd/CodecSchemaErr) (EngSchemaErr))
-      ((cd/CodecBadPayload) (EngBadPayload))))
-
+    (match e ((cd/CodecBadArg) (EngBadArg)) ((cd/CodecSchemaErr) (EngSchemaErr)) ((cd/CodecBadPayload) (EngBadPayload))))
   ;; Conservative live memory bytes of one validated row (fixed overhead + encoded row bytes).
   (def- row-live-bytes ((tbl val/MobileTable) (row dbt/DbRow)) -> i64
     (fx+ (ENG-ROW-FIXED-CHARGE) (val/row-encoded-size tbl row)))
@@ -285,7 +276,9 @@
              (tb0 (if (and (not (null vw)) (rsv/rowsegview-host-mapped vw))
                     (let ((d1 (cd/add-u60 (tablesnap-delta-bytes ts) (fx* (len (map-keys (tablesnap-tombstones ts))) 24))))
                       (if (fx< d1 0) -1 (cd/add-u60 (rsv/row-seg-heap-bytes vw) d1)))
-                    (cd/add-u60 (tablesnap-live-bytes ts) (tablesnap-pinned-seg-bytes ts))))
+                    (let* ((ov (if (null vw) 0 (vv/vv-heap-overhead (rsv/rowsegview-vv vw))))
+                           (b0 (cd/add-u60 (tablesnap-live-bytes ts) (tablesnap-pinned-seg-bytes ts))))
+                      (if (fx< b0 0) -1 (cd/add-u60 b0 ov)))))
              (tb (if (fx< tb0 0) -1 (cd/add-u60 tb0 (tablesnap-chunk-heap-bytes ts))))
              (nxt (if (fx< tb 0) -1 (cd/add-u60 acc tb))))
         (if (fx< nxt 0) -1 (sum-tables-heap-live (cdr tids) tbls nxt)))))
@@ -507,6 +500,40 @@
                               log-sizes manifest-gen selected-slot max-seen-ckpt-id max-seen-log-seq read-only
                               (vv/eng-v2-default)))
 
+  ;; Promote an already-opened recovery Engine (from finalize-load) directly to a writable open-end Engine,
+  ;; reusing its loaded RowSegViews and populated VerifiedCache without reminting gen-tags or re-replaying logs.
+  (def eng-promote-writable-open ((eng Engine) (nseq i64) (nsalt str) (listed-logs (list sg/LogEntry))
+                                  (listed-segs (list sg/SegEntry)) (log-sizes (map i64 i64)) (mgen i64)
+                                  (tslot i64) (max-ckpt-id i64) (feat-flags i64) (fence-req bool))
+      -> (res/Result Engine EngErr)
+    (let* ((snap (engine-pub-snap eng)) (plsn (engine-published-lsn eng))
+           (lcid (if (fx> max-ckpt-id (engine-last-ckpt-id eng)) max-ckpt-id (engine-last-ckpt-id eng)))
+           (est (snap-ckpt-est-for-fmt snap (engine-seg-format eng)))
+           (act-b (get-or log-sizes nseq -1))
+           (closed-b (rc/sum-closed-logs listed-logs nseq log-sizes 0))
+           (rep-s (rc/sum-replaceable-segs listed-segs 0)))
+      (cond
+        ((or (engine-poisoned eng) (not (engine-open-phase eng)) (null listed-logs) (null listed-segs)
+             (fx< est 0) (fx< act-b 0) (fx< closed-b 0) (fx< rep-s 0)
+             (fx> (fx- (sg/logentry-first-lsn (car listed-logs)) 1) (engine-cut-lsn eng))
+             (fx< (engine-next-lsn eng) (rc/last-log-first-lsn listed-logs)))
+         (res/Err (EngInvalidState)))
+        (t
+         (match (check-and-build-heap (engine-heap-ledger eng) snap nil nil (PubNone) 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hl1)
+            (let* ((sl (ad/make-storageledger 0 0 0 0 nil 0 0 est act-b (len listed-logs)
+                                              (len listed-segs) 0 nil closed-b rep-s))
+                   (v2n (vv/eng-v2-make feat-flags (engine-listed-seg-vers eng) (engine-seg-format eng)
+                                        (engine-vcache eng)))
+                   (flsn (if fence-req (if (fx> plsn 0) plsn 1) (engine-rebuild-fence-lsn eng))))
+              (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
+                                   (engine-replica-id eng) nil nil nil flsn plsn plsn
+                                   (engine-cut-lsn eng) (engine-cut-schema-fp eng) (engine-cut-schema-version eng)
+                                   (engine-next-lsn eng) mgen tslot lcid nseq (PubNone) snap snap snap nil nil
+                                   nseq nsalt listed-logs listed-segs log-sizes sl (ad/make-stagestate 0 0 0 0 nil)
+                                   hl1 v2n)))))))))
+
   ;; One-way transition out of open-time phase (cannot be re-entered; requires quiescent handle with no pending pub,
   ;; cut covering the first listed log, and next-lsn at or above the active log's first-lsn).
   (def eng-finish-open-phase ((eng Engine)) -> (res/Result Engine EngErr)
@@ -587,44 +614,47 @@
         (if (not (has tbls tid)) (res/Err (EngNotFound)) (res/Ok (tablesnap-row-count (get tbls tid)))))))
 
   ;; Resolve row from optional delta hit, tombstones, and RowSegView threading VerifiedCache;
-  ;; returns (values old-row in-delta? err? vcache).
+  ;; returns (values old-row in-delta? err? vcache dirty? corrupt-id?).
   (def- run-lookup-seg ((hit (? dbt/DbRow)) (tm (map i64 bool)) (sv (? rsv/RowSegView)) (tid i64) (pk i64)
-                        (vc vv/VerifiedCache)) -> (values (? dbt/DbRow) bool (? EngErr) vv/VerifiedCache)
+                        (vc vv/VerifiedCache) (dirty bool))
+      -> (values (? dbt/DbRow) bool (? EngErr) vv/VerifiedCache bool (? vv/VerifiedSegId))
     (cond
-      ((not (null hit)) (values hit t nil vc))
-      ((or (null sv) (has tm pk)) (values nil nil nil vc))
-      (t (let ((rg (rsv/row-seg-get-vcache sv tid pk vc)))
+      ((not (null hit)) (values hit t nil vc dirty nil))
+      ((or (null sv) (has tm pk)) (values nil nil nil vc dirty nil))
+      (t (let* ((rg (rsv/row-seg-get-vcache sv tid pk vc))
+                (d1 (or dirty (vv/vblkresult-dirty rg))))
            (match (vv/vblkresult-val rg)
-             ((res/Err e) (values nil nil (map-codec-err e) (vv/vblkresult-vcache rg)))
-             ((res/Ok r) (values r nil nil (vv/vblkresult-vcache rg))))))))
+             ((res/Err e) (values nil nil (map-codec-err e) (vv/vblkresult-vcache rg) d1 (vv/vblkresult-corrupt-id rg)))
+             ((res/Ok r) (values r nil nil (vv/vblkresult-vcache rg) d1 nil)))))))
 
-  ;; Apply consecutive WriteOps for table tid in a tight register loop threading VerifiedCache.
+  ;; Apply consecutive WriteOps for table tid in a tight register loop threading VerifiedCache & exact corrupt-id.
   (def- apply-tid-run ((snap DbSnap) (tbls (map i64 TableSnap)) (tid i64) (mt val/MobileTable) (pki i64)
                        (cols (list dbt/ColDef)) (lims (vec val/ColLimit)) (pk-col str) (ncols i64) (base i64)
                        (mok bool) (delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
                        (pchunks (map i64 cd/PackedChunk)) (chb i64) (touched (list i64))
                        (tm (map i64 bool)) (sv (? rsv/RowSegView)) (rc i64) (tlb i64) (pin i64) (db i64)
                        (tot-live i64) (ops (list cd/WriteOp)) (rep-acc i64) (td bool) (idx i64)
-                       (pidxs (list i64)) (drops (list (pair i64 i64))) (vc vv/VerifiedCache))
-      -> (res/Result (pair DbSnap (pair i64 (pair (list (pair i64 i64)) vv/VerifiedCache))) EngErr)
+                       (pidxs (list i64)) (drops (list (pair i64 i64))) (vc vv/VerifiedCache) (dirty bool))
+      -> (vv/VblkResult (res/Result (pair DbSnap (pair i64 (list (pair i64 i64)))) EngErr))
     (if (or (null ops) (not (fx= (match (car ops) ((cd/OpPut t0 _) t0) ((cd/OpDel t0 _) t0)) tid)))
       (bind (cf pf chb1 sup-ch) (cd/flush-dirty-chunks delta chunks pchunks chb touched)
         (let ((rep1 (if (or (fx< chb1 0) (fx< sup-ch 0)) -1 (cd/add-u60 rep-acc sup-ch))))
           (if (fx< rep1 0)
-            (res/Err (EngAdmitCapacityExceeded))
+            (vv/make-vblkresult vc dirty nil (res/Err (EngAdmitCapacityExceeded)))
             (let ((tf (put tbls tid (make-tablesnap mt pki delta cf pf tm sv rc tlb pin db chb1))))
               (if (null ops)
-                (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap)
-                                           (dbsnap-schema-bytes snap) tf tot-live)
-                              (cons rep1 (cons (if td (reverse drops) nil) vc))))
-                (apply-ops-cached snap tf tot-live ops rep1 td idx pidxs drops vc))))))
+                (vv/make-vblkresult vc dirty nil
+                  (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap)
+                                             (dbsnap-schema-bytes snap) tf tot-live)
+                                (cons rep1 (if td (reverse drops) nil)))))
+                (apply-ops-cached snap tf tot-live ops rep1 td idx pidxs drops vc dirty))))))
       (match (car ops)
         ((cd/OpPut _ row)
          (if (not mok)
-           (res/Err (EngSchemaErr))
+           (vv/make-vblkresult vc dirty nil (res/Err (EngSchemaErr)))
            (let ((eb0 (cd/fast-validate-row-enc-bytes cols lims pki pk-col ncols base row)))
              (if (fx= eb0 -1)
-               (res/Err (EngSchemaErr))
+               (vv/make-vblkresult vc dirty nil (res/Err (EngSchemaErr)))
                (bind (crow enc-b v-ok)
                      (if (fx>= eb0 0)
                        (values row eb0 t)
@@ -632,12 +662,12 @@
                          ((res/Err _) (values row 0 nil))
                          ((res/Ok cr) (values cr (val/row-encoded-size mt cr) t))))
                  (if (not v-ok)
-                   (res/Err (EngSchemaErr))
+                   (vv/make-vblkresult vc dirty nil (res/Err (EngSchemaErr)))
                    (let* ((pk (dbt/dbrow-pk crow))
                           (hit (get-or delta pk nil)))
-                     (bind (old-r in-d lerr vc1) (run-lookup-seg hit tm sv tid pk vc)
+                     (bind (old-r in-d lerr vc1 d1 cid1) (run-lookup-seg hit tm sv tid pk vc dirty)
                        (if (not (null lerr))
-                         (res/Err lerr)
+                         (vv/make-vblkresult vc1 d1 cid1 (res/Err lerr))
                          (let* ((ex (not (null old-r))) (old-b (if (null old-r) 0 (row-live-bytes mt old-r)))
                                 (new-b (fx+ (ENG-ROW-FIXED-CHARGE) enc-b)) (nrc (if ex rc (fx+ rc 1)))
                                 (tlb1 (cd/add-u60 (fx- tlb old-b) new-b))
@@ -647,58 +677,61 @@
                                 (nxt (cd/add-u60 rep-acc old-b)))
                            (if (or (and (not ex) (fx>= rc (val/MAX-TABLE-ROWS)))
                                    (fx< tlb1 0) (fx< tot1 0) (fx< pin1 0) (fx< db1 0) (fx< nxt 0))
-                             (res/Err (EngAdmitCapacityExceeded))
+                             (vv/make-vblkresult vc1 d1 nil (res/Err (EngAdmitCapacityExceeded)))
                              (let* ((tm1 (if (and (not (null sv)) (has tm pk)) (del tm pk) tm))
                                     (is-p (and td (not (null pidxs)) (fx= (car pidxs) idx)))
                                     (p1 (if is-p (cdr pidxs) pidxs))
-                                    (d1 (if (and td (not is-p) (fx> old-b 0)) (cons (cons tid pk) drops) drops))
+                                    (d1p (if (and td (not is-p) (fx> old-b 0)) (cons (cons tid pk) drops) drops))
                                     (dl1 (put delta pk crow))
                                     (tch1 (if (fx>= pk 0) (cons pk touched) touched)))
                                (apply-tid-run snap tbls tid mt pki cols lims pk-col ncols base mok dl1 chunks pchunks
                                               chb tch1 tm1 sv nrc tlb1 pin1 db1 tot1 (cdr ops) nxt td (fx+ idx 1) p1
-                                              d1 vc1)))))))))))))
+                                              d1p vc1 d1)))))))))))))
         ((cd/OpDel _ pk)
          (let ((hit (get-or delta pk nil)))
-           (bind (old-r in-d lerr vc1) (run-lookup-seg hit tm sv tid pk vc)
+           (bind (old-r in-d lerr vc1 d1 cid1) (run-lookup-seg hit tm sv tid pk vc dirty)
              (if (not (null lerr))
-               (res/Err lerr)
+               (vv/make-vblkresult vc1 d1 cid1 (res/Err lerr))
                (let* ((is-p (and td (not (null pidxs)) (fx= (car pidxs) idx)))
                       (p1 (if is-p (cdr pidxs) pidxs)) (idx1 (fx+ idx 1)) (rem (cdr ops)))
                  (if (null old-r)
                    (apply-tid-run snap tbls tid mt pki cols lims pk-col ncols base mok delta chunks pchunks chb touched
-                                  tm sv rc tlb pin db tot-live rem rep-acc td idx1 p1 drops vc1)
+                                  tm sv rc tlb pin db tot-live rem rep-acc td idx1 p1 drops vc1 d1)
                    (let* ((old-b (row-live-bytes mt old-r)) (db1 (if in-d (fx- db old-b) db))
                           (pin1 (if (and (not (null sv)) (not in-d)) (cd/add-u60 pin old-b) pin))
                           (nxt (cd/add-u60 rep-acc old-b)))
                      (if (or (fx< pin1 0) (fx< nxt 0))
-                       (res/Err (EngAdmitCapacityExceeded))
+                       (vv/make-vblkresult vc1 d1 nil (res/Err (EngAdmitCapacityExceeded)))
                        (let* ((rh (if (null sv)
                                     (vv/make-vblkresult vc1 nil nil (res/Ok nil))
                                     (rsv/row-seg-has-vcache sv tid pk vc1)))
-                              (vc2 (vv/vblkresult-vcache rh)))
+                              (vc2 (vv/vblkresult-vcache rh))
+                              (d2 (or d1 (vv/vblkresult-dirty rh))))
                          (match (vv/vblkresult-val rh)
-                           ((res/Err e) (res/Err (map-codec-err e)))
+                           ((res/Err e)
+                            (vv/make-vblkresult vc2 d2 (vv/vblkresult-corrupt-id rh) (res/Err (map-codec-err e))))
                            ((res/Ok in-s)
                             (let* ((tm1 (if in-s (put tm pk t) tm)) (dl1 (if in-d (del delta pk) delta))
-                                   (d1 (if (and td (not is-p) (fx> old-b 0)) (cons (cons tid pk) drops) drops))
+                                   (d1p (if (and td (not is-p) (fx> old-b 0)) (cons (cons tid pk) drops) drops))
                                    (tch1 (if (and in-d (fx>= pk 0)) (cons pk touched) touched)))
                               (apply-tid-run snap tbls tid mt pki cols lims pk-col ncols base mok dl1 chunks pchunks chb
                                              tch1 tm1 sv (fx- rc 1) (fx- tlb old-b) pin1 db1 (fx- tot-live old-b) rem
-                                             nxt td idx1 p1 d1 vc2))))))))))))))))
+                                             nxt td idx1 p1 d1p vc2 d2))))))))))))))))
 
   ;; Apply WriteOps sequentially grouped by consecutive table-id runs (caching table metadata, chunks, and vcache).
   (def- apply-ops-cached ((snap DbSnap) (tbls (map i64 TableSnap)) (tot-live i64) (ops (list cd/WriteOp))
                           (rep-acc i64) (td bool) (idx i64) (pidxs (list i64)) (drops (list (pair i64 i64)))
-                          (vc vv/VerifiedCache))
-      -> (res/Result (pair DbSnap (pair i64 (pair (list (pair i64 i64)) vv/VerifiedCache))) EngErr)
+                          (vc vv/VerifiedCache) (dirty bool))
+      -> (vv/VblkResult (res/Result (pair DbSnap (pair i64 (list (pair i64 i64)))) EngErr))
     (if (null ops)
-      (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap) (dbsnap-schema-bytes snap)
-                                 tbls tot-live)
-                    (cons rep-acc (cons (if td (reverse drops) nil) vc))))
+      (vv/make-vblkresult vc dirty nil
+        (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap) (dbsnap-schema-bytes snap)
+                                   tbls tot-live)
+                      (cons rep-acc (if td (reverse drops) nil)))))
       (let* ((tid (match (car ops) ((cd/OpPut t0 _) t0) ((cd/OpDel t0 _) t0)))
              (ts0 (get-or tbls tid nil)))
         (if (null ts0)
-          (res/Err (EngNotFound))
+          (vv/make-vblkresult vc dirty nil (res/Err (EngNotFound)))
           (let* ((mt (tablesnap-table ts0)) (pki (tablesnap-pk-idx ts0))
                  (sc (val/mobiletable-schema mt)) (cols (dbt/tableschema-cols sc))
                  (ncols (len cols)) (lims (val/mobiletable-limits mt))
@@ -712,7 +745,7 @@
                            (tablesnap-delta-rows ts0) (tablesnap-delta-chunks ts0) (tablesnap-packed-chunks ts0)
                            (tablesnap-chunk-heap-bytes ts0) nil (tablesnap-tombstones ts0) (tablesnap-seg-view ts0)
                            (tablesnap-row-count ts0) (tablesnap-live-bytes ts0) (tablesnap-pinned-seg-bytes ts0)
-                           (tablesnap-delta-bytes ts0) tot-live ops rep-acc td idx pidxs drops vc))))))
+                           (tablesnap-delta-bytes ts0) tot-live ops rep-acc td idx pidxs drops vc dirty))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Commit Protocol: Stage, Append-OK, Flush-OK, and S2 IO-Fail Poisoning
@@ -721,26 +754,17 @@
   ;; Append a StagedEntry to tail of xs (100% tail-recursive).
   (def- append-staged ((xs (list StagedEntry)) (e StagedEntry) (acc (list StagedEntry))) -> (list StagedEntry)
     (if (null xs) (reverse (cons e acc)) (append-staged (cdr xs) e (cons (car xs) acc))))
-
   ;; Append a PubUnflushed to tail of xs (100% tail-recursive).
   (def- append-unfl ((xs (list PubUnflushed)) (e PubUnflushed) (acc (list PubUnflushed))) -> (list PubUnflushed)
     (if (null xs) (reverse (cons e acc)) (append-unfl (cdr xs) e (cons (car xs) acc))))
-
   ;; Fold max ckpt-est over pub-unflushed entries (100% tail-recursive).
   (def- max-ckpt-unfl ((xs (list PubUnflushed)) (acc i64)) -> i64
-    (if (null xs)
-      acc
-      (let ((c (pubunflushed-ckpt-est (car xs)))) (max-ckpt-unfl (cdr xs) (if (fx> c acc) c acc)))))
-
+    (if (null xs) acc (let ((c (pubunflushed-ckpt-est (car xs)))) (max-ckpt-unfl (cdr xs) (if (fx> c acc) c acc)))))
   ;; Fold max ckpt-est over staged entries (100% tail-recursive).
   (def- max-ckpt-staged ((xs (list StagedEntry)) (acc i64)) -> i64
-    (if (null xs)
-      acc
-      (let ((c (stagedentry-ckpt-est (car xs)))) (max-ckpt-staged (cdr xs) (if (fx> c acc) c acc)))))
-
+    (if (null xs) acc (let ((c (stagedentry-ckpt-est (car xs)))) (max-ckpt-staged (cdr xs) (if (fx> c acc) c acc)))))
   ;; True iff pending-pub is a pending log rotation (blocks staging writes until new log manifest publishes).
-  (def- pub-rotate-pending-p ((pp PendingPub)) -> bool
-    (match pp ((PubRotate _ _ _ _ _ _ _ _) t) (_ nil)))
+  (def- pub-rotate-pending-p ((pp PendingPub)) -> bool (match pp ((PubRotate _ _ _ _ _ _ _ _) t) (_ nil)))
 
   ;; Shared frame-staging core enforcing staging/normal-window, heap, and storage-reserve admission.
   (def- stage-frame-core ((eng Engine) (op i64) (next-snap DbSnap) (rep-bytes i64) (drops (list (pair i64 i64)))
@@ -814,56 +838,65 @@
       ((fx>= (engine-next-lsn eng) (dbt/DB-U60-MAX)) (EngAdmitCapacityExceeded))
       (t nil)))
 
-  ;; Shared implementation for `eng-stage-write` and `eng-stage-write-drops`.
+  ;; Shared implementation for `eng-stage-write*` threading exact VerifiedCache and corrupt-id.
   (def- eng-stage-write-impl ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (td bool) (pidxs (list i64)))
-      -> (res/Result StageResult EngErr)
-    (let* ((nops (len ops))
+      -> (vv/VblkResult (res/Result StageResult EngErr))
+    (let* ((vc0 (engine-vcache eng))
+           (nops (len ops))
            (pe (check-stage-preconds eng (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))) free-bytes)))
       (if (not (null pe))
-        (res/Err pe)
-        (let ((s0 (engine-staged-head-snap eng)))
-          (match (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil
-                                   (engine-vcache eng))
-            ((res/Err e) (res/Err e))
+        (vv/make-vblkresult vc0 nil nil (res/Err pe))
+        (let* ((s0 (engine-staged-head-snap eng))
+               (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil)))
+          (match (vv/vblkresult-val ar)
+            ((res/Err e)
+             (vv/make-vblkresult (vv/vblkresult-vcache ar) (vv/vblkresult-dirty ar) (vv/vblkresult-corrupt-id ar) (res/Err e)))
             ((res/Ok pr-op)
-             (let ((eng-vc (eng-with-vcache eng (cdr (cdr (cdr pr-op))))))
+             (let ((vc1 (vv/vblkresult-vcache ar)) (d1 (vv/vblkresult-dirty ar)))
                (match (cd/admw-encode-validated ops)
-                 ((res/Err e) (res/Err (map-codec-err e)))
+                 ((res/Err _) (vv/make-vblkresult vc1 d1 nil (res/Err (EngFrameTooLarge))))
                  ((res/Ok pay)
-                  (stage-frame-core eng-vc (lg/ADML-OP-WRITE) (car pr-op) (car (cdr pr-op))
-                                    (car (cdr (cdr pr-op))) pay nil free-bytes))))))))))
+                  (vv/make-vblkresult vc1 d1 nil
+                    (stage-frame-core (eng-with-vcache eng vc1) (lg/ADML-OP-WRITE) (car pr-op) (car (cdr pr-op))
+                                      (cdr (cdr pr-op)) pay nil free-bytes)))))))))))
 
-  ;; Stage one write transaction (sections 5.5, 6.4, 6.11): checks batch size, heap, and storage-reserve admission.
-  (def eng-stage-write ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64)) -> (res/Result StageResult EngErr)
-    (eng-stage-write-impl eng ops free-bytes nil nil))
+  ;; Stage one write transaction threading VblkResult (partial vcache + exact corrupt-id).
+  (def eng-stage-write-vcache ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64)) -> (vv/VblkResult (res/Result StageResult EngErr)) (eng-stage-write-impl eng ops free-bytes nil nil))
+  ;; Stage one write transaction with drops threading VblkResult.
+  (def eng-stage-write-drops-vcache ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (pidxs (list i64))) -> (vv/VblkResult (res/Result StageResult EngErr)) (eng-stage-write-impl eng ops free-bytes t pidxs))
+  ;; Stage one write transaction (checks batch size, heap, and storage-reserve admission).
+  (def eng-stage-write ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64)) -> (res/Result StageResult EngErr) (vv/vblkresult-val (eng-stage-write-impl eng ops free-bytes nil nil)))
+  ;; Stage one write transaction capturing exact replaced/deleted `(tid . pk)` drops excluding `pidxs`.
+  (def eng-stage-write-drops ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (pidxs (list i64))) -> (res/Result StageResult EngErr) (vv/vblkresult-val (eng-stage-write-impl eng ops free-bytes t pidxs)))
 
-  ;; Stage one write transaction while capturing exact replaced/deleted `(tid . pk)` drops excluding `pidxs`.
-  (def eng-stage-write-drops ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (pidxs (list i64))) -> (res/Result StageResult EngErr)
-    (eng-stage-write-impl eng ops free-bytes t pidxs))
-
-  ;; Shared implementation for `eng-stage-custom-frame` and `eng-stage-custom-frame-drops`.
+  ;; Shared implementation for `eng-stage-custom-frame*` threading exact VerifiedCache and corrupt-id.
   (def- eng-stage-custom-frame-impl ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool)
-                                     (free-bytes i64) (td bool) (pidxs (list i64))) -> (res/Result StageResult EngErr)
-    (let* ((bad-op (not (or (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-GROUP))
+                                     (free-bytes i64) (td bool) (pidxs (list i64))) -> (vv/VblkResult (res/Result StageResult EngErr))
+    (let* ((vc0 (engine-vcache eng))
+           (bad-op (not (or (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-GROUP))
                             (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))))
            (pe (check-stage-preconds eng (or bad-op (fx> (len ops) (val/MAX-WRITE-BATCH-ROWS))) free-bytes)))
       (if (not (null pe))
-        (res/Err pe)
-        (let ((s0 (engine-staged-head-snap eng)))
-          (match (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil
-                                   (engine-vcache eng))
-            ((res/Err e) (res/Err e))
+        (vv/make-vblkresult vc0 nil nil (res/Err pe))
+        (let* ((s0 (engine-staged-head-snap eng))
+               (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil)))
+          (match (vv/vblkresult-val ar)
+            ((res/Err e)
+             (vv/make-vblkresult (vv/vblkresult-vcache ar) (vv/vblkresult-dirty ar) (vv/vblkresult-corrupt-id ar) (res/Err e)))
             ((res/Ok pr-op)
-             (stage-frame-core (eng-with-vcache eng (cdr (cdr (cdr pr-op)))) op (car pr-op) (car (cdr pr-op))
-                               (car (cdr (cdr pr-op))) pay force-flush free-bytes)))))))
+             (let ((vc1 (vv/vblkresult-vcache ar)))
+               (vv/make-vblkresult vc1 (vv/vblkresult-dirty ar) nil
+                 (stage-frame-core (eng-with-vcache eng vc1) op (car pr-op) (car (cdr pr-op))
+                                   (cdr (cdr pr-op)) pay force-flush free-bytes)))))))))
 
-  ;; Stage one custom ADML transaction (SYNC-MERGE, GROUP, CHECKPOINT-MARKER) with optional WriteOps and force-flush.
-  (def eng-stage-custom-frame ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64)) -> (res/Result StageResult EngErr)
-    (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes nil nil))
-
-  ;; Stage one custom ADML transaction while capturing exact replaced/deleted `(tid . pk)` drops excluding `pidxs`.
-  (def eng-stage-custom-frame-drops ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64) (pidxs (list i64))) -> (res/Result StageResult EngErr)
-    (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes t pidxs))
+  ;; Stage one custom ADML transaction threading VblkResult.
+  (def eng-stage-custom-frame-vcache ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64)) -> (vv/VblkResult (res/Result StageResult EngErr)) (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes nil nil))
+  ;; Stage one custom ADML transaction with drops threading VblkResult.
+  (def eng-stage-custom-frame-drops-vcache ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64) (pidxs (list i64))) -> (vv/VblkResult (res/Result StageResult EngErr)) (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes t pidxs))
+  ;; Stage one custom ADML transaction (SYNC-MERGE, GROUP, CHECKPOINT-MARKER) with optional WriteOps.
+  (def eng-stage-custom-frame ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64)) -> (res/Result StageResult EngErr) (vv/vblkresult-val (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes nil nil)))
+  ;; Stage one custom ADML transaction capturing exact replaced/deleted `(tid . pk)` drops excluding `pidxs`.
+  (def eng-stage-custom-frame-drops ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64) (pidxs (list i64))) -> (res/Result StageResult EngErr) (vv/vblkresult-val (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes t pidxs)))
 
   ;; Prepend rev in reverse onto tail (100% tail-recursive).
   (def- rev-append-staged ((rev (list StagedEntry)) (tail (list StagedEntry))) -> (list StagedEntry)
@@ -1085,7 +1118,7 @@
                   (let ((avail (ad/available-space sl1 free-bytes))
                         (def (ad/storage-deficit sl1 free-bytes))
                         (rsv (ad/storage-reserve sl1 m2)))
-                    (if (and (fx= new-fmt 2) (or (fx< avail 0) (fx< def 0) (fx< rsv 0) (fx> def 0) (fx> rsv avail)))
+                    (if (or (fx< avail 0) (fx< def 0) (fx< rsv 0) (fx> def 0) (fx> rsv avail))
                       (res/Err (EngAdmitStorageFull))
                       (res/Ok (eng-upd-run eng (engine-rebuild-fence-lsn eng) (engine-published-lsn eng)
                                            (engine-durable-frontier eng) (engine-next-lsn eng) (engine-pub-snap eng)
@@ -1096,15 +1129,10 @@
   ;; Collect LSNs of pub-unflushed followed by staged entries in ascending order (100% tail-recursive).
   (def- collect-staged-lsns ((xs (list StagedEntry)) (acc (list i64))) -> (list i64)
     (if (null xs) (reverse acc) (collect-staged-lsns (cdr xs) (cons (stagedentry-lsn (car xs)) acc))))
-
   ;; Collect LSNs of pub-unflushed prepended before staged LSNs (100% tail-recursive).
   (def- collect-unfl-and-staged-lsns ((us (list PubUnflushed)) (st (list StagedEntry)) (acc (list i64))) -> (list i64)
-    (if (null us)
-      (collect-staged-lsns st acc)
-      (collect-unfl-and-staged-lsns (cdr us) st (cons (pubunflushed-lsn (car us)) acc))))
-
-  ;; Poison engine handle immediately on storage write/flush failure (S2, section 6.4); returns (poisoned-eng . lsns)
-  ;; listing EVERY uncommitted/unflushed LSN in `(durable-frontier, next-lsn - 1]` (both `pub-unflushed` and `staged`).
+    (if (null us) (collect-staged-lsns st acc) (collect-unfl-and-staged-lsns (cdr us) st (cons (pubunflushed-lsn (car us)) acc))))
+  ;; Poison engine handle on storage IO failure (S2); returns (poisoned-eng . lsns) of all uncommitted/unflushed LSNs.
   (def eng-on-io-fail ((eng Engine)) -> (pair Engine (list i64))
     (let ((p (eng-with-ctl eng t (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng) (engine-pending-pub eng)
                            (engine-storage-ledger eng) (engine-heap-ledger eng))))
@@ -1175,33 +1203,35 @@
                                                   (tablesnap-delta-rows ts) (tablesnap-tombstones ts))
                               acc)))))
 
-  ;; Sweep all distinct lazy RowSegViews in tbls verifying every 64 KiB block + global monotonicity before checkpoint.
-  (def- sweep-tbls-ckpt-vc ((tids (list i64)) (tbls (map i64 TableSnap)) (vc vv/VerifiedCache))
-      -> (res/Result vv/VerifiedCache EngErr)
+  ;; Sweep all distinct lazy RowSegViews in tbls verifying every 64 KiB block + monotonicity, preserving VblkResult.
+  (def- sweep-tbls-ckpt-vc ((tids (list i64)) (tbls (map i64 TableSnap)) (vc vv/VerifiedCache) (dirty bool))
+      -> (vv/VblkResult (res/Result bool EngErr))
     (if (null tids)
-      (res/Ok vc)
+      (vv/make-vblkresult vc dirty nil (res/Ok t))
       (let ((sv (tablesnap-seg-view (get tbls (car tids)))))
         (if (or (null sv) (not (rsv/rowsegview-is-lazy-p sv)))
-          (sweep-tbls-ckpt-vc (cdr tids) tbls vc)
-          (let ((rs (rsv/row-seg-verify-all-blocks-and-mono sv vc)))
+          (sweep-tbls-ckpt-vc (cdr tids) tbls vc dirty)
+          (let* ((rs (rsv/row-seg-verify-all-blocks-and-mono sv vc))
+                 (d1 (or dirty (vv/vblkresult-dirty rs))))
             (match (vv/vblkresult-val rs)
-              ((res/Err e) (res/Err (map-codec-err e)))
-              ((res/Ok _) (sweep-tbls-ckpt-vc (cdr tids) tbls (vv/vblkresult-vcache rs)))))))))
+              ((res/Err e)
+               (vv/make-vblkresult (vv/vblkresult-vcache rs) d1 (vv/vblkresult-corrupt-id rs) (res/Err (map-codec-err e))))
+              ((res/Ok _) (sweep-tbls-ckpt-vc (cdr tids) tbls (vv/vblkresult-vcache rs) d1))))))))
 
-  ;; Phase 1 of checkpoint with optional explicit seg-format override (0 = use Engine.seg-format, 1 = v1, 2 = v2).
-  ;; Runs mandatory full-block + monotonicity sweep over all input lazy RowSegViews BEFORE replacement!
-  (def eng-ckpt-start-v2 ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64))
-      -> (res/Result CkptStartResult EngErr)
-    (let ((eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override)))
+  ;; Phase 1 of checkpoint threading VblkResult (partial vcache + exact corrupt-id on sweep/merge failure).
+  (def eng-ckpt-start-v2-vcache ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64))
+      -> (vv/VblkResult (res/Result CkptStartResult EngErr))
+    (let ((vc0 (engine-vcache eng))
+          (eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override)))
       (cond
-        ((engine-poisoned eng) (res/Err (EngPoisoned)))
-        ((engine-read-only eng) (res/Err (EngReadOnly)))
-        ((match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (res/Err (EngInvalidState)))
-        ((ad/storageledger-ckpt-active (engine-storage-ledger eng)) (res/Err (EngInvalidState)))
+        ((engine-poisoned eng) (vv/make-vblkresult vc0 nil nil (res/Err (EngPoisoned))))
+        ((engine-read-only eng) (vv/make-vblkresult vc0 nil nil (res/Err (EngReadOnly))))
+        ((match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (vv/make-vblkresult vc0 nil nil (res/Err (EngInvalidState))))
+        ((ad/storageledger-ckpt-active (engine-storage-ledger eng)) (vv/make-vblkresult vc0 nil nil (res/Err (EngInvalidState))))
         ((or (fx<= ckpt-id (engine-last-ckpt-id eng)) (not (dbt/db-u60-valid-p ckpt-id)) (fx< free-bytes 0)
              (and (not (fx= eff-fmt 1)) (not (fx= eff-fmt 2))))
-         (res/Err (EngBadArg)))
-        ((fx>= (engine-manifest-gen eng) (dbt/DB-U60-MAX)) (res/Err (EngAdmitCapacityExceeded)))
+         (vv/make-vblkresult vc0 nil nil (res/Err (EngBadArg))))
+        ((fx>= (engine-manifest-gen eng) (dbt/DB-U60-MAX)) (vv/make-vblkresult vc0 nil nil (res/Err (EngAdmitCapacityExceeded))))
         (t
          (let* ((dsnap (engine-dur-snap eng))
                 (cut (engine-durable-frontier eng))
@@ -1211,34 +1241,47 @@
                 (tids (cd/sort-i64 (map-keys (dbsnap-tables dsnap)) nil))
                 (srcs (build-rsv-srcs tids (dbsnap-tables dsnap) nil)))
            (if (or (fx< est0 0) (fx< pre-pk 0))
-             (res/Err (EngAdmitCapacityExceeded))
+             (vv/make-vblkresult vc0 nil nil (res/Err (EngAdmitCapacityExceeded)))
              (bind (new-logs0 _ol0 _olb0 _rc0 _nlsz0)
                    (rc/split-logs-at-cut (engine-listed-logs eng) cut (engine-log-sizes eng) nil nil 0 0 (map))
                (if (fx> (len new-logs0) (ad/ADMIT-MAX-OP-LOGS))
-                 (res/Err (EngAdmitMaintenanceRequired))
+                 (vv/make-vblkresult vc0 nil nil (res/Err (EngAdmitMaintenanceRequired)))
                  (match (check-and-build-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
                                               (engine-pub-unflushed eng) (engine-staged eng) (PubNone) pre-pk)
-                   ((res/Err e) (res/Err e))
+                   ((res/Err e) (vv/make-vblkresult vc0 nil nil (res/Err e)))
                    ((res/Ok _)
                     (match (ad/admit-start-ckpt (engine-storage-ledger eng) free-bytes est0
                                                 (fx+ (len (engine-listed-segs eng)) 1))
-                      ((res/Err e) (res/Err (map-admit-err e)))
+                      ((res/Err e) (vv/make-vblkresult vc0 nil nil (res/Err (map-admit-err e))))
                       ((res/Ok _)
-                       (match (sweep-tbls-ckpt-vc tids (dbsnap-tables dsnap) (engine-vcache eng))
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok vc1)
-                          (let ((rm (rsv/row-seg-encode-merged-vcache (dbsnap-schema-bytes dsnap) srcs vc1)))
-                            (match (vv/vblkresult-val rm)
-                              ((res/Err e) (res/Err (map-codec-err e)))
-                              ((res/Ok pay)
-                               (let* ((vc2 (vv/vblkresult-vcache rm))
-                                      (sh (sg/make-segheader (sg/SEG-KIND-ROWS) (dbsnap-schema-fp dsnap)
-                                                             (dbsnap-schema-version dsnap) 0 0 cut (len pay) ckpt-id))
-                                      (enc-r (if (fx= eff-fmt 2) (sg/adms-encode-v2 sh pay) (sg/adms-encode sh pay))))
-                                 (match enc-r
-                                   ((res/Err _) (res/Err (EngInvariantErr)))
-                                   ((res/Ok seg-b)
-                                    (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc2)))))))))))))))))))))
+                       (let ((sw (sweep-tbls-ckpt-vc tids (dbsnap-tables dsnap) vc0 nil)))
+                         (match (vv/vblkresult-val sw)
+                           ((res/Err e)
+                            (vv/make-vblkresult (vv/vblkresult-vcache sw) (vv/vblkresult-dirty sw)
+                                                (vv/vblkresult-corrupt-id sw) (res/Err e)))
+                           ((res/Ok _)
+                            (let* ((vc1 (vv/vblkresult-vcache sw)) (d1 (vv/vblkresult-dirty sw))
+                                   (rm (rsv/row-seg-encode-merged-vcache (dbsnap-schema-bytes dsnap) srcs vc1))
+                                   (d2 (or d1 (vv/vblkresult-dirty rm))))
+                              (match (vv/vblkresult-val rm)
+                                ((res/Err e)
+                                 (vv/make-vblkresult (vv/vblkresult-vcache rm) d2 (vv/vblkresult-corrupt-id rm)
+                                                     (res/Err (map-codec-err e))))
+                                ((res/Ok pay)
+                                 (let* ((vc2 (vv/vblkresult-vcache rm))
+                                        (sh (sg/make-segheader (sg/SEG-KIND-ROWS) (dbsnap-schema-fp dsnap)
+                                                               (dbsnap-schema-version dsnap) 0 0 cut (len pay) ckpt-id))
+                                        (enc-r (if (fx= eff-fmt 2) (sg/adms-encode-v2 sh pay) (sg/adms-encode sh pay))))
+                                   (match enc-r
+                                     ((res/Err _) (vv/make-vblkresult vc2 d2 nil (res/Err (EngInvariantErr))))
+                                     ((res/Ok seg-b)
+                                      (vv/make-vblkresult vc2 d2 nil
+                                        (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc2)))))))))))))))))))))))
+
+  ;; Phase 1 of checkpoint with optional explicit seg-format override (0 = use Engine.seg-format, 1 = v1, 2 = v2).
+  (def eng-ckpt-start-v2 ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64))
+      -> (res/Result CkptStartResult EngErr)
+    (vv/vblkresult-val (eng-ckpt-start-v2-vcache eng ckpt-id free-bytes fmt-override)))
 
   ;; Finalize eng-ckpt-start-v2 after segment encoding: builds ADMN manifest with exact ADMN-FEAT-ADMS-V2 bit,
   ;; binds SegEntry.crc32c to the trailing 4-byte CRC (whole-file for v1; meta_crc32c for v2), and admits storage/heap.
@@ -1334,31 +1377,22 @@
 
   ;; True iff any table in tbls holds a host-mapped RowSegView (100% tail-recursive).
   (def- tbls-host-mapped-p ((tids (list i64)) (tbls (map i64 TableSnap))) -> bool
-    (cond
-      ((null tids) nil)
-      (t (let ((vw (tablesnap-seg-view (get tbls (car tids)))))
-           (if (and (not (null vw)) (rsv/rowsegview-host-mapped vw))
-             t
-             (tbls-host-mapped-p (cdr tids) tbls))))))
-
+    (and (not (null tids))
+         (let ((vw (tablesnap-seg-view (get tbls (car tids)))))
+           (or (and (not (null vw)) (rsv/rowsegview-host-mapped vw)) (tbls-host-mapped-p (cdr tids) tbls)))))
   ;; True iff snap holds any host-mapped RowSegView.
   (def- snap-host-mapped-p ((snap DbSnap)) -> bool
     (let ((tbls (dbsnap-tables snap))) (tbls-host-mapped-p (map-keys tbls) tbls)))
-
   ;; True iff any staged entry holds a host-mapped RowSegView (100% tail-recursive).
   (def- staged-host-mapped-p ((xs (list StagedEntry))) -> bool
-    (cond ((null xs) nil) ((snap-host-mapped-p (stagedentry-snap (car xs))) t) (t (staged-host-mapped-p (cdr xs)))))
-
+    (and (not (null xs)) (or (snap-host-mapped-p (stagedentry-snap (car xs))) (staged-host-mapped-p (cdr xs)))))
   ;; True iff any pub-unflushed entry holds a host-mapped RowSegView (100% tail-recursive).
   (def- unfl-host-mapped-p ((xs (list PubUnflushed))) -> bool
-    (cond ((null xs) nil) ((snap-host-mapped-p (pubunflushed-snap (car xs))) t) (t (unfl-host-mapped-p (cdr xs)))))
-
+    (and (not (null xs)) (or (snap-host-mapped-p (pubunflushed-snap (car xs))) (unfl-host-mapped-p (cdr xs)))))
   ;; True iff any live snapshot in eng references a host-mapped RowSegView.
   (def eng-has-host-mapped-view-p ((eng Engine)) -> bool
-    (or (snap-host-mapped-p (engine-pub-snap eng))
-        (snap-host-mapped-p (engine-dur-snap eng))
-        (snap-host-mapped-p (engine-staged-head-snap eng))
-        (staged-host-mapped-p (engine-staged eng))
+    (or (snap-host-mapped-p (engine-pub-snap eng)) (snap-host-mapped-p (engine-dur-snap eng))
+        (snap-host-mapped-p (engine-staged-head-snap eng)) (staged-host-mapped-p (engine-staged eng))
         (unfl-host-mapped-p (engine-pub-unflushed eng))))
 
   ;; Validate a candidate checkpoint replacement row segment at attach time (before manifest write) and build its DbSnap.
@@ -1367,19 +1401,21 @@
     (if (engine-poisoned eng)
       (res/Err (EngPoisoned))
       (match (engine-pending-pub eng)
-        ((PubCkpt _ _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _ _)
+        ((PubCkpt _ _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _ sfmt)
          (let ((se (rc/find-seg-by-name nsegs sn)))
-           (if (or (not (equal nm sn)) (null se))
-             (res/Err (EngBadArg))
-             (match (rsv/row-seg-validate-ckpt-ext seg-bytes host-mapped sb (sg/segentry-crc32c se) cut cid cfp cver)
-               ((res/Err e) (res/Err (map-codec-err e)))
-               ((res/Ok vw)
-                (let ((sc (rsv/rowsegview-schema vw)))
-                  (match (init-rsv-tables (cd/adscpayload-tables sc) vw (map) 0)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok pr)
-                     (res/Ok (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc)
-                                          (rsv/rowsegview-schema-bytes vw) (car pr) (cdr pr)))))))))))
+           (cond
+             ((or (not (equal nm sn)) (null se)) (res/Err (EngBadArg)))
+             ((not (fx= (sg/adms-envelope-version-ext seg-bytes) sfmt)) (res/Err (EngBadPayload)))
+             (t
+              (match (rsv/row-seg-validate-ckpt-ext seg-bytes host-mapped sb (sg/segentry-crc32c se) cut cid cfp cver)
+                ((res/Err e) (res/Err (map-codec-err e)))
+                ((res/Ok vw)
+                 (let ((sc (rsv/rowsegview-schema vw)))
+                   (match (init-rsv-tables (cd/adscpayload-tables sc) vw (map) 0)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pr)
+                      (res/Ok (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc)
+                                           (rsv/rowsegview-schema-bytes vw) (car pr) (cdr pr))))))))))))
         (_ (res/Err (EngInvalidState))))))
 
   ;; Phase 3 (success) with atomic optional pre-validated replacement DbSnap rebase and strict eligible-for-release
@@ -1645,8 +1681,8 @@
   (def- load-table-rows ((snap DbSnap) (tid i64) (rows (list dbt/DbRow))) -> (res/Result DbSnap EngErr)
     (if (not (has (dbsnap-tables snap) tid))
       (res/Err (EngNotFound))
-      (match (apply-ops-cached snap (dbsnap-tables snap) (dbsnap-total-live-bytes snap)
-                               (rsv/rows->put-ops tid rows nil) 0 nil 0 nil nil (vv/vv-cache-new 0))
+      (match (vv/vblkresult-val (apply-ops-cached snap (dbsnap-tables snap) (dbsnap-total-live-bytes snap)
+                                                  (rsv/rows->put-ops tid rows nil) 0 nil 0 nil nil (vv/vv-cache-new 0) nil))
         ((res/Err e) (res/Err e))
         ((res/Ok pr) (res/Ok (car pr))))))
 
@@ -1742,9 +1778,11 @@
                      ((res/Err e) (res/Err e))
                      ((res/Ok s1) (finish-load-row-seg eng h sc s1 seg-len))))))))))))
 
-  ;; Load a verified ADMS v1/v2 `SEG-KIND-ROWS` segment into an empty recovery engine (supports open-verify=2 lazy).
-  (def eng-load-row-segment-ext-v2 ((eng Engine) (seg-name str) (seg-bytes ext-bytes) (exp-crc i64)
-                                    (host-mapped bool) (open-verify i64)) -> (res/Result Engine EngErr)
+  ;; Load a verified ADMS v1/v2 `SEG-KIND-ROWS` segment into an empty recovery engine, reusing optional pre-verified
+  ;; eager VerifiedView (1x CRC total on eager open) or opening lazily under open-verify == 2.
+  (def eng-load-row-segment-ext-v2-pre ((eng Engine) (seg-name str) (seg-bytes ext-bytes) (exp-crc i64)
+                                        (host-mapped bool) (open-verify i64)
+                                        (pre-vv (? (pair sg/SegHeader vv/VerifiedView)))) -> (res/Result Engine EngErr)
     (cond
       ((engine-poisoned eng) (res/Err (EngPoisoned)))
       ((or (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))
@@ -1758,16 +1796,24 @@
          (match (vv/vblkresult-val rl)
            ((res/Err e) (res/Err (map-codec-err e)))
            ((res/Ok pr) (finish-load-rsv (eng-with-vcache eng (vv/vblkresult-vcache rl)) (car pr) (cdr pr))))))
+      ((and (not (null pre-vv)) (fx>= (vv/vv-payload-len (cdr pre-vv)) 24)
+            (ext-bytes-eq-str-at seg-bytes (sg/ADMS-HEADER-BYTES) "ADRS")
+            (fx= (ext-bytes-u32-at seg-bytes (fx+ (sg/ADMS-HEADER-BYTES) 4)) 2))
+       (match (rsv/row-seg-open-from-vv (cdr pre-vv) host-mapped)
+         ((res/Err e) (res/Err (map-codec-err e)))
+         ((res/Ok vw) (finish-load-rsv eng (car pre-vv) vw))))
+      ((and (fx>= (ext-bytes-len seg-bytes) (fx+ (sg/ADMS-HEADER-BYTES) 24))
+            (ext-bytes-eq-str-at seg-bytes (sg/ADMS-HEADER-BYTES) "ADRS")
+            (fx= (ext-bytes-u32-at seg-bytes (fx+ (sg/ADMS-HEADER-BYTES) 4)) 2))
+       (match (rsv/row-seg-open-adms-ext seg-bytes host-mapped)
+         ((res/Err e) (res/Err (map-codec-err e)))
+         ((res/Ok pr) (finish-load-rsv eng (car pr) (cdr pr)))))
       (t (match (sg/adms-decode-ext seg-bytes)
            ((res/Err _) (res/Err (EngBadPayload)))
            ((res/Ok seg)
             (let ((h (sg/segmentext-header seg)) (pay (sg/segmentext-payload seg)))
               (cond
                 ((not (fx= (sg/segheader-kind h) (sg/SEG-KIND-ROWS))) (res/Err (EngBadPayload)))
-                ((rsv/adrs-v2-payload-ext-p pay)
-                 (match (rsv/row-seg-open-adms-ext seg-bytes host-mapped)
-                   ((res/Err e) (res/Err (map-codec-err e)))
-                   ((res/Ok pr) (finish-load-rsv eng (car pr) (cdr pr)))))
                 ((fx>= (sg/segheader-cut-lsn h) (dbt/DB-U60-MAX)) (res/Err (EngAdmitCapacityExceeded)))
                 ((and (not (null (engine-listed-logs eng)))
                       (fx> (fx- (sg/logentry-first-lsn (car (engine-listed-logs eng))) 1) (sg/segheader-cut-lsn h)))
@@ -1775,40 +1821,15 @@
                 ((fx= (sg/adms-envelope-version-ext seg-bytes) (sg/ADMS-V2-VERSION)) (res/Err (EngBadPayload)))
                 (t (load-adrs-v1-seg eng h pay (ext-bytes-len seg-bytes))))))))))
 
-  ;; Load a verified ADMS `SEG-KIND-ROWS` checkpoint segment directly from ext-bytes (eager mode compatibility wrapper).
+  ;; Load a verified ADMS v1/v2 `SEG-KIND-ROWS` segment into an empty recovery engine (supports open-verify=2 lazy).
+  (def eng-load-row-segment-ext-v2 ((eng Engine) (seg-name str) (seg-bytes ext-bytes) (exp-crc i64) (host-mapped bool) (open-verify i64)) -> (res/Result Engine EngErr)
+    (eng-load-row-segment-ext-v2-pre eng seg-name seg-bytes exp-crc host-mapped open-verify nil))
+  ;; Load a verified ADMS `SEG-KIND-ROWS` checkpoint segment directly from ext-bytes (eager compatibility wrapper).
   (def eng-load-row-segment-ext ((eng Engine) (seg-bytes ext-bytes) (host-mapped bool)) -> (res/Result Engine EngErr)
     (eng-load-row-segment-ext-v2 eng "" seg-bytes 0 host-mapped 1))
-
   ;; Load a verified ADMS `SEG-KIND-ROWS` checkpoint segment from a heap str (delegates to eng-load-row-segment-ext).
   (def eng-load-row-segment ((eng Engine) (seg-bytes str)) -> (res/Result Engine EngErr)
     (eng-load-row-segment-ext eng (ext-bytes-from-str seg-bytes) nil))
-
-  ;; Atomically rebase quiescent engine snapshots onto an admitted replacement ADRS v2 RowSegView after checkpoint.
-  (def eng-rebase-row-view ((eng Engine) (seg-bytes ext-bytes) (host-mapped bool)) -> (res/Result Engine EngErr)
-    (if (or (engine-poisoned eng) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng))))
-      (res/Err (EngInvalidState))
-      (match (rsv/row-seg-open-adms-ext seg-bytes host-mapped)
-        ((res/Err e) (res/Err (map-codec-err e)))
-        ((res/Ok pr0)
-         (let* ((hdr (car pr0)) (vw (cdr pr0)) (sc (rsv/rowsegview-schema vw)) (sb (rsv/rowsegview-schema-bytes vw)))
-           (if (or (not (fx= (sg/segheader-kind hdr) (sg/SEG-KIND-ROWS)))
-                   (not (fx= (sg/segheader-cut-lsn hdr) (engine-cut-lsn eng)))
-                   (not (equal (sg/segheader-schema-fp hdr) (engine-cut-schema-fp eng)))
-                   (not (equal (cd/adscpayload-schema-fp sc) (engine-cut-schema-fp eng))))
-             (res/Err (EngSchemaErr))
-             (match (init-rsv-tables (cd/adscpayload-tables sc) vw (map) 0)
-               ((res/Err e) (res/Err e))
-               ((res/Ok pr)
-                (let* ((s1 (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc) sb
-                                        (car pr) (cdr pr)))
-                       (hl1 (recompute-heap (engine-heap-ledger eng) s1 nil nil (engine-pending-pub eng))))
-                  (res/Ok (eng-upd-lay eng (engine-rebuild-fence-lsn eng) (engine-cut-lsn eng)
-                                       (engine-cut-schema-fp eng) (engine-cut-schema-version eng)
-                                       (engine-manifest-gen eng) (engine-selected-slot eng)
-                                       (engine-last-ckpt-id eng) (engine-last-log-seq eng) (engine-pending-pub eng)
-                                       s1 s1 s1 (engine-active-log-seq eng) (engine-active-log-salt eng)
-                                       (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
-                                       (engine-storage-ledger eng) hl1 (engine-v2 eng))))))))))))
 
   ;; Result of validating and applying a replayed ADMM migrate table transition.
   (struct MigReplayRes (tables (map i64 TableSnap)) (total-live i64) (old-peak i64) (saw-target bool)
@@ -1906,12 +1927,13 @@
   ;; Shared replay helper for write ops (ADML-OP-WRITE, ADML-OP-SYNC-MERGE, ADML-OP-GROUP, ADML-OP-CHECKPOINT-MARKER).
   (def- replay-ops-frame ((eng Engine) (ops (list cd/WriteOp)) (lsn i64) (pay-len i64) (confirm-durable bool))
       -> (res/Result Engine EngErr)
-    (let ((s0 (engine-pub-snap eng)))
-      (match (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 nil 0 nil nil
-                               (engine-vcache eng))
+    (let* ((s0 (engine-pub-snap eng))
+           (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 nil 0 nil nil
+                                 (engine-vcache eng) nil)))
+      (match (vv/vblkresult-val ar)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
-         (finish-replay-snap (eng-with-vcache eng (cdr (cdr (cdr pr)))) (car pr) lsn (engine-rebuild-fence-lsn eng)
+         (finish-replay-snap (eng-with-vcache eng (vv/vblkresult-vcache ar)) (car pr) lsn (engine-rebuild-fence-lsn eng)
                              (cd/add-u60 (car (cdr pr)) pay-len) confirm-durable)))))
 
   ;; Apply one consecutive ADML frame (WRITE, MIGRATE, SYNC-MERGE, GROUP, CHECKPOINT-MARKER) during recovery replay.

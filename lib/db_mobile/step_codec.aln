@@ -84,8 +84,9 @@
     (match e ((qr/QryBadPayload) (STATUS-CORRUPT)) (_ (fx+ 200 (qr/qry-err-code e)))))
   ;; Map LiveErr to ADMR status range 301..307.
   (def status-from-live ((e lv/LiveErr)) -> i64 (fx+ 300 (lv/live-err-code e)))
-  ;; Map RecErr to ADMR status range 401..412.
-  (def status-from-rec ((e rc/RecErr)) -> i64 (fx+ 400 (rc/rec-err-code e)))
+  ;; Map RecErr to ADMR status range 401..412, emitting STATUS-CORRUPT (914) for RecSegmentCorrupt.
+  (def status-from-rec ((e rc/RecErr)) -> i64
+    (match e ((rc/RecSegmentCorrupt) (STATUS-CORRUPT)) (_ (fx+ 400 (rc/rec-err-code e)))))
   ;; Map SyncErr integer code to ADMR status range 501..516 without importing sync.
   (def status-from-sync ((code i64)) -> i64 (fx+ 500 code))
   ;; Map AdmcErr integer code to ADMR status range 551..566 without importing sync_codec.

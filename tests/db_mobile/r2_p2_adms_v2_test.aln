@@ -22,6 +22,8 @@
 (import db_mobile.step_local :as loc)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
+(import db_mobile.step_full :as fstep)
+(import db_mobile.seal :as seal)
 (import db_mobile.ffi_slot :as sl)
 (import db_mobile.sync_persist :as sp)
 (import db_mobile.sync :as sy)
@@ -202,12 +204,14 @@
          (vc-good1 (vv/vblkresult-vcache rg1))
          (good-v1-ok (and (match (vv/vblkresult-val rg1) ((res/Ok _) t) (_ nil))
                           (vv/vv-cache-block-verified-p vv-good vc-good1 1)))
-         ;; Now pass vv-bad against vc-good1: MUST fail closed via identity-only `(equal entry-raw vv.raw)`!
-         (fork-rej (match (vv/vblkresult-val (vv/vv-ensure-range vv-bad vc-good1 70000 16))
-                     ((res/Err (cd/CodecBadPayload)) t) (_ nil)))
-         ;; Cross-owner rejection: vv-good (owner=42) against owner=99 cache fails closed.
-         (xown-rej (match (vv/vblkresult-val (vv/vv-ensure-range vv-good (vv/vv-cache-new 99) 0 16))
-                     ((res/Err (cd/CodecBadPayload)) t) (_ nil)))
+         ;; Now pass vv-bad against vc-good1: MUST fail closed via identity-only `(equal entry-raw vv.raw)` with nil cid!
+         (fork-vr (vv/vv-ensure-range vv-bad vc-good1 70000 16))
+         (fork-rej (and (null (vv/vblkresult-corrupt-id fork-vr))
+                        (match (vv/vblkresult-val fork-vr) ((res/Err (cd/CodecBadPayload)) t) (_ nil))))
+         ;; Cross-owner rejection: vv-good (owner=42) against owner=99 cache fails closed with nil corrupt-id (Opus L10).
+         (xown-vr (vv/vv-ensure-range vv-good (vv/vv-cache-new 99) 0 16))
+         (xown-rej (and (null (vv/vblkresult-corrupt-id xown-vr))
+                        (match (vv/vblkresult-val xown-vr) ((res/Err (cd/CodecBadPayload)) t) (_ nil))))
          ;; Sequential vv-open-lazy calls on linear cache mint distinct gen-tags and never alias!
          (open-seq (match (vv/vv-open-lazy raw-bad "seg-1-0.adms" mcrc vc-good1)
                      ((res/Ok x) x) ((res/Err _) (error "open-seq"))))
@@ -222,14 +226,17 @@
          (vc-part (vv/vblkresult-vcache rpart))
          (part-ok (and (match (vv/vblkresult-val rpart) ((res/Err (cd/CodecBadPayload)) t) (_ nil))
                        (vv/vblkresult-dirty rpart)
+                       (equal (vv/vblkresult-corrupt-id rpart) (vv/vv-id vv-bad))
                        (vv/vv-cache-block-verified-p vv-bad vc-part 0)
                        (not (vv/vv-cache-block-verified-p vv-bad vc-part 1))))
-         ;; Empty & invalid span prechecks.
+         ;; Empty & invalid span prechecks (caller span errors NEVER set corrupt-id; Opus L10).
          (plen (vv/vv-payload-len vv-good))
+         (inv-vr (vv/vv-ensure-range vv-good vc-good0 -1 4))
          (spans-ok (and (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 0 0)) ((res/Ok _) t) (_ nil))
                         (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 plen 0)) ((res/Ok _) t) (_ nil))
                         (not (vv/vv-cache-block-verified-p vv-good vc-good0 0))
-                        (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 -1 4)) ((res/Err _) t) (_ nil))
+                        (null (vv/vblkresult-corrupt-id inv-vr))
+                        (match (vv/vblkresult-val inv-vr) ((res/Err _) t) (_ nil))
                         (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 0 -1)) ((res/Err _) t) (_ nil))
                         (match (vv/vblkresult-val (vv/vv-ensure-range vv-good vc-good0 plen 1)) ((res/Err _) t) (_ nil))))
          ;; Eviction and clear drop entries cleanly.
@@ -504,8 +511,12 @@
          ;; Reopen lazy-block with a 1-bit flip in mid-block -> hit corruption -> quarantine -> close clears cache!
          (quar-ok (check-lazy-reopen-quarantine gen-b log1-b (flip-at seg-b (fx+ 80 75000)) seg-nm man-b))
          ;; Hidden-overlay corruption caught by checkpoint full-block sweep!
-         (hidden-ok (check-hidden-overlay-sweep gen-b log1-b (flip-at seg-b (fx+ 80 75000)) seg-nm man-b)))
-    (and cr-ok a30-fail-ok a30-ok ck-ok v2-wire-ok rot-ok bidir-ok quar-ok hidden-ok)))
+         (hidden-ok (check-hidden-overlay-sweep gen-b log1-b (flip-at seg-b (fx+ 80 75000)) seg-nm man-b))
+         ;; Review-seal regressions: Sol #2 (3 heap ckpts survive), Sol #9 (no remint), Opus M8 (unsealed v2 != sealed),
+         ;; Opus H1 (vector quarantine actions 20..24, 26, 27 + vec-put latch), Opus M3 (no false latch on oversized write),
+         ;; Sol #3 (search ckpt quarantine before unpersisted delta), Sol #12 (2->1 reserve check).
+         (seal-ok (check-review-seal-regressions gen-b log1-b seg-b (flip-at seg-b (fx+ 80 75000)) seg-nm man-b)))
+    (and cr-ok a30-fail-ok a30-ok ck-ok v2-wire-ok rot-ok bidir-ok quar-ok hidden-ok seal-ok)))
 
 ;; Build n insert ops starting at pk0 into MvList (100% tail-recursive).
 (def- mk-insert-mvs ((pk i64) (rem i64) (pad str) (acc (list pr/Mv))) -> (list pr/Mv)
@@ -652,6 +663,115 @@
          (ck-ok (and (fx= (admr-status (sstep/searchstepout-resp ck1)) (sc/STATUS-CORRUPT))
                      (ss/core-state-quarantined-p (sstep/searchstate-core (sstep/searchstepout-state ck1))))))
     (and sr-ok ck-ok)))
+
+;; Execute one full heap checkpoint cycle (MAINTAIN 1 -> WRITTEN -> MANIFEST-PUBLISHED) without attach-ext.
+(def- run-heap-ckpt-cycle ((st sstep/SearchState) (cid i64)) -> (pair bool sstep/SearchState)
+  (let* ((ck (sstep/search-step-msg st (mk-req (pr/OP-MAINTAIN)
+               (pr/MvList (vec (pr/MvInt 1) (pr/MvInt cid) (pr/MvInt 33554432))))))
+         (ok1 (fx= (admr-status (sstep/searchstepout-resp ck)) 0))
+         (ckl (sc/mv-as-list (admr-body (sstep/searchstepout-resp ck))))
+         (mgen (if (or (not ok1) (null ckl)) 0 (let ((x (sc/mv-as-int (vec-ref ckl 3)))) (if (null x) 0 x))))
+         (wr (if ok1 (sstep/search-step-msg (sstep/searchstepout-state ck) (mk-req (pr/OP-WRITTEN) (pr/MvNull))) ck))
+         (ok2 (and ok1 (fx= (admr-status (sstep/searchstepout-resp wr)) 0)))
+         (pub (if ok2
+                (sstep/search-step-msg (sstep/searchstepout-state wr)
+                                       (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt mgen)))))
+                wr))
+         (ok3 (and ok2 (fx= (admr-status (sstep/searchstepout-resp pub)) 0))))
+    (cons ok3 (sstep/searchstepout-state pub))))
+
+;; Open FullState in lazy-block writable mode from (gen-b, log1-b, seg-b, seg-nm, man-b).
+(def- open-lazy-full-state ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str) (hid i64))
+    -> fstep/FullState
+  (let* ((f0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+         (o1 (fstep/full-step-msg f0 (mk-req (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes man-b) (pr/MvBytes ""))))))
+         (o2 (fstep/full-step-msg (fstep/fullstepout-state o1)
+               (mk-req (pr/OP-OPEN-BEGIN)
+                       (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt 0)
+                                       (pr/MvInt 33554432) (pr/MvInt 0) (pr/MvInt hid)
+                                       (pr/MvInt 2) (pr/MvInt 2))))))
+         (o3 (fstep/full-step-msg (fstep/fullstepout-state o2)
+               (mk-req (pr/OP-INSPECT)
+                       (pr/MvList (vec (pr/MvList (vec (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
+                                                       (pr/MvStr seg-nm) (pr/MvStr "log-1.adml")))
+                                       (pr/MvList (vec)) (pr/MvInt 64))))))
+         (o4 (fstep/full-step-msg (fstep/fullstepout-state o3)
+               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-b) (pr/MvBool nil))))))
+         (o5 (fstep/full-step-msg (fstep/fullstepout-state o4)
+               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr seg-nm) (pr/MvBytes seg-b) (pr/MvBool nil))))))
+         (o6 (fstep/full-step-msg (fstep/fullstepout-state o5)
+               (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes log1-b) (pr/MvBool t))))))
+         (o7 (fstep/full-step-msg (fstep/fullstepout-state o6)
+               (mk-req (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt 2) (pr/MvBytes "SALT0002"))))))
+         (e7l (sc/mv-as-list (admr-body (fstep/fullstepout-resp o7))))
+         (mb7 (if (null e7l) "" (let ((x (sc/mv-as-bytes (vec-ref e7l 3)))) (if (null x) "" x))))
+         (ng7 (match (sg/admn-decode mb7) ((res/Ok m) (sg/manifest-generation m)) (_ 3)))
+         (o8 (fstep/full-step-msg (fstep/fullstepout-state o7)
+               (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt ng7)))))))
+    (fstep/fullstepout-state o8)))
+
+;; Regression checks sealing Sol #2/#3/#9/#12 and Opus H1/M3/M8/L10.
+(def- check-review-seal-regressions ((gen-b str) (log1-b str) (seg-ok str) (seg-bad str) (seg-nm str) (man-b str))
+    -> bool
+  (let* (;; Opus M8: unsealed ADMS v2 manifest (r1 = 1) MUST NOT be misclassified as sealed!
+         (not-sealed-ok (not (seal/adme-is-sealed-manifest-p man-b)))
+         ;; Sol #9 / Opus L2 + Sol #2: clean lazy heap reopen has EXACTLY 1 vcache entry (zero reminting),
+         ;; survives 3 heap checkpoints without attach-ext, then GET, RANGE, WRITE, and 4th checkpoint ALL succeed!
+         (st0 (open-lazy-search-state gen-b log1-b seg-ok seg-nm man-b 301))
+         (no-remint-ok (fx= (vv/vv-cache-entry-count (ss/r2extstate-verified-blocks (core/corestate-r2 (sstep/searchstate-core st0)))) 1))
+         (c1 (run-heap-ckpt-cycle st0 10))
+         (c2 (run-heap-ckpt-cycle (cdr c1) 11))
+         (c3 (run-heap-ckpt-cycle (cdr c2) 12))
+         (st3 (cdr c3))
+         (g-after3 (sstep/search-step-msg st3 (mk-req (pr/OP-GET) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 140))))))
+         (r-after3 (loc/fast-range-body-vcache (sstep/searchstate-core (sstep/searchstepout-state g-after3)) 1 1 10 5))
+         (st3b (write-batch-n (sstep/searchstepout-state g-after3) 9001 2 "post-3-ckpt"))
+         (c4 (run-heap-ckpt-cycle st3b 13))
+         (sol2-ok (and (car c1) (car c2) (car c3) (car c4)
+                       (fx= (admr-status (sstep/searchstepout-resp g-after3)) 0)
+                       (match (cdr r-after3) ((res/Ok _) t) (_ nil))))
+         ;; Sol #12: eng-set-seg-format enforces reserve check on 2 -> 1 too (0 free_bytes fails with EngAdmitStorageFull).
+         (a30-2to1 (sstep/search-step-msg st3 (mk-req (pr/OP-MAINTAIN)
+                     (pr/MvList (vec (pr/MvInt 30) (pr/MvInt 1) (pr/MvInt 0))))))
+         (sol12-ok (fx= (admr-status (sstep/searchstepout-resp a30-2to1))
+                        (sc/status-from-eng (en/EngAdmitStorageFull))))
+         ;; Opus M3: oversized client write (exceeding 3.5 MiB frame limit) returns EngFrameTooLarge (113), NEVER 914,
+         ;; and NEVER falsely quarantines the handle!
+         (big-str (rep-str "zzzzzzzz" 62500 (strbuf-new 500000)))
+         (big-ops (apply vec (mk-insert-mvs 9500 8 big-str nil)))
+         (w-big (sstep/search-step-msg st3 (mk-req (pr/OP-WRITE) (pr/MvList (vec (pr/MvList big-ops) (pr/MvInt 67108864))))))
+         (m3-ok (and (not (fx= (admr-status (sstep/searchstepout-resp w-big)) (sc/STATUS-CORRUPT)))
+                     (not (ss/core-state-quarantined-p (sstep/searchstate-core (sstep/searchstepout-state w-big))))))
+         ;; Opus H1 & Sol #3: vector put on corrupt row pk=140 latches quarantine, then actions 20..24, 26, 27 all -> 914!
+         (f0 (open-lazy-full-state gen-b log1-b seg-bad seg-nm man-b 302))
+         (fv-reg (fstep/full-step-msg f0 (mk-req (pr/OP-MAINTAIN)
+                   (pr/MvList (vec (pr/MvInt 20) (pr/MvInt 10) (pr/MvInt 0) (pr/MvInt 4) (pr/MvInt 1048576) (pr/MvInt 1))))))
+         (f1 (fstep/fullstepout-state fv-reg))
+         (vec4 (pr/MvList (vec (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0))))
+         (fv-put-bad (fstep/full-step-msg f1 (mk-req (pr/OP-MAINTAIN)
+                       (pr/MvList (vec (pr/MvInt 21) (pr/MvInt 10) (pr/MvInt 140) vec4 (pr/MvInt 1) (pr/MvInt 0))))))
+         (fq (fstep/fullstepout-state fv-put-bad))
+         (a20 (fstep/full-step-msg fq (mk-req (pr/OP-MAINTAIN)
+                (pr/MvList (vec (pr/MvInt 20) (pr/MvInt 11) (pr/MvInt 0) (pr/MvInt 4) (pr/MvInt 1048576) (pr/MvInt 1))))))
+         (a21 (fstep/full-step-msg fq (mk-req (pr/OP-MAINTAIN)
+                (pr/MvList (vec (pr/MvInt 21) (pr/MvInt 10) (pr/MvInt 1) vec4 (pr/MvInt 1) (pr/MvInt 0))))))
+         (a22 (fstep/full-step-msg fq (mk-req (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 22) (pr/MvInt 10) (pr/MvInt 1))))))
+         (a23 (fstep/full-step-msg fq (mk-req (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 23) (pr/MvInt 10))))))
+         (a24 (fstep/full-step-msg fq (mk-req (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 24) (pr/MvInt 10))))))
+         (a26 (fstep/full-step-msg fq (mk-req (pr/OP-MAINTAIN)
+                (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 12) (pr/MvInt 1048576) (pr/MvBytes "bad") (pr/MvInt 1))))))
+         (a27 (fstep/full-step-msg fq (mk-req (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 27) (pr/MvInt 10))))))
+         (vec-q-ok (and (fx= (admr-status (fstep/fullstepout-resp fv-reg)) 0)
+                        (fx= (admr-status (fstep/fullstepout-resp fv-put-bad)) (sc/STATUS-CORRUPT))
+                        (ss/core-state-quarantined-p (sstep/searchstate-core (fstep/fullstate-search fq)))
+                        (fx= (admr-status (fstep/fullstepout-resp a20)) (sc/STATUS-CORRUPT))
+                        (fx= (admr-status (fstep/fullstepout-resp a21)) (sc/STATUS-CORRUPT))
+                        (fx= (admr-status (fstep/fullstepout-resp a22)) (sc/STATUS-CORRUPT))
+                        (fx= (admr-status (fstep/fullstepout-resp a23)) (sc/STATUS-CORRUPT))
+                        (fx= (admr-status (fstep/fullstepout-resp a24)) (sc/STATUS-CORRUPT))
+                        (fx= (admr-status (fstep/fullstepout-resp a26)) (sc/STATUS-CORRUPT))
+                        (fx= (admr-status (fstep/fullstepout-resp a27)) (sc/STATUS-CORRUPT)))))
+    (and not-sealed-ok no-remint-ok sol2-ok sol12-ok m3-ok vec-q-ok)))
 
 ;; Main entrypoint: return 0 when all 5 groups pass, else 1-based failing group index.
 (def main () -> i64

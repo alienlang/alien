@@ -28,6 +28,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef ADM_ENABLE_TEST_HOOKS
+#include <stdatomic.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2388,6 +2391,24 @@ AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint6
     return ADM_OK;
 }
 
+#ifdef ADM_ENABLE_TEST_HOOKS
+static _Atomic uint64_t g_adm_madv_normal_calls = 0u;
+static _Atomic uint64_t g_adm_madv_random_calls = 0u;
+static _Atomic uint64_t g_adm_madv_willneed_calls = 0u;
+
+void adm_test_reset_madv_counts(void) {
+    atomic_store_explicit(&g_adm_madv_normal_calls, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_adm_madv_random_calls, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_adm_madv_willneed_calls, 0u, memory_order_relaxed);
+}
+
+void adm_test_get_madv_counts(uint64_t *normal_out, uint64_t *random_out, uint64_t *willneed_out) {
+    if (normal_out != NULL) *normal_out = atomic_load_explicit(&g_adm_madv_normal_calls, memory_order_relaxed);
+    if (random_out != NULL) *random_out = atomic_load_explicit(&g_adm_madv_random_calls, memory_order_relaxed);
+    if (willneed_out != NULL) *willneed_out = atomic_load_explicit(&g_adm_madv_willneed_calls, memory_order_relaxed);
+}
+#endif
+
 AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, uint64_t expected_len,
                                         int seg_kind, void **out_base, size_t *out_len) {
     if (h == NULL || h->ed_fd < 0 || fname == NULL || out_base == NULL || out_len == NULL ||
@@ -2439,6 +2460,13 @@ AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, ui
     /* Eager full-file sweeps (ADMS v1, ADMS v2 FULL, SEARCH) default to MADV_NORMAL;
      * MADV_RANDOM is applied only when explicitly requested via ADM_MMAP_FLAG_RANDOM. */
     (void)madvise(base, map_len, use_random ? MADV_RANDOM : MADV_NORMAL);
+#ifdef ADM_ENABLE_TEST_HOOKS
+    if (use_random) {
+        atomic_fetch_add_explicit(&g_adm_madv_random_calls, 1u, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_adm_madv_normal_calls, 1u, memory_order_relaxed);
+    }
+#endif
 #else
     (void)use_random;
 #endif
