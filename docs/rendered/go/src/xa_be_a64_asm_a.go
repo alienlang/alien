@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2671,19 +2685,29 @@ func xaBeA64PeepTryPairRq(i0 any, i1 any, a16 any) any {
 	}
 }
 
-// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+// only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
 // local
-func xaBeA64PeepPairRqLoop(xs any, a16 any, acc any) any {
+func xaBeA64PeepPairRqLoop(xs any, a16 any, x16Ok any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
 		i0 := alHead(xs)
 		r1 := alTail(xs)
-		pr := func() any { if pairp(r1) { return xaBeA64PeepTryPairRq(i0, alHead(r1), a16) }; return nil }()
+		tail := func() any { if pairp(r1) { return alTail(r1) }; return nil }()
+		pr := func() any {
+			if (pairp(r1) &&
+				(alTruthy(xaBeA64PeepGprDeadInP(tail, 16, 16)) ||
+					alTruthy(xaBeA64PeepX16DeadTailP(tail, x16Ok, 16)))) {
+				return xaBeA64PeepTryPairRq(i0, alHead(r1), a16)
+			} else {
+				return nil
+			}
+		}()
 		if (!(pr == nil)) {
-			return xaBeA64PeepPairRqLoop(alTail(r1), a16, xaRevPrepend(pr, acc))
+			return xaBeA64PeepPairRqLoop(tail, a16, x16Ok, xaRevPrepend(pr, acc))
 		} else {
-			return xaBeA64PeepPairRqLoop(r1, xaBeA64PeepA16Step(i0, a16), alCons(i0, acc))
+			return xaBeA64PeepPairRqLoop(r1, xaBeA64PeepA16Step(i0, a16), x16Ok, alCons(i0, acc))
 		}
 	}
 }
@@ -3069,7 +3093,7 @@ func xaBeA64PeepPairLdstEx(xs any, acc any, fpOnly any) any {
 	x17Ok := ((!alTruthy(fpOnly)) && (!(alTruthy(xaBeA64PeepRegUeP(xs, 17, nil)))))
 	xs1 := func() any { if ((acc == nil) && (!(alTruthy(xaBeA64PeepHasPairP(xs, fpOnly, x17Ok))))) { return xs }; return xaBeA64PeepPairLdstLoop(xs, acc, fpOnly, x17Ok) }()
 	xs2 := func() any { if ((!(alEq(xs1, xs))) && alTruthy(xaBeA64PeepHasPairP(xs1, fpOnly, x17Ok))) { return xaBeA64PeepPairLdstLoop(xs1, nil, fpOnly, x17Ok) }; return xs1 }()
-	xs3 := func() any { if ((!alTruthy(fpOnly)) && alTruthy(xaBeA64PeepHasRqP(xs2))) { return xaBeA64PeepPairRqLoop(xs2, map[any]any{}, nil) }; return xs2 }()
+	xs3 := func() any { if ((!alTruthy(fpOnly)) && alTruthy(xaBeA64PeepHasRqP(xs2))) { return xaBeA64PeepPairRqLoop(xs2, map[any]any{}, (!(alTruthy(xaBeA64PeepX16UeP(xs2, nil)))), nil) }; return xs2 }()
 	xs4 := func() any { if ((!alTruthy(fpOnly)) && (acc == nil)) { return xaBeA64PeepFoldDeadFpInit(xs3, nil) }; return xs3 }()
 	if ((!alTruthy(fpOnly)) && (acc == nil)) {
 		return xaBeA64PeepMergeEpilogues(xs4)

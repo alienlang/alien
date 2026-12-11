@@ -3191,6 +3191,7 @@ fun xalStR16Malformed(): Any? {
     val e6 = xalErrOf(xalParseXao1("XAO1 o1_\nXAO1 o2_\nEND\n"))
     val e7 = xalErrOf(xalParseXao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n"))
     val e8 = xalErrOf(xalParseXao1("XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n"))
+    val e9 = xalErrOf(xalParseXao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 0100009021000091\nTEXT_REL_A64_ADR21 4 foo\nEND\n"))
     val ex1 = xalErrOf(xalDecodeXao2Safe("XAO7" + xalZeros(88L)))
     val ex2 = xalErrOf(xalDecodeXao2Safe(bytesConcat(listOf("XAO7", bytesU32(32L), bytesU32(3L), xalZeros(80L), "o1_"))))
     val ex3 = xalErrOf(
@@ -3246,6 +3247,7 @@ fun xalStR16Malformed(): Any? {
         e6 != null &&
         e7 != null &&
         e8 != null &&
+        e9 != null &&
         ex1 != null &&
         ex2 != null &&
         ex3 != null &&

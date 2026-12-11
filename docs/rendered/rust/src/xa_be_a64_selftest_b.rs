@@ -4468,6 +4468,45 @@ pub fn xa_be_a64_w256_selftest() -> Val {
         None,
         true
     );
+    let live16 = xa_be_a64_peep_pair_ldst_ex(
+        vec![
+            vec![sym("add-i"), 2, 1, 16],
+            vec![sym("movz"), 16, 42, 0],
+            vec![sym("ldr-rq"), 0, 20, 1, 0],
+            vec![sym("ldr-rq"), 1, 20, 2, 0],
+            vec![sym("add-r"), 0, 0, 16],
+            vec![sym("ret")]
+        ],
+        None,
+        None
+    );
+    let live16_br = xa_be_a64_peep_pair_ldst_ex(
+        vec![
+            vec![sym("add-i"), 2, 1, 16],
+            vec![sym("movz"), 16, 42, 0],
+            vec![sym("ldr-rq"), 0, 20, 1, 0],
+            vec![sym("ldr-rq"), 1, 20, 2, 0],
+            vec![sym("b"), ".Luse16"],
+            vec![sym("lbl"), ".Luse16"],
+            vec![sym("add-r"), 0, 0, 16],
+            vec![sym("ret")]
+        ],
+        None,
+        None
+    );
+    let dead16_ok = xa_be_a64_peep_pair_ldst_ex(
+        vec![
+            vec![sym("add-i"), 2, 1, 16],
+            vec![sym("movz"), 16, 42, 0],
+            vec![sym("ldr-rq"), 0, 20, 1, 0],
+            vec![sym("ldr-rq"), 1, 20, 2, 0],
+            vec![sym("movz"), 16, 99, 0],
+            vec![sym("add-r"), 0, 0, 16],
+            vec![sym("ret")]
+        ],
+        None,
+        None
+    );
     let pr = xa_air_parse_str(xa_be_a64_w256_selftest_src());
     let fn0 = (if al_truthy(&(head(pr))) { head(xa_air_mod_funcs(tail(pr))) } else { None });
     let fn1 = (if fn0.is_none() { None } else { xa_be_a64_neon_w256_fn(fn0) });
@@ -4550,18 +4589,54 @@ pub fn xa_be_a64_w256_selftest() -> Val {
                                         vec![sym("ldr-rq"), 0, 20, 1, 0],
                                         vec![sym("ldr-rq"), 1, 20, 2, 0]
                                     ]) {
-                                    if (!fn1.is_none()) {
-                                        if (!al_truthy(&(xa_air_opt_lv_avx2_p(fn1)))) {
-                                            if (!bfn1.is_none()) {
-                                                if (!al_truthy(&(xa_air_opt_lv_avx2_p(bfn1)))) {
-                                                    if al_truthy(&(b_strip)) {
-                                                        if al_truthy(&(b_no_h4)) {
-                                                            if al_truthy(&(lf_ok)) {
-                                                                if al_truthy(&(dv_ok)) {
-                                                                    if (!ir.is_none()) {
-                                                                        if al_truthy(&(xa_be_a64_ir_has_op_p(ir, sym("ldp-q-off")))) {
-                                                                            if al_truthy(&(xa_be_a64_ir_has_op_p(ir, sym("stp-q-off")))) {
-                                                                                xa_be_a64_ir_has_op_p(ir, sym("v-fadd"))
+                                    if (live16 == vec![
+                                            vec![sym("add-i"), 2, 1, 16],
+                                            vec![sym("movz"), 16, 42, 0],
+                                            vec![sym("ldr-rq"), 0, 20, 1, 0],
+                                            vec![sym("ldr-rq"), 1, 20, 2, 0],
+                                            vec![sym("add-r"), 0, 0, 16],
+                                            vec![sym("ret")]
+                                        ]) {
+                                        if (live16_br == vec![
+                                                vec![sym("add-i"), 2, 1, 16],
+                                                vec![sym("movz"), 16, 42, 0],
+                                                vec![sym("ldr-rq"), 0, 20, 1, 0],
+                                                vec![sym("ldr-rq"), 1, 20, 2, 0],
+                                                vec![sym("b"), ".Luse16"],
+                                                vec![sym("lbl"), ".Luse16"],
+                                                vec![sym("add-r"), 0, 0, 16],
+                                                vec![sym("ret")]
+                                            ]) {
+                                            if (dead16_ok == vec![
+                                                    vec![sym("add-i"), 2, 1, 16],
+                                                    vec![sym("movz"), 16, 42, 0],
+                                                    vec![sym("add-r"), 16, 20, 1],
+                                                    vec![sym("ldp-q-off"), 0, 1, 16, 0],
+                                                    vec![sym("movz"), 16, 99, 0],
+                                                    vec![sym("add-r"), 0, 0, 16],
+                                                    vec![sym("ret")]
+                                                ]) {
+                                                if (!fn1.is_none()) {
+                                                    if (!al_truthy(&(xa_air_opt_lv_avx2_p(fn1)))) {
+                                                        if (!bfn1.is_none()) {
+                                                            if (!al_truthy(&(xa_air_opt_lv_avx2_p(bfn1)))) {
+                                                                if al_truthy(&(b_strip)) {
+                                                                    if al_truthy(&(b_no_h4)) {
+                                                                        if al_truthy(&(lf_ok)) {
+                                                                            if al_truthy(&(dv_ok)) {
+                                                                                if (!ir.is_none()) {
+                                                                                    if al_truthy(&(xa_be_a64_ir_has_op_p(ir, sym("ldp-q-off")))) {
+                                                                                        if al_truthy(&(xa_be_a64_ir_has_op_p(ir, sym("stp-q-off")))) {
+                                                                                            xa_be_a64_ir_has_op_p(ir, sym("v-fadd"))
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
                                                                             } else {
                                                                                 None
                                                                             }

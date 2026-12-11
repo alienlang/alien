@@ -2696,18 +2696,28 @@ private fun xaBeA64PeepTryPairRq(i0: Any?, i1: Any?, a16: Any?): Any? {
     }
 }
 
-// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
-private fun xaBeA64PeepPairRqLoop(xs: Any?, a16: Any?, acc: Any?): Any? {
+// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+// only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
+private fun xaBeA64PeepPairRqLoop(xs: Any?, a16: Any?, x16Ok: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
         val i0 = xs.first
         val r1 = xs.second
-        val pr = if (pairp(r1)) xaBeA64PeepTryPairRq(i0, r1.first, a16) else null
+        val tail = if (pairp(r1)) r1.second else null
+        val pr = run {
+            if (pairp(r1) &&
+                (xaBeA64PeepGprDeadInP(tail, 16L, 16L) != null ||
+                    xaBeA64PeepX16DeadTailP(tail, x16Ok, 16L) != null)) {
+                xaBeA64PeepTryPairRq(i0, r1.first, a16)
+            } else {
+                null
+            }
+        }
         if (pr != null) {
-            return xaBeA64PeepPairRqLoop(r1.second, a16, xaRevPrepend(pr, acc))
+            return xaBeA64PeepPairRqLoop(tail, a16, x16Ok, xaRevPrepend(pr, acc))
         } else {
-            return xaBeA64PeepPairRqLoop(r1, xaBeA64PeepA16Step(i0, a16), Pair(i0, acc))
+            return xaBeA64PeepPairRqLoop(r1, xaBeA64PeepA16Step(i0, a16), x16Ok, Pair(i0, acc))
         }
     }
 }
@@ -3067,7 +3077,7 @@ fun xaBeA64PeepPairLdstEx(xs: Any?, acc: Any?, fpOnly: Any?): Any? {
     val x17Ok = (!(fpOnly != null) && !(xaBeA64PeepRegUeP(xs, 17L, null) != null))
     val xs1 = if (acc == null && !(xaBeA64PeepHasPairP(xs, fpOnly, x17Ok) != null)) xs else xaBeA64PeepPairLdstLoop(xs, acc, fpOnly, x17Ok)
     val xs2 = if (!(xs1 == xs) && xaBeA64PeepHasPairP(xs1, fpOnly, x17Ok) != null) xaBeA64PeepPairLdstLoop(xs1, null, fpOnly, x17Ok) else xs1
-    val xs3 = if (!(fpOnly != null) && xaBeA64PeepHasRqP(xs2) != null) xaBeA64PeepPairRqLoop(xs2, emptyMap(), null) else xs2
+    val xs3 = if (!(fpOnly != null) && xaBeA64PeepHasRqP(xs2) != null) xaBeA64PeepPairRqLoop(xs2, emptyMap(), !(xaBeA64PeepX16UeP(xs2, null) != null), null) else xs2
     val xs4 = if (!(fpOnly != null) && acc == null) xaBeA64PeepFoldDeadFpInit(xs3, null) else xs3
     if (!(fpOnly != null) && acc == null) {
         return xaBeA64PeepMergeEpilogues(xs4)

@@ -2329,21 +2329,28 @@ xa_be_a64_peep_try_pair_rq(I0, I1, A16) ->
             end
     end.
 
-%% Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+%% Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+%% only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
 % local
-xa_be_a64_peep_pair_rq_loop(Xs, A16, Acc) ->
+xa_be_a64_peep_pair_rq_loop(Xs, A16, X16Ok, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             I0 = al_car(Xs),
             R1 = al_cdr(Xs),
-            Pr = case (is_list(R1) andalso R1 =/= []) of
+            Tail = case (is_list(R1) andalso R1 =/= []) of
+                true -> al_cdr(R1);
+                false -> nil
+            end,
+            Pr = case ((is_list(R1) andalso R1 =/= []) andalso
+                (al_truthy(xa_be_a64_peep_gpr_dead_in_p(Tail, 16, 16)) orelse
+                    al_truthy(xa_be_a64_peep_x16_dead_tail_p(Tail, X16Ok, 16)))) of
                 true -> xa_be_a64_peep_try_pair_rq(I0, al_car(R1), A16);
                 false -> nil
             end,
             case (not (Pr =:= nil orelse Pr =:= [])) of
-                true -> xa_be_a64_peep_pair_rq_loop(al_cdr(R1), A16, xa_rev_prepend(Pr, Acc));
-                false -> xa_be_a64_peep_pair_rq_loop(R1, xa_be_a64_peep_a16_step(I0, A16), al_cons(I0, Acc))
+                true -> xa_be_a64_peep_pair_rq_loop(Tail, A16, X16Ok, xa_rev_prepend(Pr, Acc));
+                false -> xa_be_a64_peep_pair_rq_loop(R1, xa_be_a64_peep_a16_step(I0, A16), X16Ok, al_cons(I0, Acc))
             end
     end.
 
@@ -2733,7 +2740,7 @@ xa_be_a64_peep_pair_ldst_ex(Xs, Acc, FpOnly) ->
         false -> Xs1
     end,
     Xs3 = case ((not al_truthy(FpOnly)) andalso al_truthy(xa_be_a64_peep_has_rq_p(Xs2))) of
-        true -> xa_be_a64_peep_pair_rq_loop(Xs2, #{}, nil);
+        true -> xa_be_a64_peep_pair_rq_loop(Xs2, #{}, (not al_truthy(xa_be_a64_peep_x16_ue_p(Xs2, nil))), nil);
         false -> Xs2
     end,
     Xs4 = case ((not al_truthy(FpOnly)) andalso (Acc =:= nil orelse Acc =:= [])) of

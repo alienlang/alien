@@ -2283,18 +2283,27 @@ private func xaBeA64PeepTryPairRq(_ i0: Any?, _ i1: Any?, _ a16: Any?) -> Any? {
     }
 }
 
-/// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
-private func xaBeA64PeepPairRqLoop(_ xs: Any?, _ a16: Any?, _ acc: Any?) -> Any? {
+/// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+/// only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
+private func xaBeA64PeepPairRqLoop(_ xs: Any?, _ a16: Any?, _ x16Ok: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return reverse(acc)
     } else {
         let i0 = xs.0
         let r1 = xs.1
-        let pr = (pairp(r1) ? xaBeA64PeepTryPairRq(i0, r1.0, a16) : nil)
+        let tail = (pairp(r1) ? r1.1 : nil)
+        let pr = ({
+            if (pairp(r1) &&
+                (xaBeA64PeepGprDeadInP(tail, 16, 16) != nil || xaBeA64PeepX16DeadTailP(tail, x16Ok, 16) != nil)) {
+                return xaBeA64PeepTryPairRq(i0, r1.0, a16)
+            } else {
+                return nil
+            }
+        }())
         if pr != nil {
-            return xaBeA64PeepPairRqLoop(r1.1, a16, xaRevPrepend(pr, acc))
+            return xaBeA64PeepPairRqLoop(tail, a16, x16Ok, xaRevPrepend(pr, acc))
         } else {
-            return xaBeA64PeepPairRqLoop(r1, xaBeA64PeepA16Step(i0, a16), (i0, acc))
+            return xaBeA64PeepPairRqLoop(r1, xaBeA64PeepA16Step(i0, a16), x16Ok, (i0, acc))
         }
     }
 }
@@ -2623,7 +2632,7 @@ func xaBeA64PeepPairLdstEx(_ xs: Any?, _ acc: Any?, _ fpOnly: Any?) -> Any? {
     let x17Ok = (!(fpOnly != nil) && !(xaBeA64PeepRegUeP(xs, 17, nil) != nil))
     let xs1 = ((acc == nil && !(xaBeA64PeepHasPairP(xs, fpOnly, x17Ok) != nil)) ? xs : xaBeA64PeepPairLdstLoop(xs, acc, fpOnly, x17Ok))
     let xs2 = ((!(xs1 == xs) && xaBeA64PeepHasPairP(xs1, fpOnly, x17Ok) != nil) ? xaBeA64PeepPairLdstLoop(xs1, nil, fpOnly, x17Ok) : xs1)
-    let xs3 = ((!(fpOnly != nil) && xaBeA64PeepHasRqP(xs2) != nil) ? xaBeA64PeepPairRqLoop(xs2, [:], nil) : xs2)
+    let xs3 = ((!(fpOnly != nil) && xaBeA64PeepHasRqP(xs2) != nil) ? xaBeA64PeepPairRqLoop(xs2, [:], !(xaBeA64PeepX16UeP(xs2, nil) != nil), nil) : xs2)
     let xs4 = ((!(fpOnly != nil) && acc == nil) ? xaBeA64PeepFoldDeadFpInit(xs3, nil) : xs3)
     if (!(fpOnly != nil) && acc == nil) {
         return xaBeA64PeepMergeEpilogues(xs4)

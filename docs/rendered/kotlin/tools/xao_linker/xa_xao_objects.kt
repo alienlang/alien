@@ -2943,7 +2943,7 @@ fun xalCheckRelsBounds(rels: List<XalIntStrPair>, secLen: Long, isA64: Boolean, 
                 isCdata -> {
                     8L
                 }
-                (isA64 && kind == 3L) -> {
+                (isA64 && kind >= 2L) -> {
                     8L
                 }
                 else -> {
