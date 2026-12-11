@@ -238,12 +238,12 @@ int main(void) {
         int32_t open_rc;
         bool open_fallback;
     } kCases[] = {
-        {101u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
-        {102u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
-        {105u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
-        {106u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
-        {110u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
-        {111u, ADM_ERR_CORRUPT,              ADM_ERR_CAPACITY_EXCEEDED,      ADM_OK,                       true},
+        {101u, ADM_ERR_BAD_ARG,              ADM_ERR_BAD_ARG,                ADM_OK,                       true},
+        {102u, ADM_ERR_BAD_ARG,              ADM_ERR_BAD_ARG,                ADM_OK,                       true},
+        {105u, ADM_ERR_POISONED,             ADM_ERR_POISONED,               ADM_ERR_POISONED,             false},
+        {106u, ADM_ERR_BUSY,                 ADM_ERR_BUSY,                   ADM_OK,                       true},
+        {110u, ADM_ERR_QUOTA_FULL,           ADM_ERR_QUOTA_FULL,             ADM_OK,                       true},
+        {111u, ADM_ERR_CAPACITY_EXCEEDED,    ADM_ERR_CAPACITY_EXCEEDED,      ADM_OK,                       true},
         {112u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
         {901u, ADM_ERR_BAD_ARG,              ADM_ERR_BAD_ARG,                ADM_OK,                       true},
         {902u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
@@ -252,6 +252,7 @@ int main(void) {
         {909u, ADM_ERR_POISONED,             ADM_ERR_POISONED,               ADM_ERR_POISONED,             false},
         {912u, ADM_ERR_NOT_FOUND,            ADM_ERR_NOT_FOUND,              ADM_OK,                       true},
         {913u, ADM_ERR_BUSY,                 ADM_ERR_BUSY,                   ADM_OK,                       true},
+        {914u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
         {999u, ADM_ERR_CORRUPT,              ADM_ERR_CORRUPT,                ADM_ERR_CORRUPT,              false},
     };
 
