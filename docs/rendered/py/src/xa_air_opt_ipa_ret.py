@@ -1643,25 +1643,28 @@ def xa_air_ipa_any_spec_p(ks, specs):
 # Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
 # `data-kinds` name the `f64` literals).
 def xa_air_ipa_ret_sroa(funcs, data_kinds):
-    fm = xa_air_sroa_fn_map(funcs, {})
-    lcs = xa_air_ipa_ret_locals(map_keys(xa_air_ipa_called_names(funcs, {})), fm, data_kinds, {}, {})
-    if al_num_eq(al_len(lcs), 0):
+    if (pairp(funcs) and al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "wasm-compact"))):
         return funcs
     else:
-        specs = xa_air_ipa_spec_fix(map_keys(lcs), lcs, {}, fm, al_wrap((al_len(lcs) + 1)))
-        if (not al_truthy(xa_air_ipa_any_spec_p(map_keys(specs), specs))):
+        fm = xa_air_sroa_fn_map(funcs, {})
+        lcs = xa_air_ipa_ret_locals(map_keys(xa_air_ipa_called_names(funcs, {})), fm, data_kinds, {}, {})
+        if al_num_eq(al_len(lcs), 0):
             return funcs
         else:
-            p1 = xa_air_ipa_ret_sroa_loop(funcs, True, [fm, specs, {}, 0, 0, 0, None, lcs], None, None)
-            p2 = xa_air_ipa_ret_sroa_loop(nth(0, p1), None, nth(1, p1), None, None)
-            c1 = reverse(nth(6, nth(1, p2)))
-            st2 = xa_air_ipa_st_new_fns(nth(1, p2), None)
-            p3 = xa_air_ipa_ret_sroa_loop(c1, True, st2, None, None)
-            p4 = xa_air_ipa_ret_sroa_loop(nth(0, p3), None, nth(1, p3), None, None)
-            if (al_truthy(nth(2, p1)) or al_truthy(nth(2, p2))):
-                return xa_append_fast(nth(0, p2), xa_append_fast(nth(0, p4), reverse(nth(6, nth(1, p4)))))
-            else:
+            specs = xa_air_ipa_spec_fix(map_keys(lcs), lcs, {}, fm, al_wrap((al_len(lcs) + 1)))
+            if (not al_truthy(xa_air_ipa_any_spec_p(map_keys(specs), specs))):
                 return funcs
+            else:
+                p1 = xa_air_ipa_ret_sroa_loop(funcs, True, [fm, specs, {}, 0, 0, 0, None, lcs], None, None)
+                p2 = xa_air_ipa_ret_sroa_loop(nth(0, p1), None, nth(1, p1), None, None)
+                c1 = reverse(nth(6, nth(1, p2)))
+                st2 = xa_air_ipa_st_new_fns(nth(1, p2), None)
+                p3 = xa_air_ipa_ret_sroa_loop(c1, True, st2, None, None)
+                p4 = xa_air_ipa_ret_sroa_loop(nth(0, p3), None, nth(1, p3), None, None)
+                if (al_truthy(nth(2, p1)) or al_truthy(nth(2, p2))):
+                    return xa_append_fast(nth(0, p2), xa_append_fast(nth(0, p4), reverse(nth(6, nth(1, p4)))))
+                else:
+                    return funcs
 
 # Pass B state `st` with its list of new clones replaced by `fns`.
 def xa_air_ipa_st_new_fns(st, fns):

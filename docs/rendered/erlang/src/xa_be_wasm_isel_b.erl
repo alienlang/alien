@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_nf_scan_insts/10, xa_be_wasm_nf_scan_term/9, xa_be_wasm_nf_scan_blks/11, xa_be_wasm_nf_summaries/5, xa_be_wasm_nf_all_in_p/2, xa_be_wasm_nf_tail_rev/2, xa_be_wasm_nf_outside_seeds/3, xa_be_wasm_nf_tail_close/3, xa_be_wasm_nf_keep_not_bad/3, xa_be_wasm_nf_step/4, xa_be_wasm_nf_step_raw/4, xa_be_wasm_noframe_nat_set/3, xa_be_wasm_insts_no_sp_p/4, xa_be_wasm_all_sp_cold_p/4, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params_loop/6, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3, xa_be_wasm_peep_dead_rw/6, xa_be_wasm_peep_and_id/4, xa_be_wasm_peep_narrow_unscale/2]).
+-export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_nf_scan_insts/10, xa_be_wasm_nf_scan_term/9, xa_be_wasm_nf_scan_blks/11, xa_be_wasm_nf_summaries/5, xa_be_wasm_nf_all_in_p/2, xa_be_wasm_nf_tail_rev/2, xa_be_wasm_nf_outside_seeds/3, xa_be_wasm_nf_tail_close/3, xa_be_wasm_nf_keep_not_bad/3, xa_be_wasm_nf_step/4, xa_be_wasm_nf_step_raw/4, xa_be_wasm_noframe_nat_set/3, xa_be_wasm_insts_no_sp_p/4, xa_be_wasm_all_sp_cold_p/4, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3, xa_be_wasm_peep_dead_rw/6, xa_be_wasm_peep_and_id/4, xa_be_wasm_peep_narrow_unscale/2, xa_be_wasm_shake_compact/4, xa_be_wasm_imm_ret_round/4, xa_be_wasm_stamp_imm_fns/4, xa_be_wasm_sync_tsb_from_fp/2, xa_be_wasm_diet_strbuf_i64_routines/0, xa_be_wasm_diet_sget_routines/0]).
 
 %% True when outlined shadow-frame prologue/epilogue helpers may be emitted strictly as a matched pair.
 %% Disabled for functions with catch/try handlers (`has-hnd`) so `$fp`/`tprev` always use local-based restoration.
@@ -30,7 +30,7 @@ xa_be_wasm_epi(Fx, Mc, Acc) ->
         true -> Acc;
         false -> case al_truthy(xa_be_wasm_outlined_frame_p(Fx, Mc)) of
             true -> xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("__wasm_epi", Mc)), Acc);
-            false -> xa_be_wasm_asm(
+            false -> A1 = xa_be_wasm_asm(
                 Acc,
                 lget(maps:get("tprev", Fx, nil)),
                 gset(xa_be_wasm_g_fp()),
@@ -39,7 +39,11 @@ xa_be_wasm_epi(Fx, Mc, Acc) ->
                 i64(al_wrap((8 * al_wrap((maps:get("N", Fx, nil) + 2))))),
                 op(124),
                 gset(xa_be_wasm_g_ssp())
-            )
+            ),
+            case al_truthy(xa_be_wasm_o(Mc, "compact")) of
+                true -> xa_be_wasm_sync_tsb_from_fp(maps:get("ti", Fx, nil), A1);
+                false -> A1
+            end
         end
     end.
 
@@ -549,16 +553,23 @@ xa_be_wasm_edge_pop(Rparams, Fx, Acc) ->
             end,
             case (not (Sk =:= nil orelse Sk =:= [])) of
                 true ->
-                    Ta = maps:get("ta", Fx, nil),
+                    Wm = maps:get("wslot-m", Fx, nil),
+                    Wf = case (Wm =:= nil orelse Wm =:= []) of
+                        true -> nil;
+                        false -> maps:get(Sk, Wm, nil)
+                    end,
                     xa_be_wasm_edge_pop(
                         al_cdr(Rparams),
                         Fx,
-                        begin
-                            _Th1 = Acc,
-                            _Th2 = xa_obj_wasm_local_set(Ta, _Th1),
-                            _Th3 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th2),
-                            _Th4 = xa_obj_wasm_local_get(Ta, _Th3),
-                            xa_obj_wasm_mem(55, 3, al_wrap((8 * Sk)), _Th4)
+                        case (not (Wf =:= nil orelse Wf =:= [])) of
+                            true -> xa_obj_wasm_call(Wf, Acc);
+                            false ->
+                                Ta = maps:get("ta", Fx, nil),
+                                _Th1 = Acc,
+                                _Th2 = xa_obj_wasm_local_set(Ta, _Th1),
+                                _Th3 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th2),
+                                _Th4 = xa_obj_wasm_local_get(Ta, _Th3),
+                                xa_obj_wasm_mem(55, 3, al_wrap((8 * Sk)), _Th4)
                         end
                     );
                 false -> xa_be_wasm_edge_pop(al_cdr(Rparams), Fx, xa_obj_wasm_local_set(xa_be_wasm_loc(Nm, Fx), Acc))
@@ -1797,7 +1808,65 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     _Th60 = xa_be_wasm_mput("rets", Rets, _Th59),
     _Th61 = xa_be_wasm_mput("dm", Dm, _Th60),
     _Th62 = xa_be_wasm_mput("flm", Flm, _Th61),
-    xa_be_wasm_mput("rt-p", RtP, _Th62).
+    _Th63 = xa_be_wasm_mput("rt-p", RtP, _Th62),
+    _Th64 = xa_be_wasm_mput(
+        "rslot-m",
+        begin
+            Ng = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"),
+            case (al_truthy(Framed) andalso
+                (not al_truthy(HasHnd)) andalso
+                al_truthy(xa_be_wasm_o(Mc, "compact")) andalso
+                (not al_null(xa_be_wasm_fn_info("__wasm_epi", Mc))) andalso
+                (not al_null(xa_be_wasm_fn_info("__wasm_epi1", Mc))) andalso
+                (not al_null(xa_be_wasm_fn_info(
+                    case al_truthy(Ng) of
+                        true -> "__wasm_pro_ng";
+                        false -> "__wasm_pro"
+                    end,
+                    Mc
+                ))) andalso
+                (not al_null(xa_be_wasm_fn_info(
+                    case al_truthy(Ng) of
+                        true -> "__wasm_pro0_ng";
+                        false -> "__wasm_pro0"
+                    end,
+                    Mc
+                )))) of
+                true -> xa_be_wasm_slot_fidx_map("__wasm_r", 0, 16, Mc, #{});
+                false -> nil
+            end
+        end,
+        _Th63
+    ),
+    xa_be_wasm_mput(
+        "wslot-m",
+        begin
+            Ng_1 = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"),
+            case (al_truthy(Framed) andalso
+                (not al_truthy(HasHnd)) andalso
+                al_truthy(xa_be_wasm_o(Mc, "compact")) andalso
+                (not al_null(xa_be_wasm_fn_info("__wasm_epi", Mc))) andalso
+                (not al_null(xa_be_wasm_fn_info("__wasm_epi1", Mc))) andalso
+                (not al_null(xa_be_wasm_fn_info(
+                    case al_truthy(Ng_1) of
+                        true -> "__wasm_pro_ng";
+                        false -> "__wasm_pro"
+                    end,
+                    Mc
+                ))) andalso
+                (not al_null(xa_be_wasm_fn_info(
+                    case al_truthy(Ng_1) of
+                        true -> "__wasm_pro0_ng";
+                        false -> "__wasm_pro0"
+                    end,
+                    Mc
+                )))) of
+                true -> xa_be_wasm_slot_fidx_map("__wasm_w", 0, 12, Mc, #{});
+                false -> nil
+            end
+        end,
+        _Th64
+    ).
 
 %% Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
 xa_be_wasm_emit_blk(B, Bi, Fx, Mc, Acc) ->
@@ -1939,8 +2008,25 @@ xa_be_wasm_emit_dispatch(Fx, Acc) ->
             xa_obj_wasm_end(_Th4)
     end.
 
-%% Spill entry parameters that are slot-resident into their shadow slots once after the frame prologue.
-xa_be_wasm_init_slot_params_loop(Fps, Eps, I, Srm, Tsb, Acc) ->
+%% Emit one slot-resident entry-parameter store via outlined `__wasm_w<k>` when available, else inline `i64.store`.
+% local
+xa_be_wasm_init_slot_store(K, I, Tsb, Wm, Acc) ->
+    Wf = case (Wm =:= nil orelse Wm =:= []) of
+        true -> nil;
+        false -> maps:get(K, Wm, nil)
+    end,
+    case (not (Wf =:= nil orelse Wf =:= [])) of
+        true -> xa_obj_wasm_call(Wf, xa_obj_wasm_local_get(I, Acc));
+        false ->
+            _Th1 = Acc,
+            _Th2 = xa_obj_wasm_local_get(Tsb, _Th1),
+            _Th3 = xa_obj_wasm_local_get(I, _Th2),
+            xa_obj_wasm_mem(55, 3, al_wrap((8 * K)), _Th3)
+    end.
+
+%% Tail-recursive worker of xa-be-wasm-init-slot-params.
+% local
+xa_be_wasm_init_slot_params_loop(Fps, Eps, I, Srm, Tsb, Wm, Acc) ->
     case (Fps =:= nil orelse Fps =:= []) of
         true -> Acc;
         false ->
@@ -1956,19 +2042,11 @@ xa_be_wasm_init_slot_params_loop(Fps, Eps, I, Srm, Tsb, Acc) ->
             end,
             A1 = case (K1 =:= nil orelse K1 =:= []) of
                 true -> Acc;
-                false ->
-                    _Th1 = Acc,
-                    _Th2 = xa_obj_wasm_local_get(Tsb, _Th1),
-                    _Th3 = xa_obj_wasm_local_get(I, _Th2),
-                    xa_obj_wasm_mem(55, 3, al_wrap((8 * K1)), _Th3)
+                false -> xa_be_wasm_init_slot_store(K1, I, Tsb, Wm, Acc)
             end,
             A2 = case (K2 =:= nil orelse K2 =:= []) of
                 true -> A1;
-                false ->
-                    _Th1_1 = A1,
-                    _Th2_1 = xa_obj_wasm_local_get(Tsb, _Th1_1),
-                    _Th3_1 = xa_obj_wasm_local_get(I, _Th2_1),
-                    xa_obj_wasm_mem(55, 3, al_wrap((8 * K2)), _Th3_1)
+                false -> xa_be_wasm_init_slot_store(K2, I, Tsb, Wm, A1)
             end,
             xa_be_wasm_init_slot_params_loop(
                 al_cdr(Fps),
@@ -1979,6 +2057,7 @@ xa_be_wasm_init_slot_params_loop(Fps, Eps, I, Srm, Tsb, Acc) ->
                 al_wrap((I + 1)),
                 Srm,
                 Tsb,
+                Wm,
                 A2
             )
     end.
@@ -1994,7 +2073,15 @@ xa_be_wasm_init_slot_params(Fn, Fx, Acc) ->
                 true -> xa_air_blk_params(xa_air_v_blk_at(Blks, 0));
                 false -> nil
             end,
-            xa_be_wasm_init_slot_params_loop(xa_air_fn_params(Fn), Eps, 0, Srm, maps:get("tsb", Fx, nil), Acc)
+            xa_be_wasm_init_slot_params_loop(
+                xa_air_fn_params(Fn),
+                Eps,
+                0,
+                Srm,
+                maps:get("tsb", Fx, nil),
+                maps:get("wslot-m", Fx, nil),
+                Acc
+            )
     end.
 
 %% Emit the whole function body (prologue + structured reducible CFG or fallback dispatcher), returning (body-rev . mc).
@@ -2998,6 +3085,568 @@ xa_be_wasm_peep_narrow_unscale(AfterProd, AccProd) ->
             end
     end.
 
+%% Split list `xs` at `k`, returning `(cons prefix-rev tail)`.
+% local
+xa_be_wasm_split_at(Xs, K, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (K =< 0)) of
+        true -> al_cons(lists:reverse(Acc), Xs);
+        false -> xa_be_wasm_split_at(al_cdr(Xs), al_wrap((K - 1)), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Classify function name `nm` + approximate token count `ntok` into a 1-char LZ77 cluster prefix:
+%% "0" = runtime `rt_*`, "1" = small getters/stubs (`<= 45` tokens), "2" = `make-*` constructors, "3" = other.
+% local
+xa_be_wasm_kind_pfx(Nm, Ntok) ->
+    N = al_len(Nm),
+    case ((N >= 3) andalso (al_sub(Nm, 0, 3) =:= "rt_")) of
+        true -> "0";
+        false -> case (Ntok =< 45) of
+            true -> "1";
+            false -> case al_truthy(begin
+                Sl = string_find(Nm, "/make-", 0),
+                ((Sl >= 0) orelse ((N >= 5) andalso (al_sub(Nm, 0, 5) =:= "make-")))
+            end) of
+                true -> "2";
+                false -> "3"
+            end
+        end
+    end.
+
+%% Build map `old-idx -> func-name` from `nms` starting at `i`.
+% local
+xa_be_wasm_nm_map(Nms, I, M) ->
+    case (Nms =:= nil orelse Nms =:= []) of
+        true -> M;
+        false -> xa_be_wasm_nm_map(al_cdr(Nms), al_wrap((I + 1)), al_put(M, I, al_car(Nms)))
+    end.
+
+%% Lexicographic byte comparison `a < b` (tail-recursive, Stage-0 safe).
+% local
+xa_be_wasm_str_lt(A, B, I, Na, Nb) ->
+    case (I >= Na) of
+        true -> (Na < Nb);
+        false -> case (I >= Nb) of
+            true -> nil;
+            false -> Ca = al_at(A, I),
+            Cb = al_at(B, I),
+            case (Ca =:= Cb) of
+                true -> xa_be_wasm_str_lt(A, B, al_wrap((I + 1)), Na, Nb);
+                false -> (Ca < Cb)
+            end
+        end
+    end.
+
+%% Compare two `(name . (old-idx . fn-rec))` entries by `(name, old-idx)` ascending.
+% local
+xa_be_wasm_nm_lt(A, B) ->
+    Sa = al_car(A),
+    Sb = al_car(B),
+    case (Sa =:= Sb) of
+        true -> (al_car(al_cdr(A)) < al_car(al_cdr(B)));
+        false -> xa_be_wasm_str_lt(Sa, Sb, 0, al_len(Sa), al_len(Sb))
+    end.
+
+%% Merge two name-sorted entry lists.
+% local
+xa_be_wasm_nm_merge(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_obj_wasm_pp_revcat(B, Acc);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_obj_wasm_pp_revcat(A, Acc);
+            false -> case al_truthy(xa_be_wasm_nm_lt(al_car(A), al_car(B))) of
+                true -> xa_be_wasm_nm_merge(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> xa_be_wasm_nm_merge(A, al_cdr(B), al_cons(al_car(B), Acc))
+            end
+        end
+    end.
+
+%% Merge adjacent sorted run pairs in one tail-recursive pass.
+% local
+xa_be_wasm_nm_pass(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> Acc;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_cons(al_car(Runs), Acc);
+            false -> xa_be_wasm_nm_pass(
+                al_cdr(al_cdr(Runs)),
+                al_cons(lists:reverse(xa_be_wasm_nm_merge(al_car(Runs), al_car(al_cdr(Runs)), nil)), Acc)
+            )
+        end
+    end.
+
+%% Repeatedly merge name-sorted runs until one sorted list remains (tail-recursive, Stage-0 safe).
+% local
+xa_be_wasm_nm_fold(Runs) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_car(Runs);
+            false -> xa_be_wasm_nm_fold(xa_be_wasm_nm_pass(Runs, nil))
+        end
+    end.
+
+%% Re-key cold hot-entries with `((cat kind-pfx nm) . (old-idx . fn-rec))` for LZ77-friendly clustering.
+% local
+xa_be_wasm_rekey_nm(Es, NmM, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            E = al_car(Es),
+            Idx = al_car(al_cdr(E)),
+            RevBody = al_nth(2, al_cdr(al_cdr(E))),
+            Nm = begin
+                V = maps:get(Idx, NmM, nil),
+                case (V =:= nil orelse V =:= []) of
+                    true -> "";
+                    false -> V
+                end
+            end,
+            K = (xa_be_wasm_kind_pfx(Nm, xa_list_len(RevBody)) ++ Nm),
+            xa_be_wasm_rekey_nm(al_cdr(Es), NmM, al_cons(al_cons(K, al_cdr(E)), Acc))
+    end.
+
+%% Compact Wasm32 shaker: places the top `128 - nimp` hottest callees in 1-byte ULEB128 indices `nimp..127`,
+%% then clusters remaining functions by `(kind, name)` so Gzip's 32 KiB window maximizes cross-function matches.
+xa_be_wasm_shake_compact(Fs, Nimp, Roots, AllNms) ->
+    Seen = xa_obj_wasm_pp_reach(Roots, xa_obj_wasm_pp_callmap(Fs, Nimp, #{}), #{}),
+    ImpM = xa_obj_wasm_pp_imp_map(0, Nimp, #{}),
+    case (al_wrap((Nimp + al_len(Seen))) =< 128) of
+        true ->
+            Remap = xa_obj_wasm_pp_renum(Fs, Nimp, Nimp, Seen, ImpM),
+            al_cons(xa_obj_wasm_pp_keep(Fs, Nimp, Seen, Remap, nil), Remap);
+        false ->
+            Cnts = xa_obj_wasm_pp_call_counts(Fs, Nimp, Seen, #{}),
+            Sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(Fs, Nimp, Seen, Cnts, nil)),
+            Sp = xa_be_wasm_split_at(Sorted, al_wrap((128 - Nimp)), nil),
+            Hot = al_car(Sp),
+            NmM = xa_be_wasm_nm_map(AllNms, 0, #{}),
+            Cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(al_cdr(Sp), NmM, nil), nil)),
+            Ordered = xa_append_fast(Hot, Cold),
+            Remap_1 = xa_obj_wasm_pp_hot_renum(Ordered, Nimp, ImpM),
+            al_cons(xa_obj_wasm_pp_hot_keep(Ordered, Remap_1, nil), Remap_1)
+    end.
+
+%% True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
+%% Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
+% local
+xa_be_wasm_imm_const_opnd_p(Opnd) ->
+    Tg = xa_air_v_op_tag(Opnd),
+    case ((Tg =:= 'imm-nil') orelse (Tg =:= 'imm-true') orelse (Tg =:= 'imm-bool')) of
+        true -> true;
+        false -> case (Tg =:= 'imm-i') of
+            true -> V = xa_air_v_op_arg1(Opnd),
+            (is_number(V) andalso
+                (not is_float(V)) andalso
+                (V >= -1152921504606846976) andalso
+                (V =< 1152921504606846975));
+            false -> nil
+        end
+    end.
+
+%% True when any block in `blks[i..nb-1]` carries the `"handler"` attribute (in-function catch handler).
+% local
+% -spec xa_be_wasm_imm_has_hnd_p(any(), integer(), integer()) -> any().
+xa_be_wasm_imm_has_hnd_p(Blks, I, Nb) ->
+    case (I >= Nb) of
+        true -> nil;
+        false -> case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(Blks, I)), "handler")) of
+            true -> true;
+            false -> xa_be_wasm_imm_has_hnd_p(Blks, al_wrap((I + 1)), Nb)
+        end
+    end.
+
+%% Scan instructions of one block to collect proven non-heap-pointer (`fix` / `nil` / `t`) `val` names.
+%% In block 0 before any GC safepoint (and only when `has-hnd` is false, so failed `chk_i64` cannot jump to an
+%% in-function catch handler), `call.rt rt_wasm_chk_i64(v)` proves `v` is a tagged fixnum for its lifetime.
+% local
+xa_be_wasm_imm_insts(Insts, I, N, ImmM, ImmFns, Blk0P, HasHnd, SafeSeen, EmptyNg) ->
+    case (I >= N) of
+        true -> ImmM;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Dst = xa_be_wasm_gd_dst(Ins),
+            M1 = case (al_truthy(Dst) andalso
+                (Op =:= "h.const") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                al_truthy(xa_be_wasm_imm_const_opnd_p(al_car(Args)))) of
+                true -> al_put(ImmM, Dst, true);
+                false -> case (al_truthy(Dst) andalso (Op =:= "l.tag.fix")) of
+                    true -> al_put(ImmM, Dst, true);
+                    false -> case ((Op =:= "call.rt") andalso (is_list(Args) andalso Args =/= [])) of
+                        true -> Cn = xa_air_v_callee_name(Args),
+                        case (al_truthy(Dst) andalso (not al_truthy(HasHnd)) andalso (Cn =:= "rt_wasm_sget_i64")) of
+                            true -> al_put(ImmM, Dst, true);
+                            false -> case (al_truthy(Blk0P) andalso
+                                (not al_truthy(HasHnd)) andalso
+                                (not al_truthy(SafeSeen)) andalso
+                                (Cn =:= "rt_wasm_chk_i64") andalso
+                                (xa_list_len(Args) =:= 2) andalso
+                                (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
+                                true -> al_put(ImmM, xa_air_v_op_arg1(al_nth(1, Args)), true);
+                                false -> ImmM
+                            end
+                        end;
+                        false -> case (al_truthy(Dst) andalso
+                            ((Op =:= "call") orelse (Op =:= "call.u")) andalso
+                            (is_list(Args) andalso Args =/= []) andalso
+                            (not al_null(maps:get(xa_air_v_callee_name(Args), ImmFns, nil)))) of
+                            true -> al_put(ImmM, Dst, true);
+                            false -> ImmM
+                        end
+                    end
+                end
+            end,
+            Ss1 = case SafeSeen of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_truthy(Blk0P) of true -> xa_be_wasm_safepoint_p(Ins, EmptyNg); false -> nil end
+            end,
+            xa_be_wasm_imm_insts(Insts, al_wrap((I + 1)), N, M1, ImmFns, Blk0P, HasHnd, Ss1, EmptyNg)
+    end.
+
+%% Scan all blocks of `fn` to collect proven non-heap-pointer `val` names.
+% local
+xa_be_wasm_imm_blks(Blks, Bi, Nb, ImmM, ImmFns, HasHnd, EmptyNg) ->
+    case (Bi >= Nb) of
+        true -> ImmM;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Insts = xa_air_blk_insts(B),
+            M1 = xa_be_wasm_imm_insts(
+                Insts,
+                0,
+                xa_air_v_ninsts(Insts),
+                ImmM,
+                ImmFns,
+                (Bi =:= 0),
+                HasHnd,
+                nil,
+                EmptyNg
+            ),
+            xa_be_wasm_imm_blks(Blks, al_wrap((Bi + 1)), Nb, M1, ImmFns, HasHnd, EmptyNg)
+    end.
+
+%% True when every return terminator across `blks` yields a proven non-heap-pointer immediate (rejecting unknown forms).
+% local
+xa_be_wasm_imm_rets_ok_p(Blks, Bi, Nb, ImmM, ImmFns) ->
+    case (Bi >= Nb) of
+        true -> true;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Tm = xa_air_blk_term(B),
+            Op = case (Tm =:= nil orelse Tm =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Tm))
+            end,
+            Ta = case (Tm =:= nil orelse Tm =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Tm)
+            end,
+            Ok = case (Op =:= "ret") of
+                true -> case (xa_list_len(Ta) =:= 1) of
+                    true ->
+                        case xa_be_wasm_imm_const_opnd_p(al_car(Ta)) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                ((xa_air_v_op_tag(al_car(Ta)) =:= var) andalso
+                                    (not al_null(maps:get(xa_air_v_op_arg1(al_car(Ta)), ImmM, nil))))
+                        end;
+                    false -> nil
+                end;
+                false -> case (Op =:= "tailcall.rt") of
+                    true -> ((is_list(Ta) andalso Ta =/= []) andalso (xa_air_v_callee_name(Ta) =:= "rt_wasm_sget_i64"));
+                    false -> case ((Op =:= "tailcall") orelse (Op =:= "tailcall.u")) of
+                        true -> ((is_list(Ta) andalso Ta =/= []) andalso
+                            (not al_null(maps:get(xa_air_v_callee_name(Ta), ImmFns, nil))));
+                        false -> case ((Op =:= "jump") orelse
+                            (Op =:= "br") orelse
+                            (Op =:= "switch") orelse
+                            (Op =:= "trap") orelse
+                            (Op =:= "unreachable") orelse
+                            (Op =:= "h.case")) of
+                            true -> true;
+                            false -> nil
+                        end
+                    end
+                end
+            end,
+            case al_truthy(Ok) of
+                true -> xa_be_wasm_imm_rets_ok_p(Blks, al_wrap((Bi + 1)), Nb, ImmM, ImmFns);
+                false -> nil
+            end
+    end.
+
+%% Collect names of 1-val-return functions in `fns` whose return value is proven immediate (`fix`/`nil`/`t`).
+xa_be_wasm_imm_ret_round(Fns, ImmFns, Acc, EmptyNg) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            Fn = al_car(Fns),
+            Rets = xa_air_fn_rets(Fn),
+            Blks = xa_air_fn_blocks(Fn),
+            Nb = xa_air_v_nblks(Blks),
+            Ok = case (xa_list_len(Rets) =:= 1) of
+                true ->
+                    case (al_car(Rets) =:= "val") of
+                        true ->
+                            case (Nb > 0) of
+                                true ->
+                                    begin
+                                        Hh = xa_be_wasm_imm_has_hnd_p(Blks, 0, Nb),
+                                        Im = xa_be_wasm_imm_blks(Blks, 0, Nb, #{}, ImmFns, Hh, EmptyNg),
+                                        xa_be_wasm_imm_rets_ok_p(Blks, 0, Nb, Im, ImmFns)
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_be_wasm_imm_ret_round(
+                al_cdr(Fns),
+                ImmFns,
+                case al_truthy(Ok) of
+                    true -> al_put(Acc, xa_air_fn_name(Fn), true);
+                    false -> Acc
+                end,
+                EmptyNg
+            )
+    end.
+
+%% Stamp `"nogc-imm"` fact onto proven immediate `val` entries in `vt` while preserving all 6 SSA metadata fields.
+% local
+xa_be_wasm_stamp_vt(Ks, Vt) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Vt;
+        false ->
+            K = al_car(Ks),
+            E = maps:get(K, Vt, nil),
+            Vt1 = case ((is_list(E) andalso E =/= []) andalso
+                (xa_be_wasm_tyname(al_nth(1, E)) =:= "val") andalso
+                (not al_truthy(xa_air_v_has_fact_p(al_nth(2, E), "fix"))) andalso
+                (not al_truthy(xa_air_v_has_fact_p(al_nth(2, E), "nogc-imm")))) of
+                true -> al_put(Vt, K, [al_nth(0, E) | [al_nth(1, E) | al_cons(al_cons("nogc-imm", al_nth(2, E)), al_cdr(al_cdr(al_cdr(E))))]]);
+                false -> Vt
+            end,
+            xa_be_wasm_stamp_vt(al_cdr(Ks), Vt1)
+    end.
+
+%% Stamp "nogc-imm" across all functions in `fns` using `imm-fns`.
+xa_be_wasm_stamp_imm_fns(Fns, ImmFns, EmptyNg, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Fn = al_car(Fns),
+            Blks = xa_air_fn_blocks(Fn),
+            Nb = xa_air_v_nblks(Blks),
+            Im = case (Nb > 0) of
+                true -> xa_be_wasm_imm_blks(Blks, 0, Nb, #{}, ImmFns, xa_be_wasm_imm_has_hnd_p(Blks, 0, Nb), EmptyNg);
+                false -> #{}
+            end,
+            Fn1 = case (al_len(Im) =:= 0) of
+                true -> Fn;
+                false ->
+                    Vt0 = xa_air_fn_valtbl(Fn),
+                    Vt1 = xa_be_wasm_stamp_vt(maps:keys(Im), Vt0),
+                    xa_air_mk_fn(
+                        xa_air_fn_name(Fn),
+                        xa_air_fn_params(Fn),
+                        xa_air_fn_rets(Fn),
+                        xa_air_fn_effects(Fn),
+                        xa_air_fn_caps(Fn),
+                        Blks,
+                        Vt1,
+                        xa_air_fn_valord(Fn),
+                        xa_air_fn_blkidx(Fn),
+                        xa_air_fn_attrs(Fn)
+                    )
+            end,
+            xa_be_wasm_stamp_imm_fns(al_cdr(Fns), ImmFns, EmptyNg, al_cons(Fn1, Acc))
+    end.
+
+%% Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+%% using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
+xa_be_wasm_sync_tsb_from_fp(Tmp, Acc) ->
+    xa_be_wasm_asm(
+        Acc,
+        gget(xa_be_wasm_g_fp()),
+        op(167),
+        ltee(Tmp),
+        nil,
+        lget(Tmp),
+        i32(8),
+        op(107),
+        lget(Tmp),
+        i32(8),
+        op(107),
+        mem(41, 3, 0),
+        op(167),
+        i32(3),
+        op(116),
+        op(107),
+        gset(xa_be_wasm_g_tsb()),
+        else_(),
+        i32(0),
+        gset(xa_be_wasm_g_tsb()),
+        end_()
+    ).
+
+%% Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
+xa_be_wasm_diet_strbuf_i64_routines() ->
+    [
+        [
+            routine,
+            "rt_w1d_strbuf_push_i64",
+            [[sb, val], [value, val], [unique, i64]],
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [x, i64, [call, "rt_w1d_val_to_i64", value]],
+                    [neg, i64, ['if', ['<', x, 0], 1, 0]],
+                    [u, i64, ['if', ['<', x, 0], ['-', 0, x], x]],
+                    [buf, ptr, [alloca, 24]],
+                    [idx, i64, 24]
+                ],
+                [
+                    'if',
+                    ['==', u, 0],
+                    [progn, ['set!', idx, 23], [store, i8, buf, 23, [trunc, i8, 48]]],
+                    [
+                        while,
+                        ['!=', u, 0],
+                        ['set!', idx, ['-', idx, 1]],
+                        [store, i8, buf, idx, [trunc, i8, ['+', [urem, u, 10], 48]]],
+                        ['set!', u, [udiv, u, 10]]
+                    ]
+                ],
+                [
+                    'if',
+                    ['!=', neg, 0],
+                    [progn, ['set!', idx, ['-', idx, 1]], [store, i8, buf, idx, [trunc, i8, 45]]]
+                ],
+                [
+                    'let',
+                    [[cnt, i64, ['-', 24, idx]]],
+                    [
+                        'let-mv',
+                        [[out, val], [n, i64]],
+                        [call, "rt_w1d_strbuf_reserve", sb, cnt, unique],
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', ['val->i64', out]]]],
+                            [memcpy, ['ptr+', p, ['+', n, 19]], ['ptr+', buf, idx], cnt],
+                            [store, i64, p, 3, ['+', n, cnt]],
+                            [ret, out]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_i64",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]
+        ]
+    ].
+
+%% Frameless struct-getter helpers (`rt_wasm_sget_*`) for `--wasm-compact` 1-block getter outlining.
+xa_be_wasm_diet_sget_routines() ->
+    [
+        [
+            routine,
+            "rt_wasm_sget_any",
+            [[v, val], [len_fx, i64], [sym, val], [off, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_wasm_chk_struct", v, len_fx, sym],
+            [ret, [load, val, ['i64->ptr', ['val->i64', v]], off]]
+        ],
+        [
+            routine,
+            "rt_wasm_sget_i64",
+            [[v, val], [len_fx, i64], [sym, val], [off, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_wasm_chk_struct", v, len_fx, sym],
+            [
+                'let',
+                [[r, val, [load, val, ['i64->ptr', ['val->i64', v]], off]]],
+                ['call-void', "rt_wasm_chk_i64", r],
+                [ret, r]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_sget_int",
+            [[v, val], [len_fx, i64], [sym, val], [off, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_wasm_chk_struct", v, len_fx, sym],
+            [
+                'let',
+                [[r, val, [load, val, ['i64->ptr', ['val->i64', v]], off]]],
+                ['call-void', "rt_wasm_chk_int", r],
+                [ret, r]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_sget_tag2",
+            [[v, val], [len_fx, i64], [sym, val], [off, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_wasm_chk_struct", v, len_fx, sym],
+            [
+                'let',
+                [[r, val, [load, val, ['i64->ptr', ['val->i64', v]], off]]],
+                ['call-void', "rt_wasm_chk_tag2", r],
+                [ret, r]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_sget_pair",
+            [[v, val], [len_fx, i64], [sym, val], [off, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_wasm_chk_struct", v, len_fx, sym],
+            [
+                'let',
+                [[r, val, [load, val, ['i64->ptr', ['val->i64', v]], off]]],
+                ['call-void', "rt_wasm_chk_pair", r],
+                [ret, r]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_sget_sub",
+            [[v, val], [len_fx, i64], [sym, val], [off, i64], [sub, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_wasm_chk_struct", v, len_fx, sym],
+            [
+                'let',
+                [[r, val, [load, val, ['i64->ptr', ['val->i64', v]], off]]],
+                ['call-void', "rt_wasm_chk_sub", r, sub],
+                [ret, r]
+            ]
+        ]
+    ].
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -3006,6 +3655,16 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

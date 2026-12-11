@@ -508,10 +508,9 @@ export function xaAirOptBwCount(n: unknown, b: bigint, cx: unknown): unknown {
  * that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
  */
 export function xaAirOptBwBound(n: unknown, b: bigint, cx: unknown): unknown {
+  const op = xaAirOptLoopDefOp(n, cx);
   const as = xaAirOptLoopDefArgs(n, cx);
-  if ((al_equal(xaAirOptLoopDefOp(n, cx), "l.shl") &&
-    (xaListLen(as) === 2n) &&
-    al_equal(xaAirOptLoopImm(nth(1n, as)), 3n))) {
+  if ((al_equal(op, "l.shl") && (xaListLen(as) === 2n) && al_equal(xaAirOptLoopImm(nth(1n, as)), 3n))) {
     const v = xaAirOptBwCount(nth(0n, as), b, cx);
     if ((!(v === null))) {
       return cons(v, true);
@@ -522,6 +521,18 @@ export function xaAirOptBwBound(n: unknown, b: bigint, cx: unknown): unknown {
       } else {
         return cons(sv, sym("ts"));
       }
+    }
+  } else if ((al_equal(op, "l.sub") && (xaListLen(as) === 2n) && al_truthy(xaAirOptLicmVarP(nth(0n, as))))) {
+    const k = xaAirOptLoopImm(nth(1n, as));
+    const v = xaAirOptBwCount(nth(0n, as), b, cx);
+    if ((numberp(k) &&
+      (k >= 1n) &&
+      (k <= 15n) &&
+      (!(v === null)) &&
+      al_truthy(xaAirOptBwUleDomP(v, k, b, cx, 16n)))) {
+      return cons(v, k);
+    } else {
+      return null;
     }
   } else {
     const v = xaAirOptBwCount(n, b, cx);
@@ -807,17 +818,21 @@ export function xaAirOptBwRootAvailP(r: unknown, h: bigint, cx: unknown): unknow
 export function xaAirOptBwEligP(s: unknown, h: bigint, cx: unknown): unknown {
   return (
     al_truthy(((nth(7n, s) === null) ? true : xaAirOptBwRootAvailP(nth(7n, s), h, cx)))
-      ? al_or(
-        xaAirOptBwAvailP(nth(9n, s), h, cx),
-        () => (
-          al_truthy(xaAirOptBwAvailP(nth(4n, s), h, cx))
-            ? (
-              (al_eq(nth(5n, s), sym("rs")) || al_eq(nth(5n, s), sym("ts")))
-                ? xaAirOptBwStrP(nth(4n, s), cx)
-                : xaAirOptBwVecP(nth(4n, s), h, cx)
+      ? (
+        al_truthy(((!(numberp(nth(5n, s)))) ? true : xaAirOptBwUleDomP(nth(4n, s), nth(5n, s), h, cx, 16n)))
+          ? al_or(
+            xaAirOptBwAvailP(nth(9n, s), h, cx),
+            () => (
+              al_truthy(xaAirOptBwAvailP(nth(4n, s), h, cx))
+                ? (
+                  (al_eq(nth(5n, s), sym("rs")) || al_eq(nth(5n, s), sym("ts")))
+                    ? xaAirOptBwStrP(nth(4n, s), cx)
+                    : xaAirOptBwVecP(nth(4n, s), h, cx)
+                )
+                : null
             )
-            : null
-        )
+          )
+          : null
       )
       : null
   );
@@ -1904,13 +1919,16 @@ export function xaAirOptBwGBound(s: unknown, h: bigint, cx: unknown, gname: unkn
       null,
       null
     );
-    if ((al_eq(lk, true) || al_eq(lk, sym("ts")))) {
+    const op2 = ((al_eq(lk, true) || al_eq(lk, sym("ts"))) ? "l.shl" : (numberp(lk) ? "l.sub" : null));
+    if ((op2 === null)) {
+      return cons(cons(ld, acc), [sym("var"), gname]);
+    } else {
       return cons(
         cons(
           xaAirMkInst(
             [[(gname + "s"), "i64"]],
-            "l.shl",
-            [[sym("var"), gname], [sym("imm-i"), 3n]],
+            op2,
+            [[sym("var"), gname], [sym("imm-i"), (numberp(lk) ? lk : 3n)]],
             null,
             null,
             null
@@ -1919,8 +1937,6 @@ export function xaAirOptBwGBound(s: unknown, h: bigint, cx: unknown, gname: unkn
         ),
         [sym("var"), (gname + "s")]
       );
-    } else {
-      return cons(cons(ld, acc), [sym("var"), gname]);
     }
   }
 }

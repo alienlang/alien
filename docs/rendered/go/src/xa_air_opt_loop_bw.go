@@ -632,10 +632,9 @@ func xaAirOptBwCount(n any, b int64, cx any) any {
 // `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
 // that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 func xaAirOptBwBound(n any, b int64, cx any) any {
+	op := xaAirOptLoopDefOp(n, cx)
 	as := xaAirOptLoopDefArgs(n, cx)
-	if (alEqual(xaAirOptLoopDefOp(n, cx), "l.shl") &&
-		(xaListLen(as) == 2) &&
-		alEqual(xaAirOptLoopImm(nth(1, as)), 3)) {
+	if (alEqual(op, "l.shl") && (xaListLen(as) == 2) && alEqual(xaAirOptLoopImm(nth(1, as)), 3)) {
 		v := xaAirOptBwCount(nth(0, as), b, cx)
 		if (!(v == nil)) {
 			return alCons(v, true)
@@ -646,6 +645,18 @@ func xaAirOptBwBound(n any, b int64, cx any) any {
 			} else {
 				return alCons(sv, alSym("ts"))
 			}
+		}
+	} else if (alEqual(op, "l.sub") && (xaListLen(as) == 2) && alTruthy(xaAirOptLicmVarP(nth(0, as)))) {
+		k := xaAirOptLoopImm(nth(1, as))
+		v := xaAirOptBwCount(nth(0, as), b, cx)
+		if (numberp(k) &&
+			(k >= 1) &&
+			(k <= 15) &&
+			(!(v == nil)) &&
+			alTruthy(xaAirOptBwUleDomP(v, k, b, cx, 16))) {
+			return alCons(v, k)
+		} else {
+			return nil
 		}
 	} else {
 		v := xaAirOptBwCount(n, b, cx)
@@ -952,13 +963,23 @@ func xaAirOptBwEligP(s any, h int64, cx any) any {
 	return alAnd(
 		alOr((nth(7, s) == nil), func() any { return xaAirOptBwRootAvailP(nth(7, s), h, cx) }),
 		func() any {
-			return alOr(
-				xaAirOptBwAvailP(nth(9, s), h, cx),
+			return alAnd(
+				alOr(
+					(!(numberp(nth(5, s)))),
+					func() any {
+						return xaAirOptBwUleDomP(nth(4, s), nth(5, s), h, cx, 16)
+					},
+				),
 				func() any {
-					return alAnd(
-						xaAirOptBwAvailP(nth(4, s), h, cx),
+					return alOr(
+						xaAirOptBwAvailP(nth(9, s), h, cx),
 						func() any {
-							return func() any { if (alEq(nth(5, s), alSym("rs")) || alEq(nth(5, s), alSym("ts"))) { return xaAirOptBwStrP(nth(4, s), cx) }; return xaAirOptBwVecP(nth(4, s), h, cx) }()
+							return alAnd(
+								xaAirOptBwAvailP(nth(4, s), h, cx),
+								func() any {
+									return func() any { if (alEq(nth(5, s), alSym("rs")) || alEq(nth(5, s), alSym("ts"))) { return xaAirOptBwStrP(nth(4, s), cx) }; return xaAirOptBwVecP(nth(4, s), h, cx) }()
+								},
+							)
 						},
 					)
 				},
@@ -2196,17 +2217,21 @@ func xaAirOptBwGBound(s any, h int64, cx any, gname any, acc any) any {
 			nil,
 			nil,
 		)
-		if (alEq(lk, true) || alEq(lk, alSym("ts"))) {
+		op2 := func() any { if (alEq(lk, true) || alEq(lk, alSym("ts"))) { return "l.shl" }; return func() any { if numberp(lk) { return "l.sub" }; return nil }() }()
+		if (op2 == nil) {
+			return alCons(alCons(ld, acc), []any{alSym("var"), gname})
+		} else {
 			return alCons(alCons(xaAirMkInst(
 				[]any{[]any{alCat(gname, "s"), "i64"}},
-				"l.shl",
-				[]any{[]any{alSym("var"), gname}, []any{alSym("imm-i"), 3}},
+				op2,
+				[]any{
+					[]any{alSym("var"), gname},
+					[]any{alSym("imm-i"), func() any { if numberp(lk) { return lk }; return 3 }()},
+				},
 				nil,
 				nil,
 				nil,
 			), alCons(ld, acc)), []any{alSym("var"), alCat(gname, "s")})
-		} else {
-			return alCons(alCons(ld, acc), []any{alSym("var"), gname})
 		}
 	}
 }

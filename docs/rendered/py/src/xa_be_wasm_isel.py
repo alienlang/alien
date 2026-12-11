@@ -288,8 +288,14 @@ def xa_be_wasm_op(op, want, boxed, fx, mc, acc):
                 srm = fx.get("slot-res")
                 sk = (None if (srm is None) else srm.get(a1))
                 if (not (sk is None)):
+                    rm = fx.get("rslot-m")
+                    rf = (None if (rm is None) else rm.get(sk))
                     return cons(
-                        xa_be_wasm_conv(126, want, xa_obj_wasm_mem(41, 3, al_wrap((8 * sk)), xa_obj_wasm_local_get(fx.get("tsb"), acc))),
+                        xa_be_wasm_conv(126, want, (
+                            xa_obj_wasm_call(rf, acc)
+                            if (not (rf is None))
+                            else xa_obj_wasm_mem(41, 3, al_wrap((8 * sk)), xa_obj_wasm_local_get(fx.get("tsb"), acc))
+                        )),
                         mc
                     )
                 else:
@@ -361,12 +367,18 @@ def xa_be_wasm_set(name, from_, fx, acc):
     srm = fx.get("slot-res")
     sk = (None if (srm is None) else srm.get(name))
     if (not (sk is None)):
-        ta = fx.get("ta")
-        __th_1 = xa_be_wasm_conv(from_, 126, acc)
-        __th_2 = xa_obj_wasm_local_set(ta, __th_1)
-        __th_3 = xa_obj_wasm_local_get(fx.get("tsb"), __th_2)
-        __th_4 = xa_obj_wasm_local_get(ta, __th_3)
-        return xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), __th_4)
+        wm = fx.get("wslot-m")
+        wf = (None if (wm is None) else wm.get(sk))
+        a0 = xa_be_wasm_conv(from_, 126, acc)
+        if (not (wf is None)):
+            return xa_obj_wasm_call(wf, a0)
+        else:
+            ta = fx.get("ta")
+            __th_1 = a0
+            __th_2 = xa_obj_wasm_local_set(ta, __th_1)
+            __th_3 = xa_obj_wasm_local_get(fx.get("tsb"), __th_2)
+            __th_4 = xa_obj_wasm_local_get(ta, __th_3)
+            return xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), __th_4)
     else:
         return xa_obj_wasm_local_set(
             xa_be_wasm_loc(name, fx),
@@ -694,16 +706,22 @@ def xa_be_wasm_spill(names, fx, acc):
             return xa_be_wasm_spill(tail(names), fx, acc)
         else:
             k = fx.get("slots").get(nm)
+            wm = fx.get("wslot-m")
+            wf = (None if (wm is None) else wm.get(k))
             return xa_be_wasm_spill(tail(names), fx, (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    xa_obj_wasm_mem(55, 3, al_wrap((8 * k)), __th_3)
-                            )(xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), __th_2))
-                    )(xa_obj_wasm_local_get(fx.get("tsb"), __th_1))
-            )(acc))
+                xa_obj_wasm_call(wf, xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), acc))
+                if (not (wf is None))
+                else (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                (
+                                    lambda __th_3:
+                                        xa_obj_wasm_mem(55, 3, al_wrap((8 * k)), __th_3)
+                                )(xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), __th_2))
+                        )(xa_obj_wasm_local_get(fx.get("tsb"), __th_1))
+                )(acc)
+            ))
 
 # Reload the given val names from their shadow slots (skipping slot-resident vals, always read directly from their slot).
 def xa_be_wasm_reload(names, fx, acc):
@@ -716,16 +734,22 @@ def xa_be_wasm_reload(names, fx, acc):
             return xa_be_wasm_reload(tail(names), fx, acc)
         else:
             k = fx.get("slots").get(nm)
+            rm = fx.get("rslot-m")
+            rf = (None if (rm is None) else rm.get(k))
             return xa_be_wasm_reload(tail(names), fx, (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), __th_3)
-                            )(xa_obj_wasm_mem(41, 3, al_wrap((8 * k)), __th_2))
-                    )(xa_obj_wasm_local_get(fx.get("tsb"), __th_1))
-            )(acc))
+                xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), xa_obj_wasm_call(rf, acc))
+                if (not (rf is None))
+                else (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                (
+                                    lambda __th_3:
+                                        xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), __th_3)
+                                )(xa_obj_wasm_mem(41, 3, al_wrap((8 * k)), __th_2))
+                        )(xa_obj_wasm_local_get(fx.get("tsb"), __th_1))
+                )(acc)
+            ))
 
 # True when at least one name in `names` is NOT slot-resident (needs local spill/reload around a safepoint).
 def xa_be_wasm_any_local_val_p(names, fx):

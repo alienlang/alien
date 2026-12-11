@@ -1529,7 +1529,8 @@ fun xaAirFactValidP(f: Any?): Any? {
                 f == "immutable" ||
                 f == "unique" ||
                 f == "young" ||
-                f == "noescape")
+                f == "noescape" ||
+                f == "nogc-imm")
         }
         (pairp(f) && xaAirProperListP(f)) -> {
             val hd = f.first
