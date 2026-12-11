@@ -3013,7 +3013,7 @@ fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk
             )
         }
         isa == "wasm32" -> {
-            return xaBeWasmCompileModOpts(
+            return xaBeWasmCompileModOptsV(
                 nth(0L, prep),
                 nth(1L, prep),
                 nth(2L, prep),
@@ -3025,7 +3025,8 @@ fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk
                 nth(6L, prep),
                 td,
                 nurseryBytes,
-                shk
+                shk,
+                checkP
             )
         }
         else -> {
@@ -3063,7 +3064,6 @@ fun xaCompileAirObjOptsIrFpc(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP:
     val hasMm = (stringp(modmapPath) && modmapPath.size > 0L)
     val _mchk = if (hasMm != null && !(hasHdr != null)) error("Target error: --emit-modulemap requires --emit-header <path>") else true
     val pfx = if (stringp(libPfx)) libPfx else ""
-    val _vchk = if (checkP != null && xaTgtWasmP(td) != null) error("--verify-ir is not supported for Wasm") else true
     val prep = xaObjPrepLmodFpc(
         forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode,
         allowStash, fpContract

@@ -1049,6 +1049,8 @@
     "u64-add-carry" "u64-sub-borrow" "u64-and" "u64-or" "u64-xor" "u64-shl" "u64-shr" "u64-sar"
     "u64-rotl" "u64-rotr" "u64=" "u64<" "u64<=" "u64>" "u64>="
     "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"
+    "i32-vec-jpeg-idct8x8" "i32-vec-vp8l-xform" "i64-vec-jpeg-fdct8x8" "u8-vec-png-unfilter-row" "u8-vec-vp8-lpf"
+    "ext-bytes-f32-dot-at" "ext-bytes-f32-dot-batch" "ext-bytes-f32-l2-at"
     "uring-close" "uring-open"
     "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec-append" "vec-drop" "vec-push" "vec-sub" "vec-tail" "vec-take")
 )

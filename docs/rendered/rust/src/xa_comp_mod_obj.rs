@@ -2981,7 +2981,7 @@ pub fn xa_obj_finish_isa(prep: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, s
     } else if (isa == "aarch64") {
         xa_obj_finish_a64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, minos, sdk, nth(5, prep), nth(6, prep), td, nursery_bytes, check_p)
     } else if (isa == "wasm32") {
-        xa_be_wasm_compile_mod_opts(
+        xa_be_wasm_compile_mod_opts_v(
             nth(0, prep),
             nth(1, prep),
             nth(2, prep),
@@ -2993,7 +2993,8 @@ pub fn xa_obj_finish_isa(prep: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, s
             nth(6, prep),
             td,
             nursery_bytes,
-            shk
+            shk,
+            check_p
         )
     } else {
         panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string()));
@@ -3035,11 +3036,6 @@ pub fn xa_compile_air_obj_opts_ir_fpc(forms: Val, tgt_desc: Val, out_obj_path: V
         true
     };
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let _vchk = if (al_truthy(&(check_p)) && al_truthy(&(xa_tgt_wasm_p(td)))) {
-        panic!("{}", "--verify-ir is not supported for Wasm")
-    } else {
-        true
-    };
     let prep = xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, fp_contract);
     let ffi = (if al_truthy(&(has_hdr)) { cons(nth(5, prep), nth(6, prep)) } else { None });
     let _verify = (if al_truthy(&(check_p)) { xa_air_m4b_verify_user(nth(1, prep)) } else { true });

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 260 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 261 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4074,11 +4074,11 @@ function xaBeWasmWasiImports(wasi) {
 }
 
 /**
- * Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+ * Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
  * Lowering marks modules with validated extern-c imports privileged for FFI.
  */
 /** @caps (!fs-ro !exec !try) */
-function xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, shakeP) {
+function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, shakeP, checkP) {
   const ffiPrivP = (pairp(exts) ? xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") : null);
   const check = xaAirVerifyModOpts(lmod, ffiPrivP);
   const _ = (
@@ -4275,7 +4275,17 @@ function xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libP
       )
     )
   ];
-  return xaObjWasmEmit(spec);
+  const outBytes = xaObjWasmEmit(spec);
+  if (al_truthy(checkP)) {
+    xaBeWasmVerifyIrMod(ufns, outBytes, mc6);
+  }
+  return outBytes;
+}
+
+/** Compatibility wrapper over `xa-be-wasm-compile-mod-opts-v` with `check-p = nil`. */
+/** @caps (!fs-ro !exec !try) */
+function xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, shakeP) {
+  return xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, shakeP, null);
 }
 
 /** Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers. */
