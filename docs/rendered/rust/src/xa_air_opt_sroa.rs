@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 251 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 271 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3875,43 +3875,61 @@ pub fn xa_air_opt_sroa_inl_rt_p(rt_name: Val, data_kinds: Val) -> Val {
                 xa_word_rt_bitop_p(rt_name),
                 || al_or(
                     xa_word_rt_fix_p(rt_name),
-                    || (
-                        (rt_name == "rt_val_to_raw_i64") ||
-                        (
-                            (rt_name == "rt_i64_to_val") ||
+                    || al_or(
+                        xa_word_u64_rt_p(rt_name),
+                        || (
+                            (rt_name == "rt_val_to_raw_i64") ||
                             (
-                                (rt_name == "rt_b_vec_ref") ||
+                                (rt_name == "rt_i64_to_val") ||
                                 (
-                                    (rt_name == "rt_b_f64") ||
+                                    (rt_name == "rt_b_vec_ref") ||
                                     (
-                                        (rt_name == "rt_b_f64_add") ||
+                                        (rt_name == "rt_b_f64") ||
                                         (
-                                            (rt_name == "rt_b_f64_sub") ||
+                                            (rt_name == "rt_b_f64_add") ||
                                             (
-                                                (rt_name == "rt_b_f64_mul") ||
+                                                (rt_name == "rt_b_f64_sub") ||
                                                 (
-                                                    (rt_name == "rt_b_f64_div") ||
+                                                    (rt_name == "rt_b_f64_mul") ||
                                                     (
-                                                        (rt_name == "rt_b_f64_lt") ||
+                                                        (rt_name == "rt_b_f64_div") ||
                                                         (
-                                                            (rt_name == "rt_b_f64_gt") ||
+                                                            (rt_name == "rt_b_f64_lt") ||
                                                             (
-                                                                (rt_name == "rt_b_f64_eq") ||
+                                                                (rt_name == "rt_b_f64_gt") ||
                                                                 (
-                                                                    (rt_name == "rt_b_f64_sqrt") ||
+                                                                    (rt_name == "rt_b_f64_eq") ||
                                                                     (
-                                                                        (rt_name == "rt_b_f64_to_int") ||
+                                                                        (rt_name == "rt_b_f64_sqrt") ||
                                                                         (
-                                                                            (rt_name == "rt_b_f64_to_bits") ||
+                                                                            (rt_name == "rt_b_f64_to_int") ||
                                                                             (
-                                                                                (rt_name == "rt_b_bits_to_f64") ||
+                                                                                (rt_name == "rt_b_f64_to_bits") ||
                                                                                 (
-                                                                                    (rt_name == "rt_b_f64_vec_ref") ||
+                                                                                    (rt_name == "rt_b_bits_to_f64") ||
                                                                                     (
-                                                                                        (rt_name == "rt_b_f32_vec_ref") ||
+                                                                                        (rt_name == "rt_b_f64_vec_ref") ||
                                                                                         (
-                                                                                            (rt_name == "rt_b_i64_vec_ref") ||
-                                                                                            ((rt_name == "rt_b_i32_vec_ref") || (rt_name == "rt_b_u8_vec_ref"))
+                                                                                            (rt_name == "rt_b_f32_vec_ref") ||
+                                                                                            (
+                                                                                                (rt_name == "rt_b_i64_vec_ref") ||
+                                                                                                (
+                                                                                                    (rt_name == "rt_b_i32_vec_ref") ||
+                                                                                                    (
+                                                                                                        (rt_name == "rt_b_u8_vec_ref") ||
+                                                                                                        (
+                                                                                                            (rt_name == "rt_fbip_i64_vec_set") ||
+                                                                                                            (
+                                                                                                                (rt_name == "rt_fbip_f64_vec_set") ||
+                                                                                                                (
+                                                                                                                    (rt_name == "rt_fbip_i32_vec_set") ||
+                                                                                                                    ((rt_name == "rt_fbip_f32_vec_set") || (rt_name == "rt_fbip_u8_vec_set"))
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -4213,6 +4231,556 @@ pub fn xa_air_sroa_selftest() -> Val {
             ],
             reverse(xa_air_sroa_bx_selftest())
         )
+    }
+}
+
+/// Opcode string of an AIR-L instruction.
+// local
+fn xa_air_bsw_op(ins: Val) -> Val {
+    let o = xa_air_inst_op(ins);
+    if stringp(o) {
+        o
+    } else {
+        o.to_string()
+    }
+}
+
+/// Single destination SSA name of an instruction when its type is `want` (or any when `want` is nil), else nil.
+// local
+fn xa_air_bsw_dst(ins: Val, want: Val) -> Val {
+    let ds = xa_air_inst_dsts(ins);
+    if (pairp(ds) &&
+        tail(ds).is_none() &&
+        (want.is_none() || (xa_air_v_dst_type(head(ds)).to_string() == want))) {
+        xa_air_v_dst_name(head(ds))
+    } else {
+        None
+    }
+}
+
+/// SSA variable name of operand `o`, or nil.
+// local
+fn xa_air_bsw_var(o: Val) -> Val {
+    if (pairp(o) && al_eq(xa_air_v_op_tag(o), sym("var"))) {
+        xa_air_v_op_arg1(o)
+    } else {
+        None
+    }
+}
+
+/// Integer immediate value of operand `o` (non-f64), or nil.
+// local
+fn xa_air_bsw_imm(o: Val) -> Val {
+    if (pairp(o) &&
+        al_eq(xa_air_v_op_tag(o), sym("imm-i")) &&
+        numberp(xa_air_v_op_arg1(o)) &&
+        (!f64p(xa_air_v_op_arg1(o)))) {
+        xa_air_v_op_arg1(o)
+    } else {
+        None
+    }
+}
+
+/// Map `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil.
+// local
+fn xa_air_bsw_and_vk(ins: Val) -> Val {
+    if (!(xa_air_bsw_op(ins) == "l.and")) {
+        None
+    } else {
+        let as_ = xa_air_inst_args(ins);
+        let v0 = (if (xa_list_len(as_) == 2) { xa_air_bsw_var(nth(0, as_)) } else { None });
+        let v1 = (if (xa_list_len(as_) == 2) { xa_air_bsw_var(nth(1, as_)) } else { None });
+        let k0 = (if (xa_list_len(as_) == 2) { xa_air_bsw_imm(nth(0, as_)) } else { None });
+        let k1 = (if (xa_list_len(as_) == 2) { xa_air_bsw_imm(nth(1, as_)) } else { None });
+        if ((!v0.is_none()) && (!k1.is_none())) {
+            cons(v0, k1)
+        } else if ((!v1.is_none()) && (!k0.is_none())) {
+            cons(v1, k0)
+        } else {
+            None
+        }
+    }
+}
+
+/// `(var . k)` for `(l.shl|l.shr|l.sar v k)` matching predicate `sh-ok` (0=shl, 1=shr/sar), else nil.
+// local
+fn xa_air_bsw_sh_vk(ins: Val, dir: Val) -> Val {
+    let op = xa_air_bsw_op(ins);
+    if (!(al_truthy(&((if (dir == 0) { (op == "l.shl") } else { ((op == "l.shr") || (op == "l.sar")) }))))) {
+        None
+    } else {
+        let as_ = xa_air_inst_args(ins);
+        let v = (if (xa_list_len(as_) == 2) { xa_air_bsw_var(nth(0, as_)) } else { None });
+        let k = (if (xa_list_len(as_) == 2) { xa_air_bsw_imm(nth(1, as_)) } else { None });
+        if ((!v.is_none()) && (!k.is_none())) {
+            cons(v, k)
+        } else {
+            None
+        }
+    }
+}
+
+/// Type string of SSA operand `o`, checking newly emitted `defs` before `valtbl`.
+// local
+fn xa_air_bsw_op_ty(o: Val, defs: Val, valtbl: Val) -> Val {
+    let vn = xa_air_bsw_var(o);
+    let di = (if vn.is_none() { None } else { defs.get(vn) });
+    if (!di.is_none()) {
+        xa_air_v_dst_type(head(xa_air_inst_dsts(di))).to_string()
+    } else {
+        (xa_air_v_op_type(o, valtbl)).to_string()
+    }
+}
+
+/// True when SSA name `vn` is provably bounded unsigned in `[0, lim]` (bits above `lim` are zero).
+// local
+fn xa_air_bsw_ubound_p(vn: Val, lim: Val, defs: Val, valtbl: Val) -> Val {
+    let ins = defs.get(vn);
+    if ins.is_none() {
+        None
+    } else {
+        let op = xa_air_bsw_op(ins);
+        let as_ = xa_air_inst_args(ins);
+        if (op == "l.and") {
+            let vk = xa_air_bsw_and_vk(ins);
+            ((!vk.is_none()) && ((tail(vk) >= 0) && (tail(vk) <= lim)))
+        } else if ((op == "l.zext") && (xa_list_len(as_) == 2)) {
+            let st = xa_air_bsw_op_ty(nth(1, as_), defs, valtbl);
+            (
+                ((st == "i8") && (lim >= 255)) ||
+                (((st == "i16") && (lim >= 65535)) || ((st == "i32") && (lim >= 4294967295)))
+            )
+        } else if ((op == "l.shl") &&
+            (xa_list_len(as_) == 2) &&
+            (xa_air_bsw_imm(nth(1, as_)) == 3) &&
+            (!(xa_air_bsw_var(nth(0, as_))).is_none())) {
+            xa_air_bsw_ubound_p(xa_air_bsw_var(nth(0, as_)), (lim >> 3), defs, valtbl)
+        } else {
+            None
+        }
+    }
+}
+
+/// Unwrap `(l.val.bits (l.fix.word (attr tag0 t) w))` to SSA name `w`, else return `vn`.
+// local
+fn xa_air_bsw_peel_bits(vn: Val, defs: Val) -> Val {
+    let di = defs.get(vn);
+    if ((!di.is_none()) && (xa_air_bsw_op(di) == "l.val.bits") && pairp(xa_air_inst_args(di))) {
+        let fv = xa_air_bsw_var(head(xa_air_inst_args(di)));
+        let fi = (if fv.is_none() { None } else { defs.get(fv) });
+        if ((!fi.is_none()) &&
+            (xa_air_bsw_op(fi) == "l.fix.word") &&
+            al_truthy(&(xa_air_opt_tags_has_p(xa_air_inst_attrs(fi), "tag0"))) &&
+            pairp(xa_air_inst_args(fi)) &&
+            (!xa_air_bsw_var(head(xa_air_inst_args(fi))).is_none())) {
+            xa_air_bsw_var(head(xa_air_inst_args(fi)))
+        } else {
+            vn
+        }
+    } else {
+        vn
+    }
+}
+
+/// Classify a shifted+masked byte-extraction leaf `vn` into `(x-var . (kind . lane-bit))` for bswap32/bswap16
+/// (kind 32=raw32, 35=tagged32, 16=raw16, 19=tagged16), or nil.
+// local
+fn xa_air_bsw_leaf(vn: Val, defs: Val, valtbl: Val) -> Val {
+    let ins = defs.get(vn);
+    if ins.is_none() {
+        None
+    } else {
+        let ak = xa_air_bsw_and_vk(ins);
+        let sl = xa_air_bsw_sh_vk(ins, 0);
+        let sr = xa_air_bsw_sh_vk(ins, 1);
+        if (!sl.is_none()) {
+            let d1 = defs.get(head(sl));
+            let a1 = (if d1.is_none() { None } else { xa_air_bsw_and_vk(d1) });
+            let k = tail(sl);
+            let m = (if a1.is_none() { -1 } else { tail(a1) });
+            if a1.is_none() {
+                None
+            } else if ((k == 24) && (m == 255)) {
+                cons(head(a1), cons(32, 1))
+            } else if ((k == 8) && (m == 65280)) {
+                cons(head(a1), cons(32, 2))
+            } else if ((k == 24) && (m == 2040)) {
+                cons(head(a1), cons(35, 1))
+            } else if ((k == 8) && (m == 522240)) {
+                cons(head(a1), cons(35, 2))
+            } else if ((k == 8) && (m == 255)) {
+                cons(head(a1), cons(16, 1))
+            } else if ((k == 8) && (m == 2040)) {
+                cons(head(a1), cons(19, 1))
+            } else {
+                None
+            }
+        } else if (!sr.is_none()) {
+            let d1 = defs.get(head(sr));
+            let a1 = (if d1.is_none() { None } else { xa_air_bsw_and_vk(d1) });
+            let k = tail(sr);
+            let m = (if a1.is_none() { -1 } else { tail(a1) });
+            if ((!a1.is_none()) && (k == 8) && (m == 16711680)) {
+                cons(head(a1), cons(32, 4))
+            } else if ((!a1.is_none()) && (k == 24) && (m == 4278190080)) {
+                cons(head(a1), cons(32, 8))
+            } else if ((!a1.is_none()) && (k == 8) && (m == 133693440)) {
+                cons(head(a1), cons(35, 4))
+            } else if ((!a1.is_none()) && (k == 24) && (m == 34225520640)) {
+                cons(head(a1), cons(35, 8))
+            } else if ((!a1.is_none()) && (k == 8) && (m == 65280)) {
+                cons(head(a1), cons(16, 2))
+            } else if ((!a1.is_none()) && (k == 8) && (m == 522240)) {
+                cons(head(a1), cons(19, 2))
+            } else if ((k == 24) && al_truthy(&(xa_air_bsw_ubound_p(head(sr), 4294967295, defs, valtbl)))) {
+                cons(head(sr), cons(32, 8))
+            } else if ((k == 8) && al_truthy(&(xa_air_bsw_ubound_p(head(sr), 65535, defs, valtbl)))) {
+                cons(head(sr), cons(16, 2))
+            } else {
+                None
+            }
+        } else if (!ak.is_none()) {
+            let d1 = defs.get(head(ak));
+            let s0 = (if d1.is_none() { None } else { xa_air_bsw_sh_vk(d1, 0) });
+            let s1 = (if d1.is_none() { None } else { xa_air_bsw_sh_vk(d1, 1) });
+            let m = tail(ak);
+            if ((!s0.is_none()) && (tail(s0) == 24) && (m == 4278190080)) {
+                cons(head(s0), cons(32, 1))
+            } else if ((!s0.is_none()) && (tail(s0) == 8) && (m == 16711680)) {
+                cons(head(s0), cons(32, 2))
+            } else if ((!s0.is_none()) && (tail(s0) == 24) && (m == 34225520640)) {
+                cons(head(s0), cons(35, 1))
+            } else if ((!s0.is_none()) && (tail(s0) == 8) && (m == 133693440)) {
+                cons(head(s0), cons(35, 2))
+            } else if ((!s0.is_none()) && (tail(s0) == 8) && (m == 65280)) {
+                cons(head(s0), cons(16, 1))
+            } else if ((!s0.is_none()) && (tail(s0) == 8) && (m == 522240)) {
+                cons(head(s0), cons(19, 1))
+            } else if ((!s1.is_none()) && (tail(s1) == 8) && (m == 65280)) {
+                cons(head(s1), cons(32, 4))
+            } else if ((!s1.is_none()) && (tail(s1) == 24) && (m == 255)) {
+                cons(head(s1), cons(32, 8))
+            } else if ((!s1.is_none()) && (tail(s1) == 8) && (m == 522240)) {
+                cons(head(s1), cons(35, 4))
+            } else if ((!s1.is_none()) && (tail(s1) == 24) && (m == 2040)) {
+                cons(head(s1), cons(35, 8))
+            } else if ((!s1.is_none()) && (tail(s1) == 8) && (m == 255)) {
+                cons(head(s1), cons(16, 2))
+            } else if ((!s1.is_none()) && (tail(s1) == 8) && (m == 2040)) {
+                cons(head(s1), cons(19, 2))
+            } else if ((!s1.is_none()) &&
+                (tail(s1) == 24) &&
+                (m == -8) &&
+                al_truthy(&(xa_air_bsw_ubound_p(head(s1), 34359738360, defs, valtbl)))) {
+                cons(head(s1), cons(35, 8))
+            } else if ((!s1.is_none()) &&
+                (tail(s1) == 8) &&
+                (m == -8) &&
+                al_truthy(&(xa_air_bsw_ubound_p(head(s1), 524280, defs, valtbl)))) {
+                cons(head(s1), cons(19, 2))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Flatten an `l.or`/`l.xor` tree (worklist `wl`) into up to 4 leaf variable names, or nil if deeper/non-var.
+// local
+fn xa_air_bsw_flat(wl: Val, defs: Val, acc: Val, n: i64) -> Val {
+    if (n > 4) {
+        None
+    } else if wl.is_none() {
+        acc
+    } else {
+        let vn = xa_air_bsw_var(head(wl));
+        let ins = (if vn.is_none() { None } else { defs.get(vn) });
+        let op = (if ins.is_none() { "" } else { xa_air_bsw_op(ins) });
+        let as_ = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
+        if vn.is_none() {
+            None
+        } else if (((op == "l.or") || (op == "l.xor")) && (xa_list_len(as_) == 2)) {
+            xa_air_bsw_flat(cons(nth(0, as_), cons(nth(1, as_), tail(wl))), defs, acc, n)
+        } else {
+            xa_air_bsw_flat(tail(wl), defs, cons(vn, acc), al_wrap((n + 1)))
+        }
+    }
+}
+
+/// Match flattened leaves `ls` as one complete bswap32 (4 lanes) or bswap16 (2 lanes) over one `x`: `(x . kind)` or nil.
+// local
+fn xa_air_bsw_check_leaves(ls: Val, defs: Val, valtbl: Val, x: Val, kd: i64, mask: i64) -> Val {
+    if ls.is_none() {
+        if ((((kd == 32) || (kd == 35)) && (mask == 15)) || (((kd == 16) || (kd == 19)) && (mask == 3))) {
+            cons(x, kd)
+        } else {
+            None
+        }
+    } else {
+        let lf = xa_air_bsw_leaf(head(ls), defs, valtbl);
+        if lf.is_none() {
+            None
+        } else {
+            let lx = head(lf);
+            let lk = head(tail(lf));
+            let lb = tail(tail(lf));
+            if (((!x.is_none()) && (!(lx == x))) || ((kd > 0) && (!(lk == kd))) || (!((mask & lb) == 0))) {
+                None
+            } else {
+                xa_air_bsw_check_leaves(tail(ls), defs, valtbl, lx, lk, (mask | lb))
+            }
+        }
+    }
+}
+
+/// Fresh SSA name `bsw_<n>` absent from `valtbl`, returning `(name . next-id)`.
+// local
+fn xa_air_bsw_fresh(nid: i64, valtbl: Val) -> Val {
+    let nm = concat("bsw_", nid.to_string());
+    if valtbl.contains_key(nm) {
+        xa_air_bsw_fresh(al_wrap((nid + 1)), valtbl)
+    } else {
+        cons(nm, al_wrap((nid + 1)))
+    }
+}
+
+/// Emit the `l.bswap` instruction sequence replacing SWAR root `dst` (`(x . kd)`): `(rev-insts . next-id)`.
+// local
+fn xa_air_bsw_emit(dst: Val, x: Val, kd: i64, src: Val, nid: i64, valtbl: Val) -> Val {
+    let tag_p = ((kd == 35) || (kd == 19));
+    let mty = (if ((kd == 32) || (kd == 35)) { "i32" } else { "i16" });
+    let r0 = (if al_truthy(&(tag_p)) { xa_air_bsw_fresh(nid, valtbl) } else { cons(x, nid) });
+    let r1 = xa_air_bsw_fresh(tail(r0), valtbl);
+    let r2 = xa_air_bsw_fresh(tail(r1), valtbl);
+    let r3 = (if al_truthy(&(tag_p)) { xa_air_bsw_fresh(tail(r2), valtbl) } else { cons(dst, tail(r2)) });
+    let i_sar = if al_truthy(&(tag_p)) {
+        vec![
+            xa_air_mk_inst(
+                vec![vec![head(r0), "i64"]],
+                "l.sar",
+                vec![vec![sym("var"), x], vec![sym("imm-i"), 3]],
+                None,
+                src,
+                None
+            )
+        ]
+    } else {
+        None
+    };
+    let i_tr = xa_air_mk_inst(
+        vec![vec![head(r1), mty]],
+        "l.trunc",
+        vec![vec![sym("imm-type"), mty], vec![sym("var"), head(r0)]],
+        None,
+        src,
+        None
+    );
+    let i_bs = xa_air_mk_inst(
+        vec![vec![head(r2), mty]],
+        "l.bswap",
+        vec![vec![sym("var"), head(r1)]],
+        None,
+        src,
+        None
+    );
+    let i_zx = xa_air_mk_inst(
+        vec![vec![head(r3), "i64"]],
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(r2)]],
+        None,
+        src,
+        None
+    );
+    let i_sh = if al_truthy(&(tag_p)) {
+        vec![
+            xa_air_mk_inst(
+                vec![vec![dst, "i64"]],
+                "l.shl",
+                vec![vec![sym("var"), head(r3)], vec![sym("imm-i"), 3]],
+                None,
+                src,
+                None
+            )
+        ]
+    } else {
+        None
+    };
+    cons(append(reverse(i_sh), cons(i_zx, cons(i_bs, cons(i_tr, i_sar)))), tail(r3))
+}
+
+/// Collect single-dst `i64`/`i32`/`i16` instruction definitions across all blocks and detect any `l.or`/`l.xor` candidate.
+// local
+fn xa_air_bsw_scan_blks(blocks: Vec<Val>, b: i64, nb: i64, defs: Val, has_cand: Val) -> Val {
+    if (b >= nb) {
+        cons(defs, has_cand)
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        let r = xa_air_bsw_scan_insts(insts, 0, insts.len(), defs, has_cand);
+        xa_air_bsw_scan_blks(blocks, al_wrap((b + 1)), nb, head(r), tail(r))
+    }
+}
+
+/// Scan one block's instructions for `xa-air-bsw-scan-blks`.
+// local
+fn xa_air_bsw_scan_insts(insts: Vec<Val>, i: i64, n: i64, defs: Val, has_cand: Val) -> Val {
+    if (i >= n) {
+        cons(defs, has_cand)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let d = xa_air_bsw_dst(ins, None);
+        let op = xa_air_bsw_op(ins);
+        xa_air_bsw_scan_insts(insts, al_wrap((i + 1)), n, (if d.is_none() { defs } else { map_put(defs, d, ins) }), if al_truthy(&(has_cand)) {
+            has_cand
+        } else {
+            (
+                (!d.is_none()) &&
+                ((op == "l.or") || ((op == "l.xor") || ((op == "l.trunc") || (op == "l.sar"))))
+            )
+        })
+    }
+}
+
+/// Rewrite SWAR bswap32/bswap16 trees and narrow `(sar (shl (zext x) 3) 3)` / `(trunc (zext x))` round-trips in one block.
+// local
+fn xa_air_bsw_rw_insts(insts: Vec<Val>, i: i64, n: i64, defs: Val, valtbl: Val, nid: i64, sub: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        vec![
+            (if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }),
+            defs,
+            nid,
+            sub,
+            chg
+        ]
+    } else {
+        let ins0 = al_vec_ref(insts, i);
+        let ins = (if (sub.len() == 0) { ins0 } else { xa_air_opt_subst_inst(ins0, sub) });
+        let op = xa_air_bsw_op(ins);
+        let as_ = xa_air_inst_args(ins);
+        let d = xa_air_bsw_dst(ins, None);
+        let dty = (if d.is_none() { "" } else { xa_air_v_dst_type(head(xa_air_inst_dsts(ins))).to_string() });
+        if ((!d.is_none()) &&
+            (dty == "i64") &&
+            ((op == "l.or") || (op == "l.xor")) &&
+            (xa_list_len(as_) == 2)) {
+            let ls = xa_air_bsw_flat(as_, defs, None, 0);
+            let m = if (ls.is_none() || (!((xa_list_len(ls) == 4) || (xa_list_len(ls) == 2)))) {
+                None
+            } else {
+                xa_air_bsw_check_leaves(ls, defs, valtbl, None, 0, 0)
+            };
+            if m.is_none() {
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(ins, ins0))) }))
+            } else {
+                let em = xa_air_bsw_emit(d, head(m), tail(m), xa_air_inst_src(ins), nid, valtbl);
+                let d1 = xa_air_bsw_put_list(head(em), defs);
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, d1, valtbl, tail(em), sub, xa_append_fast(head(em), acc), true)
+            }
+        } else if ((!d.is_none()) &&
+            (op == "l.sar") &&
+            (xa_list_len(as_) == 2) &&
+            (xa_air_bsw_imm(nth(1, as_)) == 3) &&
+            (!(xa_air_bsw_var(nth(0, as_))).is_none())) {
+            let di = defs.get(xa_air_bsw_peel_bits(xa_air_bsw_var(nth(0, as_)), defs));
+            let sh = (if di.is_none() { None } else { xa_air_bsw_sh_vk(di, 0) });
+            let zv = (if ((!sh.is_none()) && (tail(sh) == 3)) { head(sh) } else { None });
+            let zi = (if zv.is_none() { None } else { defs.get(zv) });
+            if ((!zi.is_none()) &&
+                (xa_air_bsw_op(zi) == "l.zext") &&
+                al_truthy(&(xa_air_bsw_ubound_p(zv, 4294967295, defs, valtbl)))) {
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, defs, valtbl, nid, map_put(sub, d, vec![sym("var"), zv]), acc, true)
+            } else {
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(ins, ins0))) }))
+            }
+        } else if ((!d.is_none()) &&
+            (op == "l.trunc") &&
+            (xa_list_len(as_) == 2) &&
+            (!(xa_air_bsw_var(nth(1, as_))).is_none())) {
+            let zi = defs.get(xa_air_bsw_var(nth(1, as_)));
+            let zas = (if ((!zi.is_none()) && (xa_air_bsw_op(zi) == "l.zext")) { xa_air_inst_args(zi) } else { None });
+            let xv = (if (pairp(zas) && (xa_list_len(zas) == 2)) { xa_air_bsw_var(nth(1, zas)) } else { None });
+            let xdi = (if xv.is_none() { None } else { defs.get(xv) });
+            let xty = (if xv.is_none() { "" } else { (if (!xdi.is_none()) { xa_air_v_dst_type(head(xa_air_inst_dsts(xdi))).to_string() } else { (xa_air_v_op_type(vec![sym("var"), xv], valtbl)).to_string() }) });
+            if ((!xv.is_none()) && (xty == dty)) {
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, defs, valtbl, nid, map_put(sub, d, vec![sym("var"), xv]), acc, true)
+            } else {
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(ins, ins0))) }))
+            }
+        } else {
+            xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, (if d.is_none() { defs } else { map_put(defs, d, ins) }), valtbl, nid, sub, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(ins, ins0))) }))
+        }
+    }
+}
+
+/// Add instructions in list `xs` into `defs` by their single destination name.
+// local
+fn xa_air_bsw_put_list(xs: Val, defs: Val) -> Val {
+    if xs.is_none() {
+        defs
+    } else {
+        let d = xa_air_bsw_dst(head(xs), None);
+        xa_air_bsw_put_list(tail(xs), (if d.is_none() { defs } else { map_put(defs, d, head(xs)) }))
+    }
+}
+
+/// Rewrite all blocks of `blocks` in order for `xa-air-opt-l-bswap-fn`.
+// local
+fn xa_air_bsw_rw_blks(blocks: Vec<Val>, b: i64, nb: i64, defs: Val, valtbl: Val, nid: i64, sub: Val, acc: Val, chg: Val) -> Val {
+    if (b >= nb) {
+        vec![reverse(acc), sub, chg]
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let r = xa_air_bsw_rw_insts(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), defs, valtbl, nid, sub, None, None);
+        let ni = nth(0, r);
+        let tm0 = xa_air_blk_term(blk);
+        let tm = if (tm0.is_none() || ((nth(3, r)).len() == 0)) {
+            tm0
+        } else {
+            xa_air_opt_subst_term(tm0, nth(3, r))
+        };
+        let bchg = al_or(nth(4, r), || (!(al_eq(tm, tm0))));
+        let nbk = if al_truthy(&(bchg)) {
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ni,
+                tm,
+                xa_air_blk_attrs(blk)
+            )
+        } else {
+            blk
+        };
+        xa_air_bsw_rw_blks(blocks, al_wrap((b + 1)), nb, nth(1, r), valtbl, nth(2, r), nth(3, r), cons(nbk, acc), (if al_truthy(&(chg)) { chg } else { bchg }))
+    }
+}
+
+/// Recognize tagged/untagged SWAR bswap32 and bswap16 byte-reversal trees into `l.bswap` and fold narrow round-trips.
+pub fn xa_air_opt_l_bswap_fn(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blocks) { blocks.len() } else { 0 });
+    if (nb == 0) {
+        fn_
+    } else {
+        let sc = xa_air_bsw_scan_blks(blocks, 0, nb, HashMap::new(), None);
+        if (!al_truthy(&(tail(sc)))) {
+            fn_
+        } else {
+            let valtbl = xa_air_fn_valtbl(fn_);
+            let r = xa_air_bsw_rw_blks(blocks, 0, nb, head(sc), valtbl, 0, HashMap::new(), None, None);
+            if (!(al_truthy(&(nth(2, r))))) {
+                fn_
+            } else {
+                let bv0 = xa_air_list_to_vec(nth(0, r));
+                let bv = if ((nth(1, r)).len() == 0) {
+                    bv0
+                } else {
+                    xa_air_opt_apply_subst_blks(bv0, 0, nb, nth(1, r), None)
+                };
+                xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn_, bv))
+            }
+        }
     }
 }
 

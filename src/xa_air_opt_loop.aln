@@ -1117,8 +1117,6 @@
          (if (equal op "l.add") 1 -1)))
       ((and (equal op "l.shl") (numberp ky) (fx>= ky 0) (fx<= ky 20))
        (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) (fxshl 1 ky)))
-      ((and (eq b 'u) (vec-ref iv 2) (equal op "l.sar") (equal ky 3))
-       (xa-air-opt-loop-lin-sar-u x iv fx))
       ((not (equal op "l.mul")) nil)
       ((and (numberp ky) (fx<= ky 1048576) (fx>= ky -1048576))
        (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) ky))
@@ -1136,9 +1134,11 @@
 ;; shifted left by 3); else nil.
 (def xa-air-opt-loop-idx (i lp iv fx)
   (let ((l (xa-air-opt-loop-lin i 'u lp iv fx 0))
+        (su (if (vec-ref iv 2) (xa-air-opt-loop-idx-sar-u i iv fx) nil))
         (sa (xa-air-opt-loop-def-args i fx)))
     (cond
       ((not (null l)) (list l 'u nil))
+      ((not (null su)) (list su 'u nil))
       ((not (vec-ref iv 2)) nil)
       ((and (equal (xa-air-opt-loop-def-op i fx) "l.sar") (equal (nth 1 sa) (list 'imm-i 3)))
        (let ((w (xa-air-opt-loop-lin (car sa) 'x lp iv fx 0))) (if (null w) nil (list w 'x t))))
