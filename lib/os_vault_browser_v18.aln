@@ -13,6 +13,7 @@
 
 (module os_vault_browser_v18
   (import result :as res)
+  (import crypto :as cr)
   (import os_vault_abi :as abi)
   (import os_vault_store :as vs)
   (import os_vault_hw_uv :as vhw)
@@ -23,8 +24,12 @@
     VaultV18PasskeyOut make-vaultv18passkeyout
     vaultv18passkeyout-assertion vaultv18passkeyout-flags
     vaultv18passkeyout-ceremony-state vaultv18passkeyout-backend vaultv18passkeyout-session
+    VaultV18CreateOut make-vaultv18createout
+    vaultv18createout-created vaultv18createout-client-data-json vaultv18createout-flags
+    vaultv18createout-ceremony-state vaultv18createout-backend vaultv18createout-session
     vlt-v18-ceremony-state-init
     vlt-v18-rp-id-matches-origin-p
+    vlt-v18-webauthn-create
     vlt-v18-webauthn-get)
 
   (struct VaultV18CeremonyState
@@ -33,6 +38,14 @@
 
   (struct VaultV18PasskeyOut
     (assertion vs/VaultWebAuthnAssertResult)
+    (flags i64)
+    (ceremony-state VaultV18CeremonyState)
+    (backend vs/VaultSlotBackend)
+    (session vs/VaultUnlockedSession))
+
+  (struct VaultV18CreateOut
+    (created vs/VaultWebAuthnCreateResult)
+    (client-data-json str)
     (flags i64)
     (ceremony-state VaultV18CeremonyState)
     (backend vs/VaultSlotBackend)
@@ -83,6 +96,84 @@
                        (fx= (byte host (fx- hl (fx+ rl 1))) 46)
                        (equal (sub host (fx- hl rl) hl) rp)) t)
                  (t nil)))))))))
+
+  (def- cbor-bstr-hdr ((n i64)) -> str
+    (cond
+      ((fx< n 24) (bytes-byte (fxor 64 n)))
+      ((fx< n 256) (cat (bytes-byte 88) (bytes-byte n)))
+      (t (cat (bytes-byte 89) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))))))
+
+  (def- build-att-obj-none ((auth-data str)) -> str
+    ;; Canonical CBOR map(3): {"fmt":"none", "attStmt":{}, "authData":bstr}
+    (cat (bytes-byte 163)
+         (bytes-byte 99) "fmt" (bytes-byte 100) "none"
+         (bytes-byte 103) "attStmt" (bytes-byte 160)
+         (bytes-byte 104) "authData" (cbor-bstr-hdr (len auth-data)) auth-data))
+
+  ;; AlienBrowser V18 unified WebAuthn `create()` (navigator.credentials.create()) backend:
+  ;; Generates Ed25519 COSE -8 Passkey, persists atomically to VaultSlotBackend, builds canonical
+  ;; `{"type":"webauthn.create",...}` clientDataJSON & CBOR `"none"` attestationObject with truthful
+  ;; flags=0x41 (UP|AT, Path A) or flags=0x45 (UP|UV|AT, Path B w/ single-use COSE hardware UV=1).
+  (def vlt-v18-webauthn-create ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                (cst VaultV18CeremonyState) (ceremony-id i64)
+                                (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                                (label str) (username str) (rp-id str) (origin str)
+                                (challenge32 str) (user-handle str) (delegable bool)
+                                (chrome-cdj-built bool) (uv-required bool)
+                                (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                                (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                                (post-live-lock-ep i64) (post-now-mono-ms i64)
+                                (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultV18CreateOut str)
+    (let ((rp (bytes-ascii-downcase rp-id))
+          (dom-ok (if uv-required (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
+      (cond
+        ((not chrome-cdj-built) (res/Err "ERR_PERM: V18 WebAuthn create requires chrome-built clientDataJSON"))
+        ((or (not dom-ok) caller-untrusted is-agent)
+         (res/Err "ERR_PERM: V18 WebAuthn create requires trusted caller (dom=19 for UV=1, dom=5/19 for UP=1, non-agent)"))
+        ((fx<= ceremony-id (vaultv18ceremonystate-last-ceremony-id cst))
+         (res/Err "ERR_REPLAY: V18 WebAuthn ceremony_id must strictly advance"))
+        ((not (vlt-v18-rp-id-matches-origin-p rp origin))
+         (res/Err "ERR_PERM: V18 WebAuthn create rp_id does not match origin effective-domain suffix"))
+        ((not (fx= (len challenge32) 32))
+         (res/Err "ERR_ARG: V18 WebAuthn create challenge must be 32 B"))
+        ((or (fx< (len user-handle) 1) (fx> (len user-handle) 64)
+             (fx< (len label) 1) (fx> (len label) 128) (fx> (len username) 128))
+         (res/Err "ERR_ARG: V18 WebAuthn create label/username/user_handle out of range"))
+        ((and uv-required (or (null uv-ev) (null rcpt)))
+         (res/Err "ERR_NOSYS: UV=1 create required but no verified COSE hardware VaultUvEvidence supplied"))
+        (t
+         (let ((reg-r (if (not uv-required)
+                        (res/Ok (vaultv18ceremonystate-uv-registry cst))
+                        (if (or (null uv-ev) (null rcpt))
+                          (res/Err "ERR_NOSYS: UV=1 create required but no verified COSE hardware VaultUvEvidence supplied")
+                          (match (vhw/vlt-hw-consume-rp-uv (vaultv18ceremonystate-uv-registry cst)
+                                   caller-dom caller-untrusted is-agent rp t uv-ev rcpt
+                                   live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok burned) (res/Ok (cdr burned))))))))
+           (match reg-r
+             ((res/Err e) (res/Err e))
+             ((res/Ok reg1)
+              (match (vs/vlt-passkey-create-ed25519 be sess label username origin rp user-handle delegable now-mono-ms rng)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (let* ((cr0 (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
+                        (fl (if uv-required 69 65))
+                        (att-cred (vs/vaultwebauthncreateresult-attested-cred-data cr0))
+                        (ad (cat (cr/sha256 rp) (bytes-byte fl) (bytes-u32 0) att-cred))
+                        (att-obj (build-att-obj-none ad))
+                        (cr1 (vs/make-vaultwebauthncreateresult
+                               (vs/vaultwebauthncreateresult-entry-id cr0)
+                               (vs/vaultwebauthncreateresult-cred-id cr0)
+                               (vs/vaultwebauthncreateresult-pub-key-raw cr0)
+                               (vs/vaultwebauthncreateresult-cose-pub-key cr0)
+                               att-cred att-obj))
+                        (cdj (cat "{\"type\":\"webauthn.create\",\"challenge\":\""
+                                  (vs/vlt-b64url-encode challenge32)
+                                  "\",\"origin\":\"" origin "\"}"))
+                        (cst1 (make-vaultv18ceremonystate ceremony-id reg1)))
+                   (res/Ok (make-vaultv18createout cr1 cdj fl cst1 be1 s1))))))))))))
 
   ;; AlienBrowser V18 unified WebAuthn `get` entrypoint with truthful UV=0/1, caller gate on BOTH branches,
   ;; canonicalized lowercase rp_id, & strictly monotonic single-use ceremony_id!
