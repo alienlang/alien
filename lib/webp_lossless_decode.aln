@@ -28,22 +28,17 @@
                 (find-chunk s n next (fx- left 1) data stop)))
              (t (find-chunk s n next (fx- left 1) start end)))))))
 
-  ;; Packs straight RGBA bytes directly into affine !u8-vec via R1 u8-vec-set-u32 (2x sequential stores, zero spills).
+  ;; Packs straight RGBA bytes directly into affine !u8-vec via chunked bytes-from-tvec + R4 u8-vec-swizzle4.
   (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((o (fxshl i 2))
-              (v0 (i32-vec-ref src i))
-              (p0 (fxor (fxand v0 4278255360) (fxor (fxand (fxshr v0 16) 255) (fxshl (fxand v0 255) 16))))
-              ((o1 !u8-vec) (u8-vec-set-u32 out o p0))
-              (v1 (i32-vec-ref src (fx+ i 1)))
-              (p1 (fxor (fxand v1 4278255360) (fxor (fxand (fxshr v1 16) 255) (fxshl (fxand v1 255) 16)))))
-         (rgba-u8! src (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
-      ((fx< i n)
-       (let* ((v (i32-vec-ref src i))
-              (pixel (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
-         (rgba-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel))))
-      (t out)))
+    (if (fx>= i n)
+      out
+      (let* ((rem (fx- n i))
+             (cnt (if (fx> rem 8192) 8192 rem))
+             (off (fxshl i 2))
+             (s (bytes-from-tvec src i cnt))
+             ((o1 !u8-vec) (u8-vec-copy-str out off s))
+             ((o2 !u8-vec) (u8-vec-swizzle4 o1 off o1 off 1546 cnt)))
+        (rgba-u8! src (fx+ i cnt) n o2))))
 
   ;; Combines deferred subtract-green inverse with direct R1 u8-vec-set-u32 RGBA output packing (2x sequential stores).
   (def- rgba-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
