@@ -1,12 +1,11 @@
 ;;; lib/game/procgen.aln -- Pure deterministic procedural sector generator and grid pathfinding
-;;; bridge (using lib/pathfind_grid.aln A*) for AlienGames roguelite titles (Kepler Dash).
+;;; bridge (using lib/game/grid_path.aln BFS) for AlienGames roguelite titles (Kepler Dash).
 ;;;
 ;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
 
 (module game.procgen
-  (import result :as r)
   (import game.core :as gcore)
-  (import pathfind_grid :as pg)
+  (import game.grid_path :as gp)
   (export SECTOR_W SECTOR_H procgen-sector procgen-next-step procgen-tile-open? procgen-find-open)
 
   (def SECTOR_W () -> i64 11)
@@ -75,34 +74,16 @@
            (c0 (fill-border (u8-vec-make 187 0) 0)))
       (mv-let (c1 r1) (scatter-pillars c0 0 r0 density)
         (let* ((c2 (carve-spine c1 0))
-               ;; Verify connectivity using real pathfind_grid A*!
-               (ok (match (pg/grid-from-u8-vec 11 17 c2)
-                     ((r/Err _) nil)
-                     ((r/Ok gm)
-                      (match (pg/grid-astar gm 1 15 9 1)
-                        ((r/Err _) nil)
-                        ((r/Ok gp) (pg/gridpath-found gp)))))))
+               ;; Verify connectivity using exact shortest-path BFS
+               (ok (gp/grid-bfs-reachable? 11 17 c2 1 15 9 1)))
           (values (if ok c2 (carve-spine c0 0)) r1)))))
 
-  ;; Compute next cardinal step (dx, dy) from (sx, sy) toward (tx, ty) using lib/pathfind_grid A*.
-  ;; Falls back cleanly to greedy cardinal step if path is empty or start==goal.
+  ;; Compute next cardinal step (dx, dy) from (sx, sy) toward (tx, ty) using exact shortest-path BFS.
   (def procgen-next-step ((cells u8-vec) (sx i64) (sy i64) (tx i64) (ty i64)) -> (values i64 i64)
     (if (and (fx= sx tx) (fx= sy ty))
       (values 0 0)
-      (match (pg/grid-from-u8-vec 11 17 cells)
-        ((r/Err _) (values 0 0))
-        ((r/Ok gm)
-         (match (pg/grid-opts nil nil 'manhattan (pg/gridopts-limits (pg/default-grid-opts)))
-           ((r/Err _) (values 0 0))
-           ((r/Ok opts)
-            (match (pg/grid-astar-opts gm sx sy tx ty opts)
-              ((r/Err _) (values 0 0))
-              ((r/Ok gp)
-               (if (and (pg/gridpath-found gp) (fx>= (len (pg/gridpath-xs gp)) 2))
-                 (let ((nx (i32-vec-ref (pg/gridpath-xs gp) 1))
-                       (ny (i32-vec-ref (pg/gridpath-ys gp) 1)))
-                   (values (fx- nx sx) (fx- ny sy)))
-                 (values 0 0))))))))))
+      (mv-let (ok nx ny) (gp/grid-bfs-next-step 11 17 cells sx sy tx ty)
+        (if ok (values (fx- nx sx) (fx- ny sy)) (values 0 0)))))
 
   ;; Deterministic interior scan fallback when random sampling hits walls or avoids `(5, 8)`.
   (def- scan-open-tile ((cells u8-vec) (i i64) (ax i64) (ay i64) (rng i64)) -> (values i64 i64 i64)
