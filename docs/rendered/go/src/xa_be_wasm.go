@@ -1535,7 +1535,8 @@ func xaBeWasmGcScanTerm(tm any, known any, gc any, cs any) any {
 	if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
 		r := xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), alEqual(op, "tailcall.rt"), known, gc, cs)
 		return alCons(alOr(alHead(r), func() any { return (!(xaBeWasmRetguard(xaAirTermAttrs(tm)) == nil)) }), alTail(r))
-	} else if (alEqual(op, "br") ||
+	} else if (alEqual(op, "jump") ||
+		alEqual(op, "br") ||
 		alEqual(op, "br.cond") ||
 		alEqual(op, "switch") ||
 		alEqual(op, "trap") ||
@@ -5594,7 +5595,12 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 			return mc0
 		}
 	}()
-	mc0c := alPut(mc0b, "nogc", xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns))))
+	nogc0 := xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)))
+	mc0c := alPut(alPut(mc0b, "nogc", nogc0), "noframe-nat", xaBeWasmNoframeNatSet(
+		xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
+		nogc0,
+		xaBeWasmO(mc0b, "no-tail-call"),
+	))
 	stubSpecs := xaBeWasmStubSpecs()
 	r0 := xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
 	r1 := xaBeWasmRegAir(ufns, alTail(r0), alHead(r0), true)

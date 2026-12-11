@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -54,6 +54,237 @@ pub fn xa_be_wasm_epi(fx: Val, mc: Val, acc: Val) -> Val {
             op(124),
             gset(xa_be_wasm_g_ssp())
         )
+    }
+}
+
+/// Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
+/// Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
+pub fn xa_be_wasm_nf_scan_insts(insts: Val, i: Val, n: Val, cold_p: Val, known: Val, nogc: Val, ab: Val, ac: Val, hb: Val, hc: Val) -> Val {
+    if (i >= n) {
+        vec![ab, ac, hb, hc]
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        if (!al_truthy(&(xa_be_wasm_call_op_p(op)))) {
+            xa_be_wasm_nf_scan_insts(insts, al_wrap((i + 1)), n, cold_p, known, nogc, ab, ac, hb, hc)
+        } else {
+            let dir_p = ((op == "call") || ((op == "call.u") || (op == "call.rt")));
+            let nm = (if al_truthy(&(dir_p)) { xa_air_v_callee_name(xa_air_inst_args(ins)) } else { None });
+            let rt_leaf = if (op == "call.rt") {
+                (if stringp(nm) { xa_be_wasm_rt_nogc_p(nm) } else { None })
+            } else {
+                None
+            };
+            let known_p = (if al_truthy(&(dir_p)) { (stringp(nm) && (!known.get(nm).is_none())) } else { None });
+            let cwrap_sp = (if al_truthy(&(cold_p)) { xa_be_wasm_safepoint_p(ins, nogc) } else { None });
+            let ab1 = (if al_truthy(&(ab)) { ab } else { ((!al_truthy(&(rt_leaf))) && (!al_truthy(&(known_p)))) });
+            let ac1 = (if (al_truthy(&(known_p)) && (!al_truthy(&(rt_leaf)))) { cons(nm, ac) } else { ac });
+            let hb1 = if al_truthy(&(cwrap_sp)) {
+                hb
+            } else {
+                (if al_truthy(&(hb)) { hb } else { ((!al_truthy(&(rt_leaf))) && (!al_truthy(&(known_p)))) })
+            };
+            let hc1 = if (al_truthy(&(cwrap_sp)) || al_truthy(&(rt_leaf)) || (!al_truthy(&(known_p)))) {
+                hc
+            } else {
+                cons(nm, hc)
+            };
+            xa_be_wasm_nf_scan_insts(insts, al_wrap((i + 1)), n, cold_p, known, nogc, ab1, ac1, hb1, hc1)
+        }
+    }
+}
+
+/// Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
+/// Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
+/// calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
+pub fn xa_be_wasm_nf_scan_term(tm: Val, cold_p: Val, no_tc_p: Val, known: Val, ab: Val, ac: Val, hb: Val, hc: Val, tc: Val) -> Val {
+    if tm.is_none() {
+        vec![ab, ac, hb, hc, tc]
+    } else {
+        let op = xa_air_term_op(tm).to_string();
+        if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.rt")) {
+            let nm = xa_air_v_callee_name(xa_air_term_args(tm));
+            let rt_leaf = if (op == "tailcall.rt") {
+                (if stringp(nm) { xa_be_wasm_rt_nogc_p(nm) } else { None })
+            } else {
+                None
+            };
+            let known_p = (stringp(nm) && (!known.get(nm).is_none()));
+            let bad = ((!al_truthy(&(rt_leaf))) && (!al_truthy(&(known_p))));
+            if al_truthy(&(no_tc_p)) {
+                let ac1 = (if (al_truthy(&(known_p)) && (!al_truthy(&(rt_leaf)))) { cons(nm, ac) } else { ac });
+                let hc1 = (if (al_truthy(&(known_p)) && (!al_truthy(&(rt_leaf)))) { cons(nm, hc) } else { hc });
+                vec![
+                    (if al_truthy(&(ab)) { ab } else { bad }),
+                    ac1,
+                    (if al_truthy(&(hb)) { hb } else { bad }),
+                    hc1,
+                    tc
+                ]
+            } else {
+                let tc1 = (if (al_truthy(&(known_p)) && (!al_truthy(&(rt_leaf)))) { cons(nm, tc) } else { tc });
+                vec![
+                    (if al_truthy(&(ab)) { ab } else { bad }),
+                    ac,
+                    (if al_truthy(&(hb)) { hb } else { bad }),
+                    hc,
+                    tc1
+                ]
+            }
+        } else if (op == "tailcall.clo") {
+            vec![true, ac, true, hc, tc]
+        } else {
+            vec![ab, ac, hb, hc, tc]
+        }
+    }
+}
+
+/// Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
+pub fn xa_be_wasm_nf_scan_blks(blks: Val, i: Val, n: Val, no_tc_p: Val, known: Val, nogc: Val, ab: Val, ac: Val, hb: Val, hc: Val, tc: Val) -> Val {
+    if (i >= n) {
+        vec![ab, ac, hb, hc, tc]
+    } else {
+        let b = xa_air_v_blk_at(blks, i);
+        let cold_p = xa_air_v_has_attr_p(xa_air_blk_attrs(b), "cold");
+        let insts = xa_air_blk_insts(b);
+        let r1 = xa_be_wasm_nf_scan_insts(insts, 0, xa_air_v_ninsts(insts), cold_p, known, nogc, ab, ac, hb, hc);
+        let r2 = xa_be_wasm_nf_scan_term(xa_air_blk_term(b), cold_p, no_tc_p, known, nth(0, r1), nth(1, r1), nth(2, r1), nth(3, r1), tc);
+        xa_be_wasm_nf_scan_blks(blks, al_wrap((i + 1)), n, no_tc_p, known, nogc, nth(0, r2), nth(1, r2), nth(2, r2), nth(3, r2), nth(4, r2))
+    }
+}
+
+/// Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
+pub fn xa_be_wasm_nf_summaries(fns: Val, known: Val, nogc: Val, no_tc_p: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let f = head(fns);
+        let blks = xa_air_fn_blocks(f);
+        let r = xa_be_wasm_nf_scan_blks(blks, 0, xa_air_v_nblks(blks), no_tc_p, known, nogc, None, None, None, None, None);
+        xa_be_wasm_nf_summaries(tail(fns), known, nogc, no_tc_p, cons(cons(xa_air_fn_name(f), r), acc))
+    }
+}
+
+/// True when every callee name in `cs` is present in set `prev`.
+pub fn xa_be_wasm_nf_all_in_p(cs: Val, prev: Val) -> Val {
+    if cs.is_none() {
+        true
+    } else if prev.get(head(cs)).is_none() {
+        None
+    } else {
+        xa_be_wasm_nf_all_in_p(tail(cs), prev)
+    }
+}
+
+/// Build reverse tail-call adjacency map `callee -> (callers ...)` from summaries `sums`.
+pub fn xa_be_wasm_nf_tail_rev(sums: Val, rev: Val) -> Val {
+    if sums.is_none() {
+        rev
+    } else {
+        let s = head(sums);
+        xa_be_wasm_nf_tail_rev(tail(sums), xa_be_wasm_gc_add_callers(nth(5, s), nth(0, s), rev))
+    }
+}
+
+/// Collect summary names absent from candidate set `cand` as worklist seeds for tail-closure pruning.
+pub fn xa_be_wasm_nf_outside_seeds(sums: Val, cand: Val, acc: Val) -> Val {
+    if sums.is_none() {
+        acc
+    } else {
+        let nm = nth(0, head(sums));
+        xa_be_wasm_nf_outside_seeds(tail(sums), cand, (if cand.get(nm).is_none() { cons(nm, acc) } else { acc }))
+    }
+}
+
+/// Greatest-fixpoint tail closure of `cand`: removes every function that can reach a node outside `cand` via
+/// zero-weight tail-call edges (rejecting mixed `call` + `return_call` cycles like `F -> call G -> return_call F`).
+pub fn xa_be_wasm_nf_tail_close(sums: Val, cand: Val, tail_rev: Val) -> Val {
+    let seeds = xa_be_wasm_nf_outside_seeds(sums, cand, None);
+    let bad = xa_be_wasm_gc_close(seeds, tail_rev, HashMap::new());
+    xa_be_wasm_nf_keep_not_bad(sums, bad, HashMap::new())
+}
+
+/// Keep every summary name in `sums` absent from pruned set `bad`.
+pub fn xa_be_wasm_nf_keep_not_bad(sums: Val, bad: Val, acc: Val) -> Val {
+    if sums.is_none() {
+        acc
+    } else {
+        let nm = nth(0, head(sums));
+        xa_be_wasm_nf_keep_not_bad(tail(sums), bad, (if bad.get(nm).is_none() { map_put(acc, nm, true) } else { acc }))
+    }
+}
+
+/// One bottom-up bounded-depth step (`use-hot` selects hot-only non-tail edges for `cold-wrap`), closed under tail edges.
+pub fn xa_be_wasm_nf_step(sums: Val, prev: Val, use_hot: Val, tail_rev: Val) -> Val {
+    xa_be_wasm_nf_tail_close(sums, xa_be_wasm_nf_step_raw(sums, prev, use_hot, HashMap::new()), tail_rev)
+}
+
+/// Raw local depth check before tail-edge closure.
+pub fn xa_be_wasm_nf_step_raw(sums: Val, prev: Val, use_hot: Val, acc: Val) -> Val {
+    if sums.is_none() {
+        acc
+    } else {
+        let s = head(sums);
+        let nm = nth(0, s);
+        let bad = (if al_truthy(&(use_hot)) { nth(3, s) } else { nth(1, s) });
+        let cs = (if al_truthy(&(use_hot)) { nth(4, s) } else { nth(2, s) });
+        xa_be_wasm_nf_step_raw(tail(sums), prev, use_hot, if ((!al_truthy(&(bad))) && al_truthy(&(xa_be_wasm_nf_all_in_p(cs, prev)))) {
+            map_put(acc, nm, true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
+/// elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
+/// `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
+pub fn xa_be_wasm_noframe_nat_set(fns: Val, nogc: Val, no_tc_p: Val) -> Val {
+    let known = xa_be_wasm_fn_name_set(fns, HashMap::new());
+    let sums = xa_be_wasm_nf_summaries(fns, known, nogc, no_tc_p, None);
+    let trev = xa_be_wasm_nf_tail_rev(sums, HashMap::new());
+    let d0 = xa_be_wasm_nf_step(sums, HashMap::new(), None, trev);
+    let d1 = xa_be_wasm_nf_step(sums, d0, None, trev);
+    let d2 = xa_be_wasm_nf_step(sums, d1, None, trev);
+    let hd0 = xa_be_wasm_nf_step(sums, HashMap::new(), true, trev);
+    let hd2 = xa_be_wasm_nf_step(sums, d1, true, trev);
+    vec![hd0, hd2, d2]
+}
+
+/// True when no instruction in `insts` is a safepoint under `nogc`.
+pub fn xa_be_wasm_insts_no_sp_p(insts: Val, i: Val, n: Val, nogc: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&(xa_be_wasm_safepoint_p(xa_air_v_inst_at(insts, i), nogc))) {
+        None
+    } else {
+        xa_be_wasm_insts_no_sp_p(insts, al_wrap((i + 1)), n, nogc)
+    }
+}
+
+/// True when every safepoint in `blks` lies inside an `(attrs cold)` block and no terminator has a ret-guard or
+/// `tailcall.clo` (safe to shrink-wrap `__wasm_pro` / `__wasm_epi` strictly around cold safepoint instructions).
+pub fn xa_be_wasm_all_sp_cold_p(blks: Val, i: Val, n: Val, nogc: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let b = xa_air_v_blk_at(blks, i);
+        let cold_p = xa_air_v_has_attr_p(xa_air_blk_attrs(b), "cold");
+        let tm = xa_air_blk_term(b);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let tm_bad = (
+            (!tm.is_none()) &&
+            ((top == "tailcall.clo") || (!xa_be_wasm_retguard(xa_air_term_attrs(tm)).is_none()))
+        );
+        let insts = xa_air_blk_insts(b);
+        if al_truthy(&(tm_bad)) {
+            None
+        } else if ((!al_truthy(&(cold_p))) &&
+            (!(al_truthy(&(xa_be_wasm_insts_no_sp_p(insts, 0, xa_air_v_ninsts(insts), nogc)))))) {
+            None
+        } else {
+            xa_be_wasm_all_sp_cold_p(blks, al_wrap((i + 1)), n, nogc)
+        }
     }
 }
 
@@ -1129,22 +1360,80 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     } else {
         vec![126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126, 127, 127, 127]
     };
-    let nat = if al_truthy(&(nth(4, scan))) {
+    let nat0 = if al_truthy(&(nth(4, scan))) {
         xa_be_wasm_native_reserve(al_wrap((np + al_wrap((xa_list_len(temps) + xa_list_len(nth(3, al)))))))
     } else {
         0
     };
-    let framed = if (al_wrap((k + s)) > 0) {
-        true
+    let nf_sets = mc.get("noframe-nat");
+    let fn_nm = xa_air_fn_name(fn_);
+    let no_nat_pure = (
+        (al_wrap((k + s)) == 0) &&
+        (
+            (r == 0) &&
+            (
+                (!(al_truthy(&(nth(3, scan))))) &&
+                ((nat0 <= 2048) && (pairp(nf_sets) && (!(nth(2, nf_sets)).get(fn_nm).is_none())))
+            )
+        )
+    );
+    let cw_nf_ok = (
+        pairp(nf_sets) &&
+        (
+            (!(nth(0, nf_sets)).get(fn_nm).is_none()) ||
+            ((nat0 <= 2048) && (!(nth(1, nf_sets)).get(fn_nm).is_none()))
+        )
+    );
+    let cold_wrap = if (!al_truthy(&(no_nat_pure))) {
+        if (!al_truthy(&(rt_p))) {
+            if (k > 0) {
+                if (s == 0) {
+                    if (r == 0) {
+                        if (!(al_truthy(&(nth(3, scan))))) {
+                            if (!al_truthy(&(has_hnd))) {
+                                if al_truthy(&(cw_nf_ok)) {
+                                    xa_be_wasm_all_sp_cold_p(blks, 0, nb, mc.get("nogc"))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
-        (if (r > 0) { true } else { al_or(nth(3, scan), || (nat > 0)) })
+        None
+    };
+    let nat = (if al_truthy(&(no_nat_pure)) { 0 } else { nat0 });
+    let srm1 = (if al_truthy(&(cold_wrap)) { HashMap::new() } else { srm });
+    let framed = if al_truthy(&(cold_wrap)) {
+        None
+    } else {
+        if (al_wrap((k + s)) > 0) {
+            true
+        } else {
+            (if (r > 0) { true } else { al_or(nth(3, scan), || (nat > 0)) })
+        }
     };
     let rets = xa_air_fn_rets(fn_);
     let __th_1 = HashMap::new();
-    let __th_2 = xa_be_wasm_mput("name", xa_air_fn_name(fn_), __th_1);
+    let __th_2 = xa_be_wasm_mput("name", fn_nm, __th_1);
     let __th_3 = xa_be_wasm_mput("valtbl", valtbl, __th_2);
     let __th_4 = xa_be_wasm_mput("kconst", kc, __th_3);
-    let __th_5 = xa_be_wasm_mput("tree", xa_be_wasm_build_trees(blks, nb, kc, srm, head(sl)), __th_4);
+    let __th_5 = xa_be_wasm_mput("tree", xa_be_wasm_build_trees(blks, nb, kc, srm1, head(sl)), __th_4);
     let __th_6 = xa_be_wasm_mput("vpair-pos", head(vpair), __th_5);
     let __th_7 = xa_be_wasm_mput("dead-add16", tail(vpair), __th_6);
     let __th_8 = xa_be_wasm_mput("nloop-hdr", head(nloops), __th_7);
@@ -1178,26 +1467,35 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let __th_36 = xa_be_wasm_mput("tv0", (if al_truthy(&(has_v128)) { al_wrap((next + 17)) } else { None }), __th_35);
     let __th_37 = xa_be_wasm_mput("tv1", (if al_truthy(&(has_v128)) { al_wrap((next + 18)) } else { None }), __th_36);
     let __th_38 = xa_be_wasm_mput("slots", head(sl), __th_37);
-    let __th_39 = xa_be_wasm_mput("slot-res", srm, __th_38);
+    let __th_39 = xa_be_wasm_mput("slot-res", srm1, __th_38);
     let __th_40 = xa_be_wasm_mput("K", k, __th_39);
     let __th_41 = xa_be_wasm_mput("S", s, __th_40);
     let __th_42 = xa_be_wasm_mput("N", al_wrap((k + s)), __th_41);
     let __th_43 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(r, 16) + nat)), __th_42);
     let __th_44 = xa_be_wasm_mput("alloca", nth(2, scan), __th_43);
     let __th_45 = xa_be_wasm_mput("framed", framed, __th_44);
-    let __th_46 = xa_be_wasm_mput("has-hnd", has_hnd, __th_45);
-    let __th_47 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "noguard"), __th_46);
-    let __th_48 = xa_be_wasm_mput("across", across, __th_47);
-    let __th_49 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, head(sl)), __th_48);
-    let __th_50 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_49);
-    let __th_51 = xa_be_wasm_mput("bparams", bparams, __th_50);
-    let __th_52 = xa_be_wasm_mput("nb", nb, __th_51);
-    let __th_53 = xa_be_wasm_mput("back", (back.len() > 0), __th_52);
-    let __th_54 = xa_be_wasm_mput("dispatch", head(dispatch), __th_53);
-    let __th_55 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_54);
-    let __th_56 = xa_be_wasm_mput("label-levels", levels, __th_55);
-    let __th_57 = xa_be_wasm_mput("nlabels", head(layout).len(), __th_56);
-    let __th_58 = xa_be_wasm_mput(
+    let __th_46 = xa_be_wasm_mput("cold-wrap", cold_wrap, __th_45);
+    let __th_47 = xa_be_wasm_mput("has-hnd", has_hnd, __th_46);
+    let __th_48 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "noguard"), __th_47);
+    let __th_49 = xa_be_wasm_mput("across", across, __th_48);
+    let __th_50 = xa_be_wasm_mput(
+        "ssync",
+        if al_truthy(&(cold_wrap)) {
+            HashMap::new()
+        } else {
+            xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, head(sl))
+        },
+        __th_49
+    );
+    let __th_51 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_50);
+    let __th_52 = xa_be_wasm_mput("bparams", bparams, __th_51);
+    let __th_53 = xa_be_wasm_mput("nb", nb, __th_52);
+    let __th_54 = xa_be_wasm_mput("back", (back.len() > 0), __th_53);
+    let __th_55 = xa_be_wasm_mput("dispatch", head(dispatch), __th_54);
+    let __th_56 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_55);
+    let __th_57 = xa_be_wasm_mput("label-levels", levels, __th_56);
+    let __th_58 = xa_be_wasm_mput("nlabels", head(layout).len(), __th_57);
+    let __th_59 = xa_be_wasm_mput(
         "res",
         {
             let info = (if mc.get("fns").is_none() { None } else { xa_be_wasm_fn_info(xa_air_fn_name(fn_), mc) });
@@ -1207,12 +1505,12 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
                 xa_be_wasm_info_rvts(info)
             }
         },
-        __th_57
+        __th_58
     );
-    let __th_59 = xa_be_wasm_mput("rets", rets, __th_58);
-    let __th_60 = xa_be_wasm_mput("dm", dm, __th_59);
-    let __th_61 = xa_be_wasm_mput("flm", flm, __th_60);
-    xa_be_wasm_mput("rt-p", rt_p, __th_61)
+    let __th_60 = xa_be_wasm_mput("rets", rets, __th_59);
+    let __th_61 = xa_be_wasm_mput("dm", dm, __th_60);
+    let __th_62 = xa_be_wasm_mput("flm", flm, __th_61);
+    xa_be_wasm_mput("rt-p", rt_p, __th_62)
 }
 
 /// Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
@@ -1252,12 +1550,23 @@ pub fn xa_be_wasm_emit_insts(insts: Val, i: Val, n: Val, bi: Val, fx: Val, mc: V
             } else {
                 acc
             };
-            let r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc0);
-            let a1 = if (al_truthy(&(fx.get("use-tlim8"))) &&
-                    al_truthy(&(xa_be_wasm_may_grow_p(ins, tail(r).get("nogc"))))) {
-                xa_obj_wasm_local_set(fx.get("tlim8"), xa_obj_wasm_global_get(xa_be_wasm_g_lim(8), head(r)))
+            let cw = if al_truthy(&(fx.get("cold-wrap"))) {
+                xa_be_wasm_safepoint_p(ins, mc.get("nogc"))
+            } else {
+                None
+            };
+            let acc1 = (if al_truthy(&(cw)) { xa_be_wasm_pro(map_put(fx, "framed", true), mc, acc0) } else { acc0 });
+            let r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc1);
+            let a0 = if al_truthy(&(cw)) {
+                xa_be_wasm_epi(map_put(fx, "framed", true), tail(r), head(r))
             } else {
                 head(r)
+            };
+            let a1 = if (al_truthy(&(fx.get("use-tlim8"))) &&
+                    al_truthy(&(xa_be_wasm_may_grow_p(ins, tail(r).get("nogc"))))) {
+                xa_obj_wasm_local_set(fx.get("tlim8"), xa_obj_wasm_global_get(xa_be_wasm_g_lim(8), a0))
+            } else {
+                a0
             };
             xa_be_wasm_emit_insts(insts, al_wrap((i + 1)), n, bi, fx, tail(r), a1)
         }

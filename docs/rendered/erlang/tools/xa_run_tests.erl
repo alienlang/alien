@@ -3967,6 +3967,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p9-wasm-frame-f64-acr-obj",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p9t1",
+                xrt_aln_script(Repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "m8-simd-copy-bce-a64",
             "",
             al_vec([

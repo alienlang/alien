@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 235 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -829,6 +829,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(k, "sym")) {
     return "symbol";
   } else if (al_equal(k, "fix") ||
+    al_equal(k, "bigint") ||
+    al_equal(k, "int") ||
+    al_equal(k, "number") ||
     al_equal(k, "f64") ||
     al_equal(k, "pair") ||
     al_equal(k, "nil") ||
@@ -850,6 +853,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     return nullptr;
   }
+}
+
+/// True for the members of the integer family (`fix`, `bigint`, `int`).
+[[nodiscard]] AlVal xa_air_h2l_mp_int_fam_p(auto k) {
+  return (al_equal(k, "fix") || al_equal(k, "bigint") || al_equal(k, "int"));
+}
+
+/// True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
+[[nodiscard]] AlVal xa_air_h2l_mp_num_fam_p(auto k) {
+  return al_or(
+    xa_air_h2l_mp_int_fam_p(k),
+    [&]() -> AlVal {
+      return (al_equal(k, "f64") || al_equal(k, "number"));
+    }
+  );
 }
 
 /// True for the members of the list family (`pair`, `nil`, `list`).
@@ -917,6 +935,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return "list";
   } else if (al_truthy(xa_air_h2l_mp_vec_fam_p(acc)) && al_truthy(xa_air_h2l_mp_vec_fam_p(k))) {
     return "vec";
+  } else if (al_truthy(xa_air_h2l_mp_int_fam_p(acc)) && al_truthy(xa_air_h2l_mp_int_fam_p(k))) {
+    return "int";
+  } else if (al_truthy(xa_air_h2l_mp_num_fam_p(acc)) && al_truthy(xa_air_h2l_mp_num_fam_p(k))) {
+    return "number";
   } else {
     return al_sym("none");
   }
@@ -1059,7 +1081,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       kind_map,
       cset,
       AlMap{},
-      al_fx_add(al_fx_mul(int64_t{3}, al_len(cset)), int64_t{3})
+      al_fx_add(al_fx_mul(int64_t{4}, al_len(cset)), int64_t{4})
     );
     return xa_air_h2l_mp_merge(al_map_keys(pk), pk, kind_map);
   }

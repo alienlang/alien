@@ -926,7 +926,8 @@ xa_be_wasm_gc_scan_term(Tm, Known, Gc, Cs) ->
     _ ->
         (not al_null(xa_be_wasm_retguard(xa_air_term_attrs(Tm))))
 end, al_cdr(R));
-        false -> case ((Op =:= "br") orelse
+        false -> case ((Op =:= "jump") orelse
+            (Op =:= "br") orelse
             (Op =:= "br.cond") orelse
             (Op =:= "switch") orelse
             (Op =:= "trap") orelse
@@ -3943,7 +3944,12 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
 ));
         false -> Mc0
     end,
-    Mc0c = al_put(Mc0b, "nogc", xa_be_wasm_nogc_set(xa_append_fast(Ufns, xa_append_fast(Rfns, OwnFns)))),
+    Nogc0 = xa_be_wasm_nogc_set(xa_append_fast(Ufns, xa_append_fast(Rfns, OwnFns))),
+    Mc0c = al_put(al_put(Mc0b, "nogc", Nogc0), "noframe-nat", xa_be_wasm_noframe_nat_set(
+    xa_append_fast(Ufns, xa_append_fast(Rfns, OwnFns)),
+    Nogc0,
+    xa_be_wasm_o(Mc0b, "no-tail-call")
+)),
     StubSpecs = xa_be_wasm_stub_specs(),
     R0 = xa_be_wasm_reg_named(StubSpecs, Nimp, Mc0c),
     R1 = xa_be_wasm_reg_air(Ufns, al_cdr(R0), al_car(R0), true),

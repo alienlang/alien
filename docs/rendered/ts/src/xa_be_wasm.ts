@@ -1263,7 +1263,8 @@ export function xaBeWasmGcScanTerm(tm: unknown, known: unknown, gc: unknown, cs:
   if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u") || al_equal(op, "tailcall.rt"))) {
     const r = xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), al_equal(op, "tailcall.rt"), known, gc, cs);
     return cons(al_or(head(r), () => al_bool((!(xaBeWasmRetguard(xaAirTermAttrs(tm)) === null)))), tail(r));
-  } else if ((al_equal(op, "br") ||
+  } else if ((al_equal(op, "jump") ||
+    al_equal(op, "br") ||
     al_equal(op, "br.cond") ||
     al_equal(op, "switch") ||
     al_equal(op, "trap") ||
@@ -4139,7 +4140,12 @@ export function xaBeWasmCompileModOptsV(cmod: unknown, lmod: unknown, topFn: unk
       ], 0n, mc0))
       : mc0
   );
-  const mc0c = mapPut(mc0b, "nogc", xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns))));
+  const nogc0 = xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)));
+  const mc0c = mapPut(mapPut(mc0b, "nogc", nogc0), "noframe-nat", xaBeWasmNoframeNatSet(
+    xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
+    nogc0,
+    xaBeWasmO(mc0b, "no-tail-call")
+  ));
   const stubSpecs = xaBeWasmStubSpecs();
   const r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c);
   const r1 = xaBeWasmRegAir(ufns, tail(r0), head(r0), true);

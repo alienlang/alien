@@ -2109,13 +2109,13 @@ pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backen
     }
 }
 
-/// Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
+/// Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux ELF64 object.
 pub fn xac_acr_obj_target_p(opts: XacOpts) -> bool {
     al_or(
         xac_apple_target_p(opts),
         || al_or(
             xac_android_target_p(opts),
-            || if al_truthy(&(xac_effective_lib_p(opts))) {
+            || if al_truthy(&(al_or(xac_effective_lib_p(opts), || xac_obj_mode_p(opts)))) {
                 (if (xac_target_name(opts) == "x86-64-linux") { true } else { xac_a64_target_p(opts) })
             } else {
                 None

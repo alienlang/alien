@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 242 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5209,17 +5209,85 @@ func xaAirLEmitOrMembersBr(v any, ms any, bok any, bfail any, st any) any {
 	}
 }
 
+// Emit a refined `(or "fix" "bigint")` (`int`) guard joining `h.refine fix` and `h.refine bigint` into a
+// block parameter so H->L multi-pred kind inference proves `"int"` (non-string) without extra runtime checks.
+func xaAirLEmitIntRetguard(v any, st any) any {
+	bf := xaAirLFreshBlk("orfx_", st)
+	bn := xaAirLFreshBlk("orn_", alTail(bf))
+	bb := xaAirLFreshBlk("orbg_", alTail(bn))
+	bok := xaAirLFreshBlk("orok_", alTail(bb))
+	btr := xaAirLFreshBlk("ortr_", alTail(bok))
+	vr := xaAirLFreshVal("ori_", alTail(btr))
+	kf := xaAirLEmit1(
+		"mgk",
+		"b1",
+		"h.is",
+		[]any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), v}},
+		alTail(vr),
+	)
+	st1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kf), alHead(bf), alHead(bn)), alTail(kf))
+	rf := xaAirLEmit1(
+		"rfx",
+		"val",
+		"h.refine",
+		[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), "fix"}},
+		xaAirLOpenBlk(alHead(bf), nil, nil, st1),
+	)
+	st2 := xaAirLCloseBlk(
+		xaAirMkTerm(
+			"jump",
+			[]any{[]any{alSym("blk-ref"), alHead(bok), []any{[]any{alSym("var"), alHead(rf)}}}},
+			nil,
+			nil,
+		),
+		alTail(rf),
+	)
+	kb := xaAirLEmit1(
+		"mgk",
+		"b1",
+		"h.is",
+		[]any{[]any{alSym("imm-kind"), "bigint"}, []any{alSym("var"), v}},
+		xaAirLOpenBlk(alHead(bn), nil, nil, st2),
+	)
+	st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kb), alHead(bb), alHead(btr)), alTail(kb))
+	rb := xaAirLEmit1(
+		"rbg",
+		"val",
+		"h.refine",
+		[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", "bigint"}}},
+		xaAirLOpenBlk(alHead(bb), nil, []any{"cold"}, st3),
+	)
+	st4 := xaAirLCloseBlk(
+		xaAirMkTerm(
+			"jump",
+			[]any{[]any{alSym("blk-ref"), alHead(bok), []any{[]any{alSym("var"), alHead(rb)}}}},
+			nil,
+			nil,
+		),
+		alTail(rb),
+	)
+	__th_1 := st4
+	__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
+	__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
+	__th_4 := xaAirLOpenBlk(alHead(bok), []any{[]any{alHead(vr), "val", nil}}, nil, __th_3)
+	return alCons(alHead(vr), __th_4)
+}
+
 // Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
 // The result keeps the unrefined value because each member proves a different kind on its own edge.
 func xaAirLEmitOrRetguard(v any, ms any, st any) any {
-	bok := xaAirLFreshBlk("orok_", st)
-	btr := xaAirLFreshBlk("ortr_", alTail(bok))
-	r := xaAirLEmitOrMembersBr(v, ms, alHead(bok), alHead(btr), alTail(btr))
-	__th_1 := alTail(r)
-	__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
-	__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
-	__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
-	return alCons(v, __th_4)
+	if (alEqual(ms, []any{"fix", "bigint"}) || alEqual(ms, []any{"bigint", "fix"})) {
+		return xaAirLEmitIntRetguard(v, st)
+	} else {
+		bok := xaAirLFreshBlk("orok_", st)
+		btr := xaAirLFreshBlk("ortr_", alTail(bok))
+		r := xaAirLEmitOrMembersBr(v, ms, alHead(bok), alHead(btr), alTail(btr))
+		__th_1 := alTail(r)
+		__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
+		__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
+		__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
+		return alCons(v, __th_4)
+	}
 }
 
 // Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
