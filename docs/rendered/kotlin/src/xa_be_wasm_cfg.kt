@@ -728,7 +728,7 @@ private fun xaBeWasmScfgEmitMidTerm(tm: Any?, mid: Any?, join: Any?, fx_2: Any?,
 }
 
 // Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`.
-private fun xaBeWasmScfgEmitInlif(blks: Any?, bi: Any?, il: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
+fun xaBeWasmScfgEmitInlif(blks: Any?, bi: Any?, il: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
     val mid = nth(0L, il)
     val join = nth(1L, il)
     val ej = nth(2L, il)
@@ -909,7 +909,7 @@ fun xaBeWasmScfgDepth(kind: Any?, target: Any?, d: Any?, lstack: Any?): Any? {
 }
 
 // Open `(block 64)` for each target in `ts` (already descending), pushing `(cons 'blk t)` onto `lstack`.
-private fun xaBeWasmScfgOpenBlks(ts: Any?, lstack: Any?, acc: Any?): Any? {
+fun xaBeWasmScfgOpenBlks(ts: Any?, lstack: Any?, acc: Any?): Any? {
     if (ts == null) {
         return Pair(lstack, acc)
     } else {
@@ -918,7 +918,7 @@ private fun xaBeWasmScfgOpenBlks(ts: Any?, lstack: Any?, acc: Any?): Any? {
 }
 
 // Close any loops on top of `lstack` whose `lend` equals `bi`.
-private fun xaBeWasmScfgCloseLoops(bi: Any?, lend: Any?, lstack: Any?, acc: Any?): Any? {
+fun xaBeWasmScfgCloseLoops(bi: Any?, lend: Any?, lstack: Any?, acc: Any?): Any? {
     if (pairp(lstack) && lstack.first.first == "loop" && lend[lstack.first.second] == bi) {
         return xaBeWasmScfgCloseLoops(bi, lend, lstack.second, xaObjWasmEnd(acc))
     } else {
@@ -945,41 +945,74 @@ private fun xaBeWasmScfgEmitBlks(blks: Any?, bi: Any?, nb: Any?, lend: Any?, nlb
             val ls1 = if (closeB != null) lstack.second else lstack
             val a1 = if (closeB != null) xaObjWasmEnd(acc) else acc
             val isLp = lend[bi] != null
-            val hlst = run {
-                if (isLp != null) {
-                    val sp = fx_2["mchk-span"]
-                    val lh = if (sp == null) null else sp["lhoist"]
-                    if (lh == null) {
+            val sp = if (isLp != null) fx_2["mchk-span"] else null
+            val gh = run {
+                if (isLp != null && sp != null && !(xaBeWasmO(mc, "compact") != null)) {
+                    val gm = sp["ghoist"]
+                    if (gm == null) {
                         null
                     } else {
-                        lh[bi]
+                        gm[bi]
                     }
                 } else {
                     null
                 }
             }
-            val hr = if (hlst == null) Pair(a1, mc) else xaBeWasmLhoistEmitList(hlst, fx_2, mc, a1)
-            val ls2 = if (isLp != null) Pair(Pair("loop", bi), ls1) else ls1
-            val a2 = if (isLp != null) xaObjWasmLoop(64L, hr.first) else hr.first
-            val opn = if (isLp != null) xaBeWasmScfgOpenBlks(stgts[bi], ls2, a2) else Pair(ls2, a2)
-            val fx1 = ((fx_2 + ("lstack" to opn.first)) + ("cur-bi" to bi))
-            val il = inlif[bi]
-            val r = if (il == null) xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, fx1, hr.second, opn.second) else xaBeWasmScfgEmitInlif(blks, bi, il, fx1, hr.second, opn.second)
-            val cl = xaBeWasmScfgCloseLoops(bi, lend, opn.first, r.first)
-            return xaBeWasmScfgEmitBlks(
-                blks,
-                bi + 1L,
-                nb,
-                lend,
-                nlbl,
-                stgts,
-                inlif,
-                iskip,
-                cl.first,
-                fx_2,
-                r.second,
-                cl.second
-            )
+            if (gh != null) {
+                val le = lend[bi]
+                val gr = xaBeWasmScfgEmitGuardedLoop(
+                    blks, bi, le, lend, nlbl, stgts, inlif, iskip, gh, ls1, fx_2, mc, a1
+                )
+                return xaBeWasmScfgEmitBlks(
+                    blks,
+                    le + 1L,
+                    nb,
+                    lend,
+                    nlbl,
+                    stgts,
+                    inlif,
+                    iskip,
+                    nth(0L, gr),
+                    fx_2,
+                    nth(2L, gr),
+                    nth(1L, gr)
+                )
+            } else {
+                val hlst = run {
+                    if (isLp != null && sp != null) {
+                        val lh = sp["lhoist"]
+                        if (lh == null) {
+                            null
+                        } else {
+                            lh[bi]
+                        }
+                    } else {
+                        null
+                    }
+                }
+                val hr = if (hlst == null) Pair(a1, mc) else xaBeWasmLhoistEmitList(hlst, fx_2, mc, a1)
+                val ls2 = if (isLp != null) Pair(Pair("loop", bi), ls1) else ls1
+                val a2 = if (isLp != null) xaObjWasmLoop(64L, hr.first) else hr.first
+                val opn = if (isLp != null) xaBeWasmScfgOpenBlks(stgts[bi], ls2, a2) else Pair(ls2, a2)
+                val fx1 = ((fx_2 + ("lstack" to opn.first)) + ("cur-bi" to bi))
+                val il = inlif[bi]
+                val r = if (il == null) xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, fx1, hr.second, opn.second) else xaBeWasmScfgEmitInlif(blks, bi, il, fx1, hr.second, opn.second)
+                val cl = xaBeWasmScfgCloseLoops(bi, lend, opn.first, r.first)
+                return xaBeWasmScfgEmitBlks(
+                    blks,
+                    bi + 1L,
+                    nb,
+                    lend,
+                    nlbl,
+                    stgts,
+                    inlif,
+                    iskip,
+                    cl.first,
+                    fx_2,
+                    r.second,
+                    cl.second
+                )
+            }
         }
     }
 }
@@ -1197,7 +1230,7 @@ fun xaBeWasmMayGrowP(ins: Any?, ng: Any?): Any? {
         }
         op == "call.rt" -> {
             val nm = xaAirVCalleeName(xaAirInstArgs(ins))
-            return !(nm == "rt_w1d_vec_writable" || nm == "rt_w1d_in_nursery")
+            return !(nm == "rt_w1d_vec_writable" || nm == "rt_w1d_in_nursery" || nm == "rt_w1d_hash_seed")
         }
         else -> {
             return null
@@ -1595,25 +1628,8 @@ private fun xaBeWasmMchkInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, cur: Any
                 val k0 = nth(4L, acc)
                 val om = cur[bnm]
                 val key = (bi * 4294967296L) + ii
-                if (skip[key] != null || (om != null && xaBeWasmMchkCoveredP(mapKeys(om), om, k, w) != null)) {
-                    return xaBeWasmMchkInsts(insts, ii + 1L, n, bi, cur, (skip + (key to true)), spans, ng, valtbl, aff)
-                } else {
-                    val sp = if (isLd != null) xaBeWasmMchkSpanAhead(insts, ii + 1L, n, bnm, k, k + w, 1L, valtbl, aff) else null
-                    if (sp != null && sp.second > w) {
-                        val kmin = k0 + (sp.first - k)
-                        return xaBeWasmMchkInsts(
-                            insts,
-                            ii + 1L,
-                            n,
-                            bi,
-                            xaBeWasmMchkAdd(cur, bnm, sp.first, sp.second),
-                            skip,
-                            (spans + (key to Pair(kmin, sp.second))),
-                            ng,
-                            valtbl,
-                            aff
-                        )
-                    } else {
+                when {
+                    skip[key] != null -> {
                         return xaBeWasmMchkInsts(
                             insts,
                             ii + 1L,
@@ -1626,6 +1642,40 @@ private fun xaBeWasmMchkInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, cur: Any
                             valtbl,
                             aff
                         )
+                    }
+                    (om != null && xaBeWasmMchkCoveredP(mapKeys(om), om, k, w) != null) -> {
+                        return xaBeWasmMchkInsts(insts, ii + 1L, n, bi, cur, (skip + (key to true)), spans, ng, valtbl, aff)
+                    }
+                    else -> {
+                        val sp = if (isLd != null) xaBeWasmMchkSpanAhead(insts, ii + 1L, n, bnm, k, k + w, 1L, valtbl, aff) else null
+                        if (sp != null && sp.second > w) {
+                            val kmin = k0 + (sp.first - k)
+                            return xaBeWasmMchkInsts(
+                                insts,
+                                ii + 1L,
+                                n,
+                                bi,
+                                xaBeWasmMchkAdd(cur, bnm, sp.first, sp.second),
+                                skip,
+                                (spans + (key to Pair(kmin, sp.second))),
+                                ng,
+                                valtbl,
+                                aff
+                            )
+                        } else {
+                            return xaBeWasmMchkInsts(
+                                insts,
+                                ii + 1L,
+                                n,
+                                bi,
+                                xaBeWasmMchkAdd(cur, bnm, k, w),
+                                skip,
+                                spans,
+                                ng,
+                                valtbl,
+                                aff
+                            )
+                        }
                     }
                 }
             }
@@ -1657,46 +1707,84 @@ private fun xaBeWasmMchkBlks(blks: Any?, bi: Any?, nb: Any?, preds: Any?, lend: 
     }
 }
 
-// Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars and whether any store occurs.
-private fun xaBeWasmLhScanInsts(insts: Any?, ii: Any?, n: Any?, ng: Any?, defs: Any?, hasSt: Any?): Any? {
+// Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars, stores, and trapping ops.
+private fun xaBeWasmLhScanInsts(insts: Any?, ii: Any?, n: Any?, ng: Any?, defs: Any?, hasSt: Any?, hasTrap: Any?): Any? {
     if (ii >= n) {
-        return listOf(true, defs, hasSt)
+        return listOf(true, defs, hasSt, hasTrap)
     } else {
         val ins = xaAirVInstAt(insts, ii)
         val op = xaAirInstOp(ins).toString()
         if (xaBeWasmSafepointP(ins, ng) != null || xaBeWasmMayGrowP(ins, ng) != null) {
-            return listOf(null, defs, hasSt)
+            return listOf(null, defs, hasSt, hasTrap)
         } else {
             val st2 = (hasSt != null ||
                 op == "l.store" ||
                 op == "l.store.rel" ||
                 op == "l.store.sc" ||
-                op == "l.storex")
+                op == "l.store.vol" ||
+                op == "l.storex" ||
+                op == "v.store" ||
+                op == "l.tc.store" ||
+                op == "l.memcpy" ||
+                op == "l.memset" ||
+                op == "l.cas" ||
+                op == "l.xchg" ||
+                op == "l.xadd")
+            val tr2 = (hasTrap != null || op == "l.sdiv" || op == "l.srem" || op == "l.udiv" || op == "l.urem")
             val ds = xaAirInstDsts(ins)
             val defs2 = if (pairp(ds)) (defs + (xaAirVDstName(ds.first).toString() to true)) else defs
-            return xaBeWasmLhScanInsts(insts, ii + 1L, n, ng, defs2, st2)
+            return xaBeWasmLhScanInsts(insts, ii + 1L, n, ng, defs2, st2, tr2)
         }
     }
 }
 
-// Check blocks `bi..le` for purity/no-grow/single-exit-at-header and collect vars defined inside `H+1..E`.
-private fun xaBeWasmLhScanBlks(blks: Any?, bi: Any?, lh: Any?, le: Any?, bidx: Any?, ng: Any?, defs: Any?, hasSt: Any?): Any? {
+// True when terminator `tm` has no hidden back-edges (`jump`/`br`/`ret`/`tailcall`/`trap`/`unreachable`).
+private fun xaBeWasmLhTermSafeP(tm: Any?): Any? {
+    if (tm == null) {
+        return null
+    } else {
+        val op = xaAirTermOp(tm).toString()
+        return (op == "jump" ||
+            op == "br" ||
+            op == "ret" ||
+            op == "tailcall" ||
+            op == "trap" ||
+            op == "unreachable")
+    }
+}
+
+// Scan blocks `bi..le` for purity/no-grow, collecting `(list ok defs has-st has-early has-trap ninsts)`.
+private fun xaBeWasmLhScanBlks(blks: Any?, bi: Any?, lh: Any?, le: Any?, bidx: Any?, ng: Any?, defs: Any?, hasSt: Any?, hasEarly: Any?, hasTrap: Any?, ninsts: Any?): Any? {
     if (bi > le) {
-        return listOf(true, defs, hasSt)
+        return listOf(true, defs, hasSt, hasEarly, hasTrap, ninsts)
     } else {
         val b = xaAirVBlkAt(blks, bi)
         val insts = xaAirBlkInsts(b)
+        val ni = xaAirVNinsts(insts)
         val defs0 = if (bi == lh) defs else xaBeWasmLhAddParams(xaAirBlkParams(b), defs)
-        val ir = xaBeWasmLhScanInsts(insts, 0L, xaAirVNinsts(insts), ng, defs0, hasSt)
+        val ir = xaBeWasmLhScanInsts(insts, 0L, ni, ng, defs0, hasSt, hasTrap)
         if (!(nth(0L, ir) != null)) {
-            return listOf(null, defs, hasSt)
+            return listOf(null, defs, hasSt, hasEarly, hasTrap, ninsts)
         } else {
             val tm = xaAirBlkTerm(b)
-            val okTm = if (bi == lh) true else xaBeWasmLhTermInLoopP(tm, lh, le, bidx)
-            if (!(okTm != null)) {
-                return listOf(null, defs, hasSt)
+            val safeTm = (bi == lh || xaBeWasmLhTermSafeP(tm) != null)
+            if (!(safeTm != null)) {
+                return listOf(null, defs, hasSt, hasEarly, hasTrap, ninsts)
             } else {
-                return xaBeWasmLhScanBlks(blks, bi + 1L, lh, le, bidx, ng, nth(1L, ir), nth(2L, ir))
+                val early2 = (hasEarly != null || (!(bi == lh) && !(xaBeWasmLhTermInLoopP(tm, lh, le, bidx) != null)))
+                return xaBeWasmLhScanBlks(
+                    blks,
+                    bi + 1L,
+                    lh,
+                    le,
+                    bidx,
+                    ng,
+                    nth(1L, ir),
+                    nth(2L, ir),
+                    early2,
+                    nth(3L, ir),
+                    ninsts + ni
+                )
             }
         }
     }
@@ -2016,7 +2104,7 @@ private fun xaBeWasmLhChkEdges(edges: Any?, ivPi: Any?, ivNm: Any?, hps: Any?, a
 }
 
 // True when variable `nm` is loop-invariant in `H..E` (either invariant header param or defined outside `H..E`).
-private fun xaBeWasmLhInvP(nm: Any?, defs: Any?, hpm: Any?, invMap: Any?): Any? {
+fun xaBeWasmLhInvP(nm: Any?, defs: Any?, hpm: Any?, invMap: Any?): Any? {
     if (hpm[nm] != null) {
         return invMap[nm] != null
     } else {
@@ -2025,7 +2113,7 @@ private fun xaBeWasmLhInvP(nm: Any?, defs: Any?, hpm: Any?, invMap: Any?): Any? 
 }
 
 // Match index var `inm` against loop counter `iv-nm` either directly (`sh = 0`) or via `(l.sar iv 3)` (`sh = 3`).
-private fun xaBeWasmLhMatchIdx(inm: Any?, sc: Any?, offVal: Any?, ivNm: Any?, aff: Any?, sar3: Any?): Any? {
+fun xaBeWasmLhMatchIdx(inm: Any?, sc: Any?, offVal: Any?, ivNm: Any?, aff: Any?, sar3: Any?): Any? {
     val nm = xaBeWasmMchkNormIdx(inm, sc, offVal, aff)
     if (nm.first == ivNm) {
         return Pair(0L, nm.second)
@@ -2043,7 +2131,7 @@ private fun xaBeWasmLhMatchIdx(inm: Any?, sc: Any?, offVal: Any?, ivNm: Any?, af
 }
 
 // Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-private fun xaBeWasmLhCollectChain(blks: Any?, cur: Any?, lh: Any?, le: Any?, bidx: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
+fun xaBeWasmLhCollectChain(blks: Any?, cur: Any?, lh: Any?, le: Any?, bidx: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
     val b = xaAirVBlkAt(blks, cur)
     val insts = xaAirBlkInsts(b)
     val c2 = xaBeWasmLhCollectInsts(
@@ -2074,100 +2162,22 @@ private fun xaBeWasmLhCollectChain(blks: Any?, cur: Any?, lh: Any?, le: Any?, bi
     }
 }
 
-// Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed accesses.
-private fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
+// Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
+fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
     if (ii >= n) {
         return cands
     } else {
         val ins = xaAirVInstAt(insts, ii)
         val op = xaAirInstOp(ins).toString()
-        if (!(op == "l.loadx" || op == "l.storex")) {
-            return xaBeWasmLhCollectInsts(
-                insts,
-                ii + 1L,
-                n,
-                bi,
-                isBody,
-                ivNm,
-                defs,
-                hpm,
-                invMap,
-                valtbl,
-                aff,
-                sar3,
-                cands
-            )
-        } else {
-            val args = xaAirInstArgs(ins)
-            val ty = xaBeWasmImmType(args)
-            val rest = if (ty == null) args else args.second
-            val bop = nth(0L, rest)
-            val iop = nth(1L, rest)
-            val sop = nth(2L, rest)
-            val rn = xaListLen(rest)
-            val off = run {
-                when {
-                    (op == "l.loadx" && rn >= 4L) -> {
-                        nth(3L, rest)
-                    }
-                    (op == "l.storex" && rn >= 5L) -> {
-                        nth(3L, rest)
-                    }
-                    else -> {
-                        listOf("imm-i", 0L)
-                    }
-                }
-            }
-            val mty = if (ty == null) if (op == "l.loadx") xaBeWasmTyname(xaAirVDstType(xaAirInstDsts(ins).first)) else xaBeWasmTyname(xaAirVOpType(nth(rn - 1L, rest), valtbl)) else ty
-            if (!(xaAirVOpTag(bop) == "var" &&
-                xaAirVOpTag(iop) == "var" &&
-                xaAirVOpTag(sop) == "imm-i" &&
-                xaAirVOpTag(off) == "imm-i")) {
-                return xaBeWasmLhCollectInsts(
-                    insts,
-                    ii + 1L,
-                    n,
-                    bi,
-                    isBody,
-                    ivNm,
-                    defs,
-                    hpm,
-                    invMap,
-                    valtbl,
-                    aff,
-                    sar3,
-                    cands
+        when {
+            (op == "v.load" || op == "v.store") -> {
+                val vc = xaBeWasmLhMatchVpair(
+                    insts, ii, n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands
                 )
-            } else {
-                val bsym = xaAirVOpArg1(bop)
-                val bnm = bsym.toString()
-                val sc = xaAirVOpArg1(sop)
-                val mt = if (sc == 1L || sc == 2L || sc == 4L || sc == 8L) xaBeWasmLhMatchIdx(xaAirVOpArg1(iop).toString(), sc, xaAirVOpArg1(off), ivNm, aff, sar3) else null
-                if (mt != null && xaBeWasmLhInvP(bnm, defs, hpm, invMap) != null) {
-                    val sh = mt.first
-                    val k = mt.second
-                    val e = k + xaBeWasmMemWidth(mty)
-                    val ck = bnm + bytesByte(0L) + sc.toString() + ":" + sh.toString()
-                    val prev = cands[ck]
-                    val key = (bi * 4294967296L) + ii
-                    val ent = run {
-                        if (prev == null) {
-                            listOf(bsym, sc, sh, k, e, listOf(key), isBody)
-                        } else {
-                            listOf(
-                                bsym,
-                                sc,
-                                sh,
-                                if (k < nth(3L, prev)) k else nth(3L, prev),
-                                if (e > nth(4L, prev)) e else nth(4L, prev),
-                                Pair(key, nth(5L, prev)),
-                                (nth(6L, prev) != null || isBody != null)
-                            )
-                        }
-                    }
+                if (vc != null) {
                     return xaBeWasmLhCollectInsts(
                         insts,
-                        ii + 1L,
+                        ii + 2L,
                         n,
                         bi,
                         isBody,
@@ -2178,7 +2188,7 @@ private fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isB
                         valtbl,
                         aff,
                         sar3,
-                        (cands + (ck to ent))
+                        vc
                     )
                 } else {
                     return xaBeWasmLhCollectInsts(
@@ -2198,12 +2208,132 @@ private fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isB
                     )
                 }
             }
+            !(op == "l.loadx" || op == "l.storex") -> {
+                return xaBeWasmLhCollectInsts(
+                    insts,
+                    ii + 1L,
+                    n,
+                    bi,
+                    isBody,
+                    ivNm,
+                    defs,
+                    hpm,
+                    invMap,
+                    valtbl,
+                    aff,
+                    sar3,
+                    cands
+                )
+            }
+            else -> {
+                val args = xaAirInstArgs(ins)
+                val ty = xaBeWasmImmType(args)
+                val rest = if (ty == null) args else args.second
+                val bop = nth(0L, rest)
+                val iop = nth(1L, rest)
+                val sop = nth(2L, rest)
+                val rn = xaListLen(rest)
+                val off = run {
+                    when {
+                        (op == "l.loadx" && rn >= 4L) -> {
+                            nth(3L, rest)
+                        }
+                        (op == "l.storex" && rn >= 5L) -> {
+                            nth(3L, rest)
+                        }
+                        else -> {
+                            listOf("imm-i", 0L)
+                        }
+                    }
+                }
+                val mty = if (ty == null) if (op == "l.loadx") xaBeWasmTyname(xaAirVDstType(xaAirInstDsts(ins).first)) else xaBeWasmTyname(xaAirVOpType(nth(rn - 1L, rest), valtbl)) else ty
+                if (!(xaAirVOpTag(bop) == "var" &&
+                    xaAirVOpTag(iop) == "var" &&
+                    xaAirVOpTag(sop) == "imm-i" &&
+                    xaAirVOpTag(off) == "imm-i")) {
+                    return xaBeWasmLhCollectInsts(
+                        insts,
+                        ii + 1L,
+                        n,
+                        bi,
+                        isBody,
+                        ivNm,
+                        defs,
+                        hpm,
+                        invMap,
+                        valtbl,
+                        aff,
+                        sar3,
+                        cands
+                    )
+                } else {
+                    val bsym = xaAirVOpArg1(bop)
+                    val bnm = bsym.toString()
+                    val sc = xaAirVOpArg1(sop)
+                    val mt = if (sc == 1L || sc == 2L || sc == 4L || sc == 8L) xaBeWasmLhMatchIdx(xaAirVOpArg1(iop).toString(), sc, xaAirVOpArg1(off), ivNm, aff, sar3) else null
+                    if (mt != null && xaBeWasmLhInvP(bnm, defs, hpm, invMap) != null) {
+                        val sh = mt.first
+                        val k = mt.second
+                        val e = k + xaBeWasmMemWidth(mty)
+                        val ck = bnm + bytesByte(0L) + sc.toString() + ":" + sh.toString()
+                        val prev = cands[ck]
+                        val key = (bi * 4294967296L) + ii
+                        val ent = run {
+                            if (prev == null) {
+                                listOf(bsym, sc, sh, k, e, listOf(key), isBody, null)
+                            } else {
+                                listOf(
+                                    bsym,
+                                    sc,
+                                    sh,
+                                    if (k < nth(3L, prev)) k else nth(3L, prev),
+                                    if (e > nth(4L, prev)) e else nth(4L, prev),
+                                    Pair(key, nth(5L, prev)),
+                                    (nth(6L, prev) != null || isBody != null),
+                                    nth(7L, prev)
+                                )
+                            }
+                        }
+                        return xaBeWasmLhCollectInsts(
+                            insts,
+                            ii + 1L,
+                            n,
+                            bi,
+                            isBody,
+                            ivNm,
+                            defs,
+                            hpm,
+                            invMap,
+                            valtbl,
+                            aff,
+                            sar3,
+                            (cands + (ck to ent))
+                        )
+                    } else {
+                        return xaBeWasmLhCollectInsts(
+                            insts,
+                            ii + 1L,
+                            n,
+                            bi,
+                            isBody,
+                            ivNm,
+                            defs,
+                            hpm,
+                            invMap,
+                            valtbl,
+                            aff,
+                            sar3,
+                            cands
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 // Mark all instruction keys in `ks` in `skip`.
-private fun xaBeWasmLhMarkSkip(ks: Any?, skip: Any?): Any? {
+fun xaBeWasmLhMarkSkip(ks: Any?, skip: Any?): Any? {
     if (ks == null) {
         return skip
     } else {
@@ -2211,36 +2341,13 @@ private fun xaBeWasmLhMarkSkip(ks: Any?, skip: Any?): Any? {
     }
 }
 
-// Commit valid candidate spans from `cands` into `(cons skip hoist-list)` for loop header `lh`.
-private fun xaBeWasmLhCommit(cks: Any?, cands: Any?, ivSym: Any?, limOp: Any?, step: Any?, skip: Any?, hacc: Any?): Any? {
-    if (cks == null) {
-        return Pair(skip, hacc)
-    } else {
-        val e = cands[cks.first]
-        val lo = nth(3L, e)
-        val hi = nth(4L, e)
-        if (nth(6L, e) != null && (hi - lo) <= 4096L && hi > lo) {
-            return xaBeWasmLhCommit(
-                cks.second,
-                cands,
-                ivSym,
-                limOp,
-                step,
-                xaBeWasmLhMarkSkip(nth(5L, e), skip),
-                Pair(listOf(nth(0L, e), ivSym, limOp, nth(1L, e), nth(2L, e), step, lo, hi), hacc)
-            )
-        } else {
-            return xaBeWasmLhCommit(cks.second, cands, ivSym, limOp, step, skip, hacc)
-        }
-    }
-}
-
-// Analyze one certified loop `lh..le` for hoistable `l.loadx`/`l.storex` bounds checks, returning `(cons skip lhoist)`.
-private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, skip: Any?, lhoist: Any?): Any? {
+// Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
+private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, allHs: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
     val hb = xaAirVBlkAt(blks, lh)
     val tm = xaAirBlkTerm(hb)
+    val unch = listOf(skip, vpSkip, lhoist, ghoist)
     if (tm == null || !(xaAirTermOp(tm).toString() == "br")) {
-        return Pair(skip, lhoist)
+        return unch
     } else {
         val targs = xaAirTermArgs(tm)
         val ti0 = bidx[(xaAirVOpArg1(nth(1L, targs))).toString()]
@@ -2265,15 +2372,16 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, bidx: Any?, ng: An
             }
         }
         if (bodyBi < 0L) {
-            return Pair(skip, lhoist)
+            return unch
         } else {
             val hinsts = xaAirBlkInsts(hb)
             val ca = xaAirTermArgs(tm).first
             val cins = if (ca != null && xaAirVOpTag(ca) == "var") xaBeWasmLhFindDef(hinsts, 0L, xaAirVNinsts(hinsts), xaAirVOpArg1(ca).toString()) else null
             val cop = if (cins == null) "" else xaAirInstOp(cins).toString()
-            val cmpOk = ((exitTrue != null && cop == "l.ge") || (bodyTrue != null && cop == "l.lt"))
-            if (!(cmpOk != null)) {
-                return Pair(skip, lhoist)
+            val ltP = ((exitTrue != null && cop == "l.ge") || (bodyTrue != null && cop == "l.lt"))
+            val leP = ((exitTrue != null && cop == "l.gt") || (bodyTrue != null && cop == "l.le"))
+            if (!(ltP != null || leP != null)) {
+                return unch
             } else {
                 val cargs = xaAirInstArgs(cins)
                 val lhs = nth(0L, cargs)
@@ -2283,12 +2391,12 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, bidx: Any?, ng: An
                 val ivNm = if (ivAp != null && ivAp.second == 0L) ivAp.first else null
                 val ivPi = if (ivNm == null) -1L else xaBeWasmLhParamIdx(hps, ivNm, 0L)
                 if (ivPi < 0L) {
-                    return Pair(skip, lhoist)
+                    return unch
                 } else {
-                    val sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, emptyMap(), null)
+                    val sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, emptyMap(), null, null, null, 0L)
                     val isWfh = xaAirVHasAttrP(xaAirBlkAttrs(hb), "lv-wfh")
-                    if (!(nth(0L, sc) != null) || (!(isWfh != null) && nth(2L, sc) != null)) {
-                        return Pair(skip, lhoist)
+                    if (!(nth(0L, sc) != null)) {
+                        return unch
                     } else {
                         val defs = nth(1L, sc)
                         val hpm = xaBeWasmLhAddParams(hps, emptyMap())
@@ -2322,35 +2430,40 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, bidx: Any?, ng: An
                         }
                         val limOk = (invMap != null &&
                             ((xaAirVOpTag(limNorm) == "imm-i" &&
-                                    xaAirVOpArg1(limNorm) > 0L &&
+                                    if (leP != null) xaAirVOpArg1(limNorm) >= -34359738368L else xaAirVOpArg1(limNorm) > -34359738368L &&
                                     xaAirVOpArg1(limNorm) <= 34359738368L) ||
                                 (xaAirVOpTag(limNorm) == "var" &&
                                     xaBeWasmLhInvP(xaAirVOpArg1(limNorm).toString(), defs, hpm, invMap) != null)))
                         if (!(limOk != null)) {
-                            return Pair(skip, lhoist)
+                            return unch
                         } else {
                             val ivSym = xaAirVDstName(nth(ivPi, hps))
-                            val cands = xaBeWasmLhCollectChain(
+                            val trapOk = (!(nth(3L, sc) != null) && !(nth(4L, sc) != null) && (isWfh != null || !(nth(2L, sc) != null)))
+                            return xaBeWasmLhPlanLoop(
                                 blks,
-                                bodyBi,
                                 lh,
                                 le,
+                                bodyBi,
                                 bidx,
+                                allHs,
+                                ivSym,
                                 ivNm,
+                                limNorm,
+                                step,
+                                leP,
+                                trapOk,
+                                nth(5L, sc),
                                 defs,
                                 hpm,
                                 invMap,
                                 valtbl,
                                 aff,
                                 sar3,
-                                emptyMap()
+                                skip,
+                                vpSkip,
+                                lhoist,
+                                ghoist
                             )
-                            val cm = xaBeWasmLhCommit(mapKeys(cands), cands, ivSym, limNorm, step, skip, null)
-                            if (cm.second == null) {
-                                return Pair(skip, lhoist)
-                            } else {
-                                return Pair(cm.first, (lhoist + (lh to cm.second)))
-                            }
                         }
                     }
                 }
@@ -2360,13 +2473,41 @@ private fun xaBeWasmLhOneLoop(blks: Any?, lh: Any?, le: Any?, bidx: Any?, ng: An
 }
 
 // Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
-private fun xaBeWasmLhAllLoops(hs: Any?, blks: Any?, lend: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, skip: Any?, lhoist: Any?): Any? {
+private fun xaBeWasmLhAllLoops(hs: Any?, allHs: Any?, blks: Any?, lend: Any?, bidx: Any?, ng: Any?, valtbl: Any?, aff: Any?, sar3: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
     if (hs == null) {
-        return Pair(skip, lhoist)
+        return listOf(skip, vpSkip, lhoist, ghoist)
     } else {
         val lh = hs.first
-        val r = xaBeWasmLhOneLoop(blks, lh, lend[lh], bidx, ng, valtbl, aff, sar3, skip, lhoist)
-        return xaBeWasmLhAllLoops(hs.second, blks, lend, bidx, ng, valtbl, aff, sar3, r.first, r.second)
+        val r = xaBeWasmLhOneLoop(
+            blks,
+            lh,
+            lend[lh],
+            allHs,
+            bidx,
+            ng,
+            valtbl,
+            aff,
+            sar3,
+            skip,
+            vpSkip,
+            lhoist,
+            ghoist
+        )
+        return xaBeWasmLhAllLoops(
+            hs.second,
+            allHs,
+            blks,
+            lend,
+            bidx,
+            ng,
+            valtbl,
+            aff,
+            sar3,
+            nth(0L, r),
+            nth(1L, r),
+            nth(2L, r),
+            nth(3L, r)
+        )
     }
 }
 
@@ -2385,7 +2526,7 @@ private fun xaBeWasmLhBidx(blks: Any?, bi: Any?, nb: Any?, m: Any?): Any? {
 }
 
 // Apply optional arithmetic shift right by 3 (`sh = 3`) and power-of-two stride `sc` (`1`, `2`, `4`, or `8`) to `i64`.
-private fun xaBeWasmLhoistScale(sc: Any?, sh: Any?, acc: Any?): Any? {
+fun xaBeWasmLhoistScale(sc: Any?, sh: Any?, acc: Any?): Any? {
     val a0 = if (sh == 3L) xaObjWasmOp(135L, xaObjWasmI64Const(3L, acc)) else acc
     when {
         sc == 1L -> {
@@ -2403,15 +2544,15 @@ private fun xaBeWasmLhoistScale(sc: Any?, sh: Any?, acc: Any?): Any? {
     }
 }
 
-// Push exact last loop-counter value `iv_max` (`lim - 1` for step 1, else `(lim-1) - ((lim-1-iv_0) & (step-1))`).
-private fun xaBeWasmLhoistPushIvmax(ivOp: Any?, limOp: Any?, step: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
+// Push exact last loop-counter value `iv_max` (`hi - ((hi - iv_0) & (step - 1))`, where `hi = lim` if `le-p` else `lim - 1`).
+fun xaBeWasmLhoistPushIvmax(ivOp: Any?, limOp: Any?, step: Any?, leP: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
     val r0 = xaBeWasmOp(limOp, 126L, null, fx_2, mc, acc)
-    val a0 = xaObjWasmOp(125L, xaObjWasmI64Const(1L, r0.first))
+    val a0 = if (leP != null) r0.first else xaObjWasmOp(125L, xaObjWasmI64Const(1L, r0.first))
     if (step == 1L) {
         return Pair(a0, r0.second)
     } else {
         val r1 = xaBeWasmOp(limOp, 126L, null, fx_2, r0.second, a0)
-        val a1 = xaObjWasmOp(125L, xaObjWasmI64Const(1L, r1.first))
+        val a1 = if (leP != null) r1.first else xaObjWasmOp(125L, xaObjWasmI64Const(1L, r1.first))
         val r2 = xaBeWasmOp(ivOp, 126L, null, fx_2, r1.second, a1)
         val a2 = run {
             val __th_1 = r2.first
@@ -2424,7 +2565,7 @@ private fun xaBeWasmLhoistPushIvmax(ivOp: Any?, limOp: Any?, step: Any?, fx_2: A
     }
 }
 
-// Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi)` before `loop`.
+// Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi le-p)` before `loop`.
 private fun xaBeWasmLhoistEmitOne(ent: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
     val baseOp = listOf("var", nth(0L, ent))
     val ivOp = listOf("var", nth(1L, ent))
@@ -2434,13 +2575,14 @@ private fun xaBeWasmLhoistEmitOne(ent: Any?, fx_2: Any?, mc: Any?, acc: Any?): A
     val step = nth(5L, ent)
     val lo = nth(6L, ent)
     val hi = nth(7L, ent)
+    val leP = nth(8L, ent)
     val span = hi - lo
     val isImm = xaAirVOpTag(limOp) == "imm-i"
     val r0 = xaBeWasmOp(ivOp, 126L, null, fx_2, mc, acc)
     val r1 = xaBeWasmOp(limOp, 126L, null, fx_2, r0.second, r0.first)
     val a1 = run {
         val __th_1 = r1.first
-        val __th_2 = xaObjWasmOp(83L, __th_1)
+        val __th_2 = xaObjWasmOp(if (leP != null) 87L else 83L, __th_1)
         xaObjWasmIf(64L, __th_2)
     }
     val r2 = xaBeWasmOp(ivOp, 126L, null, fx_2, r1.second, a1)
@@ -2458,7 +2600,7 @@ private fun xaBeWasmLhoistEmitOne(ent: Any?, fx_2: Any?, mc: Any?, acc: Any?): A
             Pair(run {
                 val __th_1 = rl.first
                 val __th_2 = xaObjWasmI64Const(34359738368L, __th_1)
-                val __th_3 = xaObjWasmOp(86L, __th_2)
+                val __th_3 = xaObjWasmOp(85L, __th_2)
                 xaBeWasmOobBr(__th_3)
             }, rl.second)
         }
@@ -2475,7 +2617,8 @@ private fun xaBeWasmLhoistEmitOne(ent: Any?, fx_2: Any?, mc: Any?, acc: Any?): A
     }
     val r5 = xaBeWasmOp(baseOp, 126L, null, fx_2, r4b.second, a4)
     if (isImm != null && step == 1L && sh == 0L) {
-        val hiOff = ((xaAirVOpArg1(limOp) - 1L) * sc) + (lo - 4096L)
+        val lv = xaAirVOpArg1(limOp)
+        val hiOff = ((if (leP != null) lv else lv - 1L) * sc) + (lo - 4096L)
         return Pair(run {
             val __th_1 = r5.first
             val __th_2 = xaObjWasmI64Const(hiOff, __th_1)
@@ -2485,7 +2628,7 @@ private fun xaBeWasmLhoistEmitOne(ent: Any?, fx_2: Any?, mc: Any?, acc: Any?): A
             xaObjWasmEnd(__th_5)
         }, r5.second)
     } else {
-        val r6 = xaBeWasmLhoistPushIvmax(ivOp, limOp, step, fx_2, r5.second, r5.first)
+        val r6 = xaBeWasmLhoistPushIvmax(ivOp, limOp, step, leP, fx_2, r5.second, r5.first)
         val a6b = xaBeWasmLhoistScale(sc, sh, r6.first)
         return Pair(run {
             val __th_1 = a6b
@@ -2513,14 +2656,16 @@ private fun xaBeWasmLhoistEmitList(hlst: Any?, fx_2: Any?, mc: Any?, acc: Any?):
 fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, valtbl: Any?): Any? {
     val preds = xaBeWasmSsyncPreds(infos, 0L, nb, emptyMap())
     val lend = if (scfg == null) emptyMap() else nth(1L, scfg)
+    val lhs = if (scfg == null || lend.size == 0L) null else mapKeys(lend)
     val aff = xaBeWasmMchkAffBlks(blks, 0L, nb, emptyMap())
-    val sar3 = if (scfg == null || lend.size == 0L) emptyMap() else xaBeWasmLhSar3Blks(blks, 0L, nb, aff, emptyMap())
+    val sar3 = if (lhs == null) emptyMap() else xaBeWasmLhSar3Blks(blks, 0L, nb, aff, emptyMap())
     val lhR = run {
-        if (scfg == null || lend.size == 0L) {
-            Pair(emptyMap(), emptyMap())
+        if (lhs == null) {
+            listOf(emptyMap(), emptyMap(), emptyMap(), emptyMap())
         } else {
             xaBeWasmLhAllLoops(
-                mapKeys(lend),
+                lhs,
+                lhs,
                 blks,
                 lend,
                 xaBeWasmLhBidx(blks, 0L, nb, emptyMap()),
@@ -2529,13 +2674,30 @@ fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, va
                 aff,
                 sar3,
                 emptyMap(),
+                emptyMap(),
+                emptyMap(),
                 emptyMap()
             )
         }
     }
-    val res = xaBeWasmMchkBlks(blks, 0L, nb, preds, lend, emptyMap(), lhR.first, emptyMap(), ng, valtbl, aff)
-    val spans = if (lhR.second.size > 0L) (res.second + ("lhoist" to lhR.second)) else res.second
-    return Pair(res.first, spans)
+    val res = xaBeWasmMchkBlks(
+        blks,
+        0L,
+        nb,
+        preds,
+        lend,
+        emptyMap(),
+        nth(0L, lhR),
+        emptyMap(),
+        ng,
+        valtbl,
+        aff
+    )
+    val sp0 = res.second
+    val sp1 = if ((nth(1L, lhR)).size > 0L) (sp0 + ("vp-skip" to nth(1L, lhR))) else sp0
+    val sp2 = if ((nth(2L, lhR)).size > 0L) (sp1 + ("lhoist" to nth(2L, lhR))) else sp1
+    val sp3 = if ((nth(3L, lhR)).size > 0L) (sp2 + ("ghoist" to nth(3L, lhR))) else sp2
+    return Pair(res.first, sp3)
 }
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.

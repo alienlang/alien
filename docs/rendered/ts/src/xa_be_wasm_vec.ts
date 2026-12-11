@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 183 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 184 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3779,13 +3779,41 @@ function xaBeWasmVmemAddr32(base: unknown, off: unknown, fx: unknown, mc: unknow
   }
 }
 
-/** Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`. */
+/** True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader. */
+// local
+function xaBeWasmVpairSkipP(bop: unknown, oop: unknown, fx: unknown): unknown {
+  const bi = (fx.get("cur-bi") ?? null);
+  if (((!(bi === null)) && al_eq(xaAirVOpTag(bop), sym("var")) && al_eq(xaAirVOpTag(oop), sym("var")))) {
+    const vk = (al_str(bi) + (":" + (al_str(xaAirVOpArg1(bop)) + (":" + al_str(xaAirVOpArg1(oop))))));
+    const vp1 = (fx.get("vp-skip") ?? null);
+    const sp = (fx.get("mchk-span") ?? null);
+    const vp2 = ((sp === null) ? null : (sp.get("vp-skip") ?? null));
+    return (
+      (al_bool((!(vp1 === null))) && al_bool((!((vp1.get(vk) ?? null) === null)))) ||
+      (al_bool((!(vp2 === null))) && al_bool((!((vp2.get(vk) ?? null) === null))))
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer. */
 export function xaBeWasmEmitVpair(ins0: unknown, ins1: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const op = al_str(xaAirInstOp(ins0));
   const a0 = xaAirInstArgs(ins0);
   const a1 = xaAirInstArgs(ins1);
   const ti = (fx.get("ti") ?? null);
-  const r0 = xaBeWasmVmemAddr32(nth(1n, a0), nth(2n, a0), fx, mc, acc);
+  const bop = nth(1n, a0);
+  const oop = nth(2n, a0);
+  const r0 = (
+    al_truthy(xaBeWasmVpairSkipP(bop, oop, fx))
+      ? (() => {
+        const rb = xaBeWasmOp(bop, 126n, null, fx, mc, acc);
+        const ro = xaBeWasmOp(oop, 126n, null, fx, tail(rb), xaObjWasmOp(167n, head(rb)));
+        return [xaObjWasmOp(106n, xaObjWasmOp(167n, head(ro))), tail(ro), 0n];
+      })()
+      : xaBeWasmVmemAddr32(bop, oop, fx, mc, acc)
+  );
   const mo = nth(2n, r0);
   if (al_equal(op, "v.load")) {
     const d0 = xaAirVDstName(head(xaAirInstDsts(ins0)));

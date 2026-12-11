@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4194,13 +4194,39 @@ func xaBeWasmVmemAddr32(base any, off any, fx any, mc any, acc any) any {
 	}
 }
 
-// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+// local
+func xaBeWasmVpairSkipP(bop any, oop any, fx any) any {
+	bi := alGet(fx, "cur-bi")
+	if ((!(bi == nil)) && alEq(xaAirVOpTag(bop), alSym("var")) && alEq(xaAirVOpTag(oop), alSym("var"))) {
+		vk := alCat(alStr(bi), alCat(":", alCat(alStr(xaAirVOpArg1(bop)), alCat(":", alStr(xaAirVOpArg1(oop))))))
+		vp1 := alGet(fx, "vp-skip")
+		sp := alGet(fx, "mchk-span")
+		vp2 := func() any { if (sp == nil) { return nil }; return alGet(sp, "vp-skip") }()
+		return (((!(vp1 == nil)) && (!(alGet(vp1, vk) == nil))) ||
+			((!(vp2 == nil)) && (!(alGet(vp2, vk) == nil))))
+	} else {
+		return nil
+	}
+}
+
+// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
 func xaBeWasmEmitVpair(ins0 any, ins1 any, fx any, mc any, acc any) any {
 	op := alStr(xaAirInstOp(ins0))
 	a0 := xaAirInstArgs(ins0)
 	a1 := xaAirInstArgs(ins1)
 	ti := alGet(fx, "ti")
-	r0 := xaBeWasmVmemAddr32(nth(1, a0), nth(2, a0), fx, mc, acc)
+	bop := nth(1, a0)
+	oop := nth(2, a0)
+	r0 := func() any {
+		if alTruthy(xaBeWasmVpairSkipP(bop, oop, fx)) {
+			rb := xaBeWasmOp(bop, 126, nil, fx, mc, acc)
+			ro := xaBeWasmOp(oop, 126, nil, fx, alTail(rb), xaObjWasmOp(167, alHead(rb)))
+			return []any{xaObjWasmOp(106, xaObjWasmOp(167, alHead(ro))), alTail(ro), 0}
+		} else {
+			return xaBeWasmVmemAddr32(bop, oop, fx, mc, acc)
+		}
+	}()
 	mo := nth(2, r0)
 	if alEqual(op, "v.load") {
 		d0 := xaAirVDstName(alHead(xaAirInstDsts(ins0)))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 69 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 84 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -380,6 +380,14 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -390,6 +398,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 inline AlVal al_print(const AlVal&) { return nullptr; }
+inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
+inline std::string al_read_file(const std::string&) { return {}; }
+inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] AlVal xa_be_wasm_diet_blks_call_p(auto blks, auto bi, auto nb, auto callee);
 [[nodiscard]] AlVal xa_be_wasm_diet_insts_call_p(auto insts, auto i, auto ni, auto callee);
@@ -6810,5 +6821,610 @@ inline AlVal al_print(const AlVal&) { return nullptr; }
       );
     }
   }
+}
+
+/// True when no other loop header in `hs` lies strictly inside `(lh, le]`.
+[[nodiscard]] AlVal xa_be_wasm_lh_innermost_p(auto hs, auto lh, auto le) {
+  if (al_is_null(hs)) {
+    return true;
+  } else if ((al_head(hs) > lh) && (al_head(hs) <= le)) {
+    return nullptr;
+  } else {
+    return xa_be_wasm_lh_innermost_p(al_tail(hs), lh, le);
+  }
+}
+
+/// Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`.
+[[nodiscard]] AlVal xa_be_wasm_lh_match_vpair(auto insts, auto ii, auto n, auto bi, auto is_body, auto iv_nm, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto cands) {
+  if (al_fx_add(ii, int64_t{1}) >= n) {
+    return nullptr;
+  } else {
+    const auto ins0 = xa_air_v_inst_at(insts, ii);
+    const auto ins1 = xa_air_v_inst_at(insts, al_fx_add(ii, int64_t{1}));
+    const auto op0 = al_str(xa_air_inst_op(ins0));
+    const auto op1 = al_str(xa_air_inst_op(ins1));
+    if (!(al_equal(op0, op1) && (al_equal(op0, "v.load") || al_equal(op0, "v.store")))) {
+      return nullptr;
+    } else {
+      const auto a0 = xa_air_inst_args(ins0);
+      const auto a1 = xa_air_inst_args(ins1);
+      const auto bop0 = al_nth(int64_t{1}, a0);
+      const auto oop0 = al_nth(int64_t{2}, a0);
+      const auto bop1 = al_nth(int64_t{1}, a1);
+      const auto oop1 = al_nth(int64_t{2}, a1);
+      const auto v128_ok = [&]() -> AlVal {
+        if (al_equal(op0, "v.load")) {
+          return al_and(
+            xa_be_wasm_v128_ty_p(xa_air_v_dst_type(al_head(xa_air_inst_dsts(ins0)))),
+            [&]() -> AlVal {
+              return xa_be_wasm_v128_ty_p(xa_air_v_dst_type(al_head(xa_air_inst_dsts(ins1))));
+            }
+          );
+        } else {
+          return al_and(
+            xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(int64_t{3}, a0), valtbl)),
+            [&]() -> AlVal {
+              return xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(int64_t{3}, a1), valtbl));
+            }
+          );
+        }
+      }();
+      if (!(al_truthy(v128_ok) &&
+        al_equal(bop0, bop1) &&
+        al_eq(xa_air_v_op_tag(bop0), al_sym("var")) &&
+        al_eq(xa_air_v_op_tag(oop0), al_sym("var")) &&
+        al_eq(xa_air_v_op_tag(oop1), al_sym("var")))) {
+        return nullptr;
+      } else {
+        const auto bsym = xa_air_v_op_arg1(bop0);
+        const auto bnm = al_str(bsym);
+        const auto onm0 = al_str(xa_air_v_op_arg1(oop0));
+        const auto onm1 = al_str(xa_air_v_op_arg1(oop1));
+        const auto m0 = xa_be_wasm_lh_match_idx(onm0, int64_t{1}, int64_t{0}, iv_nm, aff, sar3);
+        const auto m1 = xa_be_wasm_lh_match_idx(onm1, int64_t{1}, int64_t{0}, iv_nm, aff, sar3);
+        if ((!al_is_null(m0)) &&
+          (!al_is_null(m1)) &&
+          (al_head(m0) == al_head(m1)) &&
+          (al_tail(m1) == (al_tail(m0) + int64_t{16})) &&
+          al_truthy(xa_be_wasm_lh_inv_p(bnm, defs, hpm, inv_map))) {
+          const auto sh = al_head(m0);
+          const auto k = al_tail(m0);
+          const auto e = (k + int64_t{32});
+          const auto ck = al_cat(bnm, al_cat(al_bytes_byte(int64_t{0}), al_cat("1:", al_str(sh))));
+          const auto prev = al_get(cands, ck);
+          const auto vk = al_cat(al_str(bi), al_cat(":", al_cat(bnm, al_cat(":", onm0))));
+          const auto ent = [&]() -> AlVal {
+            if (al_is_null(prev)) {
+              return al_list(bsym, int64_t{1}, sh, k, e, nullptr, is_body, al_list(vk));
+            } else {
+              return al_list(
+                bsym,
+                int64_t{1},
+                sh,
+                al_if((k < al_nth(int64_t{3}, prev)), [&]() { return k; }, [&]() { return al_nth(int64_t{3}, prev); }),
+                al_if((e > al_nth(int64_t{4}, prev)), [&]() { return e; }, [&]() { return al_nth(int64_t{4}, prev); }),
+                al_nth(int64_t{5}, prev),
+                al_or(al_nth(int64_t{6}, prev), [&]() -> AlVal { return is_body; }),
+                al_cons(vk, al_nth(int64_t{7}, prev))
+              );
+            }
+          }();
+          return al_put(cands, ck, ent);
+        } else {
+          return nullptr;
+        }
+      }
+    }
+  }
+}
+
+/// Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
+[[nodiscard]] AlVal xa_be_wasm_lh_collect_all_blks(auto blks, auto bi, auto le, auto iv_nm, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto cands) {
+  if (bi > le) {
+    return cands;
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
+    const auto c2 = xa_be_wasm_lh_collect_insts(
+      insts,
+      int64_t{0},
+      xa_air_v_ninsts(insts),
+      bi,
+      true,
+      iv_nm,
+      defs,
+      hpm,
+      inv_map,
+      valtbl,
+      aff,
+      sar3,
+      cands
+    );
+    return xa_be_wasm_lh_collect_all_blks(
+      blks,
+      al_fx_add(bi, int64_t{1}),
+      le,
+      iv_nm,
+      defs,
+      hpm,
+      inv_map,
+      valtbl,
+      aff,
+      sar3,
+      c2
+    );
+  }
+}
+
+/// Commit valid candidate spans from `cands` into `(list skip vp-skip hoist-list)` for a loop.
+[[nodiscard]] AlVal xa_be_wasm_lh_commit_v(auto cks, auto cands, auto iv_sym, auto lim_op, auto step, auto le_p, auto skip, auto vp_skip, auto hacc) {
+  if (al_is_null(cks)) {
+    return al_list(skip, vp_skip, hacc);
+  } else {
+    const auto e = al_get(cands, al_head(cks));
+    const auto lo = al_nth(int64_t{3}, e);
+    const auto hi = al_nth(int64_t{4}, e);
+    if (al_truthy(al_nth(int64_t{6}, e)) &&
+      (lo >= int64_t{-2147483648}) &&
+      (hi <= int64_t{2147483647}) &&
+      ((hi - lo) <= int64_t{4096}) &&
+      (hi > lo)) {
+      return xa_be_wasm_lh_commit_v(
+        al_tail(cks),
+        cands,
+        iv_sym,
+        lim_op,
+        step,
+        le_p,
+        xa_be_wasm_lh_mark_skip(al_nth(int64_t{5}, e), skip),
+        xa_be_wasm_lh_mark_skip(al_nth(int64_t{7}, e), vp_skip),
+        al_cons(al_list(
+          al_nth(int64_t{0}, e),
+          iv_sym,
+          lim_op,
+          al_nth(int64_t{1}, e),
+          al_nth(int64_t{2}, e),
+          step,
+          lo,
+          hi,
+          le_p
+        ), hacc)
+      );
+    } else {
+      return xa_be_wasm_lh_commit_v(
+        al_tail(cks),
+        cands,
+        iv_sym,
+        lim_op,
+        step,
+        le_p,
+        skip,
+        vp_skip,
+        hacc
+      );
+    }
+  }
+}
+
+/// Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
+[[nodiscard]] AlVal xa_be_wasm_lh_plan_loop(auto blks, auto lh, auto le, auto body_bi, auto bidx, auto all_hs, auto iv_sym, auto iv_nm, auto lim_norm, auto step, auto le_p, auto trap_ok, auto ninsts, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto skip, auto vp_skip, auto lhoist, auto ghoist) {
+  const auto cm1 = [&]() -> AlVal {
+    if (al_truthy(trap_ok)) {
+      const auto c1 = xa_be_wasm_lh_collect_chain(
+        blks,
+        body_bi,
+        lh,
+        le,
+        bidx,
+        iv_nm,
+        defs,
+        hpm,
+        inv_map,
+        valtbl,
+        aff,
+        sar3,
+        AlMap{}
+      );
+      return xa_be_wasm_lh_commit_v(
+        al_map_keys(c1),
+        c1,
+        iv_sym,
+        lim_norm,
+        step,
+        le_p,
+        skip,
+        vp_skip,
+        nullptr
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  if ((!al_is_null(cm1)) && (!(al_is_null(al_nth(int64_t{2}, cm1))))) {
+    return al_list(
+      al_nth(int64_t{0}, cm1),
+      al_nth(int64_t{1}, cm1),
+      al_put(lhoist, lh, al_nth(int64_t{2}, cm1)),
+      ghoist
+    );
+  } else if (al_truthy(xa_be_wasm_lh_innermost_p(all_hs, lh, le)) && (ninsts <= int64_t{80})) {
+    const auto c2 = xa_be_wasm_lh_collect_all_blks(
+      blks,
+      al_fx_add(lh, int64_t{1}),
+      le,
+      iv_nm,
+      defs,
+      hpm,
+      inv_map,
+      valtbl,
+      aff,
+      sar3,
+      AlMap{}
+    );
+    const auto cm2 = xa_be_wasm_lh_commit_v(
+      al_map_keys(c2),
+      c2,
+      iv_sym,
+      lim_norm,
+      step,
+      le_p,
+      AlMap{},
+      AlMap{},
+      nullptr
+    );
+    if (al_is_null(al_nth(int64_t{2}, cm2))) {
+      return al_list(skip, vp_skip, lhoist, ghoist);
+    } else {
+      return al_list(
+        skip,
+        vp_skip,
+        lhoist,
+        al_put(ghoist, lh, al_list(al_nth(int64_t{2}, cm2), al_nth(int64_t{0}, cm2), al_nth(int64_t{1}, cm2)))
+      );
+    }
+  } else {
+    return al_list(skip, vp_skip, lhoist, ghoist);
+  }
+}
+
+/// Merge all keys `ks` from map `src` into map `dst` (with value `t`).
+[[nodiscard]] AlVal xa_be_wasm_lh_merge_map(auto ks, auto src, auto dst) {
+  if (al_is_null(ks)) {
+    return dst;
+  } else {
+    const auto k = al_head(ks);
+    return xa_be_wasm_lh_merge_map(
+      al_tail(ks),
+      src,
+      al_if(al_is_null(al_get(src, k)), [&]() { return dst; }, [&]() { return al_put(dst, k, true); })
+    );
+  }
+}
+
+/// Emit non-trapping `oob_lo | oob_hi` check for one entry in `hlst` (`tb` holds precomputed `iv_max`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_ghoist_emit_one_chk(auto ent, auto iv_op, auto tb, auto fx, auto mc, auto acc, auto first_p) {
+  const auto base_op = al_list(al_sym("var"), al_nth(int64_t{0}, ent));
+  const auto sc = al_nth(int64_t{3}, ent);
+  const auto sh = al_nth(int64_t{4}, ent);
+  const auto lo = al_nth(int64_t{6}, ent);
+  const auto span = (al_nth(int64_t{7}, ent) - lo);
+  const auto r0 = xa_be_wasm_op(base_op, int64_t{126}, nullptr, fx, mc, acc);
+  const auto r1 = xa_be_wasm_op(iv_op, int64_t{126}, nullptr, fx, al_tail(r0), al_head(r0));
+  const auto a1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_be_wasm_lhoist_scale(sc, sh, al_head(r1));
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_op(int64_t{124}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_i64_const((lo - int64_t{4096}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_op(int64_t{124}, _x_th_3);
+    return xa_be_wasm_chk_limit_fx(span, fx, _x_th_4);
+  }();
+  const auto a1b = al_if(al_truthy(first_p), [&]() { return a1; }, [&]() { return xa_obj_wasm_op(int64_t{114}, a1); });
+  const auto r2 = xa_be_wasm_op(base_op, int64_t{126}, nullptr, fx, al_tail(r1), a1b);
+  const auto a2 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_obj_wasm_local_get(tb, al_head(r2));
+    [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_lhoist_scale(sc, sh, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_op(int64_t{124}, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i64_const((lo - int64_t{4096}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_op(int64_t{124}, _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_chk_limit_fx(span, fx, _x_th_5);
+    return xa_obj_wasm_op(int64_t{114}, _x_th_6);
+  }();
+  return al_cons(a2, al_tail(r2));
+}
+
+/// Emit OR-ed OOB checks for every hoisted span in `hlst`, leaving `0` iff all spans are in `[4096, g_memlim)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_ghoist_emit_chks(auto hlst, auto iv_op, auto tb, auto fx, auto mc, auto acc, auto first_p) {
+  if (al_is_null(hlst)) {
+    return al_cons(acc, mc);
+  } else {
+    const auto r = xa_be_wasm_ghoist_emit_one_chk(al_head(hlst), iv_op, tb, fx, mc, acc, first_p);
+    return xa_be_wasm_ghoist_emit_chks(
+      al_tail(hlst),
+      iv_op,
+      tb,
+      fx,
+      al_tail(r),
+      al_head(r),
+      nullptr
+    );
+  }
+}
+
+/// Emit non-trapping preheader boolean guard (`i32` 1 = all hoisted spans safe for fast loop, 0 = run slow fallback).
+[[nodiscard]] AlVal xa_be_wasm_ghoist_emit_guard(auto hlst, auto fx, auto mc, auto acc) {
+  const auto e0 = al_head(hlst);
+  const auto iv_op = al_list(al_sym("var"), al_nth(int64_t{1}, e0));
+  const auto lim_op = al_nth(int64_t{2}, e0);
+  const auto step = al_nth(int64_t{5}, e0);
+  const auto le_p = al_nth(int64_t{8}, e0);
+  const auto is_imm = al_eq(xa_air_v_op_tag(lim_op), al_sym("imm-i"));
+  const auto tb = al_get(fx, "tb");
+  const auto r0 = xa_be_wasm_op(iv_op, int64_t{126}, nullptr, fx, mc, acc);
+  const auto r1 = xa_be_wasm_op(lim_op, int64_t{126}, nullptr, fx, al_tail(r0), al_head(r0));
+  const auto a1 = xa_obj_wasm_op((al_truthy(le_p) ? int64_t{87} : int64_t{83}), al_head(r1));
+  const auto r2 = xa_be_wasm_op(iv_op, int64_t{126}, nullptr, fx, al_tail(r1), a1);
+  const auto a2 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_head(r2);
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(int64_t{-34359738368LL}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_op(int64_t{89}, _x_th_2);
+    return xa_obj_wasm_op(int64_t{113}, _x_th_3);
+  }();
+  const auto r3 = [&]() -> AlVal {
+    if (al_truthy(is_imm)) {
+      return al_cons(a2, al_tail(r2));
+    } else {
+      const auto rl = xa_be_wasm_op(lim_op, int64_t{126}, nullptr, fx, al_tail(r2), a2);
+      return al_cons([&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = al_head(rl);
+        [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(int64_t{34359738368LL}, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_op(int64_t{87}, _x_th_2);
+        return xa_obj_wasm_op(int64_t{113}, _x_th_3);
+      }(), al_tail(rl));
+    }
+  }();
+  const auto a_if = xa_obj_wasm_if(int64_t{127}, al_head(r3));
+  const auto rmx = xa_be_wasm_lhoist_push_ivmax(iv_op, lim_op, step, le_p, fx, al_tail(r3), a_if);
+  const auto amx = xa_obj_wasm_local_set(tb, al_head(rmx));
+  const auto rc = xa_be_wasm_ghoist_emit_chks(hlst, iv_op, tb, fx, al_tail(rmx), amx, true);
+  const auto a_end = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_head(rc);
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_op(int64_t{69}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_else(_x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i32_const(int64_t{0}, _x_th_3);
+    return xa_obj_wasm_end(_x_th_4);
+  }();
+  return al_cons(a_end, al_tail(rc));
+}
+
+/// Emit blocks `cur..end-bi` inside an already-opened innermost `(loop 64)`, preserving `lstack` and `inlif`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_scfg_emit_range(auto blks, auto cur, auto hdr_bi, auto end_bi, auto nlbl, auto inlif, auto iskip, auto lstack, auto fx, auto mc, auto acc) {
+  if (cur > end_bi) {
+    return al_list(lstack, acc, mc);
+  } else if (!(al_is_null(al_get(iskip, cur)))) {
+    return xa_be_wasm_scfg_emit_range(
+      blks,
+      al_fx_add(cur, int64_t{1}),
+      hdr_bi,
+      end_bi,
+      nlbl,
+      inlif,
+      iskip,
+      lstack,
+      fx,
+      mc,
+      acc
+    );
+  } else {
+    const auto close_b = ((cur > hdr_bi) &&
+      al_is_pair(lstack) &&
+      al_eq(al_head(al_head(lstack)), al_sym("blk")) &&
+      (al_tail(al_head(lstack)) == cur));
+    [[maybe_unused]] const auto _chk = [&]() -> AlVal {
+      if ((cur > hdr_bi) && (!(al_is_null(al_get(nlbl, cur)))) && (!al_truthy(close_b))) {
+        throw std::runtime_error(al_str("xa-be-wasm: misaligned structured block label in guarded loop"));
+      } else {
+        return true;
+      }
+    }();
+    const auto ls1 = al_if(al_truthy(close_b), [&]() { return al_tail(lstack); }, [&]() { return lstack; });
+    const auto a1 = al_if(al_truthy(close_b), [&]() { return xa_obj_wasm_end(acc); }, [&]() { return acc; });
+    const auto fx1 = al_put(al_put(fx, "lstack", ls1), "cur-bi", cur);
+    const auto il = al_get(inlif, cur);
+    const auto r = al_if(al_is_null(il), [&]() { return xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, cur), cur, fx1, mc, a1); }, [&]() { return xa_be_wasm_scfg_emit_inlif(blks, cur, il, fx1, mc, a1); });
+    return xa_be_wasm_scfg_emit_range(
+      blks,
+      al_fx_add(cur, int64_t{1}),
+      hdr_bi,
+      end_bi,
+      nlbl,
+      inlif,
+      iskip,
+      ls1,
+      fx,
+      al_tail(r),
+      al_head(r)
+    );
+  }
+}
+
+/// Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_scfg_emit_inner_loop(auto blks, auto bi, auto le, auto nlbl, auto stgts, auto inlif, auto iskip, auto ls_base, auto fx, auto mc, auto acc) {
+  const auto ls2 = al_cons(al_cons(al_sym("loop"), bi), ls_base);
+  const auto a2 = xa_obj_wasm_loop(int64_t{64}, acc);
+  const auto opn = xa_be_wasm_scfg_open_blks(al_get(stgts, bi), ls2, a2);
+  const auto rr = xa_be_wasm_scfg_emit_range(
+    blks,
+    bi,
+    bi,
+    le,
+    nlbl,
+    inlif,
+    iskip,
+    al_head(opn),
+    fx,
+    mc,
+    al_tail(opn)
+  );
+  const auto ls_end = al_nth(int64_t{0}, rr);
+  if (al_is_pair(ls_end) &&
+    al_eq(al_head(al_head(ls_end)), al_sym("loop")) &&
+    (al_tail(al_head(ls_end)) == bi)) {
+    return al_cons(xa_obj_wasm_end(al_nth(int64_t{1}, rr)), al_nth(int64_t{2}, rr));
+  } else {
+    throw std::runtime_error(al_str("xa-be-wasm: misaligned inner loop close in guarded split"));
+  }
+}
+
+/// Emit a Mode 2 non-trapping guarded fast/slow loop split for innermost loop `bi..le` and close any outer loops at `le`.
+[[nodiscard]] AlVal xa_be_wasm_scfg_emit_guarded_loop(auto blks, auto bi, auto le, auto lend, auto nlbl, auto stgts, auto inlif, auto iskip, auto gh, auto ls1, auto fx, auto mc, auto acc) {
+  const auto hlst = al_nth(int64_t{0}, gh);
+  const auto fskip = al_nth(int64_t{1}, gh);
+  const auto fvp = al_nth(int64_t{2}, gh);
+  const auto gr = xa_be_wasm_ghoist_emit_guard(hlst, fx, mc, acc);
+  const auto ls_if = al_cons(al_cons(al_sym("guard"), bi), ls1);
+  const auto a_if = xa_obj_wasm_if(int64_t{64}, al_head(gr));
+  const auto sk0 = [&]() -> AlVal {
+    const auto s = al_get(fx, "mchk-skip");
+    if (al_is_null(s)) {
+      return AlMap{};
+    } else {
+      return s;
+    }
+  }();
+  const auto sk_fast = xa_be_wasm_lh_merge_map(al_map_keys(fskip), fskip, sk0);
+  const auto vp0 = [&]() -> AlVal {
+    const auto sp = al_get(fx, "mchk-span");
+    const auto v = al_if(al_is_null(sp), [&]() { return nullptr; }, [&]() { return al_get(sp, "vp-skip"); });
+    if (al_is_null(v)) {
+      return AlMap{};
+    } else {
+      return v;
+    }
+  }();
+  const auto vp_fast = xa_be_wasm_lh_merge_map(al_map_keys(fvp), fvp, vp0);
+  const auto fx_fast = al_put(al_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast);
+  const auto rf = xa_be_wasm_scfg_emit_inner_loop(
+    blks,
+    bi,
+    le,
+    nlbl,
+    stgts,
+    inlif,
+    iskip,
+    ls_if,
+    fx_fast,
+    al_tail(gr),
+    a_if
+  );
+  const auto rs = xa_be_wasm_scfg_emit_inner_loop(
+    blks,
+    bi,
+    le,
+    nlbl,
+    stgts,
+    inlif,
+    iskip,
+    ls_if,
+    fx,
+    al_tail(rf),
+    xa_obj_wasm_else(al_head(rf))
+  );
+  const auto a_end = xa_obj_wasm_end(al_head(rs));
+  const auto cl = xa_be_wasm_scfg_close_loops(le, lend, ls1, a_end);
+  return al_list(al_head(cl), al_tail(cl), al_tail(rs));
+}
+
+/// Compile one AIR-L fixture function with `mc` and type index `ti`, returning `(list ti locals body)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_airl_fx_fn(auto fn, auto ti, auto mc) {
+  const auto fx = xa_be_wasm_mk_fx(fn, nullptr, nullptr, nullptr, mc);
+  const auto r = xa_be_wasm_emit_body(fn, fx, mc);
+  const auto pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), nullptr);
+  const auto rv = xa_be_wasm_res_vts(xa_air_fn_rets(fn));
+  const auto pp = xa_obj_wasm_pp_body(
+    al_reverse(al_head(r)),
+    xa_list_len(pv),
+    al_reverse(al_get(fx, "ltypes")),
+    rv,
+    int64_t{0}
+  );
+  const auto rm = al_put(al_put(AlMap{}, int64_t{0}, int64_t{0}), int64_t{1}, int64_t{1});
+  return al_list(
+    ti,
+    al_nth(int64_t{2}, pp),
+    xa_obj_wasm_pp_fix(al_nth(int64_t{0}, pp), rm, al_nth(int64_t{3}, pp), nullptr)
+  );
+}
+
+/// Compile all AIR-L fixture functions `fs` starting at type `ti` / func `fi`, collecting types, bodies, exports, names.
+// local
+[[nodiscard]] AlVal xa_be_wasm_airl_fx_loop(auto fs, auto ti, auto fi, auto mc, auto tys, auto fns, auto exps, auto nms) {
+  if (al_is_null(fs)) {
+    return al_list(al_reverse(tys), al_reverse(fns), al_reverse(exps), al_reverse(nms));
+  } else {
+    const auto fn = al_head(fs);
+    const auto nm = al_str(xa_air_fn_name(fn));
+    const auto pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), nullptr);
+    const auto rv = xa_be_wasm_res_vts(xa_air_fn_rets(fn));
+    return xa_be_wasm_airl_fx_loop(
+      al_tail(fs),
+      al_fx_add(ti, int64_t{1}),
+      al_fx_add(fi, int64_t{1}),
+      mc,
+      al_cons(al_list(pv, rv), tys),
+      al_cons(xa_be_wasm_airl_fx_fn(fn, ti, mc), fns),
+      al_cons(al_list(nm, int64_t{0}, fi), exps),
+      al_cons(nm, nms)
+    );
+  }
+}
+
+/// CLI entry (`--call xa-be-wasm-airl-fixture-cli -- IN.air OUT.wasm`) lowering an AIR-L module to a runnable `.wasm`.
+// effects: (!io !fs)
+[[nodiscard]] AlVal xa_be_wasm_airl_fixture_cli() {
+  const auto av = xa_obj_cli_after_dd(al_sys_argv());
+  const auto pr = xa_air_parse_str(al_read_file(al_nth(int64_t{0}, av)));
+  const auto m = [&]() -> AlVal {
+    if (al_truthy(xa_air_err_p(pr))) {
+      throw std::runtime_error(al_str(al_tail(pr)));
+    } else {
+      return al_tail(pr);
+    }
+  }();
+  const auto chk = xa_air_verify_mod_opts(m, true);
+  const auto fs = [&]() -> AlVal {
+    if (al_truthy(al_head(chk))) {
+      return xa_air_mod_funcs(m);
+    } else {
+      throw std::runtime_error(al_str(xa_air_drv_join_errs(al_nth(int64_t{1}, chk), "")));
+    }
+  }();
+  const auto infos = al_put(al_put(AlMap{}, "rt_wasm_oob_trap", sexp(int64_t{0})), "rt_div_zero", sexp(int64_t{1}));
+  const auto mc = al_put(al_put(al_put(AlMap{}, "nogc", AlMap{}), "fns", infos), "wo", AlMap{});
+  const auto r = xa_be_wasm_airl_fx_loop(
+    fs,
+    int64_t{1},
+    int64_t{2},
+    mc,
+    al_list(al_list(nullptr, nullptr)),
+    nullptr,
+    al_list(al_list("memory", int64_t{2}, int64_t{0})),
+    al_list("host:div0", "host:trap")
+  );
+  const auto bytes = xa_obj_wasm_emit(
+    al_list(
+      al_cons(al_sym("types"), al_nth(int64_t{0}, r)),
+      al_cons(al_sym("imports"), al_list(al_list("host", "trap", int64_t{0}), al_list("host", "div0", int64_t{0}))),
+      al_cons(al_sym("funcs"), al_nth(int64_t{1}, r)),
+      al_cons(al_sym("memory"), al_list(int64_t{2}, int64_t{2})),
+      al_cons(al_sym("globals"), xa_be_wasm_globals(int64_t{126976}, int64_t{0}, int64_t{0}, AlMap{})),
+      al_cons(al_sym("exports"), al_nth(int64_t{2}, r)),
+      al_cons(al_sym("names"), al_nth(int64_t{3}, r))
+    )
+  );
+  (void)(xa_obj_write_file(al_nth(int64_t{1}, av), bytes));
+  return int64_t{0};
 }
 

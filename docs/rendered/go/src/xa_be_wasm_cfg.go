@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -937,7 +951,6 @@ func xaBeWasmScfgEmitMidTerm(tm any, mid any, join any, fx_2 any, mc any, acc an
 }
 
 // Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`.
-// local
 func xaBeWasmScfgEmitInlif(blks any, bi any, il any, fx_2 any, mc any, acc any) any {
 	mid := nth(0, il)
 	join := nth(1, il)
@@ -1128,7 +1141,6 @@ func xaBeWasmScfgDepth(kind any, target any, d any, lstack any) any {
 }
 
 // Open `(block 64)` for each target in `ts` (already descending), pushing `(cons 'blk t)` onto `lstack`.
-// local
 func xaBeWasmScfgOpenBlks(ts any, lstack any, acc any) any {
 	if (ts == nil) {
 		return alCons(lstack, acc)
@@ -1142,7 +1154,6 @@ func xaBeWasmScfgOpenBlks(ts any, lstack any, acc any) any {
 }
 
 // Close any loops on top of `lstack` whose `lend` equals `bi`.
-// local
 func xaBeWasmScfgCloseLoops(bi any, lend any, lstack any, acc any) any {
 	if (pairp(lstack) &&
 		alEq(alHead(alHead(lstack)), alSym("loop")) &&
@@ -1183,41 +1194,86 @@ func xaBeWasmScfgEmitBlks(blks any, bi any, nb any, lend any, nlbl any, stgts an
 		ls1 := func() any { if alTruthy(closeB) { return alTail(lstack) }; return lstack }()
 		a1 := func() any { if alTruthy(closeB) { return xaObjWasmEnd(acc) }; return acc }()
 		isLp := (!(alGet(lend, bi) == nil))
-		hlst := func() any {
-			if alTruthy(isLp) {
-				sp := alGet(fx_2, "mchk-span")
-				lh := func() any { if (sp == nil) { return nil }; return alGet(sp, "lhoist") }()
-				if (lh == nil) {
+		sp := func() any { if alTruthy(isLp) { return alGet(fx_2, "mchk-span") }; return nil }()
+		gh := func() any {
+			if (alTruthy(isLp) && (!(sp == nil)) && (!(alTruthy(xaBeWasmO(mc, "compact"))))) {
+				gm := alGet(sp, "ghoist")
+				if (gm == nil) {
 					return nil
 				} else {
-					return alGet(lh, bi)
+					return alGet(gm, bi)
 				}
 			} else {
 				return nil
 			}
 		}()
-		hr := func() any { if (hlst == nil) { return alCons(a1, mc) }; return xaBeWasmLhoistEmitList(hlst, fx_2, mc, a1) }()
-		ls2 := func() any { if alTruthy(isLp) { return alCons(alCons(alSym("loop"), bi), ls1) }; return ls1 }()
-		a2 := func() any { if alTruthy(isLp) { return xaObjWasmLoop(64, alHead(hr)) }; return alHead(hr) }()
-		opn := func() any { if alTruthy(isLp) { return xaBeWasmScfgOpenBlks(alGet(stgts, bi), ls2, a2) }; return alCons(ls2, a2) }()
-		fx1 := alPut(alPut(fx_2, "lstack", alHead(opn)), "cur-bi", bi)
-		il := alGet(inlif, bi)
-		r := func() any { if (il == nil) { return xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, fx1, alTail(hr), alTail(opn)) }; return xaBeWasmScfgEmitInlif(blks, bi, il, fx1, alTail(hr), alTail(opn)) }()
-		cl := xaBeWasmScfgCloseLoops(bi, lend, alHead(opn), alHead(r))
-		return xaBeWasmScfgEmitBlks(
-			blks,
-			alWrap((bi + 1)),
-			nb,
-			lend,
-			nlbl,
-			stgts,
-			inlif,
-			iskip,
-			alHead(cl),
-			fx_2,
-			alTail(r),
-			alTail(cl),
-		)
+		if (!(gh == nil)) {
+			le := alGet(lend, bi)
+			gr := xaBeWasmScfgEmitGuardedLoop(
+				blks,
+				bi,
+				le,
+				lend,
+				nlbl,
+				stgts,
+				inlif,
+				iskip,
+				gh,
+				ls1,
+				fx_2,
+				mc,
+				a1,
+			)
+			return xaBeWasmScfgEmitBlks(
+				blks,
+				alWrap((le + 1)),
+				nb,
+				lend,
+				nlbl,
+				stgts,
+				inlif,
+				iskip,
+				nth(0, gr),
+				fx_2,
+				nth(2, gr),
+				nth(1, gr),
+			)
+		} else {
+			hlst := func() any {
+				if (alTruthy(isLp) && (!(sp == nil))) {
+					lh := alGet(sp, "lhoist")
+					if (lh == nil) {
+						return nil
+					} else {
+						return alGet(lh, bi)
+					}
+				} else {
+					return nil
+				}
+			}()
+			hr := func() any { if (hlst == nil) { return alCons(a1, mc) }; return xaBeWasmLhoistEmitList(hlst, fx_2, mc, a1) }()
+			ls2 := func() any { if alTruthy(isLp) { return alCons(alCons(alSym("loop"), bi), ls1) }; return ls1 }()
+			a2 := func() any { if alTruthy(isLp) { return xaObjWasmLoop(64, alHead(hr)) }; return alHead(hr) }()
+			opn := func() any { if alTruthy(isLp) { return xaBeWasmScfgOpenBlks(alGet(stgts, bi), ls2, a2) }; return alCons(ls2, a2) }()
+			fx1 := alPut(alPut(fx_2, "lstack", alHead(opn)), "cur-bi", bi)
+			il := alGet(inlif, bi)
+			r := func() any { if (il == nil) { return xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, fx1, alTail(hr), alTail(opn)) }; return xaBeWasmScfgEmitInlif(blks, bi, il, fx1, alTail(hr), alTail(opn)) }()
+			cl := xaBeWasmScfgCloseLoops(bi, lend, alHead(opn), alHead(r))
+			return xaBeWasmScfgEmitBlks(
+				blks,
+				alWrap((bi + 1)),
+				nb,
+				lend,
+				nlbl,
+				stgts,
+				inlif,
+				iskip,
+				alHead(cl),
+				fx_2,
+				alTail(r),
+				alTail(cl),
+			)
+		}
 	}
 }
 
@@ -1533,7 +1589,9 @@ func xaBeWasmMayGrowP(ins any, ng any) any {
 		return true
 	} else if alEqual(op, "call.rt") {
 		nm := xaAirVCalleeName(xaAirInstArgs(ins))
-		return (!(alEqual(nm, "rt_w1d_vec_writable") || alEqual(nm, "rt_w1d_in_nursery")))
+		return (!(alEqual(nm, "rt_w1d_vec_writable") ||
+			alEqual(nm, "rt_w1d_in_nursery") ||
+			alEqual(nm, "rt_w1d_hash_seed")))
 	} else {
 		return nil
 	}
@@ -1976,8 +2034,20 @@ func xaBeWasmMchkInsts(insts any, ii any, n any, bi any, cur any, skip any, span
 				k0 := nth(4, acc)
 				om := alGet(cur, bnm)
 				key := alWrap((alWrap((bi * 4294967296)) + ii))
-				if ((!(alGet(skip, key) == nil)) ||
-					((!(om == nil)) && alTruthy(xaBeWasmMchkCoveredP(mapKeys(om), om, k, w)))) {
+				if (!(alGet(skip, key) == nil)) {
+					return xaBeWasmMchkInsts(
+						insts,
+						alWrap((ii + 1)),
+						n,
+						bi,
+						xaBeWasmMchkAdd(cur, bnm, k, w),
+						skip,
+						spans,
+						ng,
+						valtbl,
+						aff,
+					)
+				} else if ((!(om == nil)) && alTruthy(xaBeWasmMchkCoveredP(mapKeys(om), om, k, w))) {
 					return xaBeWasmMchkInsts(
 						insts,
 						alWrap((ii + 1)),
@@ -2051,16 +2121,16 @@ func xaBeWasmMchkBlks(blks any, bi any, nb any, preds any, lend any, outs any, s
 	}
 }
 
-// Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars and whether any store occurs.
+// Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars, stores, and trapping ops.
 // local
-func xaBeWasmLhScanInsts(insts any, ii any, n any, ng any, defs any, hasSt any) any {
+func xaBeWasmLhScanInsts(insts any, ii any, n any, ng any, defs any, hasSt any, hasTrap any) any {
 	if (ii >= n) {
-		return []any{true, defs, hasSt}
+		return []any{true, defs, hasSt, hasTrap}
 	} else {
 		ins := xaAirVInstAt(insts, ii)
 		op := alStr(xaAirInstOp(ins))
 		if (alTruthy(xaBeWasmSafepointP(ins, ng)) || alTruthy(xaBeWasmMayGrowP(ins, ng))) {
-			return []any{nil, defs, hasSt}
+			return []any{nil, defs, hasSt, hasTrap}
 		} else {
 			st2 := alOr(
 				hasSt,
@@ -2068,35 +2138,87 @@ func xaBeWasmLhScanInsts(insts any, ii any, n any, ng any, defs any, hasSt any) 
 					return (alEqual(op, "l.store") ||
 						alEqual(op, "l.store.rel") ||
 						alEqual(op, "l.store.sc") ||
-						alEqual(op, "l.storex"))
+						alEqual(op, "l.store.vol") ||
+						alEqual(op, "l.storex") ||
+						alEqual(op, "v.store") ||
+						alEqual(op, "l.tc.store") ||
+						alEqual(op, "l.memcpy") ||
+						alEqual(op, "l.memset") ||
+						alEqual(op, "l.cas") ||
+						alEqual(op, "l.xchg") ||
+						alEqual(op, "l.xadd"))
+				},
+			)
+			tr2 := alOr(
+				hasTrap,
+				func() any {
+					return (alEqual(op, "l.sdiv") ||
+						alEqual(op, "l.srem") ||
+						alEqual(op, "l.udiv") ||
+						alEqual(op, "l.urem"))
 				},
 			)
 			ds := xaAirInstDsts(ins)
 			defs2 := func() any { if pairp(ds) { return alPut(defs, alStr(xaAirVDstName(alHead(ds))), true) }; return defs }()
-			return xaBeWasmLhScanInsts(insts, alWrap((ii + 1)), n, ng, defs2, st2)
+			return xaBeWasmLhScanInsts(insts, alWrap((ii + 1)), n, ng, defs2, st2, tr2)
 		}
 	}
 }
 
-// Check blocks `bi..le` for purity/no-grow/single-exit-at-header and collect vars defined inside `H+1..E`.
+// True when terminator `tm` has no hidden back-edges (`jump`/`br`/`ret`/`tailcall`/`trap`/`unreachable`).
 // local
-func xaBeWasmLhScanBlks(blks any, bi any, lh any, le any, bidx any, ng any, defs any, hasSt any) any {
+func xaBeWasmLhTermSafeP(tm any) any {
+	if (tm == nil) {
+		return nil
+	} else {
+		op := alStr(xaAirTermOp(tm))
+		return (alEqual(op, "jump") ||
+			alEqual(op, "br") ||
+			alEqual(op, "ret") ||
+			alEqual(op, "tailcall") ||
+			alEqual(op, "trap") ||
+			alEqual(op, "unreachable"))
+	}
+}
+
+// Scan blocks `bi..le` for purity/no-grow, collecting `(list ok defs has-st has-early has-trap ninsts)`.
+// local
+func xaBeWasmLhScanBlks(blks any, bi any, lh any, le any, bidx any, ng any, defs any, hasSt any, hasEarly any, hasTrap any, ninsts any) any {
 	if (bi > le) {
-		return []any{true, defs, hasSt}
+		return []any{true, defs, hasSt, hasEarly, hasTrap, ninsts}
 	} else {
 		b := xaAirVBlkAt(blks, bi)
 		insts := xaAirBlkInsts(b)
+		ni := xaAirVNinsts(insts)
 		defs0 := func() any { if (bi == lh) { return defs }; return xaBeWasmLhAddParams(xaAirBlkParams(b), defs) }()
-		ir := xaBeWasmLhScanInsts(insts, 0, xaAirVNinsts(insts), ng, defs0, hasSt)
+		ir := xaBeWasmLhScanInsts(insts, 0, ni, ng, defs0, hasSt, hasTrap)
 		if (!(alTruthy(nth(0, ir)))) {
-			return []any{nil, defs, hasSt}
+			return []any{nil, defs, hasSt, hasEarly, hasTrap, ninsts}
 		} else {
 			tm := xaAirBlkTerm(b)
-			okTm := func() any { if (bi == lh) { return true }; return xaBeWasmLhTermInLoopP(tm, lh, le, bidx) }()
-			if (!alTruthy(okTm)) {
-				return []any{nil, defs, hasSt}
+			safeTm := alOr((bi == lh), func() any { return xaBeWasmLhTermSafeP(tm) })
+			if (!alTruthy(safeTm)) {
+				return []any{nil, defs, hasSt, hasEarly, hasTrap, ninsts}
 			} else {
-				return xaBeWasmLhScanBlks(blks, alWrap((bi + 1)), lh, le, bidx, ng, nth(1, ir), nth(2, ir))
+				early2 := alOr(
+					hasEarly,
+					func() any {
+						return ((!(bi == lh)) && (!(alTruthy(xaBeWasmLhTermInLoopP(tm, lh, le, bidx)))))
+					},
+				)
+				return xaBeWasmLhScanBlks(
+					blks,
+					alWrap((bi + 1)),
+					lh,
+					le,
+					bidx,
+					ng,
+					nth(1, ir),
+					nth(2, ir),
+					early2,
+					nth(3, ir),
+					alWrap((ninsts + ni)),
+				)
 			}
 		}
 	}
@@ -2430,7 +2552,6 @@ func xaBeWasmLhChkEdges(edges any, ivPi any, ivNm any, hps any, aff any, invMap 
 }
 
 // True when variable `nm` is loop-invariant in `H..E` (either invariant header param or defined outside `H..E`).
-// local
 func xaBeWasmLhInvP(nm any, defs any, hpm any, invMap any) any {
 	if (!(alGet(hpm, nm) == nil)) {
 		return (!(alGet(invMap, nm) == nil))
@@ -2440,7 +2561,6 @@ func xaBeWasmLhInvP(nm any, defs any, hpm any, invMap any) any {
 }
 
 // Match index var `inm` against loop counter `iv-nm` either directly (`sh = 0`) or via `(l.sar iv 3)` (`sh = 3`).
-// local
 func xaBeWasmLhMatchIdx(inm any, sc any, offVal any, ivNm any, aff any, sar3 any) any {
 	nm := xaBeWasmMchkNormIdx(inm, sc, offVal, aff)
 	if alEqual(alHead(nm), ivNm) {
@@ -2459,7 +2579,6 @@ func xaBeWasmLhMatchIdx(inm any, sc any, offVal any, ivNm any, aff any, sar3 any
 }
 
 // Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-// local
 func xaBeWasmLhCollectChain(blks any, cur any, lh any, le any, bidx any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, cands any) any {
 	b := xaAirVBlkAt(blks, cur)
 	insts := xaAirBlkInsts(b)
@@ -2491,15 +2610,63 @@ func xaBeWasmLhCollectChain(blks any, cur any, lh any, le any, bidx any, ivNm an
 	}
 }
 
-// Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed accesses.
-// local
+// Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
 func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, cands any) any {
 	if (ii >= n) {
 		return cands
 	} else {
 		ins := xaAirVInstAt(insts, ii)
 		op := alStr(xaAirInstOp(ins))
-		if (!(alEqual(op, "l.loadx") || alEqual(op, "l.storex"))) {
+		if (alEqual(op, "v.load") || alEqual(op, "v.store")) {
+			vc := xaBeWasmLhMatchVpair(
+				insts,
+				ii,
+				n,
+				bi,
+				isBody,
+				ivNm,
+				defs,
+				hpm,
+				invMap,
+				valtbl,
+				aff,
+				sar3,
+				cands,
+			)
+			if (!(vc == nil)) {
+				return xaBeWasmLhCollectInsts(
+					insts,
+					alWrap((ii + 2)),
+					n,
+					bi,
+					isBody,
+					ivNm,
+					defs,
+					hpm,
+					invMap,
+					valtbl,
+					aff,
+					sar3,
+					vc,
+				)
+			} else {
+				return xaBeWasmLhCollectInsts(
+					insts,
+					alWrap((ii + 1)),
+					n,
+					bi,
+					isBody,
+					ivNm,
+					defs,
+					hpm,
+					invMap,
+					valtbl,
+					aff,
+					sar3,
+					cands,
+				)
+			}
+		} else if (!(alEqual(op, "l.loadx") || alEqual(op, "l.storex"))) {
 			return xaBeWasmLhCollectInsts(
 				insts,
 				alWrap((ii + 1)),
@@ -2566,7 +2733,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 					key := alWrap((alWrap((bi * 4294967296)) + ii))
 					ent := func() any {
 						if (prev == nil) {
-							return []any{bsym, sc, sh, k, e, []any{key}, isBody}
+							return []any{bsym, sc, sh, k, e, []any{key}, isBody, nil}
 						} else {
 							return []any{
 								bsym,
@@ -2576,6 +2743,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 								func() any { if (e > nth(4, prev)) { return e }; return nth(4, prev) }(),
 								alCons(key, nth(5, prev)),
 								alOr(nth(6, prev), func() any { return isBody }),
+								nth(7, prev),
 							}
 						}
 					}()
@@ -2617,7 +2785,6 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 }
 
 // Mark all instruction keys in `ks` in `skip`.
-// local
 func xaBeWasmLhMarkSkip(ks any, skip any) any {
 	if (ks == nil) {
 		return skip
@@ -2626,38 +2793,14 @@ func xaBeWasmLhMarkSkip(ks any, skip any) any {
 	}
 }
 
-// Commit valid candidate spans from `cands` into `(cons skip hoist-list)` for loop header `lh`.
+// Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
 // local
-func xaBeWasmLhCommit(cks any, cands any, ivSym any, limOp any, step any, skip any, hacc any) any {
-	if (cks == nil) {
-		return alCons(skip, hacc)
-	} else {
-		e := alGet(cands, alHead(cks))
-		lo := nth(3, e)
-		hi := nth(4, e)
-		if (alTruthy(nth(6, e)) && ((hi - lo) <= 4096) && (hi > lo)) {
-			return xaBeWasmLhCommit(
-				alTail(cks),
-				cands,
-				ivSym,
-				limOp,
-				step,
-				xaBeWasmLhMarkSkip(nth(5, e), skip),
-				alCons([]any{nth(0, e), ivSym, limOp, nth(1, e), nth(2, e), step, lo, hi}, hacc),
-			)
-		} else {
-			return xaBeWasmLhCommit(alTail(cks), cands, ivSym, limOp, step, skip, hacc)
-		}
-	}
-}
-
-// Analyze one certified loop `lh..le` for hoistable `l.loadx`/`l.storex` bounds checks, returning `(cons skip lhoist)`.
-// local
-func xaBeWasmLhOneLoop(blks any, lh any, le any, bidx any, ng any, valtbl any, aff any, sar3 any, skip any, lhoist any) any {
+func xaBeWasmLhOneLoop(blks any, lh any, le any, allHs any, bidx any, ng any, valtbl any, aff any, sar3 any, skip any, vpSkip any, lhoist any, ghoist any) any {
 	hb := xaAirVBlkAt(blks, lh)
 	tm := xaAirBlkTerm(hb)
+	unch := []any{skip, vpSkip, lhoist, ghoist}
 	if ((tm == nil) || (!(alEqual(alStr(xaAirTermOp(tm)), "br")))) {
-		return alCons(skip, lhoist)
+		return unch
 	} else {
 		targs := xaAirTermArgs(tm)
 		ti0 := alGet(bidx, alStr(xaAirVOpArg1(nth(1, targs))))
@@ -2678,20 +2821,26 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, bidx any, ng any, valtbl any, a
 			}
 		}()
 		if (bodyBi < 0) {
-			return alCons(skip, lhoist)
+			return unch
 		} else {
 			hinsts := xaAirBlkInsts(hb)
 			ca := alHead(xaAirTermArgs(tm))
 			cins := func() any { if ((!(ca == nil)) && alEq(xaAirVOpTag(ca), alSym("var"))) { return xaBeWasmLhFindDef(hinsts, 0, xaAirVNinsts(hinsts), alStr(xaAirVOpArg1(ca))) }; return nil }()
 			cop := func() any { if (cins == nil) { return "" }; return alStr(xaAirInstOp(cins)) }()
-			cmpOk := alOr(
+			ltP := alOr(
 				alAnd(exitTrue, func() any { return alEqual(cop, "l.ge") }),
 				func() any {
 					return alAnd(bodyTrue, func() any { return alEqual(cop, "l.lt") })
 				},
 			)
-			if (!alTruthy(cmpOk)) {
-				return alCons(skip, lhoist)
+			leP := alOr(
+				alAnd(exitTrue, func() any { return alEqual(cop, "l.gt") }),
+				func() any {
+					return alAnd(bodyTrue, func() any { return alEqual(cop, "l.le") })
+				},
+			)
+			if (!(alTruthy(ltP) || alTruthy(leP))) {
+				return unch
 			} else {
 				cargs := xaAirInstArgs(cins)
 				lhs := nth(0, cargs)
@@ -2701,12 +2850,12 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, bidx any, ng any, valtbl any, a
 				ivNm := func() any { if ((!(ivAp == nil)) && (alTail(ivAp) == 0)) { return alHead(ivAp) }; return nil }()
 				ivPi := func() any { if (ivNm == nil) { return -1 }; return xaBeWasmLhParamIdx(hps, ivNm, 0) }()
 				if (ivPi < 0) {
-					return alCons(skip, lhoist)
+					return unch
 				} else {
-					sc := xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, map[any]any{}, nil)
+					sc := xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, map[any]any{}, nil, nil, nil, 0)
 					isWfh := xaAirVHasAttrP(xaAirBlkAttrs(hb), "lv-wfh")
-					if ((!(alTruthy(nth(0, sc)))) || ((!alTruthy(isWfh)) && alTruthy(nth(2, sc)))) {
-						return alCons(skip, lhoist)
+					if (!(alTruthy(nth(0, sc)))) {
+						return unch
 					} else {
 						defs := nth(1, sc)
 						hpm := xaBeWasmLhAddParams(hps, map[any]any{})
@@ -2740,9 +2889,17 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, bidx any, ng any, valtbl any, a
 							(!(invMap == nil)),
 							func() any {
 								return alOr(
-									(alEq(xaAirVOpTag(limNorm), alSym("imm-i")) &&
-										(xaAirVOpArg1(limNorm) > 0) &&
-										(xaAirVOpArg1(limNorm) <= 34359738368)),
+									alAnd(
+										alEq(xaAirVOpTag(limNorm), alSym("imm-i")),
+										func() any {
+											return alAnd(
+												func() any { if alTruthy(leP) { return (xaAirVOpArg1(limNorm) >= -34359738368) }; return (xaAirVOpArg1(limNorm) > -34359738368) }(),
+												func() any {
+													return (xaAirVOpArg1(limNorm) <= 34359738368)
+												},
+											)
+										},
+									),
 									func() any {
 										return alAnd(
 											alEq(xaAirVOpTag(limNorm), alSym("var")),
@@ -2755,30 +2912,45 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, bidx any, ng any, valtbl any, a
 							},
 						)
 						if (!alTruthy(limOk)) {
-							return alCons(skip, lhoist)
+							return unch
 						} else {
 							ivSym := xaAirVDstName(nth(ivPi, hps))
-							cands := xaBeWasmLhCollectChain(
+							trapOk := alAnd(
+								(!(alTruthy(nth(3, sc)))),
+								func() any {
+									return alAnd(
+										(!(alTruthy(nth(4, sc)))),
+										func() any {
+											return alOr(isWfh, func() any { return (!(alTruthy(nth(2, sc)))) })
+										},
+									)
+								},
+							)
+							return xaBeWasmLhPlanLoop(
 								blks,
-								bodyBi,
 								lh,
 								le,
+								bodyBi,
 								bidx,
+								allHs,
+								ivSym,
 								ivNm,
+								limNorm,
+								step,
+								leP,
+								trapOk,
+								nth(5, sc),
 								defs,
 								hpm,
 								invMap,
 								valtbl,
 								aff,
 								sar3,
-								map[any]any{},
+								skip,
+								vpSkip,
+								lhoist,
+								ghoist,
 							)
-							cm := xaBeWasmLhCommit(mapKeys(cands), cands, ivSym, limNorm, step, skip, nil)
-							if (alTail(cm) == nil) {
-								return alCons(skip, lhoist)
-							} else {
-								return alCons(alHead(cm), alPut(lhoist, lh, alTail(cm)))
-							}
 						}
 					}
 				}
@@ -2789,13 +2961,41 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, bidx any, ng any, valtbl any, a
 
 // Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
 // local
-func xaBeWasmLhAllLoops(hs any, blks any, lend any, bidx any, ng any, valtbl any, aff any, sar3 any, skip any, lhoist any) any {
+func xaBeWasmLhAllLoops(hs any, allHs any, blks any, lend any, bidx any, ng any, valtbl any, aff any, sar3 any, skip any, vpSkip any, lhoist any, ghoist any) any {
 	if (hs == nil) {
-		return alCons(skip, lhoist)
+		return []any{skip, vpSkip, lhoist, ghoist}
 	} else {
 		lh := alHead(hs)
-		r := xaBeWasmLhOneLoop(blks, lh, alGet(lend, lh), bidx, ng, valtbl, aff, sar3, skip, lhoist)
-		return xaBeWasmLhAllLoops(alTail(hs), blks, lend, bidx, ng, valtbl, aff, sar3, alHead(r), alTail(r))
+		r := xaBeWasmLhOneLoop(
+			blks,
+			lh,
+			alGet(lend, lh),
+			allHs,
+			bidx,
+			ng,
+			valtbl,
+			aff,
+			sar3,
+			skip,
+			vpSkip,
+			lhoist,
+			ghoist,
+		)
+		return xaBeWasmLhAllLoops(
+			alTail(hs),
+			allHs,
+			blks,
+			lend,
+			bidx,
+			ng,
+			valtbl,
+			aff,
+			sar3,
+			nth(0, r),
+			nth(1, r),
+			nth(2, r),
+			nth(3, r),
+		)
 	}
 }
 
@@ -2815,7 +3015,6 @@ func xaBeWasmLhBidx(blks any, bi any, nb any, m any) any {
 }
 
 // Apply optional arithmetic shift right by 3 (`sh = 3`) and power-of-two stride `sc` (`1`, `2`, `4`, or `8`) to `i64`.
-// local
 func xaBeWasmLhoistScale(sc any, sh any, acc any) any {
 	a0 := func() any { if (sh == 3) { return xaObjWasmOp(135, xaObjWasmI64Const(3, acc)) }; return acc }()
 	if (sc == 1) {
@@ -2829,16 +3028,15 @@ func xaBeWasmLhoistScale(sc any, sh any, acc any) any {
 	}
 }
 
-// Push exact last loop-counter value `iv_max` (`lim - 1` for step 1, else `(lim-1) - ((lim-1-iv_0) & (step-1))`).
-// local
-func xaBeWasmLhoistPushIvmax(ivOp any, limOp any, step any, fx_2 any, mc any, acc any) any {
+// Push exact last loop-counter value `iv_max` (`hi - ((hi - iv_0) & (step - 1))`, where `hi = lim` if `le-p` else `lim - 1`).
+func xaBeWasmLhoistPushIvmax(ivOp any, limOp any, step any, leP any, fx_2 any, mc any, acc any) any {
 	r0 := xaBeWasmOp(limOp, 126, nil, fx_2, mc, acc)
-	a0 := xaObjWasmOp(125, xaObjWasmI64Const(1, alHead(r0)))
+	a0 := func() any { if alTruthy(leP) { return alHead(r0) }; return xaObjWasmOp(125, xaObjWasmI64Const(1, alHead(r0))) }()
 	if (step == 1) {
 		return alCons(a0, alTail(r0))
 	} else {
 		r1 := xaBeWasmOp(limOp, 126, nil, fx_2, alTail(r0), a0)
-		a1 := xaObjWasmOp(125, xaObjWasmI64Const(1, alHead(r1)))
+		a1 := func() any { if alTruthy(leP) { return alHead(r1) }; return xaObjWasmOp(125, xaObjWasmI64Const(1, alHead(r1))) }()
 		r2 := xaBeWasmOp(ivOp, 126, nil, fx_2, alTail(r1), a1)
 		a2 := func() any {
 			__th_1 := alHead(r2)
@@ -2851,7 +3049,7 @@ func xaBeWasmLhoistPushIvmax(ivOp any, limOp any, step any, fx_2 any, mc any, ac
 	}
 }
 
-// Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi)` before `loop`.
+// Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi le-p)` before `loop`.
 // local
 func xaBeWasmLhoistEmitOne(ent any, fx_2 any, mc any, acc any) any {
 	baseOp := []any{alSym("var"), nth(0, ent)}
@@ -2862,13 +3060,14 @@ func xaBeWasmLhoistEmitOne(ent any, fx_2 any, mc any, acc any) any {
 	step := nth(5, ent)
 	lo := nth(6, ent)
 	hi := nth(7, ent)
+	leP := nth(8, ent)
 	span := (hi - lo)
 	isImm := alEq(xaAirVOpTag(limOp), alSym("imm-i"))
 	r0 := xaBeWasmOp(ivOp, 126, nil, fx_2, mc, acc)
 	r1 := xaBeWasmOp(limOp, 126, nil, fx_2, alTail(r0), alHead(r0))
 	a1 := func() any {
 		__th_1 := alHead(r1)
-		__th_2 := xaObjWasmOp(83, __th_1)
+		__th_2 := xaObjWasmOp(func() any { if alTruthy(leP) { return 87 }; return 83 }(), __th_1)
 		return xaObjWasmIf(64, __th_2)
 	}()
 	r2 := xaBeWasmOp(ivOp, 126, nil, fx_2, alTail(r1), a1)
@@ -2886,7 +3085,7 @@ func xaBeWasmLhoistEmitOne(ent any, fx_2 any, mc any, acc any) any {
 			return alCons(func() any {
 				__th_1 := alHead(rl)
 				__th_2 := xaObjWasmI64Const(34359738368, __th_1)
-				__th_3 := xaObjWasmOp(86, __th_2)
+				__th_3 := xaObjWasmOp(85, __th_2)
 				return xaBeWasmOobBr(__th_3)
 			}(), alTail(rl))
 		}
@@ -2903,7 +3102,8 @@ func xaBeWasmLhoistEmitOne(ent any, fx_2 any, mc any, acc any) any {
 	}()
 	r5 := xaBeWasmOp(baseOp, 126, nil, fx_2, alTail(r4b), a4)
 	if (alTruthy(isImm) && (step == 1) && (sh == 0)) {
-		hiOff := (((xaAirVOpArg1(limOp) - 1) * sc) + (lo - 4096))
+		lv := xaAirVOpArg1(limOp)
+		hiOff := ((func() any { if alTruthy(leP) { return lv }; return (lv - 1) }() * sc) + (lo - 4096))
 		return alCons(func() any {
 			__th_1 := alHead(r5)
 			__th_2 := xaObjWasmI64Const(hiOff, __th_1)
@@ -2913,7 +3113,7 @@ func xaBeWasmLhoistEmitOne(ent any, fx_2 any, mc any, acc any) any {
 			return xaObjWasmEnd(__th_5)
 		}(), alTail(r5))
 	} else {
-		r6 := xaBeWasmLhoistPushIvmax(ivOp, limOp, step, fx_2, alTail(r5), alHead(r5))
+		r6 := xaBeWasmLhoistPushIvmax(ivOp, limOp, step, leP, fx_2, alTail(r5), alHead(r5))
 		a6b := xaBeWasmLhoistScale(sc, sh, alHead(r6))
 		return alCons(func() any {
 			__th_1 := a6b
@@ -2942,14 +3142,16 @@ func xaBeWasmLhoistEmitList(hlst any, fx_2 any, mc any, acc any) any {
 func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any) any {
 	preds := xaBeWasmSsyncPreds(infos, 0, nb, map[any]any{})
 	lend := func() any { if (scfg == nil) { return map[any]any{} }; return nth(1, scfg) }()
+	lhs := func() any { if ((scfg == nil) || (alLen(lend) == 0)) { return nil }; return mapKeys(lend) }()
 	aff := xaBeWasmMchkAffBlks(blks, 0, nb, map[any]any{})
-	sar3 := func() any { if ((scfg == nil) || (alLen(lend) == 0)) { return map[any]any{} }; return xaBeWasmLhSar3Blks(blks, 0, nb, aff, map[any]any{}) }()
+	sar3 := func() any { if (lhs == nil) { return map[any]any{} }; return xaBeWasmLhSar3Blks(blks, 0, nb, aff, map[any]any{}) }()
 	lhR := func() any {
-		if ((scfg == nil) || (alLen(lend) == 0)) {
-			return alCons(map[any]any{}, map[any]any{})
+		if (lhs == nil) {
+			return []any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}}
 		} else {
 			return xaBeWasmLhAllLoops(
-				mapKeys(lend),
+				lhs,
+				lhs,
 				blks,
 				lend,
 				xaBeWasmLhBidx(blks, 0, nb, map[any]any{}),
@@ -2957,6 +3159,8 @@ func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any)
 				valtbl,
 				aff,
 				sar3,
+				map[any]any{},
+				map[any]any{},
 				map[any]any{},
 				map[any]any{},
 			)
@@ -2969,14 +3173,17 @@ func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any)
 		preds,
 		lend,
 		map[any]any{},
-		alHead(lhR),
+		nth(0, lhR),
 		map[any]any{},
 		ng,
 		valtbl,
 		aff,
 	)
-	spans := func() any { if (alLen(alTail(lhR)) > 0) { return alPut(alTail(res), "lhoist", alTail(lhR)) }; return alTail(res) }()
-	return alCons(alHead(res), spans)
+	sp0 := alTail(res)
+	sp1 := func() any { if (alLen(nth(1, lhR)) > 0) { return alPut(sp0, "vp-skip", nth(1, lhR)) }; return sp0 }()
+	sp2 := func() any { if (alLen(nth(2, lhR)) > 0) { return alPut(sp1, "lhoist", nth(2, lhR)) }; return sp1 }()
+	sp3 := func() any { if (alLen(nth(3, lhR)) > 0) { return alPut(sp2, "ghoist", nth(3, lhR)) }; return sp2 }()
+	return alCons(alHead(res), sp3)
 }
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
