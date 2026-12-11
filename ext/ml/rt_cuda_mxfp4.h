@@ -3158,7 +3158,7 @@ static bool rt_mx_slot(RtState *st, const char *tok, bool allow_zero, RtSlot **o
 }
 
 static bool rt_mx_fits(const RtSlot *s, RtDtype dt, uint64_t need, uint64_t align_bytes) {
-    if (!s || !s->is_cuda || s->dtype != dt || (uint64_t)s->numel < need) return false;
+    if (!s || !s->is_cuda || s->dtype != dt || s->numel < 0 || (uint64_t)s->numel < need) return false;
     if (align_bytes > 1u && ((uint64_t)s->dev_ptr % align_bytes) != 0u) return false;
     return true;
 }
@@ -3466,9 +3466,10 @@ static int rt_mx_sink_decode(RtState *st, char **a, char *errcode, char *errbuf,
         RT_MX_ERR("ERR_INVALID_ARG", "MXFP4_SINK_ATTN_DECODE size overflow");
         return -1;
     }
-    if (!rt_mx_fits(q, DT_BF16, qo_need, 2u) || !rt_mx_fits(kc, DT_BF16, kv_need, 16u) ||
+    uint64_t qo_align = (D == 64) ? 4u : 2u;
+    if (!rt_mx_fits(q, DT_BF16, qo_need, qo_align) || !rt_mx_fits(kc, DT_BF16, kv_need, 16u) ||
         !rt_mx_fits(vc, DT_BF16, kv_need, 16u) || !rt_mx_fits(sinks, DT_BF16, (uint64_t)Hq, 2u) ||
-        !rt_mx_fits(sl, DT_I32, (uint64_t)B, 4u) || !rt_mx_fits(out, DT_BF16, qo_need, 2u) ||
+        !rt_mx_fits(sl, DT_I32, (uint64_t)B, 4u) || !rt_mx_fits(out, DT_BF16, qo_need, qo_align) ||
         rt_mx_overlap(out, q) || rt_mx_overlap(out, kc) || rt_mx_overlap(out, vc) || rt_mx_overlap(out, sinks) ||
         rt_mx_overlap(out, sl)) {
         RT_MX_ERR("ERR_INVALID_ARG", "MXFP4_SINK_ATTN_DECODE buffer dtype/size/alias mismatch");
@@ -3527,7 +3528,7 @@ static int rt_mx_moe_route(RtState *st, char **a, char *errcode, char *errbuf, s
         return -1;
     }
     bool is_f32 = (lg->dtype == DT_F32);
-    if ((!is_f32 && lg->dtype != DT_BF16) || (uint64_t)lg->numel < me ||
+    if ((!is_f32 && lg->dtype != DT_BF16) || !rt_mx_fits(lg, is_f32 ? DT_F32 : DT_BF16, me, is_f32 ? 4u : 2u) ||
         !rt_mx_fits(tke, DT_I32, mk, 4u) || !rt_mx_fits(tkw, DT_F32, mk, 4u) ||
         !rt_mx_fits(tids, DT_I32, mk, 4u) || !rt_mx_fits(sids, DT_I32, mk, 4u) ||
         !rt_mx_fits(wts, DT_F32, mk, 4u) || !rt_mx_fits(texp, DT_I32, mk, 4u) ||
@@ -3785,7 +3786,8 @@ static int rt_mx_add_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf,
     if (!rt_mx_mul2((uint64_t)M, (uint64_t)D, &md) ||
         !rt_mx_fits(h, DT_BF16, md, 2u) || (delta && !rt_mx_fits(delta, DT_BF16, md, 2u)) ||
         !rt_mx_fits(w, DT_BF16, (uint64_t)D, 2u) || !rt_mx_fits(out, DT_BF16, md, 2u) ||
-        rt_mx_overlap(out, h) || rt_mx_overlap(out, w) || (delta && (rt_mx_overlap(h, delta) || rt_mx_overlap(out, delta)))) {
+        rt_mx_overlap(out, h) || rt_mx_overlap(out, w) ||
+        (delta && (rt_mx_overlap(h, delta) || rt_mx_overlap(h, w) || rt_mx_overlap(out, delta)))) {
         RT_MX_ERR("ERR_INVALID_ARG", "MXFP4_ADD_RMSNORM buffer dtype/size/alias mismatch");
         return -1;
     }

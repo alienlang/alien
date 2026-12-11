@@ -51835,8 +51835,15 @@ static bool rt_nvfp4_fits(const RtSlot *s, RtDtype dt, uint64_t need) {
 
 static bool rt_nvfp4_overlap(const RtSlot *a, const RtSlot *b) {
     if (!a || !b) return false;
+    if (a == b) return true;
+    if (a->numel < 0 || b->numel < 0) return true;
     uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
     uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
+    uint64_t an = 0, bn = 0;
+    if (__builtin_mul_overflow((uint64_t)a->numel, (uint64_t)rt_dtype_size(a->dtype), &an)) return true;
+    if (__builtin_mul_overflow((uint64_t)b->numel, (uint64_t)rt_dtype_size(b->dtype), &bn)) return true;
+    if (an > alen) alen = an;
+    if (bn > blen) blen = bn;
     if (alen == 0u || blen == 0u) return false;
     uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
     uint64_t a1 = (a0 <= UINT64_MAX - alen) ? (a0 + alen) : UINT64_MAX;
@@ -51976,6 +51983,7 @@ static int rt_g4_embed_scale(RtState *st, char **a, char *errcode, char *errbuf,
     if (!rt_nvfp4_mul_u64((uint64_t)M, (uint64_t)H, &mh) ||
         !rt_nvfp4_fits(ids, DT_I32, (uint64_t)M) || emb->dtype != DT_BF16 ||
         emb->numel < (int64_t)H || (uint64_t)emb->numel % (uint64_t)H != 0 ||
+        ((uint64_t)emb->dev_ptr & 1ULL) != 0ULL ||
         !rt_nvfp4_fits(out, DT_BF16, mh) || rt_nvfp4_overlap(out, ids) || rt_nvfp4_overlap(out, emb) ||
         (((H & 7) == 0) && ((((uint64_t)emb->dev_ptr & 15ULL) != 0ULL) ||
                             (((uint64_t)out->dev_ptr & 15ULL) != 0ULL)))) {
@@ -52195,7 +52203,8 @@ static int rt_g4_qk_norm_rope_kv(RtState *st, char **a, char *errcode, char *err
         !rt_parse_int(a[12], &Hkv) || !rt_parse_int(a[13], &D) || !rt_parse_int(a[14], &q_off) ||
         !rt_parse_int(a[15], &k_off) || !rt_parse_int(a[16], &v_off) || !rt_parse_int(a[17], &qkv_stride) ||
         !rt_parse_int(a[18], &kv_cap) || !rt_parse_int(a[19], &kv_fp8) || !rt_nvfp4_parse_f64(a[20], &eps_d) ||
-        !isfinite(eps_d) || eps_d <= 0.0 || B < 1 || S < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 ||
+        !isfinite(eps_d) || eps_d <= 0.0 || !isfinite((float)eps_d) || (float)eps_d <= 0.0f ||
+        B < 1 || S < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 ||
         (D != 256 && D != 512) || q_off < 0 || k_off < 0 || v_off < 0 || kv_cap < 1 ||
         (kv_fp8 != 0 && kv_fp8 != 1) || qkv_stride < D) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_QK_NORM_ROPE_KV: invalid arguments");
@@ -52224,6 +52233,8 @@ static int rt_g4_qk_norm_rope_kv(RtState *st, char **a, char *errcode, char *err
         ct->dtype != DT_BF16 || st_tab->dtype != DT_BF16 ||
         ct->numel < (int64_t)D || st_tab->numel < (int64_t)D || ct->numel != st_tab->numel ||
         ((uint64_t)ct->numel % (uint64_t)D) != 0 ||
+        ((uint64_t)ct->numel / (uint64_t)D) > 0xFFFFFFFFULL ||
+        (((uint64_t)ct->dev_ptr & 1ULL) != 0ULL) || (((uint64_t)st_tab->dev_ptr & 1ULL) != 0ULL) ||
         !rt_nvfp4_fits(kc, kv_dt, kv_need) || !rt_nvfp4_fits(vc, kv_dt, kv_need) ||
         (pb && !rt_nvfp4_fits(pb, DT_I32, (uint64_t)B)) ||
         rt_nvfp4_overlap(q_out, qkv) || rt_nvfp4_overlap(kc, vc) ||
@@ -52267,7 +52278,7 @@ static int rt_g4_attn_prefill(RtState *st, char **a, char *errcode, char *errbuf
         !rt_parse_int(a[4], &B) || !rt_parse_int(a[5], &S) || !rt_parse_int(a[6], &Hq) ||
         !rt_parse_int(a[7], &Hkv) || !rt_parse_int(a[8], &D) || !rt_parse_int(a[9], &kv_cap) ||
         !rt_parse_int(a[10], &window) || !rt_parse_int(a[11], &kv_fp8) || !rt_nvfp4_parse_f64(a[12], &scale_d) ||
-        !isfinite(scale_d) || B < 1 || S < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 ||
+        !isfinite(scale_d) || !isfinite((float)scale_d) || B < 1 || S < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 ||
         (D != 256 && D != 512) || kv_cap < 1 || window < 0 || (kv_fp8 != 0 && kv_fp8 != 1)) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_ATTN_PREFILL: invalid arguments");
         return -1;
@@ -52326,7 +52337,7 @@ static int rt_g4_attn_decode(RtState *st, char **a, char *errcode, char *errbuf,
         !rt_parse_int(a[7], &B) || !rt_parse_int(a[8], &Hq) || !rt_parse_int(a[9], &Hkv) ||
         !rt_parse_int(a[10], &D) || !rt_parse_int(a[11], &kv_cap) || !rt_parse_int(a[12], &window) ||
         !rt_parse_int(a[13], &kv_fp8) || !rt_parse_int(a[14], &splits) || !rt_nvfp4_parse_f64(a[15], &scale_d) ||
-        !isfinite(scale_d) || B < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 || (Hq / Hkv) > 8 ||
+        !isfinite(scale_d) || !isfinite((float)scale_d) || B < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 || (Hq / Hkv) > 8 ||
         (D != 256 && D != 512) || kv_cap < 1 || window < 0 ||
         (kv_fp8 != 0 && kv_fp8 != 1) || splits < 1 || splits > 256) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_ATTN_DECODE: invalid arguments");
