@@ -439,7 +439,9 @@
              (ne i64 (tc-load nursery-end))
              (step i64 (tc-load nursery-size))
              (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
-             (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0)))
+             (re0 i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0))
+             (mcap i64 (call "rt_w1s_max_heap_cap"))
+             (re i64 (if (and (> mcap 0) (u> (- re0 ns) mcap)) (+ ns mcap) re0)))
         (if (or (== rb 0) (!= ns rb) (!= (hl-get) ne) (<= step 0) (u<= need ne) (u> need re))
           (ret 0))
         (let ((nne i64 (+ ne step)))
@@ -1219,7 +1221,7 @@
       (impl
         (wasm32 (ret 0))
         (portable
-          (if (== is_maj 0) (ret 0))
+          (if (or (== is_maj 0) (> (call "rt_w1s_max_heap_cap") 0)) (ret 0))
           (let* ((sub i64 (and chdr 248))
                  (totb i64 (shr chdr 8))
                  (tc i64 (tc-load base))

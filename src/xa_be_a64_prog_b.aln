@@ -1099,6 +1099,18 @@
 (def xa-be-a64-compile-elf-packed (forms) (!jit !io !try)
   (xa-be-a64-build-elf-from-air forms "all" t t nil))
 
+;; Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed Linux AArch64 ELF64 binary with the host actor
+;; stash ops (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+(def xa-be-a64-compile-elf-eval (forms) (!jit !io !try)
+  (let ((tc-mode (cond ((xa-cli-no-typecheck-p) t) ((xa-cli-strict-types-p) 'strict) (t nil))))
+    (xa-be-a64-build-elf-from-cmod
+      (xa-be-a64-cmod-with-dotprod
+        (xa-be-a64-cmod-with-lse
+          (xa-air-prep-cmod-core forms "all" t nil t nil nil nil t tc-mode nil t nil)
+          (xa-be-a64-cli-lse-p))
+        (xa-be-a64-cli-dotprod-p))
+      nil)))
+
 ;; Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk.
 (def xa-be-a64-compile-to-elf-file (aln-path out-elf-path) (!jit !fs !io !try)
   (let* ((src (read-file aln-path))
