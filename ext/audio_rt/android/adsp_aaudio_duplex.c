@@ -142,12 +142,13 @@ static int drain_on_xrun(struct adsp_aa_duplex_ctx *ctx) {
     uint32_t ask = (remaining > ctx->h_max) ? ctx->h_max : remaining;
     int32_t got = ctx->in_ops.read_nonblocking(ctx->in_ops.user, ctx->in_stream,
                                                ctx->read_ilv_buf, (int32_t)ask);
-    if (got == ADSP_AA_ERR_DISCONNECTED) {
+    if (got < 0) {
       __atomic_store_n(&ctx->teardown_req, 1u, __ATOMIC_RELEASE);
+      if (ctx->acct) stat_add64(&ctx->acct->capture_read_errors, 1u);
       disconn = 1;
       break;
     }
-    if (got <= 0) break;
+    if (got == 0) break;
     uint32_t ugot = ((uint32_t)got > ask) ? ask : (uint32_t)got;
     if (ctx->acct) stat_add64(&ctx->acct->discarded_resync_frames, ugot);
     remaining -= ugot;
@@ -158,9 +159,12 @@ static int drain_on_xrun(struct adsp_aa_duplex_ctx *ctx) {
 
 int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
                                      void *audio_data, int32_t num_frames) {
+  ADSP_RT_SCOPE_ENTER();
   if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
     if (ctx && ctx->stats) stat_add64(&ctx->stats->callbacks_rejected_unready, 1u);
-    return ctx ? duplex_stop(ctx) : ADSP_AA_STOP;
+    int32_t r = ctx ? duplex_stop(ctx) : ADSP_AA_STOP;
+    ADSP_RT_SCOPE_LEAVE();
+    return r;
   }
   uint32_t h_max = ctx->h_max;
   int val_err = 0;
@@ -174,14 +178,21 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
   enum adsp_gate_decision enter = adsp_gate_try_enter(&ctx->gate, &took_gap);
   if (enter == ADSP_GATE_HELD) {
     if (ctx->stats) stat_add64(&ctx->stats->callbacks_rejected_held, 1u);
-    return duplex_stop(ctx);
+    int32_t r = duplex_stop(ctx);
+    ADSP_RT_SCOPE_LEAVE();
+    return r;
   }
   if (enter == ADSP_GATE_CLOSED) {
     if (ctx->stats) stat_add64(&ctx->stats->callbacks_rejected_closed, 1u);
-    if (val_err != 0) return duplex_stop(ctx);
+    if (val_err != 0) {
+      int32_t r = duplex_stop(ctx);
+      ADSP_RT_SCOPE_LEAVE();
+      return r;
+    }
     if (num_frames > 0) {
       memset(audio_data, 0, (size_t)num_frames * ctx->spk_chans * sizeof(float));
     }
+    ADSP_RT_SCOPE_LEAVE();
     return ADSP_AA_CONTINUE;
   }
 
@@ -192,6 +203,7 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
     }
     int32_t res = duplex_stop(ctx);
     adsp_gate_exit(&ctx->gate);
+    ADSP_RT_SCOPE_LEAVE();
     return res;
   }
 
@@ -199,23 +211,27 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
   if (frames == 0u) {
     if (took_gap) adsp_gate_mark_gap(&ctx->gate);
     adsp_gate_exit(&ctx->gate);
+    ADSP_RT_SCOPE_LEAVE();
     return ADSP_AA_CONTINUE;
   }
+  if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);
   if (took_gap) ctx->pending_next_gap = 1u;
 
   if (ctx->test_hook) {
     ctx->test_hook(ctx, ctx->test_hook_user, ADSP_AA_DUPLEX_HOOK_BEFORE_READ);
   }
 
-  /* 1. Ordinary non-blocking capture read into capture FIFO. */
+  /* 1. Ordinary non-blocking capture read into capture FIFO: read up to min(h_max, free_cap) so positive
+   *    capture clock drift actually accumulates into cap_fifo and triggers fifo_high_water drop control! */
   uint32_t free_cap = adsp_fifo_avail_write(ctx->cap_fifo);
-  uint32_t to_read = (frames < free_cap) ? frames : free_cap;
+  uint32_t to_read = (h_max < free_cap) ? h_max : free_cap;
   int input_disconn = 0;
   if (to_read > 0u) {
     int32_t r = ctx->in_ops.read_nonblocking(ctx->in_ops.user, ctx->in_stream,
                                              ctx->read_ilv_buf, (int32_t)to_read);
-    if (r == ADSP_AA_ERR_DISCONNECTED) {
+    if (r < 0) {
       __atomic_store_n(&ctx->teardown_req, 1u, __ATOMIC_RELEASE);
+      if (ctx->acct) stat_add64(&ctx->acct->capture_read_errors, 1u);
       input_disconn = 1;
       ctx->pending_next_gap = 1u;
     } else if (r > 0) {
@@ -364,8 +380,12 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
     stat_add64(&ctx->acct->speaker_frames, frames);
     stat_add64(&ctx->acct->kernel_ok_frames, done);
   }
-  if (ctx->stats) stat_add64(&ctx->stats->callbacks_admitted, 1u);
+  if (ctx->stats) {
+    stat_add64(&ctx->stats->callbacks_admitted, 1u);
+    if (done > 0u) adsp_stat_add(&ctx->stats->frames_rendered, (uint64_t)done);
+  }
   adsp_gate_exit(&ctx->gate);
+  ADSP_RT_SCOPE_LEAVE();
   return input_disconn ? ADSP_AA_STOP : ADSP_AA_CONTINUE;
 }
 
@@ -376,6 +396,11 @@ int adsp_aa_duplex_manager_stop_pair(struct adsp_aa_duplex_manager *mgr, uint64_
   if ((mgr->active_out_stream || mgr->active_in_stream) && !mgr->ops.stop_and_close_stream) {
     mgr->failed_fatal = 1;
     return -4;
+  }
+  /* Section 8.6: pause control-thread producer before closing callback gate or tearing down handles. */
+  if (!adsp_producer_pause_and_wait(&mgr->prod_gate, timeout_ns)) {
+    mgr->failed_fatal = 1;
+    return -5;
   }
   /* Section 8.5 & 8.6: close output gate and wait for its owner BEFORE closing EITHER stream handle! */
   if (!adsp_gate_close_and_wait(&mgr->active_ctx->gate, timeout_ns)) {
@@ -397,7 +422,8 @@ int adsp_aa_duplex_manager_stop_pair(struct adsp_aa_duplex_manager *mgr, uint64_
     return -2;
   }
   adsp_aa_duplex_ctx_destroy(mgr->active_ctx);
-  free(mgr->active_ctx);
+  if (mgr->active_ctx_owned) free(mgr->active_ctx);
   mgr->active_ctx = NULL;
+  mgr->active_ctx_owned = 0;
   return 0;
 }

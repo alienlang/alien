@@ -323,18 +323,46 @@
            (sc (if (f64= pre 0.0) ssf (f64/ (mp/sin (f64* ssf pre)) pre))))
       (fe/f32-round (f64* win sc))))
 
-  ;; Build `33 * 32 = 1056` Blackman-windowed sinc taps for `sinc_scale_factor = ssf`.
-  (def- sinc-table-loop ((off i64) (i i64) (ssf f64) (acc (list ev/Val))) -> (list ev/Val)
-    (cond
-      ((fx> off 32) (reverse acc))
-      ((fx>= i 32) (sinc-table-loop (fx+ off 1) 0 ssf acc))
-      (t (sinc-table-loop off (fx+ i 1) ssf (cons (ev/VF (sinc-tap off i ssf)) acc)))))
+  ;; Build one 32-tap Blackman-windowed sinc row at `off` for `ssf`.
+  (def- sinc-row-loop ((off i64) (i i64) (ssf f64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= i 32)
+      (reverse acc)
+      (sinc-row-loop off (fx+ i 1) ssf (cons (ev/VF (sinc-tap off i ssf)) acc))))
 
-  ;; `SincResampler` 1056-float polyphase kernel for `sr -> 24000 Hz` (`sr in {16000, 32000, 48000}`).
+  ;; Build one pre-blended 32-tap sinc row `(1 - alpha) * row(off1) + alpha * row(off2)` in `f32`.
+  (def- sinc-blend-row-loop ((off1 i64) (off2 i64) (alpha f64) (i i64) (ssf f64) (acc (list ev/Val)))
+      -> (list ev/Val)
+    (if (fx>= i 32)
+      (reverse acc)
+      (let* ((k1 (sinc-tap off1 i ssf))
+             (k2 (sinc-tap off2 i ssf))
+             (v (fe/f32-add (fe/f32-mul (fe/f32-round (f64- 1.0 alpha)) k1)
+                            (fe/f32-mul (fe/f32-round alpha) k2))))
+        (sinc-blend-row-loop off1 off2 alpha (fx+ i 1) ssf (cons (ev/VF v) acc)))))
+
+  ;; Trimmed `SincResampler` polyphase kernel (`32` floats at 48 kHz, `96` pre-blended floats at 16/32 kHz).
   (def sinc-kernel-vals ((sr i64)) -> (list ev/Val)
     (let* ((ratio (f64/ (f64 sr) 24000.0))
            (ssf (f64* (if (f64> ratio 1.0) (f64/ 1.0 ratio) 1.0) 0.9)))
-      (sinc-table-loop 0 0 ssf nil)))
+      (case sr
+        (48000 (sinc-row-loop 0 0 ssf nil))
+        (16000
+          (append (sinc-row-loop 0 0 ssf nil)
+            (append (sinc-blend-row-loop 21 22 (f64/ 1.0 3.0) 0 ssf nil)
+                    (sinc-blend-row-loop 10 11 (f64/ 2.0 3.0) 0 ssf nil))))
+        (32000
+          (append (sinc-row-loop 0 0 ssf nil)
+            (append (sinc-blend-row-loop 10 11 (f64/ 2.0 3.0) 0 ssf nil)
+                    (sinc-blend-row-loop 21 22 (f64/ 1.0 3.0) 0 ssf nil))))
+        (else (error "audio_rt.nodes_rnn_vad_weights: sinc-kernel-vals sr must be 16000, 32000, or 48000")))))
+
+  ;; Element count of trimmed `rv_sinc_k` for `sr`.
+  (def- sinc-kernel-len ((sr i64)) -> i64
+    (case sr
+      (48000 32)
+      (16000 96)
+      (32000 96)
+      (else (error "audio_rt.nodes_rnn_vad_weights: unsupported sr for rv_sinc_k"))))
 
   ;; ---- Combined `KConst` region declarations and payloads for RNN-VAD ----
 
@@ -356,7 +384,7 @@
         (ir/make-region "rv_sh_m" (ir/EI32) 14 16 (ir/KConst) "")
         (ir/make-region "rv_sh_t" (ir/EI32) 14 16 (ir/KConst) ""))
       (if (fx= sr 24000) nil
-        (list (ir/make-region "rv_sinc_k" (ir/EF32) 1056 16 (ir/KConst) "")))))
+        (list (ir/make-region "rv_sinc_k" (ir/EF32) (sinc-kernel-len sr) 16 (ir/KConst) "")))))
 
   ;; `ConstInit` payloads matching `rnn-vad-weight-const-regions`.
   (def rnn-vad-weight-const-inits ((sr i64)) -> (list sc/ConstInit)

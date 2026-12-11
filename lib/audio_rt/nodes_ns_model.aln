@@ -587,26 +587,29 @@
                        (ir/XVar "min_g")))
             (ir/SStore f32 "ns_wfilt" (ir/IVar "i")
                        (safe-f (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FPmin) f32 (ir/XVar "wf") (kf32 1.0)) (ir/XVar "min_g"))))))
-        (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "nfr") (ki32 50))
+        (ir/SIf (ir/XICmp (ir/ILeS) i32 (ki32 0) (ir/XVar "nfr"))
           (list
-            (ir/SLet "nf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "nfr")))
-            (ir/SFor "i" 129
+            (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "nfr") (ki32 50))
               (list
-                (ir/SLet "ie" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ns_winit" (ir/IVar "i")) (ir/XLoad f32 "ns_sig" (ir/IVar "i"))))
-                (ir/SStore f32 "ns_winit" (ir/IVar "i") (safe-f (ir/XVar "ie")))
-                (ir/SLet "fi0" f32
-                         (ir/XGuard f32
-                           (ir/XFBin (ir/FDiv) f32
-                                     (ir/XFBin (ir/FSub) f32 (ir/XVar "ie")
-                                               (ir/XFBin (ir/FMul) f32 (ir/XVar "ov_sub") (ir/XLoad f32 "ns_pnoise" (ir/IVar "i"))))
-                                     (ir/XFBin (ir/FAdd) f32 (ir/XVar "ie") (kf32 0.0001)))
-                           (ir/XVar "min_g")))
-                (ir/SLet "fi1" f32 (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FPmin) f32 (ir/XVar "fi0") (kf32 1.0)) (ir/XVar "min_g")))
-                (ir/SStore f32 "ns_wfilt" (ir/IVar "i")
-                           (safe-f (ir/XFBin (ir/FMul) f32
-                                             (fmac fused (ir/XLoad f32 "ns_wfilt" (ir/IVar "i")) (ir/XVar "nf")
-                                                   (ir/XFBin (ir/FMul) f32 (ir/XVar "fi1") (ir/XFBin (ir/FSub) f32 (kf32 50.0) (ir/XVar "nf"))))
-                                             (kf32 0.02)))))))
+                (ir/SLet "nf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "nfr")))
+                (ir/SFor "i" 129
+                  (list
+                    (ir/SLet "ie" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ns_winit" (ir/IVar "i")) (ir/XLoad f32 "ns_sig" (ir/IVar "i"))))
+                    (ir/SStore f32 "ns_winit" (ir/IVar "i") (safe-f (ir/XVar "ie")))
+                    (ir/SLet "fi0" f32
+                             (ir/XGuard f32
+                               (ir/XFBin (ir/FDiv) f32
+                                         (ir/XFBin (ir/FSub) f32 (ir/XVar "ie")
+                                                   (ir/XFBin (ir/FMul) f32 (ir/XVar "ov_sub") (ir/XLoad f32 "ns_pnoise" (ir/IVar "i"))))
+                                         (ir/XFBin (ir/FAdd) f32 (ir/XVar "ie") (kf32 0.0001)))
+                               (ir/XVar "min_g")))
+                    (ir/SLet "fi1" f32 (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FPmin) f32 (ir/XVar "fi0") (kf32 1.0)) (ir/XVar "min_g")))
+                    (ir/SStore f32 "ns_wfilt" (ir/IVar "i")
+                               (safe-f (ir/XFBin (ir/FMul) f32
+                                                 (fmac fused (ir/XLoad f32 "ns_wfilt" (ir/IVar "i")) (ir/XVar "nf")
+                                                       (ir/XFBin (ir/FMul) f32 (ir/XVar "fi1") (ir/XFBin (ir/FSub) f32 (kf32 50.0) (ir/XVar "nf"))))
+                                                 (kf32 0.02)))))))
+              nil))
           nil)
         (ir/SFor "i" 129
           (list (ir/SStore f32 "ns_wprev" (ir/IVar "i") (safe-f (ir/XLoad f32 "ns_sig" (ir/IVar "i")))))))))
