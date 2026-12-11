@@ -802,19 +802,23 @@ theorem gp7_nf_bundle_len_ok_bounds (n : Int) (hn0 : -1000000 ≤ n) (hn1 : n �
   simp only [Bool.and_eq_true, decide_eq_true_eq]
 
 theorem gp7_nf_tick_in_horizon_rejects_future_dos (pt ct : Int)
-    (hp0 : 0 ≤ pt) (hp1 : pt ≤ 10000000) (hc0 : 0 ≤ ct) (hc1 : ct ≤ 10000000)
-    (hfar : pt > ct + 16) :
-    game_net_frame_guard_nf_tick_in_horizon_p_typed pt ct = false := by
+    (hp0 : 0 ≤ pt) (hp1 : pt < 1152921504606846976)
+    (hc0 : 0 ≤ ct) (hc1 : ct < 1152921504606846976) :
+    game_net_frame_guard_nf_tick_in_horizon_p_typed pt ct = true ↔ pt ≤ ct + 16 := by
   unfold game_net_frame_guard_nf_tick_in_horizon_p_typed
-  rw [wrap_id pt (by omega) (by omega), wrap_id ct (by omega) (by omega),
-      wrap_id 0 (by decide) (by decide),
-      add_id ct 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
-      wrap_id (ct + 16) (by omega) (by omega)]
+  rw [wrap_id pt (by omega) hp1, wrap_id ct (by omega) hc1,
+      wrap_id 0 (by decide) (by decide), wrap_id 16 (by decide) (by decide)]
   have hneg : (decide (pt < 0) || decide (ct < 0)) = false := by
     simp [show ¬ (pt < 0) by omega, show ¬ (ct < 0) by omega]
   rw [hneg]
-  simp only [Bool.false_eq_true, ↓reduceDIte, decide_eq_false_iff_not]
-  omega
+  simp only [Bool.false_eq_true, ↓reduceDIte]
+  by_cases hle : pt ≤ ct
+  · simp only [hle, ↓reduceDIte, true_iff]; omega
+  · simp only [hle, ↓reduceDIte]
+    rw [sub_id pt ct (by omega) hp1 (by omega) hc1 (by omega) (by omega),
+        wrap_id (pt - ct) (by omega) (by omega)]
+    simp only [decide_eq_true_eq]
+    constructor <;> intro <;> omega
 
 theorem gp7_nf_clamp_latency_and_loss_bounds (t p : Int)
     (ht0 : -100000 ≤ t) (ht1 : t ≤ 100000) (hp0 : -100000 ≤ p) (hp1 : p ≤ 100000) :
@@ -868,14 +872,15 @@ theorem gp8_au_clamp_gain_bounds (g : Int) (hg0 : -100000 ≤ g) (hg1 : g ≤ 10
     · simp only [h2, ↓reduceDIte]; omega
 
 theorem gp8_au_wasm_out_rejects_overflow (off mem : Int)
-    (ho0 : 0 ≤ off) (ho1 : off ≤ 10000000) (hm0 : 512 ≤ mem) (hm1 : mem ≤ 10000000)
+    (ho0 : 0 ≤ off) (ho1 : off < 1152921504606846976)
+    (hm0 : 512 ≤ mem) (hm1 : mem < 1152921504606846976)
     (hov : off + 512 > mem) :
     game_audio_guard_au_wasm_out_valid_p_typed off mem = false := by
   unfold game_audio_guard_au_wasm_out_valid_p_typed
-  rw [wrap_id off (by omega) (by omega), wrap_id mem (by omega) (by omega),
+  rw [wrap_id off (by omega) ho1, wrap_id mem (by omega) hm1,
       wrap_id 0 (by decide) (by decide), wrap_id 512 (by decide) (by decide),
-      add_id off 512 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
-      wrap_id (off + 512) (by omega) (by omega)]
+      sub_id mem 512 (by omega) hm1 (by decide) (by decide) (by omega) (by omega),
+      wrap_id (mem - 512) (by omega) (by omega)]
   have hneg : (decide (off < 0) || decide (mem < 512)) = false := by
     simp [show ¬ (off < 0) by omega, show ¬ (mem < 512) by omega]
   rw [hneg]
