@@ -485,6 +485,60 @@
          (eh (patch (patch (patch (base-elf64) 40 (le64 o-shd)) 60 (le16 402)) 62 (le16 401))))
     (bytes-concat (list eh note shstr shs))))
 
+;; Build an ELF64 with nsec duplicate SHT_NOTE headers pointing to nnotes 12-byte notes (O(S+N) span dedup).
+(def- build-elf-dup-notes ((nsec i64) (nnotes i64)) -> str
+  (let* ((notes (rep-loop (cat (le32 0) (le32 0) (le32 1)) nnotes))
+         (shstr (cat (bytes-byte 0) ".note" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (o-note 64) (o-shs (fx+ o-note (len notes))) (o-shd (fx+ o-shs (len shstr)))
+         (nsh (cat (le32 1) (le32 7) (le64 2) (le64 0) (le64 o-note) (le64 (len notes)) (le32 0) (le32 0) (le64 4) (le64 0)))
+         (shs (cat (rep-byte 0 64) (rep-loop nsh nsec)
+                   (cat (le32 7) (le32 3) (le64 0) (le64 0) (le64 o-shs) (le64 (len shstr)) (le32 0) (le32 0) (le64 1) (le64 0))))
+         (eh (patch (patch (patch (base-elf64) 40 (le64 o-shd)) 60 (le16 (fx+ nsec 2))) 62 (le16 (fx+ nsec 1)))))
+    (bytes-concat (list eh notes shstr shs))))
+
+;; Emit nsec distinct-offset overlapping suffix SHT_NOTE section headers covering [o-note+12*k, o-note+tot).
+(def- build-suffix-note-shs ((o-note i64) (tot i64) (k i64) (nsec i64) (acc (list str))) -> str
+  (if (fx>= k nsec)
+    (bytes-concat (reverse acc))
+    (let* ((off (fx+ o-note (fx* k 12)))
+           (sz (fx- tot (fx* k 12)))
+           (sh (cat (le32 1) (le32 7) (le64 2) (le64 0) (le64 off) (le64 sz) (le32 0) (le32 0) (le64 4) (le64 0))))
+      (build-suffix-note-shs o-note tot (fx+ k 1) nsec (cons sh acc)))))
+
+;; Build an ELF64 with nsec overlapping suffix SHT_NOTE headers across nnotes 12-byte notes (note scan budget).
+(def- build-elf-suffix-notes ((nsec i64) (nnotes i64)) -> str
+  (let* ((notes (rep-loop (cat (le32 0) (le32 0) (le32 1)) nnotes))
+         (shstr (cat (bytes-byte 0) ".note" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (o-note 64) (o-shs (fx+ o-note (len notes))) (o-shd (fx+ o-shs (len shstr)))
+         (shs (cat (rep-byte 0 64)
+                   (build-suffix-note-shs o-note (len notes) 0 nsec nil)
+                   (cat (le32 7) (le32 3) (le64 0) (le64 0) (le64 o-shs) (le64 (len shstr)) (le32 0) (le32 0) (le64 1) (le64 0))))
+         (eh (patch (patch (patch (base-elf64) 40 (le64 o-shd)) 60 (le16 (fx+ nsec 2))) 62 (le16 (fx+ nsec 1)))))
+    (bytes-concat (list eh notes shstr shs))))
+
+;; Build a PE32+ with nsec overlapping sections (1 wide + nsec-1 tiny at same VA) and nexp export names.
+(def- build-pe-overlap ((nsec i64) (nexp i64)) -> str
+  (let* ((o-pe 64) (o-oh (fx+ o-pe 24)) (o-sh (fx+ o-oh 240))
+         (o-data (fx+ o-sh (fx* nsec 40)))
+         (o-data-al (fxand (fx+ o-data 511) -512))
+         (pad-hdr (rep-byte 0 (fx- o-data-al o-data)))
+         (va-base 4096) (o-names 4096) (rva-names (fx+ va-base o-names))
+         (o-str (fx+ o-names (fx* nexp 4))) (rva-str (fx+ va-base o-str))
+         (o-ords (fx+ o-str 16)) (rva-ords (fx+ va-base o-ords))
+         (o-funcs (fx+ o-ords (fx* nexp 2))) (rva-funcs (fx+ va-base o-funcs))
+         (exp-dir (cat (le32 0) (le32 0) (le16 0) (le16 0) (le32 rva-str) (le32 1)
+                       (le32 nexp) (le32 nexp) (le32 rva-funcs) (le32 rva-names) (le32 rva-ords)))
+         (sec0-data (bytes-concat (list exp-dir (rep-byte 0 (fx- o-names 40))
+                                        (rep-loop (le32 rva-str) nexp) "exp0" (rep-byte 0 12)
+                                        (rep-loop (le16 0) nexp) (rep-loop (le32 (fx+ va-base 40)) nexp))))
+         (rsz0 (len sec0-data))
+         (sh0 (cat ".edata" (bytes-byte 0) (bytes-byte 0) (le32 rsz0) (le32 va-base) (le32 rsz0) (le32 o-data-al) (rep-byte 0 12) (le32 1073741888)))
+         (sh-tiny (cat ".tiny" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (le32 1) (le32 va-base) (le32 1) (le32 o-data-al) (rep-byte 0 12) (le32 1073741888)))
+         (dos (cat "MZ" (rep-byte 0 58) (le32 o-pe)))
+         (coff (cat "PE" (bytes-byte 0) (bytes-byte 0) (le16 34404) (le16 nsec) (le32 0) (le32 0) (le32 0) (le16 240) (le16 34)))
+         (opt (cat (le16 523) (rep-byte 0 106) (le32 16) (le32 va-base) (le32 40) (rep-byte 0 120))))
+    (bytes-concat (list dos coff opt sh0 (rep-loop sh-tiny (fx- nsec 1)) pad-hdr sec0-data))))
+
 ;; Run all H1-H5 & M3 amplification/complexity regressions under default BinfmtLimits.
 (def- test-review-bombs ((fails (list str))) -> (list str) (!io !try)
   (let* ((lim (w/binfmt-default-limits))
@@ -527,12 +581,19 @@
                                      (cat (le32 1) (le32 6) (le64 3) (le64 0) (le64 o-d5) (le64 (len dyns5)) (le32 2) (le32 0) (le64 8) (le64 16))
                                      (cat (le32 10) (le32 3) (le64 2) (le64 0) (le64 o-s5) (le64 (len dstr5)) (le32 0) (le32 0) (le64 1) (le64 0))
                                      (cat (le32 18) (le32 3) (le64 0) (le64 0) (le64 o-sh5) (le64 (len shs5)) (le32 0) (le32 0) (le64 1) (le64 0)))))
-         ;; M3: 4,096 PE sections x 4,096 import thunks in last section
-         (pe-m3 (build-pe-m3 4096)))
+         ;; M3: 4,096 PE sections x 4,096 import thunks in last section + overlapping section RVA bomb + ELF note bombs
+         (pe-m3 (build-pe-m3 4096))
+         (pe-ov (build-pe-overlap 4096 8192))
+         (elf-ndup (build-elf-dup-notes 2000 8000))
+         (elf-nsuf (build-elf-suffix-notes 1000 4000)))
     (->> fails
       (must-ok-fast "H1 elf 16k interned syms" (lambda () -> bool (r/ok-p (elf/elf-parse elf-16k))) cap-ms)
       (must-ok-fast "H1 elf 400x1MiB note dedup"
         (lambda () -> bool (match (elf/elf-parse elf-nt) ((r/Ok ef) (fx= (len (elf/elffile-notes ef)) 1)) (_ nil))) cap-ms)
+      (must-ok-fast "elf 2000x8000 dup SHT_NOTE span dedup"
+        (lambda () -> bool (match (elf/elf-parse elf-ndup) ((r/Ok ef) (fx= (len (elf/elffile-notes ef)) 8000)) (_ nil))) cap-ms)
+      (must-err-fast "elf 1000x4000 overlapping suffix SHT_NOTE cap"
+        (lambda () -> bool (r/err-p (elf/elf-parse elf-nsuf))) cap-ms)
       (must-ok-fast "H1 dwarf5 8k interned files"
         (lambda () -> bool (r/ok-p (dw/dwarf-line-parse-with-strs dw5-bomb lstr "" nil 8 lim))) cap-ms)
       (must-err-fast "H2 fat 32 duplicate slices" (lambda () -> bool (r/err-p (bf/binfmt-inspect fat-dup))) 50000000)
@@ -546,6 +607,18 @@
             ((r/Ok doc) (fx< (len (bf/binfmt-format-summary doc)) 4096))
             (_ nil))) cap-ms)
       (must-ok-fast "M3 PE 4096 sections x 4096 thunks" (lambda () -> bool (r/ok-p (pe/pe-parse pe-m3))) cap-ms)
+      (must-ok-fast "PE 4096 overlapping sections x 8192 exports O(log S)"
+        (lambda () -> bool
+          (match (pe/pe-parse pe-ov)
+            ((r/Ok pf)
+             (let* ((secs (vec (pe/make-pesection ".a" 4096 4096 4096 512 0 0 0)
+                               (pe/make-pesection ".b" 512 4608 512 8192 0 0 0)
+                               (pe/make-pesection ".c" 1 4864 1 12288 0 0 0)))
+                    (rm (pe/pe-build-rva-map secs)))
+               (and (fx= (len (pe/pefile-sections pf)) 4096)
+                    (fx= (pe/pe-rva-map-lookup rm 4900) (fx+ 8192 (fx- 4900 4608)))
+                    (fx= (pe/pe-rva-map-lookup rm 5500) (fx+ 512 (fx- 5500 4096))))))
+            (_ nil))) cap-ms)
       (must-ok-fast "cstr max-len=MAXFX no wrap"
         (lambda () -> bool
           (let ((cs (cat "abc" (bytes-byte 0) "def"))
