@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process';
 import {
   AlienGameHost, FramePacer, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation, renderAgdlToCanvas2D
 } from '../../ext/game/web/alien_game_host.mjs';
+import { AlienAudioRtEngine } from '../../ext/game/web/game_audio.mjs';
+import { AgmpLiveEngine } from '../../ext/game/web/game_mutator_worker.mjs';
 import { SimulatedNetworkLink, rbSlot, rbTargetClamped, sanitizeInput } from '../../ext/game/web/game_rollback_net.mjs';
 
 const ROOT = process.cwd();
@@ -25,6 +27,8 @@ async function verifyStudioPageAndShareLinks() {
   assert.ok(html.includes('aether_drift_3d') && html.includes('void_sentinel_3d'), 'studio must support Games #8 & #9');
   assert.ok(html.includes('Reactive Combo') && html.includes('(tel combo)') && html.includes('(pulse '), 'studio must include AGMP v2 reactive presets');
   assert.ok(html.includes('res.mutatorGen') && !html.includes('res.activeMutatorGen'), 'studio must read validateAgdl res.mutatorGen');
+  assert.ok(html.includes('params: host.params') && html.includes('gen: host.mutatorGen') && !html.includes('telemetry: copy.buffer'),
+    'studio must pass Float64Array telemetry, params, and gen to game_mutator_worker');
 
   // Verify Mobile PWA manifest & offline Service Worker
   const pwaManifest = JSON.parse(fs.readFileSync(path.join(SITE, 'manifest.webmanifest'), 'utf8'));
@@ -38,6 +42,15 @@ async function verifyStudioPageAndShareLinks() {
   assert.equal(st.samples, 64);
   assert.equal(st.dropped, 4);
   assert.ok(st.fps >= 55 && st.p99 >= 24.0, `unexpected FramePacer stats: ${JSON.stringify(st)}`);
+  const fpMono = new FramePacer(32);
+  assert.equal(fpMono.tick(100), 0);
+  assert.equal(fpMono.tick(116.5), 16.5);
+  assert.equal(fpMono.tick(110), 0, 'FramePacer.tick must ignore non-monotonic timestamps');
+  assert.equal(fpMono.stats().samples, 1);
+
+  const au = new AlienAudioRtEngine();
+  au.dispatchAgdl({ commitSeq: 1, mutatorGen: 3, totalBytes: 40 });
+  assert.equal(au.lastMutatorGen, 3, 'AlienAudioRtEngine must track frame.mutatorGen');
 
   const sample = '(agmp-mutator 1 (set-param 0 1.45) (set-param 1 1.65))';
   const url = encodeAgmpShareUrl('https://alienlang.github.io/alien/games/studio/?game=hyperion_3d', sample);
@@ -127,6 +140,29 @@ async function verifyAll9GamesBootAndDeterministicHash() {
     hashes[id] = s1.length;
   }
   assert.ok(depthTrisSeen >= 32, `Void Sentinel 3D must emit hardware Z-buffered 3D triangles (z16>0), got ${depthTrisSeen}`);
+  // Verify Game #8 Aether Drift 3D 512 B AGMP v2 telemetry + live mutator round-trip + 600-tick (>=4 rings) restore
+  const adWasm = fs.readFileSync(path.join(SITE, 'aether_drift_3d/aether_drift_3d.wasm'));
+  const livecWasm = fs.readFileSync(path.join(SITE, 'assets/alien_games_livec.wasm'));
+  const adHost = new AlienGameHost({ seed: 2049, vw: 360, vh: 640 });
+  await adHost.boot(adWasm, 'ad-live-check');
+  const tel0 = adHost.readTelemetry();
+  assert.ok(tel0 instanceof Float64Array && tel0.length === 64, 'aether_drift_3d must export 512 B Float64Array(64) telemetry');
+  const eng = new AgmpLiveEngine();
+  await eng.init(livecWasm);
+  const comp = await eng.compileSource('(progn (set-param 0 1.75) (set-param 2 1.4))');
+  assert.ok(comp.ok, `livec compile failed: ${comp.error}`);
+  const run = eng.runActive(tel0, adHost.params, 1);
+  assert.ok(run.ok && run.agov, 'AgmpLiveEngine.runActive must succeed with aether_drift_3d telemetry');
+  const fMut = await adHost.stepAndRender(encodeAgin({ vw: 360, vh: 640 }), 16667, run.agov);
+  assert.ok(fMut && fMut.mutatorGen === 1, 'aether_drift_3d must commit live AGMP mutatorGen=1');
+  const autoAgin = encodeAgin({ vw: 360, vh: 640 });
+  for (let t = 0; t < 600; t++) await adHost.stepAndRender(autoAgin, 16667);
+  const tel600 = adHost.readTelemetry();
+  assert.ok(tel600 && tel600[2] >= 1 && tel600[3] >= 4 && tel600[6] === 1,
+    `expected combo>=1, rings>=4, gen=1 in AGMP v2 telemetry slots [2,3,6], got [${tel600 && tel600[2]}, ${tel600 && tel600[3]}, ${tel600 && tel600[6]}]`);
+  const snap600 = adHost.snapshot();
+  assert.ok(snap600 && snap600.byteLength > 68, '600-tick snapshot must succeed');
+  assert.equal(adHost.restore(snap600), 0, '600-tick (>=4 rings) snapshot restore must return 0');
   return hashes;
 }
 
