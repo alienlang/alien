@@ -352,26 +352,11 @@
          (pred-m13! (i32-vec-set buf i px) (fx+ i 1) end w px top)))
       (t buf)))
 
-  ;; Dispatches constant tile predictor mode once per horizontal tile run [i0, i1).
+  ;; Dispatches constant tile predictor mode once per horizontal tile run [i0, i1) via R5 SIMD leaf.
   (def- pred-tile-run! ((buf !i32-vec) (mode i64) (i0 i64) (i1 i64) (w i64)) -> !i32-vec
-    (let ((l0 (i32-vec-ref buf (fx- i0 1)))
-          (tl0 (i32-vec-ref buf (fx- (fx- i0 w) 1)))
-          (t0 (i32-vec-ref buf (fx- i0 w))))
-      (case mode
-        (0 (pred-m0! buf i0 i1))
-        (1 (pred-m1! buf i0 i1 l0))
-        (2 (pred-m2! buf i0 i1 w))
-        (3 (pred-m3! buf i0 i1 w))
-        (4 (pred-m4! buf i0 i1 w))
-        (5 (pred-m5! buf i0 i1 w l0 t0))
-        (6 (pred-m6! buf i0 i1 w l0 tl0))
-        (7 (pred-m7! buf i0 i1 w l0))
-        (8 (pred-m8! buf i0 i1 w tl0))
-        (9 (pred-m9! buf i0 i1 w t0))
-        (10 (pred-m10! buf i0 i1 w l0 tl0 t0))
-        (11 (pred-m11! buf i0 i1 w l0 tl0))
-        (12 (pred-m12! buf i0 i1 w l0 tl0))
-        (else (pred-m13! buf i0 i1 w l0 tl0)))))
+    (if (fx= mode 0)
+      (pred-m0! buf i0 i1)
+      (i32-vec-vp8l-xform mode buf i0 buf (fx- (fx- i0 w) 1) (fx- i1 i0))))
 
   ;; Walks tile columns tx = 0..tw-1 on row y >= 1 (pixel x=0 already reconstructed).
   (def- pred-row-tiles! ((buf !i32-vec) (tab i32-vec) (trow i64) (rbase i64) (w i64)
@@ -457,27 +442,9 @@
       (let (((b1 !i32-vec) (color-row-tiles! buf tab (fx* (fxshr y shift) tw) (fx* y w) w shift 0 tw)))
         (undo-color! b1 tab w height shift tw (fx+ y 1)))))
 
-  ;; Adds green back to red and blue in place over buf[0..n): 4x unrolled, branchless sign-preserving.
+  ;; Adds green back to red and blue in place over buf[i..n) via R5 SIMD leaf.
   (def- undo-green! ((buf !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((v0 (i32-vec-ref buf i)) (g0 (fxand (fxshr v0 8) 255))
-              (s0 (fxor (fxand (fx+ (fxand v0 16711935) (fxor (fxshl g0 16) g0)) 16711935) (fxand v0 -16711936)))
-              (v1 (i32-vec-ref buf (fx+ i 1))) (g1 (fxand (fxshr v1 8) 255))
-              (s1 (fxor (fxand (fx+ (fxand v1 16711935) (fxor (fxshl g1 16) g1)) 16711935) (fxand v1 -16711936)))
-              (v2 (i32-vec-ref buf (fx+ i 2))) (g2 (fxand (fxshr v2 8) 255))
-              (s2 (fxor (fxand (fx+ (fxand v2 16711935) (fxor (fxshl g2 16) g2)) 16711935) (fxand v2 -16711936)))
-              (v3 (i32-vec-ref buf (fx+ i 3))) (g3 (fxand (fxshr v3 8) 255))
-              (s3 (fxor (fxand (fx+ (fxand v3 16711935) (fxor (fxshl g3 16) g3)) 16711935) (fxand v3 -16711936)))
-              ((b1 !i32-vec) (i32-vec-set buf i s0))
-              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) s1))
-              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) s2)))
-         (undo-green! (i32-vec-set b3 (fx+ i 3) s3) (fx+ i 4) n)))
-      ((fx< i n)
-       (let* ((v (i32-vec-ref buf i)) (g (fxand (fxshr v 8) 255))
-              (s (fxor (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935) (fxand v -16711936))))
-         (undo-green! (i32-vec-set buf i s) (fx+ i 1) n)))
-      (t buf)))
+    (if (fx< i n) (i32-vec-vp8l-xform 0 buf i buf 0 (fx- n i)) buf))
 
   ;; Applies one inverse transform in place (allocating only when bundle-bits > 0 expands width).
   (def- undo! ((buf !i32-vec) (tr Transform) (height i64)) -> !i32-vec
