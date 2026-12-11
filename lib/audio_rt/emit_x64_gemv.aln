@@ -357,6 +357,125 @@
                    nil))))))
         (_ nil))))
 
+  ;; Match one splat-load `(SLet nm TF32x4 (XSplat TF32x4 (XLoad TF32 src-rn ix)))` with `ix == 4*vn + want-c`,
+  ;; returning `src-rn` if matched, else `""`.
+  (def- match-splat4-let ((vn str) (want-c i64) (st ir/Stmt)) -> (pair str str)
+    (match st
+      ((ir/SLet nm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) src-rn ix)))
+       (if-some (sp (split-lin-ix ix vn))
+         (if (and (equal (car sp) (ir/IConst 0)) (fx= (car (cdr sp)) 4) (fx= (cdr (cdr sp)) want-c))
+           (cons nm src-rn) (cons "" ""))
+         (cons "" "")))
+      (_ (cons "" ""))))
+
+  ;; Parse 4-phase aligned xcorr groups (each group updates one reg with `s0*y0, s1*y1, s2*y2, s3*y3` at `inv+4*vn+coff`).
+  (def- parse-xcorr4x4-groups ((env (map str ra/LocSlot)) (vn str) (s0 str) (s1 str) (s2 str) (s3 str)
+                               (ss (list ir/Stmt)) (y0 str) (y1 str) (y2 str) (y3 str)
+                               (inv (? ir/IExpr)) (fused-opt i64) (seen (list i64)) (acc (list GemvStep)))
+      -> (? (pair (list str) (list GemvStep)))
+    (cond
+      ((null ss)
+       (if (fx>= (len acc) 2) (cons (list y0 y1 y2 y3) (reverse acc)) nil))
+      ((or (null (cdr ss)) (null (cdr (cdr ss))) (null (cdr (cdr (cdr ss))))) nil)
+      (t
+       (let ((g0 (match-gemv-stmt env vn s0 (nth 0 ss)))
+             (g1 (match-gemv-stmt env vn s1 (nth 1 ss)))
+             (g2 (match-gemv-stmt env vn s2 (nth 2 ss)))
+             (g3 (match-gemv-stmt env vn s3 (nth 3 ss))))
+         (if (or (null g0) (null g1) (null g2) (null g3))
+           nil
+           (let* ((r (GemvStep-reg g0)) (iv (GemvStep-inv g0)) (co (GemvStep-coff g0))
+                  (fu (if (GemvStep-fused g0) 1 0))
+                  (w0 (GemvStep-wrn g0)) (w1 (GemvStep-wrn g1)) (w2 (GemvStep-wrn g2)) (w3 (GemvStep-wrn g3)))
+             (if (or (not (null (member r seen)))
+                     (not (fx= (GemvStep-reg g1) r)) (not (fx= (GemvStep-reg g2) r)) (not (fx= (GemvStep-reg g3) r))
+                     (not (fx= (GemvStep-stride g0) 4)) (not (fx= (GemvStep-stride g1) 4))
+                     (not (fx= (GemvStep-stride g2) 4)) (not (fx= (GemvStep-stride g3) 4))
+                     (not (fx= (GemvStep-coff g1) co)) (not (fx= (GemvStep-coff g2) co)) (not (fx= (GemvStep-coff g3) co))
+                     (not (equal (GemvStep-inv g1) iv)) (not (equal (GemvStep-inv g2) iv)) (not (equal (GemvStep-inv g3) iv))
+                     (not (fx= (if (GemvStep-fused g1) 1 0) fu))
+                     (not (fx= (if (GemvStep-fused g2) 1 0) fu))
+                     (not (fx= (if (GemvStep-fused g3) 1 0) fu))
+                     (and (not (equal y0 "")) (or (not (equal w0 y0)) (not (equal w1 y1)) (not (equal w2 y2)) (not (equal w3 y3))))
+                     (and (not (null inv)) (not (equal iv inv)))
+                     (and (fx>= fused-opt 0) (not (fx= fu fused-opt))))
+               nil
+               (parse-xcorr4x4-groups env vn s0 s1 s2 s3 (cdr (cdr (cdr (cdr ss))))
+                                      w0 w1 w2 w3 iv fu (cons r seen) (cons g0 acc)))))))))
+
+  ;; Emit memory-operand FMA for each `GemvItem` at `[rcx + base-disp + coff*4]` (phase `p` of 4-phase xcorr).
+  (def- emit-gemv-muls-off ((b enc/X64Buf) (its (list GemvItem)) (base-disp i64) (fused bool)) -> enc/X64Buf
+    (if (null its) b
+      (let* ((it (car its))
+             (rl (GemvItem-lo-reg it))
+             (ym (fx>= (GemvItem-hi-reg it) 0))
+             (disp (fx+ base-disp (fx* (GemvItem-coff it) 4)))
+             (rcx (ops/SCR-G1))
+             (b1 (cond
+                   ((and ym fused) (enc/x-vfma256-rm b 184 rl 0 rcx disp))
+                   (ym (enc/x-vfp256-rr (enc/x-vfp256-rm b 0 89 1 0 rcx disp) 0 88 rl rl 1))
+                   (fused (enc/x-vfma-rm b 184 rl 0 rcx disp))
+                   (t (enc/x-vfp-rr (enc/x-vfp-rm b 0 89 1 0 rcx disp) 0 88 rl rl 1)))))
+        (emit-gemv-muls-off b1 (cdr its) base-disp fused))))
+
+  ;; Emit one phase (`rax + src-disp`, `[rcx + y-off + coff*4]`) of 4-phase YMM xcorr.
+  (def- emit-xcorr4x4-phase ((b enc/X64Buf) (its (list GemvItem)) (use-ymm bool)
+                             (src-disp i64) (y-off i64) (fused bool)) -> enc/X64Buf
+    (let* ((rax (ops/SCR-G0))
+           (b1 (if use-ymm
+                 (enc/x-vbroadcastss256-rm b 0 rax src-disp)
+                 (enc/x-vbroadcastss-rm b 0 rax src-disp))))
+      (emit-gemv-muls-off b1 its y-off fused)))
+
+  ;; Try emitting 4-phase aligned YMM xcorr/GEMV loop (`s0..s3` splatted from `src[4*vn+0..3]`, 4 shifted `y` regions).
+  (def- try-emit-xcorr4x4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
+                               (vn str) (n i64) (body (list ir/Stmt))
+                               (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
+    (if (or (fx< n 2) (fx< (len body) 12))
+      nil
+      (let* ((p0 (match-splat4-let vn 0 (nth 0 body)))
+             (p1 (match-splat4-let vn 1 (nth 1 body)))
+             (p2 (match-splat4-let vn 2 (nth 2 body)))
+             (p3 (match-splat4-let vn 3 (nth 3 body)))
+             (src-rn (cdr p0)))
+        (if (or (equal (car p0) "") (equal (car p1) "") (equal (car p2) "") (equal (car p3) "")
+                (not (equal (cdr p1) src-rn)) (not (equal (cdr p2) src-rn)) (not (equal (cdr p3) src-rn)))
+          nil
+          (let ((src-off (slab-f32-off p src-rn)))
+            (if (fx< src-off 0)
+              nil
+              (if-some (gr (parse-xcorr4x4-groups env vn (car p0) (car p1) (car p2) (car p3)
+                                                  (cdr (cdr (cdr (cdr body)))) "" "" "" "" nil -1 nil nil))
+                (let* ((ys (car gr)) (steps (cdr gr))
+                       (o0 (slab-f32-off p (nth 0 ys))) (o1 (slab-f32-off p (nth 1 ys)))
+                       (o2 (slab-f32-off p (nth 2 ys))) (o3 (slab-f32-off p (nth 3 ys))))
+                  (if (or (fx< o0 0) (fx< o1 0) (fx< o2 0) (fx< o3 0))
+                    nil
+                    (let* ((g0 (car steps)) (inv (GemvStep-inv g0)) (fused (GemvStep-fused g0))
+                           (its (pair-gemv-items steps nil))
+                           (use-ymm (has-ymm-pair-p its))
+                           (rbx (enc/RBX)) (rax (ops/SCR-G0)) (rcx (ops/SCR-G1))
+                           (rdx (ops/SCR-G2)) (rdi (enc/RDI))
+                           ;; `rcx = rbx + inv * 4` (shared base for all 4 shifted `y` regions!)
+                           (b0 (match inv
+                                 ((ir/IConst c) (enc/x-lea-rm b rcx rbx (fx* c 4)))
+                                 (_ (let* ((ba (eval-ix-fn b inv rdi))
+                                           (bb (enc/x-movsxd ba rdx rdi)))
+                                      (enc/x-lea-rsib bb rcx rbx rdx 4 0)))))
+                           (b1 (enc/x-alu-rr (enc/x-lea-rm b0 rax rbx src-off) 6 0 rdi rdi))
+                           (b2 (emit-pack-pairs b1 its))
+                           (lt-p (enc/buf-new-lbl b2)) (l-top (car lt-p)) (b3 (cdr lt-p))
+                           (b4 (enc/buf-def-lbl b3 l-top))
+                           (b5 (emit-xcorr4x4-phase b4 its use-ymm 0 o0 fused))
+                           (b6 (emit-xcorr4x4-phase b5 its use-ymm 4 o1 fused))
+                           (b7 (emit-xcorr4x4-phase b6 its use-ymm 8 o2 fused))
+                           (b8 (emit-xcorr4x4-phase b7 its use-ymm 12 o3 fused))
+                           (b9 (enc/x-alu-ri (enc/x-alu-ri b8 0 1 rax 16) 0 1 rcx 16))
+                           (b10 (enc/x-alu-ri b9 0 0 rdi 1))
+                           (b11 (enc/x-jcc (enc/x-alu-ri b10 7 0 rdi n) (enc/CC-L) l-top)))
+                      (emit-unpack-pairs b11 its))))
+                nil)))))))
+
   ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV loop or hoisted-pointer `TF32x4` dot loop;
   ;; returns `nil` if not matched. `eval-ix-fn` evaluates a loop-invariant `IExpr` into GPR `EV-G1` (`RDI`).
   (def try-emit-gemv-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
@@ -366,8 +485,10 @@
       bd
       (if-some (bx (try-emit-xcorr4-for b p env vn n body eval-ix-fn))
         bx
-        (if (or (fx< n 2) (null body) (null (cdr body)))
-          nil
+        (if-some (b4 (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn))
+          b4
+          (if (or (fx< n 2) (null body) (null (cdr body)))
+            nil
       (match (car body)
         ((ir/SLet xnm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) src-rn (ir/IVar vn2))))
          (if (not (equal vn2 vn))
@@ -385,6 +506,7 @@
                      nil
                      (let* ((its (pair-gemv-items steps nil))
                             (use-ymm (has-ymm-pair-p its))
+                            (unroll2 (and (fx>= n 4) (fx= (fxand n 1) 0)))
                             (rbx (enc/RBX)) (rax (ops/SCR-G0)) (rcx (ops/SCR-G1))
                             (rdx (ops/SCR-G2)) (rdi (enc/RDI))
                             ;; Compute `rcx = rbx + w_off + inv * 4` ONCE before the loop!
@@ -403,10 +525,17 @@
                                   (enc/x-vbroadcastss256-rm b4 0 rax 0)
                                   (enc/x-vbroadcastss-rm b4 0 rax 0)))
                             (b6 (emit-gemv-muls b5 its fused))
-                            (b7 (enc/x-alu-ri b6 0 1 rax 4))
-                            (b8 (if (fx= stride 0) b7 (enc/x-alu-ri b7 0 1 rcx (fx* stride 4))))
-                            (b9 (enc/x-alu-ri b8 0 0 rdi 1))
+                            (b7 (if unroll2
+                                  (let* ((ba (if use-ymm
+                                               (enc/x-vbroadcastss256-rm b6 0 rax 4)
+                                               (enc/x-vbroadcastss-rm b6 0 rax 4)))
+                                         (bb (emit-gemv-muls-off ba its (fx* stride 4) fused)))
+                                    (enc/x-alu-ri bb 0 1 rax 8))
+                                  (enc/x-alu-ri b6 0 1 rax 4)))
+                            (b8 (if (fx= stride 0) b7
+                                  (enc/x-alu-ri b7 0 1 rcx (fx* stride (if unroll2 8 4)))))
+                            (b9 (enc/x-alu-ri b8 0 0 rdi (if unroll2 2 1)))
                             (b10 (enc/x-jcc (enc/x-alu-ri b9 7 0 rdi n) (enc/CC-L) l-top)))
                        (emit-unpack-pairs b10 its))))
                  nil)))))
-        (_ nil)))))))
+        (_ nil))))))))
