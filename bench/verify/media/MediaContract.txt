@@ -741,3 +741,118 @@ theorem p16_vp8_enc_final_caps_safe (w h part0_len part1_len max_out : Int)
       padded = payload + payload % 2 ∧
       padded % 2 = 0 ∧
       12 + 8 + padded ≤ max_out
+
+theorem p17_anim_dims_u14 (cw ch mw mh mpx : Int)
+    (hcw0 : -1152921504606846976 ≤ cw) (hcw1 : cw < 1152921504606846976)
+    (hch0 : -1152921504606846976 ≤ ch) (hch1 : ch < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mw) (hmw1 : mw < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ mh) (hmh1 : mh < 1152921504606846976)
+    (hmpx0 : -1152921504606846976 ≤ mpx) (hmpx1 : mpx < 1152921504606846976) :
+    webp_anim_enc_geom_anim_dims_ok_p (AVal.int cw) (AVal.int ch) (AVal.int mw) (AVal.int mh) (AVal.int mpx) = aTrue →
+      1 ≤ cw ∧ cw ≤ 16383 ∧ 1 ≤ ch ∧ ch ≤ 16383 ∧ cw * ch ≤ mpx
+
+theorem p17_anim_rect_in_bounds (cw ch x y w h : Int)
+    (hcw0 : -1152921504606846976 ≤ cw) (hcw1 : cw < 1152921504606846976)
+    (hch0 : -1152921504606846976 ≤ ch) (hch1 : ch < 1152921504606846976)
+    (hx0 : -1152921504606846976 ≤ x) (hx1 : x < 1152921504606846976)
+    (hy0 : -1152921504606846976 ≤ y) (hy1 : y < 1152921504606846976)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976) :
+    webp_anim_enc_geom_anim_rect_ok_p_typed cw ch x y w h = true →
+      0 ≤ x ∧ 0 ≤ y ∧ 1 ≤ w ∧ 1 ≤ h ∧ x + w ≤ cw ∧ y + h ≤ ch ∧ x % 2 = 0 ∧ y % 2 = 0
+
+theorem p17_anim_duration_u24 (dur : Int)
+    (hd0 : -1152921504606846976 ≤ dur) (hd1 : dur < 1152921504606846976) :
+    webp_anim_enc_geom_anim_duration_ok_p_typed dur = true →
+      0 ≤ dur ∧ dur ≤ 16777215
+
+theorem p17_anim_budget_monotone (idx mf cpx fpx mcpx cbytes fbytes mob cdur dur : Int)
+    (hi0 : -1152921504606846976 ≤ idx) (hi1 : idx < 1152921504606846976)
+    (hmf0 : -1152921504606846976 ≤ mf) (hmf1 : mf < 1152921504606846976)
+    (hcp0 : -1152921504606846976 ≤ cpx) (hcp1 : cpx < 1152921504606846976)
+    (hfp0 : -1152921504606846976 ≤ fpx) (hfp1 : fpx < 1152921504606846976)
+    (hmc0 : -1152921504606846976 ≤ mcpx) (hmc1 : mcpx < 1152921504606846976)
+    (hcb0 : -1152921504606846976 ≤ cbytes) (hcb1 : cbytes < 1152921504606846976)
+    (hfb0 : -1152921504606846976 ≤ fbytes) (hfb1 : fbytes < 1152921504606846976)
+    (hmo0 : -1152921504606846976 ≤ mob) (hmo1 : mob < 1152921504606846976)
+    (hcd0 : -1152921504606846976 ≤ cdur) (hcd1 : cdur < 1152921504606846976)
+    (hd0 : -1152921504606846976 ≤ dur) (hd1 : dur < 1152921504606846976) :
+    webp_anim_enc_geom_anim_frame_budget_ok_p_typed idx mf cpx fpx mcpx cbytes fbytes mob = true →
+    webp_anim_enc_geom_anim_cum_dur_ok_p_typed cdur dur = true →
+      idx + 1 ≤ mf ∧ cpx + fpx ≤ mcpx ∧ cbytes + fbytes ≤ mob ∧ cdur + dur ≤ 2147483647
+
+theorem p17_anim_riff_chunk_even (payload : Int)
+    (hp0 : 0 ≤ payload) (hp1 : payload ≤ 67108864) :
+    webp_anim_enc_geom_anim_riff_chunk_size_typed payload = 8 + payload + payload % 2 ∧
+    webp_anim_enc_geom_anim_riff_chunk_size_typed payload % 2 = 0
+
+theorem p18_icc_seq_range (seq cnt : Int)
+    (hs0 : -1152921504606846976 ≤ seq) (hs1 : seq < 1152921504606846976)
+    (hc0 : -1152921504606846976 ≤ cnt) (hc1 : cnt < 1152921504606846976) :
+    media_meta_geom_meta_icc_seq_ok_p_typed seq cnt = true →
+      1 ≤ seq ∧ seq ≤ cnt ∧ cnt ≤ 255
+
+theorem p18_icc_total_bounded (total seg max_icc : Int)
+    (ht0 : -1152921504606846976 ≤ total) (ht1 : total < 1152921504606846976)
+    (hs0 : -1152921504606846976 ≤ seg) (hs1 : seg < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ max_icc) (hm1 : max_icc < 1152921504606846976) :
+    media_meta_geom_meta_icc_total_ok_p_typed total seg max_icc = true →
+      0 ≤ total + seg ∧ total + seg ≤ max_icc ∧ max_icc ≤ 16777216
+
+theorem p18_meta_chunk_len_bounded (plen max_b : Int)
+    (hp0 : -1152921504606846976 ≤ plen) (hp1 : plen < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ max_b) (hm1 : max_b < 1152921504606846976) :
+    media_meta_geom_meta_chunk_len_ok_p_typed plen max_b = true →
+      0 ≤ plen ∧ plen ≤ max_b ∧ max_b ≤ 16777216
+
+theorem p18_jpeg_seg_u16 (plen hlen : Int)
+    (hp0 : -1152921504606846976 ≤ plen) (hp1 : plen < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ hlen) (hh1 : hlen < 1152921504606846976) :
+    media_meta_geom_meta_jpeg_seg_len_ok_p_typed plen hlen = true →
+      0 ≤ plen ∧ 2 + hlen + plen ≤ 65535
+
+theorem p19_roi_contained (iw ih rx ry rw rh : Int)
+    (hiw0 : -1152921504606846976 ≤ iw) (hiw1 : iw < 1152921504606846976)
+    (hih0 : -1152921504606846976 ≤ ih) (hih1 : ih < 1152921504606846976)
+    (hrx0 : -1152921504606846976 ≤ rx) (hrx1 : rx < 1152921504606846976)
+    (hry0 : -1152921504606846976 ≤ ry) (hry1 : ry < 1152921504606846976)
+    (hrw0 : -1152921504606846976 ≤ rw) (hrw1 : rw < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ rh) (hrh1 : rh < 1152921504606846976) :
+    media_tile_geom_roi_valid_p_typed iw ih rx ry rw rh = true →
+      0 ≤ rx ∧ 0 ≤ ry ∧ 1 ≤ rw ∧ 1 ≤ rh ∧ rx + rw ≤ iw ∧ ry + rh ≤ ih
+
+theorem p19_roi_admit_bounds (rw rh bpp mpx mbytes : Int)
+    (hrw0 : -1152921504606846976 ≤ rw) (hrw1 : rw < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ rh) (hrh1 : rh < 1152921504606846976)
+    (hb0 : -1152921504606846976 ≤ bpp) (hb1 : bpp < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ mpx) (hmp1 : mpx < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ mbytes) (hmb1 : mbytes < 1152921504606846976) :
+    media_tile_geom_roi_admit_p (AVal.int rw) (AVal.int rh) (AVal.int bpp) (AVal.int mpx) (AVal.int mbytes) = aTrue →
+      rw * rh ≤ mpx ∧ rw * rh * bpp ≤ mbytes
+
+theorem p19_roi_pixel_offset_in_bounds (rw rh bpp x y : Int)
+    (hrw0 : -1152921504606846976 ≤ rw) (hrw1 : rw < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ rh) (hrh1 : rh < 1152921504606846976)
+    (hb0 : -1152921504606846976 ≤ bpp) (hb1 : bpp < 1152921504606846976)
+    (hx0 : -1152921504606846976 ≤ x) (hx1 : x < 1152921504606846976)
+    (hy0 : -1152921504606846976 ≤ y) (hy1 : y < 1152921504606846976) :
+    media_tile_geom_roi_pixel_offset_ok_p_typed rw rh bpp x y = true →
+      0 ≤ (y * rw + x) * bpp ∧ (y * rw + x) * bpp + bpp ≤ rw * rh * bpp
+
+theorem p19_strip_height_progress (ih y sh : Int)
+    (hih0 : 1 ≤ ih) (hih1 : ih ≤ 32768)
+    (hy0 : 0 ≤ y) (hy1 : y < ih)
+    (hsh0 : 1 ≤ sh) (hsh1 : sh ≤ 1024) :
+    let h := media_tile_geom_strip_height_for_typed ih y sh
+    1 ≤ h ∧ h ≤ sh ∧ y + h ≤ ih
+
+theorem p19_tile_work_mem_caps (iw sbpp scnt mv mwb : Int)
+    (hiw0 : -1152921504606846976 ≤ iw) (hiw1 : iw < 1152921504606846976)
+    (hsb0 : -1152921504606846976 ≤ sbpp) (hsb1 : sbpp < 1152921504606846976)
+    (hsc0 : -1152921504606846976 ≤ scnt) (hsc1 : scnt < 1152921504606846976)
+    (hmv0 : -1152921504606846976 ≤ mv) (hmv1 : mv < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mwb) (hmw1 : mwb < 1152921504606846976) :
+    (media_tile_geom_tile_png_work_mem_ok_p_typed iw sbpp scnt mwb = true →
+      2 * (iw * sbpp + 1) + scnt * 64 + 262144 ≤ mwb) ∧
+    (media_tile_geom_tile_jpeg_work_mem_ok_p_typed iw mv mwb = true →
+      (iw + 32) * 12 * (8 * mv + 4) + 393216 ≤ mwb)

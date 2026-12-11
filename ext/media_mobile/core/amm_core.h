@@ -46,6 +46,9 @@ typedef uint32_t AmmContainerFormat;
 #define AMM_FMT_WEBP_LL            2U
 #define AMM_FMT_WEBP_VP8           3U
 #define AMM_FMT_JPEG               4U
+#define AMM_FMT_GIF                5U
+#define AMM_FMT_BMP                6U
+#define AMM_FMT_WEBP_ANIM          7U
 
 /* Caller-supplied decode/encode admission limits (struct_size must equal sizeof(AmmLimits)). */
 typedef struct AmmLimits {
@@ -73,11 +76,44 @@ typedef struct AmmImage {
     uint8_t  orientation_applied;
 } AmmImage;
 
+/* Header-only container probe descriptor (initialize with amm_probe_init; AMM_PROFILE=1). */
+typedef struct AmmProbe {
+    uint32_t struct_size;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint8_t  channels;
+    uint8_t  bit_depth;
+    uint8_t  interlaced;
+    uint8_t  progressive;
+    uint8_t  orientation;
+} AmmProbe;
+
+/* Extracted container metadata (initialize with amm_meta_init; release with amm_meta_free; AMM_PROFILE=1). */
+typedef struct AmmMeta {
+    uint32_t struct_size;
+    uint8_t *icc_data;
+    size_t   icc_len;
+    uint8_t *exif_data;
+    size_t   exif_len;
+    uint8_t *xmp_data;
+    size_t   xmp_len;
+} AmmMeta;
+
 /* Returns the frozen ABI version (1). */
 uint32_t amm_abi_version(void);
 
 /* Zero-initializes img and sets img->struct_size = sizeof(AmmImage). */
 void amm_image_init(AmmImage *img);
+
+/* Zero-initializes out and sets out->struct_size = sizeof(AmmProbe). */
+void amm_probe_init(AmmProbe *out);
+
+/* Zero-initializes out and sets out->struct_size = sizeof(AmmMeta). */
+void amm_meta_init(AmmMeta *out);
+
+/* Frees non-NULL metadata buffers and resets meta via amm_meta_init. Idempotent and safe after amm_shutdown. */
+void amm_meta_free(AmmMeta *meta);
 
 /* Returns default native limits (16384x16384, 16 MP, 64 MiB raster, 64 frames, 64 MiB I/O, auto_orient=1). */
 AmmLimits amm_limits_default(void);
@@ -99,6 +135,16 @@ AmmError amm_camera_nv21_grade(const uint8_t *nv21, size_t nv21_len, uint32_t sr
                                uint32_t y_stride, uint32_t uv_stride, uint32_t dst_w, uint32_t dst_h,
                                uint32_t preset_id, uint32_t frame_seed, uint8_t *out_rgba, size_t out_cap);
 
+/* Probes container headers without decoding full pixel buffers (AMM_PROFILE=1; disabled stub in AMM_PROFILE=0). */
+AmmError amm_probe(const uint8_t *data, size_t len, AmmProbe *out);
+
+/* Decodes a stored-orientation region-of-interest [rx..rx+rw) x [ry..ry+rh) (AMM_PROFILE=1; disabled stub in AMM_PROFILE=0). */
+AmmError amm_decode_region(const uint8_t *data, size_t len, uint32_t rx, uint32_t ry,
+                           uint32_t rw, uint32_t rh, const AmmLimits *limits, AmmImage *out);
+
+/* Extracts raw ICC, normalized TIFF EXIF, and NUL-free UTF-8 XMP metadata (AMM_PROFILE=1; disabled stub in AMM_PROFILE=0). */
+AmmError amm_extract_meta(const uint8_t *data, size_t len, AmmMeta *out);
+
 /* Returns thread-local UTF-8 diagnostic string for the most recent error on the calling thread. */
 const char *amm_last_error(void);
 
@@ -111,8 +157,9 @@ void amm_image_free(AmmImage *img);
 /* Frees a buffer returned by amm_encode. Safe on NULL. */
 void amm_buffer_free(uint8_t *buf);
 
-/* Host allocator callback invoked by lib/media_ffi_*_native.aln. */
+/* Host allocator callbacks invoked by lib/media_ffi_*_native.aln. */
 void *amm_host_alloc(void *vctx, int64_t nbytes);
+void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes);
 
 #ifdef AMM_TESTING
 /* Deterministic test hooks for lifecycle, startup-failure, and trap-sentinel stress testing. */

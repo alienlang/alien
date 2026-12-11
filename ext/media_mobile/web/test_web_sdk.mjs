@@ -25,6 +25,9 @@ import {
   AMM_FMT_WEBP_LL,
   AMM_FMT_WEBP_VP8,
   AMM_FMT_JPEG,
+  AMM_FMT_GIF,
+  AMM_FMT_BMP,
+  AMM_FMT_WEBP_ANIM,
   AlienMediaError,
   AlienMediaWasm,
   defaultWasmLimits,
@@ -59,6 +62,9 @@ const INDEPENDENT_FULL_EXPORTS = [
   ...INDEPENDENT_DECODE_EXPORTS,
   'amm_wasm_encode',
   'amm_wasm_camera_grade',
+  'amm_wasm_probe',
+  'amm_wasm_decode_region',
+  'amm_wasm_extract_meta',
 ];
 
 const distDir = process.argv[2] || 'ext/media_mobile/web/dist';
@@ -777,6 +783,181 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
 
   fullSdk.dispose();
 }
+
+// =========================================================================
+// 4. Wave 12 raw Wasm + JS bridge tests: probe, decodeRegion, extractMeta
+//    (0 imports, 20/25 exports, overlap rejection, OOB trap, exact-fit, size-discovery!)
+// =========================================================================
+{
+  const decW12 = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
+  assert.throws(
+    () => decW12.probe(pngFixture),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_PROFILE_DISABLED,
+  );
+  assert.throws(
+    () => decW12.decodeRegion(pngFixture, 0, 0, 2, 2),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_PROFILE_DISABLED,
+  );
+  assert.throws(
+    () => decW12.extractMeta(jpegOri6),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_PROFILE_DISABLED,
+  );
+  decW12.dispose();
+
+  const w12 = new AlienMediaWasm(fullBytes, { expectedProfile: 1 });
+  // 4a. probe() across PNG, JPEG (EXIF ori=6), WebP-LL, WebP-VP8
+  const pPng = w12.probe(pngFixture);
+  assert.equal(pPng.format, AMM_FMT_PNG);
+  assert.equal(pPng.width, W);
+  assert.equal(pPng.height, H);
+  assert.equal(pPng.channels, 4);
+  assert.equal(pPng.bitDepth, 8);
+  assert.equal(pPng.interlaced, false);
+  assert.equal(pPng.progressive, false);
+  assert.equal(pPng.orientation, 1);
+
+  const pJpg = w12.probe(jpegOri6);
+  assert.equal(pJpg.format, AMM_FMT_JPEG);
+  assert.equal(pJpg.width, W);
+  assert.equal(pJpg.height, H);
+  assert.equal(pJpg.channels, 3);
+  assert.equal(pJpg.bitDepth, 8);
+  assert.equal(pJpg.progressive, false);
+  assert.equal(pJpg.orientation, 6);
+
+  const pWll = w12.probe(webpLlFixture);
+  assert.equal(pWll.format, AMM_FMT_WEBP_LL);
+  assert.equal(pWll.width, W);
+  assert.equal(pWll.height, H);
+
+  const pVp8 = w12.probe(webpVp8Fixture);
+  assert.equal(pVp8.format, AMM_FMT_WEBP_VP8);
+  assert.equal(pVp8.width, W);
+  assert.equal(pVp8.height, H);
+  assert.equal(pVp8.channels, 3);
+
+  // 4b. decodeRegion() exact pixel match vs full decode slice
+  const roiPng = w12.decodeRegion(pngFixture, 2, 1, 5, 3);
+  assert.equal(roiPng.width, 5);
+  assert.equal(roiPng.height, 3);
+  assert.equal(roiPng.channels, 4);
+  assert.equal(roiPng.orientation, 1);
+  assert.equal(roiPng.orientationApplied, false);
+  for (let y = 0; y < 3; y++) {
+    for (let x = 0; x < 5; x++) {
+      const srcOff = ((y + 1) * W + (x + 2)) * 4;
+      const dstOff = (y * 5 + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        assert.equal(roiPng.pixels[dstOff + c], rgbaPixels[srcOff + c]);
+      }
+    }
+  }
+
+  // 4c. extractMeta() on JPEG with EXIF and PNG without metadata
+  const mJpg = w12.extractMeta(jpegOri6);
+  assert.equal(mJpg.icc, null);
+  assert.ok(mJpg.exif instanceof Uint8Array && mJpg.exif.length >= 26);
+  assert.equal(mJpg.exif[0], 0x49); // 'I'
+  assert.equal(mJpg.exif[1], 0x49); // 'I'
+  assert.equal(mJpg.exif[2], 0x2a);
+  assert.equal(mJpg.xmp, null);
+
+  const mPng = w12.extractMeta(pngFixture);
+  assert.equal(mPng.icc, null);
+  assert.equal(mPng.exif, null);
+  assert.equal(mPng.xmp, null);
+
+  // 4d. JS bridge automatic size-discovery retry when outCap is tiny (4 bytes)
+  const tinyOut = new AlienMediaWasm(fullBytes, { expectedProfile: 1, inCap: 65536, outCap: 4 });
+  const roiRetry = tinyOut.decodeRegion(pngFixture, 2, 1, 5, 3);
+  assert.deepEqual(roiRetry.pixels, roiPng.pixels);
+  const metaRetry = tinyOut.extractMeta(jpegOri6);
+  assert.deepEqual(metaRetry.exif, mJpg.exif);
+  tinyOut.dispose();
+  w12.dispose();
+
+  // 4e. Raw Wasm32 Wave 12 exports: overlap rejection, exact-fit, size-discovery (0 writes to out_ptr), OOB trap
+  const rawW12 = new WebAssembly.Instance(new WebAssembly.Module(fullBytes), {});
+  const e = rawW12.exports;
+  assert.equal(e.alien_lib_init(), 0);
+  const inPtr = Number(e.alien_wasm_alloc(65536)) >>> 0;
+  const outPtr = Number(e.alien_wasm_alloc(65536)) >>> 0;
+  const meta8Ptr = Number(e.alien_wasm_alloc(32)) >>> 0;
+  new Uint8Array(e.memory.buffer, inPtr, pngFixture.length).set(pngFixture);
+
+  // Overlap rejection: out_meta8 overlaps in_ptr
+  assert.equal(
+    e.amm_wasm_probe(inPtr, BigInt(pngFixture.length), inPtr),
+    BigInt(-AMM_ERR_INVALID_ARG),
+  );
+  assert.equal(
+    e.amm_wasm_decode_region(inPtr, BigInt(pngFixture.length), 0n, 0n, 2n, 2n, outPtr, 64n, outPtr),
+    BigInt(-AMM_ERR_INVALID_ARG),
+  );
+  assert.equal(
+    e.amm_wasm_extract_meta(inPtr, BigInt(pngFixture.length), outPtr, 64n, outPtr),
+    BigInt(-AMM_ERR_INVALID_ARG),
+  );
+
+  // Size-discovery & exact-fit for amm_wasm_decode_region (2x2 RGBA = 16 B)
+  new Uint8Array(e.memory.buffer, outPtr, 32).fill(0xaa);
+  assert.equal(
+    e.amm_wasm_decode_region(inPtr, BigInt(pngFixture.length), 0n, 0n, 2n, 2n, outPtr, 15n, meta8Ptr),
+    BigInt(-AMM_ERR_LIMIT_EXCEEDED),
+  );
+  {
+    const dv = new DataView(e.memory.buffer, meta8Ptr, 32);
+    assert.equal(dv.getUint32(0, true), 2);
+    assert.equal(dv.getUint32(4, true), 2);
+    assert.equal(dv.getUint32(24, true), 16);
+    assert.ok(
+      new Uint8Array(e.memory.buffer, outPtr, 32).every((b) => b === 0xaa),
+      'decode_region -LIMIT_EXCEEDED must perform zero writes to out_ptr',
+    );
+  }
+  assert.equal(
+    e.amm_wasm_decode_region(inPtr, BigInt(pngFixture.length), 0n, 0n, 2n, 2n, outPtr, 16n, meta8Ptr),
+    1n,
+    'decode_region exact-fit (out_cap == 16) must succeed',
+  );
+
+  // Size-discovery & exact-fit for amm_wasm_extract_meta on jpegOri6
+  new Uint8Array(e.memory.buffer, inPtr, jpegOri6.length).set(jpegOri6);
+  new Uint8Array(e.memory.buffer, outPtr, 64).fill(0xbb);
+  const exifNeed = mJpg.exif.length;
+  assert.equal(
+    e.amm_wasm_extract_meta(inPtr, BigInt(jpegOri6.length), outPtr, BigInt(exifNeed - 1), meta8Ptr),
+    BigInt(-AMM_ERR_LIMIT_EXCEEDED),
+  );
+  {
+    const dv = new DataView(e.memory.buffer, meta8Ptr, 16);
+    assert.equal(dv.getUint32(0, true), 0);
+    assert.equal(dv.getUint32(4, true), exifNeed);
+    assert.equal(dv.getUint32(8, true), 0);
+    assert.equal(dv.getUint32(12, true), exifNeed);
+    assert.ok(
+      new Uint8Array(e.memory.buffer, outPtr, 64).every((b) => b === 0xbb),
+      'extract_meta -LIMIT_EXCEEDED must perform zero writes to out_ptr',
+    );
+  }
+  assert.equal(
+    e.amm_wasm_extract_meta(inPtr, BigInt(jpegOri6.length), outPtr, BigInt(exifNeed), meta8Ptr),
+    1n,
+    'extract_meta exact-fit must succeed',
+  );
+
+  // Live OOB trap (0n sentinel) on all 3 Wave 12 exports
+  const oobPtr = e.memory.buffer.byteLength - 1;
+  assert.equal(e.amm_wasm_probe(oobPtr, 2n, meta8Ptr), 0n);
+  assert.equal(e.amm_wasm_decode_region(oobPtr, 2n, 0n, 0n, 1n, 1n, outPtr, 64n, meta8Ptr), 0n);
+  assert.equal(e.amm_wasm_extract_meta(oobPtr, 2n, outPtr, 64n, meta8Ptr), 0n);
+}
+
+// Verify frozen format constants 1..7
+assert.deepEqual(
+  [AMM_FMT_PNG, AMM_FMT_WEBP_LL, AMM_FMT_WEBP_VP8, AMM_FMT_JPEG, AMM_FMT_GIF, AMM_FMT_BMP, AMM_FMT_WEBP_ANIM],
+  [1, 2, 3, 4, 5, 6, 7],
+);
 
 if (process.platform !== 'darwin') {
   console.log('[SKIP] Mobile Safari iOS Simulator: macOS/Xcode simulator tools unavailable');
