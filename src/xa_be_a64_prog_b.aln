@@ -2799,10 +2799,11 @@
     (cons (list 'v-eor dst dst 4))
     (cons (list 'v-eor dst dst 7))))
 
-;; Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
-;; 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+;; Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+;; 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
 (def- xa-a64md-crc32-ieee-ir (lbl)
   (let* ((a0 (->> (list (list 'lbl lbl))
+               (cons '(cmp-i 2 64)) (cons '(bcond "lo" ".La_crc_short"))
                (cons '(ldr-q 0 1 0)) (cons '(ldr-q 1 1 16)) (cons '(ldr-q 2 1 32)) (cons '(ldr-q 3 1 48))
                (cons '(mvn-r 0 0)) (cons '(ubfm 0 0 0 31)) (cons '(fmov-dx 4 0)) (cons '(v-eor 0 0 4))
                (cons '(add-i 1 1 64)) (cons '(sub-i 2 2 64)) (cons '(cmp-i 2 64)) (cons '(bcond "lo" ".La_crc_f4"))))
@@ -2813,7 +2814,13 @@
                  (cons '(bcond "hs" ".La_crc_lp64")) (cons '(lbl ".La_crc_f4")))
                6 6259578832 3433693342))
          (a4 (xa-a64md-crc-fold-reg (xa-a64md-crc-fold-reg (xa-a64md-crc-fold-reg a3 0 1 6) 1 2 6) 2 3 6))
-         (a5 (->> (cons '(lbl ".La_crc_lp16") a4)
+         (a4s (xa-a64md-load-q
+                (->> a4 (cons '(b ".La_crc_lp16")) (cons '(lbl ".La_crc_short"))
+                  (cons '(ldr-q 3 1 0)) (cons '(mvn-r 0 0)) (cons '(ubfm 0 0 0 31))
+                  (cons '(fmov-dx 4 0)) (cons '(v-eor 3 3 4))
+                  (cons '(add-i 1 1 16)) (cons '(sub-i 2 2 16)))
+                6 6259578832 3433693342))
+         (a5 (->> (cons '(lbl ".La_crc_lp16") a4s)
                (cons '(cmp-i 2 16)) (cons '(bcond "lo" ".La_crc_red"))
                (cons '(v-pmull 4 3 6)) (cons '(v-pmull2 7 3 6)) (cons '(ldr-q 16 1 0))
                (cons '(v-eor 3 4 7)) (cons '(v-eor 3 3 16))
