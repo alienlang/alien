@@ -348,7 +348,7 @@
           (let* ((so (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7)))
                  (s1 (fx- fsz so))
                  (s2 (fx- fsz (fx+ so 8))))
-            (if (and (fx> s2 0) (fx= (fxand s1 7) 0))
+            (if (and (fx>= so 0) (fx> s2 0) (fx= (fxand s1 7) 0))
               (xa-dwa-ffi-scan-saves s off fnlen p1 fsz
                 (fxor gmask (fxor (fxshl 1 (fx- rt 19)) (fxshl 1 (fx- rt2 19)))) fmask
                 (cons (cons p1 (cons rt2 s2)) (cons (cons p1 (cons rt s1)) acc)))
@@ -357,7 +357,7 @@
           (let* ((so (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7)))
                  (s1 (fx- fsz so))
                  (s2 (fx- fsz (fx+ so 8))))
-            (if (and (fx> s2 0) (fx= (fxand s1 7) 0))
+            (if (and (fx>= so 0) (fx> s2 0) (fx= (fxand s1 7) 0))
               (xa-dwa-ffi-scan-saves s off fnlen p1 fsz gmask
                 (fxor fmask (fxor (fxshl 1 (fx- rt 8)) (fxshl 1 (fx- rt2 8))))
                 (cons (cons p1 (cons (fx+ 64 rt2) s2)) (cons (cons p1 (cons (fx+ 64 rt) s1)) acc)))
@@ -452,9 +452,13 @@
             (let* ((p1 (fx+ p0 4))
                    (o0 (xa-dwc-uleb fsz (cons 14 (xa-dwc-emit-advance (fxshr p1 2) nil))))
                    (r1 (xa-dwa-ffi-emit-saves saves p1 o0))
-                   (r2 (xa-dwa-ffi-emit-loads loads (car r1) (cdr r1)))
                    (p-end (fx+ add-p 4)))
-              (xa-dwc-uleb 0 (cons 14 (xa-dwc-emit-advance (fxshr (fx- p-end (car r2)) 2) (cdr r2)))))))))))
+              (if (fx< (car (car loads)) (car r1))
+                nil
+                (let ((r2 (xa-dwa-ffi-emit-loads loads (car r1) (cdr r1))))
+                  (if (fx< p-end (car r2))
+                    nil
+                    (xa-dwc-uleb 0 (cons 14 (xa-dwc-emit-advance (fxshr (fx- p-end (car r2)) 2) (cdr r2))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; `-g` AArch64 static ELF: link hook and compiler entry point
