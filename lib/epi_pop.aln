@@ -73,13 +73,14 @@
   (def- el-newton ((w f64-vec) (n i64) (l f64) (h f64) (x f64) (k i64)) -> f64
     (if (or (fx= k 0) (not (f64< l h))) (f64- x 0.0)
       (let* ((sd (el-sum-d w x 0 n 0.0 0.0)) (s (pair2-a sd)) (d (pair2-b sd)))
-        (if (or (not (e/epi-finite? s)) (not (e/epi-finite? d)) (not (f64> s 0.0)) (not (f64> d 0.0)))
+        (if (or (not (f64= (f64- s s) 0.0)) (not (f64= (f64- d d) 0.0)) (not (f64> s 0.0)) (not (f64> d 0.0)))
           (el-newton w n l h (f64+ l (f64* 0.5 (f64- h l))) (fx- k 1))
           (let* ((l1 (if (f64> s 1.0) (f64- x 0.0) (f64- l 0.0)))
                  (h1 (if (f64< s 1.0) (f64- x 0.0) (f64- h 0.0)))
                  (step (f64* (m/log s) (f64/ s d))) (nx (f64+ x step))
-                 (ax (oc/absf x)) (ref (if (f64> ax 1.0) ax 1.0)))
-            (if (or (f64= s 1.0) (not (f64> (oc/absf step) (f64* 1e-14 ref)))) (f64- nx 0.0)
+                 (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (ref (if (f64> ax 1.0) ax 1.0))
+                 (ast (if (f64< step 0.0) (f64- 0.0 step) step)))
+            (if (or (f64= s 1.0) (not (f64> ast (f64* 1e-15 ref)))) (f64- nx 0.0)
               (let ((nxt (if (and (f64> nx l1) (f64< nx h1)) nx (f64+ l1 (f64* 0.5 (f64- h1 l1))))))
                 (el-newton w n l1 h1 nxt (fx- k 1)))))))))
 
@@ -90,21 +91,27 @@
         ((f64> s 1.0) (el-solve-loop w n mid hi (fx- left 1)))
         (t (el-solve-loop w n lo mid (fx- left 1))))))
 
-  ;; Accelerates Euler-Lotka root bisection via safeguarded log-Newton + certified dyadic fast-forward (bit-exact).
+  ;; Certifies (ab, bb) straddles the Euler-Lotka root and runs exact fast-forwarded bisection (returns NaN on miss).
+  (def- el-try-bracket ((w f64-vec) (n i64) (lo f64) (hi f64) (left i64) (ab f64) (bb f64)) -> f64
+    (if (and (f64> ab lo) (f64< bb hi) (f64< ab bb)
+             (f64> (el-sum w ab 0 n 0.0 0.0) 1.0) (f64< (el-sum w bb 0 n 0.0 0.0) 1.0))
+      (let* ((br (ff-bisect-el lo hi ab bb left)) (rem (f64->int (tri3-c br))))
+        (el-solve-loop w n (tri3-a br) (tri3-b br) (if (fixnump rem) rem left)))
+      (f64/ 0.0 0.0)))
+
+  ;; Accelerates Euler-Lotka root bisection via safeguarded log-Newton + tight certified dyadic fast-forward (bit-exact).
   (def- el-solve ((w f64-vec) (n i64) (lo f64) (hi f64) (left i64)) -> f64
     (let ((span (f64- hi lo)))
-      (if (or (not (f64> span 1e-12)) (not (e/epi-finite? span))) (el-solve-loop w n lo hi left)
+      (if (or (not (f64> span 1e-12)) (not (f64= (f64- span span) 0.0))) (el-solve-loop w n lo hi left)
         (let* ((x0 (f64+ lo (f64/ span (f64 (if (fx> n 4) (fx/ n 2) 2)))))
                (xe (el-newton w n lo hi x0 10))
-               (ax (oc/absf xe)) (ref (if (f64> ax 1.0) ax 1.0))
-               (eps0 (f64* 1e-14 ref)) (eps1 (f64* 1e-14 span))
-               (eps (if (f64> eps0 eps1) eps0 eps1))
-               (ab (f64- xe eps)) (bb (f64+ xe eps)))
-          (if (and (f64> ab lo) (f64< bb hi) (f64< ab bb)
-                   (f64> (el-sum w ab 0 n 0.0 0.0) 1.0) (f64< (el-sum w bb 0 n 0.0 0.0) 1.0))
-            (let* ((br (ff-bisect-el lo hi ab bb left)) (rem (f64->int (tri3-c br))))
-              (el-solve-loop w n (tri3-a br) (tri3-b br) (if (fixnump rem) rem left)))
-            (el-solve-loop w n lo hi left))))))
+               (ax (if (f64< xe 0.0) (f64- 0.0 xe) xe)) (ref (if (f64> ax 1.0) ax 1.0))
+               (e1a (f64* 8e-16 ref)) (e1b (f64* 8e-16 span)) (e1 (if (f64> e1a e1b) e1a e1b))
+               (r1 (el-try-bracket w n lo hi left (f64- xe e1) (f64+ xe e1))))
+          (if (f64= (f64- r1 r1) 0.0) r1
+            (let* ((e2a (f64* 1e-14 ref)) (e2b (f64* 1e-14 span)) (e2 (if (f64> e2a e2b) e2a e2b))
+                   (r2 (el-try-bracket w n lo hi left (f64- xe e2) (f64+ xe e2))))
+              (if (f64= (f64- r2 r2) 0.0) r2 (el-solve-loop w n lo hi left))))))))
 
   ;; Direct compensated R0 on the ordinary path preserves exact arithmetic at replacement.
   ;; If survivorship becomes subnormal, the log lanes preserve even contributions from very large fertility.
@@ -123,8 +130,8 @@
 
   ;; Log-sum-exp with an unreachable-age sentinel.
   (def- log-add ((a f64) (b f64)) -> f64
-    (let ((mx (oc/maxf a b)) (mn (oc/minf a b)))
-      (if (not (e/epi-finite? mx)) mx (f64+ mx (m/log (f64+ 1.0 (m/exp (f64- mn mx))))))))
+    (let ((mx (if (f64> a b) a b)) (mn (if (f64< a b) a b)))
+      (if (not (f64= (f64- mx mx) 0.0)) mx (f64+ mx (m/log (f64+ 1.0 (m/exp (f64- mn mx))))))))
 
   ;; Backward reproductive-value recurrence reusing cached log(f) and log(p) lanes.
   (def- left-logs ((lf f64-vec) (lp f64-vec) (x f64) (j i64) (n i64) (next f64) (out !f64-vec)) -> f64-vec
@@ -135,7 +142,9 @@
 
   ;; Offset by the largest log lane before exponentiating the eigenvector.
   (def- max-lane ((v f64-vec) (j i64) (n i64) (mx f64)) -> f64
-    (if (fx= j n) mx (max-lane v (fx+ j 1) n (oc/maxf mx (f64-vec-ref v j)))))
+    (if (fx= j n) mx
+      (let ((x (f64-vec-ref v j)))
+        (max-lane v (fx+ j 1) n (if (f64> x mx) x mx)))))
 
   ;; Converts a max-scaled eigenvector to linear coordinates, with optional right-vector normalization.
   (def- vector-exp ((v f64-vec) (off f64) (j i64) (n i64) (out !f64-vec)) -> f64-vec
