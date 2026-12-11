@@ -1,0 +1,357 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/x509_crl_test.aln -- RFC 5280 CRL v1/v2 parser, verifier, OpenSSL 3.5.9 interop & hostile DER fuzzing
+;;;
+;;; Verifies pure `--caps none --strict-types` lib/x509_crl.aln against:
+;;; 1. Self-contained Ed25519 CA + revoked/unrevoked certificates (empty CRL, multi-entry CRL, reason codes, PEM).
+;;; 2. RFC 5280 Section 5 negative cases: tampered signature, outer/inner sigAlg mismatch, explicit v1 INTEGER 0,
+;;;    empty revokedCertificates SEQUENCE, unknown critical CRL & entry extensions, duplicate serial, delta CRL
+;;;    rejection, indirect CRL rejection, expired/not-yet-valid CRL, issuer DN mismatch, missing cRLSign KeyUsage,
+;;;    IDP onlyContainsUserCerts / onlyContainsCACerts scope enforcement.
+;;; 3. Live OpenSSL 3.5.9 `openssl ca -gencrl` & `openssl crl -verify` bidirectional interop (RSA-2048, ECDSA P-256,
+;;;    Ed25519, ML-DSA-65).
+;;; 4. Hostile DER truncation and single-byte mutation fuzzing (zero crashes, fail-closed Results).
+
+(import result :as r)
+(import crypto :as crypto)
+(import x509 :as x509)
+(import x509_ext :as xext)
+(import x509_crl :as crl)
+
+;; Check boolean condition and accumulate pass/fail count.
+
+;; Unwrap Ok or abort the test with diagnostic e.
+(def- (must a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+(def- chk ((ok bool) (msg str) (cnt i64)) -> i64 !io
+  (if ok
+    (fx+ cnt 1)
+    (progn (print-err (cat "FAIL x509_crl_test: " msg)) (error msg) cnt)))
+
+;; Flip byte at index idx in s.
+(def- flip-byte ((s str) (idx i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) 255)) (sub s (fx+ idx 1) (len s))))
+
+;; Encode canonical DER length octets.
+(def- dlen ((n i64)) -> str
+  (cond
+    ((fx< n 128) (bytes-byte n))
+    ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+    (t (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))))
+
+;; Wrap DER tag + length + body.
+(def- dwrap ((tag i64) (body str)) -> str (cat (bytes-byte tag) (dlen (len body)) body))
+
+;; Decode hex fixture string.
+(def- hx ((s str)) -> str (must (crypto/hex-decode s)))
+
+;; Typed test PKI bundle holding CA seed, CA variants, and leaf certificates.
+(struct TestPki (seed str) (ca xext/X509Cert) (nocrl xext/X509Cert) (other xext/X509Cert)
+                (l1 xext/X509Cert) (l2 xext/X509Cert))
+
+;; Build a synthetic Ed25519 CA cert (with cRLSign) and two leaf certs (serial 1001 and 1002).
+(def- build-test-pki () -> TestPki
+  (let* ((ca-seed (crypto/sha256 "x509-crl-test-ca-seed"))
+         (ca-pub (must (crypto/ed25519-public-key ca-seed)))
+         (ca-dn (list (cons "O" "Alien") (cons "CN" "Test CRL Root CA")))
+         (ca-priv (x509/PrivEd25519 ca-seed ca-pub))
+         (ca-spec (x509/make-certbuildspec 1 ca-dn ca-dn 1700000000 1900000000 t t 1
+                    (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign))
+                    nil nil nil nil nil (crypto/sha256 ca-pub) nil nil nil))
+         (ca-der (must (x509/x509-build-cert ca-spec (xext/PkEd25519 ca-pub) ca-priv)))
+         (ca-cert (must (x509/x509-parse-der ca-der)))
+         ;; CA without cRLSign KeyUsage
+         (nocrl-spec (x509/make-certbuildspec 2 ca-dn ca-dn 1700000000 1900000000 t t 1
+                       (xext/ku-key-cert-sign) nil nil nil nil nil (crypto/sha256 ca-pub) nil nil nil))
+         (nocrl-cert (must (x509/x509-parse-der
+                                 (must (x509/x509-build-cert nocrl-spec (xext/PkEd25519 ca-pub) ca-priv)))))
+         ;; Different CA
+         (other-seed (crypto/sha256 "x509-crl-other-ca"))
+         (other-pub (must (crypto/ed25519-public-key other-seed)))
+         (other-dn (list (cons "O" "Alien") (cons "CN" "Other CA")))
+         (other-priv (x509/PrivEd25519 other-seed other-pub))
+         (other-spec (x509/make-certbuildspec 3 other-dn other-dn 1700000000 1900000000 t t 1
+                       (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign))
+                       nil nil nil nil nil nil nil nil nil))
+         (other-cert (must (x509/x509-parse-der
+                                 (must (x509/x509-build-cert other-spec (xext/PkEd25519 other-pub) other-priv)))))
+         ;; Leaf certs 1001 (revoked) and 1002 (good)
+         (l1-pub (must (crypto/ed25519-public-key (crypto/sha256 "leaf1"))))
+         (l2-pub (must (crypto/ed25519-public-key (crypto/sha256 "leaf2"))))
+         (l1-spec (x509/make-certbuildspec 1001 (list (cons "CN" "revoked.example")) ca-dn 1700000000 1900000000
+                    nil nil 0 (xext/ku-digital-signature) (list (xext/oid-eku-server-auth))
+                    (list "revoked.example") nil nil nil nil nil nil nil))
+         (l2-spec (x509/make-certbuildspec 1002 (list (cons "CN" "good.example")) ca-dn 1700000000 1900000000
+                    nil nil 0 (xext/ku-digital-signature) (list (xext/oid-eku-server-auth))
+                    (list "good.example") nil nil nil nil nil nil nil))
+         (l1-cert (must (x509/x509-parse-der
+                              (must (x509/x509-build-cert l1-spec (xext/PkEd25519 l1-pub) ca-priv)))))
+         (l2-cert (must (x509/x509-parse-der
+                              (must (x509/x509-build-cert l2-spec (xext/PkEd25519 l2-pub) ca-priv))))))
+    (make-testpki ca-seed ca-cert nocrl-cert other-cert l1-cert l2-cert)))
+
+;; Build a synthetic Ed25519-signed CRL with custom raw TBS fields for structural edge-case testing.
+(def- build-custom-crl ((ed-seed str) (tbs str) (outer-alg str)) -> str
+  (let ((sig (must (crypto/ed25519-sign ed-seed tbs))))
+    (dwrap 48 (cat tbs outer-alg (dwrap 3 (cat (bytes-byte 0) sig))))))
+
+;; Test core CRL build, parse, PEM round-trip, revocation status, and RFC 5280 negative rules.
+(def- run-unit-tests ((n0 i64)) -> i64 !io
+  (let* ((pki (build-test-pki))
+         (ca-seed (testpki-seed pki))
+         (ca-cert (testpki-ca pki))
+         (nocrl-cert (testpki-nocrl pki))
+         (other-cert (testpki-other pki))
+         (l1-cert (testpki-l1 pki))
+         (l2-cert (testpki-l2 pki))
+         (der1 (must (crl/x509-crl-build-ed25519 ca-cert ca-seed 7 1750000000 1760000000
+                           (list (cons 1001 (cons 1749000000 1)) (cons 99999999999999999999 (cons 1749500000 4))))))
+         (pem1 (must (crl/x509-crl-to-pem der1)))
+         (c1 (must (crl/x509-crl-parse-der der1)))
+         (c1p (must (crl/x509-crl-parse-pem pem1)))
+         (opts-ok (crl/x509-crl-verify-opts 1755000000))
+         (n (chk (and (fx= (crl/x509crl-version c1) 2)
+                      (crl/x509crl-has-crl-number? c1) (= (crl/x509crl-crl-number c1) 7)
+                      (fx= (len (crl/x509crl-entries c1)) 2)
+                      (equal (crl/x509crl-raw-der c1) (crl/x509crl-raw-der c1p)))
+                 "CRL build/parse/PEM round-trip" n0))
+         ;; Good & revoked checks
+         (st1 (must (crl/x509-crl-check-cert c1 l1-cert ca-cert opts-ok)))
+         (st2 (must (crl/x509-crl-check-cert c1 l2-cert ca-cert opts-ok)))
+         (n (chk (match st1
+                   ((crl/CrlRevoked e)
+                    (and (= (crl/crlentry-serial e) 1001) (fx= (crl/crlentry-reason e) 1)
+                         (equal (crl/x509-crl-reason-name (crl/crlentry-reason e)) "keyCompromise")))
+                   (_ nil))
+                 "revoked leaf 1001 detected with keyCompromise reason" n))
+         (n (chk (match st2 ((crl/CrlGood) t) (_ nil)) "unrevoked leaf 1002 is CrlGood" n))
+         ;; BigInt serial lookup
+         (big-hit (crl/x509-crl-lookup-serial c1 99999999999999999999))
+         (n (chk (and (not (null big-hit)) (fx= (crl/crlentry-reason big-hit) 4))
+                 "BigInt serial lookup succeeds" n))
+         ;; Empty CRL (no revokedCertificates SEQUENCE)
+         (der-empty (must (crl/x509-crl-build-ed25519 ca-cert ca-seed 8 1750000000 1760000000 nil)))
+         (ce (must (crl/x509-crl-parse-der der-empty)))
+         (n (chk (and (null (crl/x509crl-entries ce))
+                      (r/ok-p (crl/x509-crl-verify ce ca-cert opts-ok)))
+                 "empty CRL verifies cleanly" n))
+         ;; Negative checks: tampered sig, expired, not-yet-valid, missing cRLSign, wrong issuer
+         (c1-bad-sig (must (crl/x509-crl-parse-der (flip-byte der1 (fx- (len der1) 1)))))
+         (n (chk (r/err-p (crl/x509-crl-verify c1-bad-sig ca-cert opts-ok)) "tampered signature rejected" n))
+         (n (chk (r/err-p (crl/x509-crl-verify c1 ca-cert (crl/x509-crl-verify-opts 1749999999)))
+                 "not-yet-valid CRL rejected" n))
+         (n (chk (r/err-p (crl/x509-crl-verify c1 ca-cert (crl/x509-crl-verify-opts 1760000000)))
+                 "expired CRL rejected at exact nextUpdate boundary" n))
+         (n (chk (r/err-p (crl/x509-crl-verify c1 nocrl-cert opts-ok)) "issuer without cRLSign rejected" n))
+         (n (chk (r/err-p (crl/x509-crl-verify c1 other-cert opts-ok)) "wrong issuer DN rejected" n))
+         ;; Structural RFC 5280 negatives
+         (ed-alg (dwrap 48 (dwrap 6 (hx "2b6570"))))
+         (ec-alg (dwrap 48 (dwrap 6 (hx "2a8648ce3d040302"))))
+         (iss-der (xext/x509name-raw-der (xext/x509cert-subject ca-cert)))
+         (t-this (dwrap 23 "250615000000Z"))
+         (t-next (dwrap 23 "251015000000Z"))
+         ;; 1. Outer vs inner sigAlg mismatch
+         (tbs-m (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next)))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-m ec-alg)))
+                 "outer/inner sigAlg mismatch rejected" n))
+         ;; 2. Explicit v1 version INTEGER 0 forbidden in DER
+         (tbs-v0 (dwrap 48 (cat (dwrap 2 (bytes-byte 0)) ed-alg iss-der t-this t-next)))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-v0 ed-alg)))
+                 "explicit v1 INTEGER 0 rejected" n))
+         ;; 3. Empty revokedCertificates SEQUENCE forbidden by RFC 5280 §5.1.2.6
+         (tbs-erec (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next (dwrap 48 ""))))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-erec ed-alg)))
+                 "empty revokedCertificates SEQUENCE rejected" n))
+         ;; 4. Unknown critical CRL extension rejected
+         (unk-crit (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d63"))
+                                                       (dwrap 1 (bytes-byte 255))
+                                                       (dwrap 4 "xx"))))))
+         (tbs-uc (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next unk-crit)))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-uc ed-alg)))
+                 "unknown critical CRL extension rejected" n))
+         ;; 5. Delta CRL detected and rejected by default
+         (delta-ext (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1b"))
+                                                        (dwrap 1 (bytes-byte 255))
+                                                        (dwrap 4 (dwrap 2 (bytes-byte 5))))))))
+         (tbs-dl (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next delta-ext)))
+         (cdl (must (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-dl ed-alg))))
+         (n (chk (and (crl/x509crl-is-delta? cdl) (= (crl/x509crl-delta-base-number cdl) 5)
+                      (r/err-p (crl/x509-crl-verify cdl ca-cert opts-ok)))
+                 "delta CRL detected & rejected unless allow-delta" n))
+         ;; 6. Indirect CRL IDP rejected
+         (idp-ind (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1c"))
+                                                      (dwrap 1 (bytes-byte 255))
+                                                      (dwrap 4 (dwrap 48 (dwrap 132 (bytes-byte 255)))))))))
+         (tbs-ind (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next idp-ind)))
+         (cind (must (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-ind ed-alg))))
+         (n (chk (and (crl/crlidp-indirect? (crl/x509crl-idp cind))
+                      (r/err-p (crl/x509-crl-verify cind ca-cert opts-ok)))
+                 "indirectCRL IDP detected & rejected" n))
+         ;; 7. IDP onlyContainsCACerts rejects end-entity check
+         (idp-ca (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1c"))
+                                                     (dwrap 1 (bytes-byte 255))
+                                                     (dwrap 4 (dwrap 48 (dwrap 130 (bytes-byte 255)))))))))
+         (tbs-idpca (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next idp-ca)))
+         (cidpca (must (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-idpca ed-alg))))
+         (n (chk (r/err-p (crl/x509-crl-check-cert cidpca l2-cert ca-cert opts-ok))
+                 "IDP onlyContainsCACerts rejects end-entity cert check" n))
+         ;; 8. Duplicate serial rejected
+         (dup-ent (dwrap 48 (cat (dwrap 2 (bytes-byte 42)) t-this)))
+         (tbs-dup (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next
+                                 (dwrap 48 (cat dup-ent dup-ent)))))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-dup ed-alg)))
+                 "duplicate revoked serial rejected" n))
+         ;; 9. Neon R1 seals: v3 leaf without BasicConstraints & KeyUsage rejected as CRL issuer
+         (bare-leaf (xext/make-x509cert 3 99 "63" (xext/x509cert-sig-alg ca-cert)
+                      (xext/x509cert-issuer ca-cert) (xext/x509cert-subject ca-cert)
+                      1700000000 1900000000 "2023" "2030"
+                      (xext/x509cert-spki ca-cert) (xext/x509cert-spki-der ca-cert)
+                      (xext/x509cert-tbs-der ca-cert) (xext/x509cert-sig-bytes ca-cert)
+                      (xext/x509cert-raw-der ca-cert) (xext/x509-empty-extensions)))
+         (n (chk (r/err-p (crl/x509-crl-verify c1 bare-leaf opts-ok))
+                 "Neon CRIT-1: v3 leaf omitting BasicConstraints & KeyUsage rejected as CRL issuer" n))
+         ;; 10. Neon HIGH-2: IDP onlySomeReasons & distributionPoint & mutually exclusive flags rejected
+         (idp-osr (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1c")) (dwrap 1 (bytes-byte 255))
+                                                      (dwrap 4 (dwrap 48 (dwrap 131 (cat (bytes-byte 0) (bytes-byte 64))))))))))
+         (cosr (must (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                       (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next idp-osr)) ed-alg))))
+         (n (chk (and (crl/crlidp-has-only-some-reasons? (crl/x509crl-idp cosr))
+                      (r/err-p (crl/x509-crl-verify cosr ca-cert opts-ok)))
+                 "Neon HIGH-2a: IDP onlySomeReasons partial-reason CRL rejected" n))
+         (idp-dp (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1c")) (dwrap 1 (bytes-byte 255))
+                                                     (dwrap 4 (dwrap 48 (dwrap 160 (dwrap 160 (dwrap 134 "http://a"))))))))))
+         (cdp (must (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                      (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next idp-dp)) ed-alg))))
+         (n (chk (and (crl/crlidp-has-dp? (crl/x509crl-idp cdp))
+                      (r/err-p (crl/x509-crl-verify cdp ca-cert opts-ok)))
+                 "Neon HIGH-2b: IDP distributionPoint partitioned CRL rejected" n))
+         (idp-both (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1c")) (dwrap 1 (bytes-byte 255))
+                                                       (dwrap 4 (dwrap 48 (cat (dwrap 129 (bytes-byte 255))
+                                                                               (dwrap 130 (bytes-byte 255))))))))))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                            (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next idp-both)) ed-alg)))
+                 "Neon HIGH-2c: IDP onlyUser+onlyCA mutually exclusive flags rejected" n))
+         ;; 11. Neon MED-3: pre-2050 GeneralizedTime in thisUpdate rejected per RFC 5280 §4.1.2.5
+         (tbs-gt (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der (dwrap 24 "20260101000000Z") t-next)))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed tbs-gt ed-alg)))
+                 "Neon MED-3: pre-2050 GeneralizedTime rejected" n))
+         ;; 12. Neon MED-4: delta CRL rejected unconditionally in x509-crl-check-cert & reason 8 forbidden in non-delta CRL
+         (opts-delta (crl/make-crlverifyopts 1755000000 t 2048 nil t))
+         (n (chk (r/err-p (crl/x509-crl-check-cert cdl l2-cert ca-cert opts-delta))
+                 "Neon MED-4a: delta CRL rejected unconditionally in x509-crl-check-cert" n))
+         (rem-ent (dwrap 48 (cat (dwrap 2 (bytes-byte 42)) t-this
+                                 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d15"))
+                                                          (dwrap 4 (dwrap 10 (bytes-byte 8)))))))))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                            (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next
+                                           (dwrap 48 rem-ent))) ed-alg)))
+                 "Neon MED-4b: removeFromCRL (reason 8) rejected in non-delta CRL" n))
+         ;; 13. Neon MED-5: AKI trailing garbage rejected & negative timestamp rejected in builder
+         (aki-bad (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d23"))
+                                                      (dwrap 4 (dwrap 48 (cat (dwrap 128 "abcd") (dwrap 2 (bytes-byte 1))))))))))
+         (n (chk (r/err-p (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                            (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next aki-bad)) ed-alg)))
+                 "Neon MED-5a: malformed trailing TLV in AKI rejected" n))
+         (n (chk (r/err-p (crl/x509-crl-build-ed25519 ca-cert ca-seed 1 -10 100 nil))
+                 "Neon MED-5b: negative timestamp rejected in CRL builder" n)))
+    n))
+
+;; Fuzz every prefix truncation and single-byte bit-flip of a valid DER CRL (must never crash; tampered must not verify).
+(def- fuzz-crl-loop ((der str) (ca xext/X509Cert) (opts crl/CrlVerifyOpts) (i i64) (n i64) (cnt i64)) -> i64 !io
+  (if (fx>= i n)
+    cnt
+    (let* ((tr (crl/x509-crl-parse-der (sub der 0 i)))
+           (fl (crl/x509-crl-parse-der (flip-byte der i)))
+           (ok-tr (r/err-p tr))
+           (ok-fl (match fl
+                    ((r/Err _) t)
+                    ((r/Ok c2) (r/err-p (crl/x509-crl-verify c2 ca opts)))))
+           (cnt2 (chk (and ok-tr ok-fl) (cat "fuzz byte " (str i)) cnt)))
+      (fuzz-crl-loop der ca opts (fx+ i 1) n cnt2))))
+
+;; Live OpenSSL 3.5.9 interop: generate RSA-2048, ECDSA P-256, Ed25519, and ML-DSA-65 CRLs via `openssl ca -gencrl`
+;; and verify Alien-built CRL with `openssl crl -verify`.
+(def- run-openssl-interop ((n0 i64)) -> i64 (!io !fs !exec)
+  (let* ((probe (sys-exec (list "/usr/bin/openssl" "version") ""))
+         (ossl (if (fx= (car probe) 0) "/usr/bin/openssl" "")))
+    (if (fx= (len ossl) 0)
+      (progn (print "[SKIP] x509_crl_test: openssl not found") n0)
+      (let* ((dir (cat "/tmp/xa_crl_interop_" (str (sys-time-ns))))
+             (sh-cmd (cat
+               "set -e; rm -rf " dir "; mkdir -p " dir "; cd " dir "\n"
+               "cat > ca.cnf <<'CNF'\n"
+               "[ca]\ndefault_ca = CA_default\n"
+               "[CA_default]\ndir = .\ndatabase = index.txt\ncrlnumber = crlnumber\n"
+               "default_md = default\ndefault_crl_days = 30\ncrl_extensions = crl_ext\npolicy = policy_any\n"
+               "[policy_any]\ncommonName = supplied\n"
+               "[crl_ext]\nauthorityKeyIdentifier = keyid:always\n"
+               "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = no\n"
+               "[dn]\nCN = OpenSSL Test CRL CA\n"
+               "[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
+               "CNF\n"
+               "for alg in rsa p256 ed25519 mldsa65; do\n"
+               "  rm -f index.txt crlnumber; touch index.txt; echo 01 > crlnumber\n"
+               "  case $alg in\n"
+               "    rsa) " ossl " genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out $alg.key 2>/dev/null; RMD='-sha256'; CMD='-md sha256' ;;\n"
+               "    p256) " ossl " genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out $alg.key 2>/dev/null; RMD='-sha256'; CMD='-md sha256' ;;\n"
+               "    ed25519) " ossl " genpkey -algorithm ED25519 -out $alg.key 2>/dev/null; RMD=''; CMD='' ;;\n"
+               "    mldsa65) " ossl " genpkey -algorithm ML-DSA-65 -out $alg.key 2>/dev/null; RMD=''; CMD='' ;;\n"
+               "  esac\n"
+               "  " ossl " req -new -x509 -key $alg.key -out $alg.crt -days 365 -config ca.cnf $RMD 2>/dev/null\n"
+               "  " ossl " genpkey -algorithm ED25519 -out $alg.leaf.key 2>/dev/null\n"
+               "  " ossl " req -new -key $alg.leaf.key -subj '/CN=rev.example' -out $alg.leaf.csr 2>/dev/null\n"
+               "  " ossl " x509 -req -in $alg.leaf.csr -CA $alg.crt -CAkey $alg.key -set_serial 0x1234 -out $alg.leaf.crt -days 30 $RMD 2>/dev/null\n"
+               "  " ossl " ca -config ca.cnf -cert $alg.crt -keyfile $alg.key -revoke $alg.leaf.crt -crl_reason keyCompromise $CMD 2>/dev/null\n"
+               "  " ossl " ca -config ca.cnf -cert $alg.crt -keyfile $alg.key -gencrl -out $alg.crl.pem $CMD 2>/dev/null\n"
+               "done\n"))
+             (ex (sys-exec (list "/bin/sh" "-c" sh-cmd) ""))
+             (n (chk (fx= (car ex) 0) (cat "openssl CRL gen failed: " (nth 2 ex)) n0))
+             (now-ex (sys-exec (list "/bin/date" "+%s") ""))
+             (now-raw (cadr now-ex))
+             (now-s (int (if (and (fx> (len now-raw) 0) (fx= (byte now-raw (fx- (len now-raw) 1)) 10))
+                           (sub now-raw 0 (fx- (len now-raw) 1))
+                           now-raw)))
+             (opts (crl/x509-crl-verify-opts (fx+ now-s 5)))
+             (n (verify-ossl-alg dir "rsa" opts n))
+             (n (verify-ossl-alg dir "p256" opts n))
+             (n (verify-ossl-alg dir "ed25519" opts n))
+             (n (verify-ossl-alg dir "mldsa65" opts n))
+             ;; Reverse direction: verify Alien-built Ed25519 CRL with `openssl crl -verify`
+             (pki (build-test-pki))
+             (ca-seed (testpki-seed pki))
+             (ca-cert (testpki-ca pki))
+             (alien-crl-pem (must (crl/x509-crl-to-pem
+                                        (must (crl/x509-crl-build-ed25519 ca-cert ca-seed 9
+                                                    (fx- now-s 60) (fx+ now-s 3600)
+                                                    (list (cons 1001 (cons (fx- now-s 120) 1))))))))
+             (_w1 (write-file (cat dir "/alien_ca.pem") (must (x509/x509-cert-to-pem (xext/x509cert-raw-der ca-cert)))))
+             (_w2 (write-file (cat dir "/alien.crl.pem") alien-crl-pem))
+             (vx (sys-exec (list ossl "crl" "-in" (cat dir "/alien.crl.pem")
+                                 "-CAfile" (cat dir "/alien_ca.pem") "-noout") ""))
+             (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+        (chk (and (fx= (car vx) 0) (fx>= (string-find (cat (cadr vx) (nth 2 vx)) "verify OK" 0) 0))
+             (cat "openssl crl -verify failed on Alien CRL: " (nth 2 vx)) n)))))
+
+;; Verify one OpenSSL-generated (CA, revoked leaf, CRL) triplet in Alien.
+(def- verify-ossl-alg ((dir str) (alg str) (opts crl/CrlVerifyOpts) (n0 i64)) -> i64 (!io !fs-ro)
+  (let* ((ca (must (x509/x509-parse-pem (read-file (cat dir "/" alg ".crt")))))
+         (lf (must (x509/x509-parse-pem (read-file (cat dir "/" alg ".leaf.crt")))))
+         (c (must (crl/x509-crl-parse-pem (read-file (cat dir "/" alg ".crl.pem")))))
+         (st (must (crl/x509-crl-check-cert c lf ca opts))))
+    (chk (match st
+           ((crl/CrlRevoked e) (and (= (crl/crlentry-serial e) 4660) (fx= (crl/crlentry-reason e) 1)))
+           (_ nil))
+         (cat "OpenSSL " alg " CRL verified & revoked serial 0x1234 keyCompromise") n0)))
+
+;; Entrypoint running unit, hostile DER fuzz, and live OpenSSL 3.5.9 CRL interop checks.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((n1 (run-unit-tests 0))
+         (pki (build-test-pki))
+         (ca-seed (testpki-seed pki))
+         (ca-cert (testpki-ca pki))
+         (der (must (crl/x509-crl-build-ed25519 ca-cert ca-seed 1 1750000000 1760000000
+                          (list (cons 1001 (cons 1749000000 1))))))
+         (n2 (fuzz-crl-loop der ca-cert (crl/x509-crl-verify-opts 1755000000) 0 (len der) n1))
+         (n3 (run-openssl-interop n2)))
+    (print (cat "PASS x509_crl_test checks=" (str n3)))
+    0))
