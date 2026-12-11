@@ -1205,6 +1205,10 @@
 (def xa-compile-air-a64-to-elf-packed (forms) (!jit !io !try)
   (xa-be-a64-compile-elf-packed forms))
 
+;; Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed AArch64 ELF64 binary with actor stash ops admitted.
+(def xa-compile-air-a64-to-elf-eval (forms) (!jit !io !try)
+  (xa-be-a64-compile-elf-eval forms))
+
 ;; Compile forms at `-O2` through the AIR AArch64 backend into a packed shaken AArch64 ELF64 binary.
 (def xa-compile-air-a64-to-elf-o2 (forms) (!jit !io !try)
   (xa-compile-air-a64-to-elf-full forms "all" t t t))
