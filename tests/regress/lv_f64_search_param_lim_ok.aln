@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; 2-wide f64 early-exit search vectorization with function-param limit, NaN, odd tail, and MIN_FIXNUM boundary.
+
+;; Search v1[j] + v2[j] < thr for j < n with function-param limit n.
+(def- find-lt-lim ((j i64) (v1 f64-vec) (v2 f64-vec) (n i64) (thr f64)) -> i64
+  (if (fx< j n)
+    (if (f64< (f64+ (f64-vec-ref v1 j) (f64-vec-ref v2 j)) thr)
+      j
+      (find-lt-lim (fx+ j 1) v1 v2 n thr))
+    -1))
+
+;; Search first index where NOT (v1[j] + v2[j] < thr) for j < n (exercises NaN early exit).
+(def- find-not-lt-lim ((j i64) (v1 f64-vec) (v2 f64-vec) (n i64) (thr f64)) -> i64
+  (if (fx< j n)
+    (if (f64< (f64+ (f64-vec-ref v1 j) (f64-vec-ref v2 j)) thr)
+      (find-not-lt-lim (fx+ j 1) v1 v2 n thr)
+      j)
+    -1))
+
+;; Verify exact parity across odd/even limits, NaN elements, and MIN_FIXNUM limit.
+(def main () -> i64
+  (let* ((nan (f64/ 0.0 0.0))
+         (v1 (f64-vec-make 21 1.0))
+         (v2 (f64-vec-make 21 1.0))
+         (v2a (f64-vec-set (f64-vec-set v2 15 nan) 19 -5.0))
+         (minfx (fx- -1152921504606846975 1))
+         (r1 (find-lt-lim 0 v1 v2a 21 0.0))
+         (r2 (find-lt-lim 0 v1 v2a 19 0.0))
+         (r3 (find-lt-lim 0 v1 v2a minfx 0.0))
+         (r4 (find-not-lt-lim 0 v1 v2a 21 5.0))
+         (r5 (find-not-lt-lim 0 v1 v2 21 nan)))
+    (if (and (fx= r1 19) (fx= r2 -1) (fx= r3 -1) (fx= r4 15) (fx= r5 0))
+      0
+      (error "lv_f64_search_param_lim_ok mismatch"))))
