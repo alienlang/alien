@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 46 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -48,6 +48,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -98,6 +101,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2635,16 +2649,24 @@ func xavA64CspBindMuts(form []any, e int64) []any {
 	}
 }
 
-// Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
-// diagnostic string when the dump cannot be produced.
+// Kernel exercising -O2 PTW cold range traps (`rt_err_i32_rng`, `rt_err_u8_rng`) and nogc `u8-vec-u16-at` under [A-CSP].
+// local
+func xavA64CspPtwRngSrc() string {
+	return alCat("(def noinl-id ((x i64)) -> i64 (if (fx= x 999999999) (fx+ x 1) x))\n", "(def i32-fill ((v !i32-vec) (i i64) (n i64) (b i64)) -> !i32-vec\n", "  (if (fx>= i n) v (i32-fill (i32-vec-set v i (fx- b (fx* i 17))) (fx+ i 1) n b)))\n", "(def u8-fill ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n", "  (if (fx>= i n) v (u8-fill (u8-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n", "(def main () -> i64\n", "  (let ((a (i32-fill (i32-vec-make 8 0) 0 8 (noinl-id 77)))\n", "        (u (u8-fill (u8-vec-make 8 0) 0 8 (noinl-id 7))))\n", "    (fx+ (i32-vec-ref a 0) (u8-vec-u16-at u 0))))\n", "(main)\n")
+}
+
+// Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 // !caps: (!fs !exec !try)
 func xavA64CspRealCases(comp string, td string) any {
-	fa := xavA64CspRealDump(comp, td, "a64_csp_real", xavA64CspRealSrc())
-	fb := xavA64CspRealDump(comp, td, "a64_csp_far", xavA64CspFarSrc())
+	fa := xavA64CspRealDump(comp, td, "a64_csp_real", xavA64CspRealSrc(), nil)
+	fb := xavA64CspRealDump(comp, td, "a64_csp_far", xavA64CspFarSrc(), nil)
+	fc := xavA64CspRealDump(comp, td, "a64_csp_ptw_rng", xavA64CspPtwRngSrc(), true)
 	if stringp(fa) {
 		return fa
 	} else if stringp(fb) {
 		return fb
+	} else if stringp(fc) {
+		return fc
 	} else {
 		pick := xavA64CspPickSite(nth(4, fa), 0)
 		pfar := xavA64CspPickFar(nth(4, fb), 0)
@@ -2655,7 +2677,7 @@ func xavA64CspRealCases(comp string, td string) any {
 		} else {
 			far := xavA64CspFarMuts(fb, pfar)
 			return []any{
-				alCons([]any{"a64-csp-real-pos", nil, fa}, nth(0, far)),
+				alCons([]any{"a64-csp-real-pos", nil, fa}, alCons([]any{"a64-csp-real-ptw-rng-o2", nil, fc}, nth(0, far))),
 				append(
 					xavA64CspSiteMuts(fa, pick),
 					append(xavA64CspCaptureMut(fa, pick), append(xavA64CspBindMuts(fa, nth(0, pick)), nth(1, far))),
@@ -2672,17 +2694,15 @@ func xavA64CspRealCases(comp string, td string) any {
 	}
 }
 
-// Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
+// Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td` (`o2` selects `-O2`), or a diagnostic.
 // local
 // !caps: (!fs !exec !try)
-func xavA64CspRealDump(comp string, td string, nm string, src string) any {
+func xavA64CspRealDump(comp string, td string, nm string, src string, o2 bool) any {
 	sp := xavPathJoin(td, alCat(nm, ".aln"))
 	dp := xavPathJoin(td, alCat(nm, ".a64dump"))
 	_w := writeFile(sp, src)
-	ok, msg := xavRunCmd(
-	[]any{comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp},
-	alCat("dump-a64 ", nm),
-)
+	fn := func() any { if alTruthy(o2) { return "xa-dump-air-a64-mir-o2-to" }; return "xa-dump-air-a64-mir-to" }()
+	ok, msg := xavRunCmd([]any{comp, "--call", fn, "--aln-file-arg", sp, "--arg", dp}, alCat("dump-a64 ", nm))
 	if (!alTruthy(ok)) {
 		return msg
 	} else {
