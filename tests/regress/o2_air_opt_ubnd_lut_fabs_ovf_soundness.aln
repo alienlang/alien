@@ -1,0 +1,149 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression pins for -O2 AIR optimizer passes:
+;; (1) 64-bit BigInt `imm-i` constants in `ubnd-fuse` (`xa-air-opt-l-ubnd-match-b2`) and `lut-bce` (`xa-air-opt-l-lut-idx-hi`),
+;; (2) exported Pattern B2 shadow-box `fabs` with exact `+0.0` tagging and paired companion verification,
+;; (3) negative and large `l.loadx`/`l.storex` displacement folding with mutable aliasing,
+;; (4) `ovf-CSE` non-commutative `l.sub.ovf` and BigInt overflow trap order, and
+;; (5) multi-value return-slot fact propagation across traps, mutual recursion, symbols, BigInts, and `strbuf`.
+
+;; BigInt constant `2^62` in a 2-inst upper-bound check block (previously crashed `-O2` in `xa-air-opt-l-ubnd-match-b2`).
+(def f-big-ubnd ((s str) (x i64)) -> i64
+  (let* ((u (u64 x))
+         (un (u64 (len s))))
+    (if (and (u64< u un) (u64< (u64+ u 4611686018427387904) un))
+      (byte s x)
+      0)))
+
+;; BigInt constant `2^62` inside a KnownBits LUT loop (previously crashed `-O2` in `xa-air-opt-l-lut-idx-hi`).
+(def f-big-lut ((s str) (tbl str) (x i64) (i i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= i lim)
+    acc
+    (let* ((w (bytes-u32-at s i))
+           (b0 (byte tbl (fxand w 7)))
+           (b1 (byte tbl (fxand (fxshr w 8) 7)))
+           (b2 (byte tbl (fxand (fxshr w 16) 7)))
+           (u (u64+ (u64 x) 4611686018427387904))
+           (extra (if (u64< u (u64 (len tbl))) 1 0)))
+      (f-big-lut s tbl x (fx+ i 4) lim (fx+ acc (fx+ b0 (fx+ b1 (fx+ b2 extra))))))))
+
+;; Exported 3-arm `fabs` loop exercising Pattern B2 shadow-box `+0.0` tagging and paired companion verification.
+(def fabs-max-sb-loop ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let* ((x (f64-vec-ref v i))
+           (a (cond ((f64< x 0.0) (f64- 0.0 x)) ((f64= x 0.0) 0.0) (t x))))
+      (fabs-max-sb-loop v (fx+ i 1) n (if (f64> a best) a best)))))
+
+;; Unordered `-NaN` escape on the FALSE arm of `f64>`: must preserve `-NaN` sign bit.
+(def- fabs-unordered-nan ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let* ((x (f64-vec-ref v i))
+           (a (cond ((f64< x 0.0) (f64- 0.0 x)) ((f64= x 0.0) 0.0) (t x))))
+      (fabs-unordered-nan v (fx+ i 1) n (if (f64> a best) best a)))))
+
+;; Multi-value recursive helper with trap arm.
+(def- mv-rec-trap ((k i64) (boom bool))
+  (cond
+    ((and boom (fx= k 1)) (error "mv-boom"))
+    ((fx> k 0) (mv-rec-trap (fx- k 1) boom))
+    (t (values (fx+ k 7) "hello"))))
+
+;; Mutually recursive multi-value pair with mixed slot-0 kind.
+(def- mv-mut-a ((n i64))
+  (if (fx<= n 0) (values 10 "ab") (mv-mut-b (fx- n 1))))
+
+;; Mutually recursive partner returning a non-fixnum string in slot 0.
+(def- mv-mut-b ((n i64))
+  (if (fx<= n 0) (values "not-fix" "cd") (mv-mut-a (fx- n 1))))
+
+;; Multi-value returning `t` and `nil` (verifies `imm-t` symbol fact).
+(def- mv-ret-t ((k i64))
+  (if (fx> k 0) (mv-ret-t (fx- k 1)) (values t nil)))
+
+;; Multi-value returning a BigInt above fixnum range in slot 0.
+(def- mv-ret-big ((k i64))
+  (if (fx> k 0) (mv-ret-big (fx- k 1)) (values (+ 1152921504606846975 10) "big")))
+
+;; Multi-value returning a mutable `!strbuf` in slot 0.
+(def- mv-ret-strbuf ((k i64))
+  (if (fx> k 0)
+    (mv-ret-strbuf (fx- k 1))
+    (let ((sb (strbuf-new 8)))
+      (values (strbuf-push-byte! sb 65) 1))))
+
+;; Negative displacement folding with mutable `f64-vec` aliasing.
+(def- disp-neg-fold ((v !f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((x0 (f64-vec-ref v i))
+           (x1 (f64-vec-ref v (fx- i 1)))
+           (x2 (f64-vec-ref v (fx- i 2)))
+           ((v1 !f64-vec) (f64-vec-set v (fx- i 1) (f64+ x0 x2)))
+           (after (f64-vec-ref v1 (fx- i 1))))
+      (disp-neg-fold v1 (fx+ i 1) n (f64+ acc (f64+ x1 after))))))
+
+;; Large displacement folding near the 4095-byte boundary (`510 * 8 + 11 = 4091`, `511 * 8 + 11 = 4099`).
+(def- disp-large-fold ((v !i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((a (i64-vec-ref v i))
+           (b (i64-vec-ref v (fx+ i 500)))
+           (c (i64-vec-ref v (fx+ i 510)))
+           (d (i64-vec-ref v (fx+ i 511)))
+           ((v1 !i64-vec) (i64-vec-set v (fx+ i 510) (fx+ a 1)))
+           (c2 (i64-vec-ref v1 (fx+ i 510))))
+      (disp-large-fold v1 (fx+ i 1) n (fx+ acc (fx+ b (fx+ c (fx+ d c2))))))))
+
+;; Mutated `!u8-vec` LUT inside a KnownBits-bounded loop.
+(def- lut-mut-u8 ((s str) (tbl !u8-vec) (i i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= i lim)
+    acc
+    (let* ((w (bytes-u32-at s i))
+           (k0 (fxand w 7))
+           (k1 (fxand (fxshr w 8) 7))
+           (k2 (fxand (fxshr w 16) 7))
+           (v0 (u8-vec-ref tbl k0))
+           ((tbl1 !u8-vec) (u8-vec-set tbl k0 (fxand (fx+ v0 1) 255)))
+           (v1 (u8-vec-ref tbl1 k1))
+           (v2 (u8-vec-ref tbl1 k2)))
+      (lut-mut-u8 s tbl1 (fx+ i 4) lim (fx+ acc (fx+ v0 (fx+ v1 v2)))))))
+
+;; Non-commutative `l.sub.ovf` and BigInt overflow arithmetic.
+(def- ovf-noncomm ((a any) (b any)) -> str
+  (let* ((d1 (- a b))
+         (d2 (- b a))
+         (d3 (- a b))
+         (s1 (+ a b))
+         (s2 (+ b a)))
+    (cat (str d1) "," (str d2) "," (str d3) "," (str s1) "," (str s2))))
+
+;; Entrypoint printing deterministic cross-mode checksum line.
+(def main () -> i64 (!io !try)
+  (let* ((r-ub (f-big-ubnd "abcdefgh" 3))
+         (r-lu (f-big-lut "abcd" "01234567" 1 0 4 0))
+         (v0 (f64-vec-make 2 -0.0))
+         (z0 (fabs-max-sb-loop v0 0 2 -1.0))
+         (r-z0 (if (f64> (f64/ 1.0 z0) 0.0) 1 0))
+         (v1 (f64-vec-set (f64-vec-make 3 -0.0) 1 -2.5))
+         (r-fb (fabs-max-sb-loop v1 0 3 -1.0))
+         (vn (f64-vec-set (f64-vec-make 2 1.0) 1 (bits->f64 18444492273895866369)))
+         (r-un (f64->bits (fabs-unordered-nan vn 0 2 0.0)))
+         (r-m1 (bind (a s) (mv-rec-trap 3 nil) (fx+ a (fx+ (len s) (byte s 1)))))
+         (r-m2 (let ((tr (xa-try (lambda () (bind (a s) (mv-rec-trap 3 t) (fx+ a (len s)))))))
+                 (if (eq (vec-ref tr 0) 'ok) "OK" "ERR")))
+         (r-m3 (let ((tr (xa-try (lambda () (bind (a s) (mv-mut-a 3) (fx+ a (len s)))))))
+                 (if (eq (vec-ref tr 0) 'ok) "OK" "ERR")))
+         (r-m4 (bind (a s) (mv-mut-a 2) (fx+ a (len s))))
+         (r-m5 (bind (a b) (mv-ret-t 2) (cat (if (symbolp a) "1" "0") (if (null b) "1" "0"))))
+         (r-m6 (bind (a s) (mv-ret-big 2) (cat (str (+ a 1)) ":" (str (len s)))))
+         (r-m7 (bind (sb n) (mv-ret-strbuf 2) (fx+ n (len (strbuf-to-str (strbuf-push-byte! sb 66))))))
+         (r-dn (disp-neg-fold (f64-vec-make 12 1.25) 2 10 0.0))
+         (r-dl (disp-large-fold (i64-vec-make 520 3) 0 5 0))
+         (r-lm (lut-mut-u8 "abcdefgh" (u8-vec-make 8 5) 0 8 0))
+         (r-ov (ovf-noncomm 1152921504606846975 10)))
+    (print (cat (str r-ub) "|" (str r-lu) "|" (str r-z0) "|" (str r-fb) "|" (str r-un)
+                "|" (str r-m1) "|" r-m2 "|" r-m3 "|" (str r-m4) "|" r-m5 "|" r-m6 "|" (str r-m7)
+                "|" (str r-dn) "|" (str r-dl) "|" (str r-lm) "|" r-ov)))
+  0)
+(main)
