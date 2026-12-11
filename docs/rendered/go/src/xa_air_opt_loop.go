@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2177,9 +2191,12 @@ func xaAirOptLoopLin1(a any, b any, lp any, iv any, fx any, d int64) any {
 // shifted left by 3); else nil.
 func xaAirOptLoopIdx(i any, lp any, iv any, fx any) any {
 	l := xaAirOptLoopLin(i, alSym("u"), lp, iv, fx, 0)
+	su := func() any { if alTruthy(alVecRef(iv, 2)) { return xaAirOptLoopIdxSarU(i, iv, fx) }; return nil }()
 	sa := xaAirOptLoopDefArgs(i, fx)
 	if (!(l == nil)) {
 		return []any{l, alSym("u"), nil}
+	} else if (!(su == nil)) {
+		return []any{su, alSym("u"), nil}
 	} else if (!(alTruthy(alVecRef(iv, 2)))) {
 		return nil
 	} else if (alEqual(xaAirOptLoopDefOp(i, fx), "l.sar") && alEqual(nth(1, sa), []any{alSym("imm-i"), 3})) {
@@ -2566,7 +2583,7 @@ func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk a
 	b0 := xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(alVecRef(dk, 3)), fx)
 	ml := xaAirOptLoopMat(alVecRef(iv, 4), lp, fx, am, alTail(b0), 0)
 	le := func() any { if (ml == nil) { return nil }; return xaAirOptLoopLeff(iv, alHead(ml), []any{nil, nil, alTail(ml)}, fx, nil) }()
-	if (le == nil) {
+	if ((le == nil) || alTruthy(xaAirOptLoopShortTripP(alHead(le), iv, fx, c))) {
 		return nil
 	} else {
 		lim := alHead(le)
@@ -3173,11 +3190,17 @@ func xaAirOptLoopSetRtP(rtn any) any {
 			alEqual(rtn, "rt_fbip_i32_vec_set") ||
 			alEqual(rtn, "rt_fbip_f32_vec_set") ||
 			alEqual(rtn, "rt_fbip_u8_vec_set") ||
+			alEqual(rtn, "rt_fbip_u8_vec_set_u16") ||
+			alEqual(rtn, "rt_fbip_u8_vec_set_u32") ||
+			alEqual(rtn, "rt_fbip_u8_vec_set_u56") ||
 			alEqual(rtn, "rt_b_i64_vec_set") ||
 			alEqual(rtn, "rt_b_f64_vec_set") ||
 			alEqual(rtn, "rt_b_i32_vec_set") ||
 			alEqual(rtn, "rt_b_f32_vec_set") ||
-			alEqual(rtn, "rt_b_u8_vec_set")))
+			alEqual(rtn, "rt_b_u8_vec_set") ||
+			alEqual(rtn, "rt_b_u8_vec_set_u16") ||
+			alEqual(rtn, "rt_b_u8_vec_set_u32") ||
+			alEqual(rtn, "rt_b_u8_vec_set_u56")))
 }
 
 // Arguments at parameter index `j` of the edges from the blocks `preds` into the block named `bname`, consed onto
