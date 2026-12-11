@@ -473,43 +473,284 @@
         (row-ycc-420-x8-u8 (put-ycc4-u8 d1 (fx+ doff 12) p2 p3) (fx+ doff 24)
                            py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab nxt nw4 cw w bv3 rv3 nb0 nb1 nr0 nr1))))
 
-  ;; Renders rows [y .. ye) for fast modes 0 (gray), 1 (4:4:4), or 2 (4:2:0, cw > 2) directly into affine !u8-vec dst.
+  ;; Builds a 12-entry i64-vec spec for u8-vec-macc-u8: (nl, cnt, c0..c3, st0..st3, bias, shift).
+  (def- make-macc-spec ((nl i64) (cnt i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)
+                        (st0 i64) (st1 i64) (st2 i64) (st3 i64) (bias i64) (sh i64)) -> i64-vec
+    (let* (((v0 !i64-vec) (i64-vec-make 12 0))
+           ((v1 !i64-vec) (i64-vec-set v0 0 nl))
+           ((v2 !i64-vec) (i64-vec-set v1 1 cnt))
+           ((v3 !i64-vec) (i64-vec-set v2 2 c0))
+           ((v4 !i64-vec) (i64-vec-set v3 3 c1))
+           ((v5 !i64-vec) (i64-vec-set v4 4 c2))
+           ((v6 !i64-vec) (i64-vec-set v5 5 c3))
+           ((v7 !i64-vec) (i64-vec-set v6 6 st0))
+           ((v8 !i64-vec) (i64-vec-set v7 7 st1))
+           ((v9 !i64-vec) (i64-vec-set v8 8 st2))
+           ((v10 !i64-vec) (i64-vec-set v9 9 st3))
+           ((v11 !i64-vec) (i64-vec-set v10 10 bias)))
+      (i64-vec-set v11 11 sh)))
+
+  ;; Updates 4-entry lane-offset table in-place for u8-vec-macc-u8.
+  (def- set-offs4! ((v !i64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !i64-vec
+    (let* (((v1 !i64-vec) (i64-vec-set v 0 o0))
+           ((v2 !i64-vec) (i64-vec-set v1 1 o1))
+           ((v3 !i64-vec) (i64-vec-set v2 2 o2)))
+      (i64-vec-set v3 3 o3)))
+
+  ;; Copies a contiguous i32-vec word slice [w0 .. w0+nw) into a byte u8-vec via native memcpy.
+  (def- i32-slice-to-u8 ((p i32-vec) (w0 i64) (nw i64)) -> u8-vec
+    (let* ((s (bytes-from-tvec p w0 nw))
+           ((u !u8-vec) (u8-vec-copy-str (u8-vec-make (fxshl nw 2) 0) 0 s)))
+      (ops/freeze-u8-local u)))
+
+  ;; R4 SIMD fancy h2v2 upsample for one chroma row (9:3:3:1 triangle filter + ch=2 interleave into scr[dst-off..]).
+  (def- upsample-chroma-420-r4! ((scr !u8-vec) (dst-off i64) (c-u8 u8-vec) (r0 i64) (r1 i64)
+                                 (cw i64) (o-ev &i64-vec) (o-od &i64-vec)
+                                 (sp-ev i64-vec) (sp-od i64-vec)) -> !u8-vec
+    (let* ((c00 (u8-vec-ref c-u8 r0))
+           (c10 (u8-vec-ref c-u8 r1))
+           (ev0 (fxshr (fx+ (fx+ (fx* c00 3) c10) 2) 2))
+           (cm1 (fx- cw 1))
+           (c0e (u8-vec-ref c-u8 (fx+ r0 cm1)))
+           (c1e (u8-vec-ref c-u8 (fx+ r1 cm1)))
+           (ode (fxshr (fx+ (fx+ (fx* c0e 12) (fxshl c1e 2)) 7) 4))
+           ((s1 !u8-vec) (u8-vec-set scr 0 ev0))
+           ((s2 !u8-vec) (u8-vec-macc-u8 s1 1 c-u8 c-u8 c-u8 c-u8 o-ev sp-ev))
+           ((s3 !u8-vec) (u8-vec-macc-u8 s2 cw c-u8 c-u8 c-u8 c-u8 o-od sp-od))
+           ((s4 !u8-vec) (u8-vec-set s3 (fx+ cw cm1) ode)))
+      (u8-vec-interleave s4 dst-off s4 0 cw 2 cw)))
+
+  ;; R4 SIMD 4:2:0 YCbCr->RGB row loop using pre-extracted strip planes and zero per-row allocations.
+  (def- render-ycc-420-r4-loop ((y-u8 u8-vec) (cb-u8 u8-vec) (cr-u8 u8-vec)
+                                (syb i64) (scbb i64) (scrb i64) (cw i64) (ch i64) (cy0 i64)
+                                (w i64) (drow i64) (y0 i64) (y i64) (ye i64) (doff i64)
+                                (dst !u8-vec) (scr !u8-vec) (o-ev !i64-vec) (o-od !i64-vec)
+                                (sp-ev i64-vec) (sp-od i64-vec)
+                                (sp-r i64-vec) (sp-g i64-vec) (sp-b i64-vec)) -> u8-vec
+    (if (fx>= y ye)
+      (ops/freeze-u8-local dst)
+      (let* ((cy (fxshr y 1))
+             (ny (cond
+                   ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
+                   ((fx< (fx+ cy 1) ch) (fx+ cy 1))
+                   (t cy)))
+             (yoff (fx* (fx- y y0) syb))
+             (cb0 (fx* (fx- cy cy0) scbb))
+             (cb1 (fx* (fx- ny cy0) scbb))
+             (cr0 (fx* (fx- cy cy0) scrb))
+             (cr1 (fx* (fx- ny cy0) scrb))
+             (cb-up (fxshl cw 1))
+             (cr-up (fxshl cw 2))
+             (r-off (fx* cw 6))
+             (g-off (fx+ r-off w))
+             (b-off (fx+ g-off w))
+             ((oe1 !i64-vec) (set-offs4! o-ev (fx+ cb0 1) (fx+ cb1 1) cb0 cb1))
+             ((oo1 !i64-vec) (set-offs4! o-od cb0 cb1 (fx+ cb0 1) (fx+ cb1 1)))
+             ((s1 !u8-vec) (upsample-chroma-420-r4! scr cb-up cb-u8 cb0 cb1 cw oe1 oo1 sp-ev sp-od))
+             ((oe2 !i64-vec) (set-offs4! oe1 (fx+ cr0 1) (fx+ cr1 1) cr0 cr1))
+             ((oo2 !i64-vec) (set-offs4! oo1 cr0 cr1 (fx+ cr0 1) (fx+ cr1 1)))
+             ((s2 !u8-vec) (upsample-chroma-420-r4! s1 cr-up cr-u8 cr0 cr1 cw oe2 oo2 sp-ev sp-od))
+             ((oe3 !i64-vec) (set-offs4! oe2 yoff yoff cr-up cr-up))
+             ((s3 !u8-vec) (u8-vec-macc-u8 s2 r-off y-u8 y-u8 s2 s2 oe3 sp-r))
+             ((oo3 !i64-vec) (set-offs4! oo2 yoff cb-up cr-up 0))
+             ((s4 !u8-vec) (u8-vec-macc-u8 s3 g-off y-u8 s3 s3 y-u8 oo3 sp-g))
+             ((s5 !u8-vec) (u8-vec-macc-u8 s4 b-off y-u8 s4 y-u8 y-u8 oo3 sp-b))
+             ((d1 !u8-vec) (u8-vec-interleave dst doff s5 r-off w 3 w)))
+        (render-ycc-420-r4-loop y-u8 cb-u8 cr-u8 syb scbb scrb cw ch cy0 w drow y0 (fx+ y 1) ye
+                                (fx+ doff drow) d1 s5 oe3 oo3 sp-ev sp-od sp-r sp-g sp-b))))
+
+  ;; R4 SIMD 4:4:4 YCbCr->RGB row loop using pre-extracted strip planes and zero per-row allocations.
+  (def- render-ycc-444-r4-loop ((y-u8 u8-vec) (cb-u8 u8-vec) (cr-u8 u8-vec)
+                                (syb i64) (scbb i64) (scrb i64)
+                                (w i64) (drow i64) (y0 i64) (y i64) (ye i64) (doff i64)
+                                (dst !u8-vec) (scr !u8-vec) (offs !i64-vec)
+                                (sp-r i64-vec) (sp-g i64-vec) (sp-b i64-vec)) -> u8-vec
+    (if (fx>= y ye)
+      (ops/freeze-u8-local dst)
+      (let* ((dy (fx- y y0))
+             (yoff (fx* dy syb))
+             (cboff (fx* dy scbb))
+             (croff (fx* dy scrb))
+             ((o1 !i64-vec) (set-offs4! offs yoff yoff croff croff))
+             ((s1 !u8-vec) (u8-vec-macc-u8 scr 0 y-u8 y-u8 cr-u8 cr-u8 o1 sp-r))
+             ((o2 !i64-vec) (set-offs4! o1 yoff cboff croff 0))
+             ((s2 !u8-vec) (u8-vec-macc-u8 s1 w y-u8 cb-u8 cr-u8 y-u8 o2 sp-g))
+             ((s3 !u8-vec) (u8-vec-macc-u8 s2 (fxshl w 1) y-u8 cb-u8 y-u8 y-u8 o2 sp-b))
+             ((d1 !u8-vec) (u8-vec-interleave dst doff s3 0 w 3 w)))
+        (render-ycc-444-r4-loop y-u8 cb-u8 cr-u8 syb scbb scrb w drow y0 (fx+ y 1) ye
+                                (fx+ doff drow) d1 s3 o2 sp-r sp-g sp-b))))
+
+  ;; Entry for R4 SIMD 4:4:4 YCbCr->RGB strip conversion (bit-exact with libjpeg-turbo).
+  (def- render-ycc-444-r4-strip ((py i32-vec) (pcb i32-vec) (pcr i32-vec)
+                                 (geom i64-vec) (ybases i64-vec)
+                                 (w i64) (drow i64) (y0 i64) (ye i64) (dst !u8-vec)) -> u8-vec
+    (let* ((sy4 (i64-vec-ref geom 0))
+           (scb4 (i64-vec-ref geom 5))
+           (scr4 (i64-vec-ref geom 10))
+           (nrows (fx- ye y0))
+           (y-u8 (i32-slice-to-u8 py (fx* (fx- y0 (i64-vec-ref ybases 0)) sy4) (fx* nrows sy4)))
+           (cb-u8 (i32-slice-to-u8 pcb (fx* (fx- y0 (i64-vec-ref ybases 1)) scb4) (fx* nrows scb4)))
+           (cr-u8 (i32-slice-to-u8 pcr (fx* (fx- y0 (i64-vec-ref ybases 2)) scr4) (fx* nrows scr4)))
+           (sp-r (make-macc-spec 4 w 32768 32768 45941 45940 1 1 1 1 -11728000 16))
+           (sp-g (make-macc-spec 3 w 32768 -11277 -23401 0 1 1 1 0 4455168 15))
+           (sp-b (make-macc-spec 2 w 32768 58065 0 0 1 1 0 0 -7415936 15))
+           ((scr !u8-vec) (u8-vec-make (fx* w 3) 0))
+           ((offs !i64-vec) (i64-vec-make 4 0)))
+      (render-ycc-444-r4-loop y-u8 cb-u8 cr-u8 (fxshl sy4 2) (fxshl scb4 2) (fxshl scr4 2)
+                              w drow y0 y0 ye 0 dst scr offs sp-r sp-g sp-b)))
+
+  ;; R4 SIMD fancy h2v1 upsample for one chroma row (3:1 horizontal filter + ch=2 interleave into scr[dst-off..]).
+  (def- upsample-chroma-422-r4! ((scr !u8-vec) (dst-off i64) (c-u8 u8-vec) (r0 i64)
+                                 (cw i64) (o-ev &i64-vec) (o-od &i64-vec)
+                                 (sp-ev i64-vec) (sp-od i64-vec)) -> !u8-vec
+    (let* ((cm1 (fx- cw 1))
+           ((s1 !u8-vec) (u8-vec-set scr 0 (u8-vec-ref c-u8 r0)))
+           ((s2 !u8-vec) (u8-vec-macc-u8 s1 1 c-u8 c-u8 c-u8 c-u8 o-ev sp-ev))
+           ((s3 !u8-vec) (u8-vec-macc-u8 s2 cw c-u8 c-u8 c-u8 c-u8 o-od sp-od))
+           ((s4 !u8-vec) (u8-vec-set s3 (fx+ cw cm1) (u8-vec-ref c-u8 (fx+ r0 cm1)))))
+      (u8-vec-interleave s4 dst-off s4 0 cw 2 cw)))
+
+  ;; R4 SIMD 4:2:2 YCbCr->RGB row loop using pre-extracted strip planes and zero per-row allocations.
+  (def- render-ycc-422-r4-loop ((y-u8 u8-vec) (cb-u8 u8-vec) (cr-u8 u8-vec)
+                                (syb i64) (scbb i64) (scrb i64) (cw i64)
+                                (w i64) (drow i64) (y0 i64) (y i64) (ye i64) (doff i64)
+                                (dst !u8-vec) (scr !u8-vec) (o-ev !i64-vec) (o-od !i64-vec)
+                                (sp-ev i64-vec) (sp-od i64-vec)
+                                (sp-r i64-vec) (sp-g i64-vec) (sp-b i64-vec)) -> u8-vec
+    (if (fx>= y ye)
+      (ops/freeze-u8-local dst)
+      (let* ((dy (fx- y y0))
+             (yoff (fx* dy syb))
+             (cb0 (fx* dy scbb))
+             (cr0 (fx* dy scrb))
+             (cb-up (fxshl cw 1))
+             (cr-up (fxshl cw 2))
+             (r-off (fx* cw 6))
+             (g-off (fx+ r-off w))
+             (b-off (fx+ g-off w))
+             ((oe1 !i64-vec) (set-offs4! o-ev (fx+ cb0 1) cb0 0 0))
+             ((oo1 !i64-vec) (set-offs4! o-od cb0 (fx+ cb0 1) 0 0))
+             ((s1 !u8-vec) (upsample-chroma-422-r4! scr cb-up cb-u8 cb0 cw oe1 oo1 sp-ev sp-od))
+             ((oe2 !i64-vec) (set-offs4! oe1 (fx+ cr0 1) cr0 0 0))
+             ((oo2 !i64-vec) (set-offs4! oo1 cr0 (fx+ cr0 1) 0 0))
+             ((s2 !u8-vec) (upsample-chroma-422-r4! s1 cr-up cr-u8 cr0 cw oe2 oo2 sp-ev sp-od))
+             ((oe3 !i64-vec) (set-offs4! oe2 yoff yoff cr-up cr-up))
+             ((s3 !u8-vec) (u8-vec-macc-u8 s2 r-off y-u8 y-u8 s2 s2 oe3 sp-r))
+             ((oo3 !i64-vec) (set-offs4! oo2 yoff cb-up cr-up 0))
+             ((s4 !u8-vec) (u8-vec-macc-u8 s3 g-off y-u8 s3 s3 y-u8 oo3 sp-g))
+             ((s5 !u8-vec) (u8-vec-macc-u8 s4 b-off y-u8 s4 y-u8 y-u8 oo3 sp-b))
+             ((d1 !u8-vec) (u8-vec-interleave dst doff s5 r-off w 3 w)))
+        (render-ycc-422-r4-loop y-u8 cb-u8 cr-u8 syb scbb scrb cw w drow y0 (fx+ y 1) ye
+                                (fx+ doff drow) d1 s5 oe3 oo3 sp-ev sp-od sp-r sp-g sp-b))))
+
+  ;; Entry for R4 SIMD 4:2:2 YCbCr->RGB strip conversion (bit-exact with libjpeg-turbo fancy h2v1).
+  (def- render-ycc-422-r4-strip ((py i32-vec) (pcb i32-vec) (pcr i32-vec)
+                                 (geom i64-vec) (ybases i64-vec)
+                                 (w i64) (drow i64) (y0 i64) (ye i64) (dst !u8-vec)) -> u8-vec
+    (let* ((sy4 (i64-vec-ref geom 0))
+           (scb4 (i64-vec-ref geom 5))
+           (cw (i64-vec-ref geom 6))
+           (scr4 (i64-vec-ref geom 10))
+           (nrows (fx- ye y0))
+           (y-u8 (i32-slice-to-u8 py (fx* (fx- y0 (i64-vec-ref ybases 0)) sy4) (fx* nrows sy4)))
+           (cb-u8 (i32-slice-to-u8 pcb (fx* (fx- y0 (i64-vec-ref ybases 1)) scb4) (fx* nrows scb4)))
+           (cr-u8 (i32-slice-to-u8 pcr (fx* (fx- y0 (i64-vec-ref ybases 2)) scr4) (fx* nrows scr4)))
+           (cm1 (fx- cw 1))
+           (sp-ev (make-macc-spec 2 cm1 3 1 0 0 1 1 0 0 1 2))
+           (sp-od (make-macc-spec 2 cm1 3 1 0 0 1 1 0 0 2 2))
+           (sp-r (make-macc-spec 4 w 32768 32768 45941 45940 1 1 1 1 -11728000 16))
+           (sp-g (make-macc-spec 3 w 32768 -11277 -23401 0 1 1 1 0 4455168 15))
+           (sp-b (make-macc-spec 2 w 32768 58065 0 0 1 1 0 0 -7415936 15))
+           ((scr !u8-vec) (u8-vec-make (fx+ (fx* cw 6) (fx* w 3)) 0))
+           ((o-ev !i64-vec) (i64-vec-make 4 0))
+           ((o-od !i64-vec) (i64-vec-make 4 0)))
+      (render-ycc-422-r4-loop y-u8 cb-u8 cr-u8 (fxshl sy4 2) (fxshl scb4 2) (fxshl scr4 2)
+                              cw w drow y0 y0 ye 0 dst scr o-ev o-od sp-ev sp-od sp-r sp-g sp-b)))
+
+  ;; Entry for R4 SIMD 4:2:0 YCbCr->RGB strip conversion (bit-exact with libjpeg-turbo fancy h2v2).
+  (def- render-ycc-420-r4-strip ((py i32-vec) (pcb i32-vec) (pcr i32-vec)
+                                 (geom i64-vec) (ybases i64-vec)
+                                 (w i64) (drow i64) (y0 i64) (ye i64) (dst !u8-vec)) -> u8-vec
+    (let* ((sy4 (i64-vec-ref geom 0))
+           (scb4 (i64-vec-ref geom 5))
+           (cw (i64-vec-ref geom 6))
+           (ch (i64-vec-ref geom 7))
+           (scr4 (i64-vec-ref geom 10))
+           (yby (i64-vec-ref ybases 0))
+           (ybc (i64-vec-ref ybases 1))
+           (ybcr (i64-vec-ref ybases 2))
+           (cy0 (imax ybc (imax 0 (fx- (fxshr y0 1) 1))))
+           (cy1 (imin (fx- ch 1) (fx+ (fxshr (fx- ye 1) 1) 1)))
+           (c-rows (fx+ (fx- cy1 cy0) 1))
+           (y-u8 (i32-slice-to-u8 py (fx* (fx- y0 yby) sy4) (fx* (fx- ye y0) sy4)))
+           (cb-u8 (i32-slice-to-u8 pcb (fx* (fx- cy0 ybc) scb4) (fx* c-rows scb4)))
+           (cr-u8 (i32-slice-to-u8 pcr (fx* (fx- cy0 ybcr) scr4) (fx* c-rows scr4)))
+           (cm1 (fx- cw 1))
+           (sp-ev (make-macc-spec 4 cm1 9 3 3 1 1 1 1 1 8 4))
+           (sp-od (make-macc-spec 4 cm1 9 3 3 1 1 1 1 1 7 4))
+           (sp-r (make-macc-spec 4 w 32768 32768 45941 45940 1 1 1 1 -11728000 16))
+           (sp-g (make-macc-spec 3 w 32768 -11277 -23401 0 1 1 1 0 4455168 15))
+           (sp-b (make-macc-spec 2 w 32768 58065 0 0 1 1 0 0 -7415936 15))
+           ((scr !u8-vec) (u8-vec-make (fx+ (fx* cw 6) (fx* w 3)) 0))
+           ((o-ev !i64-vec) (i64-vec-make 4 0))
+           ((o-od !i64-vec) (i64-vec-make 4 0)))
+      (render-ycc-420-r4-loop y-u8 cb-u8 cr-u8 (fxshl sy4 2) (fxshl scb4 2) (fxshl scr4 2)
+                              cw ch cy0 w drow y0 y0 ye 0 dst scr o-ev o-od sp-ev sp-od sp-r sp-g sp-b)))
+
+  ;; Renders rows [y .. ye) for fast modes 0 (gray), 1 (4:4:4), 2 (4:2:0, cw > 2), or 7 (4:2:2, cw > 2) into !u8-vec.
   (def- render-fast-u8-loop ((py i32-vec) (pcb i32-vec) (pcr i32-vec)
                              (crt i64-vec) (cbt i64-vec) (ctab str)
                              (geom i64-vec) (ybases i64-vec) (mode i64)
                              (w i64) (drow i64) (y i64) (ye i64) (doff i64) (dst !u8-vec)) -> u8-vec
-    (if (fx>= y ye)
-      (ops/freeze-u8-local dst)
-      (let (((d1 !u8-vec)
-             (cond
-               ((fx= mode 0)
-                (row-gray-u8 py (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0)) dst doff 0 w))
-               ((fx= mode 1)
-                (row-ycc-444-u8 dst doff py pcb pcr
-                                (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0))
-                                (fx* (fx- y (i64-vec-ref ybases 1)) (i64-vec-ref geom 5))
-                                (fx* (fx- y (i64-vec-ref ybases 2)) (i64-vec-ref geom 10))
-                                crt cbt ctab 0 w))
-               (t
-                (let* ((cy (fxshr y 1))
-                       (ch (i64-vec-ref geom 7))
-                       (ny (cond
-                             ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
-                             ((fx< (fx+ cy 1) ch) (fx+ cy 1))
-                             (t cy)))
-                       (ybc (i64-vec-ref ybases 1))
-                       (oyw (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0)))
-                       (cb0w (fx* (fx- cy ybc) (i64-vec-ref geom 5)))
-                       (cb1w (fx* (fx- ny ybc) (i64-vec-ref geom 5)))
-                       (cr0w (fx* (fx- cy ybc) (i64-vec-ref geom 10)))
-                       (cr1w (fx* (fx- ny ybc) (i64-vec-ref geom 10)))
-                       (b0w (i32-vec-ref pcb cb0w)) (b1w (i32-vec-ref pcb cb1w))
-                       (r0w (i32-vec-ref pcr cr0w)) (r1w (i32-vec-ref pcr cr1w))
-                       (b0 (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
-                       (r0 (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255))))
-                  (row-ycc-420-x8-u8 dst doff py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab
-                                     0 (fxshr w 3) (i64-vec-ref geom 6) w b0 r0 b0w b1w r0w r1w))))))
-        (render-fast-u8-loop py pcb pcr crt cbt ctab geom ybases mode w drow (fx+ y 1) ye (fx+ doff drow) d1))))
+    (cond
+      ((fx>= y ye) (ops/freeze-u8-local dst))
+      ((and (fx= mode 2) (fx= doff 0) (fx>= w 32) (fx> (i64-vec-ref geom 6) 2)
+            (fx<= (fxshl (fx* (fx- ye y) (i64-vec-ref geom 0)) 2) 67108864))
+       (render-ycc-420-r4-strip py pcb pcr geom ybases w drow y ye dst))
+      ((and (fx= mode 1) (fx= doff 0) (fx>= w 32)
+            (fx<= (fxshl (fx* (fx- ye y) (i64-vec-ref geom 0)) 2) 67108864))
+       (render-ycc-444-r4-strip py pcb pcr geom ybases w drow y ye dst))
+      ((and (fx= mode 7) (fx= doff 0) (fx>= w 32) (fx> (i64-vec-ref geom 6) 2)
+            (fx<= (fxshl (fx* (fx- ye y) (i64-vec-ref geom 0)) 2) 67108864))
+       (render-ycc-422-r4-strip py pcb pcr geom ybases w drow y ye dst))
+      (t
+       (let (((d1 !u8-vec)
+              (cond
+                ((fx= mode 0)
+                 (row-gray-u8 py (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0)) dst doff 0 w))
+                ((fx= mode 1)
+                 (row-ycc-444-u8 dst doff py pcb pcr
+                                 (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0))
+                                 (fx* (fx- y (i64-vec-ref ybases 1)) (i64-vec-ref geom 5))
+                                 (fx* (fx- y (i64-vec-ref ybases 2)) (i64-vec-ref geom 10))
+                                 crt cbt ctab 0 w))
+                (t
+                 (let* ((cy (fxshr y 1))
+                        (ch (i64-vec-ref geom 7))
+                        (ny (cond
+                              ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
+                              ((fx< (fx+ cy 1) ch) (fx+ cy 1))
+                              (t cy)))
+                        (ybc (i64-vec-ref ybases 1))
+                        (oyw (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0)))
+                        (cb0w (fx* (fx- cy ybc) (i64-vec-ref geom 5)))
+                        (cb1w (fx* (fx- ny ybc) (i64-vec-ref geom 5)))
+                        (cr0w (fx* (fx- cy ybc) (i64-vec-ref geom 10)))
+                        (cr1w (fx* (fx- ny ybc) (i64-vec-ref geom 10)))
+                        (b0w (i32-vec-ref pcb cb0w)) (b1w (i32-vec-ref pcb cb1w))
+                        (r0w (i32-vec-ref pcr cr0w)) (r1w (i32-vec-ref pcr cr1w))
+                        (b0 (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
+                        (r0 (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255))))
+                   (row-ycc-420-x8-u8 dst doff py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab
+                                      0 (fxshr w 3) (i64-vec-ref geom 6) w b0 r0 b0w b1w r0w r1w))))))
+         (render-fast-u8-loop py pcb pcr crt cbt ctab geom ybases mode w drow (fx+ y 1) ye (fx+ doff drow) d1)))))
+
+  ;; True when mode + dimensions qualify for the direct-to-!u8-vec fast/R4 strip kernels.
+  (def- fast-u8-mode? ((mode i64) (geom i64-vec) (w i64)) -> bool
+    (or (fx= mode 0)
+        (fx= mode 1)
+        (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2))
+        (and (fx= mode 7) (fx>= w 32) (fx> (i64-vec-ref geom 6) 2))))
 
   ;; Renders rows [y .. ye) from packed i32-vec planes into str (delegates fast modes to u8-vec kernels).
   ;; Modes: 0=gray, 1=ycc444, 2=ycc420, 3=ycc-gen, 4=rgb, 5=cmyk, 6=ycck, 7=ycc422.
@@ -517,7 +758,7 @@
                                   (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
     (cond
       ((fx>= y ye) (strbuf-to-str sb))
-      ((or (fx= mode 0) (fx= mode 1) (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2)))
+      ((fast-u8-mode? mode geom w)
        (let* ((p0 (vec-ref planes 0))
               (p1 (if (fx= mode 0) p0 (vec-ref planes 1)))
               (p2 (if (fx= mode 0) p0 (vec-ref planes 2)))
@@ -529,13 +770,13 @@
          (strbuf-to-str (strbuf-push-str! sb (bytes-from-tvec uv 0 nb)))))
       (t (render-slow-sb-loop planes geom ybases tabs mode w y ye sb))))
 
-  ;; Renders rows [y0 .. y1) directly into a fresh u8-vec (zero strbuf overhead for gray/4:4:4/4:2:0).
+  ;; Renders rows [y0 .. y1) directly into a fresh u8-vec (zero strbuf overhead for gray/4:4:4/4:2:0/4:2:2).
   (def render-color-strip-u8 ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                               (mode i64) (w i64) (drow i64) (y0 i64) (y1 i64)) -> u8-vec
     (if (fx>= y0 y1)
       (u8-vec-make 0 0)
       (let ((nb (fx* (fx- y1 y0) drow)))
-        (if (or (fx= mode 0) (fx= mode 1) (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2)))
+        (if (fast-u8-mode? mode geom w)
           (let* ((p0 (vec-ref planes 0))
                  (p1 (if (fx= mode 0) p0 (vec-ref planes 1)))
                  (p2 (if (fx= mode 0) p0 (vec-ref planes 2))))
@@ -580,9 +821,7 @@
       (t 3)))
 
   ;; Upsamples and color-converts decoded 4-px-per-i32 component planes into image storage (tuple bytes chunks chunk-rows).
-  ;; geom packs 5 i64 per component: (stride4, comp-w, comp-h, h-scale, v-scale). Uses pmap-vec + u8-vec-copy-str.
-  ;; Keeps scalar YccTabs default per W10 §3 numeric gate (R4 SIMD u8-vec-macc-u8 + scalar ch=3 interleave is slower on
-  ;; AVX2, regresses > 130% on ALIEN_NO_HW_MEDIA=2 SSE-only, and regresses on Wasm32).
+  ;; geom packs 5 i64 per component: (stride4, comp-w, comp-h, h-scale, v-scale). Uses pmap-vec + R4 SIMD strip kernels.
   (def assemble-jpeg-image ((w i64) (h i64) (ncomp i64) (cs sym) (planes (vec i32-vec))
                             (geom i64-vec)) -> (tuple u8-vec (vec u8-vec) i64)
     (let* ((drow (fx* w ncomp))
