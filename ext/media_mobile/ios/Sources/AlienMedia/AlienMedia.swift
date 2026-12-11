@@ -66,14 +66,6 @@ public struct AlienMediaProbe: Equatable, Sendable {
     public let interlaced: Bool
     public let progressive: Bool
     public let orientation: Int
-
-    public var hasAlpha: Bool {
-        channels == 2 || channels == 4
-    }
-
-    public var isAnimated: Bool {
-        format == .webpAnimated
-    }
 }
 
 public struct AlienMediaMeta: Equatable, Sendable {
@@ -152,30 +144,40 @@ public enum AlienMedia {
         quality: UInt8 = 75,
         limits: AmmLimits? = nil
     ) throws -> Data {
-        guard !pixels.isEmpty else {
-            throw AlienMediaError.invalidArg("amm: pixels must be non-empty")
-        }
-        guard let w32 = UInt32(exactly: width), w32 > 0,
-              let h32 = UInt32(exactly: height), h32 > 0 else {
-            throw AlienMediaError.invalidArg("amm: width and height must be in 1..UINT32_MAX")
-        }
         var outPtr: UnsafeMutablePointer<UInt8>? = nil
         var outLen: Int = 0
         defer {
             if let p = outPtr { amm_buffer_free(p) }
         }
         var lim = limits ?? amm_limits_default()
-        let rc: AmmError = pixels.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
-                return AMM_ERR_INVALID_ARG
+        let w32 = UInt32(exactly: width)
+        let h32 = UInt32(exactly: height)
+        let rc: AmmError
+        if pixels.isEmpty || w32 == nil || w32 == 0 || h32 == nil || h32 == 0 {
+            var dummy: UInt8 = 0
+            rc = withUnsafePointer(to: &dummy) { ptr in
+                withUnsafePointer(to: &lim) { limPtr in
+                    amm_encode(
+                        ptr, 0,
+                        0, 0,
+                        pixelFormat.rawValue, format.rawValue,
+                        quality, limPtr, &outPtr, &outLen
+                    )
+                }
             }
-            return withUnsafePointer(to: &lim) { limPtr in
-                amm_encode(
-                    base, raw.count,
-                    w32, h32,
-                    pixelFormat.rawValue, format.rawValue,
-                    quality, limPtr, &outPtr, &outLen
-                )
+        } else {
+            rc = pixels.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                    return AMM_ERR_INVALID_ARG
+                }
+                return withUnsafePointer(to: &lim) { limPtr in
+                    amm_encode(
+                        base, raw.count,
+                        w32!, h32!,
+                        pixelFormat.rawValue, format.rawValue,
+                        quality, limPtr, &outPtr, &outLen
+                    )
+                }
             }
         }
         if rc != AMM_OK {
@@ -189,17 +191,22 @@ public enum AlienMedia {
 
     /// Probes container headers without decoding full pixel buffers (AMM_PROFILE=1).
     public static func probe(_ data: Data) throws -> AlienMediaProbe {
-        guard !data.isEmpty else {
-            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
-        }
         var pr = AmmProbe()
         amm_probe_init(&pr)
 
-        let rc: AmmError = data.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
-                return AMM_ERR_INVALID_ARG
+        let rc: AmmError
+        if data.isEmpty {
+            var dummy: UInt8 = 0
+            rc = withUnsafePointer(to: &dummy) { ptr in
+                amm_probe(ptr, 0, &pr)
             }
-            return amm_probe(base, raw.count, &pr)
+        } else {
+            rc = data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                    return AMM_ERR_INVALID_ARG
+                }
+                return amm_probe(base, raw.count, &pr)
+            }
         }
         if rc != AMM_OK {
             throw AlienMediaError.from(code: rc)
@@ -228,26 +235,31 @@ public enum AlienMedia {
         height: Int,
         limits: AmmLimits? = nil
     ) throws -> AlienDecodedImage {
-        guard !data.isEmpty else {
-            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
-        }
-        guard let rx = UInt32(exactly: x),
-              let ry = UInt32(exactly: y),
-              let rw = UInt32(exactly: width), rw > 0,
-              let rh = UInt32(exactly: height), rh > 0 else {
-            throw AlienMediaError.invalidArg("amm: region coordinates/dimensions out of range")
-        }
         var img = AmmImage()
         amm_image_init(&img)
         defer { amm_image_free(&img) }
 
         var lim = limits ?? amm_limits_default()
-        let rc: AmmError = data.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
-                return AMM_ERR_INVALID_ARG
+        let rx = UInt32(exactly: x)
+        let ry = UInt32(exactly: y)
+        let rw = UInt32(exactly: width)
+        let rh = UInt32(exactly: height)
+        let rc: AmmError
+        if data.isEmpty || rx == nil || ry == nil || rw == nil || rw == 0 || rh == nil || rh == 0 {
+            var dummy: UInt8 = 0
+            rc = withUnsafePointer(to: &dummy) { ptr in
+                withUnsafePointer(to: &lim) { limPtr in
+                    amm_decode_region(ptr, 0, 0, 0, 0, 0, limPtr, &img)
+                }
             }
-            return withUnsafePointer(to: &lim) { limPtr in
-                amm_decode_region(base, raw.count, rx, ry, rw, rh, limPtr, &img)
+        } else {
+            rc = data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                    return AMM_ERR_INVALID_ARG
+                }
+                return withUnsafePointer(to: &lim) { limPtr in
+                    amm_decode_region(base, raw.count, rx!, ry!, rw!, rh!, limPtr, &img)
+                }
             }
         }
         if rc != AMM_OK {
@@ -270,18 +282,23 @@ public enum AlienMedia {
 
     /// Extracts raw ICC, normalized TIFF EXIF, and NUL-free UTF-8 XMP metadata (AMM_PROFILE=1).
     public static func extractMeta(_ data: Data) throws -> AlienMediaMeta {
-        guard !data.isEmpty else {
-            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
-        }
         var meta = AmmMeta()
         amm_meta_init(&meta)
         defer { amm_meta_free(&meta) }
 
-        let rc: AmmError = data.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
-                return AMM_ERR_INVALID_ARG
+        let rc: AmmError
+        if data.isEmpty {
+            var dummy: UInt8 = 0
+            rc = withUnsafePointer(to: &dummy) { ptr in
+                amm_extract_meta(ptr, 0, &meta)
             }
-            return amm_extract_meta(base, raw.count, &meta)
+        } else {
+            rc = data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                    return AMM_ERR_INVALID_ARG
+                }
+                return amm_extract_meta(base, raw.count, &meta)
+            }
         }
         if rc != AMM_OK {
             throw AlienMediaError.from(code: rc)
