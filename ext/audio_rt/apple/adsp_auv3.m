@@ -116,7 +116,7 @@
   double sr = (_outputBusArray.count > 0) ? _outputBusArray[0].format.sampleRate : 48000.0;
   uint32_t hmax = (uint32_t)self.maximumFramesToRender;
   if (hmax == 0u) hmax = ADSP_DEFAULT_H_MAX;
-  if (!isfinite(sr) || sr <= 0.0 || sr > 1000000000.0 ||
+  if (!isfinite(sr) || !(sr >= 1.0 && sr <= 384000.0) ||
       !adsp_auv3_adapter_allocate(&_adapter, (uint32_t)(sr + 0.5), hmax)) {
     [super deallocateRenderResources];
     if (outError) {
@@ -147,9 +147,37 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
                                                     const AURenderEvent *realtimeEventListHead,
                                                     AURenderPullInputBlock pullInputBlock,
                                                     AudioUnitRenderActionFlags *actionFlags) {
+  ADSP_RT_SCOPE_ENTER();
+  /* Acquire one continuous gate span covering BOTH pullInputBlock and adsp_auv3_render_ctx_c
+   * so deallocateRenderResources cannot free ctx->in_scratch_mem between pull and render (zero TOCTOU/UAF). */
+  if (!ad || !outputData) {
+    ADSP_RT_SCOPE_LEAVE();
+    return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
+  }
+  struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
+  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
+    ADSP_RT_SCOPE_LEAVE();
+    return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
+  }
+  int gap = 0;
+  if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
+    ADSP_RT_SCOPE_LEAVE();
+    return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
+  }
+  if ((uint32_t)frameCount == 0u) {
+    adsp_gate_exit(&ctx->gate);
+    ADSP_RT_SCOPE_LEAVE();
+    return noErr;
+  }
+  if ((uint32_t)frameCount > ctx->h_max) {
+    adsp_gate_exit(&ctx->gate);
+    ADSP_RT_SCOPE_LEAVE();
+    return (AUAudioUnitStatus)ADSP_AU_ERR_TOO_MANY_FRAMES;
+  }
+
   struct adsp_au_buffer out_bufs[ADSP_AU_MAX_CHANS];
   struct adsp_au_buffer_list out_list;
-  uint32_t n_out = outputData ? outputData->mNumberBuffers : 0u;
+  uint32_t n_out = outputData->mNumberBuffers;
   if (n_out > ADSP_AU_MAX_CHANS) n_out = ADSP_AU_MAX_CHANS;
   for (uint32_t i = 0u; i < n_out; ++i) {
     out_bufs[i].num_channels = outputData->mBuffers[i].mNumberChannels;
@@ -158,24 +186,6 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
   }
   out_list.num_buffers = n_out;
   out_list.buffers = out_bufs;
-
-  /* Acquire one continuous gate span covering BOTH pullInputBlock and adsp_auv3_render_c_locked
-   * so deallocateRenderResources cannot free ctx->in_scratch_mem between pull and render (zero TOCTOU/UAF). */
-  if (!ad || !outputData) return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
-  struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
-  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
-  int gap = 0;
-  if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
-    return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
-  }
-  if ((uint32_t)frameCount == 0u) {
-    adsp_gate_exit(&ctx->gate);
-    return noErr;
-  }
-  if ((uint32_t)frameCount > ctx->h_max) {
-    adsp_gate_exit(&ctx->gate);
-    return (AUAudioUnitStatus)ADSP_AU_ERR_TOO_MANY_FRAMES;
-  }
 
   /* Pull input into preallocated disjoint `ctx->in_ptrs` scratch AudioBufferList (properly aligned, mData==NULL safe). */
   struct adsp_au_buffer in_bufs[ADSP_AU_MAX_CHANS];
@@ -197,6 +207,7 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
     AUAudioUnitStatus prc = pullInputBlock(&pullFlags, timestamp, frameCount, 0, pull_abl);
     if (prc != noErr) {
       adsp_gate_exit(&ctx->gate);
+      ADSP_RT_SCOPE_LEAVE();
       return prc;
     }
     if ((pullFlags & kAudioUnitRenderAction_OutputIsSilence) != 0u) {
@@ -205,11 +216,13 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
     } else {
       if (pull_abl->mNumberBuffers < n_in) {
         adsp_gate_exit(&ctx->gate);
+        ADSP_RT_SCOPE_LEAVE();
         return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
       }
       for (uint32_t i = 0u; i < n_in; ++i) {
         if (!pull_abl->mBuffers[i].mData || pull_abl->mBuffers[i].mDataByteSize < req_bytes) {
           adsp_gate_exit(&ctx->gate);
+          ADSP_RT_SCOPE_LEAVE();
           return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
         }
         in_bufs[i].num_channels = pull_abl->mBuffers[i].mNumberChannels;
@@ -252,26 +265,32 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
     ev_cnt++;
     re = re->head.next;
   }
+  int suffix_overflow = (re != NULL) ? 1 : 0;
 
   int64_t base_t = 0;
   if (timestamp && (timestamp->mFlags & kAudioTimeStampSampleTimeValid)) {
     double st = timestamp->mSampleTime;
-    if (isfinite(st)) {
-      if (st >= 9223372036854774784.0) base_t = INT64_MAX;
-      else if (st <= -9223372036854775808.0) base_t = INT64_MIN;
-      else base_t = (int64_t)st;
+    if (!(st == st)) {
+      base_t = 0;
+    } else if (st >= 9223372036854774784.0) {
+      base_t = INT64_MAX;
+    } else if (st <= -9223372036854775808.0) {
+      base_t = INT64_MIN;
+    } else {
+      base_t = (int64_t)st;
     }
   }
   (void)actionFlags;
-  int32_t rc = adsp_auv3_render_c_locked(ad, ctx, base_t, (uint32_t)frameCount,
-                                         ev_cnt > 0u ? &ev_nodes[0] : NULL, in_ptr, &out_list);
-  adsp_gate_exit(&ctx->gate);
+  int32_t rc = adsp_auv3_render_ctx_c(ad, ctx, base_t, (uint32_t)frameCount,
+                                      ev_cnt > 0u ? &ev_nodes[0] : NULL, suffix_overflow, in_ptr, &out_list);
   if (rc == ADSP_AU_OK) {
     for (uint32_t i = 0u; i < n_out; ++i) {
       outputData->mBuffers[i].mData = out_bufs[i].data;
       outputData->mBuffers[i].mDataByteSize = out_bufs[i].data_byte_size;
     }
   }
+  adsp_gate_exit(&ctx->gate);
+  ADSP_RT_SCOPE_LEAVE();
   return (AUAudioUnitStatus)rc;
 }
 
