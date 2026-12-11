@@ -1744,6 +1744,115 @@
                    (and (pairp rtys) (xav-a64-gc-all-val-rtys-p rtys)))))
       (xav-a64-gc-air-fn-masks (cdr afns) (if (and (stringp fnm) ok) (put acc fnm 255) acc)))))
 
+;; Record one incoming block-param edge `(tgt args)` into `jmap` (`nil` for bare-label edges so mixed edges fail closed).
+(def- xav-a64-gc-add-bparam-edge (arm (jmap map)) -> map
+  (cond
+    ((pairp arm)
+     (let ((tn (xav-air-id (car arm))))
+       (if (stringp tn) (put jmap tn (cons (cdr arm) (get-or jmap tn nil))) jmap)))
+    (t
+     (let ((tn (xav-air-id arm)))
+       (if (stringp tn) (put jmap tn (cons nil (get-or jmap tn nil))) jmap)))))
+
+;; Record all switch `(case k arm)` edges into `jmap`.
+(def- xav-a64-gc-add-sw-edges (arms (jmap map)) -> map
+  (if (not (pairp arms))
+    jmap
+    (let* ((a (car arms))
+           (j1 (if (and (pairp a) (fx>= (xav-list-len a) 3)) (xav-a64-gc-add-bparam-edge (nth 2 a) jmap) jmap)))
+      (xav-a64-gc-add-sw-edges (cdr arms) j1))))
+
+;; Collect incoming block-param edge argument lists across all `jump`/`br`/`switch` terminators in `blks`.
+(def- xav-a64-gc-collect-bparam-edges (blks (jmap map)) -> map
+  (if (not (pairp blks))
+    jmap
+    (let ((b (car blks)))
+      (if (not (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4)))
+        (xav-a64-gc-collect-bparam-edges (cdr blks) jmap)
+        (let* ((tm (xav-a64-gc-last-elem (cdr (cdr (cdr b)))))
+               (top (if (pairp tm) (xav-air-id (car tm)) ""))
+               (j1 (cond
+                     ((and (equal top "jump") (fx>= (xav-list-len tm) 2))
+                      (if (pairp (nth 1 tm))
+                        (xav-a64-gc-add-bparam-edge (nth 1 tm) jmap)
+                        (let ((tn (xav-air-id (nth 1 tm))))
+                          (if (stringp tn) (put jmap tn (cons (cdr (cdr tm)) (get-or jmap tn nil))) jmap))))
+                     ((and (equal top "br") (fx>= (xav-list-len tm) 4))
+                      (xav-a64-gc-add-bparam-edge (nth 3 tm) (xav-a64-gc-add-bparam-edge (nth 2 tm) jmap)))
+                     ((and (equal top "switch") (fx>= (xav-list-len tm) 3))
+                      (xav-a64-gc-add-sw-edges (cdr (cdr (cdr tm))) (xav-a64-gc-add-bparam-edge (nth 2 tm) jmap)))
+                     (t jmap))))
+          (xav-a64-gc-collect-bparam-edges (cdr blks) j1))))))
+
+;; True when every incoming edge in `edges` supplies a proven-fixnum operand (`(i ...)` or in `fvars`) at slot `idx`.
+(def- xav-a64-gc-edges-all-fix-p (edges (idx i64) (fvars xai-str-set)) -> bool
+  (if (not (pairp edges))
+    t
+    (let ((args (car edges)))
+      (if (and (pairp args) (fx> (xav-list-len args) idx))
+        (let* ((arg (nth idx args))
+               (ok (or (and (pairp arg) (equal (xav-air-id (car arg)) "i"))
+                       (let ((vn (xav-air-id arg))) (and (stringp vn) (has fvars vn))))))
+          (if ok (xav-a64-gc-edges-all-fix-p (cdr edges) idx fvars) nil))
+        nil))))
+
+;; Add block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
+(def- xav-a64-gc-bparam-fix-ps (ps (idx i64) edges (fvars xai-str-set) (chg bool)) -> (values xai-str-set bool)
+  (if (not (pairp ps))
+    (values fvars chg)
+    (let* ((p (car ps))
+           (nm (if (pairp p) (xav-air-id (car p)) nil))
+           (add (and (stringp nm) (not (has fvars nm)) (xav-a64-gc-edges-all-fix-p edges idx fvars))))
+      (xav-a64-gc-bparam-fix-ps (cdr ps) (fx+ idx 1) edges (if add (put fvars nm t) fvars) (or chg add)))))
+
+;; True when AIR-L block `b` carries a `(attrs ... handler ...)` clause.
+(def- xav-a64-gc-blk-handler-p (b) -> bool
+  (let ((body (if (and (pairp b) (fx>= (xav-list-len b) 4)) (cdr (cdr (cdr b))) nil)))
+    (and (pairp body) (pairp (car body)) (equal (xav-air-id (car (car body))) "attrs")
+         (xav-a64-gc-attrs-has-p (cdr (car body)) "handler"))))
+
+(def- xav-a64-gc-attrs-has-p (xs (want str)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((equal (xav-air-id (car xs)) want) t)
+    (t (xav-a64-gc-attrs-has-p (cdr xs) want))))
+
+;; One monotone sweep promoting parameterized non-entry block params in `blks` whose incoming edges are all fixnum.
+(def- xav-a64-gc-bparam-fix-sweep (blks (jmap map) (fvars xai-str-set) (chg bool)) -> (values xai-str-set bool)
+  (if (not (pairp blks))
+    (values fvars chg)
+    (let ((b (car blks)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4)
+               (pairp (nth 2 b)) (not (xav-a64-gc-blk-handler-p b)))
+        (let* ((bn (xav-air-id (nth 1 b)))
+               (edges (if (stringp bn) (get-or jmap bn nil) nil)))
+          (if (pairp edges)
+            (bind (fv1 c1) (xav-a64-gc-bparam-fix-ps (nth 2 b) 0 edges fvars chg)
+              (xav-a64-gc-bparam-fix-sweep (cdr blks) jmap fv1 c1))
+            (xav-a64-gc-bparam-fix-sweep (cdr blks) jmap fvars chg)))
+        (xav-a64-gc-bparam-fix-sweep (cdr blks) jmap fvars chg)))))
+
+;; True when any block in `blks` declares at least one block parameter.
+(def- xav-a64-gc-any-bparams-p (blks) -> bool
+  (cond
+    ((not (pairp blks)) nil)
+    ((and (pairp (car blks)) (equal (xav-air-id (car (car blks))) "block")
+          (fx>= (xav-list-len (car blks)) 4) (pairp (nth 2 (car blks)))) t)
+    (t (xav-a64-gc-any-bparams-p (cdr blks)))))
+
+;; Inductive least-fixpoint closure of `fvars` across non-entry block parameters (bounded to 8 rounds).
+(def- xav-a64-gc-bparam-fix-loop (blks (jmap map) (fvars xai-str-set) (rem i64)) -> xai-str-set
+  (if (fx<= rem 0)
+    fvars
+    (bind (fv1 chg) (xav-a64-gc-bparam-fix-sweep blks jmap fvars nil)
+      (if (not chg) fv1 (xav-a64-gc-bparam-fix-loop blks jmap fv1 (fx- rem 1))))))
+
+(def- xav-a64-gc-bparam-fix-close (blks (fvars xai-str-set)) -> xai-str-set
+  (let ((rest (if (pairp blks) (cdr blks) nil)))
+    (if (not (xav-a64-gc-any-bparams-p rest))
+      fvars
+      (xav-a64-gc-bparam-fix-loop rest (xav-a64-gc-collect-bparam-edges blks (map)) fvars 8))))
+
 ;; One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
 (def- xav-a64-gc-gfp-fixret-pass (afns (cand xai-str-int-map) (acc xai-str-int-map) (chg bool)) -> (values xai-str-int-map bool)
   (if (not (pairp afns))
@@ -1754,7 +1863,8 @@
                (old (if (stringp fnm) (get-or cand fnm 0) 0)))
           (if (fx> old 0)
             (let* ((blks (cdr (cdr (cdr (cdr f)))))
-                   (fvars (xav-a64-gc-fn-fix-vars-blks blks (xav-a64-gc-fn-fix-vars-params (nth 2 f) (map))))
+                   (fvars0 (xav-a64-gc-fn-fix-vars-blks blks (xav-a64-gc-fn-fix-vars-params (nth 2 f) (map))))
+                   (fvars (xav-a64-gc-bparam-fix-close blks fvars0))
                    (nm (fxand old (xav-a64-gc-fn-rets-fix-mask blks fvars cand old))))
               (xav-a64-gc-gfp-fixret-pass (cdr afns) cand
                 (if (fx> nm 0) (put acc fnm nm) acc) (or chg (not (fx= nm old)))))
@@ -2094,7 +2204,8 @@
               (is-f64 (and (stringp tgt) (xav-str-ends-with-p tgt "$f64")))
               (is-unbox (and (stringp tgt) (xav-rt-i64-unbox-p tgt)))
               (is-mv (and (not is-f64) (or (eq op 'blr) (not (stringp tgt)) (not (xav-str-starts-with-p tgt "rt_"))
-                                           (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec") (equal tgt "rt_b_apply"))))
+                                           (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")
+                                           (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply"))))
               (rr0 (if is-mv (fxor (fxand rr (fxxor 254 -1)) 261888) (fxor rr 262142)))
               (rr1 (xav-a64-gc-bset rr0 0 (or is-alloc is-f64 is-unbox)))
               (nfx1 (fxand (at st 5) (fxxor 262143 -1)))

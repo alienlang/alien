@@ -197,7 +197,21 @@
          (unit-bin (sh/path-join tdir "r16_elf_unit_bin"))
          (s40-x64 (sh/path-join tdir "synth_40m_x64.o"))
          (s40-a64 (sh/path-join tdir "synth_40m_a64.o"))
-         (dws-stubs "(def xa-dws-ir-marked-p (_insts) nil)\n(def xa-dws-peep (insts _o2) insts)\n(def xa-rt-crc32c-fast-onto (acc) acc)\n")
+         (dws-stubs
+           (cat "(def xa-dws-ir-marked-p (_insts) nil)\n(def xa-dws-peep (insts _o2) insts)\n"
+                "(def xa-rt-crc32c-fast-onto (acc) acc)\n"
+                "(def xa-be-x64-leaf-in-p (_x _xs) nil)\n(def xa-be-x64-leaf-reg-ok-p (_r) nil)\n"
+                "(def xa-be-x64-leaf-stack-chk-p (_xs) nil)\n(def xa-be-x64-leaf-flags-use-p (_ins) nil)\n"
+                "(def xa-be-x64-leaf-minus (_a _b _acc) nil)\n(def xa-be-x64-leaf-flags-def (_ins) nil)\n"
+                "(def xa-be-x64-leaf-reads-reg-p (_ins _r) nil)\n(def xa-be-x64-leaf-pure-def-p (_ins _r) nil)\n"
+                "(def xa-be-x64-leaf-all-flags () nil)\n(def xa-be-x64-leaf-drop-reg (_r _xs _acc) nil)\n"
+                "(def xa-be-x64-leaf-strip-dbg (xs _acc) xs)\n(def xa-be-x64-leaf-split (_xs _cur _insts _blks) nil)\n"
+                "(def xa-be-x64-leaf-blk-map (_blks m) m)\n(def xa-be-x64-leaf-next-map (_blks m) m)\n"
+                "(def xa-be-x64-leaf-ends-p (_xs) nil)\n(def xa-be-x64-leaf-refs-p (_xs _l) nil)\n"
+                "(def xa-be-x64-leaf-strip-gs224 (xs _acc) xs)\n(def xa-be-x64-leaf-label-map (_xs _flbl _pfx lm _used) lm)\n"
+                "(def xa-be-x64-leaf-label-tails (_xs m) m)\n"
+                "(def xa-ffi-cstr-rt-bail-p (_s) nil)\n(def xa-ffi-cstr-rt-map (_s) nil)\n"
+                "(def xa-ffi-cstr-clone-one (_a _b _c _d _e _f _g) nil)\n"))
          (base-src (cat dws-stubs (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
                         (read-file "src/xa_obj_elf.aln")))
          (_w (write-file unit-src
