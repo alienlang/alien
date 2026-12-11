@@ -28,7 +28,8 @@
     (bind (tparams-all evars) (xar-partition-tparams tparams0)
       (let* ((lenvs (xar-t12-len-tparams form tparams-all))
              (tparams (xar-t12-strip-len-tps tparams-all lenvs nil))
-             (params (xar-append-fast (xar-t15-erl-where-params (cadr form)) (car (cddr form))))
+             (raw-ps (car (cddr form)))
+             (params (xar-append-fast (xar-t15-erl-where-params (cadr form)) (if (xar-proper-list-p raw-ps) raw-ps nil)))
              (rest (cdr (cddr form)))
              (kw (xar-erl-env-kw env0))
              (cm (xar-erl-env-curmod env0))
@@ -104,7 +105,7 @@
 ;; Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 ;; Alien field spellings while record patterns match the mangled Erlang field atoms.
 (def xar-erl-struct-field-pairs (fields kw acc)
-  (if (null fields)
+  (if (not (pairp fields))
     (reverse acc)
     (bind (fsym _ht _ty) (xar-split-typed-item (car fields))
       (let ((raw (str fsym)))
@@ -191,18 +192,21 @@
 ;; Data ADT -> tagged tuple -type comment/spec
 (def xar-erl-data-var-type (v env stbl tpset)
   (let ((kw (xar-erl-env-kw env)))
-    (if (symbolp v)
-      (cat "{" (xar-erl-adt-tag (str v) kw) "}")
-      (let* ((vraw (str (car v)))
-             (tag (xar-erl-adt-tag vraw kw))
-             (ftys (xar-erl-data-field-types (cdr v) env stbl tpset nil)))
-        (if (null ftys)
-          (cat "{" tag "}")
-          (cat "{" tag ", " (string-join ftys ", ") "}"))))))
+    (cond
+      ((symbolp v)
+       (cat "{" (xar-erl-adt-tag (str v) kw) "}"))
+      ((not (pairp v)) "any()")
+      (t
+       (let* ((vraw (str (car v)))
+              (tag (xar-erl-adt-tag vraw kw))
+              (ftys (xar-erl-data-field-types (cdr v) env stbl tpset nil)))
+         (if (null ftys)
+           (cat "{" tag "}")
+           (cat "{" tag ", " (string-join ftys ", ") "}")))))))
 
 ;; Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 (def xar-erl-data-field-types (fields env stbl tpset acc)
-  (if (null fields)
+  (if (not (pairp fields))
     (reverse acc)
     (bind (_fsym has-ty ty) (xar-split-typed-item (car fields))
       (xar-erl-data-field-types (cdr fields) env stbl tpset
@@ -210,7 +214,7 @@
 
 ;; Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 (def xar-erl-data-variants-types (vs env stbl tpset acc)
-  (if (null vs)
+  (if (not (pairp vs))
     (reverse acc)
     (xar-erl-data-variants-types (cdr vs) env stbl tpset
       (cons (xar-erl-data-var-type (car vs) env stbl tpset) acc))))

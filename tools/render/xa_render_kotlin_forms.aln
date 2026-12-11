@@ -725,7 +725,7 @@
 
 ;; Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 (def xar-kt-render-stmts (stmts (mode str) (lvl i64) env stbl acc) -> str
-  (if (null stmts)
+  (if (not (pairp stmts))
     (bytes-concat (reverse (cons (xar-kt-emit-pass mode lvl) acc)))
     (let ((cur (car stmts))
           (rem (cdr stmts)))
