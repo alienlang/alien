@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 17 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 18 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8,10 +8,10 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -21,12 +21,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Emits an Alien string as a Lean `List UInt8` literal of its exact bytes, ascribed so an empty or numeric-only
@@ -61,6 +61,14 @@ def xal_bytes_builtin_unary(op):
         return "aBytesU32"
     elif al_equal(__xar_case_k, sym("bytes-u64")):
         return "aBytesU64"
+    elif al_equal(__xar_case_k, sym("u64")):
+        return "aU64"
+    elif al_equal(__xar_case_k, sym("u64->i64")):
+        return "aU64ToI64"
+    elif al_equal(__xar_case_k, sym("u64-not")):
+        return "aU64Not"
+    elif al_equal(__xar_case_k, sym("u64-bswap")):
+        return "aU64Bswap"
     else:
         return None
 
@@ -97,6 +105,48 @@ def xal_bytes_builtin_binary(op):
         return "aStrbufPushU56"
     elif al_equal(__xar_case_k, sym("strbuf-push-u64!")):
         return "aStrbufPushU64"
+    elif al_equal(__xar_case_k, sym("u64+")):
+        return "aU64Add"
+    elif al_equal(__xar_case_k, sym("u64-")):
+        return "aU64Sub"
+    elif al_equal(__xar_case_k, sym("u64*")):
+        return "aU64Mul"
+    elif al_equal(__xar_case_k, sym("u64-mulhi")):
+        return "aU64MulHi"
+    elif al_equal(__xar_case_k, sym("u64-div")):
+        return "aU64Div"
+    elif al_equal(__xar_case_k, sym("u64-rem")):
+        return "aU64Rem"
+    elif al_equal(__xar_case_k, sym("u64-add-carry")):
+        return "aU64AddCarry"
+    elif al_equal(__xar_case_k, sym("u64-sub-borrow")):
+        return "aU64SubBorrow"
+    elif al_equal(__xar_case_k, sym("u64-and")):
+        return "aU64And"
+    elif al_equal(__xar_case_k, sym("u64-or")):
+        return "aU64Or"
+    elif al_equal(__xar_case_k, sym("u64-xor")):
+        return "aU64Xor"
+    elif al_equal(__xar_case_k, sym("u64-shl")):
+        return "aU64Shl"
+    elif al_equal(__xar_case_k, sym("u64-shr")):
+        return "aU64Shr"
+    elif al_equal(__xar_case_k, sym("u64-sar")):
+        return "aU64Sar"
+    elif al_equal(__xar_case_k, sym("u64-rotl")):
+        return "aU64Rotl"
+    elif al_equal(__xar_case_k, sym("u64-rotr")):
+        return "aU64Rotr"
+    elif al_equal(__xar_case_k, sym("u64=")):
+        return "aU64Eq"
+    elif al_equal(__xar_case_k, sym("u64<")):
+        return "aU64Lt"
+    elif al_equal(__xar_case_k, sym("u64<=")):
+        return "aU64Le"
+    elif al_equal(__xar_case_k, sym("u64>")):
+        return "aU64Gt"
+    elif al_equal(__xar_case_k, sym("u64>=")):
+        return "aU64Ge"
     else:
         return None
 
@@ -409,18 +459,84 @@ def xal_emit_prelude_u8_word_ops() -> str:
         ]
     )
 
-# Bytes prelude chunk emitted after the text chunk: word loads, constructors, builders, checksums, and u8-vec ops.
+# Exact Init-only Lean 4 `UInt64` semantics for all 25 native wrapping 64-bit `u64` ALU builtins.
+# local
+def xal_emit_prelude_u64_ops() -> str:
+    return bytes_concat(
+        [
+            "-- Native 64-bit wrapping unsigned ALU builtins, exact UInt64 (mod 2^64) semantics.\n",
+            "@[simp] def aU64Mod : Int := 18446744073709551616\n",
+            "@[simp] def aU64OfInt (n : Int) : UInt64 := UInt64.ofNat (Int.emod n aU64Mod).toNat\n",
+            "@[simp] def aU64Val (u : UInt64) : AVal := AVal.int (Int.ofNat u.toNat)\n",
+            "@[simp] def aU64 : AVal -> AVal | AVal.int x => aU64Val (aU64OfInt x) | _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64ToI64 : AVal -> AVal\n",
+            "  | AVal.int x => let u := (aU64OfInt x).toNat; AVal.int (if u >= 9223372036854775808 then Int.ofNat u - aU64Mod else Int.ofNat u)\n",
+            "  | _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Not : AVal -> AVal | AVal.int x => aU64Val (~~~(aU64OfInt x)) | _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64BswapU (u : UInt64) : UInt64 :=\n",
+            "  ((u &&& 0xFF) <<< 56) ||| (((u >>> 8) &&& 0xFF) <<< 48) ||| (((u >>> 16) &&& 0xFF) <<< 40) ||| (((u >>> 24) &&& 0xFF) <<< 32) |||\n",
+            "  (((u >>> 32) &&& 0xFF) <<< 24) ||| (((u >>> 40) &&& 0xFF) <<< 16) ||| (((u >>> 48) &&& 0xFF) <<< 8) ||| ((u >>> 56) &&& 0xFF)\n",
+            "@[simp] def aU64Bswap : AVal -> AVal | AVal.int x => aU64Val (aU64BswapU (aU64OfInt x)) | _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Add : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a + aU64OfInt b) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Sub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a - aU64OfInt b) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Mul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a * aU64OfInt b) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64MulHi : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b => AVal.int (Int.ofNat (((aU64OfInt a).toNat * (aU64OfInt b).toNat) / 18446744073709551616))\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Div : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b => let ub := aU64OfInt b; if ub == 0 then AVal.err \"div0\" else aU64Val (aU64OfInt a / ub)\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Rem : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b => let ub := aU64OfInt b; if ub == 0 then AVal.err \"div0\" else aU64Val (aU64OfInt a % ub)\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64AddCarry : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b => AVal.int (if (aU64OfInt a).toNat + (aU64OfInt b).toNat >= 18446744073709551616 then 1 else 0)\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64SubBorrow : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b => AVal.int (if (aU64OfInt a).toNat < (aU64OfInt b).toNat then 1 else 0)\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64And : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a &&& aU64OfInt b) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Or  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a ||| aU64OfInt b) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Xor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a ^^^ aU64OfInt b) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Shl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a <<< (aU64OfInt b &&& 63)) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Shr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a >>> (aU64OfInt b &&& 63)) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Sar : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b =>\n",
+            "    let ua := (aU64OfInt a).toNat\n",
+            "    let sa : Int := if ua >= 9223372036854775808 then Int.ofNat ua - aU64Mod else Int.ofNat ua\n",
+            "    aU64Val (aU64OfInt (Int.fdiv sa ((2 : Int) ^ ((aU64OfInt b &&& 63).toNat))))\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Rotl : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b =>\n",
+            "    let ua := aU64OfInt a; let k := aU64OfInt b &&& 63\n",
+            "    aU64Val ((ua <<< k) ||| (ua >>> ((64 - k) &&& 63)))\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Rotr : AVal -> AVal -> AVal\n",
+            "  | AVal.int a, AVal.int b =>\n",
+            "    let ua := aU64OfInt a; let k := aU64OfInt b &&& 63\n",
+            "    aU64Val ((ua >>> k) ||| (ua <<< ((64 - k) &&& 63)))\n",
+            "  | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Eq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (aU64OfInt a == aU64OfInt b) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Lt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat < (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Le : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat <= (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Gt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat > (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n",
+            "@[simp] def aU64Ge : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat >= (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
+        ]
+    )
+
+# Bytes prelude chunk emitted after the text chunk: word loads, constructors, builders, checksums, u8-vec, and u64 ops.
 def xal_emit_prelude_bytes() -> str:
     return bytes_concat(
         [
             xal_emit_prelude_bytes_loads(),
             xal_emit_prelude_bytes_builders(),
             xal_emit_prelude_bytes_checksums(),
-            xal_emit_prelude_u8_word_ops()
+            xal_emit_prelude_u8_word_ops(),
+            xal_emit_prelude_u64_ops()
         ]
     )
 
 # AlienPrelude re-export names declared by the bytes chunks, appended to `xal-emit-prelude-exports`.
 def xal_emit_prelude_bytes_exports() -> str:
-    return ("aUtf8 aDecodeUtf8 aLeNat aBytesLoad aBytesU16At aBytesU32At aBytesU56At aBytesU64At aBytesU16BeAt " + "aBytesU32BeAt aLeBytes aLowBytes aBytesOfInt aBytesByte aBytesU32 aBytesU64 aStrbufMax aIsStrbuf aStrbufAppend " + "aStrbufNew aStrbufLen aStrbufToStr aStrbufPushByte aStrbufPushWord aStrbufPushU16 aStrbufPushU32 " + "aStrbufPushU56 aStrbufPushU64 aStrbufPushStr " + "aCrc32IeeeBit aCrc32IeeeByte aCrc32IeeeBytes aCrc32IeeeSlice aCrc32IeeeStr aCrc32IeeeU8Vec " + "aAdler32Canon aAdler32Step aAdler32Slice aAdler32Update aAdler32Combine " + "aU8VecLoad aU8VecU16At aU8VecU32At aU8VecU56At aU8VecSetWord aU8VecSetU16 aU8VecSetU32 aU8VecSetU56 " + "aU8VecCopy aU8VecFill")
+    return ("aUtf8 aDecodeUtf8 aLeNat aBytesLoad aBytesU16At aBytesU32At aBytesU56At aBytesU64At aBytesU16BeAt " + "aBytesU32BeAt aLeBytes aLowBytes aBytesOfInt aBytesByte aBytesU32 aBytesU64 aStrbufMax aIsStrbuf aStrbufAppend " + "aStrbufNew aStrbufLen aStrbufToStr aStrbufPushByte aStrbufPushWord aStrbufPushU16 aStrbufPushU32 " + "aStrbufPushU56 aStrbufPushU64 aStrbufPushStr " + "aCrc32IeeeBit aCrc32IeeeByte aCrc32IeeeBytes aCrc32IeeeSlice aCrc32IeeeStr aCrc32IeeeU8Vec " + "aAdler32Canon aAdler32Step aAdler32Slice aAdler32Update aAdler32Combine " + "aU8VecLoad aU8VecU16At aU8VecU32At aU8VecU56At aU8VecSetWord aU8VecSetU16 aU8VecSetU32 aU8VecSetU56 " + "aU64Mod aU64OfInt aU64Val aU64 aU64ToI64 aU64Not aU64BswapU aU64Bswap aU64Add aU64Sub aU64Mul aU64MulHi " + "aU64Div aU64Rem aU64AddCarry aU64SubBorrow aU64And aU64Or aU64Xor aU64Shl aU64Shr aU64Sar aU64Rotl aU64Rotr " + "aU64Eq aU64Lt aU64Le aU64Gt aU64Ge " + "aU8VecCopy aU8VecFill")
 

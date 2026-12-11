@@ -2867,13 +2867,7 @@ xae_eval_program(Forms0, Genv) ->
         false -> al_at(Ntr, 0)
     end,
     G2 = case (al_at(Genv, 17) =:= 'check-maps') of
-        true ->
-            al_put(G1, 17, case ((not al_truthy(Hasmac)) andalso
-    (not al_truthy(Hasm)) andalso
-    al_truthy(xae_plain_map_program_p(ExpandedT15))) of
-    true -> 'plain-maps';
-    false -> nil
-end);
+        true -> al_put(G1, 17, 'plain-maps');
         false -> G1
     end,
     {values, V, Ng} = xae_eval_forms_loop(xae_trait_order(EvalForms), G2, nil),

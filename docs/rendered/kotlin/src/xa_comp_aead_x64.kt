@@ -1760,8 +1760,15 @@ private fun xaAeadGcmTailOnto(acc: Any?, nr: Any?, p: Any?): Any? {
         subRi(1L, 16L),
         jmp(p + "_bulk1"),
         label(p + "_rem"),
+        movRm(8L, 4L, 272L),
+        movRm(0L, 8L, 104L),
         cmpRi(1L, 0L),
+        jcc("ne", p + "_rem_go"),
+        cmpRi(9L, 0L),
+        jcc("ne", p + "_payload_done"),
+        cmpRi(0L, 0L),
         jcc("e", p + "_payload_done"),
+        label(p + "_rem_go"),
         movdquXm(12L, 4L, 304L),
         padddXx(11L, 12L),
         movdqaXx(0L, 11L),
@@ -1774,6 +1781,8 @@ private fun xaAeadGcmTailOnto(acc: Any?, nr: Any?, p: Any?): Any? {
         pxorXx(1L, 1L),
         movdquMx(4L, 288L, 1L),
         xorRr(10L, 10L),
+        cmpRi(1L, 0L),
+        jcc("e", p + "_rem_tail"),
         label(p + "_rem_lp"),
         movzxRm8(0L, 6L, 0L),
         movRr(11L, 4L),
@@ -1793,6 +1802,25 @@ private fun xaAeadGcmTailOnto(acc: Any?, nr: Any?, p: Any?): Any? {
         addRi(10L, 1L),
         cmpRr(10L, 1L),
         jcc("b", p + "_rem_lp"),
+        label(p + "_rem_tail"),
+        cmpRi(9L, 0L),
+        jcc("ne", p + "_rem_gh"),
+        movRm(8L, 4L, 272L),
+        movRm(0L, 8L, 104L),
+        cmpRi(0L, 0L),
+        jcc("e", p + "_rem_gh"),
+        andRi(0L, 255L),
+        movRr(11L, 4L),
+        addRi(11L, 256L),
+        addRr(11L, 10L),
+        movzxRm8(8L, 11L, 0L),
+        xorRr(8L, 0L),
+        movMr8(2L, 0L, 8L),
+        movRr(11L, 4L),
+        addRi(11L, 288L),
+        addRr(11L, 10L),
+        movMr8(11L, 0L, 8L),
+        label(p + "_rem_gh"),
         movdquXm(0L, 4L, 288L)
     )
     return xaAeadGhashBlock(a6, 0L)
@@ -2008,6 +2036,13 @@ private fun xaRtAeadGcmOnto(acc: Any?, nr: Any?, name: Any?, p: Any?): Any? {
         label(p + "_payload_done"),
         movRm(8L, 4L, 272L),
         movRm(0L, 8L, 40L),
+        cmpRi(9L, 0L),
+        jcc("ne", p + "_len_nt"),
+        movRm(10L, 8L, 104L),
+        cmpRi(10L, 0L),
+        jcc("e", p + "_len_nt"),
+        addRi(0L, 1L),
+        label(p + "_len_nt"),
         shlRi(0L, 3L),
         movMr(4L, 256L, 0L),
         movRm(0L, 8L, 24L),
@@ -4183,6 +4218,8 @@ fun xaRtAeadNeededP(rtNames: Any?): Any? {
         (xaSbHasP("rt_fbip_secret_slot_aead_seal_into", rtNames)) != null ||
         (xaSbHasP("rt_b_secret_slot_aead_open_into", rtNames)) != null ||
         (xaSbHasP("rt_fbip_secret_slot_aead_open_into", rtNames)) != null ||
+        (xaSbHasP("rt_b_secret_slot_tls13_seal", rtNames)) != null ||
+        (xaSbHasP("rt_b_secret_slot_tls13_open", rtNames)) != null ||
         (xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames)) != null ||
         (xaSbHasP("rt_b_secret_slot_hmac_into", rtNames)) != null ||
         (xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames)) != null ||

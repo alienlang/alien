@@ -1614,7 +1614,7 @@
              (g1 (xae-genv-with-structs genv (if (null (at ntr 1)) smap1d (put smap1d '__t21n_dflt (at ntr 1)))))
              (eval-forms (if (xae-genv-ctr genv) (xae-t12e-wr-program (at ntr 0) smap1) (at ntr 0)))
              (g2 (if (eq (at genv 17) 'check-maps)
-                   (put g1 17 (if (and (not hasmac) (not hasm) (xae-plain-map-program-p expanded-t15)) 'plain-maps nil))
+                   (put g1 17 'plain-maps)
                    g1)))
         (bind (v ng) (xae-eval-forms-loop (xae-trait-order eval-forms) g2 nil)
           (let ((smap2 (xae-genv-structs ng)))

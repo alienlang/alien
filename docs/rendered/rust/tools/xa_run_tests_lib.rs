@@ -457,6 +457,7 @@ pub mod xa_run_tests_lib {
             "tests/compiler/p5_dwarf_10target_structs_test.aln",
             "tests/compiler/p6_dwarf_param_ffi_cfi_test.aln",
             "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln",
+            "tests/compiler/p7_headroom_warn_unreach_test.aln",
             "tests/run_alien_s_selftest.aln",
             "tests/run_alien_s_num_selftest.aln",
             "tests/run_alien_s_s2_mmio_test.aln",

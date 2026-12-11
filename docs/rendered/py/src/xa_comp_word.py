@@ -418,6 +418,12 @@ def xa_word_ret_type(hn, argc):
         return "opt:u8-vec"
     elif (al_equal(argc, 7) and al_equal(hn, "i32-vec-argon2-fill-block")):
         return "i32-vec"
+    elif (al_equal(argc, 6) and al_equal(hn, "i32-vec-vp8l-xform")):
+        return "i32-vec"
+    elif (al_equal(argc, 5) and al_equal(hn, "i32-vec-jpeg-idct8x8")):
+        return "i32-vec"
+    elif (al_equal(argc, 7) and al_equal(hn, "i64-vec-jpeg-fdct8x8")):
+        return "i64-vec"
     elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-hmac-into")):
         return 1
     elif (al_equal(argc, 4) and al_equal(hn, "secret-slot-hkdf-expand")):
@@ -546,6 +552,25 @@ def xa_word_arg_type(hn, argc, idx):
             return "i32-vec"
         elif (al_equal(idx, 2) or al_equal(idx, 4)):
             return 0
+        else:
+            return 1
+    elif (al_equal(argc, 6) and al_equal(hn, "i32-vec-vp8l-xform")):
+        if (al_equal(idx, 1) or al_equal(idx, 3)):
+            return "i32-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 5) and al_equal(hn, "i32-vec-jpeg-idct8x8")):
+        if al_equal(idx, 0):
+            return "i32-vec"
+        elif al_equal(idx, 3):
+            return "i64-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 7) and al_equal(hn, "i64-vec-jpeg-fdct8x8")):
+        if (al_equal(idx, 0) or al_equal(idx, 5)):
+            return "i64-vec"
+        elif al_equal(idx, 2):
+            return "u8-vec"
         else:
             return 1
     elif (al_equal(argc, 3) and
@@ -769,7 +794,11 @@ def xa_word_rt_kind(rtn):
         "rt_b_u8_vec_macc_u8",
         "rt_fbip_u8_vec_macc_u8",
         "rt_b_u8_vec_resample_v16",
-        "rt_fbip_u8_vec_resample_v16"
+        "rt_fbip_u8_vec_resample_v16",
+        "rt_b_u8_vec_png_unfilter_row",
+        "rt_fbip_u8_vec_png_unfilter_row",
+        "rt_b_u8_vec_vp8_lpf",
+        "rt_fbip_u8_vec_vp8_lpf"
     )):
         return "u8-vec"
     elif al_truthy(xa_str_in(
@@ -777,9 +806,15 @@ def xa_word_rt_kind(rtn):
         "rt_b_u8_vec_resample_h",
         "rt_fbip_u8_vec_resample_h",
         "rt_b_i32_vec_argon2_fill_block",
-        "rt_fbip_i32_vec_argon2_fill_block"
+        "rt_fbip_i32_vec_argon2_fill_block",
+        "rt_b_i32_vec_vp8l_xform",
+        "rt_fbip_i32_vec_vp8l_xform",
+        "rt_b_i32_vec_jpeg_idct8x8",
+        "rt_fbip_i32_vec_jpeg_idct8x8"
     )):
         return "i32-vec"
+    elif al_truthy(xa_str_in(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8")):
+        return "i64-vec"
     elif al_truthy(xa_word_strbuf_rt_p(rtn)):
         return "strbuf"
     else:
@@ -804,7 +839,11 @@ def xa_word_strbuf_rt_p(rtn):
 # fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 def xa_word_rt_kind_fact(rtn):
     k = xa_word_rt_kind(rtn)
-    if (al_equal(k, "vec") or al_equal(k, "strbuf") or al_equal(k, "u8-vec") or al_equal(k, "i32-vec")):
+    if (al_equal(k, "vec") or
+        al_equal(k, "strbuf") or
+        al_equal(k, "u8-vec") or
+        al_equal(k, "i32-vec") or
+        al_equal(k, "i64-vec")):
         return ["kind", k]
     else:
         return None
@@ -861,6 +900,11 @@ def xa_word_rt_nogc_p(rtn):
                     "rt_r4_macc_u8_hw",
                     "rt_r4_resample_h_hw",
                     "rt_r4_resample_v16_hw",
+                    "rt_r5_png_unfilter_hw",
+                    "rt_r5_vp8l_xform_hw",
+                    "rt_r5_idct8x8_hw",
+                    "rt_r5_fdct8x8_hw",
+                    "rt_r5_vp8_lpf_hw",
                     "rt_b_crc32_ieee_str",
                     "rt_b_crc32_ieee_u8_vec",
                     "rt_b_adler32_update",
@@ -1038,10 +1082,13 @@ def xa_word_rt_arity5_p(rtn):
         "rt_b_u8_vec_eq_range",
         "rt_keccak1x_absorb_avx512",
         "rt_r4_swizzle4_hw",
-        "rt_r4_macc_u8_hw"
+        "rt_r4_macc_u8_hw",
+        "rt_r5_png_unfilter_hw",
+        "rt_b_i32_vec_jpeg_idct8x8",
+        "rt_fbip_i32_vec_jpeg_idct8x8"
     )
 
-# Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+# Runtime labels taking exactly six arguments for the backend ABI descriptors: R4/R5 6-arg builtins and HW leaves.
 def xa_word_rt_arity6_p(rtn):
     return xa_str_in(
         rtn,
@@ -1053,10 +1100,15 @@ def xa_word_rt_arity6_p(rtn):
         "rt_r4_deinterleave_hw",
         "rt_r4_interleave_hw",
         "rt_r4_resample_h_hw",
-        "rt_r4_resample_v16_hw"
+        "rt_r4_resample_v16_hw",
+        "rt_r5_fdct8x8_hw",
+        "rt_b_i32_vec_vp8l_xform",
+        "rt_fbip_i32_vec_vp8l_xform",
+        "rt_b_u8_vec_vp8_lpf",
+        "rt_fbip_u8_vec_vp8_lpf"
     )
 
-# Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+# Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4/R5 7-arg builtins.
 def xa_word_rt_arity7_p(rtn):
     return xa_str_in(
         rtn,
@@ -1065,7 +1117,9 @@ def xa_word_rt_arity7_p(rtn):
         "rt_b_u8_vec_interleave",
         "rt_fbip_u8_vec_interleave",
         "rt_b_i32_vec_argon2_fill_block",
-        "rt_fbip_i32_vec_argon2_fill_block"
+        "rt_fbip_i32_vec_argon2_fill_block",
+        "rt_b_i64_vec_jpeg_fdct8x8",
+        "rt_fbip_i64_vec_jpeg_fdct8x8"
     )
 
 # Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
@@ -1125,7 +1179,10 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_adler32_update",
         "rt_adler32_hw",
         "rt_b_u8_vec_fill",
-        "rt_fbip_u8_vec_fill"
+        "rt_fbip_u8_vec_fill",
+        "rt_r5_vp8l_xform_hw",
+        "rt_r5_idct8x8_hw",
+        "rt_r5_vp8_lpf_hw"
     )
 
 # True when both backend kits give runtime label `rtn` the fixed arity `n`.

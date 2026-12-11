@@ -2997,7 +2997,7 @@ private fun xafXformItemsLoop(items: List<List<Any?>>, bound: Map<Any?, Any?>, f
         val it = items.first
         val nd = xafItemNode(it)
         if (nd[0] == "list") {
-            val (chg, nd2) = xafXformNode(nd, bound, flags)
+            val (chg, nd2) = if (flags[4] != null) xafXformNode(nd, bound, flags) else xafXformNodeInner(nd, bound, flags)
             if (chg != null) {
                 return xafXformItemsChanged(
                     items.second,

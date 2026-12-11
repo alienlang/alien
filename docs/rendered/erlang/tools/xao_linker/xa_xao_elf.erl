@@ -5276,11 +5276,16 @@ xal_link_emit_elf64(St) ->
 xal_elf_u16le(Bs, Off) ->
     (al_at(Bs, Off) bor al_wrap((al_at(Bs, al_wrap((Off + 1))) bsl 8))).
 
-%% Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+%% Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+%% so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 % local
 % -spec xal_elf_u64le(string(), integer()) -> integer().
 xal_elf_u64le(Bs, Off) ->
-    (xal_u32_le(Bs, Off) bor al_wrap((xal_u32_le(Bs, al_wrap((Off + 4))) bsl 32))).
+    Hi = xal_u32_le(Bs, al_wrap((Off + 4))),
+    case (Hi >= 268435456) of
+        true -> -1;
+        false -> (xal_u32_le(Bs, Off) bor al_wrap((Hi bsl 32)))
+    end.
 
 %% True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
 % local
@@ -5376,7 +5381,9 @@ xal_dbg_patch_elf_bss_size(Bs, BssSize) ->
                     ShAddr = xal_elf_u64le(Bs, al_wrap((BssHdr + 16))),
                     ShSzOff = al_wrap((BssHdr + 32)),
                     ShSz = xal_elf_u64le(Bs, ShSzOff),
-                    case (not ((ShAddr >= PVaddr) andalso
+                    case (not ((PVaddr >= 0) andalso
+                        (PMemsz >= 0) andalso
+                        (ShAddr >= PVaddr) andalso
                         (ShSz >= 0) andalso
                         (al_wrap((ShAddr + ShSz)) =:= al_wrap((PVaddr + PMemsz))))) of
                         true -> nil;

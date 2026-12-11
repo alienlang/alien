@@ -156,6 +156,7 @@ private func xavAmirRripRawLblP(_ lbl: Any?, _ codeLbls: XaiStrSet) -> Bool {
         (lbl == "rt_has_avx2_fma" ||
             lbl == "rt_has_f16c" ||
             lbl == "rt_has_fsgsbase" ||
+            lbl == "rt_hash_seed" ||
             xavStrStartsWithP(lbl, "xpc_") != nil))
 }
 
@@ -559,13 +560,17 @@ private func xavAmirD4aPrivOpP(_ op: Int64) -> Bool {
     return ((op >= 227 && op <= 234) || op == 237)
 }
 
-/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls.
 private func xavAmirUnprivD4aInsts(_ insts: Any?, _ fnName: String, _ idx: Int64) -> String? {
     if insts == nil {
         return nil
     } else {
         let ins = insts.0
-        if (pairp(ins) && fixnump(ins.0) != nil && xavAmirD4aPrivOpP(ins.0)) {
+        if (pairp(ins) &&
+            ({
+                let op = ins.0
+                return (fixnump(op) != nil && op >= 227 && (op <= 234 || op == 237))
+            }()) != nil) {
             return fnName + "@" + String(idx) + ": forbidden privileged ISA op in unprivileged AIR-bound MIR: " + String(ins.0)
         } else {
             return xavAmirUnprivD4aInsts(insts.1, fnName, idx + 1)
@@ -579,7 +584,8 @@ func xavAmirCheckUnprivD4aFns(_ mirFns: Any?) -> String? {
         return nil
     } else {
         let fe = mirFns.0
-        let e = ((pairp(fe) && xavListLen(fe) >= 5 && pairp(nth(4, fe))) ? xavAmirUnprivD4aInsts(nth(4, fe), String(nth(0, fe)), 0) : nil)
+        let t4 = ((pairp(fe) && pairp(fe.1) && pairp(cddr(fe)) && pairp(cddr(fe).1)) ? cddr(cddr(fe)) : nil)
+        let e = ((pairp(t4) && pairp(t4.0)) ? xavAmirUnprivD4aInsts(t4.0, String(fe.0), 0) : nil)
         if e != nil {
             return e
         } else {
@@ -616,8 +622,8 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
     } else {
         let op = ins.0
         let alen = xavListLen(ins)
-        if (!numberp(op) || op < 0 || op > 244 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..244: " + String(op)
+        if (!numberp(op) || op < 0 || op > 248 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..248: " + String(op)
         } else {
             switch op {
             case 0, 5, 6, 7, 8, 9, 15, 16, 17, 47, 180:
@@ -659,7 +665,7 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
                 } else {
                     return fnName + "@" + String(idx) + ": invalid VEX yyy operand in op " + String(op)
                 }
-            case 40, 42, 44, 187, 120:
+            case 40, 42, 44, 187, 120, 246, 247:
                 if !((alen == 4 || alen == 5) &&
                     xavRegOkP(xavI1(ins)) != nil &&
                     xavRegOkP(xavI2(ins)) != nil &&
@@ -704,7 +710,7 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
                 } else {
                     return nil
                 }
-            case 41, 43, 45, 188:
+            case 41, 43, 45, 188, 248:
                 if !((alen == 4 || alen == 5) &&
                     xavRegOkP(xavI1(ins)) != nil &&
                     xavRegOkP(xavI2(ins)) != nil &&
@@ -737,14 +743,14 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
                 } else {
                     return fnName + "@" + String(idx) + ": invalid mov-mi64 operand in op 142"
                 }
-            case 143:
+            case 143, 245:
                 if (alen == 4 &&
                     xavRegOkP(xavI1(ins)) != nil &&
                     xavRegOkP(xavI2(ins)) != nil &&
                     xavI32OkP(xavI3(ins)) != nil) {
                     return nil
                 } else {
-                    return fnName + "@" + String(idx) + ": invalid movzx-rm16 operand in op 143"
+                    return fnName + "@" + String(idx) + ": invalid movzx-rm16 operand in op " + String(op)
                 }
             case 144:
                 if (alen == 4 &&
@@ -1067,7 +1073,7 @@ func xavAmirRwMasks(_ ins: Any?) -> Any? {
     case 141:
         let b = xavBitm(xavI1(ins))
         return (b, b, 0, 0)
-    case 143:
+    case 143, 245:
         return (xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
     case 144:
         return (xavBitm(xavI1(ins)) | xavBitm(xavI3(ins)), 0, 0, 0)
@@ -1090,7 +1096,7 @@ func xavAmirMemInfo(_ ins: Any?) -> Any? {
         return (1, xavI2(ins), xavI3(ins), 8)
     case 3, 142:
         return (3, xavI1(ins), xavI2(ins), 8)
-    case 143:
+    case 143, 245:
         return (1, xavI2(ins), xavI3(ins), 2)
     case 144:
         return (4, xavI1(ins), xavI2(ins), 2)
@@ -1504,6 +1510,7 @@ func xavAmirRtNhrSafeP(_ tgt: String, _ strictNoalloc: XaiStrSet) -> Bool {
         !(tgt == "rt_rem_slot") &&
         !(tgt == "rt_w1d_in_nursery") &&
         !(tgt == "rt_w1d_vec_writable") &&
+        !(tgt == "rt_w1d_hash_seed") &&
         !(stringEqAt(tgt, 0, "rt_arena_") != nil))
 }
 
@@ -1730,7 +1737,7 @@ private func xavAmirNhrScanInsts(_ insts: [Any], _ idx: Int64, _ blkStart: Int64
         let ins = insts.0
         let op = ins.0
         let nextBs = ((numberp(op) && (op == 0 || op == 5 || op == 6 || op == 7 || op == 8 || op == 21 || op == 60)) ? idx + 1 : blkStart)
-        if (!numberp(op) || op < 0 || op > 244 || op == 146 || op == 147 || op == 149 || op == 182) {
+        if (!numberp(op) || op < 0 || op > 248 || op == 146 || op == 147 || op == 149 || op == 182) {
             return (nil, 0)
         } else {
             let (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)
@@ -2611,7 +2618,7 @@ func xavAmirUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevAu
     case 140:
         let d = xavI2(ins)
         return (xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
-    case 141, 143:
+    case 141, 143, 245:
         let d = xavI1(ins)
         return (xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
     case 145:
@@ -3058,7 +3065,7 @@ private func xavAmirUpdateVkindB(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64,
 /// GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 func xavAmirEscapeSrc(_ ins: [Any]) -> Int64 {
     switch ins.0 {
-    case 3, 39, 41, 43, 45, 188, 190, 72, 73, 74, 136, 144:
+    case 3, 39, 41, 43, 45, 188, 190, 248, 72, 73, 74, 136, 144:
         return xavI3(ins)
     case 17, 71, 79, 92:
         return xavI2(ins)
@@ -3807,13 +3814,13 @@ private func xavAmirLlblStep(_ ins: [Any], _ prevIns: Any?, _ fpm: XaiFpMap, _ f
             } else {
                 return m0 & ((b ^ 65535) & 65535)
             }
-        } else if (op == 2 || op == 38 || op == 135 || op == 143) {
+        } else if (op == 2 || op == 38 || op == 135 || op == 143 || op == 245) {
             let b = xavBit(nth(1, ins))
             let w = ({
                 switch op {
                 case 38:
                     return 1
-                case 143:
+                case 143, 245:
                     return 2
                 case 135:
                     return 4
@@ -3827,7 +3834,7 @@ private func xavAmirLlblStep(_ ins: [Any], _ prevIns: Any?, _ fpm: XaiFpMap, _ f
             } else {
                 return m0 & ((b ^ 65535) & 65535)
             }
-        } else if (op == 40 || op == 42 || op == 44 || op == 187 || op == 120) {
+        } else if (op == 40 || op == 42 || op == 44 || op == 187 || op == 120 || op == 246 || op == 247) {
             let b = xavBit(nth(1, ins))
             if (xavAmirLlblRegP(fpm, nth(2, ins)) ||
                 xavAmirLlblRegP(fpm, nth(3, ins)) ||
@@ -3931,7 +3938,10 @@ private func xavAmirAddrReadOpP(_ op: Int64) -> Bool {
         op == 73 ||
         op == 120 ||
         op == 135 ||
-        op == 143)
+        op == 143 ||
+        op == 245 ||
+        op == 246 ||
+        op == 247)
 }
 
 /// True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the

@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -670,14 +684,14 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 		} else {
 			return xavFpmLoadDst(f0, fpm, d, base, disp, 8)
 		}
-	case 38, 135, 143:
+	case 38, 135, 143, 245:
 		d := xavI1(ins)
 		w := func() any {
 			__xar_case_k_2 := op
 			switch __xar_case_k_2 {
 			case 38:
 				return 1
-			case 143:
+			case 143, 245:
 				return 2
 			default:
 				return 4
@@ -689,7 +703,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 		} else {
 			return xavFpmLoadDst(f0, fpm, d, xavI2(ins), xavI3(ins), w)
 		}
-	case 40, 42, 44, 187, 120:
+	case 40, 42, 44, 187, 120, 246, 247:
 		d := xavI1(ins)
 		f0 := xavFpmDelReg(fpm, xavI1(ins))
 		if ((d == 4) ||
@@ -809,8 +823,15 @@ func xavFpmUsPut(fpm XaiFpMap, u any) XaiFpMap {
 // provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 func xavFpmBareP(fpm XaiFpMap) bool {
 	n := alLen(fpm)
-	return ((n == 0) ||
-		(n == alWrap((func() any { if alHas(fpm, 40) { return 1 }; return 0 }() + func() any { if alHas(fpm, 41) { return 1 }; return 0 }()))))
+	if (n == 0) {
+		return true
+	} else if (n > 2) {
+		return nil
+	} else if (n == 1) {
+		return (alHas(fpm, 40) || alHas(fpm, 41))
+	} else {
+		return (alHas(fpm, 40) && alHas(fpm, 41))
+	}
 }
 
 // Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
@@ -952,93 +973,124 @@ func xavAmirHpR12OkP(ins []any, fpm XaiFpMap, r12b int64) bool {
 	}
 }
 
-// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing
+// onto `fpm-out` with zero list/map allocations when headroom state is absent or unchanged.
 func xavAmirHpStep(ins []any, op int64, wmask int64, r12BorrowedP bool, fpm XaiFpMap, fpmOut XaiFpMap) XaiFpMap {
 	if alTruthy(r12BorrowedP) {
-		return xavFpmHpPut(fpmOut, nil)
+		if (alEq(fpmOut, fpm) && (xavFpmHp(fpm) == nil)) {
+			return fpmOut
+		} else {
+			return xavFpmHpPut(fpmOut, nil)
+		}
 	} else {
 		hp := xavFpmHp(fpm)
-		rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
-		grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
-		rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
-		hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
-		pre := func() any { if (hp == nil) { return nil }; return nth(4, hp) }()
-		rk1 := func() any {
-			if ((op == 4) && (xavI1(ins) == 7)) {
-				k := xavI2(ins)
-				if (alTruthy(fixnump(k)) && (k > 0) && ((k & 7) == 0)) {
-					return k
-				} else {
-					return 0
-				}
-			} else if (!((wmask & 128) == 0)) {
-				return 0
+		if ((hp == nil) && (!((op == 4) || (op == 14) || (op == 1)))) {
+			if alEq(fpmOut, fpm) {
+				return fpmOut
 			} else {
-				return rk
+				return xavFpmHpPut(fpmOut, nil)
 			}
-		}()
-		if (!((wmask & 8192) == 0)) {
-			return xavFpmHpPut(fpmOut, []any{0, 0, rk1, 0, nil})
-		} else if (!((wmask & 4096) == 0)) {
-			rem1 := func() any {
-				if ((op == 11) && (xavI1(ins) == 12) && alTruthy(fixnump(xavI2(ins))) && (rem >= xavI2(ins))) {
-					return alWrap((rem - xavI2(ins)))
-				} else if ((op == 14) &&
-					(xavI1(ins) == 12) &&
-					(xavI2(ins) == 0) &&
-					alTruthy(fixnump(xavI3(ins))) &&
-					(grant >= xavI3(ins))) {
-					return alWrap((grant - xavI3(ins)))
-				} else if ((op == 14) &&
-					(xavI1(ins) == 12) &&
-					(xavI2(ins) == 12) &&
-					alTruthy(fixnump(xavI3(ins))) &&
-					(rem >= xavI3(ins))) {
-					return alWrap((rem - xavI3(ins)))
-				} else {
-					return 0
-				}
-			}()
-			return xavFpmHpPut(fpmOut, []any{rem1, 0, rk1, 0, nil})
 		} else {
-			grant1 := func() any { if ((wmask & 1) == 0) { return grant }; return 0 }()
-			hc1 := (hc & ((wmask ^ 65535) & 65535))
-			pre0 := func() any { if (pre == nil) { return nil }; return xavHpPreDelMask(pre, wmask, nil) }()
-			pre1 := func() any {
-				if ((op == 14) &&
-					(!(xavI1(ins) == 12)) &&
-					alTruthy(fixnump(xavI3(ins))) &&
-					(xavI3(ins) > 0) &&
-					((xavI3(ins) & 7) == 0)) {
-					b := xavI2(ins)
-					if (b == 12) {
-						return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), nil)
-					} else if (xavHpPreGet(pre, b) >= 0) {
-						return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, b) + xavI3(ins))), nil)
+			rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
+			grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
+			rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
+			hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
+			pre := func() any { if (hp == nil) { return nil }; return nth(4, hp) }()
+			rk1 := func() any {
+				if ((op == 4) && (xavI1(ins) == 7)) {
+					k := xavI2(ins)
+					if (alTruthy(fixnump(k)) && (k > 0) && ((k & 7) == 0)) {
+						return k
 					} else {
-						return pre0
+						return 0
 					}
-				} else if ((op == 11) &&
-					(!(xavI1(ins) == 12)) &&
-					alTruthy(fixnump(xavI2(ins))) &&
-					(xavI2(ins) > 0) &&
-					((xavI2(ins) & 7) == 0) &&
-					(xavHpPreGet(pre, xavI1(ins)) >= 0)) {
-					return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, xavI1(ins)) + xavI2(ins))), nil)
-				} else if ((op == 1) && (!(xavI1(ins) == 12))) {
-					s := xavI2(ins)
-					if (s == 12) {
-						return xavHpPrePut(pre0, xavI1(ins), 0, nil)
-					} else if (xavHpPreGet(pre, s) >= 0) {
-						return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), nil)
-					} else {
-						return pre0
-					}
+				} else if (!((wmask & 128) == 0)) {
+					return 0
 				} else {
-					return pre0
+					return rk
 				}
 			}()
-			return xavFpmHpPut(fpmOut, []any{rem, grant1, rk1, hc1, pre1})
+			if (!((wmask & 8192) == 0)) {
+				if ((hp == nil) && (rk1 == 0) && alEq(fpmOut, fpm)) {
+					return fpmOut
+				} else {
+					return xavFpmHpPut(fpmOut, []any{0, 0, rk1, 0, nil})
+				}
+			} else if (!((wmask & 4096) == 0)) {
+				rem1 := func() any {
+					if ((op == 11) && (xavI1(ins) == 12) && alTruthy(fixnump(xavI2(ins))) && (rem >= xavI2(ins))) {
+						return alWrap((rem - xavI2(ins)))
+					} else if ((op == 14) &&
+						(xavI1(ins) == 12) &&
+						(xavI2(ins) == 0) &&
+						alTruthy(fixnump(xavI3(ins))) &&
+						(grant >= xavI3(ins))) {
+						return alWrap((grant - xavI3(ins)))
+					} else if ((op == 14) &&
+						(xavI1(ins) == 12) &&
+						(xavI2(ins) == 12) &&
+						alTruthy(fixnump(xavI3(ins))) &&
+						(rem >= xavI3(ins))) {
+						return alWrap((rem - xavI3(ins)))
+					} else {
+						return 0
+					}
+				}()
+				if ((hp == nil) && (rem1 == 0) && (rk1 == 0) && alEq(fpmOut, fpm)) {
+					return fpmOut
+				} else {
+					return xavFpmHpPut(fpmOut, []any{rem1, 0, rk1, 0, nil})
+				}
+			} else {
+				grant1 := func() any { if ((wmask & 1) == 0) { return grant }; return 0 }()
+				hc1 := (hc & ((wmask ^ 65535) & 65535))
+				pre0 := func() any { if (pre == nil) { return nil }; return xavHpPreDelMask(pre, wmask, nil) }()
+				pre1 := func() any {
+					if ((op == 14) &&
+						(!(xavI1(ins) == 12)) &&
+						alTruthy(fixnump(xavI3(ins))) &&
+						(xavI3(ins) > 0) &&
+						((xavI3(ins) & 7) == 0)) {
+						b := xavI2(ins)
+						if (b == 12) {
+							return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), nil)
+						} else if (xavHpPreGet(pre, b) >= 0) {
+							return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, b) + xavI3(ins))), nil)
+						} else {
+							return pre0
+						}
+					} else if ((op == 11) &&
+						(!(xavI1(ins) == 12)) &&
+						alTruthy(fixnump(xavI2(ins))) &&
+						(xavI2(ins) > 0) &&
+						((xavI2(ins) & 7) == 0) &&
+						(xavHpPreGet(pre, xavI1(ins)) >= 0)) {
+						return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, xavI1(ins)) + xavI2(ins))), nil)
+					} else if ((op == 1) && (!(xavI1(ins) == 12))) {
+						s := xavI2(ins)
+						if (s == 12) {
+							return xavHpPrePut(pre0, xavI1(ins), 0, nil)
+						} else if (xavHpPreGet(pre, s) >= 0) {
+							return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), nil)
+						} else {
+							return pre0
+						}
+					} else {
+						return pre0
+					}
+				}()
+				if (alEq(fpmOut, fpm) && (grant1 == grant) && (rk1 == rk) && (hc1 == hc) && alEq(pre1, pre)) {
+					return fpmOut
+				} else if ((rem == 0) && (grant1 == 0) && (rk1 == 0) && (hc1 == 0) && (pre1 == nil)) {
+					if ((hp == nil) && alEq(fpmOut, fpm)) {
+						return fpmOut
+					} else {
+						return xavFpmHpPut(fpmOut, nil)
+					}
+				} else {
+					return xavFpmHpPut(fpmOut, []any{rem, grant1, rk1, hc1, pre1})
+				}
+			}
 		}
 	}
 }
@@ -1506,9 +1558,9 @@ func xavInstRwMasks(ins any) any {
 		d := xavI1(ins)
 		s := xavI2(ins)
 		return alValues((xavBitm(d) | xavBitm(s)), xavBitm(d), 0, 0)
-	case 40, 42, 44, 187, 120:
+	case 40, 42, 44, 187, 120, 246, 247:
 		return alValues((xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0, 0)
-	case 41, 43, 45, 188, 190:
+	case 41, 43, 45, 188, 190, 248:
 		return alValues((xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), 0, 0, 0)
 	case 52:
 		return alValues(1, 4, 0, 0)
@@ -1862,7 +1914,9 @@ func xavMemAccessInfo(ins any) any {
 		return alValues(5, xavI1(ins), xavI2(ins), 32)
 	case 40:
 		return alValues(6, xavI2(ins), 0, 1)
-	case 42:
+	case 246:
+		return alValues(6, xavI2(ins), 0, 2)
+	case 42, 247:
 		return alValues(6, xavI2(ins), 0, 4)
 	case 44:
 		return alValues(6, xavI2(ins), 0, 8)
@@ -1878,7 +1932,7 @@ func xavMemAccessInfo(ins any) any {
 		return alValues(6, xavI2(ins), 0, 4)
 	case 41:
 		return alValues(7, xavI1(ins), 0, 1)
-	case 43:
+	case 43, 248:
 		return alValues(7, xavI1(ins), 0, 4)
 	case 45:
 		return alValues(7, xavI1(ins), 0, 8)
@@ -1970,7 +2024,7 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236:
+	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236, 245, 246, 247:
 		d := xavI1(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
 	case 53, 227, 228, 229:
@@ -2578,7 +2632,7 @@ func xavGprWriteSuperset(ins []any) int64 {
 		return 16
 	case 19:
 		return (xavBitm(xavI1(ins)) | 16)
-	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237, 239, 240, 241, 242:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 248, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237, 239, 240, 241, 242:
 		return 0
 	default:
 		_, wm, _, _ := xavAmirRwMasks(ins)
@@ -2786,7 +2840,7 @@ func xavImplIdiomW(imap XaiInstVec, lo int64, idx int64, f int64) int64 {
 func xavSlotEqPureOpP(op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206:
+	case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206, 245, 246, 247:
 		return true
 	default:
 		return nil

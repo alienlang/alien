@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -315,14 +329,16 @@ func xaBeA64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_slice_eq") ||
 				alEqual(rtName, "rt_val_to_i64") ||
 				alEqual(rtName, "rt_ryu_ent_mv") ||
-				alEqual(rtName, "rt_ryu_format"))
+				alEqual(rtName, "rt_ryu_format") ||
+				alEqual(rtName, "rt_err_u8_rng"))
 		case 14:
 			return (alEqual(rtName, "rt_b_functionp") ||
 				alEqual(rtName, "rt_b_slice_len") ||
 				alEqual(rtName, "rt_b_char_code") ||
 				alEqual(rtName, "rt_b_slice_ref") ||
 				alEqual(rtName, "rt_arena_enter") ||
-				alEqual(rtName, "rt_big_cmp_abs"))
+				alEqual(rtName, "rt_big_cmp_abs") ||
+				alEqual(rtName, "rt_err_i32_rng"))
 		case 15:
 			return (alEqual(rtName, "rt_b_u8_vec_len") ||
 				alEqual(rtName, "rt_b_u8_vec_ref") ||
@@ -340,7 +356,8 @@ func xaBeA64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_u8_vec_find") ||
 				alEqual(rtName, "rt_b_map_get_raw") ||
 				alEqual(rtName, "rt_b_map_has_raw") ||
-				alEqual(rtName, "rt_arena_exit_mv"))
+				alEqual(rtName, "rt_arena_exit_mv") ||
+				alEqual(rtName, "rt_w1d_hash_seed"))
 		case 17:
 			return (alEqual(rtName, "rt_b_char_code_at") ||
 				alEqual(rtName, "rt_b_string_eq_at") ||
@@ -357,11 +374,13 @@ func xaBeA64RtNogcP(rtName string) bool {
 		case 19:
 			return (alEqual(rtName, "rt_b_recv_stash_put") ||
 				alEqual(rtName, "rt_b_shm_ring_close") ||
-				alEqual(rtName, "rt_w1d_vec_writable"))
+				alEqual(rtName, "rt_w1d_vec_writable") ||
+				alEqual(rtName, "rt_b_map_get_id_sub"))
 		case 20:
 			return (alEqual(rtName, "rt_map_get_str_range") ||
 				alEqual(rtName, "rt_b_map_get_sym_raw") ||
 				alEqual(rtName, "rt_b_map_has_sym_raw") ||
+				alEqual(rtName, "rt_b_map_get_str_sub") ||
 				alEqual(rtName, "rt_b_bytes_find_byte") ||
 				alEqual(rtName, "rt_b_recv_stash_take") ||
 				alEqual(rtName, "rt_b_shm_ring_attach") ||
@@ -553,7 +572,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 		case 13:
 			if (alEqual(rtName, "rt_b_cli_args") ||
 				alEqual(rtName, "rt_b_make_map") ||
-				alEqual(rtName, "rt_b_sys_argv")) {
+				alEqual(rtName, "rt_b_sys_argv") ||
+				alEqual(rtName, "rt_err_u8_rng")) {
 				return 0
 			} else if (alEqual(rtName, "rt_arena_exit") ||
 				alEqual(rtName, "rt_b_f32_vecp") ||
@@ -580,7 +600,9 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				return -1
 			}
 		case 14:
-			if (alEqual(rtName, "rt_arena_enter") || alEqual(rtName, "rt_b_read_line")) {
+			if (alEqual(rtName, "rt_arena_enter") ||
+				alEqual(rtName, "rt_b_read_line") ||
+				alEqual(rtName, "rt_err_i32_rng")) {
 				return 0
 			} else if (alEqual(rtName, "rt_b_bytes_u32") ||
 				alEqual(rtName, "rt_b_bytes_u64") ||
@@ -756,7 +778,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_shm_ring_close") ||
 			alEqual(rtName, "rt_b_unix_read_line")) {
 			return 1
-		} else if (alEqual(rtName, "rt_str_range_to_str") || alEqual(rtName, "rt_str_range_to_sym")) {
+		} else if (alEqual(rtName, "rt_str_range_to_str") ||
+			alEqual(rtName, "rt_str_range_to_sym") ||
+			alEqual(rtName, "rt_b_map_get_id_sub")) {
 			return 3
 		} else if alEqual(rtName, "rt_jit_invoke_tramp") {
 			return 7
@@ -781,6 +805,7 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return 2
 		} else if (alEqual(rtName, "rt_b_bytes_find_byte") ||
 			alEqual(rtName, "rt_b_bytes_patch_u32") ||
+			alEqual(rtName, "rt_b_map_get_str_sub") ||
 			alEqual(rtName, "rt_ffi_f64_dot_ptr_u") ||
 			alEqual(rtName, "rt_sha1_blocks_shani")) {
 			return 3

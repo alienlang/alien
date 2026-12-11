@@ -1938,7 +1938,7 @@
     (let* ((it (car items))
            (nd (xaf-item-node it)))
       (if (eq (at nd 0) 'list)
-        (bind (chg nd2) (xaf-xform-node nd bound flags)
+        (bind (chg nd2) (if (at flags 4) (xaf-xform-node nd bound flags) (xaf-xform-node-inner nd bound flags))
           (if chg
             (xaf-xform-items-changed (cdr items) bound flags
               (cons (xaf-item-with-node it nd2) (xaf-xform-items-prefix orig n nil)))

@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -5170,11 +5184,7 @@ func xavA64VerifyAirFileRt(airPath string, rtTbls []any) (bool, string, int64, i
 		if (!(vecp(rf) && alEq(alAt(rf, 0), alSym("ok")))) {
 			return nil, alCat("AIR read error in ", airPath, ": ", alStr(alAt(rf, 1))), 0, 0, 0
 		} else {
-			pr := xaTry(
-				func() any {
-					return parseLisp(alAt(rf, 1))
-				},
-			)
+			pr := tryParseLisp(alAt(rf, 1))
 			if (!(vecp(pr) && alEq(alAt(pr, 0), alSym("ok")))) {
 				return nil, alCat("AIR parse error in ", airPath, ": ", alStr(alAt(pr, 1))), 0, 0, 0
 			} else {

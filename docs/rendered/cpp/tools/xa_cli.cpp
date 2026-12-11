@@ -269,8 +269,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -374,7 +373,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -501,6 +505,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_air_rt_w1_sys_gc_b.aln",
     "xa_air_rt_w1_sys_io.aln",
     "xa_air_rt_w1_fd.aln",
+    "xa_air_rt_w1_r5.aln",
     "xa_air_rt_w1_uring.aln",
     "xa_air_rt_w2_sb.aln",
     "xa_air_rt_w2_sb_iso.aln",
@@ -522,6 +527,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_air_opt_ipa.aln",
     "xa_air_opt_ipa_ret.aln",
     "xa_air_opt_airl_a.aln",
+    "xa_air_opt_airl_a2.aln",
     "xa_air_opt_licm.aln",
     "xa_air_opt_loop.aln",
     "xa_air_opt_loop_vec.aln",
@@ -539,15 +545,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_be_x64.aln",
     "xa_be_x64_isel_a.aln",
     "xa_be_x64_isel_b.aln",
+    "xa_be_x64_isel_c.aln",
     "xa_be_x64_term.aln",
     "xa_be_x64_peep.aln",
     "xa_be_x64_opts_a.aln",
     "xa_be_x64_opts_b.aln",
     "xa_be_x64_api.aln",
+    "xa_be_x64_api_b.aln",
     "xa_be_x64_selftest_a.aln",
     "xa_be_x64_selftest_b.aln",
     "xa_be_x64_leaf.aln",
     "xa_be_x64_media_leaf.aln",
+    "xa_be_x64_r5_leaf.aln",
     "xa_be_a64.aln",
     "xa_be_a64_asm_a.aln",
     "xa_be_a64_asm_b.aln",
@@ -562,20 +571,24 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_be_a64_prog_a.aln",
     "xa_be_a64_prog_b.aln",
     "xa_be_a64_media_leaf.aln",
+    "xa_be_a64_r5_leaf.aln",
     "xa_be_a64_selftest_a.aln",
     "xa_be_a64_selftest_b.aln",
     "xa_be_wasm.aln",
     "xa_be_wasm_isel.aln",
+    "xa_be_wasm_isel_b.aln",
     "xa_be_wasm_vec.aln",
     "xa_be_wasm_diet.aln",
     "xa_be_wasm_cfg.aln",
     "xa_be_wasm_media_leaf.aln",
+    "xa_be_wasm_r5_leaf.aln",
     "xa_comp_mac.aln",
     "xa_comp_mac_struct.aln",
     "xa_comp_newtype.aln",
     "xa_comp_mac_match.aln",
     "xa_comp_mpat.aln",
     "xa_comp_mac_expand.aln",
+    "xa_comp_mac_expand_b.aln",
     "xa_comp_mac_hygiene.aln",
     "xa_comp_mac_module.aln",
     "xa_comp_traits.aln",

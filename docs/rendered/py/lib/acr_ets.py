@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 38 fns, 3 structs | 24 effectful]
+# [Alien pure view (python) | 40 fns, 3 structs | 26 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -12,10 +12,14 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
+    if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -25,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -39,6 +43,28 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # module acr_ets
 
 # export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
+
+import acr_ref as ref
+
+# Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+# local
+# !caps: !actors
+def acr_ets____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
+    _s = self()
+    if al_eq(p, _s):
+        return True
+    else:
+        return pidp(p)
+
+# Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+# local
+# !caps: (!io !actors)
+def acr_ets__ets_fresh_ref() -> int:
+    r = ref.acr_make_ref()
+    if (r is None):
+        return sys_time_ns()
+    else:
+        return r
 
 # Reply messages sent from a shard actor back to the calling actor.
 @dataclass(frozen=True)
@@ -258,67 +284,67 @@ def acr_ets__ets_write_entries(data: dict[str, str], entries: list[tuple[str, st
 def acr_ets__ets_shard_loop(data: dict[str, str]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrEts__EtsCmdPut(key, val, from_, ref, dl):
+        case AcrEts__EtsCmdPut(key, val, from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 return acr_ets__ets_shard_loop(data)
             else:
-                send(from_, AcrEts__EtsReplyOk(ref))
+                send(from_, AcrEts__EtsReplyOk(ref_2))
                 return acr_ets__ets_shard_loop(map_put(data, key, val))
-        case AcrEts__EtsCmdGet(key, from_, ref, dl):
+        case AcrEts__EtsCmdGet(key, from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 None
             else:
-                send(from_, AcrEts__EtsReplyVal(ref, al_map_get_or(data, key, None)))
+                send(from_, AcrEts__EtsReplyVal(ref_2, al_map_get_or(data, key, None)))
             return acr_ets__ets_shard_loop(data)
-        case AcrEts__EtsCmdHas(key, from_, ref, dl):
+        case AcrEts__EtsCmdHas(key, from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 None
             else:
-                send(from_, AcrEts__EtsReplyBool(ref, al_bool((key in data))))
+                send(from_, AcrEts__EtsReplyBool(ref_2, al_bool((key in data))))
             return acr_ets__ets_shard_loop(data)
-        case AcrEts__EtsCmdDel(key, from_, ref, dl):
+        case AcrEts__EtsCmdDel(key, from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 return acr_ets__ets_shard_loop(data)
             else:
                 data1 = (map_del(data, key) if (key in data) else data)
-                send(from_, AcrEts__EtsReplyOk(ref))
+                send(from_, AcrEts__EtsReplyOk(ref_2))
                 return acr_ets__ets_shard_loop(data1)
-        case AcrEts__EtsCmdUpdateCounter(key, delta, from_, ref, dl):
+        case AcrEts__EtsCmdUpdateCounter(key, delta, from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 return acr_ets__ets_shard_loop(data)
             else:
                 res = acr_ets__ets_counter_add(al_map_get_or(data, key, None), delta)
                 if symbolp(res):
-                    send(from_, AcrEts__EtsReplyErr(ref, res))
+                    send(from_, AcrEts__EtsReplyErr(ref_2, res))
                     return acr_ets__ets_shard_loop(data)
                 else:
                     new_val: int = res
-                    send(from_, AcrEts__EtsReplyInt(ref, new_val))
+                    send(from_, AcrEts__EtsReplyInt(ref_2, new_val))
                     return acr_ets__ets_shard_loop(map_put(data, key, str(new_val)))
-        case AcrEts__EtsCmdSize(from_, ref, dl):
+        case AcrEts__EtsCmdSize(from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 None
             else:
-                send(from_, AcrEts__EtsReplyInt(ref, al_len(data)))
+                send(from_, AcrEts__EtsReplyInt(ref_2, al_len(data)))
             return acr_ets__ets_shard_loop(data)
-        case AcrEts__EtsCmdKeys(from_, ref, dl):
+        case AcrEts__EtsCmdKeys(from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 None
             else:
-                send(from_, AcrEts__EtsReplyKeys(ref, map_keys(data)))
+                send(from_, AcrEts__EtsReplyKeys(ref_2, map_keys(data)))
             return acr_ets__ets_shard_loop(data)
-        case AcrEts__EtsCmdGetMany(keys, from_, ref, dl):
+        case AcrEts__EtsCmdGetMany(keys, from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 None
             else:
-                send(from_, AcrEts__EtsReplyMany(ref, acr_ets__ets_read_entries(data, keys, None)))
+                send(from_, AcrEts__EtsReplyMany(ref_2, acr_ets__ets_read_entries(data, keys, None)))
             return acr_ets__ets_shard_loop(data)
-        case AcrEts__EtsCmdPutMany(entries, from_, ref, dl):
+        case AcrEts__EtsCmdPutMany(entries, from_, ref_2, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 return acr_ets__ets_shard_loop(data)
             else:
                 data1 = acr_ets__ets_write_entries(data, entries)
-                send(from_, AcrEts__EtsReplyOk(ref))
+                send(from_, AcrEts__EtsReplyOk(ref_2))
                 return acr_ets__ets_shard_loop(data1)
         case AcrEts__EtsCmdStop():
             return sym("stopped")
@@ -388,7 +414,7 @@ def acr_ets__ets_flush_stale() -> bool:
             case AcrEts__EtsReplyErr(_, _):
                 return acr_ets__ets_flush_stale()
 
-# Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+# Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
 # macro
 def acr_ets__ets_key_rpc(tbl, key, command, args, reply, field, error_reply):
     guard = [sym("fx="), sym("r2#"), sym("ref#")]
@@ -401,20 +427,29 @@ def acr_ets__ets_key_rpc(tbl, key, command, args, reply, field, error_reply):
         else [ok, timeout]
     )
     return [
-        sym("progn"),
-        [sym("ets-flush-stale")],
+        sym("let"),
+        [[sym("sh#"), [sym("ets-shard-for"), tbl, key]]],
         [
-            sym("let*"),
+            sym("if"),
+            [sym("not"), [sym("__acr_rt_pid_alive"), sym("sh#")]],
+            None,
             [
-                [[sym("me#"), [sym("pid"), sym("etsshardreply")]], [sym("self")]],
-                [sym("ref#"), [sym("sys-time-ns")]]
-            ],
-            [
-                sym("send"),
-                [sym("ets-shard-for"), tbl, key],
-                cons(command, cons(key, append(args, [sym("me#"), sym("ref#"), [sym("ets-deadline")]])))
-            ],
-            cons(sym("recv-match"), clauses)
+                sym("progn"),
+                [sym("ets-flush-stale")],
+                [
+                    sym("let*"),
+                    [
+                        [[sym("me#"), [sym("pid"), sym("etsshardreply")]], [sym("self")]],
+                        [sym("ref#"), [sym("ets-fresh-ref")]]
+                    ],
+                    [
+                        sym("send"),
+                        sym("sh#"),
+                        cons(command, cons(key, append(args, [sym("me#"), sym("ref#"), [sym("ets-deadline")]])))
+                    ],
+                    cons(sym("recv-match"), clauses)
+                ]
+            ]
         ]
     ]
 
@@ -473,7 +508,7 @@ def acr_ets__ets_batch_wait(deadline: int) -> int:
     else:
         return al_wrap((al_wrap((left // 1000000)) + 1))
 
-# Send one read batch per populated shard before awaiting any responses.
+# Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
 # local
 # !caps: !actors
 def acr_ets__ets_send_reads(shards: list[Pid[AcrEts__EtsShardCmd]], idx: int, groups: dict[int, list[str]], me: Pid[AcrEts__EtsShardReply], ref: int, deadline: int) -> bool:
@@ -482,12 +517,14 @@ def acr_ets__ets_send_reads(shards: list[Pid[AcrEts__EtsShardCmd]], idx: int, gr
     else:
         keys = al_map_get_or(groups, idx, None)
         if (keys is None):
-            None
+            return acr_ets__ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
+        elif (not al_truthy(acr_ets____acr_rt_pid_alive(head(shards)))):
+            return None
         else:
             send(head(shards), AcrEts__EtsCmdGetMany(keys, me, ref, deadline))
-        return acr_ets__ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
+            return acr_ets__ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
 
-# Send each populated shard one ordered write batch.
+# Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
 # local
 # !caps: !actors
 def acr_ets__ets_send_writes(shards: list[Pid[AcrEts__EtsShardCmd]], idx: int, groups: dict[int, list[tuple[str, str]]], me: Pid[AcrEts__EtsShardReply], ref: int, deadline: int) -> bool:
@@ -496,10 +533,12 @@ def acr_ets__ets_send_writes(shards: list[Pid[AcrEts__EtsShardCmd]], idx: int, g
     else:
         entries = al_map_get_or(groups, idx, None)
         if (entries is None):
-            None
+            return acr_ets__ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
+        elif (not al_truthy(acr_ets____acr_rt_pid_alive(head(shards)))):
+            return None
         else:
             send(head(shards), AcrEts__EtsCmdPutMany(reverse(entries), me, ref, deadline))
-        return acr_ets__ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
+            return acr_ets__ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
 
 # Merge shard replies as they arrive, discarding partial read results on timeout.
 # local
@@ -533,7 +572,7 @@ def acr_ets__ets_await_writes(n: int, ref: int, deadline: int) -> bool:
                 case AcrEts__EtsReplyOk(r2) if al_num_eq(r2, ref):
                     return acr_ets__ets_await_writes(al_wrap((n - 1)), ref, deadline)
 
-# Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+# Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
 # !caps: (!io !actors)
 def acr_ets__ets_get_many(tbl: AcrEts__EtsTable, keys: list[str]) -> dict[str, str] | None:
     if (keys is None):
@@ -541,10 +580,12 @@ def acr_ets__ets_get_many(tbl: AcrEts__EtsTable, keys: list[str]) -> dict[str, s
     else:
         groups = acr_ets__ets_group_keys(keys, acr_ets__etstable_n_shards(tbl), {})
         _flushed = acr_ets__ets_flush_stale()
-        ref = sys_time_ns()
-        deadline = al_wrap((ref + al_wrap((acr_ets__ets_timeout_ms() * 1000000))))
-        acr_ets__ets_send_reads(acr_ets__etstable_shards(tbl), 0, groups, self(), ref, deadline)
-        return acr_ets__ets_await_reads(al_len(groups), ref, deadline, {})
+        ref_2 = acr_ets__ets_fresh_ref()
+        deadline = acr_ets__ets_deadline()
+        if al_truthy(acr_ets__ets_send_reads(acr_ets__etstable_shards(tbl), 0, groups, self(), ref_2, deadline)):
+            return acr_ets__ets_await_reads(al_len(groups), ref_2, deadline, {})
+        else:
+            return None
 
 # Write independently across shards; last duplicate wins. Failure may leave partial writes.
 # !caps: (!io !actors)
@@ -554,12 +595,14 @@ def acr_ets__ets_put_many(tbl: AcrEts__EtsTable, entries: list[tuple[str, str]])
     else:
         groups = acr_ets__ets_group_entries(entries, acr_ets__etstable_n_shards(tbl), {})
         _flushed = acr_ets__ets_flush_stale()
-        ref = sys_time_ns()
-        deadline = al_wrap((ref + al_wrap((acr_ets__ets_timeout_ms() * 1000000))))
-        acr_ets__ets_send_writes(acr_ets__etstable_shards(tbl), 0, groups, self(), ref, deadline)
-        return acr_ets__ets_await_writes(al_len(groups), ref, deadline)
+        ref_2 = acr_ets__ets_fresh_ref()
+        deadline = acr_ets__ets_deadline()
+        if al_truthy(acr_ets__ets_send_writes(acr_ets__etstable_shards(tbl), 0, groups, self(), ref_2, deadline)):
+            return acr_ets__ets_await_writes(al_len(groups), ref_2, deadline)
+        else:
+            return None
 
-# Accumulate shard sizes by querying each shard sequentially.
+# Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
 # local
 # !caps: (!io !actors)
 def acr_ets__ets_size_loop(tbl: AcrEts__EtsTable, i: int, n: int, acc: int) -> int:
@@ -567,25 +610,28 @@ def acr_ets__ets_size_loop(tbl: AcrEts__EtsTable, i: int, n: int, acc: int) -> i
         return acc
     else:
         shard = nth(i, acr_ets__etstable_shards(tbl))
-        me: Pid[AcrEts__EtsShardReply] = self()
-        ref = sys_time_ns()
-        _s = send(shard, AcrEts__EtsCmdSize(me, ref, acr_ets__ets_deadline()))
-        sz = (
-            lambda __xar_msg:
-                (
-                    0
-                    if (__xar_msg is None)
-                    else (
-                        lambda __xar_m:
-                            (
-                                (lambda r2, val: val)(__xar_m.ref, __xar_m.num)
-                                if (isinstance(__xar_m, AcrEts__EtsReplyInt) and (lambda r2, val: al_num_eq(r2, ref))(__xar_m.ref, __xar_m.num))
-                                else None
-                            )
-                    )(__xar_msg[1])
-                )
-        )(recv_timeout(acr_ets__ets_wait_ms()))
-        return acr_ets__ets_size_loop(tbl, al_wrap((i + 1)), n, al_wrap((acc + sz)))
+        if (not al_truthy(acr_ets____acr_rt_pid_alive(shard))):
+            return acr_ets__ets_size_loop(tbl, al_wrap((i + 1)), n, acc)
+        else:
+            me: Pid[AcrEts__EtsShardReply] = self()
+            ref_2 = acr_ets__ets_fresh_ref()
+            _s = send(shard, AcrEts__EtsCmdSize(me, ref_2, acr_ets__ets_deadline()))
+            sz = (
+                lambda __xar_msg:
+                    (
+                        0
+                        if (__xar_msg is None)
+                        else (
+                            lambda __xar_m:
+                                (
+                                    (lambda r2, val: val)(__xar_m.ref, __xar_m.num)
+                                    if (isinstance(__xar_m, AcrEts__EtsReplyInt) and (lambda r2, val: al_num_eq(r2, ref_2))(__xar_m.ref, __xar_m.num))
+                                    else None
+                                )
+                        )(__xar_msg[1])
+                    )
+            )(recv_timeout(acr_ets__ets_wait_ms()))
+            return acr_ets__ets_size_loop(tbl, al_wrap((i + 1)), n, al_wrap((acc + sz)))
 
 # Return the total number of entries across all shards (not an atomic cross-shard snapshot).
 # !caps: (!io !actors)
@@ -593,7 +639,7 @@ def acr_ets__ets_size(tbl: AcrEts__EtsTable) -> int:
     acr_ets__ets_flush_stale()
     return acr_ets__ets_size_loop(tbl, 0, acr_ets__etstable_n_shards(tbl), 0)
 
-# Accumulate keys from each shard sequentially.
+# Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
 # local
 # !caps: (!io !actors)
 def acr_ets__ets_keys_loop(tbl: AcrEts__EtsTable, i: int, n: int, acc: list[str]) -> list[str]:
@@ -601,25 +647,28 @@ def acr_ets__ets_keys_loop(tbl: AcrEts__EtsTable, i: int, n: int, acc: list[str]
         return acc
     else:
         shard = nth(i, acr_ets__etstable_shards(tbl))
-        me: Pid[AcrEts__EtsShardReply] = self()
-        ref = sys_time_ns()
-        _s = send(shard, AcrEts__EtsCmdKeys(me, ref, acr_ets__ets_deadline()))
-        ks = (
-            lambda __xar_msg:
-                (
-                    None
-                    if (__xar_msg is None)
-                    else (
-                        lambda __xar_m:
-                            (
-                                (lambda r2, val: val)(__xar_m.ref, __xar_m.ks)
-                                if (isinstance(__xar_m, AcrEts__EtsReplyKeys) and (lambda r2, val: al_num_eq(r2, ref))(__xar_m.ref, __xar_m.ks))
-                                else None
-                            )
-                    )(__xar_msg[1])
-                )
-        )(recv_timeout(acr_ets__ets_wait_ms()))
-        return acr_ets__ets_keys_loop(tbl, al_wrap((i + 1)), n, append(acc, ks))
+        if (not al_truthy(acr_ets____acr_rt_pid_alive(shard))):
+            return acr_ets__ets_keys_loop(tbl, al_wrap((i + 1)), n, acc)
+        else:
+            me: Pid[AcrEts__EtsShardReply] = self()
+            ref_2 = acr_ets__ets_fresh_ref()
+            _s = send(shard, AcrEts__EtsCmdKeys(me, ref_2, acr_ets__ets_deadline()))
+            ks = (
+                lambda __xar_msg:
+                    (
+                        None
+                        if (__xar_msg is None)
+                        else (
+                            lambda __xar_m:
+                                (
+                                    (lambda r2, val: val)(__xar_m.ref, __xar_m.ks)
+                                    if (isinstance(__xar_m, AcrEts__EtsReplyKeys) and (lambda r2, val: al_num_eq(r2, ref_2))(__xar_m.ref, __xar_m.ks))
+                                    else None
+                                )
+                        )(__xar_msg[1])
+                    )
+            )(recv_timeout(acr_ets__ets_wait_ms()))
+            return acr_ets__ets_keys_loop(tbl, al_wrap((i + 1)), n, append(acc, ks))
 
 # Return all keys across all shards as a single flat list (not an atomic cross-shard snapshot).
 # !caps: (!io !actors)

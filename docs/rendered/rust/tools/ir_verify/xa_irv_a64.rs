@@ -5163,11 +5163,7 @@ pub fn xav_a64_verify_air_file_rt(air_path: String, rt_tbls: Vec<Val>) -> (bool,
         if (!(vecp(rf) && al_eq(al_at(rf, 0), sym("ok")))) {
             (None, concat("AIR read error in ", air_path, ": ", (al_at(rf, 1)).to_string()), 0, 0, 0)
         } else {
-            let pr = xa_try(
-                (|| {
-                    parse_lisp(al_at(rf, 1))
-                })
-            );
+            let pr = try_parse_lisp(al_at(rf, 1));
             if (!(vecp(pr) && al_eq(al_at(pr, 0), sym("ok")))) {
                 (None, concat("AIR parse error in ", air_path, ": ", (al_at(pr, 1)).to_string()), 0, 0, 0)
             } else {

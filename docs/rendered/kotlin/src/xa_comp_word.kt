@@ -528,6 +528,15 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
         (argc == 7L && hn == "i32-vec-argon2-fill-block") -> {
             return "i32-vec"
         }
+        (argc == 6L && hn == "i32-vec-vp8l-xform") -> {
+            return "i32-vec"
+        }
+        (argc == 5L && hn == "i32-vec-jpeg-idct8x8") -> {
+            return "i32-vec"
+        }
+        (argc == 7L && hn == "i64-vec-jpeg-fdct8x8") -> {
+            return "i64-vec"
+        }
         (argc == 3L && hn == "secret-slot-hmac-into") -> {
             return 1L
         }
@@ -695,6 +704,39 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                 }
                 (idx == 2L || idx == 4L) -> {
                     return 0L
+                }
+                else -> {
+                    return 1L
+                }
+            }
+        }
+        (argc == 6L && hn == "i32-vec-vp8l-xform") -> {
+            if (idx == 1L || idx == 3L) {
+                return "i32-vec"
+            } else {
+                return 1L
+            }
+        }
+        (argc == 5L && hn == "i32-vec-jpeg-idct8x8") -> {
+            when {
+                idx == 0L -> {
+                    return "i32-vec"
+                }
+                idx == 3L -> {
+                    return "i64-vec"
+                }
+                else -> {
+                    return 1L
+                }
+            }
+        }
+        (argc == 7L && hn == "i64-vec-jpeg-fdct8x8") -> {
+            when {
+                (idx == 0L || idx == 5L) -> {
+                    return "i64-vec"
+                }
+                idx == 2L -> {
+                    return "u8-vec"
                 }
                 else -> {
                     return 1L
@@ -958,7 +1000,11 @@ fun xaWordRtKind(rtn: Any?): Any? {
             "rt_b_u8_vec_macc_u8",
             "rt_fbip_u8_vec_macc_u8",
             "rt_b_u8_vec_resample_v16",
-            "rt_fbip_u8_vec_resample_v16"
+            "rt_fbip_u8_vec_resample_v16",
+            "rt_b_u8_vec_png_unfilter_row",
+            "rt_fbip_u8_vec_png_unfilter_row",
+            "rt_b_u8_vec_vp8_lpf",
+            "rt_fbip_u8_vec_vp8_lpf"
         ) != null -> {
             return "u8-vec"
         }
@@ -967,9 +1013,16 @@ fun xaWordRtKind(rtn: Any?): Any? {
             "rt_b_u8_vec_resample_h",
             "rt_fbip_u8_vec_resample_h",
             "rt_b_i32_vec_argon2_fill_block",
-            "rt_fbip_i32_vec_argon2_fill_block"
+            "rt_fbip_i32_vec_argon2_fill_block",
+            "rt_b_i32_vec_vp8l_xform",
+            "rt_fbip_i32_vec_vp8l_xform",
+            "rt_b_i32_vec_jpeg_idct8x8",
+            "rt_fbip_i32_vec_jpeg_idct8x8"
         ) != null -> {
             return "i32-vec"
+        }
+        xaStrIn(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8") != null -> {
+            return "i64-vec"
         }
         xaWordStrbufRtP(rtn) != null -> {
             return "strbuf"
@@ -993,7 +1046,7 @@ fun xaWordStrbufRtP(rtn: Any?): Any? {
 // fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 fun xaWordRtKindFact(rtn: Any?): Any? {
     val k = xaWordRtKind(rtn)
-    if (k == "vec" || k == "strbuf" || k == "u8-vec" || k == "i32-vec") {
+    if (k == "vec" || k == "strbuf" || k == "u8-vec" || k == "i32-vec" || k == "i64-vec") {
         return listOf("kind", k)
     } else {
         return null
@@ -1043,6 +1096,11 @@ fun xaWordRtNogcP(rtn: Any?): Any? {
             "rt_r4_macc_u8_hw",
             "rt_r4_resample_h_hw",
             "rt_r4_resample_v16_hw",
+            "rt_r5_png_unfilter_hw",
+            "rt_r5_vp8l_xform_hw",
+            "rt_r5_idct8x8_hw",
+            "rt_r5_fdct8x8_hw",
+            "rt_r5_vp8_lpf_hw",
             "rt_b_crc32_ieee_str",
             "rt_b_crc32_ieee_u8_vec",
             "rt_b_adler32_update",
@@ -1191,11 +1249,14 @@ fun xaWordRtArity5P(rtn: Any?): Any? {
         "rt_b_u8_vec_eq_range",
         "rt_keccak1x_absorb_avx512",
         "rt_r4_swizzle4_hw",
-        "rt_r4_macc_u8_hw"
+        "rt_r4_macc_u8_hw",
+        "rt_r5_png_unfilter_hw",
+        "rt_b_i32_vec_jpeg_idct8x8",
+        "rt_fbip_i32_vec_jpeg_idct8x8"
     )
 }
 
-// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4/R5 6-arg builtins and HW leaves.
 fun xaWordRtArity6P(rtn: Any?): Any? {
     return xaStrIn(
         rtn,
@@ -1207,11 +1268,16 @@ fun xaWordRtArity6P(rtn: Any?): Any? {
         "rt_r4_deinterleave_hw",
         "rt_r4_interleave_hw",
         "rt_r4_resample_h_hw",
-        "rt_r4_resample_v16_hw"
+        "rt_r4_resample_v16_hw",
+        "rt_r5_fdct8x8_hw",
+        "rt_b_i32_vec_vp8l_xform",
+        "rt_fbip_i32_vec_vp8l_xform",
+        "rt_b_u8_vec_vp8_lpf",
+        "rt_fbip_u8_vec_vp8_lpf"
     )
 }
 
-// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4/R5 7-arg builtins.
 fun xaWordRtArity7P(rtn: Any?): Any? {
     return xaStrIn(
         rtn,
@@ -1220,7 +1286,9 @@ fun xaWordRtArity7P(rtn: Any?): Any? {
         "rt_b_u8_vec_interleave",
         "rt_fbip_u8_vec_interleave",
         "rt_b_i32_vec_argon2_fill_block",
-        "rt_fbip_i32_vec_argon2_fill_block"
+        "rt_fbip_i32_vec_argon2_fill_block",
+        "rt_b_i64_vec_jpeg_fdct8x8",
+        "rt_fbip_i64_vec_jpeg_fdct8x8"
     )
 }
 
@@ -1282,7 +1350,10 @@ fun xaWordRtArity4P(rtn: Any?): Any? {
         "rt_b_adler32_update",
         "rt_adler32_hw",
         "rt_b_u8_vec_fill",
-        "rt_fbip_u8_vec_fill"
+        "rt_fbip_u8_vec_fill",
+        "rt_r5_vp8l_xform_hw",
+        "rt_r5_idct8x8_hw",
+        "rt_r5_vp8_lpf_hw"
     )
 }
 

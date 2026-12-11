@@ -1747,8 +1747,15 @@ xa_aead_gcm_tail_onto(Acc, Nr, P) ->
         sub_ri(1, 16),
         jmp((P ++ "_bulk1")),
         label((P ++ "_rem")),
+        mov_rm(8, 4, 272),
+        mov_rm(0, 8, 104),
         cmp_ri(1, 0),
+        jcc("ne", (P ++ "_rem_go")),
+        cmp_ri(9, 0),
+        jcc("ne", (P ++ "_payload_done")),
+        cmp_ri(0, 0),
         jcc("e", (P ++ "_payload_done")),
+        label((P ++ "_rem_go")),
         movdqu_xm(12, 4, 304),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
@@ -1761,6 +1768,8 @@ xa_aead_gcm_tail_onto(Acc, Nr, P) ->
         pxor_xx(1, 1),
         movdqu_mx(4, 288, 1),
         xor_rr(10, 10),
+        cmp_ri(1, 0),
+        jcc("e", (P ++ "_rem_tail")),
         label((P ++ "_rem_lp")),
         movzx_rm8(0, 6, 0),
         mov_rr(11, 4),
@@ -1780,6 +1789,25 @@ xa_aead_gcm_tail_onto(Acc, Nr, P) ->
         add_ri(10, 1),
         cmp_rr(10, 1),
         jcc("b", (P ++ "_rem_lp")),
+        label((P ++ "_rem_tail")),
+        cmp_ri(9, 0),
+        jcc("ne", (P ++ "_rem_gh")),
+        mov_rm(8, 4, 272),
+        mov_rm(0, 8, 104),
+        cmp_ri(0, 0),
+        jcc("e", (P ++ "_rem_gh")),
+        and_ri(0, 255),
+        mov_rr(11, 4),
+        add_ri(11, 256),
+        add_rr(11, 10),
+        movzx_rm8(8, 11, 0),
+        xor_rr(8, 0),
+        mov_mr8(2, 0, 8),
+        mov_rr(11, 4),
+        add_ri(11, 288),
+        add_rr(11, 10),
+        mov_mr8(11, 0, 8),
+        label((P ++ "_rem_gh")),
         movdqu_xm(0, 4, 288)
     ),
     xa_aead_ghash_block(A6, 0).
@@ -1997,6 +2025,13 @@ xa_rt_aead_gcm_onto(Acc, Nr, Name, P) ->
         label((P ++ "_payload_done")),
         mov_rm(8, 4, 272),
         mov_rm(0, 8, 40),
+        cmp_ri(9, 0),
+        jcc("ne", (P ++ "_len_nt")),
+        mov_rm(10, 8, 104),
+        cmp_ri(10, 0),
+        jcc("e", (P ++ "_len_nt")),
+        add_ri(0, 1),
+        label((P ++ "_len_nt")),
         shl_ri(0, 3),
         mov_mr(4, 256, 0),
         mov_rm(0, 8, 24),
@@ -4092,6 +4127,8 @@ xa_rt_aead_needed_p(RtNames) ->
         (not al_null(xa_sb_has_p("rt_fbip_secret_slot_aead_seal_into", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_secret_slot_aead_open_into", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_tls13_seal", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_tls13_open", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_secret_slot_hmac_into", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", RtNames))) orelse

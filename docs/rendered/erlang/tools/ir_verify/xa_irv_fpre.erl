@@ -2057,16 +2057,17 @@ xav_fp_dec_pfx(S, P0, P, End, Pc, P66, Pf2, Pf3, Plock, Pseg) ->
 xav_fp_decode_one(S, P, End, Pc) ->
     xav_fp_dec_pfx(S, P, P, End, Pc, nil, nil, nil, nil, nil).
 
-%% Convert a list to a vector in O(N).
+%% Convert a list to a vector in O(N) via in-place `!vec` updates.
 % local
-% -spec xav_fp_l2v_loop(list(), list(), integer()) -> list().
+% !unique: V: (!vec any)
+% -spec xav_fp_l2v_loop(list(), list(any()), integer()) -> list().
 xav_fp_l2v_loop(Xs, V, I) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> V;
-        false -> xav_fp_l2v_loop(al_cdr(Xs), vec_set(V, I, al_car(Xs)), al_wrap((I + 1)))
+        false -> xav_fp_l2v_loop(al_cdr(Xs), al_put(V, I, al_car(Xs)), al_wrap((I + 1)))
     end.
 
-%% Allocate and fill a vector from list `xs`.
+%% Allocate and fill a vector from list `xs` in O(N).
 % local
 % -spec xav_fp_list_to_vec(list()) -> list().
 xav_fp_list_to_vec(Xs) ->
@@ -3246,7 +3247,9 @@ xav_fp_air_explicit_targets(X, SelfLbl, Ulbl, Iset, M) ->
                     false -> ""
                 end,
                 Lbl = al_map_get_or(Ulbl, Raw, Raw),
-                InlP = ((Lbl =:= "rt_w1d_in_nursery") orelse (Lbl =:= "rt_w1d_vec_writable")),
+                InlP = ((Lbl =:= "rt_w1d_in_nursery") orelse
+                    (Lbl =:= "rt_w1d_vec_writable") orelse
+                    (Lbl =:= "rt_w1d_hash_seed")),
                 SelfTailP = (((Hd =:= tailcall) orelse (Hd =:= 'tailcall.rt')) andalso (Lbl =:= SelfLbl)),
                 xav_fp_air_explicit_targets(
                     al_cdr(X),

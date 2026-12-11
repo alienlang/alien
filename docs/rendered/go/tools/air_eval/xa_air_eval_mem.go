@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 188 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2028,10 +2042,10 @@ func xaireRegInstsTypes(insts XaaeAnyVec, i int64, n int64, valtypes XaaeStrMap)
 	}
 }
 
-// Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-func xaireParseBlocksLoop(bforms XaaeAnyList, blkMap XaaeStrMap, firstBlk any, valtypes XaaeStrMap) XaaeParseRes {
+// Parses all basic blocks of a function into a block list, tracking the entry block name and accumulated `valtypes`.
+func xaireParseBlocksLoop(bforms XaaeAnyList, blksRev XaaeAnyList, firstBlk any, valtypes XaaeStrMap) XaaeParseRes {
 	if (bforms == nil) {
-		return xaireOk([]any{blkMap, firstBlk, valtypes})
+		return xaireOk([]any{reverse(blksRev), firstBlk, valtypes})
 	} else {
 		br1 := xaireParseBlock(alHead(bforms))
 		if alTruthy(xaireErrP(br1)) {
@@ -2043,12 +2057,12 @@ func xaireParseBlocksLoop(bforms XaaeAnyList, blkMap XaaeStrMap, firstBlk any, v
 			vt1 := xaireRegParamsTypes(nth(2, blk), valtypes)
 			insts := nth(3, blk)
 			vt2 := xaireRegInstsTypes(insts, 0, alLen(insts), vt1)
-			return xaireParseBlocksLoop(alTail(bforms), alPut(blkMap, bn, blk), fb, vt2)
+			return xaireParseBlocksLoop(alTail(bforms), alCons(blk, blksRev), fb, vt2)
 		}
 	}
 }
 
-// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
+// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into a compiled `fn` vector.
 func xaireParseFunc(form any) XaaeParseRes {
 	if (!(pairp(form) && alTruthy(xaireProperListP(form)) && (xaireListLen(form) >= 4))) {
 		return xaireErr("malformed func")
@@ -2094,7 +2108,7 @@ func xaireParseFunc(form any) XaaeParseRes {
 					if (bforms == nil) {
 						return xaireErr("func requires at least one block")
 					} else {
-						br1 := xaireParseBlocksLoop(bforms, map[any]any{}, nil, xaireRegParamsTypes(alTail(pr), map[any]any{}))
+						br1 := xaireParseBlocksLoop(bforms, nil, nil, xaireRegParamsTypes(alTail(pr), map[any]any{}))
 						if alTruthy(xaireErrP(br1)) {
 							return br1
 						} else {
@@ -2105,10 +2119,15 @@ func xaireParseFunc(form any) XaaeParseRes {
 									fname,
 									alTail(pr),
 									alTail(rr),
-									nth(0, bi),
+									nil,
 									nth(1, bi),
 									nth(2, bi),
 									func() any { if alTruthy(hasAttrs) { return alTail(alHead(body0)) }; return nil }(),
+									nil,
+									-1,
+									nth(0, bi),
+									nil,
+									nil,
 								},
 							)
 						}
@@ -2297,8 +2316,8 @@ func xaireParseModItems(items XaaeAnyList, dataMap XaaeStrMap, fnMap XaaeStrMap,
 					return xaireParseModItems(
 						alTail(items),
 						dataMap,
-						alPut(fnMap, nth(1, fn), fn),
-						alCons(nth(1, fn), fnOrder),
+						alPut(fnMap, alAt(fn, 1), fn),
+						alCons(alAt(fn, 1), fnOrder),
 					)
 				}
 			} else {
@@ -2480,7 +2499,7 @@ func xaireStCurClo(st XaaeState) any {
 
 // Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
 // local
-func xaireStWithPc(st XaaeState, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap) XaaeState {
+func xaireStWithPc(st XaaeState, fn []any, blk []any, pc int64, env XaaeEnvMap) XaaeState {
 	return []any{
 		fn,
 		blk,
@@ -2556,20 +2575,27 @@ func xaireReqF64(v any, op string) (any, any) {
 	}
 }
 
-// Marks a failed environment lookup without confusing it with a bound AIR nil value.
-// local
-func xaireMissingOperand() any {
-	return nil
-}
-
-// Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+// Evaluates a parsed AIR operand via dense O(1) register-file indexing, preserving bound nil and operand traps.
 // local
 func xaireEvalOp(op XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valtypes XaaeStrMap) any {
 	__xar_case_k := alHead(op)
 	switch __xar_case_k {
 	case alSym("var"):
-		nm := alHead(alTail(op))
-		v := alMapGetOr(env, nm, xaireMissingOperand)
+		r1 := alTail(op)
+		nm := alHead(r1)
+		v := func() any {
+			if vecp(env) {
+				r2 := alTail(r1)
+				sl := func() any { if pairp(r2) { return alHead(r2) }; return alMapGetOr(alAt(env, 1), nm, -1) }()
+				if (sl >= 2) {
+					return alAt(env, sl)
+				} else {
+					return xaireMissingOperand
+				}
+			} else {
+				return alMapGetOr(env, nm, xaireMissingOperand)
+			}
+		}()
 		if alEq(v, xaireMissingOperand) {
 			return alValues(nil, []any{alSym("trap"), "user", alCat("undefined SSA variable: ", nm)})
 		} else {
@@ -2659,6 +2685,43 @@ func xaireOpValType(op XaaeAnyList, valtypes XaaeStrMap) any {
 	}
 }
 
+// Writes parameter bindings in place into a thawed register-file `!vec` with arity checking.
+// local
+// !unique: regs: (!vec any)
+func xaireBindParamsMut(params XaaeAnyList, vals XaaeAnyList, regs []any, ctx string) any {
+	if ((params == nil) && (vals == nil)) {
+		return alValues(true, regs)
+	} else if ((params == nil) || (vals == nil)) {
+		return alValues(nil, []any{alSym("trap"), "arity", alCat(ctx, ": parameter arity mismatch")})
+	} else {
+		p := alHead(params)
+		sl := nth(3, p)
+		return xaireBindParamsMut(
+			alTail(params),
+			alTail(vals),
+			func() any { if (sl >= 2) { return alPut(regs, sl, alHead(vals)) }; return regs }(),
+			ctx,
+		)
+	}
+}
+
+// Writes parameter bindings into a string-keyed environment map in O(arity) with zero vector copies.
+// local
+func xaireBindParamsMap(params XaaeAnyList, vals XaaeAnyList, env map[any]any, ctx string) any {
+	if ((params == nil) && (vals == nil)) {
+		return alValues(true, env)
+	} else if ((params == nil) || (vals == nil)) {
+		return alValues(nil, []any{alSym("trap"), "arity", alCat(ctx, ": parameter arity mismatch")})
+	} else {
+		return xaireBindParamsMap(
+			alTail(params),
+			alTail(vals),
+			alPut(env, alHead(alHead(params)), alHead(vals)),
+			ctx,
+		)
+	}
+}
+
 // Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
 // local
 func xaireBindParamsEnv(params XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, ctx string) any {
@@ -2666,13 +2729,10 @@ func xaireBindParamsEnv(params XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, ct
 		return alValues(true, env)
 	} else if ((params == nil) || (vals == nil)) {
 		return alValues(nil, []any{alSym("trap"), "arity", alCat(ctx, ": parameter arity mismatch")})
+	} else if vecp(env) {
+		return xaireBindParamsMut(params, vals, xaireThawRegs(env), ctx)
 	} else {
-		return xaireBindParamsEnv(
-			alTail(params),
-			alTail(vals),
-			alPut(env, nth(0, alHead(params)), alHead(vals)),
-			ctx,
-		)
+		return xaireBindParamsMap(params, vals, env, ctx)
 	}
 }
 
@@ -2687,7 +2747,8 @@ func xaireCheckParamsFacts(params XaaeAnyList, env XaaeEnvMap, deadGens XaaeGenS
 		if (facts == nil) {
 			return xaireCheckParamsFacts(alTail(params), env, deadGens, mem, ctx)
 		} else {
-			ok, err := xaireCheckFactsList(alGet(env, nm), facts, env, deadGens, mem, alCat(ctx, " param ", nm))
+			pv := func() any { if vecp(env) { return alAt(env, nth(3, p)) }; return alMapGetOr(env, nm, xaireMissingOperand) }()
+			ok, err := xaireCheckFactsList(pv, facts, env, deadGens, mem, alCat(ctx, " param ", nm))
 			if (ok == nil) {
 				return nil, err
 			} else {
@@ -2714,6 +2775,42 @@ func xaireBindParamsLoop(params XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, c
 	}
 }
 
+// Writes multi-destination bindings into a thawed register-file `!vec` in place.
+// local
+// !unique: regs: (!vec any)
+func xaireBindDstsMut(dsts XaaeAnyList, vals XaaeAnyList, regs []any, ctx string) any {
+	if (dsts == nil) {
+		return alValues(true, regs)
+	} else if (vals == nil) {
+		return alValues(nil, []any{alSym("trap"), "arity", alCat(ctx, ": missing return value")})
+	} else {
+		sl := nth(2, alHead(dsts))
+		return xaireBindDstsMut(
+			alTail(dsts),
+			alTail(vals),
+			func() any { if (sl >= 2) { return alPut(regs, sl, alHead(vals)) }; return regs }(),
+			ctx,
+		)
+	}
+}
+
+// Writes multi-destination bindings into a string-keyed environment map in O(k).
+// local
+func xaireBindDstsMap(dsts XaaeAnyList, vals XaaeAnyList, env map[any]any, ctx string) any {
+	if (dsts == nil) {
+		return alValues(true, env)
+	} else if (vals == nil) {
+		return alValues(nil, []any{alSym("trap"), "arity", alCat(ctx, ": missing return value")})
+	} else {
+		return xaireBindDstsMap(
+			alTail(dsts),
+			alTail(vals),
+			alPut(env, alHead(alHead(dsts)), alHead(vals)),
+			ctx,
+		)
+	}
+}
+
 // Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
 // local
 func xaireBindDstsLoop(dsts XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, facts XaaeAnyList, chkFacts bool, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) any {
@@ -2721,51 +2818,74 @@ func xaireBindDstsLoop(dsts XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, facts
 		return alValues(true, env)
 	} else if (vals == nil) {
 		return alValues(nil, []any{alSym("trap"), "arity", alCat(ctx, ": missing return value")})
-	} else {
+	} else if (alTail(dsts) == nil) {
 		d := alHead(dsts)
 		nm := alHead(d)
 		v := alHead(vals)
-		env1 := alPut(env, nm, v)
-		rest := alTail(dsts)
+		env1 := func() any {
+			if vecp(env) {
+				sl := nth(2, d)
+				if (sl >= 2) {
+					return vecSet(env, sl, v)
+				} else {
+					return env
+				}
+			} else {
+				return alPut(env, nm, v)
+			}
+		}()
 		if (alTruthy(chkFacts) && (!(facts == nil))) {
 			ok, err := xaireCheckFactsList(v, facts, env1, deadGens, mem, alCat(ctx, " dst ", nm))
 			if (ok == nil) {
 				return alValues(nil, err)
-			} else if (rest == nil) {
-				return alValues(true, env1)
 			} else {
-				return xaireBindDstsLoop(rest, alTail(vals), env1, nil, chkFacts, deadGens, mem, ctx)
+				return alValues(true, env1)
 			}
-		} else if (rest == nil) {
-			return alValues(true, env1)
 		} else {
-			return xaireBindDstsLoop(rest, alTail(vals), env1, nil, chkFacts, deadGens, mem, ctx)
+			return alValues(true, env1)
+		}
+	} else {
+		d0 := alHead(dsts)
+		nm0 := alHead(d0)
+		v0 := alHead(vals)
+		ok1, env1 := func() any { if vecp(env) { return xaireBindDstsMut(dsts, vals, xaireThawRegs(env), ctx) }; return xaireBindDstsMap(dsts, vals, env, ctx) }()
+		if (ok1 == nil) {
+			return alValues(nil, env1)
+		} else if (alTruthy(chkFacts) && (!(facts == nil))) {
+			ok2, err := xaireCheckFactsList(v0, facts, env1, deadGens, mem, alCat(ctx, " dst ", nm0))
+			if (ok2 == nil) {
+				return alValues(nil, err)
+			} else {
+				return alValues(true, env1)
+			}
+		} else {
+			return alValues(true, env1)
 		}
 	}
 }
 
 // Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-func xaireJumpToBlk(st XaaeState, fn XaaeAnyList, bname string, edgeArgOps XaaeAnyList) (any, any) {
-	blkMap := nth(4, fn)
+func xaireJumpToBlk(st XaaeState, fn []any, bname string, edgeArgOps XaaeAnyList) (any, any) {
+	blkMap := alAt(fn, 4)
 	tblk := alGet(blkMap, bname)
 	if (tblk == nil) {
 		return nil, []any{alSym("trap"), "user", alCat("unknown block: ", bname)}
 	} else {
 		env := xaireStEnv(st)
-		vt := nth(6, fn)
+		vt := alAt(fn, 6)
 		mdata := xaireStData(st)
 		ok, eargs := xaireEvalOps(edgeArgOps, env, mdata, vt)
 		if (ok == nil) {
 			return nil, eargs
 		} else {
 			ok2, nenv := xaireBindParamsLoop(
-	nth(2, tblk),
+	alAt(tblk, 2),
 	eargs,
 	env,
 	xaireStChkf(st),
 	xaireStDgen(st),
 	xaireStMem(st),
-	alCat(nth(1, fn), ":", bname),
+	alCat(alAt(fn, 1), ":", bname),
 )
 			if (ok2 == nil) {
 				return nil, nenv
@@ -4182,7 +4302,7 @@ func xaireRtMapOp(rname string, vals XaaeAnyList, dgen XaaeGenSet, agen XaaeIntM
 }
 
 // Builds the map in source order so the last occurrence of each key wins.
-func xaireRtMapPairs(xs any, m XaaeEnvMap, dgen XaaeGenSet, agen XaaeIntMap, mem XaaeMemMap, astk XaaeArenaStack) any {
+func xaireRtMapPairs(xs any, m XaaeAnyMap, dgen XaaeGenSet, agen XaaeIntMap, mem XaaeMemMap, astk XaaeArenaStack) any {
 	ok, v := xaireDerefMem(xs, dgen, mem)
 	if (ok == nil) {
 		return alValues(nil, v)

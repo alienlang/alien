@@ -322,8 +322,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -439,7 +438,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -820,6 +824,14 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
     return int64_t{142};
   } else if (al_equal(op, "movsx-rm16")) {
     return int64_t{143};
+  } else if (al_equal(op, "movzx-rm16")) {
+    return int64_t{245};
+  } else if (al_equal(op, "movzx-rx16")) {
+    return int64_t{246};
+  } else if (al_equal(op, "mov-rx32-1")) {
+    return int64_t{247};
+  } else if (al_equal(op, "mov-xr32-1")) {
+    return int64_t{248};
   } else if (al_equal(op, "mov-mr16")) {
     return int64_t{144};
   } else if (al_equal(op, "movsx-rr")) {
@@ -3119,6 +3131,9 @@ template <typename A = AlVal>
       case int64_t{44}:
       case int64_t{187}:
       case int64_t{163}:
+      case int64_t{245}:
+      case int64_t{246}:
+      case int64_t{247}:
       {
         return al_nth(int64_t{1}, x);
       }
@@ -3273,6 +3288,7 @@ template <typename A = AlVal>
       case int64_t{45}:
       case int64_t{188}:
       case int64_t{190}:
+      case int64_t{248}:
       case int64_t{71}:
       case int64_t{75}:
       case int64_t{136}:
@@ -3413,6 +3429,9 @@ template <typename A = AlVal>
       case int64_t{42}:
       case int64_t{44}:
       case int64_t{187}:
+      case int64_t{245}:
+      case int64_t{246}:
+      case int64_t{247}:
       case int64_t{56}:
       case int64_t{57}:
       case int64_t{58}:
@@ -3536,6 +3555,10 @@ template <typename A = AlVal>
           case int64_t{197}:
           case int64_t{210}:
           case int64_t{211}:
+          case int64_t{245}:
+          case int64_t{246}:
+          case int64_t{247}:
+          case int64_t{248}:
           case int64_t{56}:
           case int64_t{70}:
           case int64_t{71}:
@@ -4480,6 +4503,7 @@ template <typename A = AlVal>
       case int64_t{2}:
       case int64_t{135}:
       case int64_t{143}:
+      case int64_t{245}:
       case int64_t{38}:
       {
         return al_list(
@@ -4498,6 +4522,7 @@ template <typename A = AlVal>
                   return int64_t{4};
                 }
                 case int64_t{143}:
+                case int64_t{245}:
                 {
                   return int64_t{2};
                 }
@@ -4641,6 +4666,8 @@ template <typename A = AlVal>
       case int64_t{210}:
       case int64_t{120}:
       case int64_t{148}:
+      case int64_t{246}:
+      case int64_t{247}:
       {
         return al_list(al_nth(int64_t{2}, ins), nullptr, nullptr, int64_t{5});
       }
@@ -4650,6 +4677,7 @@ template <typename A = AlVal>
       case int64_t{188}:
       case int64_t{190}:
       case int64_t{211}:
+      case int64_t{248}:
       {
         return al_list(al_nth(int64_t{1}, ins), nullptr, nullptr, int64_t{5});
       }
@@ -4775,6 +4803,7 @@ template <typename A = AlVal>
       case int64_t{38}:
       case int64_t{135}:
       case int64_t{143}:
+      case int64_t{245}:
       {
         return sexp(int64_t{1});
       }
@@ -4802,6 +4831,8 @@ template <typename A = AlVal>
       case int64_t{187}:
       case int64_t{120}:
       case int64_t{148}:
+      case int64_t{246}:
+      case int64_t{247}:
       {
         return sexp(int64_t{1}, int64_t{3});
       }
@@ -4820,6 +4851,7 @@ template <typename A = AlVal>
       case int64_t{45}:
       case int64_t{188}:
       case int64_t{190}:
+      case int64_t{248}:
       {
         return sexp(int64_t{2}, int64_t{3});
       }
@@ -7512,6 +7544,51 @@ template <typename A = AlVal>
       case int64_t{244}:
       {
         return "  rep stosq\n";
+      }
+      case int64_t{245}:
+      {
+        return xa_cat5(
+          "  movzx ",
+          xa_reg_name(al_nth(int64_t{1}, ins)),
+          ", word ptr ",
+          xa_gas_mem(al_nth(int64_t{2}, ins), al_nth(int64_t{3}, ins)),
+          "\n"
+        );
+      }
+      case int64_t{246}:
+      {
+        return xa_gas_rx_disp(
+          "  movzx ",
+          xa_reg_name(al_nth(int64_t{1}, ins)),
+          ", word ptr ",
+          al_nth(int64_t{2}, ins),
+          al_nth(int64_t{3}, ins),
+          int64_t{1},
+          xa_idx_disp(ins)
+        );
+      }
+      case int64_t{247}:
+      {
+        return xa_gas_rx_disp(
+          "  mov ",
+          xa_reg32_name(al_nth(int64_t{1}, ins)),
+          ", dword ptr ",
+          al_nth(int64_t{2}, ins),
+          al_nth(int64_t{3}, ins),
+          int64_t{1},
+          xa_idx_disp(ins)
+        );
+      }
+      case int64_t{248}:
+      {
+        return xa_gas_xr_disp(
+          "  mov dword ptr ",
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          int64_t{1},
+          xa_idx_disp(ins),
+          xa_reg32_name(al_nth(int64_t{3}, ins))
+        );
       }
       case int64_t{161}:
       {

@@ -546,7 +546,7 @@ func xavAirParseBlocksLoop(_ forms: Any, _ bid: Int64, _ blks: [Any], _ b2i: Xai
         return (nil, nil, nil, nil, nil, fnName + ": malformed block list (dotted tail)")
     } else {
         let f = forms.0
-        if !(pairp(f) && xavAirId(f.0) == "block" && xavListLen(f) >= 3) {
+        if !(pairp(f) && xavAirId(f.0) == "block" && pairp(f.1) && pairp(cddr(f))) {
             return (nil, nil, nil, nil, nil, fnName + ": expected (block <name> (<params>...) ...)")
         } else {
             let bname = xavAirId(nth(1, f))
@@ -2040,6 +2040,31 @@ func xavAirBuiltinCloNames() -> XaiStrList {
         "u8-vec-set-u56",
         "secret-slot-aead-seal-into",
         "secret-slot-aead-open-into",
+        "u64",
+        "u64->i64",
+        "u64-not",
+        "u64-bswap",
+        "u64+",
+        "u64-",
+        "u64*",
+        "u64-mulhi",
+        "u64-div",
+        "u64-rem",
+        "u64-add-carry",
+        "u64-sub-borrow",
+        "u64-and",
+        "u64-or",
+        "u64-xor",
+        "u64-shl",
+        "u64-shr",
+        "u64-sar",
+        "u64-rotl",
+        "u64-rotr",
+        "u64=",
+        "u64<",
+        "u64<=",
+        "u64>",
+        "u64>=",
         "u8-vec-u16-at",
         "u8-vec-u32-at",
         "u8-vec-u56-at",
@@ -3705,7 +3730,13 @@ func xavAirItemsPrivilegedP(_ items: Any?) -> Bool {
 
 /// Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass.
 func xavAirVerifyFnForm(_ fform: Any?, _ fnEffMap: XaiStrSet, _ menv: [Any]) -> Any? {
-    if !(pairp(fform) && xavAirId(fform.0) == "func" && xavListLen(fform) >= 6) {
+    if !(pairp(fform) &&
+        xavAirId(fform.0) == "func" &&
+        pairp(fform.1) &&
+        pairp(cddr(fform)) &&
+        pairp(cddr(fform).1) &&
+        pairp(cddr(cddr(fform))) &&
+        pairp(cddr(cddr(fform)).1)) {
         return (nil, "malformed (func ...) form")
     } else {
         let fnName = xavAirId(nth(1, fform))
@@ -3772,15 +3803,20 @@ func xavAirVerifyFnForm(_ fform: Any?, _ fnEffMap: XaiStrSet, _ menv: [Any]) -> 
                                 } else if tyErr != nil {
                                     return (nil, tyErr)
                                 } else {
-                                    let blkM = xavAirIndexBlksM(blks, [:])
-                                    let eDefd = xavAirP1AddParamPtrs(fparams, [:])
-                                    let in0 = [:].merging([0: [eDefd, [:], [:]]]) { _, new in new }
-                                    let p1Steps = xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(valTy))
-                                    let p1Err = xavAirP1WlLoop([0], blkM, b2i, fnEffMap, in0, fnName, p1Steps)
-                                    if p1Err != nil {
-                                        return (nil, p1Err)
-                                    } else {
+                                    let nptrs = xavAirCountPtrVals(valTy)
+                                    if nptrs == 0 {
                                         return (true, "OK")
+                                    } else {
+                                        let blkM = xavAirIndexBlksM(blks, [:])
+                                        let eDefd = xavAirP1AddParamPtrs(fparams, [:])
+                                        let in0 = [:].merging([0: [eDefd, [:], [:]]]) { _, new in new }
+                                        let p1Steps = xavAirP1StepBound(xavListLen(blks), nptrs)
+                                        let p1Err = xavAirP1WlLoop([0], blkM, b2i, fnEffMap, in0, fnName, p1Steps)
+                                        if p1Err != nil {
+                                            return (nil, p1Err)
+                                        } else {
+                                            return (true, "OK")
+                                        }
                                     }
                                 }
                             }

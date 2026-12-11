@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1835,6 +1849,8 @@ func xavA64RtMvClrP(lbl any) bool {
 					alEqual(lbl, "rt_b_map_put") ||
 					alEqual(lbl, "rt_b_map_get_raw") ||
 					alEqual(lbl, "rt_b_map_get_sym_raw") ||
+					alEqual(lbl, "rt_b_map_get_id_sub") ||
+					alEqual(lbl, "rt_b_map_get_str_sub") ||
 					alEqual(lbl, "rt_b_map_has") ||
 					alEqual(lbl, "rt_b_map_del") ||
 					alEqual(lbl, "rt_b_map_keys") ||
@@ -2946,6 +2962,8 @@ func xavA64RtSaPassMask(lbl any) int64 {
 				alEqual(lbl, "rt_b_map_get") ||
 				alEqual(lbl, "rt_b_map_get_raw") ||
 				alEqual(lbl, "rt_b_map_get_sym_raw") ||
+				alEqual(lbl, "rt_b_map_get_id_sub") ||
+				alEqual(lbl, "rt_b_map_get_str_sub") ||
 				alEqual(lbl, "rt_b_get") ||
 				alEqual(lbl, "rt_b_str") ||
 				alEqual(lbl, "rt_b_force")) {

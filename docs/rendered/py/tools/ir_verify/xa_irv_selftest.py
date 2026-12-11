@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2020,6 +2020,7 @@ def xav_air_neg_expected_group_02() -> XaiStrPairList:
             "air-neg-r26-l1-handler-omit-unit",
             "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"
         ),
+        cons("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
         cons("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
         cons(
             "air-neg-r26-nogc-tailcall-rt",
@@ -3866,8 +3867,16 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
             "air-mir-neg-r16-in-nursery-raw-root",
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
+        cons(
+            "air-mir-neg-u64-unbox-raw-root",
+            "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-u64-raw-to-val-arg",
+            "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"
+        ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons(
             "air-mir-neg-w10-nhr-wrong-slot",
@@ -5332,15 +5341,43 @@ def xav_run_air_neg_rt_loop(tests: XaiNegCaseList, rt_tbls: list[Any], cnt: int,
             nlogs = (cons(("  [REJECT OK] " + name + ": " + msg), logs_rev) if al_truthy(verbose) else logs_rev)
             return xav_run_air_neg_rt_loop(tail(tests), rt_tbls, al_wrap((cnt + 1)), verbose, nlogs)
 
-# Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-# dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-# targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+# Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+# handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 def xav_air_extra_neg_results(rt_tbls: list[Any]) -> list[Any]:
     tok, tmsg, _tm, _ta, _tf = xav_verify_air_forms_rt(xav_air_trailing_form_case(), rt_tbls, "self-test")
     hmsg = xav_air_edges_types_err([cons("hnd", None)], map_put({}, "hnd", ["i64"]), True, {}, "hnd/entry: ")
+    str_call_mod = [
+        sym("air-module"),
+        sym("m"),
+        [
+            sym("func"),
+            sym("callee"),
+            [[sym("a"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("raw-mv")],
+            [sym("block"), sym("entry"), [[sym("a"), sym("val")]], [sym("ret"), sym("a")]]
+        ],
+        [
+            sym("func"),
+            sym("caller"),
+            [[sym("a"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("block"),
+                sym("entry"),
+                [[sym("a"), sym("val")]],
+                [sym("="), [sym("r"), sym("val")], ["call", [sym("sym"), sym("callee")], sym("a")]],
+                [sym("ret"), sym("r")]
+            ]
+        ]
+    ]
+    scok, scmsg = xav_t2_check_air_abi_mod(str_call_mod)
     return [
         ["air-neg-r16-trailing-form", tok, tmsg],
-        ["air-neg-r26-l1-handler-omit-unit", al_bool((hmsg is None)), ("" if (hmsg is None) else hmsg)]
+        ["air-neg-r26-l1-handler-omit-unit", al_bool((hmsg is None)), ("" if (hmsg is None) else hmsg)],
+        ["air-neg-t2-str-call-missing-abi", scok, scmsg]
     ]
 
 # Judge the extra negative checks in order, returning (values ok count logs err) like xav-run-air-neg-rt-loop.
@@ -5706,6 +5743,12 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
                 else:
                     pok, plogs, perr = xav_run_air_pos_rt_loop(poss, rt_tbls, verbose, None)
                     return [pok, ncnt2, total, xav_append_fast(logs2, plogs), perr]
+    elif al_eq(kind, sym("ct-leaf")):
+        cl = xcl_selftest()
+        return [head(cl), tail(cl)]
+    elif al_eq(kind, sym("fpre-dec")):
+        fe = xav_fpre_decoder_unit_tests()
+        return [al_equal(fe, ""), fe]
     else:
         return [None, ("unknown self-test job kind: " + str(kind))]
 
@@ -6468,13 +6511,16 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     tf_lp = xav_write_tailfall_reg(td)
     gql_lp = xav_write_gql_reg(comp, td)
     all_jobs = [
+        [sym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
         [sym("neg-air"), "neg:air"],
         [sym("a64"), "a64"],
         [sym("sip"), "sip"],
-        [sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
-        [sym("native-typing"), "native-typing"],
         [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None],
         [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", True],
+        [sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+        [sym("native-typing"), "native-typing"],
+        [sym("ct-leaf"), "ct-leaf"],
+        [sym("fpre-dec"), "fpre-dec"],
         [sym("air"), "air:reg_gql:air", gql_lp, "reg_gql_air", None],
         [sym("air"), "air:reg_gql:m4b", gql_lp, "reg_gql_m4b", True],
         [sym("enc"), "enc"],
@@ -6504,7 +6550,6 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
             "multicore_actors_air_o2"
         ],
         [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"],
-        [sym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
         [sym("air"), "air:reg_n22:air", n22_lp, "reg_n22_air", None],
         [sym("air"), "air:reg_n22:m4b", n22_lp, "reg_n22_m4b", True],
         [sym("air-o2"), "air:reg_n22:o2", n22_lp, "reg_n22_air_o2"],
@@ -6586,11 +6631,12 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                             else:
                                 if pairp(al_at(ra64, 3)):
                                     xav_print_lines(al_at(ra64, 3))
-                                cl = xcl_selftest()
+                                cl = al_map_get_or(rmap, "ct-leaf", [None, "missing worker result"])
+                                fp = al_map_get_or(rmap, "fpre-dec", [None, "missing worker result"])
                                 if (al_at(ra64, 0) is None):
                                     return (None, ("AArch64 MIR verification failed: " + str(al_at(ra64, 4))))
-                                elif (head(cl) is None):
-                                    return (None, ("CT leaf auditor unit failed: " + tail(cl)))
+                                elif (al_at(cl, 0) is None):
+                                    return (None, ("CT leaf auditor unit failed: " + str(al_at(cl, 1))))
                                 elif (not al_truthy(al_at(al_map_get_or(rmap, "m4b-o2", [None, "missing worker result"]), 0))):
                                     return (None, ("Shaken -O2 self-test: " + al_at(al_map_get_or(rmap, "m4b-o2", [None, "missing worker result"]), 1)))
                                 elif (not al_truthy(al_at(al_map_get_or(rmap, "native-typing", [None, "missing worker result"]), 0))):
@@ -6599,8 +6645,8 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                                     return (None, "ELF/MIR binding self-test: missing worker result")
                                 elif (not al_truthy(al_at(rmap.get("sip"), 0))):
                                     return (None, ("ELF/MIR binding self-test: " + al_at(rmap.get("sip"), 1)))
-                                elif (not al_equal(xav_fpre_decoder_unit_tests(), "")):
-                                    return (None, ("fpre decoder hardening unit failed: " + xav_fpre_decoder_unit_tests()))
+                                elif (al_at(fp, 0) is None):
+                                    return (None, ("fpre decoder hardening unit failed: " + str(al_at(fp, 1))))
                                 else:
-                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + tail(cl)), (al_at(renc, 1) + " elf_mir_binding=OK"))
+                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + al_at(cl, 1)), (al_at(renc, 1) + " elf_mir_binding=OK"))
 

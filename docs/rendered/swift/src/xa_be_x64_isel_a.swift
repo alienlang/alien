@@ -1232,28 +1232,29 @@ func xaBeX64LoadFromMem(_ dstXloc: Any?, _ ty: Any?, _ baseReg: Any?, _ disp: An
     }
 }
 
-/// Clean 16-bit load via movsx r64, word ptr [base+disp] (Op 143)
-func xaBeX64LoadI16Safe(_ dstXloc: Any?, _ baseReg: Any?, _ disp: Any?, _ fr: Any?, _ st: Any?) -> Any? {
+/// Clean 16-bit load via movsx (Op 143) or movzx (Op 245, when `zext-p`) r64, word ptr [base+disp].
+func xaBeX64LoadI16Safe(_ dstXloc: Any?, _ baseReg: Any?, _ disp: Any?, _ zextP: Any?, _ fr: Any?, _ st: Any?) -> Any? {
     let dg = xaBeX64OpGprId(dstXloc)
+    let opc = (zextP != nil ? 245 : 143)
     if dg >= 0 {
-        return xaBeX64Emit([143, dg, baseReg, disp], st)
+        return xaBeX64Emit([opc, dg, baseReg, disp], st)
     } else if !(baseReg == 11) {
         let __th_1 = st
-        let __th_2 = xaBeX64Emit([143, 11, baseReg, disp], __th_1)
+        let __th_2 = xaBeX64Emit([opc, 11, baseReg, disp], __th_1)
         return xaBeX64StoreGpr(dstXloc, 11, __th_2)
     } else {
         let t0 = xaBeX64PickGprTemp([baseReg])
         let tmp1 = xaBeX64FrTmp1(fr)
         let __th_1 = st
         let __th_2 = xaBeX64Emit([3, 5, tmp1, t0], __th_1)
-        let __th_3 = xaBeX64Emit([143, t0, baseReg, disp], __th_2)
+        let __th_3 = xaBeX64Emit([opc, t0, baseReg, disp], __th_2)
         let __th_4 = xaBeX64StoreGpr(dstXloc, t0, __th_3)
         return xaBeX64Emit([2, t0, 5, tmp1], __th_4)
     }
 }
 
 /// Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-func xaBeX64LoadI16Atomic(_ dstXloc: Any?, _ opBase: Any?, _ opOff: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
+func xaBeX64LoadI16Atomic(_ dstXloc: Any?, _ opBase: Any?, _ opOff: Any?, _ zextP: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
     let dg = xaBeX64OpGprId(dstXloc)
     let needSaveRcx = !(dg == 1)
     let t0 = ((dg >= 0 && !(dg == 1)) ? dg : xaBeX64PickGprTemp([1]))
@@ -1262,7 +1263,7 @@ func xaBeX64LoadI16Atomic(_ dstXloc: Any?, _ opBase: Any?, _ opOff: Any?, _ locM
     let tmp3 = xaBeX64FrTmp3(fr)
     let s0 = (needSaveRcx != nil ? xaBeX64Emit([3, 5, tmp1, 1], st) : st)
     let s1 = (needSaveT0 != nil ? xaBeX64Emit([3, 5, tmp3, t0], s0) : s0)
-    let s2 = ({
+    let s2a = ({
         let __th_1 = s1
         let __th_2 = xaBeX64EmitAddrAdd(11, opBase, opOff, locMap, vmap, fr, dataMap, __th_1)
         let __th_3 = xaBeX64Emit([1, 1, 11], __th_2)
@@ -1271,9 +1272,9 @@ func xaBeX64LoadI16Atomic(_ dstXloc: Any?, _ opBase: Any?, _ opOff: Any?, _ locM
         let __th_6 = xaBeX64Emit([31, 11, -8], __th_5)
         let __th_7 = xaBeX64Emit([2, t0, 11, 0], __th_6)
         let __th_8 = xaBeX64Emit([58, t0], __th_7)
-        let __th_9 = xaBeX64Emit([31, t0, 65535], __th_8)
-        return xaBeX64WrapRegWidth(t0, "i16", true, __th_9)
+        return xaBeX64Emit([31, t0, 65535], __th_8)
     }())
+    let s2 = (zextP != nil ? s2a : xaBeX64WrapRegWidth(t0, "i16", true, s2a))
     let s3 = (needSaveRcx != nil ? xaBeX64Emit([2, 1, 5, tmp1], s2) : s2)
     let s4 = xaBeX64StoreGpr(dstXloc, t0, s3)
     if needSaveT0 != nil {
@@ -1299,7 +1300,7 @@ func xaBeX64EmitLoadEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ atomP: Any?
     let og = (oVarP != nil ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opOff), locMap, vmap, fr)) : -1)
     let dg = xaBeX64OpGprId(dstXloc)
     if (atomP != nil && mty == "i16") {
-        return xaBeX64LoadI16Atomic(dstXloc, opBase, opOff, locMap, vmap, fr, dataMap, st)
+        return xaBeX64LoadI16Atomic(dstXloc, opBase, opOff, zextP, locMap, vmap, fr, dataMap, st)
     } else if (bg >= 0 && offImmP != nil) {
         let disp = xaAirVOpArg1(opOff)
         if (zextP != nil && mty == "i8") {
@@ -1313,7 +1314,7 @@ func xaBeX64EmitLoadEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ atomP: Any?
             let __th_2 = xaBeX64Emit([135, rd, bg, disp], __th_1)
             return xaBeX64StoreGpr(dstXloc, rd, __th_2)
         } else if mty == "i16" {
-            return xaBeX64LoadI16Safe(dstXloc, bg, disp, fr, st)
+            return xaBeX64LoadI16Safe(dstXloc, bg, disp, zextP, fr, st)
         } else {
             return xaBeX64LoadFromMem(dstXloc, mty, bg, disp, fr, st)
         }
@@ -1340,12 +1341,21 @@ func xaBeX64EmitLoadEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ atomP: Any?
             let __th_3 = xaBeX64WrapRegWidth(rd, "i8", true, __th_2)
             return xaBeX64StoreGpr(dstXloc, rd, __th_3)
         }
-    } else if (xaBeX64W64P(mty) != nil &&
+    } else if ((xaBeX64W64P(mty) != nil || (zextP != nil && (mty == "i16" || mty == "i32"))) &&
         (xaBeX64SibRegsOkP(bg, og) != nil || xaBeX64SibRegsOkP(og, bg) != nil)) {
         let swapBo = !(xaBeX64SibRegsOkP(bg, og) != nil)
         let rd = (dg >= 0 ? dg : 11)
+        let opc = ({
+            if mty == "i16" {
+                return 246
+            } else if mty == "i32" {
+                return 247
+            } else {
+                return 187
+            }
+        }())
         let __th_1 = st
-        let __th_2 = xaBeX64Emit([187, rd, (swapBo != nil ? og : bg), (swapBo != nil ? bg : og)], __th_1)
+        let __th_2 = xaBeX64Emit([opc, rd, (swapBo != nil ? og : bg), (swapBo != nil ? bg : og)], __th_1)
         return xaBeX64StoreGpr(dstXloc, rd, __th_2)
     } else {
         let useT0 = (dg < 0 && !(mty == "f64") && !(mty == "f32"))
@@ -1366,7 +1376,7 @@ func xaBeX64EmitLoadEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ atomP: Any?
                 let __th_2 = xaBeX64Emit([135, rd, areg, disp], __th_1)
                 return xaBeX64StoreGpr(dstXloc, rd, __th_2)
             } else if mty == "i16" {
-                return xaBeX64LoadI16Safe(dstXloc, areg, disp, fr, st1)
+                return xaBeX64LoadI16Safe(dstXloc, areg, disp, zextP, fr, st1)
             } else {
                 return xaBeX64LoadFromMem(dstXloc, mty, areg, disp, fr, st1)
             }
@@ -1841,6 +1851,21 @@ func xaBeX64EmitLoadxEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ zextP: Any
         let __th_1 = st0
         let __th_2 = xaBeX64Emit((dispVal == 0 ? [opc, rd, sibB, sibI] : [opc, rd, sibB, sibI, dispVal]), __th_1)
         return xaBeX64StoreGpr(dstXloc, rd, __th_2)
+    } else if (sibOk != nil && scVal == 1 && (mty == "i32" || (zextP != nil && mty == "i16"))) {
+        let rd = (dg >= 0 ? dg : 11)
+        let opc = (mty == "i16" ? 246 : 247)
+        let st0 = ({
+            if sibLoadIdx != nil {
+                return xaBeX64LoadOpGpr(opIdx, 11, locMap, vmap, fr, nil, dataMap, st)
+            } else if sibLoadBase != nil {
+                return xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, dataMap, st)
+            } else {
+                return st
+            }
+        }())
+        let st1 = xaBeX64Emit((dispVal == 0 ? [opc, rd, sibB, sibI] : [opc, rd, sibB, sibI, dispVal]), st0)
+        let st2 = (zextP != nil ? st1 : xaBeX64WrapRegWidth(rd, "i32", true, st1))
+        return xaBeX64StoreGpr(dstXloc, rd, st2)
     } else if (sibOk != nil && scVal == 1 && mty == "i8") {
         let rd = (dg >= 0 ? dg : 11)
         let st0 = ({
@@ -1939,7 +1964,7 @@ func xaBeX64EmitLoadxEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ zextP: Any
                 let __th_2 = xaBeX64Emit([135, rd, areg, 0], __th_1)
                 return xaBeX64StoreGpr(dstXloc, rd, __th_2)
             } else if mty == "i16" {
-                return xaBeX64LoadI16Safe(dstXloc, areg, 0, fr, st1)
+                return xaBeX64LoadI16Safe(dstXloc, areg, 0, zextP, fr, st1)
             } else {
                 return xaBeX64LoadFromMem(dstXloc, mty, areg, 0, fr, st1)
             }
@@ -2001,6 +2026,8 @@ func xaBeX64EmitStorex(_ args: Any?, _ valtbl: Any?, _ locMap: Any?, _ vmap: Any
             return 188
         } else if (sibOk != nil && scVal == 4 && mty == "i32") {
             return 43
+        } else if (sibOk != nil && scVal == 1 && mty == "i32") {
+            return 248
         } else if (sibOk != nil && scVal == 1 && mty == "i8") {
             return 41
         } else {
@@ -3429,6 +3456,16 @@ func xaBeX64EmitCallRt(_ dsts: Any?, _ args: Any?, _ locMap: Any?, _ vmap: Any?,
         return xaBeX64EmitInNursery(dsts.0, cargs.0, locMap, vmap, fr, dataMap, st0)
     } else if (rtName == "rt_w1d_vec_writable" && xaListLen(cargs) == 1 && xaListLen(dsts) == 1) {
         return xaBeX64EmitVecWritable(dsts.0, cargs.0, locMap, vmap, fr, dataMap, st0)
+    } else if (rtName == "rt_w1d_hash_seed" && cargs == nil && xaListLen(dsts) == 1) {
+        let dloc = xaBeX64VregLoc(xaAirVDstName(dsts.0), locMap, vmap, fr)
+        let dg = xaBeX64OpGprId(dloc)
+        if dg >= 0 {
+            return xaBeX64Emit([16, dg, "rt_hash_seed"], st0)
+        } else {
+            let __th_1 = st0
+            let __th_2 = xaBeX64Emit([16, 11, "rt_hash_seed"], __th_1)
+            return xaBeX64StoreGpr(dloc, 11, __th_2)
+        }
     } else if varP != nil {
         let argc = xaListLen(cargs)
         let st1 = xaBeX64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, st0)

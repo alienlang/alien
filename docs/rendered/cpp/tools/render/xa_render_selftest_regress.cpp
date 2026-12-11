@@ -3903,23 +3903,33 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       const auto cpp_code = xar_st_m_rs(reg_src, al_tail(pres_reg), "cpp", true);
       return cpp_code;
     }();
-    const auto txt_ok = xar_st_m_chk(
-      reg_res,
-      _has(
-        "OkT",
-        "ErrT",
-        "AlBox<Chain>",
-        "AlBox<IList>",
-        "std::monostate",
-        "[[noreturn]]",
-        "std::string(\"a\\000b\", 3)",
-        "?\\?=",
-        "\\342\\200\\256",
-        "xar_init_",
-        "[]() -> int",
-        "// effects: !io"
-      ),
-      _no("... return", "__xar_", "__v")
+    const auto dunder_kw = xar_cpp_kw_map();
+    const auto dunder_ok = (al_equal(xar_cpp_sanitize_ident("a__b", dunder_kw), "a_x_b") &&
+      al_equal(xar_cpp_sanitize_ident("a___b", dunder_kw), "a_x_x_b") &&
+      al_equal(xar_cpp_sanitize_ident("a____b", dunder_kw), "a_x_x_x_b") &&
+      (al_string_find(xar_cpp_sanitize_ident("a_____b", dunder_kw), "__", int64_t{0}) < int64_t{0}));
+    const auto txt_ok = al_and(
+      dunder_ok,
+      [&]() -> AlVal {
+        return xar_st_m_chk(
+          reg_res,
+          _has(
+            "OkT",
+            "ErrT",
+            "AlBox<Chain>",
+            "AlBox<IList>",
+            "std::monostate",
+            "[[noreturn]]",
+            "std::string(\"a\\000b\", 3)",
+            "?\\?=",
+            "\\342\\200\\256",
+            "xar_init_",
+            "[]() -> int",
+            "// effects: !io"
+          ),
+          _no("... return", "__xar_", "__v")
+        );
+      }
     );
     const auto cp = xar_path_join(td, "cpp_regress.cpp");
     (void)(al_write_file(cp, al_cat(reg_res, driver_cpp)));

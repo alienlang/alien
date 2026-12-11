@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 111 fns, 0 structs | 28 effectful]
+// [Alien pure view (cpp) | 113 fns, 0 structs | 30 effectful]
 
 #include <any>
 #include <cstddef>
@@ -276,8 +276,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -422,7 +421,12 @@ template <typename C> inline auto al_vec_from_list(const C& xs) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -523,6 +527,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_apply_clo_d(auto desc, auto arg_vals, auto genv, int64_t d);
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_apply_desc_other_d(auto kind, auto desc, auto arg_vals, auto genv, int64_t d);
 [[nodiscard]] AlVal xae_apply_tail_d(auto fn, auto arg_vals, auto genv, int64_t d);
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_call_typed_body_d(auto body, auto frame, auto genv, int64_t flags, auto rt, auto cname, int64_t d);
 [[nodiscard]] AlVal xae_apply_tail(auto fn, auto arg_vals, auto genv);
 [[nodiscard]] AlVal xae_match_pat(auto pat, auto val, auto lenv, auto genv);
 [[nodiscard]] AlVal xae_pat_check_dups(auto pat, auto genv, auto seen);
@@ -567,7 +572,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] AlVal xae_eval_nt_raw_d(auto expr, auto lenv, auto genv, int64_t d) {
   if (al_is_pair(expr)) {
-    if (xae_depth_limit_p(d, al_narrow<std::vector<AlVal>>(genv))) {
+    if (al_truthy(xae_depth_limit_m(d, genv))) {
       return xae_raise("Maximum recursion depth exceeded");
     } else {
       return xae_eval_raw_d(expr, lenv, genv, al_fx_add(d, int64_t{1}));
@@ -584,19 +589,27 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   return xae_eval_nt_raw_d(expr, lenv, genv, xae_genv_depth(genv));
 }
 
-/// Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+/// Fast single-value non-tail evaluation threading unboxed depth `d`, with inline 2-frame lexical hit fast path.
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_eval_nt_d(auto expr, auto lenv, auto genv, int64_t d) {
   if (al_is_sym(expr)) {
-    const auto v = xae_env_lookup(expr, lenv, genv);
-    return std::make_tuple(al_if(al_truthy(functionp(v)), [&]() { return xae_chk_not_trait_value(expr, v); }, [&]() { return v; }), genv);
+    if (al_is_pair(lenv) && al_eq(al_head(al_head(lenv)), expr)) {
+      return std::make_tuple(al_tail(al_head(lenv)), genv);
+    } else if (al_is_pair(lenv) &&
+      al_is_pair(al_tail(lenv)) &&
+      al_eq(al_head(al_head(al_tail(lenv))), expr)) {
+      return std::make_tuple(al_tail(al_head(al_tail(lenv))), genv);
+    } else {
+      const auto v = xae_env_lookup(expr, lenv, genv);
+      return std::make_tuple(al_if(al_truthy(functionp(v)), [&]() { return xae_chk_not_trait_value(expr, v); }, [&]() { return v; }), genv);
+    }
   } else if (al_is_pair(expr)) {
-    if (xae_depth_limit_p(d, al_narrow<std::vector<AlVal>>(genv))) {
+    if (al_truthy(xae_depth_limit_m(d, genv))) {
       return xae_raise("Maximum recursion depth exceeded");
     } else {
       const auto [v, ng] = xae_eval_raw_d(expr, lenv, genv, al_fx_add(d, int64_t{1}));
-      return std::make_tuple(xae_single(v), ng);
+      return std::make_tuple(xae_single_m(v), ng);
     }
   } else {
     return std::make_tuple(expr, genv);
@@ -738,50 +751,79 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return std::make_tuple(body_env, genv);
   } else if (al_is_pair(bnds)) {
     const auto b = al_head(bnds);
-    const auto vsym = [&]() -> AlVal {
-      if (al_is_pair(b) && al_is_pair(al_tail(b)) && al_is_null(al_tail(al_tail(b)))) {
-        if (al_is_sym(al_head(b))) {
-          return al_head(b);
-        } else {
-          return xae_t21a_extract_bind_lhs(al_head(b), xae_genv_structs(genv));
-        }
-      } else {
-        return nullptr;
-      }
-    }();
-    if (!al_is_null(vsym)) {
-      const auto key = al_string_downcase(al_str(vsym));
-      if (al_truthy(seen) && al_has(seen, key)) {
-        return xae_raise(al_cat("Duplicate binding ", al_str(vsym), " in ", who));
-      } else {
-        const auto [v, ng0] = xae_eval_nt_d(al_head(al_tail(b)), lenv, genv, d);
-        const auto rest = al_tail(bnds);
-        const auto ng1 = xae_genv_mark_hot_if(vsym, ng0);
-        const auto next_env = al_cons(al_cons(vsym, v), body_env);
-        const auto [_ok, ng] = xae_t12_check_typed_binder(al_head(b), al_cons(al_cons(vsym, v), lenv), ng1, who);
-        if (al_is_null(rest)) {
-          return std::make_tuple(next_env, ng);
-        } else {
-          return xae_eval_let_bnds_d(
-            rest,
-            lenv,
-            ng,
-            d,
-            next_env,
-            al_put(al_or(seen, [&]() -> AlVal { return AlMap{}; }), key, true),
-            who
-          );
-        }
-      }
+    const auto rest = al_tail(bnds);
+    if (al_is_null(seen) &&
+      al_is_null(rest) &&
+      al_is_pair(b) &&
+      al_is_sym(al_head(b)) &&
+      (!al_is_null(al_head(b))) &&
+      al_is_pair(al_tail(b)) &&
+      al_is_null(al_tail(al_tail(b)))) {
+      const auto vsym = al_head(b);
+      const auto [v, ng0] = xae_eval_nt_d(al_head(al_tail(b)), lenv, genv, d);
+      return std::make_tuple(al_cons(al_cons(vsym, v), body_env), xae_genv_mark_hot_if(vsym, ng0));
     } else {
-      return xae_raise(al_cat("Invalid ", who, " binding: ", xae_format_sexp(b)));
+      const auto lhs = al_if(al_is_pair(b), [&]() { return al_head(b); }, [&]() { return nullptr; });
+      const auto vsym = [&]() -> AlVal {
+        if (al_is_pair(b) && al_is_pair(al_tail(b)) && al_is_null(al_tail(al_tail(b)))) {
+          if (al_is_sym(lhs)) {
+            return lhs;
+          } else {
+            return xae_t21a_extract_bind_lhs(lhs, xae_genv_structs(genv));
+          }
+        } else {
+          return nullptr;
+        }
+      }();
+      if (!al_is_null(vsym)) {
+        const auto key = al_string_downcase(al_str(vsym));
+        if (al_truthy(seen) && al_has(seen, key)) {
+          return xae_raise(al_cat("Duplicate binding ", al_str(vsym), " in ", who));
+        } else {
+          const auto [v, ng0] = xae_eval_nt_d(al_head(al_tail(b)), lenv, genv, d);
+          const auto ng1 = xae_genv_mark_hot_if(vsym, ng0);
+          const auto next_env = al_cons(al_cons(vsym, v), body_env);
+          if (al_is_sym(lhs)) {
+            if (al_is_null(rest)) {
+              return std::make_tuple(next_env, ng1);
+            } else {
+              return xae_eval_let_bnds_d(
+                rest,
+                lenv,
+                ng1,
+                d,
+                next_env,
+                al_put(al_or(seen, [&]() -> AlVal { return AlMap{}; }), key, true),
+                who
+              );
+            }
+          } else {
+            const auto [_ok, ng] = xae_t12_check_typed_binder(lhs, al_cons(al_cons(vsym, v), lenv), ng1, who);
+            if (al_is_null(rest)) {
+              return std::make_tuple(next_env, ng);
+            } else {
+              return xae_eval_let_bnds_d(
+                rest,
+                lenv,
+                ng,
+                d,
+                next_env,
+                al_put(al_or(seen, [&]() -> AlVal { return AlMap{}; }), key, true),
+                who
+              );
+            }
+          }
+        }
+      } else {
+        return xae_raise(al_cat("Invalid ", who, " binding: ", xae_format_sexp(b)));
+      }
     }
   } else {
     return xae_raise(al_cat("Malformed ", who, " bindings list"));
   }
 }
 
-/// Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
+/// Evaluates sequential let* bindings left-to-right, fast-pathing plain untyped symbol binders.
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_eval_letstar_bnds_d(auto bnds, auto lenv, auto genv, int64_t d) {
   if (al_is_null(bnds)) {
@@ -795,8 +837,12 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         const auto [v, ng0] = xae_eval_nt_d(al_head(al_tail(b)), lenv, genv, d);
         const auto nlenv = al_cons(al_cons(vsym, v), lenv);
         const auto ng1 = xae_genv_mark_hot_if(vsym, ng0);
-        const auto [_ok, ng2] = xae_t12_check_typed_binder(lhs, nlenv, ng1, "let*");
-        return xae_eval_letstar_bnds_d(al_tail(bnds), nlenv, ng2, d);
+        if (al_is_sym(lhs)) {
+          return xae_eval_letstar_bnds_d(al_tail(bnds), nlenv, ng1, d);
+        } else {
+          const auto [_ok, ng2] = xae_t12_check_typed_binder(lhs, nlenv, ng1, "let*");
+          return xae_eval_letstar_bnds_d(al_tail(bnds), nlenv, ng2, d);
+        }
       } else {
         return xae_raise(al_cat("Invalid let* binding: ", xae_format_sexp(b)));
       }
@@ -1255,16 +1301,21 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_apply_clo_caps_d(auto desc, auto arg_vals, auto genv, int64_t d) {
-  const auto ctx = xae_genv_caps(genv);
-  const auto nctx = xae_caps_narrow(
-    ctx,
-    xae_caps_resolve(al_vec_get_or(desc, int64_t{13}, int64_t{-1}), arg_vals, genv)
-  );
-  if (nctx == ctx) {
+  const auto dc = al_if((al_len(desc) > int64_t{13}), [&]() { return al_at_c<13>(desc); }, [&]() { return int64_t{-1}; });
+  if (al_truthy(fixnump(dc)) && (dc < int64_t{0})) {
     return xae_apply_clo_d(desc, arg_vals, genv, d);
   } else {
-    const auto [res, ng] = xae_apply_clo_d(desc, arg_vals, xae_genv_with_caps(genv, nctx), d);
-    return std::make_tuple(res, xae_genv_with_caps(ng, ctx));
+    const auto ctx = al_if((al_len(genv) > int64_t{18}), [&]() { return al_at_c<18>(genv); }, [&]() { return int64_t{767}; });
+    const auto nctx = xae_caps_narrow(
+      ctx,
+      al_if(al_truthy(fixnump(dc)), [&]() { return dc; }, [&]() { return xae_caps_resolve(dc, arg_vals, genv); })
+    );
+    if (nctx == ctx) {
+      return xae_apply_clo_d(desc, arg_vals, genv, d);
+    } else {
+      const auto [res, ng] = xae_apply_clo_d(desc, arg_vals, al_put(genv, int64_t{18}, nctx), d);
+      return std::make_tuple(res, al_put(ng, int64_t{18}, ctx));
+    }
   }
 }
 
@@ -1280,7 +1331,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body.
+/// Applies an interpreted closure: fast-paths untyped and plain-typed same-env defs before general guards/contracts.
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_apply_clo_d(auto desc, auto arg_vals, auto genv, int64_t d) {
@@ -1290,7 +1341,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto cgenv = al_at_c<4>(desc);
   const auto cname = al_at_c<5>(desc);
   const auto flags = al_at_c<11>(desc);
-  const auto same_env = al_eq(xae_genv_id(cgenv), xae_genv_id(genv));
+  const auto same_env = al_eq(al_at_c<7>(cgenv), al_at_c<7>(genv));
   if ((flags == int64_t{0}) && al_truthy(same_env)) {
     const auto call_lenv = xae_bind_params_fast(params, al_narrow<std::vector<AlVal>>(arg_vals), clenv, cname);
     if (al_is_pair(body) && al_is_null(al_tail(body))) {
@@ -1298,6 +1349,12 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     } else {
       return xae_eval_seq_d(body, call_lenv, genv, d);
     }
+  } else if (al_truthy(same_env) && ((flags & int64_t{-135}) == int64_t{0})) {
+    const auto call_lenv = xae_bind_params_fast(params, al_narrow<std::vector<AlVal>>(arg_vals), clenv, cname);
+    if (!((flags & int64_t{2}) == int64_t{0})) {
+      (void)(xae_check_ptypes(al_at_c<9>(desc), arg_vals, al_at_c<5>(genv), cname));
+    }
+    return xae_call_typed_body_d(body, call_lenv, genv, flags, al_at_c<10>(desc), cname, d);
   } else {
     const auto reqs = al_at_c<6>(desc);
     const auto ens = al_at_c<7>(desc);
@@ -1323,24 +1380,29 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         );
       }
     }();
-    const auto use_genv = al_if(((!((flags & int64_t{32}) == int64_t{0})) && (xae_genv_hot_redef(use_genv0) == int64_t{0})), [&]() { return al_put(use_genv0, int64_t{16}, int64_t{1}); }, [&]() { return use_genv0; });
+    const auto use_genv = al_if(((!((flags & int64_t{32}) == int64_t{0})) && (al_at_c<16>(use_genv0) == int64_t{0})), [&]() { return al_put(use_genv0, int64_t{16}, int64_t{1}); }, [&]() { return use_genv0; });
     const auto chk_ctr = xae_genv_ctr(use_genv);
     const auto has_rt = (!((flags & int64_t{4}) == int64_t{0}));
+    const auto has_lg = (!((flags & int64_t{64}) == int64_t{0}));
     const auto eff_args = al_if(((flags & int64_t{16}) == int64_t{0}), [&]() { return arg_vals; }, [&]() { return xae_pack_rest_args(al_narrow<std::vector<AlVal>>(arg_vals), al_at_c<12>(desc), cname); });
     const auto call_lenv = xae_bind_params_fast(params, eff_args, clenv, cname);
     [[maybe_unused]] const auto _ptchk = [&]() -> AlVal {
       if (!((flags & int64_t{2}) == int64_t{0})) {
         if ((flags & int64_t{8}) == int64_t{0}) {
-          (void)(xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname));
-          return xae_t21_check_entry_guards(ptypes, raw_rt, eff_args, cname);
+          (void)(xae_check_ptypes(ptypes, eff_args, al_at_c<5>(use_genv), cname));
+          if (al_truthy(has_lg)) {
+            return xae_t21_check_entry_guards(ptypes, raw_rt, eff_args, cname);
+          } else {
+            return true;
+          }
         } else {
-          return xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv));
+          return xae_check_lam_ptypes(params, ptypes, eff_args, al_at_c<5>(use_genv));
         }
       } else {
         return nullptr;
       }
     }();
-    const auto rt = al_if((al_truthy(has_rt) && ((flags & int64_t{8}) == int64_t{0})), [&]() { return xae_t21_rt_lenvar(raw_rt, ptypes, eff_args); }, [&]() { return raw_rt; });
+    const auto rt = al_if((al_truthy(has_rt) && al_truthy(has_lg) && ((flags & int64_t{8}) == int64_t{0})), [&]() { return xae_t21_rt_lenvar(raw_rt, ptypes, eff_args); }, [&]() { return raw_rt; });
     if ((al_is_null(chk_ctr) || ((flags & int64_t{1}) == int64_t{0})) && al_truthy(same_env)) {
       if (al_truthy(has_rt)) {
         return xae_eval_seq_rt_d(body, call_lenv, use_genv, rt, cname, d);
@@ -1454,8 +1516,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     if (!(n == ar)) {
       return xae_raise(al_cat("Type error: trait method ", m, " expects ", al_str(ar), " arguments"));
     } else {
-      const auto smap = xae_genv_structs(genv);
-      const auto trec = xae_lookup_trait(tr, smap);
+      const auto smap = al_at_c<5>(genv);
+      const auto trec = al_get(smap, al_if((al_len(desc) > int64_t{5}), [&]() { return al_at_c<5>(desc); }, [&]() { return xae_trait_key(tr); }));
       if ((self == int64_t{0}) &&
         al_is_pair(arg_vals) &&
         al_truthy(xae_t18b_dyn_val_p(al_head(arg_vals)))) {
@@ -1464,17 +1526,18 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return xae_t15_disp_mp(trec, tr, m, arg_vals, smap, genv, d);
       } else {
         const auto sv = al_nth(self, arg_vals);
-        const auto rty = xae_trait_disp_key(tr, m, self, arg_vals, smap);
+        const auto rty = xae_trait_disp_key_trec(trec, tr, m, self, arg_vals, smap);
         const auto ty = al_if(al_is_null(rty), [&]() { return xae_trait_val_tyname(sv, smap); }, [&]() { return rty; });
         const auto impl = al_if(al_is_null(rty), [&]() { return nullptr; }, [&]() { return xae_lookup_impl(tr, ty, smap); });
         if (al_is_null(impl)) {
           return xae_raise(al_cat("Type error: type ", ty, " does not implement trait ", tr, " (calling trait method ", m, ")"));
         } else {
-          const auto fn = al_if(al_is_null(al_get(impl, al_sym(m))), [&]() { return nullptr; }, [&]() { return al_get(xae_genv_bindings(genv), xae_impl_fn_sym(tr, ty, m)); });
+          const auto msym = al_if((al_len(desc) > int64_t{6}), [&]() { return al_at_c<6>(desc); }, [&]() { return al_sym(m); });
+          const auto fn = al_if(al_is_null(al_get(impl, msym)), [&]() { return nullptr; }, [&]() { return al_get(al_at_c<0>(genv), xae_impl_fn_sym(tr, ty, m)); });
           if (!al_truthy(functionp(fn))) {
             return xae_raise(al_cat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m));
           } else {
-            [[maybe_unused]] const auto _at = xae_trait_chk_arg_tys(tr, m, ty, arg_vals, smap);
+            [[maybe_unused]] const auto _at = xae_trait_chk_arg_tys_trec(trec, tr, m, ty, arg_vals, smap);
             return xae_apply_tail_d(fn, arg_vals, genv, d);
           }
         }
@@ -1600,7 +1663,132 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Directly evaluates up to four arguments for a plain same-environment closure.
+/// Fast typed body entry for `xae-call-typed-d` avoiding genv slot-10 copies when bit 7 (`no-tc`) is set,
+/// hot builtins are unshadowed, and no enclosing tail-return check frame matches the current depth.
+// local
+// effects: (!io !fs !net !exec !actors !jit !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_call_typed_body_d(auto body, auto frame, auto genv, int64_t flags, auto rt, auto cname, int64_t d) {
+  if ((flags & int64_t{4}) == int64_t{0}) {
+    return xae_call_plain_body(body, frame, genv, d);
+  } else if ((!((flags & int64_t{128}) == int64_t{0})) &&
+    (al_at_c<16>(genv) == int64_t{0}) &&
+    al_truthy([&]() -> AlVal {
+      const auto cur = al_at_c<10>(genv);
+      return (al_is_null(cur) || (!(al_head(cur) == d)));
+    }())) {
+    if (al_truthy(xae_depth_limit_m(d, genv))) {
+      return xae_raise("Maximum recursion depth exceeded");
+    } else {
+      const auto [res, ng] = [&]() -> std::tuple<AlVal, AlVal> {
+        if (al_is_pair(body) && al_is_null(al_tail(body))) {
+          return xae_eval_raw_d(al_head(body), frame, genv, al_fx_add(d, int64_t{1}));
+        } else {
+          return xae_eval_seq_d(body, frame, genv, al_fx_add(d, int64_t{1}));
+        }
+      }();
+      return std::make_tuple(al_if((al_eq(rt, int64_t{1}) && al_truthy(fixnump(res))), [&]() { return res; }, [&]() { return xae_check_rets(al_list(rt), res, al_at_c<5>(ng), cname); }), ng);
+    }
+  } else {
+    return xae_eval_seq_rt_d(body, frame, genv, rt, cname, d);
+  }
+}
+
+/// Inline scalar parameter type check (0=any, 1=i64 fixnum) falling back to `xae-check-ptypes` for compound types or errors.
+// macro
+[[nodiscard]] AlVal xae_pt_ok_fast(auto pt, auto v) {
+  return al_quasiquote(sexp(
+    al_sym("or"),
+    sexp(al_sym("eq"), al_unquote(pt), int64_t{0}),
+    sexp(
+      al_sym("and"),
+      sexp(al_sym("eq"), al_unquote(pt), int64_t{1}),
+      sexp(al_sym("fixnump"), al_unquote(v))
+    )
+  ));
+}
+
+/// Directly evaluates 1..3 arguments for a plain-typed same-environment closure (flags in {2,4,6,130,132,134})
+/// without allocating an argument list or calling `xae-apply-clo-d`.
+// local
+// effects: (!io !fs !net !exec !actors !jit !try)
+[[nodiscard]] AlVal xae_call_typed_d(auto desc, auto args, auto lenv, auto genv, int64_t d) {
+  const auto params = al_at_c<1>(desc);
+  const auto body = al_at_c<2>(desc);
+  const auto clenv = al_at_c<3>(desc);
+  const auto cname = al_at_c<5>(desc);
+  const auto pts = al_at_c<9>(desc);
+  const auto rt = al_at_c<10>(desc);
+  const auto flags = al_at_c<11>(desc);
+  if (al_is_null(params) && al_is_null(args)) {
+    return xae_call_typed_body_d(body, clenv, genv, flags, rt, cname, d);
+  } else if (!(al_is_pair(params) && al_is_pair(args))) {
+    return xae_eval_call_args_d(desc, args, lenv, genv, d);
+  } else {
+    const auto p1 = al_tail(params);
+    const auto a1 = al_tail(args);
+    if (al_is_null(p1) && al_is_null(a1)) {
+      const auto [v0, ng1] = xae_eval_nt_d(al_head(args), lenv, genv, d);
+      if ((!((flags & int64_t{2}) == int64_t{0})) &&
+        al_is_pair(pts) &&
+        (!(al_truthy(xae_pt_ok_fast(al_head(pts), v0))))) {
+        (void)(xae_check_ptypes(pts, al_list(v0), al_at_c<5>(ng1), cname));
+      }
+      return xae_call_typed_body_d(
+        body,
+        al_cons(al_cons(al_head(params), v0), clenv),
+        ng1,
+        flags,
+        rt,
+        cname,
+        d
+      );
+    } else if (!(al_is_pair(p1) && al_is_pair(a1))) {
+      return xae_eval_call_args_d(desc, args, lenv, genv, d);
+    } else {
+      const auto p2 = al_tail(p1);
+      const auto a2 = al_tail(a1);
+      if (al_is_null(p2) && al_is_null(a2)) {
+        const auto [v0, ng1] = xae_eval_nt_d(al_head(args), lenv, genv, d);
+        const auto [v1, ng2] = xae_eval_nt_d(al_head(a1), lenv, ng1, d);
+        if ((!((flags & int64_t{2}) == int64_t{0})) &&
+          al_is_pair(pts) &&
+          ((!(al_truthy(xae_pt_ok_fast(al_head(pts), v0)))) ||
+            (al_is_pair(al_tail(pts)) && (!(al_truthy(xae_pt_ok_fast(al_head(al_tail(pts)), v1))))))) {
+          (void)(xae_check_ptypes(pts, al_list(v0, v1), al_at_c<5>(ng2), cname));
+        }
+        return xae_call_typed_body_d(
+          body,
+          al_cons(al_cons(al_head(p1), v1), al_cons(al_cons(al_head(params), v0), clenv)),
+          ng2,
+          flags,
+          rt,
+          cname,
+          d
+        );
+      } else if (al_is_pair(p2) && al_is_null(al_tail(p2)) && al_is_pair(a2) && al_is_null(al_tail(a2))) {
+        const auto [v0, ng1] = xae_eval_nt_d(al_head(args), lenv, genv, d);
+        const auto [v1, ng2] = xae_eval_nt_d(al_head(a1), lenv, ng1, d);
+        const auto [v2, ng3] = xae_eval_nt_d(al_head(a2), lenv, ng2, d);
+        if (!((flags & int64_t{2}) == int64_t{0})) {
+          (void)(xae_check_ptypes(pts, al_list(v0, v1, v2), al_at_c<5>(ng3), cname));
+        }
+        return xae_call_typed_body_d(
+          body,
+          al_cons(al_cons(al_head(p2), v2), al_cons(al_cons(al_head(p1), v1), al_cons(al_cons(al_head(params), v0), clenv))),
+          ng3,
+          flags,
+          rt,
+          cname,
+          d
+        );
+      } else {
+        return xae_eval_call_args_d(desc, args, lenv, genv, d);
+      }
+    }
+  }
+}
+
+/// Directly evaluates up to four arguments for a plain or simple-typed same-environment closure.
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] AlVal xae_call_fn_direct_d(auto fn, auto args, auto lenv, auto genv, int64_t d) {
@@ -1610,10 +1798,27 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else {
     const auto desc = fn();
     if (al_eq(al_at_c<0>(desc), al_sym("xae-clo")) &&
-      (al_at_c<11>(desc) == int64_t{0}) &&
-      al_eq(xae_genv_id(al_at_c<4>(desc)), xae_genv_id(genv)) &&
-      al_truthy(xae_caps_keeps_p(xae_genv_caps(genv), al_vec_get_or(desc, int64_t{13}, int64_t{-1})))) {
-      return xae_call_plain_d(desc, args, lenv, genv, d);
+      al_eq(al_at_c<7>(al_at_c<4>(desc)), al_at_c<7>(genv)) &&
+      al_truthy([&]() -> AlVal {
+        const auto dc = al_if((al_len(desc) > int64_t{13}), [&]() { return al_at_c<13>(desc); }, [&]() { return int64_t{-1}; });
+        return al_or(
+          al_and(fixnump(dc), [&]() -> AlVal { return (dc < int64_t{0}); }),
+          [&]() -> AlVal {
+            return xae_caps_keeps_p(
+              al_if((al_len(genv) > int64_t{18}), [&]() { return al_at_c<18>(genv); }, [&]() { return int64_t{767}; }),
+              dc
+            );
+          }
+        );
+      }())) {
+      const auto fl = al_at_c<11>(desc);
+      if (fl == int64_t{0}) {
+        return xae_call_plain_d(desc, args, lenv, genv, d);
+      } else if ((fl & int64_t{-135}) == int64_t{0}) {
+        return xae_call_typed_d(desc, args, lenv, genv, d);
+      } else {
+        return xae_eval_call_args_d(desc, args, lenv, genv, d);
+      }
     } else {
       return xae_eval_call_args_d(desc, args, lenv, genv, d);
     }

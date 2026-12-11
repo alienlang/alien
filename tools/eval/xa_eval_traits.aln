@@ -167,13 +167,17 @@
 ;; variable, joining their keys with the most-specific join of xae-tcon-bind-loop (fixnum with BigInt selects int,
 ;; an int or i64 with an f64 under a num impl selects num). When the keys do not join (or the join has no impl) the
 ;; self argument decides, and the argument checks then report the mismatch. Returns nil when no impl applies.
-(def xae-trait-disp-key ((tr str) (m str) (self i64) arg-vals smap)
-  (let* ((trec (xae-lookup-trait tr smap))
-         (rec (if (null trec) nil (xae-trait-method-rec (at trec 2) m)))
+;; Fast trait dispatch helper reusing pre-fetched `trec` to avoid duplicate trait registry lookups and symbol interning.
+(def xae-trait-disp-key-trec (trec (tr str) (m str) (self i64) arg-vals smap)
+  (let* ((rec (if (null trec) nil (xae-trait-method-rec (at trec 2) m)))
          (j (if (null rec) "" (xae-trait-join-keys (at rec 1) arg-vals (at trec 1) tr smap ""))))
     (if (and (not (equal j "")) (not (null (xae-lookup-impl tr j smap))))
       j
       (xae-trait-resolve-val tr (nth self arg-vals) smap))))
+
+;; Resolves the concrete impl type name for a trait method call via `xae-lookup-trait` and `xae-trait-disp-key-trec`.
+(def xae-trait-disp-key ((tr str) (m str) (self i64) arg-vals smap)
+  (xae-trait-disp-key-trec (xae-lookup-trait tr smap) tr m self arg-vals smap))
 
 ;; Registry key of a parameterized impl's element constraints #(kind position-names position-traits).
 (def xae-impl-par-key ((tr str) (ty str)) -> sym (sym (cat "__impl_par:" tr ":" ty)))
@@ -331,19 +335,22 @@
 
 ;; Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
 ;; parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
-(def xae-trait-chk-arg-tys ((tr str) (m str) (ty str) arg-vals smap) -> bool
-  (let ((trec (xae-lookup-trait tr smap)))
-    (if (null trec)
-      t
-      (let ((rec (xae-trait-method-rec (at trec 2) m)))
-        (if (null rec)
-          t
-          (xae-trait-chk-arg-loop (at rec 1) arg-vals (at trec 1) ty tr m 1 smap))))))
+;; Fast argument-type check reusing pre-fetched `trec` to skip redundant trait table interning.
+(def xae-trait-chk-arg-tys-trec (trec (tr str) (m str) (ty str) arg-vals smap) -> bool
+  (if (null trec)
+    t
+    (let ((rec (xae-trait-method-rec (at trec 2) m)))
+      (if (null rec)
+        t
+        (xae-trait-chk-arg-loop (at rec 1) arg-vals (at trec 1) ty tr m 1 smap)))))
 
-;; Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
-;; still honouring lexical shadowing (a let/param binding of the name is found before this global).
+;; Checks dispatched trait-method arguments against the trait signature, delegating to `xae-trait-chk-arg-tys-trec`.
+(def xae-trait-chk-arg-tys ((tr str) (m str) (ty str) arg-vals smap) -> bool
+  (xae-trait-chk-arg-tys-trec (xae-lookup-trait tr smap) tr m ty arg-vals smap))
+
+;; Wraps a trait method in a dispatcher descriptor closure with pre-interned trait registry key and method symbol.
 (def xae-make-trait-disp ((tr str) (m str) (self i64) (ar i64)) -> xae-callable
-  (let ((desc (vec 'xae-trait-disp tr m self ar)))
+  (let ((desc (vec 'xae-trait-disp tr m self ar (xae-trait-key tr) (sym m))))
     (lambda () desc)))
 
 ;; Validates the `(Name a)` header of a trait declaration, returning (values lowercase-name tparam).

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 244 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7,16 +7,14 @@ const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ??
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -38,7 +36,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -269,10 +268,13 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
       return 5n;
     }
     case 38n:
+    case 143n:
+    case 245n:
     {
       return al_wrap((3n + xaMemTailLen(nth(2n, ins), nth(3n, ins))));
     }
     case 40n:
+    case 246n:
     {
       return al_wrap((3n + xaIdxDispTailLen(nth(2n, ins), xaIdxDisp(ins))));
     }
@@ -281,12 +283,14 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     {
       return al_wrap((2n + xaIdxDispTailLen(nth(1n, ins), xaIdxDisp(ins))));
     }
     case 42n:
     case 44n:
     case 187n:
+    case 247n:
     {
       return al_wrap((2n + xaIdxDispTailLen(nth(2n, ins), xaIdxDisp(ins))));
     }
@@ -510,10 +514,6 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 142n:
     {
       return al_wrap((6n + xaMemTailLen(nth(1n, ins), nth(2n, ins))));
-    }
-    case 143n:
-    {
-      return al_wrap((3n + xaMemTailLen(nth(2n, ins), nth(3n, ins))));
     }
     case 144n:
     {
@@ -1062,7 +1062,7 @@ function xaEncInstRawLow(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     case 38n:
     {
-      return xaEncMovzxMemRaw(nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncMovxRmRaw(182n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 39n:
     {
@@ -1070,7 +1070,7 @@ function xaEncInstRawLow(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     case 40n:
     {
-      return xaEncMovzxIdxDispRaw(nth(1n, ins), nth(2n, ins), nth(3n, ins), xaIdxDisp(ins), acc);
+      return xaEncMovzxIdxDispRaw(182n, nth(1n, ins), nth(2n, ins), nth(3n, ins), xaIdxDisp(ins), acc);
     }
     case 41n:
     {
@@ -1503,7 +1503,7 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     }
     case 143n:
     {
-      return xaEncMovsxRm16Raw(nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncMovxRmRaw(191n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 144n:
     {
@@ -1588,6 +1588,22 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     case 244n:
     {
       return cons(xaPk3(243n, 72n, 171n), acc);
+    }
+    case 245n:
+    {
+      return xaEncMovxRmRaw(183n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 246n:
+    {
+      return xaEncMovzxIdxDispRaw(183n, nth(1n, ins), nth(2n, ins), nth(3n, ins), xaIdxDisp(ins), acc);
+    }
+    case 247n:
+    {
+      return xaEncIdxopDispRaw(0n, 139n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 0n, xaIdxDisp(ins), acc);
+    }
+    case 248n:
+    {
+      return xaEncIdxopDispRaw(0n, 137n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, xaIdxDisp(ins), acc);
     }
     case 161n:
     {
@@ -2638,52 +2654,17 @@ export function xaEncLockxchgRaw(r: unknown, base: unknown, disp: unknown, acc: 
   return xaEncMemTailRaw(rl, bl, disp, a1);
 }
 
-/** Encode 64-bit zero-extending byte memory load (REX.W 0x0F 0xB6 [base+disp]). */
-export function xaEncMovzxMemRaw(r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
-  const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(base));
-  const rl = xaRegLo(r);
-  const bl = xaRegLo(base);
-  const hassib = al_equal(bl, 4n);
-  if ((al_equal(disp, 0n) && (!(al_equal(bl, 5n))))) {
-    return xaEncMz0Raw(rex, xaModrm(0n, rl, bl), hassib, acc);
-  } else if (al_truthy(xaI8Fits(disp))) {
-    return xaEncMz8Raw(rex, xaModrm(1n, rl, bl), hassib, disp, acc);
-  } else {
-    return xaEncMz32Raw(rex, xaModrm(2n, rl, bl), hassib, disp, acc);
-  }
+/** Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq. */
+export function xaEncMovxRmRaw(opc2: unknown, rd: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+  const r = xaChkReg16(rd, "movx-rm");
+  const b = xaChkReg16(base, "movx-rm");
+  const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(b));
+  const a1 = cons(xaPk3(rex, 15n, opc2), acc);
+  return xaEncMemTailRaw(xaRegLo(r), xaRegLo(b), disp, a1);
 }
 
-/** Emit mod=00 encoding for movzx r64, byte ptr [base] with optional rsp/r12 SIB. */
-export function xaEncMz0Raw(rex: unknown, mrm: unknown, hassib: unknown, acc: unknown): unknown {
-  if (al_truthy(hassib)) {
-    return cons(xaPk5(rex, 15n, 182n, mrm, 36n), acc);
-  } else {
-    return cons(xaPk4(rex, 15n, 182n, mrm), acc);
-  }
-}
-
-/** Emit mod=01 disp8 encoding for movzx r64, byte ptr [base+disp8] with optional SIB. */
-export function xaEncMz8Raw(rex: unknown, mrm: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
-  if (al_truthy(hassib)) {
-    return cons(xaPk3(mrm, 36n, disp), cons(xaPk3(rex, 15n, 182n), acc));
-  } else {
-    return cons(xaPk5(rex, 15n, 182n, mrm, disp), acc);
-  }
-}
-
-/** Emit mod=10 disp32 encoding for movzx r64, byte ptr [base+disp32] with optional SIB. */
-export function xaEncMz32Raw(rex: unknown, mrm: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
-  const d32 = xaChkI32(disp, "mz32");
-  const a1 = cons(xaPk3(rex, 15n, 182n), acc);
-  if (al_truthy(hassib)) {
-    return cons(xaPk2U32(mrm, 36n, d32), a1);
-  } else {
-    return cons(xaPk1U32(mrm, d32), a1);
-  }
-}
-
-/** Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index. */
-export function xaEncMovzxIdxDispRaw(r: unknown, base: unknown, idx: unknown, disp: unknown, acc: unknown): unknown {
+/** Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index. */
+export function xaEncMovzxIdxDispRaw(opc2: unknown, r: unknown, base: unknown, idx: unknown, disp: unknown, acc: unknown): unknown {
   if (al_equal(idx, 4n)) {
     throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
   } else {
@@ -2693,12 +2674,12 @@ export function xaEncMovzxIdxDispRaw(r: unknown, base: unknown, idx: unknown, di
     const il = xaRegLo(idx);
     const sib = ((il * 8n) + bl);
     if ((al_equal(disp, 0n) && (!(al_equal(bl, 5n))))) {
-      return cons(xaPk5(rex, 15n, 182n, xaModrm(0n, rl, 4n), sib), acc);
+      return cons(xaPk5(rex, 15n, opc2, xaModrm(0n, rl, 4n), sib), acc);
     } else if (al_truthy(xaI8Fits(disp))) {
-      return cons(xaPk3(xaModrm(1n, rl, 4n), sib, disp), cons(xaPk3(rex, 15n, 182n), acc));
+      return cons(xaPk3(xaModrm(1n, rl, 4n), sib, disp), cons(xaPk3(rex, 15n, opc2), acc));
     } else {
       const d32 = xaChkI32(disp, "mz-idx32");
-      return cons(xaPkU32(d32), cons(xaPk5(rex, 15n, 182n, xaModrm(2n, rl, 4n), sib), acc));
+      return cons(xaPkU32(d32), cons(xaPk5(rex, 15n, opc2, xaModrm(2n, rl, 4n), sib), acc));
     }
   }
 }
@@ -2855,15 +2836,6 @@ export function xaEncMovMi64Raw(base: unknown, disp: unknown, imm: unknown, acc:
   const __th_2 = cons(xaPk2(rex, 199n), __th_1);
   const __th_3 = xaEncMemTailRaw(0n, xaRegLo(b), disp, __th_2);
   return cons(xaPkU32(i32), __th_3);
-}
-
-/** Encode sign-extending 16-bit memory load (REX.W 0x0F 0xBF [base+disp]). */
-export function xaEncMovsxRm16Raw(rd: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
-  const r = xaChkReg16(rd, "movsx-rm16");
-  const b = xaChkReg16(base, "movsx-rm16");
-  const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(b));
-  const a1 = cons(xaPk3(rex, 15n, 191n), acc);
-  return xaEncMemTailRaw(xaRegLo(r), xaRegLo(b), disp, a1);
 }
 
 /** Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16). */
@@ -5402,6 +5374,9 @@ export function xaObjX64UnwPreOkP(ins: unknown): unknown {
     case 42n:
     case 44n:
     case 187n:
+    case 245n:
+    case 246n:
+    case 247n:
     case 52n:
     case 56n:
     case 57n:

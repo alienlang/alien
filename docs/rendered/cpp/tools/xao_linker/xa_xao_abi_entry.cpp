@@ -869,7 +869,9 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   if (al_fx_add(p, int64_t{4}) >= n) {
     return nullptr;
   } else {
-    const auto mp = (al_at(tx, al_fx_add(p, int64_t{1})) & int64_t{7});
+    const auto p0 = al_at(tx, al_fx_add(p, int64_t{1}));
+    const auto p1 = al_at(tx, al_fx_add(p, int64_t{2}));
+    const auto mp = (p0 & int64_t{7});
     const auto b = al_at(tx, al_fx_add(p, int64_t{4}));
     const auto imm = ((mp == int64_t{3}) ||
       ((mp == int64_t{1}) &&
@@ -878,7 +880,9 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
           (b == int64_t{196}) ||
           (b == int64_t{197}) ||
           (b == int64_t{198}))));
-    if (!((mp == int64_t{1}) || (mp == int64_t{2}) || (mp == int64_t{3}))) {
+    if ((!((p0 & int64_t{12}) == int64_t{0})) ||
+      ((p1 & int64_t{4}) == int64_t{0}) ||
+      (!((mp == int64_t{1}) || (mp == int64_t{2}) || (mp == int64_t{3})))) {
       return nullptr;
     } else {
       return xa_xao_ae_finish(
@@ -1121,17 +1125,25 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
+/// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+/// and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
 [[nodiscard]] std::vector<AlVal> xa_xao_ae_def_offs(std::string bin, int64_t pos, std::vector<AlVal> acc) {
-  if (al_fx_add(pos, int64_t{8}) > al_len(bin)) {
-    return acc;
+  const auto n = al_len(bin);
+  if (pos == n) {
+    return std::vector<AlVal>{true, acc};
+  } else if (al_fx_add(pos, int64_t{8}) > n) {
+    return std::vector<AlVal>{nullptr, nullptr};
   } else {
     const auto slen = al_bytes_u32_at(bin, al_fx_add(pos, int64_t{4}));
-    return xa_xao_ae_def_offs(
-      bin,
-      al_fx_add(al_fx_add(pos, int64_t{8}), slen),
-      al_cons(al_bytes_u32_at(bin, pos), acc)
-    );
+    if ((slen < int64_t{0}) || (slen > al_fx_sub(n, al_fx_add(pos, int64_t{8})))) {
+      return std::vector<AlVal>{nullptr, nullptr};
+    } else {
+      return xa_xao_ae_def_offs(
+        bin,
+        al_fx_add(al_fx_add(pos, int64_t{8}), slen),
+        al_cons(al_bytes_u32_at(bin, pos), acc)
+      );
+    }
   }
 }
 
@@ -1171,7 +1183,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     };
   } else {
     const auto iv = al_at_c<0>(d);
-    const auto defs = xa_xao_ae_def_offs(
+    const auto dr = xa_xao_ae_def_offs(
       al_at_c<7>(obj),
       int64_t{0},
       xa_xao_ae_local_text_tgts(
@@ -1180,9 +1192,15 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         xa_xao_ae_local_text_tgts(al_at_c<12>(obj), int64_t{0}, {})
       )
     );
-    const auto nb = xa_xao_ae_off_not_boundary(iv, defs);
-    const auto fb = al_if((nb >= int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return xa_xao_ae_field_bad(iv, xa_xao_ae_all_offs(al_at_c<11>(obj), int64_t{0}, {})); });
-    if (nb >= int64_t{0}) {
+    const auto defs_ok = al_at_c<0>(dr);
+    const auto nb = al_if(al_truthy(defs_ok), [&]() { return xa_xao_ae_off_not_boundary(iv, al_at_c<1>(dr)); }, [&]() { return int64_t{-1}; });
+    const auto fb = al_if((al_truthy(defs_ok) && (nb < int64_t{0})), [&]() { return xa_xao_ae_field_bad(iv, xa_xao_ae_all_offs(al_at_c<11>(obj), int64_t{0}, {})); }, [&]() { return int64_t{-1}; });
+    if (!al_truthy(defs_ok)) {
+      return std::vector<AlVal>{
+        al_cat("Link error: ", al_cat(oid, ": malformed or truncated text_defs table")),
+        iv,
+      };
+    } else if (nb >= int64_t{0}) {
       return std::vector<AlVal>{
         al_cat("Link error: ", al_cat(oid, al_cat(": text definition at ", al_cat(al_str(nb), " is not on a decoded instruction boundary")))),
         iv,
@@ -1563,7 +1581,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 }
 
 /// `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
-/// `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+/// `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
 [[nodiscard]] std::vector<AlVal> xa_xao_abi_entry_owners_bin(std::string bin, int64_t pos, int64_t n, int64_t oi, XalIntmap owners) {
   if (pos >= n) {
     return std::vector<AlVal>{owners, nullptr};
@@ -1575,7 +1593,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     const auto prev = al_if(al_truthy(w_p), [&]() { return al_get(owners, sym); }, [&]() { return nullptr; });
     if (!al_truthy(w_p)) {
       return xa_xao_abi_entry_owners_bin(bin, al_fx_add(s0, slen), n, oi, owners);
-    } else if ((!al_is_null(prev)) && (!(prev == oi))) {
+    } else if (!al_is_null(prev)) {
       return std::vector<AlVal>{
         owners,
         al_cat("Link error: guard-eliding worker alias ", sym, " is defined twice or by a foreign object"),
@@ -1586,15 +1604,15 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
-/// (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+/// `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+/// `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
 [[nodiscard]] std::vector<AlVal> xa_xao_abi_entry_owners(std::vector<XalIdxobjpair> iobjs, XalIntmap owners) {
   if (al_list_empty(iobjs)) {
     return std::vector<AlVal>{owners, nullptr};
   } else {
     const auto oi = al_head(al_head(iobjs));
     const auto obj = al_tail(al_head(iobjs));
-    if (al_truthy(al_at_c<2>(obj)) || (!al_truthy(xal_obj_has_local_pfx(al_at_c<0>(obj))))) {
+    if (al_truthy(al_at_c<2>(obj))) {
       return xa_xao_abi_entry_owners(al_tail(iobjs), owners);
     } else {
       const auto r1 = xa_xao_abi_entry_owners_bin(

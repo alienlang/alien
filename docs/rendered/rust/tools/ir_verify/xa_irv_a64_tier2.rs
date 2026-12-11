@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -478,23 +478,78 @@ fn xav_t2_check_air_abi_blks(fnm: String, blks: Val, fmap: Val) -> (bool, String
     }
 }
 
-/// Check every call/tailcall form in one AIR-L block body against `fmap`.
+/// Check every call/tailcall form in one AIR-L block body against `fmap` (fast symbol identity check before string alloc).
 // local
 fn xav_t2_check_air_abi_body(fnm: String, forms: Val, fmap: Val) -> (bool, String) {
     if (!pairp(forms)) {
         (true, "OK")
     } else {
         let f = head(forms);
-        let is_eq = (pairp(f) && ((xav_air_id(head(f)) == "=") && (xav_list_len(f) >= 3)));
-        let lhs = (if al_truthy(&(is_eq)) { nth(1, f) } else { None });
+        let fh = (if pairp(f) { head(f) } else { None });
+        let is_eq = (
+            pairp(f) &&
+            (
+                (al_eq(fh, sym("=")) || (stringp(fh) && (fh == "="))) &&
+                (pairp(tail(f)) && pairp(tail(tail(f))))
+            )
+        );
         let rhs = (if al_truthy(&(is_eq)) { nth(2, f) } else { f });
-        let cls = (if al_truthy(&(is_eq)) { tail(tail(tail(f))) } else { (if pairp(f) { tail(f) } else { None }) });
-        let op = (if pairp(rhs) { xav_air_id(head(rhs)) } else { "" });
-        let is_dir = ((op == "call") || ((op == "call.u") || ((op == "tailcall") || (op == "tailcall.u"))));
+        let rh = (if pairp(rhs) { head(rhs) } else { None });
+        let is_dir = if al_eq(rh, sym("call")) {
+            true
+        } else {
+            if al_eq(rh, sym("call.u")) {
+                true
+            } else {
+                if al_eq(rh, sym("tailcall")) {
+                    true
+                } else {
+                    if al_eq(rh, sym("tailcall.u")) {
+                        true
+                    } else {
+                        al_or(
+                            if stringp(rh) {
+                                {
+                                    let op = string_downcase(rh);
+                                    ((op == "call") || ((op == "call.u") || ((op == "tailcall") || (op == "tailcall.u"))))
+                                }
+                            } else {
+                                None
+                            },
+                            || if symbolp(rh) {
+                                if (!rh.is_none()) {
+                                    {
+                                        let s = rh.to_string();
+                                        if (s.len() > 0) {
+                                            if (al_at(s, 0) <= 90) {
+                                                {
+                                                    let op = string_downcase(s);
+                                                    ((op == "call") || ((op == "call.u") || ((op == "tailcall") || (op == "tailcall.u"))))
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        )
+                    }
+                }
+            }
+        };
         let cname = (if al_truthy(&(is_dir)) { xav_t2_call_callee(rhs) } else { None });
         if (cname.is_none() || (!fmap.contains_key(cname))) {
             xav_t2_check_air_abi_body(fnm, tail(forms), fmap)
         } else {
+            let lhs = (if al_truthy(&(is_eq)) { nth(1, f) } else { None });
+            let cls = (if al_truthy(&(is_eq)) { tail(tail(tail(f))) } else { (if pairp(f) { tail(f) } else { None }) });
             let callee = fmap.get(cname);
             let cp = xav_t2_air_fn_parts(callee);
             let fconv = xav_t2_air_conv(nth(2, cp));
@@ -722,6 +777,18 @@ fn xav_t2_in_load_dst(arch: String, ins: Val, j: i64) -> i64 {
     }
 }
 
+/// Return true when `xs` has at least `n` cons cells (O(n) without walking the entire tail).
+// local
+fn xav_t2_at_least_p(xs: Val, n: i64) -> bool {
+    if (n <= 0) {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else {
+        xav_t2_at_least_p(tail(xs), al_wrap((n - 1)))
+    }
+}
+
 /// Validate `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` against `imap` and bound `slot-m`.
 /// Returns `(values ok msg cdef-map)` where `cdef-map` maps `MACH-IDX -> (list (cons dst-reg air-vid) ...)`.
 // local
@@ -736,21 +803,25 @@ fn xav_t2_check_entry(arch: String, fn_name: String, ec: Val, m_in: i64, live_in
         let s0 = nth(1, ec);
         let e0 = nth(2, ec);
         let rows = tail(tail(tail(ec)));
-        let n = imap.len();
-        let first_call = xav_t2_first_call_idx(arch, imap, 0, n);
         if ((m_in == 0) && (!rows.is_none())) {
             (None, concat(fn_name, ": non-empty entry-copy for M-IN=0"), HashMap::new())
         } else if ((live_in > 0) && (xav_list_len(rows) < live_in)) {
             (None, concat(fn_name, ": missing Tier-2 entry-copy row for live incoming parameter"), HashMap::new())
-        } else if ((!rows.is_none()) && ((s0 < 0) || (e0 > n) || (s0 > e0) || (e0 > first_call))) {
-            (None, concat(fn_name, ": Tier-2 entry-copy range lies after first call or out of bounds"), HashMap::new())
+        } else if ((m_in == 0) && rows.is_none()) {
+            (true, "OK", HashMap::new())
         } else {
-            let (ok, msg, seen, cdefs) = xav_t2_check_entry_rows(arch, fn_name, rows, s0, e0, m_in, slot_m, imap, HashMap::new(), HashMap::new());
-            if (!al_truthy(&(ok))) {
-                (None, msg, cdefs)
+            let n = imap.len();
+            let first_call = (if rows.is_none() { n } else { xav_t2_first_call_idx(arch, imap, 0, n) });
+            if ((!rows.is_none()) && ((s0 < 0) || (e0 > n) || (s0 > e0) || (e0 > first_call))) {
+                (None, concat(fn_name, ": Tier-2 entry-copy range lies after first call or out of bounds"), HashMap::new())
             } else {
-                let (ok2, msg2) = xav_t2_check_no_stray_in_loads(arch, fn_name, imap, 0, n, s0, e0, m_in);
-                (ok2, msg2, cdefs)
+                let (ok, msg, seen, cdefs) = xav_t2_check_entry_rows(arch, fn_name, rows, s0, e0, m_in, slot_m, imap, HashMap::new(), HashMap::new());
+                if (!al_truthy(&(ok))) {
+                    (None, msg, cdefs)
+                } else {
+                    let (ok2, msg2) = xav_t2_check_no_stray_in_loads(arch, fn_name, imap, 0, n, s0, e0, m_in);
+                    (ok2, msg2, cdefs)
+                }
             }
         }
     }
@@ -2265,7 +2336,7 @@ fn xav_t2_x64_nowrite_op_p(op: Val) -> bool {
     if al_truthy(&(fixnump(op))) {
         {
             match op {
-                0 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 59 | 60 | 71 | 75 | 91 | 96 | 98 | 105 | 107 | 115 | 122 | 128 | 136 | 142 | 144 | 150 | 151 | 178 | 186 | 188 | 190 | 191 | 211 => {
+                0 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 59 | 60 | 71 | 75 | 91 | 96 | 98 | 105 | 107 | 115 | 122 | 128 | 136 | 142 | 144 | 150 | 151 | 178 | 186 | 188 | 190 | 191 | 211 | 248 => {
                     true
                 }
                 _ => {
@@ -3879,10 +3950,13 @@ fn xav_tier2_verify_bound(arch: String, fent: Vec<Val>, imap: Val, afn: Val, v2_
                 let acalls = xav_t2_scan_air_calls(arch, air_blks, None, 0, None);
                 let air_call_list = nth(0, acalls);
                 let exp_ob = xav_t2_bytes(nth(1, acalls));
-                let pinfo = xav_t2_in_param_info(nth(2, afn), exp_rows, air_blks, HashMap::new(), HashMap::new(), 0);
-                let slot_m = nth(0, pinfo);
-                let live_in = nth(2, pinfo);
-                let air_toks = xav_t2_build_air_tokens(nth(2, afn), air_blks);
+                let pinfo = if (exp_min == 0) {
+                    None
+                } else {
+                    xav_t2_in_param_info(nth(2, afn), exp_rows, air_blks, HashMap::new(), HashMap::new(), 0)
+                };
+                let slot_m = (if pinfo.is_none() { HashMap::new() } else { nth(0, pinfo) });
+                let live_in = (if pinfo.is_none() { 0 } else { nth(2, pinfo) });
                 if (!(al_truthy(&(xav_t2_reps_eq_p(sig_preps, air_preps))) &&
                     al_truthy(&(xav_t2_reps_eq_p(sig_rreps, air_rreps))) &&
                     al_truthy(&(xav_t2_conv_eq_p(sig_conv, air_conv))))) {
@@ -3896,35 +3970,75 @@ fn xav_tier2_verify_bound(arch: String, fent: Vec<Val>, imap: Val, afn: Val, v2_
                 } else if (!(out_b == exp_ob)) {
                     (None, concat(fn_name, ": tier2-v1 OUT-BYTES disagrees with derived AIR-L Tier-2 calls"))
                 } else {
-                    let (ok1, msg1, cdefs) = xav_t2_check_entry(arch, fn_name, ec, m_in, live_in, slot_m, imap);
+                    let raw_mv_p = xav_t2_conv_has_p(air_conv, "raw-mv");
+                    let need_imap = if (m_in > 0) {
+                        true
+                    } else {
+                        if (out_b > 0) {
+                            true
+                        } else {
+                            if pairp(air_call_list) {
+                                true
+                            } else {
+                                if al_truthy(&(raw_mv_p)) {
+                                    raw_mv_p
+                                } else {
+                                    if (pairp(cs) && pairp(tail(cs))) {
+                                        true
+                                    } else {
+                                        (if pairp(ec) { xav_t2_at_least_p(ec, 4) } else { None })
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let imap1 = (if (!al_truthy(&(need_imap))) { vec![] } else { (if vecp(imap) { imap } else { {
+                        let ins = (if (pairp(fent) && (flen >= 5)) { nth(4, fent) } else { None });
+                        if pairp(ins) {
+                            xav_t2_list_to_vec(ins)
+                        } else {
+                            vec![]
+                        }
+                    } }) });
+                    let (ok1, msg1, cdefs) = xav_t2_check_entry(arch, fn_name, ec, m_in, live_in, slot_m, imap1);
                     if (!al_truthy(&(ok1))) {
                         (None, msg1)
                     } else {
-                        let want_s = if (pairp(cs) && (xav_air_id(head(cs)) == "calls")) {
+                        let want_s = if (pairp(cs) && pairp(tail(cs)) && (xav_air_id(head(cs)) == "calls")) {
                             xav_t2_collect_store_idxs(tail(cs), HashMap::new())
                         } else {
                             HashMap::new()
                         };
-                        let rmap = xav_t2_rodata_map(nth(6, fent));
-                        let pro_sp = if (want_s.len() == 0) {
+                        let has_ws = (want_s.len() > 0);
+                        let rmap = (if al_truthy(&(has_ws)) { xav_t2_rodata_map(nth(6, fent)) } else { HashMap::new() });
+                        let pro_sp = if (!al_truthy(&(has_ws))) {
                             None
                         } else {
-                            xav_t2_prove_frame_sp(arch, imap, 0, imap.len(), None, None, true, None)
+                            xav_t2_prove_frame_sp(arch, imap1, 0, imap1.len(), None, None, true, None)
                         };
-                        let tmap0 = xav_t2_seed_entry_tokens(arch, nth(2, afn), exp_rows, map_put(map_put(HashMap::new(), "hclean", "1"), "f64clean", "1"));
-                        let (ok_s, msg_s, snaps) = if (want_s.len() == 0) {
+                        let tmap0 = if (!al_truthy(&(has_ws))) {
+                            HashMap::new()
+                        } else {
+                            xav_t2_seed_entry_tokens(arch, nth(2, afn), exp_rows, map_put(map_put(HashMap::new(), "hclean", "1"), "f64clean", "1"))
+                        };
+                        let (ok_s, msg_s, snaps) = if (!al_truthy(&(has_ws))) {
     (true, "OK", HashMap::new())
 } else {
-    xav_t2_run_tokens_cfg(arch, fn_name, fent, imap, cdefs, rmap, pro_sp, lbl_to_air, want_s, tmap0)
+    xav_t2_run_tokens_cfg(arch, fn_name, fent, imap1, cdefs, rmap, pro_sp, lbl_to_air, want_s, tmap0)
 };
                         if (!al_truthy(&(ok_s))) {
                             (None, msg_s)
                         } else {
-                            let (ok2, msg2) = xav_t2_check_calls(arch, fn_name, cs, air_call_list, out_b, tot_bytes, imap, air_toks, snaps);
+                            let air_toks = if pairp(air_call_list) {
+                                xav_t2_build_air_tokens(nth(2, afn), air_blks)
+                            } else {
+                                HashMap::new()
+                            };
+                            let (ok2, msg2) = xav_t2_check_calls(arch, fn_name, cs, air_call_list, out_b, tot_bytes, imap1, air_toks, snaps);
                             if (!al_truthy(&(ok2))) {
                                 (None, msg2)
-                            } else if al_truthy(&(xav_t2_conv_has_p(air_conv, "raw-mv"))) {
-                                xav_t2_check_raw_mv_no_tc(arch, fn_name, imap, 0, imap.len())
+                            } else if al_truthy(&(raw_mv_p)) {
+                                xav_t2_check_raw_mv_no_tc(arch, fn_name, imap1, 0, imap1.len())
                             } else {
                                 (true, "OK")
                             }
@@ -3960,19 +4074,20 @@ pub fn xav_a64_tier2_check(fent: Vec<Val>, imap: Val, cfg: Val, lmod: Val) -> (b
     }
 }
 
-/// Fill vector `v` from index `i` with elements of list `xs`.
+/// Fill mutable `!vec` `v` from index `i` with elements of list `xs` in O(N) in place.
 // local
-fn xav_t2_fill_vec(xs: Val, v: Val, i: i64) -> Val {
+// !unique: v: (!vec any)
+fn xav_t2_fill_vec(xs: Val, v: Vec<Val>, i: i64) -> Vec<Val> {
     if (!pairp(xs)) {
         v
     } else {
-        xav_t2_fill_vec(tail(xs), vec_set(v, i, head(xs)), al_wrap((i + 1)))
+        xav_t2_fill_vec(tail(xs), map_put(v, i, head(xs)), al_wrap((i + 1)))
     }
 }
 
-/// Convert proper list `xs` into a vector of the same elements.
+/// Convert proper list `xs` into a vector of the same elements in O(N).
 // local
-fn xav_t2_list_to_vec(xs: Val) -> Val {
+fn xav_t2_list_to_vec(xs: Val) -> Vec<Val> {
     let n = xav_list_len(xs);
     if (n <= 0) {
         vec![]
@@ -4457,8 +4572,6 @@ fn xav_tier2_verify_loop(arch: String, fents: Val, pos_afns: Val, fmap: Val, see
         let fe = head(fents);
         let pos_afn = (if pairp(pos_afns) { head(pos_afns) } else { None });
         let fn_name = (if (pairp(fe) && stringp(nth(0, fe))) { nth(0, fe) } else { "?" });
-        let insts = (if (pairp(fe) && (xav_list_len(fe) >= 5)) { nth(4, fe) } else { None });
-        let imap = (if pairp(insts) { xav_t2_list_to_vec(insts) } else { vec![] });
         let (ok_b, msg_b, afn) = xav_t2_bind_one_air_fn(fe, fn_name, fmap, pos_afn, has_lmod);
         if (!al_truthy(&(ok_b))) {
             (None, msg_b)
@@ -4467,7 +4580,7 @@ fn xav_tier2_verify_loop(arch: String, fents: Val, pos_afns: Val, fmap: Val, see
             if (stringp(anm) && seen_afns.contains_key(anm)) {
                 (None, concat(fn_name, ": AIR-L function '", anm, "' already bound to MIR entry '", seen_afns.get(anm), "'"))
             } else {
-                let (ok, msg) = xav_tier2_verify_bound(arch, fe, imap, afn, v2_p, has_lmod, lbl_to_air);
+                let (ok, msg) = xav_tier2_verify_bound(arch, fe, None, afn, v2_p, has_lmod, lbl_to_air);
                 if (!al_truthy(&(ok))) {
                     (None, msg)
                 } else {

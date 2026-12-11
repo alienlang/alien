@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 19 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 21 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 package alien
 
@@ -71,6 +71,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -805,7 +816,7 @@ func xaeDispatchBuiltinGo(bname any, argVals any, genv any) any {
 	case alSym("sys-wall-seconds"):
 		return alValues(xaeBSysWallSeconds(argVals, genv), genv)
 	case alSym("xa-jit-call"):
-		return alValues(xaeBXaJitCall(argVals, genv), genv)
+		return alValues(xaeBXaJitCall(argVals, genv), func() any { if alEq(alAt(genv, 17), alSym("plain-maps")) { return alPut(genv, 17, nil) }; return genv }())
 	case alSym("pmap"):
 		return xaeBPmap(argVals, genv)
 	case alSym("xa-try"):
@@ -852,6 +863,64 @@ func xaeRegBuiltins(m XaeSymMap, specs XaeSymList) XaeSymMap {
 }
 
 // Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
+// Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+// local
+func xaePutSymCodes(v []any, i int64, n int64, m map[AlSym]int64) map[AlSym]int64 {
+	if (i >= n) {
+		return m
+	} else {
+		return xaePutSymCodes(v, alWrap((i + 2)), n, alPut(m, alAt(v, i), alAt(v, alWrap((i + 1)))))
+	}
+}
+
+// Builds the O(1) symbol-to-opcode map stored in `genv` slot 19 for `xae-eval-special-d`.
+// local
+func xaeMakeSpecialMap() map[AlSym]int64 {
+	v := alCons(alSym("byte"), alCons(1, alCons(alSym("mod"), alCons(2, alCons(alSym("*"), alCons(3, alCons(alSym("<"), alCons(4, alCons(alSym(">"), alCons(5, alCons(alSym("<="), alCons(6, alCons(alSym(">="), alCons(7, alCons(alSym("cadr"), alCons(8, alCons(alSym("cddr"), alCons(9, alCons(alSym("nth"), alCons(10, alCons(alSym("numberp"), alCons(11, alCons(alSym("symbolp"), alCons(12, alCons(alSym("pairp"), alCons(13, alCons(alSym("stringp"), alCons(14, alCons(alSym("equal"), alCons(15, alCons(alSym("map-get"), alCons(16, alCons(alSym("get"), alCons(16, alCons(alSym("map-put"), alCons(17, alCons(alSym("fx*"), alCons(18, alCons(alSym("list"), alCons(19, alCons(alSym("null"), alCons(20, alCons(alSym("not"), alCons(20, alCons(alSym("eq"), alCons(21, alCons(alSym("funcall"), alCons(22, alCons(alSym("apply"), alCons(23, alCons(alSym("f64+"), alCons(24, alCons(alSym("f64-"), alCons(25, alCons(alSym("fx>"), alCons(26, alCons(alSym("fx<="), alCons(27, alCons(alSym("fx>="), alCons(28, alCons(alSym("quote"), alCons(29, alCons(alSym("ffi-callback"), alCons(30, alCons(alSym("par-let"), alCons(31, alCons(alSym("values"), alCons(32, alCons(alSym("mv-let"), alCons(33, alCons(alSym("bind"), alCons(33, alCons(alSym("progn"), alCons(34, alCons(alSym("with-arena"), alCons(35, alCons(alSym("and"), alCons(36, alCons(alSym("or"), alCons(37, alCons(alSym("cond"), alCons(38, alCons(alSym("case"), alCons(39, alCons(alSym("lambda"), alCons(40, alCons(alSym("let*"), alCons(41, alCons(alSym("future"), alCons(42, alCons(alSym("quasiquote"), alCons(43, alCons(alSym("unquote"), alCons(44, alCons(alSym("unquote-splicing"), alCons(45, alCons(alSym("->>"), alCons(46, alCons(alSym("defvar"), alCons(47, alCons(alSym("setq"), alCons(47, alCons(alSym("while"), alCons(47, alCons(alSym("catch-return"), alCons(48, alCons(alSym("return-val"), alCons(49, alCons(alSym("export"), alCons(50, alCons(alSym("defun"), alCons(51, alCons(alSym("defun-local"), alCons(51, alCons(alSym("def"), alCons(51, alCons(alSym("def-"), alCons(51, alCons(alSym("extern-c"), alCons(51, alCons(alSym("export-c"), alCons(51, alCons(alSym("defstruct"), alCons(51, alCons(alSym("struct"), alCons(51, alCons(alSym("data"), alCons(51, alCons(alSym("trait"), alCons(51, alCons(alSym("impl"), alCons(51, alCons(alSym("pack-dyn"), alCons(52, alCons(alSym("__xae_b_tcon_chk"), alCons(53, alCons(alSym("__xae_b_ref_all"), alCons(54, alCons(alSym("__xae_b_nt_ok_p"), alCons(55, alCons(alSym("newtype"), alCons(56, alCons(alSym("match"), alCons(57, alCons(alSym("recv-match"), alCons(58, alCons(alSym("if-some"), alCons(59, alCons(alSym("when-some"), alCons(59, alCons(alSym("if-match"), alCons(60, alCons(alSym("when-match"), alCons(60, alCons(alSym("module"), alCons(61, alCons(alSym("import"), alCons(62, []any{
+		63,
+		alSym("__xae_b_vec"),
+		64,
+		alSym("__xae_b_vecp"),
+		64,
+		alSym("__xae_b_vec-len"),
+		64,
+		alSym("__xae_b_vec-ref"),
+		64,
+		alSym("__xae_b_vec-set"),
+		64,
+		alSym("__xae_b_plain-vec-p"),
+		64,
+		alSym("__xae_b_raw-f64-struct-p"),
+		64,
+		alSym("__xae_b_raw-i64-struct-p"),
+		64,
+		alSym("__xae_b_eq"),
+		64,
+		alSym("__xae_b_fx="),
+		64,
+		alSym("__xae_b_fx>="),
+		64,
+		alSym("__xae_b_fx<"),
+		64,
+		alSym("__xae_b_fx-"),
+		64,
+		alSym("__xae_b_fx+"),
+		64,
+		alSym("__xae_b_>="),
+		64,
+		alSym("__xae_b_<"),
+		64,
+		alSym("__xae_b_numberp"),
+		64,
+		alSym("fxshl"),
+		65,
+		alSym("fxshr"),
+		65,
+	}))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+	return xaePutSymCodes(v, 0, alLen(v), map[any]any{})
+}
+
+// Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 func xaeMakeEnvEx(isChild bool) []any {
 	m0 := map[any]any{}
 	m1 := xaeRegBuiltins(
@@ -1202,6 +1271,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 		0,
 		nil,
 		xaeCapsAll(),
+		xaeMakeSpecialMap(),
 	}
 }
 

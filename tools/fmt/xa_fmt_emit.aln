@@ -529,32 +529,83 @@
          (if (fx< nl 0) n (xaf-raw-skip-ws src (fx+ nl 1) n))))
       (t p))))
 
+;; Skip a balanced S-expression starting with `depth >= 1`, returning `(values 'fb p)` early if it passes `limit`.
+(def- xaf-raw-skip-balanced-lim ((src str) (i i64) (n i64) (limit i64) (depth i64))
+  (if (fx>= i n)
+    (values nil n)
+    (let* ((c0 (byte src i))
+           (p (cond
+                ((or (fx= c0 41) (fx= c0 40)) i)
+                ((fx= c0 32)
+                 (let ((j (fx+ i 1)))
+                   (if (and (fx< j n) (let ((c1 (byte src j))) (and (fx> c1 32) (not (fx= c1 59)))))
+                     j
+                     (xaf-raw-skip-ws src j n))))
+                ((and (fx> c0 32) (not (fx= c0 59))) i)
+                (t (xaf-raw-skip-ws src i n)))))
+      (cond
+        ((fx>= p n) (values nil n))
+        ((fx> p limit) (values 'fb p))
+        (t
+         (let ((c (byte src p)))
+           (cond
+             ((fx= c 41)
+              (if (fx<= depth 1)
+                (values t (fx+ p 1))
+                (xaf-raw-skip-balanced-lim src (fx+ p 1) n limit (fx- depth 1))))
+             ((fx= c 40)
+              (xaf-raw-skip-balanced-lim src (fx+ p 1) n limit (fx+ depth 1)))
+             ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 40))
+              (xaf-raw-skip-balanced-lim src (fx+ p 2) n limit (fx+ depth 1)))
+             ((or (fx= c 34) (fx= c 124))
+              (bind (ok end-pos _ls) (xaf-skip-lit-loop src (fx+ p 1) n c -1)
+                (if (null ok) (values nil n) (xaf-raw-skip-balanced-lim src end-pos n limit depth))))
+             ((or (fx= c 39) (fx= c 96))
+              (xaf-raw-skip-balanced-lim src (fx+ p 1) n limit depth))
+             ((fx= c 44)
+              (let ((step (if (and (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 64)) 2 1)))
+                (xaf-raw-skip-balanced-lim src (fx+ p step) n limit depth)))
+             (t
+              (let ((end (bytes-scan-atom src p)))
+                (xaf-raw-skip-balanced-lim src (if (fx<= end p) (fx+ p 1) end) n limit depth))))))))))
+
 ;; Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
 (def- xaf-raw-skip-balanced ((src str) (i i64) (n i64) (depth i64))
-  (let ((p (xaf-raw-skip-ws src i n)))
-    (if (fx>= p n)
-      (values nil n)
-      (let ((c (byte src p)))
-        (cond
-          ((fx= c 41)
-           (if (fx<= depth 1)
-             (values t (fx+ p 1))
-             (xaf-raw-skip-balanced src (fx+ p 1) n (fx- depth 1))))
-          ((fx= c 40)
-           (xaf-raw-skip-balanced src (fx+ p 1) n (fx+ depth 1)))
-          ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 40))
-           (xaf-raw-skip-balanced src (fx+ p 2) n (fx+ depth 1)))
-          ((or (fx= c 34) (fx= c 124))
-           (bind (ok end-pos _ls) (xaf-skip-lit-loop src (fx+ p 1) n c 0)
-             (if (null ok) (values nil n) (xaf-raw-skip-balanced src end-pos n depth))))
-          ((or (fx= c 39) (fx= c 96))
-           (xaf-raw-skip-balanced src (fx+ p 1) n depth))
-          ((fx= c 44)
-           (let ((step (if (and (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 64)) 2 1)))
-             (xaf-raw-skip-balanced src (fx+ p step) n depth)))
-          (t
-           (let ((end (bytes-scan-atom src p)))
-             (xaf-raw-skip-balanced src (if (fx<= end p) (fx+ p 1) end) n depth))))))))
+  (if (fx>= i n)
+    (values nil n)
+    (let* ((c0 (byte src i))
+           (p (cond
+                ((or (fx= c0 41) (fx= c0 40)) i)
+                ((fx= c0 32)
+                 (let ((j (fx+ i 1)))
+                   (if (and (fx< j n) (let ((c1 (byte src j))) (and (fx> c1 32) (not (fx= c1 59)))))
+                     j
+                     (xaf-raw-skip-ws src j n))))
+                ((and (fx> c0 32) (not (fx= c0 59))) i)
+                (t (xaf-raw-skip-ws src i n)))))
+      (if (fx>= p n)
+        (values nil n)
+        (let ((c (byte src p)))
+          (cond
+            ((fx= c 41)
+             (if (fx<= depth 1)
+               (values t (fx+ p 1))
+               (xaf-raw-skip-balanced src (fx+ p 1) n (fx- depth 1))))
+            ((fx= c 40)
+             (xaf-raw-skip-balanced src (fx+ p 1) n (fx+ depth 1)))
+            ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 40))
+             (xaf-raw-skip-balanced src (fx+ p 2) n (fx+ depth 1)))
+            ((or (fx= c 34) (fx= c 124))
+             (bind (ok end-pos _ls) (xaf-skip-lit-loop src (fx+ p 1) n c -1)
+               (if (null ok) (values nil n) (xaf-raw-skip-balanced src end-pos n depth))))
+            ((or (fx= c 39) (fx= c 96))
+             (xaf-raw-skip-balanced src (fx+ p 1) n depth))
+            ((fx= c 44)
+             (let ((step (if (and (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 64)) 2 1)))
+               (xaf-raw-skip-balanced src (fx+ p step) n depth)))
+            (t
+             (let ((end (bytes-scan-atom src p)))
+               (xaf-raw-skip-balanced src (if (fx<= end p) (fx+ p 1) end) n depth)))))))))
 
 ;; Skip one single raw datum (used for quoted forms that `xaf-items-have-uq-or-imp-loop` does not descend into).
 (def- xaf-raw-skip-datum ((src str) (i i64) (n i64))
@@ -568,7 +619,7 @@
           ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 40))
            (xaf-raw-skip-balanced src (fx+ p 2) n 1))
           ((or (fx= c 34) (fx= c 124))
-           (bind (ok end-pos _ls) (xaf-skip-lit-loop src (fx+ p 1) n c 0)
+           (bind (ok end-pos _ls) (xaf-skip-lit-loop src (fx+ p 1) n c -1)
              (if (null ok) (values nil n) (values t end-pos))))
           ((or (fx= c 39) (fx= c 96))
            (xaf-raw-skip-datum src (fx+ p 1) n))
@@ -607,12 +658,12 @@
                  (values nil n has-uq)
                  (xaf-scan-uq-and-skip src end n depth nil has-uq)))))
           ((fx= c 34)
-           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 34 0)
+           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 34 -1)
              (if (null ok)
                (values nil n has-uq)
                (xaf-scan-uq-and-skip src end n depth nil has-uq))))
           ((fx= c 124)
-           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 124 0)
+           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 124 -1)
              (if (null ok)
                (values nil n has-uq)
                (let* ((nuq (if has-uq
@@ -630,9 +681,9 @@
                     (cond
                       (has-uq t)
                       ((and (fx= c 33) (fx> (fx- end p) 1))
-                       (not (xaf-cap-sym-p (xaf-fast-downcase (sub src p end)))))
+                       (not (xaf-cap-sym-p (string-downcase (sub src p end)))))
                       ((and at-head (fx= (fx- end p) 6) (or (fx= c 105) (fx= c 73)))
-                       (equal (xaf-fast-downcase (sub src p end)) "import"))
+                       (equal (string-downcase (sub src p end)) "import"))
                       (t nil))))
              (if nuq
                (bind (ok2 end2) (xaf-raw-skip-balanced src end n depth)
@@ -652,14 +703,14 @@
             (cond
               ((or (fx= c 40) (fx= c 41) (fx= c 34) (fx= c 39) (fx= c 96) (fx= c 44)) nil)
               ((fx= c 124)
-               (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 124 0)
+               (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 124 -1)
                  (if ok (xaf-bar-low (sub src p end)) nil)))
               (t
                (let* ((end (bytes-scan-atom src p))
                       (raw (sub src p end)))
-                 (if (and (or (fx= c 45) (fx= c 43) (and (fx>= c 48) (fx<= c 57))) (xaf-atom-is-num-p raw))
+                 (if (and (fx<= c 57) (or (fx>= c 48) (fx= c 45) (fx= c 43)) (xaf-atom-is-num-p raw))
                    nil
-                   (xaf-fast-downcase raw)))))))))))
+                   (string-downcase raw)))))))))))
 
 ;; Confirm a raw `has-uq` hit on one top-level form at offset `p` via exact CST `xaf-items-have-uq-or-imp-loop` inside an arena.
 (def- xaf-stream-confirm-uq ((src str) (p i64) (n i64)) -> sym
@@ -680,15 +731,25 @@
 ;; Skip a non-declaration list, confirming the first suspected unique type or import against exact CST syntax.
 (def- xaf-prescan-list-body ((src str) (start i64) (body i64) (n i64) (decls (list vec)) (ldefs map)
                              (has-uq bool) (scan-uq bool))
-  (bind (ok end found-uq) (xaf-scan-uq-and-skip src body n 1 nil scan-uq)
-    (cond
-      ((null ok) (values 'err nil ldefs has-uq))
-      ((and (not has-uq) found-uq)
-       (let ((cf (xaf-stream-confirm-uq src start n)))
-         (if (eq cf 'err)
-           (values 'err nil ldefs has-uq)
-           (xaf-stream-prescan src end n decls ldefs (eq cf 'yes)))))
-      (t (xaf-stream-prescan src end n decls ldefs has-uq)))))
+  (if scan-uq
+    (bind (ok end) (xaf-raw-skip-balanced src body n 1)
+      (cond
+        ((null ok) (values 'err nil ldefs has-uq))
+        ((not has-uq)
+         (let ((cf (xaf-stream-confirm-uq src start n)))
+           (if (eq cf 'err)
+             (values 'err nil ldefs has-uq)
+             (xaf-stream-prescan src end n decls ldefs (eq cf 'yes)))))
+        (t (xaf-stream-prescan src end n decls ldefs t))))
+    (bind (ok end found-uq) (xaf-scan-uq-and-skip src body n 1 nil nil)
+      (cond
+        ((null ok) (values 'err nil ldefs has-uq))
+        ((and (not has-uq) found-uq)
+         (let ((cf (xaf-stream-confirm-uq src start n)))
+           (if (eq cf 'err)
+             (values 'err nil ldefs has-uq)
+             (xaf-stream-prescan src end n decls ldefs (eq cf 'yes)))))
+        (t (xaf-stream-prescan src end n decls ldefs has-uq))))))
 
 ;; Pass 1 of streaming formatter: scan top-level forms collecting declaration CST items, local def names, and `!Type`/`import` presence.
 (def- xaf-stream-prescan ((src str) (i i64) (n i64) (decls (list vec)) (ldefs map) (has-uq bool))
@@ -710,12 +771,12 @@
                (values 'err nil ldefs has-uq)
                (xaf-stream-prescan src end n decls ldefs has-uq))))
           ((fx= c 34)
-           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 34 0)
+           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 34 -1)
              (if (null ok)
                (values 'err nil ldefs has-uq)
                (xaf-stream-prescan src end n decls ldefs has-uq))))
           ((fx= c 124)
-           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 124 0)
+           (bind (ok end _ls) (xaf-skip-lit-loop src (fx+ p 1) n 124 -1)
              (if (null ok)
                (values 'err nil ldefs has-uq)
                (let ((nuq (or has-uq
@@ -737,13 +798,13 @@
                    (t
                     (let* ((hend (bytes-scan-atom src hp))
                            (hlen (fx- hend hp))
-                           (hn (xaf-fast-downcase (sub src hp hend))))
+                           (hn (string-downcase (sub src hp hend))))
                       (cond
                         ((equal hn "module")
-                         (bind (ok end) (xaf-raw-skip-balanced src hend n 1)
+                         (bind (ok end) (xaf-raw-skip-balanced-lim src hend n (fx+ p (fxshr n 2)) 1)
                            (cond
                              ((null ok) (values 'err nil ldefs has-uq))
-                             ((fx> (fx* (fx- end p) 4) n) (values 'fallback nil ldefs has-uq))
+                             ((or (eq ok 'fb) (fx> (fx* (fx- end p) 4) n)) (values 'fallback nil ldefs has-uq))
                              (t (xaf-prescan-decl src p n decls ldefs has-uq)))))
                         ((or (equal hn "defmacro") (equal hn "import") (equal hn "type")
                              (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype")
@@ -764,26 +825,37 @@
            (let* ((end (bytes-scan-atom src p))
                   (nuq (or has-uq
                            (and (fx= c 33) (fx> (fx- end p) 1)
-                                (not (xaf-cap-sym-p (xaf-fast-downcase (sub src p end))))))))
+                                (not (xaf-cap-sym-p (string-downcase (sub src p end))))))))
              (xaf-stream-prescan src end n decls ldefs nuq))))))))
 
-;; Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena.
-(def- xaf-stream-check-loop ((src str) (pos i64) (n i64) (ls i64) (b0 map) (flags vec)) -> sym
-  (let* ((step (with-arena
-                 (bind (st it next-pos next-ls) (xaf-parse-one-loop src pos n ls nil nil nil)
-                   (cond
-                     ((eq st 'eof) (vec 'eof next-pos next-ls))
-                     ((eq st 'err) (vec 'err 0 0))
-                     (t
-                      (let ((nd (xaf-item-node it)))
-                        (if (equal (xaf-list-head-low nd) "type")
-                          (bind (chg _nd2) (xaf-xform-type-decl-node nd b0 flags)
-                            (vec (if chg 'changed 'ok) next-pos next-ls))
-                          (bind (chg _nd2) (xaf-xform-node nd b0 flags)
-                            (vec (if chg 'changed 'ok) next-pos next-ls)))))))))
+;; Pass 2 of streaming formatter: parse, check structural indentation (when `chk-ind`), and check flattening one top-level form at a time inside its own arena.
+(def- xaf-stream-check-loop ((src str) (pos i64) (n i64) (ls i64) (b0 map) (flags vec) (chk-ind bool)) -> sym
+  (let* ((step
+           (with-arena
+             (bind (st it next-pos next-ls)
+               (xaf-parse-one-loop src pos n ls nil nil nil)
+               (cond
+                 ((eq st 'eof)
+                  (if (and chk-ind (not (null (xaf-ind-gap-edits src pos n 0 0 nil))))
+                    (vec 'changed next-pos next-ls)
+                    (vec 'eof next-pos next-ls)))
+                 ((eq st 'err) (vec 'err 0 0))
+                 (t
+                  (let ((nd (xaf-item-node it)))
+                    (cond
+                      ((and chk-ind
+                            (or (not (null (xaf-ind-gap-edits src pos (xaf-node-start nd) 0 0 nil)))
+                                (not (null (xaf-ind-top-edits src nd)))))
+                       (vec 'changed next-pos next-ls))
+                      ((equal (xaf-list-head-low nd) "type")
+                       (bind (chg _nd2) (xaf-xform-type-decl-node nd b0 flags)
+                         (vec (if chg 'changed 'ok) next-pos next-ls)))
+                      (t
+                       (bind (chg _nd2) (xaf-xform-node nd b0 flags)
+                         (vec (if chg 'changed 'ok) next-pos next-ls))))))))))
          (st (at step 0)))
     (cond
-      ((eq st 'ok) (xaf-stream-check-loop src (at step 1) n (at step 2) b0 flags))
+      ((eq st 'ok) (xaf-stream-check-loop src (at step 1) n (at step 2) b0 flags chk-ind))
       ((eq st 'eof) 'clean)
       ((eq st 'changed) 'changed)
       (t 'err))))
@@ -893,19 +965,26 @@
 (def- xaf-ind-skip-hws ((src str) (i i64) (end i64)) -> i64
   (if (and (fx< i end) (xaf-ind-hws-p (byte src i))) (xaf-ind-skip-hws src (fx+ i 1) end) i))
 
+;; Return column of `pos` when only horizontal whitespace precedes it on its line, or -1 otherwise.
+(def- xaf-ind-lead-col-loop ((src str) (i i64) (pos i64)) -> i64
+  (cond
+    ((fx<= i 0) pos)
+    ((fx= (byte src (fx- i 1)) 10) (fx- pos i))
+    ((xaf-ind-hws-p (byte src (fx- i 1))) (xaf-ind-lead-col-loop src (fx- i 1) pos))
+    (t -1)))
+
 ;; Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
-;; shift `pd` of the enclosing span already puts it there.
+;; shift `pd` of the enclosing span already puts it there. Uses bounded SIMD scan to skip comment-free gaps immediately.
 (def- xaf-ind-gap-edits ((src str) (i i64) (end i64) (target i64) (pd i64) (acc (list vec))) -> (list vec)
-  (let ((p (xaf-ind-skip-hws src i end)))
-    (cond
-      ((fx>= p end) (reverse acc))
-      ((not (fx= (byte src p) 59)) (xaf-ind-gap-edits src (fx+ p 1) end target pd acc))
-      (t
-       (let* ((nl (bytes-find-byte src p 10))
-              (eol (if (or (fx< nl 0) (fx> nl end)) end nl))
-              (delta (fx- target (fx- p (fx+ (xaf-find-last-nl src (fx- p 1)) 1))))
-              (rec (and (not (fx= delta pd)) (xaf-ind-lead-p src p))))
-         (xaf-ind-gap-edits src eol end target pd (if rec (cons (vec p eol delta) acc) acc)))))))
+  (let ((p (bytes-find-byte-in src i end 59)))
+    (if (fx< p 0)
+      (if (null acc) nil (reverse acc))
+      (let* ((nl (bytes-find-byte-in src p end 10))
+             (eol (if (fx< nl 0) end nl))
+             (col (xaf-ind-lead-col-loop src p p))
+             (delta (fx- target col))
+             (rec (and (fx>= col 0) (not (fx= delta pd)))))
+        (xaf-ind-gap-edits src eol end target pd (if rec (cons (vec p eol delta) acc) acc))))))
 
 ;; Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
 ;; each line-leading item goes to `target` unless the enclosing shift `pd` already puts it there, and a module's
@@ -1033,9 +1112,18 @@
            ((xaf-ind-same-forms-p src out) out)
            (t 'drift)))))))
 
-;; Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
-;; stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
-(def xaf-format-source ((src str) (flags vec))
+;; Check whether every top-level item and comment gap in already-parsed `items` already conforms to structural indentation.
+(def- xaf-ind-items-clean-p ((src str) (pos i64) (n i64) (items (list vec))) -> bool
+  (if (null items)
+    (null (xaf-ind-gap-edits src pos n 0 0 nil))
+    (let ((nd (xaf-item-node (car items))))
+      (if (or (not (null (xaf-ind-gap-edits src pos (xaf-node-start nd) 0 0 nil)))
+              (not (null (xaf-ind-top-edits src nd))))
+        nil
+        (xaf-ind-items-clean-p src (xaf-node-end nd) n (cdr items))))))
+
+;; Full two-phase fallback: canonicalize structural indentation, then flatten the normalized text.
+(def- xaf-format-source-slow ((src str) (flags vec))
   (let ((norm (xaf-indent-normalize src)))
     (cond
       ((eq norm 'drift)
@@ -1045,13 +1133,62 @@
        (bind (ok chg out) (xaf-format-flatten norm flags)
          (if (null ok) (values ok chg out) (values t (not (equal src out)) out)))))))
 
+;; Single-parse fast path for small or `--fold-macros` inputs: check indentation on the parsed CST before formatting.
+(def- xaf-format-source-small ((src str) (flags vec))
+  (let* ((n (len src))
+         (sb-end (xaf-shebang-end src))
+         (start (if (and (fx> sb-end 0) (fx= (byte src (fx- sb-end 1)) 10)) (fx- sb-end 1) sb-end))
+         (res (with-arena
+                (bind (ok items trail) (xaf-parse-cst src)
+                  (cond
+                    ((null ok) (vec 'parse-err items nil))
+                    ((not (xaf-ind-items-clean-p src start n items)) (vec 'ind-dirty nil nil))
+                    (t
+                     (bind (fok chg out) (xaf-format-parsed src flags items trail)
+                       (vec fok chg out))))))))
+    (cond
+      ((eq (at res 0) 'ind-dirty) (xaf-format-source-slow src flags))
+      ((eq (at res 0) 'parse-err)
+       (let ((ref (xaf-ref-parse src)))
+         (if (car ref)
+           (values nil (cat "internal reader disagreement (parse-lisp accepts this source): " (at res 1)) nil)
+           (values nil (cdr ref) nil))))
+      ((and (at res 0) (at res 1))
+       (xaf-stabilize-out src (at res 2) flags 3))
+      (t (values (at res 0) (at res 1) (at res 2))))))
+
+;; Public formatting pipeline: fuse structural indentation checks with the single streaming/full CST pass on clean inputs,
+;; falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
+(def xaf-format-source ((src str) (flags vec))
+  (let ((n (len src)))
+    (if (or (vec-get-or flags 4 nil) (fx<= n 4096))
+      (xaf-format-source-small src flags)
+      (let* ((sb-end (xaf-shebang-end src))
+             (start (if (and (fx> sb-end 0) (fx= (byte src (fx- sb-end 1)) 10))
+                      (fx- sb-end 1)
+                      sb-end)))
+        (bind (pst decls ldefs has-uq0) (xaf-stream-prescan src sb-end n nil (map) nil)
+          (cond
+            ((eq pst 'fallback) (xaf-format-source-small src flags))
+            ((eq pst 'err) (xaf-format-source-slow src flags))
+            (t
+             (let* ((has-uq (or has-uq0 (xaf-items-have-uq-or-imp-loop decls nil)))
+                    (init-b00 (put (map) "__xaf_src__" src))
+                    (init-b0 (if has-uq (put init-b00 "__xaf_uq_file__" t) init-b00))
+                    (init-b (if (fx> (map-len ldefs) 0) (put init-b0 "__xaf_ldef_set__" ldefs) init-b0)))
+               (bind (b0 _mm _me) (xaf-collect-macros-with-mods decls init-b)
+                 (let ((res (xaf-stream-check-loop src start n sb-end b0 flags t)))
+                   (if (eq res 'clean)
+                     (values t nil src)
+                     (xaf-format-source-slow src flags))))))))))))
+
 ;; Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
 (def- xaf-format-flatten ((src str) (flags vec))
   (let ((n (len src)))
     (if (or (vec-get-or flags 4 nil) (fx<= n 4096))
       (xaf-format-full src flags)
       (let* ((sb-end (xaf-shebang-end src))
-             (start (if (and (fx> sb-end 0) (fx= (at src (fx- sb-end 1)) 10))
+             (start (if (and (fx> sb-end 0) (fx= (byte src (fx- sb-end 1)) 10))
                       (fx- sb-end 1)
                       sb-end)))
         (bind (pst decls ldefs has-uq0) (xaf-stream-prescan src sb-end n nil (map) nil)
@@ -1064,7 +1201,7 @@
                     (init-b0 (if has-uq (put init-b00 "__xaf_uq_file__" t) init-b00))
                     (init-b (if (fx> (map-len ldefs) 0) (put init-b0 "__xaf_ldef_set__" ldefs) init-b0)))
                (bind (b0 _mm _me) (xaf-collect-macros-with-mods decls init-b)
-                 (let ((res (xaf-stream-check-loop src start n sb-end b0 flags)))
+                 (let ((res (xaf-stream-check-loop src start n sb-end b0 flags nil)))
                    (if (eq res 'clean)
                      (values t nil src)
                      (xaf-format-full src flags))))))))))))

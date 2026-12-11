@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -302,7 +302,7 @@ pub fn xaf_has_trailing_line_cmt(s: Val) -> Val {
 }
 
 /// Scan backward for the final newline byte to isolate a string's last line.
-pub fn xaf_find_last_nl(s: Val, i: Val) -> Val {
+pub fn xaf_find_last_nl(s: String, i: i64) -> i64 {
     if (i < 0) {
         -1
     } else if (al_at(s, i) == 10) {
@@ -313,38 +313,38 @@ pub fn xaf_find_last_nl(s: Val, i: Val) -> Val {
 }
 
 /// Construct a CST item pairing a node with its leading trivia and end-of-line comment.
+// macro
 pub fn xaf_mk_item(triv: Val, node: Val, eol: Val) -> Val {
-    vec![sym("item"), triv, node, eol]
+    vec![sym("vec"), vec![sym("quote"), sym("item")], triv, node, eol]
 }
 
 /// Access the leading comments and blank-line markers attached to a CST item.
+// macro
 pub fn xaf_item_triv(it: Val) -> Val {
-    al_at(it, 1)
+    vec![sym("at"), it, 1]
 }
 
 /// Access the underlying CST node wrapped by an item.
+// macro
 pub fn xaf_item_node(it: Val) -> Val {
-    al_at(it, 2)
+    vec![sym("at"), it, 2]
 }
 
 /// Access the trailing same-line comment string attached to a CST item.
+// macro
 pub fn xaf_item_eol(it: Val) -> Val {
-    al_at(it, 3)
+    vec![sym("at"), it, 3]
 }
 
 /// Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node.
+// macro
 pub fn xaf_node_kind(nd: Val) -> Val {
-    al_at(nd, 0)
+    vec![sym("at"), nd, 0]
 }
 
 /// Read a CST node's original source start offset (-1 for rewritten synthetic nodes).
-pub fn xaf_node_start(nd: Val) -> Val {
-    let k = al_at(nd, 0);
-    if al_eq(k, sym("atom")) {
-        al_at(nd, 3)
-    } else if al_eq(k, sym("quote")) {
-        al_at(nd, 3)
-    } else if al_eq(k, sym("dot")) {
+pub fn xaf_node_start(nd: Vec<Val>) -> i64 {
+    if al_eq(al_at(nd, 0), sym("dot")) {
         al_at(nd, 4)
     } else {
         al_at(nd, 3)
@@ -352,13 +352,8 @@ pub fn xaf_node_start(nd: Val) -> Val {
 }
 
 /// Read a CST node's original source end offset for verbatim span emission.
-pub fn xaf_node_end(nd: Val) -> Val {
-    let k = al_at(nd, 0);
-    if al_eq(k, sym("atom")) {
-        al_at(nd, 4)
-    } else if al_eq(k, sym("quote")) {
-        al_at(nd, 4)
-    } else if al_eq(k, sym("dot")) {
+pub fn xaf_node_end(nd: Vec<Val>) -> i64 {
+    if al_eq(al_at(nd, 0), sym("dot")) {
         al_at(nd, 5)
     } else {
         al_at(nd, 4)
@@ -366,13 +361,8 @@ pub fn xaf_node_end(nd: Val) -> Val {
 }
 
 /// Read a CST node's original starting column to compute reindentation deltas.
-pub fn xaf_node_col(nd: Val) -> Val {
-    let k = al_at(nd, 0);
-    if al_eq(k, sym("atom")) {
-        al_at(nd, 5)
-    } else if al_eq(k, sym("quote")) {
-        al_at(nd, 5)
-    } else if al_eq(k, sym("dot")) {
+pub fn xaf_node_col(nd: Vec<Val>) -> i64 {
+    if al_eq(al_at(nd, 0), sym("dot")) {
         al_at(nd, 6)
     } else {
         al_at(nd, 5)
@@ -380,8 +370,9 @@ pub fn xaf_node_col(nd: Val) -> Val {
 }
 
 /// Distinguish symbol atoms (including |...| escapes) from strings and numeric literals.
+// macro
 pub fn xaf_is_sym_node(nd: Val) -> Val {
-    (if al_eq(al_at(nd, 0), sym("atom")) { al_at(nd, 6) } else { None })
+    vec![sym("let"), vec![vec![sym("nd#"), nd]], vec![sym("and"), vec![sym("eq"), vec![sym("at"), sym("nd#"), 0], vec![sym("quote"), sym("atom")]], vec![sym("at"), sym("nd#"), 6]]]
 }
 
 /// Exactly parse-lisp's number grammar (xa-std-is-int-str / xa-std-fl-lit-p): an integer is -?DIGITS; an f64 literal is
@@ -402,10 +393,17 @@ pub fn xaf_digits_end(s: String, i: i64, n: i64) -> i64 {
 }
 
 /// Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
-pub fn xaf_exp_end(s: Val, i: Val, n: Val) -> Val {
-    if ((i < n) && ((al_at(s, i) == 101) || (al_at(s, i) == 69))) {
+pub fn xaf_exp_end(s: String, i: i64, n: i64) -> i64 {
+    if ((i < n) &&
+        al_truthy(&({
+            let c = al_at(s, i);
+            ((c == 101) || (c == 69))
+        }))) {
         let j = if ((al_wrap((i + 1)) < n) &&
-                ((al_at(s, al_wrap((i + 1))) == 45) || (al_at(s, al_wrap((i + 1))) == 43))) {
+                al_truthy(&({
+                    let c1 = al_at(s, al_wrap((i + 1)));
+                    ((c1 == 45) || (c1 == 43))
+                }))) {
             al_wrap((i + 2))
         } else {
             al_wrap((i + 1))
@@ -422,13 +420,13 @@ pub fn xaf_exp_end(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp.
-pub fn xaf_atom_is_num_p(raw: Val) -> Val {
+pub fn xaf_atom_is_num_p(raw: String) -> bool {
     let n = raw.len();
     if (n == 0) {
         None
     } else {
         let c0 = al_at(raw, 0);
-        if (!(((c0 >= 48) && (c0 <= 57)) || (c0 == 45) || (c0 == 43))) {
+        if ((c0 > 57) || (!((c0 >= 48) || (c0 == 45) || (c0 == 43)))) {
             None
         } else {
             let i1 = (if ((c0 == 45) || (c0 == 43)) { 1 } else { 0 });
@@ -489,12 +487,9 @@ pub fn xaf_bar_low(raw: Val) -> Val {
 }
 
 /// Return the canonical lowercased matching key of a symbol node, or nil for non-symbols.
+// macro
 pub fn xaf_sym_low(nd: Val) -> Val {
-    if al_truthy(&(xaf_is_sym_node(nd))) {
-        al_at(nd, 2)
-    } else {
-        None
-    }
+    vec![sym("let"), vec![vec![sym("nd#"), nd]], vec![sym("if"), vec![sym("and"), vec![sym("eq"), vec![sym("at"), sym("nd#"), 0], vec![sym("quote"), sym("atom")]], vec![sym("at"), sym("nd#"), 6]], vec![sym("at"), sym("nd#"), 2], None]]
 }
 
 /// Extract the lowercased head symbol name of a non-empty list node for form dispatch.
@@ -511,51 +506,45 @@ pub fn xaf_list_head_low(nd: Vec<Val>) -> Val {
     }
 }
 
-/// Scan an escaped string or |symbol| in one pass, carrying the last line start.
+/// Advance line-start offset `ls` to the byte immediately after the last `\n` in `[i, end)` using SIMD byte search.
+// local
+fn xaf_last_nl_in(src: String, i: i64, end: i64, ls: i64) -> i64 {
+    let nl = bytes_find_byte_in(src, i, end, 10);
+    if (nl < 0) {
+        ls
+    } else {
+        xaf_last_nl_in(src, al_wrap((nl + 1)), end, al_wrap((nl + 1)))
+    }
+}
+
+/// Scan an escaped string or |symbol| using SIMD delimiter/escape search, carrying the last line start (skip when `ls < 0`).
 pub fn xaf_skip_lit_loop(src: String, i: i64, n: i64, term: i64, ls: i64) -> Val {
     if (i >= n) {
         (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }), ls)
     } else {
-        let c = al_at(src, i);
-        let next = al_wrap((i + 1));
-        if (c == term) {
-            (true, next, ls)
-        } else if (c == 92) {
-            if (next >= n) {
-                xaf_skip_lit_loop(src, n, n, term, ls)
+        let q = bytes_find_byte_in(src, i, n, term);
+        if (q < 0) {
+            (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }), ls)
+        } else {
+            let bs = bytes_find_byte_in(src, i, q, 92);
+            if (bs < 0) {
+                (true, al_wrap((q + 1)), (if (ls < 0) { ls } else { xaf_last_nl_in(src, i, q, ls) }))
             } else {
-                let after = al_wrap((next + 1));
-                xaf_skip_lit_loop(src, after, n, term, (if (al_at(src, next) == 10) { after } else { ls }))
+                let after = al_wrap((bs + 2));
+                if (after >= n) {
+                    (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }), ls)
+                } else {
+                    xaf_skip_lit_loop(src, after, n, term, (if (ls < 0) { ls } else { xaf_last_nl_in(src, i, after, ls) }))
+                }
             }
-        } else {
-            xaf_skip_lit_loop(src, next, n, term, (if (c == 10) { next } else { ls }))
         }
     }
 }
 
-/// Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
-// local
-fn xaf_has_upper_p(s: String, i: i64, n: i64) -> bool {
-    if (i >= n) {
-        None
-    } else {
-        let c = al_at(s, i);
-        if ((c >= 65) && (c <= 90)) {
-            true
-        } else {
-            xaf_has_upper_p(s, al_wrap((i + 1)), n)
-        }
-    }
-}
-
-/// Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
-// local
-fn xaf_fast_downcase(s: String) -> String {
-    if al_truthy(&(xaf_has_upper_p(s, 0, s.len()))) {
-        string_downcase(s)
-    } else {
-        s
-    }
+/// Return `s` lowercased via the runtime SWAR zero-alloc fast path (returns `s` directly when already lowercase).
+// macro
+pub fn xaf_fast_downcase(s: Val) -> Val {
+    vec![sym("string-downcase"), s]
 }
 
 /// Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
@@ -586,21 +575,30 @@ pub fn xaf_scan_eol_cmt(src: String, i: i64, n: i64) -> Val {
     }
 }
 
-/// Advance past leading trivia, also tracking current line-start offset ls in O(1).
+/// Advance past leading trivia, also tracking current line-start offset ls in O(1) via SIMD newline checks.
 /// Collect leading comments and blank-line separators preceding the next token.
 pub fn xaf_scan_trivia_loop(src: String, i: i64, n: i64, nls: i64, ls: i64, acc: Val) -> Val {
     if (i >= n) {
-        (reverse(acc), i, ls)
+        ((if acc.is_none() { None } else { reverse(acc) }), i, ls)
     } else {
         let c = al_at(src, i);
         if ((c == 32) || (c == 9) || (c == 13)) {
             xaf_scan_trivia_loop(src, xaf_skip_horiz_ws(src, al_wrap((i + 1)), n), n, nls, ls, acc)
         } else if (c == 10) {
-            let next = bytes_skip_ws(src, al_wrap((i + 1)));
-            let last = xaf_find_last_nl(src, al_wrap((next - 1)));
-            let blank = ((nls > 0) || (last > i));
-            let n2 = (if al_truthy(&(blank)) { 2 } else { 1 });
-            xaf_scan_trivia_loop(src, next, n, n2, al_wrap((last + 1)), (if (al_truthy(&(blank)) && (nls < 2)) { cons(cons(sym("blank"), 1), acc) } else { acc }))
+            let i1 = al_wrap((i + 1));
+            let next = bytes_skip_ws(src, i1);
+            let nl2 = bytes_find_byte_in(src, i1, next, 10);
+            if (nl2 < 0) {
+                if ((nls == 0) && acc.is_none() && (next < n) && (!(al_at(src, next) == 59))) {
+                    (None, next, i1)
+                } else {
+                    let blank = (nls > 0);
+                    xaf_scan_trivia_loop(src, next, n, (if al_truthy(&(blank)) { 2 } else { 1 }), i1, (if (al_truthy(&(blank)) && (nls < 2)) { cons(cons(sym("blank"), 1), acc) } else { acc }))
+                }
+            } else {
+                let ls2 = xaf_last_nl_in(src, al_wrap((nl2 + 1)), next, al_wrap((nl2 + 1)));
+                xaf_scan_trivia_loop(src, next, n, 2, ls2, (if (nls < 2) { cons(cons(sym("blank"), 1), acc) } else { acc }))
+            }
         } else if (c == 59) {
             let nl = bytes_find_byte(src, i, 10);
             let end = (if (nl < 0) { n } else { nl });
@@ -609,7 +607,7 @@ pub fn xaf_scan_trivia_loop(src: String, i: i64, n: i64, nls: i64, ls: i64, acc:
             let ls2 = (if (nl < 0) { ls } else { al_wrap((nl + 1)) });
             xaf_scan_trivia_loop(src, nxt, n, 1, ls2, cons(cons(sym("cmt"), txt), acc))
         } else {
-            (reverse(acc), i, ls)
+            ((if acc.is_none() { None } else { reverse(acc) }), i, ls)
         }
     }
 }
@@ -658,6 +656,107 @@ pub fn xaf_merge_dot_tail(dot_it: Val, tail_it: Val) -> Val {
     xaf_mk_item(xaf_append(xaf_item_triv(dot_it), xaf_append(extra, xaf_item_triv(tail_it))), xaf_item_node(tail_it), xaf_item_eol(tail_it))
 }
 
+/// Constant 94-entry printable ASCII 1-byte string table (bytes 33..126) stored in read-only data so 1-char atoms avoid `sub` and allocation.
+// local
+fn xaf_ascii33() -> Vec<Val> {
+    vec![
+        "!",
+        "\"",
+        "#",
+        "$",
+        "%",
+        "&",
+        "'",
+        "(",
+        ")",
+        "*",
+        "+",
+        ",",
+        "-",
+        ".",
+        "/",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        ":",
+        ";",
+        "<",
+        "=",
+        ">",
+        "?",
+        "@",
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F",
+        "G",
+        "H",
+        "I",
+        "J",
+        "K",
+        "L",
+        "M",
+        "N",
+        "O",
+        "P",
+        "Q",
+        "R",
+        "S",
+        "T",
+        "U",
+        "V",
+        "W",
+        "X",
+        "Y",
+        "Z",
+        "[",
+        "\\",
+        "]",
+        "^",
+        "_",
+        "`",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "w",
+        "x",
+        "y",
+        "z",
+        "{",
+        "|",
+        "}",
+        "~"
+    ]
+}
+
 /// Finish one streaming item at top level; otherwise tail-call the specialized reader.
 // macro
 pub fn xaf_parse_next(single: Val, loop_: Val, src: Val, pos: Val, n: Val, ls: Val, frames: Val, item: Val, ritems: Val) -> Val {
@@ -685,14 +784,34 @@ pub fn xaf_define_parse_add(single: Val, name: Val, loop_: Val) -> Val {
     vec![sym("def-"), name, vec![vec![sym("src"), sym("str")], vec![sym("end-pos"), sym("i64")], vec![sym("n"), sym("i64")], vec![sym("ls"), sym("i64")], vec![sym("frames"), vec![sym("list"), sym("vec")]], vec![sym("quotes"), vec![sym("list"), sym("vec")]], vec![sym("triv"), vec![sym("list"), sym("pair")]], vec![sym("ritems"), vec![sym("list"), sym("vec")]], vec![sym("node"), sym("vec")]], vec![sym("cond"), vec![vec![sym("not"), vec![sym("null"), sym("quotes")]], vec![sym("bind"), vec![sym("next"), sym("item")], vec![sym("xaf-attach-node"), sym("src"), sym("node"), sym("end-pos"), sym("quotes"), sym("triv")], vec![sym("xaf-parse-next"), single, loop_, sym("src"), sym("next"), sym("n"), sym("ls"), sym("frames"), sym("item"), sym("ritems")]]], vec![vec![sym("fx>="), sym("end-pos"), sym("n")], vec![sym("xaf-parse-next"), single, loop_, sym("src"), sym("n"), sym("n"), sym("ls"), sym("frames"), vec![sym("vec"), vec![sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], vec![true, vec![sym("let"), vec![vec![sym("c1"), vec![sym("byte"), sym("src"), sym("end-pos")]]], vec![sym("cond"), vec![vec![sym("or"), vec![sym("fx="), sym("c1"), 41], vec![sym("fx="), sym("c1"), 10]], vec![sym("xaf-parse-next"), single, loop_, sym("src"), sym("end-pos"), sym("n"), sym("ls"), sym("frames"), vec![sym("vec"), vec![sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], vec![vec![sym("and"), vec![sym("fx="), sym("c1"), 32], vec![sym("fx<"), vec![sym("fx+"), sym("end-pos"), 1], sym("n")], vec![sym("let"), vec![vec![sym("c2"), vec![sym("byte"), sym("src"), vec![sym("fx+"), sym("end-pos"), 1]]]], vec![sym("and"), vec![sym("fx>"), sym("c2"), 32], vec![sym("not"), vec![sym("fx="), sym("c2"), 59]]]]], vec![sym("xaf-parse-next"), single, loop_, sym("src"), vec![sym("fx+"), sym("end-pos"), 1], sym("n"), sym("ls"), sym("frames"), vec![sym("vec"), vec![sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], vec![true, vec![sym("bind"), vec![sym("eol"), sym("next")], vec![sym("xaf-scan-eol-cmt"), sym("src"), sym("end-pos"), sym("n")], vec![sym("xaf-parse-next"), single, loop_, sym("src"), sym("next"), sym("n"), sym("ls"), sym("frames"), vec![sym("vec"), vec![sym("quote"), sym("item")], sym("triv"), sym("node"), sym("eol")], sym("ritems")]]]]]]]]
 }
 
+/// Inline common-case attach when `quotes` is nil and next byte is `)` or ` ` + non-comment token, skipping the call to `attach`.
+// macro
+pub fn xaf_parse_attach_fast(single: Val, loop_: Val, attach: Val, src: Val, end_pos: Val, n: Val, ls: Val, frames: Val, quotes: Val, triv: Val, ritems: Val, node: Val) -> Val {
+    vec![sym("let"), vec![vec![sym("ep#"), end_pos], vec![sym("nd#"), node]], vec![sym("if"), vec![sym("and"), vec![sym("null"), quotes], vec![sym("fx<"), sym("ep#"), n]], vec![sym("let"), vec![vec![sym("c1#"), vec![sym("byte"), src, sym("ep#")]]], vec![sym("cond"), vec![vec![sym("or"), vec![sym("fx="), sym("c1#"), 41], vec![sym("fx="), sym("c1#"), 10]], vec![sym("xaf-parse-next"), single, loop_, src, sym("ep#"), n, ls, frames, vec![sym("vec"), vec![sym("quote"), sym("item")], triv, sym("nd#"), ""], ritems]], vec![vec![sym("and"), vec![sym("fx="), sym("c1#"), 32], vec![sym("fx<"), vec![sym("fx+"), sym("ep#"), 1], n], vec![sym("let"), vec![vec![sym("c2#"), vec![sym("byte"), src, vec![sym("fx+"), sym("ep#"), 1]]]], vec![sym("and"), vec![sym("fx>"), sym("c2#"), 32], vec![sym("not"), vec![sym("fx="), sym("c2#"), 59]]]]], vec![sym("xaf-parse-next"), single, loop_, src, vec![sym("fx+"), sym("ep#"), 1], n, ls, frames, vec![sym("vec"), vec![sym("quote"), sym("item")], triv, sym("nd#"), ""], ritems]], vec![true, vec![attach, src, sym("ep#"), n, ls, frames, quotes, triv, ritems, sym("nd#")]]]], vec![attach, src, sym("ep#"), n, ls, frames, quotes, triv, ritems, sym("nd#")]]]
+}
+
 /// Generate both readers from one scanner so full and streaming mode recognize identical tokens.
 // macro
 pub fn xaf_define_parse_loop(single: Val, loop_: Val, attach: Val) -> Val {
     vec![sym("def-"), loop_, vec![vec![sym("src"), sym("str")], vec![sym("i"), sym("i64")], vec![sym("n"), sym("i64")], vec![sym("ls"), sym("i64")], vec![sym("frames"), vec![sym("list"), sym("vec")]], vec![sym("quotes"), vec![sym("list"), sym("vec")]], vec![sym("ritems"), vec![sym("list"), sym("vec")]]], vec![sym("bind"), vec![sym("triv"), sym("p"), sym("ls1")], vec![sym("if"), vec![sym("and"), vec![sym("fx<"), sym("i"), sym("n")], vec![sym("let"), vec![vec![sym("c0"), vec![sym("byte"), sym("src"), sym("i")]]], vec![sym("and"), vec![sym("fx>"), sym("c0"), 32], vec![sym("not"), vec![sym("fx="), sym("c0"), 59]]]]], vec![sym("values"), None, sym("i"), sym("ls")], vec![sym("xaf-scan-trivia-loop"), sym("src"), sym("i"), sym("n"), 0, sym("ls"), None]], vec![sym("if"), vec![sym("fx>="), sym("p"), sym("n")], vec![sym("if"), vec![sym("or"), vec![sym("pairp"), sym("frames")], vec![sym("pairp"), sym("quotes")]], vec![sym("xaf-parse-error"), single, "Unclosed '(' or '#(' or dangling quote", sym("n"), sym("ls1")], if al_truthy(&(single)) {
         vec![sym("values"), vec![sym("quote"), sym("eof")], None, sym("n"), sym("ls1")]
     } else {
-        vec![sym("values"), true, vec![sym("reverse"), sym("ritems")], sym("triv")]
-    }], vec![sym("let"), vec![vec![sym("c"), vec![sym("byte"), sym("src"), sym("p")]]], vec![sym("cond"), vec![vec![sym("or"), vec![sym("fx="), sym("c"), 39], vec![sym("fx="), sym("c"), 96], vec![sym("fx="), sym("c"), 44]], vec![sym("let*"), vec![vec![sym("splice"), vec![sym("and"), vec![sym("fx="), sym("c"), 44], vec![sym("fx<"), vec![sym("fx+"), sym("p"), 1], sym("n")], vec![sym("fx="), vec![sym("byte"), sym("src"), vec![sym("fx+"), sym("p"), 1]], 64]]], vec![sym("qstr"), vec![sym("cond"), vec![vec![sym("fx="), sym("c"), 39], "'"], vec![vec![sym("fx="), sym("c"), 96], "`"], vec![sym("splice"), ",@"], vec![true, ","]]], vec![sym("next"), vec![sym("fx+"), sym("p"), vec![sym("if"), sym("splice"), 2, 1]]]], vec![loop_, sym("src"), sym("next"), sym("n"), sym("ls1"), sym("frames"), vec![sym("cons"), vec![sym("vec"), sym("qstr"), sym("p"), vec![sym("fx-"), sym("p"), sym("ls1")], sym("triv")], sym("quotes")], sym("ritems")]]], vec![vec![sym("or"), vec![sym("fx="), sym("c"), 40], vec![sym("and"), vec![sym("fx="), sym("c"), 35], vec![sym("fx<"), vec![sym("fx+"), sym("p"), 1], sym("n")], vec![sym("fx="), vec![sym("byte"), sym("src"), vec![sym("fx+"), sym("p"), 1]], 40]]], vec![sym("let"), vec![vec![sym("fr"), vec![sym("vec"), vec![sym("if"), vec![sym("fx="), sym("c"), 40], vec![sym("quote"), sym("list")], vec![sym("quote"), sym("vec")]], sym("p"), vec![sym("fx-"), sym("p"), sym("ls1")], sym("ritems"), sym("quotes"), sym("triv")]]], vec![loop_, sym("src"), vec![sym("fx+"), sym("p"), vec![sym("if"), vec![sym("fx="), sym("c"), 40], 1, 2]], sym("n"), sym("ls1"), vec![sym("cons"), sym("fr"), sym("frames")], None, None]]], vec![vec![sym("fx="), sym("c"), 41], vec![sym("if"), vec![sym("or"), vec![sym("null"), sym("frames")], vec![sym("pairp"), sym("quotes")]], vec![sym("xaf-parse-error"), single, "Unexpected ')'", sym("p"), sym("ls1")], vec![sym("let*"), vec![vec![sym("fr"), vec![sym("car"), sym("frames")]], vec![sym("kind"), vec![sym("at"), sym("fr"), 0]], vec![sym("start"), vec![sym("at"), sym("fr"), 1]], vec![sym("col"), vec![sym("at"), sym("fr"), 2]], vec![sym("end-pos"), vec![sym("fx+"), sym("p"), 1]], vec![sym("dotted"), vec![sym("xaf-dot-penult-p"), sym("ritems")]]], vec![sym("if"), vec![sym("and"), sym("dotted"), vec![sym("eq"), sym("kind"), vec![sym("quote"), sym("vec")]]], vec![sym("xaf-parse-error"), single, "Dotted pair syntax not allowed inside vector literal", sym("p"), sym("ls1")], vec![sym("let"), vec![vec![sym("node"), vec![sym("if"), sym("dotted"), vec![sym("vec"), vec![sym("quote"), sym("dot")], vec![sym("reverse"), vec![sym("cddr"), sym("ritems")]], vec![sym("xaf-merge-dot-tail"), vec![sym("cadr"), sym("ritems")], vec![sym("car"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")], vec![sym("vec"), sym("kind"), vec![sym("reverse"), sym("ritems")], sym("triv"), sym("start"), sym("end-pos"), sym("col")]]]], vec![attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), vec![sym("cdr"), sym("frames")], vec![sym("at"), sym("fr"), 4], vec![sym("at"), sym("fr"), 5], vec![sym("at"), sym("fr"), 3], sym("node")]]]]]], vec![vec![sym("or"), vec![sym("fx="), sym("c"), 34], vec![sym("fx="), sym("c"), 124]], vec![sym("bind"), vec![sym("ok"), sym("end-pos"), sym("ls2")], vec![sym("xaf-skip-lit-loop"), sym("src"), vec![sym("fx+"), sym("p"), 1], sym("n"), sym("c"), sym("ls1")], vec![sym("if"), vec![sym("null"), sym("ok")], vec![sym("xaf-parse-error"), single, sym("end-pos"), sym("p"), sym("ls1")], vec![sym("let*"), vec![vec![sym("raw"), vec![sym("sub"), sym("src"), sym("p"), sym("end-pos")]], vec![sym("node"), vec![sym("vec"), vec![sym("quote"), sym("atom")], sym("raw"), vec![sym("if"), vec![sym("fx="), sym("c"), 34], sym("raw"), vec![sym("xaf-bar-low"), sym("raw")]], sym("p"), sym("end-pos"), vec![sym("fx-"), sym("p"), sym("ls1")], vec![sym("not"), vec![sym("fx="), sym("c"), 34]]]]], vec![attach, sym("src"), sym("end-pos"), sym("n"), sym("ls2"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]], vec![true, vec![sym("let*"), vec![vec![sym("end-pos"), vec![sym("bytes-scan-atom"), sym("src"), sym("p")]], vec![sym("raw"), vec![sym("sub"), sym("src"), sym("p"), sym("end-pos")]], vec![sym("numeric"), vec![sym("and"), vec![sym("or"), vec![sym("fx="), sym("c"), 45], vec![sym("fx="), sym("c"), 43], vec![sym("and"), vec![sym("fx>="), sym("c"), 48], vec![sym("fx<="), sym("c"), 57]]], vec![sym("xaf-atom-is-num-p"), sym("raw")]]], vec![sym("node"), vec![sym("vec"), vec![sym("quote"), sym("atom")], sym("raw"), vec![sym("xaf-fast-downcase"), sym("raw")], sym("p"), sym("end-pos"), vec![sym("fx-"), sym("p"), sym("ls1")], vec![sym("not"), sym("numeric")]]]], vec![attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]]]]]
+        vec![
+            sym("values"),
+            true,
+            vec![
+                sym("if"),
+                vec![
+                    sym("or"),
+                    vec![sym("null"), sym("ritems")],
+                    vec![sym("null"), vec![sym("cdr"), sym("ritems")]]
+                ],
+                sym("ritems"),
+                vec![sym("reverse"), sym("ritems")]
+            ],
+            sym("triv")
+        ]
+    }], vec![sym("let"), vec![vec![sym("c"), vec![sym("byte"), sym("src"), sym("p")]]], vec![sym("cond"), vec![vec![sym("or"), vec![sym("fx="), sym("c"), 39], vec![sym("fx="), sym("c"), 96], vec![sym("fx="), sym("c"), 44]], vec![sym("let*"), vec![vec![sym("splice"), vec![sym("and"), vec![sym("fx="), sym("c"), 44], vec![sym("fx<"), vec![sym("fx+"), sym("p"), 1], sym("n")], vec![sym("fx="), vec![sym("byte"), sym("src"), vec![sym("fx+"), sym("p"), 1]], 64]]], vec![sym("qstr"), vec![sym("cond"), vec![vec![sym("fx="), sym("c"), 39], "'"], vec![vec![sym("fx="), sym("c"), 96], "`"], vec![sym("splice"), ",@"], vec![true, ","]]], vec![sym("next"), vec![sym("fx+"), sym("p"), vec![sym("if"), sym("splice"), 2, 1]]]], vec![loop_, sym("src"), sym("next"), sym("n"), sym("ls1"), sym("frames"), vec![sym("cons"), vec![sym("vec"), sym("qstr"), sym("p"), vec![sym("fx-"), sym("p"), sym("ls1")], sym("triv")], sym("quotes")], sym("ritems")]]], vec![vec![sym("or"), vec![sym("fx="), sym("c"), 40], vec![sym("and"), vec![sym("fx="), sym("c"), 35], vec![sym("fx<"), vec![sym("fx+"), sym("p"), 1], sym("n")], vec![sym("fx="), vec![sym("byte"), sym("src"), vec![sym("fx+"), sym("p"), 1]], 40]]], vec![sym("let"), vec![vec![sym("fr"), vec![sym("vec"), vec![sym("if"), vec![sym("fx="), sym("c"), 40], vec![sym("quote"), sym("list")], vec![sym("quote"), sym("vec")]], sym("p"), vec![sym("fx-"), sym("p"), sym("ls1")], sym("ritems"), sym("quotes"), sym("triv")]]], vec![loop_, sym("src"), vec![sym("fx+"), sym("p"), vec![sym("if"), vec![sym("fx="), sym("c"), 40], 1, 2]], sym("n"), sym("ls1"), vec![sym("cons"), sym("fr"), sym("frames")], None, None]]], vec![vec![sym("fx="), sym("c"), 41], vec![sym("if"), vec![sym("or"), vec![sym("null"), sym("frames")], vec![sym("pairp"), sym("quotes")]], vec![sym("xaf-parse-error"), single, "Unexpected ')'", sym("p"), sym("ls1")], vec![sym("let*"), vec![vec![sym("fr"), vec![sym("car"), sym("frames")]], vec![sym("kind"), vec![sym("at"), sym("fr"), 0]], vec![sym("start"), vec![sym("at"), sym("fr"), 1]], vec![sym("col"), vec![sym("at"), sym("fr"), 2]], vec![sym("end-pos"), vec![sym("fx+"), sym("p"), 1]], vec![sym("dotted"), vec![sym("and"), vec![sym("pairp"), sym("ritems")], vec![sym("pairp"), vec![sym("cdr"), sym("ritems")]], vec![sym("pairp"), vec![sym("cddr"), sym("ritems")]], vec![sym("let"), vec![vec![sym("dnd"), vec![sym("at"), vec![sym("cadr"), sym("ritems")], 2]]], vec![sym("and"), vec![sym("eq"), vec![sym("at"), sym("dnd"), 0], vec![sym("quote"), sym("atom")]], vec![sym("let"), vec![vec![sym("draw"), vec![sym("at"), sym("dnd"), 1]]], vec![sym("and"), vec![sym("fx="), vec![sym("len"), sym("draw")], 1], vec![sym("fx="), vec![sym("byte"), sym("draw"), 0], 46]]]]]]]], vec![sym("if"), vec![sym("and"), sym("dotted"), vec![sym("eq"), sym("kind"), vec![sym("quote"), sym("vec")]]], vec![sym("xaf-parse-error"), single, "Dotted pair syntax not allowed inside vector literal", sym("p"), sym("ls1")], vec![sym("let"), vec![vec![sym("node"), vec![sym("if"), sym("dotted"), vec![sym("vec"), vec![sym("quote"), sym("dot")], vec![sym("reverse"), vec![sym("cddr"), sym("ritems")]], vec![sym("xaf-merge-dot-tail"), vec![sym("cadr"), sym("ritems")], vec![sym("car"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")], vec![sym("vec"), sym("kind"), vec![sym("if"), vec![sym("or"), vec![sym("null"), sym("ritems")], vec![sym("null"), vec![sym("cdr"), sym("ritems")]]], sym("ritems"), vec![sym("reverse"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")]]]], vec![sym("xaf-parse-attach-fast"), single, loop_, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), vec![sym("cdr"), sym("frames")], vec![sym("at"), sym("fr"), 4], vec![sym("at"), sym("fr"), 5], vec![sym("at"), sym("fr"), 3], sym("node")]]]]]], vec![vec![sym("or"), vec![sym("fx="), sym("c"), 34], vec![sym("fx="), sym("c"), 124]], vec![sym("bind"), vec![sym("ok"), sym("end-pos"), sym("ls2")], vec![sym("xaf-skip-lit-loop"), sym("src"), vec![sym("fx+"), sym("p"), 1], sym("n"), sym("c"), sym("ls1")], vec![sym("if"), vec![sym("null"), sym("ok")], vec![sym("xaf-parse-error"), single, sym("end-pos"), sym("p"), sym("ls1")], vec![sym("let*"), vec![vec![sym("raw"), vec![sym("sub"), sym("src"), sym("p"), sym("end-pos")]], vec![sym("node"), vec![sym("vec"), vec![sym("quote"), sym("atom")], sym("raw"), vec![sym("if"), vec![sym("fx="), sym("c"), 34], sym("raw"), vec![sym("xaf-bar-low"), sym("raw")]], sym("p"), sym("end-pos"), vec![sym("fx-"), sym("p"), sym("ls1")], vec![sym("not"), vec![sym("fx="), sym("c"), 34]]]]], vec![attach, sym("src"), sym("end-pos"), sym("n"), sym("ls2"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]], vec![true, vec![sym("let"), vec![vec![sym("end-pos"), vec![sym("bytes-scan-atom"), sym("src"), sym("p")]]], vec![sym("if"), vec![sym("and"), vec![sym("fx="), vec![sym("fx-"), sym("end-pos"), sym("p")], 1], vec![sym("fx>="), sym("c"), 33], vec![sym("fx<="), sym("c"), 126]], vec![sym("let*"), vec![vec![sym("tbl"), vec![sym("xaf-ascii33")]], vec![sym("raw"), vec![sym("at"), sym("tbl"), vec![sym("fx-"), sym("c"), 33]]], vec![sym("low"), vec![sym("if"), vec![sym("and"), vec![sym("fx>="), sym("c"), 65], vec![sym("fx<="), sym("c"), 90]], vec![sym("at"), sym("tbl"), vec![sym("fx-"), sym("c"), 1]], sym("raw")]], vec![sym("symp"), vec![sym("not"), vec![sym("and"), vec![sym("fx>="), sym("c"), 48], vec![sym("fx<="), sym("c"), 57]]]], vec![sym("node"), vec![sym("vec"), vec![sym("quote"), sym("atom")], sym("raw"), sym("low"), sym("p"), sym("end-pos"), vec![sym("fx-"), sym("p"), sym("ls1")], sym("symp")]]], vec![sym("xaf-parse-attach-fast"), single, loop_, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]], vec![sym("let*"), vec![vec![sym("raw"), vec![sym("sub"), sym("src"), sym("p"), sym("end-pos")]], vec![sym("numeric"), vec![sym("and"), vec![sym("fx<="), sym("c"), 57], vec![sym("or"), vec![sym("fx>="), sym("c"), 48], vec![sym("fx="), sym("c"), 45], vec![sym("fx="), sym("c"), 43]], vec![sym("xaf-atom-is-num-p"), sym("raw")]]], vec![sym("node"), vec![sym("vec"), vec![sym("quote"), sym("atom")], sym("raw"), vec![sym("string-downcase"), sym("raw")], sym("p"), sym("end-pos"), vec![sym("fx-"), sym("p"), sym("ls1")], vec![sym("not"), sym("numeric")]]]], vec![sym("xaf-parse-attach-fast"), single, loop_, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]]]]]]]
 }
 
 /// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
@@ -893,15 +1012,15 @@ pub fn xaf_has_kw_arg_p(items: Vec<Vec<Val>>) -> bool {
 /// Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
 // local
 fn xaf_has_mac_p(name: String, bound: HashMap<Val, Val>) -> bool {
-    let ms = bound.get("__xaf_mac_set__");
+    let ms = al_map_get_or(bound, sym("__xaf_mac_set__"), None);
     ((!ms.is_none()) && ms.contains_key(name))
 }
 
-/// Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+/// Record one macro name into `bound`'s `'__xaf_mac_set__` sub-map.
 // local
 fn xaf_put_mac(bmap: HashMap<Val, Val>, name: String) -> HashMap<Val, Val> {
-    let ms = bmap.get("__xaf_mac_set__");
-    map_put(bmap, "__xaf_mac_set__", map_put((if ms.is_none() { HashMap::new() } else { ms }), name, true))
+    let ms = al_map_get_or(bmap, sym("__xaf_mac_set__"), None);
+    map_put(bmap, sym("__xaf_mac_set__"), map_put((if ms.is_none() { HashMap::new() } else { ms }), name, true))
 }
 
 /// Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
@@ -921,7 +1040,7 @@ pub fn xaf_is_user_mac_p(hn: Val, bound: Val) -> Val {
         } else {
             al_or(
                 xaf_has_mac_p(hn, bound),
-                || if bound.contains_key("__xaf_ext_imp__") {
+                || if (!(al_map_get_or(bound, sym("__xaf_ext_imp__"), None)).is_none()) {
                     if al_truthy(&({
                             let ls = bound.get("__xaf_ldef_set__");
                             (ls.is_none() || (!ls.contains_key(hn)))
@@ -1212,7 +1331,7 @@ pub fn xaf_collect_imports_pass2(items: Val, mmods: Val, bmap: Val) -> Val {
                 if modn.is_none() {
                     xaf_collect_imports_pass2(tail(items), mmods, bmap)
                 } else if (!mmods.contains_key(modn)) {
-                    xaf_collect_imports_pass2(tail(items), mmods, map_put(bmap, "__xaf_ext_imp__", true))
+                    xaf_collect_imports_pass2(tail(items), mmods, map_put(bmap, sym("__xaf_ext_imp__"), true))
                 } else {
                     let mmacs = al_map_get_or(mmods, modn, None);
                     let rest = tail(tail(xs));
@@ -2495,7 +2614,7 @@ pub fn xaf_lhs_is_uniq_p(lhs_nd: Val, bmap: Val) -> Val {
                     let all_tmaps = (if bmap.is_none() { None } else { bmap.get("__xaf_mtypes__") });
                     let fn_tps = (if bmap.is_none() { None } else { bmap.get("__xaf_fn_tparams__") });
                     let evars = (if bmap.is_none() { None } else { bmap.get("__xaf_evars__") });
-                    let has_ext = ((!bmap.is_none()) && bmap.contains_key("__xaf_ext_imp__"));
+                    let has_ext = ((!bmap.is_none()) && (!(al_map_get_or(bmap, sym("__xaf_ext_imp__"), None)).is_none()));
                     xaf_node_has_bang_type_loop(vec![vec![xaf_item_node(head(tail(al_at(lhs_nd, 1)))), tmap, fn_tps, true]], all_tmaps, has_ext, evars, HashMap::new())
                 }
             } else {

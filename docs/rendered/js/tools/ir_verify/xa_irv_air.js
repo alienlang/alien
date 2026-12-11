@@ -7,16 +7,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -38,7 +36,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -663,7 +662,7 @@ function xavAirParseBlocksLoop(forms, bid, blks, b2i, b2a, b2h, fnName) {
     return [null, null, null, null, null, (fnName + ": malformed block list (dotted tail)")];
   } else {
     const f = head(forms);
-    if ((!(pairp(f) && al_equal(xavAirId(head(f)), "block") && (xavListLen(f) >= 3n)))) {
+    if ((!(pairp(f) && al_equal(xavAirId(head(f)), "block") && pairp(tail(f)) && pairp(tail(tail(f)))))) {
       return [null, null, null, null, null, (fnName + ": expected (block <name> (<params>...) ...)")];
     } else {
       const bname = xavAirId(nth(1n, f));
@@ -2231,6 +2230,31 @@ function xavAirBuiltinCloNames() {
     "u8-vec-set-u56",
     "secret-slot-aead-seal-into",
     "secret-slot-aead-open-into",
+    "u64",
+    "u64->i64",
+    "u64-not",
+    "u64-bswap",
+    "u64+",
+    "u64-",
+    "u64*",
+    "u64-mulhi",
+    "u64-div",
+    "u64-rem",
+    "u64-add-carry",
+    "u64-sub-borrow",
+    "u64-and",
+    "u64-or",
+    "u64-xor",
+    "u64-shl",
+    "u64-shr",
+    "u64-sar",
+    "u64-rotl",
+    "u64-rotr",
+    "u64=",
+    "u64<",
+    "u64<=",
+    "u64>",
+    "u64>=",
     "u8-vec-u16-at",
     "u8-vec-u32-at",
     "u8-vec-u56-at",
@@ -4415,7 +4439,13 @@ function xavAirItemsPrivilegedP(items) {
 /** Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass. */
 /** @param {XaiStrSet} fnEffMap @param {readonly unknown[]} menv */
 function xavAirVerifyFnForm(fform, fnEffMap, menv) {
-  if ((!(pairp(fform) && al_equal(xavAirId(head(fform)), "func") && (xavListLen(fform) >= 6n)))) {
+  if ((!(pairp(fform) &&
+    al_equal(xavAirId(head(fform)), "func") &&
+    pairp(tail(fform)) &&
+    pairp(tail(tail(fform))) &&
+    pairp(tail(tail(tail(fform)))) &&
+    pairp(tail(tail(tail(tail(fform))))) &&
+    pairp(tail(tail(tail(tail(tail(fform))))))))) {
     return [null, "malformed (func ...) form"];
   } else {
     const fnName = xavAirId(nth(1n, fform));
@@ -4493,15 +4523,20 @@ function xavAirVerifyFnForm(fform, fnEffMap, menv) {
                 } else if ((!(tyErr === null))) {
                   return [null, tyErr];
                 } else {
-                  const blkM = xavAirIndexBlksM(blks, new Map());
-                  const eDefd = xavAirP1AddParamPtrs(fparams, new Map());
-                  const in0 = mapPut(new Map(), 0n, [eDefd, new Map(), new Map()]);
-                  const p1Steps = xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(valTy));
-                  const p1Err = xavAirP1WlLoop([0n], blkM, b2i, fnEffMap, in0, fnName, p1Steps);
-                  if ((!(p1Err === null))) {
-                    return [null, p1Err];
-                  } else {
+                  const nptrs = xavAirCountPtrVals(valTy);
+                  if ((nptrs === 0n)) {
                     return [true, "OK"];
+                  } else {
+                    const blkM = xavAirIndexBlksM(blks, new Map());
+                    const eDefd = xavAirP1AddParamPtrs(fparams, new Map());
+                    const in0 = mapPut(new Map(), 0n, [eDefd, new Map(), new Map()]);
+                    const p1Steps = xavAirP1StepBound(xavListLen(blks), nptrs);
+                    const p1Err = xavAirP1WlLoop([0n], blkM, b2i, fnEffMap, in0, fnName, p1Steps);
+                    if ((!(p1Err === null))) {
+                      return [null, p1Err];
+                    } else {
+                      return [true, "OK"];
+                    }
                   }
                 }
               }

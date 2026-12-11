@@ -49,9 +49,11 @@
 (def xae-lookup-tdecl-params ((nm str) (smap xae-sym-map))
   (get smap (sym (cat "__typ_params:" nm))))
 
-;; Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+;; Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 (def xae-lookup-alias ((nm str) (smap xae-sym-map))
-  (get smap (sym (cat "__typ_alias:" nm))))
+  (if (null (get smap '__xae_has_alias))
+    nil
+    (get smap (sym (cat "__typ_alias:" nm)))))
 
 ;; Collects all alias names referenced across a list of type expressions for cycle detection.
 (def xae-alias-refs-list (xs (tpset xae-str-set) (smap xae-sym-map) (acc xae-str-list)) -> xae-str-list
@@ -1200,9 +1202,9 @@
      (xae-struct-pt s))
     (t (xae-norm-sym-type s))))
 
-;; Checks whether a runtime descriptor value is a string starting with the given prefix.
+;; Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 (def xae-str-pfx-p (s (pfx str)) -> bool
-  (and (stringp s) (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+  (and (stringp s) (string-eq-at s 0 pfx)))
 
 ;; Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
 (def xae-opt-inner-pt ((pt str)) -> any
@@ -1549,25 +1551,27 @@
 (def xae-exact-num-pt-p (pt) -> bool
   (or (equal pt "int") (equal pt "num") (equal pt "opt:int") (equal pt "opt:num")))
 
-;; Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
-;; plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+;; Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 (def xae-check-ptypes (pts vals smap cname)
-  (cond
-    ((or (null pts) (null vals)) t)
-    ((xae-type-ok-p (car pts) (car vals) smap)
-     (xae-check-ptypes (cdr pts) (cdr vals) smap cname))
-    ((equal (car pts) 1)
-     (if (and (numberp (car vals)) (not (f64p (car vals))))
-       (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
-       (xae-raise (cat "Type error: expected i64, got " (xae-type-name (car vals))))))
-    ((equal (car pts) "i64raw")
-     (if (and (numberp (car vals)) (not (f64p (car vals))))
-       (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
-       (xae-raise (cat "Type error: expected i64, got " (xae-type-name (car vals))))))
-    ((or (xae-union-pt-p (car pts)) (xae-exact-num-pt-p (car pts)) (xae-t12-named-pt-p (car pts)))
-     (xae-raise (cat "Type error: expected " (xae-type-expected-name (car pts))
-                     ", got " (xae-type-name (car vals)))))
-    (t (xae-raise "Runtime type error"))))
+  (if (or (null pts) (null vals))
+    t
+    (let ((pt (car pts))
+          (v (car vals)))
+      (cond
+        ((or (eq pt 0) (and (eq pt 1) (fixnump v)) (xae-type-ok-p pt v smap))
+         (xae-check-ptypes (cdr pts) (cdr vals) smap cname))
+        ((equal pt 1)
+         (if (and (numberp v) (not (f64p v)))
+           (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+           (xae-raise (cat "Type error: expected i64, got " (xae-type-name v)))))
+        ((equal pt "i64raw")
+         (if (and (numberp v) (not (f64p v)))
+           (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+           (xae-raise (cat "Type error: expected i64, got " (xae-type-name v)))))
+        ((or (xae-union-pt-p pt) (xae-exact-num-pt-p pt) (xae-t12-named-pt-p pt))
+         (xae-raise (cat "Type error: expected " (xae-type-expected-name pt)
+                         ", got " (xae-type-name v))))
+        (t (xae-raise "Runtime type error"))))))
 
 ;; Checks a typed lambda's arguments: any failure raises compiled code's newline-free
 ;; "Type error: lambda parameter <name> failed runtime type check".
@@ -1652,26 +1656,32 @@
 ;; Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies,
 ;; moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 (def xae-eval-seq-rt-d (body lenv cgenv rt cname (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (let ((cur (xae-genv-chk cgenv)))
+  (let ((cur (at cgenv 10)))
     (cond
       ((and (not (null cur)) (fx= (car cur) d))
        (let* ((ps (cdr cur))
-              (g1 (if (and (pairp ps) (equal rt (car ps)))
+              (g1 (if (and (pairp ps) (or (eq rt (car ps)) (equal rt (car ps))))
                     cgenv
                     (xae-genv-with-chk cgenv (cons d (cons rt (xae-pt-remove rt ps nil)))))))
-         (xae-eval-seq-d body lenv g1 d)))
-      ((xae-depth-limit-p d cgenv)
+         (if (and (pairp body) (null (cdr body)))
+           (xae-eval-raw-d (car body) lenv g1 d)
+           (xae-eval-seq-d body lenv g1 d))))
+      ((xae-depth-limit-m d cgenv)
        (xae-raise "Maximum recursion depth exceeded"))
       (t
        (let* ((nd (fx+ d 1))
               (g1 (xae-genv-with-chk cgenv (cons nd (list rt)))))
-         (bind (res ng) (xae-eval-seq-d body lenv g1 nd)
-           (let* ((pend-pair (xae-genv-chk ng))
+         (bind (res ng) (if (and (pairp body) (null (cdr body)))
+                          (xae-eval-raw-d (car body) lenv g1 nd)
+                          (xae-eval-seq-d body lenv g1 nd))
+           (let* ((pend-pair (at ng 10))
                   (pend (if (and (pairp pend-pair) (fx= (car pend-pair) nd))
                           (cdr pend-pair)
                           (list rt)))
                   (ng1 (if (eq ng g1) cgenv (xae-genv-with-chk ng cur)))
-                  (res1 (xae-check-rets pend res (xae-genv-structs ng1) cname)))
+                  (res1 (if (and (pairp pend) (null (cdr pend)) (eq (car pend) 1) (fixnump res))
+                          res
+                          (xae-check-rets pend res (at ng1 5) cname))))
              (values res1 ng1))))))))
 
 ;; Normalizes a `&rest` binder's annotation to the packed-list runtime descriptor: `0` when unannotated and
@@ -1919,7 +1929,8 @@
                     (xae-evar-register
                       (put smap1a (sym (cat "__gslots:" nstr)) (vec 'struct (xae-gslot-descs raw-fields tparams nil)))
                       nstr tparams (xae-field-types raw-fields nil))))
-           (g1 (xae-genv-with-structs genv smap1))
+           (g1 (let ((g0 (xae-genv-with-structs genv smap1)))
+                 (if (null raw-kind) g0 (put g0 17 nil))))
            (g2 (xae-env-define-global mksym
                  (if (null raw-kind)
                    (xae-make-clo-t fields (list (cons '__xae_b_vec (cons (list 'quote tag) fields))) (xae-t12-tscope tpset) g1
@@ -2195,7 +2206,7 @@
         ((not (null decl))
          (xae-raise (cat "Type error: duplicate type definition " aname)))
         (t
-         (let* ((smap1 (put (put (put smap (sym (cat "__typ_decl:" aname)) ntparams)
+         (let* ((smap1 (put (put (put (put smap '__xae_has_alias t) (sym (cat "__typ_decl:" aname)) ntparams)
                                  (sym (cat "__typ_params:" aname)) tparams)
                             (sym (cat "__typ_alias:" aname)) (vec tparams rhs)))
                 (_cyc (xae-alias-check-dfs aname (map) (map) smap1))

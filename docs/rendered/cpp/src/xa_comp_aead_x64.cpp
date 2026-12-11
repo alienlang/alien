@@ -332,7 +332,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3150,8 +3155,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     sub_ri(int64_t{1}, int64_t{16}),
     jmp(al_cat(p, "_bulk1")),
     label(al_cat(p, "_rem")),
+    mov_rm(int64_t{8}, int64_t{4}, int64_t{272}),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{104}),
     cmp_ri(int64_t{1}, int64_t{0}),
+    jcc("ne", al_cat(p, "_rem_go")),
+    cmp_ri(int64_t{9}, int64_t{0}),
+    jcc("ne", al_cat(p, "_payload_done")),
+    cmp_ri(int64_t{0}, int64_t{0}),
     jcc("e", al_cat(p, "_payload_done")),
+    label(al_cat(p, "_rem_go")),
     movdqu_xm(int64_t{12}, int64_t{4}, int64_t{304}),
     paddd_xx(int64_t{11}, int64_t{12}),
     movdqa_xx(int64_t{0}, int64_t{11}),
@@ -3164,6 +3176,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     pxor_xx(int64_t{1}, int64_t{1}),
     movdqu_mx(int64_t{4}, int64_t{288}, int64_t{1}),
     xor_rr(int64_t{10}, int64_t{10}),
+    cmp_ri(int64_t{1}, int64_t{0}),
+    jcc("e", al_cat(p, "_rem_tail")),
     label(al_cat(p, "_rem_lp")),
     movzx_rm8(int64_t{0}, int64_t{6}, int64_t{0}),
     mov_rr(int64_t{11}, int64_t{4}),
@@ -3183,6 +3197,25 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     add_ri(int64_t{10}, int64_t{1}),
     cmp_rr(int64_t{10}, int64_t{1}),
     jcc("b", al_cat(p, "_rem_lp")),
+    label(al_cat(p, "_rem_tail")),
+    cmp_ri(int64_t{9}, int64_t{0}),
+    jcc("ne", al_cat(p, "_rem_gh")),
+    mov_rm(int64_t{8}, int64_t{4}, int64_t{272}),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{104}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", al_cat(p, "_rem_gh")),
+    and_ri(int64_t{0}, int64_t{255}),
+    mov_rr(int64_t{11}, int64_t{4}),
+    add_ri(int64_t{11}, int64_t{256}),
+    add_rr(int64_t{11}, int64_t{10}),
+    movzx_rm8(int64_t{8}, int64_t{11}, int64_t{0}),
+    xor_rr(int64_t{8}, int64_t{0}),
+    mov_mr8(int64_t{2}, int64_t{0}, int64_t{8}),
+    mov_rr(int64_t{11}, int64_t{4}),
+    add_ri(int64_t{11}, int64_t{288}),
+    add_rr(int64_t{11}, int64_t{10}),
+    mov_mr8(int64_t{11}, int64_t{0}, int64_t{8}),
+    label(al_cat(p, "_rem_gh")),
     movdqu_xm(int64_t{0}, int64_t{4}, int64_t{288})
   );
   return xa_aead_ghash_block(a6, int64_t{0});
@@ -3504,6 +3537,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     label(al_cat(p, "_payload_done")),
     mov_rm(int64_t{8}, int64_t{4}, int64_t{272}),
     mov_rm(int64_t{0}, int64_t{8}, int64_t{40}),
+    cmp_ri(int64_t{9}, int64_t{0}),
+    jcc("ne", al_cat(p, "_len_nt")),
+    mov_rm(int64_t{10}, int64_t{8}, int64_t{104}),
+    cmp_ri(int64_t{10}, int64_t{0}),
+    jcc("e", al_cat(p, "_len_nt")),
+    add_ri(int64_t{0}, int64_t{1}),
+    label(al_cat(p, "_len_nt")),
     shl_ri(int64_t{0}, int64_t{3}),
     mov_mr(int64_t{4}, int64_t{256}, int64_t{0}),
     mov_rm(int64_t{0}, int64_t{8}, int64_t{24}),
@@ -7264,6 +7304,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_aead_seal_into", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_open_into", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_tls13_seal", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_tls13_open", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)))) ||

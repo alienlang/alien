@@ -1808,6 +1808,8 @@ func xavA64CspRtValRetP(sym any) bool {
 				"rt_b_recv_stash_take",
 				"rt_b_recv_timeout",
 				"rt_b_reverse",
+				"rt_b_secret_slot_tls13_open",
+				"rt_b_secret_slot_tls13_seal",
 				"rt_b_self",
 				"rt_b_send",
 				"rt_b_sha256",

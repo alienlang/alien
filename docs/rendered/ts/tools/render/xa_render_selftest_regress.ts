@@ -3228,23 +3228,38 @@ export function xarStCppRegress(td: unknown): unknown {
       const cppCode = xarStMRs(regSrc, tail(presReg), "cpp", true);
       return cppCode;
     })();
-    const txtOk = xarStMChk(
-      regRes,
-      _has(
-        "OkT",
-        "ErrT",
-        "AlBox<Chain>",
-        "AlBox<IList>",
-        "std::monostate",
-        "[[noreturn]]",
-        "std::string(\"a\\000b\", 3)",
-        "?\\?=",
-        "\\342\\200\\256",
-        "xar_init_",
-        "[]() -> int",
-        "// effects: !io"
-      ),
-      _no("... return", "__xar_", "__v")
+    const dunderKw = xarCppKwMap();
+    const dunderOk = (
+      al_equal(xarCppSanitizeIdent("a__b", dunderKw), "a_x_b") &&
+      (
+        al_equal(xarCppSanitizeIdent("a___b", dunderKw), "a_x_x_b") &&
+        (
+          al_equal(xarCppSanitizeIdent("a____b", dunderKw), "a_x_x_x_b") &&
+          al_bool((stringFind(xarCppSanitizeIdent("a_____b", dunderKw), "__", 0n) < 0n))
+        )
+      )
+    );
+    const txtOk = (
+      al_truthy(dunderOk)
+        ? xarStMChk(
+          regRes,
+          _has(
+            "OkT",
+            "ErrT",
+            "AlBox<Chain>",
+            "AlBox<IList>",
+            "std::monostate",
+            "[[noreturn]]",
+            "std::string(\"a\\000b\", 3)",
+            "?\\?=",
+            "\\342\\200\\256",
+            "xar_init_",
+            "[]() -> int",
+            "// effects: !io"
+          ),
+          _no("... return", "__xar_", "__v")
+        )
+        : null
     );
     const cp = xarPathJoin(td, "cpp_regress.cpp");
     writeFile(cp, (regRes + driverCpp));

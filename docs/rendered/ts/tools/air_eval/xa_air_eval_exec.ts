@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 60 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 88 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -48,6 +48,10 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -929,6 +933,10 @@ function xaireCallRtConv(rname: string, vals: XaaeAnyList, st: XaaeState): unkno
 function xaireCallRtMap(rname: string, vals: XaaeAnyList, st: XaaeState): unknown {
   return xaireWithRtCtx((() => {
     switch (rname) {
+      case "rt_w1d_hash_seed":
+      {
+        return xaireReqArity(0n, "rt_w1d_hash_seed", vals, [true, [xaireMkI64(0n)]]);
+      }
       case "rt_b_map_get":
       case "rt_b_map_get_sym_raw":
       case "rt_b_map_get_raw":
@@ -1643,10 +1651,10 @@ export function xaireHostLoadxShortcut(base: unknown, idx: unknown, scale: unkno
   } else if ((stringp(dv) &&
     al_equal(mty, "i8") &&
     (scale === 1n) &&
-    (disp === 14n) &&
-    (idx >= 0n) &&
-    (idx <= al_len(dv)))) {
-    return [true, xaireMkIntTyped(((idx < al_len(dv)) ? al_at(dv, idx) : 0n), "i8")];
+    ((idx + (disp - 14n)) >= 0n) &&
+    ((idx + (disp - 14n)) <= al_len(dv)))) {
+    const p = (idx + (disp - 14n));
+    return [true, xaireMkIntTyped(((p < al_len(dv)) ? al_at(dv, p) : 0n), "i8")];
   } else if ((stringp(dv) && (al_equal(mty, "i16") || al_equal(mty, "i32") || al_equal(mty, "i64")))) {
     const word = xaireHostStrLoad(dv, ((idx * scale) + (disp + 2n)), xaireTypeBytes(mty), 0n, 0n);
     if ((word === null)) {
@@ -2304,7 +2312,7 @@ function xaireFinishVals(st: XaaeState, dsts: XaaeAnyList, rvals: XaaeAnyList, f
         xaireStChkf(st),
         xaireStDgen(st),
         xaireStMem(st),
-        nth(1n, fn)
+        al_at(fn, 1n)
       )
     ))(),
     [true, xaireStWithPc(st, fn, xaireStBlk(st), al_wrap((xaireStPc(st) + 1n)), nenv)]
@@ -2331,7 +2339,7 @@ function xaireFinishMem(st: XaaeState, dsts: XaaeAnyList, rvals: XaaeAnyList, fa
         xaireStChkf(st),
         xaireStDgen(st),
         nm,
-        nth(1n, fn)
+        al_at(fn, 1n)
       )
     ))(),
     [true, xaireStWithMem(st, al_wrap((xaireStPc(st) + 1n)), nenv, agen, nm, hp, tc, fcost, asize)]
@@ -2360,7 +2368,7 @@ function xaireResolveMemAddr(baseV: unknown, offV: unknown, op: string, dgen: Xa
  */
 // macro
 export function xaireWithLmemCtx(...body: readonly unknown[]): unknown {
-  return [sym("let*"), [[sym("op"), [sym("nth"), 2n, sym("inst")]], [sym("args"), [sym("nth"), 3n, sym("inst")]], [sym("dsts"), [sym("nth"), 1n, sym("inst")]], [sym("facts"), [sym("nth"), 4n, sym("inst")]], [sym("d0ty"), [sym("if"), [sym("pairp"), sym("dsts")], [sym("nth"), 1n, [sym("car"), sym("dsts")]], "i64"]], [sym("fn"), [sym("xaire-st-fn"), sym("st")]], [sym("pc"), [sym("xaire-st-pc"), sym("st")]], [sym("env"), [sym("xaire-st-env"), sym("st")]], [sym("vt"), [sym("nth"), 6n, sym("fn")]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("asize"), [sym("xaire-st-asize"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]], [sym("hp"), [sym("xaire-st-hp"), sym("st")]], [sym("tc"), [sym("xaire-st-tc"), sym("st")]], [sym("mdata"), [sym("xaire-st-data"), sym("st")]]], ...body];
+  return [sym("let*"), [[sym("op"), [sym("nth"), 2n, sym("inst")]], [sym("args"), [sym("nth"), 3n, sym("inst")]], [sym("dsts"), [sym("nth"), 1n, sym("inst")]], [sym("facts"), [sym("nth"), 4n, sym("inst")]], [sym("d0ty"), [sym("if"), [sym("pairp"), sym("dsts")], [sym("nth"), 1n, [sym("car"), sym("dsts")]], "i64"]], [sym("fn"), [sym("xaire-st-fn"), sym("st")]], [sym("pc"), [sym("xaire-st-pc"), sym("st")]], [sym("env"), [sym("xaire-st-env"), sym("st")]], [sym("vt"), [sym("at"), sym("fn"), 6n]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("asize"), [sym("xaire-st-asize"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]], [sym("hp"), [sym("xaire-st-hp"), sym("st")]], [sym("tc"), [sym("xaire-st-tc"), sym("st")]], [sym("mdata"), [sym("xaire-st-data"), sym("st")]]], ...body];
 }
 
 /**
@@ -2762,7 +2770,7 @@ export function xaireAllocFillLoop(mem: XaaeMemMap, base: unknown, off: unknown,
  */
 // macro
 export function xaireWithSimdCtx(...body: readonly unknown[]): unknown {
-  return [sym("let*"), [[sym("op"), [sym("nth"), 2n, sym("inst")]], [sym("args"), [sym("nth"), 3n, sym("inst")]], [sym("dsts"), [sym("nth"), 1n, sym("inst")]], [sym("facts"), [sym("nth"), 4n, sym("inst")]], [sym("d0ty"), [sym("if"), [sym("pairp"), sym("dsts")], [sym("nth"), 1n, [sym("car"), sym("dsts")]], null]], [sym("fn"), [sym("xaire-st-fn"), sym("st")]], [sym("blk"), [sym("xaire-st-blk"), sym("st")]], [sym("pc"), [sym("xaire-st-pc"), sym("st")]], [sym("env"), [sym("xaire-st-env"), sym("st")]], [sym("vt"), [sym("nth"), 6n, sym("fn")]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]], [sym("mdata"), [sym("xaire-st-data"), sym("st")]]], ...body];
+  return [sym("let*"), [[sym("op"), [sym("nth"), 2n, sym("inst")]], [sym("args"), [sym("nth"), 3n, sym("inst")]], [sym("dsts"), [sym("nth"), 1n, sym("inst")]], [sym("facts"), [sym("nth"), 4n, sym("inst")]], [sym("d0ty"), [sym("if"), [sym("pairp"), sym("dsts")], [sym("nth"), 1n, [sym("car"), sym("dsts")]], null]], [sym("fn"), [sym("xaire-st-fn"), sym("st")]], [sym("blk"), [sym("xaire-st-blk"), sym("st")]], [sym("pc"), [sym("xaire-st-pc"), sym("st")]], [sym("env"), [sym("xaire-st-env"), sym("st")]], [sym("vt"), [sym("at"), sym("fn"), 6n]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]], [sym("mdata"), [sym("xaire-st-data"), sym("st")]]], ...body];
 }
 
 /** Sum a group of signed products exactly so the caller can wrap once at the specified output width. */
@@ -3186,5 +3194,708 @@ function xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): unknown {
       }
     }
   })());
+}
+
+/** Allocates a fresh mutable register-file `!vec` (for `nregs <= 48`) with slot 0 = nil, slot 1 = slot-map, slots 2..n-1 = unbound. */
+/** @unique -> (!vec any) */
+export function xaireNewRegsMut(nregs: bigint, smap: XaaeStrMap): readonly unknown[] {
+  const v: readonly unknown[] = new Array(al_idx(nregs)).fill(xaireMissingOperand); // !unique
+  return mapPut(mapPut(v, 0n, null), 1n, smap);
+}
+
+/** Allocates an initial SSA environment: dense `vec` when `nregs` is in `2..48`, or empty `(map)` for large functions (`nregs == 0`). */
+export function xaireNewRegs(nregs: bigint, smap: unknown): XaaeEnvMap {
+  if (((nregs >= 2n) && (nregs <= 48n))) {
+    const v: readonly unknown[] = new Array(al_idx(nregs)).fill(xaireMissingOperand); // !unique
+    return mapPut(mapPut(v, 0n, null), 1n, smap);
+  } else {
+    return new Map();
+  }
+}
+
+/** Resets SSA slots `i..n-1` of a reused register-file `!vec` back to unbound in place (zero allocation). */
+// local
+/** @unique v: (!vec any), -> (!vec any) */
+function xaireClearRegsLoop(v: readonly unknown[], i: bigint, n: bigint): readonly unknown[] {
+  if ((i >= n)) {
+    return v;
+  } else {
+    return xaireClearRegsLoop(mapPut(v, i, xaireMissingOperand), al_wrap((i + 1n)), n);
+  }
+}
+
+/** Clears MV-count slot 0 and SSA slots `2..n-1` in place for zero-allocation self-tailcall reuse. */
+/** @unique v: (!vec any), -> (!vec any) */
+export function xaireClearRegs(v: readonly unknown[], n: bigint): readonly unknown[] {
+  return xaireClearRegsLoop(mapPut(v, 0n, null), 2n, n);
+}
+
+/** Copies elements `i..n-1` from an immutable register-file `vec` into a fresh mutable `!vec`. */
+// local
+/** @unique dst: (!vec any), -> (!vec any) */
+function xaireThawRegsLoop(src: readonly unknown[], dst: readonly unknown[], i: bigint, n: bigint): readonly unknown[] {
+  if ((i >= n)) {
+    return dst;
+  } else {
+    return xaireThawRegsLoop(src, mapPut(dst, i, al_at(src, i)), al_wrap((i + 1n)), n);
+  }
+}
+
+/** Thaws a snapshot register-file `vec` into a fresh `!vec` for in-place execution in `xaire-step-loop-fast`. */
+/** @unique -> (!vec any) */
+export function xaireThawRegs(env: XaaeEnvMap): readonly unknown[] {
+  const n = al_len(env);
+  return xaireThawRegsLoop(env, new Array(al_idx(n)).fill(xaireMissingOperand), 0n, n);
+}
+
+/** Interns an SSA name into `smap` at dense slot `nxt` (`>= 2`) if absent. */
+// local
+function xaireSlotAdd(nm: string, smap: XaaeStrMap, nxt: bigint): unknown {
+  if (smap.has(nm)) {
+    return [smap, nxt];
+  } else {
+    return [mapPut(smap, nm, nxt), al_wrap((nxt + 1n))];
+  }
+}
+
+/** Assigns dense register slots to every parameter in `params`. */
+// local
+function xaireCollectParamsSlots(params: XaaeAnyList, smap: XaaeStrMap, nxt: bigint): unknown {
+  if ((params === null)) {
+    return [smap, nxt];
+  } else {
+    const [m1, n1] = xaireSlotAdd(head(head(params)), smap, nxt);
+    return xaireCollectParamsSlots(tail(params), m1, n1);
+  }
+}
+
+/** Assigns dense register slots to every instruction destination in `dsts`. */
+// local
+function xaireCollectDstsSlots(dsts: XaaeAnyList, smap: XaaeStrMap, nxt: bigint): unknown {
+  if ((dsts === null)) {
+    return [smap, nxt];
+  } else {
+    const [m1, n1] = xaireSlotAdd(head(head(dsts)), smap, nxt);
+    return xaireCollectDstsSlots(tail(dsts), m1, n1);
+  }
+}
+
+/** Assigns dense register slots to all instruction destinations in a block, bailing out early once `nxt > 48`. */
+// local
+function xaireCollectInstsSlots(insts: XaaeAnyVec, i: bigint, n: bigint, smap: XaaeStrMap, nxt: bigint): unknown {
+  if (((i >= n) || (nxt > 48n))) {
+    return [smap, nxt];
+  } else {
+    const [m1, n1] = xaireCollectDstsSlots(nth(1n, al_at(insts, i)), smap, nxt);
+    return xaireCollectInstsSlots(insts, al_wrap((i + 1n)), n, m1, n1);
+  }
+}
+
+/** Walks blocks of a function assigning dense slots, bailing out immediately once `nxt > 48` (large function fallback). */
+// local
+function xaireCollectBlksSlots(blks: XaaeAnyList, smap: XaaeStrMap, nxt: bigint): unknown {
+  if (((blks === null) || (nxt > 48n))) {
+    return [smap, nxt];
+  } else {
+    const blk = head(blks);
+    const insts = nth(3n, blk);
+    const [m1, n1] = xaireCollectParamsSlots(nth(2n, blk), smap, nxt);
+    if ((n1 > 48n)) {
+      return [m1, n1];
+    } else {
+      const [m2, n2] = xaireCollectInstsSlots(insts, 0n, al_len(insts), m1, n1);
+      return xaireCollectBlksSlots(tail(blks), m2, n2);
+    }
+  }
+}
+
+/** Attaches pre-resolved dense slots onto every `'var` operand (recursing into `blk-ref` and `sw-arm` args). */
+// local
+function xaireResolveOp(op: unknown, smap: XaaeStrMap): unknown {
+  if ((!pairp(op))) {
+    return op;
+  } else {
+    const tag = head(op);
+    if (al_eq(tag, sym("var"))) {
+      const nm = head(tail(op));
+      return [sym("var"), nm, al_map_get_or(smap, nm, -1n)];
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return [sym("blk-ref"), head(tail(op)), xaireResolveOps(nth(2n, op), smap, null)];
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      return [sym("sw-arm"), head(tail(op)), xaireResolveOp(nth(2n, op), smap)];
+    } else {
+      return op;
+    }
+  }
+}
+
+/** Maps `xaire-resolve-op` over an operand list, preserving order. */
+// local
+function xaireResolveOps(ops: XaaeAnyList, smap: XaaeStrMap, acc: XaaeAnyList): XaaeAnyList {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    return xaireResolveOps(tail(ops), smap, cons(xaireResolveOp(head(ops), smap), acc));
+  }
+}
+
+/** Attaches dense slots onto every parameter entry `(nm ty facts)` -> `(nm ty facts slot)`. */
+// local
+function xaireResolveParams(params: XaaeAnyList, smap: XaaeStrMap, acc: XaaeAnyList): XaaeAnyList {
+  if ((params === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(params);
+    return xaireResolveParams(tail(params), smap, cons([nth(0n, p), nth(1n, p), nth(2n, p), al_map_get_or(smap, nth(0n, p), -1n)], acc));
+  }
+}
+
+/** Attaches dense slots onto every destination entry `(nm ty)` -> `(nm ty slot)`. */
+// local
+function xaireResolveDsts(dsts: XaaeAnyList, smap: XaaeStrMap, acc: XaaeAnyList): XaaeAnyList {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(dsts);
+    return xaireResolveDsts(tail(dsts), smap, cons([nth(0n, d), nth(1n, d), al_map_get_or(smap, nth(0n, d), -1n)], acc));
+  }
+}
+
+/** Collects the integer slot vector for a resolved parameter list. */
+// local
+function xaireParamSlotsVec(params: XaaeAnyList, acc: XaaeAnyList): readonly unknown[] {
+  if ((params === null)) {
+    return xaireListToVec(reverse(acc));
+  } else {
+    return xaireParamSlotsVec(tail(params), cons(nth(3n, head(params)), acc));
+  }
+}
+
+/** Maps fast-path AIR-H and 64-bit AIR-L opcodes to dense integer jump-table tags (`0` = slow path). */
+// local
+function xaireFopCode(tag: unknown, dty: unknown): bigint {
+  switch (tag) {
+    case sym("h.const"):
+    {
+      return 1n;
+    }
+    case sym("h.add"):
+    {
+      return 2n;
+    }
+    case sym("h.sub"):
+    {
+      return 3n;
+    }
+    case sym("h.mul"):
+    {
+      return 4n;
+    }
+    case sym("h.div"):
+    {
+      return 5n;
+    }
+    case sym("h.mod"):
+    {
+      return 6n;
+    }
+    case sym("h.lt"):
+    {
+      return 7n;
+    }
+    case sym("h.le"):
+    {
+      return 8n;
+    }
+    case sym("h.gt"):
+    {
+      return 9n;
+    }
+    case sym("h.ge"):
+    {
+      return 10n;
+    }
+    case sym("h.num.eq"):
+    {
+      return 11n;
+    }
+    case sym("h.fx.add"):
+    {
+      return 12n;
+    }
+    case sym("h.fx.sub"):
+    {
+      return 13n;
+    }
+    case sym("h.fx.mul"):
+    {
+      return 14n;
+    }
+    case sym("h.fx.and"):
+    {
+      return 15n;
+    }
+    case sym("h.fx.or"):
+    {
+      return 16n;
+    }
+    case sym("h.fx.xor"):
+    {
+      return 17n;
+    }
+    case sym("h.fx.shl"):
+    {
+      return 18n;
+    }
+    case sym("h.fx.shr"):
+    {
+      return 19n;
+    }
+    case sym("h.fx.eq"):
+    {
+      return 20n;
+    }
+    case sym("h.fx.lt"):
+    {
+      return 21n;
+    }
+    case sym("h.fx.le"):
+    {
+      return 22n;
+    }
+    case sym("h.fx.gt"):
+    {
+      return 23n;
+    }
+    case sym("h.fx.ge"):
+    {
+      return 24n;
+    }
+    case sym("h.eq"):
+    {
+      return 25n;
+    }
+    case sym("h.ne"):
+    {
+      return 26n;
+    }
+    case sym("h.null?"):
+    {
+      return 27n;
+    }
+    case sym("l.add"):
+    {
+      if (al_equal(dty, "i64")) {
+        return 28n;
+      } else {
+        return 0n;
+      }
+    }
+    case sym("l.sub"):
+    {
+      if (al_equal(dty, "i64")) {
+        return 29n;
+      } else {
+        return 0n;
+      }
+    }
+    case sym("l.mul"):
+    {
+      if (al_equal(dty, "i64")) {
+        return 30n;
+      } else {
+        return 0n;
+      }
+    }
+    case sym("l.eq"):
+    {
+      return 31n;
+    }
+    case sym("l.ne"):
+    {
+      return 32n;
+    }
+    case sym("l.lt"):
+    {
+      return 33n;
+    }
+    case sym("l.le"):
+    {
+      return 34n;
+    }
+    case sym("l.gt"):
+    {
+      return 35n;
+    }
+    case sym("l.ge"):
+    {
+      return 36n;
+    }
+    default:
+    {
+      return 0n;
+    }
+  }
+}
+
+/** Extracts a resolved `'var` slot (`>= 2`), or `-1` for non-var/unresolved operands. */
+// local
+function xaireOpVarSlot(op: unknown): bigint {
+  if ((pairp(op) && al_eq(head(op), sym("var")) && pairp(tail(tail(op))))) {
+    return nth(2n, op);
+  } else {
+    return -1n;
+  }
+}
+
+/** Extracts either a resolved `'var` slot (`>= 2`) or a pre-wrapped `imm-i` `(xaire-i64 val)` for AIR-L fast ops. */
+// local
+function xaireLFastOpnd(op: unknown): unknown {
+  if (pairp(op)) {
+    const t0 = head(op);
+    if ((al_eq(t0, sym("var")) && pairp(tail(tail(op))) && (nth(2n, op) >= 2n))) {
+      return nth(2n, op);
+    } else if (al_eq(t0, sym("imm-i"))) {
+      return xaireMkI64(head(tail(op)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Pre-compiles one resolved instruction into `#(fop dslot a0 a1)` for `xaire-step-fast-inst`, or `nil` for slow fallback. */
+// local
+function xaireCompileFinst(inst: XaaeAnyList): unknown {
+  const dsts = head(tail(inst));
+  const args = nth(3n, inst);
+  const facts = nth(4n, inst);
+  if ((!(pairp(dsts) && (tail(dsts) === null) && (facts === null)))) {
+    return null;
+  } else {
+    const d0 = head(dsts);
+    const dty = nth(1n, d0);
+    const dsl = nth(2n, d0);
+    const fop = xaireFopCode(head(inst), dty);
+    if (((fop <= 0n) || (dsl < 2n))) {
+      return null;
+    } else if ((fop === 1n)) {
+      if ((pairp(args) && (tail(args) === null))) {
+        const op0 = head(args);
+        const t0 = head(op0);
+        if ((al_eq(t0, sym("imm-i")) ||
+          al_eq(t0, sym("imm-f")) ||
+          al_eq(t0, sym("imm-str")) ||
+          al_eq(t0, sym("imm-quote")))) {
+          return [1n, dsl, head(tail(op0)), 0n];
+        } else if (al_eq(t0, sym("imm-nil"))) {
+          return [1n, dsl, null, 0n];
+        } else if (al_eq(t0, sym("imm-t"))) {
+          return [1n, dsl, true, 0n];
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if ((fop === 27n)) {
+      if ((pairp(args) && (tail(args) === null))) {
+        const s0 = xaireOpVarSlot(head(args));
+        if ((s0 >= 2n)) {
+          return [27n, dsl, s0, 0n];
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if ((fop >= 28n)) {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
+        const o0 = xaireLFastOpnd(head(args));
+        const o1 = xaireLFastOpnd(head(tail(args)));
+        if (((!(o0 === null)) && (!(o1 === null)))) {
+          return [fop, dsl, o0, o1];
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
+      const s0 = xaireOpVarSlot(head(args));
+      const s1 = xaireOpVarSlot(head(tail(args)));
+      if (((s0 >= 2n) && (s1 >= 2n))) {
+        return [fop, dsl, s0, s1];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Resolves all instructions of a block into `(values resolved-insts-vec finsts-vec)` using in-place `!vec` fills. */
+// local
+/** @unique rvec: (!vec any), fvec: (!vec any) */
+function xaireCompileInstsLoop(src: readonly unknown[], i: bigint, n: bigint, smap: XaaeStrMap, rvec: readonly unknown[], fvec: readonly unknown[]): unknown {
+  if ((i >= n)) {
+    return [rvec, fvec];
+  } else {
+    const ins = al_at(src, i);
+    const rins = [
+      nth(0n, ins),
+      xaireResolveDsts(nth(1n, ins), smap, null),
+      nth(2n, ins),
+      xaireResolveOps(nth(3n, ins), smap, null),
+      nth(4n, ins),
+      nth(5n, ins),
+      nth(6n, ins)
+    ];
+    const fi = xaireCompileFinst(rins);
+    return xaireCompileInstsLoop(src, al_wrap((i + 1n)), n, smap, mapPut(rvec, i, rins), mapPut(fvec, i, fi));
+  }
+}
+
+/** Extracts a 0..3-element vector of resolved `'var` slot indices for fast edge/call binding, or `nil` on mismatch. */
+// local
+function xaireEdgeArgSlots(aops: XaaeAnyList, want: bigint): unknown {
+  if ((want === 0n)) {
+    if ((aops === null)) {
+      return [];
+    } else {
+      return null;
+    }
+  } else if ((want === 1n)) {
+    if ((pairp(aops) && (tail(aops) === null))) {
+      const s0 = xaireOpVarSlot(head(aops));
+      if ((s0 >= 2n)) {
+        return [s0];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if ((want === 2n)) {
+    if ((pairp(aops) && pairp(tail(aops)) && (tail(tail(aops)) === null))) {
+      const s0 = xaireOpVarSlot(head(aops));
+      const s1 = xaireOpVarSlot(head(tail(aops)));
+      if (((s0 >= 2n) && (s1 >= 2n))) {
+        return [s0, s1];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if ((want === 3n)) {
+    if ((pairp(aops) &&
+      pairp(tail(aops)) &&
+      pairp(tail(tail(aops))) &&
+      (tail(tail(tail(aops))) === null))) {
+      const s0 = xaireOpVarSlot(head(aops));
+      const s1 = xaireOpVarSlot(head(tail(aops)));
+      const s2 = xaireOpVarSlot(nth(2n, aops));
+      if (((s0 >= 2n) && (s1 >= 2n) && (s2 >= 2n))) {
+        return [s0, s1, s2];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Pre-compiles a block terminator (`br`, `jump`, `tailcall*`) with direct target block IDs and slot vectors, or `nil`. */
+// local
+function xaireCompileFterm(fname: string, term: XaaeAnyList, bidMap: XaaeStrMap, bpsMap: XaaeStrMap): unknown {
+  const ttag = head(term);
+  const targs = nth(2n, term);
+  switch (ttag) {
+    case sym("br"):
+    {
+      if ((pairp(targs) && pairp(tail(targs)) && pairp(tail(tail(targs))))) {
+        const csl = xaireOpVarSlot(head(targs));
+        const bt = head(tail(targs));
+        const bf = nth(2n, targs);
+        const idt = al_map_get_or(bidMap, head(tail(bt)), -1n);
+        const idf = al_map_get_or(bidMap, head(tail(bf)), -1n);
+        if (((csl >= 2n) && (idt >= 0n) && (idf >= 0n))) {
+          const pst = (bpsMap.get(head(tail(bt))) ?? null);
+          const psf = (bpsMap.get(head(tail(bf))) ?? null);
+          const ast = xaireEdgeArgSlots(nth(2n, bt), al_len(pst));
+          const asf = xaireEdgeArgSlots(nth(2n, bf), al_len(psf));
+          if (((!(ast === null)) && (!(asf === null)))) {
+            return [1n, csl, idt, pst, ast, idf, psf, asf];
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+    case sym("jump"):
+    {
+      if ((((pairp(tail(tail(tail(term)))) ? nth(3n, term) : null) === null) &&
+        pairp(targs) &&
+        al_eq(head(head(targs)), sym("blk-ref")))) {
+        const br = head(targs);
+        const id = al_map_get_or(bidMap, head(tail(br)), -1n);
+        if ((id >= 0n)) {
+          const ps = (bpsMap.get(head(tail(br))) ?? null);
+          const as = xaireEdgeArgSlots(nth(2n, br), al_len(ps));
+          if ((!(as === null))) {
+            return [2n, id, ps, as];
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+    case sym("tailcall"):
+    case sym("tailcall.u"):
+    {
+      if ((((pairp(tail(tail(tail(term)))) ? nth(3n, term) : null) === null) &&
+        pairp(targs) &&
+        stringp(head(tail(head(targs)))))) {
+        const cname = head(tail(head(targs)));
+        const ca = tail(targs);
+        const na = xaireListLen(ca);
+        const as = ((na <= 3n) ? xaireEdgeArgSlots(ca, na) : null);
+        if ((!(as === null))) {
+          if (al_equal(cname, fname)) {
+            return [4n, cname, as];
+          } else {
+            return [3n, cname, as];
+          }
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Indexes parsed blocks by integer ID `0..nb-1` and pre-resolves each block's parameter slot vector. */
+// local
+function xaireIndexBlksLoop(blks: XaaeAnyList, bid: bigint, smap: XaaeStrMap, bidMap: XaaeStrMap, bpsMap: XaaeStrMap): unknown {
+  if ((blks === null)) {
+    return [bidMap, bpsMap, bid];
+  } else {
+    const blk = head(blks);
+    const bn = nth(1n, blk);
+    const rps = xaireResolveParams(nth(2n, blk), smap, null);
+    return xaireIndexBlksLoop(tail(blks), al_wrap((bid + 1n)), smap, mapPut(bidMap, bn, bid), mapPut(bpsMap, bn, xaireParamSlotsVec(rps, null)));
+  }
+}
+
+/** Finalizes all blocks of a function into 8-slot `blk` vectors stored in both `blk-map` and `blks-vec`. */
+// local
+/** @unique bvec: (!vec any) */
+function xaireBuildBlksLoop(fname: string, blks: XaaeAnyList, bid: bigint, smap: XaaeStrMap, bidMap: XaaeStrMap, bpsMap: XaaeStrMap, bmap: XaaeStrMap, bvec: readonly unknown[]): unknown {
+  if ((blks === null)) {
+    return [bmap, bvec];
+  } else {
+    const blk = head(blks);
+    const bn = nth(1n, blk);
+    const rps = xaireResolveParams(nth(2n, blk), smap, null);
+    const insts = nth(3n, blk);
+    const ni = al_len(insts);
+    const term0 = nth(4n, blk);
+    const tattrs = (pairp(tail(tail(tail(term0)))) ? nth(3n, term0) : null);
+    const rterm = [nth(0n, term0), nth(1n, term0), xaireResolveOps(nth(2n, term0), smap, null), tattrs];
+    const fterm = xaireCompileFterm(fname, rterm, bidMap, bpsMap);
+    const [rinsts, finsts] = xaireCompileInstsLoop(insts, 0n, ni, smap, new Array(al_idx(ni)).fill(null), new Array(al_idx(ni)).fill(null));
+    const bobj = [sym("blk"), bn, rps, rinsts, rterm, finsts, fterm, (bpsMap.get(bn) ?? null)];
+    return xaireBuildBlksLoop(fname, tail(blks), al_wrap((bid + 1n)), smap, bidMap, bpsMap, mapPut(bmap, bn, bobj), mapPut(bvec, bid, bobj));
+  }
+}
+
+/** Builds lightweight 8-slot `blk` vectors in `blk-map` for large functions (`> 48` SSA slots) with zero per-instruction pre-pass. */
+// local
+function xaireBuildRawBlksLoop(blks: XaaeAnyList, bmap: XaaeStrMap): XaaeStrMap {
+  if ((blks === null)) {
+    return bmap;
+  } else {
+    const blk = head(blks);
+    const bn = nth(1n, blk);
+    const bobj = [sym("blk"), bn, nth(2n, blk), nth(3n, blk), nth(4n, blk), null, null, null];
+    return xaireBuildRawBlksLoop(tail(blks), mapPut(bmap, bn, bobj));
+  }
+}
+
+/**
+ * Compiles parsed function metadata and block list into a 13-slot `fn` vector: dense `!vec` slots + fast opcodes when
+ * `nregs <= 48`, or lightweight raw `blk` vectors (`nregs = 0`, string-map env) when `nregs > 48` with O(nb) cost.
+ */
+export function xaireCompileFn(fname: string, fparams: XaaeAnyList, rets: XaaeAnyList, blks: XaaeAnyList, entryBname: string, valtypes: XaaeStrMap, attrs: XaaeAnyList): readonly unknown[] {
+  const [sm0, n0] = xaireCollectParamsSlots(fparams, new Map(), 2n);
+  const [smap, nregs] = xaireCollectBlksSlots(blks, sm0, n0);
+  if ((nregs > 48n)) {
+    const bmap = xaireBuildRawBlksLoop(blks, new Map());
+    return [
+      sym("fn"),
+      fname,
+      fparams,
+      rets,
+      bmap,
+      entryBname,
+      valtypes,
+      attrs,
+      (bmap.get(entryBname) ?? null),
+      0n,
+      null,
+      null,
+      null
+    ];
+  } else {
+    const rfparams = xaireResolveParams(fparams, smap, null);
+    const fpslots = xaireParamSlotsVec(rfparams, null);
+    const [bidMap, bpsMap, nb] = xaireIndexBlksLoop(blks, 0n, smap, new Map(), new Map());
+    const [bmap, bvec] = xaireBuildBlksLoop(fname, blks, 0n, smap, bidMap, bpsMap, new Map(), new Array(al_idx(nb)).fill(null));
+    return [
+      sym("fn"),
+      fname,
+      rfparams,
+      rets,
+      bmap,
+      entryBname,
+      valtypes,
+      attrs,
+      (bmap.get(entryBname) ?? null),
+      nregs,
+      smap,
+      fpslots,
+      bvec
+    ];
+  }
+}
+
+/** Lazily compiles a parsed `fn` descriptor on first invocation (`slot 9 == -1`) and caches it in `fmap`. */
+export function xaireEnsureFn(fn: readonly unknown[], fmap: XaaeStrMap): unknown {
+  if ((al_at(fn, 9n) >= 0n)) {
+    return [fn, fmap];
+  } else {
+    const cfn = xaireCompileFn(al_at(fn, 1n), al_at(fn, 2n), al_at(fn, 3n), al_at(fn, 10n), al_at(fn, 5n), al_at(fn, 6n), al_at(fn, 7n));
+    return [cfn, mapPut(fmap, al_at(fn, 1n), cfn)];
+  }
 }
 

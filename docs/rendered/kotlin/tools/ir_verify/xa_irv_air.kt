@@ -660,7 +660,7 @@ fun xavAirParseBlocksLoop(forms: Any?, bid: Long, blks: List<Any?>, b2i: XaiStrI
         }
         else -> {
             val f = forms.first
-            if (!(pairp(f) && xavAirId(f.first) == "block" && xavListLen(f) >= 3L)) {
+            if (!(pairp(f) && xavAirId(f.first) == "block" && pairp(f.second) && pairp(cddr(f)))) {
                 return listOf(null, null, null, null, null, fnName + ": expected (block <name> (<params>...) ...)")
             } else {
                 val bname = xavAirId(nth(1L, f))
@@ -2208,6 +2208,31 @@ fun xavAirBuiltinCloNames(): XaiStrList {
         "u8-vec-set-u56",
         "secret-slot-aead-seal-into",
         "secret-slot-aead-open-into",
+        "u64",
+        "u64->i64",
+        "u64-not",
+        "u64-bswap",
+        "u64+",
+        "u64-",
+        "u64*",
+        "u64-mulhi",
+        "u64-div",
+        "u64-rem",
+        "u64-add-carry",
+        "u64-sub-borrow",
+        "u64-and",
+        "u64-or",
+        "u64-xor",
+        "u64-shl",
+        "u64-shr",
+        "u64-sar",
+        "u64-rotl",
+        "u64-rotr",
+        "u64=",
+        "u64<",
+        "u64<=",
+        "u64>",
+        "u64>=",
         "u8-vec-u16-at",
         "u8-vec-u32-at",
         "u8-vec-u56-at",
@@ -4248,7 +4273,13 @@ fun xavAirItemsPrivilegedP(items: Any?): Boolean {
 
 // Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass.
 fun xavAirVerifyFnForm(fform: Any?, fnEffMap: XaiStrSet, menv: List<Any?>): Any? {
-    if (!(pairp(fform) && xavAirId(fform.first) == "func" && xavListLen(fform) >= 6L)) {
+    if (!(pairp(fform) &&
+        xavAirId(fform.first) == "func" &&
+        pairp(fform.second) &&
+        pairp(cddr(fform)) &&
+        pairp(cddr(fform).second) &&
+        pairp(cddr(cddr(fform))) &&
+        pairp(cddr(cddr(fform)).second))) {
         return Pair(null, "malformed (func ...) form")
     } else {
         val fnName = xavAirId(nth(1L, fform))
@@ -4333,15 +4364,20 @@ fun xavAirVerifyFnForm(fform: Any?, fnEffMap: XaiStrSet, menv: List<Any?>): Any?
                                                 return Pair(null, tyErr)
                                             }
                                             else -> {
-                                                val blkM = xavAirIndexBlksM(blks, emptyMap())
-                                                val eDefd = xavAirP1AddParamPtrs(fparams, emptyMap())
-                                                val in0 = (emptyMap() + (0L to listOf(eDefd, emptyMap(), emptyMap())))
-                                                val p1Steps = xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(valTy))
-                                                val p1Err = xavAirP1WlLoop(listOf(0L), blkM, b2i, fnEffMap, in0, fnName, p1Steps)
-                                                if (p1Err != null) {
-                                                    return Pair(null, p1Err)
-                                                } else {
+                                                val nptrs = xavAirCountPtrVals(valTy)
+                                                if (nptrs == 0L) {
                                                     return Pair(true, "OK")
+                                                } else {
+                                                    val blkM = xavAirIndexBlksM(blks, emptyMap())
+                                                    val eDefd = xavAirP1AddParamPtrs(fparams, emptyMap())
+                                                    val in0 = (emptyMap() + (0L to listOf(eDefd, emptyMap(), emptyMap())))
+                                                    val p1Steps = xavAirP1StepBound(xavListLen(blks), nptrs)
+                                                    val p1Err = xavAirP1WlLoop(listOf(0L), blkM, b2i, fnEffMap, in0, fnName, p1Steps)
+                                                    if (p1Err != null) {
+                                                        return Pair(null, p1Err)
+                                                    } else {
+                                                        return Pair(true, "OK")
+                                                    }
                                                 }
                                             }
                                         }
