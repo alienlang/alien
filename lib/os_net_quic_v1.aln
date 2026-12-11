@@ -33,6 +33,7 @@
     quiccryptoctx-aead-limit quiccryptoctx-rx-ku-epoch quiccryptoctx-tx-ku-epoch
     quiccryptoctx-cur-rx-phase quiccryptoctx-cur-tx-phase
     quiccryptoctx-prev-key-live quiccryptoctx-scrubbed quiccryptoctx-opaque-handle
+    quiccryptoctx-hs-state
     VerifiedCandToken make-verifiedcandtoken verifiedcandtoken-p
     verifiedcandtoken-session-id verifiedcandtoken-gen verifiedcandtoken-prev-rx-epoch
     verifiedcandtoken-next-rx-epoch verifiedcandtoken-next-phase
@@ -183,7 +184,7 @@
   (struct QuicCryptoCtx
     (session-id i64) (gen i64) (suite-id i64) (aead-limit i64)
     (rx-ku-epoch i64) (tx-ku-epoch i64) (cur-rx-phase i64) (cur-tx-phase i64)
-    (prev-key-live bool) (scrubbed bool) (opaque-handle i64))
+    (prev-key-live bool) (scrubbed bool) (opaque-handle i64) (hs-state str))
 
   ;; Linear authenticated token minted ONLY on successful open-1rtt-cand AEAD verification.
   (struct VerifiedCandToken

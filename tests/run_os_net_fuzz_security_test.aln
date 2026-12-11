@@ -140,7 +140,7 @@
 ;; Build an established QUIC v1 client connection with stream 0 opened.
 (def- make-est-quic-conn ((port qv1/QuicCryptoPort)) -> qv1/QuicConn
   (let* ((cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
-                                      0 0 0 0 nil nil 1))
+                                      0 0 0 0 nil nil 1 ""))
          (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "a.test"
                                                    "ALN3DCID" "CLISCID1" 8 cr0)))
          (st0 (qv1/make-quictlsstep "" "" t t t "h3" "" "ALN3DCID" "" 262144 262144 8 8
