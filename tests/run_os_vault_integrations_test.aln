@@ -770,10 +770,22 @@
                           "ALIENKEY_RK1=\"$RK1\" ./build/alien-run --lib-dir lib tools/alienkey.aln restore '" bkf "' '" rd "' --test-kdf\n"
                           "./build/alien-run --lib-dir lib tools/alienkey.aln audit '" rd "' | grep -q 'PASS'\n"
                           "GOT2=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" rd "' 1)\n"
-                          "test \"$GOT2\" = 'SiteSecret#99!'\n"))
+                          "test \"$GOT2\" = 'SiteSecret#99!'\n"
+                          ;; Track R3 CLI parity: edit, Chrome CSV import, delete, and rotate-pass (upgrades to prod Argon2id + scrubs stale slot)!
+                          "ALIENKEY_SECRET='EditedSec#77!' ./build/alien-run --lib-dir lib tools/alienkey.aln edit '" rd "' 1 GitHubEd alice2 https://github.com\n"
+                          "GOT3=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" rd "' 1)\n"
+                          "test \"$GOT3\" = 'EditedSec#77!'\n"
+                          "printf 'name,url,username,password\\nLinear,https://linear.app,eng,LinPass#88!\\n' > '" td "/ch.csv'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln import '" rd "' csv '" td "/ch.csv'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln list '" rd "' | grep -q 'Linear'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln delete '" rd "' 2\n"
+                          "ALIENKEY_NEW_PASS='RotatedCliProd#2026!' ./build/alien-run --lib-dir lib tools/alienkey.aln rotate-pass '" rd "'\n"
+                          "if ./build/alien-run --lib-dir lib tools/alienkey.aln list '" rd "' >/dev/null 2>&1; then exit 94; fi\n"
+                          "ALIENKEY_PASS='RotatedCliProd#2026!' ./build/alien-run --lib-dir lib tools/alienkey.aln list '" rd "' | grep -q 'GitHubEd'\n"
+                          "cmp -s '" rd "/slot0.aosvlt1' '" rd "/slot1.aosvlt1'\n"))
                         (rr (sh/exec-cmd (list "sh" "-c" sh-script) "")))
                    (chk t1 (fx= (at rr 0) 0)
-                        (cat "Track M2+R2 Headless CLI (`tools/alienkey.aln`: 0700/0600 atomic A/B, --force guard, stderr RK1, auth audit) OK"
+                        (cat "Track M2+R2+R3 Headless CLI (`tools/alienkey.aln`: 0700/0600 atomic A/B, edit/delete/import/rotate-pass + stale-slot scrub, stderr RK1, auth audit) OK"
                              (if (fx= (at rr 0) 0) "" (cat " ERR=" (at rr 2))))))))))
     t2))
 
