@@ -145,11 +145,9 @@ fun xaBeWasmFwdDepth(bi: Any?, j: Any?, d: Any?, fx: Any?): Any? {
     }
 }
 
-// Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+// Emit the copy of an edge (sequential direct stores when conflict-free, else parallel stack copy).
 fun xaBeWasmEdgeCopy(bref: Any?, j: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
-    val params = fx["bparams"][j]
-    val r = xaBeWasmEdgePush(xaAirVOpArg2(bref), params, fx, mc, acc)
-    return Pair(xaBeWasmEdgePop(reverse(params), fx, r.first), r.second)
+    return xaBeWasmEdgeCopyOpt(xaAirVOpArg2(bref), fx["bparams"][j], fx, mc, acc)
 }
 
 // Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
@@ -557,7 +555,7 @@ fun xaBeWasmEmitSwitch(args: Any?, bi: Any?, d: Any?, fx: Any?, mc: Any?, acc: A
     return xaBeWasmSwitchArms(scrut, valp, arms, dflt, bi, d, fx, mc, acc)
 }
 
-// Emit each switch arm test, then the default edge.
+// Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge.
 fun xaBeWasmSwitchArms(scrut: Any?, valp: Any?, arms: Any?, dflt: Any?, bi: Any?, d: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     if (arms == null) {
         return xaBeWasmEdge(dflt, bi, d, fx, mc, acc)
@@ -579,8 +577,22 @@ fun xaBeWasmSwitchArms(scrut: Any?, valp: Any?, arms: Any?, dflt: Any?, bi: Any?
                 }
             }
         }
-        val r2 = xaBeWasmEdge(bref, bi, d + 1L, fx, r1.second, xaObjWasmIf(64L, Pair(81L, r1.first)))
-        return xaBeWasmSwitchArms(scrut, valp, arms.second, dflt, bi, d, fx, r2.second, xaObjWasmEnd(r2.first))
+        if (xaBeWasmBrifP(bref, bi, fx) != null) {
+            return xaBeWasmSwitchArms(
+                scrut,
+                valp,
+                arms.second,
+                dflt,
+                bi,
+                d,
+                fx,
+                r1.second,
+                xaBeWasmBrif(bref, bi, d, fx, Pair(81L, r1.first))
+            )
+        } else {
+            val r2 = xaBeWasmEdge(bref, bi, d + 1L, fx, r1.second, xaObjWasmIf(64L, Pair(81L, r1.first)))
+            return xaBeWasmSwitchArms(scrut, valp, arms.second, dflt, bi, d, fx, r2.second, xaObjWasmEnd(r2.first))
+        }
     }
 }
 
@@ -1281,7 +1293,7 @@ fun xaBeWasmEmitInsts(insts: Any?, i: Any?, n: Any?, bi: Any?, fx: Any?, mc: Any
                 return xaBeWasmEmitInsts(insts, i + 1L, n, bi, fx, mc, acc)
             }
             (fx["vpair-pos"][(bi * 4294967296L) + i]) != null -> {
-                val r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, i + 1L), fx, mc, acc)
+                val r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, i + 1L), bi, i, fx, mc, acc)
                 return xaBeWasmEmitInsts(insts, i + 2L, n, bi, fx, r.second, r.first)
             }
             else -> {
