@@ -28,6 +28,7 @@ import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityEvent;
+import android.text.InputType;
 import android.view.inputmethod.EditorInfo;
 import android.widget.CompoundButton;
 import android.widget.EditText;
@@ -1536,6 +1537,43 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_SHEET_DETENT:
                 rec.sheetDetent = value;
+                break;
+            case AmProtocol.PROP_INPUT_TYPE:
+                if (v instanceof EditText) {
+                    EditText et = (EditText) v;
+                    int multi = et.getInputType() & InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+                    int it = (value == AmProtocol.INPUT_EMAIL)
+                        ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+                        : (value == AmProtocol.INPUT_NUMBER)
+                            ? InputType.TYPE_CLASS_NUMBER
+                            : (value == AmProtocol.INPUT_PASSWORD)
+                                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                                : (InputType.TYPE_CLASS_TEXT | multi);
+                    if (et.getInputType() != it) et.setInputType(it);
+                }
+                break;
+            case AmProtocol.PROP_RETURN_KEY:
+                if (v instanceof EditText) {
+                    int ime = (value == AmProtocol.RETURN_DONE) ? EditorInfo.IME_ACTION_DONE
+                            : (value == AmProtocol.RETURN_NEXT) ? EditorInfo.IME_ACTION_NEXT
+                            : (value == AmProtocol.RETURN_SEARCH) ? EditorInfo.IME_ACTION_SEARCH
+                            : (value == AmProtocol.RETURN_SEND) ? EditorInfo.IME_ACTION_SEND
+                            : EditorInfo.IME_ACTION_UNSPECIFIED;
+                    ((EditText) v).setImeOptions(ime);
+                }
+                break;
+            case AmProtocol.PROP_FOCUSED:
+                if (v instanceof EditText) {
+                    if (value != 0) {
+                        if (v.isAttachedToWindow()) {
+                            if (!v.isFocused()) v.requestFocus();
+                        } else {
+                            v.post(() -> { if (v.isAttachedToWindow() && !v.isFocused()) v.requestFocus(); });
+                        }
+                    } else if (v.isFocused()) {
+                        v.clearFocus();
+                    }
+                }
                 break;
             default:
                 break;

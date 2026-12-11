@@ -740,8 +740,72 @@ static void test_live_ui_v1_runtime(void) {
     elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &r);
     need(am_app_step(app, evbuf, elen, &pe, &me) == AM_ERR_OOM, "FULL_RESET > patch_buf_bytes -> AM_ERR_OOM");
 
+    /* Wave 26D: AM_EV_LIFECYCLE (19) encode/decode validation & live singleton delivery to update() */
+    {
+        AmEvRec lc;
+        memset(&lc, 0, sizeof(lc));
+        lc.kind = AM_EV_LIFECYCLE;
+        lc.arg0 = AM_LIFECYCLE_BACKGROUND;
+        lc.arg3_u = app->committed_code_epoch;
+        lc.arg3 = (int32_t)lc.arg3_u;
+        size_t ll = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        AmEvHdr dh;
+        AmEvRec dr[4];
+        need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, ll, &dh, dr, 4) == AM_OK &&
+             dr[0].kind == AM_EV_LIFECYCLE && dr[0].arg0 == AM_LIFECYCLE_BACKGROUND,
+             "AM_EV_LIFECYCLE decode ok under UI_V1");
+        need(am_amev_decode_profile(AM_PROFILE_WAVE3_V1, evbuf, ll, &dh, dr, 4) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE rejected under WAVE3_V1");
+        g_drv.mode = 0;
+        rc = am_app_step(app, evbuf, ll, &pe, &me);
+        need(rc == AM_STATUS_PATCH_PENDING && g_drv.last_ev_kind == AM_EV_LIFECYCLE &&
+             g_drv.last_ev_arg0 == AM_LIFECYCLE_BACKGROUND && am_app_commit(app, pe.pending_token) == AM_OK,
+             "AM_EV_LIFECYCLE delivered live to update()");
+        /* Wrong code_epoch -> AM_ERR_INVALID */
+        lc.arg3_u = app->committed_code_epoch + 99U;
+        lc.arg3 = (int32_t)lc.arg3_u;
+        ll = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        need(am_app_step(app, evbuf, ll, &pe, &me) == AM_ERR_INVALID, "AM_EV_LIFECYCLE wrong code_epoch rejected");
+        /* Out-of-range lifecycle code 5 -> AM_ERR_INVALID */
+        lc.arg0 = 5;
+        lc.arg3_u = app->committed_code_epoch;
+        lc.arg3 = (int32_t)lc.arg3_u;
+        ll = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, ll, &dh, dr, 4) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE code=5 rejected");
+        /* Non-zero target/handler/arg1/aux/str -> AM_ERR_INVALID */
+        lc.arg0 = AM_LIFECYCLE_FOREGROUND;
+        lc.target_node_id = 1U;
+        ll = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, ll, &dh, dr, 4) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE non-zero target rejected");
+        lc.target_node_id = 0U; lc.handler_id = 1U;
+        ll = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, ll, &dh, dr, 4) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE non-zero handler rejected");
+        lc.handler_id = 0U; lc.arg1 = 1; lc.arg1_u = 1U;
+        ll = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, ll, &dh, dr, 4) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE non-zero arg1 rejected");
+        lc.arg1 = 0; lc.arg1_u = 0U; lc.aux_seq = 1U;
+        ll = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, ll, &dh, dr, 4) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE non-zero aux_seq rejected");
+        lc.aux_seq = 0U;
+        /* Multi-record batch containing AM_EV_LIFECYCLE -> AM_ERR_INVALID */
+        {
+            uint8_t mb[256];
+            int mh = am_amev_write_header(mb, sizeof(mb), 0U, app->committed_view_epoch, app->committed_frame_seq, 2U);
+            int m1 = am_amev_write_record(mb + mh, sizeof(mb) - (size_t)mh, &lc);
+            int m2 = am_amev_write_record(mb + mh + m1, sizeof(mb) - (size_t)(mh + m1), &lc);
+            need(mh > 0 && m1 > 0 && m2 > 0 &&
+                 am_app_step(app, mb, (size_t)(mh + m1 + m2), &pe, &me) == AM_ERR_INVALID,
+                 "AM_EV_LIFECYCLE multi-record batch rejected");
+        }
+    }
+
     am_app_destroy(app);
-    puts("[PASS] Live AM_PROFILE_UI_V1 runtime: AM_VIEW_NATIVE, sheet 864 Q4, AM_EFF_NATIVE, silent drop, kind swap, §3.1 OOM guards");
+    puts("[PASS] Live AM_PROFILE_UI_V1 runtime: AM_VIEW_NATIVE, sheet 864 Q4, AM_EFF_NATIVE, silent drop, kind swap, §3.1 OOM guards, AM_EV_LIFECYCLE");
     test_reset_bound_covers_scroll_restore(&vt);
 }
 
