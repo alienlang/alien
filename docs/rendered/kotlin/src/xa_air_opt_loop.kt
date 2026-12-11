@@ -4874,7 +4874,7 @@ fun xaAirOptLoopSelftest(): Any? {
                     xaAirOptLoopStN(m, "lp_pass", "l.ult") == 1L,
                     "loop-bce-shared-exit-check-gone"
                 ),
-                xaAirOptLicmStCheck(xaAirOptLoopStN(m, "lp_lsr", "l.mul") == 1L, "loop-lsr-mul-reduced"),
+                xaAirOptLicmStCheck(xaAirOptLoopStN(m, "lp_lsr", "l.mul") == 0L, "loop-lsr-mul-reduced"),
                 xaAirOptLicmStCheck(xaAirOptLoopStN(m, "lp_lsr", "loop-header") == 1L, "loop-lsr-no-unroll"),
                 xaAirOptLicmStCheck(xaAirOptLoopStN(m, "lp_sqr", "l.mul") == 1L, "loop-lsr-variant-kept"),
                 xaAirOptLicmStCheck(xaAirOptLoopStN(m, "lp_unroll", "loop-header") == 5L, "loop-unroll-4x"),

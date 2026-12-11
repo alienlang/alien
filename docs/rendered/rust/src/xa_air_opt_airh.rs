@@ -3230,7 +3230,7 @@ pub fn xa_air_opt_h_inline_tc_fresh_dsts(frets: Val, i: Val, n: Val, used_names:
 /// `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
 /// pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
 /// extra-insts is nil for non-tailcall terminators.
-pub fn xa_air_opt_h_inline_clone_term_tc(term: Val, post_bname: Val, call_src: Val, inl_subst: Val, bname_map: Val, frets: Val, used_names: Val, cur_vt: Val, cnt: Val) -> Val {
+pub fn xa_air_opt_h_inline_clone_term_tc(term: Val, post_bname: Val, call_src: Val, inl_subst: Val, bname_map: Val, frets: Val, mv_exact_p: Val, used_names: Val, cur_vt: Val, cnt: Val) -> Val {
     let opstr = xa_air_term_op(term).to_string();
     let targs = xa_air_term_args(term);
     let tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src);
@@ -3245,8 +3245,16 @@ pub fn xa_air_opt_h_inline_clone_term_tc(term: Val, post_bname: Val, call_src: V
         ]
     } else if ((opstr == "tailcall") || (opstr == "tailcall.u")) {
         let nargs = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None);
-        let tattrs = xa_air_term_attrs(term);
+        let tattrs0 = xa_air_term_attrs(term);
         let nrets = xa_list_len(frets);
+        let tattrs = if (al_truthy(&(mv_exact_p)) &&
+                (nrets >= 2) &&
+                (xa_air_v_get_attr(tattrs0, "mv-exact")).is_none() &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(tattrs0, "ret-guard")))))) {
+            cons(vec!["mv-exact", true], tattrs0)
+        } else {
+            tattrs0
+        };
         let fr = xa_air_opt_h_inline_tc_fresh_dsts(frets, 0, nrets, used_names, cur_vt, cnt, None, None);
         let ndsts = nth(0, fr);
         let nvars = nth(1, fr);
@@ -3338,7 +3346,7 @@ pub fn xa_air_opt_h_inline_callee_tc_safe_p(blocks: Val, b: Val, nb: Val, caller
 /// Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 /// `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 /// so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-pub fn xa_air_opt_h_inline_clone_blks_rpo_tc(crpo: Val, cblocks: Val, bname_map: Val, post_bname: Val, call_src: Val, callee_frets: Val, used_names: Val, cur_vt: Val, cnt: Val, inl_subst: Val, next_bid: Val, extra_blks_m: Val) -> Val {
+pub fn xa_air_opt_h_inline_clone_blks_rpo_tc(crpo: Val, cblocks: Val, bname_map: Val, post_bname: Val, call_src: Val, callee_frets: Val, mv_exact_p: Val, used_names: Val, cur_vt: Val, cnt: Val, inl_subst: Val, next_bid: Val, extra_blks_m: Val) -> Val {
     if crpo.is_none() {
         vec![used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m]
     } else {
@@ -3353,18 +3361,14 @@ pub fn xa_air_opt_h_inline_clone_blks_rpo_tc(crpo: Val, cblocks: Val, bname_map:
         let nbparams = nth(0, pr);
         let cinsts = xa_air_blk_insts(cblk);
         let cl = xa_air_opt_h_inline_clone_insts(cinsts, 0, cinsts.len(), call_src, nth(1, pr), nth(2, pr), nth(3, pr), nth(4, pr), None);
-        let tr = xa_air_opt_h_inline_clone_term_tc(xa_air_blk_term(cblk), post_bname, call_src, nth(3, cl), bname_map, callee_frets, nth(0, cl), nth(1, cl), nth(2, cl));
+        let tr = xa_air_opt_h_inline_clone_term_tc(xa_air_blk_term(cblk), post_bname, call_src, nth(3, cl), bname_map, callee_frets, mv_exact_p, nth(0, cl), nth(1, cl), nth(2, cl));
         let nterm = nth(0, tr);
         let tc_extra = nth(1, tr);
         let u2 = nth(2, tr);
         let vt2 = nth(3, tr);
         let cnt2 = nth(4, tr);
         let ninsts = xa_air_list_to_vec(reverse((if tc_extra.is_none() { nth(4, cl) } else { cons(head(tc_extra), nth(4, cl)) })));
-        let __th_1 = cblk;
-        let __th_2 = xa_air_blk_attrs(__th_1);
-        let __th_3 = xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, __th_2);
-        let __th_4 = map_put(extra_blks_m, next_bid, __th_3);
-        xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), __th_4)
+        xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, mv_exact_p, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), map_put(extra_blks_m, next_bid, xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, xa_air_blk_attrs(cblk))))
     }
 }
 
@@ -3702,7 +3706,10 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let blks_m1 = (if (cur_bid < orig_nb) { map_put(blks_m, cur_bid, pre_blk) } else { blks_m });
                 let ex1 = (if (cur_bid >= orig_nb) { map_put(extra_blks_m, cur_bid, pre_blk) } else { extra_blks_m });
                 let crpo = head(xa_air_opt_blks_rpo(cblocks, xa_air_fn_blkidx(callee)));
-                let clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), vec![cur_bid, i, cnt]), xa_air_fn_rets(callee), u1, vt1, cnt1, inl_sub1, next_bid, ex1);
+                let clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), vec![cur_bid, i, cnt]), xa_air_fn_rets(callee), (
+                    (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none()) &&
+                    (xa_list_len(dsts) == xa_list_len(xa_air_fn_rets(callee)))
+                ), u1, vt1, cnt1, inl_sub1, next_bid, ex1);
                 let u2 = nth(0, clb);
                 let vt2 = nth(1, clb);
                 let cnt2 = nth(2, clb);

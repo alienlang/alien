@@ -6467,7 +6467,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           "loop-bce-shared-exit-check-gone"
         ),
         xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_lsr", "l.mul") == int64_t{1}),
+          (xa_air_opt_loop_st_n(m, "lp_lsr", "l.mul") == int64_t{0}),
           "loop-lsr-mul-reduced"
         ),
         xa_air_opt_licm_st_check(

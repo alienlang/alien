@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3381,7 +3381,7 @@ fn xa_word_l_unroll_sar_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let blkidx = xa_air_fn_blkidx(fn_);
-    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new());
+    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), map_put(HashMap::new(), 0, 1));
     let lm_m = head(sc);
     if (lm_m.len() == 0) {
         fn_
@@ -3660,7 +3660,7 @@ pub fn xa_word_l_bce_sar_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let blkidx = xa_air_fn_blkidx(fn_);
-    let sc = xa_word_l_bce_scan_blks(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+    let sc = xa_word_l_bce_scan_blks(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new(), HashMap::new(), map_put(HashMap::new(), 0, 1));
     if ((nth(1, sc)).len() == 0) {
         fn_
     } else {
@@ -3892,7 +3892,7 @@ fn xa_word_loop_remat_iv_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let blkidx = xa_air_fn_blkidx(fn_);
-    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new());
+    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), map_put(HashMap::new(), 0, 1));
     let r = xa_word_loop_remat_iv_loop(blocks, 0, nb, blkidx, xa_air_fn_valtbl(fn_), tail(sc), HashMap::new(), None);
     if al_truthy(&(tail(r))) {
         xa_air_opt_rebuild_fn(fn_, xa_air_opt_h_merge_blks(blocks, 0, nb, head(r), None))
@@ -4074,7 +4074,7 @@ fn xa_word_loop_pair_add_k_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let blkidx = xa_air_fn_blkidx(fn_);
-    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new());
+    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), map_put(HashMap::new(), 0, 1));
     let r = xa_word_loop_pair_add_loop(blocks, 0, nb, blkidx, tail(sc), HashMap::new(), None);
     if al_truthy(&(tail(r))) {
         xa_air_opt_rebuild_fn(fn_, xa_air_opt_h_merge_blks(blocks, 0, nb, head(r), None))
@@ -4187,17 +4187,18 @@ fn xa_word_ziv_insts_ref_p(insts: Vec<Val>, i: i64, n: i64, ban_m: Val) -> Val {
 }
 
 /// Locate and extract the pure IV increment sequence `(val.bits i_p)? + (l.add ib step) + (l.fix.word ib_next)`
-/// from latch block `insts`, returning `(list other-insts iv-insts step)` or nil if `i_p`/`ib` has any other use.
+/// from latch block `insts`, returning `(list other-insts iv-insts step ban-m)` or nil if `i_p`/`ib` has any other use
+/// or `inext` is not defined by the matched `l.fix.word`.
 // local
-fn xa_word_ziv_split_latch(insts: Vec<Val>, i: i64, n: i64, ip: Val, ib: Val, inext: Val, rem_v: Val, add_v: Val, step: Val, oth: Val, ivs: Val) -> Val {
+fn xa_word_ziv_split_latch(insts: Vec<Val>, i: i64, n: i64, ip: Val, ib: Val, inext: Val, rem_v: Val, add_v: Val, step: Val, seen_fix: Val, oth: Val, ivs: Val) -> Val {
     if (i >= n) {
-        if (numberp(step) && (step > 0) && (!add_v.is_none()) && pairp(ivs)) {
-            let ban = map_put(map_put(map_put((if rem_v.is_none() { HashMap::new() } else { map_put(HashMap::new(), rem_v, true) }), ip, true), ib, true), add_v, true);
+        if (al_truthy(&(seen_fix)) && numberp(step) && (step > 0) && (!add_v.is_none()) && pairp(ivs)) {
+            let ban = map_put(map_put(map_put(map_put((if rem_v.is_none() { HashMap::new() } else { map_put(HashMap::new(), rem_v, true) }), ip, true), ib, true), add_v, true), inext, true);
             let ov = xa_air_list_to_vec(reverse(oth));
-            if al_truthy(&(xa_word_ziv_insts_ref_p(ov, 0, ov.len(), map_put(ban, inext, true)))) {
+            if al_truthy(&(xa_word_ziv_insts_ref_p(ov, 0, ov.len(), ban))) {
                 None
             } else {
-                vec![ov, reverse(ivs), step]
+                vec![ov, reverse(ivs), step, ban]
             }
         } else {
             None
@@ -4215,7 +4216,7 @@ fn xa_word_ziv_split_latch(insts: Vec<Val>, i: i64, n: i64, ip: Val, ib: Val, in
             tail(as_).is_none() &&
             al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
             (xa_air_v_op_arg1(head(as_)) == ip)) {
-            xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, dn, add_v, step, oth, cons(ins, ivs))
+            xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, dn, add_v, step, seen_fix, oth, cons(ins, ivs))
         } else if ((op == "l.add") &&
             (!dn.is_none()) &&
             add_v.is_none() &&
@@ -4226,11 +4227,12 @@ fn xa_word_ziv_split_latch(insts: Vec<Val>, i: i64, n: i64, ip: Val, ib: Val, in
             al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))) {
             let st = xa_air_v_op_arg1(nth(1, as_));
             if (numberp(st) && (!f64p(st)) && (st >= 8) && (st <= 1048576) && ((st & 7) == 0)) {
-                xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, rem_v, dn, st, oth, cons(ins, ivs))
+                xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, rem_v, dn, st, seen_fix, oth, cons(ins, ivs))
             } else {
                 None
             }
-        } else if ((op == "l.fix.word") &&
+        } else if ((!al_truthy(&(seen_fix))) &&
+            (op == "l.fix.word") &&
             (dn == inext) &&
             (!add_v.is_none()) &&
             pairp(as_) &&
@@ -4238,9 +4240,9 @@ fn xa_word_ziv_split_latch(insts: Vec<Val>, i: i64, n: i64, ip: Val, ib: Val, in
             al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
             (xa_air_v_op_arg1(head(as_)) == add_v) &&
             al_truthy(&(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "tag0")))) {
-            xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, rem_v, add_v, step, oth, cons(ins, ivs))
+            xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, rem_v, add_v, step, true, oth, cons(ins, ivs))
         } else {
-            xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, rem_v, add_v, step, cons(ins, oth), ivs)
+            xa_word_ziv_split_latch(insts, al_wrap((i + 1)), n, ip, ib, inext, rem_v, add_v, step, seen_fix, cons(ins, oth), ivs)
         }
     }
 }
@@ -4543,7 +4545,8 @@ fn xa_word_loop_zero_iv_try(blocks: Vec<Val>, nb: i64, hbid: i64, blkidx: Val, v
     let hnm = xa_air_blk_name(hblk);
     let hi = xa_air_blk_insts(hblk);
     let ht = xa_air_blk_term(hblk);
-    if (!((in_cnt.get(hbid) == 2) &&
+    if (!((hbid > 0) &&
+        (in_cnt.get(hbid) == 2) &&
         (hi.len() == 2) &&
         (!ht.is_none()) &&
         (xa_air_term_op(ht).to_string() == "br") &&
@@ -4622,13 +4625,12 @@ fn xa_word_loop_zero_iv_try(blocks: Vec<Val>, nb: i64, hbid: i64, blkidx: Val, v
                             None
                         } else {
                             let inext = xa_air_v_op_arg1(next_op);
-                            let sp = xa_word_ziv_split_latch(xa_air_blk_insts(lblk), 0, xa_air_blk_insts(lblk).len(), ip, ib, inext, None, None, 0, None, None);
+                            let sp = xa_word_ziv_split_latch(xa_air_blk_insts(lblk), 0, xa_air_blk_insts(lblk).len(), ip, ib, inext, None, None, 0, None, None, None);
                             let skip_m = map_put(map_put(HashMap::new(), hbid, true), lbid, true);
-                            let ban_m = map_put(map_put(HashMap::new(), ip, true), ib, true);
                             if (sp.is_none() ||
-                                al_truthy(&(xa_word_ziv_other_ref_p(blocks, 0, nb, skip_m, ban_m))) ||
+                                al_truthy(&(xa_word_ziv_other_ref_p(blocks, 0, nb, skip_m, nth(3, sp)))) ||
                                 al_truthy(&(xa_word_ziv_ops_ref_p(xa_air_v_op_arg2(fref), map_put(HashMap::new(), ib, true)))) ||
-                                al_truthy(&(xa_word_ziv_ops_ref_p(xa_word_ziv_list_set(largs, pidx, vec![sym("imm-i"), 0], None), map_put(ban_m, inext, true))))) {
+                                al_truthy(&(xa_word_ziv_ops_ref_p(xa_word_ziv_list_set(largs, pidx, vec![sym("imm-i"), 0], None), nth(3, sp))))) {
                                 None
                             } else {
                                 xa_word_loop_zero_iv_build(blocks, nb, hbid, pbid, lbid, hblk, pblk, lblk, ip, pidx, c0, lim, d1, i0, i1, ta, tref, fref, pargs, sp, valtbl, blkidx, bm, extra, used)
@@ -4663,7 +4665,7 @@ fn xa_word_loop_zero_iv_fn(fn_: Val) -> Val {
     let nb = blocks.len();
     let blkidx = xa_air_fn_blkidx(fn_);
     let valtbl = xa_air_fn_valtbl(fn_);
-    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new());
+    let sc = xa_word_l_unroll_scan_lm(blocks, 0, nb, blkidx, HashMap::new(), map_put(HashMap::new(), 0, 1));
     let fc = xa_word_ziv_fix_consts(blocks, 0, nb, HashMap::new());
     let r = xa_word_loop_zero_iv_scan(blocks, 0, nb, blkidx, valtbl, tail(sc), fc, HashMap::new(), None, HashMap::new());
     if (head(r).len() == 0) {
@@ -4687,5 +4689,51 @@ pub fn xa_word_loop_post_opt(fn_: Val) -> Val {
     } else {
         fn_
     }
+}
+
+/// Helper for `xa-word-loop-post-selftest`: parse one single-function AIR-L module, run `fn-op`, and return printed IR.
+// local
+fn xa_word_loop_st_run(src: Val, use_bce: Val) -> Val {
+    let pr = xa_air_parse_str(src);
+    if (!al_truthy(&(head(pr)))) {
+        ""
+    } else {
+        let fn0 = head(xa_air_mod_funcs(tail(pr)));
+        let out = (if al_truthy(&(use_bce)) { xa_word_l_bce_sar_fn(fn0) } else { xa_word_loop_post_opt(fn0) });
+        xa_air_print_fn(out)
+    }
+}
+
+/// Soundness self-test for zero-IV, unroll/BCE sar folding (`in-cnt[0] = 1`, `seen-fix`, `largs` ban) and `mv-exact`
+/// tailcall-inlining propagation; wired into `xa-air-opt-selftest`.
+pub fn xa_word_loop_post_selftest() -> Val {
+    let z1 = xa_word_loop_st_run("(air-module m (func f ((i val (fix)) (m i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((i val (fix)) (m i64)) (= (ib i64) (l.val.bits i)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (m2 i64) (l.add m (i 1))) (jump entry inext m2))\n                  (block done () (= (c2 b1) (l.eq m (i 0))) (br c2 pre retblk))\n                  (block pre () (= (z val) (h.const (i 0)) (facts fix)) (jump entry z (i 1)))\n                  (block retblk () (ret m))))", None);
+    let z2 = xa_word_loop_st_run("(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t)) (jump hdr inext ib2))\n                  (block done () (ret k))))", None);
+    let z3 = xa_word_loop_st_run("(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (= (c1 val) (h.const (i 10)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (jump hdr c1 ib2))\n                  (block done () (ret k))))", None);
+    let zp = xa_word_loop_st_run("(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 1)))\n                  (block hdr ((ip val (fix)) (acc i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (acc2 i64) (l.add acc (i 13))) (jump hdr inext acc2))\n                  (block done () (ret acc))))", None);
+    let u1 = xa_word_loop_st_run("(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (lv i64) (l.sub lim (i 16))) (= (c b1) (l.lt x lv)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (= (g b1) (l.lt lv lim)) (br g (entry lim d) (done2 d)))\n                  (block done () (ret (i 0))) (block done2 ((r i64)) (ret r))))", None);
+    let b1 = xa_word_loop_st_run("(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (c b1) (l.lt x lim)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (jump entry lim d))\n                  (block done () (= (lc i64) (l.add lim (i 16))) (= (g b1) (l.gt lc lim)) (br g (entry lim x) retblk))\n                  (block retblk () (ret x))))", true);
+    let mp = xa_air_parse_str("(air-module m\n                  (func g ((x val)) -> (val val) (attrs noinline (effects div))\n                    (block entry ((x val)) (= (c val) (h.const (i 1))) (ret x c)))\n                  (func mid ((x val)) -> (val val) (attrs (effects div))\n                    (block entry ((x val)) (= (k b1) (h.null? x)) (br k fast slow))\n                    (block fast () (= (c val) (h.const (i 2))) (ret x c))\n                    (block slow () (tailcall (sym g) x)))\n                  (func top ((x val)) -> (val) (attrs (effects div))\n                    (block entry ((x val)) (= ((a val) (b val)) (call (sym mid) x) (attr mv-exact t)) (ret b))))");
+    let mo = (if al_truthy(&(head(mp))) { xa_air_opt_h_mod(tail(mp)) } else { cons(None, None) });
+    let mt = (if al_truthy(&(head(mo))) { xa_air_print_fn(nth(2, xa_air_mod_funcs(tail(mo)))) } else { "" });
+    (
+        (string_find(z1, "(l.lt ib (i 80))", 0) >= 0) &&
+        (
+            (string_find(z2, "(l.lt ib (i 80))", 0) >= 0) &&
+            (
+                (string_find(z3, "(l.lt ib (i 80))", 0) >= 0) &&
+                (
+                    (string_find(zp, "(l.lt ib (i 0))", 0) >= 0) &&
+                    (
+                        (string_find(u1, "(l.sar x16 (i 3))", 0) >= 0) &&
+                        (
+                            (string_find(b1, "(l.sar x16 (i 3))", 0) >= 0) &&
+                            ((string_find(mt, "(call (sym g)", 0) >= 0) && (string_find(mt, "(attr mv-exact t)", 0) >= 0))
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 

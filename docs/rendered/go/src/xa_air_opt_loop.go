@@ -5172,7 +5172,7 @@ func xaAirOptLoopSelftest() any {
 					(xaAirOptLoopStN(m, "lp_pass", "l.ult") == 1),
 					"loop-bce-shared-exit-check-gone",
 				),
-				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_lsr", "l.mul") == 1), "loop-lsr-mul-reduced"),
+				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_lsr", "l.mul") == 0), "loop-lsr-mul-reduced"),
 				xaAirOptLicmStCheck(
 					(xaAirOptLoopStN(m, "lp_lsr", alSym("loop-header")) == 1),
 					"loop-lsr-no-unroll",

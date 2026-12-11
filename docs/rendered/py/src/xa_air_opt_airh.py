@@ -2956,7 +2956,7 @@ def xa_air_opt_h_inline_tc_fresh_dsts(frets, i, n, used_names, cur_vt, cnt, dsts
 # `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
 # pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
 # extra-insts is nil for non-tailcall terminators.
-def xa_air_opt_h_inline_clone_term_tc(term, post_bname, call_src, inl_subst, bname_map, frets, used_names, cur_vt, cnt):
+def xa_air_opt_h_inline_clone_term_tc(term, post_bname, call_src, inl_subst, bname_map, frets, mv_exact_p, used_names, cur_vt, cnt):
     opstr = str(xa_air_term_op(term))
     targs = xa_air_term_args(term)
     tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src)
@@ -2971,8 +2971,16 @@ def xa_air_opt_h_inline_clone_term_tc(term, post_bname, call_src, inl_subst, bna
         ]
     elif (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
         nargs = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None)
-        tattrs = xa_air_term_attrs(term)
+        tattrs0 = xa_air_term_attrs(term)
         nrets = xa_list_len(frets)
+        tattrs = (
+            cons(["mv-exact", True], tattrs0)
+            if (al_truthy(mv_exact_p) and
+                (nrets >= 2) and
+                (xa_air_v_get_attr(tattrs0, "mv-exact") is None) and
+                (not al_truthy(xa_air_v_has_attr_p(tattrs0, "ret-guard"))))
+            else tattrs0
+        )
         fr = xa_air_opt_h_inline_tc_fresh_dsts(frets, 0, nrets, used_names, cur_vt, cnt, None, None)
         ndsts = nth(0, fr)
         nvars = nth(1, fr)
@@ -3056,7 +3064,7 @@ def xa_air_opt_h_inline_callee_tc_safe_p(blocks, b, nb, caller_name):
 # Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 # `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 # so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, call_src, callee_frets, used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m):
+def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, call_src, callee_frets, mv_exact_p, used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m):
     if (crpo is None):
         return [used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m]
     else:
@@ -3071,18 +3079,14 @@ def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, 
         nbparams = nth(0, pr)
         cinsts = xa_air_blk_insts(cblk)
         cl = xa_air_opt_h_inline_clone_insts(cinsts, 0, al_len(cinsts), call_src, nth(1, pr), nth(2, pr), nth(3, pr), nth(4, pr), None)
-        tr = xa_air_opt_h_inline_clone_term_tc(xa_air_blk_term(cblk), post_bname, call_src, nth(3, cl), bname_map, callee_frets, nth(0, cl), nth(1, cl), nth(2, cl))
+        tr = xa_air_opt_h_inline_clone_term_tc(xa_air_blk_term(cblk), post_bname, call_src, nth(3, cl), bname_map, callee_frets, mv_exact_p, nth(0, cl), nth(1, cl), nth(2, cl))
         nterm = nth(0, tr)
         tc_extra = nth(1, tr)
         u2 = nth(2, tr)
         vt2 = nth(3, tr)
         cnt2 = nth(4, tr)
         ninsts = xa_air_list_to_vec(reverse((nth(4, cl) if (tc_extra is None) else cons(head(tc_extra), nth(4, cl)))))
-        __th_1 = cblk
-        __th_2 = xa_air_blk_attrs(__th_1)
-        __th_3 = xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, __th_2)
-        __th_4 = map_put(extra_blks_m, next_bid, __th_3)
-        return xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), __th_4)
+        return xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, mv_exact_p, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), map_put(extra_blks_m, next_bid, xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, xa_air_blk_attrs(cblk))))
 
 # Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
 def xa_air_opt_h_op_proven_fix_p(opnd, valtbl):
@@ -3381,7 +3385,10 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, f
                 blks_m1 = (map_put(blks_m, cur_bid, pre_blk) if (cur_bid < orig_nb) else blks_m)
                 ex1 = (map_put(extra_blks_m, cur_bid, pre_blk) if (cur_bid >= orig_nb) else extra_blks_m)
                 crpo = head(xa_air_opt_blks_rpo(cblocks, xa_air_fn_blkidx(callee)))
-                clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), [cur_bid, i, cnt]), xa_air_fn_rets(callee), u1, vt1, cnt1, inl_sub1, next_bid, ex1)
+                clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), [cur_bid, i, cnt]), xa_air_fn_rets(callee), (
+                    al_bool((not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact") is None))) and
+                    al_bool(al_num_eq(xa_list_len(dsts), xa_list_len(xa_air_fn_rets(callee))))
+                ), u1, vt1, cnt1, inl_sub1, next_bid, ex1)
                 u2 = nth(0, clb)
                 vt2 = nth(1, clb)
                 cnt2 = nth(2, clb)

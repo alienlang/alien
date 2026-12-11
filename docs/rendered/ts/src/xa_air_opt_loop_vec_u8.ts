@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3347,7 +3347,7 @@ function xaWordLUnrollSarFn(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   const blkidx = xaAirFnBlkidx(fn);
-  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), new Map());
+  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), mapPut(new Map(), 0n, 1n));
   const lmM = head(sc);
   if ((al_len(lmM) === 0n)) {
     return fn;
@@ -3622,7 +3622,7 @@ export function xaWordLBceSarFn(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   const blkidx = xaAirFnBlkidx(fn);
-  const sc = xaWordLBceScanBlks(blocks, 0n, nb, blkidx, new Map(), new Map(), new Map(), new Map());
+  const sc = xaWordLBceScanBlks(blocks, 0n, nb, blkidx, new Map(), new Map(), new Map(), mapPut(new Map(), 0n, 1n));
   if ((al_len(nth(1n, sc)) === 0n)) {
     return fn;
   } else {
@@ -3858,7 +3858,7 @@ function xaWordLoopRematIvFn(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   const blkidx = xaAirFnBlkidx(fn);
-  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), new Map());
+  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), mapPut(new Map(), 0n, 1n));
   const r = xaWordLoopRematIvLoop(blocks, 0n, nb, blkidx, xaAirFnValtbl(fn), tail(sc), new Map(), null);
   if (al_truthy(tail(r))) {
     return xaAirOptRebuildFn(fn, xaAirOptHMergeBlks(blocks, 0n, nb, head(r), null));
@@ -4038,7 +4038,7 @@ function xaWordLoopPairAddKFn(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   const blkidx = xaAirFnBlkidx(fn);
-  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), new Map());
+  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), mapPut(new Map(), 0n, 1n));
   const r = xaWordLoopPairAddLoop(blocks, 0n, nb, blkidx, tail(sc), new Map(), null);
   if (al_truthy(tail(r))) {
     return xaAirOptRebuildFn(fn, xaAirOptHMergeBlks(blocks, 0n, nb, head(r), null));
@@ -4152,18 +4152,19 @@ function xaWordZivInstsRefP(insts: readonly unknown[], i: bigint, n: bigint, ban
 
 /**
  * Locate and extract the pure IV increment sequence `(val.bits i_p)? + (l.add ib step) + (l.fix.word ib_next)`
- * from latch block `insts`, returning `(list other-insts iv-insts step)` or nil if `i_p`/`ib` has any other use.
+ * from latch block `insts`, returning `(list other-insts iv-insts step ban-m)` or nil if `i_p`/`ib` has any other use
+ * or `inext` is not defined by the matched `l.fix.word`.
  */
 // local
-function xaWordZivSplitLatch(insts: readonly unknown[], i: bigint, n: bigint, ip: unknown, ib: unknown, inext: unknown, remV: unknown, addV: unknown, step: unknown, oth: unknown, ivs: unknown): unknown {
+function xaWordZivSplitLatch(insts: readonly unknown[], i: bigint, n: bigint, ip: unknown, ib: unknown, inext: unknown, remV: unknown, addV: unknown, step: unknown, seenFix: unknown, oth: unknown, ivs: unknown): unknown {
   if ((i >= n)) {
-    if ((numberp(step) && (step > 0n) && (!(addV === null)) && pairp(ivs))) {
-      const ban = mapPut(mapPut(mapPut(((remV === null) ? new Map() : mapPut(new Map(), remV, true)), ip, true), ib, true), addV, true);
+    if ((al_truthy(seenFix) && numberp(step) && (step > 0n) && (!(addV === null)) && pairp(ivs))) {
+      const ban = mapPut(mapPut(mapPut(mapPut(((remV === null) ? new Map() : mapPut(new Map(), remV, true)), ip, true), ib, true), addV, true), inext, true);
       const ov = xaAirListToVec(reverse(oth));
-      if (al_truthy(xaWordZivInstsRefP(ov, 0n, al_len(ov), mapPut(ban, inext, true)))) {
+      if (al_truthy(xaWordZivInstsRefP(ov, 0n, al_len(ov), ban))) {
         return null;
       } else {
-        return [ov, reverse(ivs), step];
+        return [ov, reverse(ivs), step, ban];
       }
     } else {
       return null;
@@ -4181,7 +4182,7 @@ function xaWordZivSplitLatch(insts: readonly unknown[], i: bigint, n: bigint, ip
       (tail(as) === null) &&
       al_eq(xaAirVOpTag(head(as)), sym("var")) &&
       al_equal(xaAirVOpArg1(head(as)), ip))) {
-      return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, dn, addV, step, oth, cons(ins, ivs));
+      return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, dn, addV, step, seenFix, oth, cons(ins, ivs));
     } else if ((al_equal(op, "l.add") &&
       (!(dn === null)) &&
       (addV === null) &&
@@ -4192,11 +4193,12 @@ function xaWordZivSplitLatch(insts: readonly unknown[], i: bigint, n: bigint, ip
       al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")))) {
       const st = xaAirVOpArg1(nth(1n, as));
       if ((numberp(st) && (!f64p(st)) && (st >= 8n) && (st <= 1048576n) && ((st & 7n) === 0n))) {
-        return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, remV, dn, st, oth, cons(ins, ivs));
+        return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, remV, dn, st, seenFix, oth, cons(ins, ivs));
       } else {
         return null;
       }
-    } else if ((al_equal(op, "l.fix.word") &&
+    } else if (((!al_truthy(seenFix)) &&
+      al_equal(op, "l.fix.word") &&
       al_equal(dn, inext) &&
       (!(addV === null)) &&
       pairp(as) &&
@@ -4204,9 +4206,9 @@ function xaWordZivSplitLatch(insts: readonly unknown[], i: bigint, n: bigint, ip
       al_eq(xaAirVOpTag(head(as)), sym("var")) &&
       al_equal(xaAirVOpArg1(head(as)), addV) &&
       al_truthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0")))) {
-      return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, remV, addV, step, oth, cons(ins, ivs));
+      return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, remV, addV, step, true, oth, cons(ins, ivs));
     } else {
-      return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, remV, addV, step, cons(ins, oth), ivs);
+      return xaWordZivSplitLatch(insts, al_wrap((i + 1n)), n, ip, ib, inext, remV, addV, step, seenFix, cons(ins, oth), ivs);
     }
   }
 }
@@ -4474,7 +4476,8 @@ function xaWordLoopZeroIvTry(blocks: readonly unknown[], nb: bigint, hbid: bigin
   const hnm = xaAirBlkName(hblk);
   const hi = xaAirBlkInsts(hblk);
   const ht = xaAirBlkTerm(hblk);
-  if ((!(al_equal((inCnt.get(hbid) ?? null), 2n) &&
+  if ((!((hbid > 0n) &&
+    al_equal((inCnt.get(hbid) ?? null), 2n) &&
     (al_len(hi) === 2n) &&
     (!(ht === null)) &&
     al_equal(al_str(xaAirTermOp(ht)), "br") &&
@@ -4549,13 +4552,12 @@ function xaWordLoopZeroIvTry(blocks: readonly unknown[], nb: bigint, hbid: bigin
               return null;
             } else {
               const inext = xaAirVOpArg1(nextOp);
-              const sp = xaWordZivSplitLatch(xaAirBlkInsts(lblk), 0n, al_len(xaAirBlkInsts(lblk)), ip, ib, inext, null, null, 0n, null, null);
+              const sp = xaWordZivSplitLatch(xaAirBlkInsts(lblk), 0n, al_len(xaAirBlkInsts(lblk)), ip, ib, inext, null, null, 0n, null, null, null);
               const skipM = mapPut(mapPut(new Map(), hbid, true), lbid, true);
-              const banM = mapPut(mapPut(new Map(), ip, true), ib, true);
               if (((sp === null) ||
-                al_truthy(xaWordZivOtherRefP(blocks, 0n, nb, skipM, banM)) ||
+                al_truthy(xaWordZivOtherRefP(blocks, 0n, nb, skipM, nth(3n, sp))) ||
                 al_truthy(xaWordZivOpsRefP(xaAirVOpArg2(fref), mapPut(new Map(), ib, true))) ||
-                al_truthy(xaWordZivOpsRefP(xaWordZivListSet(largs, pidx, [sym("imm-i"), 0n], null), mapPut(banM, inext, true))))) {
+                al_truthy(xaWordZivOpsRefP(xaWordZivListSet(largs, pidx, [sym("imm-i"), 0n], null), nth(3n, sp))))) {
                 return null;
               } else {
                 return xaWordLoopZeroIvBuild(blocks, nb, hbid, pbid, lbid, hblk, pblk, lblk, ip, pidx, c0, lim, d1, i0, i1, ta, tref, fref, pargs, sp, valtbl, blkidx, bm, extra, used);
@@ -4590,7 +4592,7 @@ function xaWordLoopZeroIvFn(fn: unknown): unknown {
   const nb = al_len(blocks);
   const blkidx = xaAirFnBlkidx(fn);
   const valtbl = xaAirFnValtbl(fn);
-  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), new Map());
+  const sc = xaWordLUnrollScanLm(blocks, 0n, nb, blkidx, new Map(), mapPut(new Map(), 0n, 1n));
   const fc = xaWordZivFixConsts(blocks, 0n, nb, new Map());
   const r = xaWordLoopZeroIvScan(blocks, 0n, nb, blkidx, valtbl, tail(sc), fc, new Map(), null, new Map());
   if ((al_len(head(r)) === 0n)) {
@@ -4614,5 +4616,56 @@ export function xaWordLoopPostOpt(fn: unknown): unknown {
   } else {
     return fn;
   }
+}
+
+/** Helper for `xa-word-loop-post-selftest`: parse one single-function AIR-L module, run `fn-op`, and return printed IR. */
+// local
+function xaWordLoopStRun(src: unknown, useBce: unknown): unknown {
+  const pr = xaAirParseStr(src);
+  if ((!al_truthy(head(pr)))) {
+    return "";
+  } else {
+    const fn0 = head(xaAirModFuncs(tail(pr)));
+    const out = (al_truthy(useBce) ? xaWordLBceSarFn(fn0) : xaWordLoopPostOpt(fn0));
+    return xaAirPrintFn(out);
+  }
+}
+
+/**
+ * Soundness self-test for zero-IV, unroll/BCE sar folding (`in-cnt[0] = 1`, `seen-fix`, `largs` ban) and `mv-exact`
+ * tailcall-inlining propagation; wired into `xa-air-opt-selftest`.
+ */
+export function xaWordLoopPostSelftest(): unknown {
+  const z1 = xaWordLoopStRun("(air-module m (func f ((i val (fix)) (m i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((i val (fix)) (m i64)) (= (ib i64) (l.val.bits i)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (m2 i64) (l.add m (i 1))) (jump entry inext m2))\n                  (block done () (= (c2 b1) (l.eq m (i 0))) (br c2 pre retblk))\n                  (block pre () (= (z val) (h.const (i 0)) (facts fix)) (jump entry z (i 1)))\n                  (block retblk () (ret m))))", null);
+  const z2 = xaWordLoopStRun("(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t)) (jump hdr inext ib2))\n                  (block done () (ret k))))", null);
+  const z3 = xaWordLoopStRun("(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (= (c1 val) (h.const (i 10)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (jump hdr c1 ib2))\n                  (block done () (ret k))))", null);
+  const zp = xaWordLoopStRun("(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 1)))\n                  (block hdr ((ip val (fix)) (acc i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (acc2 i64) (l.add acc (i 13))) (jump hdr inext acc2))\n                  (block done () (ret acc))))", null);
+  const u1 = xaWordLoopStRun("(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (lv i64) (l.sub lim (i 16))) (= (c b1) (l.lt x lv)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (= (g b1) (l.lt lv lim)) (br g (entry lim d) (done2 d)))\n                  (block done () (ret (i 0))) (block done2 ((r i64)) (ret r))))", null);
+  const b1 = xaWordLoopStRun("(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (c b1) (l.lt x lim)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (jump entry lim d))\n                  (block done () (= (lc i64) (l.add lim (i 16))) (= (g b1) (l.gt lc lim)) (br g (entry lim x) retblk))\n                  (block retblk () (ret x))))", true);
+  const mp = xaAirParseStr("(air-module m\n                  (func g ((x val)) -> (val val) (attrs noinline (effects div))\n                    (block entry ((x val)) (= (c val) (h.const (i 1))) (ret x c)))\n                  (func mid ((x val)) -> (val val) (attrs (effects div))\n                    (block entry ((x val)) (= (k b1) (h.null? x)) (br k fast slow))\n                    (block fast () (= (c val) (h.const (i 2))) (ret x c))\n                    (block slow () (tailcall (sym g) x)))\n                  (func top ((x val)) -> (val) (attrs (effects div))\n                    (block entry ((x val)) (= ((a val) (b val)) (call (sym mid) x) (attr mv-exact t)) (ret b))))");
+  const mo = (al_truthy(head(mp)) ? xaAirOptHMod(tail(mp)) : cons(null, null));
+  const mt = (al_truthy(head(mo)) ? xaAirPrintFn(nth(2n, xaAirModFuncs(tail(mo)))) : "");
+  return (
+    al_bool((stringFind(z1, "(l.lt ib (i 80))", 0n) >= 0n)) &&
+    (
+      al_bool((stringFind(z2, "(l.lt ib (i 80))", 0n) >= 0n)) &&
+      (
+        al_bool((stringFind(z3, "(l.lt ib (i 80))", 0n) >= 0n)) &&
+        (
+          al_bool((stringFind(zp, "(l.lt ib (i 0))", 0n) >= 0n)) &&
+          (
+            al_bool((stringFind(u1, "(l.sar x16 (i 3))", 0n) >= 0n)) &&
+            (
+              al_bool((stringFind(b1, "(l.sar x16 (i 3))", 0n) >= 0n)) &&
+              (
+                al_bool((stringFind(mt, "(call (sym g)", 0n) >= 0n)) &&
+                al_bool((stringFind(mt, "(attr mv-exact t)", 0n) >= 0n))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
