@@ -138,7 +138,7 @@
     "xa_comp_mod_mir.aln"
     "xa_comp_mod_tramp.aln"
     "xa_comp_mod_m4b.aln" "xa_comp_mod_m4b_b.aln"
-    "xa_comp_mod_obj.aln"
+    "xa_comp_mod_obj.aln" "xa_comp_mod_freestanding.aln"
     "xa_comp_modscope.aln"
     "xa_comp_word.aln"
     "xa_comp_aead_x64.aln" "xa_comp_aead_simd_x64.aln"
