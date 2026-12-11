@@ -206,7 +206,11 @@
     (check "finalize handler alt-svc replaced when server alt-svc on"
       (equal (rh (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "Alt-Svc" "h3=\":1\"") "h3=\":2\"") "alt-svc")
         "h3=\":2\""))
-    27))
+    (check "finalize CRLF server alt-svc -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 200 "x") "h3=\":443\"; ma=60\r\nX-Evil: 1")) 500))
+    (check "finalize leading SP server alt-svc -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 200 "x") " h3=\":443\"")) 500))
+    29))
 
 ;; Wave-4: the pure admission gate rejects host/authority disagreement and content-length/body disagreement
 ;; (RFC 9114 4.1.2, 4.3.1), keeping parity with what acr_h3 already enforces on the wire.

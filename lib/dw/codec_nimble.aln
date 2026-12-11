@@ -253,12 +253,16 @@
 
   ;; Encode unsigned i64-vec vals with fixed bit-width w in [1..32] into LSB-first packed bytes.
   (def dw-nimble-bitpack-encode ((vals i64-vec) (w i64)) -> (res/Result str s/DwErr)
-    (if (or (fx< w 1) (fx> w 32))
-      (res/Err (s/DwErrInvalidArg "nimble: bitpack width must be in 1..32"))
-      (let* ((n (i64-vec-len vals))
-             (nb (fxshr (fx+ (fx* n w) 7) 3))
-             (lim (fxshl 1 w)))
-        (bitpack-enc-lp vals 0 n w 0 lim nb (u8-vec-make nb 0)))))
+    (let ((n (i64-vec-len vals)))
+      (cond
+        ((or (fx< w 1) (fx> w 32))
+         (res/Err (s/DwErrInvalidArg "nimble: bitpack width must be in 1..32")))
+        ((fx> n (NIMBLE-MAX-ELEMS))
+         (res/Err (s/DwErrInvalidArg "nimble: bitpack element count exceeds maximum")))
+        (t
+         (let ((nb (fxshr (fx+ (fx* n w) 7) 3))
+               (lim (fxshl 1 w)))
+           (bitpack-enc-lp vals 0 n w 0 lim nb (u8-vec-make nb 0)))))))
 
   ;; Unpack one unsigned value of width rem bits starting at bit-pos from byte string bs[base..).
   (def- bitpack-read-val ((bs str) (base i64) (bit-pos i64) (rem i64) (shift i64) (acc i64)) -> i64
