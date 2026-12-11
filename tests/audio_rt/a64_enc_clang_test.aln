@@ -706,7 +706,7 @@
       (progn (print "[SKIP] a64_enc_clang_test (macho): clang not found") 0)
       (let* ((r1 (check-one-macho-plat cc tdir "arm64-apple-macos11.0" (om/PLAT-MACOS) nil "macos"))
              (r2 (if (fx>= r1 0) (check-one-macho-plat cc tdir "arm64-apple-ios12.0" (om/PLAT-IOS) nil "ios") -1))
-             (r3 (if (fx>= r2 0) (check-one-macho-plat cc tdir "arm64-apple-ios14.0-simulator" (om/PLAT-IOSSIM) (om/encode-minos 14 0 0) "iossim") -1)))
+             (r3 (if (fx>= r2 0) (check-one-macho-plat cc tdir "arm64-apple-ios14.0-simulator" (om/PLAT-IOSSIM) nil "iossim") -1)))
         (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0))
           1
           (let ((ok-plats (s/join-nonempty

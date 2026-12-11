@@ -391,7 +391,7 @@
          (neg-frsq (match (om/emit-macho64-reloc (om/PLAT-MACOS) frsq-code "" 16 nil nil) ((res/Err _) t) (_ nil))))
     (and (chk-plat (om/PLAT-MACOS) (om/MINOS-MACOS-11))
          (chk-plat (om/PLAT-IOS) (om/MINOS-IOS-12))
-         (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-12))
+         (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-14))
          neg-plat neg-al neg-dup-rel neg-loc-txt neg-ovl neg-no0 neg-oob-pair neg-xatom neg-svc neg-frsq)))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.

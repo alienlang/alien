@@ -682,14 +682,15 @@
       (cat p1 p2 p3)))
 
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects
-  ;; (Android ELF64 + macOS/iOS/iOS-Sim Mach-O with optional `minos-opt` override), header, and standalone Lean 4 cert.
-  (def build-a64-bundle-minos ((p sc/Program) (model-text str) (minos-opt (? i64))) -> (res/Result A64Bundle str)
+  ;; (Android ELF64 + macOS/iOS/iOS-Sim Mach-O with optional per-platform `minos` overrides), header, and Lean 4 cert.
+  (def build-a64-bundle-minos ((p sc/Program) (model-text str)
+                               (minos-mac (? i64)) (minos-ios (? i64)) (minos-sim (? i64))) -> (res/Result A64Bundle str)
     (let* ((k (sc/program-kernel p))
            (vs (sc/program-violations p))
            (mvs (cert/cert-source-violations model-text))
-           (m-mac (if (null minos-opt) (om/default-minos (om/PLAT-MACOS)) minos-opt))
-           (m-ios (if (null minos-opt) (om/default-minos (om/PLAT-IOS)) minos-opt))
-           (m-sim (if (null minos-opt) (om/default-minos (om/PLAT-IOSSIM)) minos-opt)))
+           (m-mac (if (null minos-mac) (om/default-minos (om/PLAT-MACOS)) minos-mac))
+           (m-ios (if (null minos-ios) (om/default-minos (om/PLAT-IOS)) minos-ios))
+           (m-sim (if (null minos-sim) (om/default-minos (om/PLAT-IOSSIM)) minos-sim)))
       (cond
         ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
         ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
@@ -719,9 +720,9 @@
                          (t (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim))))))))))))))))
 
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects
-  ;; using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 12.0`).
+  ;; using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 14.0`).
   (def build-a64-bundle ((p sc/Program) (model-text str)) -> (res/Result A64Bundle str)
-    (build-a64-bundle-minos p model-text nil))
+    (build-a64-bundle-minos p model-text nil nil nil))
 
   ;; Emit header, certificate, and SHA-256 manifest for already-audited direct AArch64 objects.
   (def- finish-a64-bundle ((p sc/Program) (model-text str) (b-elf str) (b-mac str)
