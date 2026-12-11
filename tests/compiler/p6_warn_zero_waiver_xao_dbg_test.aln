@@ -359,6 +359,128 @@
                  (cat (nth 2 r-bss) (cadr r-bss-lo) (nth 2 r-bss-lo)))))
       (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
 
+;; Verify Deliverable 2d: quasiquote `',sym, match nullary ctor, case datums, par-let, and recv-match analysis.
+(def- test-warnings-audit ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-qq (cat tmp "/w_qq.aln"))
+         (f-mat (cat tmp "/w_mat.aln"))
+         (f-cas (cat tmp "/w_cas.aln"))
+         (f-pl (cat tmp "/w_pl.aln"))
+         (f-rm (cat tmp "/w_rm.aln"))
+         (out (cat tmp "/w_aud_out")))
+    (bytes-write-file
+      (cat "(defmacro mk-pair (v) (let ((sym v)) `(list ',sym 1)))\n"
+           "(def main () -> i64 (let ((p (mk-pair hello))) (len p)))\n")
+      f-qq 384)
+    (bytes-write-file
+      (cat "(data MyOpt None (Some i64))\n"
+           "(def main () -> i64\n"
+           "  (let ((none 42) (o (None)))\n"
+           "    (match o (None none) ((Some x) x))))\n")
+      f-mat 384)
+    (bytes-write-file
+      (cat "(def main () -> i64\n"
+           "  (let ((foo 99))\n"
+           "    (case 'bar ((foo) 1) (else 2))))\n")
+      f-cas 384)
+    (bytes-write-file
+      (cat "(def main () -> i64 (par-let ((a 1) (b 2)) a))\n")
+      f-pl 384)
+    (bytes-write-file
+      (cat "(def main () -> i64 !actors\n"
+           "  (let ((x 1))\n"
+           "    (if nil (recv-match ((vec 'ping x) (+ x 1))) 42)))\n")
+      f-rm 384)
+    (let* ((r-qq (run-alien f-qq out (list "--warn=unused" "-Werror")))
+           (r-mat (run-alien f-mat out (list "--warn=unused" "-Werror")))
+           (r-cas (run-alien f-cas out (list "--warn=unused" "--diag-format=plain")))
+           (r-pl (run-alien f-pl out (list "--warn=unused" "--diag-format=plain")))
+           (r-rm (run-alien f-rm out (list "--warn=unused" "--diag-format=plain")))
+           (f0 (report (and (fx= (at r-qq 0) 0) (not (has-sub (at r-qq 2) "warning[")))
+                 "warn: quasiquote ',sym unquote does not false-positive under -Werror" (at r-qq 2)))
+           (f1 (report (and (fx= (at r-mat 0) 0) (not (has-sub (at r-mat 2) "warning[")))
+                 "warn: match nullary ADT ctor does not shadow outer binding" (at r-mat 2)))
+           (f2 (report (and (fx= (at r-cas 0) 0) (has-sub (at r-cas 2) "unused variable 'foo' in let"))
+                 "warn: case quoted datum does not mask unused variable" (at r-cas 2)))
+           (f3 (report (and (fx= (at r-pl 0) 0) (has-sub (at r-pl 2) "unused variable 'b' in par-let"))
+                 "warn: par-let reports unused binding" (at r-pl 2)))
+           (f4 (report (and (fx= (at r-rm 0) 0) (has-sub (at r-rm 2) "unused variable 'x' in let"))
+                 "warn: recv-match pattern binding does not mask unused outer var" (at r-rm 2))))
+      (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
+
+;; Verify Deliverable 2e: exact line:col after multiline string, untyped 2nd-param shadow, and post-type unused import.
+(def- test-warnings-locs-audit ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-ms (cat tmp "/w_mstr.aln"))
+         (f-sh (cat tmp "/w_sh2.aln"))
+         (f-im (cat tmp "/w_imp2.aln"))
+         (out (cat tmp "/w_loc_out")))
+    (bytes-write-file
+      (cat "(def main () -> i64\n"
+           "  (let ((s \"line1\nline2\") (dead 1))\n"
+           "    (len s)))\n")
+      f-ms 384)
+    (bytes-write-file
+      (cat "(def caller () (target-fn 1 2))\n"
+           "(def target-fn (a x)\n"
+           "  (let ((x (+ a x))) x))\n"
+           "(def later-fn ()\n"
+           "  (let ((x 10)) x))\n"
+           "(def main () (+ (caller) (later-fn)))\n")
+      f-sh 384)
+    (bytes-write-file
+      (cat "(def helper ((s str)) -> i64 (len s))\n"
+           "(import str :as unused_s)\n"
+           "(def main () -> i64 (helper \"hi\"))\n")
+      f-im 384)
+    (let* ((r-ms (run-alien f-ms out (list "--warn=unused" "--diag-format=plain")))
+           (r-sh (run-alien f-sh out (list "--warn=shadow" "--diag-format=plain")))
+           (r-im (run-alien f-im out (list "--warn=unused" "--diag-format=plain")))
+           (f0 (report (and (fx= (at r-ms 0) 0) (has-sub (at r-ms 2) ":3:10: warning[unused]:"))
+                 "warn: multiline string preserves exact line:col (3:10) for following binding" (at r-ms 2)))
+           (f1 (report (and (fx= (at r-sh 0) 0) (has-sub (at r-sh 2) ":3:10: warning[shadow]:"))
+                 "warn: untyped 2nd-param shadow locates inside target-fn (3:10, not later-fn)" (at r-sh 2)))
+           (f2 (report (and (fx= (at r-im 0) 0) (has-sub (at r-im 2) ":2:9: warning[unused]:"))
+                 "warn: unused import locates at (import ...) (2:9, not earlier type str)" (at r-im 2))))
+      (fx+ f0 (fx+ f1 f2)))))
+
+;; Verify Deliverable 3d: alien-link -g post-delimiter flags (--verify-ir, --fp-contract=fast, --acr, a64 LSE/dotprod) and ctrl rejection.
+(def- test-alien-link-dbg-flags ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((f-one (cat tmp "/dbg_flags.aln"))
+         (man (cat tmp "/dbg_flags.manifest"))
+         (cdir (cat tmp "/al_dbg_flags_cache"))
+         (o-vir (cat tmp "/al_dbg_vir.elf"))
+         (o-fpc (cat tmp "/al_dbg_fpc.elf"))
+         (o-acr (cat tmp "/al_dbg_acr.elf"))
+         (o-a64 (cat tmp "/al_dbg_a64.elf"))
+         (o-bad (cat tmp "/al_dbg_ctrl.elf")))
+    (bytes-write-file "(def main () -> i64 42)\n" f-one 384)
+    (bytes-write-file (cat f-one "\n") man 384)
+    (let* ((r-vir (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-vir
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir "-g" "--verify-ir") ""))
+           (run-vir (if (fx= (car r-vir) 0) (sys-exec (list o-vir "--call" "main") "") (list 1 "" "")))
+           (r-fpc (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-fpc
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir "-g" "--fp-contract=fast") ""))
+           (run-fpc (if (fx= (car r-fpc) 0) (sys-exec (list o-fpc "--call" "main") "") (list 1 "" "")))
+           (r-acr (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-acr
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir "-g" "--acr" "--verify-ir") ""))
+           (run-acr (if (fx= (car r-acr) 0) (sys-exec (list o-acr "--call" "main") "") (list 1 "" "")))
+           (r-a64 (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-a64
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                  "--target" "aarch64-linux" "-g" "--a64-lse" "--a64-dotprod") ""))
+           (r-ctrl (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-bad
+                                   "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                   "-g" "--debug-prefix-map" "a=b\nc") ""))
+           (f0 (report (and (fx= (car r-vir) 0) (fx= (car run-vir) 0) (has-sub (cadr run-vir) "42"))
+                 "alien-link -g: --verify-ir forwards after -- and executes (42)" (cat (cadr r-vir) (nth 2 r-vir))))
+           (f1 (report (and (fx= (car r-fpc) 0) (fx= (car run-fpc) 0) (has-sub (cadr run-fpc) "42"))
+                 "alien-link -g: --fp-contract=fast forwards after -- and executes (42)" (cat (cadr r-fpc) (nth 2 r-fpc))))
+           (f2 (report (and (fx= (car r-acr) 0) (fx= (car run-acr) 0) (has-sub (cadr run-acr) "42"))
+                 "alien-link -g: --acr --verify-ir builds and executes (42)" (cat (cadr r-acr) (nth 2 r-acr))))
+           (f3 (report (and (fx= (car r-a64) 0) (fx> (len (file-sha o-a64)) 0))
+                 "alien-link -g: aarch64-linux --a64-lse --a64-dotprod builds cleanly" (cat (cadr r-a64) (nth 2 r-a64))))
+           (f4 (report (and (not (fx= (car r-ctrl) 0)) (has-sub (cat (cadr r-ctrl) (nth 2 r-ctrl)) "control characters"))
+                 "alien-link -g: rejects control characters in --debug-prefix-map" (cat (cadr r-ctrl) (nth 2 r-ctrl)))))
+      (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
+
 ;; Run all Phase 6 Track 4 verification suites and return total failure count.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "p6t4_test"
@@ -367,10 +489,13 @@
              (f1 (test-warnings-core tmp))
              (f2 (test-warnings-formats tmp))
              (f2c (test-warnings-edge-cases tmp))
+             (f2d (test-warnings-audit tmp))
+             (f2e (test-warnings-locs-audit tmp))
              (f3 (test-xao-dbg-cache tmp))
              (f3c (test-alien-link-dbg-cli tmp))
+             (f3d (test-alien-link-dbg-flags tmp))
              (f4 (test-xao-dbg-gdb tmp))
-             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f3 (fx+ f3c f4))))))))
+             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f3 (fx+ f3c (fx+ f3d f4)))))))))))
         (if (fx= fails 0)
           (progn (print "ALL P6 TRACK 4 CHECKS PASSED!") 0)
           (progn (print (cat "P6 TRACK 4 FAILED: " (str fails) " check(s)")) 1))))))
