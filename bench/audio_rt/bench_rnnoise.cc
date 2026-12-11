@@ -58,9 +58,10 @@ struct Stats {
 };
 
 static Stats calc_stats(std::vector<double> v) {
-  std::sort(v.begin(), v.end());
+  Stats s = {0.0, 0.0, 0.0, 0.0};
   size_t n = v.size();
-  Stats s;
+  if (n == 0u) return s;
+  std::sort(v.begin(), v.end());
   s.med = v[n / 2];
   s.p99 = v[(size_t)(n * 99 / 100)];
   s.max_v = v[n - 1];
@@ -115,7 +116,12 @@ int main(void) {
   for (int i = 0; i < kWarmup; i++) {
     int off = (i % kCorpusFrames) * kFrame;
     const float* ins_a[1] = { &in_norm[off] };
-    adsp_w8b_neural_ns_process(slab, ins_a, outs_a, (uint32_t)kFrame);
+    if (adsp_w8b_neural_ns_process(slab, ins_a, outs_a, (uint32_t)kFrame) != 0) {
+      fprintf(stderr, "[FAIL] bench_rnnoise: warmup process failed\n");
+      rnnoise_destroy(rn);
+      free(slab);
+      return 1;
+    }
     rnnoise_process_frame(rn, out_c, &in_s16[off]);
   }
 
@@ -128,8 +134,14 @@ int main(void) {
       int off = (i % kCorpusFrames) * kFrame;
       const float* ins_a[1] = { &in_norm[off] };
       double t0 = now_us();
-      adsp_w8b_neural_ns_process(slab, ins_a, outs_a, (uint32_t)kFrame);
+      int32_t rc = adsp_w8b_neural_ns_process(slab, ins_a, outs_a, (uint32_t)kFrame);
       double t1 = now_us();
+      if (rc != 0) {
+        fprintf(stderr, "[FAIL] bench_rnnoise: timed process failed (%d)\n", rc);
+        rnnoise_destroy(rn);
+        free(slab);
+        return 1;
+      }
       t_alien.push_back(t1 - t0);
       sink += out_a[0];
     }
@@ -145,11 +157,13 @@ int main(void) {
 
   Stats sa = calc_stats(t_alien);
   Stats sc = calc_stats(t_c);
+  double a_med = sa.med > 1e-9 ? sa.med : 1e-9;
+  double c_med = sc.med > 1e-9 ? sc.med : 1e-9;
   printf("BENCH_RNNOISE alien_us_med=%.2f alien_us_p99=%.2f alien_us_iqr=%.2f alien_rtf=%.1fx "
          "c_us_med=%.2f c_us_p99=%.2f c_us_iqr=%.2f c_rtf=%.1fx speedup=%.2fx slab_bytes=%u\n",
-         sa.med, sa.p99, sa.iqr, 10000.0 / sa.med,
-         sc.med, sc.p99, sc.iqr, 10000.0 / sc.med,
-         sc.med / sa.med, adsp_w8b_neural_ns_slab_bytes());
+         sa.med, sa.p99, sa.iqr, 10000.0 / a_med,
+         sc.med, sc.p99, sc.iqr, 10000.0 / c_med,
+         sc.med / a_med, adsp_w8b_neural_ns_slab_bytes());
 
   (void)sink;
   rnnoise_destroy(rn);

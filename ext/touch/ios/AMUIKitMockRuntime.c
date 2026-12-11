@@ -167,7 +167,7 @@ static int i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   if (rc)
     return rc;
   AmMockView *v = find(m, id);
-  if (!v || !am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p))
+  if (!v || p > AM_PROP_FOCUSED || !am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p))
     return AM_ERR_INVALID;
   v->props[p] = x;
   if (p == AM_PROP_BG_RGBA)
@@ -228,7 +228,7 @@ static int unset(void *c, uint32_t id, uint16_t p) {
     v->placeholder_len = 0;
   else if (p == AM_PROP_NATIVE_CONFIG)
     v->native_config_len = 0;
-  else if (am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p)) {
+  else if (p <= AM_PROP_FOCUSED && am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p)) {
     v->props[p] = am_prop_i32_default(p);
     if (p == AM_PROP_BG_RGBA)
       v->bg_rgba = v->props[p];
