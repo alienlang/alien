@@ -2840,6 +2840,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             env,
             wd,
             180
+        ),
+        xrtCmdJob(
+            "lib-cold-attach-syscall",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nil),
+            env,
+            wd,
+            180
         )
     ]
 }
