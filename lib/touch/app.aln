@@ -962,7 +962,7 @@
               (cnt1 (if is-ll (fx+ cnt 1) cnt))
               (f1 (if is-ll (res/Some mn) found))
               (kids (rec/mountednode-children mn)))
-         (if (or (> cnt1 1) (null kids) is-ll)
+         (if (or (> cnt1 1) (null kids))
            (cons cnt1 f1)
            (find-sole-lazy-kids kids cnt1 f1))))))
 
