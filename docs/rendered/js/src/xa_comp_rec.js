@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 267 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5065,9 +5065,24 @@ function xaAirOptLFnsPreLoop(fns, acc) {
   }
 }
 
-/** Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes. */
+/** Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA. */
+// local
+function xaAirWproofLCheckPreIpa(fns, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    return xaAirWproofLCheckPreIpa(tail(fns), cons(((xaAirWproofCallsOf(fn) === null) ? fn : xaAirWproofLCheck(fn)), acc));
+  }
+}
+
+/**
+ * Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+ * before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
+ */
 function xaAirPtwPostFnsData(fns, modData) {
-  const fns1 = xaAirIpaLenRangeLMod(fns, modData);
+  const fns0 = xaAirWproofLCheckPreIpa(fns, null);
+  const fns1 = xaAirIpaLenRangeLMod(fns0, modData);
   const fns2 = xaAirIpaSvnmPromoteX64(fns1);
   return xaAirPtwPostFns(fns2, null);
 }

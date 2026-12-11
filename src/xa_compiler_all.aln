@@ -19821,6 +19821,79 @@
     (and (pairp ps) (null (xa-air-v-param-facts (nth 0 ps))) (equal (xa-air-v-param-facts (nth 1 ps)) (list (list "len-of" "a")))
          (eq (xa-air-wproof-peer-drop d) d))))
 
+;; Self-test helper: verify AIR-L len/range IPA (call + tailcall), AIR-H plist IPA, x86-64 sv-nomv promotion,
+;; and KD constant seeding all propagate W13-C worker (`__air_u_*`) call sites into their checked fallback partners.
+(def xa-air-wproof-ipa-st-p ()
+  (let* ((lr-src (cat "(air-module st_wp_lr\n"
+                      "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n"
+                      "      (= (o val) (h.const (i 1)) (facts fix)) (= (r0 val) (call (sym __air_u_f) z))\n"
+                      "      (= (r1 val) (call (sym f) o)) (ret r1))))"))
+         (tc-src (cat "(air-module st_wp_tc\n"
+                      "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n"
+                      "      (= (o val) (h.const (i 2)) (facts fix)) (= (r1 val) (call (sym f) o))\n"
+                      "      (tailcall (sym __air_u_f) z))))"))
+         (pl-src (cat "(air-module st_wp_pl\n"
+                      "  (func f ((x val)) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((x val)) (ret x)))\n"
+                      "  (func __air_u_f ((x val)) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((x val)) (ret x)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (n val) (h.const (i 42)) (facts fix))\n"
+                      "      (= (e val) (h.const nil) (facts (tag 7))) (= (r0 val) (call (sym __air_u_f) n))\n"
+                      "      (= (r1 val) (call (sym f) e)) (ret r1))))"))
+         (sv-src (cat "(air-module st_wp_sv\n"
+                      "  (func f ((x val)) -> (val) (attrs (effects read write alloc))\n"
+                      "    (block entry ((x val)) (= (r val) (call.rt (sym rt_b_apply) x x)) (ret r)))\n"
+                      "  (func __air_u_f ((x val)) -> (val)\n"
+                      "    (block entry ((x val)) (ret x)))\n"
+                      "  (func caller ((x val)) -> (val) (attrs (ipa-owner main))\n"
+                      "    (block entry ((x val)) (= (r val) (call (sym __air_u_f) x)) (ret r))))"))
+         (kd-src (cat "(air-module st_wp_kd\n"
+                      "  (func f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func __air_u_f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n"
+                      "  (func main ((k val)) -> (val) (attrs entry)\n"
+                      "    (block entry ((k val)) (= (a val) (h.const (i -5)) (facts fix))\n"
+                      "      (= (b val) (h.const (i 10)) (facts fix)) (= (r0 val) (call (sym __air_u_f) a))\n"
+                      "      (= (r1 val) (call (sym f) b)) (ret r1))))"))
+         (lr-p (xa-air-parse-str lr-src))
+         (tc-p (xa-air-parse-str tc-src))
+         (pl-p (xa-air-parse-str pl-src))
+         (sv-p (xa-air-parse-str sv-src))
+         (kd-p (xa-air-parse-str kd-src))
+         (lr-fns (if (xa-air-err-p lr-p) nil (xa-air-ipa-len-range-l-mod (xa-air-mod-funcs (cdr lr-p)) nil)))
+         (tc-fns (if (xa-air-err-p tc-p) nil (xa-air-ipa-len-range-l-mod (xa-air-mod-funcs (cdr tc-p)) nil)))
+         (pl-fns (if (xa-air-err-p pl-p) nil (xa-air-ipa-plist-mod (xa-air-mod-funcs (cdr pl-p)) (map))))
+         (sv-fns0 (if (xa-air-err-p sv-p) nil (xa-air-mod-funcs (cdr sv-p))))
+         (sv-c0 (if (and (pairp sv-fns0) (pairp (cdr sv-fns0)) (pairp (cddr sv-fns0))) (nth 2 sv-fns0) nil))
+         (sv-c1 (if (null sv-c0) nil
+                  (xa-air-mk-fn (xa-air-fn-name sv-c0) (xa-air-fn-params sv-c0) (xa-air-fn-rets sv-c0)
+                    (xa-air-fn-effects sv-c0) (xa-air-fn-caps sv-c0) (xa-air-fn-blocks sv-c0)
+                    (xa-air-fn-valtbl sv-c0) (xa-air-fn-valord sv-c0) (xa-air-fn-blkidx sv-c0)
+                    (cons "sv-nomv-a64" (xa-air-fn-attrs sv-c0)))))
+         (sv-fns (if (null sv-c1) nil (xa-air-ipa-svnm-promote-x64 (list (nth 0 sv-fns0) (nth 1 sv-fns0) sv-c1))))
+         (kd-sr (if (xa-air-err-p kd-p) nil (xa-air-opt-kd-collect-seeds (xa-air-mod-funcs (cdr kd-p)) nil)))
+         (lr-r (if (pairp lr-fns) (xa-air-opt-kb-param-rng (xa-air-v-param-facts (car (xa-air-fn-params (car lr-fns))))) nil))
+         (tc-r (if (pairp tc-fns) (xa-air-opt-kb-param-rng (xa-air-v-param-facts (car (xa-air-fn-params (car tc-fns))))) nil))
+         (pl-fs (if (pairp pl-fns) (xa-air-v-param-facts (car (xa-air-fn-params (car pl-fns)))) nil))
+         (sv-ok (and (pairp sv-fns) (pairp (cddr sv-fns))
+                     (not (xa-air-v-has-attr-p (xa-air-fn-attrs (nth 2 sv-fns)) "sv-nomv"))))
+         (kd-tup (if (pairp kd-sr) (get (cdr kd-sr) "f") nil))
+         (kd-ok (and (pairp kd-tup) (pairp (car kd-tup)) (<= (car (car kd-tup)) -40))))
+    (and (pairp lr-r) (<= (car lr-r) 0) (>= (cdr lr-r) 1)
+         (pairp tc-r) (<= (car tc-r) 0) (>= (cdr tc-r) 2)
+         (null pl-fs)
+         sv-ok kd-ok)))
+
 
 ;;; xa_air_verify.aln: AIR structure, instruction typing, effects/caps, and verifier entry points (Stage-0)
 
@@ -154694,12 +154767,16 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (xa-air-ipa2-scan-data r (xa-air-ipa2-scan-names (list (nth 2 x)) esc-m)))
         (t (xa-air-ipa2-scan-data (cons (car x) (cons (cdr x) r)) esc-m))))))
 
-;; Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped.
+;; Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped.
 (def- xa-air-ipa2-esc-ops (ops esc-m)
   (if (null ops) esc-m
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
       (cond
-        ((eq tg 'imm-sym) (xa-air-ipa2-esc-ops (cdr ops) (put esc-m (str (nth 1 op)) t)))
+        ((eq tg 'imm-sym)
+         (let* ((s (str (nth 1 op)))
+                (pt (xa-air-wproof-partner s))
+                (e1 (put esc-m s t)))
+           (xa-air-ipa2-esc-ops (cdr ops) (if (null pt) e1 (put e1 pt t)))))
         ((eq tg 'blk-ref) (xa-air-ipa2-esc-ops (xa-append-fast (nth 2 op) (cdr ops)) esc-m))
         ((eq tg 'sw-arm) (xa-air-ipa2-esc-ops (cons (nth 2 op) (cdr ops)) esc-m))
         (t (xa-air-ipa2-esc-ops (cdr ops) esc-m))))))
@@ -154825,6 +154902,17 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (if (and was (not ok)) (del m k) m)
         (or chg (and was (not ok)))))))
 
+;; Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner.
+(def- xa-air-ipa-pl-check-site (tgt args cands lm nppl chg)
+  (let* ((cfn (get cands tgt))
+         (pr1 (if (null cfn) (cons nppl chg)
+                (xa-air-ipa-pl-check-args args (cat tgt ":") 0 (xa-list-len (xa-air-fn-params cfn)) lm nppl chg)))
+         (pt (xa-air-wproof-partner tgt))
+         (pfn (if (null pt) nil (get cands pt))))
+    (if (null pfn)
+      pr1
+      (xa-air-ipa-pl-check-args args (cat pt ":") 0 (xa-list-len (xa-air-fn-params pfn)) lm (car pr1) (cdr pr1)))))
+
 ;; Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`.
 (def- xa-air-ipa-pl-insts (insts (i i64) (n i64) cands rpl lm nppl chg)
   (if (fx>= i n) (list lm nppl chg)
@@ -154838,9 +154926,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                          (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
            (tgt (if is-call (str (xa-air-v-op-arg1 (car args))) nil))
            (cfn (if (null tgt) nil (get cands tgt)))
-           (pr (if (null cfn) (cons nppl chg)
-                 (xa-air-ipa-pl-check-args (cdr args) (cat tgt ":") 0
-                   (xa-list-len (xa-air-fn-params cfn)) lm nppl chg)))
+           (pr (if (null tgt) (cons nppl chg)
+                 (xa-air-ipa-pl-check-site tgt (cdr args) cands lm nppl chg)))
            (is-pl (cond
                     ((not one) nil)
                     ((and (equal op "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-nil)) t)
@@ -154896,9 +154983,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                      (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)))
          (tgt (if is-tc (str (xa-air-v-op-arg1 (car targs))) nil))
          (cfn (if (null tgt) nil (get cands tgt)))
-         (tc-pr (if (null cfn) (cons np2 ch2)
-                  (xa-air-ipa-pl-check-args (cdr targs) (cat tgt ":") 0
-                    (xa-list-len (xa-air-fn-params cfn)) lm1 np2 ch2)))
+         (tc-pr (if (null tgt) (cons np2 ch2)
+                  (xa-air-ipa-pl-check-site tgt (cdr targs) cands lm1 np2 ch2)))
          (was-r (not (null (get nrpl nm))))
          (bad-r (and was-r
                      (cond
@@ -155274,6 +155360,19 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (if r-chg (put nprng k new-r) nprng)
         widen-p (or chg l-chg r-chg)))))
 
+;; Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+;; later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+(def- xa-air-ipa-lr-merge-site (tgt args cands lm vrm nplen nprng widen-p chg)
+  (let* ((cfn (get cands tgt))
+         (mr1 (if (null cfn) (list nplen nprng chg)
+                (xa-air-ipa-lr-merge-call tgt nil args (xa-air-fn-params cfn) 0 lm vrm nplen nprng widen-p chg)))
+         (pt (xa-air-wproof-partner tgt))
+         (pfn (if (null pt) nil (get cands pt))))
+    (if (null pfn)
+      mr1
+      (xa-air-ipa-lr-merge-call pt nil args (xa-air-fn-params pfn) 0 lm vrm
+        (nth 0 mr1) (nth 1 mr1) widen-p (nth 2 mr1)))))
+
 ;; Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
 (def- xa-air-ipa-lr-insts (insts (i i64) (n i64) valtbl cands rlen-m lm rm vrm vbits-m addk-m cmp-m nplen nprng widen-p chg)
   (if (fx>= i n) (list lm rm vrm vbits-m addk-m cmp-m nplen nprng chg)
@@ -155285,8 +155384,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                          (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
            (tgt (if is-call (str (xa-air-v-op-arg1 (car args))) nil))
            (cfn (if (null tgt) nil (get cands tgt)))
-           (mr (if (null cfn) (list nplen nprng chg)
-                 (xa-air-ipa-lr-merge-call tgt nil (cdr args) (xa-air-fn-params cfn) 0 lm vrm nplen nprng widen-p chg)))
+           (mr (if (null tgt) (list nplen nprng chg)
+                 (xa-air-ipa-lr-merge-site tgt (cdr args) cands lm vrm nplen nprng widen-p chg)))
            (lm1 (cond
                   ((not one) lm)
                   ((and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
@@ -155500,8 +155599,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         ((and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
          (let* ((tgt (str (xa-air-v-op-arg1 (car targs))))
                 (cfn (get cands tgt))
-                (mr (if (null cfn) (list np1 npr1 ch1)
-                      (xa-air-ipa-lr-merge-call tgt nil (cdr targs) (xa-air-fn-params cfn) 0 lm1 vrm1 np1 npr1 widen-p ch1)))
+                (mr (xa-air-ipa-lr-merge-site tgt (cdr targs) cands lm1 vrm1 np1 npr1 widen-p ch1))
                 (old-rl (get nrlen nm))
                 (new-rl (if (has cands nm)
                           (xa-air-ipa-lr-len-meet old-rl (if (null cfn) 'bot (get rlen tgt)))
@@ -155733,6 +155831,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (equal rtn "rt_prim_oob") (equal rtn "rt_err_i32_rng") (equal rtn "rt_err_u8_rng")
       (equal rtn "rt_err_type") (equal rtn "rt_err_pair") (equal rtn "rt_w1d_vec_writable")))
 
+;; Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`.
+(def- xa-air-ipa-svnm-add-dep (tgt deps)
+  (let ((pt (xa-air-wproof-partner tgt)))
+    (if (null pt) (cons tgt deps) (cons pt (cons tgt deps)))))
+
 ;; Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
 ;; non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
 (def- xa-air-ipa-svnm-x64-insts (insts (i i64) (n i64) deps)
@@ -155741,7 +155844,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (cond
         ((or (equal op "call") (equal op "call.u"))
          (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-           (xa-air-ipa-svnm-x64-insts insts (fx+ i 1) n (cons (str (xa-air-v-op-arg1 (car args))) deps))
+           (xa-air-ipa-svnm-x64-insts insts (fx+ i 1) n
+             (xa-air-ipa-svnm-add-dep (str (xa-air-v-op-arg1 (car args))) deps))
            'bad))
         ((equal op "call.rt")
          (let ((rtn (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
@@ -155768,7 +155872,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                  ((eq d1 'bad) 'bad)
                  ((or (equal top "tailcall") (equal top "tailcall.u"))
                   (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
-                    (cons (str (xa-air-v-op-arg1 (car targs))) d1) 'bad))
+                    (xa-air-ipa-svnm-add-dep (str (xa-air-v-op-arg1 (car targs))) d1) 'bad))
                  ((and (equal top "ret") (fx<= (xa-list-len targs) 1)) d1)
                  ((or (equal top "jump") (equal top "br") (equal top "switch")
                       (equal top "trap") (equal top "unreachable")) d1)
@@ -182205,12 +182309,16 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (cb-set (xa-air-l-cb-fn-set (xa-obj-cb-fn-names (xa-ffi-collect-callbacks cmod) nil) (map))))
     (xa-air-l-tag-mod-locals-loop fns locals exports expc-m cb-set tfn nil)))
 
-;; Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+;; Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped.
 (def- xa-air-opt-kd-mark-esc-ops (stk esc-m)
   (if (null stk) esc-m
     (let* ((a (car stk)) (r (cdr stk)) (tg (xa-air-v-op-tag a)))
       (cond
-        ((eq tg 'imm-sym) (xa-air-opt-kd-mark-esc-ops r (put esc-m (str (xa-air-v-op-arg1 a)) t)))
+        ((eq tg 'imm-sym)
+         (let* ((s (str (xa-air-v-op-arg1 a)))
+                (pt (xa-air-wproof-partner s))
+                (e1 (put esc-m s t)))
+           (xa-air-opt-kd-mark-esc-ops r (if (null pt) e1 (put e1 pt t)))))
         ((eq tg 'blk-ref) (xa-air-opt-kd-mark-esc-ops (xa-append-fast (xa-air-v-op-arg2 a) r) esc-m))
         ((eq tg 'sw-arm) (xa-air-opt-kd-mark-esc-ops (cons (nth 2 a) r) esc-m))
         (t (xa-air-opt-kd-mark-esc-ops r esc-m))))))
@@ -182268,12 +182376,18 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                 (cons (if (< (car x) (car y)) (car x) (car y)) (if (> (cdr x) (cdr y)) (cdr x) (cdr y))))))
       (xa-air-opt-kd-join-tuples (cdr a) (cdr b) (cons j acc)))))
 
-;; Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
-(def- xa-air-opt-kd-add-seed (tgt tup seed-m)
+;; Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
+(def- xa-air-opt-kd-add-one (tgt tup seed-m)
   (if (not (has seed-m tgt)) (put seed-m tgt tup)
     (let ((old (get seed-m tgt)))
-      (if (fx= (xa-list-len old) (xa-list-len tup))
+      (if (and (not (eq old 'bad)) (fx= (xa-list-len old) (xa-list-len tup)))
         (put seed-m tgt (xa-air-opt-kd-join-tuples old tup nil)) (put seed-m tgt 'bad)))))
+
+;; Record one external direct call to `tgt` (and its checked wproof fallback partner, if `tgt` is a worker symbol).
+(def- xa-air-opt-kd-add-seed (tgt tup seed-m)
+  (let ((sm1 (xa-air-opt-kd-add-one tgt tup seed-m))
+        (pt (xa-air-wproof-partner tgt)))
+    (if (null pt) sm1 (xa-air-opt-kd-add-one pt tup sm1))))
 
 ;; Scan instructions of caller `self` for escapes and ALL direct calls (including self-calls, which are fresh activations).
 (def- xa-air-opt-kd-scan-call-insts ((insts vec) (i i64) (n i64) self cm esc-m seed-m)
@@ -185435,7 +185549,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                (cons "cert-parse" (null (car (xa-air-parse-str (xa-air-wproof-st-src "s" "ok bad"
                                              "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n" "      (ret k))")))))
                (cons "bounds" (xa-air-wproof-st-bounds-p))
-               (cons "peer-drop" (xa-air-wproof-st-peer-drop-p)))))
+               (cons "peer-drop" (xa-air-wproof-st-peer-drop-p))
+               (cons "ipa-partner" (xa-air-wproof-ipa-st-p)))))
     (xa-air-wproof-st-fails cs nil)))
 
 ;; Labels of the failing `(label . ok)` cases of `cs`.
@@ -368498,9 +368613,18 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (if (null fns) (reverse acc)
     (xa-air-opt-l-fns-pre-loop (cdr fns) (cons (xa-air-opt-l-fn-pre (car fns)) acc))))
 
-;; Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+;; Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA.
+(def- xa-air-wproof-l-check-pre-ipa (fns acc)
+  (if (null fns) (reverse acc)
+    (let ((fn (car fns)))
+      (xa-air-wproof-l-check-pre-ipa (cdr fns)
+        (cons (if (null (xa-air-wproof-calls-of fn)) fn (xa-air-wproof-l-check fn)) acc)))))
+
+;; Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+;; before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
 (def xa-air-ptw-post-fns-data (fns mod-data)
-  (let* ((fns1 (xa-air-ipa-len-range-l-mod fns mod-data))
+  (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil))
+         (fns1 (xa-air-ipa-len-range-l-mod fns0 mod-data))
          (fns2 (xa-air-ipa-svnm-promote-x64 fns1)))
     (xa-air-ptw-post-fns fns2 nil)))
 

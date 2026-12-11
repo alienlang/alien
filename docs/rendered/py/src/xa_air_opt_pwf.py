@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 260 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 261 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3847,7 +3847,7 @@ def xa_air_l_tag_mod_locals(fns, cmod, tfn, cb_map):
     cb_set = xa_air_l_cb_fn_set(xa_obj_cb_fn_names(xa_ffi_collect_callbacks(cmod), None), {})
     return xa_air_l_tag_mod_locals_loop(fns, locals, exports, expc_m, cb_set, tfn, None)
 
-# Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+# Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped.
 # local
 def xa_air_opt_kd_mark_esc_ops(stk, esc_m):
     if (stk is None):
@@ -3857,7 +3857,10 @@ def xa_air_opt_kd_mark_esc_ops(stk, esc_m):
         r = tail(stk)
         tg = xa_air_v_op_tag(a)
         if al_eq(tg, sym("imm-sym")):
-            return xa_air_opt_kd_mark_esc_ops(r, map_put(esc_m, str(xa_air_v_op_arg1(a)), True))
+            s = str(xa_air_v_op_arg1(a))
+            pt = xa_air_wproof_partner(s)
+            e1 = map_put(esc_m, s, True)
+            return xa_air_opt_kd_mark_esc_ops(r, (e1 if (pt is None) else map_put(e1, pt, True)))
         elif al_eq(tg, sym("blk-ref")):
             return xa_air_opt_kd_mark_esc_ops(xa_append_fast(xa_air_v_op_arg2(a), r), esc_m)
         elif al_eq(tg, sym("sw-arm")):
@@ -3932,17 +3935,27 @@ def xa_air_opt_kd_join_tuples(a, b, acc):
         )
         return xa_air_opt_kd_join_tuples(tail(a), tail(b), cons(j, acc))
 
-# Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
+# Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
 # local
-def xa_air_opt_kd_add_seed(tgt, tup, seed_m):
+def xa_air_opt_kd_add_one(tgt, tup, seed_m):
     if (not (tgt in seed_m)):
         return map_put(seed_m, tgt, tup)
     else:
         old = seed_m.get(tgt)
-        if al_num_eq(xa_list_len(old), xa_list_len(tup)):
+        if ((not al_eq(old, sym("bad"))) and al_num_eq(xa_list_len(old), xa_list_len(tup))):
             return map_put(seed_m, tgt, xa_air_opt_kd_join_tuples(old, tup, None))
         else:
             return map_put(seed_m, tgt, sym("bad"))
+
+# Record one external direct call to `tgt` (and its checked wproof fallback partner, if `tgt` is a worker symbol).
+# local
+def xa_air_opt_kd_add_seed(tgt, tup, seed_m):
+    sm1 = xa_air_opt_kd_add_one(tgt, tup, seed_m)
+    pt = xa_air_wproof_partner(tgt)
+    if (pt is None):
+        return sm1
+    else:
+        return xa_air_opt_kd_add_one(pt, tup, sm1)
 
 # Scan instructions of caller `self` for escapes and ALL direct calls (including self-calls, which are fresh activations).
 # local

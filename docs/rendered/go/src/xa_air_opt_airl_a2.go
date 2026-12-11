@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 183 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3475,7 +3475,7 @@ func xaAirIpa2ScanData(stk any, escM any) any {
 	}
 }
 
-// Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped.
+// Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped.
 // local
 func xaAirIpa2EscOps(ops any, escM any) any {
 	if (ops == nil) {
@@ -3484,7 +3484,13 @@ func xaAirIpa2EscOps(ops any, escM any) any {
 		op := alHead(ops)
 		tg := func() any { if pairp(op) { return alHead(op) }; return nil }()
 		if alEq(tg, alSym("imm-sym")) {
-			return xaAirIpa2EscOps(alTail(ops), alPut(escM, alStr(nth(1, op)), true))
+			s := alStr(nth(1, op))
+			pt := xaAirWproofPartner(s)
+			e1 := alPut(escM, s, true)
+			return xaAirIpa2EscOps(
+				alTail(ops),
+				func() any { if (pt == nil) { return e1 }; return alPut(e1, pt, true) }(),
+			)
 		} else if alEq(tg, alSym("blk-ref")) {
 			return xaAirIpa2EscOps(xaAppendFast(nth(2, op), alTail(ops)), escM)
 		} else if alEq(tg, alSym("sw-arm")) {
@@ -3717,6 +3723,28 @@ func xaAirIpaPlCheckArgs(args any, keyPfx any, idx int64, arity int64, lm any, m
 	}
 }
 
+// Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner.
+// local
+func xaAirIpaPlCheckSite(tgt any, args any, cands any, lm any, nppl any, chg any) any {
+	cfn := alGet(cands, tgt)
+	pr1 := func() any { if (cfn == nil) { return alCons(nppl, chg) }; return xaAirIpaPlCheckArgs(args, alCat(tgt, ":"), 0, xaListLen(xaAirFnParams(cfn)), lm, nppl, chg) }()
+	pt := xaAirWproofPartner(tgt)
+	pfn := func() any { if (pt == nil) { return nil }; return alGet(cands, pt) }()
+	if (pfn == nil) {
+		return pr1
+	} else {
+		return xaAirIpaPlCheckArgs(
+			args,
+			alCat(pt, ":"),
+			0,
+			xaListLen(xaAirFnParams(pfn)),
+			lm,
+			alHead(pr1),
+			alTail(pr1),
+		)
+	}
+}
+
 // Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`.
 // local
 func xaAirIpaPlInsts(insts any, i int64, n int64, cands any, rpl any, lm any, nppl any, chg any) any {
@@ -3734,21 +3762,7 @@ func xaAirIpaPlInsts(insts any, i int64, n int64, cands any, rpl any, lm any, np
 			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))
 		tgt := func() any { if alTruthy(isCall) { return alStr(xaAirVOpArg1(alHead(args))) }; return nil }()
 		cfn := func() any { if (tgt == nil) { return nil }; return alGet(cands, tgt) }()
-		pr := func() any {
-			if (cfn == nil) {
-				return alCons(nppl, chg)
-			} else {
-				return xaAirIpaPlCheckArgs(
-					alTail(args),
-					alCat(tgt, ":"),
-					0,
-					xaListLen(xaAirFnParams(cfn)),
-					lm,
-					nppl,
-					chg,
-				)
-			}
-		}()
+		pr := func() any { if (tgt == nil) { return alCons(nppl, chg) }; return xaAirIpaPlCheckSite(tgt, alTail(args), cands, lm, nppl, chg) }()
 		isPl := func() any {
 			if (!alTruthy(one)) {
 				return nil
@@ -3848,21 +3862,7 @@ func xaAirIpaPlBlk(fn any, b any, cands any, ppl any, rpl any, bpl any, nppl any
 		alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym")))
 	tgt := func() any { if alTruthy(isTc) { return alStr(xaAirVOpArg1(alHead(targs))) }; return nil }()
 	cfn := func() any { if (tgt == nil) { return nil }; return alGet(cands, tgt) }()
-	tcPr := func() any {
-		if (cfn == nil) {
-			return alCons(np2, ch2)
-		} else {
-			return xaAirIpaPlCheckArgs(
-				alTail(targs),
-				alCat(tgt, ":"),
-				0,
-				xaListLen(xaAirFnParams(cfn)),
-				lm1,
-				np2,
-				ch2,
-			)
-		}
-	}()
+	tcPr := func() any { if (tgt == nil) { return alCons(np2, ch2) }; return xaAirIpaPlCheckSite(tgt, alTail(targs), cands, lm1, np2, ch2) }()
 	wasR := (!(alGet(nrpl, nm) == nil))
 	badR := alAnd(
 		wasR,
@@ -4767,6 +4767,33 @@ func xaAirIpaLrMergeCall(tgt any, blkEdgeP any, args any, ps any, idx int64, lm 
 	}
 }
 
+// Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+// later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+// local
+func xaAirIpaLrMergeSite(tgt any, args any, cands any, lm any, vrm any, nplen any, nprng any, widenP any, chg any) any {
+	cfn := alGet(cands, tgt)
+	mr1 := func() any { if (cfn == nil) { return []any{nplen, nprng, chg} }; return xaAirIpaLrMergeCall(tgt, nil, args, xaAirFnParams(cfn), 0, lm, vrm, nplen, nprng, widenP, chg) }()
+	pt := xaAirWproofPartner(tgt)
+	pfn := func() any { if (pt == nil) { return nil }; return alGet(cands, pt) }()
+	if (pfn == nil) {
+		return mr1
+	} else {
+		return xaAirIpaLrMergeCall(
+			pt,
+			nil,
+			args,
+			xaAirFnParams(pfn),
+			0,
+			lm,
+			vrm,
+			nth(0, mr1),
+			nth(1, mr1),
+			widenP,
+			nth(2, mr1),
+		)
+	}
+}
+
 // Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
 // local
 func xaAirIpaLrInsts(insts any, i int64, n int64, valtbl any, cands any, rlenM any, lm any, rm any, vrm any, vbitsM any, addkM any, cmpM any, nplen any, nprng any, widenP any, chg any) any {
@@ -4784,25 +4811,7 @@ func xaAirIpaLrInsts(insts any, i int64, n int64, valtbl any, cands any, rlenM a
 			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))
 		tgt := func() any { if alTruthy(isCall) { return alStr(xaAirVOpArg1(alHead(args))) }; return nil }()
 		cfn := func() any { if (tgt == nil) { return nil }; return alGet(cands, tgt) }()
-		mr := func() any {
-			if (cfn == nil) {
-				return []any{nplen, nprng, chg}
-			} else {
-				return xaAirIpaLrMergeCall(
-					tgt,
-					nil,
-					alTail(args),
-					xaAirFnParams(cfn),
-					0,
-					lm,
-					vrm,
-					nplen,
-					nprng,
-					widenP,
-					chg,
-				)
-			}
-		}()
+		mr := func() any { if (tgt == nil) { return []any{nplen, nprng, chg} }; return xaAirIpaLrMergeSite(tgt, alTail(args), cands, lm, vrm, nplen, nprng, widenP, chg) }()
 		lm1 := func() any {
 			if (!alTruthy(one)) {
 				return lm
@@ -5418,25 +5427,7 @@ func xaAirIpaLrFnRpo(fn any, rpo any, pi any, cands any, plen any, rlen any, ble
 			alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) {
 			tgt := alStr(xaAirVOpArg1(alHead(targs)))
 			cfn := alGet(cands, tgt)
-			mr := func() any {
-				if (cfn == nil) {
-					return []any{np1, npr1, ch1}
-				} else {
-					return xaAirIpaLrMergeCall(
-						tgt,
-						nil,
-						alTail(targs),
-						xaAirFnParams(cfn),
-						0,
-						lm1,
-						vrm1,
-						np1,
-						npr1,
-						widenP,
-						ch1,
-					)
-				}
-			}()
+			mr := xaAirIpaLrMergeSite(tgt, alTail(targs), cands, lm1, vrm1, np1, npr1, widenP, ch1)
 			oldRl := alGet(nrlen, nm)
 			newRl := func() any {
 				if alHas(cands, nm) {
@@ -6057,6 +6048,17 @@ func xaAirIpaSvnmX64RtOkP(rtn any) any {
 	)
 }
 
+// Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`.
+// local
+func xaAirIpaSvnmAddDep(tgt any, deps any) any {
+	pt := xaAirWproofPartner(tgt)
+	if (pt == nil) {
+		return alCons(tgt, deps)
+	} else {
+		return alCons(pt, alCons(tgt, deps))
+	}
+}
+
 // Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
 // non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
 // local
@@ -6069,7 +6071,12 @@ func xaAirIpaSvnmX64Insts(insts any, i int64, n int64, deps any) any {
 		args := xaAirInstArgs(ins)
 		if (alEqual(op, "call") || alEqual(op, "call.u")) {
 			if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
-				return xaAirIpaSvnmX64Insts(insts, alWrap((i + 1)), n, alCons(alStr(xaAirVOpArg1(alHead(args))), deps))
+				return xaAirIpaSvnmX64Insts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					xaAirIpaSvnmAddDep(alStr(xaAirVOpArg1(alHead(args))), deps),
+				)
 			} else {
 				return alSym("bad")
 			}
@@ -6115,7 +6122,7 @@ func xaAirIpaSvnmX64Blks(blks any, b int64, nb int64, deps any) any {
 				return alSym("bad")
 			} else if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) {
 				if (pairp(targs) && alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) {
-					return alCons(alStr(xaAirVOpArg1(alHead(targs))), d1)
+					return xaAirIpaSvnmAddDep(alStr(xaAirVOpArg1(alHead(targs))), d1)
 				} else {
 					return alSym("bad")
 				}

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 261 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6105,7 +6105,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_l_tag_mod_locals_loop(fns, locals, exports, expc_m, cb_set, tfn, nullptr);
 }
 
-/// Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+/// Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped.
 // local
 [[nodiscard]] AlVal xa_air_opt_kd_mark_esc_ops(auto stk, auto esc_m) {
   if (al_is_null(stk)) {
@@ -6115,7 +6115,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto r = al_tail(stk);
     const auto tg = xa_air_v_op_tag(a);
     if (al_eq(tg, al_sym("imm-sym"))) {
-      return xa_air_opt_kd_mark_esc_ops(r, al_put(esc_m, al_str(xa_air_v_op_arg1(a)), true));
+      const auto s = al_str(xa_air_v_op_arg1(a));
+      const auto pt = xa_air_wproof_partner(s);
+      const auto e1 = al_put(esc_m, s, true);
+      return xa_air_opt_kd_mark_esc_ops(
+        r,
+        al_if(al_is_null(pt), [&]() { return e1; }, [&]() { return al_put(e1, pt, true); })
+      );
     } else if (al_eq(tg, al_sym("blk-ref"))) {
       return xa_air_opt_kd_mark_esc_ops(xa_append_fast(xa_air_v_op_arg2(a), r), esc_m);
     } else if (al_eq(tg, al_sym("sw-arm"))) {
@@ -6225,18 +6231,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
+/// Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
 // local
-[[nodiscard]] AlVal xa_air_opt_kd_add_seed(auto tgt, auto tup, auto seed_m) {
+[[nodiscard]] AlVal xa_air_opt_kd_add_one(auto tgt, auto tup, auto seed_m) {
   if (!(al_has(seed_m, tgt))) {
     return al_put(seed_m, tgt, tup);
   } else {
     const auto old = al_get(seed_m, tgt);
-    if (xa_list_len(old) == xa_list_len(tup)) {
+    if ((!(al_eq(old, al_sym("bad")))) && (xa_list_len(old) == xa_list_len(tup))) {
       return al_put(seed_m, tgt, xa_air_opt_kd_join_tuples(old, tup, nullptr));
     } else {
       return al_put(seed_m, tgt, al_sym("bad"));
     }
+  }
+}
+
+/// Record one external direct call to `tgt` (and its checked wproof fallback partner, if `tgt` is a worker symbol).
+// local
+[[nodiscard]] AlVal xa_air_opt_kd_add_seed(auto tgt, auto tup, auto seed_m) {
+  const auto sm1 = xa_air_opt_kd_add_one(tgt, tup, seed_m);
+  const auto pt = xa_air_wproof_partner(tgt);
+  if (al_is_null(pt)) {
+    return sm1;
+  } else {
+    return xa_air_opt_kd_add_one(pt, tup, sm1);
   }
 }
 
