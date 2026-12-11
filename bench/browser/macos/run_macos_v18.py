@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""bench/browser/macos/run_macos_v18.py -- Symmetric Apple Silicon V18 Shootout & Mobile Safari Verifier.
+
+Runs balanced ABBA paired trials (12 rounds, 0.25 ms tie band, mach_absolute_time) comparing:
+  - Native ARM64 AlienBrowser V18 (compiled AOT via --lib --out-obj + Quartz/CoreGraphics harness)
+  - Apple WKWebView (NSWindow QuartzCore presentation over localhost Cache-Control: no-store)
+AND optionally drives live iOS Simulator Mobile Safari against `?v=18.0` capturing a full PNG
+screenshot and verifying 0 cold fetches for imgdec/js/media/reader_ai/full Wasm32 shards.
+"""
+import argparse
+import http.server
+import json
+import os
+import platform
+import socketserver
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+
+def load_fixtures(path: Path):
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def start_fixture_server(fixtures, web_dir: Path | None):
+    by_path = {f"/{fx['id']}.html": fx["html"].encode("utf-8") for fx in fixtures}
+    req_log = []
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(web_dir) if web_dir else os.getcwd(), **kwargs)
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            req_log.append(self.path)
+            clean = self.path.split("?", 1)[0]
+            if clean in by_path:
+                data = by_path[clean]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if web_dir is not None:
+                return super().do_GET()
+            self.send_error(404)
+
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+    class ReusableServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+
+    srv = ReusableServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, port, req_log
+
+
+WK_HARNESS_M = r"""
+#import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
+#import <mach/mach_time.h>
+
+static double mach_ms(uint64_t dt) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    return ((double)dt * (double)tb.numer / (double)tb.denom) / 1e6;
+}
+
+@interface BenchDel : NSObject <WKNavigationDelegate>
+@property (nonatomic) BOOL done;
+@property (nonatomic) uint64_t tDone;
+@end
+
+@implementation BenchDel
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)nav {
+    [webView evaluateJavaScript:@"new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(1))))"
+              completionHandler:^(id res, NSError *err) {
+        self.tDone = mach_absolute_time();
+        self.done = YES;
+    }];
+}
+@end
+
+int main(int argc, const char *argv[]) {
+    if (argc < 3) return 2;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSRect frame = NSMakeRect(0, 0, 1280, 720);
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+        WKWebView *wv = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
+        BenchDel *del = [[BenchDel alloc] init];
+        wv.navigationDelegate = del;
+        [win setContentView:wv];
+        [win orderBack:nil];
+
+        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:argv[1]]];
+        int warmRuns = atoi(argv[2]);
+
+        uint64_t t0 = mach_absolute_time();
+        [wv loadRequest:[NSURLRequest requestWithURL:url]];
+        while (!del.done) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+        }
+        double coldMs = mach_ms(del.tDone - t0);
+
+        NSMutableArray<NSNumber *> *warms = [NSMutableArray array];
+        for (int i = 0; i < warmRuns; i++) {
+            del.done = NO;
+            uint64_t w0 = mach_absolute_time();
+            [wv loadRequest:[NSURLRequest requestWithURL:url]];
+            while (!del.done) {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+            }
+            [warms addObject:@(mach_ms(del.tDone - w0))];
+        }
+        printf("{\"cold_ms\":%.3f,\"warm_ms\":[", coldMs);
+        for (NSUInteger i = 0; i < warms.count; i++) {
+            printf("%s%.3f", i ? "," : "", [warms[i] doubleValue]);
+        }
+        printf("]}\n");
+    }
+    return 0;
+}
+"""
+
+
+ALIEN_HARNESS_M = r"""
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach/mach_time.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int64_t ab_v18_render_html_rgba(const char *url, int64_t ulen,
+                                       const char *html, int64_t hlen,
+                                       int64_t vw, int64_t vh, int64_t dark,
+                                       uint8_t *out, int64_t out_cap);
+
+static double mach_ms(uint64_t dt) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    return ((double)dt * (double)tb.numer / (double)tb.denom) / 1e6;
+}
+
+static int fetch_and_present(NSWindow *win, NSString *urlStr, uint8_t *rgba, size_t cap) {
+    NSURL *url = [NSURL URLWithString:urlStr];
+    NSURLRequest *req = [NSURLRequest requestWithURL:url
+                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:10.0];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *body = nil;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+                                                                 completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        (void)r; (void)e;
+        body = d;
+        dispatch_semaphore_signal(sem);
+    }];
+    [task resume];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (!body || body.length == 0) return -1;
+    const char *u = [urlStr UTF8String];
+    int64_t n = ab_v18_render_html_rgba(u, (int64_t)strlen(u), (const char *)body.bytes, (int64_t)body.length,
+                                        1280, 720, 0, rgba, (int64_t)cap);
+    if (n != (int64_t)cap) return -2;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba, 1280, 720, 8, 1280 * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    win.contentView.wantsLayer = YES;
+    win.contentView.layer.contents = (__bridge id)img;
+    [CATransaction flush];
+    CGImageRelease(img);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    return 0;
+}
+
+int main(int argc, const char *argv[]) {
+    if (argc < 3) return 2;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSRect frame = NSMakeRect(0, 0, 1280, 720);
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        [win orderBack:nil];
+        NSString *urlStr = [NSString stringWithUTF8String:argv[1]];
+        int warmRuns = atoi(argv[2]);
+        size_t cap = 1280 * 720 * 4;
+        uint8_t *rgba = (uint8_t *)calloc(1, cap);
+
+        uint64_t t0 = mach_absolute_time();
+        if (fetch_and_present(win, urlStr, rgba, cap) != 0) return 3;
+        double coldMs = mach_ms(mach_absolute_time() - t0);
+
+        NSMutableArray<NSNumber *> *warms = [NSMutableArray array];
+        for (int i = 0; i < warmRuns; i++) {
+            uint64_t w0 = mach_absolute_time();
+            if (fetch_and_present(win, urlStr, rgba, cap) != 0) return 4;
+            [warms addObject:@(mach_ms(mach_absolute_time() - w0))];
+        }
+        printf("{\"cold_ms\":%.3f,\"warm_ms\":[", coldMs);
+        for (NSUInteger i = 0; i < warms.count; i++) {
+            printf("%s%.3f", i ? "," : "", [warms[i] doubleValue]);
+        }
+        printf("]}\n");
+        free(rgba);
+    }
+    return 0;
+}
+"""
+
+
+def run_safari_sim_smoke(web_dir: Path, out_png: Path, wait_secs: float = 12.0):
+    srv, port, req_log = start_fixture_server([], web_dir)
+    try:
+        url = f"http://127.0.0.1:{port}/index.html?v=18.0"
+        subprocess.run(["xcrun", "simctl", "openurl", "booted", url], check=True)
+        time.sleep(wait_secs)
+        subprocess.run(["xcrun", "simctl", "io", "booted", "screenshot", str(out_png)], check=True)
+        cold_forbidden = [
+            p for p in req_log
+            if any(k in p for k in ("imgdec.wasm", "_js.wasm", "_media.wasm", "reader_ai", "alien_browser.wasm"))
+        ]
+        saw_cold_wasm = any("/alien_browser_web.wasm?v=18.0" in p for p in req_log)
+        saw_index = any("/index.html?v=18.0" in p for p in req_log)
+        return {
+            "url": url,
+            "screenshot": str(out_png),
+            "screenshot_bytes": out_png.stat().st_size if out_png.exists() else 0,
+            "http_requests": len(req_log),
+            "requests": req_log,
+            "cold_wasm_loaded": saw_cold_wasm,
+            "index_loaded": saw_index,
+            "cold_forbidden_fetches": cold_forbidden,
+            "zero_cold_lazy_fetches": saw_cold_wasm and saw_index and len(cold_forbidden) == 0,
+        }
+    finally:
+        srv.shutdown()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="AlienBrowser V18 Apple Silicon Shootout & Mobile Safari Verifier")
+    ap.add_argument("--fixtures", default=str(Path(__file__).with_name("v18_fixtures.json")))
+    ap.add_argument("--web-dir", default="")
+    ap.add_argument("--alien-obj", default="")
+    ap.add_argument("--rounds", type=int, default=12)
+    ap.add_argument("--sim-png", default="")
+    ap.add_argument("--out-json", default="")
+    args = ap.parse_args()
+
+    cfg = load_fixtures(Path(args.fixtures))
+    tie_ms = float(cfg["protocol"]["tie_band_ms"])
+    res = {
+        "version": cfg["version"],
+        "host": platform.platform(),
+        "machine": platform.machine(),
+        "rounds": args.rounds,
+        "tie_band_ms": tie_ms,
+    }
+
+    if args.sim_png and args.web_dir:
+        res["ios_safari_v18_smoke"] = run_safari_sim_smoke(Path(args.web_dir), Path(args.sim_png))
+
+    if platform.system() == "Darwin" and args.alien_obj:
+        with tempfile.TemporaryDirectory(prefix="ab_v18_bench_") as td:
+            m_path = Path(td) / "wk_bench.m"
+            wk_bin = Path(td) / "wk_bench"
+            m_path.write_text(WK_HARNESS_M, encoding="utf-8")
+            subprocess.run(
+                ["clang", "-O2", "-fobjc-arc", "-framework", "Cocoa", "-framework", "WebKit",
+                 str(m_path), "-o", str(wk_bin)],
+                check=True,
+            )
+            am_path = Path(td) / "ab_bench.m"
+            ab_bin = Path(td) / "ab_bench"
+            am_path.write_text(ALIEN_HARNESS_M, encoding="utf-8")
+            subprocess.run(
+                ["clang", "-O2", "-fobjc-arc", "-framework", "Cocoa", "-framework", "QuartzCore",
+                 str(am_path), str(Path(args.alien_obj)), "-lm", "-lpthread", "-o", str(ab_bin)],
+                check=True,
+            )
+            srv, port, _ = start_fixture_server(cfg["fixtures"], None)
+            try:
+                per_page = {}
+                cold_wins = warm_wins = cold_ties = warm_ties = total_pairs = 0
+                for fx in cfg["fixtures"]:
+                    url = f"http://127.0.0.1:{port}/{fx['id']}.html"
+                    ab_c, ab_w, wk_c, wk_w = [], [], [], []
+                    for r in range(args.rounds):
+                        order = ("AB", "WK") if (r % 2 == 0) else ("WK", "AB")
+                        pair_c = {}
+                        pair_w = {}
+                        for arm in order:
+                            bin_p = ab_bin if arm == "AB" else wk_bin
+                            t_proc0 = time.perf_counter()
+                            out = subprocess.check_output([str(bin_p), url, "1"], text=True).strip()
+                            proc_ms = (time.perf_counter() - t_proc0) * 1000.0
+                            j = json.loads(out)
+                            # Symmetric end-to-end process cold launch + inner warm frame
+                            pair_c[arm] = proc_ms
+                            pair_w[arm] = j["warm_ms"][0]
+                        ab_c.append(pair_c["AB"])
+                        wk_c.append(pair_c["WK"])
+                        ab_w.append(pair_w["AB"])
+                        wk_w.append(pair_w["WK"])
+                        total_pairs += 1
+                        if pair_c["AB"] + tie_ms < pair_c["WK"]:
+                            cold_wins += 1
+                        elif abs(pair_c["AB"] - pair_c["WK"]) <= tie_ms:
+                            cold_ties += 1
+                        if pair_w["AB"] + tie_ms < pair_w["WK"]:
+                            warm_wins += 1
+                        elif abs(pair_w["AB"] - pair_w["WK"]) <= tie_ms:
+                            warm_ties += 1
+                    mc_ab, mc_wk = statistics.median(ab_c), statistics.median(wk_c)
+                    mw_ab, mw_wk = statistics.median(ab_w), statistics.median(wk_w)
+                    per_page[fx["id"]] = {
+                        "suite": fx["suite"],
+                        "alien_cold_median_ms": round(mc_ab, 3),
+                        "webkit_cold_median_ms": round(mc_wk, 3),
+                        "cold_speedup": round(mc_wk / max(mc_ab, 0.001), 2),
+                        "alien_warm_median_ms": round(mw_ab, 3),
+                        "webkit_warm_median_ms": round(mw_wk, 3),
+                        "warm_speedup": round(mw_wk / max(mw_ab, 0.001), 2),
+                    }
+                res["pages"] = per_page
+                res["summary"] = {
+                    "total_paired_trials": total_pairs,
+                    "cold_wins": f"{cold_wins}/{total_pairs}",
+                    "cold_ties": cold_ties,
+                    "warm_wins": f"{warm_wins}/{total_pairs}",
+                    "warm_ties": warm_ties,
+                }
+            finally:
+                srv.shutdown()
+
+    js = json.dumps(res, indent=2)
+    if args.out_json:
+        Path(args.out_json).write_text(js + "\n", encoding="utf-8")
+    print(js)
+
+
+if __name__ == "__main__":
+    main()

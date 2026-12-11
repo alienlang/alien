@@ -6,7 +6,9 @@
 ;;; Specification: docs/ALIEN-OS-API.md sections 8, 9 and 3.5.
 
 (module os_ref_life
-  (export os-ref-driver ref-trap ref-drain ref-principal-map ref-ro-allowed-p)
+  (export os-ref-driver ref-trap ref-drain ref-principal-map ref-ro-allowed-p
+          ref-egress-provision ref-egress-revoke ref-egress-bump-slot-ep
+          ref-set-dom-state ref-set-acc-ctx)
 
   (import os_sys :as y)
   (import os_ref :as r)
@@ -17,9 +19,58 @@
   (def ref-principal-map ((st (map str any)) (dom str)) -> (map str any)
     (map "boot_id" (get st "boot_id") "dom" dom "gen" (get (r/ref-dom st dom) "gen")))
 
+  ;; Provision an authoritative egress CapRecord and live slot_ep for `dom` in kernel state.
+  (def ref-egress-provision ((st (map str any)) (dom str) (cap any) (slot-ep i64)) -> (map str any)
+    (let* ((st0 (r/ref-state-init st))
+           (ecaps (put (get st0 "egress_caps") dom cap))
+           (seps (put (get st0 "egress_slot_eps") dom slot-ep)))
+      (put (put st0 "egress_caps" ecaps) "egress_slot_eps" seps)))
+
+  ;; Invalidate `dom`'s egress cap by removing it and bumping its live slot_ep (fail-closed at ceiling).
+  (def ref-egress-revoke ((st (map str any)) (dom str)) -> (map str any)
+    (let* ((st0 (r/ref-state-init st))
+           (ecaps (get st0 "egress_caps"))
+           (ecaps1 (if (has ecaps dom) (del ecaps dom) ecaps))
+           (seps (get st0 "egress_slot_eps"))
+           (cur (get-or seps dom 1))
+           (nxt (y/os-ctr-next cur))
+           (seps1 (put seps dom (if (fx< nxt 0) -1 nxt))))
+      (put (put st0 "egress_caps" ecaps1) "egress_slot_eps" seps1)))
+
+  ;; Bump `dom`'s live egress slot_ep without touching its stored CapRecord (making the cap's slot_ep stale).
+  (def ref-egress-bump-slot-ep ((st (map str any)) (dom str)) -> (map str any)
+    (let* ((st0 (r/ref-state-init st))
+           (seps (get st0 "egress_slot_eps"))
+           (cur (get-or seps dom 1))
+           (nxt (y/os-ctr-next cur)))
+      (put st0 "egress_slot_eps" (put seps dom (if (fx< nxt 0) -1 nxt)))))
+
+  ;; Set authoritative DomainState for `dom` in kernel state.
+  (def ref-set-dom-state ((st (map str any)) (dom str) (ds any)) -> (map str any)
+    (let ((st0 (r/ref-state-init st)))
+      (put st0 "dom_states" (put (get st0 "dom_states") dom ds))))
+
+  ;; Update live AccCtx fields in kernel state.
+  (def ref-set-acc-ctx ((st (map str any)) (live-boot i64) (now-ms i64)
+                        (live-obj-ep i64) (anc-alive i64)) -> (map str any)
+    (let ((st0 (r/ref-state-init st)))
+      (put st0 "acc_ctx" (map "live_boot" live-boot "now_ms" now-ms
+                              "live_obj_ep" live-obj-ep "anc_alive" anc-alive))))
+
+  ;; Drop stale egress cap + DomainState for `dom` on crash/failure (only when tables exist, keeping
+  ;; non-egress RefState transitions backwards-compatible).
+  (def- invalidate-dom-egress ((st (map str any)) (dom str)) -> (map str any)
+    (let* ((ecaps (get-or st "egress_caps" nil))
+           (dsm (get-or st "dom_states" nil))
+           (st1 (if (and (mapp ecaps) (has ecaps dom)) (ref-egress-revoke st dom) st))
+           (st2 (if (and (mapp dsm) (has dsm dom)) (put st1 "dom_states" (del dsm dom)) st1)))
+      st2))
+
   ;; Transition to FAILED with section 6.4 cleanup and a `fail_domain` effect (room checked by callers).
   (def- to-failed ((st (map str any)) (d (map str any)) (why str)) -> (map str any)
-    (let ((st1 (i/ipc-crash-cleanup (ci/set-domain st (put d "state" "FAILED")) (get d "name"))))
+    (let ((st1 (invalidate-dom-egress
+                 (i/ipc-crash-cleanup (ci/set-domain st (put d "state" "FAILED")) (get d "name"))
+                 (get d "name"))))
       (r/ref-audit (r/ref-push-effect st1 "fail_domain" (list "dom" (get d "name") "reason" why))
                    (cat "FAILED: " (get d "name") " (" why ")"))))
 
@@ -36,7 +87,9 @@
             ((not (r/ref-effect-room-p st 1)) (y/os-fail st "ERR_LIMIT" "effect queue full"))
             ((not (equal s "RUNNING")) (y/os-ok (to-failed st d "crash during recovery") (map "outcome" "FAILED")))
             ((fx< ng 0) (y/os-ok (to-failed st d "generation exhausted") (map "outcome" "FAILED")))
-            (t (let* ((st1 (i/ipc-crash-cleanup (ci/set-domain st (put (put d "state" "QUIESCING") "gen" ng)) (get d "name")))
+            (t (let* ((st1 (invalidate-dom-egress
+                             (i/ipc-crash-cleanup (ci/set-domain st (put (put d "state" "QUIESCING") "gen" ng)) (get d "name"))
+                             (get d "name")))
                       (st2 (r/ref-push-effect st1 "crash_domain" (list "dom" (get d "name") "gen" ng))))
                  (y/os-ok (r/ref-audit st2 (cat "CRASH: " (get d "name") " -> QUIESCING gen " (str ng))) (map "outcome" "QUIESCING")))))))
 
@@ -104,7 +157,10 @@
             ((not (or (r/ref-operator-p p) (equal (get caller "role") "supervisor"))) (y/os-fail st "ERR_PERM" "caller is not a supervisor"))
             ((not (null (r/ref-dom st name))) (y/os-fail st "ERR_EXIST" (cat "domain " name " exists")))
             ((fx>= (map-len (get st "doms")) 64) (y/os-fail st "ERR_LIMIT" "domain table full"))
-            (t (let ((st1 (ci/set-domain st (map "name" name "sup" (y/principal-dom p) "role" role "state" "RUNNING" "gen" 1 "restarts" 0))))
+            (t (let* ((st0 (ci/set-domain st (map "name" name "sup" (y/principal-dom p) "role" role "state" "RUNNING" "gen" 1 "restarts" 0)))
+                      (ids (get-or st0 "dom_ids" nil))
+                      (nid (get-or st0 "next_dom_id" 1))
+                      (st1 (if (mapp ids) (put (put st0 "dom_ids" (put ids name nid)) "next_dom_id" (fx+ nid 1)) st0)))
                  (y/os-ok (r/ref-audit st1 (cat "SPAWN: " name " under " (y/principal-dom p))) (ref-principal-map st1 name)))))))
 
   ;; latch_ro: operator-only, irreversible within the boot (idempotent once set).
@@ -142,6 +198,8 @@
   ;; `ipc_*` and `irq_*` ops.
   (def- dispatch-i ((st (map str any)) (p y/Principal) (op str) (args (vec any))) -> (vec any)
     (cond ((equal op "ipc_send_move") (i/ipc-send-move st p args))
+          ((equal op "ipc_send_move_gen_prov") (i/ipc-send-move-gen-prov st p args))
+          ((equal op "ipc_send_ticket_event_prov") (i/ipc-send-ticket-event-prov st p args))
           ((equal op "ipc_recv") (i/ipc-recv st p args))
           ((equal op "ipc_wait") (i/ipc-wait st p args))
           ((equal op "ipc_reserve_move") (i/ipc-reserve-move st p args))

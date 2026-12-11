@@ -1,0 +1,463 @@
+;;; lib/audio_rt/os_media_bridge.aln -- Opt-in AlienOS `os_media` bridge to audited `audio_rt` DSP kernels
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 5, Track C).
+;;; Pure (`--caps none --strict-types`), zero edits to `lib/os_media*.aln`.
+;;; Provides:
+;;;   - Opaque `OsMediaGateBroker` wrapping `os_media/UiMediaBroker` so every broker transition publishes a
+;;;     consistent `PermitShmSnapshot` synchronously via `os-media-broker-step-publish` (monotonic even seqlock).
+;;;   - `os-media-permit-check` combining `os-media-permit-read-valid-p`, overflow-checked block expiry
+;;;     (`now_ms + block_ms <= expires_ms`), `SampleIdentity` match, and `SensorHwState` rail verification.
+;;;   - `os-media-mixer-program` (48 kHz, `max_frames = 960`, `latency = 0`, 4-source stereo mixer + limiter).
+;;;   - `os-media-voice-capture-program` (48 kHz, `max_frames = 960`, `latency = 608`, AEC+NS with kernel-side
+;;;     defense-in-depth multiplying BOTH `capture` and `send` by `(capture_validity > 0.5) ? 1.0 : 0.0`).
+(module audio_rt.os_media_bridge
+  (export
+    OS-MEDIA-SAMPLE-RATE OS-MEDIA-BLOCK-FRAMES OS-MEDIA-BLOCK-MS OS-MEDIA-VOICE-LATENCY
+    PermitShmSnapshot make-permitshmsnapshot permitshmsnapshot-p
+    permitshmsnapshot-seq permitshmsnapshot-boot-id permitshmsnapshot-sensor
+    permitshmsnapshot-sess-id permitshmsnapshot-sess-epoch permitshmsnapshot-power-epoch
+    permitshmsnapshot-display-epoch permitshmsnapshot-expires-ms permitshmsnapshot-revocation-gen
+    permitshmsnapshot-valid permitshmsnapshot-rail-ok
+    OsMediaGateBroker osmediagatebroker-p
+    os-media-gate-broker-new os-media-gate-broker-snapshot os-media-gate-broker-permit
+    os-media-gate-broker-sensor os-media-gate-broker-seq os-media-gate-broker-rev-gen
+    os-media-gate-broker-valid-p os-media-gate-broker-boot-id os-media-gate-broker-display-epoch
+    OsMediaBrokerEvent
+    BStepOpen BStepHeartbeat BStepPrepare BStepEnableRenew BStepPowerOnReq BStepPowerAck
+    BStepPowerOffObserved BStepPowerResync BStepOffTimeout BStepPause BStepStop
+    BStepRevokeAll BStepDisplayRestart BStepProducerReplace
+    OsMediaGateStepOut osmediagatestepout-p
+    osmediagatestepout-broker osmediagatestepout-snapshot osmediagatestepout-sess-id
+    osmediagatestepout-cmd-id osmediagatestepout-ok osmediagatestepout-code osmediagatestepout-detail
+    os-media-broker-step-publish os-media-permit-check os-media-snapshot-valid-p
+    os-media-mixer-program os-media-voice-capture-program)
+
+  (import result :as res)
+  (import os_media :as osm)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_aec :as naec)
+  (import audio_rt.nodes_ns :as nns)
+  (import audio_rt.nodes_ns_bands :as nsb)
+
+  ;; Canonical AlienOS audio sample rate (48 kHz).
+  (def OS-MEDIA-SAMPLE-RATE () -> i64 48000)
+
+  ;; Canonical 20 ms block length at 48 kHz (960 frames).
+  (def OS-MEDIA-BLOCK-FRAMES () -> i64 960)
+
+  ;; Canonical 20 ms block duration in milliseconds.
+  (def OS-MEDIA-BLOCK-MS () -> i64 20)
+
+  ;; Voice capture pipeline latency: 128-frame AEC carry-over + 480-frame NS = 608 frames.
+  (def OS-MEDIA-VOICE-LATENCY () -> i64 608)
+
+  ;; Upper bound for 52-bit non-negative millisecond timestamps matching os_ui domain.
+  (def- max-ts-ms () -> i64 4503599627370495)
+
+  ;; Exact pure model of `struct adsp_permit_shm` published by the sole broker writer.
+  (struct PermitShmSnapshot
+    (seq i64)
+    (boot-id i64)
+    (sensor i64)
+    (sess-id i64)
+    (sess-epoch i64)
+    (power-epoch i64)
+    (display-epoch i64)
+    (expires-ms i64)
+    (revocation-gen i64)
+    (valid bool)
+    (rail-ok bool))
+
+  ;; Opaque wrapped `os_media` broker: constructor is private so all transitions pass through publication.
+  (struct OsMediaGateBroker
+    (inner osm/UiMediaBroker)
+    (snapshot PermitShmSnapshot))
+
+  ;; All `os_media` broker transitions supported by `os-media-broker-step-publish`.
+  (data OsMediaBrokerEvent
+    (BStepOpen (kind i64) (owner-dom i64) (owner-gen i64) (cap-slot i64)
+               (req-surf-id i64) (req-surf-ep i64) (egress-epoch i64) (sink-mask i64)
+               (lease-exp i64) (duration-ms i64) (stills i64) (fence-gen i64) (now-ms i64))
+    (BStepHeartbeat (sess-id i64) (now-ms i64))
+    (BStepPrepare (sess-id i64) (qualifying-view bool) (fence-gen i64) (now-ms i64))
+    (BStepEnableRenew (sess-id i64) (cap-active bool) (anc-alive bool) (live-owner-gen i64)
+                      (live-slot-ep i64) (cap-slot-ep i64) (presented-fseq i64) (presented-ms i64)
+                      (frame-enable-ep i64) (frame-power-ep i64) (strip-has-indicator bool)
+                      (win-shown bool) (page-visible bool) (evidence-ok bool) (quarantined bool)
+                      (locked bool) (framed-ro bool) (live-fence-gen i64) (stall-ms i64) (now-ms i64))
+    (BStepPowerOnReq (sess-id i64) (led-readback-on bool) (locked bool) (framed-ro bool)
+                     (quarantined bool) (live-fence-gen i64) (now-ms i64))
+    (BStepPowerAck (sensor i64) (producer-inc i64) (sess-id i64) (cmd-id i64) (prior-pe i64)
+                   (new-pe i64) (ack-state i64) (lane-seq i64) (now-ms i64))
+    (BStepPowerOffObserved (sensor i64) (sess-id i64) (prior-pe i64) (cause i64) (now-ms i64))
+    (BStepPowerResync (sensor i64) (producer-inc i64) (resync-gen i64) (covers-lane-seq i64)
+                      (cmd-frontier i64) (reported-pe i64) (reported-state i64) (now-ms i64))
+    (BStepOffTimeout (sensor i64))
+    (BStepPause (sess-id i64) (expiry-rail-off bool))
+    (BStepStop (sess-id i64))
+    (BStepRevokeAll)
+    (BStepDisplayRestart (new-display-epoch i64))
+    (BStepProducerReplace (sensor i64) (new-prod i64) (capture-cut-qual bool)))
+
+  ;; Committed output of `os-media-broker-step-publish` carrying the updated opaque broker and snapshot.
+  (struct OsMediaGateStepOut
+    (broker OsMediaGateBroker)
+    (snapshot PermitShmSnapshot)
+    (sess-id i64)
+    (cmd-id i64)
+    (ok bool)
+    (code str)
+    (detail str))
+
+  ;; Derive a fresh even-seq `PermitShmSnapshot` from `mb`'s authoritative `SENSOR-MIC` permit and rail state.
+  (def- publish-snapshot ((mb osm/UiMediaBroker) (prev-seq i64)) -> PermitShmSnapshot
+    (let* ((mic (osm/SENSOR-MIC))
+           (p (get (osm/uimediabroker-permits mb) mic))
+           (hw (get (osm/uimediabroker-sensors mb) mic))
+           (next-seq (fx+ prev-seq 2))
+           (rail-ok (and (fx= (osm/sensorhwstate-state hw) (osm/SENSOR-ON))
+                         (not (osm/sensorhwstate-quarantined hw))
+                         (not (osm/sensorhwstate-lane-gap hw))))
+           (valid (and rail-ok
+                       (osm/capturepermit-renewal-enable p)
+                       (fx> (osm/capturepermit-expires-ms p) 0))))
+      (make-permitshmsnapshot next-seq
+                              (osm/capturepermit-boot-id p)
+                              (osm/capturepermit-sensor p)
+                              (osm/capturepermit-sess-id p)
+                              (osm/capturepermit-sess-epoch p)
+                              (osm/capturepermit-power-epoch p)
+                              (osm/capturepermit-display-epoch p)
+                              (osm/capturepermit-expires-ms p)
+                              (osm/capturepermit-revocation-gen p)
+                              valid
+                              rail-ok)))
+
+  ;; Construct a fresh opaque `OsMediaGateBroker` at boot and publish its initial revoked snapshot (`seq = 2`).
+  (def os-media-gate-broker-new ((boot-id i64) (display-epoch i64) (led-class i64)
+                                 (cam-boot-off bool) (mic-boot-off bool)
+                                 (cam-prod i64) (mic-prod i64) (capture-cut-qual bool)
+                                 (spk-incarnation i64) (spk-confined-qual bool))
+      -> (res/Result OsMediaGateBroker str)
+    (match (osm/os-media-broker-new boot-id display-epoch led-class cam-boot-off mic-boot-off
+                                    cam-prod mic-prod capture-cut-qual spk-incarnation spk-confined-qual)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mb) (res/Ok (make-osmediagatebroker mb (publish-snapshot mb 0))))))
+
+  ;; Read the latest published `PermitShmSnapshot` from an opaque gate broker.
+  (def os-media-gate-broker-snapshot ((gb OsMediaGateBroker)) -> PermitShmSnapshot
+    (osmediagatebroker-snapshot gb))
+
+  ;; Read the current authoritative `SENSOR-MIC` `CapturePermit` from an opaque gate broker.
+  (def os-media-gate-broker-permit ((gb OsMediaGateBroker)) -> osm/CapturePermit
+    (get (osm/uimediabroker-permits (osmediagatebroker-inner gb)) (osm/SENSOR-MIC)))
+
+  ;; Read the current authoritative `SENSOR-MIC` `SensorHwState` from an opaque gate broker.
+  (def os-media-gate-broker-sensor ((gb OsMediaGateBroker)) -> osm/SensorHwState
+    (get (osm/uimediabroker-sensors (osmediagatebroker-inner gb)) (osm/SENSOR-MIC)))
+
+  ;; Read the latest even seqlock counter of the published permit snapshot.
+  (def os-media-gate-broker-seq ((gb OsMediaGateBroker)) -> i64
+    (permitshmsnapshot-seq (osmediagatebroker-snapshot gb)))
+
+  ;; Read the latest published revocation generation of the `SENSOR-MIC` permit.
+  (def os-media-gate-broker-rev-gen ((gb OsMediaGateBroker)) -> i64
+    (permitshmsnapshot-revocation-gen (osmediagatebroker-snapshot gb)))
+
+  ;; True when the latest published permit snapshot is currently valid and rail-ok.
+  (def os-media-gate-broker-valid-p ((gb OsMediaGateBroker)) -> bool
+    (and (permitshmsnapshot-valid (osmediagatebroker-snapshot gb))
+         (permitshmsnapshot-rail-ok (osmediagatebroker-snapshot gb))))
+
+  ;; Read the wrapped broker's boot ID.
+  (def os-media-gate-broker-boot-id ((gb OsMediaGateBroker)) -> i64
+    (osm/uimediabroker-boot-id (osmediagatebroker-inner gb)))
+
+  ;; Read the wrapped broker's display epoch.
+  (def os-media-gate-broker-display-epoch ((gb OsMediaGateBroker)) -> i64
+    (osm/uimediabroker-display-epoch (osmediagatebroker-inner gb)))
+
+  ;; Commit an updated `UiMediaBroker`, synchronously publish its new `PermitShmSnapshot`, and pack output.
+  (def- commit-step ((prev-seq i64) (mb1 osm/UiMediaBroker) (sid i64) (cid i64)
+                     (ok bool) (code str) (detail str)) -> (res/Result OsMediaGateStepOut str)
+    (let* ((snap (publish-snapshot mb1 prev-seq))
+           (gb1 (make-osmediagatebroker mb1 snap)))
+      (res/Ok (make-osmediagatestepout gb1 snap sid cid ok code detail))))
+
+  ;; Execute one `os_media` broker transition on `gb` and synchronously publish the updated permit snapshot
+  ;; BEFORE returning (linearization point of grant, renewal, pause, stop, or revocation).
+  (def os-media-broker-step-publish ((gb OsMediaGateBroker) (ev OsMediaBrokerEvent))
+      -> (res/Result OsMediaGateStepOut str)
+    (let ((mb (osmediagatebroker-inner gb))
+          (ps (os-media-gate-broker-seq gb)))
+      (match ev
+        ((BStepOpen k od og cs rsi rse ee sm le dm st fg nm)
+         (match (osm/os-media-session-open mb k od og cs rsi rse ee sm le dm st fg nm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s) (commit-step ps (osm/uimediasessionstep-broker s)
+                                    (osm/uimediasessionstep-sess-id s)
+                                    (osm/uimediasessionstep-cmd-id s) t "OK" ""))))
+        ((BStepHeartbeat sid nm)
+         (match (osm/os-media-heartbeat mb sid nm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok mb1) (commit-step ps mb1 sid 0 t "OK" ""))))
+        ((BStepPrepare sid qv fg nm)
+         (match (osm/os-media-prepare mb sid qv fg nm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok mb1) (commit-step ps mb1 sid 0 t "OK" ""))))
+        ((BStepEnableRenew sid ca aa log lse cse pf pm fee fpe shi ws pv eo q lk fro lfg sm nm)
+         (let ((o (osm/os-media-enable-and-renew mb sid ca aa log lse cse pf pm fee fpe shi ws pv eo q lk fro lfg sm nm)))
+           (commit-step ps (osm/uimediaopout-broker o) sid 0
+                        (osm/uimediaopout-ok o) (osm/uimediaopout-code o) (osm/uimediaopout-detail o))))
+        ((BStepPowerOnReq sid lro lk fro q lfg nm)
+         (match (osm/os-media-power-on-request mb sid lro lk fro q lfg nm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s) (commit-step ps (osm/uimediasessionstep-broker s)
+                                    (osm/uimediasessionstep-sess-id s)
+                                    (osm/uimediasessionstep-cmd-id s) t "OK" ""))))
+        ((BStepPowerAck sn pi sid cid ppe npe as lsq nm)
+         (let ((o (osm/os-media-on-power-ack mb sn pi sid cid ppe npe as lsq nm)))
+           (commit-step ps (osm/uimediaopout-broker o) sid cid
+                        (osm/uimediaopout-ok o) (osm/uimediaopout-code o) (osm/uimediaopout-detail o))))
+        ((BStepPowerOffObserved sn sid ppe cause nm)
+         (match (osm/os-media-on-power-off-observed mb sn sid ppe cause nm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok n) (commit-step ps (osm/uipowerlostnotice-broker n) sid 0 t "OK" ""))))
+        ((BStepPowerResync sn pi rg cls cf rpe rs nm)
+         (match (osm/os-media-on-power-state-resync mb sn pi rg cls cf rpe rs nm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok mb1) (commit-step ps mb1 0 0 t "OK" ""))))
+        ((BStepOffTimeout sn)
+         (commit-step ps (osm/os-media-on-off-timeout mb sn) 0 0 t "OK" ""))
+        ((BStepPause sid ero)
+         (let ((s (osm/os-media-pause mb sid ero)))
+           (commit-step ps (osm/uimediasessionstep-broker s)
+                        (osm/uimediasessionstep-sess-id s)
+                        (osm/uimediasessionstep-cmd-id s) t "PAUSED" "")))
+        ((BStepStop sid)
+         (let ((s (osm/os-media-stop mb sid)))
+           (commit-step ps (osm/uimediasessionstep-broker s)
+                        (osm/uimediasessionstep-sess-id s)
+                        (osm/uimediasessionstep-cmd-id s) t "STOPPED" "")))
+        ((BStepRevokeAll)
+         (commit-step ps (osm/os-media-revoke-all-permits mb) 0 0 t "REVOKED" ""))
+        ((BStepDisplayRestart nde)
+         (commit-step ps (osm/os-media-on-display-restart mb nde) 0 0 t "DISPLAY_RESTART" ""))
+        ((BStepProducerReplace sn np ccq)
+         (commit-step ps (osm/os-media-on-producer-replace mb sn np ccq) 0 0 t "PRODUCER_REPLACE" "")))))
+
+  ;; Overflow-checked block expiry predicate: `block_ms > 0`, `now_ms >= 0`, `now_ms + block_ms <= expires_ms`.
+  (def- checked-expiry-ok-p ((now-ms i64) (block-ms i64) (expires-ms i64)) -> bool
+    (and (fx>= now-ms 0)
+         (fx> block-ms 0)
+         (fx<= block-ms (max-ts-ms))
+         (fx<= now-ms (fx- (max-ts-ms) block-ms))
+         (fx> expires-ms 0)
+         (fx<= (fx+ now-ms block-ms) expires-ms)))
+
+  ;; Validate a `CapturePermit` against `os-media-permit-read-valid-p`, overflow-checked block expiry
+  ;; (`now_ms + block_ms <= expires_ms`), `SampleIdentity`, and `SensorHwState`.
+  (def os-media-permit-check ((p osm/CapturePermit) (seq-before i64) (seq-after i64) (retries-used i64)
+                              (ident osm/SampleIdentity) (hw osm/SensorHwState)
+                              (now-ms i64) (block-ms i64)) -> bool
+    (let ((mic (osm/SENSOR-MIC)))
+      (and (osm/os-media-permit-read-valid-p
+             p seq-before seq-after retries-used
+             (osm/sampleidentity-boot-id ident) mic
+             (osm/sampleidentity-sess-id ident)
+             (osm/sampleidentity-sess-epoch ident)
+             (osm/sampleidentity-power-epoch ident)
+             (osm/sampleidentity-display-epoch ident)
+             now-ms)
+           (checked-expiry-ok-p now-ms block-ms (osm/capturepermit-expires-ms p))
+           (osm/capturepermit-renewal-enable p)
+           (fx= (osm/sensorhwstate-sensor hw) mic)
+           (fx= (osm/sensorhwstate-state hw) (osm/SENSOR-ON))
+           (not (osm/sensorhwstate-quarantined hw))
+           (not (osm/sensorhwstate-lane-gap hw))
+           (fx= (osm/sensorhwstate-power-epoch hw) (osm/sampleidentity-power-epoch ident))
+           (fx= (osm/sensorhwstate-producer-incarnation hw) (osm/sampleidentity-producer-incarnation ident)))))
+
+  ;; Pure mirror of C11 `adsp_os_media_permit_read_valid` against a published `PermitShmSnapshot`.
+  (def os-media-snapshot-valid-p ((snap PermitShmSnapshot) (ident osm/SampleIdentity)
+                                  (now-ms i64) (block-ms i64)) -> bool
+    (and (fx= (fxand (permitshmsnapshot-seq snap) 1) 0)
+         (permitshmsnapshot-valid snap)
+         (permitshmsnapshot-rail-ok snap)
+         (fx= (permitshmsnapshot-boot-id snap) (osm/sampleidentity-boot-id ident))
+         (fx= (permitshmsnapshot-sensor snap) (osm/SENSOR-MIC))
+         (fx= (permitshmsnapshot-sess-id snap) (osm/sampleidentity-sess-id ident))
+         (fx= (permitshmsnapshot-sess-epoch snap) (osm/sampleidentity-sess-epoch ident))
+         (fx= (permitshmsnapshot-power-epoch snap) (osm/sampleidentity-power-epoch ident))
+         (fx= (permitshmsnapshot-display-epoch snap) (osm/sampleidentity-display-epoch ident))
+         (checked-expiry-ok-p now-ms block-ms (permitshmsnapshot-expires-ms snap))))
+
+  ;; ---- Audited `audio_rt` Kernels for AlienOS `os_media` ----
+
+  ;; Exact f32 constant expression.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Signed 32-bit integer constant expression.
+  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Guarded + denormal-flushed scalar f32 expression.
+  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Fused multiply-add when `fused`, else separate mul + add.
+  (def- mac-f ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused (ir/XFma (ir/TF32) a b c)
+      (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
+
+  ;; Clamp guarded f32 expression into `[lo, hi]` with NaN fallback `fb`.
+  (def- clamp-f ((u ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
+    (let ((f32 (ir/TF32)))
+      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 u (kf32 fb)) (kf32 lo)) (kf32 hi))))
+
+  ;; Build `os-media-mixer-program`: 48 kHz, `max_frames = 960`, `latency = 0`, 4-source stereo mixer with
+  ;; zero-latency linked stereo peak limiter (`8` inputs = 4 stereo sources, `2` outputs = L/R).
+  (def os-media-mixer-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (ld-p (lambda ((idx i64)) -> ir/Expr (ir/XLoad f32 "g_params" (ir/IConst idx))))
+           (body
+             (list
+               (ir/SLet "g0" f32 (clamp-f (ld-p 0) 0.0 2.0 1.0))
+               (ir/SLet "g1" f32 (clamp-f (ld-p 1) 0.0 2.0 1.0))
+               (ir/SLet "g2" f32 (clamp-f (ld-p 2) 0.0 2.0 1.0))
+               (ir/SLet "g3" f32 (clamp-f (ld-p 3) 0.0 2.0 1.0))
+               (ir/SLet "gm" f32 (clamp-f (ld-p 4) 0.0 2.0 1.0))
+               (ir/SLet "ce" f32 (clamp-f (ld-p 5) 0.05 1.0 0.95))
+               (ir/SLet "rl" f32 (clamp-f (ld-p 6) 0.001 0.9999 0.9995))
+               (ir/SLet "sl0" f32 (ir/XFBin (ir/FMul) f32 (safe-f (ir/XIn 0)) (ir/XVar "g0")))
+               (ir/SLet "sl1" f32 (mac-f fused (safe-f (ir/XIn 2)) (ir/XVar "g1") (ir/XVar "sl0")))
+               (ir/SLet "sl2" f32 (mac-f fused (safe-f (ir/XIn 4)) (ir/XVar "g2") (ir/XVar "sl1")))
+               (ir/SLet "sl3" f32 (mac-f fused (safe-f (ir/XIn 6)) (ir/XVar "g3") (ir/XVar "sl2")))
+               (ir/SLet "sr0" f32 (ir/XFBin (ir/FMul) f32 (safe-f (ir/XIn 1)) (ir/XVar "g0")))
+               (ir/SLet "sr1" f32 (mac-f fused (safe-f (ir/XIn 3)) (ir/XVar "g1") (ir/XVar "sr0")))
+               (ir/SLet "sr2" f32 (mac-f fused (safe-f (ir/XIn 5)) (ir/XVar "g2") (ir/XVar "sr1")))
+               (ir/SLet "sr3" f32 (mac-f fused (safe-f (ir/XIn 7)) (ir/XVar "g3") (ir/XVar "sr2")))
+               (ir/SLet "ml" f32 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sl3") (ir/XVar "gm"))))
+               (ir/SLet "mr" f32 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sr3") (ir/XVar "gm"))))
+               (ir/SLet "pk" f32 (ir/XFBin (ir/FPmax) f32
+                                           (ir/XFUn (ir/FAbs) f32 (ir/XVar "ml"))
+                                           (ir/XFUn (ir/FAbs) f32 (ir/XVar "mr"))))
+               (ir/SLet "ep" f32 (ir/XFBin (ir/FPmax) f32
+                                           (ir/XGuard f32 (ir/XLoad f32 "mix_st" (ir/IConst 0)) (kf32 0.0))
+                                           (kf32 0.0)))
+               (ir/SLet "en" f32 (safe-f (ir/XFBin (ir/FPmax) f32 (ir/XVar "pk")
+                                                   (ir/XFBin (ir/FMul) f32 (ir/XVar "ep") (ir/XVar "rl")))))
+               (ir/SStore f32 "mix_st" (ir/IConst 0) (ir/XVar "en"))
+               (ir/SLet "lg" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ce") (ir/XVar "en"))
+                                             (ir/XFBin (ir/FDiv) f32 (ir/XVar "ce") (ir/XVar "en"))
+                                             (kf32 1.0)))
+               (ir/SLet "nc" f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "ce")))
+               (ir/SLet "ol" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
+                                                                   (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "ml") (ir/XVar "lg")))
+                                                                   (ir/XVar "nc"))
+                                           (ir/XVar "ce")))
+               (ir/SLet "or" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
+                                                                   (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "mr") (ir/XVar "lg")))
+                                                                   (ir/XVar "nc"))
+                                           (ir/XVar "ce")))
+               (ir/SOut 0 (ir/XVar "ol"))
+               (ir/SOut 1 (ir/XVar "or"))))
+           (regs (list (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
+                       (ir/make-region "mix_st" (ir/EF32) 4 16 (ir/KState) "mix")))
+           (ps (list (sc/make-paramspec 0 "src0_gain" "g_params" 0 0.0 2.0 1.0 t 0.0)
+                     (sc/make-paramspec 1 "src1_gain" "g_params" 1 0.0 2.0 1.0 t 0.0)
+                     (sc/make-paramspec 2 "src2_gain" "g_params" 2 0.0 2.0 1.0 t 0.0)
+                     (sc/make-paramspec 3 "src3_gain" "g_params" 3 0.0 2.0 1.0 t 0.0)
+                     (sc/make-paramspec 4 "master_gain" "g_params" 4 0.0 2.0 1.0 t 0.0)
+                     (sc/make-paramspec 5 "ceiling" "g_params" 5 0.05 1.0 0.95 t 0.0)
+                     (sc/make-paramspec 6 "release" "g_params" 6 0.001 0.9999 0.9995 t 0.0)))
+           (st (ir/make-step "mix" (ir/SKFrame) 8 2 body))
+           (kern (ir/make-kernel "adsp_os_media_mixer" 960 8 2 (list 48000) 6 16 8 fused 16777216 regs (list st))))
+      (sc/program-build kern 0 ps nil nil nil
+                        (list (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2) (sc/WireIn 3)
+                                    (sc/WireIn 4) (sc/WireIn 5) (sc/WireIn 6) (sc/WireIn 7)))
+                        (list (sc/WireOut 0 0) (sc/WireOut 0 1))
+                        nil nil nil)))
+
+  ;; Filter out `_adsp_*` scheduler/template regions when reusing sub-kernel regions.
+  (def- user-regions-only ((rs (list ir/Region)) (acc (list ir/Region))) -> (list ir/Region)
+    (if (null rs) (reverse acc)
+      (let* ((r (car rs))
+             (nm (ir/region-name r))
+             (is-tmpl (and (fx>= (len nm) 6) (equal (sub nm 0 6) "_adsp_"))))
+        (user-regions-only (cdr rs) (if is-tmpl acc (cons r acc))))))
+
+  ;; Build `os-media-voice-capture-program`: 48 kHz, `max_frames = 960`, `latency = 608` (128-fr AEC carry-over +
+  ;; 480-fr NS), inputs `[capture, far_end, capture_validity]`, outputs `[speaker, send]`, with kernel-side
+  ;; defense-in-depth multiplying BOTH `capture` and `send` by `(capture_validity > 0.5) ? 1.0 : 0.0`.
+  (def os-media-voice-capture-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (aec-p (naec/w9-aec-program 48000 fused))
+           (aec-k (sc/program-kernel aec-p))
+           (aec-regs (user-regions-only (ir/kernel-regions aec-k) nil))
+           (aec-steps (ir/kernel-steps aec-k))
+           (aec-blk-st (nth 0 aec-steps))
+           (aec-fr-st (nth 1 aec-steps))
+           (lvl-e (ir/XCvt (ir/CvtFI32) f32 i32
+                           (clamp-f (ir/XLoad f32 "g_params" (ir/IConst 0)) 0.0 3.0 2.0)))
+           ;; Step 0: kernel-side ingress gate multiplying `capture` by `(capture_validity > 0.5) ? 1.0 : 0.0`.
+           (gate-step
+             (ir/make-step "gate" (ir/SKFrame) 3 3
+               (list
+                 (ir/SLet "cv" f32 (ir/XGuard f32 (ir/XIn 2) (kf32 0.0)))
+                 (ir/SLet "gm" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (kf32 0.5) (ir/XVar "cv"))
+                                               (kf32 1.0) (kf32 0.0)))
+                 (ir/SOut 0 (safe-f (ir/XFBin (ir/FMul) f32 (safe-f (ir/XIn 0)) (ir/XVar "gm"))))
+                 (ir/SOut 1 (safe-f (ir/XIn 1)))
+                 (ir/SOut 2 (ir/XVar "gm")))))
+           ;; Step 3: 480-frame 3-band 48 kHz NoiseSuppressor operating on AEC send output.
+           (ns-blk-body
+             (append
+               (list (ir/SFor "i" 480
+                       (list (ir/SStore f32 "vc_full" (ir/IVar "i")
+                                        (safe-f (ir/XFBin (ir/FMul) f32
+                                                          (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0))
+                                                          (kf32 32768.0)))))))
+               (append
+                 (nsb/emit-split-analysis-48k fused "vc_full" "ns_b0" "ns_b1" "ns_b2" "nsb")
+                 (append
+                   (nns/emit-ns-analyze-process fused 3 lvl-e)
+                   (append
+                     (nsb/emit-split-synthesis-48k fused "ns_b0" "ns_b1" "ns_b2" "vc_full" "nsb")
+                     (list
+                       (ir/SFor "i" 480
+                         (list (ir/SStore f32 "vc_out" (ir/IVar "i")
+                                          (safe-f (ir/XFBin (ir/FMul) f32
+                                                            (ir/XLoad f32 "vc_full" (ir/IVar "i"))
+                                                            (kf32 (f64/ 1.0 32768.0)))))))
+                       (ir/SStore i32 "vc_meta" (ir/IConst 0) (ki32 0))))))))
+           (ns-blk-st (ir/make-step "ns" (ir/SKBlock 480) 1 0 ns-blk-body))
+           ;; Step 4: emit denoised `send` multiplied by `(capture_validity > 0.5) ? 1.0 : 0.0` (defense-in-depth).
+           (ns-fr-st
+             (ir/make-step "ns" (ir/SKFrame) 1 1
+               (list
+                 (ir/SLet "ri" i32 (ir/XLoad i32 "vc_meta" (ir/IConst 0)))
+                 (ir/SLet "ns_s" f32 (ir/XLoad f32 "vc_out" (ir/IClamp 0 479 (ir/IVar "ri"))))
+                 (ir/SOut 0 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "ns_s") (ir/XIn 0))))
+                 (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ki32 1)))
+                 (ir/SStore i32 "vc_meta" (ir/IConst 0)
+                            (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ki32 480))
+                                        (ir/XVar "rn") (ki32 0))))))
+           (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "") aec-regs)
+                         (append (nns/ns-const-regions 48000)
+                           (append (nns/ns-state-regions 48000 "ns")
+                                   (list (ir/make-region "vc_full" (ir/EF32) 480 16 (ir/KState) "ns")
+                                         (ir/make-region "vc_out" (ir/EF32) 480 16 (ir/KState) "ns")
+                                         (ir/make-region "vc_meta" (ir/EI32) 4 16 (ir/KState) "ns"))))))
+           (consts (append (sc/program-consts aec-p) (nns/ns-const-inits 48000)))
+           (resets (append (sc/program-resets aec-p) (nns/ns-resets)))
+           (ps (list (sc/make-paramspec 0 "ns_level" "g_params" 0 0.0 3.0 2.0 t 0.0)))
+           (kern (ir/make-kernel "adsp_os_media_voice_cap" 960 3 2 (list 48000) 6 8 4 fused 536870912
+                                 regs (list gate-step aec-blk-st aec-fr-st ns-blk-st ns-fr-st))))
+      (sc/program-build kern 608 ps nil nil nil
+                        (list (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2))
+                              (list (sc/WireOut 0 0) (sc/WireOut 0 1) (sc/WireOut 0 2))
+                              nil
+                              (list (sc/WireOut 2 1))
+                              (list (sc/WireOut 0 2)))
+                        (list (sc/WireOut 2 0) (sc/WireOut 4 0))
+                        resets consts nil))))

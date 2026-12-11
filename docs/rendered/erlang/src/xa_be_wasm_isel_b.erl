@@ -190,11 +190,15 @@ xa_be_wasm_fwd_depth(Bi, J, D, Fx) ->
             end
     end.
 
-%% Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+%% Emit the copy of an edge (sequential direct stores when conflict-free, else parallel stack copy).
 xa_be_wasm_edge_copy(Bref, J, Fx, Mc, Acc) ->
-    Params = maps:get(J, maps:get("bparams", Fx, nil), nil),
-    R = xa_be_wasm_edge_push(xa_air_v_op_arg2(Bref), Params, Fx, Mc, Acc),
-    al_cons(xa_be_wasm_edge_pop(lists:reverse(Params), Fx, al_car(R)), al_cdr(R)).
+    xa_be_wasm_edge_copy_opt(
+        xa_air_v_op_arg2(Bref),
+        maps:get(J, maps:get("bparams", Fx, nil), nil),
+        Fx,
+        Mc,
+        Acc
+    ).
 
 %% Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
 xa_be_wasm_edge(Bref, Bi, D, Fx, Mc, Acc) ->
@@ -612,7 +616,7 @@ xa_be_wasm_emit_switch(Args, Bi, D, Fx, Mc, Acc) ->
     Valp = (xa_be_wasm_opty(Scrut, Fx) =:= "val"),
     xa_be_wasm_switch_arms(Scrut, Valp, Arms, Dflt, Bi, D, Fx, Mc, Acc).
 
-%% Emit each switch arm test, then the default edge.
+%% Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge.
 xa_be_wasm_switch_arms(Scrut, Valp, Arms, Dflt, Bi, D, Fx, Mc, Acc) ->
     case (Arms =:= nil orelse Arms =:= []) of
         true -> xa_be_wasm_edge(Dflt, Bi, D, Fx, Mc, Acc);
@@ -628,25 +632,40 @@ xa_be_wasm_switch_arms(Scrut, Valp, Arms, Dflt, Bi, D, Fx, Mc, Acc) ->
                     false -> al_cons(xa_obj_wasm_i64_const(Key, al_car(R0)), al_cdr(R0))
                 end
             end,
-            R2 = xa_be_wasm_edge(
-                Bref,
-                Bi,
-                al_wrap((D + 1)),
-                Fx,
-                al_cdr(R1),
-                xa_obj_wasm_if(64, al_cons(81, al_car(R1)))
-            ),
-            xa_be_wasm_switch_arms(
-                Scrut,
-                Valp,
-                al_cdr(Arms),
-                Dflt,
-                Bi,
-                D,
-                Fx,
-                al_cdr(R2),
-                xa_obj_wasm_end(al_car(R2))
-            )
+            case al_truthy(xa_be_wasm_brif_p(Bref, Bi, Fx)) of
+                true ->
+                    xa_be_wasm_switch_arms(
+                        Scrut,
+                        Valp,
+                        al_cdr(Arms),
+                        Dflt,
+                        Bi,
+                        D,
+                        Fx,
+                        al_cdr(R1),
+                        xa_be_wasm_brif(Bref, Bi, D, Fx, al_cons(81, al_car(R1)))
+                    );
+                false ->
+                    R2 = xa_be_wasm_edge(
+                        Bref,
+                        Bi,
+                        al_wrap((D + 1)),
+                        Fx,
+                        al_cdr(R1),
+                        xa_obj_wasm_if(64, al_cons(81, al_car(R1)))
+                    ),
+                    xa_be_wasm_switch_arms(
+                        Scrut,
+                        Valp,
+                        al_cdr(Arms),
+                        Dflt,
+                        Bi,
+                        D,
+                        Fx,
+                        al_cdr(R2),
+                        xa_obj_wasm_end(al_car(R2))
+                    )
+            end
     end.
 
 %% Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
@@ -1458,7 +1477,7 @@ xa_be_wasm_emit_insts(Insts, I, N, Bi, Fx, Mc, Acc) ->
                     (not al_null(maps:get(Dn, maps:get("dead-add16", Fx, nil), nil))))) of
                 true -> xa_be_wasm_emit_insts(Insts, al_wrap((I + 1)), N, Bi, Fx, Mc, Acc);
                 false -> case (not al_null(maps:get(al_wrap((al_wrap((Bi * 4294967296)) + I)), maps:get("vpair-pos", Fx, nil), nil))) of
-                    true -> R = xa_be_wasm_emit_vpair(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), Fx, Mc, Acc),
+                    true -> R = xa_be_wasm_emit_vpair(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), Bi, I, Fx, Mc, Acc),
                     xa_be_wasm_emit_insts(Insts, al_wrap((I + 2)), N, Bi, Fx, al_cdr(R), al_car(R));
                     false -> Src = xa_air_inst_src(Ins),
                     Acc0 = case ((not (Src =:= nil orelse Src =:= [])) andalso (not al_null(xa_be_wasm_o(Mc, "dbg")))) of

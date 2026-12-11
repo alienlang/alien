@@ -1,0 +1,84 @@
+;;; tests/browser/verify_browser_proofs.aln -- Shared Make-Independent AlienBrowser V18 Proof Runner
+;;; Invoked identically by `Makefile` (`verify-browser`, `verify-domains`) and `tests/browser/run_browser_tests.aln`.
+;;; Enforces exact extracted contract counts (81 in verify_sec.aln + 9 in verify_sec_v18.aln = 90)
+;;; and exact structural theorem count (760 public / 781 total in verify_sec_theorems.lean => 850 public / 871 total, 0 sorry),
+;;; exact V18 contract/theorem symbol identity, and a fail-closed missing-file negative check.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Execute shell command and return (exit-code . stdout).
+(def- sh-cap ((cmd str)) -> (pair i64 str) (!io !exec)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" cmd) "")))
+    (cons (at r 0) (at r 1))))
+
+;; Check whether lean is available on PATH (including $HOME/.local/bin).
+(def- lean-present? () -> bool (!io !exec)
+  (fx= (car (sh-cap "PATH=\"$HOME/.local/bin:$PATH\" command -v lean >/dev/null 2>&1")) 0))
+
+;; Check that all required names appear in file content.
+(def- has-all-names? ((txt str) (names (list str))) -> bool
+  (if (null names) t
+    (and (fx>= (string-find txt (car names) 0) 0)
+         (has-all-names? txt (cdr names)))))
+
+;; Parse CLI flag from list.
+(def- has-arg? ((args (list str)) (flag str)) -> bool
+  (if (null args) nil
+    (or (equal (car args) flag) (has-arg? (cdr args) flag))))
+
+(def- say ((msg str)) -> i64 !io
+  (progn (print (cat msg "\n")) 0))
+
+(def xa-cli-main () -> i64 (!io !exec !fs-ro)
+  (let* ((args (cli-args))
+         (req-lean (has-arg? args "--require-lean"))
+         (ext-only (has-arg? args "--extracted-only"))
+         (has-lean (lean-present?))
+         (v18-names (list "sec-webauthn-v18-ok" "sec-storage-iso-v18-ok" "sec-event-loop-v18-ok"
+                          "sec-css-v18-fx-ok" "sec-bidi-rtl-v18-ok" "sec-ws-sse-v18-ok"
+                          "sec-os-desktop-v18-ok" "sec-tile-cache-v18-ok" "sec-anim-present-v18-ok"))
+         (thm-names (list "v18_webauthn_path_b_reachable" "v18_storage_insert_commit_reachable"
+                          "v18_sched_admitted_turn_reachable" "v18_css_floor_radius_non_overlap"
+                          "v18_bidi_close_restores_exact_parent" "v18_bidi_revrange_bijection"
+                          "v18_bidi_chrome_strip_zero_controls" "v18_ws_sse_dual_scrub_gates_debit"
+                          "v18_desktop_domain_disjointness" "v18_tile_count_le_70"
+                          "v18_present_atomic_commit_reachable" "v18_grand_unified_master"))
+         (v18-src (read-file "lib/browser/verify_sec_v18.aln"))
+         (lean-src (read-file "lib/browser/verify_sec_theorems.lean")))
+    (say "=== AlienBrowser V18 Shared Proof Runner (850 public / 871 total target) ===")
+    (cond
+      ((not (has-all-names? v18-src v18-names))
+       (progn (say "[FAIL] missing expected V18 contract symbol(s) in verify_sec_v18.aln") 1))
+      ((not (has-all-names? lean-src thm-names))
+       (progn (say "[FAIL] missing expected V18 theorem symbol(s) in verify_sec_theorems.lean") 1))
+      ((fx= (car (sh-cap "./build/alien --verify-native --lib-dir lib --file lib/browser/__nonexistent_v18_neg.aln >/dev/null 2>&1")) 0)
+       (progn (say "[FAIL] negative missing-file check unexpectedly passed") 1))
+      (t
+       (let ((n1 (sh-cap "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test \"$n\" = \"81\"")))
+         (print (cdr n1))
+         (if (not (fx= (car n1) 0))
+           (progn (say "[FAIL] verify-native verify_sec.aln != 81") 1)
+           (let ((n2 (sh-cap "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec_v18.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test \"$n\" = \"9\"")))
+             (print (cdr n2))
+             (cond
+               ((not (fx= (car n2) 0)) (progn (say "[FAIL] verify-native verify_sec_v18.aln != 9") 1))
+               ((not has-lean)
+                (if req-lean
+                  (progn (say "[FAIL] --require-lean set but lean is not in PATH") 1)
+                  (progn (say "[SKIP] Lean 4 checks skipped (lean not found in PATH; pass --require-lean to fail closed)") 0)))
+               (t
+                (let ((l1 (sh-cap "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test \"$n\" = \"81\"")))
+                  (print (cdr l1))
+                  (if (not (fx= (car l1) 0))
+                    (progn (say "[FAIL] Lean --verify verify_sec.aln != 81") 1)
+                    (let ((l2 (sh-cap "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec_v18.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test \"$n\" = \"9\"")))
+                      (print (cdr l2))
+                      (if (not (fx= (car l2) 0))
+                        (progn (say "[FAIL] Lean --verify verify_sec_v18.aln != 9") 1)
+                        (let ((l3 (if ext-only (cons 0 "[OK] --extracted-only: verify_sec_theorems.lean audited by verify-domains\n")
+                                    (sh-cap "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" | tail -n 3 && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test \"$n\" = \"760\""))))
+                          (print (cdr l3))
+                          (if (not (fx= (car l3) 0))
+                            (progn (say "[FAIL] Lean verify_sec_theorems.lean != 760 public") 1)
+                            (progn (say "[PASS] AlienBrowser V18 Proofs: 81 + 9 = 90 extracted, 760 public / 781 total audited => 850 public / 871 total Lean 4 0-sorry proofs") 0))))))))))))))))

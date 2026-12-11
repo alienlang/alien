@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -463,7 +463,8 @@ func xaBeWasmOp(op any, want any, boxed any, fx any, mc any, acc any) any {
 		} else if (want == 124) {
 			return alCons(xaObjWasmF64ConstBits(bits, acc), mc)
 		} else if (want == 125) {
-			return alCons(alCons(182, xaObjWasmF64ConstBits(bits, acc)), mc)
+			fb := xaBeWasmF32ExactBits(bits)
+			return alCons(func() any { if (fb == nil) { return alCons(182, xaObjWasmF64ConstBits(bits, acc)) }; return xaObjWasmF32ConstBits(fb, acc) }(), mc)
 		} else if (want == 127) {
 			return alCons(xaObjWasmI32Const(alMod(bits, 4294967296), acc), mc)
 		} else {
@@ -1223,11 +1224,25 @@ func xaBeWasmEmitCall(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		sp := xaBeWasmSafepointP(ins, alGet(mc, "nogc"))
 		xs := func() any { if alTruthy(sp) { return xaBeWasmAcross(bi, ii, fx) }; return nil }()
 		a0 := xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
-		cr := xaBeWasmEmitCallCore(nm, alTail(args), fx, mc, a0)
-		info := nth(3, cr)
 		ds := xaAirInstDsts(ins)
+		info0 := xaBeWasmFnInfo(nm, mc)
+		dsk := func() any {
+			if ((!(info0 == nil)) &&
+				(!(alTruthy(nth(4, info0)))) &&
+				(!(xaBeWasmInfoRvt(info0) == nil)) &&
+				pairp(ds) &&
+				(alTail(ds) == nil)) {
+				return xaBeWasmSlotOf(xaAirVDstName(alHead(ds)), fx)
+			} else {
+				return nil
+			}
+		}()
+		cr := xaBeWasmEmitCallCore(nm, alTail(args), fx, mc, xaBeWasmSlotPre(dsk, fx, a0))
+		info := nth(3, cr)
 		a1 := func() any {
-			if alTruthy(nth(4, info)) {
+			if (!(dsk == nil)) {
+				return xaObjWasmMem(55, 3, alWrap((8 * dsk)), xaBeWasmConv(nth(2, cr), 126, nth(0, cr)))
+			} else if alTruthy(nth(4, info)) {
 				p := xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, nil)
 				return xaBeWasmNativePad(
 					alTail(p),
@@ -1279,12 +1294,21 @@ func xaBeWasmCloArgv(tailP any, fx any, acc any) any {
 func xaBeWasmEmitCallClo(ins any, bi any, ii any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	cargs := alTail(args)
+	ds := xaAirInstDsts(ins)
+	dsk := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaBeWasmSlotOf(xaAirVDstName(alHead(ds)), fx) }; return nil }()
 	xs := xaBeWasmAcross(bi, ii, fx)
 	a0 := xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
 	r1 := xaBeWasmStage(cargs, 0, fx, mc, a0)
-	r2 := xaBeWasmCloCallee(alHead(args), xaListLen(cargs), nil, fx, alTail(r1), alHead(r1))
-	a3 := xaObjWasmCallIndirect(xaBeWasmCloType(), alHead(r2))
-	a4 := xaBeWasmRecv(xaAirInstDsts(ins), 126, nil, fx, xaBeWasmClearStage(xaListLen(cargs), fx, a3))
+	r2 := xaBeWasmCloCallee(
+		alHead(args),
+		xaListLen(cargs),
+		nil,
+		fx,
+		alTail(r1),
+		xaBeWasmSlotPre(dsk, fx, alHead(r1)),
+	)
+	a3 := xaBeWasmClearStage(xaListLen(cargs), fx, xaObjWasmCallIndirect(xaBeWasmCloType(), alHead(r2)))
+	a4 := func() any { if (!(dsk == nil)) { return xaObjWasmMem(55, 3, alWrap((8 * dsk)), a3) }; return xaBeWasmRecv(ds, 126, nil, fx, a3) }()
 	return alCons(xaBeWasmReload(xs, fx, a4), alTail(r2))
 }
 
@@ -1293,6 +1317,7 @@ func xaBeWasmEmitAlloc(ins any, bi any, ii any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	opN := nth(0, args)
 	opH := nth(1, args)
+	dn := xaAirVDstName(alHead(xaAirInstDsts(ins)))
 	xs := xaBeWasmAcross(bi, ii, fx)
 	ta := alGet(fx, "ta")
 	tb := alGet(fx, "tb")
@@ -1305,13 +1330,9 @@ func xaBeWasmEmitAlloc(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		(!(alTruthy(xaBeWasmAnyLocalValP(xs, fx)))) &&
 		(!(hdrInfo == nil))) {
 		sz := xaBeWasmAlign(xaAirVOpArg1(opN), 8)
-		r1 := xaBeWasmOp(opH, 126, nil, fx, mc, xaObjWasmI64Const(sz, acc))
-		return alCons(xaBeWasmSet(
-			xaAirVDstName(alHead(xaAirInstDsts(ins))),
-			126,
-			fx,
-			xaObjWasmCall(nth(0, hdrInfo), alHead(r1)),
-		), alTail(r1))
+		sk := xaBeWasmSlotOf(dn, fx)
+		r1 := xaBeWasmOp(opH, 126, nil, fx, mc, xaObjWasmI64Const(sz, xaBeWasmSlotPre(sk, fx, acc)))
+		return alCons(xaBeWasmSetPre(dn, sk, 126, fx, xaObjWasmCall(nth(0, hdrInfo), alHead(r1))), alTail(r1))
 	} else {
 		r0 := func() any {
 			if alTruthy(immP) {
@@ -1364,8 +1385,8 @@ func xaBeWasmEmitAlloc(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		}()
 		a2 := xaBeWasmAsm(alHead(r0), ltee(tb), op(167))
 		r3 := xaBeWasmOp(opH, 126, nil, fx, alTail(r0), a2)
-		a4 := xaBeWasmAsm(alHead(r3), mem(55, 3, 0), lget(tb))
-		return alCons(xaBeWasmSet(xaAirVDstName(alHead(xaAirInstDsts(ins))), 126, fx, a4), alTail(r3))
+		a4 := xaObjWasmMem(55, 3, 0, alHead(r3))
+		return alCons(xaBeWasmSetFromLocal(dn, tb, fx, a4), alTail(r3))
 	}
 }
 
@@ -1401,10 +1422,9 @@ func xaBeWasmEmitAllocFill(ins any, bi any, ii any, fx any, mc any, acc any) any
 		__th_1 := alHead(r4)
 		__th_2 := xaObjWasmI64Const(wbs, __th_1)
 		__th_3 := xaObjWasmI64Const(func() any { if alTruthy(vfill) { return 1 }; return 0 }(), __th_2)
-		__th_4 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_alloc_fill", alTail(r4))), __th_3)
-		return xaObjWasmLocalGet(tb, __th_4)
+		return xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_alloc_fill", alTail(r4))), __th_3)
 	}()
-	return alCons(xaBeWasmSet(xaAirVDstName(alHead(xaAirInstDsts(ins))), 126, fx, a5), alTail(r4))
+	return alCons(xaBeWasmSetFromLocal(xaAirVDstName(alHead(xaAirInstDsts(ins))), tb, fx, a5), alTail(r4))
 }
 
 // Lower h.clo.new: static closure for capture-free functions, else rt_alloc_clo + capture stores with barriers.
@@ -1418,7 +1438,8 @@ func xaBeWasmEmitCloNew(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		if (clbl == nil) {
 			panic(alCat("unsupported on wasm32: unknown builtin closure ", alStr(fname)))
 		} else {
-			return alCons(xaBeWasmSet(dname, 126, fx, xaBeWasmAddr64(clbl, 4, acc)), mc)
+			sk := xaBeWasmSlotOf(dname, fx)
+			return alCons(xaBeWasmSetPre(dname, sk, 126, fx, xaBeWasmAddr64(clbl, 4, xaBeWasmSlotPre(sk, fx, acc))), mc)
 		}
 	} else {
 		nenv := xaListLen(envs)
@@ -1440,7 +1461,7 @@ func xaBeWasmEmitCloNew(ins any, bi any, ii any, fx any, mc any, acc any) any {
 			return xaObjWasmLocalSet(tb, __th_8)
 		}()
 		r := xaBeWasmCloFill(envs, 0, fx, mc, a1)
-		return alCons(xaBeWasmSet(dname, 126, fx, xaObjWasmLocalGet(tb, alHead(r))), alTail(r))
+		return alCons(xaBeWasmSetFromLocal(dname, tb, fx, alHead(r)), alTail(r))
 	}
 }
 
@@ -1472,8 +1493,9 @@ func xaBeWasmOp2(args any, vt any, fx any, mc any, acc any) any {
 // Lower a two-operand integer ALU op (delegates to `xa-be-wasm-push-alu` for `& 0xffffffff` and `+/- 0` peepholes).
 func xaBeWasmAlu(ins any, op64 any, op32 any, fx any, mc any, acc any) any {
 	dn := xaAirVDstName(alHead(xaAirInstDsts(ins)))
-	r := xaBeWasmPushAlu(ins, op64, op32, fx, mc, acc)
-	return alCons(xaBeWasmSet(dn, nth(2, r), fx, nth(0, r)), nth(1, r))
+	sk := xaBeWasmSlotOf(dn, fx)
+	r := xaBeWasmPushAlu(ins, op64, op32, fx, mc, xaBeWasmSlotPre(sk, fx, acc))
+	return alCons(xaBeWasmSetPre(dn, sk, nth(2, r), fx, nth(0, r)), nth(1, r))
 }
 
 // Operand valtype used for an integer compare (i32 when an operand is a b1 value).
@@ -1499,8 +1521,10 @@ func xaBeWasmCmp(ins any, op64 any, op32 any, fx any, mc any, acc any) any {
 func xaBeWasmShift(ins any, kind any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	d := alHead(xaAirInstDsts(ins))
+	dn := xaAirVDstName(d)
+	sk := xaBeWasmSlotOf(dn, fx)
 	dt := xaBeWasmTyname(xaAirVDstType(d))
-	r0 := xaBeWasmOp(nth(0, args), 126, nil, fx, mc, acc)
+	r0 := xaBeWasmOp(nth(0, args), 126, nil, fx, mc, xaBeWasmSlotPre(sk, fx, acc))
 	zm := xaBeWasmZmask(dt)
 	a1 := func() any {
 		if (alEqual(kind, "shr") && (!(zm == nil))) {
@@ -1519,116 +1543,17 @@ func xaBeWasmShift(ins any, kind any, fx any, mc any, acc any) any {
 			return 135
 		}
 	}()
-	return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, alCons(opc, alHead(r1)))), alTail(r1))
+	return alCons(xaBeWasmSetPre(dn, sk, 126, fx, xaBeWasmWrap(dt, alCons(opc, alHead(r1)))), alTail(r1))
 }
 
-// Detect signed overflow by shifting the wrapped product back, avoiding division for positive powers of two.
-func xaBeWasmMulPow2Ovf(ins any, k any, fx any, mc any, acc any) any {
-	r := xaBeWasmOp(alHead(xaAirInstArgs(ins)), 126, nil, fx, mc, acc)
-	ds := xaAirInstDsts(ins)
-	x := alGet(fx, "ta")
-	p := alGet(fx, "tc")
-	a := xaBeWasmAsm(alHead(r), ltee(x), i64(k), op(134), ltee(p), i64(k), op(135), lget(x), op(82))
-	a1 := func() any { if (alTail(ds) == nil) { return xaObjWasmDrop(a) }; return xaBeWasmSet(xaAirVDstName(nth(1, ds)), 127, fx, a) }()
-	return alCons(xaBeWasmSet(xaAirVDstName(alHead(ds)), 126, fx, xaObjWasmLocalGet(p, a1)), alTail(r))
-}
-
-// Avoid the generic multiply/divide overflow check for hot fixnum boxing and other constant shifts.
+// Lower l.mul.ovf through fast constant-range, power-of-two, and squaring overflow paths.
 func xaBeWasmMulOvf(ins any, fx any, mc any, acc any) any {
-	b := nth(1, xaAirInstArgs(ins))
-	k := func() any { if alEq(xaAirVOpTag(b), alSym("imm-i")) { return xaAirOptU64Pow2Exp(xaAirVOpArg1(b)) }; return -1 }()
-	if ((k > 0) && (k < 63)) {
-		return xaBeWasmMulPow2Ovf(ins, k, fx, mc, acc)
-	} else {
-		return xaBeWasmOvf(ins, "mul", fx, mc, acc)
-	}
+	return xaBeWasmMulOvfFast(ins, fx, mc, acc)
 }
 
-// Lower overflow-checked and carry ops producing (result, flag).
+// Lower overflow-checked and carry ops producing (result, flag) via constant-RHS and zero-temp fast paths.
 func xaBeWasmOvf(ins any, kind any, fx any, mc any, acc any) any {
-	args := xaAirInstArgs(ins)
-	dsts := xaAirInstDsts(ins)
-	rn := xaAirVDstName(nth(0, dsts))
-	fn0 := func() any { if (xaListLen(dsts) >= 2) { return xaAirVDstName(nth(1, dsts)) }; return nil }()
-	ta := alGet(fx, "ta")
-	tb := alGet(fx, "tb")
-	tc := alGet(fx, "tc")
-	r0 := xaBeWasmOp(nth(0, args), 126, nil, fx, mc, acc)
-	a0 := xaObjWasmLocalSet(ta, alHead(r0))
-	r1 := xaBeWasmOp(nth(1, args), 126, nil, fx, alTail(r0), a0)
-	a1 := xaObjWasmLocalSet(tb, alHead(r1))
-	a2 := xaBeWasmStrCase(
-		kind,
-		"add"(
-			xaBeWasmAsm(
-				a1,
-				lget(ta),
-				lget(tb),
-				op(124),
-				ltee(tc),
-				lget(ta),
-				op(133),
-				lget(tc),
-				lget(tb),
-				op(133),
-				op(131),
-				i64(0),
-				op(83),
-			),
-		),
-		"sub"(
-			xaBeWasmAsm(
-				a1,
-				lget(ta),
-				lget(tb),
-				op(125),
-				lset(tc),
-				lget(ta),
-				lget(tb),
-				op(133),
-				lget(ta),
-				lget(tc),
-				op(133),
-				op(131),
-				i64(0),
-				op(83),
-			),
-		),
-		"addc"(xaBeWasmAsm(a1, lget(ta), lget(tb), op(124), ltee(tc), lget(ta), op(84))),
-		"subc"(xaBeWasmAsm(a1, lget(ta), lget(tb), op(125), lset(tc), lget(ta), lget(tb), op(84))),
-		else_(
-			xaBeWasmAsm(
-				a1,
-				lget(ta),
-				lget(tb),
-				op(126),
-				lset(tc),
-				lget(ta),
-				op(80),
-				if_(127),
-				i32(0),
-				else_(),
-				lget(ta),
-				i64(-1),
-				op(81),
-				if_(127),
-				lget(tb),
-				i64(-9223372036854775808),
-				op(81),
-				else_(),
-				lget(tc),
-				lget(ta),
-				op(127),
-				lget(tb),
-				op(82),
-				end(),
-				end(),
-			),
-		),
-	)
-	a3 := func() any { if (fn0 == nil) { return xaObjWasmDrop(a2) }; return xaBeWasmSet(fn0, 127, fx, a2) }()
-	a4 := xaBeWasmSet(rn, 126, fx, xaObjWasmLocalGet(tc, a3))
-	return alCons(a4, alTail(r1))
+	return xaBeWasmOvfFast(ins, kind, fx, mc, acc)
 }
 
 // Lower l.sdiv/l.udiv/l.srem/l.urem via compact constant-divisor fast path or outlined stubs.
@@ -1742,9 +1667,10 @@ func xaBeWasmOpty(op any, fx any) any {
 func xaBeWasmMove(ins any, fx any, mc any, acc any) any {
 	d := alHead(xaAirInstDsts(ins))
 	dn := xaAirVDstName(d)
+	sk := xaBeWasmSlotOf(dn, fx)
 	vt := xaBeWasmLvt(dn, fx)
-	r := xaBeWasmOp(alHead(xaAirInstArgs(ins)), vt, nil, fx, mc, acc)
-	return alCons(xaBeWasmSet(dn, vt, fx, alHead(r)), alTail(r))
+	r := xaBeWasmOp(alHead(xaAirInstArgs(ins)), vt, nil, fx, mc, xaBeWasmSlotPre(sk, fx, acc))
+	return alCons(xaBeWasmSetPre(dn, sk, vt, fx, alHead(r)), alTail(r))
 }
 
 // Name of the specialized 1-arg 64-bit load helper for constant offset `k`, or nil.
@@ -1803,6 +1729,9 @@ func xaBeWasmEmitLoad(ins any, fx any, mc any, acc any) any {
 	ty := xaBeWasmImmType(args)
 	rest := func() any { if (ty == nil) { return args }; return alTail(args) }()
 	d := alHead(xaAirInstDsts(ins))
+	dn := xaAirVDstName(d)
+	sk := xaBeWasmSlotOf(dn, fx)
+	a0 := xaBeWasmSlotPre(sk, fx, acc)
 	mty := func() any { if (ty == nil) { return xaBeWasmTyname(xaAirVDstType(d)) }; return ty }()
 	off := func() any { if pairp(alTail(rest)) { return nth(1, rest) }; return []any{alSym("imm-i"), 0} }()
 	ldInfo := xaBeWasmFnInfo("__wasm_ld64_o", mc)
@@ -1810,56 +1739,55 @@ func xaBeWasmEmitLoad(ins any, fx any, mc any, acc any) any {
 	chkP := (!(xaBeWasmFnInfo("__wasm_chk8", mc) == nil))
 	if ((!(ldInfo == nil)) && (xaBeWasmMemVt(mty) == 126) && (xaBeWasmMemWidth(mty) == 8)) {
 		spec := func() any { if alEq(xaAirVOpTag(off), alSym("imm-i")) { return xaBeWasmLd64OffStub(xaAirVOpArg1(off)) }; return nil }()
-		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, acc)
+		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, a0)
 		if (!(spec == nil)) {
-			return alCons(xaBeWasmSet(
-				xaAirVDstName(d),
-				126,
-				fx,
-				xaObjWasmCall(xaBeWasmFidx(spec, alTail(r0)), alHead(r0)),
-			), alTail(r0))
+			return alCons(xaBeWasmSetPre(dn, sk, 126, fx, xaObjWasmCall(xaBeWasmFidx(spec, alTail(r0)), alHead(r0))), alTail(r0))
 		} else {
 			r1 := xaBeWasmOp(off, 126, nil, fx, alTail(r0), alHead(r0))
-			return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaObjWasmCall(nth(0, ldInfo), alHead(r1))), alTail(r1))
+			return alCons(xaBeWasmSetPre(dn, sk, 126, fx, xaObjWasmCall(nth(0, ldInfo), alHead(r1))), alTail(r1))
 		}
 	} else if ((!(ld8Info == nil)) && alEqual(mty, "i8")) {
-		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, acc)
+		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, a0)
 		if (alEq(xaAirVOpTag(off), alSym("imm-i")) && (xaAirVOpArg1(off) == 0)) {
-			return alCons(xaBeWasmSet(
-				xaAirVDstName(d),
+			return alCons(xaBeWasmSetPre(
+				dn,
+				sk,
 				126,
 				fx,
 				xaObjWasmCall(xaBeWasmFidx("__wasm_ld8", alTail(r0)), alHead(r0)),
 			), alTail(r0))
 		} else {
 			r1 := xaBeWasmOp(off, 126, nil, fx, alTail(r0), alHead(r0))
-			return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaObjWasmCall(nth(0, ld8Info), alHead(r1))), alTail(r1))
+			return alCons(xaBeWasmSetPre(dn, sk, 126, fx, xaObjWasmCall(nth(0, ld8Info), alHead(r1))), alTail(r1))
 		}
 	} else if ((!(xaBeWasmFnInfo("__wasm_ld32_o", mc) == nil)) && alEqual(mty, "i32")) {
-		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, acc)
+		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, a0)
 		if (alEq(xaAirVOpTag(off), alSym("imm-i")) && (xaAirVOpArg1(off) == 0)) {
-			return alCons(xaBeWasmSet(
-				xaAirVDstName(d),
+			return alCons(xaBeWasmSetPre(
+				dn,
+				sk,
 				126,
 				fx,
 				xaObjWasmCall(xaBeWasmFidx("__wasm_ld32", alTail(r0)), alHead(r0)),
 			), alTail(r0))
 		} else {
 			r1 := xaBeWasmOp(off, 126, nil, fx, alTail(r0), alHead(r0))
-			return alCons(xaBeWasmSet(
-				xaAirVDstName(d),
+			return alCons(xaBeWasmSetPre(
+				dn,
+				sk,
 				126,
 				fx,
 				xaObjWasmCall(xaBeWasmFidx("__wasm_ld32_o", alTail(r1)), alHead(r1)),
 			), alTail(r1))
 		}
 	} else if alTruthy(chkP) {
-		r := xaBeWasmAddr(nth(0, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc)
-		return alCons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
+		r := xaBeWasmAddr(nth(0, rest), off, xaBeWasmMemWidth(mty), fx, mc, a0)
+		return alCons(xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
 	} else {
-		r := xaBeWasmAddrB(nth(0, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc)
-		return alCons(xaBeWasmSet(
-			xaAirVDstName(d),
+		r := xaBeWasmAddrB(nth(0, rest), off, xaBeWasmMemWidth(mty), fx, mc, a0)
+		return alCons(xaBeWasmSetPre(
+			dn,
+			sk,
 			xaBeWasmMemVt(mty),
 			fx,
 			xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), alHead(r)),
@@ -2560,11 +2488,12 @@ func xaBeWasmEmitSelect(ins any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	d := alHead(xaAirInstDsts(ins))
 	dn := xaAirVDstName(d)
+	sk := xaBeWasmSlotOf(dn, fx)
 	vt := xaBeWasmLvt(dn, fx)
-	r0 := xaBeWasmOp(nth(1, args), vt, nil, fx, mc, acc)
+	r0 := xaBeWasmOp(nth(1, args), vt, nil, fx, mc, xaBeWasmSlotPre(sk, fx, acc))
 	r1 := xaBeWasmOp(nth(2, args), vt, nil, fx, alTail(r0), alHead(r0))
 	r2 := xaBeWasmOp(nth(0, args), 127, nil, fx, alTail(r1), alHead(r1))
-	return alCons(xaBeWasmSet(dn, vt, fx, xaObjWasmSelect(alHead(r2))), alTail(r2))
+	return alCons(xaBeWasmSetPre(dn, sk, vt, fx, xaObjWasmSelect(alHead(r2))), alTail(r2))
 }
 
 // Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address.
@@ -2594,16 +2523,7 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 	d0 := func() any { if pairp(dsts) { return xaAirVDstName(alHead(dsts)) }; return nil }()
 	return xaBeWasmStrCase(
 		op,
-		"h.const"(
-			func() any {
-				if (!(xaBeWasmKconstOf(d0, fx) == nil)) {
-					return alCons(acc, mc)
-				} else {
-					r := xaBeWasmOp(alHead(args), xaBeWasmLvt(d0, fx), true, fx, mc, acc)
-					return alCons(xaBeWasmSet(d0, xaBeWasmLvt(d0, fx), fx, alHead(r)), alTail(r))
-				}
-			}(),
-		),
+		("h.const"("l.fix.word", "l.tag", "l.addr"))(xaBeWasmEmitSlotOp(ins, op, d0, fx, mc, acc)),
 		"l.add"("l.ptr.add")(xaBeWasmAlu(ins, 124, 106, fx, mc, acc)),
 		"l.sub"(xaBeWasmAlu(ins, 125, 107, fx, mc, acc)),
 		"l.mul"(xaBeWasmAlu(ins, 126, 108, fx, mc, acc)),
@@ -2654,28 +2574,6 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		),
 		"l.select"(xaBeWasmEmitSelect(ins, fx, mc, acc)),
 		("l.val.bits"("l.ptr.to.i64", "l.i64.to.ptr", "l.val.from.i64", "h.refine"))(xaBeWasmMove(ins, fx, mc, acc)),
-		"l.fix.word"(
-			func() any {
-				if (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)) {
-					return xaBeWasmMove(ins, fx, mc, acc)
-				} else {
-					r := xaBeWasmOp(alHead(args), 126, nil, fx, mc, acc)
-					return alCons(xaBeWasmSet(d0, 126, fx, alCons(131, xaObjWasmI64Const(-8, alHead(r)))), alTail(r))
-				}
-			}(),
-		),
-		"l.tag"(
-			func() any {
-				r := xaBeWasmOp(alHead(args), 126, nil, fx, mc, acc)
-				return alCons(xaBeWasmSet(d0, 126, fx, alCons(124, xaObjWasmI64Const(xaAirVOpArg1(nth(1, args)), alHead(r)))), alTail(r))
-			}(),
-		),
-		"l.addr"(
-			func() any {
-				r := xaBeWasmOp(alHead(args), 126, nil, fx, mc, acc)
-				return alCons(xaBeWasmSet(d0, 126, fx, alCons(131, xaObjWasmI64Const(-8, alHead(r)))), alTail(r))
-			}(),
-		),
 		("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoadOpt(ins, bi, ii, fx, mc, acc)),
 		("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStoreOpt(ins, bi, ii, fx, mc, acc)),
 		"l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, ii, fx, mc, acc)),
@@ -2788,21 +2686,8 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		"v.movemask"(xaBeWasmEmitVmovemask(ins, fx, mc, acc)),
 		"v.widen"(xaBeWasmEmitVwiden(ins, fx, mc, acc)),
 		"v.reduce"(xaBeWasmEmitVreduce(ins, fx, mc, acc)),
-		"v.load"(
-			func() any {
-				_vi := xaBeWasmVinfo(xaAirVDstType(alHead(dsts)))
-				r := xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx, mc, acc)
-				return alCons(xaBeWasmSet(d0, 123, fx, xaBeWasmLoadTyO("vec", nth(2, r), alHead(r))), nth(1, r))
-			}(),
-		),
-		"v.store"(
-			func() any {
-				_vi := xaBeWasmVinfo(xaBeWasmVopTy(nth(3, args), fx))
-				r0 := xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx, mc, acc)
-				r1 := xaBeWasmOp(nth(3, args), 123, nil, fx, nth(1, r0), alHead(r0))
-				return alCons(xaBeWasmStoreTyO("vec", nth(2, r0), alHead(r1)), alTail(r1))
-			}(),
-		),
+		"v.load"(xaBeWasmEmitVmem(ins, bi, ii, nil, fx, mc, acc)),
+		"v.store"(xaBeWasmEmitVmem(ins, bi, ii, true, fx, mc, acc)),
 		else_(func() any { panic(alCat("unsupported on wasm32: AIR-L op ", op)) }()),
 	)
 }

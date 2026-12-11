@@ -2033,6 +2033,56 @@
     (reverse acc-rev)
     (xa-air-opt-hl-merge-loop res-vec (fx+ idx 1) n (xa-rev-prepend (at res-vec idx) acc-rev))))
 
+;; True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
+;; (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+(def xa-air-ptw-forbid-attr-p (fn)
+  (let ((attrs (xa-air-fn-attrs fn))
+        (fname (xa-air-fn-name fn)))
+    (or (xa-air-v-has-attr-p attrs "raw-f64-v2")
+        (xa-air-v-has-attr-p attrs "raw-mv")
+        (xa-air-v-has-attr-p attrs "wproof-body")
+        (xa-air-v-has-attr-p attrs "no-tc")
+        (xa-air-v-has-attr-p attrs "isr")
+        (xa-air-v-has-attr-p attrs "noguard")
+        (xa-air-v-has-attr-p attrs "abi-entry")
+        (xa-air-v-has-attr-p attrs "prof")
+        (xa-air-v-has-attr-p attrs "prof-id")
+        (xa-air-v-has-attr-p attrs "prof-fid")
+        (xa-air-v-has-attr-p attrs "trace")
+        (xa-air-wproof-worker-sym-p fname))))
+
+;; Mask PTW-incompatible functions with a temporary `ffi-export` attribute before `xa-air-ptw-mod-pass`, returning
+;; `(masked-fns . orig-map)` so name collision tables and callee pruning stay exact.
+(def- xa-air-ptw-mask-fns (fns acc origs)
+  (if (null fns)
+    (cons (reverse acc) origs)
+    (let* ((fn (car fns))
+           (attrs (xa-air-fn-attrs fn)))
+      (if (and (xa-air-ptw-forbid-attr-p fn) (not (xa-air-v-has-attr-p attrs "ffi-export")))
+        (let ((mfn (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                     (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
+                     (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+                     (cons "ffi-export" attrs))))
+          (xa-air-ptw-mask-fns (cdr fns) (cons mfn acc) (put origs (xa-air-fn-name fn) fn)))
+        (xa-air-ptw-mask-fns (cdr fns) (cons fn acc) origs)))))
+
+;; Restore the original untouched function records for every function masked by `xa-air-ptw-mask-fns`.
+(def- xa-air-ptw-unmask-fns (fns origs acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns))
+           (orig (get origs (xa-air-fn-name fn))))
+      (xa-air-ptw-unmask-fns (cdr fns) origs (cons (if (null orig) fn orig) acc)))))
+
+;; Guarded entry to `xa-air-ptw-mod-pass` that keeps non-legacy ABI (`raw-f64-v2`/`raw-mv`), W13-C `wproof-body`
+;; twins, and TC-free/instrumented functions untouched so synthesized `ptw_go` tailcalls never violate ABI or wproof rules.
+(def xa-air-ptw-mod-pass-safe (fns mod-data)
+  (let* ((mr (xa-air-ptw-mask-fns fns nil (map)))
+         (origs (cdr mr)))
+    (if (fx= (map-len origs) 0)
+      (xa-air-ptw-mod-pass fns mod-data)
+      (xa-air-ptw-unmask-fns (xa-air-ptw-mod-pass (car mr) mod-data) origs nil))))
+
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 (def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64))
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0))
@@ -2048,7 +2098,7 @@
                        (tasks (xa-air-opt-par-mk-tasks buckets (cons data-kinds kd-ctx) nil))
                        (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk tasks))))
                   (xa-air-opt-par-strip-idx (cdr m) nil)))))
-    (xa-air-ptw-post-fns (xa-air-ptw-mod-pass pre mod-data) nil)))
+    (xa-air-ptw-post-fns (xa-air-ptw-mod-pass-safe pre mod-data) nil)))
 
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
 ;; the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.

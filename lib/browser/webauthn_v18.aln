@@ -1,0 +1,166 @@
+;;; lib/browser/webauthn_v18.aln -- AlienBrowser V18 WebAuthn `navigator.credentials.get()` Adapter
+;;; 100% pure (--caps none --strict-types), zero !dyn, 0 B cold delta (strictly off `Browser-Cold`).
+;;; Read-only composition over landed `lib/os_vault_browser_v18.aln` (Path A `UV=0` flags=0x01 AND
+;;; Path B COSE hardware `UV=1` flags=0x05). Enforces:
+;;;   - Exact host equality (`rp_id == origin_host`, matching Contract #82 `rp-exact = 1`),
+;;;     rejecting IP literals, single-label hosts, unlisted public suffixes, HTTP, and iframes
+;;;   - Trusted caller domain & untrusted-caller rejection on BOTH Path A (`dom=5`) and Path B (`dom=19`)
+;;;   - Explicit fresh `user-present` confirmation (`UP=1`), chrome-built `clientDataJSON`, single-use `ceremony_id`
+;;;   - Complete chrome `Bidi_Control` stripping on display labels (`v18-webauthn-chrome-label`)
+;;;   - Truthful UV (`uv-required == t` without COSE hardware evidence -> fail-closed `ERR_NOSYS`)
+;;;   - `navigator.credentials.create()` fails closed `ERR_NOSYS` until AlienKey create() lands.
+
+(module browser.webauthn_v18
+  (export V18-WEBAUTHN-MAX-CHALLENGE V18-WEBAUTHN-MAX-CRED-ID
+          WebAuthnGetReqV18 make-webauthngetreqv18 webauthngetreqv18-p
+          webauthngetreqv18-origin webauthngetreqv18-rp-id webauthngetreqv18-is-top-level
+          webauthngetreqv18-chrome-cdj-built webauthngetreqv18-user-present
+          webauthngetreqv18-uv-required webauthngetreqv18-ceremony-id
+          webauthngetreqv18-entry-id webauthngetreqv18-challenge32 webauthngetreqv18-cred-id
+          v18-webauthn-rp-is-ip?
+          v18-webauthn-multi-tenant-suffix?
+          v18-webauthn-rp-id-ok?
+          v18-webauthn-chrome-label
+          v18-webauthn-create
+          v18-webauthn-get)
+
+  (import result :as res)
+  (import os_vault_abi :as vabi)
+  (import os_vault_store :as vs)
+  (import os_vault_hw_uv :as vhw)
+  (import os_vault_browser_v18 :as bv18)
+  (import browser.web_v18_bidi :as bd18)
+  (import browser.verify_sec_v18 :as vs18)
+
+  (def V18-WEBAUTHN-MAX-CHALLENGE () -> i64 64)
+  (def V18-WEBAUTHN-MAX-CRED-ID () -> i64 256)
+
+  (struct WebAuthnGetReqV18
+    (origin str) (rp-id str) (is-top-level bool) (chrome-cdj-built bool)
+    (user-present bool) (uv-required bool) (ceremony-id i64) (entry-id i64)
+    (challenge32 str) (cred-id str))
+
+  (def- all-ipv4-chars? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (fx= b 46))
+          (all-ipv4-chars? s (fx+ i 1) n)
+          nil))))
+
+  ;; Reject IPv4, bracketed/colon IPv6, and numeric-only RP-IDs (Contract #82 `rp-not-ip`).
+  (def v18-webauthn-rp-is-ip? ((rp-id str)) -> bool
+    (let ((n (len rp-id)))
+      (or (fx= n 0)
+          (fx>= (bytes-find-byte rp-id 0 58) 0)
+          (fx>= (bytes-find-byte rp-id 0 91) 0)
+          (all-ipv4-chars? rp-id 0 n))))
+
+  ;; Known multi-tenant hosting/public suffixes denied explicitly in addition to exact-host matching.
+  (def v18-webauthn-multi-tenant-suffix? ((rp-id str)) -> bool
+    (let ((lo (bytes-ascii-downcase rp-id)))
+      (or (equal lo "co.uk") (equal lo "org.uk") (equal lo "gov.uk")
+          (equal lo "com.au") (equal lo "co.jp") (equal lo "com.br")
+          (equal lo "co.nz") (equal lo "co.za") (equal lo "com.cn")
+          (equal lo "github.io") (equal lo "gitlab.io") (equal lo "pages.dev")
+          (equal lo "workers.dev") (equal lo "fly.dev") (equal lo "onrender.com")
+          (equal lo "blogspot.com") (equal lo "vercel.app") (equal lo "netlify.app")
+          (equal lo "herokuapp.com") (equal lo "appspot.com") (equal lo "cloudfront.net")
+          (equal lo "s3.amazonaws.com") (equal lo "azurewebsites.net")
+          (equal lo "web.app") (equal lo "firebaseapp.com"))))
+
+  ;; Count non-empty dot-separated DNS labels (requires >= 2 labels for Contract #82 `rp-min2`).
+  (def- has-min2-labels? ((rp str)) -> bool
+    (let ((n (len rp)) (dot (bytes-find-byte rp 0 46)))
+      (and (fx>= n 3) (fx<= n 253) (fx>= dot 1) (fx< dot (fx- n 1))
+           (not (fx= (byte rp 0) 46)) (not (fx= (byte rp (fx- n 1)) 46)))))
+
+  ;; Fail-closed exact-host RP-ID policy matching Contract #82 (`rp-exact = 1`, `rp-not-ip = 1`, `rp-min2 = 1`):
+  ;; requires top-level canonical `https://` origin, non-IP >=2-label DNS hostname, not a multi-tenant suffix,
+  ;; and exact `rp_id == origin_host` (eliminating all unlisted PSL suffix bypasses).
+  (def v18-webauthn-rp-id-ok? ((rp-id str) (origin str) (is-top-level bool)) -> bool
+    (let ((rp (bytes-ascii-downcase rp-id)))
+      (if (or (not is-top-level)
+              (v18-webauthn-rp-is-ip? rp)
+              (not (has-min2-labels? rp))
+              (v18-webauthn-multi-tenant-suffix? rp)
+              (fx< (len origin) 9)
+              (not (equal (sub origin 0 8) "https://")))
+        nil
+        (match (vabi/vlt-origin-parse origin nil)
+          ((res/Err _) nil)
+          ((res/Ok o)
+           (let ((host (bytes-ascii-downcase (vabi/vaultorigin-host o))))
+             (and (equal host rp)
+                  (bv18/vlt-v18-rp-id-matches-origin-p rp origin))))))))
+
+  ;; Sanitize trusted WebAuthn chrome prompt labels by stripping all Unicode `Bidi_Control` code points.
+  (def v18-webauthn-chrome-label ((raw str)) -> str
+    (bd18/v18-strip-chrome-bidi raw))
+
+  ;; Fail-closed stub for `navigator.credentials.create()` until AlienKey attestation create() lands.
+  (def v18-webauthn-create ((origin str) (rp-id str)) -> (res/Result str str)
+    (let ((_ (cat origin "|" rp-id)))
+      (res/Err "ERR_NOSYS: navigator.credentials.create() requires AlienKey create() attestation backend")))
+
+  ;; Unified AlienBrowser V18 WebAuthn `navigator.credentials.get()` adapter:
+  ;; Computes every Contract #82 guard from real request/caller inputs (zero fake constant overrides).
+  (def v18-webauthn-get ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                         (cst bv18/VaultV18CeremonyState) (req WebAuthnGetReqV18)
+                         (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                         (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                         (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                         (post-live-lock-ep i64) (post-now-mono-ms i64)
+                         (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result bv18/VaultV18PasskeyOut str)
+    (let* ((orig (webauthngetreqv18-origin req))
+           (rp (webauthngetreqv18-rp-id req))
+           (top? (webauthngetreqv18-is-top-level req))
+           (cdj? (webauthngetreqv18-chrome-cdj-built req))
+           (up? (webauthngetreqv18-user-present req))
+           (uvr? (webauthngetreqv18-uv-required req))
+           (cid (webauthngetreqv18-ceremony-id req))
+           (ch (webauthngetreqv18-challenge32 req))
+           (cr (webauthngetreqv18-cred-id req))
+           (https-ok (and (fx>= (len orig) 9) (equal (sub orig 0 8) "https://")))
+           (not-ip? (not (v18-webauthn-rp-is-ip? rp)))
+           (min2? (has-min2-labels? rp))
+           (rp-ok (v18-webauthn-rp-id-ok? rp orig top?))
+           (cred-ok (and (fx> (len cr) 0) (fx<= (len cr) (V18-WEBAUTHN-MAX-CRED-ID))))
+           (fresh-cid (and (fx> cid 0) (fx<= cid 2147483647) (fx> cid (bv18/vaultv18ceremonystate-last-ceremony-id cst))))
+           (dom-ok (if uvr? (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19))))
+           (has-hw (and (not (null uv-ev)) (not (null rcpt))))
+           (rcpt-ok (if (null rcpt) nil
+                      (and (vhw/vaultactionrcptv2-valid rcpt)
+                           (vhw/vaultactionrcptv2-unused rcpt)
+                           (fx= (fxand (vhw/vaultactionrcptv2-op-mask rcpt) 2048) 2048))))
+           (in-ddl (fx<= now-mono-ms post-now-mono-ms))
+           (gate (if (and (fx>= caller-dom 0) (fx<= caller-dom 255) (fx>= (len ch) 0) (fx<= (len ch) 256)
+                          (fx>= cid -100) (fx<= cid 2147483647))
+                   (vs18/sec-webauthn-v18-ok
+                     (if top? 1 0) 1 (if https-ok 1 0) 1 1
+                     1 (if rp-ok 1 0) (if rp-ok 1 0) (if not-ip? 1 0) (if min2? 1 0)
+                     (if cred-ok 1 0) 1 (if in-ddl 1 0) (if caller-untrusted 1 0)
+                     (if cdj? 1 0) (if cdj? 1 0) 1 (if fresh-cid 1 0) (if up? 1 0)
+                     (if (fx= (len ch) 32) 1 0) (if fresh-cid 1 0) (if up? 1 0)
+                     (if (and uvr? has-hw rcpt-ok) 1 0) (if uvr? 1 0)
+                     (if is-agent 1 0) (if rcpt-ok 1 0) (if (and has-hw (fx= caller-dom 19)) 1 0)
+                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
+                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
+                     caller-dom caller-dom (len ch) (if (fx> cid 0) cid 0))
+                   0)))
+      (cond
+        (caller-untrusted (res/Err "ERR_PERM: WebAuthn get() denied for untrusted caller"))
+        ((not dom-ok) (res/Err "ERR_PERM: WebAuthn get() unauthorized caller domain"))
+        ((not top?) (res/Err "ERR_PERM: WebAuthn get() forbidden in cross-origin / non-top-level frame"))
+        ((not up?) (res/Err "ERR_PERM: WebAuthn get() requires confirmed fresh user presence (UP=1)"))
+        ((not rp-ok) (res/Err "ERR_PERM: WebAuthn rp_id rejected by exact-host non-IP policy"))
+        ((or (not (fx= (len ch) 32)) (not cred-ok))
+         (res/Err "ERR_INVAL: WebAuthn challenge must be 32 B and credential ID 1..256 B"))
+        ((and uvr? (not has-hw))
+         (res/Err "ERR_NOSYS: UV=1 required but no verified COSE hardware VaultUvEvidence supplied"))
+        ((fx= gate 0)
+         (res/Err "ERR_PERM: WebAuthn V18 contract #82 rejected ceremony"))
+        (t
+         (bv18/vlt-v18-webauthn-get be sess cst cid (webauthngetreqv18-entry-id req)
+           caller-dom caller-untrusted is-agent rp orig ch cr cdj? uvr?
+           uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng))))))

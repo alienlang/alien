@@ -51,9 +51,11 @@ os_net_core_state
 os_net_core_state_v3
 os_net_core_v2
 os_net_dns
+os_net_dns_sec
 os_net_entropy_host
 os_net_flow
 os_net_flow_exec
+os_net_h2
 os_net_h3
 os_net_h3_access
 os_net_host_duplex
