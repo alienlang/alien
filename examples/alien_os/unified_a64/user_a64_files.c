@@ -99,7 +99,8 @@ uint32_t a64_files_udp_export_admit(uint32_t src_dom, uint32_t dst_ipv4_be,
   }
   uint32_t b0 = (dst_ipv4_be >> 24) & 0xffU;
   uint32_t b1 = (dst_ipv4_be >> 16) & 0xffU;
-  if (b0 == 0U || b0 == 127U || b0 >= 224U) {
+  uint32_t b3 = dst_ipv4_be & 0xffU;
+  if (b0 == 0U || b0 == 127U || b0 >= 224U || b3 == 0U || b3 == 255U) {
     return CAP_ERR_PERM;
   }
   if (b0 == 169U && b1 == 254U) {
@@ -232,6 +233,7 @@ static uint64_t g_fs_dom_gen[A64_FILES_MAX_DOMS];
 static uint32_t g_fs_dom_sinks_ceil[A64_FILES_MAX_DOMS];
 static uint32_t g_fs_dom_eff_sinks[A64_FILES_MAX_DOMS];
 static uint32_t g_fs_dom_last_sinks[A64_FILES_MAX_DOMS];
+static uint32_t g_fs_io_sec_mapped = 1U;
 #ifdef A64_USER_UNIT_TEST
 static uint8_t  g_fs_io_sec_backing[A64_AOSKBLK1_SECTOR_BYTES] __attribute__((aligned(4096)));
 static inline uint8_t *files_io_sec_ptr(void) {
@@ -272,6 +274,7 @@ void a64_files_state_init(void) {
   u_memset(g_fs_dom_sinks_ceil, 0, sizeof(g_fs_dom_sinks_ceil));
   u_memset(g_fs_dom_eff_sinks, 0, sizeof(g_fs_dom_eff_sinks));
   u_memset(g_fs_dom_last_sinks, 0, sizeof(g_fs_dom_last_sinks));
+  g_fs_io_sec_mapped = 1U;
   u_memset(files_io_sec_ptr(), 0, A64_AOSKBLK1_SECTOR_BYTES);
 
   /* Fixed boot object descriptors (strictly Files-owned; never supplied by client requests). */
@@ -305,6 +308,10 @@ uint8_t *a64_files_io_sec_buf(void) {
   return files_io_sec_ptr();
 }
 
+uint32_t a64_files_get_io_sec_mapped(void) {
+  return g_fs_io_sec_mapped;
+}
+
 uint32_t a64_files_get_store_fenced(void) {
   return g_fs_store_fenced;
 }
@@ -319,6 +326,9 @@ static int files_blk_roundtrip_sec(uint16_t blk_op, uint32_t lba, uint8_t *io_bu
   int use_page_move = (blk_op == OP_BLK_READ_4K && io_buf != NULL &&
                        io_len == A64_AOSKBLK1_SECTOR_BYTES) ? 1 : 0;
   if (use_page_move) {
+    if (g_fs_io_sec_mapped == 0U) {
+      return -1;
+    }
     u_memset(io_buf, 0, io_len);
     win_va = (uint64_t)(uintptr_t)io_buf;
     send_flags = A64_IPC_F_MOVE_PAGE;
@@ -326,6 +336,9 @@ static int files_blk_roundtrip_sec(uint16_t blk_op, uint32_t lba, uint8_t *io_bu
   uint64_t req = a64_ipc_pack_req(blk_op, 0U, lba);
   if (u_sys_ipc_send_move(A64_DOM_BLK, req, win_va, send_flags) != A64_OK) {
     return -1;
+  }
+  if (use_page_move) {
+    g_fs_io_sec_mapped = 0U;
   }
   uint64_t src_word = 0ULL;
   uint64_t rx_page_va = 0ULL;
@@ -341,6 +354,15 @@ static int files_blk_roundtrip_sec(uint16_t blk_op, uint32_t lba, uint8_t *io_bu
   }
   if (rep < 0LL) {
     return -1;
+  }
+  if (use_page_move) {
+    if (rx_page_va == win_va) {
+      g_fs_io_sec_mapped = 1U;
+    } else if (rx_page_va != 0ULL) {
+      (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
+    }
+  } else if (rx_page_va != 0ULL) {
+    (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
   }
   if (src_word == 0ULL || A64_IPC_SRC_DOM(src_word) != A64_DOM_BLK ||
       A64_IPC_SRC_GEN(src_word) == 0ULL) {
@@ -398,7 +420,7 @@ static uint32_t files_handle_ctl(uint32_t src_dom, uint16_t op, uint16_t aux, ui
   }
   if (op == OP_FS_CTL_SET_DOM_POLICY) {
     uint32_t target_dom = (uint32_t)aux;
-    if (target_dom >= A64_FILES_MAX_DOMS || arg > A64_IFC_MAX_SINKS) {
+    if (target_dom == 0U || target_dom >= A64_FILES_MAX_DOMS || arg > A64_IFC_MAX_SINKS) {
       return files_finish_reply(op, CAP_ERR_ARG, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
     }
     g_fs_dom_sinks_ceil[target_dom] = arg;
@@ -459,7 +481,8 @@ uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
   if (out_sinks != NULL) {
     *out_sinks = 0U;
   }
-  if ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL || src_dom >= A64_FILES_MAX_DOMS || src_gen == 0ULL) {
+  if ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL || src_dom == 0U || src_dom >= A64_FILES_MAX_DOMS ||
+      src_gen == 0ULL || src_gen > ((1ULL << 52) - 1ULL)) {
     return files_finish_reply(op, CAP_ERR_PERM, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
   }
 
@@ -521,8 +544,12 @@ uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
 
   uint32_t next_hwm = g_fs_dom_hwm[src_dom];
   uint32_t resolved_sinks = 0U;
+  int is_mut = (op == OP_FS_CREATE || op == OP_FS_WRITE) ? 1 : 0;
+  /* Mutating ops (CREATE/WRITE) must respect the domain's effective accumulated sinks
+   * (g_fs_dom_eff_sinks[src_dom]), closing taint-laundering writes into wider-sink objects. */
+  uint32_t dom_sinks_bound = is_mut ? g_fs_dom_eff_sinks[src_dom] : g_fs_dom_sinks_ceil[src_dom];
   err = a64_files_ifc_admit(op, obj->conf_cls, g_fs_dom_hwm[src_dom],
-                            g_fs_dom_sinks_ceil[src_dom], obj->sinks_mask,
+                            dom_sinks_bound, obj->sinks_mask,
                             g_fs_store_fenced, g_fs_mounted,
                             &next_hwm, &resolved_sinks);
   if (err != CAP_ERR_OK) {
@@ -530,7 +557,6 @@ uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
   }
 
   uint32_t target_lba = obj->lba;
-  int is_mut = (op == OP_FS_CREATE || op == OP_FS_WRITE) ? 1 : 0;
   int io_ok = 0;
   if (is_mut) {
     if (u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_BEGIN, (uint64_t)aux, 0ULL) == A64_OK &&
@@ -548,8 +574,11 @@ uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
                                                   g_fs_active_fresh_gen, obj->is_fresh_ptr,
                                                   NULL, NULL, NULL, NULL, NULL);
       if (sec_err != CAP_ERR_OK) {
+        u_memset(io_sec, 0, A64_AOSKBLK1_SECTOR_BYTES);
         return files_finish_reply(op, sec_err, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
       }
+    } else if (io_ok) {
+      u_memset(io_sec, 0, A64_AOSKBLK1_SECTOR_BYTES);
     }
   }
 
@@ -608,6 +637,9 @@ int main(void) {
     uint32_t src_dom = A64_IPC_SRC_DOM(src_word);
     uint64_t src_gen = A64_IPC_SRC_GEN(src_word);
     if ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL || src_dom == 0U || src_gen == 0ULL) {
+      if (rx_page_va != 0ULL) {
+        (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
+      }
       continue;
     }
     const uint8_t *ctl_sec = (rx_page_va != 0ULL) ? (const uint8_t *)(uintptr_t)rx_page_va : io_sec;
@@ -615,6 +647,10 @@ int main(void) {
     uint32_t resolved_sinks = 0U;
     (void)a64_files_handle_req(src_dom, src_gen, msg, ctl_sec, A64_AOSKBLK1_SECTOR_BYTES,
                                &rep_msg, &resolved_sinks);
+    if (rx_page_va != 0ULL && rx_page_va != (uint64_t)(uintptr_t)io_sec) {
+      u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
+      (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
+    }
     (void)u_sys_ipc_send_move((uint64_t)src_dom, rep_msg, 0ULL, A64_IPC_F_REPLY);
   }
 }

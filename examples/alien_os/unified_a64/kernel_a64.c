@@ -914,6 +914,9 @@ int a64_domain_reap_cut2(uint32_t slot) {
   }
   uint32_t snap_idx = d->snap_idx;
   uint32_t old_dom_id = d->dom_id;
+  uint64_t old_dom_gen = d->dom_gen;
+  uint32_t cur_cpu = a64_cpu_id();
+  uint64_t tlb_sgi_mask = 0ULL;
   if (old_dom_id == A64_DOM_BLK) {
     a64_virtio_bind_owner(A64_VSLOT_RELEASE, A64_OWNER_NONE, 0ULL);
   } else if (old_dom_id == A64_DOM_NIC) {
@@ -928,6 +931,19 @@ int a64_domain_reap_cut2(uint32_t slot) {
     d->move_slot_pa[m] = 0ULL;
     d->move_slot_va[m] = 0ULL;
   }
+  /* Scrub any valid EL0 heap pages exclusively mapped in this dying domain before tearing down L3. */
+  if (d->l3_pt != NULL) {
+    for (uint64_t va = A64_U_HEAP_LO; va < A64_U_HEAP_HI; va += A64_PG_SZ) {
+      uint32_t l3_idx = (uint32_t)((va - A64_U_LO) >> 12);
+      uint64_t pte = __atomic_load_n(&d->l3_pt[l3_idx], __ATOMIC_ACQUIRE);
+      if (a64_pte_classify((int64_t)pte) == 1LL) {
+        uint64_t pa = pte & 0x0000fffffffff000ULL;
+        if (pa != 0ULL) {
+          memset((void *)(uintptr_t)A64_PA_TO_KVA(pa), 0, A64_PG_SZ);
+        }
+      }
+    }
+  }
   d->ipc_q_head = 0U;
   d->ipc_q_cnt = 0U;
   memset(d->ipc_q, 0, sizeof(d->ipc_q));
@@ -936,12 +952,89 @@ int a64_domain_reap_cut2(uint32_t slot) {
   memset(d->caps, 0, sizeof(d->caps));
   a64_mmu_clear_dom_tables(slot);
   a64_tlbi_asid(slot);
+
+  /* Purge any stale replies (keyed by sender slot) and queued requests left by this reaped domain
+   * in other domains so a respawned or slot-reusing domain can never suffer stale-gen reply
+   * hijacking, ghost requests, or orphaned move-slot AOS_EBUSY DoS. */
+  uint64_t dead_src_word = A64_IPC_SRC_PACK(old_dom_id, old_dom_gen);
+  for (uint32_t j = 0U; j < ST_ND; j++) {
+    if (j == slot || !g_doms[j].used) {
+      continue;
+    }
+    if (g_doms[j].ipc_rep_valid[slot] != 0U) {
+      uint8_t rms = g_doms[j].ipc_rep_slot[slot].move_slot_idx;
+      if (rms < 8U) {
+        if (g_doms[j].move_slot_state[rms] != MOVE_SLOT_FREE && g_doms[j].move_slot_pa[rms] != 0ULL) {
+          memset((void *)(uintptr_t)A64_PA_TO_KVA(g_doms[j].move_slot_pa[rms]), 0, A64_PG_SZ);
+        }
+        g_doms[j].move_slot_state[rms] = MOVE_SLOT_FREE;
+        g_doms[j].move_slot_owner_gen[rms] = 0ULL;
+        g_doms[j].move_slot_pa[rms] = 0ULL;
+        g_doms[j].move_slot_va[rms] = 0ULL;
+      }
+      g_doms[j].ipc_rep_valid[slot] = 0U;
+      memset(&g_doms[j].ipc_rep_slot[slot], 0, sizeof(g_doms[j].ipc_rep_slot[0]));
+      g_doms[j].ipc_rep_slot[slot].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+    }
+    if (g_doms[j].ipc_q_cnt > 0U && old_dom_id != 0U && old_dom_gen != 0ULL) {
+      a64_ipc_entry_t kept[A64_IPC_Q_CAP];
+      uint32_t kept_cnt = 0U;
+      uint32_t qcnt = (g_doms[j].ipc_q_cnt <= A64_IPC_Q_CAP) ? g_doms[j].ipc_q_cnt : A64_IPC_Q_CAP;
+      for (uint32_t qi = 0U; qi < qcnt; qi++) {
+        uint32_t qidx = (g_doms[j].ipc_q_head + qi) % A64_IPC_Q_CAP;
+        a64_ipc_entry_t *qe = &g_doms[j].ipc_q[qidx];
+        if (qe->src_word == dead_src_word) {
+          if (qe->move_slot_idx < 8U) {
+            uint8_t qms = qe->move_slot_idx;
+            if (g_doms[j].move_slot_state[qms] != MOVE_SLOT_FREE && g_doms[j].move_slot_pa[qms] != 0ULL) {
+              memset((void *)(uintptr_t)A64_PA_TO_KVA(g_doms[j].move_slot_pa[qms]), 0, A64_PG_SZ);
+            }
+            g_doms[j].move_slot_state[qms] = MOVE_SLOT_FREE;
+            g_doms[j].move_slot_owner_gen[qms] = 0ULL;
+            g_doms[j].move_slot_pa[qms] = 0ULL;
+            g_doms[j].move_slot_va[qms] = 0ULL;
+          }
+        } else {
+          kept[kept_cnt++] = *qe;
+        }
+      }
+      memset(g_doms[j].ipc_q, 0, sizeof(g_doms[j].ipc_q));
+      for (uint32_t qi = 0U; qi < A64_IPC_Q_CAP; qi++) {
+        if (qi < kept_cnt) {
+          g_doms[j].ipc_q[qi] = kept[qi];
+        } else {
+          g_doms[j].ipc_q[qi].move_slot_idx = A64_IPC_NO_MOVE_SLOT;
+        }
+      }
+      g_doms[j].ipc_q_head = 0U;
+      g_doms[j].ipc_q_cnt = kept_cnt;
+    }
+  }
+
   if (snap_idx < A64_MAX_SNAPS) {
-    /* Clear any stale move_slot_pa references in other domains pointing into this reaped
-     * domain's RAM pool so a later respawn can never alias its live heap page. */
+    /* Tombstone any live L3 heap mappings AND clear any pending move_slot_pa references in other
+     * domains pointing into this reaped domain's RAM pool so a later respawn can never alias its
+     * live physical memory (prevents cross-domain UAF after receiver maps a moved page). */
     uint64_t pool_lo = a64_kva_to_pa(&g_dom_ram_pool[snap_idx][0]);
     uint64_t pool_hi = pool_lo + (uint64_t)A64_DOM_MAX_PAGES * A64_PG_SZ;
     for (uint32_t j = 0U; j < ST_ND; j++) {
+      if (j != slot && g_doms[j].used && g_doms[j].l3_pt != NULL) {
+        int unmapped_any = 0;
+        for (uint64_t va = A64_U_HEAP_LO; va < A64_U_HEAP_HI; va += A64_PG_SZ) {
+          uint32_t l3_idx = (uint32_t)((va - A64_U_LO) >> 12);
+          uint64_t pte = __atomic_load_n(&g_doms[j].l3_pt[l3_idx], __ATOMIC_ACQUIRE);
+          if (a64_pte_classify((int64_t)pte) == 1LL) {
+            uint64_t pa = pte & 0x0000fffffffff000ULL;
+            if (pa >= pool_lo && pa < pool_hi) {
+              (void)a64_mmu_tombstone_page(g_doms[j].l3_pt, va, g_doms[j].asid);
+              unmapped_any = 1;
+            }
+          }
+        }
+        if (unmapped_any) {
+          tlb_sgi_mask |= (g_doms[j].loaded_cpu_mask & ~(1ULL << cur_cpu));
+        }
+      }
       for (uint32_t m = 0U; m < 8U; m++) {
         uint64_t mpa = g_doms[j].move_slot_pa[m];
         if (mpa != 0ULL && mpa >= pool_lo && mpa < pool_hi) {
@@ -972,6 +1065,9 @@ int a64_domain_reap_cut2(uint32_t slot) {
   a64_spin_unlock(&g_sched_lock);
   a64_spin_unlock(&g_permit_lock);
   a64_spin_unlock(&g_frame_lock);
+  if (tlb_sgi_mask != 0ULL) {
+    a64_gicv3_send_sgi0(tlb_sgi_mask);
+  }
   return (next_gen < 0LL) ? (int)AOS_ENOMEM : 0;
 }
 
@@ -1511,7 +1607,11 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
   }
   int is_reply = ((flags & A64_IPC_F_REPLY) != 0ULL) ? 1 : 0;
   int msg_is_reply = ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL) ? 1 : 0;
-  if (dst_dom_id != 0ULL && is_reply != msg_is_reply) {
+  if (dst_dom_id == 0ULL) {
+    if (is_reply || msg != 0ULL) {
+      return AOS_EINVAL;
+    }
+  } else if (is_reply != msg_is_reply) {
     return AOS_EINVAL;
   }
   if ((page_va & (A64_PG_SZ - 1ULL)) != 0ULL) {
@@ -1614,6 +1714,11 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
   }
 
   uint64_t moved_pa = cur_pte & 0x0000fffffffff000ULL;
+  if (moved_pa == 0ULL) {
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+    return AOS_EFAULT;
+  }
   caller->move_slot_state[src_ms] = MOVE_SLOT_RESERVED;
   caller->move_slot_owner_gen[src_ms] = caller->dom_gen;
   caller->move_slot_pa[src_ms] = moved_pa;
@@ -1790,6 +1895,11 @@ static int64_t a64_ipc_recv_msg(uint32_t cpu, uint32_t caller_slot,
       a64_spin_unlock(&g_sched_lock);
       a64_spin_unlock(&g_frame_lock);
       return AOS_ESTALE;
+    }
+    if (want_reply_dom != 0ULL && want_reply_dom == (uint64_t)caller->dom_id) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EINVAL;
     }
 
     int found = 0;
