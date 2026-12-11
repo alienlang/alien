@@ -2,7 +2,7 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 6-case negative self-tests (--self-test).
+;;; automated 56-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
