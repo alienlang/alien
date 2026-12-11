@@ -1,0 +1,44 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Gap 3 (pwfc carried writability hoisting): verifies wide (> 6 GPR param) packed-vector loops with both
+;; writing and non-writing back-edges, plus aliasing/CoW soundness when a shared or old-space vector is mutated.
+
+;; Fill u8-vec with deterministic bytes.
+(def- fill-u8 ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx+ (fx* i 17) 3) 255)) (fx+ i 1) n)))
+
+;; Wide 10-GPR-param packed-vector loop where odd steps take a non-writing back-edge and even steps store.
+(def- wide-mixed ((v !u8-vec) (i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let ((x (fxand (fx+ (u8-vec-ref v i) (fxxor a (fx+ b (fxxor c (fx+ d (fxxor e (fx+ f g))))))) 255)))
+      (if (fx= (fxand i 1) 0)
+        (wide-mixed (u8-vec-set v i x) (fx+ i 1) n (fx+ a 1) (fx+ b 2) (fx+ c 3) (fx+ d 5) (fx+ e 7) (fx+ f 11) (fx+ g 13))
+        (wide-mixed v (fx+ i 1) n (fx+ a 3) (fx+ b 1) (fx+ c 2) (fx+ d 1) (fx+ e 2) (fx+ f 3) (fx+ g 5))))))
+
+;; Same wide loop operating on a non-unique (shared) u8-vec to verify CoW preserves the caller's original copy.
+(def- wide-shared ((v u8-vec) (i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let ((x (fxand (fx+ (u8-vec-ref v i) (fxxor a (fx+ b (fxxor c (fx+ d (fxxor e (fx+ f g))))))) 255)))
+      (if (fx= (fxand i 1) 0)
+        (wide-shared (u8-vec-set v i x) (fx+ i 1) n (fx+ a 1) (fx+ b 2) (fx+ c 3) (fx+ d 5) (fx+ e 7) (fx+ f 11) (fx+ g 13))
+        (wide-shared v (fx+ i 1) n (fx+ a 3) (fx+ b 1) (fx+ c 2) (fx+ d 1) (fx+ e 2) (fx+ f 3) (fx+ g 5))))))
+
+;; Allocate garbage lists to force nursery GC promotions (so `orig` is tenured under GC64K).
+(def- churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (len (list k (fx+ k 1) (fx+ k 2) (fx+ k 3)))))))
+
+;; Checksum of u8-vec bytes.
+(def- sum-u8 ((v &u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-u8 v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+;; Verify unique wide loop, shared CoW preservation, and post-GC old-space CoW preservation.
+(def main ()
+  (let* (((u0 !u8-vec) (fill-u8 (u8-vec-make 64 0) 0 64))
+         ((u1 !u8-vec) (wide-mixed u0 0 64 1 2 3 4 5 6 7))
+         (orig (fill-u8 (u8-vec-make 64 0) 0 64))
+         (s-before (sum-u8 orig 0 64 0))
+         (c1 (churn 6000 0))
+         (mutated (wide-shared orig 0 64 1 2 3 4 5 6 7))
+         (s-after (sum-u8 orig 0 64 0)))
+    (list (sum-u8 u1 0 64 0) (sum-u8 mutated 0 64 0) s-before s-after (fx= s-before s-after) (fx> c1 0))))

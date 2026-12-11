@@ -2824,8 +2824,8 @@
 (def xa-air-opt-l-fn-pre (fn0)
   (let* ((f0 (xa-air-opt-l-fminmax-fn
                (xa-air-opt-l-str-bypass-fn
-                 (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0)))))))
-         (f1 (xa-air-opt-licm-fn f0))
+                 (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-bswap-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0))))))))
+         (f1 (xa-air-opt-licm-fn (xa-air-opt-licm-vsum-fn f0)))
          (caps1 (xa-air-fn-caps f1))
          (f2 (if (and (not (eq f1 f0)) (numberp caps1) (not (fx= (fxand caps1 512) 0))
                       (not (fx= (vec-len (xa-air-fn-blocks f1)) (vec-len (xa-air-fn-blocks f0)))))

@@ -102,7 +102,8 @@
 ;; are also the only labels mov-ripr (op 17) may write.
 (def- xav-amir-rrip-raw-lbl-p (lbl (code-lbls xai-str-set)) -> bool
   (and (stringp lbl) (not (and (not (null code-lbls)) (has code-lbls lbl)))
-       (or (equal lbl "rt_has_avx2_fma") (equal lbl "rt_has_f16c") (equal lbl "rt_has_fsgsbase") (xav-str-starts-with-p lbl "xpc_"))))
+       (or (equal lbl "rt_has_avx2_fma") (equal lbl "rt_has_f16c") (equal lbl "rt_has_fsgsbase")
+           (equal lbl "rt_hash_seed") (xav-str-starts-with-p lbl "xpc_"))))
 
 ;; True when label `lbl` names code of the M4b trampolines entered only by the runtime itself (`_start`, the `m4b_*`
 ;; helpers, `xa_init_program` and the static-quote fixups `xa_qs_*`) or a C-ABI entry the backend wraps around the
@@ -377,8 +378,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 244) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..244: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 248) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..248: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -404,7 +405,7 @@
           ((172 174 175 176 212 213)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
-          ((40 42 44 187 120)
+          ((40 42 44 187 120 246 247)
            (cond
              ((not (and (or (fx= alen 4) (fx= alen 5))
                         (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
@@ -430,7 +431,7 @@
              ((fx= (if (fx= op 211) (xav-i2 ins) (xav-i3 ins)) 4)
               (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
              (t nil)))
-          ((41 43 45 188)
+          ((41 43 45 188 248)
            (cond
              ((not (and (or (fx= alen 4) (fx= alen 5))
                         (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
@@ -448,9 +449,9 @@
           (142
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-i32-ok-p (xav-i2 ins)) (xav-i32-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid mov-mi64 operand in op 142")))
-          (143
+          ((143 245)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-i32-ok-p (xav-i3 ins)))
-             nil (cat fn-name "@" (str idx) ": invalid movzx-rm16 operand in op 143")))
+             nil (cat fn-name "@" (str idx) ": invalid movzx-rm16 operand in op " (str op))))
           (144
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-i32-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid mov-mr16 operand in op 144")))
@@ -645,7 +646,7 @@
       ((22 28) (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i2 ins))) 0 0 0))
       (140 (let ((b (xav-bitm (xav-i2 ins)))) (values b b 0 0)))
       (141 (let ((b (xav-bitm (xav-i1 ins)))) (values b b 0 0)))
-      (143 (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
+      ((143 245) (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
       (144 (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i3 ins))) 0 0 0))
       (145 (values (xav-bitm (xav-i3 ins)) (xav-bitm (xav-i2 ins)) 0 0))
       (148 (values (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i1 ins)) 0 0))
@@ -659,7 +660,7 @@
        (values 0 0 0 0))
       (2 (values 1 (xav-i2 ins) (xav-i3 ins) 8))
       ((3 142) (values 3 (xav-i1 ins) (xav-i2 ins) 8))
-      (143 (values 1 (xav-i2 ins) (xav-i3 ins) 2))
+      ((143 245) (values 1 (xav-i2 ins) (xav-i3 ins) 2))
       (144 (values 4 (xav-i1 ins) (xav-i2 ins) 2))
       (else (xav-mem-access-info ins)))))
 
@@ -942,6 +943,7 @@
        (not (equal tgt "rt_rem_slot"))
        (not (equal tgt "rt_w1d_in_nursery"))
        (not (equal tgt "rt_w1d_vec_writable"))
+       (not (equal tgt "rt_w1d_hash_seed"))
        (not (string-eq-at tgt 0 "rt_arena_"))))
 
 ;; Collect local label definitions `(0 lbl)` of one MIR function into a lookup map.
@@ -1078,7 +1080,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 244) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 248) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
@@ -1643,7 +1645,7 @@
          (values (xav-vk-set vk d (if (or is-nil (equal (mod imm 8) 0)) 1 2)) rslots (xav-nfx-put nfx d is-nil))))
       ;; R5 raw producers: setcc(140), movzx-rb(141), movzx-rm16(143), movsx-rr(145)
       ((140) (let ((d (xav-i2 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
-      ((141 143) (let ((d (xav-i1 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
+      ((141 143 245) (let ((d (xav-i1 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       ((145) (let ((d (xav-i2 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       ;; mov-rrip (16 dst lbl) of a tagged value slot (xav-amir-rrip-val-lbl-p) is tagged (1); every other label
       ;; xav-amir-check-inst-bounds admits (a feature flag or profiling counter) and any code label of the dump (a
@@ -1834,7 +1836,7 @@
 ;; GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 (def xav-amir-escape-src ((ins list)) -> i64
   (case (car ins)
-    ((3 39 41 43 45 188 190 72 73 74 136 144) (xav-i3 ins))
+    ((3 39 41 43 45 188 190 248 72 73 74 136 144) (xav-i3 ins))
     ((17 71 79 92) (xav-i2 ins))
     (18 (xav-i1 ins))
     ((243 244) 0)
@@ -2358,14 +2360,14 @@
                   (if (xav-tc-gs-code-load-p (nth 2 ins))
                     (fxor m0 b)
                     (fxand m0 (fxand (fxxor b 65535) 65535)))))
-               ((or (fx= op 2) (fx= op 38) (fx= op 135) (fx= op 143))
+               ((or (fx= op 2) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 245))
                 (let ((b (xav-bit (nth 1 ins)))
-                      (w (case op (38 1) (143 2) (135 4) (else 8))))
+                      (w (case op (38 1) ((143 245) 2) (135 4) (else 8))))
                   (if (or (xav-amir-llbl-reg-p fpm (nth 2 ins))
                           (xav-tc-handler-load-p (xav-fpm-tc-prov fpm (nth 2 ins)) (nth 3 ins) w))
                     (fxor m0 b)
                     (fxand m0 (fxand (fxxor b 65535) 65535)))))
-               ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 187) (fx= op 120))
+               ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 187) (fx= op 120) (fx= op 246) (fx= op 247))
                 (let ((b (xav-bit (nth 1 ins))))
                   (if (or (xav-amir-llbl-reg-p fpm (nth 2 ins))
                           (xav-amir-llbl-reg-p fpm (nth 3 ins))
@@ -2426,7 +2428,7 @@
 ;; `lock cmpxchg` (74), which keeps rax when the memory word equals it (xav-amir-elbl-step keeps rax's own mark).
 (def- xav-amir-addr-read-op-p ((op i64)) -> bool
   (or (fx= op 2) (fx= op 16) (fx= op 19) (fx= op 38) (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 187) (fx= op 53) (fx= op 70)
-      (fx= op 72) (fx= op 73) (fx= op 120) (fx= op 135) (fx= op 143)))
+      (fx= op 72) (fx= op 73) (fx= op 120) (fx= op 135) (fx= op 143) (fx= op 245) (fx= op 246) (fx= op 247)))
 
 ;; True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the
 ;; raw address of a static .rodata object that `tag` tags (xav-static-data-tag-p): the only arithmetic AIR code does on

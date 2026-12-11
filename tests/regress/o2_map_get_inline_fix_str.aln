@@ -1,0 +1,63 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Gap 5a (inline map-get fast path for fixnum and short-string keys): verifies exact lookup parity across
+;; empty/single/64-entry HAMT maps, fixnum keys (negative, zero, large), string keys of every length 0..16 plus
+;; >16B cold fallback, mixed-key maps (sym/fixnum/str/f64), dynamic unknown-type keys, misses, and GC64K parity.
+
+;; Typed fixnum-keyed lookup (triggers `xa-air-h2l-emit-map-get-fix`).
+(def get-fix ((m (map i64 i64)) (k i64))
+  (map-get m k))
+
+;; Typed string-keyed lookup (triggers `xa-air-h2l-emit-map-get-str`).
+(def get-str ((m (map str i64)) (k str))
+  (map-get m k))
+
+;; Untyped dynamic lookup (triggers tag-3 symbol + tag-0 fixnum dynamic fast path + cold fallback).
+(def- get-dyn (m k)
+  (map-get m k))
+
+;; Populate a fixnum-keyed map with keys `i..n-1`.
+(def- build-fix-map ((i i64) (n i64) m)
+  (if (fx>= i n) m (build-fix-map (fx+ i 1) n (put m i (fx+ (fx* i 10) 3)))))
+
+;; Populate a string-keyed map with keys `"k0".."k(n-1)"`.
+(def- build-str-map ((i i64) (n i64) m)
+  (if (fx>= i n) m (build-str-map (fx+ i 1) n (put m (cat "k" (str i)) (fx+ i 100)))))
+
+;; Sum `n` lookups in fixnum map `m` (tests LICM of `rt_w1d_hash_seed` too).
+(def- sum-fix-lookups ((m (map i64 i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((v (get-fix m i)))
+      (sum-fix-lookups m (fx+ i 1) n (fx+ acc (if (null v) 0 v))))))
+
+;; Lookup every string in `ks` inside `m` and return list of results.
+(def- lookup-strs ((m (map str i64)) ks acc)
+  (if (null ks) (reverse acc) (lookup-strs m (cdr ks) (cons (get-str m (car ks)) acc))))
+
+;; Verify empty, small, deep-HAMT (64-entry), length-0..16 & >16B string keys, and mixed dynamic keys.
+(def main ()
+  (let* ((ef (map))
+         (es (map))
+         (fm1 (put (put (put (map) 0 11) -7 22) 1048576 33))
+         (fm64 (build-fix-map 0 64 (map)))
+         (ks (list "" "a" "ab" "abc" "abcd" "abcde" "abcdef" "abcdefg" "abcdefgh"
+                   "abcdefghi" "abcdefghijklmno" "0123456789abcdef" "0123456789abcdefX"
+                   "this-key-is-definitely-longer-than-16-bytes"))
+         (sm1 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                "" 1) "a" 2) "ab" 3) "abc" 4) "abcd" 5) "abcde" 6) "abcdef" 7) "abcdefg" 8)
+                "abcdefgh" 9) "abcdefghi" 10) "abcdefghijklmno" 11) "0123456789abcdef" 12)
+                "0123456789abcdefX" 13) "this-key-is-definitely-longer-than-16-bytes" 14))
+         (sm64 (build-str-map 0 64 (map)))
+         (mix (put (put (put (put (map) 'alpha 101) 42 202) "short" 303) 1.5 404)))
+    (list
+      (get-fix ef 0)
+      (get-str es "x")
+      (list (get-fix fm1 0) (get-fix fm1 -7) (get-fix fm1 1048576) (get-fix fm1 99))
+      (sum-fix-lookups fm64 0 64 0)
+      (get-fix fm64 999)
+      (lookup-strs sm1 ks nil)
+      (list (get-str sm1 "b") (get-str sm1 "abX") (get-str sm1 "abcdX") (get-str sm1 "abcdefghX")
+            (get-str sm1 "0123456789abcdeZ"))
+      (list (get-str sm64 "k0") (get-str sm64 "k31") (get-str sm64 "k63") (get-str sm64 "k64"))
+      (list (get-dyn mix 'alpha) (get-dyn mix 42) (get-dyn mix "short") (get-dyn mix 1.5)
+            (get-dyn mix 'beta) (get-dyn mix 43) (get-dyn mix "miss")))))

@@ -293,12 +293,16 @@
              (bar (not (fx= (fxand fl 480) 0))))
         (list (or sp (nth 0 sum)) (or mem (nth 1 sum)) (or bar (nth 2 sum)) call)))))
 
-;; Folds every instruction of one block into a loop summary.
+;; Folds every instruction of one block into a loop summary (`rt_w1d_hash_seed` is an inline pure read).
 (def xa-air-opt-licm-sum-insts (insts (i i64) (n i64) sum)
   (if (fx>= i n)
     sum
-    (xa-air-opt-licm-sum-insts insts (fx+ i 1) n
-      (xa-air-opt-licm-sum-op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i))) sum))))
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+      (xa-air-opt-licm-sum-insts insts (fx+ i 1) n
+        (if (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_hash_seed"))
+          sum
+          (xa-air-opt-licm-sum-op op sum))))))
 
 ;; Summary `(sp mem bar call hot-call)` of all loop body blocks; a terminator with effects counts as a barrier, and
 ;; `hot-call` marks a call outside the `cold` blocks (whose calls save the caller-saved registers around themselves).
@@ -353,8 +357,8 @@
     (t nil)))
 
 ;; Maps each header parameter that every latch passes back unchanged to its preheader value: the variable on every
-;; preheader edge (same type, facts covering the parameter's facts), or the parameter itself for a new entry preheader.
-(def xa-air-opt-licm-inv-params (params (k i64) latch-args pre-args entry-p valtbl ps)
+;; preheader edge (same type, facts holding at `pre`), or the parameter itself for a new entry preheader.
+(def xa-air-opt-licm-inv-params (params (k i64) latch-args pre-args entry-p pre blocks blkidx preds-m idom valtbl ps)
   (if (null params)
     ps
     (let* ((p (car params))
@@ -370,9 +374,8 @@
                         (and (xa-air-opt-licm-var-p x)
                              (xa-air-opt-licm-all-same-p pre-args k x)
                              (equal (xa-air-opt-licm-type-of (nth 1 x) valtbl) (nth 1 p))
-                             (xa-air-opt-licm-facts-sub-p (nth 2 p)
-                               (xa-air-opt-licm-facts-of (nth 1 x) valtbl)))))))
-      (xa-air-opt-licm-inv-params (cdr params) (fx+ k 1) latch-args pre-args entry-p valtbl
+                             (xa-air-opt-licm-facts-at-pre-p (nth 2 p) (nth 1 x) pre blocks blkidx preds-m idom valtbl))))))
+      (xa-air-opt-licm-inv-params (cdr params) (fx+ k 1) latch-args pre-args entry-p pre blocks blkidx preds-m idom valtbl
         (if ok (put ps pn x) ps)))))
 
 ;;; ============================================================================
@@ -514,18 +517,22 @@
 (def xa-air-opt-licm-cand-op (ins dsts dty op cx sel prefix-ok)
   (let* ((cls (xa-air-opt-licm-op-class op))
          (args (xa-air-inst-args ins))
+         (hs-p (and (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
+                    (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
          (sb-p (and (not (vec-ref cx 5)) (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)))
          (vl-p (and (not (vec-ref cx 11)) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3)))))
-    (if (or (null cls)
-            (and (not sb-p) (not vl-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
+    (if (or (and (null cls) (not hs-p))
+            (and (not hs-p) (not sb-p) (not vl-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
             (not (xa-air-opt-licm-facts-ok-p (xa-air-inst-facts ins) cx sel)))
       nil
       (let ((nargs (xa-air-opt-licm-map-args args cx sel nil)))
         (cond
           ((eq nargs 'no) nil)
-          ((and vl-p (not (xa-air-opt-licm-vec-len-args-p nargs (vec-ref cx 3)))) nil)
-          ((and (not sb-p) (not vl-p) (vec-ref cx 5) (not (equal dty "val"))
+          ((and vl-p (not (xa-air-opt-licm-vec-len-args-p nargs (vec-ref cx 3)))
+                (not (has (vec-ref cx 2) (nth 1 (nth 1 args)))))
+           nil)
+          ((and (not hs-p) (not sb-p) (not vl-p) (vec-ref cx 5) (not (equal dty "val"))
                 (not (xa-air-opt-licm-all-stable-p args nargs cx)))
            nil)
           (t (xa-air-mk-inst dsts (xa-air-inst-op ins) nargs (xa-air-inst-facts ins)
@@ -643,9 +650,12 @@
     (xa-air-list-to-vec (xa-rev-prepend acc tail))
     (xa-air-opt-licm-vec-append v (fx+ i 1) n tail (cons (vec-ref v i) acc))))
 
-;; Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
-;; (not transformable, including loops with a region barrier).
+;; Loop analysis for header `h` (9-arg wrapper without dominator-guard fact recovery).
 (def xa-air-opt-licm-loop-info (h hm preds-m rn rpo bm blocks blkidx valtbl)
+  (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo nil bm blocks blkidx valtbl))
+
+;; Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)`.
+(def xa-air-opt-licm-loop-info-dom (h hm preds-m rn rpo idom bm blocks blkidx valtbl)
   (let* ((body (xa-air-opt-licm-body-wl (get hm h) (put (map) h t) preds-m rn))
          (bids (xa-air-opt-licm-body-order rpo body nil))
          (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil))
@@ -661,7 +671,7 @@
          (pre-args (if (numberp pre) (xa-air-opt-licm-edge-args (list pre) blocks hname nil) nil))
          (ps (if (or (null pre) (nth 2 sum))
                (map)
-               (xa-air-opt-licm-inv-params (xa-air-blk-params hblk) 0 latch-args pre-args entry-p valtbl (map)))))
+               (xa-air-opt-licm-inv-params (xa-air-blk-params hblk) 0 latch-args pre-args entry-p pre blocks blkidx preds-m idom valtbl (map)))))
     (list body bids (if (nth 2 sum) nil pre) ps (nth 0 sum) (nth 1 sum) (nth 3 sum) (nth 4 sum))))
 
 ;; True when the preheader's terminator is an unconditional `jump` (so its only successor is the header).
@@ -708,10 +718,10 @@
       (xa-air-opt-licm-vec-append pv 0 n kept nil))))
 
 ;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
-(def xa-air-opt-licm-one (h hm preds-m rn rpo blocks blkidx valtbl gs)
+(def xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs)
   (let* ((bm (vec-ref gs 0))
          (dm (vec-ref gs 1))
-         (li (xa-air-opt-licm-loop-info h hm preds-m rn rpo bm blocks blkidx valtbl))
+         (li (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo idom bm blocks blkidx valtbl))
          (pre (nth 2 li)))
     (if (null pre)
       gs
@@ -768,11 +778,11 @@
                  (vec-ref gs 2) cnt merged)))))))
 
 ;; Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
-(def xa-air-opt-licm-loops (hdrs hm preds-m rn rpo blocks blkidx valtbl gs)
+(def xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs)
   (if (null hdrs)
     gs
-    (xa-air-opt-licm-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl
-      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo blocks blkidx valtbl gs))))
+    (xa-air-opt-licm-loops (cdr hdrs) hm preds-m rn rpo idom blocks blkidx valtbl
+      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl gs))))
 
 ;; Initial block -> instructions map.
 (def xa-air-opt-licm-bm-init (blocks (b i64) (nb i64) (bm !map)) -> !map
@@ -841,7 +851,7 @@
     (if (fx= (map-len hm) 0)
       fn
       (let* ((rn (xa-air-opt-build-rpo-num rpo 0 (map)))
-             (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo blocks blkidx valtbl
+             (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl
                    (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map)))))
         (if (fx= (vec-ref gs 3) 0)
           fn

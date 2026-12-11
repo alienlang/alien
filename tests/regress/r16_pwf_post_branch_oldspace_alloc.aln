@@ -3,7 +3,8 @@
 ;; copies of two of them here. (1) `--emit-air-l -O2` of that test: the loops with more than six loop-carried values
 ;; whose every trip stores (wide-fmax, wide-arms with a store in each arm, sw-wide, u8-mm, gc-wide) and the stores
 ;; behind a `case` jump table (sw-loop, sw-wide) test one loop-carried flag (a `pwfc-` header flag tested by `l.eq`)
-;; instead of probing ownership on every trip, while wide-some, which stores on some trips only, keeps its checks.
+;; instead of probing ownership on every trip, including wide-some (only 3 GPR loop params alongside 5 FP params,
+;; with its non-writing back-edge preserving the carried flag across safe trips).
 ;; (2) This binary re-runs itself under a 64 KiB heap with --gc-stats, where its 32 KiB vectors are old-space
 ;; objects from the start: 20,000 more trips of the wide post-store-branch loops allocate under 1 KiB more (a
 ;; slow-path store would box its f64 on every trip).
@@ -93,7 +94,7 @@
                             "--emit-air-l") ""))
          (txt (if (fx= (nth 0 r) 0) (nth 1 r) "")))
     (list (flagged txt "wide-fmax" 2) (flagged txt "wide-arms" 2) (flagged txt "sw-loop" 2) (flagged txt "sw-wide" 2)
-          (flagged txt "u8-mm" 2) (flagged txt "gc-wide" 1) (unflagged txt "wide-some"))))
+          (flagged txt "u8-mm" 2) (flagged txt "gc-wide" 1) (flagged txt "wide-some" 1))))
 
 ;; Entry point: the flag checks, then the allocation checks.
 (def main () (!exec !io)

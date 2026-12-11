@@ -1117,6 +1117,8 @@
          (if (equal op "l.add") 1 -1)))
       ((and (equal op "l.shl") (numberp ky) (fx>= ky 0) (fx<= ky 20))
        (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) (fxshl 1 ky)))
+      ((and (eq b 'u) (vec-ref iv 2) (equal op "l.sar") (equal ky 3))
+       (xa-air-opt-loop-lin-sar-u x iv fx))
       ((not (equal op "l.mul")) nil)
       ((and (numberp ky) (fx<= ky 1048576) (fx>= ky -1048576))
        (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) ky))
@@ -1652,9 +1654,12 @@
 (def xa-air-opt-loop-set-rt-p (rtn)
   (and (stringp rtn)
        (or (equal rtn "rt_fbip_i64_vec_set") (equal rtn "rt_fbip_f64_vec_set") (equal rtn "rt_fbip_i32_vec_set")
-           (equal rtn "rt_fbip_f32_vec_set") (equal rtn "rt_fbip_u8_vec_set") (equal rtn "rt_b_i64_vec_set")
+           (equal rtn "rt_fbip_f32_vec_set") (equal rtn "rt_fbip_u8_vec_set")
+           (equal rtn "rt_fbip_u8_vec_set_u16") (equal rtn "rt_fbip_u8_vec_set_u32") (equal rtn "rt_fbip_u8_vec_set_u56")
+           (equal rtn "rt_b_i64_vec_set")
            (equal rtn "rt_b_f64_vec_set") (equal rtn "rt_b_i32_vec_set") (equal rtn "rt_b_f32_vec_set")
-           (equal rtn "rt_b_u8_vec_set"))))
+           (equal rtn "rt_b_u8_vec_set") (equal rtn "rt_b_u8_vec_set_u16")
+           (equal rtn "rt_b_u8_vec_set_u32") (equal rtn "rt_b_u8_vec_set_u56"))))
 
 ;; Arguments at parameter index `j` of the edges from the blocks `preds` into the block named `bname`, consed onto
 ;; `acc`, or 'no when an index is out of range or a predecessor has no single edge there.
