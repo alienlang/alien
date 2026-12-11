@@ -2566,7 +2566,7 @@
                        (eps (if (fx> nb 0) (xa-air-blk-params (xa-air-v-blk-at blks 0)) nil))
                        (sp (xa-be-wasm-seed-params fps eps 0 (map) (map)))
                        (al (xa-be-wasm-assign-locals blks 0 nb (car sp) (cdr sp) np nil))
-                       (ntemp (if (or (xa-be-wasm-has-v128-local-p (nth 3 al)) (xa-be-wasm-fn-has-sdot-p blks 0 nb)) 16 14)))
+                       (ntemp (if (or (xa-be-wasm-has-v128-local-p (nth 3 al)) (xa-be-wasm-fn-has-sdot-p blks 0 nb) (xa-be-wasm-fn-has-f64-loadx-p blks 0 nb)) 21 17)))
                   (xa-be-wasm-native-reserve (fx+ np (fx+ ntemp (xa-list-len (nth 3 al))))))))
          (rb (fx+ (xa-be-wasm-align r 16) nat))
          (worst-tot (fx+ (fx* 8 (fx+ (fx+ nv s) 2)) rb)))

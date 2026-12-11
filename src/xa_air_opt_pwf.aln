@@ -426,13 +426,58 @@
         t
         (xa-air-pwf-any-probe-p blocks (fx+ b 1) nb)))))
 
+;; True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
+;; call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
+;; arena depth, GC state, or any object header/address).
+(def xa-air-pwf-safe-inst-ro-p (ins ro-fns)
+  (let ((op (xa-air-pwf-op ins)))
+    (cond
+      ((and (equal op "call") (not (null ro-fns)))
+       (let ((args (xa-air-inst-args ins)))
+         (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+              (has ro-fns (str (xa-air-v-op-arg1 (car args)))))))
+      (t (xa-air-pwf-safe-inst-p ins)))))
+
+;; Collect module functions that are strictly read-only leaves (no handlers, no calls, no stores, no allocs).
+(def xa-air-pwf-ro-insts-p (insts i n)
+  (if (fx>= i n)
+    t
+    (let ((op (xa-air-pwf-op (xa-air-v-inst-at insts i))))
+      (if (and (xa-air-pwf-safe-op-p op) (not (equal op "l.store")) (not (equal op "l.storex")))
+        (xa-air-pwf-ro-insts-p insts (fx+ i 1) n)
+        nil))))
+
+(def xa-air-pwf-ro-blks-p (blocks b nb)
+  (if (fx>= b nb)
+    t
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (str (xa-air-term-op term)))))
+      (if (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+               (or (equal top "jump") (equal top "br") (equal top "switch")
+                   (equal top "ret") (equal top "trap") (equal top "unreachable"))
+               (xa-air-pwf-ro-insts-p (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk))))
+        (xa-air-pwf-ro-blks-p blocks (fx+ b 1) nb)
+        nil))))
+
+(def xa-air-pwf-ro-fns (fns acc)
+  (if (null fns)
+    acc
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (nb (if (vecp blks) (vec-len blks) 0)))
+      (xa-air-pwf-ro-fns (cdr fns)
+        (if (and (fx> nb 0) (xa-air-pwf-ro-blks-p blks 0 nb))
+          (put acc (xa-air-fn-name fn) t)
+          acc)))))
+
 ;; Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 ;; ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
-(def xa-air-pwf-xfer (insts i n st)
+(def xa-air-pwf-xfer (insts i n st ro-fns)
   (cond
     ((fx>= i n) st)
-    ((xa-air-pwf-safe-inst-p (xa-air-v-inst-at insts i))
-     (xa-air-pwf-xfer insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst (xa-air-v-inst-at insts i)))))
+    ((xa-air-pwf-safe-inst-ro-p (xa-air-v-inst-at insts i) ro-fns)
+     (xa-air-pwf-xfer insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst (xa-air-v-inst-at insts i))) ro-fns))
     (t (map))))
 
 ;; Proofs `st` without any proof of the SSA name `k` (a name being bound anew).
@@ -762,7 +807,7 @@
 ;; xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 ;; exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 ;; a seeded state).
-(def xa-air-pwf-walk (rpo blocks preds irr rn wsite exits fl pass2 hdrs ev)
+(def xa-air-pwf-walk (rpo blocks preds irr rn wsite exits fl pass2 hdrs ev ro-fns)
   (if (null rpo)
     (list exits fl hdrs)
     (let* ((b (car rpo))
@@ -775,9 +820,9 @@
                  (cons (map) fl)
                  (xa-air-pwf-join b (xa-air-blk-params blk) es exits wsite fl (if cyc pass2 nil))))
            (insts (xa-air-blk-insts blk))
-           (st (xa-air-pwf-xfer insts 0 (xa-air-v-ninsts insts) (car jr))))
+           (st (xa-air-pwf-xfer insts 0 (xa-air-v-ninsts insts) (car jr) ro-fns)))
       (xa-air-pwf-walk (cdr rpo) blocks preds irr rn wsite (put exits b st) (cdr jr) pass2
-        (if carry (put hdrs b t) hdrs) ev))))
+        (if carry (put hdrs b t) hdrs) ev ro-fns))))
 
 ;; Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 ;; check block H: proof t (H's checks are redundant) or the flag that proves it.
@@ -959,21 +1004,21 @@
 ;; walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 ;; paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 ;; instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
-(def xa-air-pwf-walks (rr blocks preds irr wsite fl0 sites)
+(def xa-air-pwf-walks (rr blocks preds irr wsite fl0 sites ro-fns)
   (let* ((ev (xa-air-pwf-every-hdrs (car rr) blocks preds (cdr rr) (xa-air-pwf-site-hs sites (map))
                (xa-air-pwf-succ-map (map-keys preds) preds (map)) (map)))
-         (w1 (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (map) fl0 nil (map) ev)))
+         (w1 (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (map) fl0 nil (map) ev ro-fns)))
     (if (fx= (map-len (nth 2 w1)) 0)
       w1
       (let* ((dom (xa-air-pwf-dom-info rr blocks (vec-len blocks) preds))
              (fl1 (nth 1 w1))
              (w2 (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (nth 0 w1)
-                   (list (nth 0 fl1) nil (nth 2 fl1) (nth 3 fl1) (nth 4 fl1)) dom (map) ev))
+                   (list (nth 0 fl1) nil (nth 2 fl1) (nth 3 fl1) (nth 4 fl1)) dom (map) ev ro-fns))
              (fl2 (nth 1 w2)))
         (if (null (nth 1 fl2))
           w2
           (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (nth 0 w2)
-            (list (nth 0 fl2) nil (nth 2 fl2) (nth 3 fl2) (nth 4 fl2)) dom (map) ev))))))
+            (list (nth 0 fl2) nil (nth 2 fl2) (nth 3 fl2) (nth 4 fl2)) dom (map) ev ro-fns))))))
 
 ;; Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 ;; first-walk flag that the second walk did not recreate; a 0 always runs the checks).
@@ -997,7 +1042,7 @@
 
 ;; Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
 ;; the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
-(def xa-air-pwf-run (fn blocks nb)
+(def xa-air-pwf-run (fn blocks nb ro-fns)
   (let* ((blkidx (xa-air-fn-blkidx fn))
          (cfg (xa-air-pwf-cfg blocks 0 nb blkidx (map) (map)))
          (preds (car cfg))
@@ -1008,7 +1053,7 @@
          (wr (if (null sites)
                nil
                (xa-air-pwf-walks rr blocks preds (cdr cfg) (xa-air-pwf-wsite sites (map))
-                 (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)) sites)))
+                 (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)) sites ro-fns)))
          (decs (if (null wr) nil (xa-air-pwf-decide sites (nth 0 wr) nil))))
     (if (null decs)
       fn
@@ -1030,24 +1075,23 @@
     (t (xa-air-pwf-any-elim-p (cdr decs)))))
 
 ;; Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-;; header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
-;; heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
-;; parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
-;; the copy is kept only when the pass rewrote something.
-(def xa-air-opt-pwf-fn (fn)
+;; header), preserving proofs across calls to strictly read-only leaves in `ro-fns`.
+(def xa-air-opt-pwf-fn-ro (fn ro-fns)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0)))
     (cond
       ((or (fx< nb 4) (not (xa-air-pwf-any-probe-p blocks 0 nb))) fn)
-      ((not (xa-air-pwf-entry-loop-p blocks 0 nb (xa-air-blk-name (vec-ref blocks 0)))) (xa-air-pwf-run fn blocks nb))
+      ((not (xa-air-pwf-entry-loop-p blocks 0 nb (xa-air-blk-name (vec-ref blocks 0)))) (xa-air-pwf-run fn blocks nb ro-fns))
       (t
        (let* ((fn1 (xa-air-opt-rebuild-fn fn
                      (xa-air-list-to-vec
                        (xa-air-opt-licm-entry-pre (xa-air-opt-licm-vec-to-list blocks (fx- nb 1) nil) nil
                          (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn)))))
               (b1 (xa-air-fn-blocks fn1))
-              (fn2 (xa-air-pwf-run fn1 b1 (vec-len b1))))
+              (fn2 (xa-air-pwf-run fn1 b1 (vec-len b1) ro-fns)))
          (if (eq fn2 fn1) fn fn2))))))
+
+(def xa-air-opt-pwf-fn (fn) (xa-air-opt-pwf-fn-ro fn nil))
 
 ;; True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
 (def xa-air-pwf-entry-loop-p (blocks b nb ename)

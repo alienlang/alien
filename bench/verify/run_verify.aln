@@ -4279,7 +4279,7 @@
        "lib/touch/proto_ids.aln,lib/touch/aot_arm64_enc.aln,lib/touch/layout_v2.aln"
        (rv-touch-roots)))
 
-;; AlienGames extracted module covering all 19 leaf guard modules under lib/game/*.aln (G-P1..G-P18).
+;; AlienGames extracted module covering all 21 leaf guard modules under lib/game/*.aln (G-P1..G-P20).
 (def rv-game-extraction ()
   (vec "GameExtracted" 'extracted "bench/verify/game/GameExtracted.lean"
        (cat "lib/game/core_step.aln,lib/game/agin_frame.aln,lib/game/agdl_frame.aln,"
@@ -4288,7 +4288,8 @@
             "lib/game/cam3d_guard.aln,lib/game/lockstep_guard.aln,lib/game/agmp_v2_guard.aln,"
             "lib/game/depth3d_guard.aln,lib/game/metal_depth_guard.aln,lib/game/remote_agmp_guard.aln,"
             "lib/game/studio_replay_guard.aln,lib/game/wasm_iv32_guard.aln,"
-            "lib/game/wasm_frame_elision_guard.aln,lib/game/android_jni_guard.aln")
+            "lib/game/wasm_frame_elision_guard.aln,lib/game/android_jni_guard.aln,"
+            "lib/game/wasm_f64x2_guard.aln,lib/game/ptw_ipa_guard.aln")
        nil))
 
 ;; True when line starts with one of the declaration heads.
@@ -11773,7 +11774,7 @@
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")
                   (list "touch-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch module bench/verify/touch/TouchExtracted.lean from lib/touch/{proto_ids,aot_arm64_enc,layout_v2}.aln")
-                  (list "game-extract" 'flag nil nil "Regenerate the checked-in extracted AlienGames module bench/verify/game/GameExtracted.lean from the 19 lib/game/*.aln guard modules")
+                  (list "game-extract" 'flag nil nil "Regenerate the checked-in extracted AlienGames module bench/verify/game/GameExtracted.lean from the 21 lib/game/*.aln guard modules")
                   (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")

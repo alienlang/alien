@@ -490,7 +490,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **206** Lean 4 proof files prove **10,220 public / 12,910 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **206** Lean 4 proof files prove **10,230 public / 12,921 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -683,9 +683,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
-  - **Public Theorems:** 130
-  - **Total Theorems:** 137
-  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 19 pure modules `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard,studio_replay_guard,wasm_iv32_guard,wasm_frame_elision_guard,android_jni_guard}.aln` + 130 Init-only theorems covering G-P1..G-P18 including Wasm32 nogc frame-elision & BFS grid bounds G-P17 and Android JNI & AudioTrack PCM bounds G-P18; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
+  - **Public Theorems:** 140
+  - **Total Theorems:** 148
+  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 21 pure modules `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard,studio_replay_guard,wasm_iv32_guard,wasm_frame_elision_guard,android_jni_guard,wasm_f64x2_guard,ptw_ipa_guard}.aln` + 140 Init-only theorems covering G-P1..G-P20 including Wasm32 SIMD128 `f64x2` distance pre-loop soundness G-P19 and AIR-L 2-param PTW / read-only PWF / Cousot widening G-P20; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
   - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`)
   - **Files:** 15
@@ -707,8 +707,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **206**
-  - **Public Theorems:** **10,220**
-  - **Total Theorems:** **12,910**
+  - **Public Theorems:** **10,230**
+  - **Total Theorems:** **12,921**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
