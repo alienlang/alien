@@ -17,11 +17,12 @@ xa_par_pack_str(S, Pos, Cacc, RevIdx, PkFwd, RelsFwd) ->
             xa_par_pack_str(S, Lo, Cacc, al_wrap((RevIdx + 1)), al_cons(W, PkFwd), RelsFwd)
     end.
 
-%% Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
+%% Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM).
 xa_par_pack_cacc(Cacc, RevIdx, PkFwd, RelsFwd) ->
     case ((RevIdx =:= 0) andalso
         (PkFwd =:= nil orelse PkFwd =:= []) andalso
-        (RelsFwd =:= nil orelse RelsFwd =:= [])) of
+        (RelsFwd =:= nil orelse RelsFwd =:= []) andalso
+        (not (al_vec(lists:duplicate(0, 0)) =:= al_vec(lists:duplicate(0, 0))))) of
         true -> Total = xa_par_count_cacc(Cacc, 0),
         case (Total =:= 0) of
             true -> [0, al_vec(lists:duplicate(0, 0)), nil];

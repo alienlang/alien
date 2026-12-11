@@ -4406,7 +4406,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 // local
 [[nodiscard]] AlVal xa_air_pwf_ptw_elig_p(auto fn) {
   const auto nm = xa_air_fn_name(fn);
@@ -4435,9 +4435,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                             (!(al_truthy(xa_air_v_has_attr_p(at, "ffi-export")))),
                             [&]() -> AlVal {
                               return al_and(
-                                (!((nl >= int64_t{5}) && al_string_eq_at(nm, al_fx_sub(nl, int64_t{5}), "__pwf"))),
+                                (!al_truthy(xa_air_ptw_forbid_attr_p(fn))),
                                 [&]() -> AlVal {
-                                  return xa_air_pwf_ptw_val_param_p(xa_air_blk_params(al_at_c<0>(bs)));
+                                  return al_and(
+                                    (!((nl >= int64_t{5}) && al_string_eq_at(nm, al_fx_sub(nl, int64_t{5}), "__pwf"))),
+                                    [&]() -> AlVal {
+                                      return xa_air_pwf_ptw_val_param_p(xa_air_blk_params(al_at_c<0>(bs)));
+                                    }
+                                  );
                                 }
                               );
                             }
@@ -4766,7 +4771,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 /// retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 [[nodiscard]] AlVal xa_air_pwf_ptw_par_prep(auto hfuncs, auto data_kinds, auto mod_data, auto flm0) {
   const auto sc = xa_air_pwf_ptw_scan_all(hfuncs, AlMap{}, AlMap{}, nullptr);
@@ -4795,7 +4800,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
         }
       }();
-      const auto mid = xa_air_ptw_mod_pass(pre, mod_data);
+      const auto mid = xa_air_ptw_mod_pass_safe(pre, mod_data);
       if (al_eq(mid, pre)) {
         return al_list(hfuncs, nullptr, nullptr);
       } else {

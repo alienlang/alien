@@ -1775,7 +1775,8 @@ private func xaAirWproofRetargetFnOpt(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cp
             let w3 = ((gefs == nil || !(xaAirWproofKfP(fi, [:], 0, -1, s[0], s[1]) != nil)) ? nil : xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0, [:]), nil))
             let sfs0 = s[4]
             let sfs = ((fn != nil && xaAirWproofAnyShapeP(efs) != nil && !(xaAirWproofHasRawShapeP(sfs0) != nil)) ? xaAirWproofShapeRaw((fi == nil ? xaAirWproofHInfo(fn) : fi), roots, nil, s[0], s[1], 0, sfs0) : sfs0)
-            let have0 = xaAirWproofFactsUnion(sfs, w3)
+            let sfs1 = ((gefs == nil && xaAirWproofAnyShapeP(efs) != nil) ? xaAirWproofFactsUnion(sfs, xaAirWproofShapeUp(efs, sfs, nil)) : sfs)
+            let have0 = xaAirWproofFactsUnion(sfs1, w3)
             let have = xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, nil))
             return xaAirWproofRetargetFnOpt(
                 ss.1,
@@ -1785,7 +1786,7 @@ private func xaAirWproofRetargetFnOpt(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cp
                 subst,
                 fi,
                 fn,
-                (xaAirWproofFactsSubP(efs, have) != nil ? acc.merging([xaAirWproofSiteKey(s[0], s[1]): [xaAirWproofTwinName(s[2]), xaAirWproofWits(efs, sfs, nil)]]) { _, new in new } : acc)
+                (xaAirWproofFactsSubP(efs, have) != nil ? acc.merging([xaAirWproofSiteKey(s[0], s[1]): [xaAirWproofTwinName(s[2]), xaAirWproofWits(efs, sfs1, nil)]]) { _, new in new } : acc)
             )
         }
     }
@@ -2223,7 +2224,7 @@ private func xaAirWproofCertifyCore(_ fns: Any?, _ dataKinds: Any?, _ keepFin: A
                 let fns1 = xaAirWproofMergeFinal(fns, finM2, nil)
                 let wr = xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, [:]), finM2, dataKinds, tw0, 4, nm)
                 let tw = wr.0
-                let sl = wr.1
+                let sl = xaAirWproofSlAddExtraShape(fns1, finM2, nm, tw, sfsM, wr.1)
                 let sm = xaAirWproofAllSites(sl, finM2, tw, [:])
                 let live = xaAirWproofLive(mapKeys(finM2), sm, [:])
                 if Int64(live.count) == 0 {
