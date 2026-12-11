@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -321,8 +321,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -447,7 +446,12 @@ template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -512,10 +516,10 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_h_eq_edge_facts(auto fm, auto carcdr_m, auto a_op, auto b_op);
 [[nodiscard]] AlVal xa_air_opt_h_enrich_consumer(auto opstr, auto args, auto attrs, auto fm);
 [[nodiscard]] AlVal xa_air_opt_h_has_handler_in_edge_p(auto in_edges);
-[[nodiscard]] AlVal xa_air_opt_h_facts_multi(auto blocks, auto blkidx, int64_t nb);
+[[nodiscard]] AlVal xa_air_opt_h_facts_multi(auto blocks, auto blkidx, int64_t nb, auto mv_m);
 [[nodiscard]] AlVal xa_air_opt_facts_del_unique(auto facts);
 [[nodiscard]] AlVal xa_air_opt_h_fn_leaf_only_p(auto fn);
-[[nodiscard]] AlVal xa_air_opt_h_refold_loop(auto blocks, auto blkidx, int64_t fuel, auto chg, auto literals);
+[[nodiscard]] AlVal xa_air_opt_h_refold_loop(auto blocks, auto blkidx, int64_t fuel, auto chg, auto literals, auto mv_m);
 [[nodiscard]] AlVal xa_air_opt_h_term_folded_p(auto old, auto new_, int64_t b, int64_t nb);
 
 /// Retrieves known facts for an AIR-H operand from the fact-map or directly from immediate tags.
@@ -1334,7 +1338,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Propagates intra-block facts and substitutions, recording predicate evidence for CFG edges.
 /// Carries the pre-catch snapshot and preserves the original instruction vector until an edit.
 // local
-[[nodiscard]] AlVal xa_air_opt_h_facts_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto fm, auto chk_m, auto cond_m, auto carcdr_m, auto cint_m, auto shr1_m, auto subst, auto pre_fm, auto pre_chk, auto has_ce, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_air_opt_h_facts_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto fm, auto chk_m, auto cond_m, auto carcdr_m, auto cint_m, auto shr1_m, auto subst, auto pre_fm, auto pre_chk, auto has_ce, auto acc, auto chg, auto mv_m) {
   if (i >= n) {
     return al_list(
       al_if(al_truthy(chg), [&]() { return xa_air_list_to_vec(al_reverse(acc)); }, [&]() { return insts; }),
@@ -1395,7 +1399,8 @@ inline std::string al_string_downcase(std::string s) {
             npre_chk,
             nhas_ce,
             al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); }),
-            true
+            true,
+            mv_m
           );
         } else {
           const auto kf = xa_air_opt_h_kind_to_fact(kind);
@@ -1417,7 +1422,8 @@ inline std::string al_string_downcase(std::string s) {
             npre_chk,
             nhas_ce,
             xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
-            true
+            true,
+            mv_m
           );
         }
       } else {
@@ -1451,7 +1457,8 @@ inline std::string al_string_downcase(std::string s) {
             chg,
             al_or(sub_chg, [&]() -> AlVal { return fchg; })
           ),
-          al_or(chg, [&]() -> AlVal { return al_or(sub_chg, [&]() -> AlVal { return fchg; }); })
+          al_or(chg, [&]() -> AlVal { return al_or(sub_chg, [&]() -> AlVal { return fchg; }); }),
+          mv_m
         );
       }
     } else if (al_truthy(class_)) {
@@ -1477,7 +1484,8 @@ inline std::string al_string_downcase(std::string s) {
           npre_chk,
           nhas_ce,
           xa_air_opt_l_sr_acc(insts, i, ins0, acc, chg, sub_chg),
-          al_or(chg, [&]() -> AlVal { return sub_chg; })
+          al_or(chg, [&]() -> AlVal { return sub_chg; }),
+          mv_m
         );
       } else {
         const auto nins = xa_air_opt_h_b1_fold_inst(dsts, isrc, attrs, truth);
@@ -1496,7 +1504,8 @@ inline std::string al_string_downcase(std::string s) {
           npre_chk,
           nhas_ce,
           xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
-          true
+          true,
+          mv_m
         );
       }
     } else {
@@ -1508,7 +1517,14 @@ inline std::string al_string_downcase(std::string s) {
       const auto post_fact = al_tail(er);
       const auto fchg = ((!(al_equal(nfacts, facts0))) || (!(al_equal(nattrs, attrs))));
       const auto nins = al_if(al_truthy(fchg), [&]() { return xa_air_mk_inst(dsts, op, args, nfacts, isrc, nattrs); }, [&]() { return ins0; });
-      const auto nfm = xa_air_opt_h_facts_def_map(opstr, d0, args, nfacts, post_fact, carcdr_m, fm);
+      const auto nfm = xa_air_opt_h_mv_seed_fm(
+        opstr,
+        dsts,
+        args,
+        nattrs,
+        mv_m,
+        xa_air_opt_h_facts_def_map(opstr, d0, args, nfacts, post_fact, carcdr_m, fm)
+      );
       const auto is_aexit = al_equal(opstr, "h.arena.exit");
       const auto nchk = al_if(al_truthy(is_aexit), [&]() { return xa_air_opt_fmap_empty(); }, [&]() { return chk_m; });
       const auto npre_chk2 = al_if((al_truthy(is_aexit) && al_truthy(nhas_ce)), [&]() { return xa_air_opt_fmap_empty(); }, [&]() { return npre_chk; });
@@ -1537,7 +1553,8 @@ inline std::string al_string_downcase(std::string s) {
           chg,
           al_or(sub_chg, [&]() -> AlVal { return fchg; })
         ),
-        al_or(chg, [&]() -> AlVal { return al_or(sub_chg, [&]() -> AlVal { return fchg; }); })
+        al_or(chg, [&]() -> AlVal { return al_or(sub_chg, [&]() -> AlVal { return fchg; }); }),
+        mv_m
       );
     }
   }
@@ -1818,7 +1835,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Fast fact-only instruction scan (no IR mutation) used inside the loop-header parameter fact fixpoint.
-[[nodiscard]] AlVal xa_air_opt_h_lh_scan_insts(auto insts, auto i, auto n, auto fm, auto cond_m, auto carcdr_m, auto pre_fm, auto has_ce) {
+[[nodiscard]] AlVal xa_air_opt_h_lh_scan_insts(auto insts, auto i, auto n, auto fm, auto cond_m, auto carcdr_m, auto pre_fm, auto has_ce, auto mv_m) {
   if (i >= n) {
     return al_list(fm, cond_m, pre_fm, has_ce, carcdr_m);
   } else {
@@ -1861,7 +1878,8 @@ inline std::string al_string_downcase(std::string s) {
         cond_m,
         carcdr_m,
         npre,
-        nce
+        nce,
+        mv_m
       );
     } else if (al_equal(opstr, "h.is") &&
       al_is_pair(dsts) &&
@@ -1877,7 +1895,8 @@ inline std::string al_string_downcase(std::string s) {
         nc,
         carcdr_m,
         npre,
-        nce
+        nce,
+        mv_m
       );
     } else if (al_equal(opstr, "h.null?") && al_is_pair(dsts) && al_is_pair(args)) {
       const auto xop = al_nth(int64_t{0}, args);
@@ -1890,13 +1909,21 @@ inline std::string al_string_downcase(std::string s) {
         nc,
         carcdr_m,
         npre,
-        nce
+        nce,
+        mv_m
       );
     } else {
       const auto single_dst = (al_is_pair(dsts) && al_is_null(al_tail(dsts)));
       const auto pf = al_if(al_truthy(single_dst), [&]() { return xa_air_opt_h_def_proven_fact(opstr, args); }, [&]() { return nullptr; });
       const auto nf = al_if(al_is_null(pf), [&]() { return facts0; }, [&]() { return xa_air_opt_facts_add(facts0, pf); });
-      const auto fm1 = al_if(al_is_str(d0), [&]() { return xa_air_opt_fmap_add_list(fm, d0, nf); }, [&]() { return fm; });
+      const auto fm1 = xa_air_opt_h_mv_seed_fm(
+        opstr,
+        dsts,
+        args,
+        xa_air_inst_attrs(ins),
+        mv_m,
+        al_if(al_is_str(d0), [&]() { return xa_air_opt_fmap_add_list(fm, d0, nf); }, [&]() { return fm; })
+      );
       const auto fm2 = [&]() -> AlVal {
         if (al_equal(opstr, "h.refine") &&
           al_is_str(d0) &&
@@ -1957,14 +1984,15 @@ inline std::string al_string_downcase(std::string s) {
         xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args),
         ncarcdr,
         npre,
-        nce
+        nce,
+        mv_m
       );
     }
   }
 }
 
 /// Single RPO pass of the loop-header fact-only fixpoint computing block exit fact maps.
-[[nodiscard]] AlVal xa_air_opt_h_lh_scan_rpo(auto rpo, auto blocks, auto preds_m, auto in_edges_m, auto rpo_num, auto idom, auto lh_pfacts, auto exit_m, auto cond_m, auto carcdr_m) {
+[[nodiscard]] AlVal xa_air_opt_h_lh_scan_rpo(auto rpo, auto blocks, auto preds_m, auto in_edges_m, auto rpo_num, auto idom, auto lh_pfacts, auto exit_m, auto cond_m, auto carcdr_m, auto mv_m) {
   if (al_is_null(rpo)) {
     return exit_m;
   } else {
@@ -2043,7 +2071,8 @@ inline std::string al_string_downcase(std::string s) {
       cond_m,
       carcdr_m,
       nullptr,
-      nullptr
+      nullptr,
+      mv_m
     );
     const auto efm = al_nth(int64_t{0}, sr);
     const auto ncond = al_nth(int64_t{1}, sr);
@@ -2059,7 +2088,8 @@ inline std::string al_string_downcase(std::string s) {
       lh_pfacts,
       al_put(exit_m, b, std::vector<AlVal>{efm, nullptr, nullptr, pre}),
       ncond,
-      ncarcdr
+      ncarcdr,
+      mv_m
     );
   }
 }
@@ -2110,7 +2140,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Bounded monotonically-shrinking fixpoint proving inductive loop-header block-parameter facts.
-[[nodiscard]] AlVal xa_air_opt_h_lh_fixpoint(auto lhs, auto rpo, auto blocks, auto preds_m, auto in_edges_m, auto rpo_num, auto idom, auto cur_m, auto rem) {
+[[nodiscard]] AlVal xa_air_opt_h_lh_fixpoint(auto lhs, auto rpo, auto blocks, auto preds_m, auto in_edges_m, auto rpo_num, auto idom, auto cur_m, auto rem, auto mv_m) {
   if (rem <= int64_t{0}) {
     return AlMap{};
   } else {
@@ -2124,7 +2154,8 @@ inline std::string al_string_downcase(std::string s) {
       cur_m,
       AlMap{},
       AlMap{},
-      AlMap{}
+      AlMap{},
+      mv_m
     );
     const auto ur = xa_air_opt_h_lh_update_all(lhs, blocks, in_edges_m, exit_m, cur_m, AlMap{}, nullptr);
     if (al_is_null(al_tail(ur))) {
@@ -2139,7 +2170,8 @@ inline std::string al_string_downcase(std::string s) {
         rpo_num,
         idom,
         al_head(ur),
-        al_fx_sub(rem, int64_t{1})
+        al_fx_sub(rem, int64_t{1}),
+        mv_m
       );
     }
   }
@@ -2227,7 +2259,7 @@ inline std::string al_string_downcase(std::string s) {
 /// A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
 // local
 // !unique: blks_m: !map
-[[nodiscard]] AlVal xa_air_opt_h_facts_rpo_loop(auto rpo, std::vector<AlVal> blocks, auto preds_m, auto in_edges_m, auto rpo_num, auto idom, auto lh_pfacts, auto exit_m, auto cond_m, auto carcdr_m, auto subst, AlMap blks_m, auto live_m) {
+[[nodiscard]] AlVal xa_air_opt_h_facts_rpo_loop(auto rpo, std::vector<AlVal> blocks, auto preds_m, auto in_edges_m, auto rpo_num, auto idom, auto lh_pfacts, auto exit_m, auto cond_m, auto carcdr_m, auto subst, AlMap blks_m, auto live_m, auto mv_m) {
   if (al_is_null(rpo)) {
     return al_list(subst, blks_m);
   } else {
@@ -2347,7 +2379,8 @@ inline std::string al_string_downcase(std::string s) {
       nullptr,
       nullptr,
       nullptr,
-      nullptr
+      nullptr,
+      mv_m
     );
     const auto ninsts = al_head(ir);
     const auto ir1 = al_tail(ir);
@@ -2407,7 +2440,8 @@ inline std::string al_string_downcase(std::string s) {
       ncarcdr,
       nsubst,
       al_if(al_truthy(bchg), [&]() { return al_put(blks_m, b, xa_air_mk_blk(b, bname, bparams, ninsts, nterm, battrs)); }, [&]() { return blks_m; }),
-      nlive
+      nlive,
+      mv_m
     );
   }
 }
@@ -2476,7 +2510,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Single-block AIR-H needs intra-block facts and substitutions but no predecessor or exit-state tables.
 // local
-[[nodiscard]] AlVal xa_air_opt_h_facts_one(auto blocks) {
+[[nodiscard]] AlVal xa_air_opt_h_facts_one(auto blocks, auto mv_m) {
   const auto blk = al_at_c<0>(blocks);
   const auto params = xa_air_blk_params(blk);
   const auto insts = xa_air_blk_insts(blk);
@@ -2497,7 +2531,8 @@ inline std::string al_string_downcase(std::string s) {
     nullptr,
     nullptr,
     nullptr,
-    nullptr
+    nullptr,
+    mv_m
   );
   const auto nt = xa_air_opt_subst_term(term, al_nth(int64_t{6}, ir));
   if (al_truthy(al_nth(int64_t{7}, ir)) || (!(al_eq(term, nt)))) {
@@ -2520,22 +2555,26 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Executes AIR-H fact propagation and guard elimination over a block vector and applies deferred substs.
-/// Builds CFG without scanning instructions when no handler exists and skips idom computation on acyclic CFGs.
-[[nodiscard]] AlVal xa_air_opt_h_facts_with_rpo(auto blocks, auto blkidx) {
+/// Executes AIR-H fact propagation and guard elimination with optional multi-value return-slot facts `mv-m`.
+[[nodiscard]] AlVal xa_air_opt_h_facts_with_rpo_mv(auto blocks, auto blkidx, auto mv_m) {
   const auto nb = al_len(blocks);
   if (nb <= int64_t{0}) {
     return al_list(blocks, nullptr, nullptr);
   } else if (nb == int64_t{1}) {
-    return xa_air_opt_h_facts_one(blocks);
+    return xa_air_opt_h_facts_one(blocks, mv_m);
   } else {
-    return xa_air_opt_h_facts_multi(blocks, blkidx, nb);
+    return xa_air_opt_h_facts_multi(blocks, blkidx, nb, mv_m);
   }
+}
+
+/// Executes AIR-H fact propagation and guard elimination over a block vector and applies deferred substs.
+[[nodiscard]] AlVal xa_air_opt_h_facts_with_rpo(auto blocks, auto blkidx) {
+  return xa_air_opt_h_facts_with_rpo_mv(blocks, blkidx, nullptr);
 }
 
 /// Propagate facts where multiple blocks can contribute incoming facts or exceptional edges.
 // local
-[[nodiscard]] AlVal xa_air_opt_h_facts_multi(auto blocks, auto blkidx, int64_t nb) {
+[[nodiscard]] AlVal xa_air_opt_h_facts_multi(auto blocks, auto blkidx, int64_t nb, auto mv_m) {
   const auto has_hnd = xa_air_opt_has_handler_p(blocks, int64_t{0}, nb);
   const auto hcfg = xa_air_opt_h_cfg_loop(blocks, int64_t{0}, nb, blkidx, has_hnd, {}, {}, {});
   const auto rpo = xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, al_nth(int64_t{0}, hcfg));
@@ -2574,7 +2613,8 @@ inline std::string al_string_downcase(std::string s) {
         rpo_num,
         idom,
         AlMap{},
-        int64_t{3}
+        int64_t{3},
+        mv_m
       );
     }
   }();
@@ -2592,7 +2632,8 @@ inline std::string al_string_downcase(std::string s) {
     AlMap{},
     AlMap{},
     {},
-    AlMap{}
+    AlMap{},
+    mv_m
   );
   const auto subst = al_nth(int64_t{0}, res);
   const auto blks_m = al_nth(int64_t{1}, res);
@@ -3793,6 +3834,7 @@ inline std::string al_string_downcase(std::string s) {
       const auto blk0 = al_at_c<0>(blocks);
       const auto insts = xa_air_blk_insts(blk0);
       const auto term = xa_air_blk_term(blk0);
+      const auto dk1 = xa_air_opt_sroa_inl_kinds(fn, data_kinds);
       return al_and(
         (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))),
         [&]() -> AlVal {
@@ -3800,7 +3842,7 @@ inline std::string al_string_downcase(std::string s) {
             (al_len(insts) <= (al_truthy(pure_p) ? int64_t{20} : int64_t{40})),
             [&]() -> AlVal {
               return al_and(
-                xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, nullptr, xa_air_fn_name(fn)),
+                xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, nullptr, xa_air_fn_name(fn)),
                 [&]() -> AlVal {
                   return al_and(
                     (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn))),
@@ -3813,7 +3855,7 @@ inline std::string al_string_downcase(std::string s) {
                             int64_t{0},
                             al_len(insts),
                             valtbl,
-                            data_kinds,
+                            dk1,
                             nullptr,
                             xa_air_fn_name(fn)
                           );
@@ -4745,7 +4787,11 @@ inline std::string al_string_downcase(std::string s) {
     const auto blk = al_vec_ref(blocks, b);
     const auto term = xa_air_blk_term(blk);
     const auto op = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return al_str(xa_air_term_op(term)); });
-    if (al_is_null(op) || al_equal(op, "jump") || al_equal(op, "br") || al_equal(op, "switch")) {
+    if (al_is_null(op) ||
+      al_equal(op, "jump") ||
+      al_equal(op, "br") ||
+      al_equal(op, "switch") ||
+      al_equal(op, "trap")) {
       return xa_air_opt_h_fn_slot_fix_visit_blks(
         blocks,
         al_fx_add(b, int64_t{1}),
@@ -6075,23 +6121,25 @@ inline std::string al_string_downcase(std::string s) {
 /// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 /// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 [[nodiscard]] AlVal xa_air_opt_h_inline_m4b_fns(auto funcs, auto data_kinds) {
-  return xa_air_w13b_promote_mod(
-    xa_air_ipa_ret_sroa(
-      xa_air_opt_h_inline_leaf_loops_fns(
-        xa_air_ipa_spec_fixnum(
-          xa_air_opt_h_inline_local_fns(
-            xa_air_ipa_spec_hof(
-              xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+  return xa_air_opt_h_mv_stamp_fns(
+    xa_air_w13b_promote_mod(
+      xa_air_ipa_ret_sroa(
+        xa_air_opt_h_inline_leaf_loops_fns(
+          xa_air_ipa_spec_fixnum(
+            xa_air_opt_h_inline_local_fns(
+              xa_air_ipa_spec_hof(
+                xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                data_kinds
+              ),
               data_kinds
-            ),
-            data_kinds
-          )
+            )
+          ),
+          data_kinds
         ),
         data_kinds
       ),
       data_kinds
-    ),
-    data_kinds
+    )
   );
 }
 
@@ -6104,18 +6152,20 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto funcs = xa_air_mod_funcs(hmod);
     const auto data_kinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{}), al_sym("keep-frames"), true);
-    const auto nfuns = xa_air_w13b_promote_mod(
-      xa_air_ipa_ret_sroa(
-        xa_air_opt_h_inline_leaf_loops_fns(
-          xa_air_opt_h_inline_local_fns(
-            xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+    const auto nfuns = xa_air_opt_h_mv_stamp_fns(
+      xa_air_w13b_promote_mod(
+        xa_air_ipa_ret_sroa(
+          xa_air_opt_h_inline_leaf_loops_fns(
+            xa_air_opt_h_inline_local_fns(
+              xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+              data_kinds
+            ),
             data_kinds
           ),
           data_kinds
         ),
         data_kinds
-      ),
-      data_kinds
+      )
     );
     if (al_eq(nfuns, funcs)) {
       return hmod;
@@ -6190,8 +6240,9 @@ inline std::string al_string_downcase(std::string s) {
   const auto blocks0 = xa_air_fn_blocks(fn);
   const auto blkidx0 = xa_air_fn_blkidx(fn);
   const auto valtbl0 = xa_air_fn_valtbl(fn);
+  const auto mv_m = xa_air_opt_h_mv_map_of(fn, literals);
   const auto pt = xa_air_opt_h_passthru_core(blocks0);
-  const auto fr = xa_air_opt_h_facts_with_rpo(al_head(pt), blkidx0);
+  const auto fr = xa_air_opt_h_facts_with_rpo_mv(al_head(pt), blkidx0, mv_m);
   const auto rr0 = al_nth(int64_t{2}, fr);
   const auto nbh = al_len(al_nth(int64_t{0}, fr));
   const auto has_hnd = al_if((nbh <= int64_t{1}), [&]() { return nullptr; }, [&]() { return xa_air_opt_has_handler_p(al_nth(int64_t{0}, fr), int64_t{0}, nbh); });
@@ -6240,7 +6291,8 @@ inline std::string al_string_downcase(std::string s) {
         al_nth(int64_t{1}, pr),
         al_fx_add(al_len(al_head(dr)), int64_t{2}),
         nullptr,
-        literals
+        literals,
+        mv_m
       );
     } else {
       return nullptr;
@@ -6276,6 +6328,7 @@ inline std::string al_string_downcase(std::string s) {
     blkidx,
     al_fx_add(al_len(blocks), int64_t{2}),
     nullptr,
+    nullptr,
     nullptr
   );
   return al_cons(al_nth(int64_t{0}, r), al_nth(int64_t{1}, r));
@@ -6285,8 +6338,8 @@ inline std::string al_string_downcase(std::string s) {
 /// follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 /// Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
 /// Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
-[[nodiscard]] AlVal xa_air_opt_h_refold_loop(auto blocks, auto blkidx, int64_t fuel, auto chg, auto literals) {
-  const auto fr = xa_air_opt_h_facts_with_rpo(blocks, blkidx);
+[[nodiscard]] AlVal xa_air_opt_h_refold_loop(auto blocks, auto blkidx, int64_t fuel, auto chg, auto literals, auto mv_m) {
+  const auto fr = xa_air_opt_h_facts_with_rpo_mv(blocks, blkidx, mv_m);
   const auto rr = al_nth(int64_t{2}, fr);
   if (al_is_null(al_nth(int64_t{1}, fr))) {
     return al_list(blocks, chg, blkidx);
@@ -6317,7 +6370,8 @@ inline std::string al_string_downcase(std::string s) {
         al_nth(int64_t{1}, pr),
         al_fx_sub(fuel, int64_t{1}),
         true,
-        literals
+        literals,
+        mv_m
       );
     } else {
       return al_list(al_head(dr), true, al_nth(int64_t{1}, pr));
@@ -6363,7 +6417,8 @@ inline std::string al_string_downcase(std::string s) {
     const auto literals = al_get(kinds, al_sym("literal-vecs"));
     const auto dk = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), AlMap{});
     const auto hmod1 = al_if(al_truthy(no_inline_p), [&]() { return hmod; }, [&]() { return xa_air_opt_h_inline_mod(hmod); });
-    const auto fns1 = xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod1), literals, dk);
+    const auto lit1 = xa_air_opt_h_mv_attach_literals(literals, xa_air_mod_funcs(hmod1));
+    const auto fns1 = xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod1), lit1, dk);
     const auto hmod2 = [&]() -> AlVal {
       if (al_truthy(no_inline_p)) {
         return hmod1;
@@ -6378,7 +6433,8 @@ inline std::string al_string_downcase(std::string s) {
         );
       }
     }();
-    const auto fns2 = al_if(al_truthy(no_inline_p), [&]() { return fns1; }, [&]() { return xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod2), literals, dk); });
+    const auto lit2 = al_if(al_truthy(no_inline_p), [&]() { return lit1; }, [&]() { return xa_air_opt_h_mv_attach_literals(literals, xa_air_mod_funcs(hmod2)); });
+    const auto fns2 = al_if(al_truthy(no_inline_p), [&]() { return fns1; }, [&]() { return xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod2), lit2, dk); });
     const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged");
     const auto fns = xa_air_l_fix_effects_opts(fns2, priv_p);
     return xa_air_ok(

@@ -844,7 +844,7 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                 } else if (!(hi != nil) && attrs == nil && (op == "l.store" || op == "l.storex")) {
                     return xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl)
                 } else if xaAirOptGvnBarrierP(op, attrs) != nil {
-                    return xaAirOptGvnFilterPure(av)
+                    return xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl)
                 } else {
                     return av
                 }
@@ -4948,7 +4948,7 @@ func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
             return f1
         }
     }())
-    return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))
+    return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
 }
 
 func xaAirOptLFn(_ fn0: Any?) -> Any? {

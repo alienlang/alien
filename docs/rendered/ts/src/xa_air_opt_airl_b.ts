@@ -1027,7 +1027,7 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
     const key = ((al_truthy(cold) && al_truthy(xaAirOptGvnArithKeyP(key0))) ? null : key0);
     const subChg = (al_truthy(chg) ? chg : al_bool((!(al_eq(orig, ins)))));
     if ((key === null)) {
-      const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (((!al_truthy(hi)) && (attrs === null) && (al_equal(op, "l.store") || al_equal(op, "l.storex"))) ? xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl) : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnFilterPure(av) : av))));
+      const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (((!al_truthy(hi)) && (attrs === null) && (al_equal(op, "l.store") || al_equal(op, "l.storex"))) ? xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl) : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl) : av))));
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
       return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1);
     } else {
@@ -4417,7 +4417,7 @@ export function xaAirOptLFnPre(fn0: unknown): unknown {
       ? xaAirOptLFnCore(f1)
       : f1
   );
-  return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))));
+  return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))));
 }
 
 export function xaAirOptLFn(fn0: unknown): unknown {
