@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5403,7 +5403,8 @@ pub fn xa_air_opt_gvn_branch_lb1(term: Val, av: Val, tests: Val, lb1: Val) -> Va
 }
 
 /// True when every variable link from `op` through single-pred params / `h.check` / `h.refine` to its defining box
-/// has `use-cnt == 1`, ensuring no sibling return slot, closure, or data structure observes the box's `eq` identity.
+/// has `use-cnt == 1` and is not `rt_b_f64` (which returns an existing boxed `f64` input unchanged), ensuring no
+/// sibling return slot, closure, or data structure observes the box's `eq` identity.
 // local
 fn xa_air_ipa_chain_uniq_p(op: Val, vt: Val, blocks: Val, inc1: Val, uc: Val, fuel: i64) -> bool {
     if (uc.is_none() || (fuel <= 0) || (!(al_eq(xa_air_v_op_tag(op), sym("var"))))) {
@@ -5419,7 +5420,7 @@ fn xa_air_ipa_chain_uniq_p(op: Val, vt: Val, blocks: Val, inc1: Val, uc: Val, fu
             let args = inc1.get(xa_air_blk_name(blk));
             let j = (if args.is_none() { -1 } else { xa_air_ipa_param_idx(xa_air_blk_params(blk), nm, 0) });
             if ((j < 0) || (j >= xa_list_len(args))) {
-                true
+                None
             } else {
                 xa_air_ipa_chain_uniq_p(nth(j, args), vt, blocks, inc1, uc, al_wrap((fuel - 1)))
             }
@@ -5428,10 +5429,16 @@ fn xa_air_ipa_chain_uniq_p(op: Val, vt: Val, blocks: Val, inc1: Val, uc: Val, fu
             let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
             let src = (if (dop == "h.check") { nth(1, args) } else { head(args) });
             if src.is_none() {
-                true
+                None
             } else {
                 xa_air_ipa_chain_uniq_p(src, vt, blocks, inc1, uc, al_wrap((fuel - 1)))
             }
+        } else if (dop == "call.rt") {
+            let ins = xa_air_ipa_def_inst(nm, vt, blocks);
+            let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
+            (!(pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+                (xa_air_v_op_arg1(head(args)).to_string() == "rt_b_f64")))
         } else {
             true
         }
@@ -5446,6 +5453,34 @@ pub fn xa_air_ipa_fresh_cls(op: Val, ctx: Val) -> Val {
         sym("fresh")
     } else {
         sym("f64")
+    }
+}
+
+/// True when no subsequent `h.refine` in `insts[i..n)` would remain pinned after folding an earlier `h.refine` to `h.const`.
+pub fn xa_air_opt_h_refine_prefix_ok_p(insts: Val, i: Val, n: Val, cval_m: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins);
+        let opstr = (if stringp(op) { op } else { op.to_string() });
+        if (!(opstr == "h.refine")) {
+            true
+        } else {
+            let dsts = xa_air_inst_dsts(ins);
+            let d0 = (if pairp(dsts) { xa_air_v_dst_name(head(dsts)) } else { None });
+            let args = xa_air_inst_args(ins);
+            let cv = if (stringp(d0) && pairp(args)) {
+                xa_air_opt_h_resolve_cval(head(args), cval_m)
+            } else {
+                None
+            };
+            if (pairp(cv) && al_eq(head(cv), sym("fix")) && xa_air_inst_attrs(ins).is_none()) {
+                xa_air_opt_h_refine_prefix_ok_p(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv))
+            } else {
+                None
+            }
+        }
     }
 }
 

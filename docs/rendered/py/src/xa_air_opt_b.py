@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4844,7 +4844,8 @@ def xa_air_opt_gvn_branch_lb1(term, av, tests, lb1):
         return None
 
 # True when every variable link from `op` through single-pred params / `h.check` / `h.refine` to its defining box
-# has `use-cnt == 1`, ensuring no sibling return slot, closure, or data structure observes the box's `eq` identity.
+# has `use-cnt == 1` and is not `rt_b_f64` (which returns an existing boxed `f64` input unchanged), ensuring no
+# sibling return slot, closure, or data structure observes the box's `eq` identity.
 # local
 def xa_air_ipa_chain_uniq_p(op, vt, blocks, inc1, uc, fuel: int) -> bool:
     if ((uc is None) or (fuel <= 0) or (not al_eq(xa_air_v_op_tag(op), sym("var")))):
@@ -4860,7 +4861,7 @@ def xa_air_ipa_chain_uniq_p(op, vt, blocks, inc1, uc, fuel: int) -> bool:
             args = inc1.get(xa_air_blk_name(blk))
             j = (-1 if (args is None) else xa_air_ipa_param_idx(xa_air_blk_params(blk), nm, 0))
             if ((j < 0) or (j >= xa_list_len(args))):
-                return True
+                return None
             else:
                 return xa_air_ipa_chain_uniq_p(nth(j, args), vt, blocks, inc1, uc, al_wrap((fuel - 1)))
         elif (al_equal(dop, "h.check") or al_equal(dop, "h.refine")):
@@ -4868,9 +4869,15 @@ def xa_air_ipa_chain_uniq_p(op, vt, blocks, inc1, uc, fuel: int) -> bool:
             args = (None if (ins is None) else xa_air_inst_args(ins))
             src = (nth(1, args) if al_equal(dop, "h.check") else head(args))
             if (src is None):
-                return True
+                return None
             else:
                 return xa_air_ipa_chain_uniq_p(src, vt, blocks, inc1, uc, al_wrap((fuel - 1)))
+        elif al_equal(dop, "call.rt"):
+            ins = xa_air_ipa_def_inst(nm, vt, blocks)
+            args = (None if (ins is None) else xa_air_inst_args(ins))
+            return al_bool((not (pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+                al_equal(str(xa_air_v_op_arg1(head(args))), "rt_b_f64"))))
         else:
             return True
 
@@ -4882,4 +4889,24 @@ def xa_air_ipa_fresh_cls(op, ctx):
         return sym("fresh")
     else:
         return sym("f64")
+
+# True when no subsequent `h.refine` in `insts[i..n)` would remain pinned after folding an earlier `h.refine` to `h.const`.
+def xa_air_opt_h_refine_prefix_ok_p(insts, i, n, cval_m):
+    if (i >= n):
+        return True
+    else:
+        ins = al_vec_ref(insts, i)
+        op = xa_air_inst_op(ins)
+        opstr = (op if stringp(op) else str(op))
+        if (not al_equal(opstr, "h.refine")):
+            return True
+        else:
+            dsts = xa_air_inst_dsts(ins)
+            d0 = (xa_air_v_dst_name(head(dsts)) if pairp(dsts) else None)
+            args = xa_air_inst_args(ins)
+            cv = (xa_air_opt_h_resolve_cval(head(args), cval_m) if (stringp(d0) and pairp(args)) else None)
+            if (pairp(cv) and al_eq(head(cv), sym("fix")) and (xa_air_inst_attrs(ins) is None)):
+                return xa_air_opt_h_refine_prefix_ok_p(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv))
+            else:
+                return None
 

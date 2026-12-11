@@ -1820,21 +1820,58 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
                     (xa_air_blk_params(b120) is None) and
                     (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b120), "handler"))) and
                     al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(b120)), 1) and
-                    al_equal(str(xa_air_term_op(xa_air_blk_term(b120))), "br")):
+                    (not (xa_air_blk_term(b120) is None))):
                     j0 = xa_air_v_inst_at(xa_air_blk_insts(b120), 0)
                     c2 = xa_be_wasm_gd_dst(j0)
                     ja = xa_air_inst_args(j0)
-                    jta = xa_air_term_args(xa_air_blk_term(b120))
+                    jtm = xa_air_blk_term(b120)
+                    jop = str(xa_air_term_op(jtm))
+                    jta = xa_air_term_args(jtm)
+                    eq120 = (
+                        (
+                            al_equal(str(xa_air_inst_op(j0)), "l.eq") and
+                            (
+                                al_bool(al_num_eq(xa_list_len(ja), 2)) and
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(0, ja)), sym("var")) and
+                                    (
+                                        al_equal(xa_air_v_op_arg1(nth(0, ja)), sv) and
+                                        (
+                                            al_eq(xa_air_v_op_tag(nth(1, ja)), sym("imm-i")) and
+                                            al_equal(xa_air_v_op_arg1(nth(1, ja)), 120)
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        if al_truthy(c2)
+                        else None
+                    )
+                    jmp_err = (
+                        (
+                            al_equal(svu, 2) and
+                            (
+                                al_bool((uc.get(c2) is None)) and
+                                (
+                                    al_equal(jop, "jump") and
+                                    (
+                                        al_bool(al_num_eq(xa_list_len(jta), 1)) and
+                                        (
+                                            al_eq(head(head(jta)), sym("blk-ref")) and
+                                            (al_equal(nth(1, head(jta)), err) and al_bool((nth(2, head(jta)) is None)))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        if al_truthy(eq120)
+                        else None
+                    )
                     f2 = (
                         nth(1, nth(2, jta))
-                        if (al_truthy(c2) and
+                        if (al_truthy(eq120) and
                             al_equal(uc.get(c2), 1) and
-                            al_equal(str(xa_air_inst_op(j0)), "l.eq") and
-                            al_num_eq(xa_list_len(ja), 2) and
-                            al_eq(xa_air_v_op_tag(nth(0, ja)), sym("var")) and
-                            al_equal(xa_air_v_op_arg1(nth(0, ja)), sv) and
-                            al_eq(xa_air_v_op_tag(nth(1, ja)), sym("imm-i")) and
-                            al_equal(xa_air_v_op_arg1(nth(1, ja)), 120) and
+                            al_equal(jop, "br") and
                             al_num_eq(xa_list_len(jta), 3) and
                             al_eq(xa_air_v_op_tag(nth(0, jta)), sym("var")) and
                             al_equal(xa_air_v_op_arg1(nth(0, jta)), c2) and
@@ -1843,7 +1880,9 @@ def xa_be_wasm_gd_match_sub104(b_sub, v, err, bmap, uc):
                             (nth(2, nth(2, jta)) is None))
                         else None
                     )
-                    if (f2 is None):
+                    if al_truthy(jmp_err):
+                        return ok_nm
+                    elif (f2 is None):
                         return None
                     elif al_equal(svu, 2):
                         if (al_equal(f2, err) or al_truthy(xa_be_wasm_gd_jump_only_p(bmap.get(f2), err))):
@@ -2197,6 +2236,8 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                 tb = xa_be_wasm_gd_dst(t1)
                 ta_v = xa_be_wasm_gd_dst(t2)
                 ct0 = xa_be_wasm_gd_dst(t3)
+                cse_ct = (al_equal(uc.get(ct0), 4) if al_truthy(ct0) else None)
+                lb1_ct = (al_equal(uc.get(ct0), 1) if al_truthy(ct0) else None)
                 blo = (
                     bmap.get(nth(1, nth(1, tta)))
                     if (al_truthy(tv) and
@@ -2205,8 +2246,8 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                         al_truthy(ct0) and
                         al_equal(uc.get(tv), 4) and
                         al_equal(uc.get(tb), 4) and
-                        al_equal(uc.get(ta_v), 2) and
-                        al_equal(uc.get(ct0), 4) and
+                        ((al_truthy(cse_ct) and al_equal(uc.get(ta_v), 2)) or
+                            (al_truthy(lb1_ct) and (al_equal(uc.get(ta_v), 3) or al_equal(uc.get(ta_v), 4)))) and
                         al_equal(str(xa_air_inst_op(t0)), "l.load") and
                         al_equal(xa_air_v_op_arg1(nth(0, xa_air_inst_args(t0))), "val") and
                         al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(t0))), sym("var")) and
@@ -2253,9 +2294,17 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                             al_num_eq(xa_list_len(lota), 3) and
                             al_equal(xa_air_v_op_arg1(nth(0, lota)), clo) and
                             (nth(2, nth(1, lota)) is None) and
-                            al_num_eq(xa_list_len(lo_fa), 1) and
-                            al_eq(xa_air_v_op_tag(head(lo_fa)), sym("var")) and
-                            al_equal(xa_air_v_op_arg1(head(lo_fa)), ct0))
+                            al_truthy((
+                                (
+                                    al_bool(al_num_eq(xa_list_len(lo_fa), 1)) and
+                                    (
+                                        al_eq(xa_air_v_op_tag(head(lo_fa)), sym("var")) and
+                                        al_equal(xa_air_v_op_arg1(head(lo_fa)), ct0)
+                                    )
+                                )
+                                if al_truthy(cse_ct)
+                                else al_bool((lo_fa is None))
+                            )))
                         else None
                     )
                     if ((not (bhi is None)) and
@@ -2284,9 +2333,17 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                             al_equal(xa_air_v_op_arg1(nth(0, hita)), chi) and
                             (nth(2, nth(1, hita)) is None) and
                             al_equal(bj_nm, nth(1, nth(2, lota))) and
-                            al_num_eq(xa_list_len(hi_fa), 1) and
-                            al_eq(xa_air_v_op_tag(head(hi_fa)), sym("var")) and
-                            al_equal(xa_air_v_op_arg1(head(hi_fa)), ct0) and
+                            al_truthy((
+                                (
+                                    al_bool(al_num_eq(xa_list_len(hi_fa), 1)) and
+                                    (
+                                        al_eq(xa_air_v_op_tag(head(hi_fa)), sym("var")) and
+                                        al_equal(xa_air_v_op_arg1(head(hi_fa)), ct0)
+                                    )
+                                )
+                                if al_truthy(cse_ct)
+                                else al_bool((hi_fa is None))
+                            )) and
                             al_truthy(xa_be_wasm_gd_adt_slow_ok_p(
                                 bmap.get(nth(1, nth(2, tta))),
                                 bmap.get(bj_nm),

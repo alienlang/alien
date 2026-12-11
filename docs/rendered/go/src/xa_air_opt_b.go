@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6188,7 +6188,8 @@ func xaAirOptGvnBranchLb1(term any, av any, tests any, lb1 any) any {
 }
 
 // True when every variable link from `op` through single-pred params / `h.check` / `h.refine` to its defining box
-// has `use-cnt == 1`, ensuring no sibling return slot, closure, or data structure observes the box's `eq` identity.
+// has `use-cnt == 1` and is not `rt_b_f64` (which returns an existing boxed `f64` input unchanged), ensuring no
+// sibling return slot, closure, or data structure observes the box's `eq` identity.
 // local
 func xaAirIpaChainUniqP(op any, vt any, blocks any, inc1 any, uc any, fuel int64) bool {
 	if ((uc == nil) || (fuel <= 0) || (!(alEq(xaAirVOpTag(op), alSym("var"))))) {
@@ -6204,7 +6205,7 @@ func xaAirIpaChainUniqP(op any, vt any, blocks any, inc1 any, uc any, fuel int64
 			args := alGet(inc1, xaAirBlkName(blk))
 			j := func() any { if (args == nil) { return -1 }; return xaAirIpaParamIdx(xaAirBlkParams(blk), nm, 0) }()
 			if ((j < 0) || (j >= xaListLen(args))) {
-				return true
+				return nil
 			} else {
 				return xaAirIpaChainUniqP(nth(j, args), vt, blocks, inc1, uc, alWrap((fuel - 1)))
 			}
@@ -6213,10 +6214,16 @@ func xaAirIpaChainUniqP(op any, vt any, blocks any, inc1 any, uc any, fuel int64
 			args := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
 			src := func() any { if alEqual(dop, "h.check") { return nth(1, args) }; return alHead(args) }()
 			if (src == nil) {
-				return true
+				return nil
 			} else {
 				return xaAirIpaChainUniqP(src, vt, blocks, inc1, uc, alWrap((fuel - 1)))
 			}
+		} else if alEqual(dop, "call.rt") {
+			ins := xaAirIpaDefInst(nm, vt, blocks)
+			args := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
+			return (!(pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+				alEqual(alStr(xaAirVOpArg1(alHead(args))), "rt_b_f64")))
 		} else {
 			return true
 		}
@@ -6230,6 +6237,30 @@ func xaAirIpaFreshCls(op any, ctx any) any {
 		return alSym("fresh")
 	} else {
 		return alSym("f64")
+	}
+}
+
+// True when no subsequent `h.refine` in `insts[i..n)` would remain pinned after folding an earlier `h.refine` to `h.const`.
+func xaAirOptHRefinePrefixOkP(insts any, i any, n any, cvalM any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ins := alVecRef(insts, i)
+		op := xaAirInstOp(ins)
+		opstr := func() any { if stringp(op) { return op }; return alStr(op) }()
+		if (!(alEqual(opstr, "h.refine"))) {
+			return true
+		} else {
+			dsts := xaAirInstDsts(ins)
+			d0 := func() any { if pairp(dsts) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+			args := xaAirInstArgs(ins)
+			cv := func() any { if (stringp(d0) && pairp(args)) { return xaAirOptHResolveCval(alHead(args), cvalM) }; return nil }()
+			if (pairp(cv) && alEq(alHead(cv), alSym("fix")) && (xaAirInstAttrs(ins) == nil)) {
+				return xaAirOptHRefinePrefixOkP(insts, alWrap((i + 1)), n, alPut(cvalM, d0, cv))
+			} else {
+				return nil
+			}
+		}
 	}
 }
 
