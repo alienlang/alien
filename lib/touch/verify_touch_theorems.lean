@@ -6962,4 +6962,499 @@ theorem touch_w24d_studio_zero_core_bloat_partition
 #print axioms touch_w24d_media_crop_subrect_bounds_exact
 #print axioms touch_w24d_studio_zero_core_bloat_partition
 
+-- =============================================================================
+-- Wave 25 Formal Verification Milestone 450 (Theorems 426..450)
+-- Covers Direct ARM64 AOT STUB-MK-STRUCT5/6 & CMN negative immediates (25A),
+-- Wasm32 AOT i32 helpers, dual-toolchain witness coherence, flat JSON UTF-16 &
+-- slab arena order (25B), 3-provider JNI/iOS/Web red-team invariants (25C),
+-- and AlienPic Studio v12 ADRS v2, Q8_0 0-ULP, and 3D LUT alpha invariants (25D).
+-- =============================================================================
+
+-- 426. Wave 25A ARM64 CMN signed comparison exactness across all 59-bit fixnums:
+-- For any 59-bit fixnum x in [-2^58, 2^58 - 1] (tagged x*8) and immediate k in [1, 511],
+-- computing (x*8) + (k*8) never overflows signed 64-bit arithmetic and preserves exact
+-- signed ordering (<, <=, >, >=, =) against (-k)*8.
+theorem touch_w25a_cmn_imm_exact_signed (x k : Int)
+    (hxlo : -(2 ^ 58 : Int) ≤ x) (hxhi : x ≤ (2 ^ 58 : Int) - 1)
+    (hklo : 1 ≤ k) (hkhi : k ≤ 511) :
+    -(2 ^ 63 : Int) ≤ x * 8 + k * 8 ∧ x * 8 + k * 8 ≤ (2 ^ 63 : Int) - 1 ∧
+    (x * 8 + k * 8 < 0 ↔ x < -k) ∧
+    (x * 8 + k * 8 = 0 ↔ x = -k) ∧
+    (0 < x * 8 + k * 8 ↔ -k < x) := by
+  omega
+
+-- 427. Wave 25A ARM64 CMN equality disjointness for non-fixnum AmVals:
+-- Any non-fixnum tagged AmVal (low 3 tag bits in 1..7) can never equal (-k * 8) mod 2^64.
+theorem touch_w25a_cmn_eq_nonfixnum_disjoint (v : BitVec 64) (k : Nat)
+    (htag : (v.toNat % 8) ≠ 0) :
+    v + BitVec.ofNat 64 (k * 8) ≠ 0#64 := by
+  intro h
+  have h0 : (v + BitVec.ofNat 64 (k * 8)).toNat = 0 := congrArg BitVec.toNat h
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat] at h0
+  have hmod : ((v.toNat + (k * 8) % 2 ^ 64) % 2 ^ 64) % 8 = 0 := by omega
+  have hdiv : (2 ^ 64 : Nat) % 8 = 0 := by decide
+  have h2 : (v.toNat + (k * 8) % 2 ^ 64) % 8 = 0 := by
+    have := Nat.mod_mod_of_dvd (v.toNat + (k * 8) % 2 ^ 64) (by decide : 8 ∣ 2 ^ 64)
+    omega
+  have h3 : ((k * 8) % 2 ^ 64) % 8 = 0 := by
+    have := Nat.mod_mod_of_dvd (k * 8) (by decide : 8 ∣ 2 ^ 64)
+    omega
+  omega
+
+-- 428. Wave 25A negative immediate +/- rewrite exactness & 59-bit overflow equivalence:
+-- Rewriting x + (-k) as x - k and x - (-k) as x + k preserves both value and exact 59-bit bounds.
+theorem touch_w25a_neg_addsub_rewrite_exact (x k : Int) :
+    x + (-k) = x - k ∧ x - (-k) = x + k ∧
+    ((-(2 ^ 58 : Int) ≤ x + (-k) ∧ x + (-k) ≤ (2 ^ 58 : Int) - 1) ↔
+     (-(2 ^ 58 : Int) ≤ x - k ∧ x - k ≤ (2 ^ 58 : Int) - 1)) ∧
+    ((-(2 ^ 58 : Int) ≤ x - (-k) ∧ x - (-k) ≤ (2 ^ 58 : Int) - 1) ↔
+     (-(2 ^ 58 : Int) ≤ x + k ∧ x + k ≤ (2 ^ 58 : Int) - 1)) := by
+  omega
+
+-- 429. Wave 25A STUB-MK-STRUCT5 (-33) & STUB-MK-STRUCT6 (-34) exact heap & AAPCS64 frame layout:
+-- For n in 1..6: work = n + 1, plen = 8 + 8*n, total = 16 + 8*n (8B aligned),
+-- slow-path stack frame = (if n >= 4 then 64 else 48) is 16B aligned and leaves
+-- field spill region [0, 8*n) strictly disjoint from FP/LR record [8*fpSlot, 8*fpSlot + 16).
+def w25StructWork (n : Nat) : Nat := n + 1
+def w25StructPlen (n : Nat) : Nat := 8 + 8 * n
+def w25StructTotal (n : Nat) : Nat := 8 + w25StructPlen n
+def w25StructFrame (n : Nat) : Nat := if n ≥ 4 then 64 else 48
+def w25StructFpSlot (n : Nat) : Nat := if n ≥ 4 then 6 else 4
+
+theorem touch_w25a_struct5_struct6_layout_exact (n : Nat) (h1 : 1 ≤ n) (h6 : n ≤ 6) :
+    w25StructTotal n % 8 = 0 ∧
+    w25StructFrame n % 16 = 0 ∧
+    8 * n ≤ 8 * w25StructFpSlot n ∧
+    8 * w25StructFpSlot n + 16 = w25StructFrame n ∧
+    (n = 5 → w25StructWork n = 6 ∧ w25StructPlen n = 48 ∧ w25StructTotal n = 56) ∧
+    (n = 6 → w25StructWork n = 7 ∧ w25StructPlen n = 56 ∧ w25StructTotal n = 64) := by
+  unfold w25StructWork w25StructPlen w25StructTotal w25StructFrame w25StructFpSlot
+  have hc : n = 1 ∨ n = 2 ∨ n = 3 ∨ n = 4 ∨ n = 5 ∨ n = 6 := by omega
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+-- 430. Wave 25A UIKit view-pool reset & AM_PROP_ASSET_ID dedup soundness:
+-- For ANY prior UIImageView state `v` (including recycled views with stale `img = some assetId`
+-- and `contents = none`), `w25ApplyAsset v (some assetId)` always yields non-blank backing contents.
+structure W25ImgView where
+  img : Option Nat
+  contents : Option Nat
+deriving DecidableEq
+
+def w25ResetImgView (_ : W25ImgView) : W25ImgView :=
+  { img := none, contents := none }
+
+def w25ApplyAsset (v : W25ImgView) (im : Option Nat) : W25ImgView :=
+  if v.img ≠ im ∨ (im.isSome ∧ v.contents.isNone) then
+    { img := im, contents := im }
+  else v
+
+theorem touch_w25a_uikit_pool_reset_never_blank (v : W25ImgView) (assetId : Nat) :
+    (w25ApplyAsset v (some assetId)).img = some assetId ∧
+    (w25ApplyAsset v (some assetId)).contents.isSome = true ∧
+    (w25ApplyAsset (w25ResetImgView v) (some assetId)).contents = some assetId := by
+  cases v with
+  | mk im ct =>
+    unfold w25ApplyAsset w25ResetImgView
+    cases im with
+    | none => simp
+    | some x =>
+      by_cases hEq : x = assetId
+      · subst hEq
+        cases ct <;> simp
+      · simp [hEq]
+
+-- 431. Wave 25A ARM64 signed comparison direction swap (`cmp-cc-swap`) exactness & involution:
+-- Swapping `< <-> >` and `<= <-> >=` is an involution and exactly reverses operand order
+-- for every pair of integers `(a, b)`, justifying commuted constant-LHS `CMN`/`CMP` lowering.
+inductive W25SignedCmp where
+  | lt | le | gt | ge
+deriving DecidableEq
+
+def w25SwapCmp : W25SignedCmp → W25SignedCmp
+  | .lt => .gt
+  | .le => .ge
+  | .gt => .lt
+  | .ge => .le
+
+def w25EvalCmp : W25SignedCmp → Int → Int → Prop
+  | .lt, a, b => a < b
+  | .le, a, b => a ≤ b
+  | .gt, a, b => a > b
+  | .ge, a, b => a ≥ b
+
+theorem touch_w25a_cmp_cc_swap_involution_exact (cc : W25SignedCmp) (a b : Int) :
+    w25SwapCmp (w25SwapCmp cc) = cc ∧
+    (w25EvalCmp cc a b ↔ w25EvalCmp (w25SwapCmp cc) b a) := by
+  cases cc <;> simp [w25SwapCmp, w25EvalCmp] <;> omega
+
+-- 432. Wave 25B Wasm32 AOT INT32_MIN subtraction negation fallback soundness:
+-- `fitsI32 k` holds iff `-2^31 <= k <= 2^31 - 1`; negating `INT32_MIN` (`-2^31`) yields `+2^31`,
+-- which strictly fails `fitsI32` and routes safely to the generic 59-bit helper.
+def w25FitsI32 (k : Int) : Bool :=
+  decide (-(2 ^ 31 : Int) ≤ k ∧ k ≤ (2 ^ 31 : Int) - 1)
+
+theorem touch_w25b_int32_neg_fallback_sound (v : Int) :
+    (v = -(2 ^ 31 : Int) → w25FitsI32 (-v) = false) ∧
+    (-(2 ^ 31 : Int) < v ∧ v ≤ (2 ^ 31 : Int) - 1 → w25FitsI32 (-v) = true) := by
+  unfold w25FitsI32
+  constructor
+  · intro hv; subst hv; decide
+  · intro ⟨hlo, hhi⟩; simp only [decide_eq_true_eq]; omega
+
+-- 433. Wave 25B Wasm32 compact i32 helper fixnum shift round-trip exactness:
+-- Every signed 32-bit immediate v in [-2^31, 2^31 - 1] sits strictly inside the 59-bit fixnum
+-- range and round-trips losslessly through `(v * 8) / 8 = v` (`eq-i32`, `add-i`, `mk-effect-ic`, `mk-vnode-n`).
+theorem touch_w25b_i32_fixnum_shift_exact (v : Int)
+    (hlo : -(2 ^ 31 : Int) ≤ v) (hhi : v ≤ (2 ^ 31 : Int) - 1) :
+    -(2 ^ 58 : Int) ≤ v ∧ v ≤ (2 ^ 58 : Int) - 1 ∧ (v * 8) / 8 = v := by
+  omega
+
+-- 434. Wave 25B dual-toolchain Wasm32 recursion-witness coherence (order-independent no-blend):
+-- For ANY witness hit list containing both a Clang-21-only match (`1`) and a Clang-22-only match (`2`)
+-- in EITHER order, intersecting the 2-bit toolchain mask always collapses to `0` (fail closed).
+def w25FoldWitnessMask (hits : List Nat) (mask : Nat) : Nat :=
+  hits.foldl (fun acc h => acc &&& h) mask
+
+private theorem w25FoldAndBitZero (xs : List Nat) (m x : Nat) (hmem : x ∈ xs) :
+    (xs.foldl (fun acc h => acc &&& h) m) &&& x = xs.foldl (fun acc h => acc &&& h) m := by
+  induction xs generalizing m with
+  | nil => cases hmem
+  | cons hd tl ih =>
+    simp only [List.foldl]
+    rcases List.mem_cons.mp hmem with rfl | htl
+    · clear ih
+      have hle : ∀ (ys : List Nat) (a : Nat), a &&& x = a → (ys.foldl (fun acc h => acc &&& h) a) &&& x = ys.foldl (fun acc h => acc &&& h) a := by
+        intro ys
+        induction ys with
+        | nil => intro a ha; exact ha
+        | cons y yt ihy =>
+          intro a ha
+          simp only [List.foldl]
+          apply ihy
+          rw [Nat.and_assoc, Nat.and_comm y x, ← Nat.and_assoc, ha]
+      apply hle
+      rw [Nat.and_assoc, Nat.and_self]
+    · exact ih (m &&& hd) htl
+
+theorem touch_w25b_dual_toolchain_no_blend (hits : List Nat) (h1 : 1 ∈ hits) (h2 : 2 ∈ hits) :
+    w25FoldWitnessMask hits 3 = 0 := by
+  unfold w25FoldWitnessMask
+  have ha := w25FoldAndBitZero hits 3 1 h1
+  have hb := w25FoldAndBitZero hits 3 2 h2
+  have hle : (hits.foldl (fun acc h => acc &&& h) 3) ≤ 1 := by
+    rw [← ha]; exact Nat.and_le_right
+  generalize hits.foldl (fun acc h => acc &&& h) 3 = r at hb hle ⊢
+  have : r = 0 ∨ r = 1 := by omega
+  rcases this with rfl | rfl
+  · rfl
+  · simp at hb
+
+-- 435. Wave 25B flat JSON UTF-16 surrogate-pair decode range & injectivity:
+-- Valid surrogate pairs `(u1, u2)` in `[0xD800..0xDBFF] x [0xDC00..0xDFFF]` decode injectively
+-- onto Unicode supplementary scalar values `[0x10000..0x10FFFF]`.
+def w25DecodeSurrogate (u1 u2 : Nat) : Nat :=
+  65536 + (u1 - 55296) * 1024 + (u2 - 56320)
+
+theorem touch_w25b_flat_json_surrogate_bijective
+    (u1 u2 v1 v2 : Nat)
+    (h1 : 55296 ≤ u1 ∧ u1 ≤ 56319) (h2 : 56320 ≤ u2 ∧ u2 ≤ 57343)
+    (g1 : 55296 ≤ v1 ∧ v1 ≤ 56319) (g2 : 56320 ≤ v2 ∧ v2 ≤ 57343) :
+    65536 ≤ w25DecodeSurrogate u1 u2 ∧ w25DecodeSurrogate u1 u2 ≤ 1114111 ∧
+    (w25DecodeSurrogate u1 u2 = w25DecodeSurrogate v1 v2 → u1 = v1 ∧ u2 = v2) := by
+  unfold w25DecodeSurrogate
+  omega
+
+-- 436. Wave 25B flat JSON 16-digit signed integer bound inside Alien 61-bit signed fixnums:
+-- Any decimal integer with at most 16 digits (`0 <= mag < 10^16`) and either sign fits strictly
+-- inside `[-2^60, 2^60 - 1]` with zero wraparound.
+theorem touch_w25b_flat_json_16digit_i61_safe (mag : Int)
+    (h0 : 0 ≤ mag) (hhi : mag < 10 ^ 16) :
+    -(2 ^ 60 : Int) ≤ mag ∧ mag ≤ (2 ^ 60 : Int) - 1 ∧
+    -(2 ^ 60 : Int) ≤ -mag ∧ -mag ≤ (2 ^ 60 : Int) - 1 := by
+  omega
+
+-- 437. Wave 25B `slab_plan` arena carve monotonicity & exact order preservation:
+-- Carving `frame, nursery0, nursery1, old0, old1, scratch` sequentially yields strictly
+-- non-overlapping contiguous intervals in exact historical order.
+theorem touch_w25b_slab_arena_order_preserved (b0 sF sN sO sS : Nat)
+    (hF : 0 < sF) (hN : 0 < sN) (hO : 0 < sO) (hS : 0 < sS) :
+    let n0 := b0 + sF
+    let n1 := n0 + sN
+    let o0 := n1 + sN
+    let o1 := o0 + sO
+    let sc := o1 + sO
+    b0 < n0 ∧ n0 < n1 ∧ n1 < o0 ∧ o0 < o1 ∧ o1 < sc ∧ sc < sc + sS ∧
+    sc + sS = b0 + sF + 2 * sN + 2 * sO + sS := by
+  omega
+
+-- 438. Wave 25C Android JNI `write_receipts` 32-bit `size_t` multiplication overflow guard:
+-- Enforcing `total_words <= (2^32 - 1) / 4` guarantees `total_words * 4 < 2^32` on 32-bit Android ABIs.
+theorem touch_w25c_jni_receipts_32bit_mul_safe (totalWords : Nat)
+    (h : totalWords ≤ (2 ^ 32 - 1) / 4) :
+    totalWords * 4 < 2 ^ 32 := by
+  omega
+
+-- 439. Wave 25C iOS `am_ios_host_is_bulk_update` owner-thread confinement guard:
+-- Calling the bulk-update predicate from any non-owner thread always returns `false` regardless
+-- of the underlying mutable flag value.
+def w25IosBulkUpdate (hostNonNull onOwner bulkFlag : Bool) : Bool :=
+  hostNonNull && onOwner && bulkFlag
+
+theorem touch_w25c_ios_bulk_update_thread_confined (hostNonNull bulkFlag : Bool) :
+    w25IosBulkUpdate hostNonNull false bulkFlag = false ∧
+    w25IosBulkUpdate false true bulkFlag = false ∧
+    w25IosBulkUpdate true true bulkFlag = bulkFlag := by
+  cases hostNonNull <;> cases bulkFlag <;> decide
+
+-- 440. Wave 25C Web `prepare()` reachability invariant (`seen.size = N.size` => zero orphan nodes):
+-- If every seen node belongs to N, `seen` has no duplicates, and `seen.length = N.length`,
+-- then every node in `N` is reachable (appears in `seen`).
+private theorem w25NodupLenLe {α : Type} [DecidableEq α] :
+    ∀ {l1 l2 : List α}, l1.Nodup → (∀ y, y ∈ l1 → y ∈ l2) → l1.length ≤ l2.length
+  | [], _, _, _ => Nat.zero_le _
+  | a :: t, l2, hnd, hsub => by
+    have ha : a ∈ l2 := hsub a (by simp)
+    have hnot : a ∉ t := (List.nodup_cons.mp hnd).1
+    have hndt : t.Nodup := (List.nodup_cons.mp hnd).2
+    have hsubt : ∀ y, y ∈ t → y ∈ l2.erase a := by
+      intro y hy
+      have hne : y ≠ a := fun heq => hnot (heq ▸ hy)
+      exact (List.mem_erase_of_ne hne).mpr (hsub y (by simp [hy]))
+    have ih := w25NodupLenLe hndt hsubt
+    have her := List.length_erase_of_mem ha
+    have hpos : 0 < l2.length := List.length_pos_of_mem ha
+    simp only [List.length_cons]
+    omega
+
+theorem touch_w25c_web_prepare_reachability_no_orphans
+    (nAll seen : List Nat)
+    (hsub : ∀ x, x ∈ seen → x ∈ nAll)
+    (hndSeen : seen.Nodup)
+    (hlen : seen.length = nAll.length) :
+    ∀ x, x ∈ nAll → x ∈ seen := by
+  intro x hx
+  by_cases hmem : x ∈ seen
+  · exact hmem
+  · exfalso
+    have hsub2 : ∀ y, y ∈ seen → y ∈ nAll.erase x := by
+      intro y hy
+      have hne : y ≠ x := fun heq => hmem (heq ▸ hy)
+      exact (List.mem_erase_of_ne hne).mpr (hsub y hy)
+    have hle : seen.length ≤ (nAll.erase x).length := w25NodupLenLe hndSeen hsub2
+    have her : (nAll.erase x).length = nAll.length - 1 := List.length_erase_of_mem hx
+    have hpos : 0 < nAll.length := List.length_pos_of_mem hx
+    omega
+
+-- 441. Wave 25C Web `decodeAmef` zero-ID rejection invariant:
+-- Checking `id != 0` on every decoded AMEF effect record guarantees strictly positive IDs.
+def w25DecodeAmefIdsOk (ids : List Nat) : Bool :=
+  ids.all (fun id => decide (id ≠ 0))
+
+theorem touch_w25c_web_amef_nonzero_effect_id (ids : List Nat)
+    (hok : w25DecodeAmefIdsOk ids = true) :
+    ∀ id, id ∈ ids → 0 < id := by
+  intro id hm
+  unfold w25DecodeAmefIdsOk at hok
+  rw [List.all_eq_true] at hok
+  have h := hok id hm
+  simp only [decide_eq_true_eq] at h
+  omega
+
+-- 442. Wave 25C Web `live()` kind-9 (`AM_EV_EFFECT_RESULT`) code-epoch enforcement:
+-- An effect completion record is live if and only if its carried codeEpoch equals the host's
+-- current committed codeEpoch.
+def w25WebLiveEffectResult (evCodeEpoch committedCodeEpoch : Nat) : Bool :=
+  decide (evCodeEpoch = committedCodeEpoch)
+
+theorem touch_w25c_web_live_effect_result_epoch_exact (evEp curEp : Nat) :
+    (w25WebLiveEffectResult evEp curEp = true ↔ evEp = curEp) ∧
+    (evEp ≠ curEp → w25WebLiveEffectResult evEp curEp = false) := by
+  unfold w25WebLiveEffectResult
+  constructor
+  · simp
+  · intro h; simp [h]
+
+-- 443. Wave 25C Web `dispatch()` idempotent completion latch:
+-- A latched `done` callback records the first completion status and ignores subsequent duplicate
+-- completions (e.g. a handler that calls `complete` and then throws or rejects).
+structure W25EffLatch where
+  completed : Bool
+  status : Option Int
+deriving DecidableEq
+
+def w25LatchComplete (l : W25EffLatch) (st : Int) : W25EffLatch :=
+  if l.completed then l else { completed := true, status := some st }
+
+theorem touch_w25c_web_dispatch_idempotent_latch (s1 s2 : Int) :
+    let l0 : W25EffLatch := { completed := false, status := none }
+    let l1 := w25LatchComplete l0 s1
+    let l2 := w25LatchComplete l1 s2
+    l1.completed = true ∧ l1.status = some s1 ∧ l2 = l1 := by
+  simp [w25LatchComplete]
+
+-- 444. Wave 25C Web `ModalHistory.dispose()` idempotency & state neutralization:
+-- Disposing ModalHistory always sets `cleanup = true`, `active = 0`, and clears owned `amModal`
+-- while leaving foreign history entries (`hostId != myId`) untouched.
+structure W25HistState where
+  cleanup : Bool
+  active : Nat
+  amModal : Bool
+  amBase : Bool
+  hostId : Nat
+deriving DecidableEq
+
+def w25ModalDispose (myId : Nat) (s : W25HistState) : W25HistState :=
+  let s0 := { s with cleanup := true, active := 0 }
+  if s0.hostId = myId ∧ s0.amModal then { s0 with amModal := false, amBase := true } else s0
+
+theorem touch_w25c_web_modal_dispose_idempotent (myId : Nat) (s : W25HistState) :
+    let s1 := w25ModalDispose myId s
+    w25ModalDispose myId s1 = s1 ∧
+    s1.cleanup = true ∧ s1.active = 0 ∧
+    (s.hostId = myId → s1.amModal = false) ∧
+    (s.hostId ≠ myId → s1.amModal = s.amModal ∧ s1.amBase = s.amBase) := by
+  unfold w25ModalDispose
+  by_cases h1 : s.hostId = myId
+  · by_cases h2 : s.amModal = true
+    · simp [h1, h2]
+    · simp [h1, h2]
+  · simp [h1]
+
+-- 445. Wave 25D `db_mobile.row_seg_view` ADRS v2 overlay tombstone soundness & completeness:
+-- Filtering base + delta PKs through `tombs` admits `pk` if and only if `pk` is present,
+-- not tombstoned, and lies inside `[lo, hi]`.
+def w25OverlayFilter (pks : List Nat) (isTomb : Nat → Bool) (lo hi : Nat) : List Nat :=
+  pks.filter (fun pk => !isTomb pk && decide (lo ≤ pk ∧ pk ≤ hi))
+
+theorem touch_w25d_adrs_v2_overlay_tombstone_semantics
+    (pks : List Nat) (isTomb : Nat → Bool) (lo hi pk : Nat) :
+    pk ∈ w25OverlayFilter pks isTomb lo hi ↔ pk ∈ pks ∧ isTomb pk = false ∧ lo ≤ pk ∧ pk ≤ hi := by
+  unfold w25OverlayFilter
+  rw [List.mem_filter]
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq]
+
+-- 446. Wave 25D `db_mobile.row_seg_view` `row-seg-range` limit truncation bound:
+-- Taking `limit` rows from any filtered range scan never exceeds `limit` or the filtered count.
+theorem touch_w25d_adrs_v2_range_limit_bound (pks : List Nat) (limit : Nat) :
+    (pks.take limit).length ≤ limit ∧ (pks.take limit).length ≤ pks.length := by
+  rw [List.length_take]
+  omega
+
+-- 447. Wave 25D `ml_mobile.kernels_q8` two-accumulator parity partition completeness:
+-- Splitting block indices `[0, nb)` into even (`b % 2 == 0`) and odd (`b % 2 == 1`) accumulators
+-- partitions every block index into exactly one accumulator (`evenCount + oddCount = nb`).
+def w25EvenCount (nb : Nat) : Nat := (nb + 1) / 2
+def w25OddCount (nb : Nat) : Nat := nb / 2
+
+theorem touch_w25d_q8_0_two_acc_parity_partition (nb : Nat) :
+    w25EvenCount nb + w25OddCount nb = nb ∧
+    w25OddCount nb ≤ w25EvenCount nb ∧
+    w25EvenCount nb ≤ w25OddCount nb + 1 := by
+  unfold w25EvenCount w25OddCount
+  omega
+
+-- 448. Wave 25D `ml_mobile.kernels_q8` full 32-element block inner-product overflow freedom:
+-- By induction over ANY list `ws` of up to 32 raw `(weight_byte, act_byte)` pairs (`< 256`),
+-- the exact signed `i8` block sum `Σ w_i * a_i` lies within `[-524288, 524288] ⊂ [-2^31, 2^31-1]`.
+def w25DecodeI8 (b : Nat) : Int :=
+  if b ≥ 128 then (b : Int) - 256 else (b : Int)
+
+def w25BlockIsum : List (Nat × Nat) → Int
+  | [] => 0
+  | (w, a) :: tl => w25DecodeI8 w * w25DecodeI8 a + w25BlockIsum tl
+
+private theorem w25IntMulBound (x y : Int)
+    (hx1 : -128 ≤ x) (hx2 : x ≤ 127) (hy1 : -128 ≤ y) (hy2 : y ≤ 127) :
+    -16384 ≤ x * y ∧ x * y ≤ 16384 := by
+  have hxa : x.natAbs ≤ 128 := by omega
+  have hya : y.natAbs ≤ 128 := by omega
+  have hprod : (x * y).natAbs ≤ 16384 := by
+    rw [Int.natAbs_mul]
+    exact Nat.mul_le_mul hxa hya
+  omega
+
+private theorem w25BlockIsumLenBound (ws : List (Nat × Nat))
+    (hbytes : ∀ p, p ∈ ws → p.1 < 256 ∧ p.2 < 256) :
+    -(16384 : Int) * (ws.length : Int) ≤ w25BlockIsum ws ∧
+    w25BlockIsum ws ≤ (16384 : Int) * (ws.length : Int) := by
+  induction ws with
+  | nil => simp [w25BlockIsum]
+  | cons hd tl ih =>
+    have hhd := hbytes hd (by simp)
+    have htl : ∀ p, p ∈ tl → p.1 < 256 ∧ p.2 < 256 := fun p hp => hbytes p (by simp [hp])
+    have ⟨ihlo, ihhi⟩ := ih htl
+    have hw1 : -128 ≤ w25DecodeI8 hd.1 := by unfold w25DecodeI8; split <;> omega
+    have hw2 : w25DecodeI8 hd.1 ≤ 127 := by unfold w25DecodeI8; split <;> omega
+    have ha1 : -128 ≤ w25DecodeI8 hd.2 := by unfold w25DecodeI8; split <;> omega
+    have ha2 : w25DecodeI8 hd.2 ≤ 127 := by unfold w25DecodeI8; split <;> omega
+    have ⟨plo, phi⟩ := w25IntMulBound (w25DecodeI8 hd.1) (w25DecodeI8 hd.2) hw1 hw2 ha1 ha2
+    simp only [w25BlockIsum, List.length_cons]
+    omega
+
+theorem touch_w25d_q8_0_block_signed_byte_bounds (ws : List (Nat × Nat))
+    (hlen : ws.length ≤ 32)
+    (hbytes : ∀ p, p ∈ ws → p.1 < 256 ∧ p.2 < 256) :
+    -(524288 : Int) ≤ w25BlockIsum ws ∧ w25BlockIsum ws ≤ (524288 : Int) := by
+  have ⟨hlo, hhi⟩ := w25BlockIsumLenBound ws hbytes
+  omega
+
+-- 449. Wave 25D RGBA pixel-grade model alpha preservation:
+-- Transforming RGB channels `(r, g, b)` via any pure function `f` while forwarding alpha `a`
+-- preserves the alpha component identically for every pixel.
+def w25GradePixel (f : Nat → Nat → Nat → Nat × Nat × Nat) (r g b a : Nat) : Nat × Nat × Nat × Nat :=
+  let (r', g', b') := f r g b
+  (r', g', b', a)
+
+theorem touch_w25d_media_lut_alpha_preserved
+    (f : Nat → Nat → Nat → Nat × Nat × Nat) (r g b a : Nat) :
+    (w25GradePixel f r g b a).2.2.2 = a := by
+  rfl
+
+-- 450. Wave 25E opt-in companion zero-core-bloat byte-size invariance:
+-- Filtering any module list `(id, sizeBytes)` to non-companion modules (`!isCompanion id`) leaves
+-- total core byte size strictly unchanged when arbitrary companion Studio modules are appended.
+def w25CoreByteSum (isComp : Nat → Bool) (mods : List (Nat × Nat)) : Nat :=
+  (mods.filter (fun m => !isComp m.1)).foldl (fun acc m => acc + m.2) 0
+
+theorem touch_w25e_optin_studio_zero_core_byte_growth
+    (isComp : Nat → Bool) (coreMods studioMods : List (Nat × Nat))
+    (hstudio : ∀ m, m ∈ studioMods → isComp m.1 = true) :
+    w25CoreByteSum isComp (coreMods ++ studioMods) = w25CoreByteSum isComp coreMods := by
+  unfold w25CoreByteSum
+  rw [List.filter_append]
+  have hemp : studioMods.filter (fun m => !isComp m.1) = [] := by
+    induction studioMods with
+    | nil => rfl
+    | cons hd tl ih =>
+      have h1 : isComp hd.1 = true := hstudio hd (by simp)
+      have htl : ∀ m, m ∈ tl → isComp m.1 = true := fun m hm => hstudio m (by simp [hm])
+      simp [h1, ih htl]
+  rw [hemp, List.append_nil]
+
+#print axioms touch_w25a_cmn_imm_exact_signed
+#print axioms touch_w25a_cmn_eq_nonfixnum_disjoint
+#print axioms touch_w25a_neg_addsub_rewrite_exact
+#print axioms touch_w25a_struct5_struct6_layout_exact
+#print axioms touch_w25a_uikit_pool_reset_never_blank
+#print axioms touch_w25a_cmp_cc_swap_involution_exact
+#print axioms touch_w25b_int32_neg_fallback_sound
+#print axioms touch_w25b_i32_fixnum_shift_exact
+#print axioms touch_w25b_dual_toolchain_no_blend
+#print axioms touch_w25b_flat_json_surrogate_bijective
+#print axioms touch_w25b_flat_json_16digit_i61_safe
+#print axioms touch_w25b_slab_arena_order_preserved
+#print axioms touch_w25c_jni_receipts_32bit_mul_safe
+#print axioms touch_w25c_ios_bulk_update_thread_confined
+#print axioms touch_w25c_web_prepare_reachability_no_orphans
+#print axioms touch_w25c_web_amef_nonzero_effect_id
+#print axioms touch_w25c_web_live_effect_result_epoch_exact
+#print axioms touch_w25c_web_dispatch_idempotent_latch
+#print axioms touch_w25c_web_modal_dispose_idempotent
+#print axioms touch_w25d_adrs_v2_overlay_tombstone_semantics
+#print axioms touch_w25d_adrs_v2_range_limit_bound
+#print axioms touch_w25d_q8_0_two_acc_parity_partition
+#print axioms touch_w25d_q8_0_block_signed_byte_bounds
+#print axioms touch_w25d_media_lut_alpha_preserved
+#print axioms touch_w25e_optin_studio_zero_core_byte_growth
+
 end AlienTouch
