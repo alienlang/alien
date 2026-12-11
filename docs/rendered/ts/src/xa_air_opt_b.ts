@@ -2197,11 +2197,7 @@ export function xaAirOptLDpInsts(insts: readonly unknown[], i: bigint, n: bigint
     const keepPtr = ((al_truthy(hasPtr) || al_truthy(hasAdd)) ? xaAirOptLDpNoncallNogcP(op, attrs) : true);
     const keepAdd = (al_truthy(keepPtr) ? keepPtr : (al_truthy(noTcP) ? xaAirOptLDpNogcCallP(op, attrs) : null));
     const ptrM0 = (((!al_truthy(hasPtr)) || al_truthy(keepPtr)) ? ptrM : new Map());
-    const addM0 = (
-      ((!al_truthy(hasAdd)) || al_truthy(keepAdd))
-        ? addM
-        : xaAirOptDpKeepVbits(mapKeys(addM), addM, new Map())
-    );
+    const addM0 = (((!al_truthy(hasAdd)) || al_truthy(keepAdd)) ? addM : new Map());
     const srng1 = (
       (al_truthy(one) && al_equal(dty, "i64"))
         ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng)

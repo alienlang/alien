@@ -2669,7 +2669,7 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Blocks, Acc, Chg) 
             end,
             AddM0 = case ((not al_truthy(HasAdd)) orelse al_truthy(KeepAdd)) of
                 true -> AddM;
-                false -> xa_air_opt_dp_keep_vbits(maps:keys(AddM), AddM, #{})
+                false -> #{}
             end,
             Srng1 = case (al_truthy(One) andalso (Dty =:= "i64")) of
                 true -> xa_air_opt_l_dp_srng_inst(D0, Op, Args, Valtbl, Srng);

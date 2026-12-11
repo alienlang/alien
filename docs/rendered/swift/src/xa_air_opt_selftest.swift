@@ -1640,7 +1640,8 @@ private func xaAirOptStHcaseKeptP() -> Any? {
         Int64(xaAirFnBlocks(hfn).count) == 3 &&
         lv.0 != nil &&
         lfn != nil &&
-        Int64(xaAirFnBlocks(lfn).count) == 3)
+        Int64(xaAirFnBlocks(lfn).count) == 3 &&
+        xaAirIpa2SoundnessStP() != nil)
 }
 
 /// Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum
