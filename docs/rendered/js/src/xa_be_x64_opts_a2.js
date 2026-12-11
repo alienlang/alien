@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4003,8 +4003,35 @@ function xaBeX64DclSibLoadP(ins, r) {
 }
 
 /**
+ * True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+ * either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+ */
+// local
+function xaBeX64DclErrTgtOkP(tgt) {
+  return al_or(
+    xaBeX64PeepLocalLblP(tgt),
+    () => (
+      stringp(tgt)
+        ? (
+          (al_len(tgt) >= 4n)
+            ? (
+              al_truthy(stringEqAt(tgt, 0n, "rt_"))
+                ? (
+                  al_bool((!(al_equal(tgt, "rt_tail_guard")))) &&
+                  al_bool((!(al_equal(tgt, "rt_tail_guard_chk"))))
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    )
+  );
+}
+
+/**
  * Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
- * invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+ * invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
  */
 // local
 function xaBeX64DclScan(xs, coldFirst, seenM, badM, cjmpM, candM) {
@@ -4031,7 +4058,8 @@ function xaBeX64DclScan(xs, coldFirst, seenM, badM, cjmpM, candM) {
         seenM.has(tgt) &&
         al_truthy(xaBeX64InvertibleCcP(nth(1n, ins))) &&
         pairp(r1) &&
-        (head(head(r1)) === 7n))) {
+        (head(head(r1)) === 7n) &&
+        al_truthy(xaBeX64DclErrTgtOkP(head(tail(head(r1))))))) {
         return xaBeX64DclScan(tail(r1), coldFirst, seenM, mapPut(badM, head(tail(head(r1))), true), mapPut(cjmpM, tgt, al_wrap(((cjmpM.has(tgt) ? (cjmpM.get(tgt) ?? null) : 0n) + 1n))), candM);
       } else {
         return xaBeX64DclScan(r1, coldFirst, seenM, mapPut(badM, tgt, true), cjmpM, candM);
@@ -4051,6 +4079,7 @@ function xaBeX64DclScan(xs, coldFirst, seenM, badM, cjmpM, candM) {
         (!(s === 4n)) &&
         (!(s === 5n)) &&
         al_truthy(xaBeX64PeepLocalLblP(lbl)) &&
+        (!(al_equal(head(r1), coldFirst))) &&
         (!(al_equal(lbl, coldFirst))) &&
         al_truthy(xaBeX64DclSibLoadP(ld, r)))) {
         return xaBeX64DclScan(r1, coldFirst, seenM, (candM.has(lbl) ? mapPut(badM, lbl, true) : badM), cjmpM, mapPut(candM, lbl, ld));
@@ -4081,7 +4110,7 @@ function xaBeX64DclKeep(ks, badM, cjmpM, candM, keepM) {
 
 /**
  * Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
- * `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+ * `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
  */
 // local
 function xaBeX64DclRw(xs, keepM, acc) {
@@ -4107,6 +4136,10 @@ function xaBeX64DclRw(xs, keepM, acc) {
       const ent = (keepM.get(nth(2n, ins)) ?? null);
       const inv = [5n, xaBeX64InvertCc(nth(1n, ins)), head(tail(head(r1)))];
       return xaBeX64DclRw(tail(r1), keepM, cons([7n, tail(ent)], cons(head(ent), cons(inv, acc))));
+    } else if ((op === 6n)) {
+      return xaBeX64DclRw(r1, keepM, cons([5n, nth(1n, ins), nth(2n, ins)], acc));
+    } else if ((op === 8n)) {
+      return xaBeX64DclRw(r1, keepM, cons([7n, head(tail(ins))], acc));
     } else {
       return xaBeX64DclRw(r1, keepM, cons(ins, acc));
     }

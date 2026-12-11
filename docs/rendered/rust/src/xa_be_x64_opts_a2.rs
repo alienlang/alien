@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3070,8 +3070,30 @@ fn xa_be_x64_dcl_sib_load_p(ins: Val, r: Val) -> Val {
     }
 }
 
+/// True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+/// either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+// local
+fn xa_be_x64_dcl_err_tgt_ok_p(tgt: Val) -> Val {
+    al_or(
+        xa_be_x64_peep_local_lbl_p(tgt),
+        || if stringp(tgt) {
+            if (tgt.len() >= 4) {
+                if al_truthy(&(string_eq_at(tgt, 0, "rt_"))) {
+                    ((!(tgt == "rt_tail_guard")) && (!(tgt == "rt_tail_guard_chk")))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    )
+}
+
 /// Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 // local
 fn xa_be_x64_dcl_scan(xs: Val, cold_first: Val, seen_m: Val, bad_m: Val, cjmp_m: Val, cand_m: Val) -> Val {
     if xs.is_none() {
@@ -3097,7 +3119,8 @@ fn xa_be_x64_dcl_scan(xs: Val, cold_first: Val, seen_m: Val, bad_m: Val, cjmp_m:
                 seen_m.contains_key(tgt) &&
                 al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
                 pairp(r1) &&
-                (head(head(r1)) == 7)) {
+                (head(head(r1)) == 7) &&
+                al_truthy(&(xa_be_x64_dcl_err_tgt_ok_p(head(tail(head(r1))))))) {
                 xa_be_x64_dcl_scan(tail(r1), cold_first, seen_m, map_put(bad_m, head(tail(head(r1))), true), map_put(cjmp_m, tgt, al_wrap(((if cjmp_m.contains_key(tgt) { cjmp_m.get(tgt) } else { 0 }) + 1))), cand_m)
             } else {
                 xa_be_x64_dcl_scan(r1, cold_first, seen_m, map_put(bad_m, tgt, true), cjmp_m, cand_m)
@@ -3117,6 +3140,7 @@ fn xa_be_x64_dcl_scan(xs: Val, cold_first: Val, seen_m: Val, bad_m: Val, cjmp_m:
                 (!(s == 4)) &&
                 (!(s == 5)) &&
                 al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) &&
+                (!(head(r1) == cold_first)) &&
                 (!(lbl == cold_first)) &&
                 al_truthy(&(xa_be_x64_dcl_sib_load_p(ld, r)))) {
                 xa_be_x64_dcl_scan(r1, cold_first, seen_m, (if cand_m.contains_key(lbl) { map_put(bad_m, lbl, true) } else { bad_m }), cjmp_m, map_put(cand_m, lbl, ld))
@@ -3146,7 +3170,7 @@ fn xa_be_x64_dcl_keep(ks: Val, bad_m: Val, cjmp_m: Val, cand_m: Val, keep_m: Val
 }
 
 /// Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-/// `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+/// `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 // local
 fn xa_be_x64_dcl_rw(xs: Val, keep_m: Val, acc: Val) -> Val {
     if xs.is_none() {
@@ -3171,6 +3195,10 @@ fn xa_be_x64_dcl_rw(xs: Val, keep_m: Val, acc: Val) -> Val {
             let ent = keep_m.get(nth(2, ins));
             let inv = vec![5, xa_be_x64_invert_cc(nth(1, ins)), head(tail(head(r1)))];
             xa_be_x64_dcl_rw(tail(r1), keep_m, cons(vec![7, tail(ent)], cons(head(ent), cons(inv, acc))))
+        } else if (op == 6) {
+            xa_be_x64_dcl_rw(r1, keep_m, cons(vec![5, nth(1, ins), nth(2, ins)], acc))
+        } else if (op == 8) {
+            xa_be_x64_dcl_rw(r1, keep_m, cons(vec![7, head(tail(ins))], acc))
         } else {
             xa_be_x64_dcl_rw(r1, keep_m, cons(ins, acc))
         }
