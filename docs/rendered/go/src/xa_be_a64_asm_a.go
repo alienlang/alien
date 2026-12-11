@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1819,8 +1819,15 @@ func xaBeA64PeepCpReg(r any, copyM any) any {
 	}
 }
 
-// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`.
+// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins` (`fpd` = 0 wrapper).
 func xaBeA64PeepCopyProp(ins any, copyM any) any {
+	return xaBeA64PeepCopyPropFpd(ins, copyM, 0)
+}
+
+// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`, preserving stored value
+// registers of frame stores (through `x29`, `x17` far-frame addresses, or any `fpd` x29-derived base) so cold-safepoint
+// save/reload plans keep exact register identity.
+func xaBeA64PeepCopyPropFpd(ins any, copyM any, fpd any) any {
 	if (copyM == nil) {
 		return ins
 	} else {
@@ -1946,7 +1953,8 @@ func xaBeA64PeepCopyProp(ins any, copyM any) any {
 		case alSym("stur-x"), alSym("str-x"), alSym("stur-w"), alSym("str-w"), alSym("stur-h"), alSym("str-h"), alSym("stur-b"), alSym("str-b"):
 			a := nth(1, ins)
 			b := nth(2, ins)
-			na := func() any { if (b == 29) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
+			fpBase := alOr(xaBeA64PeepFpdSrcP(b, fpd), func() any { return (b == 17) })
+			na := func() any { if alTruthy(fpBase) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
 			nb := xaBeA64PeepCpReg(b, copyM)
 			if ((na == a) && (nb == b)) {
 				return ins
@@ -1978,8 +1986,9 @@ func xaBeA64PeepCopyProp(ins any, copyM any) any {
 			a := nth(1, ins)
 			b := nth(2, ins)
 			c := nth(3, ins)
-			na := func() any { if (c == 29) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
-			nb := func() any { if (c == 29) { return b }; return xaBeA64PeepCpReg(b, copyM) }()
+			fpBase := alOr(xaBeA64PeepFpdSrcP(c, fpd), func() any { return (c == 17) })
+			na := func() any { if alTruthy(fpBase) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
+			nb := func() any { if alTruthy(fpBase) { return b }; return xaBeA64PeepCpReg(b, copyM) }()
 			nc := xaBeA64PeepCpReg(c, copyM)
 			if ((na == a) && (nb == b) && (nc == c)) {
 				return ins

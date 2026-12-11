@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2347,26 +2347,105 @@ pub fn xa_be_a64_own_runs(m: Val, j: Val, n: Val, xv: Val, iv: Val, ov: Val, pa:
     }
 }
 
-/// Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a branch or label is unowned
-/// (a pass creates and retargets them; the fill gives a branch the code before it, a label the code after it); else
-/// position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode takes its input's owner, else D's single owner
-/// `one`, else xa-be-a64-own-source (`j0`: the run's first new instruction; for a run far longer than the code it
-/// replaced, `long-p`, only an instruction of an opcode D holds takes an owner).
+/// Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a label is unowned (fill
+/// gives it the code after it); a multi-instruction fused branch keeps the hot AIR owner of the branch it replaced in
+/// `dv` (leaving 1-for-1 shrink-wrap retargets and inserted branches nil); a diamond `csel`/`csinc`/`csinv`/`csneg`
+/// appended after a kept arm instruction (`dv` empty or deleted join labels only) inherits that arm's hot AIR owner so
+/// it is not attributed to the join block; else position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode
+/// takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
+/// instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
+/// an owner).
 pub fn xa_be_a64_own_new_run(xv: Val, j0: Val, j: Val, e: Val, iv: Val, ov: Val, dv: Val, i: Val, one: Val, acc: Val, long_p: Val) -> Val {
     if (j >= e) {
         acc
     } else {
         let ins = al_at(xv, j);
+        let po = (if pairp(acc) { head(acc) } else { None });
         xa_be_a64_own_new_run(xv, j0, al_wrap((j + 1)), e, iv, ov, dv, (if (i >= 0) { al_wrap((i + 1)) } else { i }), one, cons(
-            (if (al_eq(head(ins), sym("lbl")) || al_truthy(&(xa_be_a64_ev_br_p(ins)))) { None } else { (if ((al_wrap((j + 1)) < e) &&
+            (if al_eq(head(ins), sym("lbl")) { None } else { (if al_truthy(&(xa_be_a64_ev_br_p(ins))) { if ((!al_truthy(&(long_p))) && (al_wrap((e - j0)) == 1) && (dv.len() > 1)) {
+                xa_be_a64_own_br_owner(iv, ov, dv, po)
+            } else {
+                None
+            } } else { (if ((al_wrap((j + 1)) < e) &&
                 al_truthy(&(member(
                     head(al_at(xv, al_wrap((j + 1)))),
                     vec![sym("cmp-i"), sym("cmp-r"), sym("cmn-i"), sym("tst-bm")]
                 ))) &&
                 pairp(xa_be_a64_ev_dst_regs(ins)) &&
-                al_truthy(&(xa_be_a64_ev_scratch_only_p(xa_be_a64_ev_dst_regs(ins))))) { None } else { (if ((i >= 0) && al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) { al_at(ov, al_at(dv, i)) } else { (if (!one.is_none()) { one } else { (if (dv.len() == 0) { None } else { (if (al_truthy(&(long_p)) && (xa_be_a64_own_nth_op(head(ins), iv, dv, 0, 0) < 0)) { None } else { al_at(ov, xa_be_a64_own_source(ins, iv, dv, xa_be_a64_own_op_count(xv, j0, j, head(ins), 0))) }) }) }) }) }) }),
+                al_truthy(&(xa_be_a64_ev_scratch_only_p(xa_be_a64_ev_dst_regs(ins))))) { None } else { (if (al_truthy(&(member(head(ins), vec![sym("csel"), sym("csinc"), sym("csinv"), sym("csneg")]))) &&
+                al_truthy(&(xa_be_a64_own_all_lbls_p(iv, dv, 0))) &&
+                vecp(po) &&
+                (!(al_truthy(&(al_at(po, 2))))) &&
+                (al_at(po, 0) >= 0)) { po } else { (if ((i >= 0) && al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) { al_at(ov, al_at(dv, i)) } else { (if (!one.is_none()) { one } else { (if (dv.len() == 0) { None } else { (if (al_truthy(&(long_p)) && (xa_be_a64_own_nth_op(head(ins), iv, dv, 0, 0) < 0)) { None } else { al_at(ov, xa_be_a64_own_source(ins, iv, dv, xa_be_a64_own_op_count(xv, j0, j, head(ins), 0))) }) }) }) }) }) }) }) }),
             acc
         ), long_p)
+    }
+}
+
+/// True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+pub fn xa_be_a64_own_all_lbls_p(iv: Val, dv: Val, i: Val) -> Val {
+    if (i >= dv.len()) {
+        true
+    } else if (!(al_eq(head(al_at(iv, al_at(dv, i))), sym("lbl")))) {
+        None
+    } else {
+        xa_be_a64_own_all_lbls_p(iv, dv, al_wrap((i + 1)))
+    }
+}
+
+/// Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
+/// sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+pub fn xa_be_a64_own_br_owner(iv: Val, ov: Val, dv: Val, po: Val) -> Val {
+    let pblk = if (vecp(po) && (!(al_truthy(&(al_at(po, 2))))) && (al_at(po, 0) >= 0)) {
+        al_at(po, 0)
+    } else {
+        -1
+    };
+    let same = (if (pblk >= 0) { xa_be_a64_own_last_br_blk(iv, ov, dv, dv.len(), pblk) } else { None });
+    if (!same.is_none()) {
+        same
+    } else {
+        xa_be_a64_own_uniq_br(iv, ov, dv, 0, dv.len(), None)
+    }
+}
+
+/// Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+pub fn xa_be_a64_own_last_br_blk(iv: Val, ov: Val, dv: Val, e: Val, blk: Val) -> Val {
+    if (e <= 0) {
+        None
+    } else {
+        let k = al_at(dv, al_wrap((e - 1)));
+        let o = al_at(ov, k);
+        if (al_truthy(&(xa_be_a64_ev_br_p(al_at(iv, k)))) &&
+            vecp(o) &&
+            (!(al_truthy(&(al_at(o, 2))))) &&
+            (al_at(o, 0) == blk)) {
+            o
+        } else {
+            xa_be_a64_own_last_br_blk(iv, ov, dv, al_wrap((e - 1)), blk)
+        }
+    }
+}
+
+/// Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+pub fn xa_be_a64_own_uniq_br(iv: Val, ov: Val, dv: Val, i: Val, n: Val, best: Val) -> Val {
+    if (i >= n) {
+        best
+    } else {
+        let k = al_at(dv, i);
+        let o = al_at(ov, k);
+        if (al_truthy(&(xa_be_a64_ev_br_p(al_at(iv, k)))) &&
+            vecp(o) &&
+            (!(al_truthy(&(al_at(o, 2))))) &&
+            (al_at(o, 0) >= 0)) {
+            if (best.is_none() || (al_at(o, 0) == al_at(best, 0))) {
+                xa_be_a64_own_uniq_br(iv, ov, dv, al_wrap((i + 1)), n, o)
+            } else {
+                None
+            }
+        } else {
+            xa_be_a64_own_uniq_br(iv, ov, dv, al_wrap((i + 1)), n, best)
+        }
     }
 }
 

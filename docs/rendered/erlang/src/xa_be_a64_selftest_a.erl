@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_air_elf_cli/0]).
+-export([xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_csp_own_peep_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_air_elf_cli/0]).
 
 %% Selftest helper: check whether an AArch64 IR list contains any instruction with mnemonic `op`.
 xa_be_a64_ir_has_op_p(Ir, Op) ->
@@ -2206,26 +2206,102 @@ xa_be_a64_r5_local_peep_selftest() ->
     StoreOut = [['stur-x', 0, 29, -16], ['stp-off', 1, 2, 29, -4], [lbl, 1], ['ldur-x', 1, 29, -32], [ret]],
     Wide = lists:reverse(al_nth(0, xa_be_a64_init_nil_slots(0, 10, [nil, nil, nil]))),
     WideEdge = lists:reverse(al_nth(0, xa_be_a64_init_nil_slots(119, 127, [nil, nil, nil]))),
-    ((xa_be_a64_peep_rotate_loops(LoopIr, nil) =:= LoopOut) andalso
-        (xa_be_a64_peep_rotate_loops(NoRotate, nil) =:= NoRotate) andalso
-        (xa_be_a64_peep_branch_select([bcond, "eq", 12], [['add-i', 0, 1, 1], [lbl, 12]], 12) =:= [csinc, 0, 0, 1, "eq"]) andalso
-        (xa_be_a64_peep_branch_select([bcond, "ne", 12], [[movn, 2, 0, 0], [lbl, 12]], 12) =:= [csinv, 2, 2, 31, "ne"]) andalso
-        al_null(xa_be_a64_peep_branch_select([bcond, "eq", 12], [['mov-rr', 0, 31], [lbl, 12]], 12)) andalso
-        al_null(xa_be_a64_peep_branch_select([bcond, "eq", 12], [[lbl, 11], ['mov-rr', 0, 1], [lbl, 12]], 12)) andalso
-        (xa_be_a64_peep_bwd_fold_addr_middle(Adr, Mid, Mem, 0) =:= ['str-rx', 14, 8, 12, 1]) andalso
-        al_null(xa_be_a64_peep_bwd_fold_addr_middle(Adr, ['ldr-rx', 8, 9, 12, 0], Mem, 0)) andalso
-        al_null(xa_be_a64_peep_bwd_fold_addr_middle(Adr, ['ldr-rx', 14, 9, 13, 0], Mem, 0)) andalso
-        al_null(xa_be_a64_peep_bwd_fold_addr_middle(Adr, Mid, Mem, xa_be_a64_peep_gbit(13))) andalso
-        (xa_be_a64_peep_final_reloads(StoreIr, -64, nil) =:= StoreOut) andalso
-        (xa_be_a64_peep_final_reloads(StoreIr, -8, nil) =:= StoreIr) andalso
-        (Wide =:= [
-            ['stur-x', 16, 29, -16],
-            ['v-dup-gpr', d2, 31, 16],
-            ['stp-q-off', 31, 31, 29, -3],
-            ['stp-q-off', 31, 31, 29, -5],
-            ['stur-x', 16, 29, -88]
-        ]) andalso
-        (WideEdge =:= [['v-dup-gpr', d2, 31, 16], ['stp-q-off', 31, 31, 29, -62], ['stp-q-off', 31, 31, 29, -64]])).
+    case (xa_be_a64_peep_rotate_loops(LoopIr, nil) =:= LoopOut) of
+        true ->
+            case (xa_be_a64_peep_rotate_loops(NoRotate, nil) =:= NoRotate) of
+                true ->
+                    case (xa_be_a64_peep_branch_select([bcond, "eq", 12], [['add-i', 0, 1, 1], [lbl, 12]], 12) =:= [csinc, 0, 0, 1, "eq"]) of
+                        true ->
+                            case (xa_be_a64_peep_branch_select([bcond, "ne", 12], [[movn, 2, 0, 0], [lbl, 12]], 12) =:= [csinv, 2, 2, 31, "ne"]) of
+                                true ->
+                                    case al_null(xa_be_a64_peep_branch_select([bcond, "eq", 12], [['mov-rr', 0, 31], [lbl, 12]], 12)) of
+                                        true ->
+                                            case al_null(xa_be_a64_peep_branch_select([bcond, "eq", 12], [[lbl, 11], ['mov-rr', 0, 1], [lbl, 12]], 12)) of
+                                                true ->
+                                                    case (xa_be_a64_peep_bwd_fold_addr_middle(Adr, Mid, Mem, 0) =:= ['str-rx', 14, 8, 12, 1]) of
+                                                        true ->
+                                                            case al_null(xa_be_a64_peep_bwd_fold_addr_middle(Adr, ['ldr-rx', 8, 9, 12, 0], Mem, 0)) of
+                                                                true ->
+                                                                    case al_null(xa_be_a64_peep_bwd_fold_addr_middle(Adr, ['ldr-rx', 14, 9, 13, 0], Mem, 0)) of
+                                                                        true ->
+                                                                            case al_null(xa_be_a64_peep_bwd_fold_addr_middle(Adr, Mid, Mem, xa_be_a64_peep_gbit(13))) of
+                                                                                true ->
+                                                                                    case (xa_be_a64_peep_final_reloads(StoreIr, -64, nil) =:= StoreOut) of
+                                                                                        true ->
+                                                                                            case (xa_be_a64_peep_final_reloads(StoreIr, -8, nil) =:= StoreIr) of
+                                                                                                true ->
+                                                                                                    case (Wide =:= [
+                                                                                                        ['stur-x', 16, 29, -16],
+                                                                                                        ['v-dup-gpr', d2, 31, 16],
+                                                                                                        ['stp-q-off', 31, 31, 29, -3],
+                                                                                                        ['stp-q-off', 31, 31, 29, -5],
+                                                                                                        ['stur-x', 16, 29, -88]
+                                                                                                    ]) of
+                                                                                                        true ->
+                                                                                                            case (WideEdge =:= [['v-dup-gpr', d2, 31, 16], ['stp-q-off', 31, 31, 29, -62], ['stp-q-off', 31, 31, 29, -64]]) of
+                                                                                                                true ->
+                                                                                                                    xa_be_a64_csp_own_peep_selftest();
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Verify csp-v1 owner tracking across diamond csel/csneg and fused tbnz, plus fpd/x17 cold-safepoint save preservation.
+xa_be_a64_csp_own_peep_selftest() ->
+    O7 = al_vec([7, 1, nil]),
+    O8 = al_vec([8, 0, nil]),
+    O9 = al_vec([9, 0, nil]),
+    O12a = al_vec([12, 0, nil]),
+    O12b = al_vec([12, 3, nil]),
+    O12c = al_vec([12, 4, nil]),
+    O16 = al_vec([16, 0, nil]),
+    IMovz = [movz, 21, 8192, 1],
+    ILdur = ['ldur-x', 0, 19, 6],
+    CselIn = [[bcond, "gt", 10], ['mov-rr', 21, 1], [b, 11], [lbl, 10], IMovz, [lbl, 11], ILdur],
+    CselOin = [O7, O7, O7, O8, O8, O9, O9],
+    CselOut = [IMovz, [csel, 21, 21, 1, "gt"], ILdur],
+    CselOout = xa_be_a64_own_step(CselIn, CselOin, CselOut),
+    CsnegOout = xa_be_a64_own_step(CselIn, CselOin, [IMovz, [csneg, 21, 21, 21, "le"], ILdur]),
+    IBl = [bl, "xfn_1"],
+    ILbl16 = [lbl, 20],
+    BrIn = [IBl, ['tst-bm', 0, 54, 0], [bcond, "ne", 21], ILbl16],
+    BrOin = [O12a, O12b, O12c, O16],
+    BrOout = xa_be_a64_own_step(BrIn, BrOin, [IBl, [tbnz, 0, 10, 21], ILbl16]),
+    SwOout = xa_be_a64_own_step(BrIn, BrOin, [IBl, ['cmp-i', 0, 7], [cbnz, 0, 21], ILbl16]),
+    Cm = [[10 | 3], [12 | 3]],
+    Fpd8 = xa_be_a64_peep_gbit(8),
+    ((al_nth(1, CselOout) =:= O8) andalso
+        (al_nth(1, CsnegOout) =:= O8) andalso
+        (al_nth(1, BrOout) =:= O12c) andalso
+        al_null(al_nth(2, SwOout)) andalso
+        (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 17, 0], Cm, 0) =:= ['str-x', 10, 17, 0]) andalso
+        (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 8, 0], Cm, Fpd8) =:= ['str-x', 10, 8, 0]) andalso
+        (xa_be_a64_peep_copy_prop_fpd(['stp-off', 10, 12, 8, -2], Cm, Fpd8) =:= ['stp-off', 10, 12, 8, -2]) andalso
+        (xa_be_a64_peep_copy_prop_fpd(['str-x', 10, 5, 0], Cm, Fpd8) =:= ['str-x', 3, 5, 0])).
 
 %% Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
 %% initially holds the location itself as a unique token.

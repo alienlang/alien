@@ -2512,7 +2512,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     );
   } else {
     const auto ins0 = al_head(xs);
-    const auto ins = al_if(al_is_null(copy_m), [&]() { return ins0; }, [&]() { return xa_be_a64_peep_copy_prop(ins0, copy_m); });
+    const auto ins = al_if(al_is_null(copy_m), [&]() { return ins0; }, [&]() { return xa_be_a64_peep_copy_prop_fpd(ins0, copy_m, fpd); });
     const auto r1 = al_tail(xs);
     const auto op = al_head(ins);
     const auto fpd_hit = al_and(

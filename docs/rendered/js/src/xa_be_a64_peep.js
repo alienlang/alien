@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2754,27 +2754,104 @@ function xaBeA64OwnRuns(m, j, n, xv, iv, ov, pa, used, acc) {
 }
 
 /**
- * Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a branch or label is unowned
- * (a pass creates and retargets them; the fill gives a branch the code before it, a label the code after it); else
- * position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode takes its input's owner, else D's single owner
- * `one`, else xa-be-a64-own-source (`j0`: the run's first new instruction; for a run far longer than the code it
- * replaced, `long-p`, only an instruction of an opcode D holds takes an owner).
+ * Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a label is unowned (fill
+ * gives it the code after it); a multi-instruction fused branch keeps the hot AIR owner of the branch it replaced in
+ * `dv` (leaving 1-for-1 shrink-wrap retargets and inserted branches nil); a diamond `csel`/`csinc`/`csinv`/`csneg`
+ * appended after a kept arm instruction (`dv` empty or deleted join labels only) inherits that arm's hot AIR owner so
+ * it is not attributed to the join block; else position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode
+ * takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
+ * instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
+ * an owner).
  */
 function xaBeA64OwnNewRun(xv, j0, j, e, iv, ov, dv, i, one, acc, longP) {
   if ((j >= e)) {
     return acc;
   } else {
     const ins = al_at(xv, j);
+    const po = (pairp(acc) ? head(acc) : null);
     return xaBeA64OwnNewRun(xv, j0, al_wrap((j + 1n)), e, iv, ov, dv, ((i >= 0n) ? al_wrap((i + 1n)) : i), one, cons(
-      ((al_eq(head(ins), sym("lbl")) || al_truthy(xaBeA64EvBrP(ins))) ? null : (((al_wrap((j + 1n)) < e) &&
+      (al_eq(head(ins), sym("lbl")) ? null : (al_truthy(xaBeA64EvBrP(ins)) ? (
+        ((!al_truthy(longP)) && (al_wrap((e - j0)) === 1n) && (al_len(dv) > 1n))
+          ? xaBeA64OwnBrOwner(iv, ov, dv, po)
+          : null
+      ) : (((al_wrap((j + 1n)) < e) &&
         al_truthy(member(
           head(al_at(xv, al_wrap((j + 1n)))),
           [sym("cmp-i"), sym("cmp-r"), sym("cmn-i"), sym("tst-bm")]
         )) &&
         pairp(xaBeA64EvDstRegs(ins)) &&
-        al_truthy(xaBeA64EvScratchOnlyP(xaBeA64EvDstRegs(ins)))) ? null : (((i >= 0n) && al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) ? al_at(ov, al_at(dv, i)) : ((!(one === null)) ? one : ((al_len(dv) === 0n) ? null : ((al_truthy(longP) && (xaBeA64OwnNthOp(head(ins), iv, dv, 0n, 0n) < 0n)) ? null : al_at(ov, xaBeA64OwnSource(ins, iv, dv, xaBeA64OwnOpCount(xv, j0, j, head(ins), 0n))))))))),
+        al_truthy(xaBeA64EvScratchOnlyP(xaBeA64EvDstRegs(ins)))) ? null : ((al_truthy(member(head(ins), [sym("csel"), sym("csinc"), sym("csinv"), sym("csneg")])) &&
+        al_truthy(xaBeA64OwnAllLblsP(iv, dv, 0n)) &&
+        vecp(po) &&
+        (!(al_truthy(al_at(po, 2n)))) &&
+        (al_at(po, 0n) >= 0n)) ? po : (((i >= 0n) && al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) ? al_at(ov, al_at(dv, i)) : ((!(one === null)) ? one : ((al_len(dv) === 0n) ? null : ((al_truthy(longP) && (xaBeA64OwnNthOp(head(ins), iv, dv, 0n, 0n) < 0n)) ? null : al_at(ov, xaBeA64OwnSource(ins, iv, dv, xaBeA64OwnOpCount(xv, j0, j, head(ins), 0n))))))))))),
       acc
     ), longP);
+  }
+}
+
+/** True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`). */
+function xaBeA64OwnAllLblsP(iv, dv, i) {
+  if ((i >= al_len(dv))) {
+    return true;
+  } else if ((!(al_eq(head(al_at(iv, al_at(dv, i))), sym("lbl"))))) {
+    return null;
+  } else {
+    return xaBeA64OwnAllLblsP(iv, dv, al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
+ * sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+ */
+function xaBeA64OwnBrOwner(iv, ov, dv, po) {
+  const pblk = ((vecp(po) && (!(al_truthy(al_at(po, 2n)))) && (al_at(po, 0n) >= 0n)) ? al_at(po, 0n) : -1n);
+  const same = ((pblk >= 0n) ? xaBeA64OwnLastBrBlk(iv, ov, dv, al_len(dv), pblk) : null);
+  if ((!(same === null))) {
+    return same;
+  } else {
+    return xaBeA64OwnUniqBr(iv, ov, dv, 0n, al_len(dv), null);
+  }
+}
+
+/** Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil. */
+function xaBeA64OwnLastBrBlk(iv, ov, dv, e, blk) {
+  if ((e <= 0n)) {
+    return null;
+  } else {
+    const k = al_at(dv, al_wrap((e - 1n)));
+    const o = al_at(ov, k);
+    if ((al_truthy(xaBeA64EvBrP(al_at(iv, k))) &&
+      vecp(o) &&
+      (!(al_truthy(al_at(o, 2n)))) &&
+      (al_at(o, 0n) === blk))) {
+      return o;
+    } else {
+      return xaBeA64OwnLastBrBlk(iv, ov, dv, al_wrap((e - 1n)), blk);
+    }
+  }
+}
+
+/** Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil. */
+function xaBeA64OwnUniqBr(iv, ov, dv, i, n, best) {
+  if ((i >= n)) {
+    return best;
+  } else {
+    const k = al_at(dv, i);
+    const o = al_at(ov, k);
+    if ((al_truthy(xaBeA64EvBrP(al_at(iv, k))) &&
+      vecp(o) &&
+      (!(al_truthy(al_at(o, 2n)))) &&
+      (al_at(o, 0n) >= 0n))) {
+      if (((best === null) || (al_at(o, 0n) === al_at(best, 0n)))) {
+        return xaBeA64OwnUniqBr(iv, ov, dv, al_wrap((i + 1n)), n, o);
+      } else {
+        return null;
+      }
+    } else {
+      return xaBeA64OwnUniqBr(iv, ov, dv, al_wrap((i + 1n)), n, best);
+    }
   }
 }
 
