@@ -1,0 +1,56 @@
+;;; audio_rt.emit_common -- Pure shared backend helpers for audio_rt emitters (C11, Wasm32, and future kits).
+;;; Centralizes exact IEEE-754 sentinel bit constants, scheduler step counting, `ResetInit` lookup, and
+;;; bit-exact run-length detection for compact `init` / bank-reset fill loops. Pure.
+(module audio_rt.emit_common
+  (export
+    F32-QNAN-BITS F64-QNAN-BITS F32-FLUSH-BITS F64-FLUSH-BITS F32-MAX-BITS F64-MAX-BITS
+    cnt-step-kind find-reset-init reset-val-bits count-reset-run)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+
+  ;; Exact canonical binary32 quiet NaN bit pattern (`0x7FC00000`).
+  (def F32-QNAN-BITS () -> i64 (fe/f32-bits (fe/nan-c)))
+
+  ;; Exact canonical binary64 quiet NaN bit pattern (`0x7FF8000000000000`).
+  (def F64-QNAN-BITS () -> int (fe/f64-bits-u (fe/nan-c)))
+
+  ;; Exact binary32 flush threshold `2^-100 = (127 - 100) << 23 = 0x0D800000`.
+  (def F32-FLUSH-BITS () -> i64 (fxshl 27 23))
+
+  ;; Exact binary64 flush threshold `2^-100 = (1023 - 100) * 2^52 = 0x39B0000000000000`.
+  (def F64-FLUSH-BITS () -> int (* 923 4503599627370496))
+
+  ;; Exact maximum finite binary32 bit pattern (`FLT_MAX = 0x7F7FFFFF`).
+  (def F32-MAX-BITS () -> i64 (fe/f32-bits (fe/f32-max)))
+
+  ;; Exact maximum finite binary64 bit pattern (`DBL_MAX = 0x7FEFFFFFFFFFFFFF`).
+  (def F64-MAX-BITS () -> int (fe/f64-bits-u (fe/f64-max)))
+
+  ;; Count `SKBlock` (`is-blk = t`) or `SKControl` (`is-blk = nil`) steps in `sts`.
+  (def cnt-step-kind ((sts (list ir/Step)) (is-blk bool) (acc i64)) -> i64
+    (if (null sts) acc
+      (cnt-step-kind (cdr sts) is-blk
+                     (match (ir/step-kind (car sts))
+                       ((ir/SKBlock _) (if is-blk (fx+ acc 1) acc))
+                       ((ir/SKControl _) (if is-blk acc (fx+ acc 1)))
+                       (_ acc)))))
+
+  ;; Lookup `ResetInit` entry for region `rn`, or nil when absent.
+  (def find-reset-init ((rs (list sc/ResetInit)) (rn str)) -> (? sc/ResetInit)
+    (cond ((null rs) nil) ((equal (sc/resetinit-region (car rs)) rn) (car rs)) (t (find-reset-init (cdr rs) rn))))
+
+  ;; Exact raw bit payload of reset element `v` for `el` (used for bit-exact run-length grouping and zero-skip).
+  (def reset-val-bits ((el ir/Elem) (v ev/Val)) -> int
+    (match el
+      ((ir/EF32) (match v ((ev/VF x) (fe/f32-bits x)) (_ 0)))
+      ((ir/EF64) (match v ((ev/VF x) (fe/f64-bits-u x)) (_ 0)))
+      (_ (match v ((ev/VI x) x) (_ 0)))))
+
+  ;; Count consecutive leading elements in `vs` whose `reset-val-bits` equals `bits`, returning `(count . rest)`.
+  (def count-reset-run ((el ir/Elem) (bits int) (vs (list ev/Val)) (n i64)) -> (pair i64 (list ev/Val))
+    (if (and (not (null vs)) (= (reset-val-bits el (car vs)) bits))
+      (count-reset-run el bits (cdr vs) (fx+ n 1))
+      (cons n vs))))
