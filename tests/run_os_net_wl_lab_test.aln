@@ -1,0 +1,89 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_lab_test.aln -- E2E Wasm32 Wireless Lab & Showcase GIF verification gate.
+;;; Compiles examples/alien_os/wireless_lab/wireless_lab_wasm.aln into an isolated temp dir as a
+;;; zero-import Wasm32 module (--wasm-compact --wasm-strip), executes all 5 interactive scenarios,
+;;; sticky one-way RFKILL across all 4 radio families + re-init refusal via Node, and verifies
+;;; byte-fresh docs/assets/alien-os-wireless-showcase.gif via render_showcase_gif.aln --check.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print failure diagnostic and return nil when cond-p is false.
+(def- chk ((cond-p bool) (msg str) (acc bool)) -> bool !io
+  (if cond-p
+    acc
+    (progn (print (cat "[FAIL] run_os_net_wl_lab_test: " msg "\n")) nil)))
+
+;; Build and verify the zero-import Wasm32 Wireless Lab inside an isolated temp dir.
+;; Returns (ok . skipped-node).
+(def- run-wasm-e2e ((root str)) -> (pair bool bool) (!io !fs-ro !fs !exec)
+  (let* ((tmpdir (sh/mktemp-dir "alien_wl_lab"))
+         (wasm-out (sh/path-join tmpdir "alien_os_wireless_lab.wasm"))
+         (src (sh/path-join root "examples/alien_os/wireless_lab/wireless_lab_wasm.aln"))
+         (b-res (sh/exec-cmd (list (sh/path-join root "build/alien")
+                                   "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip"
+                                   "--lib-dir" (sh/path-join root "lib")
+                                   "--file" src "--out-obj" wasm-out) nil))
+         (b-ok (fx= (at b-res 0) 0))
+         (ok (chk b-ok (cat "wasm32 compile failed: " (at b-res 2)) t))
+         (res-pair
+           (if (not ok)
+             (cons nil nil)
+             (let* ((raw-sz (len (read-file wasm-out)))
+                    (ok1 (chk (and (fx> raw-sz 1000) (fx<= raw-sz 600000))
+                              (cat "wasm32 size out of expected bounds: " (str raw-sz)) ok))
+                    (node-bin (sh/which "node")))
+               (if (null node-bin)
+                 (progn
+                   (print "[SKIP] run_os_net_wl_lab_test: node not found for Wasm32 execution\n")
+                   (cons ok1 t))
+                 (let* ((js (cat "import fs from 'node:fs';"
+                                 "import { loadWirelessLab } from './examples/alien_os/wireless_lab/web/wireless_lab.mjs';"
+                                 "const bytes = fs.readFileSync('" wasm-out "');"
+                                 "const mod = await WebAssembly.compile(bytes);"
+                                 "const imps = WebAssembly.Module.imports(mod);"
+                                 "if (imps.length !== 0) { console.error('non-zero imports:', imps.length); process.exit(1); }"
+                                 "const lab = await loadWirelessLab(bytes);"
+                                 "for (let id = 0; id <= 3; id++) {"
+                                 "  const r = lab.runScenario(id);"
+                                 "  if (r.ok !== 1 || !r.report.pass || r.latched) { console.error('scen fail', id, r); process.exit(1); }"
+                                 "}"
+                                 "const rf = lab.pullRfkill();"
+                                 "if (rf.ok !== 1 || !rf.latched || !rf.report.pass) { console.error('rfkill fail', rf); process.exit(1); }"
+                                 "if (lab.init() !== 0 || !lab.isLatched()) { console.error('re-init cleared rfkill!'); process.exit(1); }"
+                                 "for (let id = 0; id <= 3; id++) {"
+                                 "  const after = lab.runScenario(id);"
+                                 "  if (!after.latched || after.ok !== 1 || after.report.rfkill !== 1 || !after.report.pass) {"
+                                 "    console.error('sticky rfkill fail', id, after); process.exit(1);"
+                                 "  }"
+                                 "}"
+                                 "console.log('WASM_E2E_OK imports=0 raw_bytes=' + bytes.length);"))
+                        (n-res (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) nil))
+                        (n-ok (and (fx= (at n-res 0) 0)
+                                   (s/contains (at n-res 1) "WASM_E2E_OK"))))
+                   (if n-ok (print (at n-res 1)) nil)
+                   (cons (chk n-ok (cat "node Wasm32 E2E failed: " (at n-res 2)) ok1) nil)))))))
+    (progn
+      (sh/rm-rf tmpdir)
+      res-pair)))
+
+;; Entry point running isolated Wasm32 build/E2E + byte-fresh showcase GIF --check gate.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (wp (run-wasm-e2e root))
+         (ok1 (car wp))
+         (skipped (cdr wp))
+         (g-res (sh/exec-cmd (list (sh/path-join root "build/alien-run")
+                                   "--lib-dir" (sh/path-join root "lib")
+                                   (sh/path-join root "examples/alien_os/wireless_lab/render_showcase_gif.aln")
+                                   "--check") nil))
+         (g-ok (fx= (at g-res 0) 0))
+         (ok2 (chk g-ok (cat "render_showcase_gif --check failed: " (at g-res 2)) ok1)))
+    (if g-ok (print (at g-res 1)) nil)
+    (cond
+      ((not ok2) 1)
+      (skipped
+       (progn (print "[PASSED-WITH-SKIPS] run_os_net_wl_lab_test: Wasm32 compiled & GIF fresh (node skipped)\n") 0))
+      (t
+       (progn (print "[PASS] run_os_net_wl_lab_test: zero-import Wasm32 lab + byte-fresh 640x400 showcase GIF OK\n") 0)))))

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AlienOS Wireless Networking Lab (Wasm32)</title>
+  <style>
+    :root { --bg:#0d1117; --card:#161b22; --bd:#30363d; --fg:#e6edf3; --muted:#8b949e; --teal:#2dd4bf; --blue:#38bdf8; --red:#f87171; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100dvh; background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,sans-serif; padding:12px env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+    .wrap { max-width:720px; margin:0 auto; }
+    .strip { display:flex; justify-content:space-between; align-items:center; background:#111827; border:1px solid var(--bd); border-radius:10px; padding:10px 14px; margin-bottom:12px; gap:8px; flex-wrap:wrap; }
+    .pill { font-size:12px; font-weight:700; padding:4px 10px; border-radius:999px; background:#0f2e2b; color:var(--teal); border:1px solid #115e59; }
+    .pill.dead { background:#3b1116; color:var(--red); border-color:#7f1d1d; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:8px; margin-bottom:12px; }
+    button { cursor:pointer; border:1px solid var(--bd); background:var(--card); color:var(--fg); border-radius:10px; padding:12px 10px; font-weight:700; font-size:14px; min-height:48px; }
+    button:hover { border-color:var(--blue); }
+    button.rfkill { background:#3b1116; border-color:#991b1b; color:#fecaca; }
+    pre { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; overflow-x:auto; font-size:13px; line-height:1.45; margin:0; }
+    .meta { color:var(--muted); font-size:13px; margin:0 0 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="strip">
+      <strong>AlienOS Wireless Lab (Zero-Import Wasm32)</strong>
+      <span id="rf-pill" class="pill">RFKILL: OPEN (ACTIVE)</span>
+    </div>
+    <p class="meta">Runs pure <code>--caps none</code> AlienOS Wireless v3 modules (WPA3-SAE-H2E/OWE, BLE 5.x LESC/GATT, 802.15.4/6LoWPAN, WWAN MBIM NTB32) inside Wasm32.</p>
+    <div class="grid">
+      <button data-scen="0">1. Wi-Fi WPA3 / OWE</button>
+      <button data-scen="1">2. BLE 5.x LESC / 0x12</button>
+      <button data-scen="2">3. 802.15.4 6LoWPAN</button>
+      <button data-scen="3">4. WWAN MBIM NTB32</button>
+      <button id="btn-rfkill" class="rfkill">Pull One-Way RFKILL</button>
+    </div>
+    <pre id="out">Loading alien_os_wireless_lab.wasm ...</pre>
+  </div>
+  <script type="module" src="./wireless_lab.mjs"></script>
+</body>
+</html>
