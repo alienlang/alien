@@ -261,20 +261,15 @@
 
   ;; Push a little-endian unsigned 16-bit integer into a unique strbuf.
   (def- sb-u16 ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((sb1 !strbuf) (strbuf-push-byte! sb (fxand v 255))))
-      (strbuf-push-byte! sb1 (fxand (fxshr v 8) 255))))
+    (strbuf-push-u16! sb v))
 
   ;; Push a little-endian 32-bit integer into a unique strbuf.
   (def- sb-u32 ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
-           ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxand (fxshr v 8) 255)))
-           ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxand (fxshr v 16) 255))))
-      (strbuf-push-byte! sb3 (fxand (fxshr v 24) 255))))
+    (strbuf-push-u32! sb v))
 
   ;; Push a little-endian signed 64-bit integer into a unique strbuf.
   (def- sb-i64 ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((sb1 !strbuf) (sb-u32 sb (fxand v 4294967295))))
-      (sb-u32 sb1 (fxand (fxshr v 32) 4294967295))))
+    (strbuf-push-u64! sb v))
 
   ;; True iff an earlier presentation entry in prev already uses screen id sid or root node id rid.
   (def- bp-pres-dup? ((prev (list BpPresentEntry)) (sid i64) (rid i64)) -> bool
