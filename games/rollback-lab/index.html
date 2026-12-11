@@ -29,6 +29,7 @@
     <select class="pill" id="game-select" aria-label="Select game">
       <option value="plasma_rift">Plasma Rift (2D)</option>
       <option value="hyperion_3d">Hyperion 3D</option>
+      <option value="aether_drift_3d">Aether Drift 3D</option>
     </select>
     <span class="ag-pill rb-hash-ok" id="sync-pill">BIT-EXACT</span>
   </header>
@@ -154,7 +155,7 @@
       linkAB.lossPct = p; linkBA.lossPct = p;
       lossVal.textContent = `${p}%`;
     });
-    const ALLOWED_GAMES = new Set(['plasma_rift', 'hyperion_3d']);
+    const ALLOWED_GAMES = new Set(['plasma_rift', 'hyperion_3d', 'aether_drift_3d']);
     document.getElementById('btn-spike').addEventListener('click', () => { burstTicks = 24; });
     document.getElementById('btn-p2p-toggle').addEventListener('click', () => { p2pCard.hidden = !p2pCard.hidden; });
     document.getElementById('btn-offer').addEventListener('click', async () => {

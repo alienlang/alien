@@ -20,6 +20,10 @@
     .st-m { background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; padding: 6px 8px; }
     .st-m b { display: block; color: #38bdf8; font-size: 13px; margin-top: 2px; }
     .st-spark { width: 100%; height: 48px; display: block; margin-top: 8px; background: #030710; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.2); }
+    .st-sliders { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 8px; }
+    @media (min-width: 520px) { .st-sliders { grid-template-columns: 1fr 1fr; } }
+    .st-sl { background: rgba(15, 23, 42, 0.78); border: 1px solid rgba(56, 189, 248, 0.22); border-radius: 8px; padding: 6px 8px; font: 600 11px/1.3 ui-monospace, monospace; color: #cbd5e1; }
+    .st-sl input { width: 100%; accent-color: #34d399; margin-top: 4px; }
     .st-log { margin-top: 8px; max-height: 110px; overflow: auto; font: 500 11px/1.4 ui-monospace, monospace; color: #cbd5e1; background: rgba(4, 9, 18, 0.85); border-radius: 8px; padding: 6px 8px; border: 1px solid rgba(148, 163, 184, 0.16); }
     .st-ok { color: #34d399; }
     .st-warn { color: #fbbf24; }
@@ -46,6 +50,7 @@
       <select id="game-select" class="pill" aria-label="Select Game">
         <option value="plasma_rift">Plasma Rift (2D HDR)</option>
         <option value="hyperion_3d">Hyperion 3D v2</option>
+        <option value="aether_drift_3d">Aether Drift 3D</option>
         <option value="saucer_breaker">Saucer Breaker</option>
         <option value="nebula_drop">Nebula Drop</option>
         <option value="swarm_gliese">Swarm of Gliese</option>
@@ -54,6 +59,7 @@
       </select>
       <button id="btn-apply" class="ag-pill" style="background:rgba(16,185,129,0.22);border-color:#34d399;">Hot-Reload .aln</button>
       <button id="btn-chaos" class="ag-pill">Chaos Director: OFF</button>
+      <button id="btn-synth" class="ag-pill">Audio Synth: OFF</button>
       <button id="btn-share" class="ag-pill">Copy ?agmp= Link</button>
       <button id="btn-reset" class="ag-pill">Reset Gen 0</button>
       <span id="status-pill" class="ag-pill">BOOTING</span>
@@ -77,9 +83,11 @@
           <div class="st-m">Active Gen<b id="m-gen">0</b></div>
           <div class="st-m">Compile (ms)<b id="m-ms">0.00</b></div>
           <div class="st-m">Wasm Bytes<b id="m-bytes">0 B</b></div>
-          <div class="st-m">Probation<b id="m-prob">STABLE</b></div>
+          <div class="st-m">Frame Pacing<b id="m-prob">60 FPS</b></div>
         </div>
 
+        <div id="auto-sliders" class="st-sliders" aria-label="Auto-parsed .aln parameter sliders"></div>
+        <div class="st-row" style="margin-top:8px;" id="synth-bar"></div>
         <canvas id="spark-canvas" class="st-spark" width="480" height="48"></canvas>
         <div id="studio-log" class="st-log" role="log" aria-live="polite"></div>
       </div>
@@ -88,13 +96,21 @@
 
   <script type="module">
     import {
-      AlienGameHost, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation
+      AlienGameHost, FramePacer, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation
     } from '../assets/alien_game_host.mjs';
+    import { AlienAudioRtEngine } from '../assets/game_audio.mjs';
 
     const ALLOWED_GAMES = new Set([
-      'plasma_rift', 'hyperion_3d', 'saucer_breaker', 'nebula_drop',
+      'plasma_rift', 'hyperion_3d', 'aether_drift_3d', 'saucer_breaker', 'nebula_drop',
       'swarm_gliese', 'kepler_dash', 'titan_defense'
     ]);
+
+    const SYNTH_PATCHES = [
+      { name: 'Cyber Arp 132', bpm: 132, cutoff: 0.56, resonance: 0.52, transpose: 0, subGain: 0.26 },
+      { name: 'Acid 168', bpm: 168, cutoff: 0.84, resonance: 0.82, transpose: 5, subGain: 0.34 },
+      { name: 'Deep Nebula 96', bpm: 96, cutoff: 0.32, resonance: 0.35, transpose: -5, subGain: 0.30 },
+      { name: 'Hyper Warp 192', bpm: 192, cutoff: 0.90, resonance: 0.72, transpose: 7, subGain: 0.38 },
+    ];
 
     const PRESETS = [
       {
@@ -122,15 +138,108 @@
     const codeEditor = document.getElementById('code-editor');
     const btnApply = document.getElementById('btn-apply');
     const btnChaos = document.getElementById('btn-chaos');
+    const btnSynth = document.getElementById('btn-synth');
     const btnShare = document.getElementById('btn-share');
     const btnReset = document.getElementById('btn-reset');
     const statusPill = document.getElementById('status-pill');
     const presetBar = document.getElementById('preset-bar');
+    const autoSliders = document.getElementById('auto-sliders');
+    const synthBar = document.getElementById('synth-bar');
     const logEl = document.getElementById('studio-log');
     const mGen = document.getElementById('m-gen');
     const mMs = document.getElementById('m-ms');
     const mBytes = document.getElementById('m-bytes');
     const mProb = document.getElementById('m-prob');
+
+    const pacer = new FramePacer(120);
+    const audio = new AlienAudioRtEngine();
+    audio.muted = true;
+    let audioLoaded = false, audioLoadP = null;
+    async function ensureAudioRt() {
+      audio.unlock();
+      if (audioLoaded || audio.muted) return;
+      if (audioLoadP) return audioLoadP;
+      audioLoadP = (async () => {
+        try {
+          const res = await fetch('../assets/adsp_game_sfx.unshared.wasm');
+          if (res.ok) {
+            await audio.loadWasm(new Uint8Array(await res.arrayBuffer()));
+            audioLoaded = true;
+          }
+        } catch (_) {}
+      })().finally(() => { audioLoadP = null; });
+      return audioLoadP;
+    }
+
+    function rebuildAutoSliders() {
+      while (autoSliders.firstChild) autoSliders.removeChild(autoSliders.firstChild);
+      const src = codeEditor.value;
+      const re = /\(set-param\s+(\d+)\s+(-?\d+(?:\.\d+)?)\)/g;
+      const seenSlots = new Set();
+      let m, count = 0;
+      while ((m = re.exec(src)) !== null && count < 6) {
+        const rawSlot = m[1];
+        const slot = Number(rawSlot), val = Number(m[2]);
+        if (!Number.isSafeInteger(slot) || slot < 0 || slot >= 64 || !Number.isFinite(val) || Math.abs(val) > 1e6) continue;
+        if (seenSlots.has(rawSlot)) continue;
+        seenSlots.add(rawSlot);
+        count++;
+        const hi = Math.max(Math.abs(val) * 2.5, 4.0);
+        const lo = val < 0 ? val * 2.5 : 0;
+        const wrap = document.createElement('label');
+        wrap.className = 'st-sl';
+        const lbl = document.createElement('span');
+        lbl.textContent = `param[${slot}] = ${val.toFixed(2)}`;
+        const inp = document.createElement('input');
+        inp.type = 'range';
+        inp.min = String(lo);
+        inp.max = String(hi);
+        inp.step = String(hi > 20 ? 1 : 0.05);
+        inp.value = String(val);
+        let debounceT = 0;
+        inp.addEventListener('input', () => {
+          const nv = Number(inp.value);
+          lbl.textContent = `param[${slot}] = ${nv.toFixed(2)}`;
+          codeEditor.value = codeEditor.value.replace(
+            new RegExp(`\\(set-param\\s+${rawSlot}\\s+-?\\d+(?:\\.\\d+)?\\)`, 'g'),
+            `(set-param ${rawSlot} ${nv.toFixed(2)})`
+          );
+          clearTimeout(debounceT);
+          debounceT = setTimeout(() => { compileAndApply(codeEditor.value, `Slider[${slot}]`).catch(() => {}); }, 45);
+        });
+        wrap.appendChild(lbl);
+        wrap.appendChild(inp);
+        autoSliders.appendChild(wrap);
+      }
+    }
+
+    for (const sp of SYNTH_PATCHES) {
+      const b = document.createElement('button');
+      b.className = 'ag-pill';
+      b.textContent = `Synth: ${sp.name}`;
+      b.addEventListener('click', async () => {
+        if (audio.muted) {
+          audio.muted = false;
+          audio.setMusicEnabled(true);
+          btnSynth.textContent = 'Audio Synth: ON';
+          await ensureAudioRt();
+        }
+        audio.setSynthPatch(sp);
+        addLog(`Live AudioWorklet patch -> ${sp.name} (${sp.bpm} BPM, cutoff ${sp.cutoff})`, 'st-ok');
+      });
+      synthBar.appendChild(b);
+    }
+
+    btnSynth.addEventListener('click', async () => {
+      audio.muted = !audio.muted;
+      audio.setMusicEnabled(!audio.muted);
+      btnSynth.textContent = audio.muted ? 'Audio Synth: OFF' : 'Audio Synth: ON';
+      if (!audio.muted) {
+        await ensureAudioRt();
+        audio.setSynthPatch(SYNTH_PATCHES[0]);
+        addLog('AudioWorklet synth64 live off-thread synthwave enabled', 'st-ok');
+      }
+    });
 
     const host = new AlienGameHost({ canvas, seed: 20261211, virtualW: 360, virtualH: 560, bloom: true, bloomStrength: 0.85 });
     host.audio.muted = true;
@@ -238,6 +347,7 @@
       b.textContent = p.name;
       b.addEventListener('click', () => {
         codeEditor.value = p.src;
+        rebuildAutoSliders();
         compileAndApply(p.src, p.name);
       });
       presetBar.appendChild(b);
@@ -295,13 +405,17 @@
     gameSelect.value = initGame;
     const sharedSrc = decodeAgmpFromLocation(location.search);
     codeEditor.value = sharedSrc || PRESETS[0].src;
+    codeEditor.addEventListener('change', rebuildAutoSliders);
+    rebuildAutoSliders();
 
     let stepBusy = false;
-    async function rafLoop() {
+    async function rafLoop(now) {
+      pacer.tick(now || performance.now());
       try {
         if (!stepBusy && host.ex) {
           stepBusy = true;
           tickNum++;
+          if ((tickNum % 30) === 0) mProb.textContent = pacer.formatBadge();
           const aginObj = {
             keysDown: ptrDown ? 16 : ((tickNum % 80) < 40 ? 8 : 4),
             keysPressed: (tickNum % 25) === 0 ? 16 : 0,
@@ -320,10 +434,9 @@
           const res = await host.stepAndRender(aginObj, 16667, pendingAgov);
           if (res) {
             host.render(res);
-            const g = res.activeMutatorGen || 0;
+            if (!audio.muted) audio.dispatchAgdl(res);
+            const g = res.mutatorGen || 0;
             mGen.textContent = String(g);
-            if (g > 0) mProb.textContent = 'COMMITTED';
-            else mProb.textContent = mutActive ? 'APPLYING' : 'STABLE';
           }
           if (chaosOn) {
             chaosTimer++;
