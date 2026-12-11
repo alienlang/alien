@@ -3100,10 +3100,25 @@ def xa_air_rt_w1r5_fdct_routine():
                                 [[sym("fl"), sym("i64"), [sym("call"), "rt_w1f_media_hw_flags"]]],
                                 [
                                     sym("if"),
-                                    [sym("!="), [sym("and"), sym("fl"), 12], 0],
                                     [
-                                        sym("let"),
+                                        sym("and"),
+                                        [sym("!="), [sym("and"), sym("fl"), 12], 0],
+                                        [sym(">="), sym("coff"), 0],
+                                        [sym("<"), sym("coff"), 4294967296]
+                                    ],
+                                    [
+                                        sym("let*"),
                                         [
+                                            [
+                                                sym("coff_m"),
+                                                sym("i64"),
+                                                [
+                                                    sym("if"),
+                                                    [sym("!="), [sym("and"), sym("fl"), 8], 0],
+                                                    [sym("or"), sym("coff"), 4294967296],
+                                                    sym("coff")
+                                                ]
+                                            ],
                                             [
                                                 sym("hd"),
                                                 sym("i64"),
@@ -3111,7 +3126,7 @@ def xa_air_rt_w1r5_fdct_routine():
                                                     sym("call"),
                                                     "rt_r5_fdct8x8_hw",
                                                     sym("wsp"),
-                                                    sym("coff"),
+                                                    sym("coff_m"),
                                                     sym("sp"),
                                                     sym("stride"),
                                                     sym("qp"),
