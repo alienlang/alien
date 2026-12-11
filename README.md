@@ -41,7 +41,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>695x-14,590x</strong> faster graph compilation vs <code>torch.compile</code>, <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B &amp; <strong>3.95x-4.62x</strong> faster 235B MoE cold start vs vLLM/SGLang (<strong>#1</strong> on 37/38 live HTTP/SSE metrics per model, <strong>1.44x-2.97x</strong> faster <code>C=32</code> TTFT p50 &amp; <strong>11.0x-25.5x</strong> lower stall), <strong>352</strong> Lean proofs.
+      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>695x-14,590x</strong> faster graph compilation vs <code>torch.compile</code>, <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B &amp; <strong>3.95x-4.62x</strong> faster 235B MoE cold start vs vLLM/SGLang (<strong>#1</strong> on 37/38 live HTTP/SSE metrics per model, <strong>1.44x-2.97x</strong> faster <code>C=32</code> TTFT p50 &amp; <strong>11.0x-25.5x</strong> lower stall), <strong>466</strong> Lean proofs.
     </td>
   </tr>
   <tr>
@@ -269,7 +269,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 304 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 305 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU LLM & frontier FP4 inference (A100-80GB, full numerical parity):**
   - **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast` across BF16, FP32, W8A16, and W4A16
@@ -312,7 +312,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **2.79x** faster GPT-2 decode on CPU
 - **Pure models to PTX, Metal & Vulkan + machine-checked safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **1,380** direct zero-spill PTX kernels
-  - **352** Lean 4 GPU/ML proofs (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
+  - **466** Lean 4 GPU/ML proofs (**209** extracted + **257** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -1155,7 +1155,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct x86-64 AVX2/FMA & Win64 COFF, direct AArch64 NEON, Wasm32 SIMD128, WebRTC-parity voice stack (**7.05x** faster than WebRTC 1.3 AEC3), pure-Alien RFC 6716 Opus codec, `237` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
 - **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `33.8 KiB` gz9 live compiler (`1.79 ms` p50 hot-reload), `26.6x` smaller Wasm than Go, `105` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 97 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), CSS V18 gradients/shadows/circular `border-radius`/animations, bounded Unicode 15.1 BiDi/RTL, ES6 + Event Loop JS-DOM, native `acr_tls` `wss://`/SSE, exact-host WebAuthn & Ed25519 COSE `UV=1` fixture, `419 KiB` cold Wasm32 + `64 MiB` image sandbox, and 850 Lean proofs.
-- **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
+- **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 466 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
 
