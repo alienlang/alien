@@ -104,41 +104,50 @@
                 (and (not (lex/blank? (byte s (fx+ j 1)))) (not (lex/blank? (byte s (fx- p 2))))))))
       ((SegDesc _) nil)))
 
+  ;; Worklist item for iterative constant-expression checking (O(1) Wasm32 call stack up to max-depth).
+  (data (ConstWork a)
+    (CwExpr (e (JpExpr a)))
+    (CwArg (arg (JpArg a))))
+
+  ;; Prepends expressions onto worklist stk.
+  (def- (push-cw-exprs a) ((xs (list (JpExpr a))) (stk (list (ConstWork a)))) -> (list (ConstWork a))
+    (if (null xs) stk (push-cw-exprs (cdr xs) (cons (CwExpr (car xs)) stk))))
+
+  ;; Prepends function arguments onto worklist stk.
+  (def- (push-cw-args a) ((xs (list (JpArg a))) (stk (list (ConstWork a)))) -> (list (ConstWork a))
+    (if (null xs) stk (push-cw-args (cdr xs) (cons (CwArg (car xs)) stk))))
+
+  ;; Drains the constant-expression worklist iteratively without call-stack recursion.
+  (def- (const-work a) ((stk (list (ConstWork a)))) -> bool
+    (if (null stk)
+      t
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((CwExpr e)
+           (match e
+             ((ExOr xs) (const-work (push-cw-exprs xs rest)))
+             ((ExAnd xs) (const-work (push-cw-exprs xs rest)))
+             ((ExNot x) (const-work (cons (CwExpr x) rest)))
+             ((ExExists _) nil)
+             ((ExFn _) nil)
+             ((ExCmp _ l r)
+              (match l
+                ((CmpQuery _) nil)
+                (_ (match r
+                     ((CmpQuery _) nil)
+                     (_ (let* ((s1 (match l ((CmpFn f) (push-cw-args (jpfn-args f) rest)) (_ rest)))
+                               (s2 (match r ((CmpFn f) (push-cw-args (jpfn-args f) s1)) (_ s1))))
+                          (const-work s2)))))))))
+          ((CwArg arg)
+           (match arg
+             ((ArgLit _) (const-work rest))
+             ((ArgQuery _) nil)
+             ((ArgFn f) (const-work (push-cw-args (jpfn-args f) rest)))
+             ((ArgLogic x) (const-work (cons (CwExpr x) rest)))))))))
+
   ;; True when e reads no query.
   (def- (const-expr? a) ((e (JpExpr a))) -> bool
-    (match e
-      ((ExOr xs) (all-const? xs))
-      ((ExAnd xs) (all-const? xs))
-      ((ExNot x) (const-expr? x))
-      ((ExExists _) nil)
-      ((ExFn _) nil)
-      ((ExCmp _ l r) (and (const-cmp? l) (const-cmp? r)))))
-
-  ;; True when every expression in xs reads no query.
-  (def- (all-const? a) ((xs (list (JpExpr a)))) -> bool
-    (cond
-      ((null xs) t)
-      ((const-expr? (car xs)) (all-const? (cdr xs)))
-      (t nil)))
-
-  ;; True when a comparison operand reads no query.
-  (def- (const-cmp? a) ((c (JpCmp a))) -> bool
-    (match c
-      ((CmpLit _) t)
-      ((CmpQuery _) nil)
-      ((CmpFn f) (const-args? (jpfn-args f)))))
-
-  ;; True when no function argument reads a query.
-  (def- (const-args? a) ((as (list (JpArg a)))) -> bool
-    (cond
-      ((null as) t)
-      ((match (car as)
-         ((ArgLit _) t)
-         ((ArgQuery _) nil)
-         ((ArgFn f) (const-args? (jpfn-args f)))
-         ((ArgLogic x) (const-expr? x)))
-       (const-args? (cdr as)))
-      (t nil)))
+    (const-work (list (CwExpr e))))
 
   ;; Checks a primary used as a test expression: queries test existence; literals and value calls must be compared.
   (def- (prim-test a) ((pr (Prim a)) (at-pos i64)) -> (lex/Pr (JpExpr a))

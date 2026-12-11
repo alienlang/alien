@@ -597,26 +597,27 @@
       (if (and (fx< s0 n) (fx= (byte p s0) 93))
         (let ((txt (emit (if neg (all-set) nil))))
           (ecma-loop p (fx+ s0 1) n (strbuf-push-str! out txt)))
-        (match (class-ranges p s0 n nil)
+        (match (class-ranges p s0 n nil 4096)
           ((res/Err e) (res/Err e))
           ((res/Ok r)
            (let* ((rs (norm (cdr r)))
                   (txt (emit (if neg (negate rs 0 nil) rs))))
              (ecma-loop p (car r) n (strbuf-push-str! out txt))))))))
 
-  ;; Parses class members from i to the closing "]": (end . ranges), unsorted.
-  (def- class-ranges ((p str) (i i64) (n i64) (acc Ranges)) -> (res/Result (pair i64 Ranges) str)
+  ;; Parses class members from i to the closing "]": (end . ranges), unsorted, bounded by rem ranges to prevent DoS.
+  (def- class-ranges ((p str) (i i64) (n i64) (acc Ranges) (rem i64)) -> (res/Result (pair i64 Ranges) str)
     (cond
+      ((fx<= rem 0) (res/Err "regex: character class exceeds range budget"))
       ((fx>= i n) (res/Err "regex: unterminated character class"))
       ((fx= (byte p i) 93) (res/Ok (cons (fx+ i 1) acc)))
       (t
        (match (class-atom p i n)
          ((res/Err e) (res/Err e))
-         ((res/Ok r) (class-range p (car r) n (cdr r) acc))))))
+         ((res/Ok r) (class-range p (car r) n (cdr r) acc rem))))))
 
   ;; After the member a ending at j: the range a-b when "-" and another member follow ("-" is literal when either end
   ;; is a class escape, as ECMA-262 Annex B reads [\d-z]), else a alone.
-  (def- class-range ((p str) (j i64) (n i64) (a CAtom) (acc Ranges)) -> (res/Result (pair i64 Ranges) str)
+  (def- class-range ((p str) (j i64) (n i64) (a CAtom) (acc Ranges) (rem i64)) -> (res/Result (pair i64 Ranges) str)
     (if (and (fx< (fx+ j 1) n) (fx= (byte p j) 45) (not (fx= (byte p (fx+ j 1)) 93)))
       (match (class-atom p (fx+ j 1) n)
         ((res/Err e) (res/Err e))
@@ -627,10 +628,13 @@
               ((APoint hi)
                (if (fx> lo hi)
                  (res/Err "regex: character class range out of order")
-                 (class-ranges p (car r) n (cons (cons lo hi) acc))))
-              ((ASet rs) (class-ranges p (car r) n (append rs (cons (cons 45 45) (cons (cons lo lo) acc)))))))
-           ((ASet rs) (class-ranges p (car r) n (append (atom-ranges (cdr r)) (cons (cons 45 45) (append rs acc))))))))
-      (class-ranges p j n (append (atom-ranges a) acc))))
+                 (class-ranges p (car r) n (cons (cons lo hi) acc) (fx- rem 1))))
+              ((ASet rs) (class-ranges p (car r) n (append rs (cons (cons 45 45) (cons (cons lo lo) acc))) (fx- rem (fx+ (len rs) 2))))))
+           ((ASet rs)
+            (let ((bs (atom-ranges (cdr r))))
+              (class-ranges p (car r) n (append bs (cons (cons 45 45) (append rs acc))) (fx- rem (fx+ (fx+ (len rs) (len bs)) 1))))))))
+      (let ((as (atom-ranges a)))
+        (class-ranges p j n (append as acc) (fx- rem (len as))))))
 
   ;; The ranges of a member.
   (def- atom-ranges ((a CAtom)) -> Ranges
