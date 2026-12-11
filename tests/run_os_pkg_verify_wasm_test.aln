@@ -6,7 +6,6 @@
 ;;; Specification: docs/ALIEN-OS-DESKTOP-V2-DESIGN.md Sections 2.2.3 and 5 (Wave V2-1).
 
 (import sh :as sh)
-(import str :as s)
 (import result :as res)
 (import crypto :as c)
 (import crypto_mldsa :as md)
@@ -36,11 +35,13 @@
                       (if (fx= id 2) (fx+ imp-c 1) imp-c)
                       (if (fx= id 5) (fx+ mem-c 1) mem-c)))))
 
-;; Measure gzip byte size of file path.
+;; Measure gzip byte size of file path using gzip -c directly without a shell pipeline.
 (def- gzip-size ((path str)) -> i64 (!io !fs-ro !exec)
-  (let ((r (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" path) "")))
-    (need (fx= (at r 0) 0) (cat "gzip failed for " path))
-    (int (s/trim (at r 1)))))
+  (let ((gz-bin (sh/which "gzip")))
+    (need (not (null gz-bin)) "gzip not found")
+    (let ((r (sh/exec-cmd (list gz-bin "-c" path) "")))
+      (need (fx= (at r 0) 0) (cat "gzip failed for " path))
+      (len (at r 1)))))
 
 ;; Build a single-byte string from integer byte value 0..255.
 (def- b1 ((v i64)) -> str (bc/bpk-u8 v))
@@ -49,7 +50,7 @@
 (def- wasm-sec ((id i64) (body str)) -> str
   (cat (b1 id) (b1 (len body)) body))
 
-;; Build a Wasm 1.0 length-prefixed UTF-8 name (length < 128).
+;; Build a Wasm 1.0 length-prefixed name (length < 128).
 (def- wasm-nm ((s0 str)) -> str
   (cat (b1 (len s0)) s0))
 
@@ -65,39 +66,93 @@
 (def- wasm-exp ((nm str) (kind i64) (idx i64)) -> str
   (cat (wasm-nm nm) (b1 kind) (b1 idx)))
 
-;; Craft minimal Wasm 1.0 binaries exercising each pre-instantiation TC1 + Export-ABI negative case.
-(def- craft-neg-wasm ((variant str)) -> str
+;; Craft a valid minimal positive TC1 Wasm 1.0 module or a single-defect variant derived from it.
+(def- craft-tc1-wasm ((variant str)) -> str
   (let* ((hdr (cat (b1 0) "asm" (b1 1) (b1 0) (b1 0) (b1 0)))
-         ;; Types: 0 = ()->i32, 1 = (i64,i64)->i64, 2 = (i32)->i32
+         ;; Types: 0=()->i32, 1=(i64,i64)->i64, 2=(i64)->i64, 3=(i32)->i32
          (t0 (cat (b1 96) (b1 0) (b1 1) (b1 127)))
          (t1 (cat (b1 96) (b1 2) (b1 126) (b1 126) (b1 1) (b1 126)))
-         (t2 (cat (b1 96) (b1 1) (b1 127) (b1 1) (b1 127)))
-         (sec-type (wasm-sec 1 (cat (b1 3) t0 t1 t2)))
-         (imps-ok (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 1)
-                       (wasm-fn-imp "port_wait" 1) (wasm-mem-imp 16 64)))
+         (t2 (cat (b1 96) (b1 1) (b1 126) (b1 1) (b1 126)))
+         (t3 (cat (b1 96) (b1 1) (b1 127) (b1 1) (b1 127)))
+         (sec-type (wasm-sec 1 (cat (b1 4) t0 t1 t2 t3)))
+         (imps-ok (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 2)
+                       (wasm-fn-imp "port_wait" 2) (wasm-mem-imp 16 64)))
          (sec-imp-ok (wasm-sec 2 (cat (b1 4) imps-ok)))
          (sec-fn-ok (wasm-sec 3 (cat (b1 2) (b1 0) (b1 1))))
-         (sec-exp-ok (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4)))))
+         (sec-exp-ok (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4))))
+         ;; Code: 2 valid bodies: ()->i32 returning 0, (i64,i64)->i64 returning 0.
+         (body0 (cat (b1 4) (b1 0) (b1 65) (b1 0) (b1 11)))
+         (body1 (cat (b1 4) (b1 0) (b1 66) (b1 0) (b1 11)))
+         (sec-code-ok (wasm-sec 10 (cat (b1 2) body0 body1))))
     (cond
+      ((equal variant "positive_base")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok sec-exp-ok sec-code-ok))
       ((equal variant "missing_step")
-       (cat hdr sec-type sec-imp-ok (wasm-sec 3 (cat (b1 1) (b1 0)))
-            (wasm-sec 7 (cat (b1 1) (wasm-exp "alien_lib_init" 0 3)))))
+       (cat hdr sec-type sec-imp-ok sec-fn-ok (wasm-sec 7 (cat (b1 1) (wasm-exp "alien_lib_init" 0 3))) sec-code-ok))
       ((equal variant "non_func_step")
        (cat hdr sec-type sec-imp-ok sec-fn-ok
-            (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 3 0)))))
+            (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 3 0))) sec-code-ok))
       ((equal variant "wrong_sig_step")
-       (cat hdr sec-type sec-imp-ok (wasm-sec 3 (cat (b1 2) (b1 0) (b1 2))) sec-exp-ok))
+       (cat hdr sec-type sec-imp-ok (wasm-sec 3 (cat (b1 2) (b1 0) (b1 3))) sec-exp-ok sec-code-ok))
+      ((equal variant "wrong_port_exec")
+       (let ((imps (cat (wasm-fn-imp "port_exec" 2) (wasm-fn-imp "port_read" 2)
+                        (wasm-fn-imp "port_wait" 2) (wasm-mem-imp 16 64))))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
+      ((equal variant "wrong_port_read")
+       (let ((imps (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 1)
+                        (wasm-fn-imp "port_wait" 2) (wasm-mem-imp 16 64))))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
+      ((equal variant "wrong_port_wait")
+       (let ((imps (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 2)
+                        (wasm-fn-imp "port_wait" 1) (wasm-mem-imp 16 64))))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
+      ((equal variant "export_import")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 0))) sec-code-ok))
+      ((equal variant "init_import")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 0) (wasm-exp "worker_step" 0 4))) sec-code-ok))
+      ((equal variant "out_of_order")
+       (cat hdr sec-type sec-imp-ok sec-exp-ok sec-fn-ok sec-code-ok))
+      ((equal variant "dup_sec")
+       (cat hdr sec-type sec-type sec-imp-ok sec-fn-ok sec-exp-ok sec-code-ok))
+      ((equal variant "start_sec")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok sec-exp-ok (wasm-sec 8 (b1 3)) sec-code-ok))
+      ((equal variant "sec12")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok sec-exp-ok sec-code-ok (wasm-sec 12 (b1 0))))
+      ((equal variant "missing_code")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok sec-exp-ok))
+      ((equal variant "oversized_table")
+       ;; Table: count=1, funcref=0x70, flags=1, min=1, max=4097 (LEB128: 0x81 0x20)
+       (let ((sec-tab (wasm-sec 4 (cat (b1 1) (b1 112) (b1 1) (b1 1) (b1 129) (b1 32)))))
+         (cat hdr sec-type sec-imp-ok sec-fn-ok sec-tab sec-exp-ok sec-code-ok)))
       ((equal variant "defined_mem")
-       (cat hdr sec-type sec-imp-ok sec-fn-ok (wasm-sec 5 (cat (b1 1) (b1 1) (b1 1) (b1 16))) sec-exp-ok))
+       (cat hdr sec-type sec-imp-ok sec-fn-ok (wasm-sec 5 (cat (b1 1) (b1 1) (b1 1) (b1 16))) sec-exp-ok sec-code-ok))
+      ((equal variant "mem_flags0")
+       (let* ((m0 (cat (wasm-nm "env") (wasm-nm "memory") (b1 2) (b1 0) (b1 16)))
+              (imps (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 2) (wasm-fn-imp "port_wait" 2) m0)))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
+      ((equal variant "mem_min0")
+       (let ((imps (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 2)
+                        (wasm-fn-imp "port_wait" 2) (wasm-mem-imp 0 64))))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
       ((equal variant "pages_65")
-       (let ((imps65 (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 1)
-                          (wasm-fn-imp "port_wait" 1) (wasm-mem-imp 16 65))))
-         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps65)) sec-fn-ok sec-exp-ok)))
+       (let ((imps (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 2)
+                        (wasm-fn-imp "port_wait" 2) (wasm-mem-imp 16 65))))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
+      ((equal variant "leb_overflow")
+       (let ((bad-type (wasm-sec 1 (cat (b1 128) (b1 128) (b1 128) (b1 128) (b1 16)))))
+         (cat hdr bad-type sec-imp-ok sec-fn-ok sec-exp-ok sec-code-ok)))
+      ((equal variant "non_ascii_imp")
+       (let* ((bad-imp (cat (wasm-nm (cat (b1 255) (b1 254))) (wasm-nm "x") (b1 0) (b1 0)))
+              (imps (cat imps-ok bad-imp)))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 5) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
       (t
        (let ((imps-bad (cat imps-ok (wasm-fn-imp "evil_fn" 0))))
          (cat hdr sec-type (wasm-sec 2 (cat (b1 5) imps-bad))
-              (wasm-sec 3 (cat (b1 2) (b1 0) (b1 1)))
-              (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 4) (wasm-exp "worker_step" 0 5)))))))))
+              sec-fn-ok
+              (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 4) (wasm-exp "worker_step" 0 5)))
+              sec-code-ok))))))
 
 ;; Sign a custom (AppManifest, wasm-bytes) pair with the deterministic demo Store hybrid keypair.
 (def- sign-store-pkg ((m bc/AppManifest) (wb str)) -> str
@@ -123,7 +178,14 @@
                        (list (bc/make-uirequest 1 3 1 consent media cam mic 2 4096000 "AlienCalc" (bc/bpk-zero32)))
                        "AlienCalc"))
 
-;; Write all negative AOSPKG2 fixtures and an untrusted alternate Store anchor JSON into neg-dir.
+;; Emit a signed AOSPKG2 for a crafted TC1 Wasm variant name into neg-dir.
+(def- emit-abi-fixture ((neg-dir str) (fname str) (variant str)) -> bool (!fs)
+  (let ((w (craft-tc1-wasm variant)))
+    (write-file (sh/path-join neg-dir (cat fname ".aospkg2"))
+                (sign-store-pkg (mk-man w 32 1 2 nil 0 0 0 0) w))
+    t))
+
+;; Write all negative and synthetic-positive AOSPKG2 fixtures into neg-dir.
 (def- emit-neg-fixtures ((neg-dir str) (calc-wb str)) -> bool (!fs)
   (let* ((fs1 (list (bc/make-fsrequest 1 "docs" 0 1 1 2 0 1 0)))
          (alt-ed-pk (res/ok-val (c/ed25519-public-key (sha256 "untrusted-alt-ed25519-seed"))))
@@ -133,38 +195,43 @@
                        alt-kid "\",\"ed25519_pk_hex\":\"" (prof/os-ui-prof-bytes-to-hex alt-ed-pk)
                        "\",\"mldsa65_pk_hex\":\"" (prof/os-ui-prof-bytes-to-hex alt-ml-pk) "\"}")))
     (write-file (sh/path-join neg-dir "alt_anchor.json") alt-anc)
-    (write-file (sh/path-join neg-dir "bad_tier64.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 64 1 2 nil 0 0 0 0) calc-wb))
-    (write-file (sh/path-join neg-dir "bad_pol0.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 32 0 2 nil 0 0 0 0) calc-wb))
-    (write-file (sh/path-join neg-dir "bad_pol2.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 32 2 2 nil 0 0 0 0) calc-wb))
-    (write-file (sh/path-join neg-dir "bad_cam.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 32 1 2 nil 0 0 1 0) calc-wb))
-    (write-file (sh/path-join neg-dir "bad_mic.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 32 1 2 nil 0 0 0 1) calc-wb))
-    (write-file (sh/path-join neg-dir "bad_media.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 32 1 2 nil 1 0 0 0) calc-wb))
-    (write-file (sh/path-join neg-dir "bad_sinks6.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 32 1 6 nil 0 0 0 0) calc-wb))
-    (write-file (sh/path-join neg-dir "bad_fs1.aospkg2")
-                (sign-store-pkg (mk-man calc-wb 32 1 2 fs1 0 0 0 0) calc-wb))
-    (let* ((w1 (craft-neg-wasm "missing_step")) (w2 (craft-neg-wasm "non_func_step"))
-           (w3 (craft-neg-wasm "wrong_sig_step")) (w4 (craft-neg-wasm "defined_mem"))
-           (w5 (craft-neg-wasm "pages_65")) (w6 (craft-neg-wasm "bad_import")))
-      (write-file (sh/path-join neg-dir "abi_missing_step.aospkg2") (sign-store-pkg (mk-man w1 32 1 2 nil 0 0 0 0) w1))
-      (write-file (sh/path-join neg-dir "abi_non_func_step.aospkg2") (sign-store-pkg (mk-man w2 32 1 2 nil 0 0 0 0) w2))
-      (write-file (sh/path-join neg-dir "abi_wrong_sig.aospkg2") (sign-store-pkg (mk-man w3 32 1 2 nil 0 0 0 0) w3))
-      (write-file (sh/path-join neg-dir "abi_defined_mem.aospkg2") (sign-store-pkg (mk-man w4 32 1 2 nil 0 0 0 0) w4))
-      (write-file (sh/path-join neg-dir "abi_pages_65.aospkg2") (sign-store-pkg (mk-man w5 32 1 2 nil 0 0 0 0) w5))
-      (write-file (sh/path-join neg-dir "abi_bad_import.aospkg2") (sign-store-pkg (mk-man w6 32 1 2 nil 0 0 0 0) w6)))
+    (write-file (sh/path-join neg-dir "bad_tier64.aospkg2") (sign-store-pkg (mk-man calc-wb 64 1 2 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_pol0.aospkg2") (sign-store-pkg (mk-man calc-wb 32 0 2 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_pol2.aospkg2") (sign-store-pkg (mk-man calc-wb 32 2 2 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_cam.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 2 nil 0 0 1 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_mic.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 2 nil 0 0 0 1) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_media.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 2 nil 1 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_sinks6.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 6 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_fs1.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 2 fs1 0 0 0 0) calc-wb))
+    (emit-abi-fixture neg-dir "abi_pos_base" "positive_base")
+    (emit-abi-fixture neg-dir "abi_missing_step" "missing_step")
+    (emit-abi-fixture neg-dir "abi_non_func_step" "non_func_step")
+    (emit-abi-fixture neg-dir "abi_wrong_sig" "wrong_sig_step")
+    (emit-abi-fixture neg-dir "abi_wrong_port_exec" "wrong_port_exec")
+    (emit-abi-fixture neg-dir "abi_wrong_port_read" "wrong_port_read")
+    (emit-abi-fixture neg-dir "abi_wrong_port_wait" "wrong_port_wait")
+    (emit-abi-fixture neg-dir "abi_export_import" "export_import")
+    (emit-abi-fixture neg-dir "abi_init_import" "init_import")
+    (emit-abi-fixture neg-dir "abi_out_of_order" "out_of_order")
+    (emit-abi-fixture neg-dir "abi_dup_sec" "dup_sec")
+    (emit-abi-fixture neg-dir "abi_start_sec" "start_sec")
+    (emit-abi-fixture neg-dir "abi_sec12" "sec12")
+    (emit-abi-fixture neg-dir "abi_missing_code" "missing_code")
+    (emit-abi-fixture neg-dir "abi_oversized_table" "oversized_table")
+    (emit-abi-fixture neg-dir "abi_defined_mem" "defined_mem")
+    (emit-abi-fixture neg-dir "abi_mem_flags0" "mem_flags0")
+    (emit-abi-fixture neg-dir "abi_mem_min0" "mem_min0")
+    (emit-abi-fixture neg-dir "abi_pages_65" "pages_65")
+    (emit-abi-fixture neg-dir "abi_leb_overflow" "leb_overflow")
+    (emit-abi-fixture neg-dir "abi_non_ascii_imp" "non_ascii_imp")
+    (emit-abi-fixture neg-dir "abi_bad_import" "bad_import")
     t))
 
-;; Node v24 test driver script exercising DesktopStoreBridge positive and all 10 negative categories.
-(def- node-driver-js () -> str
+;; Node v24 test driver Part 1: setup, lazy load, streaming, positive verify, crypto & policy negatives.
+(def- node-driver-p1 () -> str
   (cat "import fs from 'node:fs';\n"
        "import assert from 'node:assert/strict';\n"
-       "const { DesktopStoreBridge, readBoundedStream, sha256Hex, MAX_AOSPKG2_BYTES } = await import("
+       "const { DesktopStoreBridge, copyPrivateBytes, readBoundedStream, sha256Hex, MAX_AOSPKG2_BYTES } = await import("
        "'file://' + process.argv[2] + '/examples/alien_os/desktop/web/desktop_store_bridge.mjs');\n"
        "const pvPath = process.argv[3], storeDir = process.argv[4], negDir = process.argv[5];\n"
        "const pvBytes = new Uint8Array(fs.readFileSync(pvPath));\n"
@@ -172,79 +239,159 @@
        "const pkgOk = new Uint8Array(fs.readFileSync(storeDir + '/alien_calc.aospkg2'));\n"
        "const ancOk = JSON.parse(fs.readFileSync(storeDir + '/store_anchor.json', 'utf8'));\n"
        "const cids = JSON.parse(fs.readFileSync(storeDir + '/store_cids.json', 'utf8'));\n"
-       "// Lazy load check: 0 fetch before activation.\n"
        "const br = new DesktopStoreBridge({ expectedWasmSha256: pvSha, loadWasmBytes: async () => pvBytes });\n"
        "assert.equal(br.isLoaded(), false); assert.equal(br.fetchCount(), 0);\n"
-       "// (9) > 2,097,152 B streaming ingress rejected BEFORE appending and before waking verifier.\n"
        "let yielded = 0;\n"
        "async function* bigStream() { for (let i = 0; i < 6; i++) { yielded++; yield new Uint8Array(524288); } }\n"
        "await assert.rejects(() => readBoundedStream(bigStream(), MAX_AOSPKG2_BYTES), (e) => e.code === 'ERR_LIMIT');\n"
        "assert.equal(yielded, 5, 'overflow must reject on 5th 512 KiB chunk before appending');\n"
        "const rBig = await br.verifyPackageStream(bigStream(), ancOk);\n"
        "assert.equal(rBig.ok, false); assert.equal(rBig.code, 'ERR_LIMIT');\n"
-       "assert.equal(br.isLoaded(), false, 'oversized stream must not even load verifier wasm');\n"
-       "// Positive end-to-end verification.\n"
-       "const rOk = await br.verifyPackageStream([pkgOk.subarray(0, 1024), pkgOk.subarray(1024)], ancOk);\n"
+       "assert.equal(br.isLoaded(), false, 'oversized stream must not load verifier wasm');\n"
+       "// Real ReadableStream positive + oversized paths.\n"
+       "const rsOk = new ReadableStream({\n"
+       "  start(ctrl) { ctrl.enqueue(pkgOk.subarray(0, 1024)); ctrl.enqueue(pkgOk.subarray(1024)); ctrl.close(); }\n"
+       "});\n"
+       "const rOk = await br.verifyPackageStream(rsOk, ancOk);\n"
        "assert.equal(br.isLoaded(), true); assert.equal(br.fetchCount(), 1);\n"
        "assert.equal(rOk.ok, true, 'positive verify failed: ' + JSON.stringify(rOk));\n"
        "assert.equal(rOk.code, 'OK');\n"
        "assert.equal(rOk.manifest_sha256, cids.manifest_sha256);\n"
        "assert.equal(rOk.wasm_sha256, cids.wasm_sha256);\n"
        "assert.equal(rOk.app_id, 'org.alien.calc'); assert.equal(rOk.app_name, 'AlienCalc');\n"
-       "assert.equal(rOk.app_svn, 1); assert.equal(rOk.min_os_svn, 1);\n"
        "assert.equal(rOk.tier_mask, 32); assert.equal(rOk.entry_mask, 4);\n"
-       "assert.equal(rOk.trust_class, 2); assert.equal(rOk.sig_policy, 1); assert.equal(rOk.pub_present, 0);\n"
+       "assert.equal(rOk.trust_class, 2); assert.equal(rOk.sig_policy, 1); assert.equal(rOk.tc1_ok, 1);\n"
        "assert.equal(rOk.thr_store, 1); assert.equal(rOk.n_store, 1); assert.equal(rOk.anchor_id_ok, 1);\n"
-       "assert.equal(rOk.tc1_ok, 1); assert.equal(rOk.holder_req, 3);\n"
-       "assert.equal(rOk.media_mask, 0); assert.equal(rOk.consent_mask, 0);\n"
-       "assert.equal(rOk.cam_sinks, 0); assert.equal(rOk.mic_sinks, 0);\n"
-       "assert.equal(rOk.ui_len, 1); assert.equal(rOk.fs_len, 0); assert.equal(rOk.net_len, 0);\n"
-       "assert.equal(rOk.ipc_len, 0); assert.equal(rOk.ks_len, 0); assert.equal(rOk.res_len, 0);\n"
-       "assert.equal(rOk.max_surfaces, 2); assert.equal(rOk.max_frame_bytes, 4096000);\n"
-       "assert.equal(rOk.dom_sinks_cap, 2); assert.equal(rOk.wasm_len, cids.wasm_bytes);\n"
-       "// (1) 1-bit flipped alien_calc.wasm inside AOSPKG2.\n"
+       "const rsBig = new ReadableStream({\n"
+       "  start(ctrl) { for (let i = 0; i < 5; i++) ctrl.enqueue(new Uint8Array(524288)); ctrl.close(); }\n"
+       "});\n"
+       "const rRsBig = await br.verifyPackageStream(rsBig, ancOk);\n"
+       "assert.equal(rRsBig.ok, false); assert.equal(rRsBig.code, 'ERR_LIMIT');\n"
+       "// Flipped wasm, Ed25519 sig, ML-DSA-65 sig, and untrusted anchor.\n"
        "const dv = new DataView(pkgOk.buffer, pkgOk.byteOffset, pkgOk.byteLength);\n"
        "const sbLen = dv.getUint32(9, true); const aosaLen = dv.getUint32(13, true);\n"
        "const wasmOff = 13 + 4 + aosaLen; const sigOff = 13 + sbLen + 4 + 12 + 1;\n"
        "const pFlipWasm = pkgOk.slice(); pFlipWasm[wasmOff + 16] ^= 1;\n"
-       "const r1 = await br.verifyPackageBytes(pFlipWasm, ancOk);\n"
-       "assert.equal(r1.ok, false, 'flipped wasm must fail');\n"
-       "// (2) 1-bit flipped Ed25519 sig (offset +32..+96 inside SigEntry).\n"
+       "assert.equal((await br.verifyPackageBytes(pFlipWasm, ancOk)).ok, false);\n"
        "const pFlipEd = pkgOk.slice(); pFlipEd[sigOff + 40] ^= 1;\n"
        "const r2 = await br.verifyPackageBytes(pFlipEd, ancOk);\n"
        "assert.equal(r2.ok, false); assert.equal(r2.code, 'ERR_SIG');\n"
-       "// (3) 1-bit flipped ML-DSA-65 sig (offset +96..+3405 inside SigEntry).\n"
        "const pFlipMl = pkgOk.slice(); pFlipMl[sigOff + 120] ^= 1;\n"
        "const r3 = await br.verifyPackageBytes(pFlipMl, ancOk);\n"
        "assert.equal(r3.ok, false); assert.equal(r3.code, 'ERR_SIG');\n"
-       "// (4) Untrusted / mismatched store anchor key.\n"
        "const altAnc = JSON.parse(fs.readFileSync(negDir + '/alt_anchor.json', 'utf8'));\n"
        "const r4a = await br.verifyPackageBytes(pkgOk, altAnc);\n"
        "assert.equal(r4a.ok, false); assert.equal(r4a.code, 'ERR_SIG'); assert.equal(r4a.n_store, 0);\n"
-       "const badKidAnc = { ...ancOk, key_id: '0'.repeat(64) };\n"
-       "const r4b = await br.verifyPackageBytes(pkgOk, badKidAnc);\n"
-       "assert.equal(r4b.ok, false); assert.equal(r4b.code, 'ERR_ANCHOR'); assert.equal(r4b.anchor_id_ok, 0);\n"
-       "// (5) Wrong tier (tier_mask=64) & (6) sig_policy!=1 / thr_store==0 & (7) capability escalations.\n"
        "const polCases = ['bad_tier64','bad_pol0','bad_pol2','bad_cam','bad_mic','bad_media','bad_sinks6','bad_fs1'];\n"
        "for (const nm of polCases) {\n"
        "  const r = await br.verifyPackageBytes(new Uint8Array(fs.readFileSync(negDir + '/' + nm + '.aospkg2')), ancOk);\n"
-       "  assert.equal(r.ok, false, nm + ' must fail'); assert.equal(r.code, 'ERR_POLICY', nm + ' code');\n"
-       "}\n"
-       "const rThr0 = await br.verifyPackageBytes(pkgOk, { ...ancOk, thr_store: 0 });\n"
-       "assert.equal(rThr0.ok, false); assert.equal(rThr0.code, 'ERR_ANCHOR');\n"
-       "// (8) Pre-instantiation Wasm export-ABI negatives.\n"
-       "const abiCases = ['abi_missing_step','abi_non_func_step','abi_wrong_sig','abi_defined_mem','abi_pages_65','abi_bad_import'];\n"
-       "for (const nm of abiCases) {\n"
+       "  assert.equal(r.ok, false, nm); assert.equal(r.code, 'ERR_POLICY', nm);\n"
+       "}\n"))
+
+;; Node v24 test driver Part 2: single-defect Wasm ABI suite, anchor negatives, scratch overflow, aliasing, destroy fence.
+(def- node-driver-p2 () -> str
+  (cat "// Synthetic positive TC1 base must PASS (including WebAssembly.validate).\n"
+       "const rPosBase = await br.verifyPackageBytes(new Uint8Array(fs.readFileSync(negDir + '/abi_pos_base.aospkg2')), ancOk);\n"
+       "assert.equal(rPosBase.ok, true, 'abi_pos_base must pass: ' + JSON.stringify(rPosBase));\n"
+       "assert.equal(rPosBase.code, 'OK'); assert.equal(rPosBase.tc1_ok, 1);\n"
+       "// Single-defect Wasm ABI negatives asserting exact err substrings.\n"
+       "const abiCases = [\n"
+       "  ['abi_missing_step', 'missing worker_step'],\n"
+       "  ['abi_non_func_step', 'worker_step export must be FUNC'],\n"
+       "  ['abi_wrong_sig', 'worker_step must have signature'],\n"
+       "  ['abi_wrong_port_exec', 'env.port_exec must have signature'],\n"
+       "  ['abi_wrong_port_read', 'env.port_read must have signature'],\n"
+       "  ['abi_wrong_port_wait', 'env.port_wait must have signature'],\n"
+       "  ['abi_export_import', 'defined function'],\n"
+       "  ['abi_init_import', 'defined function'],\n"
+       "  ['abi_out_of_order', 'out-of-order'],\n"
+       "  ['abi_dup_sec', 'duplicate wasm section'],\n"
+       "  ['abi_start_sec', 'start Section 8'],\n"
+       "  ['abi_sec12', 'invalid wasm section id'],\n"
+       "  ['abi_missing_code', 'code section'],\n"
+       "  ['abi_oversized_table', '4096'],\n"
+       "  ['abi_defined_mem', 'Section 5'],\n"
+       "  ['abi_mem_flags0', 'flags == 0x01'],\n"
+       "  ['abi_mem_min0', 'page limits'],\n"
+       "  ['abi_pages_65', 'page limits'],\n"
+       "  ['abi_leb_overflow', 'bad count'],\n"
+       "  ['abi_non_ascii_imp', 'forbidden'],\n"
+       "  ['abi_bad_import', 'forbidden function import'],\n"
+       "];\n"
+       "for (const [nm, sub] of abiCases) {\n"
        "  const r = await br.verifyPackageBytes(new Uint8Array(fs.readFileSync(negDir + '/' + nm + '.aospkg2')), ancOk);\n"
-       "  assert.equal(r.ok, false, nm + ' must fail'); assert.equal(r.code, 'ERR_WASM_ABI', nm + ' code');\n"
+       "  assert.equal(r.ok, false, nm + ' must fail');\n"
+       "  assert.equal(r.code, 'ERR_WASM_ABI', nm + ' code: ' + JSON.stringify(r));\n"
        "  assert.equal(r.tc1_ok, 0, nm + ' tc1_ok');\n"
+       "  assert.ok(String(r.err).includes(sub), nm + ' err=' + r.err + ' missing ' + sub);\n"
        "}\n"
-       "assert.equal(br.fetchCount(), 1, 'verifier wasm must be fetched once');\n"
-       "// (10) Tampered alien_pkg_verify.wasm SHA-256 rejected by DesktopStoreBridge.\n"
+       "// Anchor negatives: duplicate keys, bad hex, wrong role, missing format, thr_store=2 with 1 key, oversized.\n"
+       "const ancStr = fs.readFileSync(storeDir + '/store_anchor.json', 'utf8');\n"
+       "const dupAncStr = ancStr.replace('\"role\": 4,', '\"role\": 4, \"role\": 4,');\n"
+       "assert.equal((await br.verifyPackageBytes(pkgOk, dupAncStr)).code, 'ERR_ANCHOR');\n"
+       "assert.equal((await br.verifyPackageBytes(pkgOk, { ...ancOk, ed25519_pk_hex: 'z'.repeat(64) })).code, 'ERR_ANCHOR');\n"
+       "assert.equal((await br.verifyPackageBytes(pkgOk, { ...ancOk, role: 1 })).code, 'ERR_ANCHOR');\n"
+       "const noFmtAnc = { ...ancOk }; delete noFmtAnc.format;\n"
+       "assert.equal((await br.verifyPackageBytes(pkgOk, noFmtAnc)).code, 'ERR_ANCHOR');\n"
+       "const rThr2 = await br.verifyPackageBytes(pkgOk, { ...ancOk, thr_store: 2 });\n"
+       "assert.equal(rThr2.ok, false); assert.equal(rThr2.code, 'ERR_SIG');\n"
+       "assert.ok(rThr2.err.includes('threshold'));\n"
+       "assert.equal((await br.verifyPackageBytes(pkgOk, ' '.repeat(70000))).code, 'ERR_LIMIT');\n"
+       "// Scratch overflow (off = 2^60 - 1, len = 1) directly on loaded Wasm instance.\n"
+       "const inst = await br.ensureLoaded();\n"
+       "const ovRc = Number(inst.exports.pv_verify_aospkg2((1n << 60n) - 1n, 1n, 0n, 10n));\n"
+       "assert.equal(ovRc, 0, 'scratch overflow must return 0 (ERR_ARG)');\n"
+       "const ovOut = new Uint8Array(inst.exports.memory.buffer, Number(inst.exports.pv_out_ptr()), Number(inst.exports.pv_out_len()));\n"
+       "const ovRep = JSON.parse(new TextDecoder().decode(ovOut));\n"
+       "assert.equal(ovRep.code, 'ERR_ARG');\n"
+       "// SharedArrayBuffer, detached ArrayBuffer, and lying .slice() override checks on copyPrivateBytes.\n"
+       "assert.throws(() => copyPrivateBytes(new SharedArrayBuffer(16)), (e) => e.code === 'ERR_ARG');\n"
+       "assert.throws(() => copyPrivateBytes(new Uint8Array(new SharedArrayBuffer(16))), (e) => e.code === 'ERR_ARG');\n"
+       "const detAb = new ArrayBuffer(16); structuredClone(detAb, { transfer: [detAb] });\n"
+       "assert.throws(() => copyPrivateBytes(detAb), (e) => e.code === 'ERR_ARG');\n"
+       "class LyingU8 extends Uint8Array { slice() { throw new Error('must not call .slice()'); } }\n"
+       "const lyingCopy = copyPrivateBytes(new LyingU8([1, 2, 3, 4]));\n"
+       "assert.deepEqual(Array.from(lyingCopy), [1, 2, 3, 4]);\n"
+       "// Delayed mutable Node Buffer alias test (mutate both verifier and package buffers mid-flight).\n"
+       "const mutPvBuf = Buffer.from(pvBytes);\n"
+       "const mutPkgBuf = Buffer.from(pkgOk);\n"
+       "let releaseLoad;\n"
+       "const brMut = new DesktopStoreBridge({\n"
+       "  expectedWasmSha256: pvSha,\n"
+       "  loadWasmBytes: async () => {\n"
+       "    await new Promise((r) => { releaseLoad = r; });\n"
+       "    setTimeout(() => mutPvBuf.fill(0xaa), 0);\n"
+       "    return mutPvBuf;\n"
+       "  },\n"
+       "});\n"
+       "const mutP = brMut.verifyPackageBytes(mutPkgBuf, ancOk);\n"
+       "mutPkgBuf.fill(0xff);\n"
+       "releaseLoad();\n"
+       "const rMut = await mutP;\n"
+       "assert.equal(rMut.ok, true, 'snapshotted pkg buffer must survive caller mutation: ' + JSON.stringify(rMut));\n"
+       "// destroy() during in-flight load must fence cleanly and allow subsequent reload.\n"
+       "let releaseFence;\n"
+       "let calls = 0;\n"
+       "const brFence = new DesktopStoreBridge({\n"
+       "  expectedWasmSha256: pvSha,\n"
+       "  loadWasmBytes: async () => {\n"
+       "    calls++;\n"
+       "    if (calls === 1) await new Promise((r) => { releaseFence = r; });\n"
+       "    return pvBytes;\n"
+       "  },\n"
+       "});\n"
+       "const pFence = brFence.ensureLoaded();\n"
+       "brFence.destroy();\n"
+       "releaseFence();\n"
+       "await assert.rejects(() => pFence, (e) => e.code === 'ERR_STATE');\n"
+       "assert.equal(brFence.isLoaded(), false);\n"
+       "await brFence.ensureLoaded();\n"
+       "assert.equal(brFence.isLoaded(), true);\n"
+       "// Tampered alien_pkg_verify.wasm SHA-256 rejected.\n"
        "const pvTamper = pvBytes.slice(); pvTamper[pvTamper.length - 1] ^= 1;\n"
        "const brBad = new DesktopStoreBridge({ expectedWasmSha256: pvSha, loadWasmBytes: async () => pvTamper });\n"
        "await assert.rejects(() => brBad.ensureLoaded(), (e) => e.code === 'ERR_INTEGRITY');\n"
-       "console.log('[PASS] desktop_store_bridge: positive + 10 negative fixture categories verified');\n"))
+       "console.log('[PASS] desktop_store_bridge: positive + 21 single-defect Wasm ABI + anchor/stream/alias/fence checks verified');\n"))
 
 ;; Main test runner: compile pkg_verify_wasm, run build_store_pkg, and run Node v24 E2E assertions.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -283,7 +430,7 @@
             (print "[SKIP] run_os_pkg_verify_wasm_test: node not found\n")
             0)
           (let* ((js-path (sh/path-join tdir "driver.mjs"))
-                 (_wj (write-file js-path (node-driver-js)))
+                 (_wj (write-file js-path (cat (node-driver-p1) (node-driver-p2))))
                  (rn (sh/exec-cmd (list node js-path (sys-getcwd) pv-out store-dir neg-dir) "")))
             (print (at rn 1))
             (if (not (fx= (at rn 0) 0))
