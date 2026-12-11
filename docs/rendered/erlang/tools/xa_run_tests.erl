@@ -3943,6 +3943,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "m8-xao-wasm-stack-warn",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "m8t3",
+                xrt_aln_script(Repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "o2-licm-loopsroa-soundness",
             "",
             al_vec([

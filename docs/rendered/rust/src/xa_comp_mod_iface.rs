@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 252 fns, 0 structs | 32 effectful]
+// [Alien pure view (rust) | 254 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4219,8 +4219,42 @@ pub fn xa_xif_abi_guards_p(xs: Val) -> Val {
     }
 }
 
+/// True when rep list `rs` contains at least one `f64` representation.
+pub fn xa_xif_abi_has_f64_p(rs: Val) -> Val {
+    if rs.is_none() {
+        None
+    } else if (head(rs).to_string() == "f64") {
+        true
+    } else {
+        xa_xif_abi_has_f64_p(tail(rs))
+    }
+}
+
+/// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+pub fn xa_xif_abi_worker_kind_ok_p(k: Val, ps: Val, rs: Val) -> Val {
+    let nrs = xa_list_len(rs);
+    let nps = xa_list_len(ps);
+    if ((k == "raw-f64") || (k == "raw-f64+unchecked")) {
+        (if (nrs == 1) { al_or(xa_xif_abi_has_f64_p(ps), || xa_xif_abi_has_f64_p(rs)) } else { None })
+    } else if (k == "unchecked") {
+        (nrs == 1)
+    } else if ((k == "raw-f64-v2") || (k == "raw-f64-v2+unchecked")) {
+        (if (nrs == 1) { (if (nps <= 32) { xa_xif_abi_has_f64_p(ps) } else { None }) } else { None })
+    } else if ((k == "raw-mv") || (k == "raw-mv+unchecked")) {
+        ((nrs >= 2) && (nrs <= 8))
+    } else if ((k == "raw-f64-v2+raw-mv") || (k == "raw-f64-v2+raw-mv+unchecked")) {
+        if (nrs >= 2) {
+            (if (nrs <= 8) { (if (nps <= 32) { xa_xif_abi_has_f64_p(ps) } else { None }) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-/// `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+/// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
 pub fn xa_xif_abi_entry_valid_p(m: Val) -> Val {
     let ab = xa_xif_abi_field(m, "abi");
     let pv = xa_xif_abi_field(m, "provider");
@@ -4247,17 +4281,14 @@ pub fn xa_xif_abi_entry_valid_p(m: Val) -> Val {
                                                         if pairp(ob) {
                                                             if stringp(nth(1, ob)) {
                                                                 if ((nth(1, ob)).len() == 64) {
-                                                                    if pairp(wk) {
-                                                                        if al_truthy(&({
-                                                                                let k = (nth(1, wk)).to_string();
-                                                                                ((k == "raw-f64") || ((k == "unchecked") || (k == "raw-f64+unchecked")))
-                                                                            })) {
-                                                                            if pairp(ps) {
-                                                                                if al_truthy(&(xa_xif_abi_reps_p(tail(ps)))) {
-                                                                                    if pairp(rs) {
-                                                                                        if al_truthy(&(xa_xif_abi_reps_p(tail(rs)))) {
-                                                                                            if pairp(dg) {
-                                                                                                if al_truthy(&(xa_xif_abi_guards_p(tail(dg)))) {
+                                                                    if pairp(ps) {
+                                                                        if al_truthy(&(xa_xif_abi_reps_p(tail(ps)))) {
+                                                                            if pairp(rs) {
+                                                                                if al_truthy(&(xa_xif_abi_reps_p(tail(rs)))) {
+                                                                                    if pairp(dg) {
+                                                                                        if al_truthy(&(xa_xif_abi_guards_p(tail(dg)))) {
+                                                                                            if pairp(wk) {
+                                                                                                if al_truthy(&(xa_xif_abi_worker_kind_ok_p((nth(1, wk)).to_string(), tail(ps), tail(rs)))) {
                                                                                                     (nth(2, m) == xa_xif_abi_entry_wsym(m))
                                                                                                 } else {
                                                                                                     None

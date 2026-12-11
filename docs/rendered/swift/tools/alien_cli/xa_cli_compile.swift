@@ -734,7 +734,8 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
                                 ]
                             )
                             let r1 = (xacPosUintStr(workersS) != nil ? xacPushOptKv(r0, "--workers", workersS) : r0)
-                            let r2 = (xacA64TargetP(opts) != nil ? xacPushOptKv(r1, "--target", "aarch64-linux") : r1)
+                            let xtgt = xacXaoLinkTarget(opts)
+                            let r2 = ((stringp(xtgt) && !(xtgt == "x86_64-linux")) ? xacPushOptKv(r1, "--target", xtgt) : r1)
                             let r3 = xacPushOptFlag(r2, "--verify-ir", opts["verify-ir"])
                             let r4 = xacPushOptFlag(r3, "--strict-types", opts["strict-types"])
                             let r5 = xacPushOptFlag(r4, "--no-typecheck", opts["no-typecheck"])
@@ -787,7 +788,7 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
                                 }
                             } else {
                                 let gcszS = opts["gc-size"]
-                                let pr = (xacPosUintStr(gcszS) != nil ? xacPatchElfGcSize(binPath, gcszS) : (true, ""))
+                                let pr = ((xacElfExeTargetP(opts) != nil && xacPosUintStr(gcszS) != nil) ? xacPatchElfGcSize(binPath, gcszS) : (true, ""))
                                 if pr.0 == nil {
                                     return xacErrOpts(opts, "compile", pr.1, 1, t0)
                                 } else {
@@ -895,10 +896,8 @@ func xacDebugInfoErr(_ opts: XacOpts) -> Any {
         }()) + " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)"
     } else if (xacWindowsTargetP(opts) != nil && (opts["link-exe"] != nil || opts["link-shared"] != nil)) {
         return "-g is not supported with " + (opts["link-shared"] != nil ? "--link-shared" : "--link-exe") + " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)"
-    } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) &&
-        xacNonX64TargetP(opts) != nil &&
-        !(xacA64TargetP(opts) != nil)) {
-        return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)"
+    } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && !(xacXaoTargetP(opts) != nil)) {
+        return "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets"
     } else {
         return nil
     }
