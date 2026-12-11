@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 45 fns, 0 structs | 10 effectful]
+// [Alien pure view (cpp) | 47 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -259,8 +259,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -365,7 +364,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -2960,5 +2964,228 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
       );
     }
   );
+}
+
+/// Build a minimal synthetic ELF64 with RW `PT_LOAD`, `.shstrtab`, and optional `.bss` `Elf64_Shdr` for self-testing.
+// local
+[[nodiscard]] std::string xal_st_synth_dbg_elf(bool with_bss, int64_t ei_class, int64_t ei_data, int64_t bss_addr) {
+  const auto shnum = (with_bss ? int64_t{3} : int64_t{2});
+  const auto shstrndx = (with_bss ? int64_t{2} : int64_t{1});
+  const auto ehdr = al_bytes_concat(al_list(
+    al_bytes_byte(int64_t{127}),
+    "ELF",
+    al_bytes_byte(ei_class),
+    al_bytes_byte(ei_data),
+    xal_zeros(int64_t{34}),
+    al_bytes_u64(int64_t{192}),
+    xal_zeros(int64_t{10}),
+    al_bytes_byte(int64_t{64}),
+    al_bytes_byte(int64_t{0}),
+    al_bytes_byte(shnum),
+    al_bytes_byte(int64_t{0}),
+    al_bytes_byte(shstrndx),
+    al_bytes_byte(int64_t{0})
+  ));
+  const auto ph_rx = xal_zeros(int64_t{56});
+  const auto ph_rw = al_bytes_concat(al_list(
+    al_bytes_u32(int64_t{1}),
+    al_bytes_u32(int64_t{6}),
+    al_bytes_u64(int64_t{0}),
+    al_bytes_u64(int64_t{4194304}),
+    al_bytes_u64(int64_t{4194304}),
+    al_bytes_u64(int64_t{4096}),
+    al_bytes_u64(int64_t{184320}),
+    al_bytes_u64(int64_t{4096})
+  ));
+  const auto shstr = al_bytes_concat(al_list(
+    al_bytes_byte(int64_t{0}),
+    ".bss",
+    al_bytes_byte(int64_t{0}),
+    ".shstrtab",
+    al_bytes_byte(int64_t{0})
+  ));
+  const auto sh_null = xal_zeros(int64_t{64});
+  const auto sh_bss = al_bytes_concat(al_list(
+    al_bytes_u32(int64_t{1}),
+    al_bytes_u32(int64_t{8}),
+    al_bytes_u64(int64_t{3}),
+    al_bytes_u64(bss_addr),
+    al_bytes_u64(int64_t{4096}),
+    al_bytes_u64(int64_t{180224}),
+    xal_zeros(int64_t{24})
+  ));
+  const auto sh_str = al_bytes_concat(al_list(
+    al_bytes_u32(int64_t{6}),
+    al_bytes_u32(int64_t{3}),
+    al_bytes_u64(int64_t{0}),
+    al_bytes_u64(int64_t{0}),
+    al_bytes_u64(int64_t{176}),
+    al_bytes_u64(int64_t{16}),
+    xal_zeros(int64_t{24})
+  ));
+  if (with_bss) {
+    return al_bytes_concat(al_list(ehdr, ph_rx, ph_rw, shstr, sh_null, sh_bss, sh_str));
+  } else {
+    return al_bytes_concat(al_list(ehdr, ph_rx, ph_rw, shstr, sh_null, sh_str));
+  }
+}
+
+/// Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+[[nodiscard]] std::optional<std::string> xal_st_dbg_parity() {
+  const auto ok_mac = xal_err_of(
+    xal_parse_cli(
+      sexp(
+        "--target",
+        "aarch64-apple-darwin",
+        "-g",
+        "--debug-prefix-map",
+        "/a=/b",
+        "--debug-prefix-map",
+        "/c=/d"
+      ),
+      xal_default_cli_opts()
+    )
+  );
+  const auto ok_ios = xal_err_of(
+    xal_parse_cli(
+      sexp("--target", "aarch64-apple-ios", "-g", "--debug-prefix-map", "/a=/b"),
+      xal_default_cli_opts()
+    )
+  );
+  const auto ok_sim = xal_err_of(xal_parse_cli(sexp("--target", "aarch64-apple-ios-sim", "-g"), xal_default_cli_opts()));
+  const auto ok_win = xal_err_of(
+    xal_parse_cli(
+      sexp("--target", "x86_64-pc-windows-msvc", "-g", "--debug-prefix-map", "/x=/y"),
+      xal_default_cli_opts()
+    )
+  );
+  const auto ok_acr_lin = xal_err_of(xal_parse_cli(sexp("--target", "x86_64-linux", "--acr", "-g"), xal_default_cli_opts()));
+  const auto ok_acr_a64 = xal_err_of(
+    xal_parse_cli(
+      sexp("--target", "aarch64-linux", "--acr-coop", "-g"),
+      xal_default_cli_opts()
+    )
+  );
+  const auto bad_map = xal_err_of(
+    xal_parse_cli(
+      sexp("--target", "aarch64-apple-darwin", "--debug-prefix-map", "/a=/b"),
+      xal_default_cli_opts()
+    )
+  );
+  const auto bad_acr_mac = xal_err_of(
+    xal_parse_cli(
+      sexp("--target", "aarch64-apple-darwin", "--acr-coop", "-g"),
+      xal_default_cli_opts()
+    )
+  );
+  const auto bad_acr_ios = xal_err_of(
+    xal_parse_cli(
+      sexp("--target", "aarch64-apple-ios", "--acr", "-g"),
+      xal_default_cli_opts()
+    )
+  );
+  const auto bad_acr_win = xal_err_of(
+    xal_parse_cli(
+      sexp("--target", "x86_64-pc-windows-msvc", "--acr", "-g"),
+      xal_default_cli_opts()
+    )
+  );
+  const auto mopts = [&]() -> AlVal {
+    const auto [o, _e] = xal_parse_cli(
+      sexp(
+        "--target",
+        "aarch64-apple-darwin",
+        "-g",
+        "--debug-prefix-map",
+        "/a=/b",
+        "--debug-prefix-map",
+        "/c=/d"
+      ),
+      xal_default_cli_opts()
+    );
+    return o;
+  }();
+  const auto dflags = al_if(al_truthy(mopts), [&]() { return xal_dbg_obj_cli_flags(al_at_c<9>(mopts), "/wd", sexp("/wd/main.aln", "/wd/lib.aln")); }, [&]() { return nullptr; });
+  const auto elf0 = xal_st_synth_dbg_elf(true, int64_t{2}, int64_t{1}, int64_t{4198400});
+  const auto elf_same = xal_dbg_patch_elf_bss_size(elf0, int64_t{180224});
+  const auto elf_big = xal_dbg_patch_elf_bss_size(elf0, int64_t{524288});
+  const auto elf_nobss = xal_dbg_patch_elf_bss_size(
+    xal_st_synth_dbg_elf(false, int64_t{2}, int64_t{1}, int64_t{4198400}),
+    int64_t{524288}
+  );
+  const auto elf_cls32 = xal_dbg_patch_elf_bss_size(
+    xal_st_synth_dbg_elf(true, int64_t{1}, int64_t{1}, int64_t{4198400}),
+    int64_t{524288}
+  );
+  const auto elf_be = xal_dbg_patch_elf_bss_size(
+    xal_st_synth_dbg_elf(true, int64_t{2}, int64_t{2}, int64_t{4198400}),
+    int64_t{524288}
+  );
+  const auto elf_drift = xal_dbg_patch_elf_bss_size(
+    xal_st_synth_dbg_elf(true, int64_t{2}, int64_t{1}, int64_t{4198408}),
+    int64_t{524288}
+  );
+  if (al_truthy(ok_mac) ||
+    al_truthy(ok_ios) ||
+    al_truthy(ok_sim) ||
+    al_truthy(ok_win) ||
+    al_truthy(ok_acr_lin) ||
+    al_truthy(ok_acr_a64)) {
+    return al_cat("dbg-parity self-test: valid -g target rejected: ", al_str(al_or(
+      ok_mac,
+      [&]() -> AlVal {
+        return al_or(
+          ok_ios,
+          [&]() -> AlVal {
+            return al_or(
+              ok_sim,
+              [&]() -> AlVal {
+                return al_or(
+                  ok_win,
+                  [&]() -> AlVal {
+                    return al_or(ok_acr_lin, [&]() -> AlVal { return ok_acr_a64; });
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    )));
+  } else if (al_is_null(bad_map)) {
+    return "dbg-parity self-test: --debug-prefix-map without -g was not rejected";
+  } else if (al_is_null(bad_acr_mac) || al_is_null(bad_acr_ios) || al_is_null(bad_acr_win)) {
+    return "dbg-parity self-test: non-Linux --acr/--acr-coop was not rejected";
+  } else if (!(al_equal(dflags, sexp(
+    "--debug-comp-dir",
+    "/wd",
+    "--debug-src",
+    "/wd/main.aln",
+    "--debug-src",
+    "/wd/lib.aln",
+    "--debug-map",
+    "/a=/b",
+    "--debug-map",
+    "/c=/d"
+  )))) {
+    return al_cat("dbg-parity self-test: unexpected obj CLI debug flags: ", al_str(dflags));
+  } else if (!(al_equal(elf_same, elf0))) {
+    return "dbg-parity self-test: --bss-size 180224 mutated ELF bytes";
+  } else if (al_is_null(elf_big) ||
+    (!(al_len(elf_big) == al_len(elf0))) ||
+    (!(xal_elf_u64le(elf_big, int64_t{160}) == int64_t{528384})) ||
+    (!(xal_elf_u64le(elf_big, int64_t{288}) == int64_t{524288})) ||
+    (!(al_equal(al_sub(elf_big, int64_t{0}, int64_t{160}), al_sub(elf0, int64_t{0}, int64_t{160})))) ||
+    (!(al_equal(al_sub(elf_big, int64_t{168}, int64_t{288}), al_sub(elf0, int64_t{168}, int64_t{288})))) ||
+    (!(al_equal(al_sub(elf_big, int64_t{296}, al_len(elf_big)), al_sub(elf0, int64_t{296}, al_len(elf0)))))) {
+    return "dbg-parity self-test: ELF64 PT_LOAD/.bss sh_size patch mismatch";
+  } else if ((!al_is_null(elf_nobss)) ||
+    (!al_is_null(elf_cls32)) ||
+    (!al_is_null(elf_be)) ||
+    (!al_is_null(elf_drift))) {
+    return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed";
+  } else {
+    return std::nullopt;
+  }
 }
 

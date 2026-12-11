@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 21 effectful]
 # effects: spawn=2, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -18,10 +18,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -31,12 +31,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -3450,4 +3450,144 @@ def xal_link_emit_elf64(st: list[Any]):
             n_rel64
         ], None) if al_truthy(xal_publish_elf_with_stage(elf_bytes, out_elf, stage_info)) else (None, ("Failed to write ELF64 atomically to " + out_elf))))
     )
+
+# Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`.
+# local
+def xal_elf_u16le(bs: str, off: int) -> int:
+    return (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8)))
+
+# Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+# local
+def xal_elf_u64le(bs: str, off: int) -> int:
+    return (xal_u32_le(bs, off) | al_wrap((xal_u32_le(bs, al_wrap((off + 4))) << 32)))
+
+# True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
+# local
+def xal_elf_shstr_eq_bss_p(bs: str, pos: int, lim: int) -> bool:
+    return (
+        al_bool((pos >= 0)) and
+        (
+            al_bool((al_wrap((pos + 5)) <= lim)) and
+            (
+                al_bool(al_num_eq(al_at(bs, pos), 46)) and
+                (
+                    al_bool(al_num_eq(al_at(bs, al_wrap((pos + 1))), 98)) and
+                    (
+                        al_bool(al_num_eq(al_at(bs, al_wrap((pos + 2))), 115)) and
+                        (
+                            al_bool(al_num_eq(al_at(bs, al_wrap((pos + 3))), 115)) and
+                            al_bool(al_num_eq(al_at(bs, al_wrap((pos + 4))), 0))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Scan section headers `i..shnum-1` for the `SHT_NOBITS` (8) `".bss"` section, returning its byte offset or -1.
+# local
+def xal_elf_find_bss_shdr_loop(bs: str, shoff: int, i: int, shnum: int, str_off: int, str_end: int) -> int:
+    if (i >= shnum):
+        return -1
+    else:
+        hdr = al_wrap((shoff + al_wrap((i * 64))))
+        sh_name = xal_u32_le(bs, hdr)
+        sh_type = xal_u32_le(bs, al_wrap((hdr + 4)))
+        if (al_num_eq(sh_type, 8) and
+            al_truthy(xal_elf_shstr_eq_bss_p(bs, al_wrap((str_off + sh_name)), str_end))):
+            return hdr
+        else:
+            return xal_elf_find_bss_shdr_loop(bs, shoff, al_wrap((i + 1)), shnum, str_off, str_end)
+
+# Locate the `.bss` `Elf64_Shdr` byte offset via `e_shoff` and `e_shstrndx`, returning -1 if absent or invalid.
+# local
+def xal_elf_find_bss_shdr(bs: str) -> int:
+    n = al_len(bs)
+    if (n < 176):
+        return -1
+    else:
+        shoff = xal_elf_u64le(bs, 40)
+        shent = xal_elf_u16le(bs, 58)
+        shnum = xal_elf_u16le(bs, 60)
+        shstr = xal_elf_u16le(bs, 62)
+        tbl_sz = al_wrap((shnum * 64))
+        if ((not al_num_eq(shent, 64)) or
+            (shnum <= 0) or
+            (shstr >= shnum) or
+            (shoff < 176) or
+            (shoff > al_wrap((n - tbl_sz)))):
+            return -1
+        else:
+            shstr_hdr = al_wrap((shoff + al_wrap((shstr * 64))))
+            str_type = xal_u32_le(bs, al_wrap((shstr_hdr + 4)))
+            str_off = xal_elf_u64le(bs, al_wrap((shstr_hdr + 24)))
+            str_sz = xal_elf_u64le(bs, al_wrap((shstr_hdr + 32)))
+            if ((not al_num_eq(str_type, 3)) or
+                (str_off < 0) or
+                (str_sz < 0) or
+                (str_off > n) or
+                (str_sz > al_wrap((n - str_off)))):
+                return -1
+            else:
+                return xal_elf_find_bss_shdr_loop(bs, shoff, 0, shnum, str_off, al_wrap((str_off + str_sz)))
+
+# True when `bs` begins with a valid little-endian ELF64 header and RW `PT_LOAD` at offset 120.
+# local
+def xal_elf64_rw_hdr_ok_p(bs: str) -> bool:
+    return (
+        al_bool((al_len(bs) >= 176)) and
+        (
+            al_bool(al_num_eq(al_at(bs, 0), 127)) and
+            (
+                al_bool(al_num_eq(al_at(bs, 1), 69)) and
+                (
+                    al_bool(al_num_eq(al_at(bs, 2), 76)) and
+                    (
+                        al_bool(al_num_eq(al_at(bs, 3), 70)) and
+                        (
+                            al_bool(al_num_eq(al_at(bs, 4), 2)) and
+                            (
+                                al_bool(al_num_eq(al_at(bs, 5), 1)) and
+                                (al_bool(al_num_eq(xal_u32_le(bs, 120), 1)) and al_bool(al_num_eq(xal_u32_le(bs, 124), 6)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` by `bss-size - 180224` on `-g` ELF64.
+def xal_dbg_patch_elf_bss_size(bs: str, bss_size: int) -> str | None:
+    if al_num_eq(bss_size, 180224):
+        return bs
+    elif ((bss_size < 180224) or (not al_truthy(xal_elf64_rw_hdr_ok_p(bs)))):
+        return None
+    else:
+        bss_hdr = xal_elf_find_bss_shdr(bs)
+        if ((bss_hdr < 176) or (al_wrap((bss_hdr + 64)) > al_len(bs))):
+            return None
+        else:
+            p_vaddr = xal_elf_u64le(bs, 136)
+            p_memsz = xal_elf_u64le(bs, 160)
+            sh_addr = xal_elf_u64le(bs, al_wrap((bss_hdr + 16)))
+            sh_sz_off = al_wrap((bss_hdr + 32))
+            sh_sz = xal_elf_u64le(bs, sh_sz_off)
+            if (not ((sh_addr >= p_vaddr) and
+                (sh_sz >= 0) and
+                al_num_eq(al_wrap((sh_addr + sh_sz)), al_wrap((p_vaddr + p_memsz))))):
+                return None
+            else:
+                delta = al_wrap((bss_size - 180224))
+                new_memsz = al_wrap((p_memsz + delta))
+                new_sh_sz = al_wrap((sh_sz + delta))
+                return bytes_concat(
+                    [
+                        al_sub(bs, 0, 160),
+                        bytes_u64(new_memsz),
+                        al_sub(bs, 168, sh_sz_off),
+                        bytes_u64(new_sh_sz),
+                        al_sub(bs, al_wrap((sh_sz_off + 8)), al_len(bs))
+                    ]
+                )
 

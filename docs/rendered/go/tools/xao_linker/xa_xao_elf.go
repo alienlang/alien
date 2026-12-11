@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 166 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 173 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 package alien
 
@@ -53,6 +53,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -127,6 +130,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -5058,5 +5072,132 @@ func xalLinkEmitElf64(st []any) any {
 			}
 		}(),
 	)
+}
+
+// Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`.
+// local
+func xalElfU16le(bs string, off int64) int64 {
+	return (alAt(bs, off) | alWrap(alShl(alAt(bs, alWrap((off + 1))), 8)))
+}
+
+// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// local
+func xalElfU64le(bs string, off int64) int64 {
+	return (xalU32Le(bs, off) | alWrap(alShl(xalU32Le(bs, alWrap((off + 4))), 32)))
+}
+
+// True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
+// local
+func xalElfShstrEqBssP(bs string, pos int64, lim int64) bool {
+	return ((pos >= 0) &&
+		(alWrap((pos + 5)) <= lim) &&
+		(alAt(bs, pos) == 46) &&
+		(alAt(bs, alWrap((pos + 1))) == 98) &&
+		(alAt(bs, alWrap((pos + 2))) == 115) &&
+		(alAt(bs, alWrap((pos + 3))) == 115) &&
+		(alAt(bs, alWrap((pos + 4))) == 0))
+}
+
+// Scan section headers `i..shnum-1` for the `SHT_NOBITS` (8) `".bss"` section, returning its byte offset or -1.
+// local
+func xalElfFindBssShdrLoop(bs string, shoff int64, i int64, shnum int64, strOff int64, strEnd int64) int64 {
+	if (i >= shnum) {
+		return -1
+	} else {
+		hdr := alWrap((shoff + alWrap((i * 64))))
+		shName := xalU32Le(bs, hdr)
+		shType := xalU32Le(bs, alWrap((hdr + 4)))
+		if ((shType == 8) && alTruthy(xalElfShstrEqBssP(bs, alWrap((strOff + shName)), strEnd))) {
+			return hdr
+		} else {
+			return xalElfFindBssShdrLoop(bs, shoff, alWrap((i + 1)), shnum, strOff, strEnd)
+		}
+	}
+}
+
+// Locate the `.bss` `Elf64_Shdr` byte offset via `e_shoff` and `e_shstrndx`, returning -1 if absent or invalid.
+// local
+func xalElfFindBssShdr(bs string) int64 {
+	n := alLen(bs)
+	if (n < 176) {
+		return -1
+	} else {
+		shoff := xalElfU64le(bs, 40)
+		shent := xalElfU16le(bs, 58)
+		shnum := xalElfU16le(bs, 60)
+		shstr := xalElfU16le(bs, 62)
+		tblSz := alWrap((shnum * 64))
+		if ((!(shent == 64)) ||
+			(shnum <= 0) ||
+			(shstr >= shnum) ||
+			(shoff < 176) ||
+			(shoff > alWrap((n - tblSz)))) {
+			return -1
+		} else {
+			shstrHdr := alWrap((shoff + alWrap((shstr * 64))))
+			strType := xalU32Le(bs, alWrap((shstrHdr + 4)))
+			strOff := xalElfU64le(bs, alWrap((shstrHdr + 24)))
+			strSz := xalElfU64le(bs, alWrap((shstrHdr + 32)))
+			if ((!(strType == 3)) ||
+				(strOff < 0) ||
+				(strSz < 0) ||
+				(strOff > n) ||
+				(strSz > alWrap((n - strOff)))) {
+				return -1
+			} else {
+				return xalElfFindBssShdrLoop(bs, shoff, 0, shnum, strOff, alWrap((strOff + strSz)))
+			}
+		}
+	}
+}
+
+// True when `bs` begins with a valid little-endian ELF64 header and RW `PT_LOAD` at offset 120.
+// local
+func xalElf64RwHdrOkP(bs string) bool {
+	return ((alLen(bs) >= 176) &&
+		(alAt(bs, 0) == 127) &&
+		(alAt(bs, 1) == 69) &&
+		(alAt(bs, 2) == 76) &&
+		(alAt(bs, 3) == 70) &&
+		(alAt(bs, 4) == 2) &&
+		(alAt(bs, 5) == 1) &&
+		(xalU32Le(bs, 120) == 1) &&
+		(xalU32Le(bs, 124) == 6))
+}
+
+// Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` by `bss-size - 180224` on `-g` ELF64.
+func xalDbgPatchElfBssSize(bs string, bssSize int64) *string {
+	if (bssSize == 180224) {
+		return bs
+	} else if ((bssSize < 180224) || (!alTruthy(xalElf64RwHdrOkP(bs)))) {
+		return nil
+	} else {
+		bssHdr := xalElfFindBssShdr(bs)
+		if ((bssHdr < 176) || (alWrap((bssHdr + 64)) > alLen(bs))) {
+			return nil
+		} else {
+			pVaddr := xalElfU64le(bs, 136)
+			pMemsz := xalElfU64le(bs, 160)
+			shAddr := xalElfU64le(bs, alWrap((bssHdr + 16)))
+			shSzOff := alWrap((bssHdr + 32))
+			shSz := xalElfU64le(bs, shSzOff)
+			if (!((shAddr >= pVaddr) && (shSz >= 0) && (alWrap((shAddr + shSz)) == alWrap((pVaddr + pMemsz))))) {
+				return nil
+			} else {
+				delta := alWrap((bssSize - 180224))
+				newMemsz := alWrap((pMemsz + delta))
+				newShSz := alWrap((shSz + delta))
+				return bytesConcat(
+					[]any{
+						alSub(bs, 0, 160),
+						bytesU64(newMemsz),
+						alSub(bs, 168, shSzOff),
+						bytesU64(newShSz),
+						alSub(bs, alWrap((shSzOff + 8)), alLen(bs)),
+					},
+				)
+			}
+		}
+	}
 }
 
