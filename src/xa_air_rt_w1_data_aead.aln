@@ -647,7 +647,7 @@
             (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ nlen (+ alen plen)) 4))))
             (let* ((out val (call "rt_str_alloc" (+ plen 16)))
                    (op i64 (+ (- (val->i64 out) 2) 16))
-                   (ctx ptr (alloca 104)))
+                   (ctx ptr (alloca 112)))
               (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
               (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
               (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
@@ -657,7 +657,7 @@
               (store i64 ctx 48 op)
               (store i64 ctx 56 (+ op plen))
               (store i64 ctx 64 0)
-              (store i64 ctx 80 nlen) (store i64 ctx 88 0) (store i64 ctx 96 0)
+              (store i64 ctx 80 nlen) (store i64 ctx 88 0) (store i64 ctx 96 0) (store i64 ctx 104 0)
               (if (== (call "rt_w1d_aes_gcm_dispatch" ctx (if (== klen 32) 14 10)) 1) (ret out) (ret (nil))))))))
 
     ;; Shared AES-GCM open for `klen` = 16 or 32 (`anyiv` = 0 requires 12-byte nonce; 1 accepts 1..2^28 bytes).
@@ -682,7 +682,7 @@
               (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ nlen (+ alen clen)) 4))))
               (let* ((out val (call "rt_str_alloc" clen))
                      (cp i64 (+ (- (val->i64 ct) 2) 16))
-                     (ctx ptr (alloca 104)))
+                     (ctx ptr (alloca 112)))
                 (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
                 (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
                 (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
@@ -692,7 +692,7 @@
                 (store i64 ctx 48 (+ (- (val->i64 out) 2) 16))
                 (store i64 ctx 56 (+ cp clen))
                 (store i64 ctx 64 1)
-                (store i64 ctx 80 nlen) (store i64 ctx 88 0) (store i64 ctx 96 0)
+                (store i64 ctx 80 nlen) (store i64 ctx 88 0) (store i64 ctx 96 0) (store i64 ctx 104 0)
                 (if (== (call "rt_w1d_aes_gcm_dispatch" ctx (if (== klen 32) 14 10)) 1) (ret out) (ret (nil)))))))))
 
     ;; `bytes-aes128-gcm-seal(key, nonce, aad, plaintext) -> str(len(pt) + 16)`.

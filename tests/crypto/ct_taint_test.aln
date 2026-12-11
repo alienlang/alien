@@ -189,6 +189,12 @@
        "    (i32-vec-argon2-fill-block w 0 w 0 v 0 1)))\n"
        "(def- leak-argon2-xorp ((v i32-vec) (x i64)) -> i32-vec (i32-vec-argon2-fill-block v 0 v 0 v 0 (fxand x 1)))\n"
        "(def- leak-argon2-out ((v i32-vec)) -> i64 (if (fx= (at (i32-vec-argon2-fill-block v 0 v 0 v 0 0) 0) 0) 1 2))\n"
+       "(def- ok-tls13-seal ((h i64) (m str)) -> str (secret-slot-tls13-seal 1 h 0 23 m))\n"
+       "(def- ok-tls13-open ((h i64) (r str)) -> i64 (if (null (secret-slot-tls13-open 1 h 0 r)) 0 1))\n"
+       "(def- leak-tls13-seal-seq ((h i64) (q i64)) -> str (secret-slot-tls13-seal 1 h q 23 \"pt\"))\n"
+       "(def- leak-tls13-seal-ict ((h i64) (c i64)) -> str (secret-slot-tls13-seal 1 h 0 c \"pt\"))\n"
+       "(def- leak-tls13-seal-out ((h i64) (m str)) -> i64 (if (fx= (byte (secret-slot-tls13-seal 1 h 0 23 m) 5) 0) 1 2))\n"
+       "(def- leak-tls13-open-out ((h i64) (r str)) -> i64 (let ((p (secret-slot-tls13-open 1 h 0 r))) (if (and (stringp p) (fx= (byte p 0) 0)) 1 2)))\n"
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-branch 3 4)) (print (leak-table \"abcdefgh\" 3)) (print (leak-div 3))\n"
        "         (print (leak-shift 3)) (print (leak-len 3)) (print (leak-alias 3 \"abcdefgh\"))\n"
@@ -215,7 +221,12 @@
        "         (print (ok-modexp-base \"A\")) (print (ok-modexp-exp \"A\")) (print (ok-modexp-mod \"A\"))\n"
        "         (print (ok-modexp-all \"A\" \"A\" \"A\")) (print (leak-modexp-base \"A\")) (print (leak-modexp-exp \"A\"))\n"
        "         (print (leak-modexp-mod \"A\")) (print (leak-modexp-sub \"A\"))\n"
-       "         (let ((av (i32-vec-make 256 0)))\n"
+       "         (let ((av (i32-vec-make 256 0))\n"
+       "               (sh (secret-slot-from-bytes \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\")))\n"
+       "           (let ((rec (ok-tls13-seal sh \"A\")))\n"
+       "             (print (ok-tls13-open sh rec)) (print (len (leak-tls13-seal-seq sh 1)))\n"
+       "             (print (len (leak-tls13-seal-ict sh 23))) (print (leak-tls13-seal-out sh \"A\"))\n"
+       "             (print (leak-tls13-open-out sh rec)) (secret-slot-wipe! sh))\n"
        "           (print (len (ok-argon2-chain av))) (print (len (leak-argon2-xorp av 0))) (print (leak-argon2-out av))) 0))\n"))
 
 ;; x86-64 coalesced bounds window: r14 <u len << 3 and r14 - 96 >= 0 (test/js), then past a label a store of the
@@ -1139,13 +1150,17 @@
                       (list "leak-modexp-mod:0s" "secret branch")
                       (list "leak-modexp-sub:0s" "possible 1-byte result")
                       (list "leak-argon2-xorp:0v,1x" "xor flag")
-                      (list "leak-argon2-out:0v" "secret branch")))
+                      (list "leak-argon2-out:0v" "secret branch")
+                      (list "leak-tls13-seal-seq:1x" "seq passed to rt_b_secret_slot_tls13_seal")
+                      (list "leak-tls13-seal-ict:1x" "content-type passed to rt_b_secret_slot_tls13_seal")
+                      (list "leak-tls13-seal-out:1s" "secret branch")
+                      (list "leak-tls13-open-out:1s" "secret branch")))
          (pass (list "ok-sub-digest:0s" "ok-b2b-key:0s" "ok-b2b-param:0s" "ok-b2b-sub:0s"
                      "ok-sha1-key:0s" "ok-hmac-sha1:0s" "ok-sha1-sub:0s" "ok-hmac-sha1-sub:0s"
                      "ok-hmac256-init:0s" "ok-hmac256-keyed:0s" "ok-hmac256-init-sub:0s" "ok-hmac256-mac-sub:0s"
                     "ok-sha256-mid:0s" "ok-sha256-from-mid:0s" "ok-sha256-from-mid-sub:0s" "ok-patch-u32:0s"
                      "ok-modexp-base:0s" "ok-modexp-exp:0s" "ok-modexp-mod:0s" "ok-modexp-all:0s,1s,2s"
-                     "ok-argon2-chain:0v"))
+                     "ok-argon2-chain:0v" "ok-tls13-seal:1s" "ok-tls13-open:1s"))
          (r (run-verify ivf (ct-args (append pass (map-firsts cases))
                                      (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
          (out (car r))
