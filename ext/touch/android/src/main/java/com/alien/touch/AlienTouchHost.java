@@ -68,6 +68,7 @@ public final class AlienTouchHost implements AutoCloseable {
     /* Owner-thread reusable scratch buffers (zero per-frame JNI/encoding allocations). */
     private final long[] scratchMeta = new long[AlienJniBridge.META_EXT_LEN];
     private final int[] scratchReceipts = new int[AlienJniBridge.RECEIPTS_BUF_LEN];
+    private final int[] scratchEffectLen = new int[1];
     private byte[] scratchPayload = new byte[16384];
     private byte[] scratchAmev = new byte[256];
     private byte[] scratchAmmr = new byte[AmProtocol.AM_AMMR_HDR_SIZE + 64 * 12];
@@ -1322,9 +1323,16 @@ public final class AlienTouchHost implements AutoCloseable {
 
         /* Read and optionally acknowledge committed AMEF effects ONLY when non-empty (commitRes == 1). */
         if (commitRes > 0) {
-            byte[] rawEff = AlienJniBridge.nativeReadEffects(handle);
-            if (rawEff != null && rawEff.length > 0) {
-                AmProtocol.AmEffectPacket pkt = AmProtocol.decodeAmef(rawEff);
+            scratchEffectLen[0] = 0;
+            byte[] effOverflow = AlienJniBridge.nativeReadEffectsInto(handle, scratchPayload, scratchEffectLen);
+            int effLen = scratchEffectLen[0];
+            byte[] effBuf = (effOverflow != null) ? effOverflow : scratchPayload;
+            if (effOverflow != null && effOverflow.length > scratchPayload.length
+                    && effOverflow.length <= AmProtocol.AM_PATCH_BUF_BYTES) {
+                scratchPayload = effOverflow;
+            }
+            if (effLen > 0) {
+                AmProtocol.AmEffectPacket pkt = AmProtocol.decodeAmef(effBuf, effLen);
                 lastEffects = pkt;
                 if (effectHandler != null) {
                     effectHandler.onEffects(pkt);

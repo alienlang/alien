@@ -928,11 +928,15 @@ public final class AmProtocol {
 
     /** Strictly decode an AMEF v1 effect packet. Returns empty packet for empty/null input. */
     public static AmEffectPacket decodeAmef(byte[] bytes) {
-        if (bytes == null || bytes.length == 0) {
+        return decodeAmef(bytes, (bytes != null) ? bytes.length : 0);
+    }
+
+    public static AmEffectPacket decodeAmef(byte[] bytes, int len) {
+        if (bytes == null || len <= 0) {
             return new AmEffectPacket(0L, Collections.<AmEffectRecord>emptyList());
         }
-        if (bytes.length < AM_AMEF_HDR_SIZE || bytes.length > AM_EFFECT_BUF_BYTES) {
-            throw new IllegalArgumentException("Invalid AMEF length: " + bytes.length);
+        if (len > bytes.length || len < AM_AMEF_HDR_SIZE || len > AM_EFFECT_BUF_BYTES) {
+            throw new IllegalArgumentException("Invalid AMEF length: " + len);
         }
         int magic = rdI32(bytes, 0);
         if (magic != AM_MAGIC_AMEF) {
@@ -952,7 +956,7 @@ public final class AmProtocol {
         List<AmEffectRecord> list = new ArrayList<AmEffectRecord>(count);
         int pos = AM_AMEF_HDR_SIZE;
         for (int i = 0; i < count; i++) {
-            if (pos > bytes.length - 8) {
+            if (pos > len - 8) {
                 throw new IllegalArgumentException("Truncated AMEF record");
             }
             long effId = rdU32(bytes, pos);
@@ -960,7 +964,7 @@ public final class AmProtocol {
             int reserved = rdU8(bytes, pos + 5);
             int payloadLen = rdU16(bytes, pos + 6);
             pos += 8;
-            if (reserved != 0 || pos > bytes.length - payloadLen) {
+            if (reserved != 0 || pos > len - payloadLen) {
                 throw new IllegalArgumentException("Malformed AMEF record header/payload");
             }
             byte[] payload = new byte[payloadLen];
@@ -969,7 +973,7 @@ public final class AmProtocol {
             pos += payloadLen;
             list.add(new AmEffectRecord(effId, kind, payload, utf8));
         }
-        if (pos != bytes.length) {
+        if (pos != len) {
             throw new IllegalArgumentException("Trailing bytes in AMEF packet");
         }
         return new AmEffectPacket(codeEpoch, list);
