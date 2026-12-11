@@ -37,11 +37,14 @@
   (if (fx<= n 0) (bytes-concat acc)
     (i64-pos-loop (fx/ n 10) (cons (bytes-byte (fx+ 48 (fxmod n 10))) acc))))
 
+;; Render decimal i64 safely, including 61-bit FIXNUM_MIN without negation overflow.
 (def- i64-str ((n i64)) -> str
   (cond ((fx= n 0) "0")
+        ((fx= n -1152921504606846976) "-1152921504606846976")
         ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
         (t (i64-pos-loop n nil))))
 
+;; Read bounded host CSPRNG seed (capped at 256 B) or fall back to def-s.
 (def- read-seed ((sp any) (sl i64) (def-s str)) -> str !ffi
   (if (or (ffi-ptr-null? sp) (fx<= sl 0)) def-s
     (ffi-read-str sp (if (fx> sl 256) 256 sl))))
@@ -53,14 +56,17 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf cap s) n))))
 
+;; Escape JSON string bytes so error text never breaks worker JSON parsing.
 (def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
     (let ((c (byte s i)))
-      (cond ((fx= c 34) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-            ((fx= c 92) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
-            ((fx< c 32) (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
-            (t (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+      (json-esc-loop s (fx+ i 1) n
+        (cond
+          ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
+          ((fx< c 32) (strbuf-push-byte! sb 32))
+          (t (strbuf-push-byte! sb c)))))))
 
+;; Return a JSON-safe escaped copy of s.
 (def- json-esc ((s str)) -> str (json-esc-loop s 0 (len s) (strbuf-new (len s))))
 
 (def- jbool ((b bool)) -> str (if b "true" "false"))
@@ -85,12 +91,12 @@
               (os-ent (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-WIFI) 3 0 0 0 1000
                         0 0 0 0 0 0 0 0 7 "HomeWiFi" "" "os://wifi/home" "" "" "" "" "wifi-psk-secret")))
          (match imp-r
-           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" e "\"}") out-ptr out-cap))
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
            ((res/Ok es)
             (let* ((cat-os-blocked (res/err-p (vimp/vlt-backup-export-rk1 uuid16 (cons os-ent es) rk-str rng)))
                    (bk-r (vimp/vlt-backup-export-rk1 uuid16 es rk-str rng)))
               (match bk-r
-                ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" e "\"}") out-ptr out-cap))
+                ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
                 ((res/Ok bk)
                  (let* ((bk-tamp (cat (sub bk 0 20) (bytes-byte (fxxor (byte bk 20) 1)) (sub bk 21 (len bk))))
                         (tamp-blocked (res/err-p (vimp/vlt-backup-restore-rk1 bk-tamp rk-str)))

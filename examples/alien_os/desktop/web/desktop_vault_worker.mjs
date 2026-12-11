@@ -77,6 +77,12 @@ function withAllocs(strs, fn) {
   }
 }
 
+function wipeWasmExports(exp) {
+  if (!exp) return;
+  try { if (typeof exp.alien_wasm_reset === 'function') exp.alien_wasm_reset(); } catch (_) {}
+  try { if (exp.memory && exp.memory.buffer) new Uint8Array(exp.memory.buffer).fill(0); } catch (_) {}
+}
+
 function handleReq(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { reqId, op, bootId, workerInc, authEpoch, lockEpoch } = msg;
@@ -87,8 +93,8 @@ function handleReq(msg) {
   if (op === 'WIPE_AND_ACK') {
     let acked = 0;
     try { if (e && typeof e.vlt_wasm_wipe_ack === 'function') acked = Number(e.vlt_wasm_wipe_ack()); } catch (_) {}
-    try { if (e && typeof e.alien_wasm_reset === 'function') e.alien_wasm_reset(); } catch (_) {}
-    try { if (e2 && typeof e2.alien_wasm_reset === 'function') e2.alien_wasm_reset(); } catch (_) {}
+    wipeWasmExports(e);
+    wipeWasmExports(e2);
     v2Inst = null; e2 = null;
     dead = true;
     sessionMeta.lockEpoch = Number(lockEpoch || (sessionMeta.lockEpoch + 1));
@@ -144,6 +150,9 @@ function handleReq(msg) {
     } else if (op === 'RUN_V2_LAB') {
       const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
       if (!seedHex) { port.postMessage({ reqId, ok: false, error: 'ERR_RNG: missing CSPRNG seed' }); return; }
+      if (seedHex.length > MAX_REQ_STR_BYTES) {
+        port.postMessage({ reqId, ok: false, error: 'ERR_SIZE: seed exceeds 1 MiB cap' }); return;
+      }
       if (!e2) {
         if (!(msg.v2WasmBytes instanceof Uint8Array)) {
           port.postMessage({ reqId, ok: false, error: 'ERR_ARG: missing vaultd_v2.wasm bytes' }); return;
@@ -161,18 +170,26 @@ function handleReq(msg) {
           : (msg.demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo' : ''));
       if (!fnName || typeof e2[fnName] !== 'function') {
         resObj = { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(msg.demoKind)}` };
+      } else if (typeof e2.alien_wasm_alloc !== 'function' || typeof e2.alien_wasm_free !== 'function' || !e2.memory) {
+        resObj = { ok: false, error: 'ERR_CORRUPT: vaultd_v2.wasm missing allocator/memory exports' };
       } else {
         const sb = TE.encode(seedHex);
         const sp = Number(e2.alien_wasm_alloc(sb.length || 1));
         const op2 = Number(e2.alien_wasm_alloc(32768));
         try {
-          new Uint8Array(e2.memory.buffer, sp, sb.length).set(sb);
-          const n2 = Number(e2[fnName](sp, BigInt(sb.length), op2, 32768n));
-          resObj = n2 >= 0 ? JSON.parse(TD.decode(new Uint8Array(e2.memory.buffer, op2, n2).slice()))
-            : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
+          if (sp <= 0 || op2 <= 0) {
+            resObj = { ok: false, error: 'ERR_NOMEM: vaultd_v2 alloc failed' };
+          } else {
+            new Uint8Array(e2.memory.buffer, sp, sb.length).set(sb);
+            const n2 = Number(e2[fnName](sp, BigInt(sb.length), op2, 32768n));
+            resObj = (n2 >= 0 && n2 <= 32768)
+              ? JSON.parse(TD.decode(new Uint8Array(e2.memory.buffer, op2, n2).slice()))
+              : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
+          }
         } finally {
-          try { new Uint8Array(e2.memory.buffer, sp, sb.length).fill(0); e2.alien_wasm_free(sp); } catch (_) {}
-          try { new Uint8Array(e2.memory.buffer, op2, 32768).fill(0); e2.alien_wasm_free(op2); } catch (_) {}
+          sb.fill(0);
+          try { if (sp > 0) { new Uint8Array(e2.memory.buffer, sp, sb.length).fill(0); e2.alien_wasm_free(sp); } } catch (_) {}
+          try { if (op2 > 0) { new Uint8Array(e2.memory.buffer, op2, 32768).fill(0); e2.alien_wasm_free(op2); } } catch (_) {}
         }
       }
     } else {
@@ -180,9 +197,11 @@ function handleReq(msg) {
     }
     port.postMessage({ reqId, lockEpoch: sessionMeta.lockEpoch, ...resObj });
   } catch (err) {
-    // On any Wasm trap/exception, wipe & reset instance immediately and mark worker dead (RT-12).
+    // On any Wasm trap/exception, wipe & reset both instances immediately and mark worker dead (RT-12).
     try { if (e && typeof e.vlt_wasm_wipe_ack === 'function') e.vlt_wasm_wipe_ack(); } catch (_) {}
-    try { if (e && typeof e.alien_wasm_reset === 'function') e.alien_wasm_reset(); } catch (_) {}
+    wipeWasmExports(e);
+    wipeWasmExports(e2);
+    v2Inst = null; e2 = null;
     dead = true;
     port.postMessage({ reqId, ok: false, error: `ERR_TRAP: ${String(err && err.message ? err.message : err)}` });
   }

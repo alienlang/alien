@@ -597,6 +597,7 @@ static uint16_t ht_val[HT_SIZE];
 static void gif_write_lzw_rect(FILE *f, const uint8_t *buf, int stride,
                                int sx, int sy, int dx, int dy, int rw, int rh,
                                int delay_cs, int has_trans, uint8_t trans_idx) {
+    if (rw <= 0 || rh <= 0 || stride <= 0) return;
     int d_cs = delay_cs < 0 ? 0 : (delay_cs > 65535 ? 65535 : delay_cs);
     uint8_t gce[8] = {0x21, 0xF9, 0x04, (uint8_t)(has_trans ? 0x05 : 0x04),
                       (uint8_t)(d_cs & 0xFF), (uint8_t)((d_cs >> 8) & 0xFF),
@@ -1672,6 +1673,7 @@ static int run_combine_3pane(const char *ios_path, const char *and_path, const c
 
     int64_t out_frames = 0;
     int64_t out_total_cs = 0;
+    int err_dec = 0;
     for (int64_t t_cs = 0; t_cs < total_cs; ) {
         int64_t rem = total_cs - t_cs;
         int64_t delay64 = (dt_cs <= rem) ? dt_cs : rem;
@@ -1682,13 +1684,16 @@ static int run_combine_3pane(const char *ios_path, const char *and_path, const c
         while (!top_done && (top_want_final || top_end_cs <= t_cs)) {
             int r = gif_dec_next_frame(&top);
             if (r == 1) top_end_cs += (top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2);
+            else if (r < 0) { err_dec = 1; top_done = 1; break; }
             else { top_done = 1; break; }
         }
         while (!bot_done && (bot_want_final || bot_end_cs <= t_cs)) {
             int r = gif_dec_next_frame(&bot);
             if (r == 1) bot_end_cs += (bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2);
+            else if (r < 0) { err_dec = 1; bot_done = 1; break; }
             else { bot_done = 1; break; }
         }
+        if (err_dec) break;
 
         draw_3pane_frame(&canvas, top.canvas, top.w, top.h, ios_l, ios_r,
                          bot.canvas, bot.w, bot.h, and_r, &ct, (double)t_cs / 100.0);
@@ -1708,7 +1713,7 @@ static int run_combine_3pane(const char *ios_path, const char *and_path, const c
     gif_write_comment(f, comment);
     fputc(0x3B, f);
     long out_bytes = ftell(f);
-    int err = ferror(f);
+    int err = ferror(f) || err_dec;
     if (fclose(f) != 0) err = 1;
 
     free(canvas.rgb); free(cur); free(prev); free(delta_buf); free(qc);
