@@ -20,6 +20,8 @@
 (import os_vault_sync :as vsy)
 (import os_vault_store_v2 :as vs2)
 (import os_vault_sync_relay :as vrl)
+(import os_vault_pq_access :as pqa)
+(import os_vault_pq_sync :as pqs)
 
 (def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
   (if ok (cons (fx+ (car b) 1) (cdr b))
@@ -517,6 +519,140 @@
                   "Track C Adversarial Dumb Relay: 0 plaintext leak, reorder/duplicate/tamper/forged rejected & byte-exact convergence OK")))
     t2))
 
+;; 6. Track 4: Post-Quantum Hybrid AlienKey v2.1 (AOSVLTSYNC2: ML-KEM-768 + X25519, ML-DSA-65 + Ed25519, PQ-0..PQ-6)!
+(def- run-pq-hybrid-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av4-pq-v21"))
+         ;; 1) PQ-0..PQ-6 scalar mutant & boundary pins:
+         (mut-ok
+           (and (pqa/os-vlt-pq-genesis-ok 0 0 1 1 1 0 0 0 1 1 1 1 1)
+                (not (pqa/os-vlt-pq-genesis-ok 0 0 1 0 1 0 0 0 1 1 1 1 1))
+                (pqa/os-vlt-pq-wrap-ok 5 1 0 32 1 1 1088 12 48 1 1 1)
+                (not (pqa/os-vlt-pq-wrap-ok 5 1 1 32 1 1 1088 12 48 1 1 1))
+                (not (pqa/os-vlt-pq-wrap-ok 5 1 0 32 1 1 1088 12 48 1 1 0))
+                (pqa/os-vlt-pq-sig-ok 2 1 1 0 1 1 1952 3309 1 1)
+                (not (pqa/os-vlt-pq-sig-ok 2 1 1 0 1 1 1952 3309 1 0))
+                ;; Forbid MIG-0 -> MIG-2 jump, MIG-1 -> MIG-1 repeat, revocation_occurred=2, unfreeze, next_ep==MAX-EP!
+                (not (pqa/os-vlt-pq-epoch-transition-ok 1 0 1 0 0 0 1 0 0 1 1 0 0 1 1 1 2 0 0 0 10 20 1 1 1 1 1 0 1 1 1))
+                (not (pqa/os-vlt-pq-epoch-transition-ok 1 1 2 0 0 0 1 1 0 1 0 0 0 1 1 1 2 0 0 0 10 20 1 1 1 1 1 0 1 1 1))
+                (not (pqa/os-vlt-pq-epoch-transition-ok 1 2 3 2 1 2 1 1 1 1 1 0 0 1 1 1 2 0 0 0 10 20 1 1 1 1 1 0 1 1 1))
+                (not (pqa/os-vlt-pq-epoch-transition-ok 1 2 3 0 0 0 1 1 1 1 1 1 0 1 1 1 2 0 0 0 10 20 1 1 1 1 1 0 1 1 1))
+                (not (pqa/os-vlt-pq-epoch-transition-ok 1 4503599627370494 4503599627370495 0 0 0 1 1 1 1 1 0 0 1 1 1 2 0 0 0 10 20 1 1 1 1 1 0 1 1 1))
+                ;; Departing-only quorum (continuing_voters_count=0) forbidden!
+                (not (pqa/os-vlt-pq-quorum-finalize-ok 3 2 0 0 0 1 1 1 1 1 1))
+                ;; PQ-6 fresh-vault rotation requires old_sync_halted=1 & fresh uuid:
+                (pqa/os-vlt-pq-fork-rotate-ok 1 1 1 0 0 1 1 1 0 0 0 1 1 1 1 1)
+                (not (pqa/os-vlt-pq-fork-rotate-ok 0 1 1 0 0 1 1 1 0 0 0 1 1 1 1 1))))
+         (t1 (chk t0 mut-ok "Track 4 PQ-0..PQ-6 scalar mutants (MIG-0->2, MIG-1->1, revoc=2, departing-only, unfreeze, MAX-EP) OK"))
+         ;; 2) Real 3-device (A, B, C) FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 Hybrid Sync E2E!
+         (uuid "pq-vault-uuid-01")
+         (ka (res/ok-val (pqs/vlt-pq-device-keygen uuid "pq-dev-A-0000001" 64 rng)))
+         (kb (res/ok-val (pqs/vlt-pq-device-keygen uuid "pq-dev-B-0000002" 64 rng)))
+         (kc (res/ok-val (pqs/vlt-pq-device-keygen uuid "pq-dev-C-0000003" 64 rng)))
+         (ma (pqs/vaultpqdevicekeys-member ka)) (mb (pqs/vaultpqdevicekeys-member kb)) (mc (pqs/vaultpqdevicekeys-member kc))
+         (rcpt (vhw/make-vaultactionrcptv2 t t 18 7 4096 t t t t t t 90000))
+         ;; Fresh MIG-2 genesis on Device A (epoch=0, pq_enforced=1):
+         (sa0 (res/ok-val (pqs/vlt-pq-genesis uuid ka rcpt 1000 rng)))
+         ;; Epoch 1: A proposes adding B & C (3-device active roster), votes, and accepts!
+         (p1 (res/ok-val (pqs/vlt-pq-propose-epoch sa0 (list ma mb mc) t rcpt 2000 rng)))
+         (c1 (car p1))
+         (v1a (res/ok-val (pqs/vlt-pq-cast-vote sa0 c1 rng)))
+         (sa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car v1a) c1 (list (cdr v1a)) rcpt 2100)))
+         ;; Bootstrap B and C to Epoch 1 state (representing checkpoint bootstrap with zero subsequent envelopes):
+         (ek1 (cdr p1))
+         (sb1 (pqs/make-vaultpqstate uuid kb 1 0 t t nil nil 0 (pqs/vaultpqstate-ckpt-digest sa1)
+                (pqs/vaultpqepochctrl-ctrl-digest c1) (pqs/vaultpqepochctrl-key-commit c1) ek1
+                (pqs/vaultpqepochctrl-members c1) nil (pqs/vaultpqstate-overflow-chain sa1) 0 nil 0 ""))
+         (sc1 (pqs/make-vaultpqstate uuid kc 1 0 t t nil nil 0 (pqs/vaultpqstate-ckpt-digest sa1)
+                (pqs/vaultpqepochctrl-ctrl-digest c1) (pqs/vaultpqepochctrl-key-commit c1) ek1
+                (pqs/vaultpqepochctrl-members c1) nil (pqs/vaultpqstate-overflow-chain sa1) 0 nil 0 ""))
+         ;; Verify canonical 142 B header prefix & envelope size <= 256 KiB!
+         (hdr-ok (and (equal (sub (pqs/vaultpqepochctrl-body-bytes c1) 0 17) (pqs/AOSVLTSYNC2-CTRL-MAGIC))
+                      (fx<= (pqs/vlt-pq-envelope-bytes-estimate c1 3) (pqs/AOSVLTSYNC2-MAX-ENVELOPE))))
+         ;; Epoch 2: A proposes 3-device rotation; A & B cast 2-of-3 parent-quorum Ed25519 + ML-DSA-65 votes!
+         (p2 (res/ok-val (pqs/vlt-pq-propose-epoch sa1 (list ma mb mc) t rcpt 3000 rng)))
+         (c2 (car p2))
+         (v2a (res/ok-val (pqs/vlt-pq-cast-vote sa1 c2 rng)))
+         (v2b (res/ok-val (pqs/vlt-pq-cast-vote sb1 c2 rng)))
+         ;; Negative: classical downgrade (next_pq = nil) rejected!
+         (down-err (pqs/vlt-pq-propose-epoch sa1 (list ma mb mc) nil rcpt 3000 rng))
+         ;; Negative: relay-tampered kem_ct under unchanged hash -> transient ERR_FRAME (NOT ERR_AUTH)!
+         (w-b (car (cdr (pqs/vaultpqepochctrl-wraps c2))))
+         (bad-kct (cat (bytes-byte (fxxor (byte (pqs/vaultpqepochwrap-kem-ct w-b) 0) 1))
+                       (sub (pqs/vaultpqepochwrap-kem-ct w-b) 1 (len (pqs/vaultpqepochwrap-kem-ct w-b)))))
+         (w-b-relay (pqs/make-vaultpqepochwrap (pqs/vaultpqepochwrap-dev-id w-b) (pqs/vaultpqepochwrap-eph-pk w-b)
+                      (pqs/vaultpqepochwrap-kem-ct-hash w-b) bad-kct (pqs/vaultpqepochwrap-nonce12 w-b)
+                      (pqs/vaultpqepochwrap-wrapped-ek w-b)))
+         (r-relay (pqs/vlt-pq-unwrap-epoch-key uuid 2 kb w-b-relay (pqs/vaultpqepochctrl-key-commit c2)))
+         (relay-is-frame (match r-relay ((res/Err e) (fx>= (string-find e "ERR_FRAME" 0) 0)) (_ nil)))
+         ;; Negative: split-key malicious wrap (valid kem_ct hash, wrong plaintext key) -> uniform ERR_AUTH!
+         (split-w (res/ok-val (pqs/vlt-pq-wrap-epoch-key uuid 2 mb (cr/sha256 "wrong-split-key")
+                                (pqs/vaultpqepochctrl-key-commit c2) rng)))
+         (r-split (pqs/vlt-pq-unwrap-epoch-key uuid 2 kb split-w (pqs/vaultpqepochctrl-key-commit c2)))
+         (split-is-auth (match r-split ((res/Err e) (fx>= (string-find e "ERR_AUTH" 0) 0)) (_ nil)))
+         ;; Negative: proposer sig replayed as vote sig (domain separation!) & tampered ML-DSA-65 sig rejected!
+         (bad-votes-dom (list (pqs/vaultpqepochctrl-proposer-sig c2) (cdr v2b)))
+         (dom-rej (res/err-p (pqs/vlt-pq-accept-epoch (car v2a) c2 bad-votes-dom rcpt 3100)))
+         (bad-dsa-sig (let* ((s0 (pqs/vaultpqsigentry-sig-mldsa (cdr v2b)))
+                             (s1 (cat (bytes-byte (fxxor (byte s0 0) 1)) (sub s0 1 (len s0)))))
+                        (pqs/make-vaultpqsigentry (pqs/vaultpqsigentry-signer-id (cdr v2b))
+                                                  (pqs/vaultpqsigentry-sig-ed (cdr v2b)) s1)))
+         (dsa-rej (res/err-p (pqs/vlt-pq-accept-epoch (car v2a) c2 (list (cdr v2a) bad-dsa-sig) rcpt 3100)))
+         ;; Negative: duplicate vote from A rejected by PQ-4!
+         (dup-rej (res/err-p (pqs/vlt-pq-accept-epoch (car v2a) c2 (list (cdr v2a) (cdr v2a)) rcpt 3100)))
+         ;; Valid 2-of-3 quorum acceptance on A, B, and C!
+         (sa2 (res/ok-val (pqs/vlt-pq-accept-epoch (car v2a) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)))
+         (sb2 (res/ok-val (pqs/vlt-pq-accept-epoch (car v2b) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)))
+         (sc2 (res/ok-val (pqs/vlt-pq-accept-epoch sc1 c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)))
+         ;; Seal real AOSVLTSYNC2 data frame from C at Epoch 2, verify idempotent reinstall preserves sender_msg_count!
+         (df2c (res/ok-val (pqs/vlt-pq-seal-data-frame sc2 1 3200 1 "uid-pq-1" "pq-secret-ep2" rng)))
+         (sc2-idem (res/ok-val (pqs/vlt-pq-accept-epoch (car df2c) c2 (list (cdr v2a) (cdr v2b)) rcpt 3210)))
+         (pt2-ok (equal (res/ok-val (pqs/vlt-pq-open-data-frame sa2 (cdr df2c))) "pq-secret-ep2"))
+         ;; Legacy AOSVLTSYNC1 data frame rejected post-MIG-1!
+         (df-v1 (pqs/make-vaultpqdataframe "AOSVLTSYNC1" uuid 2 (pqs/vaultpqstate-ctrl-digest sa2)
+                  (pqs/vaultpqstate-key-commit sa2) t "pq-dev-C-0000003" 1 3200 1 "uid-pq-1"
+                  "123456789012" (pqs/vaultpqdataframe-ct (cdr df2c)) "sig"))
+         (v1-rej (res/err-p (pqs/vlt-pq-open-data-frame sa2 df-v1)))
+         (t2 (chk t1 (and hdr-ok (res/err-p down-err) relay-is-frame split-is-auth
+                          dom-rej dsa-rej dup-rej pt2-ok v1-rej
+                          (fx= (pqs/vaultpqstate-sender-msg-count sc2-idem) 1))
+                  "Track 4 Live FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65: 2-of-3 quorum, split-key ERR_AUTH, relay ERR_FRAME, domain sep & idempotent msg_count OK"))
+         ;; 3) Epoch 3: Revoke Device C -> advances min_sync_epoch:=3, excludes C from wraps, blocks C's Epoch 2 frame!
+         (p3 (res/ok-val (pqs/vlt-pq-propose-epoch sa2 (list ma mb) t rcpt 4000 rng)))
+         (c3 (car p3))
+         (v3a (res/ok-val (pqs/vlt-pq-cast-vote sa2 c3 rng)))
+         (v3b (res/ok-val (pqs/vlt-pq-cast-vote sb2 c3 rng)))
+         ;; Conflicting vote at same epoch 3 rejected by monotonic vote linearization!
+         (c3-alt (pqs/make-vaultpqepochctrl uuid 3 2 3 (pqs/vaultpqepochctrl-parent-digest c3) t
+                   (pqs/vaultpqepochctrl-key-commit c3) (pqs/vaultpqepochctrl-proposer-id c3)
+                   (pqs/vaultpqepochctrl-members c3) nil (pqs/vaultpqepochctrl-tombstones c3)
+                   (pqs/vaultpqepochctrl-overflow-chain c3) (pqs/vaultpqepochctrl-wraps c3)
+                   (pqs/vaultpqepochctrl-proposer-sig c3) (cr/sha256 "conflicting-ep3")
+                   (pqs/vaultpqepochctrl-body-bytes c3)))
+         (equiv-rej (res/err-p (pqs/vlt-pq-cast-vote (car v3a) c3-alt rng)))
+         (sa3 (res/ok-val (pqs/vlt-pq-accept-epoch (car v3a) c3 (list (cdr v3a) (cdr v3b)) rcpt 4100)))
+         (sb3 (res/ok-val (pqs/vlt-pq-accept-epoch (car v3b) c3 (list (cdr v3a) (cdr v3b)) rcpt 4100)))
+         (c-excluded (res/err-p (pqs/vlt-pq-accept-epoch sc2 c3 (list (cdr v3a) (cdr v3b)) rcpt 4100)))
+         (old-c-df-rej (res/err-p (pqs/vlt-pq-open-data-frame sa3 (cdr df2c))))
+         (df3a (res/ok-val (pqs/vlt-pq-seal-data-frame sa3 1 4200 1 "uid-pq-2" "post-revoke-ep3" rng)))
+         (ep3-ok (equal (res/ok-val (pqs/vlt-pq-open-data-frame sb3 (cdr df3a))) "post-revoke-ep3"))
+         ;; 4) Persistent ERR_FORK halt + PQ-6 fresh-vault MIG-2 rotation!
+         (sa3-hlt (pqs/vlt-pq-record-fork-halt sa3))
+         (hlt-blocks-send (res/err-p (pqs/vlt-pq-seal-data-frame sa3-hlt 2 4300 1 "uid-pq-3" "blocked" rng)))
+         (new-uuid "pq-vault-rot--02")
+         (ka-rot (res/ok-val (pqs/vlt-pq-device-keygen new-uuid "pq-dev-A-rot0001" 192 rng)))
+         (same-uuid-rej (res/err-p (pqs/vlt-pq-fork-rotate sa3-hlt uuid ka-rot rcpt 4400 rng)))
+         (sa-rot (res/ok-val (pqs/vlt-pq-fork-rotate sa3-hlt new-uuid ka-rot rcpt 4400 rng)))
+         (t3 (chk t2 (and equiv-rej c-excluded old-c-df-rej ep3-ok
+                          (fx= (pqs/vaultpqstate-min-sync-epoch sa3) 3)
+                          (fx= (len (pqs/vaultpqstate-tombstones sa3)) 1)
+                          hlt-blocks-send same-uuid-rej
+                          (fx= (pqs/vaultpqstate-epoch sa-rot) 0)
+                          (pqs/vaultpqstate-pq-enforced sa-rot)
+                          (not (pqs/vaultpqstate-sync-halted sa-rot))
+                          (not (pqs/vaultpqstate-has-voted sa-rot)))
+                  "Track 4 Revocation (min_sync_epoch:=3, C excluded & old frame rejected), Vote Equivocation Block & PQ-6 Fresh-Vault Rotation OK")))
+    t3))
+
 (def- has-flag-p ((args (list str)) (f str)) -> bool
   (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag-p (cdr args) f))))
 
@@ -529,8 +665,9 @@
          (t4 (run-v2-hw-uv-and-interop-tests t3))
          (t5 (run-v2-sync-tests t4))
          (t6 (run-v2-store-and-relay-tests t5))
-         (pass (car t6))
-         (fail (cdr t6)))
+         (t7 (run-pq-hybrid-tests t6))
+         (pass (car t7))
+         (fail (cdr t7)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_v2_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
