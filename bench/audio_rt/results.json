@@ -440,5 +440,78 @@
       "rtf": 226
     }
   ]
+},
+"phase3_linux_x64": {
+  "rnnoise_vs_xiph_v0_1_1": {
+    "comparator": "xiph/rnnoise v0.1.1 (1cbdbcf1283499bbb2230a6b0f126eb9b236defd)",
+    "frames_per_call": 480,
+    "sample_rate": 48000,
+    "budget_us": 10000.0,
+    "parity": {
+      "ex_rel_err": 9.84588e-07,
+      "feat_max_err": 0.000921957,
+      "gain_max_err": 0.000991285,
+      "snr_fused_db": 83.1,
+      "snr_unfused_db": 85.37,
+      "vad_f1": 1.0,
+      "sdr_diff_db": 0.0001
+    },
+    "wasm_bytes_raw": 122160,
+    "wasm_bytes_gzip": 98937,
+    "x64_direct_us_median": 95.62,
+    "x64_direct_rtf": 104.6,
+    "x64_direct_speedup_vs_c": 1.68,
+    "c11_native_us_median": 52.62,
+    "c11_native_rtf": 190.0,
+    "c11_native_speedup_vs_c": 3.06,
+    "wasm_v8_us_median": 65.31,
+    "wasm_v8_rtf": 153.1,
+    "wasm_v8_speedup_vs_native_c": 2.46,
+    "wasm_bun_us_median": 76.05,
+    "wasm_bun_rtf": 131.5,
+    "xiph_c_us_median": 160.26,
+    "xiph_c_rtf": 62.4
+  },
+  "opus_vs_libopus_1_5_2": {
+    "comparator": "libopus 1.5.2 (AVX2/SSE4.1 release build)",
+    "range_coder_10k_mismatches": 0,
+    "security_fuzzer_20k_nonfinite": 0,
+    "libopus_to_alien_snr_db": {
+      "celt24m": 90.81,
+      "celt64m": 136.43,
+      "celt128s": 135.2,
+      "silk16m": 62.16,
+      "silk24s": 49.3,
+      "hyb48m": 147.17
+    },
+    "opus_compare_dec_pct": {
+      "celt64m": 100.0,
+      "celt128s": 100.0,
+      "silk16m": 34.2,
+      "hyb48m": 52.1
+    },
+    "audited_dsp_kernels_us_median": {
+      "celt_imdct_960": { "x64_direct": 12.0, "c11": 4.6, "libopus_avx2": 3.68 },
+      "celt_mdct_960":  { "x64_direct": 10.74, "c11": 4.66, "libopus_avx2": 3.78 },
+      "pitch_xcorr":    { "x64_direct": 6.58, "c11": 12.98, "libopus_avx2": 2.01 },
+      "silk_resamp_8k": { "x64_direct": 2.32, "c11": 1.55, "libopus_avx2": 3.51, "x64_speedup": 1.51, "c11_speedup": 2.23 },
+      "silk_resamp_12k":{ "x64_direct": 2.44, "c11": 1.51, "libopus_avx2": 3.73, "x64_speedup": 1.53, "c11_speedup": 2.5 },
+      "silk_resamp_16k":{ "x64_direct": 2.47, "c11": 1.68, "libopus_avx2": 3.99, "x64_speedup": 1.61, "c11_speedup": 2.37 }
+    }
+  },
+  "synth_fx_p3_128fr_us_median": {
+    "fm4_synth":     { "x64_direct": 87.74, "c11": 49.49, "wasm_v8": 77.09, "wasm_bun": 90.25, "wasm_bytes": 10881 },
+    "wt_synth":      { "x64_direct": 23.16, "c11": 11.03, "wasm_v8": 19.14, "wasm_bun": 21.12, "wasm_bytes": 5792 },
+    "granular":      { "x64_direct": 10.18, "c11": 7.31,  "wasm_v8": 9.41,  "wasm_bun": 9.04,  "wasm_bytes": 6553 },
+    "zdf_ladder":    { "x64_direct": 31.32, "c11": 14.92, "wasm_v8": 16.27, "wasm_bun": 19.79, "wasm_bytes": 7026 },
+    "tape_sat":      { "x64_direct": 7.31,  "c11": 5.37,  "wasm_v8": 5.99,  "wasm_bun": 19.92, "wasm_bytes": 6543 },
+    "shimmer_delay": { "x64_direct": 4.26,  "c11": 4.27,  "wasm_v8": 3.81,  "wasm_bun": 3.62,  "wasm_bytes": 6756 }
+  },
+  "studio_v3_gh_pages": {
+    "audited_worklet_modules": 19,
+    "worker_utility_wasm_modules": 2,
+    "total_files": 67,
+    "live_url": "https://alienlang.github.io/alien/audio/"
+  }
 }
 }
