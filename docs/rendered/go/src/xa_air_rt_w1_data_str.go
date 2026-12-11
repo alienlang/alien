@@ -3313,8 +3313,17 @@ func xaAirRtW1dSlicePart05() any {
 									alSym("if"),
 									[]any{
 										alSym("and"),
-										[]any{alSym(">="), alSym("step"), 32},
 										[]any{alSym(">="), alSym("span"), 31},
+										[]any{
+											alSym("!="),
+											[]any{
+												alSym("load"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_avx2_fma"}},
+												0,
+											},
+											0,
+										},
 									},
 									[]any{
 										alSym("tailcall"),
