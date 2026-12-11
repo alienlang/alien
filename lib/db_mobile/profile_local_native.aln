@@ -40,13 +40,13 @@
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-exec-into h req-ptr req-len dst cap local-step-cb))
 
-;; Direct read-only point PK lookup on per-thread R1 handle h; writes raw Mv [found, row-or-null] into dst.
+;; Direct point PK lookup on per-thread R1 handle h committing VerifiedCache/quarantine before return.
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-get-pk h tid pk dst cap loc/fast-get-body))
+  (flib/r1-adm-get-pk-v2 h tid pk dst cap loc/fast-get-body-vcache))
 
-;; Direct read-only PK range scan on per-thread R1 handle h; writes raw Mv [rows...] into dst.
+;; Direct PK range scan on per-thread R1 handle h committing VerifiedCache/quarantine before return.
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-range-pk h tid lo hi lim dst cap loc/fast-range-body))
+  (flib/r1-adm-range-pk-v2 h tid lo hi lim dst cap loc/fast-range-body-vcache))
 
 ;; Pure ext-bytes open-load callback bridging LocalState to step-load-ext.
 (def- local-load-ext-cb ((st loc/LocalState) (nm str) (eb ext-bytes) (hm bool))

@@ -167,11 +167,31 @@ data class SearchDef(
     }
 }
 
-/** Typed options for opening a database via nativeOpenWithOpts / adm_db_open_with_opts. */
+/** Per-open ADMS verification policy matching AdmOpenOptsV2.open_verify in adm_core.h. */
+enum class OpenVerify(val code: Int) {
+    DEFAULT(0),
+    FULL(1),
+    LAZY_BLOCK(2)
+}
+
+/** Per-open or runtime ADMS segment format matching AdmOpenOptsV2.seg_format_override / adm_db_set_seg_format. */
+enum class SegFormat(val code: Int) {
+    DEFAULT(0),
+    V1(1),
+    V2(2)
+}
+
+/**
+ * Typed options for opening a database via nativeOpenWithOpts2 / adm_db_open_with_opts2.
+ * Note: A corrupt/unsupported-profile open after downgrading from ADMS v2 MUST fail closed and
+ * MUST NEVER trigger automatic database recreation.
+ */
 data class OpenOptions(
     val requireWritable: Boolean = true,
     val mmapOverride: MmapOverride = MmapOverride.SHELL_DEFAULT,
-    val searchDefs: List<SearchDef> = emptyList()
+    val searchDefs: List<SearchDef> = emptyList(),
+    val openVerify: OpenVerify = OpenVerify.DEFAULT,
+    val segFormat: SegFormat = SegFormat.DEFAULT
 )
 
 /** Result returned by AlienDB.loadVectorIndex(...) (OP-MAINTAIN action 26). */
@@ -795,6 +815,21 @@ internal object AlienDBNative {
     ): Long
 
     @JvmStatic
+    external fun nativeOpenWithOpts2(
+        shellHandle: Long,
+        dbName: String,
+        requireWritable: Boolean,
+        mmapOverride: Int,
+        openVerify: Int,
+        segFormat: Int,
+        searchDefsAdmq: ByteArray?,
+        outFlags: IntArray
+    ): Long
+
+    @JvmStatic
+    external fun nativeSetSegFormat(dbHandle: Long, segFormat: Int): Int
+
+    @JvmStatic
     external fun nativeRequestCheckpointCancel(dbHandle: Long)
 
     @JvmStatic
@@ -1260,7 +1295,10 @@ class AlienDB private constructor(
             )
         }
 
-    /** Open an existing database with R2 options (mmap override and optional pre-replay OP-OPEN-DEFS SearchDefs). */
+    /**
+     * Open an existing database with R2 options (mmap override, openVerify, segFormat, and pre-replay SearchDefs)
+     * via the versioned adm_db_open_with_opts2 ABI. A corrupt open after downgrade must never trigger recreation.
+     */
     suspend fun open(name: String, options: OpenOptions): AlienDBOpenResult =
         runOnDbThread {
             validateDatabaseName(name)
@@ -1270,11 +1308,13 @@ class AlienDB private constructor(
             val defsBytes = SearchDef.encodeOpenDefs(options.searchDefs)
             val shell = ensureShellLocked()
             val outFlags = IntArray(3)
-            val opened = AlienDBNative.nativeOpenWithOpts(
+            val opened = AlienDBNative.nativeOpenWithOpts2(
                 shell,
                 name,
                 options.requireWritable,
                 options.mmapOverride.code,
+                options.openVerify.code,
+                options.segFormat.code,
                 if (defsBytes.isEmpty()) null else defsBytes,
                 outFlags
             )
@@ -1292,6 +1332,22 @@ class AlienDB private constructor(
                 durabilityDegraded = outFlags[2] != 0,
                 manifestGeneration = outGen[0]
             )
+        }
+
+    /**
+     * Atomically change the runtime ADMS checkpoint segment format (V1 or V2) on the open handle
+     * via adm_db_set_seg_format. Rejects SegFormat.DEFAULT with BAD_ARG.
+     */
+    suspend fun setSegFormat(segFormat: SegFormat) =
+        runOnDbThread {
+            if (segFormat != SegFormat.V1 && segFormat != SegFormat.V2) {
+                throw AlienDBException(AlienDBStatus.BAD_ARG, "segFormat must be V1 or V2")
+            }
+            val h = requireOpenHandleLocked()
+            val rc = AlienDBNative.nativeSetSegFormat(h, segFormat.code)
+            if (rc != AlienDBStatus.OK.code) {
+                throw AlienDBException(AlienDBStatus.fromCode(rc))
+            }
         }
 
     /** Create a new ADME v1 sealed database under <dataDir>/no_backup/AlienDB-Mobile-v1/. */

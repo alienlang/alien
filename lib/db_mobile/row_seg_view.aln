@@ -13,7 +13,7 @@
     RowSegSrc make-rowsegsrc rowsegsrc-tid rowsegsrc-seg-view rowsegsrc-delta-rows rowsegsrc-tombstones
     adrs-v2-payload-p adrs-v2-payload-ext-p row-seg-encode-v2 row-seg-encode-merged row-seg-encode-merged-vcache
     row-seg-open-view row-seg-open-adms row-seg-open-view-ext row-seg-open-adms-ext
-    row-seg-open-adms-ext-eager row-seg-open-adms-ext-lazy row-seg-validate-ckpt-ext
+    row-seg-open-adms-ext-eager row-seg-open-adms-ext-lazy row-seg-open-from-vv row-seg-validate-ckpt-ext
     row-seg-verify-all-blocks-and-mono
     row-seg-heap-bytes row-seg-logical-bytes row-seg-find-table row-seg-table-live-bytes
     row-seg-has row-seg-has-vcache row-seg-get row-seg-get-vcache row-seg-range row-seg-range-vcache
@@ -57,13 +57,52 @@
     (table val/MobileTable)
     (pk-idx i64))
 
+  ;; Module-private unforgeable runtime brand function reference for RowSegView (NEVER exported).
+  (def- rsv-brand-fn () -> i64 0)
+
   ;; Zero-copy view over an ADRS v2 row-checkpoint payload holding ONLY opaque vv/VerifiedView (zero raw ext-bytes).
-  (struct RowSegView
-    (vv vv/VerifiedView)
-    (schema-bytes str)
-    (schema cd/AdscPayload)
-    (tables (vec RowSegTableDir))
-    (host-mapped bool))
+  ;; Single-variant ADT with strictly private constructor so callers can neither forge nor destructure RowSegView.
+  (data RowSegView
+    (PrivRowSegView
+      (brand (fn () i64))
+      (vv vv/VerifiedView)
+      (schema-bytes str)
+      (schema cd/AdscPayload)
+      (tables (vec RowSegTableDir))
+      (host-mapped bool)))
+
+  ;; Empty dummy schema used only when rejecting a forged RowSegView in an accessor.
+  (def- empty-adsc () -> cd/AdscPayload (cd/make-adscpayload 0 nil ""))
+
+  ;; Empty dummy VerifiedView (zero-length invalid view) used only on forged RowSegView fallback.
+  (def- empty-dummy-vv () -> vv/VerifiedView
+    (match (vv/vv-open-eager-any (ext-bytes-from-str "") (sg/SEG-KIND-ROWS))
+      ((res/Ok pr) (cdr pr))
+      ((res/Err _) (error "rsv: forged RowSegView"))))
+
+  ;; Access opaque VerifiedView from a genuine RowSegView.
+  (def rowsegview-vv ((view RowSegView)) -> vv/VerifiedView
+    (match view
+      ((PrivRowSegView br vw _ _ _ _) (if (eq br rsv-brand-fn) vw (empty-dummy-vv)))
+      (_ (empty-dummy-vv))))
+
+  ;; Access validated ADSC schema bytes from a genuine RowSegView.
+  (def rowsegview-schema-bytes ((view RowSegView)) -> str
+    (match view ((PrivRowSegView br _ sb _ _ _) (if (eq br rsv-brand-fn) sb "")) (_ "")))
+
+  ;; Access parsed AdscPayload from a genuine RowSegView.
+  (def rowsegview-schema ((view RowSegView)) -> cd/AdscPayload
+    (match view ((PrivRowSegView br _ _ sc _ _) (if (eq br rsv-brand-fn) sc (empty-adsc))) (_ (empty-adsc))))
+
+  ;; Access validated table directory vector from a genuine RowSegView.
+  (def rowsegview-tables ((view RowSegView)) -> (vec RowSegTableDir)
+    (match view
+      ((PrivRowSegView br _ _ _ tbls _) (if (eq br rsv-brand-fn) tbls (vec)))
+      (_ (vec))))
+
+  ;; True iff RowSegView is backed by a host-mapped ext-bytes descriptor.
+  (def rowsegview-host-mapped ((view RowSegView)) -> bool
+    (match view ((PrivRowSegView br _ _ _ _ hm) (and (eq br rsv-brand-fn) hm)) (_ nil)))
 
   ;; True iff view uses lazy 64 KiB block-CRC verification.
   (def rowsegview-is-lazy-p ((view RowSegView)) -> bool (vv/vv-is-lazy-p (rowsegview-vv view)))
@@ -151,11 +190,13 @@
          (fx= (bytes-u32-at raw 4) (ADRS-V2-VERSION))))
 
   ;; Heap-resident byte footprint charged against manifest-heap-budget (64 B descriptor + parsed metadata for
-  ;; host-mapped views, or full payload byte length for heap-backed views).
+  ;; host-mapped views, or full payload byte length for heap-backed views, PLUS lazy verification metadata overhead).
   (def row-seg-heap-bytes ((view RowSegView)) -> i64
-    (if (rowsegview-host-mapped view)
-      (fx+ 64 (fx+ (len (rowsegview-schema-bytes view)) (fx* (vec-len (rowsegview-tables view)) 64)))
-      (vv/vv-payload-len (rowsegview-vv view))))
+    (let* ((vw (rowsegview-vv view))
+           (base (if (rowsegview-host-mapped view)
+                   (fx+ 64 (fx+ (len (rowsegview-schema-bytes view)) (fx* (vec-len (rowsegview-tables view)) 64)))
+                   (vv/vv-payload-len vw))))
+      (fx+ base (vv/vv-heap-overhead vw))))
 
   ;; Full logical ADRS v2 byte length used for checkpoint and compaction size estimates.
   (def row-seg-logical-bytes ((view RowSegView)) -> i64
@@ -490,7 +531,7 @@
                       (vblk-err (vv/vblkresult-vcache rd) (vv/vblkresult-dirty rd) (vv/vblkresult-corrupt-id rd) e))
                      ((res/Ok tbls)
                       (vv/make-vblkresult (vv/vblkresult-vcache rd) (vv/vblkresult-dirty rd) nil
-                                          (res/Ok (make-rowsegview vw sb sc tbls host-mapped)))))))))))))))
+                                          (res/Ok (PrivRowSegView rsv-brand-fn vw sb sc tbls host-mapped)))))))))))))))
 
   ;; Open ADRS v2 from an already-minted VerifiedView: Stage 1 verifies [0, 24) BEFORE sniffing "ADRS" + version=2.
   (def- open-adrs-from-vv ((vw vv/VerifiedView) (host-mapped bool) (lazy bool)
@@ -546,6 +587,12 @@
            ((res/Err e) (vblk-err (vv/vblkresult-vcache ro) (vv/vblkresult-dirty ro) (vv/vblkresult-corrupt-id ro) e))
            ((res/Ok vw)
             (vv/make-vblkresult (vv/vblkresult-vcache ro) (vv/vblkresult-dirty ro) nil (res/Ok (cons hdr vw)))))))))
+
+  ;; Open an ADRS v2 RowSegView from an already-verified eager VerifiedView (avoids redundant CRC passes on open).
+  (def row-seg-open-from-vv ((vw vv/VerifiedView) (host-mapped bool)) -> (res/Result RowSegView cd/CodecErr)
+    (if (vv/vv-is-lazy-p vw)
+      (res/Err (cd/CodecBadPayload))
+      (vv/vblkresult-val (open-adrs-from-vv vw host-mapped nil (empty-eager-vc) nil))))
 
   ;; Verify an ADMS v1/v2 SEG-KIND-ROWS envelope eagerly against exp-crc and open its eager RowSegView.
   (def row-seg-open-adms-ext-eager ((seg-bytes ext-bytes) (exp-crc i64) (host-mapped bool))

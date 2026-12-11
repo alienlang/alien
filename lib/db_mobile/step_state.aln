@@ -15,7 +15,7 @@
     r2extstate-corrupt-segs r2extstate-loaded-seg-vers
     r2-init-open r2-with-loaded-mapped r2-with-chunk r2-with-open-defs r2-with-loaded-seg-vers
     r2-with-vcache r2-with-seg-format r2-mark-corrupt r2-start-ckpt r2-attach-ckpt
-    r2-finish-open-clear r2-clear-ckpt-transient r2-clear-all-cache
+    r2-finish-open-clear r2-clear-ckpt-transient r2-clear-ckpt-retain r2-clear-all-cache
     CoreState make-corestate corestate-profile corestate-handle-id corestate-phase corestate-eng
     corestate-live corestate-sync-rep corestate-staged-sync-rep corestate-sync-mgr
     corestate-pending-group-lsn corestate-pending-flush-lsn corestate-sel-slot corestate-sel-manifest
@@ -30,7 +30,7 @@
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
     core-state-with-ready-step core-state-with-pending-flush core-state-with-r2 core-state-commit-vcache
-    core-state-quarantined-p core-state-seg-corrupt-p core-state-table-quarantined-p core-state-latch-table-corrupt
+    core-state-quarantined-p core-state-seg-corrupt-p core-state-table-quarantined-p core-state-live-seg-ids
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-op-allowed-during-ckpt-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
@@ -195,6 +195,14 @@
     (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
                      (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
                      (vv/vv-cache-evict-keys (r2extstate-verified-blocks r2) evict-keys)
+                     (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Clear active-checkpoint transient buffers and retain ONLY verified-blocks entries referenced by live-ids
+  ;; (prevents evicting live heap views while also reclaiming previously deferred mapped views once unreferenced!).
+  (def r2-clear-ckpt-retain ((r2 R2ExtState) (live-ids (map vv/VerifiedSegId bool))) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (vv/vv-cache-retain-ids (r2extstate-verified-blocks r2) live-ids)
                      (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
 
   ;; Clear all verified-blocks entries (dropping every entry-raw root on close, poison, or failed-open drain).
@@ -431,27 +439,37 @@
                     st)))
         (core-state-with-r2 st1 r22))))
 
-  ;; Find first lazy RowSegView id in snap (fallback latch when an engine call fails with EngBadPayload).
-  (def- find-lazy-id-loop ((tids (list i64)) (tbls (map i64 en/TableSnap))) -> (? vv/VerifiedSegId)
+  ;; Collect all lazy RowSegView VerifiedSegIds present in a table map (100% tail-recursive).
+  (def- collect-tbls-seg-ids ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc (map vv/VerifiedSegId bool)))
+      -> (map vv/VerifiedSegId bool)
     (if (null tids)
-      nil
-      (let ((sv (en/tablesnap-seg-view (get tbls (car tids)))))
-        (if (and (not (null sv)) (rsv/rowsegview-is-lazy-p sv))
-          (rsv/rowsegview-id sv)
-          (find-lazy-id-loop (cdr tids) tbls)))))
+      acc
+      (let* ((sv (en/tablesnap-seg-view (get tbls (car tids))))
+             (id (if (null sv) nil (rsv/rowsegview-id sv))))
+        (collect-tbls-seg-ids (cdr tids) tbls (if (null id) acc (put acc id t))))))
 
-  ;; Latch quarantine on st if any lazy RowSegView is attached to eng (used on EngBadPayload from stage/ckpt/sync).
-  (def (core-state-latch-table-corrupt r m) ((st (CoreState r m))) -> (CoreState r m)
-    (let ((eng (corestate-eng st)))
-      (if (null eng)
-        st
-        (let* ((p-tbls (en/dbsnap-tables (en/engine-pub-snap eng)))
-               (id0 (find-lazy-id-loop (map-keys p-tbls) p-tbls))
-               (id1 (if (not (null id0))
-                      id0
-                      (let ((d-tbls (en/dbsnap-tables (en/engine-dur-snap eng))))
-                        (find-lazy-id-loop (map-keys d-tbls) d-tbls)))))
-          (if (null id1) st (core-state-with-r2 st (r2-mark-corrupt (corestate-r2 st) id1)))))))
+  ;; Collect all lazy RowSegView VerifiedSegIds present in a DbSnap.
+  (def- collect-snap-seg-ids ((snap en/DbSnap) (acc (map vv/VerifiedSegId bool))) -> (map vv/VerifiedSegId bool)
+    (let ((tbls (en/dbsnap-tables snap))) (collect-tbls-seg-ids (map-keys tbls) tbls acc)))
+
+  ;; Collect all lazy RowSegView VerifiedSegIds across staged entries (100% tail-recursive).
+  (def- collect-staged-seg-ids ((xs (list en/StagedEntry)) (acc (map vv/VerifiedSegId bool)))
+      -> (map vv/VerifiedSegId bool)
+    (if (null xs) acc (collect-staged-seg-ids (cdr xs) (collect-snap-seg-ids (en/stagedentry-snap (car xs)) acc))))
+
+  ;; Collect all lazy RowSegView VerifiedSegIds across pub-unflushed entries (100% tail-recursive).
+  (def- collect-unfl-seg-ids ((xs (list en/PubUnflushed)) (acc (map vv/VerifiedSegId bool)))
+      -> (map vv/VerifiedSegId bool)
+    (if (null xs) acc (collect-unfl-seg-ids (cdr xs) (collect-snap-seg-ids (en/pubunflushed-snap (car xs)) acc))))
+
+  ;; Collect exact set of VerifiedSegIds referenced by ANY live snapshot of eng or cut-tbls.
+  (def core-state-live-seg-ids ((eng en/Engine) (cut-tbls (map i64 en/TableSnap))) -> (map vv/VerifiedSegId bool)
+    (let* ((a0 (collect-snap-seg-ids (en/engine-pub-snap eng) (map)))
+           (a1 (collect-snap-seg-ids (en/engine-dur-snap eng) a0))
+           (a2 (collect-snap-seg-ids (en/engine-staged-head-snap eng) a1))
+           (a3 (collect-staged-seg-ids (en/engine-staged eng) a2))
+           (a4 (collect-unfl-seg-ids (en/engine-pub-unflushed eng) a3)))
+      (collect-tbls-seg-ids (map-keys cut-tbls) cut-tbls a4)))
 
   ;; Return a copy of st transitioned into PHASE-POISONED (clears verified-blocks to drop all entry-raw roots).
   (def (core-state-poison r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
