@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2844,27 +2844,6 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
   }
 }
 
-/** Indexes static data kinds for cloning and retains boxed literal payloads for read folding. */
-export function xaAirOptHInlineBuildDataKinds(dataList: unknown, acc: unknown): unknown {
-  if ((dataList === null)) {
-    return acc;
-  } else {
-    const d = head(dataList);
-    const name = al_str(nth(0n, d));
-    const kind = al_str(nth(1n, d));
-    const payload = nth(2n, d);
-    const next = mapPut(acc, name, kind);
-    return xaAirOptHInlineBuildDataKinds(tail(dataList), (
-      (al_equal(kind, "vec") && vecp(payload))
-        ? (() => {
-          const old = (acc.get(sym("literal-vecs")) ?? null);
-          return mapPut(next, sym("literal-vecs"), mapPut(((old === null) ? new Map() : old), name, payload));
-        })()
-        : next
-    ));
-  }
-}
-
 /** Indexes each module function name to its declared AIR return-type list. */
 // local
 function xaAirOptHInlineBuildRetsMap(fns: unknown, acc: unknown): unknown {
@@ -4364,7 +4343,7 @@ export function xaAirOptHKnownCloLocal(funcs: unknown): unknown {
  * This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
  */
 export function xaAirOptHInlineM4bFns(funcs: unknown, dataKinds: unknown): unknown {
-  return xaAirOptHMvStampFns(
+  return xaAirOptHMvStampFnsDk(
     xaAirW13bPromoteMod(
       xaAirIpaRetSroa(
         xaAirOptHInlineLeafLoopsFns(
@@ -4374,7 +4353,8 @@ export function xaAirOptHInlineM4bFns(funcs: unknown, dataKinds: unknown): unkno
         dataKinds
       ),
       dataKinds
-    )
+    ),
+    dataKinds
   );
 }
 
@@ -4389,7 +4369,7 @@ export function xaAirOptHInlineMod(hmod: unknown): unknown {
   } else {
     const funcs = xaAirModFuncs(hmod);
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
-    const nfuns = xaAirOptHMvStampFns(
+    const nfuns = xaAirOptHMvStampFnsDk(
       xaAirW13bPromoteMod(
         xaAirIpaRetSroa(
           xaAirOptHInlineLeafLoopsFns(
@@ -4399,7 +4379,8 @@ export function xaAirOptHInlineMod(hmod: unknown): unknown {
           dataKinds
         ),
         dataKinds
-      )
+      ),
+      dataKinds
     );
     if (al_eq(nfuns, funcs)) {
       return hmod;
