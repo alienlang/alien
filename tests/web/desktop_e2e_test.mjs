@@ -441,6 +441,34 @@ async function testBootUnlockAndSecurityGates() {
   assert.equal(sWg.unlockWithFixture('alien-demo-unlock', 3600).ok, true, 'must unlock cleanly after watchdog lock presentation');
   assert.equal(kWg.execHostCtrl({ op: 'host_status' }).lock_state, 1);
 
+  // (d) SAK during UNLOCKING-DISPLAY(4) clears pending neutral handoff so lock_handoff succeeds cleanly -> LOCKED(2);
+  //     and >1000 ms scheduling gap in host_report_present disarms active TCB overlay (no Root 6 bypass).
+  const kSakN = await loadKernel();
+  const sSakN = new DesktopHostShim(kSakN, { framedRo: false });
+  sSakN.bootDesktop(512, 300, 1000);
+  const ulHalf = kSakN.execHostCtrl({ op: 'host_unlock', passphrase: 'alien-demo-unlock', now_ms: 1050 });
+  assert.equal(ulHalf.ok, true);
+  assert.equal(ulHalf.lock_state, 4, 'step 1 unlock must enter UNLOCKING-DISPLAY(4)');
+  assert.equal(kSakN.execHostCtrl({ op: 'host_status' }).pending_handoff, 'neutral');
+  assert.equal(kSakN.execHostOp('ui_host_sak', [1, 1], 1060, 700).status, 'OK');
+  assert.equal(kSakN.execHostCtrl({ op: 'host_status' }).pending_handoff, 'none', 'SAK must clear pending neutral handoff');
+  const rcAfterNeutralSak = sSakN.recomposeViewport(512, 300, { lockHandoff: true });
+  assert.equal(rcAfterNeutralSak.ok, true, 'lock_handoff recompose after SAK during UNLOCKING-DISPLAY must succeed');
+  assert.equal(kSakN.execHostCtrl({ op: 'host_status' }).lock_state, 2, 'must reach LOCKED(2) after SAK during UNLOCKING-DISPLAY');
+  assert.equal(sSakN.unlockWithFixture('alien-demo-unlock', 1100).ok, true);
+  const ovOpen = kSakN.execHostCtrl({ op: 'host_overlay_open', mode: 'consent_cam', now_ms: 1200 });
+  assert.equal(ovOpen.ok, true);
+  assert.equal(kSakN.execHostCtrl({
+    op: 'host_report_present', sub_id: ovOpen.submission_id, auth_gen: ovOpen.authority_gen,
+    view_epoch: 1, verified: true, now_ms: 1210,
+  }).ok, true);
+  assert.equal(kSakN.execHostCtrl({
+    op: 'host_report_present', sub_id: ovOpen.submission_id, auth_gen: ovOpen.authority_gen,
+    view_epoch: 1, verified: true, now_ms: 6210,
+  }).ok, true);
+  const gapAct = kSakN.execHostCtrl({ op: 'host_overlay_action', action: 'allow', view_epoch: 1, now_ms: 6220 });
+  assert.equal(gapAct.code, 'ERR_STATE', 'host_report_present after >1000 ms scheduling gap must disarm overlay');
+
   await assert.rejects(() => WasmDesktopKernel.fromBytes(1024), /Uint8Array or ArrayBuffer/);
   console.log('[PASS] Group 1: Nonce/re-boot auth, private #hostToken, lock-state enum, honest 2-step handoff & clock isolation');
 }
