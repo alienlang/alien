@@ -1396,6 +1396,7 @@ test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_integrations_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_v2_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_vault_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
@@ -1411,6 +1412,7 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_integrations_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_v2_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_vault_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 

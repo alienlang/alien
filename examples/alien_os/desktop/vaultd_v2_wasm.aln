@@ -43,13 +43,25 @@
         (t (i64-pos-loop n nil))))
 
 (def- read-seed ((sp any) (sl i64) (def-s str)) -> str !ffi
-  (if (or (ffi-ptr-null? sp) (fx<= sl 0)) def-s (ffi-read-str sp sl)))
+  (if (or (ffi-ptr-null? sp) (fx<= sl 0)) def-s
+    (ffi-read-str sp (if (fx> sl 256) 256 sl))))
 
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((n (len s)))
-    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+  (let ((n (len s))
+        (cap (if (fx> out-cap 1048576) 1048576 out-cap)))
+    (if (or (ffi-ptr-null? out-buf) (fx< cap n))
       (fx- -1 n)
-      (progn (ffi-write-bytes out-buf out-cap s) n))))
+      (progn (ffi-write-bytes out-buf cap s) n))))
+
+(def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (cond ((fx= c 34) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+            ((fx= c 92) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+            ((fx< c 32) (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+            (t (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+(def- json-esc ((s str)) -> str (json-esc-loop s 0 (len s) (strbuf-new (len s))))
 
 (def- jbool ((b bool)) -> str (if b "true" "false"))
 
@@ -61,7 +73,7 @@
          (uuid16 (sub uuid 0 16))
          (rk-r (vimp/vlt-rk1-generate rng)))
     (match rk-r
-      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" e "\"}") out-ptr out-cap))
+      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
       ((res/Ok rk-pair)
        (let* ((rk-str (cdr rk-pair))
               (rk-typo (cat (sub rk-str 0 15) (if (equal (sub rk-str 15 16) "A") "B" "A") (sub rk-str 16 (len rk-str))))
