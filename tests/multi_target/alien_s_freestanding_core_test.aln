@@ -246,9 +246,9 @@
     (fs-expect-fail comp "last-page noncanonical VA span crossing rejected" "noncanonical"
       (list "--target" "x86-64-none" "--file" big-f "--out-elf" (cat dir "/va3.elf")
             "--leaf-align" "64" "--base-addr" "0x00007ffffffff000"))
-    (fs-expect-fail comp "hosted --link-exe rejected" ""
-      (list "--target" "x86-64-none" "--file" mod1 "--out-obj" (cat dir "/b1.o") "--link-exe"))
-    (fs-expect-fail comp "hosted --caps all rejected" ""
+    (fs-expect-fail comp "hosted --link-exe rejected" "unsupported option"
+      (list "--target" "x86-64-none" "--file" mod1 "--out-obj" (cat dir "/b1.o") "--link-exe" (cat dir "/b1.exe")))
+    (fs-expect-fail comp "hosted --caps all rejected" "--caps"
       (list "--target" "x86-64-none" "--file" mod1 "--out-obj" (cat dir "/b2.o") "--caps" "all"))
     (fs-expect-fail comp "path alias --out-bin/--out-obj rejected" "collision"
       (list "--target" "x86-64-none" "--file" mod1 "--out-bin" (cat dir "/dup.bin") "--out-obj" (cat dir "/dup.bin")))
