@@ -1749,19 +1749,33 @@ template <typename A = AlVal>
 }
 
 /// Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
-/// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+/// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK,
+/// xmm3..xmm6 preloaded & byte-swapped with W[0..15], and xmm11..xmm14 preloaded with K[0..3].
+/// Places `pshufd xmm0, xmm0, 14` immediately after the first `sha256rnds2` to hide its latency behind msg2.
 [[nodiscard]] AlVal xa_rt_act_emit_shani_group_onto(auto g, auto acc) {
   const auto m0 = (int64_t{3} + (g & int64_t{3}));
   const auto m1 = (int64_t{3} + ((g + int64_t{1}) & int64_t{3}));
   const auto m3 = (int64_t{3} + ((g + int64_t{3}) & int64_t{3}));
   const auto koff = (g * int64_t{16});
-  const auto a1 = al_if((g < int64_t{4}), [&]() { return xa_asm(acc, movdqu_xm(m0, int64_t{6}, koff), pshufb_xx(m0, int64_t{8})); }, [&]() { return acc; });
-  const auto a2 = xa_asm(
-    a1,
-    movdqu_xm(int64_t{0}, int64_t{8}, koff),
-    paddd_xx(int64_t{0}, m0),
-    sha256rnds2_xx(int64_t{2}, int64_t{1})
-  );
+  const auto a2 = [&]() -> AlVal {
+    if (g < int64_t{4}) {
+      return xa_asm(
+        acc,
+        movdqa_xx(int64_t{0}, (int64_t{11} + g)),
+        paddd_xx(int64_t{0}, m0),
+        sha256rnds2_xx(int64_t{2}, int64_t{1}),
+        pshufd_xxi(int64_t{0}, int64_t{0}, int64_t{14})
+      );
+    } else {
+      return xa_asm(
+        acc,
+        movdqu_xm(int64_t{0}, int64_t{8}, koff),
+        paddd_xx(int64_t{0}, m0),
+        sha256rnds2_xx(int64_t{2}, int64_t{1}),
+        pshufd_xxi(int64_t{0}, int64_t{0}, int64_t{14})
+      );
+    }
+  }();
   const auto a3 = [&]() -> AlVal {
     if ((g >= int64_t{3}) && (g <= int64_t{14})) {
       return xa_asm(
@@ -1775,16 +1789,8 @@ template <typename A = AlVal>
       return a2;
     }
   }();
-  const auto a4 = xa_asm(
-    a3,
-    pshufd_xxi(int64_t{0}, int64_t{0}, int64_t{14}),
-    sha256rnds2_xx(int64_t{1}, int64_t{2})
-  );
-  if ((g >= int64_t{1}) && (g <= int64_t{12})) {
-    return xa_asm(a4, sha256msg1_xx(m3, m0));
-  } else {
-    return a4;
-  }
+  const auto a4 = al_if(((g >= int64_t{1}) && (g <= int64_t{12})), [&]() { return xa_asm(a3, sha256msg1_xx(m3, m0)); }, [&]() { return a3; });
+  return xa_asm(a4, sha256rnds2_xx(int64_t{1}, int64_t{2}));
 }
 
 /// Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
@@ -1799,10 +1805,23 @@ template <typename A = AlVal>
   }
 }
 
-/// Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
-/// Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+/// Emit the shared 64-round SHA-NI block compression core: preloads all 4 message words W[0..15] up front,
+/// saves initial STATE0/STATE1 in xmm9/xmm10, runs 16 4-round groups using preloaded K[0..3] in xmm11..xmm14,
+/// and accumulates back into xmm1/xmm2. Preserves GPRs, xmm8, and xmm11..xmm14; clobbers xmm0, xmm3..7, xmm9..10.
 [[nodiscard]] AlVal xa_rt_act_emit_shani_64rounds_onto(auto acc) {
-  [[maybe_unused]] const auto _x_th_1 = xa_asm(acc, movdqa_xx(int64_t{9}, int64_t{1}), movdqa_xx(int64_t{10}, int64_t{2}));
+  [[maybe_unused]] const auto _x_th_1 = xa_asm(
+    acc,
+    movdqu_xm(int64_t{3}, int64_t{6}, int64_t{0}),
+    movdqu_xm(int64_t{4}, int64_t{6}, int64_t{16}),
+    movdqu_xm(int64_t{5}, int64_t{6}, int64_t{32}),
+    movdqu_xm(int64_t{6}, int64_t{6}, int64_t{48}),
+    pshufb_xx(int64_t{3}, int64_t{8}),
+    pshufb_xx(int64_t{4}, int64_t{8}),
+    pshufb_xx(int64_t{5}, int64_t{8}),
+    pshufb_xx(int64_t{6}, int64_t{8}),
+    movdqa_xx(int64_t{9}, int64_t{1}),
+    movdqa_xx(int64_t{10}, int64_t{2})
+  );
   [[maybe_unused]] const auto _x_th_2 = xa_rt_act_emit_shani_groups_loop(int64_t{0}, _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_op2("paddd-xx", int64_t{1}, int64_t{9}, _x_th_2);
   return xa_op2("paddd-xx", int64_t{2}, int64_t{10}, _x_th_3);
@@ -1932,8 +1951,8 @@ template <typename A = AlVal>
     cmp_ri(int64_t{10}, int64_t{402653184}),
     jcc("ne", ".Lrt_sse42_store"),
     mov_rrip(int64_t{8}, "rt_has_sse42"),
-    cmp_ri(int64_t{8}, int64_t{4}),
-    jcc("e", ".Lrt_sse42_store"),
+    test_ri(int64_t{8}, int64_t{8}),
+    jcc("ne", ".Lrt_sse42_cap3_sticky"),
     mov_rrip(int64_t{8}, "rt_cli_envp"),
     cmp_ri(int64_t{8}, int64_t{0}),
     jcc("e", ".Lrt_sse42_vpchk"),
@@ -1990,6 +2009,9 @@ template <typename A = AlVal>
     label(".Lrt_sse42_novp"),
     pop(int64_t{3}),
     mov_ri(int64_t{0}, int64_t{3}),
+    jmp(".Lrt_sse42_store"),
+    label(".Lrt_sse42_cap3_sticky"),
+    mov_ri(int64_t{0}, int64_t{11}),
     label(".Lrt_sse42_store"),
     mov_ripr("rt_has_sse42", int64_t{0}),
     ret(),
