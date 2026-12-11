@@ -3667,6 +3667,9 @@
          (rv-os-net-wl-v4-access-roots))
     (vec "OsNetWlV4Safety" 'proof "bench/verify/os/OsNetWlV4Safety.lean" nil nil)
     (vec "OsNetWlV4SmSafety" 'proof "bench/verify/os/OsNetWlV4SmSafety.lean" nil nil)
+    (vec "OsNetWlV4CompExtracted" 'extracted "bench/verify/os/OsNetWlV4CompExtracted.lean" "lib/os_whole_wl_v4_access.aln"
+         (rv-os-net-wl-v4-comp-roots))
+    (vec "OsNetWlV4CompSafety" 'proof "bench/verify/os/OsNetWlV4CompSafety.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os_net_freestanding.aln" "os-net-freestanding")
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)
@@ -3986,6 +3989,12 @@
        "os-wl-v4-bond-revoke-ok,os-wl-v4-owe-v4-ok,os-wl-v4-activation-gate-ok,"
        "os-wl-v4-policy-v2-ok,os-wl-v4-ble-bond-pair-ok,os-wl-v4-key-install-ok,"
        "os-wl-v4-eapol-rx-ok"))
+
+;; alien-lean roots of OsNetWlV4CompExtracted: all 6 AOSW3 whole-OS v4 roots of lib/os_whole_wl_v4_access.aln.
+(def rv-os-net-wl-v4-comp-roots ()
+  (cat "os_whole_wl_v4_access/os-wc-wl4-ble-slot-ok,os_whole_wl_v4_access/os-wc-wl4-ble-bond-ok,"
+       "os_whole_wl_v4_access/os-wc-wl4-ble-revoke-ok,os_whole_wl_v4_access/os-wc-wl4-ft-roam-ok,"
+       "os_whole_wl_v4_access/os-wc-wl4-failover-ok,os_whole_wl_v4_access/os-wc-wl4-owe-v4-ok"))
 ;; alien-lean roots of OsNetBrowserTabExtracted: all 20 pure functions of the zero-import AlienBrowser
 ;; TabPolicy & IPC kernel lib/browser/net_tab_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
 (def rv-os-net-browser-tab-access-roots ()
@@ -9685,6 +9694,8 @@
     ((equal label "OsNetWlV4Extracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlV4Safety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlV4Extracted"))
     ((equal label "OsNetWlV4SmSafety.lean") (list "Init"))
+    ((equal label "OsNetWlV4CompExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetWlV4CompSafety.lean") (list "Init" "AlienPrelude" "OsNetWlV4CompExtracted"))
     ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
     ((equal label "OsNetFreestandingBridge.lean")
      (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
