@@ -3554,6 +3554,7 @@
     (rv-tls-quic-extraction)
     (rv-db-extraction)
     (rv-media-extraction)
+    (rv-touch-extraction)
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -4156,6 +4157,37 @@
   (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean"
        "lib/png_geom.aln,lib/media_geom.aln,lib/jpeg_enc_geom.aln,lib/media_exif_geom.aln,lib/webp_vp8_enc_geom.aln,lib/webp_anim_enc_geom.aln,lib/media_meta_geom.aln,lib/media_tile_geom.aln,lib/jpeg_thumb_geom.aln"
        (rv-media-roots)))
+
+;; alien-lean roots of TouchExtracted: 21 protocol/profile/LazyList roots in lib/touch/proto_ids.aln,
+;; 20 ARMv8-A A64 instruction encoder roots in lib/touch/aot_arm64_enc.aln, and 3 VarList/FlexWrap/RTL
+;; geometry roots in lib/touch/layout_v2.aln.
+(def rv-touch-roots ()
+  (cat "touch.proto_ids/am-profile-valid-p,touch.proto_ids/am-profile-view-count,"
+       "touch.proto_ids/am-profile-view-admitted-p,touch.proto_ids/am-profile-prop-i32-p,"
+       "touch.proto_ids/am-profile-prop-str-p,touch.proto_ids/am-profile-event-admitted-p,"
+       "touch.proto_ids/am-profile-event-bindable-p,touch.proto_ids/am-profile-effect-admitted-p,"
+       "touch.proto_ids/am-profile-cap-mask,touch.proto_ids/am-prop-is-i32,"
+       "touch.proto_ids/am-prop-is-str,touch.proto_ids/am-prop-i32-default,"
+       "touch.proto_ids/am-prop-i32-valid-p,touch.proto_ids/am-i-mob-in-range,"
+       "touch.proto_ids/am-clamp-i64,touch.proto_ids/am-lazy-max-window-span-q4,"
+       "touch.proto_ids/am-lazy-phys-surface-q4,touch.proto_ids/am-lazy-max-rows,"
+       "touch.proto_ids/am-lazy-worst-vis-rows,touch.proto_ids/am-lazy-logical-base-q4,"
+       "touch.proto_ids/am-lazy-is-viewport-covered,"
+       "touch.aot_arm64_enc/cc-invert,touch.aot_arm64_enc/ins-ret,touch.aot_arm64_enc/ins-nop,"
+       "touch.aot_arm64_enc/ins-movz,touch.aot_arm64_enc/ins-movn,touch.aot_arm64_enc/ins-movk,"
+       "touch.aot_arm64_enc/ins-mov,touch.aot_arm64_enc/ins-add-imm,touch.aot_arm64_enc/ins-sub-imm,"
+       "touch.aot_arm64_enc/ins-adds-imm,touch.aot_arm64_enc/ins-subs-imm,touch.aot_arm64_enc/ins-cmp-imm,"
+       "touch.aot_arm64_enc/ins-cmn-imm,touch.aot_arm64_enc/ins-b,touch.aot_arm64_enc/ins-bl,"
+       "touch.aot_arm64_enc/ins-bcond,touch.aot_arm64_enc/ins-ldr-x,touch.aot_arm64_enc/ins-str-x,"
+       "touch.aot_arm64_enc/ins-cset,touch.aot_arm64_enc/ins-csel,"
+       "touch.layout_v2/varlist-clamp-height,touch.layout_v2/layout-mirror-rtl-x,touch.layout_v2/lv2-len"))
+
+;; Extract pure AlienTouch protocol admission, ARM64 machine-code encoders, and Layout v2 geometry directly
+;; from lib/touch/proto_ids.aln, lib/touch/aot_arm64_enc.aln, and lib/touch/layout_v2.aln.
+(def rv-touch-extraction ()
+  (vec "TouchExtracted" 'extracted "bench/verify/touch/TouchExtracted.lean"
+       "lib/touch/proto_ids.aln,lib/touch/aot_arm64_enc.aln,lib/touch/layout_v2.aln"
+       (rv-touch-roots)))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
@@ -8914,6 +8946,7 @@
                  (mc (cond
                        ((or (not (eq (car cov) 'ok)) scan-mode) cov)
                        ((or (equal label "MediaProofs.lean")
+                            (equal label "TouchExtractedProof.lean")
                             (equal label "AlienDbExtractedProof.lean")
                             (equal label "AlienDbSafety.lean"))
                         (rv-check-proof-file-gates raw (at (cdr g) 0) (at (cdr g) 3) label root))
@@ -9713,6 +9746,15 @@
          ((null (member "MediaExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import MediaExtracted'")))
          (t (cons 'ok nil)))))
+    ((equal label "TouchExtractedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "TouchExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienTouch Init-only allowlist")))
+         ((null (member "TouchExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import TouchExtracted'")))
+         (t (cons 'ok nil)))))
     ((equal label "AlienDbExtractedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienDbExtracted"))))
@@ -10095,6 +10137,7 @@
 (def rv-contract-relpath (label)
   (cond
     ((equal label "MediaProofs.lean") "bench/verify/media/MediaContract.txt")
+    ((equal label "TouchExtractedProof.lean") "bench/verify/touch/TouchExtractedContract.txt")
     ((equal label "AlienDbExtractedProof.lean") "bench/verify/db/AlienDbExtractedContract.txt")
     ((equal label "AlienDbSafety.lean") "bench/verify/db/AlienDbSafetyContract.txt")
     (t nil)))
@@ -10316,6 +10359,10 @@
      (cat "import AlienPrelude\nimport MediaExtracted\nimport MediaProofs\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
           "namespace _ContractCheck\nopen AlienPrelude\nopen MediaExtracted\n\n"))
+    ((equal label "TouchExtractedProof.lean")
+     (cat "import AlienPrelude\nimport TouchExtracted\nimport TouchExtractedProof\n"
+          "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+          "namespace _ContractCheck\nopen AlienPrelude\nopen TouchExtracted\n\n"))
     ((equal label "AlienDbSafety.lean")
      (cat "import AlienDbSafety\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
@@ -10493,6 +10540,26 @@
           "p20_choose_scale_covers_target" "p20_choose_scale_nonpos_fallback"
           "p21_prog_work_ok_exact" "p21_vp8_mb_end_covers_luma_and_chroma_halo"
           "p21_vp8_work_ok_exact" "p21_vp8l_work_ok_exact")))
+
+;; Required public theorems of bench/verify/touch/TouchExtractedProof.lean (30 extracted-code theorems across 3 lib/touch modules).
+(def rv-touch-extracted-required-theorems ()
+  (rv-prefix-names "TouchExtractedProof."
+    (list "t1_profile_valid_exact" "t2_profile_view_count_and_admitted" "t3_profile_view_monotone"
+          "t4_profile_prop_i32_str_disjoint" "t5_profile_prop_i32_monotone" "t6_profile_prop_str_monotone"
+          "t7_prop_i32_default_always_valid" "t8_prop_i32_out_of_range_rejected"
+          "t9_event_hole10_permanently_rejected" "t10_lifecycle_ui_v1_only_never_bindable"
+          "t11_event_bindable_implies_view_and_event_admitted" "t12_native_event_only_on_native_view"
+          "t13_event_admitted_monotone" "t14_event_bindable_monotone" "t15_effect_and_cap_mask_monotone"
+          "t16_clamp_i64_bounds_and_idempotent" "t17_lazy_phys_surface_double_window_span"
+          "t18_lazy_max_rows_bounded" "t19_lazy_worst_vis_rows_bounded"
+          "t20_lazy_logical_base_bounded" "t21_lazy_viewport_covered_rejects_oob"
+          "t22_cc_invert_involutive" "t23_ins_add_sub_imm_u32_and_distinct"
+          "t24_ins_cmp_cmn_imm_rd_xzr_and_distinct" "t25_ins_movz_movn_movk_u32_and_disjoint"
+          "t26_ins_b_bl_bcond_u32_and_disjoint" "t27_ins_ldr_str_x_u32_and_disjoint"
+          "t28_ins_ret_nop_cset_csel_u32_and_fields" "t29_varlist_clamp_height_and_lv2_len_bounds"
+          "t30_layout_mirror_rtl_x_involutive" "t31_legacy_prop_helpers_and_i_mob_range"
+          "t32_ins_mov_u32_injective_and_distinct" "t33_aval_proto_ids_bridge"
+          "t34_aval_arm64_enc_bridge" "t35_aval_layout_v2_bridge")))
 
 ;; Required public theorems of bench/verify/db/AlienDbExtractedProof.lean (68 extracted-code theorems across 11 lib/db modules).
 (def rv-db-extracted-required-theorems ()
@@ -10702,6 +10769,7 @@
     ((equal label "AlienWebWave75Safety.lean") (rv-wave75-required-theorems))
     ((equal label "AlienWebWave8Safety.lean") (rvp/wave8-required-theorems))
     ((equal label "MediaProofs.lean") (rv-media-required-theorems))
+    ((equal label "TouchExtractedProof.lean") (rv-touch-extracted-required-theorems))
     ((equal label "AlienDbExtractedProof.lean") (rv-db-extracted-required-theorems))
     ((equal label "AlienDbSafety.lean") (rv-db-safety-required-theorems))
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
@@ -11122,6 +11190,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/os/OsDev") "./bench/verify/run_verify.aln --alienhal-extract")
                     ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
                     ((s/starts-with (at entry 2) "bench/verify/media/") "./bench/verify/run_verify.aln --media-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/touch/") "./bench/verify/run_verify.aln --touch-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
                     (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
@@ -11454,6 +11523,7 @@
       ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/"))
       ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
       ((get opts "media-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/media/"))
+      ((get opts "touch-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/touch/"))
       ((get opts "db-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db/"))
       (t 1))))
 
@@ -11476,6 +11546,7 @@
                              "lib/os_net_access.aln)"))
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")
+                  (list "touch-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch module bench/verify/touch/TouchExtracted.lean from lib/touch/{proto_ids,aot_arm64_enc,layout_v2}.aln")
                   (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
@@ -11527,30 +11598,39 @@
            ((and (get opts "alienfs-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienhal-extract") (get opts "media-extract")
+                     (get opts "alienhal-extract") (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
            ((and (get opts "alienhal-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "media-extract")
+                     (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienhal-extract cannot be combined with other mode flags") 2))
            ((and (get opts "media-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "db-extract") (get opts "touch-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --media-extract cannot be combined with other mode flags") 2))
            ((and (get opts "db-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
+                     (get opts "touch-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --db-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "touch-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
+                     (get opts "db-extract")
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --touch-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction")))
                 (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-                (get opts "media-extract") (get opts "db-extract") (not (null acr-file)))
+                (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract") (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
