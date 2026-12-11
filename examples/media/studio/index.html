@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Alien Mobile Media Studio (Wasm32)</title>
+  <link rel="stylesheet" href="./studio.css">
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="studio-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">AM</span>
+        <div class="brand-text">
+          <h1>Alien Mobile Media Studio</h1>
+          <p class="subtitle">Zero-import Wasm32 codecs, EXIF D4 auto-orient, 3D LUT grading</p>
+        </div>
+      </div>
+      <div class="status-pills" aria-live="polite">
+        <span id="wasm-status" class="pill pill-loading">Loading Wasm32...</span>
+        <span id="latency-badge" class="pill pill-metric">Decode: -- ms</span>
+      </div>
+    </header>
+
+    <main class="studio-main">
+      <section class="viewport-panel" aria-label="Image Preview">
+        <div class="sample-bar" role="group" aria-label="Built-in Samples">
+          <button type="button" class="btn sample-btn active" data-sample="exif6">Portrait EXIF-6 JPEG</button>
+          <button type="button" class="btn sample-btn" data-sample="sticker">Alpha Sticker PNG</button>
+          <button type="button" class="btn sample-btn" data-sample="webp">Gradient Photo WebP</button>
+          <label class="btn btn-upload" for="file-input">
+            Open Image
+            <input id="file-input" type="file" accept="image/png,image/webp,image/jpeg,image/gif,image/bmp" hidden>
+          </label>
+        </div>
+
+        <div id="drop-zone" class="canvas-stage" tabindex="0" aria-label="Drop PNG, WebP, JPEG, GIF, or BMP image here">
+          <canvas id="preview-canvas" width="192" height="192"></canvas>
+          <div id="drop-overlay" class="drop-overlay" aria-hidden="true">
+            <span>Drop PNG, WebP, JPEG, GIF, or BMP</span>
+          </div>
+        </div>
+
+        <div class="meta-strip" aria-live="polite">
+          <div class="meta-item">
+            <span class="meta-label">Source</span>
+            <strong id="meta-source">--</strong>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">Dimensions</span>
+            <strong id="meta-dims">--</strong>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">EXIF</span>
+            <strong id="meta-exif">--</strong>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">Grade</span>
+            <strong id="meta-grade">--</strong>
+          </div>
+        </div>
+      </section>
+
+      <aside class="controls-panel" aria-label="Studio Controls">
+        <section class="control-card">
+          <h2>EXIF D4 Auto-Orient</h2>
+          <p class="card-desc">Toggle lossless dihedral D4 orientation transform during Wasm32 decode.</p>
+          <label class="toggle-row" for="auto-orient-toggle">
+            <input id="auto-orient-toggle" type="checkbox" checked>
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-label">Apply EXIF Auto-Orient</span>
+          </label>
+          <div id="exif-detail" class="detail-line">Detected orientation: 1 (Normal)</div>
+        </section>
+
+        <section class="control-card">
+          <h2>Live Camera Preset &amp; 3D LUT</h2>
+          <p class="card-desc">Runs pure-Alien NV21 + BT.601 + 3D tetrahedral LUT grading in Wasm32.</p>
+          <div id="preset-grid" class="preset-grid" role="group" aria-label="Color Grade Presets">
+            <button type="button" class="btn preset-btn active" data-preset="0">Original</button>
+            <button type="button" class="btn preset-btn" data-preset="1">Warm Film</button>
+            <button type="button" class="btn preset-btn" data-preset="2">Crisp Mono</button>
+            <button type="button" class="btn preset-btn" data-preset="3">Vivid</button>
+            <button type="button" class="btn preset-btn" data-preset="4">Vignette</button>
+            <button type="button" class="btn preset-btn" data-preset="5">3D LUT Cinema</button>
+          </div>
+        </section>
+
+        <section class="control-card">
+          <h2>Multi-Format Wasm32 Re-Encoder</h2>
+          <p class="card-desc">Re-encode the active graded frame directly in browser memory.</p>
+
+          <div class="field-row">
+            <label for="encode-format">Output Format</label>
+            <select id="encode-format" class="select-input">
+              <option value="4" selected>JPEG (Baseline)</option>
+              <option value="3">WebP Lossy (VP8)</option>
+              <option value="2">WebP Lossless (VP8L)</option>
+              <option value="1">PNG (Lossless)</option>
+            </select>
+          </div>
+
+          <div class="field-row" id="quality-row">
+            <div class="quality-head">
+              <label for="quality-slider">Quality</label>
+              <strong id="quality-value">80</strong>
+            </div>
+            <input id="quality-slider" type="range" min="10" max="95" value="80" step="1">
+          </div>
+
+          <div class="encode-actions">
+            <button type="button" id="encode-btn" class="btn btn-primary">Re-Encode in Wasm32</button>
+            <button type="button" id="download-btn" class="btn btn-secondary" disabled>Download</button>
+          </div>
+
+          <div class="encode-stats" aria-live="polite">
+            <div class="stat-box">
+              <span class="meta-label">Output Size</span>
+              <strong id="enc-bytes">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="meta-label">Ratio vs Raw</span>
+              <strong id="enc-ratio">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="meta-label">Encode Time</span>
+              <strong id="enc-time">--</strong>
+            </div>
+          </div>
+        </section>
+
+        <div id="error-banner" class="error-banner" role="alert" hidden></div>
+      </aside>
+    </main>
+  </div>
+
+  <script type="module" src="./studio.mjs"></script>
+</body>
+</html>
