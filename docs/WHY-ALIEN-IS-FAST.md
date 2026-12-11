@@ -420,22 +420,23 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 
 ## 6. Honest Ceilings and Where Rivals Still Lead
 
-A rigorous performance survey must also state where Alien does not yet win or deliberately trades raw speed for safety, determinism, or compile speed:
+A rigorous performance survey distinguishes deliberate safety/determinism or vendor-library ceilings from active optimization gaps currently being worked on (**WIP**):
 
 - **Irregular pointer-chasing and data-dependent indirect indices:**
-  - Identical-search CDCL SAT (`173.5 ms` vs C `99.0 ms`, Rust `114.4 ms`, Go `129.8 ms`) and DLX exact cover (`187.9 ms` vs C `97.0 ms`) defeat affine loop BCE and expose the gap between single-pass linear-scan RA and LLVM/GCC graph-coloring RA + instruction scheduling.
-  - On AlienGames `G2A`, JS `Float64Array` edges Node V8 (`13.99` vs `14.77 ms`, `0.95x`) and leads Bun JSC (`10.86` vs `17.74 ms`, `0.61x`) because the Wasm32 backend still emits inline `memlim` checks on `l.loadx` inside the pairwise loop.
+  - **WIP (optimization in progress):** Identical-search CDCL SAT (`173.5 ms` vs C `99.0 ms`, Rust `114.4 ms`, Go `129.8 ms`), DLX exact cover (`187.9 ms` vs C `97.0 ms`), `bench/xlang` (`deflate`, `base64`, `csv`, `url`), and `u64` `mul128`/`xxh64` (`1.67x-2.32x` / `1.20x` vs GCC/Clang) expose gaps in indirect-index BCE and single-pass linear-scan RA.
+  - **WIP (optimization in progress):** On AlienGames `G2A`, JS `Float64Array` edges Node V8 (`13.99` vs `14.77 ms`, `0.95x`) and leads Bun JSC (`10.86` vs `17.74 ms`, `0.61x`) because the Wasm32 backend still emits inline `memlim` checks on `l.loadx` inside the pairwise loop.
 - **Scalar bit-level codecs and hand-tuned assembly libraries:**
-  - Lossy `VP8` decode (`3.63x` slower than SIMD `libwebp`), lossless `VP8L` decode (`1.63x-1.92x` `libwebp`), 1080p camera primitives vs AVX2 `libyuv`, and `SLH-DSA-SHA2-128f` (`0.74x-0.84x` OpenSSL) still trail hand-written C/assembly loops.
-- **Extreme register pressure and strict IEEE-754 determinism:**
-  - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`19.00 us`) sits within `5.5%` of bare C++ SIMD (`18.00 us`) but still trails `-ffast-math` C++ (`13.0 us`) because Alien strictly enforces `-fno-fast-math` 0-ULP IEEE-754 determinism and inline NaN/denormal guards.
-- **Raw unsandboxed OS threads, tiny dynamic libc binaries, and lazy-paging opens:**
-  - Unsandboxed Rust `std` threads lead raw keep-alive HTTP (`758k` vs Alien ACR `680k req/s`).
-  - Dynamically linked C (`64.9 KB`) is smaller than static zero-libc `mini_alien` (`362.9 KB`).
-  - Lazy-paging SQLite3 opens faster (`0.77-1.57 ms` warm / `3.6 MiB` VmHWM) than AlienDB Mobile's `ADMS v2` block-CRC lazy reopen (`2.70 ms` warm / `5.9 MiB` VmHWM) and full-CRC32C `mmap` reopen (`6.79 ms` warm / `15.0 MiB` VmHWM).
-  - Pure-Alien wireless codecs trail stack-buffer C11/Rust by `2x-6x`.
+  - **WIP (optimization in progress):** Lossy `VP8` decode (`3.63x` slower than SIMD `libwebp`), lossless `VP8L` decode (`1.63x-1.92x` `libwebp`), and 1080p camera primitives vs AVX2 `libyuv` still trail hand-written C/assembly loops.
+  - **WIP (optimization in progress):** `SLH-DSA-SHA2-128f` (`0.74x-0.84x` OpenSSL) and `SLH-DSA-SHAKE-128f` verify (`0.79x` OpenSSL) currently pay per-call framing overhead across thousands of tiny hashes.
+- **Extreme register pressure and strict IEEE-754 determinism (deliberate ceiling):**
+  - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`19.00 us`) sits within `5.5%` of bare C++ SIMD (`18.00 us`) and trails `-ffast-math` C++ (`13.0 us`) because Alien strictly enforces `-fno-fast-math` 0-ULP IEEE-754 determinism and inline NaN/denormal guards.
+- **Raw unsandboxed OS threads, tiny dynamic libc binaries, and subsystem gaps:**
+  - **WIP (optimization in progress):** Unsandboxed Rust `std` threads lead raw keep-alive HTTP (`758k` vs Alien ACR `680k req/s`).
+  - **WIP (optimization in progress):** Lazy-paging SQLite3 opens faster (`0.77-1.57 ms` warm / `3.6 MiB` VmHWM) than AlienDB Mobile's `ADMS v2` block-CRC lazy reopen (`2.70 ms` warm / `5.9 MiB` VmHWM) and full-CRC32C `mmap` reopen (`6.79 ms` warm / `15.0 MiB` VmHWM).
+  - **WIP (optimization in progress):** Pure-Alien wireless codecs trail stack-buffer C11/Rust by `2x-6x`, HW-HAL `fdt_64k` trails C11 (`13.05` vs `10.80 us`), and `T3-Wasm` streamed boot-blob verify (`20.63 ms/MiB`) is above its `12 ms/MiB` target.
+  - **Static zero-libc floor (architectural ceiling):** Dynamically linked C (`64.9 KB`) remains smaller than static zero-libc `mini_alien` (`362.9 KB`).
 - **Closed-source GPU libraries and separate-compilation boundaries:**
-  - Standalone Blackwell `sm_103` cuDNN `9.12` FlashAttention-4 (`0.68x-0.78x`) and large `> 512 KB` NCCL collectives (`0.96x-1.06x`) represent vendor-library ceilings.
-  - `.xao` separate-compilation boundaries disable whole-program `raw-f64-v2`/`raw-mv` specialization, and preemptive `--acr` loop polls currently disable writable-versioned in-place SIMD map loops.
+  - **WIP (optimization in progress):** Standalone Blackwell `sm_103` native `tcgen05` FlashAttention-4 (`0.68x-0.78x` vs closed-source cuDNN `9.12`) is actively under optimization.
+  - **Vendor & boundary ceilings:** Large `> 512 KB` collectives dispatch to NCCL on both stacks (`0.96x-1.06x`), `.xao` separate-compilation boundaries disable whole-program `raw-f64-v2`/`raw-mv` specialization, and preemptive `--acr` loop polls disable writable-versioned in-place SIMD map loops.
 - **Hardware and audit milestones still pending:**
   - Physical SPI-NOR, discrete hardware TPM 2.0, Cortex-M33, physical-device mobile ML (`ml_mobile` AMPK) comparisons against `llama.cpp`/MLX, multi-node IB RDMA, and independent external cryptographic/FIPS audits remain open workstreams.
