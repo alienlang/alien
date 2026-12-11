@@ -2261,6 +2261,29 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
             xaAirOptLSrAcc(insts, i, ins, acc, chg, true),
             true
         )
+    } else if (opstr == "l.sar" &&
+        cb != nil &&
+        cb.1 == 3 &&
+        (xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)) != nil) {
+        let mr = xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)
+        let nins = xaAirMkInst(dsts, "l.add", [mr.0, ["imm-i", mr.1]], facts, isrc, attrs)
+        return xaAirOptLSrInsts(
+            insts,
+            i + 1,
+            n,
+            valtbl,
+            blocks,
+            tag0M,
+            ci64M,
+            cb1M,
+            notB1M,
+            defM.merging([d0: ["add-imm", mr.0, mr.1]]) { _, new in new },
+            subst,
+            [fit61M.merging([d0: true]) { _, new in new }, allocM, fstore1],
+            tmpId,
+            xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+            true
+        )
     } else if (opstr == "l.mul" &&
         ((cb != nil && xaAirOptPow2Exp(cb.1) >= 1) || (ca != nil && xaAirOptPow2Exp(ca.1) >= 1))) {
         let rightP = (cb != nil && xaAirOptPow2Exp(cb.1) >= 1)

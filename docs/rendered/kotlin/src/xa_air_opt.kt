@@ -4644,11 +4644,35 @@ private fun xaAirOptLDpSrngShift(old: Any?, delta: Any?): Any? {
 fun xaAirOptLDpSrngInst(d0: Any?, op: Any?, args: Any?, valtbl: Any?, srng: Any?): Any? {
     val c2 = if (op.size >= 5L && charCodeAt(op, 0L) == 108L && charCodeAt(op, 1L) == 46L) charCodeAt(op, 2L) else 0L
     when {
-        !(c2 == 97L || c2 == 115L || c2 == 122L || c2 == 99L || c2 == 112L) -> {
+        !(c2 == 97L || c2 == 115L || c2 == 122L || c2 == 99L || c2 == 112L || c2 == 110L || c2 == 118L) -> {
             return srng
+        }
+        op == "l.val.bits" -> {
+            if (pairp(args) && xaAirVOpTag(args.first) == "var") {
+                val vn = xaAirVOpArg1(args.first)
+                val fs = xaAirVValFacts(vn, valtbl)
+                val rg = if (xaAirVHasFactP(fs, "fix") != null) xaAirOptKbParamRng(fs) else null
+                if (rg != null &&
+                    (rg.first * 8L) >= -9223372036854775808L &&
+                    (rg.second * 8L) <= 9223372036854775807L) {
+                    return (srng + (d0 to Pair(rg.first * 8L, rg.second * 8L)))
+                } else {
+                    return srng
+                }
+            } else {
+                return srng
+            }
         }
         (op == "l.ctz" || op == "l.clz" || op == "l.popcnt") -> {
             return (srng + (d0 to Pair(0L, 64L)))
+        }
+        (op == "l.neg" && pairp(args)) -> {
+            val old = xaAirOptLDpOpSrng(args.first, srng)
+            if (old != null && old.first != null && old.second != null && old.first > -9223372036854775808L) {
+                return (srng + (d0 to Pair(0L - old.second, 0L - old.first)))
+            } else {
+                return srng
+            }
         }
         !(pairp(args) && pairp(args.second)) -> {
             return srng
@@ -4727,23 +4751,42 @@ fun xaAirOptLDpSrngInst(d0: Any?, op: Any?, args: Any?, valtbl: Any?, srng: Any?
                 return srng
             }
         }
+        op == "l.sext" -> {
+            val w = xaAirOptKbWidth(xaAirVOpType(nth(1L, args), valtbl))
+            if (w > 0L) {
+                val h = xaAirOptKbPow2(w - 1L)
+                return (srng + (d0 to Pair(0L - h, h - 1L)))
+            } else {
+                return srng
+            }
+        }
         (op == "l.shl" &&
             xaAirVOpTag(args.first) == "var" &&
             xaAirVOpTag(nth(1L, args)) == "imm-i" &&
             xaAirOptKbWordP(xaAirVOpArg1(nth(1L, args))) != null) -> {
             val k = xaAirOptKbShcount(xaAirVOpArg1(nth(1L, args)))
             val old = srng[xaAirVOpArg1(args.first)]
-            if (old != null && old.first != null && old.first >= 0L && old.second != null && k <= 62L) {
+            if (old != null && old.first != null && old.second != null && k <= 62L) {
                 val p2 = xaAirOptKbPow2(k)
+                val lo = old.first * p2
                 val hi = old.second * p2
-                if (hi <= 9223372036854775807L) {
-                    return (srng + (d0 to Pair(old.first * p2, hi)))
+                if (lo >= -9223372036854775808L && hi <= 9223372036854775807L) {
+                    return (srng + (d0 to Pair(lo, hi)))
                 } else {
                     return srng
                 }
             } else {
                 return srng
             }
+        }
+        (op == "l.sar" &&
+            xaAirVOpTag(nth(1L, args)) == "imm-i" &&
+            xaAirOptKbWordP(xaAirVOpArg1(nth(1L, args))) != null) -> {
+            val k = xaAirOptKbShcount(xaAirVOpArg1(nth(1L, args)))
+            val old = xaAirOptLDpOpSrng(args.first, srng)
+            val lo0 = if (old != null && old.first != null) old.first else -9223372036854775808L
+            val hi0 = if (old != null && old.second != null) old.second else 9223372036854775807L
+            return (srng + (d0 to Pair(xaAirDpSarExact(lo0, k), xaAirDpSarExact(hi0, k))))
         }
         (op == "l.shr" &&
             xaAirVOpTag(nth(1L, args)) == "imm-i" &&
@@ -5308,12 +5351,23 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                     xaAirOptLCmpOpP(op) != null &&
                     xaAirOptLDpI64OpP(a0, valtbl) != null &&
                     xaAirOptLDpI64OpP(a1, valtbl) != null)
-                val sev = run {
+                val sev0 = run {
                     if (i64Cmp != null &&
                         (srng.size > 0L || (xaAirVOpTag(a0) == "imm-i" && xaAirVOpTag(a1) == "imm-i"))) {
                         xaAirOptLDpEvalSrngCmp(op, a0, a1, srng)
                     } else {
                         null
+                    }
+                }
+                val sev = run {
+                    if (sev0 == null &&
+                        i64Cmp != null &&
+                        op == "l.ult" &&
+                        srng.size > 0L &&
+                        xaAirDpUltNonnegAddP(a0, a1, srng, blocks, valtbl) != null) {
+                        "false"
+                    } else {
+                        sev0
                     }
                 }
                 val shl3Rw = if (ubHit != null || sev != null) null else xaAirOptDpCmpShl3(op, a0, a1, attrs, ptrM1, blocks)

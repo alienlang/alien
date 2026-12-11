@@ -1554,6 +1554,13 @@ function xaAirOptLSrBinopBits(insts: readonly unknown[], i: bigint, n: bigint, v
     const xOp = nth(1n, (defM.get(xaAirVOpArg1(a0)) ?? null));
     const cr = xaAirOptLCopyToOp(d0, xOp, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, nth(1n, cr), nth(2n, cr), cb1M, notB1M, nth(3n, cr), nth(0n, cr), [nth(4n, cr), allocM, fstore1], tmpId, xaAirOptLSrAcc(insts, i, ins, acc, chg, true), true);
+  } else if ((al_equal(opstr, "l.sar") &&
+    (!(cb === null)) &&
+    (tail(cb) === 3n) &&
+    (!(xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks) === null)))) {
+    const mr = xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks);
+    const nins = xaAirMkInst(dsts, "l.add", [head(mr), [sym("imm-i"), tail(mr)]], facts, isrc, attrs);
+    return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, mapPut(defM, d0, [sym("add-imm"), head(mr), tail(mr)]), subst, [mapPut(fit61M, d0, true), allocM, fstore1], tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
   } else if ((al_equal(opstr, "l.mul") &&
     (((!(cb === null)) && (xaAirOptPow2Exp(tail(cb)) >= 1n)) ||
       ((!(ca === null)) && (xaAirOptPow2Exp(tail(ca)) >= 1n))))) {

@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -3393,10 +3393,34 @@ def xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng):
         al_num_eq(c2, 115) or
         al_num_eq(c2, 122) or
         al_num_eq(c2, 99) or
-        al_num_eq(c2, 112))):
+        al_num_eq(c2, 112) or
+        al_num_eq(c2, 110) or
+        al_num_eq(c2, 118))):
         return srng
+    elif al_equal(op, "l.val.bits"):
+        if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
+            vn = xa_air_v_op_arg1(head(args))
+            fs = xa_air_v_val_facts(vn, valtbl)
+            rg = (xa_air_opt_kb_param_rng(fs) if al_truthy(xa_air_v_has_fact_p(fs, "fix")) else None)
+            if ((not (rg is None)) and
+                ((head(rg) * 8) >= -9223372036854775808) and
+                ((tail(rg) * 8) <= 9223372036854775807)):
+                return map_put(srng, d0, cons((head(rg) * 8), (tail(rg) * 8)))
+            else:
+                return srng
+        else:
+            return srng
     elif (al_equal(op, "l.ctz") or al_equal(op, "l.clz") or al_equal(op, "l.popcnt")):
         return map_put(srng, d0, cons(0, 64))
+    elif (al_equal(op, "l.neg") and pairp(args)):
+        old = xa_air_opt_l_dp_op_srng(head(args), srng)
+        if ((not (old is None)) and
+            (not (head(old) is None)) and
+            (not (tail(old) is None)) and
+            (head(old) > -9223372036854775808)):
+            return map_put(srng, d0, cons((0 - tail(old)), (0 - head(old))))
+        else:
+            return srng
     elif (not (pairp(args) and pairp(tail(args)))):
         return srng
     elif (al_equal(op, "l.add") or al_equal(op, "l.sub")):
@@ -3465,25 +3489,37 @@ def xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng):
             return map_put(srng, d0, cons(0, (xa_air_opt_kb_pow2(w) - 1)))
         else:
             return srng
+    elif al_equal(op, "l.sext"):
+        w = xa_air_opt_kb_width(xa_air_v_op_type(nth(1, args), valtbl))
+        if (w > 0):
+            h = xa_air_opt_kb_pow2(al_wrap((w - 1)))
+            return map_put(srng, d0, cons((0 - h), (h - 1)))
+        else:
+            return srng
     elif (al_equal(op, "l.shl") and
         al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
         al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(nth(1, args))))):
         k = xa_air_opt_kb_shcount(xa_air_v_op_arg1(nth(1, args)))
         old = srng.get(xa_air_v_op_arg1(head(args)))
-        if ((not (old is None)) and
-            (not (head(old) is None)) and
-            (head(old) >= 0) and
-            (not (tail(old) is None)) and
-            (k <= 62)):
+        if ((not (old is None)) and (not (head(old) is None)) and (not (tail(old) is None)) and (k <= 62)):
             p2 = xa_air_opt_kb_pow2(k)
+            lo = (head(old) * p2)
             hi = (tail(old) * p2)
-            if (hi <= 9223372036854775807):
-                return map_put(srng, d0, cons((head(old) * p2), hi))
+            if ((lo >= -9223372036854775808) and (hi <= 9223372036854775807)):
+                return map_put(srng, d0, cons(lo, hi))
             else:
                 return srng
         else:
             return srng
+    elif (al_equal(op, "l.sar") and
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+        al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(nth(1, args))))):
+        k = xa_air_opt_kb_shcount(xa_air_v_op_arg1(nth(1, args)))
+        old = xa_air_opt_l_dp_op_srng(head(args), srng)
+        lo0 = (head(old) if ((not (old is None)) and (not (head(old) is None))) else -9223372036854775808)
+        hi0 = (tail(old) if ((not (old is None)) and (not (tail(old) is None))) else 9223372036854775807)
+        return map_put(srng, d0, cons(xa_air_dp_sar_exact(lo0, k), xa_air_dp_sar_exact(hi0, k)))
     elif (al_equal(op, "l.shr") and
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
         al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(nth(1, args))))):
@@ -3929,12 +3965,21 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
                 if (not al_truthy(ub_hit))
                 else None
             )
-            sev = (
+            sev0 = (
                 xa_air_opt_l_dp_eval_srng_cmp(op, a0, a1, srng)
                 if (al_truthy(i64_cmp) and
                     ((al_len(srng) > 0) or
                         (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and al_eq(xa_air_v_op_tag(a1), sym("imm-i")))))
                 else None
+            )
+            sev = (
+                sym("false")
+                if ((sev0 is None) and
+                    al_truthy(i64_cmp) and
+                    al_equal(op, "l.ult") and
+                    (al_len(srng) > 0) and
+                    al_truthy(xa_air_dp_ult_nonneg_add_p(a0, a1, srng, blocks, valtbl)))
+                else sev0
             )
             shl3_rw = (
                 None

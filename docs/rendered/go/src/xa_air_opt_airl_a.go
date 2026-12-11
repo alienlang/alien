@@ -2758,6 +2758,36 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 			xaAirOptLSrAcc(insts, i, ins, acc, chg, true),
 			true,
 		)
+	} else if (alEqual(opstr, "l.sar") &&
+		(!(cb == nil)) &&
+		(alTail(cb) == 3) &&
+		(!(xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks) == nil))) {
+		mr := xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)
+		nins := xaAirMkInst(
+			dsts,
+			"l.add",
+			[]any{alHead(mr), []any{alSym("imm-i"), alTail(mr)}},
+			facts,
+			isrc,
+			attrs,
+		)
+		return xaAirOptLSrInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			alPut(defM, d0, []any{alSym("add-imm"), alHead(mr), alTail(mr)}),
+			subst,
+			[]any{alPut(fit61M, d0, true), allocM, fstore1},
+			tmpId,
+			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+			true,
+		)
 	} else if (alEqual(opstr, "l.mul") &&
 		(((!(cb == nil)) && (xaAirOptPow2Exp(alTail(cb)) >= 1)) ||
 			((!(ca == nil)) && (xaAirOptPow2Exp(alTail(ca)) >= 1)))) {
