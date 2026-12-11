@@ -1077,7 +1077,24 @@
          (wasm-del-ok (and (fx= (oacc/domainstate-hwm-cls tab0-unified-ds) 2)
                            (fx= (oacc/domainstate-foreign-hwm tab0-unified-ds) 2)
                            (fx= used-after (fx+ used-before 1))
-                           redeliv-denied)))
+                           redeliv-denied))
+         ;; K13 redirect to ungranted host_origin MUST fail closed ERR_PERM (BT1 default-deny on redirects)
+         (pv-host (nt/make-tabpolicyview "tab-0" t (ob/tabpolicy-gen tp0) (ob/tabpolicy-nav-token tp0)
+                                         "https://app.example.org" (ob/tabpolicy-origin tp0)
+                                         (ob/tabpolicy-cap-mask tp0) (list "https://api.example.org")
+                                         nil nil "OK" "https://host.demo.org"))
+         (tbl-rd0 (match (nt/os-net-tab-fetch-begin (nt/tab-table-new 1) (nt/BACKEND-MOCK) pv-host tok0
+                                                    (nt/RES-FETCH-XHR) "https://api.example.org/start" "GET" nil ""
+                                                    (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1 1 t 5
+                                                    (nt/tab-default-url-policy))
+                    ((res/Ok b) b) ((res/Err e) (error e))))
+         (tbl-rd1 (nt/tab-ticket-on-close-retired (nt/tabbeginresult-table tbl-rd0) (nt/tabbeginresult-ticket-id tbl-rd0) 1 0))
+         (rd-host-denied (match (nt/os-net-tab-fetch-redirect
+                                  tbl-rd1 (nt/BACKEND-MOCK) pv-host (nt/tabbeginresult-ticket-id tbl-rd0)
+                                  "redirect_candidate_drained" 302
+                                  (list (cons "Location" "https://host.demo.org/secret")) t (nt/tab-default-url-policy))
+                           ((nt/TabRedirectDenied _ code _) (equal code "ERR_PERM"))
+                           (_ nil))))
     (section "9. Wave anet-v3-4 Part 4B-1 real kernel IPC prov, BT1..BT8 & unified BrowserNetSvc"
       (list
         (ck "ipc-send-move-gen-prov denies missing egress cap ERR_PERM" nocap-denied)
@@ -1095,7 +1112,8 @@
         (ck "response 302 vs 304 and fail-closed unexposed ACAO (BT2)" (and st302-no st304-no acao-hide-no acao-exp-ok))
         (ck "owner-qualified receipt custody ties Exit 3 to TIMED_OUT and forbids consume (BT6)"
             (and exit4-to-no to-no-consume rcpt-gone))
-        (ck "wasm-deliver-gen-prov commits unified DomainState, charges budget & forbids re-delivery (BT8)" wasm-del-ok)))))
+        (ck "wasm-deliver-gen-prov commits unified DomainState, charges budget & forbids re-delivery (BT8)" wasm-del-ok)
+        (ck "K13 redirect to ungranted host_origin denied fail-closed ERR_PERM (BT1)" rd-host-denied)))))
 
 ;; 9. Entrypoint
 ;; ---------------------------------------------------------------------------
