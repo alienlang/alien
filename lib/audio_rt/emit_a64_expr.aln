@@ -290,17 +290,17 @@
             (pin-aptrs-list b2 ctx lp1 (cdr keys) vr bases (map-put aps k gp)))
           (cons b (cons lp aps))))))
 
-  ;; Pre-hoist `SFor` region base pointers before `l-top` when `spare >= 2 * len(ks)`, returning `(buf . (lp . (ks . bases)))`.
+  ;; Pre-hoist top `min(3, spare / 2)` `SFor` region base pointers before `l-top`, returning `(buf . (lp . (ks . bases)))`.
   (def- emit-hoist-sfor-bases ((b buf/A64Buf) (ctx StepCtx) (lp ra/LocPool) (vn str) (body (list ir/Stmt)))
       -> (pair buf/A64Buf (pair ra/LocPool (pair (list str) (map str i64))))
     (let* ((pkg (cdr (ra/stmts-peak-regs body)))
            (spare (fx- (ra/lp-free-gregs lp) pkg))
-           (cap (if (fx> spare 3) 3 spare))
-           (ks (if (fx<= cap 0) nil (ra/collect-sfor-aptrs body vn cap))))
-      (if (and (not (null ks)) (fx>= spare (fx* 2 (len ks))))
+           (cap-h (let ((h (fxshr spare 1))) (if (fx> h 3) 3 h)))
+           (ks (if (fx<= cap-h 0) nil (ra/collect-sfor-aptrs body vn cap-h))))
+      (if (not (null ks))
         (let ((hr (hoist-aptr-bases b ctx lp ks (map))))
           (cons (car hr) (cons (car (cdr hr)) (cons ks (cdr (cdr hr))))))
-        (cons b (cons lp (cons ks (map)))))))
+        (cons b (cons lp (cons nil (map)))))))
 
   ;; Emit per-iteration `SFor` region pointers right inside the loop header using pre-hoisted `bases` when available.
   (def- emit-pin-sfor-aptrs ((b buf/A64Buf) (ctx StepCtx) (lp ra/LocPool) (vr i64)
@@ -652,7 +652,7 @@
       ((ir/IMulc c a) (or (fx< c 0) (iexpr-has-neg-mul-p a)))
       ((ir/IAdd a b) (or (iexpr-has-neg-mul-p a) (iexpr-has-neg-mul-p b)))
       ((ir/IMask _ a) (iexpr-has-neg-mul-p a))
-      ((ir/IClamp _ _ a) (iexpr-has-neg-mul-p a))
+      ((ir/IClamp lo _ a) (or (fx< lo 0) (iexpr-has-neg-mul-p a)))
       (_ nil)))
 
   ;; Peel non-negative constant addend out of `ix` (unchecked recursive helper; caller verified no neg `IMulc`).
