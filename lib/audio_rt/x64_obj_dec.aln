@@ -83,17 +83,15 @@
           (hi (rd-u32 bs (fx+ off 4))))
       (if (fx> hi 134217727) -1 (fxor lo (fxshl hi 32)))))
 
-  ;; Read signed 64-bit LE integer (`r_addend`, supports full signed 32-bit and 60-bit values).
-  (def- rd-s64 ((bs str) (off i64)) -> i64
+  ;; Read signed 64-bit LE addend requiring exact sign-extended 32-bit range (no 61-bit fixnum wrap);
+  ;; returns `(ok . val)`.
+  (def- rd-s64-s32 ((bs str) (off i64)) -> (pair bool i64)
     (let ((lo (rd-u32 bs off))
           (hi (rd-u32 bs (fx+ off 4))))
       (cond
-        ((fx= hi 4294967295) (fx- lo 4294967296))
-        ((fx= hi 0) lo)
-        ((fx>= hi 2147483648)
-         (let ((hi-s (fx- hi 4294967296)))
-           (fx+ (fxshl hi-s 32) lo)))
-        (t (fx+ (fxshl hi 32) lo)))))
+        ((and (fx= hi 0) (fx< lo 2147483648)) (cons t lo))
+        ((and (fx= hi 4294967295) (fx>= lo 2147483648)) (cons t (fx- lo 4294967296)))
+        (t (cons nil 0)))))
 
   ;; Extract NUL-terminated ASCII string starting at `off` in `tab`, or `nil` if unterminated/OOB.
   (def- rd-cstr-loop ((tab str) (pos i64) (lim i64)) -> i64
@@ -233,12 +231,13 @@
              (r-off (rd-u64-safe bs o))
              (r-type (rd-u32 bs (fx+ o 8)))
              (r-sym (rd-u32 bs (fx+ o 12)))
-             (r-add (rd-s64 bs (fx+ o 16))))
+             (r-add-p (rd-s64-s32 bs (fx+ o 16))))
         (cond
           ((fx< r-off 0) (res/Err (cat "x64_obj_dec: relocation offset overflow at rela " (str i))))
+          ((not (car r-add-p)) (res/Err (cat "x64_obj_dec: relocation addend overflow at rela " (str i))))
           (t (if-some (sym (map-get smap r-sym))
                (parse-relas bs off (fx+ i 1) nrels smap
-                            (cons (make-DecReloc r-off r-type r-add r-sym (DecSym-name sym) (DecSym-bind sym)
+                            (cons (make-DecReloc r-off r-type (cdr r-add-p) r-sym (DecSym-name sym) (DecSym-bind sym)
                                                  (DecSym-shndx sym) (DecSym-sec-name sym)
                                                  (DecSym-val sym) (DecSym-size sym))
                                   acc))
@@ -318,14 +317,15 @@
               (match (parse-raw-shdrs bs shoff 0 shnum fl nil)
                 ((res/Err m) (res/Err m))
                 ((res/Ok rshs)
-                 (let* ((shs-raw (nth shstrndx rshs))
-                        (shstr (sub bs (RawShdr-off shs-raw) (fx+ (RawShdr-off shs-raw) (RawShdr-size shs-raw)))))
-                   (if (not (and (fx= (RawShdr-stype shs-raw) 3) (fx> (len shstr) 0)
-                                 (fx= (byte shstr (fx- (len shstr) 1)) 0)))
-                     (res/Err "x64_obj_dec: invalid or unterminated .shstrtab")
-                     (match (resolve-secs rshs shstr nil)
-                       ((res/Err m) (res/Err m))
-                       ((res/Ok secs) (decode-sections bs secs shnum))))))))))))))
+                 (let ((shs-raw (nth shstrndx rshs)))
+                   (if (not (fx= (RawShdr-stype shs-raw) 3))
+                     (res/Err "x64_obj_dec: invalid .shstrtab section type")
+                     (let ((shstr (sub bs (RawShdr-off shs-raw) (fx+ (RawShdr-off shs-raw) (RawShdr-size shs-raw)))))
+                       (if (not (and (fx> (len shstr) 0) (fx= (byte shstr (fx- (len shstr) 1)) 0)))
+                         (res/Err "x64_obj_dec: invalid or unterminated .shstrtab")
+                         (match (resolve-secs rshs shstr nil)
+                           ((res/Err m) (res/Err m))
+                           ((res/Ok secs) (decode-sections bs secs shnum))))))))))))))))
 
   ;; Extract `.text`, `.rodata`, `.symtab`, and `.rela.text` after section headers are resolved.
   (def- decode-sections ((bs str) (secs (list DecSec)) (shnum i64)) -> (res/Result DecObj str)
@@ -334,9 +334,15 @@
           (s-sym (find-sec-type secs 2)))
       (cond
         ((null s-text) (res/Err "x64_obj_dec: missing .text section"))
+        ((or (fx= (DecSec-stype s-text) 0) (fx= (DecSec-stype s-text) 8))
+         (res/Err "x64_obj_dec: .text section must have file-backed bytes"))
+        ((and (not (null s-ro)) (or (fx= (DecSec-stype s-ro) 0) (fx= (DecSec-stype s-ro) 8)))
+         (res/Err "x64_obj_dec: .rodata section must have file-backed bytes"))
         ((fx> (count-sec-name secs ".text" 0) 1) (res/Err "x64_obj_dec: duplicate .text section forbidden"))
         ((fx> (count-sec-name secs ".rodata" 0) 1) (res/Err "x64_obj_dec: duplicate .rodata section forbidden"))
         ((fx> (count-sec-name secs ".bss" 0) 1) (res/Err "x64_obj_dec: duplicate .bss section forbidden"))
+        ((fx> (count-sec-name secs ".strtab" 0) 1) (res/Err "x64_obj_dec: duplicate .strtab section forbidden"))
+        ((fx> (count-sec-name secs ".shstrtab" 0) 1) (res/Err "x64_obj_dec: duplicate .shstrtab section forbidden"))
         ((null s-sym) (res/Err "x64_obj_dec: missing SHT_SYMTAB section"))
         ((fx> (count-sec-type secs 2 0) 1) (res/Err "x64_obj_dec: duplicate SHT_SYMTAB section forbidden"))
         ((not (fx= (mod (DecSec-size s-sym) 24) 0)) (res/Err "x64_obj_dec: .symtab size not a multiple of 24"))
