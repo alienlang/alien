@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4659,5 +4659,101 @@ pub fn xa_air_ra_bench_suite() -> Val {
         vec![sym("stress-x64"), b_stress_x64],
         vec![sym("stress-a64"), b_stress_a64]
     ]
+}
+
+/// Removes the occupancy entry for `vid` from `occ`.
+// local
+fn xa_air_ra_occ_drop_vid(occ: Val, vid: i64, acc: Val) -> Val {
+    if occ.is_none() {
+        reverse(acc)
+    } else if (tail(tail(head(occ)))[0] == vid) {
+        xa_rev_prepend(acc, tail(occ))
+    } else {
+        xa_air_ra_occ_drop_vid(tail(occ), vid, cons(head(occ), acc))
+    }
+}
+
+/// True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
+// local
+fn xa_air_ra_recoal_has_reg_p(ps: Val, reg_s: Val, loc_map: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if (loc_map.get(head(ps)) == reg_s) {
+        true
+    } else {
+        xa_air_ra_recoal_has_reg_p(tail(ps), reg_s, loc_map)
+    }
+}
+
+/// First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
+// local
+fn xa_air_ra_recoal_pick(ps: Val, cur: i64, elig: Val, occ: Val, rs: Val, softv: Val, vid: i64, loc_map: Val, idx_m: Val) -> Val {
+    if ps.is_none() {
+        -1
+    } else {
+        let l = loc_map.get(head(ps));
+        let r = (if stringp(l) { idx_m.get(l) } else { None });
+        if ((!r.is_none()) &&
+            (!(r == cur)) &&
+            (!((elig & al_wrap((1 << (r & 63)))) == 0)) &&
+            al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, r), rs))) &&
+            (softv.is_none() ||
+                (al_vec_ref(softv, r)).is_none() ||
+                (!(al_truthy(&(xa_air_ra_soft_hit_p(al_vec_ref(softv, r), vid, rs))))))) {
+            r
+        } else {
+            xa_air_ra_recoal_pick(tail(ps), cur, elig, occ, rs, softv, vid, loc_map, idx_m)
+        }
+    }
+}
+
+/// Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
+/// freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+pub fn xa_air_ra_lx_recoal_loop(ivs: Val, cx: Val, loc_map: Val, occ: Val, used: i64) -> Val {
+    if ivs.is_none() {
+        loc_map
+    } else {
+        let iv = head(ivs);
+        let vid = iv[0];
+        let eout = xa_air_ra_iv_eout(iv);
+        let cur_s = if ((!eout.is_none()) &&
+                (iv[2] >= 0) &&
+                iv[6].is_none() &&
+                iv[7].is_none() &&
+                xa_air_ra_iv_tied2(iv).is_none() &&
+                xa_air_ra_iv_croot(iv).is_none() &&
+                (!cx[13].contains_key(vid))) {
+            loc_map.get(vid)
+        } else {
+            None
+        };
+        if ((!stringp(cur_s)) ||
+            al_truthy(&(xa_air_ra_recoal_has_reg_p(xa_air_ra_iv_ein(iv), cur_s, loc_map))) ||
+            al_truthy(&(xa_air_ra_recoal_has_reg_p(eout, cur_s, loc_map))) ||
+            ((cx.len() > 16) && al_truthy(&(xa_air_ra_recoal_has_reg_p(cx[16].get(vid), cur_s, loc_map))))) {
+            xa_air_ra_lx_recoal_loop(tail(ivs), cx, loc_map, occ, used)
+        } else {
+            let code = xa_air_ra_lx_cand_code(iv, cx[3]);
+            let cur = cx[5].get(cur_s);
+            let rs = xa_air_ra_iv_ranges(iv);
+            let elig = if (code.is_none() || cur.is_none()) {
+                0
+            } else {
+                (xa_air_ra_bm_andnot(al_vec_ref(cx[7], code), xa_air_ra_lx_clob_mask(iv, cx)) & used)
+            };
+            let r = if (elig == 0) {
+                -1
+            } else {
+                xa_air_ra_recoal_pick(eout, cur, elig, occ, rs, cx[11], vid, loc_map, cx[5])
+            };
+            if (r < 0) {
+                xa_air_ra_lx_recoal_loop(tail(ivs), cx, loc_map, occ, used)
+            } else {
+                let occ1 = vec_set(occ, cur, xa_air_ra_occ_drop_vid(al_vec_ref(occ, cur), vid, None));
+                let occ2 = vec_set(occ1, r, cons(cons(iv[3], cons(rs, iv)), al_vec_ref(occ1, r)));
+                xa_air_ra_lx_recoal_loop(tail(ivs), cx, map_put(loc_map, vid, al_vec_ref(cx[4], r)), occ2, used)
+            }
+        }
+    }
 }
 
