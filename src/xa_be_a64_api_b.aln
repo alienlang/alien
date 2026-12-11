@@ -645,16 +645,16 @@
            (m1 (fxor mask (fxor (fxand ud 536870911) (fxshr ud 29)))))
       (xa-be-a64-ccsw-insns-mask (cdr xs) call-use-m m1))))
 
-;; Collect leading entry copies `(mov-rr cs arg_r)` (recording `1 <= arg_r <= 7`, skipping `arg_r == 0`) at start of
+;; Collect leading entry copies `(mov-rr cs arg_r)` (stopping on duplicate `cs`) at start of
 ;; `items`, returning `(cons entry-copy-alist remaining-items)`.
 (def xa-be-a64-ccsw-entry-copies (items acc)
   (if (null items)
     (cons (reverse acc) nil)
     (let ((it (car items)))
       (if (and (eq (car it) 'mov-rr) (fx>= (nth 1 it) 19) (fx<= (nth 1 it) 25)
-               (fx>= (nth 2 it) 0) (fx<= (nth 2 it) 7))
-        (xa-be-a64-ccsw-entry-copies (cdr items)
-          (if (fx>= (nth 2 it) 1) (cons (cons (nth 1 it) (nth 2 it)) acc) acc))
+               (fx>= (nth 2 it) 0) (fx<= (nth 2 it) 7)
+               (null (xa-be-a64-peep-al-get (nth 1 it) acc)))
+        (xa-be-a64-ccsw-entry-copies (cdr items) (cons (cons (nth 1 it) (nth 2 it)) acc))
         (cons (reverse acc) items)))))
 
 ;; Extract sorted list of callee-saved GPR ids `19..25` present in 29-bit mask `m`.
@@ -664,23 +664,35 @@
     ((not (fx= (fxand m (fxshl 1 r)) 0)) (xa-be-a64-ccsw-cs-list m (fx+ r 1) (cons r acc)))
     (t (xa-be-a64-ccsw-cs-list m (fx+ r 1) acc))))
 
-;; Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
-;; preferring an entry-copy source `arg_r` when `arg_r` is completely untouched in `rest-mask`. Returns `remap-m` or nil.
-(def xa-be-a64-ccsw-assign (cs-list ec-al rest-mask used-m remap-m)
-  (if (null cs-list)
-    remap-m
+;; Bitmask of non-`x0` argument registers (`x1..x7`) read by leading entry copies in `ec-al`.
+(def- xa-be-a64-ccsw-ec-src-mask (ec-al m)
+  (if (null ec-al) m
+    (let ((r (cdr (car ec-al))))
+      (xa-be-a64-ccsw-ec-src-mask (cdr ec-al) (if (fx>= r 1) (fxor m (fxshl 1 r)) m)))))
+
+;; Pass 1 of register assignment: coalesce `cs -> ec` (`1 <= ec <= 7`, dropped as a NOP) when untouched in `rest-mask`.
+(def- xa-be-a64-ccsw-assign-prefs (cs-list ec-al rest-mask used-m remap-m)
+  (if (null cs-list) (cons used-m remap-m)
     (let* ((cs (car cs-list))
            (ec (xa-be-a64-peep-al-get cs ec-al))
-           (pref (if (and (not (null ec))
-                          (fx= (fxand (fxor rest-mask used-m) (fxshl 1 ec)) 0))
-                   ec
-                   -1))
-           (tr (if (fx>= pref 0)
-                 pref
-                 (xa-be-a64-rcs-pick-free (fxor rest-mask used-m) '(9 10 11 12 13 14 15 8 7 6 5 4 3 2 1)))))
-      (if (fx< tr 0)
-        nil
-        (xa-be-a64-ccsw-assign (cdr cs-list) ec-al rest-mask (fxor used-m (fxshl 1 tr)) (put remap-m cs tr))))))
+           (ok (and (not (null ec)) (fx>= ec 1) (fx= (fxand (fxor rest-mask used-m) (fxshl 1 ec)) 0))))
+      (xa-be-a64-ccsw-assign-prefs (cdr cs-list) ec-al rest-mask
+        (if ok (fxor used-m (fxshl 1 ec)) used-m) (if ok (put remap-m cs ec) remap-m)))))
+
+;; Pass 2 of register assignment: allocate distinct caller-saved GPRs avoiding `forbid-m` (body + entry-copy sources).
+(def- xa-be-a64-ccsw-assign-rest (cs-list forbid-m used-m remap-m)
+  (cond
+    ((null cs-list) remap-m)
+    ((has remap-m (car cs-list)) (xa-be-a64-ccsw-assign-rest (cdr cs-list) forbid-m used-m remap-m))
+    (t (let ((tr (xa-be-a64-rcs-pick-free (fxor forbid-m used-m) '(9 10 11 12 13 14 15 8 7 6 5 4 3 2 1))))
+         (if (fx< tr 0) nil
+           (xa-be-a64-ccsw-assign-rest (cdr cs-list) forbid-m (fxor used-m (fxshl 1 tr)) (put remap-m (car cs-list) tr)))))))
+
+;; Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
+;; coalescing self-moves first and keeping fallback targets disjoint from entry-copy source regs. Returns `remap-m` or nil.
+(def xa-be-a64-ccsw-assign (cs-list ec-al rest-mask used-m remap-m)
+  (let ((p1 (xa-be-a64-ccsw-assign-prefs cs-list ec-al rest-mask used-m remap-m)))
+    (xa-be-a64-ccsw-assign-rest cs-list (fxor rest-mask (xa-be-a64-ccsw-ec-src-mask ec-al 0)) (car p1) (cdr p1))))
 
 ;; Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
 ;; if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
