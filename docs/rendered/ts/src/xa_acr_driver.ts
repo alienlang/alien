@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 0 structs | 30 effectful]
+// [Alien pure view (ts) | 132 fns, 0 structs | 30 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -922,15 +920,19 @@ export function xaAcrScanA64AsmRefs(insts: unknown, acc: unknown): unknown {
   }
 }
 
-/** Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms. */
+/**
+ * Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+ * stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
+ */
 // local
-function xaAcrFeatureTarget(target: unknown, nodeP: unknown, reactorP: unknown): unknown {
-  if ((al_truthy(nodeP) && al_truthy(reactorP))) {
+function xaAcrFeatureTarget(target: unknown, nodeP: unknown, reactorP: unknown, stashMode: unknown): unknown {
+  if ((al_truthy(nodeP) && al_truthy(reactorP) && al_eq(stashMode, sym("tracked")))) {
     return target;
   } else {
     const td = (stringp(target) ? xaTgtLookup(target) : target);
     const chain = xaAirRtTargetChain(target);
-    const r = (al_truthy(reactorP) ? chain : cons("acr-no-reactor", chain));
+    const r0 = (al_eq(stashMode, sym("none")) ? cons("acr-no-recv-stash", chain) : (al_eq(stashMode, sym("open")) ? cons("acr-open-stash", chain) : chain));
+    const r = (al_truthy(reactorP) ? r0 : cons("acr-no-reactor", r0));
     return [
       nth(0n, td),
       nth(1n, td),
@@ -976,6 +978,39 @@ function xaAcrStockNodeRefP(refs: unknown): unknown {
   );
 }
 
+/** Return true iff refs contains string name nm. */
+export function xaAcrRefsHasP(nm: unknown, refs: unknown): unknown {
+  return (pairp(refs) ? (al_equal(head(refs), nm) ? true : xaAcrRefsHasP(nm, tail(refs))) : null);
+}
+
+/** Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers. */
+export function xaAcrDropStashRefs(refs: unknown, acc: unknown): unknown {
+  if ((refs === null)) {
+    return reverse(acc);
+  } else {
+    const x = head(refs);
+    return xaAcrDropStashRefs(tail(refs), (
+      (al_equal(x, "rt_b_recv_stash_put") || al_equal(x, "rt_b_recv_stash_take"))
+        ? acc
+        : cons(x, acc)
+    ));
+  }
+}
+
+/** Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}. */
+export function xaAcrAddStashOptRefs(uRefs: unknown, optRefs: unknown): unknown {
+  const r1 = (
+    al_truthy(xaAcrRefsHasP("rt_b_recv_stash_put", uRefs))
+      ? cons("rt_acr_recv_stash_put", optRefs)
+      : optRefs
+  );
+  if (al_truthy(xaAcrRefsHasP("rt_b_recv_stash_take", uRefs))) {
+    return cons("rt_acr_recv_stash_take", r1);
+  } else {
+    return r1;
+  }
+}
+
 /** Recognize any node routine or remote registration endpoint, even without a node builtin root. */
 // local
 function xaAcrReachedNodeP(names: unknown): unknown {
@@ -998,8 +1033,8 @@ function xaAcrReachedNodeP(names: unknown): unknown {
  * independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
  */
 // local
-function xaAcrFeatureReach(roots: unknown, aliases: unknown, bodies: unknown, target: unknown, nodeP: unknown, reactorP: unknown): unknown {
-  const td = xaAcrFeatureTarget(target, nodeP, reactorP);
+function xaAcrFeatureReach(roots: unknown, aliases: unknown, bodies: unknown, target: unknown, nodeP: unknown, reactorP: unknown, stashMode: unknown): unknown {
+  const td = xaAcrFeatureTarget(target, nodeP, reactorP, stashMode);
   const seen = xaAirRtRawWorklist(roots, new Map(), aliases, bodies, td, new Map());
   const node1 = (al_truthy(nodeP) ? nodeP : xaAcrReachedNodeP(mapKeys(seen)));
   const reactor1 = (
@@ -1010,7 +1045,7 @@ function xaAcrFeatureReach(roots: unknown, aliases: unknown, bodies: unknown, ta
   if ((al_equal(node1, nodeP) && al_equal(reactor1, reactorP))) {
     return cons(seen, td);
   } else {
-    return xaAcrFeatureReach(roots, aliases, bodies, target, node1, reactor1);
+    return xaAcrFeatureReach(roots, aliases, bodies, target, node1, reactor1, stashMode);
   }
 }
 
@@ -1064,7 +1099,9 @@ export function xaAcrShakeOptBundle(optRforms: unknown, dataNorm: unknown, asmRe
   const aliasM = xaAcrOptionalAsmLeaves(xaAcrAddFnlblAliases(mapKeys(fnLblMap), fnLblMap, aliasM0, aliasM1));
   const wl0 = xaRevPrepend(asmRefs, xaRevPrepend(extraRelocs, userRefs));
   const nodeP = (pairp(target) ? true : xaAcrStockNodeRefP(wl0));
-  const reach = xaAcrFeatureReach(wl0, aliasM, bodyM, target, nodeP, nodeP);
+  const stashMode = (pairp(target) ? sym("open") : ((al_truthy(xaAcrRefsHasP("rt_b_recv_stash_put", wl0)) ||
+    al_truthy(xaAcrRefsHasP("rt_b_recv_stash_take", wl0))) ? sym("tracked") : sym("none")));
+  const reach = xaAcrFeatureReach(wl0, aliasM, bodyM, target, nodeP, nodeP, stashMode);
   const visited = head(reach);
   const keptRforms = xaAirRtRawFilterForms(optRforms, visited, null);
   const keptData = xaAcrShakeDataNorm(dataNorm, visited, aliasM0, null);
