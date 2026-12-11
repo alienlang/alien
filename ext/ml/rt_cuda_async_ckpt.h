@@ -890,7 +890,14 @@ static bool rt_ackpt_load_slice_one(RtState *st, const RtCkptOpenShard *rd, cons
         snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: dtype mismatch for '%s'", name);
         return false;
     }
-    if (ecount == 0) ecount = d->shard_numel;
+    if (ecount == 0) {
+        if (src_eoff != 0 || dst_eoff != 0 || d->shard_numel != (uint64_t)slot->numel) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: whole-tensor size mismatch for '%s'", name);
+            return false;
+        }
+        ecount = d->shard_numel;
+    }
     uint64_t src_end = 0, dst_end = 0;
     if (__builtin_add_overflow(src_eoff, ecount, &src_end) || src_end > d->shard_numel ||
         __builtin_add_overflow(dst_eoff, ecount, &dst_end) || dst_end > (uint64_t)slot->numel) {
@@ -1576,7 +1583,9 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
         RtCkptHeader hdr;
         if (!rt_ackpt_pread_all(fd, (uint8_t *)&hdr, sizeof(hdr), 0) ||
             memcmp(hdr.magic, RT_CKPT_MAGIC, 8u) != 0 || hdr.version != RT_CKPT_VERSION ||
-            hdr.n_tensors > RT_CKPT_MAX_TENSORS) {
+            hdr.n_tensors > RT_CKPT_MAX_TENSORS ||
+            hdr.world_size == 0u || hdr.rank >= hdr.world_size ||
+            hdr.total_data_bytes > RT_CKPT_MAX_STAGE_BYTES) {
             close(fd);
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_LOAD_OPEN: bad checkpoint header");
@@ -1611,11 +1620,18 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
             snprintf(errbuf, errsz, "CKPT_LOAD_OPEN: failed reading tensor descriptors");
             return -1;
         }
-        /* Validate every descriptor and build name lookup table. */
+        /* Validate every descriptor and build duplicate-free name lookup table. */
         uint32_t mask = RT_CKPT_HASH_CAP - 1u;
         for (uint32_t i = 0; i < hdr.n_tensors; ++i) {
             RtCkptTensorDesc *d = &descs[i];
-            d->name[RT_CKPT_MAX_NAME] = '\0';
+            if (memchr(d->name, '\0', sizeof(d->name)) == NULL) {
+                free(descs);
+                free(ht);
+                close(fd);
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "CKPT_LOAD_OPEN: unterminated tensor name at index %u", i);
+                return -1;
+            }
             size_t esize = rt_dtype_size((RtDtype)d->dtype);
             uint64_t nb = 0, dend = 0, send = 0;
             if (d->name[0] == '\0' || esize == 0 ||
@@ -1630,7 +1646,17 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
                 return -1;
             }
             uint32_t slot_i = (uint32_t)(rt_ackpt_fnv1a_str(d->name) & mask);
-            while (ht[slot_i] != 0u) slot_i = (slot_i + 1u) & mask;
+            while (ht[slot_i] != 0u) {
+                if (strcmp(descs[ht[slot_i] - 1u].name, d->name) == 0) {
+                    strcpy(errcode, "ERR_INVALID_ARG");
+                    snprintf(errbuf, errsz, "CKPT_LOAD_OPEN: duplicate tensor name '%s'", d->name);
+                    free(descs);
+                    free(ht);
+                    close(fd);
+                    return -1;
+                }
+                slot_i = (slot_i + 1u) & mask;
+            }
             ht[slot_i] = i + 1u;
         }
 
