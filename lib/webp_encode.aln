@@ -1945,7 +1945,8 @@
     (if (or (not (fx= (fxor (fxand (fx- w 1) -16384)
                             (fxor (fxand (fx- h 1) -16384) (fxand (fx- eff-file-cap 1) -67108864))) 0))
             (not (fx= n (fx* w h))) (fx> (fx+ n 1) 134217724)
-            (fx< src-bytes 0) (fx< chunk-cnt 0) (fx> chunk-cnt h))
+            (fx< preset 0) (fx> preset 6)
+            (fx< src-bytes 0) (fx> src-bytes 268435456) (fx< chunk-cnt 0) (fx> chunk-cnt h))
       -1
       (let* ((tw (fxshr (fx+ w 31) 5)) (th (fxshr (fx+ h 31) 5))
              (pbits (if (fx<= preset 3) 4 3))
