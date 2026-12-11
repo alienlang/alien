@@ -4208,6 +4208,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"o1-mv-leaf-abi-r4",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"o1mvleaf",
+				xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 

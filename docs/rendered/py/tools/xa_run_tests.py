@@ -2975,6 +2975,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             "r434fe",
             xrt_aln_script(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o1-mv-leaf-abi-r4", "", [
+            repo,
+            need_cd,
+            "o1mvleaf",
+            xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", None),
+            env_s
         ])
     ]
 

@@ -2152,6 +2152,12 @@
       (xa-be-x64-crf-filter-saves (cdr saves) used-cs
         (if (not (fx= (fxand used-cs (fxshl 1 (cdr sv))) 0)) (cons sv acc) acc)))))
 
+;; True when `saves` keeps either pinned heap register (`r12` or `r13`), which R4 requires inside a framed header.
+(def- xa-be-x64-crf-has-heap-p (saves)
+  (cond ((null saves) nil)
+        ((or (fx= (cdr (car saves)) 12) (fx= (cdr (car saves)) 13)) t)
+        (t (xa-be-x64-crf-has-heap-p (cdr saves)))))
+
 ;; Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
 ;; and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
 (def- xa-be-x64-crf-scan (xs lbls pro-saves has-ret-call has-trap-call has-trap-jmp used-cs)
@@ -2624,8 +2630,8 @@
                         (tail-opt (and (fx= k 0) has-ret-call (xa-be-x64-crf-all-tail-p ir2 saves)))
                         (eff-ret-call (and has-ret-call (not tail-opt)))
                         (pad8 (and eff-ret-call even-k)) (pad-traps (and (not eff-ret-call) has-trap-call even-k)))
-                   (if (and has-trap-jmp (or (not even-k) pad8))
-                     (if raw-ok (xa-be-x64-trim-framed-cs ir1) ir1)
+                   (if (or (xa-be-x64-crf-has-heap-p kept) (and has-trap-jmp (or (not even-k) pad8)))
+                     (if raw-ok (xa-be-x64-framed-raw-opt (xa-be-x64-trim-framed-cs ir1) (not is-rt-fn)) ir1)
                      (xa-be-x64-crf-rewrite ir2 saves (xa-be-x64-crf-push-rev kept pad8 nil)
                        (xa-be-x64-crf-pop-rev kept pad8) pad-traps tail-opt nil nil))))))))
     (xa-be-x64-uarch-post (xa-be-x64-pp-add-jcc-pass res) fr has-fp-get-p)))

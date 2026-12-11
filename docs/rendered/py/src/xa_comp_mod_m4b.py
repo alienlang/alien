@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1938,7 +1938,7 @@ def xa_air_m4b_merge_jumps(fn):
         return fn
     else:
         kept = xa_air_m4b_mj_keep(blocks, 0, nb, nth(0, r), nth(1, r), None)
-        return xa_air_opt_rebuild_fn(fn, xa_air_opt_apply_subst_blks(kept, 0, al_len(kept), nth(2, r), None))
+        return xa_air_m4b_f64_clean(xa_air_opt_rebuild_fn(fn, xa_air_opt_apply_subst_blks(kept, 0, al_len(kept), nth(2, r), None)), None)
 
 # Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`.
 # local
@@ -2283,17 +2283,25 @@ def xa_air_m4b_par_fused_chunk(task):
     wt4 = tail(tail(tail(tail(wopts))))
     hoist_bclo = (head(wt4) if pairp(wt4) else None)
     hoist_tgt = (head(tail(wt4)) if (pairp(wt4) and pairp(tail(wt4))) else None)
+    o1_ctx = (
+        head(tail(tail(wt4)))
+        if (pairp(wt4) and pairp(tail(wt4)) and pairp(tail(tail(wt4))))
+        else None
+    )
     st0 = xa_air_l_mk_st(fn_sigs, {}, None, base_did)
     st0a = xa_air_l_st_set_opts(st0, pure_clo, None, None, top_fn)
     lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, None)
     if al_truthy(xa_air_err_p(lr)):
         raise RuntimeError(tail(lr))
     else:
-        hfuncs = head(tail(lr))
+        hfuncs0 = head(tail(lr))
         chunk_data = tail(tail(lr))
-        data_map = xa_air_build_data_map_loop(chunk_data, {})
-        data_kinds = xa_air_h2l_build_data_kinds(chunk_data, {})
-        hfuncs1 = (xa_air_opt_h_known_clo_local(hfuncs) if al_truthy(inline_p) else hfuncs)
+        leaf_data = (None if (o1_ctx is None) else nth(2, o1_ctx))
+        dm0 = xa_air_build_data_map_loop(chunk_data, {})
+        data_map = (dm0 if (leaf_data is None) else xa_air_build_data_map_loop(leaf_data, dm0))
+        dk0 = xa_air_h2l_build_data_kinds(chunk_data, {})
+        data_kinds = (dk0 if (leaf_data is None) else xa_air_h2l_build_data_kinds(leaf_data, dk0))
+        hfuncs1 = (xa_air_opt_h_known_clo_local(hfuncs0) if al_truthy(inline_p) else (xa_air_m4b_o1_chunk_opt(hfuncs0, o1_ctx, data_kinds) if (not (o1_ctx is None)) else hfuncs0))
         objpfx = xa_cat3("_c", str(k), "_")
         fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs1, fn_lbl_map0, objpfx, 0)
         m0 = xa_cmod_upd(
@@ -2379,4 +2387,1501 @@ def xa_air_m4b_qs_cells_sum(quos, acc):
         qv = tail(head(quos))
         n = (xa_qs_cells_loop([qv], 0) if pairp(qv) else -1)
         return xa_air_m4b_qs_cells_sum(tail(quos), (al_wrap((acc + n)) if (n >= xa_qs_min_cells()) else acc))
+
+# True when `call.rt` callee `rtn` always allocates and returns a fresh boxed `f64` value (`rt_b_f64` is excluded
+# because it returns an existing `f64` argument unchanged, preserving `eq` identity).
+# local
+def xa_air_m4b_f64_rt_fresh_p(op, args):
+    return (
+        (
+            (
+                (
+                    lambda rtn:
+                        (
+                            al_equal(rtn, "rt_b_f64_add") or
+                            (
+                                al_equal(rtn, "rt_b_f64_sub") or
+                                (
+                                    al_equal(rtn, "rt_b_f64_mul") or
+                                    (
+                                        al_equal(rtn, "rt_b_f64_div") or
+                                        (
+                                            al_equal(rtn, "rt_b_f64_sqrt") or
+                                            (al_equal(rtn, "rt_b_f64_vec_ref") or al_equal(rtn, "rt_b_f32_vec_ref"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                )(str(xa_air_v_op_arg1(head(args))))
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+        if al_equal(op, "call.rt")
+        else None
+    )
+
+# True when `call.rt` callee `rtn` is guaranteed to return a boxed `f64` value (may alias its input, e.g. `rt_b_f64`).
+# local
+def xa_air_m4b_f64_rt_known_p(op, args):
+    return al_or(
+        xa_air_m4b_f64_rt_fresh_p(op, args),
+        lambda: (
+            al_equal(op, "call.rt") and
+            (
+                pairp(args) and
+                (
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+                    al_equal(str(xa_air_v_op_arg1(head(args))), "rt_b_f64")
+                )
+            )
+        )
+    )
+
+# True when instruction `(op args)` consumes boxed `f64` operands without observing `eq` identity or escaping them.
+# When `allow-unbox-p` is nil, `h.f64.unbox` is treated as escaping so Rule 2(b) leaves box->unbox chains for Rule 1.
+# local
+def xa_air_m4b_f64_rt_safe_use_p(op, args, allow_unbox_p):
+    return al_or(
+        (al_equal(op, "h.f64.unbox") if al_truthy(allow_unbox_p) else None),
+        lambda: (
+            (
+                (
+                    (
+                        lambda rtn:
+                            (
+                                al_equal(rtn, "rt_b_f64_add") or
+                                (
+                                    al_equal(rtn, "rt_b_f64_sub") or
+                                    (
+                                        al_equal(rtn, "rt_b_f64_mul") or
+                                        (
+                                            al_equal(rtn, "rt_b_f64_div") or
+                                            (
+                                                al_equal(rtn, "rt_b_f64_sqrt") or
+                                                (
+                                                    al_equal(rtn, "rt_b_f64_lt") or
+                                                    (
+                                                        al_equal(rtn, "rt_b_f64_gt") or
+                                                        (
+                                                            al_equal(rtn, "rt_b_f64_eq") or
+                                                            (
+                                                                al_equal(rtn, "rt_b_f64_to_int") or
+                                                                (al_equal(rtn, "rt_b_f64_vec_set") or al_equal(rtn, "rt_b_f32_vec_set"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                    )(str(xa_air_v_op_arg1(head(args))))
+                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                    else None
+                )
+                if pairp(args)
+                else None
+            )
+            if al_equal(op, "call.rt")
+            else None
+        )
+    )
+
+# Record every variable referenced in operand list `ops` (including inside `blk-ref` and `sw-arm`) into `esc`.
+# local
+def xa_air_m4b_mark_ops(ops, esc):
+    if (ops is None):
+        return esc
+    else:
+        o = head(ops)
+        tg = xa_air_v_op_tag(o)
+        if al_eq(tg, sym("var")):
+            return xa_air_m4b_mark_ops(tail(ops), map_put(esc, xa_air_v_op_arg1(o), True))
+        elif al_eq(tg, sym("blk-ref")):
+            return xa_air_m4b_mark_ops(xa_append_fast(nth(2, o), tail(ops)), esc)
+        elif (pairp(o) and al_eq(head(o), sym("sw-arm"))):
+            return xa_air_m4b_mark_ops(cons(nth(2, o), tail(ops)), esc)
+        else:
+            return xa_air_m4b_mark_ops(tail(ops), esc)
+
+# Record operands of instructions that may escape or observe identity on a `val` into `esc`.
+# local
+def xa_air_m4b_f64_esc_insts(insts, i, n, allow_unbox_p, esc):
+    if (i >= n):
+        return esc
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        return xa_air_m4b_f64_esc_insts(insts, al_wrap((i + 1)), n, allow_unbox_p, (
+            esc
+            if al_truthy(xa_air_m4b_f64_rt_safe_use_p(op, args, allow_unbox_p))
+            else xa_air_m4b_mark_ops(args, esc)
+        ))
+
+# Collect all variables in `blocks` that reach a terminator or any non-f64-consumer instruction.
+# local
+def xa_air_m4b_f64_esc_blks(blocks, b, nb, allow_unbox_p, esc):
+    if (b >= nb):
+        return esc
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        e1 = xa_air_m4b_f64_esc_insts(iv, 0, al_len(iv), allow_unbox_p, esc)
+        e2 = (e1 if (term is None) else xa_air_m4b_mark_ops(xa_air_term_args(term), e1))
+        return xa_air_m4b_f64_esc_blks(blocks, al_wrap((b + 1)), nb, allow_unbox_p, e2)
+
+# Live use count of `nm` from incremental map `rem` (falling back to initial `uses`).
+# local
+def xa_air_m4b_live_use(nm, uses, rem):
+    c0 = rem.get(nm)
+    c = (uses.get(nm) if (c0 is None) else c0)
+    if numberp(c):
+        return c
+    else:
+        return 0
+
+# Update live use counts `rem` when folding instruction `d0 -> tgt` that consumed operand `consumed`.
+# local
+def xa_air_m4b_transfer_uses(d0, consumed, tgt, uses, rem):
+    dc = xa_air_m4b_live_use(d0, uses, rem)
+    cc = xa_air_m4b_live_use(consumed, uses, rem)
+    r1 = map_put(rem, consumed, al_wrap((cc - 1)))
+    tc = xa_air_m4b_live_use(tgt, uses, r1)
+    return map_put(r1, tgt, al_wrap((tc + dc)))
+
+# Fast check for whether any instruction in `blocks` is `h.f64.box` or `h.f64.unbox`.
+# local
+def xa_air_m4b_has_f64_box_insts_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy((
+        lambda op:
+            (al_equal(op, "h.f64.box") or al_equal(op, "h.f64.unbox"))
+    )(str(xa_air_inst_op(al_vec_ref(insts, i))))):
+        return True
+    else:
+        return xa_air_m4b_has_f64_box_insts_p(insts, al_wrap((i + 1)), n)
+
+# Fast scan across all blocks of a function to skip `xa-air-m4b-f64-clean` with zero allocations when absent.
+# local
+def xa_air_m4b_has_f64_box_p(blocks, b, nb):
+    if (b >= nb):
+        return None
+    else:
+        iv = xa_air_blk_insts(al_vec_ref(blocks, b))
+        if al_truthy(xa_air_m4b_has_f64_box_insts_p(iv, 0, al_len(iv))):
+            return True
+        else:
+            return xa_air_m4b_has_f64_box_p(blocks, al_wrap((b + 1)), nb)
+
+# Fold same-block `(h.f64.unbox (h.f64.box raw))` and `(h.f64.box (h.f64.unbox x))` roundtrips in one block.
+# `st` is `(box-src unb-src fresh-f64 known-f64 rem cand-dead sub chg)`. Returns `(insts-vec rem cand-dead sub chg)`.
+# local
+def xa_air_m4b_f64_clean_insts(insts, i, n, vt, kinds, uses, esc, st, acc):
+    if (i >= n):
+        return [xa_air_list_to_vec(reverse(acc)), nth(4, st), nth(5, st), nth(6, st), nth(7, st)]
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        sub = nth(6, st)
+        args0 = xa_air_inst_args(ins)
+        args = (args0 if al_num_eq(al_len(sub), 0) else xa_air_opt_subst_ops(args0, sub, None))
+        ins1 = (
+            ins
+            if al_eq(args, args0)
+            else xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                args,
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+        )
+        ds = xa_air_inst_dsts(ins)
+        d0 = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        uq = al_or(
+            xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique"),
+            lambda: (xa_air_opt_h_inline_dsts_unique_p(ds, vt) if al_truthy(d0) else None)
+        )
+        a0v = (
+            xa_air_v_op_arg1(head(args))
+            if (pairp(args) and (tail(args) is None) and al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+            else None
+        )
+        if (al_truthy(d0) and
+            (not al_truthy(uq)) and
+            al_truthy(a0v) and
+            al_equal(op, "h.f64.unbox") and
+            (a0v in nth(0, st))):
+            raw = (nth(0, st)).get(a0v)
+            rem1 = xa_air_m4b_transfer_uses(d0, a0v, raw, uses, nth(4, st))
+            return xa_air_m4b_f64_clean_insts(insts, al_wrap((i + 1)), n, vt, kinds, uses, esc, [
+                nth(0, st),
+                nth(1, st),
+                nth(2, st),
+                nth(3, st),
+                rem1,
+                map_put(nth(5, st), a0v, True),
+                map_put(sub, d0, [sym("var"), raw]),
+                True
+            ], acc)
+        elif (al_truthy(d0) and
+            (not al_truthy(uq)) and
+            al_truthy(a0v) and
+            al_equal(op, "h.f64.box") and
+            (a0v in nth(1, st)) and
+            al_truthy((
+                lambda x:
+                    (
+                        (
+                            True
+                            if ((x in nth(2, st)) and
+                                al_num_eq(xa_air_m4b_live_use(x, uses, nth(4, st)), 1) and
+                                al_num_eq(xa_air_m4b_live_use(a0v, uses, nth(4, st)), 1))
+                            else (
+                                (True if (x in nth(3, st)) else xa_air_opt_h_facts_satisfy_p(xa_air_v_val_facts(x, vt), "f64"))
+                                if (not (d0 in esc))
+                                else None
+                            )
+                        )
+                        if (not al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(x, vt), "unique")))
+                        else None
+                    )
+            )((nth(1, st)).get(a0v)))):
+            x = (nth(1, st)).get(a0v)
+            fr1 = (map_del(nth(2, st), x) if (x in nth(2, st)) else nth(2, st))
+            rem1 = xa_air_m4b_transfer_uses(d0, a0v, x, uses, nth(4, st))
+            return xa_air_m4b_f64_clean_insts(insts, al_wrap((i + 1)), n, vt, kinds, uses, esc, [
+                nth(0, st),
+                nth(1, st),
+                fr1,
+                nth(3, st),
+                rem1,
+                map_put(nth(5, st), a0v, True),
+                map_put(sub, d0, [sym("var"), x]),
+                True
+            ], acc)
+        else:
+            bs1 = (
+                map_put(nth(0, st), d0, a0v)
+                if (al_truthy(d0) and (not al_truthy(uq)) and al_truthy(a0v) and al_equal(op, "h.f64.box"))
+                else nth(0, st)
+            )
+            us1 = (
+                map_put(nth(1, st), d0, a0v)
+                if (al_truthy(d0) and (not al_truthy(uq)) and al_truthy(a0v) and al_equal(op, "h.f64.unbox"))
+                else nth(1, st)
+            )
+            is_fr = (
+                (
+                    (True if al_equal(op, "h.f64.box") else xa_air_m4b_f64_rt_fresh_p(op, args))
+                    if (not al_truthy(uq))
+                    else None
+                )
+                if al_truthy(d0)
+                else None
+            )
+            fr1 = (map_put(nth(2, st), d0, True) if al_truthy(is_fr) else nth(2, st))
+            is_kn = (
+                is_fr
+                if al_truthy(is_fr)
+                else al_or(
+                    (
+                        (xa_air_m4b_f64_rt_known_p(op, args) if (not al_truthy(uq)) else None)
+                        if al_truthy(d0)
+                        else None
+                    ),
+                    lambda: (
+                        (
+                            al_bool((not (kinds is None))) and
+                            (
+                                al_equal(op, "h.const") and
+                                (
+                                    pairp(args) and
+                                    (
+                                        al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")) and
+                                        al_equal(xa_sb_get_val(str(xa_air_v_op_arg1(head(args))), kinds), "f64")
+                                    )
+                                )
+                            )
+                        )
+                        if al_truthy(d0)
+                        else None
+                    )
+                )
+            )
+            kn1 = (map_put(nth(3, st), d0, True) if al_truthy(is_kn) else nth(3, st))
+            return xa_air_m4b_f64_clean_insts(insts, al_wrap((i + 1)), n, vt, kinds, uses, esc, [bs1, us1, fr1, kn1, nth(4, st), nth(5, st), sub, nth(7, st)], cons(ins1, acc))
+
+# Filter instructions of `iv` dropping any `cand-dead` def whose final post-substitution use count in `uses2` is 0.
+# local
+def xa_air_m4b_prune_dead_insts(iv, i, n, cand_dead, uses2, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        ins = al_vec_ref(iv, i)
+        ds = xa_air_inst_dsts(ins)
+        d0 = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        drop = ((al_bool((d0 in cand_dead)) and al_bool((uses2.get(d0) is None))) if al_truthy(d0) else None)
+        return xa_air_m4b_prune_dead_insts(iv, al_wrap((i + 1)), n, cand_dead, uses2, (acc if al_truthy(drop) else cons(ins, acc)))
+
+# Drop truly dead `cand-dead` box/unbox instructions across all substituted blocks using exact post-subst `uses2`.
+# local
+def xa_air_m4b_prune_dead_blks(blocks, b, nb, cand_dead, uses2, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        niv = xa_air_m4b_prune_dead_insts(iv, 0, al_len(iv), cand_dead, uses2, None)
+        return xa_air_m4b_prune_dead_blks(blocks, al_wrap((b + 1)), nb, cand_dead, uses2, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                niv,
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+
+# Run same-block `h.f64.box`/`h.f64.unbox` cleanup over all blocks of a function.
+# local
+def xa_air_m4b_f64_clean_blks(blocks, b, nb, vt, kinds, uses, esc, rem, cdead, sub, chg, acc):
+    if (b >= nb):
+        return [xa_air_list_to_vec(reverse(acc)), cdead, sub, chg]
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        r = xa_air_m4b_f64_clean_insts(iv, 0, al_len(iv), vt, kinds, uses, esc, [{}, {}, {}, {}, rem, cdead, sub, chg], None)
+        sub1 = nth(3, r)
+        term0 = xa_air_blk_term(blk)
+        term1 = (term0 if al_num_eq(al_len(sub1), 0) else xa_air_opt_subst_term(term0, sub1))
+        return xa_air_m4b_f64_clean_blks(blocks, al_wrap((b + 1)), nb, vt, kinds, uses, esc, nth(1, r), nth(2, r), sub1, nth(4, r), cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                term1,
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+
+# Eliminate redundant same-block `h.f64.box`/`h.f64.unbox` pairs left by M4b jump merging or -O1 `_rmv` unboxing.
+def xa_air_m4b_f64_clean(fn, kinds):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    if (not al_truthy(xa_air_m4b_has_f64_box_p(blocks, 0, nb))):
+        return fn
+    else:
+        vt = xa_air_fn_valtbl(fn)
+        uses = xa_air_opt_count_uses_blks(blocks, 0, nb, {})
+        esc = xa_air_m4b_f64_esc_blks(blocks, 0, nb, None, {})
+        r = xa_air_m4b_f64_clean_blks(blocks, 0, nb, vt, kinds, uses, esc, {}, {}, {}, None, None)
+        if (not al_truthy(nth(3, r))):
+            return fn
+        else:
+            bs1 = nth(0, r)
+            cdead = nth(1, r)
+            sub = nth(2, r)
+            bs2 = (
+                bs1
+                if al_num_eq(al_len(sub), 0)
+                else xa_air_opt_apply_subst_blks(bs1, 0, al_len(bs1), sub, None)
+            )
+            bs3 = (
+                bs2
+                if al_num_eq(al_len(cdead), 0)
+                else xa_air_m4b_prune_dead_blks(bs2, 0, al_len(bs2), cdead, xa_air_opt_count_uses_blks(bs2, 0, al_len(bs2), {}), None)
+            )
+            return xa_air_opt_rebuild_fn(fn, bs3)
+
+# True when `fn` is a closed-world `_rmv` / `_rmv6` multi-return worker eligible for in-place `f64` slot unboxing.
+# local
+def xa_air_m4b_rmv_worker_p(fn):
+    nm = xa_air_fn_name(fn)
+    rets = xa_air_fn_rets(fn)
+    n = xa_list_len(rets)
+    return (
+        (
+            ((xa_air_ipa_all_val_p(rets) if (n <= 8) else None) if (n >= 2) else None)
+            if al_truthy(al_or(xa_air_w13b_ends_with_p(nm, "_rmv"), lambda: xa_air_w13b_ends_with_p(nm, "_rmv6")))
+            else None
+        )
+        if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "closed-world"))
+        else None
+    )
+
+# True when `fns` contains at least one closed-world `_rmv` / `_rmv6` worker.
+def xa_air_m4b_rmv_any_p(fns):
+    if (fns is None):
+        return None
+    elif al_truthy((
+        lambda nm:
+            (
+                al_or(xa_air_w13b_ends_with_p(nm, "_rmv"), lambda: xa_air_w13b_ends_with_p(nm, "_rmv6"))
+                if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "closed-world"))
+                else None
+            )
+    )(xa_air_fn_name(head(fns)))):
+        return True
+    else:
+        return xa_air_m4b_rmv_any_p(tail(fns))
+
+# True when any function in `fns` already carries the `raw-mv` attribute (indicating `xa-air-w13b-promote-mod` ran).
+def xa_air_m4b_any_raw_mv_p(fns):
+    if (fns is None):
+        return None
+    elif al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "raw-mv")):
+        return True
+    else:
+        return xa_air_m4b_any_raw_mv_p(tail(fns))
+
+# True when S-expression worklist `stk` contains a `(values ...)` form anywhere outside quotes.
+# local
+def xa_air_m4b_sexp_has_values_p(stk):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (not pairp(x)):
+            return xa_air_m4b_sexp_has_values_p(rem)
+        elif al_eq(head(x), sym("quote")):
+            return xa_air_m4b_sexp_has_values_p(rem)
+        elif (symbolp(head(x)) and
+            al_equal(str(head(x)), "values") and
+            pairp(tail(x)) and
+            pairp(tail(tail(x)))):
+            return True
+        else:
+            return xa_air_m4b_sexp_has_values_p(cons(head(x), cons(tail(x), rem)))
+
+# True when any private `def-` in `names` contains a multi-value `(values ...)` form.
+# local
+def xa_air_m4b_priv_has_values_p(names, funs):
+    if (names is None):
+        return None
+    elif al_truthy((
+        lambda rec:
+            (xa_air_m4b_sexp_has_values_p(nth(3, rec)) if pairp(rec) else None)
+    )(xa_sb_get_val(head(names), funs))):
+        return True
+    else:
+        return xa_air_m4b_priv_has_values_p(tail(names), funs)
+
+# Fast AST check for whether `-O1` `cmod` can produce any closed-world `_rmv` workers.
+def xa_air_m4b_o1_has_rmv_p(cmod):
+    return (
+        (
+            lambda exports:
+                (
+                    lambda priv:
+                        xa_air_m4b_priv_has_values_p(priv, xa_cmod_xcmfuns(cmod))
+                )(xa_air_m4b_inline_private(xa_cmod_xcmfunord(cmod), xa_cmod_xcmlocals(cmod), exports, None))
+        )(xa_build_name_set(xa_cmod_xcmexports(cmod), None))
+        if al_truthy(xa_air_w13b_mode_on_p(cmod))
+        else None
+    )
+
+# Collect eligible closed-world `_rmv` workers into map `acc`.
+# local
+def xa_air_m4b_rmv_collect_cands(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        return xa_air_m4b_rmv_collect_cands(tail(fns), (map_put(acc, xa_air_fn_name(fn), fn) if al_truthy(xa_air_m4b_rmv_worker_p(fn)) else acc))
+
+# Bitmask of destination indices `j` in `dsts` whose variable appears in `esc` (cannot unbox `'const` slots).
+# local
+def xa_air_m4b_rmv_dst_esc_mask(dsts, j, esc, mask):
+    if (dsts is None):
+        return mask
+    else:
+        nm = xa_air_v_dst_name(head(dsts))
+        return xa_air_m4b_rmv_dst_esc_mask(tail(dsts), al_wrap((j + 1)), esc, ((mask | al_wrap((1 << (j & 63)))) if (nm in esc) else mask))
+
+# Scan instructions of one caller block for calls targeting `_rmv` candidates `cands`, updating `(bad . ncm)`.
+# local
+def xa_air_m4b_rmv_scan_insts(insts, i, n, vt, esc, cands, bad, ncm):
+    if (i >= n):
+        return cons(bad, ncm)
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        cname = (
+            str(xa_air_v_op_arg1(head(args)))
+            if ((al_equal(op, "call") or al_equal(op, "call.u")) and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+            else None
+        )
+        cfn = (None if (cname is None) else cands.get(cname))
+        if (cfn is None):
+            return xa_air_m4b_rmv_scan_insts(insts, al_wrap((i + 1)), n, vt, esc, cands, bad, ncm)
+        else:
+            ok = (
+                (
+                    (
+                        (
+                            (
+                                xa_air_opt_h_inline_dsts_match_p(xa_air_inst_dsts(ins), xa_air_fn_rets(cfn))
+                                if al_truthy(xa_air_opt_h_inline_args_match_p(tail(args), xa_air_fn_params(cfn), vt))
+                                else None
+                            )
+                            if (xa_air_v_get_attr(xa_air_inst_attrs(ins), "abi") is None)
+                            else None
+                        )
+                        if (xa_air_inst_facts(ins) is None)
+                        else None
+                    )
+                    if al_truthy(xa_air_ipa_call_ok_p(ins, vt))
+                    else None
+                )
+                if al_equal(op, "call")
+                else None
+            )
+            nbad = (bad if al_truthy(ok) else map_put(bad, cname, True))
+            m0 = (lambda v: (0 if (v is None) else v))(ncm.get(cname))
+            m1 = xa_air_m4b_rmv_dst_esc_mask(xa_air_inst_dsts(ins), 0, esc, m0)
+            return xa_air_m4b_rmv_scan_insts(insts, al_wrap((i + 1)), n, vt, esc, cands, nbad, map_put(ncm, cname, m1))
+
+# Scan blocks of one caller for `_rmv` call safety and non-plain `tailcall` / `tailcall.u` into candidates.
+# local
+def xa_air_m4b_rmv_scan_blks(blocks, b, nb, vt, esc, cands, bad, ncm):
+    if (b >= nb):
+        return cons(bad, ncm)
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        r = xa_air_m4b_rmv_scan_insts(iv, 0, al_len(iv), vt, esc, cands, bad, ncm)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        targs = (None if (term is None) else xa_air_term_args(term))
+        tc = (
+            str(xa_air_v_op_arg1(head(targs)))
+            if ((al_equal(top, "tailcall") or al_equal(top, "tailcall.u")) and
+                pairp(targs) and
+                al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
+            else None
+        )
+        nbad = (
+            map_put(head(r), tc, True)
+            if (al_truthy(tc) and
+                (tc in cands) and
+                (al_equal(top, "tailcall.u") or (not (xa_air_term_attrs(term) is None))))
+            else head(r)
+        )
+        return xa_air_m4b_rmv_scan_blks(blocks, al_wrap((b + 1)), nb, vt, esc, cands, nbad, tail(r))
+
+# Scan all callers in `fns` for unsafe `_rmv` sites and per-slot escape masks. Returns `(bad . ncm)`.
+# local
+def xa_air_m4b_rmv_scan_callers(fns, cands, bad, ncm):
+    if (fns is None):
+        return cons(bad, ncm)
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        nb = al_len(blks)
+        esc = xa_air_m4b_f64_esc_blks(blks, 0, nb, True, {})
+        r = xa_air_m4b_rmv_scan_blks(blks, 0, nb, xa_air_fn_valtbl(fn), esc, cands, bad, ncm)
+        return xa_air_m4b_rmv_scan_callers(tail(fns), cands, head(r), tail(r))
+
+# True when operand `op` has exact use count 1 at every hop along single-edge params and checks back to a fresh
+# non-aliasing producer (rejecting `rt_b_f64` and any box that also escapes into a list, vec, or sibling slot).
+# local
+def xa_air_m4b_rmv_unique_chain_p(op, vt, blocks, inc1, use_cnt, fuel):
+    if ((fuel <= 0) or (not al_eq(xa_air_v_op_tag(op), sym("var")))):
+        return None
+    else:
+        nm = xa_air_v_op_arg1(op)
+        if (not al_equal(use_cnt.get(nm), 1)):
+            return None
+        else:
+            ve = vt.get(nm)
+            dop = ("" if (ve is None) else nth(5, ve))
+            if al_equal(dop, "param"):
+                blk = al_vec_ref(blocks, nth(3, ve))
+                args = inc1.get(xa_air_blk_name(blk))
+                j = (-1 if (args is None) else xa_air_ipa_param_idx(xa_air_blk_params(blk), nm, 0))
+                if ((j < 0) or (j >= xa_list_len(args))):
+                    return None
+                else:
+                    return xa_air_m4b_rmv_unique_chain_p(nth(j, args), vt, blocks, inc1, use_cnt, al_wrap((fuel - 1)))
+            elif (al_equal(dop, "h.check") or al_equal(dop, "h.refine")):
+                ins = xa_air_ipa_def_inst(nm, vt, blocks)
+                args = (None if (ins is None) else xa_air_inst_args(ins))
+                src = (nth(1, args) if al_equal(dop, "h.check") else head(args))
+                if (src is None):
+                    return None
+                else:
+                    return xa_air_m4b_rmv_unique_chain_p(src, vt, blocks, inc1, use_cnt, al_wrap((fuel - 1)))
+            elif al_equal(dop, "call.rt"):
+                ins = xa_air_ipa_def_inst(nm, vt, blocks)
+                args = (None if (ins is None) else xa_air_inst_args(ins))
+                return al_bool((not (pairp(args) and
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+                    al_equal(str(xa_air_v_op_arg1(head(args))), "rt_b_f64"))))
+            else:
+                return True
+
+# Classify slot `j` across all return `sites`: `'f64` when every site is uniquely-used fresh (or fresh/const with >=1
+# uniquely-used fresh and `allow-const` true), else `'val`.
+# local
+def xa_air_m4b_rmv_slot_cls(sites, j, ctx, use_cnt, allow_const, has_fresh):
+    if (sites is None):
+        if al_truthy(has_fresh):
+            return sym("f64")
+        else:
+            return sym("val")
+    else:
+        op = nth(j, nth(1, head(sites)))
+        c = xa_air_ipa_f64_class(op, ctx)
+        if (al_eq(c, sym("fresh")) and
+            al_truthy(xa_air_m4b_rmv_unique_chain_p(op, nth(0, ctx), nth(1, ctx), nth(2, ctx), use_cnt, 16))):
+            return xa_air_m4b_rmv_slot_cls(tail(sites), j, ctx, use_cnt, allow_const, True)
+        elif (al_truthy(allow_const) and al_eq(c, sym("const"))):
+            return xa_air_m4b_rmv_slot_cls(tail(sites), j, ctx, use_cnt, allow_const, has_fresh)
+        else:
+            return sym("val")
+
+# Classify all `n` return slots of a candidate `_rmv` worker from `j` upward.
+# local
+def xa_air_m4b_rmv_cls_loop(sites, j, n, ctx, use_cnt, ncm, acc):
+    if (j >= n):
+        return reverse(acc)
+    else:
+        allow_c = al_bool(al_num_eq((ncm & al_wrap((1 << (j & 63)))), 0))
+        return xa_air_m4b_rmv_cls_loop(sites, al_wrap((j + 1)), n, ctx, use_cnt, ncm, cons(xa_air_m4b_rmv_slot_cls(sites, j, ctx, use_cnt, allow_c, None), acc))
+
+# True when `cls` fits `raw-mv` hardware registers (`ng <= 4`, `nf <= fp-lim`, `ng + nf <= 8`).
+# local
+def xa_air_m4b_rmv_lanes_ok_p(cls, fp_lim, ng, nf):
+    if (cls is None):
+        return (al_bool((ng <= 4)) and (al_bool((nf <= fp_lim)) and al_bool((al_wrap((ng + nf)) <= 8))))
+    elif al_eq(head(cls), sym("f64")):
+        return xa_air_m4b_rmv_lanes_ok_p(tail(cls), fp_lim, ng, al_wrap((nf + 1)))
+    else:
+        return xa_air_m4b_rmv_lanes_ok_p(tail(cls), fp_lim, al_wrap((ng + 1)), nf)
+
+# Local multi-return `f64`-unboxing analysis of closed-world `_rmv` worker `fn` (`2..8` slots).
+# local
+def xa_air_m4b_rmv_local(fn, dk, ncm):
+    nm = xa_air_fn_name(fn)
+    rets = xa_air_fn_rets(fn)
+    n = xa_list_len(rets)
+    fp_lim = (6 if al_truthy(xa_air_w13b_ends_with_p(nm, "_rmv6")) else 8)
+    if (not al_truthy(xa_air_ipa_callee_ok_p(fn, 600))):
+        return None
+    else:
+        blocks = xa_air_fn_blocks(fn)
+        nb = al_len(blocks)
+        inc = xa_air_ipa_inc_blks(blocks, 0, nb, {})
+        rc = xa_air_ipa_rj_cands(blocks, 0, nb, n, inc, {})
+        joins = xa_air_ipa_rj_keep(map_keys(rc), rc, al_wrap((al_len(rc) + 1)), {})
+        sf = xa_air_ipa_ret_sites(blocks, 0, nb, joins, None, None)
+        if ((sf is None) or ((nth(0, sf) is None) and (nth(1, sf) is None))):
+            return None
+        else:
+            vt = xa_air_fn_valtbl(fn)
+            use_cnt = xa_air_opt_count_uses_blks(blocks, 0, nb, {})
+            ctx = [vt, blocks, xa_air_ipa_inc1(map_keys(inc), inc, xa_air_blk_name(blocks[0]), {}), dk]
+            cls = (
+                None
+                if (nth(0, sf) is None)
+                else xa_air_m4b_rmv_cls_loop(nth(0, sf), 0, n, ctx, use_cnt, ncm, None)
+            )
+            sp = (
+                [sym("mv"), cls]
+                if (al_truthy(cls) and
+                    al_truthy(xa_air_v_in_list_p(sym("f64"), cls)) and
+                    al_truthy(xa_air_m4b_rmv_lanes_ok_p(cls, fp_lim, 0, 0)))
+                else None
+            )
+            return [nth(0, sf), nth(1, sf), joins, sp, ctx, use_cnt]
+
+# Analyze all non-escaped, non-bad `_rmv` candidates in `names` into `(lcs . specs)`.
+# local
+def xa_air_m4b_rmv_analyze(names, cands, esc, bad_mv, bad, nstail, ncm, dk, lcs, specs):
+    if (names is None):
+        return cons(lcs, specs)
+    else:
+        nm = head(names)
+        skip = (al_bool((nm in esc)) or (al_bool((nm in bad_mv)) or al_bool((nm in bad))))
+        mask = (-1 if (nm in nstail) else (lambda v: (0 if (v is None) else v))(ncm.get(nm)))
+        lc = (None if al_truthy(skip) else xa_air_m4b_rmv_local(cands.get(nm), dk, mask))
+        sp0 = (None if (lc is None) else nth(3, lc))
+        return xa_air_m4b_rmv_analyze(tail(names), cands, esc, bad_mv, bad, nstail, ncm, dk, (lcs if (lc is None) else map_put(lcs, nm, lc)), (specs if (lc is None) else (map_put(specs, nm, sp0) if (not (sp0 is None)) else (map_put(specs, nm, sym("pending")) if (not (nth(1, lc) is None)) else specs))))
+
+# Resolve forwarding `fwds` of candidate `nm` against `specs`: returns `cur`, `'pending`, or `nil` (reject).
+# local
+def xa_air_m4b_rmv_fwds_ok(fwds, nm, cur, specs):
+    if (fwds is None):
+        return cur
+    else:
+        tgt = nth(1, head(fwds))
+        tsp = (cur if al_equal(tgt, nm) else specs.get(tgt))
+        if al_equal(tgt, nm):
+            return xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, cur, specs)
+        elif (tsp is None):
+            return None
+        elif al_eq(tsp, sym("pending")):
+            return xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, (sym("pending") if (cur is None) else cur), specs)
+        elif ((cur is None) or al_eq(cur, sym("pending"))):
+            return xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, tsp, specs)
+        elif al_equal(cur, tsp):
+            return xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, cur, specs)
+        else:
+            return None
+
+# True when every tailcall target in `tgts` of caller `caller` agrees with `caller`'s spec in `specs`.
+# local
+def xa_air_m4b_rmv_tedge_ok_p(tgts, caller, csp, specs):
+    if (tgts is None):
+        return True
+    elif al_truthy((
+        lambda tgt:
+            (
+                lambda tsp:
+                    (
+                        (al_bool((not (csp is None))) and al_bool((not al_equal(csp, tsp)))) or
+                        (al_bool((not (tsp is None))) and al_bool((not al_equal(csp, tsp))))
+                    )
+            )((None if symbolp(tgt) else specs.get(tgt)))
+    )(head(tgts))):
+        return None
+    else:
+        return xa_air_m4b_rmv_tedge_ok_p(tail(tgts), caller, csp, specs)
+
+# Demote any candidate in `specs` touched by an inconsistent tailcall edge in `tkeys` / `tedges`.
+# local
+def xa_air_m4b_rmv_demote_tedges(tkeys, tedges, specs, chg):
+    if (tkeys is None):
+        return cons(specs, chg)
+    else:
+        caller = head(tkeys)
+        tgts = tedges.get(caller)
+        csp = specs.get(caller)
+        if al_truthy(xa_air_m4b_rmv_tedge_ok_p(tgts, caller, csp, specs)):
+            return xa_air_m4b_rmv_demote_tedges(tail(tkeys), tedges, specs, chg)
+        else:
+            s1 = (specs if (csp is None) else map_del(specs, caller))
+            s2 = xa_air_m4b_rmv_del_tgts(tgts, s1)
+            return xa_air_m4b_rmv_demote_tedges(tail(tkeys), tedges, s2, True)
+
+# Remove every string target in `tgts` present in `specs`.
+# local
+def xa_air_m4b_rmv_del_tgts(tgts, specs):
+    if (tgts is None):
+        return specs
+    else:
+        t0 = head(tgts)
+        return xa_air_m4b_rmv_del_tgts(tail(tgts), (map_del(specs, t0) if (stringp(t0) and (t0 in specs)) else specs))
+
+# One pass resolving `fwds` and checking symmetric tailcall agreement across `lcs` and `tedges`.
+# local
+def xa_air_m4b_rmv_fix_step(names, lcs, specs, acc, chg):
+    if (names is None):
+        return cons(acc, chg)
+    else:
+        nm = head(names)
+        old = specs.get(nm)
+        lc = lcs.get(nm)
+        cur = (nth(3, lc) if ((old is None) or al_eq(old, sym("pending"))) else old)
+        nxt = (None if (old is None) else xa_air_m4b_rmv_fwds_ok(nth(1, lc), nm, cur, specs))
+        return xa_air_m4b_rmv_fix_step(tail(names), lcs, specs, (acc if (nxt is None) else map_put(acc, nm, nxt)), (chg if al_truthy(chg) else al_bool((not al_equal(nxt, old)))))
+
+# Drop any unresolved `'pending` entries from `specs`.
+# local
+def xa_air_m4b_rmv_drop_pending(names, specs, acc):
+    if (names is None):
+        return acc
+    else:
+        sp = specs.get(head(names))
+        return xa_air_m4b_rmv_drop_pending(tail(names), specs, (map_put(acc, head(names), sp) if (pairp(sp) and al_eq(head(sp), sym("mv"))) else acc))
+
+# Resolve forwarding `fwds` to fixpoint before dropping unresolved `'pending` entries.
+# local
+def xa_air_m4b_rmv_resolve_loop(names, lcs, specs, fuel):
+    if (fuel <= 0):
+        return xa_air_m4b_rmv_drop_pending(map_keys(specs), specs, {})
+    else:
+        r = xa_air_m4b_rmv_fix_step(names, lcs, specs, {}, None)
+        if (not al_truthy(tail(r))):
+            return xa_air_m4b_rmv_drop_pending(map_keys(head(r)), head(r), {})
+        else:
+            return xa_air_m4b_rmv_resolve_loop(names, lcs, head(r), al_wrap((fuel - 1)))
+
+# Repeatedly demote any candidate in `specs` incident to an inconsistent tailcall edge until fixpoint.
+# local
+def xa_air_m4b_rmv_demote_loop(tkeys, tedges, specs, fuel):
+    if (fuel <= 0):
+        return specs
+    else:
+        r = xa_air_m4b_rmv_demote_tedges(tkeys, tedges, specs, None)
+        if (not al_truthy(tail(r))):
+            return head(r)
+        else:
+            return xa_air_m4b_rmv_demote_loop(tkeys, tedges, head(r), al_wrap((fuel - 1)))
+
+# Iterate `_rmv` spec resolution first, then symmetric tailcall demotion to fixpoint.
+# local
+def xa_air_m4b_rmv_fix(names, tkeys, lcs, tedges, specs, fuel):
+    sp1 = xa_air_m4b_rmv_resolve_loop(names, lcs, specs, fuel)
+    return xa_air_m4b_rmv_demote_loop(tkeys, tedges, sp1, fuel)
+
+# Identity map `nm -> nm` for in-place `_rmv` rewrites.
+# local
+def xa_air_m4b_id_map(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_m4b_id_map(tail(names), map_put(acc, head(names), head(names)))
+
+# Rewrite one surviving `_rmv` worker in place to return raw `f64` lanes for its unboxed slots.
+# local
+def xa_air_m4b_rmv_rewrite_callee(fn, sp, lc, names, dk):
+    blks = xa_air_fn_blocks(fn)
+    sm = xa_air_ipa_by_blk(nth(0, lc), {})
+    fwm = xa_air_ipa_by_blk(nth(1, lc), {})
+    tys = xa_air_ipa_spec_rets(sp)
+    nblks = xa_air_ipa_clone_blks(blks, 0, al_len(blks), fn, sp, lc, sm, fwm, names, tys, {}, None)
+    eff = ((lambda e: (e if numberp(e) else 0))(xa_air_fn_effects(fn)) | xa_air_eff_bit("trap"))
+    nf0 = xa_air_mk_fn(
+        xa_air_fn_name(fn),
+        xa_air_fn_params(fn),
+        tys,
+        eff,
+        xa_air_fn_caps(fn),
+        nblks,
+        None,
+        None,
+        None,
+        xa_air_fn_attrs(fn)
+    )
+    return xa_air_m4b_f64_clean(xa_air_opt_rebuild_fn(nf0, nblks), dk)
+
+# Rewrite direct `call` sites targeting in-place unboxed `_rmv` workers in one block's instructions.
+# local
+def xa_air_m4b_rmv_rw_insts(insts, i, n, specs, used, cnt, chg, acc):
+    if (i >= n):
+        return [xa_air_list_to_vec(reverse(acc)), used, cnt, chg]
+    else:
+        ins = al_vec_ref(insts, i)
+        args = xa_air_inst_args(ins)
+        cname = (
+            str(xa_air_v_op_arg1(head(args)))
+            if (al_equal(str(xa_air_inst_op(ins)), "call") and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+            else None
+        )
+        sp = (None if (cname is None) else specs.get(cname))
+        if (sp is None):
+            return xa_air_m4b_rmv_rw_insts(insts, al_wrap((i + 1)), n, specs, used, cnt, chg, cons(ins, acc))
+        else:
+            src = xa_air_inst_src(ins)
+            mr = xa_air_ipa_mv_dsts(nth(1, sp), xa_air_inst_dsts(ins), src, used, cnt, None, None)
+            attrs0 = xa_air_inst_attrs(ins)
+            attrs = (
+                attrs0
+                if al_truthy(xa_air_v_has_attr_p(attrs0, "mv-exact"))
+                else cons(["mv-exact", True], attrs0)
+            )
+            ncall = xa_air_mk_inst(nth(0, mr), "call", args, None, src, attrs)
+            return xa_air_m4b_rmv_rw_insts(insts, al_wrap((i + 1)), n, specs, nth(2, mr), nth(3, mr), True, xa_append_fast(nth(1, mr), cons(ncall, acc)))
+
+# Rewrite all blocks of one caller for in-place unboxed `_rmv` callees in `specs`.
+# local
+def xa_air_m4b_rmv_rw_blks(blocks, b, nb, specs, used, cnt, chg, acc):
+    if (b >= nb):
+        return cons(xa_air_list_to_vec(reverse(acc)), chg)
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        r = xa_air_m4b_rmv_rw_insts(iv, 0, al_len(iv), specs, used, cnt, chg, None)
+        return xa_air_m4b_rmv_rw_blks(blocks, al_wrap((b + 1)), nb, specs, nth(1, r), nth(2, r), nth(3, r), cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+
+# Rewrite one function in place: first its own return sites if in `specs`, then every direct call to `specs`.
+# local
+def xa_air_m4b_rmv_rw_fn(fn, specs, lcs, names, dk):
+    nm = xa_air_fn_name(fn)
+    sp = specs.get(nm)
+    f1 = (fn if (sp is None) else xa_air_m4b_rmv_rewrite_callee(fn, sp, lcs.get(nm), names, dk))
+    blks = xa_air_fn_blocks(f1)
+    nb = al_len(blks)
+    r = xa_air_m4b_rmv_rw_blks(blks, 0, nb, specs, xa_air_fn_valtbl(f1), 0, None, None)
+    if (not al_truthy(tail(r))):
+        return f1
+    else:
+        return xa_air_m4b_f64_clean(xa_air_opt_rebuild_fn(f1, head(r)), dk)
+
+# Apply in-place `_rmv` rewrites to all functions of `fns`.
+# local
+def xa_air_m4b_rmv_rw_fns(fns, specs, lcs, names, dk, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        return xa_air_m4b_rmv_rw_fns(tail(fns), specs, lcs, names, dk, cons(xa_air_m4b_rmv_rw_fn(head(fns), specs, lcs, names, dk), acc))
+
+# Strip `"closed-world"` from `attrs` so an excluded `_rmv` worker stays on legacy multi-return.
+# local
+def xa_air_m4b_drop_cw_attr(attrs, acc):
+    if (attrs is None):
+        return reverse(acc)
+    elif (al_equal(head(attrs), "closed-world") or
+        (symbolp(head(attrs)) and al_equal(symbol_to_string(head(attrs)), "closed-world"))):
+        return xa_air_m4b_drop_cw_attr(tail(attrs), acc)
+    else:
+        return xa_air_m4b_drop_cw_attr(tail(attrs), cons(head(attrs), acc))
+
+# Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
+# local
+def xa_air_m4b_rmv_strip_excl(fns, excl, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        return xa_air_m4b_rmv_strip_excl(tail(fns), excl, cons(
+            (
+                xa_air_mk_fn(
+                    xa_air_fn_name(fn),
+                    xa_air_fn_params(fn),
+                    xa_air_fn_rets(fn),
+                    xa_air_fn_effects(fn),
+                    xa_air_fn_caps(fn),
+                    xa_air_fn_blocks(fn),
+                    xa_air_fn_valtbl(fn),
+                    xa_air_fn_valord(fn),
+                    xa_air_fn_blkidx(fn),
+                    xa_air_m4b_drop_cw_attr(xa_air_fn_attrs(fn), None)
+                )
+                if (xa_air_fn_name(fn) in excl)
+                else fn
+            ),
+            acc
+        ))
+
+# Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
+def xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, excl):
+    fns0 = (
+        fns
+        if ((excl is None) or al_num_eq(al_len(excl), 0))
+        else xa_air_m4b_rmv_strip_excl(fns, excl, None)
+    )
+    if (not al_truthy(xa_air_m4b_rmv_any_p(fns0))):
+        return xa_air_w13b_promote_mod(fns0, data_kinds)
+    else:
+        cands = xa_air_m4b_rmv_collect_cands(fns0, {})
+        fns1 = (
+            fns0
+            if al_num_eq(al_len(cands), 0)
+            else (
+                lambda fm:
+                    (
+                        lambda sc:
+                            (
+                                lambda cr:
+                                    (
+                                        lambda an:
+                                            (
+                                                lambda lcs:
+                                                    (
+                                                        lambda specs:
+                                                            (
+                                                                fns0
+                                                                if al_num_eq(al_len(specs), 0)
+                                                                else xa_air_m4b_rmv_rw_fns(fns0, specs, lcs, xa_air_m4b_id_map(map_keys(specs), {}), data_kinds, None)
+                                                            )
+                                                    )(xa_air_m4b_rmv_fix(map_keys(lcs), map_keys(nth(2, sc)), lcs, nth(2, sc), tail(an), al_wrap((al_len(lcs) + 4))))
+                                            )(head(an))
+                                    )(xa_air_m4b_rmv_analyze(map_keys(cands), cands, nth(0, sc), nth(3, sc), head(cr), nth(1, sc), tail(cr), data_kinds, {}, {}))
+                            )(xa_air_m4b_rmv_scan_callers(fns0, cands, {}, {}))
+                    )(xa_air_w13b_scan_mod(fns0, fm, [{}, {}, {}, {}]))
+            )(xa_air_l_build_fn_map(fns0, {}))
+        )
+        return xa_air_w13b_promote_mod(fns1, data_kinds)
+
+# Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
+def xa_air_m4b_o1_unbox_rmv_fns(fns, data_kinds):
+    return xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, None)
+
+# Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
+# in <= 20 steps with zero full-AST walks): private `def-` (<= 6 args, <= 20 AST nodes) -> 0, exported (<= 4 args,
+# <= 12 AST nodes) -> -1.
+# local
+def xa_air_m4b_o1_leaf_ast_loop(names, funs, utbl, privs, acc):
+    if (names is None):
+        return acc
+    else:
+        name = head(names)
+        priv_p = xa_sb_has_p(name, privs)
+        rec = xa_sb_get_val(name, funs)
+        body = nth(3, rec)
+        max_ar = (6 if al_truthy(priv_p) else 4)
+        max_nd = (20 if al_truthy(priv_p) else 12)
+        cost = (
+            xa_o2_inline_ast_loop(body, name, funs, 0, 0, 0)
+            if (numberp(nth(1, rec)) and
+                (nth(1, rec) <= max_ar) and
+                pairp(body) and
+                (tail(body) is None) and
+                (xa_air_expr_weight_loop(body, 0, al_wrap((max_nd + 1))) <= max_nd) and
+                (not al_truthy(xa_uq_fn_has_uparam_p(name, utbl))))
+            else None
+        )
+        return xa_air_m4b_o1_leaf_ast_loop(tail(names), funs, utbl, privs, (
+            map_put(acc, name, (0 if al_truthy(priv_p) else -1))
+            if (al_truthy(cost) and
+                al_num_eq(nth(1, cost), 0) and
+                al_num_eq(nth(2, cost), 0) and
+                (head(cost) <= max_nd))
+            else acc
+        ))
+
+# Build the `-O1` tiny leaf inline plan without any whole-module call-count scan.
+def xa_air_m4b_o1_inline_plan(cmod):
+    names = xa_cmod_xcmfunord(cmod)
+    exports = xa_build_name_set(xa_cmod_xcmexports(cmod), None)
+    privs = xa_build_name_set(xa_air_m4b_inline_private(names, xa_cmod_xcmlocals(cmod), exports, None), None)
+    if (names is None):
+        return {}
+    else:
+        return xa_air_m4b_o1_leaf_ast_loop(names, xa_cmod_xcmfuns(cmod), xa_cmod_utbl(cmod), privs, {})
+
+# True when every instruction in `insts` is strictly trap-free (never traps at runtime, so `-O1` backtraces never drop
+# a frame): pure arithmetic/compare on proven params, `h.const`, `h.f64.box`/`unbox`, and compiler struct `l.load`.
+# local
+def xa_air_m4b_o1_trapfree_insts_p(insts, i, n, vt):
+    if (i >= n):
+        return True
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        ok = (True if (al_equal(op, "h.const") or
+            al_equal(op, "h.f64.box") or
+            al_equal(op, "h.null?") or
+            al_equal(op, "h.truthy?") or
+            al_equal(op, "h.eq") or
+            al_equal(op, "h.fx.add") or
+            al_equal(op, "h.fx.sub") or
+            al_equal(op, "h.fx.mul") or
+            al_equal(op, "h.fx.and") or
+            al_equal(op, "h.fx.or") or
+            al_equal(op, "h.fx.xor") or
+            al_equal(op, "h.fx.shl") or
+            al_equal(op, "h.fx.shr") or
+            al_equal(op, "h.fx.lt") or
+            al_equal(op, "h.fx.le") or
+            al_equal(op, "h.fx.gt") or
+            al_equal(op, "h.fx.ge") or
+            al_equal(op, "h.fx.eq")) else ((
+            lambda v:
+                (
+                    lambda ve:
+                        (
+                            lambda dop:
+                                (
+                                    True
+                                    if al_equal(dop, "h.f64.box")
+                                    else (
+                                        True
+                                        if al_equal(dop, "call.rt")
+                                        else xa_air_opt_h_facts_satisfy_p((None if (ve is None) else nth(2, ve)), "f64")
+                                    )
+                                )
+                        )(("" if (ve is None) else nth(5, ve)))
+                )(vt.get(v))
+        )(xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.f64.unbox") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else (True if (al_equal(op, "l.load") and
+            al_num_eq(xa_list_len(args), 3) and
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+            al_equal(xa_air_v_op_arg1(nth(1, args)), "__xa_sv")) else ((
+            lambda rtn:
+                (
+                    al_equal(rtn, "rt_b_f64_add") or
+                    (
+                        al_equal(rtn, "rt_b_f64_sub") or
+                        (
+                            al_equal(rtn, "rt_b_f64_mul") or
+                            (
+                                al_equal(rtn, "rt_b_f64_div") or
+                                (
+                                    al_equal(rtn, "rt_b_f64_sqrt") or
+                                    (
+                                        al_equal(rtn, "rt_b_f64_lt") or
+                                        (
+                                            al_equal(rtn, "rt_b_f64_gt") or
+                                            (al_equal(rtn, "rt_b_f64_eq") or (al_equal(rtn, "rt_b_null") or al_equal(rtn, "rt_b_eq")))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+        )(str(xa_air_v_op_arg1(head(args)))) if (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else None))))
+        if al_truthy(ok):
+            return xa_air_m4b_o1_trapfree_insts_p(insts, al_wrap((i + 1)), n, vt)
+        else:
+            return None
+
+# True when all blocks of `fn` use only strictly trap-free ops and non-trapping terminators.
+# local
+def xa_air_m4b_o1_leaf_blks_p(blocks, b, nb, vt):
+    if (b >= nb):
+        return True
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        if ((al_equal(top, "ret") or
+                al_equal(top, "jump") or
+                al_equal(top, "br") or
+                al_equal(top, "switch")) and
+            al_truthy(xa_air_m4b_o1_trapfree_insts_p(iv, 0, al_len(iv), vt))):
+            return xa_air_m4b_o1_leaf_blks_p(blocks, al_wrap((b + 1)), nb, vt)
+        else:
+            return None
+
+# True when every parameter of a trap-free `-O1` leaf has a statically proven scalar/struct type (never trapping on entry).
+# local
+def xa_air_m4b_o1_trapfree_params_p(ps):
+    if (ps is None):
+        return True
+    elif (not pairp(head(ps))):
+        return None
+    elif al_truthy((
+        lambda nm, ty, fs:
+            (
+                True
+                if al_equal(ty, "f64")
+                else (
+                    True
+                    if al_equal(ty, "i64")
+                    else (
+                        True
+                        if al_equal(ty, "b1")
+                        else al_or(
+                            xa_air_v_has_fact_p(fs, "fix"),
+                            lambda: al_or(
+                                xa_air_opt_h_facts_satisfy_p(fs, "f64"),
+                                lambda: (
+                                    al_or(
+                                        xa_air_opt_h_facts_satisfy_p(fs, "vec"),
+                                        lambda: al_or(
+                                            xa_air_opt_h_facts_satisfy_p(fs, "raw-f64-struct"),
+                                            lambda: xa_air_opt_h_facts_satisfy_p(fs, "raw-i64-struct")
+                                        )
+                                    )
+                                    if al_equal(nm, "__xa_sv")
+                                    else None
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+    )(xa_air_v_param_name(head(ps)), str(xa_air_v_param_type(head(ps))), xa_air_v_param_facts(head(ps)))):
+        return xa_air_m4b_o1_trapfree_params_p(tail(ps))
+    else:
+        return None
+
+# Filter normalized AIR-H inline candidates `cands` into `(all . micro)` for `-O1`: strictly trap-free single-return
+# leaves (`nb <= 2`, private `ni <= 10`, exported `ni <= 6`; `micro` holds size-neutral `ni <= 6` leaves).
+def xa_air_m4b_o1_leaf_cands(names, cands, plan, all, micro):
+    if (names is None):
+        return cons(all, micro)
+    else:
+        nm = head(names)
+        fn = cands.get(nm)
+        pv = plan.get(nm)
+        priv_p = (numberp(pv) and al_bool((pv >= 0)))
+        bs = xa_air_fn_blocks(fn)
+        nb = al_len(bs)
+        ni = xa_air_opt_h_inline_count_insts_blks(bs, 0, nb, 0)
+        nrets = xa_list_len(xa_air_fn_rets(fn))
+        ok = (
+            (
+                (
+                    (
+                        xa_air_m4b_o1_leaf_blks_p(bs, 0, nb, xa_air_fn_valtbl(fn))
+                        if al_truthy(xa_air_m4b_o1_trapfree_params_p(xa_air_fn_params(fn)))
+                        else None
+                    )
+                    if (ni <= (10 if al_truthy(priv_p) else 6))
+                    else None
+                )
+                if (nb <= 2)
+                else None
+            )
+            if al_num_eq(nrets, 1)
+            else None
+        )
+        mic_p = (al_bool((ni <= 6)) if al_truthy(ok) else None)
+        return xa_air_m4b_o1_leaf_cands(tail(names), cands, plan, (map_put(all, nm, fn) if al_truthy(ok) else all), (map_put(micro, nm, fn) if al_truthy(mic_p) else micro))
+
+# Build a name -> t set from list `names`.
+def xa_air_m4b_name_set(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_m4b_name_set(tail(names), map_put(acc, head(names), True))
+
+# Run `xa-air-m4b-f64-clean` with `kinds` on every function in `fns` whose identity changed during inlining.
+def xa_air_m4b_f64_clean_changed(orig, cur, kinds, acc):
+    if (cur is None):
+        return reverse(acc)
+    else:
+        o = head(orig)
+        c = head(cur)
+        return xa_air_m4b_f64_clean_changed(tail(orig), tail(cur), kinds, cons((c if al_eq(o, c) else xa_air_m4b_f64_clean(c, kinds)), acc))
+
+# Keep only scanned `defs` in `plan` that are single-return, cap-free, and already pass `xa-air-m4b-o1-trapfree-params-p`
+# so untyped defs are never lowered unnecessarily on the parent thread.
+def xa_air_m4b_filter_defs(defs, plan, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        return xa_air_m4b_filter_defs(tail(defs), plan, (
+            cons(d, acc)
+            if ((nth(0, d) in plan) and
+                al_equal(nth(2, d), 1) and
+                al_truthy((lambda c: (al_bool((c is None)) or al_equal(c, 0)))(nth(3, d))) and
+                al_truthy(xa_air_m4b_o1_trapfree_params_p(nth(1, d))))
+            else acc
+        ))
+
+# Collect `_rmv` / `_rmv6` worker names present in `defs` into map `acc`.
+# local
+def xa_air_m4b_rmv_def_workers(defs, acc):
+    if (defs is None):
+        return acc
+    else:
+        nm = nth(0, head(defs))
+        return xa_air_m4b_rmv_def_workers(tail(defs), (
+            map_put(acc, nm, True)
+            if (al_truthy(xa_air_w13b_ends_with_p(nm, "_rmv")) or
+                al_truthy(xa_air_w13b_ends_with_p(nm, "_rmv6")))
+            else acc
+        ))
+
+# Map every `_rmv` worker and its dual-entry owner name (and lowercased spelling) to its worker name in `acc`.
+# local
+def xa_air_m4b_rmv_owner_map(keys, sigs, rmv_w, acc):
+    if (keys is None):
+        return acc
+    else:
+        k = head(keys)
+        w = xa_air_l_dual_target(xa_sb_get_val(k, sigs))
+        if (stringp(w) and (w in rmv_w)):
+            return xa_air_m4b_rmv_owner_map(tail(keys), sigs, rmv_w, map_put(map_put(map_put(map_put(acc, k, w), string_downcase(k), w), w, w), string_downcase(w), w))
+        else:
+            return xa_air_m4b_rmv_owner_map(tail(keys), sigs, rmv_w, acc)
+
+# Collect every worker name in `omap` referenced by any symbol in S-expression worklist `stk`.
+# local
+def xa_air_m4b_sexp_hit_omap(stk, omap, acc):
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            s = str(x)
+            w0 = omap.get(s)
+            w = (omap.get(string_downcase(s)) if (w0 is None) else w0)
+            return xa_air_m4b_sexp_hit_omap(rem, omap, (acc if (w is None) else map_put(acc, w, True)))
+        elif pairp(x):
+            return xa_air_m4b_sexp_hit_omap(cons(head(x), cons(tail(x), rem)), omap, acc)
+        else:
+            return xa_air_m4b_sexp_hit_omap(rem, omap, acc)
+
+# True when S-expression worklist `stk` contains any symbol present in `omap`.
+# local
+def xa_air_m4b_sexp_any_omap_p(stk, omap):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            s = str(x)
+            if ((s in omap) or (string_downcase(s) in omap)):
+                return True
+            else:
+                return xa_air_m4b_sexp_any_omap_p(rem, omap)
+        elif pairp(x):
+            return xa_air_m4b_sexp_any_omap_p(cons(head(x), cons(tail(x), rem)), omap)
+        else:
+            return xa_air_m4b_sexp_any_omap_p(rem, omap)
+
+# Partition `defs` into `(rmv-defs . rest-defs)`: any def naming or mentioning an `_rmv` worker/owner joins `rmv-defs`.
+# local
+def xa_air_m4b_split_rmv_defs(defs, omap, r_acc, o_acc):
+    if (defs is None):
+        return cons(reverse(r_acc), reverse(o_acc))
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        hit = (
+            True
+            if (nm in omap)
+            else (True if (string_downcase(nm) in omap) else xa_air_m4b_sexp_any_omap_p([nth(4, d)], omap))
+        )
+        return xa_air_m4b_split_rmv_defs(tail(defs), omap, (cons(d, r_acc) if al_truthy(hit) else r_acc), (o_acc if al_truthy(hit) else cons(d, o_acc)))
+
+# Collect any `_rmv` worker names mentioned by `top-defs` into `acc` (excluded from chunk-0 `_rmv` promotion).
+# local
+def xa_air_m4b_top_rmv_excl(top_defs, omap, acc):
+    if (top_defs is None):
+        return acc
+    else:
+        return xa_air_m4b_top_rmv_excl(tail(top_defs), omap, xa_air_m4b_sexp_hit_omap([nth(4, head(top_defs))], omap, acc))
+
+# Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
+# and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
+# Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+def xa_air_m4b_o1_par_prep(cmod0, fn_sigs, defs, top_defs, top_fn, pure_clo, nchunks):
+    plan0 = xa_air_m4b_o1_inline_plan(cmod0)
+    plan = (
+        plan0
+        if al_num_eq(al_len(plan0), 0)
+        else xa_air_m4b_inline_plan_duals(map_keys(plan0), fn_sigs, plan0)
+    )
+    ldefs = (None if al_num_eq(al_len(plan), 0) else xa_air_m4b_filter_defs(defs, plan, None))
+    lres = (
+        [{}, {}, None]
+        if (ldefs is None)
+        else (
+            lambda lr:
+                (
+                    [{}, {}, None]
+                    if al_truthy(xa_air_err_p(lr))
+                    else (
+                        lambda lfns:
+                            (
+                                lambda ldata:
+                                    (
+                                        lambda ldk:
+                                            (
+                                                lambda c0:
+                                                    (
+                                                        lambda cp:
+                                                            [head(cp), tail(cp), (None if al_num_eq(al_len(head(cp)), 0) else ldata)]
+                                                    )((
+                                                            cons({}, {})
+                                                            if al_num_eq(al_len(c0), 0)
+                                                            else xa_air_m4b_o1_leaf_cands(map_keys(c0), c0, plan, {}, {})
+                                                        ))
+                                            )(xa_air_m4b_inline_air_candidates(lfns, plan, fn_sigs, ldk, xa_air_l_build_fn_map(lfns, {}), {}))
+                                    )(xa_air_opt_h_inline_build_data_kinds(ldata, {}))
+                            )(tail(tail(lr)))
+                    )(head(tail(lr)))
+                )
+        )(xa_air_l_lower_defs_loop(
+                ldefs,
+                xa_air_l_st_set_opts(xa_air_l_mk_st(fn_sigs, {}, None, 0), pure_clo, None, None, top_fn),
+                None
+            ))
+    )
+    rmv_w = xa_air_m4b_rmv_def_workers(defs, {})
+    omap = (
+        {}
+        if al_num_eq(al_len(rmv_w), 0)
+        else xa_air_m4b_rmv_owner_map(map_keys(fn_sigs), fn_sigs, rmv_w, {})
+    )
+    rmv_excl = ({} if al_num_eq(al_len(omap), 0) else xa_air_m4b_top_rmv_excl(top_defs, omap, {}))
+    sp = (None if al_num_eq(al_len(omap), 0) else xa_air_m4b_split_rmv_defs(defs, omap, None, None))
+    use_rc = (
+        al_bool((not (sp is None))) and
+        (al_bool((not (head(sp) is None))) and al_bool((xa_list_len(head(sp)) <= 128)))
+    )
+    chunks = (
+        (
+            lambda rc:
+                cons(head(sp), rc)
+        )((
+                None
+                if (tail(sp) is None)
+                else xa_air_lpt_partition(xa_air_weight_defs_loop(tail(sp), None), (al_wrap((nchunks - 1)) if (nchunks > 1) else 1))
+            ))
+        if al_truthy(use_rc)
+        else xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks)
+    )
+    return [chunks, use_rc, nth(0, lres), nth(1, lres), nth(2, lres), rmv_excl]
+
+# Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
+def xa_air_m4b_o1_chunk_opt(hfuncs, o1_ctx, data_kinds):
+    leaves = nth(0, o1_ctx)
+    micro = nth(1, o1_ctx)
+    rmv_p = nth(3, o1_ctx)
+    rmv_excl = nth(4, o1_ctx)
+    h1 = (
+        hfuncs
+        if al_num_eq(al_len(leaves), 0)
+        else (
+            lambda room:
+                (
+                    lambda p1:
+                        (
+                            lambda p2:
+                                (
+                                    xa_air_m4b_f64_clean_changed(hfuncs, nth(0, p2), data_kinds, None)
+                                    if al_truthy(nth(2, p2))
+                                    else hfuncs
+                                )
+                        )((
+                                p1
+                                if al_num_eq(al_len(micro), 0)
+                                else xa_air_m4b_thin_pass(
+                                    nth(0, p1),
+                                    micro,
+                                    xa_air_m4b_name_set(map_keys(micro), {}),
+                                    None,
+                                    nth(1, p1),
+                                    nth(2, p1),
+                                    None
+                                )
+                            ))
+                )(xa_air_m4b_thin_pass(
+                        hfuncs,
+                        leaves,
+                        xa_air_m4b_name_set(map_keys(leaves), {}),
+                        True,
+                        room,
+                        None,
+                        None
+                    ))
+        )(al_wrap((al_wrap((15 * al_wrap((xa_air_m4b_fns_insts(hfuncs, 0) + 200)))) // 1000)))
+    )
+    if al_truthy(rmv_p):
+        return xa_air_m4b_o1_unbox_rmv_fns_excl(h1, data_kinds, rmv_excl)
+    else:
+        return h1
 
