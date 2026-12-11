@@ -529,13 +529,6 @@
     {
       "exercised_features": [
         "quic_v1_rfc9001",
-        "aes128_gcm_hp",
-        "1200b_mtu_bidirectional_seal_open",
-        "plaintext_verified",
-        "live_acr_quic_sansio"
-      ],
-      "features": [
-        "quic_v1_rfc9001",
         "aes128_gcm_1rtt_aead_no_hp",
         "1200b_payload_client_seal_server_open",
         "per_call_key_iv_kdf",
@@ -856,12 +849,6 @@
     },
     {
       "exercised_features": [
-        "quic_v1",
-        "http3_qpack",
-        "acr_quic_sansio_live",
-        "aosn1_v6"
-      ],
-      "features": [
         "quic_v1_h3_broker_selftest",
         "acr_quic_sansio_live",
         "aosn1_v6"
