@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_drop_noop_tmpsave/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8, xa_be_x64_lv_dup_cold_load/3, xa_be_x64_lv_local_slots/2, xa_be_x64_lv_elim_emg_sc/8, xa_be_x64_lv_fold_imm_alu/10, xa_be_x64_lv_fold_sext_store/10, xa_be_x64_lv_unscale_narrow/8, xa_be_x64_lv_fold_shl_dist/8, xa_be_x64_lv_fold_mov_rmw_st/10, xa_be_x64_lv_rw_setcc_extra/9, xa_be_x64_lv_sink_setcc_cold/4, xa_be_x64_lv_rw_extra/13]).
 
@@ -3276,8 +3276,30 @@ xa_be_x64_dcl_sib_load_p(Ins, R) ->
         false -> nil
     end.
 
+%% True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+%% either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+% local
+xa_be_x64_dcl_err_tgt_ok_p(Tgt) ->
+    case xa_be_x64_peep_local_lbl_p(Tgt) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case is_list(Tgt) of
+                true ->
+                    case (al_len(Tgt) >= 4) of
+                        true ->
+                            case al_truthy(string_eq_at(Tgt, 0, "rt_")) of
+                                true ->
+                                    ((not (Tgt =:= "rt_tail_guard")) andalso (not (Tgt =:= "rt_tail_guard_chk")));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
 %% Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-%% invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+%% invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 % local
 xa_be_x64_dcl_scan(Xs, ColdFirst, SeenM, BadM, CjmpM, CandM) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -3313,7 +3335,8 @@ xa_be_x64_dcl_scan(Xs, ColdFirst, SeenM, BadM, CjmpM, CandM) ->
                                 maps:is_key(Tgt_1, SeenM) andalso
                                 al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, Ins))) andalso
                                 (is_list(R1) andalso R1 =/= []) andalso
-                                (al_car(al_car(R1)) =:= 7)) of
+                                (al_car(al_car(R1)) =:= 7) andalso
+                                al_truthy(xa_be_x64_dcl_err_tgt_ok_p(al_car(al_cdr(al_car(R1)))))) of
                                 true ->
                                     xa_be_x64_dcl_scan(
                                         al_cdr(R1),
@@ -3346,6 +3369,7 @@ xa_be_x64_dcl_scan(Xs, ColdFirst, SeenM, BadM, CjmpM, CandM) ->
                                             (not (S =:= 4)) andalso
                                             (not (S =:= 5)) andalso
                                             al_truthy(xa_be_x64_peep_local_lbl_p(Lbl)) andalso
+                                            (not (al_car(R1) =:= ColdFirst)) andalso
                                             (not (Lbl =:= ColdFirst)) andalso
                                             al_truthy(xa_be_x64_dcl_sib_load_p(Ld, R))) of
                                             true ->
@@ -3397,7 +3421,7 @@ xa_be_x64_dcl_keep(Ks, BadM, CjmpM, CandM, KeepM) ->
     end.
 
 %% Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-%% `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+%% `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 % local
 xa_be_x64_dcl_rw(Xs, KeepM, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -3422,7 +3446,13 @@ xa_be_x64_dcl_rw(Xs, KeepM, Acc) ->
                         true -> Ent_2 = maps:get(al_nth(2, Ins), KeepM, nil),
                         Inv = [5, xa_be_x64_invert_cc(al_nth(1, Ins)), al_car(al_cdr(al_car(R1)))],
                         xa_be_x64_dcl_rw(al_cdr(R1), KeepM, [[7, al_cdr(Ent_2)] | [al_car(Ent_2) | al_cons(Inv, Acc)]]);
-                        false -> xa_be_x64_dcl_rw(R1, KeepM, al_cons(Ins, Acc))
+                        false -> case (Op =:= 6) of
+                            true -> xa_be_x64_dcl_rw(R1, KeepM, al_cons([5, al_nth(1, Ins), al_nth(2, Ins)], Acc));
+                            false -> case (Op =:= 8) of
+                                true -> xa_be_x64_dcl_rw(R1, KeepM, al_cons([7, al_car(al_cdr(Ins))], Acc));
+                                false -> xa_be_x64_dcl_rw(R1, KeepM, al_cons(Ins, Acc))
+                            end
+                        end
                     end
                 end
             end
