@@ -1,6 +1,6 @@
 # Alien Mobile Media User Guide
 
-**Alien Mobile Media** is a pure, zero-dependency image codec, EXIF orientation, and camera-grading stack written in statically typed Alien (`--caps none --strict-types`). It compiles from one codebase to native Linux, Apple iOS/macOS (`XCFramework` + SwiftPM), Android 15 (16 KiB-aligned JNI/AAR), and zero-import `wasm32-web` browser modules with bounded memory/work admission and **73** public (**149** total) mechanized Lean 4 proofs.
+**Alien Mobile Media** is a pure, zero-dependency image codec, EXIF orientation, and camera-grading stack written in statically typed Alien (`--caps none --strict-types`). It compiles from one codebase to native Linux, Apple iOS/macOS (`XCFramework` + SwiftPM), Android 15 (16 KiB-aligned JNI/AAR), and zero-import `wasm32-web` browser modules with bounded memory/work admission and **73** public (**152** total) mechanized Lean 4 proofs.
 
 <p align="center">
   <img src="assets/alien-media-showcase.gif" alt="Alien Mobile Media Studio: live EXIF-6 raw decode, D4 auto-orient, 3D LUT grading, and multi-format re-encode showcase" width="640"><br>
@@ -14,7 +14,7 @@
 - **Bounded memory and work admission:** Every decode, resize, filter, and encode checks explicit width, height, pixel, byte, frame, and work ceilings before allocating raster buffers.
 - **Camera color grading pipeline:** NV21 / ITU-R BT.601 and BT.709 Q14 YUV conversion, bilinear and exact-overlap area resizing, 33x33x33 tetrahedral 3D LUTs, and deterministic film presets.
 - **Embeddable multi-platform SDK (`ext/media_mobile/`):** Two build profiles (decode-only `AMM_PROFILE=0` and full `AMM_PROFILE=1`) across C11, Apple SwiftPM/XCFramework, Android 15 JNI/AAR, and zero-import Wasm32 (`0` host imports, exact export allowlist).
-- **Mechanized Lean 4 proofs:** **73** public (**149** total) zero-sorry, zero-axiom theorems extracted directly from shipping geometry and predictor modules (`make verify-media`).
+- **Mechanized Lean 4 proofs:** **73** public (**152** total) zero-sorry, zero-custom-axiom theorems extracted directly from shipping geometry and predictor modules (`make verify-media`).
 
 ## 2. Quickstart (Pure Alien)
 

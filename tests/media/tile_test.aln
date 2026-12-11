@@ -794,8 +794,8 @@
       (expect-probe bmp32 'bmp 12 9 4 8 nil nil 1 "bmp32")))
   0)
 
-;; Entrypoint executing all Wave 12 Part C tests and printing MEDIA_TILE_OK.
-(def main () -> i64 (!io)
+;; Entrypoint executing all Wave 12 Part C tests and returning "MEDIA_TILE_OK".
+(def main () -> str (!io)
   (test-geom)
   (test-png-roi-parity)
   (test-jpeg-roi-parity)
@@ -804,5 +804,4 @@
   (test-validate-tail)
   (test-decode-strips)
   (test-probe-and-refusals)
-  (print "MEDIA_TILE_OK")
-  0)
+  "MEDIA_TILE_OK")
