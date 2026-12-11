@@ -84,7 +84,7 @@
 
   ;; Default strict limits: 64 MiB ZIP/XML cap, 256 sheets, 1,048,576 rows, 16,384 cols, 1M SST, 2M cells, 1M-cell range.
   (def xlsx-default-limits () -> XlsxLimits
-    (make-xlsxlimits 67108864 67108864 256 1048576 16384 1000000 2000000 128 1048576))
+    (make-xlsxlimits 67108864 67108864 256 1048576 16384 1000000 2000000 64 1048576))
 
   ;; Normalize caller limits into safe runtime ceilings so allocation cannot hit runtime string or vector traps.
   (def xlsx-clamp-limits ((lim XlsxLimits)) -> XlsxLimits
@@ -96,7 +96,7 @@
       (clamp-lim (xlsxlimits-max-cols lim) 16384)
       (clamp-lim (xlsxlimits-max-shared-strings lim) 4000000)
       (clamp-lim (xlsxlimits-max-cells lim) 4000000)
-      (clamp-lim (xlsxlimits-max-formula-depth lim) 512)
+      (clamp-lim (xlsxlimits-max-formula-depth lim) 64)
       (clamp-lim (xlsxlimits-max-range-cells lim) 2000000)))
 
   ;; ---------------------------------------------------------------------------

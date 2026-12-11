@@ -373,7 +373,56 @@
       (chk "XML-cdata-eol-norm" cdata-ok)
       (chk "XML-valid-control" valid-ok))))
 
-;; Run a single regression group by tag ("c1", "c2", "h1".."h5", "m2".."m5", "m7", "xml") for targeted verification.
+;; Wildcard linear-time / visit-budget DoS protection and Wasm32-safe formula nesting depth ceiling.
+(def- test-sec-wc-depth ((tscale i64)) -> bool (!io !try)
+  (let* ((hay (rep-str "a" 50000))
+         (pat-star (cat "*" (rep-str "a" 25000) "b"))
+         (pat-q (cat "*" (rep-str "a?" 10000) "b"))
+         (sh (xw/xlsx-make-sheet "S1"
+               (vec (xw/xlsx-str-cell 1 1 hay)
+                    (xw/xlsx-str-cell 1 2 pat-star)
+                    (xw/xlsx-str-cell 1 3 pat-q)
+                    (xw/xlsx-str-cell 2 1 "a*b")
+                    (xw/xlsx-str-cell 2 2 "a~*b")
+                    (xw/xlsx-str-cell 2 3 "a~")
+                    (xw/xlsx-num-cell 1 4 7.0))
+               nil))
+         (wb (match (xw/xlsx-make-workbook (list sh)) ((r/Ok w) w) ((r/Err _) (error "wb"))))
+         (t0 (sys-time-ns))
+         (r-star (xf/xlsx-eval-formula wb "S1" "=COUNTIF(A1,B1)"))
+         (ms-star (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (r-sum (xf/xlsx-eval-formula wb "S1" "=SUMIF(A1,B1,D1)"))
+         (r-q (xf/xlsx-eval-formula wb "S1" "=COUNTIF(A1,C1)"))
+         (lim512 (xt/make-xlsxlimits 67108864 67108864 256 1048576 16384 1000000 2000000 512 1048576))
+         (f-sum64 (cat "=" (rep-str "SUM(" 64) "1" (rep-str ")" 64)))
+         (f-par64 (cat "=" (rep-str "(" 64) "1" (rep-str ")" 64)))
+         (f-par65 (cat "=" (rep-str "(" 65) "1" (rep-str ")" 65)))
+         (f-sum500 (cat "=" (rep-str "SUM(" 500) "1" (rep-str ")" 500)))
+         (ok-star (match r-star ((r/Ok v) (xt/xlsx-cell-val-equal? v (xt/XNum 0.0))) (_ nil)))
+         (ok-sum (match r-sum ((r/Ok v) (xt/xlsx-cell-val-equal? v (xt/XNum 0.0))) (_ nil)))
+         (ok-q (r/err-p r-q))
+         (ok-s64 (match (xf/xlsx-eval-formula-with wb "S1" f-sum64 lim512)
+                   ((r/Ok v) (xt/xlsx-cell-val-equal? v (xt/XNum 1.0)))
+                   (_ nil)))
+         (ok-p64 (match (xf/xlsx-eval-formula-with wb "S1" f-par64 lim512)
+                   ((r/Ok v) (xt/xlsx-cell-val-equal? v (xt/XNum 1.0)))
+                   (_ nil)))
+         (ok-p65 (r/err-p (xf/xlsx-eval-formula-with wb "S1" f-par65 lim512)))
+         (ok-s500 (r/err-p (xf/xlsx-eval-formula-with wb "S1" f-sum500 lim512))))
+    (and
+      (chk "SEC-wc-star-50k-result" ok-star)
+      (chk "SEC-wc-star-50k-fast" (fx< ms-star (fx* 250 tscale)))
+      (chk "SEC-wc-sumif-50k" ok-sum)
+      (chk "SEC-wc-qmark-budget" ok-q)
+      (chk "SEC-wc-tilde-esc" (fval-ok? wb "S1" "=COUNTIF(A2:C2,\"a~*b\")" (xt/XNum 1.0)))
+      (chk "SEC-wc-tilde-double-star" (fval-ok? wb "S1" "=COUNTIF(A2:C2,\"a~~*\")" (xt/XNum 2.0)))
+      (chk "SEC-wc-tilde-trail" (fval-ok? wb "S1" "=COUNTIF(A2:C2,\"a~\")" (xt/XNum 1.0)))
+      (chk "SEC-depth-sum-64" ok-s64)
+      (chk "SEC-depth-paren-64" ok-p64)
+      (chk "SEC-depth-paren-65-capped" ok-p65)
+      (chk "SEC-depth-sum-500-capped" ok-s500))))
+
+;; Run a single regression group by tag ("c1", "c2", "h1".."h5", "m2".."m5", "m7", "xml", "sec") for targeted verification.
 (def run-case ((tag str)) -> str (!io !try)
   (let ((ok (cond
               ((equal tag "c1") (test-c1)) ((equal tag "c2") (test-c2))
@@ -383,16 +432,17 @@
               ((equal tag "m3") (test-m3)) ((equal tag "m4") (test-m4))
               ((equal tag "m5") (test-m5)) ((equal tag "m7") (test-m7))
               ((equal tag "xml") (test-xml-stream))
+              ((equal tag "sec") (test-sec-wc-depth 1))
               (t (error (cat "unknown tag: " tag))))))
     (if ok (cat "PASS:" tag) (error (cat "FAIL:" tag)))))
 
-;; Run all 13 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
+;; Run all 14 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
 (def- run-all ((tscale i64)) -> str (!io !try)
   (let* ((r1 (test-c1)) (r2 (test-c2)) (r3 (test-h1)) (r4 (test-h2 tscale))
          (r5 (test-h3)) (r6 (test-h4)) (r7 (test-h5 tscale)) (r8 (test-m2))
          (r9 (test-m3)) (r10 (test-m4)) (r11 (test-m5)) (r12 (test-m7))
-         (r13 (test-xml-stream)))
-    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13)
+         (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale)))
+    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14)
       "ALL_TESTS_PASSED"
       (error "REGRESSION_SUITE_FAILED"))))
 

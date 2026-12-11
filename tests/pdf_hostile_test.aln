@@ -331,6 +331,38 @@
                  (let ((sc (rd/page-link-uris-scan d (at ps 0) max-v max-l (rd/linkuriscan-empty))))
                    (cat "OK " (str (length (rd/linkuriscan-uris sc))) "/" (str (rd/linkuriscan-used sc)))))))))
 
+;; Builds fanout XObject entries pointing to target-id inside a Form XObject's /XObject dictionary.
+(def- form-dag-refs ((k i64) (fanout i64) (target-id i64) (acc str)) -> str
+  (if (fx>= k fanout) acc (form-dag-refs (fx+ k 1) fanout target-id (cat acc " /X" (str k) " " (str target-id) " 0 R"))))
+
+;; Builds an exponential Form XObject DAG (8 levels x 10 fanout -> 10^8 paths to 1 leaf image).
+(def- form-dag-objs ((lvl i64) (levels i64) (fanout i64) (acc (list str))) -> (list str)
+  (if (fx>= lvl levels)
+    (reverse (cons (stm "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray" "A") acc))
+    (let* ((next-id (fx+ 5 lvl))
+           (refs (form-dag-refs 0 fanout next-id "")))
+      (form-dag-objs (fx+ lvl 1) levels fanout
+                     (cons (stm (cat "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject <<" refs " >> >>") "") acc)))))
+
+;; A 2.5 KB PDF whose page references an 8-level 10-way Form XObject DAG (10^8 paths without a visit cap).
+(def- form-dag-doc () -> str
+  (raw-doc (append (list "<< /Type /Catalog /Pages 2 0 R >>"
+                         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+                         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F0 4 0 R >> >> >>")
+                   (form-dag-objs 0 8 10 nil))
+           ""))
+
+;; Opens s, runs page-images on page 0, and verifies the image list stays bounded by the per-page visit cap.
+(def- images-cap-check ((s str) (lim po/Limits)) -> str
+  (match (rd/open-limited s lim)
+    ((r/Err e) e)
+    ((r/Ok d)
+     (match (rd/pages d)
+       ((r/Err e) e)
+       ((r/Ok ps)
+        (let ((n (length (rd/page-images d (at ps 0)))))
+          (if (fx<= n 1000) "OK bounded" (cat "UNBOUNDED " (str n)))))))))
+
 ;; A FlateDecode stream with absurd predictor parameters.
 (def- bad-predictor () -> str
   (doc-with-content (stm "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 99999999999 /Colors 16 >>" (pf/flate-encode "BT ET" 6))))
@@ -546,7 +578,7 @@
   (let ((cp (cyclic-prev)) (ck (cyclic-kids)) (co (cyclic-objstm)) (dc (deep-catalog)) (fb (flate-bomb)) (hl (huge-length))
         (hx (huge-xref)) (bo (bad-offsets)) (rc (ref-chain)) (fc (form-cycle)) (ca (cmap-abuse)) (oi (open-inline)) (bp (bad-predictor))
         (cdest (cyclic-dest)) (bfb (bfchar-bomb)) (bft (bfchar-total)) (bfr (bfrange-bomb)) (famp (form-amplify)) (ovl (objstm-overlap)) (kb (kids-bomb))
-        (fsb (filter-stream-bomb)) (dsb (diff-stream-bomb))
+        (fsb (filter-stream-bomb)) (dsb (diff-stream-bomb)) (fdag (form-dag-doc))
         (big-cmap (cat "1 beginbfrange <0000> <FFFF> [" (rep "<0041>" 105000) "] endbfrange"))
         (deep (rep "[" 1000000)) (lim (tight)))
     (list (check "cyclic /Prev (strict)" "pdf: cyclic /Prev chain" (lambda () -> str (strict-err cp lim)) b)
@@ -620,7 +652,9 @@
           (check "/Differences array referencing large stream skips stream payload copies" "OK 1"
                  (lambda () -> str (full-read dsb lim)) b)
           (check "oversized bfrange destination array caps at 100000 entries" "OK 100000"
-                 (lambda () -> str (cat "OK " (str (len (tx/parse-cmap big-cmap))))) (fx* b 20)))))
+                 (lambda () -> str (cat "OK " (str (len (tx/parse-cmap big-cmap))))) (fx* b 20))
+          (check "8-level 10-way Form XObject DAG caps page-images visits" "OK bounded"
+                 (lambda () -> str (images-cap-check fdag lim)) (fx* b 4)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Writer output cap and truncation sweep
