@@ -762,6 +762,40 @@ export function runProductionMailboxCheck(wasmBytes) {
     throw new Error('Trap scrub / dsp_error / init_wasm rejection check failed');
   }
 
+  // Isolated per-view scrub test: even when inView & outViews[0] throw (e.g. detached views),
+  // full linear memory AND remaining output views must still be scrubbed and retire_ack posted.
+  const isoCtrl = new DesktopAdspMeterController({ epoch: 11, benchExhaustive: false });
+  isoCtrl.attachWasm(wasmBytes, 48000);
+  const isoMemBuf = isoCtrl.wasm.ex.memory.buffer;
+  isoCtrl.processQuantum(fixture.subarray(0, QUANTUM), null, 0, () => {});
+  const extraOutBuf = new Float32Array(QUANTUM).fill(0.75);
+  isoCtrl.wasm.inView = {
+    fill() {
+      throw new TypeError('detached_in_view');
+    },
+  };
+  isoCtrl.wasm.outViews = [
+    {
+      fill() {
+        throw new TypeError('detached_out_view_0');
+      },
+    },
+    extraOutBuf,
+  ];
+  let isoRetireOk = false;
+  isoCtrl.onMessage({ type: 'retire', epoch: 11 }, (m) => {
+    if (m.type === 'retire_ack') {
+      const memZero = new Uint8Array(isoMemBuf).every((b) => b === 0);
+      const out1Zero = extraOutBuf.every((v) => v === 0);
+      isoRetireOk = memZero && out1Zero && isoCtrl.wasm === null;
+    }
+  });
+  const retiredOut = [new Float32Array(QUANTUM).fill(0.5)];
+  const retiredRet = isoCtrl.processQuantum(fixture.subarray(0, QUANTUM), retiredOut, 0, () => {});
+  if (!isoRetireOk || retiredRet !== false || !retiredOut[0].every((v) => v === 0)) {
+    throw new Error('Isolated detached-view scrub or retired output zeroing failed');
+  }
+
   return { zeroImports: true, maxInFlightUnderStall: 1, coalescedDrops: ctrl.coalescedDrops };
 }
 
@@ -860,23 +894,108 @@ async function tryImportPlaywright() {
   return null;
 }
 
+export function validateChromiumPins(opts, env = process.env) {
+  const pinnedSha = opts.pinChromiumSha256 !== null && opts.pinChromiumSha256 !== undefined
+    ? opts.pinChromiumSha256
+    : (env.PINNED_CHROMIUM_SHA256 || null);
+  const pinnedVer = opts.pinChromiumVersion !== null && opts.pinChromiumVersion !== undefined
+    ? opts.pinChromiumVersion
+    : (env.PINNED_CHROMIUM_VERSION || null);
+
+  if (pinnedSha !== null && !/^[0-9a-f]{64}$/i.test(pinnedSha)) {
+    throw new Error(`Invalid Chromium SHA-256 pin (expected 64 hex chars): ${pinnedSha}`);
+  }
+  if (pinnedVer !== null && !/^\d+(\.\d+){0,3}$/.test(pinnedVer)) {
+    throw new Error(`Invalid Chromium version pin (expected N[.N[.N[.N]]]): ${pinnedVer}`);
+  }
+  if (opts.requireBrowser && !pinnedSha) {
+    throw new Error('--require-browser requires a 64-hex Chromium pin via --pin-chromium-sha256 or PINNED_CHROMIUM_SHA256');
+  }
+  if (opts.requireBrowser && !pinnedVer) {
+    throw new Error('--require-browser requires a Chromium version pin via --pin-chromium-version or PINNED_CHROMIUM_VERSION');
+  }
+  return { pinnedSha: pinnedSha ? pinnedSha.toLowerCase() : null, pinnedVer };
+}
+
+export function checkChromiumVersion(browserVersion, pinnedVer) {
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(browserVersion)) {
+    throw new Error(`Unexpected Chromium browser.version() format: ${browserVersion}`);
+  }
+  if (pinnedVer && !(browserVersion === pinnedVer || browserVersion.startsWith(`${pinnedVer}.`))) {
+    throw new Error(`Chromium version mismatch: got=${browserVersion} expected=${pinnedVer}`);
+  }
+}
+
+export function runPinAndCliSelfTests() {
+  const dummySha = 'a'.repeat(64);
+  const expectThrows = (label, fn) => {
+    let threw = false;
+    try {
+      fn();
+    } catch (_err) {
+      threw = true;
+    }
+    if (!threw) throw new Error(`Expected failure did not throw: ${label}`);
+  };
+
+  expectThrows('unknown flag typo', () => parseArgs(['node', 'bench', '--require-brower']));
+  expectThrows('missing --pin-chromium-sha256 value', () => parseArgs(['node', 'bench', '--pin-chromium-sha256']));
+  expectThrows('flag swallowed as value', () => parseArgs(['node', 'bench', '--pin-chromium-sha256', '--require-browser']));
+  expectThrows('empty --pin-chromium-sha256', () => parseArgs(['node', 'bench', '--pin-chromium-sha256', '']));
+  expectThrows('empty --pin-chromium-version=', () => parseArgs(['node', 'bench', '--pin-chromium-version=']));
+  expectThrows('positional arg', () => parseArgs(['node', 'bench', 'unexpected']));
+
+  const parsedEq = parseArgs([
+    'node',
+    'bench',
+    '--require-browser',
+    `--pin-chromium-sha256=${dummySha.toUpperCase()}`,
+    '--pin-chromium-version=130.0',
+  ]);
+  if (!parsedEq.requireBrowser || parsedEq.pinChromiumSha256 !== dummySha.toUpperCase() || parsedEq.pinChromiumVersion !== '130.0') {
+    throw new Error(`parseArgs --flag=value failed: ${JSON.stringify(parsedEq)}`);
+  }
+
+  expectThrows('requireBrowser missing sha256', () =>
+    validateChromiumPins({ requireBrowser: true, pinChromiumSha256: null, pinChromiumVersion: '130' }, {}),
+  );
+  expectThrows('requireBrowser missing version', () =>
+    validateChromiumPins({ requireBrowser: true, pinChromiumSha256: dummySha, pinChromiumVersion: null }, {}),
+  );
+  expectThrows('malformed sha256 without requireBrowser', () =>
+    validateChromiumPins({ requireBrowser: false, pinChromiumSha256: 'not-hex', pinChromiumVersion: null }, {}),
+  );
+  expectThrows('malformed version without requireBrowser', () =>
+    validateChromiumPins({ requireBrowser: false, pinChromiumSha256: null, pinChromiumVersion: '130.0.' }, {}),
+  );
+  const okPins = validateChromiumPins(parsedEq, {});
+  if (okPins.pinnedSha !== dummySha || okPins.pinnedVer !== '130.0') {
+    throw new Error(`validateChromiumPins normalized output mismatch: ${JSON.stringify(okPins)}`);
+  }
+  checkChromiumVersion('130.0.6723.58', '130.0');
+  expectThrows('version prefix boundary 130 vs 1300', () => checkChromiumVersion('1300.0.0.0', '130'));
+  expectThrows('bad browser.version format', () => checkChromiumVersion('130.0.0', '130'));
+}
+
 async function runBrowserMetrics2And3(wasmBytes, opts) {
+  const { pinnedSha, pinnedVer } = validateChromiumPins(opts);
   const chromium = await tryImportPlaywright();
   if (!chromium) {
     return { status: 'skipped', reason: 'Playwright Chromium package not installed' };
   }
 
-  const execPath = process.env.PLAYWRIGHT_CHROMIUM_BIN || chromium.executablePath();
-  if (!execPath || !fs.existsSync(execPath)) {
-    return { status: 'skipped', reason: `Chromium executable not found: ${execPath || '(none)'}` };
+  const rawExecPath = process.env.PLAYWRIGHT_CHROMIUM_BIN || chromium.executablePath();
+  if (!rawExecPath || !fs.existsSync(rawExecPath)) {
+    return { status: 'skipped', reason: `Chromium executable not found: ${rawExecPath || '(none)'}` };
+  }
+  const execPath = fs.realpathSync(rawExecPath);
+  const statBefore = fs.statSync(execPath);
+  if (!statBefore.isFile()) {
+    throw new Error(`Chromium executable is not a regular file: ${execPath}`);
   }
 
   const execSha256 = sha256Hex(fs.readFileSync(execPath));
-  const pinnedSha = opts.pinChromiumSha256 || process.env.PINNED_CHROMIUM_SHA256 || null;
-  if (opts.requireBrowser && (!pinnedSha || !/^[0-9a-f]{64}$/i.test(pinnedSha))) {
-    throw new Error('--require-browser requires a 64-hex Chromium pin via --pin-chromium-sha256 or PINNED_CHROMIUM_SHA256');
-  }
-  if (pinnedSha && execSha256 !== pinnedSha.toLowerCase()) {
+  if (pinnedSha && execSha256 !== pinnedSha) {
     throw new Error(`Chromium executable SHA-256 mismatch: got=${execSha256} expected=${pinnedSha}`);
   }
 
@@ -911,17 +1030,19 @@ async function runBrowserMetrics2And3(wasmBytes, opts) {
       headless: true,
       args: ['--autoplay-policy=no-user-gesture-required'],
     });
+    const statAfter = fs.statSync(execPath);
+    if (
+      !statAfter.isFile() ||
+      statAfter.dev !== statBefore.dev ||
+      statAfter.ino !== statBefore.ino ||
+      statAfter.size !== statBefore.size ||
+      statAfter.mtimeMs !== statBefore.mtimeMs ||
+      sha256Hex(fs.readFileSync(execPath)) !== execSha256
+    ) {
+      throw new Error(`Chromium executable modified during launch (TOCTOU): ${execPath}`);
+    }
     const browserVersion = browser.version();
-    if (!/^\d+\.\d+\.\d+\.\d+$/.test(browserVersion)) {
-      throw new Error(`Unexpected Chromium browser.version() format: ${browserVersion}`);
-    }
-    const pinnedVer = opts.pinChromiumVersion || process.env.PINNED_CHROMIUM_VERSION || null;
-    if (opts.requireBrowser && (!pinnedVer || !/^\d+(\.\d+){0,3}$/.test(pinnedVer))) {
-      throw new Error('--require-browser requires a Chromium version pin via --pin-chromium-version or PINNED_CHROMIUM_VERSION');
-    }
-    if (pinnedVer && !(browserVersion === pinnedVer || browserVersion.startsWith(`${pinnedVer}.`))) {
-      throw new Error(`Chromium version mismatch: got=${browserVersion} expected=${pinnedVer}`);
-    }
+    checkChromiumVersion(browserVersion, pinnedVer);
     const page = await browser.newPage();
     await page.goto(baseUrl, { waitUntil: 'load' });
 
@@ -1015,7 +1136,7 @@ async function runBrowserMetrics2And3(wasmBytes, opts) {
   }
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     wasm: null,
     selfTest: false,
@@ -1024,22 +1145,36 @@ function parseArgs(argv) {
     pinChromiumSha256: null,
     pinChromiumVersion: null,
   };
+  const takeVal = (flag, inlineVal, i) => {
+    const val = inlineVal !== null ? inlineVal : argv[i + 1];
+    if (val === undefined || val === '' || (inlineVal === null && val.startsWith('--'))) {
+      throw new Error(`${flag} requires a non-empty argument`);
+    }
+    return val;
+  };
   for (let i = 2; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--wasm') {
-      if (i + 1 >= argv.length) throw new Error('--wasm requires a path argument');
-      opts.wasm = argv[++i];
-    } else if (a === '--self-test') opts.selfTest = true;
-    else if (a === '--require-browser') opts.requireBrowser = true;
-    else if (a === '--out-json') {
-      if (i + 1 >= argv.length) throw new Error('--out-json requires a path argument');
-      opts.outJson = argv[++i];
-    } else if (a === '--pin-chromium-sha256') {
-      if (i + 1 >= argv.length) throw new Error('--pin-chromium-sha256 requires a 64-hex digest argument');
-      opts.pinChromiumSha256 = argv[++i];
-    } else if (a === '--pin-chromium-version') {
-      if (i + 1 >= argv.length) throw new Error('--pin-chromium-version requires a version string argument');
-      opts.pinChromiumVersion = argv[++i];
+    const raw = argv[i];
+    const eqIdx = raw.startsWith('--') ? raw.indexOf('=') : -1;
+    const flag = eqIdx >= 0 ? raw.slice(0, eqIdx) : raw;
+    const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : null;
+    if (flag === '--wasm') {
+      opts.wasm = takeVal(flag, inlineVal, i);
+      if (inlineVal === null) i++;
+    } else if (flag === '--self-test' && inlineVal === null) {
+      opts.selfTest = true;
+    } else if (flag === '--require-browser' && inlineVal === null) {
+      opts.requireBrowser = true;
+    } else if (flag === '--out-json') {
+      opts.outJson = takeVal(flag, inlineVal, i);
+      if (inlineVal === null) i++;
+    } else if (flag === '--pin-chromium-sha256') {
+      opts.pinChromiumSha256 = takeVal(flag, inlineVal, i);
+      if (inlineVal === null) i++;
+    } else if (flag === '--pin-chromium-version') {
+      opts.pinChromiumVersion = takeVal(flag, inlineVal, i);
+      if (inlineVal === null) i++;
+    } else {
+      throw new Error(`Unknown or malformed argument: ${raw}`);
     }
   }
   return opts;
@@ -1047,6 +1182,7 @@ function parseArgs(argv) {
 
 async function main() {
   const opts = parseArgs(process.argv);
+  validateChromiumPins(opts);
   const wasmPath =
     opts.wasm || path.join(REPO_ROOT, 'dist/alien-os-desktop/alien_audio_dsp.unshared.wasm');
   if (!fs.existsSync(wasmPath)) {
@@ -1061,6 +1197,7 @@ async function main() {
   const acoustic = verifyDspAcousticParity(wasmBytes);
   const resamp = verifyBrokerResampler();
   const prod = runProductionMailboxCheck(wasmBytes);
+  runPinAndCliSelfTests();
   const ctrl = runMetric3Controls(wasmBytes);
 
   console.log('[PASS] CANONICAL-DSP-PCM-V2-SEQ: 80/80 distinct Int16 blocks at 48 kHz & 44.1 kHz (ref[0]=11468)');
