@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7462,15 +7462,33 @@ function xaBeWasmInstsHasF64P(insts: unknown, i: unknown, n: unknown): unknown {
   }
 }
 
+/** True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`). */
+// local
+function xaBeWasmNumTyStrP(s: unknown): unknown {
+  return (
+    al_equal(s, "i64") ||
+    (
+      al_equal(s, "int") ||
+      (
+        al_equal(s, "integer") ||
+        (
+          al_equal(s, "f64") ||
+          (al_equal(s, "float") || (al_equal(s, "num") || (al_equal(s, "fix") || al_equal(s, "fixnum"))))
+        )
+      )
+    )
+  );
+}
+
 /** True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`). */
 // local
 function xaBeWasmNumTyP(t0: unknown): unknown {
   if (al_equal(t0, 1n)) {
     return true;
   } else if (stringp(t0)) {
-    return xaStrIn(stringDowncase(t0), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum");
+    return xaBeWasmNumTyStrP(stringDowncase(t0));
   } else if ((symbolp(t0) && (!(t0 === null)))) {
-    return xaStrIn(stringDowncase(al_str(t0)), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum");
+    return xaBeWasmNumTyStrP(stringDowncase(al_str(t0)));
   } else {
     return null;
   }
@@ -7735,6 +7753,18 @@ function xaBeWasmBlkNumGuard(insts: unknown, i: unknown, n: unknown, condNm: unk
   }
 }
 
+/** True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`). */
+// local
+function xaBeWasmFxCmpRtP(cn: unknown): unknown {
+  return (
+    al_equal(cn, "rt_b_fx_eq") ||
+    (
+      al_equal(cn, "rt_b_fx_lt") ||
+      (al_equal(cn, "rt_b_fx_gt") || (al_equal(cn, "rt_b_fx_le") || al_equal(cn, "rt_b_fx_ge")))
+    )
+  );
+}
+
 /** Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return. */
 // local
 function xaBeWasmBlkFxcallVar(insts: unknown, i: unknown, n: unknown): unknown {
@@ -7746,7 +7776,7 @@ function xaBeWasmBlkFxcallVar(insts: unknown, i: unknown, n: unknown): unknown {
     const args = xaAirInstArgs(ins);
     const cn = (al_equal(op, "call.rt") ? xaAirVCalleeName(args) : null);
     if (((!(cn === null)) &&
-      al_truthy(xaStrIn(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) &&
+      al_truthy(xaBeWasmFxCmpRtP(cn)) &&
       (xaListLen(args) >= 2n) &&
       al_eq(xaAirVOpTag(nth(1n, args)), sym("var")))) {
       return xaAirVOpArg1(nth(1n, args));
@@ -8105,7 +8135,7 @@ function xaBeWasmSpecF64Insts(insts: unknown, i: unknown, n: unknown, nm: unknow
     const cargs = ((cn === null) ? null : tail(args));
     const fgm1 = (
       ((!(cn === null)) &&
-        al_truthy(xaStrIn(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) &&
+        al_truthy(xaBeWasmFxCmpRtP(cn)) &&
         pairp(cargs) &&
         al_eq(xaAirVOpTag(head(cargs)), sym("var")))
         ? mapPut(((fgm === null) ? new Map() : fgm), xaAirVOpArg1(head(cargs)), true)

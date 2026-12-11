@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -8006,25 +8006,30 @@ fn xa_be_wasm_insts_has_f64_p(insts: Val, i: Val, n: Val) -> Val {
     }
 }
 
+/// True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+// local
+fn xa_be_wasm_num_ty_str_p(s: Val) -> Val {
+    (
+        (s == "i64") ||
+        (
+            (s == "int") ||
+            (
+                (s == "integer") ||
+                ((s == "f64") || ((s == "float") || ((s == "num") || ((s == "fix") || (s == "fixnum")))))
+            )
+        )
+    )
+}
+
 /// True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
 // local
 fn xa_be_wasm_num_ty_p(t0: Val) -> Val {
     if (t0 == 1) {
         true
     } else if stringp(t0) {
-        xa_str_in(string_downcase(t0), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum")
+        xa_be_wasm_num_ty_str_p(string_downcase(t0))
     } else if (symbolp(t0) && (!t0.is_none())) {
-        xa_str_in(
-            string_downcase(t0.to_string()),
-            "i64",
-            "int",
-            "integer",
-            "f64",
-            "float",
-            "num",
-            "fix",
-            "fixnum"
-        )
+        xa_be_wasm_num_ty_str_p(string_downcase(t0.to_string()))
     } else {
         None
     }
@@ -8296,6 +8301,18 @@ fn xa_be_wasm_blk_num_guard(insts: Val, i: Val, n: Val, cond_nm: Val, st0: Val, 
     }
 }
 
+/// True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
+// local
+fn xa_be_wasm_fx_cmp_rt_p(cn: Val) -> Val {
+    (
+        (cn == "rt_b_fx_eq") ||
+        (
+            (cn == "rt_b_fx_lt") ||
+            ((cn == "rt_b_fx_gt") || ((cn == "rt_b_fx_le") || (cn == "rt_b_fx_ge")))
+        )
+    )
+}
+
 /// Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
 // local
 fn xa_be_wasm_blk_fxcall_var(insts: Val, i: Val, n: Val) -> Val {
@@ -8307,7 +8324,7 @@ fn xa_be_wasm_blk_fxcall_var(insts: Val, i: Val, n: Val) -> Val {
         let args = xa_air_inst_args(ins);
         let cn = (if (op == "call.rt") { xa_air_v_callee_name(args) } else { None });
         if ((!cn.is_none()) &&
-            al_truthy(&(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge"))) &&
+            al_truthy(&(xa_be_wasm_fx_cmp_rt_p(cn))) &&
             (xa_list_len(args) >= 2) &&
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) {
             xa_air_v_op_arg1(nth(1, args))
@@ -8662,7 +8679,7 @@ fn xa_be_wasm_spec_f64_insts(insts: Val, i: Val, n: Val, nm: Val, fgm: Val, acc:
         let cn = (if (op == "call.rt") { xa_air_v_callee_name(args) } else { None });
         let cargs = (if cn.is_none() { None } else { tail(args) });
         let fgm1 = if ((!cn.is_none()) &&
-                al_truthy(&(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge"))) &&
+                al_truthy(&(xa_be_wasm_fx_cmp_rt_p(cn))) &&
                 pairp(cargs) &&
                 al_eq(xa_air_v_op_tag(head(cargs)), sym("var"))) {
             map_put((if fgm.is_none() { HashMap::new() } else { fgm }), xa_air_v_op_arg1(head(cargs)), true)

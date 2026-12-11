@@ -734,7 +734,7 @@ def xa_obj_coff_qs_routines_ir():
 # Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
 # and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
 def xa_obj_coff_init_program_ir_qs(cmod, top_fn, tc_r15_p):
-    qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
+    qmod0 = cons(None, cons(None, tail(tail(cmod))))
     sq = (
         None
         if al_truthy(xa_cmod_sandbox_p(qmod0))

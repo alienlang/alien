@@ -2202,7 +2202,7 @@ xa_be_a64_compile_jit(Forms, Symalist, Jitvbase) ->
     StrictTc = xa_cli_strict_types_p(),
     Mod0a = xa_cmod_new(),
     Mod0 = case (al_truthy(NoTc) orelse al_truthy(StrictTc)) of
-        true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
+        true -> xa_cmod_set_o2(Mod0a, [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
         false -> Mod0a
     end,
     Mod1r = xa_scan_top_loop_pre(Mforms, Mod0),
@@ -2266,7 +2266,10 @@ xa_be_a64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
         xa_cli_strict_types_direct_p()
     ),
     Mod0a = xa_cmod_new(),
-    Mod0 = xa_cmod_upd(Mod0a, ':pure', true, ':o2', [nil, nil, nil, Cf]),
+    Mod0 = xa_cmod_with_v(
+        Mod0a,
+        al_put(al_put(al_cdr(al_cdr(al_cdr(Mod0a))), 20, true), 21, [nil, nil, nil, Cf])
+    ),
     Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(Pforms, Mod0)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), true)),
     Mod1s = case al_truthy(Mscratch) of

@@ -3127,9 +3127,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto mod0a = xa_cmod_new();
   const auto mod0 = [&]() -> AlVal {
     if (al_truthy(no_tc) || al_truthy(strict_tc)) {
-      return xa_cmod_upd(
+      return xa_cmod_set_o2(
         mod0a,
-        al_sym(":o2"),
         al_list(nullptr, nullptr, nullptr, xa_cflags_with_tc(nullptr, no_tc, strict_tc))
       );
     } else {
@@ -3183,12 +3182,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xa_cli_strict_types_direct_p()
   );
   const auto mod0a = xa_cmod_new();
-  const auto mod0 = xa_cmod_upd(
+  const auto mod0 = xa_cmod_with_v(
     mod0a,
-    al_sym(":pure"),
-    true,
-    al_sym(":o2"),
-    al_list(nullptr, nullptr, nullptr, cf)
+    al_put(al_put(al_tail(al_tail(al_tail(mod0a))), int64_t{20}, true), int64_t{21}, al_list(nullptr, nullptr, nullptr, cf))
   );
   const auto mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0));
   const auto mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));

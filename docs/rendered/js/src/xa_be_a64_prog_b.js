@@ -1907,7 +1907,7 @@ function xaBeA64CompileJit(forms, symalist, jitvbase) {
   const mod0a = xaCmodNew();
   const mod0 = (
     (al_truthy(noTc) || al_truthy(strictTc))
-      ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
+      ? xaCmodSetO2(mod0a, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
   const mod1r = xaScanTopLoopPre(mforms, mod0);
@@ -1950,7 +1950,7 @@ function xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const cspec = xaSandboxCapsSpec(caps);
   const cf = xaCflagsWithTc([null, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP());
   const mod0a = xaCmodNew();
-  const mod0 = xaCmodUpd(mod0a, _pure, true, _o2, [null, null, null, cf]);
+  const mod0 = xaCmodWithV(mod0a, mapPut(mapPut(tail(tail(tail(mod0a))), 20n, true), 21n, [null, null, null, cf]));
   const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
   const mod1s = (al_truthy(mscratch) ? xaUmacScratchShake(mod1u, uforms, stdforms) : xaShakeMod(mod1u, null));

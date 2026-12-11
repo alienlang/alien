@@ -1867,7 +1867,7 @@ func xaBeA64CompileJit(_ forms: Any?, _ symalist: Any?, _ jitvbase: Any?) -> Any
     let noTc = xaCliNoTypecheckP()
     let strictTc = xaCliStrictTypesP()
     let mod0a = xaCmodNew()
-    let mod0 = ((noTc != nil || strictTc != nil) ? xaCmodUpd(mod0a, _o2, [nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)]) : mod0a)
+    let mod0 = ((noTc != nil || strictTc != nil) ? xaCmodSetO2(mod0a, [nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)]) : mod0a)
     let mod1r = xaScanTopLoopPre(mforms, mod0)
     let _ffi = xaFfiValidateMod(mod1r)
     let mod1 = xaRstlLowerCmod(mod1r)
@@ -1902,7 +1902,10 @@ func xaBeA64CompileJitSandbox(_ forms0: Any?, _ symalist: Any?, _ jitvbase: Any?
     let cspec = xaSandboxCapsSpec(caps)
     let cf = xaCflagsWithTc([nil, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
     let mod0a = xaCmodNew()
-    let mod0 = xaCmodUpd(mod0a, _pure, true, _o2, [nil, nil, nil, cf])
+    let mod0 = xaCmodWithV(
+        mod0a,
+        (mod0a.1.1.1.merging([20: true]) { _, new in new }).merging([21: [nil, nil, nil, cf]]) { _, new in new }
+    )
     let mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
     let mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
     let mod1s = (mscratch != nil ? xaUmacScratchShake(mod1u, uforms, stdforms) : xaShakeMod(mod1u, nil))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 58 fns, 0 structs | 36 effectful]
+% [Alien pure view (erlang) | 61 fns, 0 structs | 36 effectful]
 % effects: sys-exec=21
 -module(alien_mod).
 -export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
@@ -7,19 +7,64 @@
 %% 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
 %% 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 %% 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
+%% Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
+% local
+% -spec xal_hex_encode_loop(string(), integer(), integer(), xal_strlist()) -> string().
+xal_hex_encode_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            B = al_at(S, I),
+            xal_hex_encode_loop(
+                S,
+                al_wrap((I + 1)),
+                N,
+                [xalj_hex_nibble((B band 15)) | al_cons(xalj_hex_nibble(((B bsr 4) band 15)), Acc)]
+            )
+    end.
+
+%% Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+% local
+% -spec xal_tc_set_prefix(string(), string()) -> string().
+xal_tc_set_prefix(Cur, Pfx) ->
+    P = string_find(Cur, "+", 0),
+    case (P < 0) of
+        true -> Pfx;
+        false -> (Pfx ++ al_sub(Cur, P, al_len(Cur)))
+    end.
+
+%% Return the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+% local
+% -spec xal_tc_get_prefix(string()) -> string().
+xal_tc_get_prefix(Cur) ->
+    P = string_find(Cur, "+", 0),
+    case (P < 0) of
+        true -> Cur;
+        false -> al_sub(Cur, 0, P)
+    end.
+
 %% Construct the default CLI options vector expected by xal-parse-cli.
 % local
 % -spec xal_default_cli_opts() -> list().
 xal_default_cli_opts() ->
     al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", "", ""]).
 
-%% Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
+%% Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 % -spec xal_parse_cli(xal_strlist(), list()) -> any().
 xal_parse_cli(Args, Opts) ->
     case (al_len(Opts) < 11) of
         true -> {values, nil, "Internal error: xal-parse-cli requires an 11-slot options vector"};
         false -> case (Args =:= nil orelse Args =:= []) of
-            true -> {values, Opts, nil};
+            true -> Tcm = al_at(Opts, 9),
+            Tgt = al_at(Opts, 8),
+            case ((string_find(Tcm, "+dmap:", 0) >= 0) andalso (string_find(Tcm, "+dbg", 0) < 0)) of
+                true -> {values, nil, "CLI error: --debug-prefix-map requires -g"};
+                false -> case ((string_find(Tcm, "+dbg", 0) >= 0) andalso
+                    (not ((Tgt =:= "x86_64-linux") orelse (Tgt =:= "aarch64-linux")))) of
+                    true -> {values, nil, ("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " ++ Tgt)};
+                    false -> {values, Opts, nil}
+                end
+            end;
             false -> Flag = al_car(Args),
             Rem = al_cdr(Args),
             case ((Flag =:= "--help") orelse (Flag =:= "-h")) of
@@ -88,66 +133,91 @@ xal_parse_cli(Args, Opts) ->
                                                             )
                                                     end;
                                                     false -> case (Flag =:= "--strict-types") of
-                                                        true -> case (al_at(Opts, 9) =:= "notc") of
+                                                        true -> case (xal_tc_get_prefix(al_at(Opts, 9)) =:= "notc") of
                                                             true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
-                                                            false -> xal_parse_cli(Rem, al_put(Opts, 9, "strict"))
+                                                            false -> xal_parse_cli(Rem, al_put(Opts, 9, xal_tc_set_prefix(al_at(Opts, 9), "strict")))
                                                         end;
                                                         false -> case (Flag =:= "--no-typecheck") of
-                                                            true -> case (al_at(Opts, 9) =:= "strict") of
+                                                            true -> case (xal_tc_get_prefix(al_at(Opts, 9)) =:= "strict") of
                                                                 true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
-                                                                false -> xal_parse_cli(Rem, al_put(Opts, 9, "notc"))
+                                                                false -> xal_parse_cli(Rem, al_put(Opts, 9, xal_tc_set_prefix(al_at(Opts, 9), "notc")))
                                                             end;
-                                                            false -> case (Flag =:= "--manifest") of
-                                                                true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                    true -> {values, nil, "Missing value for --manifest"};
-                                                                    false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 0, al_car(Rem)))
-                                                                end;
-                                                                false -> case ((Flag =:= "--out-elf") orelse (Flag =:= "--out")) of
+                                                            false -> case ((Flag =:= "-g") orelse (Flag =:= "--debug-info")) of
+                                                                true -> Cur = al_at(Opts, 9),
+                                                                xal_parse_cli(
+                                                                    Rem,
+                                                                    al_put(Opts, 9, case (string_find(Cur, "+dbg", 0) >= 0) of
+                                                                        true -> Cur;
+                                                                        false -> (Cur ++ "+dbg")
+                                                                    end)
+                                                                );
+                                                                false -> case (Flag =:= "--debug-prefix-map") of
                                                                     true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                        true -> {values, nil, ("Missing value for " ++ Flag)};
-                                                                        false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 1, al_car(Rem)))
+                                                                        true -> {values, nil, "Missing value for --debug-prefix-map"};
+                                                                        false ->
+                                                                            V = al_car(Rem),
+                                                                            case (string_find(V, "=", 0) =< 0) of
+                                                                                true -> {values, nil, ("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " ++ V)};
+                                                                                false ->
+                                                                                    xal_parse_cli(
+                                                                                        al_cdr(Rem),
+                                                                                        al_put(Opts, 9, (al_at(Opts, 9) ++ "+dmap:" ++ xal_hex_encode_loop(V, 0, al_len(V), nil)))
+                                                                                    )
+                                                                            end
                                                                     end;
-                                                                    false -> case (Flag =:= "--compiler") of
+                                                                    false -> case (Flag =:= "--manifest") of
                                                                         true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                            true -> {values, nil, "Missing value for --compiler"};
-                                                                            false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 2, al_car(Rem)))
+                                                                            true -> {values, nil, "Missing value for --manifest"};
+                                                                            false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 0, al_car(Rem)))
                                                                         end;
-                                                                        false -> case (Flag =:= "--cache-dir") of
+                                                                        false -> case ((Flag =:= "--out-elf") orelse (Flag =:= "--out")) of
                                                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                true -> {values, nil, "Missing value for --cache-dir"};
-                                                                                false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 3, al_car(Rem)))
+                                                                                true -> {values, nil, ("Missing value for " ++ Flag)};
+                                                                                false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 1, al_car(Rem)))
                                                                             end;
-                                                                            false -> case (Flag =:= "--target") of
+                                                                            false -> case (Flag =:= "--compiler") of
                                                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                    true -> {values, nil, "Missing value for --target"};
-                                                                                    false ->
-                                                                                        Ntgt = xal_norm_target(al_car(Rem)),
-                                                                                        case al_truthy(Ntgt) of
-                                                                                            true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
-                                                                                            false -> {values, nil, ("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " ++ al_car(Rem))}
-                                                                                        end
+                                                                                    true -> {values, nil, "Missing value for --compiler"};
+                                                                                    false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 2, al_car(Rem)))
                                                                                 end;
-                                                                                false -> case (Flag =:= "--workers") of
+                                                                                false -> case (Flag =:= "--cache-dir") of
                                                                                     true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                        true -> {values, nil, "Missing value for --workers"};
-                                                                                        false ->
-                                                                                            {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                                                            case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
-                                                                                                true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
-                                                                                                false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
-                                                                                            end
+                                                                                        true -> {values, nil, "Missing value for --cache-dir"};
+                                                                                        false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 3, al_car(Rem)))
                                                                                     end;
-                                                                                    false -> case (Flag =:= "--bss-size") of
+                                                                                    false -> case (Flag =:= "--target") of
                                                                                         true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                            true -> {values, nil, "Missing value for --bss-size"};
+                                                                                            true -> {values, nil, "Missing value for --target"};
                                                                                             false ->
-                                                                                                {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                                                                case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
-                                                                                                    true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
-                                                                                                    false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
+                                                                                                Ntgt = xal_norm_target(al_car(Rem)),
+                                                                                                case al_truthy(Ntgt) of
+                                                                                                    true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
+                                                                                                    false -> {values, nil, ("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " ++ al_car(Rem))}
                                                                                                 end
                                                                                         end;
-                                                                                        false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                                                        false -> case (Flag =:= "--workers") of
+                                                                                            true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                                                true -> {values, nil, "Missing value for --workers"};
+                                                                                                false ->
+                                                                                                    {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                                    case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
+                                                                                                        true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
+                                                                                                        false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
+                                                                                                    end
+                                                                                            end;
+                                                                                            false -> case (Flag =:= "--bss-size") of
+                                                                                                true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                                                    true -> {values, nil, "Missing value for --bss-size"};
+                                                                                                    false ->
+                                                                                                        {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                                        case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
+                                                                                                            true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
+                                                                                                            false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
+                                                                                                        end
+                                                                                                end;
+                                                                                                false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -339,14 +409,65 @@ xal_ext_summary_target_p(Tgt) ->
         (Tgt =:= "aarch64-apple-ios-sim") orelse
         (Tgt =:= "x86_64-pc-windows-msvc")).
 
-%% Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
+%% Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux).
 % !caps: !io
 % -spec xal_print_build_json(list()) -> any().
 xal_print_build_json(St) ->
     Tgt = al_vec_get_or(St, 25, ""),
-    case al_truthy(xal_ext_summary_target_p(Tgt)) of
-        true ->
-            print(
+    case (Tgt =:= "linux-dbg-elf") of
+        true -> print(
+            bytes_concat(
+                [
+                    "{\n",
+                    "  \"target\": ",
+                    xal_json_str(al_vec_get_or(St, 26, "")),
+                    ",\n",
+                    "  \"cache_mode\": \"whole_program_dbg_elf\",\n",
+                    "  \"out_elf\": ",
+                    xal_json_str(al_at(St, 0)),
+                    ",\n",
+                    "  \"manifest\": ",
+                    xal_json_str(al_at(St, 1)),
+                    ",\n",
+                    "  \"compiler\": ",
+                    xal_json_str(al_at(St, 2)),
+                    ",\n",
+                    "  \"cache_dir\": ",
+                    xal_json_str(al_at(St, 3)),
+                    ",\n",
+                    "  \"total_modules\": ",
+                    al_str(al_at(St, 4)),
+                    ",\n",
+                    "  \"elf_hit\": ",
+                    xal_json_bool(al_at(St, 11)),
+                    ",\n",
+                    "  \"hits\": ",
+                    al_str(al_at(St, 7)),
+                    ",\n",
+                    "  \"misses\": ",
+                    al_str(al_at(St, 8)),
+                    ",\n",
+                    "  \"scan_ms\": ",
+                    xal_fmt_ms10(al_at(St, 13)),
+                    ",\n",
+                    "  \"compile_ms\": ",
+                    xal_fmt_ms10(al_at(St, 14)),
+                    ",\n",
+                    "  \"link_ms\": ",
+                    xal_fmt_ms10(al_at(St, 16)),
+                    ",\n",
+                    "  \"total_ms\": ",
+                    xal_fmt_ms10(al_at(St, 17)),
+                    ",\n",
+                    "  \"elf_bytes\": ",
+                    al_str(al_at(St, 18)),
+                    "\n",
+                    "}"
+                ]
+            )
+        );
+        false -> case al_truthy(xal_ext_summary_target_p(Tgt)) of
+            true -> print(
                 bytes_concat(
                     [
                         "{\n",
@@ -402,8 +523,7 @@ xal_print_build_json(St) ->
                     ]
                 )
             );
-        false ->
-            print(
+            false -> print(
                 bytes_concat(
                     [
                         "{\n",
@@ -486,15 +606,43 @@ xal_print_build_json(St) ->
                     ]
                 )
             )
+        end
     end.
 
 %% Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 % !caps: !io
 % -spec xal_print_build_text(list()) -> any().
 xal_print_build_text(St) ->
-    case al_truthy(xal_ext_summary_target_p(al_vec_get_or(St, 25, ""))) of
-        true ->
-            print(
+    Tgt = al_vec_get_or(St, 25, ""),
+    case (Tgt =:= "linux-dbg-elf") of
+        true -> print(
+            bytes_concat(
+                [
+                    "Built ",
+                    al_at(St, 0),
+                    " (",
+                    al_str(al_at(St, 18)),
+                    " B, ",
+                    al_str(al_at(St, 4)),
+                    " modules, whole-program -g ELF cache ",
+                    case al_truthy(al_at(St, 11)) of
+                        true -> "hit";
+                        false -> "miss"
+                    end,
+                    ") in ",
+                    xal_fmt_ms10(al_at(St, 17)),
+                    " ms (scan=",
+                    xal_fmt_ms10(al_at(St, 13)),
+                    ", compile=",
+                    xal_fmt_ms10(al_at(St, 14)),
+                    ", link=",
+                    xal_fmt_ms10(al_at(St, 16)),
+                    ")"
+                ]
+            )
+        );
+        false -> case al_truthy(xal_ext_summary_target_p(Tgt)) of
+            true -> print(
                 bytes_concat(
                     [
                         "Built ",
@@ -524,8 +672,7 @@ xal_print_build_text(St) ->
                     ]
                 )
             );
-        false ->
-            print(
+            false -> print(
                 bytes_concat(
                     [
                         "Built ",
@@ -552,6 +699,7 @@ xal_print_build_text(St) ->
                     ]
                 )
             )
+        end
     end.
 
 %% Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.

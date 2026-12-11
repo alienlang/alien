@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 202 fns, 0 structs | 84 effectful]
+// [Alien pure view (ts) | 204 fns, 0 structs | 85 effectful]
 // effects: sys-exec=15
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -97,6 +97,8 @@ function xacEmitBuildOkSized(opts: XacOpts, binPath: string, backend: string, er
         ? (",\"target\":" + xacJsonStr((opts.get("target") ?? null)))
         : ""
     );
+    const wjson = (opts.get("warn-json") ?? null);
+    const warnFld = (stringp(wjson) ? (",\"warnings\":" + wjson) : "");
     return print(
       bytesConcat(
         [
@@ -107,6 +109,7 @@ function xacEmitBuildOkSized(opts: XacOpts, binPath: string, backend: string, er
           ",\"backend\":",
           xacJsonStr(backend),
           tgtJson,
+          warnFld,
           ",\"ms\":",
           ms,
           "}"
@@ -803,6 +806,16 @@ export function xacEmitBuildFail(opts: XacOpts, out: string, err: string, rc: bi
   }
 }
 
+/** Push repeatable `--debug-prefix-map <val>` flags onto a reversed argv list. */
+// local
+function xacPushDebugPrefixMaps(maps: XacStrlist, rev: XacStrlist): XacStrlist {
+  if ((maps === null)) {
+    return rev;
+  } else {
+    return xacPushDebugPrefixMaps(tail(maps), cons(head(maps), cons("--debug-prefix-map", rev)));
+  }
+}
+
 /** Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files. */
 /** @caps (!io !fs !exec !try) */
 export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
@@ -860,7 +873,10 @@ export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, bi
                 const lseF = (al_truthy(xacA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
                 const dpF = (al_truthy(xacA64TargetP(opts)) ? xacA64DotprodFlag(opts) : null);
                 const r9 = ((lseF === null) ? r8 : cons(lseF, r8));
-                const cmd = reverse(((dpF === null) ? r9 : cons(dpF, r9)));
+                const r9b = ((dpF === null) ? r9 : cons(dpF, r9));
+                const r10 = xacPushOptFlag(r9b, "-g", (opts.get("debug-info") ?? null));
+                const r11 = xacPushDebugPrefixMaps(reverse((opts.get("debug-prefix-map-rev") ?? null)), r10);
+                const cmd = reverse(r11);
                 const ex = sysExec(cmd, "");
                 const rc = nth(0n, ex);
                 const out = nth(1n, ex);
@@ -1025,8 +1041,10 @@ export function xacDebugInfoErr(opts: XacOpts): unknown {
     ((!((opts.get("link-exe") ?? null) === null)) ||
       (!((opts.get("link-shared") ?? null) === null))))) {
     return ("-g is not supported with " + ((!((opts.get("link-shared") ?? null) === null)) ? "--link-shared" : "--link-exe") + " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
-  } else if ((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null)))) {
-    return "-g is not supported with --xao-cache or --auto-xao yet";
+  } else if (((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null))) &&
+    al_truthy(xacNonX64TargetP(opts)) &&
+    (!al_truthy(xacA64TargetP(opts))))) {
+    return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)";
   } else {
     return null;
   }
@@ -4127,6 +4145,42 @@ export function xacValidateObjOutputs(opts: XacOpts, compiler: string): unknown 
   }
 }
 
+/** Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output and failing under `-Werror`. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xacRunStaticWarnings(opts: XacOpts, fileP: string, t0: bigint): XacResult<unknown> {
+  const mask = al_map_get_or(opts, "warn-mask", 0n);
+  if ((mask === 0n)) {
+    return cons(true, opts);
+  } else {
+    const rd = xaTry(
+      (() => {
+        return readFile(fileP);
+      })
+    );
+    const src = ((al_eq(al_at(rd, 0n), sym("ok")) && stringp(al_at(rd, 1n))) ? al_at(rd, 1n) : "");
+    const ws = xacWarnAnalyzeSrc(src, mask);
+    const wjson = xacWarnJsonArray(fileP, ws, null);
+    if ((ws === null)) {
+      return cons(true, (al_truthy((opts.get("json") ?? null)) ? mapPut(opts, "warn-json", "[]") : opts));
+    } else if (al_truthy((opts.get("warn-error") ?? null))) {
+      if (al_truthy((opts.get("json") ?? null))) {
+        const ms = xacFormatMs((sysTimeNs() - t0));
+        print(("{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" + wjson + ",\"ms\":" + ms + "}"));
+      } else {
+        xacWriteStderr(xacWarnFormatText(fileP, src, ws, xacDiagPlainP(opts), null));
+        xacWriteStderr("xa_cli: error: warnings treated as errors (-Werror)\n");
+      }
+      return cons(null, 1n);
+    } else {
+      if ((!(al_truthy((opts.get("json") ?? null))))) {
+        xacWriteStderr(xacWarnFormatText(fileP, src, ws, xacDiagPlainP(opts), null));
+      }
+      return cons(true, (al_truthy((opts.get("json") ?? null)) ? mapPut(opts, "warn-json", wjson) : opts));
+    }
+  }
+}
+
 /** Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file. */
 // local
 /** @caps (!io !fs !net !exec !try) */
@@ -4184,7 +4238,12 @@ function xacDoCompileSt(opts: XacOpts, selfDir: string, t0: bigint, cachedFileSt
             } else if (al_truthy(xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt))) {
               return xacErrOpts(opts, "compile", "output aliases a compiler input", 1n, t0);
             } else if (al_truthy(fileP)) {
-              return xacDoCompileFileEx(opts, fileP, compiler, selfDir, t0, true);
+              const wr = xacRunStaticWarnings(opts, fileP, t0);
+              if (al_truthy(head(wr))) {
+                return xacDoCompileFileEx(tail(wr), fileP, compiler, selfDir, t0, true);
+              } else {
+                return tail(wr);
+              }
             } else {
               return xacDoCompileWith(opts, compiler, selfDir, t0);
             }

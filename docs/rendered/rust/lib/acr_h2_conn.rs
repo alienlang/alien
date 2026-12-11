@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 16 structs | 27 effectful]
+// [Alien pure view (rust) | 89 fns, 16 structs | 27 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -240,18 +241,60 @@ pub mod acr_h2_conn {
         32
     }
 
-    /// Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+    /// Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names.
+    // local
+    fn lower_tchar_p(c: i64) -> bool {
+        (
+            ((c >= 97) && (c <= 122)) ||
+            (
+                ((c >= 48) && (c <= 57)) ||
+                (
+                    (c == 45) ||
+                    (
+                        (c == 95) ||
+                        (
+                            (c == 46) ||
+                            (
+                                (c == 33) ||
+                                (
+                                    (c == 35) ||
+                                    (
+                                        (c == 36) ||
+                                        (
+                                            (c == 37) ||
+                                            (
+                                                (c == 38) ||
+                                                (
+                                                    (c == 39) ||
+                                                    ((c == 42) || ((c == 43) || ((c == 94) || ((c == 96) || ((c == 124) || (c == 126))))))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
+
+    /// Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method).
+    // local
+    fn token_byte_p(c: i64) -> bool {
+        (if ((c >= 65) && (c <= 90)) { true } else { lower_tchar_p(c) })
+    }
+
+    /// Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1).
     // local
     fn hdr_name_ok_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
+        } else if al_truthy(&(lower_tchar_p(al_at(s, i)))) {
+            hdr_name_ok_loop(s, al_wrap((i + 1)), n)
         } else {
-            let c = al_at(s, i);
-            if ((c <= 32) || (c >= 127) || ((c >= 65) && (c <= 90)) || (c == 58)) {
-                None
-            } else {
-                hdr_name_ok_loop(s, al_wrap((i + 1)), n)
-            }
+            None
         }
     }
 
@@ -268,19 +311,143 @@ pub mod acr_h2_conn {
         }
     }
 
-    /// Check field-value bytes from i for NUL, CR, or LF.
+    /// Check field-value bytes from i: HTAB (9), visible ASCII (32..126), or obs-text (>= 128) only.
     // local
     fn hdr_value_ok_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
         } else {
             let c = al_at(s, i);
-            if ((c == 0) || (c == 10) || (c == 13)) {
-                None
-            } else {
+            if ((c == 9) || ((c >= 32) && (c <= 126)) || (c >= 128)) {
                 hdr_value_ok_loop(s, al_wrap((i + 1)), n)
+            } else {
+                None
             }
         }
+    }
+
+    /// Return t when s[i..n) consists solely of RFC 9110 token bytes.
+    // local
+    fn token_ok_loop(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else {
+            if al_truthy(&(token_byte_p(al_at(s, i)))) {
+                token_ok_loop(s, al_wrap((i + 1)), n)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Return t when s is a non-empty RFC 9110 token (for :method).
+    // local
+    fn token_ok(s: String) -> bool {
+        (if (s.len() > 0) { token_ok_loop(s, 0, s.len()) } else { None })
+    }
+
+    /// Return t when s[i..n) holds valid RFC 3986 scheme continuation bytes.
+    // local
+    fn scheme_tail_ok(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else {
+            let c = al_at(s, i);
+            if (((c >= 65) && (c <= 90)) ||
+                ((c >= 97) && (c <= 122)) ||
+                ((c >= 48) && (c <= 57)) ||
+                (c == 43) ||
+                (c == 45) ||
+                (c == 46)) {
+                scheme_tail_ok(s, al_wrap((i + 1)), n)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Return t when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).
+    // local
+    fn scheme_ok(s: String) -> bool {
+        let n = s.len();
+        if (n > 0) {
+            if al_truthy(&({
+                    let c0 = al_at(s, 0);
+                    (((c0 >= 65) && (c0 <= 90)) || ((c0 >= 97) && (c0 <= 122)))
+                })) {
+                scheme_tail_ok(s, 1, n)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Return t when s[i..n) contains no SP or HTAB bytes.
+    // local
+    fn no_ws_loop(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else {
+            let c = al_at(s, i);
+            if ((c == 32) || (c == 9)) {
+                None
+            } else {
+                no_ws_loop(s, al_wrap((i + 1)), n)
+            }
+        }
+    }
+
+    /// Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+    // local
+    fn authority_loop(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else {
+            let c = al_at(s, i);
+            if ((c == 32) || (c == 9) || (c == 64) || (c == 47) || (c == 63) || (c == 35)) {
+                None
+            } else {
+                authority_loop(s, al_wrap((i + 1)), n)
+            }
+        }
+    }
+
+    /// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+    // local
+    fn authority_ok(s: String) -> bool {
+        (if (s.len() > 0) { authority_loop(s, 0, s.len()) } else { None })
+    }
+
+    /// Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
+    // local
+    fn ascii_ci_eq_loop(a: String, b: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else {
+            let ca = al_at(a, i);
+            let cb = al_at(b, i);
+            let la = (if ((ca >= 65) && (ca <= 90)) { al_wrap((ca + 32)) } else { ca });
+            let lb = (if ((cb >= 65) && (cb <= 90)) { al_wrap((cb + 32)) } else { cb });
+            if (la == lb) {
+                ascii_ci_eq_loop(a, b, al_wrap((i + 1)), n)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Return t when a and b match under ASCII case-insensitive equality.
+    // local
+    fn ascii_ci_eq(a: String, b: String) -> bool {
+        (if (a.len() == b.len()) { ascii_ci_eq_loop(a, b, 0, a.len()) } else { None })
+    }
+
+    /// Return t when scheme is "http" or "https" (ASCII case-insensitive).
+    // local
+    fn http_scheme_p(scheme: String) -> bool {
+        al_or(ascii_ci_eq(scheme, "http"), || ascii_ci_eq(scheme, "https"))
     }
 
     /// Return t for space or horizontal tab.
@@ -289,7 +456,7 @@ pub mod acr_h2_conn {
         ((c == 32) || (c == 9))
     }
 
-    /// Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+    /// Return t when a field value has only valid RFC 9110 bytes and no leading or trailing whitespace.
     // local
     fn hdr_value_ok(v: String) -> bool {
         let n = v.len();
@@ -371,17 +538,33 @@ pub mod acr_h2_conn {
         h2parsedheaders_with_err(ph, detail)
     }
 
-    /// Record one request pseudo-header, rejecting unknown names (mode 0 only).
+    /// Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only).
     // local
     fn ph_set_req_pseudo(ph: H2ParsedHeaders, k: String, v: String) -> H2ParsedHeaders {
         if (k == ":method") {
-            h2parsedheaders_with_method(ph, v)
+            if al_truthy(&(token_ok(v))) {
+                h2parsedheaders_with_method(ph, v)
+            } else {
+                ph_fail(ph, "invalid :method")
+            }
         } else if (k == ":path") {
-            h2parsedheaders_with_path(ph, v)
+            if ((v.len() > 0) && al_truthy(&(no_ws_loop(v, 0, v.len())))) {
+                h2parsedheaders_with_path(ph, v)
+            } else {
+                ph_fail(ph, "invalid :path")
+            }
         } else if (k == ":scheme") {
-            h2parsedheaders_with_scheme(ph, v)
+            if al_truthy(&(scheme_ok(v))) {
+                h2parsedheaders_with_scheme(ph, v)
+            } else {
+                ph_fail(ph, "invalid :scheme")
+            }
         } else if (k == ":authority") {
-            h2parsedheaders_with_authority(ph, v)
+            if al_truthy(&(authority_ok(v))) {
+                h2parsedheaders_with_authority(ph, v)
+            } else {
+                ph_fail(ph, "invalid :authority")
+            }
         } else {
             ph_fail(ph, concat("unknown request pseudo-header ", k))
         }
@@ -442,8 +625,18 @@ pub mod acr_h2_conn {
                 }
             } else if al_truthy(&(conn_specific_hdr_p(k))) {
                 ph_fail(ph, concat("connection-specific header ", k))
-            } else if ((k == "te") && (!(v == "trailers"))) {
-                ph_fail(ph, "TE other than trailers")
+            } else if (k == "te") {
+                if ((!(v == "trailers")) || frags.contains_key("te")) {
+                    ph_fail(ph, "TE other than single trailers")
+                } else {
+                    parse_hdr_loop(rest, mode, true, seen, ph, hdr_frag_add(frags, k, v))
+                }
+            } else if ((mode == 0) && (k == "host")) {
+                if (frags.contains_key("host") || (!al_truthy(&(authority_ok(v))))) {
+                    ph_fail(ph, "duplicate or invalid host header")
+                } else {
+                    parse_hdr_loop(rest, mode, true, seen, ph, hdr_frag_add(frags, k, v))
+                }
             } else if (k == "content-length") {
                 parse_hdr_loop(rest, mode, true, seen, ph_add_clen(ph, v), frags)
             } else {
@@ -452,11 +645,15 @@ pub mod acr_h2_conn {
         }
     }
 
-    /// Apply the required pseudo-header rules once all fields of a block were validated, joining any
-    /// repeated field exactly once.
+    /// Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed.
     // local
     fn finish_parsed_headers(ph: H2ParsedHeaders, mode: i64, seen: HashMap<String, bool>) -> H2ParsedHeaders {
         let method = h2parsedheaders_method(ph);
+        let path = h2parsedheaders_path(ph);
+        let scheme = h2parsedheaders_scheme(ph);
+        let auth = h2parsedheaders_authority(ph);
+        let hdrs = h2parsedheaders_headers(ph);
+        let host_v = (if hdrs.contains_key("host") { hdrs.get("host") } else { "" });
         if (mode == 1) {
             if (h2parsedheaders_status(ph) < 100) {
                 ph_fail(ph, "missing or invalid :status")
@@ -467,18 +664,23 @@ pub mod acr_h2_conn {
             ph
         } else if ((!seen.contains_key(":method")) || (method.len() == 0)) {
             ph_fail(ph, "missing :method")
+        } else if (seen.contains_key(":authority") &&
+            hdrs.contains_key("host") &&
+            (!(al_truthy(&(ascii_ci_eq(auth, host_v)))))) {
+            ph_fail(ph, "conflicting :authority and host")
         } else if (method == "CONNECT") {
-            if (seen.contains_key(":scheme") ||
-                seen.contains_key(":path") ||
-                (h2parsedheaders_authority(ph).len() == 0)) {
+            if (seen.contains_key(":scheme") || seen.contains_key(":path") || (auth.len() == 0)) {
                 ph_fail(ph, "malformed CONNECT request")
             } else {
                 ph
             }
         } else if ((!seen.contains_key(":scheme")) || (!seen.contains_key(":path"))) {
             ph_fail(ph, "missing :scheme or :path")
-        } else if ((h2parsedheaders_path(ph).len() == 0) || (h2parsedheaders_scheme(ph).len() == 0)) {
+        } else if ((path.len() == 0) || (scheme.len() == 0)) {
             ph_fail(ph, "empty :path or :scheme")
+        } else if (al_truthy(&(http_scheme_p(scheme))) &&
+            (!((al_at(path, 0) == 47) || ((method == "OPTIONS") && (path == "*"))))) {
+            ph_fail(ph, "invalid :path form for http/https")
         } else {
             ph
         }
@@ -1269,11 +1471,11 @@ pub mod acr_h2_conn {
     // !caps: !actors
     pub fn srv_send_resp(writer: Pid<H2WriterCmd>, sid: i64, status: i64, headers: HashMap<String, String>, body: String) -> bool {
         {
-            let __xar_t18_tmp454 = resp_early_hints_info(status, headers);
-            if (__xar_t18_tmp454).is_none() {
+            let __xar_t18_tmp475 = resp_early_hints_info(status, headers);
+            if (__xar_t18_tmp475).is_none() {
                 None;
             } else {
-                let info = __xar_t18_tmp454;
+                let info = __xar_t18_tmp475;
                 send(writer, acr_h2_conn::H2WriterCmd::H2WSendInfo(sid, info));
             }
         }

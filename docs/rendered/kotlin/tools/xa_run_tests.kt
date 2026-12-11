@@ -3080,7 +3080,7 @@ private fun xrtWave1DwarfJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
 
 // Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, scriptPath: Any?, envS: Any?, envM5b: Any?): Any? {
-    return append(
+    append(
         xrtWave1DwarfJobs(repo, needCd, envS),
         listOf(
             xrtCmdJob(
@@ -3801,7 +3801,13 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                     xrtAlnScript(repo, "tests/compiler/p4_modcache_macho_test.aln", null),
                     envS
                 )
-            ),
+            )
+        )
+    )
+    return def_2(
+        xrtWave1CoreTailJobs,
+        repo(needCd, envS),
+        listOf(
             xrtMkJob(
                 "temp-cmd",
                 "p5-diag-macro-link",
@@ -3811,6 +3817,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                     needCd,
                     "p5t4",
                     xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", null),
+                    envS
+                )
+            ),
+            xrtMkJob(
+                "temp-cmd",
+                "p6-warn-zero-waiver-xao-dbg",
+                "",
+                listOf(
+                    repo,
+                    needCd,
+                    "p6t4",
+                    xrtAlnScript(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", null),
                     envS
                 )
             ),
@@ -4003,8 +4021,11 @@ fun xrtWave1Jobs(cfg: Any?, irvLog: Any?): Any? {
     return append(
         xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b),
         append(
-            xrtLibCmdJobs(repo, envS, wd, ExpManifest.xrtWave1LibJobs(), null),
-            xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles)
+            xrtWave1CoreTailJobs(repo, needCd, envS),
+            append(
+                xrtLibCmdJobs(repo, envS, wd, ExpManifest.xrtWave1LibJobs(), null),
+                xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles)
+            )
         )
     )
 }

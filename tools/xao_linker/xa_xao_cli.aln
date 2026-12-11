@@ -7,17 +7,43 @@
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
 ;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 ;;; 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
+;; Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
+(def- xal-hex-encode-loop ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (at s i)))
+      (xal-hex-encode-loop s (fx+ i 1) n
+        (cons (xalj-hex-nibble (fxand b 15))
+          (cons (xalj-hex-nibble (fxand (fxshr b 4) 15)) acc))))))
+
+;; Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+(def- xal-tc-set-prefix ((cur str) (pfx str)) -> str
+  (let ((p (string-find cur "+" 0)))
+    (if (fx< p 0) pfx (cat pfx (sub cur p (len cur))))))
+
+;; Return the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+(def- xal-tc-get-prefix ((cur str)) -> str
+  (let ((p (string-find cur "+" 0)))
+    (if (fx< p 0) cur (sub cur 0 p))))
 ;; Construct the default CLI options vector expected by xal-parse-cli.
 (def- xal-default-cli-opts () -> vec
   (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil "" nil "" "" ""))
 
-;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
+;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))
   (cond
     ((fx< (len opts) 11)
      (values nil "Internal error: xal-parse-cli requires an 11-slot options vector"))
     ((null args)
-     (values opts nil))
+     (let ((tcm (at opts 9))
+           (tgt (at opts 8)))
+       (cond
+         ((and (fx>= (string-find tcm "+dmap:" 0) 0) (fx< (string-find tcm "+dbg" 0) 0))
+          (values nil "CLI error: --debug-prefix-map requires -g"))
+         ((and (fx>= (string-find tcm "+dbg" 0) 0)
+               (not (or (equal tgt "x86_64-linux") (equal tgt "aarch64-linux"))))
+          (values nil (cat "CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " tgt)))
+         (t (values opts nil)))))
     (t
      (let ((flag (car args))
            (rem (cdr args)))
@@ -61,13 +87,23 @@
             (values nil "Internal error: --a64-dotprod requires a 16-slot options vector")
             (xal-parse-cli rem (put opts 15 (if (equal flag "--a64-dotprod") "on" "off")))))
          ((equal flag "--strict-types")
-          (if (equal (at opts 9) "notc")
+          (if (equal (xal-tc-get-prefix (at opts 9)) "notc")
             (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
-            (xal-parse-cli rem (put opts 9 "strict"))))
+            (xal-parse-cli rem (put opts 9 (xal-tc-set-prefix (at opts 9) "strict")))))
          ((equal flag "--no-typecheck")
-          (if (equal (at opts 9) "strict")
+          (if (equal (xal-tc-get-prefix (at opts 9)) "strict")
             (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
-            (xal-parse-cli rem (put opts 9 "notc"))))
+            (xal-parse-cli rem (put opts 9 (xal-tc-set-prefix (at opts 9) "notc")))))
+         ((or (equal flag "-g") (equal flag "--debug-info"))
+          (let ((cur (at opts 9)))
+            (xal-parse-cli rem (put opts 9 (if (fx>= (string-find cur "+dbg" 0) 0) cur (cat cur "+dbg"))))))
+         ((equal flag "--debug-prefix-map")
+          (if (null rem)
+            (values nil "Missing value for --debug-prefix-map")
+            (let ((v (car rem)))
+              (if (fx<= (string-find v "=" 0) 0)
+                (values nil (cat "Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " v))
+                (xal-parse-cli (cdr rem) (put opts 9 (cat (at opts 9) "+dmap:" (xal-hex-encode-loop v 0 (len v) nil))))))))
          ((equal flag "--manifest")
           (if (null rem) (values nil "Missing value for --manifest")
             (xal-parse-cli (cdr rem) (put opts 0 (car rem)))))
@@ -197,85 +233,121 @@
       (equal tgt "aarch64-apple-ios-sim")
       (equal tgt "x86_64-pc-windows-msvc")))
 
-;; Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
+;; Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux).
 (def xal-print-build-json ((st vec)) !io
   (let ((tgt (vec-get-or st 25 "")))
-    (if (xal-ext-summary-target-p tgt)
-      (print
-        (bytes-concat
-          (list
-            "{\n"
-            "  \"target\": " (xal-json-str tgt) ",\n"
-            "  \"out_path\": " (xal-json-str (at st 0)) ",\n"
-            "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
-            "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
-            "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
-            "  \"total_modules\": " (str (at st 4)) ",\n"
-            "  \"mod_parse_hits\": " (str (at st 7)) ",\n"
-            "  \"mod_parse_misses\": " (str (at st 8)) ",\n"
-            "  \"obj_hit\": " (xal-json-bool (at st 11)) ",\n"
-            "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
-            "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
-            "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
-            "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
-            "  \"out_bytes\": " (str (at st 18)) ",\n"
-            "  \"obj_bytes\": " (str (at st 19)) ",\n"
-            "  \"link_plan\": " (xal-json-str (vec-get-or st 26 "")) "\n"
-            "}")))
-      (print
-        (bytes-concat
-          (list
-            "{\n"
-            "  \"out_elf\": " (xal-json-str (at st 0)) ",\n"
-            "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
-            "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
-            "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
-            "  \"total_objects\": " (str (at st 4)) ",\n"
-            "  \"user_objects\": " (str (at st 5)) ",\n"
-            "  \"include_stdlib\": " (xal-json-bool (at st 6)) ",\n"
-            "  \"hits\": " (str (at st 7)) ",\n"
-            "  \"misses\": " (str (at st 8)) ",\n"
-            "  \"user_hits\": " (str (at st 9)) ",\n"
-            "  \"user_misses\": " (str (at st 10)) ",\n"
-            "  \"rt_hit\": " (xal-json-bool (at st 11)) ",\n"
-            "  \"stdlib_hit\": " (xal-json-bool (at st 12)) ",\n"
-            "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
-            "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
-            "  \"load_ms\": " (xal-fmt-ms10 (at st 15)) ",\n"
-            "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
-            "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
-            "  \"elf_bytes\": " (str (at st 18)) ",\n"
-            "  \"code_bytes\": " (str (at st 19)) ",\n"
-            "  \"data_bytes\": " (str (at st 20)) ",\n"
-            "  \"symbols\": " (str (at st 21)) ",\n"
-            "  \"exports\": " (str (at st 22)) ",\n"
-            "  \"rel32\": " (str (at st 23)) ",\n"
-            "  \"rel64\": " (str (at st 24)) "\n"
-            "}"))))))
+    (cond
+      ((equal tgt "linux-dbg-elf")
+       (print
+         (bytes-concat
+           (list
+             "{\n"
+             "  \"target\": " (xal-json-str (vec-get-or st 26 "")) ",\n"
+             "  \"cache_mode\": \"whole_program_dbg_elf\",\n"
+             "  \"out_elf\": " (xal-json-str (at st 0)) ",\n"
+             "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
+             "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
+             "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
+             "  \"total_modules\": " (str (at st 4)) ",\n"
+             "  \"elf_hit\": " (xal-json-bool (at st 11)) ",\n"
+             "  \"hits\": " (str (at st 7)) ",\n"
+             "  \"misses\": " (str (at st 8)) ",\n"
+             "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
+             "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
+             "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
+             "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
+             "  \"elf_bytes\": " (str (at st 18)) "\n"
+             "}"))))
+      ((xal-ext-summary-target-p tgt)
+       (print
+         (bytes-concat
+           (list
+             "{\n"
+             "  \"target\": " (xal-json-str tgt) ",\n"
+             "  \"out_path\": " (xal-json-str (at st 0)) ",\n"
+             "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
+             "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
+             "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
+             "  \"total_modules\": " (str (at st 4)) ",\n"
+             "  \"mod_parse_hits\": " (str (at st 7)) ",\n"
+             "  \"mod_parse_misses\": " (str (at st 8)) ",\n"
+             "  \"obj_hit\": " (xal-json-bool (at st 11)) ",\n"
+             "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
+             "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
+             "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
+             "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
+             "  \"out_bytes\": " (str (at st 18)) ",\n"
+             "  \"obj_bytes\": " (str (at st 19)) ",\n"
+             "  \"link_plan\": " (xal-json-str (vec-get-or st 26 "")) "\n"
+             "}"))))
+      (t
+       (print
+         (bytes-concat
+           (list
+             "{\n"
+             "  \"out_elf\": " (xal-json-str (at st 0)) ",\n"
+             "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
+             "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
+             "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
+             "  \"total_objects\": " (str (at st 4)) ",\n"
+             "  \"user_objects\": " (str (at st 5)) ",\n"
+             "  \"include_stdlib\": " (xal-json-bool (at st 6)) ",\n"
+             "  \"hits\": " (str (at st 7)) ",\n"
+             "  \"misses\": " (str (at st 8)) ",\n"
+             "  \"user_hits\": " (str (at st 9)) ",\n"
+             "  \"user_misses\": " (str (at st 10)) ",\n"
+             "  \"rt_hit\": " (xal-json-bool (at st 11)) ",\n"
+             "  \"stdlib_hit\": " (xal-json-bool (at st 12)) ",\n"
+             "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
+             "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
+             "  \"load_ms\": " (xal-fmt-ms10 (at st 15)) ",\n"
+             "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
+             "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
+             "  \"elf_bytes\": " (str (at st 18)) ",\n"
+             "  \"code_bytes\": " (str (at st 19)) ",\n"
+             "  \"data_bytes\": " (str (at st 20)) ",\n"
+             "  \"symbols\": " (str (at st 21)) ",\n"
+             "  \"exports\": " (str (at st 22)) ",\n"
+             "  \"rel32\": " (str (at st 23)) ",\n"
+             "  \"rel64\": " (str (at st 24)) "\n"
+             "}")))))))
 
 ;; Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 (def xal-print-build-text ((st vec)) !io
-  (if (xal-ext-summary-target-p (vec-get-or st 25 ""))
-    (print
-      (bytes-concat
-        (list
-          "Built " (at st 0) " (" (str (at st 18)) " B, "
-          (str (at st 4)) " modules, parse cache "
-          (str (at st 7)) "/" (str (at st 4)) " hits, obj="
-          (if (at st 11) "hit" "miss") ") in "
-          (xal-fmt-ms10 (at st 17)) " ms (scan=" (xal-fmt-ms10 (at st 13))
-          ", compile=" (xal-fmt-ms10 (at st 14))
-          ", link=" (xal-fmt-ms10 (at st 16)) ")")))
-    (print
-      (bytes-concat
-        (list
-          "Built " (at st 0) " (" (str (at st 18)) " B, "
-          (str (at st 5)) " engines, cache "
-          (str (at st 7)) "/" (str (at st 4)) " hits) in "
-          (xal-fmt-ms10 (at st 17)) " ms (scan=" (xal-fmt-ms10 (at st 13))
-          ", compile=" (xal-fmt-ms10 (at st 14))
-          ", load=" (xal-fmt-ms10 (at st 15))
-          ", link=" (xal-fmt-ms10 (at st 16)) ")")))))
+  (let ((tgt (vec-get-or st 25 "")))
+    (cond
+      ((equal tgt "linux-dbg-elf")
+       (print
+         (bytes-concat
+           (list
+             "Built " (at st 0) " (" (str (at st 18)) " B, "
+             (str (at st 4)) " modules, whole-program -g ELF cache "
+             (if (at st 11) "hit" "miss") ") in "
+             (xal-fmt-ms10 (at st 17)) " ms (scan=" (xal-fmt-ms10 (at st 13))
+             ", compile=" (xal-fmt-ms10 (at st 14))
+             ", link=" (xal-fmt-ms10 (at st 16)) ")"))))
+      ((xal-ext-summary-target-p tgt)
+       (print
+         (bytes-concat
+           (list
+             "Built " (at st 0) " (" (str (at st 18)) " B, "
+             (str (at st 4)) " modules, parse cache "
+             (str (at st 7)) "/" (str (at st 4)) " hits, obj="
+             (if (at st 11) "hit" "miss") ") in "
+             (xal-fmt-ms10 (at st 17)) " ms (scan=" (xal-fmt-ms10 (at st 13))
+             ", compile=" (xal-fmt-ms10 (at st 14))
+             ", link=" (xal-fmt-ms10 (at st 16)) ")"))))
+      (t
+       (print
+         (bytes-concat
+           (list
+             "Built " (at st 0) " (" (str (at st 18)) " B, "
+             (str (at st 5)) " engines, cache "
+             (str (at st 7)) "/" (str (at st 4)) " hits) in "
+             (xal-fmt-ms10 (at st 17)) " ms (scan=" (xal-fmt-ms10 (at st 13))
+             ", compile=" (xal-fmt-ms10 (at st 14))
+             ", load=" (xal-fmt-ms10 (at st 15))
+             ", link=" (xal-fmt-ms10 (at st 16)) ")")))))))
 
 ;; Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
 (def xal-st-name-escape ()
