@@ -1,6 +1,10 @@
-;;; examples/alienpic/playground/native_oracle.aln -- Native AlienDW Differential Oracle
-;;; Runs canonical AlienDW Wave 9 AlienQL queries natively via wh_schema + wh_guard + dw.aql_exec_vec
-;;; so tests/web/alienpic_playground_e2e_test.mjs can assert bit-exact Native == Wasm32 parity.
+;;; examples/alienpic/playground/native_oracle.aln -- Native AlienDW & Mini-GPT Differential Oracle
+;;; Runs:
+;;;   1. Canonical AlienDW Wave 9 AlienQL queries natively via wh_schema + wh_guard + dw.aql_exec_vec
+;;;      for bit-exact Native == Wasm32 parity across all WAREHOUSE_PRESETS.
+;;;   2. `--llm-parity <alnm-path> <wasm-eval-json-path>`: Gate A cross-target parity comparing
+;;;      Wasm32 KV-cached `llm_eval_logits` against native `ml.nn/minigpt-forward` on identical
+;;;      dequantized ALNM1 weights across successive autoregressive positions.
 
 (import result :as res)
 (import json :as json)
@@ -8,8 +12,11 @@
 (import dw.column :as dwc)
 (import dw.aql :as aql)
 (import dw.aql_exec_vec :as av)
+(import ml.tensor :as ten)
+(import ml.nn :as nn)
 (import wh_schema :as whs)
 (import wh_guard :as whg)
+(import alnm_codec :as alnm)
 
 ;; Format one DwVal cell as canonical JSON matching warehouse_wasm.aln.
 (def- dwval-json ((v dws/DwVal)) -> str
@@ -65,7 +72,7 @@
                   ((res/Err e) (error (dws/dw-err-msg e)))
                   ((res/Ok rs) (rows-json rs t "[")))))))))))))
 
-;; CLI entry: native_oracle.aln <users.alndw> <account.alndw> <engagement.alndw> <q1> [q2 ...]
+;; Run a list of AlienQL queries, printing one JSON row array per line.
 (def- run-list ((tables (map str dwc/DwTable)) (cfg dws/DwExecConfig) (qs (list str))) -> i64 (!io !try)
   (if (null qs)
     0
@@ -73,14 +80,86 @@
       (print (exec-one tables cfg (car qs)))
       (run-list tables cfg (cdr qs)))))
 
+;; Convert f32-vec to raw f64 list with zero clamping for Gate A parity.
+(def- f32-vec-raw-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32-vec-raw-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; Convert ALNM1 tensor map into ml.tensor/Tensor map on identical dequantized weights.
+(def- alnm-to-ml-tensors ((ks (list str)) (ts (map str alnm/AlnmTensor)) (acc (map str ten/Tensor)))
+  -> (map str ten/Tensor)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (t0 (get ts k))
+           (fv (alnm/alnmtensor-data t0))
+           (vs (f32-vec-raw-list fv (fx- (f32-vec-len fv) 1) nil))
+           (tn (ten/tensor-from-f32-list (alnm/alnmtensor-dims t0) vs)))
+      (alnm-to-ml-tensors (cdr ks) ts (put acc k tn)))))
+
+;; Convert JSON number value to f64.
+(def- jnum ((x any)) -> f64
+  (cond ((f64p x) x) ((fixnump x) (f64 x)) (t (f64/ 0.0 0.0))))
+
+;; Extract integer list from JSON vec.
+(def- jvec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (jvec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Strict max absolute difference verifying equal length and finite values on every element.
+(def- max-abs-diff-vec ((wasm-vec any) (i i64) (n i64) (ref-ls (list f64)) (hi f64)) -> (res/Result f64 str)
+  (cond
+    ((and (fx>= i n) (null ref-ls)) (res/Ok hi))
+    ((or (fx>= i n) (null ref-ls)) (res/Err "llm-parity: output length mismatch"))
+    (t
+     (let ((x (jnum (at wasm-vec i))) (y (car ref-ls)))
+       (if (or (not (alnm/f32-finite-p x)) (not (alnm/f32-finite-p y)))
+         (res/Err "llm-parity: non-finite logit encountered")
+         (let* ((d0 (f64- x y))
+                (ad (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
+           (max-abs-diff-vec wasm-vec (fx+ i 1) n (cdr ref-ls) (if (f64> ad hi) ad hi))))))))
+
+;; Gate A cross-target oracle: native ml.nn/minigpt-forward vs Wasm32 llm_eval_logits JSON file.
+(def- run-llm-parity ((alnm-path str) (wasm-json-path str)) -> i64 (!fs-ro !io !try)
+  (match (alnm/alnm-decode-minigpt (read-file alnm-path) "expected kind=2 minigpt_q8 pack")
+    ((res/Err e) (error e))
+    ((res/Ok pk)
+     (let* ((pr (json/parse-unique (read-file wasm-json-path)))
+            (_ (if (or (not (car pr)) (not (mapp (cdr pr)))) (error "invalid wasm logits JSON") t))
+            (obj (cdr pr))
+            (tvec (get obj "token_ids"))
+            (lvec (get obj "logits"))
+            (tids (jvec-ints tvec 0 (len tvec) nil))
+            (meta (alnm/alnmpack-meta pk))
+            (ts (alnm/alnmpack-tensors pk))
+            (v (json/json-get-int meta "vocab_size" 512))
+            (d (json/json-get-int meta "d_model" 128))
+            (nl (json/json-get-int meta "n_layers" 4))
+            (nh (json/json-get-int meta "n_heads" 4))
+            (dff (json/json-get-int meta "d_ff" 256))
+            (ms (json/json-get-int meta "max_seq" 160))
+            (rb (jnum (get-or meta "rope_base" 10000.0)))
+            (ep (jnum (get-or meta "eps" 0.00001)))
+            (cfg (nn/make-minigptcfg v d nh nl dff ms rb ep))
+            (ml-ps (alnm-to-ml-tensors (map-keys ts) ts (map)))
+            (ref-t (nn/minigpt-forward cfg ml-ps (ten/tensor-from-i32-list (list 1 (len tids)) tids)))
+            (ref-ls (ten/tensor-to-list ref-t)))
+       (match (max-abs-diff-vec lvec 0 (len lvec) ref-ls 0.0)
+         ((res/Err perr) (error perr))
+         ((res/Ok mdiff)
+          (print (cat "{\"ok\":true,\"positions\":" (str (len tids)) ",\"max_abs_diff\":" (str mdiff) "}"))
+          0))))))
+
 ;; Entrypoint for alien-run differential oracle execution.
 (def xa-cli-main () -> i64 (!fs-ro !io !try)
   (let ((args (cdr (sys-argv))))
-    (if (fx< (len args) 4)
-      (error "usage: native_oracle.aln <users.alndw> <account.alndw> <engagement.alndw> <q1> ...")
-      (let* ((u (load-pack (car args) (whs/users-dim-schema) "users_dim"))
-             (a (load-pack (car (cdr args)) (whs/account-events-schema) "account_events"))
-             (e (load-pack (car (cdr (cdr args))) (whs/engagement-events-schema) "engagement_events"))
-             (tables (put (put (put (map) "users_dim" u) "account_events" a) "engagement_events" e))
-             (cfg (dws/make-dwexecconfig 65536 67108864 2000000 100000 1337 nil nil 1)))
-        (run-list tables cfg (cdr (cdr (cdr args))))))))
+    (cond
+      ((and (fx= (len args) 3) (equal (car args) "--llm-parity"))
+       (run-llm-parity (car (cdr args)) (car (cdr (cdr args)))))
+      ((fx>= (len args) 4)
+       (let* ((u (load-pack (car args) (whs/users-dim-schema) "users_dim"))
+              (a (load-pack (car (cdr args)) (whs/account-events-schema) "account_events"))
+              (e (load-pack (car (cdr (cdr args))) (whs/engagement-events-schema) "engagement_events"))
+              (tables (put (put (put (map) "users_dim" u) "account_events" a) "engagement_events" e))
+              (cfg (dws/make-dwexecconfig 65536 67108864 2000000 100000 1337 nil nil 1)))
+         (run-list tables cfg (cdr (cdr (cdr args))))))
+      (t
+       (error "usage: native_oracle.aln (<users.alndw> <account.alndw> <engagement.alndw> <q1> ... | --llm-parity <pack.alnm> <wasm_logits.json>)")))))
