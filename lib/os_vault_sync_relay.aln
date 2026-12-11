@@ -38,7 +38,16 @@
   (def- u32-le ((v i64)) -> str (bytes-u32 v))
   (def- u64-le ((v i64)) -> str (bytes-u64 v))
   (def- u32-at ((b str) (p i64)) -> i64 (bytes-u32-at b p))
-  (def- u64-at ((b str) (p i64)) -> i64 (bytes-u64-at b p))
+
+  ;; Safe 52-bit unsigned u64 decoder: rejects >= 2^52 before constructing i64 (blocks BigInt crash!).
+  (def- read-u64-52 ((b str) (p i64)) -> (res/Result i64 str)
+    (if (fx> (fx+ p 8) (len b)) (res/Err "ERR_CORRUPT: truncated u64")
+      (let ((b6 (byte b (fx+ p 6))) (b7 (byte b (fx+ p 7))))
+        (if (or (not (fx= b7 0)) (fx> b6 15))
+          (res/Err "ERR_CORRUPT: AOSRLY1 u64 exceeds 52-bit bound")
+          (let ((lo (bytes-u32-at b p))
+                (hi (fxor (byte b (fx+ p 4)) (fxor (fxshl (byte b (fx+ p 5)) 8) (fxshl b6 16)))))
+            (res/Ok (fxor lo (fxshl hi 32))))))))
 
   ;; Canonical binary wire framing for `VaultSyncFrame` inside `AOSRLY1` envelope (max 8 KiB ct).
   (def vlt-relay-encode-frame ((fr vsy/VaultSyncFrame)) -> (res/Result str str)
@@ -82,11 +91,20 @@
          (if (or (fx< ct-len 16) (fx> ct-len (vsy/SYNC-MAX-FRAME-BYTES))
                  (not (fx= (fx+ 233 ct-len) (len blob))))
            (res/Err "ERR_CORRUPT: AOSRLY1 ct_len mismatch")
-           (res/Ok (vsy/make-vaultsyncframe
-                     (sub blob 12 28) (u64-at blob 28) (sub blob 36 52) (u64-at blob 52)
-                     (sub blob 60 92) (sub blob 92 124) (sub blob 124 140) (byte blob 140)
-                     (u64-at blob 141) (u32-at blob 149) (sub blob 153 165)
-                     (sub blob 233 (len blob)) (sub blob 165 229))))))))
+           (match (read-u64-52 blob 28)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ep)
+              (match (read-u64-52 blob 52)
+                ((res/Err e) (res/Err e))
+                ((res/Ok dseq)
+                 (match (read-u64-52 blob 141)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok hlc)
+                    (res/Ok (vsy/make-vaultsyncframe
+                              (sub blob 12 28) ep (sub blob 36 52) dseq
+                              (sub blob 60 92) (sub blob 92 124) (sub blob 124 140) (byte blob 140)
+                              hlc (u32-at blob 149) (sub blob 153 165)
+                              (sub blob 233 (len blob)) (sub blob 165 229))))))))))))))
 
   (def vlt-relay-push-frame ((r VaultDumbRelay) (fr vsy/VaultSyncFrame)) -> (res/Result VaultDumbRelay str)
     (match (vlt-relay-encode-frame fr)
@@ -140,15 +158,19 @@
 
   (def- drain-fixpoint ((st vsy/VaultSyncState) (bs (list str)) (wall-ms i64) (fuel i64) (tot-app i64) (tot-rej i64))
       -> (pair vsy/VaultSyncState (pair i64 i64))
-    (if (or (null bs) (fx<= fuel 0)) (cons st (cons tot-app tot-rej))
+    (if (or (null bs) (fx<= fuel 0)) (cons st (cons tot-app (fx+ tot-rej (len bs))))
       (let* ((p (drain-pass st bs wall-ms 0 0 nil))
              (st1 (car p)) (rem (car (cdr p)))
-             (app (car (cdr (cdr p)))) (rej (cdr (cdr (cdr p)))))
+             (app (car (cdr (cdr p)))) (rej (cdr (cdr (cdr p))))
+             (hard-rej (fx- rej (len rem))))
         (if (fx= app 0) (cons st1 (cons tot-app (fx+ tot-rej rej)))
-          (drain-fixpoint st1 rem wall-ms (fx- fuel 1) (fx+ tot-app app) tot-rej)))))
+          (drain-fixpoint st1 rem wall-ms (fx- fuel 1) (fx+ tot-app app) (fx+ tot-rej hard-rej))))))
 
-  ;; Returns (cons updated-state (cons applied-count rejected-count)).
+  ;; Returns (cons updated-state (cons applied-count rejected-count)); fuel scales to blob count (cap 256).
   (def vlt-relay-drain-into ((r VaultDumbRelay) (st vsy/VaultSyncState) (wall-ms i64))
       -> (pair vsy/VaultSyncState (pair i64 i64))
-    (drain-fixpoint st (vaultdumbrelay-blobs r) wall-ms 8 0 0))
+    (let* ((blobs (vaultdumbrelay-blobs r))
+           (n (len blobs))
+           (fuel (if (fx> n 256) 256 (fx+ n 1))))
+      (drain-fixpoint st blobs wall-ms fuel 0 0)))
 )
