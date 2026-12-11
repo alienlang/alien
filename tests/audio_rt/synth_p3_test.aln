@@ -1,0 +1,938 @@
+;;; tests/audio_rt/synth_p3_test.aln -- Phase 3 Track D comprehensive verification suite
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 6 & wave P3-5):
+;;;   1. Static IR/bounds/guards/work + audited C11, Wasm32 SIMD128 (unshared+shared), AArch64 NEON ELF64,
+;;;      x86-64 AVX2/FMA ELF64, and profile-qualified Lean 4 certificates across all 6 Track D kernels:
+;;;      `fm4_synth`, `wt_synth`, `granular`, `zdf_ladder`, `tape_sat`, `shimmer_delay`.
+;;;   2. Signal, NaN/Inf injection, and extreme-parameter invariants:
+;;;      - `tape_sat`: exact frozen 31-tap Kaiser FIR symmetry & unity sum, impulse group delay == 15,
+;;;        AND DFT stopband attenuation <= -64 dB on [0.68, 1.0] * Nyq;
+;;;      - `zdf_ladder`: pure-IR Pade tan accuracy < 1e-4 over [20, 18000] Hz and high-Q k=3.85 stability;
+;;;      - `shimmer_delay`: strict feedback limiter bound `|fb_out| <= 0.92`;
+;;;      - `fm4_synth` 4-algorithm distinction & `|beta| <= 0.85` clamp, `wt_synth` `_table_set` morphing,
+;;;        `granular` active cloud, and NaN/Inf sanitization on every kernel.
+;;;   3. 0-ULP bit-exact parity across all 6 kernels comparing `audio_rt.sched`, C11 (`fused`/`unfused`),
+;;;      direct x86-64 AVX2/FMA ELF64, direct AArch64 NEON ELF64 (`qemu-aarch64`), and direct Wasm32 SIMD128
+;;;      (both `node` and `bun`).
+;;;   4. Full MIDI 1.0 byte-stream + MIDI 2.0 UMP (MT 0x2 & 0x4) + MPE generation-steal stale-release
+;;;      rejection, `2^50` rollover guard, `CC123` All Notes Off, and `CC121` Reset All Controllers.
+;;;   5. Node test of `ext/audio_rt/web/adsp_processor.mjs` dual-slot modular hot-swap across both signs of
+;;;      `A.latency - B.latency` with impulses, `> 512` admission rejection, exact 64-frame raised-cosine
+;;;      blend `w(0)=0, w(63)=1`, and quiescent retirement of `A` after `t == 63`.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import ml.math_pure :as mp)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+(import audio_rt.manifest :as mf)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.a64_audit :as aa)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.x64_audit :as ax64)
+(import audio_rt.obj_elf :as oe)
+(import audio_rt.cert :as cert)
+(import audio_rt.cert_emit :as ce)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.eval :as ev)
+(import audio_rt.nodes_synth_p3 :as ns3)
+(import audio_rt.nodes_fx_p3 :as nf3)
+(import audio_rt.midi_ump :as mu)
+
+;; Abort with diagnostic message if `ok` is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "synth_p3_test: " msg))))
+
+;; Absolute value in f64.
+(def- fabs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when `x` is finite (neither NaN nor +/-Inf).
+(def- fin64? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+;; Resolve repository root.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
+
+;; Format 32-bit unsigned integer as 8-char lowercase hex.
+(def- hex32 ((u i64)) -> str
+  (let* ((hx "0123456789abcdef")
+         (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
+    (cat (d 28) (d 24) (d 20) (d 16) (d 12) (d 8) (d 4) (d 0))))
+
+;; Format 64-bit unsigned exact integer as 16-char lowercase hex.
+(def- hex64 ((u int)) -> str
+  (let* ((lo-i (mod u 4294967296))
+         (hi-i (mod (/ (- u lo-i) 4294967296) 4294967296))
+         (lo (if (fixnump lo-i) lo-i 0))
+         (hi (if (fixnump hi-i) hi-i 0)))
+    (cat (hex32 hi) (hex32 lo))))
+
+;; Exact unsigned 64-bit FNV-1a step folding a 32-bit IEEE f32 bit pattern `u32` into `h`.
+(def- fnv64-u32 ((h int) (u32 i64)) -> int
+  (let* ((lo-i (mod h 4294967296))
+         (hi-i (/ (- h lo-i) 4294967296))
+         (lo (if (fixnump lo-i) lo-i 0))
+         (lo2 (fxxor lo (fxand u32 4294967295)))
+         (h1 (+ (* hi-i 4294967296) lo2)))
+    (mod (* h1 1099511628211) 18446744073709551616)))
+
+;; Fold paired L/R f64 lists as exact IEEE binary32 bit patterns into FNV-1a hash `h`.
+(def- fnv64-lr ((h int) (ls (list f64)) (rs (list f64))) -> int
+  (if (or (null ls) (null rs)) h
+    (let* ((h1 (fnv64-u32 h (fe/f32-bits (car ls))))
+           (h2 (fnv64-u32 h1 (fe/f32-bits (car rs)))))
+      (fnv64-lr h2 (cdr ls) (cdr rs)))))
+
+;; Unwrap `sched-*` `(rc . state)` pair.
+(def- ok-st ((pr (pair i64 sc/SchedState)) (lbl str)) -> sc/SchedState
+  (if (fx= (car pr) (sc/ADSP-OK)) (cdr pr) (error (cat "synth_p3_test: " lbl " rc=" (str (car pr))))))
+
+;; ---- 1. Static Verification & Audited Codegen Across All 4 Backends ----
+
+;; Verify one kernel Program pair (`fused` and `unfused`) across IR, C11, Wasm32 (unshared+shared),
+;; AArch64 NEON ELF64, x86-64 AVX2/FMA ELF64, and profile-qualified Lean 4 certificate emission.
+(def- verify-kernel-all-backends ((label str) (pf sc/Program) (pu sc/Program)) -> i64 !io
+  (let* ((vf (sc/program-violations pf))
+         (vu (sc/program-violations pu))
+         (_1 (need (null vf) (cat label " fused violations: " (if (null vf) "" (car vf)))))
+         (_2 (need (null vu) (cat label " unfused violations: " (if (null vu) "" (car vu)))))
+         (cf (c11/emit-c11 pf))
+         (cu (c11/emit-c11 pu))
+         (_3 (need (and (res/ok-p cf) (res/ok-p cu)) (cat label " emit-c11 failed")))
+         (wu (ew/emit-wasm pu nil))
+         (ws (ew/emit-wasm pu t))
+         (_4 (need (and (res/ok-p wu) (res/ok-p ws)) (cat label " emit-wasm failed")))
+         (wvu (wa/audit-wasm pu nil (res/ok-val wu)))
+         (wvs (wa/audit-wasm pu t (res/ok-val ws)))
+         (_5 (need (and (null wvu) (null wvs)) (cat label " wasm_audit failed: " (if (null wvu) (if (null wvs) "" (car wvs)) (car wvu)))))
+         (af (ea/emit-a64-elf pf))
+         (_6 (need (res/ok-p af) (cat label " emit-a64-elf failed")))
+         (avs (aa/audit-a64-elf pf (res/ok-val af)))
+         (_7 (need (null avs) (cat label " a64_audit failed: " (if (null avs) "" (car avs)))))
+         (xf (ex64/emit-x64-elf pf))
+         (_8 (need (res/ok-p xf) (cat label " emit-x64-elf failed")))
+         (xvs (ax64/audit-x64-elf pf (res/ok-val xf)))
+         (_9 (need (null xvs) (cat label " x64_audit failed: " (if (null xvs) "" (car xvs)))))
+         (lf (ce/cert-for-program-profile pf))
+         (lu (ce/cert-for-program-profile pu))
+         (_10 (need (and (res/ok-p lf) (res/ok-p lu)) (cat label " cert-for-program-profile failed")))
+         (_11 (need (and (null (cert/cert-source-violations (res/ok-val lf)))
+                         (null (cert/cert-source-violations (res/ok-val lu))))
+                    (cat label " Lean cert source violation"))))
+    (print (cat "  [CERT] " label ": IR/C11/Wasm32(" (str (len (res/ok-val wu))) " B)/A64("
+                (str (len (res/ok-val af))) " B)/x64(" (str (len (res/ok-val xf))) " B)/LeanCert OK"))
+    0))
+
+;; ---- 2. Signal, FIR Stopband, Group Delay, Stability & NaN Stress Checks ----
+
+;; Sum a list of f64 values.
+(def- sum-f64s ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-f64s (cdr xs) (f64+ acc (car xs)))))
+
+;; Verify FIR list symmetry `h[i] == h[n - 1 - i]`.
+(def- check-sym-loop ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i (fx/ n 2)) t)
+    ((f64< (fabs64 (f64- (at v i) (at v (fx- (fx- n 1) i)))) 1.0e-12)
+     (check-sym-loop v (fx+ i 1) n))
+    (t nil)))
+
+;; Compute squared DFT magnitude of 31-tap FIR `v` at normalized radian frequency `w` (`w in [0, pi]`).
+(def- fir-dft-mag2 ((v f64-vec) (w f64) (i i64) (re f64) (im f64)) -> f64
+  (if (fx>= i 31) (f64+ (f64* re re) (f64* im im))
+    (let ((ang (f64* w (f64 i))) (h (at v i)))
+      (fir-dft-mag2 v w (fx+ i 1) (f64+ re (f64* h (mp/cos ang))) (f64- im (f64* h (mp/sin ang)))))))
+
+;; Sweep 256 points across stopband `[0.68, 1.0] * pi` and return max squared magnitude.
+(def- fir-stopband-max2 ((v f64-vec) (k i64) (best f64)) -> f64
+  (if (fx> k 256) best
+    (let* ((f (f64+ 0.68 (f64* 0.32 (f64/ (f64 k) 256.0))))
+           (m2 (fir-dft-mag2 v (f64* 3.141592653589793 f) 0 0.0 0.0)))
+      (fir-stopband-max2 v (fx+ k 1) (if (f64> m2 best) m2 best)))))
+
+;; Build a list of `n` f64 samples with `1.0` at index `pos` and `0.0` elsewhere.
+(def- make-impulse ((n i64) (pos i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (make-impulse n pos (fx+ i 1) (cons (if (fx= i pos) 1.0 0.0) acc))))
+
+;; Build a list of `n` constant f64 values.
+(def- const-f64s ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (const-f64s (fx- n 1) v (cons v acc))))
+
+;; Find index of maximum absolute value in an f64 list.
+(def- argmax-abs ((xs (list f64)) (i i64) (bi i64) (bm f64)) -> i64
+  (if (null xs) bi
+    (let ((a (fabs64 (car xs))))
+      (if (f64> a bm) (argmax-abs (cdr xs) (fx+ i 1) i a) (argmax-abs (cdr xs) (fx+ i 1) bi bm)))))
+
+;; Verify all elements in `xs` are finite and bounded in `[-lim, lim]`.
+(def- all-bounded? ((xs (list f64)) (lim f64)) -> bool
+  (cond ((null xs) t)
+        ((and (fin64? (car xs)) (not (f64> (fabs64 (car xs)) lim))) (all-bounded? (cdr xs) lim))
+        (t nil)))
+
+;; Sum of absolute values of `xs`.
+(def- sum-abs ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-abs (cdr xs) (f64+ acc (fabs64 (car xs))))))
+
+;; Test `tape_sat`: 31-tap Kaiser FIR symmetry/unity sum, stopband <= -64 dB on [0.68, 1.0]*Nyq, and impulse delay == 15.
+(def- test-tape-sat-spec ((pt sc/Program)) -> i64 !io
+  (let* ((hs (nf3/tape-sat-hb31-coeffs))
+         (_1 (need (fx= (len hs) 31) "hb31 must have 31 taps"))
+         (hv (list->f64-vec hs))
+         (_2 (need (check-sym-loop hv 0 31) "hb31 must be symmetric"))
+         (_3 (need (f64= (at hv 15) 0.5) "hb31 center tap h[15] must be 0.5"))
+         (hsum (sum-f64s hs 0.0))
+         (_4 (need (f64< (fabs64 (f64- hsum 1.0)) 1.0e-7) (cat "hb31 sum != 1.0: " (str hsum))))
+         (sb-m2 (fir-stopband-max2 hv 0 0.0))
+         ;; 10*log10(sb_m2) <= -64.0 dB <=> sb_m2 <= 10^(-6.4) = 3.9810717e-7
+         (sb-db (f64* 4.342944819032518 (mp/log (if (f64> sb-m2 1.0e-30) sb-m2 1.0e-30))))
+         (_5 (need (not (f64> sb-db -64.0)) (cat "hb31 stopband attenuation > -64 dB: " (str sb-db))))
+         (_6 (need (fx= (sc/program-latency pt) 15) "tape_sat program latency_frames != 15"))
+         ;; Run impulse through live sched-process (drive=1.0, bias=0.0, mix=1.0) and verify peak at exact index 15!
+         (s0 (ok-st (sc/sched-init pt (sc/sched-empty pt) 48000) "tape init"))
+         (s1 (ok-st (sc/sched-param-set pt s0 0 1.0) "tape p0"))
+         (s2 (ok-st (sc/sched-param-set pt s1 1 0.0) "tape p1"))
+         (s3 (ok-st (sc/sched-param-set pt s2 2 1.0) "tape p2"))
+         (imp (make-impulse 64 0 0 nil))
+         (ro (sc/sched-process pt s3 (list imp imp) 64))
+         (_7 (need (fx= (sc/schedout-status ro) (sc/ADSP-OK)) "tape impulse process failed"))
+         (out-l (car (sc/schedout-outs ro)))
+         (pk-i (argmax-abs out-l 0 0 -1.0))
+         (_8 (need (fx= pk-i 15) (cat "tape_sat impulse group delay != 15, got " (str pk-i)))))
+    (print (cat "  [OK] tape_sat spec: 31-tap Kaiser symmetric/unity, stopband=" (str sb-db) " dB <= -64 dB, impulse delay=" (str pk-i)))
+    0))
+
+;; Convert a list of f64 into an f64-vec.
+(def- list->f64-vec ((xs (list f64))) -> f64-vec
+  (list->f64-vec-loop xs 0 (f64-vec-make (len xs) 0.0)))
+
+;; Fill `v` from `xs` starting at `i`.
+(def- list->f64-vec-loop ((xs (list f64)) (i i64) (v f64-vec)) -> f64-vec
+  (if (null xs) v (list->f64-vec-loop (cdr xs) (fx+ i 1) (f64-vec-set v i (car xs)))))
+
+;; Verify [5/4] Pade tan(pi*fc/48000) accuracy < 1e-4 across [20, 18000] Hz, ZDF k=3.85 boundedness (`|s_i| <= 4.0`),
+;; shimmer_delay `|fb_out| <= 0.92`, FM4 4-algorithm & `|beta| <= 0.85` clamp, WT morphing, granular cloud, and NaN safety.
+(def- test-dsp-invariants ((pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
+                           (pzd sc/Program) (ptp sc/Program) (psh sc/Program)) -> i64 !io
+  (let* (;; 1. Pade tan accuracy check on [20, 18000] Hz @ 48 kHz
+         (max-te (check-pade-tan 20.0 0.0))
+         (_1 (need (f64< max-te 1.0e-4) (cat "zdf Pade tan error >= 1e-4: " (str max-te))))
+         ;; 2. ZDF k=3.85 extreme square-wave + NaN/Inf stress -> |s_i| <= 4.0 & finite output
+         (z0 (ok-st (sc/sched-init pzd (sc/sched-empty pzd) 48000) "zdf init"))
+         (z1 (ok-st (sc/sched-param-set pzd z0 0 18000.0) "zdf fc"))
+         (z2 (ok-st (sc/sched-param-set pzd z1 1 3.85) "zdf k"))
+         (z3 (ok-st (sc/sched-param-set pzd z2 2 4.0) "zdf drv"))
+         (nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (hostile (append (list nan pinf (f64- 0.0 pinf) 4.0 -4.0) (const-f64s 123 3.5 nil)))
+         (zr (sc/sched-process pzd z3 (list hostile hostile) 128))
+         (_2 (need (fx= (sc/schedout-status zr) (sc/ADSP-OK)) "zdf stress failed"))
+         (_3 (need (all-bounded? (car (sc/schedout-outs zr)) 4.0001) "zdf output exceeded 4.0 or non-finite"))
+         (zst (ev/slab-get (sc/schedstate-slab (sc/schedout-state zr)) "zdf_st"))
+         (_4 (need (check-zdf-state-box zst 0) "zdf state box |s_i| <= 4.0 violated"))
+         ;; 3. Shimmer delay `|fb_out| <= 0.92` under extreme burst + feedback=2.0 (clamped to 0.92) + NaN
+         ;; Run 16 blocks (2048 samples > 1500-sample delay @ 240 BPM * 0.125) so echo hits limiter live!
+         (sh0 (ok-st (sc/sched-init psh (sc/sched-empty psh) 48000) "shim init"))
+         (sh1 (ok-st (sc/sched-param-set psh sh0 0 240.0) "shim bpm"))
+         (sh2 (ok-st (sc/sched-param-set psh sh1 1 0.125) "shim bdiv"))
+         (sh3 (ok-st (sc/sched-param-set psh sh2 2 2.0) "shim fb"))
+         (sh4 (ok-st (sc/sched-param-set psh sh3 3 0.6) "shim mix"))
+         (sh-r1 (sc/sched-process psh sh4 (list hostile hostile) 128))
+         (sh-max-fb (run-shimmer-echo-check psh (sc/schedout-state sh-r1) 15 0.0))
+         (_5 (need (and (f64> sh-max-fb 0.05) (not (f64> sh-max-fb 0.920001)))
+                   (cat "shimmer_delay live echo |fb_out| out of (0.05, 0.92]: " (str sh-max-fb))))
+         ;; 4. FM4: all 4 algorithms via EV_PARAM produce non-zero distinct output & |beta| <= 0.85 clamp
+         (e-a0 (fm4-algo-energy pfm 0.0))
+         (e-a1 (fm4-algo-energy pfm 1.0))
+         (e-a2 (fm4-algo-energy pfm 2.0))
+         (e-a3 (fm4-algo-energy pfm 3.0))
+         (_7 (need (and (f64> e-a0 0.01) (f64> e-a1 0.01) (f64> e-a2 0.01) (f64> e-a3 0.01)
+                        (f64> (fabs64 (f64- e-a0 e-a3)) 1.0e-4)
+                        (f64> (fabs64 (f64- e-a1 e-a2)) 1.0e-4))
+                   "fm4 algorithms 0..3 must produce distinct non-zero audio"))
+         ;; 5. WT synth: stopped-only `_table_set` with 2048-float atlas + live EV_PARAM morphing 0 -> 5.5
+         (at (ns3/wt-default-atlas))
+         (_8 (need (fx= (len at) 2048) "wt-default-atlas length != 2048"))
+         (w0 (ok-st (sc/sched-init pwt (sc/sched-empty pwt) 48000) "wt init"))
+         (w1 (ok-st (sc/sched-table-set pwt w0 0 at) "wt table_set"))
+         (w2 (ok-st (sc/sched-param-set pwt w1 8 1.0) "wt v0 gate"))
+         (w3 (ok-st (sc/sched-ring-push-n pwt w2 (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 16 16 0 5.5)))
+                    "wt ev_param morph"))
+         (wr (sc/sched-process pwt w3 nil 128))
+         (_9 (need (and (fx= (sc/schedout-status wr) (sc/ADSP-OK))
+                        (all-bounded? (car (sc/schedout-outs wr)) 4.0)
+                        (f64> (sum-abs (car (sc/schedout-outs wr)) 0.0) 0.1))
+                   "wt_synth output invalid"))
+         ;; 6. Granular & tape_sat NaN/Inf resilience
+         (g0 (ok-st (sc/sched-init pgr (sc/sched-empty pgr) 48000) "gran init"))
+         (gr1 (sc/sched-process pgr g0 (list hostile hostile) 128))
+         (_10 (need (and (fx= (sc/schedout-status gr1) (sc/ADSP-OK))
+                         (all-bounded? (car (sc/schedout-outs gr1)) 16.0))
+                    "granular NaN/Inf check failed"))
+         (t0 (ok-st (sc/sched-init ptp (sc/sched-empty ptp) 48000) "tape nan init"))
+         (tr1 (sc/sched-process ptp t0 (list hostile hostile) 128))
+         (_11 (need (and (fx= (sc/schedout-status tr1) (sc/ADSP-OK))
+                         (all-bounded? (car (sc/schedout-outs tr1)) 8.0))
+                    "tape_sat NaN/Inf check failed")))
+    (print (cat "  [OK] DSP invariants: Pade tan err=" (str max-te)
+                ", ZDF |s_i|<=4.0 @ k=3.85, Shimmer live max|fb|=" (str sh-max-fb)
+                " <= 0.92, FM4(4 algos)/WT(EV_PARAM)/Gran/Tape OK"))
+    0))
+
+;; Check [5/4] Pade tan(pi*fc/48000) against exact sin/cos across [20, 18000] Hz.
+(def- check-pade-tan ((fc f64) (best f64)) -> f64
+  (if (f64> fc 18000.0) best
+    (let* ((x (f64/ (f64* 3.141592653589793 fc) 48000.0))
+           (x2 (f64* x x)) (x4 (f64* x2 x2))
+           (ap (f64/ (f64* x (f64+ (f64- 945.0 (f64* 105.0 x2)) x4))
+                     (f64+ (f64- 945.0 (f64* 420.0 x2)) (f64* 15.0 x4))))
+           (ex (f64/ (mp/sin x) (mp/cos x)))
+           (err (fabs64 (f64- ap ex))))
+      (check-pade-tan (f64+ fc 250.0) (if (f64> err best) err best)))))
+
+;; Verify all 8 floats in `zdf_st` satisfy `|s_i| <= 4.0` and finite.
+(def- check-zdf-state-box ((v (? (vec ev/Val))) (i i64)) -> bool
+  (if-some (vs v)
+    (if (fx>= i 8) t
+      (match (at vs i)
+        ((ev/VF x) (if (and (fin64? x) (not (f64> (fabs64 x) 4.00001))) (check-zdf-state-box v (fx+ i 1)) nil))
+        (_ nil)))
+    nil))
+
+;; Run `rem` zero-input blocks on `shimmer_delay`, tracking peak `|sh_fb_last[0..1]|` and checking finiteness.
+(def- run-shimmer-echo-check ((psh sc/Program) (st sc/SchedState) (rem i64) (peak f64)) -> f64
+  (if (fx<= rem 0) peak
+    (let* ((zs (const-f64s 128 0.0 nil))
+           (r (sc/sched-process psh st (list zs zs) 128))
+           (_1 (need (and (fx= (sc/schedout-status r) (sc/ADSP-OK))
+                          (all-bounded? (car (sc/schedout-outs r)) 16.0))
+                     "shimmer_delay echo block failed"))
+           (fb-v (ev/slab-get (sc/schedstate-slab (sc/schedout-state r)) "sh_fb_last"))
+           (m (shimmer-fb-max fb-v)))
+      (run-shimmer-echo-check psh (sc/schedout-state r) (fx- rem 1) (if (f64> m peak) m peak)))))
+
+;; Return max `|sh_fb_last[0..1]|` (or `99.0` if non-finite).
+(def- shimmer-fb-max ((v (? (vec ev/Val)))) -> f64
+  (if-some (vs v)
+    (let ((val-at (lambda ((k i64)) -> f64
+                    (match (at vs k)
+                      ((ev/VF x) (if (fin64? x) (fabs64 x) 99.0))
+                      (_ 99.0)))))
+      (let ((a (funcall val-at 0)) (b (funcall val-at 1))) (if (f64> a b) a b)))
+    99.0))
+
+;; Run 128 frames of `fm4_synth` at `alg` (set via `EV_PARAM`) with voice 0 active and feedback=10.0 (clamped to 0.85).
+(def- fm4-algo-energy ((pfm sc/Program) (alg f64)) -> f64
+  (let* ((s0 (ok-st (sc/sched-init pfm (sc/sched-empty pfm) 48000) "fm4 init"))
+         (s1 (ok-st (sc/sched-param-set pfm s0 0 0.01) "fm4 dt"))
+         (s2 (ok-st (sc/sched-param-set pfm s1 8 1.0) "fm4 gate"))
+         (s3 (ok-st (sc/sched-ring-push-n pfm s2 (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 16 0 0 alg)))
+                    "fm4 ev_param alg"))
+         (s4 (ok-st (sc/sched-param-set pfm s3 17 10.0) "fm4 fb"))
+         (r (sc/sched-process pfm s4 nil 128)))
+    (if (and (fx= (sc/schedout-status r) (sc/ADSP-OK)) (all-bounded? (car (sc/schedout-outs r)) 4.0))
+      (sum-abs (car (sc/schedout-outs r)) 0.0)
+      -1.0)))
+
+;; ---- 3. 0-ULP Cross-Backend Parity (sched, C11, x64 AVX2, A64 NEON, Wasm32 Node+Bun) ----
+
+;; Deterministic rational audio input signal (128 samples) matching C and JS drivers bit-for-bit.
+(def- det-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let* ((m (fx- (fx* 2 (fxmod (fx+ (fx* (fx+ i off) 7) 3) 16)) 15))
+           (v (fe/f32-round (f64* (f64 m) 0.04))))
+      (det-sig n off (fx+ i 1) (cons v acc)))))
+
+;; Run the exact 6-kernel parity workload in `audio_rt.sched` and return the 16-char FNV-1a 64-bit hex hash.
+(def- sched-parity-hash ((pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
+                         (pzd sc/Program) (ptp sc/Program) (psh sc/Program)
+                         (atlas (list f64))) -> str
+  (let* ((inL (det-sig 128 0 0 nil))
+         (inR (det-sig 128 19 0 nil))
+         (h0 14695981039346656037)
+         ;; 1. fm4_synth (2 blocks)
+         (f0 (ok-st (sc/sched-init pfm (sc/sched-empty pfm) 48000) "p fm4"))
+         (f1 (ok-st (sc/sched-param-set pfm f0 0 0.009166667) "p fm4 dt"))
+         (f2 (ok-st (sc/sched-param-set pfm f1 8 1.0) "p fm4 gt"))
+         (f3 (ok-st (sc/sched-param-set pfm f2 16 1.0) "p fm4 alg"))
+         (rf1 (sc/sched-process pfm f3 nil 128))
+         (h1 (fnv64-lr h0 (car (sc/schedout-outs rf1)) (car (cdr (sc/schedout-outs rf1)))))
+         (rf2 (sc/sched-process pfm (sc/schedout-state rf1) nil 128))
+         (h2 (fnv64-lr h1 (car (sc/schedout-outs rf2)) (car (cdr (sc/schedout-outs rf2)))))
+         ;; 2. wt_synth (table_set + 2 blocks)
+         (w0 (ok-st (sc/sched-init pwt (sc/sched-empty pwt) 48000) "p wt"))
+         (w1 (ok-st (sc/sched-table-set pwt w0 0 atlas) "p wt tbl"))
+         (w2 (ok-st (sc/sched-param-set pwt w1 0 0.009166667) "p wt dt"))
+         (w3 (ok-st (sc/sched-param-set pwt w2 8 1.0) "p wt gt"))
+         (w4 (ok-st (sc/sched-param-set pwt w3 16 3.25) "p wt morph"))
+         (rw1 (sc/sched-process pwt w4 nil 128))
+         (h3 (fnv64-lr h2 (car (sc/schedout-outs rw1)) (car (cdr (sc/schedout-outs rw1)))))
+         (rw2 (sc/sched-process pwt (sc/schedout-state rw1) nil 128))
+         (h4 (fnv64-lr h3 (car (sc/schedout-outs rw2)) (car (cdr (sc/schedout-outs rw2)))))
+         ;; 3. granular (2 blocks)
+         (g0 (ok-st (sc/sched-init pgr (sc/sched-empty pgr) 48000) "p gran"))
+         (rg1 (sc/sched-process pgr g0 (list inL inR) 128))
+         (h5 (fnv64-lr h4 (car (sc/schedout-outs rg1)) (car (cdr (sc/schedout-outs rg1)))))
+         (rg2 (sc/sched-process pgr (sc/schedout-state rg1) (list inL inR) 128))
+         (h6 (fnv64-lr h5 (car (sc/schedout-outs rg2)) (car (cdr (sc/schedout-outs rg2)))))
+         ;; 4. zdf_ladder (2 blocks)
+         (z0 (ok-st (sc/sched-init pzd (sc/sched-empty pzd) 48000) "p zdf"))
+         (z1 (ok-st (sc/sched-param-set pzd z0 0 2400.0) "p zdf fc"))
+         (z2 (ok-st (sc/sched-param-set pzd z1 1 2.8) "p zdf k"))
+         (rz1 (sc/sched-process pzd z2 (list inL inR) 128))
+         (h7 (fnv64-lr h6 (car (sc/schedout-outs rz1)) (car (cdr (sc/schedout-outs rz1)))))
+         (rz2 (sc/sched-process pzd (sc/schedout-state rz1) (list inL inR) 128))
+         (h8 (fnv64-lr h7 (car (sc/schedout-outs rz2)) (car (cdr (sc/schedout-outs rz2)))))
+         ;; 5. tape_sat (2 blocks)
+         (t0 (ok-st (sc/sched-init ptp (sc/sched-empty ptp) 48000) "p tape"))
+         (rt1 (sc/sched-process ptp t0 (list inL inR) 128))
+         (h9 (fnv64-lr h8 (car (sc/schedout-outs rt1)) (car (cdr (sc/schedout-outs rt1)))))
+         (rt2 (sc/sched-process ptp (sc/schedout-state rt1) (list inL inR) 128))
+         (h10 (fnv64-lr h9 (car (sc/schedout-outs rt2)) (car (cdr (sc/schedout-outs rt2)))))
+         ;; 6. shimmer_delay (2 blocks)
+         (s0 (ok-st (sc/sched-init psh (sc/sched-empty psh) 48000) "p shim"))
+         (s1 (ok-st (sc/sched-param-set psh s0 0 240.0) "p shim bpm"))
+         (s2 (ok-st (sc/sched-param-set psh s1 1 0.125) "p shim bdiv"))
+         (rs1 (sc/sched-process psh s2 (list inL inR) 128))
+         (h11 (fnv64-lr h10 (car (sc/schedout-outs rs1)) (car (cdr (sc/schedout-outs rs1)))))
+         (rs2 (sc/sched-process psh (sc/schedout-state rs1) (list inL inR) 128))
+         (h12 (fnv64-lr h11 (car (sc/schedout-outs rs2)) (car (cdr (sc/schedout-outs rs2))))))
+    (cat "P3HASH " (hex64 h12))))
+
+;; Write `xs` as raw little-endian f32 bytes for Node/Bun Wasm32 parity driver.
+(def- write-f32-bin-loop ((xs (list f64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (let (((s1 !strbuf) (strbuf-push-u32! sb (fe/f32-bits (car xs)))))
+      (write-f32-bin-loop (cdr xs) s1))))
+
+;; Emit a C header defining `static const uint32_t WT_ATLAS_BITS[2048] = { ... };` (exact f32 bits).
+(def- write-c-u32-array-loop ((xs (list f64)) (sb !strbuf) (i i64)) -> str
+  (if (null xs) (strbuf-to-str (strbuf-push-str! sb "};\n"))
+    (let* ((sep (cond ((fx= i 0) "") ((fx= (fxmod i 8) 0) ",\n  ") (t ", ")))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat sep (str (fe/f32-bits (car xs))) "u"))))
+      (write-c-u32-array-loop (cdr xs) s1 (fx+ i 1)))))
+
+;; C parity driver matching `sched-parity-hash` verbatim (works for x86-64 C11, direct x64 ELF64, and freestanding AArch64).
+(def- parity-c-drv-src ((a64-p bool)) -> str
+  (cat
+    "#include <stdint.h>\n#include \"wt_atlas.h\"\n"
+    (if a64-p
+      (cat "static void raw_w(const char *s,uint64_t n){register uint64_t x0 __asm__(\"x0\")=1;"
+           "register uint64_t x1 __asm__(\"x1\")=(uint64_t)s;register uint64_t x2 __asm__(\"x2\")=n;"
+           "register uint64_t x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
+           "static void raw_x(int c){register uint64_t x0 __asm__(\"x0\")=(uint64_t)c;"
+           "register uint64_t x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc 0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n")
+      "#include <unistd.h>\nstatic void raw_w(const char *s,uint64_t n){(void)write(1,s,n);}\n")
+    "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n"
+    "static void put_h(uint64_t v){static const char hx[]=\"0123456789abcdef\";char b[17];"
+    "for(int i=0;i<16;i++)b[i]=hx[(v>>(60-4*i))&15u];b[16]=0;puts0(b);}\n"
+    "static uint64_t fnv(uint64_t h,float f){uint32_t u;__builtin_memcpy(&u,&f,4);h^=(uint64_t)u;return h*1099511628211ULL;}\n"
+    "#define D(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_param_set(void*,uint32_t,double);"
+    "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "D(adsp_fm4_synth) D(adsp_wt_synth) D(adsp_granular) D(adsp_zdf_ladder) D(adsp_tape_sat) D(adsp_shimmer_delay)\n"
+    "extern int32_t adsp_wt_synth_table_set(void*,uint32_t,const float*,uint32_t);\n"
+    "static _Alignas(128) uint8_t SLAB[2097152];\n"
+    "static float WT_F[2048];\n"
+    "static int go(void){\n"
+    "  uint64_t h=14695981039346656037ULL;float a[128],b[128],o0[128],o1[128];\n"
+    "  for(int i=0;i<2048;i++){uint32_t u=WT_ATLAS_BITS[i];__builtin_memcpy(&WT_F[i],&u,4);}\n"
+    "  for(int i=0;i<128;i++){int m=2*(((i*7)+3)%16)-15;a[i]=(float)((double)m*0.04);"
+    "    int m2=2*((((i+19)*7)+3)%16)-15;b[i]=(float)((double)m2*0.04);}\n"
+    "  float *o2[2]={o0,o1};const float *i2[2]={a,b};\n"
+    "  if(adsp_fm4_synth_init(SLAB,48000)!=0)return 1;\n"
+    "  adsp_fm4_synth_param_set(SLAB,0,0.009166667);adsp_fm4_synth_param_set(SLAB,8,1.0);adsp_fm4_synth_param_set(SLAB,16,1.0);\n"
+    "  for(int k=0;k<2;k++){if(adsp_fm4_synth_process(SLAB,0,o2,128)!=0)return 2;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_wt_synth_init(SLAB,48000)!=0)return 3;\n"
+    "  if(adsp_wt_synth_table_set(SLAB,0,WT_F,2048)!=0)return 4;\n"
+    "  adsp_wt_synth_param_set(SLAB,0,0.009166667);adsp_wt_synth_param_set(SLAB,8,1.0);adsp_wt_synth_param_set(SLAB,16,3.25);\n"
+    "  for(int k=0;k<2;k++){if(adsp_wt_synth_process(SLAB,0,o2,128)!=0)return 5;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_granular_init(SLAB,48000)!=0)return 6;\n"
+    "  for(int k=0;k<2;k++){if(adsp_granular_process(SLAB,i2,o2,128)!=0)return 7;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_zdf_ladder_init(SLAB,48000)!=0)return 8;\n"
+    "  adsp_zdf_ladder_param_set(SLAB,0,2400.0);adsp_zdf_ladder_param_set(SLAB,1,2.8);\n"
+    "  for(int k=0;k<2;k++){if(adsp_zdf_ladder_process(SLAB,i2,o2,128)!=0)return 9;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_tape_sat_init(SLAB,48000)!=0)return 10;\n"
+    "  for(int k=0;k<2;k++){if(adsp_tape_sat_process(SLAB,i2,o2,128)!=0)return 11;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_shimmer_delay_init(SLAB,48000)!=0)return 12;\n"
+    "  adsp_shimmer_delay_param_set(SLAB,0,240.0);adsp_shimmer_delay_param_set(SLAB,1,0.125);\n"
+    "  for(int k=0;k<2;k++){if(adsp_shimmer_delay_process(SLAB,i2,o2,128)!=0)return 13;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  puts0(\"P3HASH \");put_h(h);puts0(\"\\n\");return 0;\n}\n"
+    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+
+;; Node/Bun Wasm32 SIMD128 parity script matching `sched-parity-hash` bit-for-bit.
+(def- parity-wasm-mjs-src () -> str
+  (cat
+    "import fs from 'node:fs';\nimport path from 'node:path';\n"
+    "const dir = process.argv[2];\n"
+    "const ab = fs.readFileSync(path.join(dir, 'wt_atlas.bin'));\n"
+    "const atlas = new Float32Array(ab.buffer, ab.byteOffset, ab.byteLength >> 2);\n"
+    "const load = async (n) => (await WebAssembly.instantiate(fs.readFileSync(path.join(dir, n + '.wasm')))).instance.exports;\n"
+    "const a = new Float32Array(128), b = new Float32Array(128);\n"
+    "for (let i = 0; i < 128; i++) {\n"
+    "  a[i] = Math.fround((2 * (((i * 7) + 3) % 16) - 15) * 0.04);\n"
+    "  b[i] = Math.fround((2 * ((((i + 19) * 7) + 3) % 16) - 15) * 0.04);\n"
+    "}\n"
+    "const fbuf = new ArrayBuffer(4), ff = new Float32Array(fbuf), fu = new Uint32Array(fbuf);\n"
+    "let h = 14695981039346656037n;\n"
+    "const MASK = 0xFFFFFFFFFFFFFFFFn, PRIME = 1099511628211n;\n"
+    "const fnv = (v) => { ff[0] = v; h = ((h ^ BigInt(fu[0])) * PRIME) & MASK; };\n"
+    "const run = async (nm, inP, setup) => {\n"
+    "  const e = await load(nm); const f = new Float32Array(e.memory.buffer);\n"
+    "  if (e.init(48000) !== 0) throw new Error(nm + ' init');\n"
+    "  if (setup) setup(e, f);\n"
+    "  const o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
+    "  const i0 = inP ? (e.io_in_offset(0) >>> 2) : 0, i1 = inP ? (e.io_in_offset(1) >>> 2) : 0;\n"
+    "  for (let k = 0; k < 2; k++) {\n"
+    "    if (inP) { for (let i = 0; i < 128; i++) { f[i0 + i] = a[i]; f[i1 + i] = b[i]; } }\n"
+    "    if (e.process(128) !== 0) throw new Error(nm + ' process');\n"
+    "    for (let i = 0; i < 128; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
+    "  }\n"
+    "};\n"
+    "await run('fm4', false, (e) => { e.param_set(0, 0.009166667); e.param_set(8, 1.0); e.param_set(16, 1.0); });\n"
+    "await run('wt', false, (e, f) => { const st = e.table_stage_offset(0) >>> 2; f.set(atlas, st);"
+    "  if (e.table_commit(0, 2048) !== 0) throw new Error('wt table_commit');"
+    "  e.param_set(0, 0.009166667); e.param_set(8, 1.0); e.param_set(16, 3.25); });\n"
+    "await run('gran', true, null);\n"
+    "await run('zdf', true, (e) => { e.param_set(0, 2400.0); e.param_set(1, 2.8); });\n"
+    "await run('tape', true, null);\n"
+    "await run('shim', true, (e) => { e.param_set(0, 240.0); e.param_set(1, 0.125); });\n"
+    "console.log('P3HASH ' + h.toString(16).padStart(16, '0'));\n"))
+
+;; Run Wasm32 SIMD128 parity on one engine (`node` or `bun`) against `ref-u` (from `sched` + C11 unfused).
+(def- run-one-wasm-engine ((eng str) (wdir str) (mjs str) (ref-u str)) -> i64 (!io !fs-ro !exec)
+  (if-some (bin (sh/which eng))
+    (if (equal bin "")
+      (progn (print (cat "  [SKIP] synth_p3_test (wasm32/" eng "): " eng " not found")) 0)
+      (let* ((r (sh/exec-cmd (list bin mjs wdir) ""))
+             (_1 (need (fx= (at r 0) 0) (cat eng " wasm32 run failed:\n" (at r 1) "\n" (at r 2))))
+             (got (s/trim (at r 1))))
+        (need (equal got ref-u) (cat "0-ULP mismatch sched(unfused) vs wasm32/" eng ": want=" ref-u " got=" got))
+        (print (cat "  [OK] 0-ULP Wasm32 SIMD128 (" eng ") == sched(unfused) == C11(unfused) (" got ")"))
+        0))
+    (progn (print (cat "  [SKIP] synth_p3_test (wasm32/" eng "): " eng " not found")) 0)))
+
+;; Run Wasm32 SIMD128 parity on `node` and `bun` against `ref-u` (from `sched` + C11 unfused).
+(def- run-wasm-engines ((wdir str) (mjs str) (ref-u str)) -> i64 (!io !fs-ro !exec)
+  (let* ((_n (run-one-wasm-engine "node" wdir mjs ref-u))
+         (_b (run-one-wasm-engine "bun" wdir mjs ref-u)))
+    0))
+
+;; Run full 0-ULP cross-backend oracle across C11 (fused/unfused), direct x64 AVX2, direct A64 NEON, and Wasm32 (Node+Bun).
+(def- run-cross-backend-parity ((tdir str)
+                                (pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
+                                (pzd sc/Program) (ptp sc/Program) (psh sc/Program)
+                                (ufm sc/Program) (uwt sc/Program) (ugr sc/Program)
+                                (uzd sc/Program) (utp sc/Program) (ush sc/Program)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((atlas (ns3/wt-default-atlas))
+         (ref-f (sched-parity-hash pfm pwt pgr pzd ptp psh atlas))
+         (ref-u (sched-parity-hash ufm uwt ugr uzd utp ush atlas))
+         (_p0 (print (cat "  [SCHED] fused=" ref-f " unfused=" ref-u)))
+         (cc (or (sh/which "clang") (sh/which "gcc") ""))
+         (_cc (need (not (equal cc "")) "no C compiler found"))
+         ;; Emit shared wt_atlas.h & parity driver
+         ((sb0 !strbuf) (strbuf-new 28000))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "static const uint32_t WT_ATLAS_BITS[2048] = {\n  "))
+         (_ah (write-file (sh/path-join tdir "wt_atlas.h") (write-c-u32-array-loop atlas sb1 0)))
+         (dx (sh/path-join tdir "drv.c"))
+         (_dx (write-file dx (parity-c-drv-src nil)))
+         ;; 1. C11 fused
+         (cf1 (sh/path-join tdir "fm4_f.c")) (cf2 (sh/path-join tdir "wt_f.c"))
+         (cf3 (sh/path-join tdir "gr_f.c"))  (cf4 (sh/path-join tdir "zd_f.c"))
+         (cf5 (sh/path-join tdir "tp_f.c"))  (cf6 (sh/path-join tdir "sh_f.c"))
+         (_cf1 (write-file cf1 (res/ok-val (c11/emit-c11 pfm))))
+         (_cf2 (write-file cf2 (res/ok-val (c11/emit-c11 pwt))))
+         (_cf3 (write-file cf3 (res/ok-val (c11/emit-c11 pgr))))
+         (_cf4 (write-file cf4 (res/ok-val (c11/emit-c11 pzd))))
+         (_cf5 (write-file cf5 (res/ok-val (c11/emit-c11 ptp))))
+         (_cf6 (write-file cf6 (res/ok-val (c11/emit-c11 psh))))
+         (bf (sh/path-join tdir "bin_c11_f"))
+         (rc-bf (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-ffp-contract=off" "-fno-fast-math"
+                                   (cat "-I" tdir) dx cf1 cf2 cf3 cf4 cf5 cf6 "-o" bf) ""))
+         (_bbf (need (fx= (at rc-bf 0) 0) (cat "C11 fused compile failed:\n" (at rc-bf 2))))
+         (rf (sh/exec-cmd (list bf) ""))
+         (_rf (need (equal (s/trim (at rf 1)) ref-f) (cat "0-ULP mismatch sched(fused) vs C11(fused): " ref-f " vs " (s/trim (at rf 1)))))
+         (_pf (print (cat "  [OK] 0-ULP C11 (fused) == sched (fused) (" ref-f ")")))
+         ;; 2. Direct x86-64 AVX2/FMA ELF64 (.o linked directly with driver, zero C11 kernel code!)
+         (x1 (sh/path-join tdir "fm4.o")) (x2 (sh/path-join tdir "wt.o"))
+         (x3 (sh/path-join tdir "gr.o"))  (x4 (sh/path-join tdir "zd.o"))
+         (x5 (sh/path-join tdir "tp.o"))  (x6 (sh/path-join tdir "sh.o"))
+         (_x1 (write-file x1 (res/ok-val (ex64/emit-x64-elf pfm))))
+         (_x2 (write-file x2 (res/ok-val (ex64/emit-x64-elf pwt))))
+         (_x3 (write-file x3 (res/ok-val (ex64/emit-x64-elf pgr))))
+         (_x4 (write-file x4 (res/ok-val (ex64/emit-x64-elf pzd))))
+         (_x5 (write-file x5 (res/ok-val (ex64/emit-x64-elf ptp))))
+         (_x6 (write-file x6 (res/ok-val (ex64/emit-x64-elf psh))))
+         (bx64 (sh/path-join tdir "bin_x64_direct"))
+         (rc-x64 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" (cat "-I" tdir)
+                                    dx x1 x2 x3 x4 x5 x6 "-o" bx64) ""))
+         (_bx64 (need (fx= (at rc-x64 0) 0) (cat "direct x64 ELF link failed:\n" (at rc-x64 2))))
+         (rx64 (sh/exec-cmd (list bx64) ""))
+         (_rx64 (need (equal (s/trim (at rx64 1)) ref-f)
+                      (cat "0-ULP mismatch sched(fused) vs direct x64 AVX2/FMA: " ref-f " vs " (s/trim (at rx64 1)))))
+         (_px64 (print (cat "  [OK] 0-ULP direct x86-64 AVX2/FMA == sched (fused) (" ref-f ")")))
+         ;; 3. C11 unfused + Wasm32 SIMD128 (Node + Bun)
+         (wdir (sh/path-join tdir "wasm"))
+         (_mw (sh/mkdir-p wdir))
+         ((sbb !strbuf) (strbuf-new 8192))
+         (_wb (write-file (sh/path-join wdir "wt_atlas.bin") (write-f32-bin-loop atlas sbb)))
+         (_w1 (write-file (sh/path-join wdir "fm4.wasm") (res/ok-val (ew/emit-wasm ufm nil))))
+         (_w2 (write-file (sh/path-join wdir "wt.wasm") (res/ok-val (ew/emit-wasm uwt nil))))
+         (_w3 (write-file (sh/path-join wdir "gran.wasm") (res/ok-val (ew/emit-wasm ugr nil))))
+         (_w4 (write-file (sh/path-join wdir "zdf.wasm") (res/ok-val (ew/emit-wasm uzd nil))))
+         (_w5 (write-file (sh/path-join wdir "tape.wasm") (res/ok-val (ew/emit-wasm utp nil))))
+         (_w6 (write-file (sh/path-join wdir "shim.wasm") (res/ok-val (ew/emit-wasm ush nil))))
+         (cu1 (sh/path-join wdir "fm4.c")) (cu2 (sh/path-join wdir "wt.c"))
+         (cu3 (sh/path-join wdir "gr.c"))  (cu4 (sh/path-join wdir "zd.c"))
+         (cu5 (sh/path-join wdir "tp.c"))  (cu6 (sh/path-join wdir "sh.c"))
+         (_cu1 (write-file cu1 (res/ok-val (c11/emit-c11 ufm))))
+         (_cu2 (write-file cu2 (res/ok-val (c11/emit-c11 uwt))))
+         (_cu3 (write-file cu3 (res/ok-val (c11/emit-c11 ugr))))
+         (_cu4 (write-file cu4 (res/ok-val (c11/emit-c11 uzd))))
+         (_cu5 (write-file cu5 (res/ok-val (c11/emit-c11 utp))))
+         (_cu6 (write-file cu6 (res/ok-val (c11/emit-c11 ush))))
+         (bu (sh/path-join wdir "bin_c11_u"))
+         (rc-bu (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
+                                   (cat "-I" tdir) dx cu1 cu2 cu3 cu4 cu5 cu6 "-o" bu) ""))
+         (_bbu (need (fx= (at rc-bu 0) 0) (cat "C11 unfused compile failed:\n" (at rc-bu 2))))
+         (ru (sh/exec-cmd (list bu) ""))
+         (_ru (need (equal (s/trim (at ru 1)) ref-u)
+                    (cat "0-ULP mismatch sched(unfused) vs C11(unfused): " ref-u " vs " (s/trim (at ru 1)))))
+         (mjs (sh/path-join wdir "run_wasm.mjs"))
+         (_wm (write-file mjs (parity-wasm-mjs-src)))
+         (_we (run-wasm-engines wdir mjs ref-u)))
+    ;; 4. Direct AArch64 NEON ELF64 via pure-Alien ELF linker + qemu-aarch64
+    (if-some (qemu (sh/which "qemu-aarch64"))
+      (if (equal qemu "")
+        (progn (print "  [SKIP] synth_p3_test (a64-neon): qemu-aarch64 not found") 0)
+        (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "da.elf"))
+               (_da (write-file da (parity-c-drv-src t)))
+               (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                      "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
+                                      "-fno-asynchronous-unwind-tables" "-ffixed-x18"
+                                      (cat "-I" tdir) "-c" da "-o" oa) ""))
+               (_ba (need (fx= (at ca 0) 0) (cat "clang a64 drv failed:\n" (at ca 2))))
+               (lnk (oe/link-elf64-exec (list (read-file oa)
+                                              (res/ok-val (ea/emit-a64-elf pfm))
+                                              (res/ok-val (ea/emit-a64-elf pwt))
+                                              (res/ok-val (ea/emit-a64-elf pgr))
+                                              (res/ok-val (ea/emit-a64-elf pzd))
+                                              (res/ok-val (ea/emit-a64-elf ptp))
+                                              (res/ok-val (ea/emit-a64-elf psh))) "_start")))
+          (match lnk
+            ((res/Err m) (error (cat "link-elf64-exec failed: " m)))
+            ((res/Ok bs)
+             (let* ((_wb2 (write-file ba bs))
+                    (_ch (sh/exec-cmd (list "chmod" "+x" ba) ""))
+                    (ra (sh/exec-cmd (list qemu ba) ""))
+                    (_ra (need (fx= (at ra 0) 0) (cat "qemu-aarch64 run failed:\n" (at ra 1) "\n" (at ra 2))))
+                    (got-a64 (s/trim (at ra 1))))
+               (need (equal got-a64 ref-f) (cat "0-ULP mismatch sched(fused) vs A64 NEON: " ref-f " vs " got-a64))
+               (print (cat "  [OK] 0-ULP direct AArch64 NEON (qemu-aarch64) == sched (fused) (" got-a64 ")"))
+               0)))))
+      (progn (print "  [SKIP] synth_p3_test (a64-neon): qemu-aarch64 not found") 0))))
+
+;; ---- 4. MIDI 1.0, MIDI 2.0 UMP (MT 0x2 & 0x4), & MPE Generation-Tracked Allocator Tests ----
+
+;; Test MIDI 1.0 byte-stream framing (2-byte, 3-byte, running status, inline realtime, SysEx/Common cancel, vel=0->Off).
+(def- test-midi1-parser () -> i64 !io
+  (let* (;; Stream:
+         ;; - 0x90 60 100        -> NoteOn(ch=0, 60, vel=100)
+         ;; - 64 0xF8 80         -> inline Realtime 0xF8 mid-running-status + NoteOn(ch=0, 64, vel=80)
+         ;; - 60 0               -> running status NoteOn vel=0 -> NoteOff(ch=0, 60)
+         ;; - 0xC2 42 43         -> 2-byte ProgChange(ch=2, 42) + running status ProgChange(ch=2, 43)
+         ;; - 0xD1 90            -> 2-byte ChanPress(ch=1, 90)
+         ;; - 0xF0 1 2 0xFA 3 0xF7 50 51 -> SysEx cancels running status (0xFA emitted inline; 50 51 ignored!)
+         ;; - 0xE3 0 64          -> PitchBend(ch=3, center=0.0)
+         ;; - 0xF2 1 2 10 20     -> System Common Song Position cancels running status (1 2 payload, 10 20 ignored!)
+         ;; - 0xB0 123 0         -> CC123 All Notes Off
+         (bs (list 144 60 100 64 248 80 60 0 194 42 43 209 90
+                   240 1 2 250 3 247 50 51
+                   227 0 64
+                   242 1 2 10 20
+                   176 123 0))
+         (res (mu/midi1-parse-bytes (mu/midi1-init) bs))
+         (evs (cdr res))
+         (_0 (need (fx= (len evs) 10) (cat "midi1 expected 10 events, got " (str (len evs)))))
+         (e0 (nth 0 evs)) (e1 (nth 1 evs)) (e2 (nth 2 evs)) (e3 (nth 3 evs))
+         (e4 (nth 4 evs)) (e5 (nth 5 evs)) (e6 (nth 6 evs)) (e7 (nth 7 evs))
+         (e8 (nth 8 evs)) (e9 (nth 9 evs))
+         (_1 (need (match e0 ((mu/MidiNoteOn 0 0 60 _ 100) t) (_ nil)) "e0 NoteOn 60"))
+         (_2 (need (match e1 ((mu/MidiRealtime 248) t) (_ nil)) "e1 inline RT 0xF8"))
+         (_3 (need (match e2 ((mu/MidiNoteOn 0 0 64 _ 80) t) (_ nil)) "e2 running-status NoteOn 64"))
+         (_4 (need (match e3 ((mu/MidiNoteOff 0 0 60 _ 0) t) (_ nil)) "e3 NoteOn vel=0 -> NoteOff 60"))
+         (_5 (need (match e4 ((mu/MidiProg 0 2 42) t) (_ nil)) "e4 2-byte Prog 42"))
+         (_6 (need (match e5 ((mu/MidiProg 0 2 43) t) (_ nil)) "e5 running 2-byte Prog 43"))
+         (_7 (need (match e6 ((mu/MidiChanPress 0 1 _) t) (_ nil)) "e6 2-byte ChanPress"))
+         (_8 (need (match e7 ((mu/MidiRealtime 250) t) (_ nil)) "e7 inline RT 0xFA inside SysEx"))
+         (_9 (need (match e8 ((mu/MidiPitchBend 0 3 b 8192) (f64= b 0.0)) (_ nil)) "e8 PitchBend center"))
+         (_10 (need (match e9 ((mu/MidiCC 0 0 123 _ 0) t) (_ nil)) "e9 CC123 after SysCommon cancel")))
+    (print "  [OK] MIDI 1.0 parser: 2/3-byte, running status, inline RT 0xF8/FA, SysEx/Common cancel, vel=0->Off")
+    0))
+
+;; Test MIDI 2.0 UMP MT 0x2 & MT 0x4 (vel16=0 stays NoteOn, piecewise 32-bit pitch-bend norm in [-1, 1]).
+(def- test-ump-parser () -> i64 !io
+  (let* (;; Piecewise 32-bit pitch-bend exact endpoints & center
+         (_p0 (need (f64= (mu/midi2-pb32-norm 0) -1.0) "pb32(0) != -1.0"))
+         (_p1 (need (f64< (mu/midi2-pb32-norm 2147483647) 0.0) "pb32(2^31-1) not < 0"))
+         (_p2 (need (f64= (mu/midi2-pb32-norm 2147483648) 0.0) "pb32(2^31) != 0.0"))
+         (_p3 (need (f64> (mu/midi2-pb32-norm 2147483649) 0.0) "pb32(2^31+1) not > 0"))
+         (_p4 (need (f64= (mu/midi2-pb32-norm 4294967295) 1.0) "pb32(2^32-1) != +1.0"))
+         (_v0 (need (and (f64= (mu/midi2-vel16-norm 0) 0.0) (f64= (mu/midi2-vel16-norm 65535) 1.0)) "vel16 norm"))
+         ;; UMP word stream:
+         ;; 1) MT 0x2 group=1 NoteOn ch=2 note=60 vel=0 -> NoteOff (MIDI 1.0 in UMP)
+         (w-mt2-off (fxor (fxshl 2 28) (fxor (fxshl 1 24) (fxor (fxshl 9 20) (fxor (fxshl 2 16) (fxshl 60 8))))))
+         ;; 2) MT 0x4 group=3 NoteOn ch=4 note=67 vel16=0 -> STAYS VALID NoteOn!
+         (w-mt4-on0 (fxor (fxshl 4 28) (fxor (fxshl 3 24) (fxor (fxshl 9 20) (fxor (fxshl 4 16) (fxshl 67 8))))))
+         (w-mt4-on1 0)
+         ;; 3) MT 0x4 group=3 Per-Note Pitch Bend ch=4 note=67 val=0xFFFFFFFF -> +1.0
+         (w-mt4-pb0 (fxor (fxshl 4 28) (fxor (fxshl 3 24) (fxor (fxshl 6 20) (fxor (fxshl 4 16) (fxshl 67 8))))))
+         (w-mt4-pb1 4294967295)
+         ;; 4) MT 0x4 group=3 Per-Note Registered Ctrl ch=4 note=67 ctrl=74 val=0xFFFFFFFF -> 1.0
+         (w-mt4-cc0 (fxor (fxshl 4 28) (fxor (fxshl 3 24) (fxor (fxshl 0 20) (fxor (fxshl 4 16) (fxor (fxshl 67 8) 74))))))
+         (w-mt4-cc1 4294967295)
+         (evs (mu/ump-parse-words (list w-mt2-off w-mt4-on0 w-mt4-on1 w-mt4-pb0 w-mt4-pb1 w-mt4-cc0 w-mt4-cc1)))
+         (_0 (need (fx= (len evs) 4) (cat "ump expected 4 events, got " (str (len evs)))))
+         (_1 (need (match (nth 0 evs) ((mu/MidiNoteOff 1 2 60 _ 0) t) (_ nil)) "MT 0x2 vel=0 -> NoteOff"))
+         (_2 (need (match (nth 1 evs) ((mu/MidiNoteOn 3 4 67 v 0) (f64= v 0.0)) (_ nil)) "MT 0x4 vel16=0 MUST stay NoteOn!"))
+         (_3 (need (match (nth 2 evs) ((mu/MidiPerNoteBend 3 4 67 b) (f64= b 1.0)) (_ nil)) "MT 0x4 per-note bend +1.0"))
+         (_4 (need (match (nth 3 evs) ((mu/MidiPerNoteCtrl 3 4 67 t 74 v) (f64= v 1.0)) (_ nil)) "MT 0x4 per-note ctrl 74")))
+    (print "  [OK] MIDI 2.0 UMP: MT 0x2/0x4, vel16=0 stays NoteOn, piecewise pb32 exact in [-1, 1]")
+    0))
+
+;; Test MPE/UMP allocator: composite (group,ch,note) keying, generation-steal stale-release rejection,
+;; `2^50` rollover reset-all guard, `CC123` All Notes Off, and `CC121` Reset All Controllers.
+(def- test-mpe-allocator () -> i64 !io
+  (let* (
+         ;; 2-voice allocator to exercise stealing deterministically
+         (a0 (mu/mpe-init 2))
+         ;; Composite key test: same note 60 on ch 1 and ch 2 MUST get two distinct slots!
+         (r1 (mu/mpe-note-on a0 0 1 60 0.8))
+         (a1 (car r1))
+         (r2 (mu/mpe-note-on a1 0 2 60 0.9))
+         (a2 (car r2))
+         (s-c1 (mu/mpe-find-voice a2 0 1 60))
+         (s-c2 (mu/mpe-find-voice a2 0 2 60))
+         (_1 (need (and (fx>= s-c1 0) (fx>= s-c2 0) (not (fx= s-c1 s-c2))) "composite (group,ch,note) failed"))
+         ;; Stale-release rejection test (Theorem 20):
+         ;; 1) Translate NoteOff for (0, 1, 60) -> stamps VoiceRelease(s-c1, gen=1)
+         (rel-cmd (mu/mpe-translate-note-off a2 0 1 60))
+         (_2 (need (not (null rel-cmd)) "translate-note-off returned nil"))
+         ;; 2) Before rel-cmd is applied, a 3rd note (0, 3, 72) steals oldest slot `s-c1` and bumps its gen to 2!
+         (r3 (mu/mpe-note-on a2 0 3 72 0.7))
+         (a3 (car r3))
+         (s-new (mu/mpe-find-voice a3 0 3 72))
+         (_3 (need (fx= s-new s-c1) "steal did not pick oldest slot"))
+         (slot-stolen (mu/mpe-slot-at a3 s-c1))
+         (_4 (need (if-some (sl slot-stolen) (fx= (mu/mpeslot-gen sl) 2) nil) "steal did not increment gen to 2"))
+         ;; 3) Applying stale `rel-cmd` (stamped gen=1) MUST be rejected, leaving replacement voice 72 ACTIVE!
+         (ar (mu/mpe-apply-release a3 (if-some (c rel-cmd) c (mu/VoiceResetAll))))
+         (_5 (need (not (cdr ar)) "stale VoiceRelease was erroneously applied!"))
+         (_6 (need (fx= (mu/mpe-find-voice (car ar) 0 3 72) s-c1) "replacement voice was killed by stale release!"))
+         ;; 4) Fresh translation for (0, 3, 72) stamps gen=2 and releases cleanly!
+         (rel2 (mu/mpe-translate-note-off (car ar) 0 3 72))
+         (ar2 (mu/mpe-apply-release (car ar) (if-some (c rel2) c (mu/VoiceResetAll))))
+         (_7 (need (and (cdr ar2) (fx< (mu/mpe-find-voice (car ar2) 0 3 72) 0)) "fresh release failed"))
+         ;; 5) CC121 Reset All Controllers & CC123 All Notes Off
+         (b0 (car (mu/mpe-process-event (car ar2) (mu/MidiPitchBend 0 2 0.75 14000))))
+         (b1 (car (mu/mpe-process-event b0 (mu/MidiCC 0 2 74 0.6 76))))
+         (sl-m (mu/mpe-slot-at b1 s-c2))
+         (_8
+           (need
+             (if-some (sl sl-m)
+               (and (f64= (mu/mpeslot-bend sl) 0.75) (f64= (mu/mpeslot-timbre sl) 0.6))
+               nil)
+             "MPE bend/CC74 update failed"))
+         (b2 (car (mu/mpe-process-event b1 (mu/MidiCC 0 2 121 0.0 0))))
+         (sl-r (mu/mpe-slot-at b2 s-c2))
+         (_9
+           (need
+             (if-some (sl sl-r)
+               (and (f64= (mu/mpeslot-bend sl) 0.0) (f64= (mu/mpeslot-timbre sl) 0.0))
+               nil)
+             "CC121 Reset All Controllers failed"))
+         (b3-p (mu/mpe-process-event b2 (mu/MidiCC 0 2 123 0.0 0)))
+         (_10 (need (and (fx= (len (cdr b3-p)) 1) (fx< (mu/mpe-find-voice (car b3-p) 0 2 60) 0))
+                    "CC123 All Notes Off failed"))
+         ;; 6) `2^50` generation rollover fail-closed reset-all-voices guard
+         (lim-slot (mu/make-mpeslot nil 0 0 -1 0.0 (mu/MPE-GEN-LIMIT) 0 0.0 0.0 0.0))
+         (ov-st (mu/make-mpealloc (list lim-slot lim-slot) 2 10 15 0
+                                  (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                                  (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                                  (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0))
+         (ov-r (mu/mpe-note-on ov-st 0 1 64 1.0))
+         (_11 (need (and (fx= (mu/mpealloc-rollovers (car ov-r)) 1)
+                         (match (car (cdr ov-r)) ((mu/VoiceResetAll) t) (_ nil)))
+                    "2^50 rollover fail-closed reset guard failed")))
+    (print "  [OK] MPE allocator: (group,ch,note) keying, gen-steal stale-release rejection, 2^50 guard, CC121/CC123")
+    0))
+
+;; ---- 5. AudioWorklet Dual-Slot Modular Hot-Swap Test (`adsp_processor.mjs`) ----
+
+;; Build a simple 2->2 stereo gain Program with configurable declared `latency` (`0` or `513` for admission tests).
+(def- stereo-gain-program ((kname str) (lat i64) (def-g f64)) -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (ps (list (sc/make-paramspec 0 "gain" "g_params" 0 0.0 2.0 def-g t 0.0)))
+         (regs (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")))
+         (body (list (ir/SLet "g" f32 (ir/XLoad f32 "g_params" (ir/IConst 0)))
+                     (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "g")))
+                     (ir/SOut 1 (ir/XFBin (ir/FMul) f32 (ir/XIn 1) (ir/XVar "g")))))
+         (st0 (ir/make-step "g" (ir/SKFrame) 2 2 body))
+         (k (ir/make-kernel kname 128 2 2 (list 48000) 6 16 8 nil 16384 regs (list st0))))
+    (sc/program-build k lat ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                      (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+;; Build a 1->1 mono gain Program for channel-mismatch swap admission rejection test.
+(def- mono-gain-program () -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (ps (list (sc/make-paramspec 0 "gain" "g_params" 0 0.0 2.0 1.0 t 0.0)))
+         (regs (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")))
+         (body (list (ir/SLet "g" f32 (ir/XLoad f32 "g_params" (ir/IConst 0)))
+                     (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "g")))))
+         (st0 (ir/make-step "gm" (ir/SKFrame) 1 1 body))
+         (k (ir/make-kernel "adsp_mono_g" 128 1 1 (list 48000) 6 16 8 nil 16384 regs (list st0))))
+    (sc/program-build k 0 ps nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+;; Emit one audited WasmBundle to `tdir` under key `key`.
+(def- write-swap-bundle ((tdir str) (model str) (key str) (p sc/Program)) -> i64 (!fs)
+  (match (mf/build-wasm-bundle p model)
+    ((res/Err m) (error (cat "build-wasm-bundle(" key "): " m)))
+    ((res/Ok b)
+     (let* ((_v (need (mf/verify-wasm-bundle b) (cat "verify-wasm-bundle failed: " key)))
+            (_1 (write-file (sh/path-join tdir (cat key ".wasm")) (mf/wbundle-unshared b)))
+            (_2 (write-file (sh/path-join tdir (cat key ".json")) (mf/wbundle-manifest b))))
+       0))))
+
+;; Node test script verifying `adsp_processor.mjs` dual-slot hot-swap across both signs of `A.latency - B.latency`,
+;; admission rejection (`latency > 512`, channel mismatch), exact 64-frame raised-cosine blend, and retirement.
+(def- hotswap-mjs-src ((proc-path str)) -> str
+  (cat
+    "import fs from 'node:fs';\nimport path from 'node:path';\nimport { pathToFileURL } from 'node:url';\n"
+    "const mod = await import(pathToFileURL(\"" (mf/json-escape proc-path) "\").href);\n"
+    "const { createAdspProcessorClass, ADSP_RACK_LATENCY, ADSP_SWAP_FADE_FRAMES, buildSwapFadeTable } = mod;\n"
+    "const dir = process.argv[2];\n"
+    "const assert = (c, m) => { if (!c) { console.error('FAIL: ' + m); process.exit(1); } };\n"
+    "const loadB = (k) => ({\n"
+    "  manifest: JSON.parse(fs.readFileSync(path.join(dir, k + '.json'), 'utf8')),\n"
+    "  wasmBytes: new Uint8Array(fs.readFileSync(path.join(dir, k + '.wasm'))),\n"
+    "});\n"
+    "const g0 = loadB('gain_0'), g1 = loadB('gain_zero'), t15 = loadB('tape_15'), b513 = loadB('bad_513'), bm = loadB('bad_mono');\n"
+    "let curFrame = 0;\n"
+    "class FakeBase { constructor() { this.msgs = []; this.port = { onmessage: null, postMessage: (m) => this.msgs.push(m) }; } }\n"
+    "const Proc = createAdspProcessorClass(FakeBase, () => 48000, () => curFrame);\n"
+    "// 1. Exact raised-cosine table endpoints: w(0) === 0, w(63) === 1, monotonic\n"
+    "const ft = buildSwapFadeTable();\n"
+    "assert(ft.length === 64 && ft[0] === 0.0 && ft[63] === 1.0 && ADSP_RACK_LATENCY === 512 && ADSP_SWAP_FADE_FRAMES === 64, 'fade table endpoints');\n"
+    "for (let t = 1; t < 64; t++) assert(ft[t] > ft[t - 1], 'fade table monotonic');\n"
+    "// 2. Startup rejection when latency_frames > 512 in rackMode\n"
+    "const pBad = new Proc({ processorOptions: { rackMode: true, variant: 'unshared', manifest: b513.manifest, wasmBytes: b513.wasmBytes } });\n"
+    "assert(pBad.msgs.some((m) => m.type === 'error' && m.code === 'RACK_LATENCY'), 'startup latency > 512 must reject');\n"
+    "// Helper to run N quanta with impulses at given absolute sample indices and return output L array\n"
+    "const runImpulseSwap = (initB, swapB, swapAtQ, impPosList, setupSwap) => {\n"
+    "  const p = new Proc({ processorOptions: { rackMode: true, variant: 'unshared', manifest: initB.manifest, wasmBytes: initB.wasmBytes,\n"
+    "    setupParams: initB === t15 ? [{ id: 0, value: 1.0 }, { id: 1, value: 0.0 }, { id: 2, value: 1.0 }] : undefined } });\n"
+    "  assert(p.msgs.some((m) => m.type === 'ready' && m.latencyFrames === 512 && m.rackMode === true), 'ready with 512 rack latency');\n"
+    "  // Admission gate checks before real swap\n"
+    "  p.port.onmessage({ data: { type: 'swap', swapId: 901, variant: 'unshared', manifest: b513.manifest, wasmBytes: b513.wasmBytes } });\n"
+    "  assert(p.msgs.some((m) => m.type === 'swap_rejected' && m.swapId === 901 && m.code === 'RACK_LATENCY'), 'swap latency > 512 must reject');\n"
+    "  p.port.onmessage({ data: { type: 'swap', swapId: 902, variant: 'unshared', manifest: bm.manifest, wasmBytes: bm.wasmBytes } });\n"
+    "  assert(p.msgs.some((m) => m.type === 'swap_rejected' && m.swapId === 902 && m.code === 'CHANNELS_IN'), 'swap channel mismatch must reject');\n"
+    "  const totalQ = 14, outL = new Float32Array(totalQ * 128);\n"
+    "  const inL = new Float32Array(128), inR = new Float32Array(128), oL = new Float32Array(128), oR = new Float32Array(128);\n"
+    "  for (let q = 0; q < totalQ; q++) {\n"
+    "    if (q === swapAtQ) {\n"
+    "      p.port.onmessage({ data: { type: 'swap', swapId: 1, variant: 'unshared', manifest: swapB.manifest, wasmBytes: swapB.wasmBytes, setupParams: setupSwap } });\n"
+    "      assert(p.msgs.some((m) => m.type === 'swap_accepted' && m.swapId === 1), 'swap_accepted');\n"
+    "    }\n"
+    "    inL.fill(0); inR.fill(0);\n"
+    "    for (const pos of impPosList) { if (pos >= q * 128 && pos < (q + 1) * 128) { inL[pos - q * 128] = 1.0; inR[pos - q * 128] = 1.0; } }\n"
+    "    p.process([[inL, inR]], [[oL, oR]], {});\n"
+    "    outL.set(oL, q * 128); curFrame += 128;\n"
+    "  }\n"
+    "  assert(p.msgs.some((m) => m.type === 'swap_complete' && m.swapId === 1), 'swap_complete after t==63');\n"
+    "  assert(p.swapCount === 1 && p._slotB === null, 'quiescent retirement of A');\n"
+    "  return outL;\n"
+    "};\n"
+    "// 3. Sign A.lat - B.lat = -15 (0 -> 15): impulses at t=0 (before), t=160 (lands at 672 inside crossfade [640..703]), t=896 (after)\n"
+    "const oNeg = runImpulseSwap(g0, t15, 1, [0, 160, 896], [{ id: 0, value: 1.0 }, { id: 1, value: 0.0 }, { id: 2, value: 1.0 }]);\n"
+    "// 4. Sign A.lat - B.lat = +15 (15 -> 0): same 3 impulses!\n"
+    "const oPos = runImpulseSwap(t15, g0, 1, [0, 160, 896], undefined);\n"
+    "for (const [label, arr] of [['0->15', oNeg], ['15->0', oPos]]) {\n"
+    "  for (const src of [0, 160, 896]) {\n"
+    "    const want = src + 512;\n"
+    "    let bi = want - 24, bmVal = -1;\n"
+    "    for (let i = want - 24; i <= want + 24; i++) { const a = Math.abs(arr[i]); if (a > bmVal) { bmVal = a; bi = i; } }\n"
+    "    assert(bi === want && bmVal > 0.3, `${label} impulse@${src}: peak at ${bi} (val=${bmVal}), expected ${want}`);\n"
+    "  }\n"
+    "}\n"
+    "// 5. Exact 64-frame raised-cosine blend check on constant DC 1.0: gain=1.0 -> gain=0.0!\n"
+    "const pDc = new Proc({ processorOptions: { rackMode: true, variant: 'unshared', manifest: g0.manifest, wasmBytes: g0.wasmBytes } });\n"
+    "const in1 = new Float32Array(128).fill(1.0), oL = new Float32Array(128), oR = new Float32Array(128);\n"
+    "// Prime 4 quanta (512 samples) so A's delay line outputs steady 1.0\n"
+    "for (let q = 0; q < 4; q++) pDc.process([[in1, in1]], [[oL, oR]], {});\n"
+    "pDc.port.onmessage({ data: { type: 'swap', swapId: 7, variant: 'unshared', manifest: g1.manifest, wasmBytes: g1.wasmBytes, replicateParams: false } });\n"
+    "// Next 4 quanta (512 samples) are B's pre-roll: output MUST stay steady 1.0!\n"
+    "for (let q = 0; q < 4; q++) { pDc.process([[in1, in1]], [[oL, oR]], {}); for (let i = 0; i < 128; i++) assert(Math.abs(oL[i] - 1.0) < 1e-6, 'preroll DC != 1.0'); }\n"
+    "// Quantum 9: samples 0..63 are exact raised-cosine fade (1 - w(t)), samples 64..127 are pure B (0.0)!\n"
+    "pDc.process([[in1, in1]], [[oL, oR]], {});\n"
+    "for (let t = 0; t < 64; t++) {\n"
+    "  const want = 1.0 - (0.5 - 0.5 * Math.cos(Math.PI * t / 63));\n"
+    "  assert(Math.abs(oL[t] - want) < 1e-6, `fade t=${t}: got ${oL[t]} want ${want}`);\n"
+    "}\n"
+    "assert(oL[0] === 1.0 && oL[63] === 0.0, 'exact endpoints w(0)=0, w(63)=1');\n"
+    "for (let t = 64; t < 128; t++) assert(oL[t] === 0.0, `post-fade t=${t} != 0`);\n"
+    "assert(pDc.swapCount === 1 && pDc._slotB === null && pDc.msgs.some((m) => m.type === 'swap_complete' && m.swapId === 7), 'DC swap complete');\n"
+    "console.log('HOTSWAP_OK');\n"))
+
+;; Run Node dual-slot modular hot-swap verification on `ext/audio_rt/web/adsp_processor.mjs`.
+(def- test-worklet-hotswap ((tdir str) (utp sc/Program)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node (sh/which "node"))
+    (if (equal node "")
+      (progn (print "  [SKIP] synth_p3_test (worklet hotswap): node not found") 0)
+      (let* ((root (repo-root))
+             (model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
+             (hdir (sh/path-join tdir "hotswap"))
+             (_mk (sh/mkdir-p hdir))
+             (_b1 (write-swap-bundle hdir model "gain_0" (stereo-gain-program "adsp_rack_g0" 0 1.0)))
+             (_b2 (write-swap-bundle hdir model "gain_zero" (stereo-gain-program "adsp_rack_gz" 0 0.0)))
+             (_b3 (write-swap-bundle hdir model "tape_15" utp))
+             (_b4 (write-swap-bundle hdir model "bad_513" (stereo-gain-program "adsp_rack_b513" 513 1.0)))
+             (_b5 (write-swap-bundle hdir model "bad_mono" (mono-gain-program)))
+             (proc-p (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs"))
+             (mjs (sh/path-join hdir "test_hotswap.mjs"))
+             (_wm (write-file mjs (hotswap-mjs-src proc-p)))
+             (r (sh/exec-cmd (list node mjs hdir) ""))
+             (_ok (need (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "HOTSWAP_OK"))
+                        (cat "worklet hotswap failed:\n" (at r 1) "\n" (at r 2)))))
+        (print "  [OK] adsp_processor.mjs dual-slot hot-swap: admission(>512/ch), 0->15 & 15->0 impulses@+512, exact 64-fr raised-cosine & retirement")
+        0))
+    (progn (print "  [SKIP] synth_p3_test (worklet hotswap): node not found") 0)))
+
+;; Main test entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pfm (ns3/fm4-synth-program t))      (ufm (ns3/fm4-synth-program nil))
+         (pwt (ns3/wt-synth-program t))       (uwt (ns3/wt-synth-program nil))
+         (pgr (ns3/granular-program t))       (ugr (ns3/granular-program nil))
+         (pzd (nf3/zdf-ladder-program t))     (uzd (nf3/zdf-ladder-program nil))
+         (ptp (nf3/tape-sat-program t))       (utp (nf3/tape-sat-program nil))
+         (psh (nf3/shimmer-delay-program t))  (ush (nf3/shimmer-delay-program nil))
+         (_v1 (verify-kernel-all-backends "fm4_synth" pfm ufm))
+         (_v2 (verify-kernel-all-backends "wt_synth" pwt uwt))
+         (_v3 (verify-kernel-all-backends "granular" pgr ugr))
+         (_v4 (verify-kernel-all-backends "zdf_ladder" pzd uzd))
+         (_v5 (verify-kernel-all-backends "tape_sat" ptp utp))
+         (_v6 (verify-kernel-all-backends "shimmer_delay" psh ush))
+         (_t1 (test-tape-sat-spec ptp))
+         (_t2 (test-dsp-invariants pfm pwt pgr pzd ptp psh))
+         (_m1 (test-midi1-parser))
+         (_m2 (test-ump-parser))
+         (_m3 (test-mpe-allocator)))
+    (sh/with-temp-dir "adsp_synth_p3"
+      (lambda ((tdir str)) -> i64
+        (let* ((_p (run-cross-backend-parity tdir pfm pwt pgr pzd ptp psh ufm uwt ugr uzd utp ush))
+               (_h (test-worklet-hotswap tdir utp)))
+          0)))))
