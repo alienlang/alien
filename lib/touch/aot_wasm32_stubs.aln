@@ -39,11 +39,12 @@
       (cat (we/u32-leb (len full)) full)))
 
   ;; Helper 25: __w_trap(code:i32) -> i64 (AM_NIL=1); reads cur_ctx=global 3, cur_err=global 4.
+  ;; Keeps both ctx->trap and *cur_err sticky on the first non-zero trap code.
   (def build-local-trap-fn () -> str
     (let* (((s0 !strbuf) (strbuf-new 64))
            ((s1 !strbuf) (opu! (op! (mem! (opu! s0 (we/OP-GLOBAL-GET) 3) (we/OP-I32-LOAD) 2 68) (we/OP-I32-EQZ)) (we/OP-IF) 64))
-           ((s2 !strbuf) (op! (mem! (opu! (opu! s1 (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0) (we/OP-I32-STORE) 2 68) (we/OP-END)))
-           ((s3 !strbuf) (mem! (opu! (opu! s2 (we/OP-GLOBAL-GET) 4) (we/OP-LOCAL-GET) 0) (we/OP-I32-STORE) 2 0))
+           ((s2 !strbuf) (mem! (opu! (opu! s1 (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0) (we/OP-I32-STORE) 2 68))
+           ((s3 !strbuf) (op! (mem! (opu! (opu! s2 (we/OP-GLOBAL-GET) 4) (we/OP-LOCAL-GET) 0) (we/OP-I32-STORE) 2 0) (we/OP-END)))
            ((s4 !strbuf) (op! (opi64! s3 1) (we/OP-END))))
       (wrap-fn (we/u32-leb 0) (strbuf-to-str s4))))
 
@@ -53,12 +54,14 @@
            ((s1 !strbuf) (op! (mem! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-I32-LOAD) 2 0) (we/OP-END))))
       (wrap-fn (we/u32-leb 0) (strbuf-to-str s1))))
 
-  ;; Shared 15B non-leaf epilogue helper: () -> void (ctx->depth -= 1 via global 3).
+  ;; Shared non-leaf epilogue helper: () -> void (saturating ctx->depth -= 1 via global 3; prevents underflow).
   (def build-local-leave-fn () -> str
-    (let* (((s0 !strbuf) (opu! (opu! (strbuf-new 32) (we/OP-GLOBAL-GET) 3) (we/OP-GLOBAL-GET) 3))
-           ((s1 !strbuf) (op! (ops! (mem! s0 (we/OP-I32-LOAD) 2 44) (we/OP-I32-CONST) 1) (we/OP-I32-SUB)))
-           ((s2 !strbuf) (op! (mem! s1 (we/OP-I32-STORE) 2 44) (we/OP-END))))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str s2))))
+    (let* ((locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
+           ((s0 !strbuf) (opu! (mem! (opu! (strbuf-new 48) (we/OP-GLOBAL-GET) 3) (we/OP-I32-LOAD) 2 44) (we/OP-LOCAL-TEE) 0))
+           ((s1 !strbuf) (opu! (opu! s0 (we/OP-IF) 64) (we/OP-GLOBAL-GET) 3))
+           ((s2 !strbuf) (op! (ops! (opu! s1 (we/OP-LOCAL-GET) 0) (we/OP-I32-CONST) 1) (we/OP-I32-SUB)))
+           ((s3 !strbuf) (op! (op! (mem! s2 (we/OP-I32-STORE) 2 44) (we/OP-END)) (we/OP-END))))
+      (wrap-fn locs (strbuf-to-str s3))))
 
   ;; Batch 4-slot scratch stager: (a:i64, b:i64, c:i64, d:i64, off:i32) -> void.
   ;; Writes [a,b,c,d] into linear memory at (global 1 aot_sp) + off + {0,8,16,24}.
@@ -141,12 +144,14 @@
                                (we/OP-LOCAL-TEE) 2))
            ((s6 !strbuf) (op! (op! (ops! (opu! (op! s5 (we/OP-I32-EQZ)) (we/OP-IF) 64)
                                          (we/OP-I32-CONST) 0) (we/OP-RETURN)) (we/OP-END)))
-           ;; nspaces = ctx->nspaces; if !nspaces return 0
+           ;; nspaces = min(ctx->nspaces, 8); if !nspaces return 0 (guards AM_MAX_SPACES=8)
            ((s7 !strbuf) (opu! (op! (opu! (mem! (opu! s6 (we/OP-LOCAL-GET) 10) (we/OP-I32-LOAD) 2 40)
                                           (we/OP-LOCAL-TEE) 4) (we/OP-I32-EQZ)) (we/OP-IF) 64))
            ((s7a !strbuf) (op! (op! (ops! s7 (we/OP-I32-CONST) 0) (we/OP-RETURN)) (we/OP-END)))
+           ((s7b !strbuf) (opu! (op! (ops! (opu! s7a (we/OP-LOCAL-GET) 4) (we/OP-I32-CONST) 8) (we/OP-I32-GT-U)) (we/OP-IF) 64))
+           ((s7c !strbuf) (op! (opu! (ops! s7b (we/OP-I32-CONST) 8) (we/OP-LOCAL-SET) 4) (we/OP-END)))
            ;; Unified loop over spaces[0..nspaces-1] (eliminates duplicated spaces[0] peel).
-           ((s8 !strbuf) (opu! (ops! s7a (we/OP-I32-CONST) 0) (we/OP-LOCAL-SET) 3))
+           ((s8 !strbuf) (opu! (ops! s7c (we/OP-I32-CONST) 0) (we/OP-LOCAL-SET) 3))
            ;; block $done { loop $lp { if i >=u nspaces br $done (1)
            ((s9 !strbuf) (opu! (opu! s8 (we/OP-BLOCK) 64) (we/OP-LOOP) 64))
            ((s10 !strbuf) (opu! (op! (opu! (opu! s9 (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 4) (we/OP-I32-GE-U))
