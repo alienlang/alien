@@ -6,9 +6,11 @@
 ;;;   2. lib/os_vault_ble_bridge.aln lifecycle (save -> load -> epoch bump -> revoke -> sticky VLT-LOCK-TERMINAL).
 ;;;   3. lib/os_whole_wl_v4_access.aln AOSW3 whole-OS roots (ble-slot, ble-bond, ble-revoke, ft-roam, failover, owe-v4).
 ;;;   4. lib/os_boot_wl_v4_policy.aln AOSWL1 v2 + AOSN1POL v7 joint boot validation (canonical + tampered fixtures).
+;;;   5. --require-lean: run_verify.aln --verify-acr-file on OsNetWlV4Comp{Extracted,Safety}.lean.
 
 (import result :as res)
 (import str :as s)
+(import sh :as sh)
 (import os_vault_ui_abi :as vui)
 (import os_vault_access :as va)
 (import os_vault_ble_bridge :as bleb)
@@ -229,6 +231,11 @@
                   "G2: revoked handle has state=REVOKED, epoch=3, ltk-slot-id=0" ok))
          (ok (chk (res/err-p (bleb/vlt-ble-bond-load st4 45 12 1 3 3 peer-hash 7 1 0 0))
                   "G2: load on revoked bond slot refused" ok))
+         (ok (chk (and (res/err-p (bleb/vlt-ble-bond-revoke st4 45 12 1 3 3 1 1 1))
+                       (res/err-p (bleb/vlt-ble-bond-revoke-checked st3 45 12 1 2 3 1 1 1 0 1 1))
+                       (res/err-p (bleb/vlt-ble-bond-revoke-checked st3 45 12 1 2 3 1 1 1 1 0 1))
+                       (res/err-p (bleb/vlt-ble-bond-revoke-checked st3 45 12 1 2 3 1 1 1 1 1 0)))
+                  "G2: R416 double-revoke on REVOKED slot and missing refence/owner/queue bits refused" ok))
          ;; 6. Sticky VLT-LOCK-TERMINAL & VLT-MAX-ID exhaustion block unlock AND all further bond ops!
          (st-term (bleb/vlt-ble-bridge-enter-terminal st3))
          (rec-s2 (v4abi/make-readybondrecord 105 2 peer-hash 7 31 32 33))
@@ -381,13 +388,41 @@
                   "G4: out-of-range boot tier=10 rejected fail-closed" ok)))
     ok))
 
+;; Execute run_verify.aln --verify-acr-file on each composition Lean proof file.
+(def- test-lean-loop ((fs (list str)) (ok bool)) -> bool (!io !exec)
+  (if (null fs)
+    ok
+    (let* ((f (car fs))
+           (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                 "./bench/verify/run_verify.aln" "--verify-acr-file" f) ""))
+           (ok (chk (fx= (at r 0) 0)
+                    (cat "Lean verify failed on " f ": " (at r 2)) ok)))
+      (test-lean-loop (cdr fs) ok))))
+
+;; Run Lean 4.36.0 verification via run_verify.aln --verify-acr-file on both composition Lean files.
+(def- test-lean-comp () -> bool (!io !exec)
+  (test-lean-loop (list "bench/verify/os/OsNetWlV4CompExtracted.lean"
+                        "bench/verify/os/OsNetWlV4CompSafety.lean") t))
+
+;; Check whether CLI arguments contain flag.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (if (null args) nil (or (equal (car args) flag) (has-flag-p (cdr args) flag))))
+
 ;; CLI entry point for tests/run_os_net_wl_v4_composition_test.aln.
-(def xa-cli-main () -> i64 !io
-  (let* ((ok t)
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (sys-argv))
+         (req-lean (has-flag-p args "--require-lean"))
+         (ok t)
          (ok (and (test-ble-bond-kind-policy) ok))
          (ok (and (test-ble-bond-bridge-lifecycle) ok))
          (ok (and (test-aosw3-whole-roots) ok))
-         (ok (and (test-boot-wl-v4-joint) ok)))
+         (ok (and (test-boot-wl-v4-joint) ok))
+         (ok (if req-lean
+               (and (test-lean-comp) ok)
+               (progn (print "[SKIP] os_net_wl_v4_composition Lean 4 proof check: pass --require-lean to enable") ok))))
     (if ok
-      (progn (print "[PASS] run_os_net_wl_v4_composition_test: all 4 groups (PREREQ-BLE-BOND, vault BLE bridge, AOSW3 v4 roots, joint boot v2+v7)") 0)
+      (progn (print (if req-lean
+                      "[PASS] run_os_net_wl_v4_composition_test: all 4 groups & Lean 4 composition proofs OK"
+                      "[PASS] run_os_net_wl_v4_composition_test: all 4 groups (PREREQ-BLE-BOND, vault BLE bridge, AOSW3 v4 roots, joint boot v2+v7; Lean skipped)"))
+             0)
       (progn (print-err "[FAIL] run_os_net_wl_v4_composition_test") 1))))

@@ -8,6 +8,7 @@
 ;;;   4. BLE 5.x LESC (f4/f5/f6/g2) + RPA resolution + 4-slot concurrent reassembly + ATT 0x12 fence.
 ;;;   5. 802.15.4 6LoWPAN 1,280 B fragmentation/reassembly + live AES-128-CCM* + tamper/replay faults.
 ;;;   6. WWAN MBIM NTB32 + Wi-Fi <-> WWAN failover Case A + drop/RFKILL/USB-reset fault injection.
+;;;   7. Live os_vault_broker + os_vault_ble_bridge + WlCryptoPort BLE-bond lifecycle E2E (Group 8).
 
 (import result :as res)
 (import str :as s)
@@ -26,6 +27,13 @@
 (import os_net_wwan :as wwan)
 (import os_net_wl_failover :as fo)
 (import os_net_wl_sim_bus :as bus)
+(import os_vault_ui_abi :as vui)
+(import os_vault_abi :as vabi)
+(import os_vault_access :as va)
+(import os_vault_store :as vs)
+(import os_vault_lease :as vl)
+(import os_vault_broker :as vb)
+(import os_vault_ble_bridge :as bleb)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Helpers
@@ -584,10 +592,179 @@
     ok))
 
 ;; ---------------------------------------------------------------------------
-;; 9. Entrypoint
+;; 9. Suite 8: Live os_vault_broker + os_vault_ble_bridge BLE-Bond Lifecycle E2E
 ;; ---------------------------------------------------------------------------
 
-;; Run all 6 E2E wireless live-crypto & multi-daemon loopback suites.
+;; Deterministic HKDF DRBG for live VaultBroker genesis and unlock in Group 8.
+(def- mk-vault-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str)
+    (cr/hkdf-sha256 seed lbl "wl-e2e-vault-drbg" n)))
+
+;; Minimal test VaultPolicy with fast TEST-KDF flags for live VaultBroker E2E.
+(def- mk-wl-vault-policy () -> vabi/VaultPolicy
+  (vabi/make-vaultpolicy
+    11 (vabi/AOSVP1-FLAG-TEST-KDF)
+    64 32768 1 8 1 3 900000
+    (list 13) nil 0))
+
+;; Identity kernel hook for live VaultBroker unlock calls without mid-flight faults.
+(def- id-vault-k ((k vl/VaultKernel)) -> vl/VaultKernel k)
+
+;; Verify zero-reveal, zero-export, zero-delegation, and dom=19 CRUD refusal on VLT-KIND-OS-BLE-BOND (12).
+(def- check-ble-bond-broker-policy ((b0 vb/VaultBroker) (rng (fn (i64 str) (res/Result str str))) (ok bool))
+    -> bool !io
+  (let* ((e-ble (vabi/make-vaultplainentry (vui/VLT-CAT-OS) (vui/VLT-KIND-OS-BLE-BOND) 3 0 0 0 1000
+                  0 0 0 0 0 0 0 0 0 "BLE-Peer" "" "os://ble/peer1" "" "" "" "" "0123456789abcdef"))
+         (cr-ble (vb/vlt-b-ui-create b0 (vui/VLT-DOM-ALIEN-KEY) 1 e-ble 0 rng))
+         (rev-k12 (va/os-vlt-reveal-ok (vui/VLT-DOM-ALIEN-KEY) 0 1 (vui/VLT-KIND-OS-BLE-BOND) 0
+                    1 1 (vui/VLT-DOM-VAULTD) (vui/VLT-SYSTGT-ACTION) (vui/VLT-OP-REVEAL)
+                    1 1 1 1 1 (vui/VLT-DECISION-ALLOW) 1 1))
+         (sess0 (vb/vaultbroker-session b0))
+         (e-wifi (vabi/make-vaultplainentry (vui/VLT-CAT-OS) (vui/VLT-KIND-OS-WIFI) 3 0 0 0 1001
+                   0 0 0 0 0 0 0 0 7 "LabWiFi" "" "os://wifi/lab" "" "" "" "" "wpa3-psk-00001111"))
+         (w-cr (if (null sess0) (res/Err "locked")
+                 (vs/vlt-store-create-entry (vb/vaultbroker-backend b0) sess0 e-wifi rng)))
+         (b-w (if (res/ok-p w-cr)
+                (vb/make-vaultbroker (vb/vaultbroker-kernel b0) (cdr (car (res/ok-val w-cr)))
+                                     (cdr (res/ok-val w-cr)) nil t)
+                b0))
+         (rev-os (vb/vlt-b-ui-reveal b-w (vui/VLT-DOM-ALIEN-KEY) 1 1 999 1000 1000 id-vault-k)))
+    (chk (and (res/err-p cr-ble)
+              (not rev-k12)
+              (not (vui/vlt-kind-revealable-p (vui/VLT-KIND-OS-BLE-BOND)))
+              (not (vui/vlt-kind-exportable-p (vui/VLT-KIND-OS-BLE-BOND)))
+              (not (vui/vlt-kind-delegable-p (vui/VLT-KIND-OS-BLE-BOND)))
+              (res/err-p (bleb/vlt-ble-op-policy-check (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) (vui/VLT-OP-REVEAL)))
+              (res/err-p (bleb/vlt-ble-op-policy-check (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) (bleb/BLE-BOND-OP-EXPORT)))
+              (res/err-p (bleb/vlt-ble-op-policy-check (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) (bleb/BLE-BOND-OP-DELEGATE)))
+              (res/err-p rev-os))
+         "G8(a): live VaultBroker refuses UI create/reveal/export/delegate on VLT-KIND-OS-BLE-BOND (12)" ok)))
+
+;; Verify BLE bond revocation, WlCryptoPort slot zeroization, and uncertain/terminal latch refusal.
+(def- check-ble-bond-revoke-and-latch ((st-ok bleb/VaultBleBondBridge) (p-wl wlc/WlCryptoPort)
+                                      (k-ltk wlabi/KeySlotId) (k-pirk wlabi/KeySlotId) (k-lirk wlabi/KeySlotId)
+                                      (peer32 str) (rec-new v4abi/ReadyBondRecord) (vep i64) (ok bool))
+    -> bool (!io !ffi !fs-ro)
+  (let* ((w1 (res/ok-val (wlc/wl-crypto-exec-op p-wl (wlabi/WlOpWipeSlot k-ltk))))
+         (w2 (res/ok-val (wlc/wl-crypto-exec-op (car w1) (wlabi/WlOpWipeSlot k-pirk))))
+         (w3 (res/ok-val (wlc/wl-crypto-exec-op (car w2) (wlabi/WlOpWipeSlot k-lirk))))
+         (p-wiped (car w3))
+         (stale-cmac (wlc/wl-crypto-exec-op p-wiped (wlabi/WlOpAes128Cmac k-ltk "probe" 16)))
+         (rv-r (bleb/vlt-ble-bond-revoke st-ok (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) 1 2 vep 1 1 1))
+         (st-rev (car (res/ok-val rv-r)))
+         (h-rev (bleb/vaultblebonddecision-handle (cdr (res/ok-val rv-r))))
+         (rev-cleared (and (not (null h-rev))
+                           (fx= (bleb/vaultblebondhandle-state h-rev) (bleb/BLE-BOND-STATE-REVOKED))
+                           (fx= (bleb/vaultblebondhandle-bond-epoch h-rev) 3)
+                           (fx= (bleb/vaultblebondhandle-ltk-slot-id h-rev) 0)
+                           (fx= (bleb/vaultblebondhandle-peer-irk-slot-id h-rev) 0)
+                           (fx= (bleb/vaultblebondhandle-local-irk-slot-id h-rev) 0)))
+         (ok (chk (and (not (wlc/wl-crypto-slot-live-p p-wiped k-ltk))
+                       (not (wlc/wl-crypto-slot-live-p p-wiped k-pirk))
+                       (not (wlc/wl-crypto-slot-live-p p-wiped k-lirk))
+                       (fx= (wlc/wl-crypto-slot-count p-wiped) 0)
+                       (err-has-p stale-cmac "ERR_STALE")
+                       rev-cleared
+                       (res/err-p (bleb/vlt-ble-bond-load st-rev (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          1 2 vep peer32 7 1 0 0))
+                       (res/err-p (bleb/vlt-ble-bond-load st-rev (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          1 3 vep peer32 7 1 0 0)))
+                  "G8(c): bond revoke zeroizes WlCryptoPort slots, clears handle, and refuses resume" ok))
+         ;; Uncertain I/O latch & sticky terminal latch refuse ALL subsequent ops!
+         (st-unc (bleb/vlt-ble-bridge-latch-uncertain st-ok))
+         (st-trm (bleb/vlt-ble-bridge-enter-terminal st-ok))
+         (ok (chk (and (res/err-p (bleb/vlt-ble-bond-load st-unc (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          1 2 vep peer32 7 1 0 0))
+                       (res/err-p (bleb/vlt-ble-bond-save st-unc (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          vep 0 rec-new t t))
+                       (res/err-p (bleb/vlt-ble-bond-revoke st-unc (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                            1 2 vep 1 1 1))
+                       (res/err-p (bleb/vlt-ble-bridge-unlock st-trm))
+                       (res/err-p (bleb/vlt-ble-bond-load st-trm (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          1 2 vep peer32 7 1 0 0)))
+                  "G8(c): uncertain & terminal latches refuse all subsequent bridge ops" ok)))
+    ok))
+
+;; Exercise live VaultBroker + os_vault_ble_bridge + WlCryptoPort BLE bond lifecycle E2E.
+(def- test-e2e-vault-ble-bond-lifecycle () -> bool (!io !ffi !fs-ro)
+  (let* ((ok t)
+         (rng (mk-vault-rng "wl-e2e-g8-ble-bond"))
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-wl-vault-policy) (put (put (map) 13 1) 45 1))))
+         (b0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                            "BleBondMaster#2026" (vabi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (ep0 (vl/vaultkernel-lock-ep (vb/vaultbroker-kernel b0)))
+         (ok (chk (and (fx= (vl/vaultkernel-vault-lock-state (vb/vaultbroker-kernel b0)) (vui/VLT-LOCK-UNLOCKED))
+                       (not (null (vb/vaultbroker-session b0)))
+                       (fx= ep0 1))
+                  "G8(a): live VaultBroker initialized & unlocked at lock-ep=1" ok))
+         (ok (check-ble-bond-broker-policy b0 rng ok))
+         ;; (b) Allocate 3 distinct locked WlCryptoPort slots (LTK from live ble-f5, peer IRK, local IRK)
+         (f5-pr (res/ok-val (cwl/ble-f5 (mk-bytes 32 3 (strbuf-new 32)) (mk-bytes 16 4 (strbuf-new 16))
+                                        (mk-bytes 16 5 (strbuf-new 16)) (mk-bytes 7 6 (strbuf-new 7))
+                                        (mk-bytes 7 7 (strbuf-new 7)))))
+         (p0 (wlc/wl-crypto-port-new 8 16))
+         (r1 (alloc-load! p0 1 1 (cdr f5-pr))) (p1 (car r1)) (k-ltk (cdr r1))
+         (r2 (alloc-load! p1 1 2 (mk-bytes 16 141 (strbuf-new 16)))) (p2 (car r2)) (k-pirk (cdr r2))
+         (r3 (alloc-load! p2 1 3 (mk-bytes 16 151 (strbuf-new 16)))) (p3 (car r3)) (k-lirk (cdr r3))
+         (peer32 (cr/sha256 "ble-peer-device-e2e-v1"))
+         (vp1 (v4abi/make-aosvp1summary t (list 1 2)))
+         (g0 (bleb/vlt-ble-gate-new (vl/vaultkernel-vault-lock-state (vb/vaultbroker-kernel b0)) ep0))
+         (st0 (bleb/vlt-ble-bridge-new g0 vp1))
+         (rec1 (v4abi/make-readybondrecord 101 1 peer32 7
+                 (wlabi/keyslotid-slot-id k-ltk)
+                 (wlabi/keyslotid-slot-id k-pirk)
+                 (wlabi/keyslotid-slot-id k-lirk)))
+         (sv1 (bleb/vlt-ble-bond-save st0 (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) ep0 0 rec1 t t))
+         (st1 (car (res/ok-val sv1)))
+         (ld1 (bleb/vlt-ble-bond-load st1 (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) 1 1 ep0 peer32 7 1 0 0))
+         (h1 (bleb/vaultblebonddecision-handle (res/ok-val ld1)))
+         (ok (chk (and (fx= (len peer32) 32)
+                       (res/ok-p sv1) (res/ok-p ld1) (not (null h1))
+                       (fx= (bleb/vaultblebondhandle-ltk-slot-id h1) (wlabi/keyslotid-slot-id k-ltk))
+                       (res/ok-val (wlc/wl-crypto-slot-nonzero-p p3 k-ltk)))
+                  "G8(b): BLE bond saved & resumed with 3 distinct locked WlCryptoPort slots + 32B peer digest" ok))
+         ;; Lock fence on live VaultBroker + bridge lock -> resume REFUSED on stale epoch & while locked!
+         (b-lk (vb/vlt-b-lock-fence! b0 5000 nil))
+         (ep-lk (vl/vaultkernel-lock-ep (vb/vaultbroker-kernel b-lk)))
+         (st-lk (bleb/vlt-ble-bridge-lock st1))
+         (ok (chk (and (null (vb/vaultbroker-session b-lk))
+                       (fx= (vl/vaultkernel-vault-lock-state (vb/vaultbroker-kernel b-lk)) (vui/VLT-LOCK-LOCKED))
+                       (fx= ep-lk 2)
+                       (fx= (bleb/wlvaultgatelock-vault-epoch (bleb/vaultblebondbridge-gate st-lk)) ep-lk)
+                       (res/err-p (bleb/vlt-ble-bond-load st-lk (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          1 1 ep0 peer32 7 1 0 0))
+                       (res/err-p (bleb/vlt-ble-bond-load st-lk (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          1 1 ep-lk peer32 7 1 0 0)))
+                  "G8(b): vlt-b-lock-fence! + vlt-ble-bridge-lock refuse resume on stale epoch & while locked" ok))
+         ;; (c) Unlock live VaultBroker + bridge (epoch+1 = 3), re-commit & resume, then revoke + latch!
+         (b-ul (res/ok-val (vb/vlt-b-unlock b-lk "BleBondMaster#2026" 6000 id-vault-k rng)))
+         (st-ul (res/ok-val (bleb/vlt-ble-bridge-unlock st-lk)))
+         (vep (bleb/wlvaultgatelock-vault-epoch (bleb/vaultblebondbridge-gate st-ul)))
+         (rec2 (v4abi/make-readybondrecord 102 1 peer32 7
+                 (wlabi/keyslotid-slot-id k-ltk)
+                 (wlabi/keyslotid-slot-id k-pirk)
+                 (wlabi/keyslotid-slot-id k-lirk)))
+         (sv2 (bleb/vlt-ble-bond-save st-ul (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) vep 1 rec2 t t))
+         (st2 (car (res/ok-val sv2)))
+         (ld2 (bleb/vlt-ble-bond-load st2 (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND) 1 2 vep peer32 7 1 0 0))
+         (ok (chk (and (fx= (vl/vaultkernel-vault-lock-state (vb/vaultbroker-kernel b-ul)) (vui/VLT-LOCK-UNLOCKED))
+                       (not (null (vb/vaultbroker-session b-ul)))
+                       (fx= vep 3)
+                       (res/err-p (bleb/vlt-ble-bond-load st-ul (vui/VLT-DOM-BLED) (vui/VLT-KIND-OS-BLE-BOND)
+                                                          1 1 ep0 peer32 7 1 0 0))
+                       (res/ok-p sv2) (res/ok-p ld2))
+                  "G8(c): live VaultBroker unlock + bridge epoch=3 refuses stale epoch & re-commits/resumes" ok))
+         (rec-s2 (v4abi/make-readybondrecord 103 2 peer32 7
+                   (wlabi/keyslotid-slot-id k-ltk)
+                   (wlabi/keyslotid-slot-id k-pirk)
+                   (wlabi/keyslotid-slot-id k-lirk))))
+    (check-ble-bond-revoke-and-latch st2 p3 k-ltk k-pirk k-lirk peer32 rec-s2 vep ok)))
+
+;; ---------------------------------------------------------------------------
+;; 10. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all 8 E2E wireless live-crypto, multi-daemon loopback, and VaultBroker BLE-bond suites.
 (def xa-cli-main () -> i64 (!io !ffi !fs-ro)
   (let* ((ok1 (test-live-crypto-ops-1))
          (ok2 (test-live-crypto-ops-2))
@@ -595,7 +772,8 @@
          (ok4 (test-e2e-wpa3-g19-g20))
          (ok5 (test-e2e-ble-lesc-4slot))
          (ok6 (test-e2e-wpan-1280b-ccm))
-         (ok7 (test-e2e-wwan-failover-faults)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
-      (progn (print "[PASS] run_os_net_wl_e2e_test: all 7 live-crypto & multi-daemon E2E suites passed") 0)
+         (ok7 (test-e2e-wwan-failover-faults))
+         (ok8 (test-e2e-vault-ble-bond-lifecycle)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)
+      (progn (print "[PASS] run_os_net_wl_e2e_test: all 8 live-crypto, multi-daemon & VaultBroker BLE-bond E2E suites passed") 0)
       (progn (print-err "[FAIL] run_os_net_wl_e2e_test: one or more suites failed") 1))))
