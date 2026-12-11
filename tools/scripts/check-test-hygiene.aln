@@ -923,7 +923,8 @@
                     (read-file (sh/path-join root "tests/run_os_capstone_verify_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_net_wl_access_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_boot_sm_test.aln"))))
+                    (read-file (sh/path-join root "tests/run_os_boot_sm_test.aln")) "\n"
+                    (read-file (sh/path-join root "tests/run_os_boot_m5_sm_test.aln"))))
          (os-e (cat (read-file (sh/path-join root "tests/run_os_extract_lean_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_unified_extract_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln"))))
