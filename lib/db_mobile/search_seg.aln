@@ -33,7 +33,7 @@
     search-seg-view-pref12-postings search-seg-view-pref12-top200
     search-del-encode search-del-decode search-del-decode-ext search-del-is-deleted-p
     search-seg-attach-del search-seg-attached-live-df search-seg-materialize
-    search-seg-wrap-adms search-seg-unwrap-adms search-seg-unwrap-adms-ext
+    search-seg-wrap-adms search-seg-unwrap-adms search-seg-unwrap-adms-ext search-seg-unwrap-adms-preverified-ext
     search-del-wrap-adms search-del-unwrap-adms search-del-unwrap-adms-ext
     search-index-encode-segs search-index-reopen)
 
@@ -782,6 +782,10 @@
   (def search-seg-unwrap-adms-ext ((raw ext-bytes) (host-mapped bool))
       -> (res/Result (pair seg/SegHeader SearchSegView) SearchSegErr)
     (sa/search-seg-unwrap-adms-ext raw host-mapped))
+  ;; Unwrap a manifest-CRC-preverified ADMS v1 SEG-KIND-SEARCH envelope over ext-bytes (zero redundant outer CRC).
+  (def search-seg-unwrap-adms-preverified-ext ((raw ext-bytes) (host-mapped bool))
+      -> (res/Result (pair seg/SegHeader SearchSegView) SearchSegErr)
+    (sa/search-seg-unwrap-adms-preverified-ext raw host-mapped))
   ;; Unwrap an ADMS v1 SEG-KIND-SEARCH envelope from a heap str and open its validated SearchSegView.
   (def search-seg-unwrap-adms ((raw str)) -> (res/Result (pair seg/SegHeader SearchSegView) SearchSegErr)
     (sa/search-seg-unwrap-adms raw))

@@ -11,6 +11,7 @@
     local-stepout-state local-stepout-resp local-stepout-poisoned
     handle-stats handle-poll handle-new-id handle-get fast-step-get fast-get-body fast-range-body
     fast-get-body-vcache fast-range-body-vcache
+    fast-get-prepare-vcache fast-get-emit-span fast-range-is-stateless-p
     patch-row-vals lookup-staged-row lookup-staged-row-vcache put-overlay put-overlay-checked
     handle-query handle-subscribe handle-unsubscribe handle-sub-result
     handle-persist-failed handle-written handle-manifest-report handle-maintain-common
@@ -179,6 +180,65 @@
   ;; Backwards-compatible direct point PK lookup returning raw Mv body [found, row-or-null] or typed ABI error code.
   (def (fast-get-body r m) ((st (ss/CoreState r m)) (tid i64) (pk i64)) -> (res/Result str i64)
     (cdr (fast-get-body-vcache st tid pk)))
+
+  ;; Step 1 of zero-GC direct point lookup: verify blocks for lazy RowSegView outside with-arena (0 alloc on warm hit).
+  ;; Returns (values new-st-or-nil status o0 o1): status=0 verified span [o0..o1), status=1 stateless emit, status<0 err.
+  (def (fast-get-prepare-vcache r m) ((st (ss/CoreState r m)) (tid i64) (pk i64))
+      -> (values (? (ss/CoreState r m)) i64 i64 i64)
+    (let ((eng (ss/corestate-eng st)))
+      (cond
+        ((or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+         (values nil (sl/ADM-ABI-ERR-NOT-OPEN) 0 0))
+        ((en/engine-poisoned eng) (values nil (sl/ADM-ABI-ERR-POISONED) 0 0))
+        ((ss/core-state-table-quarantined-p st tid) (values nil (sl/ADM-ABI-ERR-CORRUPT) 0 0))
+        (t
+         (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
+           (if (null ts)
+             (values nil (sl/ADM-ABI-ERR-NOT-FOUND) 0 0)
+             (let ((sv (en/tablesnap-seg-view ts)))
+               (cond
+                 ((or (null sv) (not (rsv/rowsegview-is-lazy-p sv))
+                      (has (en/tablesnap-delta-rows ts) pk) (has (en/tablesnap-tombstones ts) pk))
+                  (values nil 1 0 0))
+                 (t
+                  (let ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
+                    (bind (idx o0 o1 ok vc1 d1 cid) (rsv/row-seg-prepare-get-vcache sv tid pk vc)
+                      (let ((nst (if (or d1 (not (null cid)))
+                                   (ss/core-state-commit-vcache st vc1 d1 cid)
+                                   nil)))
+                        (cond
+                          ((not ok) (values nst (sl/ADM-ABI-ERR-CORRUPT) 0 0))
+                          ((fx< idx 0) (values nst 2 0 0))
+                          (t (values nst 0 o0 o1)))))))))))))))
+
+  ;; Step 2 of zero-GC direct point lookup (runs inside with-arena; zero state mutation).
+  ;; status=0 decodes verified span [o0..o1), status=2 emits not-found, status=1 handles packed/delta/eager paths.
+  (def (fast-get-emit-span r m) ((st (ss/CoreState r m)) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64))
+      -> (res/Result str i64)
+    (cond
+      ((fx= status 2) (res/Ok (sc/encode-get-body nil)))
+      ((fx= status 0)
+       (let* ((eng (ss/corestate-eng st))
+              (ts (if (null eng) nil (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
+              (sv (if (null ts) nil (en/tablesnap-seg-view ts))))
+         (if (null sv)
+           (res/Err (sl/ADM-ABI-ERR-NOT-FOUND))
+           (match (rsv/row-seg-decode-at-span sv tid pk o0 o1 (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
+             ((res/Err _) (res/Err (sl/ADM-ABI-ERR-CORRUPT)))
+             ((res/Ok r0) (res/Ok (sc/encode-get-body r0)))))))
+      (t (cdr (fast-get-body-vcache st tid pk)))))
+
+  ;; True iff direct range scan on tid cannot mutate VerifiedCache (no lazy RowSegView -> 100% safe in with-arena).
+  (def (fast-range-is-stateless-p r m) ((st (ss/CoreState r m)) (tid i64)) -> bool
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (en/engine-poisoned eng)
+              (ss/core-state-table-quarantined-p st tid))
+        nil
+        (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
+          (if (null ts)
+            nil
+            (let ((sv (en/tablesnap-seg-view ts)))
+              (or (null sv) (not (rsv/rowsegview-is-lazy-p sv)))))))))
 
   ;; Push one DbVal into sb using named linear bindings for fast in-place strbuf appends.
   (def- push-mv-val-fast! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
@@ -987,6 +1047,10 @@
   ;; Local-Only Write, Publish & Checkpoint Handlers (Zero Sync Overhead)
   ;; ---------------------------------------------------------------------------
 
+  ;; Prepend tid onto tids only when distinct from head (deduplicates consecutive identical tids in batches).
+  (def- cons-local-tid-dedup ((tid i64) (tids (list i64))) -> (list i64)
+    (if (and (not (null tids)) (fx= (car tids) tid)) tids (cons tid tids)))
+
   ;; Decode local write ops list without sync tracking, threading exact VerifiedCache and corrupt-id.
   (def- decode-local-ops ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (xs (vec pr/Mv))
                           (i i64) (n i64) (acc (list cd/WriteOp)) (tids (list i64)) (pidxs (list i64))
@@ -1017,13 +1081,13 @@
                                (if (not (null cur))
                                  (vv/make-vblkresult vc1 d1 nil (res/Err (sc/STATUS-DUPLICATE-KEY)))
                                  (decode-local-ops eng (put-overlay ov tid pk row) xs (fx+ i 1) n
-                                                   (cons (cd/OpPut tid row) acc) (cons tid tids) pidxs vc1 d1))))))
+                                                   (cons (cd/OpPut tid row) acc) (cons-local-tid-dedup tid tids) pidxs vc1 d1))))))
                          (t
                           (let ((ov1 (put-overlay-checked eng ov tid pk row)))
                             (if (null ov1)
                               (vv/make-vblkresult vc dirty nil (res/Err (sc/status-from-eng (en/EngNotFound))))
                               (decode-local-ops eng ov1 xs (fx+ i 1) n
-                                                (cons (cd/OpPut tid row) acc) (cons tid tids) pidxs vc dirty))))))))))
+                                                (cons (cd/OpPut tid row) acc) (cons-local-tid-dedup tid tids) pidxs vc dirty))))))))))
               ((fx= kind 3)
                (if (not (fx= (vec-len opv) 4))
                  (vv/make-vblkresult vc dirty nil (res/Err (sc/STATUS-BAD-REQUEST)))
@@ -1042,7 +1106,7 @@
                               ((res/Ok nvs)
                                (let ((nrow (dbt/make-dbrow pk nvs)))
                                  (decode-local-ops eng (put-overlay ov tid pk nrow) xs (fx+ i 1) n
-                                                   (cons (cd/OpPut tid nrow) acc) (cons tid tids) (cons i pidxs)
+                                                   (cons (cd/OpPut tid nrow) acc) (cons-local-tid-dedup tid tids) (cons i pidxs)
                                                    vc1 d1))))))))))))
               ((fx= kind 4)
                (if (not (fx= (vec-len opv) 3))
@@ -1058,7 +1122,7 @@
                           (if (null cur)
                             (vv/make-vblkresult vc1 d1 nil (res/Err (sc/STATUS-NOT-FOUND)))
                             (decode-local-ops eng (put-overlay ov tid pk nil) xs (fx+ i 1) n
-                                              (cons (cd/OpDel tid pk) acc) (cons tid tids) pidxs vc1 d1)))))))))
+                                              (cons (cd/OpDel tid pk) acc) (cons-local-tid-dedup tid tids) pidxs vc1 d1)))))))))
               (t (vv/make-vblkresult vc dirty nil (res/Err (sc/STATUS-BAD-REQUEST)))))))
         (_ (vv/make-vblkresult vc dirty nil (res/Err (sc/STATUS-BAD-REQUEST)))))))
 
@@ -1235,7 +1299,8 @@
                             (match (pr/admr-encode (sc/STATUS-OK) resp-body)
                               ((res/Err _) (ss/core-fail-out st-c (sc/status-from-eng (en/EngAdmitCapacityExceeded))
                                                              "adms: checkpoint response exceeded ADMR limit"))
-                              ((res/Ok _) (ss/core-ok-out st1 resp-body)))))))))))))
+                              ((res/Ok enc)
+                               (ss/make-stepout st1 enc (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))))))))))
             (t (handle-maintain-common st eng act xs)))))))
 
   ;; No-op create hook for PROFILE-LOCAL.
