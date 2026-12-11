@@ -2883,7 +2883,7 @@ xal_check_rels_bounds(Rels, SecLen, IsA64, IsCdata, ObjId) ->
             end,
             Need = case al_truthy(IsCdata) of
                 true -> 8;
-                false -> case (al_truthy(IsA64) andalso (Kind =:= 3)) of
+                false -> case (al_truthy(IsA64) andalso (Kind >= 2)) of
                     true -> 8;
                     false -> 4
                 end

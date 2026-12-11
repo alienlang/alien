@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -40,8 +40,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Peephole pass on lowered AArch64 IR list (tail-recursive, O(n)):
@@ -2145,19 +2145,27 @@ def xa_be_a64_peep_try_pair_rq(i0, i1, a16):
         else:
             return None
 
-# Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+# Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+# only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
 # local
-def xa_be_a64_peep_pair_rq_loop(xs, a16, acc):
+def xa_be_a64_peep_pair_rq_loop(xs, a16, x16_ok, acc):
     if (xs is None):
         return reverse(acc)
     else:
         i0 = head(xs)
         r1 = tail(xs)
-        pr = (xa_be_a64_peep_try_pair_rq(i0, head(r1), a16) if pairp(r1) else None)
+        tail_2 = (tail(r1) if pairp(r1) else None)
+        pr = (
+            xa_be_a64_peep_try_pair_rq(i0, head(r1), a16)
+            if (pairp(r1) and
+                (al_truthy(xa_be_a64_peep_gpr_dead_in_p(tail_2, 16, 16)) or
+                    al_truthy(xa_be_a64_peep_x16_dead_tail_p(tail_2, x16_ok, 16))))
+            else None
+        )
         if (not (pr is None)):
-            return xa_be_a64_peep_pair_rq_loop(tail(r1), a16, xa_rev_prepend(pr, acc))
+            return xa_be_a64_peep_pair_rq_loop(tail_2, a16, x16_ok, xa_rev_prepend(pr, acc))
         else:
-            return xa_be_a64_peep_pair_rq_loop(r1, xa_be_a64_peep_a16_step(i0, a16), cons(i0, acc))
+            return xa_be_a64_peep_pair_rq_loop(r1, xa_be_a64_peep_a16_step(i0, a16), x16_ok, cons(i0, acc))
 
 # True when `ins` is safe to cross while scanning straight-line prologue stores for a dead-init `[x29, off]` overwrite.
 # local
@@ -2523,7 +2531,7 @@ def xa_be_a64_peep_pair_ldst_ex(xs, acc, fp_only):
         else xs1
     )
     xs3 = (
-        xa_be_a64_peep_pair_rq_loop(xs2, {}, None)
+        xa_be_a64_peep_pair_rq_loop(xs2, {}, al_bool((not al_truthy(xa_be_a64_peep_x16_ue_p(xs2, None)))), None)
         if ((not al_truthy(fp_only)) and al_truthy(xa_be_a64_peep_has_rq_p(xs2)))
         else xs2
     )

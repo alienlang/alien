@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -4764,6 +4778,45 @@ func xaBeA64W256Selftest() any {
 		nil,
 		true,
 	)
+	live16 := xaBeA64PeepPairLdstEx(
+		[]any{
+			[]any{alSym("add-i"), 2, 1, 16},
+			[]any{alSym("movz"), 16, 42, 0},
+			[]any{alSym("ldr-rq"), 0, 20, 1, 0},
+			[]any{alSym("ldr-rq"), 1, 20, 2, 0},
+			[]any{alSym("add-r"), 0, 0, 16},
+			[]any{alSym("ret")},
+		},
+		nil,
+		nil,
+	)
+	live16Br := xaBeA64PeepPairLdstEx(
+		[]any{
+			[]any{alSym("add-i"), 2, 1, 16},
+			[]any{alSym("movz"), 16, 42, 0},
+			[]any{alSym("ldr-rq"), 0, 20, 1, 0},
+			[]any{alSym("ldr-rq"), 1, 20, 2, 0},
+			[]any{alSym("b"), ".Luse16"},
+			[]any{alSym("lbl"), ".Luse16"},
+			[]any{alSym("add-r"), 0, 0, 16},
+			[]any{alSym("ret")},
+		},
+		nil,
+		nil,
+	)
+	dead16Ok := xaBeA64PeepPairLdstEx(
+		[]any{
+			[]any{alSym("add-i"), 2, 1, 16},
+			[]any{alSym("movz"), 16, 42, 0},
+			[]any{alSym("ldr-rq"), 0, 20, 1, 0},
+			[]any{alSym("ldr-rq"), 1, 20, 2, 0},
+			[]any{alSym("movz"), 16, 99, 0},
+			[]any{alSym("add-r"), 0, 0, 16},
+			[]any{alSym("ret")},
+		},
+		nil,
+		nil,
+	)
 	pr := xaAirParseStr(xaBeA64W256SelftestSrc())
 	fn0 := func() any { if alTruthy(alHead(pr)) { return alHead(xaAirModFuncs(alTail(pr))) }; return nil }()
 	fn1 := func() any { if (fn0 == nil) { return nil }; return xaBeA64NeonW256Fn(fn0) }()
@@ -4855,39 +4908,78 @@ func xaBeA64W256Selftest() any {
 																}),
 																func() any {
 																	return alAnd(
-																		(!(fn1 == nil)),
+																		alEqual(live16, []any{
+																			[]any{alSym("add-i"), 2, 1, 16},
+																			[]any{alSym("movz"), 16, 42, 0},
+																			[]any{alSym("ldr-rq"), 0, 20, 1, 0},
+																			[]any{alSym("ldr-rq"), 1, 20, 2, 0},
+																			[]any{alSym("add-r"), 0, 0, 16},
+																			[]any{alSym("ret")},
+																		}),
 																		func() any {
 																			return alAnd(
-																				(!alTruthy(xaAirOptLvAvx2P(fn1))),
+																				alEqual(live16Br, []any{
+																					[]any{alSym("add-i"), 2, 1, 16},
+																					[]any{alSym("movz"), 16, 42, 0},
+																					[]any{alSym("ldr-rq"), 0, 20, 1, 0},
+																					[]any{alSym("ldr-rq"), 1, 20, 2, 0},
+																					[]any{alSym("b"), ".Luse16"},
+																					[]any{alSym("lbl"), ".Luse16"},
+																					[]any{alSym("add-r"), 0, 0, 16},
+																					[]any{alSym("ret")},
+																				}),
 																				func() any {
 																					return alAnd(
-																						(!(bfn1 == nil)),
+																						alEqual(dead16Ok, []any{
+																							[]any{alSym("add-i"), 2, 1, 16},
+																							[]any{alSym("movz"), 16, 42, 0},
+																							[]any{alSym("add-r"), 16, 20, 1},
+																							[]any{alSym("ldp-q-off"), 0, 1, 16, 0},
+																							[]any{alSym("movz"), 16, 99, 0},
+																							[]any{alSym("add-r"), 0, 0, 16},
+																							[]any{alSym("ret")},
+																						}),
 																						func() any {
 																							return alAnd(
-																								(!alTruthy(xaAirOptLvAvx2P(bfn1))),
+																								(!(fn1 == nil)),
 																								func() any {
 																									return alAnd(
-																										bStrip,
+																										(!alTruthy(xaAirOptLvAvx2P(fn1))),
 																										func() any {
 																											return alAnd(
-																												bNoH4,
+																												(!(bfn1 == nil)),
 																												func() any {
 																													return alAnd(
-																														lfOk,
+																														(!alTruthy(xaAirOptLvAvx2P(bfn1))),
 																														func() any {
 																															return alAnd(
-																																dvOk,
+																																bStrip,
 																																func() any {
 																																	return alAnd(
-																																		(!(ir == nil)),
+																																		bNoH4,
 																																		func() any {
 																																			return alAnd(
-																																				xaBeA64IrHasOpP(ir, alSym("ldp-q-off")),
+																																				lfOk,
 																																				func() any {
 																																					return alAnd(
-																																						xaBeA64IrHasOpP(ir, alSym("stp-q-off")),
+																																						dvOk,
 																																						func() any {
-																																							return xaBeA64IrHasOpP(ir, alSym("v-fadd"))
+																																							return alAnd(
+																																								(!(ir == nil)),
+																																								func() any {
+																																									return alAnd(
+																																										xaBeA64IrHasOpP(ir, alSym("ldp-q-off")),
+																																										func() any {
+																																											return alAnd(
+																																												xaBeA64IrHasOpP(ir, alSym("stp-q-off")),
+																																												func() any {
+																																													return xaBeA64IrHasOpP(ir, alSym("v-fadd"))
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
 																																						},
 																																					)
 																																				},
