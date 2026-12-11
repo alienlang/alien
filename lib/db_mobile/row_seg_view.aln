@@ -1633,20 +1633,25 @@
               (enc-delta-chunks-step cids ci nc chunks cv (fx+ j 1) (fx+ out-i 1) nr
                                      pk1 (i32-vec-set offs out-i rel) dat1)))))))
 
-  ;; Pre-encode one delta-only table using pre-sorted 64-slot delta-chunks when complete, falling back to map sort.
+  ;; Pre-encode one delta-only table using pre-sorted 64-slot delta-chunks when disjoint sparse delta is empty.
   (def- enc-one-src-delta-chunks ((tid i64) (delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))))
       -> (res/Result EncTableBlk cd/CodecErr)
-    (let ((nr (map-len delta)) (nc (map-len chunks)))
+    (let ((nd (map-len delta)) (nc (map-len chunks)))
       (cond
-        ((fx> nr (val/MAX-TABLE-ROWS)) (res/Err (cd/CodecBadArg)))
-        ((or (fx= nr 0) (fx= nc 0)) (enc-one-src-delta tid delta))
+        ((fx= nc 0) (enc-one-src-delta tid delta))
+        ((fx> nd 0) (enc-one-src-delta tid (cd/materialize-delta-map delta chunks)))
         (t
-         (let* ((cids (sort-i64-to-vec (map-keys chunks) nc))
-                (fast (enc-delta-chunks-loop cids 0 nc chunks 0 nr (strbuf-new (fx* nr 8))
-                                             (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx* nr 96)))))
-           (if (null fast)
-             (enc-one-src-delta tid delta)
-             (res/Ok (make-enctableblk tid nr (car fast) (car (cdr fast)) (cdr (cdr fast))))))))))
+         (let ((nr (cd/count-chunks-rows chunks)))
+           (cond
+             ((fx> nr (val/MAX-TABLE-ROWS)) (res/Err (cd/CodecBadArg)))
+             ((fx= nr 0) (enc-one-src-delta tid delta))
+             (t
+              (let* ((cids (sort-i64-to-vec (map-keys chunks) nc))
+                     (fast (enc-delta-chunks-loop cids 0 nc chunks 0 nr (strbuf-new (fx* nr 8))
+                                                  (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx* nr 96)))))
+                (if (null fast)
+                  (enc-one-src-delta tid (cd/materialize-delta-map delta chunks))
+                  (res/Ok (make-enctableblk tid nr (car fast) (car (cdr fast)) (cdr (cdr fast)))))))))))))
 
   ;; Pre-encode all sorted CkptTableSrc tables into EncTableBlks threading VerifiedCache (tail-rec).
   (def- enc-all-ckpt-srcs-vc ((srcs (list CkptTableSrc)) (prev-tid i64) (mts (list val/MobileTable))
@@ -1662,7 +1667,9 @@
                  (chunks (ckpttablesrc-delta-chunks s))
                  (rb (if (or (null sv) (null (row-seg-find-table sv tid)))
                        (vv/make-vblkresult vc dirty nil (enc-one-src-delta-chunks tid delta chunks))
-                       (enc-one-src-vc (make-rowsegsrc tid sv delta (ckpttablesrc-tombstones s)) vc dirty))))
+                       (enc-one-src-vc (make-rowsegsrc tid sv (cd/materialize-delta-map delta chunks)
+                                                       (ckpttablesrc-tombstones s))
+                                       vc dirty))))
             (match (vv/vblkresult-val rb)
               ((res/Err e) (vblk-err (vv/vblkresult-vcache rb) (vv/vblkresult-dirty rb) (vv/vblkresult-corrupt-id rb) e))
               ((res/Ok blk)
