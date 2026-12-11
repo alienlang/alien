@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 138 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5659,6 +5659,72 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "val", nullptr)), nullptr, st4);
 }
 
+/// Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
+/// conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+[[nodiscard]] AlVal xa_air_h2l_emit_f64_num(auto num_op, auto dst, auto facts, auto attrs, auto st) {
+  const auto src = xa_air_h2l_st_src(st);
+  const auto wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(num_op), st);
+  const auto w = al_head(wr);
+  const auto tgr = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.and",
+    al_list(al_list(al_sym("var"), w), al_list(al_sym("imm-i"), int64_t{7})),
+    al_tail(wr)
+  );
+  const auto ifr = xa_air_h2l_emit_fresh(
+    "b1",
+    "l.eq",
+    al_list(al_list(al_sym("var"), al_head(tgr)), al_list(al_sym("imm-i"), int64_t{0})),
+    al_tail(tgr)
+  );
+  const auto brf = xa_air_h2l_fresh_blk(al_tail(ifr));
+  const auto fblk = al_head(brf);
+  const auto brs = xa_air_h2l_fresh_blk(al_tail(brf));
+  const auto sblk = al_head(brs);
+  const auto brj = xa_air_h2l_fresh_blk(al_tail(brs));
+  const auto jblk = al_head(brj);
+  const auto fvr = xa_air_h2l_fresh_val(al_tail(brj));
+  const auto f_res = al_head(fvr);
+  const auto st1 = xa_air_h2l_close_blk(
+    xa_air_h2l_br_term(al_head(ifr), fblk, nullptr, sblk, nullptr, src),
+    al_tail(fvr)
+  );
+  const auto st2 = xa_air_h2l_open_blk(fblk, nullptr, nullptr, st1);
+  const auto sr = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.sar",
+    al_list(al_list(al_sym("var"), w), al_list(al_sym("imm-i"), int64_t{3})),
+    st2
+  );
+  const auto cvr = xa_air_h2l_emit_fresh(
+    "f64",
+    "l.cvt.f64.i64",
+    al_list(al_list(al_sym("var"), al_head(sr))),
+    al_tail(sr)
+  );
+  const auto st3 = xa_air_h2l_close_blk(
+    xa_air_h2l_jump_term(jblk, al_list(al_head(cvr)), src),
+    al_tail(cvr)
+  );
+  const auto st4 = xa_air_h2l_open_blk(sblk, nullptr, al_list("cold"), st3);
+  const auto uvr = xa_air_h2l_emit_fresh(
+    "f64",
+    "call.rt",
+    al_list(al_list(al_sym("imm-sym"), "rt_f64_unbox"), num_op),
+    st4
+  );
+  const auto st5 = xa_air_h2l_close_blk(
+    xa_air_h2l_jump_term(jblk, al_list(al_head(uvr)), src),
+    al_tail(uvr)
+  );
+  const auto st6 = xa_air_h2l_open_blk(jblk, al_list(al_list(f_res, "f64", nullptr)), nullptr, st5);
+  if ((!al_is_null(dst)) && al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st6)))) {
+    return xa_air_h2l_st_set_f64map(st6, xa_sb_put(dst, f_res, xa_air_h2l_st_f64map(st6)));
+  } else {
+    return al_tail(xa_air_h2l_box_f64_to(f_res, dst, facts, attrs, st6));
+  }
+}
+
 /// Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 /// fixnum convert or cold `rt_b_f64` + unbox).
 [[nodiscard]] AlVal xa_air_h2l_emit_f64_dyn_unboxed(auto num_op, auto dst, auto st) {
@@ -7501,8 +7567,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_h2l_arg_fix_p(int64_t{1}, ak1, orig_args, args, kmap, valtbl, blocks);
       }
     );
+    const auto non_str = ((!(al_truthy(xa_air_h2l_op_may_be_kind_p(
+        al_nth(int64_t{1}, orig_args),
+        kmap,
+        valtbl,
+        blocks,
+        "string"
+      )))) ||
+      (!(al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(int64_t{1}, args), kmap, valtbl, blocks, "string")))));
     if (al_truthy(kfix1)) {
       return xa_air_h2l_emit_f64_from_fix(al_nth(int64_t{1}, args), b_const, dst, facts, attrs, st0);
+    } else if (al_truthy(non_str)) {
+      return xa_air_h2l_emit_f64_num(al_nth(int64_t{1}, args), dst, facts, attrs, st0);
     } else if ((!al_is_null(dst)) && al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0)))) {
       return xa_air_h2l_emit_f64_dyn_unboxed(al_nth(int64_t{1}, args), dst, st0);
     } else {

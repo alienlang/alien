@@ -6437,15 +6437,48 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto has_attr_eff = al_head(aeres);
   const auto attr_eff = al_tail(aeres);
   const auto extra_cap = xa_air_v_op_extra_cap(info);
-  const auto ffi_i2p_p = al_and(
-    al_equal(opstr, "l.i64.to.ptr"),
-    [&]() -> AlVal {
-      return [&]() -> AlVal {
-        const auto ca = xa_air_v_get_attr(attrs, "cap");
-        return ((!al_is_null(ca)) && al_equal(al_str(al_tail(ca)), "ffi"));
-      }();
-    }
-  );
+  const auto ffi_i2p_p = [&]() -> AlVal {
+    const auto ca = xa_air_v_get_attr(attrs, "cap");
+    return al_and(
+      (!al_is_null(ca)),
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(al_str(al_tail(ca)), "ffi"),
+          [&]() -> AlVal {
+            return al_or(
+              al_equal(opstr, "l.i64.to.ptr"),
+              [&]() -> AlVal {
+                return al_or(
+                  al_equal(opstr, "call.ext"),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_equal(opstr, "l.sym.addr"),
+                      [&]() -> AlVal {
+                        return al_and(
+                          al_is_pair(args),
+                          [&]() -> AlVal {
+                            return al_and(
+                              al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")),
+                              [&]() -> AlVal {
+                                return [&]() -> AlVal {
+                                  const auto sn = al_str(xa_air_v_op_arg1(al_head(args)));
+                                  return ((al_len(sn) >= int64_t{11}) && al_string_eq_at(sn, int64_t{0}, "__alien_cb_"));
+                                }();
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+  }();
   const auto e0 = [&]() -> AlVal {
     if (al_is_null(priv_p) &&
       al_is_null(ffi_i2p_p) &&

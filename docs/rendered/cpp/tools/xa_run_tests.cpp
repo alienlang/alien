@@ -4768,6 +4768,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p9-wasm-frame-f64-acr-obj",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p9t1",
+        xrt_aln_script(repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "m8-simd-copy-bce-a64",
       "",
       std::vector<AlVal>{

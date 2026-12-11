@@ -1633,6 +1633,27 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_ext_bytes_crc32c") or
             al_equal(rtn, "rt_ext_bytes_cmp_str_range")):
             return "fix"
+        elif (al_equal(rtn, "rt_b_i64_vec_ref") or
+            al_equal(rtn, "rt_i64_to_val") or
+            al_equal(rtn, "rt_u64_to_val") or
+            al_equal(rtn, "rt_b_f64_to_int") or
+            al_equal(rtn, "rt_b_int") or
+            al_equal(rtn, "rt_ffi_i64_to_val") or
+            al_equal(rtn, "rt_ffi_u64_to_val") or
+            al_equal(rtn, "rt_ffi_read_i64") or
+            al_equal(rtn, "rt_ffi_read_i32") or
+            al_equal(rtn, "rt_ffi_read_u32") or
+            al_equal(rtn, "rt_ffi_read_u8") or
+            al_equal(rtn, "rt_ffi_read_u32_be") or
+            al_equal(rtn, "rt_ffi_read_u64_be")):
+            return "int"
+        elif (al_equal(rtn, "rt_add2") or
+            al_equal(rtn, "rt_sub2") or
+            al_equal(rtn, "rt_mul2") or
+            al_equal(rtn, "rt_div2") or
+            al_equal(rtn, "rt_mod2") or
+            al_equal(rtn, "rt_neg")):
+            return "number"
         elif al_equal(rtn, "rt_b_future"):
             return "future"
         elif (al_equal(rtn, "rt_b_len") or

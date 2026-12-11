@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4107,17 +4107,43 @@ def xa_air_l_emit_or_members_br(v, ms, bok, bfail, st):
         r = xa_air_l_emit_guard_test_br(v, head(ms), bok, head(bn), tail(bn))
         return xa_air_l_emit_or_members_br(v, tail(ms), bok, bfail, xa_air_l_open_blk(head(bn), None, None, tail(r)))
 
+# Emit a refined `(or "fix" "bigint")` (`int`) guard joining `h.refine fix` and `h.refine bigint` into a
+# block parameter so H->L multi-pred kind inference proves `"int"` (non-string) without extra runtime checks.
+def xa_air_l_emit_int_retguard(v, st):
+    bf = xa_air_l_fresh_blk("orfx_", st)
+    bn = xa_air_l_fresh_blk("orn_", tail(bf))
+    bb = xa_air_l_fresh_blk("orbg_", tail(bn))
+    bok = xa_air_l_fresh_blk("orok_", tail(bb))
+    btr = xa_air_l_fresh_blk("ortr_", tail(bok))
+    vr = xa_air_l_fresh_val("ori_", tail(btr))
+    kf = xa_air_l_emit1("mgk", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), v]], tail(vr))
+    st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kf), head(bf), head(bn)), tail(kf))
+    rf = xa_air_l_emit1("rfx", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), "fix"]], xa_air_l_open_blk(head(bf), None, None, st1))
+    st2 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bok), [[sym("var"), head(rf)]]]], None, None), tail(rf))
+    kb = xa_air_l_emit1("mgk", "b1", "h.is", [[sym("imm-kind"), "bigint"], [sym("var"), v]], xa_air_l_open_blk(head(bn), None, None, st2))
+    st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kb), head(bb), head(btr)), tail(kb))
+    rb = xa_air_l_emit1("rbg", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "bigint"]]], xa_air_l_open_blk(head(bb), None, ["cold"], st3))
+    st4 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bok), [[sym("var"), head(rb)]]]], None, None), tail(rb))
+    __th_1 = st4
+    __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
+    __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
+    __th_4 = xa_air_l_open_blk(head(bok), [[head(vr), "val", None]], None, __th_3)
+    return cons(head(vr), __th_4)
+
 # Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
 # The result keeps the unrefined value because each member proves a different kind on its own edge.
 def xa_air_l_emit_or_retguard(v, ms, st):
-    bok = xa_air_l_fresh_blk("orok_", st)
-    btr = xa_air_l_fresh_blk("ortr_", tail(bok))
-    r = xa_air_l_emit_or_members_br(v, ms, head(bok), head(btr), tail(btr))
-    __th_1 = tail(r)
-    __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
-    __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
-    __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
-    return cons(v, __th_4)
+    if (al_equal(ms, ["fix", "bigint"]) or al_equal(ms, ["bigint", "fix"])):
+        return xa_air_l_emit_int_retguard(v, st)
+    else:
+        bok = xa_air_l_fresh_blk("orok_", st)
+        btr = xa_air_l_fresh_blk("ortr_", tail(bok))
+        r = xa_air_l_emit_or_members_br(v, ms, head(bok), head(btr), tail(btr))
+        __th_1 = tail(r)
+        __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
+        __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
+        __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
+        return cons(v, __th_4)
 
 # Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
 def xa_air_l_emit_one_retguard(v, gk, st):

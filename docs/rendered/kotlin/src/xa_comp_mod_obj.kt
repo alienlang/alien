@@ -2735,8 +2735,8 @@ private fun xaObjLowerCmodPar(cmod: Any?, topFn: Any?): Any? {
                     return mr
                 } else {
                     val fns0 = mr.second.first
-                    val fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
-                    val mattrs = if (hasExt != null) listOf("target-independent", "privileged") else listOf("target-independent")
+                    val fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, null), cmod, tfn, cbMap)
+                    val mattrs = listOf("target-independent")
                     return xaAirOk(xaAirMkMod("module", mr.second.second, fns, mattrs))
                 }
             }

@@ -5353,13 +5353,40 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
     let has_attr_eff = head(aeres);
     let attr_eff = tail(aeres);
     let extra_cap = xa_air_v_op_extra_cap(info);
-    let ffi_i2p_p = if (opstr == "l.i64.to.ptr") {
-        {
-            let ca = xa_air_v_get_attr(attrs, "cap");
-            ((!ca.is_none()) && (tail(ca).to_string() == "ffi"))
+    let ffi_i2p_p = {
+        let ca = xa_air_v_get_attr(attrs, "cap");
+        if (!ca.is_none()) {
+            if (tail(ca).to_string() == "ffi") {
+                if (opstr == "l.i64.to.ptr") {
+                    true
+                } else {
+                    if (opstr == "call.ext") {
+                        true
+                    } else {
+                        if (opstr == "l.sym.addr") {
+                            if pairp(args) {
+                                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                                    {
+                                        let sn = xa_air_v_op_arg1(head(args)).to_string();
+                                        (if (sn.len() >= 11) { string_eq_at(sn, 0, "__alien_cb_") } else { None })
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         }
-    } else {
-        None
     };
     let e0 = if (priv_p.is_none() && ffi_i2p_p.is_none() && (!((op_flags & 1024) == 0))) {
         xa_air_v_push_err(

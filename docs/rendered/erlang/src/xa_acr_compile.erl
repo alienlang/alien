@@ -2020,16 +2020,13 @@ xa_acr_lib_expected_sigs() ->
         ["rt_acr_lib_shutdown", nil, ["i64"]]
     ].
 
-%% Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
+%% Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 xa_acr_lib_td(Td, LibP) ->
-    Td0 = case (not al_truthy(LibP)) of
-        true -> Td;
-        false -> case (al_truthy(xa_tgt_linux_p(Td)) andalso al_truthy(xa_tgt_x64_p(Td))) of
-            true -> xa_tgt_lookup("x86-64-linux-android");
-            false -> case al_truthy(xa_tgt_linux_p(Td)) of
-                true -> xa_tgt_lookup("aarch64-linux-android");
-                false -> Td
-            end
+    Td0 = case (al_truthy(xa_tgt_linux_p(Td)) andalso al_truthy(xa_tgt_x64_p(Td))) of
+        true -> xa_tgt_lookup("x86-64-linux-android");
+        false -> case (al_truthy(LibP) andalso al_truthy(xa_tgt_linux_p(Td))) of
+            true -> xa_tgt_lookup("aarch64-linux-android");
+            false -> Td
         end
     end,
     case (not al_truthy(LibP)) of
@@ -2134,7 +2131,7 @@ xa_acr_lib_shutdown_gate_x64(Ir, Acc) ->
         end
     end.
 
-%% Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+%% Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
 % local
 xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs) ->
     Refs = xa_air_rt_shake_scan_mod_fns(
@@ -2145,9 +2142,13 @@ xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs) ->
         true -> xa_rt_crc32c_hw_onto(T2);
         false -> T2
     end,
-    case (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", Refs))) of
-        true -> xa_air_m4b_tramp_shani_only_ir(T2b);
+    T2c = case (not al_null(xa_air_rt_in_list_p("rt_x64_detect_avx2_fma", Refs))) of
+        true -> xa_rt_x64_detect_avx2_onto(T2b);
         false -> T2b
+    end,
+    case (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", Refs))) of
+        true -> xa_air_m4b_tramp_shani_only_ir(T2c);
+        false -> T2c
     end.
 
 %% Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15

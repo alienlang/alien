@@ -131,12 +131,21 @@
   (cond
     ((equal k "str") "string")
     ((equal k "sym") "symbol")
-    ((or (equal k "fix") (equal k "f64") (equal k "pair") (equal k "nil") (equal k "list") (equal k "vec")
+    ((or (equal k "fix") (equal k "bigint") (equal k "int") (equal k "number") (equal k "f64") (equal k "pair")
+         (equal k "nil") (equal k "list") (equal k "vec")
          (equal k "struct") (equal k "raw-f64-struct") (equal k "raw-i64-struct") (equal k "string")
          (equal k "symbol") (equal k "map") (equal k "future") (equal k "i64-vec") (equal k "f64-vec")
          (equal k "f32-vec") (equal k "i32-vec") (equal k "u8-vec"))
      k)
     (t nil)))
+
+;; True for the members of the integer family (`fix`, `bigint`, `int`).
+(def xa-air-h2l-mp-int-fam-p (k)
+  (or (equal k "fix") (equal k "bigint") (equal k "int")))
+
+;; True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
+(def xa-air-h2l-mp-num-fam-p (k)
+  (or (xa-air-h2l-mp-int-fam-p k) (equal k "f64") (equal k "number")))
 
 ;; True for the members of the list family (`pair`, `nil`, `list`).
 (def xa-air-h2l-mp-list-fam-p (k)
@@ -175,6 +184,8 @@
     ((equal acc k) acc)
     ((and (xa-air-h2l-mp-list-fam-p acc) (xa-air-h2l-mp-list-fam-p k)) "list")
     ((and (xa-air-h2l-mp-vec-fam-p acc) (xa-air-h2l-mp-vec-fam-p k)) "vec")
+    ((and (xa-air-h2l-mp-int-fam-p acc) (xa-air-h2l-mp-int-fam-p k)) "int")
+    ((and (xa-air-h2l-mp-num-fam-p acc) (xa-air-h2l-mp-num-fam-p k)) "number")
     (t 'none)))
 
 ;; Meet of argument j over every edge argument vector.
@@ -234,7 +245,7 @@
          (cset (xa-air-h2l-mp-cset cands kind-map (map))))
     (if (fx= (map-len cset) 0)
       kind-map
-      (let ((pk (xa-air-h2l-mp-fix cands kind-map cset (map) (fx+ (fx* 3 (map-len cset)) 3))))
+      (let ((pk (xa-air-h2l-mp-fix cands kind-map cset (map) (fx+ (fx* 4 (map-len cset)) 4))))
         (xa-air-h2l-mp-merge (map-keys pk) pk kind-map)))))
 
 ;; Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,

@@ -4112,7 +4112,7 @@ export function xaAirLLowerFfiCb(expr: unknown, inTail: unknown, wantMv: unknown
       return xaAirLCont([sym("err"), ("air-lower: ffi-callback trampoline label not registered for " + nth(1n, cb))], kstk, st);
     } else {
       const st0 = xaAirLEmitFfiSbGate(xaAirLStAddCap(st, 512n));
-      const ra = xaAirLEmit1("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], st0);
+      const ra = xaAirLEmit1Attrs("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], [["cap", "ffi"]], st0);
       const rv = xaAirLEmit1(
         "cbv",
         "val",
@@ -4310,8 +4310,8 @@ export function xaAirLowerModFormsExt(modName: unknown, forms0: unknown, topFnNa
       } else {
         const fns0 = head(tail(lr));
         const data = tail(tail(lr));
-        const fns = xaAirLFixEffectsOpts(fns0, hasExt);
-        const mattrs = (al_truthy(hasExt) ? ["target-independent", "privileged"] : ["target-independent"]);
+        const fns = xaAirLFixEffectsOpts(fns0, null);
+        const mattrs = ["target-independent"];
         return xaAirOk(xaAirMkMod(mn, data, fns, mattrs));
       }
     }

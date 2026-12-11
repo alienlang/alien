@@ -2175,7 +2175,7 @@ function xacRunBuilt(opts, binPath, tmpBin, usedBackend, t0) {
   }
 }
 
-/** Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64. */
+/** Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux ELF64 object. */
 /** @param {XacOpts} opts @returns {boolean} */
 function xacAcrObjTargetP(opts) {
   return al_or(
@@ -2183,7 +2183,7 @@ function xacAcrObjTargetP(opts) {
     () => al_or(
       xacAndroidTargetP(opts),
       () => (
-        al_truthy(xacEffectiveLibP(opts))
+        al_truthy(al_or(xacEffectiveLibP(opts), () => xacObjModeP(opts)))
           ? (al_equal(xacTargetName(opts), "x86-64-linux") ? true : xacA64TargetP(opts))
           : null
       )

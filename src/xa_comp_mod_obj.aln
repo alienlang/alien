@@ -1671,8 +1671,8 @@
               (if (xa-air-err-p mr)
                 mr
                 (let* ((fns0 (car (cdr mr)))
-                       (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 has-ext) cmod tfn cb-map))
-                       (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
+                       (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 nil) cmod tfn cb-map))
+                       (mattrs (list "target-independent")))
                   (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
 
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).

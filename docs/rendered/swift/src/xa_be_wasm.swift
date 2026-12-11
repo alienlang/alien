@@ -1028,7 +1028,12 @@ func xaBeWasmGcScanTerm(_ tm: Any?, _ known: Any?, _ gc: Any?, _ cs: Any?) -> An
     if (op == "tailcall" || op == "tailcall.u" || op == "tailcall.rt") {
         let r = xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), op == "tailcall.rt", known, gc, cs)
         return ((r.0 != nil || xaBeWasmRetguard(xaAirTermAttrs(tm)) != nil), r.1)
-    } else if (op == "br" || op == "br.cond" || op == "switch" || op == "trap" || op == "unreachable") {
+    } else if (op == "jump" ||
+        op == "br" ||
+        op == "br.cond" ||
+        op == "switch" ||
+        op == "trap" ||
+        op == "unreachable") {
         return (gc, cs)
     } else if (op == "ret" || op == "ret.u") {
         return ((gc != nil || xaBeWasmRetguard(xaAirTermAttrs(tm)) != nil), cs)
@@ -4581,7 +4586,12 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
             return mc0
         }
     }())
-    let mc0c = mc0b.merging(["nogc": xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)))]) { _, new in new }
+    let nogc0 = xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)))
+    let mc0c = (mc0b.merging(["nogc": nogc0]) { _, new in new }).merging(["noframe-nat": xaBeWasmNoframeNatSet(
+        xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
+        nogc0,
+        xaBeWasmO(mc0b, "no-tail-call")
+    )]) { _, new in new }
     let stubSpecs = xaBeWasmStubSpecs()
     let r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
     let r1 = xaBeWasmRegAir(ufns, r0.1, r0.0, true)

@@ -2620,8 +2620,8 @@ private func xaObjLowerCmodPar(_ cmod: Any?, _ topFn: Any?) -> Any? {
                     return mr
                 } else {
                     let fns0 = mr.1.0
-                    let fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
-                    let mattrs = (hasExt != nil ? ["target-independent", "privileged"] : ["target-independent"])
+                    let fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, nil), cmod, tfn, cbMap)
+                    let mattrs = ["target-independent"]
                     return xaAirOk(xaAirMkMod("module", mr.1.1, fns, mattrs))
                 }
             }

@@ -3639,6 +3639,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
         ),
         xrtMkJob(
             "temp-cmd",
+            "p9-wasm-frame-f64-acr-obj",
+            "",
+            [
+                repo,
+                needCd,
+                "p9t1",
+                xrtAlnScript(repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "m8-simd-copy-bce-a64",
             "",
             [

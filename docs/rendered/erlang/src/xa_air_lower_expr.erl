@@ -4907,7 +4907,7 @@ xa_air_l_lower_ffi_cb(Expr, InTail, WantMv, Kstk, St) ->
                     );
                 false ->
                     St0 = xa_air_l_emit_ffi_sb_gate(xa_air_l_st_add_cap(St, 512)),
-                    Ra = xa_air_l_emit1("cba", "i64", "l.sym.addr", [['imm-sym', Lbl]], St0),
+                    Ra = xa_air_l_emit1_attrs("cba", "i64", "l.sym.addr", [['imm-sym', Lbl]], [["cap", "ffi"]], St0),
                     Rv = xa_air_l_emit1(
                         "cbv",
                         "val",
@@ -5131,11 +5131,8 @@ xa_air_lower_mod_forms_ext(ModName, Forms0, TopFnName, PureCloVerified, ExtSigs)
                         false ->
                             Fns0 = al_car(al_cdr(Lr)),
                             Data = al_cdr(al_cdr(Lr)),
-                            Fns = xa_air_l_fix_effects_opts(Fns0, HasExt),
-                            Mattrs = case al_truthy(HasExt) of
-                                true -> ["target-independent", "privileged"];
-                                false -> ["target-independent"]
-                            end,
+                            Fns = xa_air_l_fix_effects_opts(Fns0, nil),
+                            Mattrs = ["target-independent"],
                             xa_air_ok(xa_air_mk_mod(Mn, Data, Fns, Mattrs))
                     end
             end

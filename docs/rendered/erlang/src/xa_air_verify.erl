@@ -5452,13 +5452,40 @@ xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, B
     HasAttrEff = al_car(Aeres),
     AttrEff = al_cdr(Aeres),
     ExtraCap = xa_air_v_op_extra_cap(Info),
-    FfiI2pP = case (Opstr =:= "l.i64.to.ptr") of
-        true ->
-            begin
-                Ca = xa_air_v_get_attr(Attrs, "cap"),
-                ((not (Ca =:= nil orelse Ca =:= [])) andalso (al_str(al_cdr(Ca)) =:= "ffi"))
-            end;
-        false -> nil
+    FfiI2pP = begin
+        Ca = xa_air_v_get_attr(Attrs, "cap"),
+        case (not (Ca =:= nil orelse Ca =:= [])) of
+            true ->
+                case (al_str(al_cdr(Ca)) =:= "ffi") of
+                    true ->
+                        case (Opstr =:= "l.i64.to.ptr") of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (Opstr =:= "call.ext") of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        case (Opstr =:= "l.sym.addr") of
+                                            true ->
+                                                case (is_list(Args) andalso Args =/= []) of
+                                                    true ->
+                                                        case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                                                            true ->
+                                                                begin
+                                                                    Sn = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                                                    case (al_len(Sn) >= 11) of true -> string_eq_at(Sn, 0, "__alien_cb_"); false -> nil end
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end
+                                end
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end
     end,
     E0 = case ((PrivP =:= nil orelse PrivP =:= []) andalso
         (FfiI2pP =:= nil orelse FfiI2pP =:= []) andalso
