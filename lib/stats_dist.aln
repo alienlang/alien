@@ -70,29 +70,29 @@
                               (f64- 1.1447298858494001741 (m/log (m/sin (f64* 3.1415926535897932385 dist)))))))
                (n/finite-result (f64- log-csc (lg-pos (f64+ 1.0 pos))))))))))
 
-  ;; Accumulates the incomplete-gamma power series with its first term factored out.
-  (def- gamma-series ((a f64) (x f64) (j i64) (term f64) (sum f64)) -> f64
-    (let* ((u (f64* term (f64/ x (f64+ a (f64 j))))) (s (f64+ sum u)))
+  ;; Accumulates the incomplete-gamma power series with its first term factored out (f64 counter avoids int->f64).
+  (def- gamma-series ((a f64) (x f64) (j i64) (fj f64) (term f64) (sum f64)) -> f64
+    (let* ((u (f64* term (f64/ x (f64+ a fj)))) (s (f64+ sum u)))
       (cond
         ((not (f64> u (f64* s 0.00000000000000022))) s)
         ((fx>= j 20000) (ieee/f64-nan))
-        (t (gamma-series a x (fx+ j 1) u s)))))
+        (t (gamma-series a x (fx+ j 1) (f64+ fj 1.0) u s)))))
 
   ;; Protects the modified Lentz continued fractions from division by zero.
   (def- nonzero ((x f64)) -> f64
     (if (f64< (n/abs x) 1e-300)
       (if (f64< x 0.0) -1e-300 1e-300) x))
 
-  ;; Evaluates the upper incomplete-gamma continued fraction via modified Lentz.
-  (def- gamma-cf ((a f64) (i i64) (b f64) (c f64) (d f64) (h f64)) -> f64
-    (let* ((k (f64 i)) (an (f64* k (f64- a k))) (b1 (f64+ b 2.0))
+  ;; Evaluates the upper incomplete-gamma continued fraction via modified Lentz (f64 counter avoids int->f64).
+  (def- gamma-cf ((a f64) (i i64) (k f64) (b f64) (c f64) (d f64) (h f64)) -> f64
+    (let* ((an (f64* k (f64- a k))) (b1 (f64+ b 2.0))
            (d1 (f64/ 1.0 (nonzero (f64+ b1 (f64* an d)))))
            (c1 (nonzero (f64+ b1 (f64/ an c)))) (delta (f64* c1 d1))
            (h1 (f64* h delta)))
       (cond
         ((f64< (n/abs (f64- delta 1.0)) 8e-16) h1)
         ((fx>= i 20000) (ieee/f64-nan))
-        (t (gamma-cf a (fx+ i 1) b1 c1 d1 h1)))))
+        (t (gamma-cf a (fx+ i 1) (f64+ k 1.0) b1 c1 d1 h1)))))
 
   ;; Bounds last-bit roundoff at probability endpoints but preserves NaNs.
   (def- probability ((x f64)) -> f64
@@ -178,10 +178,10 @@
       ((and (ieee/f64-ge a 100000.0) (f64< (n/abs (f64- x a)) (f64* 0.125 a)))
        (gamma-temme a (f64/ (f64- x a) a) upper))
       ((f64< x (f64+ a 1.0))
-       (let* ((s (gamma-series a x 1 1.0 1.0)) (p (m/exp (f64+ (gamma-front a x t) (m/log s)))))
+       (let* ((s (gamma-series a x 1 1.0 1.0 1.0)) (p (m/exp (f64+ (gamma-front a x t) (m/log s)))))
          (probability (if upper (f64- 1.0 p) p))))
       (t (let* ((b (f64+ (f64- x a) 1.0)) (inv (f64/ 1.0 b))
-                (h (gamma-cf a 1 b 1e300 inv inv))
+                (h (gamma-cf a 1 1.0 b 1e300 inv inv))
                 (q (m/exp (f64+ (gamma-front a x nil) (m/log h)))))
            (probability (if upper q (f64- 1.0 q)))))))
 
@@ -199,9 +199,9 @@
       (n/finite-result (gamma-tail a x nil))
       (res/Err "gamma-inc: need a > 0 and x >= 0")))
 
-  ;; Evaluates the beta continued fraction, one even and one odd term per step.
-  (def- beta-cf ((a f64) (b f64) (x f64) (i i64) (c f64) (d f64) (h f64)) -> f64
-    (let* ((k (f64 i)) (k2 (f64+ k k)) (ak (f64+ a k2))
+  ;; Evaluates the beta continued fraction, one even and one odd term per step (8 params max -> zero f64 boxing).
+  (def- beta-cf ((a f64) (b f64) (x f64) (i i64) (k f64) (c f64) (d f64) (h f64)) -> f64
+    (let* ((k2 (f64+ k k)) (ak (f64+ a k2))
            (u (f64* x (f64* (f64/ k ak) (f64/ (f64- b k) (f64- ak 1.0)))))
            (d1 (f64/ 1.0 (nonzero (f64+ 1.0 (f64* u d)))))
            (c1 (nonzero (f64+ 1.0 (f64/ u c))))
@@ -213,7 +213,7 @@
       (cond
         ((f64< (n/abs (f64- delta 1.0)) 8e-16) h2)
         ((fx>= i 20000) (ieee/f64-nan))
-        (t (beta-cf a b x (fx+ i 1) c2 d2 h2)))))
+        (t (beta-cf a b x (fx+ i 1) (f64+ k 1.0) c2 d2 h2)))))
 
   ;; Computes log(1-x) near zero without losing low bits in the subtraction.
   (def- log1m ((x f64)) -> f64
@@ -237,7 +237,7 @@
   ;; Computes the directly convergent lower beta tail with an accurately supplied complement.
   (def- beta-lower-with ((a f64) (b f64) (x f64) (y f64) (lx f64) (ly f64)) -> f64
     (let* ((v (f64+ y (f64* x (f64/ (f64- 1.0 b) (f64+ a 1.0)))))
-           (d (f64/ 1.0 (nonzero v))) (h (beta-cf a b x 1 1.0 d d))
+           (d (f64/ 1.0 (nonzero v))) (h (beta-cf a b x 1 1.0 1.0 d d))
            (lp (f64- (f64+ (f64* a lx) (f64* b ly)) (log-beta a b))))
       (m/exp (f64+ lp (f64- (m/log h) (m/log a))))))
 
@@ -344,7 +344,7 @@
   ;; Evaluates log Phi(-|x|) before exponentiation would flush a tiny probability.
   (def- normal-log-tail ((x f64)) -> f64
     (let* ((u (f64* 0.5 (n/square x))) (b (f64+ u 0.5)) (inv (f64/ 1.0 b))
-           (h (gamma-cf 0.5 1 b 1e300 inv inv)))
+           (h (gamma-cf 0.5 1 1.0 b 1e300 inv inv)))
       (f64+ (f64- (f64- (f64* 0.5 (m/log u)) u) 1.2655121234846453965) (m/log h))))
 
   ;; Polishes the Acklam estimate; switches to logarithms to retain subnormal-probability accuracy.

@@ -4,7 +4,7 @@
   (import stats_num :as n)
   (import ml.num :as ieee)
   (export Moments moments-count moments-mean moments-m2 moments-m3 moments-m4 summarize merge-moments mean mean-m2
-    variance stddev skewness kurtosis quantile percentile median pearson spearman sorted-sample rank-pairs)
+    variance stddev skewness kurtosis quantile percentile median pearson spearman sorted-sample rank-pairs sort-indices)
 
   ;; Stores a count, mean, and unnormalized second through fourth central moments.
   (struct Moments (count i64) (mean f64) (m2 f64) (m3 f64) (m4 f64))
@@ -381,37 +381,77 @@
     (let ((a (f64-vec-len xs)) (b (f64-vec-len ys)))
       (sort-ranked (entries xs (fx- a 1) 0 (entries ys (fx- b 1) a nil)) (fx+ a b))))
 
-  ;; Initializes packed index array 0..size-1 4-wide for zero-cons Spearman ranking.
+  ;; Initializes packed index array 0..size-1 (single-latch #505 BCE, lean Wasm32).
   (def- init-idx ((v !i32-vec) (i i64) (size i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* (((w0 !i32-vec) (i32-vec-set v i i))
-              ((w1 !i32-vec) (i32-vec-set w0 (fx+ i 1) (fx+ i 1)))
-              ((w2 !i32-vec) (i32-vec-set w1 (fx+ i 2) (fx+ i 2)))
-              ((w3 !i32-vec) (i32-vec-set w2 (fx+ i 3) (fx+ i 3))))
-         (init-idx w3 (fx+ i 4) size)))
-      ((fx= i size) v)
-      (t (init-idx (i32-vec-set v i i) (fx+ i 1) size))))
+    (if (fx>= i size) v (init-idx (i32-vec-set v i i) (fx+ i 1) size)))
 
-  ;; Merges two adjacent index runs ordered by xs[idx], preserving original order within ties.
-  (def- merge-idx-run ((xs &f64-vec) (src !i32-vec) (dst !i32-vec) (size i64) (run i64)
-                       (a i64) (mid i64) (b i64) (end i64) (i i64)) -> i32-vec
-    (cond
-      ((and (fx= i end) (fx= end size)) (sort-idx-pass xs dst src size (fx* run 2) 0))
-      ((fx= i end) (sort-idx-pass xs src dst size run end))
-      ((and (fx< a mid) (or (fx= b end) (not (f64> (f64-vec-ref xs (i32-vec-ref src a))
-                                                   (f64-vec-ref xs (i32-vec-ref src b))))))
-       (let ((id (i32-vec-ref src a)))
-         (merge-idx-run xs src (i32-vec-set dst i id) size run (fx+ a 1) mid b end (fx+ i 1))))
-      (t (let ((id (i32-vec-ref src b)))
-           (merge-idx-run xs src (i32-vec-set dst i id) size run a mid (fx+ b 1) end (fx+ i 1))))))
+  ;; Shifts elements > val right within a 16-element insertion-sort block (stable: strict > preserves input order).
+  (def- ins-shift ((xs &f64-vec) (v !i32-vec) (lo i64) (j i64) (id i64) (val f64)) -> !i32-vec
+    (if (fx< j lo)
+      (i32-vec-set v lo id)
+      (let ((prev (i32-vec-ref v j)))
+        (if (f64> (f64-vec-ref xs prev) val)
+          (ins-shift xs (i32-vec-set v (fx+ j 1) prev) lo (fx- j 1) id val)
+          (i32-vec-set v (fx+ j 1) id)))))
 
-  ;; Stable bottom-up index merge sort using two packed i32-vec buffers (zero cons or boxed floats).
-  (def- sort-idx-pass ((xs &f64-vec) (src !i32-vec) (dst !i32-vec) (size i64) (run i64) (i i64)) -> i32-vec
+  ;; Insertion-sorts one block [lo, hi) of indices in place by xs[idx].
+  (def- ins-block ((xs &f64-vec) (v !i32-vec) (lo i64) (i i64) (hi i64)) -> !i32-vec
+    (if (fx>= i hi) v
+      (let* ((id (i32-vec-ref v i)) (val (f64-vec-ref xs id)))
+        (ins-block xs (ins-shift xs v lo (fx- i 1) id val) lo (fx+ i 1) hi))))
+
+  ;; Pre-sorts all 16-element blocks in place (eliminates the first 4 bottom-up merge passes).
+  (def- ins-sort-blocks ((xs &f64-vec) (v !i32-vec) (lo i64) (size i64)) -> !i32-vec
+    (if (fx>= lo size) v
+      (let* ((hi0 (fx+ lo 16)) (hi (if (fx< hi0 size) hi0 size)))
+        (ins-sort-blocks xs (ins-block xs v lo (fx+ lo 1) hi) hi size))))
+
+  ;; Copies remaining indices from src[k..lim) into dst[i..) (single-latch #505 BCE).
+  (def- copy-idx-tail ((src &i32-vec) (dst !i32-vec) (k i64) (lim i64) (i i64)) -> !i32-vec
+    (if (fx>= k lim) dst
+      (copy-idx-tail src (i32-vec-set dst i (i32-vec-ref src k)) (fx+ k 1) lim (fx+ i 1))))
+
+  ;; Merges two nonempty sorted index runs [a, mid) and [b, end) keeping current (ia, va) and (ib, vb) in registers
+  ;; (halves random xs[] and src[] loads), preserving original order on ties.
+  (def- merge-two ((xs &f64-vec) (src &i32-vec) (dst !i32-vec) (a i64) (mid i64) (b i64) (end i64) (i i64)
+                   (ia i64) (va f64) (ib i64) (vb f64)) -> !i32-vec
+    (if (not (f64> va vb))
+      (let (((d1 !i32-vec) (i32-vec-set dst i ia)) (a1 (fx+ a 1)))
+        (if (fx>= a1 mid)
+          (copy-idx-tail src d1 b end (fx+ i 1))
+          (let ((nia (i32-vec-ref src a1)))
+            (merge-two xs src d1 a1 mid b end (fx+ i 1) nia (f64-vec-ref xs nia) ib vb))))
+      (let (((d1 !i32-vec) (i32-vec-set dst i ib)) (b1 (fx+ b 1)))
+        (if (fx>= b1 end)
+          (copy-idx-tail src d1 a mid (fx+ i 1))
+          (let ((nib (i32-vec-ref src b1)))
+            (merge-two xs src d1 a mid b1 end (fx+ i 1) ia va nib (f64-vec-ref xs nib)))))))
+
+  ;; Merges all pairs of adjacent width-run blocks from src into dst in one pass.
+  (def- merge-pass ((xs &f64-vec) (src &i32-vec) (dst !i32-vec) (size i64) (run i64) (i i64)) -> !i32-vec
+    (if (fx>= i size) dst
+      (let ((m (fx+ i run)))
+        (if (fx>= m size)
+          (copy-idx-tail src dst i size i)
+          (let* ((e0 (fx+ m run)) (end (if (fx< e0 size) e0 size))
+                 (ia (i32-vec-ref src i)) (ib (i32-vec-ref src m)))
+            (merge-pass xs src
+              (merge-two xs src dst i m m end i ia (f64-vec-ref xs ia) ib (f64-vec-ref xs ib))
+              size run end))))))
+
+  ;; Stable bottom-up index merge sort starting from run = 16 after in-place block insertion sort.
+  (def- sort-idx-pass ((xs &f64-vec) (src !i32-vec) (dst !i32-vec) (size i64) (run i64)) -> i32-vec
     (if (fx>= run size) src
-      (let* ((m (fx+ i run)) (e (fx+ m run))
-             (mid (if (fx< m size) m size)) (end (if (fx< e size) e size)))
-        (merge-idx-run xs src dst size run i mid mid end i))))
+      (let (((ndst !i32-vec) (merge-pass xs src dst size run 0)))
+        (sort-idx-pass xs ndst src size (fx* run 2)))))
+
+  ;; Returns a stable permutation of 0..len(xs)-1 ordered by xs[idx] (zero cons or boxed floats).
+  (def sort-indices ((xs &f64-vec)) -> i32-vec
+    (let ((size (f64-vec-len xs)))
+      (if (fx<= size 1)
+        (init-idx (i32-vec-make size 0) 0 size)
+        (let (((v0 !i32-vec) (ins-sort-blocks xs (init-idx (i32-vec-make size 0) 0 size) 0 size)))
+          (if (fx<= size 16) v0 (sort-idx-pass xs v0 (i32-vec-make size 0) size 16))))))
 
   ;; Finds the exclusive end of a tie run starting at j in the sorted index vector.
   (def- tie-end ((xs &f64-vec) (ord i32-vec) (val f64) (j i64) (size i64)) -> i64
@@ -432,8 +472,7 @@
 
   ;; Midranks of one sample: a stable index merge sort, then one tie-run scan.
   (def- ranks-of ((xs &f64-vec) (size i64)) -> f64-vec
-    (midranks xs (sort-idx-pass xs (init-idx (i32-vec-make size 0) 0 size) (i32-vec-make size 0) size 1 0)
-      0 size (n/fresh-f64 size)))
+    (midranks xs (sort-indices xs) 0 size (n/fresh-f64 size)))
 
   ;; Smallest sample size whose two rankings run as parallel par-let branches (the measured break-even is near 128).
   (def- par-rank-min () -> i64 512)
