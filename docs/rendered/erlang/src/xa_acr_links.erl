@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 18 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 19 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_links_data_forms/0, xa_acr_links_dimg_pack/0, xa_acr_links_dimg_unpack/0, xa_acr_links_mlane/0, xa_acr_links_routines/0, xa_acr_links_expected_sigs/0]).
 
@@ -1884,24 +1884,14 @@ xa_acr_links_dimg_pack() ->
         [
             routine,
             "rt_acr_dimg_pack",
-            [
-                [p, i64],
-                [n, i64],
-                [bm, i64],
-                [bit0, i64],
-                [d, i64],
-                [lim, i64],
-                [true, i64],
-                [otop, i64],
-                [act, i64]
-            ],
+            [[p, i64], [n, i64], [bit0, i64], [d, i64], [ctx, i64]],
             '->',
             [i64],
             [attrs, noguard],
             ['if', ['==', d, 0], [ret, 0]],
             [
                 'let',
-                [[i, i64, 0], [q, i64, d]],
+                [[true, i64, [load, i64, ['i64->ptr', ctx], 16]], [i, i64, 0], [q, i64, d]],
                 [
                     while,
                     ['<', i, n],
@@ -1927,21 +1917,40 @@ xa_acr_links_dimg_pack() ->
                             ['<=', ['+', k, 4], take],
                             [
                                 'let',
-                                [
-                                    [d0, i64, ['xor', [load, i64, ['i64->ptr', pp], 0], [load, i64, ['i64->ptr', tp], 0]]],
-                                    [d1, i64, ['xor', [load, i64, ['i64->ptr', pp], 8], [load, i64, ['i64->ptr', tp], 8]]],
-                                    [d2, i64, ['xor', [load, i64, ['i64->ptr', pp], 16], [load, i64, ['i64->ptr', tp], 16]]],
-                                    [d3, i64, ['xor', [load, i64, ['i64->ptr', pp], 24], [load, i64, ['i64->ptr', tp], 24]]]
-                                ],
+                                [[pp_p, ptr, ['i64->ptr', pp]], [tp_p, ptr, ['i64->ptr', tp]]],
                                 [
                                     'if',
-                                    ['!=', ['or', ['or', d0, d1], ['or', d2, d3]], 0],
+                                    [
+                                        '!=',
+                                        [
+                                            'or',
+                                            [
+                                                'or',
+                                                ['xor', [load, i64, pp_p, 0], [load, i64, tp_p, 0]],
+                                                ['xor', [load, i64, pp_p, 8], [load, i64, tp_p, 8]]
+                                            ],
+                                            [
+                                                'or',
+                                                ['xor', [load, i64, pp_p, 16], [load, i64, tp_p, 16]],
+                                                ['xor', [load, i64, pp_p, 24], [load, i64, tp_p, 24]]
+                                            ]
+                                        ],
+                                        0
+                                    ],
                                     [
                                         progn,
-                                        ['if', ['!=', d0, 0], ['set!', mm, ['or', mm, bit]]],
-                                        ['if', ['!=', d1, 0], ['set!', mm, ['or', mm, [shl, bit, 1]]]],
-                                        ['if', ['!=', d2, 0], ['set!', mm, ['or', mm, [shl, bit, 2]]]],
-                                        ['if', ['!=', d3, 0], ['set!', mm, ['or', mm, [shl, bit, 3]]]]
+                                        ['if', ['!=', [load, i64, pp_p, 0], [load, i64, tp_p, 0]], ['set!', mm, ['or', mm, bit]]],
+                                        ['if', ['!=', [load, i64, pp_p, 8], [load, i64, tp_p, 8]], ['set!', mm, ['or', mm, [shl, bit, 1]]]],
+                                        [
+                                            'if',
+                                            ['!=', [load, i64, pp_p, 16], [load, i64, tp_p, 16]],
+                                            ['set!', mm, ['or', mm, [shl, bit, 2]]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['!=', [load, i64, pp_p, 24], [load, i64, tp_p, 24]],
+                                            ['set!', mm, ['or', mm, [shl, bit, 3]]]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -1963,63 +1972,85 @@ xa_acr_links_dimg_pack() ->
                             ['set!', bit, [shl, bit, 1]],
                             ['set!', k, ['+', k, 1]]
                         ],
-                        ['if', ['!=', rtw, 0], ['set!', mm, [call, "rt_acr_dimg_relchk", mm, rtw, p, i, true, idx, otop]]],
-                        ['if', ['!=', raw, 0], ['set!', mm, [call, "rt_acr_dimg_relchk", mm, raw, p, i, true, idx, act]]],
+                        [
+                            'if',
+                            ['!=', rtw, 0],
+                            [
+                                'let',
+                                [
+                                    [otop, i64, [load, i64, ['i64->ptr', ctx], 24]],
+                                    [pp0, ptr, ['i64->ptr', ['+', p, [shl, i, 3]]]],
+                                    [tp0, ptr, ['i64->ptr', ['+', ['+', true, 176], [shl, idx, 3]]]]
+                                ],
+                                [
+                                    while,
+                                    ['!=', rtw, 0],
+                                    [
+                                        'let*',
+                                        [[rk, i64, [ctz, rtw]], [rb, i64, [shl, 1, rk]]],
+                                        [
+                                            'if',
+                                            ['==', [loadx, i64, pp0, rk, 8, 0], ['+', [loadx, i64, tp0, rk, 8, 0], otop]],
+                                            ['set!', mm, ['and', mm, ['xor', rb, -1]]],
+                                            ['set!', mm, ['or', mm, rb]]
+                                        ],
+                                        ['set!', rtw, ['and', rtw, ['-', rtw, 1]]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['!=', raw, 0],
+                            [
+                                'let',
+                                [
+                                    [act, i64, [load, i64, ['i64->ptr', ctx], 32]],
+                                    [pp0, ptr, ['i64->ptr', ['+', p, [shl, i, 3]]]],
+                                    [tp0, ptr, ['i64->ptr', ['+', ['+', true, 176], [shl, idx, 3]]]]
+                                ],
+                                [
+                                    while,
+                                    ['!=', raw, 0],
+                                    [
+                                        'let*',
+                                        [[rk, i64, [ctz, raw]], [rb, i64, [shl, 1, rk]]],
+                                        [
+                                            'if',
+                                            ['==', [loadx, i64, pp0, rk, 8, 0], ['+', [loadx, i64, tp0, rk, 8, 0], act]],
+                                            ['set!', mm, ['and', mm, ['xor', rb, -1]]],
+                                            ['set!', mm, ['or', mm, rb]]
+                                        ],
+                                        ['set!', raw, ['and', raw, ['-', raw, 1]]]
+                                    ]
+                                ]
+                            ]
+                        ],
                         [
                             'if',
                             ['!=', mm, 0],
                             [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', bm, [shl, [shr, idx, 6], 3]]],
-                                0,
-                                ['or', [load, i64, ['i64->ptr', ['+', bm, [shl, [shr, idx, 6], 3]]], 0], [shl, mm, sh]]
+                                'let',
+                                [
+                                    [bp, ptr, ['i64->ptr', ['+', [load, i64, ['i64->ptr', ctx], 0], [shl, [shr, idx, 6], 3]]]],
+                                    [lim, i64, [load, i64, ['i64->ptr', ctx], 8]],
+                                    [pp0, ptr, ['i64->ptr', ['+', p, [shl, i, 3]]]]
+                                ],
+                                [store, i64, bp, 0, ['or', [load, i64, bp, 0], [shl, mm, sh]]],
+                                [
+                                    while,
+                                    ['!=', mm, 0],
+                                    ['if', ['u>', ['+', q, 8], lim], [ret, 0]],
+                                    [store, i64, ['i64->ptr', q], 0, [loadx, i64, pp0, [ctz, mm], 8, 0]],
+                                    ['set!', q, ['+', q, 8]],
+                                    ['set!', mm, ['and', mm, ['-', mm, 1]]]
+                                ]
                             ]
-                        ],
-                        [
-                            while,
-                            ['!=', mm, 0],
-                            ['if', ['u>', ['+', q, 8], lim], [ret, 0]],
-                            [store, i64, ['i64->ptr', q], 0, [loadx, i64, ['i64->ptr', p], ['+', i, [ctz, mm]], 8, 0]],
-                            ['set!', q, ['+', q, 8]],
-                            ['set!', mm, ['and', mm, ['-', mm, 1]]]
                         ],
                         ['set!', i, ['+', i, take]]
                     ]
                 ],
                 [ret, q]
-            ]
-        ],
-        [
-            routine,
-            "rt_acr_dimg_relchk",
-            [[mm, i64], [rw, i64], [p, i64], [i, i64], [true, i64], [idx, i64], [base, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'let',
-                [[m, i64, mm], [r, i64, rw]],
-                [
-                    while,
-                    ['!=', r, 0],
-                    [
-                        'let*',
-                        [[k, i64, [ctz, r]], [b, i64, [shl, 1, k]]],
-                        [
-                            'if',
-                            [
-                                '==',
-                                [loadx, i64, ['i64->ptr', p], ['+', i, k], 8, 0],
-                                ['+', [loadx, i64, ['i64->ptr', true], ['+', idx, k], 8, 176], base]
-                            ],
-                            ['set!', m, ['and', m, ['xor', b, -1]]],
-                            ['set!', m, ['or', m, b]]
-                        ],
-                        ['set!', r, ['and', r, ['-', r, 1]]]
-                    ]
-                ],
-                [ret, m]
             ]
         ]
     ].
@@ -2030,47 +2061,46 @@ xa_acr_links_dimg_unpack() ->
         [
             routine,
             "rt_acr_dimg_unpack",
-            [
-                [p, i64],
-                [n, i64],
-                [bm, i64],
-                [bit0, i64],
-                [q0, i64],
-                [true, i64],
-                [otop, i64],
-                [act, i64],
-                [skipz, i64]
-            ],
+            [[p, i64], [n, i64], [bit0, i64], [q0, i64], [ctx, i64], [skipz, i64]],
             '->',
             [i64],
             [attrs, noguard],
             [
                 'let',
-                [[i, i64, 0], [q, i64, q0]],
+                [[true, i64, [load, i64, ['i64->ptr', ctx], 16]], [i, i64, 0], [q, i64, q0]],
                 [
                     'if',
                     ['==', skipz, 0],
                     [
-                        'let',
-                        [[dst, i64, p], [src, i64, ['+', ['+', true, 176], [shl, bit0, 3]]], ['rem', i64, n]],
+                        'if',
+                        ['>=', n, 16],
+                        [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', ['+', true, 176], [shl, bit0, 3]]], [shl, n, 3]],
                         [
-                            while,
-                            ['>=', 'rem', 4],
-                            [store, i64, ['i64->ptr', dst], 0, [load, i64, ['i64->ptr', src], 0]],
-                            [store, i64, ['i64->ptr', dst], 8, [load, i64, ['i64->ptr', src], 8]],
-                            [store, i64, ['i64->ptr', dst], 16, [load, i64, ['i64->ptr', src], 16]],
-                            [store, i64, ['i64->ptr', dst], 24, [load, i64, ['i64->ptr', src], 24]],
-                            ['set!', dst, ['+', dst, 32]],
-                            ['set!', src, ['+', src, 32]],
-                            ['set!', 'rem', ['-', 'rem', 4]]
-                        ],
-                        [
-                            while,
-                            ['>', 'rem', 0],
-                            [store, i64, ['i64->ptr', dst], 0, [load, i64, ['i64->ptr', src], 0]],
-                            ['set!', dst, ['+', dst, 8]],
-                            ['set!', src, ['+', src, 8]],
-                            ['set!', 'rem', ['-', 'rem', 1]]
+                            'let',
+                            [[dst, i64, p], [src, i64, ['+', ['+', true, 176], [shl, bit0, 3]]], ['rem', i64, n]],
+                            [
+                                while,
+                                ['>=', 'rem', 4],
+                                [
+                                    'let',
+                                    [[dp, ptr, ['i64->ptr', dst]], [sp, ptr, ['i64->ptr', src]]],
+                                    [store, i64, dp, 0, [load, i64, sp, 0]],
+                                    [store, i64, dp, 8, [load, i64, sp, 8]],
+                                    [store, i64, dp, 16, [load, i64, sp, 16]],
+                                    [store, i64, dp, 24, [load, i64, sp, 24]]
+                                ],
+                                ['set!', dst, ['+', dst, 32]],
+                                ['set!', src, ['+', src, 32]],
+                                ['set!', 'rem', ['-', 'rem', 4]]
+                            ],
+                            [
+                                while,
+                                ['>', 'rem', 0],
+                                [store, i64, ['i64->ptr', dst], 0, [load, i64, ['i64->ptr', src], 0]],
+                                ['set!', dst, ['+', dst, 8]],
+                                ['set!', src, ['+', src, 8]],
+                                ['set!', 'rem', ['-', 'rem', 1]]
+                            ]
                         ]
                     ]
                 ],
@@ -2085,55 +2115,37 @@ xa_acr_links_dimg_unpack() ->
                             [room, i64, ['-', 64, sh]],
                             [take, i64, ['if', ['<', ['-', n, i], room], ['-', n, i], room]],
                             [msk, i64, ['if', ['<', take, 64], ['-', [shl, 1, take], 1], -1]],
-                            [wo, i64, ['+', true, [shl, [shr, idx, 6], 3]]],
-                            [rtw, i64, ['and', [shr, [load, i64, ['i64->ptr', wo], 32], sh], msk]],
-                            [raw, i64, ['and', [shr, [load, i64, ['i64->ptr', wo], 80], sh], msk]],
-                            [bw, i64, ['and', [shr, [load, i64, ['i64->ptr', ['+', bm, [shl, [shr, idx, 6], 3]]], 0], sh], msk]]
+                            [widx, i64, [shl, [shr, idx, 6], 3]],
+                            [wo, i64, ['+', true, widx]],
+                            [
+                                bw,
+                                i64,
+                                [
+                                    'and',
+                                    [shr, [load, i64, ['i64->ptr', ['+', [load, i64, ['i64->ptr', ctx], 0], widx]], 0], sh],
+                                    msk
+                                ]
+                            ],
+                            [nbw, i64, ['xor', bw, -1]],
+                            [rtw, i64, ['and', ['and', [shr, [load, i64, ['i64->ptr', wo], 32], sh], msk], nbw]],
+                            [raw, i64, ['and', ['and', [shr, [load, i64, ['i64->ptr', wo], 80], sh], msk], nbw]],
+                            [pp, ptr, ['i64->ptr', ['+', p, [shl, i, 3]]]],
+                            [tp, ptr, ['i64->ptr', ['+', ['+', true, 176], [shl, idx, 3]]]]
                         ],
                         [
                             'if',
                             ['!=', skipz, 0],
                             [
                                 'let',
-                                [[nzw, i64, ['and', [shr, [load, i64, ['i64->ptr', wo], 128], sh], msk]]],
+                                [[nzw, i64, ['and', ['and', [shr, [load, i64, ['i64->ptr', wo], 128], sh], msk], nbw]]],
                                 [
                                     while,
                                     ['!=', nzw, 0],
                                     [
                                         'let',
                                         [[k, i64, [ctz, nzw]]],
-                                        [
-                                            storex,
-                                            i64,
-                                            ['i64->ptr', p],
-                                            ['+', i, k],
-                                            8,
-                                            0,
-                                            [loadx, i64, ['i64->ptr', true], ['+', idx, k], 8, 176]
-                                        ],
+                                        [storex, i64, pp, k, 8, 0, [loadx, i64, tp, k, 8, 0]],
                                         ['set!', nzw, ['and', nzw, ['-', nzw, 1]]]
-                                    ]
-                                ],
-                                [
-                                    'let',
-                                    [[rw, i64, ['or', rtw, raw]]],
-                                    [
-                                        while,
-                                        ['!=', rw, 0],
-                                        [
-                                            'let',
-                                            [[k, i64, [ctz, rw]]],
-                                            [
-                                                storex,
-                                                i64,
-                                                ['i64->ptr', p],
-                                                ['+', i, k],
-                                                8,
-                                                0,
-                                                [loadx, i64, ['i64->ptr', true], ['+', idx, k], 8, 176]
-                                            ],
-                                            ['set!', rw, ['and', rw, ['-', rw, 1]]]
-                                        ]
                                     ]
                                 ]
                             ]
@@ -2142,26 +2154,41 @@ xa_acr_links_dimg_unpack() ->
                             'if',
                             ['!=', ['or', ['or', rtw, raw], bw], 0],
                             [
-                                'let',
-                                [[pp, ptr, ['i64->ptr', ['+', p, [shl, i, 3]]]]],
+                                progn,
                                 [
-                                    while,
+                                    'if',
                                     ['!=', rtw, 0],
                                     [
                                         'let',
-                                        [[k, i64, [ctz, rtw]]],
-                                        [storex, i64, pp, k, 8, 0, ['+', [loadx, i64, pp, k, 8, 0], otop]],
-                                        ['set!', rtw, ['and', rtw, ['-', rtw, 1]]]
+                                        [[otop, i64, [load, i64, ['i64->ptr', ctx], 24]]],
+                                        [
+                                            while,
+                                            ['!=', rtw, 0],
+                                            [
+                                                'let',
+                                                [[k, i64, [ctz, rtw]]],
+                                                [storex, i64, pp, k, 8, 0, ['+', [loadx, i64, tp, k, 8, 0], otop]],
+                                                ['set!', rtw, ['and', rtw, ['-', rtw, 1]]]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 [
-                                    while,
+                                    'if',
                                     ['!=', raw, 0],
                                     [
                                         'let',
-                                        [[k, i64, [ctz, raw]]],
-                                        [storex, i64, pp, k, 8, 0, ['+', [loadx, i64, pp, k, 8, 0], act]],
-                                        ['set!', raw, ['and', raw, ['-', raw, 1]]]
+                                        [[act, i64, [load, i64, ['i64->ptr', ctx], 32]]],
+                                        [
+                                            while,
+                                            ['!=', raw, 0],
+                                            [
+                                                'let',
+                                                [[k, i64, [ctz, raw]]],
+                                                [storex, i64, pp, k, 8, 0, ['+', [loadx, i64, tp, k, 8, 0], act]],
+                                                ['set!', raw, ['and', raw, ['-', raw, 1]]]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 [
@@ -2198,31 +2225,24 @@ xa_acr_links_dimg_unpack() ->
             [attrs, noguard],
             [memset, ['i64->ptr', bm], [trunc, i8, 0], [shl, nbw, 3]],
             [
-                'let*',
+                'let',
+                [[ctx, i64, ['ptr->i64', [alloca, 40]]]],
+                [store, i64, ['i64->ptr', ctx], 0, bm],
+                [store, i64, ['i64->ptr', ctx], 8, lim],
+                [store, i64, ['i64->ptr', ctx], 16, true],
+                [store, i64, ['i64->ptr', ctx], 24, otop],
+                [store, i64, ['i64->ptr', ctx], 32, act],
                 [
+                    'let*',
                     [
-                        q0,
-                        i64,
-                        [
-                            call,
-                            "rt_acr_dimg_pack",
-                            ['+', tc, 122880],
-                            14,
-                            bm,
-                            0,
-                            ['+', bm, [shl, nbw, 3]],
-                            lim,
-                            true,
-                            otop,
-                            act
-                        ]
+                        [q0, i64, [call, "rt_acr_dimg_pack", ['+', tc, 122880], 14, 0, ['+', bm, [shl, nbw, 3]], ctx]],
+                        [q1, i64, [call, "rt_acr_dimg_pack", ['+', tc, 8], 63, 14, q0, ctx]],
+                        [q2, i64, [call, "rt_acr_dimg_pack", ['+', tc, 63392], 4, 77, q1, ctx]],
+                        [q3, i64, [call, "rt_acr_dimg_pack", ['+', tc, 65472], 8, 81, q2, ctx]],
+                        [q4, i64, [call, "rt_acr_dimg_pack", ['+', tc, 69632], 21, 89, q3, ctx]]
                     ],
-                    [q1, i64, [call, "rt_acr_dimg_pack", ['+', tc, 8], 63, bm, 14, q0, lim, true, otop, act]],
-                    [q2, i64, [call, "rt_acr_dimg_pack", ['+', tc, 63392], 4, bm, 77, q1, lim, true, otop, act]],
-                    [q3, i64, [call, "rt_acr_dimg_pack", ['+', tc, 65472], 8, bm, 81, q2, lim, true, otop, act]],
-                    [q4, i64, [call, "rt_acr_dimg_pack", ['+', tc, 69632], 21, bm, 89, q3, lim, true, otop, act]]
-                ],
-                [ret, [call, "rt_acr_dimg_pack", srsp, [shr, used, 3], bm, 110, q4, lim, true, otop, act]]
+                    [ret, [call, "rt_acr_dimg_pack", srsp, [shr, used, 3], 110, q4, ctx]]
+                ]
             ]
         ]
     ].
@@ -3034,6 +3054,11 @@ xa_acr_links_park_direct() ->
         ]
     ].
 
+%% Emit frameless leaf local green immediate delivery and dTLB-clean recv-match stash helpers.
+% local
+xa_acr_links_fast_msg() ->
+    [[routine, "rt_acr_deliver_imm_wake", [[cur_w, i64], [mlk, i64], [old_rn, i64]], '->', [i64], [attrs, noguard], ['if', ['!=', old_rn, 0], [progn, xa_acr_cl_push_pub_form(cur_w, old_rn, nil), ['store-rel', i64, ['i64->ptr', mlk], 0, 0], ['call-void', "rt_acr_wake_sleeping_peer", cur_w], [ret, 1]]], ['call-void', "rt_acr_signal_sleeping_peer", cur_w], [ret, 1]], [routine, "rt_acr_deliver_imm_fast", [[act, i64], [payload, i64], [cur_w, i64]], '->', [i64], [attrs, noguard], ['if', ['or', ['==', cur_w, 0], ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_glane_any"]], 0], 0], ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_sim_seed"]], 0], 0], ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_max_mbox"]], 0], 1], ['!=', [load, i64, ['i64->ptr', cur_w], 80], 0], ['!=', ['load-acq', i64, ['i64->ptr', cur_w], 8], 0]], [tailcall, "rt_acr_deliver_msg", act, payload, 1]], ['let', [[cl_em0, i64, 0]], xa_acr_cl_owner_empty_form(cur_w, cl_em0), ['if', ['==', cl_em0, 0], [tailcall, "rt_acr_deliver_msg", act, payload, 1]]], ['let', [[mlk, i64, ['+', act, 64]]], ['if', ['!=', [xchg, i64, ['i64->ptr', mlk], 0, 1], 0], [tailcall, "rt_acr_deliver_msg", act, payload, 1]], ['let', [[btc, i64, [load, i64, ['i64->ptr', act], 32]]], ['if', ['or', ['==', [load, i64, ['i64->ptr', act], 88], 0], ['!=', ['load-acq', i64, ['i64->ptr', act], 16], 4], ['!=', [load, i64, ['i64->ptr', act], 168], 0], ['and', ['==', ['load-acq', i64, ['i64->ptr', act], 112], 0], ['!=', ['load-acq', i64, ['i64->ptr', act], 224], 0]], ['!=', [load, i64, ['i64->ptr', act], 144], 0], ['==', [load, i64, ['i64->ptr', act], 128], -2], ['!=', ['load-acq', i64, ['i64->ptr', act], 8], [load, i64, ['i64->ptr', cur_w], 72]], ['!=', ['load-acq', i64, ['i64->ptr', act], 152], 0], ['==', btc, 0], ['==', [load, i64, ['i64->ptr', act], 24], 0], ['!=', [load, i64, ['i64->ptr', act], 248], 0], ['!=', [load, i64, ['i64->ptr', ['+', btc, 122960]], 0], 0]], [progn, ['store-rel', i64, ['i64->ptr', mlk], 0, 0], [tailcall, "rt_acr_deliver_msg", act, payload, 1]]], [store, i64, ['i64->ptr', act], 16, 0], [store, i64, ['i64->ptr', ['+', btc, 122960]], 0, ['xor', payload, 3]], ['let', [[old_rn, i64, [xchg, i64, ['i64->ptr', cur_w], 80, act]]], ['if', ['!=', old_rn, 0], [tailcall, "rt_acr_deliver_imm_wake", cur_w, mlk, old_rn]], ['let', [[wake_i, i64, ['if', ['and', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0], 0], ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0]], 1, 0]]], ['store-rel', i64, ['i64->ptr', mlk], 0, 0], ['if', ['!=', wake_i, 0], [tailcall, "rt_acr_deliver_imm_wake", cur_w, 0, 0]], [ret, 1]]]]]], [routine, "rt_acr_recv_stash_take", nil, '->', [val], [attrs, noguard], ['if', ['and', ['==', ['tc-load', sandbox], 2], ['==', ['and', ['tc-load', 'caps-mask'], 32], 0]], [tailcall, "rt_w2p_sb_cap_err_val"]], ['if', ['==', [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122968]], 0], 0], [ret, [nil]]], ['let', [[st, val, ['tc-load', 'root-stash']]], ['tc-store', 'root-stash', [nil]], [ret, ['if', ['==', ['val->i64', st], 0], [nil], st]]]], [routine, "rt_acr_recv_stash_put", [[lst, val]], '->', [val], [attrs, noguard], ['if', ['and', ['==', ['tc-load', sandbox], 2], ['==', ['and', ['tc-load', 'caps-mask'], 32], 0]], [tailcall, "rt_w2p_sb_cap_err_val"]], ['let', [[tc, i64, ['tc-load', base]]], ['if', ['!=', ['val->i64', lst], 7], [progn, ['if', ['!=', ['and', ['val->i64', lst], 7], 1], [tailcall, "rt_w2p_err_type_val"]], [store, i64, ['i64->ptr', ['+', tc, 122968]], 0, 1], ['let', [[ad, i64, ['tc-load', 'arena-depth']]], ['if', ['>', ad, 0], ['let', [[obj, i64, ['-', ['val->i64', lst], 1]], [a0, i64, [load, i64, ['i64->ptr', ['+', tc, 63424]], 0]], [cur_hp, i64, ['hp-get']]], ['if', ['and', ['u>=', obj, a0], ['u<', obj, cur_hp]], ['let', [[top, ptr, ['i64->ptr', ['+', ['+', tc, 63424], [shl, ['-', ad, 1], 5]]]]], [store, i64, top, 16, ['or', [load, i64, top, 16], 1]]]]]]]]], ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 122968]], 0], 0], ['tc-store', 'root-stash', lst]], [ret, [nil]]]]].
+
 %% Return the ACR supervision and remote-monitor runtime routines in manifest order.
 xa_acr_links_routines() ->
     xa_append_fast(
@@ -3056,7 +3081,10 @@ xa_acr_links_routines() ->
                                         xa_acr_links_remote_watch_exit(),
                                         xa_append_fast(
                                             xa_acr_links_glane_routines(),
-                                            xa_append_fast(xa_acr_links_fast_helpers(), xa_acr_links_park_direct())
+                                            xa_append_fast(
+                                                xa_acr_links_fast_helpers(),
+                                                xa_append_fast(xa_acr_links_park_direct(), xa_acr_links_fast_msg())
+                                            )
                                         )
                                     )
                                 )
@@ -3111,6 +3139,10 @@ xa_acr_links_expected_sigs() ->
         ["rt_acr_wsc_set", ["i64", "i64", "i64"], nil],
         ["rt_acr_wsc_clear", ["i64"], nil],
         ["rt_acr_nursery_direct_p", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_park_evac_direct", ["i64", "i64"], ["i64"]]
+        ["rt_acr_park_evac_direct", ["i64", "i64"], ["i64"]],
+        ["rt_acr_deliver_imm_wake", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_deliver_imm_fast", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_recv_stash_take", nil, ["val"]],
+        ["rt_acr_recv_stash_put", ["val"], ["val"]]
     ].
 

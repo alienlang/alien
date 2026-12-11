@@ -1082,7 +1082,9 @@ func xaAcrCompileUserFormsA64(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?, _ ca
         let dataNorm0 = nth(5, vv)
         let userLfuncs = xaAirModFuncs(lmod1)
         let uRefs0 = xaAirRtShakeScanModFns(userLfuncs, nil)
-        let optUserRefs0 = (bcloRefs1 == nil ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0))
+        let hasStPut = xaAcrRefsHasP("rt_b_recv_stash_put", uRefs0)
+        let hasStTake = xaAcrRefsHasP("rt_b_recv_stash_take", uRefs0)
+        let optUserRefs0 = xaAcrAddStashOptRefs(uRefs0, (bcloRefs1 == nil ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0)))
         let optUserRefs1 = ("rt_acr_gc_run", optUserRefs0)
         let optUserRefs = (preemptP != nil ? ("rt_acr_poll_slow", optUserRefs1) : optUserRefs1)
         let asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, nil)
@@ -1116,7 +1118,7 @@ func xaAcrCompileUserFormsA64(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?, _ ca
             let bcloTbl = xaAirRtBcloTable()
             let bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
             let bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, nil)
-            let uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0)
+            let uRefs1 = xaAcrDropStashRefs(xaAirRtShakeScanModFns(optFns, uRefs0), nil)
             let asmRefs = xaAcrRtStockAsmRefs()
             let uRefs = (asmRefs == nil ? uRefs1 : xaAppendFast(asmRefs, uRefs1))
             let extraRoots = xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, nil))
@@ -1137,7 +1139,15 @@ func xaAcrCompileUserFormsA64(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?, _ ca
             let optPl = (xaAirErrP(optRes) != nil ? fatalError(optRes.1) : optRes.1)
             let optChunks = nth(0, optPl)
             let cmod2 = xaBeA64CmodResetCode(nth(1, optPl))
-            let asmChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(xaAcrShakeAsm(a64AsmIr, "lbl", shaken), 0, xaBeA64StreamNew(0, nil)))
+            let stA640 = (hasStPut != nil ? [["lbl", "rt_b_recv_stash_put"], ["b", "rt_acr_recv_stash_put"]] : nil)
+            let stA64 = (hasStTake != nil ? xaAppendFast(stA640, [["lbl", "rt_b_recv_stash_take"], ["b", "rt_acr_recv_stash_take"]]) : stA640)
+            let asmChunk = xaBeA64StreamFinishChunk(
+                xaBeA64StreamAddFnIr(
+                    xaAppendFast(stA64, xaAcrShakeAsm(a64AsmIr, "lbl", shaken)),
+                    0,
+                    xaBeA64StreamNew(0, nil)
+                )
+            )
             let ipr = xaBeA64InitProgramIr(cmod2, topFn, fnLblMap)
             let modf = ipr.0
             let initIr = ipr.1

@@ -14,10 +14,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -27,7 +27,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 
 # Tail-recursively reverse-prepend elements of rxs onto acc.
 # local
@@ -1479,6 +1479,8 @@ def xa_acr_reactor_net_sigs():
         ["rt_acr_tcp_peer_format", ["val", "i64", "i64", "i64"], ["val"]],
         ["rt_acr_tcp_peer_addr", ["val"], ["val"]],
         ["rt_acr_tcp_write_slow", ["i64", "val", "i64", "i64"], ["val"]],
+        ["rt_acr_tcp_write_pinned", ["i64", "val", "i64", "i64", "i64"], ["val"]],
+        ["rt_acr_tcp_write_err", ["i64"], ["val"]],
         ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
         ["rt_acr_tcp_owner_cas", ["val", "val", "val", "val"], ["val"]],
         ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],

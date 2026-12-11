@@ -337,8 +337,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -474,7 +473,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -2236,8 +2240,8 @@ template <typename R = AlVal>
   }
 }
 
-/// Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-/// pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+/// Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+/// 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
 // local
 // effects: !dyn
 template <typename H = AlVal>
@@ -2245,55 +2249,71 @@ template <typename H = AlVal>
   const auto method = http_intern_method(method0);
   const auto any_method = al_equal(method, "*");
   const auto plen = al_len(path);
-  const auto short_ = ((plen >= int64_t{4}) && (plen <= int64_t{8}));
-  const auto w0 = (al_truthy(short_) ? al_bytes_u32_at(path, int64_t{0}) : int64_t{0});
-  const auto off1 = al_if(al_truthy(short_), [&]() { return al_fx_sub(plen, int64_t{4}); }, [&]() { return int64_t{0}; });
-  const auto w1 = (al_truthy(short_) ? al_bytes_u32_at(path, off1) : int64_t{0});
-  return [=](auto req) -> AlVal {
-    if (!al_is_map(req)) {
-      return acr_http_text(int64_t{404}, "Not Found");
-    } else {
-      const auto m = al_get(req, al_sym(":method"));
-      const auto p = al_get(req, al_sym(":path"));
-      if ((al_truthy(any_method) || al_eq(method, m) || al_equal(method, m)) &&
-        al_truthy([&]() -> AlVal {
-          if (al_is_str(p)) {
-            if (al_truthy(short_)) {
-              return ((al_len(p) == plen) &&
-                (al_bytes_u32_at(p, int64_t{0}) == w0) &&
-                (al_bytes_u32_at(p, off1) == w1));
-            } else {
-              return (al_eq(path, p) || al_equal(path, p));
-            }
-          } else {
-            return nullptr;
-          }
-        }())) {
-        const auto out = invoke_legacy_raw(handler, req);
-        const auto res = al_if((int64_t{0} == int64_t{1}), [&]() { return al_sym("res"); }, [&]() { return out; });
-        if (!al_is_map(res)) {
-          return acr_http_text(int64_t{500}, "Invalid Handler Response");
-        } else if ((al_len(res) == int64_t{3}) &&
-          al_truthy([&]() -> AlVal {
-            const auto st = al_get(res, al_sym(":status"));
-            return al_and(
-              fixnump(st),
-              [&]() -> AlVal {
-                return ((st >= int64_t{100}) && (st <= int64_t{999}));
-              }
-            );
-          }()) &&
-          al_is_map(al_get(res, al_sym(":headers"))) &&
-          al_is_str(al_get(res, al_sym(":body")))) {
-          return out;
-        } else {
-          return normalize_handler_map(res);
-        }
-      } else {
+  if ((!al_truthy(any_method)) && (plen >= int64_t{4}) && (plen <= int64_t{8})) {
+    const auto w0 = al_bytes_u32_at(path, int64_t{0});
+    const auto off1 = al_fx_sub(plen, int64_t{4});
+    const auto w1 = al_bytes_u32_at(path, al_fx_sub(plen, int64_t{4}));
+    return [=](auto req) -> AlVal {
+      if (!al_is_map(req)) {
         return acr_http_text(int64_t{404}, "Not Found");
+      } else {
+        const auto m = al_get(req, al_sym(":method"));
+        const auto p = al_get(req, al_sym(":path"));
+        if ((al_eq(method, m) || al_equal(method, m)) &&
+          al_is_str(p) &&
+          (al_len(p) == plen) &&
+          (al_bytes_u32_at(p, int64_t{0}) == w0) &&
+          (al_bytes_u32_at(p, off1) == w1)) {
+          const auto out = invoke_legacy_raw(handler, req);
+          const auto res = al_if((int64_t{0} == int64_t{1}), [&]() { return al_sym("res"); }, [&]() { return out; });
+          if (!al_is_map(res)) {
+            return acr_http_text(int64_t{500}, "Invalid Handler Response");
+          } else if ((al_len(res) == int64_t{3}) &&
+            al_truthy([&]() -> AlVal {
+              const auto st = al_get(res, al_sym(":status"));
+              return al_and(
+                fixnump(st),
+                [&]() -> AlVal {
+                  return ((st >= int64_t{100}) && (st <= int64_t{999}));
+                }
+              );
+            }()) &&
+            al_is_map(al_get(res, al_sym(":headers"))) &&
+            al_is_str(al_get(res, al_sym(":body")))) {
+            return out;
+          } else {
+            return normalize_handler_map(res);
+          }
+        } else {
+          return acr_http_text(int64_t{404}, "Not Found");
+        }
       }
-    }
-  };
+    };
+  } else {
+    return [=](auto req) -> AlVal {
+      if (!al_is_map(req)) {
+        return acr_http_text(int64_t{404}, "Not Found");
+      } else {
+        const auto m = al_get(req, al_sym(":method"));
+        const auto p = al_get(req, al_sym(":path"));
+        if ((al_truthy(any_method) || al_eq(method, m) || al_equal(method, m)) &&
+          al_is_str(p) &&
+          (al_eq(path, p) || al_equal(path, p))) {
+          const auto out = invoke_legacy_raw(handler, req);
+          const auto res = al_if((int64_t{0} == int64_t{1}), [&]() { return al_sym("res"); }, [&]() { return out; });
+          if (!al_is_map(res)) {
+            return acr_http_text(int64_t{500}, "Invalid Handler Response");
+          } else if (normalized_resp_p(res)) {
+            return out;
+          } else {
+            return normalize_handler_map(res);
+          }
+        } else {
+          return acr_http_text(int64_t{404}, "Not Found");
+        }
+      }
+    };
+  }
 }
 
 /// Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
@@ -2586,7 +2606,18 @@ template <typename U = AlVal>
   }()))) {
     return std::make_tuple(int64_t{0}, req, hdrs, std::nullopt);
   } else {
-    const auto vlo = al_if(((vlo0 < nel) && (al_at(chunk, vlo0) <= int64_t{32})), [&]() { return http_trim_left(chunk, vlo0, nel); }, [&]() { return vlo0; });
+    const auto v1 = al_fx_add(vlo0, int64_t{1});
+    const auto vlo = [&]() -> AlVal {
+      if ((vlo0 < nel) && (al_at(chunk, vlo0) <= int64_t{32})) {
+        if ((al_at(chunk, vlo0) == int64_t{32}) && (v1 < nel) && (al_at(chunk, v1) > int64_t{32})) {
+          return v1;
+        } else {
+          return http_trim_left(chunk, vlo0, nel);
+        }
+      } else {
+        return vlo0;
+      }
+    }();
     const auto vhi = al_if(((nel > vlo) && (al_at(chunk, al_fx_sub(nel, int64_t{1})) <= int64_t{32})), [&]() { return http_trim_right(chunk, vlo, nel); }, [&]() { return nel; });
     const auto nhdrs = al_put(hdrs, al_at_c<4>(memo), al_if((vlo < vhi), [&]() { return al_sub(chunk, vlo, vhi); }, [&]() { return ""; }));
     const auto nreq = al_put(req, al_sym(":headers"), al_if((int64_t{0} == int64_t{1}), [&]() { return al_get(req, al_sym(":headers")); }, [&]() { return nhdrs; }));
