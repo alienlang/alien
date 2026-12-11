@@ -40,7 +40,8 @@
     mseg-is-deleted-p mseg-live-count mseg-term-live-df mseg-doc-terms mseg-with-delete
     mseg-add-exact-pks mseg-add-pref12-pks mseg-add-range-pks mseg-add-range-pks-restricted
     mseg-take-k-pref12 mseg-take-k-exact mseg-take-k-prefix
-    mseg-full-del-map mseg-full-adj-map mseg-collect-all-tfs mseg-reopen-stats)
+    mseg-full-del-map mseg-full-adj-map mseg-collect-all-tfs mseg-reopen-stats
+    doc-stride pad4-len uvarint-hdr-len utf8-count-cps common-prefix-len)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -163,23 +164,12 @@
   ;; ---------------------------------------------------------------------------
 
   ;; 8-byte-aligned document-table record stride for nf fields (32 for nf=1..8, 40 for nf=9..16).
-  (def- doc-stride ((nf i64)) -> i64 (fx+ 24 (fxand (fx+ nf 7) -8)))
+  (def doc-stride ((nf i64)) -> i64 (fx+ 24 (fxand (fx+ nf 7) -8)))
   ;; Trailing zero padding bytes to align n up to a 4-byte boundary (0..3).
-  (def- pad4-len ((n i64)) -> i64 (fxand (fx- 4 (fxand n 3)) 3))
+  (def pad4-len ((n i64)) -> i64 (fxand (fx- 4 (fxand n 3)) 3))
   ;; Byte length (1..5) of canonical unsigned LEB128 encoding for u32 value v.
-  (def- uvarint-hdr-len ((v i64)) -> i64
+  (def uvarint-hdr-len ((v i64)) -> i64
     (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
-  ;; Byte length of one valid UTF-8 code point from its lead byte b.
-  (def- utf8-cp-len ((b i64)) -> i64
-    (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
-
-  ;; Extract exact n-code-point prefix of valid UTF-8 string s, or nil if shorter than n code points.
-  (def- prefix-ncps ((s str) (ncps i64) (pos i64) (n i64)) -> (? str)
-    (cond
-      ((fx<= ncps 0) (sub s 0 pos))
-      ((fx>= pos n) nil)
-      (t (let ((nxt (fx+ pos (utf8-cp-len (char-code-at s pos)))))
-           (if (fx> nxt n) nil (prefix-ncps s (fx- ncps 1) nxt n))))))
 
   ;; Decode unsigned 60-bit LE integer at off in ext-bytes, returning -1 if top 4 bits are nonzero.
   (def- read-u60-ext ((raw ext-bytes) (off i64)) -> i64
@@ -252,25 +242,11 @@
                -1)))
           (t -1)))))
 
-  ;; Byte-lexicographic comparison of two strings (-1, 0, +1; 100% tail-recursive).
-  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
-    (cond
-      ((and (fx>= i na) (fx>= i nb)) 0)
-      ((fx>= i na) -1)
-      ((fx>= i nb) 1)
-      (t (let ((ba (char-code-at a i)) (bb (char-code-at b i)))
-           (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
-
-  ;; Byte-lexicographic comparison of a and b (-1, 0, +1).
-  (def- str-cmp ((a str) (b str)) -> i64 (str-cmp-loop a b 0 (len a) (len b)))
-
-  ;; True iff string s starts with prefix pref.
-  (def- str-has-prefix-p ((s str) (pref str)) -> bool
-    (let ((np (len pref)))
-      (and (fx<= np (len s)) (string-eq-at s 0 pref))))
+  ;; Strict RFC 3629 UTF-8 validation over s[0..end), returning code-point count or -1 if invalid.
+  (def utf8-count-cps ((s str) (end i64)) -> i64 (utf8-count-cps-loop s 0 end 0))
 
   ;; Common byte prefix length of strings a and b (100% tail-recursive).
-  (def- common-prefix-len ((a str) (b str) (i i64) (lim i64)) -> i64
+  (def common-prefix-len ((a str) (b str) (i i64) (lim i64)) -> i64
     (if (or (fx>= i lim) (not (fx= (char-code-at a i) (char-code-at b i))))
       i
       (common-prefix-len a b (fx+ i 1) lim)))
@@ -436,11 +412,11 @@
                                     (pd-end i64) (np12 i64) (tm str) (df i64) (poff i64) (plen i64)
                                     (nd i64) (nf i64) (max-mask i64) (st P12Stream))
       -> (values bool SearchSegErr P12Stream)
-    (let* ((n (len tm)) (p1 (prefix-ncps tm 1 0 n)) (p2 (prefix-ncps tm 2 0 n))
+    (let* ((p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
            (cp1 (p12stream-cur-p1 st)) (s1 (p12stream-s1 st))
            (cp2 (p12stream-cur-p2 st)) (s2 (p12stream-s2 st)) (seen (p12stream-seen st))
-           (p1-chg (not (and (not (null cp1)) (not (null p1)) (fx= (str-cmp cp1 p1) 0))))
-           (p2-chg (not (and (not (null cp2)) (not (null p2)) (fx= (str-cmp cp2 p2) 0)))))
+           (p1-chg (not (and (not (null cp1)) (not (null p1)) (fx= (su/str-cmp cp1 p1) 0))))
+           (p2-chg (not (and (not (null cp2)) (not (null p2)) (fx= (su/str-cmp cp2 p2) 0)))))
       (bind (ok1 seen1) (if p1-chg (flush-open-pref raw pi-base pd-base pd-end np12 cp1 s1 seen) (values t seen))
         (if (not ok1)
           (values nil (SsegBadPref12) st)
@@ -464,7 +440,7 @@
                 (fx< tlen 1) (fx> tlen (ADMF-MAX-TERM-BYTES)) (fx> tlen (fx- end p1)))
           (values nil "" pos)
           (let ((tm (ext-bytes-to-str raw p1 tlen)))
-            (if (or (fx< (utf8-count-cps-loop tm 0 tlen 0) 1) (and has-prev (fx<= (str-cmp tm prev-tm) 0)))
+            (if (or (fx< (utf8-count-cps-loop tm 0 tlen 0) 1) (and has-prev (fx<= (su/str-cmp tm prev-tm) 0)))
               (values nil "" pos)
               (values t tm (fx+ p1 tlen))))))
       (bind (sh p1 ok1) (read-uvarint raw pos end)
@@ -475,7 +451,7 @@
               (values nil "" pos)
               (let ((tm (cat (sub prev-tm 0 sh) (ext-bytes-to-str raw p2 slen))))
                 (if (or (fx< (utf8-count-cps-loop tm 0 tlen 0) 1)
-                        (fx<= (str-cmp tm prev-tm) 0)
+                        (fx<= (su/str-cmp tm prev-tm) 0)
                         (not (fx= sh (common-prefix-len prev-tm tm 0
                                                         (if (fx< (len prev-tm) tlen) (len prev-tm) tlen)))))
                   (values nil "" pos)
@@ -603,7 +579,7 @@
                  (cps (utf8-count-cps-loop pref 0 plen 0))
                  (exp-top (if (fx< pcnt (TOP-SHORT-CAP)) pcnt (TOP-SHORT-CAP))))
             (if (or (fx< cps 1) (fx> cps 2) (not (fx= tcnt exp-top))
-                    (and has-prev (fx<= (str-cmp pref prev-pref) 0)))
+                    (and has-prev (fx<= (su/str-cmp pref prev-pref) 0)))
               nil
               (bind (tok p2 worst-top tset)
                     (verify-top-ords raw (fx+ pd-base toff) pd-end 0 tcnt nd doc-base stride rk-has rk-desc
@@ -956,7 +932,7 @@
       (bind (ok tm _ nxt) (decode-blk-entry raw vcrc pos end j (fx+ base-ord j) prev)
         (cond
           ((not ok) -1)
-          ((fx>= (str-cmp tm key) 0) (fx+ base-ord j))
+          ((fx>= (su/str-cmp tm key) 0) (fx+ base-ord j))
           (t (scan-blk-lower raw vcrc nxt end (fx+ j 1) ecnt base-ord tm key))))))
 
   ;; Scan <= 16 entries of block b returning smallest ordinal >= min-ord whose term does NOT start with pref.
@@ -968,7 +944,7 @@
         (if (not ok)
           -1
           (let ((ord (fx+ base-ord j)))
-            (if (and (fx>= ord min-ord) (not (str-has-prefix-p tm pref)))
+            (if (and (fx>= ord min-ord) (not (su/str-has-prefix-p tm pref)))
               ord
               (scan-blk-pref-end raw vcrc nxt end (fx+ j 1) ecnt base-ord min-ord tm pref)))))))
 
@@ -991,7 +967,7 @@
               (if (or (fx< lo 0) (fx>= lo nt))
                 (cons 0 0)
                 (let ((at-lo (search-seg-view-term-at v lo)))
-                  (if (or (null at-lo) (not (str-has-prefix-p (car at-lo) pref)))
+                  (if (or (null at-lo) (not (su/str-has-prefix-p (car at-lo) pref)))
                     (cons lo lo)
                     (let* ((eb (fx- (binsearch-blk-pref-end v pref (fx+ (fx/ lo (ADMF-BLOCK-SIZE)) 1) nb) 1)))
                       (bind (ok2 pos2 ecnt2) (blk-scan-span v eb)
@@ -1176,7 +1152,7 @@
           (values nil acc)
           (let ((tm (ext-bytes-to-str raw p1 tlen)) (p2 (fx+ p1 tlen)))
             (if (or (fx< (utf8-count-cps-loop tm 0 tlen 0) 1)
-                    (and has-prev (fx<= (str-cmp tm prev) 0)))
+                    (and has-prev (fx<= (su/str-cmp tm prev) 0)))
               (values nil acc)
               (bind (adj p3 ok3) (read-uvarint raw p2 end)
                 (if (or (not ok3) (fx< adj 1) (fx> adj dcnt))
