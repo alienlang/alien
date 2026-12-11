@@ -55,6 +55,7 @@
     vlt-hw-complete-unlock
     vlt-hw-begin-rp-uv
     vlt-hw-verify-rp-uv
+    vlt-hw-consume-rp-uv
     vlt-hw-passkey-assert-uv1)
 
   (def HW-ALG-ED25519 () -> i64 -8)
@@ -605,6 +606,46 @@
     (cond ((null es) nil)
           ((fx= (ui/vaultentrysummary-entry-id (car es)) eid) (car es))
           (t (find-summary (cdr es) eid))))
+
+  ;; Single-use verified hardware UV burn for WebAuthn create() / high-sensitivity ceremonies (Root V2-6).
+  (def vlt-hw-consume-rp-uv ((reg VaultUvRegistry)
+                             (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                             (rp-id str) (cdj-chrome bool)
+                             (uv VaultUvEvidence) (rcpt VaultActionRcptV2)
+                             (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                             (post-live-lock-ep i64) (post-now-mono-ms i64))
+      -> (res/Result (pair VaultUvEvidence VaultUvRegistry) str)
+    (let* ((uv-id (vaultuvevidence-uv-id uv))
+           (uv-in-reg (and (has (vaultuvregistry-live-uv reg) uv-id)
+                           (not (has (vaultuvregistry-consumed-uv reg) uv-id))))
+           (ok-admit (v2a/os-vlt-v2-passkey-uv1-admit-ok
+                       caller-dom (b2i caller-untrusted) (b2i is-agent) 1
+                       (ui/VLT-KIND-SITE-PASSKEY)
+                       (b2i cdj-chrome) 1
+                       (b2i uv-in-reg) (b2i (and uv-in-reg (vaultuvevidence-unused uv)))
+                       (b2i (fx= (vaultuvevidence-boot-id uv) live-boot))
+                       (vaultuvevidence-caller-dom uv)
+                       (vaultuvevidence-lock-ep uv) live-lock-ep
+                       (b2i (cr/ct-eq (vaultuvevidence-rp-hash uv) (cr/sha256 rp-id)))
+                       (vaultuvevidence-mono-ts uv) now-mono-ms 1 1 0
+                       (b2i (vaultactionrcptv2-valid rcpt)) (b2i (vaultactionrcptv2-unused rcpt))
+                       (vaultactionrcptv2-caller-dom rcpt) (vaultactionrcptv2-token-kind rcpt)
+                       (vaultactionrcptv2-op-mask rcpt) (b2i (vaultactionrcptv2-arg-match rcpt))
+                       (b2i (vaultactionrcptv2-digest-match rcpt)) (b2i (vaultactionrcptv2-boot-eq rcpt))
+                       (b2i (vaultactionrcptv2-lock-ep-eq rcpt)) (b2i (vaultactionrcptv2-disp-ep-eq rcpt))
+                       (b2i (vaultactionrcptv2-dec-match rcpt)) now-mono-ms (vaultactionrcptv2-exp-ms rcpt)))
+           (ok-post (and (fx= (vaultuvevidence-lock-ep uv) post-live-lock-ep)
+                         (fx>= post-now-mono-ms now-mono-ms)
+                         (fx<= (fx- post-now-mono-ms (vaultuvevidence-mono-ts uv)) 30000))))
+      (if (not (and ok-admit ok-post))
+        (res/Err "ERR_PERM: Root V2-6 UV=1 consume denied")
+        (let ((reg-burned (make-vaultuvregistry (vaultuvregistry-pending reg)
+                                                (del (vaultuvregistry-live-uv reg) uv-id)
+                                                (put (vaultuvregistry-consumed-uv reg) uv-id t)))
+              (uv-burned (make-vaultuvevidence uv-id (vaultuvevidence-boot-id uv) (vaultuvevidence-lock-ep uv)
+                                               (vaultuvevidence-caller-dom uv) (vaultuvevidence-rp-hash uv)
+                                               (vaultuvevidence-mono-ts uv) nil)))
+          (res/Ok (cons uv-burned reg-burned))))))
 
   ;; Split-cut UV=1 (flags=0x05) Passkey assertion:
   ;; - Validates real VaultActionRcptV2 + VaultUvRegistry (copies of old structs CANNOT replay!)
