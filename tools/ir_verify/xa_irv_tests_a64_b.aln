@@ -1579,6 +1579,14 @@
         (list
           (list "x64-pos-rdtsc" (xav-fs-x64-dump '((68) (4 0 7) (21))) t nil)
           (list "x64-pos-cpuid" (xav-fs-x64-dump '((18 3) (4 0 0) (4 1 0) (103) (19 3) (4 0 7) (21))) t nil)
+          (list "x64-pos-cpuid-slot-reuse"
+                (xav-fs-x64-dump '((18 5) (1 5 4) (20 0) (12 4 48) (3 5 -32 3) (4 0 0) (4 1 0) (103)
+                                   (2 3 5 -32) (3 5 -32 1) (4 0 7) (1 4 5) (19 5) (21)))
+                t nil)
+          (list "x64-neg-cpuid-clobber-after-restore"
+                (xav-fs-x64-dump '((18 5) (1 5 4) (20 0) (12 4 48) (3 5 -32 3) (4 0 0) (4 1 0) (103)
+                                   (2 3 5 -32) (4 3 1) (4 0 7) (1 4 5) (19 5) (21)))
+                nil "unsaved callee-saved reg rbx")
           (list "x64-pos-rdrand" (xav-fs-x64-dump '((235 0) (4 0 7) (21))) t nil)
           (list "x64-pos-rdseed" (xav-fs-x64-dump '((236 0) (4 0 7) (21))) t nil)
           (list "x64-neg-syscall" (xav-fs-x64-dump '((53) (4 0 7) (21))) nil "forbidden raw syscall")
@@ -1641,6 +1649,16 @@
         (list
           (list "a64-pos-fences"
                 (xav-fs-a64-v2-dump '((dmb-oshld) (dmb-osh) (dsb-sy) (dsb-ish) (dsb-ishst) (isb) (movz 0 7 0) (ret))) t nil)
+          (list "a64-pos-llsc-stp-pre-x13x14"
+                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                      (stp-pre 13 14 31 -2) (movz 13 1 0) (movz 14 2 0) (ldp-post 13 14 31 2)
+                                      (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                t nil)
+          (list "a64-neg-llsc-stp-pre-x13-ret"
+                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                      (stp-pre 13 14 31 -2) (movz 13 1 0) (movz 14 2 0) (ldp-post 13 14 31 2)
+                                      (mov-rr 0 13) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                nil "call-clobbered dead register")
           (list "a64-neg-mrs-16640" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16640) (ret))) nil "disallowed mrs-sysreg encoding: 16640")
           (list "a64-neg-msr-16640" (xav-fs-a64-v2-dump '((msr-sysreg 0 16640) (ret))) nil "disallowed msr-sysreg encoding: 16640")
           (list "a64-neg-mrs-unlisted" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16512) (ret))) nil "disallowed mrs-sysreg encoding: 16512")
@@ -1648,6 +1666,14 @@
           (list "a64-neg-msr-ro" (xav-fs-a64-v2-dump '((msr-sysreg 0 24322) (ret))) nil "disallowed msr-sysreg encoding: 24322")
           (list "a64-neg-msr-x28" (xav-fs-a64-v2-dump '((msr-sysreg 28 24345) (ret))) nil "forbidden msr-sysreg from x28")
           (list "a64-neg-msr-tc-copy" (xav-fs-a64-v2-dump '((mov-rr 0 28) (msr-sysreg 0 24345) (ret))) nil "TC/unknown pointer")
+          (list "a64-neg-dc-cvac-x28" (xav-fs-a64-v2-dump '((dc-cvac 28) (ret))) nil "forbidden dc-cvac from x28")
+          (list "a64-neg-dc-civac-x28" (xav-fs-a64-v2-dump '((dc-civac 28) (ret))) nil "forbidden dc-civac from x28")
+          (list "a64-neg-dc-ivac-x28" (xav-fs-a64-v2-dump '((dc-ivac 28) (ret))) nil "forbidden dc-ivac from x28")
+          (list "a64-neg-ic-ivau-x28" (xav-fs-a64-v2-dump '((ic-ivau 28) (ret))) nil "forbidden ic-ivau from x28")
+          (list "a64-neg-dc-cvac-tc" (xav-fs-a64-v2-dump '((mov-rr 0 28) (dc-cvac 0) (ret))) nil "TC/unknown pointer")
+          (list "a64-neg-dc-civac-tc" (xav-fs-a64-v2-dump '((add-i 0 28 16) (dc-civac 0) (ret))) nil "TC/unknown pointer")
+          (list "a64-neg-dc-ivac-unk" (xav-fs-a64-v2-dump '((add-r 0 28 1) (dc-ivac 0) (ret))) nil "TC/unknown pointer")
+          (list "a64-neg-ic-ivau-unk" (xav-fs-a64-v2-dump '((add-r 0 28 1) (ic-ivau 0) (ret))) nil "TC/unknown pointer")
           (list "a64-neg-hvc-1" (xav-fs-a64-v2-dump '((hvc 1) (ret))) nil "only #0 allowed")
           (list "a64-neg-smc-1" (xav-fs-a64-v2-dump '((smc 1) (ret))) nil "only #0 allowed")
           (list "a64-neg-dead-hvc-1" (xav-fs-a64-v2-dump '((movz 0 7 0) (ret) (hvc 1))) nil "only #0 allowed")
@@ -1737,12 +1763,37 @@
                    (list "bind-auto-air" air-ok t nil))
              rt-a nil nil))))))
 
+;; Test CLI flag guards: --target/--arch disagreement or freestanding override (L1) and --allow-priv-isa without --strict-unpriv (L2).
+(def- xav-fs-test-cli-guards () -> (? str)
+  (let ((c1 (xav-parse-args-loop '("--target" "x86-64-none" "--arch" "aarch64") (xav-default-cfg)))
+        (c2 (xav-parse-args-loop '("--arch" "aarch64" "--target" "x86-64-none") (xav-default-cfg)))
+        (c3 (xav-parse-args-loop '("--target" "x86-64-none" "--arch" "x86-64") (xav-default-cfg)))
+        (c4 (xav-parse-args-loop '("--arch" "x86-64" "--target" "x86-64-none") (xav-default-cfg)))
+        (c5 (xav-parse-args-loop '("--target" "x86_64-linux" "--arch" "aarch64") (xav-default-cfg)))
+        (c6 (xav-parse-args-loop '("--target" "x86_64-linux" "--arch" "x86-64") (xav-default-cfg)))
+        (c7 (xav-parse-args-loop '("--allow-priv-isa") (xav-default-cfg)))
+        (c8 (xav-parse-args-loop '("--target" "aarch64-none" "--allow-priv-isa") (xav-default-cfg)))
+        (c9 (xav-parse-args-loop '("--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg))))
+    (cond
+      ((car c1) "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed")
+      ((car c2) "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed")
+      ((car c3) "fs-irv L1 failed: --target x86-64-none --arch x86-64 unexpectedly parsed")
+      ((car c4) "fs-irv L1 failed: --arch x86-64 --target x86-64-none unexpectedly parsed")
+      ((car c5) "fs-irv L1 failed: --target x86_64-linux --arch aarch64 unexpectedly parsed")
+      ((or (null (car c6)) (not (equal (get (cdr c6) "arch") "x86-64")) (get (cdr c6) "fs-target"))
+       "fs-irv L1 failed: agreeing hosted --target/--arch rejected")
+      ((car c7) "fs-irv L2 failed: bare --allow-priv-isa unexpectedly parsed")
+      ((car c8) "fs-irv L2 failed: --allow-priv-isa without --strict-unpriv unexpectedly parsed")
+      ((null (car c9)) "fs-irv L2 failed: --strict-unpriv --allow-priv-isa rejected")
+      (t nil))))
+
 ;; Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
 (def xav-run-fs-irv-tests ((rt-a list) (rt-b list)) -> (? str)
   (let ((rt-bp (xav-rt-with-allow-priv-isa rt-b)))
     (or (xav-fs-test-x64-priv-isa rt-b rt-bp)
         (xav-fs-test-a64-priv-isa rt-b rt-bp)
-        (xav-fs-test-target-and-root-binding rt-a rt-b))))
+        (xav-fs-test-target-and-root-binding rt-a rt-b)
+        (xav-fs-test-cli-guards))))
 
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
