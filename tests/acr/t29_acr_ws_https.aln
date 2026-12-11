@@ -465,6 +465,52 @@
     (assert-ok (cat label "-status-400") (fx>= (string-find raw "HTTP/1.1 400" 0) 0))
     t))
 
+;; Serve one raw 101 response carrying extra-hdr (e.g. Transfer-Encoding or Content-Length) and verify client rejects it.
+(def- expect-client-reject-101-hdr ((label str) (extra-hdr str)) -> bool (!io !fs-ro !actors)
+  (let* ((lp (require-val (cat label "-listen") (net/acr-tcp-listen-opt 0)))
+         (lfd (car lp))
+         (port (cdr lp))
+         (srv-pid (spawn (lambda ()
+                           (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                             (if (null cfd)
+                               nil
+                               (let* ((req (raw-read-until cfd "" "\r\n\r\n"))
+                                      (kp (string-find req "Sec-WebSocket-Key: " 0))
+                                      (key (if (fx>= kp 0) (sub req (fx+ kp 19) (fx+ kp 43)) ""))
+                                      (acc (ws/acr-ws-accept-key key))
+                                      (resp (cat "HTTP/1.1 101 Switching Protocols\r\n"
+                                                 "Upgrade: websocket\r\n"
+                                                 "Connection: Upgrade\r\n"
+                                                 "Sec-WebSocket-Accept: " acc "\r\n"
+                                                 extra-hdr "\r\n\r\n")))
+                                 (net/acr-tcp-write-opt cfd resp 5000)
+                                 (net/acr-tcp-close cfd)
+                                 t))))
+                         nil))
+         (opts (ws/make-wsopts 1024 3000 3000 100))
+         (conn (ws/acr-ws-connect-opts "127.0.0.1" port "/smuggle" opts)))
+    (net/acr-tcp-close lfd)
+    (if (not (null conn)) (ws/acr-ws-close conn 1000 "") nil)
+    (assert-ok (cat label "-client-rejected") (null conn))
+    (assert-ok (cat label "-srv-pid") (pidp srv-pid))
+    t))
+
+;; Verify server rejects Upgrade requests with body framing headers and client rejects 101 responses with body framing.
+(def- check-ws-upgrade-smuggling ((port i64)) -> i64 (!io !fs-ro !actors)
+  (let ((base (cat "GET /proto HTTP/1.1\r\n"
+                   "Host: 127.0.0.1:" (str port) "\r\n"
+                   "Upgrade: websocket\r\n"
+                   "Connection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                   "Sec-WebSocket-Version: 13\r\n")))
+    (expect-upgrade-400 "smuggle-upgrade-te" port (cat base "Transfer-Encoding: chunked\r\n\r\n"))
+    (expect-upgrade-400 "smuggle-upgrade-cl" port (cat base "Content-Length: 10\r\n\r\n"))
+    (expect-upgrade-400 "smuggle-upgrade-dup-cl" port
+      (cat base "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"))
+    (expect-client-reject-101-hdr "smuggle-101-te" "Transfer-Encoding: chunked")
+    (expect-client-reject-101-hdr "smuggle-101-cl" "Content-Length: 0")
+    5))
+
 ;; Run Phase 4 verifying server rejection of RFC 6455 protocol, UTF-8, length, handshake, and empty-Close rules.
 (def- run-phase-4-proto-violations () -> i64 (!io !fs-ro !actors !dyn)
   (let* ((me (self))
@@ -580,8 +626,9 @@
                         (and (fx= code 1005) (equal reason "")))
                        ((:after 5000) nil))))
         (assert-ok "empty-close-local-1005" srv-saw)))
-    (assert-ok "proto-srv-stop" (ws/acr-ws-stop srv))
-    16))
+    (let ((smug (check-ws-upgrade-smuggling port)))
+      (assert-ok "proto-srv-stop" (ws/acr-ws-stop srv))
+      (fx+ 16 smug))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 5: Unified acr_http HTTPS Routed Server + Pinned Client + Keep-Alive + SSE
