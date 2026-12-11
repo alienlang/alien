@@ -1,0 +1,31 @@
+# AlienDB Mobile Interactive Web Playground
+
+Zero-dependency, strict offline-CSP browser playground running live **AlienDB Mobile** in WebAssembly (`profile_full.wasm` + lazy-loaded `profile_seal.wasm`) with Web Worker + OPFS SyncAccessHandle persistence and automatic in-memory fallback when OPFS is unavailable.
+
+## Live Panels
+
+- **Header & Telemetry Strip:** Displays `profile_full.wasm` raw and `gzip -9` footprint, active storage mode (`OPFS SyncAccessHandle` or `In-Memory Fallback`), indexed document count, last query latency, and `ADME v1` seal status (`0 B` until toggled).
+- **Panel 1 (Instant Keystroke BM25 Search):** Boots immediately with 1,000 indexed catalog documents, runs live `pref12` prefix + BM25 search on every keystroke, provides five one-tap mobile query chips (`al`, `wasm`, `sync`, `encrypt`, `vector`), and scales to 10,000 documents on one tap.
+- **Panel 2 (HNSW Vector & Hybrid RRF Search):** Indexes 32-dim cosine semantic embeddings into a real HNSW sidecar (`OP-MAINTAIN` actions `20`, `21`, `23`) and compares **BM25 Only**, **Vector ANN (HNSW)**, and **Hybrid RRF (BM25 + Vector)** top-5 rankings with live latencies.
+- **Panel 3 (Two-Replica Merkle-Tree Sync, `ADMC v1`):** Runs two live AlienDB Mobile replicas (`Replica A` and `Replica B`) side-by-side with offline edits, disjoint parity-lane PKs, full cursor-paginated convergence, non-destructive OPFS persistence across reloads (with a user-triggered Reset Data button), and one-tap bidirectional Merkle-tree CRDT reconciliation reporting exact wire bytes, rounds, and convergence latency.
+- **Panel 4 (Opt-In `ADME v1` Ephemeral Encryption Demo):** Dynamically lazy-loads `profile_seal.wasm` only when enabled, generates ephemeral random 32-byte keys via `crypto.getRandomValues` inside a strictly in-memory demo database (keys wiped on OFF or teardown, never persisted), writes and reads authenticated records, displays `manifestGeneration` and a sealed `ADME` sync envelope hex preview, and includes a strict `auth-failed` bit-flip tamper rejection check.
+- **Panel 5 (Wasm Footprint & Device Latency Scorecard):** Compares verified `gzip -9` Wasm32 profile sizes against `sql.js` (sourced from checked-in benchmark records in `playground_manifest.json`) and runs a live 20-iteration micro-benchmark directly on the active device CPU.
+
+## Security & CSP Headers
+
+`index.html` ships a strict offline `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'`). Because browsers ignore `frame-ancestors` in `<meta>` tags and apply document `<meta>` policies only to the document, configure `frame-ancestors 'none'` on the document response and a matching restrictive `Content-Security-Policy` on `worker.mjs` as HTTP response headers whenever the static host supports custom headers.
+
+## Build, Verify, and Run
+
+```bash
+# 1. Build and verify the offline CSP-clean /db-mobile/ Pages bundle
+./build/alien-run --lib-dir lib examples/db_mobile/playground/publish_pages.aln --out-dir build/db-mobile-pages
+
+# 2. Run automated Node.js E2E tests against the built bundle
+node examples/db_mobile/playground/e2e_test.mjs build/db-mobile-pages
+
+# 3. Serve locally over HTTP (desktop or Mobile Safari on iOS Simulator)
+python3 -m http.server 8080 --directory build/db-mobile-pages
+```
+
+Open `http://127.0.0.1:8080` in any modern desktop or mobile browser supporting WebAssembly tail calls.
