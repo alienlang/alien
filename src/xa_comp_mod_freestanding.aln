@@ -268,12 +268,14 @@
 ;;; 2. Source Extraction (--quoted-def), Source Policies, and Symbol Validation
 ;;; ============================================================================
 
-;; Index top-level `(def <name> ...)` forms in `forms` into `(cons def-map dup-map)`.
+;; Index top-level `(def|def-|defun|defun-local <name> ...)` forms in `forms` into `(cons def-map dup-map)`.
 (def- xa-fs-index-defs (forms dm dups)
   (if (null forms)
     (cons dm dups)
     (let ((f (car forms)))
-      (if (and (pairp f) (eq (car f) 'def) (pairp (cdr f)) (symbolp (nth 1 f)))
+      (if (and (pairp f)
+               (or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'defun) (eq (car f) 'defun-local))
+               (pairp (cdr f)) (symbolp (nth 1 f)))
         (let ((nm (symbol-to-string (nth 1 f))))
           (if (has dm nm)
             (xa-fs-index-defs (cdr forms) dm (put dups nm t))
@@ -295,13 +297,14 @@
     stk
     (xa-fs-qdef-push-work (cdr names) depth vis (cons (list (car names) depth vis) stk))))
 
-;; Resolve `--quoted-def` names via closed 2-shape syntactic extraction using an explicit worklist (depth <= 16).
-(def- xa-fs-extract-qdefs-loop (stk dm dups acc)
+;; Resolve `--quoted-def` names via closed 2-shape syntactic extraction (depth <= 16, expanded forms <= 4096).
+(def- xa-fs-extract-qdefs-loop (stk dm dups cnt acc)
   (if (null stk)
     (reverse acc)
     (let* ((it (car stk)) (nm (nth 0 it)) (depth (nth 1 it)) (vis (nth 2 it)) (rest (cdr stk)))
       (cond
         ((fx> depth 16) (error (cat "freestanding: --quoted-def nesting exceeds depth 16 at " nm)))
+        ((fx> cnt 4096) (error "freestanding: --quoted-def expanded form count exceeds limit (4096)"))
         ((has vis nm) (error (cat "freestanding: --quoted-def cycle detected at " nm)))
         ((has dups nm) (error (cat "freestanding: duplicate top-level def for --quoted-def " nm)))
         ((not (has dm nm)) (error (cat "freestanding: --quoted-def not found: " nm)))
@@ -314,17 +317,23 @@
               (error (cat "freestanding: --quoted-def " (cat nm " must have shape (def name () body)"))))
              ((and (pairp body) (eq (car body) 'quote) (pairp (cdr body)) (null (cdr (cdr body)))
                    (xa-air-proper-list-p (nth 1 body)))
-              (xa-fs-extract-qdefs-loop rest dm dups (xa-rev-prepend (nth 1 body) acc)))
+              (let* ((qs (nth 1 body)) (ncnt (fx+ cnt (xa-list-len qs))))
+                (if (fx> ncnt 4096)
+                  (error "freestanding: --quoted-def expanded form count exceeds limit (4096)")
+                  (xa-fs-extract-qdefs-loop rest dm dups ncnt (xa-rev-prepend qs acc)))))
              ((and (pairp body) (eq (car body) 'append) (xa-air-proper-list-p body) (pairp (cdr body)))
-              (let ((subs (xa-fs-qdef-append-args (cdr body) nil)))
-                (xa-fs-extract-qdefs-loop (xa-fs-qdef-push-work (reverse subs) (fx+ depth 1) (put vis nm t) rest) dm dups acc)))
+              (let* ((subs (xa-fs-qdef-append-args (cdr body) nil))
+                     (ncnt (fx+ cnt (xa-list-len subs))))
+                (if (fx> ncnt 4096)
+                  (error "freestanding: --quoted-def expansion budget exceeded (4096)")
+                  (xa-fs-extract-qdefs-loop (xa-fs-qdef-push-work (reverse subs) (fx+ depth 1) (put vis nm t) rest) dm dups ncnt acc))))
              (t (error (cat "freestanding: --quoted-def " (cat nm " uses disallowed non-syntactic body")))))))))))
 
 ;; Extract Typed Alien-S module forms from parsed `all-forms` in exact `--quoted-def` CLI order.
 (def- xa-fs-extract-qdefs (all-forms qnames)
   (let* ((ix (xa-fs-index-defs all-forms (map) (map)))
          (stk (xa-fs-qdef-push-work (reverse qnames) 0 (map) nil)))
-    (xa-fs-extract-qdefs-loop stk (car ix) (cdr ix) nil)))
+    (xa-fs-extract-qdefs-loop stk (car ix) (cdr ix) 0 nil)))
 
 ;; Iterative worklist scan rejecting `(popcnt ...)` unless `allow-fp-simd` is true and leaf is non-ISR.
 (def- xa-fs-check-popcnt-stk (stk leaf-nm isr-p allow-fp-simd)
@@ -447,7 +456,7 @@
       (equal op "l.load.vol") (equal op "l.store.vol") (equal op "l.load.acq") (equal op "l.store.rel")
       (equal op "l.cas") (equal op "l.xadd") (equal op "l.fence")))
 
-;; Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist.
+;; Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist + direction.
 (def- xa-fs-audit-lisa (ins fn-nm isa allow-priv-p)
   (if (not allow-priv-p)
     (error (cat "freestanding AIR-L audit: privileged l.isa requires --allow-priv-isa in " fn-nm))
@@ -462,10 +471,16 @@
         ((not (null (nth 3 info)))
          (let* ((sa (xa-air-v-get-attr attrs "sysreg"))
                 (sn (if (and (pairp sa) (stringp (cdr sa))) (cdr sa) ""))
-                (si (xa-air-a64-sysreg-info sn)))
-           (if (null si)
-             (error (cat "freestanding AIR-L audit: disallowed sysreg " (cat sn (cat " in " fn-nm))))
-             t)))
+                (si (xa-air-a64-sysreg-info sn))
+                (need (nth 3 info)))
+           (cond
+             ((null si)
+              (error (cat "freestanding AIR-L audit: disallowed sysreg " (cat sn (cat " in " fn-nm)))))
+             ((and (equal need "r") (equal (nth 1 si) "wo"))
+              (error (cat "freestanding AIR-L audit: read of write-only sysreg " (cat sn (cat " in " fn-nm)))))
+             ((and (equal need "w") (equal (nth 1 si) "ro"))
+              (error (cat "freestanding AIR-L audit: write to read-only sysreg " (cat sn (cat " in " fn-nm)))))
+             (t t))))
         (t t)))))
 
 ;; Audit all instructions `i..n-1` of one AIR-L block, returning `t` if any `l.isa` was seen (else `has-priv`).
@@ -575,12 +590,19 @@
       ((227 228 229) 1)
       (else 0))))
 
-;; Detect x86-64 memory access `(base . disp)` for red-zone checks, or `nil`.
+;; Detect x86-64 memory access `(base . disp)` (including indexed ops; indexed `rsp` fails closed) or `nil`.
 (def- xa-fs-x64-mem-bd (ins)
   (let ((op (car ins)))
     (case op
       ((2 14 38 135 143 245) (cons (nth 2 ins) (nth 3 ins)))
       ((3 39 72 73 74 136 142 144) (cons (nth 1 ins) (nth 2 ins)))
+      ((40 42 44 120 187 246 247)
+       (let ((b (nth 2 ins)) (d (xa-idx-disp ins)))
+         (if (fx= b 4) (cons 4 -1) (cons b d))))
+      ((41 43 45 188 248)
+       (let ((b (nth 1 ins)) (d (xa-idx-disp ins)))
+         (if (fx= b 4) (cons 4 -1) (cons b d))))
+      (190 (let ((b (nth 1 ins)) (d (nth 4 ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
       (else nil))))
 
 ;; Scan x86-64 ISR prologue `(0 lbl) (18 5) (1 5 4) (20 0) [(12 4 N)] [(3 5 off reg)...]`; return `(list max-depth saved-m rest)`.
@@ -621,12 +643,25 @@
          (xa-fs-x64-isr-epi-restores (cdr rev-prev) t t (put rm (nth 1 ins) (nth 3 ins))))
         (t (if (and seen-pop seen-mov) rm nil))))))
 
+;; Build set of saved byte offsets from `saved-m` (`reg -> off`) for ISR body save-slot write protection.
+(def- xa-fs-saved-off-set (ks saved-m acc)
+  (if (null ks) acc (xa-fs-saved-off-set (cdr ks) saved-m (put acc (get saved-m (car ks)) t))))
+
+;; True when x86-64 instruction `ins` writes memory through `rbp` (reg 5) at offset `off` in `soff-m` (or indexed `rbp`).
+(def- xa-fs-x64-clobbers-slot-p (ins soff-m)
+  (let ((op (car ins)))
+    (case op
+      ((3 39 72 73 74 136 142 144) (and (fx= (nth 1 ins) 5) (has soff-m (nth 2 ins))))
+      ((41 43 45 188 190 248) (fx= (nth 1 ins) 5))
+      (else nil))))
+
 ;; Audit one x86-64 leaf's MIR against positive opcode allowlist, call/jump targets, red-zone, trap ABI, and ISR discipline.
-(def- xa-fs-audit-x64-fn-loop (xs fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed depth max-depth clob rev-prev)
+(def- xa-fs-audit-x64-fn-loop (xs fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed depth max-depth clob rev-prev soff-m body-xs)
   (if (null xs)
     (cons clob rev-prev)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs))
-           (ud2-s (cat (bytes-byte 15) (bytes-byte 11)))
+           (in-body (or (not isr-p) (null body-xs) (eq xs body-xs)))
+           (next-body (if (and isr-p (pairp body-xs) (eq xs body-xs)) nil body-xs))
            (_op-ok
              (cond
                ((xa-fs-x64-op-base-p op)
@@ -638,7 +673,6 @@
                ((xa-fs-x64-op-priv-p op)
                 (if allow-priv t
                   (error (cat "freestanding MIR audit: privileged x86-64 op " (cat (str op) (cat " requires --allow-priv-isa in " fn-nm))))))
-               ((and (fx= op 48) (equal (nth 1 ins) ud2-s) (pairp rev-prev) (equal (car rev-prev) '(9 "rt_prim_oob"))) t)
                (t (error (cat "freestanding MIR audit: disallowed x86-64 opcode " (cat (str op) (cat " in " fn-nm)))))))
            (_tgt-ok
              (cond
@@ -656,8 +690,8 @@
                     ((not (has call-m t0))
                      (error (cat "freestanding MIR audit: disallowed x86-64 call target " (cat (str t0) (cat " in " fn-nm)))))
                     ((and ext-trap-p (equal t0 "rt_prim_oob"))
-                     (if (and (pairp r1) (fx= (car (car r1)) 48) (equal (nth 1 (car r1)) ud2-s)) t
-                       (error (cat "freestanding MIR audit: external call rt_prim_oob missing trailing ud2 in " fn-nm))))
+                     (if (and (pairp r1) (equal (car r1) '(75))) t
+                       (error (cat "freestanding MIR audit: external call rt_prim_oob missing trailing (75) trap tail in " fn-nm))))
                     (t t))))
                (t t)))
            (framed1 (or framed (and (equal ins '(1 5 4)) (pairp rev-prev) (equal (car rev-prev) '(18 5)))))
@@ -680,8 +714,10 @@
                       ((and (fx= b 5) (fx< d 0) (or (not framed1) (fx< d (fx- 0 md1))))
                        (error (cat "freestanding MIR audit: x86-64 out-of-frame [rbp" (cat (str d) (cat "] in " fn-nm)))))
                       (t t)))))
+           (_isrw (if (and isr-p in-body (xa-fs-x64-clobbers-slot-p ins soff-m))
+                    (error (cat "freestanding MIR audit: x86-64 ISR body overwrites saved GPR slot in " fn-nm)) t))
            (clob1 (fxor clob (xa-fs-x64-def-mask ins))))
-      (xa-fs-audit-x64-fn-loop r1 fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed1 depth1 md1 clob1 (cons ins rev-prev)))))
+      (xa-fs-audit-x64-fn-loop r1 fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed1 depth1 md1 clob1 (cons ins rev-prev) soff-m next-body))))
 
 ;; Verify all `(21)` `ret` sites in an x86-64 ISR leaf restore every clobbered non-rax GPR.
 (def- xa-fs-audit-x64-isr-rets (xs fn-nm clob saved-m rev-prev)
@@ -695,19 +731,24 @@
             (error (cat "freestanding MIR audit: x86-64 ISR leaf fails to restore clobbered GPRs before ret in " fn-nm))))
         (xa-fs-audit-x64-isr-rets (cdr xs) fn-nm clob saved-m (cons ins rev-prev))))))
 
-;; Audit all x86-64 leaves in `irs` matching `leaves` metadata.
+;; Audit all x86-64 leaves in `irs` matching `leaves` metadata (enforcing exact length and entry-label pairing).
 (def- xa-fs-audit-x64-mir (irs leaves call-m allow-priv allow-fp ext-trap-p)
-  (if (null irs)
-    t
-    (let* ((ir (car irs)) (lf (car leaves)) (fn-nm (nth 0 lf)) (isr-p (nth 4 lf))
-           (loc-m (xa-fs-x64-local-lbls ir (map)))
-           (ar (xa-fs-audit-x64-fn-loop ir fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p nil 0 0 0 nil))
-           (_isr (if (not isr-p)
-                   t
-                   (let* ((pro (xa-fs-x64-isr-pro ir 0 (map) 0))
-                          (saved-m (nth 1 pro)))
-                     (xa-fs-audit-x64-isr-rets ir fn-nm (car ar) saved-m nil)))))
-      (xa-fs-audit-x64-mir (cdr irs) (cdr leaves) call-m allow-priv allow-fp ext-trap-p))))
+  (cond
+    ((and (null irs) (null leaves)) t)
+    ((or (null irs) (null leaves))
+     (error "freestanding MIR audit: x86-64 compiled leaf count does not match source leaf metadata"))
+    (t
+     (let* ((ir (car irs)) (lf (car leaves)) (fn-nm (nth 0 lf)) (isr-p (nth 4 lf))
+            (_pair (if (and (pairp ir) (fx= (car (car ir)) 0) (equal (nth 1 (car ir)) fn-nm)) t
+                     (error (cat "freestanding MIR audit: x86-64 leaf entry label mismatch for " fn-nm))))
+            (loc-m (xa-fs-x64-local-lbls ir (map)))
+            (pro (if isr-p (xa-fs-x64-isr-pro ir 0 (map) 0) nil))
+            (saved-m (if isr-p (nth 1 pro) (map)))
+            (soff-m (if isr-p (xa-fs-saved-off-set (map-keys saved-m) saved-m (map)) (map)))
+            (body-xs (if isr-p (nth 2 pro) nil))
+            (ar (xa-fs-audit-x64-fn-loop ir fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p nil 0 0 0 nil soff-m body-xs))
+            (_isr (if (not isr-p) t (xa-fs-audit-x64-isr-rets ir fn-nm (car ar) saved-m nil))))
+       (xa-fs-audit-x64-mir (cdr irs) (cdr leaves) call-m allow-priv allow-fp ext-trap-p)))))
 
 ;; True when AArch64 opcode `op` is unconditionally permitted in freestanding GPR-only MIR.
 (def- xa-fs-a64-op-base-p (op)
@@ -730,28 +771,36 @@
       ldar-h stlr-h ldaxr-h stlxr-h ldar-b stlr-b ldaxr-b stlxr-b clrex
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
       swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
-      dmb-oshld dmb-osh dsb-sy brk
+      dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy brk
       b b-far bl bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret) t)
     (else nil)))
 
-;; True when `enc15` is one of the exact 27 `xa-air-a64-sysreg-info` encodings (rejecting 16640 and all unlisted).
-(def- xa-fs-a64-sysreg-enc-ok-p (enc)
+;; True when `enc15` is one of the 21 readable (`ro`/`rw`) `xa-air-a64-sysreg-info` encodings.
+(def- xa-fs-a64-sysreg-read-ok-p (enc)
   (and (numberp enc)
        (case enc
-         ((24322 24320 24345 24346 24344 16389 16432 22816 22817 16944
-           17984 17985 17986 17987 18009 18011 18013 18014 18015 18016
-           18017 18018 18019 18020 18021 18022 18023) t)
+         ((24322 24320 24345 24346 24344 16389 16432 22816 22817 16944 17984
+           17986 17987 18011 18016 18018 18019 18020 18021 18022 18023) t)
+         (else nil))))
+
+;; True when `enc15` is one of the 16 writable (`wo`/`rw`) `xa-air-a64-sysreg-info` encodings.
+(def- xa-fs-a64-sysreg-write-ok-p (enc)
+  (and (numberp enc)
+       (case enc
+         ((24345 24346 24344 16944 17985 17987 18009 18013
+           18014 18015 18017 18019 18020 18021 18022 18023) t)
          (else nil))))
 
 ;; True when AArch64 opcode `op` is in the opt-in `--allow-fp-simd` popcnt sequence.
 (def- xa-fs-a64-op-fp-p (op)
   (case op ((fmov-dx cnt-8b addv-8b fmov-xd) t) (else nil)))
 
-;; True when AArch64 instruction `ins` is in the opt-in `--allow-priv-isa` lowering matrix.
+;; True when AArch64 instruction `ins` is in the opt-in `--allow-priv-isa` lowering matrix (enforcing sysreg direction).
 (def- xa-fs-a64-priv-ok-p (ins)
   (let ((op (car ins)))
     (case op
-      ((mrs-sysreg msr-sysreg) (and (fx= (xa-list-len ins) 3) (xa-fs-a64-sysreg-enc-ok-p (nth 2 ins))))
+      (mrs-sysreg (and (fx= (xa-list-len ins) 3) (xa-fs-a64-sysreg-read-ok-p (nth 2 ins))))
+      (msr-sysreg (and (fx= (xa-list-len ins) 3) (xa-fs-a64-sysreg-write-ok-p (nth 2 ins))))
       ((hvc smc) (and (fx= (xa-list-len ins) 2) (equal (nth 1 ins) 0)))
       ((wfi dc-cvac dc-civac dc-ivac ic-ivau dsb-ish dsb-ishst isb) t)
       (else nil))))
@@ -767,7 +816,7 @@
 (def- xa-fs-a64-gpr-ops (ins)
   (let ((op (car ins)))
     (case op
-      ((lbl nop ret b b-far bl bcond bcond-far dmb-oshld dmb-osh dsb-sy dsb-ish dsb-ishst isb wfi clrex brk hvc smc cnt-8b addv-8b) nil)
+      ((lbl nop ret b b-far bl bcond bcond-far dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy dsb-ish dsb-ishst isb wfi clrex brk hvc smc cnt-8b addv-8b) nil)
       ((cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far cset movz movk movn dc-cvac dc-civac dc-ivac ic-ivau mrs-sysreg msr-sysreg fmov-xd)
        (list (nth 1 ins)))
       (fmov-dx (list (nth 2 ins)))
@@ -800,7 +849,7 @@
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
         stur-x stur-w stur-h stur-b str-x str-w str-h str-b str-rx str-rw str-rh str-rb
         stp-pre stp-off stlr-x stlr-w stlr-h stlr-b
-        dmb-oshld dmb-osh dsb-sy dsb-ish dsb-ishst isb wfi clrex brk msr-sysreg
+        dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy dsb-ish dsb-ishst isb wfi clrex brk msr-sysreg
         dc-cvac dc-civac dc-ivac ic-ivau fmov-dx cnt-8b addv-8b) nil)
       ((hvc smc) '(0 1 2 3))
       ((ldp-post ldp-off) (list (nth 1 ins) (nth 2 ins)))
@@ -820,10 +869,10 @@
     (let ((r (car rs)))
       (xa-fs-add-reg-bits (cdr rs) (if (and (numberp r) (fx>= r 0) (fx< r 31)) (fxor acc (fxshl 1 r)) acc)))))
 
-;; Scan AArch64 ISR prologue saves (`stp-off r1 r2 29 k`, `stur-x r 29 off`) into `saved-m` (`reg -> byte-off`).
+;; Scan AArch64 ISR prologue saves (`stp-off r1 r2 29 k`, `stur-x r 29 off`) into `(cons saved-m body-xs)`.
 (def- xa-fs-a64-isr-pro (xs saved-m phase)
   (if (null xs)
-    saved-m
+    (cons saved-m nil)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= phase 0) (eq op 'lbl)) (xa-fs-a64-isr-pro (cdr xs) saved-m 0))
@@ -839,7 +888,7 @@
            (xa-fs-a64-isr-pro (cdr xs) m2 2)))
         ((and (fx= phase 2) (eq op 'stur-x) (fx= (nth 2 ins) 29))
          (xa-fs-a64-isr-pro (cdr xs) (put saved-m (nth 1 ins) (nth 3 ins)) 2))
-        (t saved-m)))))
+        (t (cons saved-m xs))))))
 
 ;; Walk backward from an AArch64 `(ret)` collecting epilogue restores (`ldp-post`, `mov-rr 31 29`, `ldp-off`, `ldur-x`).
 (def- xa-fs-a64-isr-epi-restores (rev-prev seen-ldp seen-mov rm)
@@ -882,13 +931,49 @@
             (error (cat "freestanding MIR audit: AArch64 ISR leaf fails to restore clobbered GPRs before ret in " fn-nm))))
         (xa-fs-audit-a64-isr-rets (cdr xs) fn-nm clob saved-m (cons ins rev-prev))))))
 
-;; Audit one AArch64 leaf's MIR against positive opcode allowlist, x28/x18 bans, red-zone, trap ABI, and targets.
-(def- xa-fs-audit-a64-fn-loop (xs fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p clob)
+;; True when AArch64 instruction `ins` writes memory through `x29` at a byte offset in ISR `soff-m` (or indexed `x29`).
+(def- xa-fs-a64-clobbers-slot-p (ins soff-m)
+  (let ((op (car ins)))
+    (case op
+      ((stur-x stur-w stur-h stur-b) (and (fx= (nth 2 ins) 29) (has soff-m (nth 3 ins))))
+      ((str-x str-w str-h str-b) (and (fx= (nth 2 ins) 29) (has soff-m (fx* (nth 3 ins) 8))))
+      (stp-off (and (fx= (nth 3 ins) 29)
+                    (let ((boff (fx* (nth 4 ins) 8))) (or (has soff-m boff) (has soff-m (fx+ boff 8))))))
+      ((str-rx str-rw str-rh str-rb) (fx= (nth 2 ins) 29))
+      (else nil))))
+
+;; Check AArch64 `sp` (31) and `x29` (29) frame/red-zone bounds for one memory instruction `ins`.
+(def- xa-fs-a64-check-rz (ins framed depth fn-nm)
+  (let ((op (car ins)))
+    (cond
+      ((case op ((ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x) t) (else nil))
+       (let ((b (nth 2 ins)) (off (nth 3 ins)))
+         (cond
+           ((and (fx= b 31) (fx< off 0))
+            (error (cat "freestanding MIR audit: AArch64 red-zone access below sp in " fn-nm)))
+           ((and (fx= b 29) (or (not framed) (fx< off (fx- 0 depth))))
+            (error (cat "freestanding MIR audit: AArch64 out-of-frame x29 access in " fn-nm)))
+           (t t))))
+      ((case op ((stp-off ldp-off) t) (else nil))
+       (let ((b (nth 3 ins)) (boff (fx* (nth 4 ins) 8)))
+         (cond
+           ((and (fx= b 31) (fx< boff 0))
+            (error (cat "freestanding MIR audit: AArch64 negative stp-off/ldp-off on sp in " fn-nm)))
+           ((and (fx= b 29) (or (not framed) (fx< boff (fx- 0 depth))))
+            (error (cat "freestanding MIR audit: AArch64 out-of-frame x29 stp-off/ldp-off in " fn-nm)))
+           (t t))))
+      ((and (case op ((ldr-rx str-rx ldr-rw str-rw ldrsw-rx ldr-rh str-rh ldrsh-rx ldr-rb str-rb ldrsb-rx) t) (else nil))
+            (or (fx= (nth 2 ins) 31) (fx= (nth 2 ins) 29)))
+       (error (cat "freestanding MIR audit: AArch64 indexed access on sp/x29 forbidden in " fn-nm)))
+      (t t))))
+
+;; Audit one AArch64 leaf's MIR against positive opcode allowlist, x28/x18 bans, sp/x29 red-zone, ISR slots, trap ABI, and targets.
+(def- xa-fs-audit-a64-fn-loop (xs fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed depth max-depth clob soff-m body-xs)
   (if (null xs)
     clob
-    (let* ((ins (car xs))
-           (op (car ins))
-           (r1 (cdr xs))
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs))
+           (in-body (or (not isr-p) (null body-xs) (eq xs body-xs)))
+           (next-body (if (and isr-p (pairp body-xs) (eq xs body-xs)) nil body-xs))
            (_op-ok
              (cond
                ((xa-fs-a64-op-base-p op) t)
@@ -904,14 +989,20 @@
                    (error (cat "freestanding MIR audit: TC register x28 forbidden in " fn-nm)) t))
            (_x18 (if (and isr-p (xa-fs-int-in-p gops 18))
                    (error (cat "freestanding MIR audit: x18 forbidden in (attrs isr) leaf " fn-nm)) t))
-           (_rz
-             (cond
-               ((and (case op ((ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x) t) (else nil))
-                     (fx= (nth 2 ins) 31) (fx< (nth 3 ins) 0))
-                (error (cat "freestanding MIR audit: AArch64 red-zone access below sp in " fn-nm)))
-               ((and (case op ((stp-off ldp-off) t) (else nil)) (fx= (nth 3 ins) 31) (fx< (nth 4 ins) 0))
-                (error (cat "freestanding MIR audit: AArch64 negative stp-off/ldp-off on sp in " fn-nm)))
-               (t t)))
+           (framed1 (or framed (equal ins '(mov-rr 29 31))))
+           (depth1 (cond
+                     ((equal ins '(mov-rr 29 31)) 0)
+                     ((and (or (eq op 'sub-i) (eq op 'sub-i12)) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+                      (fx+ depth (if (eq op 'sub-i12) (fxshl (nth 3 ins) 12) (nth 3 ins))))
+                     ((and (or (eq op 'add-i) (eq op 'add-i12)) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+                      (let ((d (if (eq op 'add-i12) (fxshl (nth 3 ins) 12) (nth 3 ins))))
+                        (if (fx>= depth d) (fx- depth d) 0)))
+                     ((equal ins '(mov-rr 31 29)) 0)
+                     (t depth)))
+           (md1 (if (fx> depth1 max-depth) depth1 max-depth))
+           (_rz (xa-fs-a64-check-rz ins framed1 md1 fn-nm))
+           (_isrw (if (and isr-p in-body (xa-fs-a64-clobbers-slot-p ins soff-m))
+                    (error (cat "freestanding MIR audit: AArch64 ISR body overwrites saved GPR slot in " fn-nm)) t))
            (_tgt
              (case op
                ((b b-far)
@@ -934,19 +1025,26 @@
                     (t t))))
                (else t)))
            (clob1 (xa-fs-add-reg-bits (xa-fs-a64-def-gprs ins) clob)))
-      (xa-fs-audit-a64-fn-loop r1 fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p clob1))))
+      (xa-fs-audit-a64-fn-loop r1 fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed1 depth1 md1 clob1 soff-m next-body))))
 
-;; Audit all AArch64 leaves in `irs` matching `leaves` metadata.
+;; Audit all AArch64 leaves in `irs` matching `leaves` metadata (enforcing exact length and entry-label pairing).
 (def- xa-fs-audit-a64-mir (irs leaves call-m allow-priv allow-fp ext-trap-p)
-  (if (null irs)
-    t
-    (let* ((ir (car irs)) (lf (car leaves)) (fn-nm (nth 0 lf)) (isr-p (nth 4 lf))
-           (loc-m (xa-fs-a64-local-lbls ir (map)))
-           (clob (xa-fs-audit-a64-fn-loop ir fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p 0))
-           (_isr (if (not isr-p)
-                   t
-                   (xa-fs-audit-a64-isr-rets ir fn-nm clob (xa-fs-a64-isr-pro ir (map) 0) nil))))
-      (xa-fs-audit-a64-mir (cdr irs) (cdr leaves) call-m allow-priv allow-fp ext-trap-p))))
+  (cond
+    ((and (null irs) (null leaves)) t)
+    ((or (null irs) (null leaves))
+     (error "freestanding MIR audit: AArch64 compiled leaf count does not match source leaf metadata"))
+    (t
+     (let* ((ir (car irs)) (lf (car leaves)) (fn-nm (nth 0 lf)) (isr-p (nth 4 lf))
+            (_pair (if (and (pairp ir) (eq (car (car ir)) 'lbl) (equal (nth 1 (car ir)) fn-nm)) t
+                     (error (cat "freestanding MIR audit: AArch64 leaf entry label mismatch for " fn-nm))))
+            (loc-m (xa-fs-a64-local-lbls ir (map)))
+            (pro (if isr-p (xa-fs-a64-isr-pro ir (map) 0) nil))
+            (saved-m (if isr-p (car pro) (map)))
+            (soff-m (if isr-p (xa-fs-saved-off-set (map-keys saved-m) saved-m (map)) (map)))
+            (body-xs (if isr-p (cdr pro) nil))
+            (clob (xa-fs-audit-a64-fn-loop ir fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p nil 0 0 0 soff-m body-xs))
+            (_isr (if (not isr-p) t (xa-fs-audit-a64-isr-rets ir fn-nm clob saved-m nil))))
+       (xa-fs-audit-a64-mir (cdr irs) (cdr leaves) call-m allow-priv allow-fp ext-trap-p)))))
 
 ;; Mandatory strict positive final-MIR audit for both x86-64 and AArch64 freestanding targets.
 (def xa-fs-audit-mir (irs leaves isa call-m allow-priv allow-fp ext-trap-p)
@@ -958,34 +1056,24 @@
 ;;; 5. Per-Leaf Normalization, Relaxation, Padding, Encoding, and Binding
 ;;; ============================================================================
 
-;; Strip all backend alignment directives from an x86-64 leaf IR list (`(51)` align16, `(191)` align32, `(192)` align8).
+;; Strip ONLY backend alignment directives from an x86-64 leaf IR list (`(50)` align8, `(51)` align16, `(191)` align32).
 (def- xa-fs-x64-strip-align (xs acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (car ins)))
-      (if (or (fx= op 51) (fx= op 191) (fx= op 192))
+      (if (or (fx= op 50) (fx= op 51) (fx= op 191))
         (xa-fs-x64-strip-align (cdr xs) acc)
         (xa-fs-x64-strip-align (cdr xs) (cons ins acc))))))
 
-;; Replace unreachable `(75)` (`pause`) directly after `(9 "rt_prim_oob")` with `(48 "\x0f\x0b")` (`ud2`) for external traps.
-(def- xa-fs-x64-trap-ud2 (xs acc)
-  (if (null xs)
-    (reverse acc)
-    (let ((ins (car xs)) (r1 (cdr xs)))
-      (if (and (equal ins '(9 "rt_prim_oob")) (pairp r1) (equal (car r1) '(75)))
-        (xa-fs-x64-trap-ud2 (cdr r1) (cons (list 48 (cat (bytes-byte 15) (bytes-byte 11))) (cons ins acc)))
-        (xa-fs-x64-trap-ud2 r1 (cons ins acc))))))
-
-;; Peephole, strip internal alignments, apply external `ud2` tail when requested, and relax each x86-64 leaf
+;; Peephole, preserve call-traps under `ext-trap-p`, strip internal alignments, and relax each x86-64 leaf
 ;; independently using ONLY its own labels (never sibling labels or `"rt_prim_oob"`).
 (def- xa-fs-x64-prep-leaves (irs cmod o2-p ext-trap-p acc)
   (if (null irs)
     (reverse acc)
     (let* ((ir0 (car irs))
            (ir1 (if o2-p (xa-peephole-o2 ir0) (xa-peephole-for-mod ir0 cmod)))
-           (ir2 (xa-fs-x64-strip-align (xa-norm-insts ir1) nil))
-           (ir3 (if ext-trap-p (xa-fs-x64-trap-ud2 ir2 nil) ir2))
-           (rel (xa-relax-code-chunk ir3 0 0 nil)))
+           (ir2 (xa-be-x64-peep-keep-call-trap (xa-fs-x64-strip-align (xa-norm-insts ir1) nil) ext-trap-p))
+           (rel (xa-relax-code-chunk ir2 0 0 nil)))
       (xa-fs-x64-prep-leaves (cdr irs) cmod o2-p ext-trap-p (cons (cons (nth 0 rel) (nth 2 rel)) acc)))))
 
 ;; Strip all backend alignment directives (`align8`/`align16`/`align32`) from an AArch64 leaf IR list.
@@ -997,16 +1085,23 @@
         (xa-fs-a64-strip-align (cdr xs) acc)
         (xa-fs-a64-strip-align (cdr xs) (cons (car xs) acc))))))
 
-;; Count emitted 4-byte instructions (every non-`lbl` form) in an AArch64 leaf IR list.
-(def- xa-fs-a64-inst-count (xs cnt)
-  (if (null xs) cnt (xa-fs-a64-inst-count (cdr xs) (if (eq (car (car xs)) 'lbl) cnt (fx+ cnt 1)))))
+;; Return actual encoded byte length of one AArch64 MIR instruction (`0` for `lbl`, `8` for `*-far` branches, `4` otherwise).
+(def- xa-fs-a64-inst-size (ins)
+  (case (car ins)
+    (lbl 0)
+    ((b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far) 8)
+    (else 4)))
+
+;; Sum exact byte lengths of all instructions in an AArch64 leaf IR list.
+(def- xa-fs-a64-inst-bytes (xs acc)
+  (if (null xs) acc (xa-fs-a64-inst-bytes (cdr xs) (fx+ acc (xa-fs-a64-inst-size (car xs))))))
 
 ;; Prepare AArch64 leaves by stripping internal alignment directives and recording exact non-padded byte sizes.
 (def- xa-fs-a64-prep-leaves (irs acc)
   (if (null irs)
     (reverse acc)
     (let ((ir1 (xa-fs-a64-strip-align (car irs) nil)))
-      (xa-fs-a64-prep-leaves (cdr irs) (cons (cons (fx* 4 (xa-fs-a64-inst-count ir1 0)) ir1) acc)))))
+      (xa-fs-a64-prep-leaves (cdr irs) (cons (cons (xa-fs-a64-inst-bytes ir1 0) ir1) acc)))))
 
 ;; True when any instruction in `irs` (list of leaf IR lists) references `"rt_prim_oob"`.
 (def- xa-fs-ir-uses-oob-p (xs is-x64)
@@ -1064,55 +1159,61 @@
 ;; Concatenate prepped leaves with exact inter-leaf NOP padding for `leaf-align`; returns `(list flat-ir layout-list total-sz)`.
 ;; Each layout entry is `(list raw-nm mir-nm emit-nm start-off exact-sz abi-words isr-p priv-p)`.
 (def- xa-fs-layout-leaves (prepped leaves isa leaf-align priv-m idx cur-off flat-rev lay-rev)
-  (if (null prepped)
-    (list (reverse flat-rev) (reverse lay-rev) cur-off)
-    (let* ((is-x64 (equal isa "x86-64"))
-           (p (car prepped))
-           (exact-sz (car p))
-           (lbase (fx* idx 100000))
-           (ir
-             (cond
-               ((fx= lbase 0) (cdr p))
-               (is-x64 (xa-fs-x64-shift-lbls (cdr p) lbase nil))
-               (t (xa-fs-a64-shift-lbls (cdr p) lbase nil))))
-           (lf (car leaves))
-           (raw (nth 0 lf))
-           (emit (nth 1 lf))
-           (mir-nm (if is-x64 (cat "xfn:" raw) raw))
-           (rem (if (fx= cur-off 0) 0 (mod cur-off leaf-align)))
-           (pad (if (fx= rem 0) 0 (fx- leaf-align rem)))
-           (start-off (fx+ cur-off pad))
-           (flat1
-             (cond
-               ((fx= pad 0) flat-rev)
-               (is-x64
-                (cons (list 48 (xa-obj-chunks-str (xa-push-nops-raw pad nil))) flat-rev))
-               (t (xa-fs-a64-nops (fxshr pad 2) flat-rev))))
-           (flat2 (xa-rev-prepend ir flat1))
-           (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw))))
-      (xa-fs-layout-leaves (cdr prepped) (cdr leaves) isa leaf-align priv-m (fx+ idx 1)
-        (fx+ start-off exact-sz) flat2 (cons ent lay-rev)))))
+  (cond
+    ((and (null prepped) (null leaves)) (list (reverse flat-rev) (reverse lay-rev) cur-off))
+    ((or (null prepped) (null leaves))
+     (error "freestanding: leaf count mismatch between compiled IR and source metadata"))
+    (t
+     (let* ((is-x64 (equal isa "x86-64"))
+            (p (car prepped))
+            (exact-sz (car p))
+            (lbase (fx* idx 100000))
+            (ir
+              (cond
+                ((fx= lbase 0) (cdr p))
+                (is-x64 (xa-fs-x64-shift-lbls (cdr p) lbase nil))
+                (t (xa-fs-a64-shift-lbls (cdr p) lbase nil))))
+            (lf (car leaves))
+            (raw (nth 0 lf))
+            (emit (nth 1 lf))
+            (mir-nm (if is-x64 (cat "xfn:" raw) raw))
+            (rem (if (fx= cur-off 0) 0 (mod cur-off leaf-align)))
+            (pad (if (fx= rem 0) 0 (fx- leaf-align rem)))
+            (start-off (fx+ cur-off pad))
+            (flat1
+              (cond
+                ((fx= pad 0) flat-rev)
+                (is-x64
+                 (cons (list 48 (xa-obj-chunks-str (xa-push-nops-raw pad nil))) flat-rev))
+                (t (xa-fs-a64-nops (fxshr pad 2) flat-rev))))
+            (flat2 (xa-rev-prepend ir flat1))
+            (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw))))
+       (xa-fs-layout-leaves (cdr prepped) (cdr leaves) isa leaf-align priv-m (fx+ idx 1)
+         (fx+ start-off exact-sz) flat2 (cons ent lay-rev))))))
 
-;; Encode x86-64 flattened stream for external trap mode, emitting `(e8 00 00 00 00)` + relocation for `(9 "rt_prim_oob")`.
+;; Encode x86-64 flattened stream for external trap mode: emits `(e8 00 00 00 00)` + relocation + `0f 0b` (`ud2`)
+;; for `(9 "rt_prim_oob") (75)` while keeping canonical `(75)` in MIR.
 (def- xa-fs-x64-enc-ext-loop (xs pos lbls trap-sym chunks-acc trels-acc r4-acc)
   (if (null xs)
     (list (xa-obj-chunks-str chunks-acc) (reverse trels-acc) (reverse r4-acc))
-    (let* ((ins (car xs)) (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
-        ((fx= op 0) (xa-fs-x64-enc-ext-loop (cdr xs) pos lbls trap-sym chunks-acc trels-acc r4-acc))
+        ((fx= op 0) (xa-fs-x64-enc-ext-loop r1 pos lbls trap-sym chunks-acc trels-acc r4-acc))
         ((fx= op 48)
          (let ((s (nth 1 ins)))
-           (xa-fs-x64-enc-ext-loop (cdr xs) (fx+ pos (len s)) lbls trap-sym (cons s chunks-acc) trels-acc r4-acc)))
+           (xa-fs-x64-enc-ext-loop r1 (fx+ pos (len s)) lbls trap-sym (cons s chunks-acc) trels-acc r4-acc)))
         ((and (fx= op 9) (equal (nth 1 ins) "rt_prim_oob"))
-         (let* ((off (fx+ pos 1))
-                (call0 (cat (bytes-byte 232) (bytes-u32 0)))
-                (tr (xa-obj-mk-treloc off 'x64-plt32 'ext trap-sym 0 (fx+ pos 5)))
-                (r4 (list off 4 trap-sym -4)))
-           (xa-fs-x64-enc-ext-loop (cdr xs) (fx+ pos 5) lbls trap-sym
-             (cons call0 chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
+         (if (not (and (pairp r1) (equal (car r1) '(75))))
+           (error "freestanding: external call rt_prim_oob missing trailing (75) trap tail at encode")
+           (let* ((off (fx+ pos 1))
+                  (call-ud2 (bytes-concat (list (bytes-byte 232) (bytes-u32 0) (bytes-byte 15) (bytes-byte 11))))
+                  (tr (xa-obj-mk-treloc off 'x64-plt32 'ext trap-sym 0 (fx+ pos 5)))
+                  (r4 (list off 4 trap-sym -4)))
+             (xa-fs-x64-enc-ext-loop (cdr r1) (fx+ pos 7) lbls trap-sym
+               (cons call-ud2 chunks-acc) (cons tr trels-acc) (cons r4 r4-acc)))))
         (t
          (let ((sz (xa-inst-size ins pos)))
-           (xa-fs-x64-enc-ext-loop (cdr xs) (fx+ pos sz) lbls trap-sym
+           (xa-fs-x64-enc-ext-loop r1 (fx+ pos sz) lbls trap-sym
              (xa-pass2-raw-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
 
 ;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on x86-64 external trap bytes.
@@ -1140,9 +1241,9 @@
                 (r4 (list pos 283 trap-sym 0)))
            (xa-fs-a64-enc-ext-loop (cdr xs) (fx+ pos 4) lbls trap-sym
              (cons (bytes-u32 2483027968) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
-        (t (let ((w (xa-be-a64-inst-word ins pos lbls)))
-             (xa-fs-a64-enc-ext-loop (cdr xs) (fx+ pos 4) lbls trap-sym
-               (cons (bytes-u32 w) chunks-acc) trels-acc r4-acc)))))))
+        (t (let ((isz (xa-fs-a64-inst-size ins)))
+             (xa-fs-a64-enc-ext-loop (cdr xs) (fx+ pos isz) lbls trap-sym
+               (xa-be-a64-encode-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
 
 ;; Verify 1-to-1 site-opcode (`bl #0` + `brk #0`) and 4-tuple relocation binding on AArch64 external trap bytes.
 (def- xa-fs-a64-verify-ext-relocs (r4s code trap-sym)
@@ -1154,15 +1255,6 @@
                (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))
         (xa-fs-a64-verify-ext-relocs (cdr r4s) code trap-sym)
         (error "freestanding: AArch64 external trap relocation site-opcode binding check failed")))))
-
-;; Build AArch64 label map at base 0 for external-trap encoding (verifying zero branch-relaxation drift).
-(def- xa-fs-a64-ext-lbls (xs pos m)
-  (if (null xs)
-    m
-    (let ((ins (car xs)))
-      (if (eq (car ins) 'lbl)
-        (xa-fs-a64-ext-lbls (cdr xs) pos (put m (nth 1 ins) pos))
-        (xa-fs-a64-ext-lbls (cdr xs) (fx+ pos 4) m)))))
 
 ;; Encode the authoritative flattened stream, enforcing two-base parity (B1=0x02000000, B2=0x42000000+leaf_align)
 ;; on closed builds and 1-to-1 relocation/site-opcode binding on external trap builds.
@@ -1210,8 +1302,10 @@
            ((not (fx= (len c1) exp-sz)) (error "freestanding: AArch64 encoded code length diverged from layout"))
            (t (list c1 nil nil oob-off)))))
       (t
-       (let* ((lbls (xa-fs-a64-ext-lbls full-ir 0 (map)))
-              (er (xa-fs-a64-enc-ext-loop full-ir 0 lbls trap-sym nil nil nil))
+       (let* ((l0 (xa-be-a64-layout-code-fixpoint full-ir 0 0))
+              (_nd (if (equal full-ir (nth 2 l0)) t
+                     (error "freestanding: AArch64 external-trap branch relaxation drifted from verified MIR")))
+              (er (xa-fs-a64-enc-ext-loop full-ir 0 (nth 1 l0) trap-sym nil nil nil))
               (c1 (nth 0 er)))
          (if (not (fx= (len c1) exp-sz))
            (error "freestanding: AArch64 external-trap code length diverged from layout")
@@ -1237,18 +1331,91 @@
 ;; Return a string of `n` zero bytes.
 (def- xa-fs-zeros (n) (xa-obj-elf-zeros-str n))
 
-;; Build `ET_REL` `.o` bytes via `xa-obj-elf-emit` with custom section, alignment, and exact non-padded sizes.
-(def- xa-fs-build-obj (isa code-bytes trelocs oob-off has-oob trap-mode trap-sym layout sec-name leaf-align)
-  (let* ((gdefs (xa-fs-layout-to-gdefs layout nil))
+;; Read little-endian unsigned 16-bit integer from binary string `s` at byte offset `off`.
+(def- xa-fs-rd-u16-le (s off) (fxor (char-code-at s off) (fxshl (char-code-at s (fx+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from binary string `s` at byte offset `off`.
+(def- xa-fs-rd-u32-le (s off)
+  (fxor (xa-fs-rd-u16-le s off) (fxshl (xa-fs-rd-u16-le s (fx+ off 2)) 16)))
+
+;; Read little-endian unsigned 64-bit integer from `s[off..off+8)` as arbitrary-precision int.
+(def- xa-fs-rd-u64-le (s off) (+ (xa-fs-rd-u32-le s off) (* (xa-fs-rd-u32-le s (fx+ off 4)) 4294967296)))
+
+;; Read little-endian signed 64-bit integer from `s[off..off+8)`.
+(def- xa-fs-rd-i64-le (s off)
+  (let ((u (xa-fs-rd-u64-le s off)))
+    (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+
+;; Read NUL-terminated ASCII C string from `s` starting at byte offset `off`.
+(def- xa-fs-rd-cstr-loop (s i n)
+  (if (or (fx>= i n) (fx= (char-code-at s i) 0)) i (xa-fs-rd-cstr-loop s (fx+ i 1) n)))
+
+;; Return NUL-terminated string in `s` starting at `off`.
+(def- xa-fs-rd-cstr (s off) (sub s off (xa-fs-rd-cstr-loop s off (len s))))
+
+;; Index ELF64 section headers into map `sec-name -> (cons sh-off sh-size)`.
+(def- xa-fs-elf-index-shdrs (bs shoff shent i n shstr-off m)
+  (if (fx>= i n)
+    m
+    (let* ((p (fx+ shoff (fx* i shent)))
+           (nm (xa-fs-rd-cstr bs (fx+ shstr-off (xa-fs-rd-u32-le bs p))))
+           (off (xa-fs-rd-u64-le bs (fx+ p 24)))
+           (sz (xa-fs-rd-u64-le bs (fx+ p 32))))
+      (xa-fs-elf-index-shdrs bs shoff shent (fx+ i 1) n shstr-off (put m nm (cons off sz))))))
+
+;; Parse every 24-byte `Elf64_Rela` entry from emitted `.rela<sec>` bytes into 4-tuples `(r_offset r_type target_sym r_addend)`.
+(def- xa-fs-parse-obj-relas (bs off end sym-off str-off acc)
+  (if (fx>= off end)
+    (reverse acc)
+    (let* ((roff (xa-fs-rd-u64-le bs off))
+           (rtype (xa-fs-rd-u32-le bs (fx+ off 8)))
+           (rsym (xa-fs-rd-u32-le bs (fx+ off 12)))
+           (radd (xa-fs-rd-i64-le bs (fx+ off 16)))
+           (st-name (xa-fs-rd-u32-le bs (fx+ sym-off (fx* rsym 24))))
+           (tnm (xa-fs-rd-cstr bs (fx+ str-off st-name))))
+      (xa-fs-parse-obj-relas bs (fx+ off 24) end sym-off str-off (cons (list roff rtype tnm radd) acc)))))
+
+;; Parse ACTUAL emitted ELF64 `.o` bytes and verify `.rela<sec-name>` 4-tuples and `.text` site opcodes 1-to-1.
+(def- xa-fs-verify-emitted-obj-relas (obj-bytes expected-r4s sec-name is-x64 trap-sym)
+  (let* ((shoff (xa-fs-rd-u64-le obj-bytes 40))
+         (shent (xa-fs-rd-u16-le obj-bytes 58))
+         (shnum (xa-fs-rd-u16-le obj-bytes 60))
+         (shstrndx (xa-fs-rd-u16-le obj-bytes 62))
+         (shstr-off (xa-fs-rd-u64-le obj-bytes (fx+ (fx+ shoff (fx* shstrndx shent)) 24)))
+         (smap (xa-fs-elf-index-shdrs obj-bytes shoff shent 0 shnum shstr-off (map)))
+         (tsec (get smap sec-name))
+         (rsec (get smap (cat ".rela" sec-name)))
+         (symsec (get smap ".symtab"))
+         (strsec (get smap ".strtab"))
+         (_chk (if (and (pairp tsec) (pairp rsec) (pairp symsec) (pairp strsec)) t
+                 (error "freestanding: emitted .o missing required section headers for relocation verification")))
+         (emitted-text (sub obj-bytes (car tsec) (fx+ (car tsec) (cdr tsec))))
+         (parsed-r4s (xa-fs-parse-obj-relas obj-bytes (car rsec) (fx+ (car rsec) (cdr rsec)) (car symsec) (car strsec) nil)))
+    (cond
+      ((not (equal parsed-r4s expected-r4s))
+       (error "freestanding: emitted .rela section entries diverged from verified MIR trap relocations"))
+      ((null parsed-r4s) obj-bytes)
+      (t
+       (progn
+         (if is-x64
+           (xa-fs-x64-verify-ext-relocs parsed-r4s emitted-text trap-sym)
+           (xa-fs-a64-verify-ext-relocs parsed-r4s emitted-text trap-sym))
+         obj-bytes)))))
+
+;; Build `ET_REL` `.o` bytes via `xa-obj-elf-emit` and verify emitted `.rela<sec-name>` bytes 1-to-1 against `r4s`.
+(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout sec-name leaf-align)
+  (let* ((is-x64 (equal isa "x86-64"))
+         (gdefs (xa-fs-layout-to-gdefs layout nil))
          (ex-m (xa-fs-layout-to-szmap layout (map)))
-         (oob-sz (if (equal isa "x86-64") 2 4))
+         (oob-sz (if is-x64 2 4))
          (ldefs (if (null oob-off) nil (list (xa-obj-mk-sym "rt_prim_oob" 'text oob-off oob-sz 'func))))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
          (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
          (bundle (xa-append-fast
                    (xa-obj-mk-bundle isa "none" "elf64" nil "" 0 0 code-bytes "" 0 trelocs nil ldefs gdefs exts)
-                   (list (list sec-name leaf-align ex-m1)))))
-    (xa-obj-elf-emit bundle)))
+                   (list (list sec-name leaf-align ex-m1))))
+         (obj-bytes (xa-obj-elf-emit bundle)))
+    (xa-fs-verify-emitted-obj-relas obj-bytes r4s sec-name is-x64 trap-sym)))
 
 ;; Convert freestanding layout list into `xa-obj-mk-sym` global definitions.
 (def- xa-fs-layout-to-gdefs (lay acc)
@@ -1500,8 +1667,12 @@
           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t)
             (cons (cat "int64_t " lnm) (cons (cat ptyp bnm) acc))))))))
 
-;; Emit C prototypes for all exported leaves, enforcing pairwise collision rejection across macros and functions.
-(def- xa-fs-hdr-protos (leaves macro-m glob-m lines-acc)
+;; Collect uppercased exported leaf function names into `m` for pairwise parameter-vs-function header collision checks.
+(def- xa-fs-hdr-fn-set (leaves m)
+  (if (null leaves) m (xa-fs-hdr-fn-set (cdr leaves) (put m (xa-fs-upcase (nth 1 (car leaves))) t))))
+
+;; Emit C prototypes for all exported leaves, enforcing pairwise collision rejection across macros, functions, and params.
+(def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m lines-acc)
   (if (null leaves)
     (reverse lines-acc)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf))
@@ -1509,8 +1680,8 @@
            (uk (xa-fs-upcase emit))
            (_dup (if (or (has macro-m uk) (has glob-m uk))
                    (error (cat "freestanding --emit-header: identifier collision with " emit)) t))
-           (pstr (xa-fs-hdr-params ps emit macro-m (map) nil)))
-      (xa-fs-hdr-protos (cdr leaves) macro-m (put glob-m uk t)
+           (pstr (xa-fs-hdr-params ps emit all-fn-m (map) nil)))
+      (xa-fs-hdr-protos (cdr leaves) macro-m all-fn-m (put glob-m uk t)
         (cons (bytes-concat (list "int64_t " emit "(" pstr ");\n")) lines-acc)))))
 
 ;; Build complete freestanding C99+C++20 `extern "C"` header text (`#include <stdint.h>` only).
@@ -1519,7 +1690,8 @@
          (sr (xa-fs-hdr-structs structs (put (map) (xa-fs-upcase guard) t) nil))
          (macro-m (car sr))
          (struct-lines (reverse (cdr sr)))
-         (proto-lines (xa-fs-hdr-protos leaves macro-m macro-m nil)))
+         (all-fn-m (xa-fs-hdr-fn-set leaves macro-m))
+         (proto-lines (xa-fs-hdr-protos leaves macro-m all-fn-m macro-m nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n\n"
@@ -1824,7 +1996,7 @@
          (outs (if (stringp out-bin)
                  (cons (cons out-bin code-bytes) outs) outs))
          (outs (if (stringp out-obj)
-                 (cons (cons out-obj (xa-fs-build-obj isa code-bytes trelocs oob-off has-oob trap-mode trap-sym lay sec-name leaf-align)) outs) outs))
+                 (cons (cons out-obj (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align)) outs) outs))
          (outs (if (stringp out-elf)
                  (let* ((eoff (xa-fs-find-entry-off (vec-ref cfg 21) lay))
                         (ap (xa-fs-validate-elf-addrs (vec-ref cfg 19) (vec-ref cfg 20) (len code-bytes) is-x64)))
