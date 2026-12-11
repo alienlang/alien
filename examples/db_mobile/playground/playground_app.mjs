@@ -11,7 +11,167 @@ import { crc32c } from './admp_codec.mjs';
 export const VEC_DIM = 32;
 export const SYNC_GROUP_ID = 888n;
 export const SEAL_GROUP_ID = 42n;
-export const SQLJS_GZIP9_BYTES = 336384; // 328.5 KiB
+export const PLAYGROUND_CATALOG_DB = 'aliendb_playground_v1_catalog';
+export const PLAYGROUND_REP_A_DB = 'aliendb_playground_v1_rep_a';
+export const PLAYGROUND_REP_B_DB = 'aliendb_playground_v1_rep_b';
+export const PLAYGROUND_SEALED_DB = 'aliendb_playground_v1_sealed_ephemeral';
+export const NOTE_TITLE_MAX_BYTES = 256;
+export const NOTE_BODY_MAX_BYTES = 512;
+export const SEAL_SECRET_MAX_BYTES = 512;
+export const DEFAULT_OPFS_BOOT_TIMEOUT_MS = 8000;
+
+const UTF8_ENCODER = new TextEncoder();
+const IN_MEMORY_ENV = Object.freeze({
+  navigator: Object.freeze({
+    storage: Object.freeze({
+      persist: async () => false,
+    }),
+  }),
+});
+
+/** Return the exact UTF-8 byte length of a string. */
+export function utf8ByteLength(text) {
+  return UTF8_ENCODER.encode(String(text ?? '')).byteLength;
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+/** Validate playground_manifest.json schema; returns the manifest or null if invalid. */
+export function validateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object') return null;
+  if (manifest.schema !== 'alien.db_mobile.playground.v1') return null;
+  if (!manifest.modules || typeof manifest.modules !== 'object') return null;
+  if (!manifest.assets || typeof manifest.assets !== 'object') return null;
+
+  const expectedMods = [
+    ['profile_full', 'profile_full.wasm'],
+    ['profile_seal', 'profile_seal.wasm'],
+  ];
+  for (const [key, fname] of expectedMods) {
+    const m = manifest.modules[key];
+    if (!m || typeof m !== 'object') return null;
+    if (m.file !== fname) return null;
+    if (!Number.isSafeInteger(m.bytes) || m.bytes <= 0) return null;
+    if (typeof m.sha256 !== 'string' || !SHA256_RE.test(m.sha256)) return null;
+    if (m.gzip9_bytes !== undefined && (!Number.isSafeInteger(m.gzip9_bytes) || m.gzip9_bytes <= 0)) {
+      return null;
+    }
+  }
+  if (manifest.scorecard !== undefined && (manifest.scorecard === null || typeof manifest.scorecard !== 'object')) {
+    return null;
+  }
+  return manifest;
+}
+
+async function sha256HexBrowser(bytes) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== 'function') return null;
+  const digest = await subtle.digest('SHA-256', bytes);
+  const view = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < view.byteLength; i++) {
+    hex += view[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * Verify Wasm module bytes against manifest byte length and SHA-256 (when crypto.subtle is available)
+ * before compiling or instantiating.
+ */
+export async function verifyWasmIntegrity(bytes, expectedMeta, label) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 8) {
+    throw new AlienDBError('integrity-error', `${label}: invalid Wasm byte buffer`);
+  }
+  if (!expectedMeta) return;
+  if (bytes.byteLength !== expectedMeta.bytes) {
+    throw new AlienDBError(
+      'integrity-error',
+      `${label}: byte length mismatch (got ${bytes.byteLength}, expected ${expectedMeta.bytes})`,
+    );
+  }
+  const actualSha = await sha256HexBrowser(bytes);
+  if (actualSha !== null && actualSha !== expectedMeta.sha256) {
+    throw new AlienDBError(
+      'integrity-error',
+      `${label}: SHA-256 mismatch (got ${actualSha}, expected ${expectedMeta.sha256})`,
+    );
+  }
+}
+
+function makeRandomKey32() {
+  if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
+    throw new AlienDBError('unsupported-platform', 'crypto.getRandomValues is required for ephemeral ADME v1 seal keys');
+  }
+  const b = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(b);
+  return b;
+}
+
+function withDeadline(promise, timeoutMs, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new AlienDBError('timeout', `${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+/**
+ * Out-of-order search sequence coordinator shared by Browser UI and E2E tests.
+ * Guards Panel 1 (BM25 typing/chips/scale refresh) and Panel 2 (input/mode/presets)
+ * after every await so stale results, labels, errors, and telemetry never win.
+ */
+export function createSearchCoordinator(ctrl) {
+  let p1Seq = 0;
+  let p2Seq = 0;
+
+  return {
+    get p1Seq() {
+      return p1Seq;
+    },
+    get p2Seq() {
+      return p2Seq;
+    },
+    invalidatePanel1() {
+      return ++p1Seq;
+    },
+    invalidatePanel2() {
+      return ++p2Seq;
+    },
+    async runBm25(query, k = 6n) {
+      const seq = ++p1Seq;
+      const isStale = () => seq !== p1Seq;
+      try {
+        const result = await ctrl.searchBm25(query, k, isStale);
+        if (isStale() || result === null) {
+          return { stale: true, seq, result: null };
+        }
+        return { stale: false, seq, result };
+      } catch (err) {
+        if (isStale()) return { stale: true, seq, result: null };
+        throw err;
+      }
+    },
+    async runHybrid(query, mode, k = 5n) {
+      const seq = ++p2Seq;
+      const isStale = () => seq !== p2Seq;
+      try {
+        const result = await ctrl.searchVectorOrHybrid(query, mode, k, isStale);
+        if (isStale() || result === null) {
+          return { stale: true, seq, mode, result: null };
+        }
+        return { stale: false, seq, mode, result };
+      } catch (err) {
+        if (isStale()) return { stale: true, seq, mode, result: null };
+        throw err;
+      }
+    },
+  };
+}
 
 export const CATALOG_SCHEMA = [
   {
@@ -410,16 +570,21 @@ export function formatHexPreview(bytes, maxBytes = 64) {
   return lines.join('\n');
 }
 
-function makeDetKey(seed) {
-  const b = new Uint8Array(32);
-  for (let i = 0; i < 32; i++) b[i] = ((seed * 37 + i * 17 + 13) & 0xff);
-  return b;
-}
-
 function nowMs() {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
     : Date.now();
+}
+
+function isNotFoundError(err) {
+  return err instanceof AlienDBError && err.code === 'not-found';
+}
+
+function errorCodeOf(err) {
+  if (err instanceof AlienDBError && err.code) return err.code;
+  if (err && typeof err.code === 'string' && err.code) return err.code;
+  if (err && typeof err.name === 'string' && err.name && err.name !== 'Error') return err.name;
+  return 'worker-error';
 }
 
 // ---------------------------------------------------------------------------
@@ -435,18 +600,31 @@ export class PlaygroundController {
    *   loadSealWasm?: () => Promise<Uint8Array>,
    *   sealWasmUrl?: string,
    *   preferOpfsWorker?: boolean,
+   *   opfsTimeoutMs?: number,
+   *   workerEnv?: any,
+   *   workerUrl?: string,
+   *   inMemoryProvider?: { storage: any, locks: any },
+   *   verifyIntegrity?: boolean,
    * }} [options]
    */
   constructor(options = {}) {
-    this.manifest = options.manifest ?? null;
+    this.manifest = validateManifest(options.manifest ?? null);
     this._fullWasmBytes = options.fullWasmBytes ?? null;
+    this._fullWasmMod = null;
     this._fullWasmUrl = options.fullWasmUrl ?? null;
     this._loadSealWasm = options.loadSealWasm ?? null;
     this._sealWasmUrl = options.sealWasmUrl ?? null;
     this._preferOpfsWorker = options.preferOpfsWorker ?? false;
+    this._opfsTimeoutMs = options.opfsTimeoutMs ?? DEFAULT_OPFS_BOOT_TIMEOUT_MS;
+    this._customWorkerEnv = options.workerEnv ?? null;
+    this._customWorkerUrl = options.workerUrl ?? null;
+    this._inMemoryProvider = options.inMemoryProvider ?? null;
+    this._verifyIntegrity = options.verifyIntegrity !== false;
 
     this.storageMode = 'Initializing';
     this.isOpfs = false;
+    this.fallbackReason = null;
+    this.fallbackMessage = null;
     this.host = null;
     this._workerEnv = null;
     this._workerUrl = null;
@@ -454,25 +632,35 @@ export class PlaygroundController {
     this.catalogDb = null;
     this.repA = null;
     this.repB = null;
-    this.sealedDb = null;
 
     this.docCount = 0;
     this.vecCount = 0;
+    // Disjoint parity lanes: Replica A uses even PKs (100, 102, ...), Replica B uses odd PKs (101, 103, ...).
     this.nextNotePkA = 100n;
-    this.nextNotePkB = 200n;
+    this.nextNotePkB = 101n;
     this.syncPassSeq = 1n;
     this.syncClockMs = 5000n;
 
+    // Panel 3 single-flight queue & resumable pass state
+    this._p3Queue = Promise.resolve();
+    this._p3MutationGen = 0;
+    this._activeSyncPromise = null;
+    this._activeSyncGen = -1;
+    this._syncActive = false;
+    this._syncDirty = false;
+    this._pausedPassId = null;
+
+    // Panel 4 serialized ephemeral seal state (strictly in-memory, random keys wiped on OFF/dispose)
+    this._sealQueue = Promise.resolve();
+    this._sealLoadPromise = null;
+    this._sealWasmBytes = null;
+    this._sealWasmMod = null;
+    this._sealHost = null;
+    this.sealedDb = null;
     this.sealEnabled = false;
     this.sealLoadedBytes = 0;
     this.sealGzipBytes = 0;
-    this._sealWasmBytes = null;
-    this._sealCfg = {
-      dbId: makeDetKey(17),
-      dekAtRest: makeDetKey(65),
-      groupId: SEAL_GROUP_ID,
-      dekSync: makeDetKey(129),
-    };
+    this._sealCfg = null;
     this._lastSealedEnv = null;
     this._sealRev = 1n;
 
@@ -486,227 +674,379 @@ export class PlaygroundController {
     };
   }
 
+  _enqueueP3(fn) {
+    const next = this._p3Queue.then(fn, fn);
+    this._p3Queue = next.catch(() => {});
+    return next;
+  }
+
+  _enqueueSeal(fn) {
+    const next = this._sealQueue.then(fn, fn);
+    this._sealQueue = next.catch(() => {});
+    return next;
+  }
+
+  _wipeSealKeys() {
+    if (this._sealCfg) {
+      if (this._sealCfg.dbId instanceof Uint8Array) this._sealCfg.dbId.fill(0);
+      if (this._sealCfg.dekAtRest instanceof Uint8Array) this._sealCfg.dekAtRest.fill(0);
+      if (this._sealCfg.dekSync instanceof Uint8Array) this._sealCfg.dekSync.fill(0);
+      this._sealCfg = null;
+    }
+  }
+
   _transportOpts(extra = {}) {
     if (this.isOpfs) {
       return {
         workerUrl: this._workerUrl,
         env: this._workerEnv,
+        wasmBytes: this._fullWasmBytes,
         wasmUrl: this._fullWasmUrl,
         ...extra,
       };
     }
-    return { host: this.host, ...extra };
+    return { host: this.host, env: IN_MEMORY_ENV, ...extra };
   }
 
-  async _initTransport() {
-    if (this._preferOpfsWorker && typeof globalThis.Worker === 'function' && globalThis.isSecureContext === true) {
-      const support = checkPlatformSupport(globalThis);
-      const canTryWorker =
-        support.details.wasmTailCalls &&
-        support.details.webLocks &&
-        typeof globalThis.navigator?.storage?.getDirectory === 'function';
-
-      if (canTryWorker) {
-        this._workerUrl = new URL('./worker.mjs', import.meta.url).href;
-        // Safari exposes FileSystemSyncAccessHandle inside DedicatedWorkerGlobalScope (not window).
-        // Pass a shallow env wrapper so worker.mjs's own Worker-side checkCapabilities() is authoritative.
-        this._workerEnv = support.supported
-          ? globalThis
-          : {
-              isSecureContext: true,
-              WebAssembly: globalThis.WebAssembly,
-              Worker: globalThis.Worker,
-              navigator: globalThis.navigator,
-              FileSystemSyncAccessHandle: true,
-            };
-
-        try {
-          this.isOpfs = true;
-          try {
-            await AlienDBMobile.destroy('PlaygroundCatalog', this._transportOpts());
-          } catch {
-            // Fresh OPFS origin: ignore not-found.
-          }
-          await AlienDBMobile.create({
-            name: 'PlaygroundCatalog',
-            tables: CATALOG_SCHEMA,
-            durabilityMode: 'normal',
-            heapBudget: 16n * 1024n * 1024n,
-            profile: 'full',
-            ...this._transportOpts(),
-          });
-          this.storageMode = 'OPFS SyncAccessHandle';
-          return { catalogCreated: true };
-        } catch {
-          AlienDBMobile.disposeSharedWorker();
-          this.isOpfs = false;
-        }
-      }
-    }
-
-    // Automatic In-Memory OPFS Fallback (same real AlienDBWorkerHost + WasmBridge + profile_full.wasm!)
-    const mem = createInMemoryOpfsProvider();
+  async _ensureFullWasmBytes() {
     if (!this._fullWasmBytes) {
+      if (!this._fullWasmUrl) {
+        throw new AlienDBError('bad-argument', 'profile_full.wasm bytes or URL not provided');
+      }
       const resp = await fetch(this._fullWasmUrl);
       if (!resp.ok) throw new Error(`Failed to fetch profile_full.wasm (${resp.status})`);
       this._fullWasmBytes = new Uint8Array(await resp.arrayBuffer());
     }
-    const fullMod = new WebAssembly.Module(this._fullWasmBytes);
-    this.host = new AlienDBWorkerHost({
-      storage: mem.storage,
-      locks: mem.locks,
-      wasmModules: { full: fullMod },
-      reqBufBytes: 4 * 1024 * 1024,
-      respBufBytes: 2 * 1024 * 1024,
-    });
-    this.isOpfs = false;
-    this.storageMode = 'In-Memory Fallback';
-    return { catalogCreated: false };
+    if (this._verifyIntegrity && this.manifest?.modules?.profile_full) {
+      await verifyWasmIntegrity(this._fullWasmBytes, this.manifest.modules.profile_full, 'profile_full.wasm');
+    }
+    return this._fullWasmBytes;
   }
 
-  /** Boot the live Wasm32 playground: seed catalog, build BM25 + HNSW indexes, and setup 2 replicas. */
-  async boot({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
-    const t0 = nowMs();
-    const { catalogCreated } = await this._initTransport();
+  async _compileFullWasmAsync() {
+    if (!this._fullWasmMod) {
+      const bytes = await this._ensureFullWasmBytes();
+      this._fullWasmMod = await WebAssembly.compile(bytes);
+    }
+    return this._fullWasmMod;
+  }
 
-    if (!catalogCreated) {
+  async _closeMainHandles() {
+    const dbs = [this.repA, this.repB, this.catalogDb];
+    this.repA = null;
+    this.repB = null;
+    this.catalogDb = null;
+    for (const db of dbs) {
+      if (db && !db.closed) {
+        try {
+          await db.close();
+        } catch {
+          // Ignore teardown errors during cleanup/fallback.
+        }
+      }
+    }
+  }
+
+  _canTryOpfsWorker() {
+    if (!this._preferOpfsWorker) return false;
+    const baseEnv = this._customWorkerEnv ?? globalThis;
+    if (typeof baseEnv.Worker !== 'function' || baseEnv.isSecureContext !== true) return false;
+    const support = checkPlatformSupport(baseEnv);
+    const hasDir = typeof baseEnv.navigator?.storage?.getDirectory === 'function';
+    if (!support.details.wasmTailCalls || !support.details.webLocks || !hasDir) return false;
+    this._workerUrl = this._customWorkerUrl ?? new URL('./worker.mjs', import.meta.url).href;
+    // Safari exposes FileSystemSyncAccessHandle inside DedicatedWorkerGlobalScope (not window).
+    // Pass a shallow env wrapper so worker.mjs's own Worker-side checkCapabilities() is authoritative.
+    this._workerEnv = support.supported
+      ? baseEnv
+      : {
+          isSecureContext: true,
+          WebAssembly: baseEnv.WebAssembly,
+          Worker: baseEnv.Worker,
+          navigator: baseEnv.navigator,
+          FileSystemSyncAccessHandle: true,
+        };
+    return true;
+  }
+
+  async _openOrSeedCatalog(initialDocs, initialVecDocs) {
+    let created = false;
+    try {
+      this.catalogDb = await AlienDBMobile.open({
+        name: PLAYGROUND_CATALOG_DB,
+        profile: 'full',
+        ...this._transportOpts(),
+      });
+    } catch (err) {
+      if (!isNotFoundError(err)) throw err;
       await AlienDBMobile.create({
-        name: 'PlaygroundCatalog',
+        name: PLAYGROUND_CATALOG_DB,
         tables: CATALOG_SCHEMA,
         durabilityMode: 'normal',
         heapBudget: 16n * 1024n * 1024n,
         profile: 'full',
         ...this._transportOpts(),
       });
+      this.catalogDb = await AlienDBMobile.open({
+        name: PLAYGROUND_CATALOG_DB,
+        profile: 'full',
+        ...this._transportOpts(),
+      });
+      created = true;
     }
-
-    this.catalogDb = await AlienDBMobile.open({
-      name: 'PlaygroundCatalog',
-      profile: 'full',
-      ...this._transportOpts(),
-    });
 
     // Register BM25 search on title(3.0), category(1.5), summary(1.0) with popularity rank col 4
     await this.catalogDb.maintain([10n, 1n, 1n, [[1n, 3.0], [2n, 1.5], [3n, 1.0]], true, 4n, true]);
     // Register 32-dim Cosine HNSW vector sidecar sid=100, metric=2 (Cosine), dim=32, maxBytes=8 MiB, tid=1
     await this.catalogDb.maintain([20n, 100n, 2n, BigInt(VEC_DIM), 8388608n, 1n]);
 
-    // Seed initial catalog docs in batches of 200
-    const docs = generateCatalogDocs(initialDocs);
-    const batchSize = 200;
-    for (let i = 0; i < docs.length; i += batchSize) {
-      const slice = docs.slice(i, i + batchSize);
-      const ops = slice.map((d) => ({
-        kind: 'insert',
-        tableId: 1n,
-        row: { pk: d.pk, values: [d.pk, d.title, d.category, d.summary, d.popularity] },
-      }));
-      await this.catalogDb.write(ops);
+    let vecDocs = [];
+    if (created) {
+      const docs = generateCatalogDocs(initialDocs);
+      const batchSize = 200;
+      for (let i = 0; i < docs.length; i += batchSize) {
+        const slice = docs.slice(i, i + batchSize);
+        const ops = slice.map((d) => ({
+          kind: 'insert',
+          tableId: 1n,
+          row: { pk: d.pk, values: [d.pk, d.title, d.category, d.summary, d.popularity] },
+        }));
+        await this.catalogDb.write(ops);
+      }
+      this.docCount = docs.length;
+      vecDocs = docs.slice(0, Math.min(initialVecDocs, docs.length));
+    } else {
+      // Non-destructive reopen: count existing docs via cursor pagination and collect leading rows for HNSW
+      let total = 0;
+      let hasAfter = false;
+      let afterPk = 0n;
+      while (true) {
+        const res = await this.catalogDb.query({
+          tableId: 1n,
+          access: { kind: 'scan' },
+          page: { kind: 'pk-cursor', hasAfter, afterPk, limit: 512n },
+        });
+        if (!res.rows || res.rows.length === 0) break;
+        for (const r of res.rows) {
+          total++;
+          if (vecDocs.length < initialVecDocs) {
+            vecDocs.push({
+              pk: r.pk,
+              title: r.values[1],
+              category: r.values[2],
+              summary: r.values[3],
+            });
+          }
+        }
+        if (!res.hasMore) break;
+        const lastPk = res.rows[res.rows.length - 1].pk;
+        const nextAfter = typeof res.nextPk === 'bigint' && res.nextPk >= lastPk ? res.nextPk : lastPk;
+        if (hasAfter && nextAfter <= afterPk) break;
+        hasAfter = true;
+        afterPk = nextAfter;
+      }
+      this.docCount = total;
     }
-    this.docCount = docs.length;
 
     // Flush BM25 delta into immutable search segment for fast pref12 keystroke queries
     await this.catalogDb.maintain([11n, 1n]);
 
     // Index 32-dim semantic embeddings into HNSW and promote delta into immutable HNSW shard (action 23)
-    const vecLimit = Math.min(initialVecDocs, docs.length);
-    for (let i = 0; i < vecLimit; i++) {
-      const d = docs[i];
+    for (let i = 0; i < vecDocs.length; i++) {
+      const d = vecDocs[i];
       const emb = embedText32(`${d.title} ${d.category} ${d.summary}`);
       await this.catalogDb.maintain([21n, 100n, d.pk, emb, BigInt(i + 1), 0n]);
     }
     await this.catalogDb.maintain([23n, 100n]);
-    this.vecCount = vecLimit;
+    this.vecCount = vecDocs.length;
+  }
 
-    // Initialize two live CRDT sync replicas (Replica A & Replica B)
+  async _openOrSeedReplica(name, replicaId, isCreator, seedRows, seedTimeMs) {
+    try {
+      const db = await AlienDBMobile.open({
+        name,
+        profile: 'full',
+        ...this._transportOpts(),
+      });
+      return { db, created: false };
+    } catch (err) {
+      if (!isNotFoundError(err)) throw err;
+    }
+
+    await AlienDBMobile.create({
+      name,
+      tables: NOTES_SYNC_SCHEMA,
+      durabilityMode: 'normal',
+      heapBudget: 8n * 1024n * 1024n,
+      replicaId,
+      profile: 'full',
+      ...this._transportOpts(),
+    });
+    const db = await AlienDBMobile.open({
+      name,
+      profile: 'full',
+      ...this._transportOpts(),
+    });
+    if (isCreator) {
+      await db.syncCreateGroup(SYNC_GROUP_ID);
+    } else {
+      await db.syncJoin(SYNC_GROUP_ID);
+    }
+    await db.write(seedRows, { physicalTimeMs: seedTimeMs });
+    return { db, created: true };
+  }
+
+  async _recoverReplicaPkCounters() {
+    const [notesA, notesB] = await Promise.all([this.listReplicaNotes('A'), this.listReplicaNotes('B')]);
+    let maxPk = 98n;
+    for (const n of notesA) {
+      if (n.pk > maxPk) maxPk = n.pk;
+    }
+    for (const n of notesB) {
+      if (n.pk > maxPk) maxPk = n.pk;
+    }
+    // Replica A gets strictly even PKs >= 100; Replica B gets strictly odd PKs >= 101.
+    this.nextNotePkA = maxPk % 2n === 0n ? maxPk + 2n : maxPk + 1n;
+    this.nextNotePkB = this.nextNotePkA + 1n;
+    return { notesA, notesB };
+  }
+
+  async _initSyncReplicas() {
+    const seedA = [
+      {
+        kind: 'insert',
+        tableId: 1n,
+        row: { pk: 1n, values: [1n, 'Architecture Checklist', 'OPFS + Wasm32 + Merkle CRDT', 'Shared'] },
+      },
+      {
+        kind: 'insert',
+        tableId: 1n,
+        row: { pk: 2n, values: [2n, 'Flight Note (Offline A)', 'Drafted on iPhone in airplane mode', 'Replica A'] },
+      },
+    ];
+    const seedB = [
+      {
+        kind: 'insert',
+        tableId: 1n,
+        row: { pk: 1n, values: [1n, 'Architecture Checklist', 'OPFS + Wasm32 + Merkle CRDT', 'Shared'] },
+      },
+      {
+        kind: 'insert',
+        tableId: 1n,
+        row: { pk: 3n, values: [3n, 'Bench Targets (Offline B)', 'Sub-ms BM25 + 32-dim HNSW RRF', 'Replica B'] },
+      },
+    ];
+
+    const ra = await this._openOrSeedReplica(PLAYGROUND_REP_A_DB, 101n, true, seedA, 1000n);
+    this.repA = ra.db;
+    const rb = await this._openOrSeedReplica(PLAYGROUND_REP_B_DB, 202n, false, seedB, 1005n);
+    this.repB = rb.db;
+    this._pausedPassId = null;
+    await this._recoverReplicaPkCounters();
+  }
+
+  async _bootWithBackend(useOpfs, { initialDocs, initialVecDocs }) {
+    if (useOpfs) {
+      this.isOpfs = true;
+      this.host = null;
+      this.storageMode = 'OPFS SyncAccessHandle';
+    } else {
+      const mem = this._inMemoryProvider ?? createInMemoryOpfsProvider();
+      const fullMod = await this._compileFullWasmAsync();
+      this.host = new AlienDBWorkerHost({
+        storage: mem.storage,
+        locks: mem.locks,
+        wasmModules: { full: fullMod },
+        reqBufBytes: 4 * 1024 * 1024,
+        respBufBytes: 2 * 1024 * 1024,
+      });
+      this.isOpfs = false;
+      this.storageMode = 'In-Memory Fallback';
+    }
+
+    await this._openOrSeedCatalog(initialDocs, initialVecDocs);
     await this._initSyncReplicas();
+  }
+
+  /**
+   * Boot the live Wasm32 playground transactionally:
+   * - Attempts OPFS Worker boot under a bounded deadline (default 8s).
+   * - On ANY OPFS/Worker error (catalog, replicas, search, lock, error event, or timeout),
+   *   disposes partial handles + Worker, records fallbackReason, and cleanly retries once in-memory.
+   */
+  async boot({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
+    const t0 = nowMs();
+    this.fallbackReason = null;
+    this.fallbackMessage = null;
+
+    await this._ensureFullWasmBytes();
+
+    if (this._canTryOpfsWorker()) {
+      try {
+        await withDeadline(
+          this._bootWithBackend(true, { initialDocs, initialVecDocs }),
+          this._opfsTimeoutMs,
+          'OPFS Worker boot',
+        );
+      } catch (err) {
+        this.fallbackReason = errorCodeOf(err);
+        this.fallbackMessage = err instanceof Error ? err.message : String(err);
+        await this._closeMainHandles();
+        AlienDBMobile.disposeSharedWorker();
+        this.isOpfs = false;
+        this.host = null;
+        await this._bootWithBackend(false, { initialDocs, initialVecDocs });
+      }
+    } else {
+      if (this._preferOpfsWorker) {
+        this.fallbackReason = 'opfs-unavailable';
+        this.fallbackMessage = 'OPFS SyncAccessHandle or Web Locks unavailable in this context';
+      }
+      await this._bootWithBackend(false, { initialDocs, initialVecDocs });
+    }
 
     const bootMs = nowMs() - t0;
     this.timings.bootMs = bootMs;
     return {
       storageMode: this.storageMode,
       isOpfs: this.isOpfs,
+      fallbackReason: this.fallbackReason,
+      fallbackMessage: this.fallbackMessage,
       docCount: this.docCount,
       vecCount: this.vecCount,
       bootMs,
     };
   }
 
-  async _initSyncReplicas() {
-    for (const name of ['PlaygroundRepA', 'PlaygroundRepB']) {
-      if (this.isOpfs) {
+  /** User-triggered reset: destroy playground DBs and cleanly re-seed fresh catalog & replicas. */
+  async resetPlayground({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
+    return await this._enqueueP3(async () => {
+      await this.toggleSeal(false);
+      await this._closeMainHandles();
+      this._pausedPassId = null;
+      this._syncDirty = false;
+      this._p3MutationGen++;
+
+      for (const name of [PLAYGROUND_CATALOG_DB, PLAYGROUND_REP_A_DB, PLAYGROUND_REP_B_DB]) {
         try {
           await AlienDBMobile.destroy(name, this._transportOpts());
-        } catch {
-          // Ignore not-found on fresh OPFS origin.
+        } catch (err) {
+          if (!isNotFoundError(err)) throw err;
         }
       }
-    }
 
-    await AlienDBMobile.create({
-      name: 'PlaygroundRepA',
-      tables: NOTES_SYNC_SCHEMA,
-      durabilityMode: 'normal',
-      heapBudget: 8n * 1024n * 1024n,
-      replicaId: 101n,
-      profile: 'full',
-      ...this._transportOpts(),
+      const t0 = nowMs();
+      await this._openOrSeedCatalog(initialDocs, initialVecDocs);
+      await this._initSyncReplicas();
+      const resetMs = nowMs() - t0;
+      return {
+        storageMode: this.storageMode,
+        isOpfs: this.isOpfs,
+        docCount: this.docCount,
+        vecCount: this.vecCount,
+        resetMs,
+      };
     });
-    await AlienDBMobile.create({
-      name: 'PlaygroundRepB',
-      tables: NOTES_SYNC_SCHEMA,
-      durabilityMode: 'normal',
-      heapBudget: 8n * 1024n * 1024n,
-      replicaId: 202n,
-      profile: 'full',
-      ...this._transportOpts(),
-    });
-
-    this.repA = await AlienDBMobile.open({
-      name: 'PlaygroundRepA',
-      profile: 'full',
-      ...this._transportOpts(),
-    });
-    this.repB = await AlienDBMobile.open({
-      name: 'PlaygroundRepB',
-      profile: 'full',
-      ...this._transportOpts(),
-    });
-
-    await this.repA.syncCreateGroup(SYNC_GROUP_ID);
-    await this.repB.syncJoin(SYNC_GROUP_ID);
-
-    // Seed shared note + divergent offline edits so user can test Merkle sync immediately
-    await this.repA.write(
-      [
-        {
-          kind: 'insert',
-          tableId: 1n,
-          row: { pk: 1n, values: [1n, 'Architecture Checklist', 'OPFS + Wasm32 + Merkle CRDT', 'Shared'] },
-        },
-        {
-          kind: 'insert',
-          tableId: 1n,
-          row: { pk: 2n, values: [2n, 'Flight Note (Offline A)', 'Drafted on iPhone in airplane mode', 'Replica A'] },
-        },
-      ],
-      { physicalTimeMs: 1000n },
-    );
-    await this.repB.write(
-      [
-        {
-          kind: 'insert',
-          tableId: 1n,
-          row: { pk: 1n, values: [1n, 'Architecture Checklist', 'OPFS + Wasm32 + Merkle CRDT', 'Shared'] },
-        },
-        {
-          kind: 'insert',
-          tableId: 1n,
-          row: { pk: 3n, values: [3n, 'Bench Targets (Offline B)', 'Sub-ms BM25 + 32-dim HNSW RRF', 'Replica B'] },
-        },
-      ],
-      { physicalTimeMs: 1005n },
-    );
   }
 
   /** Scale the live catalog corpus up to `targetCount` (e.g. 10,000 docs) in chunks. */
@@ -746,8 +1086,8 @@ export class PlaygroundController {
     return { docCount: this.docCount, elapsedMs: nowMs() - t0 };
   }
 
-  /** Run live BM25 + pref12 prefix search and hydrate top hits. */
-  async searchBm25(query, k = 6n) {
+  /** Run live BM25 + pref12 prefix search and hydrate top hits, bailing early if isStale() turns true. */
+  async searchBm25(query, k = 6n, isStale = null) {
     const clean = String(query || '').trim();
     if (!clean) {
       return { query: '', hits: [], totalReturned: 0, latencyMs: 0 };
@@ -759,12 +1099,13 @@ export class PlaygroundController {
       k: BigInt(k),
       allPrefix: true,
     });
+    if (isStale && isStale()) return null;
     const latencyMs = nowMs() - t0;
-    this.timings.bm25Ms = latencyMs;
 
     const hits = [];
     for (const h of res.hits) {
       const row = await this.catalogDb.get(1n, h.pk);
+      if (isStale && isStale()) return null;
       if (row) {
         hits.push({
           pk: h.pk,
@@ -776,11 +1117,13 @@ export class PlaygroundController {
         });
       }
     }
+    if (isStale && isStale()) return null;
+    this.timings.bm25Ms = latencyMs;
     return { query: clean, hits, totalReturned: res.hits.length, latencyMs };
   }
 
-  /** Run BM25-only, HNSW Vector ANN, or Hybrid BM25 + Vector RRF top-k search. */
-  async searchVectorOrHybrid(query, mode = 'hybrid', k = 5n) {
+  /** Run BM25-only, HNSW Vector ANN, or Hybrid BM25 + Vector RRF top-k search, bailing early if stale. */
+  async searchVectorOrHybrid(query, mode = 'hybrid', k = 5n, isStale = null) {
     const clean = String(query || '').trim();
     const kBig = BigInt(k);
     const t0 = nowMs();
@@ -789,6 +1132,7 @@ export class PlaygroundController {
     if (mode === 'bm25') {
       if (clean) {
         const res = await this.catalogDb.search({ tableId: 1n, query: clean, k: kBig, allPrefix: true });
+        if (isStale && isStale()) return null;
         rawHits = res.hits;
       }
     } else if (mode === 'vector') {
@@ -800,11 +1144,13 @@ export class PlaygroundController {
         efSearch: 32n,
         exact: false,
       });
+      if (isStale && isStale()) return null;
     } else {
       const qVec = embedText32(clean);
       const bm25 = clean
         ? await this.catalogDb.search({ tableId: 1n, query: clean, k: 20n, allPrefix: true })
         : { hits: [] };
+      if (isStale && isStale()) return null;
       rawHits = await this.catalogDb.vectorSearch({
         structId: 100n,
         vector: qVec,
@@ -814,16 +1160,15 @@ export class PlaygroundController {
         bm25Pks: bm25.hits.map((h) => h.pk),
         rrfK: 60.0,
       });
+      if (isStale && isStale()) return null;
     }
 
     const latencyMs = nowMs() - t0;
-    if (mode === 'vector') this.timings.vecMs = latencyMs;
-    else if (mode === 'hybrid') this.timings.rrfMs = latencyMs;
-    else this.timings.bm25Ms = latencyMs;
 
     const hits = [];
     for (const h of rawHits) {
       const row = await this.catalogDb.get(1n, h.pk);
+      if (isStale && isStale()) return null;
       if (row) {
         hits.push({
           pk: h.pk,
@@ -834,175 +1179,305 @@ export class PlaygroundController {
         });
       }
     }
+    if (isStale && isStale()) return null;
+    if (mode === 'vector') this.timings.vecMs = latencyMs;
+    else if (mode === 'hybrid') this.timings.rrfMs = latencyMs;
+    else this.timings.bm25Ms = latencyMs;
     return { mode, query: clean, hits, latencyMs };
   }
 
-  /** Query all live notes on Replica A or Replica B. */
+  /** Cursor-paginate ALL live notes on Replica A or Replica B (zero silent 64-row cap). */
   async listReplicaNotes(which) {
     const db = which === 'A' ? this.repA : this.repB;
-    const res = await db.query({
-      tableId: 1n,
-      access: { kind: 'scan' },
-      page: { kind: 'all', limit: 64n },
-    });
-    return res.rows.map((r) => ({
-      pk: r.pk,
-      title: r.values[1],
-      body: r.values[2],
-      author: r.values[3],
-    }));
+    const all = [];
+    let hasAfter = false;
+    let afterPk = 0n;
+    while (true) {
+      const res = await db.query({
+        tableId: 1n,
+        access: { kind: 'scan' },
+        page: { kind: 'pk-cursor', hasAfter, afterPk, limit: 64n },
+      });
+      if (!res.rows || res.rows.length === 0) break;
+      for (const r of res.rows) {
+        all.push({
+          pk: r.pk,
+          title: r.values[1],
+          body: r.values[2],
+          author: r.values[3],
+        });
+      }
+      if (!res.hasMore) break;
+      const lastPk = res.rows[res.rows.length - 1].pk;
+      const nextAfter = typeof res.nextPk === 'bigint' && res.nextPk >= lastPk ? res.nextPk : lastPk;
+      if (hasAfter && nextAfter <= afterPk) break;
+      hasAfter = true;
+      afterPk = nextAfter;
+    }
+    return all;
   }
 
-  /** Insert a new note on Replica A or Replica B. */
+  /** Validate UTF-8 byte bounds and insert a new note on Replica A or B using disjoint parity-lane PKs. */
   async addReplicaNote(which, title, body) {
-    const db = which === 'A' ? this.repA : this.repB;
-    const pk = which === 'A' ? this.nextNotePkA++ : this.nextNotePkB++;
-    const author = which === 'A' ? 'Replica A' : 'Replica B';
-    this.syncClockMs += 10n;
-    await db.write(
-      [
-        {
-          kind: 'insert',
-          tableId: 1n,
-          row: { pk, values: [pk, String(title).trim(), String(body || '').trim() || 'Offline edit', author] },
-        },
-      ],
-      { physicalTimeMs: this.syncClockMs },
-    );
-    return { pk, notes: await this.listReplicaNotes(which) };
+    const cleanTitle = String(title ?? '').trim();
+    const cleanBody = String(body ?? '').trim() || 'Offline edit';
+    if (!cleanTitle) {
+      throw new AlienDBError('invalid-input', 'Note title cannot be empty');
+    }
+    const titleBytes = utf8ByteLength(cleanTitle);
+    if (titleBytes > NOTE_TITLE_MAX_BYTES) {
+      throw new AlienDBError(
+        'invalid-input',
+        `Note title exceeds ${NOTE_TITLE_MAX_BYTES} UTF-8 bytes (got ${titleBytes} B)`,
+      );
+    }
+    const bodyBytes = utf8ByteLength(cleanBody);
+    if (bodyBytes > NOTE_BODY_MAX_BYTES) {
+      throw new AlienDBError(
+        'invalid-input',
+        `Note body exceeds ${NOTE_BODY_MAX_BYTES} UTF-8 bytes (got ${bodyBytes} B)`,
+      );
+    }
+
+    return await this._enqueueP3(async () => {
+      const db = which === 'A' ? this.repA : this.repB;
+      const pk = which === 'A' ? this.nextNotePkA : this.nextNotePkB;
+      const author = which === 'A' ? 'Replica A' : 'Replica B';
+      this.syncClockMs += 10n;
+      await db.write(
+        [
+          {
+            kind: 'insert',
+            tableId: 1n,
+            row: { pk, values: [pk, cleanTitle, cleanBody, author] },
+          },
+        ],
+        { physicalTimeMs: this.syncClockMs },
+      );
+      // Advance parity-lane PK (+2) ONLY after write succeeds so failures never burn PKs.
+      if (which === 'A') this.nextNotePkA += 2n;
+      else this.nextNotePkB += 2n;
+      this._p3MutationGen++;
+      if (this._syncActive) this._syncDirty = true;
+      return { pk, notes: await this.listReplicaNotes(which) };
+    });
   }
 
-  /** Update an existing note's body on Replica A or Replica B to exercise cell-level LWW merge. */
+  /** Validate UTF-8 byte length and update an existing note body on Replica A or B. */
   async editReplicaNote(which, pk, newBody) {
-    const db = which === 'A' ? this.repA : this.repB;
-    const author = which === 'A' ? 'Replica A (edited)' : 'Replica B (edited)';
-    this.syncClockMs += 10n;
-    await db.write(
-      [
-        {
-          kind: 'update',
-          tableId: 1n,
-          pk: BigInt(pk),
-          patches: [
-            [2n, String(newBody).trim()],
-            [3n, author],
-          ],
-        },
-      ],
-      { physicalTimeMs: this.syncClockMs },
-    );
-    return await this.listReplicaNotes(which);
+    const cleanBody = String(newBody ?? '').trim();
+    const bodyBytes = utf8ByteLength(cleanBody);
+    if (bodyBytes > NOTE_BODY_MAX_BYTES) {
+      throw new AlienDBError(
+        'invalid-input',
+        `Note body exceeds ${NOTE_BODY_MAX_BYTES} UTF-8 bytes (got ${bodyBytes} B)`,
+      );
+    }
+
+    return await this._enqueueP3(async () => {
+      const db = which === 'A' ? this.repA : this.repB;
+      const author = which === 'A' ? 'Replica A (edited)' : 'Replica B (edited)';
+      this.syncClockMs += 10n;
+      await db.write(
+        [
+          {
+            kind: 'update',
+            tableId: 1n,
+            pk: BigInt(pk),
+            patches: [
+              [2n, cleanBody],
+              [3n, author],
+            ],
+          },
+        ],
+        { physicalTimeMs: this.syncClockMs },
+      );
+      this._p3MutationGen++;
+      if (this._syncActive) this._syncDirty = true;
+      return await this.listReplicaNotes(which);
+    });
   }
 
-  /** Run live bidirectional ADMC v1 Merkle-tree reconciliation between Replica A and Replica B. */
-  async syncReplicas() {
-    const t0 = nowMs();
-    const passId = this.syncPassSeq++;
+  async _runSingleSyncPass(maxRounds, roundBudget) {
+    const passId = this._pausedPassId ?? this.syncPassSeq++;
     let wireBytes = 0;
     let rounds = 0;
 
-    let stepA = await this.repA.syncPass('repB', passId, 16n);
-    while (rounds < 16 && stepA.kind === 1n && stepA.wire instanceof Uint8Array && stepA.wire.byteLength > 0) {
-      wireBytes += stepA.wire.byteLength;
-      this.syncClockMs += 5n;
-      const respB = await this.repB.syncStep({
-        role: 0n,
-        peerId: 'repA',
-        wire: stepA.wire,
-        physicalTimeMs: this.syncClockMs,
-        maxRespRows: 256n,
-      });
-      if (!(respB.responseWire instanceof Uint8Array)) break;
-      wireBytes += respB.responseWire.byteLength;
+    const nextBudget = () => BigInt(Math.max(1, Math.min(Number(roundBudget), maxRounds - rounds)));
+    let stepA = await this.repA.syncPass('repB', passId, nextBudget());
 
-      this.syncClockMs += 5n;
-      stepA = await this.repA.syncStep({
-        role: 1n,
-        peerId: 'repB',
-        wire: respB.responseWire,
-        physicalTimeMs: this.syncClockMs,
-        maxRespRows: 256n,
-      });
-      rounds++;
+    while (rounds < maxRounds) {
+      if (stepA.kind === 1n && stepA.wire instanceof Uint8Array && stepA.wire.byteLength > 0) {
+        wireBytes += stepA.wire.byteLength;
+        this.syncClockMs += 5n;
+        const respB = await this.repB.syncStep({
+          role: 0n,
+          peerId: 'repA',
+          wire: stepA.wire,
+          physicalTimeMs: this.syncClockMs,
+          maxRespRows: 256n,
+        });
+        if (!(respB.responseWire instanceof Uint8Array)) break;
+        wireBytes += respB.responseWire.byteLength;
+
+        this.syncClockMs += 5n;
+        stepA = await this.repA.syncStep({
+          role: 1n,
+          peerId: 'repB',
+          wire: respB.responseWire,
+          physicalTimeMs: this.syncClockMs,
+          maxRespRows: 256n,
+        });
+        rounds++;
+      } else if (stepA.kind === 3n) {
+        // Resumable Paused pass: continue with the SAME passId while overall budget remains.
+        stepA = await this.repA.syncPass('repB', passId, nextBudget());
+      } else {
+        break;
+      }
     }
 
-    const latencyMs = nowMs() - t0;
-    this.timings.syncMs = latencyMs;
-    const notesA = await this.listReplicaNotes('A');
-    const notesB = await this.listReplicaNotes('B');
-    const converged =
-      stepA.kind === 2n &&
-      notesA.length === notesB.length &&
-      notesA.every((a, i) => a.pk === notesB[i].pk && a.title === notesB[i].title && a.body === notesB[i].body);
-
-    return { converged, rounds, wireBytes, latencyMs, notesA, notesB };
+    const paused = stepA.kind === 3n || (stepA.kind === 1n && rounds >= maxRounds);
+    if (paused) {
+      this._pausedPassId = passId;
+    } else {
+      this._pausedPassId = null;
+    }
+    return { passId, stepA, paused, rounds, wireBytes };
   }
 
-  /** Toggle ADME v1 authenticated encryption; lazy-loads profile_seal.wasm ONLY when enabled. */
-  async toggleSeal(enabled, secretText = 'Top-secret local-first medical note #42') {
-    if (!enabled) {
-      if (this.sealedDb && !this.sealedDb.closed) {
-        await this.sealedDb.close();
+  /**
+   * Run live bidirectional ADMC v1 Merkle-tree reconciliation through one single-flight queue.
+   * Coalesces concurrent calls, runs a follow-up pass if edits land mid-pass, resumes Paused
+   * passes under a bounded overall budget, and checks ALL columns across ALL paginated rows.
+   */
+  async syncReplicas({ maxRounds = 128, roundBudget = 16n } = {}) {
+    if (this._activeSyncPromise && this._activeSyncGen === this._p3MutationGen) {
+      return await this._activeSyncPromise;
+    }
+    const startGen = this._p3MutationGen;
+    const p = this._enqueueP3(async () => {
+      const t0 = nowMs();
+      this._syncActive = true;
+      let totalWire = 0;
+      let totalRounds = 0;
+      let lastPass = null;
+      let passes = 0;
+
+      try {
+        do {
+          this._syncDirty = false;
+          lastPass = await this._runSingleSyncPass(maxRounds, roundBudget);
+          totalWire += lastPass.wireBytes;
+          totalRounds += lastPass.rounds;
+          passes++;
+        } while (!lastPass.paused && this._syncDirty && passes < 4);
+      } finally {
+        this._syncActive = false;
       }
-      this.sealedDb = null;
-      this.sealEnabled = false;
-      return { enabled: false, sealLoadedBytes: this.sealLoadedBytes, sealGzipBytes: this.sealGzipBytes };
-    }
 
-    const t0 = nowMs();
-    // Lazy-load profile_seal.wasm on first activation
-    if (this.sealLoadedBytes === 0) {
-      if (typeof this._loadSealWasm === 'function') {
-        this._sealWasmBytes = await this._loadSealWasm();
-        this.sealLoadedBytes = this._sealWasmBytes.byteLength;
-      } else if (this._sealWasmUrl) {
-        const resp = await fetch(this._sealWasmUrl);
-        if (!resp.ok) throw new Error(`Failed to fetch profile_seal.wasm (${resp.status})`);
-        this._sealWasmBytes = new Uint8Array(await resp.arrayBuffer());
-        this.sealLoadedBytes = this._sealWasmBytes.byteLength;
-      }
-      this.sealGzipBytes = this.manifest?.modules?.profile_seal?.gzip9_bytes ?? 0;
-    }
+      const latencyMs = nowMs() - t0;
+      this.timings.syncMs = latencyMs;
+      const [notesA, notesB] = await Promise.all([this.listReplicaNotes('A'), this.listReplicaNotes('B')]);
 
-    if (this.sealedDb && !this.sealedDb.closed) {
-      await this.sealedDb.close();
-      this.sealedDb = null;
-    }
+      const rowsEqual =
+        notesA.length === notesB.length &&
+        notesA.every(
+          (a, i) =>
+            a.pk === notesB[i].pk &&
+            a.title === notesB[i].title &&
+            a.body === notesB[i].body &&
+            a.author === notesB[i].author,
+        );
+      const converged = !lastPass.paused && lastPass.stepA.kind === 2n && rowsEqual;
+      const status = lastPass.paused ? 'paused' : converged ? 'converged' : 'diverged';
 
+      return {
+        status,
+        converged,
+        paused: lastPass.paused,
+        passId: lastPass.passId,
+        rounds: totalRounds,
+        wireBytes: totalWire,
+        latencyMs,
+        notesA,
+        notesB,
+      };
+    });
+
+    this._activeSyncPromise = p;
+    this._activeSyncGen = startGen;
     try {
-      await AlienDBMobile.destroy('PlaygroundSealed', this._transportOpts());
-    } catch {
-      // Fresh sealed DB
+      return await p;
+    } finally {
+      if (this._activeSyncPromise === p) {
+        this._activeSyncPromise = null;
+        this._activeSyncGen = -1;
+      }
     }
-
-    const sealOpt = { seal: this._sealCfg, sealWasmBytes: this._sealWasmBytes };
-
-    await AlienDBMobile.create({
-      name: 'PlaygroundSealed',
-      tables: SEALED_SCHEMA,
-      durabilityMode: 'full',
-      heapBudget: 8n * 1024n * 1024n,
-      profile: 'full',
-      ...this._transportOpts(sealOpt),
-    });
-
-    this.sealedDb = await AlienDBMobile.open({
-      name: 'PlaygroundSealed',
-      profile: 'full',
-      requireWritable: true,
-      ...this._transportOpts(sealOpt),
-    });
-
-    this.sealEnabled = true;
-    this._sealRev = 1n;
-    const res = await this.writeSealedRecord(secretText, t0);
-    return { enabled: true, ...res };
   }
 
-  /** Write and checkpoint an encrypted record, read it back, and seal an ADMC sync frame. */
-  async writeSealedRecord(secretText, startMs = null) {
+  async _loadSealWasmOnce() {
+    if (this._sealWasmMod && this._sealWasmBytes) {
+      return { bytes: this._sealWasmBytes, mod: this._sealWasmMod };
+    }
+    if (!this._sealLoadPromise) {
+      this._sealLoadPromise = (async () => {
+        let bytes = null;
+        if (typeof this._loadSealWasm === 'function') {
+          bytes = await this._loadSealWasm();
+        } else if (this._sealWasmUrl) {
+          const resp = await fetch(this._sealWasmUrl);
+          if (!resp.ok) throw new Error(`Failed to fetch profile_seal.wasm (${resp.status})`);
+          bytes = new Uint8Array(await resp.arrayBuffer());
+        } else {
+          throw new AlienDBError('unsupported-profile', 'profile_seal.wasm loader or URL not configured');
+        }
+        if (this._verifyIntegrity && this.manifest?.modules?.profile_seal) {
+          await verifyWasmIntegrity(bytes, this.manifest.modules.profile_seal, 'profile_seal.wasm');
+        }
+        const mod = await WebAssembly.compile(bytes);
+        this._sealWasmBytes = bytes;
+        this._sealWasmMod = mod;
+        this.sealLoadedBytes = bytes.byteLength;
+        const gz = this.manifest?.modules?.profile_seal?.gzip9_bytes;
+        this.sealGzipBytes = Number.isSafeInteger(gz) && gz > 0 ? gz : 0;
+        return { bytes, mod };
+      })().catch((err) => {
+        this._sealLoadPromise = null;
+        throw err;
+      });
+    }
+    return await this._sealLoadPromise;
+  }
+
+  async _teardownSealedDbLocked() {
+    const db = this.sealedDb;
+    this.sealedDb = null;
+    this._sealHost = null;
+    this.sealEnabled = false;
+    this._lastSealedEnv = null;
+    if (db && !db.closed) {
+      try {
+        await db.close();
+      } catch {
+        // Ignore teardown errors on sealed handle.
+      }
+    }
+    this._wipeSealKeys();
+  }
+
+  async _writeSealedRecordLocked(secretText, startMs = null) {
     if (!this.sealedDb || this.sealedDb.closed) {
-      throw new AlienDBError('invalid-state', 'sealed database is not active');
+      throw new AlienDBError('invalid-state', 'ephemeral sealed database is not active');
+    }
+    const text = String(secretText ?? '');
+    const byteLen = utf8ByteLength(text);
+    if (byteLen > SEAL_SECRET_MAX_BYTES) {
+      throw new AlienDBError(
+        'invalid-input',
+        `Demo payload exceeds ${SEAL_SECRET_MAX_BYTES} UTF-8 bytes (got ${byteLen} B)`,
+      );
     }
     const t0 = startMs ?? nowMs();
     const rev = this._sealRev++;
@@ -1011,7 +1486,7 @@ export class PlaygroundController {
         {
           kind: 'upsert',
           tableId: 1n,
-          row: { pk: 1n, values: [1n, String(secretText), rev] },
+          row: { pk: 1n, values: [1n, text, rev] },
         },
       ],
       { flush: true },
@@ -1041,40 +1516,140 @@ export class PlaygroundController {
     };
   }
 
-  /** Flip 1 bit in the last sealed ADME envelope and prove fail-closed auth-failed rejection. */
-  async testSealTamper() {
-    if (!this.sealedDb || !this._lastSealedEnv) {
-      throw new AlienDBError('invalid-state', 'enable ADME v1 seal before testing tamper detection');
-    }
-    const tampered = this._lastSealedEnv.slice();
-    tampered[tampered.byteLength - 1] ^= 0x01;
-    try {
-      await this.sealedDb.syncOpen(1, tampered);
-      return { rejected: false, code: 'unexpected-accept', message: 'Tampered envelope was accepted' };
-    } catch (err) {
-      return {
-        rejected: true,
-        code: err instanceof AlienDBError ? err.code : 'error',
-        message: err instanceof Error ? err.message : String(err),
-      };
-    }
+  /**
+   * Toggle ADME v1 ephemeral demo encryption (serialized through one queue).
+   * Lazy-loads profile_seal.wasm once, generates fresh random 32-byte keys via crypto.getRandomValues,
+   * runs strictly in-memory (never persisted to OPFS), and wipes keys on OFF or failure.
+   */
+  async toggleSeal(enabled, secretText = 'Demo encrypted sample payload #42 (ephemeral in-memory)') {
+    return await this._enqueueSeal(async () => {
+      if (!enabled) {
+        await this._teardownSealedDbLocked();
+        return { enabled: false, sealLoadedBytes: this.sealLoadedBytes, sealGzipBytes: this.sealGzipBytes };
+      }
+
+      const t0 = nowMs();
+      await this._teardownSealedDbLocked();
+
+      let provisionalDb = null;
+      try {
+        const [{ mod: sealMod }, fullMod] = await Promise.all([
+          this._loadSealWasmOnce(),
+          this._compileFullWasmAsync(),
+        ]);
+
+        // Ephemeral random 32-byte keys per activation (strictly in-memory, wiped on OFF/dispose).
+        this._sealCfg = {
+          dbId: makeRandomKey32(),
+          dekAtRest: makeRandomKey32(),
+          groupId: SEAL_GROUP_ID,
+          dekSync: makeRandomKey32(),
+        };
+
+        const mem = createInMemoryOpfsProvider();
+        this._sealHost = new AlienDBWorkerHost({
+          storage: mem.storage,
+          locks: mem.locks,
+          wasmModules: { full: fullMod },
+          reqBufBytes: 4 * 1024 * 1024,
+          respBufBytes: 2 * 1024 * 1024,
+        });
+
+        const sealOpt = {
+          host: this._sealHost,
+          env: IN_MEMORY_ENV,
+          seal: this._sealCfg,
+          sealWasmBytes: sealMod,
+        };
+
+        await AlienDBMobile.create({
+          name: PLAYGROUND_SEALED_DB,
+          tables: SEALED_SCHEMA,
+          durabilityMode: 'full',
+          heapBudget: 8n * 1024n * 1024n,
+          profile: 'full',
+          ...sealOpt,
+        });
+
+        provisionalDb = await AlienDBMobile.open({
+          name: PLAYGROUND_SEALED_DB,
+          profile: 'full',
+          requireWritable: true,
+          ...sealOpt,
+        });
+
+        this.sealedDb = provisionalDb;
+        this._sealRev = 1n;
+        const res = await this._writeSealedRecordLocked(secretText, t0);
+        this.sealEnabled = true;
+        return { enabled: true, ...res };
+      } catch (err) {
+        if (provisionalDb && !provisionalDb.closed) {
+          try {
+            await provisionalDb.close();
+          } catch {
+            // Ignore cleanup failure.
+          }
+        }
+        await this._teardownSealedDbLocked();
+        throw err;
+      }
+    });
   }
 
-  /** Run a quick 20-iteration median latency sweep on this device's live Wasm instance. */
-  async runMicroBenchmark(iters = 20) {
+  /** Write and checkpoint an encrypted demo record, read it back, and seal an ADMC sync frame. */
+  async writeSealedRecord(secretText, startMs = null) {
+    return await this._enqueueSeal(async () => {
+      return await this._writeSealedRecordLocked(secretText, startMs);
+    });
+  }
+
+  /**
+   * Flip 1 bit in the last sealed ADME envelope and prove strict fail-closed `auth-failed` rejection.
+   * Any exception other than `AlienDBError` with `code === 'auth-failed'` is rethrown as a failure.
+   */
+  async testSealTamper() {
+    return await this._enqueueSeal(async () => {
+      if (!this.sealedDb || this.sealedDb.closed || !this._lastSealedEnv) {
+        throw new AlienDBError('invalid-state', 'enable ADME v1 seal before testing tamper detection');
+      }
+      const tampered = this._lastSealedEnv.slice();
+      tampered[tampered.byteLength - 1] ^= 0x01;
+      try {
+        await this.sealedDb.syncOpen(1, tampered);
+        return { rejected: false, code: 'unexpected-accept', message: 'Tampered envelope was accepted' };
+      } catch (err) {
+        if (err instanceof AlienDBError && err.code === 'auth-failed') {
+          return {
+            rejected: true,
+            code: err.code,
+            message: err.message,
+          };
+        }
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * Run a matched 20-iteration median latency sweep on the EXACT same query across
+   * BM25, HNSW Vector ANN, and full end-to-end Hybrid RRF (BM25 + vector + RRF timed together).
+   */
+  async runMicroBenchmark(iters = 20, query = 'offline encrypted sync') {
     const median = (arr) => {
       const s = arr.slice().sort((a, b) => a - b);
       return s[Math.floor(s.length / 2)];
     };
 
-    const qVec = embedText32('offline encrypted sync');
+    const qText = String(query || 'offline encrypted sync').trim() || 'offline encrypted sync';
+    const qVec = embedText32(qText);
     const bm25Samples = [];
     const vecSamples = [];
     const rrfSamples = [];
 
     for (let i = 0; i < iters; i++) {
       let t = nowMs();
-      const bm = await this.catalogDb.search({ tableId: 1n, query: 'wasm', k: 6n, allPrefix: true });
+      await this.catalogDb.search({ tableId: 1n, query: qText, k: 6n, allPrefix: true });
       bm25Samples.push(nowMs() - t);
 
       t = nowMs();
@@ -1082,6 +1657,7 @@ export class PlaygroundController {
       vecSamples.push(nowMs() - t);
 
       t = nowMs();
+      const bm = await this.catalogDb.search({ tableId: 1n, query: qText, k: 20n, allPrefix: true });
       await this.catalogDb.vectorSearch({
         structId: 100n,
         vector: qVec,
@@ -1098,6 +1674,7 @@ export class PlaygroundController {
     this.timings.vecMs = median(vecSamples);
     this.timings.rrfMs = median(rrfSamples);
     return {
+      query: qText,
       bm25Ms: this.timings.bm25Ms,
       vecMs: this.timings.vecMs,
       rrfMs: this.timings.rrfMs,
@@ -1105,20 +1682,10 @@ export class PlaygroundController {
   }
 
   async dispose() {
-    const dbs = [this.sealedDb, this.repA, this.repB, this.catalogDb];
-    this.sealedDb = null;
-    this.repA = null;
-    this.repB = null;
-    this.catalogDb = null;
-    for (const db of dbs) {
-      if (db && !db.closed) {
-        try {
-          await db.close();
-        } catch {
-          // Ignore teardown errors
-        }
-      }
-    }
+    await this._enqueueSeal(async () => {
+      await this._teardownSealedDbLocked();
+    });
+    await this._closeMainHandles();
     if (this.isOpfs) {
       AlienDBMobile.disposeSharedWorker();
     }
@@ -1136,19 +1703,37 @@ function createEl(tag, className, text) {
   return el;
 }
 
-function renderScorecardBars(container, manifest, sealLoaded) {
-  container.textContent = '';
-  const sc = manifest?.scorecard ?? {};
-  const sqljsBytes = sc.sqljs_gzip9_bytes ?? SQLJS_GZIP9_BYTES;
-  const fullGz = manifest?.modules?.profile_full?.gzip9_bytes ?? sc.full_gzip9_bytes ?? 500942;
-  const sealGz = manifest?.modules?.profile_seal?.gzip9_bytes ?? sc.seal_gzip9_bytes ?? 90000;
-  const localGz = sc.local_gzip9_bytes ?? 235220;
-  const coreGz = sc.core_gzip9_bytes ?? 322851;
-  const searchGz = sc.search_gzip9_bytes ?? 434980;
+function positiveBytesOrNull(v) {
+  return Number.isSafeInteger(v) && v > 0 ? v : null;
+}
 
-  const pctVsSqljs = Math.round(((sqljsBytes - localGz) / sqljsBytes) * 100);
+/**
+ * Render verified Wasm32 footprint bars strictly from validated playground_manifest.json.
+ * Never fabricates fallback constants when manifest or individual gzip9 measurements are absent.
+ */
+export function renderScorecardBars(container, manifest, sealLoaded) {
+  container.textContent = '';
+  const valid = validateManifest(manifest);
+  if (!valid || !valid.scorecard) {
+    container.append(createEl('div', 'result-empty', 'Verified Wasm footprint manifest unavailable.'));
+    return;
+  }
+
+  const sc = valid.scorecard;
+  const sqljsBytes = positiveBytesOrNull(sc.sqljs_gzip9_bytes);
+  const fullGz = positiveBytesOrNull(valid.modules.profile_full.gzip9_bytes) ?? positiveBytesOrNull(sc.full_gzip9_bytes);
+  const sealGz = positiveBytesOrNull(valid.modules.profile_seal.gzip9_bytes) ?? positiveBytesOrNull(sc.seal_gzip9_bytes);
+  const localGz = positiveBytesOrNull(sc.local_gzip9_bytes);
+  const coreGz = positiveBytesOrNull(sc.core_gzip9_bytes);
+  const searchGz = positiveBytesOrNull(sc.search_gzip9_bytes);
+
+  const localLabel =
+    localGz !== null && sqljsBytes !== null
+      ? `AlienDB local (${Math.round(((sqljsBytes - localGz) / sqljsBytes) * 100)}% smaller vs sql.js)`
+      : 'AlienDB local';
+
   const rows = [
-    { name: `AlienDB local (${pctVsSqljs}% smaller vs sql.js)`, bytes: localGz, cls: '' },
+    { name: localLabel, bytes: localGz, cls: '' },
     { name: 'AlienDB core (+ CRDT Sync)', bytes: coreGz, cls: '' },
     { name: 'sql.js (SQLite Wasm baseline)', bytes: sqljsBytes, cls: 'bar-progress-sqljs' },
     { name: 'AlienDB search (+ BM25)', bytes: searchGz, cls: '' },
@@ -1159,16 +1744,19 @@ function renderScorecardBars(container, manifest, sealLoaded) {
       cls: 'bar-progress-seal',
     },
   ];
-  const maxBytes = Math.max(...rows.map((r) => r.bytes), sqljsBytes, 1);
+
+  const numericVals = rows.map((r) => (r.bytes === null ? 0 : r.bytes));
+  const maxBytes = Math.max(...numericVals, 1);
 
   for (const r of rows) {
     const rowEl = createEl('div', 'bar-row');
     const meta = createEl('div', 'bar-meta');
-    meta.append(createEl('span', 'bar-name', r.name), createEl('span', 'bar-size', formatBytes(r.bytes)));
+    const sizeText = r.bytes === null ? 'unavailable' : formatBytes(r.bytes);
+    meta.append(createEl('span', 'bar-name', r.name), createEl('span', 'bar-size', sizeText));
     const prog = document.createElement('progress');
     prog.className = `bar-progress ${r.cls}`.trim();
     prog.max = maxBytes;
-    prog.value = r.bytes;
+    prog.value = r.bytes === null ? 0 : r.bytes;
     rowEl.append(meta, prog);
     container.append(rowEl);
   }
@@ -1212,7 +1800,7 @@ function renderReplicaNotes(ul, countEl, notes, which, onQuickEdit) {
   }
 }
 
-async function initBrowserPlayground() {
+export async function initBrowserPlayground() {
   const $ = (id) => document.getElementById(id);
   const bootStatus = $('boot-status');
   const storageBadge = $('storage-badge');
@@ -1226,14 +1814,81 @@ async function initBrowserPlayground() {
   const showError = (msg) => {
     errBanner.textContent = msg;
     errBanner.hidden = false;
-    bootStatus.textContent = 'Error';
-    bootStatus.className = 'pill pill-error';
   };
+
+  const clearError = () => {
+    errBanner.textContent = '';
+    errBanner.hidden = true;
+  };
+
+  /** Unified UI event boundary: catches rejections cleanly and surfaces errors in #error-banner. */
+  const guard = (fn) => async (...args) => {
+    try {
+      clearError();
+      return await fn(...args);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  const setBootControlsEnabled = (enabled) => {
+    const ids = [
+      'btn-scale-10k',
+      'search-input',
+      'hybrid-input',
+      'offline-toggle',
+      'btn-sync-replicas',
+      'btn-reset-playground',
+      'rep-a-title',
+      'rep-a-body',
+      'btn-rep-a-submit',
+      'rep-b-title',
+      'rep-b-body',
+      'btn-rep-b-submit',
+      'seal-toggle',
+      'btn-run-bench',
+    ];
+    for (const id of ids) {
+      const el = $(id);
+      if (el) el.disabled = !enabled;
+    }
+    document.querySelectorAll('.chip[data-query], .mode-btn[data-mode], .hybrid-chip[data-hquery]').forEach((el) => {
+      el.disabled = !enabled;
+    });
+  };
+
+  const syncSealUiFromCommittedState = () => {
+    const on = ctrl.sealEnabled;
+    $('seal-toggle').checked = on;
+    $('seal-controls').hidden = !on;
+    $('seal-off-note').hidden = on;
+    $('seal-secret-input').disabled = !on;
+    $('btn-seal-write').disabled = !on;
+    $('btn-tamper-test').disabled = !on;
+    if (!on) {
+      $('p4-manifest-gen').textContent = '--';
+      $('p4-readback').textContent = '--';
+      $('p4-env-len').textContent = '0 B';
+      $('p4-hex-preview').textContent = '--';
+      $('p4-tamper-status').textContent = 'Not tested yet';
+      $('p4-seal-bytes').textContent = ctrl.sealLoadedBytes > 0 ? formatBytes(ctrl.sealLoadedBytes) : '0 B';
+      $('p4-module-badge').textContent =
+        ctrl.sealLoadedBytes > 0 ? `Paused (${formatBytes(ctrl.sealLoadedBytes)} cached)` : '0 B Loaded';
+      $('p4-module-badge').className = 'pill pill-info';
+      tSealStatus.textContent = ctrl.sealLoadedBytes > 0 ? 'OFF (cached)' : 'OFF (0 B)';
+      renderScorecardBars($('footprint-bars'), manifest, false);
+    }
+  };
+
+  setBootControlsEnabled(false);
 
   let manifest = null;
   try {
     const mResp = await fetch('./playground_manifest.json');
-    if (mResp.ok) manifest = await mResp.json();
+    if (mResp.ok) {
+      manifest = validateManifest(await mResp.json());
+    }
   } catch {
     manifest = null;
   }
@@ -1242,9 +1897,10 @@ async function initBrowserPlayground() {
   const sealUrl = new URL('./profile_seal.wasm', import.meta.url).href;
   if (manifest?.modules?.profile_full) {
     const m = manifest.modules.profile_full;
-    tWasmSize.textContent = `${formatBytes(m.gzip9_bytes)} gz / ${formatBytes(m.bytes)} raw`;
+    const gz = positiveBytesOrNull(m.gzip9_bytes);
+    tWasmSize.textContent = gz !== null ? `${formatBytes(gz)} gz / ${formatBytes(m.bytes)} raw` : `${formatBytes(m.bytes)} raw (gz unavailable)`;
   } else {
-    tWasmSize.textContent = 'profile_full.wasm';
+    tWasmSize.textContent = 'unavailable';
   }
 
   const ctrl = new PlaygroundController({
@@ -1254,6 +1910,7 @@ async function initBrowserPlayground() {
     preferOpfsWorker: true,
   });
 
+  const searchCoord = createSearchCoordinator(ctrl);
   let activeMode = 'hybrid';
 
   const updateLatencyTelemetry = (ms) => {
@@ -1267,7 +1924,9 @@ async function initBrowserPlayground() {
   };
 
   const runPanel1Search = async (q) => {
-    const res = await ctrl.searchBm25(q, 6n);
+    const outcome = await searchCoord.runBm25(q, 6n);
+    if (outcome.stale) return;
+    const res = outcome.result;
     $('p1-query-echo').textContent = res.query ? `"${res.query}"` : '(empty)';
     $('p1-hit-count').textContent = String(res.totalReturned);
     $('p1-latency').textContent = formatLatency(res.latencyMs);
@@ -1279,24 +1938,27 @@ async function initBrowserPlayground() {
     activeMode = mode;
     const labels = { bm25: 'BM25 Only', vector: 'Vector ANN (HNSW)', hybrid: 'Hybrid RRF' };
     const badges = { bm25: 'BM25', vector: 'HNSW', hybrid: 'RRF' };
-    $('p2-mode-label').textContent = labels[mode];
-    const res = await ctrl.searchVectorOrHybrid(q, mode, 5n);
+    const outcome = await searchCoord.runHybrid(q, mode, 5n);
+    if (outcome.stale) return;
+    const res = outcome.result;
+    $('p2-mode-label').textContent = labels[outcome.mode];
     $('p2-latency').textContent = formatLatency(res.latencyMs);
-    renderResultList($('p2-results'), res.hits, badges[mode]);
+    renderResultList($('p2-results'), res.hits, badges[outcome.mode]);
     updateLatencyTelemetry(res.latencyMs);
   };
 
   const refreshReplicas = async (stateText = null) => {
-    const notesA = await ctrl.listReplicaNotes('A');
-    const notesB = await ctrl.listReplicaNotes('B');
-    const onQuickEdit = async (which, note) => {
-      const stamped = `${note.body.split(' [edited')[0]} [edited on ${which} @ ${new Date().toLocaleTimeString()}]`;
+    const [notesA, notesB] = await Promise.all([ctrl.listReplicaNotes('A'), ctrl.listReplicaNotes('B')]);
+    const onQuickEdit = guard(async (which, note) => {
+      const base = note.body.split(' [edited')[0];
+      const suffix = ` [edited on ${which} @ ${new Date().toLocaleTimeString()}]`;
+      const stamped = `${base}${suffix}`;
       await ctrl.editReplicaNote(which, note.pk, stamped);
       await refreshReplicas('Diverged');
       if (!$('offline-toggle').checked) {
         await runSync();
       }
-    };
+    });
     renderReplicaNotes($('rep-a-list'), $('rep-a-count'), notesA, 'A', onQuickEdit);
     renderReplicaNotes($('rep-b-list'), $('rep-b-count'), notesB, 'B', onQuickEdit);
     if (stateText) $('p3-state').textContent = stateText;
@@ -1305,125 +1967,27 @@ async function initBrowserPlayground() {
   const runSync = async () => {
     const btn = $('btn-sync-replicas');
     btn.disabled = true;
+    btn.textContent = 'Syncing...';
     try {
       const res = await ctrl.syncReplicas();
-      $('p3-state').textContent = res.converged ? 'Converged' : 'Partial';
+      const stateLabel = res.paused ? 'Paused / Resume' : res.converged ? 'Converged' : 'Diverged';
+      $('p3-state').textContent = stateLabel;
       $('p3-wire').textContent = formatBytes(res.wireBytes);
       $('p3-rounds').textContent = String(res.rounds);
       $('p3-latency').textContent = formatLatency(res.latencyMs);
-      await refreshReplicas(res.converged ? 'Converged' : 'Partial');
+      await refreshReplicas(stateLabel);
       updateLatencyTelemetry(res.latencyMs);
     } finally {
       btn.disabled = false;
+      btn.textContent = ctrl._pausedPassId !== null ? 'Resume Sync (ADMC v1)' : 'Sync Replicas (ADMC v1)';
     }
   };
 
-  try {
-    const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 });
-    bootStatus.textContent = `Ready (${formatLatency(boot.bootMs)})`;
-    bootStatus.className = 'pill pill-ready';
-    storageBadge.textContent = boot.storageMode;
-    storageBadge.className = boot.isOpfs ? 'pill pill-ready' : 'pill pill-warn';
-    tStorageMode.textContent = boot.storageMode;
-    tDocCount.textContent = boot.docCount.toLocaleString();
-    $('p2-vec-count').textContent = `${boot.vecCount} x 32-dim HNSW`;
-    renderScorecardBars($('footprint-bars'), manifest, false);
-
-    // Initial live queries
-    await runPanel1Search($('search-input').value);
-    await runPanel2Search($('hybrid-input').value, activeMode);
-    await refreshReplicas('Diverged (Ready to Sync)');
-  } catch (err) {
-    showError(`Boot failed: ${err instanceof Error ? err.message : String(err)}`);
-    return;
-  }
-
-  // Panel 1 listeners: live keystroke search + chips + 10k scale button
-  const searchInput = $('search-input');
-  let p1Seq = 0;
-  searchInput.addEventListener('input', async () => {
-    const seq = ++p1Seq;
-    const q = searchInput.value;
-    document.querySelectorAll('.chip[data-query]').forEach((c) => {
-      c.classList.toggle('active', c.dataset.query === q.trim());
-    });
-    if (seq === p1Seq) await runPanel1Search(q);
-  });
-
-  document.querySelectorAll('.chip[data-query]').forEach((chip) => {
-    chip.addEventListener('click', async () => {
-      searchInput.value = chip.dataset.query;
-      document.querySelectorAll('.chip[data-query]').forEach((c) => c.classList.toggle('active', c === chip));
-      await runPanel1Search(chip.dataset.query);
-    });
-  });
-
-  $('btn-scale-10k').addEventListener('click', async () => {
-    const btn = $('btn-scale-10k');
-    btn.disabled = true;
-    btn.textContent = 'Seeding 10,000...';
-    try {
-      const res = await ctrl.scaleCorpusTo(10000, (done, total) => {
-        tDocCount.textContent = `${done.toLocaleString()} / ${total.toLocaleString()}`;
-      });
-      tDocCount.textContent = res.docCount.toLocaleString();
-      btn.textContent = `10,000 Docs Ready (${formatLatency(res.elapsedMs)})`;
-      await runPanel1Search(searchInput.value);
-    } catch (err) {
-      btn.disabled = false;
-      btn.textContent = 'Seed 10,000 Docs';
-      showError(String(err));
-    }
-  });
-
-  // Panel 2 listeners: mode toggles + input + presets
-  const hybridInput = $('hybrid-input');
-  hybridInput.addEventListener('input', () => runPanel2Search(hybridInput.value, activeMode));
-  document.querySelectorAll('.mode-btn[data-mode]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      document.querySelectorAll('.mode-btn[data-mode]').forEach((b) => b.classList.toggle('active', b === btn));
-      await runPanel2Search(hybridInput.value, btn.dataset.mode);
-    });
-  });
-  document.querySelectorAll('.hybrid-chip[data-hquery]').forEach((chip) => {
-    chip.addEventListener('click', async () => {
-      hybridInput.value = chip.dataset.hquery;
-      await runPanel2Search(chip.dataset.hquery, activeMode);
-    });
-  });
-
-  // Panel 3 listeners: add notes on A/B + sync button
-  $('form-rep-a').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const title = $('rep-a-title').value;
-    const body = $('rep-a-body').value;
-    if (!title.trim()) return;
-    await ctrl.addReplicaNote('A', title, body);
-    $('rep-a-title').value = '';
-    $('rep-a-body').value = '';
-    await refreshReplicas('Diverged');
-    if (!$('offline-toggle').checked) await runSync();
-  });
-
-  $('form-rep-b').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const title = $('rep-b-title').value;
-    const body = $('rep-b-body').value;
-    if (!title.trim()) return;
-    await ctrl.addReplicaNote('B', title, body);
-    $('rep-b-title').value = '';
-    $('rep-b-body').value = '';
-    await refreshReplicas('Diverged');
-    if (!$('offline-toggle').checked) await runSync();
-  });
-
-  $('btn-sync-replicas').addEventListener('click', runSync);
-
-  // Panel 4 listeners: lazy-load ADME v1 seal toggle + write + tamper check
   const renderSealResult = (res) => {
-    const sizeText = res.sealGzipBytes > 0
-      ? `${formatBytes(res.sealGzipBytes)} gz / ${formatBytes(res.sealLoadedBytes)} raw`
-      : formatBytes(res.sealLoadedBytes);
+    const sizeText =
+      res.sealGzipBytes > 0
+        ? `${formatBytes(res.sealGzipBytes)} gz / ${formatBytes(res.sealLoadedBytes)} raw`
+        : `${formatBytes(res.sealLoadedBytes)} raw`;
     $('p4-module-badge').textContent = `Loaded (${formatBytes(res.sealLoadedBytes)})`;
     $('p4-module-badge').className = 'pill pill-ready';
     $('p4-seal-bytes').textContent = sizeText;
@@ -1436,53 +2000,262 @@ async function initBrowserPlayground() {
     updateLatencyTelemetry(res.latencyMs);
   };
 
-  $('seal-toggle').addEventListener('change', async (ev) => {
-    const on = ev.target.checked;
-    try {
-      const res = await ctrl.toggleSeal(on, $('seal-secret-input').value);
-      $('seal-controls').hidden = !on;
-      $('seal-off-note').hidden = on;
-      if (on) {
-        $('p4-tamper-status').textContent = 'Ready to verify';
-        renderSealResult(res);
-      } else {
-        $('p4-module-badge').textContent = `Paused (${formatBytes(res.sealLoadedBytes)} cached)`;
-        $('p4-module-badge').className = 'pill pill-info';
-        tSealStatus.textContent = 'OFF';
-        renderScorecardBars($('footprint-bars'), manifest, false);
+  // Bind all UI event listeners before announcing Ready (controls stay disabled until boot succeeds).
+  const searchInput = $('search-input');
+  searchInput.addEventListener(
+    'input',
+    guard(async () => {
+      const q = searchInput.value;
+      document.querySelectorAll('.chip[data-query]').forEach((c) => {
+        c.classList.toggle('active', c.dataset.query === q.trim());
+      });
+      await runPanel1Search(q);
+    }),
+  );
+
+  document.querySelectorAll('.chip[data-query]').forEach((chip) => {
+    chip.addEventListener(
+      'click',
+      guard(async () => {
+        searchInput.value = chip.dataset.query;
+        document.querySelectorAll('.chip[data-query]').forEach((c) => c.classList.toggle('active', c === chip));
+        await runPanel1Search(chip.dataset.query);
+      }),
+    );
+  });
+
+  $('btn-scale-10k').addEventListener(
+    'click',
+    guard(async () => {
+      const btn = $('btn-scale-10k');
+      btn.disabled = true;
+      btn.textContent = 'Seeding 10,000...';
+      let done10k = false;
+      try {
+        const res = await ctrl.scaleCorpusTo(10000, (done, total) => {
+          tDocCount.textContent = `${done.toLocaleString()} / ${total.toLocaleString()}`;
+        });
+        tDocCount.textContent = res.docCount.toLocaleString();
+        btn.textContent = `10,000 Docs Ready (${formatLatency(res.elapsedMs)})`;
+        done10k = true;
+        await runPanel1Search(searchInput.value);
+      } finally {
+        if (!done10k) {
+          btn.disabled = false;
+          btn.textContent = 'Seed 10,000 Docs';
+        }
       }
-    } catch (err) {
-      ev.target.checked = false;
-      showError(`ADME v1 seal failed: ${err instanceof Error ? err.message : String(err)}`);
+    }),
+  );
+
+  const hybridInput = $('hybrid-input');
+  hybridInput.addEventListener(
+    'input',
+    guard(async () => {
+      await runPanel2Search(hybridInput.value, activeMode);
+    }),
+  );
+
+  document.querySelectorAll('.mode-btn[data-mode]').forEach((btn) => {
+    btn.addEventListener(
+      'click',
+      guard(async () => {
+        document.querySelectorAll('.mode-btn[data-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+        await runPanel2Search(hybridInput.value, btn.dataset.mode);
+      }),
+    );
+  });
+
+  document.querySelectorAll('.hybrid-chip[data-hquery]').forEach((chip) => {
+    chip.addEventListener(
+      'click',
+      guard(async () => {
+        hybridInput.value = chip.dataset.hquery;
+        await runPanel2Search(chip.dataset.hquery, activeMode);
+      }),
+    );
+  });
+
+  $('form-rep-a').addEventListener(
+    'submit',
+    guard(async (ev) => {
+      ev.preventDefault();
+      const title = $('rep-a-title').value;
+      const body = $('rep-a-body').value;
+      if (!title.trim()) return;
+      const btn = $('btn-rep-a-submit');
+      btn.disabled = true;
+      try {
+        await ctrl.addReplicaNote('A', title, body);
+        $('rep-a-title').value = '';
+        $('rep-a-body').value = '';
+        await refreshReplicas('Diverged');
+        if (!$('offline-toggle').checked) await runSync();
+      } finally {
+        btn.disabled = false;
+      }
+    }),
+  );
+
+  $('form-rep-b').addEventListener(
+    'submit',
+    guard(async (ev) => {
+      ev.preventDefault();
+      const title = $('rep-b-title').value;
+      const body = $('rep-b-body').value;
+      if (!title.trim()) return;
+      const btn = $('btn-rep-b-submit');
+      btn.disabled = true;
+      try {
+        await ctrl.addReplicaNote('B', title, body);
+        $('rep-b-title').value = '';
+        $('rep-b-body').value = '';
+        await refreshReplicas('Diverged');
+        if (!$('offline-toggle').checked) await runSync();
+      } finally {
+        btn.disabled = false;
+      }
+    }),
+  );
+
+  $('btn-sync-replicas').addEventListener('click', guard(runSync));
+
+  $('btn-reset-playground').addEventListener(
+    'click',
+    guard(async () => {
+      const btn = $('btn-reset-playground');
+      btn.disabled = true;
+      btn.textContent = 'Resetting...';
+      try {
+        const res = await ctrl.resetPlayground({ initialDocs: 1000, initialVecDocs: 256 });
+        tDocCount.textContent = res.docCount.toLocaleString();
+        $('p2-vec-count').textContent = `${res.vecCount} x 32-dim HNSW`;
+        $('btn-scale-10k').disabled = false;
+        $('btn-scale-10k').textContent = 'Seed 10,000 Docs';
+        $('btn-sync-replicas').textContent = 'Sync Replicas (ADMC v1)';
+        syncSealUiFromCommittedState();
+        await runPanel1Search(searchInput.value);
+        await runPanel2Search(hybridInput.value, activeMode);
+        await refreshReplicas('Diverged (Reset)');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Reset Data';
+      }
+    }),
+  );
+
+  $('seal-toggle').addEventListener(
+    'change',
+    guard(async (ev) => {
+      const toggle = ev.target;
+      const wantOn = toggle.checked;
+      toggle.disabled = true;
+      $('seal-secret-input').disabled = true;
+      $('btn-seal-write').disabled = true;
+      $('btn-tamper-test').disabled = true;
+      try {
+        const res = await ctrl.toggleSeal(wantOn, $('seal-secret-input').value);
+        syncSealUiFromCommittedState();
+        if (ctrl.sealEnabled) {
+          $('p4-tamper-status').textContent = 'Ready to verify';
+          renderSealResult(res);
+        }
+      } catch (err) {
+        syncSealUiFromCommittedState();
+        throw err;
+      } finally {
+        toggle.disabled = false;
+      }
+    }),
+  );
+
+  $('seal-form').addEventListener(
+    'submit',
+    guard(async (ev) => {
+      ev.preventDefault();
+      const btn = $('btn-seal-write');
+      btn.disabled = true;
+      try {
+        const res = await ctrl.writeSealedRecord($('seal-secret-input').value);
+        renderSealResult(res);
+      } finally {
+        btn.disabled = !ctrl.sealEnabled;
+      }
+    }),
+  );
+
+  $('btn-tamper-test').addEventListener(
+    'click',
+    guard(async () => {
+      const btn = $('btn-tamper-test');
+      btn.disabled = true;
+      try {
+        const res = await ctrl.testSealTamper();
+        if (res.rejected && res.code === 'auth-failed') {
+          $('p4-tamper-status').textContent = 'PASS: Rejected (auth-failed)';
+        } else {
+          $('p4-tamper-status').textContent = `FAIL: ${res.message || res.code}`;
+        }
+      } catch (err) {
+        $('p4-tamper-status').textContent = `FAIL: ${err instanceof Error ? err.message : String(err)}`;
+        throw err;
+      } finally {
+        btn.disabled = !ctrl.sealEnabled;
+      }
+    }),
+  );
+
+  $('btn-run-bench').addEventListener(
+    'click',
+    guard(async () => {
+      const btn = $('btn-run-bench');
+      btn.disabled = true;
+      btn.textContent = 'Running 20x...';
+      try {
+        const res = await ctrl.runMicroBenchmark(20);
+        updateLatencyTelemetry(res.rrfMs);
+      } finally {
+        btn.textContent = 'Run Live Bench';
+        btn.disabled = false;
+      }
+    }),
+  );
+
+  // Boot + initial queries BEFORE enabling controls and announcing Ready.
+  try {
+    const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 });
+    const badgeLabel =
+      !boot.isOpfs && boot.fallbackReason ? `${boot.storageMode} (${boot.fallbackReason})` : boot.storageMode;
+    storageBadge.textContent = badgeLabel;
+    storageBadge.title = boot.fallbackMessage || boot.storageMode;
+    storageBadge.className = boot.isOpfs ? 'pill pill-ready' : 'pill pill-warn';
+    tStorageMode.textContent = badgeLabel;
+    tDocCount.textContent = boot.docCount.toLocaleString();
+    $('p2-vec-count').textContent = `${boot.vecCount} x 32-dim HNSW`;
+    if (boot.docCount >= 10000) {
+      $('btn-scale-10k').textContent = `${boot.docCount.toLocaleString()} Docs Ready`;
     }
-  });
+    renderScorecardBars($('footprint-bars'), manifest, false);
+    syncSealUiFromCommittedState();
 
-  $('seal-form').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const res = await ctrl.writeSealedRecord($('seal-secret-input').value);
-    renderSealResult(res);
-  });
+    await runPanel1Search(searchInput.value);
+    await runPanel2Search(hybridInput.value, activeMode);
+    await refreshReplicas('Ready to Sync');
 
-  $('btn-tamper-test').addEventListener('click', async () => {
-    const res = await ctrl.testSealTamper();
-    $('p4-tamper-status').textContent = res.rejected
-      ? `PASS: Rejected (${res.code})`
-      : 'FAIL: Tamper not caught';
-  });
-
-  // Panel 5 listener: run live 20-iter device micro-benchmark
-  $('btn-run-bench').addEventListener('click', async () => {
-    const btn = $('btn-run-bench');
-    btn.disabled = true;
-    btn.textContent = 'Running 20x...';
-    try {
-      const res = await ctrl.runMicroBenchmark(20);
-      updateLatencyTelemetry(res.rrfMs);
-      btn.textContent = 'Run Live Bench';
-    } finally {
-      btn.disabled = false;
+    setBootControlsEnabled(true);
+    if (boot.docCount >= 10000) {
+      $('btn-scale-10k').disabled = true;
     }
-  });
+    bootStatus.textContent = `Ready (${formatLatency(boot.bootMs)})`;
+    bootStatus.className = 'pill pill-ready';
+  } catch (err) {
+    await ctrl.dispose();
+    bootStatus.textContent = 'Error';
+    bootStatus.className = 'pill pill-error';
+    showError(`Boot failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  return ctrl;
 }
 
 if (typeof document !== 'undefined' && document.getElementById('search-input')) {
