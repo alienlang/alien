@@ -180,12 +180,13 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 - Recognized idioms include `(sizeof S)`, `(offsetof S f)`, non-wrapping index arithmetic, and `sar`-scaled table entry counts such as `(>= slot (sar (len table) 5))` for 32-byte struct or page-table indexing.
 - A successful checked access establishes bounds facts for subsequent accesses on the same slice; any unproven lower or upper check stays emitted, and sub-64-bit `put*!` value checks are retained unless storing an in-range literal.
 
-### Loop Versioning, Inversion, Hoisting, and Branchless Conditions
+### Loop Versioning, Inversion, Unrolling, Hoisting, and Branchless Conditions
 
-- **Nonnegative-length loop versioning:** An outermost `while` whose remaining guards vanish when slice lengths are nonnegative splits into `(if (< len 0) slow fast)`. The slow arm retains every check (so negative lengths still trap faithfully), while the fast arm runs guard-free.
-- **Bottom-tested single-guard inversion (`xa-air-rt-s-try-invert-versioned`):** Eligible loops starting at `0` with `<= len - K` (`1 <= K <= 4096`) invert into a single pre-entry `(< len K)` check plus a bottom-tested loop with one back-edge branch.
-- **Loop-invariant hoisting & redundant-conjunct pruning:** Invariant `+`, `-`, `*`, `shl`, `shr`, `sar`, `xor` subexpressions in loop tests hoist before the loop, and `and` conjuncts already implied by bounds facts (such as `(>= i 0)` on a monotonically increasing index) are removed.
-- **Eager branchless condition evaluation:** `(if c (return a)) (return b)` with literal returns and `(if c a b)` with literal `0` and a power-of-two result compile `c` eagerly into `zext` comparison bits combined with bitwise `and`/`or` (and De Morgan negation) when `c` has at most four total comparisons with no slice access or calls.
+- **Nonnegative & bounded-length loop versioning:** An outermost `while` whose remaining guards vanish when slice lengths lie in `[0, 2^62 - 1]` (or monotonic induction variables start `>= 0`) splits on `(!= (shr (or l1 ...) 62) 0)` (and `(< i 0)` for unclamped monotonic IVs). Hostile negative or near-`INT64_MAX` inputs stay on the fully checked slow path, while the fast arm runs guard-free. For module leaves whose body unconditionally reaches a checked slice access before any observable effect, zero-slow-loop lowering replaces the duplicate slow copy with an exact entry/wraparound `bounds` trap.
+- **Bottom-tested inversion & 2x read-only scan unrolling (`xa-air-rt-s-try-invert-versioned`, `xa-air-rt-s-try-unroll-2x`):** Eligible loops starting at `0` with non-wrapping `<= bound - K` (`1 <= K <= 4096`) invert into a single pre-entry guard plus a bottom-tested loop. Small pure read-only early-exit stride-8 scans on module leaves additionally unroll 2x (`stride = 16`, strictly allowlisted against calls, writes, MMIO, atomics, and ISA intrinsics) before falling into the 1x cleanup loop.
+- **Constant-trip & GF(2) LFSR/CRC unrolling:** Constant-bound `<= 8` loop counters seed relevance automatically so fixed-trip bit loops unroll cleanly; 1-bit shift-xor LFSR/CRC loops compose over GF(2) into a single parallel 2-accumulator XOR tree.
+- **Range fusion, 1-bit case-fold, and branchless conditions:** Adjacent signed range checks `(or (< e 0) (> e K))` / `(and (>= e 0) (<= e K))` fuse bit-exactly into `(u> e K)` / `(u<= e K)` for `0 <= K <= 2^31 - 1`, 1-bit-differing constant equalities (such as `'e'`/`'E'`) fuse into a single masked compare, `(if c (- 0 x) x)` lowers to branchless `select` (`cmov`), and eager `{0, 2^k}`, `{-1, 1}`, and 3-way `(-1, 1, 0)` conditionals lower branch-free.
+- **Freestanding `-O2` AIR-L optimization & constant hoisting:** Freestanding `-O2` leaves run `xa-air-opt-l-mod` (with `"loop-opt"` and `"no-loop-vec"`), hoist non-imm32 `i64` constants out of call-free natural loops and across dominating blocks, fold `mul 10 + add` into 2-cycle `lea` pairs, and tail-merge duplicate return stubs.
 
 ### Backend Leaf Optimizations
 
@@ -312,8 +313,15 @@ Typed Alien-S powers real production data-plane and bare-metal OS leaves across 
 - **Zero-spill bitwise-fold validation ([`bench/alien_os/alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln)):** `os_acc_fs_allowed_s2` checks 43 packed `u64` provenance/lease/capability fields by folding XOR/range bits into one accumulator inside small `let` scopes (`<= 4` live registers, zero stack spills).
 - **Zero-SIMD constant-time bare-metal cryptography ([`tools/crypto/mldsa65_leaf.aln`](../tools/crypto/mldsa65_leaf.aln)):** Freestanding Stage-1 `cap_mldsa65_verify` (20 `--strict-unpriv` leaves linked into `examples/alien_os/unified_x64/`) compiles with zero SSE/AVX/x87/AMX instructions so Ring-0 boot kernels never touch FPU state.
 
-### Checked-In Benchmarks vs C11 `-O3` (`AMD EPYC Genoa`, x86-64)
+### Checked-In Benchmarks vs C11 `-O3`, Clang `-O3`, and Rust `#![no_std]` `-O3` (`AMD EPYC Genoa`, x86-64)
 
+- **Canonical bare-metal byte-slice suite ([`bench/alien_s/results.json`](../bench/alien_s/results.json), [`bench/alien_s/README.md`](../bench/alien_s/README.md), 5/5 bit-exact parity, `--verify-ir`):**
+  - `cmp_bytes` (256 B): **16.33 ns** (`15.68 GB/s`) vs Clang `17.17 ns`, GCC `17.39 ns`, Rust `21.40 ns` (**1.01x to 1.31x** faster).
+  - `eq_bytes` (256 B): **10.42 ns** (`24.57 GB/s`) vs Clang `15.04 ns`, GCC `15.14 ns`, Rust `19.95 ns` (**1.38x to 1.91x** faster).
+  - `find_byte` (256 B): **21.65 ns** (`11.82 GB/s`) vs Clang `26.60 ns`, GCC `27.06 ns`, Rust `28.33 ns` (**1.23x to 1.31x** faster).
+  - `scan_dec_exp` (10 B batch): **5.53 ns** (`180.93 Mcalls/s`) vs Clang `6.39 ns` (**1.16x** faster), Rust `6.65 ns` (**1.20x** faster), and GCC `5.37 ns` (within 0.16 ns).
+  - `crc32c_sw` (256 B, zero LUT): **1,305.14 ns** (`196.15 MB/s`) vs Rust `1,475.07 ns` (**1.13x** faster), Clang `1,561.52 ns` (**1.20x** faster), GCC `2,993.68 ns` (**2.27x** faster).
+  - **Compiled `.text` footprint:** **1,295 B** on `x86-64-none -O2` (`0` undefined symbols, 60 B smaller than Rust `no_std -O3` `1,355 B` which pulls `2` panic relocations) and **1,340 B** on `aarch64-none -O2`; GCC `-O3` `1,243 B`, Clang `-O3` `995 B`.
 - **Ring-0 KVM microkernel syscalls ([`bench/alien_os/kvm/results.json`](../bench/alien_os/kvm/results.json)):**
   - Beats bare-metal GCC `-O3` on all 5 functional Ring-0 workloads: `cap_check` (**49.12** vs `53.63 cyc`), `pte_map` (**48.72** vs `52.24 cyc`), `ipc_send_recv` (**97.10** vs `101.83 cyc`), `frame_alloc_free` (**109.63** vs `115.37 cyc`), and `cap_mint_check_revoke` (**140.75** vs `143.70 cyc`); the `null` round-trip control is at parity (`55.73` vs `55.78 cyc`).
   - Hardware-isolated CR3+PCID multi-domain vs Linux ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)): IPC **228.5 ns** (**10.1x** faster than Linux `pipe2`) and hardware `#PF` fault + domain respawn **763.8 ns** (**106.5x** faster than Linux `fork`+`waitpid`; bare-metal C twin leads `fault_respawn` by <1% at `758.06 ns`).
