@@ -917,7 +917,19 @@
           ((and (null allowed) (fx= (map-len (vecshard-deleted sh)) 0))
            (let* ((k-sh (if (fx> k n) n k))
                   (ef-sh (if (fx> ef n) n ef))
-                  (raw-c (dv/hnsw-search (vecshard-hnsw sh) q k-sh ef-sh))
+                  (plan (dv/hnsw-filter-plan n n k-sh ef-sh))
+                  (raw-c
+                    (if (fx= plan 3)
+                      (let* ((m (if (fx> k-sh ef-sh) k-sh ef-sh))
+                             (s (fx/ (fx* m 130) 100))
+                             (ef-sc (if (fx> k-sh s) k-sh s))
+                             (c0 (dv/hnsw-search (vecshard-hnsw sh) q k-sh ef-sc)))
+                        (if (fx>= (len c0) k-sh)
+                          c0
+                          (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh
+                            (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
+                      (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh
+                        (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
                   (acc1 (rescore-shard-cands raw-c sh metric dim rw slab q acc)))
              (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))
           (t
