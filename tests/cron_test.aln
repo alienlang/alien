@@ -206,7 +206,9 @@
                             (err? (c/rrule-parse "FREQ=DAILY;WKST=XX" 0) "WKST") (err? (c/rrule-parse "FREQ=DAILY." 0) "unknown")
                             (err? (c/rrule-parse "FREQ=DAILY;COUNT.=2" 0) "unknown")
                             (err? (c/rrule-parse "FREQ=YEARLY;BYDAY=1MO,2MO,3MO,4MO,5MO,6MO,7MO,8MO,9MO,10MO,11MO,12MO,13MO,14MO,15MO,16MO,17MO,18MO,19MO" 0) "BYDAY")
-                            (err? (c/rrule-parse "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1,2,3,4,5,6,7,8,9,10,11,12,13" 0) "BYSETPOS") (err? (c/rrule-parse "FREQ=DAILY;BYDAY=MO,,TU" 0) "BYDAY")))))
+                            (err? (c/rrule-parse "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1,2,3,4,5,6,7,8,9,10,11,12,13" 0) "BYSETPOS") (err? (c/rrule-parse "FREQ=DAILY;BYDAY=MO,,TU" 0) "BYDAY")
+                            (err? (c/rrule-parse "FREQ=WEEKLY;BYDAY=M" 0) "BYDAY") (err? (c/rrule-parse "FREQ=WEEKLY;BYDAY=1" 0) "BYDAY")
+                            (err? (c/rrule-parse "FREQ=WEEKLY;BYDAY=MO,O" 0) "BYDAY")))))
 
 ;; Forged vectors, BigInts, NaN, improper lists and 64 MiB strings never raise.
 (def- test-forged ((fails (list str))) -> (list str)
