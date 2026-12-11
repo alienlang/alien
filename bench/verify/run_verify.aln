@@ -3552,6 +3552,7 @@
     (vec "ChaChaGhashExtracted" 'extracted "bench/verify/crypto/ChaChaGhashExtracted.lean"
          "lib/crypto.aln,lib/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
     (rv-tls-quic-extraction)
+    (rv-tls-sansio-extraction)
     (rv-db-extraction)
     (rv-media-extraction)
     (rv-touch-extraction)
@@ -4082,6 +4083,37 @@
              "  (struct KuOpenRes" "  (def ku-empty " "  (def ku-clear-prev "
              "  (def ku-inc-tx-pkts " "  (def- ku-fail "
              "  (def close-space-idx ")))
+
+;; Extract pure sans-I/O TLS 1.3 (HRR/mTLS/record/suite/limit) and sans-I/O QUIC constants and guards
+;; directly from lib/acr_tls_sansio_core.aln and lib/acr_quic_sansio_core.aln.
+(def rv-tls-sansio-extraction ()
+  (vec "TlsSansIoExtracted" 'extracted "bench/verify/crypto/TlsSansIoExtracted.lean"
+       "lib/acr_tls_sansio_core.aln,lib/acr_quic_sansio_core.aln"
+       (cat "sansio-cs-aes128-gcm,sansio-cs-aes256-gcm,sansio-cs-chacha20,"
+            "sansio-suite-gcm,sansio-suite-chacha,sansio-limit-gcm,sansio-limit-chacha,"
+            "sansio-stage-ch-sent,sansio-stage-sh-done,sansio-stage-ee-done,"
+            "sansio-stage-cert-done,sansio-stage-cv-done,sansio-stage-ready,"
+            "sansio-stage-hrr-sent,sansio-stage-cr-done,"
+            "sansio-hrr-stage-ok-p,sansio-record-len-ok-p,"
+            "max-plaintext,max-ciphertext,max-hs-frag,"
+            "max-cert-chain-bytes,max-classical-certs,max-pqc-certs,"
+            "grp-x25519,grp-x25519-mlkem768,"
+            "ctag->cipher,cipher->ctag,cipher->halg,cipher->suite-id,cipher->aead-limit,"
+            "qso-suite-gcm128,qso-aead-limit-gcm,qso-space-initial,qso-space-handshake,qso-space-1rtt")
+       (list "  (def SANSIO-CS-AES128-GCM " "  (def SANSIO-CS-AES256-GCM " "  (def SANSIO-CS-CHACHA20 "
+             "  (def SANSIO-SUITE-GCM " "  (def SANSIO-SUITE-CHACHA "
+             "  (def SANSIO-LIMIT-GCM " "  (def SANSIO-LIMIT-CHACHA "
+             "  (def SANSIO-STAGE-CH-SENT " "  (def SANSIO-STAGE-SH-DONE " "  (def SANSIO-STAGE-EE-DONE "
+             "  (def SANSIO-STAGE-CERT-DONE " "  (def SANSIO-STAGE-CV-DONE " "  (def SANSIO-STAGE-READY "
+             "  (def SANSIO-STAGE-HRR-SENT " "  (def SANSIO-STAGE-CR-DONE "
+             "  (def sansio-hrr-stage-ok-p " "  (def sansio-record-len-ok-p "
+             "  (def- MAX-PLAINTEXT " "  (def- MAX-CIPHERTEXT " "  (def- MAX-HS-FRAG "
+             "  (def- MAX-CERT-CHAIN-BYTES " "  (def- MAX-CLASSICAL-CERTS " "  (def- MAX-PQC-CERTS "
+             "  (def- GRP-X25519 " "  (def- GRP-X25519-MLKEM768 "
+             "  (def- ctag->cipher " "  (def- cipher->ctag " "  (def- cipher->halg "
+             "  (def- cipher->suite-id " "  (def- cipher->aead-limit "
+             "  (def QSO-SUITE-GCM128 " "  (def QSO-AEAD-LIMIT-GCM "
+             "  (def QSO-SPACE-INITIAL " "  (def QSO-SPACE-HANDSHAKE " "  (def QSO-SPACE-1RTT ")))
 
 ;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, shard-disjointness,
 ;; reactive PAL offsets, wasm32 staging row-cap guards, ALNR routing/move-ranges, SQL identifier filters, and

@@ -184,20 +184,20 @@
     (let ((full (cat "tls13 " label)))
       (cat (u16be out-len) (bytes-byte (len full)) full (bytes-byte (len ctx)) ctx)))
 
-  ;; XOR 12-byte base IV with 64-bit big-endian packet number pn (RFC 9001 Section 5.3).
+  ;; XOR 12-byte base IV with 64-bit big-endian packet number pn (RFC 9001 Section 5.3; affine !strbuf CT-verified).
   (def- pn-nonce ((iv str) (pn i64)) -> str
-    (let* ((sb (strbuf-new 12))
-           (sb (strbuf-push-byte! sb (byte iv 0)))
-           (sb (strbuf-push-byte! sb (byte iv 1)))
-           (sb (strbuf-push-byte! sb (byte iv 2)))
-           (sb (strbuf-push-byte! sb (byte iv 3)))
-           (sb (strbuf-push-byte! sb (fxxor (byte iv 4) (fxand (fxshr pn 56) 255))))
-           (sb (strbuf-push-byte! sb (fxxor (byte iv 5) (fxand (fxshr pn 48) 255))))
-           (sb (strbuf-push-byte! sb (fxxor (byte iv 6) (fxand (fxshr pn 40) 255))))
-           (sb (strbuf-push-byte! sb (fxxor (byte iv 7) (fxand (fxshr pn 32) 255))))
-           (sb (strbuf-push-byte! sb (fxxor (byte iv 8) (fxand (fxshr pn 24) 255))))
-           (sb (strbuf-push-byte! sb (fxxor (byte iv 9) (fxand (fxshr pn 16) 255))))
-           (sb (strbuf-push-byte! sb (fxxor (byte iv 10) (fxand (fxshr pn 8) 255)))))
+    (let* (((sb !strbuf) (strbuf-new 12))
+           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 0)))
+           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 1)))
+           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 2)))
+           ((sb !strbuf) (strbuf-push-byte! sb (byte iv 3)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 4) (fxand (fxshr pn 56) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 5) (fxand (fxshr pn 48) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 6) (fxand (fxshr pn 40) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 7) (fxand (fxshr pn 32) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 8) (fxand (fxshr pn 24) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 9) (fxand (fxshr pn 16) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte iv 10) (fxand (fxshr pn 8) 255)))))
       (strbuf-to-str (strbuf-push-byte! sb (fxxor (byte iv 11) (fxand pn 255))))))
 
   ;; ---------------------------------------------------------------------------
