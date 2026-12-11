@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 210 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 248 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_digits_p/3, xa_air_rt_s_sar_of_len_p/2, xa_air_rt_s_sar_atoms_for/3, xa_air_rt_s_elim_one/2, xa_air_rt_s_elim_ones/2, xa_air_rt_s_elim_mmio_align/2, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_sar_atom/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_pow2_shift/1, xa_air_rt_s_scale_expr/2, xa_air_rt_s_sar_margin/4, xa_air_rt_s_sar_bounds_loop/7, xa_air_rt_s_sar_add_bounds/3, xa_air_rt_s_sar_bounds/3, xa_air_rt_s_disp_safe_p/3, xa_air_rt_s_scaled_inbounds_p/5, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_eq_root/8, xa_air_rt_s_split_base_off/5, xa_air_rt_s_mem_sym/1, xa_air_rt_s_vmax/1, xa_air_rt_s_val_atom_in_range_p/4, xa_air_rt_s_val_range_loop/3, xa_air_rt_s_val_in_range_p/5, xa_air_rt_s_emit_elided_load/7, xa_air_rt_s_emit_elided_store/9, xa_air_rt_s_add_mmio_align/4, xa_air_rt_s_mmio_aligned_p/4, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read_loop/4, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_atomic_form/3, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_lens_test_loop/2, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_parse_def_attrs/1, xa_air_rt_s_check_def_attrs/2, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1, xa_air_rt_s_fold_cond/3, xa_air_rt_s_fold_or_loop/4, xa_air_rt_s_emit_if_fused/4, xa_air_rt_s_has_continue_p/1, xa_air_rt_s_sym_eq_p/3, xa_air_rt_s_try_invert_versioned/6, xa_air_rt_s_emit_versioned/6, xa_air_rt_s_isa_expr_p/1, xa_air_rt_s_isa_stmt_p/1, xa_air_rt_s_isa_mv_p/1, xa_air_rt_s_expand_isa_expr/3, xa_air_rt_s_expand_isa_stmt/3, xa_air_rt_s_expand_let_mv/4]).
+-export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_digits_p/3, xa_air_rt_s_sar_of_len_p/2, xa_air_rt_s_sar_atoms_for/3, xa_air_rt_s_elim_one/2, xa_air_rt_s_elim_ones/2, xa_air_rt_s_elim_mmio_align/2, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_sar_atom/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_pow2_shift/1, xa_air_rt_s_scale_expr/2, xa_air_rt_s_sar_margin/4, xa_air_rt_s_sar_bounds_loop/7, xa_air_rt_s_sar_add_bounds/3, xa_air_rt_s_sar_bounds/3, xa_air_rt_s_disp_safe_p/3, xa_air_rt_s_scaled_inbounds_p/5, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_eq_root/8, xa_air_rt_s_split_base_off/5, xa_air_rt_s_mem_sym/1, xa_air_rt_s_vmax/1, xa_air_rt_s_val_atom_in_range_p/4, xa_air_rt_s_val_range_loop/3, xa_air_rt_s_val_in_range_p/5, xa_air_rt_s_emit_elided_load/7, xa_air_rt_s_emit_elided_store/9, xa_air_rt_s_add_mmio_align/4, xa_air_rt_s_mmio_aligned_p/4, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read_loop/4, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/6, xa_air_rt_s_atomic_form/3, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_parse_def_attrs/1, xa_air_rt_s_check_def_attrs/2, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1, xa_air_rt_s_fold_cond/3, xa_air_rt_s_fold_or_loop/4, xa_air_rt_s_emit_if_fused/4, xa_air_rt_s_has_continue_p/1, xa_air_rt_s_sym_eq_p/3, xa_air_rt_s_try_invert_versioned/6, xa_air_rt_s_emit_versioned/6, xa_air_rt_s_isa_expr_p/1, xa_air_rt_s_isa_stmt_p/1, xa_air_rt_s_isa_mv_p/1, xa_air_rt_s_expand_isa_expr/3, xa_air_rt_s_expand_isa_stmt/3, xa_air_rt_s_expand_let_mv/4]).
 
 %% Returns true if form x is a proper list of exact length n.
 xa_air_rt_s_form_p(X, N) ->
@@ -681,9 +681,43 @@ xa_air_rt_s_rel_binds(Bs, Rel, Changed) ->
         end
     end.
 
+%% Returns `(list v)` if `while` form `f` has a constant-bound `(while (<|<= v HI) ... (set! v (+ v STEP)))` shape.
+% local
+xa_air_rt_s_const_loop_var(F) ->
+    C = al_nth(1, F),
+    Body = al_cdr(al_cdr(F)),
+    case (al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+        ((al_car(C) =:= '<') orelse (al_car(C) =:= '<=')) andalso
+        is_atom(al_nth(1, C)) andalso
+        (is_list(Body) andalso Body =/= []) andalso
+        al_pairp(al_cdr(Body)) andalso
+        al_truthy(begin
+            Hi = al_nth(2, C),
+            ((is_number(Hi) andalso (not is_float(Hi))) orelse
+                ((is_list(Hi) andalso Hi =/= []) andalso
+                    ((al_car(Hi) =:= sizeof) orelse (al_car(Hi) =:= offsetof))))
+        end)) of
+        true ->
+            V = al_nth(1, C),
+            Last = al_cdr(xa_air_rt_s_split_last(Body, nil)),
+            case (al_truthy(xa_air_rt_s_form_p(Last, 3)) andalso
+                (al_car(Last) =:= 'set!') andalso
+                (al_nth(1, Last) =:= V) andalso
+                al_truthy(xa_air_rt_s_form_p(al_nth(2, Last), 3)) andalso
+                (al_car(al_nth(2, Last)) =:= '+') andalso
+                (al_nth(1, al_nth(2, Last)) =:= V) andalso
+                is_number(al_nth(2, al_nth(2, Last))) andalso
+                (not is_float(al_nth(2, al_nth(2, Last)))) andalso
+                (al_nth(2, al_nth(2, Last)) >= 1)) of
+                true -> [V];
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% One relevance pass over a worklist of source forms: index operands of slice/field loads and stores are relevant;
 %% relevance flows both ways across assignments and bindings and to every symbol of a comparison that mentions a
-%% relevant one. Returns (changed . rel).
+%% relevant one, plus counters of constant-bound loops eligible for unrolling. Returns (changed . rel).
 xa_air_rt_s_rel_pass(Stk, Rel, Changed) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> al_cons(Changed, Rel);
@@ -727,14 +761,21 @@ xa_air_rt_s_rel_pass(Stk, Rel, Changed) ->
                                 true -> xa_air_rt_s_rel_flow(al_nth(1, F), al_nth(2, F), Rel, Changed);
                                 false -> case (((Op =:= 'let') orelse (Op =:= 'let*')) andalso (N >= 2)) of
                                     true -> xa_air_rt_s_rel_binds(al_nth(1, F), Rel, Changed);
-                                    false -> case ((N =:= 3) andalso
-                                        al_truthy(xa_air_rt_in_list_p(Op, ['<', '<=', '>', '>=', '=', '!=', 'u<', 'u<=', 'u>', 'u>=']))) of
-                                        true -> Xs = xa_air_rt_s_flow_syms(al_cdr(F), nil),
-                                        case al_truthy(xa_air_rt_s_rel_any_p(Xs, Rel)) of
-                                            true -> xa_air_rt_s_rel_add(Xs, Rel, Changed);
-                                            false -> al_cons(Changed, Rel)
+                                    false -> case ((Op =:= while) andalso (N >= 3)) of
+                                        true -> Cv = xa_air_rt_s_const_loop_var(F),
+                                        case (Cv =:= nil orelse Cv =:= []) of
+                                            true -> al_cons(Changed, Rel);
+                                            false -> xa_air_rt_s_rel_add(Cv, Rel, Changed)
                                         end;
-                                        false -> al_cons(Changed, Rel)
+                                        false -> case ((N =:= 3) andalso
+                                            al_truthy(xa_air_rt_in_list_p(Op, ['<', '<=', '>', '>=', '=', '!=', 'u<', 'u<=', 'u>', 'u>=']))) of
+                                            true -> Xs = xa_air_rt_s_flow_syms(al_cdr(F), nil),
+                                            case al_truthy(xa_air_rt_s_rel_any_p(Xs, Rel)) of
+                                                true -> xa_air_rt_s_rel_add(Xs, Rel, Changed);
+                                                false -> al_cons(Changed, Rel)
+                                            end;
+                                            false -> al_cons(Changed, Rel)
+                                        end
                                     end
                                 end
                             end
@@ -1023,10 +1064,8 @@ xa_air_rt_s_cmp_facts_lin(Op, A, B, Pol, Env, Fs) ->
                     end,
                     case (al_truthy(Pol) andalso al_truthy(xa_air_rt_s_nonneg_p(Fs_1, Lb))) of
                         true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, Z, La, 0), La, Lb, Strict);
-                        false -> case ((not al_truthy(Pol)) andalso
-                            al_truthy(xa_air_rt_s_nonneg_p(Fs_1, La)) andalso
-                            al_truthy(xa_air_rt_s_nonneg_p(Fs_1, Lb))) of
-                            true -> xa_air_rt_s_fact_lin(Fs_1, Lb, La, (-1 - Strict));
+                        false -> case ((not al_truthy(Pol)) andalso al_truthy(xa_air_rt_s_nonneg_p(Fs_1, La))) of
+                            true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, Z, Lb, 0), Lb, La, (-1 - Strict));
                             false -> Fs_1
                         end
                     end;
@@ -1657,7 +1696,21 @@ end);
                                                                             true -> C = xa_air_rt_s_expr(al_nth(1, X), bool, Env, Fs),
                                                                             A = xa_air_rt_s_expr(al_nth(2, X), i64, Env, xa_air_rt_s_cond_facts(al_nth(1, X), true, Env, Fs)),
                                                                             B = xa_air_rt_s_expr(al_nth(3, X), i64, Env, xa_air_rt_s_cond_facts(al_nth(1, X), nil, Env, Fs)),
-                                                                            al_cons(i64, xa_air_rt_s_if_value(C, A, B));
+                                                                            al_cons(i64, case ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+    al_truthy(xa_air_rt_s_bl_cond_p(al_nth(1, X), Env)) andalso
+    ((al_truthy(xa_air_rt_s_form_p(al_nth(2, X), 3)) andalso
+            (al_car(al_nth(2, X)) =:= '-') andalso
+            (al_nth(1, al_nth(2, X)) =:= 0) andalso
+            is_atom(al_nth(3, X)) andalso
+            (al_nth(2, al_nth(2, X)) =:= al_nth(3, X))) orelse
+        (al_truthy(xa_air_rt_s_form_p(al_nth(3, X), 3)) andalso
+            (al_car(al_nth(3, X)) =:= '-') andalso
+            (al_nth(1, al_nth(3, X)) =:= 0) andalso
+            is_atom(al_nth(2, X)) andalso
+            (al_nth(2, al_nth(3, X)) =:= al_nth(2, X))))) of
+    true -> [select, C, A, B];
+    false -> xa_air_rt_s_if_value(C, A, B)
+end);
                                                                             false -> case (((Op =:= 'and') orelse (Op =:= 'or')) andalso (xa_list_len(X) >= 2)) of
                                                                                 true -> [bool | al_cons(Op, xa_air_rt_s_bool_args(al_cdr(X), (Op =:= 'and'), Env, Fs, nil))];
                                                                                 false -> case ((Op =:= 'not') andalso al_truthy(xa_air_rt_s_form_p(X, 2))) of
@@ -2321,10 +2374,78 @@ xa_air_rt_s_arm(X, Env, Fs, Brk) ->
     R = xa_air_rt_s_stmts([X], Env, Fs, Brk, nil, nil),
     [al_car(al_nth(0, R)), al_nth(1, R), al_nth(2, R), al_nth(3, R)].
 
+%% Returns `(i-sym k bound-form bound-atom)` when `c` is `(<=|< (+ i K) bound)` (or `(+ K i)`) with `1 <= K <= 4096`
+%% and loop-invariant `i64` `bound` (local symbol or `(len s)`), else `nil`.
+% local
+xa_air_rt_s_match_add_cmp(C, Env, Assigned) ->
+    case (not (al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+        ((al_car(C) =:= '<=') orelse (al_car(C) =:= '<')) andalso
+        al_truthy(xa_air_rt_s_form_p(al_nth(1, C), 3)) andalso
+        (al_car(al_nth(1, C)) =:= '+'))) of
+        true -> nil;
+        false ->
+            Lhs = al_nth(1, C),
+            Rhs = al_nth(2, C),
+            A = al_nth(1, Lhs),
+            B = al_nth(2, Lhs),
+            Ik = case (is_atom(A) andalso
+                (xa_air_rt_s_binding(A, Env) =:= i64) andalso
+                is_number(B) andalso
+                (not is_float(B)) andalso
+                (B >= 1) andalso
+                (B =< 4096)) of
+                true -> al_cons(A, B);
+                false -> case (is_atom(B) andalso
+                    (xa_air_rt_s_binding(B, Env) =:= i64) andalso
+                    is_number(A) andalso
+                    (not is_float(A)) andalso
+                    (A >= 1) andalso
+                    (A =< 4096)) of
+                    true -> al_cons(B, A);
+                    false -> nil
+                end
+            end,
+            case (Ik =:= nil orelse Ik =:= []) of
+                true -> nil;
+                false ->
+                    Bat = case (is_atom(Rhs) andalso
+                        (xa_air_rt_s_binding(Rhs, Env) =:= i64) andalso
+                        (not al_truthy(xa_air_rt_in_list_p(al_str(Rhs), Assigned)))) of
+                        true -> al_str(Rhs);
+                        false -> case (al_truthy(xa_air_rt_s_form_p(Rhs, 2)) andalso
+                            (al_car(Rhs) =:= len) andalso
+                            is_atom(al_nth(1, Rhs))) of
+                            true -> E = xa_sb_get(al_str(al_nth(1, Rhs)), Env),
+                            case ((not (E =:= nil orelse E =:= [])) andalso al_pairp(al_cdr(E))) of
+                                true -> al_str(al_nth(1, al_cdr(E)));
+                                false -> nil
+                            end;
+                            false -> nil
+                        end
+                    end,
+                    case (Bat =:= nil orelse Bat =:= []) of
+                        true -> nil;
+                        false -> [al_car(Ik), al_cdr(Ik), Rhs, Bat]
+                    end
+            end
+    end.
+
+%% Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
+% local
+xa_air_rt_s_rewrite_add_cmp(C, Env, Fs, Assigned) ->
+    M = xa_air_rt_s_match_add_cmp(C, Env, Assigned),
+    case ((not (M =:= nil orelse M =:= [])) andalso
+        al_truthy(xa_air_rt_s_room_p(Fs, al_str(al_nth(0, M)), al_nth(1, M))) andalso
+        al_truthy(xa_air_rt_s_room_p(Fs, al_nth(3, M), (0 - al_nth(1, M))))) of
+        true -> [al_car(C), al_nth(0, M), ['-', al_nth(2, M), al_nth(1, M)]];
+        false -> C
+    end.
+
 %% Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-xa_air_rt_s_while_fix(X, Env, Base, Cands, Brk) ->
+xa_air_rt_s_while_fix(X, Env, Base, Cands, Brk, Assigned) ->
     Head = xa_air_rt_s_fact_add_all(Base, Cands),
-    C = xa_air_rt_s_expr(xa_air_rt_s_fold_and(al_nth(1, X), Env, Head), bool, Env, Head),
+    C0 = xa_air_rt_s_rewrite_add_cmp(xa_air_rt_s_fold_and(al_nth(1, X), Env, Head), Env, Head, Assigned),
+    C = xa_air_rt_s_expr(C0, bool, Env, Head),
     R = xa_air_rt_s_stmts(
         al_cdr(al_cdr(X)),
         Env,
@@ -2338,7 +2459,7 @@ xa_air_rt_s_while_fix(X, Env, Base, Cands, Brk) ->
         false -> xa_air_rt_s_provable(al_nth(1, R), Cands, nil)
     end,
     case (xa_list_len(Kept) < xa_list_len(Cands)) of
-        true -> xa_air_rt_s_while_fix(X, Env, Base, Kept, Brk);
+        true -> xa_air_rt_s_while_fix(X, Env, Base, Kept, Brk, Assigned);
         false ->
             [
                 [while | al_cons(C, al_nth(0, R))],
@@ -2782,29 +2903,49 @@ xa_air_rt_s_bl_bits_args(Xs, Pol, Env, Fs, Acc) ->
             )
     end.
 
-%% Branch-free `(if c a b)` for integer literals a/b with one of them 0 and the other 1 or a power of two, when c is
-%% eager (xa-air-rt-s-bl-cond-p); nil otherwise.
+%% Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
 xa_air_rt_s_bl_if(C, A, B, Env, Fs) ->
-    case (not (al_truthy(xa_air_rt_s_i64_lit_p(A)) andalso
-        al_truthy(xa_air_rt_s_i64_lit_p(B)) andalso
-        ((A == 0) orelse (B == 0)) andalso
-        (not (A == B)) andalso
-        al_truthy(xa_air_rt_s_bl_cond_p(C, Env)))) of
+    case (not al_truthy(xa_air_rt_s_bl_cond_p(C, Env))) of
         true -> nil;
-        false ->
-            Pol = (not (A == 0)),
-            Bit = case al_truthy(Pol) of
-                true -> A;
-                false -> B
-            end,
-            K = xa_air_opt_u64_pow2_exp(xa_air_opt_u64_wrap(Bit)),
-            case (Bit == 1) of
-                true -> xa_air_rt_s_bl_bits(C, Pol, Env, Fs);
-                false -> case (K >= 0) of
-                    true -> [shl, xa_air_rt_s_bl_bits(C, Pol, Env, Fs), K];
-                    false -> nil
+        false -> case ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+            (A =:= -1) andalso
+            al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+            (al_car(C) =:= '<') andalso
+            al_truthy(xa_air_rt_s_form_p(B, 4)) andalso
+            (al_car(B) =:= 'if') andalso
+            (al_nth(2, B) =:= 1) andalso
+            (al_nth(3, B) =:= 0) andalso
+            al_truthy(xa_air_rt_s_form_p(al_nth(1, B), 3)) andalso
+            (al_car(al_nth(1, B)) =:= '>') andalso
+            (al_nth(1, C) =:= al_nth(1, al_nth(1, B))) andalso
+            (al_nth(2, C) =:= al_nth(2, al_nth(1, B)))) of
+            true -> ['-', xa_air_rt_s_bl_bits(al_nth(1, B), true, Env, Fs), xa_air_rt_s_bl_bits(C, true, Env, Fs)];
+            false -> case (not (al_truthy(xa_air_rt_s_i64_lit_p(A)) andalso
+                al_truthy(xa_air_rt_s_i64_lit_p(B)) andalso
+                (not (A == B)))) of
+                true -> nil;
+                false -> case ((A == 0) orelse (B == 0)) of
+                    true -> Pol = (not (A == 0)),
+                    Bit = case al_truthy(Pol) of
+                        true -> A;
+                        false -> B
+                    end,
+                    K = xa_air_opt_u64_pow2_exp(xa_air_opt_u64_wrap(Bit)),
+                    case (Bit == 1) of
+                        true -> xa_air_rt_s_bl_bits(C, Pol, Env, Fs);
+                        false -> case (K >= 0) of
+                            true -> [shl, xa_air_rt_s_bl_bits(C, Pol, Env, Fs), K];
+                            false -> nil
+                        end
+                    end;
+                    false -> case ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+                        (((A == -1) andalso (B == 1)) orelse ((A == 1) andalso (B == -1)))) of
+                        true -> ['-', [shl, xa_air_rt_s_bl_bits(C, (A == 1), Env, Fs), 1], 1];
+                        false -> nil
+                    end
                 end
             end
+        end
     end.
 
 %% Rewrites `(if c (return a))` followed by `(return b)`, for integer literals a/b, into `(return (if c a b))`, which
@@ -2913,7 +3054,27 @@ xa_air_rt_s_guard_count(Stk, K) ->
         end
     end.
 
-%% Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove nonnegative.
+%% True when `sym` is proven equal to any symbol in `xs` under bounds facts `fs`.
+% local
+xa_air_rt_s_sym_eq_any_p(Sym, Xs, Fs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_rt_s_sym_eq_p(Sym, al_car(Xs), Fs)) of
+            true -> true;
+            false -> xa_air_rt_s_sym_eq_any_p(Sym, al_cdr(Xs), Fs)
+        end
+    end.
+
+%% True when atom `nm` is already proven to lie in `[0, 2^62 - 1]` under `fs`.
+% local
+xa_air_rt_s_len_in_range_p(Fs, Nm) ->
+    case al_truthy(xa_air_rt_s_prove(Fs, xa_air_rt_s_zero(), Nm, 0)) of
+        true ->
+            xa_air_rt_s_prove(Fs, Nm, xa_air_rt_s_zero(), 4611686018427387903);
+        false -> nil
+    end.
+
+%% Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
 xa_air_rt_s_loop_lens(Syms, Env, Fs, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Acc;
@@ -2928,38 +3089,161 @@ xa_air_rt_s_loop_lens(Syms, Env, Fs, Acc) ->
                 Env,
                 Fs,
                 case ((Ln =:= nil orelse Ln =:= []) orelse
-                    al_truthy(xa_air_rt_in_list_p(Ln, Acc)) orelse
-                    al_truthy(xa_air_rt_s_prove(Fs, xa_air_rt_s_zero(), al_str(Ln), 0))) of
+                    al_truthy(xa_air_rt_s_sym_eq_any_p(Ln, Acc, Fs)) orelse
+                    al_truthy(xa_air_rt_s_len_in_range_p(Fs, al_str(Ln)))) of
                     true -> Acc;
                     false -> al_cons(Ln, Acc)
                 end
             )
     end.
 
-%% Adds `len >= 0` for every length atom in lens to fs.
+%% Also appends loop-invariant `bound` symbol of `(<=|< (+ i K) bound)` to `lens` when not proven in `[0, 2^62 - 1]`.
+% local
+xa_air_rt_s_add_cond_bound(C, Env, Fs, Assigned, Lens) ->
+    M = xa_air_rt_s_match_add_cmp(C, Env, Assigned),
+    case ((not (M =:= nil orelse M =:= [])) andalso
+        is_atom(al_nth(2, M)) andalso
+        (not al_truthy(xa_air_rt_s_sym_eq_any_p(al_nth(2, M), Lens, Fs))) andalso
+        (not al_truthy(xa_air_rt_s_len_in_range_p(Fs, al_nth(3, M))))) of
+        true -> al_cons(al_nth(2, M), Lens);
+        false -> Lens
+    end.
+
+%% Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`.
 xa_air_rt_s_nonneg_lens(Lens, Fs) ->
     case (Lens =:= nil orelse Lens =:= []) of
         true -> Fs;
         false ->
-            xa_air_rt_s_nonneg_lens(
-                al_cdr(Lens),
-                xa_air_rt_s_fact_add(Fs, xa_air_rt_s_zero(), al_str(al_car(Lens)), 0)
+            Nm = al_str(al_car(Lens)),
+            Z = xa_air_rt_s_zero(),
+            Fs1 = xa_air_rt_s_fact_add(Fs, Z, Nm, 0),
+            Fs2 = xa_air_rt_s_fact_add(Fs1, Nm, Z, 4611686018427387903),
+            xa_air_rt_s_nonneg_lens(al_cdr(Lens), Fs2)
+    end.
+
+%% Folds a non-empty symbol list into nested routine-DSL bitwise `(or ...)` expressions.
+% local
+xa_air_rt_s_or_syms(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xa_air_rt_s_or_syms(al_cdr(Xs), ['or', Acc, al_car(Xs)])
+    end.
+
+%% Routine-DSL test that some symbol in `lens` lies outside `[0, 2^62 - 1]` (`(!= (shr (or l1 ...) 62) 0)`).
+xa_air_rt_s_lens_test(Lens) ->
+    ['!=', [shr, xa_air_rt_s_or_syms(al_cdr(Lens), al_car(Lens)), 62], 0].
+
+%% True when `rhs` is `(+ v step)` or `(+ step v)` matching `k` (`k == 0` accepts any literal `1..4096`; `k > 0` requires exact `k`).
+% local
+xa_air_rt_s_step_rhs_p(V, Rhs, K) ->
+    case al_truthy(xa_air_rt_s_form_p(Rhs, 3)) of
+        true ->
+            case (al_car(Rhs) =:= '+') of
+                true ->
+                    begin
+                        C = case (al_nth(1, Rhs) =:= V) of
+                            true -> al_nth(2, Rhs);
+                            false -> case (al_nth(2, Rhs) =:= V) of
+                                true -> al_nth(1, Rhs);
+                                false -> nil
+                            end
+                        end,
+                        case is_number(C) of
+                            true ->
+                                case (not is_float(C)) of
+                                    true ->
+                                        case (K =:= 0) of
+                                            true -> ((C >= 1) andalso (C =< 4096));
+                                            false -> (C =:= K)
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Worklist check: returns `t` when `v` has >= 1 `set!` in `stk` and every `set!` matches `xa-air-rt-s-step-rhs-p` with `k`.
+% local
+xa_air_rt_s_step_walk(Stk, V, K, Seen) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Seen;
+        false -> case (not al_pairp(al_car(Stk))) of
+            true -> xa_air_rt_s_step_walk(al_cdr(Stk), V, K, Seen);
+            false -> F = al_car(Stk),
+            case ((al_car(F) =:= 'set!') andalso al_pairp(al_cdr(F)) andalso (al_nth(1, F) =:= V)) of
+                true -> case (al_truthy(xa_air_rt_s_form_p(F, 3)) andalso
+                    al_truthy(xa_air_rt_s_step_rhs_p(V, al_nth(2, F), K))) of
+                    true -> xa_air_rt_s_step_walk(al_cdr(Stk), V, K, true);
+                    false -> nil
+                end;
+                false -> case (((al_car(F) =:= 'let') orelse (al_car(F) =:= 'let*')) andalso
+                    al_pairp(al_cdr(F)) andalso
+                    al_truthy(xa_air_rt_s_binds_sym_p(al_nth(1, F), V))) of
+                    true -> nil;
+                    false -> xa_air_rt_s_step_walk([al_car(F) | al_cons(al_cdr(F), al_cdr(Stk))], V, K, Seen)
+                end
+            end
+        end
+    end.
+
+%% Collects relevant monotonically-incremented `i64` IVs in `assigned` not yet proven `>= 0` in `fs`.
+% local
+xa_air_rt_s_mono_ivs(Assigned, Body, Env, Fs, Acc) ->
+    case (Assigned =:= nil orelse Assigned =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nm = al_car(Assigned),
+            Sym = al_sym(Nm),
+            E = xa_sb_get(Nm, Env),
+            Ok = case (not (E =:= nil orelse E =:= [])) of
+                true ->
+                    case (al_cdr(E) =:= i64) of
+                        true ->
+                            case al_truthy(xa_air_rt_s_rel_p(Nm, Env)) of
+                                true ->
+                                    case (not al_truthy(xa_air_rt_s_prove(Fs, xa_air_rt_s_zero(), Nm, 0))) of
+                                        true ->
+                                            xa_air_rt_s_step_walk(Body, Sym, 0, nil);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_air_rt_s_mono_ivs(
+                al_cdr(Assigned),
+                Body,
+                Env,
+                Fs,
+                case al_truthy(Ok) of
+                    true -> al_cons(Sym, Acc);
+                    false -> Acc
+                end
             )
     end.
 
-%% Routine-DSL test that some length in lens is negative (the slow copy's branch, so the fast copy falls through).
-xa_air_rt_s_lens_test(Lens) ->
-    case al_null(al_cdr(Lens)) of
-        true -> ['<', al_car(Lens), 0];
-        false -> al_cons('or', xa_air_rt_s_lens_test_loop(Lens, nil))
+%% Adds `0 <= v` for each IV symbol in `ivs` to `fs`.
+% local
+xa_air_rt_s_nonneg_ivs(Ivs, Fs) ->
+    case (Ivs =:= nil orelse Ivs =:= []) of
+        true -> Fs;
+        false ->
+            xa_air_rt_s_nonneg_ivs(
+                al_cdr(Ivs),
+                xa_air_rt_s_fact_add(Fs, xa_air_rt_s_zero(), al_str(al_car(Ivs)), 0)
+            )
     end.
 
-%% Collects `(< len 0)` for each length in lens.
-xa_air_rt_s_lens_test_loop(Lens, Acc) ->
-    case (Lens =:= nil orelse Lens =:= []) of
-        true -> lists:reverse(Acc);
-        false -> xa_air_rt_s_lens_test_loop(al_cdr(Lens), al_cons(['<', al_car(Lens), 0], Acc))
-    end.
+%% Routine-DSL test that some IV in `ivs` is negative (`(< (or v1 ...) 0)`).
+% local
+xa_air_rt_s_ivs_test(Ivs) ->
+    ['<', xa_air_rt_s_or_syms(al_cdr(Ivs), al_car(Ivs)), 0].
 
 %% True when x is an integer literal or a symbol the loop never assigns (names in assigned).
 xa_air_rt_s_inv_atom_p(X, Assigned) ->
@@ -3326,6 +3610,184 @@ xa_air_rt_s_pop_n(Vals, N, Acc) ->
         false -> xa_air_rt_s_pop_n(al_cdr(Vals), al_wrap((N - 1)), al_cons(al_car(Vals), Acc))
     end.
 
+%% Computes `f^n(u)` over GF(2) where `f(x) = (x >> 1) ^ (if (x & 1) == 1 then c else 0)` for non-negative `u, c`.
+% local
+% -spec xa_air_rt_s_gf2_pow(any(), any(), integer()) -> any().
+xa_air_rt_s_gf2_pow(U, C, N) ->
+    case (N =< 0) of
+        true -> U;
+        false ->
+            Odd = (al_mod(U, 2) == 1),
+            H = al_div(U, 2),
+            xa_air_rt_s_gf2_pow(
+                case al_truthy(Odd) of
+                    true -> (H bxor C);
+                    false -> H
+                end,
+                C,
+                al_wrap((N - 1))
+            )
+    end.
+
+%% Builds the list of bit-masked GF(2) terms `(bit-and (sar (shl acc (63 - b)) 63) f^n(2^b))` for `b = 0..n-1`.
+% local
+% -spec xa_air_rt_s_gf2_terms(any(), any(), integer(), integer(), any()) -> any().
+xa_air_rt_s_gf2_terms(Acc, C, B, N, Out) ->
+    case (B >= N) of
+        true -> lists:reverse(Out);
+        false ->
+            Mb = xa_air_rt_s_gf2_pow(xa_air_opt_pow2_val(B, 1), C, N),
+            Term = case (Mb == 0) of
+                true -> nil;
+                false -> ['bit-and', [sar, [shl, Acc, al_wrap((63 - B))], 63], Mb]
+            end,
+            xa_air_rt_s_gf2_terms(
+                Acc,
+                C,
+                al_wrap((B + 1)),
+                N,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> Out;
+                    false -> al_cons(Term, Out)
+                end
+            )
+    end.
+
+%% Folds expression list `xs` into a left-associative `bit-xor` chain onto `acc`.
+% local
+xa_air_rt_s_xor_chain(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xa_air_rt_s_xor_chain(al_cdr(Xs), ['bit-xor', Acc, al_car(Xs)])
+    end.
+
+%% Splits `xs` into alternating even/odd lists `(evens . odds)` for low-register 2-accumulator XOR reduction.
+% local
+xa_air_rt_s_split_eo(Xs, Ev, Od) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Ev), lists:reverse(Od));
+        false -> case al_null(al_cdr(Xs)) of
+            true -> al_cons(lists:reverse(al_cons(al_car(Xs), Ev)), lists:reverse(Od));
+            false -> xa_air_rt_s_split_eo(al_cdr(al_cdr(Xs)), al_cons(al_car(Xs), Ev), al_cons(al_nth(1, Xs), Od))
+        end
+    end.
+
+%% Reduces `xs` into a 2-accumulator `bit-xor` tree (halves serial depth while keeping at most 2 live temps).
+% local
+xa_air_rt_s_xor_tree(Xs) ->
+    Sp = xa_air_rt_s_split_eo(Xs, nil, nil),
+    Ev = al_car(Sp),
+    Od = al_cdr(Sp),
+    case (Od =:= nil orelse Od =:= []) of
+        true -> xa_air_rt_s_xor_chain(al_cdr(Ev), al_car(Ev));
+        false ->
+            [
+                'bit-xor',
+                xa_air_rt_s_xor_chain(al_cdr(Ev), al_car(Ev)),
+                xa_air_rt_s_xor_chain(al_cdr(Od), al_car(Od))
+            ]
+    end.
+
+%% True when `e` matches `(- 0 (bit-and acc 1))` or `(- 0 (bit-and 1 acc))`.
+% local
+xa_air_rt_s_bit0_mask_p(E, Acc) ->
+    case al_truthy(xa_air_rt_s_form_p(E, 3)) of
+        true ->
+            case (al_car(E) =:= '-') of
+                true ->
+                    case (al_nth(1, E) =:= 0) of
+                        true ->
+                            case al_truthy(xa_air_rt_s_form_p(al_nth(2, E), 3)) of
+                                true ->
+                                    ((al_car(al_nth(2, E)) =:= 'bit-and') andalso
+                                        (((al_nth(1, al_nth(2, E)) =:= Acc) andalso (al_nth(2, al_nth(2, E)) =:= 1)) orelse
+                                            ((al_nth(1, al_nth(2, E)) =:= 1) andalso (al_nth(2, al_nth(2, E)) =:= Acc))));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Matches `(bit-and C (- 0 (bit-and acc 1)))` (either operand order) for non-negative constant `C < 2^60`; returns `C` or `nil`.
+% local
+xa_air_rt_s_lfsr_poly(E, Acc) ->
+    case (not (al_truthy(xa_air_rt_s_form_p(E, 3)) andalso (al_car(E) =:= 'bit-and'))) of
+        true -> nil;
+        false ->
+            A = al_nth(1, E),
+            B = al_nth(2, E),
+            case (is_number(A) andalso
+                (not is_float(A)) andalso
+                (A >= 1) andalso
+                (A =< 1152921504606846975) andalso
+                al_truthy(xa_air_rt_s_bit0_mask_p(B, Acc))) of
+                true -> A;
+                false -> case (is_number(B) andalso
+                    (not is_float(B)) andalso
+                    (B >= 1) andalso
+                    (B =< 1152921504606846975) andalso
+                    al_truthy(xa_air_rt_s_bit0_mask_p(A, Acc))) of
+                    true -> B;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Matches a 1-bit shift-xor LFSR/CRC step `(set! acc (bit-xor (shr acc 1) (bit-and C (- 0 (bit-and acc 1)))))`
+%% (either `bit-xor` operand order) where `acc != v` and `1 <= C < 2^60`; returns `(acc . C)` or `nil`.
+% local
+xa_air_rt_s_match_lfsr(Prefix, V) ->
+    case ((Prefix =:= nil orelse Prefix =:= []) orelse (not al_null(al_cdr(Prefix)))) of
+        true -> nil;
+        false ->
+            S = al_car(Prefix),
+            case (not (al_truthy(xa_air_rt_s_form_p(S, 3)) andalso
+                (al_car(S) =:= 'set!') andalso
+                is_atom(al_nth(1, S)) andalso
+                (not (al_nth(1, S) =:= V)) andalso
+                al_truthy(xa_air_rt_s_form_p(al_nth(2, S), 3)) andalso
+                (al_car(al_nth(2, S)) =:= 'bit-xor'))) of
+                true -> nil;
+                false ->
+                    Acc = al_nth(1, S),
+                    X = al_nth(2, S),
+                    A = al_nth(1, X),
+                    B = al_nth(2, X),
+                    Sa = case al_truthy(xa_air_rt_s_form_p(A, 3)) of
+                        true ->
+                            ((al_car(A) =:= shr) andalso (al_nth(1, A) =:= Acc) andalso (al_nth(2, A) =:= 1));
+                        false -> nil
+                    end,
+                    Sb = case al_truthy(xa_air_rt_s_form_p(B, 3)) of
+                        true ->
+                            ((al_car(B) =:= shr) andalso (al_nth(1, B) =:= Acc) andalso (al_nth(2, B) =:= 1));
+                        false -> nil
+                    end,
+                    Poly = case al_truthy(Sa) of
+                        true -> xa_air_rt_s_lfsr_poly(B, Acc);
+                        false -> case al_truthy(Sb) of
+                            true -> xa_air_rt_s_lfsr_poly(A, Acc);
+                            false -> nil
+                        end
+                    end,
+                    case (Poly =:= nil orelse Poly =:= []) of
+                        true -> nil;
+                        false -> al_cons(Acc, Poly)
+                    end
+            end
+    end.
+
+%% Builds a single parallel GF(2) `n`-bit (`2 <= n <= 8`) linear-composed LFSR/CRC step followed by `(set! v endv)`.
+% local
+% -spec xa_air_rt_s_lfsr_unroll(any(), any(), integer(), any(), any()) -> any().
+xa_air_rt_s_lfsr_unroll(Acc, C, Ntrips, V, Endv) ->
+    Terms = al_cons([shr, Acc, Ntrips], xa_air_rt_s_gf2_terms(Acc, C, 0, Ntrips, nil)),
+    Step = ['set!', Acc, xa_air_rt_s_xor_tree(Terms)],
+    [Step, ['set!', V, Endv]].
+
 %% Builds the `N`-iteration unrolled statement list for `v = lo, lo+step, ..., lo+(n-1)*step` followed by `(set! v end)`.
 % local
 % -spec xa_air_rt_s_unroll_build(any(), any(), integer(), integer(), integer(), any()) -> any().
@@ -3413,7 +3875,11 @@ xa_air_rt_s_try_unroll_const(X, Env, Fs, Brk) ->
                         (not al_truthy(xa_air_rt_s_mentions_p([al_nth(2, C)], xa_air_rt_s_assigned(Body, nil)))) andalso
                         al_truthy(xa_air_rt_s_unroll_body_ok_p(Prefix, V, 80))) of
                         true ->
-                            Unrolled = xa_air_rt_s_unroll_build(Prefix, V, Lo, Step, Ntrips, nil),
+                            Lfsr = xa_air_rt_s_match_lfsr(Prefix, V),
+                            Unrolled = case (Lfsr =:= nil orelse Lfsr =:= []) of
+                                true -> xa_air_rt_s_unroll_build(Prefix, V, Lo, Step, Ntrips, nil);
+                                false -> xa_air_rt_s_lfsr_unroll(al_car(Lfsr), al_cdr(Lfsr), Ntrips, V, Endv)
+                            end,
                             R = xa_air_rt_s_stmts(Unrolled, Env, Fs, Brk, nil, nil),
                             [al_cons(progn, al_nth(0, R)), al_nth(1, R), al_nth(2, R), al_nth(3, R)];
                         false -> nil
@@ -3421,7 +3887,600 @@ xa_air_rt_s_try_unroll_const(X, Env, Fs, Brk) ->
             end
     end.
 
-%% Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths.
+%% True when expression worklist `stk` strictly evaluates a checked slice access at index `iv` with span >= `min-w`
+%% (never descending into short-circuit/conditional `if`/`and`/`or` subexpressions).
+% local
+xa_air_rt_s_expr_strict_hit_p(Stk, Iv, MinW, Env) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            E = al_car(Stk),
+            Rest = al_cdr(Stk),
+            Sp = xa_air_rt_s_read_span(E, Env),
+            case ((not (Sp =:= nil orelse Sp =:= [])) andalso
+                (al_nth(1, Sp) =:= Iv) andalso
+                (al_nth(2, Sp) >= MinW)) of
+                true -> true;
+                false -> case (not (Sp =:= nil orelse Sp =:= [])) of
+                    true -> xa_air_rt_s_expr_strict_hit_p(al_cons(al_nth(1, Sp), Rest), Iv, MinW, Env);
+                    false -> case ((is_list(E) andalso E =/= []) andalso al_truthy(xa_air_proper_list_p(E))) of
+                        true -> Op = al_car(E),
+                        N = xa_list_len(E),
+                        case ((N =:= 2) andalso al_truthy(xa_air_rt_s_unop_p(Op))) of
+                            true -> xa_air_rt_s_expr_strict_hit_p(al_cons(al_nth(1, E), Rest), Iv, MinW, Env);
+                            false -> case ((N =:= 3) andalso
+                                (al_truthy(xa_air_rt_s_binop_p(Op)) orelse al_truthy(xa_air_rt_s_shift_p(Op)))) of
+                                true -> xa_air_rt_s_expr_strict_hit_p([al_nth(1, E) | al_cons(al_nth(2, E), Rest)], Iv, MinW, Env);
+                                false -> xa_air_rt_s_expr_strict_hit_p(Rest, Iv, MinW, Env)
+                            end
+                        end;
+                        false -> xa_air_rt_s_expr_strict_hit_p(Rest, Iv, MinW, Env)
+                    end
+                end
+            end
+    end.
+
+%% True when expression worklist `wl` has <= `lim` nodes and uses ONLY the strict positive allowlist of pure
+%% side-effect-free Typed Alien-S operators (no calls, writes, MMIO, atomics, fences, or ISA intrinsics).
+% local
+% -spec xa_air_rt_s_ro_small_p(any(), integer()) -> any().
+xa_air_rt_s_ro_small_p(Wl, Lim) ->
+    case (Lim < 0) of
+        true -> nil;
+        false -> case (Wl =:= nil orelse Wl =:= []) of
+            true -> true;
+            false -> case (not al_pairp(al_car(Wl))) of
+                true -> xa_air_rt_s_ro_small_p(al_cdr(Wl), al_wrap((Lim - 1)));
+                false -> Hd = al_car(al_car(Wl)),
+                case (is_atom(Hd) andalso
+                    al_truthy(xa_air_rt_in_list_p(
+                        Hd,
+                        [
+                            '+',
+                            '-',
+                            '*',
+                            umulh,
+                            mulh,
+                            'bit-and',
+                            'bit-or',
+                            'bit-xor',
+                            shl,
+                            shr,
+                            sar,
+                            ctz,
+                            clz,
+                            popcnt,
+                            'popcnt-swar',
+                            bswap64,
+                            neg,
+                            'bit-not',
+                            '=',
+                            '!=',
+                            '<',
+                            '<=',
+                            '>',
+                            '>=',
+                            'u<',
+                            'u<=',
+                            'u>',
+                            'u>=',
+                            'and',
+                            'or',
+                            'not',
+                            'if',
+                            len,
+                            at,
+                            'at-unchecked',
+                            'load-u16',
+                            'load-u32',
+                            'load-u64',
+                            'field-get',
+                            sizeof,
+                            offsetof
+                        ]
+                    ))) of
+                    true -> xa_air_rt_s_ro_small_p(xa_append_fast(al_cdr(al_car(Wl)), al_cdr(Wl)), al_wrap((Lim - 1)));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when every `(name ty init)` binding in `bs` has a pure read-only `init` within `lim` nodes.
+% local
+% -spec xa_air_rt_s_ro_binds_p(any(), integer()) -> any().
+xa_air_rt_s_ro_binds_p(Bs, Lim) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> true;
+        false -> case ((is_list(Bs) andalso Bs =/= []) andalso
+            al_truthy(xa_air_rt_s_form_p(al_car(Bs), 3)) andalso
+            is_atom(al_car(al_car(Bs))) andalso
+            al_truthy(xa_air_rt_s_ro_small_p([al_nth(2, al_car(Bs))], Lim))) of
+            true -> xa_air_rt_s_ro_binds_p(al_cdr(Bs), Lim);
+            false -> nil
+        end
+    end.
+
+%% Checks `let`/`let*` binding initializers strictly for a checked access at `iv` (`span >= min-w`), stopping
+%% immediately if any initializer is not strictly pure or shadows `iv`. Returns `'hit`, `'stop`, or `'cont`.
+% local
+xa_air_rt_s_binds_strict_hit(Bs, Iv, MinW, Env) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> cont;
+        false -> case (al_truthy(xa_air_rt_s_form_p(al_car(Bs), 3)) andalso is_atom(al_car(al_car(Bs)))) of
+            true -> Init = al_nth(2, al_car(Bs)),
+            case (not al_truthy(xa_air_rt_s_ro_small_p([Init], 64))) of
+                true -> stop;
+                false -> case al_truthy(xa_air_rt_s_expr_strict_hit_p([Init], Iv, MinW, Env)) of
+                    true -> hit;
+                    false -> case (al_car(al_car(Bs)) =:= Iv) of
+                        true -> stop;
+                        false -> xa_air_rt_s_binds_strict_hit(al_cdr(Bs), Iv, MinW, Env)
+                    end
+                end
+            end;
+            false -> stop
+        end
+    end.
+
+%% True when statement list `xs` unconditionally evaluates a checked slice access at `iv` (`span >= min-w`)
+%% before any observable side effect (writes, calls, MMIO, atomics, ISA), control-flow branch/exit, or `iv` mutation.
+% local
+xa_air_rt_s_strict_access_p(Xs, Iv, MinW, Env) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false ->
+            S = al_car(Xs),
+            case (not ((is_list(S) andalso S =/= []) andalso al_truthy(xa_air_proper_list_p(S)))) of
+                true -> nil;
+                false ->
+                    Op = al_car(S),
+                    N = xa_list_len(S),
+                    case (((Op =:= 'let') orelse (Op =:= 'let*')) andalso (N >= 3)) of
+                        true -> Br = xa_air_rt_s_binds_strict_hit(al_nth(1, S), Iv, MinW, Env),
+                        case (Br =:= hit) of
+                            true -> true;
+                            false -> case (Br =:= stop) of
+                                true -> nil;
+                                false -> xa_air_rt_s_strict_access_p(al_cdr(al_cdr(S)), Iv, MinW, Env)
+                            end
+                        end;
+                        false -> case ((Op =:= 'set!') andalso (N =:= 3)) of
+                            true -> Rhs = al_nth(2, S),
+                            case (not al_truthy(xa_air_rt_s_ro_small_p([Rhs], 64))) of
+                                true -> nil;
+                                false -> case al_truthy(xa_air_rt_s_expr_strict_hit_p([Rhs], Iv, MinW, Env)) of
+                                    true -> true;
+                                    false -> case (al_nth(1, S) =:= Iv) of
+                                        true -> nil;
+                                        false -> xa_air_rt_s_strict_access_p(al_cdr(Xs), Iv, MinW, Env)
+                                    end
+                                end
+                            end;
+                            false -> case ((Op =:= 'if') andalso ((N =:= 3) orelse (N =:= 4))) of
+                                true -> case al_truthy(xa_air_rt_s_ro_small_p([al_nth(1, S)], 64)) of
+                                    true ->
+                                        xa_air_rt_s_expr_strict_hit_p([al_nth(1, S)], Iv, MinW, Env);
+                                    false -> nil
+                                end;
+                                false -> case ((Op =:= return) andalso (N =:= 2)) of
+                                    true -> case al_truthy(xa_air_rt_s_ro_small_p([al_nth(1, S)], 64)) of
+                                        true ->
+                                            xa_air_rt_s_expr_strict_hit_p([al_nth(1, S)], Iv, MinW, Env);
+                                        false -> nil
+                                    end;
+                                    false -> case (al_truthy(xa_air_rt_in_list_p(Op, ['put!', 'put-u16!', 'put-u32!', 'put-u64!'])) andalso
+                                        (N =:= 4)) of
+                                        true -> W = case (Op =:= 'put!') of
+                                            true -> 1;
+                                            false -> case (Op =:= 'put-u16!') of
+                                                true -> 2;
+                                                false -> case (Op =:= 'put-u32!') of
+                                                    true -> 4;
+                                                    false -> 8
+                                                end
+                                            end
+                                        end,
+                                        case al_truthy(xa_air_rt_s_ro_small_p([al_nth(2, S), al_nth(3, S)], 64)) of
+                                            true ->
+                                                case ((al_nth(2, S) =:= Iv) andalso (W >= MinW)) of
+                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                    _ ->
+                                                        xa_air_rt_s_expr_strict_hit_p([al_nth(2, S), al_nth(3, S)], Iv, MinW, Env)
+                                                end;
+                                            false -> nil
+                                        end;
+                                        false -> case (Op =:= progn) of
+                                            true -> xa_air_rt_s_strict_access_p(xa_append_fast(al_cdr(S), al_cdr(Xs)), Iv, MinW, Env);
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Shared 2x stride-`2*k` bottom-tested loop builder; returns `(cons inv2 bot2)` when zero guards remain, else `nil`.
+% local
+xa_air_rt_s_u2_build(ISym, K, BForm, BAtom, BrkStep, Env2, Fs, Assigned, Depth) ->
+    K2 = al_wrap((K * 2)),
+    Step1 = xa_air_rt_s_subst_sym_stk(BrkStep, ISym, ['+', ISym, K]),
+    U2Body = xa_append_fast(BrkStep, xa_append_fast(Step1, [['set!', ISym, ['+', ISym, K2]]])),
+    XU2 = [while | al_cons(['<=', ISym, ['-', BForm, K2]], U2Body)],
+    FsU2 = xa_air_rt_s_fact_add(Fs, xa_air_rt_s_zero(), BAtom, (0 - K2)),
+    RU2 = xa_air_rt_s_while_fix(
+        XU2,
+        Env2,
+        xa_air_rt_s_elim_all(FsU2, Assigned),
+        xa_air_rt_s_loop_cands(Assigned, FsU2, Assigned, nil),
+        nil,
+        Assigned
+    ),
+    case (not (xa_air_rt_s_guard_count([al_car(RU2)], 0) =:= 0)) of
+        true -> nil;
+        false ->
+            Inv2 = al_sym(("xa-s-inv2-" ++ al_str(Depth) ++ "-0")),
+            [Inv2 | [while | al_cons(['==', 1, 1], (al_cdr(al_cdr(al_car(RU2))) ++ [['if', ['>', ISym, Inv2], [break]]]))]]
+    end.
+
+%% True when statement `s` unconditionally exits via `return` or `break` (directly or as the tail of `let`/`let*`/`progn`).
+% local
+xa_air_rt_s_exit_stmt_p(S) ->
+    case (not ((is_list(S) andalso S =/= []) andalso al_truthy(xa_air_proper_list_p(S)))) of
+        true -> nil;
+        false -> case ((al_car(S) =:= return) orelse (al_car(S) =:= break)) of
+            true -> true;
+            false -> case (((al_car(S) =:= 'let') orelse (al_car(S) =:= 'let*')) andalso (xa_list_len(S) >= 3)) of
+                true -> xa_air_rt_s_exit_stmt_p(al_cdr(xa_air_rt_s_split_last(al_cdr(al_cdr(S)), nil)));
+                false -> case ((al_car(S) =:= progn) andalso al_pairp(al_cdr(S))) of
+                    true -> xa_air_rt_s_exit_stmt_p(al_cdr(xa_air_rt_s_split_last(al_cdr(S), nil)));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Rewrites a read-only single-statement early-exit scan `prefix` (`(if c <exit>)` or `(let* bs (if c <exit>))`)
+%% into `(cons direct-p rewritten-step)` where `direct-p` is true for tiny `(return lit)` exits (no 1x loop needed on exit).
+% local
+xa_air_rt_s_scan_to_break(Prefix) ->
+    case ((Prefix =:= nil orelse Prefix =:= []) orelse (not al_null(al_cdr(Prefix)))) of
+        true -> nil;
+        false ->
+            S = al_car(Prefix),
+            case (al_truthy(xa_air_rt_s_form_p(S, 3)) andalso
+                (al_car(S) =:= 'if') andalso
+                al_truthy(xa_air_rt_s_exit_stmt_p(al_nth(2, S))) andalso
+                al_truthy(xa_air_rt_s_ro_small_p([al_nth(1, S)], 30))) of
+                true -> LitRet = case al_truthy(xa_air_rt_s_form_p(al_nth(2, S), 2)) of
+                    true ->
+                        case (al_car(al_nth(2, S)) =:= return) of
+                            true ->
+                                xa_air_rt_s_i64_lit_p(al_nth(1, al_nth(2, S)));
+                            false -> nil
+                        end;
+                    false -> nil
+                end,
+                [LitRet | [
+    [
+        'if',
+        al_nth(1, S),
+        case al_truthy(LitRet) of
+            true -> al_nth(2, S);
+            false -> [break]
+        end
+    ]
+]];
+                false -> case ((is_list(S) andalso S =/= []) andalso
+                    ((al_car(S) =:= 'let*') orelse (al_car(S) =:= 'let')) andalso
+                    (xa_list_len(S) =:= 3) andalso
+                    al_truthy(xa_air_rt_s_form_p(al_nth(2, S), 3)) andalso
+                    (al_car(al_nth(2, S)) =:= 'if') andalso
+                    al_truthy(xa_air_rt_s_exit_stmt_p(al_nth(2, al_nth(2, S)))) andalso
+                    al_truthy(xa_air_rt_s_ro_binds_p(al_nth(1, S), 30)) andalso
+                    al_truthy(xa_air_rt_s_ro_small_p([al_nth(1, al_nth(2, S))], 25))) of
+                    true -> [nil | [[al_car(S), al_nth(1, S), ['if', al_nth(1, al_nth(2, S)), [break]]]]];
+                    false -> nil
+                end
+            end
+    end.
+
+%% Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `prefix` is a small read-only early-exit scan
+%% and `i` is the sole loop-mutated local, or returns `nil` when ineligible.
+% local
+xa_air_rt_s_try_unroll_2x(ISym, K, BForm, BExp, BAtom, Body, Env, Env2, Fs, Assigned, Depth, R1) ->
+    case (not ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+        (Assigned =:= [al_str(ISym)]) andalso
+        (is_list(Body) andalso Body =/= []) andalso
+        al_pairp(al_cdr(Body)))) of
+        true -> nil;
+        false ->
+            Sb = xa_air_rt_s_scan_to_break(al_car(xa_air_rt_s_split_last(Body, nil))),
+            case (Sb =:= nil orelse Sb =:= []) of
+                true -> nil;
+                false ->
+                    Ub = xa_air_rt_s_u2_build(ISym, K, BForm, BAtom, al_cdr(Sb), Env2, Fs, Assigned, Depth),
+                    case (Ub =:= nil orelse Ub =:= []) of
+                        true -> nil;
+                        false ->
+                            Inv2 = al_car(Ub),
+                            Bot2 = al_cdr(Ub),
+                            K2 = al_wrap((K * 2)),
+                            Inv1 = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
+                            WrapE = case ((K band al_wrap((K - 1))) =:= 0) of
+                                true -> ['+', BExp, K];
+                                false -> ['+', ISym, K]
+                            end,
+                            R1Body = al_cdr(al_cdr(al_car(R1))),
+                            Tail1 = case al_truthy(al_car(Sb)) of
+                                true -> ['if', ['<=', ISym, Inv1], al_cons(progn, R1Body)];
+                                false -> [while | al_cons(['<=', ISym, Inv1], R1Body)]
+                            end,
+                            U2If = ['if', ['>=', BExp, K2], ['let', [[Inv2, i64, ['-', Inv1, K]]], Bot2]],
+                            [
+                                'if',
+                                ['>=', BExp, K],
+                                [
+                                    'let',
+                                    [[Inv1, i64, ['-', BExp, K]]],
+                                    U2If,
+                                    Tail1,
+                                    ['if', ['and', ['>', ISym, Inv1], ['<', WrapE, 0]], [trap, bounds]]
+                                ]
+                            ]
+                    end
+            end
+    end.
+
+%% Theorem 1: zero-slow-loop lowering for `(while (<= (+ i K) bound) body...)` when `i == 0` on entry, exact step `K`,
+%% no `continue`, strict checked slice access of span >= `K` at `i`, and `fs + (K <= bound)` elides every guard.
+% local
+xa_air_rt_s_try_zero_slow_add(X, Env, Env2, Fs, Assigned, Depth, Brk) ->
+    C = al_nth(1, X),
+    Body = al_cdr(al_cdr(X)),
+    case (not ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+        al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+        (al_car(C) =:= '<=') andalso
+        (not al_truthy(xa_air_rt_s_has_continue_p(Body))))) of
+        true -> nil;
+        false ->
+            M = xa_air_rt_s_match_add_cmp(C, Env, Assigned),
+            case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false ->
+                    ISym = al_nth(0, M),
+                    K = al_nth(1, M),
+                    BForm = al_nth(2, M),
+                    BAtom = al_nth(3, M),
+                    INm = al_str(ISym),
+                    Z = xa_air_rt_s_zero(),
+                    case (not (al_truthy(xa_air_rt_s_prove(Fs, Z, INm, 0)) andalso
+                        al_truthy(xa_air_rt_s_prove(Fs, INm, Z, 0)) andalso
+                        al_truthy(xa_air_rt_s_step_walk(Body, ISym, K, nil)) andalso
+                        al_truthy(xa_air_rt_s_strict_access_p(Body, ISym, K, Env)))) of
+                        true -> nil;
+                        false ->
+                            FsF = xa_air_rt_s_fact_add(Fs, Z, BAtom, (0 - K)),
+                            XInv = [while | al_cons(['<=', ISym, ['-', BForm, K]], Body)],
+                            Cands = xa_air_rt_s_loop_cands(Assigned, FsF, Assigned, nil),
+                            Base = xa_air_rt_s_elim_all(FsF, Assigned),
+                            R2 = xa_air_rt_s_while_fix(XInv, Env2, Base, Cands, Brk, Assigned),
+                            case (not (xa_air_rt_s_guard_count([al_car(R2)], 0) =:= 0)) of
+                                true -> nil;
+                                false ->
+                                    BExp = xa_air_rt_s_expr(BForm, i64, Env, Fs),
+                                    U2 = xa_air_rt_s_try_unroll_2x(ISym, K, BForm, BExp, BAtom, Body, Env, Env2, Fs, Assigned, Depth, R2),
+                                    case (not (U2 =:= nil orelse U2 =:= [])) of
+                                        true -> [U2, xa_air_rt_s_join(Fs, al_nth(1, R2)), nil, Brk];
+                                        false ->
+                                            InvSym = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
+                                            Pow2P = ((K band al_wrap((K - 1))) =:= 0),
+                                            WrapE = case al_truthy(Pow2P) of
+                                                true -> ['+', BExp, K];
+                                                false -> ['+', ISym, K]
+                                            end,
+                                            ExitChk = ['if', ['>', ISym, InvSym], [progn, ['if', ['<', WrapE, 0], [trap, bounds]], [break]]],
+                                            BotLoop = [while | al_cons(['==', 1, 1], (al_cdr(al_cdr(al_car(R2))) ++ [ExitChk]))],
+                                            Stmt = ['if', ['>=', BExp, K], ['let', [[InvSym, i64, ['-', BExp, K]]], BotLoop]],
+                                            [Stmt, xa_air_rt_s_join(Fs, al_nth(1, R2)), nil, Brk]
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Theorem 2: zero-slow-loop lowering for `(while (<|<= i bound) body...)` with single monotonic IV `i` not proven `>= 0`
+%% on entry, no `continue`, strict checked slice access at `i`, and `fs + (0 <= i)` eliding every guard in `body`.
+%% Emits `(if (<|<= i bound) (progn (if (< i 0) (trap bounds)) (while 1 fast-body (if (not-op i bound) (break)))))`.
+% local
+xa_air_rt_s_try_zero_slow_iv(X, Env, Fs, Ivs, R2, Depth, Assigned, Brk) ->
+    C = al_nth(1, X),
+    Body = al_cdr(al_cdr(X)),
+    case (not ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+        (is_list(Ivs) andalso Ivs =/= []) andalso
+        al_null(al_cdr(Ivs)) andalso
+        al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+        ((al_car(C) =:= '<') orelse (al_car(C) =:= '<=')) andalso
+        (al_nth(1, C) =:= al_car(Ivs)) andalso
+        (not al_truthy(xa_air_rt_s_has_continue_p(Body))) andalso
+        al_truthy(xa_air_rt_s_strict_access_p(Body, al_car(Ivs), 1, Env)))) of
+        true -> nil;
+        false ->
+            ISym = al_car(Ivs),
+            BExp = xa_air_rt_s_expr(al_nth(2, C), i64, Env, Fs),
+            CExp = [al_car(C), ISym, BExp],
+            NegC = [
+                case (al_car(C) =:= '<') of
+                    true -> '>=';
+                    false -> '>'
+                end,
+                ISym,
+                BExp
+            ],
+            BotLoop = [while | al_cons(['==', 1, 1], (al_cdr(al_cdr(al_car(R2))) ++ [['if', NegC, [break]]]))],
+            Stmt = ['if', CExp, [progn, ['if', ['<', ISym, 0], [trap, bounds]], BotLoop]],
+            [Stmt, xa_air_rt_s_join(xa_air_rt_s_cond_facts(C, nil, Env, Fs), al_nth(1, R2)), nil, Brk]
+    end.
+
+%% Tries one versioning fact set `fs-cand` for loop `x`; returns `(list r-cand guard-count)`.
+% local
+xa_air_rt_s_try_ver(X, Env2, FsCand, Assigned, Brk) ->
+    Rc = xa_air_rt_s_while_fix(
+        X,
+        Env2,
+        xa_air_rt_s_elim_all(FsCand, Assigned),
+        xa_air_rt_s_loop_cands(Assigned, FsCand, Assigned, nil),
+        Brk,
+        Assigned
+    ),
+    [Rc, xa_air_rt_s_guard_count([al_car(Rc)], 0)].
+
+%% Selects and emits the cleanest versioned loop (preferring zero-slow-loop, IV-only, lens-only, then combined) or `r1`.
+% local
+xa_air_rt_s_while_version(X, Env, Env2, Fs, Assigned, Depth, Brk, R1, G1, Lens, Ivs) ->
+    ZsAdd = xa_air_rt_s_try_zero_slow_add(X, Env, Env2, Fs, Assigned, Depth, Brk),
+    case (not (ZsAdd =:= nil orelse ZsAdd =:= [])) of
+        true -> ZsAdd;
+        false ->
+            TryIv = case (Ivs =:= nil orelse Ivs =:= []) of
+                true -> nil;
+                false -> xa_air_rt_s_try_ver(X, Env2, xa_air_rt_s_nonneg_ivs(Ivs, Fs), Assigned, Brk)
+            end,
+            GIv = case (TryIv =:= nil orelse TryIv =:= []) of
+                true -> G1;
+                false -> al_nth(1, TryIv)
+            end,
+            ZsIv = case ((not (TryIv =:= nil orelse TryIv =:= [])) andalso (GIv =:= 0)) of
+                true -> xa_air_rt_s_try_zero_slow_iv(X, Env, Fs, Ivs, al_nth(0, TryIv), Depth, Assigned, Brk);
+                false -> nil
+            end,
+            case (not (ZsIv =:= nil orelse ZsIv =:= [])) of
+                true -> ZsIv;
+                false ->
+                    TryLn = case ((GIv =:= 0) orelse (Lens =:= nil orelse Lens =:= [])) of
+                        true -> nil;
+                        false -> xa_air_rt_s_try_ver(X, Env2, xa_air_rt_s_nonneg_lens(Lens, Fs), Assigned, Brk)
+                    end,
+                    GLn = case (TryLn =:= nil orelse TryLn =:= []) of
+                        true -> G1;
+                        false -> al_nth(1, TryLn)
+                    end,
+                    TryB = case ((GIv =:= 0) orelse
+                        (GLn =:= 0) orelse
+                        (Ivs =:= nil orelse Ivs =:= []) orelse
+                        (Lens =:= nil orelse Lens =:= [])) of
+                        true -> nil;
+                        false ->
+                            xa_air_rt_s_try_ver(
+                                X,
+                                Env2,
+                                xa_air_rt_s_nonneg_ivs(Ivs, xa_air_rt_s_nonneg_lens(Lens, Fs)),
+                                Assigned,
+                                Brk
+                            )
+                    end,
+                    GB = case (TryB =:= nil orelse TryB =:= []) of
+                        true -> G1;
+                        false -> al_nth(1, TryB)
+                    end,
+                    case ((not (TryIv =:= nil orelse TryIv =:= [])) andalso
+                        (GIv < G1) andalso
+                        (GIv =< GLn) andalso
+                        (GIv =< GB)) of
+                        true -> R2 = al_nth(0, TryIv),
+                        [
+                            [
+                                'if',
+                                xa_air_rt_s_ivs_test(Ivs),
+                                xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth),
+                                xa_air_rt_s_hoist_while(al_car(R2), Assigned, Depth)
+                            ],
+                            xa_air_rt_s_join(al_nth(1, R2), al_nth(1, R1)),
+                            nil,
+                            Brk
+                        ];
+                        false -> case ((not (TryLn =:= nil orelse TryLn =:= [])) andalso (GLn < G1) andalso (GLn =< GB)) of
+                            true -> R2_1 = al_nth(0, TryLn),
+                            [
+                                xa_air_rt_s_emit_versioned(Lens, al_car(R1), al_car(R2_1), Fs, Depth, Assigned),
+                                xa_air_rt_s_join(al_nth(1, R2_1), al_nth(1, R1)),
+                                nil,
+                                Brk
+                            ];
+                            false -> case ((not (TryB =:= nil orelse TryB =:= [])) andalso (GB < G1)) of
+                                true -> R2_2 = al_nth(0, TryB),
+                                [
+                                    [
+                                        'if',
+                                        ['or', xa_air_rt_s_lens_test(Lens), xa_air_rt_s_ivs_test(Ivs)],
+                                        xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth),
+                                        xa_air_rt_s_hoist_while(al_car(R2_2), Assigned, Depth)
+                                    ],
+                                    xa_air_rt_s_join(al_nth(1, R2_2), al_nth(1, R1)),
+                                    nil,
+                                    Brk
+                                ];
+                                false -> [
+                                    xa_air_rt_s_hoist_and_invert(al_car(R1), al_nth(1, X), Env, Fs, Assigned, Depth),
+                                    al_nth(1, R1),
+                                    al_nth(2, R1),
+                                    al_nth(3, R1)
+                                ]
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% 2x-unrolls an already-proven zero-guard counted stride-8 scan `(while (<|<= i bound) ... (set! i (+ i 8)))`
+%% on module leaves using `inv2 = bound - 16` (`bound >= 16`, so `i + 16 <= bound` never wraps even at `INT64_MAX`).
+% local
+xa_air_rt_s_try_unroll_2x_g0(X, Env, Env2, Fs, Assigned, Depth, R1) ->
+    C = al_nth(1, X),
+    Body = al_cdr(al_cdr(X)),
+    case (not ((not al_null(xa_sb_get("xa-s-fns", Env))) andalso
+        al_null(xa_sb_get("xa-s-nover", Env)) andalso
+        al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+        ((al_car(C) =:= '<') orelse (al_car(C) =:= '<=')) andalso
+        is_atom(al_nth(1, C)) andalso
+        is_atom(al_nth(2, C)) andalso
+        (Assigned =:= [al_str(al_nth(1, C))]) andalso
+        (not al_truthy(xa_air_rt_in_list_p(al_str(al_nth(2, C)), Assigned))) andalso
+        (xa_air_rt_s_binding(al_nth(1, C), Env) =:= i64) andalso
+        (xa_air_rt_s_binding(al_nth(2, C), Env) =:= i64) andalso
+        al_truthy(xa_air_rt_s_prove(Fs, xa_air_rt_s_zero(), al_str(al_nth(1, C)), 0)) andalso
+        (not al_truthy(xa_air_rt_s_has_continue_p(Body))) andalso
+        (is_list(Body) andalso Body =/= []) andalso
+        al_pairp(al_cdr(Body)) andalso
+        al_truthy(xa_air_rt_s_step_walk(Body, al_nth(1, C), 8, nil)))) of
+        true -> nil;
+        false ->
+            Sb = xa_air_rt_s_scan_to_break(al_car(xa_air_rt_s_split_last(Body, nil))),
+            case (Sb =:= nil orelse Sb =:= []) of
+                true -> nil;
+                false ->
+                    ISym = al_nth(1, C),
+                    BSym = al_nth(2, C),
+                    Ub = xa_air_rt_s_u2_build(ISym, 8, BSym, al_str(BSym), al_cdr(Sb), Env2, Fs, Assigned, Depth),
+                    case (Ub =:= nil orelse Ub =:= []) of
+                        true -> nil;
+                        false ->
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['>=', BSym, 16],
+                                    ['let', [[al_car(Ub), i64, ['-', BSym, 16]]], ['if', ['<=', ISym, al_car(Ub)], al_cdr(Ub)]]
+                                ],
+                                xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth)
+                            ]
+                    end
+            end
+    end.
+
+%% Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
 xa_air_rt_s_while(X, Env, Fs, Brk) ->
     Ur = xa_air_rt_s_try_unroll_const(X, Env, Fs, Brk),
     case (not (Ur =:= nil orelse Ur =:= [])) of
@@ -3439,45 +4498,39 @@ xa_air_rt_s_while(X, Env, Fs, Brk) ->
                 Env2,
                 xa_air_rt_s_elim_all(Fs, Assigned),
                 xa_air_rt_s_loop_cands(Assigned, Fs, Assigned, nil),
-                Brk
+                Brk,
+                Assigned
             ),
             G1 = xa_air_rt_s_guard_count([al_car(R1)], 0),
-            Lens = case ((G1 =:= 0) orelse (not al_null(xa_sb_get("xa-s-nover", Env)))) of
-                true -> nil;
-                false -> xa_air_rt_s_loop_lens(xa_air_rt_s_syms([X], nil), Env, Fs, nil)
+            U2g0 = case (G1 =:= 0) of
+                true -> xa_air_rt_s_try_unroll_2x_g0(X, Env, Env2, Fs, Assigned, Depth, R1);
+                false -> nil
             end,
-            case (Lens =:= nil orelse Lens =:= []) of
-                true ->
-                    [
-                        xa_air_rt_s_hoist_and_invert(al_car(R1), al_nth(1, X), Env, Fs, Assigned, Depth),
-                        al_nth(1, R1),
-                        al_nth(2, R1),
-                        al_nth(3, R1)
-                    ];
+            case (not (U2g0 =:= nil orelse U2g0 =:= [])) of
+                true -> [U2g0, al_nth(1, R1), al_nth(2, R1), al_nth(3, R1)];
                 false ->
-                    Fs2 = xa_air_rt_s_nonneg_lens(Lens, Fs),
-                    R2 = xa_air_rt_s_while_fix(
-                        X,
-                        Env2,
-                        xa_air_rt_s_elim_all(Fs2, Assigned),
-                        xa_air_rt_s_loop_cands(Assigned, Fs2, Assigned, nil),
-                        Brk
-                    ),
-                    case (xa_air_rt_s_guard_count([al_car(R2)], 0) < G1) of
+                    CanVer = ((G1 > 0) andalso al_null(xa_sb_get("xa-s-nover", Env))),
+                    Lens0 = case al_truthy(CanVer) of
+                        true -> xa_air_rt_s_loop_lens(xa_air_rt_s_syms([X], nil), Env, Fs, nil);
+                        false -> nil
+                    end,
+                    Lens = case (Lens0 =:= nil orelse Lens0 =:= []) of
+                        true -> nil;
+                        false -> xa_air_rt_s_add_cond_bound(al_nth(1, X), Env, Fs, Assigned, Lens0)
+                    end,
+                    Ivs = case al_truthy(CanVer) of
+                        true -> xa_air_rt_s_mono_ivs(Assigned, al_cdr(al_cdr(X)), Env, Fs, nil);
+                        false -> nil
+                    end,
+                    case ((Lens =:= nil orelse Lens =:= []) andalso (Ivs =:= nil orelse Ivs =:= [])) of
                         true ->
-                            [
-                                xa_air_rt_s_emit_versioned(Lens, al_car(R1), al_car(R2), Fs, Depth, Assigned),
-                                xa_air_rt_s_join(al_nth(1, R2), al_nth(1, R1)),
-                                nil,
-                                Brk
-                            ];
-                        false ->
                             [
                                 xa_air_rt_s_hoist_and_invert(al_car(R1), al_nth(1, X), Env, Fs, Assigned, Depth),
                                 al_nth(1, R1),
                                 al_nth(2, R1),
                                 al_nth(3, R1)
-                            ]
+                            ];
+                        false -> xa_air_rt_s_while_version(X, Env, Env2, Fs, Assigned, Depth, Brk, R1, G1, Lens, Ivs)
                     end
             end
     end.
@@ -4078,13 +5131,185 @@ xa_air_rt_s_expand_mod(Forms) ->
     Syncs = xa_air_rt_s_check_dag(Names, Edges, #{}),
     xa_air_rt_s_expand_defs(Defs, Stbl, Ftbl, Syncs, nil).
 
-%% Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
-%% to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
+%% Returns `(e . K)` (`0 <= K <= 2147483647`) matching signed upper-bound on `i64` local `e` (`hi-p` = `t`: `>`/`>=`; `nil`: `<=`/`<`).
+% local
+xa_air_rt_s_urange_k(C, Env, HiP) ->
+    case (not al_truthy(xa_air_rt_s_form_p(C, 3))) of
+        true -> nil;
+        false ->
+            Op = al_car(C),
+            A = al_nth(1, C),
+            B = al_nth(2, C),
+            S1 = case al_truthy(HiP) of
+                true -> '>';
+                false -> '<='
+            end,
+            S2 = case al_truthy(HiP) of
+                true -> '<';
+                false -> '>='
+            end,
+            W1 = case al_truthy(HiP) of
+                true -> '>=';
+                false -> '<'
+            end,
+            W2 = case al_truthy(HiP) of
+                true -> '<=';
+                false -> '>'
+            end,
+            P = case ((Op =:= S1) orelse (Op =:= W1)) of
+                true -> al_cons(A, B);
+                false -> case ((Op =:= S2) orelse (Op =:= W2)) of
+                    true -> al_cons(B, A);
+                    false -> nil
+                end
+            end,
+            Adj = case ((Op =:= W1) orelse (Op =:= W2)) of
+                true -> 1;
+                false -> 0
+            end,
+            case ((not (P =:= nil orelse P =:= [])) andalso
+                is_atom(al_car(P)) andalso
+                is_number(al_cdr(P)) andalso
+                (not is_float(al_cdr(P))) andalso
+                (al_cdr(P) >= Adj) andalso
+                (al_cdr(P) =< (2147483647 + Adj)) andalso
+                (xa_air_rt_s_binding(al_car(P), Env) =:= i64)) of
+                true -> al_cons(al_car(P), (al_cdr(P) - Adj));
+                false -> nil
+            end
+    end.
+
+%% Returns local `i64` symbol `e` when `c` is `(< e 0)`/`(> 0 e)` (`or-p` true) or `(>= e 0)`/`(<= 0 e)` (`or-p` nil).
+% local
+xa_air_rt_s_zero_cmp_sym(C, Env, OrP) ->
+    O1 = case al_truthy(OrP) of
+        true -> '<';
+        false -> '>='
+    end,
+    O2 = case al_truthy(OrP) of
+        true -> '>';
+        false -> '<='
+    end,
+    case (not al_truthy(xa_air_rt_s_form_p(C, 3))) of
+        true -> nil;
+        false ->
+            S = case ((al_car(C) =:= O1) andalso (al_nth(2, C) =:= 0)) of
+                true -> al_nth(1, C);
+                false -> case ((al_car(C) =:= O2) andalso (al_nth(1, C) =:= 0)) of
+                    true -> al_nth(2, C);
+                    false -> nil
+                end
+            end,
+            case (is_atom(S) andalso (xa_air_rt_s_binding(S, Env) =:= i64)) of
+                true -> S;
+                false -> nil
+            end
+    end.
+
+%% Fuses adjacent 1-bit-differing `(!= e C1)`+`(!= e C2)` (`and`) or `(= e C1)`+`(= e C2)` (`or`) on `i64` local `e`.
+% local
+xa_air_rt_s_fuse_1bit(C1, C2, Env, OrP) ->
+    Op = case al_truthy(OrP) of
+        true -> '=';
+        false -> '!='
+    end,
+    case (al_truthy(xa_air_rt_s_form_p(C1, 3)) andalso
+        al_truthy(xa_air_rt_s_form_p(C2, 3)) andalso
+        (al_car(C1) =:= Op) andalso
+        (al_car(C2) =:= Op) andalso
+        is_atom(al_nth(1, C1)) andalso
+        (al_nth(1, C1) =:= al_nth(1, C2)) andalso
+        (xa_air_rt_s_binding(al_nth(1, C1), Env) =:= i64) andalso
+        is_number(al_nth(2, C1)) andalso
+        (not is_float(al_nth(2, C1))) andalso
+        is_number(al_nth(2, C2)) andalso
+        (not is_float(al_nth(2, C2))) andalso
+        (al_nth(2, C1) >= 0) andalso
+        (al_nth(2, C1) =< 2147483647) andalso
+        (al_nth(2, C2) >= 0) andalso
+        (al_nth(2, C2) =< 2147483647)) of
+        true ->
+            D = (al_nth(2, C1) bxor al_nth(2, C2)),
+            case ((D > 0) andalso ((D band al_wrap((D - 1))) =:= 0)) of
+                true -> [Op, ['bit-and', al_nth(1, C1), ['bit-not', D]], (al_nth(2, C1) band al_nth(2, C2))];
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Fuses adjacent signed zero+bound comparisons or 1-bit-differing constant equalities in `or`/`and`.
+%% Bit-exact for all 64-bit signed `e` (including `INT64_MIN` and `-1`) when `0 <= K <= 2^31 - 1`.
+% local
+xa_air_rt_s_fuse_urange(Cs, Env, OrP, Acc) ->
+    JoinOp = case al_truthy(OrP) of
+        true -> 'or';
+        false -> 'and'
+    end,
+    Uop = case al_truthy(OrP) of
+        true -> 'u>';
+        false -> 'u<='
+    end,
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> R = lists:reverse(Acc),
+        case al_null(al_cdr(R)) of
+            true -> al_car(R);
+            false -> al_cons(JoinOp, R)
+        end;
+        false -> case al_null(al_cdr(Cs)) of
+            true -> xa_air_rt_s_fuse_urange(nil, Env, OrP, al_cons(al_car(Cs), Acc));
+            false -> C1 = al_car(Cs),
+            C2 = al_car(al_cdr(Cs)),
+            B1 = xa_air_rt_s_fuse_1bit(C1, C2, Env, OrP),
+            S1 = case (B1 =:= nil orelse B1 =:= []) of
+                true -> xa_air_rt_s_zero_cmp_sym(C1, Env, OrP);
+                false -> nil
+            end,
+            P2 = case (S1 =:= nil orelse S1 =:= []) of
+                true -> nil;
+                false -> xa_air_rt_s_urange_k(C2, Env, OrP)
+            end,
+            S2 = case ((B1 =:= nil orelse B1 =:= []) andalso (P2 =:= nil orelse P2 =:= [])) of
+                true -> xa_air_rt_s_zero_cmp_sym(C2, Env, OrP);
+                false -> nil
+            end,
+            P1 = case (S2 =:= nil orelse S2 =:= []) of
+                true -> nil;
+                false -> xa_air_rt_s_urange_k(C1, Env, OrP)
+            end,
+            case (not (B1 =:= nil orelse B1 =:= [])) of
+                true -> xa_air_rt_s_fuse_urange(al_cdr(al_cdr(Cs)), Env, OrP, al_cons(B1, Acc));
+                false -> case ((not (S1 =:= nil orelse S1 =:= [])) andalso
+                    (not (P2 =:= nil orelse P2 =:= [])) andalso
+                    (S1 =:= al_car(P2))) of
+                    true -> xa_air_rt_s_fuse_urange(al_cdr(al_cdr(Cs)), Env, OrP, al_cons([Uop, S1, al_cdr(P2)], Acc));
+                    false -> case ((not (S2 =:= nil orelse S2 =:= [])) andalso
+                        (not (P1 =:= nil orelse P1 =:= [])) andalso
+                        (S2 =:= al_car(P1))) of
+                        true -> xa_air_rt_s_fuse_urange(al_cdr(al_cdr(Cs)), Env, OrP, al_cons([Uop, S2, al_cdr(P1)], Acc));
+                        false -> xa_air_rt_s_fuse_urange(al_cdr(Cs), Env, OrP, al_cons(C1, Acc))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
+%% `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
 xa_air_rt_s_fold_cond(C, Env, Fs) ->
     case ((is_list(C) andalso C =/= []) andalso (al_car(C) =:= 'and') andalso al_pairp(al_cdr(C))) of
-        true -> xa_air_rt_s_fold_and(C, Env, Fs);
+        true -> C1 = xa_air_rt_s_fold_and(C, Env, Fs),
+        case ((is_list(C1) andalso C1 =/= []) andalso (al_car(C1) =:= 'and') andalso al_pairp(al_cdr(C1))) of
+            true -> xa_air_rt_s_fuse_urange(al_cdr(C1), Env, nil, nil);
+            false -> C1
+        end;
         false -> case ((is_list(C) andalso C =/= []) andalso (al_car(C) =:= 'or') andalso al_pairp(al_cdr(C))) of
-            true -> xa_air_rt_s_fold_or_loop(al_cdr(C), Env, Fs, nil);
+            true -> C1_1 = xa_air_rt_s_fold_or_loop(al_cdr(C), Env, Fs, nil),
+            case ((is_list(C1_1) andalso C1_1 =/= []) andalso
+                (al_car(C1_1) =:= 'or') andalso
+                al_pairp(al_cdr(C1_1))) of
+                true -> xa_air_rt_s_fuse_urange(al_cdr(C1_1), Env, true, nil);
+                false -> C1_1
+            end;
             false -> case (al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
                 ((al_car(C) =:= '>=') orelse (al_car(C) =:= '<')) andalso
                 al_truthy(xa_air_rt_s_form_p(al_nth(2, C), 3)) andalso
@@ -4230,17 +5455,15 @@ xa_air_rt_s_sym_eq_p(A, B, Fs) ->
             end
     end.
 
-%% Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
-%% `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
-%% whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
+%% Inverts a versioned fast loop `(while (<= v (- bound K)) body...)` into a single range guard plus bottom-tested loop
+%% `(if (lens-test lens) slow (if (>= bound K) (let ((inv (- bound K))) (while 1 body... (if (> v inv) (break))))))`
+%% whenever `v` is proven 0 on entry, `1 <= K <= 4096`, `bound` is invariant and non-wrapping for `bound - K`, and `body` has no `continue`.
 xa_air_rt_s_try_invert_versioned(Lens, SlowHoisted, FastStmt, Fs, Depth, Assigned) ->
     case ((Lens =:= nil orelse Lens =:= []) orelse
-        (not al_null(al_cdr(Lens))) orelse
         (not (is_list(FastStmt) andalso FastStmt =/= [])) orelse
         (not (al_car(FastStmt) =:= while))) of
         true -> nil;
         false ->
-            LenSym = al_car(Lens),
             CondE = al_nth(1, FastStmt),
             Body = al_cdr(al_cdr(FastStmt)),
             case (al_truthy(xa_air_rt_s_form_p(CondE, 3)) andalso
@@ -4249,12 +5472,31 @@ xa_air_rt_s_try_invert_versioned(Lens, SlowHoisted, FastStmt, Fs, Depth, Assigne
                 al_truthy(xa_air_rt_s_form_p(al_nth(2, CondE), 3)) andalso
                 (al_car(al_nth(2, CondE)) =:= '-') andalso
                 is_atom(al_nth(1, al_nth(2, CondE))) andalso
-                al_truthy(xa_air_rt_s_sym_eq_p(al_nth(1, al_nth(2, CondE)), LenSym, Fs)) andalso
                 (not al_truthy(xa_air_rt_in_list_p(al_str(al_nth(1, al_nth(2, CondE))), Assigned))) andalso
-                (not al_truthy(xa_air_rt_in_list_p(al_str(LenSym), Assigned))) andalso
                 al_truthy(begin
                     K = al_nth(2, al_nth(2, CondE)),
-                    (is_number(K) andalso (not is_float(K)) andalso (K >= 1) andalso (K =< 4096))
+                    Bs = al_nth(1, al_nth(2, CondE)),
+                    case is_number(K) of
+                        true ->
+                            case (not is_float(K)) of
+                                true ->
+                                    case (K >= 1) of
+                                        true ->
+                                            case (K =< 4096) of
+                                                true ->
+                                                    case xa_air_rt_s_sym_eq_any_p(Bs, Lens, Fs) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            xa_air_rt_s_room_p(Fs, al_str(Bs), (0 - K))
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
                 end) andalso
                 al_truthy(begin
                     Vn = al_str(al_nth(1, CondE)),
@@ -4267,14 +5509,15 @@ xa_air_rt_s_try_invert_versioned(Lens, SlowHoisted, FastStmt, Fs, Depth, Assigne
                 (not al_truthy(xa_air_rt_s_has_continue_p(Body)))) of
                 true ->
                     VSym = al_nth(1, CondE),
+                    BoundSym = al_nth(1, al_nth(2, CondE)),
                     K_1 = al_nth(2, al_nth(2, CondE)),
                     InvSym = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
                     BotLoop = [while | al_cons(['==', 1, 1], (Body ++ [['if', ['>', VSym, InvSym], [break]]]))],
                     [
                         'if',
-                        ['<', LenSym, K_1],
-                        ['if', xa_air_rt_s_lens_test(Lens), SlowHoisted],
-                        ['let', [[InvSym, i64, ['-', LenSym, K_1]]], BotLoop]
+                        xa_air_rt_s_lens_test(Lens),
+                        SlowHoisted,
+                        ['if', ['>=', BoundSym, K_1], ['let', [[InvSym, i64, ['-', BoundSym, K_1]]], BotLoop]]
                     ];
                 false -> nil
             end
