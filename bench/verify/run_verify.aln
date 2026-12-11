@@ -4096,7 +4096,8 @@
 ;; alien-lean roots of MediaExtracted: 19 PNG geometry/Adam7/Paeth roots in lib/png_geom.aln, 38 camera/frame/YUV/LUT/VP8/JPEG
 ;; geometry roots in lib/media_geom.aln, 2 JPEG encoder roots in lib/jpeg_enc_geom.aln, 8 EXIF/D4 roots in
 ;; lib/media_exif_geom.aln, 9 VP8 encoder roots in lib/webp_vp8_enc_geom.aln, 6 animated WebP encoder roots in
-;; lib/webp_anim_enc_geom.aln, 4 metadata roots in lib/media_meta_geom.aln, and 6 tile/ROI roots in lib/media_tile_geom.aln.
+;; lib/webp_anim_enc_geom.aln, 4 metadata roots in lib/media_meta_geom.aln, 9 tile/ROI roots in lib/media_tile_geom.aln,
+;; and 7 scaled JPEG thumbnail/progressive roots in lib/jpeg_thumb_geom.aln.
 (def rv-media-roots ()
   (cat "png_geom/valid-ct-bd?,png_geom/raw-channels,png_geom/raw-row-bytes,png_geom/filter-bpp,"
        "png_geom/png-expected-bytes,png_geom/a7-x0,png_geom/a7-y0,png_geom/a7-dx,png_geom/a7-dy,"
@@ -4131,14 +4132,19 @@
        "media_meta_geom/meta-chunk-len-ok?,media_meta_geom/meta-jpeg-seg-len-ok?,"
        "media_tile_geom/roi-valid?,media_tile_geom/roi-admit?,media_tile_geom/roi-pixel-offset-ok?,"
        "media_tile_geom/strip-height-for,media_tile_geom/tile-png-work-mem-ok?,"
-       "media_tile_geom/tile-jpeg-work-mem-ok?"))
+       "media_tile_geom/tile-jpeg-work-mem-ok?,media_tile_geom/tile-vp8-mb-end,"
+       "media_tile_geom/tile-vp8-work-ok?,media_tile_geom/tile-vp8l-work-ok?,"
+       "jpeg_thumb_geom/jpeg-scale-ok?,jpeg_thumb_geom/jpeg-scaled-dim,"
+       "jpeg_thumb_geom/jpeg-thumb-fit-w,jpeg_thumb_geom/jpeg-thumb-fit-h,"
+       "jpeg_thumb_geom/jpeg-choose-scale,jpeg_thumb_geom/tile-jpeg-scratch-bytes,"
+       "jpeg_thumb_geom/tile-prog-work-ok?"))
 
 ;; Extract pure mobile-media geometry and predictor roots directly from lib/png_geom.aln, lib/media_geom.aln,
 ;; lib/jpeg_enc_geom.aln, lib/media_exif_geom.aln, lib/webp_vp8_enc_geom.aln, lib/webp_anim_enc_geom.aln,
-;; lib/media_meta_geom.aln, and lib/media_tile_geom.aln.
+;; lib/media_meta_geom.aln, lib/media_tile_geom.aln, and lib/jpeg_thumb_geom.aln.
 (def rv-media-extraction ()
   (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean"
-       "lib/png_geom.aln,lib/media_geom.aln,lib/jpeg_enc_geom.aln,lib/media_exif_geom.aln,lib/webp_vp8_enc_geom.aln,lib/webp_anim_enc_geom.aln,lib/media_meta_geom.aln,lib/media_tile_geom.aln"
+       "lib/png_geom.aln,lib/media_geom.aln,lib/jpeg_enc_geom.aln,lib/media_exif_geom.aln,lib/webp_vp8_enc_geom.aln,lib/webp_anim_enc_geom.aln,lib/media_meta_geom.aln,lib/media_tile_geom.aln,lib/jpeg_thumb_geom.aln"
        (rv-media-roots)))
 
 ;; True when line starts with one of the declaration heads.
@@ -10437,7 +10443,7 @@
          (rq2 (if (eq (car rq1) 'ok) (rv-check-file-contract raw label root) rq1)))
     (if (eq (car rq2) 'ok) (rv-check-extracted-shadowing raw dcl label root) rq2)))
 
-;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P19).
+;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P21).
 (def rv-media-required-theorems ()
   (rv-prefix-names "MediaProofs."
     (list "p1_plain" "p1_adam7" "p1_invalid_pair" "p1_dims_out_of_range" "p1_interlace_other"
@@ -10465,7 +10471,11 @@
           "p18_icc_seq_range" "p18_icc_total_bounded" "p18_meta_chunk_len_bounded"
           "p18_jpeg_seg_u16"
           "p19_roi_contained" "p19_roi_admit_bounds" "p19_roi_pixel_offset_in_bounds"
-          "p19_strip_height_progress" "p19_tile_work_mem_caps")))
+          "p19_strip_height_progress" "p19_tile_work_mem_caps"
+          "p20_scale_valid" "p20_scaled_dim_bounds" "p20_thumb_fit_bounds"
+          "p20_choose_scale_covers_target" "p20_choose_scale_nonpos_fallback"
+          "p21_prog_work_ok_exact" "p21_vp8_mb_end_covers_luma_and_chroma_halo"
+          "p21_vp8_work_ok_exact" "p21_vp8l_work_ok_exact")))
 
 ;; Required public theorems of bench/verify/db/AlienDbExtractedProof.lean (68 extracted-code theorems across 11 lib/db modules).
 (def rv-db-extracted-required-theorems ()

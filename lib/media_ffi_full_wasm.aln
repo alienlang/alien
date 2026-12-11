@@ -636,6 +636,51 @@
                    (if (fx> n2 0) (ffi-write-bytes (ffi-ptr-add out-ptr (fx+ n0 n1)) (fx- ocap (fx+ n0 n1)) xmp) 0)
                    (ok-ret 1)))))))))))
 
+;; Decodes a thumbnail into out_ptr and 32-byte out_meta8_ptr; writes required_bytes at +24 on -3 size-discovery.
+;; flags bit 0 = auto_orient; invalid spans/>256 MiB return -1 with 0 writes; out-of-live-memory traps via 0 sentinel.
+(def amm-wasm-decode-thumbnail ((in-ptr int) (in-len int) (max-w int) (max-h int) (flags int)
+                                (out-ptr int) (out-cap int) (out-meta8-ptr int)) -> i64 !ffi
+  (if (or (<= in-len 0)
+          (not (span-range-ok? in-ptr in-len))
+          (not (span-range-ok? out-ptr out-cap))
+          (not (span-range-ok? out-meta8-ptr 32))
+          (not (spans-disjoint? out-ptr out-cap out-meta8-ptr 32))
+          (not (spans-disjoint? out-ptr out-cap in-ptr in-len))
+          (not (spans-disjoint? out-meta8-ptr 32 in-ptr in-len)))
+    (set-err -1 "amm: invalid or overlapping span")
+    (let ((in-n (to-fx in-len))
+          (ocap (to-fx out-cap)))
+      (check-span-live! in-ptr in-n)
+      (check-span-live! out-ptr ocap)
+      (check-span-live! out-meta8-ptr 32)
+      (cond
+        ((fx> in-n 67108864)
+         (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err -3 "amm: input exceeds 64 MiB limit")))
+        ((or (not (in-range? flags 0 1))
+             (not (in-range? max-w 1 65535))
+             (not (in-range? max-h 1 65535)))
+         (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err -1 "amm: invalid thumbnail flags or dimensions")))
+        (t
+         (let* ((data (ffi-read-str in-ptr in-n))
+                (auto-ori (fx= (to-fx flags) 1))
+                (tlim (mt/tile-default-limits)))
+           (match (mt/media-decode-thumbnail-meta data (to-fx max-w) (to-fx max-h) auto-ori tlim)
+             ((res/Err e)
+              (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err (classify-decode-err e) e)))
+             ((res/Ok tr)
+              (let* ((fr (mt/thumbresult-frame tr))
+                     (ori (mt/thumbresult-orientation tr))
+                     (buf (mf/frame-buffer fr 0))
+                     (blen (u8-vec-len buf))
+                     (app (if (mt/thumbresult-orient-applied tr) 1 0)))
+                (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
+                  (write-u32x8! out-meta8-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt ori app blen 0)
+                  (if (fx> blen ocap)
+                    (set-err -3 "amm: decoded thumbnail exceeds out_cap")
+                    (progn
+                      (ffi-write-bytes out-ptr ocap buf)
+                      (ok-ret 1)))))))))))))
+
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64)
 (export-c "amm_wasm_decode" amm-wasm-decode
@@ -654,5 +699,8 @@
            (out-ptr c-ptr) (out-cap i64) (out-meta8-ptr c-ptr)) -> i64)
 (export-c "amm_wasm_extract_meta" amm-wasm-extract-meta
           ((in-ptr c-ptr) (in-len i64) (out-ptr c-ptr) (out-cap i64) (out-lens4-ptr c-ptr)) -> i64)
+(export-c "amm_wasm_decode_thumbnail" amm-wasm-decode-thumbnail
+          ((in-ptr c-ptr) (in-len i64) (max-w i64) (max-h i64) (flags i64)
+           (out-ptr c-ptr) (out-cap i64) (out-meta8-ptr c-ptr)) -> i64)
 (export-c "amm_wasm_last_error_len" amm-wasm-last-error-len () -> i64)
 (export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64)

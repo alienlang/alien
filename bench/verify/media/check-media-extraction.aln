@@ -1209,9 +1209,9 @@
       (cons nil (cat "parse-error:" (str (at r 1))))
       (collect-imports-lisp (at r 1) nil))))
 
-;; Exact singleton prohibited encoder and camera-pipeline modules.
+;; Exact singleton prohibited encoder, thumbnail, and camera-pipeline modules.
 (def- prohibited-decode-exact () -> (list str)
-  (list "png_enc" "gif_encode" "gif_quant" "bmp" "jpeg_fdct"
+  (list "png_enc" "gif_encode" "gif_quant" "bmp" "jpeg_fdct" "jpeg_thumb"
         "media_lut" "media_pipeline" "media_filter" "media_resize"))
 
 ;; Prohibited wildcard module family prefixes (matching any shard under these families).
@@ -1491,9 +1491,157 @@
        (progn (print-err "[FAIL] media proof self-test: shadowed D4 coordinate dx was accepted") 1))
       (t 0))))
 
-;; Runs W11 VP8 + closure negative self-tests (cases 33..40): weakened caps, bool-step mutation, escaped/prefix/unresolved imports.
+;; Checks exact S-expression substring presence in a stripped def body for argument-preserving caller dominance.
+;; Verifies decode-mbs-prefix! runs raster loop filter (Y + U + V) inside the (fx>= mb-y mb-end) base-case arm.
+(def- vp8-prefix-lf-ok? ((e any)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "cond")) (vp8-prefix-lf-cond? tl))
+        (t (vp8-prefix-lf-list? tl))))))
+
+;; Cond helper for vp8-prefix-lf-ok?: locates ((fx>= mb-y mb-end) ...) and checks Y/U/V loop-filter calls.
+(def- vp8-prefix-lf-cond? ((clauses (list any))) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil)))
+      (if (equal test (list "fx>=" "mb-y" "mb-end"))
+        (let ((b0 (if (pairp body) (car body) nil)))
+          (and (live-exact-unshadowed? b0 (list "lf/vp8-loop-filter-y!" "y-pl" "lm-ro" "mb-w" "mb-end" "simple?")
+                                       (list "y-pl" "mb-end"))
+               (live-exact-unshadowed? b0 (list "lf/vp8-loop-filter-uv!" "u-pl" "lm-ro" "mb-w" "mb-end")
+                                       (list "u-pl" "mb-end"))
+               (live-exact-unshadowed? b0 (list "lf/vp8-loop-filter-uv!" "v-pl" "lm-ro" "mb-w" "mb-end")
+                                       (list "v-pl" "mb-end"))))
+        (vp8-prefix-lf-cond? (cdr clauses))))))
+
+;; List helper for vp8-prefix-lf-ok?.
+(def- vp8-prefix-lf-list? ((xs (list any))) -> bool
+  (cond ((null xs) nil) ((vp8-prefix-lf-ok? (car xs)) t) (t (vp8-prefix-lf-list? (cdr xs)))))
+
+;; Verifies Wave 13 P20..P21 production call sites via S-expression AST dominance & exact-argument checks.
+(def- check-w13-caller-links ((jp-src str) (jt-src str) (mt-src str) (vp8-src str)) -> (list str)
+  (let* ((strip1 (lambda ((raw str)) (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
+         (jp (strip1 jp-src)) (jt (strip1 jt-src)) (mt (strip1 mt-src)) (vp8 (strip1 vp8-src))
+         (f-jds (parse-def-form jt "(def jpeg-decode-scaled-work "))
+         (f-jds-b (def-body-expr f-jds))
+         (f-sof (parse-def-form jp "(def- parse-sof-region-scaled "))
+         (f-tj (parse-def-form mt "(def- thumb-jpeg "))
+         (f-tj-b (def-body-expr f-tj))
+         (f-vp8r (parse-def-form mt "(def- decode-webp-vp8-region-rw "))
+         (f-vp8r-b (def-body-expr f-vp8r))
+         (f-vp8l (parse-def-form mt "(def- decode-webp-vp8l-region-rw "))
+         (f-vp8p (def-body-expr (parse-def-form vp8 "(def vp8-decode-yuv-prefix ")))
+         (f-vp8m (def-body-expr (parse-def-form vp8 "(def- decode-mbs-prefix! ")))
+         (prog-pat (list "and" "prog" (list "not" (list "jtg/tile-prog-work-ok?" "w" "mv" "tot-blks" "nf" "mwb"))))
+         (checks
+           (list
+             (list "jpeg_thumb:jpeg-decode-scaled-work:scale-ok"
+                   (exact-guard-branch? f-jds (list "jtg/jpeg-scale-ok?" "scale")))
+             (list "jpeg_thumb:jpeg-decode-scaled-work:scaled-dim"
+                   (and (live-exact-unshadowed? f-jds-b (list "jtg/jpeg-scaled-dim" "w" "eff-s") nil)
+                        (live-exact-unshadowed? f-jds-b (list "jtg/jpeg-scaled-dim" "h" "eff-s") nil)))
+             (list "jpeg:parse-sof-region-scaled:prog-work-ok"
+                   (exact-guard-branch? f-sof prog-pat))
+             (list "media_tile:thumb-jpeg:choose-scale"
+                   (live-exact-unshadowed? f-tj-b (list "jtg/jpeg-choose-scale" "w" "h" "ori" "auto-orient" "max-w" "max-h")
+                                           (list "auto-orient" "max-w" "max-h")))
+             (list "media_tile:thumb-jpeg:prog-work-ok"
+                   (exact-guard-branch? f-tj prog-pat))
+             (list "media_tile:decode-webp-vp8-region-rw:vp8-mb-end"
+                   (live-exact-unshadowed? f-vp8r-b (list "mtg/tile-vp8-mb-end" "h" (list "fx+" "ry" "rh"))
+                                           (list "ry" "rh")))
+             (list "media_tile:decode-webp-vp8-region-rw:vp8-work-ok"
+                   (exact-guard-branch? f-vp8r (list "mtg/tile-vp8-work-ok?" "mb-w" "mb-end" (list "tilelimits-max-working-bytes" "lim"))))
+             (list "media_tile:decode-webp-vp8l-region-rw:vp8l-work-ok"
+                   (exact-guard-branch? f-vp8l (list "mtg/tile-vp8l-work-ok?" "w" "h" "may-unbundle" (list "tilelimits-max-working-bytes" "lim"))))
+             (list "webp_vp8_decode:vp8-decode-yuv-prefix:loop-filter"
+                   (and (live-call-in-expr? f-vp8p "decode-mbs-prefix!")
+                        (vp8-prefix-lf-ok? f-vp8m))))))
+    (missing-checks checks nil)))
+
+;; Runs Wave 13 P20..P21 AST dominance, (and nil ...), literal-arg, loop-filter, and closure self-tests (cases 44..56).
+(def- run-self-test-w13 ((jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
+  (let* (;; 44) Removed scale-ok guard in jpeg-decode-scaled-work
+         (jt44 (replace-once jt "(not (jtg/jpeg-scale-ok? scale))" "nil"))
+         (miss44 (check-w13-caller-links jp jt44 mt vp8))
+         ;; 45) (and nil ...) wrapper around prog-work-ok in parse-sof-region-scaled
+         (jp45 (replace-once jp "(and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))"
+                             "(and nil (and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))"))
+         (miss45 (check-w13-caller-links jp45 jt mt vp8))
+         ;; 46) Literal 67108864 arg substitution for mwb in parse-sof-region-scaled
+         (jp46 (replace-once jp "(jtg/tile-prog-work-ok? w mv tot-blks nf mwb)"
+                             "(jtg/tile-prog-work-ok? w mv tot-blks nf 67108864)"))
+         (miss46 (check-w13-caller-links jp46 jt mt vp8))
+         ;; 47) Bypassed jpeg-choose-scale in thumb-jpeg
+         (mt47 (replace-once mt "(jtg/jpeg-choose-scale w h ori auto-orient max-w max-h)" "1"))
+         (miss47 (check-w13-caller-links jp jt mt47 vp8))
+         ;; 48) (and nil ...) wrapper around prog-work-ok in thumb-jpeg
+         (mt48 (replace-once mt "(and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))"
+                             "(and nil (and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))"))
+         (miss48 (check-w13-caller-links jp jt mt48 vp8))
+         ;; 49) Argument substitution (fx+ ry rh) -> ry in decode-webp-vp8-region-rw
+         (mt49 (replace-once mt "(mtg/tile-vp8-mb-end h (fx+ ry rh))" "(mtg/tile-vp8-mb-end h ry)"))
+         (miss49 (check-w13-caller-links jp jt mt49 vp8))
+         ;; 50) (and nil ...) wrapper around vp8-work-ok in decode-webp-vp8-region-rw
+         (mt50 (replace-once mt "(not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim)))"
+                             "(and nil (not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim))))"))
+         (miss50 (check-w13-caller-links jp jt mt50 vp8))
+         ;; 51) Literal 67108864 arg substitution in tile-vp8-work-ok?
+         (mt51 (replace-once mt "(mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim))"
+                             "(mtg/tile-vp8-work-ok? mb-w mb-end 67108864)"))
+         (miss51 (check-w13-caller-links jp jt mt51 vp8))
+         ;; 52) Argument substitution may-unbundle -> nil in decode-webp-vp8l-region-rw
+         (mt52 (replace-once mt "(mtg/tile-vp8l-work-ok? w h may-unbundle (tilelimits-max-working-bytes lim))"
+                             "(mtg/tile-vp8l-work-ok? w h nil (tilelimits-max-working-bytes lim))"))
+         (miss52 (check-w13-caller-links jp jt mt52 vp8))
+         ;; 53) Removed VP8 Y loop-filter call in decode-mbs-prefix!
+         (vp53 (replace-once vp8 "(lf/vp8-loop-filter-y! y-pl lm-ro mb-w mb-end simple?)" "y-pl"))
+         (miss53 (check-w13-caller-links jp jt mt vp53))
+         ;; 54) Removed VP8 UV loop-filter call in decode-mbs-prefix!
+         (vp54 (replace-once vp8 "(lf/vp8-loop-filter-uv! u-pl lm-ro mb-w mb-end)" "u-pl"))
+         (miss54 (check-w13-caller-links jp jt mt vp54))
+         ;; 55) Prohibited media_resize import in lib/jpeg.aln (decode-only closure violation)
+         (jp55 (replace-once jp "(import result :as res)" "(import result :as res)\n  (import media_resize :as bad)"))
+         (miss55 (check-decode-import-closure (decode-only-roots) "jpeg" jp55 nil))
+         ;; 56) Prohibited jpeg_thumb import in lib/jpeg.aln (decode-only closure violation)
+         (jp56 (replace-once jp "(import result :as res)" "(import result :as res)\n  (import jpeg_thumb :as bad)"))
+         (miss56 (check-decode-import-closure (decode-only-roots) "jpeg" jp56 nil)))
+    (cond
+      ((not (str-in-list? "jpeg_thumb:jpeg-decode-scaled-work:scale-ok" miss44))
+       (progn (print-err "[FAIL] media proof self-test 44: removed jpeg-scale-ok? was accepted") 1))
+      ((not (str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss45))
+       (progn (print-err "[FAIL] media proof self-test 45: (and nil ...) around tile-prog-work-ok? in jpeg was accepted") 1))
+      ((not (str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss46))
+       (progn (print-err "[FAIL] media proof self-test 46: literal 67108864 arg in jpeg prog-work-ok was accepted") 1))
+      ((not (str-in-list? "media_tile:thumb-jpeg:choose-scale" miss47))
+       (progn (print-err "[FAIL] media proof self-test 47: bypassed jpeg-choose-scale in thumb-jpeg was accepted") 1))
+      ((not (str-in-list? "media_tile:thumb-jpeg:prog-work-ok" miss48))
+       (progn (print-err "[FAIL] media proof self-test 48: (and nil ...) around tile-prog-work-ok? in thumb-jpeg was accepted") 1))
+      ((not (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-mb-end" miss49))
+       (progn (print-err "[FAIL] media proof self-test 49: substituted ry for (fx+ ry rh) in vp8-mb-end was accepted") 1))
+      ((not (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-work-ok" miss50))
+       (progn (print-err "[FAIL] media proof self-test 50: (and nil ...) around tile-vp8-work-ok? was accepted") 1))
+      ((not (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-work-ok" miss51))
+       (progn (print-err "[FAIL] media proof self-test 51: literal 67108864 arg in tile-vp8-work-ok? was accepted") 1))
+      ((not (str-in-list? "media_tile:decode-webp-vp8l-region-rw:vp8l-work-ok" miss52))
+       (progn (print-err "[FAIL] media proof self-test 52: substituted nil for may-unbundle in vp8l-work-ok? was accepted") 1))
+      ((not (str-in-list? "webp_vp8_decode:vp8-decode-yuv-prefix:loop-filter" miss53))
+       (progn (print-err "[FAIL] media proof self-test 53: removed VP8 Y loop-filter in decode-mbs-prefix! was accepted") 1))
+      ((not (str-in-list? "webp_vp8_decode:vp8-decode-yuv-prefix:loop-filter" miss54))
+       (progn (print-err "[FAIL] media proof self-test 54: removed VP8 UV loop-filter in decode-mbs-prefix! was accepted") 1))
+      ((not (any-starts-with? miss55 "closure:jpeg:prohibited:media_resize"))
+       (progn (print-err "[FAIL] media proof self-test 55: prohibited media_resize import in jpeg was accepted") 1))
+      ((not (any-starts-with? miss56 "closure:jpeg:prohibited:jpeg_thumb"))
+       (progn (print-err "[FAIL] media proof self-test 56: prohibited jpeg_thumb import in jpeg was accepted") 1))
+      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=56") 0)))))
+
+;; Runs W11 VP8 + closure negative self-tests (cases 33..43), then W13 P20..P21 self-tests (cases 44..56).
 (def- run-self-test-w11-vp8 ((et str) (mf str) (im str) (io str) (ve str) (vb str)
-                             (pd str) (jp str) (mdc str) (mfw str)) -> i64 (!io !fs-ro !try)
+                             (pd str) (jp str) (jt str) (mdc str) (mfw str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
   (let* (;; 33) Weakened VP8 final-caps-ok wrapped in (and (fx= p1-len 0) ...)
          (ve33 (replace-once ve "(not (eg/vp8-enc-final-caps-ok w h p0-len p1-len max-out))"
                              "(and (fx= p1-len 0) (not (eg/vp8-enc-final-caps-ok w h p0-len p1-len max-out)))"))
@@ -1552,7 +1700,7 @@
        (progn (print-err "[FAIL] media proof self-test: prohibited media_meta import was accepted") 1))
       ((not (any-starts-with? miss43 "closure:media_ffi_decode_wasm:prohibited:media_tile"))
        (progn (print-err "[FAIL] media proof self-test: prohibited media_tile import was accepted") 1))
-      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=43") 0)))))
+      (t (run-self-test-w13 jp jt mt vp8)))))
 
 ;; Automated negative gate self-test without mutating repository files.
 (def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1583,11 +1731,15 @@
              (vb (read-file "lib/webp_vp8_enc_bool.aln"))
              (mdc (read-file "lib/media_decode_core.aln"))
              (mfw (read-file "lib/media_ffi_decode_wasm.aln"))
+             (jt (read-file "lib/jpeg_thumb.aln"))
+             (mt (read-file "lib/media_tile.aln"))
+             (vp8 (read-file "lib/webp_vp8_decode.aln"))
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
              (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
                                 (append (check-jpeg-caller-links jp js jc ji jh im mg md je)
                                         (append (check-w11-caller-links et mf im io ve vb)
-                                                (check-decode-import-closure (decode-only-roots) "" "" nil)))))
+                                                (append (check-w13-caller-links jp jt mt vp8)
+                                                        (check-decode-import-closure (decode-only-roots) "" "" nil))))))
              ;; 1) Spoof: import Std + trivial True theorem
              (spoof (cat "import Std\nnamespace MediaProofs\n"
                          "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
@@ -1674,7 +1826,7 @@
                (if (not (fx= rc-l 0))
                  rc-l
                  (let ((rc-e (run-self-test-w11-exif et mf im io ve vb)))
-                   (if (not (fx= rc-e 0)) rc-e (run-self-test-w11-vp8 et mf im io ve vb pn jp mdc mfw)))))))))))
+                   (if (not (fx= rc-e 0)) rc-e (run-self-test-w11-vp8 et mf im io ve vb pn jp jt mdc mfw mt vp8)))))))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1729,8 +1881,12 @@
                                           (read-file "lib/media_exif_tiff.aln") (read-file "lib/media_frame.aln")
                                           (read-file "lib/image.aln") (read-file "lib/image_ops.aln")
                                           (read-file "lib/webp_vp8_enc.aln") (read-file "lib/webp_vp8_enc_bool.aln"))
-                                        (check-decode-import-closure (decode-only-roots) "" "" nil))))))
+                                        (append
+                                          (check-w13-caller-links
+                                            (read-file "lib/jpeg.aln") (read-file "lib/jpeg_thumb.aln")
+                                            (read-file "lib/media_tile.aln") (read-file "lib/webp_vp8_decode.aln"))
+                                          (check-decode-import-closure (decode-only-roots) "" "" nil)))))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
-                   (progn (print "MEDIA_EXTRACTION_OK theorems=73") 0)))))))))))
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=82") 0)))))))))))
