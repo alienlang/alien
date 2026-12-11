@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2347,10 +2347,25 @@ pub fn xa_mty_field_cands(atoms: Val, ms: Val, k: Val, mode: Val, cx: Val, seen:
     }
 }
 
-/// Rule 4 field type over every record, map and `any` member the position may hold; returns `(type . dyn)`.
-pub fn xa_mty_field_type(st: Val, k: Val, mode: Val, pri: Val, cx: Val) -> Val {
+/// Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`.
+pub fn xa_mty_filter_rec(atoms: Val, ms: Val, rsum: Val, cx: Val, acc: Val) -> Val {
+    if atoms.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(atoms);
+        xa_mty_filter_rec(tail(atoms), ms, rsum, cx, if al_truthy(&(xa_mty_sum_may_p(rsum, nth(head(a), ms), tail(a), cx))) {
+            cons(a, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`.
+pub fn xa_mty_field_type(st: Val, k: Val, mode: Val, pri: Val, rsum: Val, cx: Val) -> Val {
     let rs = xa_mty_residual(st, pri, cx);
-    xa_mty_join_all(xa_mty_field_cands(head(rs), tail(rs), k.to_string(), string_downcase(mode.to_string()), cx, None, None), None, nth(3, cx))
+    let atoms = (if rsum.is_none() { head(rs) } else { xa_mty_filter_rec(head(rs), tail(rs), rsum, cx, None) });
+    xa_mty_join_all(xa_mty_field_cands(atoms, tail(rs), k.to_string(), string_downcase(mode.to_string()), cx, None, None), None, nth(3, cx))
 }
 
 /// Non-`nil` part of a type (for `__xa_nn`).
@@ -2382,7 +2397,7 @@ pub fn xa_mty_msrc(sdxs: Val, env: Val, state: Val, dyn_: Val, acc: Val) -> Val 
 /// default never binds as a refined newtype); returns `(type . dyn)`.
 pub fn xa_mty_eval_dflt(spec: Val, e: Val, env: Val, state: Val, dyn_: Val) -> Val {
     let mr = xa_mty_sync(nth(1, spec), env, state, dyn_);
-    let fr = xa_mty_field_type(head(mr), nth(2, spec), sym("dflt"), nth(3, spec), xa_mty_cx(state, tail(mr)));
+    let fr = xa_mty_field_type(head(mr), nth(2, spec), sym("dflt"), nth(3, spec), xa_nth_safe(4, spec), xa_mty_cx(state, tail(mr)));
     let exp = head(fr);
     let dr = xa_mty_sync(e, env, state, tail(fr));
     let _nt = (if exp.is_none() { true } else { xa_nt_gchk_refined(head(dr), exp, state, tail(dr)) });
@@ -2416,7 +2431,7 @@ pub fn xa_mty_eval(spec: Val, args: Val, env: Val, kstk: Val, state: Val, dyn_: 
         xa_gtyp_cont(head(r), env, kstk, state, tail(r))
     } else if (hd == "__xa_mfld") {
         let r = xa_mty_sync(nth(1, spec), env, state, dyn_);
-        let ft = xa_mty_field_type(head(r), nth(2, spec), nth(3, spec), nth(4, spec), xa_mty_cx(state, tail(r)));
+        let ft = xa_mty_field_type(head(r), nth(2, spec), nth(3, spec), nth(4, spec), xa_nth_safe(5, spec), xa_mty_cx(state, tail(r)));
         xa_gtyp_cont(head(ft), env, kstk, state, tail(ft))
     } else if (hd == "__xa_mdflt") {
         let r = xa_mty_eval_dflt(spec, e, env, state, dyn_);

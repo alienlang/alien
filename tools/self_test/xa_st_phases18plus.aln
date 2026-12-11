@@ -867,10 +867,22 @@
                     (cat "(def pb" (str i) " () " caps " (let ((f " nm ")) 1))")))))
       (xat-p19-builtin-defs (cdr names) caps (fx+ i 1) (cons form acc)))))
 
+;; Group probe call strings `xs` into balanced `(+ ...)` chunks of up to 32 items so `pb-all` stays within the sandbox quadratic `+` budget.
+(def xat-p19-chunk-sum (xs cur (cnt i64) groups)
+  (cond
+    ((null xs)
+     (let ((gs (if (null cur) groups (cons (cat "(+ " (string-join (reverse cur) " ") ")") groups))))
+       (if (and (pairp gs) (null (cdr gs)))
+         (car gs)
+         (cat "(+ " (string-join (reverse gs) " ") ")"))))
+    ((fx>= cnt 32)
+     (xat-p19-chunk-sum xs nil 0 (cons (cat "(+ " (string-join (reverse cur) " ") ")") groups)))
+    (t (xat-p19-chunk-sum (cdr xs) (cons (car xs) cur) (fx+ cnt 1) groups))))
+
 ;; Generate `pb-all` summing all generated builtin-reference probes so every entry is compiled and reachable.
 (def xat-p19-builtin-sum (n caps i acc)
   (if (fx>= i n)
-    (cat "(def pb-all () " caps " (+ " (string-join (reverse acc) " ") "))")
+    (cat "(def pb-all () " caps " " (xat-p19-chunk-sum (reverse acc) nil 0 nil) ")")
     (xat-p19-builtin-sum n caps (fx+ i 1) (cons (cat "(pb" (str i) ")") acc))))
 
 ;; Filter out `xa-jit-*` names for the Tier-1 sandbox parity check (since sandboxes can never hold `!jit`).

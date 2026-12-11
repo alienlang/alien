@@ -3782,14 +3782,18 @@ func xaBeWasmQNeedLoop(stk any, mx any) any {
 		rem := alTail(stk)
 		mx1 := func() any { if (alWrap((d + 1)) > mx) { return alWrap((d + 1)) }; return mx }()
 		if (pairp(qv) && alEq(alHead(qv), alSym("__xa_vec_lit"))) {
-			n := xaListLen(alTail(qv))
-			if (n >= 32) {
-				mx2 := func() any { if (alWrap((d + 2)) > mx1) { return alWrap((d + 2)) }; return mx1 }()
-				return xaBeWasmQNeedLoop(xaBeWasmQNeedList(alTail(qv), d, rem), mx2)
+			if (!alTruthy(xaAirProperListP(alTail(qv)))) {
+				panic("Malformed vector literal: improper argument list")
 			} else {
-				need := alWrap((alWrap((d + n)) + 1))
-				mx2 := func() any { if (need > mx1) { return need }; return mx1 }()
-				return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(alTail(qv), alWrap((d + 1)), rem), mx2)
+				n := xaListLen(alTail(qv))
+				if (n >= 32) {
+					mx2 := func() any { if (alWrap((d + 2)) > mx1) { return alWrap((d + 2)) }; return mx1 }()
+					return xaBeWasmQNeedLoop(xaBeWasmQNeedList(alTail(qv), d, rem), mx2)
+				} else {
+					need := alWrap((alWrap((d + n)) + 1))
+					mx2 := func() any { if (need > mx1) { return need }; return mx1 }()
+					return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(alTail(qv), alWrap((d + 1)), rem), mx2)
+				}
 			}
 		} else if (pairp(qv) && alEq(alHead(qv), alSym("__xa_map_lit"))) {
 			return xaBeWasmQNeedLoop(alCons(alCons(alWrap((d + 1)), alTail(qv)), rem), mx1)

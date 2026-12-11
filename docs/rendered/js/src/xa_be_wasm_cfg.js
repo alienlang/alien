@@ -2989,14 +2989,18 @@ function xaBeWasmQNeedLoop(stk, mx) {
     const rem = tail(stk);
     const mx1 = ((al_wrap((d + 1n)) > mx) ? al_wrap((d + 1n)) : mx);
     if ((pairp(qv) && al_eq(head(qv), sym("__xa_vec_lit")))) {
-      const n = xaListLen(tail(qv));
-      if ((n >= 32n)) {
-        const mx2 = ((al_wrap((d + 2n)) > mx1) ? al_wrap((d + 2n)) : mx1);
-        return xaBeWasmQNeedLoop(xaBeWasmQNeedList(tail(qv), d, rem), mx2);
+      if ((!al_truthy(xaAirProperListP(tail(qv))))) {
+        throw new Error("Malformed vector literal: improper argument list");
       } else {
-        const need = al_wrap((al_wrap((d + n)) + 1n));
-        const mx2 = ((need > mx1) ? need : mx1);
-        return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(tail(qv), al_wrap((d + 1n)), rem), mx2);
+        const n = xaListLen(tail(qv));
+        if ((n >= 32n)) {
+          const mx2 = ((al_wrap((d + 2n)) > mx1) ? al_wrap((d + 2n)) : mx1);
+          return xaBeWasmQNeedLoop(xaBeWasmQNeedList(tail(qv), d, rem), mx2);
+        } else {
+          const need = al_wrap((al_wrap((d + n)) + 1n));
+          const mx2 = ((need > mx1) ? need : mx1);
+          return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(tail(qv), al_wrap((d + 1n)), rem), mx2);
+        }
       }
     } else if ((pairp(qv) && al_eq(head(qv), sym("__xa_map_lit")))) {
       return xaBeWasmQNeedLoop(cons(cons(al_wrap((d + 1n)), tail(qv)), rem), mx1);

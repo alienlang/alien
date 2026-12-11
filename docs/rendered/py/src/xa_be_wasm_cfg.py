@@ -2760,14 +2760,17 @@ def xa_be_wasm_q_need_loop(stk, mx):
         rem = tail(stk)
         mx1 = (al_wrap((d + 1)) if (al_wrap((d + 1)) > mx) else mx)
         if (pairp(qv) and al_eq(head(qv), sym("__xa_vec_lit"))):
-            n = xa_list_len(tail(qv))
-            if (n >= 32):
-                mx2 = (al_wrap((d + 2)) if (al_wrap((d + 2)) > mx1) else mx1)
-                return xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(tail(qv), d, rem), mx2)
+            if (not al_truthy(xa_air_proper_list_p(tail(qv)))):
+                raise RuntimeError("Malformed vector literal: improper argument list")
             else:
-                need = al_wrap((al_wrap((d + n)) + 1))
-                mx2 = (need if (need > mx1) else mx1)
-                return xa_be_wasm_q_need_loop(xa_be_wasm_q_need_vec(tail(qv), al_wrap((d + 1)), rem), mx2)
+                n = xa_list_len(tail(qv))
+                if (n >= 32):
+                    mx2 = (al_wrap((d + 2)) if (al_wrap((d + 2)) > mx1) else mx1)
+                    return xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(tail(qv), d, rem), mx2)
+                else:
+                    need = al_wrap((al_wrap((d + n)) + 1))
+                    mx2 = (need if (need > mx1) else mx1)
+                    return xa_be_wasm_q_need_loop(xa_be_wasm_q_need_vec(tail(qv), al_wrap((d + 1)), rem), mx2)
         elif (pairp(qv) and al_eq(head(qv), sym("__xa_map_lit"))):
             return xa_be_wasm_q_need_loop(cons(cons(al_wrap((d + 1)), tail(qv)), rem), mx1)
         elif pairp(qv):

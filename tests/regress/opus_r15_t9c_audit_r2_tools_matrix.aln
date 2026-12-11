@@ -19,18 +19,29 @@
     (write-file p src)
     p))
 
+;; Runs `alien --verify`, skipping cleanly on hosts without Lean 4 (matching other regress suites).
+(def- tm-expect-lean-reject ((p str) (tok str)) -> str (!io !exec)
+  (let* ((cmd (list "./build/alien" "--file" p "--verify"))
+         (r (sys-exec cmd ""))
+         (text (cat (cadr r) (nth 2 r))))
+    (cond
+      ((fx>= (string-find text "Lean 4 binary not found" 0) 0)
+       (progn (print-err "[SKIP] opus_r15_t9c_audit_r2_tools_matrix --verify: lean not found") ""))
+      ((and (not (fx= (car r) 0)) (fx>= (string-find text tok 0) 0)) (cadr r))
+      (t (error (cat "t9c tools matrix: expected " tok " rc=-1 from " (str cmd) ": " text))))))
+
 ;; Every tool refuses a program binding `result` as a trait or impl method parameter.
-(def- tm-all-reject ((dir str) (p str)) -> str (!fs !exec)
+(def- tm-all-reject ((dir str) (p str)) -> str (!io !fs !exec)
   (let ((tok "may not name a parameter result"))
     (tm-expect (list "./build/alien" "--file" p "--call" "main") -1 tok)
     (tm-expect (list "./build/alien-eval" "--eval-file" p "--call" "main") -1 tok)
     (tm-expect (list "./build/alien-verify" "--file" p) -1 tok)
     (tm-expect (list "./build/alien-lean" "--file" p "--out" (cat dir "/out.lean")) -1 tok)
-    (tm-expect (list "./build/alien" "--file" p "--verify") -1 tok)
+    (tm-expect-lean-reject p tok)
     (tm-expect (list "./build/alien" "--file" p "--verify-native") -1 tok)))
 
 ;; #2: `result` as an impl parameter (the Lean 4 false proof of `-50 >= 50`) and as a trait parameter.
-(def- tm-result ((dir str)) -> str (!fs !exec)
+(def- tm-result ((dir str)) -> str (!io !fs !exec)
   (tm-all-reject dir
     (tm-file dir "r1" (cat "(trait (Pos a) (bump ((x a)) -> i64 (ensures (>= result 50))))\n"
                            "(impl (Pos i64) (def bump ((result i64)) -> i64 (- result 100)))\n"
@@ -78,7 +89,7 @@
       "(5 \"bcd\")")))
 
 ;; Scopes every scratch file to a private directory removed on success and failure.
-(def main () -> i64 (!fs !exec !try)
+(def main () -> i64 (!io !fs !exec !try)
   (let* ((tmp (tm-expect (list "/usr/bin/mktemp" "-d" "/tmp/opus-r15-t9c-tools.XXXXXXXX") 0 ""))
          (dir (sub tmp 0 (fx- (len tmp) 1)))
          (r (xa-try (lambda ()
