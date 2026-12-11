@@ -108,11 +108,11 @@
                  (t (raw-bytes s 0 p o)))
            (fxshr (fx+ end 11) 3) 236 n)))
 
-  ;; Scatters a systematic word through the shared data and parity column maps.
-  (def- scatter ((layout q/QrLayout) (w str) (b i64) (d i64) (j i64) (out !u8-vec)) -> !u8-vec
+  ;; Scatters a systematic word through the shared data and parity column maps (out param 0 for PWF).
+  (def- scatter ((out !u8-vec) (layout q/QrLayout) (w str) (b i64) (d i64) (j i64)) -> !u8-vec
     (if (fx= j (len w)) out
       (let ((slot (if (fx< j d) (q/qr-data-slot layout b j) (q/qr-ecc-slot layout b (fx- j d)))))
-        (scatter layout w b d (fx+ j 1) (u8-vec-set out slot (byte w j))))))
+        (scatter (u8-vec-set out slot (byte w j)) layout w b d (fx+ j 1)))))
 
   ;; Encodes short blocks followed by long blocks, reusing the generator and filling one interleave buffer.
   (def- interleave ((layout q/QrLayout) (codec rs/RsCodec) (s str) (b i64) (p i64) (out !u8-vec)) -> (res/Result str str)
@@ -120,24 +120,26 @@
       (let* ((d (q/qr-block-data layout b)) (next (fx+ p d)))
         (match (rs/rs-encode-with codec (sub s p next))
           ((res/Err e) (res/Err e))
-          ((res/Ok w) (interleave layout codec s (fx+ b 1) next (scatter layout w b d 0 out)))))))
+          ((res/Ok w) (interleave layout codec s (fx+ b 1) next (scatter out layout w b d 0)))))))
 
-  ;; Strips the reservation tag, leaving every writable module initially white.
-  (def- shade ((template u8-vec) (i i64) (out !u8-vec)) -> !u8-vec
-    (if (fx= i (len template)) out
-      (shade template (fx+ i 1) (u8-vec-set out i (fxand (u8-vec-ref template i) 1)))))
+  ;; Strips the reservation tag, leaving every writable module initially white (out param 0 for PWF, BCE).
+  (def- shade ((out !u8-vec) (template u8-vec) (i i64) (end i64)) -> !u8-vec
+    (if (fx>= i end) out
+      (shade (u8-vec-set out i (fxand (u8-vec-ref template i) 1)) template (fx+ i 1) end)))
 
-  ;; Places codewords MSB first. The remaining routed modules retain their initial zero bits.
-  (def- place ((w str) (route i32-vec) (i i64) (end i64) (out !u8-vec) (n i64)) -> str
-    (if (fx= i end) (bytes-from-tvec out 0 n)
-      (place w route (fx+ i 1) end
-        (u8-vec-set out (i32-vec-ref route i) (q/qr-bit (byte w (fxshr i 3)) (fx- 7 (fxand i 7)))) n)))
+  ;; Places codewords MSB first (out param 0 for PWF; skips zero bits since shade already zeroed writable modules).
+  (def- place ((out !u8-vec) (w str) (route i32-vec) (i i64) (end i64) (n i64)) -> str
+    (if (fx>= i end) (bytes-from-tvec out 0 n)
+      (let ((bit (q/qr-bit (byte w (fxshr i 3)) (fx- 7 (fxand i 7)))))
+        (if (fx= bit 0)
+          (place out w route (fx+ i 1) end n)
+          (place (u8-vec-set out (i32-vec-ref route i) 1) w route (fx+ i 1) end n)))))
 
   ;; Builds the final matrix from the selected (or explicitly forced) mask.
   (def- matrix ((w str) (layout q/QrLayout) (v i64) (mode sym) (e i64) (opts QrOptions)) -> QrCode
     (let* ((n (q/qrlayout-size layout)) (count (fx* n n)) (template (q/qr-template v n))
            (route (q/qr-route layout template)) (forced (qroptions-mask opts))
-           (base (place w route 0 (fxshl (len w) 3) (shade template 0 (u8-vec-make count 0)) count)))
+           (base (place (shade (u8-vec-make count 0) template 0 count) w route 0 (fxshl (len w) 3) count)))
       (if (fx>= forced 0) (make-qrcode v n (qroptions-level opts) mode forced (mask/qr-masked base n e forced route))
         (let ((best (mask/qr-best-mask base n e route)))
           (make-qrcode v n (qroptions-level opts) mode (mask/qrmask-number best) (mask/qrmask-modules best))))))

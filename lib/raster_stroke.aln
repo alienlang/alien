@@ -440,24 +440,30 @@
                        ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) by)))
                   (f64-vec-set ebuf 0 (f64 (fx+ k 1)))))))))))
 
+  ;; Emits a positively-oriented (CW in Y-down) triangle via 3-step self-tail loop (prevents 6x se-edge! Wasm32 bloat).
+  (def- se-tri-step! ((ebuf !f64-vec) (ecap i64) (rem i64)
+                      (ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> !f64-vec
+    (if (fx<= rem 0) ebuf
+      (se-tri-step! (se-edge! ebuf ecap ax ay bx by) ecap (fx- rem 1) bx by cx cy ax ay)))
+
   ;; Emits a positively-oriented (CW in Y-down) triangle directly into ebuf (0 Subpath/cons allocations).
   (def- se-tri! ((ebuf !f64-vec) (ecap i64) (ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> !f64-vec
     (let ((cross (f64- (f64* (f64- bx ax) (f64- cy ay)) (f64* (f64- by ay) (f64- cx ax)))))
       (if (m/f64-ge cross 0.0)
-        (se-edge! (se-edge! (se-edge! ebuf ecap ax ay bx by) ecap bx by cx cy) ecap cx cy ax ay)
-        (se-edge! (se-edge! (se-edge! ebuf ecap ax ay cx cy) ecap cx cy bx by) ecap bx by ax ay))))
+        (se-tri-step! ebuf ecap 3 ax ay bx by cx cy)
+        (se-tri-step! ebuf ecap 3 ax ay cx cy bx by))))
+
+  ;; Emits a quad (p0->p1->p2->p3->p0) via 4-step self-tail loop (prevents 4x se-edge! inlining bloat).
+  (def- se-quad-step! ((ebuf !f64-vec) (ecap i64) (rem i64)
+                       (ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64) (dx f64) (dy f64)) -> !f64-vec
+    (if (fx<= rem 0) ebuf
+      (se-quad-step! (se-edge! ebuf ecap ax ay bx by) ecap (fx- rem 1) bx by cx cy dx dy ax ay)))
 
   ;; Emits a quad (p0->p1->p2->p3->p0) directly into ebuf (0 Subpath/cons allocations).
   (def- se-quad! ((ebuf !f64-vec) (ecap i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                   (nx f64) (ny f64)) -> !f64-vec
-    (let* ((ax (f64- x0 nx)) (ay (f64- y0 ny))
-           (bx (f64- x1 nx)) (by (f64- y1 ny))
-           (cx (f64+ x1 nx)) (cy (f64+ y1 ny))
-           (dx (f64+ x0 nx)) (dy (f64+ y0 ny))
-           ((ebuf !f64-vec) (se-edge! ebuf ecap ax ay bx by))
-           ((ebuf !f64-vec) (se-edge! ebuf ecap bx by cx cy))
-           ((ebuf !f64-vec) (se-edge! ebuf ecap cx cy dx dy)))
-      (se-edge! ebuf ecap dx dy ax ay)))
+    (se-quad-step! ebuf ecap 4 (f64- x0 nx) (f64- y0 ny) (f64- x1 nx) (f64- y1 ny)
+      (f64+ x1 nx) (f64+ y1 ny) (f64+ x0 nx) (f64+ y0 ny)))
 
   ;; Emits arc chord edges from step i..k directly into ebuf and closes back to (ex, ey) (0 intermediate allocations).
   (def- se-fan-loop! ((ebuf !f64-vec) (ecap i64) (i i64) (k i64) (cx f64) (cy f64)

@@ -31,22 +31,25 @@
         (if (fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: ASCII exceeds byte limit")
           (res/Ok (ascii n m quiet side 0 0 (strbuf-new bytes)))))))
 
-  ;; Emits one unit square per dark module without using opaque external fonts or assets.
-  (def- svg-squares ((n i64) (m u8-vec) (quiet i64) (p i64) (out !strbuf)) -> str
+  ;; Emits one unit square per dark module without hardware divisions.
+  (def- svg-squares ((n i64) (m u8-vec) (quiet i64) (p i64) (x i64) (y i64) (out !strbuf)) -> str
     (cond
-      ((fx= p (len m)) (strbuf-to-str (strbuf-push-str! out "\"/></svg>")))
-      ((fx= (u8-vec-ref m p) 0) (svg-squares n m quiet (fx+ p 1) out))
-      (t (let* ((x (str (fx+ (fxmod p n) quiet))) (y (str (fx+ (fx/ p n) quiet)))
-                ((o1 !strbuf) (strbuf-push-str! (strbuf-push-byte! out 77) x))
-                ((o2 !strbuf) (strbuf-push-str! (strbuf-push-byte! o1 32) y)))
-           (svg-squares n m quiet (fx+ p 1) (strbuf-push-str! o2 "h1v1h-1z"))))))
+      ((fx= y n) (strbuf-to-str (strbuf-push-str! out "\"/></svg>")))
+      ((fx= x n) (svg-squares n m quiet p 0 (fx+ y 1) out))
+      ((fx= (u8-vec-ref m p) 0) (svg-squares n m quiet (fx+ p 1) (fx+ x 1) y out))
+      (t (let* ((sx (str (fx+ x quiet))) (sy (str (fx+ y quiet)))
+                ((o1 !strbuf) (strbuf-push-str! (strbuf-push-byte! out 77) sx))
+                ((o2 !strbuf) (strbuf-push-str! (strbuf-push-byte! o1 32) sy)))
+           (svg-squares n m quiet (fx+ p 1) (fx+ x 1) y (strbuf-push-str! o2 "h1v1h-1z"))))))
 
-  ;; Counts the precise SVG path length without constructing path text.
-  (def- svg-size ((n i64) (m u8-vec) (quiet i64) (p i64) (total i64)) -> i64
-    (if (fx= p (len m)) total
-      (svg-size n m quiet (fx+ p 1)
-        (if (fx= (u8-vec-ref m p) 0) total
-          (fx+ total (fx+ 10 (fx+ (digits (fx+ (fxmod p n) quiet)) (digits (fx+ (fx/ p n) quiet)))))))))
+  ;; Counts the precise SVG path length without hardware divisions or constructing path text.
+  (def- svg-size ((n i64) (m u8-vec) (quiet i64) (p i64) (x i64) (y i64) (total i64)) -> i64
+    (cond
+      ((fx= y n) total)
+      ((fx= x n) (svg-size n m quiet p 0 (fx+ y 1) total))
+      ((fx= (u8-vec-ref m p) 0) (svg-size n m quiet (fx+ p 1) (fx+ x 1) y total))
+      (t (svg-size n m quiet (fx+ p 1) (fx+ x 1) y
+           (fx+ total (fx+ 10 (fx+ (digits (fx+ x quiet)) (digits (fx+ y quiet)))))))))
 
   ;; QR coordinates are in 0..8368, so four decimal digits always suffice.
   (def- digits ((n i64)) -> i64 (cond ((fx< n 10) 1) ((fx< n 100) 2) ((fx< n 1000) 3) (t 4)))
@@ -58,15 +61,28 @@
              (header (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" px "\" height=\"" px
                        "\" viewBox=\"0 0 " s " " s "\" shape-rendering=\"crispEdges\"><path fill=\"white\" d=\"M0 0h"
                        s "v" s "H0z\"/><path d=\""))
-             (bytes (svg-size n m quiet 0 (fx+ 9 (len header)))))
+             (bytes (svg-size n m quiet 0 0 0 (fx+ 9 (len header)))))
         (if (fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: SVG exceeds byte limit")
-          (res/Ok (svg-squares n m quiet 0 (strbuf-push-str! (strbuf-new bytes) header)))))))
+          (res/Ok (svg-squares n m quiet 0 0 0 (strbuf-push-str! (strbuf-new bytes) header)))))))
 
-  ;; Rasterizes with integer module scaling, leaving the quiet zone opaque white.
-  (def- pixels ((n i64) (m u8-vec) (quiet i64) (scale i64) (side i64) (p i64) (out !u8-vec)) -> u8-vec
-    (if (fx= p (len out)) out
-      (let ((x (fx- (fx/ (fxmod p side) scale) quiet)) (y (fx- (fx/ (fx/ p side) scale) quiet)))
-        (pixels n m quiet scale side (fx+ p 1) (u8-vec-set out p (if (dark? n m x y) 0 255))))))
+  ;; Fills one horizontal dark span of width scale into out (out param 0 for PWF, BCE).
+  (def- fill-dark-span ((out !u8-vec) (p i64) (end i64)) -> !u8-vec
+    (if (fx>= p end) out (fill-dark-span (u8-vec-set out p 0) (fx+ p 1) end)))
+
+  ;; Fills one scale x scale dark module square into a pre-whitened raster (out param 0 for PWF).
+  (def- fill-dark-box ((out !u8-vec) (rowp i64) (side i64) (scale i64) (sy i64)) -> !u8-vec
+    (if (fx>= sy scale) out
+      (fill-dark-box (fill-dark-span out rowp (fx+ rowp scale)) (fx+ rowp side) side scale (fx+ sy 1))))
+
+  ;; Rasterizes only dark modules onto a 255-initialized buffer (zero idiv, skips all quiet-zone and light modules).
+  (def- pixels-dark ((out !u8-vec) (m u8-vec) (n i64) (quiet i64) (scale i64) (side i64) (x i64) (y i64)) -> u8-vec
+    (cond
+      ((fx= y n) out)
+      ((fx= x n) (pixels-dark out m n quiet scale side 0 (fx+ y 1)))
+      ((fx= (u8-vec-ref m (fx+ (fx* y n) x)) 0)
+       (pixels-dark out m n quiet scale side (fx+ x 1) y))
+      (t (let ((rp (fx+ (fx* (fx* (fx+ y quiet) scale) side) (fx* (fx+ x quiet) scale))))
+           (pixels-dark (fill-dark-box out rp side scale 0) m n quiet scale side (fx+ x 1) y)))))
 
   ;; Checks raster lanes and exact PNG size (stored DEFLATE) before allocating either buffer.
   (def qr-png ((n i64) (m u8-vec) (scale int) (quiet int) (lim q/QrLimits)) -> (res/Result str str)
@@ -76,6 +92,6 @@
           (let* ((pixels-count (fx* side side)) (raw (fx+ pixels-count side))
                  (bytes (fx+ (fx+ raw 63) (fx* 5 (fx/ (fx+ raw 65534) 65535)))))
             (if (fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: PNG exceeds byte limit")
-              (match (img/image-make side side 1 8 (pixels n m quiet scale side 0 (u8-vec-make pixels-count 0)))
+              (match (img/image-make side side 1 8 (pixels-dark (u8-vec-make pixels-count 255) m n quiet scale side 0 0))
                 ((res/Err e) (res/Err e))
                 ((res/Ok im) (png/png-encode-opts im 0 'none))))))))))
