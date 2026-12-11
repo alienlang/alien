@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="assets/alien-audio-dsp-showcase.gif" alt="AlienAudio Real-Time DSP Studio Showcase GIF" width="640"><br>
-  <em><a href="../examples/audio_rt/studio/">AudioWorklet DSP Studio</a> showcase (12 audited direct <code>wasm32</code> SIMD128 modules: 64-voice synth, 8-band EQ, 14.4 KB 1s dynamic convolver, Freeverb, 3D Binaural HRTF, STFT Phase-Vocoder, 3-band LR4 Multiband Comp, Neural RNN-VAD, W8 NS, and Dual-Filter W9 AEC; built via <code>examples/audio_rt/studio/render_showcase_gif.aln</code>).</em>
+  <em><a href="https://alienlang.github.io/alien/audio/">Live AudioWorklet DSP Studio</a> showcase (12 audited direct <code>wasm32</code> SIMD128 modules: 64-voice synth, 8-band EQ, 14.4 KB 1s dynamic convolver, Freeverb, 3D Binaural HRTF, STFT Phase-Vocoder, 3-band LR4 Multiband Comp, Neural RNN-VAD, W8 NS, and Dual-Filter W9 AEC; built via <code>examples/audio_rt/studio/render_showcase_gif.aln</code>).</em>
 </p>
 
 - **Direct x86-64 AVX2/FMA (`audio_rt.emit_x64`)**: zero-clang freestanding ELF64 `EM_X86_64` relocatable objects with structured linear-scan register allocation (`audio_rt.x64_regalloc`), pure-AVX2/FMA denormal/NaN guarding, cached baseline-SSE2 CPUID/XGETBV dispatcher, and fail-closed decoded section 6.5/6.6 verification (`audio_rt.x64_audit`, `audio_rt.x64_audit_c11`), running `1.08x-1.31x` faster than freestanding C11 `-O2 -march=x86-64-v3` on W1/W2 with 0-ULP parity.
