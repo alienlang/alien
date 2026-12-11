@@ -116,6 +116,12 @@
           (find-best-merge-loop (cdr ids) merges-map p rk)
           (find-best-merge-loop (cdr ids) merges-map best-pair best-rank)))))
 
+  ;; Converts merge rank r into token ID 256 + r, rejecting negative or 61-bit-overflowing hand-built ranks.
+  (def- merge-token-id ((r i64)) -> i64
+    (if (or (fx< r 0) (fx> r 1152921504606846719))
+      (error "bpe-encode: merge rank overflows 61-bit token id")
+      (fx+ 256 r)))
+
   ;; Reference encoder defining the semantics: merge every occurrence of the lowest-ranked pair, repeat.
   (def- encode-reference ((ids (list i64)) (merges-map (map (pair i64 i64) i64))) -> (list i64)
     (if (or (null ids) (null (cdr ids)))
@@ -125,7 +131,7 @@
              (br (cdr best)))
         (if (or (null bp) (fx< br 0))
           ids
-          (encode-reference (replace-pair-loop ids (car bp) (cdr bp) (fx+ 256 br) nil) merges-map)))))
+          (encode-reference (replace-pair-loop ids (car bp) (cdr bp) (merge-token-id br) nil) merges-map)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Chunked node store
@@ -282,7 +288,7 @@
                 (fx>= j n)
                 (not (fx= (at cj oj) b)))
           (enc-pass v z buckets merges n hp r a b (cdr occ))
-          (let* ((c (fx+ 256 r))
+          (let* ((c (merge-token-id r))
                  (k (at cj (fx+ oj 1)))
                  (ck (if (fx< k n) (get-or v (fx+ (fxshr k 3) 1) z) z))
                  (ok (fx* 4 (fxand k 7)))
