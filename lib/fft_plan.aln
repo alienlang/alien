@@ -205,26 +205,36 @@
             (im (f64-vec-ref tim j)))
         (tw-half (f64-vec-set tre idx (f64- 0.0 re)) (f64-vec-set tim idx (f64- 0.0 im)) (fx+ j 1) half))))
 
-  ;; Builds length-n forward twiddle vectors (cos(2*pi*k/n), -sin(2*pi*k/n)) for power-of-two n >= 1.
+  ;; Direct cos/sin fallback for non-power-of-two twiddle tables (fills [0..count) with angle step).
+  (def- tw-direct-loop ((tre !f64-vec) (tim !f64-vec) (k i64) (count i64) (step f64)) -> (pair f64-vec f64-vec)
+    (if (fx>= k count)
+      (cons tre tim)
+      (let ((ang (f64* (f64 k) step)))
+        (tw-direct-loop (f64-vec-set tre k (mp/cos ang)) (f64-vec-set tim k (f64- 0.0 (mp/sin ang)))
+          (fx+ k 1) count step))))
+
+  ;; Builds length-n forward twiddle vectors (cos(2*pi*k/n), -sin(2*pi*k/n)) for n >= 1 (pow2 fast path, direct fallback).
   ;; Chains 4 clean BCE-versioned canonical passes preserving linear !f64-vec ownership (bit-identical including +/-0.0).
   (def build-twiddles ((n i64)) -> (pair f64-vec f64-vec)
     (cond
       ((fx<= n 1) (cons (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 0.0))))
       ((fx= n 2) (cons (f64-vec-from-list (list 1.0 -1.0)) (f64-vec-from-list (list 0.0 0.0))))
       ((fx= n 4) (cons (f64-vec-from-list (list 1.0 0.0 -1.0 0.0)) (f64-vec-from-list (list 0.0 -1.0 0.0 1.0))))
-      (t
+      ((is-pow2-p n)
        (let ((q (fxshr n 2)))
-         (tw-oct0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 (fxshr q 1) q (f64/ (fft-two-pi) (f64 n)) nil)))))
+         (tw-oct0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 (fxshr q 1) q (f64/ (fft-two-pi) (f64 n)) nil)))
+      (t
+       (tw-direct-loop (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n (f64/ (fft-two-pi) (f64 n))))))
 
-  ;; Builds only the first half [0..n) of W_(2n) for power-of-two n >= 2, reusing interior even lanes from tw(n).
-  ;; Validates that n is a power of two >= 2 and (twr, twi) match length n (falling back cleanly to build-twiddles).
+  ;; Builds only the first half [0..n) of W_(2n) for n >= 1, reusing interior even lanes from tw(n) when pow2.
+  ;; Falls back to exact direct cos/sin evaluation for non-power-of-two n instead of octant mirroring.
   (def build-half-twiddles ((n i64) (twr f64-vec) (twi f64-vec)) -> (pair f64-vec f64-vec)
     (cond
-      ((or (fx< n 2) (not (is-pow2-p n)))
-       (let ((full (build-twiddles (if (fx< n 1) 1 (fxshl n 1)))))
-         (cons (copy-f64-range (car full) 0 (if (fx< n 1) 0 n))
-           (copy-f64-range (cdr full) 0 (if (fx< n 1) 0 n)))))
+      ((fx<= n 0) (cons (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+      ((fx= n 1) (cons (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 0.0))))
       ((fx= n 2) (cons (f64-vec-from-list (list 1.0 0.0)) (f64-vec-from-list (list 0.0 -1.0))))
+      ((not (is-pow2-p n))
+       (tw-direct-loop (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n (f64/ (fft-pi) (f64 n))))
       ((and (fx= (f64-vec-len twr) n) (fx= (f64-vec-len twi) n))
        (let ((q (fxshr n 1)))
          (tw-oct0-odd (f64-vec-make n 0.0) (f64-vec-make n 0.0) twr twi 0 (fxshr q 1) q

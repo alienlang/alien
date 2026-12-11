@@ -13,17 +13,26 @@
           m3-depth-u16 m3-emit-quad-z m3-emit-octahedron-z)
 
   (def m3-clamp ((x f64) (lo f64) (hi f64)) -> f64
-    (if (or (not (f64= x x)) (f64< x lo)) lo (if (f64> x hi) hi x)))
+    (cond
+      ((or (not (f64= x x)) (f64< x lo)) lo)
+      ((f64> x hi) hi)
+      (t x)))
 
   (def m3-clamp01 ((x f64)) -> f64
-    (if (f64< x 0.0) 0.0 (if (f64> x 1.0) 1.0 x)))
+    (cond
+      ((or (not (f64= x x)) (f64< x 0.0)) 0.0)
+      ((f64> x 1.0) 1.0)
+      (t x)))
 
   (def m3-lerp ((a f64) (b f64) (t f64)) -> f64
     (f64+ a (f64* (f64- b a) t)))
 
   (def- ch-byte ((v f64)) -> i64
     (let ((iv (f64->int (f64* (m3-clamp01 v) 255.0))))
-      (if (fx< iv 0) 0 (if (fx> iv 255) 255 iv))))
+      (cond
+        ((fx< iv 0) 0)
+        ((fx> iv 255) 255)
+        (t iv))))
 
   (def m3-pack-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
     (fxor (fxshl (fxand r 255) 24)
@@ -117,28 +126,40 @@
       (if (f64< zf 0.6)
         db
         (let* ((fog-t (m3-clamp01 (f64/ zf fog-dist)))
-               (x0 (f64- bx hx)) (x1 (f64+ bx hx))
-               (y0 (f64- by hy)) (y1 (f64+ by hy))
+               (x0 (f64- bx hx))
+               (x1 (f64+ bx hx))
+               (y0 (f64- by hy))
+               (y1 (f64+ by hy))
                ;; Front face corners (zf)
-               (flbx (m3-proj-x x0 y0 zf cx focal cr sr)) (flby (m3-proj-y x0 y0 zf cy focal cr sr))
-               (frbx (m3-proj-x x1 y0 zf cx focal cr sr)) (frby (m3-proj-y x1 y0 zf cy focal cr sr))
-               (frtx (m3-proj-x x1 y1 zf cx focal cr sr)) (frty (m3-proj-y x1 y1 zf cy focal cr sr))
-               (fltx (m3-proj-x x0 y1 zf cx focal cr sr)) (flty (m3-proj-y x0 y1 zf cy focal cr sr))
+               (flbx (m3-proj-x x0 y0 zf cx focal cr sr))
+               (flby (m3-proj-y x0 y0 zf cy focal cr sr))
+               (frbx (m3-proj-x x1 y0 zf cx focal cr sr))
+               (frby (m3-proj-y x1 y0 zf cy focal cr sr))
+               (frtx (m3-proj-x x1 y1 zf cx focal cr sr))
+               (frty (m3-proj-y x1 y1 zf cy focal cr sr))
+               (fltx (m3-proj-x x0 y1 zf cx focal cr sr))
+               (flty (m3-proj-y x0 y1 zf cy focal cr sr))
                ;; Back face corners (zb)
-               (blbx (m3-proj-x x0 y0 zb cx focal cr sr)) (blby (m3-proj-y x0 y0 zb cy focal cr sr))
-               (brbx (m3-proj-x x1 y0 zb cx focal cr sr)) (brby (m3-proj-y x1 y0 zb cy focal cr sr))
-               (brtx (m3-proj-x x1 y1 zb cx focal cr sr)) (brty (m3-proj-y x1 y1 zb cy focal cr sr))
-               (bltx (m3-proj-x x0 y1 zb cx focal cr sr)) (blty (m3-proj-y x0 y1 zb cy focal cr sr))
+               (blbx (m3-proj-x x0 y0 zb cx focal cr sr))
+               (blby (m3-proj-y x0 y0 zb cy focal cr sr))
+               (brbx (m3-proj-x x1 y0 zb cx focal cr sr))
+               (brby (m3-proj-y x1 y0 zb cy focal cr sr))
+               (brtx (m3-proj-x x1 y1 zb cx focal cr sr))
+               (brty (m3-proj-y x1 y1 zb cy focal cr sr))
+               (bltx (m3-proj-x x0 y1 zb cx focal cr sr))
+               (blty (m3-proj-y x0 y1 zb cy focal cr sr))
                (c-front (m3-fog-rgba (m3-shade-specular base-rgba 1.02 (f64* (f64- 1.0 fog-t) 0.52) rim-rgba) fog-rgba fog-t))
                (c-top   (m3-fog-rgba (m3-shade-specular base-rgba 1.32 (f64* (f64- 1.0 fog-t) 0.78) rim-rgba) fog-rgba fog-t))
                (c-side  (m3-fog-rgba (m3-shade-rgba base-rgba 0.68) fog-rgba fog-t))
                (c-rim   (m3-fog-rgba rim-rgba fog-rgba (f64* fog-t 0.65)))
                ;; Draw inner side face facing camera (bx > 0 => left side visible; bx < 0 => right side visible)
-               (d1 (if (f64> bx 0.05)
-                     (m3-emit-quad db 0 blbx blby flbx flby fltx flty bltx blty c-side)
-                     (if (f64< bx -0.05)
-                       (m3-emit-quad db 0 frbx frby brbx brby brtx brty frtx frty c-side)
-                       db)))
+               (d1
+                 (cond
+                   ((f64> bx 0.05)
+                    (m3-emit-quad db 0 blbx blby flbx flby fltx flty bltx blty c-side))
+                   ((f64< bx -0.05)
+                    (m3-emit-quad db 0 frbx frby brbx brby brtx brty frtx frty c-side))
+                   (t db)))
                ;; Draw top face if below camera eye (y1 < 0.8)
                (d2 (if (f64< y1 0.85)
                      (m3-emit-quad d1 0 fltx flty frtx frty brtx brty bltx blty c-top)
@@ -425,5 +446,4 @@
              (d5 (gdraw/agdl-tri-z d4 0 zb0 bx by p1x p1y p0x p0y c-md))
              (d6 (gdraw/agdl-tri-z d5 0 zb1 bx by p2x p2y p1x p1y c-lo))
              (d7 (gdraw/agdl-tri-z d6 0 zb2 bx by p3x p3y p2x p2y c-dk)))
-        (gdraw/agdl-tri-z d7 0 zb3 bx by p0x p0y p3x p3y c-lo))))
-)
+        (gdraw/agdl-tri-z d7 0 zb3 bx by p0x p0y p3x p3y c-lo)))))
