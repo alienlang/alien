@@ -1614,7 +1614,10 @@
                         (ht (dw-vec-build-ht-cols mrtbl rk rkeep))
                         (nr (dwvechashtable-nrows ht)))
                    (cond
-                     ((fx= nr 0) (res/Ok (cons t nil)))
+                     ((fx= nr 0)
+                      (if (and (not (null lpred)) (not (p/dw-pred-total-p lpred)))
+                        (res/Ok (cons nil nil))
+                        (res/Ok (cons t nil))))
                      ((or (fx> nr 65536) (fx> ltot (fx/ 1000000000 nr))) (res/Ok (cons nil nil)))
                      (t
                       (let* ((bcols (dwvechashtable-bcols ht))
