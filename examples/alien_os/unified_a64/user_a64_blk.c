@@ -28,8 +28,8 @@ uint32_t a64_blk_admit_request(uint32_t src_dom, uint16_t op, uint32_t lba) {
 static uint64_t g_blk_ops_ok = 0ULL;
 static uint64_t g_blk_ops_err = 0ULL;
 
-static int64_t blk_exec_io(uint64_t blk_op, uint64_t sector) {
-  int64_t rc = u_sys_blk_io(0ULL, blk_op, sector, 0ULL);
+static int64_t blk_exec_io(uint64_t blk_op, uint64_t sector, uint64_t buf_va) {
+  int64_t rc = u_sys_blk_io(0ULL, blk_op, sector, buf_va);
   if (rc != A64_OK) {
     return rc;
   }
@@ -45,7 +45,7 @@ int main(void) {
   if (u_sys_blk_io(0ULL, A64_BLK_OP_INIT, 0ULL, 0ULL) != A64_OK) {
     return 11;
   }
-  if (blk_exec_io(A64_BLK_OP_READ, (uint64_t)A64_REGION3_MIN_LBA * 8ULL) < 0LL) {
+  if (blk_exec_io(A64_BLK_OP_READ, (uint64_t)A64_REGION3_MIN_LBA * 8ULL, 0ULL) < 0LL) {
     return 12;
   }
 
@@ -54,50 +54,66 @@ int main(void) {
     return 13;
   }
 
-  /* 3. Authenticated Region-3 block IPC dispatch loop. */
+  /* 3. Authenticated Region-3 block IPC dispatch loop (ignores reply words; moves 4 KiB I/O page back). */
   for (;;) {
-    uint64_t src_dom = 0ULL;
-    int64_t raw = u_sys_ipc_wait(&src_dom);
+    uint64_t src_word = 0ULL;
+    uint64_t rx_page_va = 0ULL;
+    int64_t raw = u_sys_ipc_wait_ex(&src_word, &rx_page_va);
     if (raw < 0LL) {
       continue;
     }
     uint64_t msg = (uint64_t)raw;
+    uint32_t src_dom = A64_IPC_SRC_DOM(src_word);
+    uint64_t src_gen = A64_IPC_SRC_GEN(src_word);
+    if ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL || src_dom == 0U || src_gen == 0ULL) {
+      if (rx_page_va != 0ULL) {
+        (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
+      }
+      continue;
+    }
     uint16_t op = a64_ipc_msg_op(msg);
     uint32_t arg = a64_ipc_msg_arg30(msg);
-    uint32_t err = a64_blk_admit_request((uint32_t)src_dom, op, arg);
+    uint64_t rep_flags = (rx_page_va != 0ULL) ? (A64_IPC_F_REPLY | A64_IPC_F_MOVE_PAGE) : A64_IPC_F_REPLY;
+    uint32_t err = a64_blk_admit_request(src_dom, op, arg);
     if (err != CAP_ERR_OK) {
       g_blk_ops_err++;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, (uint16_t)err, A64_OUTCOME_CLEAN_NONE, 0U),
-                                0ULL, A64_IPC_F_REPLY);
+      if (rx_page_va != 0ULL) {
+        u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
+      }
+      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, (uint16_t)err, A64_OUTCOME_CLEAN_NONE, 0U),
+                                rx_page_va, rep_flags);
       continue;
     }
 
     if (op == OP_BLK_PING) {
       g_blk_ops_ok++;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_CLEAN_NONE, arg),
-                                0ULL, A64_IPC_F_REPLY);
+      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_CLEAN_NONE, arg),
+                                rx_page_va, rep_flags);
       continue;
     }
 
     int64_t io_rc = A64_EINVAL;
     if (op == OP_BLK_FLUSH) {
-      io_rc = blk_exec_io(A64_BLK_OP_FLUSH, 0ULL);
+      io_rc = blk_exec_io(A64_BLK_OP_FLUSH, 0ULL, 0ULL);
     } else if (op == OP_BLK_READ_4K) {
-      io_rc = blk_exec_io(A64_BLK_OP_READ, (uint64_t)arg * 8ULL);
+      io_rc = blk_exec_io(A64_BLK_OP_READ, (uint64_t)arg * 8ULL, rx_page_va);
     } else if (op == OP_BLK_WRITE_4K) {
-      io_rc = blk_exec_io(A64_BLK_OP_WRITE, (uint64_t)arg * 8ULL);
+      io_rc = blk_exec_io(A64_BLK_OP_WRITE, (uint64_t)arg * 8ULL, rx_page_va);
     }
 
     if (io_rc >= 0LL) {
       g_blk_ops_ok++;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, 0U),
-                                0ULL, A64_IPC_F_REPLY);
+      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, 0U),
+                                rx_page_va, rep_flags);
     } else {
       g_blk_ops_err++;
+      if (rx_page_va != 0ULL) {
+        u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
+      }
       uint32_t oc = (op == OP_BLK_READ_4K) ? (uint32_t)A64_OUTCOME_CLEAN_NONE
                                            : (uint32_t)A64_OUTCOME_INDETERMINATE;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, CAP_ERR_DEV_FAULT, oc, 0U),
-                                0ULL, A64_IPC_F_REPLY);
+      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_DEV_FAULT, oc, 0U),
+                                rx_page_va, rep_flags);
     }
   }
 }
