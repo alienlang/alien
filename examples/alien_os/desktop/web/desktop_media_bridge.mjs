@@ -310,9 +310,9 @@ async function fetchVerifiedBytes(fetchFn, url, expectedSha, genOk) {
 const buildSensorConstraints = (sensorId, raw) => { const c = (raw && typeof raw === 'object') ? raw : {}; return sensorId === SENSOR_CAMERA ? { video: (c.video && typeof c.video === 'object') ? { ...c.video } : true, audio: false } : { audio: (c.audio && typeof c.audio === 'object') ? { ...c.audio } : true, video: false }; };
 export const classifySessionDisposition = (cause, ctx = {}) => {
   if (cause !== 'power_lost_4') return PAUSE_CAUSES.has(cause) ? MEDIA_DISPOSITION.PAUSE : MEDIA_DISPOSITION.TERMINAL;
-  if (ctx.duringPendingResume) return MEDIA_DISPOSITION.TERMINAL;
-  if (ctx.cycleTuple) { const t = ctx.cycleTuple; return (posId(ctx.powerEp) && ctx.powerEp === t.powerEp && posId(ctx.sessEp) && ctx.sessEp === t.sessEp && Boolean(ctx.expiryRailOff)) ? MEDIA_DISPOSITION.PAUSE : MEDIA_DISPOSITION.TERMINAL; }
-  return ctx.correlatedExpiryRailOff ? MEDIA_DISPOSITION.PAUSE : MEDIA_DISPOSITION.TERMINAL;
+  if (ctx.duringPendingResume || !ctx.cycleTuple) return MEDIA_DISPOSITION.TERMINAL;
+  const t = ctx.cycleTuple;
+  return (posId(ctx.powerEp) && ctx.powerEp === t.powerEp && posId(ctx.sessEp) && ctx.sessEp === t.sessEp && Boolean(ctx.expiryRailOff)) ? MEDIA_DISPOSITION.PAUSE : MEDIA_DISPOSITION.TERMINAL;
 };
 export class BrokerResampler441To48 {
   constructor() { this.outBuf = new Int16Array(960); this.reset(); }
@@ -416,7 +416,7 @@ export class MediaSlotController {
     if (!this.canSampleOrIngest(origEpoch)) return { ok: false, dropped: true, slotState: this.slotState };
     const raw = msg.pcm, i16 = raw instanceof Int16Array ? raw : (raw instanceof ArrayBuffer && (raw.byteLength % 2) === 0 ? new Int16Array(raw) : null);
     if (!i16 || i16.length !== 960) return { ok: false, dropped: true, code: 'ERR_BAD_PCM_LEN', slotState: this.slotState };
-    const out = this._cycle.audioCtx?.sampleRate === 44100 ? this._resampler.ingestBlock(i16) : [i16];
+    const out = this._cycle.audioCtx?.sampleRate === 44100 ? this._resampler.ingestBlock(i16) : [i16.slice()];
     for (const blk of out) this.onPcmBlock?.(blk, origEpoch); return { ok: true, emitted: out.length };
   }
   async attachLazyAdsp(observer) { if (this.slotState !== SLOT_ACTIVE || !this._cycle) return { ok: false, code: 'ERR_NOT_ACTIVE' }; if (this._cycle.adspObserver && this._cycle.adspObserver !== observer) this._cycle.adspObserver.disconnect(); this._cycle.adspObserver = observer; return observer.attachAfterActive({ audioCtx: this._cycle.audioCtx, sourceNode: this._cycle.sourceNode, epoch: this._cycle.epoch }); }
@@ -456,13 +456,11 @@ export class MediaSlotController {
           if (!cycle.audioCtx) { if ((cs = checkStepSync())) return failStep(cs); cycle.audioCtx = this.createAudioContext({ sampleRate: 48000 }); this.hasAudioCtx = 1; }
           if (cycle.audioCtx.sampleRate !== 48000 && cycle.audioCtx.sampleRate !== 44100) return failRetire('ERR_UNSUPPORTED_RATE');
           if (cycle.audioCtx.state === 'suspended' && typeof cycle.audioCtx.resume === 'function') { if ((cs = checkStepSync())) return failStep(cs); await cycle.audioCtx.resume(); if ((cs = checkStepSync())) return failStep(cs); }
-          if (this.expectedWorkletSha256 !== undefined) {
-            if (!HEX64_RE.test(this.expectedWorkletSha256)) return failRetire('ERR_CORRUPT', 'invalid worklet sha256 pin');
-            const wr = await fetchVerifiedBytes(this.fetchFn, this.workletUrl, this.expectedWorkletSha256, stillMine);
-            if (wr.stale) return { ok: false, code: 'ERR_STALE_EPOCH', slotState: this.slotState }; if ((cs = checkStepSync())) return failStep(cs); if (wr.err) return failRetire('ERR_CORRUPT', `worklet_${wr.err}`);
-            const pinned = this.createBlobUrl(wr.bytes); if (!pinned) return failRetire('ERR_STATE', 'blob_url_unavailable');
-            try { await this.addWorkletModule(cycle.audioCtx, pinned.url); } finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
-          } else { if ((cs = checkStepSync())) return failStep(cs); await this.addWorkletModule(cycle.audioCtx, this.workletUrl); }
+          if (!HEX64_RE.test(this.expectedWorkletSha256 ?? '')) return failRetire('ERR_CORRUPT', 'missing worklet sha256 pin');
+          const wr = await fetchVerifiedBytes(this.fetchFn, this.workletUrl, this.expectedWorkletSha256, stillMine);
+          if (wr.stale) return { ok: false, code: 'ERR_STALE_EPOCH', slotState: this.slotState }; if ((cs = checkStepSync())) return failStep(cs); if (wr.err) return failRetire('ERR_CORRUPT', `worklet_${wr.err}`);
+          const pinned = this.createBlobUrl(wr.bytes); if (!pinned) return failRetire('ERR_STATE', 'blob_url_unavailable');
+          try { await this.addWorkletModule(cycle.audioCtx, pinned.url); } finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
           if ((cs = checkStepSync())) return failStep(cs);
           const node = this.createWorkletNode(cycle.audioCtx, 'alien-pcm-capture', { processorOptions: { epoch: myEpoch } });
           cycle.workletNode = node; this.hasWorklet = 1; this.workletDrained = 0;
