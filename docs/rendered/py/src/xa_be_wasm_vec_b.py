@@ -4697,7 +4697,19 @@ def xa_be_wasm_v_shadow_one(f, max_slots, avail_bytes, mc):
     blks = xa_air_fn_blocks(f)
     nb = xa_air_v_nblks(blks)
     nogc = ({} if (mc is None) else (lambda g: ({} if (g is None) else g))(mc.get("nogc")))
-    scan = (None if (avail_bytes <= 0) else xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, {}, None, None))
+    fn_res = (
+        lambda info:
+            (xa_be_wasm_res_vts(xa_air_fn_rets(f)) if (info is None) else xa_be_wasm_info_rvts(info))
+    )((
+            None
+            if ((mc is None) or (mc.get("fns") is None))
+            else xa_be_wasm_fn_info(xa_air_fn_name(f), mc)
+        ))
+    scan = (
+        None
+        if (avail_bytes <= 0)
+        else xa_be_wasm_scan_fn(blks, 0, nb, fn_res, mc, 0, 0, {}, None, None)
+    )
     s = (0 if (scan is None) else nth(0, scan))
     r = (0 if (scan is None) else nth(1, scan))
     has_call = (None if (scan is None) else nth(4, scan))
