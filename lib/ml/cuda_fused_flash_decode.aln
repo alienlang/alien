@@ -634,14 +634,18 @@
             "L_RD_RET:"
             "  ret; }")))))
 
-  ;; Return all 7 PTX kernels for arch ("sm_80" or "sm_90").
+  ;; Return all 10 PTX kernels for arch ("sm_80" or "sm_90").
   (def ffd-all-kernels-for ((arch str)) -> (list FfdKernel)
     (check-arch! arch)
-    (cons (make-ffdkernel (tc/ffd-tc-name) (tc/ffd-tc-ptx arch) (tc/ffd-tc-threads))
-          (flatmap (lambda ((dt sym))
-                     (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
-                           (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
-                   (list 'bf16 'f16 'f32))))
+    (append
+      (flatmap (lambda ((dt sym))
+                 (list (make-ffdkernel (tc/ffd-tc-name dt nil) (tc/ffd-tc-ptx arch dt nil) (tc/ffd-tc-threads))
+                       (make-ffdkernel (tc/ffd-tc-name dt t) (tc/ffd-tc-ptx arch dt t) (tc/ffd-tc-threads))))
+               (list 'bf16 'f16))
+      (flatmap (lambda ((dt sym))
+                 (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
+                       (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
+               (list 'bf16 'f16 'f32))))
 
   (def- rd ((dt sym) (ref str)) -> str (cat "r:" (dt-tag dt) ":" ref))
   (def- wr ((dt sym) (ref str)) -> str (cat "w:" (dt-tag dt) ":" ref))
@@ -669,14 +673,23 @@
            (p2 (mr/pe-alloc p1 'f32 bhqs nil)) (r-pl (mr/pe-last-reg p2))
            (p3 (mr/pe-alloc p2 dt (fx* (fx* b hq) d) nil)) (r-o (mr/pe-last-reg p3))
            (p4 (mr/pe-alloc p3 'f32 (fx* b hq) nil)) (r-lse (mr/pe-last-reg p4))
-           (use-g4 (and (eq dt 'bf16) (fx= d 128) (fx= hq (fx* hkv 4))
-                        (not (flashdecodecfg-paged c)) (not (f64> (flashdecodecfg-softcap c) 0.0))))
-           (p5 (if use-g4
-                 (mr/pe-klaunch "ffd" p4 kids (tc/ffd-tc-name) (list s hkv b) (tc/ffd-tc-threads)
-                   (list (rd dt rq) (rd dt rk) (rd dt rv)
-                         (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
-                         (u32a b) (u32a hq) (u32a hkv) (u32a tkv) (u32a s)
-                         (f32a (flashdecodecfg-scale c))))
+           (pg (flashdecodecfg-paged c)) (ps (flashdecodecfg-page-size c))
+           (gqa (fx/ hq hkv))
+           (use-tc (and (or (eq dt 'bf16) (eq dt 'f16)) (fx= d 128)
+                        (fx>= gqa 1) (fx<= gqa 8) (fx= hq (fx* gqa hkv))
+                        (not (f64> (flashdecodecfg-softcap c) 0.0))
+                        (or (not pg) (and (fx>= ps 16) (fx= (fxmod ps 16) 0)))))
+           (p5 (if use-tc
+                 (mr/pe-klaunch "ffd" p4 kids (tc/ffd-tc-name dt pg) (list s hkv b) (tc/ffd-tc-threads)
+                   (if pg
+                     (list (rd dt rq) (rd dt rk) (rd dt rv) (cat "r:i32:" rbt)
+                           (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
+                           (u32a b) (u32a hq) (u32a hkv) (u32a tkv) (u32a s) (u32a ps)
+                           (f32a (flashdecodecfg-scale c)))
+                     (list (rd dt rq) (rd dt rk) (rd dt rv)
+                           (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
+                           (u32a b) (u32a hq) (u32a hkv) (u32a tkv) (u32a s)
+                           (f32a (flashdecodecfg-scale c)))))
                  (mr/pe-klaunch "ffd" p4 kids (ffd-split-name dt) (list s hq b) 128
                    (list (rd dt rq) (rd dt rk) (rd dt rv) (cat "r:i32:" rbt)
                          (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
@@ -702,10 +715,12 @@
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c FlashDecodeCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
     (check-arch! arch) (check-cfg! c)
-    (let* ((dt (flashdecodecfg-dt c))
-           (ks (list (make-ffdkernel (tc/ffd-tc-name) (tc/ffd-tc-ptx arch) (tc/ffd-tc-threads))
-                     (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
-                     (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
+    (let* ((dt (flashdecodecfg-dt c)) (pg (flashdecodecfg-paged c))
+           (base-ks (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
+                          (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
+           (ks (if (or (eq dt 'bf16) (eq dt 'f16))
+                 (cons (make-ffdkernel (tc/ffd-tc-name dt pg) (tc/ffd-tc-ptx arch dt pg) (tc/ffd-tc-threads)) base-ks)
+                 base-ks))
            (lr (load-ks! load-k ks (map))))
       (if (not (eq (car lr) 'ok)) lr
         (let* ((kids (cdr lr)) (pl (ffd-plan-build c refs kids))
