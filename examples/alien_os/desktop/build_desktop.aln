@@ -169,6 +169,42 @@
          (_gcap (need (fx<= gzb 174080) (cat "vaultd.wasm gz9 exceeds 170 KiB budget: " (str gzb)))))
     (map "file" "vaultd.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 1024 "lazy" t)))
 
+;; True iff string want appears in exps[i..n).
+(def- vec-has-str-p ((want str) (exps (vec str)) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((equal (at exps i) want) t) (t (vec-has-str-p want exps (fx+ i 1) n))))
+
+;; True iff every required export name appears in Wasm export vector exps.
+(def- has-all-exports-p ((req (list str)) (exps (vec str))) -> bool
+  (if (null req) t
+    (and (vec-has-str-p (car req) exps 0 (vec-len exps)) (has-all-exports-p (cdr req) exps))))
+
+;; Compile the opt-in lazy-loaded AlienFS 2-Node AOSYNC1 Merkle Sync sandbox (0 imports, 1 memory, 20 exports, <= 250 KiB gz9).
+(def- build-fs-sync ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir "alien_fs_sync.wasm"))
+         (gz-out (cat out ".gz"))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "32" "--wasm-max-pages" "512"
+                               "--lib-dir" "lib" "--file" "examples/alien_os/desktop/fs_sync_wasm.aln"
+                               "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for alien_fs_sync.wasm: " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                    "alien_fs_sync.wasm must have 0 imports and 1 defined memory"))
+         (exps (wasm-exports wb))
+         (_ex (need (fx= (vec-len exps) 20) (cat "alien_fs_sync.wasm must export exactly 20 symbols, got " (str (vec-len exps)))))
+         (_en (need (has-all-exports-p (list "memory:memory" "fs_sync_req_ptr:function" "fs_sync_cmd:function"
+                                             "fs_sync_resp_ptr:function" "fs_sync_resp_len:function" "fs_sync_reset:function") exps)
+                    "alien_fs_sync.wasm missing required ABI export name"))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "gzip" "-9" "-k" "-f" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) (cat "gzip -9 failed for alien_fs_sync.wasm: " (at gz 2))))
+         (gzb (len (read-file gz-out)))
+         (_rmgz (sh/exec-cmd (list "rm" "-f" gz-out) ""))
+         (_gcap (need (and (fx> gzb 0) (fx<= gzb 256000)) (cat "alien_fs_sync.wasm gz9 out of (0..256000] budget: " (str gzb)))))
+    (map "file" "alien_fs_sync.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb
+         "min_pages" 32 "max_pages" 512 "exports" exps "lazy" t)))
+
 ;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
 (def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
   (let* ((raw (read-file (sh/path-join src-dir name)))
@@ -211,6 +247,7 @@
                  "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512)))))
          (v16-map (build-browser-v16 out-dir))
          (vlt-map (build-vaultd out-dir))
+         (fsync-map (build-fs-sync out-dir))
          (ak-map (sh/with-temp-dir "osh5_ak_" (lambda ((td str)) -> (map str any)
                    (build-worker td out-dir "alien_key" "examples/alien_os/desktop/apps" "app_ui" 19 512))))
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
@@ -219,6 +256,8 @@
          (h-ak-icon (copy-web-asset "docs/assets" out-dir "alien-key-icon-dark.svg"))
          (h-vbr (copy-web-asset web-dir out-dir "desktop_vault_bridge.mjs"))
          (h-vwrk (copy-web-asset web-dir out-dir "desktop_vault_worker.mjs"))
+         (h-fsbr (copy-web-asset web-dir out-dir "desktop_fs_sync_bridge.mjs"))
+         (h-fslb (copy-web-asset web-dir out-dir "desktop_fs_lab_ui.mjs"))
          (h-host (copy-web-asset web-dir out-dir "desktop_host.mjs"))
          (h-wm (copy-web-asset web-dir out-dir "desktop_wm_input.mjs"))
          (h-med (copy-web-asset web-dir out-dir "desktop_media_bridge.mjs"))
@@ -235,6 +274,7 @@
                       "desktop_host.mjs" h-host
                       "desktop_wm_input.mjs" h-wm "desktop_media_bridge.mjs" h-med
                       "desktop_core.mjs" h-core "desktop_fs_bridge.mjs" h-br
+                      "desktop_fs_sync_bridge.mjs" h-fsbr "desktop_fs_lab_ui.mjs" h-fslb
                       "web_fs_persist.mjs" h-pers
                       "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
                       "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr "desktop_vault_worker.mjs" h-vwrk
@@ -251,6 +291,7 @@
                                  "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
                    "browser_v16" v16-map
                    "vaultd" vlt-map
+                   "fs_sync" fsync-map
                    "alien_key_worker" ak-map
                    "workers" w-map
                    "assets_sha256" assets
@@ -262,6 +303,7 @@
     (print (cat "  kernel alien_os_desktop.wasm: " (str (len kb)) " B raw / " (str kgz) " B gzip (AOSD1=" aosd1-dg ")"))
     (print (cat "  kernel exports: " (str (vec-len k-exports)) ", peak linear memory: " (if (fx< k-peak 0) "[SKIP] node not found" (cat (str k-peak) " B"))))
     (print (cat "  lazy alien_browser_v16.wasm:  " (str (get v16-map "bytes")) " B raw / " (str (get v16-map "gzip_bytes")) " B gzip (0 imports)"))
+    (print (cat "  lazy alien_fs_sync.wasm:      " (str (get fsync-map "bytes")) " B raw / " (str (get fsync-map "gzip_bytes")) " B gz9 (0 imports)"))
     (print (cat "  desktop_host.mjs sha256:      " h-host))
     (print (cat "  desktop_wm_input.mjs sha256:  " h-wm))
     (print (cat "  desktop_media_bridge sha256:  " h-med))
