@@ -98,11 +98,97 @@
                           (match (dc/spice-step-with-layout cc la sc) ((r/Err _) t) ((r/Ok _) nil))
                           (match (dc/spice-step-with-layout ca lc sa) ((r/Err _) t) ((r/Ok _) nil))))))))))))))))
 
+;; Verifies shorted capacitors with overflowing 2*C/dt still report non-finite capacitor current in transient runs.
+(def- shorted-cap-nonfinite () -> bool
+  (let ((l (nl/spice-default-limits))
+        (d1 "V1 a 0 SIN(0 1 1000)\nR1 a 0 1k\nC1 a a 1e308\n")
+        (d2 "V1 a 0 SIN(0 1 1000)\nR1 a 0 1k\nC1 a a 1\n"))
+    (match (nl/spice-parse-netlist d1 l)
+      ((r/Err _) nil)
+      ((r/Ok c1)
+       (match (nl/spice-parse-netlist d2 l)
+         ((r/Err _) nil)
+         ((r/Ok c2)
+          (and
+            (match (tr/spice-transient c1 l 5.0e-4 1.0e-4 'trap 20 nil)
+              ((r/Err e) (equal e "spice: non-finite capacitor current"))
+              ((r/Ok _) nil))
+            (match (tr/spice-transient c2 l 5.0e-308 1.0e-308 'trap 20 nil)
+              ((r/Err e) (equal e "spice: non-finite capacitor current"))
+              ((r/Ok _) nil)))))))))
+
+;; Verifies spice-rcm-order handles 1-node circuits and mismatched smaller layouts without out-of-bounds raises.
+(def- rcm-bounds-safe () -> bool
+  (let* ((l (nl/spice-default-limits))
+         (d0 (nl/make-spicedevice "R1" 'r 0 0 0 0 (f64-vec-make 1 1.0)))
+         (big "V1 a 0 1\nR1 a b 1\nR2 b c 1\nR3 c d 1\nR4 d e 1\nR5 e f 1\nR6 f g 1\nR7 g h 1\nR8 h 0 1\n")
+         (small "V1 a 0 1\nR1 a 0 1\nR2 a 0 1\nR3 a 0 1\nR4 a 0 1\nR5 a 0 1\nR6 a 0 1\nR7 a 0 1\nR8 a 0 1\n")
+         (tiny "V1 a 0 1\nR1 a 0 1\n"))
+    (match (nl/spice-build (vec-make 1 "0") (vec-make 1 d0) l)
+      ((r/Err _) nil)
+      ((r/Ok c1)
+       (match (nl/spice-layout c1 l nil)
+         ((r/Err _) nil)
+         ((r/Ok l1)
+          (match (nl/spice-parse-netlist big l)
+            ((r/Err _) nil)
+            ((r/Ok cb)
+             (match (nl/spice-parse-netlist small l)
+               ((r/Err _) nil)
+               ((r/Ok cs)
+                (match (nl/spice-parse-netlist tiny l)
+                  ((r/Err _) nil)
+                  ((r/Ok ct)
+                   (match (nl/spice-layout cs l nil)
+                     ((r/Err _) nil)
+                     ((r/Ok ls)
+                      (match (nl/spice-layout ct l nil)
+                        ((r/Err _) nil)
+                        ((r/Ok lt)
+                         (let* ((o1 (nl/spice-rcm-order c1 l1)) (p1 (nl/spicercm-perm o1))
+                                (o2 (nl/spice-rcm-order cb ls)) (p2 (nl/spicercm-perm o2))
+                                (o3 (nl/spice-rcm-order cb lt)) (p3 (nl/spicercm-perm o3)))
+                           (and (fx= (i32-vec-len p1) 1) (fx= (i32-vec-ref p1 0) 0) (fx= (nl/spicercm-bw o1) 0)
+                             (fx= (i32-vec-len p2) 3) (fx= (i32-vec-ref p2 0) 0)
+                             (fx= (i32-vec-ref p2 1) 1) (fx= (i32-vec-ref p2 2) 2) (fx= (nl/spicercm-bw o2) 2)
+                             (fx= (i32-vec-len p3) 3) (fx= (nl/spicercm-bw o3) 2)))))))))))))))))))
+
+;; Verifies spice-solve-dense-sm rejects invalid dimensions or undersized workspaces fail-closed without OOB raises.
+(def- dense-sm-bounds-safe () -> bool
+  (let ((o1 (dc/spice-solve-dense-sm (f64-vec-make 4 2.0) -1))
+        (o2 (dc/spice-solve-dense-sm (f64-vec-make 4 0.0) 0))
+        (o3 (dc/spice-solve-dense-sm (f64-vec-make 5 0.0) 3))
+        (o4 (dc/spice-solve-dense-sm (f64-vec-make 100 0.0) 16))
+        (o5 (dc/spice-solve-dense-sm (f64-vec-make 10 0.0) 5000))
+        (o6 (dc/spice-solve-dense-sm (f64-vec-make 0 0.0) 1)))
+    (and (f64= (f64-vec-ref o1 0) 2.0) (f64= (f64-vec-ref o2 0) 2.0)
+      (f64= (f64-vec-ref o3 0) 2.0) (f64= (f64-vec-ref o4 0) 2.0)
+      (f64= (f64-vec-ref o5 0) 2.0) (fx= (f64-vec-len o6) 0))))
+
 ;; Prints individual results so the old build demonstrates that each regression catches its bug.
 (def- show ((xs (list (pair str bool))) (out str) (ok bool)) -> str
   (if (null xs) (cat out (if ok "SPICE_REVIEW_OK" "SPICE_REVIEW_FAILED"))
     (let ((x (car xs)))
       (show (cdr xs) (cat out (car x) "=" (if (cdr x) "PASS" "FAIL") "\n") (and ok (cdr x))))))
+
+
+;; Three SIN sources in a small <=16-unknown circuit must all vary over time (regression for pack-scan odd source count).
+(def- tran-three-sin () -> bool
+  (let ((l (nl/spice-default-limits)))
+    (match (nl/spice-parse-netlist "V1 a 0 SIN 0 1 1k\nR1 a 0 1k\nV2 b 0 SIN 0 1 1k\nR2 b 0 1k\nV3 c 0 SIN 0 1 1k\nR3 c 0 1k\n" l)
+      ((r/Err _e) nil)
+      ((r/Ok net)
+       (let ((ok-method (lambda ((meth sym)) -> bool
+                          (match (tr/spice-transient net l 2.5e-4 2.5e-5 meth 64 nil)
+                            ((r/Err _e) nil)
+                            ((r/Ok xs)
+                             (let* ((nt (len xs))
+                                    (x (dc/spiceop-solution (tr/spicesample-op (at xs (fx- nt 1))))))
+                               (and (fx> nt 2)
+                                    (near (f64-vec-ref x 1) 1.0 1e-6)
+                                    (near (f64-vec-ref x 2) 1.0 1e-6)
+                                    (near (f64-vec-ref x 3) 1.0 1e-6))))))))
+         (and (funcall ok-method 'be) (funcall ok-method 'trap)))))))
 
 ;; Exercises the review's decimal grids, wide scales, roundoff poles, and waveform initial conditions.
 (def main () -> str
@@ -122,4 +208,8 @@
     (cons "wave-explicit-dc" (wave "DC 5 SIN(0 1 100)" 5.0 0.0))
     (cons "wave-zero-delay" (wave "DC 7 PULSE(3 4 0 0 0 1 2)" 7.0 3.0))
     (cons "linear-refinement" (linear-refinement))
-    (cons "layout-mismatch" (layout-mismatch))) "" t))
+    (cons "layout-mismatch" (layout-mismatch))
+    (cons "shorted-cap-nonfinite" (shorted-cap-nonfinite))
+    (cons "rcm-bounds-safe" (rcm-bounds-safe))
+    (cons "dense-sm-bounds-safe" (dense-sm-bounds-safe))
+    (cons "tran-three-sin" (tran-three-sin))) "" t))
