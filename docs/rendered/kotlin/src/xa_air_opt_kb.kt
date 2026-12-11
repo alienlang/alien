@@ -410,42 +410,48 @@ fun xaAirOptKbWord(op: Any?, avM: Any?, valtbl: Any?): Any? {
 // `f & c` for a bitfield f and word c: exact on the mask. A non-negative c bounds the result to [0, c] (and to f's
 // bound when f is non-negative); a negative c only clears non-sign bits, so the result is in [f - ~c, f].
 fun xaAirOptKbAndC(f: Any?, c: Any?): Any? {
-    if (f.first == "k") {
-        return xaAirOptKbK(xaAirOptKbAnd(nth(2L, f), c))
-    } else {
-        val lo = nth(3L, f)
-        val hi = xaAirOptKbHi(f)
-        return xaAirOptKbMk(
-            f.first,
-            nth(1L, f),
-            xaAirOptKbAnd(nth(2L, f), c),
-            run {
-                when {
-                    c >= 0L -> {
-                        0L
+    when {
+        f.first == "k" -> {
+            return xaAirOptKbK(xaAirOptKbAnd(nth(2L, f), c))
+        }
+        xaAirOptKbAnd(nth(2L, f), c) == nth(2L, f) -> {
+            return f
+        }
+        else -> {
+            val lo = nth(3L, f)
+            val hi = xaAirOptKbHi(f)
+            return xaAirOptKbMk(
+                f.first,
+                nth(1L, f),
+                xaAirOptKbAnd(nth(2L, f), c),
+                run {
+                    when {
+                        c >= 0L -> {
+                            0L
+                        }
+                        lo == null -> {
+                            null
+                        }
+                        else -> {
+                            lo - xaAirOptKbAnd(nth(2L, f), xaAirOptKbNot(c))
+                        }
                     }
-                    lo == null -> {
-                        null
-                    }
-                    else -> {
-                        lo - xaAirOptKbNot(c)
+                },
+                run {
+                    when {
+                        c < 0L -> {
+                            hi
+                        }
+                        (lo != null && lo >= 0L && hi != null && hi < c) -> {
+                            hi
+                        }
+                        else -> {
+                            c
+                        }
                     }
                 }
-            },
-            run {
-                when {
-                    c < 0L -> {
-                        hi
-                    }
-                    (lo != null && lo >= 0L && hi != null && hi < c) -> {
-                        hi
-                    }
-                    else -> {
-                        c
-                    }
-                }
-            }
-        )
+            )
+        }
     }
 }
 
@@ -813,7 +819,10 @@ fun xaAirOptKbLoad(args: Any?, slenM: Any?): Any? {
 fun xaAirOptKbHconst(args: Any?): Any? {
     val a0 = args.first
     when {
-        (xaAirVOpTag(a0) == "imm-i" && numberp(xaAirVOpArg1(a0)) && !f64p(xaAirVOpArg1(a0))) -> {
+        (xaAirVOpTag(a0) == "imm-i" &&
+            numberp(xaAirVOpArg1(a0)) &&
+            !f64p(xaAirVOpArg1(a0)) &&
+            xaAirLFixnumFits(xaAirVOpArg1(a0)) != null) -> {
             return xaAirOptKbK(xaAirOptKbWrap(8L * xaAirVOpArg1(a0)))
         }
         xaAirVOpTag(a0) == "imm-nil" -> {
@@ -857,6 +866,20 @@ fun xaAirOptKbXfer(opstr: Any?, args: Any?, avM: Any?, foldM: Any?, slenM: Any?,
         }
         opstr == "l.load" -> {
             return xaAirOptKbLoad(args, slenM)
+        }
+        (opstr == "call.rt" && pairp(args)) -> {
+            val rtn = xaAirVCalleeName(args)
+            when {
+                rtn == "rt_b_i32_vec_ref" -> {
+                    return xaAirOptKbMk(null, 0L, -8L, -17179869184L, 17179869176L)
+                }
+                rtn == "rt_b_u8_vec_ref" -> {
+                    return xaAirOptKbMk(null, 0L, 2040L, 0L, 2040L)
+                }
+                else -> {
+                    return null
+                }
+            }
         }
         (opstr == "l.select" && pairp(args) && pairp(args.second) && pairp(args.second.second)) -> {
             val cv = if (xaAirVOpTag(args.first) == "var") foldM[xaAirVOpArg1(args.first)] else null

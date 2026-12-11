@@ -269,8 +269,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -383,7 +382,12 @@ template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& 
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -470,7 +474,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_x64_fcs_find_cs(auto ks, auto cs_m, auto orig);
 [[nodiscard]] AlVal xa_be_x64_fcs_prune_dup(auto ks, auto dup_m, auto wmask, auto acc);
 [[nodiscard]] AlVal xa_be_x64_fcs_push_until(auto xs, auto stop, auto acc);
-[[nodiscard]] AlVal xa_be_x64_pp_const_ret_p(auto r, auto xs, int64_t fuel);
+[[nodiscard]] AlVal xa_be_x64_pp_const_ret_p(auto r, auto xs, int64_t fuel, auto single_ret_p);
 [[nodiscard]] AlVal xa_be_x64_pp_first_ow_p(auto a, auto xs, int64_t fuel);
 
 /// Map a known fixed call arity `k` (0..5) to the SysV GPR argument mask plus `r10`, `rsp`, `rbp`, `r12`, `r13`.
@@ -8449,9 +8453,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (op == int64_t{31}) ||
       (op == int64_t{32}) ||
       (op == int64_t{33}) ||
-      (op == int64_t{34}) ||
-      (op == int64_t{35}) ||
-      (op == int64_t{36}) ||
       (op == int64_t{163})) {
       return true;
     } else if ((op == int64_t{5}) ||
@@ -8669,7 +8670,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 /// (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-[[nodiscard]] AlVal xa_be_x64_pp_dead_at_lbl_p(auto r, auto lbl, auto lt_m) {
+[[nodiscard]] AlVal xa_be_x64_pp_dead_at_lbl_p(auto r, auto lbl, auto lt_m, auto single_ret_p) {
   const auto tail = al_get(lt_m, lbl);
   if (al_is_null(tail) ||
     (r == int64_t{3}) ||
@@ -8681,7 +8682,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (r == int64_t{15})) {
     return nullptr;
   } else {
-    return xa_be_x64_pp_const_ret_p(r, tail, int64_t{12});
+    return xa_be_x64_pp_const_ret_p(r, tail, int64_t{12}, single_ret_p);
   }
 }
 
@@ -8692,14 +8693,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-[[nodiscard]] AlVal xa_be_x64_pp_const_ret_p(auto r, auto xs, int64_t fuel) {
+[[nodiscard]] AlVal xa_be_x64_pp_const_ret_p(auto r, auto xs, int64_t fuel, auto single_ret_p) {
   if (al_is_null(xs) || (fuel <= int64_t{0})) {
     return nullptr;
   } else {
     const auto ins = al_head(xs);
     const auto op = al_head(ins);
     if (op == int64_t{21}) {
-      return (!(r == int64_t{0}));
+      if (al_truthy(single_ret_p)) {
+        return (!(r == int64_t{0}));
+      } else {
+        return ((r == int64_t{10}) || (r == int64_t{11}));
+      }
     } else if (((op == int64_t{7}) || (op == int64_t{9})) &&
       al_truthy(xa_be_x64_noreturn_rt_p(al_nth(int64_t{1}, ins)))) {
       return xa_be_x64_pp_non_arg_p(r);
@@ -8712,22 +8717,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if ((op == int64_t{4}) ||
       (((op == int64_t{27}) || (op == int64_t{163})) &&
         (al_head(al_tail(ins)) == al_nth(int64_t{2}, ins)))) {
-      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}));
+      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}), single_ret_p);
     } else if ((op == int64_t{2}) &&
       (al_nth(int64_t{2}, ins) == int64_t{5}) &&
       (!(al_head(al_tail(ins)) == r))) {
-      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}));
+      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}), single_ret_p);
     } else if ((op == int64_t{33}) && (!(al_head(al_tail(ins)) == r))) {
-      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}));
+      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}), single_ret_p);
     } else if ((op == int64_t{190}) &&
       (!(al_nth(int64_t{1}, ins) == r)) &&
       (!(al_nth(int64_t{2}, ins) == r)) &&
       (!(al_nth(int64_t{3}, ins) == r))) {
-      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}));
+      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}), single_ret_p);
     } else if (al_equal(ins, sexp(int64_t{1}, int64_t{4}, int64_t{5})) ||
       (op == int64_t{19}) ||
       ((op == int64_t{11}) && (al_head(al_tail(ins)) == int64_t{4}))) {
-      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}));
+      return xa_be_x64_pp_const_ret_p(r, al_tail(xs), al_fx_sub(fuel, int64_t{1}), single_ret_p);
     } else {
       return nullptr;
     }
@@ -8915,7 +8920,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       } else if ((op == int64_t{5}) || (op == int64_t{6})) {
         const auto tgt = al_nth(int64_t{2}, ins);
-        if (al_truthy(xa_be_x64_pp_dead_at_lbl_p(a, tgt, lt_m)) ||
+        if (al_truthy(xa_be_x64_pp_dead_at_lbl_p(a, tgt, lt_m, single_ret_p)) ||
           al_truthy(xa_be_x64_pp_lbl_overwrites_p(a, tgt, lt_m))) {
           return xa_be_x64_pp_ow_work(
             a,
@@ -8951,14 +8956,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-[[nodiscard]] AlVal xa_be_x64_pp_dead_at_tgt_p(auto r, auto lbl, auto lt_m) {
+[[nodiscard]] AlVal xa_be_x64_pp_dead_at_tgt_p(auto r, auto lbl, auto lt_m, auto single_ret_p) {
   return al_or(
-    xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m),
+    xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m, single_ret_p),
     [&]() -> AlVal {
       return al_or(
         xa_be_x64_pp_lbl_overwrites_p(r, lbl, lt_m),
         [&]() -> AlVal {
-          return xa_be_x64_pp_overwrites_soon_p(r, al_get(lt_m, lbl), lt_m, int64_t{36});
+          return xa_be_x64_pp_overwrites_soon_sr_p(r, al_get(lt_m, lbl), lt_m, int64_t{36}, single_ret_p);
         }
       );
     }

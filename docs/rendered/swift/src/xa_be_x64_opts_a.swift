@@ -4634,9 +4634,6 @@ func xaBeX64PpFlagsDeadP(_ xs: Any?, _ fuel: Int64) -> Any? {
             op == 31 ||
             op == 32 ||
             op == 33 ||
-            op == 34 ||
-            op == 35 ||
-            op == 36 ||
             op == 163) {
             return true
         } else if (op == 5 || op == 6 || op == 7 || op == 8 || op == 76 || op == 140 || op == 29 || op == 30) {
@@ -4805,12 +4802,12 @@ func xaBeX64TrimFramedCs(_ ir: Any?) -> Any? {
 
 /// True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 /// (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-func xaBeX64PpDeadAtLblP(_ r: Any?, _ lbl: Any?, _ ltM: Any?) -> Any? {
+func xaBeX64PpDeadAtLblP(_ r: Any?, _ lbl: Any?, _ ltM: Any?, _ singleRetP: Any?) -> Any? {
     let tail = ltM[lbl]
     if (tail == nil || r == 3 || r == 4 || r == 5 || r == 12 || r == 13 || r == 14 || r == 15) {
         return nil
     } else {
-        return xaBeX64PpConstRetP(r, tail, 12)
+        return xaBeX64PpConstRetP(r, tail, 12, singleRetP)
     }
 }
 
@@ -4820,14 +4817,18 @@ private func xaBeX64PpNonArgP(_ r: Any?) -> Any? {
 }
 
 /// Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-func xaBeX64PpConstRetP(_ r: Any?, _ xs: Any?, _ fuel: Int64) -> Any? {
+func xaBeX64PpConstRetP(_ r: Any?, _ xs: Any?, _ fuel: Int64, _ singleRetP: Any?) -> Any? {
     if (xs == nil || fuel <= 0) {
         return nil
     } else {
         let ins = xs.0
         let op = ins.0
         if op == 21 {
-            return !(r == 0)
+            if singleRetP != nil {
+                return !(r == 0)
+            } else {
+                return (r == 10 || r == 11)
+            }
         } else if ((op == 7 || op == 9) && xaBeX64NoreturnRtP(nth(1, ins)) != nil) {
             return xaBeX64PpNonArgP(r)
         } else if (op == 4 && cadr(ins) == r) {
@@ -4835,15 +4836,15 @@ func xaBeX64PpConstRetP(_ r: Any?, _ xs: Any?, _ fuel: Int64) -> Any? {
         } else if ((op == 27 || op == 163) && cadr(ins) == r && nth(2, ins) == r) {
             return true
         } else if (op == 4 || ((op == 27 || op == 163) && cadr(ins) == nth(2, ins))) {
-            return xaBeX64PpConstRetP(r, xs.1, fuel - 1)
+            return xaBeX64PpConstRetP(r, xs.1, fuel - 1, singleRetP)
         } else if (op == 2 && nth(2, ins) == 5 && !(cadr(ins) == r)) {
-            return xaBeX64PpConstRetP(r, xs.1, fuel - 1)
+            return xaBeX64PpConstRetP(r, xs.1, fuel - 1, singleRetP)
         } else if (op == 33 && !(cadr(ins) == r)) {
-            return xaBeX64PpConstRetP(r, xs.1, fuel - 1)
+            return xaBeX64PpConstRetP(r, xs.1, fuel - 1, singleRetP)
         } else if (op == 190 && !(nth(1, ins) == r) && !(nth(2, ins) == r) && !(nth(3, ins) == r)) {
-            return xaBeX64PpConstRetP(r, xs.1, fuel - 1)
+            return xaBeX64PpConstRetP(r, xs.1, fuel - 1, singleRetP)
         } else if (ins == [1, 4, 5] || op == 19 || (op == 11 && cadr(ins) == 4)) {
-            return xaBeX64PpConstRetP(r, xs.1, fuel - 1)
+            return xaBeX64PpConstRetP(r, xs.1, fuel - 1, singleRetP)
         } else {
             return nil
         }
@@ -4962,7 +4963,8 @@ private func xaBeX64PpOwWork(_ a: Any?, _ work: Any?, _ ltM: Any?, _ singleRetP:
                 return xaBeX64PpOwWork(a, ((xs.1, fuel - 1), restW), ltM, singleRetP)
             } else if (op == 5 || op == 6) {
                 let tgt = nth(2, ins)
-                if (xaBeX64PpDeadAtLblP(a, tgt, ltM) != nil || xaBeX64PpLblOverwritesP(a, tgt, ltM) != nil) {
+                if (xaBeX64PpDeadAtLblP(a, tgt, ltM, singleRetP) != nil ||
+                    xaBeX64PpLblOverwritesP(a, tgt, ltM) != nil) {
                     return xaBeX64PpOwWork(a, ((xs.1, fuel - 1), restW), ltM, singleRetP)
                 } else if (fuel > 12 && (ltM.index(forKey: tgt) != nil)) {
                     return xaBeX64PpOwWork(a, ((xs.1, fuel - 1), ((ltM[tgt], fuel - 12), restW)), ltM, singleRetP)
@@ -4987,10 +4989,10 @@ func xaBeX64PpOverwritesSoonSrP(_ a: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: Int6
 }
 
 /// True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-func xaBeX64PpDeadAtTgtP(_ r: Any?, _ lbl: Any?, _ ltM: Any?) -> Any? {
-    return (xaBeX64PpDeadAtLblP(r, lbl, ltM) != nil ||
+func xaBeX64PpDeadAtTgtP(_ r: Any?, _ lbl: Any?, _ ltM: Any?, _ singleRetP: Any?) -> Any? {
+    return (xaBeX64PpDeadAtLblP(r, lbl, ltM, singleRetP) != nil ||
         xaBeX64PpLblOverwritesP(r, lbl, ltM) != nil ||
-        xaBeX64PpOverwritesSoonP(r, ltM[lbl], ltM, 36) != nil)
+        xaBeX64PpOverwritesSoonSrP(r, ltM[lbl], ltM, 36, singleRetP) != nil)
 }
 
 /// Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`

@@ -5450,9 +5450,6 @@ fun xaBeX64PpFlagsDeadP(xs: Any?, fuel: Long): Any? {
                 op == 31L ||
                 op == 32L ||
                 op == 33L ||
-                op == 34L ||
-                op == 35L ||
-                op == 36L ||
                 op == 163L) -> {
                 return true
             }
@@ -5648,12 +5645,12 @@ fun xaBeX64TrimFramedCs(ir: Any?): Any? {
 
 // True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 // (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-fun xaBeX64PpDeadAtLblP(r: Any?, lbl: Any?, ltM: Any?): Any? {
+fun xaBeX64PpDeadAtLblP(r: Any?, lbl: Any?, ltM: Any?, singleRetP: Any?): Any? {
     val tail = ltM[lbl]
     if (tail == null || r == 3L || r == 4L || r == 5L || r == 12L || r == 13L || r == 14L || r == 15L) {
         return null
     } else {
-        return xaBeX64PpConstRetP(r, tail, 12L)
+        return xaBeX64PpConstRetP(r, tail, 12L, singleRetP)
     }
 }
 
@@ -5663,7 +5660,7 @@ private fun xaBeX64PpNonArgP(r: Any?): Any? {
 }
 
 // Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-fun xaBeX64PpConstRetP(r: Any?, xs: Any?, fuel: Long): Any? {
+fun xaBeX64PpConstRetP(r: Any?, xs: Any?, fuel: Long, singleRetP: Any?): Any? {
     if (xs == null || fuel <= 0L) {
         return null
     } else {
@@ -5671,7 +5668,11 @@ fun xaBeX64PpConstRetP(r: Any?, xs: Any?, fuel: Long): Any? {
         val op = ins.first
         when {
             op == 21L -> {
-                return !(r == 0L)
+                if (singleRetP != null) {
+                    return !(r == 0L)
+                } else {
+                    return (r == 10L || r == 11L)
+                }
             }
             ((op == 7L || op == 9L) && xaBeX64NoreturnRtP(nth(1L, ins)) != null) -> {
                 return xaBeX64PpNonArgP(r)
@@ -5683,19 +5684,19 @@ fun xaBeX64PpConstRetP(r: Any?, xs: Any?, fuel: Long): Any? {
                 return true
             }
             (op == 4L || ((op == 27L || op == 163L) && cadr(ins) == nth(2L, ins))) -> {
-                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L)
+                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L, singleRetP)
             }
             (op == 2L && nth(2L, ins) == 5L && !(cadr(ins) == r)) -> {
-                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L)
+                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L, singleRetP)
             }
             (op == 33L && !(cadr(ins) == r)) -> {
-                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L)
+                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L, singleRetP)
             }
             (op == 190L && !(nth(1L, ins) == r) && !(nth(2L, ins) == r) && !(nth(3L, ins) == r)) -> {
-                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L)
+                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L, singleRetP)
             }
             (ins == listOf(1L, 4L, 5L) || op == 19L || (op == 11L && cadr(ins) == 4L)) -> {
-                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L)
+                return xaBeX64PpConstRetP(r, xs.second, fuel - 1L, singleRetP)
             }
             else -> {
                 return null
@@ -5843,7 +5844,8 @@ private fun xaBeX64PpOwWork(a: Any?, work: Any?, ltM: Any?, singleRetP: Any?): A
                 (op == 5L || op == 6L) -> {
                     val tgt = nth(2L, ins)
                     when {
-                        (xaBeX64PpDeadAtLblP(a, tgt, ltM) != null || xaBeX64PpLblOverwritesP(a, tgt, ltM) != null) -> {
+                        (xaBeX64PpDeadAtLblP(a, tgt, ltM, singleRetP) != null ||
+                            xaBeX64PpLblOverwritesP(a, tgt, ltM) != null) -> {
                             return xaBeX64PpOwWork(a, Pair(Pair(xs.second, fuel - 1L), restW), ltM, singleRetP)
                         }
                         (fuel > 12L && ltM.containsKey(tgt)) -> {
@@ -5878,10 +5880,10 @@ fun xaBeX64PpOverwritesSoonSrP(a: Any?, xs: Any?, ltM: Any?, fuel: Long, singleR
 }
 
 // True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-fun xaBeX64PpDeadAtTgtP(r: Any?, lbl: Any?, ltM: Any?): Any? {
-    return (xaBeX64PpDeadAtLblP(r, lbl, ltM) != null ||
+fun xaBeX64PpDeadAtTgtP(r: Any?, lbl: Any?, ltM: Any?, singleRetP: Any?): Any? {
+    return (xaBeX64PpDeadAtLblP(r, lbl, ltM, singleRetP) != null ||
         xaBeX64PpLblOverwritesP(r, lbl, ltM) != null ||
-        xaBeX64PpOverwritesSoonP(r, ltM[lbl], ltM, 36L) != null)
+        xaBeX64PpOverwritesSoonSrP(r, ltM[lbl], ltM, 36L, singleRetP) != null)
 }
 
 // Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`

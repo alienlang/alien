@@ -3258,6 +3258,8 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
             run {
                 val rmw = r1.second.first
                 (nth(3L, rmw) == d &&
+                    !(nth(1L, rmw) == d) &&
+                    !(nth(2L, rmw) == d) &&
                     !(nth(1L, rmw) == 11L) &&
                     !(nth(2L, rmw) == 11L) &&
                     xaBeX64PeepDeadAfterP(d, r1.second.second, 6L) != null &&
@@ -4225,7 +4227,7 @@ private fun xaBeX64ExtSkipU16(r: Any?, xs: Any?, ltM: Any?, lrcM: Any?, inM: Any
             (op == 5L || op == 6L) -> {
                 val l = nth(2L, ins)
                 val in1 = (inM + (l to (if (inM.containsKey(l)) inM[l] else 0L) + 1L))
-                val deadP = xaBeX64PpDeadAtTgtP(r, l, ltM)
+                val deadP = xaBeX64PpDeadAtTgtP(r, l, ltM, true)
                 val p1 = if (deadP != null) pendM else (pendM + (l to true))
                 return xaBeX64ExtSkipU16(r, xs.second, ltM, lrcM, in1, p1, fuel - 1L, Pair(ins, acc))
             }
@@ -4267,7 +4269,7 @@ private fun xaBeX64ExtTryU16Join(ins: Any?, r1: Any?, ltM: Any?, lrcM: Any?): An
                 pairp(c2.second) &&
                 (cadr(c2).first == 5L || cadr(c2).first == 6L) &&
                 (cadr(cadr(c2)) == "e" || cadr(cadr(c2)) == "ne") &&
-                xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(c2)), ltM) != null &&
+                xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(c2)), ltM, true) != null &&
                 xaBeX64PpFlagsDeadP(ltM[nth(2L, cadr(c2))], 16L) != null)) {
                 return null
             } else {
@@ -4288,7 +4290,7 @@ private fun xaBeX64ExtTryU16Join(ins: Any?, r1: Any?, ltM: Any?, lrcM: Any?): An
                         pairp(r3.second) &&
                         (cadr(r3).first == 5L || cadr(r3).first == 6L) &&
                         (cadr(cadr(r3)) == "e" || cadr(cadr(r3)) == "ne") &&
-                        xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(r3)), ltM) != null &&
+                        xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(r3)), ltM, true) != null &&
                         xaBeX64PpFlagsDeadP(ltM[nth(2L, cadr(r3))], 16L) != null &&
                         xaBeX64PpFlagsDeadP(r3.second.second, 16L) != null &&
                         xaBeX64PpOverwritesSoonP(r, r3.second.second, ltM, 16L) != null) -> {
@@ -4336,8 +4338,8 @@ private fun xaBeX64ExtScanU16Pair(r1: Any?, xs: Any?, ltM: Any?, fuel: Long, acc
                 if (((ca == r1 && cb == r2) || (ca == r2 && cb == r1)) &&
                     xaBeX64PpFlagsDeadP(tail, 16L) != null &&
                     xaBeX64PpFlagsDeadP(ltM[nth(2L, jcc)], 16L) != null &&
-                    xaBeX64PpDeadAtTgtP(r1, nth(2L, jcc), ltM) != null &&
-                    xaBeX64PpDeadAtTgtP(r2, nth(2L, jcc), ltM) != null &&
+                    xaBeX64PpDeadAtTgtP(r1, nth(2L, jcc), ltM, true) != null &&
+                    xaBeX64PpDeadAtTgtP(r2, nth(2L, jcc), ltM, true) != null &&
                     xaBeX64PpOverwritesSoonP(r1, tail, ltM, 16L) != null &&
                     xaBeX64PpOverwritesSoonP(r2, tail, ltM, 16L) != null) {
                     return Pair(Pair(jcc, Pair(cmpi, Pair(ins, acc))), tail)
@@ -4363,7 +4365,7 @@ private fun xaBeX64ExtScanU16Pair(r1: Any?, xs: Any?, ltM: Any?, fuel: Long, acc
                     Pair(rest.first, Pair(listOf(10L, r1, xaBeX64ExtSext16(nth(2L, ins))), acc))
                 )
             }
-            ((op == 5L || op == 6L) && xaBeX64PpDeadAtTgtP(r1, nth(2L, ins), ltM) != null) -> {
+            ((op == 5L || op == 6L) && xaBeX64PpDeadAtTgtP(r1, nth(2L, ins), ltM, true) != null) -> {
                 return xaBeX64ExtScanU16Pair(r1, rest, ltM, fuel - 1L, Pair(ins, acc))
             }
             xaBeX64ExtIndepInsP(ins, r1) != null -> {
@@ -4499,8 +4501,11 @@ private fun xaBeX64ExtU16PairLoop(xs: Any?, ltM: Any?, acc: Any?): Any? {
 private fun xaBeX64ExtDefMask(ins: Any?): Any? {
     val op = ins.first
     when (op) {
-        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 17L, 18L, 20L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 50L, 51L, 71L, 75L, 136L, 142L, 144L, 186L, 188L, 190L, 191L, 210L, 211L -> {
+        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 18L, 20L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 50L, 51L, 71L, 75L, 136L, 142L, 144L, 186L, 188L, 190L, 191L, 210L, 211L -> {
             return 0L
+        }
+        17L -> {
+            return 2048L
         }
         1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 19L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 70L, 77L, 78L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 141L, 143L, 148L, 163L, 183L, 187L, 189L -> {
             return 1L shl nth(1L, ins)
@@ -6444,7 +6449,11 @@ private fun xaBeX64SpScanAddLea(v: Any?, j: Any?, n: Any?, r: Any?, imm1: Any?, 
                 cadr(ins) == r &&
                 nth(4L, ins) == 0L &&
                 ((nth(3L, ins) == r && !(nth(2L, ins) == r)) || (nth(2L, ins) == r && !(nth(3L, ins) == r))) &&
-                xaBeX64I32Fits(imm1 + nth(5L, ins)) != null) -> {
+                run {
+                    val b = if (nth(3L, ins) == r) nth(2L, ins) else nth(3L, ins)
+                    val d2 = imm1 + nth(5L, ins)
+                    (xaBeX64I32Fits(d2) != null && !(b == 5L && d2 < 0L))
+                } != null) -> {
                 val b = if (nth(3L, ins) == r) nth(2L, ins) else nth(3L, ins)
                 return Pair(Pair(listOf(148L, r, b, r, 0L, imm1 + nth(5L, ins)), acc), j + 1L)
             }
