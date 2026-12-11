@@ -3,7 +3,7 @@
 
 // Return the single-line CLI usage string for alien-link.
 fun xalUsageLine(): String {
-    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
 }
 
 // Check whether the leading CLI argument requests help (--help or -h).
@@ -80,8 +80,12 @@ fun xaCliMain(): Long {
                 )
                 val target = opts[8]
                 when {
-                    (!(a64Lse == "") && !(target == "aarch64-linux" || target == "aarch64-apple-darwin")) -> {
-                        println("ERROR: " + (if (a64Lse == "off") "--no-a64-lse" else "--a64-lse") + " is only supported on --target aarch64-linux or aarch64-apple-darwin")
+                    (!(a64Lse == "") &&
+                        !(target == "aarch64-linux" ||
+                            target == "aarch64-apple-darwin" ||
+                            target == "aarch64-apple-ios" ||
+                            target == "aarch64-apple-ios-sim")) -> {
+                        println("ERROR: " + (if (a64Lse == "off") "--no-a64-lse" else "--a64-lse") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
                         return 1L
                     }
                     (target == "aarch64-apple-darwin" && !(vecGetOr(opts, 13L, "") == "")) -> {

@@ -238,6 +238,217 @@
         (print "[PASS] Gate 1b: ptxas -v clean (0 stack/0 spill/0 warnings) across sm_80/86/90/100 (12 kernels)")))
     t))
 
+;; Parses a guard-eval operand token from regs or decimal literal.
+(def- ge-val ((regs (map str i64)) (tok str)) -> i64
+  (let ((t0 (strx/trim tok)))
+    (cond ((has regs t0) (get regs t0)) ((strx/starts-with t0 "%") 0) (t (int t0)))))
+
+;; Trims each comma-separated operand token.
+(def- ge-ops ((s str)) -> (list str)
+  (ge-trim-all (strx/split-str s ",") nil))
+
+;; Tail helper trimming a list of strings.
+(def- ge-trim-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (ge-trim-all (cdr xs) (cons (strx/trim (car xs)) acc))))
+
+;; Strips brackets "[name]" -> "name".
+(def- ge-unbrack ((tok str)) -> str
+  (let ((t0 (strx/trim tok))) (sub t0 1 (fx- (len t0) 1))))
+
+;; Splits PTX source into individual semicolon-delimited statements.
+(def- ge-stmts ((ptx str)) -> (list str)
+  (ge-stmts-lines (strx/split-lines ptx) nil))
+
+;; Flattens lines into trimmed PTX statements.
+(def- ge-stmts-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (ge-stmts-lines (cdr ls) (ge-push-parts (strx/split-str (car ls) ";") acc))))
+
+;; Pushes non-empty trimmed statements onto acc.
+(def- ge-push-parts ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) acc
+    (let ((s (strx/trim (car ps))))
+      (ge-push-parts (cdr ps) (if (fx> (len s) 0) (cons s acc) acc)))))
+
+;; Steps one prologue PTX statement, returning ('trap), ('ok), or ('cont . (regs . preds)).
+(def- ge-step ((st str) (params (map str i64)) (regs (map str i64)) (preds (map str bool))) -> any
+  (cond
+    ((or (strx/starts-with st ".") (strx/starts-with st "//") (strx/starts-with st ")") (equal st "{") (equal st "}")
+         (strx/ends-with st ":"))
+     (cons 'cont (cons regs preds)))
+    ((strx/starts-with st "cvta.to.global.u64") (list 'ok))
+    ((strx/starts-with st "@")
+     (let* ((sp (string-find st " " 0))
+            (pnm (strx/trim (sub st 1 sp)))
+            (act (strx/trim (sub st (fx+ sp 1) (len st))))
+            (taken (and (has preds pnm) (get preds pnm))))
+       (if (and (equal act "trap") taken) (list 'trap) (cons 'cont (cons regs preds)))))
+    (t
+     (let* ((sp (string-find st " " 0))
+            (op (if (fx< sp 0) st (sub st 0 sp)))
+            (ops (if (fx< sp 0) nil (ge-ops (sub st (fx+ sp 1) (len st))))))
+       (cond
+         ((or (equal op "ld.param.u32") (equal op "ld.param.u64"))
+          (cons 'cont (cons (put regs (at ops 0) (get params (ge-unbrack (at ops 1)))) preds)))
+         ((or (equal op "mov.u32") (equal op "cvt.u64.u32"))
+          (cons 'cont (cons (put regs (at ops 0) (ge-val regs (at ops 1))) preds)))
+         ((or (equal op "add.u32") (equal op "add.u64"))
+          (cons 'cont (cons (put regs (at ops 0) (fx+ (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))) preds)))
+         ((or (equal op "shr.u32") (equal op "shr.u64"))
+          (cons 'cont (cons (put regs (at ops 0) (fxshr (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))) preds)))
+         ((or (equal op "shl.b32") (equal op "shl.b64"))
+          (cons 'cont (cons (put regs (at ops 0) (fxshl (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))) preds)))
+         ((equal op "mul.wide.u32")
+          (cons 'cont (cons (put regs (at ops 0) (fx* (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))) preds)))
+         ((equal op "and.b64")
+          (cons 'cont (cons (put regs (at ops 0) (fxand (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))) preds)))
+         ((equal op "or.b64")
+          (cons 'cont (cons (put regs (at ops 0) (fxor (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))) preds)))
+         ((equal op "or.pred")
+          (cons 'cont (cons regs (put preds (at ops 0) (or (get preds (at ops 1)) (get preds (at ops 2)))))))
+         ((equal op "and.pred")
+          (cons 'cont (cons regs (put preds (at ops 0) (and (get preds (at ops 1)) (get preds (at ops 2)))))))
+         ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64"))
+          (cons 'cont (cons regs (put preds (at ops 0) (fx= (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))))))
+         ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64"))
+          (cons 'cont (cons regs (put preds (at ops 0) (not (fx= (ge-val regs (at ops 1)) (ge-val regs (at ops 2))))))))
+         ((equal op "setp.gt.u32")
+          (cons 'cont (cons regs (put preds (at ops 0) (fx> (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))))))
+         ((equal op "setp.lt.u64")
+          (cons 'cont (cons regs (put preds (at ops 0) (fx< (ge-val regs (at ops 1)) (ge-val regs (at ops 2)))))))
+         (t (error (cat "cuda_small_batch_recsys_test FAIL: Gate 1c evaluator has no model for: " st))))))))
+
+;; Runs prologue statements until trap or cvta.to.global.u64 ('ok).
+(def- ge-run ((stmts (list str)) (params (map str i64)) (regs (map str i64)) (preds (map str bool))) -> sym
+  (if (null stmts) 'err
+    (let ((r (ge-step (car stmts) params regs preds)))
+      (cond ((eq (car r) 'trap) 'trap)
+            ((eq (car r) 'ok) 'ok)
+            (t (ge-run (cdr stmts) params (car (cdr r)) (cdr (cdr r))))))))
+
+;; Evaluates a kernel's prologue guards with params and special registers.
+(def- eval-prologue ((ptx str) (params (map str i64)) (regs (map str i64))) -> sym
+  (ge-run (ge-stmts ptx) params regs (map)))
+
+;; Verifies every pointer in ptrs traps on NULL and every pointer in align-pairs traps on bad alignment.
+(def- check-ptr-guards! ((tag str) (ptx str) (bp (map str i64)) (rp (map str i64))
+                         (ptrs (list str)) (mis (list (pair str i64)))) -> bool
+  (check-null-loop! tag ptx bp rp ptrs)
+  (check-mis-loop! tag ptx bp rp mis))
+
+;; Asserts each pointer name traps when set to 0.
+(def- check-null-loop! ((tag str) (ptx str) (bp (map str i64)) (rp (map str i64)) (xs (list str))) -> bool
+  (if (null xs) t
+    (progn
+      (assert! (eq (eval-prologue ptx (put bp (car xs) 0) rp) 'trap) (cat tag ": NULL " (car xs) " must trap"))
+      (check-null-loop! tag ptx bp rp (cdr xs)))))
+
+;; Asserts each (ptr . bad-offset) traps on sub-element misalignment.
+(def- check-mis-loop! ((tag str) (ptx str) (bp (map str i64)) (rp (map str i64)) (xs (list (pair str i64)))) -> bool
+  (if (null xs) t
+    (let* ((p (car xs)) (k (car p)) (off (cdr p)))
+      (assert! (eq (eval-prologue ptx (put bp k (fx+ (get bp k) off)) rp) 'trap)
+               (cat tag ": misalign +" (str off) "B " k " must trap"))
+      (check-mis-loop! tag ptx bp rp (cdr xs)))))
+
+;; Asserts each length parameter traps when short by 1.
+(def- check-len-loop! ((tag str) (ptx str) (bp (map str i64)) (rp (map str i64)) (xs (list str))) -> bool
+  (if (null xs) t
+    (let ((k (car xs)))
+      (assert! (eq (eval-prologue ptx (put bp k (fx- (get bp k) 1)) rp) 'trap) (cat tag ": short " k " must trap"))
+      (check-len-loop! tag ptx bp rp (cdr xs)))))
+
+;; Verifies block/grid geometry traps (ntid.x/y/z, nctaid.x/y/z) on one kernel.
+(def- check-grid-guards! ((tag str) (ptx str) (bp (map str i64)) (rp (map str i64))) -> bool
+  (assert! (eq (eval-prologue ptx bp rp) 'ok) (cat tag ": valid launch must pass"))
+  (assert! (eq (eval-prologue ptx bp (put rp "%ntid.x" 64)) 'trap) (cat tag ": bad ntid.x"))
+  (assert! (eq (eval-prologue ptx bp (put rp "%ntid.y" 2)) 'trap) (cat tag ": bad ntid.y"))
+  (assert! (eq (eval-prologue ptx bp (put rp "%ntid.z" 2)) 'trap) (cat tag ": bad ntid.z"))
+  (assert! (eq (eval-prologue ptx bp (put rp "%nctaid.z" 2)) 'trap) (cat tag ": bad nctaid.z"))
+  (assert! (eq (eval-prologue ptx bp (put rp "%nctaid.x" (fx+ (get rp "%nctaid.x") 1))) 'trap) (cat tag ": bad nctaid.x"))
+  (assert! (eq (eval-prologue ptx bp (put rp "%nctaid.y" (fx+ (get rp "%nctaid.y") 1))) 'trap) (cat tag ": bad nctaid.y"))
+  (assert! (fx> (get rp "%nctaid.x") 1) (cat tag ": grid-lower-bound pin needs nctaid.x > 1"))
+  (assert! (eq (eval-prologue ptx bp (put rp "%nctaid.x" (fx- (get rp "%nctaid.x") 1))) 'trap) (cat tag ": short nctaid.x"))
+  (if (fx> (get rp "%nctaid.y") 1)
+    (assert! (eq (eval-prologue ptx bp (put rp "%nctaid.y" (fx- (get rp "%nctaid.y") 1))) 'trap) (cat tag ": short nctaid.y"))
+    t)
+  t)
+
+;; Builds a special-register map for (gx, gy, gz) and block (128, 1, 1).
+(def- mk-regs ((gx i64) (gy i64)) -> (map str i64)
+  (put (put (put (put (put (put (map) "%ntid.x" 128) "%ntid.y" 1) "%ntid.z" 1)
+                      "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1))
+
+;; Gate 1c: GPU-free prologue guard evaluation across all 6 DLRM/HSTU small-batch PTX kernels.
+(def- gate1c-guard-eval! () -> bool (!io)
+  (let* ((gp (put (put (put (put (put (put (put (put (put (put (put (map) "p_x" 4096) "p_x_len" 1024)
+                                                    "p_w" 8192) "p_w_len" 512) "p_b" 12288) "p_b_len" 16)
+                                          "p_y" 16384) "p_y_len" 512) "p_M" 32) "p_N" 16) "p_K" 32))
+         (g-ptrs (list "p_x" "p_w" "p_b" "p_y"))
+         (g-mis (list (cons "p_x" 2) (cons "p_w" 1) (cons "p_b" 2) (cons "p_y" 2)))
+         (g-lens (list "p_x_len" "p_w_len" "p_b_len" "p_y_len"))
+         ;; 1. BN4 GEMM (32x16x32 -> gx=4, gy=1)
+         (_1 (let ((ptx (sbm/sb-gemm32-ptx)) (rp (mk-regs 4 1)))
+               (check-grid-guards! "bn4" ptx gp rp)
+               (check-ptr-guards! "bn4" ptx gp rp g-ptrs g-mis)
+               (check-len-loop! "bn4" ptx gp rp g-lens)
+               (assert! (eq (eval-prologue ptx (put gp "p_M" 0) rp) 'trap) "bn4 M=0")))
+         ;; 2. BN8 GEMM (32x16x32 -> gx=2, gy=1)
+         (_2 (let ((ptx (sbm/sb-gemm16-ptx)) (rp (mk-regs 2 1)))
+               (check-grid-guards! "bn8" ptx gp rp)
+               (check-ptr-guards! "bn8" ptx gp rp g-ptrs g-mis)
+               (check-len-loop! "bn8" ptx gp rp g-lens)
+               (assert! (eq (eval-prologue ptx (put gp "p_K" 0) rp) 'trap) "bn8 K=0")))
+         ;; 3. Sigmoid head (32x32 -> gx=8, gy=1)
+         (_3 (let ((ptx (sbm/sb-sig-ptx)) (rp (mk-regs 8 1))
+                   (sp (put (put (put (put gp "p_w_len" 32) "p_b_len" 1) "p_y_len" 32) "p_M" 32)))
+               (check-grid-guards! "sig" ptx sp rp)
+               (check-ptr-guards! "sig" ptx sp rp g-ptrs g-mis)
+               (check-len-loop! "sig" ptx sp rp g-lens)
+               (assert! (eq (eval-prologue ptx (put sp "p_M" 0) rp) 'trap) "sig M=0")))
+         ;; 4. INT8 TBE u8 (B=9, T=2, R=10, D=64 -> gx=2, gy=2)
+         (_4 (let ((ptx (sbm/sb-tbe-u8-ptx)) (rp (mk-regs 2 2))
+                   (tp (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                           "p_q" 4096) "p_q_len" 640) "p_qp" 8192) "p_qp_len" 20)
+                           "p_ro" 12288) "p_ro_len" 3) "p_idx" 16384) "p_idx_len" 16)
+                           "p_bo" 20480) "p_bo_len" 19) "p_out" 24576) "p_out_len" 1152)
+                           "p_B" 9) "p_T" 2) "p_R" 10) "p_D" 64)))
+               (check-grid-guards! "tbe_u8" ptx tp rp)
+               (assert! (eq (eval-prologue ptx (put tp "p_q" 4097) rp) 'ok) "tbe_u8 +1B p_q allowed (u8)")
+               (check-ptr-guards! "tbe_u8" ptx tp rp
+                                  (list "p_q" "p_qp" "p_ro" "p_idx" "p_bo" "p_out")
+                                  (list (cons "p_qp" 2) (cons "p_out" 2) (cons "p_ro" 4) (cons "p_idx" 4) (cons "p_bo" 4)))
+               (check-len-loop! "tbe_u8" ptx tp rp (list "p_q_len" "p_qp_len" "p_ro_len" "p_bo_len" "p_out_len"))
+               (assert! (eq (eval-prologue ptx (put tp "p_D" 32) rp) 'trap) "tbe_u8 D!=64")
+               (assert! (eq (eval-prologue ptx (put (put tp "p_idx" 0) "p_idx_len" 0) rp) 'ok)
+                        "tbe_u8 NULL p_idx with p_idx_len 0 (empty index list) must not trap")))
+         ;; 5. HSTU pack4w (R=16, C=32 -> R*C=512 -> gx=4, gy=1)
+         (_5 (let ((ptx (hsf/hstu-pack4w-ptx)) (rp (mk-regs 4 1))
+                   (pp (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                           "p_w0" 4096) "p_w0_len" 512) "p_w1" 8192) "p_w1_len" 512)
+                           "p_w2" 12288) "p_w2_len" 512) "p_w3" 16384) "p_w3_len" 512)
+                           "p_out" 20480) "p_out_len" 2048) "p_R" 16) "p_C" 32)))
+               (check-grid-guards! "pack4w" ptx pp rp)
+               (check-ptr-guards! "pack4w" ptx pp rp
+                                  (list "p_w0" "p_w1" "p_w2" "p_w3" "p_out")
+                                  (list (cons "p_w0" 2) (cons "p_w1" 2) (cons "p_w2" 2) (cons "p_w3" 2) (cons "p_out" 2)))
+               (check-len-loop! "pack4w" ptx pp rp (list "p_w0_len" "p_w1_len" "p_w2_len" "p_w3_len" "p_out_len"))
+               (assert! (eq (eval-prologue ptx (put pp "p_R" 65536) rp) 'trap) "pack4w R>65535")))
+         ;; 6. HSTU split4 (L=16, C=256 -> gx=2, gy=4)
+         (_6 (let ((ptx (hsf/hstu-split4-ptx)) (rp (mk-regs 2 4))
+                   (qp (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                           "p_in" 4096) "p_in_len" 16384) "p_q" 8192) "p_q_len" 4096)
+                           "p_k" 12288) "p_k_len" 4096) "p_v" 16384) "p_v_len" 4096)
+                           "p_u" 20480) "p_u_len" 4096) "p_L" 16) "p_C" 256)))
+               (check-grid-guards! "split4" ptx qp rp)
+               (check-ptr-guards! "split4" ptx qp rp
+                                  (list "p_in" "p_q" "p_k" "p_v" "p_u")
+                                  (list (cons "p_in" 2) (cons "p_q" 2) (cons "p_k" 2) (cons "p_v" 2) (cons "p_u" 2)))
+               (check-len-loop! "split4" ptx qp rp (list "p_in_len" "p_q_len" "p_k_len" "p_v_len" "p_u_len"))
+               (assert! (eq (eval-prologue ptx (put qp "p_L" 0) rp) 'trap) "split4 L=0"))))
+    (print "[PASS] Gate 1c: 6/6 PTX prologue guards verified (NULL ptrs, alignment, short len, exact grid/block, dims)")
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; FP64 CPU references for all 6 kernels
 ;; ---------------------------------------------------------------------------
@@ -974,6 +1185,7 @@
                   (check-hstu-specs! hs)
                   (check-launch-lines!)
                   (gate1-ptxas! dir)
+                  (gate1c-guard-eval!)
                   (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
                     (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
                     (let* ((bin (daemon-bin))

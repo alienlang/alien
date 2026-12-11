@@ -3101,6 +3101,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "p5-high-arity-leaf-inline",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p5arity",
+                xrtAlnScript(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "alien-s-selftest",
             "",
             listOf(
@@ -3738,6 +3750,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                 needCd,
                 "p4t3",
                 xrtAlnScript(repo, "tests/compiler/p4_modcache_macho_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "p5-diag-macro-link",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p5t4",
+                xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", null),
                 envS
             )
         ),

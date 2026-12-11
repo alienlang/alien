@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 130 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 151 fns, 0 structs | 18 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2338,12 +2338,15 @@ function xatRunPhase0(cfg) {
         const badTr = xatAuditTailRec(forms);
         const badNs = xatAppendList(xatCheckNsLoop(names, null), xatCheckTypeNsLoop(tnames, null));
         const borG = xatPhase0T21Selfcheck(rawForms);
+        const fmG = al_or(xatPhase0ForwardMacroSelfcheck(), () => xatPhase0ForwardMacroGuardCompiler(rawForms));
         const t18g = al_or(
           xatPhase0T18cGuardSelfcheck(),
           () => al_or(xatPhase0T18cBorrowGuard(rawForms), () => xatPhase0T21aGuard(rawForms))
         );
         if (al_truthy(borG)) {
           return ("Phase 0 linear length source guard: " + borG);
+        } else if (al_truthy(fmG)) {
+          return ("Phase 0 forward-macro ordering guard: " + fmG);
         } else if (al_truthy(t18g)) {
           return ("Phase 0 Wave-T18 borrow source guard: " + t18g);
         } else if ((!(dupDefs === null))) {
@@ -2761,6 +2764,501 @@ function xatPhase0T18cGuardSelfcheck() {
     return "auditor self-check: a (&vec i64) parameter was not caught";
   } else if (al_truthy(xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))")))) {
     return "auditor self-check: &rest, &open or a string literal was taken for a borrow type";
+  } else {
+    return null;
+  }
+}
+
+/** Lowercase symbol name string, or nil when `x` is not a non-nil symbol. */
+// local
+function xatFmSymName(x) {
+  if ((symbolp(x) && (!(x === null)))) {
+    return stringDowncase(al_str(x));
+  } else {
+    return null;
+  }
+}
+
+/** Collect `(defmacro <name> ...)` inside a `(module <name> <body...>)` form, failing on duplicate `defmacro`. */
+// local
+/** @param {bigint} idx */
+function xatFmCollectModDefs(body, idx, defs) {
+  if ((!pairp(body))) {
+    return cons(true, defs);
+  } else {
+    const f = head(body);
+    const h = (pairp(f) ? xatFmSymName(head(f)) : null);
+    if ((al_equal(h, "defmacro") && pairp(tail(f)))) {
+      const mn = xatFmSymName(head(tail(f)));
+      if ((mn === null)) {
+        return xatFmCollectModDefs(tail(body), idx, defs);
+      } else if (defs.has(mn)) {
+        return cons(
+          null,
+          ("duplicate defmacro " + mn + " inside module at top-level form #" + al_str(idx) + " (first defined at form #" + al_str((defs.get(mn) ?? null)) + ")")
+        );
+      } else {
+        return xatFmCollectModDefs(tail(body), idx, mapPut(defs, mn, idx));
+      }
+    } else {
+      return xatFmCollectModDefs(tail(body), idx, defs);
+    }
+  }
+}
+
+/** Collect top-level and module-level `(defmacro <name> ...)` first definition indices; fails on duplicate `defmacro`. */
+// local
+/** @param {bigint} idx */
+function xatFmCollectDefs(forms, idx, defs) {
+  if ((forms === null)) {
+    return cons(true, defs);
+  } else {
+    const f = head(forms);
+    const h = (pairp(f) ? xatFmSymName(head(f)) : null);
+    if ((al_equal(h, "defmacro") && pairp(tail(f)))) {
+      const mn = xatFmSymName(head(tail(f)));
+      if ((mn === null)) {
+        return xatFmCollectDefs(tail(forms), al_wrap((idx + 1n)), defs);
+      } else if (defs.has(mn)) {
+        return cons(
+          null,
+          ("duplicate defmacro " + mn + " at top-level form #" + al_str(idx) + " (first defined at form #" + al_str((defs.get(mn) ?? null)) + ")")
+        );
+      } else {
+        return xatFmCollectDefs(tail(forms), al_wrap((idx + 1n)), mapPut(defs, mn, idx));
+      }
+    } else if ((al_equal(h, "module") && pairp(tail(f)) && pairp(tail(tail(f))))) {
+      const mr = xatFmCollectModDefs(tail(tail(f)), idx, defs);
+      if ((head(mr) === null)) {
+        return mr;
+      } else {
+        return xatFmCollectDefs(tail(forms), al_wrap((idx + 1n)), tail(mr));
+      }
+    } else {
+      return xatFmCollectDefs(tail(forms), al_wrap((idx + 1n)), defs);
+    }
+  }
+}
+
+/** Bind parameter names from a `def`/`lambda`/`fn` parameter list (supporting typed `(p T)` and `&rest`) into `env`. */
+// local
+function xatFmBindParams(ps, env) {
+  if ((!pairp(ps))) {
+    return env;
+  } else {
+    const p = head(ps);
+    const pn = (symbolp(p) ? xatFmSymName(p) : ((pairp(p) && symbolp(head(p))) ? xatFmSymName(head(p)) : null));
+    if (((pn === null) || al_equal(pn, "&rest"))) {
+      return xatFmBindParams(tail(ps), env);
+    } else {
+      return xatFmBindParams(tail(ps), mapPut(env, pn, true));
+    }
+  }
+}
+
+/** Skip optional `-> <ret>` and `!cap` / `(!cap ...)` effect specs at the start of a `def` body. */
+// local
+function xatFmSkipDefSig(body) {
+  const b1 = (
+    (pairp(body) && al_equal(xatFmSymName(head(body)), "->") && pairp(tail(body)))
+      ? tail(tail(body))
+      : body
+  );
+  const h = (pairp(b1) ? head(b1) : null);
+  const isEff = (
+    (
+      symbolp(h) &&
+      (
+        al_bool((!(h === null))) &&
+        (al_bool((al_len(al_str(h)) > 1n)) && al_bool((al_at(al_str(h), 0n) === 33n)))
+      )
+    ) ||
+    (
+      pairp(h) &&
+      (
+        symbolp(head(h)) &&
+        (
+          al_bool((!(head(h) === null))) &&
+          (al_bool((al_len(al_str(head(h))) > 1n)) && al_bool((al_at(al_str(head(h)), 0n) === 33n)))
+        )
+      )
+    )
+  );
+  if ((al_truthy(isEff) && pairp(tail(b1)))) {
+    return tail(b1);
+  } else {
+    return b1;
+  }
+}
+
+/** Push every expression in `xs` onto the forward-macro walker stack with `(env . qq-depth)`. */
+// local
+/** @param {bigint} qq */
+function xatFmPushAll(xs, env, qq, stk) {
+  if ((!pairp(xs))) {
+    return stk;
+  } else {
+    return xatFmPushAll(tail(xs), env, qq, cons([head(xs), env, qq], stk));
+  }
+}
+
+/** Push `let` binding init expressions in `env` and collect bound variable names into `env2`. */
+// local
+function xatFmPushLet(binds, env, stk, env2) {
+  if ((!pairp(binds))) {
+    return cons(stk, env2);
+  } else {
+    const b = head(binds);
+    if ((pairp(b) && symbolp(head(b)))) {
+      const vn = xatFmSymName(head(b));
+      const stk1 = (pairp(tail(b)) ? cons([head(tail(b)), env, 0n], stk) : stk);
+      return xatFmPushLet(tail(binds), env, stk1, (al_truthy(vn) ? mapPut(env2, vn, true) : env2));
+    } else if (symbolp(b)) {
+      const vn = xatFmSymName(b);
+      return xatFmPushLet(tail(binds), env, stk, (al_truthy(vn) ? mapPut(env2, vn, true) : env2));
+    } else {
+      return xatFmPushLet(tail(binds), env, stk, env2);
+    }
+  }
+}
+
+/** Push `let*` binding init expressions sequentially, extending `env` after each binding. */
+// local
+function xatFmPushLetStar(binds, env, stk) {
+  if ((!pairp(binds))) {
+    return cons(stk, env);
+  } else {
+    const b = head(binds);
+    if ((pairp(b) && symbolp(head(b)))) {
+      const vn = xatFmSymName(head(b));
+      const stk1 = (pairp(tail(b)) ? cons([head(tail(b)), env, 0n], stk) : stk);
+      return xatFmPushLetStar(tail(binds), (al_truthy(vn) ? mapPut(env, vn, true) : env), stk1);
+    } else if (symbolp(b)) {
+      const vn = xatFmSymName(b);
+      return xatFmPushLetStar(tail(binds), (al_truthy(vn) ? mapPut(env, vn, true) : env), stk);
+    } else {
+      return xatFmPushLetStar(tail(binds), env, stk);
+    }
+  }
+}
+
+/** Push `cond` clause test and body expressions onto `stk` without treating clause heads as calls. */
+// local
+function xatFmPushCond(clauses, env, stk) {
+  if ((!pairp(clauses))) {
+    return stk;
+  } else {
+    const cl = head(clauses);
+    return xatFmPushCond(tail(clauses), env, (pairp(cl) ? xatFmPushAll(cl, env, 0n, stk) : stk));
+  }
+}
+
+/** Push `case` clause body expressions onto `stk` while skipping quoted key datums. */
+// local
+function xatFmPushCase(clauses, env, stk) {
+  if ((!pairp(clauses))) {
+    return stk;
+  } else {
+    const cl = head(clauses);
+    return xatFmPushCase(tail(clauses), env, ((pairp(cl) && pairp(tail(cl))) ? xatFmPushAll(tail(cl), env, 0n, stk) : stk));
+  }
+}
+
+/** Bind pattern variable names from a `match` pattern (skipping `_`, literals, and constructor heads) into `env`. */
+// local
+function xatFmBindPatStk(pstk, env) {
+  if ((pstk === null)) {
+    return env;
+  } else {
+    const p = head(pstk);
+    const rest = tail(pstk);
+    if ((symbolp(p) && (!(p === null)))) {
+      const pn = xatFmSymName(p);
+      if (((pn === null) || al_equal(pn, "_") || al_equal(pn, "t") || al_equal(pn, "nil"))) {
+        return xatFmBindPatStk(rest, env);
+      } else {
+        return xatFmBindPatStk(rest, mapPut(env, pn, true));
+      }
+    } else if (pairp(p)) {
+      return xatFmBindPatStk(xatFmPushPatArgs(tail(p), rest), env);
+    } else {
+      return xatFmBindPatStk(rest, env);
+    }
+  }
+}
+
+/** Push sub-patterns of a compound `match` pattern onto the pattern-binding stack. */
+// local
+function xatFmPushPatArgs(xs, pstk) {
+  if ((!pairp(xs))) {
+    return pstk;
+  } else {
+    return xatFmPushPatArgs(tail(xs), cons(head(xs), pstk));
+  }
+}
+
+/** Push `match` clause bodies onto `stk` with each clause's pattern variables bound in `env`. */
+// local
+function xatFmPushMatch(clauses, env, stk) {
+  if ((!pairp(clauses))) {
+    return stk;
+  } else {
+    const cl = head(clauses);
+    if ((pairp(cl) && pairp(tail(cl)))) {
+      const env2 = xatFmBindPatStk([head(cl)], env);
+      return xatFmPushMatch(tail(clauses), env, xatFmPushAll(tail(cl), env2, 0n, stk));
+    } else {
+      return xatFmPushMatch(tail(clauses), env, stk);
+    }
+  }
+}
+
+/**
+ * Explicit-stack worker checking one top-level form at `idx` for calls to any `defmacro` defined at `def-idx > idx`.
+ * Returns `(cons err used)` where `err` is nil on success and `used` tracks hit allowlist keys.
+ */
+// local
+/** @param {bigint} idx @param {string} caller */
+function xatFmWalk(stk, idx, caller, defs, allow, used) {
+  if ((stk === null)) {
+    return cons(null, used);
+  } else {
+    const item = head(stk);
+    const rest = tail(stk);
+    const ex = al_at(item, 0n);
+    const env = al_at(item, 1n);
+    const qq = al_at(item, 2n);
+    if ((!pairp(ex))) {
+      return xatFmWalk(rest, idx, caller, defs, allow, used);
+    } else {
+      const h = xatFmSymName(head(ex));
+      const args = tail(ex);
+      if ((qq > 0n)) {
+        if (al_equal(h, "quasiquote")) {
+          return xatFmWalk((pairp(args) ? cons([head(args), env, al_wrap((qq + 1n))], rest) : rest), idx, caller, defs, allow, used);
+        } else if ((al_equal(h, "unquote") || al_equal(h, "unquote-splicing"))) {
+          return xatFmWalk((pairp(args) ? cons([head(args), env, al_wrap((qq - 1n))], rest) : rest), idx, caller, defs, allow, used);
+        } else {
+          return xatFmWalk(cons([head(ex), env, qq], cons([args, env, qq], rest)), idx, caller, defs, allow, used);
+        }
+      } else if ((al_equal(h, "quote") ||
+        al_equal(h, "defmacro") ||
+        al_equal(h, "struct") ||
+        al_equal(h, "defstruct"))) {
+        return xatFmWalk(rest, idx, caller, defs, allow, used);
+      } else if (al_equal(h, "quasiquote")) {
+        return xatFmWalk((pairp(args) ? cons([head(args), env, 1n], rest) : rest), idx, caller, defs, allow, used);
+      } else if ((al_equal(h, "def") ||
+        al_equal(h, "def-") ||
+        al_equal(h, "defun") ||
+        al_equal(h, "defun-local"))) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          const env2 = xatFmBindParams(head(tail(args)), env);
+          const body = xatFmSkipDefSig(tail(tail(args)));
+          return xatFmWalk(xatFmPushAll(body, env2, 0n, rest), idx, caller, defs, allow, used);
+        } else {
+          return xatFmWalk(rest, idx, caller, defs, allow, used);
+        }
+      } else if ((al_equal(h, "lambda") || al_equal(h, "fn"))) {
+        if (pairp(args)) {
+          const env2 = xatFmBindParams(head(args), env);
+          return xatFmWalk(xatFmPushAll(tail(args), env2, 0n, rest), idx, caller, defs, allow, used);
+        } else {
+          return xatFmWalk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "let")) {
+        if (pairp(args)) {
+          if ((symbolp(head(args)) && (!(head(args) === null)) && pairp(tail(args)))) {
+            const ln = xatFmSymName(head(args));
+            const lr = xatFmPushLet(head(tail(args)), env, rest, (al_truthy(ln) ? mapPut(env, ln, true) : env));
+            return xatFmWalk(xatFmPushAll(tail(tail(args)), tail(lr), 0n, head(lr)), idx, caller, defs, allow, used);
+          } else {
+            const lr = xatFmPushLet(head(args), env, rest, env);
+            return xatFmWalk(xatFmPushAll(tail(args), tail(lr), 0n, head(lr)), idx, caller, defs, allow, used);
+          }
+        } else {
+          return xatFmWalk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "let*")) {
+        if (pairp(args)) {
+          const lr = xatFmPushLetStar(head(args), env, rest);
+          return xatFmWalk(xatFmPushAll(tail(args), tail(lr), 0n, head(lr)), idx, caller, defs, allow, used);
+        } else {
+          return xatFmWalk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "bind")) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          const env2 = xatFmBindParams(head(args), env);
+          const stk1 = cons([head(tail(args)), env, 0n], rest);
+          return xatFmWalk(xatFmPushAll(tail(tail(args)), env2, 0n, stk1), idx, caller, defs, allow, used);
+        } else {
+          return xatFmWalk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "cond")) {
+        return xatFmWalk(xatFmPushCond(args, env, rest), idx, caller, defs, allow, used);
+      } else if (al_equal(h, "case")) {
+        if (pairp(args)) {
+          const stk1 = cons([head(args), env, 0n], xatFmPushCase(tail(args), env, rest));
+          return xatFmWalk(stk1, idx, caller, defs, allow, used);
+        } else {
+          return xatFmWalk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "match")) {
+        if (pairp(args)) {
+          const stk1 = cons([head(args), env, 0n], xatFmPushMatch(tail(args), env, rest));
+          return xatFmWalk(stk1, idx, caller, defs, allow, used);
+        } else {
+          return xatFmWalk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (((!(h === null)) && defs.has(h) && (!env.has(h)) && (idx < (defs.get(h) ?? null)))) {
+        const akey = (caller + ":" + h);
+        if ((al_truthy(allow) && allow.has(akey))) {
+          return xatFmWalk(xatFmPushAll(args, env, 0n, rest), idx, caller, defs, allow, mapPut(used, akey, true));
+        } else {
+          return cons(
+            ("forward macro call (" + h + ") in " + caller + " (top-level form #" + al_str(idx) + ") before (defmacro " + h + " ...) at form #" + al_str((defs.get(h) ?? null))),
+            used
+          );
+        }
+      } else {
+        const stk1 = (pairp(head(ex)) ? cons([head(ex), env, 0n], rest) : rest);
+        return xatFmWalk(xatFmPushAll(args, env, 0n, stk1), idx, caller, defs, allow, used);
+      }
+    }
+  }
+}
+
+/** Extract a human-readable top-level caller name for diagnostics. */
+// local
+/** @param {bigint} idx @returns {string} */
+function xatFmCallerName(f, idx) {
+  const h = (pairp(f) ? xatFmSymName(head(f)) : null);
+  if (((al_equal(h, "def") ||
+      al_equal(h, "def-") ||
+      al_equal(h, "defun") ||
+      al_equal(h, "defun-local")) &&
+    pairp(tail(f)))) {
+    const hdr = head(tail(f));
+    if (symbolp(hdr)) {
+      return al_str(hdr);
+    } else if ((pairp(hdr) && symbolp(head(hdr)))) {
+      return al_str(head(hdr));
+    } else {
+      return ("top-level#" + al_str(idx));
+    }
+  } else {
+    return ("top-level#" + al_str(idx));
+  }
+}
+
+/** Verify every key in `allow` was exercised by the scan so stale allowlist entries fail closed as a ratchet. */
+// local
+function xatFmCheckStaleAllow(keys, used) {
+  if ((keys === null)) {
+    return null;
+  } else {
+    const k = head(keys);
+    if ((!used.has(k))) {
+      return ("stale forward-macro allowlist entry: " + k + " (remove from allowlist)");
+    } else {
+      return xatFmCheckStaleAllow(tail(keys), used);
+    }
+  }
+}
+
+/** Scan all top-level forms in order, failing on any forward macro invocation or stale allowlist entry. */
+// local
+/** @param {bigint} idx */
+function xatFmScanForms(forms, idx, defs, allow, used) {
+  if ((forms === null)) {
+    if (al_truthy(allow)) {
+      return xatFmCheckStaleAllow(mapKeys(allow), used);
+    } else {
+      return null;
+    }
+  } else {
+    const f = head(forms);
+    const caller = xatFmCallerName(f, idx);
+    const wr = xatFmWalk([[f, new Map(), 0n]], idx, caller, defs, allow, used);
+    if (al_truthy(head(wr))) {
+      return head(wr);
+    } else {
+      return xatFmScanForms(tail(forms), al_wrap((idx + 1n)), defs, allow, tail(wr));
+    }
+  }
+}
+
+/** Run the forward-macro ordering guard with an optional allowlist (ratcheted for stale entries). */
+// local
+function xatFmRunGuard(rawForms, allow) {
+  const dr = xatFmCollectDefs(rawForms, 0n, new Map());
+  if ((head(dr) === null)) {
+    return tail(dr);
+  } else if ((al_len(tail(dr)) === 0n)) {
+    if (al_truthy(allow)) {
+      return xatFmCheckStaleAllow(mapKeys(allow), new Map());
+    } else {
+      return null;
+    }
+  } else {
+    return xatFmScanForms(rawForms, 0n, tail(dr), allow, new Map());
+  }
+}
+
+/**
+ * Phase 0 static forward-macro ordering guard (strict, zero allowlist): every call to a `defmacro` must appear
+ * after its `(defmacro ...)` definition so cold Stage-0 bootstrap never fails where warm Stage-2 passes.
+ */
+function xatPhase0ForwardMacroGuard(rawForms) {
+  return xatFmRunGuard(rawForms, null);
+}
+
+/**
+ * Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
+ * (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+ */
+function xatPhase0ForwardMacroGuardCompiler(rawForms) {
+  return xatFmRunGuard(rawForms, new Map([
+    ["xa-obj-coff-init-program-ir-qs:xa-cmod-upd", true],
+    ["xa-be-a64-compile-jit:xa-cmod-upd", true],
+    ["xa-be-a64-compile-jit-sandbox:xa-cmod-upd", true],
+    ["xa-be-wasm-num-ty-p:xa-str-in", true],
+    ["xa-be-wasm-blk-fxcall-var:xa-str-in", true],
+    ["xa-be-wasm-spec-f64-insts:xa-str-in", true]
+  ]));
+}
+
+/**
+ * Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,
+ * struct/match/named-let forms, quote/quasiquote data, duplicate defmacro (top & module), and stale allowlist.
+ */
+function xatPhase0ForwardMacroSelfcheck() {
+  const okPost = "(defmacro xa-m (x) x) (def xa-f (a) (xa-m a))";
+  const badFwd = "(def xa-f (a) (xa-m a)) (defmacro xa-m (x) x)";
+  const okShadow = "(def xa-f (xa-m) (xa-m 1)) (def xa-g (x) (let ((xa-m x)) (xa-m 1))) (def xa-h (x) (let* ((xa-m x)) (xa-m 1))) (def xa-k () (lambda (xa-m) (xa-m 1))) (defmacro xa-m (x) x)";
+  const okForms = "(struct xa-s (xa-m i64)) (defstruct xa-s2 (xa-m i64)) (def xa-f (v) (match v ((Some xa-m) (xa-m 1)))) (def xa-g () (let xa-m ((n 0)) (if (= n 0) 0 (xa-m 0)))) (defmacro xa-m (x) x)";
+  const okQuote = "(def xa-f () (list '(xa-m 1) `(xa-m 2))) (defmacro xa-m (x) x)";
+  const badUnq = "(def xa-f () `(ok ,(xa-m 1))) (defmacro xa-m (x) x)";
+  const badDup = "(defmacro xa-m (x) x) (defmacro xa-m (x) x)";
+  const badMdup = "(module M (defmacro xa-m (x) x) (defmacro xa-m (y) y))";
+  if (al_truthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okPost)))) {
+    return "forward-macro self-check: valid post-defmacro use was rejected";
+  } else if ((xatPhase0ForwardMacroGuard(xaStdParseLisp(badFwd)) === null)) {
+    return "forward-macro self-check: forward macro call before defmacro was not caught";
+  } else if (al_truthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okShadow)))) {
+    return "forward-macro self-check: lexically shadowed macro name was falsely rejected";
+  } else if (al_truthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okForms)))) {
+    return "forward-macro self-check: struct/match/named-let binding was falsely rejected";
+  } else if (al_truthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okQuote)))) {
+    return "forward-macro self-check: quoted/quasiquoted macro name was falsely rejected";
+  } else if ((xatPhase0ForwardMacroGuard(xaStdParseLisp(badUnq)) === null)) {
+    return "forward-macro self-check: unquoted forward macro call inside quasiquote was not caught";
+  } else if ((xatPhase0ForwardMacroGuard(xaStdParseLisp(badDup)) === null)) {
+    return "forward-macro self-check: duplicate defmacro was not caught";
+  } else if ((xatPhase0ForwardMacroGuard(xaStdParseLisp(badMdup)) === null)) {
+    return "forward-macro self-check: duplicate defmacro inside module was not caught";
+  } else if ((xatFmRunGuard(xaStdParseLisp(okPost), new Map([["xa-f:xa-m", true]])) === null)) {
+    return "forward-macro self-check: stale allowlist entry was not caught";
   } else {
     return null;
   }

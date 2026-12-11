@@ -3143,6 +3143,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p5-high-arity-leaf-inline",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p5arity",
+                xrt_aln_script(Repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "alien-s-selftest",
             "",
             al_vec([Repo, NeedCd, "alien-s", xrt_aln_script(Repo, "tests/run_alien_s_selftest.aln", nil), EnvS])
@@ -3756,6 +3768,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 NeedCd,
                 "p4t3",
                 xrt_aln_script(Repo, "tests/compiler/p4_modcache_macho_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p5-diag-macro-link",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p5t4",
+                xrt_aln_script(Repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
                 EnvS
             ])
         ),
