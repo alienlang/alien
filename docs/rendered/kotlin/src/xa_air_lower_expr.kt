@@ -947,6 +947,9 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
         (argc == 8L && bn == "f32-vec-dot-batch") -> {
             return 7L
         }
+        (argc == 9L && bn == "ext-bytes-f32-dot-batch") -> {
+            return 8L
+        }
         (argc == 9L && bn == "u8-vec-png-unfilter-row") -> {
             return 2L
         }

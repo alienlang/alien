@@ -1110,9 +1110,24 @@ def xa_be_wasm_caps_rt_name(nm, m):
                 al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")))
             else m3
         )
-        m5 = (map_put(m4, "has-f32v", True) if al_truthy(xa_be_wasm_str_has_p(nm, "f32_vec")) else m4)
-        m6 = (map_put(m5, "has-f64v", True) if al_truthy(xa_be_wasm_str_has_p(nm, "f64_vec")) else m5)
-        m7 = (map_put(m6, "has-i32v", True) if al_truthy(xa_be_wasm_str_has_p(nm, "i32_vec")) else m6)
+        m5 = (
+            map_put(m4, "has-f32v", True)
+            if (al_truthy(xa_be_wasm_str_has_p(nm, "f32_vec")) or
+                al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32")))
+            else m4
+        )
+        m6 = (
+            map_put(m5, "has-f64v", True)
+            if (al_truthy(xa_be_wasm_str_has_p(nm, "f64_vec")) or
+                al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")))
+            else m5
+        )
+        m7 = (
+            map_put(m6, "has-i32v", True)
+            if (al_truthy(xa_be_wasm_str_has_p(nm, "i32_vec")) or
+                al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")))
+            else m6
+        )
         m8 = (map_put(m7, "has-i64v", True) if al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec")) else m7)
         m9 = (
             map_put(m8, "has-u8v", True)

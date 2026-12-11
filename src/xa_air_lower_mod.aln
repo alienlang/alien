@@ -2367,7 +2367,7 @@
             (and (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
          (t (or (equal hn "f64-fma") (equal hn "f32-fma") (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/") (equal hn "f64sqrt")
                 (equal hn "f64") (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "f64-vec-dot") (equal hn "ffi-read-f64") (equal hn "ffi-read-f32") (equal hn "ffi-f64-dot-ptr")
-                (equal hn "f32-vec-dot") (equal hn "f32-vec-dot-at"))))))))
+                (equal hn "f32-vec-dot") (equal hn "f32-vec-dot-at") (equal hn "ext-bytes-f32-dot-at") (equal hn "ext-bytes-f32-l2-at"))))))))
 
 ;; Push each form of a body: the last with context `ctx`, the others with 'none.
 (def xa-air-l-rcc-push-body (forms ctx stk)

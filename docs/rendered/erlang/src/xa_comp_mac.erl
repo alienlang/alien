@@ -974,7 +974,16 @@ xa_builtin_info_e(Name) ->
                                                                         true -> [3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"];
                                                                         false -> case (Name =:= "ext-bytes-cmp-str-range") of
                                                                             true -> [4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"];
-                                                                            false -> nil
+                                                                            false -> case (Name =:= "ext-bytes-f32-dot-at") of
+                                                                                true -> [4, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at"];
+                                                                                false -> case (Name =:= "ext-bytes-f32-l2-at") of
+                                                                                    true -> [4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"];
+                                                                                    false -> case (Name =:= "ext-bytes-f32-dot-batch") of
+                                                                                        true -> [9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"];
+                                                                                        false -> nil
+                                                                                    end
+                                                                                end
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -4584,7 +4593,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                 ["f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"]
                                             ))) orelse
                                         ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["ffi-f64-dot-ptr", "f64-vec-dot-sel"]))) orelse
-                                        ((Argc =:= 4) andalso (Hname =:= "f64-vec-mask-dot")) orelse
+                                        ((Argc =:= 4) andalso
+                                            al_truthy(xa_str_in(Hname, ["f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"]))) orelse
                                         ((Argc =:= 5) andalso (Hname =:= "f32-vec-dot-at"))) of
                                         true -> "f64";
                                         false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
@@ -4598,6 +4608,7 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                 ))) orelse
                                             ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add")) orelse
                                             ((Argc =:= 8) andalso (Hname =:= "f32-vec-dot-batch")) orelse
+                                            ((Argc =:= 9) andalso (Hname =:= "ext-bytes-f32-dot-batch")) orelse
                                             ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["f32-vec-dot-rows", "f64-beam-merge"]))) orelse
                                             ((Argc =:= 10) andalso al_truthy(xa_str_in(Hname, ["f32-beam-step", "f32-beam-search"]))) orelse
                                             ((Argc =:= 6) andalso al_truthy(xa_str_in(Hname, ["u8-vec-hamming-rows", "u8-vec-adc-rows"]))) orelse

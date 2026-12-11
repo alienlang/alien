@@ -645,6 +645,71 @@
          (a4 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a3 (movdqa-xx 7 1)) 1 6 0) 7 6 17)))
     (xa-asm a4 (pxor-xx 3 0) (pxor-xx 3 4) (pxor-xx 3 1) (pxor-xx 3 7) (jmp 4))))
 
+;; Emit 256-bit AVX2+VPCLMULQDQ (`len >= 128`, gated on bit 2 of `rt_has_sse42`) and 128-bit SSE4.2+PCLMULQDQ
+;; (`len >= 64`, gated on bit 1 of `rt_has_sse42`) Castagnoli CRC32C folding paths for `rt_crc32c_hw`.
+;; Expects `rax` = zero-extended `~seed`, `rsi` = ptr, `rdx` = len, `r10` = `rt_has_sse42`; folds into `xmm3` and
+;; reduces those 16 bytes via two `crc32q` instructions before falling into `.Lrt_crc32c_hw_1w`.
+(def xa-rt-crc32c-fast-onto (acc)
+  (let* ((a0 (xa-asm acc
+               (cmp-ri 2 64) (jcc "b" ".Lrt_crc32c_hw_1w")
+               (mov-rrip 10 "rt_has_sse42")
+               (cmp-ri 2 128) (jcc "b" ".Lrt_crc32c_hw_chk_sse")
+               (test-ri 10 4) (jcc "e" ".Lrt_crc32c_hw_chk_sse")
+               ;; 256-bit AVX2 + VPCLMULQDQ path: 128 B/iter 4-YMM fold, tree-fold 128->64->32->16, vzeroupper.
+               (vmovdqu-ym 0 6 0) (vmovdqu-ym 1 6 32) (vmovdqu-ym 2 6 64) (vmovdqu-ym 3 6 96)))
+         (a1 (xa-asm (xa-r4x-vmovq-xr a0 4 0)
+               (vpxor-yyy 0 0 4) (add-ri 6 128) (sub-ri 2 128) (cmp-ri 2 128) (jcc "b" ".Lrt_crc32c_vp_f64")))
+         ;; Castagnoli k1024 = [rk_1056=0x06992cea2, rk_992=0x00d3b6092].
+         (a2 (xa-asm (xa-crcx-load-ymm-bcast a1 5 6 1771228834 221995154) (label ".Lrt_crc32c_vp_lp")))
+         (a3 (xa-asm (xa-crcx-vfold2-mem (xa-crcx-vfold2-mem a2 0 1 0 32) 2 3 64 96)
+               (add-ri 6 128) (sub-ri 2 128) (cmp-ri 2 128) (jcc "ae" ".Lrt_crc32c_vp_lp")
+               (label ".Lrt_crc32c_vp_f64")))
+         ;; Tree-fold 128B -> 64B using Castagnoli k512 = [rk_544=0x0740eef02, rk_480=0x09e4addf8].
+         (a4 (xa-crcx-load-ymm-bcast a3 5 6 1947135746 2655706616))
+         (a5 (xa-crcx-vpclmul (xa-crcx-vpclmul (xa-crcx-vpclmul (xa-crcx-vpclmul a4 1 4 0 5 0) 1 0 0 5 17)
+                                1 6 1 5 0) 1 1 1 5 17))
+         (a6 (xa-asm a5 (vpxor-yyy 2 2 4) (vpxor-yyy 2 2 0) (vpxor-yyy 3 3 6) (vpxor-yyy 3 3 1)))
+         ;; Tree-fold 64B -> 32B + 32B/iter loop using Castagnoli k256 = [rk_288=0x1384aa63a, rk_224=0x0ba4fc28e].
+         (a7 (xa-crcx-load-ymm-bcast a6 5 6 5239383610 3125789326))
+         (a8 (xa-asm (xa-crcx-vpclmul (xa-crcx-vpclmul a7 1 4 2 5 0) 1 2 2 5 17)
+               (vpxor-yyy 3 3 4) (vpxor-yyy 3 3 2)
+               (label ".Lrt_crc32c_vp_32") (cmp-ri 2 32) (jcc "b" ".Lrt_crc32c_vp_16")))
+         (a9 (xa-asm (xa-crcx-vpxor-ym (xa-asm (xa-crcx-vpclmul (xa-crcx-vpclmul a8 1 4 3 5 0) 1 3 3 5 17)
+                                         (vpxor-yyy 3 3 4))
+                       3 3 6 0)
+               (add-ri 6 32) (sub-ri 2 32) (jmp ".Lrt_crc32c_vp_32") (label ".Lrt_crc32c_vp_16")))
+         ;; Tree-fold 32B -> 16B using Castagnoli k128 = [rk_160=0x0f20c0dfe, rk_96=0x14cd00bd6], then vzeroupper.
+         (a10 (xa-r4x-vex a9 3 0 1 0 57 3 0 1))
+         (a11 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm (xa-r4x-vmovq-xr (xa-asm a10 (mov-ri 9 4060876286)) 6 9)
+                                             (mov-ri 9 5583670230)) 7 9)
+                1 0 0 6 108 6 7 -1))
+         (a12 (xa-crcx-vpclmul (xa-crcx-vpclmul a11 0 4 3 6 0) 0 3 3 6 17))
+         (a13 (xa-asm (xa-r4x-vex (xa-r4x-vex a12 1 0 0 3 239 3 4 -1) 1 0 0 3 239 3 0 -1)
+                (vzeroupper) (jmp ".Lrt_crc32c_hw_fin16")
+                ;; 128-bit SSE4.2 + PCLMULQDQ path: 64 B/iter 4-XMM fold -> 16B.
+                (label ".Lrt_crc32c_hw_chk_sse")
+                (test-ri 10 2) (jcc "e" ".Lrt_crc32c_hw_1w")
+                (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
+                (movq-xr 4 0) (pxor-xx 0 4)
+                (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "b" ".Lrt_crc32c_sse_f32")))
+         (a14 (xa-asm (xa-crcx-load-xmm-q a13 5 6 1947135746 2655706616) (label ".Lrt_crc32c_sse_lp")))
+         (a15 (xa-crcx-sse-fold-mem (xa-crcx-sse-fold-mem (xa-crcx-sse-fold-mem (xa-crcx-sse-fold-mem a14 0 5 0) 1 5 16) 2 5 32) 3 5 48))
+         (a16 (xa-crcx-load-xmm-q (xa-asm a15 (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "ae" ".Lrt_crc32c_sse_lp")
+                                    (label ".Lrt_crc32c_sse_f32"))
+                5 7 5239383610 3125789326))
+         (a17 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a16 (movdqa-xx 4 0)) 0 5 0) 4 5 17))
+         (a18 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a17 (movdqa-xx 7 1)) 1 5 0) 7 5 17))
+         (a19 (xa-crcx-load-xmm-q (xa-asm a18 (pxor-xx 2 0) (pxor-xx 2 4) (pxor-xx 3 1) (pxor-xx 3 7))
+                6 7 4060876286 5583670230))
+         (a20 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a19 (movdqa-xx 4 2)) 2 6 0) 4 6 17))
+         ;; Reduce 16B `xmm3` into `rax` via two `crc32q` instructions and fall into `.Lrt_crc32c_hw_1w` for 0..31 B tail.
+         (a21 (xa-asm a20 (pxor-xx 3 2) (pxor-xx 3 4)
+                (label ".Lrt_crc32c_hw_fin16")
+                (movq-rx 10 3)))
+         (a22 (xa-asm (xa-r4x-sse-imm a21 115 3 3 8)
+                (movq-rx 11 3) (xor-rr 0 0))))
+    (xa-r4x-raw a22 (list 242 73 15 56 241 194 242 73 15 56 241 195))))
+
 ;; Emit frameless `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len, rcx=flags) -> rax=crc_u32` (`len >= 16`).
 ;; 16..47 B uses 16B PCLMULQDQ + pshufb tail; 48..63 B uses parallel 2-way fold; >= 64 B uses 4-way SSE64;
 ;; >= 128 B uses 256-bit AVX2 VPCLMULQDQ (128 B/iter + tree-fold + vzeroupper) when bit 4 of `flags` is set.

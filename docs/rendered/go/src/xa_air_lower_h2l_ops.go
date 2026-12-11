@@ -5984,14 +5984,32 @@ func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any,
 // True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
 // raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
 func xaAirH2lF64vRedP(cname any, args any, dst any, valtbl any) any {
-	return ((!(dst == nil)) &&
-		((alEqual(cname, "rt_b_f64_vec_sum") &&
-				(xaListLen(args) == 2) &&
-				alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) ||
-			(alEqual(cname, "rt_b_f64_vec_dot") &&
-				(xaListLen(args) == 3) &&
-				alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-				alEqual(xaAirVOpType(nth(2, args), valtbl), "val"))))
+	return alAnd(
+		(!(dst == nil)),
+		func() any {
+			return alOr(
+				(alEqual(cname, "rt_b_f64_vec_sum") &&
+					(xaListLen(args) == 2) &&
+					alEqual(xaAirVOpType(nth(1, args), valtbl), "val")),
+				func() any {
+					return alOr(
+						(alEqual(cname, "rt_b_f64_vec_dot") &&
+							(xaListLen(args) == 3) &&
+							alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+							alEqual(xaAirVOpType(nth(2, args), valtbl), "val")),
+						func() any {
+							return alAnd(
+								(alEqual(cname, "rt_ext_bytes_f32_dot_at") || alEqual(cname, "rt_ext_bytes_f32_l2_at")),
+								func() any {
+									return alAnd((xaListLen(args) == 5), func() any { return xaAirH2lAllValOpsP(alTail(args), valtbl) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same

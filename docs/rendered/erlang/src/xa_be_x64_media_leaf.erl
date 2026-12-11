@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_x64_r4_media_leaf_ir/1, xa_x64_crc32_ieee_ir/0]).
+-export([xa_x64_r4_media_leaf_ir/1, xa_rt_crc32c_fast_onto/1, xa_x64_crc32_ieee_ir/0]).
 
 %% Pack a list of byte integers into a raw byte string.
 % local
@@ -1685,6 +1685,144 @@ xa_crcx_sse48_onto(Acc) ->
     A3 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(A2, movdqa_xx(4, 0)), 0, 5, 0), 4, 5, 17),
     A4 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(A3, movdqa_xx(7, 1)), 1, 6, 0), 7, 6, 17),
     xa_asm(A4, pxor_xx(3, 0), pxor_xx(3, 4), pxor_xx(3, 1), pxor_xx(3, 7), jmp(4)).
+
+%% Emit 256-bit AVX2+VPCLMULQDQ (`len >= 128`, gated on bit 2 of `rt_has_sse42`) and 128-bit SSE4.2+PCLMULQDQ
+%% (`len >= 64`, gated on bit 1 of `rt_has_sse42`) Castagnoli CRC32C folding paths for `rt_crc32c_hw`.
+%% Expects `rax` = zero-extended `~seed`, `rsi` = ptr, `rdx` = len, `r10` = `rt_has_sse42`; folds into `xmm3` and
+%% reduces those 16 bytes via two `crc32q` instructions before falling into `.Lrt_crc32c_hw_1w`.
+xa_rt_crc32c_fast_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        cmp_ri(2, 64),
+        jcc("b", ".Lrt_crc32c_hw_1w"),
+        mov_rrip(10, "rt_has_sse42"),
+        cmp_ri(2, 128),
+        jcc("b", ".Lrt_crc32c_hw_chk_sse"),
+        test_ri(10, 4),
+        jcc("e", ".Lrt_crc32c_hw_chk_sse"),
+        vmovdqu_ym(0, 6, 0),
+        vmovdqu_ym(1, 6, 32),
+        vmovdqu_ym(2, 6, 64),
+        vmovdqu_ym(3, 6, 96)
+    ),
+    A1 = xa_asm(
+        xa_r4x_vmovq_xr(A0, 4, 0),
+        vpxor_yyy(0, 0, 4),
+        add_ri(6, 128),
+        sub_ri(2, 128),
+        cmp_ri(2, 128),
+        jcc("b", ".Lrt_crc32c_vp_f64")
+    ),
+    A2 = xa_asm(xa_crcx_load_ymm_bcast(A1, 5, 6, 1771228834, 221995154), label(".Lrt_crc32c_vp_lp")),
+    A3 = xa_asm(
+        xa_crcx_vfold2_mem(xa_crcx_vfold2_mem(A2, 0, 1, 0, 32), 2, 3, 64, 96),
+        add_ri(6, 128),
+        sub_ri(2, 128),
+        cmp_ri(2, 128),
+        jcc("ae", ".Lrt_crc32c_vp_lp"),
+        label(".Lrt_crc32c_vp_f64")
+    ),
+    A4 = xa_crcx_load_ymm_bcast(A3, 5, 6, 1947135746, 2655706616),
+    A5 = xa_crcx_vpclmul(
+        xa_crcx_vpclmul(xa_crcx_vpclmul(xa_crcx_vpclmul(A4, 1, 4, 0, 5, 0), 1, 0, 0, 5, 17), 1, 6, 1, 5, 0),
+        1,
+        1,
+        1,
+        5,
+        17
+    ),
+    A6 = xa_asm(A5, vpxor_yyy(2, 2, 4), vpxor_yyy(2, 2, 0), vpxor_yyy(3, 3, 6), vpxor_yyy(3, 3, 1)),
+    A7 = xa_crcx_load_ymm_bcast(A6, 5, 6, 5239383610, 3125789326),
+    A8 = xa_asm(
+        xa_crcx_vpclmul(xa_crcx_vpclmul(A7, 1, 4, 2, 5, 0), 1, 2, 2, 5, 17),
+        vpxor_yyy(3, 3, 4),
+        vpxor_yyy(3, 3, 2),
+        label(".Lrt_crc32c_vp_32"),
+        cmp_ri(2, 32),
+        jcc("b", ".Lrt_crc32c_vp_16")
+    ),
+    A9 = xa_asm(
+        xa_crcx_vpxor_ym(
+            xa_asm(xa_crcx_vpclmul(xa_crcx_vpclmul(A8, 1, 4, 3, 5, 0), 1, 3, 3, 5, 17), vpxor_yyy(3, 3, 4)),
+            3,
+            3,
+            6,
+            0
+        ),
+        add_ri(6, 32),
+        sub_ri(2, 32),
+        jmp(".Lrt_crc32c_vp_32"),
+        label(".Lrt_crc32c_vp_16")
+    ),
+    A10 = xa_r4x_vex(A9, 3, 0, 1, 0, 57, 3, 0, 1),
+    A11 = xa_r4x_vex(
+        xa_r4x_vmovq_xr(
+            xa_asm(xa_r4x_vmovq_xr(xa_asm(A10, mov_ri(9, 4060876286)), 6, 9), mov_ri(9, 5583670230)),
+            7,
+            9
+        ),
+        1,
+        0,
+        0,
+        6,
+        108,
+        6,
+        7,
+        -1
+    ),
+    A12 = xa_crcx_vpclmul(xa_crcx_vpclmul(A11, 0, 4, 3, 6, 0), 0, 3, 3, 6, 17),
+    A13 = xa_asm(
+        xa_r4x_vex(xa_r4x_vex(A12, 1, 0, 0, 3, 239, 3, 4, -1), 1, 0, 0, 3, 239, 3, 0, -1),
+        vzeroupper(),
+        jmp(".Lrt_crc32c_hw_fin16"),
+        label(".Lrt_crc32c_hw_chk_sse"),
+        test_ri(10, 2),
+        jcc("e", ".Lrt_crc32c_hw_1w"),
+        movdqu_xm(0, 6, 0),
+        movdqu_xm(1, 6, 16),
+        movdqu_xm(2, 6, 32),
+        movdqu_xm(3, 6, 48),
+        movq_xr(4, 0),
+        pxor_xx(0, 4),
+        add_ri(6, 64),
+        sub_ri(2, 64),
+        cmp_ri(2, 64),
+        jcc("b", ".Lrt_crc32c_sse_f32")
+    ),
+    A14 = xa_asm(xa_crcx_load_xmm_q(A13, 5, 6, 1947135746, 2655706616), label(".Lrt_crc32c_sse_lp")),
+    A15 = xa_crcx_sse_fold_mem(
+        xa_crcx_sse_fold_mem(xa_crcx_sse_fold_mem(xa_crcx_sse_fold_mem(A14, 0, 5, 0), 1, 5, 16), 2, 5, 32),
+        3,
+        5,
+        48
+    ),
+    A16 = xa_crcx_load_xmm_q(
+        xa_asm(
+            A15,
+            add_ri(6, 64),
+            sub_ri(2, 64),
+            cmp_ri(2, 64),
+            jcc("ae", ".Lrt_crc32c_sse_lp"),
+            label(".Lrt_crc32c_sse_f32")
+        ),
+        5,
+        7,
+        5239383610,
+        3125789326
+    ),
+    A17 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(A16, movdqa_xx(4, 0)), 0, 5, 0), 4, 5, 17),
+    A18 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(A17, movdqa_xx(7, 1)), 1, 5, 0), 7, 5, 17),
+    A19 = xa_crcx_load_xmm_q(
+        xa_asm(A18, pxor_xx(2, 0), pxor_xx(2, 4), pxor_xx(3, 1), pxor_xx(3, 7)),
+        6,
+        7,
+        4060876286,
+        5583670230
+    ),
+    A20 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(A19, movdqa_xx(4, 2)), 2, 6, 0), 4, 6, 17),
+    A21 = xa_asm(A20, pxor_xx(3, 2), pxor_xx(3, 4), label(".Lrt_crc32c_hw_fin16"), movq_rx(10, 3)),
+    A22 = xa_asm(xa_r4x_sse_imm(A21, 115, 3, 3, 8), movq_rx(11, 3), xor_rr(0, 0)),
+    xa_r4x_raw(A22, [242, 73, 15, 56, 241, 194, 242, 73, 15, 56, 241, 195]).
 
 %% Emit frameless `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len, rcx=flags) -> rax=crc_u32` (`len >= 16`).
 %% 16..47 B uses 16B PCLMULQDQ + pshufb tail; 48..63 B uses parallel 2-way fold; >= 64 B uses 4-way SSE64;

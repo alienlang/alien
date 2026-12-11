@@ -1386,15 +1386,18 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 true -> al_put(M3, "has-f64", true);
                 false -> M3
             end,
-            M5 = case al_truthy(xa_be_wasm_str_has_p(Nm, "f32_vec")) of
+            M5 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "f32_vec")) orelse
+                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32"))) of
                 true -> al_put(M4, "has-f32v", true);
                 false -> M4
             end,
-            M6 = case al_truthy(xa_be_wasm_str_has_p(Nm, "f64_vec")) of
+            M6 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "f64_vec")) orelse
+                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_dot_batch"))) of
                 true -> al_put(M5, "has-f64v", true);
                 false -> M5
             end,
-            M7 = case al_truthy(xa_be_wasm_str_has_p(Nm, "i32_vec")) of
+            M7 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "i32_vec")) orelse
+                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_dot_batch"))) of
                 true -> al_put(M6, "has-i32v", true);
                 false -> M6
             end,

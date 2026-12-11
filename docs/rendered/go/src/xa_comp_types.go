@@ -2084,6 +2084,26 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				} else {
 					return 1
 				}
+			} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))) {
+				if alEqual(idx, 0) {
+					return "ext-bytes"
+				} else if alEqual(idx, 2) {
+					return "f32-vec"
+				} else {
+					return 1
+				}
+			} else if (alEqual(argc, 9) && alEqual(hn, "ext-bytes-f32-dot-batch")) {
+				if alEqual(idx, 0) {
+					return "f32-vec"
+				} else if alEqual(idx, 1) {
+					return "ext-bytes"
+				} else if alEqual(idx, 5) {
+					return "i32-vec"
+				} else if alEqual(idx, 8) {
+					return "f64-vec"
+				} else {
+					return 1
+				}
 			} else {
 				return 0
 			}
