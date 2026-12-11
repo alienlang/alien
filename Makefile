@@ -1364,7 +1364,8 @@ test-alienfs-extensions: build/alien-compiler build/alien-run
 # Run persistent Desktop AlienFS + AOSYNC1 Merkle Space Sync suite (pure + Node >= 24 Wasm32 E2E when supported Node is present; skips Node honestly when absent or < 24).
 test-alienfs-desktop-sync: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln
+	build/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln && \
+	build/alien --acr --lib-dir lib --file tests/run_alienfs_net_sync_live_test.aln
 
 # Run the no-skip real-browser (Playwright/Chromium) desktop release gate: the interactive desktop journey plus the persistence suite
 # (strict IDB CAS/intent/reload, cross-tab Web Lock, Dedicated Worker OPFS) run with --require-browser; fails without node or Chromium.
