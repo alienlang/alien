@@ -2849,7 +2849,7 @@ func xaBeX64SvInitLoop(_ funcs: Any?, _ fnLblMap: Any?, _ svM: Any?, _ deps: Any
         let fn = funcs.0
         let blks = xaAirFnBlocks(fn)
         let flbl = xaBeX64FnLbl(xaAirFnName(fn), fnLblMap)
-        let sr = (xaAirIntFnRawMvP(fn) != nil ? (nil, nil) : xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil))
+        let sr = (xaAirFnNoSvClearP(fn) != nil ? (nil, nil) : xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil))
         if sr.0 != nil {
             return xaBeX64SvInitLoop(
                 funcs.1,

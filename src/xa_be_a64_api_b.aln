@@ -1135,7 +1135,7 @@
     (let* ((fn (car funcs))
            (blks (xa-air-fn-blocks fn))
            (flbl (xa-be-a64-fn-lbl (xa-air-fn-name fn) fn-lbl-map))
-           (sr (if (xa-air-int-fn-raw-mv-p fn)
+           (sr (if (xa-air-fn-no-sv-clear-p fn)
                  (cons nil nil)
                  (xa-be-a64-sv-scan-blks blks 0 (xa-air-v-nblks blks) fn-lbl-map nil))))
       (if (car sr)
@@ -2267,7 +2267,8 @@
              (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
              (single-ret-p (and no-tc-p (not raw-mv-p) (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
                                 (xa-be-a64-no-mv-fwd-blks-p blks 0 nblks)))
-             (ir-pp (if isr-p ir-relo (xa-be-a64-post-peep ir-relo call-use-m single-ret-p raw-mv-p)))
+             (ir-pp (if isr-p ir-relo
+                      (xa-be-a64-strip-sv-nomv (xa-be-a64-post-peep ir-relo call-use-m single-ret-p raw-mv-p) air-l-fn)))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
              (tot-bytes (xa-be-a64-fr-tot-below fr))

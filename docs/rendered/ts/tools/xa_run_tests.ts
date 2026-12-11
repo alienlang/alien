@@ -2863,6 +2863,13 @@ function xrtWave1DwarfJobs(repo: unknown, needCd: unknown, envS: unknown): unkno
       xrtAlnScript(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "p6-a64-x64-ovf-mv", "", [
+      repo,
+      needCd,
+      "p6ovfmv",
+      xrtAlnScript(repo, "tests/compiler/p6_a64_x64_ovf_mv_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "p5-dwarf-10target-structs (-g)", "", [
       repo,
       needCd,

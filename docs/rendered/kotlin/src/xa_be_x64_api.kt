@@ -3194,7 +3194,7 @@ fun xaBeX64SvInitLoop(funcs: Any?, fnLblMap: Any?, svM: Any?, deps: Any?): Any? 
         val fn = funcs.first
         val blks = xaAirFnBlocks(fn)
         val flbl = xaBeX64FnLbl(xaAirFnName(fn), fnLblMap)
-        val sr = if (xaAirIntFnRawMvP(fn) != null) Pair(null, null) else xaBeX64SvScanBlks(blks, 0L, xaAirVNblks(blks), fnLblMap, null)
+        val sr = if (xaAirFnNoSvClearP(fn) != null) Pair(null, null) else xaBeX64SvScanBlks(blks, 0L, xaAirVNblks(blks), fnLblMap, null)
         if (sr.first != null) {
             return xaBeX64SvInitLoop(
                 funcs.second,
