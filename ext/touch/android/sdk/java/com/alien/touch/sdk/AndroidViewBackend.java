@@ -518,6 +518,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     public boolean onEditorAction(TextView tv, int actionId, KeyEvent event) {
                         boolean submit = actionId == EditorInfo.IME_ACTION_DONE
                             || actionId == EditorInfo.IME_ACTION_GO
+                            || actionId == EditorInfo.IME_ACTION_SEARCH
                             || actionId == EditorInfo.IME_ACTION_SEND
                             || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                                 && event.getAction() == KeyEvent.ACTION_UP);
@@ -631,6 +632,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (rec.scrollView != null) AndroidViewTypes.retireScrollView(rec.scrollView);
         if (rec.textField != null) {
             rec.textField.suppressCallback = true;
+            rec.textField.desiredFocused = false;
             if (rec.view instanceof EditText) {
                 ((EditText) rec.view).clearComposingText();
             }
@@ -1549,7 +1551,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
                             : (value == AmProtocol.INPUT_PASSWORD)
                                 ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
                                 : (InputType.TYPE_CLASS_TEXT | multi);
-                    if (et.getInputType() != it) et.setInputType(it);
+                    if (et.getInputType() != it) {
+                        int s0 = et.getSelectionStart(), s1 = et.getSelectionEnd();
+                        TextFieldState st = rec.textField;
+                        boolean prevSup = st != null && st.suppressCallback;
+                        if (st != null) st.suppressCallback = true;
+                        try { et.setInputType(it); } finally { if (st != null) st.suppressCallback = prevSup; }
+                        int n = et.getText().length();
+                        if (s0 >= 0 && s1 >= 0) et.setSelection(Math.min(s0, n), Math.min(s1, n));
+                    }
                 }
                 break;
             case AmProtocol.PROP_RETURN_KEY:
@@ -1564,11 +1574,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_FOCUSED:
                 if (v instanceof EditText) {
+                    final TextFieldState st = rec.textField;
+                    if (st != null) st.desiredFocused = (value != 0);
                     if (value != 0) {
                         if (v.isAttachedToWindow()) {
                             if (!v.isFocused()) v.requestFocus();
                         } else {
-                            v.post(() -> { if (v.isAttachedToWindow() && !v.isFocused()) v.requestFocus(); });
+                            v.post(() -> { if ((st == null || st.desiredFocused) && v.isAttachedToWindow() && !v.isFocused()) v.requestFocus(); });
                         }
                     } else if (v.isFocused()) {
                         v.clearFocus();
