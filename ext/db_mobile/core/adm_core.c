@@ -459,22 +459,6 @@ static bool parse_admr_header(const uint8_t *resp, size_t len, uint32_t *out_sta
     return true;
 }
 
-/* Parse an internal in-process R1 scratch ADMR header without redundant software CRC32C. */
-static bool parse_admr_header_r1_internal(const uint8_t *resp, size_t len, uint32_t *out_status, AdmMvCur *cur) {
-    if (resp == NULL || len < ADM_ADMP_MIN_BYTES || len > ADM_ADMR_MAX_BYTES) {
-        return false;
-    }
-    if (memcmp(resp, "ADMR", 4u) != 0 || adm_get_le32(resp + 4) != ADM_ADMP_VERSION ||
-        adm_get_le32(resp + 8) != (uint32_t)len) {
-        return false;
-    }
-    *out_status = adm_get_le32(resp + 12);
-    cur->p = resp + 16;
-    cur->len = len - 20u;
-    cur->pos = 0u;
-    return true;
-}
-
 static bool mv_rd_list(AdmMvCur *c, uint32_t *cnt) {
     if (c->pos + 5u > c->len || c->p[c->pos] != 7u) {
         return false;
@@ -4186,6 +4170,10 @@ static void notify_persist_failed(AdmDbHandle *h) {
 static int32_t send_op_scratch(AdmDbHandle *h, uint32_t op, const AdmBuf *body,
                                uint8_t **out_resp, size_t *out_len, uint32_t *out_status,
                                AdmMvCur *out_cur) {
+    if (body == NULL || body->oom || (body->len > 0u && body->data == NULL) ||
+        body->len > body->cap || body->len > ADM_ADMQ_MAX_BYTES - 20u) {
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
     uint8_t stack_buf[256];
     const uint8_t *send_p = NULL;
     size_t send_n = 0u;
@@ -4204,7 +4192,7 @@ static int32_t send_op_scratch(AdmDbHandle *h, uint32_t op, const AdmBuf *body,
         send_n = total;
     } else {
         use_heap = true;
-        abuf_init(&msg, body->len + 32u);
+        abuf_init(&msg, body->len + 20u);
         if (!build_admq(&msg, op, body)) {
             abuf_free(&msg);
             return ADM_ERR_CAPACITY_EXCEEDED;
@@ -4220,10 +4208,7 @@ static int32_t send_op_scratch(AdmDbHandle *h, uint32_t op, const AdmBuf *body,
         return st;
     }
     uint32_t admr_st = 999u;
-    bool hdr_ok = h->shell->use_r1_direct
-        ? parse_admr_header_r1_internal(resp, rlen, &admr_st, out_cur)
-        : parse_admr_header(resp, rlen, &admr_st, out_cur);
-    if (!hdr_ok) {
+    if (!parse_admr_header(resp, rlen, &admr_st, out_cur)) {
         return ADM_ERR_BAD_RECORD;
     }
     *out_resp = resp;
@@ -4408,10 +4393,7 @@ int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t wr
     }
     uint32_t admr_st = 999u;
     AdmMvCur cur;
-    bool hdr_ok = h->shell->use_r1_direct
-        ? parse_admr_header_r1_internal(wresp, wlen, &admr_st, &cur)
-        : parse_admr_header(wresp, wlen, &admr_st, &cur);
-    if (!hdr_ok) {
+    if (!parse_admr_header(wresp, wlen, &admr_st, &cur)) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_BAD_RECORD;
     }

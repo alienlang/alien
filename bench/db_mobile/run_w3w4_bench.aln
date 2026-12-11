@@ -58,12 +58,15 @@
          (ph-al (json-str-field al-json "point_hash"))
          (ph-sq (json-str-field sq-json "point_hash"))
          (rh-al (json-str-field al-json "range_hash"))
-         (rh-sq (json-str-field sq-json "range_hash")))
-    (if (or (equal ph-al "") (not (equal ph-al ph-sq)) (equal rh-al "") (not (equal rh-al rh-sq)))
-      (error (cat "W3 PARITY MISMATCH: alien point=" ph-al " range=" rh-al
-                  " vs sqlite point=" ph-sq " range=" rh-sq))
+         (rh-sq (json-str-field sq-json "range_hash"))
+         (rd-al (json-str-field al-json "reopen_digest"))
+         (rd-sq (json-str-field sq-json "reopen_digest")))
+    (if (or (equal ph-al "") (not (equal ph-al ph-sq)) (equal rh-al "") (not (equal rh-al rh-sq))
+            (equal rd-al "") (not (equal rd-al rd-sq)))
+      (error (cat "W3 PARITY MISMATCH: alien point=" ph-al " range=" rh-al " reopen=" rd-al
+                  " vs sqlite point=" ph-sq " range=" rh-sq " reopen=" rd-sq))
       (progn
-        (print (cat "[PASS] W3 durable parity: point_hash=" ph-al " range_hash=" rh-al))
+        (print (cat "[PASS] W3 durable parity: point_hash=" ph-al " range_hash=" rh-al " reopen_digest=" rd-al))
         (cat "{\"parity_ok\":true,\"alien\":" al-json ",\"sqlite\":" sq-json "}")))))
 
 ;; Build and run W4 10,000-row plaintext ADMC sync reconciliation benchmark.
