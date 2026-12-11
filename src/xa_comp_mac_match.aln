@@ -1694,11 +1694,11 @@
     (xa-mac-rw-eval (car xs) (cons (list 0 nil (cdr xs)) kstk) stbl gid)))
 
 ;; Explicit-stack continuation helper macro-expanding `case` clause bodies while leaving key datums intact.
+;; Delegates to `xa-mac-rw-clauses-mode` with `pat-p` nil so literal `case` datum keys never shadow `map`.
 (def xa-mac-rw-clauses (cls kstk stbl gid)
   (if (null cls)
     (xa-mac-rw-cont nil kstk stbl gid)
-    (let ((cl0 (car cls)))
-      (xa-mac-rw-list (cdr cl0) (cons (list 4 nil (cdr cls) (car cl0)) kstk) stbl gid))))
+    (xa-mac-rw-clauses-mode cls nil kstk stbl gid)))
 
 ;; Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 ;; expansion preserves the declared type for `xa-gtyp-*` checking.
@@ -2289,3 +2289,13 @@
                (form (xa-mac-thread-build (cdr args) tsym (list (list tsym (car args)))))
                (_sbx (xa-mac-sbx-chk form stbl)))
           (xa-mac-rw-eval form kstk stbl gid1))))))
+
+;; Continuation helper for `case` (`pat-p` nil) and `match`/`recv-match` (`pat-p` t) clauses; when a pattern
+;; binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
+(def xa-mac-rw-clauses-mode (cls pat-p kstk stbl gid)
+  (if (null cls)
+    (xa-mac-rw-cont nil kstk stbl gid)
+    (let* ((cl0 (car cls))
+           (k1 (cons (list 4 nil (cdr cls) (car cl0) pat-p) kstk))
+           (sc (xa-mac-with-map-shad (and pat-p (xa-mac-pat-binds-map-p (car cl0))) stbl k1)))
+      (xa-mac-rw-list (cdr cl0) (cdr sc) (car sc) gid))))
