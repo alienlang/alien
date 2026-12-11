@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 225 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -141,7 +141,7 @@ function xaAirIpaOriginName(fn) {
 }
 
 /**
- * Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+ * Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, `closed-world`, and `sv-nomv` attributes from `attrs`
  * for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
  */
 function xaAirIpaStripCloneAttrs(attrs, acc) {
@@ -156,40 +156,60 @@ function xaAirIpaStripCloneAttrs(attrs, acc) {
           al_equal(a, "ffi-export")
             ? true
             : (
-              al_equal(a, "raw-mv")
+              al_equal(a, "sv-nomv")
                 ? true
                 : (
-                  al_equal(a, "raw-f64-v2")
+                  al_equal(a, "sv-nomv-a64")
                     ? true
                     : (
-                      al_equal(a, "closed-world")
+                      al_equal(a, "raw-mv")
                         ? true
-                        : al_or(
-                          (
-                            symbolp(a)
-                              ? (() => {
-                                const s = symbolToString(a);
-                                return (al_equal(s, "raw-mv") || (al_equal(s, "raw-f64-v2") || al_equal(s, "closed-world")));
-                              })()
-                              : null
-                          ),
-                          () => (
-                            pairp(a)
-                              ? (() => {
-                                const k = al_str(head(a));
-                                return (
-                                  al_equal(k, "entry") ||
+                        : (
+                          al_equal(a, "raw-f64-v2")
+                            ? true
+                            : (
+                              al_equal(a, "closed-world")
+                                ? true
+                                : al_or(
                                   (
-                                    al_equal(k, "ffi-export") ||
-                                    (
-                                      al_equal(k, "ipa-owner") ||
-                                      (al_equal(k, "raw-mv") || (al_equal(k, "raw-f64-v2") || al_equal(k, "closed-world")))
-                                    )
+                                    symbolp(a)
+                                      ? (() => {
+                                        const s = symbolToString(a);
+                                        return (
+                                          al_equal(s, "raw-mv") ||
+                                          (
+                                            al_equal(s, "raw-f64-v2") ||
+                                            (al_equal(s, "closed-world") || (al_equal(s, "sv-nomv") || al_equal(s, "sv-nomv-a64")))
+                                          )
+                                        );
+                                      })()
+                                      : null
+                                  ),
+                                  () => (
+                                    pairp(a)
+                                      ? (() => {
+                                        const k = al_str(head(a));
+                                        return (
+                                          al_equal(k, "entry") ||
+                                          (
+                                            al_equal(k, "ffi-export") ||
+                                            (
+                                              al_equal(k, "ipa-owner") ||
+                                              (
+                                                al_equal(k, "sv-nomv") ||
+                                                (
+                                                  al_equal(k, "sv-nomv-a64") ||
+                                                  (al_equal(k, "raw-mv") || (al_equal(k, "raw-f64-v2") || al_equal(k, "closed-world")))
+                                                )
+                                              )
+                                            )
+                                          )
+                                        );
+                                      })()
+                                      : null
                                   )
-                                );
-                              })()
-                              : null
-                          )
+                                )
+                            )
                         )
                     )
                 )
@@ -1326,13 +1346,16 @@ function xaAirIpaSpecHof(funcs, dataKinds) {
     const p1 = xaAirIpaSpecHofLoop(funcs, funcs, st, null, null);
     const r1 = head(p1);
     const st1 = tail(p1);
-    if (al_eq(r1, funcs)) {
-      return funcs;
-    } else {
-      const fm2 = xaAirSroaFnMap(r1, new Map());
-      const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
-      return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
-    }
+    const out = (
+      al_eq(r1, funcs)
+        ? funcs
+        : (() => {
+          const fm2 = xaAirSroaFnMap(r1, new Map());
+          const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
+          return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
+        })()
+    );
+    return xaAirIpaMarkSvNomv(out);
   }
 }
 
@@ -4893,6 +4916,18 @@ function xaAirIpaFixAddPfacts(params, idx, fixIdxM, acc) {
   }
 }
 
+/** Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`). */
+// local
+/** @param {bigint} id */
+function xaAirIpaFixFreshName(base, id, fm) {
+  const cand = ((id === 0n) ? (base + "__fx") : (base + ("__fx_" + al_str(id))));
+  if (fm.has(cand)) {
+    return xaAirIpaFixFreshName(base, al_wrap((id + 1n)), fm);
+  } else {
+    return cand;
+  }
+}
+
 /** Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters. */
 // local
 function xaAirIpaFixMakeClone(fn, fixIdxM, newName) {
@@ -4909,7 +4944,7 @@ function xaAirIpaFixMakeClone(fn, fixIdxM, newName) {
     xaAirBlkAttrs(blk0)
   );
   const nblks = xaAirOptHMergeBlks(blks, 0n, nb, mapPut(new Map(), 0n, nblk0), null);
-  const nattrs = xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), null);
+  const nattrs = cons([sym("ipa-owner"), xaAirIpaOriginName(fn)], xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), null));
   const cfn = xaAirMkFn(
     newName,
     nparams,
@@ -4970,7 +5005,7 @@ function xaAirIpaFixRwInsts(insts, i, n, callerNm, blks, vt, incM, cands, st, ac
       } else if ((cnt >= 64n)) {
         return xaAirIpaFixRwInsts(insts, al_wrap((i + 1n)), n, callerNm, blks, vt, incM, cands, st, cons(ins, acc), chg);
       } else {
-        const newNm = head(xaAirIpaFreshName((cn + "__fx"), 0n, fm));
+        const newNm = xaAirIpaFixFreshName(cn, 0n, fm);
         const cfn = xaAirIpaFixMakeClone(head(ent), tail(ent), newNm);
         const nst = [mapPut(clM, cn, newNm), mapPut(fm, newNm, cfn), cons(cfn, clones), al_wrap((cnt + 1n))];
         const nins = xaAirMkInst(
@@ -5067,20 +5102,17 @@ function xaAirOptHInlineConstArgs(cargs, vt, acc) {
 
 /**
  * Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
- * private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+ * private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
  */
 function xaAirIpaSpecFixnum(funcs) {
   const cands = xaAirIpaFixCands(funcs, new Map());
   if ((al_len(cands) === 0n)) {
-    return funcs;
+    return xaAirIpaMarkSvNomv(funcs);
   } else {
     const fm = xaAirSroaFnMap(funcs, new Map());
     const r = xaAirIpaFixFnsLoop(funcs, cands, [new Map(), fm, null, 0n], null, null);
-    if ((!(al_truthy(nth(2n, r))))) {
-      return funcs;
-    } else {
-      return xaAppendFast(nth(0n, r), reverse(nth(2n, nth(1n, r))));
-    }
+    const out = ((!(al_truthy(nth(2n, r)))) ? funcs : xaAppendFast(nth(0n, r), reverse(nth(2n, nth(1n, r)))));
+    return xaAirIpaMarkSvNomv(out);
   }
 }
 

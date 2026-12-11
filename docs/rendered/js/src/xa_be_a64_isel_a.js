@@ -2591,8 +2591,8 @@ function xaBeA64SplitCallArgs(args, gidx, fidx, eidx, vmap, valtbl, locMap, regP
   }
 }
 
-/** Store each overflow call argument (>8 GPR / >8 FPR) into `[x28 + 512 + 8*eidx]`, preserving saved `t0`. */
-function xaBeA64StoreExtraCallArgsLoop(extras, t0, tmp0, locMap, vmap, fr, dataMap, st) {
+/** Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`. */
+function xaBeA64StoreExtraCallArgsLoop(extras, lastC, locMap, vmap, fr, dataMap, st) {
   if ((extras === null)) {
     return st;
   } else {
@@ -2606,27 +2606,53 @@ function xaBeA64StoreExtraCallArgsLoop(extras, t0, tmp0, locMap, vmap, fr, dataM
     );
     const op = nth(2n, it);
     const off = al_wrap((512n + al_wrap((8n * eidx))));
-    const st1 = (al_eq(rk, sym("simd")) ? (() => {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpFpr(op, 30n, locMap, vmap, fr, dataMap, __th_1);
-      return xaBeA64EmitStoreOff(sym("q"), 30n, 28n, off, 17n, __th_2);
-    })() : (al_eq(rk, sym("fp")) ? (() => {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpFpr(op, 30n, locMap, vmap, fr, dataMap, __th_1);
-      return xaBeA64EmitStoreOff(sym("d"), 30n, 28n, off, 17n, __th_2);
-    })() : (() => {
-      const inT0P = (
-        al_eq(xaAirVOpTag(op), sym("var")) &&
-        al_equal(xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr), cons(sym("gpr"), t0))
+    const tag = xaAirVOpTag(op);
+    if ((al_eq(rk, sym("simd")) || al_eq(rk, sym("fp")))) {
+      const wk = (al_eq(rk, sym("simd")) ? sym("q") : sym("d"));
+      const xl = (al_eq(tag, sym("var")) ? xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) : null);
+      const fid = ((pairp(xl) && al_eq(head(xl), sym("fpr"))) ? tail(xl) : -1n);
+      const st1 = (
+        (fid >= 0n)
+          ? xaBeA64EmitStoreOff(wk, fid, 28n, off, 17n, st)
+          : (() => {
+            const __th_1 = st;
+            const __th_2 = xaBeA64LoadOpFpr(op, 30n, locMap, vmap, fr, dataMap, __th_1);
+            return xaBeA64EmitStoreOff(wk, 30n, 28n, off, 17n, __th_2);
+          })()
       );
-      const st0 = (
-        al_truthy(inT0P)
-          ? xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, st)
-          : xaBeA64LoadOpGpr(op, t0, locMap, vmap, fr, null, dataMap, st)
+      return xaBeA64StoreExtraCallArgsLoop(tail(extras), ((fid >= 0n) ? lastC : null), locMap, vmap, fr, dataMap, st1);
+    } else if ((al_eq(tag, sym("imm-i")) && al_equal(xaAirVOpArg1(op), 0n))) {
+      return xaBeA64StoreExtraCallArgsLoop(tail(extras), lastC, locMap, vmap, fr, dataMap, xaBeA64EmitStoreOff(sym("x"), 31n, 28n, off, 17n, st));
+    } else if (al_eq(tag, sym("imm-i"))) {
+      const iv = xaAirVOpArg1(op);
+      const __th_1 = (al_equal(lastC, iv) ? st : xaBeA64LoadConstReg(op, 16n, null, dataMap, st));
+      const __th_2 = xaBeA64EmitStoreOff(sym("x"), 16n, 28n, off, 17n, __th_1);
+      return xaBeA64StoreExtraCallArgsLoop(tail(extras), iv, locMap, vmap, fr, dataMap, __th_2);
+    } else if (al_eq(tag, sym("var"))) {
+      const xl = xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr);
+      const gid = (
+        (pairp(xl) && al_eq(head(xl), sym("gpr")) && (!(tail(xl) === 16n)) && (!(tail(xl) === 17n)))
+          ? tail(xl)
+          : -1n
       );
-      return xaBeA64EmitStoreOff(sym("x"), t0, 28n, off, 17n, st0);
-    })()));
-    return xaBeA64StoreExtraCallArgsLoop(tail(extras), t0, tmp0, locMap, vmap, fr, dataMap, st1);
+      const st1 = (
+        (gid >= 0n)
+          ? xaBeA64EmitStoreOff(sym("x"), gid, 28n, off, 17n, st)
+          : (() => {
+            const __th_1 = st;
+            const __th_2 = xaBeA64LoadGpr(xl, 16n, __th_1);
+            return xaBeA64EmitStoreOff(sym("x"), 16n, 28n, off, 17n, __th_2);
+          })()
+      );
+      return xaBeA64StoreExtraCallArgsLoop(tail(extras), ((gid >= 0n) ? lastC : null), locMap, vmap, fr, dataMap, st1);
+    } else {
+      const st1 = (() => {
+        const __th_1 = st;
+        const __th_2 = xaBeA64LoadOpGpr(op, 16n, locMap, vmap, fr, null, dataMap, __th_1);
+        return xaBeA64EmitStoreOff(sym("x"), 16n, 28n, off, 17n, __th_2);
+      })();
+      return xaBeA64StoreExtraCallArgsLoop(tail(extras), null, locMap, vmap, fr, dataMap, st1);
+    }
   }
 }
 
@@ -2635,14 +2661,10 @@ function xaBeA64StoreExtraCallArgs(extras, nQwords, locMap, vmap, fr, dataMap, s
   if ((extras === null)) {
     return st;
   } else {
-    const t0 = xaBeA64PickGprTemp(null);
-    const tmp0 = xaBeA64FrTmp0(fr);
     const __th_1 = st;
-    const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, __th_1);
-    const __th_3 = xaBeA64StoreExtraCallArgsLoop(extras, t0, tmp0, locMap, vmap, fr, dataMap, __th_2);
-    const __th_4 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_3);
-    const __th_5 = xaBeA64EmitImm64(16n, nQwords, __th_4);
-    return xaBeA64Emit([sym("str-x"), 16n, 28n, 200n], __th_5);
+    const __th_2 = xaBeA64StoreExtraCallArgsLoop(extras, null, locMap, vmap, fr, dataMap, __th_1);
+    const __th_3 = xaBeA64EmitImm64(16n, nQwords, __th_2);
+    return xaBeA64Emit([sym("str-x"), 16n, 28n, 200n], __th_3);
   }
 }
 

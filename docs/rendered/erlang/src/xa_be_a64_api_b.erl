@@ -2085,7 +2085,7 @@ xa_be_a64_sv_init_loop(Funcs, FnLblMap, SvM, Deps) ->
             Fn = al_car(Funcs),
             Blks = xa_air_fn_blocks(Fn),
             Flbl = xa_be_a64_fn_lbl(xa_air_fn_name(Fn), FnLblMap),
-            Sr = case al_truthy(xa_air_int_fn_raw_mv_p(Fn)) of
+            Sr = case al_truthy(xa_air_fn_no_sv_clear_p(Fn)) of
                 true -> [nil];
                 false -> xa_be_a64_sv_scan_blks(Blks, 0, xa_air_v_nblks(Blks), FnLblMap, nil)
             end,
@@ -4170,7 +4170,7 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
             end,
             IrPp = case al_truthy(IsrP) of
                 true -> IrRelo;
-                false -> xa_be_a64_post_peep(IrRelo, CallUseM, SingleRetP, RawMvP)
+                false -> xa_be_a64_strip_sv_nomv(xa_be_a64_post_peep(IrRelo, CallUseM, SingleRetP, RawMvP), AirLFn)
             end,
             NewCmod = al_cdr(SwRes),
             NGcSlots = xa_be_a64_fr_n_tot(Fr),

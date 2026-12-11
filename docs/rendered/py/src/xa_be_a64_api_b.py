@@ -1642,7 +1642,7 @@ def xa_be_a64_sv_init_loop(funcs, fn_lbl_map, sv_m, deps):
         flbl = xa_be_a64_fn_lbl(xa_air_fn_name(fn), fn_lbl_map)
         sr = (
             cons(None, None)
-            if al_truthy(xa_air_int_fn_raw_mv_p(fn))
+            if al_truthy(xa_air_fn_no_sv_clear_p(fn))
             else xa_be_a64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)
         )
         if al_truthy(head(sr)):
@@ -3444,7 +3444,7 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         ir_pp = (
             ir_relo
             if al_truthy(isr_p)
-            else xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p)
+            else xa_be_a64_strip_sv_nomv(xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p), air_l_fn)
         )
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)
