@@ -282,6 +282,7 @@ export class AlienGameHost {
 async function main() {
   const r2d = await verifyRollbackConvergence('plasma_rift', path.join(SITE, 'plasma_rift/plasma_rift.wasm'));
   const r3d = await verifyRollbackConvergence('hyperion_3d', path.join(SITE, 'hyperion_3d/hyperion_3d.wasm'));
+  const rvs = await verifyRollbackConvergence('void_sentinel_3d', path.join(SITE, 'void_sentinel_3d/void_sentinel_3d.wasm'));
   await verifyRollbackEdgeCases();
 
   // Verify AudioWorklet asset & reactive synthwave API
@@ -299,7 +300,7 @@ async function main() {
   assert.equal(au.musicEnabled, true);
   assert.equal(au.lastMutatorGen, 1);
 
-  console.log(`[PASS] games_w9_rollback_lab: Plasma Rift (${r2d.totalRb} rollbacks, max=${r2d.maxResim}<=16, ${r2d.dropped} drops, bit-exact 0x${r2d.hash.toString(16)}) + Hyperion 3D (${r3d.totalRb} rollbacks, max=${r3d.maxResim}<=16, bit-exact 0x${r3d.hash.toString(16)}) + AudioWorklet + HTML/GL guards verified`);
+  console.log(`[PASS] games_w9_rollback_lab: Plasma Rift (${r2d.totalRb} rollbacks, max=${r2d.maxResim}<=16, ${r2d.dropped} drops, bit-exact 0x${r2d.hash.toString(16)}) + Hyperion 3D (${r3d.totalRb} rollbacks, max=${r3d.maxResim}<=16, bit-exact 0x${r3d.hash.toString(16)}) + Void Sentinel 3D (${rvs.totalRb} rollbacks, max=${rvs.maxResim}<=16, bit-exact 0x${rvs.hash.toString(16)}) + AudioWorklet + HTML/GL guards verified`);
 }
 
 main().catch((err) => { console.error('[FAIL] games_w9_rollback_lab:', err); process.exit(1); });

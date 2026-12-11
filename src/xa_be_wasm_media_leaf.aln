@@ -2913,7 +2913,7 @@
                 (r (xa-be-wasm-op (car args) vt t fx mc (xa-be-wasm-slot-pre sk fx acc))))
            (cons (xa-be-wasm-set-pre d0 sk vt fx (car r)) (cdr r)))))
       ("l.fix.word"
-       (if (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "tag0")))
+       (if (xa-be-a64-attr-flag-p (xa-air-inst-attrs ins) "tag0")
          (xa-be-wasm-move ins fx mc acc)
          (let ((r (xa-be-wasm-op (car args) 126 nil fx mc (xa-be-wasm-slot-pre sk fx acc))))
            (cons (xa-be-wasm-set-pre d0 sk 126 fx (cons 131 (xa-obj-wasm-i64-const -8 (car r)))) (cdr r)))))
