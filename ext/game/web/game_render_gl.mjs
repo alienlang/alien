@@ -898,3 +898,104 @@ export function renderGhostOverlay2D(ctx, frame) {
     else break;
   }
 }
+
+export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }) {
+  const { dv, bytes, cmdCount, vw, vh, commitSeq } = frame;
+  const emitEvents = commitSeq !== lastSfxCommit.seq;
+  if (emitEvents) lastSfxCommit.seq = commitSeq;
+  let themeBgBot = null, off = 40;
+  for (let i = 0; i < cmdCount; i++) {
+    const hdr = dv.getUint32(off, true), op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
+    if (op === 12) {
+      themeBgBot = { top: rgbaCss(dv.getUint32(off + 4, true)), bot: rgbaCss(dv.getUint32(off + 8, true)) };
+      off += 20;
+    } else if (op === 1) {
+      const col = dv.getUint32(off + 4, true);
+      if (themeBgBot) {
+        const g = ctx.createLinearGradient(0, 0, 0, vh);
+        g.addColorStop(0, themeBgBot.top); g.addColorStop(1, themeBgBot.bot); ctx.fillStyle = g;
+      } else ctx.fillStyle = rgbaCss(col);
+      ctx.fillRect(0, 0, vw, vh); off += 8;
+    } else if (op === 7) {
+      let s = (dv.getUint32(off + 4, true) || 0x13579bdf) >>> 0;
+      const sy0 = dv.getFloat32(off + 8, true), px = dv.getFloat32(off + 12, true), tint = dv.getUint32(off + 16, true);
+      const tr = (tint >>> 24) & 255, tg = (tint >>> 16) & 255, tb = (tint >>> 8) & 255;
+      for (let k = 0; k < b; k++) {
+        s ^= (s << 13) >>> 0; s ^= (s >>> 17); s ^= (s << 5) >>> 0;
+        const sx = (s & 0xffff) / 65536 * vw;
+        s ^= (s << 13) >>> 0; s ^= (s >>> 17); s ^= (s << 5) >>> 0;
+        const d = 0.35 + ((s & 255) / 255) * 0.95, sy = ((((s >>> 8) & 0xffff) / 65536 * vh) + sy0 * d * px) % vh;
+        ctx.fillStyle = (k & 3) === 0 ? `rgba(${tr},${tg},${tb},${(0.35 + d * 0.35).toFixed(2)})` : `rgba(220,248,255,${(0.2 + d * 0.45).toFixed(2)})`;
+        ctx.fillRect(sx, sy < 0 ? sy + vh : sy, d > 1 ? 1.8 : 1.1, d > 1 ? 1.8 : 1.1);
+      }
+      off += 20;
+    } else if (op === 2) {
+      const x = dv.getFloat32(off + 4, true), y = dv.getFloat32(off + 8, true), w = dv.getFloat32(off + 12, true), h = dv.getFloat32(off + 16, true);
+      const fill = dv.getUint32(off + 20, true), stroke = dv.getUint32(off + 24, true), rad = b / 16;
+      ctx.beginPath();
+      if (rad > 0 && w > 0 && h > 0 && typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, Math.max(0, Math.min(rad, w * 0.5, h * 0.5)));
+      else ctx.rect(x, y, Math.max(0, w), Math.max(0, h));
+      if ((fill & 255) > 0) { ctx.fillStyle = rgbaCss(fill); ctx.fill(); }
+      if ((stroke & 255) > 0) { ctx.strokeStyle = rgbaCss(stroke); ctx.lineWidth = 1.25; ctx.stroke(); }
+      off += 28;
+    } else if (op === 3) {
+      const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), r = Math.max(0.5, dv.getFloat32(off + 12, true));
+      const fill = dv.getUint32(off + 16, true), stroke = dv.getUint32(off + 20, true), prev = ctx.globalCompositeOperation;
+      if (a & 1) ctx.globalCompositeOperation = 'lighter';
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      if ((fill & 255) > 0) { ctx.fillStyle = rgbaCss(fill); ctx.fill(); }
+      if ((stroke & 255) > 0) { ctx.strokeStyle = rgbaCss(stroke); ctx.lineWidth = 1.25; ctx.stroke(); }
+      if (a & 1) ctx.globalCompositeOperation = prev;
+      off += 24;
+    } else if (op === 4) {
+      const prev = ctx.globalCompositeOperation;
+      if (a & 1) ctx.globalCompositeOperation = 'lighter';
+      ctx.beginPath(); ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
+      ctx.lineTo(dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true));
+      ctx.lineWidth = Math.max(0.5, dv.getFloat32(off + 20, true)); ctx.strokeStyle = rgbaCss(dv.getUint32(off + 24, true)); ctx.stroke();
+      if (a & 1) ctx.globalCompositeOperation = prev;
+      off += 28;
+    } else if (op === 5) {
+      const prev = ctx.globalCompositeOperation;
+      if (a & 1) ctx.globalCompositeOperation = 'lighter';
+      ctx.beginPath(); ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
+      ctx.lineTo(dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true));
+      ctx.lineTo(dv.getFloat32(off + 20, true), dv.getFloat32(off + 24, true)); ctx.closePath();
+      ctx.fillStyle = rgbaCss(dv.getUint32(off + 28, true)); ctx.fill();
+      if (a & 1) ctx.globalCompositeOperation = prev;
+      off += 32;
+    } else if (op === 6) {
+      const x = dv.getFloat32(off + 4, true), y = dv.getFloat32(off + 8, true), sz = dv.getFloat32(off + 12, true), rgba = dv.getUint32(off + 16, true);
+      ctx.font = `700 ${Math.max(9, sz)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = a === 1 ? 'center' : a === 2 ? 'right' : 'left'; ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = rgbaCss(rgba); ctx.fillText(TD.decode(bytes.subarray(off + 24, off + 24 + b)), x, y);
+      off += 24 + ((b + 3) & ~3);
+    } else if (op === 8) {
+      const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), rIn = Math.max(0.5, dv.getFloat32(off + 12, true)), rOut = Math.max(rIn + 0.5, dv.getFloat32(off + 16, true));
+      const g = ctx.createRadialGradient(cx, cy, rIn * 0.25, cx, cy, rOut);
+      g.addColorStop(0, rgbaCss(dv.getUint32(off + 20, true))); g.addColorStop(1, rgbaCss(dv.getUint32(off + 24, true)));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, rOut, 0, Math.PI * 2); ctx.fill(); off += 28;
+    } else if (op === 9) {
+      const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), w = dv.getFloat32(off + 12, true), h = dv.getFloat32(off + 16, true);
+      const rot = dv.getFloat32(off + 20, true), accent = dv.getUint32(off + 24, true), glow = dv.getUint32(off + 28, true);
+      ctx.save(); ctx.translate(cx, cy); if (rot !== 0) ctx.rotate(rot);
+      const gThr = ctx.createRadialGradient(0, h * 0.3, 2, 0, h * 0.45, w * 0.42);
+      gThr.addColorStop(0, rgbaCss((glow & 0xffffff00) | 180)); gThr.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = gThr; ctx.beginPath(); ctx.ellipse(0, h * 0.32, w * 0.44, h * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(0, 2, w * 0.5, h * 0.42, 0, 0, Math.PI * 2); ctx.fillStyle = '#11222c'; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = rgbaCss(accent); ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(0, -3, w * 0.23, h * 0.36, 0, Math.PI, Math.PI * 2); ctx.fillStyle = rgbaCss((glow & 0xffffff00) | 200); ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      for (const lx of [-0.34, -0.17, 0, 0.17, 0.34]) { ctx.beginPath(); ctx.arc(w * lx, 2, 2.1, 0, Math.PI * 2); ctx.fill(); }
+      ctx.restore(); off += 36;
+    } else if (op === 10) {
+      if (emitEvents && audio) audio.trigger(a, dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true), dv.getFloat32(off + 12, true));
+      off += 20;
+    } else if (op === 11) {
+      if (emitEvents && hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try { navigator.vibrate(Math.max(4, Math.min(60, b))); } catch (_) {}
+      }
+      off += 12;
+    }
+  }
+}

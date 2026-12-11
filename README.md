@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>1.08x</strong> JS &amp; <strong>1.61x</strong> Go Wasm on 6.5k entities, <strong>22.4x</strong> smaller Wasm than Go, <strong>2.82 ms</strong> live edits, <strong>50</strong> public Lean proofs.
+      • <strong>1.29x</strong> JS &amp; <strong>2.68x</strong> Go Wasm on 6.5k entities, <strong>25.7x</strong> smaller Wasm than Go, <strong>2.59 ms</strong> live edits, <strong>60</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -526,22 +526,22 @@ fun view(s: State): Any? {
 
 ## 4. Games (AlienGames)
 
-**AlienGames (`lib/game/`, 24 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK for WebAssembly, iOS, and Android with zero external toolchains, unified WebGL2 HDR bloom, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-frame live code mutation.
+**AlienGames (`lib/game/`, 26 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK for WebAssembly, iOS (native UIKit/Metal), and Android (`JNI`) with zero external toolchains, unified WebGL2 HDR bloom, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-frame live code mutation.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
-  - **14.02 ms** (`46.73 us/tick`, min `12.97 ms`) across `6,512` entities x 300 ticks in Bun JSC (**#1, 1.08x** faster than JS `Float64Array` `15.14 ms`, **1.61x** faster than Go Wasm `22.56 ms`; Node V8 `16.50 ms` / `0.95x` vs JS)
-  - **26.1 KiB** gz9 benchmark kernel (**22.36x** smaller than Go Wasm `583.2 KiB`) and **65.3-94.1 KiB** gz9 across 7 live 2D & 3D arcade titles (*Plasma Rift* 2D, *Hyperion 3D*, *Saucer Breaker*, *Nebula Drop*, *Swarm of Gliese*, *Kepler Dash*, *Titan Defense*)
-  - **28.39 ms** (`94.62 us/tick`) on 200-circle pairwise collision in Node V8 (**1.09x** faster than Go Wasm `30.87 ms`, `0.95x` vs JS `27.10 ms`, `176x` under 60 Hz budget)
-- **In-browser live coding, rollback netcode, native mobile hosts & verification:**
-  - **2.82 ms** p50 live `.aln` -> audited Wasm 1.0 mid-gameplay hot-reload (`0.40 ms` compile, `100%` within `16.67 ms`) via a **42.9 KiB** gz9 zero-import in-browser compiler with shareable `?agmp=` live-mod & `?replay=` Ghost Racing links
-  - Unified WebGL2 HDR-bloom + 3D-triangle renderer (`8.7 KiB` gz9), off-thread `AudioWorklet` `audio_rt` 64-voice synth + reactive synthwave (`4.2 KiB` gz9), playable zero-server Rollback P2P Lab, signed remote `AGMP1` AI Dungeon Master streaming, and native arm64 Apple Silicon/iOS (Swift/Metal) & Android (`JNI`) hosts
-  - **50** public (**57** total) `0 sorry` Lean 4 proofs over extracted fixed-timestep, framing, fuel-metering, snapshot-commit, rollback-netcode, and 3D-projection safety kernels ([proofs](bench/verify/game/GameProofs.lean))
+  - **11.03 ms** Node V8 (`36.77 us/tick`) / **10.97 ms** Bun JSC (`36.55 us/tick`) across `6,512` entities x 300 ticks (**#1 on both runtimes**: **1.29x** faster than JS on Node, **1.19x** faster than JS on Bun, **2.68x** faster than Go Wasm `29.55 ms`)
+  - **18.20 ms** (`60.67 us/tick`) on 200-circle pairwise collision in Node V8 (**#1**, **1.33x** faster than JS `24.17 ms`, **1.83x** faster than Go Wasm `33.35 ms`; Bun JSC `21.76 ms` beats Go `1.53x`)
+  - **22.6 KiB** gz9 benchmark kernel (**25.73x** smaller than Go Wasm `583.0 KiB`), **10.0 KiB** gz9 web host, and **58.3-87.1 KiB** gz9 across 7 live 2D & 3D arcade titles (*Plasma Rift* 2D, *Hyperion 3D v2*, *Saucer Breaker*, *Nebula Drop*, *Swarm of Gliese*, *Kepler Dash*, *Titan Defense*)
+- **In-browser live coding, rollback netcode, native Metal/JNI hosts & verification:**
+  - **2.59 ms** p50 live `.aln` -> audited Wasm 1.0 mid-gameplay hot-reload (`0.40 ms` compile, `100%` within `16.67 ms`) via a **42.9 KiB** gz9 zero-import in-browser compiler with an interactive Live `.aln` Studio + serverless Chaos Director, shareable `?agmp=` live-mod & `?replay=` Ghost Racing links
+  - Unified WebGL2 HDR-bloom + 3D-triangle renderer (`9.9 KiB` gz9), off-thread `AudioWorklet` `audio_rt` 64-voice synth + reactive synthwave (`4.2 KiB` gz9), playable 2D & 3D Rollback P2P Lab, cross-ISA bit-exact `x86-64 == Wasm32` lockstep, and native `arm64` Apple Metal iOS `.app` & Android `JNI` hosts
+  - **60** public (**67** total) `0 sorry` Lean 4 proofs over 9 extracted fixed-timestep, framing, fuel-metering, snapshot-commit, rollback-netcode, 3D-projection, P2P-packet, and audio-worklet guard kernels ([proofs](bench/verify/game/GameProofs.lean))
 
 ![AlienGames: Live 60 Hz Zero-Import Wasm32 2D & 3D Showcase](docs/assets/alien-games-showcase.gif)
 
-*Live 60 Hz Wasm32 capture (`640x400`, rendered by [`render_showcase_gif.aln`](examples/games/render_showcase_gif.aln)) running Flagship 2D **Plasma Rift** and Flagship 3D **Hyperion 3D** side by side with a live mid-gameplay `AGMP v1` `.aln` hot-reload (`GEN 0 -> GEN 1` in `2.1 ms`, zero state reset, zero Wasm imports).*
+*Live 60 Hz Wasm32 capture (`640x400`, rendered by [`render_showcase_gif.aln`](examples/games/render_showcase_gif.aln)) running Flagship 2D **Plasma Rift** and Flagship 3D **Hyperion 3D v2** side by side with a live mid-gameplay `AGMP v1` `.aln` hot-reload (`GEN 0 -> GEN 1` in `2.1 ms`, zero state reset, zero Wasm imports).*
 
-**Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 7 Live 2D & 3D Games](https://alienlang.github.io/alien/games/)** · **[Plasma Rift (2D)](https://alienlang.github.io/alien/games/plasma_rift/)** · **[Hyperion 3D](https://alienlang.github.io/alien/games/hyperion_3d/)** · **[Rollback P2P Lab](https://alienlang.github.io/alien/games/rollback-lab/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
+**Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 7 Live 2D & 3D Games](https://alienlang.github.io/alien/games/)** · **[Plasma Rift (2D)](https://alienlang.github.io/alien/games/plasma_rift/)** · **[Hyperion 3D](https://alienlang.github.io/alien/games/hyperion_3d/)** · **[Live .aln Studio](https://alienlang.github.io/alien/games/studio/)** · **[Rollback P2P Lab](https://alienlang.github.io/alien/games/rollback-lab/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
 
 **Alien** (pure fixed-timestep accumulator from [`lib/game/core_step.aln`](lib/game/core_step.aln), extracted into Lean 4):
 

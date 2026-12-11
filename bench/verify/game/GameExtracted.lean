@@ -678,4 +678,146 @@ def game_math3d_guard_m3g_clamp_shade_q8_int (__xal_var_s : Int) : Int :=
 @[simp] def game_math3d_guard_m3g_clamp_shade_q8_typed (__xal_var_s : Int) : Int :=
   (if _h : (aFxWrap __xal_var_s) < (aFxWrap 32) then 32 else (if _h : (aFxWrap __xal_var_s) > (aFxWrap 255) then 255 else __xal_var_s))
 
+/-- Alien type: Int -/
+def game_net_frame_guard_nf_max_payload : AVal :=
+  (aRet61 (AVal.int 16384))
+
+def game_net_frame_guard_nf_max_payload_int : Int :=
+  16384
+
+@[simp] def game_net_frame_guard_nf_max_payload_typed : Int :=
+  16384
+
+/-- Alien type: Int -/
+def game_net_frame_guard_nf_max_bundle : AVal :=
+  (aRet61 (AVal.int 32))
+
+def game_net_frame_guard_nf_max_bundle_int : Int :=
+  32
+
+@[simp] def game_net_frame_guard_nf_max_bundle_typed : Int :=
+  32
+
+/-- Alien type: Int -/
+def game_net_frame_guard_nf_max_horizon : AVal :=
+  (aRet61 (AVal.int 16))
+
+def game_net_frame_guard_nf_max_horizon_int : Int :=
+  16
+
+@[simp] def game_net_frame_guard_nf_max_horizon_typed : Int :=
+  16
+
+/-- Alien type: (n : Int) -> Bool -/
+def game_net_frame_guard_nf_payload_ok_p (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (if aTruth (aFxGt __xal_var_n (AVal.int 0)) then (aFxLe __xal_var_n (AVal.int 16384)) else AVal.nil))
+
+@[simp] def game_net_frame_guard_nf_payload_ok_p_typed (__xal_var_n : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_n) > (aFxWrap 0))) && (decide ((aFxWrap __xal_var_n) <= (aFxWrap 16384))))
+
+/-- Alien type: (n : Int) -> Bool -/
+def game_net_frame_guard_nf_bundle_len_ok_p (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (if aTruth (aFxGt __xal_var_n (AVal.int 0)) then (aFxLe __xal_var_n (AVal.int 32)) else AVal.nil))
+
+@[simp] def game_net_frame_guard_nf_bundle_len_ok_p_typed (__xal_var_n : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_n) > (aFxWrap 0))) && (decide ((aFxWrap __xal_var_n) <= (aFxWrap 32))))
+
+/-- Alien type: (pkt_tick : Int) -> (cur_tick : Int) -> Bool -/
+def game_net_frame_guard_nf_tick_in_horizon_p (__xal_var_pkt_45_tick : AVal) (__xal_var_cur_45_tick : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_pkt_45_tick) (aGuard (aIn61 __xal_var_cur_45_tick) (if aTruth (let __xal_or := (aFxLt __xal_var_pkt_45_tick (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxLt __xal_var_cur_45_tick (AVal.int 0))) then AVal.nil else (aFxLe __xal_var_pkt_45_tick (aFxAdd __xal_var_cur_45_tick (AVal.int 16))))))
+
+@[simp] def game_net_frame_guard_nf_tick_in_horizon_p_typed (__xal_var_pkt_45_tick : Int) (__xal_var_cur_45_tick : Int) : Bool :=
+  (if _h : ((decide ((aFxWrap __xal_var_pkt_45_tick) < (aFxWrap 0))) || (decide ((aFxWrap __xal_var_cur_45_tick) < (aFxWrap 0)))) then false else (decide ((aFxWrap __xal_var_pkt_45_tick) <= (aFxWrap (aFxAddInt __xal_var_cur_45_tick 16)))))
+
+/-- Alien type: (ticks : Int) -> Int -/
+def game_net_frame_guard_nf_clamp_latency_ticks (__xal_var_ticks : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_ticks) (aRet61 (if aTruth (aFxLt __xal_var_ticks (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_ticks (AVal.int 16)) then (AVal.int 16) else __xal_var_ticks))))
+
+def game_net_frame_guard_nf_clamp_latency_ticks_int (__xal_var_ticks : Int) : Int :=
+  (if (aFxWrap __xal_var_ticks) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_ticks) > (aFxWrap 16) then 16 else __xal_var_ticks))
+
+@[simp] def game_net_frame_guard_nf_clamp_latency_ticks_typed (__xal_var_ticks : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_ticks) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_ticks) > (aFxWrap 16) then 16 else __xal_var_ticks))
+
+/-- Alien type: (p : Int) -> Int -/
+def game_net_frame_guard_nf_clamp_loss_pct (__xal_var_p : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_p) (aRet61 (if aTruth (aFxLt __xal_var_p (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_p (AVal.int 50)) then (AVal.int 50) else __xal_var_p))))
+
+def game_net_frame_guard_nf_clamp_loss_pct_int (__xal_var_p : Int) : Int :=
+  (if (aFxWrap __xal_var_p) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_p) > (aFxWrap 50) then 50 else __xal_var_p))
+
+@[simp] def game_net_frame_guard_nf_clamp_loss_pct_typed (__xal_var_p : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_p) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_p) > (aFxWrap 50) then 50 else __xal_var_p))
+
+/-- Alien type: Int -/
+def game_audio_guard_au_quantum_frames : AVal :=
+  (aRet61 (AVal.int 128))
+
+def game_audio_guard_au_quantum_frames_int : Int :=
+  128
+
+@[simp] def game_audio_guard_au_quantum_frames_typed : Int :=
+  128
+
+/-- Alien type: Int -/
+def game_audio_guard_au_max_voices : AVal :=
+  (aRet61 (AVal.int 64))
+
+def game_audio_guard_au_max_voices_int : Int :=
+  64
+
+@[simp] def game_audio_guard_au_max_voices_typed : Int :=
+  64
+
+/-- Alien type: Int -/
+def game_audio_guard_au_quantum_bytes : AVal :=
+  (aRet61 (AVal.int 512))
+
+def game_audio_guard_au_quantum_bytes_int : Int :=
+  512
+
+@[simp] def game_audio_guard_au_quantum_bytes_typed : Int :=
+  512
+
+/-- Alien type: (v : Int) -> Bool -/
+def game_audio_guard_au_voice_valid_p (__xal_var_v : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_v) (if aTruth (aFxGe __xal_var_v (AVal.int 0)) then (aFxLt __xal_var_v (AVal.int 64)) else AVal.nil))
+
+@[simp] def game_audio_guard_au_voice_valid_p_typed (__xal_var_v : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_v) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_v) < (aFxWrap 64))))
+
+/-- Alien type: (g : Int) -> Int -/
+def game_audio_guard_au_clamp_gain_milli (__xal_var_g : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_g) (aRet61 (if aTruth (aFxLt __xal_var_g (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_g (AVal.int 1000)) then (AVal.int 1000) else __xal_var_g))))
+
+def game_audio_guard_au_clamp_gain_milli_int (__xal_var_g : Int) : Int :=
+  (if (aFxWrap __xal_var_g) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_g) > (aFxWrap 1000) then 1000 else __xal_var_g))
+
+@[simp] def game_audio_guard_au_clamp_gain_milli_typed (__xal_var_g : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_g) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_g) > (aFxWrap 1000) then 1000 else __xal_var_g))
+
+/-- Alien type: (sr : Int) -> Bool -/
+def game_audio_guard_au_sample_rate_ok_p (__xal_var_sr : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_sr) (if aTruth (aFxGe __xal_var_sr (AVal.int 8000)) then (aFxLe __xal_var_sr (AVal.int 192000)) else AVal.nil))
+
+@[simp] def game_audio_guard_au_sample_rate_ok_p_typed (__xal_var_sr : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_sr) >= (aFxWrap 8000))) && (decide ((aFxWrap __xal_var_sr) <= (aFxWrap 192000))))
+
+/-- Alien type: (off : Int) -> (mem_bytes : Int) -> Bool -/
+def game_audio_guard_au_wasm_out_valid_p (__xal_var_off : AVal) (__xal_var_mem_45_bytes : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_off) (aGuard (aIn61 __xal_var_mem_45_bytes) (if aTruth (let __xal_or := (aFxLt __xal_var_off (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxLt __xal_var_mem_45_bytes (AVal.int 512))) then AVal.nil else (if aTruth (aFxEq (aFxAnd __xal_var_off (AVal.int 3)) (AVal.int 0)) then (aFxLe (aFxAdd __xal_var_off (AVal.int 512)) __xal_var_mem_45_bytes) else AVal.nil))))
+
+@[simp] def game_audio_guard_au_wasm_out_valid_p_typed (__xal_var_off : Int) (__xal_var_mem_45_bytes : Int) : Bool :=
+  (if _h : ((decide ((aFxWrap __xal_var_off) < (aFxWrap 0))) || (decide ((aFxWrap __xal_var_mem_45_bytes) < (aFxWrap 512)))) then false else ((decide ((aFxWrap (aFxAndInt __xal_var_off 3)) = (aFxWrap 0))) && (decide ((aFxWrap (aFxAddInt __xal_var_off 512)) <= (aFxWrap __xal_var_mem_45_bytes)))))
+
+/-- Alien type: (bpm : Int) -> Int -/
+def game_audio_guard_au_clamp_bpm (__xal_var_bpm : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_bpm) (aRet61 (if aTruth (aFxLt __xal_var_bpm (AVal.int 60)) then (AVal.int 60) else (if aTruth (aFxGt __xal_var_bpm (AVal.int 220)) then (AVal.int 220) else __xal_var_bpm))))
+
+def game_audio_guard_au_clamp_bpm_int (__xal_var_bpm : Int) : Int :=
+  (if (aFxWrap __xal_var_bpm) < (aFxWrap 60) then 60 else (if (aFxWrap __xal_var_bpm) > (aFxWrap 220) then 220 else __xal_var_bpm))
+
+@[simp] def game_audio_guard_au_clamp_bpm_typed (__xal_var_bpm : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_bpm) < (aFxWrap 60) then 60 else (if _h : (aFxWrap __xal_var_bpm) > (aFxWrap 220) then 220 else __xal_var_bpm))
+
 end GameExtracted

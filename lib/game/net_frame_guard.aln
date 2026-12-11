@@ -1,0 +1,34 @@
+;;; lib/game/net_frame_guard.aln -- Pure float-free rollback P2P packet framing & DoS guard (G-P7).
+;;; Mechanically extracted into bench/verify/game/GameExtracted.lean and proved in Lean 4.
+
+(module game.net_frame_guard
+  (export nf-max-payload nf-max-bundle nf-max-horizon
+          nf-payload-ok? nf-bundle-len-ok? nf-tick-in-horizon?
+          nf-clamp-latency-ticks nf-clamp-loss-pct)
+
+  (def nf-max-payload () -> i64 16384)
+  (def nf-max-bundle () -> i64 32)
+  (def nf-max-horizon () -> i64 16)
+
+  ;; WebRTC DataChannel payload must be positive and strictly <= 16 KiB.
+  (def nf-payload-ok? ((n i64)) -> bool
+    (and (fx> n 0) (fx<= n 16384)))
+
+  ;; Redundant rollback bundle length must be within [1, 32] (RB_MAX_WINDOW * 2).
+  (def nf-bundle-len-ok? ((n i64)) -> bool
+    (and (fx> n 0) (fx<= n 32)))
+
+  ;; Remote tick must be non-negative and within cur_tick + 16 to bound remoteAuth memory.
+  (def nf-tick-in-horizon? ((pkt-tick i64) (cur-tick i64)) -> bool
+    (if (or (fx< pkt-tick 0) (fx< cur-tick 0))
+      nil
+      (fx<= pkt-tick (fx+ cur-tick 16))))
+
+  ;; Clamp simulated WAN one-way latency ticks into [0, 16].
+  (def nf-clamp-latency-ticks ((ticks i64)) -> i64
+    (if (fx< ticks 0) 0 (if (fx> ticks 16) 16 ticks)))
+
+  ;; Clamp simulated packet-loss percentage into [0, 50].
+  (def nf-clamp-loss-pct ((p i64)) -> i64
+    (if (fx< p 0) 0 (if (fx> p 50) 50 p)))
+)

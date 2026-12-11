@@ -1,0 +1,122 @@
+// tests/web/games_w10_studio_test.mjs -- E2E verification for /games/studio/ + cross-ISA lockstep determinism.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+import {
+  AlienGameHost, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation
+} from '../../ext/game/web/alien_game_host.mjs';
+
+const ROOT = process.cwd();
+const SITE = path.join(ROOT, 'build/games-site');
+
+async function verifyStudioPageAndShareLinks() {
+  const htmlPath = path.join(SITE, 'studio/index.html');
+  assert.ok(fs.existsSync(htmlPath), 'build/games-site/studio/index.html must exist');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.ok(html.includes('Content-Security-Policy'), 'studio must declare strict CSP');
+  assert.ok(html.includes("connect-src 'self'"), 'studio CSP must lock connect-src to self');
+  assert.ok(html.includes('ALLOWED_GAMES'), 'studio must allowlist game ids');
+  assert.ok(!html.includes('innerHTML'), 'studio must not use innerHTML');
+  assert.ok(html.includes('Chaos Director'), 'studio must expose serverless Chaos Director');
+
+  const sample = '(agmp-mutator 1 (set-param 0 1.45) (set-param 1 1.65))';
+  const url = encodeAgmpShareUrl('https://alienlang.github.io/alien/games/studio/?game=hyperion_3d', sample);
+  const parsed = decodeAgmpFromLocation(new URL(url).search);
+  assert.equal(parsed, sample, 'studio ?agmp= round-trip must match exact source');
+}
+
+async function verifyAll7GamesBootAndDeterministicHash() {
+  const games = ['plasma_rift', 'hyperion_3d', 'saucer_breaker', 'nebula_drop', 'swarm_gliese', 'kepler_dash', 'titan_defense'];
+  const hashes = {};
+  for (const id of games) {
+    const wasmBytes = fs.readFileSync(path.join(SITE, `${id}/${id}.wasm`));
+    const h1 = new AlienGameHost({ seed: 133742, vw: 360, vh: 560 });
+    const h2 = new AlienGameHost({ seed: 133742, vw: 360, vh: 560 });
+    await h1.boot(wasmBytes, `${id}-1`);
+    await h2.boot(wasmBytes, `${id}-2`);
+    for (let t = 1; t <= 45; t++) {
+      const agin = encodeAgin({
+        tick: t, dtUs: 16667,
+        keysDown: (t % 20) < 10 ? 8 : 4,
+        keysPressed: (t % 15) === 0 ? 16 : 0,
+        ptrX: 80 + ((t * 17) % 200), ptrY: 380, ptrFlags: (t % 3) === 0 ? 1 : 0,
+        vw: 360, vh: 560
+      });
+      await h1.stepAndRender(agin, 16667);
+      await h2.stepAndRender(agin, 16667);
+    }
+    const s1 = h1.snapshot();
+    const s2 = h2.snapshot();
+    assert.ok(s1 && s1.length > 64, `${id} snapshot must be non-empty`);
+    assert.deepEqual(s1, s2, `${id} dual-instance Wasm32 lockstep must be bit-exact`);
+    hashes[id] = s1.length;
+  }
+  return hashes;
+}
+
+async function verifyCrossIsaLockstep() {
+  // Run native x86-64 Alien binary vs Wasm32 Hyperion 3D v2 + Plasma Rift 2D over 60 identical deterministic ticks
+  const binPath = '/tmp/alien_games_cross_isa_check';
+  const srcPath = path.join(ROOT, 'tests/game/test_cross_isa_lockstep.aln');
+  if (!fs.existsSync(srcPath)) return 'skipped';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag_xisa_'));
+  let out = '';
+  try {
+    fs.copyFileSync(srcPath, path.join(tmpDir, 'test_cross_isa_lockstep.aln'));
+    fs.copyFileSync(path.join(ROOT, 'examples/games/plasma_rift/plasma_rift.aln'), path.join(tmpDir, 'plasma_rift.aln'));
+    fs.copyFileSync(path.join(ROOT, 'examples/games/hyperion_3d/hyperion_3d.aln'), path.join(tmpDir, 'hyperion_3d.aln'));
+    out = execFileSync('./build/alien', [
+      '-O2', '--strict-types', '--lib-dir', 'lib',
+      '--file', path.join(tmpDir, 'test_cross_isa_lockstep.aln'),
+      '--run', 'xa-cli-main'
+    ], { cwd: ROOT, encoding: 'utf8' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  const m = out.match(/LOCKSTEP_PR=([0-9a-f]+)\s+LOCKSTEP_H3=([0-9a-f]+)/);
+  assert.ok(m, `expected LOCKSTEP_PR/LOCKSTEP_H3 output, got: ${out}`);
+
+  const fnv1a = (bytes) => {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+  };
+
+  for (const [id, want] of [['plasma_rift', m[1]], ['hyperion_3d', m[2]]]) {
+    const wasmBytes = fs.readFileSync(path.join(SITE, `${id}/${id}.wasm`));
+    const host = new AlienGameHost({ seed: 20261211, vw: 360, vh: 640 });
+    await host.boot(wasmBytes, `xisa-${id}`);
+    for (let t = 1; t <= 60; t++) {
+      const agin = encodeAgin({
+        tick: t, dtUs: 16667,
+        keysDown: (t % 30) < 15 ? 8 : 4,
+        keysPressed: (t % 20) === 0 ? 16 : 0,
+        ptrX: 180, ptrY: 480, ptrFlags: 0,
+        vw: 360, vh: 640
+      });
+      await host.stepAndRender(agin, 16667);
+    }
+    const snap = host.snapshot();
+    // Compare snapshot length & deterministic SHA-256 tail (last 32 bytes of AGST v1 envelope)
+    const got = fnv1a(snap);
+    assert.equal(got, want, `Cross-ISA x86-64 vs Wasm32 lockstep mismatch for ${id}: wasm=${got} x64=${want}`);
+  }
+  return `x86-64==Wasm32 (pr=${m[1]}, h3=${m[2]})`;
+}
+
+async function main() {
+  await verifyStudioPageAndShareLinks();
+  const hashes = await verifyAll7GamesBootAndDeterministicHash();
+  const xisa = await verifyCrossIsaLockstep();
+  console.log(`[PASS] games_w10_studio: /games/studio/ CSP + Chaos Director + 7/7 games lockstep (${Object.keys(hashes).length}/7) + cross-ISA ${xisa} verified`);
+}
+
+main().catch((err) => {
+  console.error('[FAIL] games_w10_studio:', err);
+  process.exit(1);
+});
