@@ -22,9 +22,11 @@
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
+        "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"
         "alien_os_desktop.wasm" "alien_browser_v16.wasm" "vaultd.wasm" "vaultd_v2.wasm" "alien_fs_sync.wasm"
+        "alien_pkg_verify.wasm" "alien_calc.wasm" "alien_calc.aospkg2" "store_anchor.json" "store_cids.json"
         "alien_files.wasm" "alien_browser.wasm"
         "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm" "alien_key.wasm"
         "desktop_manifest.json" "manifest.json"))
@@ -35,6 +37,7 @@
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
+        "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"))
 
@@ -334,7 +337,8 @@
         (cat "invalid wasm 1.0 magic/version in " fname))
   (let ((sc (scan-wasm-secs raw 8 0 0 0)))
     (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm")
-            (equal fname "vaultd.wasm") (equal fname "vaultd_v2.wasm") (equal fname "alien_fs_sync.wasm"))
+            (equal fname "vaultd.wasm") (equal fname "vaultd_v2.wasm") (equal fname "alien_fs_sync.wasm")
+            (equal fname "alien_pkg_verify.wasm"))
       (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
             (cat fname " must have 0 import sections and 1 defined memory"))
       (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
@@ -513,6 +517,12 @@
          (_ff (need (equal (get fsy "file") "alien_fs_sync.wasm") "desktop_manifest.json fs_sync.file mismatch"))
          (_fc (need (equal (get fsy "cid") (get frec "sha256")) "desktop_manifest.json fs_sync.cid mismatch"))
          (_fb (need (equal (get fsy "bytes") (get frec "bytes")) "desktop_manifest.json fs_sync.bytes mismatch"))
+         (pvm (get dman "pkg_verify"))
+         (_pvm (need (mapp pvm) "desktop_manifest.json missing pkg_verify object"))
+         (pvrec (get files "alien_pkg_verify.wasm"))
+         (_pvf (need (equal (get pvm "file") "alien_pkg_verify.wasm") "desktop_manifest.json pkg_verify.file mismatch"))
+         (_pvc (need (equal (get pvm "cid") (get pvrec "sha256")) "desktop_manifest.json pkg_verify.cid mismatch"))
+         (_pvb (need (equal (get pvm "bytes") (get pvrec "bytes")) "desktop_manifest.json pkg_verify.bytes mismatch"))
          (akw (get dman "alien_key_worker"))
          (_am (need (mapp akw) "desktop_manifest.json missing alien_key_worker object"))
          (arec (get files "alien_key.wasm"))
