@@ -1909,20 +1909,54 @@ function xaBeWasmGdMatchSub104(b_sub: unknown, v: unknown, err: unknown, bmap: u
           (xaAirBlkParams(b120) === null) &&
           (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b120), "handler")))) &&
           (xaAirVNinsts(xaAirBlkInsts(b120)) === 1n) &&
-          al_equal(al_str(xaAirTermOp(xaAirBlkTerm(b120))), "br"))) {
+          (!(xaAirBlkTerm(b120) === null)))) {
           const j0 = xaAirVInstAt(xaAirBlkInsts(b120), 0n);
           const c2 = xaBeWasmGdDst(j0);
           const ja = xaAirInstArgs(j0);
-          const jta = xaAirTermArgs(xaAirBlkTerm(b120));
+          const jtm = xaAirBlkTerm(b120);
+          const jop = al_str(xaAirTermOp(jtm));
+          const jta = xaAirTermArgs(jtm);
+          const eq120 = (
+            al_truthy(c2)
+              ? (
+                al_equal(al_str(xaAirInstOp(j0)), "l.eq") &&
+                (
+                  al_bool((xaListLen(ja) === 2n)) &&
+                  (
+                    al_eq(xaAirVOpTag(nth(0n, ja)), sym("var")) &&
+                    (
+                      al_equal(xaAirVOpArg1(nth(0n, ja)), sv) &&
+                      (al_eq(xaAirVOpTag(nth(1n, ja)), sym("imm-i")) && al_equal(xaAirVOpArg1(nth(1n, ja)), 120n))
+                    )
+                  )
+                )
+              )
+              : null
+          );
+          const jmpErr = (
+            al_truthy(eq120)
+              ? (
+                al_equal(svu, 2n) &&
+                (
+                  al_bool(((uc.get(c2) ?? null) === null)) &&
+                  (
+                    al_equal(jop, "jump") &&
+                    (
+                      al_bool((xaListLen(jta) === 1n)) &&
+                      (
+                        al_eq(head(head(jta)), sym("blk-ref")) &&
+                        (al_equal(nth(1n, head(jta)), err) && al_bool((nth(2n, head(jta)) === null)))
+                      )
+                    )
+                  )
+                )
+              )
+              : null
+          );
           const f2 = (
-            (al_truthy(c2) &&
+            (al_truthy(eq120) &&
               al_equal((uc.get(c2) ?? null), 1n) &&
-              al_equal(al_str(xaAirInstOp(j0)), "l.eq") &&
-              (xaListLen(ja) === 2n) &&
-              al_eq(xaAirVOpTag(nth(0n, ja)), sym("var")) &&
-              al_equal(xaAirVOpArg1(nth(0n, ja)), sv) &&
-              al_eq(xaAirVOpTag(nth(1n, ja)), sym("imm-i")) &&
-              al_equal(xaAirVOpArg1(nth(1n, ja)), 120n) &&
+              al_equal(jop, "br") &&
               (xaListLen(jta) === 3n) &&
               al_eq(xaAirVOpTag(nth(0n, jta)), sym("var")) &&
               al_equal(xaAirVOpArg1(nth(0n, jta)), c2) &&
@@ -1932,7 +1966,9 @@ function xaBeWasmGdMatchSub104(b_sub: unknown, v: unknown, err: unknown, bmap: u
               ? nth(1n, nth(2n, jta))
               : null
           );
-          if ((f2 === null)) {
+          if (al_truthy(jmpErr)) {
+            return okNm;
+          } else if ((f2 === null)) {
             return null;
           } else if (al_equal(svu, 2n)) {
             if ((al_equal(f2, err) || al_truthy(xaBeWasmGdJumpOnlyP((bmap.get(f2) ?? null), err)))) {
@@ -2271,6 +2307,8 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
         const tb = xaBeWasmGdDst(t1);
         const ta_v = xaBeWasmGdDst(t2);
         const ct0 = xaBeWasmGdDst(t3);
+        const cseCt = (al_truthy(ct0) ? al_equal((uc.get(ct0) ?? null), 4n) : null);
+        const lb1Ct = (al_truthy(ct0) ? al_equal((uc.get(ct0) ?? null), 1n) : null);
         const blo = (
           (al_truthy(tv) &&
             al_truthy(tb) &&
@@ -2278,8 +2316,9 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
             al_truthy(ct0) &&
             al_equal((uc.get(tv) ?? null), 4n) &&
             al_equal((uc.get(tb) ?? null), 4n) &&
-            al_equal((uc.get(ta_v) ?? null), 2n) &&
-            al_equal((uc.get(ct0) ?? null), 4n) &&
+            ((al_truthy(cseCt) && al_equal((uc.get(ta_v) ?? null), 2n)) ||
+              (al_truthy(lb1Ct) &&
+                (al_equal((uc.get(ta_v) ?? null), 3n) || al_equal((uc.get(ta_v) ?? null), 4n)))) &&
             al_equal(al_str(xaAirInstOp(t0)), "l.load") &&
             al_equal(xaAirVOpArg1(nth(0n, xaAirInstArgs(t0))), "val") &&
             al_eq(xaAirVOpTag(nth(1n, xaAirInstArgs(t0))), sym("var")) &&
@@ -2326,9 +2365,14 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
               (xaListLen(lota) === 3n) &&
               al_equal(xaAirVOpArg1(nth(0n, lota)), clo) &&
               (nth(2n, nth(1n, lota)) === null) &&
-              (xaListLen(loFa) === 1n) &&
-              al_eq(xaAirVOpTag(head(loFa)), sym("var")) &&
-              al_equal(xaAirVOpArg1(head(loFa)), ct0))
+              al_truthy((
+                al_truthy(cseCt)
+                  ? (
+                    al_bool((xaListLen(loFa) === 1n)) &&
+                    (al_eq(xaAirVOpTag(head(loFa)), sym("var")) && al_equal(xaAirVOpArg1(head(loFa)), ct0))
+                  )
+                  : al_bool((loFa === null))
+              )))
               ? (bmap.get(nth(1n, nth(1n, lota))) ?? null)
               : null
           );
@@ -2358,9 +2402,14 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
               al_equal(xaAirVOpArg1(nth(0n, hita)), chi) &&
               (nth(2n, nth(1n, hita)) === null) &&
               al_equal(bj_nm, nth(1n, nth(2n, lota))) &&
-              (xaListLen(hiFa) === 1n) &&
-              al_eq(xaAirVOpTag(head(hiFa)), sym("var")) &&
-              al_equal(xaAirVOpArg1(head(hiFa)), ct0) &&
+              al_truthy((
+                al_truthy(cseCt)
+                  ? (
+                    al_bool((xaListLen(hiFa) === 1n)) &&
+                    (al_eq(xaAirVOpTag(head(hiFa)), sym("var")) && al_equal(xaAirVOpArg1(head(hiFa)), ct0))
+                  )
+                  : al_bool((hiFa === null))
+              )) &&
               al_truthy(xaBeWasmGdAdtSlowOkP(
                 (bmap.get(nth(1n, nth(2n, tta))) ?? null),
                 (bmap.get(bj_nm) ?? null),

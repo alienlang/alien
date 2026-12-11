@@ -3158,7 +3158,13 @@ export function xaInferTypesModChkSubset(mod: unknown, chkNames: unknown): unkno
                       ? strictP
                       : al_or(
                         xaSbHasP(" ?has_gen", st0),
-                        () => al_or(xaSbHasP(" ?has_ho", st0), () => xaSbHasP(" ?has_ho_strong", st0))
+                        () => al_or(
+                          xaSbHasP(" ?has_ho", st0),
+                          () => al_or(
+                            xaSbHasP(" ?has_ho_strong", st0),
+                            () => (al_truthy(xaNteNeededP(st0)) ? al_bool((xaSbHasP(" ?nt_erased", st0) === null)) : null)
+                          )
+                        )
                       )
                   ))
                     ? (al_bool((st0 === null)) || al_bool((xaSbHasP(" ?o2_transformed", st0) === null)))

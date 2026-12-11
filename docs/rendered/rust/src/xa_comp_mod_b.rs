@@ -2895,13 +2895,13 @@ fn xa_umac_decl_cand_p(s: Val, n: i64) -> bool {
     }
 }
 
-/// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+/// Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
 // local
-fn xa_umac_ps_sym(x: Val, in_q: Val, fl: i64) -> i64 {
+fn xa_umac_ps_sym(x: Val, fl: i64) -> i64 {
     let s = x.to_string();
     let n = s.len();
     if ((n >= 2) && (al_at(s, 0) == 95) && (al_at(s, 1) == 95)) {
-        let fl1 = (if al_truthy(&(in_q)) { fl } else { (fl | 2) });
+        let fl1 = (fl | 2);
         if ((n >= 7) &&
             (al_at(s, 4) == 95) &&
             al_truthy(&({
@@ -2919,24 +2919,20 @@ fn xa_umac_ps_sym(x: Val, in_q: Val, fl: i64) -> i64 {
 }
 
 /// Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-/// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
-/// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
-/// atoms from masking subsequent elements.
+/// (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
+/// heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
 // local
-fn xa_umac_ps_walk(x: Val, in_q: Val, is_hd: Val, stk: Val, fl: i64) -> i64 {
+fn xa_umac_ps_walk(x: Val, is_hd: Val, stk: Val, fl: i64) -> i64 {
     if pairp(x) {
         let hd = head(x);
         let tl = tail(x);
-        if (al_truthy(&(is_hd)) && (!al_truthy(&(in_q))) && al_eq(hd, sym("quote"))) {
-            xa_umac_ps_walk(tl, true, None, stk, fl)
-        } else if pairp(hd) {
+        if pairp(hd) {
             let hd0 = head(hd);
-            let is_q = ((!al_truthy(&(in_q))) && al_eq(hd0, sym("quote")));
-            let fl1 = if ((!al_truthy(&(in_q))) && (!al_truthy(&(is_q))) && symbolp(hd0) && (!hd0.is_none())) {
+            let fl1 = if (symbolp(hd0) && (!hd0.is_none())) {
                 {
                     let s = hd0.to_string();
                     let n = s.len();
-                    let fl0 = xa_umac_ps_sym(hd0, None, fl);
+                    let fl0 = xa_umac_ps_sym(hd0, fl);
                     if al_truthy(&(xa_umac_decl_cand_p(s, n))) {
                         (fl0 | 4)
                     } else {
@@ -2946,44 +2942,38 @@ fn xa_umac_ps_walk(x: Val, in_q: Val, is_hd: Val, stk: Val, fl: i64) -> i64 {
             } else {
                 fl
             };
-            if al_truthy(&(is_q)) {
-                xa_umac_ps_walk(tail(hd), true, None, (if tl.is_none() { stk } else { cons(vec![tl, None, None], stk) }), fl1)
-            } else {
-                xa_umac_ps_walk((if ((!al_truthy(&(in_q))) && symbolp(hd0)) { tail(hd) } else { hd }), in_q, (!((!al_truthy(&(in_q))) && symbolp(hd0))), (if tl.is_none() { stk } else { cons(vec![tl, in_q, None], stk) }), fl1)
-            }
+            xa_umac_ps_walk((if symbolp(hd0) { tail(hd) } else { hd }), (!symbolp(hd0)), (if tl.is_none() { stk } else { cons(cons(tl, None), stk) }), fl1)
         } else if (symbolp(hd) && (!hd.is_none())) {
-            let fl0 = xa_umac_ps_sym(hd, in_q, fl);
-            let fl1 = if (al_truthy(&(is_hd)) &&
-                    (!al_truthy(&(in_q))) &&
-                    al_truthy(&(xa_umac_decl_cand_p(hd.to_string(), hd.to_string().len())))) {
+            let fl0 = xa_umac_ps_sym(hd, fl);
+            let fl1 = if (al_truthy(&(is_hd)) && al_truthy(&(xa_umac_decl_cand_p(hd.to_string(), hd.to_string().len())))) {
                 (fl0 | 4)
             } else {
                 fl0
             };
-            xa_umac_ps_walk(tl, in_q, None, stk, fl1)
+            xa_umac_ps_walk(tl, None, stk, fl1)
         } else if vecp(hd) {
-            xa_umac_ps_walk(tl, in_q, None, xa_umac_push_vec_q(hd, 0, hd.len(), in_q, stk), (fl | 1))
+            xa_umac_ps_walk(tl, None, xa_umac_push_vec_q(hd, 0, hd.len(), stk), (fl | 1))
         } else if f64p(hd) {
-            xa_umac_ps_walk(tl, in_q, None, stk, (fl | 1))
+            xa_umac_ps_walk(tl, None, stk, (fl | 1))
         } else {
-            xa_umac_ps_walk(tl, in_q, None, stk, fl)
+            xa_umac_ps_walk(tl, None, stk, fl)
         }
     } else if (symbolp(x) && (!x.is_none())) {
-        let fl1 = xa_umac_ps_sym(x, in_q, fl);
+        let fl1 = xa_umac_ps_sym(x, fl);
         if stk.is_none() {
             fl1
         } else {
             let it = head(stk);
-            xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
+            xa_umac_ps_walk(head(it), tail(it), tail(stk), fl1)
         }
     } else if vecp(x) {
-        let s1 = xa_umac_push_vec_q(x, 0, x.len(), in_q, stk);
+        let s1 = xa_umac_push_vec_q(x, 0, x.len(), stk);
         let fl1 = (fl | 1);
         if s1.is_none() {
             fl1
         } else {
             let it = head(s1);
-            xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(s1), fl1)
+            xa_umac_ps_walk(head(it), tail(it), tail(s1), fl1)
         }
     } else if f64p(x) {
         let fl1 = (fl | 1);
@@ -2991,23 +2981,23 @@ fn xa_umac_ps_walk(x: Val, in_q: Val, is_hd: Val, stk: Val, fl: i64) -> i64 {
             fl1
         } else {
             let it = head(stk);
-            xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
+            xa_umac_ps_walk(head(it), tail(it), tail(stk), fl1)
         }
     } else if stk.is_none() {
         fl
     } else {
         let it = head(stk);
-        xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl)
+        xa_umac_ps_walk(head(it), tail(it), tail(stk), fl)
     }
 }
 
-/// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+/// Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
 // local
-fn xa_umac_push_vec_q(v: Val, i: i64, n: i64, in_q: Val, stk: Val) -> Val {
+fn xa_umac_push_vec_q(v: Val, i: i64, n: i64, stk: Val) -> Val {
     if (i >= n) {
         stk
     } else {
-        xa_umac_push_vec_q(v, al_wrap((i + 1)), n, in_q, cons(vec![al_at(v, i), in_q, true], stk))
+        xa_umac_push_vec_q(v, al_wrap((i + 1)), n, cons(cons(al_at(v, i), true), stk))
     }
 }
 
@@ -3015,7 +3005,7 @@ fn xa_umac_push_vec_q(v: Val, i: i64, n: i64, in_q: Val, stk: Val) -> Val {
 // local
 fn xa_umac_prescan_top_stk(forms: Val, in_mod: Val, stk: Val, fl: i64) -> i64 {
     if (!pairp(forms)) {
-        let fl1 = (if forms.is_none() { fl } else { xa_umac_ps_walk(forms, None, true, None, fl) });
+        let fl1 = (if forms.is_none() { fl } else { xa_umac_ps_walk(forms, true, None, fl) });
         if stk.is_none() {
             fl1
         } else {
@@ -3028,10 +3018,8 @@ fn xa_umac_prescan_top_stk(forms: Val, in_mod: Val, stk: Val, fl: i64) -> i64 {
             let hd = head(f);
             let s = hd.to_string();
             let n = s.len();
-            let fl0 = xa_umac_ps_sym(hd, None, fl);
-            if al_eq(hd, sym("quote")) {
-                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), true, None, None, fl0))
-            } else if ((n == 6) &&
+            let fl0 = xa_umac_ps_sym(hd, fl);
+            if ((n == 6) &&
                 al_truthy(&({
                     let c0 = al_at(s, 0);
                     ((c0 == 109) || (c0 == 77))
@@ -3039,9 +3027,9 @@ fn xa_umac_prescan_top_stk(forms: Val, in_mod: Val, stk: Val, fl: i64) -> i64 {
                 (string_downcase(s) == "module")) {
                 let fl1 = (if al_truthy(&(in_mod)) { (fl0 | 12) } else { (fl0 | 8) });
                 if ((!al_truthy(&(in_mod))) && pairp(tail(f))) {
-                    xa_umac_prescan_top_stk(tail(tail(f)), true, cons(cons(rem, None), stk), xa_umac_ps_walk(head(tail(f)), None, true, None, fl1))
+                    xa_umac_prescan_top_stk(tail(tail(f)), true, cons(cons(rem, None), stk), xa_umac_ps_walk(head(tail(f)), true, None, fl1))
                 } else {
-                    xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
+                    xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, fl1))
                 }
             } else if ((n == 6) &&
                 al_truthy(&({
@@ -3049,16 +3037,16 @@ fn xa_umac_prescan_top_stk(forms: Val, in_mod: Val, stk: Val, fl: i64) -> i64 {
                     ((c0 == 105) || (c0 == 73))
                 })) &&
                 (string_downcase(s) == "import")) {
-                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, (fl0 | 8)))
+                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, (fl0 | 8)))
             } else if al_truthy(&(xa_umac_decl_cand_p(s, n))) {
                 let low = string_downcase(s);
                 let fl1 = (if al_truthy(&(xa_nt_head_any_p(low))) { (fl0 | 16) } else { fl0 });
-                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
+                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, fl1))
             } else {
-                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl0))
+                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, fl0))
             }
         } else {
-            xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(f, None, true, None, fl))
+            xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(f, true, None, fl))
         }
     }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 107 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1888,7 +1888,7 @@ function xaFevTchkUargsP(atys, ptys) {
   }
 }
 
-/** Join two branch static types conservatively. */
+/** Join two branch static types conservatively, preserving `"lam-p"` polymorphism taint as `"unk"` when mixed. */
 // local
 function xaFevTyJoin(t1, t2) {
   if (al_equal(t1, "bot")) {
@@ -1897,7 +1897,7 @@ function xaFevTyJoin(t1, t2) {
     return t1;
   } else if (al_equal(t1, t2)) {
     return t1;
-  } else if ((al_equal(t1, "unk") || al_equal(t2, "unk"))) {
+  } else if ((al_equal(t1, "unk") || al_equal(t2, "unk") || al_equal(t1, "lam-p") || al_equal(t2, "lam-p"))) {
     return "unk";
   } else if (((al_equal(t1, "pair") || al_equal(t1, "list") || (pairp(t1) && al_eq(head(t1), sym("list-of")))) &&
     (al_equal(t2, "pair") || al_equal(t2, "list") || (pairp(t2) && al_eq(head(t2), sym("list-of")))))) {
@@ -1944,6 +1944,50 @@ function xaFevTchkAllP(atys, exp) {
     return true;
   } else if (al_truthy(xaFevTyCompatP(head(atys), exp))) {
     return xaFevTchkAllP(tail(atys), exp);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Static result type for list/pair accessors (`car`/`cdr`/`caar`/`cadr`/`cdar`/`cddr`) preserving `(list T)` element types
+ * and tainting unannotated lambda parameters (`"lam-p"`) as `"unk"` so polymorphic dead-branch mismatches fall back.
+ */
+// local
+function xaFevBiListAcc(hn, ty) {
+  if (al_equal(ty, "lam-p")) {
+    return "unk";
+  } else if (al_equal(ty, "unk")) {
+    return "unk";
+  } else if ((pairp(ty) && al_eq(head(ty), sym("list-of")))) {
+    const el = tail(ty);
+    if ((al_equal(hn, "car") || al_equal(hn, "cadr"))) {
+      return el;
+    } else if ((al_equal(hn, "cdr") || al_equal(hn, "cddr"))) {
+      return ty;
+    } else if (al_equal(hn, "caar")) {
+      if ((pairp(el) && al_eq(head(el), sym("list-of")))) {
+        return tail(el);
+      } else if ((al_equal(el, "any") || al_equal(el, "list") || al_equal(el, "pair") || al_equal(el, "bot"))) {
+        return "any";
+      } else {
+        return null;
+      }
+    } else {
+      if ((pairp(el) && al_eq(head(el), sym("list-of")))) {
+        return el;
+      } else if ((al_equal(el, "any") || al_equal(el, "list") || al_equal(el, "pair") || al_equal(el, "bot"))) {
+        return "any";
+      } else {
+        return null;
+      }
+    }
+  } else if ((al_equal(ty, "any") ||
+    al_equal(ty, "list") ||
+    al_equal(ty, "pair") ||
+    al_equal(ty, "nil") ||
+    al_equal(ty, "bot"))) {
+    return "any";
   } else {
     return null;
   }
@@ -1998,9 +2042,12 @@ function xaFevBiTchk(hn, atys) {
     }
   } else if (al_equal(hn, "at")) {
     if (((!al_truthy(xaFevFnTyP(head(atys)))) && al_truthy(xaFevTyCompatP(nth(1n, atys), "i64")))) {
-      if (al_equal(head(atys), "str")) {
+      const a0 = head(atys);
+      if (al_equal(a0, "str")) {
         return "i64";
-      } else if (al_equal(head(atys), "unk")) {
+      } else if ((pairp(a0) && al_eq(head(a0), sym("list-of")))) {
+        return tail(a0);
+      } else if ((al_equal(a0, "unk") || al_equal(a0, "lam-p"))) {
         return "unk";
       } else {
         return "any";
@@ -2065,10 +2112,19 @@ function xaFevBiTchk(hn, atys) {
     return "bool";
   } else if (al_equal(hn, "nth")) {
     if (al_truthy(xaFevTyCompatP(head(atys), "i64"))) {
-      return "any";
+      const a1 = nth(1n, atys);
+      if ((pairp(a1) && al_eq(head(a1), sym("list-of")))) {
+        return tail(a1);
+      } else if ((al_equal(a1, "unk") || al_equal(a1, "lam-p"))) {
+        return "unk";
+      } else {
+        return "any";
+      }
     } else {
       return null;
     }
+  } else if (al_truthy(xaStrIn(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr"))) {
+    return xaFevBiListAcc(hn, head(atys));
   } else if (al_equal(hn, "__xam_mg")) {
     if (al_truthy(xaFevTchkArgsP(atys, ["i64", "str"]))) {
       return "sym";
@@ -2087,7 +2143,14 @@ function xaFevBiTchk(hn, atys) {
     } else {
       return null;
     }
-  } else if (al_truthy(xaStrIn(hn, "list", "reverse"))) {
+  } else if (al_equal(hn, "reverse")) {
+    const a0 = head(atys);
+    if ((pairp(a0) && al_eq(head(a0), sym("list-of")))) {
+      return a0;
+    } else {
+      return "list";
+    }
+  } else if (al_equal(hn, "list")) {
     return "list";
   } else if (al_equal(hn, "cons")) {
     return "pair";
@@ -2184,7 +2247,8 @@ function xaFevTchkEv(e, tenv, fnMap, req, kstk) {
           return xaFevTchkList(args, tenv, fnMap, cons([13n, "any", req], kstk));
         }
       } else if ((pairp(tv) && al_eq(head(tv), sym("fn")) && (head(tail(tv)) === xaFevPlen(args, 0n)))) {
-        const rt = tail(tail(tv));
+        const rt0 = tail(tail(tv));
+        const rt = (al_equal(rt0, "lam-p") ? "unk" : rt0);
         if ((args === null)) {
           return xaFevTchkCo(rt, fnMap, req, kstk);
         } else {

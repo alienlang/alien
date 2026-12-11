@@ -2294,7 +2294,10 @@ fun xaAirOptHCfoldInsts(insts: Any?, i: Any?, n: Any?, cvalM: Any?, cb1M: Any?, 
             }
             (opstr == "h.refine" && stringp(d0) && pairp(args)) -> {
                 val cv = xaAirOptHResolveCval(args.first, cvalM)
-                if (pairp(cv) && cv.first == "fix" && attrs == null) {
+                if (pairp(cv) &&
+                    cv.first == "fix" &&
+                    attrs == null &&
+                    xaAirOptHRefinePrefixOkP(insts, i + 1L, n, (cvalM + (d0 to cv))) != null) {
                     return xaAirOptHCfoldInsts(
                         insts,
                         i + 1L,
@@ -3044,7 +3047,19 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
             (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != null) &&
                 nb >= 2L &&
                 nrets <= 4L &&
-                if (compactP != null) nb <= 3L else if (pureP != null) nb <= (if (nrets > 1L) 12L else 360L) else nb <= (if (nrets > 1L) 28L else 36L)) -> {
+                run {
+                    when {
+                        compactP != null -> {
+                            nb <= 3L
+                        }
+                        pureP != null -> {
+                            nb <= (if (nrets > 1L) 12L else 360L)
+                        }
+                        else -> {
+                            nb <= (if (nrets > 1L) 28L else 36L)
+                        }
+                    }
+                } != null) -> {
                 val blk0 = blocks[0]
                 val blkidx = xaAirFnBlkidx(fn)
                 return (xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
