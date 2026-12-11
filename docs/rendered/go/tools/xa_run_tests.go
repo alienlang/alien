@@ -1952,6 +1952,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_mod_m4b.aln",
 		"src/xa_comp_mod_m4b_b.aln",
 		"src/xa_comp_mod_obj.aln",
+		"src/xa_comp_mod_freestanding.aln",
 		"src/xa_comp_modscope.aln",
 		"src/xa_comp_word.aln",
 		"src/xa_comp_aead_x64.aln",
@@ -3239,6 +3240,22 @@ func xrtMtMlJobs(cfg any) any {
 			wd,
 			180,
 		),
+		xrtCmdJob(
+			"alien-s-freestanding-core",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
+		xrtCmdJob(
+			"alien-s-freestanding-e2e",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
 	}
 }
 
@@ -3451,6 +3468,14 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 				wd,
 				nil,
+			),
+			xrtCmdJob(
+				"alien-s-lean-extract",
+				"",
+				xrtAlnScript(repo, "tests/run_alien_s_lean_extract_test.aln", nil),
+				envS,
+				wd,
+				180,
 			),
 			xrtMkJob(
 				alSym("temp-cmd"),
@@ -4835,7 +4860,7 @@ func xrtCmdExamples(cfg any, jobs any) any {
 	}
 }
 
-// Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+// Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary.
 // !caps: (!io !fs !exec !try)
 func xrtCmdVerify(cfg any) any {
 	drc := xrtEnsureDeps(cfg)
@@ -4848,8 +4873,34 @@ func xrtCmdVerify(cfg any) any {
 			"",
 			[]any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), nil, nil},
 		)
-		st := xrtRunSerialStep(xrtNewState(nil), job)
-		return alHead(xrtSummary(st))
+		st1 := xrtRunSerialStep(xrtNewState(nil), job)
+		asJob := xrtMkJob(
+			alSym("verify-cmd"),
+			"verify-alien-s-extract",
+			"",
+			[]any{
+				alGet(cfg, "repo"),
+				alGet(cfg, "need-cd"),
+				alGet(cfg, "script-path"),
+				[]any{"--alien-s-extract"},
+				nil,
+			},
+		)
+		st2 := func() any {
+			if (sh.findLean() == nil) {
+				return xrtRecordStep(
+					st1,
+					"verify-alien-s-extract",
+					"",
+					0,
+					"[SKIP] verify-alien-s-extract: lean not found\n",
+					"",
+				)
+			} else {
+				return xrtRunSerialStep(st1, asJob)
+			}
+		}()
+		return alHead(xrtSummary(st2))
 	}
 }
 
@@ -4885,8 +4936,34 @@ func xrtCmdAll(cfg any, jobs any) any {
 				},
 			)
 			st3 := xrtRunSerialStep(st2, vjob)
+			asJob := xrtMkJob(
+				alSym("verify-cmd"),
+				"verify-alien-s-extract",
+				"",
+				[]any{
+					alGet(cfg, "repo"),
+					alGet(cfg, "need-cd"),
+					alGet(cfg, "script-path"),
+					[]any{"--alien-s-extract"},
+					nil,
+				},
+			)
+			st4 := func() any {
+				if (sh.findLean() == nil) {
+					return xrtRecordStep(
+						st3,
+						"verify-alien-s-extract",
+						"",
+						0,
+						"[SKIP] verify-alien-s-extract: lean not found\n",
+						"",
+					)
+				} else {
+					return xrtRunSerialStep(st3, asJob)
+				}
+			}()
 			sh.rmRf(vdir)
-			return alHead(xrtSummary(st3))
+			return alHead(xrtSummary(st4))
 		}
 	}
 }

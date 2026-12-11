@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -79,9 +79,29 @@ export function xavMakeRtTablesImage(): readonly unknown[] {
   return append(xavMakeRtTables(), [new Map(), null, true]);
 }
 
-/** Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7). */
+/** Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7 strictly `t`). */
 export function xavRtImageFpxP(rtTbls: unknown): boolean {
-  return al_bool((!(xavRtTbl(rtTbls, 7n, null) === null)));
+  return al_eq(xavRtTbl(rtTbls, 7n, null), true);
+}
+
+/** Return true when `rt-tbls` carries the `--allow-priv-isa` marker symbol for narrow Typed Alien-S `l.isa` MIR ops. */
+export function xavRtAllowPrivIsaP(rtTbls: unknown): boolean {
+  if (pairp(rtTbls)) {
+    return xavListFold(
+      ((acc: boolean, x: any): boolean => {
+        return (al_truthy(acc) ? acc : al_eq(x, sym("allow-priv-isa")));
+      }),
+      null,
+      rtTbls
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Return `rt-tbls` marked to permit the narrow Typed Alien-S `l.isa` MIR matrix under `--strict-unpriv`. */
+export function xavRtWithAllowPrivIsa(rtTbls: readonly unknown[]): readonly unknown[] {
+  return append(rtTbls, [sym("allow-priv-isa")]);
 }
 
 /** Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests. */

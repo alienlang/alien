@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 15 fns, 0 structs | 7 effectful]
-# effects: sys-exec=3
+# [Alien pure view (python) | 27 fns, 0 structs | 13 effectful]
+# effects: sys-exec=5
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -80,29 +80,34 @@ def xal_st_cpus() -> int:
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     t0 = sys_time_ns()
-    lean_bin = xal_resolve_lean(al_map_get_or(opts, "lean", None))
-    cpus = (1 if (lean_bin is None) else xal_st_cpus())
-    cap = (16 if (cpus >= 48) else 8)
-    njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)))
-    threads = xal_min2(3, al_wrap((xal_min2(24, cpus) // njobs)))
-    pre_ok = (
-        (xal_st_mv_boxing() if al_truthy(xal_st_t18c_lean_erasure()) else None)
-        if al_truthy(xal_st_prelude_opaque())
-        else None
-    )
-    res = (
-        xal_run_self_test_suites(lean_bin, tmp_dir, njobs, threads)
-        if al_truthy(pre_ok)
-        else cons(None, 0)
-    )
-    all_ok = head(res)
-    skips = tail(res)
-    ms = xal_format_ms((sys_time_ns() - t0))
-    print(("SELF-TEST " + ("FAILED" if (not al_truthy(all_ok)) else (("PASSED WITH " + str(skips) + " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)") if (skips > 0) else "ALL PASSED")) + " in " + ms + " ms"))
-    if al_truthy(all_ok):
-        return 0
+    explicit = al_map_get_or(opts, "lean", None)
+    lean_bin = xal_resolve_lean(explicit)
+    if ((not (explicit is None)) and (lean_bin is None)):
+        return xal_err(("explicit --lean binary not found or not executable: " + str(explicit)))
     else:
-        return 1
+        cpus = (1 if (lean_bin is None) else xal_st_cpus())
+        cap = (16 if (cpus >= 48) else 8)
+        njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)))
+        threads = xal_min2(3, al_wrap((xal_min2(24, cpus) // njobs)))
+        pre_ok = (
+            (xal_st_mv_boxing() if al_truthy(xal_st_t18c_lean_erasure()) else None)
+            if al_truthy(xal_st_prelude_opaque())
+            else None
+        )
+        res = (
+            xal_run_self_test_suites(lean_bin, tmp_dir, njobs, threads)
+            if al_truthy(pre_ok)
+            else cons(None, 0)
+        )
+        as_res = (xal_st_run_alien_s(lean_bin, tmp_dir) if al_truthy(pre_ok) else cons(None, 0))
+        all_ok = (head(as_res) if al_truthy(head(res)) else None)
+        skips = al_wrap((tail(res) + tail(as_res)))
+        ms = xal_format_ms((sys_time_ns() - t0))
+        print(("SELF-TEST " + ("FAILED" if (not al_truthy(all_ok)) else (("PASSED WITH " + str(skips) + " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)") if (skips > 0) else "ALL PASSED")) + " in " + ms + " ms"))
+        if al_truthy(all_ok):
+            return 0
+        else:
+            return 1
 
 # Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.
 # !caps: (!io !fs !exec !actors !try)
@@ -133,20 +138,30 @@ def xal_run_self_test(opts):
 # Prints the `alien-lean` CLI usage summary and flags to stdout and returns exit code 0.
 # !caps: !io
 def xal_print_help():
-    print("Alien -> Lean 4 Mechanized Pure AST Extractor")
+    print("Alien -> Lean 4 Mechanized Pure AST & Typed Alien-S Extractor")
     print("")
     print("Usage: alien-lean [options]")
-    print("  --file <in.aln>      Input pure Alien source file to translate")
-    print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
-    print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
-    print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
-    print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
-    print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
-    print("  --lean <path>        Explicit lean4 binary path for --self-test")
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
-    print("  --stats              Print LEAN stats line")
-    print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
-    print("  --help, -h           Show this help message")
+    print("  --file <in.aln>                  Input source file to translate")
+    print("  --out <out.lean>                 Output Lean 4 file path (default: stdout)")
+    print("  --module <Name>                  Lean 4 namespace name (default: AlienExtracted / AlienSExtracted)")
+    print("  --roots <a,b,...>                Extract only these definitions and their callees")
+    print("  --emit-prelude                   Emit standalone shared prelude module")
+    print("  --import-prelude                 Import shared prelude instead of inlining it")
+    print("  --alien-s                        Extract Typed Alien-S (freestanding / runtime leaves)")
+    print("  --source <path[:defs]>           Repeatable Typed Alien-S source file or quoted-def spec")
+    print("  --quoted-def <d1,d2,...>         Repeatable quoted-def list for --alien-s --file")
+    print("  --standalone-leaves              Runtime-leaf mode (no struct-layout/call-leaf, >6 ABI words)")
+    print("  --prelude-module <Mod>           Custom prelude module name (requires --alien-s --import-prelude)")
+    print("  --mmio-model <trace|ram>         MMIO model for --alien-s (default: trace)")
+    print("  --isa-oracle <x86-64|aarch64>    Enable privileged ISA oracle for --alien-s")
+    print("  --model-unchecked-as-checked     Opt-in modeling of at-unchecked as checked Slice.load 1")
+    print("  --check                          Compare generated output byte-for-byte with existing --out")
+    print("  --verify-lean                    Verify emitted Lean 4 with lean -DwarningAsError=true")
+    print("  --lean <path>                    Explicit lean4 binary path for --self-test / --verify-lean")
+    print("  --jobs <N>                       Requested Lean workers for --self-test (1..16)")
+    print("  --stats                          Print stats line")
+    print("  --self-test                      Extract suite & verify live with Lean 4 kernel (0 sorry)")
+    print("  --help, -h                       Show this help message")
     return 0
 
 # Default to a wide-host worker request; execution applies the affinity and thread caps.
@@ -159,6 +174,15 @@ def xal_take_str(flag: str, rest: XalStrlist, opts: dict[str, Any], key: str) ->
         return cons(None, ("missing value for " + flag))
     else:
         return xal_parse_args_loop(tail(rest), map_put(opts, key, head(rest)))
+
+# Consumes a repeatable string argument and appends it to list `key` in `opts`.
+# local
+def xal_take_list(flag: str, rest: XalStrlist, opts: dict[str, Any], key: str) -> XalRespair:
+    if (rest is None):
+        return cons(None, ("missing value for " + flag))
+    else:
+        cur = al_map_get_or(opts, key, None)
+        return xal_parse_args_loop(tail(rest), map_put(opts, key, xal_append_fast(cur, [head(rest)])))
 
 # Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
 def xal_parse_jobs_str(s: str):
@@ -197,13 +221,36 @@ def xal_parse_args_loop(args: XalStrlist, opts: dict[str, Any]) -> XalRespair:
         elif al_equal(a, "--out"):
             return xal_take_str(a, rest, opts, "out")
         elif al_equal(a, "--module"):
-            return xal_take_str(a, rest, opts, "module")
+            if (rest is None):
+                return cons(None, "missing value for --module")
+            else:
+                return xal_parse_args_loop(tail(rest), map_put(map_put(opts, "module", head(rest)), "module-set", True))
         elif al_equal(a, "--roots"):
             return xal_take_str(a, rest, opts, "roots")
         elif al_equal(a, "--emit-prelude"):
             return xal_parse_args_loop(rest, map_put(opts, "emit-prelude", True))
         elif al_equal(a, "--import-prelude"):
             return xal_parse_args_loop(rest, map_put(opts, "import-prelude", True))
+        elif al_equal(a, "--alien-s"):
+            return xal_parse_args_loop(rest, map_put(opts, "alien-s", True))
+        elif al_equal(a, "--source"):
+            return xal_take_list(a, rest, opts, "sources")
+        elif al_equal(a, "--quoted-def"):
+            return xal_take_list(a, rest, opts, "quoted-defs")
+        elif al_equal(a, "--standalone-leaves"):
+            return xal_parse_args_loop(rest, map_put(opts, "standalone-leaves", True))
+        elif al_equal(a, "--prelude-module"):
+            return xal_take_str(a, rest, opts, "prelude-module")
+        elif al_equal(a, "--mmio-model"):
+            return xal_take_str(a, rest, opts, "mmio-model")
+        elif al_equal(a, "--isa-oracle"):
+            return xal_take_str(a, rest, opts, "isa-oracle")
+        elif al_equal(a, "--model-unchecked-as-checked"):
+            return xal_parse_args_loop(rest, map_put(opts, "model-unchecked", True))
+        elif al_equal(a, "--check"):
+            return xal_parse_args_loop(rest, map_put(opts, "check", True))
+        elif al_equal(a, "--verify-lean"):
+            return xal_parse_args_loop(rest, map_put(opts, "verify-lean", True))
         elif al_equal(a, "--lean"):
             return xal_take_str(a, rest, opts, "lean")
         elif al_equal(a, "--jobs"):
@@ -221,7 +268,7 @@ def xal_parse_args_loop(args: XalStrlist, opts: dict[str, Any]) -> XalRespair:
 def xal_format_stats(dcnt, pure_ok, lcnt, ms):
     return ("LEAN defuns=" + str(dcnt) + " pure_ok=" + ("t" if al_truthy(pure_ok) else "nil") + " lean_lines=" + str(lcnt) + " ms=" + str(ms))
 
-# Splits a `--roots` value at commas, dropping empty segments.
+# Splits a comma-separated CLI value into non-empty tokens.
 # local
 def xal_split_commas(s: str, i: int, start: int, acc: list[str]) -> list[str]:
     if al_num_eq(i, al_len(s)):
@@ -230,6 +277,284 @@ def xal_split_commas(s: str, i: int, start: int, acc: list[str]) -> list[str]:
         return xal_split_commas(s, al_wrap((i + 1)), al_wrap((i + 1)), (cons(al_sub(s, start, i), acc) if (i > start) else acc))
     else:
         return xal_split_commas(s, al_wrap((i + 1)), start, acc)
+
+# Flattens repeatable `--quoted-def <d1,d2,...>` entries into an ordered list of names, failing on empty entries.
+# local
+def xal_as_flatten_qdefs(raws: list[str], acc: list[str]) -> XalRespair:
+    if (raws is None):
+        return cons(True, acc)
+    else:
+        parts = xal_split_commas(head(raws), 0, 0, None)
+        if (parts is None):
+            return cons(None, "--quoted-def requires at least one definition name")
+        else:
+            return xal_as_flatten_qdefs(tail(raws), xal_append_fast(acc, parts))
+
+# Finds the last occurrence of byte `b` in string `s`, or `-1` if absent.
+# local
+def xal_as_rfind_byte(s: str, i: int, b: int) -> int:
+    if (i < 0):
+        return -1
+    elif al_num_eq(al_at(s, i), b):
+        return i
+    else:
+        return xal_as_rfind_byte(s, al_wrap((i - 1)), b)
+
+# Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+# local
+def xal_as_parse_source_spec(spec: str) -> XalRespair:
+    col = xal_as_rfind_byte(spec, al_wrap((al_len(spec) - 1)), 58)
+    if (col < 0):
+        if al_num_eq(al_len(spec), 0):
+            return cons(None, "empty --source path")
+        else:
+            return cons(True, cons(spec, None))
+    else:
+        p = al_sub(spec, 0, col)
+        ds = xal_split_commas(al_sub(spec, al_wrap((col + 1)), al_len(spec)), 0, 0, None)
+        if al_num_eq(al_len(p), 0):
+            return cons(None, ("empty path in --source " + spec))
+        elif (ds is None):
+            return cons(None, ("empty quoted-def list in --source " + spec))
+        else:
+            return cons(True, cons(p, ds))
+
+# Returns directory prefix of `path` (`"."` when `path` has no `/`).
+# local
+def xal_as_dirname(path: str) -> str:
+    sl = xal_as_rfind_byte(path, al_wrap((al_len(path) - 1)), 47)
+    if (sl < 0):
+        return "."
+    elif al_num_eq(sl, 0):
+        return "/"
+    else:
+        return al_sub(path, 0, sl)
+
+# Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
+# local
+# !caps: !fs-ro
+def xal_as_load_one_source(path: str, qdefs: list[str], standalone_p: bool) -> XalRespair:
+    if (not al_truthy(xal_regular_file_p(path))):
+        return cons(None, ("input file not found: " + path))
+    else:
+        pr = try_parse_lisp(read_file(path))
+        if (not al_eq(al_at(pr, 0), sym("ok"))):
+            return cons(None, ("parse error in " + path + ": " + str(al_at(pr, 1))))
+        elif (qdefs is None):
+            return cons(True, al_at(pr, 1))
+        else:
+            return xal_as_extract_quoted_defs(al_at(pr, 1), qdefs, standalone_p)
+
+# Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+# local
+# !caps: !fs-ro
+def xal_as_load_sources(specs: list[str], standalone_p: bool, acc: list[Any]) -> XalRespair:
+    if (specs is None):
+        return cons(True, acc)
+    else:
+        return xal_let_ok(
+            sp(xal_as_parse_source_spec(head(specs)))(fs(xal_as_load_one_source(head(sp), tail(sp), standalone_p))),
+            xal_as_load_sources(tail(specs), standalone_p, xal_append_fast(acc, fs))
+        )
+
+# Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
+# local
+# !caps: (!fs !exec)
+def xal_as_verify_in_tmp(lean_bin: str, tmp_dir: str, mod_name: str, src: str, import_pre: bool, pre_mod: str, out_path: str | None) -> XalRespair:
+    pre_ok = (
+        cons(True, True)
+        if (not al_truthy(import_pre))
+        else (
+            lambda pre_lean:
+                (
+                    lambda pre_olean:
+                        (
+                            lambda pre_src:
+                                (
+                                    pre_src
+                                    if (head(pre_src) is None)
+                                    else (
+                                        lambda _w:
+                                            (
+                                                lambda ex:
+                                                    (
+                                                        cons(True, True)
+                                                        if (al_num_eq(nth(0, ex), 0) and al_truthy(xal_regular_file_p(pre_olean)))
+                                                        else cons(None, ("prelude verification failed (rc=" + str(nth(0, ex)) + "): " + nth(1, ex) + nth(2, ex)))
+                                                    )
+                                            )(xal_as_run_lean_strict(lean_bin, tmp_dir, pre_lean, None, pre_olean))
+                                    )(write_file(pre_lean, tail(pre_src)))
+                                )
+                        )((
+                                cons(True, xal_as_emit_prelude_standalone("AlienSModel"))
+                                if al_equal(pre_mod, "AlienSModel")
+                                else (
+                                    lambda dir:
+                                        (
+                                            lambda cand:
+                                                (
+                                                    cons(True, read_file(cand))
+                                                    if al_truthy(xal_regular_file_p(cand))
+                                                    else cons(None, ("--verify-lean: custom prelude not found at " + cand))
+                                                )
+                                        )((dir + "/" + pre_mod + ".lean"))
+                                )(("." if (out_path is None) else xal_as_dirname(out_path)))
+                            ))
+                )((tmp_dir + "/" + pre_mod + ".olean"))
+        )((tmp_dir + "/" + pre_mod + ".lean"))
+    )
+    if (head(pre_ok) is None):
+        return pre_ok
+    else:
+        target = (tmp_dir + "/" + mod_name + ".lean")
+        _wt = write_file(target, src)
+        ex = xal_as_run_lean_strict(lean_bin, tmp_dir, target, import_pre, None)
+        rc = nth(0, ex)
+        out = nth(1, ex)
+        err = nth(2, ex)
+        if (not al_num_eq(rc, 0)):
+            return cons(None, ("Lean verification failed (rc=" + str(rc) + "):\n" + out + err))
+        elif (not al_truthy(xal_st_no_sorry_ax_p(out, err))):
+            return cons(None, "Lean verification failed: sorryAx detected")
+        else:
+            return cons(True, True)
+
+# Allocates a private `0700` temp directory, runs strict Lean 4 verification, and removes the temp directory unconditionally.
+# !caps: (!fs !exec !try)
+def xal_as_verify_lean(opts: dict[str, Any], mod_name: str, src: str, import_pre: bool, pre_mod: str) -> XalRespair:
+    explicit = al_map_get_or(opts, "lean", None)
+    lean_bin = xal_resolve_lean(explicit)
+    if (lean_bin is None):
+        if (not (explicit is None)):
+            return cons(None, ("explicit --lean binary not found or not executable: " + str(explicit)))
+        else:
+            return cons(None, "--verify-lean requires a lean binary (pass --lean <path> or install ~/.local/bin/lean)")
+    else:
+        ex = sys_exec(
+            [
+                "/bin/sh",
+                "-c",
+                "umask 077 && exec /usr/bin/mktemp -d \"$1\"",
+                "_",
+                "/tmp/alien-s-verify.XXXXXXXX"
+            ],
+            ""
+        )
+        tmp_dir = xal_trim_right(nth(1, ex))
+        if ((not al_num_eq(head(ex), 0)) or al_num_eq(al_len(tmp_dir), 0)):
+            return cons(None, "could not create private --verify-lean temp directory")
+        else:
+            res = xa_try((lambda : xal_as_verify_in_tmp(lean_bin, tmp_dir, mod_name, src, import_pre, pre_mod, al_map_get_or(opts, "out", None))))
+            clean = sys_exec(["/usr/bin/rm", "-rf", "--", tmp_dir], "")
+            if (not al_num_eq(head(clean), 0)):
+                return cons(None, "could not remove private --verify-lean temp directory")
+            elif al_eq(al_at(res, 0), sym("ok")):
+                return al_at(res, 1)
+            else:
+                return cons(None, ("--verify-lean failed: " + format_sexp(al_at(res, 1))))
+
+# Finalizes `--alien-s` output: runs `--verify-lean` and `--check` or writes `--out`/stdout and optional `--stats`.
+# local
+# !caps: (!io !fs !exec !try)
+def xal_as_finish_output(opts: dict[str, Any], mod_name: str, res: str, import_pre: bool, pre_mod: str, stats: list[Any] | None, t0: int) -> int:
+    out_path = al_map_get_or(opts, "out", None)
+    check_p = al_map_get_or(opts, "check", None)
+    verify_p = al_map_get_or(opts, "verify-lean", None)
+    want_stats = al_map_get_or(opts, "stats", None)
+    vres = (
+        xal_as_verify_lean(opts, mod_name, res, import_pre, pre_mod)
+        if al_truthy(verify_p)
+        else cons(True, True)
+    )
+    if (head(vres) is None):
+        return xal_err(tail(vres))
+    elif al_truthy(check_p):
+        if (out_path is None):
+            return xal_err("--check requires --out <existing.lean>")
+        elif (not al_truthy(xal_regular_file_p(out_path))):
+            return xal_err(("--check target not found: " + out_path))
+        elif (not al_equal(read_file(out_path), res)):
+            return xal_err(("--check drift detected: " + out_path + " differs from freshly extracted Lean 4"))
+        else:
+            return 0
+    else:
+        st_line = (
+            ("ALIEN-S prelude=1 lines=" + str(xal_count_lines(res)) + " ms=" + str(xal_ms_since(t0)))
+            if (stats is None)
+            else ("ALIEN-S structs=" + str(al_at(stats, 0)) + " leaves=" + str(al_at(stats, 1)) + " isr_leaves=" + str(al_at(stats, 2)) + " priv_leaves=" + str(al_at(stats, 3)) + " lines=" + str(al_at(stats, 4)) + " ms=" + str(xal_ms_since(t0)))
+        )
+        if (not (out_path is None)):
+            write_file(out_path, res)
+            if al_truthy(want_stats):
+                print(st_line)
+            return 0
+        else:
+            xal_write_stdout(res)
+            if al_truthy(want_stats):
+                xal_write_stderr((st_line + "\n"))
+            return 0
+
+# Validates `--alien-s` CLI options and dispatches prelude emission or Typed Alien-S module extraction.
+# local
+# !caps: (!io !fs !exec !try)
+def xal_run_alien_s(opts: dict[str, Any]) -> int:
+    t0 = sys_time_ns()
+    emit_pre = al_map_get_or(opts, "emit-prelude", None)
+    import_pre = al_map_get_or(opts, "import-prelude", None)
+    pre_mod_raw = al_map_get_or(opts, "prelude-module", None)
+    pre_mod = ("AlienSModel" if (pre_mod_raw is None) else pre_mod_raw)
+    mod_name = (al_map_get_or(opts, "module", "AlienSExtracted") if al_truthy(al_map_get_or(opts, "module-set", None)) else ("AlienSModel" if al_truthy(emit_pre) else "AlienSExtracted"))
+    mmio_model = al_map_get_or(opts, "mmio-model", "trace")
+    isa_oracle = al_map_get_or(opts, "isa-oracle", None)
+    in_file = al_map_get_or(opts, "file", None)
+    sources = al_map_get_or(opts, "sources", None)
+    qdefs_raw = al_map_get_or(opts, "quoted-defs", None)
+    standalone_p = al_map_get_or(opts, "standalone-leaves", None)
+    explicit_lean = al_map_get_or(opts, "lean", None)
+    if ((not (explicit_lean is None)) and (xal_resolve_lean(explicit_lean) is None)):
+        return xal_err(("explicit --lean binary not found or not executable: " + str(explicit_lean)))
+    elif (not al_truthy(xal_as_valid_lean_mod_p(mod_name))):
+        return xal_err(("invalid Lean --module name: " + mod_name))
+    elif ((not (pre_mod_raw is None)) and (not al_truthy(import_pre))):
+        return xal_err("--prelude-module requires --import-prelude")
+    elif (not al_truthy(xal_as_valid_lean_seg_p(pre_mod))):
+        return xal_err(("invalid --prelude-module name (single non-keyword identifier required): " + pre_mod))
+    elif (not (al_equal(mmio_model, "trace") or al_equal(mmio_model, "ram"))):
+        return xal_err(("invalid --mmio-model (expected trace or ram): " + mmio_model))
+    elif ((not (isa_oracle is None)) and
+        (not (al_equal(isa_oracle, "x86-64") or al_equal(isa_oracle, "aarch64")))):
+        return xal_err(("invalid --isa-oracle (expected x86-64 or aarch64): " + isa_oracle))
+    elif al_truthy(emit_pre):
+        if ((not (in_file is None)) or (not (sources is None)) or al_truthy(import_pre)):
+            return xal_err("--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+        else:
+            return xal_as_finish_output(opts, mod_name, xal_as_emit_prelude_standalone(mod_name), None, pre_mod, None, t0)
+    elif ((not (in_file is None)) and (not (sources is None))):
+        return xal_err("--file and --source are mutually exclusive")
+    elif ((not (sources is None)) and (not (qdefs_raw is None))):
+        return xal_err("--quoted-def cannot be combined with --source (use --source <path>:<d1,d2>)")
+    elif ((in_file is None) and (sources is None)):
+        return xal_err("--alien-s requires --file <in.aln>, --source <path[:defs]>, or --emit-prelude")
+    else:
+        roots_s = al_map_get_or(opts, "roots", None)
+        roots = (None if (roots_s is None) else xal_split_commas(roots_s, 0, 0, None))
+        if ((not (roots_s is None)) and (roots is None)):
+            return xal_err("--roots needs at least one name")
+        else:
+            forms_res = (xal_as_load_sources(sources, standalone_p, None) if (not (sources is None)) else (xal_as_load_one_source(in_file, None, standalone_p) if (qdefs_raw is None) else (
+                lambda qf:
+                    (qf if (head(qf) is None) else xal_as_load_one_source(in_file, tail(qf), standalone_p))
+            )(xal_as_flatten_qdefs(qdefs_raw, None))))
+            if (head(forms_res) is None):
+                return xal_err(tail(forms_res))
+            else:
+                cfg = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put({}, "module", mod_name), "import-prelude", import_pre), "prelude-module", pre_mod), "mmio-model", mmio_model), "isa-oracle", isa_oracle), "standalone-leaves", standalone_p), "model-unchecked", al_map_get_or(opts, "model-unchecked", None)), "roots", roots)
+                ares = xal_as_analyze_module(tail(forms_res), cfg)
+                if (head(ares) is None):
+                    return xal_err(tail(ares))
+                else:
+                    em = xal_as_emit_module(tail(ares), cfg)
+                    return xal_as_finish_output(opts, mod_name, al_at(em, 0), import_pre, pre_mod, al_at(em, 1), t0)
 
 # Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
 # local
@@ -244,6 +569,30 @@ def xal_parse_lisp_for_roots(src: str) -> XalRespair:
         )
     else:
         return cons(True, al_at(r, 1))
+
+# Returns an error message if any `--alien-s`-only option was passed without `--alien-s`.
+# local
+def xal_check_no_alien_s_flags(opts: dict[str, Any]) -> str | None:
+    if (not (al_map_get_or(opts, "sources", None) is None)):
+        return "--source requires --alien-s"
+    elif (not (al_map_get_or(opts, "quoted-defs", None) is None)):
+        return "--quoted-def requires --alien-s"
+    elif al_truthy(al_map_get_or(opts, "standalone-leaves", None)):
+        return "--standalone-leaves requires --alien-s"
+    elif (not (al_map_get_or(opts, "prelude-module", None) is None)):
+        return "--prelude-module requires --alien-s"
+    elif (not (al_map_get_or(opts, "mmio-model", None) is None)):
+        return "--mmio-model requires --alien-s"
+    elif (not (al_map_get_or(opts, "isa-oracle", None) is None)):
+        return "--isa-oracle requires --alien-s"
+    elif al_truthy(al_map_get_or(opts, "model-unchecked", None)):
+        return "--model-unchecked-as-checked requires --alien-s"
+    elif al_truthy(al_map_get_or(opts, "check", None)):
+        return "--check requires --alien-s"
+    elif al_truthy(al_map_get_or(opts, "verify-lean", None)):
+        return "--verify-lean requires --alien-s"
+    else:
+        return None
 
 # Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
 # !caps: (!io !fs)
@@ -298,7 +647,7 @@ def xal_run_emit_prelude(opts: dict[str, Any]) -> int:
         xal_write_stdout(res)
     return 0
 
-# Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
+# Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
     argv = sys_argv()
@@ -318,8 +667,14 @@ def xa_cli_main():
                 return xal_print_help()
             elif al_truthy(opts.get("self-test")):
                 return xal_run_self_test(opts)
-            elif al_truthy(opts.get("emit-prelude")):
-                return xal_run_emit_prelude(opts)
+            elif al_truthy(opts.get("alien-s")):
+                return xal_run_alien_s(opts)
             else:
-                return xal_run_extract_file(opts)
+                bad = xal_check_no_alien_s_flags(opts)
+                if (not (bad is None)):
+                    return xal_err(bad)
+                elif al_truthy(opts.get("emit-prelude")):
+                    return xal_run_emit_prelude(opts)
+                else:
+                    return xal_run_extract_file(opts)
 

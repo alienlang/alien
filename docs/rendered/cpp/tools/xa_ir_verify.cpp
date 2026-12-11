@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 34 fns, 0 structs | 17 effectful]
+// [Alien pure view (cpp) | 38 fns, 0 structs | 18 effectful]
 // effects: sys-exec=1
 
 #include <any>
@@ -471,6 +471,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 inline AlVal al_print(const AlVal&) { return nullptr; }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline AlVal al_parse_lisp(const std::string&) { return {}; }
+inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
@@ -499,11 +500,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   (void)(al_print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2"));
   (void)(al_print("  --lib-dir <dir>     Library modules of a --file importing modules it does not define (flattened by the"));
   (void)(al_print("                      sibling alien CLI, modules beside the file first; default: the lib/ beside this tool)"));
-  (void)(al_print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64"));
-  (void)(al_print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux"));
+  (void)(al_print("  --arch <arch>       Target architecture for --file / --air-file: x86-64 (default) or aarch64"));
+  (void)(al_print("  --target <triple>   Target triple: hosted (x86_64-linux, x86-64-linux, aarch64-linux) or freestanding"));
+  (void)(al_print("                      (x86-64-none, x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf,"));
+  (void)(al_print("                       aarch64-none, arm64-none, aarch64-unknown-none, aarch64-none-elf)"));
   (void)(al_print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file"));
   (void)(al_print("  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy"));
   (void)(al_print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)"));
+  (void)(al_print("  --allow-priv-isa    With --strict-unpriv: permit only the narrow Typed Alien-S l.isa MIR lowering matrix"));
   (void)(al_print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check"));
   (void)(al_print("  --ct-check <fn>:<i,j,...>"));
   (void)(al_print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over"));
@@ -605,15 +609,21 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto m_9 = al_put(m_8, "jobs", int64_t{8});
   const auto m_10 = al_put(m_9, "verbose", nullptr);
   const auto m_11 = al_put(m_10, "strict-unpriv", nullptr);
-  const auto m_12 = al_put(m_11, "arch", "x86-64");
-  const auto m_13 = al_put(m_12, "help", nullptr);
-  const auto m_14 = al_put(m_13, "ct-specs", nullptr);
-  const auto m_15 = al_put(m_14, "ct-declass", nullptr);
-  const auto m_16 = al_put(m_15, "ct-level", "both");
-  const auto m_17 = al_put(m_16, "ct-leaf", nullptr);
-  const auto m_18 = al_put(m_17, "ct-leaf-hex", nullptr);
-  const auto m_19 = al_put(m_18, "leaves", nullptr);
-  return m_19;
+  const auto m_12 = al_put(m_11, "allow-priv-isa", nullptr);
+  const auto m_13 = al_put(m_12, "arch", "x86-64");
+  const auto m_14 = al_put(m_13, "arch-explicit", nullptr);
+  const auto m_15 = al_put(m_14, "arch-val", nullptr);
+  const auto m_16 = al_put(m_15, "target-val", nullptr);
+  const auto m_17 = al_put(m_16, "target-arch", nullptr);
+  const auto m_18 = al_put(m_17, "fs-target", nullptr);
+  const auto m_19 = al_put(m_18, "help", nullptr);
+  const auto m_20 = al_put(m_19, "ct-specs", nullptr);
+  const auto m_21 = al_put(m_20, "ct-declass", nullptr);
+  const auto m_22 = al_put(m_21, "ct-level", "both");
+  const auto m_23 = al_put(m_22, "ct-leaf", nullptr);
+  const auto m_24 = al_put(m_23, "ct-leaf-hex", nullptr);
+  const auto m_25 = al_put(m_24, "leaves", nullptr);
+  return m_25;
 }
 
 /// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -635,10 +645,42 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Map a supported hosted or freestanding `--target` triple string to `(arch . fs-target-p)`, or nil when unknown.
+[[nodiscard]] std::optional<std::pair<std::string, bool>> xav_parse_target_triple(std::string s) {
+  if (al_equal(s, "x86_64-linux") || al_equal(s, "x86-64-linux")) {
+    return al_cons("x86-64", nullptr);
+  } else if (al_equal(s, "aarch64-linux")) {
+    return al_cons("aarch64", nullptr);
+  } else if (al_equal(s, "x86-64-none") ||
+    al_equal(s, "x86_64-none") ||
+    al_equal(s, "x86_64-unknown-none") ||
+    al_equal(s, "x86-64-unknown-none") ||
+    al_equal(s, "x86_64-none-elf")) {
+    return al_cons("x86-64", true);
+  } else if (al_equal(s, "aarch64-none") ||
+    al_equal(s, "arm64-none") ||
+    al_equal(s, "aarch64-unknown-none") ||
+    al_equal(s, "aarch64-none-elf")) {
+    return al_cons("aarch64", true);
+  } else {
+    return std::nullopt;
+  }
+}
+
 /// Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
 [[nodiscard]] std::pair<bool, AlVal> xav_parse_args_loop(XaiStrList args, XaiCfgMap cfg) {
   if (al_is_null(args)) {
-    return std::pair<bool, AlVal>{true, cfg};
+    if (al_truthy(al_get(cfg, "help"))) {
+      return std::pair<bool, AlVal>{true, cfg};
+    } else if (al_truthy(al_get(cfg, "allow-priv-isa")) && (!(al_truthy(al_get(cfg, "strict-unpriv"))))) {
+      return std::pair<bool, AlVal>{nullptr, "--allow-priv-isa requires --strict-unpriv"};
+    } else if (al_truthy(al_get(cfg, "allow-priv-isa")) && (!(al_truthy(al_get(cfg, "fs-target"))))) {
+      return std::pair<bool, AlVal>{nullptr, "--allow-priv-isa requires a freestanding *-none --target (x86-64-none or aarch64-none)"};
+    } else if (al_truthy(al_get(cfg, "fs-target")) && (!(al_truthy(al_get(cfg, "strict-unpriv"))))) {
+      return std::pair<bool, AlVal>{nullptr, al_cat("freestanding --target ", al_str(al_get(cfg, "target-val")), " requires --strict-unpriv")};
+    } else {
+      return std::pair<bool, AlVal>{true, cfg};
+    }
   } else {
     const auto a = al_head(args);
     const auto rem = al_tail(args);
@@ -650,20 +692,47 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return xav_parse_args_loop(rem, al_put(cfg, "verbose", true));
     } else if (al_equal(a, "--strict-unpriv")) {
       return xav_parse_args_loop(rem, al_put(cfg, "strict-unpriv", true));
+    } else if (al_equal(a, "--allow-priv-isa")) {
+      return xav_parse_args_loop(rem, al_put(cfg, "allow-priv-isa", true));
     } else if (al_equal(a, "--arch")) {
       if (al_is_null(rem) ||
         (!(al_equal(al_head(rem), "x86-64") || al_equal(al_head(rem), "aarch64")))) {
         return std::pair<bool, AlVal>{nullptr, "invalid --arch value (expected x86-64 or aarch64)"};
       } else {
-        return xav_parse_args_loop(al_tail(rem), al_put(cfg, "arch", al_head(rem)));
+        const auto av = al_head(rem);
+        const auto tv = al_get(cfg, "target-val");
+        if (!(al_is_null(al_get(cfg, "arch-val")))) {
+          return std::pair<bool, AlVal>{nullptr, "duplicate --arch flag"};
+        } else if ((!al_is_null(tv)) && (!(al_equal(av, al_get(cfg, "target-arch"))))) {
+          return std::pair<bool, AlVal>{nullptr, al_cat("--arch ", av, " conflicts with --target ", tv)};
+        } else if ((!al_is_null(tv)) && al_truthy(al_get(cfg, "fs-target"))) {
+          return std::pair<bool, AlVal>{nullptr, al_cat("--arch cannot override freestanding --target ", tv)};
+        } else {
+          return xav_parse_args_loop(
+            al_tail(rem),
+            al_put(al_put(al_put(cfg, "arch", av), "arch-explicit", true), "arch-val", av)
+          );
+        }
       }
     } else if (al_equal(a, "--target")) {
-      if (al_is_pair(rem) && al_equal(al_head(rem), "x86_64-linux")) {
-        return xav_parse_args_loop(al_tail(rem), al_put(cfg, "arch", "x86-64"));
-      } else if (al_is_pair(rem) && al_equal(al_head(rem), "aarch64-linux")) {
-        return xav_parse_args_loop(al_tail(rem), al_put(cfg, "arch", "aarch64"));
+      const auto tp = al_if(al_is_pair(rem), [&]() { return xav_parse_target_triple(al_head(rem)); }, [&]() { return nullptr; });
+      if (al_is_null(tp)) {
+        return std::pair<bool, AlVal>{nullptr, "invalid --target value (expected x86_64-linux, x86-64-linux, aarch64-linux, x86-64-none, or aarch64-none)"};
       } else {
-        return std::pair<bool, AlVal>{nullptr, "invalid --target value (expected x86_64-linux or aarch64-linux)"};
+        const auto tv = al_head(rem);
+        const auto av = al_get(cfg, "arch-val");
+        if (!(al_is_null(al_get(cfg, "target-val")))) {
+          return std::pair<bool, AlVal>{nullptr, "duplicate --target flag"};
+        } else if ((!al_is_null(av)) && (!(al_equal(al_head(tp), av)))) {
+          return std::pair<bool, AlVal>{nullptr, al_cat("--target ", tv, " conflicts with --arch ", av)};
+        } else if ((!al_is_null(av)) && al_truthy(al_tail(tp))) {
+          return std::pair<bool, AlVal>{nullptr, al_cat("--arch cannot be combined with freestanding --target ", tv)};
+        } else {
+          return xav_parse_args_loop(
+            al_tail(rem),
+            al_put(al_put(al_put(al_put(al_put(cfg, "arch", al_head(tp)), "arch-explicit", true), "fs-target", al_tail(tp)), "target-val", tv), "target-arch", al_head(tp))
+          );
+        }
       }
     } else if (al_equal(a, "--check-encoder")) {
       return xav_parse_args_loop(rem, al_put(cfg, "check-encoder", true));
@@ -1352,6 +1421,89 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Decode a dump root form once into `(isa . kind)` (`("x86-64" . "mir")`, `("aarch64" . "mir")`, `("any" . "air")`), or nil.
+[[nodiscard]] std::optional<std::pair<std::string, std::string>> xav_dump_root_isa_kind(auto form) {
+  if (!al_is_pair(form)) {
+    return std::nullopt;
+  } else {
+    const auto id = xav_air_id(al_head(form));
+    if (al_equal(id, "xa-air-mir-dump") || al_equal(id, "xa-air-mir-dump-v2")) {
+      return al_cons("x86-64", "mir");
+    } else if (al_equal(id, "xa-air-a64-mir-dump-v2") || al_equal(id, "xa-air-a64-mir-dump")) {
+      return al_cons("aarch64", "mir");
+    } else if (al_equal(id, "air-module")) {
+      return al_cons("any", "air");
+    } else {
+      return std::nullopt;
+    }
+  }
+}
+
+/// Verify one parsed dump form with format-preserving `(isa, kind)` binding when `req-arch` is non-nil (`fs-target-p` enforces MIR root).
+[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t, int64_t> xav_verify_dump_form_bound_rt(auto form, std::vector<AlVal> rt_tbls, auto req_arch, bool fs_target_p) {
+  const auto rk = xav_dump_root_isa_kind(form);
+  if ((!al_is_null(req_arch)) &&
+    fs_target_p &&
+    (al_is_null(rk) || (!(al_equal(al_tail(rk), "mir"))))) {
+    return std::make_tuple(false, al_cat("freestanding target ", al_str(req_arch), " requires a MIR dump (got ", [&]() -> AlVal {
+      if (al_is_null(rk)) {
+        if (al_is_pair(form)) {
+          return al_str(al_head(form));
+        } else {
+          return "non-list";
+        }
+      } else {
+        return al_tail(rk);
+      }
+    }(), ")"), int64_t{0}, int64_t{0}, int64_t{0});
+  } else if ((!al_is_null(req_arch)) &&
+    (!al_is_null(rk)) &&
+    (!(al_equal(al_head(rk), "any"))) &&
+    (!(al_equal(al_head(rk), req_arch)))) {
+    return std::make_tuple(false, al_cat("dump root ISA ", al_head(rk), " does not match requested target/arch ", al_str(req_arch)), int64_t{0}, int64_t{0}, int64_t{0});
+  } else if ((!al_is_null(req_arch)) &&
+    fs_target_p &&
+    (!al_is_null(rk)) &&
+    al_equal(al_tail(rk), "mir") &&
+    (xav_list_len(form) >= int64_t{5}) &&
+    al_is_null(al_nth(int64_t{4}, form))) {
+    return std::make_tuple(false, al_cat("freestanding target ", al_str(req_arch), " requires MIR functions in dump"), int64_t{0}, int64_t{0}, int64_t{0});
+  } else if ((!al_is_null(rk)) && al_equal(al_head(rk), "aarch64")) {
+    return xav_a64_verify_form_rt(form, rt_tbls);
+  } else {
+    return xav_verify_air_form_rt(form, rt_tbls);
+  }
+}
+
+/// Read, parse once, and verify an `--air-file` dump with optional explicit ISA / freestanding MIR-root binding.
+// effects: (!fs-ro !try)
+[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t, int64_t> xav_verify_air_file_bound_rt(std::string air_path, std::vector<AlVal> rt_tbls, auto req_arch, bool fs_target_p) {
+  if (!al_truthy(xav_file_exists_p(air_path))) {
+    return std::make_tuple(false, al_cat("AIR file not found: ", air_path), int64_t{0}, int64_t{0}, int64_t{0});
+  } else {
+    const auto rf = al_try([=]() -> std::string {
+      return al_read_file(air_path);
+    });
+    if (!(al_is_vec(rf) && al_eq(al_at_c<0>(rf), al_sym("ok")))) {
+      return std::make_tuple(false, al_cat("AIR read error in ", air_path, ": ", al_str(al_at_c<1>(rf))), int64_t{0}, int64_t{0}, int64_t{0});
+    } else {
+      const auto pr = al_try_parse_lisp(al_at_c<1>(rf));
+      if (!(al_is_vec(pr) && al_eq(al_at_c<0>(pr), al_sym("ok")))) {
+        return std::make_tuple(false, al_cat("AIR parse error in ", air_path, ": ", al_str(al_at_c<1>(pr))), int64_t{0}, int64_t{0}, int64_t{0});
+      } else {
+        const auto forms = al_at_c<1>(pr);
+        if (al_is_null(forms)) {
+          return std::make_tuple(false, al_cat("empty AIR file: ", air_path), int64_t{0}, int64_t{0}, int64_t{0});
+        } else if (!al_is_null(al_tail(forms))) {
+          return std::make_tuple(false, al_cat("unexpected top-level forms after the AIR dump in ", air_path), int64_t{0}, int64_t{0}, int64_t{0});
+        } else {
+          return xav_verify_dump_form_bound_rt(al_head(forms), rt_tbls, req_arch, fs_target_p);
+        }
+      }
+    }
+  }
+}
+
 /// Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] AlVal xa_cli_main() {
@@ -1401,9 +1553,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     } else if (!(al_is_null(al_get(cfg, "air-file")))) {
       const auto ap = al_get(cfg, "air-file");
       const auto rt0 = xav_make_rt_tables_opts(al_get(cfg, "strict-unpriv"));
-      const auto rt1 = al_if(al_truthy(al_get(cfg, "legacy-dump")), [&]() { return xav_a64_csp_legacy_tbls(rt0); }, [&]() { return rt0; });
-      const auto rt_tbls = al_if(al_truthy(al_get(cfg, "strict-binding")), [&]() { return xav_a64_csp_strict_tbls(rt1); }, [&]() { return rt1; });
-      const auto [ok, msg, af, mf, mi] = xav_a64_verify_air_file_rt(ap, rt_tbls);
+      const auto rt1 = al_if(al_truthy(al_get(cfg, "allow-priv-isa")), [&]() { return xav_rt_with_allow_priv_isa(rt0); }, [&]() { return rt0; });
+      const auto rt2 = al_if(al_truthy(al_get(cfg, "legacy-dump")), [&]() { return xav_a64_csp_legacy_tbls(rt1); }, [&]() { return rt1; });
+      const auto rt_tbls = al_if(al_truthy(al_get(cfg, "strict-binding")), [&]() { return xav_a64_csp_strict_tbls(rt2); }, [&]() { return rt2; });
+      const auto req_arch = al_if(al_truthy(al_get(cfg, "arch-explicit")), [&]() { return al_get(cfg, "arch"); }, [&]() { return nullptr; });
+      const auto fs_p = (!(al_is_null(al_get(cfg, "fs-target"))));
+      const auto [ok, msg, af, mf, mi] = xav_verify_air_file_bound_rt(ap, rt_tbls, req_arch, al_truthy(fs_p));
       if (al_truthy(ok)) {
         return xav_finish(
           nullptr,

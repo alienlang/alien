@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -234,9 +234,29 @@ func xavMakeRtTablesImage() []any {
 	return append(xavMakeRtTables(), []any{map[any]any{}, nil, true})
 }
 
-// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7 strictly `t`).
 func xavRtImageFpxP(rtTbls any) bool {
-	return (!(xavRtTbl(rtTbls, 7, nil) == nil))
+	return alEq(xavRtTbl(rtTbls, 7, nil), true)
+}
+
+// Return true when `rt-tbls` carries the `--allow-priv-isa` marker symbol for narrow Typed Alien-S `l.isa` MIR ops.
+func xavRtAllowPrivIsaP(rtTbls any) bool {
+	if pairp(rtTbls) {
+		return xavListFold(
+			func(acc bool, x any) bool {
+				return (alTruthy(acc) || alEq(x, alSym("allow-priv-isa")))
+			},
+			nil,
+			rtTbls,
+		)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Return `rt-tbls` marked to permit the narrow Typed Alien-S `l.isa` MIR matrix under `--strict-unpriv`.
+func xavRtWithAllowPrivIsa(rtTbls []any) []any {
+	return append(rtTbls, []any{alSym("allow-priv-isa")})
 }
 
 // Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.

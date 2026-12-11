@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 135 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 136 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1184,11 +1184,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-[[nodiscard]] std::string xav_a64_check_inst_op(auto ins, std::string fn_name, int64_t idx, bool prev_trap_bl, bool strict_p) {
+[[nodiscard]] std::string xav_a64_check_inst_op(auto ins, std::string fn_name, int64_t idx, bool prev_trap_bl, bool strict_p, bool allow_priv) {
   if (!al_is_pair(ins)) {
     return al_cat(fn_name, "@", al_str(idx), ": non-list AArch64 instruction");
   } else if (al_truthy(xav_a64_d4a_priv_op_p(al_head(ins)))) {
-    return xav_a64_chk_d4a_op(ins, fn_name, idx, strict_p);
+    return xav_a64_chk_d4a_op(ins, fn_name, idx, strict_p, allow_priv);
   } else if (xav_a64_priv_op_p(al_head(ins))) {
     return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged/system instruction: ", al_str(al_head(ins)));
   } else if (al_eq(al_head(ins), al_sym("brk")) && (!prev_trap_bl)) {
@@ -4242,28 +4242,35 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`).
 // local
-[[nodiscard]] std::string xav_a64_precheck_loop(std::vector<AlVal> imap, int64_t i, int64_t n, bool prev_trap_bl, std::string fn_name, bool strict_p) {
+[[nodiscard]] std::string xav_a64_precheck_loop_opts(std::vector<AlVal> imap, int64_t i, int64_t n, bool prev_trap_bl, std::string fn_name, bool strict_p, bool allow_priv) {
   if (i >= n) {
     return "";
   } else {
     const auto ins = al_at(imap, i);
-    const auto e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl, strict_p);
+    const auto e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl, strict_p, allow_priv);
     if (!(al_equal(e, ""))) {
       return e;
     } else {
       const auto is_trap_bl = (al_is_pair(ins) && al_eq(al_head(ins), al_sym("bl")) && xav_a64_trap_lbl_p(xav_i1(ins)));
-      return xav_a64_precheck_loop(
+      return xav_a64_precheck_loop_opts(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         al_truthy(is_trap_bl),
         fn_name,
-        strict_p
+        strict_p,
+        allow_priv
       );
     }
   }
+}
+
+/// Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint).
+// local
+[[nodiscard]] std::string xav_a64_precheck_loop(std::vector<AlVal> imap, int64_t i, int64_t n, bool prev_trap_bl, std::string fn_name, bool strict_p) {
+  return xav_a64_precheck_loop_opts(imap, i, n, prev_trap_bl, fn_name, strict_p, false);
 }
 
 /// Clone an AArch64 34-slot abstract state vector for an edge refinement.
@@ -5617,7 +5624,22 @@ inline std::string al_read_file(const std::string&) { return {}; }
         al_equal(al_nth(int64_t{1}, entry_ins), fn_name))) {
         return std::make_tuple(false, al_cat(fn_name, ": AArch64 function must start with (lbl \"", fn_name, "\")"), int64_t{0});
       } else {
-        const auto pe = al_if(al_is_pair(cfg), [&]() { return ""; }, [&]() { return xav_a64_precheck_loop(imap, int64_t{0}, n, false, fn_name, strict_p); });
+        const auto allow_priv = ((al_len(ctx) > int64_t{11}) && (!al_is_null(al_at_c<11>(ctx))));
+        const auto pe = [&]() -> AlVal {
+          if (al_is_pair(cfg) && (!al_truthy(allow_priv))) {
+            return "";
+          } else {
+            return xav_a64_precheck_loop_opts(
+              imap,
+              int64_t{0},
+              n,
+              false,
+              fn_name,
+              strict_p,
+              al_truthy(allow_priv)
+            );
+          }
+        }();
         if (!(al_equal(pe, ""))) {
           return std::make_tuple(false, pe, int64_t{0});
         } else {
@@ -5685,6 +5707,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
               mv_wr,
               al_at_c<9>(ctx),
               al_has(al_at_c<10>(ctx), fn_name),
+              allow_priv,
             }
           );
           const auto [ok1, msg1] = [&]() -> std::tuple<AlVal, AlVal> {
@@ -5772,6 +5795,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto lmod = al_nth(int64_t{3}, form);
     const auto mir_fns = al_nth(int64_t{4}, form);
     const auto strict_p = xav_rt_strict_unpriv_p(rt_tbls);
+    const auto allow_priv = xav_rt_allow_priv_isa_p(rt_tbls);
     const auto [ok_h, msg_h, nf_h] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
       if (al_is_null(hmod)) {
         return std::make_tuple(true, "OK", int64_t{0});
@@ -5805,7 +5829,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
         if (!al_is_null(dup)) {
           return std::make_tuple(false, al_cat("[", mode, " A64-MIR] ", dup), al_fx_add(nf_h, nf_l), int64_t{0}, int64_t{0});
         } else {
-          const auto [cfgs, env1, added] = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, AlMap{}), strict_p);
+          const auto [cfgs, env1, added] = xav_a64_env_cfgs(
+            mir_fns,
+            xav_a64_collect_entries(mir_fns, AlMap{}),
+            al_and(strict_p, [&]() -> AlVal { return (!al_truthy(allow_priv)); })
+          );
           const auto entries = al_if((al_len(added) == int64_t{0}), [&]() { return env1; }, [&]() { return xav_a64_env_fix_rounds(cfgs, env1, added, int64_t{63}); });
           const auto [roots, am] = xav_a64_alloc_roots_am(
             cfgs,
@@ -5857,6 +5885,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
             nullptr,
             sa_info,
             xav_t2_raw_mv_set(mir_fns, lmod),
+            allow_priv,
           };
           const auto [ok_m, msg_m, mf, mi] = xav_a64_verify_fns_loop(
             mir_fns,

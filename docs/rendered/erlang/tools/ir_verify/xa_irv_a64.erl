@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 135 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 136 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/5, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
+-export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/6, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
 %% Return true when `x` is a fixnum integer (not a float or BigInt).
 % local
@@ -530,12 +530,12 @@ xav_a64_chk_inst_g2(Ins, FnName, Idx, Op, N) ->
     end.
 
 %% Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-% -spec xav_a64_check_inst_op(any(), string(), integer(), boolean(), boolean()) -> string().
-xav_a64_check_inst_op(Ins, FnName, Idx, PrevTrapBl, StrictP) ->
+% -spec xav_a64_check_inst_op(any(), string(), integer(), boolean(), boolean(), boolean()) -> string().
+xav_a64_check_inst_op(Ins, FnName, Idx, PrevTrapBl, StrictP, AllowPriv) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": non-list AArch64 instruction");
         false -> case al_truthy(xav_a64_d4a_priv_op_p(al_car(Ins))) of
-            true -> xav_a64_chk_d4a_op(Ins, FnName, Idx, StrictP);
+            true -> xav_a64_chk_d4a_op(Ins, FnName, Idx, StrictP, AllowPriv);
             false -> case al_truthy(xav_a64_priv_op_p(al_car(Ins))) of
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden privileged/system instruction: " ++ al_str(al_car(Ins)));
                 false -> case ((al_car(Ins) =:= brk) andalso (not al_truthy(PrevTrapBl))) of
@@ -3719,15 +3719,15 @@ xav_a64_index_loop(Insts, Idx, CurS, Nb, PrevTerm, BlksRev, L2b, Llbls) ->
             )
     end.
 
-%% Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+%% Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`).
 % local
-% -spec xav_a64_precheck_loop(list(), integer(), integer(), boolean(), string(), boolean()) -> string().
-xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName, StrictP) ->
+% -spec xav_a64_precheck_loop_opts(list(), integer(), integer(), boolean(), string(), boolean(), boolean()) -> string().
+xav_a64_precheck_loop_opts(Imap, I, N, PrevTrapBl, FnName, StrictP, AllowPriv) ->
     case (I >= N) of
         true -> "";
         false ->
             Ins = al_at(Imap, I),
-            E = xav_a64_check_inst_op(Ins, FnName, I, PrevTrapBl, StrictP),
+            E = xav_a64_check_inst_op(Ins, FnName, I, PrevTrapBl, StrictP, AllowPriv),
             case (not (E =:= "")) of
                 true -> E;
                 false ->
@@ -3736,9 +3736,15 @@ xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName, StrictP) ->
                             case (al_car(Ins) =:= bl) of true -> xav_a64_trap_lbl_p(xav_i1(Ins)); false -> nil end;
                         false -> nil
                     end,
-                    xav_a64_precheck_loop(Imap, al_wrap((I + 1)), N, IsTrapBl, FnName, StrictP)
+                    xav_a64_precheck_loop_opts(Imap, al_wrap((I + 1)), N, IsTrapBl, FnName, StrictP, AllowPriv)
             end
     end.
+
+%% Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint).
+% local
+% -spec xav_a64_precheck_loop(list(), integer(), integer(), boolean(), string(), boolean()) -> string().
+xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName, StrictP) ->
+    xav_a64_precheck_loop_opts(Imap, I, N, PrevTrapBl, FnName, StrictP, nil).
 
 %% Clone an AArch64 34-slot abstract state vector for an edge refinement.
 % local
@@ -5049,9 +5055,10 @@ xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, Cfg, Lmod, Ctx) ->
                         (al_nth(1, EntryIns) =:= FnName))) of
                         true -> {values, nil, (FnName ++ ": AArch64 function must start with (lbl \"" ++ FnName ++ "\")"), 0};
                         false ->
-                            Pe = case (is_list(Cfg) andalso Cfg =/= []) of
+                            AllowPriv = ((al_len(Ctx) > 11) andalso (not al_null(al_at(Ctx, 11)))),
+                            Pe = case ((is_list(Cfg) andalso Cfg =/= []) andalso (not al_truthy(AllowPriv))) of
                                 true -> "";
-                                false -> xav_a64_precheck_loop(Imap, 0, N, nil, FnName, StrictP)
+                                false -> xav_a64_precheck_loop_opts(Imap, 0, N, nil, FnName, StrictP, AllowPriv)
                             end,
                             case (not (Pe =:= "")) of
                                 true -> {values, nil, Pe, 0};
@@ -5121,7 +5128,8 @@ end),
                                             MvEn,
                                             MvWr,
                                             al_at(Ctx, 9),
-                                            maps:is_key(FnName, al_at(Ctx, 10))
+                                            maps:is_key(FnName, al_at(Ctx, 10)),
+                                            AllowPriv
                                         ])
                                     ),
                                     {values, Ok1, Msg1} = case al_truthy(Ok) of
@@ -5204,6 +5212,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                     Lmod = al_nth(3, Form),
                     MirFns = al_nth(4, Form),
                     StrictP = xav_rt_strict_unpriv_p(RtTbls),
+                    AllowPriv = xav_rt_allow_priv_isa_p(RtTbls),
                     {values, OkH, MsgH, NfH} = case (Hmod =:= nil orelse Hmod =:= []) of
                         true -> {values, true, "OK", 0};
                         false -> xav_air_verify_mod_opts(Hmod, (MirFns =:= nil orelse MirFns =:= []))
@@ -5233,7 +5242,11 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                         case (not (Dup =:= nil orelse Dup =:= [])) of
                                             true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
                                             false ->
-                                                {values, Cfgs, Env1, Added} = xav_a64_env_cfgs(MirFns, xav_a64_collect_entries(MirFns, #{}), StrictP),
+                                                {values, Cfgs, Env1, Added} = xav_a64_env_cfgs(
+                                                    MirFns,
+                                                    xav_a64_collect_entries(MirFns, #{}),
+                                                    case al_truthy(StrictP) of true -> (not al_truthy(AllowPriv)); false -> nil end
+                                                ),
                                                 Entries = case (al_len(Added) =:= 0) of
                                                     true -> Env1;
                                                     false -> xav_a64_env_fix_rounds(Cfgs, Env1, Added, 63)
@@ -5274,7 +5287,20 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                                 V2P = (al_nth(1, xav_mir_dump_root_of(Form, "a64")) =:= 2),
                                                 {values, RmvM, T2Pm} = xav_t2_a64_air_maps(MirFns, Lmod),
                                                 SaInfo = xav_a64_build_sa_ret(Cfgs, Cfgm, MvSets, RmvM, MirFns, Lmod),
-                                                Ctx = al_vec([Am1, RmvM, Cfgm, nil, MvSets, T2Pm, 1, nil, nil, SaInfo, xav_t2_raw_mv_set(MirFns, Lmod)]),
+                                                Ctx = al_vec([
+                                                    Am1,
+                                                    RmvM,
+                                                    Cfgm,
+                                                    nil,
+                                                    MvSets,
+                                                    T2Pm,
+                                                    1,
+                                                    nil,
+                                                    nil,
+                                                    SaInfo,
+                                                    xav_t2_raw_mv_set(MirFns, Lmod),
+                                                    AllowPriv
+                                                ]),
                                                 {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(
                                                     MirFns,
                                                     Entries,
