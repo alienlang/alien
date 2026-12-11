@@ -213,7 +213,8 @@ theorem V2_4_hw_unlock_safety
     (hok : os_vault_v2_access_os_vlt_v2_hw_unlock_ok_typed nm bo fs pl ko aid laid ast au beq leq deq ieq
              bgeq vgeq dgeq ds vs qs fro fa sig up uv ch rp prf cs scp scn = true) :
     nm >= bo /\ aid = laid /\ ast = 1 /\ au = 1 /\ fa = 1 /\ sig = 1 /\ up = 1 /\ uv = 1 /\
-    ch = 1 /\ rp = 1 /\ prf = 32 /\ (cs = 1 -> scn > scp) /\ (cs = 0 -> scn >= scp) := by
+    ch = 1 /\ rp = 1 /\ prf = 32 /\ (cs = 1 -> scn > scp) /\
+    (cs = 0 -> (scp = 0 /\ scn = 0) \/ scn > scp) := by
   unfold os_vault_v2_access_os_vlt_v2_hw_unlock_ok_typed at hok
   simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
              W hnm, W hbo, W hfs, W hpl, W hko, W haid, W hlaid, W hast, W hau,
@@ -232,7 +233,10 @@ theorem V2_4_hw_unlock_safety
                    r_fa, r_sig, r_up, r_uv, r_ch, r_rp, r_prf, _, _, _, _, _, r_cnt⟩
   refine ⟨r_bo, r_aid, r_ast, r_au, r_fa, r_sig, r_up, r_uv, r_ch, r_rp, r_prf, ?_, ?_⟩
   · intro h1; rcases r_cnt with ⟨h0, _⟩ | ⟨_, hgt⟩ <;> omega
-  · intro h0; rcases r_cnt with ⟨_, hge⟩ | ⟨h1, _⟩ <;> omega
+  · intro h0
+    rcases r_cnt with ⟨_, hcond⟩ | ⟨h1, _⟩
+    · exact hcond
+    · omega
 
 /-- V2_5: Passphrase-only unlock is unconditionally denied when hw_required != 0. -/
 theorem V2_5_hw_required_blocks_pass_only (hr : Int) (hhr : inFix61 hr) :
@@ -311,8 +315,8 @@ theorem V2_8_sync_wire_admit_safety
     (hhgt : inFix61 hgt) (hadel : inFix61 adel) (hcq : inFix61 cq)
     (hok : os_vault_v2_access_os_vlt_v2_sync_wire_admit_ok_typed unl sig ig iself ae ueq ekeq pheq
              db sep mep sf pls dseq sop hms wms hcnt hgt adel cq = true) :
-    sig = 1 /\ ig = 1 /\ iself = 0 /\ ae = 1 /\ sep >= mep /\ dseq = pls + 1 /\
-    hms <= wms + 600000 /\ adel = 0 /\ (sop = 1 -> cq = 1) := by
+    sig = 1 /\ ig = 1 /\ iself = 0 /\ ae = 1 /\ sep = mep /\ dseq = pls + 1 /\
+    hms <= wms + 600000 /\ adel = 0 /\ cq = 1 := by
   unfold os_vault_v2_access_os_vlt_v2_sync_wire_admit_ok_typed at hok
   simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
              W hunl, W hsig, W hig, W hiself, W hae, W hueq, W hekeq, W hpheq, W hdb, W hsep,
@@ -337,8 +341,7 @@ theorem V2_8_sync_wire_admit_safety
   have hadd2 := W_add hwms h600k (by unfold inFix61; omega)
   rw [hadd1] at r_dq
   rw [hadd2] at r_sk
-  refine ⟨r_sig, r_ig, r_is, r_ae, r_ep, r_dq, r_sk, r_ad, ?_⟩
-  intro hs1; rcases r_cq with h2 | hq <;> omega
+  exact ⟨r_sig, r_ig, r_is, r_ae, r_ep, r_dq, r_sk, r_ad, r_cq⟩
 
 /-- V2_9: Initiator sync group op enforces finalized parent, OOB fp, exact prev_ep+1, quota sum <= 192 & op=4096 receipt. -/
 theorem V2_9_group_op_initiator_safety
