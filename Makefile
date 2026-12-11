@@ -1563,6 +1563,8 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_v3_policy_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_tcp_srv_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_dualstack_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
@@ -1589,6 +1591,8 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_v3_policy_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_tcp_srv_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_dualstack_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \

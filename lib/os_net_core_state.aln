@@ -96,9 +96,10 @@
     nethandleentry-is-udp nethandleentry-pub-milestone nethandleentry-pub-status
     nethandleentry-pub-claimed nethandleentry-pub-delivered nethandleentry-pub-idem-key
     nethandleentry-pub-quarantined
-    NetInterfaceState make-netinterfacestate make-netinterfacestate-v4 netinterfacestate-p
-    net-ifc-with-epoch-up netinterfacestate-ifc-id netinterfacestate-ifc-epoch netinterfacestate-ifc-up
-    netinterfacestate-addr netinterfacestate-prefix-len netinterfacestate-mtu netinterfacestate-has-v6
+    NetInterfaceState make-netinterfacestate make-netinterfacestate-v4 make-netinterfacestate-v6
+    netinterfacestate-p net-ifc-with-epoch-up netinterfacestate-ifc-id netinterfacestate-ifc-epoch
+    netinterfacestate-ifc-up netinterfacestate-addr netinterfacestate-prefix-len
+    netinterfacestate-mtu netinterfacestate-gateway-v4 netinterfacestate-has-v6
     netinterfacestate-ipv6 netinterfacestate-v6-prefix-len netinterfacestate-link-local-ipv6
     netinterfacestate-gateway-ipv6
     ;; v2 broker retirement, receipt, and transport extension constants & structs
@@ -430,9 +431,9 @@
   ;; CloseRetireReceipt status: caller deadline expired before physical retirement finished.
   (def RECEIPT-TIMED-OUT () -> i64 3)
 
-  ;; Interface liveness, epoch, and optional IPv6 configuration entry (v1 Section 7.2 + v2 Section 1.2).
+  ;; Interface liveness, epoch, certified IPv4 gateway, and optional IPv6 configuration entry.
   (struct NetInterfaceStateRec
-    (ifc-id i64) (ifc-epoch i64) (ifc-up bool) (addr str) (prefix-len i64) (mtu i64)
+    (ifc-id i64) (ifc-epoch i64) (ifc-up bool) (addr str) (prefix-len i64) (mtu i64) (gateway-v4 str)
     (has-v6 bool) (ipv6 str) (v6-prefix-len i64) (link-local-ipv6 str) (gateway-ipv6 str))
   ;; Public NetInterfaceState type alias preserving all v1 6-arg callers and accessors.
   (type NetInterfaceState NetInterfaceStateRec)
@@ -440,14 +441,22 @@
   ;; Construct an IPv4-only NetInterfaceState (backwards-compatible v1 6-arg constructor).
   (def make-netinterfacestate ((ifc-id i64) (ifc-epoch i64) (ifc-up bool)
                                (addr str) (prefix-len i64) (mtu i64)) -> NetInterfaceState
-    (make-netinterfacestaterec ifc-id ifc-epoch ifc-up addr prefix-len mtu nil "" 0 "" ""))
+    (make-netinterfacestaterec ifc-id ifc-epoch ifc-up addr prefix-len mtu "" nil "" 0 "" ""))
 
   ;; Construct a dual-stack v4/v6 NetInterfaceState (v2 Section 1.2).
   (def make-netinterfacestate-v4 ((ifc-id i64) (ifc-epoch i64) (ifc-up bool) (addr str)
                                   (prefix-len i64) (mtu i64) (has-v6 bool) (ipv6 str)
                                   (v6-prefix-len i64) (link-local-ipv6 str)
                                   (gateway-ipv6 str)) -> NetInterfaceState
-    (make-netinterfacestaterec ifc-id ifc-epoch ifc-up addr prefix-len mtu
+    (make-netinterfacestaterec ifc-id ifc-epoch ifc-up addr prefix-len mtu ""
+                               has-v6 ipv6 v6-prefix-len link-local-ipv6 gateway-ipv6))
+
+  ;; Construct a dual-stack v4/v6 NetInterfaceState with certified IPv4 gateway (v3 Section 3.1).
+  (def make-netinterfacestate-v6 ((ifc-id i64) (ifc-epoch i64) (ifc-up bool) (addr str)
+                                  (prefix-len i64) (mtu i64) (gateway-v4 str) (has-v6 bool)
+                                  (ipv6 str) (v6-prefix-len i64) (link-local-ipv6 str)
+                                  (gateway-ipv6 str)) -> NetInterfaceState
+    (make-netinterfacestaterec ifc-id ifc-epoch ifc-up addr prefix-len mtu gateway-v4
                                has-v6 ipv6 v6-prefix-len link-local-ipv6 gateway-ipv6))
 
   ;; Copy NetInterfaceState updating ifc-epoch and ifc-up while preserving all IPv4/IPv6 fields.
@@ -455,9 +464,10 @@
     (make-netinterfacestaterec
       (netinterfacestaterec-ifc-id is) new-ep up
       (netinterfacestaterec-addr is) (netinterfacestaterec-prefix-len is)
-      (netinterfacestaterec-mtu is) (netinterfacestaterec-has-v6 is)
-      (netinterfacestaterec-ipv6 is) (netinterfacestaterec-v6-prefix-len is)
-      (netinterfacestaterec-link-local-ipv6 is) (netinterfacestaterec-gateway-ipv6 is)))
+      (netinterfacestaterec-mtu is) (netinterfacestaterec-gateway-v4 is)
+      (netinterfacestaterec-has-v6 is) (netinterfacestaterec-ipv6 is)
+      (netinterfacestaterec-v6-prefix-len is) (netinterfacestaterec-link-local-ipv6 is)
+      (netinterfacestaterec-gateway-ipv6 is)))
 
   ;; True iff x is a NetInterfaceState record.
   (def (netinterfacestate-p a) ((x a)) -> bool (netinterfacestaterec-p x))
@@ -473,6 +483,8 @@
   (def netinterfacestate-prefix-len ((x NetInterfaceState)) -> i64 (netinterfacestaterec-prefix-len x))
   ;; Return MTU of NetInterfaceState.
   (def netinterfacestate-mtu ((x NetInterfaceState)) -> i64 (netinterfacestaterec-mtu x))
+  ;; Return 4-byte raw certified IPv4 gateway address of NetInterfaceState (or "" when absent).
+  (def netinterfacestate-gateway-v4 ((x NetInterfaceState)) -> str (netinterfacestaterec-gateway-v4 x))
   ;; Return has-v6 flag of NetInterfaceState.
   (def netinterfacestate-has-v6 ((x NetInterfaceState)) -> bool (netinterfacestaterec-has-v6 x))
   ;; Return 16-byte raw IPv6 address of NetInterfaceState (or "" when has-v6 is nil).
@@ -1798,13 +1810,14 @@
              (ext (prof/netinterfacespec-v6-ext ifc))
              (st-ifc
                (if (or (null ext) (not (prof/netinterfacev6ext-has-v6 ext)))
-                 (make-netinterfacestate
-                   (prof/netinterfacespec-ifc-id ifc) 1 t (prof/netinterfacespec-addr ifc)
-                   (prof/netinterfacespec-prefix-len ifc) (prof/netinterfacespec-mtu ifc))
-                 (make-netinterfacestate-v4
+                 (make-netinterfacestate-v6
                    (prof/netinterfacespec-ifc-id ifc) 1 t (prof/netinterfacespec-addr ifc)
                    (prof/netinterfacespec-prefix-len ifc) (prof/netinterfacespec-mtu ifc)
-                   t (prof/netinterfacev6ext-ipv6 ext)
+                   (prof/netinterfacespec-gateway ifc) nil "" 0 "" "")
+                 (make-netinterfacestate-v6
+                   (prof/netinterfacespec-ifc-id ifc) 1 t (prof/netinterfacespec-addr ifc)
+                   (prof/netinterfacespec-prefix-len ifc) (prof/netinterfacespec-mtu ifc)
+                   (prof/netinterfacespec-gateway ifc) t (prof/netinterfacev6ext-ipv6 ext)
                    (prof/netinterfacev6ext-v6-prefix-len ext)
                    (prof/netinterfacev6ext-link-local-ipv6 ext)
                    (prof/netinterfacev6ext-gateway-ipv6 ext)))))
