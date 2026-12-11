@@ -614,11 +614,13 @@
                (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_QUOTA: Space max_bytes exceeded"))
               (t
                (let* ((utags (if (or (null tags) (null (cdr tags))) tags (os-fs-unique-sorted-tags tags)))
-                      (rtree (os-fs-blob-build-tree payload (spacestate-chunk-size sp))))
-                 (if (res/err-p rtree)
+                      (csz (spacestate-chunk-size sp))
+                      (fast-inl (and (fx<= (len payload) 4096) (fx<= (len payload) csz) (fx>= csz 64) (os-fs-pow2-p csz)))
+                      (rtree (if fast-inl nil (os-fs-blob-build-tree payload csz))))
+                 (if (and (not fast-inl) (res/err-p rtree))
                    (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rtree))
-                   (let* ((cid (car (res/ok-val rtree)))
-                          (nodes (cdr (res/ok-val rtree)))
+                   (let* ((cid (if fast-inl (os-fs-leaf-cid payload) (car (res/ok-val rtree))))
+                          (nodes (if fast-inl nil (cdr (res/ok-val rtree))))
                           (om (make-objectmeta oid cid type-bit eff-cls 0 eff-sinks eff-fgn 1
                                                caller-dom (len payload) now-ms now-ms 1 label utags attrs)))
                      (if (not (os-fs-obj-meta-t1-ok om (fsstore-tier st)))
@@ -638,8 +640,8 @@
                                                    (spacestate-root-cid sp) root1 (fx+ (spacestate-used-bytes sp) (len payload))
                                                    (spacestate-snap-bytes sp) ents1 flrs1 lbls1 (spacestate-snapshots sp)
                                                    fc0 (spacestate-sync-peers sp)))
-                              (use-inl (and (fx<= (len payload) 4096) (fx= (len nodes) 1)))
-                              (blobs1 (os-fs-store-put-nodes nodes (fsstore-blobs st-b)))
+                              (use-inl (or fast-inl (and (fx<= (len payload) 4096) (fx= (len nodes) 1))))
+                              (blobs1 (if fast-inl (put (fsstore-blobs st-b) cid payload) (os-fs-store-put-nodes nodes (fsstore-blobs st-b))))
                               (brecs (if use-inl nil (os-fs-blob-nodes-recs nodes space-id nil)))
                               (cp (make-commitpayload sg1 (spacestate-root-cid sp) root1 (fx+ oid 1) (spacestate-obj-epoch sp)
                                                       (spacestate-min-cls sp) (if (spacestate-sync-enabled sp) 1 0)
@@ -658,7 +660,8 @@
                          (keep-caps-on-clean st (os-fs-publish-atomic st-w brecs (list crec) (put (fsstore-spaces st-b) space-id sp1)
                                                blobs1 (fsstore-next-space-id st-b) (fsstore-next-snap-id st-b) oid nil
                                                (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                 (os-fs-rebuild-commit-on s1 space-id sp1 brecs (os-fs-store-put-nodes nodes (map))
+                                                 (os-fs-rebuild-commit-on s1 space-id sp1 brecs
+                                                   (if fast-inl (put (map) cid payload) (os-fs-store-put-nodes nodes (map)))
                                                    (list (make-commitop 1 om (if use-inl 1 0) (if use-inl payload "") 0)) nil oid nil))))))))))))))))
 
   (def os-fs-read ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64) (obj-id i64))
