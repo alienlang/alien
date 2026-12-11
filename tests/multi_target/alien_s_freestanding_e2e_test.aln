@@ -32,6 +32,14 @@
       ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
       (t nil))))
 
+;; Return host CPU architecture from `uname -m` (e.g. "x86_64" or "aarch64"), or "unknown".
+(def- e2e-host-arch () -> str (!fs-ro !exec)
+  (let ((un (or (sh/which "uname") "/bin/uname")))
+    (if (not (sh/exec-p un))
+      "unknown"
+      (let ((r (sys-exec (list un "-m") "")))
+        (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))))
+
 ;; Run a command and assert exit code 0, printing PASS on success.
 (def- e2e-ok ((label str) (argv (list str))) -> str (!io !exec)
   (let ((r (sys-exec argv "")))
@@ -39,16 +47,18 @@
       (progn (e2e-check label t) (cat (at r 1) (at r 2)))
       (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
 
-;; Run a command and assert non-zero exit code containing substr when non-empty.
+;; Run a command and assert non-zero exit code containing a required non-empty diagnostic substr.
 (def- e2e-fail ((label str) (substr str) (argv (list str))) -> bool (!io !exec)
-  (let* ((r (sys-exec argv ""))
-         (rc (at r 0))
-         (out (cat (at r 1) (at r 2))))
-    (cond
-      ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
-      ((and (fx> (len substr) 0) (not (s/contains out substr)))
-       (error (cat "[FAIL] " label ": expected '" substr "' in output, got:\n" out)))
-      (t (e2e-check label t)))))
+  (if (fx= (len substr) 0)
+    (error (cat "[FAIL] " label ": vacuous empty expected error substring"))
+    (let* ((r (sys-exec argv ""))
+           (rc (at r 0))
+           (out (cat (at r 1) (at r 2))))
+      (cond
+        ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
+        ((not (s/contains out substr))
+         (error (cat "[FAIL] " label ": expected '" substr "' in output, got:\n" out)))
+        (t (e2e-check label t))))))
 
 ;; Parse a JSON file emitted by --emit-symmap into a map.
 (def- e2e-parse-json ((path str)) -> (map str any) !fs-ro
@@ -72,7 +82,7 @@
         e
         (e2e-symmap-leaf-loop leaves (fx+ i 1) n name)))))
 
-;; Read an unsigned little-endian integer of width n (1, 2, 4, or 8 bytes; 8-byte checked via u32 pairs) from b at p.
+;; Read an unsigned 16-bit little-endian integer from b at offset p.
 (def- elf-u16 ((b str) (p i64)) -> i64
   (fx+ (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
 
@@ -176,9 +186,9 @@
       (list alien "--target" "x86-64-none" "--file" x64-p "--out-bin" (cat d "/p_x64_no.bin") "--verify-ir"))
     (e2e-fail "build/alien aarch64-none --verify-ir rejects priv without --allow-priv-isa" "--allow-priv-isa"
       (list alien "--target" "aarch64-none" "--file" a64-p "--out-bin" (cat d "/p_a64_no.bin") "--verify-ir"))
-    (e2e-fail "alien-ir-verify rejects x86-64 priv MIR without --allow-priv-isa" ""
+    (e2e-fail "alien-ir-verify rejects x86-64 priv MIR without --allow-priv-isa" "forbidden privileged ISA op under --strict-unpriv"
       (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/p_x64.mir")))
-    (e2e-fail "alien-ir-verify rejects aarch64 priv MIR without --allow-priv-isa" ""
+    (e2e-fail "alien-ir-verify rejects aarch64 priv MIR without --allow-priv-isa" "forbidden privileged/system instruction under --strict-unpriv"
       (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/p_a64.mir")))
     (e2e-fail "alien-ir-verify rejects cross-ISA x64 MIR under --target aarch64-none" "does not match"
       (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/c_x64.mir")))
@@ -190,12 +200,18 @@
       (list irv "--target" "x86-64-none" "--arch" "x86-64" "--strict-unpriv" "--air-file" (cat d "/c_x64.mir")))
     (e2e-fail "L2: alien-ir-verify rejects --allow-priv-isa without --strict-unpriv" "--strict-unpriv"
       (list irv "--target" "x86-64-none" "--allow-priv-isa" "--air-file" (cat d "/p_x64.mir")))
+    (e2e-fail "L-b: alien-ir-verify rejects freestanding --target without --strict-unpriv" "requires --strict-unpriv"
+      (list irv "--target" "x86-64-none" "--air-file" (cat d "/c_x64.mir")))
+    (e2e-fail "L-c: alien-ir-verify rejects duplicate --target flag" "duplicate --target"
+      (list irv "--target" "x86-64-none" "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/c_x64.mir")))
     (e2e-fail "L5: build/alien rejects --ir-verify-bin without --verify-ir" "--verify-ir"
       (list alien "--target" "x86-64-none" "--file" core-f "--out-bin" (cat d "/l5.bin") "--ir-verify-bin" irv))
-    (e2e-fail "L6: build/alien --lean --alien-s rejects --lean-out alias" "--out"
+    (e2e-fail "L6: build/alien --lean --alien-s rejects --lean-out alias" "accepts only --out"
       (list alien "--lean" "--alien-s" "--file" core-f "--lean-out" (cat d "/out.lean")))
-    (e2e-fail "L6: build/alien --lean --alien-s rejects --render-out alias" "--out"
+    (e2e-fail "L6: build/alien --lean --alien-s rejects --render-out alias" "accepts only --out"
       (list alien "--lean" "--alien-s" "--file" core-f "--render-out" (cat d "/out.lean")))
+    (e2e-fail "L-a: build/alien --lean --alien-s sticky rejects --lean-out followed by --out" "accepts only --out"
+      (list alien "--lean" "--alien-s" "--file" core-f "--lean-out" (cat d "/a.lean") "--out" (cat d "/b.lean")))
     (write-file stub "#!/bin/sh\nprintf '%s\\n' \"$*\"\n")
     (sys-exec (list "/bin/chmod" "+x" stub) "")
     (let ((o-x64 (e2e-ok "L2: --lean --alien-s --target x86-64-none forwards --isa-oracle x86-64"
@@ -211,22 +227,35 @@
   (let ((d (cat dir "/t2"))
         (b (cat dir "/t2/out.bin")))
     (sh/mkdir-p d)
-    (e2e-fail "neg hosted --run" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--run" "zero_leaf"))
-    (e2e-fail "neg hosted --jit-aln" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--jit-aln"))
-    (e2e-fail "neg hosted --lib" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-obj" (cat d "/o.o") "--lib"))
-    (e2e-fail "neg hosted --acr" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--acr"))
-    (e2e-fail "neg hosted --xao-cache" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--xao-cache"))
-    (e2e-fail "neg hosted --link-exe" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-obj" (cat d "/o.o") "--link-exe"))
-    (e2e-fail "neg hosted --fmt" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--fmt"))
-    (e2e-fail "neg hosted --render" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--render" "py"))
-    (e2e-fail "neg hosted --verify" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--verify"))
-    (e2e-fail "neg hosted -g" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-obj" (cat d "/o.o") "-g"))
-    (e2e-fail "neg hosted --wasm-strip" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--wasm-strip"))
-    (e2e-fail "neg hosted --gc-size 65536" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--gc-size" "65536"))
-    (e2e-fail "neg hosted --caps io" "" (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--caps" "io"))
-    (e2e-fail "neg path alias --out-bin/--out-obj" "alias"
+    (e2e-fail "neg hosted --run" "does not support --run"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--run" "zero_leaf"))
+    (e2e-fail "neg hosted --jit-aln" "does not support --jit-aln"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--jit-aln" core-f))
+    (e2e-fail "neg hosted --lib" "does not support --lib"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-obj" (cat d "/o.o") "--lib"))
+    (e2e-fail "neg hosted --acr" "does not support --acr"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--acr"))
+    (e2e-fail "neg hosted --xao-cache" "does not support --xao-cache"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--xao-cache" d))
+    (e2e-fail "neg hosted --link-exe" "does not support --link-exe"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-obj" (cat d "/o.o") "--link-exe" (cat d "/o.exe")))
+    (e2e-fail "neg hosted --fmt" "does not support --fmt"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--fmt"))
+    (e2e-fail "neg hosted --render" "does not support --render"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--render" "py"))
+    (e2e-fail "neg hosted --verify" "does not support --verify"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--verify"))
+    (e2e-fail "neg hosted -g" "does not support -g"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-obj" (cat d "/o.o") "-g"))
+    (e2e-fail "neg hosted --wasm-strip" "does not support --wasm-strip"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--wasm-strip"))
+    (e2e-fail "neg hosted --gc-size 65536" "does not support --gc-size"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--gc-size" "65536"))
+    (e2e-fail "neg hosted --caps io" "only supports --caps none"
+      (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--caps" "io"))
+    (e2e-fail "neg path alias --out-bin/--out-obj" "path alias"
       (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" b "--out-obj" b))
-    (e2e-fail "neg path alias --file/--out-bin" "alias"
+    (e2e-fail "neg path alias --file/--out-bin" "path alias"
       (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" core-f))
     t))
 
@@ -254,66 +283,71 @@
     (write-file (cat d "/k_i64.aln") "(def int64_t ((x i64)) -> i64 (return x))\n")
     (write-file (cat d "/k_max.aln") "(def INT64_MAX ((x i64)) -> i64 (return x))\n")
     (write-file (cat d "/k_xsz.aln") "(struct-layout X (a u64)) (def X_SIZEOF ((x i64)) -> i64 (return x))\n")
-    (e2e-fail "header rejects C++ keyword class" ""
+    (e2e-fail "header rejects C++ keyword class" "keyword forbidden"
       (list alien "--target" "x86-64-none" "--file" (cat d "/k_class.aln") "--out-obj" (cat d "/h1.o") "--emit-header" (cat d "/h1.h")))
-    (e2e-fail "header rejects double-underscore foo__bar" ""
+    (e2e-fail "header rejects double-underscore foo__bar" "reserved '__' identifier"
       (list alien "--target" "x86-64-none" "--file" (cat d "/k_du.aln") "--out-obj" (cat d "/h2.o") "--emit-header" (cat d "/h2.h")))
-    (e2e-fail "header rejects stdint typedef int64_t" ""
+    (e2e-fail "header rejects stdint typedef int64_t" "<stdint.h> identifier collision"
       (list alien "--target" "x86-64-none" "--file" (cat d "/k_i64.aln") "--out-obj" (cat d "/h3.o") "--emit-header" (cat d "/h3.h")))
-    (e2e-fail "header rejects stdint macro INT64_MAX" ""
+    (e2e-fail "header rejects stdint macro INT64_MAX" "<stdint.h> identifier collision"
       (list alien "--target" "x86-64-none" "--file" (cat d "/k_max.aln") "--out-obj" (cat d "/h4.o") "--emit-header" (cat d "/h4.h")))
-    (e2e-fail "header rejects struct macro collision X_SIZEOF" ""
+    (e2e-fail "header rejects struct macro collision X_SIZEOF" "identifier collision"
       (list alien "--target" "x86-64-none" "--file" (cat d "/k_xsz.aln") "--out-obj" (cat d "/h5.o") "--emit-header" (cat d "/h5.h")))
-    (if (not (stringp gcc))
-      (print "[SKIP] C99 live x86-64 header link & trap execution: gcc not found")
-      (let ((c1 (cat d "/h_exit42.c"))
-            (e1 (cat d "/h_exit42"))
-            (c2 (cat d "/h_sigill.c"))
-            (e2 (cat d "/h_sigill")))
-        (write-file c1
-          (cat "#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\n#include \"leaves.h\"\n"
-               "void my_panic(void) { _exit(42); }\n"
-               "int main(int argc, char **argv) {\n"
-               "  if (zero_leaf() != 42) return 1;\n"
-               "  if (add_leaf(19, 23) != 42) return 2;\n"
-               "  uint8_t buf[32]; memset(buf, 0, sizeof(buf));\n"
-               "  uint32_t m = 100; uint64_t sq = 23;\n"
-               "  memcpy(buf + framehdr_OFF_magic, &m, 4); memcpy(buf + framehdr_OFF_seq, &sq, 8);\n"
-               "  uint8_t out[16]; memset(out, 0, sizeof(out));\n"
-               "  if (sum_hdr(buf, 32, out, 16) != 123) return 3;\n"
-               "  uint32_t mm = 0;\n"
-               "  if (mmio_ops((uint8_t*)&mm, 4, 0x12345678u) != 0x12345678u || mm != 0x12345678u) return 4;\n"
-               "  uint64_t ab[2] = { 10, 0 };\n"
-               "  if (atom_ops((uint8_t*)ab, 16, 10, 20, 5) != 25 || ab[0] != 25 || ab[1] != 55) return 5;\n"
-               "  if (isr_tick(out, 16, 8) != 7 || out[8] != 7) return 6;\n"
-               "  if (argc > 1 && strcmp(argv[1], \"panic\") == 0) return (int)get_byte(buf, 4, 99);\n"
-               "  return 0;\n}\n"))
-        (write-file c2
-          (cat "#include <stdint.h>\n#include \"leaves.h\"\n"
-               "void my_panic(void) { return; }\n"
-               "int main(void) { uint8_t b[4] = {1,2,3,4}; return (int)get_byte(b, 4, 99); }\n"))
-        (e2e-ok "gcc -std=c99 -Wall -Wextra -Werror link (exit42 panic stub)"
-          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c1 obj "-o" e1))
-        (e2e-ok "live x86-64 C99 normal leaf returns + MMIO + atomics + ISR" (list e1))
-        (let ((r42 (sys-exec (list e1 "panic") "")))
-          (e2e-check "live x86-64 --trap-mode sym:my_panic exits 42" (fx= (at r42 0) 42)))
-        (e2e-ok "gcc -std=c99 -Wall -Wextra -Werror link (faulty returning stub)"
-          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c2 obj "-o" e2))
-        (let* ((rsig (sys-exec (list e2) ""))
-               (rc (at rsig 0)))
-          (e2e-check "live x86-64 faulty returning panic stub faults with SIGILL on trailing ud2"
-            (or (fx= rc -4) (fx= rc 132))))))
-    (if (not (stringp gpp))
-      (print "[SKIP] C++20 g++ header check: g++ not found")
-      (let ((cpp (cat d "/check.cpp"))
-            (cexe (cat d "/check_cpp")))
-        (write-file cpp
-          (cat "#include \"leaves.h\"\n"
-               "extern \"C\" void my_panic(void) {}\n"
-               "int main() { return (zero_leaf() == 42 && add_leaf(7, 35) == 42) ? 0 : 1; }\n"))
-        (e2e-ok "g++ -std=c++20 -Wall -Wextra -Werror link"
-          (list gpp "-std=c++20" "-Wall" "-Wextra" "-Werror" cpp obj "-o" cexe))
-        (e2e-ok "live x86-64 C++20 execution" (list cexe))))
+    (let ((arch (e2e-host-arch)))
+      (cond
+        ((not (equal arch "x86_64"))
+         (print (cat "[SKIP] live x86-64 C99/C++20 link & execution: host arch is " arch)))
+        (t
+         (if (not (stringp gcc))
+           (print "[SKIP] C99 live x86-64 header link & trap execution: gcc not found")
+           (let ((c1 (cat d "/h_exit42.c"))
+                 (e1 (cat d "/h_exit42"))
+                 (c2 (cat d "/h_sigill.c"))
+                 (e2 (cat d "/h_sigill")))
+             (write-file c1
+               (cat "#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\n#include \"leaves.h\"\n"
+                    "void my_panic(void) { _exit(42); }\n"
+                    "int main(int argc, char **argv) {\n"
+                    "  if (zero_leaf() != 42) return 1;\n"
+                    "  if (add_leaf(19, 23) != 42) return 2;\n"
+                    "  uint8_t buf[32]; memset(buf, 0, sizeof(buf));\n"
+                    "  uint32_t m = 100; uint64_t sq = 23;\n"
+                    "  memcpy(buf + framehdr_OFF_magic, &m, 4); memcpy(buf + framehdr_OFF_seq, &sq, 8);\n"
+                    "  uint8_t out[16]; memset(out, 0, sizeof(out));\n"
+                    "  if (sum_hdr(buf, 32, out, 16) != 123) return 3;\n"
+                    "  uint32_t mm = 0;\n"
+                    "  if (mmio_ops((uint8_t*)&mm, 4, 0x12345678u) != 0x12345678u || mm != 0x12345678u) return 4;\n"
+                    "  uint64_t ab[2] = { 10, 0 };\n"
+                    "  if (atom_ops((uint8_t*)ab, 16, 10, 20, 5) != 25 || ab[0] != 25 || ab[1] != 55) return 5;\n"
+                    "  if (isr_tick(out, 16, 8) != 7 || out[8] != 7) return 6;\n"
+                    "  if (argc > 1 && strcmp(argv[1], \"panic\") == 0) return (int)get_byte(buf, 4, 99);\n"
+                    "  return 0;\n}\n"))
+             (write-file c2
+               (cat "#include <stdint.h>\n#include \"leaves.h\"\n"
+                    "void my_panic(void) { return; }\n"
+                    "int main(void) { uint8_t b[4] = {1,2,3,4}; return (int)get_byte(b, 4, 99); }\n"))
+             (e2e-ok "gcc -std=c99 -Wall -Wextra -Werror link (exit42 panic stub)"
+               (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c1 obj "-o" e1))
+             (e2e-ok "live x86-64 C99 normal leaf returns + MMIO + atomics + ISR" (list e1))
+             (let ((r42 (sys-exec (list e1 "panic") "")))
+               (e2e-check "live x86-64 --trap-mode sym:my_panic exits 42" (fx= (at r42 0) 42)))
+             (e2e-ok "gcc -std=c99 -Wall -Wextra -Werror link (faulty returning stub)"
+               (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c2 obj "-o" e2))
+             (let* ((rsig (sys-exec (list e2) ""))
+                    (rc (at rsig 0)))
+               (e2e-check "live x86-64 faulty returning panic stub faults with SIGILL on trailing ud2"
+                 (or (fx= rc -4) (fx= rc 132))))))
+         (if (not (stringp gpp))
+           (print "[SKIP] C++20 g++ header check: g++ not found")
+           (let ((cpp (cat d "/check.cpp"))
+                 (cexe (cat d "/check_cpp")))
+             (write-file cpp
+               (cat "#include \"leaves.h\"\n"
+                    "extern \"C\" void my_panic(void) {}\n"
+                    "int main() { return (zero_leaf() == 42 && add_leaf(7, 35) == 42) ? 0 : 1; }\n"))
+             (e2e-ok "g++ -std=c++20 -Wall -Wextra -Werror link"
+               (list gpp "-std=c++20" "-Wall" "-Wextra" "-Werror" cpp obj "-o" cexe))
+             (e2e-ok "live x86-64 C++20 execution" (list cexe)))))))
     t))
 
 ;; Audit a standalone freestanding ELF64 leaf container for exact PHDR/section/VA/PA/zero-gap invariants.
@@ -724,23 +758,28 @@
       (e2e-check "Stage-1 K10 aarch64 ELF64 container audit"
         (audit-fs-elf64 (cat d "/s1_a64.elf") (cat d "/s1_a64.bin") 183 1107296256 0 1107296256 0 0))
       ;; Live x86-64 Stage-1 execution parity
-      (if (not (stringp gcc))
-        (print "[SKIP] Stage-1 K10 live x86-64 execution: gcc not found")
-        (let ((sc (cat d "/s1_check.c"))
-              (se (cat d "/s1_check")))
-          (write-file sc
-            (cat "#include <stdint.h>\n#include \"s1_x64.h\"\n"
-                 "int main(void) {\n"
-                 "  if (s1_ba_slot_bootable(2, 3, 1) != 1 || s1_ba_slot_bootable(3, 3, 1) != 0) return 1;\n"
-                 "  if (s1_ba_rec_choice(0, 1, 1) != 2 || s1_ba_rec_choice(0, 0, 0) != 4) return 2;\n"
-                 "  if (s1_m5_aospv2_rollover_step(1, 1, 2, 0, 0) != -2) return 3;\n"
-                 "  if (s1_m5_aospv2_rollover_step(2, 1, 2, 0, 13) != 8192) return 4;\n"
-                 "  const uint8_t d[9] = {'1','2','3','4','5','6','7','8','9'};\n"
-                 "  if (s1_crc32c(d, 9, 9) != 0xe3069283LL) return 5;\n"
-                 "  return 0;\n}\n"))
-          (e2e-ok "Stage-1 K10 x86-64 C99 link"
-            (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" sc (cat d "/s1_x64.o") "-o" se))
-          (e2e-ok "Stage-1 K10 live x86-64 execution (Root 5/6 + M5c + CRC32C)" (list se))))
+      (let ((arch (e2e-host-arch)))
+        (cond
+          ((not (equal arch "x86_64"))
+           (print (cat "[SKIP] Stage-1 K10 live x86-64 execution: host arch is " arch)))
+          ((not (stringp gcc))
+           (print "[SKIP] Stage-1 K10 live x86-64 execution: gcc not found"))
+          (t
+           (let ((sc (cat d "/s1_check.c"))
+                 (se (cat d "/s1_check")))
+             (write-file sc
+               (cat "#include <stdint.h>\n#include \"s1_x64.h\"\n"
+                    "int main(void) {\n"
+                    "  if (s1_ba_slot_bootable(2, 3, 1) != 1 || s1_ba_slot_bootable(3, 3, 1) != 0) return 1;\n"
+                    "  if (s1_ba_rec_choice(0, 1, 1) != 2 || s1_ba_rec_choice(0, 0, 0) != 4) return 2;\n"
+                    "  if (s1_m5_aospv2_rollover_step(1, 1, 2, 0, 0) != -2) return 3;\n"
+                    "  if (s1_m5_aospv2_rollover_step(2, 1, 2, 0, 13) != 8192) return 4;\n"
+                    "  const uint8_t d[9] = {'1','2','3','4','5','6','7','8','9'};\n"
+                    "  if (s1_crc32c(d, 9, 9) != 0xe3069283LL) return 5;\n"
+                    "  return 0;\n}\n"))
+             (e2e-ok "Stage-1 K10 x86-64 C99 link"
+               (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" sc (cat d "/s1_x64.o") "-o" se))
+             (e2e-ok "Stage-1 K10 live x86-64 execution (Root 5/6 + M5c + CRC32C)" (list se))))))
       ;; Live qemu-aarch64 Stage-1 execution parity on the exact build/alien s1_a64.bin
       (if (null qemu)
         (print "[SKIP] Stage-1 K10 live qemu-aarch64 execution: qemu-aarch64 not found")
@@ -754,7 +793,8 @@
             "--quoted-def" "xa-a64-hal-priv-src" "--out-obj" (cat d "/hal_p.o")
             "--emit-header" (cat d "/hal_p.h") "--emit-symmap" (cat d "/hal_p.json")
             "--emit-mir" (cat d "/hal_p.mir") "--verify-ir" "--ir-verify-bin" irv))
-    (e2e-fail "AArch64 HAL priv MIR rejected by alien-ir-verify without --allow-priv-isa" ""
+    (e2e-fail "AArch64 HAL priv MIR rejected by alien-ir-verify without --allow-priv-isa"
+      "forbidden privileged/system instruction under --strict-unpriv"
       (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/hal_p.mir")))
     (e2e-ok "AArch64 HAL all 13 leaves --allow-priv-isa --verify-ir"
       (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" hal-src
@@ -765,6 +805,15 @@
       (e2e-check "AArch64 HAL priv (5 leaves) & combined (13 leaves) symmap counts"
         (and (fx= (vec-len (get sm-p "leaves")) 5) (fx= (vec-len (get sm-all "leaves")) 13))))
     t))
+
+;; Check one freestanding_footprint.aln target record, emitting [SKIP] when optional cross tools are absent.
+(def- check-footprint-rec ((label str) (rec (map str any)) (want-status str) (want-leaves i64)) -> bool !io
+  (let ((st (get rec "status")))
+    (if (equal st "skipped")
+      (progn (print (cat "[SKIP] " label ": " (get rec "reason"))) t)
+      (e2e-check label
+        (and (equal st want-status)
+             (or (fx<= want-leaves 0) (fx= (get rec "leaf_count") want-leaves)))))))
 
 ;; Test 7: Run migrated examples/alien_os/embedded/freestanding_footprint.aln (--audit-fixtures & --audit-t0).
 (def- test-migrated-footprint ((dir str)) -> bool (!io !fs !exec)
@@ -778,19 +827,19 @@
                      (list runner "--lib-dir" "lib" fp "--audit-t0" (cat d "/t0"))))
            (pfx (json/parse fx-out))
            (pt0 (json/parse t0-out)))
-      (e2e-check "migrated footprint --audit-fixtures reports audited-fixtures on x86_64-none and aarch64-none"
-        (and (car pfx) (mapp (cdr pfx))
-             (equal (get (get (cdr pfx) "x86_64_none") "status") "audited-fixtures")
-             (equal (get (get (cdr pfx) "aarch64_none") "status") "audited-fixtures")))
-      (e2e-check "migrated footprint --audit-t0 reports layer1_t0_audited (4 leaves) on both ISAs"
-        (and (car pt0) (mapp (cdr pt0))
-             (equal (get (get (cdr pt0) "x86_64_none") "status") "layer1_t0_audited")
-             (equal (get (get (cdr pt0) "aarch64_none") "status") "layer1_t0_audited")
-             (fx= (get (get (cdr pt0) "x86_64_none") "leaf_count") 4)
-             (fx= (get (get (cdr pt0) "aarch64_none") "leaf_count") 4))))))
+      (e2e-check "migrated footprint JSON reports valid"
+        (and (car pfx) (mapp (cdr pfx)) (car pt0) (mapp (cdr pt0))))
+      (check-footprint-rec "migrated footprint --audit-fixtures x86_64-none"
+        (get (cdr pfx) "x86_64_none") "audited-fixtures" 0)
+      (check-footprint-rec "migrated footprint --audit-fixtures aarch64-none"
+        (get (cdr pfx) "aarch64_none") "audited-fixtures" 0)
+      (check-footprint-rec "migrated footprint --audit-t0 x86_64-none (4 leaves)"
+        (get (cdr pt0) "x86_64_none") "layer1_t0_audited" 4)
+      (check-footprint-rec "migrated footprint --audit-t0 aarch64-none (4 leaves)"
+        (get (cdr pt0) "aarch64_none") "layer1_t0_audited" 4))))
 
 ;; Run the full Track A Wave 2c end-to-end integration test suite.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien (e2e-bin "ALIEN_CLI" "./build/alien"))
          (irv (e2e-bin "IR_VERIFY" "./build/alien-ir-verify"))
          (dir (sh/mktemp-dir "alien-s-fs-e2e"))
