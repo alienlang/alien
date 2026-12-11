@@ -539,6 +539,17 @@
         ((res/Ok su) su)
         ((res/Err _) nil))))
 
+  ;; True when `s` begins with a recognized CSP directive name followed by ASCII whitespace.
+  (def- starts-csp-directive? ((s str)) -> bool
+    (let* ((lo (bytes-ascii-downcase s)) (n (len lo)))
+      (or (and (fx>= n 12) (equal (sub lo 0 12) "connect-src "))
+          (and (fx>= n 12) (equal (sub lo 0 12) "default-src "))
+          (and (fx>= n 11) (equal (sub lo 0 11) "script-src "))
+          (and (fx>= n 8) (equal (sub lo 0 8) "img-src "))
+          (and (fx>= n 10) (equal (sub lo 0 10) "style-src "))
+          (and (fx>= n 10) (equal (sub lo 0 10) "frame-src "))
+          (and (fx>= n 16) (equal (sub lo 0 16) "frame-ancestors ")))))
+
   ;; Validate `target-url` via `sec_url` (rejecting javascript:/data:/file:/http:/private IPs/control bytes)
   ;; and enforce `csp-connect` (`'none'` blocks all, `'self'` same-origin only, explicit `https://host` origins).
   ;; Returns `(t . canonical-url)` or `(nil . err-reason)`.
@@ -561,9 +572,7 @@
                      (c-trim (bi/fg-trim csp-connect))
                      (hdr (cond
                             ((fx= (len c-trim) 0) "connect-src 'self'")
-                            ((or (and (fx>= (len c-trim) 12) (equal (bytes-ascii-downcase (sub c-trim 0 12)) "connect-src "))
-                                 (fx>= (string-find c-trim ";" 0) 0))
-                             c-trim)
+                            ((starts-csp-directive? c-trim) c-trim)
                             (t (cat "connect-src " c-trim))))
                      (cpol (csp/csp-parse-header hdr)))
                 (if (csp/csp-allows-resource? cpol (csp/RES-CONNECT) doc-orig canon "" "")
@@ -614,7 +623,16 @@
              (and (fx>= (len url-s) 2) (fx= (byte url-s 0) 47) (fx= (byte url-s 1) 47))
              (not (equal (bytes-ascii-upcase meth-s) "GET")))
          (let ((plan (d11/dom-plan-fetch-json base-url url-s meth-s)))
-           (if (and (fx>= (len plan) 11) (equal (sub plan 0 11) "{\"ok\":true,")) (cons t url-s) (cons nil plan))))
+           (if (and (fx>= (len plan) 11) (equal (sub plan 0 11) "{\"ok\":true,"))
+             (let* ((pol-url (u/make-urlpolicy nil nil nil 0))
+                    (bsu (parse-base-url base-url))
+                    (resolved (if (and (not (null bsu)) (not (has-scheme? url-s 0 (len url-s))))
+                                (u/sec-url-resolve bsu url-s pol-url)
+                                (u/sec-url-parse url-s pol-url))))
+               (match resolved
+                 ((res/Ok su) (cons t (u/safeurl-canonical su)))
+                 ((res/Err _) (cons t url-s))))
+             (cons nil plan))))
         (t (cons t url-s)))))
 
   ;; Filter elements of vector `xs` keeping those where `(keep? elem)` is true.

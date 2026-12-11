@@ -105,8 +105,8 @@
         (and (fx>= cp 8234) (fx<= cp 8238))
         (and (fx>= cp 8294) (fx<= cp 8297))))
 
-  ;; Decode one UTF-8 scalar from `s` at byte `i` -> `(pair cp next-i)` (invalid byte -> U+FFFD, +1).
-  (def- utf8-next ((s str) (i i64) (n i64)) -> (pair i64 i64)
+  ;; Strict RFC 3629 UTF-8 decoder: rejects overlongs, UTF-16 surrogates, and > U+10FFFF (`-1` on invalid byte).
+  (def- utf8-next-checked ((s str) (i i64) (n i64)) -> (pair i64 i64)
     (let ((b0 (byte s i)))
       (cond
         ((fx< b0 128) (cons b0 (fx+ i 1)))
@@ -114,25 +114,34 @@
          (let ((b1 (byte s (fx+ i 1))))
            (if (fx= (fxand b1 192) 128)
              (cons (fxor (fxshl (fxand b0 31) 6) (fxand b1 63)) (fx+ i 2))
-             (cons 65533 (fx+ i 1)))))
+             (cons -1 (fx+ i 1)))))
         ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
          (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
-           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                    (not (and (fx= b0 224) (fx< b1 160)))
+                    (not (and (fx= b0 237) (fx>= b1 160))))
              (cons (fxor (fxshl (fxand b0 15) 12) (fxor (fxshl (fxand b1 63) 6) (fxand b2 63))) (fx+ i 3))
-             (cons 65533 (fx+ i 1)))))
+             (cons -1 (fx+ i 1)))))
         ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
          (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
-           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                    (not (and (fx= b0 240) (fx< b1 144)))
+                    (not (and (fx= b0 244) (fx>= b1 144))))
              (cons (fxor (fxshl (fxand b0 7) 18) (fxor (fxshl (fxand b1 63) 12)
                      (fxor (fxshl (fxand b2 63) 6) (fxand b3 63)))) (fx+ i 4))
-             (cons 65533 (fx+ i 1)))))
-        (t (cons 65533 (fx+ i 1))))))
+             (cons -1 (fx+ i 1)))))
+        (t (cons -1 (fx+ i 1))))))
+
+  ;; Decode one UTF-8 scalar from `s` at byte `i` -> `(pair cp next-i)` (invalid byte -> U+FFFD, +1).
+  (def- utf8-next ((s str) (i i64) (n i64)) -> (pair i64 i64)
+    (let ((r (utf8-next-checked s i n)))
+      (if (fx< (car r) 0) (cons 65533 (cdr r)) r)))
 
   (def- strip-chrome-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let* ((r (utf8-next s i n)) (cp (car r)) (ni (cdr r)))
-        (if (v18-bidi-control-cp? cp)
+      (let* ((r (utf8-next-checked s i n)) (cp (car r)) (ni (cdr r)))
+        (if (or (fx< cp 0) (v18-bidi-control-cp? cp))
           (strip-chrome-go s ni n sb)
           (strip-chrome-go s ni n (strbuf-push-str! sb (sub s i ni)))))))
 
@@ -206,7 +215,7 @@
           st))))
 
   (def- unwind-to-floor ((es (list BidiEntry)) (fl i64)) -> (list BidiEntry)
-    (if (fx<= (len es) fl) es (unwind-to-floor (cdr es) fl)))
+    (if (or (null es) (null (cdr es)) (fx<= (len es) fl)) es (unwind-to-floor (cdr es) fl)))
 
   ;; Close an inline element scope: unwind stack to exact `scope_floor` and restore parent counters.
   (def v18-bidi-close-scope ((st BidiStack) (parent-floor i64) (parent-eov i64) (parent-iov i64)) -> BidiStack

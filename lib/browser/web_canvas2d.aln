@@ -503,7 +503,7 @@
   (def canvas2d-fill-linear-gradient ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64)
                                       (c0 i64) (c1 i64) (stops i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
     (cond
-      ((not (fx= (vs/sec-css-gradient-ok 1 stops 1 1) 1)) (res/Err "ERR_LIMIT: invalid gradient stops"))
+      ((or (fx< stops 2) (fx> stops 8) (not (fx= (vs/sec-css-gradient-ok 1 stops 1 1) 1))) (res/Err "ERR_LIMIT: invalid gradient stops"))
       ((or (not (coord-ok? rx)) (not (coord-ok? ry)) (fx<= rw 0) (fx<= rh 0) (fx> rw 4096) (fx> rh 4096)) (res/Ok c))
       (t
        (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c))
@@ -534,7 +534,7 @@
     (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c))
            (n (imin (len txt) 256)) (col (canvasstatev16-fill c))
            (sa (eff-alpha col (canvasstatev16-alpha c))))
-      (if (or (fx= n 0) (fx<= sa 0))
+      (if (or (fx= n 0) (fx<= sa 0) (not (coord-ok? x)) (not (coord-ok? y)))
         (res/Ok c)
         (let ((cost (fx+ (fx* cw ch) (fx* n 25))))
           (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
@@ -561,14 +561,18 @@
            (draw-img-go! (put-blend-px! dst cw x y (u8-vec-ref src so) (u8-vec-ref src (fx+ so 1)) (u8-vec-ref src (fx+ so 2)) sa nil)
              cw src sw sh dx0 dy0 dw dh y y1 (fx+ x 1) x0 x1 ga))))))
 
-  ;; Expose a canvas as an immutable ImgSnapV16 for canvas-to-canvas drawImage (preserving tainted bit!).
+  ;; True when an origin string is opaque (`""` or `"null"`), which never matches any origin including itself.
+  (def- opaque-origin-str? ((o str)) -> bool (or (fx= (len o) 0) (equal o "null")))
+
+  ;; Expose a canvas as an immutable ImgSnapV16 for canvas-to-canvas drawImage (preserving tainted & opaque provenance!).
   (def canvas2d-as-snap ((c CanvasStateV16)) -> ImgSnapV16
-    (make-imgsnapv16 (canvasstatev16-rgba c) (canvasstatev16-w c) (canvasstatev16-h c)
-      (canvasstatev16-doc-origin c) nil (canvasstatev16-tainted c) t))
+    (let ((o (canvasstatev16-doc-origin c)))
+      (make-imgsnapv16 (canvasstatev16-rgba c) (canvasstatev16-w c) (canvasstatev16-h c)
+        o (opaque-origin-str? o) (canvasstatev16-tainted c) t)))
 
   ;; drawImage from coupled immutable snapshot:
   ;; - Pending/broken/unready/out-of-range snapshot -> strict no-op (checks sw,sh <= 4096 BEFORE sw*sh*4!);
-  ;; - Admitted snapshot -> atomically updates dst.tainted := dst.tainted || src.tainted || (src.origin != doc.origin) || src.opaque!
+  ;; - Admitted snapshot -> atomically updates dst.tainted := dst.tainted || src.tainted || (src.origin != doc.origin) || src.opaque || opaque origin!
   (def canvas2d-draw-image ((c CanvasStateV16) (snap ImgSnapV16) (dx i64) (dy i64) (dw i64) (dh i64) (turn-id i64))
                            -> (res/Result CanvasStateV16 str)
     (let ((sw (imgsnapv16-w snap)) (sh (imgsnapv16-h snap)))
@@ -583,8 +587,9 @@
                 (x0 (iclamp dx 0 cw)) (y0 (iclamp dy 0 ch))
                 (x1 (iclamp (fx+ dx dw) x0 cw)) (y1 (iclamp (fx+ dy dh) y0 ch))
                 (apx (fx* (fx- x1 x0) (fx- y1 y0)))
+                (so (imgsnapv16-origin snap)) (do0 (canvasstatev16-doc-origin c))
                 (new-taint (or (canvasstatev16-tainted c) (imgsnapv16-tainted snap) (imgsnapv16-opaque snap)
-                               (not (equal (imgsnapv16-origin snap) (canvasstatev16-doc-origin c))))))
+                               (opaque-origin-str? so) (opaque-origin-str? do0) (not (equal so do0)))))
            (if (fx= apx 0)
              (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
                         (canvasstatev16-raster-px c) (canvasstatev16-segs c) 0))

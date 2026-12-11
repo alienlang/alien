@@ -99,14 +99,19 @@
            (find-tpl-expr-end s (skip-backtick s (fx+ i 1) n (fx+ dep 1)) n br dep))
           (t (find-tpl-expr-end s (fx+ i 1) n br dep))))))
 
-  ;; True if expression contains any operator with lower precedence than `+` or binary ops needing grouping.
-  (def- expr-needs-parens? ((s str) (i i64) (n i64)) -> bool
+  ;; True if expression contains a top-level (depth 0, outside quotes) operator with precedence <= `+` needing grouping.
+  (def- expr-needs-parens? ((s str) (i i64) (n i64) (dep i64)) -> bool
     (if (fx>= i n) nil
       (let ((b (byte s i)))
-        (if (or (fx= b 43) (fx= b 45) (fx= b 63) (fx= b 58) (fx= b 60) (fx= b 62)
-                (fx= b 61) (fx= b 38) (fx= b 124) (fx= b 94) (fx= b 44))
-          t
-          (expr-needs-parens? s (fx+ i 1) n)))))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (expr-needs-parens? s (skip-quoted s (fx+ i 1) n b) n dep))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (expr-needs-parens? s (fx+ i 1) n (fx+ dep 1)))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (expr-needs-parens? s (fx+ i 1) n (if (fx> dep 0) (fx- dep 1) 0)))
+          ((and (fx= dep 0)
+                (or (fx= b 43) (fx= b 45) (fx= b 63) (fx= b 58) (fx= b 60) (fx= b 62)
+                    (fx= b 61) (fx= b 38) (fx= b 124) (fx= b 94) (fx= b 44)))
+           t)
+          (t (expr-needs-parens? s (fx+ i 1) n dep))))))
 
   ;; Desugar template literal starting at byte `i` (one past opening backtick) until closing backtick.
   ;; Returns `(tuple next-i out has-interp?)` so interpolated templates are parenthesized against unary/mul precedence.
@@ -139,7 +144,7 @@
              (match inner
                ((res/Err _) (vec -1 "" nil))
                ((res/Ok sub-js)
-                (let* ((needs-p (expr-needs-parens? sub-js 0 (len sub-js)))
+                (let* ((needs-p (expr-needs-parens? sub-js 0 (len sub-js) 0))
                        ((b5 !strbuf) (if needs-p
                                        (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! b4 40) sub-js) ")")
                                        (strbuf-push-str! b4 sub-js))))
