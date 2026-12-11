@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -124,6 +127,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -3564,6 +3578,7 @@ func xalStR16Malformed() any {
 	e6 := xalErrOf(xalParseXao1("XAO1 o1_\nXAO1 o2_\nEND\n"))
 	e7 := xalErrOf(xalParseXao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n"))
 	e8 := xalErrOf(xalParseXao1("XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n"))
+	e9 := xalErrOf(xalParseXao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 0100009021000091\nTEXT_REL_A64_ADR21 4 foo\nEND\n"))
 	ex1 := xalErrOf(xalDecodeXao2Safe(alCat("XAO7", xalZeros(88))))
 	ex2 := xalErrOf(xalDecodeXao2Safe(bytesConcat([]any{"XAO7", bytesU32(32), bytesU32(3), xalZeros(80), "o1_"})))
 	ex3 := xalErrOf(xalDecodeXao2Safe(bytesConcat([]any{"XAO7", bytesU32(16), bytesU32(3), bytesU32(0), bytesU32(5), xalZeros(72), "o1_12345"})))
@@ -3605,6 +3620,7 @@ func xalStR16Malformed() any {
 		alTruthy(e6) &&
 		alTruthy(e7) &&
 		alTruthy(e8) &&
+		alTruthy(e9) &&
 		alTruthy(ex1) &&
 		alTruthy(ex2) &&
 		alTruthy(ex3) &&

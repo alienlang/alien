@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -4179,6 +4179,45 @@ def xa_be_a64_w256_selftest():
         None,
         True
     )
+    live16 = xa_be_a64_peep_pair_ldst_ex(
+        [
+            [sym("add-i"), 2, 1, 16],
+            [sym("movz"), 16, 42, 0],
+            [sym("ldr-rq"), 0, 20, 1, 0],
+            [sym("ldr-rq"), 1, 20, 2, 0],
+            [sym("add-r"), 0, 0, 16],
+            [sym("ret")]
+        ],
+        None,
+        None
+    )
+    live16_br = xa_be_a64_peep_pair_ldst_ex(
+        [
+            [sym("add-i"), 2, 1, 16],
+            [sym("movz"), 16, 42, 0],
+            [sym("ldr-rq"), 0, 20, 1, 0],
+            [sym("ldr-rq"), 1, 20, 2, 0],
+            [sym("b"), ".Luse16"],
+            [sym("lbl"), ".Luse16"],
+            [sym("add-r"), 0, 0, 16],
+            [sym("ret")]
+        ],
+        None,
+        None
+    )
+    dead16_ok = xa_be_a64_peep_pair_ldst_ex(
+        [
+            [sym("add-i"), 2, 1, 16],
+            [sym("movz"), 16, 42, 0],
+            [sym("ldr-rq"), 0, 20, 1, 0],
+            [sym("ldr-rq"), 1, 20, 2, 0],
+            [sym("movz"), 16, 99, 0],
+            [sym("add-r"), 0, 0, 16],
+            [sym("ret")]
+        ],
+        None,
+        None
+    )
     pr = xa_air_parse_str(xa_be_a64_w256_selftest_src())
     fn0 = (head(xa_air_mod_funcs(tail(pr))) if al_truthy(head(pr)) else None)
     fn1 = (None if (fn0 is None) else xa_be_a64_neon_w256_fn(fn0))
@@ -4233,38 +4272,74 @@ def xa_be_a64_w256_selftest():
                                                                     (
                                                                         (
                                                                             (
-                                                                                xa_be_a64_ir_has_op_p(ir, sym("v-fadd"))
-                                                                                if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("stp-q-off")))
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            xa_be_a64_ir_has_op_p(ir, sym("v-fadd"))
+                                                                                            if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("stp-q-off")))
+                                                                                            else None
+                                                                                        )
+                                                                                        if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("ldp-q-off")))
+                                                                                        else None
+                                                                                    )
+                                                                                    if (not (ir is None))
+                                                                                    else None
+                                                                                )
+                                                                                if al_truthy(dv_ok)
                                                                                 else None
                                                                             )
-                                                                            if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("ldp-q-off")))
+                                                                            if al_truthy(lf_ok)
                                                                             else None
                                                                         )
-                                                                        if (not (ir is None))
+                                                                        if al_truthy(b_no_h4)
                                                                         else None
                                                                     )
-                                                                    if al_truthy(dv_ok)
+                                                                    if al_truthy(b_strip)
                                                                     else None
                                                                 )
-                                                                if al_truthy(lf_ok)
+                                                                if (not al_truthy(xa_air_opt_lv_avx2_p(bfn1)))
                                                                 else None
                                                             )
-                                                            if al_truthy(b_no_h4)
+                                                            if (not (bfn1 is None))
                                                             else None
                                                         )
-                                                        if al_truthy(b_strip)
+                                                        if (not al_truthy(xa_air_opt_lv_avx2_p(fn1)))
                                                         else None
                                                     )
-                                                    if (not al_truthy(xa_air_opt_lv_avx2_p(bfn1)))
+                                                    if (not (fn1 is None))
                                                     else None
                                                 )
-                                                if (not (bfn1 is None))
+                                                if al_equal(dead16_ok, [
+                                                    [sym("add-i"), 2, 1, 16],
+                                                    [sym("movz"), 16, 42, 0],
+                                                    [sym("add-r"), 16, 20, 1],
+                                                    [sym("ldp-q-off"), 0, 1, 16, 0],
+                                                    [sym("movz"), 16, 99, 0],
+                                                    [sym("add-r"), 0, 0, 16],
+                                                    [sym("ret")]
+                                                ])
                                                 else None
                                             )
-                                            if (not al_truthy(xa_air_opt_lv_avx2_p(fn1)))
+                                            if al_equal(live16_br, [
+                                                [sym("add-i"), 2, 1, 16],
+                                                [sym("movz"), 16, 42, 0],
+                                                [sym("ldr-rq"), 0, 20, 1, 0],
+                                                [sym("ldr-rq"), 1, 20, 2, 0],
+                                                [sym("b"), ".Luse16"],
+                                                [sym("lbl"), ".Luse16"],
+                                                [sym("add-r"), 0, 0, 16],
+                                                [sym("ret")]
+                                            ])
                                             else None
                                         )
-                                        if (not (fn1 is None))
+                                        if al_equal(live16, [
+                                            [sym("add-i"), 2, 1, 16],
+                                            [sym("movz"), 16, 42, 0],
+                                            [sym("ldr-rq"), 0, 20, 1, 0],
+                                            [sym("ldr-rq"), 1, 20, 2, 0],
+                                            [sym("add-r"), 0, 0, 16],
+                                            [sym("ret")]
+                                        ])
                                         else None
                                     )
                                     if al_equal(vol, [[sym("add-i"), 2, 1, 16], [sym("ldr-rq"), 0, 20, 1, 0], [sym("ldr-rq"), 1, 20, 2, 0]])
