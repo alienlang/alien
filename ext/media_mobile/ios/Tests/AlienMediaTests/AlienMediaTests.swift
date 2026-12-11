@@ -385,6 +385,34 @@ final class AlienMediaTests: XCTestCase {
         let badUtf8 = AlienMediaMeta(icc: nil, exif: Data([0xff, 0xfe]), xmp: Data([0xff, 0xfe]))
         XCTAssertNil(badUtf8.xmpString)
         XCTAssertEqual(badUtf8.exifOrientation, 1)
+
+        // P15 parity: valid EXIF with Orientation=6 at IFD0 entry index 70 (> 64, <= 256)
+        var longExif: [UInt8] = [0x49, 0x49, 42, 0, 8, 0, 0, 0, 71, 0]
+        for idx in 0..<70 {
+            let tag = UInt16(0x0200 + idx)
+            longExif.append(contentsOf: [UInt8(tag & 0xff), UInt8(tag >> 8), 3, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+        }
+        longExif.append(contentsOf: [0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0])
+        longExif.append(contentsOf: [0, 0, 0, 0])
+        XCTAssertEqual(AlienMediaMeta(icc: nil, exif: Data(longExif), xmp: nil).exifOrientation, 6)
+
+        // P15 parity: truncated IFD0 (missing 4-byte next-IFD pointer) must fail closed to 1
+        let truncExif = Data(longExif.dropLast(4))
+        XCTAssertEqual(AlienMediaMeta(icc: nil, exif: truncExif, xmp: nil).exifOrientation, 1)
+
+        // P15 parity: ifdOff < 8 (overlapping TIFF header) must fail closed to 1
+        let overlapExif = Data([0x49, 0x49, 42, 0, 2, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(AlienMediaMeta(icc: nil, exif: overlapExif, xmp: nil).exifOrientation, 1)
+
+        // P15 parity: malformed first 0x0112 tag (type=4) must fail closed to 1 even if followed by valid 0x0112
+        let dupExif = Data([
+            0x49, 0x49, 42, 0, 8, 0, 0, 0,
+            2, 0,
+            0x12, 0x01, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0,
+            0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0,
+            0, 0, 0, 0,
+        ])
+        XCTAssertEqual(AlienMediaMeta(icc: nil, exif: dupExif, xmp: nil).exifOrientation, 1)
     }
 
     func testDecodeThumbnail() throws {
