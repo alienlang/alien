@@ -227,14 +227,18 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
     const str = String(s || '');
     if (str.length > MAX_IN_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
     const b = TE.encode(str);
-    if (b.length > MAX_IN_BYTES) { b.fill(0); throw new Error('ERR_SIZE: input exceeds 1 MiB cap'); }
-    const al = b.length || 1;
-    const p = Number(ex.alien_wasm_alloc(al));
-    if (p <= 0) { b.fill(0); throw new Error('ERR_NOMEM: vaultd_v2 alloc failed'); }
-    if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
-    const h = { p, len: b.length, al, b };
-    hs.push(h);
-    return h;
+    try {
+      if (b.length > MAX_IN_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
+      const al = b.length || 1;
+      const p = Number(ex.alien_wasm_alloc(al));
+      if (p <= 0) throw new Error('ERR_NOMEM: vaultd_v2 alloc failed');
+      if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
+      const h = { p, len: b.length, al };
+      hs.push(h);
+      return h;
+    } finally {
+      b.fill(0);
+    }
   };
   try {
     const inst = new WebAssembly.Instance(wasmModule, {});
@@ -274,7 +278,6 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
   } finally {
     if (outSlice) outSlice.fill(0);
     for (const h of hs) {
-      try { h.b.fill(0); } catch (_) {}
       if (ex && ex.memory) {
         try { if (h.p > 0) new Uint8Array(ex.memory.buffer, h.p, h.al).fill(0); } catch (_) {}
         try { if (h.p > 0 && typeof ex.alien_wasm_free === 'function') ex.alien_wasm_free(h.p); } catch (_) {}
