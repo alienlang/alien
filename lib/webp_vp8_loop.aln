@@ -1,4 +1,5 @@
 ;;; RFC 6386 VP8 post-reconstruction in-place loop filter (simple and normal 4/6-tap luma & chroma).
+;;; Normal MB/inner H/V edges dispatch to R5 u8-vec-vp8-lpf; Y-only simple filter stays in pure Alien.
 
 (module webp_vp8_loop
   (export vp8-lf-params vp8-loop-filter-y! vp8-loop-filter-uv!)
@@ -14,10 +15,6 @@
   ;; Branchless absolute value of a signed fixnum using sign-mask XOR.
   (defmacro iabs-inl (x)
     `(let* ((d# ,x) (m# (fxshr d# 60))) (fx- (fxxor d# m#) m#)))
-
-  ;; Non-negative iff |d| <= lim (3 ops instead of 7-op iabs + sub).
-  (defmacro abs-le-mask (d lim)
-    `(let ((d# ,d) (l# ,lim)) (fxor (fx+ l# d#) (fx- l# d#))))
 
   ;; Computes packed per-macroblock filter params: (lvl << 16) | (ilevel << 8) | hev_thresh.
   ;; Returns 0 when clamped lvl <= 0 (meaning skip this macroblock).
@@ -36,10 +33,6 @@
                (il (if (fx< il0 1) 1 il0))
                (hev (cond ((fx>= lvl 40) 2) ((fx>= lvl 15) 1) (t 0))))
           (fxor (fxshl lvl 16) (fxor (fxshl il 8) hev))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Specialized vertical-edge loops (5 register params; packed lim = thresh2 | il<<10 | hev<<18)
-  ;; ---------------------------------------------------------------------------
 
   ;; Simple vertical edge filter (step = 1) using u32 load + u16 store.
   (def- simple-v-loop! ((pl !u8-vec) (p i64) (st i64) (cnt i64) (thresh2 i64)) -> !u8-vec
@@ -61,125 +54,6 @@
                 pl)))
         (simple-v-loop! pl1 (fx+ p st) st (fx- cnt 1) thresh2))))
 
-  ;; Normal vertical macroblock-edge (6-tap / 2-tap HEV) loop: 5 register params + iabs-free inner mask.
-  (def- normal-mb-v-loop! ((pl !u8-vec) (p i64) (st i64) (cnt i64) (lim i64)) -> !u8-vec
-    (if (fx<= cnt 0)
-      pl
-      (let* ((w0 (u8-vec-u32-at pl (fx- p 4)))
-             (w1 (u8-vec-u32-at pl p))
-             (p1 (fxand (fxshr w0 16) 255))
-             (p0 (fxshr w0 24))
-             (q0 (fxand w1 255))
-             (q1 (fxand (fxshr w1 8) 255))
-             (dq0 (fx- q0 p0))
-             (dp1 (fx- p1 q1))
-             ((pl1 !u8-vec)
-              (if (fx= (fxor dq0 dp1) 0)
-                pl
-                (let* ((thresh2 (fxand lim 1023))
-                       (it (fxand (fxshr lim 10) 255))
-                       (d10 (fx- p1 p0))
-                       (dq10 (fx- q1 q0))
-                       (m0 (fxor (fx- thresh2 (fx+ (fxshl (iabs-inl dq0) 2) (iabs-inl dp1)))
-                                 (fxor (abs-le-mask d10 it) (abs-le-mask dq10 it)))))
-                  (if (fx< m0 0)
-                    pl
-                    (let* ((p3 (fxand w0 255))
-                           (p2 (fxand (fxshr w0 8) 255))
-                           (q2 (fxand (fxshr w1 16) 255))
-                           (q3 (fxshr w1 24))
-                           (m2 (fxor (abs-le-mask (fx- p3 p2) it)
-                                     (fxor (abs-le-mask (fx- p2 p1) it)
-                                           (fxor (abs-le-mask (fx- q3 q2) it)
-                                                 (abs-le-mask (fx- q2 q1) it))))))
-                      (if (fx< m2 0)
-                        pl
-                        (let* ((hev (fxshr lim 18))
-                               (a (s8-inl (fx+ (fx* 3 dq0) (s8-inl dp1)))))
-                          (if (fx< (fxor (abs-le-mask d10 hev) (abs-le-mask dq10 hev)) 0)
-                            (let ((a1 (fxshr (s8-inl (fx+ a 4)) 3))
-                                  (a2 (fxshr (s8-inl (fx+ a 3)) 3)))
-                              (if (fx= (fxor a1 a2) 0)
-                                pl
-                                (u8-vec-set-u16 pl (fx- p 1)
-                                                (fxor (u8-inl (fx+ p0 a2)) (fxshl (u8-inl (fx- q0 a1)) 8)))))
-                            (let ((a1 (fxshr (fx+ (fx* 27 a) 63) 7)))
-                              (if (fx= a1 0)
-                                pl
-                                (let* ((a2 (fxshr (fx+ (fx* 18 a) 63) 7))
-                                       (a3 (fxshr (fx+ (fx* 9 a) 63) 7))
-                                       (w56 (fxor (u8-inl (fx+ p2 a3))
-                                                  (fxor (fxshl (u8-inl (fx+ p1 a2)) 8)
-                                                        (fxor (fxshl (u8-inl (fx+ p0 a1)) 16)
-                                                              (fxor (fxshl (u8-inl (fx- q0 a1)) 24)
-                                                                    (fxor (fxshl (u8-inl (fx- q1 a2)) 32)
-                                                                          (fxor (fxshl (u8-inl (fx- q2 a3)) 40)
-                                                                                (fxshl q3 48)))))))))
-                                  (u8-vec-set-u56 pl (fx- p 3) w56)))))))))))))
-        (normal-mb-v-loop! pl1 (fx+ p st) st (fx- cnt 1) lim))))
-
-  ;; Normal vertical inner-edge (4-tap / 2-tap HEV) loop: 5 register params + iabs-free inner mask.
-  (def- normal-in-v-loop! ((pl !u8-vec) (p i64) (st i64) (cnt i64) (lim i64)) -> !u8-vec
-    (if (fx<= cnt 0)
-      pl
-      (let* ((w0 (u8-vec-u32-at pl (fx- p 4)))
-             (w1 (u8-vec-u32-at pl p))
-             (p1 (fxand (fxshr w0 16) 255))
-             (p0 (fxshr w0 24))
-             (q0 (fxand w1 255))
-             (q1 (fxand (fxshr w1 8) 255))
-             (dq0 (fx- q0 p0))
-             (dp1 (fx- p1 q1))
-             ((pl1 !u8-vec)
-              (if (fx= (fxor dq0 dp1) 0)
-                pl
-                (let* ((thresh2 (fxand lim 1023))
-                       (it (fxand (fxshr lim 10) 255))
-                       (dpq (iabs-inl dq0))
-                       (d10 (fx- p1 p0))
-                       (dq10 (fx- q1 q0))
-                       (m0 (fxor (fx- thresh2 (fx+ (fxshl dpq 2) (iabs-inl dp1)))
-                                 (fxor (abs-le-mask d10 it) (abs-le-mask dq10 it)))))
-                  (if (fx< m0 0)
-                    pl
-                    (let* ((hev (fxshr lim 18))
-                           (is-hev (fx< (fxor (abs-le-mask d10 hev) (abs-le-mask dq10 hev)) 0)))
-                      (if (and (fx<= dpq 1) (not is-hev))
-                        pl
-                        (let* ((p3 (fxand w0 255))
-                               (p2 (fxand (fxshr w0 8) 255))
-                               (q2 (fxand (fxshr w1 16) 255))
-                               (q3 (fxshr w1 24))
-                               (m2 (fxor (abs-le-mask (fx- p3 p2) it)
-                                         (fxor (abs-le-mask (fx- p2 p1) it)
-                                               (fxor (abs-le-mask (fx- q3 q2) it)
-                                                     (abs-le-mask (fx- q2 q1) it))))))
-                          (cond
-                            ((fx< m2 0) pl)
-                            (is-hev
-                             (let* ((fw (s8-inl (fx+ (fx* 3 dq0) (s8-inl dp1))))
-                                    (a1 (fxshr (s8-inl (fx+ fw 4)) 3))
-                                    (a2 (fxshr (s8-inl (fx+ fw 3)) 3)))
-                               (if (fx= (fxor a1 a2) 0)
-                                 pl
-                                 (u8-vec-set-u16 pl (fx- p 1)
-                                                 (fxor (u8-inl (fx+ p0 a2)) (fxshl (u8-inl (fx- q0 a1)) 8))))))
-                            (t
-                             (let* ((fw (s8-inl (fx* 3 dq0)))
-                                    (a1 (fxshr (s8-inl (fx+ fw 4)) 3))
-                                    (a2 (fxshr (s8-inl (fx+ fw 3)) 3))
-                                    (a3 (fxshr (fx+ a1 1) 1))
-                                    (nw (fxor (u8-inl (fx+ p1 a3))
-                                              (fxor (fxshl (u8-inl (fx+ p0 a2)) 8)
-                                                    (fxor (fxshl (u8-inl (fx- q0 a1)) 16)
-                                                          (fxshl (u8-inl (fx- q1 a3)) 24))))))
-                               (u8-vec-set-u32 pl (fx- p 2) nw))))))))))))
-        (normal-in-v-loop! pl1 (fx+ p st) st (fx- cnt 1) lim))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Specialized horizontal-edge loops (5 register params, 2-load early reject, iabs-free mask)
-  ;; ---------------------------------------------------------------------------
-
   ;; Simple horizontal edge filter (vstride = 1, step = st).
   (def- simple-h-loop! ((pl !u8-vec) (p i64) (st i64) (s2 i64) (cnt i64) (thresh2 i64)) -> !u8-vec
     (if (fx<= cnt 0)
@@ -199,122 +73,6 @@
                       (u8-vec-set pa p (u8-inl (fx- q0 a1))))))
                 pl)))
         (simple-h-loop! pl1 (fx+ p 1) st s2 (fx- cnt 1) thresh2))))
-
-  ;; Normal horizontal macroblock-edge loop (5 register params, 4-col flat skip, 1-branch clamps).
-  (def- normal-mb-h-loop! ((pl !u8-vec) (p i64) (st i64) (cnt i64) (lim i64)) -> !u8-vec
-    (if (fx<= cnt 0)
-      pl
-      (let ((s2 (fxshl st 1)))
-        (if (and (fx= (fxand cnt 3) 0)
-                 (fx= (u8-vec-u32-at pl (fx- p st)) (u8-vec-u32-at pl p))
-                 (fx= (u8-vec-u32-at pl (fx- p s2)) (u8-vec-u32-at pl (fx+ p st))))
-          (normal-mb-h-loop! pl (fx+ p 4) st (fx- cnt 4) lim)
-          (let* ((p0 (u8-vec-ref pl (fx- p st)))
-                 (q0 (u8-vec-ref pl p))
-                 (p1 (u8-vec-ref pl (fx- p s2)))
-                 (q1 (u8-vec-ref pl (fx+ p st)))
-                 (dq0 (fx- q0 p0))
-                 (dp1 (fx- p1 q1))
-                 ((pl1 !u8-vec)
-                  (if (fx= (fxor dq0 dp1) 0)
-                    pl
-                    (let* ((thresh2 (fxand lim 1023))
-                           (it (fxand (fxshr lim 10) 255))
-                           (d10 (fx- p1 p0))
-                           (dq10 (fx- q1 q0))
-                           (m0 (fxor (fx- thresh2 (fx+ (fxshl (iabs-inl dq0) 2) (iabs-inl dp1)))
-                                     (fxor (abs-le-mask d10 it) (abs-le-mask dq10 it)))))
-                      (if (fx< m0 0)
-                        pl
-                        (let* ((s3 (fx+ s2 st))
-                               (p2 (u8-vec-ref pl (fx- p s3)))
-                               (q2 (u8-vec-ref pl (fx+ p s2)))
-                               (m1 (fxor (abs-le-mask (fx- p2 p1) it)
-                                         (fxor (abs-le-mask (fx- q2 q1) it)
-                                               (fxor (abs-le-mask (fx- (u8-vec-ref pl (fx- p (fxshl st 2))) p2) it)
-                                                     (abs-le-mask (fx- (u8-vec-ref pl (fx+ p s3)) q2) it))))))
-                          (if (fx< m1 0)
-                            pl
-                            (let* ((hev (fxshr lim 18))
-                                   (a (s8-inl (fx+ (fx* 3 dq0) (s8-inl dp1)))))
-                              (if (fx< (fxor (abs-le-mask d10 hev) (abs-le-mask dq10 hev)) 0)
-                                (let ((a1 (fxshr (s8-inl (fx+ a 4)) 3))
-                                      (a2 (fxshr (s8-inl (fx+ a 3)) 3)))
-                                  (if (fx= (fxor a1 a2) 0)
-                                    pl
-                                    (let (((pa !u8-vec) (u8-vec-set pl (fx- p st) (u8-inl (fx+ p0 a2)))))
-                                      (u8-vec-set pa p (u8-inl (fx- q0 a1))))))
-                                (let ((a1 (fxshr (fx+ (fx* 27 a) 63) 7)))
-                                  (if (fx= a1 0)
-                                    pl
-                                    (let* ((a2 (fxshr (fx+ (fx* 18 a) 63) 7))
-                                           (a3 (fxshr (fx+ (fx* 9 a) 63) 7))
-                                           ((pa !u8-vec) (u8-vec-set pl (fx- p s3) (u8-inl (fx+ p2 a3))))
-                                           ((pb !u8-vec) (u8-vec-set pa (fx- p s2) (u8-inl (fx+ p1 a2))))
-                                           ((pc !u8-vec) (u8-vec-set pb (fx- p st) (u8-inl (fx+ p0 a1))))
-                                           ((pd !u8-vec) (u8-vec-set pc p (u8-inl (fx- q0 a1))))
-                                           ((pe !u8-vec) (u8-vec-set pd (fx+ p st) (u8-inl (fx- q1 a2)))))
-                                      (u8-vec-set pe (fx+ p s2) (u8-inl (fx- q2 a3)))))))))))))))
-            (normal-mb-h-loop! pl1 (fx+ p 1) st (fx- cnt 1) lim))))))
-
-  ;; Normal horizontal inner-edge loop (5 register params, 4-col flat skip, 1-branch clamps).
-  (def- normal-in-h-loop! ((pl !u8-vec) (p i64) (st i64) (cnt i64) (lim i64)) -> !u8-vec
-    (if (fx<= cnt 0)
-      pl
-      (let ((s2 (fxshl st 1)))
-        (if (and (fx= (fxand cnt 3) 0)
-                 (fx= (u8-vec-u32-at pl (fx- p st)) (u8-vec-u32-at pl p))
-                 (fx= (u8-vec-u32-at pl (fx- p s2)) (u8-vec-u32-at pl (fx+ p st))))
-          (normal-in-h-loop! pl (fx+ p 4) st (fx- cnt 4) lim)
-          (let* ((p0 (u8-vec-ref pl (fx- p st)))
-                 (q0 (u8-vec-ref pl p))
-                 (p1 (u8-vec-ref pl (fx- p s2)))
-                 (q1 (u8-vec-ref pl (fx+ p st)))
-                 (dq0 (fx- q0 p0))
-                 (dp1 (fx- p1 q1))
-                 ((pl1 !u8-vec)
-                  (if (fx= (fxor dq0 dp1) 0)
-                    pl
-                    (let* ((thresh2 (fxand lim 1023))
-                           (it (fxand (fxshr lim 10) 255))
-                           (dpq (iabs-inl dq0))
-                           (d10 (fx- p1 p0))
-                           (dq10 (fx- q1 q0))
-                           (m0 (fxor (fx- thresh2 (fx+ (fxshl dpq 2) (iabs-inl dp1)))
-                                     (fxor (abs-le-mask d10 it) (abs-le-mask dq10 it)))))
-                      (if (fx< m0 0)
-                        pl
-                        (let* ((hev (fxshr lim 18))
-                               (is-hev (fx< (fxor (abs-le-mask d10 hev) (abs-le-mask dq10 hev)) 0)))
-                          (if (and (fx<= dpq 1) (not is-hev))
-                            pl
-                            (let* ((s3 (fx+ s2 st))
-                                   (p2 (u8-vec-ref pl (fx- p s3)))
-                                   (q2 (u8-vec-ref pl (fx+ p s2)))
-                                   (m1 (fxor (abs-le-mask (fx- p2 p1) it)
-                                             (fxor (abs-le-mask (fx- q2 q1) it)
-                                                   (fxor (abs-le-mask (fx- (u8-vec-ref pl (fx- p (fxshl st 2))) p2) it)
-                                                         (abs-le-mask (fx- (u8-vec-ref pl (fx+ p s3)) q2) it))))))
-                              (cond
-                                ((fx< m1 0) pl)
-                                (is-hev
-                                 (let* ((fw (s8-inl (fx+ (fx* 3 dq0) (s8-inl dp1))))
-                                        (a1 (fxshr (s8-inl (fx+ fw 4)) 3))
-                                        (a2 (fxshr (s8-inl (fx+ fw 3)) 3)))
-                                   (if (fx= (fxor a1 a2) 0)
-                                     pl
-                                     (let (((pa !u8-vec) (u8-vec-set pl (fx- p st) (u8-inl (fx+ p0 a2)))))
-                                       (u8-vec-set pa p (u8-inl (fx- q0 a1)))))))
-                                (t
-                                 (let* ((fw (s8-inl (fx* 3 dq0)))
-                                        (a1 (fxshr (s8-inl (fx+ fw 4)) 3))
-                                        (a2 (fxshr (s8-inl (fx+ fw 3)) 3))
-                                        (a3 (fxshr (fx+ a1 1) 1))
-                                        ((pa !u8-vec) (u8-vec-set pl (fx- p s2) (u8-inl (fx+ p1 a3))))
-                                        ((pb !u8-vec) (u8-vec-set pa (fx- p st) (u8-inl (fx+ p0 a2))))
-                                        ((pc !u8-vec) (u8-vec-set pb p (u8-inl (fx- q0 a1)))))
-                                   (u8-vec-set pc (fx+ p st) (u8-inl (fx- q1 a3))))))))))))))
-            (normal-in-h-loop! pl1 (fx+ p 1) st (fx- cnt 1) lim))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Per-macroblock and full-frame Y / UV loop filter drivers
