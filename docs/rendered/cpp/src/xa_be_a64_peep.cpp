@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 230 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1307,6 +1307,50 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Unscale narrow-load tagged-shift roundtrip `(load32/16/8 d ...); (ubfm d d 61 60); (add-i/sub-i d d 8*K); (sbfm d d 3 63)`
+/// into `(load d ...); (add-i/sub-i d d K)` (exact: 32-bit/narrow values cannot overflow bit 63 under `lsl #3 + imm12`).
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_unscale_narrow(auto ins, auto rest) {
+  const auto op = al_head(ins);
+  if (!(al_truthy([&]() -> AlVal {
+      const auto xar_case_k = op;
+      if (al_equal(xar_case_k, al_sym("ldrsw-x")) || al_equal(xar_case_k, al_sym("ldursw-x")) || al_equal(xar_case_k, al_sym("ldrsw-rx")) || al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldr-rw")) || al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldr-rh")) || al_equal(xar_case_k, al_sym("ldrsh-x")) || al_equal(xar_case_k, al_sym("ldursh-x")) || al_equal(xar_case_k, al_sym("ldrsh-rx")) || al_equal(xar_case_k, al_sym("ldr-b")) || al_equal(xar_case_k, al_sym("ldur-b")) || al_equal(xar_case_k, al_sym("ldr-rb")) || al_equal(xar_case_k, al_sym("ldrsb-x")) || al_equal(xar_case_k, al_sym("ldursb-x")) || al_equal(xar_case_k, al_sym("ldrsb-rx"))) {
+        return true;
+      } else {
+        return nullptr;
+      }
+    }()) &&
+    al_is_pair(rest) &&
+    al_is_pair(al_tail(rest)) &&
+    al_is_pair(al_tail(al_tail(rest))))) {
+    return nullptr;
+  } else {
+    const auto d = al_nth(int64_t{1}, ins);
+    const auto i1 = al_nth(int64_t{0}, rest);
+    const auto i2 = al_nth(int64_t{1}, rest);
+    const auto i3 = al_nth(int64_t{2}, rest);
+    if (al_is_int(d) &&
+      (d < int64_t{29}) &&
+      al_equal(i1, al_list(al_sym("ubfm"), d, d, int64_t{61}, int64_t{60})) &&
+      (al_eq(al_head(i2), al_sym("add-i")) || al_eq(al_head(i2), al_sym("sub-i"))) &&
+      al_equal(al_nth(int64_t{1}, i2), d) &&
+      al_equal(al_nth(int64_t{2}, i2), d) &&
+      al_is_int(al_nth(int64_t{3}, i2)) &&
+      ((al_nth(int64_t{3}, i2) & int64_t{7}) == int64_t{0}) &&
+      al_equal(i3, al_list(al_sym("sbfm"), d, d, int64_t{3}, int64_t{63}))) {
+      const auto k = al_shr(al_nth(int64_t{3}, i2), int64_t{3});
+      const auto tail = al_tail(al_tail(al_tail(rest)));
+      if (k == int64_t{0}) {
+        return al_cons(ins, tail);
+      } else {
+        return al_cons(ins, al_cons(al_list(al_head(i2), d, d, k), tail));
+      }
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
 /// frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
 // local
@@ -1752,6 +1796,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (!(al_is_null(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, al_tail(rest)))))) {
       return xa_be_a64_peep_post_loop_ex(
         al_cons(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, al_tail(rest)), al_tail(rest)),
+        ref_m,
+        flag_m,
+        back_m,
+        x16_ok_p,
+        copy_m,
+        acc,
+        true
+      );
+    } else if (!(al_is_null(xa_be_a64_peep_unscale_narrow(ins, rest)))) {
+      return xa_be_a64_peep_post_loop_ex(
+        xa_be_a64_peep_unscale_narrow(ins, rest),
         ref_m,
         flag_m,
         back_m,
@@ -3033,6 +3088,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if ((c >= int64_t{-4095}) &&
       (c < int64_t{0}) &&
       (!(al_equal(op, "l.sub") && (idx == int64_t{0})))) {
+      return int64_t{0};
+    } else if ((c < int64_t{0}) || (c > int64_t{65535})) {
+      return int64_t{6};
+    } else {
+      return int64_t{2};
+    }
+  } else if (al_equal(op, "l.and") || al_equal(op, "l.or") || al_equal(op, "l.xor")) {
+    if (al_equal(c, int64_t{0}) ||
+      al_equal(c, int64_t{-1}) ||
+      (!al_is_null(xa_be_a64_encode_bitmask(c)))) {
       return int64_t{0};
     } else if ((c < int64_t{0}) || (c > int64_t{65535})) {
       return int64_t{6};

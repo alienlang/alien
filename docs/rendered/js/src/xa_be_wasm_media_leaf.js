@@ -5838,6 +5838,8 @@ function xaBeWasmPeepExtZ(rest, acc) {
   const r1 = head(sk1);
   if ((!(pairp(r1) && (!pairp(head(r1)))))) {
     return null;
+  } else if ((head(r1) === 167n)) {
+    return cons(tail(r1), cons(null, tail(sk1)));
   } else if ((head(r1) === 80n)) {
     return cons(tail(r1), cons(sym("eqz"), cons(69n, tail(sk1))));
   } else if (((head(r1) === 66n) && pairp(tail(r1)) && (!pairp(head(tail(r1)))) && (head(tail(r1)) === 0n))) {

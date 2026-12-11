@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -619,6 +619,39 @@ def xa_be_a64_peep_post_cp_step(ins, copy_m):
     else:
         return None
 
+# Unscale narrow-load tagged-shift roundtrip `(load32/16/8 d ...); (ubfm d d 61 60); (add-i/sub-i d d 8*K); (sbfm d d 3 63)`
+# into `(load d ...); (add-i/sub-i d d K)` (exact: 32-bit/narrow values cannot overflow bit 63 under `lsl #3 + imm12`).
+# local
+def xa_be_a64_peep_unscale_narrow(ins, rest):
+    op = head(ins)
+    if (not (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("ldrsw-x")) or al_equal(__xar_k, sym("ldursw-x")) or al_equal(__xar_k, sym("ldrsw-rx")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("ldr-rw")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldrsh-x")) or al_equal(__xar_k, sym("ldursh-x")) or al_equal(__xar_k, sym("ldrsh-rx")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldrsb-x")) or al_equal(__xar_k, sym("ldursb-x")) or al_equal(__xar_k, sym("ldrsb-rx")) else None))(op)) and
+        pairp(rest) and
+        pairp(tail(rest)) and
+        pairp(tail(tail(rest))))):
+        return None
+    else:
+        d = nth(1, ins)
+        i1 = nth(0, rest)
+        i2 = nth(1, rest)
+        i3 = nth(2, rest)
+        if (numberp(d) and
+            (d < 29) and
+            al_equal(i1, [sym("ubfm"), d, d, 61, 60]) and
+            (al_eq(head(i2), sym("add-i")) or al_eq(head(i2), sym("sub-i"))) and
+            al_equal(nth(1, i2), d) and
+            al_equal(nth(2, i2), d) and
+            numberp(nth(3, i2)) and
+            al_num_eq((nth(3, i2) & 7), 0) and
+            al_equal(i3, [sym("sbfm"), d, d, 3, 63])):
+            k = (nth(3, i2) >> 3)
+            tail_2 = tail(tail(tail(rest)))
+            if al_num_eq(k, 0):
+                return cons(ins, tail_2)
+            else:
+                return cons(ins, cons([head(i2), d, d, k], tail_2))
+        else:
+            return None
+
 # Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
 # frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
 # local
@@ -812,6 +845,8 @@ def xa_be_a64_peep_post_loop_ex(xs, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc
         elif ((al_eq(op, sym("ubfm")) or al_eq(op, sym("sbfm"))) and
             (not (xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest)) is None))):
             return xa_be_a64_peep_post_loop_ex(cons(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest)), tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
+        elif (not (xa_be_a64_peep_unscale_narrow(ins, rest) is None)):
+            return xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_unscale_narrow(ins, rest), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
         elif ((not al_eq(op, sym("movk"))) and
             al_truthy(xa_be_a64_peep_single_gpr_def_p(op)) and
             (not (xa_be_a64_peep_try_retarget(ins, rest) is None))):
@@ -1685,6 +1720,13 @@ def xa_be_a64_hc_imm_weight(op, idx, c) -> int:
         if ((c >= 0) and (c <= 4095)):
             return 0
         elif ((c >= -4095) and (c < 0) and (not (al_equal(op, "l.sub") and al_num_eq(idx, 0)))):
+            return 0
+        elif ((c < 0) or (c > 65535)):
+            return 6
+        else:
+            return 2
+    elif (al_equal(op, "l.and") or al_equal(op, "l.or") or al_equal(op, "l.xor")):
+        if (al_equal(c, 0) or al_equal(c, -1) or (not (xa_be_a64_encode_bitmask(c) is None))):
             return 0
         elif ((c < 0) or (c > 65535)):
             return 6

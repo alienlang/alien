@@ -5740,6 +5740,8 @@ def xa_be_wasm_peep_ext_z(rest, acc):
     r1 = head(sk1)
     if (not (pairp(r1) and (not pairp(head(r1))))):
         return None
+    elif al_num_eq(head(r1), 167):
+        return cons(tail(r1), cons(None, tail(sk1)))
     elif al_num_eq(head(r1), 80):
         return cons(tail(r1), cons(sym("eqz"), cons(69, tail(sk1))))
     elif (al_num_eq(head(r1), 66) and

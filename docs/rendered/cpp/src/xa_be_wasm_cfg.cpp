@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 214 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 213 fns, 0 structs | 5 effectful]
 // effects: sys-exec=2
 
 #include <any>
@@ -6049,47 +6049,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`.
-// local
-[[nodiscard]] AlVal xa_be_wasm_peep_dead_rw(auto xs, auto np, auto gc, auto sc, auto tc, auto acc) {
-  if (al_is_null(xs)) {
-    return al_reverse(acc);
-  } else if (al_is_pair(al_head(xs))) {
-    return xa_be_wasm_peep_dead_rw(al_tail(xs), np, gc, sc, tc, al_cons(al_head(xs), acc));
-  } else if (al_head(xs) == int64_t{33}) {
-    const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
-    const auto idx = al_head(r1);
-    const auto rest = al_tail(r1);
-    if ((idx >= np) && al_is_null(al_get(gc, idx)) && al_is_null(al_get(tc, idx))) {
-      return xa_be_wasm_peep_dead_rw(rest, np, gc, sc, tc, al_cons(int64_t{26}, acc));
-    } else if ((idx >= np) &&
-      al_equal(al_get(sc, idx), int64_t{1}) &&
-      al_equal(al_get(gc, idx), int64_t{1}) &&
-      al_is_null(al_get(tc, idx))) {
-      const auto sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
-      const auto rest2 = al_head(sk);
-      if (al_is_pair(rest2) && (!al_is_pair(al_head(rest2))) && (al_head(rest2) == int64_t{32})) {
-        const auto r2 = xa_obj_wasm_pp_uleb(al_tail(rest2), int64_t{0}, int64_t{1});
-        if (al_head(r2) == idx) {
-          return xa_be_wasm_peep_dead_rw(al_tail(r2), np, gc, sc, tc, al_tail(sk));
-        } else {
-          const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
-          return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
-        }
-      } else {
-        const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
-        return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
-      }
-    } else {
-      const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
-      return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
-    }
-  } else {
-    const auto cp = xa_obj_wasm_pp_copy_imm(al_head(xs), al_tail(xs), al_cons(al_head(xs), acc));
-    return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
-  }
-}
-
 /// True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
 // local
 [[nodiscard]] AlVal xa_be_wasm_peep_pure_push_p(auto op) {
@@ -6111,6 +6070,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (op2 == int64_t{107}) ||
       (op2 == int64_t{114}) ||
       (op2 == int64_t{115}) ||
+      (op2 == int64_t{116}) ||
+      (op2 == int64_t{117}) ||
+      (op2 == int64_t{118}) ||
       (op2 == int64_t{26})) {
       return al_list(al_tail(r), nullptr, al_tail(sk));
     } else if (op2 == int64_t{71}) {
@@ -6144,6 +6106,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (op2 == int64_t{125}) ||
       (op2 == int64_t{132}) ||
       (op2 == int64_t{133}) ||
+      (op2 == int64_t{134}) ||
+      (op2 == int64_t{135}) ||
+      (op2 == int64_t{136}) ||
       (op2 == int64_t{26})) {
       return al_list(al_tail(r), nullptr, al_tail(sk));
     } else if (op2 == int64_t{82}) {
@@ -6331,11 +6296,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         (!al_is_pair(al_head(rest))) &&
         (al_head(rest) == int64_t{0})) {
         return xa_be_wasm_peep_i32z(al_tail(rest), acc);
+      } else if ((op == int64_t{65}) &&
+        al_is_pair(rest) &&
+        (!al_is_pair(al_head(rest))) &&
+        (((al_head(rest) == int64_t{1}) && al_truthy(xa_be_wasm_peep_bool_p(prev_op))) ||
+          (al_head(rest) == int64_t{127}))) {
+        return xa_be_wasm_peep_and_id(
+          int64_t{113},
+          al_if((al_head(rest) == int64_t{1}), [&]() { return prev_op; }, [&]() { return nullptr; }),
+          al_tail(rest),
+          acc
+        );
       } else if ((op == int64_t{66}) &&
         al_is_pair(rest) &&
         (!al_is_pair(al_head(rest))) &&
         (al_head(rest) == int64_t{0})) {
         return xa_be_wasm_peep_i64z(al_tail(rest), acc);
+      } else if ((op == int64_t{66}) &&
+        al_is_pair(rest) &&
+        (!al_is_pair(al_head(rest))) &&
+        (al_head(rest) == int64_t{127})) {
+        return xa_be_wasm_peep_and_id(int64_t{131}, nullptr, al_tail(rest), acc);
       } else if (op == int64_t{66}) {
         const auto m0 = xa_be_wasm_peep_i64and_ne0(rest, acc);
         if (al_is_null(m0)) {
@@ -6345,11 +6326,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }
       } else if ((op == int64_t{172}) || (op == int64_t{173})) {
         const auto m0 = xa_be_wasm_peep_ext_z(rest, acc);
-        if (al_is_null(m0)) {
-          return nullptr;
-        } else {
+        if (!al_is_null(m0)) {
           return al_list(al_head(m0), al_head(al_tail(m0)), al_tail(al_tail(m0)));
+        } else {
+          return xa_be_wasm_peep_narrow_unscale(rest, al_cons(op, acc));
         }
+      } else if ((op >= int64_t{48}) && (op <= int64_t{53})) {
+        const auto cp = xa_obj_wasm_pp_copy_imm(op, rest, al_cons(op, acc));
+        return xa_be_wasm_peep_narrow_unscale(al_head(cp), al_tail(cp));
       } else if (op == int64_t{4}) {
         const auto m0 = xa_be_wasm_peep_if_br(rest, acc);
         if (al_is_null(m0)) {

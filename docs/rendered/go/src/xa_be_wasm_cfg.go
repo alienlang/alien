@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 5 effectful]
 // effects: sys-exec=2
 package alien
 
@@ -5186,47 +5186,6 @@ func xaBeWasmCompileFnsPar(fns any, dm any, flm any, rtP any, mc any) any {
 	}
 }
 
-// Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`.
-// local
-func xaBeWasmPeepDeadRw(xs any, np any, gc any, sc any, tc any, acc any) any {
-	if (xs == nil) {
-		return reverse(acc)
-	} else if pairp(alHead(xs)) {
-		return xaBeWasmPeepDeadRw(alTail(xs), np, gc, sc, tc, alCons(alHead(xs), acc))
-	} else if (alHead(xs) == 33) {
-		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
-		idx := alHead(r1)
-		rest := alTail(r1)
-		if ((idx >= np) && (alGet(gc, idx) == nil) && (alGet(tc, idx) == nil)) {
-			return xaBeWasmPeepDeadRw(rest, np, gc, sc, tc, alCons(26, acc))
-		} else if ((idx >= np) &&
-			alEqual(alGet(sc, idx), 1) &&
-			alEqual(alGet(gc, idx), 1) &&
-			(alGet(tc, idx) == nil)) {
-			sk := xaObjWasmPpSkipDbg(rest, acc)
-			rest2 := alHead(sk)
-			if (pairp(rest2) && (!pairp(alHead(rest2))) && (alHead(rest2) == 32)) {
-				r2 := xaObjWasmPpUleb(alTail(rest2), 0, 1)
-				if (alHead(r2) == idx) {
-					return xaBeWasmPeepDeadRw(alTail(r2), np, gc, sc, tc, alTail(sk))
-				} else {
-					cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
-					return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
-				}
-			} else {
-				cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
-				return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
-			}
-		} else {
-			cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
-			return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
-		}
-	} else {
-		cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), alCons(alHead(xs), acc))
-		return xaBeWasmPeepDeadRw(alHead(cp), np, gc, sc, tc, alTail(cp))
-	}
-}
-
 // True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
 // local
 func xaBeWasmPeepPurePushP(op any) any {
@@ -5244,7 +5203,14 @@ func xaBeWasmPeepI32z(rest any, acc any) any {
 		op2 := alHead(r)
 		if (op2 == 70) {
 			return []any{alTail(r), alSym("eqz"), alCons(69, alTail(sk))}
-		} else if ((op2 == 106) || (op2 == 107) || (op2 == 114) || (op2 == 115) || (op2 == 26)) {
+		} else if ((op2 == 106) ||
+			(op2 == 107) ||
+			(op2 == 114) ||
+			(op2 == 115) ||
+			(op2 == 116) ||
+			(op2 == 117) ||
+			(op2 == 118) ||
+			(op2 == 26)) {
 			return []any{alTail(r), nil, alTail(sk)}
 		} else if (op2 == 71) {
 			sk2 := xaObjWasmPpSkipDbg(alTail(r), alTail(sk))
@@ -5271,7 +5237,14 @@ func xaBeWasmPeepI64z(rest any, acc any) any {
 		op2 := alHead(r)
 		if (op2 == 81) {
 			return []any{alTail(r), alSym("bool"), alCons(80, alTail(sk))}
-		} else if ((op2 == 124) || (op2 == 125) || (op2 == 132) || (op2 == 133) || (op2 == 26)) {
+		} else if ((op2 == 124) ||
+			(op2 == 125) ||
+			(op2 == 132) ||
+			(op2 == 133) ||
+			(op2 == 134) ||
+			(op2 == 135) ||
+			(op2 == 136) ||
+			(op2 == 26)) {
 			return []any{alTail(r), nil, alTail(sk)}
 		} else if (op2 == 82) {
 			sk2 := xaObjWasmPpSkipDbg(alTail(r), alTail(sk))
@@ -5435,8 +5408,20 @@ func xaBeWasmPeepBytes(xs any, prevOp any, cstk any, acc any) any {
 		m := func() any {
 			if ((op == 65) && pairp(rest) && (!pairp(alHead(rest))) && (alHead(rest) == 0)) {
 				return xaBeWasmPeepI32z(alTail(rest), acc)
+			} else if ((op == 65) &&
+				pairp(rest) &&
+				(!pairp(alHead(rest))) &&
+				(((alHead(rest) == 1) && alTruthy(xaBeWasmPeepBoolP(prevOp))) || (alHead(rest) == 127))) {
+				return xaBeWasmPeepAndId(
+					113,
+					func() any { if (alHead(rest) == 1) { return prevOp }; return nil }(),
+					alTail(rest),
+					acc,
+				)
 			} else if ((op == 66) && pairp(rest) && (!pairp(alHead(rest))) && (alHead(rest) == 0)) {
 				return xaBeWasmPeepI64z(alTail(rest), acc)
+			} else if ((op == 66) && pairp(rest) && (!pairp(alHead(rest))) && (alHead(rest) == 127)) {
+				return xaBeWasmPeepAndId(131, nil, alTail(rest), acc)
 			} else if (op == 66) {
 				m0 := xaBeWasmPeepI64andNe0(rest, acc)
 				if (m0 == nil) {
@@ -5446,11 +5431,14 @@ func xaBeWasmPeepBytes(xs any, prevOp any, cstk any, acc any) any {
 				}
 			} else if ((op == 172) || (op == 173)) {
 				m0 := xaBeWasmPeepExtZ(rest, acc)
-				if (m0 == nil) {
-					return nil
-				} else {
+				if (!(m0 == nil)) {
 					return []any{alHead(m0), alHead(alTail(m0)), alTail(alTail(m0))}
+				} else {
+					return xaBeWasmPeepNarrowUnscale(rest, alCons(op, acc))
 				}
+			} else if ((op >= 48) && (op <= 53)) {
+				cp := xaObjWasmPpCopyImm(op, rest, alCons(op, acc))
+				return xaBeWasmPeepNarrowUnscale(alHead(cp), alTail(cp))
 			} else if (op == 4) {
 				m0 := xaBeWasmPeepIfBr(rest, acc)
 				if (m0 == nil) {

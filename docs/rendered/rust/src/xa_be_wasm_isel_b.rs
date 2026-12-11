@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2154,6 +2154,143 @@ pub fn xa_be_wasm_v_wide_p(op: Val, args: Val, dsts: Val) -> Val {
         true
     } else {
         xa_be_wasm_v_wide_dsts_p(dsts)
+    }
+}
+
+/// Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L`, self-copy `local.get L; local.set L`,
+/// dead `local.tee L` (0 gets), and turn dead `local.set L` into `drop`.
+pub fn xa_be_wasm_peep_dead_rw(xs: Val, np: Val, gc: Val, sc: Val, tc: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(head(xs)) {
+        xa_be_wasm_peep_dead_rw(tail(xs), np, gc, sc, tc, cons(head(xs), acc))
+    } else if (head(xs) == 34) {
+        let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        let idx = head(r1);
+        if ((idx >= np) && gc.get(idx).is_none()) {
+            xa_be_wasm_peep_dead_rw(tail(r1), np, gc, sc, tc, acc)
+        } else {
+            let cp = xa_obj_wasm_pp_copy_imm(34, tail(xs), cons(34, acc));
+            xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+        }
+    } else if (head(xs) == 32) {
+        let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        let idx = head(r1);
+        let sk = xa_obj_wasm_pp_skip_dbg(tail(r1), acc);
+        let r2 = head(sk);
+        if (pairp(r2) &&
+            (!pairp(head(r2))) &&
+            (head(r2) == 33) &&
+            (head(xa_obj_wasm_pp_uleb(tail(r2), 0, 1)) == idx)) {
+            xa_be_wasm_peep_dead_rw(tail(xa_obj_wasm_pp_uleb(tail(r2), 0, 1)), np, gc, sc, tc, tail(sk))
+        } else {
+            let cp = xa_obj_wasm_pp_copy_imm(32, tail(xs), cons(32, acc));
+            xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+        }
+    } else if (head(xs) == 33) {
+        let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        let idx = head(r1);
+        let rest = tail(r1);
+        if ((idx >= np) && gc.get(idx).is_none() && tc.get(idx).is_none()) {
+            xa_be_wasm_peep_dead_rw(rest, np, gc, sc, tc, cons(26, acc))
+        } else if ((idx >= np) && (sc.get(idx) == 1) && (gc.get(idx) == 1) && tc.get(idx).is_none()) {
+            let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+            let rest2 = head(sk);
+            if (pairp(rest2) && (!pairp(head(rest2))) && (head(rest2) == 32)) {
+                let r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1);
+                if (head(r2) == idx) {
+                    xa_be_wasm_peep_dead_rw(tail(r2), np, gc, sc, tc, tail(sk))
+                } else {
+                    let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
+                    xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+                }
+            } else {
+                let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
+                xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+            }
+        } else {
+            let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
+            xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+        }
+    } else {
+        let cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc));
+        xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+    }
+}
+
+/// Fold identity `i32.const 1; i32.and` (after bool), `i32.const -1; i32.and`, or `i64.const -1; i64.and`.
+pub fn xa_be_wasm_peep_and_id(and_op: Val, next_prev: Val, rest: Val, acc: Val) -> Val {
+    let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+    let r = head(sk);
+    if (pairp(r) && (!pairp(head(r))) && (head(r) == and_op)) {
+        vec![tail(r), next_prev, tail(sk)]
+    } else {
+        None
+    }
+}
+
+/// Match `i64.const 3; i64.shl; [i64.const 8*K; i64.add/sub;] i64.const 3; i64.shr_s` right after a 32-bit or
+/// narrower i64 producer (`i64.extend_i32_{s,u}` or `i64.load{8,16,32}_{s,u}`), unscaling `8*K -> K` (saving 6+ B).
+pub fn xa_be_wasm_peep_narrow_unscale(after_prod: Val, acc_prod: Val) -> Val {
+    let sk1 = xa_obj_wasm_pp_skip_dbg(after_prod, acc_prod);
+    let r1 = head(sk1);
+    if (!(pairp(r1) &&
+        (!pairp(head(r1))) &&
+        (head(r1) == 66) &&
+        pairp(tail(r1)) &&
+        (!pairp(head(tail(r1)))) &&
+        (head(tail(r1)) == 3))) {
+        None
+    } else {
+        let sk2 = xa_obj_wasm_pp_skip_dbg(tail(tail(r1)), tail(sk1));
+        let r2 = head(sk2);
+        if (!(pairp(r2) && (!pairp(head(r2))) && (head(r2) == 134))) {
+            None
+        } else {
+            let sk3 = xa_obj_wasm_pp_skip_dbg(tail(r2), tail(sk2));
+            let r3 = head(sk3);
+            if (!(pairp(r3) && (!pairp(head(r3))) && (head(r3) == 66) && pairp(tail(r3)))) {
+                None
+            } else {
+                let sl = xa_be_wasm_peep_sleb(tail(r3), 0, 1);
+                let cv = head(sl);
+                let sk4 = xa_obj_wasm_pp_skip_dbg(tail(sl), tail(sk3));
+                let r4 = head(sk4);
+                if ((cv == 3) && pairp(r4) && (!pairp(head(r4))) && (head(r4) == 135)) {
+                    vec![tail(r4), None, tail(sk4)]
+                } else if (numberp(cv) &&
+                    (cv >= -2147483648) &&
+                    (cv <= 2147483640) &&
+                    ((cv & 7) == 0) &&
+                    pairp(r4) &&
+                    (!pairp(head(r4))) &&
+                    ((head(r4) == 124) || (head(r4) == 125))) {
+                    let aop = head(r4);
+                    let sk5 = xa_obj_wasm_pp_skip_dbg(tail(r4), tail(sk4));
+                    let r5 = head(sk5);
+                    if (!(pairp(r5) &&
+                        (!pairp(head(r5))) &&
+                        (head(r5) == 66) &&
+                        pairp(tail(r5)) &&
+                        (!pairp(head(tail(r5)))) &&
+                        (head(tail(r5)) == 3))) {
+                        None
+                    } else {
+                        let sk6 = xa_obj_wasm_pp_skip_dbg(tail(tail(r5)), tail(sk5));
+                        let r6 = head(sk6);
+                        if (pairp(r6) && (!pairp(head(r6))) && (head(r6) == 135)) {
+                            let k = (cv >> 3);
+                            let a1 = (if (k == 0) { tail(sk6) } else { cons(aop, xa_obj_wasm_i64_const(k, tail(sk6))) });
+                            vec![tail(r6), None, a1]
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        }
     }
 }
 

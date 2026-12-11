@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 88 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2721,4 +2721,169 @@ def xa_be_x64_lv_shl_cmp_chain(r, k, mask, xs, ls, lbl_to_bid, live_in_m, n, acc
                     return xa_be_x64_lv_shl_cmp_chain(r, k, mask, nth(1, jr), nth(2, jr), lbl_to_bid, live_in_m, al_wrap((n - 1)), nth(0, jr))
         else:
             return None
+
+# Return written-GPR bitmask for pure store-free/call-free GPR op inside a cold negative-index stub, or -1 if disallowed.
+# local
+def xa_be_x64_cc_stub_w(ins):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28):
+        return 0
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163):
+        return al_wrap((1 << (nth(1, ins) & 63)))
+    elif al_equal(__xar_case_k, 140):
+        return al_wrap((1 << (nth(2, ins) & 63)))
+    else:
+        return -1
+
+# Walk at most `lim` pure ops after `(5/6 cc L_cold)` to find an immediate local label `(0 L_ret)` and return `(L_ret . wmask)`.
+# local
+def xa_be_x64_cc_bridge(xs, lim, wmask):
+    if ((xs is None) or (lim < 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            if al_truthy(xa_be_x64_peep_local_lbl_p(head(tail(ins)))):
+                return cons(head(tail(ins)), wmask)
+            else:
+                return None
+        elif al_num_eq(lim, 0):
+            return None
+        else:
+            w = xa_be_x64_cc_stub_w(ins)
+            if (w < 0):
+                return None
+            else:
+                return xa_be_x64_cc_bridge(tail(xs), al_wrap((lim - 1)), (wmask | w))
+
+# Walk at most `lim` pure store-free/call-free ops from `(0 L_cold)` to its return jump `(5/6/7 ... L_ret)`.
+# local
+def xa_be_x64_cc_stub_end(xs, lim, wmask):
+    if ((xs is None) or (lim <= 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if ((al_num_eq(op, 5) or al_num_eq(op, 6)) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(2, ins)))):
+            return cons(nth(2, ins), wmask)
+        elif (al_num_eq(op, 7) and al_truthy(xa_be_x64_peep_local_lbl_p(head(tail(ins))))):
+            return cons(head(tail(ins)), wmask)
+        else:
+            w = xa_be_x64_cc_stub_w(ins)
+            if (w < 0):
+                return None
+            else:
+                return xa_be_x64_cc_stub_end(tail(xs), al_wrap((lim - 1)), (wmask | w))
+
+# Single linear scan collecting label positions, no-fallthrough flags, jump counts, bridges, and pure cold stubs.
+# local
+def xa_be_x64_cc_scan(xs, idx, prev_nf, pos_m, nf_m, jcnt_m, bad_m, br_m, st_m):
+    if (xs is None):
+        return [pos_m, nf_m, jcnt_m, bad_m, br_m, st_m]
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_num_eq(op, 60) or al_num_eq(op, 46)):
+            return None
+        elif al_num_eq(op, 0):
+            lbl = head(tail(ins))
+            pm1 = map_put(pos_m, lbl, idx)
+            nf1 = (map_put(nf_m, lbl, True) if al_truthy(prev_nf) else nf_m)
+            st1 = (
+                (lambda se: (st_m if (se is None) else map_put(st_m, lbl, se)))(xa_be_x64_cc_stub_end(r1, 8, 0))
+                if (al_truthy(prev_nf) and al_truthy(xa_be_x64_peep_local_lbl_p(lbl)))
+                else st_m
+            )
+            return xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), None, pm1, nf1, jcnt_m, bad_m, br_m, st1)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            tgt = nth(2, ins)
+            jc1 = map_put(jcnt_m, tgt, al_wrap(((jcnt_m.get(tgt) if (tgt in jcnt_m) else 0) + 1)))
+            br1 = (
+                (lambda b: (br_m if (b is None) else map_put(br_m, tgt, b)))(xa_be_x64_cc_bridge(r1, 4, 0))
+                if (al_truthy(xa_be_x64_peep_local_lbl_p(tgt)) and (not (tgt in br_m)))
+                else br_m
+            )
+            return xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), None, pos_m, nf_m, jc1, bad_m, br1, st_m)
+        elif al_num_eq(op, 7):
+            tgt = head(tail(ins))
+            return xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), True, pos_m, nf_m, map_put(jcnt_m, tgt, al_wrap(((jcnt_m.get(tgt) if (tgt in jcnt_m) else 0) + 1))), bad_m, br_m, st_m)
+        elif (al_num_eq(op, 8) or al_num_eq(op, 9) or al_num_eq(op, 17) or al_num_eq(op, 47)):
+            return xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), al_bool(al_num_eq(op, 8)), pos_m, nf_m, jcnt_m, map_put(bad_m, head(tail(ins)), True), br_m, st_m)
+        elif (al_num_eq(op, 15) or al_num_eq(op, 16)):
+            return xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), None, pos_m, nf_m, jcnt_m, map_put(bad_m, nth(2, ins), True), br_m, st_m)
+        else:
+            return xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), al_bool(al_num_eq(op, 21)), pos_m, nf_m, jcnt_m, bad_m, br_m, st_m)
+
+# Populate `pred-m` with `('cold-clob . mask)` for every cold-return diamond label `L_ret` proved store-free.
+# local
+def xa_be_x64_cc_fill(ks, pos_m, nf_m, jcnt_m, bad_m, br_m, st_m, ref0, pred_m):
+    if (ks is None):
+        return pred_m
+    else:
+        lc = head(ks)
+        se = st_m.get(lc)
+        lr = head(se)
+        br = br_m.get(lc)
+        if ((lc in nf_m) and
+            al_equal(jcnt_m.get(lc), 1) and
+            (not (lc in bad_m)) and
+            (not (lc in ref0)) and
+            (not (br is None)) and
+            al_equal(head(br), lr) and
+            al_equal(jcnt_m.get(lr), 1) and
+            (not (lr in bad_m)) and
+            (not (lr in ref0)) and
+            (lr in pos_m) and
+            (lc in pos_m) and
+            (pos_m.get(lr) < pos_m.get(lc))):
+            return xa_be_x64_cc_fill(tail(ks), pos_m, nf_m, jcnt_m, bad_m, br_m, st_m, ref0, map_put(pred_m, lr, cons(sym("cold-clob"), (tail(se) | tail(br)))))
+        else:
+            return xa_be_x64_cc_fill(tail(ks), pos_m, nf_m, jcnt_m, bad_m, br_m, st_m, ref0, pred_m)
+
+# Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
+# `slot-m` and `copy-m` across unmodified registers.
+def xa_be_x64_peep_cold_clobs(xs, ref0, pred_m):
+    r0 = ({} if (ref0 is None) else ref0)
+    pm = ({} if (pred_m is None) else pred_m)
+    sc = xa_be_x64_cc_scan(xs, 0, None, {}, {}, {}, {}, {}, {})
+    if ((sc is None) or al_num_eq(al_len(sc[5]), 0)):
+        return pm
+    else:
+        return xa_be_x64_cc_fill(map_keys(sc[5]), sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], r0, pm)
+
+# Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking).
+# local
+def xa_be_x64_peep_cm_mask(mask, al, acc):
+    if (al is None):
+        return acc
+    else:
+        p = head(al)
+        return xa_be_x64_peep_cm_mask(mask, tail(al), (
+            cons(p, acc)
+            if (al_num_eq((mask & al_wrap((1 << (head(p) & 63)))), 0) and
+                al_num_eq((mask & al_wrap((1 << (tail(p) & 63)))), 0))
+            else acc
+        ))
+
+# Filter `slot-m` dropping any entry cached in a GPR in `mask`.
+# local
+def xa_be_x64_peep_sm_mask(mask, al, acc):
+    if (al is None):
+        return acc
+    else:
+        p = head(al)
+        return xa_be_x64_peep_sm_mask(mask, tail(al), (cons(p, acc) if al_num_eq((mask & al_wrap((1 << (tail(p) & 63)))), 0) else acc))
+
+# Drop every `copy-m` and `slot-m` entry mentioning any GPR bit set in `mask`, returning `(cm . sm)`.
+def xa_be_x64_peep_kill_mask(mask, cm, sm):
+    if al_num_eq(mask, 0):
+        return cons(cm, sm)
+    else:
+        return cons(
+            (None if (cm is None) else xa_be_x64_peep_cm_mask(mask, cm, None)),
+            (None if (sm is None) else xa_be_x64_peep_sm_mask(mask, sm, None))
+        )
 

@@ -2171,6 +2171,7 @@
          (r1 (car sk1)))
     (cond
       ((not (and (pairp r1) (not (pairp (car r1))))) nil)
+      ((fx= (car r1) 167) (cons (cdr r1) (cons nil (cdr sk1))))
       ((fx= (car r1) 80) (cons (cdr r1) (cons 'eqz (cons 69 (cdr sk1)))))
       ((and (fx= (car r1) 66) (pairp (cdr r1)) (not (pairp (car (cdr r1)))) (fx= (car (cdr r1)) 0))
        (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr (cdr r1)) (cdr sk1)))

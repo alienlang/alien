@@ -111,17 +111,26 @@ function xaBeA64PeepAlHasCopyP(r, al) {
   }
 }
 
-/** Remove all register-copy entries mentioning `r` as either destination or source (zero-alloc when absent). */
-/** @param {bigint} r @param {XaBeA64RegPairList} al @param {XaBeA64RegPairList} acc @returns {XaBeA64RegPairList} */
-function xaBeA64PeepAlDelCopyLoop(r, al, acc) {
+/** Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`. */
+/** @param {bigint} r @param {XaBeA64RegPairList} al @param {bigint} peer @param {XaBeA64RegPairList} acc @returns {XaBeA64RegPairList} */
+function xaBeA64PeepAlDelCopyLoop(r, al, peer, acc) {
   if ((al === null)) {
     return acc;
   } else {
     const p = head(al);
     if (((head(p) === r) || (tail(p) === r))) {
-      return xaBeA64PeepAlDelCopyLoop(r, tail(al), acc);
+      const other = ((head(p) === r) ? tail(p) : head(p));
+      if ((other === r)) {
+        return xaBeA64PeepAlDelCopyLoop(r, tail(al), peer, acc);
+      } else if ((peer < 0n)) {
+        return xaBeA64PeepAlDelCopyLoop(r, tail(al), other, acc);
+      } else if ((other === peer)) {
+        return xaBeA64PeepAlDelCopyLoop(r, tail(al), peer, acc);
+      } else {
+        return xaBeA64PeepAlDelCopyLoop(r, tail(al), peer, cons(cons(other, peer), acc));
+      }
     } else {
-      return xaBeA64PeepAlDelCopyLoop(r, tail(al), cons(p, acc));
+      return xaBeA64PeepAlDelCopyLoop(r, tail(al), peer, cons(p, acc));
     }
   }
 }
@@ -132,7 +141,7 @@ function xaBeA64PeepAlDelCopy(r, al, acc) {
   if (((acc === null) && (!(al_truthy(xaBeA64PeepAlHasCopyP(r, al)))))) {
     return al;
   } else {
-    return xaBeA64PeepAlDelCopyLoop(r, al, acc);
+    return xaBeA64PeepAlDelCopyLoop(r, al, -1n, acc);
   }
 }
 

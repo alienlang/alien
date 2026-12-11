@@ -1,0 +1,254 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/zero_gap_codegen_test.aln -- Multi-target codegen & peephole soundness regression gate.
+;;; Verifies x86-64, AArch64, and Wasm32 codegen folds (cold-join load duplication, setcc-to-cold sinking,
+;;; cold-return slot/copy preservation, transitive copy-peer relinking, fail-closed block-local raw slot
+;;; promotion, narrow-load shift unscaling, distributive shift folding, AArch64 bitmask hoisting, and Wasm32
+;;; narrow unscaling + dead tee/self-copy/ext-wrap elision) with -O1 == -O2 == GC64K == alien-eval == a64 == wasm32
+;;; parity plus positive and hostile negative IR unit tests.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [EVAL=...] ./tests/multi_target/zero_gap_codegen_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and filename.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Runs a binary and returns `(ok . trimmed-stdout)` (or `(nil . stderr/stdout)` on failure).
+(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (cons t (s/trim (at r 1)))
+      (cons nil (cat (at r 1) (at r 2))))))
+
+;; Test corpus part 1: cold-return negative indexing, boundary i32 unscaling, and spilled setcc branches.
+(def- corpus-part1 () -> str
+  (cat
+    "(def- fill-edge-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((val (cond ((fx= i 0) -2147483648) ((fx= i 1) 2147483647)\n"
+    "                     ((fx= i 2) -1) ((fx= i 3) 0) ((fx= i 4) 1)\n"
+    "                     ((fx= (fxand i 1) 0) (fx- 0 (fx+ (fx* i 131) 17)))\n"
+    "                     (t (fx+ (fx* i 97) 23)))))\n"
+    "      (fill-edge-i32 (i32-vec-set v i val) (fx+ i 1) n))))\n"
+    "(def- cold-neg-unscale ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((idx (if (fx= (fxand i 1) 0) i (fx- i n)))\n"
+    "           (x (i32-vec-ref v idx))\n"
+    "           (y (i32-vec-ref v (fxand (fx+ x 3) 15)))\n"
+    "           (z (i32-vec-ref v (fx- 0 (fx+ (fxand i 7) 1))))\n"
+    "           (ok (fx>= x 0))\n"
+    "           (w (if ok (fx+ y 256) (fx- z 128))))\n"
+    "      (cold-neg-unscale v (fx+ i 1) n (fx+ acc (fx+ w (if ok 7 -3)))))))\n"))
+
+;; Test corpus part 2: 4-way distributive shift tree, SWAR non-bitmask loop, and GC-stressed spill promotion.
+(def- corpus-part2 () -> str
+  (cat
+    "(def- fill-u8 ((b !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) b (fill-u8 (u8-vec-set b i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1) n)))\n"
+    "(def- pack4-dist ((b u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= (fx+ i 3) n) acc\n"
+    "    (let* ((a0 (u8-vec-ref b i)) (a1 (u8-vec-ref b (fx+ i 1)))\n"
+    "           (a2 (u8-vec-ref b (fx+ i 2))) (a3 (u8-vec-ref b (fx+ i 3)))\n"
+    "           (lo (fxor a0 (fxshl a1 8)))\n"
+    "           (hi (fxor (fxshl a2 16) (fxshl a3 24)))\n"
+    "           (w (fxor lo hi))\n"
+    "           (k (fxxor w (fxand (fxor a0 a2) 255))))\n"
+    "      (pack4-dist b (fx+ i 4) n (fx+ acc (fx+ k lo))))))\n"
+    "(def- swar-copy-gc ((xs list) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((m1 161616161616161) (m2 111111111111111) (m3 505050505050505)\n"
+    "           (w (fx+ (fx* n 2654435761) acc))\n"
+    "           (x1 (fxxor w m1)) (x2 (fxxor w m2)) (x3 (fxxor w m3))\n"
+    "           (t1 (fxand (fxor x1 (fx+ (fxand x1 m2) m2)) m3))\n"
+    "           (t2 (fxand (fxor x2 (fx+ (fxand x2 m1) m1)) m3))\n"
+    "           (t3 (fxand (fxor x3 (fx+ (fxand x3 m2) m2)) m1))\n"
+    "           (ys (cons (fxand t1 1023) (cons (fxand t2 1023) xs)))\n"
+    "           (h (if (pairp ys) (car ys) 0)))\n"
+    "      (swar-copy-gc (if (fx= (fxand n 15) 0) nil ys) (fx- n 1) (fx+ acc (fx+ h (fxand (fxor t1 (fxor t2 t3)) 4095)))))))\n"
+    "(def- run-all () -> str\n"
+    "  (let* ((v (fill-edge-i32 (i32-vec-make 16 0) 0 16))\n"
+    "         (b (fill-u8 (u8-vec-make 64 0) 0 64))\n"
+    "         (r1 (cold-neg-unscale v 0 16 0))\n"
+    "         (r2 (pack4-dist b 0 64 0))\n"
+    "         (r3 (swar-copy-gc nil 120 0)))\n"
+    "    (cat (str r1) (cat \"|\" (cat (str r2) (cat \"|\" (str r3)))))))\n"
+    "(def main () -> i64 !io (print (run-all)) 0)\n"))
+
+;; Full test program source combining both parts.
+(def- full-src () -> str
+  (cat (corpus-part1) (corpus-part2)))
+
+;; Direct compiler IR unit tests covering positive folds and fail-closed hostile negative cases.
+(def- check-ir-units ((comp str)) -> i64 (!io !exec)
+  (let* ((ls-ok (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-local-slots" "--args"
+                  "(((18 5) (1 5 4) (20 2) (3 5 -32 0) (2 0 5 -32) (21)) -1000)") ""))
+         (ls-gc (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-local-slots" "--args"
+                  "(((18 5) (1 5 4) (20 2) (3 5 -24 0) (2 0 5 -24) (21)) -1000)") ""))
+         (ls-lea (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-local-slots" "--args"
+                   "(((18 5) (1 5 4) (20 2) (14 0 5 -32) (3 5 -32 0) (2 0 5 -32) (21)) -1000)") ""))
+         (ls-2rd (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-local-slots" "--args"
+                   "(((18 5) (1 5 4) (20 2) (3 5 -32 0) (2 0 5 -32) (2 1 5 -32) (21)) -1000)") ""))
+         (ls-hdr (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-local-slots" "--args"
+                   "(((18 5) (1 5 4) (20 2) (3 5 -8 0) (3 5 -32 0) (2 0 5 -32) (21)) -1000)") ""))
+         (cp-x64 (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-al-del-copy" "--args"
+                   "(11 ((1 . 11) (15 . 11)) nil)") ""))
+         (cp-a64 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-al-del-copy" "--args"
+                   "(11 ((1 . 11) (15 . 11)) nil)") ""))
+         (cc-ok (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-cold-clobs" "--args"
+                  "(((5 \"ae\" 20) (0 10) (21) (0 20) (23 1 2) (22 1 2) (5 \"b\" 10) (7 30)) nil nil)") ""))
+         (cc-st (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-cold-clobs" "--args"
+                  "(((5 \"ae\" 20) (0 10) (21) (0 20) (3 5 -32 1) (5 \"b\" 10) (7 30)) nil nil)") ""))
+         (ssc-ok (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-sink-setcc-cold" "--args"
+                   "(((140 \"b\" 14) (141 14) (5 \"ae\" 20) (21) (0 20) (21)) nil nil nil)") ""))
+         (ssc-2p (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-sink-setcc-cold" "--args"
+                   "(((140 \"b\" 14) (141 14) (5 \"ae\" 20) (5 \"e\" 20) (21) (0 20) (21)) nil nil nil)") ""))
+         (w-unsc (sh/exec-cmd (list comp "--call" "xa-be-wasm-peep-opt" "--args"
+                   "((172 66 3 134 66 16 124 66 3 135 11) 1)") ""))
+         (w-bad (sh/exec-cmd (list comp "--call" "xa-be-wasm-peep-opt" "--args"
+                  "((172 66 3 134 66 17 124 66 3 135 11) 1)") ""))
+         (w-wrap (sh/exec-cmd (list comp "--call" "xa-be-wasm-peep-opt" "--args"
+                   "((32 0 172 167 11) 1)") ""))
+         (w-tee (sh/exec-cmd (list comp "--call" "xa-be-wasm-peep-opt" "--args"
+                  "((32 0 34 2 32 0 33 0 11) 1)") "")))
+    (fx+ (ck (and (fx= (at ls-ok 0) 0) (equal (s/trim (at ls-ok 1)) "#<map:1>"))
+             "IR-unit: local-slots accepts raw slot strictly below gc-lo" (at ls-ok 1))
+         (fx+ (ck (and (fx= (at ls-gc 0) 0) (equal (s/trim (at ls-gc 1)) "nil"))
+                  "IR-unit: local-slots rejects counted GC-root slot >= gc-lo" (at ls-gc 1))
+              (fx+ (ck (and (fx= (at ls-lea 0) 0) (equal (s/trim (at ls-lea 1)) "nil"))
+                       "IR-unit: local-slots fails closed on lea rbp escape" (at ls-lea 1))
+                   (fx+ (ck (and (fx= (at ls-2rd 0) 0) (equal (s/trim (at ls-2rd 1)) "nil"))
+                            "IR-unit: local-slots rejects second load without fresh store" (at ls-2rd 1))
+                        (fx+ (ck (and (fx= (at ls-hdr 0) 0) (equal (s/trim (at ls-hdr 1)) "nil"))
+                                 "IR-unit: local-slots fails closed on [rbp-8] header write" (at ls-hdr 1))
+                             (fx+ (ck (and (fx= (at cp-x64 0) 0) (equal (s/trim (at cp-x64 1)) "((15 . 1))"))
+                                      "IR-unit: x64 del-copy relinks multi-copy peers" (at cp-x64 1))
+                                  (fx+ (ck (and (fx= (at cp-a64 0) 0) (equal (s/trim (at cp-a64 1)) "((15 . 1))"))
+                                           "IR-unit: a64 del-copy relinks multi-copy peers" (at cp-a64 1))
+                                       (fx+ (ck (and (fx= (at cc-ok 0) 0) (equal (s/trim (at cc-ok 1)) "#<map:1>"))
+                                                "IR-unit: cold-clobs accepts store-free diamond stub" (at cc-ok 1))
+                                            (fx+ (ck (and (fx= (at cc-st 0) 0) (equal (s/trim (at cc-st 1)) "#<map:0>"))
+                                                     "IR-unit: cold-clobs rejects stub with memory store" (at cc-st 1))
+                                                 (fx+ (ck (and (fx= (at ssc-ok 0) 0) (s/contains (at ssc-ok 1) "(4 14 1)")
+                                                               (s/contains (at ssc-ok 1) "(4 14 0)"))
+                                                          "IR-unit: sink-setcc-cold sinks single-pred forward setcc" (at ssc-ok 1))
+                                                      (fx+ (ck (and (fx= (at ssc-2p 0) 0) (s/contains (at ssc-2p 1) "(140"))
+                                                               "IR-unit: sink-setcc-cold rejects multi-pred target" (at ssc-2p 1))
+                                                           (fx+ (ck (and (fx= (at w-unsc 0) 0)
+                                                                         (equal (s/trim (at w-unsc 1)) "(172 66 2 124 11)"))
+                                                                    "IR-unit: wasm narrow-unscale folds 8*K -> K" (at w-unsc 1))
+                                                                (fx+ (ck (and (fx= (at w-bad 0) 0)
+                                                                              (equal (s/trim (at w-bad 1)) "(172 66 3 134 66 17 124 66 3 135 11)"))
+                                                                         "IR-unit: wasm narrow-unscale rejects non-mult-8 imm" (at w-bad 1))
+                                                                     (fx+ (ck (and (fx= (at w-wrap 0) 0)
+                                                                                   (equal (s/trim (at w-wrap 1)) "(32 0 11)"))
+                                                                              "IR-unit: wasm ext_i32 + wrap_i64 drops both" (at w-wrap 1))
+                                                                          (ck (and (fx= (at w-tee 0) 0)
+                                                                                   (equal (s/trim (at w-tee 1)) "(32 0 11)"))
+                                                                              "IR-unit: wasm drops dead tee and self-copy" (at w-tee 1))))))))))))))))))
+
+;; Adversarial regression IR unit tests covering adjacent-label fallthrough (H1/H2), NHR r12/r13 save slots (M1),
+;; cold-clob const-m isolation (C1), and near-branch widening on cold-load inversion (L1).
+(def- check-ir-units-adv ((comp str)) -> i64 (!io !exec)
+  (let* ((h1-adj (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-sink-setcc-cold" "--args"
+                   "(((0 \"f\") (10 7 0) (5 \"e\" 50) (140 \"l\" 0) (141 0) (5 \"l\" 100) (21) (0 50) (4 0 42) (7 99) (0 99) (0 100) (21)) nil nil nil)") ""))
+         (h2-adj (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-cold-clobs" "--args"
+                   "(((0 \"f\") (10 6 0) (5 \"e\" 50) (4 3 5) (10 7 0) (5 \"b\" 60) (0 70) (4 3 5) (1 0 3) (21) (0 50) (4 3 9) (7 80) (0 80) (0 60) (4 0 1) (7 70)) nil nil)") ""))
+         (m1-nhr (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-local-slots" "--args"
+                   "(((0 \"f\") (18 5) (1 5 4) (20 1515870752) (12 4 48) (3 5 -16 12) (4 12 7) (23 0 12) (2 12 5 -16) (1 4 5) (19 5) (21)) -1000)") ""))
+         (l1-jcc (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-dup-cold-load" "--args"
+                   "(((0 \"f\") (1 0 7) (0 10) (42 1 0 6) (21) (0 20) (10 6 0) (6 \"e\" 10) (7 \"rt_prim_oob\")) t nil)") ""))
+         (c1-cm (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-kill-mask" "--args"
+                  "(2 ((3 . 6) (1 . 7)) ((-40 . 6) (-48 . 1)))") "")))
+    (fx+ (ck (and (fx= (at h1-adj 0) 0) (s/contains (at h1-adj 1) "(140"))
+             "IR-unit(H1): sink-setcc-cold rejects adjacent-label fallthrough target" (at h1-adj 1))
+         (fx+ (ck (and (fx= (at h2-adj 0) 0) (equal (s/trim (at h2-adj 1)) "#<map:0>"))
+                  "IR-unit(H2): cold-clobs rejects adjacent-label fallthrough stub" (at h2-adj 1))
+              (fx+ (ck (and (fx= (at m1-nhr 0) 0) (equal (s/trim (at m1-nhr 1)) "nil"))
+                       "IR-unit(M1): local-slots rejects NHR declared r12/r13 save slot" (at m1-nhr 1))
+                   (fx+ (ck (and (fx= (at l1-jcc 0) 0) (s/contains (at l1-jcc 1) "(5 \"ne\" \"rt_prim_oob\")"))
+                            "IR-unit(L1): dup-cold-load widens inverted short jcc to near op 5" (at l1-jcc 1))
+                        (ck (and (fx= (at c1-cm 0) 0) (equal (s/trim (at c1-cm 1)) "(((3 . 6)) (-40 . 6))"))
+                            "IR-unit(C1): peep-kill-mask filters copy-m/slot-m without relink" (at c1-cm 1))))))))
+
+;; Verify AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
+(def- check-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a1 (join-path dir "t_a64_o1"))
+         (a2 (join-path dir "t_a64_o2"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O1" "--verify-ir" "--file" src-p "--bin" a1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src-p "--bin" a2) ""))
+         (f0 (fx+ (ck (fx= (at c1 0) 0) "aarch64 -O1 --verify-ir build" (cat (at c1 1) (at c1 2)))
+                  (ck (fx= (at c2 0) 0) "aarch64 -O2 --verify-ir build" (cat (at c2 1) (at c2 2)))))
+         (qa (sh/which "qemu-aarch64")))
+    (cond
+      ((not (fx= f0 0)) f0)
+      ((or (not (stringp qa)) (fx= (len qa) 0))
+       (progn (print "[SKIP] aarch64 runtime parity: qemu-aarch64 not found") 0))
+      (t
+       (let ((r1 (run-bin (list qa a1))) (r2 (run-bin (list qa a2))))
+         (fx+ (ck (and (car r1) (equal (cdr r1) want)) "aarch64 -O1 qemu parity" (cdr r1))
+              (ck (and (car r2) (equal (cdr r2) want)) "aarch64 -O2 qemu parity" (cdr r2))))))))
+
+;; Verify Wasm32 -O2 --wasm-strip build and WebAssembly.validate under node (reporting [SKIP] if node absent).
+(def- check-wasm32 ((alien str) (comp str) (src-p str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((w2 (join-path dir "t_o2.wasm"))
+         (cw (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32" "-O2" "--wasm-strip" "--file" src-p "--out-obj" w2) ""))
+         (f0 (ck (fx= (at cw 0) 0) "wasm32 -O2 --wasm-strip build" (cat (at cw 1) (at cw 2))))
+         (nd (sh/which "node")))
+    (cond
+      ((not (fx= f0 0)) f0)
+      ((or (not (stringp nd)) (fx= (len nd) 0))
+       (progn (print "[SKIP] wasm32 validate: node not found") 0))
+      (t
+       (let ((rv (sh/exec-cmd (list nd "-e" (cat "const fs=require('fs');if(!WebAssembly.validate(fs.readFileSync('" (cat w2 "')))process.exit(1);"))) "")))
+         (ck (fx= (at rv 0) 0) "wasm32 -O2 --wasm-strip WebAssembly.validate" (cat (at rv 1) (at rv 2))))))))
+
+;; CLI entrypoint running multi-target parity, IR verification, and direct unit tests.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cli-args))
+         (dir (if (pairp args) (car args) (sh/mktemp-dir "zero_gap_cg_")))
+         (own (not (pairp args)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (ev (env-or "EVAL" "build/alien-eval"))
+         (src-p (join-path dir "prog.aln"))
+         (b1 (join-path dir "t_o1"))
+         (b2 (join-path dir "t_o2")))
+    (write-file src-p (full-src))
+    (let* ((c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--verify-ir" "--file" src-p "--bin" b1) ""))
+           (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
+           (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+           (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
+           (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536")) (cons nil "no b2")))
+           (want (cdr r1))
+           (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1)) "x86-64 -O1 --verify-ir build+run" want)
+                    (fx+ (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) want)) "x86-64 -O2 --verify-ir parity" (cdr r2))
+                         (ck (and (car rg) (equal (cdr rg) want)) "x86-64 -O2 GC64K parity" (cdr rg)))))
+           (f1 (fx+ f0 (if (sh/exec-p ev)
+                         (let ((re (sh/exec-cmd (list ev "--eval-file" src-p) "")))
+                           (ck (and (fx= (at re 0) 0) (s/contains (at re 1) want))
+                               "alien-eval oracle exact parity" (cat (at re 1) (at re 2))))
+                         (progn (print (cat "[SKIP] alien-eval oracle: " (cat ev " not found"))) 0))))
+           (f2 (fx+ f1 (if (sh/exec-p irv)
+                         (let ((iv (sh/exec-cmd (list irv "--file" src-p) "")))
+                           (ck (fx= (at iv 0) 0) "standalone alien-ir-verify --file" (cat (at iv 1) (at iv 2))))
+                         (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0))))
+           (f3 (fx+ f2 (check-a64 alien comp src-p dir want)))
+           (f4 (fx+ f3 (check-wasm32 alien comp src-p dir)))
+           (f5 (fx+ f4 (fx+ (check-ir-units comp) (check-ir-units-adv comp)))))
+      (if own (sh/rm-rf dir) nil)
+      (if (fx= f5 0)
+        (progn (print "[OK] zero_gap_codegen_test: ALL PASSED") 0)
+        (progn (print (cat "[ERR] zero_gap_codegen_test: " (cat (str f5) " failed"))) 1)))))

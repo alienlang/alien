@@ -1475,3 +1475,125 @@
               (if (eq (nth 1 jr) (cdr xs)) nil
                 (xa-be-x64-lv-shl-cmp-chain r k mask (nth 1 jr) (nth 2 jr) lbl-to-bid live-in-m (fx- n 1) (nth 0 jr))))))
         nil))))
+
+;; Return written-GPR bitmask for pure store-free/call-free GPR op inside a cold negative-index stub, or -1 if disallowed.
+(def- xa-be-x64-cc-stub-w (ins)
+  (let ((op (car ins)))
+    (case op
+      ((10 22 28) 0)
+      ((1 4 11 12 14 23 24 25 26 27 31 32 33 34 35 36 141 148 163) (fxshl 1 (nth 1 ins)))
+      (140 (fxshl 1 (nth 2 ins)))
+      (else -1))))
+
+;; Walk at most `lim` pure ops after `(5/6 cc L_cold)` to find an immediate local label `(0 L_ret)` and return `(L_ret . wmask)`.
+(def- xa-be-x64-cc-bridge (xs lim wmask)
+  (if (or (null xs) (fx< lim 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 0) (if (xa-be-x64-peep-local-lbl-p (cadr ins)) (cons (cadr ins) wmask) nil))
+        ((fx= lim 0) nil)
+        (t
+         (let ((w (xa-be-x64-cc-stub-w ins)))
+           (if (fx< w 0) nil (xa-be-x64-cc-bridge (cdr xs) (fx- lim 1) (fxor wmask w)))))))))
+
+;; Walk at most `lim` pure store-free/call-free ops from `(0 L_cold)` to its return jump `(5/6/7 ... L_ret)`.
+(def- xa-be-x64-cc-stub-end (xs lim wmask)
+  (if (or (null xs) (fx<= lim 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (or (fx= op 5) (fx= op 6)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
+         (cons (nth 2 ins) wmask))
+        ((and (fx= op 7) (xa-be-x64-peep-local-lbl-p (cadr ins)))
+         (cons (cadr ins) wmask))
+        (t
+         (let ((w (xa-be-x64-cc-stub-w ins)))
+           (if (fx< w 0) nil (xa-be-x64-cc-stub-end (cdr xs) (fx- lim 1) (fxor wmask w)))))))))
+
+;; Single linear scan collecting label positions, no-fallthrough flags, jump counts, bridges, and pure cold stubs.
+(def- xa-be-x64-cc-scan (xs idx prev-nf pos-m nf-m jcnt-m bad-m br-m st-m)
+  (if (null xs)
+    (vec pos-m nf-m jcnt-m bad-m br-m st-m)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((or (fx= op 60) (fx= op 46)) nil)
+        ((fx= op 0)
+         (let* ((lbl (cadr ins))
+                (pm1 (put pos-m lbl idx))
+                (nf1 (if prev-nf (put nf-m lbl t) nf-m))
+                (st1 (if (and prev-nf (xa-be-x64-peep-local-lbl-p lbl))
+                       (let ((se (xa-be-x64-cc-stub-end r1 8 0)))
+                         (if (null se) st-m (put st-m lbl se)))
+                       st-m)))
+           (xa-be-x64-cc-scan r1 (fx+ idx 1) nil pm1 nf1 jcnt-m bad-m br-m st1)))
+        ((or (fx= op 5) (fx= op 6))
+         (let* ((tgt (nth 2 ins))
+                (jc1 (put jcnt-m tgt (fx+ (if (has jcnt-m tgt) (get jcnt-m tgt) 0) 1)))
+                (br1 (if (and (xa-be-x64-peep-local-lbl-p tgt) (not (has br-m tgt)))
+                       (let ((b (xa-be-x64-cc-bridge r1 4 0)))
+                         (if (null b) br-m (put br-m tgt b)))
+                       br-m)))
+           (xa-be-x64-cc-scan r1 (fx+ idx 1) nil pos-m nf-m jc1 bad-m br1 st-m)))
+        ((fx= op 7)
+         (let ((tgt (cadr ins)))
+           (xa-be-x64-cc-scan r1 (fx+ idx 1) t pos-m nf-m
+             (put jcnt-m tgt (fx+ (if (has jcnt-m tgt) (get jcnt-m tgt) 0) 1)) bad-m br-m st-m)))
+        ((or (fx= op 8) (fx= op 9) (fx= op 17) (fx= op 47))
+         (xa-be-x64-cc-scan r1 (fx+ idx 1) (fx= op 8) pos-m nf-m jcnt-m (put bad-m (cadr ins) t) br-m st-m))
+        ((or (fx= op 15) (fx= op 16))
+         (xa-be-x64-cc-scan r1 (fx+ idx 1) nil pos-m nf-m jcnt-m (put bad-m (nth 2 ins) t) br-m st-m))
+        (t (xa-be-x64-cc-scan r1 (fx+ idx 1) (fx= op 21) pos-m nf-m jcnt-m bad-m br-m st-m))))))
+
+;; Populate `pred-m` with `('cold-clob . mask)` for every cold-return diamond label `L_ret` proved store-free.
+(def- xa-be-x64-cc-fill (ks pos-m nf-m jcnt-m bad-m br-m st-m ref0 pred-m)
+  (if (null ks)
+    pred-m
+    (let* ((lc (car ks))
+           (se (get st-m lc))
+           (lr (car se))
+           (br (get br-m lc)))
+      (if (and (has nf-m lc) (equal (get jcnt-m lc) 1) (not (has bad-m lc)) (not (has ref0 lc))
+               (not (null br)) (equal (car br) lr)
+               (equal (get jcnt-m lr) 1) (not (has bad-m lr)) (not (has ref0 lr))
+               (has pos-m lr) (has pos-m lc) (fx< (get pos-m lr) (get pos-m lc)))
+        (xa-be-x64-cc-fill (cdr ks) pos-m nf-m jcnt-m bad-m br-m st-m ref0
+          (put pred-m lr (cons 'cold-clob (fxor (cdr se) (cdr br)))))
+        (xa-be-x64-cc-fill (cdr ks) pos-m nf-m jcnt-m bad-m br-m st-m ref0 pred-m)))))
+
+;; Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
+;; `slot-m` and `copy-m` across unmodified registers.
+(def xa-be-x64-peep-cold-clobs (xs ref0 pred-m)
+  (let ((r0 (if (null ref0) (map) ref0))
+        (pm (if (null pred-m) (map) pred-m))
+        (sc (xa-be-x64-cc-scan xs 0 nil (map) (map) (map) (map) (map) (map))))
+    (if (or (null sc) (fx= (map-len (vec-ref sc 5)) 0))
+      pm
+      (xa-be-x64-cc-fill (map-keys (vec-ref sc 5))
+        (vec-ref sc 0) (vec-ref sc 1) (vec-ref sc 2) (vec-ref sc 3)
+        (vec-ref sc 4) (vec-ref sc 5) r0 pm))))
+
+;; Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking).
+(def- xa-be-x64-peep-cm-mask (mask al acc)
+  (if (null al)
+    acc
+    (let ((p (car al)))
+      (xa-be-x64-peep-cm-mask mask (cdr al)
+        (if (and (fx= (fxand mask (fxshl 1 (car p))) 0) (fx= (fxand mask (fxshl 1 (cdr p))) 0))
+          (cons p acc)
+          acc)))))
+
+;; Filter `slot-m` dropping any entry cached in a GPR in `mask`.
+(def- xa-be-x64-peep-sm-mask (mask al acc)
+  (if (null al)
+    acc
+    (let ((p (car al)))
+      (xa-be-x64-peep-sm-mask mask (cdr al)
+        (if (fx= (fxand mask (fxshl 1 (cdr p))) 0) (cons p acc) acc)))))
+
+;; Drop every `copy-m` and `slot-m` entry mentioning any GPR bit set in `mask`, returning `(cm . sm)`.
+(def xa-be-x64-peep-kill-mask (mask cm sm)
+  (if (fx= mask 0)
+    (cons cm sm)
+    (cons (if (null cm) nil (xa-be-x64-peep-cm-mask mask cm nil))
+          (if (null sm) nil (xa-be-x64-peep-sm-mask mask sm nil)))))

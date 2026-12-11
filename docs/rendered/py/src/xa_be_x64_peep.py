@@ -55,20 +55,31 @@ def xa_be_x64_peep_al_has_copy_p(r, al):
     else:
         return xa_be_x64_peep_al_has_copy_p(r, tail(al))
 
-# Tail-recursively filter register-copy cache entries involving GPR `r`.
-def xa_be_x64_peep_al_del_copy_loop(r, al, acc):
+# Tail-recursively remove GPR `r` from copy alist `al`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+def xa_be_x64_peep_al_del_copy_loop(r, al, peer, acc):
     if (al is None):
         return acc
     else:
         p = head(al)
-        return xa_be_x64_peep_al_del_copy_loop(r, tail(al), (acc if (al_num_eq(head(p), r) or al_num_eq(tail(p), r)) else cons(p, acc)))
+        if (al_num_eq(head(p), r) or al_num_eq(tail(p), r)):
+            other = (tail(p) if al_num_eq(head(p), r) else head(p))
+            if al_num_eq(other, r):
+                return xa_be_x64_peep_al_del_copy_loop(r, tail(al), peer, acc)
+            elif (peer < 0):
+                return xa_be_x64_peep_al_del_copy_loop(r, tail(al), other, acc)
+            elif al_num_eq(other, peer):
+                return xa_be_x64_peep_al_del_copy_loop(r, tail(al), peer, acc)
+            else:
+                return xa_be_x64_peep_al_del_copy_loop(r, tail(al), peer, cons(cons(other, peer), acc))
+        else:
+            return xa_be_x64_peep_al_del_copy_loop(r, tail(al), peer, cons(p, acc))
 
-# Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent).
+# Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent), preserving transitive peer links.
 def xa_be_x64_peep_al_del_copy(r, al, acc):
     if ((acc is None) and (not al_truthy(xa_be_x64_peep_al_has_copy_p(r, al)))):
         return al
     else:
-        return xa_be_x64_peep_al_del_copy_loop(r, al, acc)
+        return xa_be_x64_peep_al_del_copy_loop(r, al, -1, acc)
 
 # Return true if GPR `r` appears as result or input in cached `and`-mask alist `al`.
 def xa_be_x64_peep_al_has_and_p(r, al):
@@ -254,10 +265,12 @@ def xa_be_x64_peep_pred_fact(ins):
 # empty and the span is at most 65536 (`xa-be-x64-peep-label-info-bs`), else in the `seen` map.
 def xa_be_x64_peep_label_info_r2(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins):
     rg = (xa_be_x64_peep_def_lbl_span(xs, 0, 0, None) if al_num_eq(al_len(seen), 0) else None)
-    if ((rg is None) or (al_wrap((tail(rg) - head(rg))) > 65535)):
-        return xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins)
-    else:
-        return xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, ([0] * (al_wrap((al_wrap((tail(rg) - head(rg))) + 1)))), head(rg), tail(rg), seen, back_m, pred_m, prev_ins)
+    res = (
+        xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins)
+        if ((rg is None) or (al_wrap((tail(rg) - head(rg))) > 65535))
+        else xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, ([0] * (al_wrap((al_wrap((tail(rg) - head(rg))) + 1)))), head(rg), tail(rg), seen, back_m, pred_m, prev_ins)
+    )
+    return [nth(0, res), nth(1, res), nth(2, res), xa_be_x64_peep_cold_clobs(xs, ref_m, nth(3, res))]
 
 # `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
 def xa_be_x64_peep_def_lbl_span(xs, lo, hi, found):
@@ -1780,7 +1793,7 @@ def xa_be_x64_peep_arm_143(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, an
     )
     cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(d, copy_m, None))
     am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(d, and_m, None))
-    sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None))
+    sm1 = xa_be_x64_peep_al_xfer_slot_reg(d, copy_m, slot_m)
     km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
     lf1 = xa_be_x64_peep_flags_on_def(last_flags, d)
     return xa_be_x64_peep_run_ex((tail(r1) if al_truthy(drop_mask) else r1), ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
@@ -1795,7 +1808,7 @@ def xa_be_x64_peep_arm_34(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and
         d = head(tail(ins))
         cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(d, copy_m, None))
         am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(d, and_m, None))
-        sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None))
+        sm1 = xa_be_x64_peep_al_xfer_slot_reg(d, copy_m, slot_m)
         km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
         return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, None, back_m, edge_cm, cons(ins, acc))
 
@@ -1806,7 +1819,7 @@ def xa_be_x64_peep_run_ex_tail_b(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, 
         d = nth(2, ins)
         cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(d, copy_m, None))
         am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(d, and_m, None))
-        sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None))
+        sm1 = xa_be_x64_peep_al_xfer_slot_reg(d, copy_m, slot_m)
         km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
         lf1 = xa_be_x64_peep_flags_on_def(last_flags, d)
         return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
@@ -1814,7 +1827,7 @@ def xa_be_x64_peep_run_ex_tail_b(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, 
         d = nth(2, ins)
         cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(d, copy_m, None))
         am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(d, and_m, None))
-        sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None))
+        sm1 = xa_be_x64_peep_al_xfer_slot_reg(d, copy_m, slot_m)
         km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
         lf0 = xa_be_x64_peep_flags_on_def(last_flags, d)
         if (pairp(r1) and
@@ -1858,7 +1871,7 @@ def xa_be_x64_peep_run_ex_tail_b(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, 
     elif al_equal(__xar_case_k, 17):
         cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(11, copy_m, None))
         am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(11, and_m, None))
-        sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(11, slot_m, None))
+        sm1 = xa_be_x64_peep_al_xfer_slot_reg(11, copy_m, slot_m)
         km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(11, const_m, None))
         lf1 = xa_be_x64_peep_flags_on_def(last_flags, 11)
         return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
@@ -1891,7 +1904,7 @@ def xa_be_x64_peep_run_ex_tail_b(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, 
         d = head(tail(ins))
         cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(d, copy_m, None))
         am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(d, and_m, None))
-        sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None))
+        sm1 = xa_be_x64_peep_al_xfer_slot_reg(d, copy_m, slot_m)
         zself = (al_bool(al_num_eq(op, 27)) and al_bool(al_num_eq(d, nth(2, ins))))
         km0 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
         km1 = (
@@ -1923,7 +1936,7 @@ def xa_be_x64_peep_run_ex_tail_b(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, 
         d = head(tail(ins))
         cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(d, copy_m, None))
         am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(d, and_m, None))
-        sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None))
+        sm1 = xa_be_x64_peep_al_xfer_slot_reg(d, copy_m, slot_m)
         km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
         lf1 = xa_be_x64_peep_flags_on_def(last_flags, d)
         return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
@@ -2018,33 +2031,37 @@ def xa_be_x64_peep_arm_0(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_
         return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm_in, None, sm_in, km_in, None, back_m, edge_cm, cons(ins, acc1))
     elif (vecp(back_m) and al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) and (not (lbl in back_m[2]))):
         fact = back_m[1].get(lbl)
-        ps = (tail(fact) if (pairp(fact) and al_eq(head(fact), sym("slot"))) else None)
-        sm_in = (
-            [ps]
-            if (pairp(ps) and
-                (head(ps) >= safe_slot_min) and
-                ((not al_truthy(fall_p)) or
-                    al_truthy((
-                        lambda h:
-                            (al_bool((not (h is None))) and al_bool(al_num_eq(h, tail(ps))))
-                    )(xa_be_x64_peep_al_get(head(ps), slot_m)))))
-            else None
-        )
-        pc = (tail(fact) if (pairp(fact) and al_eq(head(fact), sym("copy"))) else None)
-        cm_in = (
-            [pc]
-            if (pairp(pc) and
-                ((not al_truthy(fall_p)) or
-                    al_truthy((
-                        lambda h1, h2:
-                            (
-                                (al_bool((not (h1 is None))) and al_bool(al_num_eq(h1, tail(pc)))) or
-                                (al_bool((not (h2 is None))) and al_bool(al_num_eq(h2, head(pc))))
-                            )
-                    )(xa_be_x64_peep_al_get(head(pc), copy_m), xa_be_x64_peep_al_get(tail(pc), copy_m)))))
-            else None
-        )
-        return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm_in, None, sm_in, None, None, back_m, edge_cm, cons(ins, acc1))
+        if (al_truthy(fall_p) and pairp(fact) and al_eq(head(fact), sym("cold-clob"))):
+            k = xa_be_x64_peep_kill_mask(tail(fact), copy_m, slot_m)
+            return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, head(k), None, tail(k), None, None, back_m, edge_cm, cons(ins, acc1))
+        else:
+            ps = (tail(fact) if (pairp(fact) and al_eq(head(fact), sym("slot"))) else None)
+            sm_in = (
+                [ps]
+                if (pairp(ps) and
+                    (head(ps) >= safe_slot_min) and
+                    ((not al_truthy(fall_p)) or
+                        al_truthy((
+                            lambda h:
+                                (al_bool((not (h is None))) and al_bool(al_num_eq(h, tail(ps))))
+                        )(xa_be_x64_peep_al_get(head(ps), slot_m)))))
+                else None
+            )
+            pc = (tail(fact) if (pairp(fact) and al_eq(head(fact), sym("copy"))) else None)
+            cm_in = (
+                [pc]
+                if (pairp(pc) and
+                    ((not al_truthy(fall_p)) or
+                        al_truthy((
+                            lambda h1, h2:
+                                (
+                                    (al_bool((not (h1 is None))) and al_bool(al_num_eq(h1, tail(pc)))) or
+                                    (al_bool((not (h2 is None))) and al_bool(al_num_eq(h2, head(pc))))
+                                )
+                        )(xa_be_x64_peep_al_get(head(pc), copy_m), xa_be_x64_peep_al_get(tail(pc), copy_m)))))
+                else None
+            )
+            return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm_in, None, sm_in, None, None, back_m, edge_cm, cons(ins, acc1))
     else:
         return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, None, None, None, None, None, back_m, edge_cm, cons(ins, acc1))
 

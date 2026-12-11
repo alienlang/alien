@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -676,6 +676,50 @@ fn xa_be_a64_peep_post_cp_step(ins: Val, copy_m: Val) -> Val {
     }
 }
 
+/// Unscale narrow-load tagged-shift roundtrip `(load32/16/8 d ...); (ubfm d d 61 60); (add-i/sub-i d d 8*K); (sbfm d d 3 63)`
+/// into `(load d ...); (add-i/sub-i d d K)` (exact: 32-bit/narrow values cannot overflow bit 63 under `lsl #3 + imm12`).
+// local
+fn xa_be_a64_peep_unscale_narrow(ins: Val, rest: Val) -> Val {
+    let op = head(ins);
+    if (!(al_truthy(&({
+            let __xar_case_k = op;
+            if __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldrsb-rx") {
+                true
+            } else {
+                None
+            }
+        })) &&
+        pairp(rest) &&
+        pairp(tail(rest)) &&
+        pairp(tail(tail(rest))))) {
+        None
+    } else {
+        let d = nth(1, ins);
+        let i1 = nth(0, rest);
+        let i2 = nth(1, rest);
+        let i3 = nth(2, rest);
+        if (numberp(d) &&
+            (d < 29) &&
+            (i1 == vec![sym("ubfm"), d, d, 61, 60]) &&
+            (al_eq(head(i2), sym("add-i")) || al_eq(head(i2), sym("sub-i"))) &&
+            (nth(1, i2) == d) &&
+            (nth(2, i2) == d) &&
+            numberp(nth(3, i2)) &&
+            ((nth(3, i2) & 7) == 0) &&
+            (i3 == vec![sym("sbfm"), d, d, 3, 63])) {
+            let k = (nth(3, i2) >> 3);
+            let tail_2 = tail(tail(tail(rest)));
+            if (k == 0) {
+                cons(ins, tail_2)
+            } else {
+                cons(ins, cons(vec![head(i2), d, d, k], tail_2))
+            }
+        } else {
+            None
+        }
+    }
+}
+
 /// Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
 /// frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
 // local
@@ -872,6 +916,8 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
         } else if ((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
             (!(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest))).is_none())) {
             xa_be_a64_peep_post_loop_ex(cons(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest)), tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
+        } else if (!(xa_be_a64_peep_unscale_narrow(ins, rest)).is_none()) {
+            xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_unscale_narrow(ins, rest), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if ((!(al_eq(op, sym("movk")))) &&
             al_truthy(&(xa_be_a64_peep_single_gpr_def_p(op))) &&
             (!(xa_be_a64_peep_try_retarget(ins, rest)).is_none())) {
@@ -1954,6 +2000,14 @@ fn xa_be_a64_hc_imm_weight(op: Val, idx: Val, c: Val) -> i64 {
         if ((c >= 0) && (c <= 4095)) {
             0
         } else if ((c >= -4095) && (c < 0) && (!((op == "l.sub") && (idx == 0)))) {
+            0
+        } else if ((c < 0) || (c > 65535)) {
+            6
+        } else {
+            2
+        }
+    } else if ((op == "l.and") || (op == "l.or") || (op == "l.xor")) {
+        if ((c == 0) || (c == -1) || (!xa_be_a64_encode_bitmask(c).is_none())) {
             0
         } else if ((c < 0) || (c > 65535)) {
             6

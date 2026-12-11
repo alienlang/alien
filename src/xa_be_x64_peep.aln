@@ -14,15 +14,23 @@
 (def xa-be-x64-peep-al-has-copy-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t) (t (xa-be-x64-peep-al-has-copy-p r (cdr al)))))
 
-;; Tail-recursively filter register-copy cache entries involving GPR `r`.
-(def xa-be-x64-peep-al-del-copy-loop (r al acc)
+;; Tail-recursively remove GPR `r` from copy alist `al`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+(def xa-be-x64-peep-al-del-copy-loop (r al peer acc)
   (if (null al) acc
     (let ((p (car al)))
-      (xa-be-x64-peep-al-del-copy-loop r (cdr al) (if (or (fx= (car p) r) (fx= (cdr p) r)) acc (cons p acc))))))
+      (cond
+        ((or (fx= (car p) r) (fx= (cdr p) r))
+         (let ((other (if (fx= (car p) r) (cdr p) (car p))))
+           (cond
+             ((fx= other r) (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer acc))
+             ((fx< peer 0) (xa-be-x64-peep-al-del-copy-loop r (cdr al) other acc))
+             ((fx= other peer) (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer acc))
+             (t (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer (cons (cons other peer) acc))))))
+        (t (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer (cons p acc)))))))
 
-;; Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent).
+;; Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent), preserving transitive peer links.
 (def xa-be-x64-peep-al-del-copy (r al acc)
-  (if (and (null acc) (not (xa-be-x64-peep-al-has-copy-p r al))) al (xa-be-x64-peep-al-del-copy-loop r al acc)))
+  (if (and (null acc) (not (xa-be-x64-peep-al-has-copy-p r al))) al (xa-be-x64-peep-al-del-copy-loop r al -1 acc)))
 
 ;; Return true if GPR `r` appears as result or input in cached `and`-mask alist `al`.
 (def xa-be-x64-peep-al-has-and-p (r al)
@@ -142,11 +150,12 @@
 ;; The labels already passed live in a bit table over the span of the fixnum labels `xs` defines when `seen` starts
 ;; empty and the span is at most 65536 (`xa-be-x64-peep-label-info-bs`), else in the `seen` map.
 (def xa-be-x64-peep-label-info-r2 (xs ref-m flag-m seen back-m pred-m prev-ins)
-  (let ((rg (if (fx= (map-len seen) 0) (xa-be-x64-peep-def-lbl-span xs 0 0 nil) nil)))
-    (if (or (null rg) (fx> (fx- (cdr rg) (car rg)) 65535))
-      (xa-be-x64-peep-label-info-m xs ref-m flag-m seen back-m pred-m prev-ins)
-      (xa-be-x64-peep-label-info-bs xs ref-m flag-m (i64-vec-make (fx+ (fx- (cdr rg) (car rg)) 1) 0) (car rg) (cdr rg)
-        seen back-m pred-m prev-ins))))
+  (let* ((rg (if (fx= (map-len seen) 0) (xa-be-x64-peep-def-lbl-span xs 0 0 nil) nil))
+         (res (if (or (null rg) (fx> (fx- (cdr rg) (car rg)) 65535))
+                (xa-be-x64-peep-label-info-m xs ref-m flag-m seen back-m pred-m prev-ins)
+                (xa-be-x64-peep-label-info-bs xs ref-m flag-m (i64-vec-make (fx+ (fx- (cdr rg) (car rg)) 1) 0) (car rg) (cdr rg)
+                  seen back-m pred-m prev-ins))))
+    (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-be-x64-peep-cold-clobs xs ref-m (nth 3 res)))))
 
 ;; `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
 (def xa-be-x64-peep-def-lbl-span (xs lo hi found)
@@ -1091,7 +1100,7 @@
                          (xa-be-x64-peep-u16-store-dead-mask-p d (cdr r1) ref-m 3)))
          (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
          (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-         (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+         (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
          (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
          (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
     (xa-be-x64-peep-run-ex (if drop-mask (cdr r1) r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
@@ -1104,7 +1113,7 @@
       (let* ((d (cadr ins))
              (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
              (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-             (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+             (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
              (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil))))
         (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc))))))
 
@@ -1115,7 +1124,7 @@
      (let* ((d (nth 2 ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-            (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+            (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
             (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
             (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
@@ -1123,7 +1132,7 @@
      (let* ((d (nth 2 ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-            (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+            (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
             (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
             (lf0 (xa-be-x64-peep-flags-on-def last-flags d)))
        (if (and (pairp r1) (fx= (car (car r1)) 141) (fx= (nth 1 (car r1)) d)
@@ -1158,7 +1167,7 @@
      ;; Far-JIT rewrites RIP-relative store `(17 lbl reg)` via `movabs r11, addr`, clobbering `r11` (11).
      (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy 11 copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and 11 and-m nil)))
-            (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg 11 slot-m nil)))
+            (sm1 (xa-be-x64-peep-al-xfer-slot-reg 11 copy-m slot-m))
             (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const 11 const-m nil)))
             (lf1 (xa-be-x64-peep-flags-on-def last-flags 11)))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
@@ -1188,7 +1197,7 @@
      (let* ((d (cadr ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-            (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+            (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
             (zself (and (fx= op 27) (fx= d (nth 2 ins))))
             (km0 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
             (km1 (if (and zself (not (fx= d 4)) (not (fx= d 5))) (cons (cons d 0) km0) km0)))
@@ -1204,7 +1213,7 @@
      (let* ((d (cadr ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-            (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+            (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
             (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
             (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
@@ -1271,26 +1280,31 @@
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm-in nil sm-in km-in nil back-m edge-cm (cons ins acc1))))
       ((and (vecp back-m) (xa-be-x64-peep-local-lbl-p lbl)
             (not (has (vec-ref back-m 2) lbl)))
-       (let* ((fact (get (vec-ref back-m 1) lbl))
-              (ps (if (and (pairp fact) (eq (car fact) 'slot)) (cdr fact) nil))
-              (sm-in
-                (if (and (pairp ps) (fx>= (car ps) safe-slot-min)
-                         (or (not fall-p)
-                             (let ((h (xa-be-x64-peep-al-get (car ps) slot-m)))
-                               (and (not (null h)) (fx= h (cdr ps))))))
-                  (list ps)
-                  nil))
-              (pc (if (and (pairp fact) (eq (car fact) 'copy)) (cdr fact) nil))
-              (cm-in
-                (if (and (pairp pc)
-                         (or (not fall-p)
-                             (let ((h1 (xa-be-x64-peep-al-get (car pc) copy-m))
-                                   (h2 (xa-be-x64-peep-al-get (cdr pc) copy-m)))
-                               (or (and (not (null h1)) (fx= h1 (cdr pc)))
-                                   (and (not (null h2)) (fx= h2 (car pc)))))))
-                  (list pc)
-                  nil)))
-         (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm-in nil sm-in nil nil back-m edge-cm (cons ins acc1))))
+       (let ((fact (get (vec-ref back-m 1) lbl)))
+         (if (and fall-p (pairp fact) (eq (car fact) 'cold-clob))
+           ;; Path-sensitive branch facts in `const-m` (`fl-km`) are false on the taken cold arm, so drop `const-m`
+           ;; to `nil` and preserve only `copy-m` and `slot-m` entries whose registers are outside the diamond's kill mask.
+           (let ((k (xa-be-x64-peep-kill-mask (cdr fact) copy-m slot-m)))
+             (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p (car k) nil (cdr k) nil nil back-m edge-cm (cons ins acc1)))
+           (let* ((ps (if (and (pairp fact) (eq (car fact) 'slot)) (cdr fact) nil))
+                  (sm-in
+                    (if (and (pairp ps) (fx>= (car ps) safe-slot-min)
+                             (or (not fall-p)
+                                 (let ((h (xa-be-x64-peep-al-get (car ps) slot-m)))
+                                   (and (not (null h)) (fx= h (cdr ps))))))
+                      (list ps)
+                      nil))
+                  (pc (if (and (pairp fact) (eq (car fact) 'copy)) (cdr fact) nil))
+                  (cm-in
+                    (if (and (pairp pc)
+                             (or (not fall-p)
+                                 (let ((h1 (xa-be-x64-peep-al-get (car pc) copy-m))
+                                       (h2 (xa-be-x64-peep-al-get (cdr pc) copy-m)))
+                                   (or (and (not (null h1)) (fx= h1 (cdr pc)))
+                                       (and (not (null h2)) (fx= h2 (car pc)))))))
+                      (list pc)
+                      nil)))
+             (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm-in nil sm-in nil nil back-m edge-cm (cons ins acc1))))))
       (t
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p nil nil nil nil nil back-m edge-cm (cons ins acc1))))))
 

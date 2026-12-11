@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3369,6 +3369,271 @@ func xaBeX64LvShlCmpChain(r any, k any, mask any, xs any, ls any, lblToBid any, 
 		} else {
 			return nil
 		}
+	}
+}
+
+// Return written-GPR bitmask for pure store-free/call-free GPR op inside a cold negative-index stub, or -1 if disallowed.
+// local
+func xaBeX64CcStubW(ins any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 10, 22, 28:
+		return 0
+	case 1, 4, 11, 12, 14, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 141, 148, 163:
+		return alWrap(alShl(1, nth(1, ins)))
+	case 140:
+		return alWrap(alShl(1, nth(2, ins)))
+	default:
+		return -1
+	}
+}
+
+// Walk at most `lim` pure ops after `(5/6 cc L_cold)` to find an immediate local label `(0 L_ret)` and return `(L_ret . wmask)`.
+// local
+func xaBeX64CcBridge(xs any, lim any, wmask any) any {
+	if ((xs == nil) || (lim < 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (op == 0) {
+			if alTruthy(xaBeX64PeepLocalLblP(alHead(alTail(ins)))) {
+				return alCons(alHead(alTail(ins)), wmask)
+			} else {
+				return nil
+			}
+		} else if (lim == 0) {
+			return nil
+		} else {
+			w := xaBeX64CcStubW(ins)
+			if (w < 0) {
+				return nil
+			} else {
+				return xaBeX64CcBridge(alTail(xs), alWrap((lim - 1)), (wmask | w))
+			}
+		}
+	}
+}
+
+// Walk at most `lim` pure store-free/call-free ops from `(0 L_cold)` to its return jump `(5/6/7 ... L_ret)`.
+// local
+func xaBeX64CcStubEnd(xs any, lim any, wmask any) any {
+	if ((xs == nil) || (lim <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 5) || (op == 6)) && alTruthy(xaBeX64PeepLocalLblP(nth(2, ins)))) {
+			return alCons(nth(2, ins), wmask)
+		} else if ((op == 7) && alTruthy(xaBeX64PeepLocalLblP(alHead(alTail(ins))))) {
+			return alCons(alHead(alTail(ins)), wmask)
+		} else {
+			w := xaBeX64CcStubW(ins)
+			if (w < 0) {
+				return nil
+			} else {
+				return xaBeX64CcStubEnd(alTail(xs), alWrap((lim - 1)), (wmask | w))
+			}
+		}
+	}
+}
+
+// Single linear scan collecting label positions, no-fallthrough flags, jump counts, bridges, and pure cold stubs.
+// local
+func xaBeX64CcScan(xs any, idx any, prevNf any, posM any, nfM any, jcntM any, badM any, brM any, stM any) any {
+	if (xs == nil) {
+		return []any{posM, nfM, jcntM, badM, brM, stM}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if ((op == 60) || (op == 46)) {
+			return nil
+		} else if (op == 0) {
+			lbl := alHead(alTail(ins))
+			pm1 := alPut(posM, lbl, idx)
+			nf1 := func() any { if alTruthy(prevNf) { return alPut(nfM, lbl, true) }; return nfM }()
+			st1 := func() any {
+				if (alTruthy(prevNf) && alTruthy(xaBeX64PeepLocalLblP(lbl))) {
+					se := xaBeX64CcStubEnd(r1, 8, 0)
+					if (se == nil) {
+						return stM
+					} else {
+						return alPut(stM, lbl, se)
+					}
+				} else {
+					return stM
+				}
+			}()
+			return xaBeX64CcScan(r1, alWrap((idx + 1)), nil, pm1, nf1, jcntM, badM, brM, st1)
+		} else if ((op == 5) || (op == 6)) {
+			tgt := nth(2, ins)
+			jc1 := alPut(jcntM, tgt, alWrap((func() any { if alHas(jcntM, tgt) { return alGet(jcntM, tgt) }; return 0 }() + 1)))
+			br1 := func() any {
+				if (alTruthy(xaBeX64PeepLocalLblP(tgt)) && (!(alHas(brM, tgt)))) {
+					b := xaBeX64CcBridge(r1, 4, 0)
+					if (b == nil) {
+						return brM
+					} else {
+						return alPut(brM, tgt, b)
+					}
+				} else {
+					return brM
+				}
+			}()
+			return xaBeX64CcScan(r1, alWrap((idx + 1)), nil, posM, nfM, jc1, badM, br1, stM)
+		} else if (op == 7) {
+			tgt := alHead(alTail(ins))
+			return xaBeX64CcScan(
+				r1,
+				alWrap((idx + 1)),
+				true,
+				posM,
+				nfM,
+				alPut(jcntM, tgt, alWrap((func() any { if alHas(jcntM, tgt) { return alGet(jcntM, tgt) }; return 0 }() + 1))),
+				badM,
+				brM,
+				stM,
+			)
+		} else if ((op == 8) || (op == 9) || (op == 17) || (op == 47)) {
+			return xaBeX64CcScan(
+				r1,
+				alWrap((idx + 1)),
+				(op == 8),
+				posM,
+				nfM,
+				jcntM,
+				alPut(badM, alHead(alTail(ins)), true),
+				brM,
+				stM,
+			)
+		} else if ((op == 15) || (op == 16)) {
+			return xaBeX64CcScan(
+				r1,
+				alWrap((idx + 1)),
+				nil,
+				posM,
+				nfM,
+				jcntM,
+				alPut(badM, nth(2, ins), true),
+				brM,
+				stM,
+			)
+		} else {
+			return xaBeX64CcScan(r1, alWrap((idx + 1)), (op == 21), posM, nfM, jcntM, badM, brM, stM)
+		}
+	}
+}
+
+// Populate `pred-m` with `('cold-clob . mask)` for every cold-return diamond label `L_ret` proved store-free.
+// local
+func xaBeX64CcFill(ks any, posM any, nfM any, jcntM any, badM any, brM any, stM any, ref0 any, predM any) any {
+	if (ks == nil) {
+		return predM
+	} else {
+		lc := alHead(ks)
+		se := alGet(stM, lc)
+		lr := alHead(se)
+		br := alGet(brM, lc)
+		if (alHas(nfM, lc) &&
+			alEqual(alGet(jcntM, lc), 1) &&
+			(!(alHas(badM, lc))) &&
+			(!(alHas(ref0, lc))) &&
+			(!(br == nil)) &&
+			alEqual(alHead(br), lr) &&
+			alEqual(alGet(jcntM, lr), 1) &&
+			(!(alHas(badM, lr))) &&
+			(!(alHas(ref0, lr))) &&
+			alHas(posM, lr) &&
+			alHas(posM, lc) &&
+			(alGet(posM, lr) < alGet(posM, lc))) {
+			return xaBeX64CcFill(
+				alTail(ks),
+				posM,
+				nfM,
+				jcntM,
+				badM,
+				brM,
+				stM,
+				ref0,
+				alPut(predM, lr, alCons(alSym("cold-clob"), (alTail(se) | alTail(br)))),
+			)
+		} else {
+			return xaBeX64CcFill(alTail(ks), posM, nfM, jcntM, badM, brM, stM, ref0, predM)
+		}
+	}
+}
+
+// Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
+// `slot-m` and `copy-m` across unmodified registers.
+func xaBeX64PeepColdClobs(xs any, ref0 any, predM any) any {
+	r0 := func() any { if (ref0 == nil) { return map[any]any{} }; return ref0 }()
+	pm := func() any { if (predM == nil) { return map[any]any{} }; return predM }()
+	sc := xaBeX64CcScan(
+		xs,
+		0,
+		nil,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+	)
+	if ((sc == nil) || (alLen(alVecRef(sc, 5)) == 0)) {
+		return pm
+	} else {
+		return xaBeX64CcFill(
+			mapKeys(alVecRef(sc, 5)),
+			alVecRef(sc, 0),
+			alVecRef(sc, 1),
+			alVecRef(sc, 2),
+			alVecRef(sc, 3),
+			alVecRef(sc, 4),
+			alVecRef(sc, 5),
+			r0,
+			pm,
+		)
+	}
+}
+
+// Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking).
+// local
+func xaBeX64PeepCmMask(mask any, al any, acc any) any {
+	if (al == nil) {
+		return acc
+	} else {
+		p := alHead(al)
+		return xaBeX64PeepCmMask(
+			mask,
+			alTail(al),
+			func() any { if (((mask & alWrap(alShl(1, alHead(p)))) == 0) && ((mask & alWrap(alShl(1, alTail(p)))) == 0)) { return alCons(p, acc) }; return acc }(),
+		)
+	}
+}
+
+// Filter `slot-m` dropping any entry cached in a GPR in `mask`.
+// local
+func xaBeX64PeepSmMask(mask any, al any, acc any) any {
+	if (al == nil) {
+		return acc
+	} else {
+		p := alHead(al)
+		return xaBeX64PeepSmMask(
+			mask,
+			alTail(al),
+			func() any { if ((mask & alWrap(alShl(1, alTail(p)))) == 0) { return alCons(p, acc) }; return acc }(),
+		)
+	}
+}
+
+// Drop every `copy-m` and `slot-m` entry mentioning any GPR bit set in `mask`, returning `(cm . sm)`.
+func xaBeX64PeepKillMask(mask any, cm any, sm any) any {
+	if (mask == 0) {
+		return alCons(cm, sm)
+	} else {
+		return alCons(func() any { if (cm == nil) { return nil }; return xaBeX64PeepCmMask(mask, cm, nil) }(), func() any { if (sm == nil) { return nil }; return xaBeX64PeepSmMask(mask, sm, nil) }())
 	}
 }
 

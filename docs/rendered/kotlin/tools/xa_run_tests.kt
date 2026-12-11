@@ -3997,6 +3997,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
                 xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", null),
                 envS
             )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "zero-gap-codegen",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "zerogapcg",
+                xrtAlnScript(repo, "tests/multi_target/zero_gap_codegen_test.aln", null),
+                envS
+            )
         )
     )
 }

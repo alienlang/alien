@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 5 effectful]
 // effects: sys-exec=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4374,44 +4374,6 @@ pub fn xa_be_wasm_compile_fns_par(fns: Val, dm: Val, flm: Val, rt_p: Val, mc: Va
     }
 }
 
-/// Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`.
-// local
-fn xa_be_wasm_peep_dead_rw(xs: Val, np: Val, gc: Val, sc: Val, tc: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        reverse(acc)
-    } else if pairp(head(xs)) {
-        xa_be_wasm_peep_dead_rw(tail(xs), np, gc, sc, tc, cons(head(xs), acc))
-    } else if (head(xs) == 33) {
-        let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-        let idx = head(r1);
-        let rest = tail(r1);
-        if ((idx >= np) && gc.get(idx).is_none() && tc.get(idx).is_none()) {
-            xa_be_wasm_peep_dead_rw(rest, np, gc, sc, tc, cons(26, acc))
-        } else if ((idx >= np) && (sc.get(idx) == 1) && (gc.get(idx) == 1) && tc.get(idx).is_none()) {
-            let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
-            let rest2 = head(sk);
-            if (pairp(rest2) && (!pairp(head(rest2))) && (head(rest2) == 32)) {
-                let r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1);
-                if (head(r2) == idx) {
-                    xa_be_wasm_peep_dead_rw(tail(r2), np, gc, sc, tc, tail(sk))
-                } else {
-                    let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
-                    xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-                }
-            } else {
-                let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
-                xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-            }
-        } else {
-            let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
-            xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-        }
-    } else {
-        let cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc));
-        xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-    }
-}
-
 /// True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
 // local
 fn xa_be_wasm_peep_pure_push_p(op: Val) -> Val {
@@ -4429,7 +4391,14 @@ fn xa_be_wasm_peep_i32z(rest: Val, acc: Val) -> Val {
         let op2 = head(r);
         if (op2 == 70) {
             vec![tail(r), sym("eqz"), cons(69, tail(sk))]
-        } else if ((op2 == 106) || (op2 == 107) || (op2 == 114) || (op2 == 115) || (op2 == 26)) {
+        } else if ((op2 == 106) ||
+            (op2 == 107) ||
+            (op2 == 114) ||
+            (op2 == 115) ||
+            (op2 == 116) ||
+            (op2 == 117) ||
+            (op2 == 118) ||
+            (op2 == 26)) {
             vec![tail(r), None, tail(sk)]
         } else if (op2 == 71) {
             let sk2 = xa_obj_wasm_pp_skip_dbg(tail(r), tail(sk));
@@ -4456,7 +4425,14 @@ fn xa_be_wasm_peep_i64z(rest: Val, acc: Val) -> Val {
         let op2 = head(r);
         if (op2 == 81) {
             vec![tail(r), sym("bool"), cons(80, tail(sk))]
-        } else if ((op2 == 124) || (op2 == 125) || (op2 == 132) || (op2 == 133) || (op2 == 26)) {
+        } else if ((op2 == 124) ||
+            (op2 == 125) ||
+            (op2 == 132) ||
+            (op2 == 133) ||
+            (op2 == 134) ||
+            (op2 == 135) ||
+            (op2 == 136) ||
+            (op2 == 26)) {
             vec![tail(r), None, tail(sk)]
         } else if (op2 == 82) {
             let sk2 = xa_obj_wasm_pp_skip_dbg(tail(r), tail(sk));
@@ -4603,7 +4579,10 @@ fn xa_be_wasm_peep_bytes(xs: Val, prev_op: Val, cstk: Val, acc: Val) -> Val {
     } else {
         let op = head(xs);
         let rest = tail(xs);
-        let m = (if ((op == 65) && pairp(rest) && (!pairp(head(rest))) && (head(rest) == 0)) { xa_be_wasm_peep_i32z(tail(rest), acc) } else { (if ((op == 66) && pairp(rest) && (!pairp(head(rest))) && (head(rest) == 0)) { xa_be_wasm_peep_i64z(tail(rest), acc) } else { (if (op == 66) { {
+        let m = (if ((op == 65) && pairp(rest) && (!pairp(head(rest))) && (head(rest) == 0)) { xa_be_wasm_peep_i32z(tail(rest), acc) } else { (if ((op == 65) &&
+            pairp(rest) &&
+            (!pairp(head(rest))) &&
+            (((head(rest) == 1) && al_truthy(&(xa_be_wasm_peep_bool_p(prev_op)))) || (head(rest) == 127))) { xa_be_wasm_peep_and_id(113, (if (head(rest) == 1) { prev_op } else { None }), tail(rest), acc) } else { (if ((op == 66) && pairp(rest) && (!pairp(head(rest))) && (head(rest) == 0)) { xa_be_wasm_peep_i64z(tail(rest), acc) } else { (if ((op == 66) && pairp(rest) && (!pairp(head(rest))) && (head(rest) == 127)) { xa_be_wasm_peep_and_id(131, None, tail(rest), acc) } else { (if (op == 66) { {
             let m0 = xa_be_wasm_peep_i64and_ne0(rest, acc);
             if m0.is_none() {
                 None
@@ -4612,11 +4591,14 @@ fn xa_be_wasm_peep_bytes(xs: Val, prev_op: Val, cstk: Val, acc: Val) -> Val {
             }
         } } else { (if ((op == 172) || (op == 173)) { {
             let m0 = xa_be_wasm_peep_ext_z(rest, acc);
-            if m0.is_none() {
-                None
-            } else {
+            if (!m0.is_none()) {
                 vec![head(m0), head(tail(m0)), tail(tail(m0))]
+            } else {
+                xa_be_wasm_peep_narrow_unscale(rest, cons(op, acc))
             }
+        } } else { (if ((op >= 48) && (op <= 53)) { {
+            let cp = xa_obj_wasm_pp_copy_imm(op, rest, cons(op, acc));
+            xa_be_wasm_peep_narrow_unscale(head(cp), tail(cp))
         } } else { (if (op == 4) { {
             let m0 = xa_be_wasm_peep_if_br(rest, acc);
             if m0.is_none() {
@@ -4647,7 +4629,7 @@ fn xa_be_wasm_peep_bytes(xs: Val, prev_op: Val, cstk: Val, acc: Val) -> Val {
                     xa_be_wasm_peep_eqz_if(rest, acc)
                 }
             }
-        } } else { None }) }) }) }) }) }) });
+        } } else { None }) }) }) }) }) }) }) }) }) });
         if (!m.is_none()) {
             xa_be_wasm_peep_bytes(nth(0, m), nth(1, m), cstk, nth(2, m))
         } else if al_truthy(&(xa_be_wasm_peep_pure_push_p(op))) {

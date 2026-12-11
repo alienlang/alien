@@ -37,20 +37,25 @@
     ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t)
     (t (xa-be-a64-peep-al-has-copy-p r (cdr al)))))
 
-;; Remove all register-copy entries mentioning `r` as either destination or source (zero-alloc when absent).
-(def xa-be-a64-peep-al-del-copy-loop ((r i64) (al xa-be-a64-reg-pair-list) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
+;; Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+(def xa-be-a64-peep-al-del-copy-loop ((r i64) (al xa-be-a64-reg-pair-list) (peer i64) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
   (if (null al)
     acc
     (let ((p (car al)))
       (if (or (fx= (car p) r) (fx= (cdr p) r))
-        (xa-be-a64-peep-al-del-copy-loop r (cdr al) acc)
-        (xa-be-a64-peep-al-del-copy-loop r (cdr al) (cons p acc))))))
+        (let ((other (if (fx= (car p) r) (cdr p) (car p))))
+          (cond
+            ((fx= other r) (xa-be-a64-peep-al-del-copy-loop r (cdr al) peer acc))
+            ((fx< peer 0) (xa-be-a64-peep-al-del-copy-loop r (cdr al) other acc))
+            ((fx= other peer) (xa-be-a64-peep-al-del-copy-loop r (cdr al) peer acc))
+            (t (xa-be-a64-peep-al-del-copy-loop r (cdr al) peer (cons (cons other peer) acc)))))
+        (xa-be-a64-peep-al-del-copy-loop r (cdr al) peer (cons p acc))))))
 
 ;; Remove register-copy entries mentioning `r`, returning `al` unchanged without allocation when absent.
 (def xa-be-a64-peep-al-del-copy ((r i64) (al xa-be-a64-reg-pair-list) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
   (if (and (null acc) (not (xa-be-a64-peep-al-has-copy-p r al)))
     al
-    (xa-be-a64-peep-al-del-copy-loop r al acc)))
+    (xa-be-a64-peep-al-del-copy-loop r al -1 acc)))
 
 ;; Read-only presence check for `r` in CSE alist (including 2-reg `orr-r` entries) to avoid allocating when absent.
 (def xa-be-a64-peep-al-has-and-p ((r i64) al) -> bool

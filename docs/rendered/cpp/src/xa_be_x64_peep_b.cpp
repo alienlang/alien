@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 88 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4359,6 +4359,337 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       return nullptr;
     }
+  }
+}
+
+/// Return written-GPR bitmask for pure store-free/call-free GPR op inside a cold negative-index stub, or -1 if disallowed.
+// local
+[[nodiscard]] AlVal xa_be_x64_cc_stub_w(auto ins) {
+  const auto op = al_head(ins);
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{10}:
+      case int64_t{22}:
+      case int64_t{28}:
+      {
+        return int64_t{0};
+      }
+      case int64_t{1}:
+      case int64_t{4}:
+      case int64_t{11}:
+      case int64_t{12}:
+      case int64_t{14}:
+      case int64_t{23}:
+      case int64_t{24}:
+      case int64_t{25}:
+      case int64_t{26}:
+      case int64_t{27}:
+      case int64_t{31}:
+      case int64_t{32}:
+      case int64_t{33}:
+      case int64_t{34}:
+      case int64_t{35}:
+      case int64_t{36}:
+      case int64_t{141}:
+      case int64_t{148}:
+      case int64_t{163}:
+      {
+        return al_shl(int64_t{1}, al_nth(int64_t{1}, ins));
+      }
+      case int64_t{140}:
+      {
+        return al_shl(int64_t{1}, al_nth(int64_t{2}, ins));
+      }
+      default: break;
+    }
+  }
+  return int64_t{-1};
+}
+
+/// Walk at most `lim` pure ops after `(5/6 cc L_cold)` to find an immediate local label `(0 L_ret)` and return `(L_ret . wmask)`.
+// local
+[[nodiscard]] AlVal xa_be_x64_cc_bridge(auto xs, auto lim, auto wmask) {
+  if (al_is_null(xs) || (lim < int64_t{0})) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if (op == int64_t{0}) {
+      if (al_truthy(xa_be_x64_peep_local_lbl_p(al_head(al_tail(ins))))) {
+        return al_cons(al_head(al_tail(ins)), wmask);
+      } else {
+        return nullptr;
+      }
+    } else if (lim == int64_t{0}) {
+      return nullptr;
+    } else {
+      const auto w = xa_be_x64_cc_stub_w(ins);
+      if (w < int64_t{0}) {
+        return nullptr;
+      } else {
+        return xa_be_x64_cc_bridge(al_tail(xs), al_fx_sub(lim, int64_t{1}), (wmask | w));
+      }
+    }
+  }
+}
+
+/// Walk at most `lim` pure store-free/call-free ops from `(0 L_cold)` to its return jump `(5/6/7 ... L_ret)`.
+// local
+[[nodiscard]] AlVal xa_be_x64_cc_stub_end(auto xs, auto lim, auto wmask) {
+  if (al_is_null(xs) || (lim <= int64_t{0})) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if (((op == int64_t{5}) || (op == int64_t{6})) &&
+      al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{2}, ins)))) {
+      return al_cons(al_nth(int64_t{2}, ins), wmask);
+    } else if ((op == int64_t{7}) && al_truthy(xa_be_x64_peep_local_lbl_p(al_head(al_tail(ins))))) {
+      return al_cons(al_head(al_tail(ins)), wmask);
+    } else {
+      const auto w = xa_be_x64_cc_stub_w(ins);
+      if (w < int64_t{0}) {
+        return nullptr;
+      } else {
+        return xa_be_x64_cc_stub_end(al_tail(xs), al_fx_sub(lim, int64_t{1}), (wmask | w));
+      }
+    }
+  }
+}
+
+/// Single linear scan collecting label positions, no-fallthrough flags, jump counts, bridges, and pure cold stubs.
+// local
+[[nodiscard]] AlVal xa_be_x64_cc_scan(auto xs, auto idx, auto prev_nf, auto pos_m, auto nf_m, auto jcnt_m, auto bad_m, auto br_m, auto st_m) {
+  if (al_is_null(xs)) {
+    return std::vector<AlVal>{pos_m, nf_m, jcnt_m, bad_m, br_m, st_m};
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    if ((op == int64_t{60}) || (op == int64_t{46})) {
+      return nullptr;
+    } else if (op == int64_t{0}) {
+      const auto lbl = al_head(al_tail(ins));
+      const auto pm1 = al_put(pos_m, lbl, idx);
+      const auto nf1 = al_if(al_truthy(prev_nf), [&]() { return al_put(nf_m, lbl, true); }, [&]() { return nf_m; });
+      const auto st1 = [&]() -> AlVal {
+        if (al_truthy(prev_nf) && al_truthy(xa_be_x64_peep_local_lbl_p(lbl))) {
+          const auto se = xa_be_x64_cc_stub_end(r1, int64_t{8}, int64_t{0});
+          if (al_is_null(se)) {
+            return st_m;
+          } else {
+            return al_put(st_m, lbl, se);
+          }
+        } else {
+          return st_m;
+        }
+      }();
+      return xa_be_x64_cc_scan(
+        r1,
+        al_fx_add(idx, int64_t{1}),
+        nullptr,
+        pm1,
+        nf1,
+        jcnt_m,
+        bad_m,
+        br_m,
+        st1
+      );
+    } else if ((op == int64_t{5}) || (op == int64_t{6})) {
+      const auto tgt = al_nth(int64_t{2}, ins);
+      const auto jc1 = al_put(jcnt_m, tgt, al_fx_add(al_if(al_has(jcnt_m, tgt), [&]() { return al_get(jcnt_m, tgt); }, [&]() { return int64_t{0}; }), int64_t{1}));
+      const auto br1 = [&]() -> AlVal {
+        if (al_truthy(xa_be_x64_peep_local_lbl_p(tgt)) && (!(al_has(br_m, tgt)))) {
+          const auto b = xa_be_x64_cc_bridge(r1, int64_t{4}, int64_t{0});
+          if (al_is_null(b)) {
+            return br_m;
+          } else {
+            return al_put(br_m, tgt, b);
+          }
+        } else {
+          return br_m;
+        }
+      }();
+      return xa_be_x64_cc_scan(
+        r1,
+        al_fx_add(idx, int64_t{1}),
+        nullptr,
+        pos_m,
+        nf_m,
+        jc1,
+        bad_m,
+        br1,
+        st_m
+      );
+    } else if (op == int64_t{7}) {
+      const auto tgt = al_head(al_tail(ins));
+      return xa_be_x64_cc_scan(
+        r1,
+        al_fx_add(idx, int64_t{1}),
+        true,
+        pos_m,
+        nf_m,
+        al_put(jcnt_m, tgt, al_fx_add(al_if(al_has(jcnt_m, tgt), [&]() { return al_get(jcnt_m, tgt); }, [&]() { return int64_t{0}; }), int64_t{1})),
+        bad_m,
+        br_m,
+        st_m
+      );
+    } else if ((op == int64_t{8}) || (op == int64_t{9}) || (op == int64_t{17}) || (op == int64_t{47})) {
+      return xa_be_x64_cc_scan(
+        r1,
+        al_fx_add(idx, int64_t{1}),
+        (op == int64_t{8}),
+        pos_m,
+        nf_m,
+        jcnt_m,
+        al_put(bad_m, al_head(al_tail(ins)), true),
+        br_m,
+        st_m
+      );
+    } else if ((op == int64_t{15}) || (op == int64_t{16})) {
+      return xa_be_x64_cc_scan(
+        r1,
+        al_fx_add(idx, int64_t{1}),
+        nullptr,
+        pos_m,
+        nf_m,
+        jcnt_m,
+        al_put(bad_m, al_nth(int64_t{2}, ins), true),
+        br_m,
+        st_m
+      );
+    } else {
+      return xa_be_x64_cc_scan(
+        r1,
+        al_fx_add(idx, int64_t{1}),
+        (op == int64_t{21}),
+        pos_m,
+        nf_m,
+        jcnt_m,
+        bad_m,
+        br_m,
+        st_m
+      );
+    }
+  }
+}
+
+/// Populate `pred-m` with `('cold-clob . mask)` for every cold-return diamond label `L_ret` proved store-free.
+// local
+[[nodiscard]] AlVal xa_be_x64_cc_fill(auto ks, auto pos_m, auto nf_m, auto jcnt_m, auto bad_m, auto br_m, auto st_m, auto ref0, auto pred_m) {
+  if (al_is_null(ks)) {
+    return pred_m;
+  } else {
+    const auto lc = al_head(ks);
+    const auto se = al_get(st_m, lc);
+    const auto lr = al_head(se);
+    const auto br = al_get(br_m, lc);
+    if (al_has(nf_m, lc) &&
+      al_equal(al_get(jcnt_m, lc), int64_t{1}) &&
+      (!(al_has(bad_m, lc))) &&
+      (!(al_has(ref0, lc))) &&
+      (!al_is_null(br)) &&
+      al_equal(al_head(br), lr) &&
+      al_equal(al_get(jcnt_m, lr), int64_t{1}) &&
+      (!(al_has(bad_m, lr))) &&
+      (!(al_has(ref0, lr))) &&
+      al_has(pos_m, lr) &&
+      al_has(pos_m, lc) &&
+      (al_get(pos_m, lr) < al_get(pos_m, lc))) {
+      return xa_be_x64_cc_fill(
+        al_tail(ks),
+        pos_m,
+        nf_m,
+        jcnt_m,
+        bad_m,
+        br_m,
+        st_m,
+        ref0,
+        al_put(pred_m, lr, al_cons(al_sym("cold-clob"), (al_tail(se) | al_tail(br))))
+      );
+    } else {
+      return xa_be_x64_cc_fill(al_tail(ks), pos_m, nf_m, jcnt_m, bad_m, br_m, st_m, ref0, pred_m);
+    }
+  }
+}
+
+/// Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
+/// `slot-m` and `copy-m` across unmodified registers.
+[[nodiscard]] AlVal xa_be_x64_peep_cold_clobs(auto xs, auto ref0, auto pred_m) {
+  const auto r0 = al_if(al_is_null(ref0), [&]() { return AlMap{}; }, [&]() { return ref0; });
+  const auto pm = al_if(al_is_null(pred_m), [&]() { return AlMap{}; }, [&]() { return pred_m; });
+  const auto sc = xa_be_x64_cc_scan(
+    xs,
+    int64_t{0},
+    nullptr,
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{}
+  );
+  if (al_is_null(sc) || (al_len(al_at_c<5>(sc)) == int64_t{0})) {
+    return pm;
+  } else {
+    return xa_be_x64_cc_fill(
+      al_map_keys(al_at_c<5>(sc)),
+      al_at_c<0>(sc),
+      al_at_c<1>(sc),
+      al_at_c<2>(sc),
+      al_at_c<3>(sc),
+      al_at_c<4>(sc),
+      al_at_c<5>(sc),
+      r0,
+      pm
+    );
+  }
+}
+
+/// Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking).
+// local
+[[nodiscard]] AlVal xa_be_x64_peep_cm_mask(auto mask, auto al, auto acc) {
+  if (al_is_null(al)) {
+    return acc;
+  } else {
+    const auto p = al_head(al);
+    return xa_be_x64_peep_cm_mask(
+      mask,
+      al_tail(al),
+      [&]() -> AlVal {
+        if (((mask & al_shl(int64_t{1}, al_head(p))) == int64_t{0}) &&
+          ((mask & al_shl(int64_t{1}, al_tail(p))) == int64_t{0})) {
+          return al_cons(p, acc);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// Filter `slot-m` dropping any entry cached in a GPR in `mask`.
+// local
+[[nodiscard]] AlVal xa_be_x64_peep_sm_mask(auto mask, auto al, auto acc) {
+  if (al_is_null(al)) {
+    return acc;
+  } else {
+    const auto p = al_head(al);
+    return xa_be_x64_peep_sm_mask(
+      mask,
+      al_tail(al),
+      al_if(((mask & al_shl(int64_t{1}, al_tail(p))) == int64_t{0}), [&]() { return al_cons(p, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Drop every `copy-m` and `slot-m` entry mentioning any GPR bit set in `mask`, returning `(cm . sm)`.
+[[nodiscard]] AlVal xa_be_x64_peep_kill_mask(auto mask, auto cm, auto sm) {
+  if (mask == int64_t{0}) {
+    return al_cons(cm, sm);
+  } else {
+    return al_cons(al_if(al_is_null(cm), [&]() { return nullptr; }, [&]() { return xa_be_x64_peep_cm_mask(mask, cm, nullptr); }), al_if(al_is_null(sm), [&]() { return nullptr; }, [&]() { return xa_be_x64_peep_sm_mask(mask, sm, nullptr); }));
   }
 }
 

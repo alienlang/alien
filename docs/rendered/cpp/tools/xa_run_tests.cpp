@@ -4813,6 +4813,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nullptr),
         env_s,
       }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "zero-gap-codegen",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "zerogapcg",
+        xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", nullptr),
+        env_s,
+      }
     )
   );
 }

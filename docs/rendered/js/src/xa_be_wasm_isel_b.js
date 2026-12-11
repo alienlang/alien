@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 108 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2203,6 +2203,150 @@ function xaBeWasmVWideP(op, args, dsts) {
     return true;
   } else {
     return xaBeWasmVWideDstsP(dsts);
+  }
+}
+
+/**
+ * Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L`, self-copy `local.get L; local.set L`,
+ * dead `local.tee L` (0 gets), and turn dead `local.set L` into `drop`.
+ */
+function xaBeWasmPeepDeadRw(xs, np, gc, sc, tc, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (pairp(head(xs))) {
+    return xaBeWasmPeepDeadRw(tail(xs), np, gc, sc, tc, cons(head(xs), acc));
+  } else if ((head(xs) === 34n)) {
+    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const idx = head(r1);
+    if (((idx >= np) && ((gc.get(idx) ?? null) === null))) {
+      return xaBeWasmPeepDeadRw(tail(r1), np, gc, sc, tc, acc);
+    } else {
+      const cp = xaObjWasmPpCopyImm(34n, tail(xs), cons(34n, acc));
+      return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
+    }
+  } else if ((head(xs) === 32n)) {
+    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const idx = head(r1);
+    const sk = xaObjWasmPpSkipDbg(tail(r1), acc);
+    const r2 = head(sk);
+    if ((pairp(r2) &&
+      (!pairp(head(r2))) &&
+      (head(r2) === 33n) &&
+      (head(xaObjWasmPpUleb(tail(r2), 0n, 1n)) === idx))) {
+      return xaBeWasmPeepDeadRw(tail(xaObjWasmPpUleb(tail(r2), 0n, 1n)), np, gc, sc, tc, tail(sk));
+    } else {
+      const cp = xaObjWasmPpCopyImm(32n, tail(xs), cons(32n, acc));
+      return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
+    }
+  } else if ((head(xs) === 33n)) {
+    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const idx = head(r1);
+    const rest = tail(r1);
+    if (((idx >= np) && ((gc.get(idx) ?? null) === null) && ((tc.get(idx) ?? null) === null))) {
+      return xaBeWasmPeepDeadRw(rest, np, gc, sc, tc, cons(26n, acc));
+    } else if (((idx >= np) &&
+      al_equal((sc.get(idx) ?? null), 1n) &&
+      al_equal((gc.get(idx) ?? null), 1n) &&
+      ((tc.get(idx) ?? null) === null))) {
+      const sk = xaObjWasmPpSkipDbg(rest, acc);
+      const rest2 = head(sk);
+      if ((pairp(rest2) && (!pairp(head(rest2))) && (head(rest2) === 32n))) {
+        const r2 = xaObjWasmPpUleb(tail(rest2), 0n, 1n);
+        if ((head(r2) === idx)) {
+          return xaBeWasmPeepDeadRw(tail(r2), np, gc, sc, tc, tail(sk));
+        } else {
+          const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
+          return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
+        }
+      } else {
+        const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
+        return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
+      }
+    } else {
+      const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
+      return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
+    }
+  } else {
+    const cp = xaObjWasmPpCopyImm(head(xs), tail(xs), cons(head(xs), acc));
+    return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
+  }
+}
+
+/** Fold identity `i32.const 1; i32.and` (after bool), `i32.const -1; i32.and`, or `i64.const -1; i64.and`. */
+function xaBeWasmPeepAndId(andOp, nextPrev, rest, acc) {
+  const sk = xaObjWasmPpSkipDbg(rest, acc);
+  const r = head(sk);
+  if ((pairp(r) && (!pairp(head(r))) && (head(r) === andOp))) {
+    return [tail(r), nextPrev, tail(sk)];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Match `i64.const 3; i64.shl; [i64.const 8*K; i64.add/sub;] i64.const 3; i64.shr_s` right after a 32-bit or
+ * narrower i64 producer (`i64.extend_i32_{s,u}` or `i64.load{8,16,32}_{s,u}`), unscaling `8*K -> K` (saving 6+ B).
+ */
+function xaBeWasmPeepNarrowUnscale(afterProd, accProd) {
+  const sk1 = xaObjWasmPpSkipDbg(afterProd, accProd);
+  const r1 = head(sk1);
+  if ((!(pairp(r1) &&
+    (!pairp(head(r1))) &&
+    (head(r1) === 66n) &&
+    pairp(tail(r1)) &&
+    (!pairp(head(tail(r1)))) &&
+    (head(tail(r1)) === 3n)))) {
+    return null;
+  } else {
+    const sk2 = xaObjWasmPpSkipDbg(tail(tail(r1)), tail(sk1));
+    const r2 = head(sk2);
+    if ((!(pairp(r2) && (!pairp(head(r2))) && (head(r2) === 134n)))) {
+      return null;
+    } else {
+      const sk3 = xaObjWasmPpSkipDbg(tail(r2), tail(sk2));
+      const r3 = head(sk3);
+      if ((!(pairp(r3) && (!pairp(head(r3))) && (head(r3) === 66n) && pairp(tail(r3))))) {
+        return null;
+      } else {
+        const sl = xaBeWasmPeepSleb(tail(r3), 0n, 1n);
+        const cv = head(sl);
+        const sk4 = xaObjWasmPpSkipDbg(tail(sl), tail(sk3));
+        const r4 = head(sk4);
+        if ((al_equal(cv, 3n) && pairp(r4) && (!pairp(head(r4))) && (head(r4) === 135n))) {
+          return [tail(r4), null, tail(sk4)];
+        } else if ((numberp(cv) &&
+          (cv >= -2147483648n) &&
+          (cv <= 2147483640n) &&
+          ((cv & 7n) === 0n) &&
+          pairp(r4) &&
+          (!pairp(head(r4))) &&
+          ((head(r4) === 124n) || (head(r4) === 125n)))) {
+          const aop = head(r4);
+          const sk5 = xaObjWasmPpSkipDbg(tail(r4), tail(sk4));
+          const r5 = head(sk5);
+          if ((!(pairp(r5) &&
+            (!pairp(head(r5))) &&
+            (head(r5) === 66n) &&
+            pairp(tail(r5)) &&
+            (!pairp(head(tail(r5)))) &&
+            (head(tail(r5)) === 3n)))) {
+            return null;
+          } else {
+            const sk6 = xaObjWasmPpSkipDbg(tail(tail(r5)), tail(sk5));
+            const r6 = head(sk6);
+            if ((pairp(r6) && (!pairp(head(r6))) && (head(r6) === 135n))) {
+              const k = (cv >> 3n);
+              const a1 = ((k === 0n) ? tail(sk6) : cons(aop, xaObjWasmI64Const(k, tail(sk6))));
+              return [tail(r6), null, a1];
+            } else {
+              return null;
+            }
+          }
+        } else {
+          return null;
+        }
+      }
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 108 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -207,6 +207,12 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -3115,6 +3121,159 @@ inline std::string al_string_downcase(std::string s) {
     return true;
   } else {
     return xa_be_wasm_v_wide_dsts_p(dsts);
+  }
+}
+
+/// Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L`, self-copy `local.get L; local.set L`,
+/// dead `local.tee L` (0 gets), and turn dead `local.set L` into `drop`.
+[[nodiscard]] AlVal xa_be_wasm_peep_dead_rw(auto xs, auto np, auto gc, auto sc, auto tc, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else if (al_is_pair(al_head(xs))) {
+    return xa_be_wasm_peep_dead_rw(al_tail(xs), np, gc, sc, tc, al_cons(al_head(xs), acc));
+  } else if (al_head(xs) == int64_t{34}) {
+    const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
+    const auto idx = al_head(r1);
+    if ((idx >= np) && al_is_null(al_get(gc, idx))) {
+      return xa_be_wasm_peep_dead_rw(al_tail(r1), np, gc, sc, tc, acc);
+    } else {
+      const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{34}, al_tail(xs), al_cons(int64_t{34}, acc));
+      return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
+    }
+  } else if (al_head(xs) == int64_t{32}) {
+    const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
+    const auto idx = al_head(r1);
+    const auto sk = xa_obj_wasm_pp_skip_dbg(al_tail(r1), acc);
+    const auto r2 = al_head(sk);
+    if (al_is_pair(r2) &&
+      (!al_is_pair(al_head(r2))) &&
+      (al_head(r2) == int64_t{33}) &&
+      (al_head(xa_obj_wasm_pp_uleb(al_tail(r2), int64_t{0}, int64_t{1})) == idx)) {
+      return xa_be_wasm_peep_dead_rw(
+        al_tail(xa_obj_wasm_pp_uleb(al_tail(r2), int64_t{0}, int64_t{1})),
+        np,
+        gc,
+        sc,
+        tc,
+        al_tail(sk)
+      );
+    } else {
+      const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{32}, al_tail(xs), al_cons(int64_t{32}, acc));
+      return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
+    }
+  } else if (al_head(xs) == int64_t{33}) {
+    const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
+    const auto idx = al_head(r1);
+    const auto rest = al_tail(r1);
+    if ((idx >= np) && al_is_null(al_get(gc, idx)) && al_is_null(al_get(tc, idx))) {
+      return xa_be_wasm_peep_dead_rw(rest, np, gc, sc, tc, al_cons(int64_t{26}, acc));
+    } else if ((idx >= np) &&
+      al_equal(al_get(sc, idx), int64_t{1}) &&
+      al_equal(al_get(gc, idx), int64_t{1}) &&
+      al_is_null(al_get(tc, idx))) {
+      const auto sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+      const auto rest2 = al_head(sk);
+      if (al_is_pair(rest2) && (!al_is_pair(al_head(rest2))) && (al_head(rest2) == int64_t{32})) {
+        const auto r2 = xa_obj_wasm_pp_uleb(al_tail(rest2), int64_t{0}, int64_t{1});
+        if (al_head(r2) == idx) {
+          return xa_be_wasm_peep_dead_rw(al_tail(r2), np, gc, sc, tc, al_tail(sk));
+        } else {
+          const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
+          return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
+        }
+      } else {
+        const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
+        return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
+      }
+    } else {
+      const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
+      return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
+    }
+  } else {
+    const auto cp = xa_obj_wasm_pp_copy_imm(al_head(xs), al_tail(xs), al_cons(al_head(xs), acc));
+    return xa_be_wasm_peep_dead_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
+  }
+}
+
+/// Fold identity `i32.const 1; i32.and` (after bool), `i32.const -1; i32.and`, or `i64.const -1; i64.and`.
+[[nodiscard]] AlVal xa_be_wasm_peep_and_id(auto and_op, auto next_prev, auto rest, auto acc) {
+  const auto sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+  const auto r = al_head(sk);
+  if (al_is_pair(r) && (!al_is_pair(al_head(r))) && (al_head(r) == and_op)) {
+    return al_list(al_tail(r), next_prev, al_tail(sk));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Match `i64.const 3; i64.shl; [i64.const 8*K; i64.add/sub;] i64.const 3; i64.shr_s` right after a 32-bit or
+/// narrower i64 producer (`i64.extend_i32_{s,u}` or `i64.load{8,16,32}_{s,u}`), unscaling `8*K -> K` (saving 6+ B).
+[[nodiscard]] AlVal xa_be_wasm_peep_narrow_unscale(auto after_prod, auto acc_prod) {
+  const auto sk1 = xa_obj_wasm_pp_skip_dbg(after_prod, acc_prod);
+  const auto r1 = al_head(sk1);
+  if (!(al_is_pair(r1) &&
+    (!al_is_pair(al_head(r1))) &&
+    (al_head(r1) == int64_t{66}) &&
+    al_is_pair(al_tail(r1)) &&
+    (!al_is_pair(al_head(al_tail(r1)))) &&
+    (al_head(al_tail(r1)) == int64_t{3}))) {
+    return nullptr;
+  } else {
+    const auto sk2 = xa_obj_wasm_pp_skip_dbg(al_tail(al_tail(r1)), al_tail(sk1));
+    const auto r2 = al_head(sk2);
+    if (!(al_is_pair(r2) && (!al_is_pair(al_head(r2))) && (al_head(r2) == int64_t{134}))) {
+      return nullptr;
+    } else {
+      const auto sk3 = xa_obj_wasm_pp_skip_dbg(al_tail(r2), al_tail(sk2));
+      const auto r3 = al_head(sk3);
+      if (!(al_is_pair(r3) &&
+        (!al_is_pair(al_head(r3))) &&
+        (al_head(r3) == int64_t{66}) &&
+        al_is_pair(al_tail(r3)))) {
+        return nullptr;
+      } else {
+        const auto sl = xa_be_wasm_peep_sleb(al_tail(r3), int64_t{0}, int64_t{1});
+        const auto cv = al_head(sl);
+        const auto sk4 = xa_obj_wasm_pp_skip_dbg(al_tail(sl), al_tail(sk3));
+        const auto r4 = al_head(sk4);
+        if (al_equal(cv, int64_t{3}) &&
+          al_is_pair(r4) &&
+          (!al_is_pair(al_head(r4))) &&
+          (al_head(r4) == int64_t{135})) {
+          return al_list(al_tail(r4), nullptr, al_tail(sk4));
+        } else if (al_is_int(cv) &&
+          (cv >= int64_t{-2147483648}) &&
+          (cv <= int64_t{2147483640}) &&
+          ((cv & int64_t{7}) == int64_t{0}) &&
+          al_is_pair(r4) &&
+          (!al_is_pair(al_head(r4))) &&
+          ((al_head(r4) == int64_t{124}) || (al_head(r4) == int64_t{125}))) {
+          const auto aop = al_head(r4);
+          const auto sk5 = xa_obj_wasm_pp_skip_dbg(al_tail(r4), al_tail(sk4));
+          const auto r5 = al_head(sk5);
+          if (!(al_is_pair(r5) &&
+            (!al_is_pair(al_head(r5))) &&
+            (al_head(r5) == int64_t{66}) &&
+            al_is_pair(al_tail(r5)) &&
+            (!al_is_pair(al_head(al_tail(r5)))) &&
+            (al_head(al_tail(r5)) == int64_t{3}))) {
+            return nullptr;
+          } else {
+            const auto sk6 = xa_obj_wasm_pp_skip_dbg(al_tail(al_tail(r5)), al_tail(sk5));
+            const auto r6 = al_head(sk6);
+            if (al_is_pair(r6) && (!al_is_pair(al_head(r6))) && (al_head(r6) == int64_t{135})) {
+              const auto k = al_shr(cv, int64_t{3});
+              const auto a1 = al_if((k == int64_t{0}), [&]() { return al_tail(sk6); }, [&]() { return al_cons(aop, xa_obj_wasm_i64_const(k, al_tail(sk6))); });
+              return al_list(al_tail(r6), nullptr, a1);
+            } else {
+              return nullptr;
+            }
+          }
+        } else {
+          return nullptr;
+        }
+      }
+    }
   }
 }
 

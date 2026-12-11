@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 214 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 5 effectful]
 # effects: sys-exec=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4022,42 +4022,6 @@ def xa_be_wasm_compile_fns_par(fns, dm, flm, rt_p, mc):
                 merged = xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, 0, al_len(res_vec), None))
                 return xa_be_wasm_par_merge_compile(merged, xa_air_list_to_vec(fns), dm, flm, rt_p, mc1, None)
 
-# Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`.
-# local
-def xa_be_wasm_peep_dead_rw(xs, np, gc, sc, tc, acc):
-    if (xs is None):
-        return reverse(acc)
-    elif pairp(head(xs)):
-        return xa_be_wasm_peep_dead_rw(tail(xs), np, gc, sc, tc, cons(head(xs), acc))
-    elif al_num_eq(head(xs), 33):
-        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-        idx = head(r1)
-        rest = tail(r1)
-        if ((idx >= np) and (gc.get(idx) is None) and (tc.get(idx) is None)):
-            return xa_be_wasm_peep_dead_rw(rest, np, gc, sc, tc, cons(26, acc))
-        elif ((idx >= np) and
-            al_equal(sc.get(idx), 1) and
-            al_equal(gc.get(idx), 1) and
-            (tc.get(idx) is None)):
-            sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
-            rest2 = head(sk)
-            if (pairp(rest2) and (not pairp(head(rest2))) and al_num_eq(head(rest2), 32)):
-                r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1)
-                if al_num_eq(head(r2), idx):
-                    return xa_be_wasm_peep_dead_rw(tail(r2), np, gc, sc, tc, tail(sk))
-                else:
-                    cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
-                    return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-            else:
-                cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
-                return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-        else:
-            cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
-            return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-    else:
-        cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc))
-        return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
-
 # True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
 # local
 def xa_be_wasm_peep_pure_push_p(op):
@@ -4081,6 +4045,9 @@ def xa_be_wasm_peep_i32z(rest, acc):
             al_num_eq(op2, 107) or
             al_num_eq(op2, 114) or
             al_num_eq(op2, 115) or
+            al_num_eq(op2, 116) or
+            al_num_eq(op2, 117) or
+            al_num_eq(op2, 118) or
             al_num_eq(op2, 26)):
             return [tail(r), None, tail(sk)]
         elif al_num_eq(op2, 71):
@@ -4108,6 +4075,9 @@ def xa_be_wasm_peep_i64z(rest, acc):
             al_num_eq(op2, 125) or
             al_num_eq(op2, 132) or
             al_num_eq(op2, 133) or
+            al_num_eq(op2, 134) or
+            al_num_eq(op2, 135) or
+            al_num_eq(op2, 136) or
             al_num_eq(op2, 26)):
             return [tail(r), None, tail(sk)]
         elif al_num_eq(op2, 82):
@@ -4238,13 +4208,24 @@ def xa_be_wasm_peep_bytes(xs, prev_op, cstk, acc):
     else:
         op = head(xs)
         rest = tail(xs)
-        m = (xa_be_wasm_peep_i32z(tail(rest), acc) if (al_num_eq(op, 65) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else (xa_be_wasm_peep_i64z(tail(rest), acc) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else ((
+        m = (xa_be_wasm_peep_i32z(tail(rest), acc) if (al_num_eq(op, 65) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else (xa_be_wasm_peep_and_id(113, (prev_op if al_num_eq(head(rest), 1) else None), tail(rest), acc) if (al_num_eq(op, 65) and
+            pairp(rest) and
+            (not pairp(head(rest))) and
+            ((al_num_eq(head(rest), 1) and al_truthy(xa_be_wasm_peep_bool_p(prev_op))) or
+                al_num_eq(head(rest), 127))) else (xa_be_wasm_peep_i64z(tail(rest), acc) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else (xa_be_wasm_peep_and_id(131, None, tail(rest), acc) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 127)) else ((
             lambda m0:
                 (None if (m0 is None) else [head(m0), None, tail(m0)])
         )(xa_be_wasm_peep_i64and_ne0(rest, acc)) if al_num_eq(op, 66) else ((
             lambda m0:
-                (None if (m0 is None) else [head(m0), head(tail(m0)), tail(tail(m0))])
+                (
+                    [head(m0), head(tail(m0)), tail(tail(m0))]
+                    if (not (m0 is None))
+                    else xa_be_wasm_peep_narrow_unscale(rest, cons(op, acc))
+                )
         )(xa_be_wasm_peep_ext_z(rest, acc)) if (al_num_eq(op, 172) or al_num_eq(op, 173)) else ((
+            lambda cp:
+                xa_be_wasm_peep_narrow_unscale(head(cp), tail(cp))
+        )(xa_obj_wasm_pp_copy_imm(op, rest, cons(op, acc))) if ((op >= 48) and (op <= 53)) else ((
             lambda m0:
                 (None if (m0 is None) else [head(m0), None, tail(m0)])
         )(xa_be_wasm_peep_if_br(rest, acc)) if al_num_eq(op, 4) else ((
@@ -4260,7 +4241,7 @@ def xa_be_wasm_peep_bytes(xs, prev_op, cstk, acc):
                             (m1 if (not (m1 is None)) else xa_be_wasm_peep_eqz_if(rest, acc))
                     )(xa_be_wasm_peep_eqz2(rest, acc))
                 )
-        )((xa_be_wasm_peep_eqz_bool(rest, acc) if al_truthy(xa_be_wasm_peep_bool_p(prev_op)) else None)) if al_num_eq(op, 69) else None)))))))
+        )((xa_be_wasm_peep_eqz_bool(rest, acc) if al_truthy(xa_be_wasm_peep_bool_p(prev_op)) else None)) if al_num_eq(op, 69) else None))))))))))
         if (not (m is None)):
             return xa_be_wasm_peep_bytes(nth(0, m), nth(1, m), cstk, nth(2, m))
         elif al_truthy(xa_be_wasm_peep_pure_push_p(op)):

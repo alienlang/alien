@@ -2953,6 +2953,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             "x64uarch",
             xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "zero-gap-codegen", "", [
+            repo,
+            need_cd,
+            "zerogapcg",
+            xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", None),
+            env_s
         ])
     ]
 
