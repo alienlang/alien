@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 214 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 213 fns, 0 structs | 5 effectful]
 // effects: sys-exec=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4305,47 +4305,6 @@ export function xaBeWasmCompileFnsPar(fns: unknown, dm: unknown, flm: unknown, r
   }
 }
 
-/** Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`. */
-// local
-function xaBeWasmPeepDeadRw(xs: unknown, np: unknown, gc: unknown, sc: unknown, tc: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else if (pairp(head(xs))) {
-    return xaBeWasmPeepDeadRw(tail(xs), np, gc, sc, tc, cons(head(xs), acc));
-  } else if ((head(xs) === 33n)) {
-    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
-    const idx = head(r1);
-    const rest = tail(r1);
-    if (((idx >= np) && ((gc.get(idx) ?? null) === null) && ((tc.get(idx) ?? null) === null))) {
-      return xaBeWasmPeepDeadRw(rest, np, gc, sc, tc, cons(26n, acc));
-    } else if (((idx >= np) &&
-      al_equal((sc.get(idx) ?? null), 1n) &&
-      al_equal((gc.get(idx) ?? null), 1n) &&
-      ((tc.get(idx) ?? null) === null))) {
-      const sk = xaObjWasmPpSkipDbg(rest, acc);
-      const rest2 = head(sk);
-      if ((pairp(rest2) && (!pairp(head(rest2))) && (head(rest2) === 32n))) {
-        const r2 = xaObjWasmPpUleb(tail(rest2), 0n, 1n);
-        if ((head(r2) === idx)) {
-          return xaBeWasmPeepDeadRw(tail(r2), np, gc, sc, tc, tail(sk));
-        } else {
-          const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
-          return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
-        }
-      } else {
-        const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
-        return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
-      }
-    } else {
-      const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
-      return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
-    }
-  } else {
-    const cp = xaObjWasmPpCopyImm(head(xs), tail(xs), cons(head(xs), acc));
-    return xaBeWasmPeepDeadRw(head(cp), np, gc, sc, tc, tail(cp));
-  }
-}
-
 /** True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided. */
 // local
 function xaBeWasmPeepPurePushP(op: unknown): unknown {
@@ -4366,7 +4325,14 @@ function xaBeWasmPeepI32z(rest: unknown, acc: unknown): unknown {
     const op2 = head(r);
     if ((op2 === 70n)) {
       return [tail(r), sym("eqz"), cons(69n, tail(sk))];
-    } else if (((op2 === 106n) || (op2 === 107n) || (op2 === 114n) || (op2 === 115n) || (op2 === 26n))) {
+    } else if (((op2 === 106n) ||
+      (op2 === 107n) ||
+      (op2 === 114n) ||
+      (op2 === 115n) ||
+      (op2 === 116n) ||
+      (op2 === 117n) ||
+      (op2 === 118n) ||
+      (op2 === 26n))) {
       return [tail(r), null, tail(sk)];
     } else if ((op2 === 71n)) {
       const sk2 = xaObjWasmPpSkipDbg(tail(r), tail(sk));
@@ -4393,7 +4359,14 @@ function xaBeWasmPeepI64z(rest: unknown, acc: unknown): unknown {
     const op2 = head(r);
     if ((op2 === 81n)) {
       return [tail(r), sym("bool"), cons(80n, tail(sk))];
-    } else if (((op2 === 124n) || (op2 === 125n) || (op2 === 132n) || (op2 === 133n) || (op2 === 26n))) {
+    } else if (((op2 === 124n) ||
+      (op2 === 125n) ||
+      (op2 === 132n) ||
+      (op2 === 133n) ||
+      (op2 === 134n) ||
+      (op2 === 135n) ||
+      (op2 === 136n) ||
+      (op2 === 26n))) {
       return [tail(r), null, tail(sk)];
     } else if ((op2 === 82n)) {
       const sk2 = xaObjWasmPpSkipDbg(tail(r), tail(sk));
@@ -4540,7 +4513,10 @@ function xaBeWasmPeepBytes(xs: unknown, prevOp: unknown, cstk: unknown, acc: unk
   } else {
     const op = head(xs);
     const rest = tail(xs);
-    const m = (((op === 65n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI32z(tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI64z(tail(rest), acc) : ((op === 66n) ? (() => {
+    const m = (((op === 65n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI32z(tail(rest), acc) : (((op === 65n) &&
+      pairp(rest) &&
+      (!pairp(head(rest))) &&
+      (((head(rest) === 1n) && al_truthy(xaBeWasmPeepBoolP(prevOp))) || (head(rest) === 127n))) ? xaBeWasmPeepAndId(113n, ((head(rest) === 1n) ? prevOp : null), tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI64z(tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 127n)) ? xaBeWasmPeepAndId(131n, null, tail(rest), acc) : ((op === 66n) ? (() => {
       const m0 = xaBeWasmPeepI64andNe0(rest, acc);
       if ((m0 === null)) {
         return null;
@@ -4549,11 +4525,14 @@ function xaBeWasmPeepBytes(xs: unknown, prevOp: unknown, cstk: unknown, acc: unk
       }
     })() : (((op === 172n) || (op === 173n)) ? (() => {
       const m0 = xaBeWasmPeepExtZ(rest, acc);
-      if ((m0 === null)) {
-        return null;
-      } else {
+      if ((!(m0 === null))) {
         return [head(m0), head(tail(m0)), tail(tail(m0))];
+      } else {
+        return xaBeWasmPeepNarrowUnscale(rest, cons(op, acc));
       }
+    })() : (((op >= 48n) && (op <= 53n)) ? (() => {
+      const cp = xaObjWasmPpCopyImm(op, rest, cons(op, acc));
+      return xaBeWasmPeepNarrowUnscale(head(cp), tail(cp));
     })() : ((op === 4n) ? (() => {
       const m0 = xaBeWasmPeepIfBr(rest, acc);
       if ((m0 === null)) {
@@ -4580,7 +4559,7 @@ function xaBeWasmPeepBytes(xs: unknown, prevOp: unknown, cstk: unknown, acc: unk
           return xaBeWasmPeepEqzIf(rest, acc);
         }
       }
-    })() : null)))))));
+    })() : null))))))))));
     if ((!(m === null))) {
       return xaBeWasmPeepBytes(nth(0n, m), nth(1n, m), cstk, nth(2n, m));
     } else if (al_truthy(xaBeWasmPeepPurePushP(op))) {

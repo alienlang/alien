@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 108 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1960,4 +1960,128 @@ def xa_be_wasm_v_wide_p(op, args, dsts):
         return True
     else:
         return xa_be_wasm_v_wide_dsts_p(dsts)
+
+# Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L`, self-copy `local.get L; local.set L`,
+# dead `local.tee L` (0 gets), and turn dead `local.set L` into `drop`.
+def xa_be_wasm_peep_dead_rw(xs, np, gc, sc, tc, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif pairp(head(xs)):
+        return xa_be_wasm_peep_dead_rw(tail(xs), np, gc, sc, tc, cons(head(xs), acc))
+    elif al_num_eq(head(xs), 34):
+        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        idx = head(r1)
+        if ((idx >= np) and (gc.get(idx) is None)):
+            return xa_be_wasm_peep_dead_rw(tail(r1), np, gc, sc, tc, acc)
+        else:
+            cp = xa_obj_wasm_pp_copy_imm(34, tail(xs), cons(34, acc))
+            return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+    elif al_num_eq(head(xs), 32):
+        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        idx = head(r1)
+        sk = xa_obj_wasm_pp_skip_dbg(tail(r1), acc)
+        r2 = head(sk)
+        if (pairp(r2) and
+            (not pairp(head(r2))) and
+            al_num_eq(head(r2), 33) and
+            al_num_eq(head(xa_obj_wasm_pp_uleb(tail(r2), 0, 1)), idx)):
+            return xa_be_wasm_peep_dead_rw(tail(xa_obj_wasm_pp_uleb(tail(r2), 0, 1)), np, gc, sc, tc, tail(sk))
+        else:
+            cp = xa_obj_wasm_pp_copy_imm(32, tail(xs), cons(32, acc))
+            return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+    elif al_num_eq(head(xs), 33):
+        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        idx = head(r1)
+        rest = tail(r1)
+        if ((idx >= np) and (gc.get(idx) is None) and (tc.get(idx) is None)):
+            return xa_be_wasm_peep_dead_rw(rest, np, gc, sc, tc, cons(26, acc))
+        elif ((idx >= np) and
+            al_equal(sc.get(idx), 1) and
+            al_equal(gc.get(idx), 1) and
+            (tc.get(idx) is None)):
+            sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
+            rest2 = head(sk)
+            if (pairp(rest2) and (not pairp(head(rest2))) and al_num_eq(head(rest2), 32)):
+                r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1)
+                if al_num_eq(head(r2), idx):
+                    return xa_be_wasm_peep_dead_rw(tail(r2), np, gc, sc, tc, tail(sk))
+                else:
+                    cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
+                    return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+            else:
+                cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
+                return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+        else:
+            cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
+            return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+    else:
+        cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc))
+        return xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+
+# Fold identity `i32.const 1; i32.and` (after bool), `i32.const -1; i32.and`, or `i64.const -1; i64.and`.
+def xa_be_wasm_peep_and_id(and_op, next_prev, rest, acc):
+    sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
+    r = head(sk)
+    if (pairp(r) and (not pairp(head(r))) and al_num_eq(head(r), and_op)):
+        return [tail(r), next_prev, tail(sk)]
+    else:
+        return None
+
+# Match `i64.const 3; i64.shl; [i64.const 8*K; i64.add/sub;] i64.const 3; i64.shr_s` right after a 32-bit or
+# narrower i64 producer (`i64.extend_i32_{s,u}` or `i64.load{8,16,32}_{s,u}`), unscaling `8*K -> K` (saving 6+ B).
+def xa_be_wasm_peep_narrow_unscale(after_prod, acc_prod):
+    sk1 = xa_obj_wasm_pp_skip_dbg(after_prod, acc_prod)
+    r1 = head(sk1)
+    if (not (pairp(r1) and
+        (not pairp(head(r1))) and
+        al_num_eq(head(r1), 66) and
+        pairp(tail(r1)) and
+        (not pairp(head(tail(r1)))) and
+        al_num_eq(head(tail(r1)), 3))):
+        return None
+    else:
+        sk2 = xa_obj_wasm_pp_skip_dbg(tail(tail(r1)), tail(sk1))
+        r2 = head(sk2)
+        if (not (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 134))):
+            return None
+        else:
+            sk3 = xa_obj_wasm_pp_skip_dbg(tail(r2), tail(sk2))
+            r3 = head(sk3)
+            if (not (pairp(r3) and (not pairp(head(r3))) and al_num_eq(head(r3), 66) and pairp(tail(r3)))):
+                return None
+            else:
+                sl = xa_be_wasm_peep_sleb(tail(r3), 0, 1)
+                cv = head(sl)
+                sk4 = xa_obj_wasm_pp_skip_dbg(tail(sl), tail(sk3))
+                r4 = head(sk4)
+                if (al_equal(cv, 3) and pairp(r4) and (not pairp(head(r4))) and al_num_eq(head(r4), 135)):
+                    return [tail(r4), None, tail(sk4)]
+                elif (numberp(cv) and
+                    (cv >= -2147483648) and
+                    (cv <= 2147483640) and
+                    al_num_eq((cv & 7), 0) and
+                    pairp(r4) and
+                    (not pairp(head(r4))) and
+                    (al_num_eq(head(r4), 124) or al_num_eq(head(r4), 125))):
+                    aop = head(r4)
+                    sk5 = xa_obj_wasm_pp_skip_dbg(tail(r4), tail(sk4))
+                    r5 = head(sk5)
+                    if (not (pairp(r5) and
+                        (not pairp(head(r5))) and
+                        al_num_eq(head(r5), 66) and
+                        pairp(tail(r5)) and
+                        (not pairp(head(tail(r5)))) and
+                        al_num_eq(head(tail(r5)), 3))):
+                        return None
+                    else:
+                        sk6 = xa_obj_wasm_pp_skip_dbg(tail(tail(r5)), tail(sk5))
+                        r6 = head(sk6)
+                        if (pairp(r6) and (not pairp(head(r6))) and al_num_eq(head(r6), 135)):
+                            k = (cv >> 3)
+                            a1 = (tail(sk6) if al_num_eq(k, 0) else cons(aop, xa_obj_wasm_i64_const(k, tail(sk6))))
+                            return [tail(r6), None, a1]
+                        else:
+                            return None
+                else:
+                    return None
 

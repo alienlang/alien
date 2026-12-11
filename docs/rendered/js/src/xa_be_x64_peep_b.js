@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 88 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2997,6 +2997,240 @@ function xaBeX64LvShlCmpChain(r, k, mask, xs, ls, lblToBid, liveInM, n, acc) {
     } else {
       return null;
     }
+  }
+}
+
+/** Return written-GPR bitmask for pure store-free/call-free GPR op inside a cold negative-index stub, or -1 if disallowed. */
+// local
+function xaBeX64CcStubW(ins) {
+  const op = head(ins);
+  switch (op) {
+    case 10n:
+    case 22n:
+    case 28n:
+    {
+      return 0n;
+    }
+    case 1n:
+    case 4n:
+    case 11n:
+    case 12n:
+    case 14n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 141n:
+    case 148n:
+    case 163n:
+    {
+      return al_wrap((1n << (nth(1n, ins) & 63n)));
+    }
+    case 140n:
+    {
+      return al_wrap((1n << (nth(2n, ins) & 63n)));
+    }
+    default:
+    {
+      return -1n;
+    }
+  }
+}
+
+/** Walk at most `lim` pure ops after `(5/6 cc L_cold)` to find an immediate local label `(0 L_ret)` and return `(L_ret . wmask)`. */
+// local
+function xaBeX64CcBridge(xs, lim, wmask) {
+  if (((xs === null) || (lim < 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      if (al_truthy(xaBeX64PeepLocalLblP(head(tail(ins))))) {
+        return cons(head(tail(ins)), wmask);
+      } else {
+        return null;
+      }
+    } else if ((lim === 0n)) {
+      return null;
+    } else {
+      const w = xaBeX64CcStubW(ins);
+      if ((w < 0n)) {
+        return null;
+      } else {
+        return xaBeX64CcBridge(tail(xs), al_wrap((lim - 1n)), (wmask | w));
+      }
+    }
+  }
+}
+
+/** Walk at most `lim` pure store-free/call-free ops from `(0 L_cold)` to its return jump `(5/6/7 ... L_ret)`. */
+// local
+function xaBeX64CcStubEnd(xs, lim, wmask) {
+  if (((xs === null) || (lim <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((((op === 5n) || (op === 6n)) && al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins))))) {
+      return cons(nth(2n, ins), wmask);
+    } else if (((op === 7n) && al_truthy(xaBeX64PeepLocalLblP(head(tail(ins)))))) {
+      return cons(head(tail(ins)), wmask);
+    } else {
+      const w = xaBeX64CcStubW(ins);
+      if ((w < 0n)) {
+        return null;
+      } else {
+        return xaBeX64CcStubEnd(tail(xs), al_wrap((lim - 1n)), (wmask | w));
+      }
+    }
+  }
+}
+
+/** Single linear scan collecting label positions, no-fallthrough flags, jump counts, bridges, and pure cold stubs. */
+// local
+function xaBeX64CcScan(xs, idx, prevNf, posM, nfM, jcntM, badM, brM, stM) {
+  if ((xs === null)) {
+    return [posM, nfM, jcntM, badM, brM, stM];
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if (((op === 60n) || (op === 46n))) {
+      return null;
+    } else if ((op === 0n)) {
+      const lbl = head(tail(ins));
+      const pm1 = mapPut(posM, lbl, idx);
+      const nf1 = (al_truthy(prevNf) ? mapPut(nfM, lbl, true) : nfM);
+      const st1 = (
+        (al_truthy(prevNf) && al_truthy(xaBeX64PeepLocalLblP(lbl)))
+          ? (() => {
+            const se = xaBeX64CcStubEnd(r1, 8n, 0n);
+            if ((se === null)) {
+              return stM;
+            } else {
+              return mapPut(stM, lbl, se);
+            }
+          })()
+          : stM
+      );
+      return xaBeX64CcScan(r1, al_wrap((idx + 1n)), null, pm1, nf1, jcntM, badM, brM, st1);
+    } else if (((op === 5n) || (op === 6n))) {
+      const tgt = nth(2n, ins);
+      const jc1 = mapPut(jcntM, tgt, al_wrap(((jcntM.has(tgt) ? (jcntM.get(tgt) ?? null) : 0n) + 1n)));
+      const br1 = (
+        (al_truthy(xaBeX64PeepLocalLblP(tgt)) && (!brM.has(tgt)))
+          ? (() => {
+            const b = xaBeX64CcBridge(r1, 4n, 0n);
+            if ((b === null)) {
+              return brM;
+            } else {
+              return mapPut(brM, tgt, b);
+            }
+          })()
+          : brM
+      );
+      return xaBeX64CcScan(r1, al_wrap((idx + 1n)), null, posM, nfM, jc1, badM, br1, stM);
+    } else if ((op === 7n)) {
+      const tgt = head(tail(ins));
+      return xaBeX64CcScan(r1, al_wrap((idx + 1n)), true, posM, nfM, mapPut(jcntM, tgt, al_wrap(((jcntM.has(tgt) ? (jcntM.get(tgt) ?? null) : 0n) + 1n))), badM, brM, stM);
+    } else if (((op === 8n) || (op === 9n) || (op === 17n) || (op === 47n))) {
+      return xaBeX64CcScan(r1, al_wrap((idx + 1n)), al_bool((op === 8n)), posM, nfM, jcntM, mapPut(badM, head(tail(ins)), true), brM, stM);
+    } else if (((op === 15n) || (op === 16n))) {
+      return xaBeX64CcScan(r1, al_wrap((idx + 1n)), null, posM, nfM, jcntM, mapPut(badM, nth(2n, ins), true), brM, stM);
+    } else {
+      return xaBeX64CcScan(r1, al_wrap((idx + 1n)), al_bool((op === 21n)), posM, nfM, jcntM, badM, brM, stM);
+    }
+  }
+}
+
+/** Populate `pred-m` with `('cold-clob . mask)` for every cold-return diamond label `L_ret` proved store-free. */
+// local
+function xaBeX64CcFill(ks, posM, nfM, jcntM, badM, brM, stM, ref0, predM) {
+  if ((ks === null)) {
+    return predM;
+  } else {
+    const lc = head(ks);
+    const se = (stM.get(lc) ?? null);
+    const lr = head(se);
+    const br = (brM.get(lc) ?? null);
+    if ((nfM.has(lc) &&
+      al_equal((jcntM.get(lc) ?? null), 1n) &&
+      (!badM.has(lc)) &&
+      (!ref0.has(lc)) &&
+      (!(br === null)) &&
+      al_equal(head(br), lr) &&
+      al_equal((jcntM.get(lr) ?? null), 1n) &&
+      (!badM.has(lr)) &&
+      (!ref0.has(lr)) &&
+      posM.has(lr) &&
+      posM.has(lc) &&
+      ((posM.get(lr) ?? null) < (posM.get(lc) ?? null)))) {
+      return xaBeX64CcFill(tail(ks), posM, nfM, jcntM, badM, brM, stM, ref0, mapPut(predM, lr, cons(sym("cold-clob"), (tail(se) | tail(br)))));
+    } else {
+      return xaBeX64CcFill(tail(ks), posM, nfM, jcntM, badM, brM, stM, ref0, predM);
+    }
+  }
+}
+
+/**
+ * Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
+ * `slot-m` and `copy-m` across unmodified registers.
+ */
+function xaBeX64PeepColdClobs(xs, ref0, predM) {
+  const r0 = ((ref0 === null) ? new Map() : ref0);
+  const pm = ((predM === null) ? new Map() : predM);
+  const sc = xaBeX64CcScan(xs, 0n, null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
+  if (((sc === null) || (al_len(al_vec_ref(sc, 5n)) === 0n))) {
+    return pm;
+  } else {
+    return xaBeX64CcFill(mapKeys(al_vec_ref(sc, 5n)), al_vec_ref(sc, 0n), al_vec_ref(sc, 1n), al_vec_ref(sc, 2n), al_vec_ref(sc, 3n), al_vec_ref(sc, 4n), al_vec_ref(sc, 5n), r0, pm);
+  }
+}
+
+/** Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking). */
+// local
+function xaBeX64PeepCmMask(mask, al, acc) {
+  if ((al === null)) {
+    return acc;
+  } else {
+    const p = head(al);
+    return xaBeX64PeepCmMask(mask, tail(al), (
+      (((mask & al_wrap((1n << (head(p) & 63n)))) === 0n) &&
+        ((mask & al_wrap((1n << (tail(p) & 63n)))) === 0n))
+        ? cons(p, acc)
+        : acc
+    ));
+  }
+}
+
+/** Filter `slot-m` dropping any entry cached in a GPR in `mask`. */
+// local
+function xaBeX64PeepSmMask(mask, al, acc) {
+  if ((al === null)) {
+    return acc;
+  } else {
+    const p = head(al);
+    return xaBeX64PeepSmMask(mask, tail(al), (((mask & al_wrap((1n << (tail(p) & 63n)))) === 0n) ? cons(p, acc) : acc));
+  }
+}
+
+/** Drop every `copy-m` and `slot-m` entry mentioning any GPR bit set in `mask`, returning `(cm . sm)`. */
+function xaBeX64PeepKillMask(mask, cm, sm) {
+  if ((mask === 0n)) {
+    return cons(cm, sm);
+  } else {
+    return cons(
+      ((cm === null) ? null : xaBeX64PeepCmMask(mask, cm, null)),
+      ((sm === null) ? null : xaBeX64PeepSmMask(mask, sm, null))
+    );
   }
 }
 

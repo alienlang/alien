@@ -57,16 +57,30 @@ fun xaBeA64PeepAlHasCopyP(r: Long, al: XaBeA64RegPairList): Boolean {
     }
 }
 
-// Remove all register-copy entries mentioning `r` as either destination or source (zero-alloc when absent).
-fun xaBeA64PeepAlDelCopyLoop(r: Long, al: XaBeA64RegPairList, acc: XaBeA64RegPairList): XaBeA64RegPairList {
+// Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+fun xaBeA64PeepAlDelCopyLoop(r: Long, al: XaBeA64RegPairList, peer: Long, acc: XaBeA64RegPairList): XaBeA64RegPairList {
     if (al == null) {
         return acc
     } else {
         val p = al.first
         if (p.first == r || p.second == r) {
-            return xaBeA64PeepAlDelCopyLoop(r, al.second, acc)
+            val other = if (p.first == r) p.second else p.first
+            when {
+                other == r -> {
+                    return xaBeA64PeepAlDelCopyLoop(r, al.second, peer, acc)
+                }
+                peer < 0L -> {
+                    return xaBeA64PeepAlDelCopyLoop(r, al.second, other, acc)
+                }
+                other == peer -> {
+                    return xaBeA64PeepAlDelCopyLoop(r, al.second, peer, acc)
+                }
+                else -> {
+                    return xaBeA64PeepAlDelCopyLoop(r, al.second, peer, Pair(Pair(other, peer), acc))
+                }
+            }
         } else {
-            return xaBeA64PeepAlDelCopyLoop(r, al.second, Pair(p, acc))
+            return xaBeA64PeepAlDelCopyLoop(r, al.second, peer, Pair(p, acc))
         }
     }
 }
@@ -76,7 +90,7 @@ fun xaBeA64PeepAlDelCopy(r: Long, al: XaBeA64RegPairList, acc: XaBeA64RegPairLis
     if (acc == null && !(xaBeA64PeepAlHasCopyP(r, al))) {
         return al
     } else {
-        return xaBeA64PeepAlDelCopyLoop(r, al, acc)
+        return xaBeA64PeepAlDelCopyLoop(r, al, -1L, acc)
     }
 }
 

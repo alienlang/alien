@@ -5944,6 +5944,8 @@ pub fn xa_be_wasm_peep_ext_z(rest: Val, acc: Val) -> Val {
     let r1 = head(sk1);
     if (!(pairp(r1) && (!pairp(head(r1))))) {
         None
+    } else if (head(r1) == 167) {
+        cons(tail(r1), cons(None, tail(sk1)))
     } else if (head(r1) == 80) {
         cons(tail(r1), cons(sym("eqz"), cons(69, tail(sk1))))
     } else if ((head(r1) == 66) && pairp(tail(r1)) && (!pairp(head(tail(r1)))) && (head(tail(r1)) == 0)) {

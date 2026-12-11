@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2836,6 +2836,214 @@ pub fn xa_be_x64_lv_shl_cmp_chain(r: Val, k: Val, mask: Val, xs: Val, ls: Val, l
         } else {
             None
         }
+    }
+}
+
+/// Return written-GPR bitmask for pure store-free/call-free GPR op inside a cold negative-index stub, or -1 if disallowed.
+// local
+fn xa_be_x64_cc_stub_w(ins: Val) -> Val {
+    let op = head(ins);
+    match op {
+        10 | 22 | 28 => {
+            0
+        }
+        1 | 4 | 11 | 12 | 14 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 141 | 148 | 163 => {
+            al_wrap((1 << (nth(1, ins) & 63)))
+        }
+        140 => {
+            al_wrap((1 << (nth(2, ins) & 63)))
+        }
+        _ => {
+            -1
+        }
+    }
+}
+
+/// Walk at most `lim` pure ops after `(5/6 cc L_cold)` to find an immediate local label `(0 L_ret)` and return `(L_ret . wmask)`.
+// local
+fn xa_be_x64_cc_bridge(xs: Val, lim: Val, wmask: Val) -> Val {
+    if (xs.is_none() || (lim < 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 0) {
+            if al_truthy(&(xa_be_x64_peep_local_lbl_p(head(tail(ins))))) {
+                cons(head(tail(ins)), wmask)
+            } else {
+                None
+            }
+        } else if (lim == 0) {
+            None
+        } else {
+            let w = xa_be_x64_cc_stub_w(ins);
+            if (w < 0) {
+                None
+            } else {
+                xa_be_x64_cc_bridge(tail(xs), al_wrap((lim - 1)), (wmask | w))
+            }
+        }
+    }
+}
+
+/// Walk at most `lim` pure store-free/call-free ops from `(0 L_cold)` to its return jump `(5/6/7 ... L_ret)`.
+// local
+fn xa_be_x64_cc_stub_end(xs: Val, lim: Val, wmask: Val) -> Val {
+    if (xs.is_none() || (lim <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 5) || (op == 6)) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins))))) {
+            cons(nth(2, ins), wmask)
+        } else if ((op == 7) && al_truthy(&(xa_be_x64_peep_local_lbl_p(head(tail(ins)))))) {
+            cons(head(tail(ins)), wmask)
+        } else {
+            let w = xa_be_x64_cc_stub_w(ins);
+            if (w < 0) {
+                None
+            } else {
+                xa_be_x64_cc_stub_end(tail(xs), al_wrap((lim - 1)), (wmask | w))
+            }
+        }
+    }
+}
+
+/// Single linear scan collecting label positions, no-fallthrough flags, jump counts, bridges, and pure cold stubs.
+// local
+fn xa_be_x64_cc_scan(xs: Val, idx: Val, prev_nf: Val, pos_m: Val, nf_m: Val, jcnt_m: Val, bad_m: Val, br_m: Val, st_m: Val) -> Val {
+    if xs.is_none() {
+        vec![pos_m, nf_m, jcnt_m, bad_m, br_m, st_m]
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if ((op == 60) || (op == 46)) {
+            None
+        } else if (op == 0) {
+            let lbl = head(tail(ins));
+            let pm1 = map_put(pos_m, lbl, idx);
+            let nf1 = (if al_truthy(&(prev_nf)) { map_put(nf_m, lbl, true) } else { nf_m });
+            let st1 = if (al_truthy(&(prev_nf)) && al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl)))) {
+                {
+                    let se = xa_be_x64_cc_stub_end(r1, 8, 0);
+                    if se.is_none() {
+                        st_m
+                    } else {
+                        map_put(st_m, lbl, se)
+                    }
+                }
+            } else {
+                st_m
+            };
+            xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), None, pm1, nf1, jcnt_m, bad_m, br_m, st1)
+        } else if ((op == 5) || (op == 6)) {
+            let tgt = nth(2, ins);
+            let jc1 = map_put(jcnt_m, tgt, al_wrap(((if jcnt_m.contains_key(tgt) { jcnt_m.get(tgt) } else { 0 }) + 1)));
+            let br1 = if (al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt))) && (!br_m.contains_key(tgt))) {
+                {
+                    let b = xa_be_x64_cc_bridge(r1, 4, 0);
+                    if b.is_none() {
+                        br_m
+                    } else {
+                        map_put(br_m, tgt, b)
+                    }
+                }
+            } else {
+                br_m
+            };
+            xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), None, pos_m, nf_m, jc1, bad_m, br1, st_m)
+        } else if (op == 7) {
+            let tgt = head(tail(ins));
+            xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), true, pos_m, nf_m, map_put(jcnt_m, tgt, al_wrap(((if jcnt_m.contains_key(tgt) { jcnt_m.get(tgt) } else { 0 }) + 1))), bad_m, br_m, st_m)
+        } else if ((op == 8) || (op == 9) || (op == 17) || (op == 47)) {
+            xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), (op == 8), pos_m, nf_m, jcnt_m, map_put(bad_m, head(tail(ins)), true), br_m, st_m)
+        } else if ((op == 15) || (op == 16)) {
+            xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), None, pos_m, nf_m, jcnt_m, map_put(bad_m, nth(2, ins), true), br_m, st_m)
+        } else {
+            xa_be_x64_cc_scan(r1, al_wrap((idx + 1)), (op == 21), pos_m, nf_m, jcnt_m, bad_m, br_m, st_m)
+        }
+    }
+}
+
+/// Populate `pred-m` with `('cold-clob . mask)` for every cold-return diamond label `L_ret` proved store-free.
+// local
+fn xa_be_x64_cc_fill(ks: Val, pos_m: Val, nf_m: Val, jcnt_m: Val, bad_m: Val, br_m: Val, st_m: Val, ref0: Val, pred_m: Val) -> Val {
+    if ks.is_none() {
+        pred_m
+    } else {
+        let lc = head(ks);
+        let se = st_m.get(lc);
+        let lr = head(se);
+        let br = br_m.get(lc);
+        if (nf_m.contains_key(lc) &&
+            (jcnt_m.get(lc) == 1) &&
+            (!bad_m.contains_key(lc)) &&
+            (!ref0.contains_key(lc)) &&
+            (!br.is_none()) &&
+            (head(br) == lr) &&
+            (jcnt_m.get(lr) == 1) &&
+            (!bad_m.contains_key(lr)) &&
+            (!ref0.contains_key(lr)) &&
+            pos_m.contains_key(lr) &&
+            pos_m.contains_key(lc) &&
+            (pos_m.get(lr) < pos_m.get(lc))) {
+            xa_be_x64_cc_fill(tail(ks), pos_m, nf_m, jcnt_m, bad_m, br_m, st_m, ref0, map_put(pred_m, lr, cons(sym("cold-clob"), (tail(se) | tail(br)))))
+        } else {
+            xa_be_x64_cc_fill(tail(ks), pos_m, nf_m, jcnt_m, bad_m, br_m, st_m, ref0, pred_m)
+        }
+    }
+}
+
+/// Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
+/// `slot-m` and `copy-m` across unmodified registers.
+pub fn xa_be_x64_peep_cold_clobs(xs: Val, ref0: Val, pred_m: Val) -> Val {
+    let r0 = (if ref0.is_none() { HashMap::new() } else { ref0 });
+    let pm = (if pred_m.is_none() { HashMap::new() } else { pred_m });
+    let sc = xa_be_x64_cc_scan(xs, 0, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+    if (sc.is_none() || (sc[5].len() == 0)) {
+        pm
+    } else {
+        xa_be_x64_cc_fill(map_keys(sc[5]), sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], r0, pm)
+    }
+}
+
+/// Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking).
+// local
+fn xa_be_x64_peep_cm_mask(mask: Val, al: Val, acc: Val) -> Val {
+    if al.is_none() {
+        acc
+    } else {
+        let p = head(al);
+        xa_be_x64_peep_cm_mask(mask, tail(al), if (((mask & al_wrap((1 << (head(p) & 63)))) == 0) &&
+                ((mask & al_wrap((1 << (tail(p) & 63)))) == 0)) {
+            cons(p, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Filter `slot-m` dropping any entry cached in a GPR in `mask`.
+// local
+fn xa_be_x64_peep_sm_mask(mask: Val, al: Val, acc: Val) -> Val {
+    if al.is_none() {
+        acc
+    } else {
+        let p = head(al);
+        xa_be_x64_peep_sm_mask(mask, tail(al), (if ((mask & al_wrap((1 << (tail(p) & 63)))) == 0) { cons(p, acc) } else { acc }))
+    }
+}
+
+/// Drop every `copy-m` and `slot-m` entry mentioning any GPR bit set in `mask`, returning `(cm . sm)`.
+pub fn xa_be_x64_peep_kill_mask(mask: Val, cm: Val, sm: Val) -> Val {
+    if (mask == 0) {
+        cons(cm, sm)
+    } else {
+        cons(
+            (if cm.is_none() { None } else { xa_be_x64_peep_cm_mask(mask, cm, None) }),
+            (if sm.is_none() { None } else { xa_be_x64_peep_sm_mask(mask, sm, None) })
+        )
     }
 }
 

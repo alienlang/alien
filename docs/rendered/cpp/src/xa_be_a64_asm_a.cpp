@@ -516,16 +516,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Remove all register-copy entries mentioning `r` as either destination or source (zero-alloc when absent).
-[[nodiscard]] XaBeA64RegPairList xa_be_a64_peep_al_del_copy_loop(int64_t r, XaBeA64RegPairList al, XaBeA64RegPairList acc) {
+/// Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+[[nodiscard]] XaBeA64RegPairList xa_be_a64_peep_al_del_copy_loop(int64_t r, XaBeA64RegPairList al, int64_t peer, XaBeA64RegPairList acc) {
   if (al_is_null(al)) {
     return acc;
   } else {
     const auto p = al_head(al);
     if ((al_head(p) == r) || (al_tail(p) == r)) {
-      return xa_be_a64_peep_al_del_copy_loop(r, al_tail(al), acc);
+      const auto other = al_if((al_head(p) == r), [&]() { return al_tail(p); }, [&]() { return al_head(p); });
+      if (other == r) {
+        return xa_be_a64_peep_al_del_copy_loop(r, al_tail(al), peer, acc);
+      } else if (peer < int64_t{0}) {
+        return xa_be_a64_peep_al_del_copy_loop(r, al_tail(al), other, acc);
+      } else if (other == peer) {
+        return xa_be_a64_peep_al_del_copy_loop(r, al_tail(al), peer, acc);
+      } else {
+        return xa_be_a64_peep_al_del_copy_loop(
+          r,
+          al_tail(al),
+          peer,
+          al_cons(al_cons(other, peer), acc)
+        );
+      }
     } else {
-      return xa_be_a64_peep_al_del_copy_loop(r, al_tail(al), al_cons(p, acc));
+      return xa_be_a64_peep_al_del_copy_loop(r, al_tail(al), peer, al_cons(p, acc));
     }
   }
 }
@@ -535,7 +549,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if (al_is_null(acc) && (!(xa_be_a64_peep_al_has_copy_p(r, al)))) {
     return al;
   } else {
-    return xa_be_a64_peep_al_del_copy_loop(r, al, acc);
+    return xa_be_a64_peep_al_del_copy_loop(r, al, int64_t{-1}, acc);
   }
 }
 
