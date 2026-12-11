@@ -742,6 +742,32 @@
       (hfr 1 5 (append (rq "GET" "/") (list (cons ":foo" "1")))) 1 1)
     (srv-expect-rst port "H1 :status in request rejected"
       (hfr 1 5 (append (list (cons ":status" "200")) (rq "GET" "/"))) 1 1)
+    (srv-expect-rst port "H1 non-tchar slash in header name rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-bad/name" "1")))) 1 1)
+    (srv-expect-rst port "H1 non-tchar semicolon in header name rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-bad;name" "1")))) 1 1)
+    (srv-expect-rst port "H1 CTL VT (0x0b) in header value rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-ctl" (cat "a" (bytes-byte 11) "b"))))) 1 1)
+    (srv-expect-rst port "H1 DEL (0x7f) in header value rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-del" (cat "a" (bytes-byte 127) "b"))))) 1 1)
+    (srv-expect-rst port "H1 space in :method rejected"
+      (hfr 1 5 (rq "GET /evil" "/")) 1 1)
+    (srv-expect-rst port "H1 space in :path rejected"
+      (hfr 1 5 (rq "GET" "/ok HTTP/1.1")) 1 1)
+    (srv-expect-rst port "H1 non-origin-form :path on http rejected"
+      (hfr 1 5 (rq "GET" "relative")) 1 1)
+    (srv-expect-body port "H1 OPTIONS * accepted"
+      (hfr 1 5 (rq "OPTIONS" "*")) 1 "fast:*")
+    (srv-expect-rst port "H1 invalid :scheme rejected"
+      (hfr 1 5 (list (cons ":method" "GET") (cons ":path" "/") (cons ":scheme" "http bad") (cons ":authority" "raw"))) 1 1)
+    (srv-expect-rst port "H1 userinfo @ in :authority rejected"
+      (hfr 1 5 (list (cons ":method" "GET") (cons ":path" "/") (cons ":scheme" "http") (cons ":authority" "user@raw"))) 1 1)
+    (srv-expect-rst port "H1 duplicate host header rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "host" "raw") (cons "host" "raw")))) 1 1)
+    (srv-expect-rst port "H1 conflicting :authority and host rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "host" "evil.example")))) 1 1)
+    (srv-expect-body port "H1 matching case-insensitive :authority and host accepted"
+      (hfr 1 5 (append (rq "GET" "/hostok") (list (cons "host" "RAW")))) 1 "fast:/hostok")
     t))
 
 ;; HIGH #2: content-length verification and trailers stored apart from the initial headers.
