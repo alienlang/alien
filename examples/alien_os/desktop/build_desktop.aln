@@ -338,6 +338,26 @@
                           (cat "alien_audio_dsp.unshared.wasm gzip exceeds 40 KiB budget: " (str gzb)))))
         (map "file" "alien_audio_dsp.unshared.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))))
 
+;; Compile the opt-in lazy-loaded AlienOS Wireless Lab Wasm32 engine (0 imports, 1 defined memory).
+(def- build-wireless-lab ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir "wireless_lab.wasm"))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"
+                               "--file" "examples/alien_os/wireless_lab/wireless_lab_wasm.aln"
+                               "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for wireless_lab.wasm: " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                    "wireless_lab.wasm must have 0 imports and 1 defined memory"))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) "gzip failed for wireless_lab.wasm"))
+         (gzb (int (s/trim (at gz 1))))
+         (_gcap (need (and (fx> gzb 0) (fx<= gzb 122880))
+                      (cat "wireless_lab.wasm gz9 out of (0..122880] budget: " (str gzb)))))
+    (map "file" "wireless_lab.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))
+
 ;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
 (def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
   (let* ((raw (read-file (sh/path-join src-dir name)))
@@ -414,14 +434,8 @@
          (h-adsp (copy-web-asset web-dir out-dir "desktop_adsp_processor.mjs"))
          (h-amui (copy-web-asset web-dir out-dir "desktop_audio_monitor_ui.mjs"))
          (h-wlbr (copy-web-asset web-dir out-dir "desktop_wireless_bridge.mjs"))
-         (_wl-wasm (let* ((w-out (sh/path-join out-dir "wireless_lab.wasm"))
-                          (rwl (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
-                                                  "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"
-                                                  "--file" "examples/alien_os/wireless_lab/wireless_lab_wasm.aln"
-                                                  "--out-obj" w-out) "")))
-                     (need (fx= (at rwl 0) 0) (cat "compile failed for wireless_lab.wasm: " (at rwl 2)))
-                     w-out))
-         (h-wlw (prof/os-ui-prof-bytes-to-hex (sha256 (read-file _wl-wasm))))
+         (wl-map (build-wireless-lab out-dir))
+         (h-wlw (get wl-map "cid"))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
          (h-pers (copy-web-asset "examples/alien_os" out-dir "web_fs_persist.mjs"))
@@ -454,6 +468,7 @@
                                  "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
                    "browser_v16" v16-map
                    "audio_dsp" adsp-map
+                   "wireless_lab" wl-map
                    "vaultd" vlt-map
                    "vaultd_v2" vlt2-map
                    "vaultd_pq" vltpq-map
