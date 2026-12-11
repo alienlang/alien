@@ -40,25 +40,30 @@
 (def adm-read-r1 ((h int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-read h dst cap))
 
-;; Direct point PK lookup callback bridging SearchState to fast-get-body.
-(def- search-get-cb ((st sstep/SearchState) (tid i64) (pk i64)) -> (res/Result str i64)
-  (loc/fast-get-body (sstep/searchstate-core st) tid pk))
+;; Stateful direct point PK lookup callback bridging SearchState to fast-get-body-vcache.
+(def- search-get-cb ((st sstep/SearchState) (tid i64) (pk i64)) -> (pair (? sstep/SearchState) (res/Result str i64))
+  (let* ((pr0 (loc/fast-get-body-vcache (sstep/searchstate-core st) tid pk))
+         (nc (car pr0)))
+    (cons (if (null nc) nil (sstep/search-state-with-core st nc)) (cdr pr0))))
 
-;; Direct PK range scan callback bridging SearchState to fast-range-body.
-(def- search-range-cb ((st sstep/SearchState) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
-  (loc/fast-range-body (sstep/searchstate-core st) tid lo hi lim))
+;; Stateful direct PK range scan callback bridging SearchState to fast-range-body-vcache.
+(def- search-range-cb ((st sstep/SearchState) (tid i64) (lo i64) (hi i64) (lim i64))
+    -> (pair (? sstep/SearchState) (res/Result str i64))
+  (let* ((pr0 (loc/fast-range-body-vcache (sstep/searchstate-core st) tid lo hi lim))
+         (nc (car pr0)))
+    (cons (if (null nc) nil (sstep/search-state-with-core st nc)) (cdr pr0))))
 
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-exec-into h req-ptr req-len dst cap search-step-cb))
 
-;; Direct read-only point PK lookup on per-thread R1 handle h; writes raw Mv [found, row-or-null] into dst.
+;; Direct point PK lookup on per-thread R1 handle h committing VerifiedCache/quarantine before return.
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-get-pk h tid pk dst cap search-get-cb))
+  (flib/r1-adm-get-pk-v2 h tid pk dst cap search-get-cb))
 
-;; Direct read-only PK range scan on per-thread R1 handle h; writes raw Mv [rows...] into dst.
+;; Direct PK range scan on per-thread R1 handle h committing VerifiedCache/quarantine before return.
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-range-pk h tid lo hi lim dst cap search-range-cb))
+  (flib/r1-adm-range-pk-v2 h tid lo hi lim dst cap search-range-cb))
 
 ;; Pure ext-bytes open-load callback bridging SearchState to step-load-ext.
 (def- search-load-ext-cb ((st sstep/SearchState) (nm str) (eb ext-bytes) (hm bool))
