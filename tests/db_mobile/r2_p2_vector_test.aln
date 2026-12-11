@@ -762,6 +762,41 @@
 ;; Absolute value helper for test checks.
 (def- f64-abs-t ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
+;; Helper: push `n` sorted `(pk = i+1, 0, 0)` node_pks entries (24 B each) into `sb` (O(n) tail-rec).
+(def- push-seq-node-pks ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-seq-node-pks (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (fx+ i 1)) 0) 0) (fx+ i 1) n)))
+
+;; Helper: push `n` sorted `(pk = i+1, ord = i)` sorted_pk_ord entries (12 B each) into `sb` (O(n) tail-rec).
+(def- push-seq-spo ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-seq-spo (strbuf-push-u32! (strbuf-push-u64! sb (fx+ i 1)) i) (fx+ i 1) n)))
+
+;; Build an O(n) tail-rec ADMH v1 cosine (`mc=1`, `flags=0`, `dim=1`, `M=8`) segment with even `n` all-`[1.0]` nodes
+;; (`pk[i] = i + 1`, edge `0 -> 1`) for `ef > 4096` beam-search fallback testing across Native, AArch64, and Wasm32.
+(def- mk-large-cosine-admh ((n i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new (fx+ 256 (fx* n 56))))
+         (graph-off (fx+ 80 (fx* n 4)))
+         (lvl-pad (fxand (fx- 4 (fxand n 3)) 3))
+         (graph-raw (fx+ (fx+ n lvl-pad) (fx+ (fx* (fx+ n 1) 4) 8)))
+         (graph-end (fx+ graph-off graph-raw))
+         (pk-pad (fxand (fx- 8 (fxand graph-end 7)) 7))
+         (pk-off (fx+ graph-end pk-pad))
+         (tomb-off (fx+ pk-off (fx* n 36)))
+         (tomb-len (fxshr (fx+ n 7) 3))
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                         (strbuf-push-str! sb0 "ADMH") 1) 1) 1) 1))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 1) 8) 32) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s2 0) n) n) 80))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 graph-off) pk-off) tomb-off) 0))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 1) 0) 0))
+         ((s6 !strbuf) (push-zero-u8s (push-f32-ones s5 0 n) 0 (fx+ n lvl-pad)))
+         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! s6 0) 1 n 1))
+         ((s8 !strbuf) (push-zero-u8s (strbuf-push-u32! (strbuf-push-u32! s7 1) 0) 0 pk-pad))
+         ((s9 !strbuf) (push-zero-u8s (push-seq-spo (push-seq-node-pks s8 0 n) 0 n) 0 tomb-len))
+         (body (strbuf-to-str s9)))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) (bytes-crc32c body 0 (len body))))))
+
 ;; Helper: push `n` copies of f32 `1.0` into `sb`.
 (def- push-f32-ones ((sb !strbuf) (i i64) (n i64)) -> !strbuf
   (if (fx>= i n) sb (push-f32-ones (strbuf-push-f32! sb 1.0) (fx+ i 1) n)))
@@ -1005,9 +1040,16 @@
                  ((res/Ok x) x) ((res/Err _) nil)))
          (ok-no (and (fx= (len h-no) 1) (fx= (car (car h-no)) 1)))
          ;; 7g. Exact-rescore margin under L2 high-scale f32 rounding and IP cancellation.
-         (ok-l2-ip (check-p21b-rescore-l2-ip)))
+         (ok-l2-ip (check-p21b-rescore-l2-ip))
+         ;; 7h. Valid vseg-search with ef > 4096 (16,400 nodes -> plan 3 beam) must fall back cleanly, not trap in rt_prim_oob.
+         (vw-ef (match (vsv/admh-open-view-ext (ext-bytes-from-str (mk-large-cosine-admh 16400)) nil t "ef4097")
+                  ((res/Ok x) x) ((res/Err _) (error "ef4097"))))
+         (h-ef (match (vsv/vseg-search vw-ef (u8-vec-make 2050 0) 0 (f32-vec-make 1 1.0) 1 4097 nil nil)
+                 ((res/Ok x) x) ((res/Err _) nil)))
+         (ok-ef4097 (and (fx= (len h-ef) 1) (fx= (car (car h-ef)) 1) (f64= (cdr (car h-ef)) 0.0))))
     (cond ((not ok-leaves) 1) ((not ok-nt-cert) 2) ((not ok-nt-p21a) 3)
-          ((not ok-cos-p21b) 4) ((not ok-tie10) 5) ((not ok-tie80) 6) ((not ok-no) 7) ((not ok-l2-ip) 8) (t 0))))
+          ((not ok-cos-p21b) 4) ((not ok-tie10) 5) ((not ok-tie80) 6) ((not ok-no) 7)
+          ((not ok-l2-ip) 8) ((not ok-ef4097) 9) (t 0))))
 
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64
