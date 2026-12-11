@@ -130,7 +130,11 @@
            (match (mex/exif-webp-orientation data)
              ((res/Ok o) o)
              ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))))
-          ((or (eq fmt 'png) (eq fmt 'gif) (eq fmt 'bmp)) 1)
+          ((eq fmt 'png)
+           (match (mex/exif-png-orientation data)
+             ((res/Ok o) o)
+             ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))))
+          ((or (eq fmt 'gif) (eq fmt 'bmp)) 1)
           (t (set-err err-ptr ecap -2 "amm: unsupported image format")))))))
 
 ;; Decodes an image allocating output via amm_host_alloc and writing 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.

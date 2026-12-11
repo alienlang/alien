@@ -49,7 +49,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#3-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-icon.svg"><img src="docs/assets/alien-touch-icon.svg" alt="3. Mobile (AlienTouch)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="docs/MEDIA-GUIDE.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
+      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="docs/MEDIA-GUIDE.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/media/">Media Studio</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
       • <strong>0.024 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (343x/30x under 120 Hz), <strong>266x-4,613x</strong> faster live edits, <strong>475</strong> public Lean proofs.
     </td>
@@ -403,7 +403,7 @@ def loss_and_grads(params, x, target):
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`)
   - Built-in 120 Hz animations, flexbox/RTL, 10K `LazyList`, gestures, embedded `AlienDB Mobile` search/sync, and live DevTools with deterministic gesture replay
-  - Opt-in on-device LLM (`ml_mobile`), vector search (`db_mobile`), pure zero-dependency image codecs & 3D LUT camera pipeline ([Mobile Media Guide](docs/MEDIA-GUIDE.md), [Wasm32 Media Studio](examples/media/studio/README.md), `82` public / `169` total Lean 4 proofs), and real-time DSP (`audio_rt`) with **0 B** core UI bloat
+  - Opt-in on-device LLM (`ml_mobile`), vector search (`db_mobile`), pure zero-dependency image codecs & 3D LUT camera pipeline ([Mobile Media Guide](docs/MEDIA-GUIDE.md), [Live Media Studio](https://alienlang.github.io/alien/media/), `82` public / `169` total Lean 4 proofs), and real-time DSP (`audio_rt`) with **0 B** core UI bloat
   - **475** public (**504** total) zero-sorry Lean 4 proofs ([Quickstart & Shipping Guide](docs/TOUCH-QUICKSTART.md), [Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
@@ -412,7 +412,7 @@ def loss_and_grads(params, x, target):
 
 <p align="center">
   <img src="docs/assets/alien-media-showcase.gif" alt="Alien Mobile Media Studio: live EXIF-6 decode, D4 auto-orient, 3D LUT grading, and multi-format re-encode" width="640"><br>
-  <em><strong>Alien Mobile Media:</strong> pure zero-dependency PNG, WebP (VP8/VP8L), JPEG, GIF, BMP, EXIF D4 auto-orient, and 3D LUT camera pipeline across C11, SwiftPM, Android 15 JNI, and zero-import Wasm32 (<a href="docs/MEDIA-GUIDE.md">Media Guide</a> · <a href="examples/media/studio/README.md">Wasm32 Media Studio</a>).</em>
+  <em><strong>Alien Mobile Media:</strong> pure zero-dependency PNG, WebP (VP8/VP8L), JPEG, GIF, BMP, EXIF D4 auto-orient, and 3D LUT camera pipeline across C11, SwiftPM, Android 15 JNI, and zero-import Wasm32 (<a href="docs/MEDIA-GUIDE.md">Media Guide</a> · <a href="https://alienlang.github.io/alien/media/">Live Wasm32 Media Studio</a> · <a href="examples/media/studio/README.md">Studio Docs</a>).</em>
 </p>
 
 **Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
@@ -1151,7 +1151,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[Alien Mobile Media Guide](docs/MEDIA-GUIDE.md):** Pure zero-dependency PNG, WebP (VP8/VP8L/ANIM), Baseline JPEG, GIF, BMP, EXIF D4 auto-orient, 3D LUT camera grading, C11 / SwiftPM / Android 15 JNI / zero-import Wasm32 SDK (`ext/media_mobile/`), `82` public (`169` total) Lean 4 proofs, [Media Studio](examples/media/studio/README.md), and [Showcase GIF](docs/assets/alien-media-showcase.gif).
+- **[Alien Mobile Media Guide](docs/MEDIA-GUIDE.md):** Pure zero-dependency PNG, WebP (VP8/VP8L/ANIM), Baseline JPEG, GIF, BMP, EXIF D4 auto-orient, 3D LUT camera grading, C11 / SwiftPM / Android 15 JNI / zero-import Wasm32 SDK (`ext/media_mobile/`), `82` public (`169` total) Lean 4 proofs, [Live Media Studio](https://alienlang.github.io/alien/media/), and [Showcase GIF](docs/assets/alien-media-showcase.gif).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct x86-64 AVX2/FMA & Win64 COFF, direct AArch64 NEON, Wasm32 SIMD128, WebRTC-parity voice stack (**7.05x** faster than WebRTC 1.3 AEC3), pure-Alien RFC 6716 Opus codec, `237` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
 - **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `33.8 KiB` gz9 live compiler (`1.79 ms` p50 hot-reload), `26.8x` smaller Wasm than Go, `90` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 97 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), CSS V18 gradients/shadows/circular `border-radius`/animations, bounded Unicode 15.1 BiDi/RTL, ES6 + Event Loop JS-DOM, native `acr_tls` `wss://`/SSE, exact-host WebAuthn & Ed25519 COSE `UV=1` fixture, `419 KiB` cold Wasm32 + `64 MiB` image sandbox, and 850 Lean proofs.
