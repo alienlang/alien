@@ -690,20 +690,23 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             cmd.append("--no-dense-prefill")
         bkts = ",".join(
             str(b)
-            for b in [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 256, 384, 512, 544, 576, 640, 768, 1024, 1536, 2048]
+            for b in [1, 2, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 256, 384, 512, 544, 576, 640, 768, 1024, 1536, 2048]
             if b <= args.alien_tmax
         )
+        cg_bkts = ",".join(str(b) for b in [1, 2, 4, 8, 16, 32] if b <= args.alien_tmax)
         launch_flags["alien_ml"] = [
             "--max-seqs 64", "--max-ctx 4096", "--nblocks 2048",
             f"--tmax {args.alien_tmax}", f"--chunk {args.alien_chunk}",
             f"--mix-budget {args.alien_mix_budget}",
             f"--pf-mode {args.alien_pf_mode}", f"--pf-win {args.alien_pf_win}",
-            "scheduler=decode-first-chunked-prefill-aged-srpf",
+            f"scheduler=decode-first-chunked-prefill-{args.alien_pf_mode}",
             "prefix-cache=on",
             f"dense_prefill_bf16_cache={'on' if dense_prefill_on else 'off'}",
-            f"graphs=bucketed({bkts})",
-            "dec-graphs=bucketed(1,2,4,8,12,16,20,24,28,32)",
-            "shm-dma-ar=ext_multi(T>=64)",
+            f"buckets=({bkts})",
+            f"graphs=bucketed({cg_bkts})",
+            "dec-graphs=bucketed(1,2,4,8,12,16)",
+            "dec-shm-dma-ar=ext_multi_1rpc(T=20..32)",
+            "shm-dma-ar=ext_multi_1rpc(T>=48,W4:48..64,BF16:>=80)",
             "mb=2(T>=12)", "sharded-argmax=2KiB", "oneshot=1MiB",
         ]
         env = os.environ.copy()
@@ -863,8 +866,9 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             sha[rel] = file_sha256(fp)
 
     prec_str = (
-        "W4A16_AWQ_with_BF16_prefill_cache (Alien-ML: 4-bit AWQ decode weights + GPU-dequantized BF16 "
-        "prefill weight cache at T>=64; vLLM & SGLang: AutoAWQ Marlin W4A16); BF16/FP16 activations & KV cache"
+        "W4A16_AWQ_with_BF16_prefill_cache (Alien-ML: pure 4-bit AWQ across all pure decode T<=32 and "
+        "W4 mixed T=48..64 + GPU-dequantized BF16 prefill weight cache at T>=80; vLLM & SGLang: "
+        "AutoAWQ Marlin W4A16); BF16/FP16 activations & KV cache"
         if dense_prefill_on
         else "W4A16 g128 asymmetric AutoAWQ weights (pure 4-bit AWQ across all 3 engines), BF16/FP16 activations & KV cache"
     )
