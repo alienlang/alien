@@ -3348,6 +3348,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             "o1mvleaf",
             xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "ra-coalesce-loop-spills", "", vec![
+            repo,
+            need_cd,
+            "racoal",
+            xrt_aln_script(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", None),
+            env_s
         ])
     ]
 }

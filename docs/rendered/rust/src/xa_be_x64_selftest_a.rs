@@ -1170,7 +1170,7 @@ pub fn xa_be_x64_steady_selftest(cmod0: Val) -> Val {
         vec![1, 5, 4],
         vec![20, 0],
         vec![18, 3],
-        vec![9, "rt_str_range_to_sym"],
+        vec![9, "rt_b_cons"],
         vec![2, 3, 5, -16],
         vec![1, 4, 5],
         vec![19, 5],
@@ -1178,17 +1178,20 @@ pub fn xa_be_x64_steady_selftest(cmod0: Val) -> Val {
     ];
     let rtc_out = xa_be_x64_rt_tailcall(rtc_in, None);
     let rtc_ok = (
-        (head(reverse(rtc_out)) == vec![7, "rt_str_range_to_sym"]) &&
+        (head(reverse(rtc_out)) == vec![7, "rt_b_cons"]) &&
         (
             (!(al_truthy(&(xa_be_x64_ir_has_op_p(rtc_out, 9))))) &&
             (
-                (xa_be_x64_rt_tailcall(
-                    vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]],
-                    None
-                ) == vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]]) &&
+                (xa_be_x64_rt_tailcall(vec![vec![9, "rt_b_vec_ref"], vec![1, 4, 5], vec![19, 5], vec![21]], None) == vec![vec![9, "rt_b_vec_ref"], vec![1, 4, 5], vec![19, 5], vec![21]]) &&
                 (
-                    ((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10) == 2) &&
-                    ((xa_be_x64_steady_prescan(cons(vec![14, 7, 5, -40], rtc_in), None, None, None, 0) & 8) == 8)
+                    (xa_be_x64_rt_tailcall(
+                        vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]],
+                        None
+                    ) == vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]]) &&
+                    (
+                        ((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10) == 2) &&
+                        ((xa_be_x64_steady_prescan(cons(vec![14, 7, 5, -40], rtc_in), None, None, None, 0) & 8) == 8)
+                    )
                 )
             )
         )

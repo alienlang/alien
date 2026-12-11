@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4046,5 +4046,166 @@ pub fn xa_air_ra_build_intervals_tgt(mfn: Val, order: Val, live_in: Val, live_ou
 /// Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
 pub fn xa_air_ra_build_intervals(mfn: Val, order: Val, live_in: Val, live_out: Val) -> Val {
     xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, None)
+}
+
+/// Active positions of ascending ranges `rs` within [from-s, lim], ignoring cold-tail positions past `lim` for hot values.
+// local
+fn xa_air_ra_ranges_len_lim(rs: Val, from_s: i64, lim: i64, acc: i64) -> i64 {
+    if rs.is_none() {
+        acc
+    } else {
+        let r = head(rs);
+        let lo0 = head(r);
+        let hi0 = tail(r);
+        if (lo0 > lim) {
+            acc
+        } else if (hi0 < from_s) {
+            xa_air_ra_ranges_len_lim(tail(rs), from_s, lim, acc)
+        } else {
+            let lo = (if (lo0 < from_s) { from_s } else { lo0 });
+            let hi = (if (hi0 > lim) { lim } else { hi0 });
+            xa_air_ra_ranges_len_lim(tail(rs), from_s, lim, al_wrap((acc + al_wrap((al_wrap((hi - lo)) + 1)))))
+        }
+    }
+}
+
+/// Hot active register-time of `rs` from `from-s` onward: clamps at `hot-end` for hot intervals, full length for cold ones.
+pub fn xa_air_ra_ranges_len_hot(rs: Val, from_s: i64, hot_end: i64) -> i64 {
+    if ((hot_end >= 0) && (from_s <= hot_end)) {
+        xa_air_ra_ranges_len_lim(rs, from_s, hot_end, 0)
+    } else {
+        xa_air_ra_ranges_len_from(rs, from_s, 0)
+    }
+}
+
+/// Collects all unexpired occupancy records in `occ` whose live ranges intersect `rs`.
+pub fn xa_air_ra_lx_conflicts(occ: Val, rs: Val, s: i64, acc: Val) -> Val {
+    if occ.is_none() {
+        acc
+    } else if ((head(head(occ)) >= s) && al_truthy(&(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs)))) {
+        xa_air_ra_lx_conflicts(tail(occ), rs, s, cons(head(occ), acc))
+    } else {
+        xa_air_ra_lx_conflicts(tail(occ), rs, s, acc)
+    }
+}
+
+/// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+// local
+fn xa_air_ra_evict_many_loop(occ: Val, rs: Val, s: i64, hot_end: i64, weight_m: Val, wsum: i64, lsum: i64, mend: i64) -> Val {
+    if occ.is_none() {
+        vec![wsum, lsum, mend]
+    } else if ((head(head(occ)) >= s) && al_truthy(&(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs)))) {
+        let ent = head(occ);
+        let other = tail(tail(ent));
+        let w = xa_air_ra_iv_weight(other[0], weight_m);
+        let rl = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end);
+        xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, al_wrap((wsum + w)), al_wrap((lsum + rl)), xa_air_ra_max2(mend, head(ent)))
+    } else {
+        xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend)
+    }
+}
+
+/// Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
+pub fn xa_air_ra_evict_many(occ: Val, rs: Val, s: i64, hot_end: i64, iv_d: i64, iv_w: i64, weight_m: Val) -> Val {
+    let sm = xa_air_ra_evict_many_loop(occ, rs, s, hot_end, weight_m, 0, 0, -1);
+    let ws = sm[0];
+    let ow = xa_air_ra_density_len(ws, sm[1]);
+    if ((ws < iv_w) && (ow < iv_d)) {
+        cons(ow, sm[2])
+    } else {
+        None
+    }
+}
+
+/// Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`.
+// local
+fn xa_air_ra_lx_find_evict_rest(ent: Val, i: Val, cands: Val, active: Val, rs: Val, s: Val, cm: Val, hot_end: Val, iv_len: Val, iv_d: Val, iv_w: Val, weight_m: Val, best: Val, best_w: Val, best_end: Val) -> Val {
+    let sc = if al_eq(ent, sym("many")) {
+        xa_air_ra_evict_many(al_vec_ref(active, i), rs, s, hot_end, iv_d, iv_w, weight_m)
+    } else {
+        None
+    };
+    if ((!sc.is_none()) &&
+        ((best < 0) || (head(sc) < best_w) || ((head(sc) == best_w) && (tail(sc) > best_end)))) {
+        xa_air_ra_lx_find_evict(
+            tail(cands),
+            active,
+            rs,
+            s,
+            cm,
+            hot_end,
+            iv_len,
+            iv_d,
+            iv_w,
+            weight_m,
+            i,
+            head(sc),
+            tail(sc)
+        )
+    } else {
+        xa_air_ra_lx_find_evict(
+            tail(cands),
+            active,
+            rs,
+            s,
+            cm,
+            hot_end,
+            iv_len,
+            iv_d,
+            iv_w,
+            weight_m,
+            best,
+            best_w,
+            best_end
+        )
+    }
+}
+
+/// Removes all conflicting occupancy records `confs` from `loc-map` and `occ` and prepends their intervals to `spills`.
+pub fn xa_air_ra_lx_evict_drop(confs: Val, loc_map: Val, occ: Val, spills: Val) -> Val {
+    if confs.is_none() {
+        vec![loc_map, occ, spills]
+    } else {
+        let ent = head(confs);
+        let other = tail(tail(ent));
+        xa_air_ra_lx_evict_drop(tail(confs), map_del(loc_map, other[0]), xa_air_ra_occ_drop(occ, ent, None), cons(other, spills))
+    }
+}
+
+/// Attempts to relocate an un-coalesced lone occupant of fixed register `fi` into a free caller-saved or already-used
+/// register (zero new callee saves); returns `(list fi ent r)` or nil.
+pub fn xa_air_ra_lx_reloc_fixed(fi: i64, rs: Val, s: i64, cx: Val, active: Val, pm: Val, used: i64) -> Val {
+    let ent = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None);
+    if (!pairp(ent)) {
+        None
+    } else {
+        let v = tail(tail(ent));
+        if ((v[2] < 0) ||
+            (!v[6].is_none()) ||
+            (!xa_air_ra_iv_ein(v).is_none()) ||
+            (!xa_air_ra_iv_eout(v).is_none()) ||
+            (!xa_air_ra_iv_croot(v).is_none())) {
+            None
+        } else {
+            let code = xa_air_ra_lx_cand_code(v, cx[3]);
+            if code.is_none() {
+                None
+            } else {
+                let vc = al_vec_ref(cx[6], code);
+                let vrs = head(tail(ent));
+                let vcm = if ((code == 1) && cx[13].contains_key(xa_air_ra_iv_class(v))) {
+                    (xa_air_ra_lx_clob_mask(v, cx) | cx[7][0])
+                } else {
+                    xa_air_ra_lx_clob_mask(v, cx)
+                };
+                let r = xa_air_ra_lx_reloc_pick(vc, fi, v, vrs, vcm, active, pm, (used | cx[10]), true);
+                if (r >= 0) {
+                    vec![fi, ent, r]
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
