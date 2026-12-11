@@ -150,7 +150,78 @@
     "const rOrd = await brOrder.executeFetchCmd({\n"
     "  bridgeId: 77, url: 'https://api.example/hdr', method: 'GET', hasBody: false, maxRespBytes: 64,\n"
     "}, 64, async () => new Response(new Uint8Array(1), { status: 200 }));\n"
-    "assert(!rOrd.ok && evOrder.length === 2 && evOrder[0] === 'err:read_failed' && evOrder[1] === 'settle', 'onError fires strictly before onSettle');\n"
+    "assert(!rOrd.ok && evOrder.length === 2 && evOrder[0] === 'err:read_failed' && evOrder[1] === 'settle', 'onError fires strictly before onSettle');\n"))
+
+;; Build Part 3 of the Node ESM test: host-bridge parity, origin canonicalization, teardown race & BYOB guards.
+(def- node-js-part3 () -> str
+  (cat
+    "// 5. Set-Cookie2 restricted even on allowHostOrigin, non-ASCII header value rejected, custom iterable & bad tuple safe.\n"
+    "const brSameHost = createV2TabFetchBridge(\n"
+    "  { authSlot: 'a0', authGen: 1, tabSlot: 't0', tabGen: 4, navTokenStr: '99',\n"
+    "    hostOrigin: 'https://HOST.example:443/', tabOrigin: 'https://HOST.example:443/', allowHostOrigin: true },\n"
+    "  () => ({ ok: true }), { wasmAdmitFn: () => ({ ok: true }) }\n"
+    ");\n"
+    "const rSc2 = await brSameHost.executeV2Ticket({\n"
+    "  dispatchId: 10, url: 'https://host.example/s', method: 'GET', headers: [['Set-Cookie2', 'x=1']],\n"
+    "}, async () => mkResp([[1]]));\n"
+    "assert(!rSc2.ok && rSc2.code === 'ERR_RIGHTS', 'Set-Cookie2 rejected on same-host');\n"
+    "const rNonAscii = await br.executeV2Ticket({\n"
+    "  dispatchId: 11, url: 'https://api.example/na', method: 'GET', headers: [['Accept', 'text/\\x80']],\n"
+    "}, async () => mkResp([[1]]));\n"
+    "assert(!rNonAscii.ok && rNonAscii.code === 'ERR_ARG', 'non-ASCII byte >= 0x80 rejected by checkV2NoPreflight');\n"
+    "const customIter = { [Symbol.iterator]: function* () { yield ['Cookie', 'k=v']; } };\n"
+    "assert(!checkV2RestrictedHeaders('GET', customIter).ok, 'custom iterable restricted header rejected pre-Request');\n"
+    "assert(!checkV2RestrictedHeaders('GET', [null]).ok, 'malformed header entry returns ERR_ARG without throw');\n"
+    "// 6. Uppercase/trailing-slash/:443 hostOrigin normalized so default-deny SSRF guard cannot be bypassed.\n"
+    "const brNorm = createV2TabFetchBridge(\n"
+    "  { authSlot: 'a0', authGen: 1, tabSlot: 't0', tabGen: 5, navTokenStr: '99',\n"
+    "    hostOrigin: 'https://HOST.example:443/', tabOrigin: 'https://tab.example', allowHostOrigin: false },\n"
+    "  () => ({ ok: true }), { wasmAdmitFn: () => ({ ok: true }) }\n"
+    ");\n"
+    "const rNormDeny = await brNorm.executeV2Ticket({\n"
+    "  dispatchId: 12, url: 'https://host.example/secret', method: 'GET', headers: [],\n"
+    "}, async () => mkResp([[1]]));\n"
+    "assert(!rNormDeny.ok && rNormDeny.code === 'ERR_PERM', 'normalized hostOrigin blocks default-deny bypass');\n"
+    "// 7. teardownTabGen + same-key re-admit before old finally does NOT delete new active ticket.\n"
+    "let relOld; let relNew;\n"
+    "const brRace = createV2TabFetchBridge(\n"
+    "  { authSlot: 'a0', authGen: 1, tabSlot: 't0', tabGen: 6, navTokenStr: '99',\n"
+    "    hostOrigin: 'https://host.example', tabOrigin: 'https://tab.example', allowHostOrigin: false },\n"
+    "  () => ({ ok: true }), { wasmAdmitFn: () => ({ ok: true }) }\n"
+    ");\n"
+    "const pOld = brRace.executeV2Ticket({ dispatchId: 1, url: 'https://api.example/old', method: 'GET', headers: [] },\n"
+    "  () => new Promise((res) => { relOld = () => res(mkResp([[1]])); }));\n"
+    "brRace.teardownTabGen();\n"
+    "const pNew = brRace.executeV2Ticket({ dispatchId: 1, url: 'https://api.example/new', method: 'GET', headers: [] },\n"
+    "  () => new Promise((res) => { relNew = () => res(mkResp([[2]])); }));\n"
+    "relOld(); await pOld;\n"
+    "assert(brRace.activeCount() === 1, 'old ticket finally must not evict new active ticket');\n"
+    "relNew(); const rNew = await pNew;\n"
+    "assert(rNew.ok && brRace.activeCount() === 0, 'new ticket completes cleanly after old teardown');\n"
+    "// 8. HEAD cancels non-null response.body; empty non-final BYOB reads yield so cancelTicket aborts.\n"
+    "let headCancelled = false;\n"
+    "const rHead = await brRace.executeV2Ticket({ dispatchId: 2, url: 'https://api.example/h', method: 'HEAD', headers: [] },\n"
+    "  async () => mkResp([[1]], () => { headCancelled = true; }));\n"
+    "assert(rHead.ok && headCancelled, 'HEAD cancels non-null response.body');\n"
+    "let emptyCanc = false;\n"
+    "const pEmpty = brRace.executeV2Ticket({ dispatchId: 3, url: 'https://api.example/e', method: 'GET', headers: [] },\n"
+    "  async () => ({ status: 200, type: 'cors', headers: new Map([['access-control-allow-origin', 'https://tab.example']]),\n"
+    "    body: { getReader: () => ({ read: async () => ({ done: false, value: new Uint8Array(0) }),\n"
+    "      cancel: async () => { emptyCanc = true; }, releaseLock: () => {} }) } }));\n"
+    "setTimeout(() => brRace.cancelTicket(3), 5);\n"
+    "const rEmpty = await pEmpty;\n"
+    "assert(!rEmpty.ok && rEmpty.code === 'cancelled' && emptyCanc, 'empty non-final read yields & aborts cleanly');\n"
+    "// 9. createNetBridge rejects NaN/negative maxRespBytes and duplicate live bridgeId.\n"
+    "let badMaxErr = '';\n"
+    "const brGuard = createNetBridge({ onError: (_id, c) => { badMaxErr = c; } }, { allowUnboundedTestCollector: true });\n"
+    "const rNan = await brGuard.executeFetchCmd({ bridgeId: 88, url: 'https://api.example/x', method: 'GET', hasBody: false }, NaN, async () => new Response());\n"
+    "assert(!rNan.ok && rNan.code === 'ERR_ARG' && badMaxErr === 'ERR_ARG', 'NaN maxRespBytes rejected fail-closed ERR_ARG');\n"
+    "let relDup;\n"
+    "const pDup1 = brGuard.executeFetchCmd({ bridgeId: 89, url: 'https://api.example/d', method: 'GET', hasBody: false }, 16,\n"
+    "  () => new Promise((res) => { relDup = () => res(new Response(mkByob([[65]]), { status: 200 })); }));\n"
+    "const rDup2 = await brGuard.executeFetchCmd({ bridgeId: 89, url: 'https://api.example/d', method: 'GET', hasBody: false }, 16, async () => new Response());\n"
+    "assert(!rDup2.ok && rDup2.code === 'ERR_EXIST', 'duplicate active bridgeId rejected ERR_EXIST');\n"
+    "relDup(); const rDup1 = await pDup1; assert(rDup1.ok, 'original active bridge completes cleanly');\n"
     "console.log('NODE_E2E_INTEROP_OK');\n"))
 
 ;; Drive examples/alien_os/web_net_bridge.mjs via node (or print [SKIP] when node is absent).
@@ -160,7 +231,7 @@
       (progn
         (print "[SKIP] os_net_e2e_interop node bridge check: node not found")
         t)
-      (let* ((js (cat (node-js-part1) (node-js-part2)))
+      (let* ((js (cat (node-js-part1) (node-js-part2) (node-js-part3)))
              (r (sh/exec-timeout 30 nil (list node-path "--input-type=module" "-e" js) ""))
              (out (at r 1)))
         (chk (and (fx= (at r 0) 0) (fx>= (string-find out "NODE_E2E_INTEROP_OK" 0) 0))

@@ -535,7 +535,7 @@
       tcp-id 1 nil (ta/TCP-CLOSED) 0 0 0 0 0 0 0 0 0 4 "" 0 "" 0 1500 1460
       0 0 0 0 0 0 0 0 rx-cap 0 0 tx-cap 0 0 "" nil "" nil
       0 0 (TCP-RTO-INIT-MS) 0 0 0 tx-cap 0 0 0 0 nil 0
-      (l2/l2l3-rate-window-new (TCP-MAX-CHALLENGE-PER-SEC) 0)
+      (l2/l2l3-rate-window-new 0 (TCP-MAX-CHALLENGE-PER-SEC))
       nil nil nil nil nil nil nil nil 0 nil))
 
   ;; Payload-only bytes currently in flight (excludes SYN and FIN sequence bytes).
@@ -570,7 +570,7 @@
         (tcpconn-eff-mtu c) (tcpconn-mss c)
         0 0 0 0 0 0 0 0 (tcpconn-rx-cap c) 0 0 (tcpconn-tx-cap c) 0 0
         "" nil "" nil 0 0 (TCP-RTO-INIT-MS) 0 0 0 (tcpconn-tx-cap c) 0 0 0 0 nil 0
-        (l2/l2l3-rate-window-new (TCP-MAX-CHALLENGE-PER-SEC) 0)
+        (l2/l2l3-rate-window-new 0 (TCP-MAX-CHALLENGE-PER-SEC))
         nil nil nil nil nil nil nil nil 0 nil)))
 
   ;; Build a TcpTwEntry from the active connection before releasing the slot (max lifetime 2 * 2*MSL = 120 s).
@@ -724,7 +724,7 @@
                       (tcpconn-tx-cap c) 0 0 "" nil "" nil
                       0 0 (TCP-RTO-INIT-MS) 0 0 (ta/os-net-tcp-iw local-mss (tcpconn-tx-cap c))
                       (tcpconn-tx-cap c) 0 now-ms 0 0 nil (fx+ now-ms (TCP-RTO-INIT-MS))
-                      (l2/l2l3-rate-window-new (TCP-MAX-CHALLENGE-PER-SEC) now-ms)
+                      (l2/l2l3-rate-window-new now-ms (TCP-MAX-CHALLENGE-PER-SEC))
                       is-tls nil nil nil nil nil nil nil 0 t))
                 (perm (classify-emit-permit c2 (ta/TCP-OUT-CTRL) 1))
                 (syn (TcpEmitSeg (tcpconn-tcp-id c2) (tcpconn-tcp-gen c2) ifc-epoch
