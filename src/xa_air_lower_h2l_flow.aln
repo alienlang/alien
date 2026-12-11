@@ -1400,6 +1400,7 @@
     ((equal cn "rt_b_f32_vec_len") "f32v")
     ((equal cn "rt_b_i32_vec_len") "i32v")
     ((equal cn "rt_b_u8_vec_len") "u8v")
+    ((equal cn "rt_b_string_length") "str")
     (t nil)))
 
 ;; Verified kind of a length-read descriptor tag, else nil for the element-read and `h.vec.new` tags. `h.vec.len`
@@ -1414,12 +1415,13 @@
     ((equal tag "Nf32v") "f32v")
     ((equal tag "Ni32v") "i32v")
     ((equal tag "Nu8v") "u8v")
+    ((equal tag "Nstr") "str")
     (t nil)))
 
 ;; Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-;; each one was established by a routine that proved its vector kind before returning the element count.
+;; each one was established by a routine that proved its container kind before returning the element/byte count.
 (def xa-air-h2l-vs-kind-tags ()
-  (list "vec" "f64v" "i64v" "f32v" "i32v" "u8v"))
+  (list "vec" "f64v" "i64v" "f32v" "i32v" "u8v" "str"))
 
 ;; True for the runtime element-read routines of a typed vector: a completed read proves the stored count
 ;; exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
@@ -1444,7 +1446,7 @@
 ;; typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 ;; (root = its result, k = its length).
 (def xa-air-h2l-vs-desc (op ins subst valtbl blocks)
-  (if (not (or (equal op "call.rt") (string-eq-at op 0 "h.vec.")))
+  (if (not (or (equal op "call.rt") (equal op "h.str.len") (string-eq-at op 0 "h.vec.")))
     nil
     (let ((args (xa-air-inst-args ins))
           (dsts (xa-air-inst-dsts ins)))
@@ -1453,6 +1455,9 @@
         ((equal op "h.vec.len")
          (let ((r (if (pairp args) (xa-air-h2l-vs-root (car args) subst) nil)))
            (if (null r) nil (list "L" r nil))))
+        ((equal op "h.str.len")
+         (let ((r (if (pairp args) (xa-air-h2l-vs-root (car args) subst) nil)))
+           (if (null r) nil (list "Nstr" r nil))))
         ((equal op "h.vec.ref")
          (if (and (pairp args) (pairp (cdr args)))
            (let ((r (xa-air-h2l-vs-root (car args) subst))
@@ -2085,7 +2090,7 @@
         (dsts (xa-air-inst-dsts ins)))
     (cond
       ((not (and (pairp dsts) (null (cdr dsts)))) nil)
-      ((and (equal op "h.vec.ref") (fx= (xa-list-len args) 2))
+      ((and (or (equal op "h.vec.ref") (equal op "h.str.byte")) (fx= (xa-list-len args) 2))
        (xa-air-h2l-bce-var-read-ops (nth 0 args) (nth 1 args) subst valtbl blocks))
       ((and (equal op "call.rt") (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
             (xa-air-h2l-vs-tref-rt-p (str (xa-air-v-op-arg1 (car args)))))

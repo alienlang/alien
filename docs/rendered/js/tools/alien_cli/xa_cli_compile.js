@@ -2584,45 +2584,43 @@ function xacAppleSymlinkP(path) {
   return (al_bool((!(lst === null))) && al_bool(((nth(2n, lst) & 61440n) === 40960n)));
 }
 
-/**
- * Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
- * `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
- */
+/** Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically. */
 // local
 /** @param {XacOpts} opts @param {string} dsymutil @param {string} dest @param {string} stagedObj @param {string} tmpDir @param {boolean} emitOk @param {boolean} willRun @param {boolean} tmpLink @param {string} bname @param {string} lerr @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacFinishAppleDsym(opts, dsymutil, dest, stagedObj, tmpDir, emitOk, willRun, tmpLink, bname, lerr, t0) {
   const dsymOut = (dest + ".dSYM");
-  const stagedDsym = (dsymOut + ".tmp." + al_str(sysTimeNs()));
+  const stagedDsym = xacPathJoin(tmpDir, "out.dSYM");
+  const destArg = (((al_len(dest) > 0n) && (al_at(dest, 0n) === 45n)) ? ("./" + dest) : dest);
   if (al_truthy(xacAppleSymlinkP(dsymOut))) {
     xacSafeUnlink(stagedObj);
     xacRmTempDir(tmpDir);
     xacSafeUnlink(dest);
     return xacErrOpts(opts, "compile", ("refusing symlinked dSYM output: " + dsymOut), 1n, t0);
   } else {
-    const dex = sysExec([dsymutil, dest, "-o", stagedDsym], "");
+    const dex = sysExec([dsymutil, destArg, "-o", stagedDsym], "");
     const drc = nth(0n, dex);
     const dout = nth(1n, dex);
     const derr = nth(2n, dex);
     xacSafeUnlink(stagedObj);
-    xacRmTempDir(tmpDir);
     if ((!(drc === 0n))) {
-      xacRmTempDir(stagedDsym);
+      xacRmTempDir(tmpDir);
       xacSafeUnlink(dest);
       return xacEmitBuildFail(opts, dout, derr, drc, "dsymutil failed", t0);
     } else if ((xacTryStat(stagedDsym) === null)) {
-      xacRmTempDir(stagedDsym);
+      xacRmTempDir(tmpDir);
       xacSafeUnlink(dest);
       return xacErrOpts(opts, "compile", ("dsymutil did not produce expected bundle: " + dsymOut), 1n, t0);
     } else if (al_truthy(xacAppleSymlinkP(dsymOut))) {
-      xacRmTempDir(stagedDsym);
+      xacRmTempDir(tmpDir);
       xacSafeUnlink(dest);
       return xacErrOpts(opts, "compile", ("refusing symlinked dSYM output: " + dsymOut), 1n, t0);
     } else {
       if ((!(xacTryLstat(dsymOut) === null))) {
         xacRmTempDir(dsymOut);
       }
-      if ((!(al_truthy(sysRename(stagedDsym, dsymOut))))) {
-        xacRmTempDir(stagedDsym);
+      const pubOk = sysRename(stagedDsym, dsymOut);
+      xacRmTempDir(tmpDir);
+      if ((!al_truthy(pubOk))) {
         xacSafeUnlink(dest);
         return xacErrOpts(opts, "compile", ("could not publish dSYM bundle: " + dsymOut), 1n, t0);
       } else {

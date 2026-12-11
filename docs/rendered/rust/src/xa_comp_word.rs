@@ -1822,7 +1822,6 @@ pub fn xa_air_h2l_word_fix_check(ty: Val, raw: Val, sh: Val, sblk: Val, src: Val
 /// reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 /// 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
 pub fn xa_air_h2l_emit_str_word(s_op: Val, idx_op: Val, is_i64_idx: Val, known_str: Val, known_fix_idx: Val, const_k: Val, ty: Val, rtn: Val, dst: Val, st: Val) -> Val {
-    let src = xa_air_h2l_st_src(st);
     let has_const_k = (!const_k.is_none());
     let span = xa_air_h2l_word_span(ty);
     let mem = xa_air_h2l_word_mem(ty);
@@ -1831,72 +1830,117 @@ pub fn xa_air_h2l_emit_str_word(s_op: Val, idx_op: Val, is_i64_idx: Val, known_s
     } else {
         (if al_truthy(&(known_fix_idx)) { known_fix_idx } else { has_const_k })
     };
-    let brg = xa_air_h2l_fresh_blk(st);
-    let brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg));
-    let st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, head(brg), src, tail(brt));
-    let uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4);
-    let lr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.load",
-        vec![vec![sym("imm-type"), "i64"], s_op, vec![sym("imm-i"), 6]],
-        tail(uir)
-    );
-    let cr = xa_air_h2l_word_bounds_tr(head(uir), head(lr), span, ((span == 1) && (!al_truthy(&(has_const_k)))), head(brt), src, tail(lr));
-    let st5 = {
-        let __th_1 = tail(tail(cr));
-        let __th_2 = xa_air_h2l_finish_local_trap_blk("bounds", head(brt), src, __th_1);
-        xa_air_h2l_word_guard_trap((if al_truthy(&(known_str)) { idx_known } else { None }), head(brg), s_op, idx_op, is_i64_idx, rtn, src, __th_2)
-    };
-    let st6 = xa_air_h2l_open_blk(
-        head(cr),
-        (if (nth(1, cr)).is_none() { None } else { vec![vec![nth(1, cr), "i64", None]] }),
-        None,
-        st5
-    );
-    let ui_op = (if (nth(1, cr)).is_none() { head(uir) } else { vec![sym("var"), nth(1, cr)] });
-    let b8r = if al_truthy(&(has_const_k)) {
-        xa_air_h2l_emit_fresh(
-            head(mem),
-            "l.load",
-            vec![vec![sym("imm-type"), head(mem)], s_op, vec![sym("imm-i"), (tail(mem) + const_k)]],
-            st6
-        )
-    } else {
-        xa_air_h2l_emit_fresh(
-            head(mem),
-            "l.loadx",
-            vec![
-                vec![sym("imm-type"), head(mem)],
-                s_op,
-                ui_op,
-                vec![sym("imm-i"), 1],
-                vec![sym("imm-i"), tail(mem)]
-            ],
-            st6
-        )
-    };
-    let zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r));
-    if (al_truthy(&(xa_str_in(ty, "i64s", "u64"))) &&
-        al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(tail(zr)))))) {
-        xa_word_u64_put_map(dst, head(zr), (ty == "i64s"), tail(zr))
-    } else {
+    if ((span == 1) &&
+        al_truthy(&(known_str)) &&
+        al_truthy(&(idx_known)) &&
+        (!al_truthy(&(is_i64_idx))) &&
+        al_truthy(&(xa_air_h2l_vs_inb_p(dst, st)))) {
+        let uir = xa_air_h2l_word_raw_idx(idx_op, None, const_k, st);
+        let b8r = if al_truthy(&(has_const_k)) {
+            xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.load",
+                vec![vec![sym("imm-type"), head(mem)], s_op, vec![sym("imm-i"), (tail(mem) + const_k)]],
+                tail(uir)
+            )
+        } else {
+            xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.loadx",
+                vec![
+                    vec![sym("imm-type"), head(mem)],
+                    s_op,
+                    head(uir),
+                    vec![sym("imm-i"), 1],
+                    vec![sym("imm-i"), tail(mem)]
+                ],
+                tail(uir)
+            )
+        };
+        let zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r));
         let shr = xa_air_h2l_emit_fresh(
             "i64",
             "l.shl",
             vec![vec![sym("var"), head(zr)], vec![sym("imm-i"), 3]],
             tail(zr)
         );
-        if al_truthy(&(xa_str_in(ty, "i64s", "u64"))) {
-            xa_air_h2l_word_emit_wide(ty, head(zr), head(shr), s_op, idx_op, is_i64_idx, rtn, dst, src, tail(shr))
-        } else {
-            xa_air_h2l_emit_dst(
-                dst,
-                "val",
-                "l.fix.word",
-                vec![vec![sym("var"), head(shr)]],
-                vec![vec!["tag0", true]],
-                tail(shr)
+        xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "l.fix.word",
+            vec![vec![sym("var"), head(shr)]],
+            vec![vec!["tag0", true]],
+            tail(shr)
+        )
+    } else {
+        let src = xa_air_h2l_st_src(st);
+        let brg = xa_air_h2l_fresh_blk(st);
+        let brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg));
+        let st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, head(brg), src, tail(brt));
+        let uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4);
+        let lr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.load",
+            vec![vec![sym("imm-type"), "i64"], s_op, vec![sym("imm-i"), 6]],
+            tail(uir)
+        );
+        let cr = xa_air_h2l_word_bounds_tr(head(uir), head(lr), span, ((span == 1) && (!al_truthy(&(has_const_k)))), head(brt), src, tail(lr));
+        let st5 = {
+            let __th_1 = tail(tail(cr));
+            let __th_2 = xa_air_h2l_finish_local_trap_blk("bounds", head(brt), src, __th_1);
+            xa_air_h2l_word_guard_trap((if al_truthy(&(known_str)) { idx_known } else { None }), head(brg), s_op, idx_op, is_i64_idx, rtn, src, __th_2)
+        };
+        let st6 = xa_air_h2l_open_blk(
+            head(cr),
+            (if (nth(1, cr)).is_none() { None } else { vec![vec![nth(1, cr), "i64", None]] }),
+            None,
+            st5
+        );
+        let ui_op = (if (nth(1, cr)).is_none() { head(uir) } else { vec![sym("var"), nth(1, cr)] });
+        let b8r = if al_truthy(&(has_const_k)) {
+            xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.load",
+                vec![vec![sym("imm-type"), head(mem)], s_op, vec![sym("imm-i"), (tail(mem) + const_k)]],
+                st6
             )
+        } else {
+            xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.loadx",
+                vec![
+                    vec![sym("imm-type"), head(mem)],
+                    s_op,
+                    ui_op,
+                    vec![sym("imm-i"), 1],
+                    vec![sym("imm-i"), tail(mem)]
+                ],
+                st6
+            )
+        };
+        let zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r));
+        if (al_truthy(&(xa_str_in(ty, "i64s", "u64"))) &&
+            al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(tail(zr)))))) {
+            xa_word_u64_put_map(dst, head(zr), (ty == "i64s"), tail(zr))
+        } else {
+            let shr = xa_air_h2l_emit_fresh(
+                "i64",
+                "l.shl",
+                vec![vec![sym("var"), head(zr)], vec![sym("imm-i"), 3]],
+                tail(zr)
+            );
+            if al_truthy(&(xa_str_in(ty, "i64s", "u64"))) {
+                xa_air_h2l_word_emit_wide(ty, head(zr), head(shr), s_op, idx_op, is_i64_idx, rtn, dst, src, tail(shr))
+            } else {
+                xa_air_h2l_emit_dst(
+                    dst,
+                    "val",
+                    "l.fix.word",
+                    vec![vec![sym("var"), head(shr)]],
+                    vec![vec!["tag0", true]],
+                    tail(shr)
+                )
+            }
         }
     }
 }
@@ -2893,16 +2937,16 @@ pub fn xa_air_h2l_word_emit_u8set(width: Val, args: Val, known_v: Val, known_i: 
                 vec![vec![sym("var"), head(iw)], vec![sym("imm-i"), 3]],
                 tail(iw)
             );
-            let sb1 = xa_air_h2l_word_guard("l.ult", vec![vec![sym("var"), head(ui)], vec![sym("var"), head(lenr)]], fail, src, tail(ui));
-            let lst = xa_air_h2l_emit_fresh(
+            let sb1 = xa_air_h2l_word_guard("l.ule", vec![vec![sym("imm-i"), (width - 1)], vec![sym("var"), head(lenr)]], fail, src, tail(ui));
+            let lim = xa_air_h2l_emit_fresh(
                 "i64",
-                "l.add",
-                vec![vec![sym("var"), head(ui)], vec![sym("imm-i"), (width - 1)]],
+                "l.sub",
+                vec![vec![sym("var"), head(lenr)], vec![sym("imm-i"), (width - 1)]],
                 sb1
             );
             cons(
                 vec![sym("var"), head(ui)],
-                xa_air_h2l_word_guard("l.ult", vec![vec![sym("var"), head(lst)], vec![sym("var"), head(lenr)]], fail, src, tail(lst))
+                xa_air_h2l_word_guard("l.ult", vec![vec![sym("var"), head(ui)], vec![sym("var"), head(lim)]], fail, src, tail(lim))
             )
         }
     };
@@ -5311,7 +5355,7 @@ pub fn xa_word_l_sr_umulh_step(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blo
 
 /// Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 /// params without facts), or nil if non-trivial.
-pub fn xa_word_l_sc_resolve_param(pname: Val, pty: Val, pfacts: Val, vfacts: Val, edges: Val, j: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, subst: Val) -> Val {
+pub fn xa_word_l_sc_resolve_param(pname: Val, pty: Val, pfacts: Val, vfacts: Val, edges: Val, j: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, mut_m: Val, subst: Val) -> Val {
     if (al_truthy(&(xa_air_opt_l_sc_protected_fact_p(pfacts))) ||
         al_truthy(&(xa_air_opt_l_sc_protected_fact_p(vfacts)))) {
         None
@@ -5334,7 +5378,7 @@ pub fn xa_word_l_sc_resolve_param(pname: Val, pty: Val, pfacts: Val, vfacts: Val
                 al_truthy(&(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve)))) &&
                 (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "unique"))))) &&
                 (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "young"))))) &&
-                (!(al_truthy(&(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks)))))) {
+                al_truthy(&(xa_air_opt_l_sc_imm_ok_p(pname, root_nm, ve, valtbl, orig_blocks, mut_m)))) {
                 root_op
             } else if (pairp(root_op) &&
                 al_eq(head(root_op), sym("imm-i")) &&

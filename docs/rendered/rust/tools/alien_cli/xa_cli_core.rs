@@ -2330,16 +2330,19 @@ pub fn xac_take_apple_ver(flag: String, rest: XacStrList, opts: XacOpts, key: St
     }
 }
 
-/// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+/// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 pub fn xac_take_link_arg(flag: String, rest: XacStrList, opts: XacOpts, key: String) -> XacResult<Val> {
     if rest.is_none() {
         cons(None, concat("missing value for ", flag))
     } else {
         let val = head(rest);
+        let c0 = (if (val.len() > 0) { al_at(val, 0) } else { -1 });
         if ((val.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(val)))) {
             cons(None, concat("invalid ", flag, " value (empty or contains control characters)"))
-        } else if (al_at(val, 0) == 45) {
+        } else if (c0 == 45) {
             cons(None, concat("invalid ", flag, " value: ", val, " (leading '-' is forbidden)"))
+        } else if ((flag == "--link-lib") && ((c0 == 47) || (c0 == 92) || (c0 == 64))) {
+            cons(None, concat("invalid --link-lib value: ", val, " (leading '/', '\\', or '@' is forbidden)"))
         } else {
             let prev = al_map_get_or(opts, key, None);
             xac_parse_args_loop(tail(rest), map_put(opts, key, cons(val, prev)))

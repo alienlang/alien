@@ -856,35 +856,45 @@
 ;; reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 ;; 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
 (def xa-air-h2l-emit-str-word (s-op idx-op is-i64-idx known-str known-fix-idx const-k ty rtn dst st)
-  (let* ((src (xa-air-h2l-st-src st))
-         (has-const-k (not (null const-k)))
+  (let* ((has-const-k (not (null const-k)))
          (span (xa-air-h2l-word-span ty))
          (mem (xa-air-h2l-word-mem ty))
-         (idx-known (or is-i64-idx known-fix-idx has-const-k))
-         (brg (xa-air-h2l-fresh-blk st))
-         (brt (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr brg)))
-         (st4 (xa-air-h2l-word-str-guards s-op idx-op known-str idx-known (car brg) src (cdr brt)))
-         (uir (xa-air-h2l-word-raw-idx idx-op is-i64-idx const-k st4))
-         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") s-op (list 'imm-i 6)) (cdr uir)))
-         (cr (xa-air-h2l-word-bounds-tr (car uir) (car lr) span (and (fx= span 1) (not has-const-k)) (car brt) src
-                (cdr lr)))
-         (st5 (->> (cdr (cdr cr))
-                (xa-air-h2l-finish-local-trap-blk "bounds" (car brt) src)
-                (xa-air-h2l-word-guard-trap (and known-str idx-known) (car brg) s-op idx-op is-i64-idx rtn src)))
-         (st6 (xa-air-h2l-open-blk (car cr) (if (null (nth 1 cr)) nil (list (list (nth 1 cr) "i64" nil))) nil st5))
-         (ui-op (if (null (nth 1 cr)) (car uir) (list 'var (nth 1 cr))))
-         (b8r (if has-const-k
-                (xa-air-h2l-emit-fresh (car mem) "l.load"
-                  (list (list 'imm-type (car mem)) s-op (list 'imm-i (+ (cdr mem) const-k))) st6)
-                (xa-air-h2l-emit-fresh (car mem) "l.loadx"
-                  (list (list 'imm-type (car mem)) s-op ui-op (list 'imm-i 1) (list 'imm-i (cdr mem))) st6)))
-         (zr (xa-air-h2l-word-value ty (car mem) (car b8r) (cdr b8r))))
-    (if (and (xa-str-in ty "i64s" "u64") (xa-sb-has-p dst (xa-air-h2l-st-elideu64 (cdr zr))))
-      (xa-word-u64-put-map dst (car zr) (equal ty "i64s") (cdr zr))
-      (let ((shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr))))
-        (if (xa-str-in ty "i64s" "u64")
-          (xa-air-h2l-word-emit-wide ty (car zr) (car shr) s-op idx-op is-i64-idx rtn dst src (cdr shr))
-          (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr)))))))
+         (idx-known (or is-i64-idx known-fix-idx has-const-k)))
+    (if (and (fx= span 1) known-str idx-known (not is-i64-idx) (xa-air-h2l-vs-inb-p dst st))
+      (let* ((uir (xa-air-h2l-word-raw-idx idx-op nil const-k st))
+             (b8r (if has-const-k
+                    (xa-air-h2l-emit-fresh (car mem) "l.load"
+                      (list (list 'imm-type (car mem)) s-op (list 'imm-i (+ (cdr mem) const-k))) (cdr uir))
+                    (xa-air-h2l-emit-fresh (car mem) "l.loadx"
+                      (list (list 'imm-type (car mem)) s-op (car uir) (list 'imm-i 1) (list 'imm-i (cdr mem))) (cdr uir))))
+             (zr (xa-air-h2l-word-value ty (car mem) (car b8r) (cdr b8r)))
+             (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr))))
+        (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr)))
+      (let* ((src (xa-air-h2l-st-src st))
+             (brg (xa-air-h2l-fresh-blk st))
+             (brt (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr brg)))
+             (st4 (xa-air-h2l-word-str-guards s-op idx-op known-str idx-known (car brg) src (cdr brt)))
+             (uir (xa-air-h2l-word-raw-idx idx-op is-i64-idx const-k st4))
+             (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") s-op (list 'imm-i 6)) (cdr uir)))
+             (cr (xa-air-h2l-word-bounds-tr (car uir) (car lr) span (and (fx= span 1) (not has-const-k)) (car brt) src
+                    (cdr lr)))
+             (st5 (->> (cdr (cdr cr))
+                    (xa-air-h2l-finish-local-trap-blk "bounds" (car brt) src)
+                    (xa-air-h2l-word-guard-trap (and known-str idx-known) (car brg) s-op idx-op is-i64-idx rtn src)))
+             (st6 (xa-air-h2l-open-blk (car cr) (if (null (nth 1 cr)) nil (list (list (nth 1 cr) "i64" nil))) nil st5))
+             (ui-op (if (null (nth 1 cr)) (car uir) (list 'var (nth 1 cr))))
+             (b8r (if has-const-k
+                    (xa-air-h2l-emit-fresh (car mem) "l.load"
+                      (list (list 'imm-type (car mem)) s-op (list 'imm-i (+ (cdr mem) const-k))) st6)
+                    (xa-air-h2l-emit-fresh (car mem) "l.loadx"
+                      (list (list 'imm-type (car mem)) s-op ui-op (list 'imm-i 1) (list 'imm-i (cdr mem))) st6)))
+             (zr (xa-air-h2l-word-value ty (car mem) (car b8r) (cdr b8r))))
+        (if (and (xa-str-in ty "i64s" "u64") (xa-sb-has-p dst (xa-air-h2l-st-elideu64 (cdr zr))))
+          (xa-word-u64-put-map dst (car zr) (equal ty "i64s") (cdr zr))
+          (let ((shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr))))
+            (if (xa-str-in ty "i64s" "u64")
+              (xa-air-h2l-word-emit-wide ty (car zr) (car shr) s-op idx-op is-i64-idx rtn dst src (cdr shr))
+              (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr)))))))))
 
 ;; Tags the 64-bit word `raw` (tagged shift `sh`) into `dst` when it fits a fixnum (xa-air-h2l-word-fix-check); any
 ;; other word joins from a cold `rtn` call on the original operands, which returns the exact BigInt.
@@ -1275,10 +1285,10 @@
                            (list (list 'imm-i (+ const-k (- width 1))) (list 'var (car lenr))) fail src (cdr lenr)))
                (let* ((iw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx) (cdr lenr)))
                       (ui (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car iw)) (list 'imm-i 3)) (cdr iw)))
-                      (sb1 (xa-air-h2l-word-guard "l.ult" (list (list 'var (car ui)) (list 'var (car lenr))) fail src (cdr ui)))
-                      (lst (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car ui)) (list 'imm-i (- width 1))) sb1)))
+                      (sb1 (xa-air-h2l-word-guard "l.ule" (list (list 'imm-i (- width 1)) (list 'var (car lenr))) fail src (cdr ui)))
+                      (lim (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car lenr)) (list 'imm-i (- width 1))) sb1)))
                  (cons (list 'var (car ui))
-                       (xa-air-h2l-word-guard "l.ult" (list (list 'var (car lst)) (list 'var (car lenr))) fail src (cdr lst))))))
+                       (xa-air-h2l-word-guard "l.ult" (list (list 'var (car ui)) (list 'var (car lim))) fail src (cdr lim))))))
          (s6 (if known-x (cdr br) (xa-air-h2l-emit-fix-guard x fail src (cdr br))))
          (xw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) s6))
          (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xw)) (list 'imm-i 3)) (cdr xw)))
@@ -2709,7 +2719,7 @@
 
 ;; Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 ;; params without facts), or nil if non-trivial.
-(def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks subst)
+(def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks mut-m subst)
   (if (or (xa-air-opt-l-sc-protected-fact-p pfacts) (xa-air-opt-l-sc-protected-fact-p vfacts))
     nil
     (let ((rep (xa-air-opt-l-sc-check-param edges j pname nil)))
@@ -2726,7 +2736,7 @@
                    (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
-                   (not (xa-air-v-val-immutable-p root-nm valtbl orig-blocks)))
+                   (xa-air-opt-l-sc-imm-ok-p pname root-nm ve valtbl orig-blocks mut-m))
               root-op)
              ((and (pairp root-op) (eq (car root-op) 'imm-i) (equal (str pty) "i64") (null pfacts) (null vfacts))
               root-op)

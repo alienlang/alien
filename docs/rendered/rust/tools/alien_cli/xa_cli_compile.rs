@@ -2491,43 +2491,43 @@ fn xac_apple_symlink_p(path: String) -> bool {
     ((!lst.is_none()) && ((nth(2, lst) & 61440) == 40960))
 }
 
-/// Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
-/// `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+/// Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically.
 // local
 // !caps: (!io !fs !exec !try)
 fn xac_finish_apple_dsym(opts: XacOpts, dsymutil: String, dest: String, staged_obj: String, tmp_dir: String, emit_ok: bool, will_run: bool, tmp_link: bool, bname: String, lerr: String, t0: i64) -> i64 {
     let dsym_out = concat(dest, ".dSYM");
-    let staged_dsym = concat(dsym_out, ".tmp.", sys_time_ns().to_string());
+    let staged_dsym = xac_path_join(tmp_dir, "out.dSYM");
+    let dest_arg = (if ((dest.len() > 0) && (al_at(dest, 0) == 45)) { concat("./", dest) } else { dest });
     if al_truthy(&(xac_apple_symlink_p(dsym_out))) {
         xac_safe_unlink(staged_obj);
         xac_rm_temp_dir(tmp_dir);
         xac_safe_unlink(dest);
         xac_err_opts(opts, "compile", concat("refusing symlinked dSYM output: ", dsym_out), 1, t0)
     } else {
-        let dex = sys_exec(vec![dsymutil, dest, "-o", staged_dsym], "");
+        let dex = sys_exec(vec![dsymutil, dest_arg, "-o", staged_dsym], "");
         let drc = nth(0, dex);
         let dout = nth(1, dex);
         let derr = nth(2, dex);
         xac_safe_unlink(staged_obj);
-        xac_rm_temp_dir(tmp_dir);
         if (!(drc == 0)) {
-            xac_rm_temp_dir(staged_dsym);
+            xac_rm_temp_dir(tmp_dir);
             xac_safe_unlink(dest);
             xac_emit_build_fail(opts, dout, derr, drc, "dsymutil failed", t0)
         } else if xac_try_stat(staged_dsym).is_none() {
-            xac_rm_temp_dir(staged_dsym);
+            xac_rm_temp_dir(tmp_dir);
             xac_safe_unlink(dest);
             xac_err_opts(opts, "compile", concat("dsymutil did not produce expected bundle: ", dsym_out), 1, t0)
         } else if al_truthy(&(xac_apple_symlink_p(dsym_out))) {
-            xac_rm_temp_dir(staged_dsym);
+            xac_rm_temp_dir(tmp_dir);
             xac_safe_unlink(dest);
             xac_err_opts(opts, "compile", concat("refusing symlinked dSYM output: ", dsym_out), 1, t0)
         } else {
             if (!xac_try_lstat(dsym_out).is_none()) {
                 xac_rm_temp_dir(dsym_out);
             }
-            if (!(al_truthy(&(sys_rename(staged_dsym, dsym_out))))) {
-                xac_rm_temp_dir(staged_dsym);
+            let pub_ok = sys_rename(staged_dsym, dsym_out);
+            xac_rm_temp_dir(tmp_dir);
+            if (!al_truthy(&(pub_ok))) {
                 xac_safe_unlink(dest);
                 xac_err_opts(opts, "compile", concat("could not publish dSYM bundle: ", dsym_out), 1, t0)
             } else {

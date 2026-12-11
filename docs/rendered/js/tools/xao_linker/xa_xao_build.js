@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 201 fns, 0 structs | 68 effectful]
+// [Alien pure view (js) | 200 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3899,37 +3899,30 @@ function xalCoffX64ValidP(bs) {
   }
 }
 
-/** Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator. */
+/** Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name within `strtab-end`). */
 // local
-/** @param {string} bs @param {bigint} i @param {bigint} lim @returns {bigint} */
-function xalCoffNulEnd(bs, i, lim) {
-  if (((i >= lim) || (al_at(bs, i) === 0n))) {
-    return i;
-  } else {
-    return xalCoffNulEnd(bs, al_wrap((i + 1n)), lim);
-  }
-}
-
-/** Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name). */
-// local
-/** @param {string} bs @param {bigint} pos @param {bigint} strtabOff @param {bigint} n @returns {string} */
-function xalCoffSymName(bs, pos, strtabOff, n) {
+/** @param {string} bs @param {bigint} pos @param {bigint} strtabOff @param {bigint} strtabEnd @returns {string} */
+function xalCoffSymName(bs, pos, strtabOff, strtabEnd) {
   if ((xalU32Le(bs, pos) === 0n)) {
-    const soff = al_wrap((strtabOff + xalU32Le(bs, al_wrap((pos + 4n)))));
-    if (((soff < strtabOff) || (soff >= n))) {
+    const rel = xalU32Le(bs, al_wrap((pos + 4n)));
+    const soff = al_wrap((strtabOff + rel));
+    if (((rel < 4n) || (soff >= strtabEnd))) {
       return "";
     } else {
-      return al_sub(bs, soff, xalCoffNulEnd(bs, soff, n));
+      const nul = bytesFindByteIn(bs, soff, strtabEnd, 0n);
+      return al_sub(bs, soff, ((nul >= soff) ? nul : strtabEnd));
     }
   } else {
-    return al_sub(bs, pos, xalCoffNulEnd(bs, pos, al_wrap((pos + 8n))));
+    const lim = al_wrap((pos + 8n));
+    const nul = bytesFindByteIn(bs, pos, lim, 0n);
+    return al_sub(bs, pos, ((nul >= pos) ? nul : lim));
   }
 }
 
 /** Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`. */
 // local
-/** @param {string} bs @param {bigint} symOff @param {bigint} nsyms @param {bigint} strtabOff @param {bigint} n @param {bigint} idx @param {XalStrlist} acc @returns {XalStrlist} */
-function xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, n, idx, acc) {
+/** @param {string} bs @param {bigint} symOff @param {bigint} nsyms @param {bigint} strtabOff @param {bigint} strtabEnd @param {bigint} idx @param {XalStrlist} acc @returns {XalStrlist} */
+function xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, strtabEnd, idx, acc) {
   if ((idx >= nsyms)) {
     return reverse(acc);
   } else {
@@ -3939,10 +3932,10 @@ function xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, n, idx, acc) {
     const naux = al_at(bs, al_wrap((pos + 17n)));
     const nextIdx = al_wrap((idx + al_wrap((1n + naux))));
     if (((sec > 0n) && (sec < 32768n) && (sclass === 2n))) {
-      const nm = xalCoffSymName(bs, pos, strtabOff, n);
-      return xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, n, nextIdx, ((al_len(nm) > 0n) ? cons(nm, acc) : acc));
+      const nm = xalCoffSymName(bs, pos, strtabOff, strtabEnd);
+      return xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, strtabEnd, nextIdx, ((al_len(nm) > 0n) ? cons(nm, acc) : acc));
     } else {
-      return xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, n, nextIdx, acc);
+      return xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, strtabEnd, nextIdx, acc);
     }
   }
 }
@@ -3998,9 +3991,22 @@ function xalCoffLibPack(memberName, objBytes) {
   const symOff = xalU32Le(objBytes, 8n);
   const nsyms = xalU32Le(objBytes, 12n);
   const strtabOff = al_wrap((symOff + al_wrap((nsyms * 18n))));
+  const strtabSz = ((al_wrap((strtabOff + 4n)) <= n) ? xalU32Le(objBytes, strtabOff) : 0n);
+  const strtabEnd = (
+    (strtabSz < 4n)
+      ? strtabOff
+      : (() => {
+        const e = al_wrap((strtabOff + strtabSz));
+        if ((e < n)) {
+          return e;
+        } else {
+          return n;
+        }
+      })()
+  );
   const syms = (
     ((symOff > 0n) && (nsyms > 0n))
-      ? xalCoffExtSymsLoop(objBytes, symOff, nsyms, strtabOff, n, 0n, null)
+      ? xalCoffExtSymsLoop(objBytes, symOff, nsyms, strtabOff, strtabEnd, 0n, null)
       : null
   );
   const cnt = xalListLen(syms);

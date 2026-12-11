@@ -5165,6 +5165,19 @@ private fun xaAirRtW1dSimdPart07(): Any? {
                     listOf("if", listOf("==", "pa", "pb"), listOf("ret", 1L)),
                     listOf(
                         "if",
+                        listOf(
+                            "and",
+                            listOf(">=", "n", 64L),
+                            listOf(
+                                "!=",
+                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_avx2_fma")), 0L),
+                                0L
+                            )
+                        ),
+                        listOf("tailcall", "rt_w1x_eq_bytes_avx", "pa", "pb", "n")
+                    ),
+                    listOf(
+                        "if",
                         listOf(">=", "n", 16L),
                         listOf(
                             "let",

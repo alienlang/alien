@@ -3211,11 +3211,7 @@ struct QEp;
       if (st == int64_t{0}) {
         return open_failed(c_ex, ku2);
       } else if (al_truthy(reserved_set(nullptr, qtx::kuopenres_b0(res)))) {
-        if (st == int64_t{2}) {
-          return fail(c_ex, int64_t{10}, "reserved header bits set");
-        } else {
-          return c_ex;
-        }
+        return fail(c_ex, int64_t{10}, "reserved header bits set");
       } else if (quic_pn_window_dup(sp2.rx_ranges, sp2.rx_floor, qtx::kuopenres_pn(res))) {
         return c_ex;
       } else {
@@ -3226,7 +3222,7 @@ struct QEp;
         );
         const auto fs = quic_decode_frames(up.payload);
         if (al_list_empty(fs)) {
-          return c_ex;
+          return fail(c_ex, int64_t{7}, "frame encoding error");
         } else {
           const auto c0 = commit_1rtt_ku(c_ex, sp2, rx, res, st, ku2, now);
           const auto sp2b = c0.sp2;

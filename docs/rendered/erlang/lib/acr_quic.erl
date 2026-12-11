@@ -2110,10 +2110,7 @@ on_mig_dgram(C, D, Ip, Port, Now) ->
                     case (St =:= 0) of
                         true -> open_failed(CEx, Ku2);
                         false -> case al_truthy(reserved_set(nil, acr_quic_tx:kuopenres_b0(Res))) of
-                            true -> case (St =:= 2) of
-                                true -> fail(CEx, 10, "reserved header bits set");
-                                false -> CEx
-                            end;
+                            true -> fail(CEx, 10, "reserved header bits set");
                             false -> case al_truthy(quic_pn_window_dup(qspace_rx_ranges(Sp2), qspace_rx_floor(Sp2), acr_quic_tx:kuopenres_pn(Res))) of
                                 true -> CEx;
                                 false -> Up = make_qpacket(
@@ -2123,7 +2120,7 @@ on_mig_dgram(C, D, Ip, Port, Now) ->
                                 ),
                                 Fs = quic_decode_frames(qpacket_payload(Up)),
                                 case (Fs =:= nil orelse Fs =:= []) of
-                                    true -> CEx;
+                                    true -> fail(CEx, 7, "frame encoding error");
                                     false ->
                                         C0 = commit_1rtt_ku(CEx, Sp2, Rx, Res, St, Ku2, Now),
                                         Sp2b = qconn_sp2(C0),

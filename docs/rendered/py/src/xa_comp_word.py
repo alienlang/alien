@@ -1671,7 +1671,6 @@ def xa_air_h2l_word_fix_check(ty, raw, sh, sblk, src, st):
 # reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 # 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
 def xa_air_h2l_emit_str_word(s_op, idx_op, is_i64_idx, known_str, known_fix_idx, const_k, ty, rtn, dst, st):
-    src = xa_air_h2l_st_src(st)
     has_const_k = al_bool((not (const_k is None)))
     span = xa_air_h2l_word_span(ty)
     mem = xa_air_h2l_word_mem(ty)
@@ -1680,63 +1679,96 @@ def xa_air_h2l_emit_str_word(s_op, idx_op, is_i64_idx, known_str, known_fix_idx,
         if al_truthy(is_i64_idx)
         else (known_fix_idx if al_truthy(known_fix_idx) else has_const_k)
     )
-    brg = xa_air_h2l_fresh_blk(st)
-    brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg))
-    st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, head(brg), src, tail(brt))
-    uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4)
-    lr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.load",
-        [[sym("imm-type"), "i64"], s_op, [sym("imm-i"), 6]],
-        tail(uir)
-    )
-    cr = xa_air_h2l_word_bounds_tr(head(uir), head(lr), span, (al_bool(al_num_eq(span, 1)) and al_bool((not al_truthy(has_const_k)))), head(brt), src, tail(lr))
-    st5 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    xa_air_h2l_word_guard_trap((idx_known if al_truthy(known_str) else None), head(brg), s_op, idx_op, is_i64_idx, rtn, src, __th_2)
-            )(xa_air_h2l_finish_local_trap_blk("bounds", head(brt), src, __th_1))
-    )(tail(tail(cr)))
-    st6 = xa_air_h2l_open_blk(
-        head(cr),
-        (None if (nth(1, cr) is None) else [[nth(1, cr), "i64", None]]),
-        None,
-        st5
-    )
-    ui_op = (head(uir) if (nth(1, cr) is None) else [sym("var"), nth(1, cr)])
-    b8r = (
-        xa_air_h2l_emit_fresh(
-            head(mem),
-            "l.load",
-            [[sym("imm-type"), head(mem)], s_op, [sym("imm-i"), (tail(mem) + const_k)]],
-            st6
-        )
-        if al_truthy(has_const_k)
-        else xa_air_h2l_emit_fresh(
-            head(mem),
-            "l.loadx",
-            [[sym("imm-type"), head(mem)], s_op, ui_op, [sym("imm-i"), 1], [sym("imm-i"), tail(mem)]],
-            st6
-        )
-    )
-    zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r))
-    if (al_truthy(xa_str_in(ty, "i64s", "u64")) and
-        al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(tail(zr))))):
-        return xa_word_u64_put_map(dst, head(zr), al_equal(ty, "i64s"), tail(zr))
-    else:
-        shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3]], tail(zr))
-        if al_truthy(xa_str_in(ty, "i64s", "u64")):
-            return xa_air_h2l_word_emit_wide(ty, head(zr), head(shr), s_op, idx_op, is_i64_idx, rtn, dst, src, tail(shr))
-        else:
-            return xa_air_h2l_emit_dst(
-                dst,
-                "val",
-                "l.fix.word",
-                [[sym("var"), head(shr)]],
-                [["tag0", True]],
-                tail(shr)
+    if (al_num_eq(span, 1) and
+        al_truthy(known_str) and
+        al_truthy(idx_known) and
+        (not al_truthy(is_i64_idx)) and
+        al_truthy(xa_air_h2l_vs_inb_p(dst, st))):
+        uir = xa_air_h2l_word_raw_idx(idx_op, None, const_k, st)
+        b8r = (
+            xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.load",
+                [[sym("imm-type"), head(mem)], s_op, [sym("imm-i"), (tail(mem) + const_k)]],
+                tail(uir)
             )
+            if al_truthy(has_const_k)
+            else xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.loadx",
+                [[sym("imm-type"), head(mem)], s_op, head(uir), [sym("imm-i"), 1], [sym("imm-i"), tail(mem)]],
+                tail(uir)
+            )
+        )
+        zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r))
+        shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3]], tail(zr))
+        return xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "l.fix.word",
+            [[sym("var"), head(shr)]],
+            [["tag0", True]],
+            tail(shr)
+        )
+    else:
+        src = xa_air_h2l_st_src(st)
+        brg = xa_air_h2l_fresh_blk(st)
+        brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg))
+        st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, head(brg), src, tail(brt))
+        uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4)
+        lr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.load",
+            [[sym("imm-type"), "i64"], s_op, [sym("imm-i"), 6]],
+            tail(uir)
+        )
+        cr = xa_air_h2l_word_bounds_tr(head(uir), head(lr), span, (al_bool(al_num_eq(span, 1)) and al_bool((not al_truthy(has_const_k)))), head(brt), src, tail(lr))
+        st5 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_air_h2l_word_guard_trap((idx_known if al_truthy(known_str) else None), head(brg), s_op, idx_op, is_i64_idx, rtn, src, __th_2)
+                )(xa_air_h2l_finish_local_trap_blk("bounds", head(brt), src, __th_1))
+        )(tail(tail(cr)))
+        st6 = xa_air_h2l_open_blk(
+            head(cr),
+            (None if (nth(1, cr) is None) else [[nth(1, cr), "i64", None]]),
+            None,
+            st5
+        )
+        ui_op = (head(uir) if (nth(1, cr) is None) else [sym("var"), nth(1, cr)])
+        b8r = (
+            xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.load",
+                [[sym("imm-type"), head(mem)], s_op, [sym("imm-i"), (tail(mem) + const_k)]],
+                st6
+            )
+            if al_truthy(has_const_k)
+            else xa_air_h2l_emit_fresh(
+                head(mem),
+                "l.loadx",
+                [[sym("imm-type"), head(mem)], s_op, ui_op, [sym("imm-i"), 1], [sym("imm-i"), tail(mem)]],
+                st6
+            )
+        )
+        zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r))
+        if (al_truthy(xa_str_in(ty, "i64s", "u64")) and
+            al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(tail(zr))))):
+            return xa_word_u64_put_map(dst, head(zr), al_equal(ty, "i64s"), tail(zr))
+        else:
+            shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3]], tail(zr))
+            if al_truthy(xa_str_in(ty, "i64s", "u64")):
+                return xa_air_h2l_word_emit_wide(ty, head(zr), head(shr), s_op, idx_op, is_i64_idx, rtn, dst, src, tail(shr))
+            else:
+                return xa_air_h2l_emit_dst(
+                    dst,
+                    "val",
+                    "l.fix.word",
+                    [[sym("var"), head(shr)]],
+                    [["tag0", True]],
+                    tail(shr)
+                )
 
 # Tags the 64-bit word `raw` (tagged shift `sh`) into `dst` when it fits a fixnum (xa-air-h2l-word-fix-check); any
 # other word joins from a cold `rtn` call on the original operands, which returns the exact BigInt.
@@ -2517,13 +2549,13 @@ def xa_air_h2l_word_emit_u8set(width, args, known_v, known_i, known_x, const_k, 
                         (
                             lambda sb1:
                                 (
-                                    lambda lst:
+                                    lambda lim:
                                         cons(
                                             [sym("var"), head(ui)],
-                                            xa_air_h2l_word_guard("l.ult", [[sym("var"), head(lst)], [sym("var"), head(lenr)]], fail, src, tail(lst))
+                                            xa_air_h2l_word_guard("l.ult", [[sym("var"), head(ui)], [sym("var"), head(lim)]], fail, src, tail(lim))
                                         )
-                                )(xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(ui)], [sym("imm-i"), (width - 1)]], sb1))
-                        )(xa_air_h2l_word_guard("l.ult", [[sym("var"), head(ui)], [sym("var"), head(lenr)]], fail, src, tail(ui)))
+                                )(xa_air_h2l_emit_fresh("i64", "l.sub", [[sym("var"), head(lenr)], [sym("imm-i"), (width - 1)]], sb1))
+                        )(xa_air_h2l_word_guard("l.ule", [[sym("imm-i"), (width - 1)], [sym("var"), head(lenr)]], fail, src, tail(ui)))
                 )(xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(iw)], [sym("imm-i"), 3]], tail(iw)))
         )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [idx], tail(lenr)))
     )
@@ -4563,7 +4595,7 @@ def xa_word_l_sr_umulh_step(insts: list[Any], i: int, n: int, valtbl, blocks, ta
 
 # Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 # params without facts), or nil if non-trivial.
-def xa_word_l_sc_resolve_param(pname, pty, pfacts, vfacts, edges, j, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, subst):
+def xa_word_l_sc_resolve_param(pname, pty, pfacts, vfacts, edges, j, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, mut_m, subst):
     if (al_truthy(xa_air_opt_l_sc_protected_fact_p(pfacts)) or
         al_truthy(xa_air_opt_l_sc_protected_fact_p(vfacts))):
         return None
@@ -4582,7 +4614,7 @@ def xa_word_l_sc_resolve_param(pname, pty, pfacts, vfacts, edges, j, bp_set, b_r
                 al_truthy(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve))) and
                 (not al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "unique"))) and
                 (not al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "young"))) and
-                (not al_truthy(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks)))):
+                al_truthy(xa_air_opt_l_sc_imm_ok_p(pname, root_nm, ve, valtbl, orig_blocks, mut_m))):
                 return root_op
             elif (pairp(root_op) and
                 al_eq(head(root_op), sym("imm-i")) and
