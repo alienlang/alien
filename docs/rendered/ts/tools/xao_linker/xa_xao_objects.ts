@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 245 fns, 0 structs | 37 effectful]
-// effects: sys-exec=6, spawn=1
+// [Alien pure view (ts) | 252 fns, 0 structs | 41 effectful]
+// effects: sys-exec=9, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3625,9 +3625,42 @@ function xalMachoIdxField(idxs: readonly bigint[], fvec: readonly unknown[], slo
   }
 }
 
+/** Push repeated `flag val` pairs onto `acc` in original list order. */
+// local
+function xalDbgPushKvLoop(flag: string, xs: XalStrList, acc: XalStrList): XalStrList {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xalDbgPushKvLoop(flag, tail(xs), cons(head(xs), cons(flag, acc)));
+  }
+}
+
+/** Push repeated `--debug-map OLD=NEW` pairs onto `acc` preserving exact CLI order. */
+// local
+function xalDbgPushMapLoop(ps: readonly XalStrPair[], acc: XalStrList): XalStrList {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    return xalDbgPushMapLoop(tail(ps), cons((head(p) + "=" + tail(p)), cons("--debug-map", acc)));
+  }
+}
+
+/** Build `xa-compile-air-obj-cli` `-g` flags (`--debug-comp-dir`, `--debug-src`, `--debug-map`), or nil when `-g` is off. */
+export function xalDbgObjCliFlags(tcMode: string, cwd: string, dbgSrcs: XalStrList): XalStrList {
+  if ((!al_truthy(xalDbgModeP(tcMode)))) {
+    return null;
+  } else {
+    const pmaps = xalDbgExtractMaps(tcMode, 0n, null);
+    const sFlags = xalDbgPushKvLoop("--debug-src", dbgSrcs, null);
+    const mFlags = xalDbgPushMapLoop(pmaps, null);
+    return append(["--debug-comp-dir", cwd], append(sFlags, mFlags));
+  }
+}
+
 /** Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags. */
 // local
-function xalMachoObjArgv(compBin: string, tcMode: string, inFlag: string, inVal: string, outObj: string): XalStrList {
+function xalMachoObjArgv(compBin: string, tcMode: string, inFlag: string, inVal: string, outObj: string, cwd: string, dbgSrcs: XalStrList): XalStrList {
   const b0 = [
     compBin,
     "--call",
@@ -3646,7 +3679,9 @@ function xalMachoObjArgv(compBin: string, tcMode: string, inFlag: string, inVal:
   const dp = xalA64DpDdFlag(tcMode);
   const b5 = (al_truthy(lse) ? append(b4, [lse]) : b4);
   const b6 = (al_truthy(dp) ? append(b5, [dp]) : b5);
-  return append(b6, [inFlag, inVal]);
+  const dflags = xalDbgObjCliFlags(tcMode, cwd, dbgSrcs);
+  const b7 = (al_truthy(dflags) ? append(b6, dflags) : b6);
+  return append(b7, [inFlag, inVal]);
 }
 
 /** Join manifest file paths with trailing newlines for temporary ordered compilation manifests. */
@@ -3682,7 +3717,7 @@ function xalMachoExeOutPath(outPath: string): string {
 
 /** Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command. */
 // local
-function xalMachoLinkPlanJson(outPath: string, objPath: string, parseHits: bigint, parseMisses: bigint, objHit: boolean): string {
+function xalMachoLinkPlanJson(outPath: string, objPath: string, parseHits: bigint, parseMisses: bigint, objHit: boolean, dbgP: boolean): string {
   const exeOut = xalMachoExeOutPath(outPath);
   const cmd = ["clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", exeOut];
   return bytesConcat(
@@ -3709,6 +3744,9 @@ function xalMachoLinkPlanJson(outPath: string, objPath: string, parseHits: bigin
       ",\n",
       "  \"obj_hit\": ",
       (al_truthy(objHit) ? "true" : "false"),
+      ",\n",
+      "  \"debug\": ",
+      (al_truthy(dbgP) ? "true" : "false"),
       "\n",
       "}\n"
     ]
@@ -3784,7 +3822,21 @@ function xalMachoStageSrcs(idxs: readonly bigint[], fvec: readonly unknown[], sr
 /** @caps (!io !fs !exec !try) */
 function xalMachoEnsureObj(topoIdxs: readonly bigint[], fvec: readonly unknown[], orderedHashes: XalStrList, srcMap: unknown, compiler: readonly unknown[], tcMode: string, cacheDir: string): unknown {
   const compKey = al_at(compiler, 1n);
-  const okey = xalHash16Multi(cons("macho-obj-v2", cons(compKey, cons("aarch64-apple-darwin", cons(tcMode, orderedHashes)))));
+  const dbgP = xalDbgModeP(tcMode);
+  const cwd = (al_truthy(dbgP) ? xalDbgCwd() : "");
+  const absPaths = (al_truthy(dbgP) ? xalDbgAbsPaths(cwd, xalMachoIdxField(topoIdxs, fvec, 1n, null), null) : null);
+  const dbgSrcs = (al_truthy(dbgP) ? reverse(absPaths) : null);
+  const okey = (
+    al_truthy(dbgP)
+      ? xalHash16Multi(cons(
+        "macho-obj-dbg-v1",
+        cons(
+          compKey,
+          cons("aarch64-apple-darwin", cons(tcMode, cons(cwd, append(absPaths, orderedHashes))))
+        )
+      ))
+      : xalHash16Multi(cons("macho-obj-v2", cons(compKey, cons("aarch64-apple-darwin", cons(tcMode, orderedHashes)))))
+  );
   const objPath = xalPathJoin(cacheDir, ("macho_" + okey + ".o"));
   const shaPath = xalPathJoin(cacheDir, ("macho_" + okey + ".sha256"));
   const cObj = xalReadInput(objPath);
@@ -3830,7 +3882,7 @@ function xalMachoEnsureObj(topoIdxs: readonly bigint[], fvec: readonly unknown[]
               ? bytesWriteFile(bytesConcat(xalMachoManLines(stagedPaths, null)), tmpMan, 384n)
               : null
           );
-          const argv = xalMachoObjArgv(compBin, tcMode, (al_truthy(tmpMan) ? "--aln-manifest" : "--file"), (al_truthy(tmpMan) ? tmpMan : head(stagedPaths)), tmpObj);
+          const argv = xalMachoObjArgv(compBin, tcMode, (al_truthy(tmpMan) ? "--aln-manifest" : "--file"), (al_truthy(tmpMan) ? tmpMan : head(stagedPaths)), tmpObj, cwd, dbgSrcs);
           const ex = sysExec(argv, "");
           if (al_truthy(tmpMan)) {
             sysUnlink(tmpMan);
@@ -3988,6 +4040,159 @@ function xalMachoPublishPair(outPath: string, arBytes: string, planP: string, pl
   }
 }
 
+/** True when `p` is an absolute path to a regular executable file accessible via `sys-stat`. */
+// local
+/** @caps (!fs-ro !try) */
+function xalDarwinExecFileP(p: string): boolean {
+  return (
+    stringp(p)
+      ? (
+        (al_len(p) > 0n)
+          ? (
+            (al_at(p, 0n) === 47n)
+              ? (() => {
+                const st = xalStatQuiet(p);
+                return (
+                  pairp(st) &&
+                  (al_bool(((nth(2n, st) & 61440n) === 32768n)) && al_bool((!((nth(2n, st) & 73n) === 0n))))
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Locate `dsymutil` via absolute executable `$DSYMUTIL`, `/usr/bin/dsymutil`, `/opt/llvm/bin/dsymutil`, or `PATH`, returning `""` if absent. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xalDarwinFindDsymutil(): string {
+  const ev = xalGetenv("DSYMUTIL");
+  if ((stringp(ev) && al_truthy(xalDarwinExecFileP(ev)))) {
+    return ev;
+  } else if (al_truthy(xalDarwinExecFileP("/usr/bin/dsymutil"))) {
+    return "/usr/bin/dsymutil";
+  } else if (al_truthy(xalDarwinExecFileP("/opt/llvm/bin/dsymutil"))) {
+    return "/opt/llvm/bin/dsymutil";
+  } else {
+    const r = sysExec(["/bin/sh", "-c", "command -v dsymutil 2>/dev/null || true"], "");
+    const o0 = ((head(r) === 0n) ? head(tail(r)) : "");
+    const n = al_len(o0);
+    const o = (((n > 1n) && (al_at(o0, al_wrap((n - 1n))) === 10n)) ? al_sub(o0, 0n, al_wrap((n - 1n))) : o0);
+    if (al_truthy(xalDarwinExecFileP(o))) {
+      return o;
+    } else {
+      return "";
+    }
+  }
+}
+
+/** Run `dsymutil` inside the private staging dir, verify success, then publish `<out>` and `<out>.dSYM` safely. */
+// local
+/** @caps (!fs !exec !try) */
+function xalDarwinFinishDsym(dsymutil: string, stagedExe: string, stagedDsym: string, stagedObj: string, outDst: string): unknown {
+  const dsymDst = (outDst + ".dSYM");
+  const dx = sysExec([dsymutil, "-o", stagedDsym, stagedExe], "");
+  xaTry(
+    (() => {
+      return sysUnlink(stagedObj);
+    })
+  );
+  if ((!(head(dx) === 0n))) {
+    return ("dsymutil failed: " + nth(2n, dx) + head(tail(dx)));
+  } else if ((xalStatQuiet(stagedDsym) === null)) {
+    return ("dsymutil did not produce expected bundle: " + dsymDst);
+  } else if (al_truthy(xalLstatSymlinkP(outDst))) {
+    return ("Refusing symlinked Darwin output: " + outDst);
+  } else if (al_truthy((() => {
+    const ost = xalLstatOrErr(outDst);
+    return (pairp(ost) ? nth(3n, ost) : null);
+  })())) {
+    return ("Darwin output is a directory: " + outDst);
+  } else if (al_truthy(xalLstatSymlinkP(dsymDst))) {
+    return ("Refusing symlinked dSYM output: " + dsymDst);
+  } else {
+    if (pairp(xalLstatOrErr(dsymDst))) {
+      xalRmTempDir(dsymDst);
+    }
+    if ((!(al_truthy(sysRename(stagedDsym, dsymDst))))) {
+      return ("Cannot publish dSYM bundle: " + dsymDst);
+    } else if ((!(al_truthy(sysRename(stagedExe, outDst))))) {
+      xalRmTempDir(dsymDst);
+      return ("Cannot publish Darwin executable: " + outDst);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Link a cached `-g` Mach-O arm64 `.o` on macOS inside a private `mkdtemp` staging dir and publish `<out>` + `<out>.dSYM`. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xalDarwinLinkDbg(outPath: string, objBytes: string, stageInfo: unknown): unknown {
+  const dsymOut = (outPath + ".dSYM");
+  const base = xalPathBasename(outPath);
+  const dsymutil = xalDarwinFindDsymutil();
+  if ((al_equal(base, "") || al_equal(base, ".") || al_equal(base, ".."))) {
+    return ("Invalid Darwin output path: " + outPath);
+  } else if (al_truthy(xalLstatSymlinkP(outPath))) {
+    return ("Refusing symlinked Darwin output: " + outPath);
+  } else if (al_truthy(xalLstatSymlinkP(dsymOut))) {
+    return ("Refusing symlinked dSYM output: " + dsymOut);
+  } else if (al_equal(dsymutil, "")) {
+    return "-g direct Darwin linking requires 'dsymutil' to generate <out>.dSYM (install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)";
+  } else {
+    const haveStage = (al_truthy(stageInfo) ? al_eq(al_at(stageInfo, 0n), sym("stage")) : null);
+    const stRes = (
+      al_truthy(haveStage)
+        ? cons(al_at(stageInfo, 1n), null)
+        : (() => {
+          const [d, e] = xalOutputStaging(outPath);
+          return cons(d, e);
+        })()
+    );
+    const staging = head(stRes);
+    const serr = tail(stRes);
+    if (al_truthy(serr)) {
+      return serr;
+    } else {
+      const odir = xalPathDirname(staging);
+      const ts = al_str(sysTimeNs());
+      const stagedObj = xalPathJoin(staging, (".tmp_mobj_" + ts + ".o"));
+      const stagedExe = xalPathJoin(staging, base);
+      const stagedDsym = xalPathJoin(staging, (base + ".dSYM"));
+      const outDst = xalPathJoin(odir, base);
+      const wObj = xaTry(
+        (() => {
+          return bytesWriteFile(objBytes, stagedObj, 384n);
+        })
+      );
+      const err = (
+        (!(al_eq(al_at(wObj, 0n), sym("ok")) && al_truthy(al_at(wObj, 1n))))
+          ? ("Cannot stage Mach-O -g object for Darwin link: " + stagedObj)
+          : (() => {
+            const lx = sysExec(["clang", "-arch", "arm64", "-Wl,-dead_strip", stagedObj, "-o", stagedExe], "");
+            if ((!(head(lx) === 0n))) {
+              return ("clang arm64 link failed: " + nth(2n, lx) + head(tail(lx)));
+            } else {
+              return xalDarwinFinishDsym(dsymutil, stagedExe, stagedDsym, stagedObj, outDst);
+            }
+          })()
+      );
+      if (al_truthy(err)) {
+        xalRmTempDir(staging);
+      } else if (al_truthy(haveStage)) {
+        null;
+      } else {
+        xalRmEmptyStage(staging);
+      }
+      return err;
+    }
+  }
+}
+
 /**
  * Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
  * Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
@@ -4003,6 +4208,7 @@ export function xalBuildMachoManifest(manifestPath: string, outPath: string, com
   const stageInfo = al_vec_get_or(compiler, 8n, null);
   const preUpaths = al_vec_get_or(compiler, 9n, null);
   const tcMode = al_vec_get_or(compiler, 10n, "");
+  const dbgP = xalDbgModeP(tcMode);
   const acrM = xalAcrModeOf(tcMode);
   const tScan0 = sysTimeNs();
   if ((!(al_equal(acrM, "")))) {
@@ -4046,22 +4252,18 @@ export function xalBuildMachoManifest(manifestPath: string, outPath: string, com
           } else {
             const compNs = al_wrap((sysTimeNs() - tComp0));
             const tLnk0 = sysTimeNs();
-            const linkErr = (
-              al_truthy(useDarwinLd)
-                ? (() => {
-                  const lx = sysExec(["clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath], "");
-                  if ((head(lx) === 0n)) {
-                    return null;
-                  } else {
-                    return ("clang arm64 link failed: " + nth(2n, lx));
-                  }
-                })()
-                : (() => {
-                  const arBytes = xalBsdArPack("app.o", objBytes);
-                  const planJson = xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit);
-                  return xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo);
-                })()
-            );
+            const linkErr = ((al_truthy(useDarwinLd) && al_truthy(dbgP)) ? xalDarwinLinkDbg(outPath, objBytes, stageInfo) : (al_truthy(useDarwinLd) ? (() => {
+              const lx = sysExec(["clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath], "");
+              if ((head(lx) === 0n)) {
+                return null;
+              } else {
+                return ("clang arm64 link failed: " + nth(2n, lx));
+              }
+            })() : (() => {
+              const arBytes = xalBsdArPack("app.o", objBytes);
+              const planJson = xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit, dbgP);
+              return xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo);
+            })()));
             if (al_truthy(linkErr)) {
               return xalFailStaged(stageInfo, linkErr);
             } else {
