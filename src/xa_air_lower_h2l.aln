@@ -2378,6 +2378,36 @@
 (def xa-air-wproof-sl-keys (sl (m !map)) -> !map
   (if (null sl) m (xa-air-wproof-sl-keys (cdr sl) (put m (car (car sl)) t))))
 
+;; Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
+(def- xa-air-wproof-tw-extra-shape (ks tw sfs-m (acc !map)) -> !map
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xa-air-wproof-tw-extra-shape (cdr ks) tw sfs-m
+        (if (and (not (has sfs-m k)) (xa-air-wproof-any-shape-p (get tw k))) (put acc k t) acc)))))
+
+;; Append site lists for finalized callers in `fns` not yet in `sl-m` that witness a shape fact for a W3 non-`sfs-m` twin in `tsh`.
+(def- xa-air-wproof-sl-add-sh-loop (fns fm nm tsh sl-m acc)
+  (if (null fns)
+    acc
+    (let* ((fn (car fns))
+           (k (xa-air-fn-name fn)))
+      (if (has sl-m k)
+        (xa-air-wproof-sl-add-sh-loop (cdr fns) fm nm tsh sl-m acc)
+        (let* ((blks (xa-air-fn-blocks fn))
+               (role (xa-air-wproof-role-blks blks 0 (vec-len blks) fm tsh t 0)))
+          (xa-air-wproof-sl-add-sh-loop (cdr fns) fm nm tsh sl-m
+            (if (and (not (fx= (fxand role 4) 0)) (not (fx= (fxand role 8) 0)))
+              (cons (cons k (xa-air-wproof-fn-sites fn fm nm)) acc)
+              acc)))))))
+
+;; Extend `sl` with any non-`wcs` shape-witness callers of W3 twins that gained a `shape` entry fact without being in `sfs-m`.
+(def xa-air-wproof-sl-add-extra-shape (fns fm nm tw sfs-m sl)
+  (let ((tsh (xa-air-wproof-tw-extra-shape (map-keys tw) tw sfs-m (map))))
+    (if (fx= (map-len tsh) 0)
+      sl
+      (xa-air-wproof-sl-add-sh-loop fns fm nm tsh (xa-air-wproof-sl-keys sl (map)) sl))))
+
 ;; True when SSA name `nm` starts with `"l_"` (may collide with H2L fresh names).
 (def- xa-air-h2l-l-pfx-p (nm) -> bool
   (and (stringp nm) (fx>= (len nm) 2) (fx= (char-code-at nm 0) 108) (fx= (char-code-at nm 1) 95)))
