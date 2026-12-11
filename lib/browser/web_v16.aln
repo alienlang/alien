@@ -166,11 +166,11 @@
         (let* ((num (sub s 0 (fx- n 2))) (nn (len num)) (dot (find-b num 0 nn 46)))
           (cond
             ((or (fx= nn 0) (fx= (byte num 0) 45)) -1)
-            ((fx< dot 0) (let ((v (parse-sint num -1))) (if (fx< v 0) -1 (imax 1 (fx* v 1000)))))
+            ((fx< dot 0) (let ((v (parse-sint num -1))) (if (fx< v 0) -1 (imax 1 (fx* (imin v 1000000) 1000)))))
             (t (let* ((wh (if (fx= dot 0) 0 (parse-sint (sub num 0 dot) -1)))
                       (has-fd (and (fx< (fx+ dot 1) nn) (let ((b (byte num (fx+ dot 1)))) (and (fx>= b 48) (fx<= b 57)))))
                       (fr (if has-fd (parse-frac-3 num (fx+ dot 1) nn 100 0) 0)))
-                 (if (or (fx< wh 0) (and (fx= dot 0) (not has-fd))) -1 (imax 1 (fx+ (fx* wh 1000) fr)))))))
+                 (if (or (fx< wh 0) (and (fx= dot 0) (not has-fd))) -1 (imax 1 (fx+ (fx* (imin wh 1000000) 1000) fr)))))))
         -1)))
 
   (def- extract-minmax-min-px ((s str)) -> i64
@@ -183,7 +183,7 @@
   ;; Expand one grid track token into (kind . val) list: kind 0=fixed px, kind 1=milli-fr, kind 2=auto.
   ;; Rejects nested repeat() fail-closed; non-px minmax mins in auto-fit/auto-fill degrade to 1fr.
   (def- expand-track-toks ((ts (list str)) (avail i64) (gap i64) (acc (list (pair i64 i64))) (af bool) (in-rep bool)) -> (pair (list (pair i64 i64)) bool)
-    (if (null ts)
+    (if (or (null ts) (fx>= (len acc) 64))
       (cons (reverse acc) af)
       (let* ((t0 (bytes-ascii-downcase (trim (car ts)))) (n (len t0)))
         (if (and (fx> n 8) (equal (sub t0 0 7) "repeat(") (fx= (byte t0 (fx- n 1)) 41))
@@ -234,19 +234,19 @@
   (struct PlacedItem (c i64) (r i64) (cs i64) (rs i64) (ok bool))
   (struct ScrollDims (cw i64) (ch i64) (ctw i64) (cth i64))
 
-  (def- sum-tracks ((ts (list (pair i64 i64))) (fsum i64) (frsum i64) (acnt i64)) -> TrackSums
-    (if (null ts) (make-tracksums fsum frsum acnt)
+  (def- sum-tracks ((ts (list (pair i64 i64))) (rem i64) (fsum i64) (frsum i64) (acnt i64)) -> TrackSums
+    (if (or (null ts) (fx<= rem 0)) (make-tracksums fsum frsum acnt)
       (let ((k (car (car ts))) (v (cdr (car ts))))
         (cond
-          ((fx= k 0) (sum-tracks (cdr ts) (fx+ fsum v) frsum acnt))
-          ((fx= k 1) (sum-tracks (cdr ts) fsum (fx+ frsum v) acnt))
-          (t (sum-tracks (cdr ts) fsum frsum (fx+ acnt 1)))))))
+          ((fx= k 0) (sum-tracks (cdr ts) (fx- rem 1) (fx+ fsum v) frsum acnt))
+          ((fx= k 1) (sum-tracks (cdr ts) (fx- rem 1) fsum (fx+ frsum v) acnt))
+          (t (sum-tracks (cdr ts) (fx- rem 1) fsum frsum (fx+ acnt 1)))))))
 
   (def- resolve-track-sizes ((ts (list (pair i64 i64))) (avail i64) (gap i64)) -> (vec i64)
     (let* ((nt (imin (len ts) 64)))
       (if (fx<= nt 0) (vec (imax 1 avail))
         (let* ((gsum (fx* (imax 0 (fx- nt 1)) gap))
-               (sm (sum-tracks ts 0 0 0))
+               (sm (sum-tracks ts nt 0 0 0))
                (fsum (tracksums-fsum sm))
                (frsum (tracksums-frsum sm))
                (acnt (tracksums-acnt sm))
