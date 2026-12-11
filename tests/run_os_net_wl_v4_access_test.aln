@@ -450,6 +450,35 @@
 (def- has-flag-p ((args (list str)) (flag str)) -> bool
   (if (null args) nil (or (equal (car args) flag) (has-flag-p (cdr args) flag))))
 
+;; Verify zero-alloc self-contained AOSWL1 v2 buf encoder + wire validator parity & hostile rejections.
+(def- test-aoswl1-v2-buf-parity () -> bool !io
+  (let* ((ok t)
+         (pfo (wlp2/os-wl-demo-policy-v2-failover))
+         (ref (res/ok-val (wlp2/os-wl-policy-v2-encode pfo)))
+         (ref-uv (u8-vec-copy-str (u8-vec-make (len ref) 0) 0 ref))
+         ((out !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! pfo (u8-vec-make 528 0)))
+         (olen (u8-vec-u16-at out 510))
+         (v-ok (wlp2/os-wl-policy-v2-validate-wire-buf out olen))
+         ;; Hostile mutations: duplicate radio_id, ACC_MAX_ID overflow (byte 34=1), nonzero v2 reserved, prio inversion, truncated, tiny buf
+         (dup-rid (u8-vec-set-u32 (u8-vec-copy (u8-vec-make olen 0) 0 out 0 olen) 46 1))
+         (bad-acc (u8-vec-set (u8-vec-copy (u8-vec-make olen 0) 0 out 0 olen) 34 1))
+         (bad-rsv (u8-vec-set (u8-vec-copy (u8-vec-make olen 0) 0 out 0 olen) 209 240))
+         (bad-prio (u8-vec-set (u8-vec-copy (u8-vec-make olen 0) 0 out 0 olen) 215 25))
+         (bad-ext-p (wlp2/make-wlpolicyv2 (wlp2/wlpolicyv2-base pfo) 12 1 1 2 10 20 nil nil (wlp2/wlpolicyv2-wlan-exts pfo)))
+         (bad-ext-out (wlp2/os-wl-policy-v2-encode-buf! bad-ext-p (u8-vec-make 528 0)))
+         (tiny-out (wlp2/os-wl-policy-v2-encode-buf! pfo (u8-vec-make 0 0)))
+         (ok (chk (and (fx= olen (len ref)) (fx= v-ok olen)
+                       (u8-vec-eq-range out 0 ref-uv 0 olen)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf dup-rid olen) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf bad-acc olen) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf bad-rsv olen) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf bad-prio olen) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf out (fx- olen 1)) 0)
+                       (fx= (u8-vec-u16-at bad-ext-out 510) 0)
+                       (fx= (u8-vec-len tiny-out) 0))
+                  "AOSWL1 v2 self-contained buf encoder + validator matches immutable codec and rejects hostile mutations" ok)))
+    ok))
+
 ;; CLI entrypoint for Wave awl-v4-0 verification gate.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (sys-argv))
@@ -460,6 +489,7 @@
          (ok (and (test-v1-roundtrip-and-boot-parity) ok))
          (ok (and (test-aosn1-v7) ok))
          (ok (and (test-aoswl1-v2-and-joint-gate) ok))
+         (ok (and (test-aoswl1-v2-buf-parity) ok))
          (ok (if req-lean
                (and (test-lean-v4) ok)
                (progn (print "[SKIP] os_net_wl_v4_access Lean 4 proof check: pass --require-lean to enable") ok))))
