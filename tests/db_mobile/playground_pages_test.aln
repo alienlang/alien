@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/playground_pages_test.aln -- End-to-end test wrapper for the AlienDB Mobile Web Playground
 ;;; Builds and verifies the /db-mobile/ Pages bundle via examples/db_mobile/playground/publish_pages.aln,
-;;; then executes examples/db_mobile/playground/e2e_test.mjs under Node when available.
+;;; runs negative stray-file and symlink-refusal security checks, and executes e2e_test.mjs under Node.
 ;;; Prints [SKIP] and 0 when DB_MOBILE_NO_WASM=1; prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
@@ -37,7 +37,39 @@
       0
       (progn (print-err "[FAIL] playground_pages_test: Node E2E suite failed") 1))))
 
-;; CLI entrypoint: run publish_pages.aln + Node E2E suite in a clean temporary directory.
+;; Verify publish_pages.aln --check-only rejects a bundle containing any stray file.
+(def- test-rejects-stray-file ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((stray (sh/path-join wd "stray.txt"))
+         (_w (write-file stray "unexpected"))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (pub (sh/path-join root "examples/db_mobile/playground/publish_pages.aln"))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir pub "--check-only" "--out-dir" wd) ""))
+         (_u (sys-unlink stray)))
+    (if (not (fx= (at r 0) 0))
+      0
+      (progn (print-err "[FAIL] playground_pages_test: publish_pages failed to reject stray file") 1))))
+
+;; Verify build_playground.aln refuses a symlinked --out-dir without clobbering the target.
+(def- test-rejects-symlink-out ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((base (sh/mktemp-dir "dbm-pg-symtest"))
+         (victim-dir (sh/path-join base "victim"))
+         (victim-file (sh/path-join victim-dir "index.html"))
+         (sym-out (sh/path-join base "sym_out"))
+         (_m (sh/mkdir-p victim-dir))
+         (_w (write-file victim-file "KEEP_INTACT"))
+         (_ln (sh/exec-cmd (list "ln" "-s" victim-dir sym-out) ""))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (bld (sh/path-join root "examples/db_mobile/playground/build_playground.aln"))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir bld "--out-dir" sym-out) ""))
+         (after (read-file victim-file))
+         (_rm (sh/rm-rf base)))
+    (if (and (not (fx= (at r 0) 0)) (equal after "KEEP_INTACT"))
+      0
+      (progn (print-err "[FAIL] playground_pages_test: build_playground did not refuse symlinked out-dir") 1))))
+
+;; CLI entrypoint: run publish_pages.aln + Node E2E + security regression checks in temp dirs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
@@ -55,7 +87,9 @@
                   ((not (fx= rc1 0)) rc1)
                   ((null node)
                    (progn (print "[SKIP] playground_pages_test E2E: node not found") 0))
-                  (t (run-node-e2e root node wd)))))
+                  (t (run-node-e2e root node wd))))
+              (rc3 (if (fx= rc2 0) (test-rejects-stray-file root wd) rc2))
+              (rc4 (if (fx= rc3 0) (test-rejects-symlink-out root) rc3)))
          (sh/rm-rf wd)
-         (print rc2)
-         rc2)))))
+         (print rc4)
+         rc4)))))
