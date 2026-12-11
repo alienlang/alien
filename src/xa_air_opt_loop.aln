@@ -2932,7 +2932,7 @@
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-noattr m0) "loop-no-attr")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_pass" 'loop-header) 2) "loop-bce-shared-exit-cloned")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_pass" "l.ult") 1) "loop-bce-shared-exit-check-gone")
-            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_lsr" "l.mul") 1) "loop-lsr-mul-reduced")
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_lsr" "l.mul") 0) "loop-lsr-mul-reduced")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_lsr" 'loop-header) 1) "loop-lsr-no-unroll")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_sqr" "l.mul") 1) "loop-lsr-variant-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_unroll" 'loop-header) 5) "loop-unroll-4x")
