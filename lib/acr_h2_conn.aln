@@ -34,7 +34,7 @@
     srv-worker-assign srv-worker-cancel srv-worker-done srv-worker-down srv-worker-idle-exit srv-stop-workers
     srv-worker-verdict srv-small-job-p H2SrvMgrReply H2OutBuf h2outbuf-bytes h2outbuf-evs outbuf-new outbuf-push
     outbuf-defer outbuf-drop-bytes outbuf-wire outbuf-fits-p outbuf-full-p outbuf-idle-p
-    outbuf-data-limit H2RespHpCache resp-hpack-encode H2WSendInfo srv-send-resp)
+    outbuf-data-limit H2RespHpCache resp-hpack-encode H2WSendInfo srv-send-resp srv-note-open srv-on-rst)
   (import acr_net :as net)
   (import acr_h2_hpack)
 
@@ -161,7 +161,9 @@
     (rd-consumed i64)
     (workers (map (pid H2WorkerMsg) i64))
     (idle (list (pid H2WorkerMsg)))
-    (wsid (map i64 (pid H2WorkerMsg))))
+    (wsid (map i64 (pid H2WorkerMsg)))
+    (streams-opened i64)
+    (rst-recv i64))
 
   ;; Messages handled by the server manager / connection tracker actor.
   (data H2SrvMgrMsg
@@ -734,6 +736,25 @@
   ;; Clear any pending CONTINUATION accumulation.
   (def srv-clear-cont ((ss H2SrvState)) -> H2SrvState
     (h2srvstate-with-cont-es (h2srvstate-with-cont-chunks (h2srvstate-with-cont-sid ss 0) nil) nil))
+
+  ;; Record a newly opened client stream for CVE-2023-44487 rapid-reset rate accounting.
+  (def srv-note-open ((ss H2SrvState)) -> H2SrvState
+    (h2srvstate-with-streams-opened ss (fx+ (h2srvstate-streams-opened ss) 1)))
+
+  ;; Handle a client RST_STREAM on non-idle sid; terminate with GOAWAY(ENHANCE_YOUR_CALM) on rapid-reset floods
+  ;; (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
+  (def srv-on-rst ((ss H2SrvState) (sid i64)) -> (? H2SrvState) (!io !actors)
+    (let* ((rst1 (fx+ (h2srvstate-rst-recv ss) 1))
+           (lim (fx+ (fxshr (h2srvstate-streams-opened ss) 1) 1000)))
+      (if (fx> rst1 lim)
+        (srv-goaway-calm ss "rapid reset flood")
+        (progn
+          (send (h2srvstate-writer ss) (H2WCancelStream sid))
+          (srv-worker-cancel
+            (h2srvstate-with-rst-recv
+              (h2srvstate-with-active (srv-drop-stream ss sid) (active-clear (h2srvstate-active ss) sid 1))
+              rst1)
+            sid)))))
 
   ;; Handle a non-ACK SETTINGS frame from the client.
   (def srv-on-settings ((ss H2SrvState) (payload str)) -> (? H2SrvState) (!io !actors)
