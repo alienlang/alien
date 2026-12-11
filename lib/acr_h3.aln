@@ -28,6 +28,7 @@
   (import acr_quic :as q)
   (import acr_quic_wire :as qw)
   (import acr_h3_qpack :as qp)
+  (import http1_lex :as h1x)
   (import result :as res)
 
   ;; ==========================================================================
@@ -290,11 +291,19 @@
   (def- has-ws ((s str)) -> bool
     (or (fx>= (bytes-find-byte s 0 32) 0) (fx>= (bytes-find-byte s 0 9) 0)))
 
-  ;; True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+  ;; True when s is a well-formed RFC 9114 Section 4.3.1 :authority or host value (non-empty host[:port]).
   (def- authority-ok ((s str)) -> bool
-    (and (fx> (len s) 0) (not (has-ws s))
-         (fx< (bytes-find-byte s 0 64) 0) (fx< (bytes-find-byte s 0 47) 0)
-         (fx< (bytes-find-byte s 0 63) 0) (fx< (bytes-find-byte s 0 35) 0)))
+    (and (fx> (len s) 0) (h1x/valid-host-value? s)))
+
+  ;; True when validated authority a carries an explicit ":port" suffix (RFC 9114 Section 4.4 CONNECT).
+  (def- has-port-p ((a str)) -> bool
+    (let ((n (len a)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte a 0) 91)
+         (let ((rb (bytes-find-byte a 1 93)))
+           (and (fx> rb 1) (fx< (fx+ rb 2) n) (fx= (byte a (fx+ rb 1)) 58))))
+        (t (fx> (bytes-find-byte a 0 58) 0)))))
 
   ;; True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
   (def- name-ok ((n str)) -> bool
@@ -336,13 +345,16 @@
     (or (equal n "connection") (equal n "keep-alive") (equal n "proxy-connection") (equal n "transfer-encoding")
         (equal n "upgrade") (and (equal n "te") (not (equal v "trailers")))))
 
-  ;; True when every pseudo-header is one of allowed and appears once, and no connection-specific
-  ;; field is present (RFC 9114 Sections 4.2 and 4.3).
+  ;; True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
+  ;; and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
   (def- fields-allowed ((fs (list (pair str str))) (allowed (list str)) (seen (list str))) -> bool
     (if (null fs) t
       (let ((n (car (car fs))))
         (cond
           ((conn-specific n (cdr (car fs))) nil)
+          ((equal n "te")
+           (if (not (null (member "te" seen))) nil
+             (fields-allowed (cdr fs) allowed (cons "te" seen))))
           ((pseudo-p n)
            (if (or (null (member n allowed)) (not (null (member n seen)))) nil
              (fields-allowed (cdr fs) allowed (cons n seen))))
@@ -381,17 +393,20 @@
            (token-ok m 0) (host-authority-ok fs)
            (if (equal m "CONNECT")
              (and (fx= (count-field fs ":scheme" 0) 0) (fx= (count-field fs ":path" 0) 0)
-                  (fx= (count-field fs ":authority" 0) 1))
+                  (fx= (count-field fs ":authority" 0) 1) (has-port-p (h3-header-get fs ":authority")))
              (and (scheme-ok sc) (path-ok m sc p))))))
 
   ;; True for a well-formed response header section: valid names and exactly one :status pseudo-header.
   (def- response-fields-ok ((fs (list (pair str str)))) -> bool
     (and (fields-valid fs nil) (fields-allowed fs (list ":status") nil) (fx= (count-field fs ":status" 0) 1)))
 
-  ;; True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
-  ;; connection-specific fields (RFC 9114 Section 4.1).
+  ;; True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
+  ;; connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
   (def- trailers-fields-ok ((fs (? (list (pair str str))))) -> bool
-    (and (not (null fs)) (fields-valid fs nil) (fields-allowed fs nil nil)))
+    (and (not (null fs)) (fields-valid fs nil) (fields-allowed fs nil nil)
+         (fx= (count-field fs "content-length" 0) 0)
+         (fx= (count-field fs "host" 0) 0)
+         (fx= (count-field fs "te" 0) 0)))
 
   ;; Regular (non-pseudo) fields in order.
   (def- regular-fields ((fs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
