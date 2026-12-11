@@ -212,8 +212,21 @@
       (probe "R361 small cap on raw script text" (lambda () -> bool (is-err? (h/html-serialize-opts d-raw small))))
       (probe "R361 small cap on comment" (lambda () -> bool (is-err? (h/html-serialize-opts d-cmt small)))))))
 
+;; M5: ~= attribute and escaped-whitespace class selectors containing whitespace never match (Selectors-4).
+(def- m5 ((fails (list str))) -> (list str) !try
+  (let ((d (doc-of (h/html-parse "<!DOCTYPE html><p title=\"hello world\" class=\"a b\" data-empty=\"\">x</p>")))
+        (q (doc-of (h/html-parse "<p class=\"A B\">x</p>"))))
+    (probe "M5 ~= whitespace-containing and empty tokens never match"
+      (lambda () -> bool
+        (and (null (ids (css/css-query-all d "[title~=\"hello world\"]")))
+             (null (ids (css/css-query-all d "[class~=\"a b\"]")))
+             (null (ids (css/css-query-all d "[data-empty~=\"\"]")))
+             (null (ids (css/css-query-all q ".a\\ b")))
+             (fx= (length (ids (css/css-query-all d "[title~=\"hello\"]"))) 1)))
+      fails)))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
-  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361)))))
+  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

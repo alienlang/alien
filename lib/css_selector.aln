@@ -1,8 +1,8 @@
 ;;; CSS3 selector engine over the html5 arena DOM: querySelector/querySelectorAll/matches with right-to-left
-;;; matching and WebKit-style failure kinds (no exponential backtracking), class bloom and tag-id fast filters,
-;;; :nth-*(An+B), of-type positions (sibling scans, or one table per query for parents with over 64 children),
-;;; bounded :has() and specificity. Results are in document order without duplicates; every query carries a work
-;;; budget so hostile selectors fail with Err.
+;;; matching and WebKit-style failure kinds (no exponential backtracking), per-compound class bloom and tag-id fast
+;;; prefilters, zero-alloc ASCII case-insensitive attribute scanning, :nth-*(An+B), of-type positions (sibling scans,
+;;; or one table per query for parents with over 64 children), bounded :has() and specificity. Results are in
+;;; document order without duplicates; every query carries a work budget so hostile selectors fail with Err.
 (module css_selector
   (export css-compile css-select css-select-first css-select-within css-query-all css-query-one css-matches?
     css-matches-compiled? css-specificity)
@@ -16,24 +16,27 @@
   ;; (two words per document-order index for children of large parents, empty when unused).
   (struct Ctx (m i64-vec) (s str) (strs (pvec str)) (quirks bool) (scope i64) (tix i64-vec))
 
-  ;; A simple selector bound to one document: type selectors carry the tag id (-1 when the document has no such
-  ;; element) and whether their spelling matches SVG and MathML elements, which compare names case-sensitively, classes and ids their bloom bits, attribute selectors their value case rule (0 sensitive,
-  ;; 1 insensitive, 2 insensitive on HTML elements only), and nested selector lists are bound recursively.
+  ;; A simple selector bound to one document: type selectors carry the tag id (-1 when absent) and SVG/MathML case
+  ;; flags, classes/ids carry pre-lowercased names (for quirks mode) and bloom bits, attribute selectors carry both
+  ;; raw and pre-lowercased values plus their case rule (0 sensitive, 1 insensitive, 2 HTML-only insensitive).
   (data BS
     (BType (id i64) (svg-ok bool) (math-ok bool))
     (BAny)
-    (BId (name str) (bits i64))
-    (BClass (name str) (bits i64))
-    (BAttr (name str) (op i64) (val str) (ci i64))
+    (BId (name str) (lc str) (bits i64))
+    (BClass (name str) (lc str) (bits i64))
+    (BAttr (name str) (op i64) (val str) (val-lc str) (ci i64))
     (BPseudo (kind i64))
     (BNth (kind i64) (a i64) (b i64) (of (list BC)))
     (BNot (sels (list BC)))
     (BIs (sels (list BC)))
     (BHas (rels (list BC))))
 
-  ;; A bound complex selector (compounds right to left, as in CssComplex) with the subject compound's prefilter:
-  ;; ftag is the required tag id or -3 for any, fbits the class bloom bits every candidate must carry.
-  (struct BC (parts (list (list BS))) (combs (list i64)) (lead i64) (ftag i64) (fbits i64))
+  ;; One bound compound selector with its own tag id (-3 any, -1 impossible) and bloom bits prefilter; any
+  ;; unconditional lowercase type selector already enforced by ftag is omitted from xs.
+  (struct BP (xs (list BS)) (ftag i64) (fbits i64))
+
+  ;; A bound complex selector (compounds right to left) with subject prefilter and dead-selector flag.
+  (struct BC (parts (list BP)) (combs (list i64)) (lead i64) (ftag i64) (fbits i64) (dead bool))
 
   ;; Default work budget per query, in compound-selector evaluations and :has candidate visits.
   (def- default-budget () -> i64 200000000)
@@ -46,6 +49,16 @@
   (defmacro parent-elem (m e)
     (list 'let (list (list 'pe--p (list 'd/nd-get m e 'parent)))
           (list 'if (list 'and (list 'fx>= 'pe--p 0) (list 'fx= (list 'd/nd-kind m 'pe--p) 1)) 'pe--p -1)))
+
+  ;; True when element e passes tag/bloom prefilter (ft, fb).
+  (defmacro elem-pf? (m e ft fb)
+    `(and (or (fx= ,ft -3) (fx= (d/nd-tag ,m ,e) ,ft))
+          (fx= (fxand (d/nd-get ,m ,e cls) ,fb) ,fb)))
+
+  ;; True when preloaded (tag, cls) passes tag/bloom prefilter (ft, fb).
+  (defmacro tc-pf? (tag cls ft fb)
+    `(and (or (fx= ,ft -3) (fx= ,tag ,ft))
+          (fx= (fxand ,cls ,fb) ,fb)))
 
   ;; Returns the previous element sibling of e, or -1.
   (def- prev-elem ((m i64-vec) (e i64)) -> i64
@@ -61,38 +74,63 @@
 
   ;; Returns the attribute record of e named w (lowercase), or -1.
   (def- attr-rec ((cx Ctx) (e i64) (w str)) -> i64
-    (let ((m (ctx-m cx))) (attr-scan m (ctx-s cx) (ctx-strs cx) (d/nd-get m e y) (d/nd-get m e x) w (len w))))
+    (let* ((m (ctx-m cx)) (cnt (d/nd-get m e x)))
+      (if (fx<= cnt 0) -1
+        (let ((lw (len w)))
+          (attr-scan m (ctx-s cx) (ctx-strs cx) (d/nd-get m e y) cnt w lw (if (fx> lw 0) (byte w 0) -1))))))
 
-  ;; Scans cnt attribute records from r for name w (length lw is compared before any bytes).
-  (def- attr-scan ((m i64-vec) (s str) (strs (pvec str)) (r i64) (cnt i64) (w str) (lw i64)) -> i64
-    (cond
-      ((fx<= cnt 0) -1)
-      ((and (fx= (fx- (i64-vec-ref m (fx+ r 2)) (i64-vec-ref m (fx+ r 1))) lw)
-            (let ((src (i64-vec-ref m r)))
-              (string-eq-at (if (fx< src 0) s (pvec-ref strs src)) (i64-vec-ref m (fx+ r 1)) w)))
-       r)
-      (t (attr-scan m s strs (fx+ r 6) (fx- cnt 1) w lw))))
+  ;; Scans cnt attribute records from r for name w (length lw and first byte w0 checked before string-eq-at).
+  (def- attr-scan ((m i64-vec) (s str) (strs (pvec str)) (r i64) (cnt i64) (w str) (lw i64) (w0 i64)) -> i64
+    (if (fx<= cnt 0) -1
+      (let ((a1 (at m (fx+ r 1))))
+        (if (fx= (fx- (at m (fx+ r 2)) a1) lw)
+          (if (fx= lw 0) r
+            (let* ((src (at m r)) (hs (if (fx< src 0) s (pvec-ref strs src))))
+              (if (and (fx= (byte hs a1) w0) (or (fx= lw 1) (string-eq-at hs a1 w)))
+                r
+                (attr-scan m s strs (fx+ r 6) (fx- cnt 1) w lw w0))))
+          (attr-scan m s strs (fx+ r 6) (fx- cnt 1) w lw w0)))))
 
   ;; Returns the string and range holding the value of attribute record r as (values str a b).
   (def- val-ref ((cx Ctx) (r i64)) -> (values str i64 i64)
-    (let* ((m (ctx-m cx)) (src (i64-vec-ref m (fx+ r 3))))
-      (values (if (fx< src 0) (ctx-s cx) (pvec-ref (ctx-strs cx) src)) (i64-vec-ref m (fx+ r 4)) (i64-vec-ref m (fx+ r 5)))))
+    (let* ((m (ctx-m cx)) (src (at m (fx+ r 3))))
+      (values (if (fx< src 0) (ctx-s cx) (pvec-ref (ctx-strs cx) src)) (at m (fx+ r 4)) (at m (fx+ r 5)))))
 
-  ;; True when x[a..b) equals w, ignoring ASCII case when ci? holds.
-  (def- range-eq? ((x str) (a i64) (b i64) (w str) (ci? bool)) -> bool
-    (and (fx= (fx- b a) (len w))
-         (if ci? (equal (bytes-ascii-downcase (sub x a b)) (bytes-ascii-downcase w)) (string-eq-at x a w))))
+  ;; Zero-alloc ASCII case-insensitive byte-range match of x[a..a+n) against pre-lowercased w[0..n).
+  (def- ascii-eq-at? ((x str) (a i64) (w str) (j i64) (n i64)) -> bool
+    (if (fx>= j n) t
+      (let* ((bx (byte x (fx+ a j)))
+             (lx (if (and (fx>= bx 65) (fx<= bx 90)) (fx+ bx 32) bx)))
+        (and (fx= lx (byte w j)) (ascii-eq-at? x a w (fx+ j 1) n)))))
+
+  ;; Zero-alloc prefix match of x[a..a+lw) against v (or pre-lowercased vl when ci? holds).
+  (def- prefix-eq? ((x str) (a i64) (v str) (vl str) (lw i64) (ci? bool)) -> bool
+    (if ci? (ascii-eq-at? x a vl 0 lw) (string-eq-at x a v)))
+
+  ;; True when x[a..b) equals w (or pre-lowercased w-lc ignoring ASCII case when ci? holds); zero allocation.
+  (def- range-eq? ((x str) (a i64) (b i64) (w str) (w-lc str) (ci? bool)) -> bool
+    (let ((lw (len w)))
+      (and (fx= (fx- b a) lw) (prefix-eq? x a w w-lc lw ci?))))
 
   ;; True when HTML whitespace byte.
   (def- ws? ((b i64)) -> bool
     (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
 
-  ;; True when x[a..b) contains w as a whitespace-separated token.
-  (def- has-token? ((x str) (a i64) (b i64) (w str) (ci? bool)) -> bool
+  ;; True when x[a..b) contains w as a whitespace-separated token (Selectors-4: empty or whitespace-containing w never matches).
+  (def- has-token? ((x str) (a i64) (b i64) (w str) (w-lc str) (ci? bool)) -> bool
+    (let ((lw (len w)) (n (fx- b a)))
+      (cond
+        ((or (fx<= lw 0) (fx< n lw)) nil)
+        ((fx= n lw) (and (fx= (token-end x a b) b) (prefix-eq? x a w w-lc lw ci?)))
+        (t (has-token-loop x a b w w-lc lw ci?)))))
+
+  ;; Scans whitespace-separated tokens of x[a..b) for w (length lw).
+  (def- has-token-loop ((x str) (a i64) (b i64) (w str) (w-lc str) (lw i64) (ci? bool)) -> bool
     (let ((i (skip-ws x a b)))
-      (and (fx< i b)
+      (and (fx<= (fx+ i lw) b)
            (let ((j (token-end x i b)))
-             (or (range-eq? x i j w ci?) (has-token? x j b w ci?))))))
+             (or (and (fx= (fx- j i) lw) (prefix-eq? x i w w-lc lw ci?))
+                 (has-token-loop x j b w w-lc lw ci?))))))
 
   ;; Skips whitespace in x from i.
   (def- skip-ws ((x str) (i i64) (b i64)) -> i64
@@ -102,47 +140,69 @@
   (def- token-end ((x str) (i i64) (b i64)) -> i64
     (if (or (fx>= i b) (ws? (byte x i))) i (token-end x (fx+ i 1) b)))
 
-  ;; True when w occurs in x[a..b) (bounded search, never scanning past b).
-  (def- contains? ((x str) (a i64) (b i64) (w str)) -> bool
-    (and (fx<= (fx+ a (len w)) b) (or (string-eq-at x a w) (contains? x (fx+ a 1) b w))))
+  ;; True when w (length lw > 0, first byte w0) occurs in x[a..b), strictly bounded by lim = b - lw.
+  (def- contains-cs? ((x str) (a i64) (lim i64) (w str) (lw i64) (w0 i64)) -> bool
+    (if (fx> a lim) nil
+      (or (and (fx= (byte x a) w0) (or (fx= lw 1) (string-eq-at x a w)))
+          (contains-cs? x (fx+ a 1) lim w lw w0))))
 
-  ;; HTML attributes whose values selectors compare ASCII case-insensitively in HTML documents.
+  ;; True when pre-lowercased w-lc (length lw > 0, first byte w0) occurs in x[a..b) ignoring ASCII case.
+  (def- contains-ci? ((x str) (a i64) (lim i64) (w-lc str) (lw i64) (w0 i64)) -> bool
+    (if (fx> a lim) nil
+      (let* ((bx (byte x a)) (lx (if (and (fx>= bx 65) (fx<= bx 90)) (fx+ bx 32) bx)))
+        (or (and (fx= lx w0) (ascii-eq-at? x a w-lc 1 lw))
+            (contains-ci? x (fx+ a 1) lim w-lc lw w0)))))
+
+  ;; Zero-alloc check for the 46 HTML attributes whose values compare ASCII case-insensitively in HTML documents.
   (def- ci-attr? ((nm str)) -> bool
-    (member nm (list "accept" "accept-charset" "align" "alink" "axis" "bgcolor" "charset" "checked" "clear" "codetype"
-                     "color" "compact" "declare" "defer" "dir" "direction" "disabled" "enctype" "face" "frame"
-                     "hreflang" "http-equiv" "lang" "language" "link" "media" "method" "multiple" "nohref" "noresize"
-                     "noshade" "nowrap" "readonly" "rel" "rev" "rules" "scope" "scrolling" "selected" "shape" "target"
-                     "text" "type" "valign" "valuetype" "vlink")))
+    (let ((n (len nm)))
+      (if (or (fx< n 3) (fx> n 14)) nil
+        (case (byte nm 0)
+          ((97) (or (equal nm "accept") (equal nm "accept-charset") (equal nm "align") (equal nm "alink") (equal nm "axis")))
+          ((98) (equal nm "bgcolor"))
+          ((99) (or (equal nm "charset") (equal nm "checked") (equal nm "clear") (equal nm "codetype") (equal nm "color") (equal nm "compact")))
+          ((100) (or (equal nm "declare") (equal nm "defer") (equal nm "dir") (equal nm "direction") (equal nm "disabled")))
+          ((101) (equal nm "enctype"))
+          ((102) (or (equal nm "face") (equal nm "frame")))
+          ((104) (or (equal nm "hreflang") (equal nm "http-equiv")))
+          ((108) (or (equal nm "lang") (equal nm "language") (equal nm "link")))
+          ((109) (or (equal nm "media") (equal nm "method") (equal nm "multiple")))
+          ((110) (or (equal nm "nohref") (equal nm "noresize") (equal nm "noshade") (equal nm "nowrap")))
+          ((114) (or (equal nm "readonly") (equal nm "rel") (equal nm "rev") (equal nm "rules")))
+          ((115) (or (equal nm "scope") (equal nm "scrolling") (equal nm "selected") (equal nm "shape")))
+          ((116) (or (equal nm "target") (equal nm "text") (equal nm "type")))
+          ((118) (or (equal nm "valign") (equal nm "valuetype") (equal nm "vlink")))
+          (else nil)))))
 
-  ;; Evaluates an attribute selector on e (Selectors 4 section 6) with the bound case rule ci.
-  (def- attr-match? ((cx Ctx) (e i64) (nm str) (op i64) (v str) (ci i64)) -> bool
+  ;; Evaluates an attribute selector on e (Selectors 4 section 6) with zero heap string allocations.
+  (def- attr-match? ((cx Ctx) (e i64) (nm str) (op i64) (v str) (vl str) (ci i64)) -> bool
     (let ((r (attr-rec cx e nm)))
       (and (fx>= r 0)
            (or (fx= op 0)
                (bind (x a b) (val-ref cx r)
-                 (let* ((ci? (or (fx= ci 1) (and (fx= ci 2) (fx= (d/nd-ns (ctx-m cx) e) 0))))
-                        (x2 (if ci? (bytes-ascii-downcase (sub x a b)) x)) (a2 (if ci? 0 a)) (b2 (if ci? (fx- b a) b))
-                        (w (if ci? (bytes-ascii-downcase v) v)) (lw (len w)))
+                 (let ((ci? (or (fx= ci 1) (and (fx= ci 2) (fx= (d/nd-ns (ctx-m cx) e) 0))))
+                       (lw (len v)))
                    (case op
-                     ((1) (range-eq? x2 a2 b2 w nil))
-                     ((2) (and (fx> lw 0) (has-token? x2 a2 b2 w nil)))
-                     ((3) (or (range-eq? x2 a2 b2 w nil)
-                              (and (fx> (fx- b2 a2) lw) (string-eq-at x2 a2 w) (fx= (byte x2 (fx+ a2 lw)) 45))))
-                     ((4) (and (fx> lw 0) (fx<= (fx+ a2 lw) b2) (string-eq-at x2 a2 w)))
-                     ((5) (and (fx> lw 0) (fx<= (fx+ a2 lw) b2) (string-eq-at x2 (fx- b2 lw) w)))
-                     (else (and (fx> lw 0) (contains? x2 a2 b2 w))))))))))
+                     ((1) (range-eq? x a b v vl ci?))
+                     ((2) (and (fx> lw 0) (has-token? x a b v vl ci?)))
+                     ((3) (or (range-eq? x a b v vl ci?)
+                              (and (fx> (fx- b a) lw) (fx= (byte x (fx+ a lw)) 45) (prefix-eq? x a v vl lw ci?))))
+                     ((4) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq? x a v vl lw ci?)))
+                     ((5) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq? x (fx- b lw) v vl lw ci?)))
+                     (else (and (fx> lw 0) (fx<= (fx+ a lw) b)
+                                (let ((lim (fx- b lw)))
+                                  (if ci? (contains-ci? x a lim vl lw (byte vl 0))
+                                    (contains-cs? x a lim v lw (byte v 0)))))))))))))
 
-  ;; True when e has class name nm (bloom bits first, then the class attribute tokens).
-  (def- class-match? ((cx Ctx) (e i64) (nm str) (bits i64)) -> bool
-    (let ((m (ctx-m cx)))
-      (and (or (ctx-quirks cx) (fx= (fxand (d/nd-get m e cls) bits) bits))
-           (let ((r (attr-rec cx e "class")))
-             (and (fx>= r 0) (bind (x a b) (val-ref cx r) (has-token? x a b nm (ctx-quirks cx))))))))
+  ;; True when e has class name nm (outside quirks mode, bloom bits were already checked by BP prefilter).
+  (def- class-match? ((cx Ctx) (e i64) (nm str) (lc str)) -> bool
+    (let ((r (attr-rec cx e "class")))
+      (and (fx>= r 0) (bind (x a b) (val-ref cx r) (has-token? x a b nm lc (ctx-quirks cx))))))
 
-  ;; True when e's id attribute equals nm.
-  (def- id-match? ((cx Ctx) (e i64) (nm str)) -> bool
+  ;; True when e's id attribute equals nm (zero allocation in both standard and quirks mode).
+  (def- id-match? ((cx Ctx) (e i64) (nm str) (lc str)) -> bool
     (let ((r (attr-rec cx e "id")))
-      (and (fx>= r 0) (bind (x a b) (val-ref cx r) (range-eq? x a b nm (ctx-quirks cx))))))
+      (and (fx>= r 0) (bind (x a b) (val-ref cx r) (range-eq? x a b nm lc (ctx-quirks cx))))))
 
   ;; True when sibling position i (1-based) is of the form a*n+b for some n >= 0.
   (def- nth? ((a i64) (b i64) (i i64)) -> bool
@@ -168,8 +228,8 @@
         (let* ((t0 (d/nd-tag m e)) (ns (d/nd-ns m e))
                (before (count-same m (prev-elem m e) t0 ns nil 0)) (after (count-same m (next-elem m e) t0 ns t 0)))
           (values (fx+ before 1) (fx+ (fx+ before after) 1)))
-        (let* ((v (ctx-tix cx)) (k (fx* (d/nd-get m e idx) 2)))
-          (if (fx< (fx+ k 1) (i64-vec-len v)) (values (i64-vec-ref v k) (i64-vec-ref v (fx+ k 1))) (values 1 1))))))
+        (let* ((v (ctx-tix cx)) (k (fxshl (d/nd-get m e idx) 1)))
+          (if (fx< (fx+ k 1) (len v)) (values (at v k) (at v (fx+ k 1))) (values 1 1))))))
 
   ;; Evaluates a simple pseudo-class (kinds from css_selector_parse) on e.
   (def- pseudo? ((cx Ctx) (m i64-vec) (e i64) (k i64)) -> bool
@@ -197,14 +257,13 @@
     (let ((r (attr-rec cx e "type")))
       (and (fx>= r 0)
            (bind (x a b) (val-ref cx r)
-             (or (range-eq? x a b "checkbox" t) (range-eq? x a b "radio" t))))))
+             (or (range-eq? x a b "checkbox" "checkbox" t) (range-eq? x a b "radio" "radio" t))))))
 
   ;; True for elements that can be disabled.
   (def- form-control? ((t0 i64)) -> bool
     (tg/tag-case t0 ((button input select textarea optgroup option fieldset) t) (else nil)))
 
-  ;; Packs a match result code (0-3, or 1/0 for booleans) with the steps spent so far into one word, so the hot
-  ;; matching functions return a scalar instead of multiple values.
+  ;; Packs a match result code (0-3, or 1/0 for booleans) with the steps spent so far into one word.
   (defmacro pk (code steps)
     (list 'fx+ (list 'fxshl steps 2) code))
 
@@ -216,16 +275,14 @@
   (defmacro pk-steps (w)
     (list 'fxshr w 2))
 
-  ;; Counts the element siblings before (forward? false) or after e matching sels, for :nth-child(An+B of S);
-  ;; returns the count and the steps as (values count steps).
+  ;; Counts the element siblings before (forward? false) or after e matching sels, for :nth-child(An+B of S).
   (def- count-of ((cx Ctx) (m i64-vec) (sib i64) (sels (list BC)) (forward? bool) (acc i64) (steps i64)) -> (values i64 i64)
     (if (or (fx< sib 0) (fx> steps (default-budget))) (values acc steps)
       (let ((w (list-match cx m sels sib steps)))
         (count-of cx m (if forward? (next-elem m sib) (prev-elem m sib)) sels forward?
           (if (fx= (pk-code w) 1) (fx+ acc 1) acc) (pk-steps w)))))
 
-  ;; Evaluates :nth-child, :nth-last-child, :nth-of-type and :nth-last-of-type (with an optional `of S` list),
-  ;; returning a packed boolean.
+  ;; Evaluates :nth-child, :nth-last-child, :nth-of-type and :nth-last-of-type (with an optional `of S` list).
   (def- nth-match ((cx Ctx) (m i64-vec) (e i64) (k i64) (a i64) (b i64) (of (list BC)) (steps i64)) -> i64
     (let* ((p (d/nd-get m e parent)) (esib (d/nd-get m e esib)) (cnt (if (fx>= p 0) (d/nd-get m p nelem) 1)))
       (cond
@@ -245,20 +302,19 @@
       ((BType id svg-ok math-ok)
        (pk (if (and (fx= (d/nd-tag m e) id) (case (d/nd-ns m e) ((0) t) ((1) svg-ok) (else math-ok))) 1 0) steps))
       ((BAny) (pk 1 steps))
-      ((BClass nm bits) (pk (if (class-match? cx e nm bits) 1 0) steps))
-      ((BId nm _) (pk (if (id-match? cx e nm) 1 0) steps))
-      ((BAttr nm op v ci) (pk (if (attr-match? cx e nm op v ci) 1 0) steps))
+      ((BClass nm lc _) (pk (if (class-match? cx e nm lc) 1 0) steps))
+      ((BId nm lc _) (pk (if (id-match? cx e nm lc) 1 0) steps))
+      ((BAttr nm op v vl ci) (pk (if (attr-match? cx e nm op v vl ci) 1 0) steps))
       ((BPseudo k) (pk (if (pseudo? cx m e k) 1 0) steps))
       ((BNth k a b of) (nth-match cx m e k a b of steps))
       ((BNot sels) (let ((w (list-match cx m sels e steps))) (pk (fx- 1 (pk-code w)) (pk-steps w))))
       ((BIs sels) (list-match cx m sels e steps))
       ((BHas rels) (has-match cx m rels e steps))))
 
-  ;; Evaluates a compound selector (all simple selectors) on e, returning a packed boolean.
+  ;; Evaluates a non-empty compound selector's remaining simple selectors on e, returning a packed boolean.
   (def- compound-match ((cx Ctx) (m i64-vec) (xs (list BS)) (e i64) (steps i64)) -> i64
-    (if (null xs) (pk 1 steps)
-      (let ((w (simple-match cx m (car xs) e steps)))
-        (if (fx= (pk-code w) 1) (compound-match cx m (cdr xs) e (pk-steps w)) w))))
+    (let ((w (simple-match cx m (car xs) e steps)) (tl (cdr xs)))
+      (if (or (null tl) (not (fx= (pk-code w) 1))) w (compound-match cx m tl e (pk-steps w)))))
 
   ;; True when the leftmost compound's element el relates to the :has anchor through combinator lead.
   (def- anchor-ok? ((m i64-vec) (el i64) (anchor i64) (lead i64)) -> bool
@@ -276,60 +332,79 @@
   (def- sib-before? ((m i64-vec) (s i64) (anchor i64)) -> bool
     (and (fx>= s 0) (or (fx= s anchor) (sib-before? m (prev-elem m s) anchor))))
 
-  ;; Matches compounds right to left from element e, returning a packed failure kind (0 match, 1 fails locally,
-  ;; 2 fails for all siblings, 3 fails completely); anchor/lead bind a relative selector's leftmost compound.
-  (def- parts-match ((cx Ctx) (m i64-vec) (parts (list (list BS))) (combs (list i64)) (e i64) (anchor i64) (lead i64)
+  ;; Matches compounds right to left from element e whose BP prefilter has ALREADY passed; returns packed failure kind
+  ;; (0 match, 1 fails locally, 2 fails for all siblings, 3 fails completely).
+  (def- parts-match ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (e i64) (anchor i64) (lead i64)
                      (steps i64)) -> i64
-    (let* ((w (compound-match cx m (car parts) e (fx+ steps 1))) (st (pk-steps w)))
+    (let* ((xs (bp-xs bp))
+           (w (if (null xs) (pk 1 (fx+ steps 1)) (compound-match cx m xs e (fx+ steps 1))))
+           (st (pk-steps w)))
       (cond
         ((fx= (pk-code w) 0) (pk 1 st))
         ((fx> st (default-budget)) (pk 3 st))
-        ((null (cdr parts)) (pk (if (or (fx< anchor 0) (anchor-ok? m e anchor lead)) 0 1) st))
-        (t (case (car combs)
-             ((0) (desc-loop cx m (cdr parts) (cdr combs) (parent-elem m e) anchor lead st))
-             ((1) (let ((p (parent-elem m e)))
-                    (if (fx< p 0) (pk 3 st) (parts-match cx m (cdr parts) (cdr combs) p anchor lead st))))
-             ((2) (let ((sb (prev-elem m e)))
-                    (if (fx< sb 0) (pk 2 st) (parts-match cx m (cdr parts) (cdr combs) sb anchor lead st))))
-             (else (sib-loop cx m (cdr parts) (cdr combs) (prev-elem m e) anchor lead st)))))))
+        ((null rest) (pk (if (or (fx< anchor 0) (anchor-ok? m e anchor lead)) 0 1) st))
+        (t (let ((nbp (car rest)) (nrest (cdr rest)) (ncombs (cdr combs)))
+             (case (car combs)
+               ((0) (desc-loop cx m nbp nrest ncombs (bp-ftag nbp) (bp-fbits nbp) (parent-elem m e) anchor lead st))
+               ((1) (let ((p (parent-elem m e)))
+                      (cond ((fx< p 0) (pk 3 st))
+                            ((not (elem-pf? m p (bp-ftag nbp) (bp-fbits nbp))) (pk 1 (fx+ st 1)))
+                            (t (parts-match cx m nbp nrest ncombs p anchor lead st)))))
+               ((2) (let ((sb (prev-elem m e)))
+                      (cond ((fx< sb 0) (pk 2 st))
+                            ((not (elem-pf? m sb (bp-ftag nbp) (bp-fbits nbp))) (pk 1 (fx+ st 1)))
+                            (t (parts-match cx m nbp nrest ncombs sb anchor lead st)))))
+               (else (sib-loop cx m nbp nrest ncombs (bp-ftag nbp) (bp-fbits nbp) (prev-elem m e) anchor lead st))))))))
 
-  ;; Descendant combinator: tries ancestors upward until a match or a complete failure.
-  (def- desc-loop ((cx Ctx) (m i64-vec) (parts (list (list BS))) (combs (list i64)) (a i64) (anchor i64) (lead i64)
-                   (steps i64)) -> i64
-    (if (fx< a 0) (pk 3 steps)
-      (let* ((w (parts-match cx m parts combs a anchor lead steps)) (r (pk-code w)))
-        (if (or (fx= r 0) (fx= r 3)) w (desc-loop cx m parts combs (parent-elem m a) anchor lead (pk-steps w))))))
+  ;; Descendant combinator: prefilters ancestors inline on (ft, fb) before running compound checks.
+  (def- desc-loop ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (fb i64)
+                   (a i64) (anchor i64) (lead i64) (steps i64)) -> i64
+    (cond
+      ((fx< a 0) (pk 3 steps))
+      ((not (elem-pf? m a ft fb))
+       (let ((st (fx+ steps 1)))
+         (if (fx> st (default-budget)) (pk 3 st)
+           (desc-loop cx m bp rest combs ft fb (parent-elem m a) anchor lead st))))
+      (t (let* ((w (parts-match cx m bp rest combs a anchor lead steps)) (r (pk-code w)))
+           (if (or (fx= r 0) (fx= r 3)) w
+             (desc-loop cx m bp rest combs ft fb (parent-elem m a) anchor lead (pk-steps w)))))))
 
-  ;; General sibling combinator: tries preceding siblings until a match or a sibling-wide failure.
-  (def- sib-loop ((cx Ctx) (m i64-vec) (parts (list (list BS))) (combs (list i64)) (sb i64) (anchor i64) (lead i64)
-                  (steps i64)) -> i64
-    (if (fx< sb 0) (pk 2 steps)
-      (let ((w (parts-match cx m parts combs sb anchor lead steps)))
-        (if (fx= (pk-code w) 1) (sib-loop cx m parts combs (prev-elem m sb) anchor lead (pk-steps w)) w))))
+  ;; General sibling combinator: prefilters preceding siblings inline on (ft, fb) before running compound checks.
+  (def- sib-loop ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (fb i64)
+                  (sb i64) (anchor i64) (lead i64) (steps i64)) -> i64
+    (cond
+      ((fx< sb 0) (pk 2 steps))
+      ((not (elem-pf? m sb ft fb))
+       (let ((st (fx+ steps 1)))
+         (if (fx> st (default-budget)) (pk 3 st)
+           (sib-loop cx m bp rest combs ft fb (prev-elem m sb) anchor lead st))))
+      (t (let ((w (parts-match cx m bp rest combs sb anchor lead steps)))
+           (if (fx= (pk-code w) 1)
+             (sib-loop cx m bp rest combs ft fb (prev-elem m sb) anchor lead (pk-steps w)) w)))))
 
-  ;; True when e passes the subject-compound prefilter of c (tag id and class bloom bits).
-  (defmacro prefilter? (m c e)
-    (list 'let (list (list 'pf--t (list 'bc-ftag c)) (list 'pf--b (list 'bc-fbits c)))
-          (list 'and (list 'or (list 'fx= 'pf--t -3) (list 'fx= (list 'd/nd-tag m e) 'pf--t))
-                (list 'fx= (list 'fxand (list 'd/nd-get m e 'cls) 'pf--b) 'pf--b))))
+  ;; Matches a selector list against element e using preloaded (tag, cls) from order or arena.
+  (def- list-match-tc ((cx Ctx) (m i64-vec) (cs (list BC)) (e i64) (tag i64) (cls i64) (steps i64)) -> i64
+    (if (null cs) (pk 0 steps)
+      (let ((c (car cs)))
+        (if (or (bc-dead c) (not (tc-pf? tag cls (bc-ftag c) (bc-fbits c))))
+          (list-match-tc cx m (cdr cs) e tag cls steps)
+          (let* ((ps (bc-parts c)) (w (parts-match cx m (car ps) (cdr ps) (bc-combs c) e -1 -1 steps)))
+            (if (fx= (pk-code w) 0) (pk 1 (pk-steps w)) (list-match-tc cx m (cdr cs) e tag cls (pk-steps w))))))))
 
   ;; Returns a packed boolean: whether any complex selector of the list matches e.
   (def- list-match ((cx Ctx) (m i64-vec) (cs (list BC)) (e i64) (steps i64)) -> i64
     (if (null cs) (pk 0 steps)
-      (let ((c (car cs)))
-        (if (not (prefilter? m c e)) (list-match cx m (cdr cs) e steps)
-          (let ((w (parts-match cx m (bc-parts c) (bc-combs c) e -1 -1 steps)))
-            (if (fx= (pk-code w) 0) (pk 1 (pk-steps w)) (list-match cx m (cdr cs) e (pk-steps w))))))))
+      (list-match-tc cx m cs e (d/nd-tag m e) (d/nd-get m e cls) steps)))
 
-  ;; Searches :has candidates of relative selector c from cur (preorder within bound, or along siblings when
-  ;; sib-only?), returning a packed boolean.
-  (def- has-scan ((cx Ctx) (m i64-vec) (c BC) (anchor i64) (cur i64) (bound i64) (sib-only? bool) (steps i64)) -> i64
+  ;; Searches :has candidates of relative selector c from cur (preorder within bound, or siblings when sib-only?).
+  (def- has-scan ((cx Ctx) (m i64-vec) (c BC) (ft i64) (fb i64) (anchor i64) (cur i64) (bound i64) (sib-only? bool) (steps i64)) -> i64
     (if (or (fx< cur 0) (fx> steps (default-budget))) (pk 0 steps)
-      (let ((w (if (and (fx= (d/nd-kind m cur) 1) (prefilter? m c cur))
-                 (parts-match cx m (bc-parts c) (bc-combs c) cur anchor (bc-lead c) (fx+ steps 1))
+      (let ((w (if (and (fx= (d/nd-kind m cur) 1) (elem-pf? m cur ft fb))
+                 (let ((ps (bc-parts c)))
+                   (parts-match cx m (car ps) (cdr ps) (bc-combs c) cur anchor (bc-lead c) (fx+ steps 1)))
                  (pk 1 (fx+ steps 1)))))
         (if (fx= (pk-code w) 0) (pk 1 (pk-steps w))
-          (has-scan cx m c anchor (if sib-only? (next-elem m cur) (pre-next m cur bound)) bound sib-only? (pk-steps w))))))
+          (has-scan cx m c ft fb anchor (if sib-only? (next-elem m cur) (pre-next m cur bound)) bound sib-only? (pk-steps w))))))
 
   ;; Preorder successor of cur that stays inside the subtree of bound (or -1).
   (def- pre-next ((m i64-vec) (cur i64) (bound i64)) -> i64
@@ -343,19 +418,20 @@
 
   ;; Evaluates one relative selector of :has for anchor e, scanning only where its subject can be.
   (def- has-one ((cx Ctx) (m i64-vec) (c BC) (e i64) (steps i64)) -> i64
-    (let ((lead (bc-lead c)) (single (null (cdr (bc-parts c)))))
-      (cond
-        ((and single (fx= lead 1)) (has-scan cx m c e (first-elem m e) e t steps))
-        ((and single (fx= lead 2)) (let ((nx (next-elem m e))) (if (fx< nx 0) (pk 0 steps) (has-scan cx m c e nx nx t steps))))
-        ((and single (fx= lead 3)) (has-scan cx m c e (next-elem m e) e t steps))
-        ((or (fx= lead 0) (fx= lead 1)) (let ((f (d/nd-get m e first))) (if (fx< f 0) (pk 0 steps) (has-scan cx m c e f e nil steps))))
-        (t (has-sibs cx m c e (next-elem m e) steps)))))
+    (if (bc-dead c) (pk 0 steps)
+      (let ((lead (bc-lead c)) (single (null (cdr (bc-parts c)))) (ft (bc-ftag c)) (fb (bc-fbits c)))
+        (cond
+          ((and single (fx= lead 1)) (has-scan cx m c ft fb e (first-elem m e) e t steps))
+          ((and single (fx= lead 2)) (let ((nx (next-elem m e))) (if (fx< nx 0) (pk 0 steps) (has-scan cx m c ft fb e nx nx t steps))))
+          ((and single (fx= lead 3)) (has-scan cx m c ft fb e (next-elem m e) e t steps))
+          ((or (fx= lead 0) (fx= lead 1)) (let ((f (d/nd-get m e first))) (if (fx< f 0) (pk 0 steps) (has-scan cx m c ft fb e f e nil steps))))
+          (t (has-sibs cx m c ft fb e (next-elem m e) steps))))))
 
   ;; Scans each following sibling subtree of e for a :has subject.
-  (def- has-sibs ((cx Ctx) (m i64-vec) (c BC) (e i64) (sb i64) (steps i64)) -> i64
+  (def- has-sibs ((cx Ctx) (m i64-vec) (c BC) (ft i64) (fb i64) (e i64) (sb i64) (steps i64)) -> i64
     (if (fx< sb 0) (pk 0 steps)
-      (let ((w (has-scan cx m c e sb sb nil steps)))
-        (if (fx= (pk-code w) 1) w (has-sibs cx m c e (next-elem m sb) (pk-steps w))))))
+      (let ((w (has-scan cx m c ft fb e sb sb nil steps)))
+        (if (fx= (pk-code w) 1) w (has-sibs cx m c ft fb e (next-elem m sb) (pk-steps w))))))
 
   ;; Returns a packed boolean: whether any relative selector of :has matches for anchor e.
   (def- has-match ((cx Ctx) (m i64-vec) (rels (list BC)) (e i64) (steps i64)) -> i64
@@ -368,12 +444,13 @@
     (and (fx> (len v) 0) (fx>= (token-end v 0 (len v)) (len v))))
 
   ;; Binds an attribute selector: [class~=v] (case-sensitive, outside quirks mode) becomes a class selector with
-  ;; bloom bits, and the default value case rule is resolved once here.
+  ;; bloom bits, and the value's lowercase copy and case rule are computed once here.
   (def- bind-attr ((doc h/HtmlDoc) (nm str) (op i64) (v str) (flag i64)) -> BS
     (cond
       ((and (fx= op 2) (equal nm "class") (not (fx= flag 1)) (not (fx= (h/htmldoc-quirks doc) 1)) (token-value? v))
-       (BClass v (cp/css-class-bits v)))
-      (t (BAttr nm op v (cond ((fx= flag 1) 1) ((fx= flag 2) 0) ((ci-attr? nm) 2) (t 0))))))
+       (BClass v v (cp/css-class-bits v)))
+      (t (let ((ci (cond ((fx= flag 1) 1) ((fx= flag 2) 0) ((ci-attr? nm) 2) (t 0))))
+           (BAttr nm op v (if (fx> ci 0) (bytes-ascii-downcase v) v) ci)))))
 
   ;; Binds one simple selector to a document.
   (def- bind-simple ((doc h/HtmlDoc) (x cp/CssSimple)) -> BS
@@ -382,8 +459,8 @@
        (let ((lc (bytes-ascii-downcase nm)))
          (BType (h/html-tag-id-of doc lc) (equal (tg/html-svg-tag-case lc) nm) (equal lc nm))))
       ((cp/SUniversal) (BAny))
-      ((cp/SId nm) (BId nm (h/html-id-bits nm 0 (len nm))))
-      ((cp/SClass nm bits) (BClass nm bits))
+      ((cp/SId nm) (BId nm (if (fx= (h/htmldoc-quirks doc) 1) (bytes-ascii-downcase nm) nm) (h/html-id-bits nm 0 (len nm))))
+      ((cp/SClass nm bits) (BClass nm (if (fx= (h/htmldoc-quirks doc) 1) (bytes-ascii-downcase nm) nm) bits))
       ((cp/SAttr nm op v flag) (bind-attr doc nm op v flag))
       ((cp/SPseudo k) (BPseudo k))
       ((cp/SNth k a b of) (BNth k a b (bind-list doc of nil)))
@@ -391,31 +468,62 @@
       ((cp/SIs sels _) (BIs (bind-list doc sels nil)))
       ((cp/SHas rels) (BHas (bind-list doc rels nil)))))
 
-  ;; Binds the simple selectors of one compound.
-  (def- bind-compound ((doc h/HtmlDoc) (xs (list cp/CssSimple)) (acc (list BS))) -> (list BS)
-    (if (null xs) (reverse acc) (bind-compound doc (cdr xs) (cons (bind-simple doc (car xs)) acc))))
+  ;; Cost tier of a bound simple selector so compounds evaluate cheapest tests first.
+  (def- simple-tier ((x BS)) -> i64
+    (match x
+      ((BType _ _ _) 0)
+      ((BAny) 0)
+      ((BPseudo _) 1)
+      ((BNth _ _ _ of) (if (null of) 2 4))
+      ((BId _ _ _) 3)
+      ((BClass _ _ _) 3)
+      ((BAttr _ _ _ _ _) 3)
+      (_ 4)))
 
-  ;; Binds compounds.
-  (def- bind-parts ((doc h/HtmlDoc) (ps (list (list cp/CssSimple))) (acc (list (list BS)))) -> (list (list BS))
-    (if (null ps) (reverse acc) (bind-parts doc (cdr ps) (cons (bind-compound doc (car ps) nil) acc))))
+  ;; Inserts x into a short compound list sorted by ascending cost tier.
+  (def- insert-tier ((x BS) (tx i64) (xs (list BS))) -> (list BS)
+    (if (or (null xs) (fx<= tx (simple-tier (car xs))))
+      (cons x xs)
+      (cons (car xs) (insert-tier x tx (cdr xs)))))
 
-  ;; Returns the prefilter tag of a bound compound: its type selector's id, or -3 when it has none.
-  (def- comp-tag ((xs (list BS))) -> i64
-    (if (null xs) -3 (match (car xs) ((BType id _ _) id) (_ (comp-tag (cdr xs))))))
+  ;; Binds one compound into a BP with its own prefilter, dropping BAny and unconditional BType already checked by ftag.
+  (def- bind-compound ((doc h/HtmlDoc) (xs (list cp/CssSimple)) (quirks? bool) (ft i64) (fb i64) (acc (list BS))) -> BP
+    (if (null xs)
+      (make-bp acc ft fb)
+      (let ((bx (bind-simple doc (car xs))))
+        (match bx
+          ((BAny) (bind-compound doc (cdr xs) quirks? ft fb acc))
+          ((BType id svg-ok math-ok)
+            (let ((ft2
+                    (cond
+                      ((fx= ft -3) id)
+                      ((fx= ft id) ft)
+                      (t -1))))
+              (if (and svg-ok math-ok)
+                (bind-compound doc (cdr xs) quirks? ft2 fb acc)
+                (bind-compound doc (cdr xs) quirks? ft2 fb (insert-tier bx 0 acc)))))
+          ((BClass _ _ bits)
+           (bind-compound doc (cdr xs) quirks? ft (if quirks? fb (fxor fb bits)) (insert-tier bx 3 acc)))
+          ((BId _ _ bits)
+           (bind-compound doc (cdr xs) quirks? ft (if quirks? fb (fxor fb bits)) (insert-tier bx 3 acc)))
+          (_ (bind-compound doc (cdr xs) quirks? ft fb (insert-tier bx (simple-tier bx) acc)))))))
 
-  ;; Returns the union of the class and id bloom bits a bound compound requires.
-  (def- comp-bits ((xs (list BS)) (acc i64)) -> i64
-    (if (null xs) acc (comp-bits (cdr xs) (match (car xs) ((BClass _ b) (fxor acc b)) ((BId _ b) (fxor acc b)) (_ acc)))))
+  ;; Binds compounds and reports whether any compound has an impossible tag (-1).
+  (def- bind-parts ((doc h/HtmlDoc) (ps (list (list cp/CssSimple))) (quirks? bool) (dead? bool) (acc (list BP)))
+    -> (values (list BP) bool)
+    (if (null ps) (values (reverse acc) dead?)
+      (let ((bp (bind-compound doc (car ps) quirks? -3 0 nil)))
+        (bind-parts doc (cdr ps) quirks? (or dead? (fx= (bp-ftag bp) -1)) (cons bp acc)))))
 
-  ;; Binds a selector list to a document, computing each subject prefilter (no class bits in quirks mode).
+  ;; Binds a selector list to a document, computing per-compound prefilters and dead-selector flags.
   (def- bind-list ((doc h/HtmlDoc) (cs (list cp/CssComplex)) (acc (list BC))) -> (list BC)
     (if (null cs) (reverse acc)
-      (let* ((c (car cs)) (ps (bind-parts doc (cp/csscomplex-parts c) nil))
-             (subj (if (null ps) nil (car ps))))
-        (bind-list doc (cdr cs)
-          (cons (make-bc ps (cp/csscomplex-combs c) (cp/csscomplex-lead c) (comp-tag subj)
-                         (if (fx= (h/htmldoc-quirks doc) 1) 0 (comp-bits subj 0)))
-                acc)))))
+      (let ((c (car cs)) (quirks? (fx= (h/htmldoc-quirks doc) 1)))
+        (bind (ps dead?) (bind-parts doc (cp/csscomplex-parts c) quirks? nil nil)
+          (let ((ft (if (null ps) -3 (bp-ftag (car ps))))
+                (fb (if (null ps) 0 (bp-fbits (car ps)))))
+            (bind-list doc (cdr cs)
+              (cons (make-bc ps (cp/csscomplex-combs c) (cp/csscomplex-lead c) ft fb dead?) acc)))))))
 
   ;; Writes the per-type totals for the children starting at c.
   (def- tix-counts ((m i64-vec) (c i64) (counts (map i64 i64)) (v !i64-vec)) -> !i64-vec
@@ -423,7 +531,7 @@
       ((fx< c 0) v)
       ((fx= (d/nd-kind m c) 1)
        (let ((key (fx+ (d/nd-tag m c) (fx* (d/nd-ns m c) 1048576))))
-         (tix-counts m (d/nd-get m c next) counts (i64-vec-set v (fx+ (fx* (d/nd-get m c idx) 2) 1) (get-or counts key 1)))))
+         (tix-counts m (d/nd-get m c next) counts (put v (fx+ (fxshl (d/nd-get m c idx) 1) 1) (get-or counts key 1)))))
       (t (tix-counts m (d/nd-get m c next) counts v))))
 
   ;; Walks the sibling list assigning running per-type indices, then hands the totals to tix-counts.
@@ -432,25 +540,23 @@
       ((fx< c 0) (tix-counts m first counts v))
       ((fx= (d/nd-kind m c) 1)
        (let* ((key (fx+ (d/nd-tag m c) (fx* (d/nd-ns m c) 1048576))) (k (fx+ (get-or counts key 0) 1)))
-         (tix-run m (d/nd-get m c next) first (put counts key k) (i64-vec-set v (fx* (d/nd-get m c idx) 2) k))))
+         (tix-run m (d/nd-get m c next) first (put counts key k) (put v (fxshl (d/nd-get m c idx) 1) k))))
       (t (tix-run m (d/nd-get m c next) first counts v))))
 
-  ;; Computes same-type positions under every parent with more than 64 element children (smaller sibling lists
-  ;; are scanned on demand).
+  ;; Computes same-type positions under every parent with more than 64 element children.
   (def- tix-all ((m i64-vec) (order i64-vec) (i i64) (v !i64-vec)) -> !i64-vec
-    (if (fx>= i (i64-vec-len order)) v
-      (let ((p (i64-vec-ref order i)))
+    (if (fx>= i (len order)) v
+      (let ((p (at order i)))
         (if (or (fx< p 0) (fx< (d/nd-get m p first) 0) (fx<= (d/nd-get m p nelem) 64)) (tix-all m order (fx+ i 3) v)
           (let ((f (d/nd-get m p first)))
             (tix-all m order (fx+ i 3) (tix-run m f f (make-map) v)))))))
 
-  ;; Adds the of-type positions of the root's children (the element index excludes a fragment's synthetic root).
+  ;; Adds the of-type positions of the root's children.
   (def- tix-root ((m i64-vec) (r i64) (v !i64-vec)) -> !i64-vec
     (let ((f (d/nd-get m r first)))
       (if (or (fx< f 0) (fx<= (d/nd-get m r nelem) 64)) v (tix-run m f f (make-map) v))))
 
-  ;; Builds the matching context for a document and parsed selector, computing of-type positions only when the
-  ;; selector uses them.
+  ;; Builds the matching context for a document and parsed selector.
   (def- query-ctx ((doc h/HtmlDoc) (sel cp/CssSelector) (scope i64)) -> Ctx
     (let* ((m (h/html-doc-mem doc)) (order (h/html-doc-order doc))
            (tix (if (cp/cssselector-of-type sel)
@@ -458,38 +564,43 @@
                   (i64-vec-make 0 0))))
       (make-ctx m (h/html-doc-src doc) (h/html-doc-strs doc) (fx= (h/htmldoc-quirks doc) 1) scope tix)))
 
-  ;; Tests candidate elements order[i..end) against a single bound selector whose prefilter tag ft and bloom bits
-  ;; fb are checked inline on the element index; stops at the first match unless all? holds. A -1 head on the
-  ;; reversed result marks an exhausted work budget.
-  (def- scan1 ((cx Ctx) (m i64-vec) (c BC) (ft i64) (fb i64) (order i64-vec) (i i64) (end i64) (all? bool) (acc (list i64))
-               (steps i64)) -> (list i64)
+  ;; Direct tag-only / universal scan when a single-compound selector's prefilter is already necessary and sufficient.
+  (def- scan1-pure ((ft i64) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= k end3) acc)
+      ((or (fx= ft -3) (fx= (at order (fx+ k 1)) ft))
+       (let ((e (at order k)))
+         (if all? (scan1-pure ft order (fx+ k 3) end3 all? (cons e acc)) (list e))))
+      (t (scan1-pure ft order (fx+ k 3) end3 all? acc))))
+
+  ;; Tests candidate elements order[k..end3) (stride 3) against a single bound selector with inline prefilter.
+  (def- scan1 ((cx Ctx) (m i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (fb i64)
+               (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
     (cond
       ((fx> steps (default-budget)) (cons -1 acc))
-      ((fx>= i end) acc)
-      (t (let ((k (fx* i 3)))
-           (if (not (and (or (fx= ft -3) (fx= (i64-vec-ref order (fx+ k 1)) ft))
-                         (fx= (fxand (i64-vec-ref order (fx+ k 2)) fb) fb)))
-             (scan1 cx m c ft fb order (fx+ i 1) end all? acc steps)
-             (let* ((e (i64-vec-ref order k)) (w (parts-match cx m (bc-parts c) (bc-combs c) e -1 -1 steps)))
-               (cond ((not (fx= (pk-code w) 0)) (scan1 cx m c ft fb order (fx+ i 1) end all? acc (pk-steps w)))
-                     (all? (scan1 cx m c ft fb order (fx+ i 1) end all? (cons e acc) (pk-steps w)))
-                     (t (list e)))))))))
+      ((fx>= k end3) acc)
+      ((not (and (or (fx= ft -3) (fx= (at order (fx+ k 1)) ft))
+                 (fx= (fxand (at order (fx+ k 2)) fb) fb)))
+       (scan1 cx m bp rest combs ft fb order (fx+ k 3) end3 all? acc steps))
+      (t (let* ((e (at order k)) (w (parts-match cx m bp rest combs e -1 -1 steps)))
+           (cond ((not (fx= (pk-code w) 0)) (scan1 cx m bp rest combs ft fb order (fx+ k 3) end3 all? acc (pk-steps w)))
+                 (all? (scan1 cx m bp rest combs ft fb order (fx+ k 3) end3 all? (cons e acc) (pk-steps w)))
+                 (t (list e)))))))
 
-  ;; Tests candidate elements order[i..end) against a selector list (see scan1).
-  (def- scan ((cx Ctx) (m i64-vec) (cs (list BC)) (order i64-vec) (i i64) (end i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
+  ;; Tests candidate elements order[k..end3) (stride 3) against a selector list using preloaded order tag/bloom.
+  (def- scan ((cx Ctx) (m i64-vec) (cs (list BC)) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
     (cond
       ((fx> steps (default-budget)) (cons -1 acc))
-      ((fx>= i end) acc)
-      (t
-       (let* ((e (i64-vec-ref order (fx* i 3)))
-              (w (list-match cx m cs e steps)))
-         (cond ((fx= (pk-code w) 0) (scan cx m cs order (fx+ i 1) end all? acc (pk-steps w)))
-               (all? (scan cx m cs order (fx+ i 1) end all? (cons e acc) (pk-steps w)))
-               (t (list e)))))))
+      ((fx>= k end3) acc)
+      (t (let* ((e (at order k)) (tag (at order (fx+ k 1))) (cls (at order (fx+ k 2)))
+                (w (list-match-tc cx m cs e tag cls steps)))
+           (cond ((fx= (pk-code w) 0) (scan cx m cs order (fx+ k 3) end3 all? acc (pk-steps w)))
+                 (all? (scan cx m cs order (fx+ k 3) end3 all? (cons e acc) (pk-steps w)))
+                 (t (list e)))))))
 
-  ;; Drops complex selectors whose subject type does not occur in the document (they can match nothing).
+  ;; Drops complex selectors where any compound requires a tag that does not occur in the document.
   (def- drop-dead ((cs (list BC)) (acc (list BC))) -> (list BC)
-    (if (null cs) (reverse acc) (drop-dead (cdr cs) (if (fx= (bc-ftag (car cs)) -1) acc (cons (car cs) acc)))))
+    (if (null cs) (reverse acc) (drop-dead (cdr cs) (if (bc-dead (car cs)) acc (cons (car cs) acc)))))
 
   ;; Runs a parsed selector over element positions [from, end) of the document's element index.
   (def- run-query ((doc h/HtmlDoc) (sel cp/CssSelector) (scope i64) (from i64) (end i64) (all? bool)) -> (res/Result (list i64) str)
@@ -497,20 +608,25 @@
            (cs (bind-list doc (cp/cssselector-list sel) nil))
            (m (ctx-m cx)) (order (h/html-doc-order doc))
            (live (drop-dead cs nil))
+           (k0 (fx* from 3)) (end3 (fx* end 3))
            (acc (cond ((null live) nil)
-                      ((null (cdr live)) (let ((c (car live))) (scan1 cx m c (bc-ftag c) (bc-fbits c) order from end all? nil 0)))
-                      (t (scan cx m live order from end all? nil 0)))))
+                      ((null (cdr live))
+                       (let* ((c (car live)) (ps (bc-parts c)) (bp (car ps)) (rest (cdr ps)))
+                         (if (and (null rest) (null (bp-xs bp)) (fx= (bc-fbits c) 0))
+                           (scan1-pure (bc-ftag c) order k0 end3 all? nil)
+                           (scan1 cx m bp rest (bc-combs c) (bc-ftag c) (bc-fbits c) order k0 end3 all? nil 0))))
+                      (t (scan cx m live order k0 end3 all? nil 0)))))
       (if (and (not (null acc)) (fx< (car acc) 0)) (res/Err "css: query exceeded its work budget") (res/Ok (reverse acc)))))
 
   ;; Returns every element of doc matching sel, in document order.
   (def css-select ((doc h/HtmlDoc) (sel cp/CssSelector)) -> (res/Result (list i64) str)
     (let ((order (h/html-doc-order doc)))
-      (run-query doc sel (h/html-root-element doc) 0 (fx/ (i64-vec-len order) 3) t)))
+      (run-query doc sel (h/html-root-element doc) 0 (fx/ (len order) 3) t)))
 
   ;; Returns the first matching element in document order, or -1.
   (def css-select-first ((doc h/HtmlDoc) (sel cp/CssSelector)) -> (res/Result i64 str)
     (let ((order (h/html-doc-order doc)))
-      (match (run-query doc sel (h/html-root-element doc) 0 (fx/ (i64-vec-len order) 3) nil)
+      (match (run-query doc sel (h/html-root-element doc) 0 (fx/ (len order) 3) nil)
         ((res/Ok xs) (res/Ok (if (null xs) -1 (car xs))))
         ((res/Err e) (res/Err e)))))
 
@@ -518,13 +634,13 @@
   (def- lower-bound ((m i64-vec) (order i64-vec) (lo i64) (hi i64) (k i64)) -> i64
     (if (fx>= lo hi) lo
       (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (fx< (d/nd-get m (i64-vec-ref order (fx* mid 3)) idx) k) (lower-bound m order (fx+ mid 1) hi k) (lower-bound m order lo mid k)))))
+        (if (fx< (d/nd-get m (at order (fx* mid 3)) idx) k) (lower-bound m order (fx+ mid 1) hi k) (lower-bound m order lo mid k)))))
 
   ;; Returns the matching descendants of node (querySelectorAll on an element; :scope is node).
   (def css-select-within ((doc h/HtmlDoc) (handle int) (sel cp/CssSelector)) -> (res/Result (list i64) str)
     (if (not (and (fixnump handle) (h/html-node? doc handle))) (res/Err "css: invalid node handle")
       (let* ((node (if (fixnump handle) handle -1))
-             (m (h/html-doc-mem doc)) (order (h/html-doc-order doc)) (n (fx/ (i64-vec-len order) 3))
+             (m (h/html-doc-mem doc)) (order (h/html-doc-order doc)) (n (fx/ (len order) 3))
              (start (lower-bound m order 0 n (fx+ (d/nd-get m node idx) 1)))
              (after (climb m node -1))
              (end (if (fx< after 0) n (lower-bound m order 0 n (d/nd-get m after idx)))))
