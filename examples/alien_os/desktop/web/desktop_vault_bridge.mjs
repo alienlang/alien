@@ -1,7 +1,8 @@
 // examples/alien_os/desktop/web/desktop_vault_bridge.mjs -- Lazy-loaded Stateful AlienKey Vault Bridge
-// (`dom = 18 vaultd` Worker + `dom = 19 alien-key` Sovereign Violet UI + TCB Blind Consent Modal).
-// Split modularly with `desktop_vault_runtime.mjs` (in-proc Wasm fallback & CSPRNG) and
-// `desktop_vault_ui.mjs` (CSP-clean DOM panel) to keep every ES module lean (<= 500 LOC).
+// (`dom = 18 vaultd` Worker + `dom = 19 alien-key` UI + lazy `vaultd_v2.wasm` + lazy `vaultd_pq.wasm`).
+// Hardened against 3-provider red-team (Opus+Neon+Sol): awaited atomic OPFS A/B commits,
+// synchronous lock-fence detach & DOM clear, strict monotonic authEpoch, invocation-time fencing,
+// crash/timeout worker disposal, 10s denial cooldown, 30s RK1 TTL, & full CRUD/Gen/Health/Rotate.
 
 import { sha256HexBrowser } from './desktop_media_bridge.mjs';
 import {
@@ -15,17 +16,30 @@ export class AlienVaultBridge {
   constructor(opts = {}) {
     this.manifest = opts.manifest || null;
     this.fetchFn = typeof opts.fetchFn === 'function' ? opts.fetchFn : ((u) => globalThis.fetch(u));
-    this.testHarness = Boolean(opts.testHarness);
+    let _th = Boolean(opts.testHarness);
+    Object.defineProperty(this, 'testHarness', {
+      get: () => _th,
+      set: (v) => {
+        if (v === true && (typeof window === 'undefined' || window.location?.hostname === '127.0.0.1' || window.location?.hostname === 'localhost')) {
+          _th = true;
+        }
+      },
+      configurable: false,
+    });
     this.bootId = Number(opts.bootId || 1);
     this.workerInc = 0;
     this.authEpoch = 1;
     this.lockEpoch = 1;
     this.unlockAttemptGen = 0;
+    this.revokeGen = 0;
     this.reqSeq = 1;
     this.fetchCount = 0;
     this.loaded = false;
     this._loadingPromise = null;
+    this._spawnAbort = null;
     this._opQueue = Promise.resolve();
+    this._persistChain = Promise.resolve();
+    this._lockDrain = Promise.resolve();
     this.verifiedCid = '';
     this.wasmBytesLen = 0;
     this.wasmBytes = null;
@@ -35,15 +49,23 @@ export class AlienVaultBridge {
     this.v2VerifiedCid = '';
     this.v2FetchCount = 0;
     this._v2LoadingPromise = null;
+    this.pqWasmBytes = null;
+    this.pqWasmModule = null;
+    this.pqVerifiedCid = '';
+    this.pqFetchCount = 0;
+    this._pqLoadingPromise = null;
     this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null, pq_hybrid: null, import_user: null, backup_export: null };
+    this._rk1Timer = null;
     this.storageBackend = 'memory';
     this.webAuthnStatus = 'unprobed';
+    this.healthReport = null;
     this.worker = null;
     this.port = null;
     this.inProc = null;
     this.pending = new Map();
     this.ownerLockRelease = null;
     this.ownerLockHeld = false;
+    this.agentCooldownUntil = new Map();
 
     this.locked = true;
     this.wipeAcked = true;
@@ -65,22 +87,36 @@ export class AlienVaultBridge {
     this.onChange = null;
   }
 
-  setManifest(m) { if (m && typeof m === 'object') this.manifest = m; }
+  setManifest(m) {
+    if (!m || typeof m !== 'object') return;
+    if (this.verifiedCid && m.vaultd?.cid && m.vaultd.cid !== this.verifiedCid) {
+      this.wasmBytes = null; this.wasmModule = null; this.verifiedCid = ''; this.wasmBytesLen = 0;
+    }
+    if (this.v2VerifiedCid && m.vaultd_v2?.cid && m.vaultd_v2.cid !== this.v2VerifiedCid) {
+      this.v2WasmBytes = null; this.v2WasmModule = null; this.v2VerifiedCid = '';
+    }
+    if (this.pqVerifiedCid && m.vaultd_pq?.cid && m.vaultd_pq.cid !== this.pqVerifiedCid) {
+      this.pqWasmBytes = null; this.pqWasmModule = null; this.pqVerifiedCid = '';
+    }
+    this.manifest = m;
+  }
 
   setAuthEpoch(ep) {
     const n = Number(ep);
-    if (Number.isFinite(n) && n > 0 && n !== this.authEpoch) {
-      this.authEpoch = n;
-      if (!this.locked) this.onLockFence();
+    // Strictly monotonic safe integer prevents ABA epoch replay!
+    if (!Number.isSafeInteger(n) || n <= this.authEpoch) return;
+    this.authEpoch = n;
+    if (!this.locked || this.loaded || this._loadingPromise || this.worker || this.inProc) {
+      this.onLockFence();
     }
   }
 
   getRedactedSnapshot() {
     return Object.freeze({
       locked: this.locked, wipeAcked: this.wipeAcked, loaded: this.loaded,
-      fetchCount: this.fetchCount, v2FetchCount: this.v2FetchCount,
-      verifiedCid: this.verifiedCid, v2VerifiedCid: this.v2VerifiedCid,
-      vaultGen: this.vaultGen, entryCount: this.entries.length,
+      fetchCount: this.fetchCount, v2FetchCount: this.v2FetchCount, pqFetchCount: this.pqFetchCount,
+      verifiedCid: this.verifiedCid, v2VerifiedCid: this.v2VerifiedCid, pqVerifiedCid: this.pqVerifiedCid,
+      storageBackend: this.storageBackend, vaultGen: this.vaultGen, entryCount: this.entries.length,
       activeLeases: this.leases.filter((l) => l.active).length, lastStatus: this.lastStatus,
     });
   }
@@ -96,11 +132,26 @@ export class AlienVaultBridge {
   _clearRevealTimers() {
     for (const [, t] of this._revealTimers) clearTimeout(t);
     this._revealTimers.clear();
+    if (this._rk1Timer) { clearTimeout(this._rk1Timer); this._rk1Timer = null; }
   }
 
   clearReveals() {
     this._clearRevealTimers();
-    if (this.revealedMap.size > 0) { this.revealedMap.clear(); this._emitChange(); }
+    let changed = false;
+    if (this.revealedMap.size > 0) { this.revealedMap.clear(); changed = true; }
+    if (this.v2Results.rk1?.rk1_kit) { this.v2Results.rk1 = { ...this.v2Results.rk1, rk1_kit: '(redacted)' }; changed = true; }
+    if (this.v2Results.backup_export?.rk1_kit) { this.v2Results.backup_export = { ...this.v2Results.backup_export, rk1_kit: '(redacted)', backup_hex: '' }; changed = true; }
+    if (changed) this._emitChange();
+  }
+
+  _armRk1Ttl() {
+    if (this._rk1Timer) clearTimeout(this._rk1Timer);
+    this._rk1Timer = setTimeout(() => {
+      this._rk1Timer = null;
+      if (this.v2Results.rk1?.rk1_kit) this.v2Results.rk1 = { ...this.v2Results.rk1, rk1_kit: '(redacted after 30s TTL)' };
+      if (this.v2Results.backup_export?.rk1_kit) this.v2Results.backup_export = { ...this.v2Results.backup_export, rk1_kit: '(redacted after 30s TTL)', backup_hex: '' };
+      this._emitChange();
+    }, 30000);
   }
 
   async _getOpfsRoot() {
@@ -113,29 +164,37 @@ export class AlienVaultBridge {
     return null;
   }
 
+  // Authoritative single-backend verified A/B load (never mixes anchor from one backend with slot from another!).
   async _loadVerifiedAB() {
     try {
-      let rawAnc = '';
-      let getSlot = async (s) => globalThis.localStorage?.getItem(s === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1) || '';
       const opfs = await this._getOpfsRoot();
+      let rawAnc = '';
+      let getSlot = null;
       if (opfs) {
+        this.storageBackend = 'OPFS';
+        getSlot = async (s) => {
+          const sh = await opfs.getFileHandle(s === 0 ? 'alienkey_slot0_v2.hex' : 'alienkey_slot1_v2.hex');
+          return await (await sh.getFile()).text();
+        };
         try {
           const ah = await opfs.getFileHandle('alienkey_anchor_v2.json');
           rawAnc = await (await ah.getFile()).text();
-          this.storageBackend = 'OPFS';
-          getSlot = async (s) => {
-            const sh = await opfs.getFileHandle(s === 0 ? 'alienkey_slot0_v2.hex' : 'alienkey_slot1_v2.hex');
-            return await (await sh.getFile()).text();
-          };
-        } catch (_) { rawAnc = ''; }
-      }
-      if (!rawAnc) {
-        rawAnc = globalThis.localStorage?.getItem(STORAGE_KEY_ANCHOR) || '';
-        if (rawAnc) this.storageBackend = 'localStorage';
+        } catch (err) {
+          if (err && err.name === 'NotFoundError') rawAnc = '';
+          else return { ok: false, error: `ERR_IO: OPFS anchor read failed (${String(err?.message || err)})` };
+        }
+      } else if (globalThis.localStorage) {
+        this.storageBackend = 'localStorage';
+        rawAnc = globalThis.localStorage.getItem(STORAGE_KEY_ANCHOR) || '';
+        getSlot = async (s) => globalThis.localStorage.getItem(s === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1) || '';
+      } else {
+        this.storageBackend = 'memory';
+        return { ok: true, empty: true };
       }
       if (!rawAnc) return { ok: true, empty: true };
       const anc = JSON.parse(rawAnc);
-      if (!anc || !HEX64_RE.test(anc.anchorSha256 || '') || !(anc.slot === 0 || anc.slot === 1)) {
+      if (!anc || !HEX64_RE.test(anc.anchorSha256 || '') || !(anc.slot === 0 || anc.slot === 1) ||
+          !Number.isSafeInteger(anc.vaultGen) || anc.vaultGen < 1) {
         return { ok: false, error: 'ERR_CORRUPT: malformed persisted A/B anchor' };
       }
       const hex = await getSlot(anc.slot);
@@ -144,9 +203,9 @@ export class AlienVaultBridge {
       if ((await sha256HexBrowser(bytes)) !== anc.anchorSha256) {
         return { ok: false, error: 'ERR_CORRUPT: active A/B slot SHA-256 mismatch against anchor' };
       }
-      if (Number(anc.vaultGen || 0) < this.vaultGen) return { ok: false, error: 'ERR_ROLLBACK: persisted vault_gen regressed' };
+      if (anc.vaultGen < this.vaultGen) return { ok: false, error: 'ERR_ROLLBACK: persisted vault_gen regressed' };
       this.activeSlot = anc.slot;
-      this.vaultGen = Number(anc.vaultGen || 1);
+      this.vaultGen = anc.vaultGen;
       this.anchorSha256 = anc.anchorSha256;
       this.vaultHex = hex;
       this.prodKdf = Boolean(anc.prodKdf);
@@ -156,39 +215,47 @@ export class AlienVaultBridge {
     }
   }
 
-  _persistAB(newHex, newAnchorSha, newGen) {
-    const nextSlot = 1 - (this.activeSlot & 1);
-    const slotKey = nextSlot === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1;
-    const ancJson = JSON.stringify({ slot: nextSlot, vaultGen: newGen, anchorSha256: newAnchorSha, prodKdf: this.prodKdf });
-    try {
-      if (globalThis.localStorage) {
-        globalThis.localStorage.setItem(slotKey, newHex);
-        globalThis.localStorage.setItem(STORAGE_KEY_ANCHOR, ancJson);
-        if (this.storageBackend === 'memory') this.storageBackend = 'localStorage';
-      }
-      this._getOpfsRoot().then(async (opfs) => {
-        if (!opfs) return;
-        try {
+  // Strictly serialized, AWAITED atomic A/B commit: writes inactive slot FIRST, closes it, THEN writes anchor!
+  async _persistAB(newHex, newAnchorSha, newGen) {
+    if (!Number.isSafeInteger(newGen) || newGen < 1) {
+      return { ok: false, error: 'ERR_CORRUPT: invalid vault_gen from wasm' };
+    }
+    const runWrite = async () => {
+      const nextSlot = 1 - (this.activeSlot & 1);
+      const ancJson = JSON.stringify({ slot: nextSlot, vaultGen: newGen, anchorSha256: newAnchorSha, prodKdf: this.prodKdf });
+      try {
+        const opfs = await this._getOpfsRoot();
+        if (opfs) {
           const sf = await opfs.getFileHandle(nextSlot === 0 ? 'alienkey_slot0_v2.hex' : 'alienkey_slot1_v2.hex', { create: true });
           const sw = await sf.createWritable(); await sw.write(newHex); await sw.close();
           const af = await opfs.getFileHandle('alienkey_anchor_v2.json', { create: true });
           const aw = await af.createWritable(); await aw.write(ancJson); await aw.close();
           this.storageBackend = 'OPFS';
-        } catch (_) {}
-      }).catch(() => {});
-      this.activeSlot = nextSlot; this.vaultHex = newHex; this.anchorSha256 = newAnchorSha; this.vaultGen = newGen;
-      return { ok: true };
-    } catch (err) {
-      this.storeUncertain = true;
-      return { ok: false, error: `ERR_STATE: STORE-UNCERTAIN (A/B persist failed: ${String(err?.message || err)})` };
-    }
+        } else if (globalThis.localStorage) {
+          const slotKey = nextSlot === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1;
+          globalThis.localStorage.setItem(slotKey, newHex);
+          globalThis.localStorage.setItem(STORAGE_KEY_ANCHOR, ancJson);
+          this.storageBackend = 'localStorage';
+        } else {
+          this.storageBackend = 'memory';
+        }
+        this.activeSlot = nextSlot; this.vaultHex = newHex; this.anchorSha256 = newAnchorSha; this.vaultGen = newGen;
+        return { ok: true };
+      } catch (err) {
+        this.storeUncertain = true;
+        return { ok: false, error: `ERR_STATE: STORE-UNCERTAIN (A/B persist failed: ${String(err?.message || err)})` };
+      }
+    };
+    const p = this._persistChain.then(runWrite, runWrite);
+    this._persistChain = p.catch(() => {});
+    return p;
   }
 
   async _acquireOwnerWebLock() {
     if (this.ownerLockHeld) return true;
     const hasLocks = Boolean(globalThis.navigator?.locks && typeof globalThis.navigator.locks.request === 'function');
     if (!hasLocks) {
-      if (typeof window === 'undefined') { this.ownerLockHeld = true; return true; }
+      if (typeof window === 'undefined' || this.testHarness) { this.ownerLockHeld = true; return true; }
       return false;
     }
     return new Promise((resolve) => {
@@ -216,8 +283,9 @@ export class AlienVaultBridge {
   }
 
   async ensureLoaded(expectedLockEpoch = this.lockEpoch) {
+    await this._lockDrain;
+    if (this.lockEpoch !== expectedLockEpoch) throw new Error('ERR_REVOKED: lock fence fired');
     if (this.loaded && (this.port || this.inProc)) {
-      if (this.lockEpoch !== expectedLockEpoch) throw new Error('ERR_REVOKED: lock fence fired');
       return { ok: true, cid: this.verifiedCid, bytes: this.wasmBytesLen };
     }
     if (this._loadingPromise) {
@@ -252,8 +320,10 @@ export class AlienVaultBridge {
         this.workerInc++;
         if (typeof globalThis.Worker === 'function' && typeof globalThis.MessageChannel === 'function') {
           await this._spawnWorker(expectedLockEpoch);
-        } else {
+        } else if (typeof window === 'undefined' || this.testHarness) {
           this.inProc = createInProcVaultExec(this.wasmModule);
+        } else {
+          throw new Error('ERR_POLICY: isolated Web Worker unavailable in browser context');
         }
         if (this.lockEpoch !== expectedLockEpoch) { this._terminateWorkerNow(); throw new Error('ERR_REVOKED: lock fence fired during worker init'); }
         this.loaded = true;
@@ -266,6 +336,7 @@ export class AlienVaultBridge {
   }
 
   _terminateWorkerNow() {
+    if (typeof this._spawnAbort === 'function') { const ab = this._spawnAbort; this._spawnAbort = null; ab(); }
     if (this.worker) { try { this.worker.terminate(); } catch (_) {} }
     if (this.inProc) { try { this.inProc.terminate(); } catch (_) {} }
     this.worker = null; this.port = null; this.inProc = null; this.loaded = false;
@@ -277,12 +348,22 @@ export class AlienVaultBridge {
     this.worker = w; this.port = ch.port1;
     try {
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('ERR_TIMEOUT: vault_broker worker init timed out')), 4000);
-        w.onerror = (ev) => { clearTimeout(timer); reject(new Error(`ERR_STATE: worker error (${ev?.message || 'load'})`)); };
+        let done = false;
+        const finish = (fn, arg) => { if (done) return; done = true; clearTimeout(timer); this._spawnAbort = null; fn(arg); };
+        const timer = setTimeout(() => finish(reject, new Error('ERR_TIMEOUT: vault_broker worker init timed out')), 4000);
+        this._spawnAbort = () => finish(reject, new Error('ERR_REVOKED: worker init aborted by lock fence'));
+        w.onerror = (ev) => finish(reject, new Error(`ERR_STATE: worker error (${ev?.message || 'load'})`));
         this.port.onmessage = (ev) => {
           const d = ev.data;
-          if (d?.type === 'INIT_OK') { clearTimeout(timer); this.port.onmessage = (pev) => this._onWorkerReply(pev.data); resolve(); }
-          else if (d?.type === 'INIT_ERR') { clearTimeout(timer); reject(new Error(d.error || 'ERR_STATE: vault_broker init failed')); }
+          if (d?.type === 'INIT_OK') {
+            // Install operational crash & messageerror handlers right after INIT_OK!
+            w.onerror = () => { if (this.worker === w) this.onLockFence(); };
+            this.port.onmessageerror = () => { if (this.worker === w) this.onLockFence(); };
+            this.port.onmessage = (pev) => this._onWorkerReply(pev.data);
+            finish(resolve);
+          } else if (d?.type === 'INIT_ERR') {
+            finish(reject, new Error(d.error || 'ERR_STATE: vault_broker init failed'));
+          }
         };
         const copyBytes = this.wasmBytes.slice();
         w.postMessage({
@@ -306,21 +387,39 @@ export class AlienVaultBridge {
       p.resolve({ ok: false, error: 'ERR_STALE: reply discarded after lock_epoch advance' });
       return;
     }
+    if (msg.ok === false && typeof msg.error === 'string' &&
+        (msg.error.startsWith('ERR_TRAP:') || msg.error.startsWith('ERR_STATE: vaultd.wasm not initialized'))) {
+      p.resolve(msg);
+      this.onLockFence();
+      return;
+    }
     p.resolve(msg);
   }
 
-  async _callWorker(op, fields = {}, capLock = this.lockEpoch, capAuth = this.authEpoch) {
+  async _callWorker(op, fields = {}, capLock = this.lockEpoch, capAuth = this.authEpoch, mutating = false) {
     try { await this.ensureLoaded(capLock); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
     if (this.lockEpoch !== capLock || this.authEpoch !== capAuth) return { ok: false, error: 'ERR_REVOKED: epoch changed before dispatch' };
     let seedHex = '';
-    if (op === 'INIT_DEMO' || op === 'UNLOCK_LIST' || op === 'BLIND_EXEC' || op === 'RUN_V2_LAB') {
+    if (this.inProc && (op === 'INIT_DEMO' || op === 'UNLOCK_LIST' || op === 'BLIND_EXEC' ||
+        op === 'ADD_ENTRY' || op === 'DELETE_ENTRY' || op === 'GEN_PASSWORD' || op === 'ROTATE_PASS')) {
       try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
     }
     const reqId = this.reqSeq++;
-    const payload = { reqId, op, bootId: this.bootId, workerInc: this.workerInc, authEpoch: capAuth, lockEpoch: capLock, seedHex, prodKdf: this.prodKdf, ...fields };
+    // Spread caller fields FIRST so envelope keys can NEVER be overridden!
+    const payload = {
+      ...fields, reqId, op, bootId: this.bootId, workerInc: this.workerInc,
+      authEpoch: capAuth, lockEpoch: capLock, seedHex,
+      prodKdf: typeof fields.prodKdf === 'boolean' ? fields.prodKdf : this.prodKdf,
+    };
     if (this.inProc) return this.inProc.run(payload);
+    const timeoutMs = (op === 'INIT_DEMO' || op === 'UNLOCK_LIST' || op === 'ROTATE_PASS') && payload.prodKdf ? 30000 : 15000;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => { this.pending.delete(reqId); resolve({ ok: false, error: 'ERR_TIMEOUT: vault_broker timed out' }); }, 15000);
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        if (mutating) this.storeUncertain = true;
+        this.onLockFence();
+        resolve({ ok: false, error: 'ERR_TIMEOUT: vault_broker timed out (executor terminated)' });
+      }, timeoutMs);
       this.pending.set(reqId, { resolve: (r) => { clearTimeout(timer); resolve(r); } });
       try { this.port.postMessage(payload); }
       catch (err) { clearTimeout(timer); this.pending.delete(reqId); resolve({ ok: false, error: `ERR_IO: ${String(err?.message || err)}` }); }
@@ -328,29 +427,50 @@ export class AlienVaultBridge {
   }
 
   async unlockVault(passphrase, opts = {}) {
+    // Capture invocation epochs BEFORE queuing so a queued unlock NEVER crosses a lock/auth fence!
+    const ep = this.lockEpoch, aep = this.authEpoch, ugen = ++this.unlockAttemptGen;
     return this._enqueue(async () => {
+      if (this.lockEpoch !== ep || this.authEpoch !== aep || this.unlockAttemptGen !== ugen) {
+        return { ok: false, error: 'ERR_REVOKED: queued unlock cancelled by lock/auth fence' };
+      }
       const pass = String(passphrase || '');
       if (!pass) return { ok: false, error: 'ERR_ARG: passphrase required' };
       if (this.storeUncertain) return { ok: false, error: 'ERR_STATE: STORE-UNCERTAIN (reconciliation required)' };
-      const ep = this.lockEpoch, aep = this.authEpoch, ugen = ++this.unlockAttemptGen;
-      if (typeof opts.prodKdf === 'boolean') this.prodKdf = opts.prodKdf;
       try { await this.ensureLoaded(ep); } catch (err) {
-        this.lastStatus = String(err?.message || err); this._pushAudit('DENIED', this.lastStatus); this._emitChange(); return { ok: false, error: this.lastStatus };
+        this.lastStatus = String(err?.message || err); this._pushAudit('DENIED', this.lastStatus); this._emitChange();
+        return { ok: false, error: this.lastStatus };
       }
-      if (!opts.freshDemo && !this.vaultHex) {
+      // Always reload authoritative storage after acquiring owner lock (prevents cross-tab stale overwrite!).
+      if (!opts.freshDemo) {
         const loaded = await this._loadVerifiedAB();
-        if (!loaded.ok) { this.lastStatus = loaded.error; this._pushAudit('DENIED', loaded.error); this._emitChange(); return { ok: false, error: loaded.error }; }
+        if (!loaded.ok) {
+          this.lastStatus = loaded.error; this._pushAudit('DENIED', loaded.error); this._emitChange();
+          await this.onLockFence();
+          return { ok: false, error: loaded.error };
+        }
       }
-      if (this.lockEpoch !== ep || this.authEpoch !== aep || this.unlockAttemptGen !== ugen) return { ok: false, error: 'ERR_REVOKED: unlock cancelled' };
+      if (this.lockEpoch !== ep || this.authEpoch !== aep || this.unlockAttemptGen !== ugen) {
+        return { ok: false, error: 'ERR_REVOKED: unlock cancelled' };
+      }
       let res;
+      const effProd = (!this.vaultHex || opts.freshDemo)
+        ? (typeof opts.prodKdf === 'boolean' ? opts.prodKdf : false)
+        : this.prodKdf;
       if (!this.vaultHex || opts.freshDemo) {
-        res = await this._callWorker('INIT_DEMO', { pass, prodKdf: this.prodKdf }, ep, aep);
+        this.prodKdf = effProd;
+        res = await this._callWorker('INIT_DEMO', { pass, prodKdf: effProd }, ep, aep, true);
         if (res.ok && this.lockEpoch === ep && this.authEpoch === aep && this.unlockAttemptGen === ugen) {
-          const per = this._persistAB(res.vault_hex, res.anchor_sha256, Number(res.vault_gen || 1));
-          if (!per.ok) return per;
+          const per = await this._persistAB(res.vault_hex, res.anchor_sha256, Number(res.vault_gen || 1));
+          if (!per.ok) {
+            this.lastStatus = per.error; this._pushAudit('DENIED', per.error);
+            await this.onLockFence();
+            return per;
+          }
         }
       } else {
-        res = await this._callWorker('UNLOCK_LIST', { vaultHex: this.vaultHex, expectedAnchorSha256: this.anchorSha256, pass, prodKdf: this.prodKdf }, ep, aep);
+        res = await this._callWorker('UNLOCK_LIST', {
+          vaultHex: this.vaultHex, expectedAnchorSha256: this.anchorSha256, pass, prodKdf: effProd,
+        }, ep, aep, false);
       }
       if (this.lockEpoch !== ep || this.authEpoch !== aep || this.unlockAttemptGen !== ugen) {
         this._pushAudit('DENIED', 'Late unlock discarded by Root 18 lock fence'); this._emitChange();
@@ -358,27 +478,111 @@ export class AlienVaultBridge {
       }
       if (!res.ok) { this._pushAudit('DENIED', `Unlock failed: ${res.error}`); this.lastStatus = res.error; this._emitChange(); return res; }
       this.locked = false; this.wipeAcked = true;
+      if (Number.isSafeInteger(res.vault_gen) && res.vault_gen >= 1) this.vaultGen = res.vault_gen;
       this.entries = Array.isArray(res.entries) ? res.entries : [];
       this.selectedId = this.entries[0]?.id || 0;
-      this.clearReveals(); this.leases = [];
-      this.lastStatus = `Unlocked (AOSVLT1 gen=${res.vault_gen}, ${this.entries.length} entries; VMK sealed in vaultd.wasm)`;
-      this._pushAudit('UNLOCKED', `Vault unlocked (${this.prodKdf ? 'Argon2id 19.5 MiB prod' : 'demo KDF'}; 0 main-thread secrets)`);
+      this.clearReveals(); this.leases = []; this.healthReport = null;
+      this.lastStatus = `Unlocked (gen=${this.vaultGen}, ${this.entries.length} entries, ${this.storageBackend})`;
+      this._pushAudit('UNLOCKED', `Vault unlocked (${this.prodKdf ? 'Argon2id 19.5 MiB prod' : 'demo KDF'}; store=${this.storageBackend})`);
       this._emitChange();
-      return { ok: true, entries: this.entries, vaultGen: this.vaultGen, anchorSha256: this.anchorSha256 };
+      return { ok: true, entries: this.entries, vaultGen: this.vaultGen, anchorSha256: this.anchorSha256, storageBackend: this.storageBackend };
+    });
+  }
+
+  async addEntry({ catId = 3, label = '', username = '', url = '', secret = '' } = {}) {
+    const ep = this.lockEpoch, aep = this.authEpoch;
+    return this._enqueue(async () => {
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
+      }
+      const r = await this._callWorker('ADD_ENTRY', { catId, label, username, url, secret }, ep, aep, true);
+      if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: add cancelled' };
+      if (!r.ok) { this.lastStatus = r.error; this._pushAudit('DENIED', `Add failed: ${r.error}`); this._emitChange(); return r; }
+      const per = await this._persistAB(r.vault_hex, r.anchor_sha256, Number(r.vault_gen));
+      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
+      this.entries = Array.isArray(r.entries) ? r.entries : this.entries;
+      this.healthReport = null;
+      this.lastStatus = `Added entry #${r.entry_id} (persisted gen=${this.vaultGen} -> ${this.storageBackend})`;
+      this._pushAudit('CREATED', `Entry #${r.entry_id} persisted (gen=${this.vaultGen}, ${this.storageBackend})`);
+      this._emitChange();
+      return { ok: true, entryId: r.entry_id, vaultGen: this.vaultGen, entries: this.entries };
+    });
+  }
+
+  async deleteEntry(entryId) {
+    const ep = this.lockEpoch, aep = this.authEpoch;
+    return this._enqueue(async () => {
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
+      }
+      const r = await this._callWorker('DELETE_ENTRY', { entryId }, ep, aep, true);
+      if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: delete cancelled' };
+      if (!r.ok) { this.lastStatus = r.error; this._pushAudit('DENIED', `Delete #${entryId} failed: ${r.error}`); this._emitChange(); return r; }
+      const per = await this._persistAB(r.vault_hex, r.anchor_sha256, Number(r.vault_gen));
+      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
+      this.entries = Array.isArray(r.entries) ? r.entries : this.entries;
+      this.revealedMap.delete(entryId);
+      this.healthReport = null;
+      this.lastStatus = `Deleted entry #${entryId} (persisted gen=${this.vaultGen} -> ${this.storageBackend})`;
+      this._pushAudit('DELETED', `Entry #${entryId} deleted (gen=${this.vaultGen})`);
+      this._emitChange();
+      return { ok: true, deletedId: entryId, vaultGen: this.vaultGen, entries: this.entries };
+    });
+  }
+
+  async generatePassword(length = 24) {
+    const ep = this.lockEpoch, aep = this.authEpoch;
+    return this._enqueue(async () => {
+      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked' };
+      return this._callWorker('GEN_PASSWORD', { length }, ep, aep, false);
+    });
+  }
+
+  async runHealthAudit() {
+    const ep = this.lockEpoch, aep = this.authEpoch;
+    return this._enqueue(async () => {
+      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked' };
+      const r = await this._callWorker('HEALTH_AUDIT', {}, ep, aep, false);
+      if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: health audit cancelled' };
+      if (r.ok) {
+        this.healthReport = { total: r.total, weak: r.weak, reused: r.reused, legacyTotp: r.legacy_totp };
+        this.lastStatus = `Health audit: ${r.total} entries, ${r.weak} weak, ${r.reused} reused`;
+        this._pushAudit('HEALTH', this.lastStatus);
+        this._emitChange();
+      }
+      return r;
+    });
+  }
+
+  async rotatePassphrase(oldPass, newPass) {
+    const ep = this.lockEpoch, aep = this.authEpoch;
+    return this._enqueue(async () => {
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
+      }
+      const r = await this._callWorker('ROTATE_PASS', { oldPass, newPass, prodKdf: this.prodKdf }, ep, aep, true);
+      if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: rotation cancelled' };
+      if (!r.ok) { this.lastStatus = r.error; this._pushAudit('DENIED', `Passphrase rotation failed: ${r.error}`); this._emitChange(); return r; }
+      const per = await this._persistAB(r.vault_hex, r.anchor_sha256, Number(r.vault_gen));
+      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
+      this.lastStatus = `Master passphrase rotated (gen=${this.vaultGen} -> ${this.storageBackend})`;
+      this._pushAudit('ROTATED', `Master VMK re-wrapped (gen=${this.vaultGen})`);
+      this._emitChange();
+      return { ok: true, vaultGen: this.vaultGen };
     });
   }
 
   async revealOrTotp(entryId, callerDom = 19, opts = {}) {
+    const ep = this.lockEpoch, aep = this.authEpoch;
     return this._enqueue(async () => {
-      if (this.locked) return { ok: false, error: 'ERR_STATE: vault locked' };
-      const ep = this.lockEpoch, aep = this.authEpoch;
+      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked' };
       let receiptId = Number.isInteger(opts.receiptId) ? opts.receiptId : 0;
       if (receiptId === 0 && !opts.skipReceipt) {
-        const rc = await this._callWorker('ISSUE_REVEAL_RECEIPT', { entryId }, ep, aep);
+        const rc = await this._callWorker('ISSUE_REVEAL_RECEIPT', { entryId }, ep, aep, false);
         if (!rc.ok) return rc;
         receiptId = rc.receipt_id;
       }
-      const r = await this._callWorker('REVEAL_OR_TOTP', { callerDom, entryId, receiptId }, ep, aep);
+      const r = await this._callWorker('REVEAL_OR_TOTP', { callerDom, entryId, receiptId }, ep, aep, false);
       if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: reveal cancelled' };
       if (r.ok && callerDom === 19) {
         this.revealedMap.set(entryId, { value: r.value, remSec: r.totp_rem_sec, kind: r.kind });
@@ -388,6 +592,10 @@ export class AlienVaultBridge {
           this._revealTimers.delete(entryId); this.revealedMap.delete(entryId); this._emitChange();
         }, ttlMs));
         this._pushAudit('REVEALED', `Single-use receipt #${receiptId} burned -> entry #${entryId} (auto-clears <= 30s)`);
+      } else if (r.ok && callerDom !== 19) {
+        this._pushAudit('ALERT', `Unexpected reveal for non-UI caller dom=${callerDom}`);
+        this._emitChange();
+        return { ok: false, error: 'ERR_PERM: non-UI reveal blocked by bridge' };
       } else {
         this._pushAudit('DENIED', `Reveal blocked (dom=${callerDom}, entry #${entryId}): ${r.error}`);
       }
@@ -406,6 +614,13 @@ export class AlienVaultBridge {
       this._emitChange();
       return { ok: false, error: this.lastStatus };
     }
+    const cdUntil = this.agentCooldownUntil.get(13) || 0;
+    if (!this.testHarness && monoNowMs() < cdUntil) {
+      const rem = Math.ceil((cdUntil - monoNowMs()) / 1000);
+      this.lastStatus = `ERR_COOLDOWN: agent dom=13 cooldown active (${rem}s remaining)`;
+      this._emitChange();
+      return { ok: false, error: this.lastStatus };
+    }
     const mode = e.kind === 9 ? 2 : e.kind === 10 ? 3 : e.kind === 11 ? 4 : e.cat === 2 ? 5 : 1;
     this.consentModal = { entry: e, agentDom: 13, agentName: 'alien-ai (dom=13)', mode, passkeyOnlyOnce: mode === 2, openedMonoMs: monoNowMs(), armed: false };
     this._emitChange();
@@ -415,6 +630,9 @@ export class AlienVaultBridge {
   async decideBlindConsent(decision, scopeTier = 1, opts = {}) {
     const m = this.consentModal;
     if (!m) return { ok: false, error: 'ERR_STATE: no pending consent modal' };
+    if (decision === 1 && ((scopeTier !== 1 && scopeTier !== 2) || (m.passkeyOnlyOnce && scopeTier !== 1))) {
+      return { ok: false, error: 'ERR_ARG: invalid scopeTier for credential mode' };
+    }
     const elapsed = (this.testHarness && opts.forceElapsedMs !== undefined) ? Number(opts.forceElapsedMs) : (monoNowMs() - m.openedMonoMs);
     if (decision === 1 && elapsed < ARM_DELAY_MS) {
       this._pushAudit('DENIED', `Pre-400ms click blocked (${Math.round(elapsed)}ms < 400ms anti-clickjacking)`);
@@ -424,13 +642,14 @@ export class AlienVaultBridge {
     }
     this.consentModal = null;
     if (decision !== 1) {
-      this._pushAudit('DENIED', `User denied blind delegation for ${m.agentName} -> ${m.entry.target}`);
+      this.agentCooldownUntil.set(m.agentDom, monoNowMs() + 10000);
+      this._pushAudit('DENIED', `User denied blind delegation for ${m.agentName} -> ${m.entry.target} (10s cooldown armed)`);
       this.lastStatus = 'Delegation denied (10s agent cooldown armed)';
       this._emitChange();
       return { ok: false, error: 'ERR_DENIED: user denied blind delegation' };
     }
     const ep = this.lockEpoch, aep = this.authEpoch;
-    const mintRes = await this._enqueue(() => this._callWorker('MINT_LEASE', { agentDom: m.agentDom, entryId: m.entry.id, authMode: m.mode, scopeTier }, ep, aep));
+    const mintRes = await this._enqueue(() => this._callWorker('MINT_LEASE', { agentDom: m.agentDom, entryId: m.entry.id, authMode: m.mode, scopeTier }, ep, aep, false));
     if (!mintRes.ok || this.lockEpoch !== ep || this.authEpoch !== aep) {
       this.lastStatus = mintRes.error || 'ERR_REVOKED: mint cancelled'; this._pushAudit('DENIED', this.lastStatus); this._emitChange();
       return { ok: false, error: this.lastStatus };
@@ -442,33 +661,39 @@ export class AlienVaultBridge {
     };
     this.leases.unshift(lease);
     this._pushAudit('MINTED', `Wasm Lease #${lease.id}: ${lease.agentName} -> ${lease.target} (${lease.maxUses}x, BLIND ONLY)`);
-    const execRes = await this.executeBlindLease(lease.id, { topFrame: 1 });
+    const topF = (typeof window !== 'undefined' && window.top !== window.self) ? 0 : 1;
+    const execRes = await this.executeBlindLease(lease.id, { topFrame: topF });
     this._emitChange();
     return { ok: execRes.ok, lease, exec: execRes };
   }
 
   async executeBlindLease(leaseId, opts = {}) {
+    const ep = this.lockEpoch, aep = this.authEpoch, rgen = this.revokeGen;
     return this._enqueue(async () => {
       const l = this.leases.find((x) => x.id === leaseId);
-      if (this.locked || this.storeUncertain || !l || !l.active || l.used >= l.maxUses) {
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep ||
+          this.revokeGen !== rgen || !l || !l.active || l.used >= l.maxUses) {
         this._pushAudit('DENIED', `Lease #${leaseId} inactive, revoked or exhausted`); this._emitChange();
         return { ok: false, error: 'ERR_REVOKED: lease inactive or expired' };
       }
-      const ep = this.lockEpoch, aep = this.authEpoch;
       let chalHex = '';
       if (l.mode === 2) {
         try { chalHex = typeof opts.chalHex === 'string' && opts.chalHex.length >= 32 ? opts.chalHex : randomHex(32); }
         catch (err) { return { ok: false, error: String(err?.message || err) }; }
       }
+      const effTop = (this.testHarness && opts.topFrame !== undefined) ? opts.topFrame : ((typeof window !== 'undefined' && window.top !== window.self) ? 0 : 1);
       const r = await this._callWorker('BLIND_EXEC', {
-        leaseId: l.id, agentDom: l.agentDom, entryId: l.entryId, authMode: l.mode, topFrame: opts.topFrame ?? 1, chalHex,
-      }, ep, aep);
-      if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: blind exec cancelled' };
+        leaseId: l.id, agentDom: l.agentDom, entryId: l.entryId, authMode: l.mode, topFrame: effTop, chalHex,
+      }, ep, aep, l.mode === 2);
+      if (this.lockEpoch !== ep || this.authEpoch !== aep || this.revokeGen !== rgen || !l.active) {
+        return { ok: false, error: 'ERR_REVOKED: blind exec cancelled by lock/revoke fence' };
+      }
       if (r.ok) {
         l.used++;
         if (l.used >= l.maxUses) l.active = false;
         if (r.vault_hex && r.anchor_sha256) {
-          const per = this._persistAB(r.vault_hex, r.anchor_sha256, this.vaultGen + 1);
+          const nextGen = Number.isSafeInteger(r.vault_gen) && r.vault_gen > this.vaultGen ? r.vault_gen : (this.vaultGen + 1);
+          const per = await this._persistAB(r.vault_hex, r.anchor_sha256, nextGen);
           if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
         }
         this.lastStatus = `INJECTED_BLIND (${r.mode}) rcpt=${String(r.receipt_hmac || '').slice(0, 12)}.. (0 secret bytes to agent)`;
@@ -482,17 +707,32 @@ export class AlienVaultBridge {
   }
 
   async revokeLease(leaseId) {
+    const ep = this.lockEpoch, aep = this.authEpoch;
+    this.revokeGen++;
     for (const l of this.leases) { if (leaseId === 0 || l.id === leaseId) l.active = false; }
+    let okWasm = true;
     if (!this.locked && this.loaded) {
-      await this._enqueue(() => this._callWorker('REVOKE_LEASE', { leaseId }, this.lockEpoch, this.authEpoch));
+      const r = await this._enqueue(async () => {
+        if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED' };
+        return this._callWorker('REVOKE_LEASE', { leaseId }, ep, aep, false);
+      });
+      okWasm = Boolean(r && r.ok);
     }
-    this._pushAudit('REVOKED', leaseId === 0 ? 'KILL ALL LEASES executed inside vaultd.wasm' : `Lease #${leaseId} revoked inside vaultd.wasm`);
-    this.lastStatus = leaseId === 0 ? 'All active leases revoked' : `Lease #${leaseId} revoked`;
+    if (!okWasm) {
+      this.storeUncertain = true;
+      this._pushAudit('REVOKE-FAILED', `Lease #${leaseId} Wasm revoke failed; marked uncertain`);
+      this.lastStatus = 'ERR_STATE: lease revoke failed (vault marked uncertain)';
+    } else {
+      this._pushAudit('REVOKED', leaseId === 0 ? 'KILL ALL LEASES executed inside vaultd.wasm' : `Lease #${leaseId} revoked inside vaultd.wasm`);
+      this.lastStatus = leaseId === 0 ? 'All active leases revoked' : `Lease #${leaseId} revoked`;
+    }
     this._emitChange();
+    return { ok: okWasm };
   }
 
   async ensureV2Loaded() {
-    if (this.v2WasmBytes && this.v2WasmModule) {
+    const spec = this.manifest?.vaultd_v2;
+    if (this.v2WasmBytes && this.v2WasmModule && spec && this.v2VerifiedCid === spec.cid) {
       return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
     }
     if (this._v2LoadingPromise) {
@@ -500,7 +740,6 @@ export class AlienVaultBridge {
       return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
     }
     this._v2LoadingPromise = (async () => {
-      const spec = this.manifest?.vaultd_v2;
       if (!spec || spec.file !== 'vaultd_v2.wasm' || !HEX64_RE.test(spec.cid || '')) {
         throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_v2 SHA-256 pin');
       }
@@ -514,73 +753,100 @@ export class AlienVaultBridge {
       if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_POLICY: vaultd_v2.wasm must have 0 imports');
       this.v2WasmBytes = buf; this.v2WasmModule = mod; this.v2VerifiedCid = gotCid;
     })();
-    try {
-      await this._v2LoadingPromise;
-      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
-    } finally {
-      this._v2LoadingPromise = null;
+    try { await this._v2LoadingPromise; return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength }; }
+    finally { this._v2LoadingPromise = null; }
+  }
+
+  async ensurePqLoaded() {
+    const spec = this.manifest?.vaultd_pq;
+    if (this.pqWasmBytes && this.pqWasmModule && spec && this.pqVerifiedCid === spec.cid) {
+      return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength };
     }
+    if (this._pqLoadingPromise) {
+      await this._pqLoadingPromise;
+      return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength };
+    }
+    this._pqLoadingPromise = (async () => {
+      if (!spec || spec.file !== 'vaultd_pq.wasm' || !HEX64_RE.test(spec.cid || '')) {
+        throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_pq SHA-256 pin');
+      }
+      this.pqFetchCount++;
+      const resp = await this.fetchFn('./vaultd_pq.wasm');
+      if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd_pq.wasm fetch failed (${resp?.status || 0})`);
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      const gotCid = await sha256HexBrowser(buf);
+      if (gotCid !== spec.cid) throw new Error(`ERR_CORRUPT: vaultd_pq.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
+      const mod = await WebAssembly.compile(buf);
+      if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_POLICY: vaultd_pq.wasm must have 0 imports');
+      this.pqWasmBytes = buf; this.pqWasmModule = mod; this.pqVerifiedCid = gotCid;
+    })();
+    try { await this._pqLoadingPromise; return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength }; }
+    finally { this._pqLoadingPromise = null; }
   }
 
   async runV2Lab(demoKind, extra = {}) {
+    const ep = this.lockEpoch, aep = this.authEpoch;
     return this._enqueue(async () => {
-      if (this.locked) return { ok: false, error: 'ERR_STATE: unlock AlienKey first' };
+      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_STATE: unlock AlienKey first' };
+      }
       const validKinds = ['rk1', 'hw_uv1', 'sync_relay', 'pq_hybrid', 'import_user', 'backup_export'];
       if (!validKinds.includes(demoKind)) {
         const errMsg = `ERR_NOSYS: unknown v2 demo ${String(demoKind)}`;
-        this.lastStatus = errMsg;
-        this._emitChange();
+        this.lastStatus = errMsg; this._emitChange();
         return { ok: false, error: errMsg };
       }
-      const ep = this.lockEpoch, aep = this.authEpoch;
+      const isPq = demoKind === 'pq_hybrid';
       try {
-        await this.ensureV2Loaded();
+        if (isPq) await this.ensurePqLoaded(); else await this.ensureV2Loaded();
       } catch (err) {
         if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
-          return { ok: false, error: 'ERR_REVOKED: v2 lab cancelled by lock fence' };
+          return { ok: false, error: 'ERR_REVOKED: lab cancelled by lock fence' };
         }
-        this.lastStatus = String(err?.message || err);
-        this._emitChange();
+        this.lastStatus = String(err?.message || err); this._emitChange();
         return { ok: false, error: this.lastStatus };
       }
       if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
-        return { ok: false, error: 'ERR_REVOKED: v2 lab cancelled by lock fence' };
+        return { ok: false, error: 'ERR_REVOKED: lab cancelled by lock fence' };
       }
-      let seedHex = '';
-      try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
       let r;
       if (this.port) {
-        const copyV2 = this.v2WasmBytes.slice();
+        const copyBytes = (isPq ? this.pqWasmBytes : this.v2WasmBytes).slice();
         const reqId = this.reqSeq++;
         r = await new Promise((resolve) => {
-          const timer = setTimeout(() => { this.pending.delete(reqId); resolve({ ok: false, error: 'ERR_TIMEOUT: v2 lab timed out' }); }, 20000);
+          const timer = setTimeout(() => { this.pending.delete(reqId); this.onLockFence(); resolve({ ok: false, error: 'ERR_TIMEOUT: lab timed out' }); }, 20000);
           this.pending.set(reqId, { resolve: (d) => { clearTimeout(timer); resolve(d); } });
           try {
-            this.port.postMessage({
-              reqId, op: 'RUN_V2_LAB', bootId: this.bootId, workerInc: this.workerInc,
-              authEpoch: aep, lockEpoch: ep, demoKind, seedHex, v2WasmBytes: copyV2,
+            const msg = {
+              reqId, op: isPq ? 'RUN_PQ_LAB' : 'RUN_V2_LAB', bootId: this.bootId, workerInc: this.workerInc,
+              authEpoch: aep, lockEpoch: ep, demoKind,
               importFormat: extra.importFormat || '', importText: extra.importText || '', backupPass: extra.backupPass || '',
-            }, [copyV2.buffer]);
+            };
+            if (isPq) msg.pqWasmBytes = copyBytes; else msg.v2WasmBytes = copyBytes;
+            this.port.postMessage(msg, [copyBytes.buffer]);
           } catch (err) {
-            clearTimeout(timer);
-            this.pending.delete(reqId);
+            clearTimeout(timer); this.pending.delete(reqId);
             resolve({ ok: false, error: `ERR_IO: worker postMessage failed (${String(err?.message || err)})` });
           }
         });
       } else if (this.inProc) {
-        r = runInProcV2Lab(this.v2WasmModule, demoKind, seedHex, extra);
+        let seedHex = '';
+        try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
+        r = runInProcV2Lab(isPq ? this.pqWasmModule : this.v2WasmModule, demoKind, seedHex, extra);
       } else {
         return { ok: false, error: 'ERR_REVOKED: vault_broker worker unavailable' };
       }
       if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
-        return { ok: false, error: 'ERR_REVOKED: v2 lab result discarded after lock fence' };
+        return { ok: false, error: 'ERR_REVOKED: lab result discarded after lock fence' };
       }
       if (r?.ok) {
         this.v2Results[demoKind] = r;
-        this._pushAudit('V2-LAB', `${demoKind} PASS (0-import vaultd_v2.wasm)`);
-        this.lastStatus = `AlienKey v2 Lab (${demoKind}): PASS`;
+        if (demoKind === 'rk1' || demoKind === 'backup_export') this._armRk1Ttl();
+        const modName = isPq ? 'vaultd_pq.wasm' : 'vaultd_v2.wasm';
+        this._pushAudit(isPq ? 'PQ-LAB' : 'V2-LAB', `${demoKind} PASS (0-import ${modName})`);
+        this.lastStatus = `AlienKey ${isPq ? 'v2.1 PQ' : 'v2'} Lab (${demoKind}): PASS`;
       } else {
-        this.lastStatus = String(r?.error || 'ERR_STATE: v2 lab failed');
+        this.lastStatus = String(r?.error || 'ERR_STATE: lab failed');
       }
       this._emitChange();
       return r;
@@ -590,15 +856,15 @@ export class AlienVaultBridge {
   async probeBrowserWebAuthn() {
     try {
       const pkc = globalThis.PublicKeyCredential;
-      if (!pkc) { this.webAuthnStatus = 'PublicKeyCredential unavailable (COSE UV=1 active)'; }
+      if (!pkc) { this.webAuthnStatus = 'PublicKeyCredential unavailable'; }
       else if (typeof pkc.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
         const avail = await pkc.isUserVerifyingPlatformAuthenticatorAvailable();
-        this.webAuthnStatus = avail ? 'Platform UV READY (Touch ID / Face ID)' : 'WebAuthn API present (COSE UV=1 active)';
+        this.webAuthnStatus = avail ? 'Platform Authenticator READY (Touch ID / Face ID)' : 'WebAuthn API available (no platform UV)';
       } else {
         this.webAuthnStatus = 'WebAuthn API present';
       }
     } catch (_) {
-      this.webAuthnStatus = 'WebAuthn restricted (COSE UV=1 active)';
+      this.webAuthnStatus = 'WebAuthn API restricted';
     }
     this._emitChange();
     return this.webAuthnStatus;
@@ -610,10 +876,13 @@ export class AlienVaultBridge {
     let r;
     if (probeId === 'agent-reveal') r = await this.revealOrTotp(3, 13);
     else if (probeId === 'os-delegate') r = this.openBlindConsent(1);
-    else if (probeId === 'forged-receipt') r = await this._enqueue(() => this._callWorker('REVEAL_OR_TOTP', { callerDom: 19, entryId: 3, receiptId: 999999 }, ep, aep));
-    else if (probeId === 'unleased-blind') r = await this._enqueue(() => this._callWorker('BLIND_EXEC', { leaseId: 999999, agentDom: 13, entryId: 3, authMode: 1, topFrame: 1 }, ep, aep));
-    else if (probeId === 'path2-wasm') r = await this._enqueue(() => this._callWorker('BLIND_EXEC', { leaseId: 1, agentDom: 13, entryId: 5, authMode: 4, topFrame: 1 }, ep, aep));
+    else if (probeId === 'forged-receipt') r = await this._enqueue(() => this._callWorker('REVEAL_OR_TOTP', { callerDom: 19, entryId: 3, receiptId: 999999 }, ep, aep, false));
+    else if (probeId === 'unleased-blind') r = await this._enqueue(() => this._callWorker('BLIND_EXEC', { leaseId: 999999, agentDom: 13, entryId: 3, authMode: 1, topFrame: 1 }, ep, aep, false));
+    else if (probeId === 'path2-wasm') r = await this._enqueue(() => this._callWorker('BLIND_EXEC', { leaseId: 1, agentDom: 13, entryId: 5, authMode: 4, topFrame: 1 }, ep, aep, false));
     else return { ok: false, blocked: false, error: 'Unknown probe' };
+    if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
+      return { ok: false, blocked: false, error: 'ERR_REVOKED: lock fence' };
+    }
     const blocked = Boolean(r && r.ok === false);
     this._pushAudit(blocked ? 'BLOCKED' : 'ALERT', `Probe ${probeId}: ${r?.error || 'unexpected allow'}`);
     this.lastStatus = `Probe ${probeId} -> ${blocked ? 'BLOCKED: ' : 'FAILED: '}${r?.error || ''}`;
@@ -622,35 +891,50 @@ export class AlienVaultBridge {
   }
 
   async onLockFence() {
-    this.lockEpoch++; this.unlockAttemptGen++; this.locked = true; this.entries = [];
+    // Synchronously advance fence, detach worker/port, clear secrets & wipe DOM BEFORE awaiting wipe!
+    this.lockEpoch++; this.unlockAttemptGen++; this.revokeGen++;
+    this.locked = true; this.wipeAcked = false; this.entries = []; this.healthReport = null;
+    if (this.storageBackend !== 'memory') { this.vaultHex = ''; this.anchorSha256 = ''; }
     this._clearRevealTimers(); this.revealedMap.clear(); this.consentModal = null;
     this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null, pq_hybrid: null, import_user: null, backup_export: null };
     for (const l of this.leases) l.active = false;
     for (const [, p] of this.pending) p.resolve({ ok: false, error: 'ERR_REVOKED: lock fence' });
     this.pending.clear();
-    let acked = false;
-    if (this.inProc) {
-      const r = this.inProc.run({ op: 'WIPE_AND_ACK', bootId: this.bootId, workerInc: this.workerInc, lockEpoch: this.lockEpoch });
-      acked = Boolean(r?.acked);
-      this._terminateWorkerNow();
-    } else if (this.worker && this.port) {
-      const wRef = this.worker, pRef = this.port;
-      acked = await new Promise((resolve) => {
-        const reqId = this.reqSeq++;
-        const settle = (ok) => { try { wRef.terminate(); } catch (_) {} if (this.worker === wRef) { this.worker = null; this.port = null; this.loaded = false; } resolve(ok); };
-        const timer = setTimeout(() => { this.pending.delete(reqId); settle(false); }, 50);
-        this.pending.set(reqId, { resolve: (r) => { clearTimeout(timer); settle(Boolean(r?.acked)); } });
-        try { pRef.postMessage({ reqId, op: 'WIPE_AND_ACK', bootId: this.bootId, workerInc: this.workerInc, lockEpoch: this.lockEpoch }); }
-        catch (_) { clearTimeout(timer); this.pending.delete(reqId); settle(false); }
-      });
-    } else {
-      acked = true;
-    }
-    this._releaseOwnerWebLock();
-    this.wipeAcked = acked;
-    this.lastStatus = acked ? 'Vault locked - SecretSlots wiped' : 'Vault locked (forced stop)';
-    this._pushAudit('LOCKED', this.lastStatus);
+    if (typeof this._spawnAbort === 'function') { const ab = this._spawnAbort; this._spawnAbort = null; ab(); }
+    const wRef = this.worker, pRef = this.port, inRef = this.inProc;
+    this.worker = null; this.port = null; this.inProc = null; this.loaded = false;
+    this.lastStatus = 'Locking vault - wiping SecretSlots...';
     this._emitChange();
-    return { ok: true, wipeAcked: acked, lockEpoch: this.lockEpoch };
+
+    const finishLock = async () => {
+      let acked = false;
+      if (inRef) {
+        const r = inRef.run({ op: 'WIPE_AND_ACK', bootId: this.bootId, workerInc: this.workerInc, lockEpoch: this.lockEpoch });
+        acked = Boolean(r?.acked);
+        try { inRef.terminate(); } catch (_) {}
+      } else if (wRef && pRef) {
+        acked = await new Promise((resolve) => {
+          let done = false;
+          const settle = (ok) => { if (done) return; done = true; clearTimeout(timer); try { wRef.terminate(); } catch (_) {} resolve(ok); };
+          const timer = setTimeout(() => settle(false), 50);
+          pRef.onmessage = (ev) => { if (ev?.data?.op === 'WIPE_AND_ACK') settle(Boolean(ev.data.acked)); };
+          try { pRef.postMessage({ reqId: this.reqSeq++, op: 'WIPE_AND_ACK', bootId: this.bootId, workerInc: this.workerInc, lockEpoch: this.lockEpoch }); }
+          catch (_) { settle(false); }
+        });
+      } else {
+        acked = true;
+      }
+      // Drain any in-flight OPFS write BEFORE releasing exclusive owner Web Lock!
+      try { await this._persistChain; } catch (_) {}
+      this._releaseOwnerWebLock();
+      this.wipeAcked = acked;
+      this.lastStatus = acked ? 'Vault locked - SecretSlots wiped' : 'Vault locked (forced stop)';
+      this._pushAudit('LOCKED', this.lastStatus);
+      this._emitChange();
+      return { ok: true, wipeAcked: acked, lockEpoch: this.lockEpoch };
+    };
+    const p = this._lockDrain.then(finishLock, finishLock);
+    this._lockDrain = p.catch(() => {});
+    return p;
   }
 }

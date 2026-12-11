@@ -1,0 +1,144 @@
+;;; examples/alien_os/desktop/vaultd_pq_wasm.aln -- Lazy Zero-Import Wasm32 AlienKey v2.1 PQ Engine
+;;; (`vaultd_pq.wasm`: 0 imports, 1 memory, max 512 pages, <= 160 KiB gz9, loaded strictly on demand).
+;;;
+;;; Dedicated Post-Quantum Hybrid engine split off `vaultd_v2.wasm` so non-PQ users pay 0 B for
+;;; FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65! Runs live 3-device AOSVLTSYNC2 keygen, hybrid wrap/unwrap,
+;;; 2-of-3 parent-quorum finality, downgrade block, split-key ERR_AUTH, wire encode/decode & replay block.
+
+(import result :as res)
+(import crypto :as cr)
+(import os_vault_hw_uv :as vhw)
+(import os_vault_pq_sync :as pqs)
+
+(def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 lbl seed "avpq-wasm-drbg-v1" n)))
+
+(def- i64-pos-loop ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc)
+    (i64-pos-loop (fx/ n 10) (cons (bytes-byte (fx+ 48 (fxmod n 10))) acc))))
+
+(def- i64-str ((n i64)) -> str
+  (cond ((fx= n 0) "0")
+        ((fx= n -1152921504606846976) "-1152921504606846976")
+        ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
+        (t (i64-pos-loop n nil))))
+
+(def- hex-nib ((n i64)) -> i64 (byte "0123456789abcdef" (fxand n 15)))
+
+(def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (json-esc-loop s (fx+ i 1) n
+        (cond
+          ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
+          ((fx= c 10) (strbuf-push-byte! (strbuf-push-byte! sb 92) 110))
+          ((fx= c 13) (strbuf-push-byte! (strbuf-push-byte! sb 92) 114))
+          ((fx= c 9)  (strbuf-push-byte! (strbuf-push-byte! sb 92) 116))
+          ((or (fx< c 32) (fx= c 127))
+           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+             (strbuf-push-byte! (strbuf-push-byte! sb 92) 117) 48) 48) (hex-nib (fxshr c 4))) (hex-nib c)))
+          (t (strbuf-push-byte! sb c)))))))
+
+(def- json-esc ((s str)) -> str (json-esc-loop s 0 (len s) (strbuf-new (len s))))
+(def- jbool ((b bool)) -> str (if b "true" "false"))
+
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s))
+        (cap (if (fx> out-cap 1048576) 1048576 out-cap)))
+    (if (or (ffi-ptr-null? out-buf) (fx< cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf cap s) n))))
+
+(def- err-json ((msg str) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc msg) "\"}") out-ptr out-cap))
+
+;; Pure non-trapping 3-device PQ Hybrid execution (zero res/ok-val calls!).
+(def- run-pq-hybrid-core ((seed str)) -> (res/Result str str)
+  (let* ((rng (mk-rng seed))
+         (uuid16 (sub (cr/sha256 (cat "pq-uuid:" seed)) 0 16))
+         (rcpt (vhw/make-vaultactionrcptv2 t t 18 7 4096 t t t t t t 90000)))
+    (match (pqs/vlt-pq-device-keygen uuid16 "pq-dev-A-0000001" 64 rng)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ka)
+       (match (pqs/vlt-pq-device-keygen uuid16 "pq-dev-B-0000002" 64 rng)
+         ((res/Err e) (res/Err e))
+         ((res/Ok kb)
+          (match (pqs/vlt-pq-device-keygen uuid16 "pq-dev-C-0000003" 64 rng)
+            ((res/Err e) (res/Err e))
+            ((res/Ok kc)
+             (let ((ma (pqs/vaultpqdevicekeys-member ka))
+                   (mb (pqs/vaultpqdevicekeys-member kb))
+                   (mc (pqs/vaultpqdevicekeys-member kc)))
+               (match (pqs/vlt-pq-genesis uuid16 ka rcpt 1000 rng)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok sa0)
+                  (match (pqs/vlt-pq-propose-epoch sa0 (list ma mb mc) t rcpt 2000 rng)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok p1)
+                     (let ((c1 (car p1)))
+                       (match (pqs/vlt-pq-cast-vote sa0 c1 rng)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok v1a)
+                          (match (pqs/vlt-pq-accept-epoch (car v1a) c1 (list (cdr v1a)) rcpt 2100)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok sa1)
+                             (match (pqs/vlt-pq-join-from-cert kb c1 0 (pqs/vaultpqstate-ckpt-digest sa1))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok sb1)
+                                (match (pqs/vlt-pq-propose-epoch sa1 (list ma mb) t rcpt 3000 rng)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok p2)
+                                   (let ((c2 (car p2)))
+                                     (match (pqs/vlt-pq-cast-vote sa1 c2 rng)
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok v2a)
+                                        (match (pqs/vlt-pq-cast-vote sb1 c2 rng)
+                                          ((res/Err e) (res/Err e))
+                                          ((res/Ok v2b)
+                                           (match (pqs/vlt-pq-accept-epoch (car v2a) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok sa2)
+                                              (match (pqs/vlt-pq-accept-epoch (car v2b) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)
+                                                ((res/Err e) (res/Err e))
+                                                ((res/Ok sb2)
+                                                 (let* ((down-blk (res/err-p (pqs/vlt-pq-propose-epoch sa1 (list ma mb mc) nil rcpt 3000 rng)))
+                                                        (rng-sp (mk-rng (cat seed ":split-key")))
+                                                        (sp-blk (match (pqs/vlt-pq-wrap-epoch-key uuid16 2 mb (cr/sha256 "bad-key")
+                                                                         (pqs/vaultpqepochctrl-key-commit c2) rng-sp)
+                                                                  ((res/Err _e) nil)
+                                                                  ((res/Ok sw) (res/err-p (pqs/vlt-pq-unwrap-epoch-key uuid16 2 kb sw
+                                                                                            (pqs/vaultpqepochctrl-key-commit c2)))))))
+                                                   (match (pqs/vlt-pq-seal-data-frame sa2 1 3200 1 "pq-u1" "pq-live-msg" rng)
+                                                     ((res/Err e) (res/Err e))
+                                                     ((res/Ok df)
+                                                      (match (pqs/vlt-pq-encode-data-frame (cdr df))
+                                                        ((res/Err e) (res/Err e))
+                                                        ((res/Ok wire)
+                                                         (match (pqs/vlt-pq-decode-data-frame wire)
+                                                           ((res/Err e) (res/Err e))
+                                                           ((res/Ok fr2)
+                                                            (match (pqs/vlt-pq-open-data-frame sb2 fr2)
+                                                              ((res/Err e) (res/Err e))
+                                                              ((res/Ok op)
+                                                               (let ((pt-ok (and (equal (cdr op) "pq-live-msg")
+                                                                                 (res/err-p (pqs/vlt-pq-open-data-frame (car op) fr2)))))
+                                                                 (res/Ok
+                                                                   (cat "{\"ok\":true,\"mlkem768_ek_bytes\":" (i64-str (len (pqs/vaultpqmember-mlkem-ek ma))) ","
+                                                                        "\"mldsa65_pk_bytes\":" (i64-str (len (pqs/vaultpqmember-mldsa-pk ma))) ","
+                                                                        "\"quorum_epoch\":" (i64-str (pqs/vaultpqstate-epoch sa2)) ","
+                                                                        "\"min_sync_epoch\":" (i64-str (pqs/vaultpqstate-min-sync-epoch sa2)) ","
+                                                                        "\"downgrade_blocked\":" (jbool down-blk) ","
+                                                                        "\"split_key_blocked\":" (jbool sp-blk) ","
+                                                                        "\"data_frame_verified\":" (jbool pt-ok) ","
+                                                                        "\"wire_frame_bytes\":" (i64-str (len wire)) ","
+                                                                        "\"envelope_bytes\":" (i64-str (pqs/vlt-pq-envelope-bytes-estimate c2 3)) "}")))))))))))))))))))))))))))))))))))))))))))
+
+(def vlt-pq-wasm-hybrid-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? seed-ptr) (fx< seed-len 32) (fx> seed-len 256))
+    (err-json "ERR_RNG: PQ demo requires 32..256 B host CSPRNG seed" out-ptr out-cap)
+    (match (run-pq-hybrid-core (ffi-read-str seed-ptr seed-len))
+      ((res/Err e) (err-json e out-ptr out-cap))
+      ((res/Ok js) (write-out js out-ptr out-cap)))))
+
+(export-c "vlt_pq_wasm_hybrid_demo" vlt-pq-wasm-hybrid-demo
+  ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
