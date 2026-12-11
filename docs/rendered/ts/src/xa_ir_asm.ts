@@ -1328,11 +1328,12 @@ export function xaRtCrc32cDetectOnto(acc: unknown): unknown {
 }
 
 /**
- * Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries
- * that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_avx2_fma` when AVX2+FMA+YMM are active. Keeps rbx.
+ * Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + F16C + AVX2 for C-hosted `--out-obj`/`--lib`
+ * binaries that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_f16c` and `rt_has_avx2_fma` when
+ * active. Preserves rbx.
  */
 export function xaRtX64DetectAvx2Onto(acc: unknown): unknown {
-  return xaAsm(acc, label("rt_x64_detect_avx2_fma"), push(3n), movRi(0n, 0n), cpuid(), cmpRi(0n, 7n), jcc("b", ".Lrt_det_avx2_done"), movRi(0n, 1n), cpuid(), andRi(1n, 402657280n), cmpRi(1n, 402657280n), jcc("ne", ".Lrt_det_avx2_done"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_det_avx2_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lrt_det_avx2_done"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label(".Lrt_det_avx2_done"), pop(3n), ret());
+  return xaAsm(acc, label("rt_x64_detect_avx2_fma"), push(3n), movRi(0n, 0n), cpuid(), movRr(8n, 0n), cmpRi(8n, 1n), jcc("b", ".Lrt_det_avx2_done"), movRi(0n, 1n), cpuid(), movRr(9n, 1n), movRr(10n, 9n), andRi(10n, 939524096n), cmpRi(10n, 939524096n), jcc("ne", ".Lrt_det_chk_avx2"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_det_avx2_done"), movRi(0n, 1n), movRipr("rt_has_f16c", 0n), label(".Lrt_det_chk_avx2"), cmpRi(8n, 7n), jcc("b", ".Lrt_det_avx2_done"), movRr(10n, 9n), andRi(10n, 402657280n), cmpRi(10n, 402657280n), jcc("ne", ".Lrt_det_avx2_done"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_det_avx2_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lrt_det_avx2_done"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label(".Lrt_det_avx2_done"), pop(3n), ret());
 }
 
 /** Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately. */
