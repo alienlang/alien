@@ -1146,7 +1146,7 @@ def xa_ref_foreign_tnames(ifm, acc):
             if (pairp(m) and symbolp(head(m)) and pairp(tail(m)) and stringp(nth(1, m)))
             else ""
         )
-        ar = (xa_nth_safe(2, m) if al_equal(hd, "__xa_type_meta") else ((nth(4, m) if numberp(xa_nth_safe(4, m)) else 0) if al_truthy(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta")) else None))
+        ar = (xa_nth_safe(2, m) if al_truthy(xa_str_in(hd, "__xa_type_meta", "__xa_newtype_meta")) else ((nth(4, m) if numberp(xa_nth_safe(4, m)) else 0) if al_truthy(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta")) else None))
         return xa_ref_foreign_tnames(tail(ifm), (xa_avl_put(string_downcase(nth(1, m)), ar, acc) if numberp(ar) else acc))
 
 # Copies every foreign alias's levels into the resolved table unless the unit resolved that name itself.

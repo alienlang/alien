@@ -1122,7 +1122,7 @@ func xaRefForeignTnames(_ ifm: Any?, _ acc: Any?) -> Any? {
         let m = ifm.0
         let hd = ((pairp(m) && symbolp(m.0) && pairp(m.1) && stringp(nth(1, m))) ? xaRefLow(m.0) : "")
         let ar = ({
-            if hd == "__xa_type_meta" {
+            if xaStrIn(hd, "__xa_type_meta", "__xa_newtype_meta") != nil {
                 return xaNthSafe(2, m)
             } else if xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta") != nil {
                 if numberp(xaNthSafe(4, m)) {

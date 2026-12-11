@@ -1930,7 +1930,7 @@ inline std::string al_string_downcase(std::string s) {
       }
     }();
     const auto ar = [&]() -> AlVal {
-      if (al_equal(hd, "__xa_type_meta")) {
+      if (al_truthy(xa_str_in(hd, "__xa_type_meta", "__xa_newtype_meta"))) {
         return xa_nth_safe(int64_t{2}, m);
       } else if (al_truthy(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta"))) {
         if (al_is_int(xa_nth_safe(int64_t{4}, m))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -481,6 +481,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_nt_rw_variants(auto vs, auto stbl, auto acc);
 [[nodiscard]] AlVal xa_nt_rw_vfields(auto fs, auto stbl, auto acc);
 [[nodiscard]] AlVal xa_nt_rw_list(auto xs, auto stbl, auto acc);
+[[nodiscard]] AlVal xa_nt_rw_top_variants(auto vs, auto stbl, auto tpset, auto acc);
 [[nodiscard]] AlVal xa_nt_rw_forms(auto forms, auto stbl);
 
 /// Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
@@ -3276,12 +3277,73 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Rewrites top-level forms for newtype `!N`/`&N`/affine-`N` wrappers, auto-promoting bare 0-arity type
+/// fields on top-level non-carrier `struct`/`defstruct` and `data` declarations before rewriting their types.
+[[nodiscard]] AlVal xa_nt_rw_top_list(auto forms, auto stbl, auto acc) {
+  if (al_is_null(forms)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_is_pair(forms))) {
+    return xa_rev_prepend(acc, forms);
+  } else {
+    const auto e = al_head(forms);
+    const auto hn = xa_nt_head_name(e);
+    const auto ne = [&]() -> AlVal {
+      if (al_truthy(xa_str_in(hn, "struct", "defstruct")) &&
+        al_is_pair(al_tail(e)) &&
+        al_truthy(xa_proper_list_p(e)) &&
+        al_is_null(xa_nt_carrier_p(e))) {
+        const auto tpset = xa_str_list_to_avl(
+          al_nth(int64_t{2}, xa_parse_type_hdr(al_nth(int64_t{1}, e), "Struct error")),
+          nullptr
+        );
+        const auto fs = xa_mac_rewrite_fields_type_promote(
+          xa_mac_struct_fields_in_with(e, stbl, tpset),
+          stbl,
+          tpset,
+          nullptr
+        );
+        return al_cons(al_head(e), al_cons(al_nth(int64_t{1}, e), xa_nt_rw_params(fs, stbl, nullptr)));
+      } else if (al_truthy(xa_str_in(hn, "data", "defdata")) &&
+        al_is_pair(al_tail(e)) &&
+        al_truthy(xa_proper_list_p(e))) {
+        const auto tpset = xa_str_list_to_avl(
+          al_nth(int64_t{2}, xa_parse_type_hdr(al_nth(int64_t{1}, e), "Data error")),
+          nullptr
+        );
+        return al_cons(al_head(e), al_cons(al_nth(int64_t{1}, e), xa_nt_rw_top_variants(al_tail(al_tail(e)), stbl, tpset, nullptr)));
+      } else {
+        return xa_nt_rw_expr(e, stbl);
+      }
+    }();
+    return xa_nt_rw_top_list(al_tail(forms), stbl, al_cons(ne, acc));
+  }
+}
+
+/// Rewrites top-level ADT variants, auto-promoting bare 0-arity type fields before newtype type rewriting.
+[[nodiscard]] AlVal xa_nt_rw_top_variants(auto vs, auto stbl, auto tpset, auto acc) {
+  if (al_is_null(vs)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_is_pair(vs))) {
+    return xa_rev_prepend(acc, vs);
+  } else if (al_is_pair(al_head(vs)) && al_truthy(xa_proper_list_p(al_head(vs)))) {
+    const auto fs = xa_mac_rewrite_fields_type_promote(al_tail(al_head(vs)), stbl, tpset, nullptr);
+    return xa_nt_rw_top_variants(
+      al_tail(vs),
+      stbl,
+      tpset,
+      al_cons(al_cons(al_head(al_head(vs)), xa_nt_rw_vfields(fs, stbl, nullptr)), acc)
+    );
+  } else {
+    return xa_nt_rw_top_variants(al_tail(vs), stbl, tpset, al_cons(al_head(vs), acc));
+  }
+}
+
 /// Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes).
 [[nodiscard]] AlVal xa_nt_rw_forms(auto forms, auto stbl) {
   if (al_is_null(xa_sb_has_p(" ?nt", stbl))) {
     return forms;
   } else {
-    return xa_nt_rw_list(forms, stbl, nullptr);
+    return xa_nt_rw_top_list(forms, stbl, nullptr);
   }
 }
 

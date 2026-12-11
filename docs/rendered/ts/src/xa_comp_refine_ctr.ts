@@ -1352,7 +1352,7 @@ export function xaRefForeignTnames(ifm: unknown, acc: unknown): unknown {
         ? xaRefLow(head(m))
         : ""
     );
-    const ar = (al_equal(hd, "__xa_type_meta") ? xaNthSafe(2n, m) : (al_truthy(xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta")) ? (numberp(xaNthSafe(4n, m)) ? nth(4n, m) : 0n) : null));
+    const ar = (al_truthy(xaStrIn(hd, "__xa_type_meta", "__xa_newtype_meta")) ? xaNthSafe(2n, m) : (al_truthy(xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta")) ? (numberp(xaNthSafe(4n, m)) ? nth(4n, m) : 0n) : null));
     return xaRefForeignTnames(tail(ifm), (numberp(ar) ? xaAvlPut(stringDowncase(nth(1n, m)), ar, acc) : acc));
   }
 }
