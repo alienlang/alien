@@ -154,30 +154,50 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
   out_list.num_buffers = n_out;
   out_list.buffers = out_bufs;
 
-  /* Pull input when plugin has input channels and host supplied pullInputBlock. */
+  /* Pull input into preallocated disjoint `ctx->in_ptrs` scratch AudioBufferList (safe even when outputData mData==NULL!). */
   struct adsp_au_buffer in_bufs[ADSP_AU_MAX_CHANS];
   struct adsp_au_buffer_list in_list;
   const struct adsp_au_buffer_list *in_ptr = NULL;
-  if (ad->vt.channels_in() > 0u && pullInputBlock != NULL) {
-    /* Pull into outputData buffers if in-place compatible; caller handles separate input AudioBufferList on host. */
-    AudioUnitRenderActionFlags pullFlags = 0;
-    AUAudioUnitStatus prc = pullInputBlock(&pullFlags, timestamp, frameCount, 0, outputData);
-    if (prc != noErr) return prc;
-    for (uint32_t i = 0u; i < n_out; ++i) {
-      in_bufs[i].num_channels = outputData->mBuffers[i].mNumberChannels;
-      in_bufs[i].data_byte_size = outputData->mBuffers[i].mDataByteSize;
-      in_bufs[i].data = outputData->mBuffers[i].mData;
+  uint32_t n_in = ad->vt.channels_in();
+  if (n_in > ADSP_AU_MAX_CHANS) n_in = ADSP_AU_MAX_CHANS;
+  if (n_in > 0u && pullInputBlock != NULL) {
+    struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
+    int gap = 0;
+    if (!ctx || adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
+      return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
     }
-    in_list.num_buffers = n_out;
+    if ((uint32_t)frameCount > ctx->h_max) {
+      adsp_gate_exit(&ctx->gate);
+      return (AUAudioUnitStatus)ADSP_AU_ERR_TOO_MANY_FRAMES;
+    }
+    uint8_t pull_abl_mem[sizeof(AudioBufferList) + ADSP_AU_MAX_CHANS * sizeof(AudioBuffer)];
+    AudioBufferList *pull_abl = (AudioBufferList *)pull_abl_mem;
+    pull_abl->mNumberBuffers = n_in;
+    for (uint32_t i = 0u; i < n_in; ++i) {
+      pull_abl->mBuffers[i].mNumberChannels = 1u;
+      pull_abl->mBuffers[i].mDataByteSize = (UInt32)((uint32_t)frameCount * sizeof(float));
+      pull_abl->mBuffers[i].mData = ctx->in_ptrs[i];
+    }
+    AudioUnitRenderActionFlags pullFlags = 0;
+    AUAudioUnitStatus prc = pullInputBlock(&pullFlags, timestamp, frameCount, 0, pull_abl);
+    for (uint32_t i = 0u; i < n_in; ++i) {
+      in_bufs[i].num_channels = pull_abl->mBuffers[i].mNumberChannels;
+      in_bufs[i].data_byte_size = pull_abl->mBuffers[i].mDataByteSize;
+      in_bufs[i].data = pull_abl->mBuffers[i].mData;
+    }
+    adsp_gate_exit(&ctx->gate);
+    if (prc != noErr) return prc;
+    in_list.num_buffers = n_in;
     in_list.buffers = in_bufs;
     in_ptr = &in_list;
   }
 
-  /* Translate up to 256 AURenderEvent nodes onto stack (zero heap allocation). */
-  struct adsp_au_render_event ev_nodes[ADSP_AU_MAX_EVENTS_PER_CALL];
+  /* Translate up to ADSP_AU_MAX_SUFFIX_SCAN (2048) + 1 sentinel AURenderEvent nodes onto stack (zero heap allocation)
+   * so adsp_auv3_render_c's [256..2048) bounded Note-Off suffix scan & >2048 fail-safe work verbatim on Apple hosts. */
+  struct adsp_au_render_event ev_nodes[ADSP_AU_MAX_SUFFIX_SCAN + 1u];
   uint32_t ev_cnt = 0u;
   const AURenderEvent *re = realtimeEventListHead;
-  while (re != NULL && ev_cnt < ADSP_AU_MAX_EVENTS_PER_CALL) {
+  while (re != NULL && ev_cnt <= ADSP_AU_MAX_SUFFIX_SCAN) {
     ev_nodes[ev_cnt].next = NULL;
     ev_nodes[ev_cnt].event_sample_time = re->head.eventSampleTime;
     ev_nodes[ev_cnt].event_type = (uint8_t)re->head.eventType;
