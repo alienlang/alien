@@ -215,12 +215,12 @@
          (stats-iters-ok-p (mget-map s3 "pair_handshake"))
          (stats-iters-ok-p rec)
          (stats-iters-ok-p (mget-map rec "wrapper_only_noop_aead"))
-         (stats-iters-ok-p (mget-map s3 "record_16k_seal_open")))))
+         (stats-iters-ok-p (mget-map s3 "record_16k_seal_open"))
+         (stats-iters-ok-p (mget-map s3 "quic_1rtt_1200b_seal_open")))))
 
 ;; Compile one Alien native -O2 ELF binary, strip it, and probe /proc/<pid>/smaps via smaps_probe.
 (def- measure-alien-native ((tmp str) (name str) (src str) (strip-p (? str))
-                            (probe-bin (? str)) (taskset-p (? str)))
-  -> (map str any) (!exec !io !fs-ro)
+                            (probe-bin (? str)) (taskset-p (? str))) -> (map str any) (!exec !io !fs-ro)
   (let* ((out (sh/path-join tmp name))
          (cr (run-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--file" src "--out-elf" out))))
     (if (not (fx= (at cr 0) 0))
@@ -237,13 +237,27 @@
              (rss (mget-i64 pm "rss_kb"))
              (pss (mget-i64 pm "pss_kb"))
              (anon (mget-i64 pm "anon_rw_kb")))
-        (print (cat "[" (if (equal pst "error") "FAIL" "OK") "] " name
-                    ": stripped=" (fmt-bytes strip-sz)
-                    (if strip-noop " (strip_noop)" "")
-                    " exit=" (str ec)
-                    " Rss=" (fmt-kb rss) " Pss=" (fmt-kb pss) " AnonRw=" (fmt-kb anon)))
+        (print
+          (cat "["
+            (cond
+              ((equal pst "ok") "OK")
+              ((equal pst "skipped") "SKIP")
+              (t "FAIL"))
+            "] "
+            name
+            ": stripped="
+            (fmt-bytes strip-sz)
+            (if strip-noop " (strip_noop)" "")
+            " exit="
+            (str ec)
+            " Rss="
+            (fmt-kb rss)
+            " Pss="
+            (fmt-kb pss)
+            " AnonRw="
+            (fmt-kb anon)))
         (put (put (put (put (put (put (put (put (put (map)
-                                                     "status" (if (equal pst "error") "error" "ok"))
+                                                     "status" (if (equal pst "ok") "ok" pst))
                                                 "unstripped_bytes" raw-sz)
                                            "stripped_bytes" strip-sz)
                                       "strip_noop" strip-noop)
@@ -673,6 +687,14 @@
                                      "bio_drain_outside_timer" "gcc_O3_march_native")
                                (list "bench/os_net/baselines/c_openssl_bio.c")
                                (mget-map ossl-jm "record_16k_seal_only"))))
+         (a-q1rtt-row (mk-row "alien_os_net_quic_1rtt_1200b_seal_open" "ok"
+                              "standalone-quic-1rtt" "in-memory-bio"
+                              (list "quic_v1_rfc9001" "aes128_gcm_1rtt_aead_no_hp"
+                                    "1200b_payload_client_seal_server_open"
+                                    "per_call_key_iv_kdf"
+                                    "plaintext_verified" "live_acr_quic_sansio")
+                              (list "lib/os_net_quic_v1.aln" "lib/acr_quic_sansio.aln")
+                              (mget-map a-s3 "quic_1rtt_1200b_seal_open")))
          (o-rw-row (if (null ossl-jm)
                      (mk-row "c_openssl3_bio_record_16k_write_read" "unavailable"
                              "ranked-tls-record-rw" "in-memory-bio"
@@ -684,7 +706,8 @@
                                    "plaintext_memcmp_verified" "gcc_O3_march_native")
                              (list "bench/os_net/baselines/c_openssl_bio.c")
                              (mget-map ossl-jm "record_16k_write_read")))))
-    (list->vec (append (list a-hs-row a-pair-hs-row a-rec-row a-rw-row o-hs-row o-seal-row o-rw-row)
+    (list->vec (append (list a-hs-row a-pair-hs-row a-rec-row a-rw-row a-q1rtt-row
+                             o-hs-row o-seal-row o-rw-row)
                        s3-skips))))
 
 ;; Build the complete Suite 1..4 results map with the Section 8.1-8.2 Pairing Matrix.
@@ -782,7 +805,7 @@
 ;; Build Suite 4 whole-process memory & binary/Wasm32 size rows with strict boundary pairing.
 (def- build-s4-rows ((m-t1-live (map str any)) (m-t1-stub (map str any)) (m-t1-ca (map str any))
                      (m-t2-ds (map str any)) (m-t2-tls-http (map str any))
-                     (m-t2-tls (map str any)) (m-t2-host (map str any))
+                     (m-t2-tls (map str any)) (m-t2-quic (map str any)) (m-t2-host (map str any))
                      (m-w-prod (map str any)) (m-w-v2 (map str any)) (bridge str)
                      (c-lo-v (vec any)) (go-v (vec any)) (ossl-v (vec any))
                      (s4-skips (list (map str any)))) -> (vec (map str any))
@@ -812,6 +835,9 @@
         (mk-row "T2-native-tls" (get-or m-t2-tls "status" "ok") "standalone-userspace-full" "userspace-ring"
                 (list "ipv4_ipv6" "tls13_ca_live" "h1_h2" "doh_dot" "ws_alnr")
                 (list "examples/alien_os/net/net_t2_native_tls.aln") m-t2-tls)
+        (mk-row "T2-quic-h3" (get-or m-t2-quic "status" "ok") "standalone-userspace-quic-h3" "userspace-ring"
+                (list "quic_v1_h3_broker_selftest" "acr_quic_sansio_live" "aosn1_v6")
+                (list "examples/alien_os/net/net_t2_quic_h3.aln" "lib/acr_quic_sansio.aln") m-t2-quic)
         (mk-row "T2-host-v2" (get-or m-t2-host "status" "ok") "standalone-process-only" "os-kernel-socket"
                 (list "host_tls_http_broker" "os_net_access" "boot_selftest_exit")
                 (list "examples/alien_os/net/net_t2_host.aln")
@@ -1040,6 +1066,9 @@
                  (m-t2-tls (measure-alien-native tmp "t2_native_tls"
                              "examples/alien_os/net/net_t2_native_tls.aln"
                              strip-p probe-bin taskset-p))
+                 (m-t2-quic (measure-alien-native tmp "t2_quic_h3"
+                              "examples/alien_os/net/net_t2_quic_h3.aln"
+                              strip-p probe-bin taskset-p))
                  (m-t2-host (measure-alien-native tmp "t2_host_v2"
                               "examples/alien_os/net/net_t2_host.aln"
                               strip-p probe-bin taskset-p))
@@ -1050,7 +1079,7 @@
                            "examples/alien_os/net_wasm_browser_v2.aln" bridge gzip-p))
                  (skips (build-all-skip-rows))
                  (s4-rows (build-s4-rows m-t1-live m-t1-stub m-t1-ca m-t2-ds m-t2-tls-http
-                                         m-t2-tls m-t2-host m-w-prod m-w-v2 bridge
+                                         m-t2-tls m-t2-quic m-t2-host m-w-prod m-w-v2 bridge
                                          c-lo-v go-v ossl-v (at skips 3)))
                  (res-doc (build-results-json a-jm (at c-lo-v 0) (at c-lo-v 1)
                                               (at go-v 0) (at go-v 1) (at ossl-v 0) (at ossl-v 1)

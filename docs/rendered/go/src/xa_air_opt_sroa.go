@@ -4840,6 +4840,8 @@ func xaAirOptSroaInlRtP(rtName any, dataKinds any) any {
 												alEqual(rtName, "rt_i64_to_val") ||
 												alEqual(rtName, "rt_b_vec_ref") ||
 												alEqual(rtName, "rt_b_f64") ||
+												alEqual(rtName, "rt_b_f64_i64") ||
+												alEqual(rtName, "rt_f64_from_i64_u") ||
 												alEqual(rtName, "rt_b_f64_add") ||
 												alEqual(rtName, "rt_b_f64_sub") ||
 												alEqual(rtName, "rt_b_f64_mul") ||

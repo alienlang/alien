@@ -1128,8 +1128,12 @@
                   (t ins0)))
            (op (car ins)))
       (cond
-        ;; Rule 1: Drop dead pure GPR definition (including in-place movs{b,w,l}q before an equal/narrower store whose value dies).
+        ;; Rule 1: Drop dead pure GPR definition (including dead stores to block-local raw scratch slots whose reload
+        ;; was eliminated, and in-place movs{b,w,l}q before an equal/narrower store whose value dies).
         ((or (xa-be-x64-lv-dead-def-p ins live)
+             (and (fx= op 3) (not (null local-slot-m)) (fx= (nth 1 ins) 5)
+                  (has local-slot-m (nth 2 ins))
+                  (xa-be-x64-lv-local-slot-dead-p out (nth 2 ins)))
              (and (fx= op 145) (fx= (nth 2 ins) (nth 3 ins))
                   (let ((w (nth 1 ins)))
                     (and (or (fx= w 8) (fx= w 16) (fx= w 32))

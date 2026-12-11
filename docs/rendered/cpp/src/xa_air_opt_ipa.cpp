@@ -2065,7 +2065,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 [[nodiscard]] AlVal xa_air_ipa_spec_hof(auto funcs, [[maybe_unused]] auto data_kinds) {
-  if (!al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))) {
+  if ((!al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))) ||
+    (al_is_pair(funcs) &&
+      (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_head(funcs)), "opt-size")) ||
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_head(funcs)), "wasm-compact"))))) {
     return funcs;
   } else {
     const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});
@@ -6225,7 +6228,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto nb = al_len(blks);
     const auto blkidx = xa_air_fn_blkidx(fn);
     const auto nacc = [&]() -> AlVal {
-      if (al_equal(xa_air_fn_caps(fn), int64_t{0}) &&
+      if (al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "loop-opt")) &&
+        (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")))) &&
+        (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact")))) &&
         (xa_list_len(xa_air_fn_rets(fn)) == int64_t{1}) &&
         (nb >= int64_t{1}) &&
         (!al_is_null(blkidx)) &&
@@ -6234,9 +6239,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         (!(al_truthy(xa_air_opt_h_inline_entry_has_pred_p(blks, int64_t{0}, nb, blkidx))))) {
         const auto blk0 = al_at_c<0>(blks);
         const auto pidx_m = xa_air_ipa_fix_pidx_map(xa_air_blk_params(blk0), int64_t{0}, AlMap{});
+        const auto min_fix = ((al_len(pidx_m) > int64_t{6}) ? int64_t{1} : int64_t{2});
         const auto insts = xa_air_blk_insts(blk0);
-        const auto fm = al_if((al_len(pidx_m) < int64_t{2}), [&]() { return AlMap{}; }, [&]() { return xa_air_ipa_fix_scan_entry(insts, int64_t{0}, al_len(insts), pidx_m, AlMap{}); });
-        if (al_len(fm) >= int64_t{2}) {
+        const auto fm = al_if((al_len(pidx_m) < min_fix), [&]() { return AlMap{}; }, [&]() { return xa_air_ipa_fix_scan_entry(insts, int64_t{0}, al_len(insts), pidx_m, AlMap{}); });
+        if (al_len(fm) >= min_fix) {
           return al_put(acc, xa_air_fn_name(fn), al_cons(fn, fm));
         } else {
           return acc;
@@ -6340,7 +6346,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
-// local
 [[nodiscard]] AlVal xa_air_ipa_fix_args_ok_p(auto cargs, int64_t idx, auto fix_idx_m, auto blks, auto vt, auto inc_m) {
   if (al_is_null(cargs)) {
     return true;
@@ -6380,7 +6385,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
-// local
 [[nodiscard]] AlVal xa_air_ipa_fix_fresh_name(auto base, int64_t id, auto fm) {
   const auto cand = al_if((id == int64_t{0}), [&]() { return al_cat(base, "__fx"); }, [&]() { return al_cat(base, al_cat("__fx_", al_str(id))); });
   if (al_has(fm, cand)) {
@@ -6391,7 +6395,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
-// local
 [[nodiscard]] AlVal xa_air_ipa_fix_make_clone(auto fn, auto fix_idx_m, auto new_name) {
   const auto blks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blks);
@@ -6448,8 +6451,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")) &&
         (!(al_truthy(xa_air_v_has_attr_p(attrs, "noinline")))) &&
         (!(al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))) &&
-        (!(al_truthy(xa_air_v_has_attr_p(attrs, "cap")))) &&
-        (!(al_truthy(xa_air_v_has_attr_p(attrs, "caps")))) &&
         (!(al_truthy(xa_air_v_has_attr_p(attrs, "unique"))))) {
         return al_str(xa_air_v_op_arg1(al_head(args)));
       } else {
@@ -6575,14 +6576,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       nullptr
     );
+    const auto rt = xa_air_ipa_fix_rw_term(
+      xa_air_blk_term(blk),
+      caller_nm,
+      blks,
+      vt,
+      inc_m,
+      cands,
+      al_nth(int64_t{1}, r)
+    );
+    const auto bchg = al_or(al_nth(int64_t{2}, r), [&]() -> AlVal { return al_nth(int64_t{2}, rt); });
     const auto nblk = [&]() -> AlVal {
-      if (al_truthy(al_nth(int64_t{2}, r))) {
+      if (al_truthy(bchg)) {
         return xa_air_mk_blk(
           b,
           xa_air_blk_name(blk),
           xa_air_blk_params(blk),
           al_nth(int64_t{0}, r),
-          xa_air_blk_term(blk),
+          al_nth(int64_t{0}, rt),
           xa_air_blk_attrs(blk)
         );
       } else {
@@ -6597,25 +6608,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       vt,
       inc_m,
       cands,
-      al_nth(int64_t{1}, r),
+      al_nth(int64_t{1}, rt),
       al_cons(nblk, acc),
-      al_or(chg, [&]() -> AlVal { return al_nth(int64_t{2}, r); })
+      al_or(chg, [&]() -> AlVal { return bchg; })
     );
   }
 }
 
-/// True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+/// True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`.
 // local
 [[nodiscard]] AlVal xa_air_ipa_fix_has_site_p(auto blks, int64_t b, int64_t nb, auto caller_nm, auto cands) {
   if (b >= nb) {
     return nullptr;
   } else if (al_truthy(xa_air_opt_h_inline_insts_site_p(
-    xa_air_blk_insts(al_vec_ref(blks, b)),
-    int64_t{0},
-    al_len(xa_air_blk_insts(al_vec_ref(blks, b))),
-    cands,
-    caller_nm
-  ))) {
+      xa_air_blk_insts(al_vec_ref(blks, b)),
+      int64_t{0},
+      al_len(xa_air_blk_insts(al_vec_ref(blks, b))),
+      cands,
+      caller_nm
+    )) ||
+    al_truthy(xa_air_ipa_fix_term_site_p(xa_air_blk_term(al_vec_ref(blks, b)), cands, caller_nm))) {
     return true;
   } else {
     return xa_air_ipa_fix_has_site_p(blks, al_fx_add(b, int64_t{1}), nb, caller_nm, cands);

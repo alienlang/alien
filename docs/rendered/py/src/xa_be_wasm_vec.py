@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 118 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2453,4 +2453,59 @@ def xa_be_wasm_push_alu(ins, op64, op32, fx, mc, acc):
     else:
         r = xa_be_wasm_op2(args, 126, fx, mc, acc)
         return [xa_be_wasm_wrap(dt, cons(op64, head(r))), tail(r), 126]
+
+# Match a single 16-byte `v.load`/`v.store` whose offset is affine in `iv-nm` (`(l.add iv k)`), recording its
+# instruction key in `nth 5` (`skip`) so `xa-be-wasm-emit-vmem` emits an unchecked `v128.load`/`v128.store`.
+def xa_be_wasm_lh_match_v128(ins, ii, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands):
+    op = str(xa_air_inst_op(ins))
+    args = xa_air_inst_args(ins)
+    v128_ok = (
+        (
+            xa_be_wasm_v128_ty_p(xa_air_v_dst_type(head(xa_air_inst_dsts(ins))))
+            if pairp(xa_air_inst_dsts(ins))
+            else None
+        )
+        if al_equal(op, "v.load")
+        else (
+            xa_be_wasm_v128_ty_p(xa_air_v_op_type(nth(3, args), valtbl))
+            if (xa_list_len(args) >= 4)
+            else None
+        )
+    )
+    if ((not al_truthy(v128_ok)) or (xa_list_len(args) < 3)):
+        return None
+    else:
+        bop = nth(1, args)
+        oop = nth(2, args)
+        if (not (al_eq(xa_air_v_op_tag(bop), sym("var")) and al_eq(xa_air_v_op_tag(oop), sym("var")))):
+            return None
+        else:
+            bsym = xa_air_v_op_arg1(bop)
+            bnm = str(bsym)
+            onm = str(xa_air_v_op_arg1(oop))
+            m0 = xa_be_wasm_lh_match_idx(onm, 1, 0, iv_nm, aff, sar3)
+            if ((not (m0 is None)) and al_truthy(xa_be_wasm_lh_inv_p(bnm, defs, hpm, inv_map))):
+                sh = head(m0)
+                k = tail(m0)
+                e = (k + 16)
+                key = al_wrap((al_wrap((bi * 4294967296)) + ii))
+                ck = (bnm + (bytes_byte(0) + ("1:" + str(sh))))
+                prev = cands.get(ck)
+                ent = (
+                    [bsym, 1, sh, k, e, [key], is_body, None]
+                    if (prev is None)
+                    else [
+                        bsym,
+                        1,
+                        sh,
+                        (k if (k < nth(3, prev)) else nth(3, prev)),
+                        (e if (e > nth(4, prev)) else nth(4, prev)),
+                        cons(key, nth(5, prev)),
+                        al_or(nth(6, prev), lambda: is_body),
+                        nth(7, prev)
+                    ]
+                )
+                return map_put(cands, ck, ent)
+            else:
+                return None
 

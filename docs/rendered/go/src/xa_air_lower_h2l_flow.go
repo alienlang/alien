@@ -765,7 +765,7 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 						return xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")
 					},
 				)
-			} else if (alEqual(cname, "rt_b_f64") &&
+			} else if ((alEqual(cname, "rt_b_f64") || alEqual(cname, "rt_b_f64_i64")) &&
 				(xaListLen(args) == 2) &&
 				alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
 				return true
@@ -2657,7 +2657,9 @@ func xaAirH2lInstsLoop(insts any, i any, n any, valtbl any, blocks any, st any) 
 	if (i >= n) {
 		return st
 	} else {
-		ins := xaAirH2lMaybeFxuseInst(alVecRef(insts, i), insts, i, n, valtbl, blocks, st)
+		ins0 := alVecRef(insts, i)
+		op0 := func() any { if vecp(ins0) { return alVecRef(ins0, 2) }; return xaAirInstOp(ins0) }()
+		ins := func() any { if (alEqual(op0, "call.rt") || alEq(op0, alSym("call.rt"))) { return xaAirH2lMaybeFxuseInst(ins0, insts, i, n, valtbl, blocks, st) }; return ins0 }()
 		return xaAirH2lInstsLoop(
 			insts,
 			alWrap((i + 1)),
@@ -2728,16 +2730,20 @@ func xaAirH2lFpMatVt(ps any, subst any, valtbl any) any {
 // `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
 func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, bvt any, fp any, up any, seed any, insts any, term any, st1 any, st any) any {
 	st2 := xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, alLen(insts), bvt, blocks, st1))
+	sub2 := xaAirH2lStSubst(st2)
 	nterm := func() any {
 		if (term == nil) {
 			return nil
+		} else if (alLen(sub2) == 0) {
+			return term
 		} else {
-			return xaAirMkTerm(
-				xaAirTermOp(term),
-				xaAirH2lSubstOps(xaAirTermArgs(term), xaAirH2lStSubst(st2)),
-				xaAirTermSrc(term),
-				xaAirTermAttrs(term),
-			)
+			targs := xaAirTermArgs(term)
+			ntargs := xaAirH2lSubstOps(targs, sub2)
+			if alEq(ntargs, targs) {
+				return term
+			} else {
+				return xaAirMkTerm(xaAirTermOp(term), ntargs, xaAirTermSrc(term), xaAirTermAttrs(term))
+			}
 		}
 	}()
 	return xaAirH2lBlksLoop(
@@ -3496,13 +3502,25 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 		return alCons([]any{avail, ml, plain}, acc)
 	} else {
 		ins := alVecRef(insts, i)
-		op0 := xaAirInstOp(ins)
+		isv := vecp(ins)
+		op0 := func() any { if alTruthy(isv) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-		d := xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
+		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
+		d := func() any {
+			if (((c0 == 99) && alEqual(op, "call.rt")) ||
+				((c0 == 104) &&
+					(alLen(op) >= 6) &&
+					(alTruthy(stringEqAt(op, 0, "h.vec.")) || alEqual(op, "h.str.len")))) {
+				return xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
+			} else {
+				return nil
+			}
+		}()
 		if (d == nil) {
 			vl := func() any { if (alTruthy(cseOk) && (alLen(vne) > 0)) { return xaAirH2lVsVloadSlot(ins, subst) }; return nil }()
 			fwd := func() any { if (vl == nil) { return nil }; return xaAirH2lVsVneGet(alHead(vl), alTail(vl), vne) }()
 			if (!(fwd == nil)) {
+				dsts := func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }()
 				return xaAirH2lVsInsts(
 					insts,
 					alWrap((i + 1)),
@@ -3517,7 +3535,7 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					plain,
 					vne,
 					[]any{
-						xaSbPut(alHead(alHead(xaAirInstDsts(ins))), fwd, alVecRef(acc, 0)),
+						xaSbPut(alHead(alHead(dsts)), fwd, alVecRef(acc, 0)),
 						alVecRef(acc, 1),
 						alVecRef(acc, 2),
 						alVecRef(acc, 3),
@@ -3529,18 +3547,45 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 			} else {
 				lenof := alVecRef(acc, 2)
 				ct := func() any { if (alLen(lenof) == 0) { return nil }; return xaAirH2lVsCmpTruth(op, ins, valtbl, blocks, lenof, ml) }()
-				dsts := xaAirInstDsts(ins)
-				args := xaAirInstArgs(ins)
-				isConstVec := (alEqual(op, "h.const") &&
-					pairp(dsts) &&
-					(alTail(dsts) == nil) &&
-					pairp(args) &&
-					alEq(xaAirVOpTag(alHead(args)), alSym("imm-data")) &&
-					alEqual(xaSbGetVal(alStr(xaAirVOpArg1(alHead(args))), dataMap), "vec"))
-				nplain := func() any { if alTruthy(isConstVec) { return xaSbPut(alHead(alHead(dsts)), true, plain) }; return plain }()
+				isHc := ((c0 == 104) && alEqual(op, "h.const"))
+				isConstVec := alAnd(
+					isHc,
+					func() any {
+						return func() any {
+							dsts := func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }()
+							args := func() any { if alTruthy(isv) { return alVecRef(ins, 3) }; return xaAirInstArgs(ins) }()
+							return (pairp(dsts) &&
+								(alTail(dsts) == nil) &&
+								pairp(args) &&
+								alEq(xaAirVOpTag(alHead(args)), alSym("imm-data")) &&
+								alEqual(xaSbGetVal(alStr(xaAirVOpArg1(alHead(args))), dataMap), "vec"))
+						}()
+					},
+				)
+				nplain := func() any {
+					if alTruthy(isConstVec) {
+						return xaSbPut(
+							alHead(alHead(func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }())),
+							true,
+							plain,
+						)
+					} else {
+						return plain
+					}
+				}()
 				nvne := func() any { if ((alLen(vne) > 0) && alTruthy(xaAirH2lVsCallClobbersP(ins))) { return map[any]any{} }; return vne }()
 				dr := func() any { if (alLen(nplain) == 0) { return nil }; return xaAirH2lVsDynVecRoot(ins, subst) }()
-				pi := func() any { if ((!(dr == nil)) && alTruthy(xaSbHasP(dr, nplain))) { return xaSbPut(alHead(alHead(dsts)), true, alVecRef(acc, 4)) }; return alVecRef(acc, 4) }()
+				pi := func() any {
+					if ((!(dr == nil)) && alTruthy(xaSbHasP(dr, nplain))) {
+						return xaSbPut(
+							alHead(alHead(func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }())),
+							true,
+							alVecRef(acc, 4),
+						)
+					} else {
+						return alVecRef(acc, 4)
+					}
+				}()
 				nacc := func() any {
 					if ((ct == nil) && alEq(pi, alVecRef(acc, 4))) {
 						return acc
@@ -3549,29 +3594,97 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 							alVecRef(acc, 0),
 							alVecRef(acc, 1),
 							alVecRef(acc, 2),
-							func() any { if (ct == nil) { return alVecRef(acc, 3) }; return xaSbPut(alHead(alHead(dsts)), ct, alVecRef(acc, 3)) }(),
+							func() any {
+								if (ct == nil) {
+									return alVecRef(acc, 3)
+								} else {
+									return xaSbPut(
+										alHead(alHead(func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }())),
+										ct,
+										alVecRef(acc, 3),
+									)
+								}
+							}(),
 							pi,
 							alVecRef(acc, 5),
 							alVecRef(acc, 6),
 						}
 					}
 				}()
-				bi := xaAirH2lBceInst(op, ins, subst, valtbl, blocks, ml, nacc)
-				return xaAirH2lVsInsts(
-					insts,
-					alWrap((i + 1)),
-					n,
-					subst,
-					valtbl,
-					blocks,
-					dataMap,
-					cseOk,
-					avail,
-					alHead(bi),
-					nplain,
-					nvne,
-					alTail(bi),
-				)
+				if ((c0 == 104) && (alEqual(op, "h.fx.add") || alEqual(op, "h.add"))) {
+					ml1 := xaAirWproofLinAddOff(
+						op,
+						ins,
+						subst,
+						valtbl,
+						blocks,
+						xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml),
+					)
+					return xaAirH2lVsInsts(
+						insts,
+						alWrap((i + 1)),
+						n,
+						subst,
+						valtbl,
+						blocks,
+						dataMap,
+						cseOk,
+						avail,
+						ml1,
+						nplain,
+						nvne,
+						nacc,
+					)
+				} else if (((c0 == 104) && (alEqual(op, "h.vec.ref") || alEqual(op, "h.str.byte"))) ||
+					((c0 == 99) && alEqual(op, "call.rt"))) {
+					vr := xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
+					nacc2 := func() any {
+						if ((!(vr == nil)) && alTruthy(xaAirH2lBceInbP(alHead(vr), alTail(vr), ml))) {
+							return vecSet(
+								nacc,
+								1,
+								xaSbPut(
+									alHead(alHead(func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }())),
+									true,
+									alVecRef(nacc, 1),
+								),
+							)
+						} else {
+							return nacc
+						}
+					}()
+					return xaAirH2lVsInsts(
+						insts,
+						alWrap((i + 1)),
+						n,
+						subst,
+						valtbl,
+						blocks,
+						dataMap,
+						cseOk,
+						avail,
+						ml,
+						nplain,
+						nvne,
+						nacc2,
+					)
+				} else {
+					return xaAirH2lVsInsts(
+						insts,
+						alWrap((i + 1)),
+						n,
+						subst,
+						valtbl,
+						blocks,
+						dataMap,
+						cseOk,
+						avail,
+						ml,
+						nplain,
+						nvne,
+						nacc,
+					)
+				}
 			}
 		} else {
 			tag := nth(0, d)

@@ -478,7 +478,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L159):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L664)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L677)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L167):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -796,12 +796,12 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 - **[`f64`](../src/xa_air_rt_w1_num.aln#L963):**
   - **Signature:** `(f64 x)`
   - **Cap:** `pure`
-  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1501)).
+  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1531)).
 - **[`f64->int`](../src/xa_air_rt_w1_num.aln#L932):**
   - **Signature:** `(f64->int x)`
   - **Cap:** `pure`
   - **Description:** Convert `f64` to exact integer (truncation toward zero).
-- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1231):**
+- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1261):**
   - **Signature:** `(f64->str x)`
   - **Cap:** `pure`
   - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L334)).
@@ -985,11 +985,11 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 - **Errors:** `f64->bits` raises `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`.
 - **Inline codegen & proof status:** `-O1`/`-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`), calling runtime only to box BigInts `>= 2^60` and feeding `bits->f64` unboxed to float ops ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject both.
 
-- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1978):**
+- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L2008):**
   - **Signature:** `(f64->bits x)`
   - **Cap:** `pure`
   - **Description:** The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`.
-- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1991):**
+- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L2021):**
   - **Signature:** `(bits->f64 u)`
   - **Cap:** `pure`
   - **Description:** The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`.
@@ -1062,23 +1062,23 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
-- **[`f64-beam-reset`](../src/xa_air_rt_w1_data_poly.aln#L2823):**
+- **[`f64-beam-reset`](../src/xa_air_rt_w1_data_poly.aln#L2831):**
   - **Signature:** `(f64-beam-reset s b k ccap)`
   - **Cap:** `pure`
   - **Description:** Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots.
-- **[`f64-beam-merge`](../src/xa_air_rt_w1_data_poly.aln#L2838):**
+- **[`f64-beam-merge`](../src/xa_air_rt_w1_data_poly.aln#L2846):**
   - **Signature:** `(f64-beam-merge s ko ids io cnt b skip)`
   - **Cap:** `pure`
   - **Description:** Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection.
-- **[`f64-beam-pop`](../src/xa_air_rt_w1_data_poly.aln#L2855):**
+- **[`f64-beam-pop`](../src/xa_air_rt_w1_data_poly.aln#L2863):**
   - **Signature:** `(f64-beam-pop s b)`
   - **Cap:** `pure`
   - **Description:** Remove the best candidate.
-- **[`f64-beam-sort`](../src/xa_air_rt_w1_data_poly.aln#L2869):**
+- **[`f64-beam-sort`](../src/xa_air_rt_w1_data_poly.aln#L2877):**
   - **Signature:** `(f64-beam-sort s b m)`
   - **Cap:** `pure`
   - **Description:** Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search.
-- **[`f32-beam-step`](../src/xa_air_rt_w1_data_poly.aln#L2974):**
+- **[`f32-beam-step`](../src/xa_air_rt_w1_data_poly.aln#L2982):**
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
@@ -1363,7 +1363,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
-- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2771):**
+- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2776):**
   - **Signature:** `(bytes-find-html-special s idx)`
   - **Cap:** `pure`
   - **Description:** Index of the first HTML special byte (`"`, `&`, `'`, `<`, `>`) at or after `idx`, or `-1`; no other byte matches. Same checks as `bytes-find-byte` (a negative `idx` scans from 0). Zero-allocation SSE2/AVX2/NEON scan with a SWAR path for short ranges and `wasm32`.
@@ -1768,71 +1768,71 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Description:** Constant-time 4x64-bit elliptic-curve field VM over `GF(2^255 - 19)` and Montgomery `GF(p256)` (`R = 2^256 mod p`), running words `lo..(hi & 4095)-1` of `code` over 4-lane 256-bit slots of `st` (in-place on `!i64-vec` unless `hi & 4096` returns a fresh `[0, 2^52)`-masked vector; used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) and [`lib/crypto_p256.aln`](../lib/crypto_p256.aln)).
   - **Hardware Dispatch:** x86-64 BMI2+ADX (`mulx`/`adcx`/`adox` with GPR/flag scrub, `--ct-leaf` audited) unless `ALIEN_NO_HW_ECC=1`; portable 4x64-bit runtime elsewhere.
 
-- **[`bytes-aes256-gcm-siv-seal`](../src/xa_air_rt_w1_data_siv.aln#L187):**
+- **[`bytes-aes256-gcm-siv-seal`](../src/xa_air_rt_w1_data_siv.aln#L188):**
   - **Signature:** `(bytes-aes256-gcm-siv-seal key nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** RFC 8452 nonce-misuse-resistant AES-256-GCM-SIV (32-byte key, 12-byte nonce) returning `ciphertext || tag(16)`. On x86-64 with AVX-512 VAES + VPCLMULQDQ, dispatches to the 16-block ZMM leaf `rt_aead_aes256_gcm_siv_hw` (`src/xa_comp_aead_simd_x64.aln`, `--ct-leaf` audited) with a portable constant-time fallback.
-- **[`bytes-aes256-gcm-siv-open`](../src/xa_air_rt_w1_data_siv.aln#L209):**
+- **[`bytes-aes256-gcm-siv-open`](../src/xa_air_rt_w1_data_siv.aln#L210):**
   - **Signature:** `(bytes-aes256-gcm-siv-open key nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** RFC 8452 AES-256-GCM-SIV authenticated decryption returning plaintext on success or `nil` on tag mismatch or short input, wiping failed output in constant time.
-- **[`secret-slot-from-bytes`](../src/xa_air_rt_w1_data_siv.aln#L367):**
+- **[`secret-slot-from-bytes`](../src/xa_air_rt_w1_data_siv.aln#L446):**
   - **Signature:** `(secret-slot-from-bytes s)`
   - **Cap:** `pure`
   - **Description:** Copy a `1..96`-byte key string into a non-moving `512 KiB` (`4,096 x 128 B`, `MADV_DONTDUMP` + `MADV_WIPEONFORK`) slab slot protected by a CAS spinlock, returning an opaque generation-checked fixnum handle.
-- **[`secret-slot-random`](../src/xa_air_rt_w1_data_siv.aln#L377):**
+- **[`secret-slot-random`](../src/xa_air_rt_w1_data_siv.aln#L456):**
   - **Signature:** `(secret-slot-random n)`
   - **Cap:** `!fs-ro`
   - **Description:** Draw `1..96` bytes directly from the OS CSPRNG into a fresh `SecretSlot` without creating a GC-managed string, returning its opaque fixnum handle.
-- **[`secret-slot-len`](../src/xa_air_rt_w1_data_siv.aln#L396):**
+- **[`secret-slot-len`](../src/xa_air_rt_w1_data_siv.aln#L475):**
   - **Signature:** `(secret-slot-len h)`
   - **Cap:** `pure`
   - **Description:** Return the byte length (`1..96`) of live `SecretSlot` handle `h` (traps if wiped or invalid).
-- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L465)):
+- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L525)):
   - **Signature:** `(secret-slot-wipe! h)`
   - **Cap:** `pure`
   - **Description:** Scrub `SecretSlot` `h` via a DSE-immune `store-rel` + `fence` wipe and bump its generation counter, returning `t` if wiped or `nil` if already wiped/invalid.
-- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L652):**
+- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L795):**
   - **Signature:** `(secret-slot-aead-seal alg h nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** Seal `pt` using the key stored in `SecretSlot` `h` (supporting AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, and AES-256-GCM-SIV; AES-GCM uses the lazily mapped `MADV_DONTDUMP`/`MADV_WIPEONFORK` expanded key/GHASH cache) without copying the key onto the GC heap.
-- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L674):**
+- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L817):**
   - **Signature:** `(secret-slot-aead-open alg h nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** Open `ct-tag` using the key stored in `SecretSlot` `h` without copying the key onto the GC heap, returning plaintext or `nil` on authentication failure.
-- **[`secret-slot-aead-seal-into`](../src/xa_air_rt_w1_data_siv.aln#L753):**
+- **[`secret-slot-aead-seal-into`](../src/xa_air_rt_w1_data_siv.aln#L896):**
   - **Signature:** `(secret-slot-aead-seal-into dst alg h nonce aad src src-len)`
   - **Cap:** `pure`
   - **Description:** FBIP in-place AEAD seal of `src[0..src-len)` into `dst[0..src-len+16)` (mutating uniquely owned `!u8-vec` `dst` with zero heap allocation or copying shared `u8-vec` `dst`), safe for `src == dst`.
-- **[`secret-slot-aead-open-into`](../src/xa_air_rt_w1_data_siv.aln#L763):**
+- **[`secret-slot-aead-open-into`](../src/xa_air_rt_w1_data_siv.aln#L906):**
   - **Signature:** `(secret-slot-aead-open-into dst alg h nonce aad src src-len)`
   - **Cap:** `pure`
   - **Description:** FBIP in-place AEAD open of `src[0..src-len)` into `dst[0..src-len-16)`, returning `dst` (bindable via `((res (? !u8-vec)) ...)` to preserve linear ownership) on valid tag or zeroing `dst[0..src-len-16)` via a DSE-immune wipe and returning `nil` on authentication failure.
-- **[`secret-slot-tls13-seal`](../src/xa_air_rt_w1_data_siv.aln#L934):**
+- **[`secret-slot-tls13-seal`](../src/xa_air_rt_w1_data_siv.aln#L1098):**
   - **Signature:** `(secret-slot-tls13-seal suite pair-h seq ict body)`
   - **Cap:** `pure`
   - **Description:** Seal one RFC 8446 TLS 1.3 record (`len(body) + 22` bytes, outer header + AEAD ciphertext + 16-byte tag) directly from a live paired traffic-secret `SecretSlot` (`tx_secret || rx_secret`, `suite` 1 = AES-128-GCM/SHA-256, 2 = AES-256-GCM/SHA-384, 3 = ChaCha20-Poly1305/SHA-256, `0 <= len(body) <= 16384`). Caches the derived epoch TX key, 12-byte base IV, and pre-expanded AES-GCM round-key/GHASH tables inside the `MADV_DONTDUMP`/`MADV_WIPEONFORK` cache (atomically wiped by `secret-slot-wipe! pair-h`), streaming `body` directly into the single output record buffer with zero intermediate plaintext copy on x86-64 HW AES-GCM.
-- **[`secret-slot-tls13-open`](../src/xa_air_rt_w1_data_siv.aln#L965):**
+- **[`secret-slot-tls13-open`](../src/xa_air_rt_w1_data_siv.aln#L1129):**
   - **Signature:** `(secret-slot-tls13-open suite pair-h seq rec)`
   - **Cap:** `pure`
   - **Description:** Decrypt and authenticate one 5-byte-framed RFC 8446 TLS 1.3 ApplicationData record using the RX half of live paired traffic-secret `SecretSlot` `pair-h` and cached epoch RX key/IV/AES-GCM schedule, stripping RFC 8446 Section 5.4 trailing zero padding in-place with zero extra plaintext copy and returning `(cons ict body)` on tag match (with `ict == 0` and `body == ""` for illegal all-zero inner plaintext) or wiping the output buffer and returning `nil` on framing/authentication failure.
-- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L1012):**
+- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L1176):**
   - **Signature:** `(secret-slot-hmac-into alg h msg)`
   - **Cap:** `pure`
   - **Description:** Compute HMAC over `msg` keyed by `SecretSlot` `h` and write the output directly into a fresh `SecretSlot` handle (zero GC key or MAC copy).
-- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L1031):**
+- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L1195):**
   - **Signature:** `(secret-slot-hkdf-expand alg prk-h info out-len)`
   - **Cap:** `pure`
   - **Description:** Derive `1..96` bytes via HKDF-Expand from PRK `SecretSlot` `prk-h` directly into a fresh `SecretSlot` handle (zero GC copy).
-- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L1067):**
+- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L1231):**
   - **Signature:** `(secret-slot-hkdf-iv12 alg prk-h info)`
   - **Cap:** `pure`
   - **Description:** Derive a 12-byte non-secret IV string via HKDF-Expand from PRK `SecretSlot` `prk-h` without exposing `prk-h` to the GC heap.
-- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L1090):**
+- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L1254):**
   - **Signature:** `(secret-slot-aes128-ecb h blk16)`
   - **Cap:** `pure`
   - **Description:** Encrypt one 16-byte block (QUIC header protection) directly from `SecretSlot` `h` without copying the key onto the GC heap.
-- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L1119):**
+- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L1283):**
   - **Signature:** `(secret-slot-ct-eq h1 h2)`
   - **Cap:** `pure`
   - **Description:** Constant-time full-length equality comparison between two live `SecretSlot` handles.

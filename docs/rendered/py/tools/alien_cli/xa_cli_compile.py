@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 60 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 60 effectful]
 # effects: sys-exec=13
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -912,12 +912,32 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
             )
         )
 
+# Return the effective optimization flag (`-O1`, `-O2`, or `-Os`) from CLI options `opts`.
+# local
+def xac_opt_flag(opts: XacOpts) -> str:
+    if al_truthy(opts.get("opt-size")):
+        return "-Os"
+    elif al_truthy(opts.get("o2")):
+        return "-O2"
+    else:
+        return "-O1"
+
+# Return the S-expression encoding of the optimization level (`size`, `t`, or `nil`) for compiler `--args`.
+# local
+def xac_o2_sexp(opts: XacOpts) -> str:
+    if al_truthy(opts.get("opt-size")):
+        return "size"
+    elif al_truthy(opts.get("o2")):
+        return "t"
+    else:
+        return "nil"
+
 # Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
 # `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
 def xac_air_full_prof_args(opts: XacOpts) -> str:
     trace_raw = opts.get("trace")
     trace_enc = ("nil" if (trace_raw is None) else xac_lisp_str(trace_raw))
-    return ("(" + xac_lisp_str(al_map_get_or(opts, "caps", "all")) + " " + ("nil " if al_truthy(opts.get("no-shake")) else "t ") + ("t " if al_truthy(opts.get("profile")) else "nil ") + "t " + ("t " if al_truthy(opts.get("o2")) else "nil ") + ("t " if al_truthy(opts.get("check-contracts")) else "nil ") + trace_enc + ")")
+    return ("(" + xac_lisp_str(al_map_get_or(opts, "caps", "all")) + " " + ("nil " if al_truthy(opts.get("no-shake")) else "t ") + ("t " if al_truthy(opts.get("profile")) else "nil ") + "t " + xac_o2_sexp(opts) + " " + ("t " if al_truthy(opts.get("check-contracts")) else "nil ") + trace_enc + ")")
 
 # Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
 # local
@@ -1201,7 +1221,10 @@ def xac_acr_opts_entry_p(opts: XacOpts) -> bool:
         (al_bool((not (caps is None))) and al_bool((not al_equal(caps, "all")))) or
         (
             al_bool((not (opts.get("check-contracts") is None))) or
-            al_bool((not (opts.get("debug-spec") is None)))
+            (
+                al_bool((not (opts.get("debug-spec") is None))) or
+                al_bool((not (opts.get("opt-size") is None)))
+            )
         )
     )
 
@@ -1209,7 +1232,7 @@ def xac_acr_opts_entry_p(opts: XacOpts) -> bool:
 # `xac-debug-spec` source description or nil.
 def xac_acr_opts_args(opts: XacOpts) -> str:
     spec = opts.get("debug-spec")
-    return ("(" + ("t " if al_truthy(opts.get("o2")) else "nil ") + ("nil " if al_truthy(opts.get("acr-coop")) else "t ") + ("t " if al_truthy(opts.get("acr-rt-qos")) else "nil ") + xac_lisp_str(al_map_get_or(opts, "caps", "all")) + " " + ("t " if al_truthy(opts.get("check-contracts")) else "nil ") + ("nil" if (spec is None) else spec) + ")")
+    return ("(" + xac_o2_sexp(opts) + " " + ("nil " if al_truthy(opts.get("acr-coop")) else "t ") + ("t " if al_truthy(opts.get("acr-rt-qos")) else "nil ") + xac_lisp_str(al_map_get_or(opts, "caps", "all")) + " " + ("t " if al_truthy(opts.get("check-contracts")) else "nil ") + ("nil" if (spec is None) else spec) + ")")
 
 # Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
 # local
@@ -1233,7 +1256,11 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
                 else (
                     True
                     if (not (opts.get("check-contracts") is None))
-                    else (True if (not (opts.get("trace") is None)) else opts.get("no-shake"))
+                    else (
+                        True
+                        if (not (opts.get("trace") is None))
+                        else (True if (not (opts.get("opt-size") is None)) else opts.get("no-shake"))
+                    )
                 )
             )
         )
@@ -1976,7 +2003,7 @@ def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacSt
     r2d = (cons(dp_f, r2d0) if (not (dp_f is None)) else r2d0)
     fpc = opts.get("fp-contract")
     r2e = (r2d if (fpc is None) else cons(("--fp-contract=" + fpc), r2d))
-    r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2e)
+    r3 = cons(xac_opt_flag(opts), r2e)
     r4 = xac_push_opt_kv(r3, "--file", opts.get("file"))
     return reverse(r4)
 
@@ -2008,7 +2035,7 @@ def xac_stock_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> X
     r4 = xac_push_opt_kv(r3, "--minos", opts.get("minos"))
     r5 = xac_push_opt_kv(r4, "--sdk-version", opts.get("sdk-version"))
     r5a = xac_push_opt_kv(r5, "--gc-size", opts.get("gc-size"))
-    r6 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r5a)
+    r6 = cons(xac_opt_flag(opts), r5a)
     r7 = xac_push_opt_kv(r6, "--caps", opts.get("caps"))
     r8 = (cons("--no-typecheck", r7) if al_truthy(opts.get("no-typecheck")) else (cons("--strict-types", r7) if al_truthy(opts.get("strict-types")) else r7))
     r9 = cons(("--no-shake" if al_truthy(opts.get("no-shake")) else "--shake"), r8)

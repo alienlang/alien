@@ -569,20 +569,23 @@ fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
                                     (
                                         (lbl == "rt_f64_unbox") ||
                                         (
-                                            (lbl == "rt_fma_soft_f64") ||
+                                            (lbl == "rt_f64_from_i64_u") ||
                                             (
-                                                (lbl == "rt_fma_soft_f32") ||
+                                                (lbl == "rt_fma_soft_f64") ||
                                                 (
-                                                    (lbl == "rt_fmsub_soft_f64") ||
+                                                    (lbl == "rt_fma_soft_f32") ||
                                                     (
-                                                        (lbl == "rt_fmsub_soft_f32") ||
+                                                        (lbl == "rt_fmsub_soft_f64") ||
                                                         (
-                                                            (lbl == "rt_fma_soft_v2f64") ||
+                                                            (lbl == "rt_fmsub_soft_f32") ||
                                                             (
-                                                                (lbl == "rt_fma_soft_v4f32") ||
+                                                                (lbl == "rt_fma_soft_v2f64") ||
                                                                 (
-                                                                    (lbl == "rt_f16_to_f32") ||
-                                                                    ((lbl == "rt_f32_to_f16") || ((lbl == "rt_f16_widen_v") || (lbl == "rt_f16_narrow_v")))
+                                                                    (lbl == "rt_fma_soft_v4f32") ||
+                                                                    (
+                                                                        (lbl == "rt_f16_to_f32") ||
+                                                                        ((lbl == "rt_f32_to_f16") || ((lbl == "rt_f16_widen_v") || (lbl == "rt_f16_narrow_v")))
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -1474,6 +1477,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_f64_vecp") ||
                 (nm == "rt_b_f32_vecp") ||
                 (nm == "rt_b_f64") ||
+                (nm == "rt_b_f64_i64") ||
                 (nm == "rt_b_f64_to_int") ||
                 (nm == "rt_b_f64_to_str") ||
                 (nm == "rt_b_f64_sqrt") ||
@@ -2311,6 +2315,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_w1d_i64_to_val") ||
         (tgt == "rt_w1d_val_to_low_u64") ||
         (tgt == "rt_f64_unbox") ||
+        (tgt == "rt_f64_from_i64_u") ||
         (tgt == "rt_i64_to_val") ||
         (tgt == "rt_u64_to_val") ||
         (tgt == "rt_val_to_i64") ||
@@ -2519,6 +2524,7 @@ fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
         (tgt == "rt_w1d_val_to_low_u64") ||
         (tgt == "rt_neg") ||
         (tgt == "rt_f64_unbox") ||
+        (tgt == "rt_f64_from_i64_u") ||
         (tgt == "rt_val_to_i64") ||
         (tgt == "rt_val_to_raw_i64") ||
         (tgt == "rt_fbip_reverse")) {

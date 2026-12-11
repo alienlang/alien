@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 192 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 193 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_excl/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_name_set/2, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_name_set/2, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3]).
 
 %% Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap.
 xa_qs_min_cells() ->
@@ -4482,17 +4482,18 @@ xa_air_m4b_drop_cw_attr(Attrs, Acc) ->
         end
     end.
 
-%% Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
+%% Strip `"closed-world"` from any function in `fns` not in `allow` so cross-chunk callers keep their legacy ABI.
 % local
-xa_air_m4b_rmv_strip_excl(Fns, Excl, Acc) ->
+xa_air_m4b_rmv_keep_cw(Fns, Allow, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Fn = al_car(Fns),
-            xa_air_m4b_rmv_strip_excl(
+            xa_air_m4b_rmv_keep_cw(
                 al_cdr(Fns),
-                Excl,
-                al_cons(case maps:is_key(xa_air_fn_name(Fn), Excl) of
+                Allow,
+                al_cons(case (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "closed-world")) andalso
+                    (not maps:is_key(xa_air_fn_name(Fn), Allow))) of
                     true ->
                         xa_air_mk_fn(
                             xa_air_fn_name(Fn),
@@ -4511,14 +4512,20 @@ xa_air_m4b_rmv_strip_excl(Fns, Excl, Acc) ->
             )
     end.
 
-%% Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
-xa_air_m4b_o1_unbox_rmv_fns_excl(Fns, DataKinds, Excl) ->
-    Fns0 = case ((Excl =:= nil orelse Excl =:= []) orelse (al_len(Excl) =:= 0)) of
+%% Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
+%% When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
+%% workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+xa_air_m4b_o1_unbox_rmv_fns_allow(Fns, DataKinds, Allow) ->
+    Fns0 = case (Allow =:= nil orelse Allow =:= []) of
         true -> Fns;
-        false -> xa_air_m4b_rmv_strip_excl(Fns, Excl, nil)
+        false -> xa_air_m4b_rmv_keep_cw(Fns, Allow, nil)
     end,
     case (not al_truthy(xa_air_m4b_rmv_any_p(Fns0))) of
-        true -> xa_air_w13b_promote_mod(Fns0, DataKinds);
+        true ->
+            case (Allow =:= nil orelse Allow =:= []) of
+                true -> xa_air_w13b_promote_mod(Fns0, DataKinds);
+                false -> Fns0
+            end;
         false ->
             Cands = xa_air_m4b_rmv_collect_cands(Fns0, #{}),
             Fns1 = case (al_len(Cands) =:= 0) of
@@ -4558,7 +4565,7 @@ xa_air_m4b_o1_unbox_rmv_fns_excl(Fns, DataKinds, Excl) ->
 
 %% Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
 xa_air_m4b_o1_unbox_rmv_fns(Fns, DataKinds) ->
-    xa_air_m4b_o1_unbox_rmv_fns_excl(Fns, DataKinds, nil).
+    xa_air_m4b_o1_unbox_rmv_fns_allow(Fns, DataKinds, nil).
 
 %% Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
 %% in <= 20 steps with zero full-AST walks): private `def-` (<= 6 args, <= 20 AST nodes) -> 0, exported (<= 4 args,
@@ -5002,9 +5009,27 @@ xa_air_m4b_top_rmv_excl(TopDefs, Omap, Acc) ->
             )
     end.
 
+%% Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
+% local
+xa_air_m4b_rmv_allow_set(Keys, Omap, RmvExcl, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false ->
+            W = maps:get(al_car(Keys), Omap, nil),
+            xa_air_m4b_rmv_allow_set(
+                al_cdr(Keys),
+                Omap,
+                RmvExcl,
+                case (is_list(W) andalso (not maps:is_key(W, RmvExcl))) of
+                    true -> al_put(Acc, W, true);
+                    false -> Acc
+                end
+            )
+    end.
+
 %% Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
 %% and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-%% Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+%% Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
 xa_air_m4b_o1_par_prep(Cmod0, FnSigs, Defs, TopDefs, TopFn, PureClo, Nchunks) ->
     Plan0 = xa_air_m4b_o1_inline_plan(Cmod0),
     Plan = case (al_len(Plan0) =:= 0) of
@@ -5053,7 +5078,11 @@ xa_air_m4b_o1_par_prep(Cmod0, FnSigs, Defs, TopDefs, TopFn, PureClo, Nchunks) ->
         true -> #{};
         false -> xa_air_m4b_top_rmv_excl(TopDefs, Omap, #{})
     end,
-    Sp = case (al_len(Omap) =:= 0) of
+    RmvAllow = case (al_len(Omap) =:= 0) of
+        true -> #{};
+        false -> xa_air_m4b_rmv_allow_set(maps:keys(Omap), Omap, RmvExcl, #{})
+    end,
+    Sp = case (al_len(RmvAllow) =:= 0) of
         true -> nil;
         false -> xa_air_m4b_split_rmv_defs(Defs, Omap, nil, nil)
     end,
@@ -5076,14 +5105,14 @@ xa_air_m4b_o1_par_prep(Cmod0, FnSigs, Defs, TopDefs, TopFn, PureClo, Nchunks) ->
             al_cons(al_car(Sp), Rc);
         false -> xa_air_lpt_partition(xa_air_weight_defs_loop(Defs, nil), Nchunks)
     end,
-    [Chunks, UseRc, al_nth(0, Lres), al_nth(1, Lres), al_nth(2, Lres), RmvExcl].
+    [Chunks, UseRc, al_nth(0, Lres), al_nth(1, Lres), al_nth(2, Lres), RmvAllow].
 
 %% Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
 xa_air_m4b_o1_chunk_opt(Hfuncs, O1Ctx, DataKinds) ->
     Leaves = al_nth(0, O1Ctx),
     Micro = al_nth(1, O1Ctx),
     RmvP = al_nth(3, O1Ctx),
-    RmvExcl = al_nth(4, O1Ctx),
+    RmvAllow = al_nth(4, O1Ctx),
     H1 = case (al_len(Leaves) =:= 0) of
         true -> Hfuncs;
         false ->
@@ -5116,7 +5145,7 @@ xa_air_m4b_o1_chunk_opt(Hfuncs, O1Ctx, DataKinds) ->
             end
     end,
     case al_truthy(RmvP) of
-        true -> xa_air_m4b_o1_unbox_rmv_fns_excl(H1, DataKinds, RmvExcl);
+        true -> xa_air_m4b_o1_unbox_rmv_fns_allow(H1, DataKinds, RmvAllow);
         false -> H1
     end.
 

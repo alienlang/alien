@@ -19,7 +19,8 @@
     PkgRegRow make-pkgregrow pkgregrow-app-id pkgregrow-dom-id pkgregrow-state pkgregrow-class
     pkgregrow-app-svn pkgregrow-pub-pin pkgregrow-rot-seq pkgregrow-aosa1-dig
     PkgRegistry pkgregistry-dom-hwm pkgregistry-gen pkgregistry-rows
-    PubRotationCert make-pubrotationcert
+    PubRotationCert make-pubrotationcert pubrotationcert-app-id pubrotationcert-rot-seq
+    pubrotationcert-device-class pubrotationcert-lineage-id pubrotationcert-old-pub-dig pubrotationcert-new-pub-dig
     InstallCeilings make-installceilings
     InstallConsentPort make-installconsentport
     AosaInstallPkg make-aosainstallpkg

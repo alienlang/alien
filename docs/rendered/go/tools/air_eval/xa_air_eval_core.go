@@ -3061,6 +3061,8 @@ func xaireKindInfo(name string) XaaeIntList {
 		return []any{48, 6}
 	} else if alEqual(name, "f64-vec") {
 		return []any{56, 5}
+	} else if alEqual(name, "ext-bytes") {
+		return []any{64, 5}
 	} else if alEqual(name, "pid") {
 		return []any{72, 5}
 	} else if alEqual(name, "f32-vec") {
@@ -3422,6 +3424,13 @@ func xaireValIsKindP(v any, kname string, deadGens XaaeGenSet, mem XaaeMemMap) a
 						return alEqual(nth(1, dv), "hnode")
 					},
 				)
+			} else if alEqual(kname, "ext-bytes") {
+				return alAnd(
+					xaireTagHeadP(dv, alSym("xaire-struct")),
+					func() any {
+						return alEqual(nth(1, dv), "ext-bytes")
+					},
+				)
 			} else {
 				return nil
 			}
@@ -3604,6 +3613,21 @@ func xaireCheckFact(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem Xa
 					})
 				}
 			}
+		} else if alEqual(hd, "len-is") {
+			k := nth(1, fact)
+			ok, l := xaireValLen(v, deadGens, mem)
+			if (ok == nil) {
+				return alValues(nil, l)
+			} else if (numberp(l) && (l == k)) {
+				return alValues(true, nil)
+			} else {
+				return alValues(nil, []any{
+					alSym("fact-fail"),
+					alCat(ctx, ": expected (len-is ", alCat(alStr(k), alCat("), got ", alStr(l)))),
+				})
+			}
+		} else if alEqual(hd, "len-class") {
+			return alValues(true, nil)
 		} else if alEqual(hd, "len-lin") {
 			return xaireCheckLenLin(v, fact, env, deadGens, mem, ctx)
 		} else if alEqual(hd, "shape") {

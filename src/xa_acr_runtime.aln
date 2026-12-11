@@ -1611,16 +1611,12 @@
             (ql i64 (load i64 (i64->ptr w) 152)))
         ;; Batch native-main simulator spawns until its first blocking wait (rt_acr_sim_release);
         ;; this removes host timing from the initial ready set.
-        (let ((wake i64 (if (or sim_main (== w cur_w)) 0 (call "rt_acr_claim_worker_wake_ex" w))))
+        (let ((wake i64 (if (or sim_main (== w cur_w) (== (load-acq i64 (i64->ptr w) 176) 0))
+                          0 (call "rt_acr_claim_worker_wake_ex" w))))
           (store-rel i64 (i64->ptr w) 0 0)
           (if (!= wake 0) (call-void "rt_acr_signal_worker" w wake))
-          ;; Wake promptly whenever any peer is already sleeping, or on 0->1..3->4 and every 16th/256th runq depth,
-          ;; avoiding redundant per-spawn fences during active batch churn without slowing multi-worker ramp-up.
           (if (and (or (> ql 1) (== wake 0))
-                   (or (!= (load i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
-                       (if (> (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 256)
-                         (or (<= ql 2) (== (and ql 255) 0))
-                         (or (<= ql 4) (== (and ql 15) 0)))))
+                   (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0))
             (call-void "rt_acr_wake_sleeping_peer" w))))
       (ret pid_val))))
 

@@ -5525,7 +5525,11 @@ fun xaAirOptLFnPre(fn0: Any?): Any? {
             f1
         }
     }
-    return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+    if (xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size") != null) {
+        return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2))))
+    } else {
+        return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+    }
 }
 
 fun xaAirOptLFn(fn0: Any?): Any? {
@@ -5651,15 +5655,18 @@ fun xaAirOptLFnCore(fn0: Any?): Any? {
         scBlkidx,
         if (tr1.second != null || fd.second != null) null else nth(3L, gv)
     )
-    val dr = xaAirOptDceAfterPrune(pr, (hasHnd != null || hasHcase != null))
+    val dr0 = xaAirOptDceAfterPrune(pr, (hasHnd != null || hasHcase != null))
+    val tr2 = if (dr0.second != null && (tr.second != null || tr0.second != null || tr1.second != null)) xaAirOptLJumpThreadCoreOpt(dr0.first, hasHcase) else Pair(dr0.first, null)
+    val pr2 = if (tr2.second != null) xaAirOptPruneUnreachableWithRpo(tr2.first, nth(1L, pr), null) else listOf(dr0.first, nth(1L, pr), null)
+    val dr = Pair(nth(0L, pr2), (dr0.second != null || tr2.second != null || nth(2L, pr2) != null))
     val pc = run {
         if (o2P != null &&
             nth(2L, gv) != null &&
             dr.second != null &&
             xaAirOptLCanCascadeP(dr.first, 1L, dr.first.size) != null) {
-            xaAirOptLPostDceCascade(dr.first, nth(1L, pr), null, hasHnd, hasHcase, 2L)
+            xaAirOptLPostDceCascade(dr.first, nth(1L, pr2), null, hasHnd, hasHcase, 2L)
         } else {
-            listOf(dr.first, nth(1L, pr), null)
+            listOf(dr.first, nth(1L, pr2), null)
         }
     }
     val cr = xaAirOptLCoalesceBlks(nth(0L, pc), 0L, (nth(0L, pc)).size, null, null)

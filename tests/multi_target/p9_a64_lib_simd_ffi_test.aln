@@ -115,7 +115,8 @@
          (f0 (if expect-auxval
                (fx+ (check (and (has-sub dis-hw "getauxval") (has-sub dis-hw "getenv"))
                       (cat tgt " --lib rt_w1f_media_hw_flags/rt_crc32c_raw call getauxval+getenv"))
-                    (check (and (has-sub dis-hw "tbnz\tw0, #0x1") (has-sub dis-hw "tbnz\tw0, #0x4")
+                    (check (and (has-sub dis-hw "tbnz\tw0, #0x1")
+                                (or (has-sub dis-hw "tbnz\tw0, #0x4") (has-sub dis-hw "tst\tx0, #0x10"))
                                 (has-sub dis-hw "tbnz\tw0, #0x7"))
                       (cat tgt " --lib probes ASIMD (bit 1), PMULL (bit 4), and CRC32 (bit 7)")))
                (check (not (has-sub dis-hw "getauxval"))

@@ -4389,7 +4389,11 @@ export function xaAirOptLFnPre(fn0: unknown): unknown {
       ? xaAirOptLFnCore(f1)
       : f1
   );
-  return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))));
+  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size"))) {
+    return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2))));
+  } else {
+    return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))));
+  }
 }
 
 export function xaAirOptLFn(fn0: unknown): unknown {
@@ -4507,14 +4511,25 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
     scBlkidx,
     ((al_truthy(tail(tr1)) || al_truthy(tail(fd))) ? null : nth(3n, gv))
   );
-  const dr = xaAirOptDceAfterPrune(pr, (al_truthy(hasHnd) ? hasHnd : hasHcase));
+  const dr0 = xaAirOptDceAfterPrune(pr, (al_truthy(hasHnd) ? hasHnd : hasHcase));
+  const tr2 = (
+    (al_truthy(tail(dr0)) && (al_truthy(tail(tr)) || al_truthy(tail(tr0)) || al_truthy(tail(tr1))))
+      ? xaAirOptLJumpThreadCoreOpt(head(dr0), hasHcase)
+      : cons(head(dr0), null)
+  );
+  const pr2 = (
+    al_truthy(tail(tr2))
+      ? xaAirOptPruneUnreachableWithRpo(head(tr2), nth(1n, pr), null)
+      : [head(dr0), nth(1n, pr), null]
+  );
+  const dr = cons(nth(0n, pr2), al_or(tail(dr0), () => al_or(tail(tr2), () => nth(2n, pr2))));
   const pc = (
     (al_truthy(o2P) &&
       al_truthy(nth(2n, gv)) &&
       al_truthy(tail(dr)) &&
       al_truthy(xaAirOptLCanCascadeP(head(dr), 1n, al_len(head(dr)))))
-      ? xaAirOptLPostDceCascade(head(dr), nth(1n, pr), null, hasHnd, hasHcase, 2n)
-      : [head(dr), nth(1n, pr), null]
+      ? xaAirOptLPostDceCascade(head(dr), nth(1n, pr2), null, hasHnd, hasHcase, 2n)
+      : [head(dr), nth(1n, pr2), null]
   );
   const cr = xaAirOptLCoalesceBlks(nth(0n, pc), 0n, al_len(nth(0n, pc)), null, null);
   if ((al_truthy(srChg) ||

@@ -755,6 +755,60 @@
                 (str (at iv1-20 0)) "/" (str (at iv-ipc 0)) "/" (str (at iv1-pthr 0)) "/" (str (at iv3-ok 0)) "/"
                 (str (at iv3-nopub 0)) ")") t))))
 
+;; S9e: Post-v1 `build/alien-pkg inspect` positive & negative checks for AOSPR1, AOSUPD1, AOSUF1, and AOSKW1.
+(def- test-s9e-postv1-inspect ((pkg str) (td str) (slot-bytes str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((pr-f (sh/path-join td "s9e.aospr1"))
+         (pr-bad (sh/path-join td "s9e_bad.aospr1"))
+         (up-f (sh/path-join td "s9e.aosupd1"))
+         (up-bad (sh/path-join td "s9e_bad.aosupd1"))
+         (uf-f (sh/path-join td "s9e.aosuf1"))
+         (uf-bad (sh/path-join td "s9e_bad.aosuf1"))
+         (uf-bms (sh/path-join td "s9e_bms.aosuf1"))
+         (kw-f (sh/path-join td "s9e.aoskw1"))
+         (kw-bad (sh/path-join td "s9e_bad.aoskw1"))
+         (pr-w (res/ok-val (pi/pkg-aospr1-encode
+                 (pi/make-pubrotationcert "example.alienos.insp" 7 1 (sha256 "L") (sha256 "O") (sha256 "N")))))
+         (up-w (res/ok-val (bc/bpk-update-encode slot-bytes "")))
+         ;; Valid 160-byte AOSUF1 header (ver=1, gen=4, uep=2, fails=1/5, mem=16384 KiB, passes=2, lanes=1)
+         (uf-w (cat "AOSUF1" (bc/bpk-u8 0) (bc/bpk-u8 1) (sub (sha256 "UUID") 0 16)
+                    (bc/bpk-u64 4) (bc/bpk-u64 2) (bc/bpk-u64 1) (bc/bpk-u32 5) (bc/bpk-u64 100)
+                    (bc/bpk-u32 100) (bc/bpk-u32 1000) (bc/bpk-u8 1) (bc/bpk-u8 1) (bc/bpk-u16 0)
+                    (bc/bpk-u32 16384) (bc/bpk-u32 2) (bc/bpk-u32 1)
+                    (sha256 "SALT") (sub (sha256 "VTAG") 0 16) (sub (sha256 "NONCE") 0 12) (sub (sha256 "MAC") 0 16)))
+         ;; Invalid AOSUF1 header with base_ms (2000) > cap_ms (1000)
+         (uf-w-bms (cat (sub uf-w 0 60) (bc/bpk-u32 2000) (bc/bpk-u32 1000) (sub uf-w 68 160)))
+         ;; Valid AOSKW1 envelope header (ver=1, gen=9, 12B nonce + 20B ct)
+         (kw-w (cat "AOSKW1" (bc/bpk-u8 0) (bc/bpk-u8 1) (bc/bpk-u64 9)
+                    (sub (sha256 "KWN") 0 12) (sub (sha256 "KWCT") 0 20)))
+         (kw-hi (cat (sub kw-w 0 14) (bc/bpk-u8 16) (sub kw-w 15 (len kw-w))))
+         (_w1 (write-file pr-f pr-w)) (_w2 (write-file pr-bad (sub pr-w 0 20)))
+         (_w3 (write-file up-f up-w)) (_w4 (write-file up-bad (sub up-w 0 20)))
+         (_w5 (write-file uf-f uf-w)) (_w6 (write-file uf-bad (sub uf-w 0 159))) (_w6b (write-file uf-bms uf-w-bms))
+         (_w7 (write-file kw-f kw-w)) (_w8 (write-file kw-bad kw-hi))
+         (ipr (sh/exec-cmd (list pkg "inspect" pr-f) ""))
+         (iprb (sh/exec-cmd (list pkg "inspect" pr-bad) ""))
+         (iup (sh/exec-cmd (list pkg "inspect" up-f) ""))
+         (iupb (sh/exec-cmd (list pkg "inspect" up-bad) ""))
+         (iupp (sh/exec-cmd (list pkg "inspect" up-f "--partition-size" "64") ""))
+         (iuf (sh/exec-cmd (list pkg "inspect" uf-f) ""))
+         (iufb (sh/exec-cmd (list pkg "inspect" uf-bad) ""))
+         (iufm (sh/exec-cmd (list pkg "inspect" uf-bms) ""))
+         (ikw (sh/exec-cmd (list pkg "inspect" kw-f) ""))
+         (ikwb (sh/exec-cmd (list pkg "inspect" kw-bad) "")))
+    (chk (and (fx= (at ipr 0) 0) (s/contains (at ipr 1) "AOSPR1 app_id example.alienos.insp rot_seq 7")
+              (fx= (at iprb 0) 1)
+              (fx= (at iup 0) 0) (s/contains (at iup 1) "AOSUPD1 ") (s/contains (at iup 1) "sys_aosu1 ")
+              (fx= (at iupb 0) 1) (fx= (at iupp 0) 1)
+              (fx= (at iuf 0) 0) (s/contains (at iuf 1) "AOSUF1 160 B") (s/contains (at iuf 1) "backoff 100..1000ms")
+              (s/contains (at iuf 1) "argon2=16384KiB/2p/1l")
+              (fx= (at iufb 0) 1) (fx= (at iufm 0) 1)
+              (fx= (at ikw 0) 0) (s/contains (at ikw 1) "AOSKW1 ") (s/contains (at ikw 1) "gen 9 ")
+              (fx= (at ikwb 0) 1) (s/contains (at ikwb 2) "52-bit"))
+         (cat "S9e: alien-pkg inspect AOSPR1/AOSUPD1/AOSUF1/AOSKW1 + negatives (rc="
+              (str (at ipr 0)) "/" (str (at iprb 0)) "/" (str (at iup 0)) "/" (str (at iupb 0)) "/" (str (at iupp 0)) "/"
+              (str (at iuf 0)) "/" (str (at iufb 0)) "/" (str (at iufm 0)) "/"
+              (str (at ikw 0)) "/" (str (at ikwb 0)) ")") t)))
+
 ;; ---------------------------------------------------------------------------
 ;; S8: Live Compiled Native build/alien-pkg CLI End-to-End Test (anchors -> build -> release -> verify + sig tamper)
 ;; ---------------------------------------------------------------------------
@@ -826,7 +880,8 @@
                               (not (fx= (at r6 0) 0)) (s/contains (at r6 2) "ERR_SIG"))
                          (cat "S8: Compiled native build/alien-pkg anchors/build/release/verify+tamper (r1="
                               (str (at r1 0)) " r4=" (str (at r4 0)) " r6=" (str (at r6 0)) ")") t)))
-        (and s8-ok (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent))))))
+        (and s8-ok (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent)
+             (test-s9e-postv1-inspect pkg td sb))))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))

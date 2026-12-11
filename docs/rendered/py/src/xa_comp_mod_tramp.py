@@ -1,6 +1,12 @@
-# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 89 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -3087,4 +3093,392 @@ def xa_rt_bmi2_probe_key(ir, imm, acc, n):
             return xa_rt_bmi2_probe_key(tail(ir), imm, cons(bytes_byte((imm & 255)), acc), al_wrap((n + 1)))
         else:
             return xa_rt_bmi2_probe_key(tail(ir), imm, acc, n)
+
+# Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str` leaf entry.
+def xa_ffi_cstr_leaf_target_p(td):
+    return (
+        True
+        if (td is None)
+        else (
+            (
+                al_bool((not al_truthy(xa_tgt_win64_abi_p(td)))) and
+                al_bool((not al_truthy(xa_tgt_android_p(td))))
+            )
+            if al_truthy(xa_tgt_x64_p(td))
+            else None
+        )
+    )
+
+# Report whether `ret-ty` is a scalar C return type supported by the zero-copy `c-str` leaf wrapper.
+def xa_ffi_cstr_ret_ok_p(ret_ty):
+    return xa_be_x64_leaf_in_p(ret_ty, ["i64", "int", "u64", "c-ptr", "i32", "u32", "bool", "void"])
+
+# Report whether `ret-ty` requires the AIR-L closure to prove a tagged fixnum return value.
+def xa_ffi_cstr_ret_fix_p(ret_ty):
+    return xa_be_x64_leaf_in_p(ret_ty, ["i64", "int", "u64", "c-ptr", "i32", "u32"])
+
+# Check `export-c` signature eligibility: 1..6 SysV GPR params with at least one `c-str` and a supported scalar return.
+def xa_ffi_cstr_sig_ok_p(params, ret_ty, n, has_cstr):
+    if (params is None):
+        return (xa_ffi_cstr_ret_ok_p(ret_ty) if al_truthy(has_cstr) else None)
+    else:
+        fty = xa_be_x64_param_fty(head(params))
+        if (n >= 6):
+            return None
+        elif al_equal(fty, "c-str"):
+            return xa_ffi_cstr_sig_ok_p(tail(params), ret_ty, al_wrap((n + 1)), True)
+        elif (al_truthy(xa_be_x64_leaf_int_fty_p(fty)) or al_equal(fty, "bool")):
+            return xa_ffi_cstr_sig_ok_p(tail(params), ret_ty, al_wrap((n + 1)), has_cstr)
+        else:
+            return None
+
+# Return SysV GPR numbers holding `c-str` parameters at root entry.
+# local
+def xa_ffi_cstr_cstr_regs(params, gi, acc):
+    if (params is None):
+        return acc
+    else:
+        return xa_ffi_cstr_cstr_regs(tail(params), al_wrap((gi + 1)), (
+            cons(nth(gi, [7, 6, 2, 1, 8, 9]), acc)
+            if al_equal(xa_be_x64_param_fty(head(params)), "c-str")
+            else acc
+        ))
+
+# Count `c-str` parameters in `params`.
+# local
+def xa_ffi_cstr_cnt_cstr(params, n):
+    if (params is None):
+        return n
+    else:
+        return xa_ffi_cstr_cnt_cstr(tail(params), (al_wrap((n + 1)) if al_equal(xa_be_x64_param_fty(head(params)), "c-str") else n))
+
+# Compute wrapper stack frame size `W >= raw` with `W % 16 == 8` (24 bytes for single `c-str` arg).
+# local
+def xa_ffi_cstr_frame_size(ng, nc):
+    if (al_num_eq(ng, 1) and al_num_eq(nc, 1)):
+        return 24
+    else:
+        raw = al_wrap((al_wrap((ng * 8)) + al_wrap((nc * 24))))
+        rem = (raw & 15)
+        if (rem <= 8):
+            return al_wrap((al_wrap((raw - rem)) + 8))
+        else:
+            return al_wrap((al_wrap((raw - rem)) + 24))
+
+# Emit NULL checks (`test r, r; je l-slow`) for every `c-str` parameter register onto reversed `acc`.
+# local
+def xa_ffi_cstr_null_chks(params, gi, l_slow, acc):
+    if (params is None):
+        return acc
+    else:
+        fty = xa_be_x64_param_fty(head(params))
+        reg = nth(gi, [7, 6, 2, 1, 8, 9])
+        return xa_ffi_cstr_null_chks(tail(params), al_wrap((gi + 1)), l_slow, (cons([5, "e", l_slow], cons([28, reg, reg], acc)) if al_equal(fty, "c-str") else acc))
+
+# Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame).
+# local
+def xa_ffi_cstr_save_args(ng, nc, i, acc):
+    if (al_num_eq(ng, 1) and al_num_eq(nc, 1)):
+        return cons([3, 4, 16, 7], acc)
+    elif (i >= ng):
+        return acc
+    else:
+        return xa_ffi_cstr_save_args(ng, nc, al_wrap((i + 1)), cons([3, 4, al_wrap((i * 8)), nth(i, [7, 6, 2, 1, 8, 9])], acc))
+
+# Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`.
+# local
+def xa_ffi_cstr_restore_args(ng, nc, i, acc):
+    if (al_num_eq(ng, 1) and al_num_eq(nc, 1)):
+        return cons([2, 7, 4, 16], acc)
+    elif (i >= ng):
+        return acc
+    else:
+        return xa_ffi_cstr_restore_args(ng, nc, al_wrap((i + 1)), cons([2, nth(i, [7, 6, 2, 1, 8, 9]), 4, al_wrap((i * 8))], acc))
+
+# Emit `rt_lib_cstr_len` + 24-byte stack descriptor stores for each `c-str` parameter onto reversed `acc`.
+# local
+def xa_ffi_cstr_emit_descs(params, gi, ng, nc, doff, l_bail, first_p, acc):
+    if (params is None):
+        return acc
+    elif (not al_equal(xa_be_x64_param_fty(head(params)), "c-str")):
+        return xa_ffi_cstr_emit_descs(tail(params), al_wrap((gi + 1)), ng, nc, doff, l_bail, first_p, acc)
+    else:
+        one_cstr = (al_bool(al_num_eq(ng, 1)) and al_bool(al_num_eq(nc, 1)))
+        a0 = (acc if (al_truthy(first_p) and al_num_eq(gi, 0)) else cons([2, 7, 4, al_wrap((gi * 8))], acc))
+        a1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (lambda __th_5: cons([3, 4, al_wrap((doff + 8)), 0], __th_5))(cons([142, 4, doff, -1], __th_4))
+                                )(cons([5, "s", l_bail], __th_3))
+                        )(cons([28, 0, 0], __th_2))
+                )(cons([9, "rt_lib_cstr_len"], __th_1))
+        )(a0)
+        a2 = (
+            a1
+            if al_truthy(one_cstr)
+            else cons([3, 4, al_wrap((doff + 16)), 11], cons([2, 11, 4, al_wrap((gi * 8))], a1))
+        )
+        return xa_ffi_cstr_emit_descs(tail(params), al_wrap((gi + 1)), ng, nc, al_wrap((doff + 24)), l_bail, None, a2)
+
+# Load Alien argument registers `rdi..r9` from saved C args and stack borrowed descriptors onto reversed `acc`.
+# local
+def xa_ffi_cstr_load_args(params, gi, ng, nc, doff, acc):
+    if (params is None):
+        return acc
+    else:
+        fty = xa_be_x64_param_fty(head(params))
+        reg = nth(gi, [7, 6, 2, 1, 8, 9])
+        if al_equal(fty, "c-str"):
+            return xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, al_wrap((doff + 24)), cons([14, reg, 4, al_wrap((doff + 2))], acc))
+        elif (al_equal(fty, "i64") or al_equal(fty, "int") or al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
+            return xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, cons([34, reg, 3], cons([2, reg, 4, al_wrap((gi * 8))], acc)))
+        elif al_equal(fty, "i32"):
+            return xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, cons([34, reg, 3], cons([145, 32, reg, reg], cons([2, reg, 4, al_wrap((gi * 8))], acc))))
+        elif al_equal(fty, "u32"):
+            return xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, cons([34, reg, 3], cons([56, reg, reg], cons([2, reg, 4, al_wrap((gi * 8))], acc))))
+        elif al_equal(fty, "bool"):
+            return xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    (
+                                                        lambda __th_6:
+                                                            (lambda __th_7: cons([1, reg, 11], __th_7))(cons([76, "ne", 11, 10], __th_6))
+                                                    )(cons([16, 10, "rt_val_t"], __th_5))
+                                            )(cons([4, 11, 7], __th_4))
+                                    )(cons([28, reg, reg], __th_3))
+                            )(cons([141, reg], __th_2))
+                    )(cons([38, reg, 4, al_wrap((gi * 8))], __th_1))
+            )(acc))
+        else:
+            return xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, acc)
+
+# Emit scalar C return conversion and range-check bailout for `ret-ty` onto reversed `acc`.
+# local
+def xa_ffi_cstr_ret_conv(ret_ty, l_bail, acc):
+    if (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")):
+        return cons([36, 0, 3], acc)
+    elif (al_equal(ret_ty, "u64") or al_equal(ret_ty, "c-ptr")):
+        return cons([5, "s", l_bail], cons([28, 0, 0], cons([36, 0, 3], acc)))
+    elif al_equal(ret_ty, "i32"):
+        __th_1 = acc
+        __th_2 = cons([36, 0, 3], __th_1)
+        __th_3 = cons([145, 32, 11, 0], __th_2)
+        __th_4 = cons([22, 0, 11], __th_3)
+        return cons([5, "ne", l_bail], __th_4)
+    elif al_equal(ret_ty, "u32"):
+        __th_1 = acc
+        __th_2 = cons([36, 0, 3], __th_1)
+        __th_3 = cons([1, 11, 0], __th_2)
+        __th_4 = cons([35, 11, 32], __th_3)
+        __th_5 = cons([28, 11, 11], __th_4)
+        return cons([5, "ne", l_bail], __th_5)
+    elif al_equal(ret_ty, "bool"):
+        return cons([141, 0], cons([140, "ne", 0], cons([10, 0, 7], acc)))
+    else:
+        return acc
+
+# Assign unique STB_LOCAL clone symbols `xa_cz_<c-sym>_<k>` so each clone receives its own DWARF FDE.
+# local
+def xa_ffi_cstr_cl_map(order, c_sym, k, m):
+    if (order is None):
+        return m
+    else:
+        return xa_ffi_cstr_cl_map(tail(order), c_sym, al_wrap((k + 1)), map_put(m, head(order), ("xa_cz_" + (c_sym + ("_" + str(k))))))
+
+# Clone every verified user function in `order`, returning concatenated MIR or nil if any clone fails.
+# local
+def xa_ffi_cstr_clone_all(order, idx, cl_map, only_bor, root_lbl, root_cregs, c_sym, k, acc):
+    if (order is None):
+        return xa_obj_flatten_irs_rev(reverse(acc), None)
+    else:
+        hlbl = head(order)
+        hit = idx.get(hlbl)
+        l_cl = cl_map.get(hlbl)
+        pfx = (".Lcz_b_" + (c_sym + ("_" + (str(k) + "_"))))
+        cregs = (root_cregs if al_equal(hlbl, root_lbl) else None)
+        cir = (
+            None
+            if (hit is None)
+            else xa_ffi_cstr_clone_one(hlbl, tail(hit), cl_map, only_bor, cregs, l_cl, pfx)
+        )
+        if (cir is None):
+            return None
+        else:
+            return xa_ffi_cstr_clone_all(tail(order), idx, cl_map, only_bor, root_lbl, root_cregs, c_sym, al_wrap((k + 1)), cons(cir, acc))
+
+# Emit inline page-safe 0..32B SSE2 strnlen fast path (3 aligned 16B loads cover 0..32B at any alignment), else call.
+# local
+def xa_ffi_cstr_emit_len_fast(l_len0, l_len1, l_lens, l_dn, acc):
+    return xa_rev_prepend(
+        [
+            [1, 0, 7],
+            [31, 0, -16],
+            [1, 1, 7],
+            [31, 1, 15],
+            [168, 0, 0],
+            [81, 1, 0, 0],
+            [82, 1, 0],
+            [84, 11, 1],
+            [58, 11],
+            [28, 11, 11],
+            [5, "ne", l_len0],
+            [81, 1, 0, 16],
+            [82, 1, 0],
+            [84, 2, 1],
+            [28, 2, 2],
+            [5, "ne", l_len1],
+            [81, 1, 0, 32],
+            [82, 1, 0],
+            [84, 2, 1],
+            [28, 2, 2],
+            [5, "e", l_lens],
+            [189, 0, 2],
+            [11, 0, 32],
+            [24, 0, 1],
+            [0, l_dn],
+            [142, 4, 0, -1],
+            [3, 4, 8, 0]
+        ],
+        acc
+    )
+
+# Emit cold inline-strnlen tails (`l-len0` for chunk 0, `l-len1` for chunk 1, `l-lens` calling `rt_lib_cstr_len`).
+# local
+def xa_ffi_cstr_emit_len_tails(l_len0, l_len1, l_lens, l_dn, l_bail, acc):
+    return xa_rev_prepend(
+        [
+            [0, l_len0],
+            [189, 0, 11],
+            [7, l_dn],
+            [0, l_len1],
+            [189, 0, 2],
+            [11, 0, 16],
+            [24, 0, 1],
+            [7, l_dn],
+            [0, l_lens],
+            [9, "rt_lib_cstr_len"],
+            [28, 0, 0],
+            [5, "s", l_bail],
+            [7, l_dn]
+        ],
+        acc
+    )
+
+# Assemble the zero-copy `c-str` leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
+# local
+def xa_ffi_cstr_emit_tramp(c_sym, flbl, params, ret_ty, on_err, l_cl0, clones):
+    l_slow = (".Ltramp_slow_" + c_sym)
+    l_bail = (".Lcz_bail_" + c_sym)
+    slow0 = xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, flbl, params, ret_ty, None, on_err)
+    ng = xa_list_len(params)
+    nc = xa_ffi_cstr_cnt_cstr(params, 0)
+    one_cstr = (al_bool(al_num_eq(ng, 1)) and al_bool(al_num_eq(nc, 1)))
+    w = xa_ffi_cstr_frame_size(ng, nc)
+    doff0 = (0 if al_truthy(one_cstr) else al_wrap((ng * 8)))
+    l_len0 = (".Lcz_l0_" + c_sym)
+    l_len1 = (".Lcz_l1_" + c_sym)
+    l_lens = (".Lcz_ls_" + c_sym)
+    l_dn = (".Lcz_ld_" + c_sym)
+    g0 = xa_rev_prepend(
+        [
+            [0, c_sym],
+            [16, 11, "rt_lib_init_state"],
+            [33, 11, 1],
+            [16, 10, "rt_lib_err_active"],
+            [25, 11, 10],
+            [16, 10, "rt_lib_init_errbuf"],
+            [31, 10, 255],
+            [25, 11, 10]
+        ],
+        None
+    )
+    g1 = xa_ffi_cstr_null_chks(params, 0, l_slow, cons([5, "ne", l_slow], xa_be_x64_leaf_chk_args_td(params, None, g0)))
+    g1b = xa_ffi_cstr_save_args(ng, nc, 0, cons([12, 4, w], g1))
+    g1c = (
+        xa_ffi_cstr_emit_len_fast(l_len0, l_len1, l_lens, l_dn, g1b)
+        if al_truthy(one_cstr)
+        else xa_ffi_cstr_emit_descs(params, 0, ng, nc, doff0, l_bail, True, g1b)
+    )
+    g2a = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (lambda __th_7: cons([21], __th_7))(cons([11, 4, w], __th_6))
+                                            )(xa_ffi_cstr_ret_conv(ret_ty, l_bail, __th_5))
+                                    )(cons([5, "e", l_bail], __th_4))
+                            )(cons([10, 0, 15], __th_3))
+                    )(cons([9, l_cl0], __th_2))
+            )(xa_ffi_cstr_load_args(params, 0, ng, nc, doff0, __th_1))
+    )(g1c)
+    g2b = (
+        xa_ffi_cstr_emit_len_tails(l_len0, l_len1, l_lens, l_dn, l_bail, g2a)
+        if al_truthy(one_cstr)
+        else g2a
+    )
+    g2 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (lambda __th_3: cons([7, l_slow], __th_3))(cons([11, 4, w], __th_2))
+            )(xa_ffi_cstr_restore_args(ng, nc, 0, __th_1))
+    )(cons([0, l_bail], g2b))
+    if al_equal(head(slow0), [0, c_sym]):
+        return xa_rev_prepend(g2, xa_append_fast(cons([0, l_slow], tail(slow0)), clones))
+    else:
+        raise RuntimeError(("xa-ffi-cstr-emit-tramp: general trampoline must start at its C symbol: " + c_sym))
+
+# Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str` leaf.
+def xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td):
+    s = xa_be_x64_leaf_tramp_try(d, flbl, idx, td)
+    if (not (s is None)):
+        return s
+    else:
+        return xa_ffi_cstr_leaf_tramp_try(d, flbl, fn_lbl_map, idx, td)
+
+# Try to build a TC-free zero-copy borrowed `c-str` leaf trampoline for export `d`, returning MIR or nil when declined.
+def xa_ffi_cstr_leaf_tramp_try(d, flbl, fn_lbl_map, idx, td):
+    params = xa_ffi_exp_params(d)
+    ret_ty = str(xa_ffi_exp_ret(d))
+    c_sym = xa_ffi_exp_c_sym(d)
+    hit = idx.get(flbl)
+    if (not (al_truthy(xa_ffi_cstr_leaf_target_p(td)) and
+        pairp(hit) and
+        al_truthy(xa_ffi_cstr_sig_ok_p(params, ret_ty, 0, None)) and
+        al_equal(string_downcase(str(xa_air_fn_name(head(hit)))), string_downcase(str(xa_ffi_exp_alien_fn(d)))))):
+        return None
+    else:
+        ar = xa_ffi_cstr_air_closure_ok(flbl, params, ret_ty, fn_lbl_map, idx)
+        if (ar is None):
+            return None
+        else:
+            order = nth(0, ar)
+            only_bor = al_bool((not al_truthy(nth(1, ar))))
+            rcalled = nth(2, ar)
+            cl_map = xa_ffi_cstr_cl_map(order, c_sym, 0, {})
+            cregs = (None if al_truthy(rcalled) else xa_ffi_cstr_cstr_regs(params, 0, None))
+            clones = xa_ffi_cstr_clone_all(order, idx, cl_map, only_bor, flbl, cregs, c_sym, 0, None)
+            if (clones is None):
+                return None
+            else:
+                return xa_ffi_cstr_emit_tramp(c_sym, flbl, params, ret_ty, xa_ffi_exp_on_error(d), cl_map.get(flbl), clones)
 

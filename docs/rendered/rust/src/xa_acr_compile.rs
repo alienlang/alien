@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 76 fns, 0 structs | 14 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 14 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3138,11 +3138,49 @@ fn xa_acr_x64_shani_tramp_ir(t2: Val, rt_mod: Val, opt_fns: Val, user_lfuncs: Va
     } else {
         t2b
     };
-    if (!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none()) {
+    if ((!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none()) ||
+        (!(xa_air_rt_in_list_p("rt_sha1_blocks_shani", refs)).is_none())) {
         xa_air_m4b_tramp_shani_only_ir(t2c)
     } else {
         t2c
     }
+}
+
+/// Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names.
+// local
+fn xa_acr_x64_append_hw_leaves(base: Val, rt_mod: Val) -> Val {
+    let rt_names = xa_air_rt_fn_names_map(xa_air_mod_funcs(rt_mod), HashMap::new());
+    let b1 = if al_truthy(&(xa_rt_aead_needed_p(rt_names))) {
+        xa_append_fast(base, xa_rt_aead_x64_ir())
+    } else {
+        base
+    };
+    let b2 = if al_truthy(&(xa_rt_ecc_needed_p(rt_names))) {
+        xa_append_fast(b1, xa_rt_ecc_x64_ir())
+    } else {
+        b1
+    };
+    let b3 = if al_truthy(&(xa_rt_modexp_needed_p(rt_names))) {
+        xa_append_fast(b2, xa_rt_modexp_x64_ir())
+    } else {
+        b2
+    };
+    if al_truthy(&(xa_rt_ffi_bmi2_needed_p(rt_names))) {
+        xa_append_fast(b3, xa_rt_ffi_bmi2_x64_ir())
+    } else {
+        b3
+    }
+}
+
+/// Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
+// local
+fn xa_acr_x64_obj_td(td0: Val, lib_p: Val) -> Val {
+    let base = if (al_truthy(&(xa_tgt_linux_p(td0))) && al_truthy(&(xa_tgt_x64_p(td0)))) {
+        xa_tgt_lookup("x86-64-linux-android")
+    } else {
+        td0
+    };
+    xa_acr_lib_td(base, lib_p)
 }
 
 /// Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
@@ -3164,11 +3202,11 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
     } else {
         true
     };
-    let td1 = xa_acr_lib_td(td0, lib_p);
+    let td1 = xa_acr_x64_obj_td(td0, lib_p);
     let _achk = if (al_truthy(&(xa_tgt_x64_p(td1))) && al_truthy(&(xa_tgt_android_p(td1)))) {
         true
     } else {
-        panic!("{}", concat("acr-compile-x64-obj: not an x86-64 Android target: ", td.to_string()))
+        panic!("{}", concat("acr-compile-x64-obj: not an x86-64 Linux or Android target: ", td.to_string()))
     };
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     let s1 = xa_air_m4b_stage1_user_mt_fpc(
@@ -3275,10 +3313,7 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, true, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }));
             let t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, true, true);
             let t3 = xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs);
-            let tramp_ir = xa_rt_ffi_bmi2_maybe_append(
-                xa_append_fast(xa_acr_c_gc_run_gate_x64(reverse(t3), None, None), tail(pswap)),
-                rt_mod
-            );
+            let tramp_ir = xa_acr_x64_append_hw_leaves(xa_append_fast(xa_acr_c_gc_run_gate_x64(reverse(t3), None, None), tail(pswap)), rt_mod);
             let exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs);
             let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map);
             let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
@@ -3379,7 +3414,7 @@ pub fn xa_acr_compile_x64_obj_cli() -> Val {
     let file_path = opts.get("file");
     let lib_p = (!opts.get("lib").is_none());
     let lib_pfx = opts.get("lib-prefix");
-    let o2 = (!opts.get("o2").is_none());
+    let o2 = opts.get("o2");
     let _chk1 = if (stringp(out_obj) && (out_obj.len() > 0)) {
         true
     } else {

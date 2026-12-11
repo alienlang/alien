@@ -672,12 +672,14 @@ build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
 
 # Native compiled AlienOS boot/package release tool (promoted from tools/scripts/alien-pkg.aln).
-PKG_CLI_SRCS := tools/scripts/alien-pkg.aln lib/str.aln lib/sh.aln lib/result.aln \
-	lib/crypto.aln lib/crypto_hash.aln lib/crypto_field25519.aln lib/crypto_scalar25519.aln \
-	lib/crypto_sha3.aln lib/crypto_ecc_vm.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln \
+PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/str.aln lib/sh.aln lib/result.aln \
+	lib/argon2.aln lib/crypto.aln lib/crypto_safe.aln lib/crypto_aes_ct.aln lib/crypto_hash.aln \
+	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_sha3.aln lib/crypto_ecc_vm.aln \
+	lib/crypto_hpke.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln lib/crypto_mlkem.aln lib/crypto_mlkem_ntt.aln \
 	lib/os_sys.aln lib/os_access.aln lib/os_access_profiles.aln lib/os_access_cert.aln \
-	lib/os_boot_access.aln lib/os_boot_codec.aln lib/os_boot_blob.aln lib/os_boot_sig.aln \
-	lib/os_boot_policy.aln lib/os_boot_policy_wire.aln
+	lib/os_boot_access.aln lib/os_boot_sm.aln lib/os_boot_m5_sm.aln lib/os_boot_codec.aln lib/os_boot_blob.aln \
+	lib/os_boot_sig.aln lib/os_boot_kdf.aln lib/os_boot_ctl.aln lib/os_boot_policy.aln lib/os_boot_policy_wire.aln \
+	lib/os_keystore_be.aln lib/os_keystore.aln lib/os_keystore_user.aln lib/os_pkg_install.aln lib/os_boot_ops_v2.aln
 build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
@@ -846,6 +848,25 @@ ML_RT_CFLAGS ?= -O2
 ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN
 ML_RT_LIBS := -pthread -ldl -lm
 ML_RT_SHARED := -shared
+# Build-time PTX packing (tools/scripts/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
+# generated overlay of ext/ml in which every large embedded PTX literal is an LZMA blob, decoded per module at load
+# time by ext/ml/rt_ptx_codec.h (shrinks alien-ml-rt / libalien_ml_rt.so about 4.6x). ML_RT_PACK_PTX=0 builds the
+# unpacked sources directly.
+ML_RT_PACK_PTX ?= 1
+ML_PTXZ_DIR := $(ML_RT_BUILD)/ptx_z
+ML_PTXZ_STAMP := $(ML_PTXZ_DIR)/.stamp
+ifeq ($(ML_RT_PACK_PTX),1)
+ML_RT_SRC_DIR := $(ML_PTXZ_DIR)
+ML_RT_PACK_DEP := $(ML_PTXZ_STAMP)
+ML_RT_PACK_INC := -include $(ML_RT_DIR)/rt_ptx_codec.h -DRT_PTXZ_HAVE_POOL
+else
+ML_RT_SRC_DIR := $(ML_RT_DIR)
+ML_RT_PACK_DEP :=
+ML_RT_PACK_INC :=
+endif
+ML_RT_VULKAN_BUILD_SRCS = $(patsubst $(ML_RT_DIR)/%,$(ML_RT_SRC_DIR)/%,$(ML_VULKAN_SRCS))
+# Records ML_RT_PACK_PTX; rewritten only when it changes, so toggling it rebuilds both binaries.
+ML_RT_PACK_MODE := $(ML_RT_BUILD)/.pack_mode
 ML_DW_LINK = -L$(ML_RT_BUILD) -lalien_ml_rt -Wl,-rpath,'$$ORIGIN'
 ifdef DARWIN_HOST
 ML_RT_METAL := $(ML_RT_BUILD)/rt_metal_ops.o
@@ -902,13 +923,31 @@ test-ml-vulkan: build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/p8_vulkan_rt_test.aln
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
-	mkdir -p $(ML_RT_BUILD)
-	$(CC) $(ML_RT_FLAGS) $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+# Preprocesses both runtime translation units with the exact build flags and packs their PTX literals into the
+# overlay (tools/scripts/pack-ptx.aln writes ext/ml/build/ptx_z/*.{h,c,m} and MANIFEST.txt).
+$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) tools/scripts/pack-ptx.aln Makefile | build/alien-run
+	mkdir -p $(ML_PTXZ_DIR)
+	$(CC) $(ML_RT_FLAGS) -E $(ML_RT_DIR)/alien_ml_rt.c -o $(ML_PTXZ_DIR)/rt.i
+	$(CC) $(ML_RT_FLAGS) -fPIC -fvisibility=hidden -E $(ML_RT_DIR)/alien_ml_rt_lib.c -o $(ML_PTXZ_DIR)/lib.i
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/pack-ptx.aln --src $(ML_RT_DIR) \
+		--out $(ML_PTXZ_DIR) --pre $(ML_PTXZ_DIR)/rt.i --pre $(ML_PTXZ_DIR)/lib.i --quiet
+	rm -f $(ML_PTXZ_DIR)/rt.i $(ML_PTXZ_DIR)/lib.i
+	touch $@
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
+.PHONY: ml-rt-pack-mode-force
+ml-rt-pack-mode-force:
+
+$(ML_RT_PACK_MODE): ml-rt-pack-mode-force
+	@mkdir -p $(ML_RT_BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)" ]; then printf '%s\n' '$(ML_RT_PACK_PTX)' > $@; fi
+
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+	mkdir -p $(ML_RT_BUILD)
+	$(CC) $(ML_RT_FLAGS) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path
@@ -1015,7 +1054,7 @@ test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
 	printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \
 	printf '%s\n' "$$out" | grep -q '^M15_MODEL_DETECT_AND_SIZE_PASSED$$' || { echo "ERROR: m15 model detect & size suite failed" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check
+	build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check $(if $(filter 1,$(ML_RT_PACK_PTX)),--require-packed)
 
 # Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
 # the host. -fno-lto keeps the FP-environment boundary of Section 5.1 a real call boundary, and every unit
@@ -1525,7 +1564,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS)
 
 # Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
-bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
+bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir-verify build/alien-pkg
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/alien_os/run_bpk_bench.aln
 
@@ -1606,6 +1645,8 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-ir-verify --lib-dir lib --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --audit-lean-file bench/verify/os/OsNetHardeningSafety.lean; \
+	lean -DwarningAsError=true bench/verify/os/OsNetHardeningSafety.lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln --require-lean; \
@@ -2092,7 +2133,7 @@ setup-git-merge:
 	echo "[setup-git-merge] generated files now merge without conflict markers; rerun the regen target the driver names"
 
 clean:
-	rm -rf build .xao_cache
+	rm -rf build .xao_cache $(ML_PTXZ_DIR)
 
 # Delete BUILD_CACHE_DIR, XAO_CACHE_DIR and the derived cache. Each one must be a plain directory carrying the
 # .alien-cache-marker the Makefile drops. A cache path that is itself a symlink is refused, so its target is never

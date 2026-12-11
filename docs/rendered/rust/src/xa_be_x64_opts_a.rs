@@ -2055,6 +2055,11 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
             }))) { vec![148, nth(1, ins0), nth(2, ins0), nth(2, ins0), xa_be_x64_mul_lea_sc(nth(3, ins0)), 0] } else { ins0 }) }) }) });
         let op = head(ins);
         if (al_truthy(&(xa_be_x64_lv_dead_def_p(ins, live))) ||
+            ((op == 3) &&
+                (!local_slot_m.is_none()) &&
+                (nth(1, ins) == 5) &&
+                local_slot_m.contains_key(nth(2, ins)) &&
+                al_truthy(&(xa_be_x64_lv_local_slot_dead_p(out, nth(2, ins))))) ||
             ((op == 145) &&
                 (nth(2, ins) == nth(3, ins)) &&
                 al_truthy(&({

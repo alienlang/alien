@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 49 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -233,6 +233,75 @@ fn xav_a64_csp_pos_cases() -> Vec<Val> {
             "a64-csp-pos-air-rt-b-error",
             None,
             xav_a64_csp_t_dump("xfn_csp5", 5, xav_a64_csp_f_call("xfn_csp5", None))
+        ],
+        vec![
+            "a64-r14-pos-counted-nil-root",
+            None,
+            xav_a64_csp_t_dump("xfn_r14p1", 3, vec![
+                vec![sym("lbl"), "xfn_r14p1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 3, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stp-off"), 16, 16, 29, -4],
+                vec![sym("tst-bm"), 0, 0, 2],
+                vec![sym("bcond"), "ne", ".Lskip"],
+                vec![sym("add-i"), 19, 0, 8],
+                vec![sym("stur-x"), 19, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("lbl"), ".Lskip"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-r14-pos-fixnum-guard-mul",
+            None,
+            xav_a64_csp_t_dump("xfn_r14p2", 2, vec![
+                vec![sym("lbl"), "xfn_r14p2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("tst-bm"), 0, 0, 2],
+                vec![sym("bcond"), "ne", ".Lskip"],
+                vec![sym("movz"), 11, 3, 0],
+                vec![sym("mul"), 19, 0, 11],
+                vec![sym("stur-x"), 19, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("lbl"), ".Lskip"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-r14-pos-neon-nil-fill",
+            None,
+            xav_a64_csp_t_dump("xfn_r14p3", 5, vec![
+                vec![sym("lbl"), "xfn_r14p3"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 64],
+                vec![sym("movz"), 16, 5, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 31, 16],
+                vec![sym("stp-q-off"), 31, 31, 29, -3],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
         ]
     ]
 }
@@ -1287,14 +1356,366 @@ fn xav_a64_neg_x27_pin_cases() -> Vec<Val> {
     ]
 }
 
-/// All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
+/// Helper building a `-v1` AArch64 MIR dump with explicit `ngc` so `xav-a64-gc-r14-verify-mod` is exercised directly.
+// local
+fn xav_a64_r14_v1(fname: String, ngc: i64, insts: Vec<Val>) -> Vec<Val> {
+    vec![sym("xa-air-a64-mir-dump"), "a64-test", None, None, vec![vec![fname, ngc, 64, true, insts]]]
+}
+
+/// P9-2 AArch64 GC-root value-kind R1-R4 negative fault-injection fixtures (13 cases covering R1, R2, R3, R4).
+// local
+fn xav_a64_neg_gc_r14_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-r14-neg-r1-uninit-slot",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n1", 2, vec![
+                vec![sym("lbl"), "xfn_r14n1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "a64-r14-neg-r1-raw-alu-slot",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n2", 2, vec![
+                vec![sym("lbl"), "xfn_r14n2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("add-i"), 1, 0, 1],
+                vec![sym("stur-x"), 1, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "a64-r14-neg-r1-raw-x19",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n3", 2, vec![
+                vec![sym("lbl"), "xfn_r14n3"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("sbfm"), 19, 0, 3, 63],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        vec![
+            "a64-r14-neg-r1-fmov-x20",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n4", 2, vec![
+                vec![sym("lbl"), "xfn_r14n4"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 20, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("fmov-xd"), 20, 0],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 20, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x20"
+        ],
+        vec![
+            "a64-r14-neg-r1-raw-stack-smuggle",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n5", 2, vec![
+                vec![sym("lbl"), "xfn_r14n5"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("add-i"), 1, 0, 1],
+                vec![sym("stur-x"), 1, 29, -32],
+                vec![sym("ldur-x"), 2, 29, -32],
+                vec![sym("stur-x"), 2, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "a64-r14-neg-r3-post-call-scratch",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n6", 2, vec![
+                vec![sym("lbl"), "xfn_r14n6"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("stur-x"), 1, 29, -24],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "a64-r14-neg-r2-fp-in-gc-slot",
+            None,
+            xav_a64_r14_v1("xfn_r14n7", 2, vec![
+                vec![sym("lbl"), "xfn_r14n7"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("str-d"), 0, 31, 8],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R2 violation: unboxed float/narrow write"
+        ],
+        vec![
+            "a64-r14-neg-r2-simd-in-gc-slot",
+            None,
+            xav_a64_r14_v1("xfn_r14n8", 3, vec![
+                vec![sym("lbl"), "xfn_r14n8"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 3, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stp-off"), 16, 16, 29, -4],
+                vec![sym("str-q"), 0, 31, 16],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R2 violation: unboxed SIMD write"
+        ],
+        vec![
+            "a64-r14-neg-r2-narrow-in-gc-slot",
+            None,
+            xav_a64_r14_v1("xfn_r14n9", 2, vec![
+                vec![sym("lbl"), "xfn_r14n9"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("str-w"), 0, 31, 8],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R2 violation: unboxed float/narrow write"
+        ],
+        vec![
+            "a64-r14-neg-r3-corrupt-hdr",
+            None,
+            xav_a64_r14_v1("xfn_r14n10", 2, vec![
+                vec![sym("lbl"), "xfn_r14n10"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("str-x"), 0, 31, 24],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R3/R4 violation: non-constant or invalid GC frame header"
+        ],
+        vec![
+            "a64-r14-neg-r4-missing-hdr",
+            None,
+            xav_a64_r14_v1("xfn_r14n11", 2, vec![
+                vec![sym("lbl"), "xfn_r14n11"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R4 violation: GC-capable call rt_b_cons without counted frame header"
+        ],
+        vec![
+            "a64-r14-neg-r4-hdr-too-small",
+            None,
+            xav_a64_r14_v1("xfn_r14n12", 3, vec![
+                vec![sym("lbl"), "xfn_r14n12"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 1, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R4 violation: GC frame header count N=1 < required 3"
+        ],
+        vec![
+            "a64-r14-neg-r4-csroot-in-raw",
+            None,
+            xav_a64_r14_v1("xfn_r14n13", 2, vec![
+                vec![sym("lbl"), "xfn_r14n13"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stur-x"), 16, 29, -8],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stp-off"), 16, 16, 29, -3],
+                vec![sym("stur-x"), 19, 29, -32],
+                vec![sym("mov-rr"), 19, 0],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -32],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot"
+        ],
+        vec![
+            "a64-r14-neg-r1-unguarded-param-add",
+            None,
+            xav_a64_r14_v1("xfn_r14n14", 2, vec![
+                vec![sym("lbl"), "xfn_r14n14"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("add-r"), 1, 0, 0],
+                vec![sym("stur-x"), 1, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "a64-r14-neg-r1-unrelated-cbz-tst",
+            None,
+            xav_a64_r14_v1("xfn_r14n15", 2, vec![
+                vec![sym("lbl"), "xfn_r14n15"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("movz"), 8, 1, 0],
+                vec![sym("movz"), 1, 0, 0],
+                vec![sym("tst-bm"), 8, 0, 2],
+                vec![sym("cbz"), 1, ".Ltaken"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ltaken"],
+                vec![sym("stur-x"), 8, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "a64-r14-neg-r2-unaligned-stur-gc",
+            None,
+            xav_a64_r14_v1("xfn_r14n16", 3, vec![
+                vec![sym("lbl"), "xfn_r14n16"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 3, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stp-off"), 16, 16, 29, -4],
+                vec![sym("movz"), 8, 1, 0],
+                vec![sym("stur-x"), 8, 29, -31],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R2/R3 violation: unaligned store (stur-x) overlaps GC-root or header slots"
+        ]
+    ]
+}
+
+/// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
     append(
         xav_a64_neg_csp_cases_a(),
         append(
             xav_a64_neg_csp_cases_b(),
-            append(xav_a64_neg_csp_cases_c(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+            append(
+                xav_a64_neg_csp_cases_c(),
+                append(xav_a64_neg_gc_r14_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+            )
         )
     )
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -739,7 +739,22 @@ func xaBeWasmEmitRet(vals any, fx any, mc any, acc any) any {
 		alHead(r0),
 	)
 	cnt := func() any { if (vals == nil) { return 1 }; return xaListLen(vals) }()
-	skipMvn := ((cnt == 1) && ((res == nil) || (alHead(res) == 124) || (alHead(res) == 125)))
+	skipMvn := alAnd(
+		(cnt == 1),
+		func() any {
+			return alOr(
+				(res == nil),
+				func() any {
+					return alOr(
+						(alHead(res) == 124),
+						func() any {
+							return alOr((alHead(res) == 125), func() any { return alGet(fx, "sv-nomv") })
+						},
+					)
+				},
+			)
+		},
+	)
 	e1 := func() any {
 		if (alTruthy(alGet(fx, "framed")) &&
 			(cnt == 1) &&
@@ -1444,6 +1459,133 @@ func xaBeWasmNativeReserve(nvars any) any {
 	return xaBeWasmAlign(alWrap((alWrap((10 * nvars)) + 128)), 16)
 }
 
+// True when instruction `ins` is a non-tail call that can grow the Wasm engine call stack (excludes bounded-depth
+// `nat-leaf` targets and noreturn runtime traps).
+// local
+func xaBeWasmCallNeedsNatP(ins any, mc any) any {
+	op := alStr(xaAirInstOp(ins))
+	if (!alTruthy(xaBeWasmCallOpP(op))) {
+		return nil
+	} else {
+		args := xaAirInstArgs(ins)
+		nm := func() any { if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) { return xaAirVCalleeName(args) }; return nil }()
+		nl := alGet(mc, "nat-leaf")
+		return (!(stringp(nm) &&
+			(((!(nl == nil)) && (!(alGet(nl, nm) == nil))) ||
+				(alEqual(op, "call.rt") &&
+					(alTruthy(xaBeA64CspEvNoreturnP(nm)) ||
+						((alLen(nm) >= 8) &&
+							alEqual(alSub(nm, 0, 8), "rt_wasm_") &&
+							(!(alEqual(nm, "rt_wasm_retguard")))))))))
+	}
+}
+
+// Scan blocks `i..n-1` of a `nogc` function for bounded-depth `nat-leaf` eligibility given already-proven `ok-callees`:
+// returns `(ok-p . tail-callees)`. Every non-tail call must target a noreturn trap, `rt_wasm_*`, or `ok-callees`.
+// local
+func xaBeWasmNlBlkCallsOkP(insts any, i any, n any, okCallees any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		if (!alTruthy(xaBeWasmCallOpP(op))) {
+			return xaBeWasmNlBlkCallsOkP(insts, alWrap((i + 1)), n, okCallees)
+		} else {
+			nm := func() any { if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) { return xaAirVCalleeName(xaAirInstArgs(ins)) }; return nil }()
+			if (stringp(nm) &&
+				(((!(okCallees == nil)) && (!(alGet(okCallees, nm) == nil))) ||
+					(alEqual(op, "call.rt") &&
+						(alTruthy(xaBeA64CspEvNoreturnP(nm)) ||
+							((alLen(nm) >= 8) &&
+								alEqual(alSub(nm, 0, 8), "rt_wasm_") &&
+								(!(alEqual(nm, "rt_wasm_retguard")))))))) {
+				return xaBeWasmNlBlkCallsOkP(insts, alWrap((i + 1)), n, okCallees)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Scan blocks `i..n-1` of a `nogc` function for `nat-leaf` eligibility: returns `(ok-p . tail-callees)`.
+// local
+func xaBeWasmNlScanBlks(blks any, i any, n any, known any, okCallees any, ok any, tc any) any {
+	if ((!alTruthy(ok)) || (i >= n)) {
+		return alCons(ok, tc)
+	} else {
+		b := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(b)
+		if (!(alTruthy(xaBeWasmNlBlkCallsOkP(insts, 0, xaAirVNinsts(insts), okCallees)))) {
+			return alCons(nil, nil)
+		} else {
+			tm := xaAirBlkTerm(b)
+			top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+			if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u") || alEqual(top, "tailcall.rt")) {
+				nm := xaAirVCalleeName(xaAirTermArgs(tm))
+				if (!stringp(nm)) {
+					return alCons(nil, nil)
+				} else if (alEqual(top, "tailcall.rt") && alTruthy(xaBeA64CspEvNoreturnP(nm))) {
+					return xaBeWasmNlScanBlks(blks, alWrap((i + 1)), n, known, okCallees, ok, tc)
+				} else if (!(alGet(known, nm) == nil)) {
+					return xaBeWasmNlScanBlks(blks, alWrap((i + 1)), n, known, okCallees, ok, alCons(nm, tc))
+				} else {
+					return alCons(nil, nil)
+				}
+			} else if (alEqual(top, "jump") ||
+				alEqual(top, "br") ||
+				alEqual(top, "br.cond") ||
+				alEqual(top, "switch") ||
+				alEqual(top, "trap") ||
+				alEqual(top, "unreachable") ||
+				alEqual(top, "ret") ||
+				alEqual(top, "ret.u")) {
+				return xaBeWasmNlScanBlks(blks, alWrap((i + 1)), n, known, okCallees, ok, tc)
+			} else {
+				return alCons(nil, nil)
+			}
+		}
+	}
+}
+
+// Seed `nat-leaf` candidate map and reverse tail-call edges over all functions `fns` for one bounded-depth layer.
+// local
+func xaBeWasmNlSeed(fns any, nogc any, okCallees any, bad any, rev any) any {
+	if (fns == nil) {
+		return alCons(bad, rev)
+	} else {
+		f := alHead(fns)
+		nm := xaAirFnName(f)
+		if (alGet(nogc, nm) == nil) {
+			return xaBeWasmNlSeed(alTail(fns), nogc, okCallees, alCons(nm, bad), rev)
+		} else {
+			blks := xaAirFnBlocks(f)
+			r := xaBeWasmNlScanBlks(blks, 0, xaAirVNblks(blks), nogc, okCallees, true, nil)
+			if alTruthy(alHead(r)) {
+				return xaBeWasmNlSeed(alTail(fns), nogc, okCallees, bad, xaBeWasmGcAddCallers(alTail(r), nm, rev))
+			} else {
+				return xaBeWasmNlSeed(alTail(fns), nogc, okCallees, alCons(nm, bad), rev)
+			}
+		}
+	}
+}
+
+// Compute one bounded-depth `nat-leaf` layer from already-proven lower-layer set `ok-callees`.
+// local
+func xaBeWasmNlLayer(fns any, nogc any, okCallees any) any {
+	sd := xaBeWasmNlSeed(fns, nogc, okCallees, nil, map[any]any{})
+	badM := xaBeWasmGcClose(alHead(sd), alTail(sd), map[any]any{})
+	return xaBeWasmGcComplement(fns, badM, map[any]any{})
+}
+
+// Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
+// (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
+func xaBeWasmNatLeafSet(fns any, nogc any) any {
+	__th_1 := xaBeWasmNlLayer(fns, nogc, map[any]any{})
+	__th_2 := xaBeWasmNlLayer(fns, nogc, __th_1)
+	return xaBeWasmNlLayer(fns, nogc, __th_2)
+}
+
 // Scan instructions of one block (see xa-be-wasm-scan-fn).
 func xaBeWasmScanInsts(insts any, i any, n any, mc any, s any, r any, am any, fpp any, cp any) any {
 	if (i >= n) {
@@ -1643,7 +1785,27 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	scan := xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil, nil)
 	s := nth(0, scan)
 	r := nth(1, scan)
-	hasV128 := alOr(xaBeWasmHasV128LocalP(nth(3, al)), func() any { return xaBeWasmFnHasSdotP(blks, 0, nb) })
+	hasV128 := alOr(
+		xaBeWasmHasV128LocalP(nth(3, al)),
+		func() any {
+			return alOr(
+				xaBeWasmFnHasSdotP(blks, 0, nb),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xaBeWasmO(mc, "no-simd")))),
+						func() any {
+							return alAnd(
+								(!(alTruthy(xaBeWasmO(mc, "compact")))),
+								func() any {
+									return alAnd((!alTruthy(rtP)), func() any { return xaBeWasmFnHasF64LoadxP(blks, 0, nb) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	temps := func() any {
 		if alTruthy(hasV128) {
 			return []any{
@@ -1664,6 +1826,8 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				127,
 				127,
 				127,
+				123,
+				123,
 				123,
 				123,
 			}
@@ -1779,32 +1943,43 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 		func() any { if alTruthy(hasV128) { return alWrap((next + 18)) }; return nil }(),
 		__th_36,
 	)
-	__th_38 := xaBeWasmMput("slots", alHead(sl), __th_37)
-	__th_39 := xaBeWasmMput("slot-res", srm1, __th_38)
-	__th_40 := xaBeWasmMput("K", k, __th_39)
-	__th_41 := xaBeWasmMput("S", s, __th_40)
-	__th_42 := xaBeWasmMput("N", alWrap((k + s)), __th_41)
-	__th_43 := xaBeWasmMput("R", alWrap((xaBeWasmAlign(r, 16) + nat)), __th_42)
-	__th_44 := xaBeWasmMput("alloca", nth(2, scan), __th_43)
-	__th_45 := xaBeWasmMput("framed", framed, __th_44)
-	__th_46 := xaBeWasmMput("cold-wrap", coldWrap, __th_45)
-	__th_47 := xaBeWasmMput("has-hnd", hasHnd, __th_46)
-	__th_48 := xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_47)
-	__th_49 := xaBeWasmMput("across", across, __th_48)
-	__th_50 := xaBeWasmMput(
+	__th_38 := xaBeWasmMput(
+		"tv2",
+		func() any { if alTruthy(hasV128) { return alWrap((next + 19)) }; return nil }(),
+		__th_37,
+	)
+	__th_39 := xaBeWasmMput(
+		"tv3",
+		func() any { if alTruthy(hasV128) { return alWrap((next + 20)) }; return nil }(),
+		__th_38,
+	)
+	__th_40 := xaBeWasmMput("slots", alHead(sl), __th_39)
+	__th_41 := xaBeWasmMput("slot-res", srm1, __th_40)
+	__th_42 := xaBeWasmMput("K", k, __th_41)
+	__th_43 := xaBeWasmMput("S", s, __th_42)
+	__th_44 := xaBeWasmMput("N", alWrap((k + s)), __th_43)
+	__th_45 := xaBeWasmMput("R", alWrap((xaBeWasmAlign(r, 16) + nat)), __th_44)
+	__th_46 := xaBeWasmMput("alloca", nth(2, scan), __th_45)
+	__th_47 := xaBeWasmMput("framed", framed, __th_46)
+	__th_48 := xaBeWasmMput("cold-wrap", coldWrap, __th_47)
+	__th_49 := xaBeWasmMput("has-hnd", hasHnd, __th_48)
+	__th_50 := xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_49)
+	__th_51 := xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_50)
+	__th_52 := xaBeWasmMput("across", across, __th_51)
+	__th_53 := xaBeWasmMput(
 		"ssync",
 		func() any { if alTruthy(coldWrap) { return map[any]any{} }; return xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, alHead(sl)) }(),
-		__th_49,
+		__th_52,
 	)
-	__th_51 := xaBeWasmMput("bidx", nth(1, cfg), __th_50)
-	__th_52 := xaBeWasmMput("bparams", bparams, __th_51)
-	__th_53 := xaBeWasmMput("nb", nb, __th_52)
-	__th_54 := xaBeWasmMput("back", (alLen(back) > 0), __th_53)
-	__th_55 := xaBeWasmMput("dispatch", alHead(dispatch), __th_54)
-	__th_56 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_55)
-	__th_57 := xaBeWasmMput("label-levels", levels, __th_56)
-	__th_58 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_57)
-	__th_59 := xaBeWasmMput(
+	__th_54 := xaBeWasmMput("bidx", nth(1, cfg), __th_53)
+	__th_55 := xaBeWasmMput("bparams", bparams, __th_54)
+	__th_56 := xaBeWasmMput("nb", nb, __th_55)
+	__th_57 := xaBeWasmMput("back", (alLen(back) > 0), __th_56)
+	__th_58 := xaBeWasmMput("dispatch", alHead(dispatch), __th_57)
+	__th_59 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_58)
+	__th_60 := xaBeWasmMput("label-levels", levels, __th_59)
+	__th_61 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_60)
+	__th_62 := xaBeWasmMput(
 		"res",
 		func() any {
 			info := func() any { if (alGet(mc, "fns") == nil) { return nil }; return xaBeWasmFnInfo(xaAirFnName(fn), mc) }()
@@ -1814,13 +1989,13 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				return xaBeWasmInfoRvts(info)
 			}
 		}(),
-		__th_58,
+		__th_61,
 	)
-	__th_60 := xaBeWasmMput("rets", rets, __th_59)
-	__th_61 := xaBeWasmMput("dm", dm, __th_60)
-	__th_62 := xaBeWasmMput("flm", flm, __th_61)
-	__th_63 := xaBeWasmMput("rt-p", rtP, __th_62)
-	__th_64 := xaBeWasmMput(
+	__th_63 := xaBeWasmMput("rets", rets, __th_62)
+	__th_64 := xaBeWasmMput("dm", dm, __th_63)
+	__th_65 := xaBeWasmMput("flm", flm, __th_64)
+	__th_66 := xaBeWasmMput("rt-p", rtP, __th_65)
+	__th_67 := xaBeWasmMput(
 		"rslot-m",
 		func() any {
 			ng := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
@@ -1842,7 +2017,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				return nil
 			}
 		}(),
-		__th_63,
+		__th_66,
 	)
 	return xaBeWasmMput(
 		"wslot-m",
@@ -1866,7 +2041,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				return nil
 			}
 		}(),
-		__th_64,
+		__th_67,
 	)
 }
 
@@ -3109,6 +3284,28 @@ func xaBeWasmShakeCompact(fs any, nimp any, roots any, allNms any) any {
 	}
 }
 
+// Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+func xaBeWasmShakeCompactDbg(fs any, nimp any, roots any, allNms any) any {
+	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
+	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
+	if (alWrap((nimp + alLen(seen))) <= 128) {
+		remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, impM)
+		kr := xaObjWasmPpKeepDbg(fs, nimp, seen, remap, nil, nil, nil)
+		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
+	} else {
+		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
+		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
+		sp := xaBeWasmSplitAt(sorted, alWrap((128 - nimp)), nil)
+		hot := alHead(sp)
+		nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
+		cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
+		ordered := xaAppendFast(hot, cold)
+		remap := xaObjWasmPpHotRenum(ordered, nimp, impM)
+		kr := xaObjWasmPpHotKeepDbg(ordered, remap, nil, nil, nil)
+		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
+	}
+}
+
 // True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 // Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
 // local
@@ -3661,6 +3858,88 @@ func xaBeWasmDietSgetRoutines() any {
 				[]any{alSym("ret"), alSym("r")},
 			},
 		},
+	}
+}
+
+// True when any parameter `(name . ty)` in `params` has FFI type string `want`.
+// local
+func xaBeWasmParamsHasTyP(params any, want any) any {
+	if (params == nil) {
+		return nil
+	} else {
+		p := alHead(params)
+		ty := func() any { if pairp(p) { return alStr(alTail(p)) }; return alStr(p) }()
+		if alEqual(ty, want) {
+			return true
+		} else {
+			return xaBeWasmParamsHasTyP(alTail(params), want)
+		}
+	}
+}
+
+// True when any `export-c` declaration in `exps` takes a parameter of FFI type `want` (e.g. `"c-bytes"`).
+func xaBeWasmExpsHasTyP(exps any, want any) any {
+	if (exps == nil) {
+		return nil
+	} else if alTruthy(xaBeWasmParamsHasTyP(xaFfiExpParams(alHead(exps)), want)) {
+		return true
+	} else {
+		return xaBeWasmExpsHasTyP(alTail(exps), want)
+	}
+}
+
+// Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`).
+func xaBeWasmExpParamsAt(ps any, si any, li any, fx any, mc any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		ty := alStr(alTail(alHead(ps)))
+		if alEqual(ty, "c-bytes") {
+			push := xaBeWasmAsm(
+				nil,
+				lget(li),
+				op(173),
+				lget(alWrap((li + 1))),
+				op(173),
+				callFn("rt_ffi_cbytes_to_val", mc),
+			)
+			return xaBeWasmExpParamsAt(
+				alTail(ps),
+				alWrap((si + 1)),
+				alWrap((li + 2)),
+				fx,
+				mc,
+				xaBeWasmSlotPut(si, push, fx, acc),
+			)
+		} else {
+			return xaBeWasmExpParamsAt(
+				alTail(ps),
+				alWrap((si + 1)),
+				alWrap((li + 1)),
+				fx,
+				mc,
+				xaBeWasmSlotPut(si, xaBeWasmFfiIn(ty, mc, xaObjWasmLocalGet(li, nil)), fx, acc),
+			)
+		}
+	}
+}
+
+// Convert each export parameter into a val stored in frame slot i.
+func xaBeWasmExpParams(ps any, i any, fx any, mc any, acc any) any {
+	return xaBeWasmExpParamsAt(ps, i, i, fx, mc, acc)
+}
+
+// Wasm valtypes of FFI parameters (`c-bytes` expands to two `i32` params: ptr, len).
+func xaBeWasmFfiPvts(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		ty := alStr(alTail(alHead(ps)))
+		if alEqual(ty, "c-bytes") {
+			return xaBeWasmFfiPvts(alTail(ps), alCons(127, alCons(127, acc)))
+		} else {
+			return xaBeWasmFfiPvts(alTail(ps), alCons(xaBeWasmFfiVt(ty), acc))
+		}
 	}
 }
 

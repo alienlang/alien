@@ -955,7 +955,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       )
     )
   );
-  const auto a1 = al_if(al_truthy(par_p), [&]() { return a0; }, [&]() { return xa_append_fast(xa_air_rt_compact_nopar_alts(), a0); });
+  const auto a1a = [&]() -> AlVal {
+    if (al_truthy(par_p)) {
+      return a0;
+    } else {
+      return xa_append_fast(
+        sexp(
+          al_cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
+        ),
+        xa_append_fast(xa_air_rt_compact_nopar_alts(), a0)
+      );
+    }
+  }();
+  const auto a1 = [&]() -> AlVal {
+    if (!al_truthy(lib_p)) {
+      return a1a;
+    } else {
+      return xa_append_fast(
+        sexp(
+          al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
+        ),
+        a1a
+      );
+    }
+  }();
   const auto i64_err_p = al_or(
     xa_air_rt_in_list_p("rt_err_i64_val", u_refs),
     [&]() -> AlVal {

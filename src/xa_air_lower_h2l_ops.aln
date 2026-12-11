@@ -1813,8 +1813,8 @@
       (cdr (xa-air-h2l-box-f64-to f_res dst facts attrs st6)))))
 
 ;; Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
-;; fixnum convert or cold `rt_b_f64` + unbox).
-(def xa-air-h2l-emit-f64-dyn-unboxed (num-op dst st)
+;; fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
+(def xa-air-h2l-emit-f64-dyn-unboxed-ex (num-op dst num-only-p st)
   (let* ((src (xa-air-h2l-st-src st))
          (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list num-op) st))
          (w (car wr))
@@ -1834,11 +1834,112 @@
          (cvr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.i64" (list (list 'var (car sr))) (cdr sr)))
          (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cvr)) src) (cdr cvr)))
          (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
-         (bvr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_f64") num-op) st4))
-         (uvr (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") (list 'var (car bvr))) (cdr bvr)))
+         (uvr (if num-only-p
+                (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_from_i64_u") num-op) st4)
+                (let ((bvr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_f64") num-op) st4)))
+                  (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") (list 'var (car bvr))) (cdr bvr)))))
          (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car uvr)) src) (cdr uvr)))
          (st6 (xa-air-h2l-open-blk jblk (list (list f_res "f64" nil)) nil st5)))
     (xa-air-h2l-st-set-f64map st6 (xa-sb-put dst f_res (xa-air-h2l-st-f64map st6)))))
+
+;; Legacy wrapper for `xa-air-h2l-emit-f64-dyn-unboxed-ex` using general `rt_b_f64`.
+(def xa-air-h2l-emit-f64-dyn-unboxed (num-op dst st)
+  (xa-air-h2l-emit-f64-dyn-unboxed-ex num-op dst nil st))
+
+;; True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
+;; `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
+(def- xa-air-h2l-rt-num-ret-p (rtn)
+  (or (equal rtn "rt_add2") (equal rtn "rt_sub2") (equal rtn "rt_mul2") (equal rtn "rt_div2") (equal rtn "rt_mod2")
+      (equal rtn "rt_neg") (equal rtn "rt_i64_to_val") (equal rtn "rt_u64_to_val")
+      (equal rtn "rt_w1d_i64_to_val") (equal rtn "rt_w1d_u64_to_val")
+      (equal rtn "rt_b_i64_vec_ref") (equal rtn "rt_b_i32_vec_ref") (equal rtn "rt_b_u8_vec_ref")
+      (equal rtn "rt_b_f64_vec_ref") (equal rtn "rt_b_f32_vec_ref")
+      (equal rtn "rt_b_int") (equal rtn "rt_b_f64_to_int") (equal rtn "rt_b_f64") (equal rtn "rt_b_f64_i64")
+      (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub") (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div")
+      (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64_vec_sum") (equal rtn "rt_b_f64_vec_dot")
+      (equal rtn "rt_b_i64_vec_sum") (equal rtn "rt_b_i32_vec_sum") (equal rtn "rt_b_u8_vec_sum")
+      (equal rtn "rt_b_bytes_byte") (equal rtn "rt_b_bytes_u16_at") (equal rtn "rt_b_bytes_u32_at")
+      (equal rtn "rt_b_bytes_u56_at") (equal rtn "rt_b_bytes_u64_at") (equal rtn "rt_b_bytes_i64_at")
+      (equal rtn "rt_b_length") (equal rtn "rt_b_len") (equal rtn "rt_b_string_length") (equal rtn "rt_b_vec_len")
+      (equal rtn "rt_b_map_len") (equal rtn "rt_b_slice_len") (equal rtn "rt_b_char_code") (equal rtn "rt_b_char_code_at")
+      (equal rtn "rt_b_i64_popcnt") (equal rtn "rt_b_i64_ctz") (equal rtn "rt_b_i64_clz")
+      (string-eq-at rtn 0 "rt_b_fx") (string-eq-at rtn 0 "rt_b_u64")))
+
+;; Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
+(def- xa-air-h2l-phi-edges-num-p (ops bname pos valtbl blocks kmap fuel seen-any)
+  (cond
+    ((null ops) seen-any)
+    ((and (eq (xa-air-v-op-tag (car ops)) 'blk-ref) (equal (xa-air-v-op-arg1 (car ops)) bname))
+     (let ((ea (xa-air-v-op-arg2 (car ops))))
+       (if (and (fx< pos (xa-list-len ea)) (xa-air-h2l-op-is-num-p (nth pos ea) valtbl blocks kmap fuel))
+         (xa-air-h2l-phi-edges-num-p (cdr ops) bname pos valtbl blocks kmap fuel t)
+         'fail)))
+    ((eq (xa-air-v-op-tag (car ops)) 'sw-arm)
+     (xa-air-h2l-phi-edges-num-p (cons (nth 2 (car ops)) (cdr ops)) bname pos valtbl blocks kmap fuel seen-any))
+    (t (xa-air-h2l-phi-edges-num-p (cdr ops) bname pos valtbl blocks kmap fuel seen-any))))
+
+;; Scan blocks `b..nb-1` checking that every incoming edge to block `bname` passes a numeric arg at `pos`.
+(def- xa-air-h2l-phi-blks-num-p (blocks b nb bname pos valtbl kmap fuel seen-any)
+  (if (fx>= b nb)
+    seen-any
+    (let* ((tm (xa-air-blk-term (vec-ref blocks b)))
+           (r (if (null tm) seen-any
+                (xa-air-h2l-phi-edges-num-p (xa-air-term-args tm) bname pos valtbl blocks kmap fuel seen-any))))
+      (if (eq r 'fail) nil (xa-air-h2l-phi-blks-num-p blocks (fx+ b 1) nb bname pos valtbl kmap fuel r)))))
+
+;; Return 0-based index of parameter `vn` in `bparams`, or -1 if absent.
+(def- xa-air-h2l-bparam-pos (bparams vn i)
+  (cond
+    ((null bparams) -1)
+    ((equal (xa-air-v-param-name (car bparams)) vn) i)
+    (t (xa-air-h2l-bparam-pos (cdr bparams) vn (fx+ i 1)))))
+
+;; True when AIR-H operand `opnd` is statically guaranteed to be an integer or f64 (never a string).
+(def- xa-air-h2l-op-is-num-p (opnd valtbl blocks kmap fuel)
+  (let ((tg (xa-air-v-op-tag opnd)))
+    (cond
+      ((or (eq tg 'imm-i) (eq tg 'imm-f)) t)
+      ((not (eq tg 'var)) nil)
+      (t
+       (let* ((vn (xa-air-v-op-arg1 opnd))
+              (km (if (null kmap) nil (get kmap vn)))
+              (ve (xa-air-v-val-entry vn valtbl)))
+         (cond
+           ((or (equal km "fix") (equal km "f64") (equal km "bigint")) t)
+           ((null ve) nil)
+           ((let ((kk (xa-air-h2l-op-known-kind opnd kmap valtbl blocks)))
+              (or (equal kk "fix") (equal kk "f64") (equal kk "bigint")
+                  (xa-air-v-has-fact-p (nth 2 ve) "fix"))) t)
+           ((and (numberp (nth 3 ve)) (fx>= (nth 3 ve) 0) (numberp (nth 4 ve)) (fx>= (nth 4 ve) 0)
+                 (not (null blocks)) (fx< (nth 3 ve) (vec-len blocks)))
+            (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref blocks (nth 3 ve))) (nth 4 ve)))
+                   (op (str (xa-air-inst-op ins)))
+                   (ias (xa-air-inst-args ins)))
+              (cond
+                ((or (equal op "h.add") (equal op "h.sub") (equal op "h.mul") (equal op "h.div") (equal op "h.mod")
+                     (equal op "h.f64.box") (equal op "l.fix.word") (string-eq-at op 0 "h.fx.")) t)
+                ((and (equal op "h.const") (pairp ias)
+                      (or (eq (xa-air-v-op-tag (car ias)) 'imm-i) (eq (xa-air-v-op-tag (car ias)) 'imm-f))) t)
+                ((and (equal op "call.rt") (pairp ias) (eq (xa-air-v-op-tag (car ias)) 'imm-sym))
+                 (xa-air-h2l-rt-num-ret-p (str (xa-air-v-op-arg1 (car ias)))))
+                ((and (equal op "l.select") (fx> fuel 0) (fx= (xa-list-len ias) 3))
+                 (xa-air-h2l-select-num-p (nth 1 ias) (nth 2 ias) valtbl blocks kmap (fx- fuel 1)))
+                ((and (or (equal op "h.refine") (equal op "h.check")) (fx> fuel 0) (pairp ias))
+                 (xa-air-h2l-op-is-num-p (if (equal op "h.check") (nth 1 ias) (nth 0 ias)) valtbl blocks kmap (fx- fuel 1)))
+                (t nil))))
+           ((and (fx> fuel 0) (numberp (nth 3 ve)) (fx> (nth 3 ve) 0) (fx< (nth 4 ve) 0)
+                 (not (null blocks)) (fx< (nth 3 ve) (vec-len blocks)))
+            (let* ((blk (vec-ref blocks (nth 3 ve)))
+                   (pos (xa-air-h2l-bparam-pos (xa-air-blk-params blk) vn 0)))
+              (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+                   (fx>= pos 0)
+                   (xa-air-h2l-phi-blks-num-p blocks 0 (vec-len blocks) (xa-air-blk-name blk) pos valtbl kmap (fx- fuel 1) nil))))
+           (t nil)))))))
+
+;; Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only).
+(def- xa-air-h2l-select-num-p (a b valtbl blocks kmap fuel)
+  (and (xa-air-h2l-op-is-num-p a valtbl blocks kmap fuel)
+       (xa-air-h2l-op-is-num-p b valtbl blocks kmap fuel)))
 
 ;; Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
 ;; guards/boxing when proven safe), with cold runtime fallback.
@@ -2019,12 +2120,15 @@
 
 ;; Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 (def xa-air-h2l-inst (ins valtbl blocks st)
-  (let* ((dsts (xa-air-inst-dsts ins))
-         (op0 (xa-air-inst-op ins))
+  (let* ((isv (vecp ins))
+         (dsts (if isv (vec-ref ins 1) (xa-air-inst-dsts ins)))
+         (op0 (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
          (op (if (stringp op0) op0 (str op0)))
-         (src (xa-air-inst-src ins))
-         (st0 (xa-air-h2l-st-set-src st src))
-         (action (xa-air-h2l-vs-action dsts (xa-air-h2l-st-vs st0))))
+         (src (if isv (vec-ref ins 5) (xa-air-inst-src ins)))
+         (c0st (vec-ref st 5))
+         (st0 (if (eq (vec-ref c0st 3) src) st (xa-air-h2l-st-set-src st src)))
+         (vs (xa-air-h2l-st-vs st0))
+         (action (if (null vs) nil (xa-air-h2l-vs-action dsts vs))))
     (cond
       ((eq action 'skip) st0)
       ((not (null action))
@@ -2032,25 +2136,40 @@
        (xa-air-h2l-emit-dst (car (car dsts)) "b1" "l.eq"
          (list (list 'imm-i 0) (list 'imm-i (if (eq action 't) 0 1))) nil st0))
       (t
-       (let* ((orig-args (xa-air-inst-args ins))
-              (subst (xa-air-h2l-st-subst st0))
+       (let* ((orig-args (if isv (vec-ref ins 3) (xa-air-inst-args ins)))
+              (subst (vec-ref (vec-ref st0 5) 2))
               (args (if (or (null orig-args) (fx= (map-len subst) 0))
                       orig-args
-                      (xa-air-h2l-subst-scan orig-args orig-args subst))))
+                      (xa-air-h2l-subst-scan orig-args orig-args subst)))
+              (c0 (if (fx> (len op) 0) (char-code-at op 0) 0)))
          (cond
-           ((equal op "h.const") (xa-air-h2l-f64-const-raw dsts args (xa-air-h2l-emit-inst ins st0)))
-           ((and (equal op "call") (not (null (xa-air-h2l-getor-callee args dsts (xa-air-inst-attrs ins) valtbl blocks st0))))
-            (xa-air-h2l-lower-get-or (xa-air-h2l-getor-callee args dsts (xa-air-inst-attrs ins) valtbl blocks st0)
-              dsts args (xa-air-inst-attrs ins) st0))
-           ((or (string-eq-at op 0 "l.") (equal op "call") (equal op "call.clo"))
-            (let* ((a0 (xa-air-inst-attrs ins))
-                   (a1 (if (and (equal op "call") (not (null (xa-air-v-get-attr a0 "bmask"))))
-                         (xa-air-h2l-drop-attr a0 "bmask")
-                         a0)))
-              (xa-air-h2l-emit-inst
-                (if (and (eq args orig-args) (eq a1 a0)) ins
-                  (xa-air-mk-inst dsts op0 args (xa-air-inst-facts ins) src a1)) st0)))
-           (t (xa-air-h2l-inst-h ins op0 op dsts orig-args args (xa-air-inst-facts ins) src (xa-air-inst-attrs ins)
+           ((and (fx= c0 104) (equal op "h.const"))
+            (let ((st1 (xa-air-h2l-emit-inst ins st0)))
+              (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-data))
+                (xa-air-h2l-f64-const-raw dsts args st1)
+                st1)))
+           ((and (fx= c0 99) (equal op "call"))
+            (let* ((a0 (if isv (vec-ref ins 6) (xa-air-inst-attrs ins)))
+                   (gc (xa-air-h2l-getor-callee args dsts a0 valtbl blocks st0)))
+              (if (not (null gc))
+                (xa-air-h2l-lower-get-or gc dsts args a0 st0)
+                (let ((a1 (if (and (not (null a0)) (not (null (xa-air-v-get-attr a0 "bmask"))))
+                            (xa-air-h2l-drop-attr a0 "bmask")
+                            a0)))
+                  (xa-air-h2l-emit-inst
+                    (if (and (eq args orig-args) (eq a1 a0)) ins
+                      (xa-air-mk-inst dsts op0 args (if isv (vec-ref ins 4) (xa-air-inst-facts ins)) src a1))
+                    st0)))))
+           ((or (and (fx= c0 108) (string-eq-at op 0 "l."))
+                (and (fx= c0 99) (equal op "call.clo")))
+            (xa-air-h2l-emit-inst
+              (if (eq args orig-args) ins
+                (xa-air-mk-inst dsts op0 args (if isv (vec-ref ins 4) (xa-air-inst-facts ins)) src
+                  (if isv (vec-ref ins 6) (xa-air-inst-attrs ins))))
+              st0))
+           (t (xa-air-h2l-inst-h ins op0 op dsts orig-args args
+                (if isv (vec-ref ins 4) (xa-air-inst-facts ins)) src
+                (if isv (vec-ref ins 6) (xa-air-inst-attrs ins))
                 subst valtbl blocks st0))))))))
 
 ;; After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
@@ -2434,19 +2553,27 @@
               (not (null (xa-air-h2l-lookup-unboxed-f64 (nth 1 args) st0)))
               (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64")))
      (xa-air-h2l-emit-f64-to-int cname (nth 1 args) (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64") dst st0))
-    ((and (equal cname "rt_b_f64") (fx= (xa-list-len args) 2)
+    ((and (or (equal cname "rt_b_f64") (equal cname "rt_b_f64_i64")) (fx= (xa-list-len args) 2)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
      (let* ((b-const (xa-air-h2l-const-fixnum (nth 1 args) valtbl blocks))
             (kfix1 (or (not (null b-const)) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)))
+            (uvf (xa-air-h2l-lookup-unboxed-f64 (nth 1 args) st0))
+            (kf64 (or (not (null uvf)) (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64")))
             (non-str (or (not (xa-air-h2l-op-may-be-kind-p (nth 1 orig-args) kmap valtbl blocks "string"))
-                         (not (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks "string")))))
+                         (not (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks "string"))))
+            (num-p (or (equal cname "rt_b_f64_i64") non-str
+                       (xa-air-h2l-op-is-num-p (nth 1 orig-args) valtbl blocks kmap 3)
+                       (xa-air-h2l-op-is-num-p (nth 1 args) valtbl blocks kmap 3))))
        (cond
          (kfix1
           (xa-air-h2l-emit-f64-from-fix (nth 1 args) b-const dst facts attrs st0))
-         (non-str
-          (xa-air-h2l-emit-f64-num (nth 1 args) dst facts attrs st0))
+         (kf64
+          (let ((fr (xa-air-h2l-unbox-f64-chk (nth 1 args) t nil src st0)))
+            (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr)))))
          ((and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0)))
-          (xa-air-h2l-emit-f64-dyn-unboxed (nth 1 args) dst st0))
+          (xa-air-h2l-emit-f64-dyn-unboxed-ex (nth 1 args) dst num-p st0))
+         (num-p
+          (xa-air-h2l-emit-f64-num (nth 1 args) dst facts attrs st0))
          (t
           (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))
     ((and (equal cname "rt_b_f64_to_str") (fx= (xa-list-len args) 2)

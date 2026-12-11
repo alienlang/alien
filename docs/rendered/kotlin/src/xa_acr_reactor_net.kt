@@ -1249,7 +1249,11 @@ private fun xaAcrReactorTcpTableRoutines(): Any? {
                                     listOf("ret", listOf(null))
                                 )
                             ),
-                            listOf("call", "rt_acr_madvise", "tbl", 67108864L, 15L),
+                            listOf(
+                                "impl",
+                                listOf("linux-kernel", listOf("call", "rt_acr_madvise", "tbl", 67108864L, 15L)),
+                                listOf("portable", listOf("progn"))
+                            ),
                             listOf(
                                 "impl",
                                 listOf("apple", listOf("progn")),

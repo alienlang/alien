@@ -3718,6 +3718,8 @@ template <typename Kt = AlVal, typename Vt = AlVal>
     return XaaeIntList{int64_t{48}, int64_t{6}};
   } else if (al_equal(name, "f64-vec")) {
     return XaaeIntList{int64_t{56}, int64_t{5}};
+  } else if (al_equal(name, "ext-bytes")) {
+    return XaaeIntList{int64_t{64}, int64_t{5}};
   } else if (al_equal(name, "pid")) {
     return XaaeIntList{int64_t{72}, int64_t{5}};
   } else if (al_equal(name, "f32-vec")) {
@@ -4068,6 +4070,9 @@ template <typename Kt = AlVal, typename Vt = AlVal>
         return (xaire_tag_head_p(dv, al_sym("xaire-struct")) && al_equal(al_nth(int64_t{1}, dv), "cell"));
       } else if (al_equal(kname, "hnode")) {
         return (xaire_tag_head_p(dv, al_sym("xaire-struct")) && al_equal(al_nth(int64_t{1}, dv), "hnode"));
+      } else if (al_equal(kname, "ext-bytes")) {
+        return (xaire_tag_head_p(dv, al_sym("xaire-struct")) &&
+          al_equal(al_nth(int64_t{1}, dv), "ext-bytes"));
       } else {
         return nullptr;
       }
@@ -4253,6 +4258,21 @@ template <typename Kt = AlVal, typename Vt = AlVal>
           ));
         }
       }
+    } else if (al_equal(hd, "len-is")) {
+      const auto k = al_nth(int64_t{1}, fact);
+      const auto [ok, l] = xaire_val_len(v, dead_gens, mem);
+      if (al_is_null(ok)) {
+        return std::make_tuple(nullptr, l);
+      } else if (al_is_int(l) && (l == k)) {
+        return std::make_tuple(true, nullptr);
+      } else {
+        return std::make_tuple(nullptr, al_list(
+          al_sym("fact-fail"),
+          al_cat(ctx, ": expected (len-is ", al_cat(al_str(k), al_cat("), got ", al_str(l))))
+        ));
+      }
+    } else if (al_equal(hd, "len-class")) {
+      return std::make_tuple(true, nullptr);
     } else if (al_equal(hd, "len-lin")) {
       return xaire_check_len_lin(v, fact, env, dead_gens, mem, ctx);
     } else if (al_equal(hd, "shape")) {

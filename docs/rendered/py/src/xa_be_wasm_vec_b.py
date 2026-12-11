@@ -4626,10 +4626,11 @@ def xa_be_wasm_v_shadow_one(f, max_slots, avail_bytes, mc):
                                                     lambda ntemp:
                                                         xa_be_wasm_native_reserve(al_wrap((np + al_wrap((ntemp + xa_list_len(nth(3, al)))))))
                                                 )((
-                                                        16
+                                                        21
                                                         if (al_truthy(xa_be_wasm_has_v128_local_p(nth(3, al))) or
-                                                            al_truthy(xa_be_wasm_fn_has_sdot_p(blks, 0, nb)))
-                                                        else 14
+                                                            al_truthy(xa_be_wasm_fn_has_sdot_p(blks, 0, nb)) or
+                                                            al_truthy(xa_be_wasm_fn_has_f64_loadx_p(blks, 0, nb)))
+                                                        else 17
                                                     ))
                                         )(xa_be_wasm_assign_locals(blks, 0, nb, head(sp), tail(sp), np, None))
                                 )(xa_be_wasm_seed_params(fps, eps, 0, {}, {}))

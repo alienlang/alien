@@ -69,7 +69,8 @@
             (equal rt-name "rt_arena_exit_mv") (equal rt-name "rt_w1d_hash_seed")))
     (17 (or (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_string_eq_at")
             (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_val_to_raw_i64")
-            (equal rt-name "rt_w1d_in_nursery") (equal rt-name "rt_ffi_memcpy_raw")))
+            (equal rt-name "rt_f64_from_i64_u") (equal rt-name "rt_w1d_in_nursery")
+            (equal rt-name "rt_ffi_memcpy_raw")))
     (18 (or (equal rt-name "rt_b_string_length") (equal rt-name "rt_b_bytes_skip_ws")
             (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_recv_deadline")
             (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_b_f64_vec_dot_u")))
@@ -149,7 +150,7 @@
        (t -1)))
     (12
      (cond
-       ((or (equal rt-name "rt_b_futurep") (equal rt-name "rt_b_map_len") (equal rt-name "rt_b_monitor")
+       ((or (equal rt-name "rt_b_f64_i64") (equal rt-name "rt_b_futurep") (equal rt-name "rt_b_map_len") (equal rt-name "rt_b_monitor")
             (equal rt-name "rt_b_numberp") (equal rt-name "rt_b_par_run") (equal rt-name "rt_b_reverse")
             (equal rt-name "rt_b_stringp") (equal rt-name "rt_b_symbolp") (equal rt-name "rt_b_u8_vecp")
             (equal rt-name "rt_b_vec_len") (equal rt-name "rt_f64_unbox"))
@@ -237,7 +238,8 @@
     (17
      (cond
        ((or (equal rt-name "rt_b_bytes_concat") (equal rt-name "rt_b_recv_timeout") (equal rt-name "rt_b_sys_readlink")
-            (equal rt-name "rt_b_unix_connect") (equal rt-name "rt_b_write_stdout") (equal rt-name "rt_f64_to_str_raw")
+            (equal rt-name "rt_b_unix_connect") (equal rt-name "rt_b_write_stdout") (equal rt-name "rt_f64_from_i64_u")
+            (equal rt-name "rt_f64_to_str_raw")
             (equal rt-name "rt_ffi_handle_new") (equal rt-name "rt_ffi_handle_get")
             (equal rt-name "rt_val_to_raw_i64"))
         1)
@@ -280,7 +282,8 @@
        ((or (equal rt-name "rt_b_shm_ring_attach") (equal rt-name "rt_b_slice_to_string")
             (equal rt-name "rt_b_slice_to_symbol") (equal rt-name "rt_b_string_downcase")
             (equal rt-name "rt_b_f64_vec_scale_u") (equal rt-name "rt_ffi_handle_poison")) 1)
-       ((or (equal rt-name "rt_b_bytes_scan_atom") (equal rt-name "rt_b_map_get_sym_raw") (equal rt-name "rt_b_map_has_sym_raw")) 2)
+       ((or (equal rt-name "rt_b_bytes_scan_atom") (equal rt-name "rt_b_map_get_sym_raw")
+            (equal rt-name "rt_b_map_has_sym_raw") (equal rt-name "rt_ffi_cbytes_to_val")) 2)
        ((or (equal rt-name "rt_b_bytes_find_byte") (equal rt-name "rt_b_bytes_patch_u32")
             (equal rt-name "rt_b_map_get_str_sub")
             (equal rt-name "rt_ffi_f64_dot_ptr_u") (equal rt-name "rt_sha1_blocks_shani")) 3)

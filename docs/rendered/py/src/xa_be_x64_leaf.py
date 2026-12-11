@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1036,14 +1036,21 @@ def xa_be_x64_leaf_tramp_try(d, flbl, idx, td):
     else:
         return xa_be_x64_leaf_emit_tramp_td(c_sym, flbl, params, ret_ty, xa_ffi_exp_on_error(d), clone, td)
 
-# Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
-def xa_be_x64_emit_export_c_tramps_loop(exps, lib_pfx, td, fn_lbl_map, idx, acc):
+# Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`).
+def xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, out_p, acc):
     if (exps is None):
-        return xa_obj_flatten_irs_rev(reverse(acc), None)
+        base = xa_obj_flatten_irs_rev(reverse(acc), None)
+        if al_truthy(out_p):
+            return xa_append_fast(
+                base,
+                xa_be_x64_tramp_shared_helpers((xa_tgt_tc_r15_p(td) if (not (td is None)) else None))
+            )
+        else:
+            return base
     else:
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
-        lir = (None if (idx is None) else xa_be_x64_leaf_tramp_try(d, flbl, idx, td))
+        lir = (None if (idx is None) else xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td))
         r15_gen = (
             (
                 (al_bool((not al_truthy(xa_tgt_win64_abi_p(td)))) if al_truthy(xa_tgt_tc_r15_p(td)) else None)
@@ -1057,21 +1064,26 @@ def xa_be_x64_emit_export_c_tramps_loop(exps, lib_pfx, td, fn_lbl_map, idx, acc)
             (
                 lambda g:
                     (xa_be_x64_leaf_patch_r15_err(g, xa_ffi_exp_c_sym(d), 0, None) if al_truthy(r15_gen) else g)
-            )(xa_be_x64_emit_export_c_tramp_lbl_td(d, lib_pfx, flbl, td))
+            )(xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p))
             if (lir is None)
             else lir
         )
-        return xa_be_x64_emit_export_c_tramps_loop(tail(exps), lib_pfx, td, fn_lbl_map, idx, cons(tir, acc))
+        return xa_be_x64_emit_export_c_tramps_loop_opt(tail(exps), lib_pfx, td, fn_lbl_map, idx, out_p, cons(tir, acc))
+
+# Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`.
+def xa_be_x64_emit_export_c_tramps_loop(exps, lib_pfx, td, fn_lbl_map, idx, acc):
+    return xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, None, acc)
 
 # Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-# qualifying export gets the TC-free leaf entry in front of its general trampoline. funcs and irs are the user
-# AIR-L functions and their compiled IR lists, in the same order.
+# qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
+# outlined cold TC save/restore and `gs:` restore helpers across exports.
 def xa_be_x64_emit_export_c_tramps_td(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs):
-    return xa_be_x64_emit_export_c_tramps_loop(exps, lib_pfx, td, fn_lbl_map, (
+    out_p = (pairp(exps) and al_bool((not ((not (td is None)) and al_truthy(xa_tgt_win64_abi_p(td))))))
+    return xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, (
         xa_be_x64_leaf_index(funcs, irs, {})
         if (al_truthy(lib_p) and al_truthy(xa_be_x64_leaf_target_p(td)))
         else None
-    ), None)
+    ), out_p, None)
 
 # Run the machine-level leaf clone of the self-test function "f" (clone label .Lleaf_t) with tagged registers fixr.
 def xa_be_x64_leaf_st_clone(ir, fixr, ret_ty):
@@ -1655,8 +1667,8 @@ def xa_be_x64_emit_tc_r15_lib_helpers():
         [21]
     ]
 
-# Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-def xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, td):
+# Emit x86-64 library lifecycle wrappers for target descriptor td with optional R2 ext-bytes exports (`eb-p`).
+def xa_be_x64_emit_lib_lifecycle_wrappers_td_opt(lib_pfx, td, eb_p):
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     win64_p = (xa_tgt_win64_abi_p(td) if (not (td is None)) else None)
     tc_r15_p = (xa_tgt_tc_r15_p(td) if (not (td is None)) else None)
@@ -1680,7 +1692,7 @@ def xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, td):
     elif al_truthy(tc_r15_p):
         return xa_append_fast(
             xa_append_fast(
-                xa_be_x64_emit_eb_lifecycle_wrappers(pfx),
+                (xa_be_x64_emit_eb_lifecycle_wrappers(pfx) if al_truthy(eb_p) else None),
                 [
                     [0, (pfx + "alien_abi_version")],
                     [4, 0, 1],
@@ -1698,7 +1710,11 @@ def xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, td):
             xa_be_x64_emit_tc_r15_lib_helpers()
         )
     else:
-        return xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
+        return xa_be_x64_emit_lib_lifecycle_wrappers_opt(lib_pfx, eb_p)
+
+# Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+def xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, td):
+    return xa_be_x64_emit_lib_lifecycle_wrappers_td_opt(lib_pfx, td, True)
 
 # Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
 def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td, nursery_bytes):

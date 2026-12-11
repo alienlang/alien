@@ -2174,15 +2174,16 @@ def xa_air_wproof_final_loop(fns, dk, acc):
     else:
         return xa_air_wproof_final_loop(tail(fns), dk, cons(xa_air_wproof_mark_final(xa_air_opt_h_fn_dk(head(fns), dk)), acc))
 
-# Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+# Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 def xa_air_wproof_final_h(fns, dk):
     n = xa_list_len(fns)
     if (n < 24):
         return xa_air_wproof_final_loop(fns, dk, None)
     else:
+        nw = (16 if (n >= 128) else 8)
         res = pmap_vec(
             xa_air_wproof_final_chunk,
-            xa_air_opt_hl_split_loop(fns, 0, 8, al_wrap((n // 8)), (n % 8), dk, None)
+            xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap((n // nw)), (n % nw), dk, None)
         )
         return xa_air_opt_hl_merge_loop(res, 0, al_len(res), None)
 
@@ -2216,8 +2217,7 @@ def xa_air_wproof_certify_core(fns, data_kinds, keep_fin):
     if (wcs is None):
         return cons(fns, data_kinds)
     else:
-        fin_a = xa_air_wproof_final_h(stg, data_kinds)
-        fin_m0 = xa_air_wproof_fn_map_u(fin_a, {})
+        fin_m0 = xa_air_wproof_final_h_map(stg, data_kinds, {})
         nm = (
             {}
             if (sfs is None)
@@ -2230,21 +2230,13 @@ def xa_air_wproof_certify_core(fns, data_kinds, keep_fin):
         else:
             eks = xa_air_wproof_free_keys(map_keys(em), fm0, None)
             pc = xa_air_wproof_pick_cands(eks, fm0, fin_m0, None)
-            fin_m1 = (
-                fin_m0
-                if (pc is None)
-                else xa_air_wproof_fn_map_add(xa_air_wproof_final_h(pc, data_kinds), fin_m0)
-            )
+            fin_m1 = (fin_m0 if (pc is None) else xa_air_wproof_final_h_map(pc, data_kinds, fin_m0))
             tw0 = xa_air_wproof_pick_twins(eks, em, fin_m1, data_kinds, {})
             if al_num_eq(al_len(tw0), 0):
                 return cons((xa_air_wproof_merge_final(fns, fin_m1, None) if al_truthy(keep_fin) else fns), data_kinds)
             else:
                 rest = xa_air_wproof_unfinalized(fns, fin_m1, None)
-                fin_m2 = (
-                    fin_m1
-                    if (rest is None)
-                    else xa_air_wproof_fn_map_add(xa_air_wproof_final_h(rest, data_kinds), fin_m1)
-                )
+                fin_m2 = (fin_m1 if (rest is None) else xa_air_wproof_final_h_map(rest, data_kinds, fin_m1))
                 fns1 = xa_air_wproof_merge_final(fns, fin_m2, None)
                 wr = xa_air_wproof_w3_rounds_inc(sl_w, xa_air_wproof_sl_keys(sl_w, {}), fin_m2, data_kinds, tw0, 4, nm)
                 tw = head(wr)

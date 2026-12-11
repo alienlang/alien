@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 20 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 21 effectful]
 // effects: xa-jit-call=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2753,47 +2753,42 @@ fn xa_umac_mask_add_byte(c: Val, m0: Val, m1: Val, m2: Val, hi: Val) -> Val {
     }
 }
 
-/// Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros.
+/// Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
 // local
 fn xa_umac_build_rmeta(ready: Val, rset: Val, m0: Val, m1: Val, m2: Val, hi: Val) -> Val {
-    if ready.is_none() {
-        vec![rset, m0, m1, m2, hi]
-    } else {
-        let mn = string_downcase((nth(1, head(ready))).to_string());
-        let c = (if (mn.len() > 0) { al_at(mn, 0) } else { 0 });
-        let v1 = xa_umac_mask_add_byte(c, m0, m1, m2, hi);
-        let v2 = if ((c >= 97) && (c <= 122)) {
-            xa_umac_mask_add_byte(al_wrap((c - 32)), al_at(v1, 0), al_at(v1, 1), al_at(v1, 2), al_at(v1, 3))
-        } else {
-            v1
-        };
-        xa_umac_build_rmeta(tail(ready), rset, al_at(v2, 0), al_at(v2, 1), al_at(v2, 2), al_at(v2, 3))
-    }
+    xa_umac_build_rmeta_ex(ready, rset, m0, m1, m2, hi, 0, 0, 0, 0, None)
 }
 
-/// Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
-/// without allocating `string-downcase` or hashing into `rset`.
+/// Test whether symbol `s` could match `rmeta`, rejecting non-matching length, first byte, or last byte without hashing `rset`.
 // local
 fn xa_umac_sym_in_rmeta_p(s: Val, rmeta: Val) -> Val {
     let raw = s.to_string();
     let n = raw.len();
     if (n == 0) {
         xa_sb_has_p("", al_at(rmeta, 0))
+    } else if ((al_at(rmeta, 5) & al_wrap((1 << ((if (n < 60) { n } else { 60 }) & 63)))) == 0) {
+        None
     } else {
         let c = al_at(raw, 0);
-        let cand = (if (c < 60) { (!((al_at(rmeta, 1) & al_wrap((1 << (c & 63)))) == 0)) } else { (if (c < 120) { (!((al_at(rmeta, 2) & al_wrap((1 << (al_wrap((c - 60)) & 63)))) == 0)) } else { (if (c < 128) { (!((al_at(rmeta, 3) & al_wrap((1 << (al_wrap((c - 120)) & 63)))) == 0)) } else { al_at(rmeta, 4) }) }) });
-        if al_truthy(&(cand)) {
-            let rset = al_at(rmeta, 0);
-            al_or(
-                xa_sb_has_p(raw, rset),
-                || if al_truthy(&(xa_str_has_upper_p(raw, 0, n))) {
-                    xa_sb_has_p(string_downcase(raw), rset)
-                } else {
-                    None
-                }
-            )
-        } else {
+        let cand1 = (if (c < 60) { (!((al_at(rmeta, 1) & al_wrap((1 << (c & 63)))) == 0)) } else { (if (c < 120) { (!((al_at(rmeta, 2) & al_wrap((1 << (al_wrap((c - 60)) & 63)))) == 0)) } else { (if (c < 128) { (!((al_at(rmeta, 3) & al_wrap((1 << (al_wrap((c - 120)) & 63)))) == 0)) } else { al_at(rmeta, 4) }) }) });
+        if (!al_truthy(&(cand1))) {
             None
+        } else {
+            let lc = al_at(raw, al_wrap((n - 1)));
+            let cand2 = (if (lc < 60) { (!((al_at(rmeta, 6) & al_wrap((1 << (lc & 63)))) == 0)) } else { (if (lc < 120) { (!((al_at(rmeta, 7) & al_wrap((1 << (al_wrap((lc - 60)) & 63)))) == 0)) } else { (if (lc < 128) { (!((al_at(rmeta, 8) & al_wrap((1 << (al_wrap((lc - 120)) & 63)))) == 0)) } else { al_at(rmeta, 9) }) }) });
+            if al_truthy(&(cand2)) {
+                let rset = al_at(rmeta, 0);
+                al_or(
+                    xa_sb_has_p(raw, rset),
+                    || if al_truthy(&(xa_str_has_upper_p(raw, 0, n))) {
+                        xa_sb_has_p(string_downcase(raw), rset)
+                    } else {
+                        None
+                    }
+                )
+            } else {
+                None
+            }
         }
     }
 }
@@ -3231,25 +3226,39 @@ pub fn xa_umac_chk_progn_defmacro_loop(stk: Val) -> Val {
     }
 }
 
-/// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-/// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-/// builds; returns `(hasm mforms start-id imp-unqual)`.
-pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
-    let forms = xa_norm_vec_lits(forms0);
-    let _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash);
+/// Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes.
+// local
+fn xa_umac_prep_opts_pf(forms0: Val, allow_stash: Val, ifm: Val, pf: i64) -> Val {
+    let forms = (if ((pf >= 0) && ((pf & 1) == 0)) { forms0 } else { xa_norm_vec_lits(forms0) });
+    let _chk = if ((pf >= 0) && ((pf & 2) == 0)) {
+        true
+    } else {
+        xa_check_no_internal_syms_only_opts(forms, allow_stash)
+    };
     let _chkx = xa_umac_chk_no_xam_defs(forms);
-    let _nchk = xa_mod_chk_nested_modimp(forms);
-    let hasm = xa_mod_has_forms_p(forms);
+    let _nchk = (if ((pf >= 0) && ((pf & 4) == 0)) { true } else { xa_mod_chk_nested_modimp(forms) });
+    let hasm = (if ((pf >= 0) && ((pf & 8) == 0)) { None } else { xa_mod_has_forms_p(forms) });
     let mres = (if al_truthy(&(hasm)) { xa_expand_modules_if_ext(forms, ifm) } else { cons(forms, None) });
     let mforms = head(mres);
     let imp_unqual = tail(mres);
     let _pchk = (if al_truthy(&(hasm)) { xa_mod_enforce_privs(mforms) } else { None });
     let _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None));
     let _tmc = xa_tr_chk_macro_collide(mforms, ifm);
-    let max_mg = xa_umac_max_mg_loop(vec![mforms], -1);
+    let max_mg = if ((!al_truthy(&(hasm))) && (pf >= 0) && ((pf & 32) == 0)) {
+        -1
+    } else {
+        xa_umac_max_mg_loop(vec![mforms], -1)
+    };
     let start_id = (if (max_mg < 0) { 1 } else { (max_mg + 1) });
     let scope = (if al_truthy(&(hasm)) { xa_mod_scope_bind_map(forms, ifm) } else { None });
     vec![hasm, mforms, start_id, imp_unqual, scope, (max_mg < 0)]
+}
+
+/// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+/// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+/// builds; returns `(hasm mforms start-id imp-unqual)`.
+pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
+    xa_umac_prep_opts_pf(forms0, allow_stash, ifm, -1)
 }
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
@@ -3579,7 +3588,7 @@ fn xa_umac_fw_invoke(hn: Val, args: Val, lex: Val, ctx: Val, st: Val) -> Val {
         (!(al_truthy(&(xa_umac_fw_arg_ok_p(vec![cons(args, 0)], 16384, 256)))))) {
         None
     } else {
-        let cmem = (if (wmem < 4194304) { wmem } else { 4194304 });
+        let cmem = (if (wmem < 16777216) { wmem } else { 16777216 });
         let ev = xa_fev_call_macro(hn, args, mid, al_at(ctx, 0), fuel, cmem);
         if ev.is_none() {
             None
@@ -4330,7 +4339,7 @@ fn xa_umac_fast_exec_wave(ready: Val, helpers: Val, work: Val, forms: Val, start
                     xa_umac_fw_mgc(work, None, HashMap::new())
                 )
             };
-            let st0 = vec![start_id, 0, gm0, wcap, 16777216];
+            let st0 = vec![start_id, 0, gm0, wcap, 33554432];
             let res = xa_umac_fw_work_loop(work, None, ctx, st0);
             if res.is_none() {
                 None
@@ -4674,11 +4683,11 @@ pub fn xa_mod_localize_gen_privs(forms: Val, pm: Val) -> Val {
     xa_mod_localize_priv_defs(forms, pm, None)
 }
 
-/// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+/// Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection.
 // local
 // !caps: !jit
-fn xa_expand_user_macros_safe_body(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
-    let pr = xa_umac_prep_opts(forms0, allow_stash, ifm);
+fn xa_expand_user_macros_safe_body_pf(forms0: Val, allow_stash: Val, ifm: Val, pf: i64) -> Val {
+    let pr = xa_umac_prep_opts_pf(forms0, allow_stash, ifm, pf);
     let hasm = nth(0, pr);
     let mforms = nth(1, pr);
     let start_id = nth(2, pr);
@@ -4697,6 +4706,13 @@ fn xa_expand_user_macros_safe_body(forms0: Val, allow_stash: Val, ifm: Val) -> V
         let out = xa_umac_prune_dead_helpers(out1, hset);
         cons(true, cons(out, xa_umac_out_privmap(hasm, out0)))
     }
+}
+
+/// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+// local
+// !caps: !jit
+fn xa_expand_user_macros_safe_body(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
+    xa_expand_user_macros_safe_body_pf(forms0, allow_stash, ifm, -1)
 }
 
 /// Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
@@ -4811,15 +4827,18 @@ pub fn xa_expand_user_macros_opts(forms0: Val, allow_stash: Val) -> Val {
 /// returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 // !caps: !jit
 pub fn xa_expand_user_macros_pm(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
-    let forms1 = xa_nt_desugar_forms(forms0);
+    let pf0 = xa_umac_prescan_top(forms0, None, 0);
+    let nt_clean = ((pf0 & 20) == 0);
+    let forms1 = (if al_truthy(&(nt_clean)) { forms0 } else { xa_nt_desugar_forms(forms0) });
+    let pf = (if al_eq(forms1, forms0) { pf0 } else { -1 });
     let spm = None;
     if (xa_umac_scan_mf_top(forms1, None, None)).is_none() {
         cons(forms1, spm)
     } else {
-        let r = xa_expand_user_macros_safe_body(forms1, allow_stash, ifm);
+        let r = xa_expand_user_macros_safe_body_pf(forms1, allow_stash, ifm, pf);
         if al_truthy(&(head(r))) {
             cons(
-                xa_nt_desugar_forms(head(tail(r))),
+                xa_umac_nt_desugar_fast(head(tail(r))),
                 (if tail(tail(r)).is_none() { spm } else { tail(tail(r)) })
             )
         } else {
@@ -5103,6 +5122,33 @@ pub fn xa_fmt_src_prog_loop(forms: Val, acc: Val, lp: Val, rp: Val) -> Val {
         } else {
             xa_fmt_src_prog_loop(nxt, cons("\n\n", cons(fstr, acc)), lp, rp)
         }
+    }
+}
+
+/// Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
+// local
+fn xa_umac_build_rmeta_ex(ready: Val, rset: Val, m0: Val, m1: Val, m2: Val, hi: Val, lmask: Val, lm0: Val, lm1: Val, lm2: Val, lhi: Val) -> Val {
+    if ready.is_none() {
+        vec![rset, m0, m1, m2, hi, lmask, lm0, lm1, lm2, lhi]
+    } else {
+        let mn = string_downcase((nth(1, head(ready))).to_string());
+        let n = mn.len();
+        let c = (if (n > 0) { al_at(mn, 0) } else { 0 });
+        let lc = (if (n > 0) { al_at(mn, al_wrap((n - 1))) } else { 0 });
+        let nlm = (lmask | al_wrap((1 << ((if (n < 60) { n } else { 60 }) & 63))));
+        let v1 = xa_umac_mask_add_byte(c, m0, m1, m2, hi);
+        let v2 = if ((c >= 97) && (c <= 122)) {
+            xa_umac_mask_add_byte(al_wrap((c - 32)), al_at(v1, 0), al_at(v1, 1), al_at(v1, 2), al_at(v1, 3))
+        } else {
+            v1
+        };
+        let lv1 = xa_umac_mask_add_byte(lc, lm0, lm1, lm2, lhi);
+        let lv2 = if ((lc >= 97) && (lc <= 122)) {
+            xa_umac_mask_add_byte(al_wrap((lc - 32)), al_at(lv1, 0), al_at(lv1, 1), al_at(lv1, 2), al_at(lv1, 3))
+        } else {
+            lv1
+        };
+        xa_umac_build_rmeta_ex(tail(ready), rset, al_at(v2, 0), al_at(v2, 1), al_at(v2, 2), al_at(v2, 3), nlm, al_at(lv2, 0), al_at(lv2, 1), al_at(lv2, 2), al_at(lv2, 3))
     }
 }
 

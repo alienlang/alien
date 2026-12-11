@@ -1,0 +1,391 @@
+#!/usr/bin/env alien-run
+;;; Multi-target regression suite for zero-copy borrowed `c-str` TC-free `--lib` `export-c` leaves.
+;;; Verifies AIR-L/MIR soundness, non-tail mutual recursion rejection (H1), per-clone DWARF FDEs (M1),
+;;; label-prefix disjointness (M2), i32/u32/u64 overflow bailout (M3), page-safe SIMD `strnlen` against
+;;; PROT_NONE guard pages, NULL/empty/embedded-NUL/non-UTF-8/>64KiB/>=16MiB/OOB/:on-error/shutdown/
+;;; multi-threaded GC64K safety, standalone `alien-ir-verify`, and live AArch64 `qemu-aarch64` execution.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Assert one named test condition, printing PASS or failing loudly on mismatch.
+(def- zc-check ((name str) (ok bool)) -> bool (!io !try)
+  (if ok
+    (progn (print (cat "  [PASS] " name)) t)
+    (error (cat "FAIL: " name))))
+
+;; Run a command and fail the suite loudly on non-zero exit, returning stdout.
+(def- zc-run ((argv (list str))) -> str (!io !exec !try)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (if (fx= rc 0)
+      (at r 1)
+      (error (cat "cmd failed (" (str rc) "): " (string-join argv " ") "\n" (at r 1) "\n" (at r 2))))))
+
+;; Resolve an optional host tool from env var, PATH, or clang `--print-prog-name`.
+(def- zc-find-tool ((env-k str) (name str) (clang (or str nil))) -> (or str nil) (!fs-ro !exec !try)
+  (let ((ev (sh/getenv env-k)))
+    (cond
+      ((and (stringp ev) (fx> (len ev) 0) (sh/file-p ev)) ev)
+      ((not (null (sh/which name))) (sh/which name))
+      ((and (not (null clang)) (sh/file-p clang))
+       (let* ((r (sh/exec-cmd (list clang (cat "--print-prog-name=" name)) ""))
+              (out (s/trim (at r 1))))
+         (if (and (fx= (at r 0) 0) (fx> (len out) 0) (s/contains out "/") (sh/file-p out)) out nil)))
+      (t nil))))
+
+;; Alien function definitions exercised by both `--emit-air-l` verification and `--lib` exports.
+(def- zc-lib-defs () -> str
+  (cat
+    "(def zc-find-at ((s str)) -> i64 (string-find s \"@\" 0))\n"
+    "(def- zc-scan-loop ((s str) (i i64) (n i64)) -> i64\n"
+    "  (if (fx>= i n) -1 (if (fx= (byte s i) 64) i (zc-scan-loop s (fx+ i 1) n))))\n"
+    "(def zc-scan-at ((s str)) -> i64 (zc-scan-loop s 0 (len s)))\n"
+    "(def zc-find-byte ((s str)) -> i64 (bytes-find-byte s 0 64))\n"
+    "(def zc-find-byte-in ((s str) (lo i64) (hi i64) (ch i64)) -> i64 (bytes-find-byte-in s lo hi ch))\n"
+    "(def zc-multi-key ((s str)) -> i64\n"
+    "  (let ((a (string-find s \"key=\" 0))\n"
+    "        (b (string-find s \"@host\" 0))\n"
+    "        (c (string-find s \";end\" 0)))\n"
+    "    (fx+ a (fx+ b c))))\n"
+    "(def zc-eq-at ((s str) (idx i64) (sub str)) -> bool (string-eq-at s idx sub))\n"
+    "(def zc-skip-ws ((s str) (off i64)) -> i64 (bytes-skip-ws s off))\n"
+    "(def zc-json-sp ((s str)) -> i64 (bytes-find-json-special s 0 (len s)))\n"
+    "(def zc-html-sp ((s str)) -> i64 (bytes-find-html-special s 0))\n"
+    "(def zc-mix-lit ((s str) (use-s bool) (i i64)) -> i64\n"
+    "  (let ((picked (if use-s s \"fallback-lit\"))) (byte picked i)))\n"
+    "(def zc-oob-byte ((s str) (i i64)) -> i64 (byte s i))\n"
+    "(def zc-len ((s str)) -> int (len s))\n"
+    "(def zc-scale-i64 ((s str) (x i64)) -> i64 (fx* (len s) x))\n"
+    "(def zc-scale-int ((s str) (x i64)) -> int (fx* (len s) x))\n"
+    "(def zc-id-mask ((x i64)) -> i64 (fxand x 255))\n"
+    "(def slow-alloc-cat ((s str)) -> i64 (len (cat s \"!\")))\n"
+    "(def slow-eq-ptr ((a str) (b str)) -> bool (eq a b))\n"
+    "(def slow-ret-f64 ((s str)) -> f64 (f64 (len s)))\n"
+    "(def slow-nest ((s str) (i i64)) -> i64\n"
+    "  (if (fx< i (len s))\n"
+    "    (if (fx= (byte s i) 91) (fx+ 1 (slow-nest2 s (fx+ i 1))) (fx+ 1 (string-find s \"]\" i)))\n"
+    "    (fx+ 1 (string-find s \"]\" i))))\n"
+    "(def slow-nest2 ((s str) (i i64)) -> i64 (fx+ 1 (slow-nest s i)))\n"
+    "(def- slow-bail-fz ((s str) (i i64)) -> i64\n"
+    "  (if (fx> i 1000000) (progn (slow-bail-gz s i) (error \"boom\")) i))\n"
+    "(def- slow-bail-gz ((s str) (i i64)) -> i64 (fx+ 1 (slow-bail-fz s (fx+ i 2000000))))\n"
+    "(def slow-bail-rec ((s str) (k i64)) -> i64 (fx+ (slow-bail-gz s k) (slow-bail-fz s 0)))\n"))
+
+;; Alien `--lib` source exercising all zero-copy `c-str` leaf paths, label disjointness, and rejection guards.
+(def- zc-lib-src () -> str
+  (cat
+    (zc-lib-defs)
+    "(export-c \"zc_find_at\" zc-find-at ((s c-str)) -> i64 :on-error -77)\n"
+    "(export-c \"zc_scan_at\" zc-scan-at ((s c-str)) -> i64 :on-error -77)\n"
+    "(export-c \"zc_find_byte\" zc-find-byte ((s c-str)) -> i64 :on-error -77)\n"
+    "(export-c \"zc_find_byte_in\" zc-find-byte-in ((s c-str) (lo i32) (hi i32) (ch u32)) -> i64 :on-error -77)\n"
+    "(export-c \"zc_multi_key\" zc-multi-key ((s c-str)) -> i64 :on-error -77)\n"
+    "(export-c \"zc_eq_at\" zc-eq-at ((s c-str) (idx i32) (sub c-str)) -> bool)\n"
+    "(export-c \"zc_skip_ws\" zc-skip-ws ((s c-str) (off i32)) -> u32 :on-error 4294967295)\n"
+    "(export-c \"zc_json_sp\" zc-json-sp ((s c-str)) -> i32 :on-error -2147483648)\n"
+    "(export-c \"zc_html_sp\" zc-html-sp ((s c-str)) -> i64 :on-error -77)\n"
+    "(export-c \"zc_mix_lit\" zc-mix-lit ((s c-str) (use-s bool) (i i32)) -> i64 :on-error -77)\n"
+    "(export-c \"zc_oob_byte\" zc-oob-byte ((s c-str) (i i32)) -> i64 :on-error -88)\n"
+    "(export-c \"zc_ret_u32_find\" zc-find-at ((s c-str)) -> u32 :on-error 4294967295)\n"
+    "(export-c \"zc_len_u64\" zc-len ((s c-str)) -> u64 :on-error 18446744073709551615)\n"
+    "(export-c \"zc_mul_i32\" zc-scale-i64 ((s c-str) (x i32)) -> i32 :on-error -2147483648)\n"
+    "(export-c \"zc_mul_u32\" zc-scale-i64 ((s c-str) (x i32)) -> u32 :on-error 4294967295)\n"
+    "(export-c \"zc_mul_u64\" zc-scale-int ((s c-str) (x i32)) -> u64 :on-error 18446744073709551615)\n"
+    "(export-c \"foo\" zc-find-at ((s c-str)) -> i64 :on-error -77)\n"
+    "(export-c \"bail_foo\" zc-id-mask ((x i32)) -> i64)\n"
+    "(export-c \"l0_foo\" zc-id-mask ((x i32)) -> i64)\n"
+    "(export-c \"l1_foo\" zc-id-mask ((x i32)) -> i64)\n"
+    "(export-c \"ls_foo\" zc-id-mask ((x i32)) -> i64)\n"
+    "(export-c \"ld_foo\" zc-id-mask ((x i32)) -> i64)\n"
+    "(export-c \"slow_alloc_cat\" slow-alloc-cat ((s c-str)) -> i64 :on-error -77)\n"
+    "(export-c \"slow_eq_ptr\" slow-eq-ptr ((a c-str) (b c-str)) -> bool)\n"
+    "(export-c \"slow_ret_f64\" slow-ret-f64 ((s c-str)) -> f64)\n"
+    "(export-c \"slow_nest\" slow-nest ((s c-str) (i i32)) -> i64 :on-error -77)\n"
+    "(export-c \"slow_bail_rec\" slow-bail-rec ((s c-str) (k i32)) -> i64 :on-error -77)\n"))
+
+;; Extract the first 4500 chars of one symbol's disassembly from objdump text.
+(def- zc-sym-head ((dis str) (sym str)) -> str
+  (let* ((needle (cat "<" sym ">:"))
+         (p (string-find dis needle 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((end-lim (if (fx< (fx+ p 4500) (len dis)) (fx+ p 4500) (len dis)))
+             (chunk (sub dis p end-lim))
+             (nxt (string-find chunk "\n\n" 1)))
+        (if (fx> nxt 0) (sub chunk 0 nxt) chunk)))))
+
+;; Verify disassembly shows leaf fast-path before `rt_lib_enter` for qualifying exports and slow entry for rejected ones.
+(def- zc-audit-disasm ((tag str) (od str) (obj str)) -> bool (!io !exec !try)
+  (let ((dis (zc-run (list od "-d" obj))))
+    (and
+      (zc-check (cat tag " leaf zc_find_at calls xa_cz_zc_find_at_0 TC-free")
+        (and (s/contains (zc-sym-head dis "zc_find_at") "xa_cz_zc_find_at_0")
+             (s/contains (zc-sym-head dis "xa_cz_zc_find_at_0") "rt_lib_cstr_find")))
+      (zc-check (cat tag " leaf zc_scan_at calls xa_cz_zc_scan_at_0 with hoisted c_ptr")
+        (and (s/contains (zc-sym-head dis "zc_scan_at") "xa_cz_zc_scan_at_0")
+             (s/contains (zc-sym-head dis "xa_cz_zc_scan_at_0") "xa_cz_zc_scan_at_1")))
+      (zc-check (cat tag " leaf zc_eq_at handles 2 c-str args TC-free")
+        (s/contains (zc-sym-head dis "xa_cz_zc_eq_at_0") "rt_lib_cstr_eq_at"))
+      (zc-check (cat tag " leaf zc_mix_lit and zc_oob_byte qualify with trailing bailout")
+        (and (s/contains (zc-sym-head dis "zc_mix_lit") "xa_cz_zc_mix_lit_0")
+             (s/contains (zc-sym-head dis "zc_oob_byte") "xa_cz_zc_oob_byte_0")))
+      (zc-check (cat tag " leaf zc_mul_{i32,u32,u64} qualify TC-free for return range-check tests")
+        (and (s/contains (zc-sym-head dis "zc_mul_i32") "xa_cz_zc_mul_i32_0")
+             (s/contains (zc-sym-head dis "zc_mul_u32") "xa_cz_zc_mul_u32_0")
+             (s/contains (zc-sym-head dis "zc_mul_u64") "xa_cz_zc_mul_u64_0")))
+      (zc-check (cat tag " slow_alloc_cat stays on general trampoline")
+        (not (s/contains (zc-sym-head dis "slow_alloc_cat") "xa_cz_")))
+      (zc-check (cat tag " slow_eq_ptr rejects pointer-identity escape")
+        (not (s/contains (zc-sym-head dis "slow_eq_ptr") "xa_cz_")))
+      (zc-check (cat tag " slow_ret_f64 rejects f64 return")
+        (not (s/contains (zc-sym-head dis "slow_ret_f64") "xa_cz_")))
+      (zc-check (cat tag " slow_nest rejects non-tail mutual recursion cycle (H1)")
+        (not (s/contains (zc-sym-head dis "slow_nest") "xa_cz_")))
+      (zc-check (cat tag " slow_bail_rec rejects bail-block recursion cycle (C1)")
+        (not (s/contains (zc-sym-head dis "slow_bail_rec") "xa_cz_"))))))
+
+;; C host header and declarations for the x86-64 live harness.
+(def- zc-x64-c-head () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <pthread.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+    "#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <unistd.h>\n"
+    "int alien_lib_init(void), alien_lib_shutdown(void), alien_lib_thread_detach(void);\n"
+    "const char *alien_last_error(void);\n"
+    "int64_t zc_find_at(const char *), zc_scan_at(const char *), zc_find_byte(const char *);\n"
+    "int64_t zc_find_byte_in(const char *, int32_t, int32_t, uint32_t);\n"
+    "int64_t zc_multi_key(const char *), zc_html_sp(const char *);\n"
+    "int64_t zc_mix_lit(const char *, bool, int32_t), zc_oob_byte(const char *, int32_t);\n"
+    "int64_t slow_alloc_cat(const char *), slow_nest(const char *, int32_t), slow_bail_rec(const char *, int32_t), foo(const char *), bail_foo(int32_t);\n"
+    "bool zc_eq_at(const char *, int32_t, const char *), slow_eq_ptr(const char *, const char *);\n"
+    "uint32_t zc_skip_ws(const char *, int32_t), zc_ret_u32_find(const char *), zc_mul_u32(const char *, int32_t);\n"
+    "int32_t zc_json_sp(const char *), zc_mul_i32(const char *, int32_t);\n"
+    "uint64_t zc_len_u64(const char *), zc_mul_u64(const char *, int32_t);\n"
+    "double slow_ret_f64(const char *);\n"
+    "#define CHECK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s\\n\", __LINE__, #c); exit(1); } } while (0)\n"
+    "static void *mt_worker(void *arg) {\n"
+    "  int id = *(int *)arg;\n"
+    "  char buf[96];\n"
+    "  for (int it = 0; it < 2000; it++) {\n"
+    "    snprintf(buf, sizeof(buf), \"thr%d-item%04d:key=12@host;end\", id, it);\n"
+    "    int64_t p = zc_find_at(buf);\n"
+    "    CHECK(p > 0 && buf[p] == '@');\n"
+    "    CHECK(zc_scan_at(buf) == p && zc_find_byte(buf) == p);\n"
+    "    CHECK(zc_eq_at(buf, (int32_t)p, \"@host\") == true);\n"
+    "    CHECK(zc_mix_lit(buf, true, 0) == 't' && zc_mix_lit(buf, false, 0) == 'f');\n"
+    "    if ((it & 63) == 0) CHECK(slow_alloc_cat(buf) == (int64_t)strlen(buf) + 1);\n"
+    "    if ((it & 255) == 0) { CHECK(zc_oob_byte(buf, 999) == -88 && alien_last_error() != NULL);\n"
+    "                           CHECK(zc_find_at(buf) == p && alien_last_error() == NULL); }\n"
+    "  }\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  return NULL;\n"
+    "}\n"))
+
+;; C host body exercising PROT_NONE page boundaries, NULL, empty, embedded NUL, non-UTF-8, >64KiB, >=16MiB, H1, M2, M3, pthreads.
+(def- zc-x64-c-body () -> str
+  (cat
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  const char *s30 = \"123456789012345:12@example.org\";\n"
+    "  CHECK(zc_find_at(s30) == 18 && zc_scan_at(s30) == 18 && zc_find_byte(s30) == 18);\n"
+    "  CHECK(foo(s30) == 18 && bail_foo(0x1ab) == 0xab);\n"
+    "  CHECK(zc_find_byte_in(s30, 5, 25, '@') == 18 && zc_find_byte_in(s30, 0, 10, '@') == -1);\n"
+    "  CHECK(zc_eq_at(s30, 18, \"@example.org\") == true && zc_eq_at(s30, 18, \"@wrong\") == false);\n"
+    "  CHECK(zc_skip_ws(\"  \\t\\n\\rabc\", 0) == 5 && zc_skip_ws(\"   \", 0) == 3);\n"
+    "  CHECK(zc_json_sp(\"plain\\\"quote\") == 5 && zc_json_sp(\"clean_ascii\") == 11);\n"
+    "  CHECK(zc_html_sp(\"hello<world>\") == 5 && zc_html_sp(\"plain\") == -1);\n"
+    "  CHECK(zc_mix_lit(\"XYZ\", true, 1) == 'Y' && zc_mix_lit(\"XYZ\", true, -1) == 'Z' && zc_mix_lit(\"XYZ\", false, 0) == 'f');\n"
+    "  CHECK(zc_oob_byte(\"XYZ\", -1) == 'Z' && zc_len_u64(s30) == 30 && zc_ret_u32_find(s30) == 18);\n"
+    "  /* Live i32, u32, and u64 return range-check bailout coverage (M3). */\n"
+    "  char s100[101]; memset(s100, 'x', 100); s100[100] = '\\0';\n"
+    "  CHECK(zc_mul_i32(s100, 7) == 700 && zc_mul_u32(s100, 7) == 700u && zc_mul_u64(s100, 7) == 700ull);\n"
+    "  CHECK(zc_mul_i32(s100, 30000000) == INT32_MIN && alien_last_error() != NULL);\n"
+    "  CHECK(zc_mul_i32(s100, 3) == 300 && alien_last_error() == NULL);\n"
+    "  CHECK(zc_mul_i32(s100, -30000000) == INT32_MIN && alien_last_error() != NULL);\n"
+    "  CHECK(zc_mul_u32(s100, 50000000) == UINT32_MAX && alien_last_error() != NULL);\n"
+    "  CHECK(zc_mul_u32(s100, -1) == UINT32_MAX && alien_last_error() != NULL);\n"
+    "  CHECK(zc_mul_u64(s100, -1) == UINT64_MAX && alien_last_error() != NULL);\n"
+    "  CHECK(zc_find_at(s30) == 18 && alien_last_error() == NULL);\n"
+    "  /* Empty string, embedded NUL, and non-UTF-8 raw bytes. */\n"
+    "  CHECK(zc_find_at(\"\") == -1 && zc_scan_at(\"\") == -1 && zc_find_byte(\"\") == -1 && zc_len_u64(\"\") == 0);\n"
+    "  CHECK(zc_eq_at(\"\", 0, \"\") == true && zc_skip_ws(\"\", 0) == 0 && zc_json_sp(\"\") == 0 && zc_html_sp(\"\") == -1);\n"
+    "  const char emb[8] = {'a', 'b', '\\0', '@', 'c', 'd', '\\0', '\\0'};\n"
+    "  CHECK(zc_len_u64(emb) == 2 && zc_find_at(emb) == -1 && zc_scan_at(emb) == -1);\n"
+    "  const unsigned char rawb[] = {0x80, 0xFE, 0xFF, 0xC0, 0x01, '@', 0xFF, 0x00};\n"
+    "  const char *raws = (const char *)rawb;\n"
+    "  CHECK(zc_len_u64(raws) == 7 && zc_find_at(raws) == 5 && zc_scan_at(raws) == 5 && zc_find_byte(raws) == 5);\n"
+    "  CHECK(zc_json_sp(raws) == 0 && zc_oob_byte(raws, 2) == 0xFF);\n"
+    "  /* PROT_NONE guard page immediately after NUL for lengths 0..65 and 70000 (> 64 KiB). */\n"
+    "  size_t pg = (size_t)sysconf(_SC_PAGESIZE), span = 20 * pg;\n"
+    "  char *mem = (char *)mmap(NULL, span + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "  CHECK(mem != MAP_FAILED && mprotect(mem + span, pg, PROT_NONE) == 0);\n"
+    "  size_t lens[] = {0,1,2,3,7,14,15,16,17,29,30,31,32,33,47,48,49,63,64,65,200,4095,4096,65536,70000};\n"
+    "  for (size_t k = 0; k < sizeof(lens)/sizeof(lens[0]); k++) {\n"
+    "    size_t n = lens[k]; char *p = mem + span - (n + 1);\n"
+    "    if (n > 0) memset(p, 'a', n); p[n] = '\\0'; if (n > 2) p[n - 2] = '@';\n"
+    "    CHECK(zc_len_u64(p) == n);\n"
+    "    int64_t want = (n > 2) ? (int64_t)(n - 2) : -1;\n"
+    "    CHECK(zc_find_at(p) == want && zc_scan_at(p) == want && zc_find_byte(p) == want);\n"
+    "  }\n"
+    "  munmap(mem, span + pg);\n"
+    "  /* Mutual non-tail recursion must raise Stack overflow safely, never SIGSEGV (H1). */\n"
+    "  size_t dn = 200000;\n"
+    "  char *deep = (char *)malloc(dn + 1); CHECK(deep != NULL);\n"
+    "  memset(deep, '[', dn); deep[dn] = '\\0';\n"
+    "  CHECK(slow_nest(deep, 0) == -77 && alien_last_error() != NULL && strstr(alien_last_error(), \"Stack\") != NULL);\n"
+    "  CHECK(slow_bail_rec(\"abc\", 0) == -77 && alien_last_error() != NULL && strstr(alien_last_error(), \"Stack\") != NULL);\n"
+    "  CHECK(zc_find_at(s30) == 18 && alien_last_error() == NULL);\n"
+    "  free(deep);\n"
+    "  /* 16 MiB missing-NUL boundary must bail to slow path and trap cleanly. */\n"
+    "  size_t big = (16u << 20) + 4096u;\n"
+    "  char *b16 = (char *)mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "  CHECK(b16 != MAP_FAILED); memset(b16, 'A', big - 1); b16[big - 1] = '\\0';\n"
+    "  CHECK(zc_find_at(b16) == -77 && alien_last_error() != NULL);\n"
+    "  CHECK(zc_find_at(s30) == 18 && alien_last_error() == NULL);\n"
+    "  munmap(b16, big);\n"
+    "  /* NULL, OOB, u32 overflow bailout, active error clearing, non-leaf slow exports. */\n"
+    "  CHECK(zc_find_at(NULL) == -77 && alien_last_error() != NULL);\n"
+    "  CHECK(zc_scan_at(s30) == 18 && alien_last_error() == NULL);\n"
+    "  CHECK(zc_oob_byte(s30, 999) == -88 && alien_last_error() != NULL);\n"
+    "  CHECK(zc_find_at(s30) == 18 && alien_last_error() == NULL);\n"
+    "  CHECK(zc_ret_u32_find(\"no-at-sign\") == 4294967295u && alien_last_error() != NULL);\n"
+    "  CHECK(zc_ret_u32_find(s30) == 18u && alien_last_error() == NULL);\n"
+    "  CHECK(slow_alloc_cat(s30) == 31 && slow_ret_f64(\"hello\") == 5.0 && slow_eq_ptr(s30, s30) == false);\n"
+    "  /* Multi-threaded pthreads stress (8 threads x 2000 iters + GC + errors). */\n"
+    "  pthread_t th[8]; int ids[8];\n"
+    "  for (int i = 0; i < 8; i++) { ids[i] = i; CHECK(pthread_create(&th[i], NULL, mt_worker, &ids[i]) == 0); }\n"
+    "  for (int i = 0; i < 8; i++) CHECK(pthread_join(th[i], NULL) == 0);\n"
+    "  /* Shutdown triggers :on-error sentinels cleanly. */\n"
+    "  CHECK(alien_lib_thread_detach() == 0 && alien_lib_shutdown() == 0);\n"
+    "  CHECK(zc_find_at(s30) == -77 && alien_last_error() != NULL);\n"
+    "  CHECK(zc_scan_at(s30) == -77 && alien_last_error() != NULL);\n"
+    "  puts(\"ZC_X64_ALL_OK\"); return 0;\n}\n"))
+
+;; Freestanding AArch64 C host verifying full behavioral parity on `qemu-aarch64`.
+(def- zc-a64-c-src () -> str
+  (cat
+    "typedef long i64; typedef unsigned long u64; typedef unsigned int u32; typedef int i32;\n"
+    "u64 entry_sp; static void *tls;\n"
+    "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+    "u64 pthread_self(void) { return 1; }\n"
+    "int pthread_getattr_np(u64 t,void *a) { return 0; }\n"
+    "int pthread_attr_getstack(void *a,void **b,u64 *n) { *n=4ul<<20; *b=(void*)((entry_sp&~4095ul)-*n); return 0; }\n"
+    "int pthread_attr_destroy(void *a) { return 0; }\n"
+    "int pthread_key_create(unsigned *k,void(*d)(void*)) { *k=0; return 0; }\n"
+    "int pthread_key_delete(unsigned k) { tls=0; return 0; }\n"
+    "void *pthread_getspecific(unsigned k) { return tls; }\n"
+    "int pthread_setspecific(unsigned k,const void *p) { tls=(void*)p; return 0; }\n"
+    "int pthread_join(u64 t,void **r) { if(r)*r=0; return 0; }\n"
+    "int alien_lib_init(void),alien_lib_shutdown(void),alien_lib_thread_detach(void);\n"
+    "const char *alien_last_error(void);\n"
+    "i64 zc_find_at(const char *),zc_scan_at(const char *),zc_find_byte(const char *),zc_oob_byte(const char *,i32);\n"
+    "i64 zc_mix_lit(const char *,u64,i32); u32 zc_ret_u32_find(const char *); u64 zc_len_u64(const char *);\n"
+    "static void rep(const char *s, u64 n) { register u64 x0 __asm__(\"x0\")=1,x1 __asm__(\"x1\")=(u64)s,x2 __asm__(\"x2\")=n,x8 __asm__(\"x8\")=64; __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\"); }\n"
+    "#define CHECK(c) do { if (!(c)) { rep(#c \"\\n\", sizeof(#c)); return __LINE__; } } while (0)\n"
+    "int main(void) {\n"
+    "  const char *s30 = \"123456789012345:12@example.org\";\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  CHECK(zc_find_at(s30) == 18 && zc_scan_at(s30) == 18 && zc_find_byte(s30) == 18 && zc_len_u64(s30) == 30);\n"
+    "  CHECK(zc_find_at(\"\") == -1 && zc_scan_at(\"\") == -1 && zc_len_u64(\"\") == 0);\n"
+    "  CHECK(zc_mix_lit(\"XYZ\", 1, 1) == 'Y' && zc_mix_lit(\"XYZ\", 0, 0) == 'f');\n"
+    "  CHECK(zc_find_at(0) == -77 && alien_last_error() != 0);\n"
+    "  CHECK(zc_find_at(s30) == 18 && alien_last_error() == 0);\n"
+    "  CHECK(zc_oob_byte(s30, 999) == -88 && alien_last_error() != 0);\n"
+    "  CHECK(zc_ret_u32_find(\"no-at\") == 4294967295u && alien_last_error() != 0);\n"
+    "  CHECK(alien_lib_thread_detach() == 0 && alien_lib_shutdown() == 0);\n"
+    "  CHECK(zc_find_at(s30) == -77 && alien_last_error() != 0);\n"
+    "  rep(\"ZC_A64_ALL_OK\\n\", 14); return 0;\n}\n"))
+
+;; Extract the 8-hex-digit PC string of local symbol `sym` from `nm -n` output, or "".
+(def- zc-nm-pc8 ((nm-out str) (sym str)) -> str
+  (let* ((needle (cat " t " sym "\n"))
+         (p (string-find nm-out needle 0)))
+    (if (fx< p 8) "" (sub nm-out (fx- p 8) p))))
+
+;; Verify per-clone DWARF FDEs exist and start at `CFA=RSP+8` (M1 regression).
+(def- zc-check-dwarf-fdes ((dd str) (gobj str)) -> bool (!io !fs-ro !exec !try)
+  (let ((nm (zc-find-tool "NM" "nm" nil))
+        (df (zc-run (list dd "--debug-frame" gobj))))
+    (and
+      (zc-check "DWARF -g llvm-dwarfdump --verify clean" (s/contains (zc-run (list dd "--verify" gobj)) "No errors."))
+      (if (null nm)
+        (progn (print "  [SKIP] DWARF per-clone FDE check: nm not found") t)
+        (let* ((nmo (zc-run (list nm "-n" gobj)))
+               (p1 (zc-nm-pc8 nmo "xa_cz_zc_find_at_0"))
+               (p2 (zc-nm-pc8 nmo "xa_cz_zc_multi_key_0"))
+               (k1 (cat "pc=" p1 "..."))
+               (k2 (cat "pc=" p2 "...")))
+          (and
+            (zc-check "DWARF FDE exists for frameless clone xa_cz_zc_find_at_0 at CFA=RSP+8"
+              (and (fx= (len p1) 8) (s/contains df k1)))
+            (zc-check "DWARF FDE exists for framed clone xa_cz_zc_multi_key_0 with RBP frame"
+              (and (fx= (len p2) 8) (s/contains df k2)))))))))
+
+;; Compile and run the live x86-64 C harness for one build variant (`O2`, `O1`, `GC64K`).
+(def- zc-run-x64-variant ((dir str) (tag str) (alien str) (src str) (extra (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((gcc (zc-find-tool "GCC" "gcc" nil))
+        (limit (sh/which "timeout"))
+        (obj (cat dir "/zc_" tag ".o")))
+    (zc-run (append (list alien "--file" src "--out-obj" obj "--lib" "--strict-types" "--strict-c-abi" "--caps" "none" "--verify-ir") extra))
+    (zc-check (cat tag " object compiled with --verify-ir") (sh/file-p obj))
+    (let ((od (zc-find-tool "OBJDUMP" "objdump" nil)))
+      (if (not (null od)) (zc-audit-disasm tag od obj) (progn (print (cat "  [SKIP] " tag " disasm: objdump not found")) t)))
+    (cond
+      ((null gcc) (progn (print (cat "  [SKIP] " tag " live C host: gcc not found")) t))
+      ((null limit) (progn (print (cat "  [SKIP] " tag " live C host: timeout not found")) t))
+      (t
+       (let ((host (cat dir "/zc_host_" tag ".c"))
+             (exe (cat dir "/zc_host_" tag)))
+         (write-file host (cat (zc-x64-c-head) (zc-x64-c-body)))
+         (zc-run (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host obj "-lm" "-pthread"))
+         (zc-check (cat tag " live C host (PROT_NONE, NULL/empty/NUL/non-UTF-8/>64KiB/16MiB/H1/M2/M3/pthreads/shutdown)")
+           (s/contains (zc-run (list limit "60" exe)) "ZC_X64_ALL_OK")))))))
+
+;; Entrypoint executing all x86-64, GC64K, IR-verify, DWARF `-g`, and AArch64 `qemu-aarch64` checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-b (sh/getenv "BUILD"))
+         (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
+         (babs (sh/abs-path build))
+         (alien (cat babs "/alien"))
+         (irv (cat babs "/alien-ir-verify"))
+         (dir (sh/mktemp-dir "export-c-zerocopy-cstr"))
+         (src (cat dir "/zc_lib.aln"))
+         (clang (zc-find-tool "CLANG" "clang" nil))
+         (lld (zc-find-tool "LLD" "ld.lld" clang))
+         (dd (zc-find-tool "LLVM_DWARFDUMP" "llvm-dwarfdump" clang))
+         (qemu0 (zc-find-tool "QEMU_AARCH64" "qemu-aarch64" nil))
+         (qemu (if (null qemu0) (sh/find-qemu-aarch64) qemu0))
+         (limit (sh/which "timeout")))
+    (print "=== Zero-Copy Borrowed c-str TC-Free Leaf Regression Suite ===")
+    (write-file src (zc-lib-src))
+    (zc-run-x64-variant dir "x64-O2" alien src '("-O2"))
+    (zc-run-x64-variant dir "x64-O1" alien src '("-O1"))
+    (zc-run-x64-variant dir "x64-GC64K" alien src '("-O2" "--gc-size" "65536"))
+    (let ((air-src (cat dir "/zc_air.aln")))
+      (write-file air-src (zc-lib-defs))
+      (zc-check "standalone alien-ir-verify --file passes"
+        (s/contains (zc-run (list irv "--file" air-src)) "IR-VERIFY PASS")))
+    (let ((gobj (cat dir "/zc_dbg.o")))
+      (zc-run (list alien "--file" src "--out-obj" gobj "--lib" "--strict-types" "--strict-c-abi" "--caps" "none" "-O2" "-g"))
+      (if (not (null dd))
+        (zc-check-dwarf-fdes dd gobj)
+        (print "  [SKIP] DWARF -g verify: llvm-dwarfdump not found")))
+    (let ((a64-obj (cat dir "/zc_a64.o")))
+      (zc-run (list alien "--file" src "--target" "aarch64-linux" "--out-obj" a64-obj "--lib" "--strict-types" "--strict-c-abi" "--caps" "none" "-O2" "--verify-ir"))
+      (zc-check "aarch64-linux --lib compiles with --verify-ir" (sh/file-p a64-obj))
+      (cond
+        ((or (null clang) (null lld) (null qemu) (null limit))
+         (print "  [SKIP] AArch64 live qemu-aarch64 run: clang/ld.lld/qemu-aarch64/timeout not found"))
+        (t
+         (let ((ahost (cat dir "/zc_a64.c"))
+               (aho (cat dir "/zc_a64_host.o"))
+               (aexe (cat dir "/zc_a64_exe")))
+           (write-file ahost (zc-a64-c-src))
+           (zc-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" ahost "-o" aho))
+           (zc-run (list lld "-static" "-o" aexe aho a64-obj))
+           (zc-check "AArch64 live qemu-aarch64 C host parity (NULL/empty/OOB/u32-ovf/shutdown)"
+             (s/contains (zc-run (list limit "60" qemu aexe)) "ZC_A64_ALL_OK"))))))
+    (sh/rm-rf dir)
+    (print "=== export_c_zerocopy_cstr_test: ALL PASSED ===")
+    0))

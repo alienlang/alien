@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3770,15 +3770,16 @@ fn xa_air_m4b_drop_cw_attr(attrs: Val, acc: Val) -> Val {
     }
 }
 
-/// Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
+/// Strip `"closed-world"` from any function in `fns` not in `allow` so cross-chunk callers keep their legacy ABI.
 // local
-fn xa_air_m4b_rmv_strip_excl(fns: Val, excl: Val, acc: Val) -> Val {
+fn xa_air_m4b_rmv_keep_cw(fns: Val, allow: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
         let fn_ = head(fns);
-        xa_air_m4b_rmv_strip_excl(tail(fns), excl, cons(
-            if excl.contains_key(xa_air_fn_name(fn_)) {
+        xa_air_m4b_rmv_keep_cw(tail(fns), allow, cons(
+            if (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "closed-world"))) &&
+                    (!allow.contains_key(xa_air_fn_name(fn_)))) {
                 xa_air_mk_fn(
                     xa_air_fn_name(fn_),
                     xa_air_fn_params(fn_),
@@ -3799,15 +3800,17 @@ fn xa_air_m4b_rmv_strip_excl(fns: Val, excl: Val, acc: Val) -> Val {
     }
 }
 
-/// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
-pub fn xa_air_m4b_o1_unbox_rmv_fns_excl(fns: Val, data_kinds: Val, excl: Val) -> Val {
-    let fns0 = if (excl.is_none() || (excl.len() == 0)) {
-        fns
-    } else {
-        xa_air_m4b_rmv_strip_excl(fns, excl, None)
-    };
+/// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
+/// When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
+/// workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+pub fn xa_air_m4b_o1_unbox_rmv_fns_allow(fns: Val, data_kinds: Val, allow: Val) -> Val {
+    let fns0 = (if allow.is_none() { fns } else { xa_air_m4b_rmv_keep_cw(fns, allow, None) });
     if (!al_truthy(&(xa_air_m4b_rmv_any_p(fns0)))) {
-        xa_air_w13b_promote_mod(fns0, data_kinds)
+        if allow.is_none() {
+            xa_air_w13b_promote_mod(fns0, data_kinds)
+        } else {
+            fns0
+        }
     } else {
         let cands = xa_air_m4b_rmv_collect_cands(fns0, HashMap::new());
         let fns1 = if (cands.len() == 0) {
@@ -3833,7 +3836,7 @@ pub fn xa_air_m4b_o1_unbox_rmv_fns_excl(fns: Val, data_kinds: Val, excl: Val) ->
 
 /// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
 pub fn xa_air_m4b_o1_unbox_rmv_fns(fns: Val, data_kinds: Val) -> Val {
-    xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, None)
+    xa_air_m4b_o1_unbox_rmv_fns_allow(fns, data_kinds, None)
 }
 
 /// Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
@@ -4206,9 +4209,20 @@ fn xa_air_m4b_top_rmv_excl(top_defs: Val, omap: Val, acc: Val) -> Val {
     }
 }
 
+/// Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
+// local
+fn xa_air_m4b_rmv_allow_set(keys: Val, omap: Val, rmv_excl: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        let w = omap.get(head(keys));
+        xa_air_m4b_rmv_allow_set(tail(keys), omap, rmv_excl, (if (stringp(w) && (!rmv_excl.contains_key(w))) { map_put(acc, w, true) } else { acc }))
+    }
+}
+
 /// Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
 /// and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-/// Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+/// Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
 pub fn xa_air_m4b_o1_par_prep(cmod0: Val, fn_sigs: Val, defs: Val, top_defs: Val, top_fn: Val, pure_clo: Val, nchunks: Val) -> Val {
     let plan0 = xa_air_m4b_o1_inline_plan(cmod0);
     let plan = if (plan0.len() == 0) {
@@ -4253,7 +4267,12 @@ pub fn xa_air_m4b_o1_par_prep(cmod0: Val, fn_sigs: Val, defs: Val, top_defs: Val
     } else {
         xa_air_m4b_top_rmv_excl(top_defs, omap, HashMap::new())
     };
-    let sp = (if (omap.len() == 0) { None } else { xa_air_m4b_split_rmv_defs(defs, omap, None, None) });
+    let rmv_allow = if (omap.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_m4b_rmv_allow_set(map_keys(omap), omap, rmv_excl, HashMap::new())
+    };
+    let sp = (if (rmv_allow.len() == 0) { None } else { xa_air_m4b_split_rmv_defs(defs, omap, None, None) });
     let use_rc = ((!sp.is_none()) && ((!head(sp).is_none()) && (xa_list_len(head(sp)) <= 128)));
     let chunks = if al_truthy(&(use_rc)) {
         {
@@ -4267,7 +4286,7 @@ pub fn xa_air_m4b_o1_par_prep(cmod0: Val, fn_sigs: Val, defs: Val, top_defs: Val
     } else {
         xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks)
     };
-    vec![chunks, use_rc, nth(0, lres), nth(1, lres), nth(2, lres), rmv_excl]
+    vec![chunks, use_rc, nth(0, lres), nth(1, lres), nth(2, lres), rmv_allow]
 }
 
 /// Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
@@ -4275,7 +4294,7 @@ pub fn xa_air_m4b_o1_chunk_opt(hfuncs: Val, o1_ctx: Val, data_kinds: Val) -> Val
     let leaves = nth(0, o1_ctx);
     let micro = nth(1, o1_ctx);
     let rmv_p = nth(3, o1_ctx);
-    let rmv_excl = nth(4, o1_ctx);
+    let rmv_allow = nth(4, o1_ctx);
     let h1 = if (leaves.len() == 0) {
         hfuncs
     } else {
@@ -4311,7 +4330,7 @@ pub fn xa_air_m4b_o1_chunk_opt(hfuncs: Val, o1_ctx: Val, data_kinds: Val) -> Val
         }
     };
     if al_truthy(&(rmv_p)) {
-        xa_air_m4b_o1_unbox_rmv_fns_excl(h1, data_kinds, rmv_excl)
+        xa_air_m4b_o1_unbox_rmv_fns_allow(h1, data_kinds, rmv_allow)
     } else {
         h1
     }

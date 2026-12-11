@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 211 fns, 0 structs | 37 effectful]
+// [Alien pure view (rust) | 219 fns, 0 structs | 38 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2566,32 +2566,34 @@ pub fn xa_air_shake_all_loop(work: Val, funs: Val, vis: Val, remaining: Val) -> 
 }
 
 /// Use a saturated reachable set to retain the original function order without walking every public body.
+/// Delegates reachability scanning to the symbol-cached `!map` BFS helper `xa-air-shake-seed2-u`.
 pub fn xa_air_shake_all_std(mod_: Val) -> Val {
-    let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
-    let pubs = xa_append_fast(
-        xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod_), None),
-        xa_trm_impl_roots(names, None)
-    );
-    let stds = vec![
-        "xa-std-parse-lisp",
-        "xa-std-format-sexp",
-        "xa-std-format-program",
-        "xa-std-sort-keys",
-        "xa-std-f64-parse"
-    ];
-    let tfn = xa_cmod_trace_fn(mod_);
-    let roots = (if ((!tfn.is_none()) && (tfn.len() > 0)) { cons("xa-std-json-str", stds) } else { stds });
-    let seeds = xa_shake_seed_names(roots, funs, HashMap::new(), None);
-    let r1 = xa_shake_seed_names(pubs, funs, head(seeds), tail(seeds));
-    let r2 = xa_ref_scan_loop(xa_cmod_xcmtops(mod_), funs, head(r1), tail(r1));
-    let vis = xa_air_shake_all_loop(tail(r2), funs, head(r2), funs.len());
-    if vis.is_none() {
+    if funs.is_none() {
         mod_
     } else {
-        let kept = xa_shake_filter_ord(names, vis, None);
-        let v = tail(tail(tail(mod_)));
-        xa_cmod_with_v(mod_, map_put(v, 1, kept))
+        let names = xa_cmod_xcmfunord(mod_);
+        let pubs = xa_append_fast(
+            xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod_), None),
+            xa_trm_impl_roots(names, None)
+        );
+        let stds = vec![
+            "xa-std-parse-lisp",
+            "xa-std-format-sexp",
+            "xa-std-format-program",
+            "xa-std-sort-keys",
+            "xa-std-f64-parse"
+        ];
+        let tfn = xa_cmod_trace_fn(mod_);
+        let roots = (if ((!tfn.is_none()) && (tfn.len() > 0)) { cons("xa-std-json-str", stds) } else { stds });
+        let vis = xa_air_shake_seed2_u(roots, pubs, xa_cmod_xcmtops(mod_), funs, HashMap::new(), None, funs.len());
+        if vis.is_none() {
+            mod_
+        } else {
+            let kept = xa_shake_filter_ord(names, vis, None);
+            let v = tail(tail(tail(mod_)));
+            xa_cmod_with_v(mod_, map_put(v, 1, kept))
+        }
     }
 }
 
@@ -2637,21 +2639,15 @@ pub fn xa_air_shake_mod(mod_: Val, force_2: Val, std_roots: Val, keep_all_std_p:
         }
     } else {
         let exps = xa_cmod_xcmexports(mod1);
-        let funs = xa_cmod_xcmfuns(mod1);
-        let r0 = xa_shake_seed_names(std_roots, funs, None, None);
         if (exps.is_none() && force_2.is_none()) {
-            xa_shake_mod_finish(
-                mod1,
-                xa_air_collect_user_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), None),
-                r0
-            )
+            xa_air_shake_finish_u(mod1, xa_air_collect_user_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), None), std_roots)
         } else if exps.is_none() {
             let tt = xa_cmod_typtbl(mod1);
             let st = (if tt.is_none() { None } else { head(tail(tt)) });
             let pubs = xa_air_shake_pub_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), st, None);
-            xa_shake_mod_finish(mod1, pubs, r0)
+            xa_air_shake_finish_u(mod1, pubs, std_roots)
         } else {
-            xa_shake_mod_finish(mod1, exps, r0)
+            xa_air_shake_finish_u(mod1, exps, std_roots)
         }
     }
 }
@@ -2676,6 +2672,7 @@ pub fn xa_air_dropped_user_fns(names: Val, kept: Val, locals: Val, st: Val, acc:
 /// The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 /// results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 /// its error slot `any`, which no effect-annotated function type admits.
+// !caps: !try
 pub fn xa_air_check_dropped_user_fns(mod1u: Val, mod1s: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod1u);
     let kept = xa_cmod_xcmfunord(mod1s);
@@ -2693,8 +2690,18 @@ pub fn xa_air_check_dropped_user_fns(mod1u: Val, mod1s: Val) -> Val {
             let seed = xa_shake_seed_names(dead, funs, None, None);
             let reach = xa_shake_filter_ord(names, xa_shake_bfs_loop(tail(seed), funs, head(seed)), None);
             let v = tail(tail(tail(mod1u)));
-            let _ty = xa_infer_types_mod_opts(xa_cmod_with_v(mod1u, map_put(map_put(v, 1, reach), 4, None)), true, None);
-            true
+            let rmod = xa_cmod_with_v(mod1u, map_put(map_put(v, 1, reach), 4, None));
+            let r = xa_try(
+                (|| {
+                    xa_infer_types_mod_chk_subset(rmod, dead)
+                })
+            );
+            if ((al_at(r, 0) == sym("ok")) && (!(al_at(r, 1)).is_none())) {
+                true
+            } else {
+                let _ty = xa_infer_types_mod_opts(rmod, true, None);
+                true
+            }
         }
     }
 }
@@ -4230,6 +4237,177 @@ pub fn xa_w13_scaffold_selftest() -> Val {
         true
     } else {
         panic!("{}", concat("W13-0 scaffold selftest failed: ", format_sexp(reverse(bad))));
+    }
+}
+
+/// Push every element of `xs` onto `stk` without reversing (order-independent reachability walk).
+// local
+fn xa_air_shake_push_all(xs: Val, stk: Val) -> Val {
+    if pairp(xs) {
+        xa_air_shake_push_all(tail(xs), cons(head(xs), stk))
+    } else {
+        stk
+    }
+}
+
+/// Push `case` clause bodies onto `stk`, skipping datum keys.
+// local
+fn xa_air_shake_push_case(cls: Val, stk: Val) -> Val {
+    if pairp(cls) {
+        let cl = head(cls);
+        xa_air_shake_push_case(tail(cls), (if pairp(cl) { xa_air_shake_push_all(tail(cl), stk) } else { stk }))
+    } else {
+        stk
+    }
+}
+
+/// Push `cond` clause forms onto `stk`.
+// local
+fn xa_air_shake_push_cond(cls: Val, stk: Val) -> Val {
+    if pairp(cls) {
+        let cl = head(cls);
+        xa_air_shake_push_cond(tail(cls), (if pairp(cl) { xa_air_shake_push_all(cl, stk) } else { stk }))
+    } else {
+        stk
+    }
+}
+
+/// Push `let`/`let*` binding RHSs onto `stk` matching `xa-push-mc-rhss`.
+// local
+fn xa_air_shake_push_let_rhss(bnds: Val, stk: Val) -> Val {
+    if pairp(bnds) {
+        let b = head(bnds);
+        xa_air_shake_push_let_rhss(tail(bnds), (if (pairp(b) && pairp(tail(b))) { cons(nth(1, b), stk) } else { stk }))
+    } else {
+        stk
+    }
+}
+
+/// Fast `!map`-backed reachability scanner caching every checked symbol pointer in `seen` so each distinct symbol
+/// undergoes `symbol-to-string` and `funs` lookup at most once across the entire module; tail-calls `xa-air-shake-bfs-u`.
+// local
+// !unique: vis: !map, seen: !map
+fn xa_air_shake_scan_u(stk: Val, work: Val, funs: Val, vis: HashMap<Val, Val>, seen: HashMap<Val, Val>, stop_at: i64) -> Val {
+    if stk.is_none() {
+        xa_air_shake_bfs_u(work, funs, vis, seen, stop_at)
+    } else {
+        let expr = head(stk);
+        let rem = tail(stk);
+        if symbolp(expr) {
+            if (expr.is_none() || seen.contains_key(expr)) {
+                xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+            } else {
+                let nm = symbol_to_string(expr);
+                let ns: HashMap<Val, Val> = map_put(seen, expr, true); // !unique
+                if (al_truthy(&(xa_sb_has_p(nm, funs))) && (!vis.contains_key(nm))) {
+                    xa_air_shake_scan_u(rem, cons(nm, work), funs, map_put(vis, nm, true), ns, stop_at)
+                } else {
+                    xa_air_shake_scan_u(rem, work, funs, vis, ns, stop_at)
+                }
+            }
+        } else if (!pairp(expr)) {
+            xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+        } else {
+            let hd = head(expr);
+            let args = tail(expr);
+            if (!symbolp(hd)) {
+                xa_air_shake_scan_u(xa_air_shake_push_all(expr, rem), work, funs, vis, seen, stop_at)
+            } else if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit"))) {
+                xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+            } else if (al_eq(hd, sym("__xa_ffi_cb")) && pairp(args) && stringp(head(args))) {
+                let nm = head(args);
+                if (al_truthy(&(xa_sb_has_p(nm, funs))) && (!vis.contains_key(nm))) {
+                    xa_air_shake_scan_u(rem, cons(nm, work), funs, map_put(vis, nm, true), seen, stop_at)
+                } else {
+                    xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+                }
+            } else if al_eq(hd, sym("__xa_uniq")) {
+                xa_air_shake_scan_u((if pairp(tail(args)) { cons(nth(1, args), rem) } else { rem }), work, funs, vis, seen, stop_at)
+            } else if al_eq(hd, sym("case")) {
+                xa_air_shake_scan_u(cons(head(args), xa_air_shake_push_case(tail(args), rem)), work, funs, vis, seen, stop_at)
+            } else if (al_eq(hd, sym("let")) || al_eq(hd, sym("let*"))) {
+                xa_air_shake_scan_u(xa_air_shake_push_all(tail(args), xa_air_shake_push_let_rhss(head(args), rem)), work, funs, vis, seen, stop_at)
+            } else if al_eq(hd, sym("mv-let")) {
+                xa_air_shake_scan_u(xa_air_shake_push_all(tail(args), rem), work, funs, vis, seen, stop_at)
+            } else if al_eq(hd, sym("lambda")) {
+                xa_air_shake_scan_u(xa_air_shake_push_all(nth(4, xa_parse_lambda_hdr(args)), rem), work, funs, vis, seen, stop_at)
+            } else if al_eq(hd, sym("cond")) {
+                xa_air_shake_scan_u(xa_air_shake_push_cond(args, rem), work, funs, vis, seen, stop_at)
+            } else {
+                let s1 = xa_air_shake_push_all(args, rem);
+                if (hd.is_none() || seen.contains_key(hd)) {
+                    xa_air_shake_scan_u(s1, work, funs, vis, seen, stop_at)
+                } else {
+                    let nm = symbol_to_string(hd);
+                    let ns: HashMap<Val, Val> = map_put(seen, hd, true); // !unique
+                    if (al_truthy(&(xa_sb_has_p(nm, funs))) && (!vis.contains_key(nm))) {
+                        xa_air_shake_scan_u(s1, cons(nm, work), funs, map_put(vis, nm, true), ns, stop_at)
+                    } else {
+                        xa_air_shake_scan_u(s1, work, funs, vis, ns, stop_at)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`.
+// local
+// !unique: vis: !map
+fn xa_air_shake_seed2_u(names1: Val, names2: Val, tops: Val, funs: Val, vis: HashMap<Val, Val>, work: Val, stop_at: i64) -> Val {
+    if pairp(names1) {
+        let nm = head(names1);
+        if (al_truthy(&(xa_sb_has_p(nm, funs))) && (!vis.contains_key(nm))) {
+            xa_air_shake_seed2_u(tail(names1), names2, tops, funs, map_put(vis, nm, true), cons(nm, work), stop_at)
+        } else {
+            xa_air_shake_seed2_u(tail(names1), names2, tops, funs, vis, work, stop_at)
+        }
+    } else if pairp(names2) {
+        let nm = head(names2);
+        if (al_truthy(&(xa_sb_has_p(nm, funs))) && (!vis.contains_key(nm))) {
+            xa_air_shake_seed2_u(None, tail(names2), tops, funs, map_put(vis, nm, true), cons(nm, work), stop_at)
+        } else {
+            xa_air_shake_seed2_u(None, tail(names2), tops, funs, vis, work, stop_at)
+        }
+    } else {
+        xa_air_shake_scan_u(tops, work, funs, vis, HashMap::new(), stop_at)
+    }
+}
+
+/// BFS reachability closure over `funs` with early stop when all `stop-at` functions are visited (`stop-at > 0`).
+// local
+// !unique: vis: !map, seen: !map
+fn xa_air_shake_bfs_u(work: Val, funs: Val, vis: HashMap<Val, Val>, seen: HashMap<Val, Val>, stop_at: i64) -> Val {
+    if ((stop_at > 0) && (vis.len() == stop_at)) {
+        None
+    } else if work.is_none() {
+        vis
+    } else {
+        let frec = xa_sb_get_val(head(work), funs);
+        if frec.is_none() {
+            xa_air_shake_bfs_u(tail(work), funs, vis, seen, stop_at)
+        } else {
+            xa_air_shake_scan_u(nth(3, frec), tail(work), funs, vis, seen, stop_at)
+        }
+    }
+}
+
+/// Finish AIR tree-shaking from root lists `roots` and `std-roots` using the symbol-cached `!map` BFS scanner.
+// local
+fn xa_air_shake_finish_u(mod_: Val, roots: Val, std_roots: Val) -> Val {
+    let funs = xa_cmod_xcmfuns(mod_);
+    if funs.is_none() {
+        mod_
+    } else {
+        let names = xa_cmod_xcmfunord(mod_);
+        let vis = xa_air_shake_seed2_u(std_roots, roots, xa_cmod_xcmtops(mod_), funs, HashMap::new(), None, funs.len());
+        if vis.is_none() {
+            mod_
+        } else {
+            let kept = xa_shake_filter_ord(names, vis, None);
+            let v = tail(tail(tail(mod_)));
+            xa_cmod_with_v(mod_, map_put(v, 1, kept))
+        }
     }
 }
 

@@ -1007,6 +1007,8 @@ def xac_daemon_dropped_flag(opts: XacOpts, mode: str) -> Any:
             return "--profile-json"
         else:
             return "--profile"
+    elif al_truthy(opts.get("opt-size")):
+        return "-Os"
     elif al_truthy(opts.get("o2")):
         return "-O2"
     elif al_truthy(xac_non_x64_target_p(opts)):

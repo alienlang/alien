@@ -645,10 +645,14 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                 if (rt_name == "rt_f64_unbox") {
                     true
                 } else {
-                    if (rt_name == "rt_f64_both") {
+                    if (rt_name == "rt_f64_from_i64_u") {
                         true
                     } else {
-                        (if (rt_name == "rt_fatal_str") { true } else { xa_be_x64_ffi_nogc_p(rt_name) })
+                        if (rt_name == "rt_f64_both") {
+                            true
+                        } else {
+                            (if (rt_name == "rt_fatal_str") { true } else { xa_be_x64_ffi_nogc_p(rt_name) })
+                        }
                     }
                 }
             }
@@ -779,6 +783,7 @@ pub fn xa_be_x64_rt_fixed_arity_b_lo(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_f64_vecp") ||
                 (rt_name == "rt_b_f32_vecp") ||
                 (rt_name == "rt_b_f64") ||
+                (rt_name == "rt_b_f64_i64") ||
                 (rt_name == "rt_b_f64_to_int") ||
                 (rt_name == "rt_b_f64_to_str") ||
                 (rt_name == "rt_b_f64_sqrt") ||
@@ -1151,6 +1156,7 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
             if (rt_name == "rt_ffi_state_get") {
                 0
             } else if ((rt_name == "rt_f64_unbox") ||
+                (rt_name == "rt_f64_from_i64_u") ||
                 (rt_name == "rt_f64_box") ||
                 (rt_name == "rt_f64_box_slow") ||
                 (rt_name == "rt_f64_to_str_raw") ||
@@ -1168,6 +1174,7 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 1
             } else if ((rt_name == "rt_ffi_free_buf") ||
                 (rt_name == "rt_ffi_zeroize") ||
+                (rt_name == "rt_ffi_cbytes_to_val") ||
                 (rt_name == "rt_ffi_handle_set") ||
                 (rt_name == "rt_ffi_handle_put")) {
                 2

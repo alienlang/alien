@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 117 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 118 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -2890,6 +2890,72 @@ xa_be_wasm_push_alu(Ins, Op64, Op32, Fx, Mc, Acc) ->
                 end
             end
         end
+    end.
+
+%% Match a single 16-byte `v.load`/`v.store` whose offset is affine in `iv-nm` (`(l.add iv k)`), recording its
+%% instruction key in `nth 5` (`skip`) so `xa-be-wasm-emit-vmem` emits an unchecked `v128.load`/`v128.store`.
+xa_be_wasm_lh_match_v128(Ins, Ii, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, Cands) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Args = xa_air_inst_args(Ins),
+    V128Ok = case (Op =:= "v.load") of
+        true ->
+            case al_pairp(xa_air_inst_dsts(Ins)) of
+                true ->
+                    xa_be_wasm_v128_ty_p(xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins))));
+                false -> nil
+            end;
+        false ->
+            case (xa_list_len(Args) >= 4) of
+                true ->
+                    xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(3, Args), Valtbl));
+                false -> nil
+            end
+    end,
+    case ((not al_truthy(V128Ok)) orelse (xa_list_len(Args) < 3)) of
+        true -> nil;
+        false ->
+            Bop = al_nth(1, Args),
+            Oop = al_nth(2, Args),
+            case (not ((xa_air_v_op_tag(Bop) =:= var) andalso (xa_air_v_op_tag(Oop) =:= var))) of
+                true -> nil;
+                false ->
+                    Bsym = xa_air_v_op_arg1(Bop),
+                    Bnm = al_str(Bsym),
+                    Onm = al_str(xa_air_v_op_arg1(Oop)),
+                    M0 = xa_be_wasm_lh_match_idx(Onm, 1, 0, IvNm, Aff, Sar3),
+                    case ((not (M0 =:= nil orelse M0 =:= [])) andalso
+                        al_truthy(xa_be_wasm_lh_inv_p(Bnm, Defs, Hpm, InvMap))) of
+                        true ->
+                            Sh = al_car(M0),
+                            K = al_cdr(M0),
+                            E = (K + 16),
+                            Key = al_wrap((al_wrap((Bi * 4294967296)) + Ii)),
+                            Ck = (Bnm ++ (bytes_byte(0) ++ ("1:" ++ al_str(Sh)))),
+                            Prev = maps:get(Ck, Cands, nil),
+                            Ent = case (Prev =:= nil orelse Prev =:= []) of
+                                true -> [Bsym, 1, Sh, K, E, [Key], IsBody, nil];
+                                false ->
+                                    [
+                                        Bsym,
+                                        1,
+                                        Sh,
+                                        case (K < al_nth(3, Prev)) of
+                                            true -> K;
+                                            false -> al_nth(3, Prev)
+                                        end,
+                                        case (E > al_nth(4, Prev)) of
+                                            true -> E;
+                                            false -> al_nth(4, Prev)
+                                        end,
+                                        al_cons(Key, al_nth(5, Prev)),
+                                        case al_nth(6, Prev) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsBody end,
+                                        al_nth(7, Prev)
+                                    ]
+                            end,
+                            al_put(Cands, Ck, Ent);
+                        false -> nil
+                    end
+            end
     end.
 
 %% Alien semantics helpers

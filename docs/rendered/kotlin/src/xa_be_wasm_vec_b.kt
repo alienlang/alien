@@ -5483,7 +5483,15 @@ private fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: An
             val eps = if (nb > 0L) xaAirBlkParams(xaAirVBlkAt(blks, 0L)) else null
             val sp = xaBeWasmSeedParams(fps, eps, 0L, emptyMap(), emptyMap())
             val al = xaBeWasmAssignLocals(blks, 0L, nb, sp.first, sp.second, np, null)
-            val ntemp = if (xaBeWasmHasV128LocalP(nth(3L, al)) != null || xaBeWasmFnHasSdotP(blks, 0L, nb) != null) 16L else 14L
+            val ntemp = run {
+                if (xaBeWasmHasV128LocalP(nth(3L, al)) != null ||
+                    xaBeWasmFnHasSdotP(blks, 0L, nb) != null ||
+                    xaBeWasmFnHasF64LoadxP(blks, 0L, nb) != null) {
+                    21L
+                } else {
+                    17L
+                }
+            }
             xaBeWasmNativeReserve(np + (ntemp + xaListLen(nth(3L, al))))
         }
     }

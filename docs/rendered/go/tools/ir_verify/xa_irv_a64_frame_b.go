@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -184,6 +184,7 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alValues(xs ...any) []any { return xs }
 func alNarrow[T any](x any) T {
 	var zero T
@@ -3748,6 +3749,2421 @@ func xavA64CallSaPack(ins []any, st []any, ctx []any) int64 {
 				x1Hi := func() any { if ((!(x1GenOnly == 0)) && ((alAt(sv, 0) & 4398046511104) == 0)) { return 4398046511104 }; return 0 }()
 				return (x0Hi | (x1Hi | (x1GenOnly | (fpKeep | (xavA64SaEvalSum(sv, in10) & 1152914907537080319)))))
 			}
+		}
+	}
+}
+
+// Build an AArch64 R1-R4 GC-root abstract state vector (16 slots):
+//   5: nfx (non-fixnum tagged mask), 12: cmp-fx-m (bitmask of GPRs proven fixnum on eq/cbz),
+//   14: pfix (proven-fixnum mask: (w & 7) == 0), 15: orr-m (map rd -> bitmask of orr-r inputs for combined tag checks).
+// local
+func xavA64GcMk(sp int64, fr bool, fp int64, hn int64, rr int64, nfx int64, am int64, vn int64, sl XaiIntIntMap, cs XaiIntIntMap, cd int64, csl XaiIntIntMap, cfxm int64, cinv int64, pfix int64, orrm XaiIntIntMap) []any {
+	return []any{sp, fr, fp, hn, rr, nfx, am, vn, sl, cs, cd, csl, cfxm, cinv, pfix, orrm}
+}
+
+// True when AIR parameter fact list `fs` carries the verified `fix` fact.
+// local
+func xavA64GcFactsFixP(fs any) bool {
+	if (!pairp(fs)) {
+		return nil
+	} else if alEqual(xavAirId(alHead(fs)), "fix") {
+		return true
+	} else {
+		return xavA64GcFactsFixP(alTail(fs))
+	}
+}
+
+// Compute `(values gpr-pfix extra-pfix)` bitmasks from verified AIR-L parameter list `ps` (`(name ty [facts])`):
+// `gpr-pfix` bits `0..7` cover `x0..x7`, `extra-pfix` bit `k` covers TC extra-arg `k` at `[x28 + 512 + 8*k]`.
+// local
+func xavA64GcAirPfixLoop(ps any, g int64, gm int64, em int64) (int64, int64) {
+	if (!pairp(ps)) {
+		return gm, em
+	} else {
+		p := alHead(ps)
+		ty := func() any { if (pairp(p) && pairp(alTail(p))) { return nth(1, p) }; return nil }()
+		isFp := alOr(xavT2RepFpP(ty), func() any { return xavT2RepSimdP(ty) })
+		fs := func() any { if (pairp(p) && (xavListLen(p) >= 3)) { return nth(2, p) }; return nil }()
+		isVal := alEqual(xavAirId(ty), "val")
+		isFx := alAnd(isVal, func() any { return xavA64GcFactsFixP(fs) })
+		if alTruthy(isFp) {
+			return xavA64GcAirPfixLoop(alTail(ps), g, gm, em)
+		} else {
+			ngm := func() any { if (alTruthy(isFx) && (g < 8)) { return (gm | xavBit(g)) }; return gm }()
+			nem := func() any { if (alTruthy(isFx) && (g >= 8) && (g < 60)) { return (em | xavBit(alWrap((g - 8)))) }; return em }()
+			return xavA64GcAirPfixLoop(alTail(ps), alWrap((g + 1)), ngm, nem)
+		}
+	}
+}
+
+// Collect MIR labels of sibling functions whose verified AIR-L calls carry `(facts fix)` (already checked by AIR verifier).
+// local
+func xavA64GcScanFixcallsInsts(insts any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(insts)) {
+		return acc
+	} else {
+		it := alHead(insts)
+		acc1 := func() any {
+			if (pairp(it) && alEqual(xavAirId(alHead(it)), "=") && (xavListLen(it) >= 4)) {
+				rhs := nth(2, it)
+				rop := func() any { if pairp(rhs) { return xavAirId(alHead(rhs)) }; return "" }()
+				callee := func() any {
+					if ((alEqual(rop, "call") || alEqual(rop, "call.u")) &&
+						pairp(alTail(rhs)) &&
+						pairp(nth(1, rhs)) &&
+						alEqual(xavAirId(alHead(nth(1, rhs))), "sym")) {
+						return xavAirId(nth(1, nth(1, rhs)))
+					} else {
+						return nil
+					}
+				}()
+				if (stringp(callee) && alTruthy(xavA64GcInstHasFixFactP(alTail(alTail(alTail(it)))))) {
+					return alPut(acc, callee, true)
+				} else {
+					return acc
+				}
+			} else {
+				return acc
+			}
+		}()
+		return xavA64GcScanFixcallsInsts(alTail(insts), acc1)
+	}
+}
+
+// True when trailing clauses of an AIR `(= ...)` form include `(facts ... fix ...)`.
+// local
+func xavA64GcInstHasFixFactP(clauses any) bool {
+	if (!pairp(clauses)) {
+		return nil
+	} else if (pairp(alHead(clauses)) &&
+		alEqual(xavAirId(alHead(alHead(clauses))), "facts") &&
+		alTruthy(xavA64GcFactsFixP(alTail(alHead(clauses))))) {
+		return true
+	} else {
+		return xavA64GcInstHasFixFactP(alTail(clauses))
+	}
+}
+
+// Scan all blocks of AIR-L functions `afns` for verified `(facts fix)` direct call targets.
+// local
+func xavA64GcScanFixcallsBlks(blks any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(blks)) {
+		return acc
+	} else {
+		b := alHead(blks)
+		return xavA64GcScanFixcallsBlks(
+			alTail(blks),
+			func() any { if (pairp(b) && alEqual(xavAirId(alHead(b)), "block") && (xavListLen(b) >= 4)) { return xavA64GcScanFixcallsInsts(alTail(alTail(alTail(b))), acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect local SSA names in `afn` proven to be tagged fixnums (`(fix)` params, `h.const (i ...)`, `l.fix.word`, `(facts ... fix)`).
+// local
+func xavA64GcFnFixVarsParams(ps any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(ps)) {
+		return acc
+	} else {
+		p := alHead(ps)
+		nm := func() any { if pairp(p) { return xavAirId(alHead(p)) }; return nil }()
+		fs := func() any { if (pairp(p) && (xavListLen(p) >= 3)) { return nth(2, p) }; return nil }()
+		return xavA64GcFnFixVarsParams(
+			alTail(ps),
+			func() any { if (stringp(nm) && alTruthy(xavA64GcFactsFixP(fs))) { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+// Scan instructions of one block to add proven-fixnum SSA destinations into `acc`.
+// local
+func xavA64GcFnFixVarsInsts(insts any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(insts)) {
+		return acc
+	} else {
+		it := alHead(insts)
+		acc1 := func() any {
+			if (pairp(it) && alEqual(xavAirId(alHead(it)), "=") && (xavListLen(it) >= 3)) {
+				dst := nth(1, it)
+				dnm := func() any { if (pairp(dst) && (!pairp(alHead(dst)))) { return xavAirId(alHead(dst)) }; return nil }()
+				rhs := nth(2, it)
+				rop := func() any { if pairp(rhs) { return xavAirId(alHead(rhs)) }; return "" }()
+				isFx := alOr(
+					alEqual(rop, "l.fix.word"),
+					func() any {
+						return alOr(
+							(alEqual(rop, "h.const") &&
+								pairp(alTail(rhs)) &&
+								pairp(nth(1, rhs)) &&
+								alEqual(xavAirId(alHead(nth(1, rhs))), "i")),
+							func() any {
+								return xavA64GcInstHasFixFactP(alTail(alTail(alTail(it))))
+							},
+						)
+					},
+				)
+				if (stringp(dnm) && alTruthy(isFx)) {
+					return alPut(acc, dnm, true)
+				} else {
+					return acc
+				}
+			} else {
+				return acc
+			}
+		}()
+		return xavA64GcFnFixVarsInsts(alTail(insts), acc1)
+	}
+}
+
+// Scan all blocks of `afn` for proven-fixnum SSA names (block params + instructions).
+// local
+func xavA64GcFnFixVarsBlks(blks any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(blks)) {
+		return acc
+	} else {
+		b := alHead(blks)
+		if (pairp(b) && alEqual(xavAirId(alHead(b)), "block") && (xavListLen(b) >= 4)) {
+			a1 := xavA64GcFnFixVarsParams(nth(2, b), acc)
+			return xavA64GcFnFixVarsBlks(alTail(blks), xavA64GcFnFixVarsInsts(alTail(alTail(alTail(b))), a1))
+		} else {
+			return xavA64GcFnFixVarsBlks(alTail(blks), acc)
+		}
+	}
+}
+
+// Return the last element of non-empty list `xs`, or nil.
+// local
+func xavA64GcLastElem(xs any) any {
+	if (!pairp(xs)) {
+		return nil
+	} else if (alTail(xs) == nil) {
+		return alHead(xs)
+	} else {
+		return xavA64GcLastElem(alTail(xs))
+	}
+}
+
+// True when every `ret` in `blks` returns a single proven-fixnum in `fvars` and every `tailcall` stays in `cand`.
+// local
+func xavA64GcFnRetsFixBlksP(blks any, fvars XaiStrSet, cand XaiStrSet) bool {
+	if (!pairp(blks)) {
+		return true
+	} else {
+		b := alHead(blks)
+		if (!(pairp(b) && alEqual(xavAirId(alHead(b)), "block") && (xavListLen(b) >= 4))) {
+			return xavA64GcFnRetsFixBlksP(alTail(blks), fvars, cand)
+		} else {
+			tm := xavA64GcLastElem(alTail(alTail(alTail(b))))
+			top := func() any { if pairp(tm) { return xavAirId(alHead(tm)) }; return "" }()
+			if (alEqual(top, "ret") || alEqual(top, "ret.u")) {
+				if ((xavListLen(tm) == 2) &&
+					alTruthy(func() any {
+						arg := nth(1, tm)
+						return alOr(
+							(pairp(arg) && alEqual(xavAirId(alHead(arg)), "i")),
+							func() any {
+								return func() any {
+									vn := xavAirId(arg)
+									return (stringp(vn) && alHas(fvars, vn))
+								}()
+							},
+						)
+					}())) {
+					return xavA64GcFnRetsFixBlksP(alTail(blks), fvars, cand)
+				} else {
+					panic("non-exhaustive")
+				}
+			} else if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) {
+				tc := func() any { if (pairp(alTail(tm)) && pairp(nth(1, tm)) && alEqual(xavAirId(alHead(nth(1, tm))), "sym")) { return xavAirId(nth(1, nth(1, tm))) }; return "" }()
+				if alHas(cand, tc) {
+					return xavA64GcFnRetsFixBlksP(alTail(blks), fvars, cand)
+				} else {
+					panic("non-exhaustive")
+				}
+			} else if (alEqual(top, "tailcall.rt") || alEqual(top, "tailcall.clo")) {
+				return nil
+			} else {
+				return xavA64GcFnRetsFixBlksP(alTail(blks), fvars, cand)
+			}
+		}
+	}
+}
+
+// Collect all AIR-L function names in `afns` as the initial optimistic set for greatest-fixpoint fixnum-return proof.
+// local
+func xavA64GcAirFnNames(afns any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(afns)) {
+		return acc
+	} else {
+		f := alHead(afns)
+		fnm := func() any { if (pairp(f) && pairp(alTail(f))) { return xavAirId(nth(1, f)) }; return nil }()
+		return xavA64GcAirFnNames(
+			alTail(afns),
+			func() any { if stringp(fnm) { return alPut(acc, fnm, true) }; return acc }(),
+		)
+	}
+}
+
+// One greatest-fixpoint pruning pass over `afns`, dropping any function whose `ret`/`tailcall` escapes `cand`.
+// local
+func xavA64GcGfpFixretPass(afns any, cand XaiStrSet, acc XaiStrSet) XaiStrSet {
+	if (!pairp(afns)) {
+		return acc
+	} else {
+		f := alHead(afns)
+		if (pairp(f) && (xavListLen(f) >= 5)) {
+			fnm := xavAirId(nth(1, f))
+			blks := alTail(alTail(alTail(alTail(f))))
+			if (stringp(fnm) && alHas(cand, fnm)) {
+				fvars := xavA64GcFnFixVarsBlks(blks, xavA64GcFnFixVarsParams(nth(2, f), map[any]any{}))
+				return xavA64GcGfpFixretPass(
+					alTail(afns),
+					cand,
+					func() any { if alTruthy(xavA64GcFnRetsFixBlksP(blks, fvars, cand)) { return alPut(acc, fnm, true) }; return acc }(),
+				)
+			} else {
+				return xavA64GcGfpFixretPass(alTail(afns), cand, acc)
+			}
+		} else {
+			return xavA64GcGfpFixretPass(alTail(afns), cand, acc)
+		}
+	}
+}
+
+// Iterate greatest-fixpoint pruning to convergence (closing mutual tailcall cycles like scan16 -> scan4 -> scan-scalar -> scan16).
+// local
+func xavA64GcGfpFixretLoop(afns any, cand XaiStrSet, rem int64) XaiStrSet {
+	if ((rem <= 0) || (alLen(cand) == 0)) {
+		if (rem <= 0) {
+			return map[any]any{}
+		} else {
+			return cand
+		}
+	} else {
+		nxt := xavA64GcGfpFixretPass(afns, cand, map[any]any{})
+		if (alLen(nxt) == alLen(cand)) {
+			return nxt
+		} else {
+			return xavA64GcGfpFixretLoop(afns, nxt, alWrap((rem - 1)))
+		}
+	}
+}
+
+// Collect verified `(facts fix)` direct call targets across `afns`.
+// local
+func xavA64GcScanFixcallsFns(afns any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(afns)) {
+		return acc
+	} else {
+		f := alHead(afns)
+		return xavA64GcScanFixcallsFns(
+			alTail(afns),
+			func() any { if (pairp(f) && (xavListLen(f) >= 5)) { return xavA64GcScanFixcallsBlks(alTail(alTail(alTail(alTail(f)))), acc) }; return acc }(),
+		)
+	}
+}
+
+// Map verified AIR-L fixnum-returning function names in `air-fix` onto MIR labels of `fents`.
+// local
+func xavA64GcMapFixretMir(fents []any, airFix XaiStrSet, acc XaiStrSet) XaiStrSet {
+	if (fents == nil) {
+		return acc
+	} else {
+		fe := alHead(fents)
+		mnm := func() any { if (pairp(fe) && stringp(nth(0, fe))) { return nth(0, fe) }; return nil }()
+		ev := func() any { if (pairp(fe) && (xavListLen(fe) >= 7)) { return nth(6, fe) }; return nil }()
+		anm := func() any { if (pairp(ev) && alEq(alHead(ev), alSym("ev"))) { return xavT2FindAirFnTag(ev) }; return nil }()
+		hit := ((stringp(anm) && alHas(airFix, anm)) || (stringp(mnm) && alHas(airFix, mnm)))
+		return xavA64GcMapFixretMir(
+			alTail(fents),
+			airFix,
+			func() any { if (alTruthy(hit) && stringp(mnm)) { return alPut(acc, mnm, true) }; return acc }(),
+		)
+	}
+}
+
+// Build set of MIR labels in `mir-fns` proven to return fixnums in verified AIR-L module `lmod`.
+// local
+func xavA64GcLocalFixret(mirFns []any, lmod any) XaiStrSet {
+	if (!pairp(lmod)) {
+		return map[any]any{}
+	} else {
+		afns := xavT2LmodFuncs(lmod)
+		c0 := xavA64GcAirFnNames(afns, map[any]any{})
+		gfp := xavA64GcGfpFixretLoop(afns, c0, alWrap((alLen(c0) + 2)))
+		af := xavA64GcScanFixcallsFns(afns, gfp)
+		if (alLen(af) == 0) {
+			return map[any]any{}
+		} else {
+			return xavA64GcMapFixretMir(mirFns, af, map[any]any{})
+		}
+	}
+}
+
+// Compute `(values gpr-pfix extra-pfix)` for `fent` from verified AIR-L module `lmod` (`0, 0` without AIR-L).
+// local
+func xavA64GcEntryPfix(fent []any, lmod any) (int64, int64) {
+	if (!pairp(lmod)) {
+		return 0, 0
+	} else {
+		ev := func() any { if (xavListLen(fent) >= 7) { return nth(6, fent) }; return nil }()
+		anm := func() any { if (pairp(ev) && alEq(alHead(ev), alSym("ev"))) { return xavT2FindAirFnTag(ev) }; return nil }()
+		afn := func() any {
+			if stringp(anm) {
+				return xavT2FindAirFn(lmod, anm)
+			} else if stringp(nth(0, fent)) {
+				return xavT2FindAirFn(lmod, nth(0, fent))
+			} else {
+				return nil
+			}
+		}()
+		if (pairp(afn) && (xavListLen(afn) >= 3)) {
+			return xavA64GcAirPfixLoop(nth(2, afn), 0, 0, 0)
+		} else {
+			return 0, 0
+		}
+	}
+}
+
+// Initial entry state: x0..x7 (params), x9 (env, nfx), x19..x22 (caller GC roots) are tagged; all other GPRs raw.
+// `cinv` encodes tag-test provenance: `-2` none, `-1` NZCV flags (`tst-bm`/`cmp-i 0`), `0..30` GPR holding `(rn & 7)`.
+// `epfix` carries verified AIR-L `(fix)` parameter facts for `x0..x7`; `expfix` is stored in `orrm` key `128`.
+// local
+func xavA64GcEntrySt(epfix int64, expfix int64) []any {
+	return xavA64GcMk(
+		0,
+		nil,
+		0,
+		-1,
+		2139618560,
+		xavBit(9),
+		xavBit(27),
+		0,
+		map[any]any{},
+		map[any]any{},
+		0,
+		map[any]any{},
+		0,
+		-2,
+		epfix,
+		func() any { if (expfix == 0) { return map[any]any{} }; return alPut(map[any]any{}, 128, expfix) }(),
+	)
+}
+
+// True when GPR `r` (0..31) is proven fixnum (`(w & 7) == 0`) in `pfix` (`xzr` 31 is 0 = fixnum).
+// local
+func xavA64GcRegPfixP(r int64, pfix int64) bool {
+	return ((r == 31) || ((r >= 0) && (r < 31) && (!((pfix & xavBit(r)) == 0))))
+}
+
+// True when GPR `r` (0..31) is tagged (GC-safe) in `r-raw` (`xzr` 31 is 0 = fixnum).
+// local
+func xavA64GcRegTagP(r int64, rr int64) bool {
+	return ((r == 31) || ((r >= 0) && (r < 31) && ((rr & xavBit(r)) == 0)))
+}
+
+// True when GPR `r` (0..31) is marked non-fixnum (`nil`/pointer) in `nfx`.
+// local
+func xavA64GcRegNfxP(r int64, nfx int64) bool {
+	return ((r >= 0) && (r < 31) && (!((nfx & xavBit(r)) == 0)))
+}
+
+// True when GPR `r` (0..31) is a fixnum-eligible tagged register (tagged and not marked `nfx`).
+// local
+func xavA64GcRegFxcandP(r int64, rr int64, nfx int64) bool {
+	return (alTruthy(xavA64GcRegTagP(r, rr)) && (!(alTruthy(xavA64GcRegNfxP(r, nfx)))))
+}
+
+// Set or clear bit `r` (0..30) in bitmask `m`.
+// local
+func xavA64GcBset(m int64, r int64, on bool) int64 {
+	if ((r < 0) || (r >= 31)) {
+		return m
+	} else if alTruthy(on) {
+		return (m | xavBit(r))
+	} else {
+		return (m & (xavBit(r) ^ -1))
+	}
+}
+
+// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+// local
+func xavA64GcConstTagP(v int64) bool {
+	tg := (v & 7)
+	return ((tg == 0) || (v == 3) || (v == 7))
+}
+
+// True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
+// local
+func xavA64GcAndbmFixP(immr int64, imms int64) bool {
+	return ((immr >= 1) && (immr <= 61) && (imms >= 0) && (imms < immr))
+}
+
+// True when `(ubfm rd rn immr imms)` is a left shift by `k >= 3` (`imms == immr - 1`, `immr <= 61`).
+// local
+func xavA64GcUbfmFixP(immr int64, imms int64) bool {
+	return ((immr >= 1) && (immr <= 61) && (imms == alWrap((immr - 1))))
+}
+
+// True when `ins` is any AArch64 store instruction recognized by `xav-a64-store-span`.
+// local
+func xavA64GcStoreP(ins []any) bool {
+	isSt, _, _, _ := xavA64StoreSpan(ins)
+	return isSt
+}
+
+// True when `tgt` is a local user function proven non-allocating or a strict-noalloc/trap runtime label.
+// local
+func xavA64GcNogcCallP(tgt any, strictNoalloc XaiStrSet, localNogc XaiStrSet) bool {
+	return (stringp(tgt) &&
+		(alTruthy(xavA64TrapLblP(tgt)) || alHas(strictNoalloc, tgt) || alHas(localNogc, tgt)))
+}
+
+// Scan instructions `i..n-1` of one AArch64 function for GC-capable call targets: returns `(values gc-p callees)`.
+// local
+func xavA64GcScanNogc(imap []any, i int64, n int64, known XaiStrSet, sn XaiStrSet, gc bool, cs []any) (bool, []any) {
+	if (alTruthy(gc) || (i >= n)) {
+		return gc, cs
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if alEq(op, alSym("blr")) {
+			return true, cs
+		} else if alEq(op, alSym("bl")) {
+			tgt := xavI1(ins)
+			if (!stringp(tgt)) {
+				return true, cs
+			} else if (alTruthy(xavA64TrapLblP(tgt)) || alHas(sn, tgt)) {
+				return xavA64GcScanNogc(imap, alWrap((i + 1)), n, known, sn, gc, cs)
+			} else if alHas(known, tgt) {
+				return xavA64GcScanNogc(imap, alWrap((i + 1)), n, known, sn, gc, alCons(tgt, cs))
+			} else {
+				return true, cs
+			}
+		} else if (alEq(op, alSym("b")) && stringp(xavI1(ins)) && alHas(known, xavI1(ins))) {
+			return xavA64GcScanNogc(imap, alWrap((i + 1)), n, known, sn, gc, alCons(xavI1(ins), cs))
+		} else {
+			return xavA64GcScanNogc(imap, alWrap((i + 1)), n, known, sn, gc, cs)
+		}
+	}
+}
+
+// Collect known function name set from AArch64 `mir-fns`.
+// local
+func xavA64GcKnownSet(fents []any, acc XaiStrSet) XaiStrSet {
+	if (fents == nil) {
+		return acc
+	} else {
+		fe := alHead(fents)
+		return xavA64GcKnownSet(
+			alTail(fents),
+			func() any { if (pairp(fe) && stringp(nth(0, fe))) { return alPut(acc, nth(0, fe), true) }; return acc }(),
+		)
+	}
+}
+
+// Record reverse call edge `callee -> caller` for each callee in `cs`.
+// local
+func xavA64GcRevAdd(cs []any, caller string, rev map[any]any) map[any]any {
+	if (cs == nil) {
+		return rev
+	} else {
+		return xavA64GcRevAdd(
+			alTail(cs),
+			caller,
+			alPut(rev, alHead(cs), alCons(caller, alMapGetOr(rev, alHead(cs), nil))),
+		)
+	}
+}
+
+// Seed GC-capable function worklist and reverse call graph over `mir-fns`.
+// local
+func xavA64GcSeedNogc(fents []any, cfgm map[any]any, known XaiStrSet, sn XaiStrSet, wl []any, rev map[any]any) ([]any, map[any]any) {
+	if (fents == nil) {
+		return wl, rev
+	} else {
+		fe := alHead(fents)
+		nm := func() any { if (pairp(fe) && stringp(nth(0, fe))) { return nth(0, fe) }; return "" }()
+		if alEqual(nm, "") {
+			return xavA64GcSeedNogc(alTail(fents), cfgm, known, sn, wl, rev)
+		} else {
+			c := alMapGetOr(cfgm, nm, nil)
+			imap := func() any { if pairp(c) { return nth(0, c) }; return alApply(vec, nth(4, fe)) }()
+			gc, cs := xavA64GcScanNogc(imap, 0, alLen(imap), known, sn, nil, nil)
+			return xavA64GcSeedNogc(
+				alTail(fents),
+				cfgm,
+				known,
+				sn,
+				func() any { if alTruthy(gc) { return alCons(nm, wl) }; return wl }(),
+				xavA64GcRevAdd(cs, nm, rev),
+			)
+		}
+	}
+}
+
+// Backward BFS closing GC-capable functions over `rev`.
+// local
+func xavA64GcClose(wl []any, rev map[any]any, gcs XaiStrSet) XaiStrSet {
+	if (wl == nil) {
+		return gcs
+	} else if alHas(gcs, alHead(wl)) {
+		return xavA64GcClose(alTail(wl), rev, gcs)
+	} else {
+		return xavA64GcClose(
+			append(alMapGetOr(rev, alHead(wl), nil), alTail(wl)),
+			rev,
+			alPut(gcs, alHead(wl), true),
+		)
+	}
+}
+
+// Compute complement of `gcs` over `known` (all proven local `nogc` sibling functions).
+// local
+func xavA64GcComp(ks []any, gcs XaiStrSet, acc XaiStrSet) XaiStrSet {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xavA64GcComp(
+			alTail(ks),
+			gcs,
+			func() any { if alHas(gcs, alHead(ks)) { return acc }; return alPut(acc, alHead(ks), true) }(),
+		)
+	}
+}
+
+// Inter-procedural local `nogc` function set over `mir-fns`.
+// local
+func xavA64GcLocalNogc(fents []any, cfgm map[any]any, sn XaiStrSet) XaiStrSet {
+	known := xavA64GcKnownSet(fents, map[any]any{})
+	wl, rev := xavA64GcSeedNogc(fents, cfgm, known, sn, nil, map[any]any{})
+	return xavA64GcComp(mapKeys(known), xavA64GcClose(wl, rev, map[any]any{}), map[any]any{})
+}
+
+// Initialize uninitialized counted GC slots `[-8*(hn+1), -16]` to `0` (`uninit`) where not yet present in `sl`.
+// local
+func xavA64GcInitSlots(w int64, lo int64, sl XaiIntIntMap) XaiIntIntMap {
+	if (w < lo) {
+		return sl
+	} else {
+		return xavA64GcInitSlots(
+			alWrap((w - 8)),
+			lo,
+			func() any { if alHas(sl, w) { return sl }; return alPut(sl, w, 0) }(),
+		)
+	}
+}
+
+// Set 8-byte slots covering `[lo, hi)` to kind `k` in `sl`.
+// local
+func xavA64GcSetSpan(w int64, hi int64, k int64, sl XaiIntIntMap) XaiIntIntMap {
+	if (w >= hi) {
+		return sl
+	} else {
+		return xavA64GcSetSpan(alWrap((w + 8)), hi, k, alPut(sl, w, k))
+	}
+}
+
+// Check whether every counted GC slot in `[-8*(hn+1), -16]` holds `1` (`tagged`) or `3` (`pfix`), returning bad offset or `0`.
+// local
+func xavA64GcBadSlot(w int64, lo int64, sl XaiIntIntMap) int64 {
+	if (w < lo) {
+		return 0
+	} else if alTruthy(func() any {
+		k := alMapGetOr(sl, w, 0)
+		return ((!(k == 1)) && (!(k == 3)))
+	}()) {
+		return w
+	} else {
+		return xavA64GcBadSlot(alWrap((w - 8)), lo, sl)
+	}
+}
+
+// Check R4 callee-saved root save rule for `x19..x22`: returns bad reg `19..22` or `-1`.
+// local
+func xavA64GcBadCsroot(r int64, cd int64, csl XaiIntIntMap, lo int64) int64 {
+	if (r > 22) {
+		return -1
+	} else if ((cd & xavBit(alWrap((r - 19)))) == 0) {
+		return xavA64GcBadCsroot(alWrap((r + 1)), cd, csl, lo)
+	} else {
+		w := alMapGetOr(csl, r, 0)
+		if ((w <= -16) && (w >= lo) && ((w & 7) == 0)) {
+			return xavA64GcBadCsroot(alWrap((r + 1)), cd, csl, lo)
+		} else {
+			return r
+		}
+	}
+}
+
+// Check R1 callee-saved GC root regs `x19..x22` are tagged (not raw): returns bad reg `19..22` or `-1`.
+// local
+func xavA64GcBadRootreg(r int64, rr int64) int64 {
+	if (r > 22) {
+		return -1
+	} else if (!((rr & xavBit(r)) == 0)) {
+		return r
+	} else {
+		return xavA64GcBadRootreg(alWrap((r + 1)), rr)
+	}
+}
+
+// Merge two `slot-st` entries (`0`=uninit, `1`=tagged, `2`=raw, `3`=pfix): raw > uninit > tagged > pfix.
+// local
+func xavA64GcSlotJoin(a int64, b int64) int64 {
+	if ((a == 2) || (b == 2)) {
+		return 2
+	} else if ((a == 0) || (b == 0)) {
+		return 0
+	} else if ((a == 3) && (b == 3)) {
+		return 3
+	} else {
+		return 1
+	}
+}
+
+// Merge two `slot-st` maps across all keys in `ks`.
+// local
+func xavA64GcSmapJoin(ks []any, a XaiIntIntMap, b XaiIntIntMap, acc XaiIntIntMap) XaiIntIntMap {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		return xavA64GcSmapJoin(
+			alTail(ks),
+			a,
+			b,
+			alPut(acc, k, xavA64GcSlotJoin(alMapGetOr(a, k, 0), alMapGetOr(b, k, 0))),
+		)
+	}
+}
+
+// Intersect two exact-constant or `cs-slot` maps (keep only keys equal on both paths).
+// local
+func xavA64GcImapInter(ks []any, a XaiIntIntMap, b XaiIntIntMap, acc XaiIntIntMap) XaiIntIntMap {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		return xavA64GcImapInter(
+			alTail(ks),
+			a,
+			b,
+			func() any { if (alHas(b, k) && (alGet(a, k) == alGet(b, k))) { return alPut(acc, k, alGet(a, k)) }; return acc }(),
+		)
+	}
+}
+
+// Merge two AArch64 GC-root states at a CFG join.
+// local
+func xavA64GcMerge(a []any, b []any) []any {
+	ha := alAt(a, 3)
+	hb := alAt(b, 3)
+	hn := func() any {
+		if (ha == hb) {
+			return ha
+		} else if ((ha >= 0) && (hb >= 0)) {
+			if (ha < hb) {
+				return ha
+			} else {
+				return hb
+			}
+		} else {
+			return -1
+		}
+	}()
+	sa := alAt(a, 8)
+	sb := alAt(b, 8)
+	s0 := xavA64GcSmapJoin(mapKeys(sa), sa, sb, map[any]any{})
+	sl := xavA64GcSmapJoin(mapKeys(sb), sa, sb, s0)
+	return xavA64GcMk(
+		alAt(a, 0),
+		alAnd(alAt(a, 1), func() any { return alAt(b, 1) }),
+		alAt(a, 2),
+		hn,
+		(alAt(a, 4) | alAt(b, 4)),
+		(alAt(a, 5) | alAt(b, 5)),
+		(alAt(a, 6) & alAt(b, 6)),
+		(alAt(a, 7) & alAt(b, 7)),
+		sl,
+		xavA64GcImapInter(mapKeys(alAt(a, 9)), alAt(a, 9), alAt(b, 9), map[any]any{}),
+		(alAt(a, 10) | alAt(b, 10)),
+		xavA64GcImapInter(mapKeys(alAt(a, 11)), alAt(a, 11), alAt(b, 11), map[any]any{}),
+		func() any { if ((alAt(a, 12) == alAt(b, 12)) && (alAt(a, 13) == alAt(b, 13))) { return alAt(a, 12) }; return 0 }(),
+		func() any { if ((alAt(a, 12) == alAt(b, 12)) && (alAt(a, 13) == alAt(b, 13))) { return alAt(a, 13) }; return -2 }(),
+		(alAt(a, 14) & alAt(b, 14)),
+		xavA64GcImapInter(mapKeys(alAt(a, 15)), alAt(a, 15), alAt(b, 15), map[any]any{}),
+	)
+}
+
+// Equality test for two `xai-int-int-map` maps on `ks`.
+// local
+func xavA64GcImapEqP(ks []any, a XaiIntIntMap, b XaiIntIntMap) bool {
+	if (ks == nil) {
+		return true
+	} else if (alHas(b, alHead(ks)) && (alGet(a, alHead(ks)) == alGet(b, alHead(ks)))) {
+		return xavA64GcImapEqP(alTail(ks), a, b)
+	} else {
+		return nil
+	}
+}
+
+// Exact equality of two AArch64 GC-root abstract states.
+// local
+func xavA64GcStEqP(a []any, b []any) bool {
+	return ((alAt(a, 0) == alAt(b, 0)) &&
+		alEq(alAt(a, 1), alAt(b, 1)) &&
+		(alAt(a, 2) == alAt(b, 2)) &&
+		(alAt(a, 3) == alAt(b, 3)) &&
+		(alAt(a, 4) == alAt(b, 4)) &&
+		(alAt(a, 5) == alAt(b, 5)) &&
+		(alAt(a, 6) == alAt(b, 6)) &&
+		(alAt(a, 7) == alAt(b, 7)) &&
+		(alAt(a, 10) == alAt(b, 10)) &&
+		(alAt(a, 12) == alAt(b, 12)) &&
+		(alAt(a, 13) == alAt(b, 13)) &&
+		(alAt(a, 14) == alAt(b, 14)) &&
+		(alLen(alAt(a, 8)) == alLen(alAt(b, 8))) &&
+		alTruthy(xavA64GcImapEqP(mapKeys(alAt(a, 8)), alAt(a, 8), alAt(b, 8))) &&
+		(alLen(alAt(a, 9)) == alLen(alAt(b, 9))) &&
+		alTruthy(xavA64GcImapEqP(mapKeys(alAt(a, 9)), alAt(a, 9), alAt(b, 9))) &&
+		(alLen(alAt(a, 11)) == alLen(alAt(b, 11))) &&
+		alTruthy(xavA64GcImapEqP(mapKeys(alAt(a, 11)), alAt(a, 11), alAt(b, 11))) &&
+		(alLen(alAt(a, 15)) == alLen(alAt(b, 15))) &&
+		alTruthy(xavA64GcImapEqP(mapKeys(alAt(a, 15)), alAt(a, 15), alAt(b, 15))))
+}
+
+// Resolve stack base GPR `base` to `(values is-fp-rel x29-rel-off)` when `framed`, tracking `x29`, `sp`, and
+// far-offset scratch `x17`/`x16` materialized by `sub-i`/`add-i` from `x29` (recorded in `orrm` key `base + 64`).
+// local
+func xavA64GcFpBase(base int64, st []any) (bool, int64) {
+	if (!(alTruthy(alAt(st, 1)))) {
+		return nil, 0
+	} else if (base == 29) {
+		return true, 0
+	} else if (base == 31) {
+		return true, alWrap((alAt(st, 0) - alAt(st, 2)))
+	} else if ((base >= 0) && (base < 31) && alHas(alAt(st, 15), alWrap((base + 64)))) {
+		return true, alGet(alAt(st, 15), alWrap((base + 64)))
+	} else {
+		return nil, 0
+	}
+}
+
+// Update `cs-slot` if an unmodified callee-saved root `rs` (`19..22`) is stored at `x29`-relative offset `w`.
+// local
+func xavA64GcRecCsroot(rs int64, w int64, cd int64, csl XaiIntIntMap) XaiIntIntMap {
+	if ((rs >= 19) && (rs <= 22) && ((cd & xavBit(alWrap((rs - 19)))) == 0) && (!(alHas(csl, rs)))) {
+		return alNarrow[XaiIntIntMap](alPut(csl, rs, w))
+	} else {
+		return csl
+	}
+}
+
+// Invalidate any `cs-slot` entry whose saved offset overlaps `[lo, hi)`.
+// local
+func xavA64GcInvalCs(ks []any, csl XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
+	if (ks == nil) {
+		return csl
+	} else {
+		r := alHead(ks)
+		w := alGet(csl, r)
+		return xavA64GcInvalCs(
+			alTail(ks),
+			func() any { if ((w < hi) && (alWrap((w + 8)) > lo)) { return alDel(csl, r) }; return csl }(),
+			lo,
+			hi,
+		)
+	}
+}
+
+// True when runtime helper `tgt` always returns a tagged fixnum (`(w & 7) == 0`) in `x0`.
+// local
+func xavA64GcRtFixRetP(tgt string) bool {
+	return (alEqual(tgt, "rt_b_len") ||
+		alEqual(tgt, "rt_b_length") ||
+		alEqual(tgt, "rt_b_string_length") ||
+		alEqual(tgt, "rt_b_vec_len") ||
+		alEqual(tgt, "rt_b_u8_vec_len") ||
+		alEqual(tgt, "rt_b_i64_vec_len") ||
+		alEqual(tgt, "rt_b_f64_vec_len") ||
+		alEqual(tgt, "rt_b_i32_vec_len") ||
+		alEqual(tgt, "rt_b_f32_vec_len") ||
+		alEqual(tgt, "rt_b_map_len") ||
+		alEqual(tgt, "rt_b_slice_len") ||
+		alEqual(tgt, "rt_b_strbuf_len") ||
+		alEqual(tgt, "rt_b_u8_vec_ref") ||
+		alEqual(tgt, "rt_b_i32_vec_ref") ||
+		alEqual(tgt, "rt_b_char_code") ||
+		alEqual(tgt, "rt_b_char_code_at") ||
+		alEqual(tgt, "rt_b_bytes_byte") ||
+		alEqual(tgt, "rt_b_bytes_u16_at") ||
+		alEqual(tgt, "rt_b_bytes_u32_at") ||
+		alEqual(tgt, "rt_b_bytes_find_byte") ||
+		alEqual(tgt, "rt_b_bytes_find_byte_in") ||
+		alEqual(tgt, "rt_b_bytes_find_json_special") ||
+		alEqual(tgt, "rt_b_bytes_find_html_special") ||
+		alEqual(tgt, "rt_b_bytes_skip_ws") ||
+		alEqual(tgt, "rt_b_bytes_skip_json_ws") ||
+		alEqual(tgt, "rt_b_bytes_scan_atom") ||
+		alEqual(tgt, "rt_b_bytes_crc32c") ||
+		alEqual(tgt, "rt_b_string_find") ||
+		alEqual(tgt, "rt_b_string_index_of") ||
+		alEqual(tgt, "rt_ext_bytes_len") ||
+		alEqual(tgt, "rt_ext_bytes_u8_at") ||
+		alEqual(tgt, "rt_ext_bytes_u16_at") ||
+		alEqual(tgt, "rt_ext_bytes_u32_at") ||
+		alEqual(tgt, "rt_ext_bytes_crc32c") ||
+		alEqual(tgt, "rt_ext_bytes_cmp_str_range") ||
+		alTruthy(xavStrStartsWithP(tgt, "rt_b_fx_")))
+}
+
+// Compute post-call `xav-a64-gc-mk` state after checking R1/R4 at a `bl`/`blr` instruction `ins`.
+// local
+func xavA64GcStepCall(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiStrSet, lf XaiStrSet, fnName string, idx int64) (bool, []any, string) {
+	op := alHead(ins)
+	tgt := func() any { if alEq(op, alSym("bl")) { return xavI1(ins) }; return nil }()
+	isGc := (!(alEq(op, alSym("bl")) && alTruthy(xavA64GcNogcCallP(tgt, sn, ln))))
+	fr := alAt(st, 1)
+	hn := alAt(st, 3)
+	rr := alAt(st, 4)
+	sl := alAt(st, 8)
+	cd := alAt(st, 10)
+	csl := alAt(st, 11)
+	needHdr := ((metaNgc > 0) || (hn >= 0))
+	gcLo := func() any { if (hn > 0) { return alWrap((-8 * alWrap((hn + 1)))) }; return 0 }()
+	spRel := alWrap((alAt(st, 0) - alAt(st, 2)))
+	badSl := func() any { if (alTruthy(isGc) && (hn > 0)) { return xavA64GcBadSlot(-16, gcLo, sl) }; return 0 }()
+	badRr := func() any { if alTruthy(isGc) { return xavA64GcBadRootreg(19, rr) }; return -1 }()
+	badCs := func() any { if (alTruthy(isGc) && alTruthy(needHdr)) { return xavA64GcBadCsroot(19, cd, csl, gcLo) }; return -1 }()
+	tname := func() any { if stringp(tgt) { return tgt }; return "<indirect>" }()
+	if (alTruthy(isGc) && alTruthy(needHdr) && ((!alTruthy(fr)) || (hn < 0))) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: GC-capable call ", tname, " without counted frame header [x29-8]")
+	} else if (alTruthy(isGc) && (metaNgc > 0) && (hn < metaNgc)) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: GC frame header count N=", alStr(hn), " < required ", alStr(metaNgc))
+	} else if (alTruthy(isGc) && (hn > 0) && (spRel > gcLo)) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: GC slot count N=", alStr(hn), " exceeds allocated stack sp-fp=", alStr(spRel))
+	} else if (!(badSl == 0)) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R1 violation: raw/uninit value live in GC-root slot [x29", alStr(badSl), "] at call ", tname)
+	} else if (badRr >= 0) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R1 violation: raw unboxed value in callee-saved GC root reg x", alStr(badRr), " at call ", tname)
+	} else if (badCs >= 0) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: modified callee-saved GC root reg x", alStr(badCs), " not saved in counted GC slot at call ", tname)
+	} else {
+		isAlloc := (stringp(tgt) && (alEqual(tgt, "rt_alloc") || alEqual(tgt, "rt_alloc_slow")))
+		isF64 := alAnd(stringp(tgt), func() any { return xavStrEndsWithP(tgt, "$f64") })
+		isUnbox := alAnd(stringp(tgt), func() any { return xavRtI64UnboxP(tgt) })
+		isMv := ((!alTruthy(isF64)) &&
+			(alEq(op, alSym("blr")) ||
+				(!stringp(tgt)) ||
+				(!(alTruthy(xavStrStartsWithP(tgt, "rt_")))) ||
+				alEqual(tgt, "rt_call_clo") ||
+				alEqual(tgt, "rt_call_clo_vec") ||
+				alEqual(tgt, "rt_b_apply")))
+		rr0 := func() any { if alTruthy(isMv) { return ((rr & (254 ^ -1)) | 261888) }; return (rr | 262142) }()
+		rr1 := xavA64GcBset(
+			rr0,
+			0,
+			alOr(isAlloc, func() any { return alOr(isF64, func() any { return isUnbox }) }),
+		)
+		nfx1 := (alAt(st, 5) & (262143 ^ -1))
+		pfix0 := (alAt(st, 14) & (262143 ^ -1))
+		pfix1 := func() any { if (stringp(tgt) && (alTruthy(xavA64GcRtFixRetP(tgt)) || alHas(lf, tgt))) { return (pfix0 | 1) }; return pfix0 }()
+		am1 := func() any { if alTruthy(isGc) { return func() any { if alTruthy(isAlloc) { return (xavBit(27) | 1) }; return xavBit(27) }() }; return (alAt(st, 6) & (262143 ^ -1)) }()
+		return true, xavA64GcMk(
+			alAt(st, 0),
+			fr,
+			alAt(st, 2),
+			hn,
+			rr1,
+			nfx1,
+			am1,
+			0,
+			sl,
+			map[any]any{},
+			cd,
+			csl,
+			0,
+			-2,
+			pfix1,
+			map[any]any{},
+		), ""
+	}
+}
+
+// Step a stack store instruction `ins` (via register `base`) on `x29`-relative span `[lo, hi)`, checking R2/R3/R4 and updating `hdr-n`/`slot-st`/`cs-slot`.
+// local
+func xavA64GcStepStkStore(ins []any, st []any, base int64, lo int64, hi int64, fnName string, idx int64) (bool, []any, string) {
+	op := alHead(ins)
+	hn := alAt(st, 3)
+	rr := alAt(st, 4)
+	sl := alAt(st, 8)
+	cs := alAt(st, 9)
+	cd := alAt(st, 10)
+	csl := alAt(st, 11)
+	gcLo := func() any { if (hn > 0) { return alWrap((-8 * alWrap((hn + 1)))) }; return 0 }()
+	hitsGc := ((hn > 0) && (lo < -8) && (hi > gcLo))
+	hitsHdr := ((hn >= 0) && (lo < 0) && (hi > -8))
+	unaligned := (!((lo & 7) == 0))
+	isFp := func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("stp-d-off"):
+			return true
+		default:
+			return nil
+		}
+	}()
+	isQ := func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("str-q"), alSym("stur-q"), alSym("stp-q-off"):
+			return true
+		default:
+			return nil
+		}
+	}()
+	isNarrow := func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("str-b"), alSym("str-h"), alSym("str-w"), alSym("stur-b"), alSym("stur-h"), alSym("stur-w"):
+			return true
+		default:
+			return nil
+		}
+	}()
+	vnOk := alAnd(
+		isQ,
+		func() any {
+			return func() any {
+				if alEq(op, alSym("stp-q-off")) {
+					return ((!((alAt(st, 7) & xavA64Vbit(xavI1(ins))) == 0)) &&
+						(!((alAt(st, 7) & xavA64Vbit(xavI2(ins))) == 0)))
+				} else {
+					return (!((alAt(st, 7) & xavA64Vbit(xavI1(ins))) == 0))
+				}
+			}()
+		},
+	)
+	if (alTruthy(unaligned) && (alTruthy(hitsGc) || alTruthy(hitsHdr))) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R2/R3 violation: unaligned store (", alStr(op), ") overlaps GC-root or header slots")
+	} else if (alTruthy(hitsGc) && (alTruthy(isFp) || alTruthy(isNarrow))) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R2 violation: unboxed float/narrow write (", alStr(op), ") overlaps GC-root slots")
+	} else if (alTruthy(hitsGc) && alTruthy(isQ) && (!alTruthy(vnOk))) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R2 violation: unboxed SIMD write (", alStr(op), ") overlaps GC-root slots")
+	} else if (alTruthy(hitsHdr) && (alTruthy(isFp) || alTruthy(isQ) || alTruthy(isNarrow))) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R3/R4 violation: non-64-bit/FP write corrupts GC frame header [x29-8]")
+	} else if (alTruthy(isQ) || alTruthy(isFp) || alTruthy(isNarrow) || alTruthy(unaligned)) {
+		sl1 := xavA64GcSetSpan(
+			xavAlignDown8(lo),
+			hi,
+			func() any { if ((!alTruthy(unaligned)) && alTruthy(vnOk)) { return 1 }; return 2 }(),
+			sl,
+		)
+		csl1 := xavA64GcInvalCs(mapKeys(csl), csl, lo, hi)
+		return true, xavA64GcMk(
+			alAt(st, 0),
+			alAt(st, 1),
+			alAt(st, 2),
+			hn,
+			rr,
+			alAt(st, 5),
+			alAt(st, 6),
+			alAt(st, 7),
+			sl1,
+			cs,
+			cd,
+			csl1,
+			alAt(st, 12),
+			alAt(st, 13),
+			alAt(st, 14),
+			alAt(st, 15),
+		), ""
+	} else if alEq(op, alSym("stp-off")) {
+		r0 := xavI1(ins)
+		r1 := xavI2(ins)
+		pf := alAt(st, 14)
+		k0 := func() any {
+			if alTruthy(xavA64GcRegPfixP(r0, pf)) {
+				return 3
+			} else if alTruthy(xavA64GcRegTagP(r0, rr)) {
+				return 1
+			} else {
+				return 2
+			}
+		}()
+		k1 := func() any {
+			if alTruthy(xavA64GcRegPfixP(r1, pf)) {
+				return 3
+			} else if alTruthy(xavA64GcRegTagP(r1, rr)) {
+				return 1
+			} else {
+				return 2
+			}
+		}()
+		hdrAt1 := ((alWrap((lo + 8)) == -8) && ((base == 29) || (hn >= 0)))
+		hconst := func() any {
+			if alTruthy(hdrAt1) {
+				if (r1 == 31) {
+					return 0
+				} else if alHas(cs, r1) {
+					return alGet(cs, r1)
+				} else {
+					return -2
+				}
+			} else {
+				return -1
+			}
+		}()
+		badHdr := alAnd(
+			hdrAt1,
+			func() any {
+				return (((hn >= 0) || ((hconst >= 0) && (hconst > 65535))) && ((hconst < 0) || (hconst > 65535)))
+			},
+		)
+		nhn := func() any { if (alTruthy(hdrAt1) && (hconst >= 0) && (hconst <= 65535)) { return hconst }; return hn }()
+		if alTruthy(badHdr) {
+			return nil, st, alCat(fnName, "@", alStr(idx), ": R3/R4 violation: non-constant or invalid GC frame header store to [x29-8]")
+		} else {
+			csl0 := xavA64GcInvalCs(mapKeys(csl), csl, lo, hi)
+			csl1 := xavA64GcRecCsroot(r0, lo, cd, csl0)
+			csl2 := func() any { if (alTruthy(hdrAt1) && (nhn >= 0)) { return csl1 }; return xavA64GcRecCsroot(r1, alWrap((lo + 8)), cd, csl1) }()
+			sl0 := func() any { if (alTruthy(hdrAt1) && (nhn > 0)) { return xavA64GcInitSlots(-16, alWrap((-8 * alWrap((nhn + 1)))), sl) }; return sl }()
+			sl1 := alPut(sl0, lo, k0)
+			sl2 := func() any { if (alTruthy(hdrAt1) && (nhn >= 0)) { return sl1 }; return alPut(sl1, alWrap((lo + 8)), k1) }()
+			return true, xavA64GcMk(
+				alAt(st, 0),
+				alAt(st, 1),
+				alAt(st, 2),
+				nhn,
+				rr,
+				alAt(st, 5),
+				alAt(st, 6),
+				alAt(st, 7),
+				sl2,
+				cs,
+				cd,
+				csl2,
+				alAt(st, 12),
+				alAt(st, 13),
+				alAt(st, 14),
+				alAt(st, 15),
+			), ""
+		}
+	} else {
+		rs := xavI1(ins)
+		pf := alAt(st, 14)
+		ks := func() any {
+			if alTruthy(xavA64GcRegPfixP(rs, pf)) {
+				return 3
+			} else if alTruthy(xavA64GcRegTagP(rs, rr)) {
+				return 1
+			} else {
+				return 2
+			}
+		}()
+		isHdr := ((lo == -8) && ((base == 29) || (hn >= 0)))
+		hconst := func() any {
+			if alTruthy(isHdr) {
+				if (rs == 31) {
+					return 0
+				} else if alHas(cs, rs) {
+					return alGet(cs, rs)
+				} else {
+					return -2
+				}
+			} else {
+				return -1
+			}
+		}()
+		badHdr := alAnd(
+			isHdr,
+			func() any {
+				return (((hn >= 0) || ((hconst >= 0) && (hconst > 65535))) && ((hconst < 0) || (hconst > 65535)))
+			},
+		)
+		nhn := func() any { if (alTruthy(isHdr) && (hconst >= 0) && (hconst <= 65535)) { return hconst }; return hn }()
+		if alTruthy(badHdr) {
+			return nil, st, alCat(fnName, "@", alStr(idx), ": R3/R4 violation: non-constant or invalid GC frame header store to [x29-8]")
+		} else {
+			csl0 := xavA64GcInvalCs(mapKeys(csl), csl, lo, hi)
+			csl1 := func() any { if (alTruthy(isHdr) && (nhn >= 0)) { return csl0 }; return xavA64GcRecCsroot(rs, lo, cd, csl0) }()
+			sl0 := func() any { if (alTruthy(isHdr) && (nhn > 0)) { return xavA64GcInitSlots(-16, alWrap((-8 * alWrap((nhn + 1)))), sl) }; return sl }()
+			sl1 := func() any { if (alTruthy(isHdr) && (nhn >= 0)) { return sl0 }; return alPut(sl0, lo, ks) }()
+			return true, xavA64GcMk(
+				alAt(st, 0),
+				alAt(st, 1),
+				alAt(st, 2),
+				nhn,
+				rr,
+				alAt(st, 5),
+				alAt(st, 6),
+				alAt(st, 7),
+				sl1,
+				cs,
+				cd,
+				csl1,
+				alAt(st, 12),
+				alAt(st, 13),
+				alAt(st, 14),
+				alAt(st, 15),
+			), ""
+		}
+	}
+}
+
+// Drop any `orr-m` entry whose key is `rd` (or `rd + 64` for fp-derived offset) or whose input mask mentions `rd`.
+// local
+func xavA64GcOrrmKill(ks []any, om XaiIntIntMap, wm int64) XaiIntIntMap {
+	if (ks == nil) {
+		return om
+	} else {
+		k := alHead(ks)
+		v := alGet(om, k)
+		hit := func() any {
+			if ((k >= 64) && (k < 95)) {
+				return (!((wm & xavBit(alWrap((k - 64)))) == 0))
+			} else if ((k >= 0) && (k < 31)) {
+				return ((!((wm & xavBit(k)) == 0)) || (!((wm & v) == 0)))
+			} else {
+				return nil
+			}
+		}()
+		return xavA64GcOrrmKill(
+			alTail(ks),
+			func() any { if alTruthy(hit) { return alDel(om, k) }; return om }(),
+			wm,
+		)
+	}
+}
+
+// Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
+// local
+func xavA64GcUpdGpr(st []any, rd int64, isTag bool, isNfx bool, isPfix bool, isAlloc bool, cval any, cfxm int64, cinv int64) []any {
+	if ((rd < 0) || (rd >= 31)) {
+		return st
+	} else {
+		rr := xavA64GcBset(alAt(st, 4), rd, (!alTruthy(isTag)))
+		nfx := xavA64GcBset(alAt(st, 5), rd, alAnd(isTag, func() any { return isNfx }))
+		pfix := xavA64GcBset(alAt(st, 14), rd, alAnd(isTag, func() any { return isPfix }))
+		am := xavA64GcBset(alAt(st, 6), rd, isAlloc)
+		cs := func() any { if alTruthy(fixnump(cval)) { return alPut(alAt(st, 9), rd, cval) }; return alDel(alAt(st, 9), rd) }()
+		cd := func() any { if ((rd >= 19) && (rd <= 22)) { return (alAt(st, 10) | xavBit(alWrap((rd - 19)))) }; return alAt(st, 10) }()
+		om := xavA64GcOrrmKill(mapKeys(alAt(st, 15)), alAt(st, 15), xavBit(rd))
+		return xavA64GcMk(
+			alAt(st, 0),
+			alAt(st, 1),
+			alAt(st, 2),
+			alAt(st, 3),
+			rr,
+			nfx,
+			am,
+			alAt(st, 7),
+			alAt(st, 8),
+			cs,
+			cd,
+			alAt(st, 11),
+			cfxm,
+			cinv,
+			pfix,
+			om,
+		)
+	}
+}
+
+// Step arithmetic/bitwise/load GPR updates for AArch64 R1-R4 verification (companion of `xav-a64-gc-step-gpr`).
+// local
+func xavA64GcStepGprAlu(ins []any, st0 []any) []any {
+	op := alHead(ins)
+	rr := alAt(st0, 4)
+	nfx := alAt(st0, 5)
+	am := alAt(st0, 6)
+	cs := alAt(st0, 9)
+	pfix := alAt(st0, 14)
+	om := alAt(st0, 15)
+	if alEq(op, alSym("neg-r")) {
+		rd := xavI1(ins)
+		rn := xavI2(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(rn)))) {
+			return st0
+		} else {
+			isPf := xavA64GcRegPfixP(rn, pfix)
+			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
+		}
+	} else if alEq(op, alSym("orr-r")) {
+		rd := xavI1(ins)
+		r1 := xavI2(ins)
+		r2 := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(r1)) && alTruthy(fixnump(r2)))) {
+			return st0
+		} else {
+			isPf := alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return xavA64GcRegPfixP(r2, pfix) })
+			s1 := xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
+			inm := (func() any { if ((r1 >= 0) && (r1 < 31)) { return (xavBit(r1) | alMapGetOr(om, r1, 0)) }; return 0 }() | func() any { if ((r2 >= 0) && (r2 < 31)) { return (xavBit(r2) | alMapGetOr(om, r2, 0)) }; return 0 }())
+			if ((rd >= 0) && (rd < 31) && (!(inm == 0)) && ((inm & xavBit(rd)) == 0)) {
+				return alNarrow[[]any](alPut(s1, 15, alPut(alAt(s1, 15), rd, inm)))
+			} else {
+				return s1
+			}
+		}
+	} else if (alEq(op, alSym("orr-bm")) || alEq(op, alSym("eor-bm"))) {
+		rd := xavI1(ins)
+		rn := xavI2(ins)
+		ir := xavI3(ins)
+		is := xavI4(ins)
+		if (!(alTruthy(fixnump(rd)) &&
+			alTruthy(fixnump(rn)) &&
+			alTruthy(fixnump(ir)) &&
+			alTruthy(fixnump(is)))) {
+			return st0
+		} else {
+			m8 := xavA64GcAndbmFixP(ir, is)
+			isPf := alAnd(m8, func() any { return xavA64GcRegPfixP(rn, pfix) })
+			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
+		}
+	} else if (alEq(op, alSym("add-r-lsl")) ||
+		alEq(op, alSym("sub-r-lsl")) ||
+		alEq(op, alSym("orr-r-lsl")) ||
+		alEq(op, alSym("eor-r-lsl")) ||
+		alEq(op, alSym("and-r-lsl"))) {
+		rd := xavI1(ins)
+		r1 := xavI2(ins)
+		r2 := xavI3(ins)
+		sh := xavI4(ins)
+		if (!(alTruthy(fixnump(rd)) &&
+			alTruthy(fixnump(r1)) &&
+			alTruthy(fixnump(r2)) &&
+			alTruthy(fixnump(sh)))) {
+			return st0
+		} else {
+			r2Pf := alOr((sh >= 3), func() any { return xavA64GcRegPfixP(r2, pfix) })
+			isPf := func() any { if alEq(op, alSym("and-r-lsl")) { return alOr(xavA64GcRegPfixP(r1, pfix), func() any { return r2Pf }) }; return alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return r2Pf }) }()
+			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
+		}
+	} else if (alEq(op, alSym("madd")) || alEq(op, alSym("msub"))) {
+		rd := xavI1(ins)
+		rn := xavI2(ins)
+		rm := xavI3(ins)
+		ra := xavI4(ins)
+		if (!(alTruthy(fixnump(rd)) &&
+			alTruthy(fixnump(rn)) &&
+			alTruthy(fixnump(rm)) &&
+			alTruthy(fixnump(ra)))) {
+			return st0
+		} else {
+			prodPf := alOr(xavA64GcRegPfixP(rn, pfix), func() any { return xavA64GcRegPfixP(rm, pfix) })
+			isPf := alAnd(prodPf, func() any { return xavA64GcRegPfixP(ra, pfix) })
+			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
+		}
+	} else if (alEq(op, alSym("add-r")) ||
+		alEq(op, alSym("sub-r")) ||
+		alEq(op, alSym("adds-r")) ||
+		alEq(op, alSym("subs-r")) ||
+		alEq(op, alSym("eor-r")) ||
+		alEq(op, alSym("and-r")) ||
+		alEq(op, alSym("mul"))) {
+		rd := xavI1(ins)
+		r1 := xavI2(ins)
+		r2 := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(r1)) && alTruthy(fixnump(r2)))) {
+			return st0
+		} else {
+			zeroId := ((alEq(op, alSym("sub-r")) || alEq(op, alSym("eor-r"))) && (r1 == r2))
+			onePf := alOr(xavA64GcRegPfixP(r1, pfix), func() any { return xavA64GcRegPfixP(r2, pfix) })
+			bothPf := alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return xavA64GcRegPfixP(r2, pfix) })
+			isPf := alOr(
+				zeroId,
+				func() any {
+					return alOr(
+						bothPf,
+						func() any {
+							return alAnd((alEq(op, alSym("and-r")) || alEq(op, alSym("mul"))), func() any { return onePf })
+						},
+					)
+				},
+			)
+			return xavA64GcUpdGpr(
+				st0,
+				rd,
+				isPf,
+				nil,
+				isPf,
+				nil,
+				func() any { if alTruthy(zeroId) { return 0 }; return nil }(),
+				0,
+				-2,
+			)
+		}
+	} else if alEq(op, alSym("ldr-rx")) {
+		if alTruthy(fixnump(xavI1(ins))) {
+			return xavA64GcUpdGpr(st0, xavI1(ins), true, nil, nil, nil, nil, 0, -2)
+		} else {
+			return st0
+		}
+	} else if (alEq(op, alSym("ldr-x")) || alEq(op, alSym("ldur-x"))) {
+		rd := xavI1(ins)
+		base := xavI2(ins)
+		off := xavA64LoadOff(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(base)))) {
+			return st0
+		} else {
+			isFp, boff := xavA64GcFpBase(base, st0)
+			w := alWrap((boff + off))
+			sk := func() any { if (alTruthy(isFp) && (w < 16)) { return alMapGetOr(alAt(st0, 8), w, 2) }; return 1 }()
+			tagP := func() any {
+				if alTruthy(isFp) {
+					if (w >= 16) {
+						return true
+					} else {
+						return ((sk == 1) || (sk == 3))
+					}
+				} else if (base == 28) {
+					return (((off >= 232) && (off < 264)) || ((off >= 512) && (off < 8704)))
+				} else {
+					return true
+				}
+			}()
+			pfP := alOr(
+				alAnd(isFp, func() any { return ((w < 16) && (sk == 3)) }),
+				func() any {
+					return alAnd(
+						(base == 28),
+						func() any {
+							return alAnd(
+								(off >= 512),
+								func() any {
+									return alAnd(
+										(off < 928),
+										func() any {
+											return alAnd(
+												((off & 7) == 0),
+												func() any {
+													return func() any {
+														ek := alShr(alWrap((off - 512)), 3)
+														em := alMapGetOr(om, 128, 0)
+														return ((ek < 52) && (!((em & xavBit(ek)) == 0)))
+													}()
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			return xavA64GcUpdGpr(st0, rd, tagP, nil, pfP, nil, nil, 0, -2)
+		}
+	} else if alEq(op, alSym("ldp-off")) {
+		r0 := xavI1(ins)
+		r1 := xavI2(ins)
+		base := xavI3(ins)
+		imm := xavI4(ins)
+		if (!(alTruthy(fixnump(r0)) &&
+			alTruthy(fixnump(r1)) &&
+			alTruthy(fixnump(base)) &&
+			alTruthy(fixnump(imm)))) {
+			return st0
+		} else {
+			isFp, boff := xavA64GcFpBase(base, st0)
+			w0 := alWrap((boff + alWrap((8 * imm))))
+			w1 := alWrap((w0 + 8))
+			sk0 := func() any { if (alTruthy(isFp) && (w0 < 16)) { return alMapGetOr(alAt(st0, 8), w0, 2) }; return 1 }()
+			sk1 := func() any { if (alTruthy(isFp) && (w1 < 16)) { return alMapGetOr(alAt(st0, 8), w1, 2) }; return 1 }()
+			t0 := func() any { if alTruthy(isFp) { return func() any { if (w0 >= 16) { return true }; return ((sk0 == 1) || (sk0 == 3)) }() }; return true }()
+			t1 := func() any { if alTruthy(isFp) { return func() any { if (w1 >= 16) { return true }; return ((sk1 == 1) || (sk1 == 3)) }() }; return true }()
+			p0 := alAnd(isFp, func() any { return ((w0 < 16) && (sk0 == 3)) })
+			p1 := alAnd(isFp, func() any { return ((w1 < 16) && (sk1 == 3)) })
+			return xavA64GcUpdGpr(
+				xavA64GcUpdGpr(st0, r0, t0, nil, p0, nil, nil, 0, -2),
+				r1,
+				t1,
+				nil,
+				p1,
+				nil,
+				nil,
+				0,
+				-2,
+			)
+		}
+	} else {
+		wm := (xavA64GprWriteMask(ins) & 1073741823)
+		if (wm == 0) {
+			return st0
+		} else {
+			return xavA64GcMk(
+				alAt(st0, 0),
+				alAt(st0, 1),
+				alAt(st0, 2),
+				alAt(st0, 3),
+				(rr | wm),
+				(nfx & (wm ^ -1)),
+				(am & (wm ^ -1)),
+				alAt(st0, 7),
+				alAt(st0, 8),
+				xavA64GcDelMask(mapKeys(cs), cs, wm),
+				(alAt(st0, 10) | (alShr(wm, 19) & 15)),
+				alAt(st0, 11),
+				0,
+				-2,
+				(pfix & (wm ^ -1)),
+				xavA64GcOrrmKill(mapKeys(om), om, wm),
+			)
+		}
+	}
+}
+
+// Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
+// local
+func xavA64GcStepGpr(ins []any, st0 []any) []any {
+	op := alHead(ins)
+	rr := alAt(st0, 4)
+	nfx := alAt(st0, 5)
+	am := alAt(st0, 6)
+	cs := alAt(st0, 9)
+	pfix := alAt(st0, 14)
+	om := alAt(st0, 15)
+	if alEq(op, alSym("movz")) {
+		rd := xavI1(ins)
+		imm := xavI2(ins)
+		sh := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(imm)) && alTruthy(fixnump(sh)))) {
+			return st0
+		} else {
+			v := alWrap(alShl(imm, alWrap((sh * 16))))
+			fx0 := ((v & 7) == 0)
+			return xavA64GcUpdGpr(st0, rd, xavA64GcConstTagP(v), (!alTruthy(fx0)), fx0, nil, v, 0, -2)
+		}
+	} else if alEq(op, alSym("movn")) {
+		rd := xavI1(ins)
+		imm := xavI2(ins)
+		sh := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(imm)) && alTruthy(fixnump(sh)))) {
+			return st0
+		} else {
+			v := (alWrap(alShl(imm, alWrap((sh * 16)))) ^ -1)
+			fx0 := ((v & 7) == 0)
+			return xavA64GcUpdGpr(st0, rd, xavA64GcConstTagP(v), (!alTruthy(fx0)), fx0, nil, v, 0, -2)
+		}
+	} else if alEq(op, alSym("movk")) {
+		rd := xavI1(ins)
+		imm := xavI2(ins)
+		sh0 := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(imm)) && alTruthy(fixnump(sh0)))) {
+			return st0
+		} else {
+			sh := alWrap((sh0 * 16))
+			v := func() any { if alHas(cs, rd) { return ((alGet(cs, rd) & (alWrap(alShl(65535, sh)) ^ -1)) | alWrap(alShl(imm, sh))) }; return nil }()
+			fx0 := alAnd(fixnump(v), func() any { return ((v & 7) == 0) })
+			return xavA64GcUpdGpr(
+				st0,
+				rd,
+				alAnd(fixnump(v), func() any { return xavA64GcConstTagP(v) }),
+				alAnd(fixnump(v), func() any { return (!alTruthy(fx0)) }),
+				fx0,
+				nil,
+				v,
+				0,
+				-2,
+			)
+		}
+	} else if alEq(op, alSym("mov-rr")) {
+		rd := xavI1(ins)
+		rs := xavI2(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(rs)))) {
+			return st0
+		} else {
+			keepCi := ((!(rd == alAt(st0, 13))) && ((alAt(st0, 12) & xavBit(rd)) == 0))
+			ncfxm := func() any { if alTruthy(keepCi) { return alAt(st0, 12) }; return 0 }()
+			ncinv := func() any { if alTruthy(keepCi) { return alAt(st0, 13) }; return -2 }()
+			return xavA64GcUpdGpr(
+				st0,
+				rd,
+				xavA64GcRegTagP(rs, rr),
+				xavA64GcRegNfxP(rs, nfx),
+				xavA64GcRegPfixP(rs, pfix),
+				((rs >= 0) && (rs < 31) && (!((am & xavBit(rs)) == 0))),
+				func() any {
+					if (rs == 31) {
+						return 0
+					} else if alHas(cs, rs) {
+						return alGet(cs, rs)
+					} else {
+						return nil
+					}
+				}(),
+				ncfxm,
+				ncinv,
+			)
+		}
+	} else if alEq(op, alSym("csel")) {
+		rd := xavI1(ins)
+		r1 := xavI2(ins)
+		r2 := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(r1)) && alTruthy(fixnump(r2)))) {
+			return st0
+		} else {
+			return xavA64GcUpdGpr(
+				st0,
+				rd,
+				alAnd(xavA64GcRegTagP(r1, rr), func() any { return xavA64GcRegTagP(r2, rr) }),
+				alOr(xavA64GcRegNfxP(r1, nfx), func() any { return xavA64GcRegNfxP(r2, nfx) }),
+				alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return xavA64GcRegPfixP(r2, pfix) }),
+				nil,
+				nil,
+				0,
+				-2,
+			)
+		}
+	} else if alEq(op, alSym("csneg")) {
+		rd := xavI1(ins)
+		r1 := xavI2(ins)
+		r2 := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(r1)) && alTruthy(fixnump(r2)))) {
+			return st0
+		} else {
+			isPf := alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return xavA64GcRegPfixP(r2, pfix) })
+			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
+		}
+	} else if alEq(op, alSym("adr-ldr-x")) {
+		if alTruthy(fixnump(xavI1(ins))) {
+			return xavA64GcUpdGpr(st0, xavI1(ins), true, nil, nil, nil, nil, 0, -2)
+		} else {
+			return st0
+		}
+	} else if alEq(op, alSym("adr-lbl-add")) {
+		rd := xavI1(ins)
+		off := xavI3(ins)
+		if (!alTruthy(fixnump(rd))) {
+			return st0
+		} else {
+			ok := alAnd(fixnump(off), func() any { return ((off >= 1) && (off <= 6)) })
+			return xavA64GcUpdGpr(st0, rd, ok, ok, nil, nil, nil, 0, -2)
+		}
+	} else if alEq(op, alSym("and-bm")) {
+		rd := xavI1(ins)
+		rn := xavI2(ins)
+		ir := xavI3(ins)
+		is := xavI4(ins)
+		if (!(alTruthy(fixnump(rd)) &&
+			alTruthy(fixnump(rn)) &&
+			alTruthy(fixnump(ir)) &&
+			alTruthy(fixnump(is)))) {
+			return st0
+		} else {
+			isT7 := ((ir == 0) && (is == 2))
+			isFx := xavA64GcAndbmFixP(ir, is)
+			fm := func() any { if (alTruthy(isT7) && (rn >= 0) && (rn < 31) && (!(rd == rn))) { return (xavBit(rn) | alMapGetOr(om, rn, 0)) }; return 0 }()
+			return xavA64GcUpdGpr(
+				st0,
+				rd,
+				isFx,
+				nil,
+				isFx,
+				nil,
+				nil,
+				fm,
+				func() any { if (!(fm == 0)) { return rd }; return -2 }(),
+			)
+		}
+	} else if alEq(op, alSym("ubfm")) {
+		rd := xavI1(ins)
+		ir := xavI3(ins)
+		is := xavI4(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(ir)) && alTruthy(fixnump(is)))) {
+			return st0
+		} else {
+			fxp := xavA64GcUbfmFixP(ir, is)
+			return xavA64GcUpdGpr(st0, rd, fxp, nil, fxp, nil, nil, 0, -2)
+		}
+	} else if (alEq(op, alSym("add-i")) ||
+		alEq(op, alSym("sub-i")) ||
+		alEq(op, alSym("adds-i")) ||
+		alEq(op, alSym("subs-i")) ||
+		alEq(op, alSym("add-i12")) ||
+		alEq(op, alSym("sub-i12")) ||
+		alEq(op, alSym("adds-i12")) ||
+		alEq(op, alSym("subs-i12"))) {
+		rd := xavI1(ins)
+		rn := xavI2(ins)
+		imm0 := xavI3(ins)
+		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(rn)) && alTruthy(fixnump(imm0)))) {
+			return st0
+		} else {
+			sh12 := (alEq(op, alSym("add-i12")) ||
+				alEq(op, alSym("sub-i12")) ||
+				alEq(op, alSym("adds-i12")) ||
+				alEq(op, alSym("subs-i12")))
+			imm := func() any { if alTruthy(sh12) { return alWrap(alShl(imm0, 12)) }; return imm0 }()
+			rnAm := ((rn >= 0) && (rn < 31) && (!((am & xavBit(rn)) == 0)))
+			isTagAlloc := alAnd(
+				alEq(op, alSym("add-i")),
+				func() any {
+					return alAnd(rnAm, func() any { return ((imm >= 1) && (imm <= 6)) })
+				},
+			)
+			isAllocBump := alAnd(rnAm, func() any { return ((imm & 7) == 0) })
+			imm8 := ((imm & 7) == 0)
+			isPf := alAnd(imm8, func() any { return xavA64GcRegPfixP(rn, pfix) })
+			isFx := alOr(
+				isPf,
+				func() any {
+					return alAnd((imm == 0), func() any { return xavA64GcRegTagP(rn, rr) })
+				},
+			)
+			s1 := xavA64GcUpdGpr(
+				st0,
+				rd,
+				alOr(isTagAlloc, func() any { return isFx }),
+				alOr(
+					isTagAlloc,
+					func() any {
+						return alAnd((imm == 0), func() any { return xavA64GcRegNfxP(rn, nfx) })
+					},
+				),
+				isPf,
+				isAllocBump,
+				nil,
+				0,
+				-2,
+			)
+			if (alTruthy(alAt(st0, 1)) &&
+				(rd >= 0) &&
+				(rd < 31) &&
+				(alEq(op, alSym("add-i")) ||
+					alEq(op, alSym("sub-i")) ||
+					alEq(op, alSym("add-i12")) ||
+					alEq(op, alSym("sub-i12")))) {
+				isFp, boff := xavA64GcFpBase(rn, st0)
+				if alTruthy(isFp) {
+					return alNarrow[[]any](alPut(s1, 15, alPut(alAt(s1, 15), alWrap((rd + 64)), func() any { if (alEq(op, alSym("sub-i")) || alEq(op, alSym("sub-i12"))) { return alWrap((boff - imm)) }; return alWrap((boff + imm)) }())))
+				} else {
+					return s1
+				}
+			} else {
+				return s1
+			}
+		}
+	} else {
+		return xavA64GcStepGprAlu(ins, st0)
+	}
+}
+
+// Step one non-branch AArch64 instruction for R1-R4 GC-root value-kind tracking.
+// local
+func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiStrSet, lf XaiStrSet, fnName string, idx int64) (bool, []any, string) {
+	op := alHead(ins)
+	rr := alAt(st, 4)
+	nfx := alAt(st, 5)
+	am := alAt(st, 6)
+	cs := alAt(st, 9)
+	pf := alAt(st, 14)
+	om := alAt(st, 15)
+	vn := (alAt(st, 7) & (xavA64FpDestMask(ins) ^ -1))
+	st0 := func() any {
+		if (vn == alAt(st, 7)) {
+			return st
+		} else {
+			return xavA64GcMk(
+				alAt(st, 0),
+				alAt(st, 1),
+				alAt(st, 2),
+				alAt(st, 3),
+				rr,
+				nfx,
+				am,
+				vn,
+				alAt(st, 8),
+				cs,
+				alAt(st, 10),
+				alAt(st, 11),
+				alAt(st, 12),
+				alAt(st, 13),
+				pf,
+				om,
+			)
+		}
+	}()
+	if (alEq(op, alSym("lbl")) ||
+		alEq(op, alSym("nop")) ||
+		alEq(op, alSym("align32")) ||
+		alEq(op, alSym("dmb-ish")) ||
+		alEq(op, alSym("dmb-ishst")) ||
+		alEq(op, alSym("yield"))) {
+		return true, st0, ""
+	} else if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
+		return xavA64GcStepCall(ins, st0, metaNgc, sn, ln, lf, fnName, idx)
+	} else if (alEq(op, alSym("stp-pre")) &&
+		alEqual(xavI1(ins), 29) &&
+		alEqual(xavI2(ins), 30) &&
+		alEqual(xavI3(ins), 31)) {
+		return true, xavA64GcMk(
+			alWrap((alAt(st0, 0) + alWrap((8 * xavI4(ins))))),
+			nil,
+			alAt(st0, 2),
+			-1,
+			rr,
+			nfx,
+			am,
+			vn,
+			map[any]any{},
+			cs,
+			0,
+			map[any]any{},
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("ldp-post")) &&
+		alEqual(xavI1(ins), 29) &&
+		alEqual(xavI2(ins), 30) &&
+		alEqual(xavI3(ins), 31)) {
+		return true, xavA64GcMk(
+			alWrap((alAt(st0, 0) + alWrap((8 * xavI4(ins))))),
+			nil,
+			0,
+			-1,
+			rr,
+			nfx,
+			am,
+			vn,
+			map[any]any{},
+			cs,
+			0,
+			map[any]any{},
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("mov-rr")) && alEqual(xavI1(ins), 29) && alEqual(xavI2(ins), 31)) {
+		return true, xavA64GcMk(
+			alAt(st0, 0),
+			true,
+			alAt(st0, 0),
+			-1,
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("mov-rr")) && alEqual(xavI1(ins), 31) && alEqual(xavI2(ins), 29)) {
+		return true, xavA64GcMk(
+			alAt(st0, 2),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("sub-i")) && alEqual(xavI1(ins), 31) && alEqual(xavI2(ins), 31)) {
+		return true, xavA64GcMk(
+			alWrap((alAt(st0, 0) - xavI3(ins))),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("add-i")) && alEqual(xavI1(ins), 31) && alEqual(xavI2(ins), 31)) {
+		return true, xavA64GcMk(
+			alWrap((alAt(st0, 0) + xavI3(ins))),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("sub-i12")) && alEqual(xavI1(ins), 31) && alEqual(xavI2(ins), 31)) {
+		return true, xavA64GcMk(
+			alWrap((alAt(st0, 0) - alWrap(alShl(xavI3(ins), 12)))),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("add-i12")) && alEqual(xavI1(ins), 31) && alEqual(xavI2(ins), 31)) {
+		return true, xavA64GcMk(
+			alWrap((alAt(st0, 0) + alWrap(alShl(xavI3(ins), 12)))),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			0,
+			-2,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("v-dup-gpr")) &&
+		alEq(xavI1(ins), alSym("d2")) &&
+		alTruthy(fixnump(xavI2(ins))) &&
+		alTruthy(fixnump(xavI3(ins))) &&
+		(alMapGetOr(cs, xavI3(ins), -1) == 7)) {
+		return true, xavA64GcMk(
+			alAt(st0, 0),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			(vn | xavA64Vbit(xavI2(ins))),
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			alAt(st0, 12),
+			alAt(st0, 13),
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("tst-bm")) &&
+		alTruthy(fixnump(xavI1(ins))) &&
+		alEqual(xavI2(ins), 0) &&
+		alEqual(xavI3(ins), 2)) {
+		rn := xavI1(ins)
+		fm := func() any { if ((rn >= 0) && (rn < 31)) { return (xavBit(rn) | alMapGetOr(om, rn, 0)) }; return 0 }()
+		return true, xavA64GcMk(
+			alAt(st0, 0),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			fm,
+			-1,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("cmp-i")) &&
+		alTruthy(fixnump(xavI1(ins))) &&
+		alEqual(xavI2(ins), 0) &&
+		(!(alAt(st0, 12) == 0)) &&
+		(xavI1(ins) == alAt(st0, 13))) {
+		return true, xavA64GcMk(
+			alAt(st0, 0),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			alAt(st0, 12),
+			-1,
+			pf,
+			om,
+		), ""
+	} else if (alEq(op, alSym("cmp-i")) ||
+		alEq(op, alSym("cmp-r")) ||
+		alEq(op, alSym("cmn-i")) ||
+		alEq(op, alSym("tst-bm")) ||
+		alEq(op, alSym("tst-r")) ||
+		alEq(op, alSym("fcmp-dd"))) {
+		return true, xavA64GcMk(
+			alAt(st0, 0),
+			alAt(st0, 1),
+			alAt(st0, 2),
+			alAt(st0, 3),
+			rr,
+			nfx,
+			am,
+			vn,
+			alAt(st0, 8),
+			cs,
+			alAt(st0, 10),
+			alAt(st0, 11),
+			func() any { if (alAt(st0, 13) >= 0) { return alAt(st0, 12) }; return 0 }(),
+			func() any { if (alAt(st0, 13) >= 0) { return alAt(st0, 13) }; return -2 }(),
+			pf,
+			om,
+		), ""
+	} else if alTruthy(xavA64GcStoreP(ins)) {
+		_, base, lo, hi := xavA64StoreSpan(ins)
+		isFp, boff := xavA64GcFpBase(base, st0)
+		if alTruthy(isFp) {
+			return xavA64GcStepStkStore(ins, st0, base, alWrap((boff + lo)), alWrap((boff + hi)), fnName, idx)
+		} else if ((base == 28) && (lo < 928) && (hi > 512) && alHas(om, 128)) {
+			return true, alPut(st0, 15, alDel(om, 128)), ""
+		} else {
+			return true, st0, ""
+		}
+	} else {
+		return true, xavA64GcStepGpr(ins, st0), ""
+	}
+}
+
+// Delete all keys in `ks` whose bit is set in `wm` from constant map `cs`.
+// local
+func xavA64GcDelMask(ks []any, cs XaiIntIntMap, wm int64) XaiIntIntMap {
+	if (ks == nil) {
+		return cs
+	} else {
+		k := alHead(ks)
+		return xavA64GcDelMask(
+			alTail(ks),
+			func() any { if ((k >= 0) && (k < 31) && (!((wm & xavBit(k)) == 0))) { return alDel(cs, k) }; return cs }(),
+			wm,
+		)
+	}
+}
+
+// Step instructions `[i, lim)` of one basic block for R1-R4 GC-root verification.
+// local
+func xavA64GcStepBlk(imap []any, i int64, lim int64, st []any, metaNgc int64, sn XaiStrSet, ln XaiStrSet, lf XaiStrSet, fnName string) (bool, []any, string, bool) {
+	if (i >= lim) {
+		return true, st, "", nil
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		nextBrk := ((alWrap((i + 1)) < lim) && alEq(alHead(alAt(imap, alWrap((i + 1)))), alSym("brk")))
+		if alEq(op, alSym("brk")) {
+			return true, st, "", true
+		} else if (alEq(op, alSym("bl")) &&
+			stringp(xavI1(ins)) &&
+			alTruthy(xavA64TrapLblP(xavI1(ins))) &&
+			alTruthy(nextBrk)) {
+			return true, st, "", true
+		} else {
+			ok, nst, msg := xavA64GcStepInst(ins, st, metaNgc, sn, ln, lf, fnName, i)
+			if (!alTruthy(ok)) {
+				return nil, nst, msg, nil
+			} else {
+				return xavA64GcStepBlk(imap, alWrap((i + 1)), lim, nst, metaNgc, sn, ln, lf, fnName)
+			}
+		}
+	}
+}
+
+// Refine `st` on a `cbz`-taken / `cbnz`-fallthrough edge: GPR `r` is proven equal to `0` (fixnum 0 = tagged + pfix).
+// local
+func xavA64GcRefineZero(st []any, r int64) []any {
+	if ((r < 0) || (r >= 31)) {
+		return st
+	} else {
+		return xavA64GcMk(
+			alAt(st, 0),
+			alAt(st, 1),
+			alAt(st, 2),
+			alAt(st, 3),
+			xavA64GcBset(alAt(st, 4), r, nil),
+			xavA64GcBset(alAt(st, 5), r, nil),
+			xavA64GcBset(alAt(st, 6), r, nil),
+			alAt(st, 7),
+			alAt(st, 8),
+			alPut(alAt(st, 9), r, 0),
+			alAt(st, 10),
+			alAt(st, 11),
+			alAt(st, 12),
+			alAt(st, 13),
+			xavA64GcBset(alAt(st, 14), r, true),
+			alAt(st, 15),
+		)
+	}
+}
+
+// Refine `st` on a fixnum-guard edge (every GPR in bitmask `rm` is proven fixnum: tagged, non-nfx, and pfix).
+// local
+func xavA64GcRefineFx(st []any, rm int64) []any {
+	okm := (rm & ((alAt(st, 6) | 1006632960) ^ -1))
+	if (okm == 0) {
+		return st
+	} else {
+		return xavA64GcMk(
+			alAt(st, 0),
+			alAt(st, 1),
+			alAt(st, 2),
+			alAt(st, 3),
+			(alAt(st, 4) & (okm ^ -1)),
+			(alAt(st, 5) & (okm ^ -1)),
+			alAt(st, 6),
+			alAt(st, 7),
+			alAt(st, 8),
+			alAt(st, 9),
+			alAt(st, 10),
+			alAt(st, 11),
+			0,
+			-2,
+			(alAt(st, 14) | okm),
+			alAt(st, 15),
+		)
+	}
+}
+
+// Enqueue successor edge `(tgt-blk . edge-st)` into worklist `(wl . in-map)`.
+// local
+func xavA64GcPush(bi int64, st []any, wl []any, inM map[any]any) ([]any, map[any]any) {
+	if (!(alHas(inM, bi))) {
+		return alCons(bi, wl), alPut(inM, bi, st)
+	} else {
+		old := alGet(inM, bi)
+		mrg := xavA64GcMerge(old, st)
+		if alTruthy(xavA64GcStEqP(old, mrg)) {
+			return wl, inM
+		} else {
+			return alCons(bi, wl), alPut(inM, bi, mrg)
+		}
+	}
+}
+
+// Enqueue all local jump-table target blocks of `jtbls` (`((jtbl-lbl . targets) ...)`) from `st`.
+// local
+func xavA64GcPushJtbls(jtbls []any, st []any, l2b XaiStrIntMap, wl []any, inM map[any]any) ([]any, map[any]any) {
+	if (jtbls == nil) {
+		return wl, inM
+	} else {
+		ent := alHead(jtbls)
+		if (pairp(ent) && pairp(alTail(ent))) {
+			w1, m1 := xavA64GcPushLbls(alTail(ent), st, l2b, wl, inM)
+			return xavA64GcPushJtbls(alTail(jtbls), st, l2b, w1, m1)
+		} else {
+			return xavA64GcPushJtbls(alTail(jtbls), st, l2b, wl, inM)
+		}
+	}
+}
+
+// Enqueue each label in `lbls` present in `l2b`.
+// local
+func xavA64GcPushLbls(lbls []any, st []any, l2b XaiStrIntMap, wl []any, inM map[any]any) ([]any, map[any]any) {
+	if (lbls == nil) {
+		return wl, inM
+	} else {
+		bi := alMapGetOr(l2b, xavLblKey(alHead(lbls)), -1)
+		if (bi >= 0) {
+			w1, m1 := xavA64GcPush(bi, st, wl, inM)
+			return xavA64GcPushLbls(alTail(lbls), st, l2b, w1, m1)
+		} else {
+			return xavA64GcPushLbls(alTail(lbls), st, l2b, wl, inM)
+		}
+	}
+}
+
+// Worklist CFG fixpoint for AArch64 GC-root value-kind R1-R4 verification on one function.
+// local
+func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrIntMap, jtbls []any, metaNgc int64, sn XaiStrSet, ln XaiStrSet, lf XaiStrSet, fnName string, steps int64, lim int64) (bool, string) {
+	if (wl == nil) {
+		return true, "OK"
+	} else if (steps >= lim) {
+		return nil, alCat(fnName, ": AArch64 R1-R4 GC-root verifier worklist limit exceeded")
+	} else {
+		bi := alHead(wl)
+		rest := alTail(wl)
+		st := alGet(inM, bi)
+		br := alAt(bmap, bi)
+		s := alHead(br)
+		e := alTail(br)
+		lastI := alWrap((e - 1))
+		lastIns := func() any { if (lastI >= s) { return alAt(imap, lastI) }; return nil }()
+		top := func() any { if pairp(lastIns) { return alHead(lastIns) }; return nil }()
+		isTerm := func() any {
+			__xar_case_k := top
+			switch __xar_case_k {
+			case alSym("b"), alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("ret"), alSym("br"), alSym("brk"):
+				return true
+			default:
+				return nil
+			}
+		}()
+		bodyEnd := func() any { if alTruthy(isTerm) { return lastI }; return e }()
+		ok, st1, msg, dead := xavA64GcStepBlk(imap, s, bodyEnd, st, metaNgc, sn, ln, lf, fnName)
+		if (!alTruthy(ok)) {
+			return nil, msg
+		} else if alTruthy(dead) {
+			return xavA64GcWl(
+				rest,
+				inM,
+				bmap,
+				imap,
+				l2b,
+				jtbls,
+				metaNgc,
+				sn,
+				ln,
+				lf,
+				fnName,
+				alWrap((steps + 1)),
+				lim,
+			)
+		} else if (!alTruthy(isTerm)) {
+			if (alWrap((bi + 1)) < alLen(bmap)) {
+				w1, m1 := xavA64GcPush(alWrap((bi + 1)), st1, rest, inM)
+				return xavA64GcWl(
+					w1,
+					m1,
+					bmap,
+					imap,
+					l2b,
+					jtbls,
+					metaNgc,
+					sn,
+					ln,
+					lf,
+					fnName,
+					alWrap((steps + 1)),
+					lim,
+				)
+			} else {
+				return xavA64GcWl(
+					rest,
+					inM,
+					bmap,
+					imap,
+					l2b,
+					jtbls,
+					metaNgc,
+					sn,
+					ln,
+					lf,
+					fnName,
+					alWrap((steps + 1)),
+					lim,
+				)
+			}
+		} else if (alEq(top, alSym("ret")) || alEq(top, alSym("brk"))) {
+			return xavA64GcWl(
+				rest,
+				inM,
+				bmap,
+				imap,
+				l2b,
+				jtbls,
+				metaNgc,
+				sn,
+				ln,
+				lf,
+				fnName,
+				alWrap((steps + 1)),
+				lim,
+			)
+		} else if alEq(top, alSym("br")) {
+			w1, m1 := xavA64GcPushJtbls(jtbls, st1, l2b, rest, inM)
+			return xavA64GcWl(
+				w1,
+				m1,
+				bmap,
+				imap,
+				l2b,
+				jtbls,
+				metaNgc,
+				sn,
+				ln,
+				lf,
+				fnName,
+				alWrap((steps + 1)),
+				lim,
+			)
+		} else if alEq(top, alSym("b")) {
+			ti := alMapGetOr(l2b, xavLblKey(xavI1(lastIns)), -1)
+			if (ti >= 0) {
+				w1, m1 := xavA64GcPush(ti, st1, rest, inM)
+				return xavA64GcWl(
+					w1,
+					m1,
+					bmap,
+					imap,
+					l2b,
+					jtbls,
+					metaNgc,
+					sn,
+					ln,
+					lf,
+					fnName,
+					alWrap((steps + 1)),
+					lim,
+				)
+			} else {
+				return xavA64GcWl(
+					rest,
+					inM,
+					bmap,
+					imap,
+					l2b,
+					jtbls,
+					metaNgc,
+					sn,
+					ln,
+					lf,
+					fnName,
+					alWrap((steps + 1)),
+					lim,
+				)
+			}
+		} else {
+			tgt := func() any { if (alEq(top, alSym("tbz")) || alEq(top, alSym("tbnz"))) { return xavI3(lastIns) }; return xavI2(lastIns) }()
+			ti := alMapGetOr(l2b, xavLblKey(tgt), -1)
+			cfxm := alAt(st1, 12)
+			cinv := alAt(st1, 13)
+			cc := func() any { if alEq(top, alSym("bcond")) { return xavI1(lastIns) }; return "" }()
+			eqP := (alEqual(cc, "eq") || alEqual(cc, "e"))
+			neP := alEqual(cc, "ne")
+			stT := func() any {
+				if (alEq(top, alSym("bcond")) && alTruthy(eqP) && (cinv == -1) && (!(cfxm == 0))) {
+					return xavA64GcRefineFx(st1, cfxm)
+				} else if alEq(top, alSym("cbz")) {
+					br_2 := xavI1(lastIns)
+					s0 := func() any { if alTruthy(fixnump(br_2)) { return xavA64GcRefineZero(st1, br_2) }; return st1 }()
+					if (alTruthy(fixnump(br_2)) && (cinv >= 0) && (br_2 == cinv) && (!(cfxm == 0))) {
+						return xavA64GcRefineFx(s0, cfxm)
+					} else {
+						return s0
+					}
+				} else {
+					return st1
+				}
+			}()
+			stF := func() any {
+				if (alEq(top, alSym("bcond")) && alTruthy(neP) && (cinv == -1) && (!(cfxm == 0))) {
+					return xavA64GcRefineFx(st1, cfxm)
+				} else if alEq(top, alSym("cbnz")) {
+					br_2 := xavI1(lastIns)
+					s0 := func() any { if alTruthy(fixnump(br_2)) { return xavA64GcRefineZero(st1, br_2) }; return st1 }()
+					if (alTruthy(fixnump(br_2)) && (cinv >= 0) && (br_2 == cinv) && (!(cfxm == 0))) {
+						return xavA64GcRefineFx(s0, cfxm)
+					} else {
+						return s0
+					}
+				} else {
+					return st1
+				}
+			}()
+			w1, m1 := func() any { if (ti >= 0) { return xavA64GcPush(ti, stT, rest, inM) }; return alValues(rest, inM) }()
+			w2, m2 := func() any { if (alWrap((bi + 1)) < alLen(bmap)) { return xavA64GcPush(alWrap((bi + 1)), stF, w1, m1) }; return alValues(w1, m1) }()
+			return xavA64GcWl(
+				w2,
+				m2,
+				bmap,
+				imap,
+				l2b,
+				jtbls,
+				metaNgc,
+				sn,
+				ln,
+				lf,
+				fnName,
+				alWrap((steps + 1)),
+				lim,
+			)
+		}
+	}
+}
+
+// Verify R1-R4 GC-root value-kind invariants on one AArch64 MIR function entry `fent`.
+// local
+func xavA64GcVerifyFn(fent []any, lmod any, cfg any, sn XaiStrSet, ln XaiStrSet, lf XaiStrSet) (bool, string) {
+	fnName := nth(0, fent)
+	metaNgc := nth(1, fent)
+	insts := nth(4, fent)
+	jtbls := func() any { if (xavListLen(fent) >= 6) { return nth(5, fent) }; return nil }()
+	imap := func() any { if pairp(cfg) { return nth(0, cfg) }; return alApply(vec, insts) }()
+	ix := func() any { if pairp(cfg) { return nil }; return xavA64IndexLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, map[any]any{}) }()
+	bmap := func() any { if pairp(cfg) { return nth(1, cfg) }; return alApply(vec, nth(0, ix)) }()
+	l2b := func() any { if pairp(cfg) { return nth(3, cfg) }; return nth(1, ix) }()
+	nb := alLen(bmap)
+	epfix, expfix := xavA64GcEntryPfix(fent, lmod)
+	return xavA64GcWl(
+		[]any{0},
+		alPut(map[any]any{}, 0, xavA64GcEntrySt(epfix, expfix)),
+		bmap,
+		imap,
+		l2b,
+		jtbls,
+		metaNgc,
+		sn,
+		ln,
+		lf,
+		fnName,
+		0,
+		alWrap((256 + alWrap((nb * 32)))),
+	)
+}
+
+// Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions in `mir-fns`.
+func xavA64GcR14VerifyMod(mirFns []any, lmod any, cfgm map[any]any, strictNoalloc XaiStrSet) (bool, string) {
+	ln := xavA64GcLocalNogc(mirFns, cfgm, strictNoalloc)
+	lf := xavA64GcLocalFixret(mirFns, lmod)
+	return xavA64GcVerifyModLoop(mirFns, lmod, cfgm, strictNoalloc, ln, lf)
+}
+
+// Loop verifying every function in `fents` under `xav-a64-gc-verify-fn`.
+// local
+func xavA64GcVerifyModLoop(fents []any, lmod any, cfgm map[any]any, sn XaiStrSet, ln XaiStrSet, lf XaiStrSet) (bool, string) {
+	if (fents == nil) {
+		return true, "OK"
+	} else {
+		fe := alHead(fents)
+		nm := func() any { if (pairp(fe) && stringp(nth(0, fe))) { return nth(0, fe) }; return "" }()
+		ok, msg := xavA64GcVerifyFn(fe, lmod, alMapGetOr(cfgm, nm, nil), sn, ln, lf)
+		if (!alTruthy(ok)) {
+			return nil, msg
+		} else {
+			return xavA64GcVerifyModLoop(alTail(fents), lmod, cfgm, sn, ln, lf)
 		}
 	}
 }

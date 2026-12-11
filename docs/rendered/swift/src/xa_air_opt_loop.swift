@@ -4047,8 +4047,9 @@ func xaAirOptLoopPhases(_ fn: Any?) -> Any? {
     let f1a = (nth(2, p1) > 0 ? xaAirOptLFnCore(nth(0, p1)) : nth(0, p1))
     let f1b = (nth(2, p1) > 0 ? xaWordLBceSarFn(f1a) : f1a)
     let f1 = (f1b == f1a ? f1a : xaAirOptLFnCore(f1b))
-    let noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
-    let pv = (noVec != nil ? [f1, nth(1, p1), nth(2, p1)] : xaAirOptLoopVecPhase(f1, nth(1, p1), nth(2, p1), 4))
+    let noVec = (xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec") != nil ||
+        xaAirOptLicmTagP(xaAirFnAttrs(f1), "opt-size") != nil)
+    let pv = (noVec != nil ? [f1, nth(1, p1), nth(2, p1)] : xaAirOptLoopVecPhaseAll(f1, nth(1, p1), nth(2, p1), 4))
     let vd = nth(2, pv) > nth(2, p1)
     let f2 = (vd != nil ? xaAirOptLFnCore(nth(0, pv)) : nth(0, pv))
     let pm = (vd != nil ? [f2, nth(1, pv), nth(2, pv), nil] : xaAirOptLoopPhaseC("mbce", f2, nth(1, pv), nth(2, pv), 6, nth(3, p1)))

@@ -7467,6 +7467,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }();
   const auto fx_fast0 = al_put(al_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast);
   const auto fx_fast = al_if((!al_is_null(bm1)), [&]() { return al_put(fx_fast0, "b32-map", bm1); }, [&]() { return fx_fast0; });
+  const auto simd_m = [&]() -> AlVal {
+    if (al_truthy(can_b32) &&
+      (!(al_truthy(xa_be_wasm_o(mc, "no-simd")))) &&
+      (!(al_truthy(xa_be_wasm_o(mc, "compact"))))) {
+      return xa_be_wasm_f64x2_match_dist(blks, bi, le, iv_sym, bm1, fx_fast);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto pre_r = [&]() -> AlVal {
+    if (al_is_null(simd_m)) {
+      return al_cons(al_nth(int64_t{1}, hb), al_nth(int64_t{2}, hb));
+    } else {
+      return xa_be_wasm_emit_f64x2_dist_preloop(
+        simd_m,
+        fx_fast,
+        al_nth(int64_t{2}, hb),
+        al_nth(int64_t{1}, hb)
+      );
+    }
+  }();
   const auto rf = xa_be_wasm_scfg_emit_inner_loop(
     blks,
     bi,
@@ -7477,8 +7498,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     iskip,
     ls_if,
     fx_fast,
-    al_nth(int64_t{2}, hb),
-    al_nth(int64_t{1}, hb),
+    al_tail(pre_r),
+    al_head(pre_r),
     iv_sym
   );
   const auto rs = xa_be_wasm_scfg_emit_inner_loop(
@@ -9396,8 +9417,39 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+/// Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+/// `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
 [[nodiscard]] AlVal xa_be_wasm_vmem_addr_unck(auto base, auto off, auto max_mo, auto fx, auto mc, auto acc) {
-  if (al_eq(xa_air_v_op_tag(off), al_sym("imm-i"))) {
+  const auto bm = al_get(fx, "b32-map");
+  const auto bl = al_if(((!al_is_null(bm)) && al_eq(xa_air_v_op_tag(base), al_sym("var"))), [&]() { return al_get(bm, al_str(xa_air_v_op_arg1(base))); }, [&]() { return nullptr; });
+  const auto sp = al_get(fx, "mchk-span");
+  const auto aff = al_if(al_is_null(sp), [&]() { return nullptr; }, [&]() { return al_get(sp, "aff"); });
+  const auto ap = al_if(((!al_is_null(aff)) && al_eq(xa_air_v_op_tag(off), al_sym("var"))), [&]() { return al_get(aff, al_str(xa_air_v_op_arg1(off))); }, [&]() { return nullptr; });
+  const auto il = [&]() -> AlVal {
+    if ((!al_is_null(bm)) &&
+      (!al_is_null(ap)) &&
+      (al_tail(ap) >= int64_t{0}) &&
+      (al_tail(ap) <= max_mo)) {
+      return al_get(bm, al_head(ap));
+    } else {
+      return nullptr;
+    }
+  }();
+  if (!al_is_null(il)) {
+    const auto r0 = [&]() -> AlVal {
+      if (!al_is_null(bl)) {
+        return al_cons(xa_obj_wasm_local_get(bl, acc), mc);
+      } else {
+        const auto rb = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
+        return al_cons(xa_obj_wasm_op(int64_t{167}, al_head(rb)), al_tail(rb));
+      }
+    }();
+    return al_list(
+      xa_obj_wasm_op(int64_t{106}, xa_obj_wasm_local_get(il, al_head(r0))),
+      al_tail(r0),
+      al_tail(ap)
+    );
+  } else if (al_eq(xa_air_v_op_tag(off), al_sym("imm-i"))) {
     const auto k = xa_air_v_op_arg1(off);
     const auto r0 = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
     if ((k >= int64_t{0}) && (k <= max_mo)) {
@@ -9450,6 +9502,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         mc,
         acc
       );
+    } else if (al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc))) {
+      const auto ri = xa_be_wasm_addr_inline(
+        al_nth(int64_t{1}, args),
+        al_nth(int64_t{2}, args),
+        int64_t{16},
+        fx,
+        mc,
+        acc
+      );
+      return al_list(al_head(ri), al_tail(ri), xa_be_wasm_moff(al_nth(int64_t{2}, args)));
     } else {
       return xa_be_wasm_vmem_addr(al_nth(int64_t{1}, args), al_nth(int64_t{2}, args), fx, mc, acc);
     }

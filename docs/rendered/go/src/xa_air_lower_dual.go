@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -177,6 +177,568 @@ func alDel(m any, k any) map[any]any {
 	out := make(map[any]any, len(mp))
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+
+// Single-pass `let` binding splitter for `xa-air-l-cw-ev-form`: returns `(names . rhss)` or `'bad` on malformed binding.
+func xaAirLCwLetSplit(bs any, nacc any, racc any) any {
+	if (bs == nil) {
+		return alCons(reverse(nacc), reverse(racc))
+	} else if (!pairp(bs)) {
+		return alSym("bad")
+	} else {
+		p := xaAirLLetBindName(alHead(bs))
+		if (p == nil) {
+			return alSym("bad")
+		} else {
+			return xaAirLCwLetSplit(alTail(bs), alCons(alHead(p), nacc), alCons(nth(1, p), racc))
+		}
+	}
+}
+
+// Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`) against symbol-keyed local scope `vm`.
+func xaAirLCwCondDefaultP(tst any, vm any, fnSigs any) any {
+	if alEq(tst, true) {
+		return ((!(alHas(vm, true))) && (!(alTruthy(xaSbHasP("t", fnSigs)))))
+	} else if alEq(tst, alSym("else")) {
+		return ((!(alHas(vm, alSym("else")))) && (!(alTruthy(xaSbHasP("else", fnSigs)))))
+	} else if alEq(tst, alSym("otherwise")) {
+		return ((!(alHas(vm, alSym("otherwise")))) && (!(alTruthy(xaSbHasP("otherwise", fnSigs)))))
+	} else {
+		return nil
+	}
+}
+
+// Filter caller list `ks` to names present in `dm` so non-`dm` callers recorded by `xa-air-l-cwh-walk-ext` never enter `xa-air-l-cw-fix-loop`.
+// local
+func xaAirLCwhOnlyDm(ks any, dm any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaAirLCwhOnlyDm(
+			alTail(ks),
+			dm,
+			func() any { if alTruthy(xaSbHasP(alHead(ks), dm)) { return alCons(alHead(ks), acc) }; return acc }(),
+		)
+	}
+}
+
+// Worklist fixpoint body of `xa-air-l-cw-fix` after optional initial queue ordering.
+func xaAirLCwFixLoop(q any, qs any, dm any, ctx any, fuel any, logs any) any {
+	if (q == nil) {
+		return alCons(ctx, logs)
+	} else if (fuel <= 0) {
+		return alCons(xaAirLCwCtxSet(ctx, 4, xaAirLCwNoneKinds(mapKeys(alVecRef(ctx, 4)), alVecRef(ctx, 4))), nil)
+	} else {
+		nm := alHead(q)
+		qs1 := alDel(qs, nm)
+		de := xaSbGetVal(nm, dm)
+		if (de == nil) {
+			return xaAirLCwFixLoop(alTail(q), qs1, dm, ctx, fuel, logs)
+		} else {
+			r := xaAirLCwWalkDefSq(
+				alHead(de),
+				alTail(de),
+				xaAirLCwCtxSet(xaAirLCwCtxSet(ctx, 6, nm), 7, []any{alSym("log")}),
+			)
+			ctx1 := xaAirLCwCtxSet(alTail(r), 7, nil)
+			nlogs := xaSbPut(nm, alCons(alHead(r), reverse(alTail(alVecRef(alTail(r), 7)))), logs)
+			old := xaSbGetVal(nm, alVecRef(ctx1, 4))
+			nk := xaAirLCwJoin(old, alHead(r))
+			if alEqual(nk, old) {
+				return xaAirLCwFixLoop(alTail(q), qs1, dm, ctx1, alWrap((fuel - 1)), nlogs)
+			} else {
+				ctx2 := xaAirLCwCtxSet(ctx1, 4, xaSbPut(nm, nk, alVecRef(ctx1, 4)))
+				cs := xaSbGetVal(nm, alVecRef(ctx2, 5))
+				ks := func() any { if (cs == nil) { return nil }; return xaAirLCwhOnlyDm(mapKeys(cs), dm, nil) }()
+				eq1 := xaAirLCwEnqueue(
+					func() any {
+						if (alTruthy(xaSbHasP(nm, cs)) &&
+							(!alTruthy(xaAirLCwMvP(nk))) &&
+							alTruthy(xaAirLCwTailSelfP(nm, nth(4, alHead(de))))) {
+							return xaAirLCwDropName(ks, nm, nil)
+						} else {
+							return ks
+						}
+					}(),
+					alTail(q),
+					qs1,
+				)
+				return xaAirLCwFixLoop(alHead(eq1), alTail(eq1), dm, ctx2, alWrap((fuel - 1)), nlogs)
+			}
+		}
+	}
+}
+
+// Collect uniquely-named non-`dm` definitions (e.g. return-guarded defs) into `(ext-dm . ext-ord)` so `xa-air-l-cwh-solve-fast`
+// caches their call/escape event logs and `dm`-callee edges, avoiding repeated full AST walks across `iter-inc` rounds.
+// local
+// !unique: em: !map, dups: !map
+func xaAirLCwhExtDefs(defs any, sqs any, dm any, em map[any]any, dups map[any]any, ord any) any {
+	if (defs == nil) {
+		return alCons(em, reverse(ord))
+	} else {
+		d := alHead(defs)
+		sq := alHead(sqs)
+		nm := nth(0, d)
+		if ((!stringp(nm)) || alTruthy(xaSbHasP(nm, dm)) || alHas(dups, nm)) {
+			return xaAirLCwhExtDefs(alTail(defs), alTail(sqs), dm, em, dups, ord)
+		} else if alHas(em, nm) {
+			return xaAirLCwhExtDefs(alTail(defs), alTail(sqs), dm, alDel(em, nm), alPut(dups, nm, true), ord)
+		} else {
+			return xaAirLCwhExtDefs(
+				alTail(defs),
+				alTail(sqs),
+				dm,
+				alPut(em, nm, alCons(d, sq)),
+				dups,
+				alCons(nm, ord),
+			)
+		}
+	}
+}
+
+// Walk non-`dm` definitions `names` once with logging enabled (`cur-fn` set when `rec-callers` is true so `dm` callees
+// record their non-`dm` callers), returning `(ctx . ext-logs)`.
+// local
+func xaAirLCwhWalkExt(names any, extDm any, ctx any, extLogs any, recCallers any) any {
+	if (names == nil) {
+		return alCons(ctx, extLogs)
+	} else {
+		nm := alHead(names)
+		de := xaSbGetVal(nm, extDm)
+		if (de == nil) {
+			return xaAirLCwhWalkExt(alTail(names), extDm, ctx, extLogs, recCallers)
+		} else {
+			c0 := xaAirLCwCtxSet(
+				xaAirLCwCtxSet(ctx, 6, func() any { if alTruthy(recCallers) { return nm }; return nil }()),
+				7,
+				[]any{alSym("log")},
+			)
+			r := xaAirLCwWalkDefSq(alHead(de), alTail(de), c0)
+			ctx1 := xaAirLCwCtxSet(xaAirLCwCtxSet(alTail(r), 7, nil), 6, nil)
+			nlogs := xaSbPut(nm, alCons(alHead(r), reverse(alTail(alVecRef(alTail(r), 7)))), extLogs)
+			return xaAirLCwhWalkExt(alTail(names), extDm, ctx1, nlogs, recCallers)
+		}
+	}
+}
+
+// Replay cached event logs from both `logs` (`dm`) and `ext-logs` (`ext-dm`) in exact definition order, falling back to
+// `xa-air-l-cw-walk-def-sq` only for uncached or duplicate-named definitions.
+// local
+func xaAirLCwScanLogged2(defs any, sqs any, dm any, extDm any, logs any, extLogs any, ctx any, bks any) any {
+	if (defs == nil) {
+		return alCons(ctx, bks)
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		lg := func() any { if stringp(nm) { return xaSbGetVal(nm, logs) }; return nil }()
+		de := func() any { if (lg == nil) { return nil }; return xaSbGetVal(nm, dm) }()
+		elg := func() any {
+			if (pairp(de) && alEq(alHead(de), d)) {
+				return nil
+			} else if stringp(nm) {
+				return xaSbGetVal(nm, extLogs)
+			} else {
+				return nil
+			}
+		}()
+		ede := func() any { if (elg == nil) { return nil }; return xaSbGetVal(nm, extDm) }()
+		r := func() any {
+			if (pairp(de) && alEq(alHead(de), d)) {
+				return alCons(alHead(lg), xaAirLCwReplay(alTail(lg), ctx))
+			} else if (pairp(ede) && alEq(alHead(ede), d)) {
+				return alCons(alHead(elg), xaAirLCwReplay(alTail(elg), ctx))
+			} else {
+				return xaAirLCwWalkDefSq(d, alHead(sqs), ctx)
+			}
+		}()
+		return xaAirLCwScanLogged2(
+			alTail(defs),
+			alTail(sqs),
+			dm,
+			extDm,
+			logs,
+			extLogs,
+			alTail(r),
+			func() any { if stringp(nm) { return xaSbPut(nm, alHead(r), bks) }; return bks }(),
+		)
+	}
+}
+
+// Backward BFS over `callers0` restricted to `dm` from `hyps` keys, returning `(aff-list . aff-set)`.
+// local
+// !unique: seen: !map
+func xaAirLCwhAffBfs(wl any, q any, callers any, dm any, seen map[any]any, acc any) any {
+	if (wl == nil) {
+		if (q == nil) {
+			return alCons(acc, seen)
+		} else {
+			return xaAirLCwhAffBfs(reverse(q), nil, callers, dm, seen, acc)
+		}
+	} else {
+		cs := xaSbGetVal(alHead(wl), callers)
+		ks := func() any { if (cs == nil) { return nil }; return mapKeys(cs) }()
+		return xaAirLCwhAffBfsAdd(ks, alTail(wl), q, callers, dm, seen, acc)
+	}
+}
+
+// Enqueue unseen `dm` callers `ks` onto the backward BFS frontier.
+// local
+// !unique: seen: !map
+func xaAirLCwhAffBfsAdd(ks any, wl any, q any, callers any, dm any, seen map[any]any, acc any) any {
+	if (ks == nil) {
+		return xaAirLCwhAffBfs(wl, q, callers, dm, seen, acc)
+	} else {
+		c := alHead(ks)
+		if (alTruthy(xaSbHasP(c, dm)) && (!(alHas(seen, c)))) {
+			return xaAirLCwhAffBfsAdd(
+				alTail(ks),
+				wl,
+				alCons(c, q),
+				callers,
+				dm,
+				alPut(seen, c, true),
+				alCons(c, acc),
+			)
+		} else {
+			return xaAirLCwhAffBfsAdd(alTail(ks), wl, q, callers, dm, seen, acc)
+		}
+	}
+}
+
+// Seed backward BFS with hypothesis targets in `dm`.
+// local
+// !unique: seen: !map
+func xaAirLCwhAffSeed(ks any, callers any, dm any, wl any, seen map[any]any) any {
+	if (ks == nil) {
+		return xaAirLCwhAffBfs(wl, nil, callers, dm, seen, wl)
+	} else {
+		nm := alHead(ks)
+		if (alTruthy(xaSbHasP(nm, dm)) && (!(alHas(seen, nm)))) {
+			return xaAirLCwhAffSeed(alTail(ks), callers, dm, alCons(nm, wl), alPut(seen, nm, true))
+		} else {
+			return xaAirLCwhAffSeed(alTail(ks), callers, dm, wl, seen)
+		}
+	}
+}
+
+// Reset return kinds of affected `dm` names `xs` to `'bot`.
+// local
+func xaAirLCwhResetRk(xs any, rk any) any {
+	if (xs == nil) {
+		return rk
+	} else {
+		return xaAirLCwhResetRk(alTail(xs), xaSbPut(alHead(xs), alSym("bot"), rk))
+	}
+}
+
+// Mark every `ext-dm` name in `ks` inside `dirty` and prepend unseen ones to `ord`.
+// local
+func xaAirLCwhMarkExt(ks any, extDm any, dirty any, ord any) any {
+	if (ks == nil) {
+		return alCons(dirty, ord)
+	} else {
+		nm := alHead(ks)
+		if (alTruthy(xaSbHasP(nm, extDm)) && (!(alHas(dirty, nm)))) {
+			return xaAirLCwhMarkExt(alTail(ks), extDm, alPut(dirty, nm, true), alCons(nm, ord))
+		} else {
+			return xaAirLCwhMarkExt(alTail(ks), extDm, dirty, ord)
+		}
+	}
+}
+
+// Mark every `ext-dm` direct caller of an `aff` function whose inferred return kind changed between `rk0` and `rk1`.
+// local
+func xaAirLCwhDirtyExtCallers(aff any, rk0 any, rk1 any, callers0 any, extDm any, dirty any, ord any) any {
+	if (aff == nil) {
+		return ord
+	} else {
+		nm := alHead(aff)
+		if alEqual(xaSbGetVal(nm, rk1), xaSbGetVal(nm, rk0)) {
+			return xaAirLCwhDirtyExtCallers(alTail(aff), rk0, rk1, callers0, extDm, dirty, ord)
+		} else {
+			cs := xaSbGetVal(nm, callers0)
+			r := func() any { if (cs == nil) { return alCons(dirty, ord) }; return xaAirLCwhMarkExt(mapKeys(cs), extDm, dirty, ord) }()
+			return xaAirLCwhDirtyExtCallers(alTail(aff), rk0, rk1, callers0, extDm, alHead(r), alTail(r))
+		}
+	}
+}
+
+// Base closed-world walk caching both `dm` logs and non-`dm` (`ext-dm`) logs + callers for incremental rounds.
+// local
+func xaAirLCwhPassRaw(defs any, sqs any, ir any, ext any, cands any, fnSigs any, elig any) any {
+	dm := alHead(ir)
+	names := alTail(ir)
+	extDm := alHead(ext)
+	extOrd := alTail(ext)
+	bottoms := xaAirLCwBotKinds(names, map[any]any{})
+	eh := alCons(elig, map[any]any{})
+	ctx0 := []any{
+		cands,
+		fnSigs,
+		map[any]any{},
+		map[any]any{},
+		bottoms,
+		map[any]any{},
+		nil,
+		nil,
+		map[any]any{},
+		map[any]any{},
+		eh,
+		map[any]any{},
+		map[any]any{},
+	}
+	fx_2 := xaAirLCwFix(
+		names,
+		bottoms,
+		dm,
+		ctx0,
+		alWrap((alWrap((8 * xaListLen(names))) + 64)),
+		map[any]any{},
+	)
+	ctx1 := alHead(fx_2)
+	logs0 := alTail(fx_2)
+	if (logs0 == nil) {
+		sctx := []any{
+			cands,
+			fnSigs,
+			xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+			map[any]any{},
+			alVecRef(ctx1, 4),
+			map[any]any{},
+			nil,
+			nil,
+			alVecRef(ctx1, 8),
+			alVecRef(ctx1, 9),
+			eh,
+			map[any]any{},
+			map[any]any{},
+		}
+		sr := xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{})
+		return []any{sr, ctx1, nil, nil}
+	} else {
+		er := xaAirLCwhWalkExt(extOrd, extDm, ctx1, map[any]any{}, true)
+		ctx2 := alHead(er)
+		extLogs0 := alTail(er)
+		sctx := []any{
+			cands,
+			fnSigs,
+			xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+			map[any]any{},
+			alVecRef(ctx2, 4),
+			map[any]any{},
+			nil,
+			nil,
+			alVecRef(ctx2, 8),
+			alVecRef(ctx2, 9),
+			eh,
+			map[any]any{},
+			map[any]any{},
+		}
+		sr := xaAirLCwScanLogged2(defs, sqs, dm, extDm, logs0, extLogs0, sctx, map[any]any{})
+		return []any{sr, ctx2, logs0, extLogs0}
+	}
+}
+
+// Incremental closed-world walk under `hyps`: re-walks only affected `dm` defs and dirty `ext-dm` defs (those in `hyps`
+// or directly calling a `dm` function whose return kind changed), replaying all other cached logs in exact `defs` order.
+// local
+func xaAirLCwhPassInc(defs any, sqs any, ir any, ext any, cands any, fnSigs any, elig any, hyps any, base any) any {
+	logs0 := nth(2, base)
+	if (logs0 == nil) {
+		return xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps)
+	} else {
+		dm := alHead(ir)
+		names := alTail(ir)
+		extDm := alHead(ext)
+		extLogs0 := nth(3, base)
+		ctxB := nth(1, base)
+		rk0 := alVecRef(ctxB, 4)
+		callers0 := alVecRef(ctxB, 5)
+		bcache0 := alVecRef(ctxB, 8)
+		rcache0 := alVecRef(ctxB, 9)
+		aff := xaAirLCwhAffSeed(mapKeys(hyps), callers0, dm, nil, map[any]any{})
+		affList := alHead(aff)
+		affSet := alTail(aff)
+		eh := alCons(elig, hyps)
+		d0 := xaAirLCwhMarkExt(mapKeys(hyps), extDm, map[any]any{}, nil)
+		if (affList == nil) {
+			c0 := []any{
+				cands,
+				fnSigs,
+				map[any]any{},
+				map[any]any{},
+				rk0,
+				map[any]any{},
+				nil,
+				nil,
+				bcache0,
+				rcache0,
+				eh,
+				map[any]any{},
+				map[any]any{},
+			}
+			er := func() any { if (alTail(d0) == nil) { return alCons(c0, extLogs0) }; return xaAirLCwhWalkExt(alTail(d0), extDm, c0, extLogs0, nil) }()
+			c1 := alHead(er)
+			sctx := []any{
+				cands,
+				fnSigs,
+				xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+				map[any]any{},
+				rk0,
+				map[any]any{},
+				nil,
+				nil,
+				alVecRef(c1, 8),
+				alVecRef(c1, 9),
+				eh,
+				map[any]any{},
+				map[any]any{},
+			}
+			return xaAirLCwScanLogged2(defs, sqs, dm, extDm, logs0, alTail(er), sctx, map[any]any{})
+		} else {
+			rkSeed := xaAirLCwhResetRk(affList, rk0)
+			ctx0 := []any{
+				cands,
+				fnSigs,
+				map[any]any{},
+				map[any]any{},
+				rkSeed,
+				callers0,
+				nil,
+				nil,
+				bcache0,
+				rcache0,
+				eh,
+				map[any]any{},
+				map[any]any{},
+			}
+			fx_2 := xaAirLCwFix(affList, affSet, dm, ctx0, alWrap((alWrap((8 * xaListLen(names))) + 64)), logs0)
+			ctx1 := alHead(fx_2)
+			logs1 := alTail(fx_2)
+			if (logs1 == nil) {
+				sctx := []any{
+					cands,
+					fnSigs,
+					xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+					map[any]any{},
+					alVecRef(ctx1, 4),
+					map[any]any{},
+					nil,
+					nil,
+					alVecRef(ctx1, 8),
+					alVecRef(ctx1, 9),
+					eh,
+					map[any]any{},
+					map[any]any{},
+				}
+				return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{})
+			} else {
+				rk1 := alVecRef(ctx1, 4)
+				dord := xaAirLCwhDirtyExtCallers(affList, rk0, rk1, callers0, extDm, alHead(d0), alTail(d0))
+				er := func() any { if (dord == nil) { return alCons(ctx1, extLogs0) }; return xaAirLCwhWalkExt(dord, extDm, ctx1, extLogs0, nil) }()
+				ctx2 := alHead(er)
+				sctx := []any{
+					cands,
+					fnSigs,
+					xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+					map[any]any{},
+					rk1,
+					map[any]any{},
+					nil,
+					nil,
+					alVecRef(ctx2, 8),
+					alVecRef(ctx2, 9),
+					eh,
+					map[any]any{},
+					map[any]any{},
+				}
+				return xaAirLCwScanLogged2(defs, sqs, dm, extDm, logs1, alTail(er), sctx, map[any]any{})
+			}
+		}
+	}
+}
+
+// Incremental hypothesis solver loop using cached `ext-dm` logs.
+// local
+func xaAirLCwhIterFast(defs any, sqs any, ir any, ext any, cands any, fnSigs any, elig any, hyps any, sr0 any, b0 any, round any) any {
+	sr := xaAirLCwhPassInc(defs, sqs, ir, ext, cands, fnSigs, elig, hyps, b0)
+	pr := xaCwhPrune(mapKeys(hyps), hyps, alVecRef(alHead(sr), 11), alVecRef(alHead(sr), 3), nil)
+	if (!alTruthy(alTail(pr))) {
+		return sr
+	} else if ((round >= 4) || (alLen(alHead(pr)) == 0)) {
+		return sr0
+	} else {
+		return xaAirLCwhIterFast(
+			defs,
+			sqs,
+			ir,
+			ext,
+			cands,
+			fnSigs,
+			elig,
+			alHead(pr),
+			sr0,
+			b0,
+			alWrap((round + 1)),
+		)
+	}
+}
+
+// Fast drop-in replacement for `xa-cwh-solve` caching both `dm` and return-guarded `ext-dm` event logs.
+func xaAirLCwhSolveFast(defs any, sqs any, cands any, fnSigs any, elig any) any {
+	ir := xaAirLCwInferDefs(defs, sqs, map[any]any{}, nil)
+	ext := xaAirLCwhExtDefs(defs, sqs, alHead(ir), map[any]any{}, map[any]any{}, nil)
+	b0 := xaAirLCwhPassRaw(defs, sqs, ir, ext, cands, fnSigs, elig)
+	sr0 := nth(0, b0)
+	seeds := xaCwhSeeds(defs, sqs, elig, alHead(sr0), map[any]any{})
+	if (alLen(seeds) == 0) {
+		return sr0
+	} else {
+		return xaAirLCwhIterFast(defs, sqs, ir, ext, cands, fnSigs, elig, seeds, sr0, b0, 0)
+	}
+}
+
+// Filter `defs` to only definitions whose name is present in `pm`.
+func xaAirLRccFilterDefs(defs any, pm any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		return xaAirLRccFilterDefs(
+			alTail(defs),
+			pm,
+			func() any { if (stringp(nm) && alTruthy(xaSbHasP(nm, pm))) { return alCons(d, acc) }; return acc }(),
+		)
+	}
+}
+
+// Attach `(ptys . rty)` to the signature of every function with a raw parameter or return using `fn-sigs` arities directly.
+func xaAirLRccAttachDirect(names any, pm any, rset any, fnSigs any) any {
+	if (names == nil) {
+		return fnSigs
+	} else {
+		nm := alHead(names)
+		sig := xaSbGetVal(nm, fnSigs)
+		if ((!pairp(sig)) || (xaListLen(sig) < 5)) {
+			return xaAirLRccAttachDirect(alTail(names), pm, rset, fnSigs)
+		} else {
+			ptys0 := xaSbGetVal(nm, pm)
+			ptys := func() any { if (ptys0 == nil) { return xaAirLNVals(nth(0, sig), nil) }; return ptys0 }()
+			rty := func() any { if alTruthy(xaSbHasP(nm, rset)) { return "f64" }; return "val" }()
+			return xaAirLRccAttachDirect(
+				alTail(names),
+				pm,
+				rset,
+				xaSbPut(
+					nm,
+					[]any{nth(0, sig), nth(1, sig), nth(2, sig), nth(3, sig), nth(4, sig), alCons(ptys, rty)},
+					fnSigs,
+				),
+			)
+		}
+	}
 }
 
 // True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,

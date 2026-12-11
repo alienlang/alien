@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 76 fns, 0 structs | 14 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2621,11 +2621,37 @@ function xaAcrX64ShaniTrampIr(t2: unknown, rtMod: unknown, optFns: unknown, user
       ? xaRtX64DetectAvx2Onto(t2b)
       : t2b
   );
-  if ((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null))) {
+  if (((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null)) ||
+    (!(xaAirRtInListP("rt_sha1_blocks_shani", refs) === null)))) {
     return xaAirM4bTrampShaniOnlyIr(t2c);
   } else {
     return t2c;
   }
+}
+
+/** Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names. */
+// local
+function xaAcrX64AppendHwLeaves(base: unknown, rtMod: unknown): unknown {
+  const rtNames = xaAirRtFnNamesMap(xaAirModFuncs(rtMod), new Map());
+  const b1 = (al_truthy(xaRtAeadNeededP(rtNames)) ? xaAppendFast(base, xaRtAeadX64Ir()) : base);
+  const b2 = (al_truthy(xaRtEccNeededP(rtNames)) ? xaAppendFast(b1, xaRtEccX64Ir()) : b1);
+  const b3 = (al_truthy(xaRtModexpNeededP(rtNames)) ? xaAppendFast(b2, xaRtModexpX64Ir()) : b2);
+  if (al_truthy(xaRtFfiBmi2NeededP(rtNames))) {
+    return xaAppendFast(b3, xaRtFfiBmi2X64Ir());
+  } else {
+    return b3;
+  }
+}
+
+/** Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts). */
+// local
+function xaAcrX64ObjTd(td0: unknown, libP: unknown): unknown {
+  const base = (
+    (al_truthy(xaTgtLinuxP(td0)) && al_truthy(xaTgtX64P(td0)))
+      ? xaTgtLookup("x86-64-linux-android")
+      : td0
+  );
+  return xaAcrLibTd(base, libP);
 }
 
 /**
@@ -2649,11 +2675,11 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       ? (() => { throw new Error(("acr-compile-x64-obj: unknown target: " + al_str(td))); })()
       : true
   );
-  const td1 = xaAcrLibTd(td0, libP);
+  const td1 = xaAcrX64ObjTd(td0, libP);
   const _achk = (
     (al_truthy(xaTgtX64P(td1)) && al_truthy(xaTgtAndroidP(td1)))
       ? true
-      : (() => { throw new Error(("acr-compile-x64-obj: not an x86-64 Android target: " + al_str(td))); })()
+      : (() => { throw new Error(("acr-compile-x64-obj: not an x86-64 Linux or Android target: " + al_str(td))); })()
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
   const s1 = xaAirM4bStage1UserMtFpc(
@@ -2760,10 +2786,7 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       const t1 = xaAirM4bTrampTryUnwindIrTd(t0, true, (al_truthy(libP) ? libP : hasFfi));
       const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
       const t3 = xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs);
-      const trampIr = xaRtFfiBmi2MaybeAppend(
-        xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), null, null), tail(pswap)),
-        rtMod
-      );
+      const trampIr = xaAcrX64AppendHwLeaves(xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), null, null), tail(pswap)), rtMod);
       const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);
       const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), td1, fnLblMap);
       const saP = xaObjSaAnchorP(libP, exps, cbs);
@@ -2855,7 +2878,7 @@ export function xaAcrCompileX64ObjCli(): unknown {
   const filePath = (opts.get("file") ?? null);
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
   const libPfx = (opts.get("lib-prefix") ?? null);
-  const o2 = al_bool((!((opts.get("o2") ?? null) === null)));
+  const o2 = (opts.get("o2") ?? null);
   const _chk1 = (
     (stringp(outObj) && (al_len(outObj) > 0n))
       ? true

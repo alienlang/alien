@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 207 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -383,7 +383,8 @@ func xaFfiAtomicParamTypeValidP(ty any) any {
 			alEqual(ty, "f32") ||
 			alEqual(ty, "bool") ||
 			alEqual(ty, "c-ptr") ||
-			alEqual(ty, "c-str")))
+			alEqual(ty, "c-str") ||
+			alEqual(ty, "c-bytes")))
 }
 
 // Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
@@ -437,7 +438,7 @@ func xaFfiTypeToAlienNorm(ty any) any {
 		return "f64"
 	} else if alEqual(ty, "bool") {
 		return "bool"
-	} else if alEqual(ty, "c-str") {
+	} else if (alEqual(ty, "c-str") || alEqual(ty, "c-bytes")) {
 		return "str"
 	} else {
 		return 0
@@ -478,7 +479,7 @@ func xaFfiAlienTypeCompatP(ffiTy any, normTy any, rawTy any, isRetP any) any {
 		return alEqual(normTy, "f64")
 	} else if alEqual(ffiTy, "bool") {
 		return alEqual(normTy, "bool")
-	} else if alEqual(ffiTy, "c-str") {
+	} else if (alEqual(ffiTy, "c-str") || alEqual(ffiTy, "c-bytes")) {
 		return alEqual(normTy, "str")
 	} else {
 		return nil
@@ -504,8 +505,8 @@ func xaFfiParseCFnType(raw any, ctx any) any {
 		} else {
 			ps := xaFfiParseParamsLoopOpts(rawPs, nil, nil, alCat(ctx, " c-fn"), nil, true)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as c-fn return type")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as c-fn return type")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid c-fn return type ", alStr(rawRet)))))
 			} else {
@@ -548,6 +549,8 @@ func xaFfiParseParamsLoopOpts(ps any, seen any, acc any, ctx any, allowCfn any, 
 				ty := xaFfiTypeTok(rawTy)
 				if alEqual(ty, "void") {
 					panic(alCat("FFI error in ", alCat(ctx, ": void is only allowed as a return type")))
+				} else if (alEqual(ty, "c-bytes") && (alTruthy(allowCfn) || alTruthy(inCfn))) {
+					panic(alCat("FFI error in ", alCat(ctx, ": c-bytes is only supported in export-c parameters in v1")))
 				} else if (xaFfiAtomicParamTypeValidP(ty) == nil) {
 					panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI parameter type ", alStr(rawTy)))))
 				} else {
@@ -659,8 +662,8 @@ func xaFfiParseExtern(form any) any {
 			ctx := alCat("extern-c ", alStr(anameSym))
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, true, nil)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
@@ -740,8 +743,8 @@ func xaFfiParseExport(form any) any {
 			ctx := alCat("export-c ", cSym)
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, nil)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
@@ -779,8 +782,8 @@ func xaFfiParseCallback(form any) any {
 			ctx := alCat("ffi-callback ", alStr(afnSym))
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, true)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
@@ -2275,6 +2278,8 @@ func xaFfiTypeToC99(ty any) any {
 		return "void *"
 	} else if alEqual(ty, "c-str") {
 		return "const char *"
+	} else if alEqual(ty, "c-bytes") {
+		return "const uint8_t *"
 	} else if alEqual(ty, "void") {
 		return "void"
 	} else {
@@ -2538,9 +2543,12 @@ func xaFfiC99ParamsLoopCb(ps any, idx any, seen any, cbMap any, acc any) any {
 		p := alHead(ps)
 		pnm0 := xaFfiCParamName(alHead(p), idx)
 		pnm := xaFfiC99DedupParam(pnm0, idx, seen)
-		nseen := alPut(seen, pnm, true)
+		nseen0 := alPut(seen, pnm, true)
+		isCb := alEqual(alTail(p), "c-bytes")
+		lnm := func() any { if alTruthy(isCb) { return xaFfiC99DedupParam(alCat(pnm, "_len"), idx, nseen0) }; return "" }()
+		nseen := func() any { if alTruthy(isCb) { return alPut(nseen0, lnm, true) }; return nseen0 }()
 		cty := xaFfiTypeToC99WithCb(alTail(p), cbMap)
-		decl := xaFfiC99Decl(cty, pnm)
+		decl := func() any { if alTruthy(isCb) { return alCat(xaFfiC99Decl("const uint8_t *", pnm), alCat(", ", xaFfiC99Decl("size_t", lnm))) }; return xaFfiC99Decl(cty, pnm) }()
 		nacc := func() any { if (idx == 0) { return decl }; return alCat(acc, alCat(", ", decl)) }()
 		return xaFfiC99ParamsLoopCb(alTail(ps), alWrap((idx + 1)), nseen, cbMap, nacc)
 	}
@@ -2935,7 +2943,25 @@ func xaFfiClassifyIndep8Loop(ps any, idx any, gpr any, fpr any, stkOff any, maxG
 		ty := xaFfiParamTyOf(alHead(ps))
 		sz := xaFfiTypeSize(ty)
 		isFpr := xaFfiTypeIsFprP(ty)
-		if (alTruthy(isFpr) && (fpr < 8)) {
+		if alEqual(ty, "c-bytes") {
+			pCls := func() any { if (gpr < maxGpr) { return "gpr" }; return "stack" }()
+			pSlot := func() any { if (gpr < maxGpr) { return gpr }; return stkOff }()
+			g1 := func() any { if (gpr < maxGpr) { return alWrap((gpr + 1)) }; return gpr }()
+			s1 := func() any { if (gpr < maxGpr) { return stkOff }; return alWrap((stkOff + 8)) }()
+			lCls := func() any { if (g1 < maxGpr) { return "gpr" }; return "stack" }()
+			lSlot := func() any { if (g1 < maxGpr) { return g1 }; return s1 }()
+			g2 := func() any { if (g1 < maxGpr) { return alWrap((g1 + 1)) }; return g1 }()
+			s2 := func() any { if (g1 < maxGpr) { return s1 }; return alWrap((s1 + 8)) }()
+			return xaFfiClassifyIndep8Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				g2,
+				fpr,
+				s2,
+				maxGpr,
+				alCons([]any{idx, "cbytes", alCons(pCls, pSlot), alCons(lCls, lSlot)}, acc),
+			)
+		} else if (alTruthy(isFpr) && (fpr < 8)) {
 			return xaFfiClassifyIndep8Loop(
 				alTail(ps),
 				alWrap((idx + 1)),
@@ -2978,7 +3004,25 @@ func xaFfiClassifyAppleA64Loop(ps any, idx any, gpr any, fpr any, stkOff any, nf
 		sz := xaFfiTypeSize(ty)
 		isFpr := xaFfiTypeIsFprP(ty)
 		isVar := ((nfixed > 0) && (idx >= nfixed))
-		if alTruthy(isVar) {
+		if alEqual(ty, "c-bytes") {
+			pCls := func() any { if (gpr < 8) { return "gpr" }; return "stack" }()
+			pOff := func() any { if (gpr < 8) { return gpr }; return xaFfiAlignUp(stkOff, 8) }()
+			g1 := func() any { if (gpr < 8) { return alWrap((gpr + 1)) }; return gpr }()
+			s1 := func() any { if (gpr < 8) { return stkOff }; return alWrap((pOff + 8)) }()
+			lCls := func() any { if (g1 < 8) { return "gpr" }; return "stack" }()
+			lOff := func() any { if (g1 < 8) { return g1 }; return xaFfiAlignUp(s1, 8) }()
+			g2 := func() any { if (g1 < 8) { return alWrap((g1 + 1)) }; return g1 }()
+			s2 := func() any { if (g1 < 8) { return s1 }; return alWrap((lOff + 8)) }()
+			return xaFfiClassifyAppleA64Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				g2,
+				fpr,
+				s2,
+				nfixed,
+				alCons([]any{idx, "cbytes", alCons(pCls, pOff), alCons(lCls, lOff)}, acc),
+			)
+		} else if alTruthy(isVar) {
 			off := xaFfiAlignUp(stkOff, 8)
 			return xaFfiClassifyAppleA64Loop(
 				alTail(ps),
@@ -3100,5 +3144,1156 @@ func xaFfiEmitModulemap(modName any, hdrFile any) any {
 // Collect static `ffi-callback` descriptors `(list cb-label alien-fn-name ((name ty) ...) ret-ty)` recorded in `cmod`.
 func xaFfiCollectCallbacks(cmod any) any {
 	return xaFfiCbDescsFrozen(alHead(xaFfiCollectCallbacksFull(cmod)), nil)
+}
+
+// Map a whitelisted read-only string runtime builtin to its `no-tc` borrowed-descriptor-aware helper, or nil.
+func xaFfiCstrRtMap(nm any) any {
+	if alEqual(nm, "rt_b_string_find") {
+		return "rt_lib_cstr_find"
+	} else if alEqual(nm, "rt_b_bytes_find_byte") {
+		return "rt_lib_cstr_find_byte"
+	} else if alEqual(nm, "rt_b_bytes_find_byte_in") {
+		return "rt_lib_cstr_find_byte_in"
+	} else if alEqual(nm, "rt_b_string_eq_at") {
+		return "rt_lib_cstr_eq_at"
+	} else if alEqual(nm, "rt_b_bytes_skip_ws") {
+		return "rt_lib_cstr_skip_ws"
+	} else if alEqual(nm, "rt_b_bytes_find_json_special") {
+		return "rt_lib_cstr_find_json_special"
+	} else if alEqual(nm, "rt_b_bytes_find_html_special") {
+		return "rt_lib_cstr_find_html_special"
+	} else {
+		return nil
+	}
+}
+
+// Report whether a whitelisted `rt_b_*` string builtin always returns a tagged fixnum (not a boolean).
+func xaFfiCstrRtFixP(nm any) any {
+	return xaBeX64LeafInP(
+		nm,
+		[]any{
+			"rt_b_string_find",
+			"rt_b_bytes_find_byte",
+			"rt_b_bytes_find_byte_in",
+			"rt_b_bytes_skip_ws",
+			"rt_b_bytes_find_json_special",
+			"rt_b_bytes_find_html_special",
+		},
+	)
+}
+
+// Report whether runtime routine `nm` is a cold trap or arithmetic overflow fallback safe to convert into leaf bailout.
+func xaFfiCstrRtBailP(nm any) any {
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alOr(
+				alAnd((alLen(nm) >= 7), func() any { return stringEqAt(nm, 0, "rt_err_") }),
+				func() any {
+					return alOr(
+						alAnd((alLen(nm) >= 11), func() any { return stringEqAt(nm, 0, "rt_w1d_err_") }),
+						func() any {
+							return xaBeX64LeafInP(
+								nm,
+								[]any{
+									"rt_prim_oob",
+									"rt_prim_oob_val",
+									"rt_div_zero",
+									"rt_b_error",
+									"rt_sb_stack_err",
+									"rt_b_char_code_at",
+									"rt_b_string_length",
+									"rt_add2",
+									"rt_sub2",
+									"rt_mul2",
+									"rt_div2",
+									"rt_mod2",
+									"rt_b_lt",
+									"rt_b_le",
+									"rt_b_gt",
+									"rt_b_ge",
+									"rt_b_num_eq",
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Report whether an AIR-L fact list carries `(kind string)`.
+// local
+func xaFfiCstrFactsStrP(facts any) any {
+	if (facts == nil) {
+		return nil
+	} else if (pairp(alHead(facts)) &&
+		alEqual(alStr(alHead(alHead(facts))), "kind") &&
+		pairp(alTail(alHead(facts))) &&
+		alEqual(alStr(nth(1, alHead(facts))), "string")) {
+		return true
+	} else {
+		return xaFfiCstrFactsStrP(alTail(facts))
+	}
+}
+
+// Extract SSA variable name from operand `o`, or nil.
+// local
+func xaFfiCstrOpVar(o any) any {
+	if (pairp(o) && alEq(alHead(o), alSym("var"))) {
+		return nth(1, o)
+	} else {
+		return nil
+	}
+}
+
+// Extract integer immediate value from operand `o`, or nil.
+// local
+func xaFfiCstrOpImmi(o any) any {
+	if (pairp(o) && alEq(alHead(o), alSym("imm-i")) && numberp(nth(1, o))) {
+		return nth(1, o)
+	} else {
+		return nil
+	}
+}
+
+// Extract symbol string from an `imm-sym` operand, or nil.
+// local
+func xaFfiCstrOpSym(o any) any {
+	if (pairp(o) && alEq(alHead(o), alSym("imm-sym"))) {
+		return alStr(nth(1, o))
+	} else {
+		return nil
+	}
+}
+
+// Report whether an AIR-L opcode is an allowed pure scalar instruction for `c-str` leaf closures.
+// local
+func xaFfiCstrAirOpOkP(op any) any {
+	return alOr(
+		xaBeX64LeafAirOpOkP(op),
+		func() any {
+			return xaBeX64LeafInP(op, []any{"l.add.ovf", "l.sub.ovf", "l.mul.ovf"})
+		},
+	)
+}
+
+// Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
+// local
+func xaFfiCstrLoadCheck(op any, args any) any {
+	hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+	mty := func() any { if alTruthy(hasTy) { return alStr(xaAirVOpArg1(alHead(args))) }; return "" }()
+	rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
+	nrem := xaListLen(rem)
+	if ((alEqual(op, "l.load") || alEqual(op, "l.load.zext")) && (nrem == 2)) {
+		b := nth(0, rem)
+		d := xaFfiCstrOpImmi(nth(1, rem))
+		if (alEqual(op, "l.load") && alEqual(mty, "i64") && alEqual(d, 6) && (!(xaFfiCstrOpVar(b) == nil))) {
+			return alCons(alSym("len"), b)
+		} else if (alEqual(mty, "i8") && numberp(d) && (d >= 14) && (!(xaFfiCstrOpVar(b) == nil))) {
+			return alCons(alSym("byte"), b)
+		} else {
+			return nil
+		}
+	} else if ((alEqual(op, "l.loadx") || alEqual(op, "l.loadx.zext")) && (nrem == 4)) {
+		b := nth(0, rem)
+		sc := xaFfiCstrOpImmi(nth(2, rem))
+		d := xaFfiCstrOpImmi(nth(3, rem))
+		if (alEqual(mty, "i8") &&
+			alEqual(sc, 1) &&
+			numberp(d) &&
+			(d >= 14) &&
+			(!(xaFfiCstrOpVar(b) == nil))) {
+			return alCons(alSym("bytex"), b)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
+// `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail)`.
+// local
+func xaFfiCstrAddInstRules(op any, args any, facts any, d0 any, fnLblMap any, idx any, st any) any {
+	defs := nth(0, st)
+	fr := nth(1, st)
+	sr := nth(2, st)
+	br := nth(3, st)
+	lit := nth(4, st)
+	lbs := nth(5, st)
+	ucs := nth(6, st)
+	hb := nth(7, st)
+	a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+	if alEqual(op, "h.const") {
+		if (pairp(a0) &&
+			(alEq(alHead(a0), alSym("imm-i")) ||
+				alEq(alHead(a0), alSym("imm-nil")) ||
+				alEq(alHead(a0), alSym("imm-t")))) {
+			return []any{defs, xaBeX64LeafInstRule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb}
+		} else if (pairp(a0) &&
+			alEq(alHead(a0), alSym("imm-data")) &&
+			alTruthy(xaFfiCstrFactsStrP(facts)) &&
+			(!(d0 == nil))) {
+			return []any{defs, fr, alCons(alCons(d0, nil), sr), br, true, lbs, ucs, hb}
+		} else {
+			return alSym("fail")
+		}
+	} else if alTruthy(xaFfiCstrAirOpOkP(op)) {
+		fr1 := xaBeX64LeafInstRule(op, args, d0, fr)
+		sr1 := func() any {
+			if (d0 == nil) {
+				return sr
+			} else if (alEqual(op, "h.refine") && pairp(a0)) {
+				return alCons(alCons(d0, []any{a0}), sr)
+			} else if (alEqual(op, "l.select") && (xaListLen(args) == 3)) {
+				return alCons(alCons(d0, alTail(args)), sr)
+			} else {
+				return sr
+			}
+		}()
+		br1 := func() any {
+			if (d0 == nil) {
+				return br
+			} else if (alEqual(op, "h.refine") && pairp(a0)) {
+				return alCons(alCons(d0, []any{a0}), br)
+			} else if (alEqual(op, "l.select") && (xaListLen(args) == 3)) {
+				return alCons(alCons(d0, alTail(args)), br)
+			} else {
+				return br
+			}
+		}()
+		return []any{defs, fr1, sr1, br1, lit, lbs, ucs, hb}
+	} else if (alEqual(op, "l.load") ||
+		alEqual(op, "l.load.zext") ||
+		alEqual(op, "l.loadx") ||
+		alEqual(op, "l.loadx.zext")) {
+		lc := xaFfiCstrLoadCheck(op, args)
+		if (lc == nil) {
+			return alSym("fail")
+		} else {
+			return []any{defs, fr, sr, br, lit, alCons(alTail(lc), lbs), ucs, hb}
+		}
+	} else if alEqual(op, "call.rt") {
+		rt := xaFfiCstrOpSym(a0)
+		if (rt == nil) {
+			return alSym("fail")
+		} else if (!(xaFfiCstrRtMap(rt) == nil)) {
+			fr1 := func() any { if ((!(d0 == nil)) && alTruthy(xaFfiCstrRtFixP(rt))) { return alCons(alCons(d0, nil), fr) }; return fr }()
+			return []any{defs, fr1, sr, br, lit, lbs, ucs, hb}
+		} else if alTruthy(xaFfiCstrRtBailP(rt)) {
+			return []any{defs, fr, sr, br, lit, lbs, ucs, true}
+		} else {
+			return alSym("fail")
+		}
+	} else if alEqual(op, "call") {
+		cnm := xaFfiCstrOpSym(a0)
+		clbl := func() any { if (cnm == nil) { return nil }; return xaObjResolveFnLbl(cnm, fnLblMap) }()
+		hit := func() any { if (clbl == nil) { return nil }; return alGet(idx, clbl) }()
+		cargs := func() any { if pairp(args) { return alTail(args) }; return nil }()
+		if ((hit == nil) || (!(xaListLen(cargs) == xaListLen(xaAirFnParams(alHead(hit)))))) {
+			return alSym("fail")
+		} else {
+			fr1 := func() any { if (d0 == nil) { return fr }; return alCons(alCons(d0, []any{[]any{alSym("fn-ret"), clbl}}), fr) }()
+			return []any{defs, fr1, sr, br, lit, lbs, alCons([]any{clbl, cargs, d0, nil}, ucs), hb}
+		}
+	} else {
+		return alSym("fail")
+	}
+}
+
+// Scan instructions `i..n-1` of one AIR-L block, returning updated block state or `'fail`.
+// local
+func xaFfiCstrScanInsts(insts any, i any, n any, fnLblMap any, idx any, st any) any {
+	if (i >= n) {
+		return st
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirInstOp(ins)
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		facts := xaAirInstFacts(ins)
+		ndefs := xaBeX64LeafAddDefs(dsts, nth(0, st))
+		if alEq(ndefs, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+			st1 := []any{ndefs, nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st)}
+			st2 := xaFfiCstrAddInstRules(op, args, facts, d0, fnLblMap, idx, st1)
+			if alEq(st2, alSym("fail")) {
+				return alSym("fail")
+			} else {
+				return xaFfiCstrScanInsts(insts, alWrap((i + 1)), n, fnLblMap, idx, st2)
+			}
+		}
+	}
+}
+
+// Scan all blocks of an AIR-L function into a summary record, omitting outgoing edges from unconditional bailout blocks.
+// `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks)`.
+// local
+func xaFfiCstrScanBlks(blks any, b any, nb any, entry any, fnLblMap any, idx any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		bname := xaAirBlkName(blk)
+		bpm0 := nth(9, acc)
+		dup := ((b > 0) && (alHas(bpm0, bname) || alEqual(bname, entry)))
+		bps := func() any { if (b == 0) { return nil }; return xaAirBlkParams(blk) }()
+		bnames := xaBeX64LeafNames(bps, nil)
+		defs1 := xaBeX64LeafAddDefs(bps, nth(0, acc))
+		insts := xaAirBlkInsts(blk)
+		bst := func() any {
+			if (alTruthy(dup) || alEq(defs1, alSym("fail"))) {
+				return alSym("fail")
+			} else {
+				return xaFfiCstrScanInsts(
+					insts,
+					0,
+					xaAirVNinsts(insts),
+					fnLblMap,
+					idx,
+					[]any{defs1, nth(1, acc), nth(2, acc), nth(3, acc), nth(4, acc), nil, nil, nil},
+				)
+			}
+		}()
+		tm := xaAirBlkTerm(blk)
+		top := xaAirTermOp(tm)
+		targs := xaAirTermArgs(tm)
+		if alEq(bst, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			hb := nth(7, bst)
+			isTrap := (alEqual(top, "trap") || alEqual(top, "unreachable"))
+			isBail := alOr(hb, func() any { return isTrap })
+			bpm := func() any { if (b == 0) { return bpm0 }; return alPut(bpm0, bname, bnames) }()
+			pns := xaRevPrepend(bnames, nth(10, acc))
+			lbs := func() any { if alTruthy(isBail) { return nth(5, acc) }; return xaRevPrepend(nth(5, bst), nth(5, acc)) }()
+			ucs := xaRevPrepend(nth(6, bst), nth(6, acc))
+			bblks := func() any { if alTruthy(isBail) { return alPut(nth(11, acc), bname, true) }; return nth(11, acc) }()
+			edges := nth(7, acc)
+			rets := nth(8, acc)
+			if ((b == 0) && alTruthy(isBail)) {
+				return alSym("fail")
+			} else if alTruthy(isBail) {
+				return xaFfiCstrScanBlks(
+					blks,
+					alWrap((b + 1)),
+					nb,
+					entry,
+					fnLblMap,
+					idx,
+					[]any{
+						nth(0, bst),
+						nth(1, bst),
+						nth(2, bst),
+						nth(3, bst),
+						nth(4, bst),
+						lbs,
+						ucs,
+						edges,
+						rets,
+						bpm,
+						pns,
+						bblks,
+					},
+				)
+			} else if (alEqual(top, "ret") && (xaListLen(targs) == 1)) {
+				return xaFfiCstrScanBlks(
+					blks,
+					alWrap((b + 1)),
+					nb,
+					entry,
+					fnLblMap,
+					idx,
+					[]any{
+						nth(0, bst),
+						nth(1, bst),
+						nth(2, bst),
+						nth(3, bst),
+						nth(4, bst),
+						lbs,
+						ucs,
+						edges,
+						alCons(alHead(targs), rets),
+						bpm,
+						pns,
+						bblks,
+					},
+				)
+			} else if (alEqual(top, "jump") &&
+				(xaListLen(targs) == 1) &&
+				alTruthy(xaBeX64LeafBrefP(alHead(targs))) &&
+				(!(alEqual(nth(1, alHead(targs)), entry)))) {
+				return xaFfiCstrScanBlks(
+					blks,
+					alWrap((b + 1)),
+					nb,
+					entry,
+					fnLblMap,
+					idx,
+					[]any{
+						nth(0, bst),
+						nth(1, bst),
+						nth(2, bst),
+						nth(3, bst),
+						nth(4, bst),
+						lbs,
+						ucs,
+						alCons(alCons(nth(1, alHead(targs)), nth(2, alHead(targs))), edges),
+						rets,
+						bpm,
+						pns,
+						bblks,
+					},
+				)
+			} else if (alEqual(top, "br") &&
+				(xaListLen(targs) == 3) &&
+				alTruthy(xaBeX64LeafBrefP(nth(1, targs))) &&
+				alTruthy(xaBeX64LeafBrefP(nth(2, targs))) &&
+				(!(alEqual(nth(1, nth(1, targs)), entry))) &&
+				(!(alEqual(nth(1, nth(2, targs)), entry)))) {
+				return xaFfiCstrScanBlks(
+					blks,
+					alWrap((b + 1)),
+					nb,
+					entry,
+					fnLblMap,
+					idx,
+					[]any{
+						nth(0, bst),
+						nth(1, bst),
+						nth(2, bst),
+						nth(3, bst),
+						nth(4, bst),
+						lbs,
+						ucs,
+						alCons(alCons(nth(1, nth(1, targs)), nth(2, nth(1, targs))), alCons(alCons(nth(1, nth(2, targs)), nth(2, nth(2, targs))), edges)),
+						rets,
+						bpm,
+						pns,
+						bblks,
+					},
+				)
+			} else if (alEqual(top, "tailcall.rt") && pairp(targs)) {
+				rt := xaFfiCstrOpSym(alHead(targs))
+				if (rt == nil) {
+					return alSym("fail")
+				} else if (!(xaFfiCstrRtMap(rt) == nil)) {
+					rets1 := func() any { if alTruthy(xaFfiCstrRtFixP(rt)) { return rets }; return alCons([]any{alSym("non-fix")}, rets) }()
+					return xaFfiCstrScanBlks(
+						blks,
+						alWrap((b + 1)),
+						nb,
+						entry,
+						fnLblMap,
+						idx,
+						[]any{
+							nth(0, bst),
+							nth(1, bst),
+							nth(2, bst),
+							nth(3, bst),
+							nth(4, bst),
+							lbs,
+							ucs,
+							edges,
+							rets1,
+							bpm,
+							pns,
+							bblks,
+						},
+					)
+				} else if alTruthy(xaFfiCstrRtBailP(rt)) {
+					if (b == 0) {
+						return alSym("fail")
+					} else {
+						return xaFfiCstrScanBlks(
+							blks,
+							alWrap((b + 1)),
+							nb,
+							entry,
+							fnLblMap,
+							idx,
+							[]any{
+								nth(0, bst),
+								nth(1, bst),
+								nth(2, bst),
+								nth(3, bst),
+								nth(4, bst),
+								nth(5, acc),
+								ucs,
+								edges,
+								rets,
+								bpm,
+								pns,
+								alPut(nth(11, acc), bname, true),
+							},
+						)
+					}
+				} else {
+					return alSym("fail")
+				}
+			} else if (alEqual(top, "tailcall") && pairp(targs)) {
+				cnm := xaFfiCstrOpSym(alHead(targs))
+				clbl := func() any { if (cnm == nil) { return nil }; return xaObjResolveFnLbl(cnm, fnLblMap) }()
+				hit := func() any { if (clbl == nil) { return nil }; return alGet(idx, clbl) }()
+				cargs := alTail(targs)
+				if ((hit == nil) || (!(xaListLen(cargs) == xaListLen(xaAirFnParams(alHead(hit)))))) {
+					return alSym("fail")
+				} else {
+					return xaFfiCstrScanBlks(
+						blks,
+						alWrap((b + 1)),
+						nb,
+						entry,
+						fnLblMap,
+						idx,
+						[]any{
+							nth(0, bst),
+							nth(1, bst),
+							nth(2, bst),
+							nth(3, bst),
+							nth(4, bst),
+							lbs,
+							alCons([]any{clbl, cargs, nil, true}, ucs),
+							edges,
+							alCons([]any{alSym("fn-ret"), clbl}, rets),
+							bpm,
+							pns,
+							bblks,
+						},
+					)
+				}
+			} else {
+				return alSym("fail")
+			}
+		}
+	}
+}
+
+// Seed parameter rules for boolean mask `mask` (`t` adds `(param-name)` to `rules`).
+// local
+func xaFfiCstrMaskRules(fps any, mask any, rules any) any {
+	if ((fps == nil) || (mask == nil)) {
+		return rules
+	} else {
+		return xaFfiCstrMaskRules(
+			alTail(fps),
+			alTail(mask),
+			func() any { if alTruthy(alHead(mask)) { return alCons(alCons(xaAirVParamName(alHead(fps)), nil), rules) }; return rules }(),
+		)
+	}
+}
+
+// Report whether any operand in `os` is a variable marked in map `m`.
+// local
+func xaFfiCstrAnyInP(os any, m any) any {
+	if (os == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		v := xaFfiCstrOpVar(alHead(os))
+		return alAnd((!(v == nil)), func() any { return alGet(m, v) })
+	}()) {
+		return true
+	} else {
+		return xaFfiCstrAnyInP(alTail(os), m)
+	}
+}
+
+// One least-fixpoint sweep for borrowed-string membership `bsm` (union across all incoming sources).
+// local
+func xaFfiCstrBsSweep(rules any, bsm any, changed any) any {
+	if (rules == nil) {
+		return alCons(bsm, changed)
+	} else {
+		r := alHead(rules)
+		if ((!(alTruthy(alGet(bsm, alHead(r))))) &&
+			((alTail(r) == nil) || alTruthy(xaFfiCstrAnyInP(alTail(r), bsm)))) {
+			return xaFfiCstrBsSweep(alTail(rules), alPut(bsm, alHead(r), true), true)
+		} else {
+			return xaFfiCstrBsSweep(alTail(rules), bsm, changed)
+		}
+	}
+}
+
+// Compute least fixpoint of `bsm` (every SSA name that may hold a borrowed `c-str` descriptor), or `'fail`.
+// local
+func xaFfiCstrBsFix(rules any, bsm any, fuel any) any {
+	r := xaFfiCstrBsSweep(rules, bsm, nil)
+	if (!alTruthy(alTail(r))) {
+		return alHead(r)
+	} else if (fuel <= 0) {
+		return alSym("fail")
+	} else {
+		return xaFfiCstrBsFix(rules, alHead(r), alWrap((fuel - 1)))
+	}
+}
+
+// Check whether `(op a b)` is `(op v imm)` or `(op imm v)` with `v` in `m` and immediate equal to `k`.
+// local
+func xaFfiCstrBinImmP(args any, m any, k any) any {
+	if (!(xaListLen(args) == 2)) {
+		return nil
+	} else {
+		v0 := xaFfiCstrOpVar(nth(0, args))
+		v1 := xaFfiCstrOpVar(nth(1, args))
+		i0 := xaFfiCstrOpImmi(nth(0, args))
+		i1 := xaFfiCstrOpImmi(nth(1, args))
+		return alOr(
+			alAnd(
+				(!(v0 == nil)),
+				func() any {
+					return alAnd(alGet(m, v0), func() any { return alEqual(i1, k) })
+				},
+			),
+			func() any {
+				return alAnd(
+					(!(v1 == nil)),
+					func() any {
+						return alAnd(alGet(m, v1), func() any { return alEqual(i0, k) })
+					},
+				)
+			},
+		)
+	}
+}
+
+// Collect `bs-bits` (`l.val.bits` of borrowed `c-str`) and `bs-sub` (`(l.sub bits 2)`) sets across non-bailout blocks.
+// local
+func xaFfiCstrCollectBsBits(insts any, i any, n any, bsm any, bb any, bs any) any {
+	if (i >= n) {
+		return alCons(bb, bs)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirInstOp(ins)
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		if (alEqual(op, "l.val.bits") &&
+			(!(d0 == nil)) &&
+			pairp(args) &&
+			alTruthy(func() any {
+				v := xaFfiCstrOpVar(alHead(args))
+				return alAnd((!(v == nil)), func() any { return alGet(bsm, v) })
+			}())) {
+			return xaFfiCstrCollectBsBits(insts, alWrap((i + 1)), n, bsm, alPut(bb, d0, true), bs)
+		} else if (alEqual(op, "l.sub") &&
+			(!(d0 == nil)) &&
+			(xaListLen(args) == 2) &&
+			alTruthy(func() any {
+				v := xaFfiCstrOpVar(nth(0, args))
+				return alAnd((!(v == nil)), func() any { return alGet(bb, v) })
+			}()) &&
+			alEqual(xaFfiCstrOpImmi(nth(1, args)), 2)) {
+			return xaFfiCstrCollectBsBits(insts, alWrap((i + 1)), n, bsm, bb, alPut(bs, d0, true))
+		} else {
+			return xaFfiCstrCollectBsBits(insts, alWrap((i + 1)), n, bsm, bb, bs)
+		}
+	}
+}
+
+// Verify every instruction in a non-bailout block uses `bsm`, `bb`, and `bs` only in non-escaping, pointer-oblivious ops.
+// local
+func xaFfiCstrCheckInstUses(insts any, i any, n any, bsm any, bb any, bs any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirInstOp(ins)
+		args := xaAirInstArgs(ins)
+		usesBsm := xaFfiCstrAnyInP(args, bsm)
+		usesBb := xaFfiCstrAnyInP(args, bb)
+		usesBs := xaFfiCstrAnyInP(args, bs)
+		if (alTruthy(usesBsm) &&
+			(!(alEqual(op, "h.refine") ||
+				alEqual(op, "l.val.bits") ||
+				alEqual(op, "l.select") ||
+				alEqual(op, "l.load") ||
+				alEqual(op, "l.load.zext") ||
+				alEqual(op, "l.loadx") ||
+				alEqual(op, "l.loadx.zext") ||
+				alEqual(op, "call.rt") ||
+				alEqual(op, "call")))) {
+			return nil
+		} else if (alTruthy(usesBsm) &&
+			alEqual(op, "l.select") &&
+			alTruthy(func() any {
+				cv := xaFfiCstrOpVar(alHead(args))
+				return alAnd((!(cv == nil)), func() any { return alGet(bsm, cv) })
+			}())) {
+			return nil
+		} else if (alTruthy(usesBsm) &&
+			(alEqual(op, "l.loadx") || alEqual(op, "l.loadx.zext")) &&
+			alTruthy(func() any {
+				rem := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type"))) { return alTail(args) }; return args }()
+				iv := xaFfiCstrOpVar(nth(1, rem))
+				return alAnd((!(iv == nil)), func() any { return alGet(bsm, iv) })
+			}())) {
+			return nil
+		} else if (alTruthy(usesBb) &&
+			(!((alEqual(op, "l.and") && alTruthy(xaFfiCstrBinImmP(args, bb, 7))) ||
+				((alEqual(op, "l.eq") || alEqual(op, "l.ne")) && alTruthy(xaFfiCstrBinImmP(args, bb, 7))) ||
+				(alEqual(op, "l.sub") &&
+					(xaListLen(args) == 2) &&
+					alTruthy(func() any {
+						v0 := xaFfiCstrOpVar(nth(0, args))
+						return alAnd((!(v0 == nil)), func() any { return alGet(bb, v0) })
+					}()) &&
+					alEqual(xaFfiCstrOpImmi(nth(1, args)), 2))))) {
+			return nil
+		} else if (alTruthy(usesBs) && (!(alEqual(op, "l.and") && alTruthy(xaFfiCstrBinImmP(args, bs, 7))))) {
+			return nil
+		} else {
+			return xaFfiCstrCheckInstUses(insts, alWrap((i + 1)), n, bsm, bb, bs)
+		}
+	}
+}
+
+// Verify non-escape and pointer-identity obliviousness across all non-bailout blocks of `blks`.
+// local
+func xaFfiCstrCheckBlksUses(blks any, b any, nb any, bblks any, bsm any, bb any, bs any) any {
+	if (b >= nb) {
+		return true
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		bname := xaAirBlkName(blk)
+		insts := xaAirBlkInsts(blk)
+		ni := xaAirVNinsts(insts)
+		tm := xaAirBlkTerm(blk)
+		top := xaAirTermOp(tm)
+		targs := xaAirTermArgs(tm)
+		if alTruthy(alGet(bblks, bname)) {
+			return xaFfiCstrCheckBlksUses(blks, alWrap((b + 1)), nb, bblks, bsm, bb, bs)
+		} else if (!(alTruthy(xaFfiCstrCheckInstUses(insts, 0, ni, bsm, bb, bs)))) {
+			return nil
+		} else if (alEqual(top, "ret") &&
+			(alTruthy(xaFfiCstrAnyInP(targs, bsm)) ||
+				alTruthy(xaFfiCstrAnyInP(targs, bb)) ||
+				alTruthy(xaFfiCstrAnyInP(targs, bs)))) {
+			return nil
+		} else if (alEqual(top, "br") &&
+			alTruthy(func() any {
+				cv := xaFfiCstrOpVar(alHead(targs))
+				return alAnd(
+					(!(cv == nil)),
+					func() any {
+						return alOr(
+							alGet(bsm, cv),
+							func() any {
+								return alOr(alGet(bb, cv), func() any { return alGet(bs, cv) })
+							},
+						)
+					},
+				)
+			}())) {
+			return nil
+		} else if ((alEqual(top, "jump") || alEqual(top, "br")) &&
+			alTruthy(func() any {
+				ea := func() any { if alEqual(top, "jump") { return nth(2, alHead(targs)) }; return xaAppendFast(nth(2, nth(1, targs)), nth(2, nth(2, targs))) }()
+				return alOr(xaFfiCstrAnyInP(ea, bb), func() any { return xaFfiCstrAnyInP(ea, bs) })
+			}())) {
+			return nil
+		} else if ((alEqual(top, "tailcall") || alEqual(top, "tailcall.rt")) &&
+			(alTruthy(xaFfiCstrAnyInP(alTail(targs), bb)) || alTruthy(xaFfiCstrAnyInP(alTail(targs), bs)))) {
+			return nil
+		} else {
+			return xaFfiCstrCheckBlksUses(blks, alWrap((b + 1)), nb, bblks, bsm, bb, bs)
+		}
+	}
+}
+
+// Collect `bs-bits` and `bs-sub` maps over all non-bailout blocks in two passes (ensuring `bb` is complete before `bs`).
+// local
+func xaFfiCstrBlksBsBits(blks any, b any, nb any, bblks any, bsm any, bb any, bs any) any {
+	if (b >= nb) {
+		return alCons(bb, bs)
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		insts := xaAirBlkInsts(blk)
+		r := func() any { if alTruthy(alGet(bblks, xaAirBlkName(blk))) { return alCons(bb, bs) }; return xaFfiCstrCollectBsBits(insts, 0, xaAirVNinsts(insts), bsm, bb, bs) }()
+		return xaFfiCstrBlksBsBits(blks, alWrap((b + 1)), nb, bblks, bsm, alHead(r), alTail(r))
+	}
+}
+
+// Build a boolean parameter mask indicating which call arguments are marked in map `m`.
+// local
+func xaFfiCstrArgsMask(args any, m any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		v := xaFfiCstrOpVar(alHead(args))
+		return xaFfiCstrArgsMask(alTail(args), m, alCons(((!(v == nil)) && (!(alGet(m, v) == nil))), acc))
+	}
+}
+
+// Build initial `(list bs-mask str-mask fix-mask)` for root export `params`.
+// local
+func xaFfiCstrRootMasks(params any, bacc any, facc any) any {
+	if (params == nil) {
+		bm := reverse(bacc)
+		return []any{bm, bm, reverse(facc)}
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		return xaFfiCstrRootMasks(
+			alTail(params),
+			alCons(alEqual(fty, "c-str"), bacc),
+			alCons(xaBeX64LeafIntFtyP(fty), facc),
+		)
+	}
+}
+
+// Merge two boolean masks componentwise: logical OR when `or-p` is true, logical AND otherwise.
+// local
+func xaFfiCstrMergeMask(a any, b any, orP any, acc any) any {
+	if ((a == nil) || (b == nil)) {
+		return reverse(acc)
+	} else {
+		return xaFfiCstrMergeMask(
+			alTail(a),
+			alTail(b),
+			orP,
+			alCons(func() any { if alTruthy(orP) { return alOr(alHead(a), func() any { return alHead(b) }) }; return alAnd(alHead(a), func() any { return alHead(b) }) }(), acc),
+		)
+	}
+}
+
+// Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc)` or `'fail`.
+// local
+func xaFfiCstrVerifyOne(fn any, bsMask any, strMask any, fixMask any, fnLblMap any, idx any) any {
+	fps := xaAirFnParams(fn)
+	rets := xaAirFnRets(fn)
+	blks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blks)
+	b0 := func() any { if (nb > 0) { return xaAirVBlkAt(blks, 0) }; return nil }()
+	defs0 := xaBeX64LeafAddDefs(fps, map[any]any{})
+	st := func() any {
+		if ((b0 == nil) ||
+			alEq(defs0, alSym("fail")) ||
+			(!alTruthy(xaBeX64LeafAllValP(fps))) ||
+			(!(pairp(rets) && (alTail(rets) == nil) && alTruthy(xaAirVTypeIsP(alHead(rets), "val")))) ||
+			(!(xaListLen(fps) == xaListLen(bsMask))) ||
+			(!(alEqual(xaBeX64LeafNames(xaAirBlkParams(b0), nil), xaBeX64LeafNames(fps, nil))))) {
+			return alSym("fail")
+		} else {
+			return xaFfiCstrScanBlks(
+				blks,
+				0,
+				nb,
+				xaAirBlkName(b0),
+				fnLblMap,
+				idx,
+				[]any{
+					defs0,
+					xaFfiCstrMaskRules(fps, fixMask, nil),
+					xaFfiCstrMaskRules(fps, strMask, nil),
+					xaFfiCstrMaskRules(fps, bsMask, nil),
+					nil,
+					nil,
+					nil,
+					nil,
+					nil,
+					map[any]any{},
+					nil,
+					map[any]any{},
+				},
+			)
+		}
+	}()
+	srcs := func() any { if alEq(st, alSym("fail")) { return alSym("fail") }; return xaBeX64LeafEdgeSrcs(nth(7, st), nth(9, st), map[any]any{}) }()
+	fr := func() any { if alEq(srcs, alSym("fail")) { return nil }; return xaBeX64LeafBparamRules(nth(10, st), srcs, nth(1, st)) }()
+	sr := func() any { if alEq(srcs, alSym("fail")) { return nil }; return xaBeX64LeafBparamRules(nth(10, st), srcs, nth(2, st)) }()
+	br := func() any { if alEq(srcs, alSym("fail")) { return nil }; return xaBeX64LeafBparamRules(nth(10, st), srcs, nth(3, st)) }()
+	sm := func() any { if alEq(srcs, alSym("fail")) { return alSym("fail") }; return xaBeX64LeafFmFix(sr, xaBeX64LeafFmInit(sr, map[any]any{}), alWrap((xaListLen(sr) + 1))) }()
+	bsm := func() any { if alEq(sm, alSym("fail")) { return alSym("fail") }; return xaFfiCstrBsFix(br, map[any]any{}, alWrap((xaListLen(br) + 2))) }()
+	fmLocal := func() any { if alEq(bsm, alSym("fail")) { return alSym("fail") }; return xaBeX64LeafFmFix(fr, xaBeX64LeafFmInit(fr, map[any]any{}), alWrap((xaListLen(fr) + 1))) }()
+	if (alEq(sm, alSym("fail")) ||
+		alEq(bsm, alSym("fail")) ||
+		alEq(fmLocal, alSym("fail")) ||
+		(!(alTruthy(xaBeX64LeafAllFixP(nth(5, st), sm))))) {
+		return alSym("fail")
+	} else {
+		bblks := nth(11, st)
+		p1 := xaFfiCstrBlksBsBits(blks, 0, nb, bblks, bsm, map[any]any{}, map[any]any{})
+		p2 := xaFfiCstrBlksBsBits(blks, 0, nb, bblks, bsm, alHead(p1), alTail(p1))
+		if (!(alTruthy(xaFfiCstrCheckBlksUses(blks, 0, nb, bblks, bsm, alHead(p2), alTail(p2))))) {
+			return alSym("fail")
+		} else {
+			return []any{fr, nth(8, st), nth(4, st), nth(6, st), bsm, sm, fmLocal}
+		}
+	}
+}
+
+// Enqueue call-site targets from `ucalls` onto `wl`, merging `(bs-mask str-mask fix-mask)` when a callee is revisited.
+// local
+func xaFfiCstrEnqCalls(ucalls any, bsm any, sm any, fmLoc any, masks any, wl any, order any) any {
+	if (ucalls == nil) {
+		return []any{masks, wl, order}
+	} else {
+		uc := alHead(ucalls)
+		clbl := nth(0, uc)
+		cargs := nth(1, uc)
+		nbm := xaFfiCstrArgsMask(cargs, bsm, nil)
+		nsm := xaFfiCstrArgsMask(cargs, sm, nil)
+		nfm := xaFfiCstrArgsMask(cargs, fmLoc, nil)
+		prev := alGet(masks, clbl)
+		if (prev == nil) {
+			return xaFfiCstrEnqCalls(
+				alTail(ucalls),
+				bsm,
+				sm,
+				fmLoc,
+				alPut(masks, clbl, []any{nbm, nsm, nfm}),
+				alCons(clbl, wl),
+				alCons(clbl, order),
+			)
+		} else {
+			mbm := xaFfiCstrMergeMask(nth(0, prev), nbm, true, nil)
+			msm := xaFfiCstrMergeMask(nth(1, prev), nsm, nil, nil)
+			mfm := xaFfiCstrMergeMask(nth(2, prev), nfm, nil, nil)
+			if (alEqual(mbm, nth(0, prev)) && alEqual(msm, nth(1, prev)) && alEqual(mfm, nth(2, prev))) {
+				return xaFfiCstrEnqCalls(alTail(ucalls), bsm, sm, fmLoc, masks, wl, order)
+			} else {
+				return xaFfiCstrEnqCalls(
+					alTail(ucalls),
+					bsm,
+					sm,
+					fmLoc,
+					alPut(masks, clbl, []any{mbm, msm, mfm}),
+					alCons(clbl, wl),
+					order,
+				)
+			}
+		}
+	}
+}
+
+// Check operand `o` under fixnum map `fm` and closure return-fixnum map `fn-fm`.
+// local
+func xaFfiCstrOpFixP(o any, fm any, fnFm any) any {
+	if alTruthy(xaBeX64LeafFixOpndP(o, fm)) {
+		return true
+	} else if (pairp(o) && alEq(alHead(o), alSym("fn-ret"))) {
+		return (!(alGet(fnFm, nth(1, o)) == nil))
+	} else {
+		return nil
+	}
+}
+
+// Report whether every operand in `os` holds a tagged fixnum under `fm` and `fn-fm`.
+// local
+func xaFfiCstrAllOpFixP(os any, fm any, fnFm any) any {
+	if (os == nil) {
+		return true
+	} else if alTruthy(xaFfiCstrOpFixP(alHead(os), fm, fnFm)) {
+		return xaFfiCstrAllOpFixP(alTail(os), fm, fnFm)
+	} else {
+		return nil
+	}
+}
+
+// One sweep of `xa-ffi-cstr-fm-fix` with `fn-ret` dependencies.
+// local
+func xaFfiCstrFmSweep(rules any, fm any, fnFm any, changed any) any {
+	if (rules == nil) {
+		return alCons(fm, changed)
+	} else {
+		r := alHead(rules)
+		if (alTruthy(alGet(fm, alHead(r))) && (!(alTruthy(xaFfiCstrAllOpFixP(alTail(r), fm, fnFm))))) {
+			return xaFfiCstrFmSweep(alTail(rules), alPut(fm, alHead(r), nil), fnFm, true)
+		} else {
+			return xaFfiCstrFmSweep(alTail(rules), fm, fnFm, changed)
+		}
+	}
+}
+
+// Greatest fixpoint for one function's fixnum map given closure `fn-fm`.
+// local
+func xaFfiCstrFmFix(rules any, fm any, fnFm any, fuel any) any {
+	r := xaFfiCstrFmSweep(rules, fm, fnFm, nil)
+	if (!alTruthy(alTail(r))) {
+		return alHead(r)
+	} else if (fuel <= 0) {
+		return alSym("fail")
+	} else {
+		return xaFfiCstrFmFix(rules, alHead(r), fnFm, alWrap((fuel - 1)))
+	}
+}
+
+// One greatest-fixpoint sweep across all verified functions in `order` for closure return-fixnum proof.
+// local
+func xaFfiCstrFnFixSweep(order any, summaries any, fnFm any, changed any) any {
+	if (order == nil) {
+		return alCons(fnFm, changed)
+	} else {
+		lbl := alHead(order)
+		if (!(alTruthy(alGet(fnFm, lbl)))) {
+			return xaFfiCstrFnFixSweep(alTail(order), summaries, fnFm, changed)
+		} else {
+			sum := alGet(summaries, lbl)
+			fr := nth(0, sum)
+			rets := nth(1, sum)
+			fm := xaFfiCstrFmFix(fr, xaBeX64LeafFmInit(fr, map[any]any{}), fnFm, alWrap((xaListLen(fr) + 1)))
+			if ((!(alEq(fm, alSym("fail")))) && alTruthy(xaFfiCstrAllOpFixP(rets, fm, fnFm))) {
+				return xaFfiCstrFnFixSweep(alTail(order), summaries, fnFm, changed)
+			} else {
+				return xaFfiCstrFnFixSweep(alTail(order), summaries, alPut(fnFm, lbl, nil), true)
+			}
+		}
+	}
+}
+
+// Run closure return-fixnum greatest fixpoint over `order`.
+// local
+func xaFfiCstrFnFixAll(order any, summaries any, fnFm any, fuel any) any {
+	r := xaFfiCstrFnFixSweep(order, summaries, fnFm, nil)
+	if (!alTruthy(alTail(r))) {
+		return alHead(r)
+	} else if (fuel <= 0) {
+		return map[any]any{}
+	} else {
+		return xaFfiCstrFnFixAll(order, summaries, alHead(r), alWrap((fuel - 1)))
+	}
+}
+
+// Seed `fn-fm` with `t` for every function label in `order`.
+// local
+func xaFfiCstrInitFnFm(order any, m any) any {
+	if (order == nil) {
+		return m
+	} else {
+		return xaFfiCstrInitFnFm(alTail(order), alPut(m, alHead(order), true))
+	}
+}
+
+// Collect direct callee labels from call-site list `ucalls`.
+// local
+func xaFfiCstrUcLbls(ucalls any, acc any) any {
+	if (ucalls == nil) {
+		return acc
+	} else {
+		return xaFfiCstrUcLbls(alTail(ucalls), alCons(nth(0, alHead(ucalls)), acc))
+	}
+}
+
+// Report whether `target` is reachable from `wl` along call graph `cg` (all tail and non-tail edges).
+// local
+func xaFfiCstrCgReachesP(wl any, target any, cg any, seen any) any {
+	if (wl == nil) {
+		return nil
+	} else if alEqual(alHead(wl), target) {
+		return true
+	} else if alTruthy(alGet(seen, alHead(wl))) {
+		return xaFfiCstrCgReachesP(alTail(wl), target, cg, seen)
+	} else {
+		return xaFfiCstrCgReachesP(
+			xaFfiCstrUcLbls(alGet(cg, alHead(wl)), alTail(wl)),
+			target,
+			cg,
+			alPut(seen, alHead(wl), true),
+		)
+	}
+}
+
+// Verify no non-tail call edge of `u` lies on a cycle in `cg` (bounds total stack depth to O(|order|)).
+// local
+func xaFfiCstrUAcyclicP(u any, ucalls any, cg any) any {
+	if (ucalls == nil) {
+		return true
+	} else if alTruthy(nth(3, alHead(ucalls))) {
+		return xaFfiCstrUAcyclicP(u, alTail(ucalls), cg)
+	} else if alTruthy(xaFfiCstrCgReachesP([]any{nth(0, alHead(ucalls))}, u, cg, map[any]any{})) {
+		return nil
+	} else {
+		return xaFfiCstrUAcyclicP(u, alTail(ucalls), cg)
+	}
+}
+
+// Verify the closure call graph has no cycle containing any stack-growing non-tail call.
+// local
+func xaFfiCstrCgAcyclicP(order any, cg any) any {
+	if (order == nil) {
+		return true
+	} else if alTruthy(xaFfiCstrUAcyclicP(alHead(order), alGet(cg, alHead(order)), cg)) {
+		return xaFfiCstrCgAcyclicP(alTail(order), cg)
+	} else {
+		return nil
+	}
+}
+
+// Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg)` or nil.
+// local
+func xaFfiCstrVerifyClosureWl(wl any, fnLblMap any, idx any, masks any, summaries any, order any, hasLit any, cg any, fuel any) any {
+	if (wl == nil) {
+		return []any{reverse(order), summaries, hasLit, cg}
+	} else if ((fuel <= 0) || (xaListLen(order) > 16)) {
+		return nil
+	} else {
+		lbl := alHead(wl)
+		hit := alGet(idx, lbl)
+		ms := alGet(masks, lbl)
+		res := func() any { if (hit == nil) { return alSym("fail") }; return xaFfiCstrVerifyOne(alHead(hit), nth(0, ms), nth(1, ms), nth(2, ms), fnLblMap, idx) }()
+		if alEq(res, alSym("fail")) {
+			return nil
+		} else {
+			enq := xaFfiCstrEnqCalls(nth(3, res), nth(4, res), nth(5, res), nth(6, res), masks, alTail(wl), order)
+			lit1 := alOr(hasLit, func() any { return nth(2, res) })
+			return xaFfiCstrVerifyClosureWl(
+				nth(1, enq),
+				fnLblMap,
+				idx,
+				nth(0, enq),
+				alPut(summaries, lbl, []any{nth(0, res), nth(1, res)}),
+				nth(2, enq),
+				lit1,
+				alPut(cg, lbl, nth(3, res)),
+				alWrap((fuel - 1)),
+			)
+		}
+	}
+}
+
+// Run full AIR-L closure verification for export root `(flbl, params, ret-ty)`; returns `(order has-lit root-called)` or nil.
+func xaFfiCstrAirClosureOk(flbl any, params any, retTy any, fnLblMap any, idx any) any {
+	rm := xaFfiCstrRootMasks(params, nil, nil)
+	r := xaFfiCstrVerifyClosureWl(
+		[]any{flbl},
+		fnLblMap,
+		idx,
+		alPut(map[any]any{}, flbl, rm),
+		map[any]any{},
+		[]any{flbl},
+		nil,
+		map[any]any{},
+		64,
+	)
+	if (r == nil) {
+		return nil
+	} else {
+		order := nth(0, r)
+		sums := nth(1, r)
+		hasLit := nth(2, r)
+		cg := nth(3, r)
+		rcalled := xaFfiCstrCgReachesP(xaFfiCstrUcLbls(alGet(cg, flbl), nil), flbl, cg, map[any]any{})
+		if (!(alTruthy(xaFfiCstrCgAcyclicP(order, cg)))) {
+			return nil
+		} else if (!alTruthy(xaFfiCstrRetFixP(retTy))) {
+			return []any{order, hasLit, rcalled}
+		} else {
+			fnFm := xaFfiCstrFnFixAll(
+				order,
+				sums,
+				xaFfiCstrInitFnFm(order, map[any]any{}),
+				alWrap((xaListLen(order) + 2)),
+			)
+			if alTruthy(alGet(fnFm, flbl)) {
+				return []any{order, hasLit, rcalled}
+			} else {
+				return nil
+			}
+		}
+	}
 }
 

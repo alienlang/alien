@@ -297,6 +297,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
     if (!xa_air_rt_simd_fact(rtn).is_none()) {
         xa_air_rt_simd_fact(rtn)
     } else if ((rtn == "rt_b_f64") ||
+        (rtn == "rt_b_f64_i64") ||
         (rtn == "rt_b_f64_add") ||
         (rtn == "rt_b_f64_sub") ||
         (rtn == "rt_b_f64_mul") ||
@@ -991,7 +992,7 @@ pub fn xa_air_opt_h_enrich_consumer(opstr: Val, args: Val, attrs: Val, fm: Val) 
                         a1
                     };
                     cons(a2, None)
-                } else if ((rtn == "rt_b_f64") || (rtn == "rt_b_f64_to_str")) {
+                } else if ((rtn == "rt_b_f64") || (rtn == "rt_b_f64_i64") || (rtn == "rt_b_f64_to_str")) {
                     if al_truthy(&(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "fix"))) {
                         cons(xa_air_opt_attrs_set(attrs, "k1", "fix"), None)
                     } else {
@@ -2789,14 +2790,19 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         let nrets = xa_list_len(xa_air_fn_rets(fn_));
         let pure_p = (xa_air_fn_caps(fn_) == 0);
         let compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact");
-        let max_insts = (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(pure_p)) { (if (nrets > 1) { 64 } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) }) });
+        let size_p = if al_truthy(&(compact_p)) {
+            compact_p
+        } else {
+            xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size")
+        };
+        let max_insts = (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { (if (nrets > 1) { 64 } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) }) }) });
         if (nb == 1) {
             let blk0 = blocks[0];
             let insts = xa_air_blk_insts(blk0);
             let term = xa_air_blk_term(blk0);
             let dk1 = xa_air_opt_sroa_inl_kinds(fn_, data_kinds);
             if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler"))))) {
-                if (insts.len() <= (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(pure_p)) { 20 } else { 40 }) })) {
+                if (insts.len() <= (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { 120 } else { 40 }) }) })) {
                     if al_truthy(&(xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, None, xa_air_fn_name(fn_)))) {
                         if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
                             if al_truthy(&(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn_), valtbl))) {
@@ -2816,7 +2822,8 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             } else {
                 None
             }
-        } else if ((nb >= 2) &&
+        } else if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size"))))) &&
+            (nb >= 2) &&
             (nrets <= 4) &&
             al_truthy(&(if al_truthy(&(compact_p)) {
                 (nb <= 3)
@@ -4409,7 +4416,7 @@ pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
                     xa_air_w13b_promote_mod(
                         xa_air_ipa_ret_sroa(
                             xa_air_opt_h_inline_leaf_loops_fns(
-                                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                                xa_air_ipa_spec_fixnum(xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds)),
                                 data_kinds
                             ),
                             data_kinds

@@ -72,7 +72,7 @@ pub fn xa_air_parse_fact(form: Val) -> Val {
         let n = xa_list_len(form);
         if ((hd == "kind") && (n == 2)) {
             let k = xa_air_ident_str(nth(1, form));
-            if (stringp(k) && (!xa_air_kind_info(k).is_none())) {
+            if (stringp(k) && ((k == "list") || (!xa_air_kind_info(k).is_none()))) {
                 xa_air_ok(vec!["kind", k])
             } else {
                 xa_air_err("air-parse: invalid kind in fact")

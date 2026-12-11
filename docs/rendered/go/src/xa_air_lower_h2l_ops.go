@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4537,8 +4537,8 @@ func xaAirH2lEmitF64Num(numOp any, dst any, facts any, attrs any, st any) any {
 }
 
 // Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
-// fixnum convert or cold `rt_b_f64` + unbox).
-func xaAirH2lEmitF64DynUnboxed(numOp any, dst any, st any) any {
+// fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
+func xaAirH2lEmitF64DynUnboxedEx(numOp any, dst any, numOnlyP any, st any) any {
 	src := xaAirH2lStSrc(st)
 	wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{numOp}, st)
 	w := alHead(wr)
@@ -4568,16 +4568,440 @@ func xaAirH2lEmitF64DynUnboxed(numOp any, dst any, st any) any {
 	cvr := xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", []any{[]any{alSym("var"), alHead(sr)}}, alTail(sr))
 	st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cvr)}, src), alTail(cvr))
 	st4 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st3)
-	bvr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), "rt_b_f64"}, numOp}, st4)
-	uvr := xaAirH2lEmitFresh(
-		"f64",
-		"call.rt",
-		[]any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, []any{alSym("var"), alHead(bvr)}},
-		alTail(bvr),
-	)
+	uvr := func() any {
+		if alTruthy(numOnlyP) {
+			return xaAirH2lEmitFresh(
+				"f64",
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_f64_from_i64_u"}, numOp},
+				st4,
+			)
+		} else {
+			bvr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), "rt_b_f64"}, numOp}, st4)
+			return xaAirH2lEmitFresh(
+				"f64",
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, []any{alSym("var"), alHead(bvr)}},
+				alTail(bvr),
+			)
+		}
+	}()
 	st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(uvr)}, src), alTail(uvr))
 	st6 := xaAirH2lOpenBlk(jblk, []any{[]any{f_res, "f64", nil}}, nil, st5)
 	return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)))
+}
+
+// Legacy wrapper for `xa-air-h2l-emit-f64-dyn-unboxed-ex` using general `rt_b_f64`.
+func xaAirH2lEmitF64DynUnboxed(numOp any, dst any, st any) any {
+	return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, nil, st)
+}
+
+// True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
+// `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
+// local
+func xaAirH2lRtNumRetP(rtn any) any {
+	return alOr(
+		alEqual(rtn, "rt_add2"),
+		func() any {
+			return alOr(
+				alEqual(rtn, "rt_sub2"),
+				func() any {
+					return alOr(
+						alEqual(rtn, "rt_mul2"),
+						func() any {
+							return alOr(
+								alEqual(rtn, "rt_div2"),
+								func() any {
+									return alOr(
+										alEqual(rtn, "rt_mod2"),
+										func() any {
+											return alOr(
+												alEqual(rtn, "rt_neg"),
+												func() any {
+													return alOr(
+														alEqual(rtn, "rt_i64_to_val"),
+														func() any {
+															return alOr(
+																alEqual(rtn, "rt_u64_to_val"),
+																func() any {
+																	return alOr(
+																		alEqual(rtn, "rt_w1d_i64_to_val"),
+																		func() any {
+																			return alOr(
+																				alEqual(rtn, "rt_w1d_u64_to_val"),
+																				func() any {
+																					return alOr(
+																						alEqual(rtn, "rt_b_i64_vec_ref"),
+																						func() any {
+																							return alOr(
+																								alEqual(rtn, "rt_b_i32_vec_ref"),
+																								func() any {
+																									return alOr(
+																										alEqual(rtn, "rt_b_u8_vec_ref"),
+																										func() any {
+																											return alOr(
+																												alEqual(rtn, "rt_b_f64_vec_ref"),
+																												func() any {
+																													return alOr(
+																														alEqual(rtn, "rt_b_f32_vec_ref"),
+																														func() any {
+																															return alOr(
+																																alEqual(rtn, "rt_b_int"),
+																																func() any {
+																																	return alOr(
+																																		alEqual(rtn, "rt_b_f64_to_int"),
+																																		func() any {
+																																			return alOr(
+																																				alEqual(rtn, "rt_b_f64"),
+																																				func() any {
+																																					return alOr(
+																																						alEqual(rtn, "rt_b_f64_i64"),
+																																						func() any {
+																																							return alOr(
+																																								alEqual(rtn, "rt_b_f64_add"),
+																																								func() any {
+																																									return alOr(
+																																										alEqual(rtn, "rt_b_f64_sub"),
+																																										func() any {
+																																											return alOr(
+																																												alEqual(rtn, "rt_b_f64_mul"),
+																																												func() any {
+																																													return alOr(
+																																														alEqual(rtn, "rt_b_f64_div"),
+																																														func() any {
+																																															return alOr(
+																																																alEqual(rtn, "rt_b_f64_sqrt"),
+																																																func() any {
+																																																	return alOr(
+																																																		alEqual(rtn, "rt_b_f64_vec_sum"),
+																																																		func() any {
+																																																			return alOr(
+																																																				alEqual(rtn, "rt_b_f64_vec_dot"),
+																																																				func() any {
+																																																					return alOr(
+																																																						alEqual(rtn, "rt_b_i64_vec_sum"),
+																																																						func() any {
+																																																							return alOr(
+																																																								alEqual(rtn, "rt_b_i32_vec_sum"),
+																																																								func() any {
+																																																									return alOr(
+																																																										alEqual(rtn, "rt_b_u8_vec_sum"),
+																																																										func() any {
+																																																											return alOr(
+																																																												alEqual(rtn, "rt_b_bytes_byte"),
+																																																												func() any {
+																																																													return alOr(
+																																																														alEqual(rtn, "rt_b_bytes_u16_at"),
+																																																														func() any {
+																																																															return alOr(
+																																																																alEqual(rtn, "rt_b_bytes_u32_at"),
+																																																																func() any {
+																																																																	return alOr(
+																																																																		alEqual(rtn, "rt_b_bytes_u56_at"),
+																																																																		func() any {
+																																																																			return alOr(
+																																																																				alEqual(rtn, "rt_b_bytes_u64_at"),
+																																																																				func() any {
+																																																																					return alOr(
+																																																																						alEqual(rtn, "rt_b_bytes_i64_at"),
+																																																																						func() any {
+																																																																							return alOr(
+																																																																								alEqual(rtn, "rt_b_length"),
+																																																																								func() any {
+																																																																									return alOr(
+																																																																										alEqual(rtn, "rt_b_len"),
+																																																																										func() any {
+																																																																											return alOr(
+																																																																												alEqual(rtn, "rt_b_string_length"),
+																																																																												func() any {
+																																																																													return alOr(
+																																																																														alEqual(rtn, "rt_b_vec_len"),
+																																																																														func() any {
+																																																																															return alOr(
+																																																																																alEqual(rtn, "rt_b_map_len"),
+																																																																																func() any {
+																																																																																	return alOr(
+																																																																																		alEqual(rtn, "rt_b_slice_len"),
+																																																																																		func() any {
+																																																																																			return alOr(
+																																																																																				alEqual(rtn, "rt_b_char_code"),
+																																																																																				func() any {
+																																																																																					return alOr(
+																																																																																						alEqual(rtn, "rt_b_char_code_at"),
+																																																																																						func() any {
+																																																																																							return alOr(
+																																																																																								alEqual(rtn, "rt_b_i64_popcnt"),
+																																																																																								func() any {
+																																																																																									return alOr(
+																																																																																										alEqual(rtn, "rt_b_i64_ctz"),
+																																																																																										func() any {
+																																																																																											return alOr(
+																																																																																												alEqual(rtn, "rt_b_i64_clz"),
+																																																																																												func() any {
+																																																																																													return alOr(stringEqAt(rtn, 0, "rt_b_fx"), func() any { return stringEqAt(rtn, 0, "rt_b_u64") })
+																																																																																												},
+																																																																																											)
+																																																																																										},
+																																																																																									)
+																																																																																								},
+																																																																																							)
+																																																																																						},
+																																																																																					)
+																																																																																				},
+																																																																																			)
+																																																																																		},
+																																																																																	)
+																																																																																},
+																																																																															)
+																																																																														},
+																																																																													)
+																																																																												},
+																																																																											)
+																																																																										},
+																																																																									)
+																																																																								},
+																																																																							)
+																																																																						},
+																																																																					)
+																																																																				},
+																																																																			)
+																																																																		},
+																																																																	)
+																																																																},
+																																																															)
+																																																														},
+																																																													)
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
+// local
+func xaAirH2lPhiEdgesNumP(ops any, bname any, pos any, valtbl any, blocks any, kmap any, fuel any, seenAny any) any {
+	if (ops == nil) {
+		return seenAny
+	} else if (alEq(xaAirVOpTag(alHead(ops)), alSym("blk-ref")) && alEqual(xaAirVOpArg1(alHead(ops)), bname)) {
+		ea := xaAirVOpArg2(alHead(ops))
+		if ((pos < xaListLen(ea)) && alTruthy(xaAirH2lOpIsNumP(nth(pos, ea), valtbl, blocks, kmap, fuel))) {
+			return xaAirH2lPhiEdgesNumP(alTail(ops), bname, pos, valtbl, blocks, kmap, fuel, true)
+		} else {
+			return alSym("fail")
+		}
+	} else if alEq(xaAirVOpTag(alHead(ops)), alSym("sw-arm")) {
+		return xaAirH2lPhiEdgesNumP(
+			alCons(nth(2, alHead(ops)), alTail(ops)),
+			bname,
+			pos,
+			valtbl,
+			blocks,
+			kmap,
+			fuel,
+			seenAny,
+		)
+	} else {
+		return xaAirH2lPhiEdgesNumP(alTail(ops), bname, pos, valtbl, blocks, kmap, fuel, seenAny)
+	}
+}
+
+// Scan blocks `b..nb-1` checking that every incoming edge to block `bname` passes a numeric arg at `pos`.
+// local
+func xaAirH2lPhiBlksNumP(blocks any, b any, nb any, bname any, pos any, valtbl any, kmap any, fuel any, seenAny any) any {
+	if (b >= nb) {
+		return seenAny
+	} else {
+		tm := xaAirBlkTerm(alVecRef(blocks, b))
+		r := func() any { if (tm == nil) { return seenAny }; return xaAirH2lPhiEdgesNumP(xaAirTermArgs(tm), bname, pos, valtbl, blocks, kmap, fuel, seenAny) }()
+		if alEq(r, alSym("fail")) {
+			return nil
+		} else {
+			return xaAirH2lPhiBlksNumP(blocks, alWrap((b + 1)), nb, bname, pos, valtbl, kmap, fuel, r)
+		}
+	}
+}
+
+// Return 0-based index of parameter `vn` in `bparams`, or -1 if absent.
+// local
+func xaAirH2lBparamPos(bparams any, vn any, i any) any {
+	if (bparams == nil) {
+		return -1
+	} else if alEqual(xaAirVParamName(alHead(bparams)), vn) {
+		return i
+	} else {
+		return xaAirH2lBparamPos(alTail(bparams), vn, alWrap((i + 1)))
+	}
+}
+
+// True when AIR-H operand `opnd` is statically guaranteed to be an integer or f64 (never a string).
+// local
+func xaAirH2lOpIsNumP(opnd any, valtbl any, blocks any, kmap any, fuel any) any {
+	tg := xaAirVOpTag(opnd)
+	if (alEq(tg, alSym("imm-i")) || alEq(tg, alSym("imm-f"))) {
+		return true
+	} else if (!(alEq(tg, alSym("var")))) {
+		return nil
+	} else {
+		vn := xaAirVOpArg1(opnd)
+		km := func() any { if (kmap == nil) { return nil }; return alGet(kmap, vn) }()
+		ve := xaAirVValEntry(vn, valtbl)
+		if (alEqual(km, "fix") || alEqual(km, "f64") || alEqual(km, "bigint")) {
+			return true
+		} else if (ve == nil) {
+			return nil
+		} else if alTruthy(func() any {
+			kk := xaAirH2lOpKnownKind(opnd, kmap, valtbl, blocks)
+			return alOr(
+				alEqual(kk, "fix"),
+				func() any {
+					return alOr(
+						alEqual(kk, "f64"),
+						func() any {
+							return alOr(alEqual(kk, "bigint"), func() any { return xaAirVHasFactP(nth(2, ve), "fix") })
+						},
+					)
+				},
+			)
+		}()) {
+			return true
+		} else if (numberp(nth(3, ve)) &&
+			(nth(3, ve) >= 0) &&
+			numberp(nth(4, ve)) &&
+			(nth(4, ve) >= 0) &&
+			(!(blocks == nil)) &&
+			(nth(3, ve) < alLen(blocks))) {
+			ins := alVecRef(xaAirBlkInsts(alVecRef(blocks, nth(3, ve))), nth(4, ve))
+			op := alStr(xaAirInstOp(ins))
+			ias := xaAirInstArgs(ins)
+			if (alEqual(op, "h.add") ||
+				alEqual(op, "h.sub") ||
+				alEqual(op, "h.mul") ||
+				alEqual(op, "h.div") ||
+				alEqual(op, "h.mod") ||
+				alEqual(op, "h.f64.box") ||
+				alEqual(op, "l.fix.word") ||
+				alTruthy(stringEqAt(op, 0, "h.fx."))) {
+				return true
+			} else if (alEqual(op, "h.const") &&
+				pairp(ias) &&
+				(alEq(xaAirVOpTag(alHead(ias)), alSym("imm-i")) ||
+					alEq(xaAirVOpTag(alHead(ias)), alSym("imm-f")))) {
+				return true
+			} else if (alEqual(op, "call.rt") && pairp(ias) && alEq(xaAirVOpTag(alHead(ias)), alSym("imm-sym"))) {
+				return xaAirH2lRtNumRetP(alStr(xaAirVOpArg1(alHead(ias))))
+			} else if (alEqual(op, "l.select") && (fuel > 0) && (xaListLen(ias) == 3)) {
+				return xaAirH2lSelectNumP(nth(1, ias), nth(2, ias), valtbl, blocks, kmap, alWrap((fuel - 1)))
+			} else if ((alEqual(op, "h.refine") || alEqual(op, "h.check")) && (fuel > 0) && pairp(ias)) {
+				return xaAirH2lOpIsNumP(
+					func() any { if alEqual(op, "h.check") { return nth(1, ias) }; return nth(0, ias) }(),
+					valtbl,
+					blocks,
+					kmap,
+					alWrap((fuel - 1)),
+				)
+			} else {
+				return nil
+			}
+		} else if ((fuel > 0) &&
+			numberp(nth(3, ve)) &&
+			(nth(3, ve) > 0) &&
+			(nth(4, ve) < 0) &&
+			(!(blocks == nil)) &&
+			(nth(3, ve) < alLen(blocks))) {
+			blk := alVecRef(blocks, nth(3, ve))
+			pos := xaAirH2lBparamPos(xaAirBlkParams(blk), vn, 0)
+			return alAnd(
+				(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))),
+				func() any {
+					return alAnd(
+						(pos >= 0),
+						func() any {
+							return xaAirH2lPhiBlksNumP(
+								blocks,
+								0,
+								alLen(blocks),
+								xaAirBlkName(blk),
+								pos,
+								valtbl,
+								kmap,
+								alWrap((fuel - 1)),
+								nil,
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only).
+// local
+func xaAirH2lSelectNumP(a any, b any, valtbl any, blocks any, kmap any, fuel any) any {
+	return alAnd(
+		xaAirH2lOpIsNumP(a, valtbl, blocks, kmap, fuel),
+		func() any {
+			return xaAirH2lOpIsNumP(b, valtbl, blocks, kmap, fuel)
+		},
+	)
 }
 
 // Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
@@ -4880,12 +5304,15 @@ func xaAirH2lCheckKnownP(kind any, xOp any, kmap any) any {
 
 // Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
-	dsts := xaAirInstDsts(ins)
-	op0 := xaAirInstOp(ins)
+	isv := vecp(ins)
+	dsts := func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }()
+	op0 := func() any { if alTruthy(isv) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
 	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-	src := xaAirInstSrc(ins)
-	st0 := xaAirH2lStSetSrc(st, src)
-	action := xaAirH2lVsAction(dsts, xaAirH2lStVs(st0))
+	src := func() any { if alTruthy(isv) { return alVecRef(ins, 5) }; return xaAirInstSrc(ins) }()
+	c0st := alVecRef(st, 5)
+	st0 := func() any { if alEq(alVecRef(c0st, 3), src) { return st }; return xaAirH2lStSetSrc(st, src) }()
+	vs := xaAirH2lStVs(st0)
+	action := func() any { if (vs == nil) { return nil }; return xaAirH2lVsAction(dsts, vs) }()
 	if alEq(action, alSym("skip")) {
 		return st0
 	} else if (!(action == nil)) {
@@ -4901,25 +5328,58 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 			st0,
 		)
 	} else {
-		origArgs := xaAirInstArgs(ins)
-		subst := xaAirH2lStSubst(st0)
+		origArgs := func() any { if alTruthy(isv) { return alVecRef(ins, 3) }; return xaAirInstArgs(ins) }()
+		subst := alVecRef(alVecRef(st0, 5), 2)
 		args := func() any { if ((origArgs == nil) || (alLen(subst) == 0)) { return origArgs }; return xaAirH2lSubstScan(origArgs, origArgs, subst) }()
-		if alEqual(op, "h.const") {
-			return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0))
-		} else if (alEqual(op, "call") &&
-			(!(xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0) == nil))) {
-			return xaAirH2lLowerGetOr(
-				xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0),
-				dsts,
-				args,
-				xaAirInstAttrs(ins),
-				st0,
-			)
-		} else if (alTruthy(stringEqAt(op, 0, "l.")) || alEqual(op, "call") || alEqual(op, "call.clo")) {
-			a0 := xaAirInstAttrs(ins)
-			a1 := func() any { if (alEqual(op, "call") && (!(xaAirVGetAttr(a0, "bmask") == nil))) { return xaAirH2lDropAttr(a0, "bmask") }; return a0 }()
+		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
+		if ((c0 == 104) && alEqual(op, "h.const")) {
+			st1 := xaAirH2lEmitInst(ins, st0)
+			if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-data"))) {
+				return xaAirH2lF64ConstRaw(dsts, args, st1)
+			} else {
+				return st1
+			}
+		} else if ((c0 == 99) && alEqual(op, "call")) {
+			a0 := func() any { if alTruthy(isv) { return alVecRef(ins, 6) }; return xaAirInstAttrs(ins) }()
+			gc := xaAirH2lGetorCallee(args, dsts, a0, valtbl, blocks, st0)
+			if (!(gc == nil)) {
+				return xaAirH2lLowerGetOr(gc, dsts, args, a0, st0)
+			} else {
+				a1 := func() any { if ((!(a0 == nil)) && (!(xaAirVGetAttr(a0, "bmask") == nil))) { return xaAirH2lDropAttr(a0, "bmask") }; return a0 }()
+				return xaAirH2lEmitInst(
+					func() any {
+						if (alEq(args, origArgs) && alEq(a1, a0)) {
+							return ins
+						} else {
+							return xaAirMkInst(
+								dsts,
+								op0,
+								args,
+								func() any { if alTruthy(isv) { return alVecRef(ins, 4) }; return xaAirInstFacts(ins) }(),
+								src,
+								a1,
+							)
+						}
+					}(),
+					st0,
+				)
+			}
+		} else if (((c0 == 108) && alTruthy(stringEqAt(op, 0, "l."))) || ((c0 == 99) && alEqual(op, "call.clo"))) {
 			return xaAirH2lEmitInst(
-				func() any { if (alEq(args, origArgs) && alEq(a1, a0)) { return ins }; return xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1) }(),
+				func() any {
+					if alEq(args, origArgs) {
+						return ins
+					} else {
+						return xaAirMkInst(
+							dsts,
+							op0,
+							args,
+							func() any { if alTruthy(isv) { return alVecRef(ins, 4) }; return xaAirInstFacts(ins) }(),
+							src,
+							func() any { if alTruthy(isv) { return alVecRef(ins, 6) }; return xaAirInstAttrs(ins) }(),
+						)
+					}
+				}(),
 				st0,
 			)
 		} else {
@@ -4930,9 +5390,9 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 				dsts,
 				origArgs,
 				args,
-				xaAirInstFacts(ins),
+				func() any { if alTruthy(isv) { return alVecRef(ins, 4) }; return xaAirInstFacts(ins) }(),
 				src,
-				xaAirInstAttrs(ins),
+				func() any { if alTruthy(isv) { return alVecRef(ins, 6) }; return xaAirInstAttrs(ins) }(),
 				subst,
 				valtbl,
 				blocks,
@@ -5941,7 +6401,7 @@ func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any,
 			dst,
 			st0,
 		)
-	} else if (alEqual(cname, "rt_b_f64") &&
+	} else if ((alEqual(cname, "rt_b_f64") || alEqual(cname, "rt_b_f64_i64")) &&
 		(xaListLen(args) == 2) &&
 		alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
 		bConst := xaAirH2lConstFixnum(nth(1, args), valtbl, blocks)
@@ -5951,14 +6411,40 @@ func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any,
 				return xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)
 			},
 		)
+		uvf := xaAirH2lLookupUnboxedF64(nth(1, args), st0)
+		kf64 := alOr(
+			(!(uvf == nil)),
+			func() any {
+				return xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64")
+			},
+		)
 		nonStr := ((!(alTruthy(xaAirH2lOpMayBeKindP(nth(1, origArgs), kmap, valtbl, blocks, "string")))) ||
 			(!(alTruthy(xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "string")))))
+		numP := alOr(
+			alEqual(cname, "rt_b_f64_i64"),
+			func() any {
+				return alOr(
+					nonStr,
+					func() any {
+						return alOr(
+							xaAirH2lOpIsNumP(nth(1, origArgs), valtbl, blocks, kmap, 3),
+							func() any {
+								return xaAirH2lOpIsNumP(nth(1, args), valtbl, blocks, kmap, 3)
+							},
+						)
+					},
+				)
+			},
+		)
 		if alTruthy(kfix1) {
 			return xaAirH2lEmitF64FromFix(nth(1, args), bConst, dst, facts, attrs, st0)
-		} else if alTruthy(nonStr) {
-			return xaAirH2lEmitF64Num(nth(1, args), dst, facts, attrs, st0)
+		} else if alTruthy(kf64) {
+			fr := xaAirH2lUnboxF64Chk(nth(1, args), true, nil, src, st0)
+			return alTail(xaAirH2lBoxF64To(alHead(fr), dst, facts, attrs, alTail(fr)))
 		} else if ((!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st0)))) {
-			return xaAirH2lEmitF64DynUnboxed(nth(1, args), dst, st0)
+			return xaAirH2lEmitF64DynUnboxedEx(nth(1, args), dst, numP, st0)
+		} else if alTruthy(numP) {
+			return xaAirH2lEmitF64Num(nth(1, args), dst, facts, attrs, st0)
 		} else {
 			return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
 		}

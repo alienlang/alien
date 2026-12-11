@@ -368,7 +368,36 @@ func xaAirRtCompactObjAltsExt(_ uRefs: Any?, _ extraRoots: Any?, _ libP: Any?, _
             [("rt_ffi_sb_cap_val", "rt_err_type"), ("rt_ffi_sb_cap_i64", "rt_err_type")]
         )
     )
-    let a1 = (parP != nil ? a0 : xaAppendFast(xaAirRtCompactNoparAlts(), a0))
+    let a1a = ({
+        if parP != nil {
+            return a0
+        } else {
+            return xaAppendFast(
+                [
+                    ("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+                    ("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
+                    ("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+                    ("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
+                ],
+                xaAppendFast(xaAirRtCompactNoparAlts(), a0)
+            )
+        }
+    }())
+    let a1 = ({
+        if !(libP != nil) {
+            return a1a
+        } else {
+            return xaAppendFast(
+                [
+                    ("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+                    ("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                    ("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
+                    ("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
+                ],
+                a1a
+            )
+        }
+    }())
     let i64ErrP = (xaAirRtInListP("rt_err_i64_val", uRefs) != nil ||
         xaAirRtInListP("rt_err_i64_val", extraRoots) != nil)
     let a2 = (cloP != nil ? a1 : (("rt_err_arity_clo", "rt_err_arity"), a1))

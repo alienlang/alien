@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 92 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -932,8 +933,9 @@ def xa_chk_lam_hdr_types(lh):
 def xa_check_pure_syntax(forms):
     return xa_pure_syntax_loop(xa_pure_push_items(forms, None, True, None))
 
-# True when raw AST worklist `stk` contains a vector object or `__xa_vec_lit` symbol (failing closed to sandbox
-# so quoted vector literals `'#(1 2)` compile as true vectors rather than lists).
+# True when raw AST worklist `stk` holds a vector object, `__xa_vec_lit`, `__xa_qs`, or the empty symbol `||` (failing
+# closed to sandbox: quoted vectors compile as vectors, only quasiquote `__xa_qs` binders are admitted, and the sandbox
+# types `'||` as the singleton `sym:` that never widens to `sym`).
 # local
 def xa_fev_has_veclit_p(stk):
     if (stk is None):
@@ -944,7 +946,8 @@ def xa_fev_has_veclit_p(stk):
         if vecp(x):
             return True
         elif symbolp(x):
-            if al_equal(string_downcase(str(x)), "__xa_vec_lit"):
+            s = string_downcase(str(x))
+            if (al_equal(s, "__xa_vec_lit") or al_equal(s, "__xa_qs") or al_equal(s, "")):
                 return True
             else:
                 return xa_fev_has_veclit_p(rem)
@@ -1038,12 +1041,16 @@ def xa_fev_bi_arity_ok_p(hn, argc):
         "f64p",
         "vecp",
         "str",
+        "symbol-to-string",
         "sym",
         "string-to-symbol",
         "string-downcase",
         "len",
         "length",
         "string-length",
+        "bytes-concat",
+        "bytes-byte",
+        "bytes-u32",
         "format-sexp",
         "error",
         "__xam_spl",
@@ -1071,9 +1078,7 @@ def xa_fev_bi_arity_ok_p(hn, argc):
         "fx>",
         "fx<=",
         "fx>=",
-        "+",
         "-",
-        "*",
         "/",
         "mod",
         "=",
@@ -1086,6 +1091,8 @@ def xa_fev_bi_arity_ok_p(hn, argc):
         "__xam_drop"
     )):
         return al_bool(al_num_eq(argc, 2))
+    elif (al_equal(hn, "+") or al_equal(hn, "*")):
+        return al_bool((argc >= 2))
     elif al_truthy(xa_str_in(hn, "sub", "substring", "string-find", "string-eq-at")):
         return al_bool(al_num_eq(argc, 3))
     else:
@@ -1103,12 +1110,35 @@ def xa_fev_let_bnds_ok_p(bs, is_star, seen):
         (not (head(head(bs)) is None)) and
         (not al_eq(head(head(bs)), True))):
         bn = string_downcase(str(head(head(bs))))
-        if (al_truthy(xa_chk_bad_bind_p(bn, None)) or ((not al_truthy(is_star)) and (bn in seen))):
+        if ((al_truthy(xa_chk_bad_bind_p(bn, None)) and (not al_equal(bn, "__xa_qs"))) or
+            ((not al_truthy(is_star)) and (bn in seen))):
             return None
         else:
             return xa_fev_let_bnds_ok_p(tail(bs), is_star, (seen if al_truthy(is_star) else map_put(seen, bn, True)))
     else:
         return None
+
+# Validate plain unannotated `lambda` parameter list into `(t . lowercase-symbols)`, or `nil` on invalid/duplicate params.
+# local
+def xa_fev_lam_params_ok(ps, seen, acc):
+    if (ps is None):
+        return cons(True, reverse(acc))
+    elif (pairp(ps) and symbolp(head(ps)) and (not (head(ps) is None)) and (not al_eq(head(ps), True))):
+        bn = string_downcase(str(head(ps)))
+        if (al_equal(bn, "&rest") or al_truthy(xa_chk_bad_bind_p(bn, None)) or (bn in seen)):
+            return None
+        else:
+            return xa_fev_lam_params_ok(tail(ps), map_put(seen, bn, True), cons(string_to_symbol(bn), acc))
+    else:
+        return None
+
+# Bind lowercase symbols `xs` into lowercase-string lexical scope map `lex` (allowing shadowing of outer names).
+# local
+def xa_fev_shadow_names(xs, lex):
+    if (xs is None):
+        return lex
+    else:
+        return xa_fev_shadow_names(tail(xs), map_put(lex, str(head(xs)), True))
 
 # Insert a list of lowercase variable names into lexical scope map `lex`, returning `nil` on duplicates.
 # local
@@ -1163,15 +1193,16 @@ def xa_fev_case_key_add(k, is_last, seen):
     else:
         return xa_fev_case_add_atom(k, seen)
 
-# Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, checking static lexical
-# bindings, shadowed builtin/helper call heads, duplicate `let`/`case` keys, and exact call arities; returns `(t . expr)` or `nil`.
+# Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, normalizing variable and
+# call-head symbols to lowercase interned symbols, and checking bindings, shadowing, and exact arities; returns `(t . expr)` or `nil`.
 # local
 def xa_fev_prep_ev(e, lex, harity, kstk):
     if ((e is None) or al_eq(e, True) or numberp(e) or f64p(e) or stringp(e)):
         return xa_fev_prep_co(e, harity, kstk)
     elif symbolp(e):
-        if (string_downcase(str(e)) in lex):
-            return xa_fev_prep_co(e, harity, kstk)
+        nm = string_downcase(str(e))
+        if (nm in lex):
+            return xa_fev_prep_co(string_to_symbol(nm), harity, kstk)
         else:
             return None
     elif (not pairp(e)):
@@ -1179,12 +1210,12 @@ def xa_fev_prep_ev(e, lex, harity, kstk):
     elif ((not symbolp(head(e))) or (head(e) is None) or (xa_fev_plen(e, 0) < 1)):
         return None
     else:
-        hd = head(e)
         args = tail(e)
         hn = string_downcase(str(head(e)))
+        hd = string_to_symbol(hn)
         if al_equal(hn, "quote"):
             if (pairp(args) and (tail(args) is None) and (not al_truthy(xa_fev_has_veclit_p([head(args)])))):
-                return xa_fev_prep_co(e, harity, kstk)
+                return xa_fev_prep_co(cons(sym("quote"), args), harity, kstk)
             else:
                 return None
         elif al_equal(hn, "quasiquote"):
@@ -1222,8 +1253,22 @@ def xa_fev_prep_ev(e, lex, harity, kstk):
                 return xa_fev_prep_ev(head(args), lex, harity, cons([4, hd, tail(args), lex], kstk))
             else:
                 return None
+        elif al_equal(hn, "lambda"):
+            if (pairp(args) and
+                pairp(tail(args)) and
+                (not (symbolp(nth(1, args)) and al_equal(string_downcase(str(nth(1, args))), "->")))):
+                pr = xa_fev_lam_params_ok(head(args), {}, None)
+                if (pr is None):
+                    return None
+                else:
+                    pnames = tail(pr)
+                    body = tail(args)
+                    b0 = (head(body) if (tail(body) is None) else cons(sym("progn"), body))
+                    return xa_fev_prep_ev(b0, xa_fev_shadow_names(pnames, lex), harity, cons([7, hd, pnames], kstk))
+            else:
+                return None
         elif (hn in lex):
-            return None
+            return xa_fev_prep_list(args, lex, harity, cons([1, hd], kstk))
         elif (hn in harity):
             if al_num_eq(xa_fev_plen(args, 0), harity.get(hn)):
                 return xa_fev_prep_list(args, lex, harity, cons([1, hd], kstk))
@@ -1251,7 +1296,10 @@ def xa_fev_prep_bnds(bs, done, body, hd, olex, blex, is_st, harity, kstk):
         b = head(bs)
         bn = string_downcase(str(head(b)))
         ilev = (blex if al_truthy(is_st) else olex)
-        return xa_fev_prep_ev(nth(1, b), ilev, harity, cons([3, hd, head(b), done, tail(bs), body, olex, map_put(blex, bn, True), is_st], kstk))
+        return xa_fev_prep_ev(nth(1, b), ilev, harity, cons(
+            [3, hd, string_to_symbol(bn), done, tail(bs), body, olex, map_put(blex, bn, True), is_st],
+            kstk
+        ))
 
 # Pre-pass `cond` clauses validating non-empty clauses and honoring lexical shadowing of `else`.
 # local
@@ -1266,7 +1314,7 @@ def xa_fev_prep_cond(cls, done, hd, lex, harity, kstk):
                 if (tail(cl) is None):
                     return None
                 else:
-                    return xa_fev_prep_list(tail(cl), lex, harity, cons([1, ct], cons([5, hd, done, tail(cls), lex], kstk)))
+                    return xa_fev_prep_list(tail(cl), lex, harity, cons([1, sym("else")], cons([5, hd, done, tail(cls), lex], kstk)))
             else:
                 return xa_fev_prep_list(cl, lex, harity, cons([5, hd, done, tail(cls), lex], kstk))
         else:
@@ -1315,12 +1363,22 @@ def xa_fev_prep_co(val, harity, kstk):
             return xa_fev_prep_case(nth(2, fr), None, nth(1, fr), val, nth(3, fr), harity, {}, rem)
         elif al_num_eq(k, 5):
             return xa_fev_prep_cond(nth(3, fr), cons(val, nth(2, fr)), nth(1, fr), nth(4, fr), harity, rem)
-        else:
+        elif al_num_eq(k, 6):
             return xa_fev_prep_case(nth(5, fr), cons(cons(nth(3, fr), val), nth(4, fr)), nth(1, fr), nth(2, fr), nth(6, fr), harity, nth(7, fr), rem)
+        else:
+            return xa_fev_prep_co([nth(1, fr), nth(2, fr), val], harity, rem)
 
-# Normalize a simple scalar/list type annotation (`i64`, `str`, `bool`, `sym`, `any`, `list`) to a tag, else `nil`.
+# Wrap base type tag `ty` in `d` nested `(list-of ...)` constructors.
 # local
-def xa_fev_scalar_ty(rawt):
+def xa_fev_wrap_list_ty(ty, d: int):
+    if (d <= 0):
+        return ty
+    else:
+        return xa_fev_wrap_list_ty(cons(sym("list-of"), ty), al_wrap((d - 1)))
+
+# Tail-recursive parser for scalar/list or nested `(list T)` type annotations (up to depth 4), else `nil`.
+# local
+def xa_fev_scalar_ty_loop(rawt, d: int):
     if (symbolp(rawt) and (not (rawt is None))):
         s = string_downcase(str(rawt))
         if (al_equal(s, "i64") or
@@ -1329,11 +1387,22 @@ def xa_fev_scalar_ty(rawt):
             al_equal(s, "sym") or
             al_equal(s, "any") or
             al_equal(s, "list")):
-            return s
+            return xa_fev_wrap_list_ty(s, d)
         else:
             return None
+    elif ((d < 4) and
+        pairp(rawt) and
+        al_num_eq(xa_fev_plen(rawt, 0), 2) and
+        symbolp(head(rawt)) and
+        al_equal(string_downcase(str(head(rawt))), "list")):
+        return xa_fev_scalar_ty_loop(nth(1, rawt), al_wrap((d + 1)))
     else:
         return None
+
+# Normalize a simple scalar/list or nested `(list T)` type annotation to a tag, else `nil`.
+# local
+def xa_fev_scalar_ty(rawt):
+    return xa_fev_scalar_ty_loop(rawt, 0)
 
 # Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`.
 # local
@@ -1415,6 +1484,14 @@ def xa_fev_any_ty_p(tys):
     else:
         return xa_fev_any_ty_p(tail(tys))
 
+# Convert a list of lowercase string names to interned symbols for zero-alloc symbol-keyed `xa-fev-eval` envs.
+# local
+def xa_fev_strs_to_syms(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_fev_strs_to_syms(tail(xs), cons(string_to_symbol(head(xs)), acc))
+
 # Index eligible pure helpers into `(fn-map . has-typed-p)`, checking lexical scope, arity, and rejecting vector literals.
 # local
 def xa_fev_index_helpers(helpers, harity, fn_map, typed_p):
@@ -1449,7 +1526,7 @@ def xa_fev_index_helpers(helpers, harity, fn_map, typed_p):
                     return None
                 else:
                     rty1 = (None if al_eq(rty, sym("none")) else rty)
-                    return xa_fev_index_helpers(tail(helpers), harity, map_put(fn_map, hnm, [head(pinfo), tail(pinfo), rty1, tail(bp)]), (
+                    return xa_fev_index_helpers(tail(helpers), harity, map_put(fn_map, string_to_symbol(hnm), [xa_fev_strs_to_syms(head(pinfo), None), tail(pinfo), rty1, tail(bp)]), (
                         typed_p
                         if al_truthy(typed_p)
                         else (True if (not (rty1 is None)) else xa_fev_any_ty_p(tail(pinfo)))
@@ -1490,21 +1567,55 @@ def xa_fev_index_macros(ready, harity, mac_map):
         if (bp is None):
             return None
         else:
-            return xa_fev_index_macros(tail(ready), harity, map_put(mac_map, mname, [fixed, rname, xa_fev_plen(fixed, 0), tail(bp)]))
+            return xa_fev_index_macros(tail(ready), harity, map_put(mac_map, mname, [
+                xa_fev_strs_to_syms(fixed, None),
+                (None if (rname is None) else string_to_symbol(rname)),
+                xa_fev_plen(fixed, 0),
+                tail(bp)
+            ]))
 
 # True when static type `act` is compatible with declared target type `exp` under Alien gradual typing.
+# True when static type `ty` is a `lambda` function descriptor `('fn arity . ret)`.
+# local
+def xa_fev_fn_ty_p(ty):
+    return (pairp(ty) and al_eq(head(ty), sym("fn")))
+
+# Check whether actual static type `act` is compatible with expected `exp` (treating `"lam-p"` like `"any"` for builtins).
 # local
 def xa_fev_ty_compat_p(act, exp):
     if ((exp is None) or
         al_equal(exp, "any") or
         al_equal(act, "any") or
+        al_equal(act, "lam-p") or
         al_equal(act, "bot") or
         al_equal(act, exp)):
         return True
-    elif (al_equal(act, "nil") and (al_equal(exp, "bool") or al_equal(exp, "list"))):
+    elif (al_equal(act, "nil") and
+        (al_equal(exp, "bool") or
+            al_equal(exp, "list") or
+            (pairp(exp) and al_eq(head(exp), sym("list-of"))))):
         return True
     elif (al_equal(act, "pair") and al_equal(exp, "list")):
         return True
+    elif (pairp(act) and al_eq(head(act), sym("list-of")) and al_equal(exp, "list")):
+        return True
+    else:
+        return None
+
+# Check helper-call argument types `atys` against `ptys`, rejecting unannotated lambda parameters (`"lam-p"`) into
+# concrete typed helper parameters so dead-branch call mismatches fall back to the sandbox compiler.
+# local
+def xa_fev_tchk_uargs_p(atys, ptys):
+    if ((atys is None) and (ptys is None)):
+        return True
+    elif ((atys is None) or (ptys is None)):
+        return None
+    elif (al_equal(head(atys), "lam-p") and
+        (not (head(ptys) is None)) and
+        (not al_equal(head(ptys), "any"))):
+        return None
+    elif al_truthy(xa_fev_ty_compat_p(head(atys), head(ptys))):
+        return xa_fev_tchk_uargs_p(tail(atys), tail(ptys))
     else:
         return None
 
@@ -1519,12 +1630,22 @@ def xa_fev_ty_join(t1, t2):
         return t1
     elif (al_equal(t1, "unk") or al_equal(t2, "unk")):
         return "unk"
-    elif ((al_equal(t1, "pair") or al_equal(t1, "list")) and
-        (al_equal(t2, "pair") or al_equal(t2, "list"))):
+    elif ((al_equal(t1, "pair") or
+            al_equal(t1, "list") or
+            (pairp(t1) and al_eq(head(t1), sym("list-of")))) and
+        (al_equal(t2, "pair") or
+            al_equal(t2, "list") or
+            (pairp(t2) and al_eq(head(t2), sym("list-of"))))):
         return "list"
-    elif (al_equal(t1, "nil") and (al_equal(t2, "bool") or al_equal(t2, "list"))):
+    elif (al_equal(t1, "nil") and
+        (al_equal(t2, "bool") or
+            al_equal(t2, "list") or
+            (pairp(t2) and al_eq(head(t2), sym("list-of"))))):
         return t2
-    elif (al_equal(t2, "nil") and (al_equal(t1, "bool") or al_equal(t1, "list"))):
+    elif (al_equal(t2, "nil") and
+        (al_equal(t1, "bool") or
+            al_equal(t1, "list") or
+            (pairp(t1) and al_eq(head(t1), sym("list-of"))))):
         return t1
     else:
         return "any"
@@ -1595,9 +1716,13 @@ def xa_fev_bi_tchk(hn, atys):
         else:
             return None
     elif al_truthy(xa_str_in(hn, "len", "length")):
-        return "i64"
+        if al_truthy(xa_fev_fn_ty_p(head(atys))):
+            return None
+        else:
+            return "i64"
     elif al_equal(hn, "at"):
-        if al_truthy(xa_fev_ty_compat_p(nth(1, atys), "i64")):
+        if ((not al_truthy(xa_fev_fn_ty_p(head(atys)))) and
+            al_truthy(xa_fev_ty_compat_p(nth(1, atys), "i64"))):
             if al_equal(head(atys), "str"):
                 return "i64"
             elif al_equal(head(atys), "unk"):
@@ -1608,10 +1733,30 @@ def xa_fev_bi_tchk(hn, atys):
             return None
     elif al_truthy(xa_str_in(hn, "str", "format-sexp")):
         return "str"
+    elif al_equal(hn, "symbol-to-string"):
+        if al_truthy(xa_fev_tchk_args_p(atys, ["sym"])):
+            return "str"
+        else:
+            return None
+    elif al_truthy(xa_str_in(hn, "bytes-byte", "bytes-u32")):
+        if al_truthy(xa_fev_tchk_args_p(atys, ["i64"])):
+            return "str"
+        else:
+            return None
+    elif al_equal(hn, "bytes-concat"):
+        if al_truthy(xa_fev_tchk_args_p(atys, ["list"])):
+            return "str"
+        else:
+            return None
     elif al_truthy(xa_str_in(hn, "sym", "string-to-symbol")):
         return "sym"
-    elif al_truthy(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "+", "-", "*", "/", "mod")):
+    elif al_truthy(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod")):
         if al_truthy(xa_fev_tchk_args_p(atys, ["i64", "i64"])):
+            return "i64"
+        else:
+            return None
+    elif (al_equal(hn, "+") or al_equal(hn, "*")):
+        if al_truthy(xa_fev_tchk_all_p(atys, "i64")):
             return "i64"
         else:
             return None
@@ -1680,46 +1825,62 @@ def xa_fev_tchk_ev(e, tenv, fn_map, req, kstk):
     elif stringp(e):
         return xa_fev_tchk_co("str", fn_map, req, kstk)
     elif symbolp(e):
-        return xa_fev_tchk_co((lambda v: ("any" if (v is None) else v))(tenv.get(string_downcase(str(e)))), fn_map, req, kstk)
+        return xa_fev_tchk_co((lambda v: ("any" if (v is None) else v))(tenv.get(e)), fn_map, req, kstk)
     else:
-        hn = string_downcase(str(head(e)))
+        hd = head(e)
         args = tail(e)
-        if al_equal(hn, "quote"):
+        if al_eq(hd, sym("quote")):
             q = head(args)
-            return xa_fev_tchk_co(("nil" if (q is None) else ("bool" if al_eq(q, True) else ("sym" if symbolp(q) else ("str" if stringp(q) else ("f64" if f64p(q) else ((
+            return xa_fev_tchk_co((req if (pairp(req) and al_eq(head(req), sym("list-of")) and (xa_fev_val_ty_fuel(q, req, 65536) > 0)) else ("nil" if (q is None) else ("bool" if al_eq(q, True) else ("sym" if symbolp(q) else ("str" if stringp(q) else ("f64" if f64p(q) else ((
                 lambda d:
                     ("i64" if al_equal(d, 1) else ("any" if al_equal(d, 0) else "int"))
-            )(xa_typ_int_lit_type(q)) if numberp(q) else ("list" if pairp(q) else "any"))))))), fn_map, req, kstk)
-        elif al_equal(hn, "if"):
+            )(xa_typ_int_lit_type(q)) if numberp(q) else ("list" if pairp(q) else "any")))))))), fn_map, req, kstk)
+        elif al_eq(hd, sym("lambda")):
+            pnames = head(args)
+            body = nth(1, args)
+            return xa_fev_tchk_ev(body, xa_fev_tchk_lam_penv(pnames, tenv), fn_map, None, cons([12, xa_fev_plen(pnames, 0), req], kstk))
+        elif al_eq(hd, sym("if")):
             return xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons([0, nth(1, args), (nth(2, args) if pairp(tail(tail(args))) else None), tenv, req], kstk))
-        elif al_equal(hn, "progn"):
+        elif al_eq(hd, sym("progn")):
             return xa_fev_tchk_seq(args, tenv, fn_map, req, kstk)
-        elif (al_equal(hn, "and") or al_equal(hn, "or")):
+        elif (al_eq(hd, sym("and")) or al_eq(hd, sym("or"))):
             if (args is None):
                 return xa_fev_tchk_co("bool", fn_map, req, kstk)
             else:
-                return xa_fev_tchk_list(args, tenv, fn_map, cons([7, al_equal(hn, "or"), req], kstk))
-        elif (al_equal(hn, "let") or al_equal(hn, "let*")):
+                return xa_fev_tchk_list(args, tenv, fn_map, cons([7, al_eq(hd, sym("or")), req], kstk))
+        elif (al_eq(hd, sym("let")) or al_eq(hd, sym("let*"))):
             bs = head(args)
             body = tail(args)
             if (bs is None):
                 return xa_fev_tchk_seq(body, tenv, fn_map, req, kstk)
             else:
-                return xa_fev_tchk_ev(nth(1, head(bs)), tenv, fn_map, None, cons(
-                    [2, string_downcase(str(head(head(bs)))), tail(bs), body, tenv, tenv, al_equal(hn, "let*"), req],
-                    kstk
-                ))
-        elif al_equal(hn, "cond"):
+                return xa_fev_tchk_ev(nth(1, head(bs)), tenv, fn_map, None, cons([2, head(head(bs)), tail(bs), body, tenv, tenv, al_eq(hd, sym("let*")), req], kstk))
+        elif al_eq(hd, sym("cond")):
             if (args is None):
                 return xa_fev_tchk_co("nil", fn_map, req, kstk)
             else:
                 return xa_fev_tchk_cond(args, "bot", None, tenv, fn_map, req, kstk)
-        elif al_equal(hn, "case"):
+        elif al_eq(hd, sym("case")):
             return xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons([4, tail(args), tenv, req], kstk))
+        elif (hd in tenv):
+            tv = tenv.get(hd)
+            if (al_equal(tv, "any") or al_equal(tv, "lam-p")):
+                if (args is None):
+                    return xa_fev_tchk_co("any", fn_map, req, kstk)
+                else:
+                    return xa_fev_tchk_list(args, tenv, fn_map, cons([13, "any", req], kstk))
+            elif (pairp(tv) and al_eq(head(tv), sym("fn")) and al_num_eq(head(tail(tv)), xa_fev_plen(args, 0))):
+                rt = tail(tail(tv))
+                if (args is None):
+                    return xa_fev_tchk_co(rt, fn_map, req, kstk)
+                else:
+                    return xa_fev_tchk_list(args, tenv, fn_map, cons([13, rt, req], kstk))
+            else:
+                return None
         elif (args is None):
-            return xa_fev_tchk_call(hn, None, fn_map, req, kstk)
+            return xa_fev_tchk_call(hd, None, fn_map, req, kstk)
         else:
-            return xa_fev_tchk_list(args, tenv, fn_map, cons([6, hn, req], kstk))
+            return xa_fev_tchk_list(args, tenv, fn_map, cons([6, hd, req], kstk))
 
 # Type-check a sequence of body expressions, enforcing `req` only on the tail expression.
 # local
@@ -1757,7 +1918,7 @@ def xa_fev_tchk_cond(cls, acc_ty, has_def, tenv, fn_map, req, kstk):
         cl = head(cls)
         ct = head(cl)
         cb = tail(cl)
-        if (symbolp(ct) and al_equal(string_downcase(str(ct)), "else") and (not ("else" in tenv))):
+        if (al_eq(ct, sym("else")) and (not (sym("else") in tenv))):
             return xa_fev_tchk_seq(cb, tenv, fn_map, req, cons([3, tail(cls), acc_ty, True, tenv, req], kstk))
         else:
             return xa_fev_tchk_ev(ct, tenv, fn_map, None, cons(
@@ -1789,12 +1950,12 @@ def xa_fev_tchk_case(cls, acc_ty, has_def, tenv, fn_map, req, kstk):
         )
         return xa_fev_tchk_seq(tail(cl), tenv, fn_map, req, cons([10, tail(cls), acc_ty, def_p, tenv, req], kstk))
 
-# Verify call `(hn . atys)` against helper signature or builtin table.
+# Verify call `(hd . atys)` against helper signature or builtin table.
 # local
-def xa_fev_tchk_call(hn, atys, fn_map, req, kstk):
-    if (hn in fn_map):
-        hf = fn_map.get(hn)
-        if al_truthy(xa_fev_tchk_args_p(atys, nth(1, hf))):
+def xa_fev_tchk_call(hd, atys, fn_map, req, kstk):
+    if (hd in fn_map):
+        hf = fn_map.get(hd)
+        if al_truthy(xa_fev_tchk_uargs_p(atys, nth(1, hf))):
             return xa_fev_tchk_co((
                 lambda rt:
                     ((lambda it: ("bot" if (it is None) else it))(nth(4, hf)) if (rt is None) else rt)
@@ -1802,7 +1963,7 @@ def xa_fev_tchk_call(hn, atys, fn_map, req, kstk):
         else:
             return None
     else:
-        rt = xa_fev_bi_tchk(hn, atys)
+        rt = xa_fev_bi_tchk(str(hd), atys)
         if (rt is None):
             return None
         else:
@@ -1830,10 +1991,7 @@ def xa_fev_tchk_co(ty, fn_map, req, kstk):
             if (td is None):
                 return xa_fev_tchk_seq(nth(3, fr), nenv, fn_map, nth(7, fr), rem)
             else:
-                return xa_fev_tchk_ev(nth(1, head(td)), (nenv if al_truthy(is_st) else nth(4, fr)), fn_map, None, cons(
-                    [2, string_downcase(str(head(head(td)))), tail(td), nth(3, fr), nth(4, fr), nenv, is_st, nth(7, fr)],
-                    rem
-                ))
+                return xa_fev_tchk_ev(nth(1, head(td)), (nenv if al_truthy(is_st) else nth(4, fr)), fn_map, None, cons([2, head(head(td)), tail(td), nth(3, fr), nth(4, fr), nenv, is_st, nth(7, fr)], rem))
         elif al_num_eq(k, 3):
             return xa_fev_tchk_cond(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
         elif al_num_eq(k, 4):
@@ -1858,8 +2016,61 @@ def xa_fev_tchk_co(ty, fn_map, req, kstk):
                 return xa_fev_tchk_seq(nth(1, fr), nth(5, fr), fn_map, nth(6, fr), cons([3, nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)], rem))
         elif al_num_eq(k, 10):
             return xa_fev_tchk_case(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
-        else:
+        elif al_num_eq(k, 11):
             return xa_fev_tchk_co(xa_fev_ty_join(nth(1, fr), ty), fn_map, nth(2, fr), rem)
+        elif al_num_eq(k, 12):
+            return xa_fev_tchk_co(cons(sym("fn"), cons(nth(1, fr), ty)), fn_map, nth(2, fr), rem)
+        else:
+            return xa_fev_tchk_co(nth(1, fr), fn_map, nth(2, fr), rem)
+
+# Bind unannotated `lambda` parameters to `"lam-p"` in `tenv` so typed user helper calls on them fall back cleanly.
+# local
+def xa_fev_tchk_lam_penv(pnames, env):
+    if (pnames is None):
+        return env
+    else:
+        return xa_fev_tchk_lam_penv(tail(pnames), map_put(env, head(pnames), "lam-p"))
+
+# Push every element of list `xs` onto stack `stk` (elements only, never list tails).
+# local
+def xa_fev_push_elems(xs, stk):
+    if pairp(xs):
+        return xa_fev_push_elems(tail(xs), cons(head(xs), stk))
+    else:
+        return stk
+
+# True when any non-quoted subexpression in element stack `stk` is a `(lambda ...)` form.
+# local
+def xa_fev_expr_has_lam_p(stk):
+    if (stk is None):
+        return None
+    else:
+        e = head(stk)
+        rem = tail(stk)
+        if (not pairp(e)):
+            return xa_fev_expr_has_lam_p(rem)
+        elif al_eq(head(e), sym("quote")):
+            return xa_fev_expr_has_lam_p(rem)
+        elif al_eq(head(e), sym("lambda")):
+            return True
+        else:
+            return xa_fev_expr_has_lam_p(xa_fev_push_elems(e, rem))
+
+# True when any indexed helper or macro body contains a `(lambda ...)` form.
+# local
+def xa_fev_env_has_lam_p(fks, fn_map, mks, mac_map):
+    if pairp(fks):
+        if al_truthy(xa_fev_expr_has_lam_p([nth(3, fn_map.get(head(fks)))])):
+            return True
+        else:
+            return xa_fev_env_has_lam_p(tail(fks), fn_map, mks, mac_map)
+    elif pairp(mks):
+        if al_truthy(xa_fev_expr_has_lam_p([nth(3, mac_map.get(head(mks)))])):
+            return True
+        else:
+            return xa_fev_env_has_lam_p(None, fn_map, tail(mks), mac_map)
+    else:
+        return None
 
 # Build initial parameter type map for `xa-fev-tchk-ev`.
 # local
@@ -1889,7 +2100,7 @@ def xa_fev_tchk_macros(ks, mac_map, fn_map):
         return True
     else:
         mf = mac_map.get(head(ks))
-        t0 = map_put({}, "__xam_mid", "i64")
+        t0 = map_put({}, sym("__xam_mid"), "i64")
         t1 = (t0 if (nth(1, mf) is None) else map_put(t0, nth(1, mf), "list"))
         tenv = xa_fev_tchk_penv(nth(0, mf), None, t1)
         if (xa_fev_tchk_ev(nth(3, mf), tenv, fn_map, None, None) is None):
@@ -1945,18 +2156,71 @@ def xa_fev_build_env(ready, helpers, forms):
                 mac_map = xa_fev_index_macros(ready, hset, {})
                 if ((fn_map is None) or (mac_map is None)):
                     return None
-                elif (al_truthy(typed_p) and
+                elif ((al_truthy(typed_p) or
+                        al_truthy(xa_fev_env_has_lam_p(map_keys(fn_map), fn_map, map_keys(mac_map), mac_map))) and
                     ((xa_fev_tchk_helpers(map_keys(fn_map), fn_map) is None) or
                         (xa_fev_tchk_macros(map_keys(mac_map), mac_map, fn_map) is None))):
                     return None
                 else:
                     return cons(fn_map, mac_map)
 
-# Check whether runtime value `v` satisfies scalar/list guard `ty`, charging fuel on `list` checks; returns remaining fuel or -1.
+# Iterative fuel-charged runtime value guard supporting scalar, `list`, and nested `(list-of T)` specs; returns remaining fuel or -1.
+# local
+def xa_fev_val_ty_stk(stk, fuel):
+    if (fuel <= 0):
+        return -1
+    elif (stk is None):
+        return fuel
+    else:
+        it = head(stk)
+        rem = tail(stk)
+        v = head(it)
+        ty = tail(it)
+        if ((ty is None) or al_equal(ty, "any")):
+            return xa_fev_val_ty_stk(rem, fuel)
+        elif al_equal(ty, "bool"):
+            if ((v is None) or al_eq(v, True)):
+                return xa_fev_val_ty_stk(rem, fuel)
+            else:
+                return -1
+        elif al_equal(ty, "i64"):
+            if (numberp(v) and (not f64p(v)) and al_truthy(xa_fixnum_fits(v))):
+                return xa_fev_val_ty_stk(rem, fuel)
+            else:
+                return -1
+        elif al_equal(ty, "str"):
+            if stringp(v):
+                return xa_fev_val_ty_stk(rem, fuel)
+            else:
+                return -1
+        elif al_equal(ty, "sym"):
+            if symbolp(v):
+                return xa_fev_val_ty_stk(rem, fuel)
+            else:
+                return -1
+        elif al_equal(ty, "list"):
+            pl = xa_fev_plen_lim(v, 0, fuel)
+            if (pl >= 0):
+                return xa_fev_val_ty_stk(rem, al_wrap((fuel - al_wrap((pl + 1)))))
+            else:
+                return -1
+        elif (pairp(ty) and al_eq(head(ty), sym("list-of"))):
+            if (v is None):
+                return xa_fev_val_ty_stk(rem, al_wrap((fuel - 1)))
+            elif pairp(v):
+                return xa_fev_val_ty_stk(cons(cons(head(v), tail(ty)), cons(cons(tail(v), ty), rem)), al_wrap((fuel - 1)))
+            else:
+                return -1
+        else:
+            return -1
+
+# Check whether runtime value `v` satisfies scalar/list/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
 # local
 def xa_fev_val_ty_fuel(v, ty, fuel):
     if ((ty is None) or al_equal(ty, "any")):
         return fuel
+    elif pairp(ty):
+        return xa_fev_val_ty_stk([cons(v, ty)], fuel)
     elif al_equal(ty, "bool"):
         if ((v is None) or al_eq(v, True)):
             return fuel
@@ -1986,6 +2250,16 @@ def xa_fev_val_ty_fuel(v, ty, fuel):
     else:
         return -1
 
+# Fast pointer-`eq` lookup of interned symbol `sy` in alist `env`, returning the `(sy . val)` cell or `nil`.
+# local
+def xa_fev_env_find(sy, env):
+    if (env is None):
+        return None
+    elif al_eq(head(head(env)), sy):
+        return head(env)
+    else:
+        return xa_fev_env_find(sy, tail(env))
+
 # Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`.
 # local
 def xa_fev_bind_hargs(pnames, ptys, vals, env, fuel):
@@ -1998,22 +2272,22 @@ def xa_fev_bind_hargs(pnames, ptys, vals, env, fuel):
         if (f1 <= 0):
             return None
         else:
-            return xa_fev_bind_hargs(tail(pnames), tail(ptys), tail(vals), map_put(env, head(pnames), head(vals)), f1)
+            return xa_fev_bind_hargs(tail(pnames), tail(ptys), tail(vals), cons(cons(head(pnames), head(vals)), env), f1)
 
-# Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning env or `nil` on arity error.
+# Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning alist env or `'bad` on arity error.
 # local
 def xa_fev_bind_margs(fixed, rest_name, args, env):
     if (fixed is None):
         if (not (rest_name is None)):
-            return map_put(env, rest_name, args)
+            return cons(cons(rest_name, args), env)
         elif (args is None):
             return env
         else:
-            return None
+            return sym("bad")
     elif (pairp(args) is None):
-        return None
+        return sym("bad")
     else:
-        return xa_fev_bind_margs(tail(fixed), rest_name, tail(args), map_put(env, head(fixed), head(args)))
+        return xa_fev_bind_margs(tail(fixed), rest_name, tail(args), cons(cons(head(fixed), head(args)), env))
 
 # Fuel-charged `case` key match: returns `(list t matched-bool rem-fuel)` or `nil` on fuel exhaustion (NEVER silently returns miss!).
 # local
@@ -2068,83 +2342,110 @@ def xa_fev_eval(e, env, fn_map, fuel, mem, depth, kstk):
         if ((e is None) or al_eq(e, True) or numberp(e) or f64p(e) or stringp(e)):
             return xa_fev_co(e, fn_map, f1, mem, depth, kstk)
         elif symbolp(e):
-            nm = string_downcase(str(e))
-            if (nm in env):
-                return xa_fev_co(env.get(nm), fn_map, f1, mem, depth, kstk)
+            hit = xa_fev_env_find(e, env)
+            if (not (hit is None)):
+                return xa_fev_co(tail(hit), fn_map, f1, mem, depth, kstk)
             else:
                 return None
         elif (not pairp(e)):
             return None
         else:
-            hn = string_downcase(str(head(e)))
+            hd = head(e)
             args = tail(e)
-            if al_equal(hn, "quote"):
+            if al_eq(hd, sym("quote")):
                 return xa_fev_co(head(args), fn_map, f1, mem, depth, kstk)
-            elif al_equal(hn, "if"):
+            elif al_eq(hd, sym("lambda")):
+                m1 = al_wrap((mem - 64))
+                if (m1 <= 0):
+                    return None
+                else:
+                    return xa_fev_co([sym("__fev_clo"), head(args), nth(1, args), env], fn_map, f1, m1, depth, kstk)
+            elif al_eq(hd, sym("if")):
                 return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons([0, nth(1, args), (nth(2, args) if pairp(tail(tail(args))) else None), env], kstk))
-            elif al_equal(hn, "cond"):
+            elif al_eq(hd, sym("cond")):
                 if (args is None):
                     return xa_fev_co(None, fn_map, f1, mem, depth, kstk)
                 else:
                     ct = head(head(args))
                     cb = tail(head(args))
-                    if (symbolp(ct) and al_equal(string_downcase(str(ct)), "else") and (not ("else" in env))):
+                    if (al_eq(ct, sym("else")) and (xa_fev_env_find(sym("else"), env) is None)):
                         return xa_fev_eval_seq(cb, env, fn_map, f1, mem, depth, kstk)
                     else:
                         return xa_fev_eval(ct, env, fn_map, f1, mem, depth, cons([1, cb, tail(args), env], kstk))
-            elif al_equal(hn, "and"):
+            elif al_eq(hd, sym("and")):
                 if (args is None):
                     return xa_fev_co(True, fn_map, f1, mem, depth, kstk)
                 elif (tail(args) is None):
                     return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, kstk)
                 else:
                     return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons([2, tail(args), env], kstk))
-            elif al_equal(hn, "or"):
+            elif al_eq(hd, sym("or")):
                 if (args is None):
                     return xa_fev_co(None, fn_map, f1, mem, depth, kstk)
                 elif (tail(args) is None):
                     return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, kstk)
                 else:
                     return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons([3, tail(args), env], kstk))
-            elif al_equal(hn, "progn"):
+            elif al_eq(hd, sym("progn")):
                 return xa_fev_eval_seq(args, env, fn_map, f1, mem, depth, kstk)
-            elif (al_equal(hn, "let") or al_equal(hn, "let*")):
+            elif (al_eq(hd, sym("let")) or al_eq(hd, sym("let*"))):
                 bs = head(args)
                 body = tail(args)
                 if (bs is None):
                     return xa_fev_eval_seq(body, env, fn_map, f1, mem, depth, kstk)
                 else:
-                    return xa_fev_eval(nth(1, head(bs)), env, fn_map, f1, al_wrap((mem - 64)), depth, cons(
-                        [5, string_downcase(str(head(head(bs)))), None, tail(bs), body, env, env, al_equal(hn, "let*")],
-                        kstk
-                    ))
-            elif al_equal(hn, "case"):
+                    return xa_fev_eval(nth(1, head(bs)), env, fn_map, f1, al_wrap((mem - 64)), depth, cons([5, head(head(bs)), None, tail(bs), body, env, env, al_eq(hd, sym("let*"))], kstk))
+            elif al_eq(hd, sym("case")):
                 return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons([6, tail(args), env], kstk))
             elif (args is None):
-                return xa_fev_apply_call(hn, None, fn_map, f1, mem, depth, kstk)
+                return xa_fev_apply_call(hd, None, env, fn_map, f1, mem, depth, kstk)
             else:
-                return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons([7, hn, None, tail(args), env], kstk))
+                return xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons([7, hd, None, tail(args), env], kstk))
 
-# Bind parallel `let` results `(name . val)` onto `env`.
+# Bind parallel `let` results `(name . val)` onto alist `env`.
 # local
 def xa_fev_bind_pairs(ps, env):
     if (ps is None):
         return env
     else:
-        return xa_fev_bind_pairs(tail(ps), map_put(env, head(head(ps)), tail(head(ps))))
+        return xa_fev_bind_pairs(tail(ps), cons(head(ps), env))
 
-# Apply evaluated call `(hn . vals)` to a pure builtin or helper in `fn-map` with tail-call frame reuse.
+# Bind unannotated lambda parameter list `pnames` to `vals` on captured alist `env`, returning `'bad` on arity mismatch.
 # local
-def xa_fev_apply_call(hn, vals, fn_map, fuel, mem, depth, kstk):
-    if (hn in fn_map):
-        hf = fn_map.get(hn)
-        br = xa_fev_bind_hargs(nth(0, hf), nth(1, hf), vals, {}, fuel)
+def xa_fev_bind_cargs(pnames, vals, env):
+    if ((pnames is None) and (vals is None)):
+        return env
+    elif ((pnames is None) or (vals is None)):
+        return sym("bad")
+    else:
+        return xa_fev_bind_cargs(tail(pnames), tail(vals), cons(cons(head(pnames), head(vals)), env))
+
+# Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
+# local
+def xa_fev_apply_call(hd, vals, env, fn_map, fuel, mem, depth, kstk):
+    ehit = xa_fev_env_find(hd, env)
+    if (not (ehit is None)):
+        clo = tail(ehit)
+        if (not al_truthy(xa_fev_clo_p(clo))):
+            return None
+        else:
+            nenv = xa_fev_bind_cargs(clo[1], vals, clo[3])
+            if al_eq(nenv, sym("bad")):
+                return None
+            elif ((kstk is None) or al_num_eq(head(head(kstk)), 8)):
+                return xa_fev_eval(clo[2], nenv, fn_map, fuel, mem, depth, kstk)
+            elif ((depth >= 256) or (mem <= 64)):
+                return None
+            else:
+                return xa_fev_eval(clo[2], nenv, fn_map, fuel, al_wrap((mem - 64)), al_wrap((depth + 1)), cons([8, None, depth], kstk))
+    elif (hd in fn_map):
+        hf = fn_map.get(hd)
+        br = xa_fev_bind_hargs(nth(0, hf), nth(1, hf), vals, None, fuel)
         if (br is None):
             return None
         else:
             nenv = head(br)
             f1 = tail(br)
-            m1 = al_wrap((mem - 64))
             rty = nth(2, hf)
             tail_ok = (
                 al_bool((rty is None)) or
@@ -2153,16 +2454,14 @@ def xa_fev_apply_call(hn, vals, fn_map, fuel, mem, depth, kstk):
                     (al_bool(al_num_eq(head(head(kstk)), 8)) and al_equal(nth(1, head(kstk)), rty))
                 )
             )
-            if (m1 <= 0):
-                return None
-            elif (al_truthy(tail_ok) and ((kstk is None) or al_num_eq(head(head(kstk)), 8))):
-                return xa_fev_eval(nth(3, hf), nenv, fn_map, f1, m1, depth, kstk)
-            elif (depth >= 64):
+            if (al_truthy(tail_ok) and ((kstk is None) or al_num_eq(head(head(kstk)), 8))):
+                return xa_fev_eval(nth(3, hf), nenv, fn_map, f1, mem, depth, kstk)
+            elif ((depth >= 256) or (mem <= 64)):
                 return None
             else:
-                return xa_fev_eval(nth(3, hf), nenv, fn_map, f1, m1, al_wrap((depth + 1)), cons([8, rty, depth], kstk))
+                return xa_fev_eval(nth(3, hf), nenv, fn_map, f1, al_wrap((mem - 64)), al_wrap((depth + 1)), cons([8, rty, depth], kstk))
     else:
-        r = xa_fev_apply_bi(hn, vals, fuel, mem)
+        r = xa_fev_apply_bi_sym(hd, vals, fuel, mem)
         if (r is None):
             return None
         else:
@@ -2193,7 +2492,7 @@ def xa_fev_co(val, fn_map, fuel, mem, depth, kstk):
                 else:
                     ct = head(head(rc))
                     cb = tail(head(rc))
-                    if (symbolp(ct) and al_equal(string_downcase(str(ct)), "else") and (not ("else" in nth(3, fr)))):
+                    if (al_eq(ct, sym("else")) and (xa_fev_env_find(sym("else"), nth(3, fr)) is None)):
                         return xa_fev_eval_seq(cb, nth(3, fr), fn_map, fuel, mem, depth, rem)
                     else:
                         return xa_fev_eval(ct, nth(3, fr), fn_map, fuel, mem, depth, cons([1, cb, tail(rc), nth(3, fr)], rem))
@@ -2220,20 +2519,20 @@ def xa_fev_co(val, fn_map, fuel, mem, depth, kstk):
         elif al_num_eq(k, 5):
             is_st = nth(7, fr)
             td = nth(3, fr)
-            nenv = (map_put(nth(6, fr), nth(1, fr), val) if al_truthy(is_st) else nth(6, fr))
+            nenv = (cons(cons(nth(1, fr), val), nth(6, fr)) if al_truthy(is_st) else nth(6, fr))
             nd = (None if al_truthy(is_st) else cons(cons(nth(1, fr), val), nth(2, fr)))
             if (td is None):
                 return xa_fev_eval_seq(nth(4, fr), (nenv if al_truthy(is_st) else xa_fev_bind_pairs(reverse(nd), nth(5, fr))), fn_map, fuel, mem, depth, rem)
             else:
                 b = head(td)
-                return xa_fev_eval(nth(1, b), (nenv if al_truthy(is_st) else nth(5, fr)), fn_map, fuel, mem, depth, cons([5, string_downcase(str(head(b))), nd, tail(td), nth(4, fr), nth(5, fr), nenv, is_st], rem))
+                return xa_fev_eval(nth(1, b), (nenv if al_truthy(is_st) else nth(5, fr)), fn_map, fuel, mem, depth, cons([5, head(b), nd, tail(td), nth(4, fr), nth(5, fr), nenv, is_st], rem))
         elif al_num_eq(k, 6):
             return xa_fev_case_step(val, nth(1, fr), nth(2, fr), fn_map, fuel, mem, depth, rem)
         elif al_num_eq(k, 7):
             nd = cons(val, nth(2, fr))
             td = nth(3, fr)
             if (td is None):
-                return xa_fev_apply_call(nth(1, fr), reverse(nd), fn_map, fuel, mem, depth, rem)
+                return xa_fev_apply_call(nth(1, fr), reverse(nd), nth(4, fr), fn_map, fuel, mem, depth, rem)
             else:
                 return xa_fev_eval(head(td), nth(4, fr), fn_map, fuel, mem, depth, cons([7, nth(1, fr), nd, tail(td), nth(4, fr)], rem))
         else:
@@ -2252,9 +2551,13 @@ def xa_fev_call_macro(mname, args, mid, fenv, fuel, mem):
     if (mspec is None):
         return None
     else:
-        menv = xa_fev_bind_margs(nth(0, mspec), nth(1, mspec), args, map_put({}, "__xam_mid", mid))
-        if (menv is None):
+        menv = xa_fev_bind_margs(nth(0, mspec), nth(1, mspec), args, [cons(sym("__xam_mid"), mid)])
+        if al_eq(menv, sym("bad")):
             return None
         else:
-            return xa_fev_eval(nth(3, mspec), menv, fn_map, fuel, mem, 0, None)
+            r = xa_fev_eval(nth(3, mspec), menv, fn_map, fuel, mem, 0, None)
+            if ((r is None) or al_truthy(xa_fev_has_clo_p([nth(1, r)]))):
+                return None
+            else:
+                return r
 

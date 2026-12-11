@@ -1489,14 +1489,14 @@
     (list fn-sigs (reverse acc))
     (let* ((d (car defs))
            (fname (nth 0 d))
-           (params (nth 1 d))
            (rc (xa-sb-get-val fname fn-ret-map))
-           (caps (nth 3 d))
-           (fbip (if (fx> (xa-list-len d) 10) (nth 10 d) nil))
-           (nd (xa-append-fast (list fname params rc caps (nth 4 d) (nth 5 d) (nth 6 d) (nth 7 d) (nth 8 d) (nth 9 d) fbip)
-                 (xa-air-l-def-tail d 11)))
-           (nsigs (xa-sb-put fname (list (xa-list-len params) rc caps (nth 7 d) (xa-sb-get-val fname exact-m)) fn-sigs)))
-      (xa-air-l-apply-retcnt-defs (cdr defs) fn-ret-map exact-m nsigs (cons nd acc)))))
+           (ex (xa-sb-get-val fname exact-m))
+           (old-sig (xa-sb-get-val fname fn-sigs))
+           (same (and (fx= rc (nth 2 d)) (null ex)
+                      (pairp old-sig) (fx>= (xa-list-len old-sig) 5) (null (nth 4 old-sig)))))
+      (if same
+        (xa-air-l-apply-retcnt-defs (cdr defs) fn-ret-map exact-m fn-sigs (cons d acc))
+        (xa-air-l-apply-retcnt-upd d fname rc ex (cdr defs) fn-ret-map exact-m fn-sigs acc)))))
 
 ;; Optional trailing fields of a def record from index `k` on (`kst` at 11, struct guard info at 12), or nil.
 (def xa-air-l-def-tail (d k)
@@ -2951,3 +2951,15 @@
     ((or (null (car caller)) (equal (car caller) (car callee)))
      (xa-air-l-ret-guards-covered-p (cdr caller) (cdr callee)))
     (t nil)))
+
+;; Slow path of `xa-air-l-apply-retcnt-defs`: rebuilds `d` and updates `fn-sigs` when `rc` or `exact-m` changed.
+(def- xa-air-l-apply-retcnt-upd (d fname rc ex rest fn-ret-map exact-m fn-sigs acc)
+  (let* ((params (nth 1 d))
+         (caps (nth 3 d))
+         (fbip (if (fx> (xa-list-len d) 10) (nth 10 d) nil))
+         (nd (if (fx= rc (nth 2 d))
+               d
+               (xa-append-fast (list fname params rc caps (nth 4 d) (nth 5 d) (nth 6 d) (nth 7 d) (nth 8 d) (nth 9 d) fbip)
+                 (xa-air-l-def-tail d 11))))
+         (nsigs (xa-sb-put fname (list (xa-list-len params) rc caps (nth 7 d) ex) fn-sigs)))
+    (xa-air-l-apply-retcnt-defs rest fn-ret-map exact-m nsigs (cons nd acc))))

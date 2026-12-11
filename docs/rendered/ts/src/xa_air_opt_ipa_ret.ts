@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2814,8 +2814,7 @@ function xaAirOptLlSbSelftest(acc: unknown): unknown {
 }
 
 /** True when block parameters `ps` carry no ownership/allocation-site or relational (`len-of`) fact. */
-// local
-function xaAirOptLlParamsOkP(ps: unknown): unknown {
+export function xaAirOptLlParamsOkP(ps: unknown): unknown {
   if ((ps === null)) {
     return true;
   } else {
@@ -2832,44 +2831,159 @@ function xaAirOptLlParamsOkP(ps: unknown): unknown {
   }
 }
 
-/** True when instruction `ins` is pure read-only leaf AIR-H (no calls, allocs, stores, or region/special ops). */
+/**
+ * True when runtime helper `rtn` is a pure read-only scalar/typed-vector op lowered unboxed in H2L (safe to inline
+ * inside a single-caller pure leaf loop without introducing stores, escapes, or non-leaf calls).
+ */
 // local
-function xaAirOptLlInstOkP(ins: unknown, valtbl: unknown, dataKinds: unknown, cname: unknown): unknown {
+function xaAirOptLlPureRtP(rtn: unknown): unknown {
+  return (
+    al_equal(rtn, "rt_b_f64_vec_ref") ||
+    (
+      al_equal(rtn, "rt_b_f32_vec_ref") ||
+      (
+        al_equal(rtn, "rt_b_i64_vec_ref") ||
+        (
+          al_equal(rtn, "rt_b_i32_vec_ref") ||
+          (
+            al_equal(rtn, "rt_b_u8_vec_ref") ||
+            (
+              al_equal(rtn, "rt_b_f64_vec_len") ||
+              (
+                al_equal(rtn, "rt_b_f32_vec_len") ||
+                (
+                  al_equal(rtn, "rt_b_i64_vec_len") ||
+                  (
+                    al_equal(rtn, "rt_b_i32_vec_len") ||
+                    (
+                      al_equal(rtn, "rt_b_u8_vec_len") ||
+                      (
+                        al_equal(rtn, "rt_b_f64_add") ||
+                        (
+                          al_equal(rtn, "rt_b_f64_sub") ||
+                          (
+                            al_equal(rtn, "rt_b_f64_mul") ||
+                            (
+                              al_equal(rtn, "rt_b_f64_div") ||
+                              (
+                                al_equal(rtn, "rt_b_f64_neg") ||
+                                (
+                                  al_equal(rtn, "rt_b_f64_abs") ||
+                                  (
+                                    al_equal(rtn, "rt_b_f64_sqrt") ||
+                                    (
+                                      al_equal(rtn, "rt_b_f64_min") ||
+                                      (
+                                        al_equal(rtn, "rt_b_f64_max") ||
+                                        (
+                                          al_equal(rtn, "rt_b_f64_lt") ||
+                                          (
+                                            al_equal(rtn, "rt_b_f64_le") ||
+                                            (al_equal(rtn, "rt_b_f64_gt") || (al_equal(rtn, "rt_b_f64_ge") || al_equal(rtn, "rt_b_f64_eq")))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when instruction `ins` is pure read-only leaf AIR-H (single-caller leaf loops also admit unboxed f64/typed-vec ops). */
+// local
+function xaAirOptLlInstOkP(ins: unknown, valtbl: unknown, dataKinds: unknown, cname: unknown, singleP: unknown): unknown {
   const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
   const info = xaAirOpInfo(op);
+  const as = xaAirInstArgs(ins);
+  const sF64Ok = (
+    al_truthy(singleP)
+      ? (
+        al_equal(op, "h.f64.box")
+          ? true
+          : (
+            al_equal(op, "h.f64.unbox")
+              ? true
+              : (
+                al_equal(op, "call.rt")
+                  ? (
+                    pairp(as)
+                      ? (
+                        al_eq(xaAirVOpTag(head(as)), sym("imm-sym"))
+                          ? xaAirOptLlPureRtP(al_str(xaAirVOpArg1(head(as))))
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+          )
+      )
+      : null
+  );
   return (
     (!(info === null))
       ? (
-        (!al_truthy(xaAirVAnyCallOpP(op)))
+        al_truthy(sF64Ok)
           ? (
-            (!(al_equal(op, "h.cons")))
+            (!al_truthy(xaAirVIsConsumingP(ins)))
               ? (
-                (!(al_equal(op, "h.vec.new")))
+                (!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique"))))
                   ? (
-                    (!(al_equal(op, "h.f64.box")))
+                    (!(al_truthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl))))
+                      ? xaAirOptHInlineDataOkP(as, dataKinds)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : (
+            (!al_truthy(xaAirVAnyCallOpP(op)))
+              ? (
+                (!(al_equal(op, "h.cons")))
+                  ? (
+                    (!(al_equal(op, "h.vec.new")))
                       ? (
-                        (!(al_equal(op, "h.clo.new")))
+                        (!(al_equal(op, "h.f64.box")))
                           ? (
-                            (!(al_equal(op, "h.vec.make")))
+                            (!(al_equal(op, "h.clo.new")))
                               ? (
-                                (!(al_equal(op, "h.pvec.new")))
+                                (!(al_equal(op, "h.vec.make")))
                                   ? (
-                                    (!(al_equal(op, "l.alloc")))
+                                    (!(al_equal(op, "h.pvec.new")))
                                       ? (
-                                        (!(al_equal(op, "l.store")))
+                                        (!(al_equal(op, "l.alloc")))
                                           ? (
-                                            (!(al_equal(op, "l.storex")))
+                                            (!(al_equal(op, "l.store")))
                                               ? (
-                                                (!(al_equal(op, "l.store.wb")))
+                                                (!(al_equal(op, "l.storex")))
                                                   ? (
-                                                    (!(al_equal(op, "l.tc.store")))
+                                                    (!(al_equal(op, "l.store.wb")))
                                                       ? (
-                                                        (!(al_equal(op, "l.alloca")))
+                                                        (!(al_equal(op, "l.tc.store")))
                                                           ? (
-                                                            ((nth(4n, info) & 158n) === 0n)
+                                                            (!(al_equal(op, "l.alloca")))
                                                               ? (
-                                                                ((nth(5n, info) & 193n) === 0n)
-                                                                  ? xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, true, cname)
+                                                                ((nth(4n, info) & 158n) === 0n)
+                                                                  ? (
+                                                                    ((nth(5n, info) & 193n) === 0n)
+                                                                      ? xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, true, cname)
+                                                                      : null
+                                                                  )
                                                                   : null
                                                               )
                                                               : null
@@ -2898,27 +3012,25 @@ function xaAirOptLlInstOkP(ins: unknown, valtbl: unknown, dataKinds: unknown, cn
               )
               : null
           )
-          : null
       )
       : null
   );
 }
 
 /** Validates every instruction in `insts[i..n)` as pure read-only leaf AIR-H. */
-// local
-function xaAirOptLlInstsOkP(insts: readonly unknown[], i: bigint, n: bigint, valtbl: unknown, dataKinds: unknown, cname: unknown): unknown {
+export function xaAirOptLlInstsOkP(insts: readonly unknown[], i: bigint, n: bigint, valtbl: unknown, dataKinds: unknown, cname: unknown, singleP: unknown): unknown {
   if ((i >= n)) {
     return true;
-  } else if ((!(al_truthy(xaAirOptLlInstOkP(al_vec_ref(insts, i), valtbl, dataKinds, cname))))) {
+  } else if ((!(al_truthy(xaAirOptLlInstOkP(al_vec_ref(insts, i), valtbl, dataKinds, cname, singleP))))) {
     return null;
   } else {
-    return xaAirOptLlInstsOkP(insts, al_wrap((i + 1n)), n, valtbl, dataKinds, cname);
+    return xaAirOptLlInstsOkP(insts, al_wrap((i + 1n)), n, valtbl, dataKinds, cname, singleP);
   }
 }
 
 /** Validates every block `b..nb-1` of a candidate leaf-loop callee; returns total instruction count or -1 on reject. */
 // local
-function xaAirOptLlBlksOk(blocks: readonly unknown[], b: bigint, nb: bigint, valtbl: unknown, blkidx: unknown, dataKinds: unknown, cname: unknown, ni: bigint, nret: bigint, maxI: bigint): unknown {
+function xaAirOptLlBlksOk(blocks: readonly unknown[], b: bigint, nb: bigint, valtbl: unknown, blkidx: unknown, dataKinds: unknown, cname: unknown, singleP: unknown, ni: bigint, nret: bigint, maxI: bigint): unknown {
   if ((b >= nb)) {
     if ((nret >= 1n)) {
       return ni;
@@ -2971,8 +3083,8 @@ function xaAirOptLlBlksOk(blocks: readonly unknown[], b: bigint, nb: bigint, val
       (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
       al_truthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl)) &&
       al_truthy(xaAirOptLlParamsOkP(xaAirBlkParams(blk))) &&
-      al_truthy(xaAirOptLlInstsOkP(insts, 0n, k, valtbl, dataKinds, cname)))) {
-      return xaAirOptLlBlksOk(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, dataKinds, cname, ni1, (al_equal(top, "ret") ? al_wrap((nret + 1n)) : nret), maxI);
+      al_truthy(xaAirOptLlInstsOkP(insts, 0n, k, valtbl, dataKinds, cname, singleP)))) {
+      return xaAirOptLlBlksOk(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, dataKinds, cname, singleP, ni1, (al_equal(top, "ret") ? al_wrap((nret + 1n)) : nret), maxI);
     } else {
       return -1n;
     }
@@ -3029,8 +3141,7 @@ function xaAirOptLlCntBlks(blocks: readonly unknown[], b: bigint, nb: bigint, ac
 }
 
 /** Counts direct calls across all functions in `fns`. */
-// local
-function xaAirOptLlCntFns(fns: unknown, acc: unknown): unknown {
+export function xaAirOptLlCntFns(fns: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return acc;
   } else {
@@ -3061,38 +3172,53 @@ function xaAirOptLlBuildCands(fns: unknown, dataKinds: unknown, cnts: unknown, a
         return c;
       }
     })();
+    const sizeP = al_or(xaAirVHasAttrP(attrs, "opt-size"), () => xaAirVHasAttrP(attrs, "wasm-compact"));
     const ok0 = (
       al_truthy(xaAirOptLicmTagP(attrs, "loop-opt"))
         ? (
-          al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "wproof-body"))))) &&
-          (
-            al_bool((!al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn)))) &&
-            (
-              al_equal(xaAirFnCaps(fn), 0n) &&
-              (
-                al_bool((xaListLen(xaAirFnRets(fn)) === 1n)) &&
-                (
-                  al_bool((nb >= 2n)) &&
-                  (
-                    al_bool((nb <= 8n)) &&
-                    (
-                      al_bool((sites >= 1n)) &&
-                      (
-                        al_bool((xaListLen(xaAirBlkParams(al_vec_ref(blocks, 0n))) === xaListLen(xaAirFnParams(fn)))) &&
-                        al_bool((!(al_truthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))))))
-                      )
+          (!(al_truthy(xaAirVHasAttrP(attrs, "wproof-body"))))
+            ? (
+              (!al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn)))
+                ? (
+                  al_equal(xaAirFnCaps(fn), 0n)
+                    ? (
+                      (xaListLen(xaAirFnRets(fn)) === 1n)
+                        ? (
+                          (nb >= 2n)
+                            ? (
+                              (nb <= 8n)
+                                ? (
+                                  al_truthy((al_truthy(sizeP) ? al_bool((sites === 1n)) : al_bool((sites >= 1n))))
+                                    ? (
+                                      al_bool((xaListLen(xaAirBlkParams(al_vec_ref(blocks, 0n))) === xaListLen(xaAirFnParams(fn)))) &&
+                                      al_bool((!(al_truthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))))))
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
                     )
-                  )
+                    : null
                 )
-              )
+                : null
             )
-          )
+            : null
         )
         : null
     );
+    const singleP = (
+      al_bool((sites === 1n)) &&
+      (
+        al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "entry"))))) &&
+        al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "ffi-export")))))
+      )
+    );
     const ni = (
       al_truthy(ok0)
-        ? xaAirOptLlBlksOk(blocks, 0n, nb, xaAirFnValtbl(fn), xaAirFnBlkidx(fn), mapPut(dataKinds, sym("trap-ok"), true), nm, 0n, 0n, 16n)
+        ? xaAirOptLlBlksOk(blocks, 0n, nb, xaAirFnValtbl(fn), xaAirFnBlkidx(fn), mapPut(dataKinds, sym("trap-ok"), true), nm, null, 0n, 0n, (al_truthy(singleP) ? 24n : 16n))
         : -1n
     );
     return xaAirOptLlBuildCands(tail(fns), dataKinds, cnts, ((ni >= 0n) ? mapPut(acc, nm, cons(fn, ni)) : acc));
@@ -3121,19 +3247,27 @@ function xaAirOptLlArgFacts(opnd: unknown, valtbl: unknown, blocks: unknown): un
       const ins = al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, b)), idx);
       const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
       const as = xaAirInstArgs(ins);
-      const pf = ((al_equal(op, "call.rt") &&
-        pairp(as) &&
-        al_eq(xaAirVOpTag(head(as)), sym("imm-sym")) &&
-        al_truthy((() => {
-          const rn = al_str(xaAirVOpArg1(head(as)));
-          return (
-            al_equal(rn, "rt_b_bytes_find_byte") ||
-            (
-              al_equal(rn, "rt_b_bytes_skip_ws") ||
-              (al_equal(rn, "rt_b_bytes_scan_atom") || al_equal(rn, "rt_b_bytes_find_json_special"))
-            )
-          );
-        })())) ? "fix" : xaAirOptHDefProvenFact(op, as));
+      const pf = ((al_equal(op, "call.rt") && pairp(as) && al_eq(xaAirVOpTag(head(as)), sym("imm-sym"))) ? (() => {
+        const rn = al_str(xaAirVOpArg1(head(as)));
+        if ((al_equal(rn, "rt_b_bytes_find_byte") ||
+          al_equal(rn, "rt_b_bytes_skip_ws") ||
+          al_equal(rn, "rt_b_bytes_scan_atom") ||
+          al_equal(rn, "rt_b_bytes_find_json_special"))) {
+          return "fix";
+        } else if ((al_equal(rn, "rt_fbip_f64_vec_set") || al_equal(rn, "rt_b_f64_vec_set"))) {
+          return ["kind", "f64-vec"];
+        } else if ((al_equal(rn, "rt_fbip_f32_vec_set") || al_equal(rn, "rt_b_f32_vec_set"))) {
+          return ["kind", "f32-vec"];
+        } else if ((al_equal(rn, "rt_fbip_i64_vec_set") || al_equal(rn, "rt_b_i64_vec_set"))) {
+          return ["kind", "i64-vec"];
+        } else if ((al_equal(rn, "rt_fbip_i32_vec_set") || al_equal(rn, "rt_b_i32_vec_set"))) {
+          return ["kind", "i32-vec"];
+        } else if ((al_equal(rn, "rt_fbip_u8_vec_set") || al_equal(rn, "rt_b_u8_vec_set"))) {
+          return ["kind", "u8-vec"];
+        } else {
+          return xaAirOptHDefProvenFact(op, as);
+        }
+      })() : xaAirOptHDefProvenFact(op, as));
       if ((pf === null)) {
         return fs;
       } else {
@@ -3148,8 +3282,7 @@ function xaAirOptLlArgFacts(opnd: unknown, valtbl: unknown, blocks: unknown): un
 }
 
 /** Verifies every call argument in `cargs` covers the declared type and facts of the corresponding callee parameter. */
-// local
-function xaAirOptLlArgsOkP(cargs: unknown, cparams: unknown, valtbl: unknown, blocks: unknown): unknown {
+export function xaAirOptLlArgsOkP(cargs: unknown, cparams: unknown, valtbl: unknown, blocks: unknown): unknown {
   if (((cargs === null) && (cparams === null))) {
     return true;
   } else if (((cargs === null) || (cparams === null))) {
@@ -3191,8 +3324,7 @@ function xaAirOptLlRetsCoverP(cblocks: readonly unknown[], b: bigint, nb: bigint
 }
 
 /** Picks a fresh `ll<k>#` prefix unused by any block name in `blkidx` or SSA name in `valtbl`. */
-// local
-function xaAirOptLlPickPfx(k: bigint, blkidx: unknown, valtbl: unknown): unknown {
+export function xaAirOptLlPickPfx(k: bigint, blkidx: unknown, valtbl: unknown): unknown {
   const pfx = ("ll" + al_str(k) + "#");
   if ((al_truthy(xaAirOptBwPfxFreeP(mapKeys(blkidx), pfx)) &&
     al_truthy(xaAirOptBwPfxFreeP(mapKeys(valtbl), pfx)))) {
@@ -3203,8 +3335,7 @@ function xaAirOptLlPickPfx(k: bigint, blkidx: unknown, valtbl: unknown): unknown
 }
 
 /** Builds `(vren . bren)` renaming maps for cloning every block, block param, and instruction dst of `cblocks`. */
-// local
-function xaAirOptLlRenMaps(cblocks: readonly unknown[], b: bigint, nb: bigint, pfx: unknown, vren: unknown, bren: unknown): unknown {
+export function xaAirOptLlRenMaps(cblocks: readonly unknown[], b: bigint, nb: bigint, pfx: unknown, vren: unknown, bren: unknown): unknown {
   if ((b >= nb)) {
     return cons(vren, bren);
   } else {
@@ -3237,8 +3368,7 @@ function xaAirOptLlRenIs(insts: readonly unknown[], i: bigint, n: bigint, pfx: u
 }
 
 /** Materializes any non-var `val` argument in `cargs` as an `h.const` temp; returns `(arg-ops . const-insts)`. */
-// local
-function xaAirOptLlPrepArgs(cargs: unknown, cparams: unknown, pfx: unknown, j: bigint, src: unknown, opsAcc: unknown, insAcc: unknown): unknown {
+export function xaAirOptLlPrepArgs(cargs: unknown, cparams: unknown, pfx: unknown, j: bigint, src: unknown, opsAcc: unknown, insAcc: unknown): unknown {
   if ((cargs === null)) {
     return cons(reverse(opsAcc), reverse(insAcc));
   } else {
@@ -3303,8 +3433,7 @@ function xaAirOptLlVecSlice(insts: readonly unknown[], i: bigint, end: bigint, a
 }
 
 /** Updates `fn`'s effect mask to cover inlined cyclic callee `cfn` (including cycle `div` bit 64 unless `fn` is `total`). */
-// local
-function xaAirOptLlMergeEff(fn: unknown, cfn: unknown): unknown {
+export function xaAirOptLlMergeEff(fn: unknown, cfn: unknown): unknown {
   const fe = (() => {
     const e = xaAirFnEffects(fn);
     if (numberp(e)) {
@@ -3434,8 +3563,7 @@ function xaAirOptLlFindSite(b: bigint, nb: bigint, callerNm: unknown, callerRets
 }
 
 /** Inserts `extra` blocks right after block `b` (replacing `blocks[b]` with `new-b`), preserving hot block layout. */
-// local
-function xaAirOptLlSpliceBlks(blocks: readonly unknown[], i: bigint, nb: bigint, b: bigint, newB: unknown, extra: unknown, acc: unknown): unknown {
+export function xaAirOptLlSpliceBlks(blocks: readonly unknown[], i: bigint, nb: bigint, b: bigint, newB: unknown, extra: unknown, acc: unknown): unknown {
   if ((i >= nb)) {
     return xaAirListToVec(reverse(acc));
   } else if ((i === b)) {
@@ -3530,8 +3658,7 @@ function xaAirOptLlFnLoop(fn: unknown, cands: unknown, rem: bigint, budget: bigi
 }
 
 /** Applies leaf-loop inlining across all `-O2` (`loop-opt`) functions in `fns`. */
-// local
-function xaAirOptLlMapFns(fns: unknown, cands: unknown, acc: unknown): unknown {
+export function xaAirOptLlMapFns(fns: unknown, cands: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {
@@ -3561,14 +3688,11 @@ function xaAirOptLlRound(fns: unknown, dataKinds: unknown): unknown {
   }
 }
 
-/** Public `-O2` pure leaf-loop inlining pass (2 rounds so 1-block wrappers like `list-len -> list-len-loop` also inline). */
+/** Public `-O2` pure leaf-loop inlining + mutual-tailcall trampoline fusion pass. */
 export function xaAirOptHInlineLeafLoopsFns(fns: unknown, dataKinds: unknown): unknown {
   const f1 = xaAirOptLlRound(fns, dataKinds);
-  if (al_eq(f1, fns)) {
-    return fns;
-  } else {
-    return xaAirOptLlRound(f1, dataKinds);
-  }
+  const f2 = (al_eq(f1, fns) ? fns : xaAirOptLlRound(f1, dataKinds));
+  return xaAirOptHFuseMutualTcFns(f2, dataKinds);
 }
 
 /** Recognizes a plain scalar instruction whose only destination is the requested SSA name. */

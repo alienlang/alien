@@ -1408,7 +1408,11 @@ fn xa_acr_reactor_tcp_table_routines() -> Val {
                                     vec![sym("ret"), vec![None]]
                                 ]
                             ],
-                            vec![sym("call"), "rt_acr_madvise", sym("tbl"), 67108864, 15],
+                            vec![
+                                sym("impl"),
+                                vec![sym("linux-kernel"), vec![sym("call"), "rt_acr_madvise", sym("tbl"), 67108864, 15]],
+                                vec![sym("portable"), vec![sym("progn")]]
+                            ],
                             vec![
                                 sym("impl"),
                                 vec![sym("apple"), vec![sym("progn")]],

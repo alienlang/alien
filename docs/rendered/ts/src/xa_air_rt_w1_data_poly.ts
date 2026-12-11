@@ -3670,10 +3670,34 @@ function xaAirRtW1dPolyPart05(): unknown {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
-        sym("memcpy"),
-        [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
-        [sym("i64->ptr"), sym("src")],
-        sym("n")
+        sym("if"),
+        [sym("u>="), sym("n"), 64n],
+        [
+          sym("impl"),
+          [
+            sym("x86-64"),
+            [sym("call-void"), "rt_w1f_u8_copy_avx", [sym("+"), sym("cur"), 16n], sym("src"), sym("n")]
+          ],
+          [
+            sym("aarch64"),
+            [sym("call-void"), "rt_w1f_u8_copy_avx", [sym("+"), sym("cur"), 16n], sym("src"), sym("n")]
+          ],
+          [
+            sym("portable"),
+            [
+              sym("memcpy"),
+              [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
+              [sym("i64->ptr"), sym("src")],
+              sym("n")
+            ]
+          ]
+        ],
+        [
+          sym("memcpy"),
+          [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
+          [sym("i64->ptr"), sym("src")],
+          sym("n")
+        ]
       ],
       [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 2n]]]
     ],
@@ -3691,10 +3715,46 @@ function xaAirRtW1dPolyPart05(): unknown {
           [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]
         ],
         [
-          sym("memcpy"),
-          [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]],
-          [sym("i64->ptr"), [sym("+"), [sym("+"), sym("os"), 16n], sym("si")]],
-          sym("sub_len")
+          sym("if"),
+          [sym("u>="), sym("sub_len"), 64n],
+          [
+            sym("impl"),
+            [
+              sym("x86-64"),
+              [
+                sym("call-void"),
+                "rt_w1f_u8_copy_avx",
+                [sym("+"), sym("oo"), 16n],
+                [sym("+"), [sym("+"), sym("os"), 16n], sym("si")],
+                sym("sub_len")
+              ]
+            ],
+            [
+              sym("aarch64"),
+              [
+                sym("call-void"),
+                "rt_w1f_u8_copy_avx",
+                [sym("+"), sym("oo"), 16n],
+                [sym("+"), [sym("+"), sym("os"), 16n], sym("si")],
+                sym("sub_len")
+              ]
+            ],
+            [
+              sym("portable"),
+              [
+                sym("memcpy"),
+                [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]],
+                [sym("i64->ptr"), [sym("+"), [sym("+"), sym("os"), 16n], sym("si")]],
+                sym("sub_len")
+              ]
+            ]
+          ],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]],
+            [sym("i64->ptr"), [sym("+"), [sym("+"), sym("os"), 16n], sym("si")]],
+            sym("sub_len")
+          ]
         ],
         [sym("ret"), sym("out")]
       ]
@@ -8350,7 +8410,12 @@ function xaAirRtW1dPolyPart19(): unknown {
         [
           sym("if"),
           [sym("u>="), sym("count"), 2048n],
-          [sym("memcpy"), sym("dp"), sym("sp"), sym("count")],
+          [
+            sym("impl"),
+            [sym("x86-64"), [sym("call-void"), "rt_w1f_u8_copy_avx", sym("dst_i"), sym("src_i"), sym("count")]],
+            [sym("aarch64"), [sym("call-void"), "rt_w1f_u8_copy_avx", sym("dst_i"), sym("src_i"), sym("count")]],
+            [sym("portable"), [sym("memcpy"), sym("dp"), sym("sp"), sym("count")]]
+          ],
           [
             sym("let"),
             [[sym("off"), sym("i64"), 0n], [sym("lim"), sym("i64"), [sym("-"), sym("count"), 32n]]],

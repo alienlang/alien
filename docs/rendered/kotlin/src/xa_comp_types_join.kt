@@ -4253,20 +4253,44 @@ fun xaGtypQuoteContElem(fr: Any?, rem: Any?, `val`: Any?, dyn: Any?): Any? {
     val todo = nth(5L, fr)
     val nrm = nth(6L, fr)
     val wasHet = acc == "__het__"
-    val sval = if (acc == "init" || wasHet != null || `val` == null) null else xaGtypStripVecTp(`val`)
+    val sval = run {
+        when {
+            (acc == "init" || wasHet != null || `val` == null) -> {
+                null
+            }
+            stringp(`val`) -> {
+                `val`
+            }
+            else -> {
+                xaGtypStripVecTp(`val`)
+            }
+        }
+    }
     if (sval != null && sval == acc) {
         val hr = if (hds == "bad" || xaGtypOrMemberP(`val`, hds) != null) Pair(hds, hn) else xaGtypQuoteAddHdsRaw(`val`, dyn.first, hds, hn)
         return xaGtypQuoteElemNext(acc, hasany, hr.first, hr.second, todo, rem, dyn, nrm)
     } else {
         val subst = dyn.first
-        val d2 = if (wasHet != null) null else xaGtypQuoteWd(`val`, subst)
+        val d2 = run {
+            when {
+                wasHet != null -> {
+                    null
+                }
+                stringp(`val`) -> {
+                    `val`
+                }
+                else -> {
+                    xaGtypQuoteWd(`val`, subst)
+                }
+            }
+        }
         if (!(wasHet != null) &&
             !(acc == "init") &&
             acc != null &&
             !(acc == "__err__") &&
             d2 == acc &&
             ((pairp(nrm) && nrm.first == subst) || xaGtypQuoteWd(acc, subst) == acc)) {
-            val hr = xaGtypQuoteAddHdsRaw(`val`, subst, hds, hn)
+            val hr = if (hds == "bad") Pair("bad", hn) else xaGtypQuoteAddHdsRaw(`val`, subst, hds, hn)
             return xaGtypQuoteElemNext(acc, hasany, hr.first, hr.second, todo, rem, dyn, listOf(subst))
         } else {
             return xaGtypQuoteJoinElem(
@@ -4292,11 +4316,17 @@ fun xaGtypQuoteJoinElem(acc: Any?, hasany: Any?, hds: Any?, hn: Any?, todo: Any?
     val nhasany = nth(1L, jr)
     val dyn1 = nth(2L, jr)
     val hr = run {
-        if (nacc == "__het__") {
-            val h0 = if (wasHet != null || hds == "bad" || xaGtypQuoteCloseHds(hds, dyn1.first) != null) hds else "bad"
-            xaGtypQuoteAddHds(`val`, dyn1.first, h0, hn)
-        } else {
-            xaGtypQuoteAddHdsRaw(`val`, dyn1.first, hds, hn)
+        when {
+            nacc == "__het__" -> {
+                val h0 = if (wasHet != null || hds == "bad" || xaGtypQuoteCloseHds(hds, dyn1.first) != null) hds else "bad"
+                xaGtypQuoteAddHds(`val`, dyn1.first, h0, hn)
+            }
+            hds == "bad" -> {
+                Pair("bad", hn)
+            }
+            else -> {
+                xaGtypQuoteAddHdsRaw(`val`, dyn1.first, hds, hn)
+            }
         }
     }
     val nhds = hr.first

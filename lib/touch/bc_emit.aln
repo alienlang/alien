@@ -78,7 +78,7 @@
 
   ;; Encode AD(s16) instruction word: [op:8][a:8][s16:16] in two's complement.
   (def- enc-ad-s16 ((op i64) (a i64) (s i64)) -> i64
-    (let ((u (if (>= s 0) s (fx+ 65536 s))))
+    (let ((u (if (fx>= s 0) s (fx+ 65536 s))))
       (enc-ad-u16 op a u)))
 
   ;; Encode CALL/TAIL_CALL instruction word: [op:8][dst:6][base:6][fn_idx:12].
@@ -120,7 +120,7 @@
   (def- intern-str ((pools BcPools) (s str)) -> (pair BcPools i64)
     (let* ((sm (bcpools-str-map pools))
            (hit (get-or sm s -1)))
-      (if (>= hit 0)
+      (if (fx>= hit 0)
         (cons pools hit)
         (let ((sc (bcpools-str-count pools)))
           (cons (make-bcpools (bcpools-const-map pools) (put sm s sc)
@@ -134,7 +134,7 @@
     (let* ((cm (bcpools-const-map pools))
            (key (fx+ (fxshl payload 2) kind))
            (hit (get-or cm key -1)))
-      (if (>= hit 0)
+      (if (fx>= hit 0)
         (cons pools hit)
         (let ((cc (bcpools-const-count pools)))
           (cons (make-bcpools (put cm key cc) (bcpools-str-map pools)
@@ -167,7 +167,7 @@
 
   ;; Return max of two i64 values.
   (def- max2 ((a i64) (b i64)) -> i64
-    (if (> a b) a b))
+    (if (fx> a b) a b))
 
   ;; Update max-reg watermark in FnEmit to cover register r.
   (def- touch-reg ((st FnEmit) (r i64)) -> FnEmit
@@ -191,7 +191,7 @@
   ;; Patch branch instruction at jpc to jump to target-pc using target = jpc + 1 + s16.
   (def- patch-branch ((st FnEmit) (jpc i64) (op i64) (reg i64) (target-pc i64)) -> EmitRes
     (let ((rel (fx- target-pc (fx+ jpc 1))))
-      (if (or (< rel -32768) (> rel 32767))
+      (if (or (fx< rel -32768) (fx> rel 32767))
         (EmErr (p/AM-ERR-VERIFY) "branch offset exceeds s16 range")
         (EmOk (patch-word st jpc (enc-ad-s16 op reg rel))))))
 
@@ -204,7 +204,7 @@
 
   ;; Compute runtime struct type_tag = (type_id << 16) | ctor_id.
   (def- runtime-struct-tag ((type-idx i64) (ctor-id i64)) -> i64
-    (let ((tid (if (or (= type-idx 32512) (= type-idx 32000))
+    (let ((tid (if (or (fx= type-idx 32512) (fx= type-idx 32000))
                  type-idx
                  (fx+ type-idx 1))))
       (fx+ (fx* tid 65536) ctor-id)))
@@ -215,12 +215,12 @@
     (if (not (p/am-i-mob-in-range v))
       (EmErr (p/AM-ERR-VERIFY) (cat "integer literal out of I_MOB range: " (str v)))
       (let ((st1 (touch-reg st dst)))
-        (if (and (>= v -32768) (<= v 32767))
+        (if (and (fx>= v -32768) (fx<= v 32767))
           (EmOk (push-word st1 (enc-ad-s16 (p/AM-OP-LOAD-IMM) dst v)))
           (let* ((pr (intern-const (fnemit-pools st1) (p/AM-CONST-I59) v))
                  (p1 (car pr))
                  (cidx (cdr pr)))
-            (if (>= cidx 65536)
+            (if (fx>= cidx 65536)
               (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
               (EmOk (push-word (with-pools st1 p1)
                                (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)))))))))
@@ -235,8 +235,8 @@
            (p2 (car cr))
            (cidx (cdr cr)))
       (cond
-        ((>= sidx 65536) (EmErr (p/AM-ERR-VERIFY) "string table exceeds 65536 entries"))
-        ((>= cidx 65536) (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries"))
+        ((fx>= sidx 65536) (EmErr (p/AM-ERR-VERIFY) "string table exceeds 65536 entries"))
+        ((fx>= cidx 65536) (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries"))
         (t
          (EmOk (push-word (with-pools st1 p2)
                           (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)))))))
@@ -398,7 +398,7 @@
              (tidx (fe/mirmatcharm-type-idx arm))
              (cid (fe/mirmatcharm-ctor-id arm))
              (bvs (fe/mirmatcharm-bind-vars arm)))
-        (if (< tidx 0)
+        (if (fx< tidx 0)
           (let ((env1 (if (and (not (null bvs)) (not (equal (car bvs) "_")))
                         (cons (make-varslot (car bvs) sc-reg) env)
                         env)))
@@ -521,7 +521,7 @@
                (EmOk (push-word st3 (enc-abc (p/AM-OP-CMP-LE) dst (fx+ top 1) top))))
               (t
                (let ((opc (binop-opcode op)))
-                 (if (< opc 0)
+                 (if (fx< opc 0)
                    (EmErr (p/AM-ERR-VERIFY) (cat "unknown binop: " op))
                    (EmOk (push-word st3 (enc-abc opc dst top (fx+ top 1))))))))))))))
 
@@ -531,12 +531,12 @@
     (cond
       ((equal op "vec")
        (let ((cnt (len args)))
-         (if (> cnt 63)
+         (if (fx> cnt 63)
            (EmErr (p/AM-ERR-VERIFY) "vec literal exceeds 63 elements")
            (match (emit-arg-window args st env top)
              ((EmErr c m) (EmErr c m))
              ((EmOk st1)
-              (let ((st2 (if (= cnt 0)
+              (let ((st2 (if (fx= cnt 0)
                            (touch-reg st1 dst)
                            (touch-reg (touch-reg st1 dst) (fx+ top (fx- cnt 1))))))
                 (EmOk (push-word st2 (enc-abc (p/AM-OP-MAKE-VEC) dst top cnt)))))))))
@@ -568,7 +568,7 @@
                                  (enc-abc (p/AM-OP-VEC-SET) dst top (fx+ top 1)))))))))))
       (t
        (let ((pid (prim-subcode op)))
-         (if (< pid 0)
+         (if (fx< pid 0)
            (EmErr (p/AM-ERR-VERIFY) (cat "unknown prim: " op))
            (match (emit-arg-window args st env top)
              ((EmErr c m) (EmErr c m))
@@ -581,7 +581,7 @@
                         (env (list VarSlot)) (dst i64) (top i64)) -> EmitRes
     (let ((tag (runtime-struct-tag tidx cid))
           (cnt (len args)))
-      (if (= tidx 32000)
+      (if (fx= tidx 32000)
         ;; Event structs are host-created; MAKE_STRUCT would trap at run
         ;; time, so refuse to emit it, matching fe and aot_c11 (R15 M-2).
         (EmErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
@@ -607,8 +607,8 @@
               (st3 (push-word st2 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) is-s-reg 0)))
               (tag-reg (fx+ top 1))
               (st4 (push-word st3 (enc-abc (p/AM-OP-STRUCT-GET) tag-reg top 255))))
-         (if (< cid 0)
-           (let ((tid-exp (if (or (= tidx 32512) (= tidx 32000)) tidx (fx+ tidx 1))))
+         (if (fx< cid 0)
+           (let ((tid-exp (if (or (fx= tidx 32512) (fx= tidx 32000)) tidx (fx+ tidx 1))))
              (match (emit-int st4 (fx+ top 2) 16)
                ((EmErr c m) (EmErr c m))
                ((EmOk st5)
@@ -646,7 +646,7 @@
       (match (emit-arg-window args st env top)
         ((EmErr c m) (EmErr c m))
         ((EmOk st1)
-         (let ((st2 (if (= argc 0)
+         (let ((st2 (if (fx= argc 0)
                       (touch-reg st1 dst)
                       (touch-reg (touch-reg st1 dst) (fx+ top (fx- argc 1))))))
            (if (and in-tail is-tail)
@@ -669,9 +669,9 @@
       ((fe/MEVar nm)
        (let ((r (lookup-var env nm)))
          (cond
-           ((< r 0)
+           ((fx< r 0)
             (EmErr (p/AM-ERR-VERIFY) (cat "unbound register var: " nm)))
-           ((= r dst) (EmOk (touch-reg st dst)))
+           ((fx= r dst) (EmOk (touch-reg st dst)))
            (t
             (EmOk (push-word (touch-reg st dst) (enc-abc (p/AM-OP-MOV) dst r 0)))))))
       ((fe/MELet bs body)
@@ -706,7 +706,7 @@
        (emit-binop op lhs rhs st env dst top))
       ((fe/MEStrOp op args)
        (let ((subc (strop-subcode op)))
-         (if (< subc 0)
+         (if (fx< subc 0)
            (EmErr (p/AM-ERR-VERIFY) (cat "unknown str op: " op))
            (match (emit-arg-window args st env top)
              ((EmErr c m) (EmErr c m))
@@ -772,7 +772,7 @@
          (let* ((st2 (push-word (touch-reg st1 arity) (enc-abc (p/AM-OP-RET) arity 0 0)))
                 (locals (fx+ (fnemit-max-reg st2) 1))
                 (n (fnemit-pc st2)))
-           (if (> locals 64)
+           (if (fx> locals 64)
              (res/Err (cons (p/AM-ERR-VERIFY) (cat (fe/mirfn-name f) ": local count exceeds 64")))
              (let ((code (enc-words (reverse (fnemit-words-rev st2)) (fnemit-fixups st2) 0 (strbuf-new (fx* n 4)))))
                (res/Ok (cons (make-compiledfn arity locals code n) (fnemit-pools st2))))))))))
@@ -788,7 +788,7 @@
   ;; Build a complete function cache and fresh pools from checked MIR.
   (def bc-compile-functions ((m fe/MirMod)) -> (res/Result (pair (pvec CompiledFn) BcPools) (pair i64 str))
     (let ((fns (fe/mirmod-fns m)))
-      (if (or (null fns) (> (len fns) 4096))
+      (if (or (null fns) (fx> (len fns) 4096))
         (res/Err (cons (p/AM-ERR-VERIFY) "function count must be in 1..4096"))
         (compile-all-fns fns (bc-empty-pools) (pvec-empty)))))
 
@@ -890,9 +890,9 @@
            (offs (bcpoolbytes-str-offs bs))
            (total (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ 88 (len consts)) (len offs)) raw-len) pad) (fx* nf 12)) (fx* nw 4)) (len desc))))
       (cond
-        ((or (< nw 1) (> nw 524288)) (BcErr (p/AM-ERR-VERIFY) "code_words out of range 1..524288"))
-        ((> total 4194304) (BcErr (p/AM-ERR-VERIFY) "AMBC module exceeds 4 MiB"))
-        ((> raw-len 2097152) (BcErr (p/AM-ERR-VERIFY) "AMBC string pool exceeds 2 MiB"))
+        ((or (fx< nw 1) (fx> nw 524288)) (BcErr (p/AM-ERR-VERIFY) "code_words out of range 1..524288"))
+        ((fx> total 4194304) (BcErr (p/AM-ERR-VERIFY) "AMBC module exceeds 4 MiB"))
+        ((fx> raw-len 2097152) (BcErr (p/AM-ERR-VERIFY) "AMBC string pool exceeds 2 MiB"))
         (t
          (let* (((s1 !strbuf) (strbuf-push-str! (enc-header! m bs nf nw total (strbuf-new (fx- total 32))) consts))
                 ((s2 !strbuf) (strbuf-push-u32! s1 raw-len))

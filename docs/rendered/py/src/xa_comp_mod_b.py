@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 11 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1519,7 +1519,7 @@ def xa_fev_safe_append_loop(args, rev_lists, fuel, mem):
                 else:
                     return xa_fev_safe_append_loop(tail(args), cons(head(args), rev_lists), f1, m1)
 
-# Safe `cat`/`string-append` over string arguments capped at 65,536 bytes and charged against both `fuel` and `mem`.
+# Safe `cat`/`string-append` over string arguments capped at 262,144 bytes and charged against both `fuel` and `mem`.
 # local
 def xa_fev_safe_cat(args, tot, rev_acc, fuel, mem):
     if (args is None):
@@ -1533,7 +1533,7 @@ def xa_fev_safe_cat(args, tot, rev_acc, fuel, mem):
         return None
     else:
         nt = al_wrap((tot + al_len(head(args))))
-        if (nt > 65536):
+        if (nt > 262144):
             return None
         else:
             return xa_fev_safe_cat(tail(args), nt, cons(head(args), rev_acc), fuel, mem)
@@ -1549,7 +1549,9 @@ def xa_fev_safe_equal(stk, fuel):
         b = tail(head(stk))
         rem = tail(stk)
         f1 = al_wrap((fuel - 1))
-        if al_eq(a, b):
+        if (al_truthy(xa_fev_clo_p(a)) or al_truthy(xa_fev_clo_p(b))):
+            return None
+        elif al_eq(a, b):
             return xa_fev_safe_equal(rem, f1)
         elif (pairp(a) and pairp(b)):
             return xa_fev_safe_equal(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rem)), f1)
@@ -1628,14 +1630,46 @@ def xa_fev_drop(n, xs):
 def xa_fev_fixp(x):
     return ((xa_fixnum_fits(x) if (not f64p(x)) else None) if numberp(x) else None)
 
+# Variadic fixnum sum loop for `+` with 2+ arguments; returns `(list t sum fuel mem)` or `nil` on overflow/non-fixnum.
+# local
+def xa_fev_sum_loop(xs, acc, fuel, mem):
+    if (xs is None):
+        return [True, acc, fuel, mem]
+    elif (not al_truthy(xa_fev_fixp(head(xs)))):
+        return None
+    else:
+        r = (acc + head(xs))
+        if al_truthy(xa_fixnum_fits(r)):
+            return xa_fev_sum_loop(tail(xs), r, fuel, mem)
+        else:
+            return None
+
+# Variadic fixnum product loop for `*` with 2+ arguments; returns `(list t prod fuel mem)` or `nil` on overflow/non-fixnum.
+# local
+def xa_fev_mul_loop(xs, acc, fuel, mem):
+    if (xs is None):
+        return [True, acc, fuel, mem]
+    elif (not al_truthy(xa_fev_fixp(head(xs)))):
+        return None
+    else:
+        b = head(xs)
+        if ((acc >= -100000000) and (acc <= 100000000) and (b >= -100000000) and (b <= 100000000)):
+            return xa_fev_mul_loop(tail(xs), al_wrap((acc * b)), fuel, mem)
+        else:
+            return None
+
 # Safe fixnum arithmetic & comparisons; returns `(list t val fuel mem)` or `nil` on overflow/bignum/div0.
 # local
 def xa_fev_bi_num(hn, args, fuel, mem):
-    if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+    if (al_equal(hn, "+") and pairp(args) and pairp(tail(args))):
+        return xa_fev_sum_loop(args, 0, fuel, mem)
+    elif (al_equal(hn, "*") and pairp(args) and pairp(tail(args))):
+        return xa_fev_mul_loop(args, 1, fuel, mem)
+    elif (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
         a = head(args)
         b = nth(1, args)
         if (al_truthy(xa_fev_fixp(a)) and al_truthy(xa_fev_fixp(b))):
-            if (al_equal(hn, "fx+") or al_equal(hn, "+")):
+            if al_equal(hn, "fx+"):
                 r = (a + b)
                 if al_truthy(xa_fixnum_fits(r)):
                     return [True, r, fuel, mem]
@@ -1647,7 +1681,7 @@ def xa_fev_bi_num(hn, args, fuel, mem):
                     return [True, r, fuel, mem]
                 else:
                     return None
-            elif (al_equal(hn, "fx*") or al_equal(hn, "*")):
+            elif al_equal(hn, "fx*"):
                 if ((a >= -100000000) and (a <= 100000000) and (b >= -100000000) and (b <= 100000000)):
                     return [True, al_wrap((a * b)), fuel, mem]
                 else:
@@ -1688,6 +1722,40 @@ def xa_fev_bi_num(hn, args, fuel, mem):
     else:
         return None
 
+# True when `v` is an internal direct-host evaluator closure object (must never leak as a vector or AST datum).
+def xa_fev_clo_p(v):
+    return (vecp(v) and (al_bool(al_num_eq(al_len(v), 4)) and al_eq(v[0], sym("__fev_clo"))))
+
+# True when any node in bounded worklist `stk` is an internal direct-host closure object.
+def xa_fev_has_clo_p(stk):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if al_truthy(xa_fev_clo_p(x)):
+            return True
+        elif pairp(x):
+            return xa_fev_has_clo_p(cons(head(x), cons(tail(x), rem)))
+        else:
+            return xa_fev_has_clo_p(rem)
+
+# Validate a proper list of strings for `bytes-concat` while charging fuel and summing byte lengths.
+# local
+def xa_fev_safe_bcat_scan(xs, tot, fuel, mem):
+    if ((fuel <= 0) or (mem <= 0)):
+        return None
+    elif (xs is None):
+        return cons(tot, fuel)
+    elif (pairp(xs) and stringp(head(xs))):
+        nt = al_wrap((tot + al_len(head(xs))))
+        if (al_wrap((mem - al_wrap((nt + 32)))) <= 0):
+            return None
+        else:
+            return xa_fev_safe_bcat_scan(tail(xs), nt, al_wrap((fuel - 1)), mem)
+    else:
+        return None
+
 # Safe string/symbol/index builtins charging fuel & allocation bytes and rejecting bignum indices cleanly.
 # local
 def xa_fev_bi_str(hn, args, n, fuel, mem):
@@ -1703,6 +1771,47 @@ def xa_fev_bi_str(hn, args, n, fuel, mem):
                 return None
             else:
                 return [True, s, fuel, m1]
+        else:
+            return None
+    elif al_equal(hn, "symbol-to-string"):
+        if (al_num_eq(n, 1) and symbolp(head(args))):
+            s = symbol_to_string(head(args))
+            m1 = al_wrap((mem - al_wrap((al_len(s) + 32))))
+            if (m1 <= 0):
+                return None
+            else:
+                return [True, s, fuel, m1]
+        else:
+            return None
+    elif al_equal(hn, "bytes-byte"):
+        if (al_num_eq(n, 1) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            (head(args) >= 0) and
+            (head(args) <= 255) and
+            (mem > 32)):
+            return [True, bytes_byte(head(args)), fuel, al_wrap((mem - 32))]
+        else:
+            return None
+    elif al_equal(hn, "bytes-u32"):
+        if (al_num_eq(n, 1) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            (head(args) >= 0) and
+            (head(args) <= 4294967295) and
+            (mem > 32)):
+            return [True, bytes_u32(head(args)), fuel, al_wrap((mem - 32))]
+        else:
+            return None
+    elif al_equal(hn, "bytes-concat"):
+        if al_num_eq(n, 1):
+            sc = xa_fev_safe_bcat_scan(head(args), 0, fuel, mem)
+            if (sc is None):
+                return None
+            else:
+                m1 = al_wrap((mem - al_wrap((head(sc) + 32))))
+                if (m1 <= 0):
+                    return None
+                else:
+                    return [True, bytes_concat(head(args)), tail(sc), m1]
         else:
             return None
     elif (al_equal(hn, "sym") or al_equal(hn, "string-to-symbol")):
@@ -1737,7 +1846,7 @@ def xa_fev_bi_str(hn, args, n, fuel, mem):
             a = head(args)
             if stringp(a):
                 return [True, al_len(a), fuel, mem]
-            elif ((not al_equal(hn, "string-length")) and vecp(a)):
+            elif ((not al_equal(hn, "string-length")) and vecp(a) and (not al_truthy(xa_fev_clo_p(a)))):
                 return [True, al_len(a), fuel, mem]
             elif ((not al_equal(hn, "string-length")) and ((a is None) or pairp(a))):
                 pl = xa_fev_plen_lim(a, 0, fuel)
@@ -1795,7 +1904,11 @@ def xa_fev_bi_str(hn, args, n, fuel, mem):
             i = nth(1, args)
             if (stringp(a) and (i >= 0) and (i < al_len(a))):
                 return [True, al_at(a, i), fuel, mem]
-            elif (al_equal(hn, "at") and vecp(a) and (i >= 0) and (i < al_len(a))):
+            elif (al_equal(hn, "at") and
+                vecp(a) and
+                (not al_truthy(xa_fev_clo_p(a))) and
+                (i >= 0) and
+                (i < al_len(a))):
                 return [True, al_vec_ref(a, i), fuel, mem]
             elif (al_equal(hn, "at") and pairp(a)):
                 return xa_fev_safe_nth(i, a, fuel, mem)
@@ -1820,6 +1933,119 @@ def xa_fev_bi_str(hn, args, n, fuel, mem):
             return None
     else:
         return xa_fev_bi_num(hn, args, fuel, mem)
+
+# Fast symbol-keyed dispatch for hot pure builtins in `xa-fev-apply-call`, falling back to string-keyed `xa-fev-apply-bi`.
+def xa_fev_apply_bi_sym(hd, args, fuel, mem):
+    if ((fuel <= 1) or (mem <= 0)):
+        return None
+    elif al_eq(hd, sym("cons")):
+        if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None) and (mem > 32)):
+            return [True, cons(head(args), head(tail(args))), al_wrap((fuel - 3)), al_wrap((mem - 32))]
+        else:
+            return None
+    elif al_eq(hd, sym("car")):
+        if (pairp(args) and (tail(args) is None) and pairp(head(args))):
+            return [True, head(head(args)), al_wrap((fuel - 2)), mem]
+        else:
+            return None
+    elif al_eq(hd, sym("cdr")):
+        if (pairp(args) and (tail(args) is None) and pairp(head(args))):
+            return [True, tail(head(args)), al_wrap((fuel - 2)), mem]
+        else:
+            return None
+    elif (al_eq(hd, sym("null")) or al_eq(hd, sym("not"))):
+        if (pairp(args) and (tail(args) is None)):
+            return [True, al_bool((head(args) is None)), al_wrap((fuel - 2)), mem]
+        else:
+            return None
+    elif al_eq(hd, sym("byte")):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            stringp(head(args)) and
+            al_truthy(xa_fev_fixp(head(tail(args))))):
+            s = head(args)
+            i = head(tail(args))
+            if ((i >= 0) and (i < al_len(s))):
+                return [True, al_at(s, i), al_wrap((fuel - 3)), mem]
+            else:
+                return None
+        else:
+            return None
+    elif (al_eq(hd, sym("=")) or al_eq(hd, sym("fx="))):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            al_truthy(xa_fev_fixp(head(tail(args))))):
+            return [True, al_bool(al_num_eq(head(args), head(tail(args)))), al_wrap((fuel - 3)), mem]
+        else:
+            return None
+    elif (al_eq(hd, sym("<")) or al_eq(hd, sym("fx<"))):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            al_truthy(xa_fev_fixp(head(tail(args))))):
+            return [True, al_bool((head(args) < head(tail(args)))), al_wrap((fuel - 3)), mem]
+        else:
+            return None
+    elif (al_eq(hd, sym(">=")) or al_eq(hd, sym("fx>="))):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            al_truthy(xa_fev_fixp(head(tail(args))))):
+            return [True, al_bool((head(args) >= head(tail(args)))), al_wrap((fuel - 3)), mem]
+        else:
+            return None
+    elif (al_eq(hd, sym("<=")) or al_eq(hd, sym("fx<="))):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            al_truthy(xa_fev_fixp(head(tail(args))))):
+            return [True, al_bool((head(args) <= head(tail(args)))), al_wrap((fuel - 3)), mem]
+        else:
+            return None
+    elif (al_eq(hd, sym("+")) or al_eq(hd, sym("fx+"))):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            al_truthy(xa_fev_fixp(head(tail(args))))):
+            r = (head(args) + head(tail(args)))
+            if al_truthy(xa_fixnum_fits(r)):
+                return [True, r, al_wrap((fuel - 3)), mem]
+            else:
+                return None
+        else:
+            return xa_fev_apply_bi(str(hd), args, fuel, mem)
+    elif (al_eq(hd, sym("-")) or al_eq(hd, sym("fx-"))):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            al_truthy(xa_fev_fixp(head(tail(args))))):
+            r = (head(args) - head(tail(args)))
+            if al_truthy(xa_fixnum_fits(r)):
+                return [True, r, al_wrap((fuel - 3)), mem]
+            else:
+                return None
+        else:
+            return None
+    elif al_eq(hd, sym("bytes-byte")):
+        if (pairp(args) and
+            (tail(args) is None) and
+            al_truthy(xa_fev_fixp(head(args))) and
+            (head(args) >= 0) and
+            (head(args) <= 255) and
+            (mem > 32)):
+            return [True, bytes_byte(head(args)), al_wrap((fuel - 2)), al_wrap((mem - 32))]
+        else:
+            return None
+    else:
+        return xa_fev_apply_bi(str(hd), args, fuel, mem)
 
 # Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 # `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
@@ -1923,7 +2149,7 @@ def xa_fev_apply_bi(hn, args, fuel, mem):
             else:
                 return None
         elif al_equal(hn, "vecp"):
-            if al_num_eq(n, 1):
+            if (al_num_eq(n, 1) and (not al_truthy(xa_fev_clo_p(head(args))))):
                 return [True, vecp(head(args)), f1, mem]
             else:
                 return None
@@ -1931,7 +2157,9 @@ def xa_fev_apply_bi(hn, args, fuel, mem):
             if al_num_eq(n, 2):
                 a = head(args)
                 b = nth(1, args)
-                if al_eq(a, b):
+                if (al_truthy(xa_fev_clo_p(a)) or al_truthy(xa_fev_clo_p(b))):
+                    return None
+                elif al_eq(a, b):
                     return [True, True, f1, mem]
                 elif ((stringp(a) and stringp(b)) or
                     (f64p(a) and f64p(b)) or
@@ -1945,7 +2173,9 @@ def xa_fev_apply_bi(hn, args, fuel, mem):
             else:
                 return None
         elif al_equal(hn, "equal"):
-            if al_num_eq(n, 2):
+            if (al_num_eq(n, 2) and
+                (not al_truthy(xa_fev_clo_p(head(args)))) and
+                (not al_truthy(xa_fev_clo_p(nth(1, args))))):
                 r = xa_fev_safe_equal([cons(head(args), nth(1, args))], f1)
                 if (r is None):
                     return None
@@ -2229,6 +2459,202 @@ def xa_umac_fchk_out_l(stk, args, mid, am, hn, ctx, gm, bud):
             return xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
         else:
             return None
+
+# True when symbol string `s` (length `n`) spells `module`, `import`, `newtype`, or `<alias>/newtype` (case-insensitive).
+# local
+def xa_umac_decl_cand_p(s, n: int) -> bool:
+    if al_num_eq(n, 6):
+        c0 = al_at(s, 0)
+        c1 = al_at(s, 1)
+        if ((al_num_eq(c0, 109) or al_num_eq(c0, 77)) and (al_num_eq(c1, 111) or al_num_eq(c1, 79))):
+            return al_equal(string_downcase(s), "module")
+        elif ((al_num_eq(c0, 105) or al_num_eq(c0, 73)) and (al_num_eq(c1, 109) or al_num_eq(c1, 77))):
+            return al_equal(string_downcase(s), "import")
+        else:
+            return None
+    elif al_num_eq(n, 7):
+        c0 = al_at(s, 0)
+        c1 = al_at(s, 1)
+        return (
+            (al_bool(al_num_eq(c0, 110)) or al_bool(al_num_eq(c0, 78))) and
+            (
+                (al_bool(al_num_eq(c1, 101)) or al_bool(al_num_eq(c1, 69))) and
+                al_equal(string_downcase(s), "newtype")
+            )
+        )
+    elif ((n > 8) and al_num_eq(al_at(s, al_wrap((n - 8))), 47)):
+        c1 = al_at(s, al_wrap((n - 7)))
+        c2 = al_at(s, al_wrap((n - 6)))
+        return (
+            (
+                string_eq_at(string_downcase(s), al_wrap((n - 8)), "/newtype")
+                if (al_num_eq(c2, 101) or al_num_eq(c2, 69))
+                else None
+            )
+            if (al_num_eq(c1, 110) or al_num_eq(c1, 78))
+            else None
+        )
+    else:
+        return None
+
+# Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+# local
+def xa_umac_ps_sym(x, in_q, fl: int) -> int:
+    s = str(x)
+    n = al_len(s)
+    if ((n >= 2) and al_num_eq(al_at(s, 0), 95) and al_num_eq(al_at(s, 1), 95)):
+        fl1 = (fl if al_truthy(in_q) else (fl | 2))
+        if ((n >= 7) and
+            al_num_eq(al_at(s, 4), 95) and
+            al_truthy((
+                lambda c2, c3:
+                    (
+                        (al_bool(al_num_eq(c2, 109)) or al_bool(al_num_eq(c2, 77))) and
+                        (al_bool(al_num_eq(c3, 103)) or al_bool(al_num_eq(c3, 71)))
+                    )
+            )(al_at(s, 2), al_at(s, 3)))):
+            return (fl1 | 32)
+        else:
+            return fl1
+    else:
+        return fl
+
+# Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
+# (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+# `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+# atoms from masking subsequent elements.
+# local
+def xa_umac_ps_walk(x, in_q, is_hd, stk, fl: int) -> int:
+    if pairp(x):
+        hd = head(x)
+        tl = tail(x)
+        if (al_truthy(is_hd) and (not al_truthy(in_q)) and al_eq(hd, sym("quote"))):
+            return xa_umac_ps_walk(tl, True, None, stk, fl)
+        elif pairp(hd):
+            hd0 = head(hd)
+            is_q = (al_bool((not al_truthy(in_q))) and al_eq(hd0, sym("quote")))
+            fl1 = (
+                (
+                    lambda s:
+                        (
+                            lambda n:
+                                (
+                                    lambda fl0:
+                                        ((fl0 | 4) if al_truthy(xa_umac_decl_cand_p(s, n)) else fl0)
+                                )(xa_umac_ps_sym(hd0, None, fl))
+                        )(al_len(s))
+                )(str(hd0))
+                if ((not al_truthy(in_q)) and (not al_truthy(is_q)) and symbolp(hd0) and (not (hd0 is None)))
+                else fl
+            )
+            if al_truthy(is_q):
+                return xa_umac_ps_walk(tail(hd), True, None, (stk if (tl is None) else cons([tl, None, None], stk)), fl1)
+            else:
+                return xa_umac_ps_walk((tail(hd) if ((not al_truthy(in_q)) and symbolp(hd0)) else hd), in_q, al_bool((not ((not al_truthy(in_q)) and symbolp(hd0)))), (stk if (tl is None) else cons([tl, in_q, None], stk)), fl1)
+        elif (symbolp(hd) and (not (hd is None))):
+            fl0 = xa_umac_ps_sym(hd, in_q, fl)
+            fl1 = (
+                (fl0 | 4)
+                if (al_truthy(is_hd) and
+                    (not al_truthy(in_q)) and
+                    al_truthy(xa_umac_decl_cand_p(str(hd), al_len(str(hd)))))
+                else fl0
+            )
+            return xa_umac_ps_walk(tl, in_q, None, stk, fl1)
+        elif vecp(hd):
+            return xa_umac_ps_walk(tl, in_q, None, xa_umac_push_vec_q(hd, 0, al_len(hd), in_q, stk), (fl | 1))
+        elif f64p(hd):
+            return xa_umac_ps_walk(tl, in_q, None, stk, (fl | 1))
+        else:
+            return xa_umac_ps_walk(tl, in_q, None, stk, fl)
+    elif (symbolp(x) and (not (x is None))):
+        fl1 = xa_umac_ps_sym(x, in_q, fl)
+        if (stk is None):
+            return fl1
+        else:
+            it = head(stk)
+            return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
+    elif vecp(x):
+        s1 = xa_umac_push_vec_q(x, 0, al_len(x), in_q, stk)
+        fl1 = (fl | 1)
+        if (s1 is None):
+            return fl1
+        else:
+            it = head(s1)
+            return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(s1), fl1)
+    elif f64p(x):
+        fl1 = (fl | 1)
+        if (stk is None):
+            return fl1
+        else:
+            it = head(stk)
+            return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
+    elif (stk is None):
+        return fl
+    else:
+        it = head(stk)
+        return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl)
+
+# Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+# local
+def xa_umac_push_vec_q(v, i: int, n: int, in_q, stk):
+    if (i >= n):
+        return stk
+    else:
+        return xa_umac_push_vec_q(v, al_wrap((i + 1)), n, in_q, cons([al_at(v, i), in_q, True], stk))
+
+# Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
+# local
+def xa_umac_prescan_top_stk(forms, in_mod, stk, fl: int) -> int:
+    if (not pairp(forms)):
+        fl1 = (fl if (forms is None) else xa_umac_ps_walk(forms, None, True, None, fl))
+        if (stk is None):
+            return fl1
+        else:
+            return xa_umac_prescan_top_stk(head(head(stk)), tail(head(stk)), tail(stk), fl1)
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        if (pairp(f) and symbolp(head(f)) and (not (head(f) is None))):
+            hd = head(f)
+            s = str(hd)
+            n = al_len(s)
+            fl0 = xa_umac_ps_sym(hd, None, fl)
+            if al_eq(hd, sym("quote")):
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), True, None, None, fl0))
+            elif (al_num_eq(n, 6) and
+                al_truthy((lambda c0: (al_bool(al_num_eq(c0, 109)) or al_bool(al_num_eq(c0, 77))))(al_at(s, 0))) and
+                al_equal(string_downcase(s), "module")):
+                fl1 = ((fl0 | 12) if al_truthy(in_mod) else (fl0 | 8))
+                if ((not al_truthy(in_mod)) and pairp(tail(f))):
+                    return xa_umac_prescan_top_stk(tail(tail(f)), True, cons(cons(rem, None), stk), xa_umac_ps_walk(head(tail(f)), None, True, None, fl1))
+                else:
+                    return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
+            elif (al_num_eq(n, 6) and
+                al_truthy((lambda c0: (al_bool(al_num_eq(c0, 105)) or al_bool(al_num_eq(c0, 73))))(al_at(s, 0))) and
+                al_equal(string_downcase(s), "import")):
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, (fl0 | 8)))
+            elif al_truthy(xa_umac_decl_cand_p(s, n)):
+                low = string_downcase(s)
+                fl1 = ((fl0 | 16) if al_truthy(xa_nt_head_any_p(low)) else fl0)
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
+            else:
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl0))
+        else:
+            return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(f, None, True, None, fl))
+
+# Scan one top-level or direct module-body form list `forms` for the fused `xa-expand-user-macros-pm` prescan:
+# bit 1 `vecp`, bit 2 non-quoted `__*`, bit 4 nested decl, bit 8 top `module`/`import`, bit 16 top/mod `newtype`, bit 32 `__mg_*`.
+def xa_umac_prescan_top(forms, in_mod, fl: int) -> int:
+    return xa_umac_prescan_top_stk(forms, in_mod, None, fl)
+
+# Fast post-expansion `xa-nt-desugar-forms` skipping `xa-nt-chk-nested` when no `newtype` candidate appears anywhere.
+def xa_umac_nt_desugar_fast(forms):
+    pf = xa_umac_prescan_top(forms, None, 0)
+    if al_num_eq((pf & 20), 0):
+        return forms
+    else:
+        return xa_nt_desugar_forms(forms)
 
 # Build symbol-keyed `!map` `csym` from candidate map key list `ks` (lowercase symbol -> lowercase name string).
 # !unique: acc: !map, -> !map

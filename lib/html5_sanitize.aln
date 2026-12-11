@@ -321,30 +321,32 @@
         (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "</") (tag-name z (d/nd-tag m n))) 62)
         sb)))
 
-  ;; Walks the subtree below stop from cur, skipping dropped subtrees, until the output passes cap bytes.
-  (def- walk ((sb !strbuf) (z San) (stop i64) (cur i64) (cap i64)) -> !strbuf
-    (if (or (fx< cur 0) (fx> (strbuf-len sb) cap))
-      sb
-      (let* ((m (san-m z))
-             (k (d/nd-kind m cur))
-             (cls (if (fx= k 1) (classify z cur) 1))
-             ((sb1 !strbuf) (if (fx= cls 0) sb (open-node sb z cur cls cap)))
-             (f (d/nd-get m cur first)))
-        (cond
-          ((fx> (strbuf-len sb1) cap) sb1)
-          ((and (fx= k 1) (not (fx= cls 0)) (fx>= f 0) (not (void? m cur)))
-           (walk sb1 z stop f cap))
-          (t (up (if (and (fx= k 1) (fx= cls 1) (not (void? m cur)))
-                   (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb1 "</") (tag-name z (d/nd-tag m cur))) 62)
-                   sb1) z stop cur cap))))))
-
-  ;; Closes finished elements upward until a following sibling exists.
-  (def- up ((sb !strbuf) (z San) (stop i64) (node i64) (cap i64)) -> !strbuf
-    (if (fx> (strbuf-len sb) cap) sb
-      (let* ((m (san-m z)) (nx (d/nd-get m node next)))
-        (if (fx>= nx 0) (walk sb z stop nx cap)
-          (let ((p (d/nd-get m node parent)))
-            (if (or (fx< p 0) (fx= p stop)) sb (up (close-node sb z p) z stop p cap)))))))
+  ;; Walks the subtree below stop from cur in one self-tail-recursive loop, skipping dropped subtrees, until the output
+  ;; passes cap bytes; up? selects ascending to close parents and advance to the next sibling.
+  (def- walk ((sb !strbuf) (z San) (stop i64) (cur i64) (cap i64) (up? bool)) -> !strbuf
+    (cond
+      ((or (fx< cur 0) (fx> (strbuf-len sb) cap)) sb)
+      (up?
+       (let* ((m (san-m z)) (nx (d/nd-get m cur next)))
+         (if (fx>= nx 0)
+           (walk sb z stop nx cap nil)
+           (let ((p (d/nd-get m cur parent)))
+             (if (or (fx< p 0) (fx= p stop)) sb (walk (close-node sb z p) z stop p cap t))))))
+      (t
+       (let* ((m (san-m z))
+              (k (d/nd-kind m cur))
+              (cls (if (fx= k 1) (classify z cur) 1))
+              ((sb1 !strbuf) (if (fx= cls 0) sb (open-node sb z cur cls cap)))
+              (f (d/nd-get m cur first)))
+         (cond
+           ((fx> (strbuf-len sb1) cap) sb1)
+           ((and (fx= k 1) (not (fx= cls 0)) (fx>= f 0) (not (void? m cur)))
+            (walk sb1 z stop f cap nil))
+           (t
+            (walk (if (and (fx= k 1) (fx= cls 1) (not (void? m cur)))
+                    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb1 "</") (tag-name z (d/nd-tag m cur))) 62)
+                    sb1)
+                  z stop cur cap t)))))))
 
   ;; Sanitizes the children of a parsed document or fragment into markup, iterating to a fixpoint when the options
   ;; ask for verification (see html-sanitize-opts).
@@ -363,7 +365,7 @@
            (cap-hi (if (fx< cap 67108848) (fx+ cap 16) 67108864))
            (init-cap (if (fx< est cap-hi) est cap-hi))
            (z (make-san m s strs o bkt cls))
-           ((sb !strbuf) (walk (strbuf-new init-cap) z root (d/nd-get m root first) cap)))
+           ((sb !strbuf) (walk (strbuf-new init-cap) z root (d/nd-get m root first) cap nil)))
       (if (fx> (strbuf-len sb) cap) (res/Err "html5: sanitized output exceeds max-output bytes")
         (res/Ok (strbuf-to-str sb)))))
 

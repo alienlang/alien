@@ -5066,9 +5066,11 @@ function xaBeWasmVShadowOne(f, maxSlots, availBytes, mc) {
         const sp = xaBeWasmSeedParams(fps, eps, 0n, new Map(), new Map());
         const al = xaBeWasmAssignLocals(blks, 0n, nb, head(sp), tail(sp), np, null);
         const ntemp = (
-          (al_truthy(xaBeWasmHasV128LocalP(nth(3n, al))) || al_truthy(xaBeWasmFnHasSdotP(blks, 0n, nb)))
-            ? 16n
-            : 14n
+          (al_truthy(xaBeWasmHasV128LocalP(nth(3n, al))) ||
+            al_truthy(xaBeWasmFnHasSdotP(blks, 0n, nb)) ||
+            al_truthy(xaBeWasmFnHasF64LoadxP(blks, 0n, nb)))
+            ? 21n
+            : 17n
         );
         return xaBeWasmNativeReserve(al_wrap((np + al_wrap((ntemp + xaListLen(nth(3n, al)))))));
       })()

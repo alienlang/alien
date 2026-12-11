@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2578,6 +2578,115 @@ def xa_strict_check_mod(mod):
     else:
         return xa_strict_check_body_loop(tops, st0, "<top-level>")
 
+# Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
+# closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
+def xa_infer_types_mod_chk_subset(mod, chk_names):
+    _cf = xa_check_strict_notc_conflict(mod)
+    strict_p = xa_cmod_strict_types_p(mod)
+    tt0 = xa_cmod_typtbl(mod)
+    hasexp = (strict_p if al_truthy(strict_p) else al_bool((not al_truthy(xa_typ_table_empty_p(tt0)))))
+    st0pre = (None if (tt0 is None) else head(tail(tt0)))
+    untyped_ho = (
+        (
+            (
+                (
+                    al_bool((xa_cmod_sandbox_p(mod) is None)) and
+                    al_bool((xa_sb_has_p(" ?o2_transformed", st0pre) is None))
+                )
+                if al_truthy(xa_sb_has_p(" ?has_ho_strong", st0pre))
+                else None
+            )
+            if (not (st0pre is None))
+            else None
+        )
+        if (hasexp is None)
+        else None
+    )
+    if ((hasexp is None) and
+        (untyped_ho is None) and
+        (xa_cmod_o2_p(mod) is None) and
+        (xa_nte_needed_p(st0pre) is None)):
+        return True
+    else:
+        ft0 = (None if (tt0 is None) else head(tt0))
+        st0 = (None if (tt0 is None) else head(tail(tt0)))
+        names = xa_cmod_xcmfunord(mod)
+        funs = xa_cmod_xcmfuns(mod)
+        synced = xa_typ_sync_fix_loop(names, funs, ft0, xa_cmod_xcmfixparams(mod))
+        ft0s = head(synced)
+        notc = al_bool((not (xa_nth_safe(6, xa_cmod_cflags(mod)) is None)))
+        _sck = (
+            xa_strict_check_mod(mod)
+            if (al_truthy(strict_p) and
+                (notc is None) and
+                ((st0 is None) or (xa_sb_has_p(" ?o2_transformed", st0) is None)))
+            else True
+        )
+        run_gtyp = (
+            (
+                untyped_ho
+                if al_truthy(untyped_ho)
+                else (
+                    (
+                        (al_bool((st0 is None)) or al_bool((xa_sb_has_p(" ?o2_transformed", st0) is None)))
+                        if al_truthy((
+                            strict_p
+                            if al_truthy(strict_p)
+                            else al_or(
+                                xa_sb_has_p(" ?has_gen", st0),
+                                lambda: al_or(xa_sb_has_p(" ?has_ho", st0), lambda: xa_sb_has_p(" ?has_ho_strong", st0))
+                            )
+                        ))
+                        else None
+                    )
+                    if al_truthy(hasexp)
+                    else None
+                )
+            )
+            if (notc is None)
+            else None
+        )
+        ut0 = xa_cmod_utbl(mod)
+        msets = ({} if al_truthy(notc) else ((
+            lambda sfns:
+                ({} if (sfns is None) else xa_typ_build_msets(sfns, funs, {}))
+        )(xa_sb_get_val(" ?setq_fns", ut0)) if ((not (ut0 is None)) and al_truthy(xa_sb_has_p(" ?saw_setq_scan", ut0))) else xa_typ_build_msets(names, funs, {})))
+        ft1 = (ft0s if al_truthy(notc) else xa_typ_infer_round(names, funs, ft0s, st0, msets))
+        ft2 = (
+            ft1
+            if (al_truthy(notc) or al_eq(ft1, ft0s))
+            else xa_typ_infer_round(names, funs, ft1, st0, msets)
+        )
+        ftc0 = (
+            ft2
+            if (al_truthy(notc) or al_eq(ft0s, ft0))
+            else (
+                lambda fc1:
+                    (fc1 if al_eq(fc1, ft0) else xa_typ_infer_round(names, funs, fc1, st0, msets))
+            )(xa_typ_infer_round(names, funs, ft0, st0, msets))
+        )
+        ftc = (ft2 if al_truthy(notc) else xa_xif_merge_extft(ftc0, st0))
+        stg0 = (
+            (
+                lambda s1:
+                    (xa_sb_put(" ?strict_tc", True, s1) if al_truthy(strict_p) else s1)
+            )(xa_sb_put(" ?xfglobs", xa_cmod_xcmglobs(mod), st0))
+            if al_truthy(run_gtyp)
+            else st0
+        )
+        if (al_truthy(hasexp) and (notc is None)):
+            if al_truthy(xa_typ_chk_defuns_par(chk_names, funs, ftc, st0, msets, xa_cmod_sandbox_p(mod))):
+                if al_truthy(run_gtyp):
+                    return xa_gtyp_check_mod_lim_sub(names, chk_names, funs, None, ftc, stg0, msets, xa_gtyp_work_lim(mod))
+                else:
+                    return True
+            else:
+                return None
+        elif al_truthy(run_gtyp):
+            return xa_gtyp_check_mod_lim_sub(names, chk_names, funs, None, ftc, stg0, msets, xa_gtyp_work_lim(mod))
+        else:
+            return True
+
 # Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 # enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 def xa_infer_types_mod_opts(mod, do_chk, do_f64abi):
@@ -2778,4 +2887,62 @@ def xa_xif_merge_extft(ft, st):
         return ft
     else:
         return xa_xif_merge_extft_loop(tail(h), ft)
+
+# Runs postorder return inference and bottom-flag discovery across `names`, then body-checks `chk-names` (subset or all).
+def xa_gtyp_check_mod_lim_sub(names, chk_names, funs, tops, ft2, st0, msets, wlim):
+    has_gen = xa_sb_has_p(" ?has_gen", st0)
+    st1 = ({} if (st0 is None) else st0)
+    keys = map_keys(st1)
+    ix = xa_gtyp_index_all(keys, st1, {}, {}, {}, None, None)
+    gidx0 = nth(0, ix)
+    tpidx0 = nth(1, ix)
+    efidx0 = nth(2, ix)
+    has_ustd = nth(3, ix)
+    has_sd = nth(4, ix)
+    gidx = (gidx0 if (al_truthy(has_gen) and (al_len(gidx0) > 0)) else None)
+    tpidx = (tpidx0 if (al_truthy(has_gen) and (al_len(tpidx0) > 0)) else None)
+    efidx = (efidx0 if (al_truthy(has_gen) and (al_len(efidx0) > 0)) else None)
+    alltp = (None if (gidx is None) else xa_sb_get_val(" ?all_tparams", st1))
+    midx = (
+        None
+        if (gidx is None)
+        else xa_gtyp_build_mono(map_keys(gidx), gidx, tpidx, efidx, alltp, st1, {})
+    )
+    fnidx = (None if (ft2 is None) else xa_gtyp_build_ft2_norm(map_keys(ft2), ft2, gidx, has_gen, st1, {}))
+    st0a = map_put(map_put(map_put(map_put(map_put(map_put(map_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd)
+    st0b = (
+        xa_gtyp_with_fn_noms(
+            keys,
+            xa_gtyp_with_pid_noms(
+                keys,
+                xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+            )
+        )
+        if al_truthy(has_gen)
+        else st0a
+    )
+    evtbl = (xa_gtyp_effvar_tbl(keys, st0b) if al_truthy(has_gen) else None)
+    st0_2 = (st0b if (evtbl is None) else map_put(st0b, " ?effcov", evtbl))
+    eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, None)
+    c1 = (xa_gtyp_flag_cands(names, funs, st0_2, None, True, None) if al_truthy(has_gen) else None)
+    f1 = (
+        cons(None, 1)
+        if (c1 is None)
+        else xa_gtyp_flags_fix(c1, funs, ft2, st0_2, msets, xa_gtyp_flags_seed(c1, None), 0, wlim, 1)
+    )
+    r3 = (
+        f1
+        if (eligible is None)
+        else xa_gtyp_infer_mod(names, eligible, funs, ft2, st0_2, has_gen, msets, wlim, f1)
+    )
+    gr3 = head(r3)
+    w3 = xa_gtyp_chk_defuns(chk_names, funs, ft2, st0_2, has_gen, msets, gr3, wlim, tail(r3))
+    if (tops is None):
+        return True
+    else:
+        tmset = xa_typ_scan_mset_loop(tops, None)
+        tstate = xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, None, None, wlim)
+        tdyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), tstate, xa_gtyp_with_fn("<top>", xa_gtyp_init_dyn(st0_2, wlim, w3)))
+        _dr = xa_gtyp_eff_tp_drain(tstate, tdyn)
+        return True
 

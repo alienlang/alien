@@ -1154,6 +1154,7 @@ func xavA64CspRtNogcNames() []any {
 		"rt_b_map_has",
 		"rt_b_map_get",
 		"rt_f64_unbox",
+		"rt_f64_from_i64_u",
 		"rt_crc32c_hw",
 		"rt_b_fx_sub_v",
 		"rt_b_f64_vecp",

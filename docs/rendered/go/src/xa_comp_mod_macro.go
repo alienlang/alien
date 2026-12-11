@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 21 effectful]
 // effects: xa-jit-call=2
 package alien
 
@@ -2569,31 +2569,24 @@ func xaUmacMaskAddByte(c any, m0 any, m1 any, m2 any, hi any) any {
 	}
 }
 
-// Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros.
+// Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
 // local
 func xaUmacBuildRmeta(ready any, rset any, m0 any, m1 any, m2 any, hi any) any {
-	if (ready == nil) {
-		return []any{rset, m0, m1, m2, hi}
-	} else {
-		mn := stringDowncase(alStr(nth(1, alHead(ready))))
-		c := func() any { if (alLen(mn) > 0) { return alAt(mn, 0) }; return 0 }()
-		v1 := xaUmacMaskAddByte(c, m0, m1, m2, hi)
-		v2 := func() any { if ((c >= 97) && (c <= 122)) { return xaUmacMaskAddByte(alWrap((c - 32)), alAt(v1, 0), alAt(v1, 1), alAt(v1, 2), alAt(v1, 3)) }; return v1 }()
-		return xaUmacBuildRmeta(alTail(ready), rset, alAt(v2, 0), alAt(v2, 1), alAt(v2, 2), alAt(v2, 3))
-	}
+	return xaUmacBuildRmetaEx(ready, rset, m0, m1, m2, hi, 0, 0, 0, 0, nil)
 }
 
-// Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
-// without allocating `string-downcase` or hashing into `rset`.
+// Test whether symbol `s` could match `rmeta`, rejecting non-matching length, first byte, or last byte without hashing `rset`.
 // local
 func xaUmacSymInRmetaP(s any, rmeta any) any {
 	raw := alStr(s)
 	n := alLen(raw)
 	if (n == 0) {
 		return xaSbHasP("", alAt(rmeta, 0))
+	} else if ((alAt(rmeta, 5) & alWrap(alShl(1, func() any { if (n < 60) { return n }; return 60 }()))) == 0) {
+		return nil
 	} else {
 		c := alAt(raw, 0)
-		cand := func() any {
+		cand1 := func() any {
 			if (c < 60) {
 				return (!((alAt(rmeta, 1) & alWrap(alShl(1, c))) == 0))
 			} else if (c < 120) {
@@ -2604,16 +2597,32 @@ func xaUmacSymInRmetaP(s any, rmeta any) any {
 				return alAt(rmeta, 4)
 			}
 		}()
-		if alTruthy(cand) {
-			rset := alAt(rmeta, 0)
-			return alOr(
-				xaSbHasP(raw, rset),
-				func() any {
-					return alAnd(xaStrHasUpperP(raw, 0, n), func() any { return xaSbHasP(stringDowncase(raw), rset) })
-				},
-			)
-		} else {
+		if (!alTruthy(cand1)) {
 			return nil
+		} else {
+			lc := alAt(raw, alWrap((n - 1)))
+			cand2 := func() any {
+				if (lc < 60) {
+					return (!((alAt(rmeta, 6) & alWrap(alShl(1, lc))) == 0))
+				} else if (lc < 120) {
+					return (!((alAt(rmeta, 7) & alWrap(alShl(1, alWrap((lc - 60))))) == 0))
+				} else if (lc < 128) {
+					return (!((alAt(rmeta, 8) & alWrap(alShl(1, alWrap((lc - 120))))) == 0))
+				} else {
+					return alAt(rmeta, 9)
+				}
+			}()
+			if alTruthy(cand2) {
+				rset := alAt(rmeta, 0)
+				return alOr(
+					xaSbHasP(raw, rset),
+					func() any {
+						return alAnd(xaStrHasUpperP(raw, 0, n), func() any { return xaSbHasP(stringDowncase(raw), rset) })
+					},
+				)
+			} else {
+				return nil
+			}
 		}
 	}
 }
@@ -3082,25 +3091,31 @@ func xaUmacChkPrognDefmacroLoop(stk any) any {
 	}
 }
 
-// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-// builds; returns `(hasm mforms start-id imp-unqual)`.
-func xaUmacPrepOpts(forms0 any, allowStash any, ifm any) any {
-	forms := xaNormVecLits(forms0)
-	_chk := xaCheckNoInternalSymsOnlyOpts(forms, allowStash)
+// Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes.
+// local
+func xaUmacPrepOptsPf(forms0 any, allowStash any, ifm any, pf int64) any {
+	forms := func() any { if ((pf >= 0) && ((pf & 1) == 0)) { return forms0 }; return xaNormVecLits(forms0) }()
+	_chk := func() any { if ((pf >= 0) && ((pf & 2) == 0)) { return true }; return xaCheckNoInternalSymsOnlyOpts(forms, allowStash) }()
 	_chkx := xaUmacChkNoXamDefs(forms)
-	_nchk := xaModChkNestedModimp(forms)
-	hasm := xaModHasFormsP(forms)
+	_nchk := func() any { if ((pf >= 0) && ((pf & 4) == 0)) { return true }; return xaModChkNestedModimp(forms) }()
+	hasm := func() any { if ((pf >= 0) && ((pf & 8) == 0)) { return nil }; return xaModHasFormsP(forms) }()
 	mres := func() any { if alTruthy(hasm) { return xaExpandModulesIfExt(forms, ifm) }; return alCons(forms, nil) }()
 	mforms := alHead(mres)
 	impUnqual := alTail(mres)
 	_pchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(mforms) }; return nil }()
 	_clash := xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, nil))
 	_tmc := xaTrChkMacroCollide(mforms, ifm)
-	maxMg := xaUmacMaxMgLoop([]any{mforms}, -1)
+	maxMg := func() any { if ((!alTruthy(hasm)) && (pf >= 0) && ((pf & 32) == 0)) { return -1 }; return xaUmacMaxMgLoop([]any{mforms}, -1) }()
 	startId := func() any { if (maxMg < 0) { return 1 }; return (maxMg + 1) }()
 	scope := func() any { if alTruthy(hasm) { return xaModScopeBindMap(forms, ifm) }; return nil }()
 	return []any{hasm, mforms, startId, impUnqual, scope, (maxMg < 0)}
+}
+
+// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+// builds; returns `(hasm mforms start-id imp-unqual)`.
+func xaUmacPrepOpts(forms0 any, allowStash any, ifm any) any {
+	return xaUmacPrepOptsPf(forms0, allowStash, ifm, -1)
 }
 
 // Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
@@ -3446,7 +3461,7 @@ func xaUmacFwInvoke(hn any, args any, lex any, ctx any, st any) any {
 		(!(alTruthy(xaUmacFwArgOkP([]any{alCons(args, 0)}, 16384, 256))))) {
 		return nil
 	} else {
-		cmem := func() any { if (wmem < 4194304) { return wmem }; return 4194304 }()
+		cmem := func() any { if (wmem < 16777216) { return wmem }; return 16777216 }()
 		ev := xaFevCallMacro(hn, args, mid, alAt(ctx, 0), fuel, cmem)
 		if (ev == nil) {
 			return nil
@@ -4398,7 +4413,7 @@ func xaUmacFastExecWave(ready any, helpers any, work any, forms any, startId any
 				rmeta,
 			}
 			gm0 := func() any { if (!(prevGm == nil)) { return prevGm }; return xaUmacFwIdsPut(xaUmacMgUniqLoop([]any{forms}, nil, nil), xaUmacFwMgc(work, nil, map[any]any{})) }()
-			st0 := []any{startId, 0, gm0, wcap, 16777216}
+			st0 := []any{startId, 0, gm0, wcap, 33554432}
 			res := xaUmacFwWorkLoop(work, nil, ctx, st0)
 			if (res == nil) {
 				return nil
@@ -4833,11 +4848,11 @@ func xaModLocalizeGenPrivs(forms any, pm any) any {
 	return xaModLocalizePrivDefs(forms, pm, nil)
 }
 
-// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+// Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection.
 // local
 // !caps: !jit
-func xaExpandUserMacrosSafeBody(forms0 any, allowStash any, ifm any) any {
-	pr := xaUmacPrepOpts(forms0, allowStash, ifm)
+func xaExpandUserMacrosSafeBodyPf(forms0 any, allowStash any, ifm any, pf int64) any {
+	pr := xaUmacPrepOptsPf(forms0, allowStash, ifm, pf)
 	hasm := nth(0, pr)
 	mforms := nth(1, pr)
 	startId := nth(2, pr)
@@ -4867,6 +4882,13 @@ func xaExpandUserMacrosSafeBody(forms0 any, allowStash any, ifm any) any {
 		out := xaUmacPruneDeadHelpers(out1, hset)
 		return alCons(true, alCons(out, xaUmacOutPrivmap(hasm, out0)))
 	}
+}
+
+// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+// local
+// !caps: !jit
+func xaExpandUserMacrosSafeBody(forms0 any, allowStash any, ifm any) any {
+	return xaExpandUserMacrosSafeBodyPf(forms0, allowStash, ifm, -1)
 }
 
 // Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
@@ -4981,14 +5003,17 @@ func xaExpandUserMacrosOpts(forms0 any, allowStash any) any {
 // returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 // !caps: !jit
 func xaExpandUserMacrosPm(forms0 any, allowStash any, ifm any) any {
-	forms1 := xaNtDesugarForms(forms0)
+	pf0 := xaUmacPrescanTop(forms0, nil, 0)
+	ntClean := ((pf0 & 20) == 0)
+	forms1 := func() any { if alTruthy(ntClean) { return forms0 }; return xaNtDesugarForms(forms0) }()
+	pf := func() any { if alEq(forms1, forms0) { return pf0 }; return -1 }()
 	spm := nil
 	if (xaUmacScanMfTop(forms1, nil, nil) == nil) {
 		return alCons(forms1, spm)
 	} else {
-		r := xaExpandUserMacrosSafeBody(forms1, allowStash, ifm)
+		r := xaExpandUserMacrosSafeBodyPf(forms1, allowStash, ifm, pf)
 		if alTruthy(alHead(r)) {
-			return alCons(xaNtDesugarForms(alHead(alTail(r))), func() any { if (alTail(alTail(r)) == nil) { return spm }; return alTail(alTail(r)) }())
+			return alCons(xaUmacNtDesugarFast(alHead(alTail(r))), func() any { if (alTail(alTail(r)) == nil) { return spm }; return alTail(alTail(r)) }())
 		} else {
 			panic(alCat("Macro expansion error: ", alTail(r)))
 		}
@@ -5281,6 +5306,37 @@ func xaFmtSrcProgLoop(forms any, acc any, lp any, rp any) any {
 		} else {
 			return xaFmtSrcProgLoop(nxt, alCons("\n\n", alCons(fstr, acc)), lp, rp)
 		}
+	}
+}
+
+// Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
+// local
+func xaUmacBuildRmetaEx(ready any, rset any, m0 any, m1 any, m2 any, hi any, lmask any, lm0 any, lm1 any, lm2 any, lhi any) any {
+	if (ready == nil) {
+		return []any{rset, m0, m1, m2, hi, lmask, lm0, lm1, lm2, lhi}
+	} else {
+		mn := stringDowncase(alStr(nth(1, alHead(ready))))
+		n := alLen(mn)
+		c := func() any { if (n > 0) { return alAt(mn, 0) }; return 0 }()
+		lc := func() any { if (n > 0) { return alAt(mn, alWrap((n - 1))) }; return 0 }()
+		nlm := (lmask | alWrap(alShl(1, func() any { if (n < 60) { return n }; return 60 }())))
+		v1 := xaUmacMaskAddByte(c, m0, m1, m2, hi)
+		v2 := func() any { if ((c >= 97) && (c <= 122)) { return xaUmacMaskAddByte(alWrap((c - 32)), alAt(v1, 0), alAt(v1, 1), alAt(v1, 2), alAt(v1, 3)) }; return v1 }()
+		lv1 := xaUmacMaskAddByte(lc, lm0, lm1, lm2, lhi)
+		lv2 := func() any { if ((lc >= 97) && (lc <= 122)) { return xaUmacMaskAddByte(alWrap((lc - 32)), alAt(lv1, 0), alAt(lv1, 1), alAt(lv1, 2), alAt(lv1, 3)) }; return lv1 }()
+		return xaUmacBuildRmetaEx(
+			alTail(ready),
+			rset,
+			alAt(v2, 0),
+			alAt(v2, 1),
+			alAt(v2, 2),
+			alAt(v2, 3),
+			nlm,
+			alAt(lv2, 0),
+			alAt(lv2, 1),
+			alAt(lv2, 2),
+			alAt(lv2, 3),
+		)
 	}
 }
 

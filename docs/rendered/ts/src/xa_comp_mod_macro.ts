@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 221 fns, 0 structs | 20 effectful]
+// [Alien pure view (ts) | 224 fns, 0 structs | 21 effectful]
 // effects: xa-jit-call=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2763,45 +2763,38 @@ function xaUmacMaskAddByte(c: unknown, m0: unknown, m1: unknown, m2: unknown, hi
   }
 }
 
-/** Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros. */
+/** Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros. */
 // local
 function xaUmacBuildRmeta(ready: unknown, rset: unknown, m0: unknown, m1: unknown, m2: unknown, hi: unknown): unknown {
-  if ((ready === null)) {
-    return [rset, m0, m1, m2, hi];
-  } else {
-    const mn = stringDowncase(al_str(nth(1n, head(ready))));
-    const c = ((al_len(mn) > 0n) ? al_at(mn, 0n) : 0n);
-    const v1 = xaUmacMaskAddByte(c, m0, m1, m2, hi);
-    const v2 = (
-      ((c >= 97n) && (c <= 122n))
-        ? xaUmacMaskAddByte(al_wrap((c - 32n)), al_at(v1, 0n), al_at(v1, 1n), al_at(v1, 2n), al_at(v1, 3n))
-        : v1
-    );
-    return xaUmacBuildRmeta(tail(ready), rset, al_at(v2, 0n), al_at(v2, 1n), al_at(v2, 2n), al_at(v2, 3n));
-  }
+  return xaUmacBuildRmetaEx(ready, rset, m0, m1, m2, hi, 0n, 0n, 0n, 0n, null);
 }
 
-/**
- * Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
- * without allocating `string-downcase` or hashing into `rset`.
- */
+/** Test whether symbol `s` could match `rmeta`, rejecting non-matching length, first byte, or last byte without hashing `rset`. */
 // local
 function xaUmacSymInRmetaP(s: unknown, rmeta: unknown): unknown {
   const raw = al_str(s);
   const n = al_len(raw);
   if ((n === 0n)) {
     return xaSbHasP("", al_at(rmeta, 0n));
+  } else if (((al_at(rmeta, 5n) & al_wrap((1n << (((n < 60n) ? n : 60n) & 63n)))) === 0n)) {
+    return null;
   } else {
     const c = al_at(raw, 0n);
-    const cand = ((c < 60n) ? al_bool((!((al_at(rmeta, 1n) & al_wrap((1n << (c & 63n)))) === 0n))) : ((c < 120n) ? al_bool((!((al_at(rmeta, 2n) & al_wrap((1n << (al_wrap((c - 60n)) & 63n)))) === 0n))) : ((c < 128n) ? al_bool((!((al_at(rmeta, 3n) & al_wrap((1n << (al_wrap((c - 120n)) & 63n)))) === 0n))) : al_at(rmeta, 4n))));
-    if (al_truthy(cand)) {
-      const rset = al_at(rmeta, 0n);
-      return al_or(
-        xaSbHasP(raw, rset),
-        () => (al_truthy(xaStrHasUpperP(raw, 0n, n)) ? xaSbHasP(stringDowncase(raw), rset) : null)
-      );
-    } else {
+    const cand1 = ((c < 60n) ? al_bool((!((al_at(rmeta, 1n) & al_wrap((1n << (c & 63n)))) === 0n))) : ((c < 120n) ? al_bool((!((al_at(rmeta, 2n) & al_wrap((1n << (al_wrap((c - 60n)) & 63n)))) === 0n))) : ((c < 128n) ? al_bool((!((al_at(rmeta, 3n) & al_wrap((1n << (al_wrap((c - 120n)) & 63n)))) === 0n))) : al_at(rmeta, 4n))));
+    if ((!al_truthy(cand1))) {
       return null;
+    } else {
+      const lc = al_at(raw, al_wrap((n - 1n)));
+      const cand2 = ((lc < 60n) ? al_bool((!((al_at(rmeta, 6n) & al_wrap((1n << (lc & 63n)))) === 0n))) : ((lc < 120n) ? al_bool((!((al_at(rmeta, 7n) & al_wrap((1n << (al_wrap((lc - 60n)) & 63n)))) === 0n))) : ((lc < 128n) ? al_bool((!((al_at(rmeta, 8n) & al_wrap((1n << (al_wrap((lc - 120n)) & 63n)))) === 0n))) : al_at(rmeta, 9n))));
+      if (al_truthy(cand2)) {
+        const rset = al_at(rmeta, 0n);
+        return al_or(
+          xaSbHasP(raw, rset),
+          () => (al_truthy(xaStrHasUpperP(raw, 0n, n)) ? xaSbHasP(stringDowncase(raw), rset) : null)
+        );
+      } else {
+        return null;
+      }
     }
   }
 }
@@ -3253,27 +3246,37 @@ export function xaUmacChkPrognDefmacroLoop(stk: unknown): unknown {
   }
 }
 
-/**
- * Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
- * check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
- * builds; returns `(hasm mforms start-id imp-unqual)`.
- */
-export function xaUmacPrepOpts(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
-  const forms = xaNormVecLits(forms0);
-  const _chk = xaCheckNoInternalSymsOnlyOpts(forms, allowStash);
+/** Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes. */
+// local
+function xaUmacPrepOptsPf(forms0: unknown, allowStash: unknown, ifm: unknown, pf: bigint): unknown {
+  const forms = (((pf >= 0n) && ((pf & 1n) === 0n)) ? forms0 : xaNormVecLits(forms0));
+  const _chk = (((pf >= 0n) && ((pf & 2n) === 0n)) ? true : xaCheckNoInternalSymsOnlyOpts(forms, allowStash));
   const _chkx = xaUmacChkNoXamDefs(forms);
-  const _nchk = xaModChkNestedModimp(forms);
-  const hasm = xaModHasFormsP(forms);
+  const _nchk = (((pf >= 0n) && ((pf & 4n) === 0n)) ? true : xaModChkNestedModimp(forms));
+  const hasm = (((pf >= 0n) && ((pf & 8n) === 0n)) ? null : xaModHasFormsP(forms));
   const mres = (al_truthy(hasm) ? xaExpandModulesIfExt(forms, ifm) : cons(forms, null));
   const mforms = head(mres);
   const impUnqual = tail(mres);
   const _pchk = (al_truthy(hasm) ? xaModEnforcePrivs(mforms) : null);
   const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
   const _tmc = xaTrChkMacroCollide(mforms, ifm);
-  const maxMg = xaUmacMaxMgLoop([mforms], -1n);
+  const maxMg = (
+    ((!al_truthy(hasm)) && (pf >= 0n) && ((pf & 32n) === 0n))
+      ? -1n
+      : xaUmacMaxMgLoop([mforms], -1n)
+  );
   const startId = ((maxMg < 0n) ? 1n : (maxMg + 1n));
   const scope = (al_truthy(hasm) ? xaModScopeBindMap(forms, ifm) : null);
   return [hasm, mforms, startId, impUnqual, scope, al_bool((maxMg < 0n))];
+}
+
+/**
+ * Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+ * check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+ * builds; returns `(hasm mforms start-id imp-unqual)`.
+ */
+export function xaUmacPrepOpts(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
+  return xaUmacPrepOptsPf(forms0, allowStash, ifm, -1n);
 }
 
 /** Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes). */
@@ -3617,7 +3620,7 @@ function xaUmacFwInvoke(hn: unknown, args: unknown, lex: unknown, ctx: unknown, 
     (!(al_truthy(xaUmacFwArgOkP([cons(args, 0n)], 16384n, 256n)))))) {
     return null;
   } else {
-    const cmem = ((wmem < 4194304n) ? wmem : 4194304n);
+    const cmem = ((wmem < 16777216n) ? wmem : 16777216n);
     const ev = xaFevCallMacro(hn, args, mid, al_at(ctx, 0n), fuel, cmem);
     if ((ev === null)) {
       return null;
@@ -4368,7 +4371,7 @@ function xaUmacFastExecWave(ready: unknown, helpers: unknown, work: unknown, for
           ? prevGm
           : xaUmacFwIdsPut(xaUmacMgUniqLoop([forms], null, null), xaUmacFwMgc(work, null, new Map()))
       );
-      const st0 = [startId, 0n, gm0, wcap, 16777216n];
+      const st0 = [startId, 0n, gm0, wcap, 33554432n];
       const res = xaUmacFwWorkLoop(work, null, ctx, st0);
       if ((res === null)) {
         return null;
@@ -4731,11 +4734,11 @@ export function xaModLocalizeGenPrivs(forms: unknown, pm: unknown): unknown {
   return xaModLocalizePrivDefs(forms, pm, null);
 }
 
-/** Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present. */
+/** Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection. */
 // local
 /** @caps !jit */
-function xaExpandUserMacrosSafeBody(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
-  const pr = xaUmacPrepOpts(forms0, allowStash, ifm);
+function xaExpandUserMacrosSafeBodyPf(forms0: unknown, allowStash: unknown, ifm: unknown, pf: bigint): unknown {
+  const pr = xaUmacPrepOptsPf(forms0, allowStash, ifm, pf);
   const hasm = nth(0n, pr);
   const mforms = nth(1n, pr);
   const startId = nth(2n, pr);
@@ -4754,6 +4757,13 @@ function xaExpandUserMacrosSafeBody(forms0: unknown, allowStash: unknown, ifm: u
     const out = xaUmacPruneDeadHelpers(out1, hset);
     return cons(true, cons(out, xaUmacOutPrivmap(hasm, out0)));
   }
+}
+
+/** Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present. */
+// local
+/** @caps !jit */
+function xaExpandUserMacrosSafeBody(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
+  return xaExpandUserMacrosSafeBodyPf(forms0, allowStash, ifm, -1n);
 }
 
 /**
@@ -4874,14 +4884,17 @@ export function xaExpandUserMacrosOpts(forms0: unknown, allowStash: unknown): un
  */
 /** @caps !jit */
 export function xaExpandUserMacrosPm(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
-  const forms1 = xaNtDesugarForms(forms0);
+  const pf0 = xaUmacPrescanTop(forms0, null, 0n);
+  const ntClean = al_bool(((pf0 & 20n) === 0n));
+  const forms1 = (al_truthy(ntClean) ? forms0 : xaNtDesugarForms(forms0));
+  const pf = (al_eq(forms1, forms0) ? pf0 : -1n);
   const spm = null;
   if ((xaUmacScanMfTop(forms1, null, null) === null)) {
     return cons(forms1, spm);
   } else {
-    const r = xaExpandUserMacrosSafeBody(forms1, allowStash, ifm);
+    const r = xaExpandUserMacrosSafeBodyPf(forms1, allowStash, ifm, pf);
     if (al_truthy(head(r))) {
-      return cons(xaNtDesugarForms(head(tail(r))), ((tail(tail(r)) === null) ? spm : tail(tail(r))));
+      return cons(xaUmacNtDesugarFast(head(tail(r))), ((tail(tail(r)) === null) ? spm : tail(tail(r))));
     } else {
       throw new Error(("Macro expansion error: " + tail(r)));
     }
@@ -5167,6 +5180,33 @@ export function xaFmtSrcProgLoop(forms: unknown, acc: unknown, lp: unknown, rp: 
     } else {
       return xaFmtSrcProgLoop(nxt, cons("\n\n", cons(fstr, acc)), lp, rp);
     }
+  }
+}
+
+/** Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros. */
+// local
+function xaUmacBuildRmetaEx(ready: unknown, rset: unknown, m0: unknown, m1: unknown, m2: unknown, hi: unknown, lmask: unknown, lm0: unknown, lm1: unknown, lm2: unknown, lhi: unknown): unknown {
+  if ((ready === null)) {
+    return [rset, m0, m1, m2, hi, lmask, lm0, lm1, lm2, lhi];
+  } else {
+    const mn = stringDowncase(al_str(nth(1n, head(ready))));
+    const n = al_len(mn);
+    const c = ((n > 0n) ? al_at(mn, 0n) : 0n);
+    const lc = ((n > 0n) ? al_at(mn, al_wrap((n - 1n))) : 0n);
+    const nlm = (lmask | al_wrap((1n << (((n < 60n) ? n : 60n) & 63n))));
+    const v1 = xaUmacMaskAddByte(c, m0, m1, m2, hi);
+    const v2 = (
+      ((c >= 97n) && (c <= 122n))
+        ? xaUmacMaskAddByte(al_wrap((c - 32n)), al_at(v1, 0n), al_at(v1, 1n), al_at(v1, 2n), al_at(v1, 3n))
+        : v1
+    );
+    const lv1 = xaUmacMaskAddByte(lc, lm0, lm1, lm2, lhi);
+    const lv2 = (
+      ((lc >= 97n) && (lc <= 122n))
+        ? xaUmacMaskAddByte(al_wrap((lc - 32n)), al_at(lv1, 0n), al_at(lv1, 1n), al_at(lv1, 2n), al_at(lv1, 3n))
+        : lv1
+    );
+    return xaUmacBuildRmetaEx(tail(ready), rset, al_at(v2, 0n), al_at(v2, 1n), al_at(v2, 2n), al_at(v2, 3n), nlm, al_at(lv2, 0n), al_at(lv2, 1n), al_at(lv2, 2n), al_at(lv2, 3n));
   }
 }
 

@@ -994,7 +994,11 @@ private func xaAcrReactorTcpTableRoutines() -> Any? {
                                     ["ret", [nil]]
                                 ]
                             ],
-                            ["call", "rt_acr_madvise", "tbl", 67108864, 15],
+                            [
+                                "impl",
+                                ["linux-kernel", ["call", "rt_acr_madvise", "tbl", 67108864, 15]],
+                                ["portable", ["progn"]]
+                            ],
                             [
                                 "impl",
                                 ["apple", ["progn"]],

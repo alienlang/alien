@@ -250,16 +250,12 @@ export function xaAirRtAddTrampLbls(m: unknown): unknown {
   return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_54);
 }
 
-/** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
+/** True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked). */
 export function xaAirRtTargetX64SysvP(target: unknown): unknown {
+  const ch = xaAirRtTargetChain(target);
   return (
-    stringp(target)
-      ? (
-        al_truthy(stringEqAt(target, 0n, "x86-64"))
-          ? al_bool((!al_truthy(xaAirRtTargetWindowsP(target))))
-          : null
-      )
-      : null
+    al_bool((!(xaAirRtInListP("x86-64", ch) === null))) &&
+    al_bool((xaAirRtInListP("windows", ch) === null))
   );
 }
 
@@ -2266,6 +2262,8 @@ function xaAirRtNoFltElfAlts(): unknown {
     cons("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
     cons("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
     cons("rt_b_f64", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64_i64", "rt_lib_stop_threads_nopar"),
+    cons("rt_f64_from_i64_u", "rt_lib_stop_threads_nopar"),
     cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
     cons("rt_f64_box", "rt_lib_stop_threads_nopar"),
     cons("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),

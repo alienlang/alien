@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -194,13 +194,18 @@ def xa_cmod_xcmpure(item):
 def xa_cmod_xcmo2(item):
     return al_at(tail(tail(tail(item))), 21)
 
-# Reports whether `-O2` optimization mode is enabled, handling both bare boolean and tuple `xcmo2` forms.
+# Reports whether `-O2` optimization mode is enabled, handling both bare boolean, `'size` (`-Os`), and tuple `xcmo2` forms.
 def xa_cmod_o2_p(mod):
     o2 = xa_cmod_xcmo2(mod)
     if pairp(o2):
         return head(o2)
     else:
         return al_bool((not (o2 is None)))
+
+# Reports whether `-Os` size-aware optimization mode (`'size`) is enabled on `mod`.
+def xa_cmod_opt_size_p(mod):
+    o2 = xa_cmod_xcmo2(mod)
+    return al_eq((head(o2) if pairp(o2) else o2), sym("size"))
 
 # Extracts the FBIP linear-ownership table from slot 1 of the module's `xcmo2` tuple.
 def xa_cmod_lintbl(mod):

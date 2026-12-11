@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 71 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 71 effectful]
 // effects: sys-exec=6
 package alien
 
@@ -4082,6 +4082,99 @@ func xacMacroModuleOutputP(out string, name string) bool {
 		}()))
 }
 
+// Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form.
+// local
+func xacMpmSplitHdrs(xs any, hdrs []any) struct{ Head []any; Tail any } {
+	if (pairp(xs) &&
+		pairp(alHead(xs)) &&
+		symbolp(alHead(alHead(xs))) &&
+		alTruthy(func() any {
+			h := stringDowncase(alStr(alHead(alHead(xs))))
+			return (alEqual(h, "import") || alEqual(h, "export"))
+		}())) {
+		return xacMpmSplitHdrs(alTail(xs), alCons(alHead(xs), hdrs))
+	} else {
+		return struct{ Head []any; Tail any }{Head: reverse(hdrs), Tail: xs}
+	}
+}
+
+// Collect lowercase names of top-level `(defmacro <name> ...)` forms in a module body.
+// local
+func xacMpmCollectMacs(body any, acc XacStrset) XacStrset {
+	if (!pairp(body)) {
+		return acc
+	} else {
+		f := alHead(body)
+		return xacMpmCollectMacs(
+			alTail(body),
+			func() any {
+				if (pairp(f) &&
+					symbolp(alHead(f)) &&
+					alEqual(stringDowncase(alStr(alHead(f))), "defmacro") &&
+					pairp(alTail(f)) &&
+					symbolp(alHead(alTail(f))) &&
+					(!(alHead(alTail(f)) == nil))) {
+					return alPut(acc, stringDowncase(alStr(alHead(alTail(f)))), true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// True when an `(export ...)` symbol list contains `*` or any macro name in `mset`.
+// local
+func xacMpmExportsMacSymsP(syms any, mset XacStrset) bool {
+	if (!pairp(syms)) {
+		return nil
+	} else if (symbolp(alHead(syms)) &&
+		(!(alHead(syms) == nil)) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(alHead(syms)))
+			return (alEqual(s, "*") || alHas(mset, s))
+		}())) {
+		return true
+	} else {
+		return xacMpmExportsMacSymsP(alTail(syms), mset)
+	}
+}
+
+// True when any `(export ...)` clause in `hdrs` exports `*` or a macro in `mset`.
+// local
+func xacMpmHdrsExportMacP(hdrs []any, mset XacStrset) bool {
+	if (hdrs == nil) {
+		return nil
+	} else if (pairp(alHead(hdrs)) &&
+		symbolp(alHead(alHead(hdrs))) &&
+		alEqual(stringDowncase(alStr(alHead(alHead(hdrs)))), "export") &&
+		alTruthy(xacMpmExportsMacSymsP(alTail(alHead(hdrs)), mset))) {
+		return true
+	} else {
+		return xacMpmHdrsExportMacP(alTail(hdrs), mset)
+	}
+}
+
+// Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+// `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+// local
+func xacMacroNotPrivateP(src string) bool {
+	r := xacParseLisp(src)
+	forms := alTail(r)
+	mf := func() any { if (alTruthy(alHead(r)) && pairp(forms) && (alTail(forms) == nil)) { return alHead(forms) }; return nil }()
+	if (pairp(mf) &&
+		symbolp(alHead(mf)) &&
+		alEqual(stringDowncase(alStr(alHead(mf))), "module") &&
+		pairp(alTail(mf)) &&
+		symbolp(alHead(alTail(mf)))) {
+		sp := xacMpmSplitHdrs(alTail(alTail(mf)), nil)
+		mset := xacMpmCollectMacs(alTail(sp), map[any]any{})
+		return ((alLen(mset) == 0) || alTruthy(xacMpmHdrsExportMacP(alHead(sp), mset)))
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
 // Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 // local
 // !caps: (!fs !exec !try)
@@ -4098,7 +4191,7 @@ func xacMacroModule(runner any, ctx any, src string, input any, name string) str
 		)
 		if alEqual(xacMacroRead(skip), "skip") {
 			return src
-		} else if (input == nil) {
+		} else if ((input == nil) || alTruthy(xacMacroNotPrivateP(src))) {
 			xacMacroPublish(ctx, skip, "skip")
 			return src
 		} else {

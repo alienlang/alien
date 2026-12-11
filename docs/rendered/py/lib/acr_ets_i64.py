@@ -669,7 +669,9 @@ def acr_ets_i64__i64_ttl_dispatch(tab: list[int], tn: list[int], w: list[int], c
             else:
                 nms = (now_ms if (now_ns > 0) else al_wrap((sys_time_ns() // 1000000)))
                 w1: list[int] = wh.wheel_advance(w, nms)  # !unique
-                return acr_ets_i64__i64_ttl_put(tab, tn, w1, key, val, True, acr_ets_i64__i64_calc_exp(nms, ttl_ms), from_, ref_2)
+                wcur = wh.wheel_cur(w1)
+                eff_ms = (wcur if (nms < wcur) else nms)
+                return acr_ets_i64__i64_ttl_put(tab, tn, w1, key, val, True, acr_ets_i64__i64_calc_exp(eff_ms, ttl_ms), from_, ref_2)
         case AcrEtsI64__EtsI64CmdGet(key, from_, ref_2, dl):
             if al_truthy(acr_ets_i64__i64_expired_with_p(dl, now_ns)):
                 None

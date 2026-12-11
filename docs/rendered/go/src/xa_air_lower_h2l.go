@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2001,7 +2001,8 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_f64_fma") ||
 			alEqual(rtn, "rt_b_f32_fma") ||
 			alEqual(rtn, "rt_b_f64_sqrt") ||
-			alEqual(rtn, "rt_b_f64")) {
+			alEqual(rtn, "rt_b_f64") ||
+			alEqual(rtn, "rt_b_f64_i64")) {
 			return "f64"
 		} else if (alEqual(rtn, "rt_b_make_map") ||
 			alEqual(rtn, "rt_b_map_put") ||
@@ -4522,42 +4523,54 @@ func xaAirWproofRoleInsts(insts any, i int64, n int64, names any, sfsM any, hasS
 		return mask
 	} else {
 		ins := alVecRef(insts, i)
-		op0 := xaAirInstOp(ins)
+		isv := vecp(ins)
+		op0 := func() any { if alTruthy(isv) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-		args := xaAirInstArgs(ins)
-		isDir := (alEqual(op, "call") || alEqual(op, "call.u"))
-		cn := func() any { if alTruthy(isDir) { return xaAirVCalleeName(args) }; return nil }()
-		isClo := alEqual(op, "call.clo")
-		m1 := func() any { if ((!((mask & 1) == 0)) || alTruthy(isClo) || (stringp(cn) && alTruthy(xaSbHasP(cn, names)))) { return (mask | 1) }; return mask }()
-		m2 := func() any {
-			if ((!((m1 & 2) == 0)) ||
-				alEqual(op, "h.num.eq") ||
-				alEqual(op, "h.vec.new") ||
-				(alEqual(op, "call.rt") &&
+		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
+		if (c0 == 99) {
+			args := func() any { if alTruthy(isv) { return alVecRef(ins, 3) }; return xaAirInstArgs(ins) }()
+			isDir := (alEqual(op, "call") || alEqual(op, "call.u"))
+			isClo := ((!alTruthy(isDir)) && alEqual(op, "call.clo"))
+			cn := func() any { if alTruthy(isDir) { return xaAirVCalleeName(args) }; return nil }()
+			m1 := func() any { if ((!((mask & 1) == 0)) || alTruthy(isClo) || (stringp(cn) && alTruthy(xaSbHasP(cn, names)))) { return (mask | 1) }; return mask }()
+			m2 := func() any {
+				if (((m1 & 2) == 0) &&
+					(!alTruthy(isDir)) &&
+					(!alTruthy(isClo)) &&
+					alEqual(op, "call.rt") &&
 					pairp(args) &&
 					alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
-					alTruthy(xaAirWproofMakeRtP(alStr(xaAirVOpArg1(alHead(args))))))) {
-				return (m1 | 2)
-			} else {
-				return m1
-			}
-		}()
-		m3 := func() any {
-			if (alTruthy(hasSt) &&
-				((m2 & 4) == 0) &&
-				(alEqual(op, "l.tag") ||
-					alEqual(op, "h.is") ||
-					alEqual(op, "l.eq") ||
-					alEqual(op, "h.fx.eq") ||
-					alEqual(op, "h.eq") ||
-					alEqual(op, "h.vec.new"))) {
-				return (m2 | 4)
-			} else {
-				return m2
-			}
-		}()
-		m4 := func() any { if (alTruthy(hasSt) && ((m3 & 8) == 0) && (alTruthy(isClo) || (stringp(cn) && alHas(sfsM, cn)))) { return (m3 | 8) }; return m3 }()
-		return xaAirWproofRoleInsts(insts, alWrap((i + 1)), n, names, sfsM, hasSt, m4)
+					alTruthy(xaAirWproofMakeRtP(alStr(xaAirVOpArg1(alHead(args)))))) {
+					return (m1 | 2)
+				} else {
+					return m1
+				}
+			}()
+			m4 := func() any { if (alTruthy(hasSt) && ((m2 & 8) == 0) && (alTruthy(isClo) || (stringp(cn) && alHas(sfsM, cn)))) { return (m2 | 8) }; return m2 }()
+			return xaAirWproofRoleInsts(insts, alWrap((i + 1)), n, names, sfsM, hasSt, m4)
+		} else if (c0 == 104) {
+			m2 := func() any { if (((mask & 2) == 0) && (alEqual(op, "h.num.eq") || alEqual(op, "h.vec.new"))) { return (mask | 2) }; return mask }()
+			m3 := func() any {
+				if (alTruthy(hasSt) &&
+					((m2 & 4) == 0) &&
+					(alEqual(op, "h.is") ||
+						alEqual(op, "h.fx.eq") ||
+						alEqual(op, "h.eq") ||
+						alEqual(op, "h.vec.new"))) {
+					return (m2 | 4)
+				} else {
+					return m2
+				}
+			}()
+			return xaAirWproofRoleInsts(insts, alWrap((i + 1)), n, names, sfsM, hasSt, m3)
+		} else if (alTruthy(hasSt) &&
+			(c0 == 108) &&
+			((mask & 4) == 0) &&
+			(alEqual(op, "l.tag") || alEqual(op, "l.eq"))) {
+			return xaAirWproofRoleInsts(insts, alWrap((i + 1)), n, names, sfsM, hasSt, (mask | 4))
+		} else {
+			return xaAirWproofRoleInsts(insts, alWrap((i + 1)), n, names, sfsM, hasSt, mask)
+		}
 	}
 }
 
@@ -4779,6 +4792,83 @@ func xaAirWproofSlKeys(sl any, m map[any]any) map[any]any {
 		return m
 	} else {
 		return xaAirWproofSlKeys(alTail(sl), alPut(m, alHead(alHead(sl)), true))
+	}
+}
+
+// Distribute `fns` across `nw` load-balanced buckets weighted by block count using uniquely owned `!i64-vec` / `!vec`;
+// `i < nw` scans for the lightest bucket `bi` with weight `bv`, `i = nw` assigns `(car fns)` to `bi` and advances.
+// local
+// !unique: loads: !i64-vec, bkts: !vec
+func xaAirWproofLptPack(fns any, nw int64, i int64, bi int64, bv int64, dk any, loads []int64, bkts []any) any {
+	if (fns == nil) {
+		return xaAirWproofLptWrap(bkts, 0, nw, dk, nil)
+	} else if (i < nw) {
+		v := alVecRef(loads, i)
+		if (v < bv) {
+			return xaAirWproofLptPack(fns, nw, alWrap((i + 1)), i, v, dk, loads, bkts)
+		} else {
+			return xaAirWproofLptPack(fns, nw, alWrap((i + 1)), bi, bv, dk, loads, bkts)
+		}
+	} else {
+		fn := alHead(fns)
+		w := alWrap((alLen(xaAirFnBlocks(fn)) + 1))
+		var loads1 []int64 = i64VecSet(loads, bi, alWrap((alVecRef(loads, bi) + w))) // !unique
+		var bkts1 []any = vecSet(bkts, bi, alCons(fn, alVecRef(bkts, bi))) // !unique
+		rest := alTail(fns)
+		if (rest == nil) {
+			return xaAirWproofLptWrap(bkts1, 0, nw, dk, nil)
+		} else {
+			return xaAirWproofLptPack(rest, nw, 1, 0, alVecRef(loads1, 0), dk, loads1, bkts1)
+		}
+	}
+}
+
+// Wrap non-empty LPT buckets `bkts[i..nw)` into a task vector of `(fns . dk)` pairs.
+// local
+func xaAirWproofLptWrap(bkts any, i int64, nw int64, dk any, acc any) any {
+	if (i >= nw) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		b := alVecRef(bkts, i)
+		return xaAirWproofLptWrap(
+			bkts,
+			alWrap((i + 1)),
+			nw,
+			dk,
+			func() any { if (b == nil) { return acc }; return alCons(alCons(b, dk), acc) }(),
+		)
+	}
+}
+
+// Insert finalized function lists from worker result vector `res[i..n)` into map `acc`.
+// local
+func xaAirWproofMergeMapRes(res any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirWproofMergeMapRes(res, alWrap((i + 1)), n, xaAirWproofFnMapAdd(alVecRef(res, i), acc))
+	}
+}
+
+// Finalize `fns` in parallel using up to 16 load-balanced buckets and merge results into `acc` (unordered map insert).
+func xaAirWproofFinalHMap(fns any, dk any, acc any) any {
+	n := xaListLen(fns)
+	if (n < 24) {
+		return xaAirWproofFnMapAdd(xaAirWproofFinalLoop(fns, dk, nil), acc)
+	} else {
+		nw := func() any { if (n >= 128) { return 16 }; return 8 }()
+		tasks := xaAirWproofLptPack(
+			fns,
+			nw,
+			1,
+			0,
+			0,
+			dk,
+			i64VecMake(nw, 0),
+			func() any { if (nw == 16) { return []any{nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil} }; return []any{nil, nil, nil, nil, nil, nil, nil, nil} }(),
+		)
+		res := pmapVec(xaAirWproofFinalChunk, tasks)
+		return xaAirWproofMergeMapRes(res, 0, alLen(res), acc)
 	}
 }
 

@@ -912,7 +912,8 @@ func xaNteStage(mod1c any, mres0 any, o2 any, preDone any, deferGtyp any) any {
 	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
 	if (xaNteNeededP(st) == nil) {
 		mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mod1c, mres0) }; return mod1c }()
-		mod1t := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) }; return mod1pre }()
+		mod1t0 := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) }; return mod1pre }()
+		mod1t := func() any { if alEq(o2, alSym("size")) { return xaCmodSetO2(mod1t0, alCons(alSym("size"), alTail(xaCmodXcmo2(mod1t0)))) }; return mod1t0 }()
 		return xaInferTypesModCore(mod1t, (!alTruthy(preDone)), true, deferGtyp)
 	} else {
 		notc := (!(xaNthSafe(6, xaCmodCflags(mod1c)) == nil))
@@ -920,7 +921,8 @@ func xaNteStage(mod1c any, mres0 any, o2 any, preDone any, deferGtyp any) any {
 		_d := xaNteAssertDone(mode)
 		mres1 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mode), xaCmodXcmfuns(mode), nil) }; return nil }()
 		mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mode, mres1) }; return mode }()
-		mod1t := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1pre, mres1, true)) }; return mod1pre }()
+		mod1t0 := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1pre, mres1, true)) }; return mod1pre }()
+		mod1t := func() any { if alEq(o2, alSym("size")) { return xaCmodSetO2(mod1t0, alCons(alSym("size"), alTail(xaCmodXcmo2(mod1t0)))) }; return mod1t0 }()
 		tr := xaInferTypesModCore(mod1t, nil, true, nil)
 		return alCons(xaNteAssertDone(alHead(tr)), alTail(tr))
 	}

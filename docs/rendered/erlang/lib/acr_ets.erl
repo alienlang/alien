@@ -1569,6 +1569,11 @@ str_ttl_dispatch(Meta, Slab, Bigs, Bfree, Tn, W, Cmd, NowNs, NowMs, Evicted) ->
                         false -> al_wrap(al_div(sys_time_ns(), 1000000))
                     end,
                     W1 = acr_ets_wheel:wheel_advance(W, Nms),
+                    Wcur = acr_ets_wheel:wheel_cur(W1),
+                    EffMs = case (Nms < Wcur) of
+                        true -> Wcur;
+                        false -> Nms
+                    end,
                     str_ttl_put(
                         Meta,
                         Slab,
@@ -1579,7 +1584,7 @@ str_ttl_dispatch(Meta, Slab, Bigs, Bfree, Tn, W, Cmd, NowNs, NowMs, Evicted) ->
                         Key_1,
                         Val_1,
                         true,
-                        ets_calc_exp(Nms, TtlMs),
+                        ets_calc_exp(EffMs, TtlMs),
                         From_1,
                         Ref_1
                     )

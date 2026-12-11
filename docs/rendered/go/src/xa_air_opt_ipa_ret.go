@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3251,7 +3251,6 @@ func xaAirOptLlSbSelftest(acc any) any {
 }
 
 // True when block parameters `ps` carry no ownership/allocation-site or relational (`len-of`) fact.
-// local
 func xaAirOptLlParamsOkP(ps any) any {
 	if (ps == nil) {
 		return true
@@ -3269,60 +3268,143 @@ func xaAirOptLlParamsOkP(ps any) any {
 	}
 }
 
-// True when instruction `ins` is pure read-only leaf AIR-H (no calls, allocs, stores, or region/special ops).
+// True when runtime helper `rtn` is a pure read-only scalar/typed-vector op lowered unboxed in H2L (safe to inline
+// inside a single-caller pure leaf loop without introducing stores, escapes, or non-leaf calls).
 // local
-func xaAirOptLlInstOkP(ins any, valtbl any, dataKinds any, cname any) any {
+func xaAirOptLlPureRtP(rtn any) any {
+	return (alEqual(rtn, "rt_b_f64_vec_ref") ||
+		alEqual(rtn, "rt_b_f32_vec_ref") ||
+		alEqual(rtn, "rt_b_i64_vec_ref") ||
+		alEqual(rtn, "rt_b_i32_vec_ref") ||
+		alEqual(rtn, "rt_b_u8_vec_ref") ||
+		alEqual(rtn, "rt_b_f64_vec_len") ||
+		alEqual(rtn, "rt_b_f32_vec_len") ||
+		alEqual(rtn, "rt_b_i64_vec_len") ||
+		alEqual(rtn, "rt_b_i32_vec_len") ||
+		alEqual(rtn, "rt_b_u8_vec_len") ||
+		alEqual(rtn, "rt_b_f64_add") ||
+		alEqual(rtn, "rt_b_f64_sub") ||
+		alEqual(rtn, "rt_b_f64_mul") ||
+		alEqual(rtn, "rt_b_f64_div") ||
+		alEqual(rtn, "rt_b_f64_neg") ||
+		alEqual(rtn, "rt_b_f64_abs") ||
+		alEqual(rtn, "rt_b_f64_sqrt") ||
+		alEqual(rtn, "rt_b_f64_min") ||
+		alEqual(rtn, "rt_b_f64_max") ||
+		alEqual(rtn, "rt_b_f64_lt") ||
+		alEqual(rtn, "rt_b_f64_le") ||
+		alEqual(rtn, "rt_b_f64_gt") ||
+		alEqual(rtn, "rt_b_f64_ge") ||
+		alEqual(rtn, "rt_b_f64_eq"))
+}
+
+// True when instruction `ins` is pure read-only leaf AIR-H (single-caller leaf loops also admit unboxed f64/typed-vec ops).
+// local
+func xaAirOptLlInstOkP(ins any, valtbl any, dataKinds any, cname any, singleP any) any {
 	op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 	info := xaAirOpInfo(op)
+	as := xaAirInstArgs(ins)
+	sF64Ok := alAnd(
+		singleP,
+		func() any {
+			return alOr(
+				alEqual(op, "h.f64.box"),
+				func() any {
+					return alOr(
+						alEqual(op, "h.f64.unbox"),
+						func() any {
+							return alAnd(
+								alEqual(op, "call.rt"),
+								func() any {
+									return alAnd(
+										pairp(as),
+										func() any {
+											return alAnd(
+												alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym")),
+												func() any {
+													return xaAirOptLlPureRtP(alStr(xaAirVOpArg1(alHead(as))))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	return alAnd(
 		(!(info == nil)),
 		func() any {
-			return alAnd(
-				(!alTruthy(xaAirVAnyCallOpP(op))),
-				func() any {
+			return func() any {
+				if alTruthy(sF64Ok) {
 					return alAnd(
-						(!(alEqual(op, "h.cons"))),
+						(!alTruthy(xaAirVIsConsumingP(ins))),
 						func() any {
 							return alAnd(
-								(!(alEqual(op, "h.vec.new"))),
+								(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))),
 								func() any {
 									return alAnd(
-										(!(alEqual(op, "h.f64.box"))),
+										(!(alTruthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl)))),
+										func() any {
+											return xaAirOptHInlineDataOkP(as, dataKinds)
+										},
+									)
+								},
+							)
+						},
+					)
+				} else {
+					return alAnd(
+						(!alTruthy(xaAirVAnyCallOpP(op))),
+						func() any {
+							return alAnd(
+								(!(alEqual(op, "h.cons"))),
+								func() any {
+									return alAnd(
+										(!(alEqual(op, "h.vec.new"))),
 										func() any {
 											return alAnd(
-												(!(alEqual(op, "h.clo.new"))),
+												(!(alEqual(op, "h.f64.box"))),
 												func() any {
 													return alAnd(
-														(!(alEqual(op, "h.vec.make"))),
+														(!(alEqual(op, "h.clo.new"))),
 														func() any {
 															return alAnd(
-																(!(alEqual(op, "h.pvec.new"))),
+																(!(alEqual(op, "h.vec.make"))),
 																func() any {
 																	return alAnd(
-																		(!(alEqual(op, "l.alloc"))),
+																		(!(alEqual(op, "h.pvec.new"))),
 																		func() any {
 																			return alAnd(
-																				(!(alEqual(op, "l.store"))),
+																				(!(alEqual(op, "l.alloc"))),
 																				func() any {
 																					return alAnd(
-																						(!(alEqual(op, "l.storex"))),
+																						(!(alEqual(op, "l.store"))),
 																						func() any {
 																							return alAnd(
-																								(!(alEqual(op, "l.store.wb"))),
+																								(!(alEqual(op, "l.storex"))),
 																								func() any {
 																									return alAnd(
-																										(!(alEqual(op, "l.tc.store"))),
+																										(!(alEqual(op, "l.store.wb"))),
 																										func() any {
 																											return alAnd(
-																												(!(alEqual(op, "l.alloca"))),
+																												(!(alEqual(op, "l.tc.store"))),
 																												func() any {
 																													return alAnd(
-																														((nth(4, info) & 158) == 0),
+																														(!(alEqual(op, "l.alloca"))),
 																														func() any {
 																															return alAnd(
-																																((nth(5, info) & 193) == 0),
+																																((nth(4, info) & 158) == 0),
 																																func() any {
-																																	return xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, true, cname)
+																																	return alAnd(
+																																		((nth(5, info) & 193) == 0),
+																																		func() any {
+																																			return xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, true, cname)
+																																		},
+																																	)
 																																},
 																															)
 																														},
@@ -3351,27 +3433,26 @@ func xaAirOptLlInstOkP(ins any, valtbl any, dataKinds any, cname any) any {
 							)
 						},
 					)
-				},
-			)
+				}
+			}()
 		},
 	)
 }
 
 // Validates every instruction in `insts[i..n)` as pure read-only leaf AIR-H.
-// local
-func xaAirOptLlInstsOkP(insts []any, i int64, n int64, valtbl any, dataKinds any, cname any) any {
+func xaAirOptLlInstsOkP(insts []any, i int64, n int64, valtbl any, dataKinds any, cname any, singleP any) any {
 	if (i >= n) {
 		return true
-	} else if (!(alTruthy(xaAirOptLlInstOkP(alVecRef(insts, i), valtbl, dataKinds, cname)))) {
+	} else if (!(alTruthy(xaAirOptLlInstOkP(alVecRef(insts, i), valtbl, dataKinds, cname, singleP)))) {
 		return nil
 	} else {
-		return xaAirOptLlInstsOkP(insts, alWrap((i + 1)), n, valtbl, dataKinds, cname)
+		return xaAirOptLlInstsOkP(insts, alWrap((i + 1)), n, valtbl, dataKinds, cname, singleP)
 	}
 }
 
 // Validates every block `b..nb-1` of a candidate leaf-loop callee; returns total instruction count or -1 on reject.
 // local
-func xaAirOptLlBlksOk(blocks []any, b int64, nb int64, valtbl any, blkidx any, dataKinds any, cname any, ni int64, nret int64, maxI int64) any {
+func xaAirOptLlBlksOk(blocks []any, b int64, nb int64, valtbl any, blkidx any, dataKinds any, cname any, singleP any, ni int64, nret int64, maxI int64) any {
 	if (b >= nb) {
 		if (nret >= 1) {
 			return ni
@@ -3437,7 +3518,7 @@ func xaAirOptLlBlksOk(blocks []any, b int64, nb int64, valtbl any, blkidx any, d
 			(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
 			alTruthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl)) &&
 			alTruthy(xaAirOptLlParamsOkP(xaAirBlkParams(blk))) &&
-			alTruthy(xaAirOptLlInstsOkP(insts, 0, k, valtbl, dataKinds, cname))) {
+			alTruthy(xaAirOptLlInstsOkP(insts, 0, k, valtbl, dataKinds, cname, singleP))) {
 			return xaAirOptLlBlksOk(
 				blocks,
 				alWrap((b + 1)),
@@ -3446,6 +3527,7 @@ func xaAirOptLlBlksOk(blocks []any, b int64, nb int64, valtbl any, blkidx any, d
 				blkidx,
 				dataKinds,
 				cname,
+				singleP,
 				ni1,
 				func() any { if alEqual(top, "ret") { return alWrap((nret + 1)) }; return nret }(),
 				maxI,
@@ -3511,7 +3593,6 @@ func xaAirOptLlCntBlks(blocks []any, b int64, nb int64, acc any) any {
 }
 
 // Counts direct calls across all functions in `fns`.
-// local
 func xaAirOptLlCntFns(fns any, acc any) any {
 	if (fns == nil) {
 		return acc
@@ -3541,20 +3622,57 @@ func xaAirOptLlBuildCands(fns any, dataKinds any, cnts any, acc any) any {
 				return c
 			}
 		}()
+		sizeP := alOr(
+			xaAirVHasAttrP(attrs, "opt-size"),
+			func() any {
+				return xaAirVHasAttrP(attrs, "wasm-compact")
+			},
+		)
 		ok0 := alAnd(
 			xaAirOptLicmTagP(attrs, "loop-opt"),
 			func() any {
-				return ((!(alTruthy(xaAirVHasAttrP(attrs, "wproof-body")))) &&
-					(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
-					alEqual(xaAirFnCaps(fn), 0) &&
-					(xaListLen(xaAirFnRets(fn)) == 1) &&
-					(nb >= 2) &&
-					(nb <= 8) &&
-					(sites >= 1) &&
-					(xaListLen(xaAirBlkParams(alVecRef(blocks, 0))) == xaListLen(xaAirFnParams(fn))) &&
-					(!(alTruthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))))))
+				return alAnd(
+					(!(alTruthy(xaAirVHasAttrP(attrs, "wproof-body")))),
+					func() any {
+						return alAnd(
+							(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn))),
+							func() any {
+								return alAnd(
+									alEqual(xaAirFnCaps(fn), 0),
+									func() any {
+										return alAnd(
+											(xaListLen(xaAirFnRets(fn)) == 1),
+											func() any {
+												return alAnd(
+													(nb >= 2),
+													func() any {
+														return alAnd(
+															(nb <= 8),
+															func() any {
+																return alAnd(
+																	func() any { if alTruthy(sizeP) { return (sites == 1) }; return (sites >= 1) }(),
+																	func() any {
+																		return ((xaListLen(xaAirBlkParams(alVecRef(blocks, 0))) == xaListLen(xaAirFnParams(fn))) &&
+																			(!(alTruthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))))))
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
 			},
 		)
+		singleP := ((sites == 1) &&
+			(!(alTruthy(xaAirVHasAttrP(attrs, "entry")))) &&
+			(!(alTruthy(xaAirVHasAttrP(attrs, "ffi-export")))))
 		ni := func() any {
 			if alTruthy(ok0) {
 				return xaAirOptLlBlksOk(
@@ -3565,9 +3683,10 @@ func xaAirOptLlBuildCands(fns any, dataKinds any, cnts any, acc any) any {
 					xaAirFnBlkidx(fn),
 					alPut(dataKinds, alSym("trap-ok"), true),
 					nm,
+					nil,
 					0,
 					0,
-					16,
+					func() any { if alTruthy(singleP) { return 24 }; return 16 }(),
 				)
 			} else {
 				return -1
@@ -3605,17 +3724,26 @@ func xaAirOptLlArgFacts(opnd any, valtbl any, blocks any) any {
 			op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 			as := xaAirInstArgs(ins)
 			pf := func() any {
-				if (alEqual(op, "call.rt") &&
-					pairp(as) &&
-					alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym")) &&
-					alTruthy(func() any {
-						rn := alStr(xaAirVOpArg1(alHead(as)))
-						return (alEqual(rn, "rt_b_bytes_find_byte") ||
-							alEqual(rn, "rt_b_bytes_skip_ws") ||
-							alEqual(rn, "rt_b_bytes_scan_atom") ||
-							alEqual(rn, "rt_b_bytes_find_json_special"))
-					}())) {
-					return "fix"
+				if (alEqual(op, "call.rt") && pairp(as) && alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym"))) {
+					rn := alStr(xaAirVOpArg1(alHead(as)))
+					if (alEqual(rn, "rt_b_bytes_find_byte") ||
+						alEqual(rn, "rt_b_bytes_skip_ws") ||
+						alEqual(rn, "rt_b_bytes_scan_atom") ||
+						alEqual(rn, "rt_b_bytes_find_json_special")) {
+						return "fix"
+					} else if (alEqual(rn, "rt_fbip_f64_vec_set") || alEqual(rn, "rt_b_f64_vec_set")) {
+						return []any{"kind", "f64-vec"}
+					} else if (alEqual(rn, "rt_fbip_f32_vec_set") || alEqual(rn, "rt_b_f32_vec_set")) {
+						return []any{"kind", "f32-vec"}
+					} else if (alEqual(rn, "rt_fbip_i64_vec_set") || alEqual(rn, "rt_b_i64_vec_set")) {
+						return []any{"kind", "i64-vec"}
+					} else if (alEqual(rn, "rt_fbip_i32_vec_set") || alEqual(rn, "rt_b_i32_vec_set")) {
+						return []any{"kind", "i32-vec"}
+					} else if (alEqual(rn, "rt_fbip_u8_vec_set") || alEqual(rn, "rt_b_u8_vec_set")) {
+						return []any{"kind", "u8-vec"}
+					} else {
+						return xaAirOptHDefProvenFact(op, as)
+					}
 				} else {
 					return xaAirOptHDefProvenFact(op, as)
 				}
@@ -3634,7 +3762,6 @@ func xaAirOptLlArgFacts(opnd any, valtbl any, blocks any) any {
 }
 
 // Verifies every call argument in `cargs` covers the declared type and facts of the corresponding callee parameter.
-// local
 func xaAirOptLlArgsOkP(cargs any, cparams any, valtbl any, blocks any) any {
 	if ((cargs == nil) && (cparams == nil)) {
 		return true
@@ -3680,7 +3807,6 @@ func xaAirOptLlRetsCoverP(cblocks []any, b int64, nb int64, cvaltbl any, needFac
 }
 
 // Picks a fresh `ll<k>#` prefix unused by any block name in `blkidx` or SSA name in `valtbl`.
-// local
 func xaAirOptLlPickPfx(k int64, blkidx any, valtbl any) any {
 	pfx := alCat("ll", alStr(k), "#")
 	if (alTruthy(xaAirOptBwPfxFreeP(mapKeys(blkidx), pfx)) &&
@@ -3692,7 +3818,6 @@ func xaAirOptLlPickPfx(k int64, blkidx any, valtbl any) any {
 }
 
 // Builds `(vren . bren)` renaming maps for cloning every block, block param, and instruction dst of `cblocks`.
-// local
 func xaAirOptLlRenMaps(cblocks []any, b int64, nb int64, pfx any, vren any, bren any) any {
 	if (b >= nb) {
 		return alCons(vren, bren)
@@ -3739,7 +3864,6 @@ func xaAirOptLlRenIs(insts []any, i int64, n int64, pfx any, vren any) any {
 }
 
 // Materializes any non-var `val` argument in `cargs` as an `h.const` temp; returns `(arg-ops . const-insts)`.
-// local
 func xaAirOptLlPrepArgs(cargs any, cparams any, pfx any, j int64, src any, opsAcc any, insAcc any) any {
 	if (cargs == nil) {
 		return alCons(reverse(opsAcc), reverse(insAcc))
@@ -3837,7 +3961,6 @@ func xaAirOptLlVecSlice(insts []any, i int64, end int64, acc any) any {
 }
 
 // Updates `fn`'s effect mask to cover inlined cyclic callee `cfn` (including cycle `div` bit 64 unless `fn` is `total`).
-// local
 func xaAirOptLlMergeEff(fn any, cfn any) any {
 	fe := func() any {
 		e := xaAirFnEffects(fn)
@@ -3966,7 +4089,6 @@ func xaAirOptLlFindSite(b int64, nb int64, callerNm any, callerRets any, blocks 
 }
 
 // Inserts `extra` blocks right after block `b` (replacing `blocks[b]` with `new-b`), preserving hot block layout.
-// local
 func xaAirOptLlSpliceBlks(blocks []any, i int64, nb int64, b int64, newB any, extra any, acc any) any {
 	if (i >= nb) {
 		return xaAirListToVec(reverse(acc))
@@ -4094,7 +4216,6 @@ func xaAirOptLlFnLoop(fn any, cands any, rem int64, budget int64) any {
 }
 
 // Applies leaf-loop inlining across all `-O2` (`loop-opt`) functions in `fns`.
-// local
 func xaAirOptLlMapFns(fns any, cands any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
@@ -4127,14 +4248,11 @@ func xaAirOptLlRound(fns any, dataKinds any) any {
 	}
 }
 
-// Public `-O2` pure leaf-loop inlining pass (2 rounds so 1-block wrappers like `list-len -> list-len-loop` also inline).
+// Public `-O2` pure leaf-loop inlining + mutual-tailcall trampoline fusion pass.
 func xaAirOptHInlineLeafLoopsFns(fns any, dataKinds any) any {
 	f1 := xaAirOptLlRound(fns, dataKinds)
-	if alEq(f1, fns) {
-		return fns
-	} else {
-		return xaAirOptLlRound(f1, dataKinds)
-	}
+	f2 := func() any { if alEq(f1, fns) { return fns }; return xaAirOptLlRound(f1, dataKinds) }()
+	return xaAirOptHFuseMutualTcFns(f2, dataKinds)
 }
 
 // Recognizes a plain scalar instruction whose only destination is the requested SSA name.

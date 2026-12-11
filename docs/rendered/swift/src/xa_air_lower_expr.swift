@@ -14,46 +14,43 @@ func xaAirLWideCallForm(_ fexpr: Any?, _ args: Any?) -> Any? {
 
 /// Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
 func xaAirLEvalCall(_ expr: Any?, _ env: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
-    if !(xaAirProperListP(expr) != nil) {
+    let hd = expr.0
+    let args = expr.1
+    let argc = xaAirLCwPlen(args, 0)
+    if argc < 0 {
         return xaAirLCont(["err", "air-lower: improper list in call"], kstk, st)
-    } else {
-        let hd = expr.0
-        let args = expr.1
-        if !symbolp(hd) {
-            if xaListLen(args) > 1030 {
-                return xaAirLEval(xaAirLWideCallForm(hd, args), env, inTail, wantMv, kstk, st)
-            } else {
-                return xaAirLEvalArgs((hd, args), env, "call-clo", [inTail, wantMv], kstk, st)
-            }
+    } else if !symbolp(hd) {
+        if argc > 1030 {
+            return xaAirLEval(xaAirLWideCallForm(hd, args), env, inTail, wantMv, kstk, st)
         } else {
-            let hn = symbolToString(hd)
-            let argc = xaListLen(args)
-            let fnSigs = xaAirLStFnsigs(st)
-            let c0 = (Int64(hn.count) > 0 ? charCodeAt(hn, 0) : 0)
-            if xaAirLSpecialC0P(c0) != nil {
-                return xaAirLEvalCallLiteral(expr, hd, hn, argc, c0, args, env, fnSigs, inTail, wantMv, kstk, st)
-            } else {
-                return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
-            }
+            return xaAirLEvalArgs((hd, args), env, "call-clo", [inTail, wantMv], kstk, st)
         }
+    } else {
+        let fnSigs = xaAirLStFnsigs(st)
+        return xaAirLEvalCallControl(expr, hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
     }
 }
 
-/// Lower literals, lambdas and internal forms before dispatching surface control forms.
-func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _ c0: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
-    if hn == "quote" {
+/// Lower literals, lambdas and internal forms before falling through to region/planned calls.
+/// Preserves the original `expr` cons identity for `__xa_vec_lit` data-label deduplication.
+func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
+    if hd == "quote" {
         if !(argc == 1) {
             return xaAirLCont(["err", "air-lower: quote expects 1 arg"], kstk, st)
         } else {
             let qr = xaAirLQuoteEval(args.0, st)
             return xaAirLReturn(["ok", qr.0], inTail, wantMv, kstk, qr.1)
         }
-    } else if (c0 == 95 && hn == "__xa_vec_lit") {
+    } else if (hd == "__xa_vec_lit" &&
+        ({
+            let hn = "__xa_vec_lit"
+            return hn == "__xa_vec_lit"
+        }())) {
         let r = xaAirLEmitVecDataSrc(expr, xaAirListToVec(args), st)
         return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
-    } else if (c0 == 95 && hn == "__xa_ffi_cb") {
+    } else if hd == "__xa_ffi_cb" {
         return xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st)
-    } else if (c0 == 95 && hn == "__xa_uniq") {
+    } else if hd == "__xa_uniq" {
         if argc < 2 {
             return xaAirLCont(["err", "air-lower: malformed __xa_uniq"], kstk, st)
         } else if (inTail != nil || !(wantMv == 1) || !stringp(args.0) || xaCcBorrowReadP(nth(1, args)) != nil) {
@@ -61,7 +58,7 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _
         } else {
             return xaAirLEval(nth(1, args), env, nil, 1, (["uniq-mark", args.0], kstk), st)
         }
-    } else if hn == "lambda" {
+    } else if hd == "lambda" {
         if argc < 2 {
             return xaAirLCont(["err", "air-lower: lambda requires params and body"], kstk, st)
         } else {
@@ -72,7 +69,7 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _
                 return xaAirLReturn(["ok", lr.0.1], inTail, wantMv, kstk, lr.1)
             }
         }
-    } else if (c0 == 95 && hn == "__xa_while") {
+    } else if hd == "__xa_while" {
         if argc < 1 {
             return xaAirLCont(["err", "air-lower: __xa_while requires condition"], kstk, st)
         } else {
@@ -97,7 +94,7 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _
                 __th_3
             )
         }
-    } else if (c0 == 95 && hn == "__xa_setq") {
+    } else if hd == "__xa_setq" {
         if !(argc == 2 && symbolp(args.0)) {
             return xaAirLCont(["err", "air-lower: __xa_setq requires var and expr"], kstk, st)
         } else {
@@ -109,19 +106,19 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _
                 return xaAirLEval(nth(1, args), env, nil, 1, (["setq-val", nth(1, vh), inTail, wantMv], kstk), st)
             }
         }
-    } else if (c0 == 95 && hn == "__xa_raw_f64_struct") {
+    } else if hd == "__xa_raw_f64_struct" {
         if argc < 1 {
             return xaAirLCont(["err", "air-lower: __xa_raw_f64_struct expects tag"], kstk, st)
         } else {
             return xaAirLEvalArgs(args.1, env, "raw-f64-struct", [args.0, inTail, wantMv], kstk, st)
         }
-    } else if (c0 == 95 && hn == "__xa_raw_i64_struct") {
+    } else if hd == "__xa_raw_i64_struct" {
         if argc < 1 {
             return xaAirLCont(["err", "air-lower: __xa_raw_i64_struct expects tag"], kstk, st)
         } else {
             return xaAirLEvalArgs(args.1, env, "raw-i64-struct", [args.0, inTail, wantMv], kstk, st)
         }
-    } else if (c0 == 95 && hn == "__xa_raw_f64_ref") {
+    } else if hd == "__xa_raw_f64_ref" {
         if !(argc == 2) {
             return xaAirLCont(["err", "air-lower: __xa_raw_f64_ref expects 2 args"], kstk, st)
         } else {
@@ -138,7 +135,7 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _
                 st
             )
         }
-    } else if (c0 == 95 && hn == "__xa_raw_i64_ref") {
+    } else if hd == "__xa_raw_i64_ref" {
         if !(argc == 2) {
             return xaAirLCont(["err", "air-lower: __xa_raw_i64_ref expects 2 args"], kstk, st)
         } else {
@@ -155,19 +152,20 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _
                 st
             )
         }
-    } else if (c0 == 95 && hn == "__xa_self_hdr" && argc == 1) {
+    } else if (hd == "__xa_self_hdr" && argc == 1) {
         return xaAirLS1Open(args.0, env, inTail, wantMv, kstk, st)
-    } else if (c0 == 95 && hn == "__xa_lam_ret") {
+    } else if hd == "__xa_lam_ret" {
         let nr = xaAirLEmitNil(st)
         return xaAirLReturn(["ok", nr.0], inTail, wantMv, kstk, nr.1)
-    } else if (c0 == 95 && hn == "__xa_plain_vec_p") {
+    } else if hd == "__xa_plain_vec_p" {
         if !(argc == 1) {
             return xaAirLCont(["err", "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st)
         } else {
             return xaAirLEval(nth(0, args), env, nil, 1, (["plain-vec-p", inTail, wantMv], kstk), st)
         }
-    } else if (c0 == 95 && (hn == "__xa_raw_f64_struct_p" || hn == "__xa_raw_i64_struct_p")) {
-        let sub = (hn == "__xa_raw_f64_struct_p" ? 120 : 152)
+    } else if (hd == "__xa_raw_f64_struct_p" || hd == "__xa_raw_i64_struct_p") {
+        let sub = (hd == "__xa_raw_f64_struct_p" ? 120 : 152)
+        let hn = symbolToString(hd)
         if !(argc == 3) {
             return xaAirLCont(["err", "air-lower: " + hn + " expects 3 args"], kstk, st)
         } else {
@@ -189,74 +187,13 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ hn: Any?, _ argc: Any?, _
             }
         }
     } else {
-        return xaAirLEvalCallControl(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+        return xaAirLEvalCallRegion(hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
     }
 }
 
-/// Lower lexical bindings, branches, sequencing and multiple-value forms.
-func xaAirLEvalCallControl(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
-    if hn == "->>" {
-        if argc < 1 {
-            return xaAirLCont(["err", "air-lower: ->> requires at least 1 argument"], kstk, st)
-        } else {
-            let vr = xaAirLValidateThreadSteps(args.1)
-            if xaAirErrP(vr) != nil {
-                return xaAirLCont(["err", vr.1], kstk, st)
-            } else if args.1 == nil {
-                return xaAirLEval(args.0, env, inTail, wantMv, kstk, st)
-            } else {
-                return xaAirLEval(args.0, env, nil, 1, (["thread-step", args.1, env, inTail, wantMv], kstk), st)
-            }
-        }
-    } else if hn == "progn" {
-        return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st)
-    } else if hn == "let" {
-        if argc < 1 {
-            return xaAirLCont(["err", "air-lower: let requires bindings"], kstk, st)
-        } else if !(xaAirProperListP(args.0) != nil) {
-            return xaAirLCont(["err", "air-lower: let bindings must be proper list"], kstk, st)
-        } else {
-            let cr = xaAirLCheckLetBinds(args.0, [:])
-            if xaAirErrP(cr) != nil {
-                return xaAirLCont(["err", cr.1], kstk, st)
-            } else if args.0 == nil {
-                return xaAirLEvalSeq(args.1, env, inTail, wantMv, kstk, st)
-            } else {
-                let b0 = xaAirLLetBindName(args.0.0)
-                return xaAirLEval(
-                    nth(1, b0),
-                    env,
-                    nil,
-                    1,
-                    (["let-rhs", b0.0, args.0.1, nil, args.1, env, inTail, wantMv], kstk),
-                    st
-                )
-            }
-        }
-    } else if hn == "let*" {
-        if argc < 1 {
-            return xaAirLCont(["err", "air-lower: let* requires bindings"], kstk, st)
-        } else if !(xaAirProperListP(args.0) != nil) {
-            return xaAirLCont(["err", "air-lower: let* bindings must be proper list"], kstk, st)
-        } else if args.0 == nil {
-            return xaAirLEvalSeq(args.1, env, inTail, wantMv, kstk, st)
-        } else {
-            let b0 = xaAirLLetBindName(args.0.0)
-            if b0 == nil {
-                return xaAirLCont(["err", "air-lower: malformed let* binding"], kstk, st)
-            } else {
-                let k1 = (xaAirLStSetqnames(st) == nil ? kstk : (["restore-mkeys", xaAirLStMutkeys(st)], kstk))
-                return xaAirLEval(
-                    nth(1, b0),
-                    env,
-                    nil,
-                    1,
-                    (["letstar-rhs", b0.0, args.0.1, args.1, env, inTail, wantMv], k1),
-                    st
-                )
-            }
-        }
-    } else if hn == "if" {
+/// Lower lexical bindings, branches, sequencing and multiple-value forms via pointer-`eq` symbol dispatch.
+func xaAirLEvalCallControl(_ expr: Any?, _ hd: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
+    if hd == "if" {
         if (argc < 2 || argc > 3) {
             return xaAirLCont(["err", "air-lower: if expects 2 or 3 arguments"], kstk, st)
         } else {
@@ -280,7 +217,53 @@ func xaAirLEvalCallControl(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
                 st1
             )
         }
-    } else if hn == "cond" {
+    } else if hd == "let" {
+        if argc < 1 {
+            return xaAirLCont(["err", "air-lower: let requires bindings"], kstk, st)
+        } else if !(xaAirProperListP(args.0) != nil) {
+            return xaAirLCont(["err", "air-lower: let bindings must be proper list"], kstk, st)
+        } else {
+            let cr = xaAirLCheckLetBinds(args.0, [:])
+            if xaAirErrP(cr) != nil {
+                return xaAirLCont(["err", cr.1], kstk, st)
+            } else if args.0 == nil {
+                return xaAirLEvalSeq(args.1, env, inTail, wantMv, kstk, st)
+            } else {
+                let b0 = xaAirLLetBindName(args.0.0)
+                return xaAirLEval(
+                    nth(1, b0),
+                    env,
+                    nil,
+                    1,
+                    (["let-rhs", b0.0, args.0.1, nil, args.1, env, inTail, wantMv], kstk),
+                    st
+                )
+            }
+        }
+    } else if hd == "let*" {
+        if argc < 1 {
+            return xaAirLCont(["err", "air-lower: let* requires bindings"], kstk, st)
+        } else if !(xaAirProperListP(args.0) != nil) {
+            return xaAirLCont(["err", "air-lower: let* bindings must be proper list"], kstk, st)
+        } else if args.0 == nil {
+            return xaAirLEvalSeq(args.1, env, inTail, wantMv, kstk, st)
+        } else {
+            let b0 = xaAirLLetBindName(args.0.0)
+            if b0 == nil {
+                return xaAirLCont(["err", "air-lower: malformed let* binding"], kstk, st)
+            } else {
+                let k1 = (xaAirLStSetqnames(st) == nil ? kstk : (["restore-mkeys", xaAirLStMutkeys(st)], kstk))
+                return xaAirLEval(
+                    nth(1, b0),
+                    env,
+                    nil,
+                    1,
+                    (["letstar-rhs", b0.0, args.0.1, args.1, env, inTail, wantMv], k1),
+                    st
+                )
+            }
+        }
+    } else if hd == "cond" {
         if args == nil {
             let nr = xaAirLEmitNil(st)
             return xaAirLReturn(["ok", nr.0], inTail, wantMv, kstk, nr.1)
@@ -290,13 +273,7 @@ func xaAirLEvalCallControl(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             let st1 = brj.1
             return xaAirLStepCondClause(args, env, inTail, wantMv, jblk, 0, kstk, st1)
         }
-    } else if hn == "case" {
-        if argc < 1 {
-            return xaAirLCont(["err", "air-lower: case expects subject"], kstk, st)
-        } else {
-            return xaAirLEval(args.0, env, nil, 1, (["case-subj", args.1, env, inTail, wantMv], kstk), st)
-        }
-    } else if hn == "and" {
+    } else if hd == "and" {
         if args == nil {
             let tr = xaAirLEmitT(st)
             return xaAirLReturn(["ok", tr.0], inTail, wantMv, kstk, tr.1)
@@ -308,7 +285,7 @@ func xaAirLEvalCallControl(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             let st1 = brj.1
             return xaAirLEval(args.0, env, nil, 1, (["and-next", args.1, env, inTail, wantMv, jblk, 0], kstk), st1)
         }
-    } else if hn == "or" {
+    } else if hd == "or" {
         if args == nil {
             let nr = xaAirLEmitNil(st)
             return xaAirLReturn(["ok", nr.0], inTail, wantMv, kstk, nr.1)
@@ -320,13 +297,34 @@ func xaAirLEvalCallControl(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             let st1 = brj.1
             return xaAirLEval(args.0, env, nil, 1, (["or-next", args.1, env, inTail, wantMv, jblk, 0], kstk), st1)
         }
-    } else if hn == "values" {
+    } else if hd == "progn" {
+        return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st)
+    } else if hd == "case" {
+        if argc < 1 {
+            return xaAirLCont(["err", "air-lower: case expects subject"], kstk, st)
+        } else {
+            return xaAirLEval(args.0, env, nil, 1, (["case-subj", args.1, env, inTail, wantMv], kstk), st)
+        }
+    } else if hd == "->>" {
+        if argc < 1 {
+            return xaAirLCont(["err", "air-lower: ->> requires at least 1 argument"], kstk, st)
+        } else {
+            let vr = xaAirLValidateThreadSteps(args.1)
+            if xaAirErrP(vr) != nil {
+                return xaAirLCont(["err", vr.1], kstk, st)
+            } else if args.1 == nil {
+                return xaAirLEval(args.0, env, inTail, wantMv, kstk, st)
+            } else {
+                return xaAirLEval(args.0, env, nil, 1, (["thread-step", args.1, env, inTail, wantMv], kstk), st)
+            }
+        }
+    } else if hd == "values" {
         if argc > 8 {
             return xaAirLCont(["err", "values: more than 8 return values not supported"], kstk, st)
         } else {
             return xaAirLEvalArgs(args, env, "values", [inTail, wantMv], kstk, st)
         }
-    } else if (hn == "mv-let" || hn == "bind") {
+    } else if (hd == "mv-let" || hd == "bind") {
         if (argc < 2 || !(xaAirProperListP(args.0) != nil)) {
             return xaAirLCont(["err", "air-lower: mv-let requires var list and producer"], kstk, st)
         } else {
@@ -357,13 +355,13 @@ func xaAirLEvalCallControl(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             }
         }
     } else {
-        return xaAirLEvalCallRegion(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+        return xaAirLEvalCallLiteral(expr, hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
     }
 }
 
 /// Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
-func xaAirLEvalCallRegion(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
-    if hn == "with-arena" {
+func xaAirLEvalCallRegion(_ hd: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
+    if hd == "with-arena" {
         if args == nil {
             let nr = xaAirLEmitNil(st)
             return xaAirLReturn(["ok", nr.0], inTail, wantMv, kstk, nr.1)
@@ -374,7 +372,7 @@ func xaAirLEvalCallRegion(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _ 
             let bmv = (inTail != nil ? xaAirLRetcntCapacity(xaAirLStRetcnt(st2)) : wantMv)
             return xaAirLEvalSeq(args, env, nil, bmv, (["arena-end", oldAd, inTail, wantMv], kstk), st2)
         }
-    } else if hn == "catch-return" {
+    } else if hd == "catch-return" {
         if args == nil {
             let nr = xaAirLEmitNil(st)
             return xaAirLReturn(["ok", nr.0], inTail, wantMv, kstk, nr.1)
@@ -405,7 +403,7 @@ func xaAirLEvalCallRegion(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _ 
                 )
             }
         }
-    } else if hn == "return-val" {
+    } else if hd == "return-val" {
         let cs = xaAirLStCstack(st)
         if argc > 1 {
             return xaAirLCont(["err", "air-lower: return-val expects at most 1 arg"], kstk, st)
@@ -424,7 +422,7 @@ func xaAirLEvalCallRegion(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _ 
             }
         }
     } else {
-        return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+        return xaAirLEvalCallPlanned(hd, symbolToString(hd), argc, args, env, fnSigs, inTail, wantMv, kstk, st)
     }
 }
 
@@ -1230,45 +1228,47 @@ func xaAirLEval(_ expr: Any?, _ env: Any?, _ inTail: Any?, _ wantMv: Any?, _ kst
         return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
     } else if symbolp(expr) {
         let nm = symbolToString(expr)
-        let isAlias = xaBiAliasP(nm)
-        let bnm = (isAlias != nil ? xaBiName(nm) : nm)
+        let isAlias = (Int64(nm.count) > 0 && charCodeAt(nm, 0) == 95 && xaBiAliasP(nm) != nil)
         let vh = (isAlias != nil ? nil : xaSbGetVal(nm, env))
-        let fh = (isAlias != nil ? nil : xaSbGetVal(nm, xaAirLStFnsigs(st)))
         if vh != nil {
             return xaAirLReturn(["ok", xaAirLLookupVar(vh, st)], inTail, wantMv, kstk, st)
-        } else if fh != nil {
-            let fcaps = (xaAirVDynThunkP(nm) != nil ? 0 : nth(2, fh))
-            let attrs = xaAirLCapsAttrs(fcaps)
-            let st0 = xaAirLStAddCap(st, fcaps)
-            let r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [["imm-sym", nm]], attrs, st0)
-            return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
-        } else if (xaAirLBuiltinSymP(bnm) != nil && xaAirLInlineOnlyBuiltinP(bnm) != nil) {
-            let lr = xaAirLLowerLambda(["__xa_fp_x"], [[sym("__xa_b_" + bnm), "__xa_fp_x"]], nil, st)
-            if xaAirErrP(lr.0) != nil {
-                return xaAirLCont(["err", lr.0.1], kstk, lr.1)
-            } else {
-                return xaAirLReturn(["ok", lr.0.1], inTail, wantMv, kstk, lr.1)
-            }
-        } else if (xaAirLBuiltinSymP(bnm) != nil &&
-            bnm == "ffi-ext-bytes-wrap" &&
-            xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != nil) {
-            return xaAirLCont(["err", "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
-        } else if xaAirLBuiltinSymP(bnm) != nil {
-            let bi = xaAirLRtBuiltin(bnm)
-            let cap0 = (bi == nil ? xaOpRequiredCap(bnm) : nth(3, bi))
-            let cap = ((cap0 == "dyn" && xaAirLPureCloOkP(st) != nil) ? nil : cap0)
-            let attrs = (cap == nil ? nil : [["cap", cap]])
-            let st0 = (cap == nil ? st : xaAirLStAddCap(st, xaAirCapBit(cap)))
-            let r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [["imm-sym", nm]], attrs, st0)
-            return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
-        } else if nm == "t" {
-            let r = xaAirLEmitT(st)
-            return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
-        } else if nm == "nil" {
-            let r = xaAirLEmitNil(st)
-            return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
         } else {
-            return xaAirLCont(["err", "Unbound variable: " + nm], kstk, st)
+            let bnm = (isAlias != nil ? xaBiName(nm) : nm)
+            let fh = (isAlias != nil ? nil : xaSbGetVal(nm, xaAirLStFnsigs(st)))
+            if fh != nil {
+                let fcaps = (xaAirVDynThunkP(nm) != nil ? 0 : nth(2, fh))
+                let attrs = xaAirLCapsAttrs(fcaps)
+                let st0 = xaAirLStAddCap(st, fcaps)
+                let r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [["imm-sym", nm]], attrs, st0)
+                return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
+            } else if (xaAirLBuiltinSymP(bnm) != nil && xaAirLInlineOnlyBuiltinP(bnm) != nil) {
+                let lr = xaAirLLowerLambda(["__xa_fp_x"], [[sym("__xa_b_" + bnm), "__xa_fp_x"]], nil, st)
+                if xaAirErrP(lr.0) != nil {
+                    return xaAirLCont(["err", lr.0.1], kstk, lr.1)
+                } else {
+                    return xaAirLReturn(["ok", lr.0.1], inTail, wantMv, kstk, lr.1)
+                }
+            } else if (xaAirLBuiltinSymP(bnm) != nil &&
+                bnm == "ffi-ext-bytes-wrap" &&
+                xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != nil) {
+                return xaAirLCont(["err", "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
+            } else if xaAirLBuiltinSymP(bnm) != nil {
+                let bi = xaAirLRtBuiltin(bnm)
+                let cap0 = (bi == nil ? xaOpRequiredCap(bnm) : nth(3, bi))
+                let cap = ((cap0 == "dyn" && xaAirLPureCloOkP(st) != nil) ? nil : cap0)
+                let attrs = (cap == nil ? nil : [["cap", cap]])
+                let st0 = (cap == nil ? st : xaAirLStAddCap(st, xaAirCapBit(cap)))
+                let r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [["imm-sym", nm]], attrs, st0)
+                return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
+            } else if nm == "t" {
+                let r = xaAirLEmitT(st)
+                return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
+            } else if nm == "nil" {
+                let r = xaAirLEmitNil(st)
+                return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
+            } else {
+                return xaAirLCont(["err", "Unbound variable: " + nm], kstk, st)
+            }
         }
     } else if pairp(expr) {
         if xaAirLStDbg(st) == nil {
@@ -3204,7 +3204,9 @@ func xaAirLLowerDef(_ defItem: Any?, _ st: Any?) -> Any? {
 func xaAirLDefFnAttrs(_ defItem: Any?, _ retcnt: Any?) -> Any? {
     let tag = (xaListLen(defItem) > 14 ? nth(14, defItem) : nil)
     let fast = (pairp(tag) && tag.0 == "fp-contract-fast")
-    let lo = (fast != nil ? tag.1 : tag)
+    let lo1 = (fast != nil ? tag.1 : tag)
+    let sz = (pairp(lo1) && lo1.0 == "size")
+    let lo = (sz != nil ? lo1.1 : lo1)
     let a0 = ({
         if lo == "no-vec" {
             return ["loop-opt", "no-loop-vec"]
@@ -3216,7 +3218,8 @@ func xaAirLDefFnAttrs(_ defItem: Any?, _ retcnt: Any?) -> Any? {
             return nil
         }
     }())
-    let a = (fast != nil ? ("fp-contract-fast", a0) : a0)
+    let a1 = (sz != nil ? ("opt-size", a0) : a0)
+    let a = (fast != nil ? ("fp-contract-fast", a1) : a1)
     if retcnt < 0 {
         return ("var-results", a)
     } else {

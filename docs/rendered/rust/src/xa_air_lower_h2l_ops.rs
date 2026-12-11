@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4049,8 +4049,8 @@ pub fn xa_air_h2l_emit_f64_num(num_op: Val, dst: Val, facts: Val, attrs: Val, st
 }
 
 /// Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
-/// fixnum convert or cold `rt_b_f64` + unbox).
-pub fn xa_air_h2l_emit_f64_dyn_unboxed(num_op: Val, dst: Val, st: Val) -> Val {
+/// fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
+pub fn xa_air_h2l_emit_f64_dyn_unboxed_ex(num_op: Val, dst: Val, num_only_p: Val, st: Val) -> Val {
     let src = xa_air_h2l_st_src(st);
     let wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![num_op], st);
     let w = head(wr);
@@ -4075,16 +4075,369 @@ pub fn xa_air_h2l_emit_f64_dyn_unboxed(num_op: Val, dst: Val, st: Val) -> Val {
     let cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", vec![vec![sym("var"), head(sr)]], tail(sr));
     let st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cvr)], src), tail(cvr));
     let st4 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st3);
-    let bvr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), "rt_b_f64"], num_op], st4);
-    let uvr = xa_air_h2l_emit_fresh(
-        "f64",
-        "call.rt",
-        vec![vec![sym("imm-sym"), "rt_f64_unbox"], vec![sym("var"), head(bvr)]],
-        tail(bvr)
-    );
+    let uvr = if al_truthy(&(num_only_p)) {
+        xa_air_h2l_emit_fresh(
+            "f64",
+            "call.rt",
+            vec![vec![sym("imm-sym"), "rt_f64_from_i64_u"], num_op],
+            st4
+        )
+    } else {
+        {
+            let bvr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), "rt_b_f64"], num_op], st4);
+            xa_air_h2l_emit_fresh(
+                "f64",
+                "call.rt",
+                vec![vec![sym("imm-sym"), "rt_f64_unbox"], vec![sym("var"), head(bvr)]],
+                tail(bvr)
+            )
+        }
+    };
     let st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(uvr)], src), tail(uvr));
     let st6 = xa_air_h2l_open_blk(jblk, vec![vec![f_res, "f64", None]], None, st5);
     xa_air_h2l_st_set_f64map(st6, xa_sb_put(dst, f_res, xa_air_h2l_st_f64map(st6)))
+}
+
+/// Legacy wrapper for `xa-air-h2l-emit-f64-dyn-unboxed-ex` using general `rt_b_f64`.
+pub fn xa_air_h2l_emit_f64_dyn_unboxed(num_op: Val, dst: Val, st: Val) -> Val {
+    xa_air_h2l_emit_f64_dyn_unboxed_ex(num_op, dst, None, st)
+}
+
+/// True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
+/// `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
+// local
+fn xa_air_h2l_rt_num_ret_p(rtn: Val) -> Val {
+    if (rtn == "rt_add2") {
+        true
+    } else {
+        if (rtn == "rt_sub2") {
+            true
+        } else {
+            if (rtn == "rt_mul2") {
+                true
+            } else {
+                if (rtn == "rt_div2") {
+                    true
+                } else {
+                    if (rtn == "rt_mod2") {
+                        true
+                    } else {
+                        if (rtn == "rt_neg") {
+                            true
+                        } else {
+                            if (rtn == "rt_i64_to_val") {
+                                true
+                            } else {
+                                if (rtn == "rt_u64_to_val") {
+                                    true
+                                } else {
+                                    if (rtn == "rt_w1d_i64_to_val") {
+                                        true
+                                    } else {
+                                        if (rtn == "rt_w1d_u64_to_val") {
+                                            true
+                                        } else {
+                                            if (rtn == "rt_b_i64_vec_ref") {
+                                                true
+                                            } else {
+                                                if (rtn == "rt_b_i32_vec_ref") {
+                                                    true
+                                                } else {
+                                                    if (rtn == "rt_b_u8_vec_ref") {
+                                                        true
+                                                    } else {
+                                                        if (rtn == "rt_b_f64_vec_ref") {
+                                                            true
+                                                        } else {
+                                                            if (rtn == "rt_b_f32_vec_ref") {
+                                                                true
+                                                            } else {
+                                                                if (rtn == "rt_b_int") {
+                                                                    true
+                                                                } else {
+                                                                    if (rtn == "rt_b_f64_to_int") {
+                                                                        true
+                                                                    } else {
+                                                                        if (rtn == "rt_b_f64") {
+                                                                            true
+                                                                        } else {
+                                                                            if (rtn == "rt_b_f64_i64") {
+                                                                                true
+                                                                            } else {
+                                                                                if (rtn == "rt_b_f64_add") {
+                                                                                    true
+                                                                                } else {
+                                                                                    if (rtn == "rt_b_f64_sub") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        if (rtn == "rt_b_f64_mul") {
+                                                                                            true
+                                                                                        } else {
+                                                                                            if (rtn == "rt_b_f64_div") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                if (rtn == "rt_b_f64_sqrt") {
+                                                                                                    true
+                                                                                                } else {
+                                                                                                    if (rtn == "rt_b_f64_vec_sum") {
+                                                                                                        true
+                                                                                                    } else {
+                                                                                                        if (rtn == "rt_b_f64_vec_dot") {
+                                                                                                            true
+                                                                                                        } else {
+                                                                                                            if (rtn == "rt_b_i64_vec_sum") {
+                                                                                                                true
+                                                                                                            } else {
+                                                                                                                if (rtn == "rt_b_i32_vec_sum") {
+                                                                                                                    true
+                                                                                                                } else {
+                                                                                                                    if (rtn == "rt_b_u8_vec_sum") {
+                                                                                                                        true
+                                                                                                                    } else {
+                                                                                                                        if (rtn == "rt_b_bytes_byte") {
+                                                                                                                            true
+                                                                                                                        } else {
+                                                                                                                            if (rtn == "rt_b_bytes_u16_at") {
+                                                                                                                                true
+                                                                                                                            } else {
+                                                                                                                                if (rtn == "rt_b_bytes_u32_at") {
+                                                                                                                                    true
+                                                                                                                                } else {
+                                                                                                                                    if (rtn == "rt_b_bytes_u56_at") {
+                                                                                                                                        true
+                                                                                                                                    } else {
+                                                                                                                                        if (rtn == "rt_b_bytes_u64_at") {
+                                                                                                                                            true
+                                                                                                                                        } else {
+                                                                                                                                            if (rtn == "rt_b_bytes_i64_at") {
+                                                                                                                                                true
+                                                                                                                                            } else {
+                                                                                                                                                if (rtn == "rt_b_length") {
+                                                                                                                                                    true
+                                                                                                                                                } else {
+                                                                                                                                                    if (rtn == "rt_b_len") {
+                                                                                                                                                        true
+                                                                                                                                                    } else {
+                                                                                                                                                        if (rtn == "rt_b_string_length") {
+                                                                                                                                                            true
+                                                                                                                                                        } else {
+                                                                                                                                                            if (rtn == "rt_b_vec_len") {
+                                                                                                                                                                true
+                                                                                                                                                            } else {
+                                                                                                                                                                if (rtn == "rt_b_map_len") {
+                                                                                                                                                                    true
+                                                                                                                                                                } else {
+                                                                                                                                                                    if (rtn == "rt_b_slice_len") {
+                                                                                                                                                                        true
+                                                                                                                                                                    } else {
+                                                                                                                                                                        if (rtn == "rt_b_char_code") {
+                                                                                                                                                                            true
+                                                                                                                                                                        } else {
+                                                                                                                                                                            if (rtn == "rt_b_char_code_at") {
+                                                                                                                                                                                true
+                                                                                                                                                                            } else {
+                                                                                                                                                                                if (rtn == "rt_b_i64_popcnt") {
+                                                                                                                                                                                    true
+                                                                                                                                                                                } else {
+                                                                                                                                                                                    if (rtn == "rt_b_i64_ctz") {
+                                                                                                                                                                                        true
+                                                                                                                                                                                    } else {
+                                                                                                                                                                                        if (rtn == "rt_b_i64_clz") {
+                                                                                                                                                                                            true
+                                                                                                                                                                                        } else {
+                                                                                                                                                                                            al_or(string_eq_at(rtn, 0, "rt_b_fx"), || string_eq_at(rtn, 0, "rt_b_u64"))
+                                                                                                                                                                                        }
+                                                                                                                                                                                    }
+                                                                                                                                                                                }
+                                                                                                                                                                            }
+                                                                                                                                                                        }
+                                                                                                                                                                    }
+                                                                                                                                                                }
+                                                                                                                                                            }
+                                                                                                                                                        }
+                                                                                                                                                    }
+                                                                                                                                                }
+                                                                                                                                            }
+                                                                                                                                        }
+                                                                                                                                    }
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
+// local
+fn xa_air_h2l_phi_edges_num_p(ops: Val, bname: Val, pos: Val, valtbl: Val, blocks: Val, kmap: Val, fuel: Val, seen_any: Val) -> Val {
+    if ops.is_none() {
+        seen_any
+    } else if (al_eq(xa_air_v_op_tag(head(ops)), sym("blk-ref")) && (xa_air_v_op_arg1(head(ops)) == bname)) {
+        let ea = xa_air_v_op_arg2(head(ops));
+        if ((pos < xa_list_len(ea)) &&
+            al_truthy(&(xa_air_h2l_op_is_num_p(nth(pos, ea), valtbl, blocks, kmap, fuel)))) {
+            xa_air_h2l_phi_edges_num_p(tail(ops), bname, pos, valtbl, blocks, kmap, fuel, true)
+        } else {
+            sym("fail")
+        }
+    } else if al_eq(xa_air_v_op_tag(head(ops)), sym("sw-arm")) {
+        xa_air_h2l_phi_edges_num_p(cons(nth(2, head(ops)), tail(ops)), bname, pos, valtbl, blocks, kmap, fuel, seen_any)
+    } else {
+        xa_air_h2l_phi_edges_num_p(tail(ops), bname, pos, valtbl, blocks, kmap, fuel, seen_any)
+    }
+}
+
+/// Scan blocks `b..nb-1` checking that every incoming edge to block `bname` passes a numeric arg at `pos`.
+// local
+fn xa_air_h2l_phi_blks_num_p(blocks: Val, b: Val, nb: Val, bname: Val, pos: Val, valtbl: Val, kmap: Val, fuel: Val, seen_any: Val) -> Val {
+    if (b >= nb) {
+        seen_any
+    } else {
+        let tm = xa_air_blk_term(al_vec_ref(blocks, b));
+        let r = if tm.is_none() {
+            seen_any
+        } else {
+            xa_air_h2l_phi_edges_num_p(xa_air_term_args(tm), bname, pos, valtbl, blocks, kmap, fuel, seen_any)
+        };
+        if al_eq(r, sym("fail")) {
+            None
+        } else {
+            xa_air_h2l_phi_blks_num_p(blocks, al_wrap((b + 1)), nb, bname, pos, valtbl, kmap, fuel, r)
+        }
+    }
+}
+
+/// Return 0-based index of parameter `vn` in `bparams`, or -1 if absent.
+// local
+fn xa_air_h2l_bparam_pos(bparams: Val, vn: Val, i: Val) -> Val {
+    if bparams.is_none() {
+        -1
+    } else if (xa_air_v_param_name(head(bparams)) == vn) {
+        i
+    } else {
+        xa_air_h2l_bparam_pos(tail(bparams), vn, al_wrap((i + 1)))
+    }
+}
+
+/// True when AIR-H operand `opnd` is statically guaranteed to be an integer or f64 (never a string).
+// local
+fn xa_air_h2l_op_is_num_p(opnd: Val, valtbl: Val, blocks: Val, kmap: Val, fuel: Val) -> Val {
+    let tg = xa_air_v_op_tag(opnd);
+    if (al_eq(tg, sym("imm-i")) || al_eq(tg, sym("imm-f"))) {
+        true
+    } else if (!(al_eq(tg, sym("var")))) {
+        None
+    } else {
+        let vn = xa_air_v_op_arg1(opnd);
+        let km = (if kmap.is_none() { None } else { kmap.get(vn) });
+        let ve = xa_air_v_val_entry(vn, valtbl);
+        if ((km == "fix") || (km == "f64") || (km == "bigint")) {
+            true
+        } else if ve.is_none() {
+            None
+        } else if al_truthy(&({
+            let kk = xa_air_h2l_op_known_kind(opnd, kmap, valtbl, blocks);
+            if (kk == "fix") {
+                true
+            } else {
+                if (kk == "f64") {
+                    true
+                } else {
+                    (if (kk == "bigint") { true } else { xa_air_v_has_fact_p(nth(2, ve), "fix") })
+                }
+            }
+        })) {
+            true
+        } else if (numberp(nth(3, ve)) &&
+            (nth(3, ve) >= 0) &&
+            numberp(nth(4, ve)) &&
+            (nth(4, ve) >= 0) &&
+            (!blocks.is_none()) &&
+            (nth(3, ve) < blocks.len())) {
+            let ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, nth(3, ve))), nth(4, ve));
+            let op = xa_air_inst_op(ins).to_string();
+            let ias = xa_air_inst_args(ins);
+            if ((op == "h.add") ||
+                (op == "h.sub") ||
+                (op == "h.mul") ||
+                (op == "h.div") ||
+                (op == "h.mod") ||
+                (op == "h.f64.box") ||
+                (op == "l.fix.word") ||
+                al_truthy(&(string_eq_at(op, 0, "h.fx.")))) {
+                true
+            } else if ((op == "h.const") &&
+                pairp(ias) &&
+                (al_eq(xa_air_v_op_tag(head(ias)), sym("imm-i")) ||
+                    al_eq(xa_air_v_op_tag(head(ias)), sym("imm-f")))) {
+                true
+            } else if ((op == "call.rt") && pairp(ias) && al_eq(xa_air_v_op_tag(head(ias)), sym("imm-sym"))) {
+                xa_air_h2l_rt_num_ret_p(xa_air_v_op_arg1(head(ias)).to_string())
+            } else if ((op == "l.select") && (fuel > 0) && (xa_list_len(ias) == 3)) {
+                xa_air_h2l_select_num_p(nth(1, ias), nth(2, ias), valtbl, blocks, kmap, al_wrap((fuel - 1)))
+            } else if (((op == "h.refine") || (op == "h.check")) && (fuel > 0) && pairp(ias)) {
+                xa_air_h2l_op_is_num_p((if (op == "h.check") { nth(1, ias) } else { nth(0, ias) }), valtbl, blocks, kmap, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if ((fuel > 0) &&
+            numberp(nth(3, ve)) &&
+            (nth(3, ve) > 0) &&
+            (nth(4, ve) < 0) &&
+            (!blocks.is_none()) &&
+            (nth(3, ve) < blocks.len())) {
+            let blk = al_vec_ref(blocks, nth(3, ve));
+            let pos = xa_air_h2l_bparam_pos(xa_air_blk_params(blk), vn, 0);
+            if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))))) {
+                if (pos >= 0) {
+                    xa_air_h2l_phi_blks_num_p(blocks, 0, blocks.len(), xa_air_blk_name(blk), pos, valtbl, kmap, al_wrap((fuel - 1)), None)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only).
+// local
+fn xa_air_h2l_select_num_p(a: Val, b: Val, valtbl: Val, blocks: Val, kmap: Val, fuel: Val) -> Val {
+    if al_truthy(&(xa_air_h2l_op_is_num_p(a, valtbl, blocks, kmap, fuel))) {
+        xa_air_h2l_op_is_num_p(b, valtbl, blocks, kmap, fuel)
+    } else {
+        None
+    }
 }
 
 /// Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
@@ -4373,12 +4726,15 @@ pub fn xa_air_h2l_check_known_p(kind: Val, x_op: Val, kmap: Val) -> Val {
 
 /// Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
-    let dsts = xa_air_inst_dsts(ins);
-    let op0 = xa_air_inst_op(ins);
+    let isv = vecp(ins);
+    let dsts = (if al_truthy(&(isv)) { ins[1] } else { xa_air_inst_dsts(ins) });
+    let op0 = (if al_truthy(&(isv)) { ins[2] } else { xa_air_inst_op(ins) });
     let op = (if stringp(op0) { op0 } else { op0.to_string() });
-    let src = xa_air_inst_src(ins);
-    let st0 = xa_air_h2l_st_set_src(st, src);
-    let action = xa_air_h2l_vs_action(dsts, xa_air_h2l_st_vs(st0));
+    let src = (if al_truthy(&(isv)) { ins[5] } else { xa_air_inst_src(ins) });
+    let c0st = st[5];
+    let st0 = (if al_eq(c0st[3], src) { st } else { xa_air_h2l_st_set_src(st, src) });
+    let vs = xa_air_h2l_st_vs(st0);
+    let action = (if vs.is_none() { None } else { xa_air_h2l_vs_action(dsts, vs) });
     if al_eq(action, sym("skip")) {
         st0
     } else if (!action.is_none()) {
@@ -4391,35 +4747,66 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
             st0
         )
     } else {
-        let orig_args = xa_air_inst_args(ins);
-        let subst = xa_air_h2l_st_subst(st0);
+        let orig_args = (if al_truthy(&(isv)) { ins[3] } else { xa_air_inst_args(ins) });
+        let subst = st0[5][2];
         let args = if (orig_args.is_none() || (subst.len() == 0)) {
             orig_args
         } else {
             xa_air_h2l_subst_scan(orig_args, orig_args, subst)
         };
-        if (op == "h.const") {
-            xa_air_h2l_f64_const_raw(dsts, args, xa_air_h2l_emit_inst(ins, st0))
-        } else if ((op == "call") &&
-            (!(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0)).is_none())) {
-            xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0), dsts, args, xa_air_inst_attrs(ins), st0)
-        } else if (al_truthy(&(string_eq_at(op, 0, "l."))) || (op == "call") || (op == "call.clo")) {
-            let a0 = xa_air_inst_attrs(ins);
-            let a1 = if ((op == "call") && (!(xa_air_v_get_attr(a0, "bmask")).is_none())) {
-                xa_air_h2l_drop_attr(a0, "bmask")
+        let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
+        if ((c0 == 104) && (op == "h.const")) {
+            let st1 = xa_air_h2l_emit_inst(ins, st0);
+            if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-data"))) {
+                xa_air_h2l_f64_const_raw(dsts, args, st1)
             } else {
-                a0
-            };
+                st1
+            }
+        } else if ((c0 == 99) && (op == "call")) {
+            let a0 = (if al_truthy(&(isv)) { ins[6] } else { xa_air_inst_attrs(ins) });
+            let gc = xa_air_h2l_getor_callee(args, dsts, a0, valtbl, blocks, st0);
+            if (!gc.is_none()) {
+                xa_air_h2l_lower_get_or(gc, dsts, args, a0, st0)
+            } else {
+                let a1 = if ((!a0.is_none()) && (!(xa_air_v_get_attr(a0, "bmask")).is_none())) {
+                    xa_air_h2l_drop_attr(a0, "bmask")
+                } else {
+                    a0
+                };
+                xa_air_h2l_emit_inst(
+                    if (al_eq(args, orig_args) && al_eq(a1, a0)) {
+                        ins
+                    } else {
+                        xa_air_mk_inst(
+                            dsts,
+                            op0,
+                            args,
+                            (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) }),
+                            src,
+                            a1
+                        )
+                    },
+                    st0
+                )
+            }
+        } else if (((c0 == 108) && al_truthy(&(string_eq_at(op, 0, "l.")))) || ((c0 == 99) && (op == "call.clo"))) {
             xa_air_h2l_emit_inst(
-                if (al_eq(args, orig_args) && al_eq(a1, a0)) {
+                if al_eq(args, orig_args) {
                     ins
                 } else {
-                    xa_air_mk_inst(dsts, op0, args, xa_air_inst_facts(ins), src, a1)
+                    xa_air_mk_inst(
+                        dsts,
+                        op0,
+                        args,
+                        (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) }),
+                        src,
+                        (if al_truthy(&(isv)) { ins[6] } else { xa_air_inst_attrs(ins) })
+                    )
                 },
                 st0
             )
         } else {
-            xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, xa_air_inst_facts(ins), src, xa_air_inst_attrs(ins), subst, valtbl, blocks, st0)
+            xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) }), src, (if al_truthy(&(isv)) { ins[6] } else { xa_air_inst_attrs(ins) }), subst, valtbl, blocks, st0)
         }
     }
 }
@@ -5267,7 +5654,7 @@ fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
             (!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
             al_truthy(&(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"))))) {
         xa_air_h2l_emit_f64_to_int(cname, nth(1, args), xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"), dst, st0)
-    } else if ((cname == "rt_b_f64") &&
+    } else if (((cname == "rt_b_f64") || (cname == "rt_b_f64_i64")) &&
         (xa_list_len(args) == 2) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
         let b_const = xa_air_h2l_const_fixnum(nth(1, args), valtbl, blocks);
@@ -5276,16 +5663,37 @@ fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
         } else {
             xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
         };
+        let uvf = xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0);
+        let kf64 = if (!uvf.is_none()) {
+            true
+        } else {
+            xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64")
+        };
         let non_str = (
             (!(al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(1, orig_args), kmap, valtbl, blocks, "string"))))) ||
             (!(al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(1, args), kmap, valtbl, blocks, "string")))))
         );
+        let num_p = if (cname == "rt_b_f64_i64") {
+            true
+        } else {
+            if al_truthy(&(non_str)) {
+                non_str
+            } else {
+                al_or(
+                    xa_air_h2l_op_is_num_p(nth(1, orig_args), valtbl, blocks, kmap, 3),
+                    || xa_air_h2l_op_is_num_p(nth(1, args), valtbl, blocks, kmap, 3)
+                )
+            }
+        };
         if al_truthy(&(kfix1)) {
             xa_air_h2l_emit_f64_from_fix(nth(1, args), b_const, dst, facts, attrs, st0)
-        } else if al_truthy(&(non_str)) {
-            xa_air_h2l_emit_f64_num(nth(1, args), dst, facts, attrs, st0)
+        } else if al_truthy(&(kf64)) {
+            let fr = xa_air_h2l_unbox_f64_chk(nth(1, args), true, None, src, st0);
+            tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
         } else if ((!dst.is_none()) && al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0))))) {
-            xa_air_h2l_emit_f64_dyn_unboxed(nth(1, args), dst, st0)
+            xa_air_h2l_emit_f64_dyn_unboxed_ex(nth(1, args), dst, num_p, st0)
+        } else if al_truthy(&(num_p)) {
+            xa_air_h2l_emit_f64_num(nth(1, args), dst, facts, attrs, st0)
         } else {
             xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
         }

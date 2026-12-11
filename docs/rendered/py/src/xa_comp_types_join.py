@@ -3268,11 +3268,7 @@ def xa_gtyp_quote_cont_elem(fr, rem, val, dyn):
     todo = nth(5, fr)
     nrm = nth(6, fr)
     was_het = al_equal(acc, "__het__")
-    sval = (
-        None
-        if (al_eq(acc, sym("init")) or al_truthy(was_het) or (val is None))
-        else xa_gtyp_strip_vec_tp(val)
-    )
+    sval = (None if (al_eq(acc, sym("init")) or al_truthy(was_het) or (val is None)) else (val if stringp(val) else xa_gtyp_strip_vec_tp(val)))
     if ((not (sval is None)) and al_equal(sval, acc)):
         hr = (
             cons(hds, hn)
@@ -3282,14 +3278,18 @@ def xa_gtyp_quote_cont_elem(fr, rem, val, dyn):
         return xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn, nrm)
     else:
         subst = head(dyn)
-        d2 = (None if al_truthy(was_het) else xa_gtyp_quote_wd(val, subst))
+        d2 = (None if al_truthy(was_het) else (val if stringp(val) else xa_gtyp_quote_wd(val, subst)))
         if ((not al_truthy(was_het)) and
             (not al_eq(acc, sym("init"))) and
             (not (acc is None)) and
             (not al_equal(acc, "__err__")) and
             al_equal(d2, acc) and
             ((pairp(nrm) and al_eq(head(nrm), subst)) or al_equal(xa_gtyp_quote_wd(acc, subst), acc))):
-            hr = xa_gtyp_quote_add_hds_raw(val, subst, hds, hn)
+            hr = (
+                cons(sym("bad"), hn)
+                if al_eq(hds, sym("bad"))
+                else xa_gtyp_quote_add_hds_raw(val, subst, hds, hn)
+            )
             return xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn, [subst])
         else:
             return xa_gtyp_quote_join_elem(acc, hasany, hds, hn, todo, rem, val, dyn, (["__het__", hasany, dyn] if al_truthy(was_het) else xa_gtyp_quote_join1(acc, hasany, d2, dyn)))
@@ -3301,20 +3301,16 @@ def xa_gtyp_quote_join_elem(acc, hasany, hds, hn, todo, rem, val, dyn, jr):
     nacc = nth(0, jr)
     nhasany = nth(1, jr)
     dyn1 = nth(2, jr)
-    hr = (
-        (
-            lambda h0:
-                xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
-        )((
-                hds
-                if (al_truthy(was_het) or
-                    al_eq(hds, sym("bad")) or
-                    al_truthy(xa_gtyp_quote_close_hds(hds, head(dyn1))))
-                else sym("bad")
-            ))
-        if al_equal(nacc, "__het__")
-        else xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn)
-    )
+    hr = ((
+        lambda h0:
+            xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
+    )((
+            hds
+            if (al_truthy(was_het) or
+                al_eq(hds, sym("bad")) or
+                al_truthy(xa_gtyp_quote_close_hds(hds, head(dyn1))))
+            else sym("bad")
+        )) if al_equal(nacc, "__het__") else (cons(sym("bad"), hn) if al_eq(hds, sym("bad")) else xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn)))
     nhds = head(hr)
     nhn = tail(hr)
     if (al_equal(nacc, "__het__") and al_eq(nhds, sym("bad"))):

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 60 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 60 effectful]
 // effects: sys-exec=13
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -946,12 +946,36 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
     }
 }
 
+/// Return the effective optimization flag (`-O1`, `-O2`, or `-Os`) from CLI options `opts`.
+// local
+fn xac_opt_flag(opts: XacOpts) -> String {
+    if al_truthy(&(opts.get("opt-size"))) {
+        "-Os"
+    } else if al_truthy(&(opts.get("o2"))) {
+        "-O2"
+    } else {
+        "-O1"
+    }
+}
+
+/// Return the S-expression encoding of the optimization level (`size`, `t`, or `nil`) for compiler `--args`.
+// local
+fn xac_o2_sexp(opts: XacOpts) -> String {
+    if al_truthy(&(opts.get("opt-size"))) {
+        "size"
+    } else if al_truthy(&(opts.get("o2"))) {
+        "t"
+    } else {
+        "nil"
+    }
+}
+
 /// Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
 /// `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
 pub fn xac_air_full_prof_args(opts: XacOpts) -> String {
     let trace_raw = opts.get("trace");
     let trace_enc = (if trace_raw.is_none() { "nil" } else { xac_lisp_str(trace_raw) });
-    concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(&(opts.get("no-shake"))) { "nil " } else { "t " }), (if al_truthy(&(opts.get("profile"))) { "t " } else { "nil " }), "t ", (if al_truthy(&(opts.get("o2"))) { "t " } else { "nil " }), (if al_truthy(&(opts.get("check-contracts"))) { "t " } else { "nil " }), trace_enc, ")")
+    concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(&(opts.get("no-shake"))) { "nil " } else { "t " }), (if al_truthy(&(opts.get("profile"))) { "t " } else { "nil " }), "t ", xac_o2_sexp(opts), " ", (if al_truthy(&(opts.get("check-contracts"))) { "t " } else { "nil " }), trace_enc, ")")
 }
 
 /// Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
@@ -1287,7 +1311,10 @@ pub fn xac_acr_opts_entry_p(opts: XacOpts) -> bool {
     let caps = opts.get("caps");
     (
         ((!caps.is_none()) && (!(caps == "all"))) ||
-        ((!opts.get("check-contracts").is_none()) || (!opts.get("debug-spec").is_none()))
+        (
+            (!opts.get("check-contracts").is_none()) ||
+            ((!opts.get("debug-spec").is_none()) || (!opts.get("opt-size").is_none()))
+        )
     )
 }
 
@@ -1295,7 +1322,7 @@ pub fn xac_acr_opts_entry_p(opts: XacOpts) -> bool {
 /// `xac-debug-spec` source description or nil.
 pub fn xac_acr_opts_args(opts: XacOpts) -> String {
     let spec = opts.get("debug-spec");
-    concat("(", (if al_truthy(&(opts.get("o2"))) { "t " } else { "nil " }), (if al_truthy(&(opts.get("acr-coop"))) { "nil " } else { "t " }), (if al_truthy(&(opts.get("acr-rt-qos"))) { "t " } else { "nil " }), xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(&(opts.get("check-contracts"))) { "t " } else { "nil " }), (if spec.is_none() { "nil" } else { spec }), ")")
+    concat("(", xac_o2_sexp(opts), " ", (if al_truthy(&(opts.get("acr-coop"))) { "nil " } else { "t " }), (if al_truthy(&(opts.get("acr-rt-qos"))) { "t " } else { "nil " }), xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(&(opts.get("check-contracts"))) { "t " } else { "nil " }), (if spec.is_none() { "nil" } else { spec }), ")")
 }
 
 /// Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
@@ -1321,7 +1348,11 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
                 if (!opts.get("check-contracts").is_none()) {
                     true
                 } else {
-                    (if (!opts.get("trace").is_none()) { true } else { opts.get("no-shake") })
+                    if (!opts.get("trace").is_none()) {
+                        true
+                    } else {
+                        (if (!opts.get("opt-size").is_none()) { true } else { opts.get("no-shake") })
+                    }
                 }
             }
         );
@@ -2157,7 +2188,7 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r2d = (if (!dp_f.is_none()) { cons(dp_f, r2d0) } else { r2d0 });
     let fpc = opts.get("fp-contract");
     let r2e = (if fpc.is_none() { r2d } else { cons(concat("--fp-contract=", fpc), r2d) });
-    let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2e);
+    let r3 = cons(xac_opt_flag(opts), r2e);
     let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));
     reverse(r4)
 }
@@ -2192,7 +2223,7 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
     let r4 = xac_push_opt_kv(r3, "--minos", opts.get("minos"));
     let r5 = xac_push_opt_kv(r4, "--sdk-version", opts.get("sdk-version"));
     let r5a = xac_push_opt_kv(r5, "--gc-size", opts.get("gc-size"));
-    let r6 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r5a);
+    let r6 = cons(xac_opt_flag(opts), r5a);
     let r7 = xac_push_opt_kv(r6, "--caps", opts.get("caps"));
     let r8 = (if al_truthy(&(opts.get("no-typecheck"))) { cons("--no-typecheck", r7) } else { (if al_truthy(&(opts.get("strict-types"))) { cons("--strict-types", r7) } else { r7 }) });
     let r9 = cons((if al_truthy(&(opts.get("no-shake"))) { "--no-shake" } else { "--shake" }), r8);

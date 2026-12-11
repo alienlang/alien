@@ -1149,7 +1149,7 @@ template <typename A = AlVal>
     const auto n = xaire_list_len(form);
     if (al_equal(hd, "kind") && (n == int64_t{2})) {
       const auto k = xaire_ident_str(al_nth(int64_t{1}, form));
-      if (al_is_str(k) && (!al_is_null(xaire_kind_info(k)))) {
+      if (al_is_str(k) && (al_equal(k, "list") || (!al_is_null(xaire_kind_info(k))))) {
         return xaire_ok(al_list("kind", k));
       } else {
         return xaire_err("invalid kind in fact");
@@ -1175,6 +1175,20 @@ template <typename A = AlVal>
         return xaire_ok(al_list("len-of", vn));
       } else {
         return xaire_err("invalid len-of in fact");
+      }
+    } else if (al_equal(hd, "len-is") && (n == int64_t{2})) {
+      const auto k = al_nth(int64_t{1}, form);
+      if (al_is_int(k) && (!al_is_f64(k)) && (k >= int64_t{0}) && (k <= int64_t{1048576})) {
+        return xaire_ok(al_list("len-is", k));
+      } else {
+        return xaire_err("invalid len-is in fact");
+      }
+    } else if (al_equal(hd, "len-class") && (n == int64_t{2})) {
+      const auto c = xaire_ident_str(al_nth(int64_t{1}, form));
+      if (al_is_str(c) && (al_len(c) > int64_t{0})) {
+        return xaire_ok(al_list("len-class", c));
+      } else {
+        return xaire_err("invalid len-class in fact");
       }
     } else if (al_equal(hd, "len-lin") && (n >= int64_t{2})) {
       return xaire_parse_len_lin(form);

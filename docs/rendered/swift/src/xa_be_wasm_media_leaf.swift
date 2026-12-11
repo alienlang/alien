@@ -4462,6 +4462,8 @@ func xaBeWasmScfgEmitGuardedLoop(_ blks: Any?, _ bi: Any?, _ le: Any?, _ lend: A
     }())
     let fxFast0 = (fx_2.merging(["mchk-skip": skFast]) { _, new in new }).merging(["vp-skip": vpFast]) { _, new in new }
     let fxFast = (bm1 != nil ? fxFast0.merging(["b32-map": bm1]) { _, new in new } : fxFast0)
+    let simdM = ((canB32 != nil && !(xaBeWasmO(mc, "no-simd") != nil) && !(xaBeWasmO(mc, "compact") != nil)) ? xaBeWasmF64x2MatchDist(blks, bi, le, ivSym, bm1, fxFast) : nil)
+    let preR = (simdM == nil ? (nth(1, hb), nth(2, hb)) : xaBeWasmEmitF64x2DistPreloop(simdM, fxFast, nth(2, hb), nth(1, hb)))
     let rf = xaBeWasmScfgEmitInnerLoop(
         blks,
         bi,
@@ -4472,8 +4474,8 @@ func xaBeWasmScfgEmitGuardedLoop(_ blks: Any?, _ bi: Any?, _ le: Any?, _ lend: A
         iskip,
         lsIf,
         fxFast,
-        nth(2, hb),
-        nth(1, hb),
+        preR.1,
+        preR.0,
         ivSym
     )
     let rs = xaBeWasmScfgEmitInnerLoop(
@@ -5938,8 +5940,26 @@ private func xaBeWasmVlhGuardSpecs(_ specs: Any?, _ ivOp: Any?, _ fx_2: Any?, _ 
 }
 
 /// Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+/// Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+/// `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
 func xaBeWasmVmemAddrUnck(_ base: Any?, _ off: Any?, _ maxMo: Any?, _ fx_2: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    if xaAirVOpTag(off) == "imm-i" {
+    let bm = fx_2["b32-map"]
+    let bl = ((bm != nil && xaAirVOpTag(base) == "var") ? bm[String(xaAirVOpArg1(base))] : nil)
+    let sp = fx_2["mchk-span"]
+    let aff = (sp == nil ? nil : sp["aff"])
+    let ap = ((aff != nil && xaAirVOpTag(off) == "var") ? aff[String(xaAirVOpArg1(off))] : nil)
+    let il = ((bm != nil && ap != nil && ap.1 >= 0 && ap.1 <= maxMo) ? bm[ap.0] : nil)
+    if il != nil {
+        let r0 = ({
+            if bl != nil {
+                return (xaObjWasmLocalGet(bl, acc), mc)
+            } else {
+                let rb = xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
+                return (xaObjWasmOp(167, rb.0), rb.1)
+            }
+        }())
+        return [xaObjWasmOp(106, xaObjWasmLocalGet(il, r0.0)), r0.1, ap.1]
+    } else if xaAirVOpTag(off) == "imm-i" {
         let k = xaAirVOpArg1(off)
         let r0 = xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
         if (k >= 0 && k <= maxMo) {
@@ -5970,7 +5990,16 @@ func xaBeWasmEmitVmem(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ storeP: Any?, _ fx_
     let _vi = xaBeWasmVinfo((storeP != nil ? xaBeWasmVopTy(nth(3, args), fx_2) : xaAirVDstType(dsts.0)))
     let skip = fx_2["mchk-skip"]
     let unck = (skip != nil && (skip[(bi * 4294967296) + ii]) != nil)
-    let r0 = (unck != nil ? xaBeWasmVmemAddrUnck(nth(1, args), nth(2, args), 4096, fx_2, mc, acc) : xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx_2, mc, acc))
+    let r0 = ({
+        if unck != nil {
+            return xaBeWasmVmemAddrUnck(nth(1, args), nth(2, args), 4096, fx_2, mc, acc)
+        } else if xaBeWasmInlineMemP(bi, fx_2, mc) != nil {
+            let ri = xaBeWasmAddrInline(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
+            return [ri.0, ri.1, xaBeWasmMoff(nth(2, args))]
+        } else {
+            return xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx_2, mc, acc)
+        }
+    }())
     if storeP != nil {
         let r1 = xaBeWasmOp(nth(3, args), 123, nil, fx_2, nth(1, r0), r0.0)
         return (xaBeWasmStoreTyO("vec", nth(2, r0), r1.0), r1.1)

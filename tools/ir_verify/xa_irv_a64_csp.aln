@@ -507,7 +507,7 @@
         "rt_b_fx_eq" "rt_b_fxand" "rt_b_fxxor" "rt_b_fxshl" "rt_b_fxshr" "rt_b_pairp" "rt_b_equal" "rt_el_core" "rt_b_fx_add"
         "rt_b_fx_sub" "rt_b_fx_mul" "rt_b_fx_div" "rt_b_fx_mod" "rt_b_slicep" "rt_b_length" "rt_b_f64_lt" "rt_b_f64_gt"
         "rt_b_f64_eq" "rt_rem_slot" "rt_b_num_eq" "rt_f64_both" "rt_b_symbolp" "rt_b_stringp" "rt_b_numberp" "rt_b_futurep"
-        "rt_b_u8_vecp" "rt_b_vec_len" "rt_b_map_len" "rt_slice_chk" "rt_b_map_has" "rt_b_map_get" "rt_f64_unbox" "rt_crc32c_hw"
+        "rt_b_u8_vecp" "rt_b_vec_len" "rt_b_map_len" "rt_slice_chk" "rt_b_map_has" "rt_b_map_get" "rt_f64_unbox" "rt_f64_from_i64_u" "rt_crc32c_hw"
         "rt_b_fx_sub_v" "rt_b_f64_vecp" "rt_b_i64_vecp" "rt_b_f32_vecp" "rt_b_i32_vecp" "rt_equal_bool" "rt_b_slice_eq"
         "rt_val_to_i64" "rt_ryu_ent_mv" "rt_ryu_format" "rt_err_u8_rng" "rt_err_i32_rng" "rt_b_functionp" "rt_b_slice_len"
         "rt_b_char_code" "rt_b_slice_ref" "rt_arena_enter" "rt_big_cmp_abs" "rt_b_u8_vec_len" "rt_b_u8_vec_ref" "rt_b_u8_vec_sum"

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 89 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -157,6 +157,8 @@ struct AlPair {
   operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
 };
 
+using AlMap = std::unordered_map<AlVal, AlVal>;
+
 template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
@@ -177,6 +179,8 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -210,6 +214,18 @@ template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) + AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -318,10 +334,37 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   (out.append(al_str(args)), ...);
   return out;
 }
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
+}
+template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_put(*mp, k, v);
+    return AlMap{{AlVal(k), AlVal(v)}};
+  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {
+    DM r = m; const int64_t idx = al_int(k);
+    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);
+    return r;
+  } else { (void)m; (void)k; (void)v; return AlMap{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
+}
+inline std::string al_string_downcase(std::string s) {
+  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
+  return s;
 }
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
@@ -358,6 +401,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 [[nodiscard]] AlVal xa_rt_ffi_bmi2_x64_ir();
 [[nodiscard]] AlVal xa_air_m4b_tramp_fpx_override(auto word, auto prefix, auto disabled, auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_detect_f16c(auto acc);
+[[nodiscard]] AlVal xa_ffi_cstr_leaf_tramp_try(auto d, auto flbl, auto fn_lbl_map, auto idx, auto td);
 
 /// Set up the native thread/heap and find xa-cli-main in the finished export table (optional `--` list build).
 [[nodiscard]] AlVal xa_air_m4b_tramp_start_prefix_ir_opts(auto dd_p, auto acc) {
@@ -3584,6 +3628,527 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       );
     } else {
       return xa_rt_bmi2_probe_key(al_tail(ir), imm, acc, n);
+    }
+  }
+}
+
+/// Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str` leaf entry.
+[[nodiscard]] AlVal xa_ffi_cstr_leaf_target_p(auto td) {
+  return al_or(
+    al_is_null(td),
+    [&]() -> AlVal {
+      return al_and(
+        xa_tgt_x64_p(td),
+        [&]() -> AlVal {
+          return ((!al_truthy(xa_tgt_win64_abi_p(td))) && (!al_truthy(xa_tgt_android_p(td))));
+        }
+      );
+    }
+  );
+}
+
+/// Report whether `ret-ty` is a scalar C return type supported by the zero-copy `c-str` leaf wrapper.
+[[nodiscard]] AlVal xa_ffi_cstr_ret_ok_p(auto ret_ty) {
+  return xa_be_x64_leaf_in_p(
+    ret_ty,
+    sexp("i64", "int", "u64", "c-ptr", "i32", "u32", "bool", "void")
+  );
+}
+
+/// Report whether `ret-ty` requires the AIR-L closure to prove a tagged fixnum return value.
+[[nodiscard]] AlVal xa_ffi_cstr_ret_fix_p(auto ret_ty) {
+  return xa_be_x64_leaf_in_p(ret_ty, sexp("i64", "int", "u64", "c-ptr", "i32", "u32"));
+}
+
+/// Check `export-c` signature eligibility: 1..6 SysV GPR params with at least one `c-str` and a supported scalar return.
+[[nodiscard]] AlVal xa_ffi_cstr_sig_ok_p(auto params, auto ret_ty, auto n, auto has_cstr) {
+  if (al_is_null(params)) {
+    return al_and(has_cstr, [&]() -> AlVal { return xa_ffi_cstr_ret_ok_p(ret_ty); });
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    if (n >= int64_t{6}) {
+      return nullptr;
+    } else if (al_equal(fty, "c-str")) {
+      return xa_ffi_cstr_sig_ok_p(al_tail(params), ret_ty, al_fx_add(n, int64_t{1}), true);
+    } else if (al_truthy(xa_be_x64_leaf_int_fty_p(fty)) || al_equal(fty, "bool")) {
+      return xa_ffi_cstr_sig_ok_p(al_tail(params), ret_ty, al_fx_add(n, int64_t{1}), has_cstr);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Return SysV GPR numbers holding `c-str` parameters at root entry.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_cstr_regs(auto params, auto gi, auto acc) {
+  if (al_is_null(params)) {
+    return acc;
+  } else {
+    return xa_ffi_cstr_cstr_regs(
+      al_tail(params),
+      al_fx_add(gi, int64_t{1}),
+      al_if(al_equal(xa_be_x64_param_fty(al_head(params)), "c-str"), [&]() { return al_cons(al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9})), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Count `c-str` parameters in `params`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_cnt_cstr(auto params, auto n) {
+  if (al_is_null(params)) {
+    return n;
+  } else {
+    return xa_ffi_cstr_cnt_cstr(
+      al_tail(params),
+      al_if(al_equal(xa_be_x64_param_fty(al_head(params)), "c-str"), [&]() { return al_fx_add(n, int64_t{1}); }, [&]() { return n; })
+    );
+  }
+}
+
+/// Compute wrapper stack frame size `W >= raw` with `W % 16 == 8` (24 bytes for single `c-str` arg).
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_frame_size(auto ng, auto nc) {
+  if ((ng == int64_t{1}) && (nc == int64_t{1})) {
+    return int64_t{24};
+  } else {
+    const auto raw = al_fx_add(al_fx_mul(ng, int64_t{8}), al_fx_mul(nc, int64_t{24}));
+    const auto rem = (raw & int64_t{15});
+    if (rem <= int64_t{8}) {
+      return al_fx_add(al_fx_sub(raw, rem), int64_t{8});
+    } else {
+      return al_fx_add(al_fx_sub(raw, rem), int64_t{24});
+    }
+  }
+}
+
+/// Emit NULL checks (`test r, r; je l-slow`) for every `c-str` parameter register onto reversed `acc`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_null_chks(auto params, auto gi, auto l_slow, auto acc) {
+  if (al_is_null(params)) {
+    return acc;
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    const auto reg = al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
+    return xa_ffi_cstr_null_chks(
+      al_tail(params),
+      al_fx_add(gi, int64_t{1}),
+      l_slow,
+      al_if(al_equal(fty, "c-str"), [&]() { return al_cons(al_list(int64_t{5}, "e", l_slow), al_cons(al_list(int64_t{28}, reg, reg), acc)); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame).
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_save_args(auto ng, auto nc, auto i, auto acc) {
+  if ((ng == int64_t{1}) && (nc == int64_t{1})) {
+    return al_cons(al_list(int64_t{3}, int64_t{4}, int64_t{16}, int64_t{7}), acc);
+  } else if (i >= ng) {
+    return acc;
+  } else {
+    return xa_ffi_cstr_save_args(
+      ng,
+      nc,
+      al_fx_add(i, int64_t{1}),
+      al_cons(al_list(
+        int64_t{3},
+        int64_t{4},
+        al_fx_mul(i, int64_t{8}),
+        al_nth(i, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}))
+      ), acc)
+    );
+  }
+}
+
+/// Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_restore_args(auto ng, auto nc, auto i, auto acc) {
+  if ((ng == int64_t{1}) && (nc == int64_t{1})) {
+    return al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{4}, int64_t{16}), acc);
+  } else if (i >= ng) {
+    return acc;
+  } else {
+    return xa_ffi_cstr_restore_args(
+      ng,
+      nc,
+      al_fx_add(i, int64_t{1}),
+      al_cons(al_list(
+        int64_t{2},
+        al_nth(i, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9})),
+        int64_t{4},
+        al_fx_mul(i, int64_t{8})
+      ), acc)
+    );
+  }
+}
+
+/// Emit `rt_lib_cstr_len` + 24-byte stack descriptor stores for each `c-str` parameter onto reversed `acc`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_emit_descs(auto params, auto gi, auto ng, auto nc, auto doff, auto l_bail, auto first_p, auto acc) {
+  if (al_is_null(params)) {
+    return acc;
+  } else if (!(al_equal(xa_be_x64_param_fty(al_head(params)), "c-str"))) {
+    return xa_ffi_cstr_emit_descs(
+      al_tail(params),
+      al_fx_add(gi, int64_t{1}),
+      ng,
+      nc,
+      doff,
+      l_bail,
+      first_p,
+      acc
+    );
+  } else {
+    const auto one_cstr = ((ng == int64_t{1}) && (nc == int64_t{1}));
+    const auto a0 = al_if((al_truthy(first_p) && (gi == int64_t{0})), [&]() { return acc; }, [&]() { return al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc); });
+    const auto a1 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = a0;
+      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{9}, "rt_lib_cstr_len"), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{28}, int64_t{0}, int64_t{0}), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{5}, "s", l_bail), _x_th_3);
+      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{142}, int64_t{4}, doff, int64_t{-1}), _x_th_4);
+      return al_cons(al_list(int64_t{3}, int64_t{4}, al_fx_add(doff, int64_t{8}), int64_t{0}), _x_th_5);
+    }();
+    const auto a2 = al_if(al_truthy(one_cstr), [&]() { return a1; }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{4}, al_fx_add(doff, int64_t{16}), int64_t{11}), al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{4}, al_fx_mul(gi, int64_t{8})), a1)); });
+    return xa_ffi_cstr_emit_descs(
+      al_tail(params),
+      al_fx_add(gi, int64_t{1}),
+      ng,
+      nc,
+      al_fx_add(doff, int64_t{24}),
+      l_bail,
+      nullptr,
+      a2
+    );
+  }
+}
+
+/// Load Alien argument registers `rdi..r9` from saved C args and stack borrowed descriptors onto reversed `acc`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_load_args(auto params, auto gi, auto ng, auto nc, auto doff, auto acc) {
+  if (al_is_null(params)) {
+    return acc;
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    const auto reg = al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
+    if (al_equal(fty, "c-str")) {
+      return xa_ffi_cstr_load_args(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        ng,
+        nc,
+        al_fx_add(doff, int64_t{24}),
+        al_cons(al_list(int64_t{14}, reg, int64_t{4}, al_fx_add(doff, int64_t{2})), acc)
+      );
+    } else if (al_equal(fty, "i64") ||
+      al_equal(fty, "int") ||
+      al_equal(fty, "u64") ||
+      al_equal(fty, "c-ptr")) {
+      return xa_ffi_cstr_load_args(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        ng,
+        nc,
+        doff,
+        al_cons(al_list(int64_t{34}, reg, int64_t{3}), al_cons(al_list(int64_t{2}, reg, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc))
+      );
+    } else if (al_equal(fty, "i32")) {
+      return xa_ffi_cstr_load_args(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        ng,
+        nc,
+        doff,
+        al_cons(al_list(int64_t{34}, reg, int64_t{3}), al_cons(al_list(int64_t{145}, int64_t{32}, reg, reg), al_cons(al_list(int64_t{2}, reg, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc)))
+      );
+    } else if (al_equal(fty, "u32")) {
+      return xa_ffi_cstr_load_args(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        ng,
+        nc,
+        doff,
+        al_cons(al_list(int64_t{34}, reg, int64_t{3}), al_cons(al_list(int64_t{56}, reg, reg), al_cons(al_list(int64_t{2}, reg, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc)))
+      );
+    } else if (al_equal(fty, "bool")) {
+      return xa_ffi_cstr_load_args(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        ng,
+        nc,
+        doff,
+        [&]() -> AlVal {
+          [[maybe_unused]] const auto _x_th_1 = acc;
+          [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{38}, reg, int64_t{4}, al_fx_mul(gi, int64_t{8})), _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{141}, reg), _x_th_2);
+          [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{28}, reg, reg), _x_th_3);
+          [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{4}, int64_t{11}, int64_t{7}), _x_th_4);
+          [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{16}, int64_t{10}, "rt_val_t"), _x_th_5);
+          [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{76}, "ne", int64_t{11}, int64_t{10}), _x_th_6);
+          return al_cons(al_list(int64_t{1}, reg, int64_t{11}), _x_th_7);
+        }()
+      );
+    } else {
+      return xa_ffi_cstr_load_args(al_tail(params), al_fx_add(gi, int64_t{1}), ng, nc, doff, acc);
+    }
+  }
+}
+
+/// Emit scalar C return conversion and range-check bailout for `ret-ty` onto reversed `acc`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_ret_conv(auto ret_ty, auto l_bail, auto acc) {
+  if (al_equal(ret_ty, "i64") || al_equal(ret_ty, "int")) {
+    return al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), acc);
+  } else if (al_equal(ret_ty, "u64") || al_equal(ret_ty, "c-ptr")) {
+    return al_cons(al_list(int64_t{5}, "s", l_bail), al_cons(al_list(int64_t{28}, int64_t{0}, int64_t{0}), al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), acc)));
+  } else if (al_equal(ret_ty, "i32")) {
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{145}, int64_t{32}, int64_t{11}, int64_t{0}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{22}, int64_t{0}, int64_t{11}), _x_th_3);
+    return al_cons(al_list(int64_t{5}, "ne", l_bail), _x_th_4);
+  } else if (al_equal(ret_ty, "u32")) {
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{0}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{35}, int64_t{11}, int64_t{32}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_4);
+    return al_cons(al_list(int64_t{5}, "ne", l_bail), _x_th_5);
+  } else if (al_equal(ret_ty, "bool")) {
+    return al_cons(al_list(int64_t{141}, int64_t{0}), al_cons(al_list(int64_t{140}, "ne", int64_t{0}), al_cons(al_list(int64_t{10}, int64_t{0}, int64_t{7}), acc)));
+  } else {
+    return acc;
+  }
+}
+
+/// Assign unique STB_LOCAL clone symbols `xa_cz_<c-sym>_<k>` so each clone receives its own DWARF FDE.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_cl_map(auto order, auto c_sym, auto k, auto m) {
+  if (al_is_null(order)) {
+    return m;
+  } else {
+    return xa_ffi_cstr_cl_map(
+      al_tail(order),
+      c_sym,
+      al_fx_add(k, int64_t{1}),
+      al_put(m, al_head(order), al_cat("xa_cz_", al_cat(c_sym, al_cat("_", al_str(k)))))
+    );
+  }
+}
+
+/// Clone every verified user function in `order`, returning concatenated MIR or nil if any clone fails.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_clone_all(auto order, auto idx, auto cl_map, auto only_bor, auto root_lbl, auto root_cregs, auto c_sym, auto k, auto acc) {
+  if (al_is_null(order)) {
+    return xa_obj_flatten_irs_rev(al_reverse(acc), nullptr);
+  } else {
+    const auto hlbl = al_head(order);
+    const auto hit = al_get(idx, hlbl);
+    const auto l_cl = al_get(cl_map, hlbl);
+    const auto pfx = al_cat(".Lcz_b_", al_cat(c_sym, al_cat("_", al_cat(al_str(k), "_"))));
+    const auto cregs = al_if(al_equal(hlbl, root_lbl), [&]() { return root_cregs; }, [&]() { return nullptr; });
+    const auto cir = al_if(al_is_null(hit), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_clone_one(hlbl, al_tail(hit), cl_map, only_bor, cregs, l_cl, pfx); });
+    if (al_is_null(cir)) {
+      return nullptr;
+    } else {
+      return xa_ffi_cstr_clone_all(
+        al_tail(order),
+        idx,
+        cl_map,
+        only_bor,
+        root_lbl,
+        root_cregs,
+        c_sym,
+        al_fx_add(k, int64_t{1}),
+        al_cons(cir, acc)
+      );
+    }
+  }
+}
+
+/// Emit inline page-safe 0..32B SSE2 strnlen fast path (3 aligned 16B loads cover 0..32B at any alignment), else call.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_emit_len_fast(auto l_len0, auto l_len1, auto l_lens, auto l_dn, auto acc) {
+  return xa_rev_prepend(
+    al_list(
+      al_list(int64_t{1}, int64_t{0}, int64_t{7}),
+      al_list(int64_t{31}, int64_t{0}, int64_t{-16}),
+      al_list(int64_t{1}, int64_t{1}, int64_t{7}),
+      al_list(int64_t{31}, int64_t{1}, int64_t{15}),
+      al_list(int64_t{168}, int64_t{0}, int64_t{0}),
+      al_list(int64_t{81}, int64_t{1}, int64_t{0}, int64_t{0}),
+      al_list(int64_t{82}, int64_t{1}, int64_t{0}),
+      al_list(int64_t{84}, int64_t{11}, int64_t{1}),
+      al_list(int64_t{58}, int64_t{11}),
+      al_list(int64_t{28}, int64_t{11}, int64_t{11}),
+      al_list(int64_t{5}, "ne", l_len0),
+      al_list(int64_t{81}, int64_t{1}, int64_t{0}, int64_t{16}),
+      al_list(int64_t{82}, int64_t{1}, int64_t{0}),
+      al_list(int64_t{84}, int64_t{2}, int64_t{1}),
+      al_list(int64_t{28}, int64_t{2}, int64_t{2}),
+      al_list(int64_t{5}, "ne", l_len1),
+      al_list(int64_t{81}, int64_t{1}, int64_t{0}, int64_t{32}),
+      al_list(int64_t{82}, int64_t{1}, int64_t{0}),
+      al_list(int64_t{84}, int64_t{2}, int64_t{1}),
+      al_list(int64_t{28}, int64_t{2}, int64_t{2}),
+      al_list(int64_t{5}, "e", l_lens),
+      al_list(int64_t{189}, int64_t{0}, int64_t{2}),
+      al_list(int64_t{11}, int64_t{0}, int64_t{32}),
+      al_list(int64_t{24}, int64_t{0}, int64_t{1}),
+      al_list(int64_t{0}, l_dn),
+      al_list(int64_t{142}, int64_t{4}, int64_t{0}, int64_t{-1}),
+      al_list(int64_t{3}, int64_t{4}, int64_t{8}, int64_t{0})
+    ),
+    acc
+  );
+}
+
+/// Emit cold inline-strnlen tails (`l-len0` for chunk 0, `l-len1` for chunk 1, `l-lens` calling `rt_lib_cstr_len`).
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_emit_len_tails(auto l_len0, auto l_len1, auto l_lens, auto l_dn, auto l_bail, auto acc) {
+  return xa_rev_prepend(
+    al_list(
+      al_list(int64_t{0}, l_len0),
+      al_list(int64_t{189}, int64_t{0}, int64_t{11}),
+      al_list(int64_t{7}, l_dn),
+      al_list(int64_t{0}, l_len1),
+      al_list(int64_t{189}, int64_t{0}, int64_t{2}),
+      al_list(int64_t{11}, int64_t{0}, int64_t{16}),
+      al_list(int64_t{24}, int64_t{0}, int64_t{1}),
+      al_list(int64_t{7}, l_dn),
+      al_list(int64_t{0}, l_lens),
+      al_list(int64_t{9}, "rt_lib_cstr_len"),
+      al_list(int64_t{28}, int64_t{0}, int64_t{0}),
+      al_list(int64_t{5}, "s", l_bail),
+      al_list(int64_t{7}, l_dn)
+    ),
+    acc
+  );
+}
+
+/// Assemble the zero-copy `c-str` leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_emit_tramp(auto c_sym, auto flbl, auto params, auto ret_ty, auto on_err, auto l_cl0, auto clones) {
+  const auto l_slow = al_cat(".Ltramp_slow_", c_sym);
+  const auto l_bail = al_cat(".Lcz_bail_", c_sym);
+  const auto slow0 = xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, flbl, params, ret_ty, nullptr, on_err);
+  const auto ng = xa_list_len(params);
+  const auto nc = xa_ffi_cstr_cnt_cstr(params, int64_t{0});
+  const auto one_cstr = ((ng == int64_t{1}) && (nc == int64_t{1}));
+  const auto w = xa_ffi_cstr_frame_size(ng, nc);
+  const auto doff0 = al_if(al_truthy(one_cstr), [&]() { return int64_t{0}; }, [&]() { return al_fx_mul(ng, int64_t{8}); });
+  const auto l_len0 = al_cat(".Lcz_l0_", c_sym);
+  const auto l_len1 = al_cat(".Lcz_l1_", c_sym);
+  const auto l_lens = al_cat(".Lcz_ls_", c_sym);
+  const auto l_dn = al_cat(".Lcz_ld_", c_sym);
+  const auto g0 = xa_rev_prepend(
+    al_list(
+      al_list(int64_t{0}, c_sym),
+      al_list(int64_t{16}, int64_t{11}, "rt_lib_init_state"),
+      al_list(int64_t{33}, int64_t{11}, int64_t{1}),
+      al_list(int64_t{16}, int64_t{10}, "rt_lib_err_active"),
+      al_list(int64_t{25}, int64_t{11}, int64_t{10}),
+      al_list(int64_t{16}, int64_t{10}, "rt_lib_init_errbuf"),
+      al_list(int64_t{31}, int64_t{10}, int64_t{255}),
+      al_list(int64_t{25}, int64_t{11}, int64_t{10})
+    ),
+    nullptr
+  );
+  const auto g1 = xa_ffi_cstr_null_chks(
+    params,
+    int64_t{0},
+    l_slow,
+    al_cons(al_list(int64_t{5}, "ne", l_slow), xa_be_x64_leaf_chk_args_td(params, nullptr, g0))
+  );
+  const auto g1b = xa_ffi_cstr_save_args(
+    ng,
+    nc,
+    int64_t{0},
+    al_cons(al_list(int64_t{12}, int64_t{4}, w), g1)
+  );
+  const auto g1c = al_if(al_truthy(one_cstr), [&]() { return xa_ffi_cstr_emit_len_fast(l_len0, l_len1, l_lens, l_dn, g1b); }, [&]() { return xa_ffi_cstr_emit_descs(params, int64_t{0}, ng, nc, doff0, l_bail, true, g1b); });
+  const auto g2a = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = g1c;
+    [[maybe_unused]] const auto _x_th_2 = xa_ffi_cstr_load_args(params, int64_t{0}, ng, nc, doff0, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, l_cl0), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{10}, int64_t{0}, int64_t{15}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{5}, "e", l_bail), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_ffi_cstr_ret_conv(ret_ty, l_bail, _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{11}, int64_t{4}, w), _x_th_6);
+    return al_cons(al_list(int64_t{21}), _x_th_7);
+  }();
+  const auto g2b = al_if(al_truthy(one_cstr), [&]() { return xa_ffi_cstr_emit_len_tails(l_len0, l_len1, l_lens, l_dn, l_bail, g2a); }, [&]() { return g2a; });
+  const auto g2 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_cons(al_list(int64_t{0}, l_bail), g2b);
+    [[maybe_unused]] const auto _x_th_2 = xa_ffi_cstr_restore_args(ng, nc, int64_t{0}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{11}, int64_t{4}, w), _x_th_2);
+    return al_cons(al_list(int64_t{7}, l_slow), _x_th_3);
+  }();
+  if (al_equal(al_head(slow0), al_list(int64_t{0}, c_sym))) {
+    return xa_rev_prepend(
+      g2,
+      xa_append_fast(al_cons(al_list(int64_t{0}, l_slow), al_tail(slow0)), clones)
+    );
+  } else {
+    throw std::runtime_error(al_str(al_cat("xa-ffi-cstr-emit-tramp: general trampoline must start at its C symbol: ", c_sym)));
+  }
+}
+
+/// Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str` leaf.
+[[nodiscard]] AlVal xa_ffi_cstr_leaf_or_scalar(auto d, auto flbl, auto fn_lbl_map, auto idx, auto td) {
+  const auto s = xa_be_x64_leaf_tramp_try(d, flbl, idx, td);
+  if (!al_is_null(s)) {
+    return s;
+  } else {
+    return xa_ffi_cstr_leaf_tramp_try(d, flbl, fn_lbl_map, idx, td);
+  }
+}
+
+/// Try to build a TC-free zero-copy borrowed `c-str` leaf trampoline for export `d`, returning MIR or nil when declined.
+[[nodiscard]] AlVal xa_ffi_cstr_leaf_tramp_try(auto d, auto flbl, auto fn_lbl_map, auto idx, auto td) {
+  const auto params = xa_ffi_exp_params(d);
+  const auto ret_ty = al_str(xa_ffi_exp_ret(d));
+  const auto c_sym = xa_ffi_exp_c_sym(d);
+  const auto hit = al_get(idx, flbl);
+  if (!(al_truthy(xa_ffi_cstr_leaf_target_p(td)) &&
+    al_is_pair(hit) &&
+    al_truthy(xa_ffi_cstr_sig_ok_p(params, ret_ty, int64_t{0}, nullptr)) &&
+    al_equal(al_string_downcase(al_str(xa_air_fn_name(al_head(hit)))), al_string_downcase(al_str(xa_ffi_exp_alien_fn(d)))))) {
+    return nullptr;
+  } else {
+    const auto ar = xa_ffi_cstr_air_closure_ok(flbl, params, ret_ty, fn_lbl_map, idx);
+    if (al_is_null(ar)) {
+      return nullptr;
+    } else {
+      const auto order = al_nth(int64_t{0}, ar);
+      const auto only_bor = (!(al_truthy(al_nth(int64_t{1}, ar))));
+      const auto rcalled = al_nth(int64_t{2}, ar);
+      const auto cl_map = xa_ffi_cstr_cl_map(order, c_sym, int64_t{0}, AlMap{});
+      const auto cregs = al_if(al_truthy(rcalled), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_cstr_regs(params, int64_t{0}, nullptr); });
+      const auto clones = xa_ffi_cstr_clone_all(
+        order,
+        idx,
+        cl_map,
+        only_bor,
+        flbl,
+        cregs,
+        c_sym,
+        int64_t{0},
+        nullptr
+      );
+      if (al_is_null(clones)) {
+        return nullptr;
+      } else {
+        return xa_ffi_cstr_emit_tramp(
+          c_sym,
+          flbl,
+          params,
+          ret_ty,
+          xa_ffi_exp_on_error(d),
+          al_get(cl_map, flbl),
+          clones
+        );
+      }
     }
   }
 }

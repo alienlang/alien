@@ -12,7 +12,7 @@
     ALNM-KIND-RECSYS ALNM-KIND-MINIGPT ALNM-DTYPE-F32 ALNM-DTYPE-Q8-ROW
     AlnmTensor make-alnmtensor alnmtensor-name alnmtensor-dtype alnmtensor-dims alnmtensor-data
     AlnmPack make-alnmpack alnmpack-kind alnmpack-meta-json alnmpack-meta alnmpack-tensors
-    alnm-encode alnm-decode alnm-validate-bpe-meta
+    alnm-encode alnm-encode-f32 alnm-decode alnm-decode-recsys alnm-decode-minigpt alnm-validate-bpe-meta
     f32-finite-p q8-quantize-f32-mat q8-dequantize-to-f32-vec)
 
   (import result :as res)
@@ -208,19 +208,43 @@
                  ((p1 !strbuf) (strbuf-push-str! pay-sb fb)))
             (enc-tensors-loop (cdr ts) (fx+ poff dlen) d1 p1))))))
 
-  ;; Encode an ALNM1 binary weight pack with 44B header + header_crc32c + body_crc32c trailer.
-  (def alnm-encode ((kind i64) (meta-json str) (tensors (list AlnmTensor))) -> str
-    (let* ((dp (enc-tensors-loop tensors 0 (strbuf-new 512) (strbuf-new 4096)))
-           (dir-b (car dp))
-           (pay-b (cdr dp))
-           (hdr40 (cat "ALNM1\0\0\0"
+  ;; Build directory + payload buffers for f32_le-only AlnmTensor records (zero q8 quantizer pull-in).
+  (def- enc-f32-tensors-loop ((ts (list AlnmTensor)) (poff i64) (dir-sb !strbuf) (pay-sb !strbuf))
+    -> (pair str str)
+    (if (null ts)
+      (cons (strbuf-to-str dir-sb) (strbuf-to-str pay-sb))
+      (let* ((t0 (car ts))
+             (nm (alnmtensor-name t0))
+             (ds (alnmtensor-dims t0))
+             (v (alnmtensor-data t0))
+             (fb (pack-f32-loop v 0 (f32-vec-len v) (strbuf-new (fx* (f32-vec-len v) 4))))
+             (dlen (len fb))
+             (rec (cat (enc-u16 (len nm)) nm (bytes-byte (ALNM-DTYPE-F32)) (bytes-byte (len ds)) (enc-dims ds "")
+                       (enc-u64 poff) (enc-u64 dlen) (enc-u64 0) (enc-u64 0)))
+             ((d1 !strbuf) (strbuf-push-str! dir-sb rec))
+             ((p1 !strbuf) (strbuf-push-str! pay-sb fb)))
+        (enc-f32-tensors-loop (cdr ts) (fx+ poff dlen) d1 p1))))
+
+  ;; Wrap prebuilt directory + payload buffers in the 44B ALNM1 header + dual CRC32C trailer.
+  (def- alnm-frame-pack ((kind i64) (meta-json str) (nt i64) (dir-b str) (pay-b str)) -> str
+    (let* ((hdr40 (cat "ALNM1\0\0\0"
                        (enc-u32 1) (enc-u32 kind) (enc-u32 0)
                        (enc-u32 (len meta-json)) (enc-u32 (len dir-b))
-                       (enc-u32 (len tensors)) (enc-u64 (len pay-b))))
+                       (enc-u32 nt) (enc-u64 (len pay-b))))
            (hcrc (dbt/crc32c hdr40))
            (body (cat meta-json dir-b pay-b))
            (bcrc (dbt/crc32c body)))
       (cat hdr40 (enc-u32 hcrc) body (enc-u32 bcrc))))
+
+  ;; Encode an ALNM1 binary weight pack (f32_le and/or q8_row) with dual CRC32C framing.
+  (def alnm-encode ((kind i64) (meta-json str) (tensors (list AlnmTensor))) -> str
+    (let ((dp (enc-tensors-loop tensors 0 (strbuf-new 512) (strbuf-new 4096))))
+      (alnm-frame-pack kind meta-json (len tensors) (car dp) (cdr dp))))
+
+  ;; Encode an f32_le-only ALNM1 binary weight pack (avoids linking q8 quantizer into RecSys-only Wasm).
+  (def alnm-encode-f32 ((kind i64) (meta-json str) (tensors (list AlnmTensor))) -> str
+    (let ((dp (enc-f32-tensors-loop tensors 0 (strbuf-new 512) (strbuf-new 4096))))
+      (alnm-frame-pack kind meta-json (len tensors) (car dp) (cdr dp))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-Trap ml.bpe & Per-Kind Metadata Validation
@@ -655,8 +679,11 @@
                     (res/Ok t)
                     (res/Err "alnm: undeclared extra tensors in minigpt_q8"))))))))))))
 
-  ;; Decode and strictly validate an ALNM1 binary pack (header CRC, body CRC, EOF, metadata, tensors).
-  (def alnm-decode ((bs str)) -> (res/Result AlnmPack str)
+  ;; Shared fail-closed ALNM1 container decoder parameterized by expected kind (0 = either) and kind validators.
+  (def- alnm-decode-with ((bs str) (want-kind i64) (wrong-kind-msg str)
+                          (val-meta (fn (i64 (map str any)) (res/Result bool str) !pure))
+                          (val-man (fn (i64 (map str any) (map str AlnmTensor)) (res/Result bool str) !pure)))
+    -> (res/Result AlnmPack str)
     (let ((slen (len bs)))
       (cond
         ((fx< slen 48) (res/Err "alnm: pack truncated (< 48 B)"))
@@ -678,6 +705,8 @@
                 ((not (fx= ver 1)) (res/Err "alnm: unsupported version"))
                 ((not (or (fx= kind (ALNM-KIND-RECSYS)) (fx= kind (ALNM-KIND-MINIGPT))))
                  (res/Err "alnm: unknown pack kind"))
+                ((and (not (fx= want-kind 0)) (not (fx= kind want-kind)))
+                 (res/Err wrong-kind-msg))
                 ((not (fx= flgs 0)) (res/Err "alnm: nonzero flags rejected"))
                 ((fx> mlen 262144) (res/Err "alnm: meta_len exceeds 256 KiB"))
                 ((fx> dlen 65536) (res/Err "alnm: dir_len exceeds 64 KiB"))
@@ -695,16 +724,32 @@
                      (let ((meta (cdr mpr))
                            (dir-start (fx+ 44 mlen))
                            (pay-start (fx+ 44 (fx+ mlen dlen))))
-                       (match (if (fx= kind (ALNM-KIND-RECSYS))
-                                (validate-recsys-meta meta)
-                                (validate-minigpt-meta meta))
+                       (match (funcall val-meta kind meta)
                          ((res/Err e) (res/Err e))
                          ((res/Ok _)
                           (match (parse-dir-loop bs dir-start pay-start pay-start plen nt 0 nil (map))
                             ((res/Err e) (res/Err e))
                             ((res/Ok ts)
-                             (match (if (fx= kind (ALNM-KIND-RECSYS))
-                                      (check-recsys-manifest meta ts)
-                                      (check-minigpt-manifest meta ts))
+                             (match (funcall val-man kind meta ts)
                                ((res/Err e) (res/Err e))
-                               ((res/Ok _) (res/Ok (make-alnmpack kind mjson meta ts)))))))))))))))))))))
+                               ((res/Ok _) (res/Ok (make-alnmpack kind mjson meta ts))))))))))))))))))))
+
+  ;; Decode and strictly validate an ALNM1 kind=1 (recsys_bundle) pack without linking MiniGPT validators.
+  (def alnm-decode-recsys ((bs str) (wrong-kind-msg str)) -> (res/Result AlnmPack str)
+    (alnm-decode-with bs (ALNM-KIND-RECSYS) wrong-kind-msg
+      (lambda ((_k i64) (m (map str any))) -> (res/Result bool str) (validate-recsys-meta m))
+      (lambda ((_k i64) (m (map str any)) (ts (map str AlnmTensor))) -> (res/Result bool str) (check-recsys-manifest m ts))))
+
+  ;; Decode and strictly validate an ALNM1 kind=2 (minigpt_q8) pack without linking RecSys validators.
+  (def alnm-decode-minigpt ((bs str) (wrong-kind-msg str)) -> (res/Result AlnmPack str)
+    (alnm-decode-with bs (ALNM-KIND-MINIGPT) wrong-kind-msg
+      (lambda ((_k i64) (m (map str any))) -> (res/Result bool str) (validate-minigpt-meta m))
+      (lambda ((_k i64) (m (map str any)) (ts (map str AlnmTensor))) -> (res/Result bool str) (check-minigpt-manifest m ts))))
+
+  ;; Decode and strictly validate any ALNM1 binary pack (kind=1 or kind=2).
+  (def alnm-decode ((bs str)) -> (res/Result AlnmPack str)
+    (alnm-decode-with bs 0 ""
+      (lambda ((k i64) (m (map str any))) -> (res/Result bool str)
+        (if (fx= k (ALNM-KIND-RECSYS)) (validate-recsys-meta m) (validate-minigpt-meta m)))
+      (lambda ((k i64) (m (map str any)) (ts (map str AlnmTensor))) -> (res/Result bool str)
+        (if (fx= k (ALNM-KIND-RECSYS)) (check-recsys-manifest m ts) (check-minigpt-manifest m ts))))))

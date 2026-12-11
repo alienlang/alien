@@ -738,7 +738,32 @@ pub fn xa_air_rt_compact_obj_alts_ext(u_refs: Val, extra_roots: Val, lib_p: Val,
             vec![cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
         )
     );
-    let a1 = (if al_truthy(&(par_p)) { a0 } else { xa_append_fast(xa_air_rt_compact_nopar_alts(), a0) });
+    let a1a = if al_truthy(&(par_p)) {
+        a0
+    } else {
+        xa_append_fast(
+            vec![
+                cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+                cons("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
+                cons("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+                cons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
+            ],
+            xa_append_fast(xa_air_rt_compact_nopar_alts(), a0)
+        )
+    };
+    let a1 = if (!al_truthy(&(lib_p))) {
+        a1a
+    } else {
+        xa_append_fast(
+            vec![
+                cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
+            ],
+            a1a
+        )
+    };
     let i64_err_p = al_or(
         xa_air_rt_in_list_p("rt_err_i64_val", u_refs),
         || xa_air_rt_in_list_p("rt_err_i64_val", extra_roots)

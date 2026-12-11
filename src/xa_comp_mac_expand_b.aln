@@ -775,15 +775,18 @@
 ;;; Pure Bounded Direct Host Macro Evaluator (Fast Path for Pure Stage-0 Macros)
 ;;; ============================================================================
 
-;; True when raw AST worklist `stk` contains a vector object or `__xa_vec_lit` symbol (failing closed to sandbox
-;; so quoted vector literals `'#(1 2)` compile as true vectors rather than lists).
+;; True when raw AST worklist `stk` holds a vector object, `__xa_vec_lit`, `__xa_qs`, or the empty symbol `||` (failing
+;; closed to sandbox: quoted vectors compile as vectors, only quasiquote `__xa_qs` binders are admitted, and the sandbox
+;; types `'||` as the singleton `sym:` that never widens to `sym`).
 (def- xa-fev-has-veclit-p (stk)
   (if (null stk)
     nil
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((vecp x) t)
-        ((symbolp x) (if (equal (string-downcase (str x)) "__xa_vec_lit") t (xa-fev-has-veclit-p rem)))
+        ((symbolp x)
+         (let ((s (string-downcase (str x))))
+           (if (or (equal s "__xa_vec_lit") (equal s "__xa_qs") (equal s "")) t (xa-fev-has-veclit-p rem))))
         ((pairp x) (xa-fev-has-veclit-p (cons (car x) (cons (cdr x) rem))))
         (t (xa-fev-has-veclit-p rem))))))
 
@@ -837,14 +840,16 @@
   (cond
     ((xa-str-in hn "list" "append" "cat" "string-append") t)
     ((xa-str-in hn "car" "cdr" "caar" "cadr" "cdar" "cddr" "reverse" "null" "not"
-                "pairp" "symbolp" "stringp" "numberp" "f64p" "vecp" "str" "sym" "string-to-symbol"
-                "string-downcase" "len" "length" "string-length" "format-sexp" "error"
-                "__xam_spl" "xa-std-proper-list-p")
+                "pairp" "symbolp" "stringp" "numberp" "f64p" "vecp" "str" "symbol-to-string"
+                "sym" "string-to-symbol" "string-downcase" "len" "length" "string-length"
+                "bytes-concat" "bytes-byte" "bytes-u32"
+                "format-sexp" "error" "__xam_spl" "xa-std-proper-list-p")
      (fx= argc 1))
     ((xa-str-in hn "cons" "nth" "eq" "equal" "member" "assoc" "char-code-at" "at" "byte"
                 "fx+" "fx-" "fx*" "fx/" "fxmod" "fx=" "fx<" "fx>" "fx<=" "fx>="
-                "+" "-" "*" "/" "mod" "=" "<" ">" "<=" ">=" "__xam_mg" "__xam_len" "__xam_drop")
+                "-" "/" "mod" "=" "<" ">" "<=" ">=" "__xam_mg" "__xam_len" "__xam_drop")
      (fx= argc 2))
+    ((or (equal hn "+") (equal hn "*")) (fx>= argc 2))
     ((xa-str-in hn "sub" "substring" "string-find" "string-eq-at") (fx= argc 3))
     (t nil)))
 
@@ -855,10 +860,25 @@
     ((and (pairp bs) (pairp (car bs)) (fx= (xa-fev-plen (car bs) 0) 2)
           (symbolp (car (car bs))) (not (null (car (car bs)))) (not (eq (car (car bs)) t)))
      (let ((bn (string-downcase (str (car (car bs))))))
-       (if (or (xa-chk-bad-bind-p bn nil) (and (not is-star) (has seen bn)))
+       (if (or (and (xa-chk-bad-bind-p bn nil) (not (equal bn "__xa_qs"))) (and (not is-star) (has seen bn)))
          nil
          (xa-fev-let-bnds-ok-p (cdr bs) is-star (if is-star seen (put seen bn t))))))
     (t nil)))
+
+;; Validate plain unannotated `lambda` parameter list into `(t . lowercase-symbols)`, or `nil` on invalid/duplicate params.
+(def- xa-fev-lam-params-ok (ps seen acc)
+  (cond
+    ((null ps) (cons t (reverse acc)))
+    ((and (pairp ps) (symbolp (car ps)) (not (null (car ps))) (not (eq (car ps) t)))
+     (let ((bn (string-downcase (str (car ps)))))
+       (if (or (equal bn "&rest") (xa-chk-bad-bind-p bn nil) (has seen bn))
+         nil
+         (xa-fev-lam-params-ok (cdr ps) (put seen bn t) (cons (sym bn) acc)))))
+    (t nil)))
+
+;; Bind lowercase symbols `xs` into lowercase-string lexical scope map `lex` (allowing shadowing of outer names).
+(def- xa-fev-shadow-names (xs lex)
+  (if (null xs) lex (xa-fev-shadow-names (cdr xs) (put lex (str (car xs)) t))))
 
 ;; Insert a list of lowercase variable names into lexical scope map `lex`, returning `nil` on duplicates.
 (def- xa-fev-put-names (xs lex)
@@ -891,21 +911,24 @@
     ((pairp k) (xa-fev-case-add-list k seen))
     (t (xa-fev-case-add-atom k seen))))
 
-;; Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, checking static lexical
-;; bindings, shadowed builtin/helper call heads, duplicate `let`/`case` keys, and exact call arities; returns `(t . expr)` or `nil`.
+;; Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, normalizing variable and
+;; call-head symbols to lowercase interned symbols, and checking bindings, shadowing, and exact arities; returns `(t . expr)` or `nil`.
 (def- xa-fev-prep-ev (e lex harity kstk)
   (cond
     ((or (null e) (eq e t) (numberp e) (f64p e) (stringp e)) (xa-fev-prep-co e harity kstk))
     ((symbolp e)
-     (if (has lex (string-downcase (str e))) (xa-fev-prep-co e harity kstk) nil))
+     (let ((nm (string-downcase (str e))))
+       (if (has lex nm) (xa-fev-prep-co (sym nm) harity kstk) nil)))
     ((not (pairp e)) nil)
     ((or (not (symbolp (car e))) (null (car e)) (fx< (xa-fev-plen e 0) 1)) nil)
     (t
-     (let ((hd (car e)) (args (cdr e)) (hn (string-downcase (str (car e)))))
+     (let* ((args (cdr e))
+            (hn (string-downcase (str (car e))))
+            (hd (sym hn)))
        (cond
          ((equal hn "quote")
           (if (and (pairp args) (null (cdr args)) (not (xa-fev-has-veclit-p (list (car args)))))
-            (xa-fev-prep-co e harity kstk) nil))
+            (xa-fev-prep-co (cons 'quote args) harity kstk) nil))
          ((equal hn "quasiquote")
           (if (and (pairp args) (null (cdr args)) (xa-fev-qq-ok-p (list (cons (car args) 0))))
             (xa-fev-prep-ev (xa-qq-expand-args args) lex harity kstk)
@@ -928,7 +951,19 @@
          ((equal hn "cond") (xa-fev-prep-cond args nil hd lex harity kstk))
          ((equal hn "case")
           (if (pairp args) (xa-fev-prep-ev (car args) lex harity (cons (list 4 hd (cdr args) lex) kstk)) nil))
-         ((has lex hn) nil)
+         ((equal hn "lambda")
+          (if (and (pairp args) (pairp (cdr args))
+                   (not (and (symbolp (nth 1 args)) (equal (string-downcase (str (nth 1 args))) "->"))))
+            (let ((pr (xa-fev-lam-params-ok (car args) (map) nil)))
+              (if (null pr)
+                nil
+                (let* ((pnames (cdr pr))
+                       (body (cdr args))
+                       (b0 (if (null (cdr body)) (car body) (cons 'progn body))))
+                  (xa-fev-prep-ev b0 (xa-fev-shadow-names pnames lex) harity (cons (list 7 hd pnames) kstk)))))
+            nil))
+         ((has lex hn)
+          (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)))
          ((has harity hn)
           (if (fx= (xa-fev-plen args 0) (get harity hn))
             (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk))
@@ -950,7 +985,7 @@
     (let* ((b (car bs))
            (bn (string-downcase (str (car b))))
            (ilev (if is-st blex olex)))
-      (xa-fev-prep-ev (nth 1 b) ilev harity (cons (list 3 hd (car b) done (cdr bs) body olex (put blex bn t) is-st) kstk)))))
+      (xa-fev-prep-ev (nth 1 b) ilev harity (cons (list 3 hd (sym bn) done (cdr bs) body olex (put blex bn t) is-st) kstk)))))
 
 ;; Pre-pass `cond` clauses validating non-empty clauses and honoring lexical shadowing of `else`.
 (def- xa-fev-prep-cond (cls done hd lex harity kstk)
@@ -962,7 +997,7 @@
           (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has lex "else")))
             (if (null (cdr cl))
               nil
-              (xa-fev-prep-list (cdr cl) lex harity (cons (list 1 ct) (cons (list 5 hd done (cdr cls) lex) kstk))))
+              (xa-fev-prep-list (cdr cl) lex harity (cons (list 1 'else) (cons (list 5 hd done (cdr cls) lex) kstk))))
             (xa-fev-prep-list cl lex harity (cons (list 5 hd done (cdr cls) lex) kstk))))
         nil))))
 
@@ -992,14 +1027,29 @@
         ((fx= k 3) (xa-fev-prep-bnds (nth 4 fr) (cons (list (nth 2 fr) val) (nth 3 fr)) (nth 5 fr) (nth 1 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) harity rem))
         ((fx= k 4) (xa-fev-prep-case (nth 2 fr) nil (nth 1 fr) val (nth 3 fr) harity (map) rem))
         ((fx= k 5) (xa-fev-prep-cond (nth 3 fr) (cons val (nth 2 fr)) (nth 1 fr) (nth 4 fr) harity rem))
-        (t (xa-fev-prep-case (nth 5 fr) (cons (cons (nth 3 fr) val) (nth 4 fr)) (nth 1 fr) (nth 2 fr) (nth 6 fr) harity (nth 7 fr) rem))))))
+        ((fx= k 6) (xa-fev-prep-case (nth 5 fr) (cons (cons (nth 3 fr) val) (nth 4 fr)) (nth 1 fr) (nth 2 fr) (nth 6 fr) harity (nth 7 fr) rem))
+        (t (xa-fev-prep-co (list (nth 1 fr) (nth 2 fr) val) harity rem))))))
 
-;; Normalize a simple scalar/list type annotation (`i64`, `str`, `bool`, `sym`, `any`, `list`) to a tag, else `nil`.
+;; Wrap base type tag `ty` in `d` nested `(list-of ...)` constructors.
+(def- xa-fev-wrap-list-ty (ty (d i64))
+  (if (fx<= d 0) ty (xa-fev-wrap-list-ty (cons 'list-of ty) (fx- d 1))))
+
+;; Tail-recursive parser for scalar/list or nested `(list T)` type annotations (up to depth 4), else `nil`.
+(def- xa-fev-scalar-ty-loop (rawt (d i64))
+  (cond
+    ((and (symbolp rawt) (not (null rawt)))
+     (let ((s (string-downcase (str rawt))))
+       (if (or (equal s "i64") (equal s "str") (equal s "bool") (equal s "sym") (equal s "any") (equal s "list"))
+         (xa-fev-wrap-list-ty s d)
+         nil)))
+    ((and (fx< d 4) (pairp rawt) (fx= (xa-fev-plen rawt 0) 2) (symbolp (car rawt))
+          (equal (string-downcase (str (car rawt))) "list"))
+     (xa-fev-scalar-ty-loop (nth 1 rawt) (fx+ d 1)))
+    (t nil)))
+
+;; Normalize a simple scalar/list or nested `(list T)` type annotation to a tag, else `nil`.
 (def- xa-fev-scalar-ty (rawt)
-  (if (and (symbolp rawt) (not (null rawt)))
-    (let ((s (string-downcase (str rawt))))
-      (if (or (equal s "i64") (equal s "str") (equal s "bool") (equal s "sym") (equal s "any") (equal s "list")) s nil))
-    nil))
+  (xa-fev-scalar-ty-loop rawt 0))
 
 ;; Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`.
 (def- xa-fev-parse-hparams (ps nacc tacc)
@@ -1046,6 +1096,10 @@
 (def- xa-fev-any-ty-p (tys)
   (cond ((null tys) nil) ((not (null (car tys))) t) (t (xa-fev-any-ty-p (cdr tys)))))
 
+;; Convert a list of lowercase string names to interned symbols for zero-alloc symbol-keyed `xa-fev-eval` envs.
+(def- xa-fev-strs-to-syms (xs acc)
+  (if (null xs) (reverse acc) (xa-fev-strs-to-syms (cdr xs) (cons (sym (car xs)) acc))))
+
 ;; Index eligible pure helpers into `(fn-map . has-typed-p)`, checking lexical scope, arity, and rejecting vector literals.
 (def- xa-fev-index-helpers (helpers harity fn-map typed-p)
   (if (null helpers)
@@ -1070,7 +1124,7 @@
                 nil
                 (let ((rty1 (if (eq rty 'none) nil rty)))
                   (xa-fev-index-helpers (cdr helpers) harity
-                    (put fn-map hnm (list (car pinfo) (cdr pinfo) rty1 (cdr bp)))
+                    (put fn-map (sym hnm) (list (xa-fev-strs-to-syms (car pinfo) nil) (cdr pinfo) rty1 (cdr bp)))
                     (or typed-p (not (null rty1)) (xa-fev-any-ty-p (cdr pinfo)))))))))))))
 
 ;; Lower symbolic names in a `defmacro` fixed parameter list to lowercase strings.
@@ -1096,14 +1150,31 @@
       (if (null bp)
         nil
         (xa-fev-index-macros (cdr ready) harity
-          (put mac-map mname (list fixed rname (xa-fev-plen fixed 0) (cdr bp))))))))
+          (put mac-map mname
+            (list (xa-fev-strs-to-syms fixed nil) (if (null rname) nil (sym rname)) (xa-fev-plen fixed 0) (cdr bp))))))))
 
 ;; True when static type `act` is compatible with declared target type `exp` under Alien gradual typing.
+;; True when static type `ty` is a `lambda` function descriptor `('fn arity . ret)`.
+(def- xa-fev-fn-ty-p (ty)
+  (and (pairp ty) (eq (car ty) 'fn)))
+
+;; Check whether actual static type `act` is compatible with expected `exp` (treating `"lam-p"` like `"any"` for builtins).
 (def- xa-fev-ty-compat-p (act exp)
   (cond
-    ((or (null exp) (equal exp "any") (equal act "any") (equal act "bot") (equal act exp)) t)
-    ((and (equal act "nil") (or (equal exp "bool") (equal exp "list"))) t)
+    ((or (null exp) (equal exp "any") (equal act "any") (equal act "lam-p") (equal act "bot") (equal act exp)) t)
+    ((and (equal act "nil") (or (equal exp "bool") (equal exp "list") (and (pairp exp) (eq (car exp) 'list-of)))) t)
     ((and (equal act "pair") (equal exp "list")) t)
+    ((and (pairp act) (eq (car act) 'list-of) (equal exp "list")) t)
+    (t nil)))
+
+;; Check helper-call argument types `atys` against `ptys`, rejecting unannotated lambda parameters (`"lam-p"`) into
+;; concrete typed helper parameters so dead-branch call mismatches fall back to the sandbox compiler.
+(def- xa-fev-tchk-uargs-p (atys ptys)
+  (cond
+    ((and (null atys) (null ptys)) t)
+    ((or (null atys) (null ptys)) nil)
+    ((and (equal (car atys) "lam-p") (not (null (car ptys))) (not (equal (car ptys) "any"))) nil)
+    ((xa-fev-ty-compat-p (car atys) (car ptys)) (xa-fev-tchk-uargs-p (cdr atys) (cdr ptys)))
     (t nil)))
 
 ;; Join two branch static types conservatively.
@@ -1113,9 +1184,11 @@
     ((equal t2 "bot") t1)
     ((equal t1 t2) t1)
     ((or (equal t1 "unk") (equal t2 "unk")) "unk")
-    ((and (or (equal t1 "pair") (equal t1 "list")) (or (equal t2 "pair") (equal t2 "list"))) "list")
-    ((and (equal t1 "nil") (or (equal t2 "bool") (equal t2 "list"))) t2)
-    ((and (equal t2 "nil") (or (equal t1 "bool") (equal t1 "list"))) t1)
+    ((and (or (equal t1 "pair") (equal t1 "list") (and (pairp t1) (eq (car t1) 'list-of)))
+          (or (equal t2 "pair") (equal t2 "list") (and (pairp t2) (eq (car t2) 'list-of))))
+     "list")
+    ((and (equal t1 "nil") (or (equal t2 "bool") (equal t2 "list") (and (pairp t2) (eq (car t2) 'list-of)))) t2)
+    ((and (equal t2 "nil") (or (equal t1 "bool") (equal t1 "list") (and (pairp t1) (eq (car t1) 'list-of)))) t1)
     (t "any")))
 
 ;; Join a list of branch static types conservatively into `acc`.
@@ -1144,11 +1217,18 @@
     ((equal hn "string-eq-at") (if (xa-fev-tchk-args-p atys (list "str" "i64" "str")) "bool" nil))
     ((xa-str-in hn "char-code-at" "byte") (if (xa-fev-tchk-args-p atys (list "str" "i64")) "i64" nil))
     ((equal hn "string-length") (if (xa-fev-tchk-args-p atys (list "str")) "i64" nil))
-    ((xa-str-in hn "len" "length") "i64")
-    ((equal hn "at") (if (xa-fev-ty-compat-p (nth 1 atys) "i64") (cond ((equal (car atys) "str") "i64") ((equal (car atys) "unk") "unk") (t "any")) nil))
+    ((xa-str-in hn "len" "length") (if (xa-fev-fn-ty-p (car atys)) nil "i64"))
+    ((equal hn "at")
+     (if (and (not (xa-fev-fn-ty-p (car atys))) (xa-fev-ty-compat-p (nth 1 atys) "i64"))
+       (cond ((equal (car atys) "str") "i64") ((equal (car atys) "unk") "unk") (t "any"))
+       nil))
     ((xa-str-in hn "str" "format-sexp") "str")
+    ((equal hn "symbol-to-string") (if (xa-fev-tchk-args-p atys (list "sym")) "str" nil))
+    ((xa-str-in hn "bytes-byte" "bytes-u32") (if (xa-fev-tchk-args-p atys (list "i64")) "str" nil))
+    ((equal hn "bytes-concat") (if (xa-fev-tchk-args-p atys (list "list")) "str" nil))
     ((xa-str-in hn "sym" "string-to-symbol") "sym")
-    ((xa-str-in hn "fx+" "fx-" "fx*" "fx/" "fxmod" "+" "-" "*" "/" "mod") (if (xa-fev-tchk-args-p atys (list "i64" "i64")) "i64" nil))
+    ((xa-str-in hn "fx+" "fx-" "fx*" "fx/" "fxmod" "-" "/" "mod") (if (xa-fev-tchk-args-p atys (list "i64" "i64")) "i64" nil))
+    ((or (equal hn "+") (equal hn "*")) (if (xa-fev-tchk-all-p atys "i64") "i64" nil))
     ((xa-str-in hn "fx=" "fx<" "fx>" "fx<=" "fx>=" "=" "<" ">" "<=" ">=") (if (xa-fev-tchk-args-p atys (list "i64" "i64")) "bool" nil))
     ((xa-str-in hn "null" "not" "pairp" "symbolp" "stringp" "numberp" "f64p" "vecp" "eq" "equal" "xa-std-proper-list-p") "bool")
     ((equal hn "nth") (if (xa-fev-ty-compat-p (car atys) "i64") "any" nil))
@@ -1168,35 +1248,56 @@
     ((f64p e) (xa-fev-tchk-co "f64" fn-map req kstk))
     ((numberp e) (xa-fev-tchk-co (let ((d (xa-typ-int-lit-type e))) (cond ((equal d 1) "i64") ((equal d 0) "any") (t "int"))) fn-map req kstk))
     ((stringp e) (xa-fev-tchk-co "str" fn-map req kstk))
-    ((symbolp e) (xa-fev-tchk-co (let ((v (get tenv (string-downcase (str e))))) (if (null v) "any" v)) fn-map req kstk))
+    ((symbolp e) (xa-fev-tchk-co (let ((v (get tenv e))) (if (null v) "any" v)) fn-map req kstk))
     (t
-     (let ((hn (string-downcase (str (car e)))) (args (cdr e)))
+     (let ((hd (car e)) (args (cdr e)))
        (cond
-         ((equal hn "quote")
+         ((eq hd 'quote)
           (let ((q (car args)))
             (xa-fev-tchk-co
-              (cond ((null q) "nil") ((eq q t) "bool") ((symbolp q) "sym") ((stringp q) "str") ((f64p q) "f64") ((numberp q) (let ((d (xa-typ-int-lit-type q))) (cond ((equal d 1) "i64") ((equal d 0) "any") (t "int")))) ((pairp q) "list") (t "any"))
+              (cond
+                ((and (pairp req) (eq (car req) 'list-of) (fx> (xa-fev-val-ty-fuel q req 65536) 0)) req)
+                ((null q) "nil") ((eq q t) "bool") ((symbolp q) "sym") ((stringp q) "str") ((f64p q) "f64")
+                ((numberp q) (let ((d (xa-typ-int-lit-type q))) (cond ((equal d 1) "i64") ((equal d 0) "any") (t "int"))))
+                ((pairp q) "list") (t "any"))
               fn-map req kstk)))
-         ((equal hn "if")
+         ((eq hd 'lambda)
+          (let ((pnames (car args)) (body (nth 1 args)))
+            (xa-fev-tchk-ev body (xa-fev-tchk-lam-penv pnames tenv) fn-map nil
+              (cons (list 12 (xa-fev-plen pnames 0) req) kstk))))
+         ((eq hd 'if)
           (xa-fev-tchk-ev (car args) tenv fn-map nil
             (cons (list 0 (nth 1 args) (if (pairp (cdr (cdr args))) (nth 2 args) nil) tenv req) kstk)))
-         ((equal hn "progn") (xa-fev-tchk-seq args tenv fn-map req kstk))
-         ((or (equal hn "and") (equal hn "or"))
+         ((eq hd 'progn) (xa-fev-tchk-seq args tenv fn-map req kstk))
+         ((or (eq hd 'and) (eq hd 'or))
           (if (null args)
             (xa-fev-tchk-co "bool" fn-map req kstk)
-            (xa-fev-tchk-list args tenv fn-map (cons (list 7 (equal hn "or") req) kstk))))
-         ((or (equal hn "let") (equal hn "let*"))
+            (xa-fev-tchk-list args tenv fn-map (cons (list 7 (eq hd 'or) req) kstk))))
+         ((or (eq hd 'let) (eq hd 'let*))
           (let ((bs (car args)) (body (cdr args)))
             (if (null bs)
               (xa-fev-tchk-seq body tenv fn-map req kstk)
               (xa-fev-tchk-ev (nth 1 (car bs)) tenv fn-map nil
-                (cons (list 2 (string-downcase (str (car (car bs)))) (cdr bs) body tenv tenv (equal hn "let*") req) kstk)))))
-         ((equal hn "cond")
+                (cons (list 2 (car (car bs)) (cdr bs) body tenv tenv (eq hd 'let*) req) kstk)))))
+         ((eq hd 'cond)
           (if (null args) (xa-fev-tchk-co "nil" fn-map req kstk) (xa-fev-tchk-cond args "bot" nil tenv fn-map req kstk)))
-         ((equal hn "case")
+         ((eq hd 'case)
           (xa-fev-tchk-ev (car args) tenv fn-map nil (cons (list 4 (cdr args) tenv req) kstk)))
-         ((null args) (xa-fev-tchk-call hn nil fn-map req kstk))
-         (t (xa-fev-tchk-list args tenv fn-map (cons (list 6 hn req) kstk))))))))
+         ((has tenv hd)
+          (let ((tv (get tenv hd)))
+            (cond
+              ((or (equal tv "any") (equal tv "lam-p"))
+               (if (null args)
+                 (xa-fev-tchk-co "any" fn-map req kstk)
+                 (xa-fev-tchk-list args tenv fn-map (cons (list 13 "any" req) kstk))))
+              ((and (pairp tv) (eq (car tv) 'fn) (fx= (car (cdr tv)) (xa-fev-plen args 0)))
+               (let ((rt (cdr (cdr tv))))
+                 (if (null args)
+                   (xa-fev-tchk-co rt fn-map req kstk)
+                   (xa-fev-tchk-list args tenv fn-map (cons (list 13 rt req) kstk)))))
+              (t nil))))
+         ((null args) (xa-fev-tchk-call hd nil fn-map req kstk))
+         (t (xa-fev-tchk-list args tenv fn-map (cons (list 6 hd req) kstk))))))))
 
 ;; Type-check a sequence of body expressions, enforcing `req` only on the tail expression.
 (def- xa-fev-tchk-seq (xs tenv fn-map req kstk)
@@ -1218,7 +1319,7 @@
       nil
       (xa-fev-tchk-co (if has-def (if (equal acc-ty "bot") "nil" acc-ty) (xa-fev-ty-join acc-ty "nil")) fn-map req kstk))
     (let* ((cl (car cls)) (ct (car cl)) (cb (cdr cl)))
-      (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has tenv "else")))
+      (if (and (eq ct 'else) (not (has tenv 'else)))
         (xa-fev-tchk-seq cb tenv fn-map req (cons (list 3 (cdr cls) acc-ty t tenv req) kstk))
         (xa-fev-tchk-ev ct tenv fn-map nil (cons (list 9 cb (cdr cls) acc-ty (or has-def (eq ct t)) tenv req) kstk))))))
 
@@ -1233,14 +1334,14 @@
            (def-p (or has-def (and (symbolp ck) (or (eq ck t) (equal (string-downcase (str ck)) "else"))))))
       (xa-fev-tchk-seq (cdr cl) tenv fn-map req (cons (list 10 (cdr cls) acc-ty def-p tenv req) kstk)))))
 
-;; Verify call `(hn . atys)` against helper signature or builtin table.
-(def- xa-fev-tchk-call (hn atys fn-map req kstk)
-  (if (has fn-map hn)
-    (let ((hf (get fn-map hn)))
-      (if (xa-fev-tchk-args-p atys (nth 1 hf))
+;; Verify call `(hd . atys)` against helper signature or builtin table.
+(def- xa-fev-tchk-call (hd atys fn-map req kstk)
+  (if (has fn-map hd)
+    (let ((hf (get fn-map hd)))
+      (if (xa-fev-tchk-uargs-p atys (nth 1 hf))
         (xa-fev-tchk-co (let ((rt (nth 2 hf))) (if (null rt) (let ((it (nth 4 hf))) (if (null it) "bot" it)) rt)) fn-map req kstk)
         nil))
-    (let ((rt (xa-fev-bi-tchk hn atys)))
+    (let ((rt (xa-fev-bi-tchk (str hd) atys)))
       (if (null rt) nil (xa-fev-tchk-co rt fn-map req kstk)))))
 
 ;; Continuation dispatcher for `xa-fev-tchk-ev`, failing closed (`nil`) on any type mismatch against `req`.
@@ -1258,7 +1359,7 @@
             (if (null td)
               (xa-fev-tchk-seq (nth 3 fr) nenv fn-map (nth 7 fr) rem)
               (xa-fev-tchk-ev (nth 1 (car td)) (if is-st nenv (nth 4 fr)) fn-map nil
-                (cons (list 2 (string-downcase (str (car (car td)))) (cdr td) (nth 3 fr) (nth 4 fr) nenv is-st (nth 7 fr)) rem)))))
+                (cons (list 2 (car (car td)) (cdr td) (nth 3 fr) (nth 4 fr) nenv is-st (nth 7 fr)) rem)))))
          ((fx= k 3) (xa-fev-tchk-cond (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) (nth 4 fr) fn-map (nth 5 fr) rem))
          ((fx= k 4) (xa-fev-tchk-case (nth 1 fr) "bot" nil (nth 2 fr) fn-map (nth 3 fr) rem))
          ((fx= k 5)
@@ -1272,7 +1373,41 @@
             (xa-fev-tchk-cond (nth 2 fr) (xa-fev-ty-join (nth 3 fr) ty) (nth 4 fr) (nth 5 fr) fn-map (nth 6 fr) rem)
             (xa-fev-tchk-seq (nth 1 fr) (nth 5 fr) fn-map (nth 6 fr) (cons (list 3 (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr)) rem))))
          ((fx= k 10) (xa-fev-tchk-case (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) (nth 4 fr) fn-map (nth 5 fr) rem))
-         (t (xa-fev-tchk-co (xa-fev-ty-join (nth 1 fr) ty) fn-map (nth 2 fr) rem)))))))
+         ((fx= k 11) (xa-fev-tchk-co (xa-fev-ty-join (nth 1 fr) ty) fn-map (nth 2 fr) rem))
+         ((fx= k 12) (xa-fev-tchk-co (cons 'fn (cons (nth 1 fr) ty)) fn-map (nth 2 fr) rem))
+         (t (xa-fev-tchk-co (nth 1 fr) fn-map (nth 2 fr) rem)))))))
+
+;; Bind unannotated `lambda` parameters to `"lam-p"` in `tenv` so typed user helper calls on them fall back cleanly.
+(def- xa-fev-tchk-lam-penv (pnames env)
+  (if (null pnames) env (xa-fev-tchk-lam-penv (cdr pnames) (put env (car pnames) "lam-p"))))
+
+;; Push every element of list `xs` onto stack `stk` (elements only, never list tails).
+(def- xa-fev-push-elems (xs stk)
+  (if (pairp xs) (xa-fev-push-elems (cdr xs) (cons (car xs) stk)) stk))
+
+;; True when any non-quoted subexpression in element stack `stk` is a `(lambda ...)` form.
+(def- xa-fev-expr-has-lam-p (stk)
+  (if (null stk)
+    nil
+    (let ((e (car stk)) (rem (cdr stk)))
+      (cond
+        ((not (pairp e)) (xa-fev-expr-has-lam-p rem))
+        ((eq (car e) 'quote) (xa-fev-expr-has-lam-p rem))
+        ((eq (car e) 'lambda) t)
+        (t (xa-fev-expr-has-lam-p (xa-fev-push-elems e rem)))))))
+
+;; True when any indexed helper or macro body contains a `(lambda ...)` form.
+(def- xa-fev-env-has-lam-p (fks fn-map mks mac-map)
+  (cond
+    ((pairp fks)
+     (if (xa-fev-expr-has-lam-p (list (nth 3 (get fn-map (car fks)))))
+       t
+       (xa-fev-env-has-lam-p (cdr fks) fn-map mks mac-map)))
+    ((pairp mks)
+     (if (xa-fev-expr-has-lam-p (list (nth 3 (get mac-map (car mks)))))
+       t
+       (xa-fev-env-has-lam-p nil fn-map (cdr mks) mac-map)))
+    (t nil)))
 
 ;; Build initial parameter type map for `xa-fev-tchk-ev`.
 (def- xa-fev-tchk-penv (pnames ptys env)
@@ -1295,7 +1430,7 @@
   (if (null ks)
     t
     (let* ((mf (get mac-map (car ks)))
-           (t0 (put (map) "__xam_mid" "i64"))
+           (t0 (put (map) '__xam_mid "i64"))
            (t1 (if (null (nth 1 mf)) t0 (put t0 (nth 1 mf) "list")))
            (tenv (xa-fev-tchk-penv (nth 0 mf) nil t1)))
       (if (null (xa-fev-tchk-ev (nth 3 mf) tenv fn-map nil nil))
@@ -1334,22 +1469,54 @@
                    (mac-map (xa-fev-index-macros ready hset (map))))
               (cond
                 ((or (null fn-map) (null mac-map)) nil)
-                ((and typed-p
+                ((and (or typed-p (xa-fev-env-has-lam-p (map-keys fn-map) fn-map (map-keys mac-map) mac-map))
                       (or (null (xa-fev-tchk-helpers (map-keys fn-map) fn-map))
                           (null (xa-fev-tchk-macros (map-keys mac-map) mac-map fn-map))))
                  nil)
                 (t (cons fn-map mac-map))))))))))
 
-;; Check whether runtime value `v` satisfies scalar/list guard `ty`, charging fuel on `list` checks; returns remaining fuel or -1.
+;; Iterative fuel-charged runtime value guard supporting scalar, `list`, and nested `(list-of T)` specs; returns remaining fuel or -1.
+(def- xa-fev-val-ty-stk (stk fuel)
+  (cond
+    ((fx<= fuel 0) -1)
+    ((null stk) fuel)
+    (t
+     (let* ((it (car stk)) (rem (cdr stk)) (v (car it)) (ty (cdr it)))
+       (cond
+         ((or (null ty) (equal ty "any")) (xa-fev-val-ty-stk rem fuel))
+         ((equal ty "bool") (if (or (null v) (eq v t)) (xa-fev-val-ty-stk rem fuel) -1))
+         ((equal ty "i64") (if (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)) (xa-fev-val-ty-stk rem fuel) -1))
+         ((equal ty "str") (if (stringp v) (xa-fev-val-ty-stk rem fuel) -1))
+         ((equal ty "sym") (if (symbolp v) (xa-fev-val-ty-stk rem fuel) -1))
+         ((equal ty "list")
+          (let ((pl (xa-fev-plen-lim v 0 fuel)))
+            (if (fx>= pl 0) (xa-fev-val-ty-stk rem (fx- fuel (fx+ pl 1))) -1)))
+         ((and (pairp ty) (eq (car ty) 'list-of))
+          (cond
+            ((null v) (xa-fev-val-ty-stk rem (fx- fuel 1)))
+            ((pairp v)
+             (xa-fev-val-ty-stk (cons (cons (car v) (cdr ty)) (cons (cons (cdr v) ty) rem)) (fx- fuel 1)))
+            (t -1)))
+         (t -1))))))
+
+;; Check whether runtime value `v` satisfies scalar/list/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
 (def- xa-fev-val-ty-fuel (v ty fuel)
   (cond
     ((or (null ty) (equal ty "any")) fuel)
+    ((pairp ty) (xa-fev-val-ty-stk (list (cons v ty)) fuel))
     ((equal ty "bool") (if (or (null v) (eq v t)) fuel -1))
     ((equal ty "i64") (if (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)) fuel -1))
     ((equal ty "str") (if (stringp v) fuel -1))
     ((equal ty "sym") (if (symbolp v) fuel -1))
     ((equal ty "list") (let ((pl (xa-fev-plen-lim v 0 fuel))) (if (fx>= pl 0) (fx- fuel (fx+ pl 1)) -1)))
     (t -1)))
+
+;; Fast pointer-`eq` lookup of interned symbol `sy` in alist `env`, returning the `(sy . val)` cell or `nil`.
+(def- xa-fev-env-find (sy env)
+  (cond
+    ((null env) nil)
+    ((eq (car (car env)) sy) (car env))
+    (t (xa-fev-env-find sy (cdr env)))))
 
 ;; Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`.
 (def- xa-fev-bind-hargs (pnames ptys vals env fuel)
@@ -1358,18 +1525,18 @@
     ((or (null pnames) (null vals)) nil)
     (t
      (let ((f1 (xa-fev-val-ty-fuel (car vals) (car ptys) fuel)))
-       (if (fx<= f1 0) nil (xa-fev-bind-hargs (cdr pnames) (cdr ptys) (cdr vals) (put env (car pnames) (car vals)) f1))))))
+       (if (fx<= f1 0) nil (xa-fev-bind-hargs (cdr pnames) (cdr ptys) (cdr vals) (cons (cons (car pnames) (car vals)) env) f1))))))
 
-;; Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning env or `nil` on arity error.
+;; Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning alist env or `'bad` on arity error.
 (def- xa-fev-bind-margs (fixed rest-name args env)
   (cond
     ((null fixed)
      (cond
-       ((not (null rest-name)) (put env rest-name args))
+       ((not (null rest-name)) (cons (cons rest-name args) env))
        ((null args) env)
-       (t nil)))
-    ((null (pairp args)) nil)
-    (t (xa-fev-bind-margs (cdr fixed) rest-name (cdr args) (put env (car fixed) (car args))))))
+       (t 'bad)))
+    ((null (pairp args)) 'bad)
+    (t (xa-fev-bind-margs (cdr fixed) rest-name (cdr args) (cons (cons (car fixed) (car args)) env)))))
 
 ;; Fuel-charged `case` key match: returns `(list t matched-bool rem-fuel)` or `nil` on fuel exhaustion (NEVER silently returns miss!).
 (def- xa-fev-case-match (k v fuel)
@@ -1405,69 +1572,91 @@
       (cond
         ((or (null e) (eq e t) (numberp e) (f64p e) (stringp e)) (xa-fev-co e fn-map f1 mem depth kstk))
         ((symbolp e)
-         (let ((nm (string-downcase (str e))))
-           (if (has env nm) (xa-fev-co (get env nm) fn-map f1 mem depth kstk) nil)))
+         (let ((hit (xa-fev-env-find e env)))
+           (if (not (null hit)) (xa-fev-co (cdr hit) fn-map f1 mem depth kstk) nil)))
         ((not (pairp e)) nil)
         (t
-         (let ((hn (string-downcase (str (car e)))) (args (cdr e)))
+         (let ((hd (car e)) (args (cdr e)))
            (cond
-             ((equal hn "quote") (xa-fev-co (car args) fn-map f1 mem depth kstk))
-             ((equal hn "if")
+             ((eq hd 'quote) (xa-fev-co (car args) fn-map f1 mem depth kstk))
+             ((eq hd 'lambda)
+              (let ((m1 (fx- mem 64)))
+                (if (fx<= m1 0) nil (xa-fev-co (vec '__fev_clo (car args) (nth 1 args) env) fn-map f1 m1 depth kstk))))
+             ((eq hd 'if)
               (xa-fev-eval (car args) env fn-map f1 mem depth
                 (cons (list 0 (nth 1 args) (if (pairp (cdr (cdr args))) (nth 2 args) nil) env) kstk)))
-             ((equal hn "cond")
+             ((eq hd 'cond)
               (if (null args)
                 (xa-fev-co nil fn-map f1 mem depth kstk)
                 (let ((ct (car (car args))) (cb (cdr (car args))))
-                  (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has env "else")))
+                  (if (and (eq ct 'else) (null (xa-fev-env-find 'else env)))
                     (xa-fev-eval-seq cb env fn-map f1 mem depth kstk)
                     (xa-fev-eval ct env fn-map f1 mem depth (cons (list 1 cb (cdr args) env) kstk))))))
-             ((equal hn "and")
+             ((eq hd 'and)
               (cond
                 ((null args) (xa-fev-co t fn-map f1 mem depth kstk))
                 ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk))
                 (t (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 2 (cdr args) env) kstk)))))
-             ((equal hn "or")
+             ((eq hd 'or)
               (cond
                 ((null args) (xa-fev-co nil fn-map f1 mem depth kstk))
                 ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk))
                 (t (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 3 (cdr args) env) kstk)))))
-             ((equal hn "progn") (xa-fev-eval-seq args env fn-map f1 mem depth kstk))
-             ((or (equal hn "let") (equal hn "let*"))
+             ((eq hd 'progn) (xa-fev-eval-seq args env fn-map f1 mem depth kstk))
+             ((or (eq hd 'let) (eq hd 'let*))
               (let ((bs (car args)) (body (cdr args)))
                 (if (null bs)
                   (xa-fev-eval-seq body env fn-map f1 mem depth kstk)
                   (xa-fev-eval (nth 1 (car bs)) env fn-map f1 (fx- mem 64) depth
-                    (cons (list 5 (string-downcase (str (car (car bs)))) nil (cdr bs) body env env (equal hn "let*")) kstk)))))
-             ((equal hn "case")
+                    (cons (list 5 (car (car bs)) nil (cdr bs) body env env (eq hd 'let*)) kstk)))))
+             ((eq hd 'case)
               (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 6 (cdr args) env) kstk)))
-             ((null args) (xa-fev-apply-call hn nil fn-map f1 mem depth kstk))
-             (t (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 7 hn nil (cdr args) env) kstk))))))))))
+             ((null args) (xa-fev-apply-call hd nil env fn-map f1 mem depth kstk))
+             (t (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 7 hd nil (cdr args) env) kstk))))))))))
 
-;; Bind parallel `let` results `(name . val)` onto `env`.
+;; Bind parallel `let` results `(name . val)` onto alist `env`.
 (def- xa-fev-bind-pairs (ps env)
-  (if (null ps) env (xa-fev-bind-pairs (cdr ps) (put env (car (car ps)) (cdr (car ps))))))
+  (if (null ps) env (xa-fev-bind-pairs (cdr ps) (cons (car ps) env))))
 
-;; Apply evaluated call `(hn . vals)` to a pure builtin or helper in `fn-map` with tail-call frame reuse.
-(def- xa-fev-apply-call (hn vals fn-map fuel mem depth kstk)
-  (if (has fn-map hn)
-    (let* ((hf (get fn-map hn))
-           (br (xa-fev-bind-hargs (nth 0 hf) (nth 1 hf) vals (map) fuel)))
-      (if (null br)
-        nil
-        (let* ((nenv (car br))
-               (f1 (cdr br))
-               (m1 (fx- mem 64))
-               (rty (nth 2 hf))
-               (tail-ok (or (null rty) (and (pairp kstk) (fx= (car (car kstk)) 8) (equal (nth 1 (car kstk)) rty)))))
-          (cond
-            ((fx<= m1 0) nil)
-            ((and tail-ok (or (null kstk) (fx= (car (car kstk)) 8)))
-             (xa-fev-eval (nth 3 hf) nenv fn-map f1 m1 depth kstk))
-            ((fx>= depth 64) nil)
-            (t (xa-fev-eval (nth 3 hf) nenv fn-map f1 m1 (fx+ depth 1) (cons (list 8 rty depth) kstk)))))))
-    (let ((r (xa-fev-apply-bi hn vals fuel mem)))
-      (if (null r) nil (xa-fev-co (nth 1 r) fn-map (nth 2 r) (nth 3 r) depth kstk)))))
+;; Bind unannotated lambda parameter list `pnames` to `vals` on captured alist `env`, returning `'bad` on arity mismatch.
+(def- xa-fev-bind-cargs (pnames vals env)
+  (cond
+    ((and (null pnames) (null vals)) env)
+    ((or (null pnames) (null vals)) 'bad)
+    (t (xa-fev-bind-cargs (cdr pnames) (cdr vals) (cons (cons (car pnames) (car vals)) env)))))
+
+;; Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
+(def- xa-fev-apply-call (hd vals env fn-map fuel mem depth kstk)
+  (let ((ehit (xa-fev-env-find hd env)))
+    (cond
+      ((not (null ehit))
+       (let ((clo (cdr ehit)))
+         (if (not (xa-fev-clo-p clo))
+           nil
+           (let ((nenv (xa-fev-bind-cargs (vec-ref clo 1) vals (vec-ref clo 3))))
+             (cond
+               ((eq nenv 'bad) nil)
+               ((or (null kstk) (fx= (car (car kstk)) 8))
+                (xa-fev-eval (vec-ref clo 2) nenv fn-map fuel mem depth kstk))
+               ((or (fx>= depth 256) (fx<= mem 64)) nil)
+               (t (xa-fev-eval (vec-ref clo 2) nenv fn-map fuel (fx- mem 64) (fx+ depth 1) (cons (list 8 nil depth) kstk))))))))
+      ((has fn-map hd)
+       (let* ((hf (get fn-map hd))
+              (br (xa-fev-bind-hargs (nth 0 hf) (nth 1 hf) vals nil fuel)))
+         (if (null br)
+           nil
+           (let* ((nenv (car br))
+                  (f1 (cdr br))
+                  (rty (nth 2 hf))
+                  (tail-ok (or (null rty) (and (pairp kstk) (fx= (car (car kstk)) 8) (equal (nth 1 (car kstk)) rty)))))
+             (cond
+               ((and tail-ok (or (null kstk) (fx= (car (car kstk)) 8)))
+                (xa-fev-eval (nth 3 hf) nenv fn-map f1 mem depth kstk))
+               ((or (fx>= depth 256) (fx<= mem 64)) nil)
+               (t (xa-fev-eval (nth 3 hf) nenv fn-map f1 (fx- mem 64) (fx+ depth 1) (cons (list 8 rty depth) kstk))))))))
+      (t
+       (let ((r (xa-fev-apply-bi-sym hd vals fuel mem)))
+         (if (null r) nil (xa-fev-co (nth 1 r) fn-map (nth 2 r) (nth 3 r) depth kstk)))))))
 
 ;; Continuation dispatcher for `xa-fev-eval`; returns `(list t val rem-fuel rem-mem)` on success or `nil` on fallback.
 (def- xa-fev-co (val fn-map fuel mem depth kstk)
@@ -1484,7 +1673,7 @@
              (if (null rc)
                (xa-fev-co nil fn-map fuel mem depth rem)
                (let ((ct (car (car rc))) (cb (cdr (car rc))))
-                 (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has (nth 3 fr) "else")))
+                 (if (and (eq ct 'else) (null (xa-fev-env-find 'else (nth 3 fr))))
                    (xa-fev-eval-seq cb (nth 3 fr) fn-map fuel mem depth rem)
                    (xa-fev-eval ct (nth 3 fr) fn-map fuel mem depth (cons (list 1 cb (cdr rc) (nth 3 fr)) rem))))))))
         ((fx= k 2)
@@ -1505,18 +1694,18 @@
         ((fx= k 5)
          (let* ((is-st (nth 7 fr))
                 (td (nth 3 fr))
-                (nenv (if is-st (put (nth 6 fr) (nth 1 fr) val) (nth 6 fr)))
+                (nenv (if is-st (cons (cons (nth 1 fr) val) (nth 6 fr)) (nth 6 fr)))
                 (nd (if is-st nil (cons (cons (nth 1 fr) val) (nth 2 fr)))))
            (if (null td)
              (xa-fev-eval-seq (nth 4 fr) (if is-st nenv (xa-fev-bind-pairs (reverse nd) (nth 5 fr))) fn-map fuel mem depth rem)
              (let ((b (car td)))
                (xa-fev-eval (nth 1 b) (if is-st nenv (nth 5 fr)) fn-map fuel mem depth
-                 (cons (list 5 (string-downcase (str (car b))) nd (cdr td) (nth 4 fr) (nth 5 fr) nenv is-st) rem))))))
+                 (cons (list 5 (car b) nd (cdr td) (nth 4 fr) (nth 5 fr) nenv is-st) rem))))))
         ((fx= k 6) (xa-fev-case-step val (nth 1 fr) (nth 2 fr) fn-map fuel mem depth rem))
         ((fx= k 7)
          (let ((nd (cons val (nth 2 fr))) (td (nth 3 fr)))
            (if (null td)
-             (xa-fev-apply-call (nth 1 fr) (reverse nd) fn-map fuel mem depth rem)
+             (xa-fev-apply-call (nth 1 fr) (reverse nd) (nth 4 fr) fn-map fuel mem depth rem)
              (xa-fev-eval (car td) (nth 4 fr) fn-map fuel mem depth (cons (list 7 (nth 1 fr) nd (cdr td) (nth 4 fr)) rem)))))
         (t
          (let ((f1 (xa-fev-val-ty-fuel val (nth 1 fr) fuel)))
@@ -1530,7 +1719,8 @@
          (mspec (get mac-map mname)))
     (if (null mspec)
       nil
-      (let ((menv (xa-fev-bind-margs (nth 0 mspec) (nth 1 mspec) args (put (map) "__xam_mid" mid))))
-        (if (null menv)
+      (let ((menv (xa-fev-bind-margs (nth 0 mspec) (nth 1 mspec) args (list (cons '__xam_mid mid)))))
+        (if (eq menv 'bad)
           nil
-          (xa-fev-eval (nth 3 mspec) menv fn-map fuel mem 0 nil))))))
+          (let ((r (xa-fev-eval (nth 3 mspec) menv fn-map fuel mem 0 nil)))
+            (if (or (null r) (xa-fev-has-clo-p (list (nth 1 r)))) nil r)))))))

@@ -1505,36 +1505,36 @@
     ((fx< c 128) (vec m0 m1 (fxor m2 (fxshl 1 (fx- c 120))) hi))
     (t (vec m0 m1 m2 t))))
 
-;; Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros.
+;; Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
 (def- xa-umac-build-rmeta (ready rset m0 m1 m2 hi)
-  (if (null ready)
-    (vec rset m0 m1 m2 hi)
-    (let* ((mn (string-downcase (str (nth 1 (car ready)))))
-           (c (if (fx> (len mn) 0) (at mn 0) 0))
-           (v1 (xa-umac-mask-add-byte c m0 m1 m2 hi))
-           (v2 (if (and (fx>= c 97) (fx<= c 122))
-                 (xa-umac-mask-add-byte (fx- c 32) (at v1 0) (at v1 1) (at v1 2) (at v1 3))
-                 v1)))
-      (xa-umac-build-rmeta (cdr ready) rset (at v2 0) (at v2 1) (at v2 2) (at v2 3)))))
+  (xa-umac-build-rmeta-ex ready rset m0 m1 m2 hi 0 0 0 0 nil))
 
-;; Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
-;; without allocating `string-downcase` or hashing into `rset`.
+;; Test whether symbol `s` could match `rmeta`, rejecting non-matching length, first byte, or last byte without hashing `rset`.
 (def- xa-umac-sym-in-rmeta-p (s rmeta)
-  (let* ((raw (str s))
-         (n (len raw)))
-    (if (fx= n 0)
-      (xa-sb-has-p "" (at rmeta 0))
-      (let* ((c (at raw 0))
-             (cand (cond
-                     ((fx< c 60) (not (fx= (fxand (at rmeta 1) (fxshl 1 c)) 0)))
-                     ((fx< c 120) (not (fx= (fxand (at rmeta 2) (fxshl 1 (fx- c 60))) 0)))
-                     ((fx< c 128) (not (fx= (fxand (at rmeta 3) (fxshl 1 (fx- c 120))) 0)))
-                     (t (at rmeta 4)))))
-        (if cand
-          (let ((rset (at rmeta 0)))
-            (or (xa-sb-has-p raw rset)
-                (and (xa-str-has-upper-p raw 0 n) (xa-sb-has-p (string-downcase raw) rset))))
-          nil)))))
+  (let* ((raw (str s)) (n (len raw)))
+    (cond
+      ((fx= n 0) (xa-sb-has-p "" (at rmeta 0)))
+      ((fx= (fxand (at rmeta 5) (fxshl 1 (if (fx< n 60) n 60))) 0) nil)
+      (t
+       (let* ((c (at raw 0))
+              (cand1 (cond
+                       ((fx< c 60) (not (fx= (fxand (at rmeta 1) (fxshl 1 c)) 0)))
+                       ((fx< c 120) (not (fx= (fxand (at rmeta 2) (fxshl 1 (fx- c 60))) 0)))
+                       ((fx< c 128) (not (fx= (fxand (at rmeta 3) (fxshl 1 (fx- c 120))) 0)))
+                       (t (at rmeta 4)))))
+         (if (not cand1)
+           nil
+           (let* ((lc (at raw (fx- n 1)))
+                  (cand2 (cond
+                           ((fx< lc 60) (not (fx= (fxand (at rmeta 6) (fxshl 1 lc)) 0)))
+                           ((fx< lc 120) (not (fx= (fxand (at rmeta 7) (fxshl 1 (fx- lc 60))) 0)))
+                           ((fx< lc 128) (not (fx= (fxand (at rmeta 8) (fxshl 1 (fx- lc 120))) 0)))
+                           (t (at rmeta 9)))))
+             (if cand2
+               (let ((rset (at rmeta 0)))
+                 (or (xa-sb-has-p raw rset)
+                     (and (xa-str-has-upper-p raw 0 n) (xa-sb-has-p (string-downcase raw) rset))))
+               nil))))))))
 
 ;; Fast first-byte-filtered cdr-spine scan checking whether `x` mentions any macro in `rmeta`.
 (def- xa-umac-mentions-fast-spine (x rem rmeta)
@@ -1817,25 +1817,29 @@
             (t (xa-umac-chk-progn-defmacro-loop rem))))
         (xa-umac-chk-progn-defmacro-loop rem)))))
 
-;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-;; check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-;; builds; returns `(hasm mforms start-id imp-unqual)`.
-(def xa-umac-prep-opts (forms0 allow-stash ifm)
-  (let* ((forms (xa-norm-vec-lits forms0))
-         (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
+;; Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes.
+(def- xa-umac-prep-opts-pf (forms0 allow-stash ifm (pf i64))
+  (let* ((forms (if (and (fx>= pf 0) (fx= (fxand pf 1) 0)) forms0 (xa-norm-vec-lits forms0)))
+         (_chk (if (and (fx>= pf 0) (fx= (fxand pf 2) 0)) t (xa-check-no-internal-syms-only-opts forms allow-stash)))
          (_chkx (xa-umac-chk-no-xam-defs forms))
-         (_nchk (xa-mod-chk-nested-modimp forms))
-         (hasm (xa-mod-has-forms-p forms))
+         (_nchk (if (and (fx>= pf 0) (fx= (fxand pf 4) 0)) t (xa-mod-chk-nested-modimp forms)))
+         (hasm (if (and (fx>= pf 0) (fx= (fxand pf 8) 0)) nil (xa-mod-has-forms-p forms)))
          (mres (if hasm (xa-expand-modules-if-ext forms ifm) (cons forms nil)))
          (mforms (car mres))
          (imp-unqual (cdr mres))
          (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (_tmc (xa-tr-chk-macro-collide mforms ifm))
-         (max-mg (xa-umac-max-mg-loop (list mforms) -1))
+         (max-mg (if (and (not hasm) (fx>= pf 0) (fx= (fxand pf 32) 0)) -1 (xa-umac-max-mg-loop (list mforms) -1)))
          (start-id (if (< max-mg 0) 1 (+ max-mg 1)))
          (scope (if hasm (xa-mod-scope-bind-map forms ifm) nil)))
     (list hasm mforms start-id imp-unqual scope (< max-mg 0))))
+
+;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+;; check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+;; builds; returns `(hasm mforms start-id imp-unqual)`.
+(def xa-umac-prep-opts (forms0 allow-stash ifm)
+  (xa-umac-prep-opts-pf forms0 allow-stash ifm -1))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 (def xa-umac-prep (forms0)
@@ -2054,7 +2058,7 @@
   (let ((mid (at st 0)) (tot (at st 1)) (gm (at st 2)) (fuel (at st 3)) (wmem (at st 4)))
     (if (or (fx>= tot 200000) (fx<= wmem 0) (not (xa-umac-fw-arg-ok-p (list (cons args 0)) 16384 256)))
       nil
-      (let* ((cmem (if (fx< wmem 4194304) wmem 4194304))
+      (let* ((cmem (if (fx< wmem 16777216) wmem 16777216))
              (ev (xa-fev-call-macro hn args mid (at ctx 0) fuel cmem)))
         (if (null ev)
           nil
@@ -2429,7 +2433,7 @@
                (gm0 (if (not (null prev-gm))
                       prev-gm
                       (xa-umac-fw-ids-put (xa-umac-mg-uniq-loop (list forms) nil nil) (xa-umac-fw-mgc work nil (map)))))
-               (st0 (vec start-id 0 gm0 wcap 16777216))
+               (st0 (vec start-id 0 gm0 wcap 33554432))
                (res (xa-umac-fw-work-loop work nil ctx st0)))
           (if (null res)
             nil
@@ -2654,9 +2658,9 @@
 (def xa-mod-localize-gen-privs (forms pm)
   (xa-mod-localize-priv-defs forms pm nil))
 
-;; Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
-(def- xa-expand-user-macros-safe-body (forms0 allow-stash ifm) !jit
-  (let* ((pr (xa-umac-prep-opts forms0 allow-stash ifm))
+;; Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection.
+(def- xa-expand-user-macros-safe-body-pf (forms0 allow-stash ifm (pf i64)) !jit
+  (let* ((pr (xa-umac-prep-opts-pf forms0 allow-stash ifm pf))
          (hasm (nth 0 pr))
          (mforms (nth 1 pr))
          (start-id (nth 2 pr))
@@ -2673,6 +2677,10 @@
              (_msc (xa-umac-chk-scope-traits out1 scope))
              (out (xa-umac-prune-dead-helpers out1 hset)))
         (cons t (cons out (xa-umac-out-privmap hasm out0)))))))
+
+;; Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+(def- xa-expand-user-macros-safe-body (forms0 allow-stash ifm) !jit
+  (xa-expand-user-macros-safe-body-pf forms0 allow-stash ifm -1))
 
 ;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 ;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
@@ -2738,13 +2746,16 @@
 ;; Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;
 ;; returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 (def xa-expand-user-macros-pm (forms0 allow-stash ifm) !jit
-  (let* ((forms1 (xa-nt-desugar-forms forms0))
+  (let* ((pf0 (xa-umac-prescan-top forms0 nil 0))
+         (nt-clean (fx= (fxand pf0 20) 0))
+         (forms1 (if nt-clean forms0 (xa-nt-desugar-forms forms0)))
+         (pf (if (eq forms1 forms0) pf0 -1))
          (spm nil))
     (if (null (xa-umac-scan-mf-top forms1 nil nil))
       (cons forms1 spm)
-      (let ((r (xa-expand-user-macros-safe-body forms1 allow-stash ifm)))
+      (let ((r (xa-expand-user-macros-safe-body-pf forms1 allow-stash ifm pf)))
         (if (car r)
-          (cons (xa-nt-desugar-forms (car (cdr r))) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
+          (cons (xa-umac-nt-desugar-fast (car (cdr r))) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
           (error (cat "Macro expansion error: " (cdr r))))))))
 
 ;; Expand user macros after recognizing field type names supplied by sibling XIF metadata.
@@ -2942,3 +2953,23 @@
       (if (null nxt)
         (xa-fmt-src-prog-loop nxt (cons fstr acc) lp rp)
         (xa-fmt-src-prog-loop nxt (cons "\n\n" (cons fstr acc)) lp rp)))))
+
+;; Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
+(def- xa-umac-build-rmeta-ex (ready rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)
+  (if (null ready)
+    (vec rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)
+    (let* ((mn (string-downcase (str (nth 1 (car ready)))))
+           (n (len mn))
+           (c (if (fx> n 0) (at mn 0) 0))
+           (lc (if (fx> n 0) (at mn (fx- n 1)) 0))
+           (nlm (fxor lmask (fxshl 1 (if (fx< n 60) n 60))))
+           (v1 (xa-umac-mask-add-byte c m0 m1 m2 hi))
+           (v2 (if (and (fx>= c 97) (fx<= c 122))
+                 (xa-umac-mask-add-byte (fx- c 32) (at v1 0) (at v1 1) (at v1 2) (at v1 3))
+                 v1))
+           (lv1 (xa-umac-mask-add-byte lc lm0 lm1 lm2 lhi))
+           (lv2 (if (and (fx>= lc 97) (fx<= lc 122))
+                  (xa-umac-mask-add-byte (fx- lc 32) (at lv1 0) (at lv1 1) (at lv1 2) (at lv1 3))
+                  lv1)))
+      (xa-umac-build-rmeta-ex (cdr ready) rset (at v2 0) (at v2 1) (at v2 2) (at v2 3) nlm
+        (at lv2 0) (at lv2 1) (at lv2 2) (at lv2 3)))))

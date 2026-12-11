@@ -32,6 +32,7 @@ os_net_core_route
 os_net_core_state
 os_net_core_state_v3
 os_net_h2
+os_net_h2_huff
 os_net_http1
 os_net_http1_codec
 os_net_l2l3

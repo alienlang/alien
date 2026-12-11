@@ -54,7 +54,7 @@ xa_air_parse_fact(Form) ->
                 N = xa_list_len(Form),
                 case ((Hd =:= "kind") andalso (N =:= 2)) of
                     true -> K = xa_air_ident_str(al_nth(1, Form)),
-                    case (is_list(K) andalso (not al_null(xa_air_kind_info(K)))) of
+                    case (is_list(K) andalso ((K =:= "list") orelse (not al_null(xa_air_kind_info(K))))) of
                         true -> xa_air_ok(["kind", K]);
                         false -> xa_air_err("air-parse: invalid kind in fact")
                     end;

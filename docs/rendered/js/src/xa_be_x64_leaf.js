@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 220 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1286,14 +1286,19 @@ function xaBeX64LeafTrampTry(d, flbl, idx, td) {
   }
 }
 
-/** Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened. */
-function xaBeX64EmitExportCTrampsLoop(exps, libPfx, td, fnLblMap, idx, acc) {
+/** Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`). */
+function xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, acc) {
   if ((exps === null)) {
-    return xaObjFlattenIrsRev(reverse(acc), null);
+    const base = xaObjFlattenIrsRev(reverse(acc), null);
+    if (al_truthy(outP)) {
+      return xaAppendFast(base, xaBeX64TrampSharedHelpers(((!(td === null)) ? xaTgtTcR15P(td) : null)));
+    } else {
+      return base;
+    }
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const lir = ((idx === null) ? null : xaBeX64LeafTrampTry(d, flbl, idx, td));
+    const lir = ((idx === null) ? null : xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td));
     const r15Gen = (
       (lir === null)
         ? (
@@ -1306,7 +1311,7 @@ function xaBeX64EmitExportCTrampsLoop(exps, libPfx, td, fnLblMap, idx, acc) {
     const tir = (
       (lir === null)
         ? (() => {
-          const g = xaBeX64EmitExportCTrampLblTd(d, libPfx, flbl, td);
+          const g = xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP);
           if (al_truthy(r15Gen)) {
             return xaBeX64LeafPatchR15Err(g, xaFfiExpCSym(d), 0n, null);
           } else {
@@ -1315,21 +1320,27 @@ function xaBeX64EmitExportCTrampsLoop(exps, libPfx, td, fnLblMap, idx, acc) {
         })()
         : lir
     );
-    return xaBeX64EmitExportCTrampsLoop(tail(exps), libPfx, td, fnLblMap, idx, cons(tir, acc));
+    return xaBeX64EmitExportCTrampsLoopOpt(tail(exps), libPfx, td, fnLblMap, idx, outP, cons(tir, acc));
   }
+}
+
+/** Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`. */
+function xaBeX64EmitExportCTrampsLoop(exps, libPfx, td, fnLblMap, idx, acc) {
+  return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, null, acc);
 }
 
 /**
  * Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
- * qualifying export gets the TC-free leaf entry in front of its general trampoline. funcs and irs are the user
- * AIR-L functions and their compiled IR lists, in the same order.
+ * qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
+ * outlined cold TC save/restore and `gs:` restore helpers across exports.
  */
 function xaBeX64EmitExportCTrampsTd(exps, libPfx, td, fnLblMap, libP, funcs, irs) {
-  return xaBeX64EmitExportCTrampsLoop(exps, libPfx, td, fnLblMap, (
+  const outP = (pairp(exps) && al_bool((!((!(td === null)) && al_truthy(xaTgtWin64AbiP(td))))));
+  return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, (
     (al_truthy(libP) && al_truthy(xaBeX64LeafTargetP(td)))
       ? xaBeX64LeafIndex(funcs, irs, new Map())
       : null
-  ), null);
+  ), outP, null);
 }
 
 /** Run the machine-level leaf clone of the self-test function "f" (clone label .Lleaf_t) with tagged registers fixr. */
@@ -1948,8 +1959,8 @@ function xaBeX64EmitTcR15LibHelpers() {
   ];
 }
 
-/** Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64). */
-function xaBeX64EmitLibLifecycleWrappersTd(libPfx, td) {
+/** Emit x86-64 library lifecycle wrappers for target descriptor td with optional R2 ext-bytes exports (`eb-p`). */
+function xaBeX64EmitLibLifecycleWrappersTdOpt(libPfx, td, ebP) {
   const pfx = (stringp(libPfx) ? libPfx : "");
   const win64P = ((!(td === null)) ? xaTgtWin64AbiP(td) : null);
   const tcR15P = ((!(td === null)) ? xaTgtTcR15P(td) : null);
@@ -1973,7 +1984,7 @@ function xaBeX64EmitLibLifecycleWrappersTd(libPfx, td) {
   } else if (al_truthy(tcR15P)) {
     return xaAppendFast(
       xaAppendFast(
-        xaBeX64EmitEbLifecycleWrappers(pfx),
+        (al_truthy(ebP) ? xaBeX64EmitEbLifecycleWrappers(pfx) : null),
         [
           [0n, (pfx + "alien_abi_version")],
           [4n, 0n, 1n],
@@ -1991,8 +2002,13 @@ function xaBeX64EmitLibLifecycleWrappersTd(libPfx, td) {
       xaBeX64EmitTcR15LibHelpers()
     );
   } else {
-    return xaBeX64EmitLibLifecycleWrappers(libPfx);
+    return xaBeX64EmitLibLifecycleWrappersOpt(libPfx, ebP);
   }
+}
+
+/** Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64). */
+function xaBeX64EmitLibLifecycleWrappersTd(libPfx, td) {
+  return xaBeX64EmitLibLifecycleWrappersTdOpt(libPfx, td, true);
 }
 
 /** Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64). */

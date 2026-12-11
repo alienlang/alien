@@ -474,23 +474,23 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
   - **Purpose & Size Cap:** Zero-server, CSP/Trusted-Types-safe `#pg1=`/`#pg1z=` shareable workspace permalink codec (`<= 16 KiB` decoded cap, streaming zip-bomb rejection, allowlisted schema, read-only hydration on load)
 - **`examples/alienpic/playground/native_oracle.aln`:**
   - **Action:** NEW
-  - **Purpose & Size Cap:** Pure-Alien Native vs Wasm32 differential oracle verifying bit-exact AlienDW Wave 9 execution parity across all 5 `WAREHOUSE_PRESETS`
+  - **Purpose & Size Cap:** Pure-Alien Native vs Wasm32 differential oracle verifying bit-exact AlienDW Wave 9 execution parity across all 5 `WAREHOUSE_PRESETS` plus Gate A cross-target Mini-GPT parity (`--llm-parity`, Wasm32 `llm_eval_logits` vs native `ml.nn/minigpt-forward` `< 1e-4`)
 - **`bench/verify/playground/PlaygroundGuardProofs.lean`:**
   - **Action:** NEW
-  - **Purpose & Size Cap:** 17 Init-only, zero-`sorry` Lean 4.36.0 safety proofs covering `wh_guard`, AlienOS fail-closed trap recovery, and Wasm32 linear-memory bounds/disjointness
+  - **Purpose & Size Cap:** 25 Init-only, zero-`sorry` Lean 4.36.0 safety proofs covering `wh_guard`, AlienOS fail-closed trap recovery, Wasm32 linear-memory bounds/disjointness, exact-byte cache soundness & non-poisoning, `HashStr2` 2-string NULL isolation, `PlanFilter` cardinality preservation, and `fe_sexpr` nesting depth caps
 - **`tests/web/alienpic_playground_e2e_test.mjs`:**
   - **Action:** EDIT
-  - **Purpose & Size Cap:** Keep Groups 1-16 passing + **Group 17** (500-case deterministic PRNG fuzz across AlienDB/AlienDW/ALNM1, Native-vs-Wasm32 differential oracle, and `#pg1=`/`#pg1z=` share permalink roundtrip/zip-bomb tests, verified on both Node v24 and Bun 1.3.11)
+  - **Purpose & Size Cap:** Keep Groups 1-16 passing + **Group 17** (500-case deterministic PRNG fuzz across AlienDB/AlienDW/ALNM1, Native-vs-Wasm32 differential oracle, exact-key cache invalidation & non-poisoning tests, and `#pg1=`/`#pg1z=` share permalink roundtrip/zip-bomb tests, verified on both Node v24 and Bun 1.3.11)
 - **`bench/playground/{run_bench.mjs,results.json}`:**
   - **Action:** NEW
-  - **Purpose & Size Cap:** Reproducible Wasm32 size, initial RAM, and latency benchmark suite across Node v24 and Bun 1.3.11
+  - **Purpose & Size Cap:** Reproducible Wasm32 size, initial RAM, and cold+warm latency benchmark suite across Node v24 and Bun 1.3.11
 - **`README.md`, `examples/alienpic/README.md`, `examples/alienpic/playground/README.md`:**
   - **Action:** EDIT
   - **Purpose & Size Cap:** Document AlienOS-hosted Playground architecture & live URL
 
 ### 6.2 Byte Budget
-- `alien_os.wasm` (`examples/alien_os/os_wasm_live.aln` with `-O1 --verify-ir --wasm-compact --wasm-strip --wasm-min-pages 16 --wasm-stack-size 512`): **`331.5 KiB` raw / `125.3 KiB` gz9** (`1.0 MiB` init RAM, 0 imports), loaded in parallel with `alienpic_backend.wasm` (`267.5 KiB` gz9, `1.0 MiB` RAM) and `alien_touch_compiler.wasm` (`124.2 KiB` gz9, `1.0 MiB` RAM). Total 7-Wasm-module bundle is **`1.66 MiB` gz9** (`4.67 MiB` raw; `19.81 MiB` total / `3.31 MiB` eager cold-boot initial linear RAM).
-- `alienpic_warehouse.wasm` (`640.6 KiB` gz9), `alienpic_ml.wasm` (`260.8 KiB` gz9), `alienpic_llm.wasm` (`225.6 KiB` gz9) compile with `-O1 --verify-ir --wasm-strip --wasm-min-pages 16 --wasm-stack-size 256` and remain strictly lazy on-demand alongside 50K packs and the `q8` LLM.
+- `alien_os.wasm` (`examples/alien_os/os_wasm_live.aln` with `-O1 --verify-ir --wasm-compact --wasm-strip --wasm-min-pages 16 --wasm-stack-size 512`): **`278.9 KiB` raw / `106.4 KiB` gz9** (`1.0 MiB` init RAM, 0 imports), loaded in parallel with `alienpic_backend.wasm` (`192.5 KiB` gz9, `1.0 MiB` RAM) and `alien_touch_compiler.wasm` (`81.1 KiB` gz9, `1.0 MiB` RAM). Total 7-Wasm-module bundle is **`1.38 MiB` gz9** (`3.96 MiB` raw; `19.75 MiB` total / `3.31 MiB` eager cold-boot initial linear RAM).
+- `alienpic_warehouse.wasm` (`576.2 KiB` gz9), `alienpic_ml.wasm` (`250.4 KiB` gz9), `alienpic_llm.wasm` (`151.3 KiB` gz9) compile with `-O1 --verify-ir --wasm-strip --wasm-min-pages 16 --wasm-stack-size 256` and remain strictly lazy on-demand alongside 50K packs and the `q8` LLM.
 
 ### 6.3 Mandatory Verification Gates
 1. **Legacy AlienOS golden compatibility**: `./build/alien-run --lib-dir lib examples/alien_os/test_os_native.aln` and `./build/alien-run --lib-dir lib examples/alien_os/test_os_wasm.aln` -> **PASS** (legacy stateless `os_boot_json`/`os_step_json` golden output + resize-retry untouched, PLUS new `os_kernel_wasm` stateful tests).

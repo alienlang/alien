@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1836,7 +1836,8 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_f64_fma") ||
             (rtn == "rt_b_f32_fma") ||
             (rtn == "rt_b_f64_sqrt") ||
-            (rtn == "rt_b_f64")) {
+            (rtn == "rt_b_f64") ||
+            (rtn == "rt_b_f64_i64")) {
             "f64"
         } else if ((rtn == "rt_b_make_map") ||
             (rtn == "rt_b_map_put") ||
@@ -3940,50 +3941,63 @@ fn xa_air_wproof_role_insts(insts: Val, i: i64, n: i64, names: Val, sfs_m: Val, 
         mask
     } else {
         let ins = al_vec_ref(insts, i);
-        let op0 = xa_air_inst_op(ins);
+        let isv = vecp(ins);
+        let op0 = (if al_truthy(&(isv)) { ins[2] } else { xa_air_inst_op(ins) });
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
-        let args = xa_air_inst_args(ins);
-        let is_dir = ((op == "call") || (op == "call.u"));
-        let cn = (if al_truthy(&(is_dir)) { xa_air_v_callee_name(args) } else { None });
-        let is_clo = (op == "call.clo");
-        let m1 = if ((!((mask & 1) == 0)) ||
-                al_truthy(&(is_clo)) ||
-                (stringp(cn) && al_truthy(&(xa_sb_has_p(cn, names))))) {
-            (mask | 1)
-        } else {
-            mask
-        };
-        let m2 = if ((!((m1 & 2) == 0)) ||
-                (op == "h.num.eq") ||
-                (op == "h.vec.new") ||
-                ((op == "call.rt") &&
+        let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
+        if (c0 == 99) {
+            let args = (if al_truthy(&(isv)) { ins[3] } else { xa_air_inst_args(ins) });
+            let is_dir = ((op == "call") || (op == "call.u"));
+            let is_clo = ((!al_truthy(&(is_dir))) && (op == "call.clo"));
+            let cn = (if al_truthy(&(is_dir)) { xa_air_v_callee_name(args) } else { None });
+            let m1 = if ((!((mask & 1) == 0)) ||
+                    al_truthy(&(is_clo)) ||
+                    (stringp(cn) && al_truthy(&(xa_sb_has_p(cn, names))))) {
+                (mask | 1)
+            } else {
+                mask
+            };
+            let m2 = if (((m1 & 2) == 0) &&
+                    (!al_truthy(&(is_dir))) &&
+                    (!al_truthy(&(is_clo))) &&
+                    (op == "call.rt") &&
                     pairp(args) &&
                     al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
-                    al_truthy(&(xa_air_wproof_make_rt_p(xa_air_v_op_arg1(head(args)).to_string()))))) {
-            (m1 | 2)
+                    al_truthy(&(xa_air_wproof_make_rt_p(xa_air_v_op_arg1(head(args)).to_string())))) {
+                (m1 | 2)
+            } else {
+                m1
+            };
+            let m4 = if (al_truthy(&(has_st)) &&
+                    ((m2 & 8) == 0) &&
+                    (al_truthy(&(is_clo)) || (stringp(cn) && sfs_m.contains_key(cn)))) {
+                (m2 | 8)
+            } else {
+                m2
+            };
+            xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m4)
+        } else if (c0 == 104) {
+            let m2 = if (((mask & 2) == 0) && ((op == "h.num.eq") || (op == "h.vec.new"))) {
+                (mask | 2)
+            } else {
+                mask
+            };
+            let m3 = if (al_truthy(&(has_st)) &&
+                    ((m2 & 4) == 0) &&
+                    ((op == "h.is") || (op == "h.fx.eq") || (op == "h.eq") || (op == "h.vec.new"))) {
+                (m2 | 4)
+            } else {
+                m2
+            };
+            xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m3)
+        } else if (al_truthy(&(has_st)) &&
+            (c0 == 108) &&
+            ((mask & 4) == 0) &&
+            ((op == "l.tag") || (op == "l.eq"))) {
+            xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, (mask | 4))
         } else {
-            m1
-        };
-        let m3 = if (al_truthy(&(has_st)) &&
-                ((m2 & 4) == 0) &&
-                ((op == "l.tag") ||
-                    (op == "h.is") ||
-                    (op == "l.eq") ||
-                    (op == "h.fx.eq") ||
-                    (op == "h.eq") ||
-                    (op == "h.vec.new"))) {
-            (m2 | 4)
-        } else {
-            m2
-        };
-        let m4 = if (al_truthy(&(has_st)) &&
-                ((m3 & 8) == 0) &&
-                (al_truthy(&(is_clo)) || (stringp(cn) && sfs_m.contains_key(cn)))) {
-            (m3 | 8)
-        } else {
-            m3
-        };
-        xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m4)
+            xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, mask)
+        }
     }
 }
 
@@ -4178,6 +4192,72 @@ pub fn xa_air_wproof_sl_keys(sl: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val>
         m
     } else {
         xa_air_wproof_sl_keys(tail(sl), map_put(m, head(head(sl)), true))
+    }
+}
+
+/// Distribute `fns` across `nw` load-balanced buckets weighted by block count using uniquely owned `!i64-vec` / `!vec`;
+/// `i < nw` scans for the lightest bucket `bi` with weight `bv`, `i = nw` assigns `(car fns)` to `bi` and advances.
+// local
+// !unique: loads: !i64-vec, bkts: !vec
+fn xa_air_wproof_lpt_pack(fns: Val, nw: i64, i: i64, bi: i64, bv: i64, dk: Val, loads: Vec<i64>, bkts: Vec<Val>) -> Val {
+    if fns.is_none() {
+        xa_air_wproof_lpt_wrap(bkts, 0, nw, dk, None)
+    } else if (i < nw) {
+        let v = al_vec_ref(loads, i);
+        if (v < bv) {
+            xa_air_wproof_lpt_pack(fns, nw, al_wrap((i + 1)), i, v, dk, loads, bkts)
+        } else {
+            xa_air_wproof_lpt_pack(fns, nw, al_wrap((i + 1)), bi, bv, dk, loads, bkts)
+        }
+    } else {
+        let fn_ = head(fns);
+        let w = al_wrap((xa_air_fn_blocks(fn_).len() + 1));
+        let loads1: Vec<i64> = i64_vec_set(loads, bi, al_wrap((al_vec_ref(loads, bi) + w))); // !unique
+        let bkts1: Vec<Val> = vec_set(bkts, bi, cons(fn_, al_vec_ref(bkts, bi))); // !unique
+        let rest = tail(fns);
+        if rest.is_none() {
+            xa_air_wproof_lpt_wrap(bkts1, 0, nw, dk, None)
+        } else {
+            xa_air_wproof_lpt_pack(rest, nw, 1, 0, loads1[0], dk, loads1, bkts1)
+        }
+    }
+}
+
+/// Wrap non-empty LPT buckets `bkts[i..nw)` into a task vector of `(fns . dk)` pairs.
+// local
+fn xa_air_wproof_lpt_wrap(bkts: Val, i: i64, nw: i64, dk: Val, acc: Val) -> Val {
+    if (i >= nw) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let b = al_vec_ref(bkts, i);
+        xa_air_wproof_lpt_wrap(bkts, al_wrap((i + 1)), nw, dk, (if b.is_none() { acc } else { cons(cons(b, dk), acc) }))
+    }
+}
+
+/// Insert finalized function lists from worker result vector `res[i..n)` into map `acc`.
+// local
+fn xa_air_wproof_merge_map_res(res: Val, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_air_wproof_merge_map_res(res, al_wrap((i + 1)), n, xa_air_wproof_fn_map_add(al_vec_ref(res, i), acc))
+    }
+}
+
+/// Finalize `fns` in parallel using up to 16 load-balanced buckets and merge results into `acc` (unordered map insert).
+pub fn xa_air_wproof_final_h_map(fns: Val, dk: Val, acc: Val) -> Val {
+    let n = xa_list_len(fns);
+    if (n < 24) {
+        xa_air_wproof_fn_map_add(xa_air_wproof_final_loop(fns, dk, None), acc)
+    } else {
+        let nw = (if (n >= 128) { 16 } else { 8 });
+        let tasks = xa_air_wproof_lpt_pack(fns, nw, 1, 0, 0, dk, vec![0; (nw) as usize], if (nw == 16) {
+            vec![None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]
+        } else {
+            vec![None, None, None, None, None, None, None, None]
+        });
+        let res = pmap_vec(xa_air_wproof_final_chunk, tasks);
+        xa_air_wproof_merge_map_res(res, 0, res.len(), acc)
     }
 }
 

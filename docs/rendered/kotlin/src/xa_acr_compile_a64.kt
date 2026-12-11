@@ -1811,7 +1811,7 @@ fun xaAcrCompileA64ObjCli(): Any? {
     val filePath = opts["file"]
     val libP = opts["lib"] != null
     val libPfx = opts["lib-prefix"]
-    val o2 = opts["o2"] != null
+    val o2 = opts["o2"]
     val _chk1 = if (stringp(outObj) && outObj.size > 0L) true else error("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")
     val _chk2 = if (stringp(filePath) && filePath.size > 0L) true else error("xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
     val _chk3 = xaAcrA64CheckObjTarget(tgt)

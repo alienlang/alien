@@ -635,19 +635,20 @@
              ((and no-zero (f64= x 0.0)) (res/Err "image: std must be non-zero"))
              (t (check-norm-list (cdr xs) ch (fx+ i 1) no-zero)))))))
 
-  ;; Fills 256 normalized float entries for channel c in lut[c*256 .. c*256+256).
-  (def- fill-lut-ch ((lut !f32-vec) (c i64) (m f64) (inv-s f64) (v i64)) -> !f32-vec
+  ;; Fills 256 normalized float entries for channel c in lut[c*256 .. c*256+256) using direct division so finite
+  ;; subnormal std values never overflow 1/std to +inf and produce 0*inf = NaN.
+  (def- fill-lut-ch ((lut !f32-vec) (c i64) (m f64) (s f64) (v i64)) -> !f32-vec
     (if (fx>= v 256)
       lut
-      (let ((nv (f64* (f64- (f64/ (f64 v) 255.0) m) inv-s)))
-        (fill-lut-ch (f32-vec-set lut (fx+ (fxshl c 8) v) nv) c m inv-s (fx+ v 1)))))
+      (let ((nv (f64/ (f64- (f64/ (f64 v) 255.0) m) s)))
+        (fill-lut-ch (f32-vec-set lut (fx+ (fxshl c 8) v) nv) c m s (fx+ v 1)))))
 
   ;; Precomputes a ch * 256 lookup table for fast 8-bit image-to-f32 normalization.
   (def- build-norm-lut ((mv f64-vec) (sv f64-vec) (c i64) (ch i64) (lut !f32-vec)) -> f32-vec
     (if (fx>= c ch)
       lut
       (build-norm-lut mv sv (fx+ c 1) ch
-                      (fill-lut-ch lut c (f64-vec-ref mv c) (f64/ 1.0 (f64-vec-ref sv c)) 0))))
+                      (fill-lut-ch lut c (f64-vec-ref mv c) (f64-vec-ref sv c) 0))))
 
   ;; Writes one 8-bit scanline into HWC affine f32-vec via LUT using incremental source/LUT offsets.
   (def- norm-hwc-u8-row ((out !f32-vec) (doff i64) (src u8-vec) (soff i64) (lut f32-vec)

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 98 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/3, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/4, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4]).
+-export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/3, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/4, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7]).
 
 %% True for a reserved record term name (`" rec:<shape>"`).
 xa_gtrec_name_p(Nm) ->
@@ -1691,11 +1691,220 @@ xa_gtrec_narrow_has_env(Vnm, K, Env, Dyn) ->
             end
     end.
 
+%% Multi-param PTW helpers shared with `xa_comp_rec.aln`.
+xa_air_ptw_pick_params(Params, Idx, Limit, Acc) ->
+    case ((Params =:= nil orelse Params =:= []) orelse (Limit =< 0)) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Params),
+            case (al_str(xa_air_v_param_type(P)) =:= "val") of
+                true ->
+                    xa_air_ptw_pick_params(
+                        al_cdr(Params),
+                        al_wrap((Idx + 1)),
+                        al_wrap((Limit - 1)),
+                        al_cons(al_cons(Idx, xa_air_v_param_name(P)), Acc)
+                    );
+                false -> xa_air_ptw_pick_params(al_cdr(Params), al_wrap((Idx + 1)), Limit, Acc)
+            end
+    end.
+
+xa_air_ptw_seed_est(Plist, Sk, Acc) ->
+    case (Plist =:= nil orelse Plist =:= []) of
+        true -> Acc;
+        false -> xa_air_ptw_seed_est(al_cdr(Plist), Sk, al_put(Acc, al_cdr(al_car(Plist)), Sk))
+    end.
+
+% local
+xa_air_ptw_local_xfer(Insts, I, N, St) ->
+    case (I >= N) of
+        true -> St;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = xa_air_pwf_op(Ins),
+            Args = xa_air_inst_args(Ins),
+            Dst = xa_air_pwf_dst(Ins),
+            case ((Op =:= "l.copy") orelse (Op =:= "h.refine")) of
+                true -> V = case (is_list(Args) andalso Args =/= []) of
+                    true -> xa_air_pwf_var(al_car(Args));
+                    false -> nil
+                end,
+                Vk = case (V =:= nil orelse V =:= []) of
+                    true -> nil;
+                    false -> maps:get(V, St, nil)
+                end,
+                St1 = case (Dst =:= nil orelse Dst =:= []) of
+                    true -> St;
+                    false -> case (Vk =:= nil orelse Vk =:= []) of
+                        true -> xa_air_pwf_kill(St, Dst);
+                        false -> al_put(St, Dst, Vk)
+                    end
+                end,
+                xa_air_ptw_local_xfer(Insts, al_wrap((I + 1)), N, St1);
+                false -> case ((Op =:= "call.rt") andalso al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(Args)))) of
+                    true -> Fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(Args)),
+                    V_1 = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                        true -> xa_air_pwf_var(al_nth(1, Args));
+                        false -> nil
+                    end,
+                    St1_1 = case ((not (V_1 =:= nil orelse V_1 =:= [])) andalso
+                        (maps:get(V_1, St, nil) =:= Fk) andalso
+                        (not (Dst =:= nil orelse Dst =:= []))) of
+                        true -> al_put(St, Dst, Fk);
+                        false -> xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St)
+                    end,
+                    xa_air_ptw_local_xfer(Insts, al_wrap((I + 1)), N, St1_1);
+                    false -> xa_air_ptw_local_xfer(Insts, al_wrap((I + 1)), N, xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St))
+                end
+            end
+    end.
+
+% local
+xa_air_ptw_local_pass(Rpo, Blocks, Preds, Deadf, Exits, EntrySt, StrictP) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> Exits;
+        false ->
+            B = al_car(Rpo),
+            case maps:is_key(B, Deadf) of
+                true -> xa_air_ptw_local_pass(al_cdr(Rpo), Blocks, Preds, Deadf, Exits, EntrySt, StrictP);
+                false ->
+                    Blk = al_at(Blocks, B),
+                    Es = maps:get(B, Preds, nil),
+                    Bps = xa_air_blk_params(Blk),
+                    St0 = case ((B =:= 0) andalso (Es =:= nil orelse Es =:= [])) of
+                        true -> EntrySt;
+                        false -> case (B =:= 0) of
+                            true -> al_cdr(xa_air_ptw_join_edges(Es, Exits, Bps, EntrySt, #{}, nil, StrictP, Deadf));
+                            false -> Jr = xa_air_ptw_join_edges(Es, Exits, Bps, #{}, #{}, true, StrictP, Deadf),
+                            xa_air_ptw_merge_params(maps:keys(al_cdr(Jr)), al_cdr(Jr), xa_air_ptw_kill_params(Bps, al_car(Jr)))
+                        end
+                    end,
+                    Insts = xa_air_blk_insts(Blk),
+                    St1 = xa_air_ptw_local_xfer(Insts, 0, xa_air_v_ninsts(Insts), St0),
+                    xa_air_ptw_local_pass(al_cdr(Rpo), Blocks, Preds, Deadf, al_put(Exits, B, St1), EntrySt, StrictP)
+            end
+    end.
+
+% local
+xa_air_ptw_local_fp(Rpo, Blocks, Preds, Deadf, Est, Exits, Prev, Rounds) ->
+    case (Rounds =< 0) of
+        true -> nil;
+        false ->
+            Nex = xa_air_ptw_local_pass(
+                Rpo,
+                Blocks,
+                Preds,
+                Deadf,
+                Exits,
+                Est,
+                (not (Prev =:= nil orelse Prev =:= []))
+            ),
+            case ((not (Prev =:= nil orelse Prev =:= [])) andalso (Nex =:= Prev)) of
+                true -> Nex;
+                false -> xa_air_ptw_local_fp(Rpo, Blocks, Preds, Deadf, Est, Nex, Nex, al_wrap((Rounds - 1)))
+            end
+    end.
+
+xa_air_ptw_local_sites_ok_p(Rpo, Blocks, Preds, Deadf, Sites, Plist, Sk) ->
+    Est = xa_air_ptw_seed_est(Plist, Sk, #{}),
+    Ex = xa_air_ptw_local_fp(Rpo, Blocks, Preds, Deadf, Est, #{}, nil, 8),
+    case (not (Ex =:= nil orelse Ex =:= [])) of
+        true ->
+            xa_air_ptw_sites_ok_p(Sites, Ex);
+        false -> nil
+    end.
+
+%% Emit chained `(tag==5, subtag==sub, rt_w1d_vec_writable)` guard blocks for each `(pidx . _)` in `plist`.
+xa_air_ptw_wrap_checks(Plist, K, Bid, Wvs, Sub, Fbref, Acc) ->
+    case (Plist =:= nil orelse Plist =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Vp = al_nth(al_car(al_car(Plist)), Wvs),
+            Ks = case (K =:= 0) of
+                true -> "";
+                false -> ("_" ++ al_str(K))
+            end,
+            Nxt = case al_null(al_cdr(Plist)) of
+                true -> "ptw_go";
+                false -> ("ptw_tg_" ++ al_str(al_wrap((K + 1))))
+            end,
+            VVb = ("ptw_vb" ++ Ks),
+            VT = ("ptw_t" ++ Ks),
+            VTc = ("ptw_tc" ++ Ks),
+            VH = ("ptw_h" ++ Ks),
+            VSt = ("ptw_st" ++ Ks),
+            VHc = ("ptw_hc" ++ Ks),
+            VOb = ("ptw_ob" ++ Ks),
+            VOw = ("ptw_ow" ++ Ks),
+            VOc = ("ptw_oc" ++ Ks),
+            BTg = xa_air_mk_blk(
+                Bid,
+                ("ptw_tg" ++ Ks),
+                nil,
+                xa_air_list_to_vec(
+                    [
+                        xa_air_mk_inst([[VVb, "i64"]], "l.val.bits", [Vp], nil, nil, nil),
+                        xa_air_mk_inst([[VT, "i64"]], "l.and", [[var, VVb], ['imm-i', 7]], nil, nil, nil),
+                        xa_air_mk_inst([[VTc, "b1"]], "l.eq", [[var, VT], ['imm-i', 5]], nil, nil, nil)
+                    ]
+                ),
+                xa_air_mk_term("br", [[var, VTc], ['blk-ref', ("ptw_hd" ++ Ks), nil], Fbref], nil, nil),
+                nil
+            ),
+            BHd = xa_air_mk_blk(
+                al_wrap((Bid + 1)),
+                ("ptw_hd" ++ Ks),
+                nil,
+                xa_air_list_to_vec(
+                    [
+                        xa_air_mk_inst([[VH, "i64"]], "l.load", [['imm-type', "i64"], Vp, ['imm-i', -5]], nil, nil, nil),
+                        xa_air_mk_inst([[VSt, "i64"]], "l.and", [[var, VH], ['imm-i', 248]], nil, nil, nil),
+                        xa_air_mk_inst([[VHc, "b1"]], "l.eq", [[var, VSt], ['imm-i', Sub]], nil, nil, nil)
+                    ]
+                ),
+                xa_air_mk_term("br", [[var, VHc], ['blk-ref', ("ptw_ow" ++ Ks), nil], Fbref], nil, nil),
+                nil
+            ),
+            BOw = xa_air_mk_blk(
+                al_wrap((Bid + 2)),
+                ("ptw_ow" ++ Ks),
+                nil,
+                xa_air_list_to_vec(
+                    [
+                        xa_air_mk_inst([[VOb, "i64"]], "l.sub", [[var, VVb], ['imm-i', 5]], nil, nil, nil),
+                        xa_air_mk_inst(
+                            [[VOw, "i64"]],
+                            "call.rt",
+                            [['imm-sym', "rt_w1d_vec_writable"], [var, VOb]],
+                            nil,
+                            nil,
+                            nil
+                        ),
+                        xa_air_mk_inst([[VOc, "b1"]], "l.ne", [[var, VOw], ['imm-i', 0]], nil, nil, nil)
+                    ]
+                ),
+                xa_air_mk_term("br", [[var, VOc], ['blk-ref', Nxt, nil], Fbref], nil, nil),
+                nil
+            ),
+            xa_air_ptw_wrap_checks(
+                al_cdr(Plist),
+                al_wrap((K + 1)),
+                al_wrap((Bid + 3)),
+                Wvs,
+                Sub,
+                Fbref,
+                [BOw | [BHd | al_cons(BTg, Acc)]]
+            )
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -1706,6 +1915,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

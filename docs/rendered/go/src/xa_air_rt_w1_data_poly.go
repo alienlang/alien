@@ -4825,10 +4825,46 @@ func xaAirRtW1dPolyPart05() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
-				alSym("memcpy"),
-				[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 16}},
-				[]any{alSym("i64->ptr"), alSym("src")},
-				alSym("n"),
+				alSym("if"),
+				[]any{alSym("u>="), alSym("n"), 64},
+				[]any{
+					alSym("impl"),
+					[]any{
+						alSym("x86-64"),
+						[]any{
+							alSym("call-void"),
+							"rt_w1f_u8_copy_avx",
+							[]any{alSym("+"), alSym("cur"), 16},
+							alSym("src"),
+							alSym("n"),
+						},
+					},
+					[]any{
+						alSym("aarch64"),
+						[]any{
+							alSym("call-void"),
+							"rt_w1f_u8_copy_avx",
+							[]any{alSym("+"), alSym("cur"), 16},
+							alSym("src"),
+							alSym("n"),
+						},
+					},
+					[]any{
+						alSym("portable"),
+						[]any{
+							alSym("memcpy"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 16}},
+							[]any{alSym("i64->ptr"), alSym("src")},
+							alSym("n"),
+						},
+					},
+				},
+				[]any{
+					alSym("memcpy"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 16}},
+					[]any{alSym("i64->ptr"), alSym("src")},
+					alSym("n"),
+				},
 			},
 			[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 2}}},
 		},
@@ -4850,10 +4886,46 @@ func xaAirRtW1dPolyPart05() any {
 					[]any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}},
 				},
 				[]any{
-					alSym("memcpy"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}},
-					[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("os"), 16}, alSym("si")}},
-					alSym("sub_len"),
+					alSym("if"),
+					[]any{alSym("u>="), alSym("sub_len"), 64},
+					[]any{
+						alSym("impl"),
+						[]any{
+							alSym("x86-64"),
+							[]any{
+								alSym("call-void"),
+								"rt_w1f_u8_copy_avx",
+								[]any{alSym("+"), alSym("oo"), 16},
+								[]any{alSym("+"), []any{alSym("+"), alSym("os"), 16}, alSym("si")},
+								alSym("sub_len"),
+							},
+						},
+						[]any{
+							alSym("aarch64"),
+							[]any{
+								alSym("call-void"),
+								"rt_w1f_u8_copy_avx",
+								[]any{alSym("+"), alSym("oo"), 16},
+								[]any{alSym("+"), []any{alSym("+"), alSym("os"), 16}, alSym("si")},
+								alSym("sub_len"),
+							},
+						},
+						[]any{
+							alSym("portable"),
+							[]any{
+								alSym("memcpy"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}},
+								[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("os"), 16}, alSym("si")}},
+								alSym("sub_len"),
+							},
+						},
+					},
+					[]any{
+						alSym("memcpy"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}},
+						[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("os"), 16}, alSym("si")}},
+						alSym("sub_len"),
+					},
 				},
 				[]any{alSym("ret"), alSym("out")},
 			},
@@ -11693,7 +11765,18 @@ func xaAirRtW1dPolyPart19() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("u>="), alSym("count"), 2048},
-					[]any{alSym("memcpy"), alSym("dp"), alSym("sp"), alSym("count")},
+					[]any{
+						alSym("impl"),
+						[]any{
+							alSym("x86-64"),
+							[]any{alSym("call-void"), "rt_w1f_u8_copy_avx", alSym("dst_i"), alSym("src_i"), alSym("count")},
+						},
+						[]any{
+							alSym("aarch64"),
+							[]any{alSym("call-void"), "rt_w1f_u8_copy_avx", alSym("dst_i"), alSym("src_i"), alSym("count")},
+						},
+						[]any{alSym("portable"), []any{alSym("memcpy"), alSym("dp"), alSym("sp"), alSym("count")}},
+					},
 					[]any{
 						alSym("let"),
 						[]any{

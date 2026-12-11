@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 117 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 118 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2620,6 +2620,65 @@ pub fn xa_be_wasm_push_alu(ins: Val, op64: Val, op32: Val, fx: Val, mc: Val, acc
     } else {
         let r = xa_be_wasm_op2(args, 126, fx, mc, acc);
         vec![xa_be_wasm_wrap(dt, cons(op64, head(r))), tail(r), 126]
+    }
+}
+
+/// Match a single 16-byte `v.load`/`v.store` whose offset is affine in `iv-nm` (`(l.add iv k)`), recording its
+/// instruction key in `nth 5` (`skip`) so `xa-be-wasm-emit-vmem` emits an unchecked `v128.load`/`v128.store`.
+pub fn xa_be_wasm_lh_match_v128(ins: Val, ii: Val, bi: Val, is_body: Val, iv_nm: Val, defs: Val, hpm: Val, inv_map: Val, valtbl: Val, aff: Val, sar3: Val, cands: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let args = xa_air_inst_args(ins);
+    let v128_ok = if (op == "v.load") {
+        if pairp(xa_air_inst_dsts(ins)) {
+            xa_be_wasm_v128_ty_p(xa_air_v_dst_type(head(xa_air_inst_dsts(ins))))
+        } else {
+            None
+        }
+    } else {
+        if (xa_list_len(args) >= 4) {
+            xa_be_wasm_v128_ty_p(xa_air_v_op_type(nth(3, args), valtbl))
+        } else {
+            None
+        }
+    };
+    if ((!al_truthy(&(v128_ok))) || (xa_list_len(args) < 3)) {
+        None
+    } else {
+        let bop = nth(1, args);
+        let oop = nth(2, args);
+        if (!(al_eq(xa_air_v_op_tag(bop), sym("var")) && al_eq(xa_air_v_op_tag(oop), sym("var")))) {
+            None
+        } else {
+            let bsym = xa_air_v_op_arg1(bop);
+            let bnm = bsym.to_string();
+            let onm = xa_air_v_op_arg1(oop).to_string();
+            let m0 = xa_be_wasm_lh_match_idx(onm, 1, 0, iv_nm, aff, sar3);
+            if ((!m0.is_none()) && al_truthy(&(xa_be_wasm_lh_inv_p(bnm, defs, hpm, inv_map)))) {
+                let sh = head(m0);
+                let k = tail(m0);
+                let e = (k + 16);
+                let key = al_wrap((al_wrap((bi * 4294967296)) + ii));
+                let ck = concat(bnm, concat(bytes_byte(0), concat("1:", sh.to_string())));
+                let prev = cands.get(ck);
+                let ent = if prev.is_none() {
+                    vec![bsym, 1, sh, k, e, vec![key], is_body, None]
+                } else {
+                    vec![
+                        bsym,
+                        1,
+                        sh,
+                        (if (k < nth(3, prev)) { k } else { nth(3, prev) }),
+                        (if (e > nth(4, prev)) { e } else { nth(4, prev) }),
+                        cons(key, nth(5, prev)),
+                        al_or(nth(6, prev), || is_body),
+                        nth(7, prev)
+                    ]
+                };
+                map_put(cands, ck, ent)
+            } else {
+                None
+            }
+        }
     }
 }
 

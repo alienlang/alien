@@ -4049,20 +4049,36 @@ func xaGtypQuoteContElem(fr any, rem any, val any, dyn any) any {
 	todo := nth(5, fr)
 	nrm := nth(6, fr)
 	wasHet := alEqual(acc, "__het__")
-	sval := func() any { if (alEq(acc, alSym("init")) || alTruthy(wasHet) || (val == nil)) { return nil }; return xaGtypStripVecTp(val) }()
+	sval := func() any {
+		if (alEq(acc, alSym("init")) || alTruthy(wasHet) || (val == nil)) {
+			return nil
+		} else if stringp(val) {
+			return val
+		} else {
+			return xaGtypStripVecTp(val)
+		}
+	}()
 	if ((!(sval == nil)) && alEqual(sval, acc)) {
 		hr := func() any { if (alEq(hds, alSym("bad")) || alTruthy(xaGtypOrMemberP(val, hds))) { return alCons(hds, hn) }; return xaGtypQuoteAddHdsRaw(val, alHead(dyn), hds, hn) }()
 		return xaGtypQuoteElemNext(acc, hasany, alHead(hr), alTail(hr), todo, rem, dyn, nrm)
 	} else {
 		subst := alHead(dyn)
-		d2 := func() any { if alTruthy(wasHet) { return nil }; return xaGtypQuoteWd(val, subst) }()
+		d2 := func() any {
+			if alTruthy(wasHet) {
+				return nil
+			} else if stringp(val) {
+				return val
+			} else {
+				return xaGtypQuoteWd(val, subst)
+			}
+		}()
 		if ((!alTruthy(wasHet)) &&
 			(!(alEq(acc, alSym("init")))) &&
 			(!(acc == nil)) &&
 			(!(alEqual(acc, "__err__"))) &&
 			alEqual(d2, acc) &&
 			((pairp(nrm) && alEq(alHead(nrm), subst)) || alEqual(xaGtypQuoteWd(acc, subst), acc))) {
-			hr := xaGtypQuoteAddHdsRaw(val, subst, hds, hn)
+			hr := func() any { if alEq(hds, alSym("bad")) { return alCons(alSym("bad"), hn) }; return xaGtypQuoteAddHdsRaw(val, subst, hds, hn) }()
 			return xaGtypQuoteElemNext(acc, hasany, alHead(hr), alTail(hr), todo, rem, dyn, []any{subst})
 		} else {
 			return xaGtypQuoteJoinElem(
@@ -4099,6 +4115,8 @@ func xaGtypQuoteJoinElem(acc any, hasany any, hds any, hn any, todo any, rem any
 				}
 			}()
 			return xaGtypQuoteAddHds(val, alHead(dyn1), h0, hn)
+		} else if alEq(hds, alSym("bad")) {
+			return alCons(alSym("bad"), hn)
 		} else {
 			return xaGtypQuoteAddHdsRaw(val, alHead(dyn1), hds, hn)
 		}

@@ -5110,10 +5110,11 @@ fn xa_be_wasm_v_shadow_one(f: Val, max_slots: Val, avail_bytes: Val, mc: Val) ->
             let sp = xa_be_wasm_seed_params(fps, eps, 0, HashMap::new(), HashMap::new());
             let al = xa_be_wasm_assign_locals(blks, 0, nb, head(sp), tail(sp), np, None);
             let ntemp = if (al_truthy(&(xa_be_wasm_has_v128_local_p(nth(3, al)))) ||
-                    al_truthy(&(xa_be_wasm_fn_has_sdot_p(blks, 0, nb)))) {
-                16
+                    al_truthy(&(xa_be_wasm_fn_has_sdot_p(blks, 0, nb))) ||
+                    al_truthy(&(xa_be_wasm_fn_has_f64_loadx_p(blks, 0, nb)))) {
+                21
             } else {
-                14
+                17
             };
             xa_be_wasm_native_reserve(al_wrap((np + al_wrap((ntemp + xa_list_len(nth(3, al)))))))
         }

@@ -602,7 +602,36 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 			[]any{alCons("rt_ffi_sb_cap_val", "rt_err_type"), alCons("rt_ffi_sb_cap_i64", "rt_err_type")},
 		),
 	)
-	a1 := func() any { if alTruthy(parP) { return a0 }; return xaAppendFast(xaAirRtCompactNoparAlts(), a0) }()
+	a1a := func() any {
+		if alTruthy(parP) {
+			return a0
+		} else {
+			return xaAppendFast(
+				[]any{
+					alCons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar"),
+				},
+				xaAppendFast(xaAirRtCompactNoparAlts(), a0),
+			)
+		}
+	}()
+	a1 := func() any {
+		if (!alTruthy(libP)) {
+			return a1a
+		} else {
+			return xaAppendFast(
+				[]any{
+					alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar"),
+				},
+				a1a,
+			)
+		}
+	}()
 	i64ErrP := alOr(
 		xaAirRtInListP("rt_err_i64_val", uRefs),
 		func() any {

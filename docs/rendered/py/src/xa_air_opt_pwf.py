@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 261 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 266 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -869,13 +869,75 @@ def xa_air_pwf_any_probe_p(blocks, b, nb):
         else:
             return xa_air_pwf_any_probe_p(blocks, al_wrap((b + 1)), nb)
 
+# True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
+# call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
+# arena depth, GC state, or any object header/address).
+def xa_air_pwf_safe_inst_ro_p(ins, ro_fns):
+    op = xa_air_pwf_op(ins)
+    if (al_equal(op, "call") and (not (ro_fns is None))):
+        args = xa_air_inst_args(ins)
+        return (
+            pairp(args) and
+            (
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+                al_bool((str(xa_air_v_op_arg1(head(args))) in ro_fns))
+            )
+        )
+    else:
+        return xa_air_pwf_safe_inst_p(ins)
+
+# Collect module functions that are strictly read-only leaves (no handlers, no calls, no stores, no allocs).
+def xa_air_pwf_ro_insts_p(insts, i, n):
+    if (i >= n):
+        return True
+    else:
+        op = xa_air_pwf_op(xa_air_v_inst_at(insts, i))
+        if (al_truthy(xa_air_pwf_safe_op_p(op)) and
+            (not al_equal(op, "l.store")) and
+            (not al_equal(op, "l.storex"))):
+            return xa_air_pwf_ro_insts_p(insts, al_wrap((i + 1)), n)
+        else:
+            return None
+
+def xa_air_pwf_ro_blks_p(blocks, b, nb):
+    if (b >= nb):
+        return True
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        if ((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) and
+            (al_equal(top, "jump") or
+                al_equal(top, "br") or
+                al_equal(top, "switch") or
+                al_equal(top, "ret") or
+                al_equal(top, "trap") or
+                al_equal(top, "unreachable")) and
+            al_truthy(xa_air_pwf_ro_insts_p(xa_air_blk_insts(blk), 0, xa_air_v_ninsts(xa_air_blk_insts(blk))))):
+            return xa_air_pwf_ro_blks_p(blocks, al_wrap((b + 1)), nb)
+        else:
+            return None
+
+def xa_air_pwf_ro_fns(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        nb = (al_len(blks) if vecp(blks) else 0)
+        return xa_air_pwf_ro_fns(tail(fns), (
+            map_put(acc, xa_air_fn_name(fn), True)
+            if ((nb > 0) and al_truthy(xa_air_pwf_ro_blks_p(blks, 0, nb)))
+            else acc
+        ))
+
 # Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 # ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
-def xa_air_pwf_xfer(insts, i, n, st):
+def xa_air_pwf_xfer(insts, i, n, st, ro_fns):
     if (i >= n):
         return st
-    elif al_truthy(xa_air_pwf_safe_inst_p(xa_air_v_inst_at(insts, i))):
-        return xa_air_pwf_xfer(insts, al_wrap((i + 1)), n, xa_air_pwf_kill(st, xa_air_pwf_dst(xa_air_v_inst_at(insts, i))))
+    elif al_truthy(xa_air_pwf_safe_inst_ro_p(xa_air_v_inst_at(insts, i), ro_fns)):
+        return xa_air_pwf_xfer(insts, al_wrap((i + 1)), n, xa_air_pwf_kill(st, xa_air_pwf_dst(xa_air_v_inst_at(insts, i))), ro_fns)
     else:
         return {}
 
@@ -1307,7 +1369,7 @@ def xa_air_pwf_every_hdrs(rpo, blocks, preds, rn, hs, succ, acc):
 # xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 # exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 # a seeded state).
-def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, ev):
+def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, ev, ro_fns):
     if (rpo is None):
         return [exits, fl, hdrs]
     else:
@@ -1323,8 +1385,8 @@ def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, 
             else xa_air_pwf_join(b, xa_air_blk_params(blk), es, exits, wsite, fl, (pass2 if al_truthy(cyc) else None))
         )
         insts = xa_air_blk_insts(blk)
-        st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr))
-        return xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (map_put(hdrs, b, True) if al_truthy(carry) else hdrs), ev)
+        st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr), ro_fns)
+        return xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (map_put(hdrs, b, True) if al_truthy(carry) else hdrs), ev, ro_fns)
 
 # Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 # check block H: proof t (H's checks are redundant) or the flag that proves it.
@@ -1585,20 +1647,20 @@ def xa_air_pwf_assemble(bv, i, nb, hmap, extra, acc):
 # walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 # paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 # instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
-def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0, sites):
+def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0, sites, ro_fns):
     ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_pwf_site_hs(sites, {}), xa_air_pwf_succ_map(map_keys(preds), preds, {}), {})
-    w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {}, ev)
+    w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {}, ev, ro_fns)
     if al_num_eq(al_len(nth(2, w1)), 0):
         return w1
     else:
         dom = xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds)
         fl1 = nth(1, w1)
-        w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, {}, ev)
+        w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, {}, ev, ro_fns)
         fl2 = nth(1, w2)
         if (nth(1, fl2) is None):
             return w2
         else:
-            return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), [nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, {}, ev)
+            return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), [nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, {}, ev, ro_fns)
 
 # Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 # first-walk flag that the second walk did not recreate; a 0 always runs the checks).
@@ -1626,7 +1688,7 @@ def xa_air_pwf_sanitize_args(args, names, acc):
 
 # Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
 # the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
-def xa_air_pwf_run(fn, blocks, nb):
+def xa_air_pwf_run(fn, blocks, nb, ro_fns):
     blkidx = xa_air_fn_blkidx(fn)
     cfg = xa_air_pwf_cfg(blocks, 0, nb, blkidx, {}, {})
     preds = head(cfg)
@@ -1637,7 +1699,7 @@ def xa_air_pwf_run(fn, blocks, nb):
     wr = (
         None
         if (sites is None)
-        else xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, {}), [0, None, xa_air_fn_valtbl(fn), blkidx, {}], sites)
+        else xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, {}), [0, None, xa_air_fn_valtbl(fn), blkidx, {}], sites, ro_fns)
     )
     decs = (None if (wr is None) else xa_air_pwf_decide(sites, nth(0, wr), None))
     if (decs is None):
@@ -1665,17 +1727,14 @@ def xa_air_pwf_any_elim_p(decs):
         return xa_air_pwf_any_elim_p(tail(decs))
 
 # Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-# header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
-# heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
-# parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
-# the copy is kept only when the pass rewrote something.
-def xa_air_opt_pwf_fn(fn):
+# header), preserving proofs across calls to strictly read-only leaves in `ro-fns`.
+def xa_air_opt_pwf_fn_ro(fn, ro_fns):
     blocks = xa_air_fn_blocks(fn)
     nb = (al_len(blocks) if vecp(blocks) else 0)
     if ((nb < 4) or (not al_truthy(xa_air_pwf_any_probe_p(blocks, 0, nb)))):
         return fn
     elif (not al_truthy(xa_air_pwf_entry_loop_p(blocks, 0, nb, xa_air_blk_name(blocks[0])))):
-        return xa_air_pwf_run(fn, blocks, nb)
+        return xa_air_pwf_run(fn, blocks, nb, ro_fns)
     else:
         fn1 = xa_air_opt_rebuild_fn(
             fn,
@@ -1689,11 +1748,14 @@ def xa_air_opt_pwf_fn(fn):
             )
         )
         b1 = xa_air_fn_blocks(fn1)
-        fn2 = xa_air_pwf_run(fn1, b1, al_len(b1))
+        fn2 = xa_air_pwf_run(fn1, b1, al_len(b1), ro_fns)
         if al_eq(fn2, fn1):
             return fn
         else:
             return fn2
+
+def xa_air_opt_pwf_fn(fn):
+    return xa_air_opt_pwf_fn_ro(fn, None)
 
 # True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
 def xa_air_pwf_entry_loop_p(blocks, b, nb, ename):
