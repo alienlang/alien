@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 187 fns, 0 structs | 64 effectful]
-// effects: sys-exec=11, spawn=2
+// [Alien pure view (cpp) | 204 fns, 0 structs | 67 effectful]
+// effects: sys-exec=14, spawn=2
 
 #include <any>
 #include <cstddef>
@@ -650,6 +650,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] XalStrset xal_sig_overrides_of(XalVeclist sigs, XalIntmap std_, XalStrset acc);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_sig_override_sigs(XalStrlist names, XalVecmap smap, XalStrset ovr, XalStrset sovr, XalIntmap gmap, XalIntmap umap, XalIntmap cmap);
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_build_ext_target_manifest(std::string target, std::string manifest_path, std::string out_path, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0);
+[[nodiscard]] bool xal_dbg_mode_p(std::string tc_mode);
+[[nodiscard]] AlVal xal_build_linux_dbg_manifest(std::string target, std::string manifest_path, std::string out_elf, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0);
 
 /// Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
 [[nodiscard]] int64_t xal_mac_tolower(int64_t c) {
@@ -4260,12 +4262,28 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     return xal_fail_staged(stage_info, "Invalid workers (must be 0..64)");
   } else if ((bss_size < int64_t{0}) || (bss_size > int64_t{268435456})) {
     return xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)");
+  } else if (xal_dbg_mode_p(tc_mode) &&
+    (!(al_equal(target, "x86_64-linux") || al_equal(target, "aarch64-linux")))) {
+    return xal_fail_staged(
+      stage_info,
+      al_cat("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", target)
+    );
   } else if (al_equal(target, "aarch64-apple-darwin")) {
     return xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0);
   } else if (al_equal(target, "aarch64-apple-ios") ||
     al_equal(target, "aarch64-apple-ios-sim") ||
     al_equal(target, "x86_64-pc-windows-msvc")) {
     return xal_build_ext_target_manifest(
+      target,
+      manifest_path,
+      out_elf,
+      compiler,
+      cache_dir,
+      wb_pair,
+      t_tot0
+    );
+  } else if (xal_dbg_mode_p(tc_mode)) {
+    return xal_build_linux_dbg_manifest(
       target,
       manifest_path,
       out_elf,
@@ -5537,6 +5555,507 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         }
       }
     }
+  }
+}
+
+/// True when `tc-mode` carries the `-g` / `--debug-info` (`+dbg`) flag.
+[[nodiscard]] bool xal_dbg_mode_p(std::string tc_mode) {
+  return (al_string_find(tc_mode, "+dbg", int64_t{0}) >= int64_t{0});
+}
+
+/// Convert one lowercase/uppercase hex ASCII byte to 0..15, or -1 if invalid.
+// local
+[[nodiscard]] int64_t xal_dbg_hex_val(int64_t c) {
+  if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+    return al_fx_sub(c, int64_t{48});
+  } else if ((c >= int64_t{97}) && (c <= int64_t{102})) {
+    return al_fx_sub(c, int64_t{87});
+  } else if ((c >= int64_t{65}) && (c <= int64_t{70})) {
+    return al_fx_sub(c, int64_t{55});
+  } else {
+    return int64_t{-1};
+  }
+}
+
+/// Decode a hex-encoded byte string `s` from `i` to `n`.
+// local
+[[nodiscard]] std::string xal_dbg_hex_decode(std::string s, int64_t i, int64_t n, XalStrlist acc) {
+  if (al_fx_add(i, int64_t{1}) >= n) {
+    return al_bytes_concat(al_reverse(acc));
+  } else {
+    const auto hi = xal_dbg_hex_val(al_at(s, i));
+    const auto lo = xal_dbg_hex_val(al_at(s, al_fx_add(i, int64_t{1})));
+    if ((hi < int64_t{0}) || (lo < int64_t{0})) {
+      return al_bytes_concat(al_reverse(acc));
+    } else {
+      return xal_dbg_hex_decode(
+        s,
+        al_fx_add(i, int64_t{2}),
+        n,
+        al_cons(al_bytes_byte((al_shl(hi, int64_t{4}) | lo)), acc)
+      );
+    }
+  }
+}
+
+/// Extract all `+dmap:<hex>` `--debug-prefix-map` `(old . new)` pairs from `tc-mode` in CLI order.
+// local
+[[nodiscard]] std::vector<XalStrpair> xal_dbg_extract_maps(std::string tc_mode, int64_t pos, std::vector<XalStrpair> acc) {
+  const auto hit = al_string_find(tc_mode, "+dmap:", pos);
+  if (hit < int64_t{0}) {
+    return al_reverse(acc);
+  } else {
+    const auto hs = al_fx_add(hit, int64_t{6});
+    const auto nxt = al_string_find(tc_mode, "+", hs);
+    const auto he = al_if((nxt < int64_t{0}), [&]() { return al_len(tc_mode); }, [&]() { return nxt; });
+    const auto raw = xal_dbg_hex_decode(al_sub(tc_mode, hs, he), int64_t{0}, al_fx_sub(he, hs), nullptr);
+    const auto eqp = al_string_find(raw, "=", int64_t{0});
+    const auto acc2 = al_if((eqp > int64_t{0}), [&]() { return al_cons(al_cons(al_sub(raw, int64_t{0}, eqp), al_sub(raw, al_fx_add(eqp, int64_t{1}), al_len(raw))), acc); }, [&]() { return acc; });
+    return xal_dbg_extract_maps(tc_mode, he, acc2);
+  }
+}
+
+/// Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+// local
+[[nodiscard]] std::string xal_dbg_lisp_str_loop(std::string s, int64_t i, int64_t n, XalStrlist acc) {
+  if (i >= n) {
+    return al_cat("\"", al_bytes_concat(al_reverse(acc)), "\"");
+  } else {
+    const auto c = al_at(s, i);
+    return xal_dbg_lisp_str_loop(
+      s,
+      al_fx_add(i, int64_t{1}),
+      n,
+      [&]() -> AlVal {
+        if (c == int64_t{92}) {
+          return al_cons("\\\\", acc);
+        } else if (c == int64_t{34}) {
+          return al_cons("\\\"", acc);
+        } else if (c == int64_t{10}) {
+          return al_cons("\\n", acc);
+        } else {
+          return al_cons(al_bytes_byte(c), acc);
+        }
+      }()
+    );
+  }
+}
+
+/// Format a list of strings as an Alien string list literal `("a" "b" ...)`.
+// local
+[[nodiscard]] std::string xal_dbg_lisp_slist(XalStrlist xs, XalStrlist acc) {
+  if (al_is_null(xs)) {
+    return al_cat("(", al_bytes_concat(al_reverse(acc)), ")");
+  } else {
+    return xal_dbg_lisp_slist(
+      al_tail(xs),
+      al_cons(al_cat((al_is_null(acc) ? "" : " "), xal_dbg_lisp_str_loop(al_head(xs), int64_t{0}, al_len(al_head(xs)), nullptr)), acc)
+    );
+  }
+}
+
+/// Format a list of `(old . new)` pairs as an Alien alist literal `(("old" . "new") ...)`.
+// local
+[[nodiscard]] std::string xal_dbg_lisp_plist(std::vector<XalStrpair> ps, XalStrlist acc) {
+  if (al_list_empty(ps)) {
+    return al_cat("(", al_bytes_concat(al_reverse(acc)), ")");
+  } else {
+    const auto p = al_head(ps);
+    return xal_dbg_lisp_plist(
+      al_tail(ps),
+      al_cons(al_cat((al_is_null(acc) ? "" : " "), "(", xal_dbg_lisp_str_loop(al_head(p), int64_t{0}, al_len(al_head(p)), nullptr), " . ", xal_dbg_lisp_str_loop(al_tail(p), int64_t{0}, al_len(al_tail(p)), nullptr), ")"), acc)
+    );
+  }
+}
+
+/// Resolve the current working directory via `pwd`, falling back to `"/"`.
+// local
+// effects: (!exec !try)
+[[nodiscard]] std::string xal_dbg_cwd() {
+  const auto r = al_sys_exec(al_list("pwd"), "");
+  const auto o = al_head(al_tail(r));
+  if ((al_head(r) == int64_t{0}) && (al_len(o) > int64_t{1})) {
+    return al_sub(o, int64_t{0}, al_fx_sub(al_len(o), int64_t{1}));
+  } else {
+    return "/";
+  }
+}
+
+/// Make relative paths absolute against `cwd` while preserving manifest order.
+// local
+[[nodiscard]] XalStrlist xal_dbg_abs_paths(std::string cwd, XalStrlist ps, XalStrlist acc) {
+  if (al_is_null(ps)) {
+    return al_reverse(acc);
+  } else {
+    const auto p = al_head(ps);
+    const auto ap = al_if(((al_len(p) > int64_t{0}) && (al_at_c<0>(p) == int64_t{47})), [&]() { return p; }, [&]() { return xal_path_join(cwd, p); });
+    return xal_dbg_abs_paths(cwd, al_tail(ps), al_cons(ap, acc));
+  }
+}
+
+/// Collect source hashes from `fvec` in manifest order `0..n-1`.
+// local
+[[nodiscard]] XalStrlist xal_dbg_ordered_hashes(std::vector<AlVal> fvec, int64_t i, int64_t n, XalStrlist acc) {
+  if (i >= n) {
+    return al_reverse(acc);
+  } else {
+    return xal_dbg_ordered_hashes(
+      fvec,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_cons(al_at_c<4>(al_at(fvec, i)), acc)
+    );
+  }
+}
+
+/// True when `bs` begins with a valid 64-byte ELF header (`\x7fELF`).
+// local
+[[nodiscard]] bool xal_dbg_elf_valid_p(AlVal bs) {
+  return (al_is_str(bs) &&
+    (al_len(bs) >= int64_t{64}) &&
+    (al_at_c<0>(bs) == int64_t{127}) &&
+    (al_at_c<1>(bs) == int64_t{69}) &&
+    (al_at_c<2>(bs) == int64_t{76}) &&
+    (al_at_c<3>(bs) == int64_t{70}));
+}
+
+/// Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+// local
+[[nodiscard]] XalStrlist xal_dbg_compile_argv(std::string comp_bin, std::string target, std::string tc_mode, std::string man_path, std::string out_elf, std::string dbg_spec) {
+  const auto is_a64 = al_equal(target, "aarch64-linux");
+  const auto o2 = xal_o2_mode_p(tc_mode);
+  const auto acr = xal_acr_mode_of(tc_mode);
+  const auto vir = xal_verify_ir_mode_p(tc_mode);
+  const auto entry = [&]() -> AlVal {
+    if (!(al_equal(acr, ""))) {
+      if (al_truthy(is_a64)) {
+        return "xa-acr-compile-a64-elf-opts";
+      } else {
+        return "xa-acr-compile-elf-opts";
+      }
+    } else if (al_truthy(vir)) {
+      return "xa-compile-air-elf-verified";
+    } else if (al_truthy(is_a64)) {
+      return "xa-compile-air-a64-elf-dbg";
+    } else {
+      return "xa-compile-air-m4b-elf-dbg";
+    }
+  }();
+  const auto args_s = [&]() -> AlVal {
+    if (!(al_equal(acr, ""))) {
+      return al_cat("(", (al_truthy(o2) ? "t " : "nil "), (al_equal(acr, "acr-coop") ? "nil " : "t "), "nil \"all\" nil ", dbg_spec, ")");
+    } else if (al_truthy(vir)) {
+      return al_cat("(\"all\" t nil nil ", (al_truthy(o2) ? "t " : "nil "), "nil nil ", (al_truthy(is_a64) ? "t " : "nil "), dbg_spec, ")");
+    } else {
+      return al_cat("(\"all\" t nil nil ", (al_truthy(o2) ? "t " : "nil "), "nil nil ", dbg_spec, ")");
+    }
+  }();
+  const auto b0 = al_list(
+    comp_bin,
+    "--call",
+    entry,
+    "--aln-manifest",
+    man_path,
+    "--args",
+    args_s,
+    "--out-elf",
+    out_elf
+  );
+  const auto b1 = [&]() -> AlVal {
+    if (al_string_find(tc_mode, "strict", int64_t{0}) >= int64_t{0}) {
+      return al_append(b0, al_list("--strict-types"));
+    } else if (al_string_find(tc_mode, "notc", int64_t{0}) >= int64_t{0}) {
+      return al_append(b0, al_list("--no-typecheck"));
+    } else {
+      return b0;
+    }
+  }();
+  const auto b2 = al_if((al_string_find(tc_mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b1, al_list("--fp-contract=fast")); }, [&]() { return b1; });
+  const auto lse = al_if(al_truthy(is_a64), [&]() { return xal_a64_lse_dd_flag(tc_mode); }, [&]() { return nullptr; });
+  if (al_truthy(lse)) {
+    return al_append(b2, al_list(lse));
+  } else {
+    return b2;
+  }
+}
+
+/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// local
+[[nodiscard]] int64_t xal_dbg_rd_u64_le(std::string bs, int64_t off) {
+  return (al_at(bs, off) | (al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{2})), int64_t{16}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{3})), int64_t{24}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{4})), int64_t{32}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{5})), int64_t{40}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{6})), int64_t{48}) | al_shl(al_at(bs, al_fx_add(off, int64_t{7})), int64_t{56}))))))));
+}
+
+/// Encode a 64-bit integer as 8 little-endian bytes.
+// local
+[[nodiscard]] std::string xal_dbg_wr_u64_le(int64_t v) {
+  return al_bytes_concat(al_list(
+    al_bytes_byte((v & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{8}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{16}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{24}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{32}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{40}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{48}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{56}) & int64_t{255}))
+  ));
+}
+
+/// Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
+// local
+[[nodiscard]] std::optional<std::string> xal_dbg_patch_bss_size(std::string bs, int64_t bss_size) {
+  if (bss_size == int64_t{180224}) {
+    return bs;
+  } else if ((al_len(bs) < int64_t{176}) ||
+    (!(al_at(bs, int64_t{120}) == int64_t{1})) ||
+    (!(al_at(bs, int64_t{121}) == int64_t{0})) ||
+    (!(al_at(bs, int64_t{122}) == int64_t{0})) ||
+    (!(al_at(bs, int64_t{123}) == int64_t{0})) ||
+    (!(al_at(bs, int64_t{124}) == int64_t{6})) ||
+    (!(al_at(bs, int64_t{125}) == int64_t{0})) ||
+    (!(al_at(bs, int64_t{126}) == int64_t{0})) ||
+    (!(al_at(bs, int64_t{127}) == int64_t{0}))) {
+    return std::nullopt;
+  } else {
+    const auto old_memsz = xal_dbg_rd_u64_le(bs, int64_t{160});
+    const auto new_memsz = al_fx_add(old_memsz, al_fx_sub(bss_size, int64_t{180224}));
+    return al_bytes_concat(al_list(
+      al_sub(bs, int64_t{0}, int64_t{160}),
+      xal_dbg_wr_u64_le(new_memsz),
+      al_sub(bs, int64_t{168}, al_len(bs))
+    ));
+  }
+}
+
+/// Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_dbg_ensure_elf(std::string target, XalStrlist abs_paths, XalStrlist ord_hashes, std::vector<AlVal> compiler, std::string tc_mode, int64_t bss_size, std::string cache_dir, std::string cwd) {
+  const auto comp_key = al_at_c<1>(compiler);
+  const auto dkey = xal_hash16_multi(al_cons("elf-dbg-v1", al_cons(comp_key, al_cons(target, al_cons(tc_mode, al_cons(al_str(bss_size), al_cons(cwd, al_append(abs_paths, ord_hashes))))))));
+  const auto elf_path = xal_path_join(cache_dir, al_cat("elfdbg_", dkey, ".elf"));
+  const auto sha_path = xal_path_join(cache_dir, al_cat("elfdbg_", dkey, ".sha256"));
+  const auto c_elf = xal_read_input(elf_path);
+  const auto c_sha = xal_read_input(sha_path);
+  const auto hit_p = (xal_dbg_elf_valid_p(c_elf) &&
+    al_is_str(c_sha) &&
+    al_equal(xal_sha256_hex(al_cat("ELF-DBG-V1\n", dkey, "\n", c_elf)), c_sha));
+  if (al_truthy(hit_p)) {
+    return std::make_tuple(c_elf, true, nullptr);
+  } else {
+    const auto snap0 = al_at_c<0>(compiler);
+    const auto comp_bytes = al_vec_get_or(compiler, int64_t{7}, nullptr);
+    const auto comp_bin = [&]() -> AlVal {
+      if (al_is_str(snap0) && (al_len(snap0) > int64_t{0})) {
+        return snap0;
+      } else if (al_is_str(comp_bytes)) {
+        return xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes);
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_null(comp_bin)) {
+      return std::make_tuple(nullptr, nullptr, "Cannot materialize private compiler snapshot for -g ELF64 build");
+    } else {
+      const auto tag = al_str(al_sys_time_ns());
+      const auto tmp_man = al_cat(elf_path, ".man.", tag);
+      const auto tmp_elf = al_cat(elf_path, ".tmp.", tag);
+      const auto tmp_sha = al_cat(sha_path, ".tmp.", tag);
+      const auto pmaps = xal_dbg_extract_maps(tc_mode, int64_t{0}, {});
+      const auto dspec = al_cat("(", xal_dbg_lisp_str_loop(cwd, int64_t{0}, al_len(cwd), nullptr), " ", xal_dbg_lisp_slist(al_reverse(abs_paths), nullptr), " () ", xal_dbg_lisp_plist(pmaps, nullptr), " nil)");
+      [[maybe_unused]] const auto _wm = bytes_write_file(
+        al_bytes_concat(xal_macho_man_lines(abs_paths, nullptr)),
+        tmp_man,
+        int64_t{384}
+      );
+      const auto ex = al_sys_exec(xal_dbg_compile_argv(comp_bin, target, tc_mode, tmp_man, tmp_elf, dspec), "");
+      (void)(al_try([=]() -> AlVal {
+        return al_sys_unlink(tmp_man);
+      }));
+      if (!(al_head(ex) == int64_t{0})) {
+        (void)(al_try([=]() -> AlVal {
+          return al_sys_unlink(tmp_elf);
+        }));
+        return std::make_tuple(nullptr, nullptr, al_cat("-g ELF64 compile failed: ", al_nth(int64_t{2}, ex), al_head(al_tail(ex))));
+      } else {
+        const auto bs0 = xal_read_input(tmp_elf);
+        if (!xal_dbg_elf_valid_p(bs0)) {
+          (void)(al_try([=]() -> AlVal {
+            return al_sys_unlink(tmp_elf);
+          }));
+          return std::make_tuple(nullptr, nullptr, "Invalid ELF64 binary emitted for -g build");
+        } else {
+          const auto bs = xal_dbg_patch_bss_size(bs0, bss_size);
+          if (al_is_null(bs)) {
+            (void)(al_try([=]() -> AlVal {
+              return al_sys_unlink(tmp_elf);
+            }));
+            return std::make_tuple(nullptr, nullptr, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64");
+          } else {
+            const auto wrote_p = al_or(
+              (bss_size == int64_t{180224}),
+              [&]() -> AlVal {
+                return bytes_write_file(bs, tmp_elf, int64_t{384});
+              }
+            );
+            const auto dig = xal_sha256_hex(al_cat("ELF-DBG-V1\n", dkey, "\n", bs));
+            const auto ch_ok = al_and(
+              wrote_p,
+              [&]() -> AlVal {
+                return (al_head(al_sys_exec(al_list("/bin/chmod", "0600", tmp_elf), "")) == int64_t{0});
+              }
+            );
+            const auto pub_ok = al_and(
+              ch_ok,
+              [&]() -> AlVal {
+                return al_and(
+                  bytes_write_file(dig, tmp_sha, int64_t{384}),
+                  [&]() -> AlVal {
+                    return al_and(
+                      sys_rename(tmp_elf, elf_path),
+                      [&]() -> AlVal {
+                        return sys_rename(tmp_sha, sha_path);
+                      }
+                    );
+                  }
+                );
+              }
+            );
+            if (al_truthy(pub_ok)) {
+              return std::make_tuple(bs, nullptr, nullptr);
+            } else {
+              (void)(al_try([=]() -> AlVal {
+                return al_sys_unlink(tmp_elf);
+              }));
+              (void)(al_try([=]() -> AlVal {
+                return al_sys_unlink(tmp_sha);
+              }));
+              return std::make_tuple(nullptr, nullptr, al_cat("Cannot publish cached -g ELF64 binary: ", elf_path));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
+// effects: (!io !fs !exec !actors !try)
+[[nodiscard]] AlVal xal_build_linux_dbg_manifest(std::string target, std::string manifest_path, std::string out_elf, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0) {
+  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return al_head(wb_pair); });
+  const auto bss_size = al_tail(wb_pair);
+  const auto compiler_label = al_at_c<2>(compiler);
+  const auto key_path = al_vec_get_or(compiler, int64_t{5}, nullptr);
+  const auto staging_dir = al_vec_get_or(compiler, int64_t{6}, nullptr);
+  const auto stage_info = al_vec_get_or(compiler, int64_t{8}, nullptr);
+  const auto pre_upaths = al_vec_get_or(compiler, int64_t{9}, nullptr);
+  const auto tc_mode = al_vec_get_or(compiler, int64_t{10}, "");
+  const auto t_scan0 = al_sys_time_ns();
+  const auto plan_path = xal_path_join(cache_dir, xal_plan_file_name_for(target));
+  if (bss_size < int64_t{180224}) {
+    return xal_fail_staged(
+      stage_info,
+      "--bss-size < 180224 is not supported with -g (minimum runtime BSS is 180224)"
+    );
+  } else {
+    return xal_let_chain(
+      xal_fail_staged(stage_info),
+      (bind_ok(
+        calias(cerr),
+        xal_output_cache_alias(out_elf, cache_dir, key_path, plan_path, staging_dir)
+      ))(fail_if(calias), [&]() -> AlVal {
+        const auto [user_paths, merr] = [&]() -> std::tuple<AlVal, AlVal> {
+          if (al_truthy(pre_upaths)) {
+            return std::make_tuple(pre_upaths, nullptr);
+          } else {
+            return xal_read_manifest(manifest_path);
+          }
+        }();
+        return nullptr;
+      }(), [&]() -> AlVal {
+        const auto [alias, alias_err] = [&]() -> std::tuple<AlVal, AlVal> {
+          if ((!al_truthy(merr)) && al_is_null(pre_upaths)) {
+            return xal_output_input_alias(
+              out_elf,
+              al_cons(compiler_label, al_cons(manifest_path, user_paths))
+            );
+          } else {
+            return std::make_tuple(nullptr, nullptr);
+          }
+        }();
+        return nullptr;
+      }(), fail_if(merr), fail_if(alias_err), fail_when(alias, al_cat("XAO output aliases a build input: ", alias)), bind_ok(fstats(src_map, ferr), xal_hash_all_sources_with_srcs(user_paths, nw))),
+      [&]() -> AlVal {
+        const auto dup_err = xal_manifest_dup_err_with_srcs(user_paths, nw, src_map);
+        if (al_is_str(dup_err)) {
+          return xal_fail_staged(stage_info, dup_err);
+        } else {
+          const auto fvec = al_vec_from_list(fstats);
+          const auto n_user = al_len(fvec);
+          const auto cwd = xal_dbg_cwd();
+          const auto abs_paths = xal_dbg_abs_paths(cwd, user_paths, nullptr);
+          const auto ord_hashes = xal_dbg_ordered_hashes(fvec, int64_t{0}, n_user, nullptr);
+          const auto scan_ns = al_fx_sub(al_sys_time_ns(), t_scan0);
+          const auto t_comp0 = al_sys_time_ns();
+          const auto [elf_bytes, hit_p, cerr2] = xal_dbg_ensure_elf(
+            target,
+            abs_paths,
+            ord_hashes,
+            compiler,
+            tc_mode,
+            bss_size,
+            cache_dir,
+            cwd
+          );
+          if (al_truthy(cerr2)) {
+            return xal_fail_staged(stage_info, cerr2);
+          } else {
+            const auto comp_ns = al_fx_sub(al_sys_time_ns(), t_comp0);
+            const auto t_lnk0 = al_sys_time_ns();
+            if (!(al_truthy(xal_publish_elf_with_stage(elf_bytes, out_elf, stage_info)))) {
+              return xal_fail_staged(
+                stage_info,
+                al_cat("Failed to publish -g ELF64 atomically to ", out_elf)
+              );
+            } else {
+              const auto lnk_ns = al_fx_sub(al_sys_time_ns(), t_lnk0);
+              const auto tot_ns = al_fx_sub(al_sys_time_ns(), t_tot0);
+              const auto hits = (al_truthy(hit_p) ? int64_t{1} : int64_t{0});
+              const auto misses = (al_truthy(hit_p) ? int64_t{0} : int64_t{1});
+              (void)(xal_cleanup_stage_info(stage_info));
+              return al_values(std::vector<AlVal>{
+                out_elf,
+                manifest_path,
+                compiler_label,
+                cache_dir,
+                n_user,
+                n_user,
+                true,
+                hits,
+                misses,
+                hits,
+                misses,
+                hit_p,
+                true,
+                al_fx_div(al_fx_add(scan_ns, int64_t{50000}), int64_t{100000}),
+                al_fx_div(al_fx_add(comp_ns, int64_t{50000}), int64_t{100000}),
+                int64_t{0},
+                al_fx_div(al_fx_add(lnk_ns, int64_t{50000}), int64_t{100000}),
+                al_fx_div(al_fx_add(tot_ns, int64_t{50000}), int64_t{100000}),
+                al_len(elf_bytes),
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                "linux-dbg-elf",
+                target,
+              }, nullptr);
+            }
+          }
+        }
+      }()
+    );
   }
 }
 

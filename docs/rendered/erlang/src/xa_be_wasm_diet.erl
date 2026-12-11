@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -5717,25 +5717,27 @@ xa_be_wasm_insts_has_f64_p(Insts, I, N) ->
             end
     end.
 
+%% True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+% local
+xa_be_wasm_num_ty_str_p(S) ->
+    ((S =:= "i64") orelse
+        (S =:= "int") orelse
+        (S =:= "integer") orelse
+        (S =:= "f64") orelse
+        (S =:= "float") orelse
+        (S =:= "num") orelse
+        (S =:= "fix") orelse
+        (S =:= "fixnum")).
+
 %% True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
 % local
 xa_be_wasm_num_ty_p(T0) ->
     case (T0 =:= 1) of
         true -> true;
         false -> case is_list(T0) of
-            true -> xa_str_in(string:lowercase(T0), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum");
+            true -> xa_be_wasm_num_ty_str_p(string:lowercase(T0));
             false -> case (is_atom(T0) andalso (not (T0 =:= nil orelse T0 =:= []))) of
-                true -> xa_str_in(
-                    string:lowercase(al_str(T0)),
-                    "i64",
-                    "int",
-                    "integer",
-                    "f64",
-                    "float",
-                    "num",
-                    "fix",
-                    "fixnum"
-                );
+                true -> xa_be_wasm_num_ty_str_p(string:lowercase(al_str(T0)));
                 false -> nil
             end
         end
@@ -6008,6 +6010,15 @@ xa_be_wasm_blk_num_guard(Insts, I, N, CondNm, St0, Lm, Bm, Am, Em) ->
             xa_be_wasm_blk_num_guard(Insts, al_wrap((I + 1)), N, CondNm, St0, Lm, Bm1, Am1, Em1)
     end.
 
+%% True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
+% local
+xa_be_wasm_fx_cmp_rt_p(Cn) ->
+    ((Cn =:= "rt_b_fx_eq") orelse
+        (Cn =:= "rt_b_fx_lt") orelse
+        (Cn =:= "rt_b_fx_gt") orelse
+        (Cn =:= "rt_b_fx_le") orelse
+        (Cn =:= "rt_b_fx_ge")).
+
 %% Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
 % local
 xa_be_wasm_blk_fxcall_var(Insts, I, N) ->
@@ -6022,7 +6033,7 @@ xa_be_wasm_blk_fxcall_var(Insts, I, N) ->
                 false -> nil
             end,
             case ((not (Cn =:= nil orelse Cn =:= [])) andalso
-                al_truthy(xa_str_in(Cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) andalso
+                al_truthy(xa_be_wasm_fx_cmp_rt_p(Cn)) andalso
                 (xa_list_len(Args) >= 2) andalso
                 (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
                 true -> xa_air_v_op_arg1(al_nth(1, Args));
@@ -6442,7 +6453,7 @@ xa_be_wasm_spec_f64_insts(Insts, I, N, Nm, Fgm, Acc) ->
                 false -> al_cdr(Args)
             end,
             Fgm1 = case ((not (Cn =:= nil orelse Cn =:= [])) andalso
-                al_truthy(xa_str_in(Cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) andalso
+                al_truthy(xa_be_wasm_fx_cmp_rt_p(Cn)) andalso
                 (is_list(Cargs) andalso Cargs =/= []) andalso
                 (xa_air_v_op_tag(al_car(Cargs)) =:= var)) of
                 true ->

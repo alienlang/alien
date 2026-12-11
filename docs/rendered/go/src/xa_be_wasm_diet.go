@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9154,25 +9154,28 @@ func xaBeWasmInstsHasF64P(insts any, i any, n any) any {
 	}
 }
 
+// True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+// local
+func xaBeWasmNumTyStrP(s any) any {
+	return (alEqual(s, "i64") ||
+		alEqual(s, "int") ||
+		alEqual(s, "integer") ||
+		alEqual(s, "f64") ||
+		alEqual(s, "float") ||
+		alEqual(s, "num") ||
+		alEqual(s, "fix") ||
+		alEqual(s, "fixnum"))
+}
+
 // True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
 // local
 func xaBeWasmNumTyP(t0 any) any {
 	if alEqual(t0, 1) {
 		return true
 	} else if stringp(t0) {
-		return xaStrIn(stringDowncase(t0), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum")
+		return xaBeWasmNumTyStrP(stringDowncase(t0))
 	} else if (symbolp(t0) && (!(t0 == nil))) {
-		return xaStrIn(
-			stringDowncase(alStr(t0)),
-			"i64",
-			"int",
-			"integer",
-			"f64",
-			"float",
-			"num",
-			"fix",
-			"fixnum",
-		)
+		return xaBeWasmNumTyStrP(stringDowncase(alStr(t0)))
 	} else {
 		return nil
 	}
@@ -9452,6 +9455,16 @@ func xaBeWasmBlkNumGuard(insts any, i any, n any, condNm any, st0 any, lm any, b
 	}
 }
 
+// True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
+// local
+func xaBeWasmFxCmpRtP(cn any) any {
+	return (alEqual(cn, "rt_b_fx_eq") ||
+		alEqual(cn, "rt_b_fx_lt") ||
+		alEqual(cn, "rt_b_fx_gt") ||
+		alEqual(cn, "rt_b_fx_le") ||
+		alEqual(cn, "rt_b_fx_ge"))
+}
+
 // Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
 // local
 func xaBeWasmBlkFxcallVar(insts any, i any, n any) any {
@@ -9463,7 +9476,7 @@ func xaBeWasmBlkFxcallVar(insts any, i any, n any) any {
 		args := xaAirInstArgs(ins)
 		cn := func() any { if alEqual(op, "call.rt") { return xaAirVCalleeName(args) }; return nil }()
 		if ((!(cn == nil)) &&
-			alTruthy(xaStrIn(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) &&
+			alTruthy(xaBeWasmFxCmpRtP(cn)) &&
 			(xaListLen(args) >= 2) &&
 			alEq(xaAirVOpTag(nth(1, args)), alSym("var"))) {
 			return xaAirVOpArg1(nth(1, args))
@@ -9908,7 +9921,7 @@ func xaBeWasmSpecF64Insts(insts any, i any, n any, nm any, fgm any, acc any) any
 		cargs := func() any { if (cn == nil) { return nil }; return alTail(args) }()
 		fgm1 := func() any {
 			if ((!(cn == nil)) &&
-				alTruthy(xaStrIn(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) &&
+				alTruthy(xaBeWasmFxCmpRtP(cn)) &&
 				pairp(cargs) &&
 				alEq(xaAirVOpTag(alHead(cargs)), alSym("var"))) {
 				return alPut(func() any { if (fgm == nil) { return map[any]any{} }; return fgm }(), xaAirVOpArg1(alHead(cargs)), true)

@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 187 fns, 0 structs | 64 effectful]
-// effects: sys-exec=11, spawn=2
+// [Alien pure view (js) | 204 fns, 0 structs | 67 effectful]
+// effects: sys-exec=14, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3041,12 +3041,17 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
     return xalFailStaged(stageInfo, "Invalid workers (must be 0..64)");
   } else if (((bssSize < 0n) || (bssSize > 268435456n))) {
     return xalFailStaged(stageInfo, "Invalid bss-size (must be 0..268435456)");
+  } else if ((al_truthy(xalDbgModeP(tcMode)) &&
+    (!(al_equal(target, "x86_64-linux") || al_equal(target, "aarch64-linux"))))) {
+    return xalFailStaged(stageInfo, ("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + target));
   } else if (al_equal(target, "aarch64-apple-darwin")) {
     return xalBuildMachoManifest(manifestPath, outElf, compiler, cacheDir, wbPair, tTot0);
   } else if ((al_equal(target, "aarch64-apple-ios") ||
     al_equal(target, "aarch64-apple-ios-sim") ||
     al_equal(target, "x86_64-pc-windows-msvc"))) {
     return xalBuildExtTargetManifest(target, manifestPath, outElf, compiler, cacheDir, wbPair, tTot0);
+  } else if (al_truthy(xalDbgModeP(tcMode))) {
+    return xalBuildLinuxDbgManifest(target, manifestPath, outElf, compiler, cacheDir, wbPair, tTot0);
   } else {
     return xalLetChain(
       xalFailStaged(stageInfo),
@@ -4292,6 +4297,434 @@ function xalBuildExtTargetManifest(target, manifestPath, outPath, compiler, cach
         }
       }
     }
+  }
+}
+
+/** True when `tc-mode` carries the `-g` / `--debug-info` (`+dbg`) flag. */
+/** @param {string} tcMode @returns {boolean} */
+function xalDbgModeP(tcMode) {
+  return al_bool((stringFind(tcMode, "+dbg", 0n) >= 0n));
+}
+
+/** Convert one lowercase/uppercase hex ASCII byte to 0..15, or -1 if invalid. */
+// local
+/** @param {bigint} c @returns {bigint} */
+function xalDbgHexVal(c) {
+  if (((c >= 48n) && (c <= 57n))) {
+    return al_wrap((c - 48n));
+  } else if (((c >= 97n) && (c <= 102n))) {
+    return al_wrap((c - 87n));
+  } else if (((c >= 65n) && (c <= 70n))) {
+    return al_wrap((c - 55n));
+  } else {
+    return -1n;
+  }
+}
+
+/** Decode a hex-encoded byte string `s` from `i` to `n`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XalStrlist} acc @returns {string} */
+function xalDbgHexDecode(s, i, n, acc) {
+  if ((al_wrap((i + 1n)) >= n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const hi = xalDbgHexVal(al_at(s, i));
+    const lo = xalDbgHexVal(al_at(s, al_wrap((i + 1n))));
+    if (((hi < 0n) || (lo < 0n))) {
+      return bytesConcat(reverse(acc));
+    } else {
+      return xalDbgHexDecode(s, al_wrap((i + 2n)), n, cons(bytesByte((al_wrap((hi << 4n)) | lo)), acc));
+    }
+  }
+}
+
+/** Extract all `+dmap:<hex>` `--debug-prefix-map` `(old . new)` pairs from `tc-mode` in CLI order. */
+// local
+/** @param {string} tcMode @param {bigint} pos @param {readonly XalStrpair[]} acc @returns {readonly XalStrpair[]} */
+function xalDbgExtractMaps(tcMode, pos, acc) {
+  const hit = stringFind(tcMode, "+dmap:", pos);
+  if ((hit < 0n)) {
+    return reverse(acc);
+  } else {
+    const hs = al_wrap((hit + 6n));
+    const nxt = stringFind(tcMode, "+", hs);
+    const he = ((nxt < 0n) ? al_len(tcMode) : nxt);
+    const raw = xalDbgHexDecode(al_sub(tcMode, hs, he), 0n, al_wrap((he - hs)), null);
+    const eqp = stringFind(raw, "=", 0n);
+    const acc2 = (
+      (eqp > 0n)
+        ? cons(cons(al_sub(raw, 0n, eqp), al_sub(raw, al_wrap((eqp + 1n)), al_len(raw))), acc)
+        : acc
+    );
+    return xalDbgExtractMaps(tcMode, he, acc2);
+  }
+}
+
+/** Format `s` as an Alien double-quoted string literal escaping `\` and `"`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XalStrlist} acc @returns {string} */
+function xalDbgLispStrLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return ("\"" + bytesConcat(reverse(acc)) + "\"");
+  } else {
+    const c = al_at(s, i);
+    return xalDbgLispStrLoop(s, al_wrap((i + 1n)), n, ((c === 92n) ? cons("\\\\", acc) : ((c === 34n) ? cons("\\\"", acc) : ((c === 10n) ? cons("\\n", acc) : cons(bytesByte(c), acc)))));
+  }
+}
+
+/** Format a list of strings as an Alien string list literal `("a" "b" ...)`. */
+// local
+/** @param {XalStrlist} xs @param {XalStrlist} acc @returns {string} */
+function xalDbgLispSlist(xs, acc) {
+  if ((xs === null)) {
+    return ("(" + bytesConcat(reverse(acc)) + ")");
+  } else {
+    return xalDbgLispSlist(tail(xs), cons((((acc === null) ? "" : " ") + xalDbgLispStrLoop(head(xs), 0n, al_len(head(xs)), null)), acc));
+  }
+}
+
+/** Format a list of `(old . new)` pairs as an Alien alist literal `(("old" . "new") ...)`. */
+// local
+/** @param {readonly XalStrpair[]} ps @param {XalStrlist} acc @returns {string} */
+function xalDbgLispPlist(ps, acc) {
+  if ((ps === null)) {
+    return ("(" + bytesConcat(reverse(acc)) + ")");
+  } else {
+    const p = head(ps);
+    return xalDbgLispPlist(tail(ps), cons(
+      (((acc === null) ? "" : " ") + "(" + xalDbgLispStrLoop(head(p), 0n, al_len(head(p)), null) + " . " + xalDbgLispStrLoop(tail(p), 0n, al_len(tail(p)), null) + ")"),
+      acc
+    ));
+  }
+}
+
+/** Resolve the current working directory via `pwd`, falling back to `"/"`. */
+// local
+/** @caps (!exec !try) @returns {string} */
+function xalDbgCwd() {
+  const r = sysExec(["pwd"], "");
+  const o = head(tail(r));
+  if (((head(r) === 0n) && (al_len(o) > 1n))) {
+    return al_sub(o, 0n, al_wrap((al_len(o) - 1n)));
+  } else {
+    return "/";
+  }
+}
+
+/** Make relative paths absolute against `cwd` while preserving manifest order. */
+// local
+/** @param {string} cwd @param {XalStrlist} ps @param {XalStrlist} acc @returns {XalStrlist} */
+function xalDbgAbsPaths(cwd, ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const ap = (((al_len(p) > 0n) && (al_at(p, 0n) === 47n)) ? p : xalPathJoin(cwd, p));
+    return xalDbgAbsPaths(cwd, tail(ps), cons(ap, acc));
+  }
+}
+
+/** Collect source hashes from `fvec` in manifest order `0..n-1`. */
+// local
+/** @param {readonly unknown[]} fvec @param {bigint} i @param {bigint} n @param {XalStrlist} acc @returns {XalStrlist} */
+function xalDbgOrderedHashes(fvec, i, n, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    return xalDbgOrderedHashes(fvec, al_wrap((i + 1n)), n, cons(al_at(al_at(fvec, i), 4n), acc));
+  }
+}
+
+/** True when `bs` begins with a valid 64-byte ELF header (`\x7fELF`). */
+// local
+/** @param {unknown} bs @returns {boolean} */
+function xalDbgElfValidP(bs) {
+  return (
+    stringp(bs) &&
+    (
+      al_bool((al_len(bs) >= 64n)) &&
+      (
+        al_bool((al_at(bs, 0n) === 127n)) &&
+        (
+          al_bool((al_at(bs, 1n) === 69n)) &&
+          (al_bool((al_at(bs, 2n) === 76n)) && al_bool((al_at(bs, 3n) === 70n)))
+        )
+      )
+    )
+  );
+}
+
+/** Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot. */
+// local
+/** @param {string} compBin @param {string} target @param {string} tcMode @param {string} manPath @param {string} outElf @param {string} dbgSpec @returns {XalStrlist} */
+function xalDbgCompileArgv(compBin, target, tcMode, manPath, outElf, dbgSpec) {
+  const isA64 = al_equal(target, "aarch64-linux");
+  const o2 = xalO2ModeP(tcMode);
+  const acr = xalAcrModeOf(tcMode);
+  const vir = xalVerifyIrModeP(tcMode);
+  const entry = ((!(al_equal(acr, ""))) ? (al_truthy(isA64) ? "xa-acr-compile-a64-elf-opts" : "xa-acr-compile-elf-opts") : (al_truthy(vir) ? "xa-compile-air-elf-verified" : (al_truthy(isA64) ? "xa-compile-air-a64-elf-dbg" : "xa-compile-air-m4b-elf-dbg")));
+  const argsS = ((!(al_equal(acr, ""))) ? ("(" + (al_truthy(o2) ? "t " : "nil ") + (al_equal(acr, "acr-coop") ? "nil " : "t ") + "nil \"all\" nil " + dbgSpec + ")") : (al_truthy(vir) ? ("(\"all\" t nil nil " + (al_truthy(o2) ? "t " : "nil ") + "nil nil " + (al_truthy(isA64) ? "t " : "nil ") + dbgSpec + ")") : ("(\"all\" t nil nil " + (al_truthy(o2) ? "t " : "nil ") + "nil nil " + dbgSpec + ")")));
+  const b0 = [compBin, "--call", entry, "--aln-manifest", manPath, "--args", argsS, "--out-elf", outElf];
+  const b1 = ((stringFind(tcMode, "strict", 0n) >= 0n) ? append(b0, ["--strict-types"]) : ((stringFind(tcMode, "notc", 0n) >= 0n) ? append(b0, ["--no-typecheck"]) : b0));
+  const b2 = ((stringFind(tcMode, "+fp-contract=fast", 0n) >= 0n) ? append(b1, ["--fp-contract=fast"]) : b1);
+  const lse = (al_truthy(isA64) ? xalA64LseDdFlag(tcMode) : null);
+  if (al_truthy(lse)) {
+    return append(b2, [lse]);
+  } else {
+    return b2;
+  }
+}
+
+/** Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`. */
+// local
+/** @param {string} bs @param {bigint} off @returns {bigint} */
+function xalDbgRdU64Le(bs, off) {
+  return (al_at(bs, off) | (al_wrap((al_at(bs, al_wrap((off + 1n))) << 8n)) | (al_wrap((al_at(bs, al_wrap((off + 2n))) << 16n)) | (al_wrap((al_at(bs, al_wrap((off + 3n))) << 24n)) | (al_wrap((al_at(bs, al_wrap((off + 4n))) << 32n)) | (al_wrap((al_at(bs, al_wrap((off + 5n))) << 40n)) | (al_wrap((al_at(bs, al_wrap((off + 6n))) << 48n)) | al_wrap((al_at(bs, al_wrap((off + 7n))) << 56n)))))))));
+}
+
+/** Encode a 64-bit integer as 8 little-endian bytes. */
+// local
+/** @param {bigint} v @returns {string} */
+function xalDbgWrU64Le(v) {
+  return bytesConcat(
+    [
+      bytesByte((v & 255n)),
+      bytesByte(((v >> 8n) & 255n)),
+      bytesByte(((v >> 16n) & 255n)),
+      bytesByte(((v >> 24n) & 255n)),
+      bytesByte(((v >> 32n) & 255n)),
+      bytesByte(((v >> 40n) & 255n)),
+      bytesByte(((v >> 48n) & 255n)),
+      bytesByte(((v >> 56n) & 255n))
+    ]
+  );
+}
+
+/** Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`. */
+// local
+/** @param {string} bs @param {bigint} bssSize @returns {(string | null)} */
+function xalDbgPatchBssSize(bs, bssSize) {
+  if ((bssSize === 180224n)) {
+    return bs;
+  } else if (((al_len(bs) < 176n) ||
+    (!(al_at(bs, 120n) === 1n)) ||
+    (!(al_at(bs, 121n) === 0n)) ||
+    (!(al_at(bs, 122n) === 0n)) ||
+    (!(al_at(bs, 123n) === 0n)) ||
+    (!(al_at(bs, 124n) === 6n)) ||
+    (!(al_at(bs, 125n) === 0n)) ||
+    (!(al_at(bs, 126n) === 0n)) ||
+    (!(al_at(bs, 127n) === 0n)))) {
+    return null;
+  } else {
+    const oldMemsz = xalDbgRdU64Le(bs, 160n);
+    const newMemsz = al_wrap((oldMemsz + al_wrap((bssSize - 180224n))));
+    return bytesConcat([al_sub(bs, 0n, 160n), xalDbgWrU64Le(newMemsz), al_sub(bs, 168n, al_len(bs))]);
+  }
+}
+
+/** Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification. */
+// local
+/** @param {string} target @param {XalStrlist} absPaths @param {XalStrlist} ordHashes @param {readonly unknown[]} compiler @param {string} tcMode @param {bigint} bssSize @param {string} cacheDir @param {string} cwd @caps (!io !fs !exec !try) */
+function xalDbgEnsureElf(target, absPaths, ordHashes, compiler, tcMode, bssSize, cacheDir, cwd) {
+  const compKey = al_at(compiler, 1n);
+  const dkey = xalHash16Multi(
+    cons(
+      "elf-dbg-v1",
+      cons(
+        compKey,
+        cons(target, cons(tcMode, cons(al_str(bssSize), cons(cwd, append(absPaths, ordHashes)))))
+      )
+    )
+  );
+  const elfPath = xalPathJoin(cacheDir, ("elfdbg_" + dkey + ".elf"));
+  const shaPath = xalPathJoin(cacheDir, ("elfdbg_" + dkey + ".sha256"));
+  const cElf = xalReadInput(elfPath);
+  const cSha = xalReadInput(shaPath);
+  const hitP = (
+    al_truthy(xalDbgElfValidP(cElf))
+      ? (stringp(cSha) && al_equal(xalSha256Hex(("ELF-DBG-V1\n" + dkey + "\n" + cElf)), cSha))
+      : null
+  );
+  if (al_truthy(hitP)) {
+    return [cElf, true, null];
+  } else {
+    const snap0 = al_at(compiler, 0n);
+    const compBytes = al_vec_get_or(compiler, 7n, null);
+    const compBin = ((stringp(snap0) && (al_len(snap0) > 0n)) ? snap0 : (stringp(compBytes) ? xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes) : null));
+    if ((compBin === null)) {
+      return [null, null, "Cannot materialize private compiler snapshot for -g ELF64 build"];
+    } else {
+      const tag = al_str(sysTimeNs());
+      const tmpMan = (elfPath + ".man." + tag);
+      const tmpElf = (elfPath + ".tmp." + tag);
+      const tmpSha = (shaPath + ".tmp." + tag);
+      const pmaps = xalDbgExtractMaps(tcMode, 0n, null);
+      const dspec = ("(" + xalDbgLispStrLoop(cwd, 0n, al_len(cwd), null) + " " + xalDbgLispSlist(reverse(absPaths), null) + " () " + xalDbgLispPlist(pmaps, null) + " nil)");
+      const _wm = bytesWriteFile(bytesConcat(xalMachoManLines(absPaths, null)), tmpMan, 384n);
+      const ex = sysExec(xalDbgCompileArgv(compBin, target, tcMode, tmpMan, tmpElf, dspec), "");
+      xaTry(
+        (() => {
+          return sysUnlink(tmpMan);
+        })
+      );
+      if ((!(head(ex) === 0n))) {
+        xaTry(
+          (() => {
+            return sysUnlink(tmpElf);
+          })
+        );
+        return [null, null, ("-g ELF64 compile failed: " + nth(2n, ex) + head(tail(ex)))];
+      } else {
+        const bs0 = xalReadInput(tmpElf);
+        if ((!al_truthy(xalDbgElfValidP(bs0)))) {
+          xaTry(
+            (() => {
+              return sysUnlink(tmpElf);
+            })
+          );
+          return [null, null, "Invalid ELF64 binary emitted for -g build"];
+        } else {
+          const bs = xalDbgPatchBssSize(bs0, bssSize);
+          if ((bs === null)) {
+            xaTry(
+              (() => {
+                return sysUnlink(tmpElf);
+              })
+            );
+            return [null, null, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"];
+          } else {
+            const wroteP = ((bssSize === 180224n) ? true : bytesWriteFile(bs, tmpElf, 384n));
+            const dig = xalSha256Hex(("ELF-DBG-V1\n" + dkey + "\n" + bs));
+            const chOk = (al_truthy(wroteP) ? al_bool((head(sysExec(["/bin/chmod", "0600", tmpElf], "")) === 0n)) : null);
+            const pubOk = (
+              al_truthy(chOk)
+                ? (
+                  al_truthy(bytesWriteFile(dig, tmpSha, 384n))
+                    ? (al_truthy(sysRename(tmpElf, elfPath)) ? sysRename(tmpSha, shaPath) : null)
+                    : null
+                )
+                : null
+            );
+            if (al_truthy(pubOk)) {
+              return [bs, null, null];
+            } else {
+              xaTry(
+                (() => {
+                  return sysUnlink(tmpElf);
+                })
+              );
+              xaTry(
+                (() => {
+                  return sysUnlink(tmpSha);
+                })
+              );
+              return [null, null, ("Cannot publish cached -g ELF64 binary: " + elfPath)];
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules. */
+/** @param {string} target @param {string} manifestPath @param {string} outElf @param {readonly unknown[]} compiler @param {string} cacheDir @param {XalIntpair} wbPair @param {bigint} tTot0 @caps (!io !fs !exec !actors !try) */
+function xalBuildLinuxDbgManifest(target, manifestPath, outElf, compiler, cacheDir, wbPair, tTot0) {
+  const nw = ((head(wbPair) <= 0n) ? 4n : head(wbPair));
+  const bssSize = tail(wbPair);
+  const compilerLabel = al_at(compiler, 2n);
+  const keyPath = al_vec_get_or(compiler, 5n, null);
+  const stagingDir = al_vec_get_or(compiler, 6n, null);
+  const stageInfo = al_vec_get_or(compiler, 8n, null);
+  const preUpaths = al_vec_get_or(compiler, 9n, null);
+  const tcMode = al_vec_get_or(compiler, 10n, "");
+  const tScan0 = sysTimeNs();
+  const planPath = xalPathJoin(cacheDir, xalPlanFileNameFor(target));
+  if ((bssSize < 180224n)) {
+    return xalFailStaged(stageInfo, "--bss-size < 180224 is not supported with -g (minimum runtime BSS is 180224)");
+  } else {
+    return xalLetChain(
+      xalFailStaged(stageInfo),
+      (bindOk(calias(cerr), xalOutputCacheAlias(outElf, cacheDir, keyPath, planPath, stagingDir)))(
+        failIf(calias),
+        (() => {
+          const [userPaths, merr] = (al_truthy(preUpaths) ? [preUpaths, null] : xalReadManifest(manifestPath));
+          return null;
+        })(),
+        (() => {
+          const [alias, aliasErr] = (
+          ((!al_truthy(merr)) && (preUpaths === null))
+            ? xalOutputInputAlias(outElf, cons(compilerLabel, cons(manifestPath, userPaths)))
+            : [null, null]
+        );
+          return null;
+        })(),
+        failIf(merr),
+        failIf(aliasErr),
+        failWhen(alias, ("XAO output aliases a build input: " + alias)),
+        bindOk(fstats(srcMap, ferr), xalHashAllSourcesWithSrcs(userPaths, nw))
+      ),
+      (() => {
+        const dupErr = xalManifestDupErrWithSrcs(userPaths, nw, srcMap);
+        if (stringp(dupErr)) {
+          return xalFailStaged(stageInfo, dupErr);
+        } else {
+          const fvec = vec(...fstats);
+          const nUser = al_len(fvec);
+          const cwd = xalDbgCwd();
+          const absPaths = xalDbgAbsPaths(cwd, userPaths, null);
+          const ordHashes = xalDbgOrderedHashes(fvec, 0n, nUser, null);
+          const scanNs = al_wrap((sysTimeNs() - tScan0));
+          const tComp0 = sysTimeNs();
+          const [elfBytes, hitP, cerr2] = xalDbgEnsureElf(target, absPaths, ordHashes, compiler, tcMode, bssSize, cacheDir, cwd);
+          if (al_truthy(cerr2)) {
+            return xalFailStaged(stageInfo, cerr2);
+          } else {
+            const compNs = al_wrap((sysTimeNs() - tComp0));
+            const tLnk0 = sysTimeNs();
+            if ((!(al_truthy(xalPublishElfWithStage(elfBytes, outElf, stageInfo))))) {
+              return xalFailStaged(stageInfo, ("Failed to publish -g ELF64 atomically to " + outElf));
+            } else {
+              const lnkNs = al_wrap((sysTimeNs() - tLnk0));
+              const totNs = al_wrap((sysTimeNs() - tTot0));
+              const hits = (al_truthy(hitP) ? 1n : 0n);
+              const misses = (al_truthy(hitP) ? 0n : 1n);
+              xalCleanupStageInfo(stageInfo);
+              return [[
+                outElf,
+                manifestPath,
+                compilerLabel,
+                cacheDir,
+                nUser,
+                nUser,
+                true,
+                hits,
+                misses,
+                hits,
+                misses,
+                hitP,
+                true,
+                al_wrap(al_div(al_wrap((scanNs + 50000n)), 100000n)),
+                al_wrap(al_div(al_wrap((compNs + 50000n)), 100000n)),
+                0n,
+                al_wrap(al_div(al_wrap((lnkNs + 50000n)), 100000n)),
+                al_wrap(al_div(al_wrap((totNs + 50000n)), 100000n)),
+                al_len(elfBytes),
+                0n,
+                0n,
+                0n,
+                0n,
+                0n,
+                0n,
+                "linux-dbg-elf",
+                target
+              ], null];
+            }
+          }
+        }
+      })()
+    );
   }
 }
 

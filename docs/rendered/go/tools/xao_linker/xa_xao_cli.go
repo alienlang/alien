@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 36 effectful]
+// [Alien pure view (go) | 61 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 package alien
 
@@ -182,18 +182,65 @@ func alValues(xs ...any) []any { return xs }
 // 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
 // 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 // 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
+// Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
+// local
+func xalHexEncodeLoop(s string, i int64, n int64, acc XalStrlist) string {
+	if (i >= n) {
+		return bytesConcat(reverse(acc))
+	} else {
+		b := alAt(s, i)
+		return xalHexEncodeLoop(
+			s,
+			alWrap((i + 1)),
+			n,
+			alCons(xaljHexNibble((b & 15)), alCons(xaljHexNibble((alShr(b, 4) & 15)), acc)),
+		)
+	}
+}
+
+// Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+// local
+func xalTcSetPrefix(cur string, pfx string) string {
+	p := stringFind(cur, "+", 0)
+	if (p < 0) {
+		return pfx
+	} else {
+		return alCat(pfx, alSub(cur, p, alLen(cur)))
+	}
+}
+
+// Return the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+// local
+func xalTcGetPrefix(cur string) string {
+	p := stringFind(cur, "+", 0)
+	if (p < 0) {
+		return cur
+	} else {
+		return alSub(cur, 0, p)
+	}
+}
+
 // Construct the default CLI options vector expected by xal-parse-cli.
 // local
 func xalDefaultCliOpts() []any {
 	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", "", ""}
 }
 
-// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
+// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 func xalParseCli(args XalStrlist, opts []any) any {
 	if (alLen(opts) < 11) {
 		return alValues(nil, "Internal error: xal-parse-cli requires an 11-slot options vector")
 	} else if (args == nil) {
-		return alValues(opts, nil)
+		tcm := alAt(opts, 9)
+		tgt := alAt(opts, 8)
+		if ((stringFind(tcm, "+dmap:", 0) >= 0) && (stringFind(tcm, "+dbg", 0) < 0)) {
+			return alValues(nil, "CLI error: --debug-prefix-map requires -g")
+		} else if ((stringFind(tcm, "+dbg", 0) >= 0) &&
+			(!(alEqual(tgt, "x86_64-linux") || alEqual(tgt, "aarch64-linux")))) {
+			return alValues(nil, alCat("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", tgt))
+		} else {
+			return alValues(opts, nil)
+		}
 	} else {
 		flag := alHead(args)
 		rem := alTail(args)
@@ -255,16 +302,36 @@ func xalParseCli(args XalStrlist, opts []any) any {
 				)
 			}
 		} else if alEqual(flag, "--strict-types") {
-			if alEqual(alAt(opts, 9), "notc") {
+			if alEqual(xalTcGetPrefix(alAt(opts, 9)), "notc") {
 				return alValues(nil, "CLI error: --strict-types cannot be combined with --no-typecheck")
 			} else {
-				return xalParseCli(rem, alPut(opts, 9, "strict"))
+				return xalParseCli(rem, alPut(opts, 9, xalTcSetPrefix(alAt(opts, 9), "strict")))
 			}
 		} else if alEqual(flag, "--no-typecheck") {
-			if alEqual(alAt(opts, 9), "strict") {
+			if alEqual(xalTcGetPrefix(alAt(opts, 9)), "strict") {
 				return alValues(nil, "CLI error: --strict-types cannot be combined with --no-typecheck")
 			} else {
-				return xalParseCli(rem, alPut(opts, 9, "notc"))
+				return xalParseCli(rem, alPut(opts, 9, xalTcSetPrefix(alAt(opts, 9), "notc")))
+			}
+		} else if (alEqual(flag, "-g") || alEqual(flag, "--debug-info")) {
+			cur := alAt(opts, 9)
+			return xalParseCli(
+				rem,
+				alPut(opts, 9, func() any { if (stringFind(cur, "+dbg", 0) >= 0) { return cur }; return alCat(cur, "+dbg") }()),
+			)
+		} else if alEqual(flag, "--debug-prefix-map") {
+			if (rem == nil) {
+				return alValues(nil, "Missing value for --debug-prefix-map")
+			} else {
+				v := alHead(rem)
+				if (stringFind(v, "=", 0) <= 0) {
+					return alValues(nil, alCat("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): ", v))
+				} else {
+					return xalParseCli(
+						alTail(rem),
+						alPut(opts, 9, alCat(alAt(opts, 9), "+dmap:", xalHexEncodeLoop(v, 0, alLen(v), nil))),
+					)
+				}
 			}
 		} else if alEqual(flag, "--manifest") {
 			if (rem == nil) {
@@ -476,11 +543,63 @@ func xalExtSummaryTargetP(tgt string) bool {
 		alEqual(tgt, "x86_64-pc-windows-msvc"))
 }
 
-// Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
+// Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux).
 // !caps: !io
 func xalPrintBuildJson(st []any) any {
 	tgt := alVecGetOr(st, 25, "")
-	if alTruthy(xalExtSummaryTargetP(tgt)) {
+	if alEqual(tgt, "linux-dbg-elf") {
+		return print(
+			bytesConcat(
+				[]any{
+					"{\n",
+					"  \"target\": ",
+					xalJsonStr(alVecGetOr(st, 26, "")),
+					",\n",
+					"  \"cache_mode\": \"whole_program_dbg_elf\",\n",
+					"  \"out_elf\": ",
+					xalJsonStr(alAt(st, 0)),
+					",\n",
+					"  \"manifest\": ",
+					xalJsonStr(alAt(st, 1)),
+					",\n",
+					"  \"compiler\": ",
+					xalJsonStr(alAt(st, 2)),
+					",\n",
+					"  \"cache_dir\": ",
+					xalJsonStr(alAt(st, 3)),
+					",\n",
+					"  \"total_modules\": ",
+					alStr(alAt(st, 4)),
+					",\n",
+					"  \"elf_hit\": ",
+					xalJsonBool(alAt(st, 11)),
+					",\n",
+					"  \"hits\": ",
+					alStr(alAt(st, 7)),
+					",\n",
+					"  \"misses\": ",
+					alStr(alAt(st, 8)),
+					",\n",
+					"  \"scan_ms\": ",
+					xalFmtMs10(alAt(st, 13)),
+					",\n",
+					"  \"compile_ms\": ",
+					xalFmtMs10(alAt(st, 14)),
+					",\n",
+					"  \"link_ms\": ",
+					xalFmtMs10(alAt(st, 16)),
+					",\n",
+					"  \"total_ms\": ",
+					xalFmtMs10(alAt(st, 17)),
+					",\n",
+					"  \"elf_bytes\": ",
+					alStr(alAt(st, 18)),
+					"\n",
+					"}",
+				},
+			),
+		)
+	} else if alTruthy(xalExtSummaryTargetP(tgt)) {
 		return print(
 			bytesConcat(
 				[]any{
@@ -627,7 +746,32 @@ func xalPrintBuildJson(st []any) any {
 // Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // !caps: !io
 func xalPrintBuildText(st []any) any {
-	if alTruthy(xalExtSummaryTargetP(alVecGetOr(st, 25, ""))) {
+	tgt := alVecGetOr(st, 25, "")
+	if alEqual(tgt, "linux-dbg-elf") {
+		return print(
+			bytesConcat(
+				[]any{
+					"Built ",
+					alAt(st, 0),
+					" (",
+					alStr(alAt(st, 18)),
+					" B, ",
+					alStr(alAt(st, 4)),
+					" modules, whole-program -g ELF cache ",
+					func() any { if alTruthy(alAt(st, 11)) { return "hit" }; return "miss" }(),
+					") in ",
+					xalFmtMs10(alAt(st, 17)),
+					" ms (scan=",
+					xalFmtMs10(alAt(st, 13)),
+					", compile=",
+					xalFmtMs10(alAt(st, 14)),
+					", link=",
+					xalFmtMs10(alAt(st, 16)),
+					")",
+				},
+			),
+		)
+	} else if alTruthy(xalExtSummaryTargetP(tgt)) {
 		return print(
 			bytesConcat(
 				[]any{

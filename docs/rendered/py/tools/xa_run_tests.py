@@ -2509,7 +2509,7 @@ def xrt_wave1_dwarf_jobs(repo, need_cd, env_s):
 # Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 # local
 def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b):
-    return append(
+    append(
         xrt_wave1_dwarf_jobs(repo, need_cd, env_s),
         [
             xrt_cmd_job("alien-runner summary-selftest", "", [self_exe, "summary-selftest"], [cons("PATH", script_path), cons("ALIEN_TEST_JOBS", None)], wd, None),
@@ -2836,12 +2836,25 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
                 "p4t3",
                 xrt_aln_script(repo, "tests/compiler/p4_modcache_macho_test.aln", None),
                 env_s
-            ]),
+            ])
+        ]
+    )
+    return def__2(
+        xrt_wave1_core_tail_jobs,
+        repo(need_cd, env_s),
+        [
             xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", [
                 repo,
                 need_cd,
                 "p5t4",
                 xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
+                env_s
+            ]),
+            xrt_mk_job(sym("temp-cmd"), "p6-warn-zero-waiver-xao-dbg", "", [
+                repo,
+                need_cd,
+                "p6t4",
+                xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", None),
                 env_s
             ]),
             xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
@@ -2923,8 +2936,11 @@ def xrt_wave1_jobs(cfg, irv_log):
     return append(
         xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b),
         append(
-            xrt_lib_cmd_jobs(repo, env_s, wd, exp_manifest.xrt_wave1_lib_jobs(), None),
-            xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, irv_log, fmt_files)
+            xrt_wave1_core_tail_jobs(repo, need_cd, env_s),
+            append(
+                xrt_lib_cmd_jobs(repo, env_s, wd, exp_manifest.xrt_wave1_lib_jobs(), None),
+                xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, irv_log, fmt_files)
+            )
         )
     )
 

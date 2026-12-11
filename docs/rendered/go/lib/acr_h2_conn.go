@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 16 structs | 27 effectful]
+// [Alien pure view (go) | 89 fns, 16 structs | 27 effectful]
 package acr_h2_conn
 
 // Alien semantics helpers used below
@@ -627,18 +627,43 @@ func readerRefill() int64 {
 	return 32
 }
 
-// Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+// Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names.
+// local
+func lowerTcharP(c int64) bool {
+	return (((c >= 97) && (c <= 122)) ||
+		((c >= 48) && (c <= 57)) ||
+		(c == 45) ||
+		(c == 95) ||
+		(c == 46) ||
+		(c == 33) ||
+		(c == 35) ||
+		(c == 36) ||
+		(c == 37) ||
+		(c == 38) ||
+		(c == 39) ||
+		(c == 42) ||
+		(c == 43) ||
+		(c == 94) ||
+		(c == 96) ||
+		(c == 124) ||
+		(c == 126))
+}
+
+// Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method).
+// local
+func tokenByteP(c int64) bool {
+	return (((c >= 65) && (c <= 90)) || alTruthy(lowerTcharP(c)))
+}
+
+// Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1).
 // local
 func hdrNameOkLoop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
+	} else if alTruthy(lowerTcharP(alAt(s, i))) {
+		return hdrNameOkLoop(s, alWrap((i + 1)), n)
 	} else {
-		c := alAt(s, i)
-		if ((c <= 32) || (c >= 127) || ((c >= 65) && (c <= 90)) || (c == 58)) {
-			return nil
-		} else {
-			return hdrNameOkLoop(s, alWrap((i + 1)), n)
-		}
+		return nil
 	}
 }
 
@@ -655,19 +680,133 @@ func hdrNameOk(name string) bool {
 	}
 }
 
-// Check field-value bytes from i for NUL, CR, or LF.
+// Check field-value bytes from i: HTAB (9), visible ASCII (32..126), or obs-text (>= 128) only.
 // local
 func hdrValueOkLoop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
 	} else {
 		c := alAt(s, i)
-		if ((c == 0) || (c == 10) || (c == 13)) {
-			return nil
-		} else {
+		if ((c == 9) || ((c >= 32) && (c <= 126)) || (c >= 128)) {
 			return hdrValueOkLoop(s, alWrap((i + 1)), n)
+		} else {
+			panic("non-exhaustive")
 		}
 	}
+}
+
+// Return t when s[i..n) consists solely of RFC 9110 token bytes.
+// local
+func tokenOkLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		return (alTruthy(tokenByteP(alAt(s, i))) && alTruthy(tokenOkLoop(s, alWrap((i + 1)), n)))
+	}
+}
+
+// Return t when s is a non-empty RFC 9110 token (for :method).
+// local
+func tokenOk(s string) bool {
+	return ((alLen(s) > 0) && alTruthy(tokenOkLoop(s, 0, alLen(s))))
+}
+
+// Return t when s[i..n) holds valid RFC 3986 scheme continuation bytes.
+// local
+func schemeTailOk(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if (((c >= 65) && (c <= 90)) ||
+			((c >= 97) && (c <= 122)) ||
+			((c >= 48) && (c <= 57)) ||
+			(c == 43) ||
+			(c == 45) ||
+			(c == 46)) {
+			return schemeTailOk(s, alWrap((i + 1)), n)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Return t when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).
+// local
+func schemeOk(s string) bool {
+	n := alLen(s)
+	return ((n > 0) &&
+		alTruthy(func() any {
+			c0 := alAt(s, 0)
+			return (((c0 >= 65) && (c0 <= 90)) || ((c0 >= 97) && (c0 <= 122)))
+		}()) &&
+		alTruthy(schemeTailOk(s, 1, n)))
+}
+
+// Return t when s[i..n) contains no SP or HTAB bytes.
+// local
+func noWsLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 9)) {
+			return nil
+		} else {
+			return noWsLoop(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+// local
+func authorityLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 9) || (c == 64) || (c == 47) || (c == 63) || (c == 35)) {
+			return nil
+		} else {
+			return authorityLoop(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+// local
+func authorityOk(s string) bool {
+	return ((alLen(s) > 0) && alTruthy(authorityLoop(s, 0, alLen(s))))
+}
+
+// Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
+// local
+func asciiCiEqLoop(a string, b string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		ca := alAt(a, i)
+		cb := alAt(b, i)
+		la := func() any { if ((ca >= 65) && (ca <= 90)) { return alWrap((ca + 32)) }; return ca }()
+		lb := func() any { if ((cb >= 65) && (cb <= 90)) { return alWrap((cb + 32)) }; return cb }()
+		if (la == lb) {
+			return asciiCiEqLoop(a, b, alWrap((i + 1)), n)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Return t when a and b match under ASCII case-insensitive equality.
+// local
+func asciiCiEq(a string, b string) bool {
+	return ((alLen(a) == alLen(b)) && alTruthy(asciiCiEqLoop(a, b, 0, alLen(a))))
+}
+
+// Return t when scheme is "http" or "https" (ASCII case-insensitive).
+// local
+func httpSchemeP(scheme string) bool {
+	return (alTruthy(asciiCiEq(scheme, "http")) || alTruthy(asciiCiEq(scheme, "https")))
 }
 
 // Return t for space or horizontal tab.
@@ -676,7 +815,7 @@ func hdrWsP(c int64) bool {
 	return ((c == 32) || (c == 9))
 }
 
-// Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+// Return t when a field value has only valid RFC 9110 bytes and no leading or trailing whitespace.
 // local
 func hdrValueOk(v string) bool {
 	n := alLen(v)
@@ -750,17 +889,33 @@ func phFail(ph H2ParsedHeaders, detail string) H2ParsedHeaders {
 	return h2parsedheadersWithErr(ph, detail)
 }
 
-// Record one request pseudo-header, rejecting unknown names (mode 0 only).
+// Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only).
 // local
 func phSetReqPseudo(ph H2ParsedHeaders, k string, v string) H2ParsedHeaders {
 	if alEqual(k, ":method") {
-		return h2parsedheadersWithMethod(ph, v)
+		if alTruthy(tokenOk(v)) {
+			return h2parsedheadersWithMethod(ph, v)
+		} else {
+			return phFail(ph, "invalid :method")
+		}
 	} else if alEqual(k, ":path") {
-		return h2parsedheadersWithPath(ph, v)
+		if ((alLen(v) > 0) && alTruthy(noWsLoop(v, 0, alLen(v)))) {
+			return h2parsedheadersWithPath(ph, v)
+		} else {
+			return phFail(ph, "invalid :path")
+		}
 	} else if alEqual(k, ":scheme") {
-		return h2parsedheadersWithScheme(ph, v)
+		if alTruthy(schemeOk(v)) {
+			return h2parsedheadersWithScheme(ph, v)
+		} else {
+			return phFail(ph, "invalid :scheme")
+		}
 	} else if alEqual(k, ":authority") {
-		return h2parsedheadersWithAuthority(ph, v)
+		if alTruthy(authorityOk(v)) {
+			return h2parsedheadersWithAuthority(ph, v)
+		} else {
+			return phFail(ph, "invalid :authority")
+		}
 	} else {
 		return phFail(ph, alCat("unknown request pseudo-header ", k))
 	}
@@ -829,8 +984,18 @@ func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenRe
 			}
 		} else if alTruthy(connSpecificHdrP(k)) {
 			return phFail(ph, alCat("connection-specific header ", k))
-		} else if (alEqual(k, "te") && (!(alEqual(v, "trailers")))) {
-			return phFail(ph, "TE other than trailers")
+		} else if alEqual(k, "te") {
+			if ((!(alEqual(v, "trailers"))) || alHas(frags, "te")) {
+				return phFail(ph, "TE other than single trailers")
+			} else {
+				return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v))
+			}
+		} else if ((mode == 0) && alEqual(k, "host")) {
+			if (alHas(frags, "host") || (!alTruthy(authorityOk(v)))) {
+				return phFail(ph, "duplicate or invalid host header")
+			} else {
+				return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v))
+			}
 		} else if alEqual(k, "content-length") {
 			return parseHdrLoop(rest, mode, true, seen, phAddClen(ph, v), frags)
 		} else {
@@ -839,11 +1004,15 @@ func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenRe
 	}
 }
 
-// Apply the required pseudo-header rules once all fields of a block were validated, joining any
-// repeated field exactly once.
+// Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed.
 // local
 func finishParsedHeaders(ph H2ParsedHeaders, mode int64, seen map[string]bool) H2ParsedHeaders {
 	method := h2parsedheadersMethod(ph)
+	path := h2parsedheadersPath(ph)
+	scheme := h2parsedheadersScheme(ph)
+	auth := h2parsedheadersAuthority(ph)
+	hdrs := h2parsedheadersHeaders(ph)
+	hostV := func() any { if alHas(hdrs, "host") { return alGet(hdrs, "host") }; return "" }()
 	if (mode == 1) {
 		if (h2parsedheadersStatus(ph) < 100) {
 			return phFail(ph, "missing or invalid :status")
@@ -854,16 +1023,21 @@ func finishParsedHeaders(ph H2ParsedHeaders, mode int64, seen map[string]bool) H
 		return ph
 	} else if ((!(alHas(seen, ":method"))) || (alLen(method) == 0)) {
 		return phFail(ph, "missing :method")
+	} else if (alHas(seen, ":authority") && alHas(hdrs, "host") && (!(alTruthy(asciiCiEq(auth, hostV))))) {
+		return phFail(ph, "conflicting :authority and host")
 	} else if alEqual(method, "CONNECT") {
-		if (alHas(seen, ":scheme") || alHas(seen, ":path") || (alLen(h2parsedheadersAuthority(ph)) == 0)) {
+		if (alHas(seen, ":scheme") || alHas(seen, ":path") || (alLen(auth) == 0)) {
 			return phFail(ph, "malformed CONNECT request")
 		} else {
 			return ph
 		}
 	} else if ((!(alHas(seen, ":scheme"))) || (!(alHas(seen, ":path")))) {
 		return phFail(ph, "missing :scheme or :path")
-	} else if ((alLen(h2parsedheadersPath(ph)) == 0) || (alLen(h2parsedheadersScheme(ph)) == 0)) {
+	} else if ((alLen(path) == 0) || (alLen(scheme) == 0)) {
 		return phFail(ph, "empty :path or :scheme")
+	} else if (alTruthy(httpSchemeP(scheme)) &&
+		(!((alAt(path, 0) == 47) || (alEqual(method, "OPTIONS") && alEqual(path, "*"))))) {
+		return phFail(ph, "invalid :path form for http/https")
 	} else {
 		return ph
 	}
@@ -1684,11 +1858,11 @@ func respStripEarlyHints(headers map[string]string) map[string]string {
 // !caps: !actors
 func srvSendResp(writer AlPid[H2WriterCmd], sid int64, status int64, headers map[string]string, body string) bool {
 	{
-		__xar_t18_tmp454 := respEarlyHintsInfo(status, headers)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp454) {
+		__xar_t18_tmp475 := respEarlyHintsInfo(status, headers)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp475) {
 			_ = nil
 		} else {
-			info := __xar_t18_tmp454
+			info := __xar_t18_tmp475
 			send(writer, H2WSendInfo{Sid: sid, Headers: info})
 		}
 	}

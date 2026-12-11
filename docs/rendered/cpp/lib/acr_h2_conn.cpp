@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 77 fns, 16 structs | 27 effectful]
+// [Alien pure view (cpp) | 89 fns, 16 structs | 27 effectful]
 
 #include <any>
 #include <cstddef>
@@ -886,21 +886,43 @@ struct ReadFrameRes;
   return int64_t{32};
 }
 
-/// Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+/// Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names.
+// local
+[[nodiscard]] bool lower_tchar_p(int64_t c) {
+  return (((c >= int64_t{97}) && (c <= int64_t{122})) ||
+    ((c >= int64_t{48}) && (c <= int64_t{57})) ||
+    (c == int64_t{45}) ||
+    (c == int64_t{95}) ||
+    (c == int64_t{46}) ||
+    (c == int64_t{33}) ||
+    (c == int64_t{35}) ||
+    (c == int64_t{36}) ||
+    (c == int64_t{37}) ||
+    (c == int64_t{38}) ||
+    (c == int64_t{39}) ||
+    (c == int64_t{42}) ||
+    (c == int64_t{43}) ||
+    (c == int64_t{94}) ||
+    (c == int64_t{96}) ||
+    (c == int64_t{124}) ||
+    (c == int64_t{126}));
+}
+
+/// Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method).
+// local
+[[nodiscard]] bool token_byte_p(int64_t c) {
+  return (((c >= int64_t{65}) && (c <= int64_t{90})) || lower_tchar_p(c));
+}
+
+/// Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1).
 // local
 [[nodiscard]] bool hdr_name_ok_loop(std::string s, int64_t i, int64_t n) {
   if (i >= n) {
     return true;
+  } else if (lower_tchar_p(al_at(s, i))) {
+    return hdr_name_ok_loop(s, al_fx_add(i, int64_t{1}), n);
   } else {
-    const auto c = al_at(s, i);
-    if ((c <= int64_t{32}) ||
-      (c >= int64_t{127}) ||
-      ((c >= int64_t{65}) && (c <= int64_t{90})) ||
-      (c == int64_t{58})) {
-      return false;
-    } else {
-      return hdr_name_ok_loop(s, al_fx_add(i, int64_t{1}), n);
-    }
+    return false;
   }
 }
 
@@ -917,19 +939,139 @@ struct ReadFrameRes;
   }
 }
 
-/// Check field-value bytes from i for NUL, CR, or LF.
+/// Check field-value bytes from i: HTAB (9), visible ASCII (32..126), or obs-text (>= 128) only.
 // local
 [[nodiscard]] bool hdr_value_ok_loop(std::string s, int64_t i, int64_t n) {
   if (i >= n) {
     return true;
   } else {
     const auto c = al_at(s, i);
-    if ((c == int64_t{0}) || (c == int64_t{10}) || (c == int64_t{13})) {
-      return false;
-    } else {
+    if ((c == int64_t{9}) || ((c >= int64_t{32}) && (c <= int64_t{126})) || (c >= int64_t{128})) {
       return hdr_value_ok_loop(s, al_fx_add(i, int64_t{1}), n);
+    } else {
+      return false;
     }
   }
+}
+
+/// Return t when s[i..n) consists solely of RFC 9110 token bytes.
+// local
+[[nodiscard]] bool token_ok_loop(std::string s, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else {
+    return (token_byte_p(al_at(s, i)) && token_ok_loop(s, al_fx_add(i, int64_t{1}), n));
+  }
+}
+
+/// Return t when s is a non-empty RFC 9110 token (for :method).
+// local
+[[nodiscard]] bool token_ok(std::string s) {
+  return ((al_len(s) > int64_t{0}) && token_ok_loop(s, int64_t{0}, al_len(s)));
+}
+
+/// Return t when s[i..n) holds valid RFC 3986 scheme continuation bytes.
+// local
+[[nodiscard]] bool scheme_tail_ok(std::string s, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto c = al_at(s, i);
+    if (((c >= int64_t{65}) && (c <= int64_t{90})) ||
+      ((c >= int64_t{97}) && (c <= int64_t{122})) ||
+      ((c >= int64_t{48}) && (c <= int64_t{57})) ||
+      (c == int64_t{43}) ||
+      (c == int64_t{45}) ||
+      (c == int64_t{46})) {
+      return scheme_tail_ok(s, al_fx_add(i, int64_t{1}), n);
+    } else {
+      return false;
+    }
+  }
+}
+
+/// Return t when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).
+// local
+[[nodiscard]] bool scheme_ok(std::string s) {
+  const auto n = al_len(s);
+  return ((n > int64_t{0}) &&
+    al_truthy([&]() -> AlVal {
+      const auto c0 = al_at_c<0>(s);
+      return (((c0 >= int64_t{65}) && (c0 <= int64_t{90})) ||
+        ((c0 >= int64_t{97}) && (c0 <= int64_t{122})));
+    }()) &&
+    scheme_tail_ok(s, int64_t{1}, n));
+}
+
+/// Return t when s[i..n) contains no SP or HTAB bytes.
+// local
+[[nodiscard]] bool no_ws_loop(std::string s, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto c = al_at(s, i);
+    if ((c == int64_t{32}) || (c == int64_t{9})) {
+      return false;
+    } else {
+      return no_ws_loop(s, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+// local
+[[nodiscard]] bool authority_loop(std::string s, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto c = al_at(s, i);
+    if ((c == int64_t{32}) ||
+      (c == int64_t{9}) ||
+      (c == int64_t{64}) ||
+      (c == int64_t{47}) ||
+      (c == int64_t{63}) ||
+      (c == int64_t{35})) {
+      return false;
+    } else {
+      return authority_loop(s, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+// local
+[[nodiscard]] bool authority_ok(std::string s) {
+  return ((al_len(s) > int64_t{0}) && authority_loop(s, int64_t{0}, al_len(s)));
+}
+
+/// Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
+// local
+[[nodiscard]] bool ascii_ci_eq_loop(std::string a, std::string b, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto ca = al_at(a, i);
+    const auto cb = al_at(b, i);
+    const auto la = al_if(((ca >= int64_t{65}) && (ca <= int64_t{90})), [&]() { return al_fx_add(ca, int64_t{32}); }, [&]() { return ca; });
+    const auto lb = al_if(((cb >= int64_t{65}) && (cb <= int64_t{90})), [&]() { return al_fx_add(cb, int64_t{32}); }, [&]() { return cb; });
+    if (la == lb) {
+      return ascii_ci_eq_loop(a, b, al_fx_add(i, int64_t{1}), n);
+    } else {
+      return false;
+    }
+  }
+}
+
+/// Return t when a and b match under ASCII case-insensitive equality.
+// local
+[[nodiscard]] bool ascii_ci_eq(std::string a, std::string b) {
+  return ((al_len(a) == al_len(b)) && ascii_ci_eq_loop(a, b, int64_t{0}, al_len(a)));
+}
+
+/// Return t when scheme is "http" or "https" (ASCII case-insensitive).
+// local
+[[nodiscard]] bool http_scheme_p(std::string scheme) {
+  return (ascii_ci_eq(scheme, "http") || ascii_ci_eq(scheme, "https"));
 }
 
 /// Return t for space or horizontal tab.
@@ -938,7 +1080,7 @@ struct ReadFrameRes;
   return ((c == int64_t{32}) || (c == int64_t{9}));
 }
 
-/// Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+/// Return t when a field value has only valid RFC 9110 bytes and no leading or trailing whitespace.
 // local
 [[nodiscard]] bool hdr_value_ok(std::string v) {
   const auto n = al_len(v);
@@ -1016,17 +1158,33 @@ struct ReadFrameRes;
   return h2parsedheaders_with_err(ph, detail);
 }
 
-/// Record one request pseudo-header, rejecting unknown names (mode 0 only).
+/// Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only).
 // local
 [[nodiscard]] H2ParsedHeaders ph_set_req_pseudo(H2ParsedHeaders ph, std::string k, std::string v) {
   if (al_equal(k, ":method")) {
-    return h2parsedheaders_with_method(ph, v);
+    if (token_ok(v)) {
+      return h2parsedheaders_with_method(ph, v);
+    } else {
+      return ph_fail(ph, "invalid :method");
+    }
   } else if (al_equal(k, ":path")) {
-    return h2parsedheaders_with_path(ph, v);
+    if ((al_len(v) > int64_t{0}) && no_ws_loop(v, int64_t{0}, al_len(v))) {
+      return h2parsedheaders_with_path(ph, v);
+    } else {
+      return ph_fail(ph, "invalid :path");
+    }
   } else if (al_equal(k, ":scheme")) {
-    return h2parsedheaders_with_scheme(ph, v);
+    if (scheme_ok(v)) {
+      return h2parsedheaders_with_scheme(ph, v);
+    } else {
+      return ph_fail(ph, "invalid :scheme");
+    }
   } else if (al_equal(k, ":authority")) {
-    return h2parsedheaders_with_authority(ph, v);
+    if (authority_ok(v)) {
+      return h2parsedheaders_with_authority(ph, v);
+    } else {
+      return ph_fail(ph, "invalid :authority");
+    }
   } else {
     return ph_fail(ph, al_cat("unknown request pseudo-header ", k));
   }
@@ -1102,8 +1260,18 @@ struct ReadFrameRes;
       }
     } else if (conn_specific_hdr_p(k)) {
       return ph_fail(ph, al_cat("connection-specific header ", k));
-    } else if (al_equal(k, "te") && (!(al_equal(v, "trailers")))) {
-      return ph_fail(ph, "TE other than trailers");
+    } else if (al_equal(k, "te")) {
+      if ((!(al_equal(v, "trailers"))) || al_has(frags, "te")) {
+        return ph_fail(ph, "TE other than single trailers");
+      } else {
+        return parse_hdr_loop(rest, mode, true, seen, ph, hdr_frag_add(frags, k, v));
+      }
+    } else if ((mode == int64_t{0}) && al_equal(k, "host")) {
+      if (al_has(frags, "host") || (!authority_ok(v))) {
+        return ph_fail(ph, "duplicate or invalid host header");
+      } else {
+        return parse_hdr_loop(rest, mode, true, seen, ph, hdr_frag_add(frags, k, v));
+      }
     } else if (al_equal(k, "content-length")) {
       return parse_hdr_loop(rest, mode, true, seen, ph_add_clen(ph, v), frags);
     } else {
@@ -1112,11 +1280,15 @@ struct ReadFrameRes;
   }
 }
 
-/// Apply the required pseudo-header rules once all fields of a block were validated, joining any
-/// repeated field exactly once.
+/// Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed.
 // local
 [[nodiscard]] H2ParsedHeaders finish_parsed_headers(H2ParsedHeaders ph, int64_t mode, std::unordered_map<std::string, bool> seen) {
   const auto method = ph.method;
+  const auto path = ph.path;
+  const auto scheme = ph.scheme;
+  const auto auth = ph.authority;
+  const auto hdrs = ph.headers;
+  const auto host_v = al_if(al_has(hdrs, "host"), [&]() { return al_get(hdrs, "host"); }, [&]() { return ""; });
   if (mode == int64_t{1}) {
     if (ph.status < int64_t{100}) {
       return ph_fail(ph, "missing or invalid :status");
@@ -1127,16 +1299,21 @@ struct ReadFrameRes;
     return ph;
   } else if ((!(al_has(seen, ":method"))) || (al_len(method) == int64_t{0})) {
     return ph_fail(ph, "missing :method");
+  } else if (al_has(seen, ":authority") && al_has(hdrs, "host") && (!(ascii_ci_eq(auth, host_v)))) {
+    return ph_fail(ph, "conflicting :authority and host");
   } else if (al_equal(method, "CONNECT")) {
-    if (al_has(seen, ":scheme") || al_has(seen, ":path") || (al_len(ph.authority) == int64_t{0})) {
+    if (al_has(seen, ":scheme") || al_has(seen, ":path") || (al_len(auth) == int64_t{0})) {
       return ph_fail(ph, "malformed CONNECT request");
     } else {
       return ph;
     }
   } else if ((!(al_has(seen, ":scheme"))) || (!(al_has(seen, ":path")))) {
     return ph_fail(ph, "missing :scheme or :path");
-  } else if ((al_len(ph.path) == int64_t{0}) || (al_len(ph.scheme) == int64_t{0})) {
+  } else if ((al_len(path) == int64_t{0}) || (al_len(scheme) == int64_t{0})) {
     return ph_fail(ph, "empty :path or :scheme");
+  } else if (http_scheme_p(scheme) &&
+    (!((al_at_c<0>(path) == int64_t{47}) || (al_equal(method, "OPTIONS") && al_equal(path, "*"))))) {
+    return ph_fail(ph, "invalid :path form for http/https");
   } else {
     return ph;
   }
@@ -1985,11 +2162,11 @@ struct ReadFrameRes;
 // effects: !actors
 [[nodiscard]] bool srv_send_resp(AlPid<H2WriterCmd> writer, int64_t sid, int64_t status, std::unordered_map<std::string, std::string> headers, std::string body) {
   {
-    [[maybe_unused]] const auto _x_xar_t18_tmp454 = resp_early_hints_info(status, headers);
-    if (al_is_null(_x_xar_t18_tmp454)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp475 = resp_early_hints_info(status, headers);
+    if (al_is_null(_x_xar_t18_tmp475)) {
       (void)(nullptr);
     } else {
-      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp454);
+      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp475);
       (void)(al_send(writer, H2WSendInfo{sid, info}));
     }
   }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 52 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 53 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1555,6 +1555,8 @@ def xac_print_help() -> int:
     print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
+    print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)")
+    print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
     print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution")
@@ -2283,6 +2285,8 @@ def xac_bool_flag_key(a: str) -> Any:
         return "profile"
     elif (al_equal(a, "-g") or al_equal(a, "--debug-info")):
         return "debug-info"
+    elif (al_equal(a, "-Werror") or al_equal(a, "--warn-error")):
+        return "warn-error"
     else:
         return None
 
@@ -2364,6 +2368,27 @@ def xac_take_wasm_pages(flag: str, rest: XacStrList, opts: XacOpts, key: str) ->
         else:
             return cons(None, (flag + " expects a page count from 1 to 65536, got: " + raw))
 
+# Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
+# local
+def xac_set_warn(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    cur = al_map_get_or(opts, "warn-mask", 0)
+    if al_equal(val, "unused"):
+        return xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 1)))
+    elif al_equal(val, "shadow"):
+        return xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 2)))
+    elif al_equal(val, "all"):
+        return xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 3)))
+    else:
+        return cons(None, ("unknown --warn category (expected unused, shadow, or all): " + val))
+
+# Consume the argument following --warn and merge it into the options warn-mask bitset.
+# local
+def xac_take_warn(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, "missing value for --warn (expected unused, shadow, or all)")
+    else:
+        return xac_set_warn(head(rest), tail(rest), opts)
+
 # Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 # local
 def xac_uint_flag_key(a: str) -> Any:
@@ -2416,6 +2441,10 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_diag_format(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--diag-format=")):
             return xac_set_diag_format(al_sub(a, 14, al_len(a)), rest, opts)
+        elif al_equal(a, "--warn"):
+            return xac_take_warn(rest, opts)
+        elif al_truthy(xac_starts_with_p(a, "--warn=")):
+            return xac_set_warn(al_sub(a, 7, al_len(a)), rest, opts)
         elif al_equal(a, "--acr-workers"):
             return xac_take_acr_workers(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--acr-workers=")):
@@ -2514,4 +2543,787 @@ def xac_append_run_flags(base_cmd: XacStrList, opts: XacOpts) -> XacStrList:
     r8 = (xac_push_opt_kv(r7, "--gc-size", gcsz_s) if al_truthy(xac_pos_uint_str(gcsz_s)) else r7)
     r9 = (xac_push_opt_flag(r8, "--profile-json", True) if al_truthy(opts.get("profile-json")) else (xac_push_opt_flag(r8, "--profile", True) if al_truthy(opts.get("profile")) else r8))
     return reverse(r9)
+
+# True when identifier name should be ignored by unused/shadow warnings (_-prefixed or keywords).
+# local
+def xac_warn_ignored_p(s: str) -> bool:
+    return (
+        al_bool(al_num_eq(al_len(s), 0)) or
+        (
+            al_bool(al_num_eq(al_at(s, 0), 95)) or
+            (al_equal(s, "&rest") or (al_equal(s, "->") or (al_equal(s, "t") or al_equal(s, "nil"))))
+        )
+    )
+
+# Lowercased symbol string for non-nil symbols, or "" for all other values.
+# local
+def xac_warn_sym_str(x: Any) -> str:
+    if (symbolp(x) and (not (x is None))):
+        return string_downcase(str(x))
+    else:
+        return ""
+
+# Lowercased head symbol name of a pair form, or "".
+# local
+def xac_warn_head(f: Any) -> str:
+    if pairp(f):
+        return xac_warn_sym_str(head(f))
+    else:
+        return ""
+
+# Extract lowercased definition name from `foo` or `(foo a !e)`.
+# local
+def xac_warn_def_name(hdr: Any) -> str:
+    if (symbolp(hdr) and (not (hdr is None))):
+        return string_downcase(str(hdr))
+    elif pairp(hdr):
+        return xac_warn_sym_str(head(hdr))
+    else:
+        return ""
+
+# Extract binder symbol name from `x` or `(x T)`.
+# local
+def xac_warn_binder_name(b: Any) -> str:
+    if (symbolp(b) and (not (b is None))):
+        return string_downcase(str(b))
+    elif pairp(b):
+        return xac_warn_sym_str(head(b))
+    else:
+        return ""
+
+# Add parameter names from a parameter list into `env`.
+# local
+def xac_warn_bind_params(ps: Any, env: XacStrSet) -> XacStrSet:
+    if (not pairp(ps)):
+        return env
+    else:
+        nm = xac_warn_binder_name(head(ps))
+        return xac_warn_bind_params(tail(ps), (env if (al_equal(nm, "") or al_equal(nm, "&rest")) else map_put(env, nm, True)))
+
+# Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
+# local
+def xac_warn_skip_ret_eff(body: Any) -> Any:
+    b1 = (
+        tail(tail(body))
+        if (pairp(body) and al_equal(xac_warn_sym_str(head(body)), "->") and pairp(tail(body)))
+        else body
+    )
+    h = (head(b1) if pairp(b1) else None)
+    hs = xac_warn_sym_str(h)
+    hcs = (xac_warn_sym_str(head(h)) if pairp(h) else "")
+    is_eff = (
+        (al_bool((al_len(hs) > 1)) and al_bool(al_num_eq(al_at(hs, 0), 33))) or
+        (al_bool((al_len(hcs) > 1)) and al_bool(al_num_eq(al_at(hcs, 0), 33)))
+    )
+    if (al_truthy(is_eff) and pairp(tail(b1))):
+        return tail(b1)
+    else:
+        return b1
+
+# Push all elements of a list onto worklist `stk`.
+# local
+def xac_warn_push_list(xs: Any, stk: list[Any]) -> list[Any]:
+    if (not pairp(xs)):
+        return stk
+    else:
+        return xac_warn_push_list(tail(xs), cons(head(xs), stk))
+
+# Push all elements of vector `v` from `i` to `n` onto worklist `stk`.
+# local
+def xac_warn_push_vec(v: list[Any], i: int, n: int, stk: list[Any]) -> list[Any]:
+    if (i >= n):
+        return stk
+    else:
+        return xac_warn_push_vec(v, al_wrap((i + 1)), n, cons(al_at(v, i), stk))
+
+# Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes.
+# local
+def xac_warn_collect_syms_stk(stk: list[Any], acc: XacStrSet) -> XacStrSet:
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rest = tail(stk)
+        if (symbolp(x) and (not (x is None))):
+            s = string_downcase(str(x))
+            sl = string_find(s, "/", 0)
+            a1 = map_put(acc, s, True)
+            a2 = (map_put(a1, ("@pfx:" + al_sub(s, 0, al_wrap((sl + 1)))), True) if (sl > 0) else a1)
+            return xac_warn_collect_syms_stk(rest, a2)
+        elif pairp(x):
+            return xac_warn_collect_syms_stk(cons(head(x), cons(tail(x), rest)), acc)
+        elif vecp(x):
+            return xac_warn_collect_syms_stk(xac_warn_push_vec(x, 0, al_len(x), rest), acc)
+        else:
+            return xac_warn_collect_syms_stk(rest, acc)
+
+# Increment counts in `cnts` for every key in `ks`.
+# local
+def xac_warn_bump_counts(ks: XacStrList, cnts: XacStrIntMap) -> XacStrIntMap:
+    if (ks is None):
+        return cnts
+    else:
+        k = head(ks)
+        return xac_warn_bump_counts(tail(ks), map_put(cnts, k, al_wrap((al_map_get_or(cnts, k, 0) + 1))))
+
+# Flatten top-level forms (unpacking `(module M ...)` bodies) while collecting `(export ...)` symbols.
+# local
+def xac_warn_flatten_top(forms: Any, acc: list[Any], exps: XacStrSet) -> tuple[list[Any], XacStrSet]:
+    if (not pairp(forms)):
+        return cons(reverse(acc), exps)
+    else:
+        f = head(forms)
+        h = xac_warn_head(f)
+        if (al_equal(h, "module") and pairp(tail(f)) and pairp(tail(tail(f)))):
+            return xac_warn_flatten_top(append(tail(tail(f)), tail(forms)), acc, exps)
+        elif al_equal(h, "export"):
+            return xac_warn_flatten_top(tail(forms), cons(f, acc), xac_warn_collect_syms_stk(tail(f), exps))
+        else:
+            return xac_warn_flatten_top(tail(forms), cons(f, acc), exps)
+
+# Build per-form symbol presence counts across all top-level forms.
+# local
+def xac_warn_count_forms(forms: list[Any], cnts: XacStrIntMap) -> XacStrIntMap:
+    if (forms is None):
+        return cnts
+    else:
+        fset = xac_warn_collect_syms_stk([head(forms)], {})
+        return xac_warn_count_forms(tail(forms), xac_warn_bump_counts(map_keys(fset), cnts))
+
+# True when any symbol in `:only` list `xs` has ref-count > 1 in `cnts`.
+# local
+def xac_warn_any_only_used_p(xs: Any, cnts: XacStrIntMap) -> bool:
+    if (not pairp(xs)):
+        return None
+    else:
+        nm = xac_warn_sym_str(head(xs))
+        if ((al_len(nm) > 0) and (al_map_get_or(cnts, nm, 0) > 1)):
+            return True
+        else:
+            return xac_warn_any_only_used_p(tail(xs), cnts)
+
+# Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "")` or nil.
+# local
+def xac_warn_check_import(f: Any, cnts: XacStrIntMap, exps: XacStrSet) -> Any:
+    if (not (pairp(tail(f)) and pairp(tail(tail(f))))):
+        return None
+    else:
+        mod_nm = xac_warn_sym_str(nth(1, f))
+        kw = xac_warn_sym_str(nth(2, f))
+        arg = (nth(3, f) if pairp(tail(tail(tail(f)))) else None)
+        if al_equal(kw, ":as"):
+            al = xac_warn_sym_str(arg)
+            if ((not al_truthy(xac_warn_ignored_p(al))) and
+                al_num_eq(al_map_get_or(cnts, ("@pfx:" + al + "/"), 0), 0) and
+                (not (al in exps))):
+                return ["unused", mod_nm, ("unused import '" + mod_nm + "' (alias '" + al + "')"), ""]
+            else:
+                return None
+        elif (al_equal(kw, ":only") and pairp(arg)):
+            if ((not al_truthy(xac_warn_any_only_used_p(arg, cnts))) and
+                al_num_eq(al_map_get_or(cnts, ("@pfx:" + mod_nm + "/"), 0), 0)):
+                return ["unused", mod_nm, ("unused import '" + mod_nm + "'"), ""]
+            else:
+                return None
+        else:
+            return None
+
+# Check top-level private `def-`/`defun-local` definitions and explicit imports for unused items.
+# local
+def xac_warn_top_unused(forms: list[Any], cnts: XacStrIntMap, exps: XacStrSet, acc: list[list[Any]]) -> list[list[Any]]:
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        h = xac_warn_head(f)
+        if ((al_equal(h, "def-") or al_equal(h, "defun-local")) and pairp(tail(f))):
+            nm = xac_warn_def_name(nth(1, f))
+            if ((not al_truthy(xac_warn_ignored_p(nm))) and
+                (not al_equal(nm, "main")) and
+                (not al_equal(nm, "xa-cli-main")) and
+                (not (nm in exps)) and
+                (al_map_get_or(cnts, nm, 0) <= 1)):
+                return xac_warn_top_unused(tail(forms), cnts, exps, cons(["unused", nm, ("unused private function '" + nm + "'"), ""], acc))
+            else:
+                return xac_warn_top_unused(tail(forms), cnts, exps, acc)
+        elif al_equal(h, "import"):
+            w = xac_warn_check_import(f, cnts, exps)
+            return xac_warn_top_unused(tail(forms), cnts, exps, (cons(w, acc) if al_truthy(w) else acc))
+        else:
+            return xac_warn_top_unused(tail(forms), cnts, exps, acc)
+
+# Bind pattern variables from a `match` pattern into `env`.
+# local
+def xac_warn_bind_pat_stk(stk: list[Any], env: XacStrSet) -> XacStrSet:
+    if (stk is None):
+        return env
+    else:
+        p = head(stk)
+        rest = tail(stk)
+        if (symbolp(p) and (not (p is None))):
+            nm = string_downcase(str(p))
+            return xac_warn_bind_pat_stk(rest, (env if al_equal(nm, "_") else map_put(env, nm, True)))
+        elif pairp(p):
+            h = xac_warn_sym_str(head(p))
+            if (al_equal(h, "quote") or al_equal(h, "quasiquote")):
+                return xac_warn_bind_pat_stk(rest, env)
+            else:
+                return xac_warn_bind_pat_stk(xac_warn_push_list(tail(p), rest), env)
+        else:
+            return xac_warn_bind_pat_stk(rest, env)
+
+# True when `target` is bound by any pair in `bnds` (let binding list).
+# local
+def xac_warn_bnds_bind_p(bnds: Any, target: str) -> bool:
+    if (not pairp(bnds)):
+        return None
+    else:
+        b = head(bnds)
+        if (pairp(b) and al_equal(xac_warn_binder_name(head(b)), target)):
+            return True
+        else:
+            return xac_warn_bnds_bind_p(tail(bnds), target)
+
+# Push binding init expressions of `let` onto `stk` with `qq=0`.
+# local
+def xac_warn_push_let_inits(bnds: Any, stk: list[Any]) -> list[Any]:
+    if (not pairp(bnds)):
+        return stk
+    else:
+        b = head(bnds)
+        return xac_warn_push_let_inits(tail(bnds), (cons(cons(nth(1, b), 0), stk) if (pairp(b) and pairp(tail(b))) else stk))
+
+# Push `let*` init expressions (and `body` if `target` is never rebound) onto `stk` until `target` is shadowed.
+# local
+def xac_warn_push_letstar_free(bnds: Any, body: Any, target: str, stk: list[Any]) -> list[Any]:
+    if (not pairp(bnds)):
+        return xac_warn_push_qlist(body, 0, stk)
+    else:
+        b = head(bnds)
+        s1 = (cons(cons(nth(1, b), 0), stk) if (pairp(b) and pairp(tail(b))) else stk)
+        if (pairp(b) and al_equal(xac_warn_binder_name(head(b)), target)):
+            return s1
+        else:
+            return xac_warn_push_letstar_free(tail(bnds), body, target, s1)
+
+# Push list elements paired with quasiquote depth `qq` onto `stk`.
+# local
+def xac_warn_push_qlist(xs: Any, qq: int, stk: list[Any]) -> list[Any]:
+    if (not pairp(xs)):
+        return stk
+    else:
+        return xac_warn_push_qlist(tail(xs), qq, cons(cons(head(xs), qq), stk))
+
+# Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+# local
+def xac_warn_push_match_free(cls: Any, target: str, stk: list[Any]) -> list[Any]:
+    if (not pairp(cls)):
+        return stk
+    else:
+        cl = head(cls)
+        if (pairp(cl) and (not (target in xac_warn_bind_pat_stk([head(cl)], {})))):
+            return xac_warn_push_match_free(tail(cls), target, xac_warn_push_qlist(tail(cl), 0, stk))
+        else:
+            return xac_warn_push_match_free(tail(cls), target, stk)
+
+# Collect all locally defined `defmacro` names in `forms` into a lowercase name set.
+# local
+def xac_warn_collect_local_macros(forms: list[Any], acc: XacStrSet) -> XacStrSet:
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        h = xac_warn_head(f)
+        if (al_equal(h, "defmacro") and pairp(tail(f))):
+            nm = xac_warn_def_name(nth(1, f))
+            return xac_warn_collect_local_macros(tail(forms), (acc if al_equal(nm, "") else map_put(acc, nm, True)))
+        else:
+            return xac_warn_collect_local_macros(tail(forms), acc)
+
+# Explicit-stack lexical free-variable check: true when `target` appears free in `stk` (or a local macro call could capture it).
+# local
+def xac_warn_free_stk(target: str, macs: XacStrSet, stk: list[Any]) -> bool:
+    if (stk is None):
+        return None
+    else:
+        it = head(stk)
+        ex = head(it)
+        qq = tail(it)
+        rest = tail(stk)
+        if (symbolp(ex) and (not (ex is None))):
+            if (al_num_eq(qq, 0) and al_equal(string_downcase(str(ex)), target)):
+                return True
+            else:
+                return xac_warn_free_stk(target, macs, rest)
+        elif (not pairp(ex)):
+            return xac_warn_free_stk(target, macs, rest)
+        else:
+            h = xac_warn_sym_str(head(ex))
+            args = tail(ex)
+            if al_equal(h, "quote"):
+                return xac_warn_free_stk(target, macs, rest)
+            elif al_equal(h, "quasiquote"):
+                return xac_warn_free_stk(target, macs, xac_warn_push_qlist(args, al_wrap((qq + 1)), rest))
+            elif (al_equal(h, "unquote") or al_equal(h, "unquote-splicing")):
+                if (qq > 0):
+                    return xac_warn_free_stk(target, macs, xac_warn_push_qlist(args, al_wrap((qq - 1)), rest))
+                else:
+                    return xac_warn_free_stk(target, macs, rest)
+            elif (qq > 0):
+                return xac_warn_free_stk(target, macs, cons(cons(head(ex), qq), cons(cons(tail(ex), qq), rest)))
+            elif (h in macs):
+                return True
+            elif (al_equal(h, "let") and pairp(args)):
+                named = (symbolp(head(args)) and (al_bool((not (head(args) is None))) and pairp(tail(args))))
+                lname = (xac_warn_sym_str(head(args)) if al_truthy(named) else "")
+                bnds = (nth(1, args) if al_truthy(named) else head(args))
+                body = (tail(tail(args)) if al_truthy(named) else tail(args))
+                s1 = xac_warn_push_let_inits(bnds, rest)
+                s2 = (
+                    s1
+                    if (al_equal(lname, target) or al_truthy(xac_warn_bnds_bind_p(bnds, target)))
+                    else xac_warn_push_qlist(body, 0, s1)
+                )
+                return xac_warn_free_stk(target, macs, s2)
+            elif (al_equal(h, "let*") and pairp(args)):
+                return xac_warn_free_stk(target, macs, xac_warn_push_letstar_free(head(args), tail(args), target, rest))
+            elif (al_equal(h, "lambda") and pairp(args)):
+                if (target in xac_warn_bind_params(head(args), {})):
+                    return xac_warn_free_stk(target, macs, rest)
+                else:
+                    return xac_warn_free_stk(target, macs, xac_warn_push_qlist(xac_warn_skip_ret_eff(tail(args)), 0, rest))
+            elif ((al_equal(h, "bind") or al_equal(h, "mv-let")) and pairp(args) and pairp(tail(args))):
+                s1 = cons(cons(nth(1, args), 0), rest)
+                s2 = (
+                    s1
+                    if (target in xac_warn_bind_params(head(args), {}))
+                    else xac_warn_push_qlist(tail(tail(args)), 0, s1)
+                )
+                return xac_warn_free_stk(target, macs, s2)
+            elif (al_equal(h, "match") and pairp(args)):
+                return xac_warn_free_stk(target, macs, cons(cons(head(args), 0), xac_warn_push_match_free(tail(args), target, rest)))
+            else:
+                return xac_warn_free_stk(target, macs, xac_warn_push_qlist(ex, 0, rest))
+
+# Push `(vec expr env qq)` frames for a list of expressions onto `stk`.
+# local
+def xac_warn_push_frames(xs: Any, env: XacStrSet, qq: int, stk: list[list[Any]]) -> list[list[Any]]:
+    if (not pairp(xs)):
+        return stk
+    else:
+        return xac_warn_push_frames(tail(xs), env, qq, cons([head(xs), env, qq], stk))
+
+# Check all bindings of one `let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
+# local
+def xac_warn_check_let(bnds: Any, body: Any, env: XacStrSet, benv: XacStrSet, mask: int, macs: XacStrSet, fn: str, stk: list[list[Any]], warns: list[list[Any]]) -> list[Any]:
+    if (not pairp(bnds)):
+        return [benv, xac_warn_push_frames(body, benv, 0, stk), warns]
+    else:
+        b = head(bnds)
+        if (not (pairp(b) and pairp(tail(b)))):
+            return xac_warn_check_let(tail(bnds), body, env, benv, mask, macs, fn, stk, warns)
+        else:
+            nm = xac_warn_binder_name(head(b))
+            ign = xac_warn_ignored_p(nm)
+            w1 = (
+                cons(["shadow", nm, ("variable '" + nm + "' shadows outer binding"), fn], warns)
+                if ((not al_truthy(ign)) and (not al_num_eq((mask & 2), 0)) and (nm in env))
+                else warns
+            )
+            w2 = (
+                cons(["unused", nm, ("unused variable '" + nm + "' in let"), fn], w1)
+                if ((not al_truthy(ign)) and
+                    (not al_num_eq((mask & 1), 0)) and
+                    (not al_truthy(xac_warn_free_stk(nm, macs, xac_warn_push_qlist(body, 0, None)))))
+                else w1
+            )
+            benv2 = (benv if al_equal(nm, "") else map_put(benv, nm, True))
+            return xac_warn_check_let(tail(bnds), body, env, benv2, mask, macs, fn, cons([nth(1, b), env, 0], stk), w2)
+
+# Check all bindings of one `let*` form sequentially for unused/shadow warnings and return `(vec new-stk new-warns)`.
+# local
+def xac_warn_check_letstar(bnds: Any, body: Any, env: XacStrSet, mask: int, macs: XacStrSet, fn: str, stk: list[list[Any]], warns: list[list[Any]]) -> list[Any]:
+    if (not pairp(bnds)):
+        return [xac_warn_push_frames(body, env, 0, stk), warns]
+    else:
+        b = head(bnds)
+        if (not (pairp(b) and pairp(tail(b)))):
+            return xac_warn_check_letstar(tail(bnds), body, env, mask, macs, fn, stk, warns)
+        else:
+            nm = xac_warn_binder_name(head(b))
+            ign = xac_warn_ignored_p(nm)
+            w1 = (
+                cons(["shadow", nm, ("variable '" + nm + "' shadows outer binding"), fn], warns)
+                if ((not al_truthy(ign)) and (not al_num_eq((mask & 2), 0)) and (nm in env))
+                else warns
+            )
+            w2 = (
+                cons(["unused", nm, ("unused variable '" + nm + "' in let*"), fn], w1)
+                if ((not al_truthy(ign)) and
+                    (not al_num_eq((mask & 1), 0)) and
+                    (not al_truthy(xac_warn_free_stk(nm, macs, xac_warn_push_letstar_free(tail(bnds), body, nm, None)))))
+                else w1
+            )
+            env2 = (env if al_equal(nm, "") else map_put(env, nm, True))
+            return xac_warn_check_letstar(tail(bnds), body, env2, mask, macs, fn, cons([nth(1, b), env, 0], stk), w2)
+
+# Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+# local
+def xac_warn_push_match_frames(cls: Any, env: XacStrSet, stk: list[list[Any]]) -> list[list[Any]]:
+    if (not pairp(cls)):
+        return stk
+    else:
+        cl = head(cls)
+        if pairp(cl):
+            env2 = xac_warn_bind_pat_stk([head(cl)], env)
+            return xac_warn_push_match_frames(tail(cls), env, xac_warn_push_frames(tail(cl), env2, 0, stk))
+        else:
+            return xac_warn_push_match_frames(tail(cls), env, stk)
+
+# Explicit-stack body walker collecting unused/shadow warnings for one function.
+# local
+def xac_warn_walk_fn(stk: list[list[Any]], mask: int, macs: XacStrSet, fn: str, warns: list[list[Any]]) -> list[list[Any]]:
+    if (stk is None):
+        return warns
+    else:
+        fr = head(stk)
+        ex = al_at(fr, 0)
+        env = al_at(fr, 1)
+        qq = al_at(fr, 2)
+        rest = tail(stk)
+        if (not pairp(ex)):
+            return xac_warn_walk_fn(rest, mask, macs, fn, warns)
+        else:
+            h = xac_warn_sym_str(head(ex))
+            args = tail(ex)
+            if al_equal(h, "quote"):
+                return xac_warn_walk_fn(rest, mask, macs, fn, warns)
+            elif al_equal(h, "quasiquote"):
+                return xac_warn_walk_fn(xac_warn_push_frames(args, env, al_wrap((qq + 1)), rest), mask, macs, fn, warns)
+            elif (al_equal(h, "unquote") or al_equal(h, "unquote-splicing")):
+                if (qq > 0):
+                    return xac_warn_walk_fn(xac_warn_push_frames(args, env, al_wrap((qq - 1)), rest), mask, macs, fn, warns)
+                else:
+                    return xac_warn_walk_fn(rest, mask, macs, fn, warns)
+            elif (qq > 0):
+                return xac_warn_walk_fn(cons([head(ex), env, qq], cons([tail(ex), env, qq], rest)), mask, macs, fn, warns)
+            elif (al_equal(h, "let") and pairp(args)):
+                named = (symbolp(head(args)) and (al_bool((not (head(args) is None))) and pairp(tail(args))))
+                lname = (xac_warn_sym_str(head(args)) if al_truthy(named) else "")
+                bnds = (nth(1, args) if al_truthy(named) else head(args))
+                body = (tail(tail(args)) if al_truthy(named) else tail(args))
+                benv0 = (env if al_equal(lname, "") else map_put(env, lname, True))
+                r = xac_warn_check_let(bnds, body, env, benv0, mask, macs, fn, rest, warns)
+                return xac_warn_walk_fn(al_at(r, 1), mask, macs, fn, al_at(r, 2))
+            elif (al_equal(h, "let*") and pairp(args)):
+                r = xac_warn_check_letstar(head(args), tail(args), env, mask, macs, fn, rest, warns)
+                return xac_warn_walk_fn(al_at(r, 0), mask, macs, fn, al_at(r, 1))
+            elif (al_equal(h, "lambda") and pairp(args)):
+                env2 = xac_warn_bind_params(head(args), env)
+                return xac_warn_walk_fn(xac_warn_push_frames(xac_warn_skip_ret_eff(tail(args)), env2, 0, rest), mask, macs, fn, warns)
+            elif ((al_equal(h, "bind") or al_equal(h, "mv-let")) and pairp(args) and pairp(tail(args))):
+                env2 = xac_warn_bind_params(head(args), env)
+                return xac_warn_walk_fn(cons([nth(1, args), env, 0], xac_warn_push_frames(tail(tail(args)), env2, 0, rest)), mask, macs, fn, warns)
+            elif (al_equal(h, "match") and pairp(args)):
+                return xac_warn_walk_fn(cons([head(args), env, 0], xac_warn_push_match_frames(tail(args), env, rest)), mask, macs, fn, warns)
+            else:
+                return xac_warn_walk_fn(xac_warn_push_frames(ex, env, 0, rest), mask, macs, fn, warns)
+
+# Walk all function definitions (including `(impl ...)` bodies) to collect local unused/shadow warnings.
+# local
+def xac_warn_walk_defs(forms: list[Any], mask: int, macs: XacStrSet, acc: list[list[Any]]) -> list[list[Any]]:
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        h = xac_warn_head(f)
+        if ((al_equal(h, "def") or
+                al_equal(h, "def-") or
+                al_equal(h, "defun") or
+                al_equal(h, "defun-local") or
+                al_equal(h, "defmacro")) and
+            pairp(tail(f)) and
+            pairp(tail(tail(f)))):
+            fn = xac_warn_def_name(nth(1, f))
+            env0 = xac_warn_bind_params(nth(2, f), {})
+            body = xac_warn_skip_ret_eff(tail(tail(tail(f))))
+            ws = xac_warn_walk_fn(xac_warn_push_frames(body, env0, 0, None), mask, macs, fn, acc)
+            return xac_warn_walk_defs(tail(forms), mask, macs, ws)
+        elif (al_equal(h, "impl") and pairp(tail(f)) and pairp(tail(tail(f)))):
+            return xac_warn_walk_defs(append(tail(tail(f)), tail(forms)), mask, macs, acc)
+        else:
+            return xac_warn_walk_defs(tail(forms), mask, macs, acc)
+
+# True for ASCII bytes that belong to a bare Lisp symbol token.
+# local
+def xac_warn_sym_ch_p(c: int) -> bool:
+    return (
+        al_bool((c > 32)) and
+        (
+            al_bool((c < 127)) and
+            (
+                al_bool((not al_num_eq(c, 40))) and
+                (
+                    al_bool((not al_num_eq(c, 41))) and
+                    (
+                        al_bool((not al_num_eq(c, 91))) and
+                        (
+                            al_bool((not al_num_eq(c, 93))) and
+                            (
+                                al_bool((not al_num_eq(c, 34))) and
+                                (
+                                    al_bool((not al_num_eq(c, 39))) and
+                                    (
+                                        al_bool((not al_num_eq(c, 59))) and
+                                        (
+                                            al_bool((not al_num_eq(c, 44))) and
+                                            (al_bool((not al_num_eq(c, 96))) and al_bool((not al_num_eq(c, 124))))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Skip a double-quoted string literal starting at `i`, returning `(cons next-i next-line)`.
+# local
+def xac_warn_skip_str(s: str, i: int, n: int, ln: int) -> Any:
+    if (i >= n):
+        return cons(i, ln)
+    elif al_num_eq(al_at(s, i), 92):
+        nl = (
+            al_wrap((ln + 1))
+            if ((al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 10))
+            else ln
+        )
+        return xac_warn_skip_str(s, al_wrap((i + 2)), n, nl)
+    elif al_num_eq(al_at(s, i), 34):
+        return cons(al_wrap((i + 1)), ln)
+    elif al_num_eq(al_at(s, i), 10):
+        return xac_warn_skip_str(s, al_wrap((i + 1)), n, al_wrap((ln + 1)))
+    else:
+        return xac_warn_skip_str(s, al_wrap((i + 1)), n, ln)
+
+# Scan a `|...|` escaped symbol starting right after the opening `|`, returning `(vec next-i next-ln next-ls content)`.
+# local
+def xac_warn_read_pipe_sym(s: str, i: int, n: int, ln: int, ls: int, acc: XacStrList) -> list[Any]:
+    if (i >= n):
+        return [i, ln, ls, bytes_concat(reverse(acc))]
+    else:
+        c = al_at(s, i)
+        if (al_num_eq(c, 92) and (al_wrap((i + 1)) < n)):
+            nc = al_at(s, al_wrap((i + 1)))
+            nln = (al_wrap((ln + 1)) if al_num_eq(nc, 10) else ln)
+            nls = (al_wrap((i + 2)) if al_num_eq(nc, 10) else ls)
+            return xac_warn_read_pipe_sym(s, al_wrap((i + 2)), n, nln, nls, cons(bytes_byte(nc), acc))
+        elif al_num_eq(c, 124):
+            return [al_wrap((i + 1)), ln, ls, bytes_concat(reverse(acc))]
+        elif al_num_eq(c, 10):
+            return xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)), cons("\n", acc))
+        else:
+            return xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, cons(bytes_byte(c), acc))
+
+# Advance to the end of a bare symbol token starting at `i`.
+# local
+def xac_warn_sym_end(s: str, i: int, n: int) -> int:
+    if ((i < n) and al_truthy(xac_warn_sym_ch_p(al_at(s, i)))):
+        return xac_warn_sym_end(s, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`.
+# local
+def xac_warn_find_tok(s: str, sym_2: str, i: int, n: int, ln: int, ls: int, need_lp: bool) -> Any:
+    if (i >= n):
+        return None
+    else:
+        c = al_at(s, i)
+        if al_num_eq(c, 10):
+            return xac_warn_find_tok(s, sym_2, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)), need_lp)
+        elif al_num_eq(c, 59):
+            nl = string_find(s, "\n", i)
+            if (nl < 0):
+                return None
+            else:
+                return xac_warn_find_tok(s, sym_2, al_wrap((nl + 1)), n, al_wrap((ln + 1)), al_wrap((nl + 1)), need_lp)
+        elif al_num_eq(c, 34):
+            r = xac_warn_skip_str(s, al_wrap((i + 1)), n, ln)
+            return xac_warn_find_tok(s, sym_2, head(r), n, tail(r), (ls if al_num_eq(tail(r), ln) else head(r)), need_lp)
+        elif al_num_eq(c, 124):
+            r = xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, None)
+            tok = string_downcase(al_at(r, 3))
+            if (al_equal(tok, sym_2) and
+                ((not al_truthy(need_lp)) or ((i > 0) and al_num_eq(al_at(s, al_wrap((i - 1))), 40)))):
+                return [i, ln, al_wrap((al_wrap((i - ls)) + 1)), al_at(r, 0), al_at(r, 1), al_at(r, 2)]
+            else:
+                return xac_warn_find_tok(s, sym_2, al_at(r, 0), n, al_at(r, 1), al_at(r, 2), need_lp)
+        elif al_truthy(xac_warn_sym_ch_p(c)):
+            e = xac_warn_sym_end(s, i, n)
+            tok = string_downcase(al_sub(s, i, e))
+            if (al_equal(tok, sym_2) and
+                ((not al_truthy(need_lp)) or ((i > 0) and al_num_eq(al_at(s, al_wrap((i - 1))), 40)))):
+                return [i, ln, al_wrap((al_wrap((i - ls)) + 1)), e, ln, ls]
+            else:
+                return xac_warn_find_tok(s, sym_2, e, n, ln, ls, need_lp)
+        else:
+            return xac_warn_find_tok(s, sym_2, al_wrap((i + 1)), n, ln, ls, need_lp)
+
+# Locate `(vec line col)` for a warning `(vec kind sym msg fn)` in source text `src`.
+# local
+def xac_warn_locate(src: str, w: list[Any]) -> list[Any]:
+    n = al_len(src)
+    kind = al_at(w, 0)
+    sym_2 = al_at(w, 1)
+    fn = al_at(w, 3)
+    fn_hit = (xac_warn_find_tok(src, fn, 0, n, 1, 0, None) if (al_len(fn) > 0) else None)
+    i0 = (al_at(fn_hit, 0) if al_truthy(fn_hit) else 0)
+    ln0 = (al_at(fn_hit, 1) if al_truthy(fn_hit) else 1)
+    ls0 = (al_wrap((al_at(fn_hit, 0) - al_wrap((al_at(fn_hit, 2) - 1)))) if al_truthy(fn_hit) else 0)
+    h1 = xac_warn_find_tok(src, sym_2, i0, n, ln0, ls0, al_bool((al_len(fn) > 0)))
+    hit = (
+        al_or(
+            xac_warn_find_tok(src, sym_2, al_at(h1, 3), n, al_at(h1, 4), al_at(h1, 5), True),
+            lambda: h1
+        )
+        if (al_equal(kind, "shadow") and al_truthy(h1))
+        else (
+            h1
+            if al_truthy(h1)
+            else al_or(
+                xac_warn_find_tok(src, sym_2, i0, n, ln0, ls0, None),
+                lambda: xac_warn_find_tok(src, sym_2, 0, n, 1, 0, None)
+            )
+        )
+    )
+    if al_truthy(hit):
+        return [al_at(hit, 1), al_at(hit, 2)]
+    else:
+        return [1, 1]
+
+# Attach `(line, col)` spans to raw warnings, returning `(vec kind sym msg line col)` entries.
+# local
+def xac_warn_attach_locs(src: str, ws: list[list[Any]], acc: list[list[Any]]) -> list[list[Any]]:
+    if (ws is None):
+        return reverse(acc)
+    else:
+        w = head(ws)
+        loc = xac_warn_locate(src, w)
+        return xac_warn_attach_locs(src, tail(ws), cons([al_at(w, 0), al_at(w, 1), al_at(w, 2), al_at(loc, 0), al_at(loc, 1)], acc))
+
+# Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+# !caps: !try
+def xac_warn_analyze_src(src: str, mask: int) -> list[list[Any]]:
+    if al_num_eq(mask, 0):
+        return None
+    else:
+        pr = xa_try((lambda : xa_std_parse_lisp(src)))
+        if (not al_eq(al_at(pr, 0), sym("ok"))):
+            return None
+        else:
+            fl = xac_warn_flatten_top(al_at(pr, 1), None, {})
+            forms = head(fl)
+            exps = tail(fl)
+            macs = xac_warn_collect_local_macros(forms, {})
+            top_ws = (
+                xac_warn_top_unused(forms, xac_warn_count_forms(forms, {}), exps, None)
+                if (not al_num_eq((mask & 1), 0))
+                else None
+            )
+            fn_ws = xac_warn_walk_defs(forms, mask, macs, None)
+            return xac_warn_attach_locs(src, append(top_ws, fn_ws), None)
+
+# Extract 1-based line `target` from `text` for warning caret rendering.
+# local
+def xac_warn_line_at(text: str, i: int, n: int, cur: int, target: int) -> str:
+    if (i > n):
+        return ""
+    else:
+        nl = string_find(text, "\n", i)
+        end = (n if (nl < 0) else nl)
+        if al_num_eq(cur, target):
+            e2 = (al_wrap((end - 1)) if ((end > i) and al_num_eq(al_at(text, al_wrap((end - 1))), 13)) else end)
+            return al_sub(text, i, e2)
+        elif (nl < 0):
+            return ""
+        else:
+            return xac_warn_line_at(text, al_wrap((nl + 1)), n, al_wrap((cur + 1)), target)
+
+# Repeat single-character string `ch` `n` times (clamped to 0..256).
+# local
+def xac_warn_rep(ch: str, n: int, acc: XacStrList) -> str:
+    if (n <= 0):
+        return bytes_concat(acc)
+    else:
+        return xac_warn_rep(ch, al_wrap((n - 1)), cons(ch, acc))
+
+# Format located warnings for stderr in rich caret format or plain single-line format.
+def xac_warn_format_text(file: str, src: str, ws: list[list[Any]], plain: bool, acc: XacStrList) -> str:
+    if (ws is None):
+        return bytes_concat(reverse(acc))
+    else:
+        w = head(ws)
+        kind = al_at(w, 0)
+        sym_2 = al_at(w, 1)
+        msg = al_at(w, 2)
+        ln = al_at(w, 3)
+        col = al_at(w, 4)
+        lstr = str(ln)
+        cstr = str(col)
+        txt = (
+            (file + ":" + lstr + ":" + cstr + ": warning[" + kind + "]: " + msg + "\n")
+            if al_truthy(plain)
+            else (
+                lambda lt:
+                    (
+                        lambda c0:
+                            (
+                                lambda c1:
+                                    (
+                                        lambda nl_in_sym:
+                                            (
+                                                lambda w0:
+                                                    (
+                                                        lambda wlen:
+                                                            (
+                                                                lambda w1:
+                                                                    ("warning[" + kind + "]: " + msg + "\n" + "  --> " + file + ":" + lstr + ":" + cstr + "\n" + "  " + lstr + " | " + lt + "\n" + "  " + xac_warn_rep(" ", al_len(lstr), None) + " | " + xac_warn_rep(" ", c1, None) + xac_warn_rep("^", w1, None) + "\n")
+                                                            )((64 if (wlen > 64) else wlen))
+                                                    )((w0 if (w0 > 0) else 1))
+                                            )((al_wrap((nl_in_sym + 1)) if (nl_in_sym >= 0) else al_len(sym_2)))
+                                    )(string_find(sym_2, "\n", 0))
+                            )((al_len(lt) if (c0 > al_len(lt)) else c0))
+                    )((al_wrap((col - 1)) if (col > 0) else 0))
+            )(xac_warn_line_at(src, 0, al_len(src), 1, ln))
+        )
+        return xac_warn_format_text(file, src, tail(ws), plain, cons(txt, acc))
+
+# Serialize located warnings as a JSON array string `[{...},...]`.
+def xac_warn_json_array(file: str, ws: list[list[Any]], acc: XacStrList) -> str:
+    if (ws is None):
+        return ("[" + bytes_concat(reverse(acc)) + "]")
+    else:
+        w = head(ws)
+        item = bytes_concat(
+            [
+                ("" if (acc is None) else ","),
+                "{\"kind\":",
+                xac_json_str(al_at(w, 0)),
+                ",\"message\":",
+                xac_json_str(al_at(w, 2)),
+                ",\"file\":",
+                xac_json_str(file),
+                ",\"line\":",
+                str(al_at(w, 3)),
+                ",\"col\":",
+                str(al_at(w, 4)),
+                ",\"symbol\":",
+                xac_json_str(al_at(w, 1)),
+                "}"
+            ]
+        )
+        return xac_warn_json_array(file, tail(ws), cons(item, acc))
 

@@ -798,7 +798,7 @@ fun xaObjCoffQsRoutinesIr(): Any? {
 // Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
 // and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
 fun xaObjCoffInitProgramIrQs(cmod: Any?, topFn: Any?, tcR15P: Any?): Any? {
-    val qmod0 = xaCmodUpd(cmod, _code, null, _cold, null)
+    val qmod0 = Pair(null, Pair(null, cmod.second.second))
     val sq = if (xaCmodSandboxP(qmod0) != null) null else xaQsStaticQuos(reverse(xaCmodXcmquos(qmod0)), null)
     if (sq == null) {
         val ipr = xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P)

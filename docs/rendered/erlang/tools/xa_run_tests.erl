@@ -3817,56 +3817,74 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
             xrt_aln_script(Repo, "tests/compiler/p4_modcache_macho_test.aln", nil),
             EnvS
         ])
-    ),
-    xrt_mk_job(
-        'temp-cmd',
-        "p5-diag-macro-link",
-        "",
-        al_vec([
-            Repo,
-            NeedCd,
-            "p5t4",
-            xrt_aln_script(Repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
-            EnvS
-        ])
-    ),
-    xrt_mk_job(
-        'temp-cmd',
-        "o2-licm-loopsroa-soundness",
-        "",
-        al_vec([
-            Repo,
-            NeedCd,
-            "o2licmsroa",
-            xrt_aln_script(Repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
-            EnvS
-        ])
-    ),
-    xrt_mk_job(
-        'temp-cmd',
-        "o2-gvn-shl3-gcd-opt",
-        "",
-        al_vec([
-            Repo,
-            NeedCd,
-            "o2gvnshl3",
-            xrt_aln_script(Repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nil),
-            EnvS
-        ])
-    ),
-    xrt_mk_job(
-        'temp-cmd',
-        "x64-uarch-codegen",
-        "",
-        al_vec([
-            Repo,
-            NeedCd,
-            "x64uarch",
-            xrt_aln_script(Repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
-            EnvS
-        ])
     )
-]).
+]),
+    def_(
+        'xrt-wave1-core-tail-jobs',
+        Repo(NeedCd, EnvS),
+        [
+            xrt_mk_job(
+                'temp-cmd',
+                "p5-diag-macro-link",
+                "",
+                al_vec([
+                    Repo,
+                    NeedCd,
+                    "p5t4",
+                    xrt_aln_script(Repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
+                    EnvS
+                ])
+            ),
+            xrt_mk_job(
+                'temp-cmd',
+                "p6-warn-zero-waiver-xao-dbg",
+                "",
+                al_vec([
+                    Repo,
+                    NeedCd,
+                    "p6t4",
+                    xrt_aln_script(Repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nil),
+                    EnvS
+                ])
+            ),
+            xrt_mk_job(
+                'temp-cmd',
+                "o2-licm-loopsroa-soundness",
+                "",
+                al_vec([
+                    Repo,
+                    NeedCd,
+                    "o2licmsroa",
+                    xrt_aln_script(Repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
+                    EnvS
+                ])
+            ),
+            xrt_mk_job(
+                'temp-cmd',
+                "o2-gvn-shl3-gcd-opt",
+                "",
+                al_vec([
+                    Repo,
+                    NeedCd,
+                    "o2gvnshl3",
+                    xrt_aln_script(Repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nil),
+                    EnvS
+                ])
+            ),
+            xrt_mk_job(
+                'temp-cmd',
+                "x64-uarch-codegen",
+                "",
+                al_vec([
+                    Repo,
+                    NeedCd,
+                    "x64uarch",
+                    xrt_aln_script(Repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
+                    EnvS
+                ])
+            )
+        ]
+    ).
 
 %% Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 %% deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
@@ -4006,7 +4024,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
     EnvS = [al_cons("PATH", ScriptPath)],
     EnvM5b = [al_cons("PATH", ScriptPath), al_cons("FULL_A64_COMPILER", maps:get("full-a64", Cfg, nil))],
     FmtFiles = xrt_fmt_check_files(Repo),
-    (xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ++ (xrt_lib_cmd_jobs(Repo, EnvS, Wd, xa_run_tests_lib:xrt_wave1_lib_jobs(), nil) ++ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, FmtFiles))).
+    (xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ++ (xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ++ (xrt_lib_cmd_jobs(Repo, EnvS, Wd, xa_run_tests_lib:xrt_wave1_lib_jobs(), nil) ++ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, FmtFiles)))).
 
 %% Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 % !caps: !fs-ro

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 202 fns, 0 structs | 84 effectful]
+% [Alien pure view (erlang) | 204 fns, 0 structs | 85 effectful]
 % effects: sys-exec=15
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
@@ -52,6 +52,11 @@ xac_emit_build_ok_sized(Opts, BinPath, Backend, Err, T0, KnownSz) ->
                 true -> (",\"target\":" ++ xac_json_str(maps:get("target", Opts, nil)));
                 false -> ""
             end,
+            Wjson = maps:get("warn-json", Opts, nil),
+            WarnFld = case is_list(Wjson) of
+                true -> (",\"warnings\":" ++ Wjson);
+                false -> ""
+            end,
             print(
                 bytes_concat(
                     [
@@ -62,6 +67,7 @@ xac_emit_build_ok_sized(Opts, BinPath, Backend, Err, T0, KnownSz) ->
                         ",\"backend\":",
                         xac_json_str(Backend),
                         TgtJson,
+                        WarnFld,
                         ",\"ms\":",
                         Ms,
                         "}"
@@ -883,6 +889,15 @@ xac_emit_build_fail(Opts, Out, Err, Rc, Fallback, T0) ->
             Nrc
     end.
 
+%% Push repeatable `--debug-prefix-map <val>` flags onto a reversed argv list.
+% local
+% -spec xac_push_debug_prefix_maps(xac_strlist(), xac_strlist()) -> xac_strlist().
+xac_push_debug_prefix_maps(Maps, Rev) ->
+    case (Maps =:= nil orelse Maps =:= []) of
+        true -> Rev;
+        false -> xac_push_debug_prefix_maps(al_cdr(Maps), [al_car(Maps) | al_cons("--debug-prefix-map", Rev)])
+    end.
+
 %% Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
 % !caps: (!io !fs !exec !try)
 % -spec xac_build_xao(xac_opts(), string(), string(), string(), integer(), boolean()) -> integer().
@@ -988,10 +1003,13 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         true -> R8;
                                         false -> al_cons(LseF, R8)
                                     end,
-                                    Cmd = lists:reverse(case (DpF =:= nil orelse DpF =:= []) of
-                                    true -> R9;
-                                    false -> al_cons(DpF, R9)
-                                end),
+                                    R9b = case (DpF =:= nil orelse DpF =:= []) of
+                                        true -> R9;
+                                        false -> al_cons(DpF, R9)
+                                    end,
+                                    R10 = xac_push_opt_flag(R9b, "-g", maps:get("debug-info", Opts, nil)),
+                                    R11 = xac_push_debug_prefix_maps(lists:reverse(maps:get("debug-prefix-map-rev", Opts, nil)), R10),
+                                    Cmd = lists:reverse(R11),
                                     Ex = sys_exec(Cmd, ""),
                                     Rc = al_nth(0, Ex),
                                     Out = al_nth(1, Ex),
@@ -1174,8 +1192,10 @@ end ++ " on Apple targets requires a macOS host with Apple clang and dsymutil (o
     true -> "--link-shared";
     false -> "--link-exe"
 end ++ " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
-                            false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
-                                true -> "-g is not supported with --xao-cache or --auto-xao yet";
+                            false -> case ((al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) andalso
+                                al_truthy(xac_non_x64_target_p(Opts)) andalso
+                                (not al_truthy(xac_a64_target_p(Opts)))) of
+                                true -> "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)";
                                 false -> nil
                             end
                         end
@@ -4863,6 +4883,49 @@ xac_validate_obj_outputs(Opts, Compiler) ->
         end
     end.
 
+%% Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output and failing under `-Werror`.
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xac_run_static_warnings(xac_opts(), string(), integer()) -> xac_result(any()).
+xac_run_static_warnings(Opts, FileP, T0) ->
+    Mask = al_map_get_or(Opts, "warn-mask", 0),
+    case (Mask =:= 0) of
+        true -> al_cons(true, Opts);
+        false ->
+            Rd = al_try(fun() -> read_file(FileP) end),
+            Src = case ((al_at(Rd, 0) =:= ok) andalso is_list(al_at(Rd, 1))) of
+                true -> al_at(Rd, 1);
+                false -> ""
+            end,
+            Ws = xac_warn_analyze_src(Src, Mask),
+            Wjson = xac_warn_json_array(FileP, Ws, nil),
+            case (Ws =:= nil orelse Ws =:= []) of
+                true -> al_cons(true, case al_truthy(maps:get("json", Opts, nil)) of
+    true -> al_put(Opts, "warn-json", "[]");
+    false -> Opts
+end);
+                false -> case al_truthy(maps:get("warn-error", Opts, nil)) of
+                    true -> case al_truthy(maps:get("json", Opts, nil)) of
+                        true ->
+                            Ms = xac_format_ms((sys_time_ns() - T0)),
+                            print(("{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" ++ Wjson ++ ",\"ms\":" ++ Ms ++ "}"));
+                        false ->
+                            xac_write_stderr(xac_warn_format_text(FileP, Src, Ws, xac_diag_plain_p(Opts), nil)),
+                            xac_write_stderr("xa_cli: error: warnings treated as errors (-Werror)\n")
+                    end,
+                    al_cons(nil, 1);
+                    false -> case (not al_truthy(maps:get("json", Opts, nil))) of
+                        true -> xac_write_stderr(xac_warn_format_text(FileP, Src, Ws, xac_diag_plain_p(Opts), nil));
+                        false -> nil
+                    end,
+                    al_cons(true, case al_truthy(maps:get("json", Opts, nil)) of
+    true -> al_put(Opts, "warn-json", Wjson);
+    false -> Opts
+end)
+                end
+            end
+    end.
+
 %% Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 % local
 % !caps: (!io !fs !net !exec !try)
@@ -4928,7 +4991,11 @@ xac_do_compile_st(Opts, SelfDir, T0, CachedFileSt) ->
                                                         false -> case al_truthy(xac_build_output_alias_with_st_p(Opts, Binary, Compiler, CompSt, FileSt)) of
                                                             true -> xac_err_opts(Opts, "compile", "output aliases a compiler input", 1, T0);
                                                             false -> case al_truthy(FileP) of
-                                                                true -> xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, true);
+                                                                true -> Wr = xac_run_static_warnings(Opts, FileP, T0),
+                                                                case al_truthy(al_car(Wr)) of
+                                                                    true -> xac_do_compile_file_ex(al_cdr(Wr), FileP, Compiler, SelfDir, T0, true);
+                                                                    false -> al_cdr(Wr)
+                                                                end;
                                                                 false -> xac_do_compile_with(Opts, Compiler, SelfDir, T0)
                                                             end
                                                         end
