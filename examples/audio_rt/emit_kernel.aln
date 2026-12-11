@@ -122,13 +122,17 @@
 (def- map-car ((xs (list (pair str str))) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (map-car (cdr xs) (cons (car (car xs)) acc))))
 
-;; Verify no destination path in `pairs` is a symlink before committing renames.
+;; Verify every destination path in `pairs` is neither a symlink nor an existing non-regular entry (e.g. directory).
 (def- check-dests-safe ((pairs (list (pair str str)))) -> bool (!fs-ro !try)
   (if (null pairs)
     t
     (let* ((dp (cdr (car pairs)))
-           (sr (xa-try (lambda () -> bool (sh/symlink-p dp)))))
-      (if (or (not (eq (at sr 0) 'ok)) (at sr 1))
+           (sr (xa-try (lambda () -> bool (sh/symlink-p dp))))
+           (er (xa-try (lambda () -> bool (sh/exists-p dp))))
+           (fr (xa-try (lambda () -> bool (sh/file-p dp)))))
+      (if (or (not (eq (at sr 0) 'ok)) (at sr 1)
+              (not (eq (at er 0) 'ok))
+              (and (at er 1) (or (not (eq (at fr 0) 'ok)) (not (at fr 1)))))
         nil
         (check-dests-safe (cdr pairs))))))
 
@@ -158,7 +162,7 @@
            (if (or (not (path-no-symlinks dir)) (not (check-dests-safe pairs)))
              (progn
                (cleanup-staged (map-car pairs nil))
-               (print-err (cat "emit_kernel: refused symlink target in output directory: " out-dir))
+               (print-err (cat "emit_kernel: refused symlink or non-regular target in output directory: " out-dir))
                1)
              (match (commit-staged pairs)
                ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 1))
@@ -246,7 +250,7 @@
         (print (cat "  manifest:    " (sh/path-join dir (cat stem ".x64.manifest.json"))))
         0))))
 
-;; Parse named flags (`--kernel`, `--target`, `--out` / `--out-dir`), rejecting unknown/duplicate/dangling flags.
+;; Parse named flags (`--kernel`, `--target`, `--out` / `--out-dir`), rejecting unknown/duplicate/empty/dangling flags.
 (def- parse-named ((args (list str)) (kn str) (od str) (tg str)) -> (res/Result CliReq str)
   (if (null args)
     (cond
@@ -260,16 +264,19 @@
          (cond
            ((null rest) (res/Err "dangling --kernel flag"))
            ((not (equal kn "")) (res/Err "duplicate --kernel flag"))
+           ((equal (car rest) "") (res/Err "--kernel cannot be empty"))
            (t (parse-named (cdr rest) (car rest) od tg))))
         ((or (equal fl "--out") (equal fl "--out-dir"))
          (cond
            ((null rest) (res/Err (cat "dangling " fl " flag")))
            ((not (equal od "")) (res/Err "duplicate --out/--out-dir flag"))
+           ((equal (car rest) "") (res/Err (cat fl " cannot be empty")))
            (t (parse-named (cdr rest) kn (car rest) tg))))
         ((equal fl "--target")
          (cond
            ((null rest) (res/Err "dangling --target flag"))
            ((not (equal tg "")) (res/Err "duplicate --target flag"))
+           ((equal (car rest) "") (res/Err "--target cannot be empty"))
            (t (parse-named (cdr rest) kn od (car rest)))))
         (t (res/Err (cat "unknown or unexpected argument: " fl)))))))
 
