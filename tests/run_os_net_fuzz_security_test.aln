@@ -479,6 +479,186 @@
                   "Fuzz/TabTicket: single-use delivery blocks replay, cross-slot poll denied & drain expiry fires" ok)))
     ok))
 
+;; ---------------------------------------------------------------------------
+;; 5. R419 Adversarial Security & Memory-Safety Hardening Regressions
+;; ---------------------------------------------------------------------------
+
+;; Encode a list of QUIC frames into a single decrypted packet payload.
+(def- encode-quic-frames ((fs (list qv1/QuicFrame)) (sb !strbuf)) -> str
+  (if (null fs)
+    (strbuf-to-str sb)
+    (encode-quic-frames (cdr fs) (strbuf-push-str! sb (res/ok-val (qv1/os-net-quic-encode-frame (car fs)))))))
+
+;; Verify R419-1..4: QUIC bridging collapse, RFC 9000 §2.2 conflict rejection, post-CLOSE resurrection
+;; block, negative decode offset, STOP_SENDING stream-type check, RESET_STREAM cleanup & uni-ID bound.
+(def- test-r419-quic-reasm-and-fsm ((ok bool)) -> bool (!io)
+  (let* ((port (make-quic-port))
+         ;; R419-1a: 40 disjoint 1-byte OOO segments at 10,12,...,88 collapsed by one [8,92) bridge.
+         (c0 (make-est-quic-conn port))
+         (c40 (res/ok-val (feed-ooo-gaps c0 port 0 40)))
+         (bridge (repeat-byte 120 84 (strbuf-new 84)))
+         (r-br (qv1/os-net-quic-apply-frame c40 port (qa/QUIC-SPACE-1RTT)
+                                            (qv1/QFrmStream 0 8 nil bridge) 60))
+         (c-br (res/ok-val r-br))
+         (ooo-br (qv1/quicstreamstate-rx-ooo (get (qv1/quicconn-streams c-br) 0)))
+         (c-dr (res/ok-val (qv1/os-net-quic-apply-frame c-br port (qa/QUIC-SPACE-1RTT)
+                                                        (qv1/QFrmStream 0 0 nil "01234567") 61)))
+         (st-dr (get (qv1/quicconn-streams c-dr) 0))
+         ;; R419-1b: conflicting overlapping bytes at same offset rejected (all 4 overlap cases).
+         (s0 (res/ok-val (reasm/os-net-quic-reasm-step 0 0 nil 10 "ABCD" 1024)))
+         (ooo0 (reasm/quicreasmstep-ooo s0))
+         (e-sub1 (reasm/os-net-quic-reasm-step 0 14 ooo0 8 "XXABZDYY" 1024))
+         (e-sub2 (reasm/os-net-quic-reasm-step 0 14 ooo0 11 "Z" 1024))
+         (e-ovl (reasm/os-net-quic-reasm-step 0 14 ooo0 8 "XXAZ" 1024))
+         (e-ovr (reasm/os-net-quic-reasm-step 0 14 ooo0 12 "ZDYY" 1024))
+         (e-cap (reasm/os-net-quic-reasm-step 200 200 nil 0 "a" 100))
+         (pto0 (reasm/os-net-quic-compute-pto-from-rtt 10 5 0 0))
+         (ok (chk (and (res/ok-p r-br) (fx= (length ooo-br) 1)
+                       (equal (qv1/quicstreamstate-rx-buf st-dr) (cat "01234567" bridge))
+                       (null (qv1/quicstreamstate-rx-ooo st-dr))
+                       (res/err-p e-sub1) (res/err-p e-sub2) (res/err-p e-ovl) (res/err-p e-ovr)
+                       (res/err-p e-cap) (fx= pto0 1))
+                  "R419-1: QUIC reasm collapses bridged gaps, rejects conflicting overlaps & guards caps" ok))
+         ;; R419-2: CONNECTION_CLOSE followed by CRYPTO + PATH_CHALLENGE in one packet cannot resurrect
+         ;; or queue PATH_RESPONSE; direct apply-frame / apply-tls-step on CLOSED fails ERR_STATE.
+         (cc-pl (encode-quic-frames
+                  (list (qv1/QFrmConnClose nil 0 0 "bye")
+                        (qv1/QFrmCrypto 0 "RESURRECT")
+                        (qv1/QFrmPathChallenge "12345678"))
+                  (strbuf-new 64)))
+         (c-cl (res/ok-val (qv1/os-net-quic-on-datagram
+                             (make-est-quic-conn port) port "93.184.216.34" 443
+                             (qa/QUIC-SPACE-1RTT) 0 1 16 "H" cc-pl "RAW" 70)))
+         (e-post-frm (qv1/os-net-quic-apply-frame c-cl port (qa/QUIC-SPACE-1RTT) (qv1/QFrmPing) 71))
+         (st-tls (qv1/make-quictlsstep "" "" t t t "h3" "" "ALN3DCID" "" 262144 262144 8 8
+                                       "0123456789abcdef"
+                                       (qv1/make-quictlsfacts 772 1 1 1 1 "h3" 0 1)))
+         (e-post-tls (qv1/os-net-quic-apply-tls-step c-cl (qv1/quicconn-crypto c-cl) st-tls))
+         ;; R419-3: negative decode offset, invalid sp-id, and invalid STOP_SENDING stream types rejected.
+         (e-neg-dec (qv1/os-net-quic-decode-frame "abc" -1))
+         (e-bad-sp (qv1/os-net-quic-apply-frame c0 port 99 (qv1/QFrmPing) 72))
+         (e-ss-suni (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT) (qv1/QFrmStopSending 3 0) 72))
+         (e-ss-sbid (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT) (qv1/QFrmStopSending 1 0) 72))
+         (e-ss-unop (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT) (qv1/QFrmStopSending 4 0) 72))
+         (r-ss-ok (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT) (qv1/QFrmStopSending 0 0) 72))
+         ;; R419-4: server-uni stream-ID index bound (sid >> 2 >= 7 rejected) & RESET_STREAM clears rx-buf.
+         (e-huge-st (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT)
+                                                 (qv1/QFrmStream 4000003 0 nil "x") 73))
+         (e-huge-rs (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT)
+                                                 (qv1/QFrmResetStream 4000003 0 10) 73))
+         (c-buf (res/ok-val (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT)
+                                                         (qv1/QFrmStream 0 0 nil "buffered") 74)))
+         (c-rst (res/ok-val (qv1/os-net-quic-apply-frame c-buf port (qa/QUIC-SPACE-1RTT)
+                                                         (qv1/QFrmResetStream 0 0 8) 75)))
+         (st-rst (get (qv1/quicconn-streams c-rst) 0))
+         (ok (chk (and (fx= (qv1/quicconn-state c-cl) (qa/QUIC-STATE-CLOSED))
+                       (null (qv1/quicconn-pending-tx c-cl))
+                       (res/err-p e-post-frm) (res/err-p e-post-tls)
+                       (res/err-p e-neg-dec) (res/err-p e-bad-sp)
+                       (res/err-p e-ss-suni) (res/err-p e-ss-sbid) (res/err-p e-ss-unop)
+                       (res/ok-p r-ss-ok)
+                       (res/err-p e-huge-st) (res/err-p e-huge-rs)
+                       (equal (qv1/quicstreamstate-rx-buf st-rst) ""))
+                  "R419-2..4: QUIC post-CLOSE block, negative decode off, STOP_SENDING & uni-ID/reset bounds" ok)))
+    ok))
+
+;; Verify R419-6 (DoT rx-buf cap) & R419-7 (SYN-cookie epoch saturation, clock jump, u32 peer-isn wrap,
+;; peer-port/ip checks, and failed adopt non-pollution of consumed-cookies ledger).
+(def- test-r419-tcp-cookie-and-dot ((ok bool)) -> bool (!io)
+  (let* (;; R419-6: DoT dot-feed rejects oversized > 16,392 B accumulation fail-closed.
+         (dot0 (dsec/os-net-dns-sec-dot-new 1 1 1 1 1))
+         (huge (repeat-byte 65 16393 (strbuf-new 16393)))
+         (r-dot-big (dsec/os-net-dns-sec-dot-feed dot0 huge 1 1 nil))
+         (dot-closed (match r-dot-big ((res/Err pr) (dsec/dotconnstate-closed (car pr))) (_ nil)))
+         ;; R419-7a: TCP server SYN-cookie u32 peer-isn wraparound (0xFFFFFFFF & unmasked 2^32 + 42).
+         (tbl0 (srv/os-net-tcp-srv-table-new 4 64))
+         (la (srv/make-srvlistenauth
+               1 1 1 1 11 11 1 1 1 1 1 1 1000 6000000 0 0
+               1 4 0 8 3 16 0 8080 8090 4 16 8080 1 1 1 3 1 0))
+         (tbl1 (res/ok-val (srv/os-net-tcp-srv-listen-open
+                             tbl0 la 1 1 10 1 1 4 "10.0.0.1" 8080 1 1 1500
+                             t (make-test-cookie-port) 16 8 8 1000)))
+         (live (srv/make-srvliveauth 1 1 1 1 0))
+         (aa (srv/make-srvacceptauth
+               1 1 1 1 11 11 1 1 1 1 1 1 1000 6000000 0 0
+               1 12 0 8 3 1 1 1 8 3 1 1 1))
+         (so-w (srv/os-net-tcp-srv-on-syn tbl1 1 live "10.0.0.2" 30001 4294967295 0 1460 1 1 1000))
+         (tag-w (match (car (srv/tcpsrvstepout-cmds so-w))
+                  ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ s _ _ _ _ _) s) (_ 0)))
+         (ao-w (srv/os-net-tcp-srv-on-ack (srv/tcpsrvstepout-table so-w) 1 aa "10.0.0.2" 30001
+                                          0 (ta/os-net-tcp-u32 (fx+ tag-w 1)) 1 1 1001))
+         ;; Unmasked peer-isn = 2^32 + 42 must match u32(42) on ACK (seg-seq = 43).
+         (so-u (srv/os-net-tcp-srv-on-syn tbl1 1 live "10.0.0.2" 30002 4294967338 0 1460 1 1 1002))
+         (tag-u (match (car (srv/tcpsrvstepout-cmds so-u))
+                  ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ s _ _ _ _ _) s) (_ 0)))
+         (ao-u (srv/os-net-tcp-srv-on-ack (srv/tcpsrvstepout-table so-u) 1 aa "10.0.0.2" 30002
+                                          43 (ta/os-net-tcp-u32 (fx+ tag-u 1)) 1 1 1003))
+         ;; R419-7b: backwards clock jump (now-ms < last-cookie-rotate-ms) invalidates stale cookies.
+         (ao-back (srv/os-net-tcp-srv-on-ack (srv/tcpsrvstepout-table so-w) 1 aa "10.0.0.2" 30001
+                                             0 (ta/os-net-tcp-u32 (fx+ tag-w 1)) 1 1 500))
+         ;; R419-7c: invalid peer-port / empty peer-ip rejected with ERR_ARG in on-syn, on-ack & adopt.
+         (e-ack-p0 (srv/os-net-tcp-srv-on-ack tbl1 1 aa "10.0.0.2" 0 1 2 1 1 1004))
+         (e-ack-ip (srv/os-net-tcp-srv-on-ack tbl1 1 aa "" 30001 1 2 1 1 1004))
+         (e-ad-p0 (srv/os-net-tcp-srv-adopt tbl1 1 "10.0.0.2" 0 1 2 1460 1 1 1004))
+         ;; R419-7d: cookie epoch saturation at ACC_MAX_ID closes listener fail-closed instead of overflowing.
+         (lsn1 (get (srv/tcpsrvtable-listeners tbl1) 1))
+         (lsn-sat (srv/make-tcplistener
+                    (srv/tcplistener-listen-id lsn1) (srv/tcplistener-listen-gen lsn1)
+                    (srv/tcplistener-slot-id lsn1) (srv/tcplistener-slot-epoch lsn1)
+                    (srv/tcplistener-owner-dom lsn1) (srv/tcplistener-family lsn1)
+                    (srv/tcplistener-family-mask lsn1) (srv/tcplistener-bind-ip lsn1)
+                    (srv/tcplistener-bind-port lsn1) (srv/tcplistener-bind-zone lsn1)
+                    (srv/tcplistener-ifc-id lsn1) (srv/tcplistener-ifc-epoch lsn1)
+                    (srv/tcplistener-eff-mtu lsn1) (srv/tcplistener-open lsn1)
+                    (srv/tcplistener-require-syn-cookie lsn1) (srv/tcplistener-cookie-port lsn1)
+                    4503599627370495 (srv/tcplistener-prev-cookie-epoch lsn1)
+                    (srv/tcplistener-max-syn-backlog lsn1) (srv/tcplistener-max-accept-queue lsn1)
+                    (srv/tcplistener-max-conns lsn1) (srv/tcplistener-active-conns-count lsn1)
+                    (srv/tcplistener-reserved-conns lsn1) (srv/tcplistener-syn-backlog lsn1)
+                    (srv/tcplistener-accept-queue lsn1) (srv/tcplistener-consumed-cookies lsn1)
+                    (srv/tcplistener-syn-rate lsn1) (srv/tcplistener-cookie-ack-rate lsn1)
+                    (srv/tcplistener-ctrl-rate lsn1) (srv/tcplistener-next-child-id lsn1)
+                    (srv/tcplistener-last-cookie-rotate-ms lsn1)))
+         (tbl-sat (srv/make-tcpsrvtable
+                    (put (srv/tcpsrvtable-listeners tbl1) 1 lsn-sat)
+                    (srv/tcpsrvtable-active-conns tbl1) (srv/tcpsrvtable-tw-table tbl1)
+                    (srv/tcpsrvtable-next-tcp-id tbl1) (srv/tcpsrvtable-next-tcp-gen tbl1)
+                    (srv/tcpsrvtable-active-count tbl1) (srv/tcpsrvtable-max-listeners tbl1)
+                    (srv/tcpsrvtable-max-conns-total tbl1) (srv/tcpsrvtable-total-reserved-conns tbl1)
+                    (srv/tcpsrvtable-conn-listeners tbl1)))
+         (tbl-sat-rot (srv/os-net-tcp-srv-rotate-cookie-secret tbl-sat 1))
+         (lsn-after-sat (get (srv/tcpsrvtable-listeners tbl-sat-rot) 1))
+         ;; R419-7e: failed adopt on full tw-table returns ERR_QUOTA without polluting consumed-cookies.
+         (tbl-tw0 (srv/os-net-tcp-srv-table-new 4 1))
+         (tbl-tw1 (res/ok-val (srv/os-net-tcp-srv-listen-open
+                                tbl-tw0 la 1 1 10 1 1 4 "10.0.0.1" 8080 1 1 1500
+                                t (make-test-cookie-port) 16 8 8 1000)))
+         (s-tw1 (srv/os-net-tcp-srv-on-syn tbl-tw1 1 live "10.0.0.2" 31001 100 0 1460 1 1 1000))
+         (t-tw1 (match (car (srv/tcpsrvstepout-cmds s-tw1))
+                  ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ s _ _ _ _ _) s) (_ 0)))
+         (a-tw1 (srv/os-net-tcp-srv-on-ack (srv/tcpsrvstepout-table s-tw1) 1 aa "10.0.0.2" 31001
+                                           101 (ta/os-net-tcp-u32 (fx+ t-tw1 1)) 1 1 1001))
+         (s-tw2 (srv/os-net-tcp-srv-on-syn (srv/tcpsrvstepout-table a-tw1) 1 live "10.0.0.2" 31002 200 0 1460 1 1 1002))
+         (t-tw2 (match (car (srv/tcpsrvstepout-cmds s-tw2))
+                  ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ s _ _ _ _ _) s) (_ 0)))
+         (a-tw2 (srv/os-net-tcp-srv-on-ack (srv/tcpsrvstepout-table s-tw2) 1 aa "10.0.0.2" 31002
+                                           201 (ta/os-net-tcp-u32 (fx+ t-tw2 1)) 1 1 1003))
+         (cc-tw2 (srv/tcplistener-consumed-cookies (get (srv/tcpsrvtable-listeners (srv/tcpsrvstepout-table a-tw2)) 1))))
+    (chk (and (res/err-p r-dot-big) dot-closed
+              (equal (srv/tcpsrvstepout-err-code ao-w) "")
+              (equal (srv/tcpsrvstepout-err-code ao-u) "")
+              (equal (srv/tcpsrvstepout-err-code ao-back) "ERR_PERM")
+              (equal (srv/tcpsrvstepout-err-code e-ack-p0) "ERR_ARG")
+              (equal (srv/tcpsrvstepout-err-code e-ack-ip) "ERR_ARG")
+              (res/err-p e-ad-p0)
+              (not (srv/tcplistener-open lsn-after-sat))
+              (fx= (srv/tcplistener-cur-cookie-epoch lsn-after-sat) 4503599627370495)
+              (fx= (srv/tcplistener-prev-cookie-epoch lsn-after-sat) 0)
+              (equal (srv/tcpsrvstepout-err-code a-tw2) "ERR_QUOTA")
+              (fx= (length cc-tw2) 1))
+         "R419-6/7: DoT buffer cap, TCP u32 peer-isn wrap, clock-jump invalidation, epoch saturation & TW ledger safety"
+         ok)))
+
 ;; Entrypoint running all Track M1 adversarial security & fuzz checks.
 (def xa-cli-main () -> i64 (!io)
   (let* ((ok t)
@@ -486,7 +666,9 @@
          (ok (test-s2-s3-s4-quic ok))
          (ok (test-quic-reasm-dos-and-overflow ok))
          (ok (test-s5-tcp-srv-cookie-rotation ok))
-         (ok (test-adversarial-fuzz ok)))
+         (ok (test-adversarial-fuzz ok))
+         (ok (test-r419-quic-reasm-and-fsm ok))
+         (ok (test-r419-tcp-cookie-and-dot ok)))
     (if ok
       (progn (print "[PASS] run_os_net_fuzz_security_test: S1-S5 & adversarial fuzz checks passed") 0)
       1)))
