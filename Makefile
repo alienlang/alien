@@ -1653,12 +1653,14 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_os_net_e2e_interop_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_fuzz_security_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln; \
-	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
+	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check; \
+	build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check
 
 # Run the AlienOS Networking v3 apples-to-apples comparative benchmark suite (Suites 1..4, results.json & 4 SVGs).
 bench-aliennet: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib bench/os_net/run_bench.aln
+	build/alien-run --lib-dir lib bench/os_net/run_bench.aln; \
+	build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
 # lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
