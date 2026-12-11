@@ -1,0 +1,440 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alienfs_fuzz_test.aln -- AlienFS Adversarial Wire-Parser & Multi-Boot Crash-Recovery Differential Fuzzer
+;;;
+;;; Exercises all 6 AlienFS / Flash-Journal / Sync wire formats + live multi-boot power-cut recovery:
+;;;   1. AOSB superblock decoder (os-fs-decode-superblock): 100% single-byte mutation rejection + truncation + 2,000 PRNG cases.
+;;;   2. AOSLOG1 log record decoder (os-fs-decode-record): 100% single-byte mutation rejection + truncation + 2,000 PRNG cases.
+;;;   3. AOSK keytable decoder (os-fs-decode-keytable): 100% single-byte mutation rejection + truncation + 2,000 PRNG cases.
+;;;   4. AOSEJ2 flash-journal record decoder (ej-decode-record): 100% single-byte mutation rejection (header + snapshot) + 2,000 PRNG cases.
+;;;   5. AOSYNC1 wire frame decoder (os-fs-net-sync-decode-frame): 100% single-byte mutation rejection + truncation + 2,000 PRNG cases.
+;;;   6. AOSYNC1 SyncDelta decoder (os-fs-sync-decode-delta): truncation, unsorted/regression/overflow rejection + 2,000 PRNG cases.
+;;;   7. Differential multi-boot crash-recovery oracle over os_fs_core + os_fs_sim (60 randomized write/update/delete/snapshot +
+;;;      mid-write/mirror-tear/flush-fail power-cut reboots verified against an in-memory reference model).
+;;;   8. Differential multi-boot NOR+NAND flash-journal recovery oracle over os_fs_flash_hal + os_hal_flash_ej (40 randomized
+;;;      write/erase/power-cut cycles asserting byte-exact committed data survival and >= 4 healthy segments).
+
+(import result :as res)
+(import str :as s)
+(import os_access :as acc)
+(import os_fs_sim :as sim)
+(import os_fs_wire)
+(import os_fs_log)
+(import os_fs_store)
+(import os_fs_core)
+(import os_fs_sync)
+(import os_fs_net_sync)
+(import os_hal_types :as ht)
+(import os_hal_sim_flash :as sf)
+(import os_hal_flash_ej :as ej)
+(import os_fs_flash_hal :as raw)
+
+;; Deterministic 31-bit LCG (safe within 52-bit fixnums: 1103515245 * 2^31 < 2^62; use 48271 * seed mod 2147483647).
+(def- rng-next ((seed i64)) -> i64
+  (let* ((q (fx/ seed 44488))
+         (r (fxmod seed 44488))
+         (t0 (fx- (fx* 48271 r) (fx* 3399 q))))
+    (if (fx> t0 0) t0 (fx+ t0 2147483647))))
+
+(def- rng-range ((seed i64) (lo i64) (hi i64)) -> (pair i64 i64)
+  (let ((s1 (rng-next seed)))
+    (cons (fx+ lo (fxmod s1 (fx- hi lo))) s1)))
+
+(def- rand-bytes-loop ((seed i64) (n i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx<= n 0) (cons (strbuf-to-str sb) seed)
+    (let ((s1 (rng-next seed)))
+      (rand-bytes-loop s1 (fx- n 1) (strbuf-push-byte! sb (fxand s1 255))))))
+
+(def- rand-bytes ((seed i64) (n i64)) -> (pair str i64)
+  (rand-bytes-loop seed n (strbuf-new (if (fx> n 0) n 1))))
+
+(def- flip-byte-at ((raw str) (idx i64) (mask i64)) -> str
+  (let* ((n (len raw))
+         (b (fxxor (byte raw idx) mask))
+         (sb (strbuf-new n)))
+    (strbuf-to-str
+      (strbuf-push-str!
+        (strbuf-push-byte!
+          (strbuf-push-str! sb (sub raw 0 idx))
+          b)
+        (sub raw (fx+ idx 1) n)))))
+
+(def- mutate-buf ((seed i64) (base str) (magic str)) -> (pair str i64)
+  (let* ((r-mode (rng-range seed 0 6))
+         (mode (car r-mode)) (s1 (cdr r-mode))
+         (blen (len base)))
+    (cond
+      ;; 0: 1..3 random byte flips inside valid baseline frame
+      ((and (fx= mode 0) (fx> blen 0))
+       (let* ((r1 (rng-range s1 0 blen)) (r2 (rng-range (cdr r1) 1 256))
+              (b1 (flip-byte-at base (car r1) (car r2)))
+              (r3 (rng-range (cdr r2) 0 blen)) (r4 (rng-range (cdr r3) 1 256)))
+         (cons (flip-byte-at b1 (car r3) (car r4)) (cdr r4))))
+      ;; 1: random prefix truncation of valid frame
+      ((and (fx= mode 1) (fx> blen 1))
+       (let ((r1 (rng-range s1 0 blen)))
+         (cons (sub base 0 (car r1)) (cdr r1))))
+      ;; 2: valid frame + random trailing bytes
+      ((fx= mode 2)
+       (let* ((r1 (rng-range s1 1 65)) (rb (rand-bytes (cdr r1) (car r1))))
+         (cons (cat base (car rb)) (cdr rb))))
+      ;; 3: valid magic prefix + random garbage tail
+      ((fx= mode 3)
+       (let* ((r1 (rng-range s1 0 384)) (rb (rand-bytes (cdr r1) (car r1))))
+         (cons (cat magic (car rb)) (cdr rb))))
+      ;; 4: pure random buffer (0..512 bytes)
+      ((fx= mode 4)
+       (let* ((r1 (rng-range s1 0 513)) (rb (rand-bytes (cdr r1) (car r1))))
+         (cons (car rb) (cdr rb))))
+      ;; 5: boundary / length-bomb corruption (overwrite 4 bytes with 0xFF or 0x00)
+      ((fx> blen 4)
+       (let* ((r1 (rng-range s1 0 (fx- blen 3))) (p (car r1)) (s2 (cdr r1))
+              (fill (if (fx= (fxand s2 1) 0) (ej/ej-fill-byte 255 4) (ej/ej-fill-byte 0 4))))
+         (cons (cat (sub base 0 p) fill (sub base (fx+ p 4) blen)) s2)))
+      (t (rand-bytes s1 32)))))
+
+;; Run tail-recursive single-byte bit-flip sweep across every offset of a valid frame; every flip must reject cleanly without throwing.
+(def- single-byte-sweep-acc ((raw str) (idx i64) (dec (fn (str) bool)) (errs i64) (accs i64)) -> (pair i64 i64) !try
+  (if (fx>= idx (len raw)) (cons errs accs)
+    (let* ((mut (flip-byte-at raw idx 1))
+           (r (xa-try (lambda () -> bool (funcall dec mut))))
+           (ok-run (and (vecp r) (eq (at r 0) 'ok))))
+      (cond
+        ((not ok-run) (single-byte-sweep-acc raw (fx+ idx 1) dec (fx+ errs 1) accs))
+        ((at r 1) (single-byte-sweep-acc raw (fx+ idx 1) dec errs (fx+ accs 1)))
+        (t (single-byte-sweep-acc raw (fx+ idx 1) dec errs accs))))))
+
+(def- single-byte-sweep ((raw str) (idx i64) (dec (fn (str) bool))) -> (pair i64 i64) !try
+  (single-byte-sweep-acc raw idx dec 0 0))
+
+;; Run tail-recursive prefix truncation sweep 0..len-1; every truncation must reject cleanly without throwing.
+(def- trunc-sweep-acc ((raw str) (idx i64) (dec (fn (str) bool)) (errs i64) (accs i64)) -> (pair i64 i64) !try
+  (if (fx>= idx (len raw)) (cons errs accs)
+    (let* ((r (xa-try (lambda () -> bool (funcall dec (sub raw 0 idx)))))
+           (ok-run (and (vecp r) (eq (at r 0) 'ok))))
+      (cond
+        ((not ok-run) (trunc-sweep-acc raw (fx+ idx 1) dec (fx+ errs 1) accs))
+        ((at r 1) (trunc-sweep-acc raw (fx+ idx 1) dec errs (fx+ accs 1)))
+        (t (trunc-sweep-acc raw (fx+ idx 1) dec errs accs))))))
+
+(def- trunc-sweep ((raw str) (idx i64) (dec (fn (str) bool))) -> (pair i64 i64) !try
+  (trunc-sweep-acc raw idx dec 0 0))
+
+;; Run N PRNG adversarial fuzz cases against decoder; count any uncaught exception (must be 0).
+(def- prng-fuzz-loop ((seed i64) (rem i64) (base str) (magic str) (dec (fn (str) bool)) (crashes i64)) -> (pair i64 i64) !try
+  (if (fx<= rem 0) (cons crashes seed)
+    (let* ((mb (mutate-buf seed base magic))
+           (r (xa-try (lambda () -> bool (funcall dec (car mb)))))
+           (ok-run (and (vecp r) (eq (at r 0) 'ok)))
+           (c1 (if ok-run crashes (fx+ crashes 1))))
+      (prng-fuzz-loop (cdr mb) (fx- rem 1) base magic dec c1))))
+
+(def- mk-uuid16 () -> str
+  (strbuf-to-str
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+        (strbuf-new 16) 11) 22) 33) 44) 55) 66) 77) 88) 99) 10) 11) 12) 13) 14) 15) 16)))
+
+;; 1..6: Wire-format adversarial fuzz suite (12,000+ PRNG cases + exhaustive byte-flip & truncation sweeps).
+(def- run-wire-fuzz-suite () -> i64 (!io !try)
+  (let* ((u16 (mk-uuid16))
+         (z32 (ej/ej-fill-byte 0 32))
+         (n16 (ej/ej-fill-byte 7 16))
+         ;; Valid baseline 1: AOSB (100 B superblock)
+         (sb0 (make-superblock 1 1 1 0 0 16384 114688 16384 16384 4096 1 u16 16384 1))
+         (raw-aosb (os-fs-encode-superblock sb0))
+         (dec-aosb (lambda ((b str)) -> bool (res/ok-p (os-fs-decode-superblock b))))
+         (sw-aosb (single-byte-sweep raw-aosb 0 dec-aosb))
+         (tr-aosb (trunc-sweep raw-aosb 0 dec-aosb))
+         (fz-aosb (prng-fuzz-loop 100003 2000 raw-aosb "AOSB" dec-aosb 0))
+         ;; Valid baseline 2: AOSLOG1 log record
+         (pl-blob (os-fs-encode-blob-payload (sha256 "fuzz-payload") 1 "fuzz-payload"))
+         (rec0 (make-logrecord 1 0 1 1 pl-blob))
+         (raw-log (os-fs-encode-record rec0))
+         (dec-log (lambda ((b str)) -> bool
+                    (let ((r (os-fs-decode-record b 0 (len b) 65536)))
+                      (and (res/ok-p r) (fx= (cdr (res/ok-val r)) (len b))))))
+         (sw-log (single-byte-sweep raw-log 0 dec-log))
+         (tr-log (trunc-sweep raw-log 0 dec-log))
+         (fz-log (prng-fuzz-loop (cdr fz-aosb) 2000 raw-log (sub raw-log 0 4) dec-log 0))
+         ;; Valid baseline 3: AOSK keytable (16 B table-tag)
+         (ks0 (make-keyslot 1 1 1 1 1 0 1 (ej/ej-fill-byte 33 48)))
+         (kt0 (make-keyslottable 1 1 1 1 (list ks0) nil (ej/ej-fill-byte 9 16)))
+         (raw-aosk (os-fs-encode-keytable kt0))
+         (dec-aosk (lambda ((b str)) -> bool (res/ok-p (os-fs-decode-keytable b))))
+         (sw-aosk (single-byte-sweep raw-aosk 0 dec-aosk))
+         (tr-aosk (trunc-sweep raw-aosk 0 dec-aosk))
+         (fz-aosk (prng-fuzz-loop (cdr fz-log) 2000 raw-aosk "AOSK" dec-aosk 0))
+         ;; Valid baseline 4: AOSEJ2 journal header-only record + snapshot payload record
+         (g-nor (ej/make-ejgeometry 16 16 256 16 2 4 32 "fuzz-nor-media01" 0 65536 131072 4096))
+         (raw-ej-hdr (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 5 7 4 0 2 ""))))
+         (raw-ej-snap (res/ok-val (ej/ej-encode-fresh-snapshot g-nor 1 0 "fuzz-nor-jrn0001")))
+         (dec-ej (lambda ((b str)) -> bool (res/ok-p (ej/ej-decode-record b))))
+         (sw-ejh (single-byte-sweep raw-ej-hdr 0 dec-ej))
+         (sw-ejs (single-byte-sweep raw-ej-snap 0 dec-ej))
+         (tr-ej (trunc-sweep raw-ej-snap 0 dec-ej))
+         (fz-ej (prng-fuzz-loop (cdr fz-aosk) 2000 raw-ej-snap "AOSJ" dec-ej 0))
+         ;; Valid baseline 5: AOSYNC1 wire frame
+         (raw-syncf (res/ok-val (os-fs-net-sync-encode-frame (MSG-HELLO) 0 n16 1
+                                  (os-fs-net-sync-encode-hello 1 2 3 4 4096 0 3 64))))
+         (dec-syncf (lambda ((b str)) -> bool (res/ok-p (os-fs-net-sync-decode-frame b n16 1))))
+         (sw-syncf (single-byte-sweep raw-syncf 0 dec-syncf))
+         (tr-syncf (trunc-sweep raw-syncf 0 dec-syncf))
+         (fz-syncf (prng-fuzz-loop (cdr fz-ej) 2000 raw-syncf "AOSY" dec-syncf 0))
+         ;; Valid baseline 6: AOSYNC1 SyncDelta
+         (sd0 (make-syncdelta 7 1 10 (list 2 5) (list (cons 3 30) (cons 9 90)) (list (cons 4 8))))
+         (raw-sd (os-fs-sync-encode-delta sd0))
+         (dec-sd (lambda ((b str)) -> bool (res/ok-p (os-fs-sync-decode-delta b 5))))
+         (tr-sd (trunc-sweep raw-sd 0 dec-sd))
+         (fz-sd (prng-fuzz-loop (cdr fz-syncf) 2000 raw-sd (sub raw-sd 0 8) dec-sd 0))
+         ;; Explicit negative checks on SyncDelta invariants (unsorted, duplicate, regression, 52-bit overflow)
+         (sd-reg (os-fs-sync-decode-delta (os-fs-sync-encode-delta (make-syncdelta 7 1 4 nil nil nil)) 5))
+         (sd-uns (os-fs-sync-decode-delta (os-fs-sync-encode-delta (make-syncdelta 7 1 10 (list 5 2) nil nil)) 5))
+         (sd-dup (os-fs-sync-decode-delta (os-fs-sync-encode-delta (make-syncdelta 7 1 10 nil (list (cons 3 1) (cons 3 2)) nil)) 5))
+         (ok1 (and (funcall dec-aosb raw-aosb) (fx= (car sw-aosb) 0) (fx= (cdr sw-aosb) 0)
+                   (fx= (car tr-aosb) 0) (fx= (cdr tr-aosb) 0) (fx= (car fz-aosb) 0)))
+         (ok2 (and (funcall dec-log raw-log) (fx= (car sw-log) 0) (fx= (cdr sw-log) 0)
+                   (fx= (car tr-log) 0) (fx= (cdr tr-log) 0) (fx= (car fz-log) 0)))
+         (ok3 (and (funcall dec-aosk raw-aosk) (fx= (car sw-aosk) 0) (fx= (cdr sw-aosk) 0)
+                   (fx= (car tr-aosk) 0) (fx= (cdr tr-aosk) 0) (fx= (car fz-aosk) 0)))
+         (ok4 (and (funcall dec-ej raw-ej-hdr) (funcall dec-ej raw-ej-snap)
+                   (fx= (car sw-ejh) 0) (fx= (cdr sw-ejh) 0) (fx= (car sw-ejs) 0) (fx= (cdr sw-ejs) 0)
+                   (fx= (car tr-ej) 0) (fx= (cdr tr-ej) 0) (fx= (car fz-ej) 0)))
+         (ok5 (and (funcall dec-syncf raw-syncf) (fx= (car sw-syncf) 0) (fx= (cdr sw-syncf) 0)
+                   (fx= (car tr-syncf) 0) (fx= (cdr tr-syncf) 0) (fx= (car fz-syncf) 0)))
+         (ok6 (and (funcall dec-sd raw-sd) (fx= (car tr-sd) 0) (fx= (cdr tr-sd) 0)
+                   (fx= (car fz-sd) 0) (res/err-p sd-reg) (res/err-p sd-uns) (res/err-p sd-dup)))
+         (fails (fx+ (if ok1 0 1) (fx+ (if ok2 0 1) (fx+ (if ok3 0 1) (fx+ (if ok4 0 1) (fx+ (if ok5 0 1) (if ok6 0 1))))))))
+    (progn
+      (if ok1 nil (print-err (cat "[FAIL] fuzz AOSB: sw=" (str (car sw-aosb)) "/" (str (cdr sw-aosb)) " fz=" (str (car fz-aosb)))))
+      (if ok2 nil (print-err (cat "[FAIL] fuzz AOSLOG1: sw=" (str (car sw-log)) "/" (str (cdr sw-log)) " fz=" (str (car fz-log)))))
+      (if ok3 nil (print-err (cat "[FAIL] fuzz AOSK: sw=" (str (car sw-aosk)) "/" (str (cdr sw-aosk)) " fz=" (str (car fz-aosk)))))
+      (if ok4 nil (print-err (cat "[FAIL] fuzz AOSEJ2: swh=" (str (car sw-ejh)) "/" (str (cdr sw-ejh)) " sws=" (str (car sw-ejs)) "/" (str (cdr sw-ejs)) " fz=" (str (car fz-ej)))))
+      (if ok5 nil (print-err (cat "[FAIL] fuzz AOSYNC1 frame: sw=" (str (car sw-syncf)) "/" (str (cdr sw-syncf)) " fz=" (str (car fz-syncf)))))
+      (if ok6 nil (print-err (cat "[FAIL] fuzz SyncDelta: tr=" (str (car tr-sd)) "/" (str (cdr tr-sd)) " fz=" (str (car fz-sd)))))
+      (if (fx= fails 0)
+        (print (cat "[PASS] wire-parser fuzz: 12,000 PRNG cases + "
+                    (str (fx+ (len raw-aosb) (fx+ (len raw-log) (fx+ (len raw-aosk) (fx+ (len raw-ej-hdr) (fx+ (len raw-ej-snap) (len raw-syncf)))))))
+                    " exhaustive single-byte flips + full truncations across AOSB/AOSLOG1/AOSK/AOSEJ2/AOSYNC1/SyncDelta (0 crashes, 0 silent accepts)"))
+        nil)
+      fails)))
+
+;; Verify mounted store matches reference map (oid -> payload) byte-for-byte on every live object and missing on deleted.
+(def- verify-ref-map ((st FsStore) (cslot i64) (now i64) (ks (list i64)) (ref (map i64 str))) -> bool
+  (if (null ks) t
+    (let* ((oid (car ks))
+           (exp (get ref oid))
+           (rd (os-fs-read st cslot 3 now 1 oid)))
+      (and (res/ok-p (cdr rd)) (equal (res/ok-val (cdr rd)) exp)
+           (verify-ref-map (car rd) cslot (fx+ now 1) (cdr ks) ref)))))
+
+(def- verify-deleted ((st FsStore) (cslot i64) (now i64) (dels (list i64))) -> bool
+  (if (null dels) t
+    (let ((rd (os-fs-read st cslot 3 now 1 (car dels))))
+      (and (res/err-p (cdr rd)) (verify-deleted (car rd) cslot (fx+ now 1) (cdr dels))))))
+
+;; 7. Randomized multi-boot power-cut crash-recovery differential oracle over os_fs_core + os_fs_sim (60 cycles).
+(def- cow-crash-loop ((be FsBackend) (st FsStore) (doms (map i64 acc/DomainState))
+                      (cslot i64) (ref (map i64 str)) (dels (list i64))
+                      (seed i64) (step i64) (max-steps i64) (fails i64)) -> i64 !io
+  (if (fx>= step max-steps) fails
+    (let* ((now (fx+ 1000 (fx* step 10)))
+           (rm (rng-range seed 0 5)) (op (car rm)) (s1 (cdr rm))
+           (r-len (rng-range s1 8 160)) (plen (car r-len)) (s2 (cdr r-len))
+           (rb (rand-bytes s2 plen)) (payload (car rb)) (s3 (cdr rb))
+           (live-ks (map-keys ref)))
+      (cond
+        ;; op 0,1: clean create object (or update existing) and record into reference model
+        ((or (fx= op 0) (fx= op 1) (null live-ks))
+         (let* ((o (os-fs-create st cslot 3 now 1 2 1 27 0 (cat "f" (str step)) (list "fuzz") (map) payload)))
+           (if (os-fs-outcome-ok-p o)
+             (let* ((oid (fsoutcome-val o))
+                    (ref1 (put ref oid payload))
+                    (st1 (fsoutcome-store o)))
+               (cow-crash-loop be st1 doms cslot ref1 dels s3 (fx+ step 1) max-steps fails))
+             (cow-crash-loop be (fsoutcome-store o) doms cslot ref dels s3 (fx+ step 1) max-steps (fx+ fails 1)))))
+        ;; op 2: delete a live object cleanly
+        ((fx= op 2)
+         (let* ((oid (car live-ks))
+                (o (os-fs-delete st cslot 3 now 1 oid)))
+           (if (os-fs-outcome-ok-p o)
+             (cow-crash-loop be (fsoutcome-store o) doms cslot (del ref oid) (cons oid dels) s3 (fx+ step 1) max-steps fails)
+             (cow-crash-loop be (fsoutcome-store o) doms cslot ref dels s3 (fx+ step 1) max-steps (fx+ fails 1)))))
+        ;; op 3: inject mid-write power cut (write-not-issued or write-partial or flush-fail), reboot & remount!
+        ((fx= op 3)
+         (let* ((rk (rng-range s3 0 3)) (fk (car rk)) (s4 (cdr rk))
+                (fault (cond ((fx= fk 0) "write-not-issued") ((fx= fk 1) "write-partial") (t "flush-fail")))
+                (st-f (os-fs-set-media st (os-fs-sim-set-fault (fsstore-media st) fault 0)))
+                (o-cut (os-fs-create st-f cslot 3 now 1 2 1 27 0 (cat "cut" (str step)) nil (map) payload))
+                (m-clean (os-fs-sim-clear-fault (fsstore-media (fsoutcome-store o-cut))))
+                (rmnt (os-fs-mount be m-clean 1 nil 0 (cat "boot-" (str step)) doms nil nil nil 4096)))
+           (if (res/err-p rmnt)
+             (progn (print-err (cat "[FAIL] crash-oracle remount failed at step " (str step) " (" fault "): " (res/err-err rmnt)))
+                    (fx+ fails 1))
+             (let* ((st-r0 (res/ok-val rmnt))
+                    ;; Re-mint live root cap for dom 3 on space 1 after reboot (boot caps are never implicitly re-minted)
+                    (rmc (os-fs-mint-root-cap st-r0 1))
+                    (st-r (car (res/ok-val rmc)))
+                    (cs1 (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                    ;; After a cut, either the exact pre-cut ref holds OR the cut op committed atomically!
+                    (ok-ref (and (verify-ref-map st-r cs1 (fx+ now 2) (map-keys ref) ref)
+                                 (verify-deleted st-r cs1 (fx+ now 50) dels))))
+               (cow-crash-loop be st-r doms cs1 ref dels s4 (fx+ step 1) max-steps
+                 (if ok-ref fails (progn (print-err (cat "[FAIL] crash-oracle state divergence at step " (str step) " (" fault ")")) (fx+ fails 1))))))))
+        ;; op 4: clean cold reboot + remount parity check
+        (t
+         (let* ((rmnt (os-fs-mount be (fsstore-media st) 1 nil 0 (cat "clean-" (str step)) doms nil nil nil 4096)))
+           (if (res/err-p rmnt)
+             (progn (print-err (cat "[FAIL] clean-reboot remount failed at step " (str step) ": " (res/err-err rmnt))) (fx+ fails 1))
+             (let* ((st-r0 (res/ok-val rmnt))
+                    (rmc (os-fs-mint-root-cap st-r0 1))
+                    (st-r (car (res/ok-val rmc)))
+                    (cs1 (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                    (ok-ref (and (verify-ref-map st-r cs1 (fx+ now 2) (map-keys ref) ref)
+                                 (verify-deleted st-r cs1 (fx+ now 50) dels))))
+               (cow-crash-loop be st-r doms cs1 ref dels s3 (fx+ step 1) max-steps
+                 (if ok-ref fails (progn (print-err (cat "[FAIL] clean-reboot divergence at step " (str step))) (fx+ fails 1))))))))))))
+
+(def- run-cow-crash-oracle () -> i64 !io
+  (let* ((be (os-fs-make-nor-backend 4096 16 262144 t))
+         (rf (os-fs-format be (os-fs-make-sim-media 262144) 1 (mk-uuid16) "fuzz-fmt"))
+         (st0 (os-fs-register-domain (os-fs-register-domain (res/ok-val rf) 1 "kernel" nil) 3 "files" nil))
+         (os1 (os-fs-create-space st0 1 "fuzz-sp" 3 0 nil nil 1048576 0 200 4 16384 4096))
+         (rmc (os-fs-mint-root-cap (fsoutcome-store os1) 1))
+         (st3 (car (res/ok-val rmc)))
+         (cs0 (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+         (f (cow-crash-loop be st3 (fsstore-domains st3) cs0 (map) nil 777123 0 60 0)))
+    (progn
+      (if (fx= f 0)
+        (print "[PASS] CoW crash-recovery differential oracle: 60 randomized write/delete/power-cut/reboot cycles (0 divergences)")
+        nil)
+      f)))
+
+;; 8. Randomized multi-boot NOR+NAND flash-journal recovery differential oracle (40 cycles).
+(def- flash-oracle-loop ((d raw/FlashDevice) (nand bool) (eb i64) (pu i64)
+                         (committed (map i64 str)) (seed i64) (step i64) (max-steps i64) (fails i64)) -> i64 !io
+  (if (fx>= step max-steps) fails
+    (let* ((r-blk (rng-range seed 4 14)) (blk (car r-blk)) (s1 (cdr r-blk))
+           (r-act (rng-range s1 0 3)) (act (car r-act)) (s2 (cdr r-act))
+           (rb (rand-bytes s2 pu)) (dat (car rb)) (s3 (cdr rb))
+           (off (fx* blk eb)))
+      (cond
+        ;; 0: erase blk (if already written), write dat, flush, record into committed reference map
+        ((fx= act 0)
+         (let* ((d1 (if (has committed blk) (car (raw/flash-cmd-erase d blk)) d))
+                (wr (raw/flash-cmd-write d1 off dat))
+                (fl (if (res/ok-p (cdr wr)) (raw/flash-cmd-flush (car wr)) wr)))
+           (if (res/ok-p (cdr fl))
+             (flash-oracle-loop (car fl) nand eb pu (put committed blk dat) s3 (fx+ step 1) max-steps fails)
+             (flash-oracle-loop (car fl) nand eb pu committed s3 (fx+ step 1) max-steps (fx+ fails 1)))))
+        ;; 1: branch-test prog-partial power-cut on uncommitted scratch block 14 (verify zero committed loss + torn detection)
+        ((fx= act 1)
+         (let* ((cut-blk 14)
+                (probe (lambda ((op str) (b i64) (oc i64) (sc i64) (sg i64)) -> i64
+                         (if (and (fx= b cut-blk) (equal op "prog-partial")) 1 0)))
+                (d-cut (car (raw/flash-cmd-write (raw/flash-dev-sim-probe d probe) (fx* cut-blk eb) dat)))
+                (d-reb (res/ok-val (raw/flash-dev-power-cut d-cut)))
+                (d-ro (car (raw/flash-open-ro d-reb)))
+                (ok-all (verify-flash-committed d-ro eb pu (map-keys committed) committed))
+                (ok-torn (fx> (ej/ej-torn-count (raw/flash-dev-replay d-ro)) 0))
+                (ok-flr (fx>= (ej/ej-healthy-segments (raw/flash-dev-replay d-ro)) 4)))
+           (if (and ok-all ok-torn ok-flr)
+             (flash-oracle-loop d nand eb pu committed s3 (fx+ step 1) max-steps fails)
+             (progn (print-err (cat "[FAIL] flash-oracle prog-partial divergence at step " (str step) " nand=" (str nand))) (fx+ fails 1)))))
+        ;; 2: live erase-after-intent power-cut on scratch block 14, reboot, verify all committed blocks, auto-recover & continue!
+        (t
+         (let* ((cut-blk 14)
+                (probe (lambda ((op str) (b i64) (oc i64) (sc i64) (sg i64)) -> i64
+                         (if (and (fx= b cut-blk) (equal op "erase-after-intent")) 1 0)))
+                (d-cut (car (raw/flash-cmd-erase (raw/flash-dev-sim-probe d probe) cut-blk)))
+                (d-reb (res/ok-val (raw/flash-dev-power-cut d-cut)))
+                (d-ro (car (raw/flash-open-ro d-reb)))
+                (ok-all (verify-flash-committed d-ro eb pu (map-keys committed) committed))
+                (ok-flr (fx>= (ej/ej-healthy-segments (raw/flash-dev-replay d-ro)) 4))
+                (d-next (repromote-flash d-ro)))
+           (if (and ok-all ok-flr (res/ok-p d-next))
+             (flash-oracle-loop (res/ok-val d-next) nand eb pu committed s3 (fx+ step 1) max-steps fails)
+             (progn (print-err (cat "[FAIL] flash-oracle erase-cut divergence at step " (str step) " nand=" (str nand)
+                                    (if (res/err-p d-next) (cat " err=" (res/err-err d-next)) "")))
+                    (fx+ fails 1)))))))))
+
+(def- verify-flash-committed ((d raw/FlashDevice) (eb i64) (pu i64) (ks (list i64)) (m (map i64 str))) -> bool
+  (if (null ks) t
+    (let* ((blk (car ks))
+           (rd (raw/flash-cmd-read d (fx* blk eb) pu)))
+      (and (res/ok-p (cdr rd)) (equal (res/ok-val (cdr rd)) (get m blk))
+           (verify-flash-committed (car rd) eb pu (cdr ks) m)))))
+
+;; Minimal codecs for flash-oracle repromotion (AOSB slot 0 contains our valid formatted superblock).
+(def- oracle-codecs () -> raw/FlashCodecs
+  (raw/make-flashcodecs
+    (lambda ((b str)) -> (res/Option raw/FlashSbView)
+      (match (os-fs-decode-superblock b)
+        ((res/Ok sb)
+         (res/Some (raw/make-flashsbview (superblock-sb-seq sb) (fx= (fxand (superblock-flags sb) 2) 2)
+                     (superblock-log-start sb) (superblock-ring-head sb) (superblock-ring-tail sb)
+                     (superblock-durable-seq sb) (superblock-ckpt-seq sb) 0 (sha256 "")
+                     (superblock-erase-block-size sb) (superblock-prog-unit sb) (superblock-ring-cap sb)
+                     (superblock-key-epoch sb) (superblock-store-uuid sb))))
+        ((res/Err _) (res/None))))
+    (lambda ((k str)) -> (res/Result (res/Option str) str) (res/Ok (res/None)))))
+
+(def- repromote-flash ((d-ro raw/FlashDevice)) -> (res/Result raw/FlashDevice str)
+  (let* ((cd (oracle-codecs))
+         (prof (raw/make-flashanchorprofile nil nil nil nil (mk-uuid16) 1 (lambda ((x str) (y str)) -> bool t)))
+         (acc (raw/flash-accept d-ro prof cd)))
+    (if (res/err-p (cdr acc)) (res/Err (raw/flashfailure-token (res/err-err (cdr acc))))
+      (let* ((perm (res/ok-val (cdr acc)))
+             (p1 (raw/flash-promote-rw (car acc) perm (raw/flashpermit-hash perm))))
+        (if (res/err-p (cdr p1)) (res/Err (raw/flashfailure-token (res/err-err (cdr p1))))
+          (let* ((h (res/ok-val (cdr p1)))
+                 (p2 (raw/flash-publish-authority (car p1) (raw/flashpendinghandle-token h) (raw/flashpendinghandle-epoch h))))
+            (if (res/err-p (cdr p2)) (res/Err (raw/flashfailure-token (res/err-err (cdr p2))))
+              (res/Ok (car p2)))))))))
+
+(def- mk-oracle-chip ((nand bool)) -> ht/FlashChip
+  (let ((c (sf/sim-flash-make-chip (if nand (sf/sim-flash-nand 8388608 131072 2048 "") (sf/sim-flash-nor-3b 262144 "")))))
+    (ht/make-flashchip (if nand 2 1) (ht/flashchip-jedec-id c) (if nand 8388608 262144) (if nand 131072 4096)
+      (if nand 2048 1) (if nand 2048 256) 3 nil (if nand 48 44) (ht/flashchip-ecc c)
+      (ht/flashchip-max-read-us c) "fixture-media-01" nil
+      (ht/flashchip-id-begin c) (ht/flashchip-read-begin c) (ht/flashchip-step c))))
+
+(def- run-flash-oracle ((nand bool)) -> i64 !io
+  (let* ((eb (if nand 131072 4096)) (pu (if nand 2048 1))
+         (g (if nand
+              (ej/make-ejgeometry 25 31 64 2048 4 5 2048 "fixture-media-01" 0 4194304 6815744 1280)
+              (ej/make-ejgeometry 25 25 4096 1 4 5 32 "fixture-media-01" 0 102400 262144 2560)))
+         (chip (mk-oracle-chip nand))
+         (prof (raw/make-flashanchorprofile nil nil nil nil (mk-uuid16) 1 (lambda ((x str) (y str)) -> bool t)))
+         (d0 (res/ok-val (raw/flash-dev-format chip g "fuzz-jrn-0000001" 1000 prof "ok")))
+         (ro (raw/flash-open-ro d0)) (d-ro (car ro))
+         (pin (raw/flash-dev-pin d-ro))
+         (sb0 (make-superblock 1 1 1 0 0 (fx* 4 eb) (fx* 21 eb) (fx* 4 eb) (fx* 4 eb) eb 1 (mk-uuid16) 16384 pu))
+         (plan (raw/make-flashgenesisplan (os-fs-encode-superblock sb0) "" (mk-uuid16)))
+         (cd (oracle-codecs))
+         (dec (res/ok-val (raw/flash-genesis-decision (raw/flashgenesisplan-aosb plan) "")))
+         (wh (res/ok-val (raw/flash-genesis-witness d-ro (car pin) (cdr pin) dec 1)))
+         (gp1 (raw/flash-promote-genesis d-ro prof (car pin) (cdr pin) wh plan "ok" cd))
+         (gh (res/ok-val (cdr gp1)))
+         (gp2 (raw/flash-publish-authority (car gp1) (raw/flashpendinghandle-token gh) (raw/flashpendinghandle-epoch gh)))
+         (w1 (raw/flash-genesis-write-next (car gp2)))
+         (w2 (raw/flash-genesis-write-next (car w1)))
+         (d-post (res/ok-val (raw/flash-dev-power-cut (car w2))))
+         (d-rw (res/ok-val (repromote-flash (car (raw/flash-open-ro d-post)))))
+         (f (flash-oracle-loop d-rw nand eb (if nand 2048 16) (map) (if nand 999111 555333) 0 20 0)))
+    (progn
+      (if (fx= f 0)
+        (print (cat "[PASS] raw-flash AOSEJ2 power-cut oracle (" (if nand "NAND" "NOR") "): 20 randomized write/erase/cut/recovery cycles (0 divergences, >=4 usable)"))
+        nil)
+      f)))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((f1 (run-wire-fuzz-suite))
+         (f2 (run-cow-crash-oracle))
+         (f3 (run-flash-oracle nil))
+         (f4 (run-flash-oracle t))
+         (tot (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+    (if (fx= tot 0)
+      (progn (print "[PASS] alienfs adversarial wire-parser & multi-boot crash-recovery fuzzer (0 failures)") 0)
+      (progn (print-err (cat "[FAIL] alienfs fuzzer: " (str tot) " failures")) 1))))

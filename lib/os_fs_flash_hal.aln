@@ -459,15 +459,16 @@
   (struct FlashPendingHandle
     (token i64) (epoch ej/EjEpoch) (genesis bool) (sem-hash str) (slots (list FlashSlot)) (pre-map (vec (pair i64 i64)))
     (pressure FlashPressure) (plan (list (pair i64 str))) (aver i64) (unaffected str) (pre FlashPre)
-    (codecs FlashCodecs) (sgen i64))
+    (codecs FlashCodecs) (sgen i64) (pre-retired (map i64 bool)))
 
-  ;; Single-owner session over the executor. Writes need published authority; genesis exposes only its plan.
+  ;; Single-owner session over the executor; key-permits holds single-use INTENT->DONE permits for blocks 2..3.
   (struct FlashDevice
     (exec ej/EjExec) (ro-open bool) (rw-promoted bool) (plan (list (pair i64 str)))
-    (handle (res/Option FlashPendingHandle)) (last-failure (res/Option FlashFailure)))
+    (handle (res/Option FlashPendingHandle)) (last-failure (res/Option FlashFailure))
+    (key-permits (map i64 bool)) (quiesce-fence (res/Option ej/QuiesceFence)))
 
   ;; A session over a board executor with no open token and no authority (power-on attach).
-  (def flash-dev-attach ((e ej/EjExec)) -> FlashDevice (make-flashdevice e nil nil nil (res/None) (res/None)))
+  (def flash-dev-attach ((e ej/EjExec)) -> FlashDevice (make-flashdevice e nil nil nil (res/None) (res/None) (map) (res/None)))
 
   ;; Simulator seam: install a harness probe on the executor (grants no authority, clears no latch).
   (def flash-dev-sim-probe ((d FlashDevice) (p (fn (str i64 i64 i64 i64) i64))) -> FlashDevice
@@ -490,9 +491,9 @@
            (f0 (flash-project-failure cause dev nil (ej/ejexec-halted e) auth (make-flashmilestone iss nil nil)
                  (make-flashmilestone miss nil nil)))
            (f (if (and (ej/ejexec-halted e) (not (flashfailure-halt f0))) (flashfailure-with-halt f0 t) f0)))
-      (cons (if (flashfailure-halt f) (make-flashdevice (ej/ej-exec-latch e) (flashdevice-ro-open d) nil nil (res/None) (res/Some f))
-              (flashdevice-with-last-failure d (res/Some f)))
-            f)))
+      (cons (if (flashfailure-halt f)
+              (make-flashdevice (ej/ej-exec-latch e) (flashdevice-ro-open d) nil nil (res/None) (res/Some f) (map) (flashdevice-quiesce-fence d))
+              (flashdevice-with-last-failure d (res/Some f))) f)))
 
   ;; Fail with a locally detected cause.
   (def- (fail-res a) ((d FlashDevice) (cause FlashCause) (dev ht/DevOutcome) (auth bool) (iss bool) (miss bool))
@@ -571,64 +572,45 @@
     (let ((r (lift d (ej/ej-exec-read (flashdevice-exec d) off n))))
       (cons (car r) (res/result-map (cdr r) ej/ejreadout-bytes))))
 
-  ;; Ordinary program, admitted by the live n_torn against the ordinary cap of 32 (no caller-held override).
+  (def- latch-qf ((d FlashDevice)) -> FlashDevice
+    (let ((r (flash-dev-replay d))) (flashdevice-with-quiesce-fence d (res/Some (ej/ej-quiesce-fence-latch (ej/ejreplay-journal r) (ej/ejepoch-attachment (ej/ejreplay-epoch r)))))))
   (def flash-cmd-write ((d FlashDevice) (off i64) (data str)) -> (pair FlashDevice (res/Result bool FlashFailure))
     (gate d (lambda ((d0 FlashDevice)) -> (pair FlashDevice (res/Result bool FlashFailure))
-              (lift d0 (ej/ej-exec-write (flashdevice-exec d0) off data 32)))))
-
-  ;; Erase with typed disposition: a NAND remap is a logical, not certified physical, wipe.
+              (let ((pre (ej/ej-exec-key-write-preflight (flashdevice-exec d0) off (len data) nil (flashdevice-key-permits d0))))
+                (if (res/err-p pre) (refuse d0 (res/err-err pre))
+                  (let ((r (lift d0 (ej/ej-exec-write (flashdevice-exec d0) off data 32))))
+                    (if (res/err-p (cdr r)) r
+                      (cons (flashdevice-with-key-permits (car r) (ej/ej-consume-key-permits (flashdevice-key-permits (car r)) off (len data) (blk-bytes (car r)))) (cdr r)))))))))
   (def flash-cmd-erase ((d FlashDevice) (blk i64)) -> (pair FlashDevice (res/Result ej/EjEraseInfo FlashFailure))
     (gate d (lambda ((d0 FlashDevice)) -> (pair FlashDevice (res/Result ej/EjEraseInfo FlashFailure))
-              (lift d0 (ej/ej-exec-erase (flashdevice-exec d0) blk nil)))))
-
-  ;; Write padded key-table bytes to logical block 2 + ab (ab in {0, 1}).
+              (let ((r (lift d0 (ej/ej-exec-erase (flashdevice-exec d0) blk nil))))
+                (if (or (res/err-p (cdr r)) (and (not (fx= blk 2)) (not (fx= blk 3)))) r
+                  (cons (flashdevice-with-key-permits (car r) (put (flashdevice-key-permits (car r)) blk t)) (cdr r)))))))
   (def flash-cmd-write-key-block ((d FlashDevice) (ab i64) (data str)) -> (pair FlashDevice (res/Result bool FlashFailure))
     (let ((eb (blk-bytes d)))
       (if (or (and (not (fx= ab 0)) (not (fx= ab 1))) (fx> (len data) eb)) (refuse d "ERR_ARG")
         (flash-cmd-write d (fx* (fx+ 2 ab) eb) (cat data (ej/ej-fill-byte 255 (fx- eb (len data))))))))
-
-  ;; Verify the durability frontier; an indeterminate flush latches.
   (def flash-cmd-flush ((d FlashDevice)) -> (pair FlashDevice (res/Result bool FlashFailure))
-    (gate d (lambda ((d0 FlashDevice)) -> (pair FlashDevice (res/Result bool FlashFailure))
-              (lift d0 (ej/ej-exec-flush (flashdevice-exec d0))))))
-
-  ;; Quiesce: verify the frontier, then release the token; latched or uncertain shutdown is refused and stays latched.
+    (gate d (lambda ((d0 FlashDevice)) -> (pair FlashDevice (res/Result bool FlashFailure)) (lift d0 (ej/ej-exec-flush (flashdevice-exec d0))))))
   (def flash-quiesce ((d FlashDevice)) -> (pair FlashDevice (res/Result bool FlashFailure))
-    (cond
-      ((flash-dev-halted d) (fail-res d (FlashRefused) (ht/DevErrIndeterminate "ERR_RO" 0) nil nil nil))
-      ((not (flashdevice-ro-open d)) (refuse d "ERR_STALE"))
-      (t (let ((r (if (flashdevice-rw-promoted d) (flash-cmd-flush d) (cons d (res/Ok t)))))
-           (if (res/err-p (cdr r)) r
-             (let ((o (lift (car r) (ej/ej-exec-open-ro (flashdevice-exec (car r))))))
-               (if (res/err-p (cdr o)) (cons (car o) (res/Err (res/err-err (cdr o))))
-                 (cons (flash-dev-attach (flashdevice-exec (car o))) (res/Ok t)))))))))
-
-  ;; Certified physical blank (Root 24): clean ECC class, replay certificate, no pending or torn units.
+    (cond ((flash-dev-halted d) (fail-res (latch-qf d) (FlashRefused) (ht/DevErrIndeterminate "ERR_RO" 0) nil nil nil))
+          ((not (flashdevice-ro-open d)) (refuse d "ERR_STALE"))
+          (t (let ((r (if (flashdevice-rw-promoted d) (flash-cmd-flush d) (cons d (res/Ok t)))))
+               (if (res/err-p (cdr r)) (cons (latch-qf (car r)) (cdr r))
+                 (let ((o (lift (car r) (ej/ej-exec-open-ro (flashdevice-exec (car r))))))
+                   (if (res/err-p (cdr o)) (cons (latch-qf (car o)) (res/Err (res/err-err (cdr o)))) (cons (flash-dev-attach (flashdevice-exec (car o))) (res/Ok t)))))))))
   (def flash-cmd-is-blank ((d FlashDevice) (off i64) (n i64)) -> (pair FlashDevice (res/Result bool FlashFailure))
     (lift d (ej/ej-exec-is-blank (flashdevice-exec d) off n)))
-
-  ;; Diagnostic-only erased-looking check (D2(o)); never certifies blankness.
   (def flash-cmd-is-erased-looking ((d FlashDevice) (off i64) (n i64)) -> (pair FlashDevice (res/Result bool FlashFailure))
     (lift d (ej/ej-exec-is-erased-looking (flashdevice-exec d) off n)))
-
-  ;; Pending-erase and torn evidence under the caller's full pin (stale pin is ERR_STALE).
-  (def flash-cmd-query-extent ((d FlashDevice) (tok i64) (ep ej/EjEpoch) (off i64) (n i64))
-      -> (pair FlashDevice (res/Result (pair bool bool) FlashFailure))
-    (let ((q (ej/ej-query-extent (flash-dev-replay d) tok ep off n)))
-      (if (res/ok-p q) (cons d (res/Ok (res/ok-val q))) (refuse d (res/err-err q)))))
-
-  ;; Four-entry metadata (eff_phys, erase_gen) map under the caller's full pin.
-  (def flash-cmd-map-query ((d FlashDevice) (tok i64) (ep ej/EjEpoch))
-      -> (pair FlashDevice (res/Result (vec (pair i64 i64)) FlashFailure))
-    (let ((q (ej/ej-map-query (flash-dev-replay d) tok ep)))
-      (if (res/ok-p q) (cons d (res/Ok (res/ok-val q))) (refuse d (res/err-err q)))))
-
-  ;; Exclusive read-only open with zero writes; refuses a latched session and drops prior authority.
+  (def flash-cmd-query-extent ((d FlashDevice) (tok i64) (ep ej/EjEpoch) (off i64) (n i64)) -> (pair FlashDevice (res/Result (pair bool bool) FlashFailure))
+    (let ((q (ej/ej-query-extent (flash-dev-replay d) tok ep off n))) (if (res/ok-p q) (cons d (res/Ok (res/ok-val q))) (refuse d (res/err-err q)))))
+  (def flash-cmd-map-query ((d FlashDevice) (tok i64) (ep ej/EjEpoch)) -> (pair FlashDevice (res/Result (vec (pair i64 i64)) FlashFailure))
+    (let ((q (ej/ej-map-query (flash-dev-replay d) tok ep))) (if (res/ok-p q) (cons d (res/Ok (res/ok-val q))) (refuse d (res/err-err q)))))
   (def flash-open-ro ((d FlashDevice)) -> (pair FlashDevice (res/Result (pair i64 ej/EjEpoch) FlashFailure))
-    (if (flash-dev-halted d) (ro-refuse d)
+    (if (or (flash-dev-halted d) (ej/ej-quiesce-fenced-p (flashdevice-quiesce-fence d) (flash-dev-replay d))) (ro-refuse d)
       (let ((r (lift d (ej/ej-exec-open-ro (flashdevice-exec d)))))
-        (if (res/err-p (cdr r)) r
-          (cons (make-flashdevice (flashdevice-exec (car r)) t nil nil (res/None) (res/None)) (cdr r))))))
+        (if (res/err-p (cdr r)) r (cons (make-flashdevice (flashdevice-exec (car r)) t nil nil (res/None) (res/None) (map) (res/None)) (cdr r))))))
 
   ;; ==== Device-Derived Read-Only Inspection (AOSW1 Evidence, AOSB Rows, AOSK Pair, AOSLD2 Decision) ====
 
@@ -891,13 +873,17 @@
           (if (or (res/err-p (cdr er)) (res/ok-val (cdr rot))) er
             (fail-res (car er) (FlashRefused) (ht/DevErrIndeterminate "ERR_RO" 0) nil nil t))))))
 
-  ;; Phase 1: permit names this owner, pin and witness; recompute AOSW1 from media before recovery; mint a handle.
+  ;; Phase 1: permit names this owner, pin and witness; below-floor (< 4 healthy) precedes ERR_STALE per v4.13 Section 1.
   (def flash-promote-rw ((d FlashDevice) (p FlashPermit) (aosw1 str)) -> (pair FlashDevice (res/Result FlashPendingHandle FlashFailure))
-    (let* ((tok (flashpermit-token p)) (ep (flashpermit-epoch p)) (tk (pre-token d tok ep)) (r (flash-dev-replay d)))
+    (let* ((tok (flashpermit-token p)) (ep (flashpermit-epoch p)) (tk (pre-token d tok ep)) (r (flash-dev-replay d))
+           (bf (fx< (ej/ej-healthy-segments r) 4))
+           (pr (ej/ej-step4-below-floor-code bf (or (not (fx= (flashpermit-sgen p) (sgen d))) (not (equal aosw1 (flashpermit-hash p)))))))
       (cond
+        ((ej/ej-quiesce-fenced-p (flashdevice-quiesce-fence d) r) (ro-refuse d))
+        ((and (not (equal tk "")) (not bf)) (pre-refuse d tk))
+        ((equal pr "ERR_RO") (fail-res d (FlashWear) (ht/DevErrClean "ERR_LIMIT" 0) nil nil nil))
+        ((equal pr "ERR_STALE") (refuse d "ERR_STALE"))
         ((not (equal tk "")) (pre-refuse d tk))
-        ((or (not (fx= (flashpermit-sgen p) (sgen d))) (not (equal aosw1 (flashpermit-hash p)))) (refuse d "ERR_STALE"))
-        ((fx< (ej/ej-healthy-segments r) 4) (fail-res d (FlashWear) (ht/DevErrClean "ERR_LIMIT" 0) nil nil nil))
         (t (let ((sc (flash-scan d (flashpermit-codecs p) (flashpermit-aver p))) (pp (flash-pressure-pin r))
                  (mq (ej/ej-map-query r tok ep)) (ps (map-keys (ej/ejreplay-pending r))))
              (cond
@@ -912,20 +898,21 @@
                       (t (let ((h (make-flashpendinghandle tok (ej/ejreplay-epoch r1) nil (flashscan-sem-hash s)
                                     (flashevidence-slots (flashwitness-evidence (flashscan-witness s))) (res/ok-val mq)
                                     (res/ok-val pp) nil (flashpermit-aver p) (flashscan-unaffected s) (flashscan-pre s)
-                                    (flashpermit-codecs p) (sgen d1))))
+                                    (flashpermit-codecs p) (sgen d1) (ej/ejreplay-retired r))))
                            (cons (flashdevice-with-handle d1 (res/Some h)) (res/Ok h)))))))))))))
 
-  ;; Phase-2 rescan: same slots, unaffected evidence, semantic digest of the re-derived decision, map step, pressure, and certified blank recovered block.
+  ;; Phase-2 rescan: same slots, unaffected evidence, semantic digest, map step, pressure, certified blank, monotone retired >= 4 usable.
   (def- publish-match-p ((d FlashDevice) (h FlashPendingHandle) (mq (vec (pair i64 i64)))) -> bool
-    (let ((sc (scan-core d (flashpendinghandle-codecs h) (flashpendinghandle-aver h) (res/Some (flashpendinghandle-pre h))))
-          (pb (flashpre-pend (flashpendinghandle-pre h))))
+    (let* ((sc (scan-core d (flashpendinghandle-codecs h) (flashpendinghandle-aver h) (res/Some (flashpendinghandle-pre h))))
+           (pb (flashpre-pend (flashpendinghandle-pre h))) (r (flash-dev-replay d)) (pr (ej/ejreplay-retired r)))
       (and (res/ok-p sc) (not (flashscan-maint (res/ok-val sc)))
            (equal (flashevidence-slots (flashwitness-evidence (flashscan-witness (res/ok-val sc)))) (flashpendinghandle-slots h))
            (equal (flashscan-unaffected (res/ok-val sc)) (flashpendinghandle-unaffected h))
            (equal (flashscan-sem-hash (res/ok-val sc)) (flashpendinghandle-sem-hash h))
            (ej/ej-map-step-ok-p (flashpendinghandle-pre-map h) mq pb 0)
            (or (fx< pb 0) (equal (cdr (flash-cmd-is-blank d (fx* pb (blk-bytes d)) (blk-bytes d))) (res/Ok t)))
-           (res/ok-p (flash-pressure-check (flashpendinghandle-pressure h) (flash-dev-replay d))))))
+           (ej/ej-phase2-retired-ok-p (ej/ejgeometry-segments (ej/ejreplay-geometry r)) (flashpendinghandle-pre-retired h) (map) (map) pr pr)
+           (res/ok-p (flash-pressure-check (flashpendinghandle-pressure h) r)))))
 
   ;; Fresh replay state and a certified physical blank over the whole store.
   (def- fresh-blank-p ((d FlashDevice)) -> bool
@@ -1027,20 +1014,24 @@
                      (d1 (car rv)))
                 (if (res/err-p (cdr rv)) (cons d1 (res/Err (res/err-err (cdr rv))))
                   (let ((h (make-flashpendinghandle tok (ej/ejreplay-epoch (flash-dev-replay d1)) t (res/ok-val sh) nil (res/ok-val mq)
-                             (res/ok-val pp) steps (flashanchorprofile-version prof) "" (make-flashpre -1 0 0) cd (sgen d1))))
+                             (res/ok-val pp) steps (flashanchorprofile-version prof) "" (make-flashpre -1 0 0) cd (sgen d1) (ej/ejreplay-retired r))))
                     (cons (flashdevice-with-handle d1 (res/Some h)) (res/Ok h))))))))))))
 
-  ;; Genesis-only writer: issues exactly the next sealed target and image; failure or completion consumes the plan.
+  ;; Genesis-only writer: enforces whole-write key-block preflight (GenesisOnly=t) before issuing next sealed target/image.
   (def flash-genesis-write-next ((d FlashDevice)) -> (pair FlashDevice (res/Result i64 FlashFailure))
     (let ((pl (flashdevice-plan d)))
       (cond
         ((flash-dev-halted d) (ro-refuse d))
         ((null pl) (refuse d "ERR_PERM"))
-        (t (let ((r (lift d (ej/ej-exec-write (flashdevice-exec d) (fx* (car (car pl)) (blk-bytes d)) (cdr (car pl)) 32))))
-             (cond
-               ((res/err-p (cdr r)) (cons (flashdevice-with-plan (car r) nil) (res/Err (res/err-err (cdr r)))))
-               ((null (cdr pl)) (cons (flash-dev-attach (flashdevice-exec (car r))) (res/Ok 0)))
-               (t (cons (flashdevice-with-plan (car r) (cdr pl)) (res/Ok (len (cdr pl)))))))))))
+        (t (let* ((off (fx* (car (car pl)) (blk-bytes d))) (img (cdr (car pl)))
+                  (pre (ej/ej-exec-key-write-preflight (flashdevice-exec d) off (len img) t (map))))
+             (if (res/err-p pre)
+               (let ((df (dev-fail d (FlashValidation (res/err-err pre)) (ht/DevErrClean (res/err-err pre) 0) nil nil nil)))
+                 (cons (flashdevice-with-plan (car df) nil) (res/Err (cdr df))))
+               (let ((r (lift d (ej/ej-exec-write (flashdevice-exec d) off img 32))))
+                 (cond ((res/err-p (cdr r)) (cons (flashdevice-with-plan (car r) nil) (res/Err (res/err-err (cdr r)))))
+                       ((null (cdr pl)) (cons (flash-dev-attach (flashdevice-exec (car r))) (res/Ok 0)))
+                       (t (cons (flashdevice-with-plan (car r) (cdr pl)) (res/Ok (len (cdr pl)))))))))))))
 
   ;; ==== Typed Mount: Full Read-Only Acceptance, then Conditional ks-anchor-reconcile, then Permit-Bound Promotion ====
 
