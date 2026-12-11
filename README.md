@@ -981,7 +981,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 
 ![AlienOS Desktop Shell: Interactive T3-Wasm Capture](docs/assets/alien-os-desktop-showcase.gif)
 
-*Live Headless Chromium capture (`640x400`, rendered by [`render_showcase_gif.aln`](examples/alien_os/desktop/render_showcase_gif.aln)) showing basic interactions in the zero-import Wasm32 AlienOS Desktop Shell: TCB Launcher, window titlebar drag and focus, bottom-right resize of `AlienBrowser` and its commit-only `SUB` surface, live URL typing (`alien://os/shell`), TCB Camera Consent with live red `CAM` strip indicator and Inspector revocation, and SAK System Menu lock/unlock.*
+*Live compiled `T3-Wasm` kernel capture (`640x400`, 24 frames, rendered by [`render_showcase_gif.aln`](examples/alien_os/desktop/render_showcase_gif.aln)) showing AlienOS Desktop Shell V2: TCB Launcher, window drag and authoritative WM 2.0 `x=4`/`x=642` Snap-Left/Snap-Right tiling (`AlienFiles` + `AlienBrowser` with atomic `dom=100` `SUB` sync), `AlienTerm` (`dom=4`), TCB Camera & Mic Consent with dual live `CAM` + `MIC` strip indicators, `SecInspector`, and SAK System Menu lock teardown.*
 
 ![AlienOS Wireless v3+v4 Lab: Zero-Import Wasm32 Showcase](docs/assets/alien-os-wireless-showcase.gif)
 
