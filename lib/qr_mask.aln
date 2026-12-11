@@ -3,35 +3,65 @@
   (export qr-mask-bit qr-masked qr-best-mask QrMask qrmask-number qrmask-modules)
   (import qr_layout :as q)
 
-  ;; Returns one when a writable module is toggled by the selected mask.
-  (def qr-mask-bit ((m i64) (x i64) (y i64)) -> i64
-    (if (case m
-          ((0) (fx= (fxand (fx+ x y) 1) 0))
-          ((1) (fx= (fxand y 1) 0))
-          ((2) (fx= (fxmod x 3) 0))
-          ((3) (fx= (fxmod (fx+ x y) 3) 0))
-          ((4) (fx= (fxand (fx+ (fxshr y 1) (fx/ x 3)) 1) 0))
-          ((5) (let ((p (fx* x y))) (fx= (fx+ (fxand p 1) (fxmod p 3)) 0)))
-          ((6) (let ((p (fx* x y))) (fx= (fxand (fx+ p (fxmod p 3)) 1) 0)))
-          (else (fx= (fxand (fx+ x (fx+ y (fxmod (fx* x y) 3))) 1) 0))) 1 0))
+  ;; Fast exact x mod 3 and x / 3 for 0 <= x <= 32767 (covers all QR Model 2 coords and x*y <= 30976).
+  (defmacro mod3-fast (v) `(let ((_v ,v)) (fx- _v (fx* 3 (fxshr (fx* _v 21846) 16)))))
+  ;; Inline mask-bit check for validated QR coordinates 0 <= x, y <= 176 (zero hardware divisions).
+  (defmacro mask-bit-fast (m x y)
+    `(let ((_m ,m) (_x ,x) (_y ,y))
+       (if (case _m
+             ((0) (fx= (fxand (fx+ _x _y) 1) 0))
+             ((1) (fx= (fxand _y 1) 0))
+             ((2) (fx= (mod3-fast _x) 0))
+             ((3) (fx= (mod3-fast (fx+ _x _y)) 0))
+             ((4) (fx= (fxand (fx+ (fxshr _y 1) (fxshr (fx* _x 21846) 16)) 1) 0))
+             ((5) (let ((_p (fx* _x _y))) (fx= (fx+ (fxand _p 1) (mod3-fast _p)) 0)))
+             ((6) (let ((_p (fx* _x _y))) (fx= (fxand (fx+ _p (mod3-fast _p)) 1) 0)))
+             (else (fx= (fxand (fx+ _x (fx+ _y (mod3-fast (fx* _x _y)))) 1) 0))) 1 0)))
 
-  ;; Draws both format copies onto the current candidate before scoring it.
-  (def- format ((n i64) (w i64) (i i64) (o !u8-vec)) -> u8-vec
+  ;; Returns one when a writable module is toggled by the selected mask (division-free for all QR versions 1..40).
+  (def qr-mask-bit ((m i64) (x i64) (y i64)) -> i64
+    (cond
+      ((and (fx>= x 0) (fx<= x 180) (fx>= y 0) (fx<= y 180))
+       (mask-bit-fast m x y))
+      ((case m
+         ((0) (fx= (fxand (fx+ x y) 1) 0))
+         ((1) (fx= (fxand y 1) 0))
+         ((2) (fx= (fxmod x 3) 0))
+         ((3) (fx= (fxmod (fx+ x y) 3) 0))
+         ((4) (fx= (fxand (fx+ (fxshr y 1) (fx/ x 3)) 1) 0))
+         ((5) (let ((p (fx* x y))) (fx= (fx+ (fxand p 1) (fxmod p 3)) 0)))
+         ((6) (let ((p (fx* x y))) (fx= (fxand (fx+ p (fxmod p 3)) 1) 0)))
+         (else (fx= (fxand (fx+ x (fx+ y (fxmod (fx* x y) 3))) 1) 0)))
+       1)
+      (t 0)))
+
+  ;; Draws both format copies onto the current candidate before scoring it (o param 0 for PWF).
+  (def- format ((o !u8-vec) (n i64) (w i64) (i i64)) -> !u8-vec
     (if (fx= i 15) o
       (let ((b (q/qr-bit w i)))
-        (format n w (fx+ i 1) (u8-vec-set (u8-vec-set o (q/qr-format-index n 0 i) b) (q/qr-format-index n 1 i) b)))))
+        (format (u8-vec-set (u8-vec-set o (q/qr-format-index n 0 i) b) (q/qr-format-index n 1 i) b) n w (fx+ i 1)))))
 
-  ;; Toggles only routed modules; function patterns are unaffected.
-  (def- apply-mask ((n i64) (m i64) (route i32-vec) (i i64) (o !u8-vec)) -> !u8-vec
-    (if (fx= i (len route)) o
-      (let* ((p (i32-vec-ref route i)) (v (u8-vec-ref o p))
-             (b (fxxor v (qr-mask-bit m (fxmod p n) (fx/ p n)))))
-        (apply-mask n m route (fx+ i 1) (u8-vec-set o p b)))))
+  ;; Toggles only routed modules using precomputed magic reciprocal inv = ceil(2^26/n) (o param 0 for PWF, zero idiv).
+  (def- apply-mask ((o !u8-vec) (route i32-vec) (i i64) (end i64) (nmi i64)) -> !u8-vec
+    (if (fx>= i end) o
+      (let* ((p (i32-vec-ref route i))
+             (n (fxand nmi 511)) (m (fxand (fxshr nmi 9) 7)) (inv (fxshr nmi 13))
+             (y (fxshr (fx* p inv) 26)) (x (fx- p (fx* y n))))
+        (if (fx= (mask-bit-fast m x y) 0)
+          (apply-mask o route (fx+ i 1) end nmi)
+          (apply-mask (u8-vec-set o p (fxxor (u8-vec-ref o p) 1)) route (fx+ i 1) end nmi)))))
+
+  ;; Fills candidate buffer o from base, applies mask, and stamps both format copies in place.
+  (def- fill-masked! ((o !u8-vec) (base str) (n i64) (level i64) (mask i64) (route i32-vec)) -> !u8-vec
+    (let* ((inv (fx+ (fx/ 67108864 n) 1))
+           (nmi (fx+ n (fx+ (fxshl mask 9) (fxshl inv 13))))
+           ((o1 !u8-vec) (u8-vec-copy-str o 0 base))
+           ((o2 !u8-vec) (apply-mask o1 route 0 (len route) nmi)))
+      (format o2 n (q/qr-format-word level mask) 0)))
 
   ;; Produces a complete candidate matrix from an unmasked row-major byte string.
   (def qr-masked ((base str) (n i64) (level i64) (mask i64) (route i32-vec)) -> u8-vec
-    (format n (q/qr-format-word level mask) 0
-      (apply-mask n mask route 0 (u8-vec-copy-str (u8-vec-make (len base) 0) 0 base))))
+    (fill-masked! (u8-vec-make (len base) 0) base n level mask route))
 
   ;; Keeps up to six preceding runs in nine-bit lanes (including the virtual light border).
   (def- push-run ((h i64) (run i64)) -> i64
@@ -51,44 +81,87 @@
   ;; N1 charges three for the fifth consecutive module and one for every subsequent module.
   (def- run-penalty ((run i64)) -> i64 (if (fx>= run 5) (fx- run 2) 0))
 
-  ;; Scores N1 and N3 along one row or column, treating the surrounding area as light for N3.
-  (def- score-line ((m u8-vec) (p i64) (stride i64) (n i64) (left i64) (color i64)
-                   (run i64) (h i64) (score i64)) -> i64
-    (if (fx= left 0)
-      (fx+ (fx+ score (run-penalty run))
-           (if (fx= color 0) (finder-penalty h (fx+ run n)) (finder-penalty (push-run h run) n)))
-      (let* ((b (u8-vec-ref m p)) (next (fx+ p stride)) (remaining (fx- left 1)))
-        (if (fx= b color) (score-line m next stride n remaining color (fx+ run 1) h score)
-          (score-line m next stride n remaining b 1 (push-run h (if (fx= h 0) (fx+ run n) run))
-            (fx+ (fx+ score (run-penalty run)) (if (fx= color 0) (finder-penalty h run) 0)))))))
+  ;; Scores N1 and N3 along one horizontal row (6 GPRs, unit-stride BCE, rc = (n<<16)|(run<<1)|color).
+  (def- score-row ((m &u8-vec) (p i64) (end i64) (rc i64) (h i64) (score i64)) -> i64
+    (if (fx>= p end)
+      (let ((n (fxshr rc 16)) (run (fxand (fxshr rc 1) 32767)) (color (fxand rc 1)))
+        (fx+ (fx+ score (run-penalty run))
+             (if (fx= color 0) (finder-penalty h (fx+ run n)) (finder-penalty (push-run h run) n))))
+      (let ((b (u8-vec-ref m p)) (color (fxand rc 1)))
+        (if (fx= b color)
+          (score-row m (fx+ p 1) end (fx+ rc 2) h score)
+          (let ((n (fxshr rc 16)) (run (fxand (fxshr rc 1) 32767)))
+            (score-row m (fx+ p 1) end (fx+ (fxshl n 16) (fx+ 2 b))
+              (push-run h (if (fx= h 0) (fx+ run n) run))
+              (fx+ (fx+ score (run-penalty run)) (if (fx= color 0) (finder-penalty h run) 0))))))))
 
-  ;; Accumulates horizontal and vertical run penalties.
-  (def- score-lines ((m u8-vec) (n i64) (i i64) (score i64)) -> i64
-    (if (fx= i n) score
-      (score-lines m n (fx+ i 1)
-        (fx+ (fx+ score (score-line m (fx* i n) 1 n n 0 0 0 0)) (score-line m i n n n 0 0 0 0)))))
+  ;; Scores N1 and N3 along one vertical column (6 GPRs, rc = (n<<16)|(run<<1)|color).
+  (def- score-col ((m &u8-vec) (p i64) (end i64) (rc i64) (h i64) (score i64)) -> i64
+    (let ((n (fxshr rc 16)))
+      (if (fx>= p end)
+        (let ((run (fxand (fxshr rc 1) 32767)) (color (fxand rc 1)))
+          (fx+ (fx+ score (run-penalty run))
+               (if (fx= color 0) (finder-penalty h (fx+ run n)) (finder-penalty (push-run h run) n))))
+        (let ((b (u8-vec-ref m p)) (color (fxand rc 1)))
+          (if (fx= b color)
+            (score-col m (fx+ p n) end (fx+ rc 2) h score)
+            (let ((run (fxand (fxshr rc 1) 32767)))
+              (score-col m (fx+ p n) end (fx+ (fxshl n 16) (fx+ 2 b))
+                (push-run h (if (fx= h 0) (fx+ run n) run))
+                (fx+ (fx+ score (run-penalty run)) (if (fx= color 0) (finder-penalty h run) 0)))))))))
 
-  ;; Counts N2 same-color 2x2 blocks and dark modules in a single walk, then adds N4 balance.
-  (def- score-cells ((m u8-vec) (n i64) (p i64) (x i64) (dark i64) (score i64)) -> i64
-    (if (fx= p (len m))
-      (let* ((delta (fx- (fx* dark 20) (fx* p 10))) (abs (if (fx< delta 0) (fx- 0 delta) delta)))
-        (fx+ score (fx* 10 (fx/ (if (fx= abs 0) 0 (fx- abs 1)) p))))
-      (let* ((b (u8-vec-ref m p)) (extra (if (and (fx> x 0) (fx>= p n)
-                  (fx= b (u8-vec-ref m (fx- p 1))) (fx= b (u8-vec-ref m (fx- p n)))
-                  (fx= b (u8-vec-ref m (fx- (fx- p n) 1)))) 3 0)))
-        (score-cells m n (fx+ p 1) (if (fx= (fx+ x 1) n) 0 (fx+ x 1)) (fx+ dark b) (fx+ score extra)))))
+  ;; Accumulates horizontal and vertical run penalties without allocating.
+  (def- score-lines ((m &u8-vec) (n i64) (total i64) (i i64) (rowp i64) (score i64)) -> i64
+    (if (fx>= i n) score
+      (let ((rc0 (fxshl n 16)))
+        (score-lines m n total (fx+ i 1) (fx+ rowp n)
+          (fx+ (fx+ score (score-row m rowp (fx+ rowp n) rc0 0 0))
+               (score-col m i total rc0 0 0))))))
+
+  ;; Counts dark modules on row 0 (p = 0..n-1, pure BCE loop).
+  (def- dark-row0 ((m &u8-vec) (p i64) (n i64) (dark i64)) -> i64
+    (if (fx>= p n) dark (dark-row0 m (fx+ p 1) n (fx+ dark (u8-vec-ref m p)))))
+
+  ;; Scans one row y >= 1 (x = 1..n-1) for N2 2x2 blocks and dark modules (6 GPRs, BCE on m[p], skips up-loads on b != prev).
+  ;; ds packs dark | (score << 24); prev is carried in a register instead of re-reading m[p-1].
+  (def- score-cells-row ((m &u8-vec) (p i64) (end i64) (n i64) (prev i64) (ds i64)) -> i64
+    (if (fx>= p end) ds
+      (let ((b (u8-vec-ref m p)))
+        (if (fx= b prev)
+          (let* ((up (fx- p n))
+                 (add (if (and (fx= b (u8-vec-ref m up)) (fx= b (u8-vec-ref m (fx- up 1)))) 50331648 0)))
+            (score-cells-row m (fx+ p 1) end n b (fx+ (fx+ ds b) add)))
+          (score-cells-row m (fx+ p 1) end n b (fx+ ds b))))))
+
+  ;; Walks rows 1..n-1 for N2 and N4, then computes the N4 dark-balance penalty.
+  (def- score-cells-rows ((m &u8-vec) (n i64) (rowp i64) (total i64) (ds i64)) -> i64
+    (if (fx>= rowp total)
+      (let* ((dark (fxand ds 16777215)) (score (fxshr ds 24))
+             (delta (fx- (fx* dark 20) (fx* total 10))) (abs (if (fx< delta 0) (fx- 0 delta) delta)))
+        (fx+ score (fx* 10 (fx/ (if (fx= abs 0) 0 (fx- abs 1)) total))))
+      (let* ((b0 (u8-vec-ref m rowp))
+             (ds1 (score-cells-row m (fx+ rowp 1) (fx+ rowp n) n b0 (fx+ ds b0))))
+        (score-cells-rows m n (fx+ rowp n) total ds1))))
+
+  ;; Counts N2 same-color 2x2 blocks and dark modules, then adds N4 balance.
+  (def- score-cells ((m &u8-vec) (n i64) (score i64)) -> i64
+    (let ((total (len m)))
+      (score-cells-rows m n n total (fx+ (dark-row0 m 0 n 0) (fxshl score 24)))))
 
   ;; Pairs the selected mask index with the complete module matrix.
   (struct QrMask (number i64) (modules u8-vec))
 
-  ;; Tries every mask against the same base, keeping the lowest index on a tie.
-  (def- choose ((base str) (n i64) (e i64) (route i32-vec) (i i64) (best i64) (bi i64) (bm u8-vec)) -> QrMask
+  ;; Tries every mask reusing just two unique u8-vec buffers (swapping cand and best on improvement: 4x fewer allocs).
+  (def- choose ((base str) (n i64) (e i64) (route i32-vec) (i i64) (best i64) (bi i64)
+                (cand !u8-vec) (bm !u8-vec)) -> QrMask
     (if (fx= i 8) (make-qrmask bi bm)
-      (let* ((cand (qr-masked base n e i route))
-             (score (score-cells cand n 0 0 0 (score-lines cand n 0 0))))
-        (if (fx< score best) (choose base n e route (fx+ i 1) score i cand)
-          (choose base n e route (fx+ i 1) best bi bm)))))
+      (let* (((c1 !u8-vec) (fill-masked! cand base n e i route))
+             (score (score-cells c1 n (score-lines c1 n (len c1) 0 0 0))))
+        (if (fx< score best)
+          (choose base n e route (fx+ i 1) score i bm c1)
+          (choose base n e route (fx+ i 1) best bi c1 bm)))))
 
   ;; Chooses the minimum standard mask penalty over all eight complete symbols.
   (def qr-best-mask ((base str) (n i64) (e i64) (route i32-vec)) -> QrMask
-    (choose base n e route 0 2147483647 0 (u8-vec-make 0 0))))
+    (let ((sz (len base)))
+      (choose base n e route 0 2147483647 0 (u8-vec-make sz 0) (u8-vec-make sz 0)))))
