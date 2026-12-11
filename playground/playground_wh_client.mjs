@@ -1,4 +1,4 @@
-import{bytesToBase64}from "./playground_packs.mjs";const WH_IDB_NAME="alien_playground_wh_delta_v2";const WH_IDB_STORE="state";export const MAX_DELTA_ROWS=1000;function defaultStoreState(){return{resetEpoch:1,stateRev:0,nextEventId:900000,accountDeltas:[],engagementDeltas:[]};}
+import{bytesToBase64}from "./playground_packs.mjs";import{createTrustedWorkerUrl}from "./playground_wasm_rt.mjs";const WH_IDB_NAME="alien_playground_wh_delta_v2";const WH_IDB_STORE="state";export const MAX_DELTA_ROWS=1000;function defaultStoreState(){return{resetEpoch:1,stateRev:0,nextEventId:900000,accountDeltas:[],engagementDeltas:[]};}
 function createMemDeltaStore(){let state=defaultStoreState();return{async read(){return structuredClone(state);},async appendAtomic(table,row,expectedEpoch,maxRows=MAX_DELTA_ROWS,deadlineAt=Infinity){if(Date.now()>=deadlineAt){const e=new Error("Warehouse delta append aborted: deadline exceeded before write");e.code="WH_DEADLINE";throw e;}
 if((state.resetEpoch|0)!==(expectedEpoch|0)){return{committed:false,state:structuredClone(state)};}
 const nextId=(state.nextEventId||900000)+1;const tagged={...row,event_id:nextId,_epoch:state.resetEpoch|0};const key=table==="account_events"?"accountDeltas":"engagementDeltas";const filtered=(state[key]||[]).filter((r)=>(r._epoch|0)===(state.resetEpoch|0));state={...state,stateRev:(state.stateRev|0)+1,nextEventId:nextId,[key]:[...filtered,tagged].slice(-maxRows),};return{committed:true,state:structuredClone(state)};},async bumpEpochReset(deadlineAt=Infinity){if(Date.now()>=deadlineAt){const e=new Error("Warehouse reset aborted: deadline exceeded before write");e.code="WH_DEADLINE";throw e;}
@@ -24,7 +24,7 @@ for(const[,p]of pending){clearTimeout(p.timer);const err=new Error(reason);if(no
 pending.clear();}
 function spawnWorker(){killWorker();workerGen++;const gen=workerGen;const w=createWorker
 ?createWorker(gen)
-:new Worker(new URL("./playground_wh_worker.mjs",import.meta.url),{type:"module"});worker=w;w.onmessage=(ev)=>{if(w!==worker)return;const msg=ev.data||{};const entry=pending.get(msg.id);if(!entry)return;if(Number(msg.workerGen||0)!==entry.expectWorkerGen||
+:new Worker(createTrustedWorkerUrl("./playground_wh_worker.mjs",import.meta.url),{type:"module"});worker=w;w.onmessage=(ev)=>{if(w!==worker)return;const msg=ev.data||{};const entry=pending.get(msg.id);if(!entry)return;if(Number(msg.workerGen||0)!==entry.expectWorkerGen||
 (entry.checkEpoch&&Number(msg.resetEpoch||0)!==entry.expectEpoch)||
 (entry.checkRev&&Number(msg.catalogRev||0)!==entry.expectCatalogRev)
 ){return;}
