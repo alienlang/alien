@@ -2540,7 +2540,16 @@
          (r-sak (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 76 0 0 0 t nil 1215 1225 nil 0 nil 0 1225))
          (r-cand (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1210 1220 nil 0 nil 0 1220))
          (nd-sak (inpd/inputd-submit-report (inpd/inputdres-state nda) r-sak 1 4 1 1 1))
-         (nd-foc (inpd/inputd-submit-report (inpd/inputdres-state nd-sak) r-cand 1 20 1 1 1)))
+         (nd-foc (inpd/inputd-submit-report (inpd/inputdres-state nd-sak) r-cand 1 20 1 1 1))
+         ;; Large refill-per-ms * elapsed-ms saturates without 61-bit wraparound; reversed/negative interval rejected!
+         (tb-ov0 (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 1) 1 (inpd/INPUT-CLASS-KBD) t 1 1000000000 0))
+         (tb-ov1 (inpd/inputd-submit-report (inpd/inputdres-state tb-ov0)
+                   (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1000 1000 nil 0 nil 0 1000) 1 14 1 1 1))
+         (tb-ov2 (inpd/inputd-submit-report (inpd/inputdres-state tb-ov1)
+                   (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil 2000000000000000 2000000000000000 nil 0 nil 0 2000000000000000)
+                   1 14 1 1 1))
+         (rev-iv (inpd/inputd-submit-report (inpd/inputdres-state tb0)
+                   (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 3000 2000 nil 0 nil 0 3000) 1 14 1 1 1)))
     (list
       (ck "inputd-root8-rejects-wrong-cap-owner"
           (and (not (inpd/inputdres-ok bad-owner)) (equal (inpd/inputdres-code bad-owner) "ERR_RIGHTS")))
@@ -2559,7 +2568,11 @@
       (ck "inputd-bucket-preserves-subms-remainder-and-replug-drops-stale"
           (and (inpd/inputdres-ok tb1) (inpd/inputdres-ok tb2)
                (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records tb2))) (inpd/REC-EVENT))
-               (not (inpd/inputdres-ok stale-r)) (equal (inpd/inputdres-code stale-r) "ERR_STALE"))))))
+               (not (inpd/inputdres-ok stale-r)) (equal (inpd/inputdres-code stale-r) "ERR_STALE")))
+      (ck "inputd-bucket-refill-saturates-and-reversed-interval-rejected"
+          (and (inpd/inputdres-ok tb-ov1) (inpd/inputdres-ok tb-ov2)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records tb-ov2))) (inpd/REC-EVENT))
+               (not (inpd/inputdres-ok rev-iv)) (equal (inpd/inputdres-code rev-iv) "ERR_STALE"))))))
 
 ;; Exercise InputSnapshot cut/repair (never pre-cut cached state), immutable Inventory & epoch-scoped dedup.
 (def- test-inputd-snapshots-and-reset () -> (list (pair str bool))
