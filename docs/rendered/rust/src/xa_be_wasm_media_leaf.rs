@@ -5589,7 +5589,19 @@ pub fn xa_be_wasm_scfg_emit_guarded_loop(blks: Val, bi: Val, le: Val, lend: Val,
     };
     let fx_fast0 = map_put(map_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast);
     let fx_fast = (if (!bm1.is_none()) { map_put(fx_fast0, "b32-map", bm1) } else { fx_fast0 });
-    let rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, nth(2, hb), nth(1, hb), iv_sym);
+    let simd_m = if (al_truthy(&(can_b32)) &&
+            (!(al_truthy(&(xa_be_wasm_o(mc, "no-simd"))))) &&
+            (!(al_truthy(&(xa_be_wasm_o(mc, "compact")))))) {
+        xa_be_wasm_f64x2_match_dist(blks, bi, le, iv_sym, bm1, fx_fast)
+    } else {
+        None
+    };
+    let pre_r = if simd_m.is_none() {
+        cons(nth(1, hb), nth(2, hb))
+    } else {
+        xa_be_wasm_emit_f64x2_dist_preloop(simd_m, fx_fast, nth(2, hb), nth(1, hb))
+    };
+    let rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, tail(pre_r), head(pre_r), iv_sym);
     let rs = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx, tail(rf), xa_obj_wasm_else(head(rf)), None);
     let a_end = xa_obj_wasm_end(head(rs));
     let cl = xa_be_wasm_scfg_close_loops(le, lend, ls1, a_end);
@@ -7000,8 +7012,38 @@ fn xa_be_wasm_vlh_guard_specs(specs: Val, iv_op: Val, fx: Val, mc: Val, acc: Val
 }
 
 /// Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+/// Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+/// `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
 pub fn xa_be_wasm_vmem_addr_unck(base: Val, off: Val, max_mo: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    if al_eq(xa_air_v_op_tag(off), sym("imm-i")) {
+    let bm = fx.get("b32-map");
+    let bl = if ((!bm.is_none()) && al_eq(xa_air_v_op_tag(base), sym("var"))) {
+        bm.get(xa_air_v_op_arg1(base).to_string())
+    } else {
+        None
+    };
+    let sp = fx.get("mchk-span");
+    let aff = (if sp.is_none() { None } else { sp.get("aff") });
+    let ap = if ((!aff.is_none()) && al_eq(xa_air_v_op_tag(off), sym("var"))) {
+        aff.get(xa_air_v_op_arg1(off).to_string())
+    } else {
+        None
+    };
+    let il = if ((!bm.is_none()) && (!ap.is_none()) && (tail(ap) >= 0) && (tail(ap) <= max_mo)) {
+        bm.get(head(ap))
+    } else {
+        None
+    };
+    if (!il.is_none()) {
+        let r0 = if (!bl.is_none()) {
+            cons(xa_obj_wasm_local_get(bl, acc), mc)
+        } else {
+            {
+                let rb = xa_be_wasm_op(base, 126, None, fx, mc, acc);
+                cons(xa_obj_wasm_op(167, head(rb)), tail(rb))
+            }
+        };
+        vec![xa_obj_wasm_op(106, xa_obj_wasm_local_get(il, head(r0))), tail(r0), tail(ap)]
+    } else if al_eq(xa_air_v_op_tag(off), sym("imm-i")) {
         let k = xa_air_v_op_arg1(off);
         let r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc);
         if ((k >= 0) && (k <= max_mo)) {
@@ -7038,11 +7080,10 @@ pub fn xa_be_wasm_emit_vmem(ins: Val, bi: Val, ii: Val, store_p: Val, fx: Val, m
     );
     let skip = fx.get("mchk-skip");
     let unck = ((!skip.is_none()) && (!(skip.get(al_wrap((al_wrap((bi * 4294967296)) + ii)))).is_none()));
-    let r0 = if al_truthy(&(unck)) {
-        xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc)
-    } else {
-        xa_be_wasm_vmem_addr(nth(1, args), nth(2, args), fx, mc, acc)
-    };
+    let r0 = (if al_truthy(&(unck)) { xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc) } else { (if al_truthy(&(xa_be_wasm_inline_mem_p(bi, fx, mc))) { {
+        let ri = xa_be_wasm_addr_inline(nth(1, args), nth(2, args), 16, fx, mc, acc);
+        vec![head(ri), tail(ri), xa_be_wasm_moff(nth(2, args))]
+    } } else { xa_be_wasm_vmem_addr(nth(1, args), nth(2, args), fx, mc, acc) }) });
     if al_truthy(&(store_p)) {
         let r1 = xa_be_wasm_op(nth(3, args), 123, None, fx, nth(1, r0), head(r0));
         cons(xa_be_wasm_store_ty_o("vec", nth(2, r0), head(r1)), tail(r1))

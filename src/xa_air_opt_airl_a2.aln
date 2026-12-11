@@ -160,88 +160,28 @@
               nil))
           nil)))))
 
-;; Finds a branch-join shape and its required single-use names before scanning any uses.
-(def xa-air-opt-l-cbr-candidate (blk)
-  (let ((bparams (xa-air-blk-params blk))
-        (insts (xa-air-blk-insts blk)))
-    (if (or (fx= (xa-air-blk-id blk) 0)
-            (not (pairp bparams)) (pairp (cdr bparams))
-            (fx> (vec-len insts) 2))
-      nil
-      (let ((bname (xa-air-blk-name blk))
-            (battrs (xa-air-blk-attrs blk))
-            (term (xa-air-blk-term blk)))
-        (if (and (not (null term))
-                 (let ((top (xa-air-term-op term))) (equal (if (stringp top) top (str top)) "br"))
-                 (pairp (xa-air-term-args term))
-                 (pairp (cdr (xa-air-term-args term)))
-                 (pairp (cdr (cdr (xa-air-term-args term))))
-                 (not (xa-air-opt-tags-has-p battrs "handler"))
-                 (not (xa-air-opt-tags-has-p battrs "loop-header")))
-          (let* ((targs (xa-air-term-args term))
-                 (c-op (nth 0 targs))
-                 (t-ref (nth 1 targs))
-                 (f-ref (nth 2 targs)))
-            (if (and (eq (xa-air-v-op-tag c-op) 'var)
-                     (eq (xa-air-v-op-tag t-ref) 'blk-ref)
-                     (eq (xa-air-v-op-tag f-ref) 'blk-ref)
-                     (not (equal (xa-air-v-op-arg1 t-ref) bname))
-                 (not (equal (xa-air-v-op-arg1 f-ref) bname)))
-          (let* ((p (xa-air-v-param-name (car bparams)))
-                 (pty (str (xa-air-v-param-type (car bparams))))
-                 (cname (xa-air-v-op-arg1 c-op))
-                 (ni (vec-len insts)))
-            (cond
-              ((and (fx= ni 0) (equal pty "b1") (equal cname p))
-               (cons (list 'b1-direct t-ref f-ref) (list p)))
-              ((and (fx= ni 2) (equal pty "val"))
-               (let* ((i0 (vec-ref insts 0))
-                      (i1 (vec-ref insts 1))
-                      (d0s (xa-air-inst-dsts i0))
-                      (d1s (xa-air-inst-dsts i1)))
-                 (if (and (equal (str (xa-air-inst-op i0)) "l.val.bits")
-                          (pairp d0s) (null (cdr d0s))
-                          (equal (str (xa-air-v-dst-type (car d0s))) "i64")
-                          (equal (xa-air-inst-args i0) (list (list 'var p)))
-                          (pairp d1s) (null (cdr d1s))
-                          (equal (xa-air-v-dst-name (car d1s)) cname))
-                   (let* ((v1 (xa-air-v-dst-name (car d0s)))
-                          (op1 (str (xa-air-inst-op i1)))
-                          (eq7v (xa-air-opt-match-eq7-var op1 (xa-air-inst-args i1))))
-                     (if (equal eq7v v1)
-                       (cons (list (if (equal op1 "l.eq") 'val-is-nil 'val-not-nil) t-ref f-ref)
-                         (list p v1 cname))
-                       nil))
-                   nil)))
-              (t nil)))
-          nil))
-      nil)))))
-
-;; Tests only the SSA names whose single-use status matters for a threading candidate.
-(def xa-air-opt-l-cbr-single-uses-p (names uses-m)
-  (or (null names)
-      (and (equal (get uses-m (car names)) 1)
-           (xa-air-opt-l-cbr-single-uses-p (cdr names) uses-m))))
-
-;; Shares a whole-function use count lazily across the structurally eligible branch joins.
+;; Shares a whole-function use count lazily across the structurally eligible branch joins and identity forwarders.
 (def xa-air-opt-l-build-pt-cbr-maps (blocks b nb uses-m pt-m cbr-m)
   (if (fx>= b nb)
     (cons pt-m cbr-m)
     (let* ((blk (vec-ref blocks b))
            (bname (xa-air-blk-name blk))
            (pt (xa-air-opt-l-passthru-target blk))
-           (npt (if (null pt) pt-m (put pt-m bname pt)))
-           (cand (if (null pt) (xa-air-opt-l-cbr-candidate blk) nil))
-           (nu (if (and (not (null cand)) (null uses-m))
+           (fwd (if (null pt) (xa-air-opt-l-fwd-id-cand blk) nil))
+           (cand (if (and (null pt) (null fwd)) (xa-air-opt-l-cbr-candidate blk) nil))
+           (nu (if (and (or (not (null fwd)) (not (null cand))) (null uses-m))
                  (xa-air-opt-count-uses-blks blocks 0 nb (map))
                  uses-m))
+           (npt (cond
+                  ((not (null pt)) (put pt-m bname pt))
+                  ((and (not (null fwd)) (xa-air-opt-l-cbr-single-uses-p (cdr fwd) nu)) (put pt-m bname (car fwd)))
+                  (t pt-m)))
            (ncbr (if (and (not (null cand)) (xa-air-opt-l-cbr-single-uses-p (cdr cand) nu))
                    (put cbr-m bname (car cand))
                    cbr-m)))
       (xa-air-opt-l-build-pt-cbr-maps blocks (fx+ b 1) nb nu npt ncbr))))
 
-;; First pass of xa-air-opt-l-pt-cbr-maps: the passthrough map plus the threading candidates in block order, each
-;; `(bname shape . names)`, with `want` giving every candidate name a distinct counter slot below `nw`.
+;; First pass of xa-air-opt-l-pt-cbr-maps: the passthrough map plus the threading/forwarder candidates in block order.
 ;; Returns `(pt-m cands-rev want nw)`.
 (def xa-air-opt-l-pt-cbr-scan (blocks b nb pt-m cands want (nw i64))
   (if (fx>= b nb)
@@ -249,9 +189,13 @@
     (let* ((blk (vec-ref blocks b))
            (bname (xa-air-blk-name blk))
            (pt (xa-air-opt-l-passthru-target blk))
-           (cand (if (null pt) (xa-air-opt-l-cbr-candidate blk) nil)))
+           (fwd (if (null pt) (xa-air-opt-l-fwd-id-cand blk) nil))
+           (cand (if (and (null pt) (null fwd)) (xa-air-opt-l-cbr-candidate blk) nil)))
       (cond
         ((not (null pt)) (xa-air-opt-l-pt-cbr-scan blocks (fx+ b 1) nb (put pt-m bname pt) cands want nw))
+        ((not (null fwd))
+         (let ((wr (xa-air-opt-l-cbr-want-names (cdr fwd) want nw)))
+           (xa-air-opt-l-pt-cbr-scan blocks (fx+ b 1) nb pt-m (cons (cons bname (cons 'fwd-cand fwd)) cands) (car wr) (cdr wr))))
         ((null cand) (xa-air-opt-l-pt-cbr-scan blocks (fx+ b 1) nb pt-m cands want nw))
         (t
          (let ((wr (xa-air-opt-l-cbr-want-names (cdr cand) want nw)))
@@ -315,13 +259,18 @@
       (and (fx= (i64-vec-ref cnt (get want (car names))) 1)
            (xa-air-opt-l-cbr-single-slots-p (cdr names) want cnt))))
 
-;; Records each candidate whose names are all single-use (one candidate per block, so the visiting order is free).
-(def xa-air-opt-l-cbr-collect (cands-rev want cnt cbr-m)
+;; Records each candidate whose names are all single-use into `(pt-m . cbr-m)`.
+(def xa-air-opt-l-cbr-collect-ex (cands-rev want cnt pt-m cbr-m)
   (if (null cands-rev)
-    cbr-m
+    (cons pt-m cbr-m)
     (let ((c (car cands-rev)))
-      (xa-air-opt-l-cbr-collect (cdr cands-rev) want cnt
-        (if (xa-air-opt-l-cbr-single-slots-p (cdr (cdr c)) want cnt) (put cbr-m (car c) (car (cdr c))) cbr-m)))))
+      (if (eq (car (cdr c)) 'fwd-cand)
+        (let ((fc (cdr (cdr c))))
+          (xa-air-opt-l-cbr-collect-ex (cdr cands-rev) want cnt
+            (if (xa-air-opt-l-cbr-single-slots-p (cdr fc) want cnt) (put pt-m (car c) (car fc)) pt-m)
+            cbr-m))
+        (xa-air-opt-l-cbr-collect-ex (cdr cands-rev) want cnt pt-m
+          (if (xa-air-opt-l-cbr-single-slots-p (cdr (cdr c)) want cnt) (put cbr-m (car c) (car (cdr c))) cbr-m))))))
 
 ;; Passthrough and boolean-select threading maps `(pt-m . cbr-m)`, equal to xa-air-opt-l-build-pt-cbr-maps' but counting
 ;; only the uses of the candidates' single-use names (in a dense counter vector) instead of every SSA name.
@@ -334,7 +283,7 @@
       ((fx> nw (xa-air-opt-dense-cap)) (xa-air-opt-l-build-pt-cbr-maps blocks 0 nb nil (map) (map)))
       (t
        (let ((cnt (xa-air-opt-l-cbr-count-blks blocks 0 nb (nth 2 sc) (i64-vec-make (if (fx= nw 0) 1 nw) 0))))
-         (cons (nth 0 sc) (xa-air-opt-l-cbr-collect cands (nth 2 sc) cnt (map))))))))
+         (xa-air-opt-l-cbr-collect-ex cands (nth 2 sc) cnt (nth 0 sc) (map)))))))
 
 ;; Scans a predecessor for selected booleans and local constants; resolves the truth of the given edge argument.
 (def xa-air-opt-l-scan-pred-selects (insts i n def-m sel-m arg-op)
@@ -375,18 +324,22 @@
            (xa-air-opt-l-scan-pred-selects insts (fx+ i 1) n def-m nsel arg-op)))
         (t (xa-air-opt-l-scan-pred-selects insts (fx+ i 1) n def-m sel-m arg-op))))))
 
-;; Follows chains of parameterless passthrough-jump blocks (up to 32 hops, cycle-guarded) to the final 'blk-ref.
+;; Follows chains of parameterless and identity-forwarding passthrough-jump blocks (up to 32 hops, cycle-guarded).
 (def xa-air-opt-l-resolve-blkref (bref pt-m visited steps)
   (if (or (fx>= steps 32) (not (and (pairp bref) (eq (car bref) 'blk-ref))))
     bref
     (let ((bname (nth 1 bref))
           (bargs (nth 2 bref)))
-      (if (or (not (null bargs)) (has visited bname))
+      (if (has visited bname)
         bref
         (let ((tgt (get pt-m bname)))
-          (if (null tgt)
-            bref
-            (xa-air-opt-l-resolve-blkref tgt pt-m (put visited bname t) (fx+ steps 1))))))))
+          (cond
+            ((null tgt) bref)
+            ((and (null bargs) (pairp tgt) (eq (car tgt) 'blk-ref))
+             (xa-air-opt-l-resolve-blkref tgt pt-m (put visited bname t) (fx+ steps 1)))
+            ((and (pairp bargs) (pairp tgt) (eq (car tgt) 'fwd-id) (fx= (xa-list-len bargs) (car (cdr tgt))))
+             (xa-air-opt-l-resolve-blkref (list 'blk-ref (cdr (cdr tgt)) bargs) pt-m (put visited bname t) (fx+ steps 1)))
+            (t bref)))))))
 
 ;; Threads passthrough targets inside a single 'blk-ref or 'sw-arm operand.
 (def xa-air-opt-l-thread-op (opnd pt-m)
@@ -450,7 +403,8 @@
         ((not (and (equal top "jump") (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'blk-ref)))
          (cons term nil))
         (t
-         (let* ((bref (car targs))
+         (let* ((bref0 (car targs))
+                (bref (if (fx= (map-len pt-m) 0) bref0 (xa-air-opt-l-resolve-blkref bref0 pt-m (map) 0)))
                 (bname (xa-air-v-op-arg1 bref))
                 (bargs (xa-air-v-op-arg2 bref))
                 (cbr (if (and (pairp bargs) (null (cdr bargs)))

@@ -32,7 +32,7 @@ xa_be_x64_mv_user_call_p(Tgt) ->
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
                             case Tgt of
-                                AlCase_1 when AlCase_1 =:= "rt_cmp_i"; AlCase_1 =:= "rt_alloc"; AlCase_1 =:= "rt_alloc_clo"; AlCase_1 =:= "rt_f64_box"; AlCase_1 =:= "rt_f64_box_slow"; AlCase_1 =:= "rt_f64_unbox"; AlCase_1 =:= "rt_i64_to_val"; AlCase_1 =:= "rt_u64_to_val"; AlCase_1 =:= "rt_val_to_i64"; AlCase_1 =:= "rt_rem_slot"; AlCase_1 =:= "rt_b_map_has"; AlCase_1 =:= "rt_b_lt"; AlCase_1 =:= "rt_b_gt"; AlCase_1 =:= "rt_b_le"; AlCase_1 =:= "rt_b_ge"; AlCase_1 =:= "rt_b_num_eq"; AlCase_1 =:= "rt_b_add"; AlCase_1 =:= "rt_b_sub"; AlCase_1 =:= "rt_b_mul"; AlCase_1 =:= "rt_b_vec_set"; AlCase_1 =:= "rt_b_vec_len"; AlCase_1 =:= "rt_b_append"; AlCase_1 =:= "rt_b_assoc"; AlCase_1 =:= "rt_b_member" -> true;
+                                AlCase_1 when AlCase_1 =:= "rt_cmp_i"; AlCase_1 =:= "rt_alloc"; AlCase_1 =:= "rt_alloc_clo"; AlCase_1 =:= "rt_f64_box"; AlCase_1 =:= "rt_f64_box_slow"; AlCase_1 =:= "rt_f64_unbox"; AlCase_1 =:= "rt_f64_from_i64_u"; AlCase_1 =:= "rt_i64_to_val"; AlCase_1 =:= "rt_u64_to_val"; AlCase_1 =:= "rt_val_to_i64"; AlCase_1 =:= "rt_rem_slot"; AlCase_1 =:= "rt_b_map_has"; AlCase_1 =:= "rt_b_lt"; AlCase_1 =:= "rt_b_gt"; AlCase_1 =:= "rt_b_le"; AlCase_1 =:= "rt_b_ge"; AlCase_1 =:= "rt_b_num_eq"; AlCase_1 =:= "rt_b_add"; AlCase_1 =:= "rt_b_sub"; AlCase_1 =:= "rt_b_mul"; AlCase_1 =:= "rt_b_vec_set"; AlCase_1 =:= "rt_b_vec_len"; AlCase_1 =:= "rt_b_append"; AlCase_1 =:= "rt_b_assoc"; AlCase_1 =:= "rt_b_member" -> true;
                                 _ -> nil
                             end
                     end
@@ -5457,7 +5457,12 @@ xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
         true ->
             xa_be_x64_post_peep_raw_opts(
                 Ir0,
-                case al_truthy(NoTcP) of true -> (not al_truthy(IsRtFn)); false -> nil end,
+                case al_truthy(NoTcP) of
+                    true ->
+                        ((not al_truthy(IsRtFn)) andalso
+                            (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(AirFn), "opt-size"))));
+                    false -> nil
+                end,
                 true
             );
         false -> Ir0

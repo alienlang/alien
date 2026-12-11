@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -341,7 +341,7 @@ func xaCmodXcmo2(item any) any {
 	return alAt(alTail(alTail(alTail(item))), 21)
 }
 
-// Reports whether `-O2` optimization mode is enabled, handling both bare boolean and tuple `xcmo2` forms.
+// Reports whether `-O2` optimization mode is enabled, handling both bare boolean, `'size` (`-Os`), and tuple `xcmo2` forms.
 func xaCmodO2P(mod any) any {
 	o2 := xaCmodXcmo2(mod)
 	if pairp(o2) {
@@ -349,6 +349,12 @@ func xaCmodO2P(mod any) any {
 	} else {
 		return (!(o2 == nil))
 	}
+}
+
+// Reports whether `-Os` size-aware optimization mode (`'size`) is enabled on `mod`.
+func xaCmodOptSizeP(mod any) any {
+	o2 := xaCmodXcmo2(mod)
+	return alEq(func() any { if pairp(o2) { return alHead(o2) }; return o2 }(), alSym("size"))
 }
 
 // Extracts the FBIP linear-ownership table from slot 1 of the module's `xcmo2` tuple.

@@ -3781,7 +3781,9 @@ fun xaAirLLowerDef(defItem: Any?, st: Any?): Any? {
 fun xaAirLDefFnAttrs(defItem: Any?, retcnt: Any?): Any? {
     val tag = if (xaListLen(defItem) > 14L) nth(14L, defItem) else null
     val fast = (pairp(tag) && tag.first == "fp-contract-fast")
-    val lo = if (fast != null) tag.second else tag
+    val lo1 = if (fast != null) tag.second else tag
+    val sz = (pairp(lo1) && lo1.first == "size")
+    val lo = if (sz != null) lo1.second else lo1
     val a0 = run {
         when {
             lo == "no-vec" -> {
@@ -3798,7 +3800,8 @@ fun xaAirLDefFnAttrs(defItem: Any?, retcnt: Any?): Any? {
             }
         }
     }
-    val a = if (fast != null) Pair("fp-contract-fast", a0) else a0
+    val a1 = if (sz != null) Pair("opt-size", a0) else a0
+    val a = if (fast != null) Pair("fp-contract-fast", a1) else a1
     if (retcnt < 0L) {
         return Pair("var-results", a)
     } else {

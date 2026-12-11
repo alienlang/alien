@@ -126,7 +126,8 @@
            (equal ty "f32")
            (equal ty "bool")
            (equal ty "c-ptr")
-           (equal ty "c-str"))))
+           (equal ty "c-str")
+           (equal ty "c-bytes"))))
 
 ;; Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
 (def xa-ffi-param-type-valid-p (ty)
@@ -169,7 +170,7 @@
     ((or (equal ty "i32") (equal ty "u32")) 1)
     ((or (equal ty "f64") (equal ty "f32")) "f64")
     ((equal ty "bool") "bool")
-    ((equal ty "c-str") "str")
+    ((or (equal ty "c-str") (equal ty "c-bytes")) "str")
     (t 0)))
 
 ;; Extract the lowercased atomic raw type symbol string from `raw-ty`, or nil if absent/compound.
@@ -201,7 +202,7 @@
        (equal norm-ty "f64"))
       ((equal ffi-ty "bool")
        (equal norm-ty "bool"))
-      ((equal ffi-ty "c-str")
+      ((or (equal ffi-ty "c-str") (equal ffi-ty "c-bytes"))
        (equal norm-ty "str"))
       (t nil))))
 
@@ -225,8 +226,8 @@
          (let* ((ps (xa-ffi-parse-params-loop-opts raw-ps nil nil (cat ctx " c-fn") nil t))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
-             ((equal rty "c-str")
-              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as c-fn return type"))))
+             ((or (equal rty "c-str") (equal rty "c-bytes"))
+              (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as c-fn return type"))))))
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid c-fn return type " (str raw-ret))))))
              (t
@@ -258,6 +259,8 @@
                (cond
                  ((equal ty "void")
                   (error (cat "FFI error in " (cat ctx ": void is only allowed as a return type"))))
+                 ((and (equal ty "c-bytes") (or allow-cfn in-cfn))
+                  (error (cat "FFI error in " (cat ctx ": c-bytes is only supported in export-c parameters in v1"))))
                  ((null (xa-ffi-atomic-param-type-valid-p ty))
                   (error (cat "FFI error in " (cat ctx (cat ": invalid FFI parameter type " (str raw-ty))))))
                  (t
@@ -312,8 +315,8 @@
                 (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx t nil))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
-             ((equal rty "c-str")
-              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
+             ((or (equal rty "c-str") (equal rty "c-bytes"))
+              (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as return type in v1"))))))
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
              (t
@@ -381,8 +384,8 @@
                   (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil nil))
                   (rty (xa-ffi-type-tok raw-ret)))
              (cond
-               ((equal rty "c-str")
-                (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
+               ((or (equal rty "c-str") (equal rty "c-bytes"))
+                (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as return type in v1"))))))
                ((null (xa-ffi-ret-type-valid-p rty))
                 (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
                (t
@@ -415,8 +418,8 @@
                 (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil t))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
-             ((equal rty "c-str")
-              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
+             ((or (equal rty "c-str") (equal rty "c-bytes"))
+              (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as return type in v1"))))))
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
              (t
@@ -1426,6 +1429,7 @@
     ((equal ty "bool") "bool")
     ((equal ty "c-ptr") "void *")
     ((equal ty "c-str") "const char *")
+    ((equal ty "c-bytes") "const uint8_t *")
     ((equal ty "void") "void")
     (t (error (cat "FFI error: unknown FFI type for C99 header: " (str ty))))))
 
@@ -1515,9 +1519,14 @@
     (let* ((p (car ps))
            (pnm0 (xa-ffi-c-param-name (car p) idx))
            (pnm (xa-ffi-c99-dedup-param pnm0 idx seen))
-           (nseen (put seen pnm t))
+           (nseen0 (put seen pnm t))
+           (is-cb (equal (cdr p) "c-bytes"))
+           (lnm (if is-cb (xa-ffi-c99-dedup-param (cat pnm "_len") idx nseen0) ""))
+           (nseen (if is-cb (put nseen0 lnm t) nseen0))
            (cty (xa-ffi-type-to-c99-with-cb (cdr p) cb-map))
-           (decl (xa-ffi-c99-decl cty pnm))
+           (decl (if is-cb
+                   (cat (xa-ffi-c99-decl "const uint8_t *" pnm) (cat ", " (xa-ffi-c99-decl "size_t" lnm)))
+                   (xa-ffi-c99-decl cty pnm)))
            (nacc (if (fx= idx 0) decl (cat acc (cat ", " decl)))))
       (xa-ffi-c99-params-loop-cb (cdr ps) (fx+ idx 1) nseen cb-map nacc))))
 
@@ -1790,6 +1799,17 @@
            (sz (xa-ffi-type-size ty))
            (is-fpr (xa-ffi-type-is-fpr-p ty)))
       (cond
+        ((equal ty "c-bytes")
+         (let* ((p-cls (if (fx< gpr max-gpr) "gpr" "stack"))
+                (p-slot (if (fx< gpr max-gpr) gpr stk-off))
+                (g1 (if (fx< gpr max-gpr) (fx+ gpr 1) gpr))
+                (s1 (if (fx< gpr max-gpr) stk-off (fx+ stk-off 8)))
+                (l-cls (if (fx< g1 max-gpr) "gpr" "stack"))
+                (l-slot (if (fx< g1 max-gpr) g1 s1))
+                (g2 (if (fx< g1 max-gpr) (fx+ g1 1) g1))
+                (s2 (if (fx< g1 max-gpr) s1 (fx+ s1 8))))
+           (xa-ffi-classify-indep8-loop (cdr ps) (fx+ idx 1) g2 fpr s2 max-gpr
+             (cons (list idx "cbytes" (cons p-cls p-slot) (cons l-cls l-slot)) acc))))
         ((and is-fpr (fx< fpr 8))
          (xa-ffi-classify-indep8-loop (cdr ps) (fx+ idx 1) gpr (fx+ fpr 1) stk-off max-gpr
            (cons (list idx "fpr" fpr sz) acc)))
@@ -1809,6 +1829,17 @@
            (is-fpr (xa-ffi-type-is-fpr-p ty))
            (is-var (and (fx> nfixed 0) (fx>= idx nfixed))))
       (cond
+        ((equal ty "c-bytes")
+         (let* ((p-cls (if (fx< gpr 8) "gpr" "stack"))
+                (p-off (if (fx< gpr 8) gpr (xa-ffi-align-up stk-off 8)))
+                (g1 (if (fx< gpr 8) (fx+ gpr 1) gpr))
+                (s1 (if (fx< gpr 8) stk-off (fx+ p-off 8)))
+                (l-cls (if (fx< g1 8) "gpr" "stack"))
+                (l-off (if (fx< g1 8) g1 (xa-ffi-align-up s1 8)))
+                (g2 (if (fx< g1 8) (fx+ g1 1) g1))
+                (s2 (if (fx< g1 8) s1 (fx+ l-off 8))))
+           (xa-ffi-classify-apple-a64-loop (cdr ps) (fx+ idx 1) g2 fpr s2 nfixed
+             (cons (list idx "cbytes" (cons p-cls p-off) (cons l-cls l-off)) acc))))
         (is-var
          (let ((off (xa-ffi-align-up stk-off 8)))
            (xa-ffi-classify-apple-a64-loop (cdr ps) (fx+ idx 1) gpr fpr (fx+ off 8) nfixed

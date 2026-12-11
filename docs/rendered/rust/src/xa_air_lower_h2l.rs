@@ -1836,7 +1836,8 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_f64_fma") ||
             (rtn == "rt_b_f32_fma") ||
             (rtn == "rt_b_f64_sqrt") ||
-            (rtn == "rt_b_f64")) {
+            (rtn == "rt_b_f64") ||
+            (rtn == "rt_b_f64_i64")) {
             "f64"
         } else if ((rtn == "rt_b_make_map") ||
             (rtn == "rt_b_map_put") ||

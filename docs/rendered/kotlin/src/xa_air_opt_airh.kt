@@ -330,6 +330,7 @@ fun xaAirOptHRtProvenFact(rtn: Any?): Any? {
             return xaAirRtSimdFact(rtn)
         }
         (rtn == "rt_b_f64" ||
+            rtn == "rt_b_f64_i64" ||
             rtn == "rt_b_f64_add" ||
             rtn == "rt_b_f64_sub" ||
             rtn == "rt_b_f64_mul" ||
@@ -1162,7 +1163,7 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
                             }
                             return Pair(a2, null)
                         }
-                        (rtn == "rt_b_f64" || rtn == "rt_b_f64_to_str") -> {
+                        (rtn == "rt_b_f64" || rtn == "rt_b_f64_i64" || rtn == "rt_b_f64_to_str") -> {
                             if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix") != null) {
                                 return Pair(xaAirOptAttrsSet(attrs, "k1", "fix"), null)
                             } else {
@@ -2976,10 +2977,14 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
         val nrets = xaListLen(xaAirFnRets(fn))
         val pureP = xaAirFnCaps(fn) == 0L
         val compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
+        val sizeP = (compactP != null || xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != null)
         val maxInsts = run {
             when {
                 compactP != null -> {
                     10L
+                }
+                sizeP != null -> {
+                    12L
                 }
                 pureP != null -> {
                     if (nrets > 1L) {
@@ -3003,13 +3008,29 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                 val term = xaAirBlkTerm(blk0)
                 val dk1 = xaAirOptSroaInlKinds(fn, dataKinds)
                 return (!(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler") != null) &&
-                    insts.size <= (if (compactP != null) 10L else if (pureP != null) 20L else 40L) &&
+                    insts.size <= run {
+                        when {
+                            compactP != null -> {
+                                10L
+                            }
+                            sizeP != null -> {
+                                12L
+                            }
+                            pureP != null -> {
+                                120L
+                            }
+                            else -> {
+                                40L
+                            }
+                        }
+                    } &&
                     xaAirOptHInlineTermOkP(term, nrets, dk1, null, xaAirFnName(fn)) != null &&
                     xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
                     xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl) != null &&
                     xaAirOptHInlineInstsOkP(insts, 0L, insts.size, valtbl, dk1, null, xaAirFnName(fn)) != null)
             }
-            (nb >= 2L &&
+            (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != null) &&
+                nb >= 2L &&
                 nrets <= 4L &&
                 if (compactP != null) nb <= 3L else if (pureP != null) nb <= (if (nrets > 1L) 12L else 360L) else nb <= (if (nrets > 1L) 28L else 36L)) -> {
                 val blk0 = blocks[0]
@@ -4945,9 +4966,11 @@ fun xaAirOptHInlineMod(hmod: Any?): Any? {
                         xaAirW13bPromoteMod(
                             xaAirIpaRetSroa(
                                 xaAirOptHInlineLeafLoopsFns(
-                                    xaAirOptHInlineLocalFns(
-                                        xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
-                                        dataKinds
+                                    xaAirIpaSpecFixnum(
+                                        xaAirOptHInlineLocalFns(
+                                            xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+                                            dataKinds
+                                        )
                                     ),
                                     dataKinds
                                 ),

@@ -1315,7 +1315,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto st = al_if(al_is_null(tt), [&]() { return nullptr; }, [&]() { return al_head(al_tail(tt)); });
   if (al_is_null(xa_nte_needed_p(st))) {
     const auto mod1pre = al_if(al_truthy(o2), [&]() { return xa_o2_precheck_mod_with(mod1c, mres0); }, [&]() { return mod1c; });
-    const auto mod1t = al_if(al_truthy(o2), [&]() { return al_nth(int64_t{0}, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done)); }, [&]() { return mod1pre; });
+    const auto mod1t0 = al_if(al_truthy(o2), [&]() { return al_nth(int64_t{0}, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done)); }, [&]() { return mod1pre; });
+    const auto mod1t = al_if(al_eq(o2, al_sym("size")), [&]() { return xa_cmod_set_o2(mod1t0, al_cons(al_sym("size"), al_tail(xa_cmod_xcmo2(mod1t0)))); }, [&]() { return mod1t0; });
     return xa_infer_types_mod_core(mod1t, (!al_truthy(pre_done)), true, defer_gtyp);
   } else {
     const auto notc = (!(al_is_null(xa_nth_safe(int64_t{6}, xa_cmod_cflags(mod1c)))));
@@ -1323,7 +1324,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     [[maybe_unused]] const auto _d = xa_nte_assert_done(mode);
     const auto mres1 = al_if(al_truthy(o2), [&]() { return xa_o2_mres_build(xa_cmod_xcmfunord(mode), xa_cmod_xcmfuns(mode), nullptr); }, [&]() { return nullptr; });
     const auto mod1pre = al_if(al_truthy(o2), [&]() { return xa_o2_precheck_mod_with(mode, mres1); }, [&]() { return mode; });
-    const auto mod1t = al_if(al_truthy(o2), [&]() { return al_nth(int64_t{0}, xa_o2_transform_mod_mres_opts(mod1pre, mres1, true)); }, [&]() { return mod1pre; });
+    const auto mod1t0 = al_if(al_truthy(o2), [&]() { return al_nth(int64_t{0}, xa_o2_transform_mod_mres_opts(mod1pre, mres1, true)); }, [&]() { return mod1pre; });
+    const auto mod1t = al_if(al_eq(o2, al_sym("size")), [&]() { return xa_cmod_set_o2(mod1t0, al_cons(al_sym("size"), al_tail(xa_cmod_xcmo2(mod1t0)))); }, [&]() { return mod1t0; });
     const auto tr = xa_infer_types_mod_core(mod1t, nullptr, true, nullptr);
     return al_cons(xa_nte_assert_done(al_head(tr)), al_tail(tr));
   }

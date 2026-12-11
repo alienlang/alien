@@ -504,7 +504,9 @@ func xaAirH2lIsF64BoxCandP(_ op: Any?, _ args: Any?, _ origArgs: Any?, _ dsts: A
                 xaAirVOpType(nth(1, args), valtbl) == "val") {
                 return (xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64") != nil ||
                     xaAirH2lOpIsKindP(nth(1, args), kmap, "f64") != nil)
-            } else if (cname == "rt_b_f64" && xaListLen(args) == 2 && xaAirVOpType(nth(1, args), valtbl) == "val") {
+            } else if ((cname == "rt_b_f64" || cname == "rt_b_f64_i64") &&
+                xaListLen(args) == 2 &&
+                xaAirVOpType(nth(1, args), valtbl) == "val") {
                 return true
             } else if xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl)) != nil {
                 return true

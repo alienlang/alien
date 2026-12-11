@@ -2547,7 +2547,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto file_path = al_get(opts, "file");
   const auto lib_p = (!(al_is_null(al_get(opts, "lib"))));
   const auto lib_pfx = al_get(opts, "lib-prefix");
-  const auto o2 = (!(al_is_null(al_get(opts, "o2"))));
+  const auto o2 = al_get(opts, "o2");
   [[maybe_unused]] const auto _chk1 = [&]() -> AlVal {
     if (al_is_str(out_obj) && (al_len(out_obj) > int64_t{0})) {
       return true;

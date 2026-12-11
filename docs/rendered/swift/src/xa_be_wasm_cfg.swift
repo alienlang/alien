@@ -1213,6 +1213,9 @@ func xaBeWasmMayGrowP(_ ins: Any?, _ ng: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     if xaBeWasmSafepointP(ins, ng) != nil {
         return true
+    } else if ((op == "call" || op == "call.u" || op == "call.rt") &&
+        ng[xaAirVCalleeName(xaAirInstArgs(ins))] != nil) {
+        return nil
     } else if (op == "call.ext.raw" ||
         op == "l.sys" ||
         op == "l.store.wb" ||
@@ -2227,6 +2230,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                     vc
                 )
             } else {
+                let vc1 = xaBeWasmLhMatchV128(ins, ii, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands)
                 return xaBeWasmLhCollectInsts(
                     insts,
                     ii + 1,
@@ -2241,7 +2245,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                     aff,
                     sar3,
                     vpPos,
-                    cands
+                    (vc1 == nil ? cands : vc1)
                 )
             }
         } else if !(op == "l.loadx" || op == "l.storex") {

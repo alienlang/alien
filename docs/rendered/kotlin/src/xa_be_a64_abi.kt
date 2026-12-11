@@ -171,6 +171,7 @@ fun xaBeA64RtNogcP(rtName: String): Boolean {
                     rtName == "rt_b_string_eq_at" ||
                     rtName == "rt_b_bytes_u32_at" ||
                     rtName == "rt_val_to_raw_i64" ||
+                    rtName == "rt_f64_from_i64_u" ||
                     rtName == "rt_w1d_in_nursery" ||
                     rtName == "rt_ffi_memcpy_raw")
             }
@@ -389,7 +390,8 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                 }
                 12L -> {
                     when {
-                        (rtName == "rt_b_futurep" ||
+                        (rtName == "rt_b_f64_i64" ||
+                            rtName == "rt_b_futurep" ||
                             rtName == "rt_b_map_len" ||
                             rtName == "rt_b_monitor" ||
                             rtName == "rt_b_numberp" ||
@@ -612,6 +614,7 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_sys_readlink" ||
                     rtName == "rt_b_unix_connect" ||
                     rtName == "rt_b_write_stdout" ||
+                    rtName == "rt_f64_from_i64_u" ||
                     rtName == "rt_f64_to_str_raw" ||
                     rtName == "rt_ffi_handle_new" ||
                     rtName == "rt_ffi_handle_get" ||
@@ -708,7 +711,8 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                 }
                 (rtName == "rt_b_bytes_scan_atom" ||
                     rtName == "rt_b_map_get_sym_raw" ||
-                    rtName == "rt_b_map_has_sym_raw") -> {
+                    rtName == "rt_b_map_has_sym_raw" ||
+                    rtName == "rt_ffi_cbytes_to_val") -> {
                     return 2L
                 }
                 (rtName == "rt_b_bytes_find_byte" ||

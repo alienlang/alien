@@ -1331,7 +1331,10 @@ func xaAirIpaSpecHofLoop(_ fs: Any?, _ orig: Any?, _ st: Any?, _ acc: Any?, _ ch
 
 /// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 func xaAirIpaSpecHof(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
-    if !(xaAirOptParAnyLoopOptP(funcs) != nil) {
+    if (!(xaAirOptParAnyLoopOptP(funcs) != nil) ||
+        (pairp(funcs) &&
+            (xaAirVHasAttrP(xaAirFnAttrs(funcs.0), "opt-size") != nil ||
+                xaAirVHasAttrP(xaAirFnAttrs(funcs.0), "wasm-compact") != nil))) {
         return funcs
     } else {
         let fm = xaAirSroaFnMap(funcs, [:])
@@ -4702,7 +4705,9 @@ private func xaAirIpaFixCands(_ funcs: Any?, _ acc: Any?) -> Any? {
         let nb = Int64(blks.count)
         let blkidx = xaAirFnBlkidx(fn)
         let nacc = ({
-            if (xaAirFnCaps(fn) == 0 &&
+            if (xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt") != nil &&
+                !(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != nil) &&
+                !(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact") != nil) &&
                 xaListLen(xaAirFnRets(fn)) == 1 &&
                 nb >= 1 &&
                 blkidx != nil &&
@@ -4711,9 +4716,10 @@ private func xaAirIpaFixCands(_ funcs: Any?, _ acc: Any?) -> Any? {
                 !(xaAirOptHInlineEntryHasPredP(blks, 0, nb, blkidx) != nil)) {
                 let blk0 = blks[0]
                 let pidxM = xaAirIpaFixPidxMap(xaAirBlkParams(blk0), 0, [:])
+                let minFix = (Int64(pidxM.count) > 6 ? 1 : 2)
                 let insts = xaAirBlkInsts(blk0)
-                let fm = (Int64(pidxM.count) < 2 ? [:] : xaAirIpaFixScanEntry(insts, 0, Int64(insts.count), pidxM, [:]))
-                if Int64(fm.count) >= 2 {
+                let fm = (Int64(pidxM.count) < minFix ? [:] : xaAirIpaFixScanEntry(insts, 0, Int64(insts.count), pidxM, [:]))
+                if Int64(fm.count) >= minFix {
                     return acc.merging([xaAirFnName(fn): (fn, fm)]) { _, new in new }
                 } else {
                     return acc
@@ -4790,7 +4796,7 @@ private func xaAirIpaFixOpP(_ opnd: Any?, _ blks: Any?, _ vt: Any?, _ incM: Any?
 }
 
 /// True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
-private func xaAirIpaFixArgsOkP(_ cargs: Any?, _ idx: Int64, _ fixIdxM: Any?, _ blks: Any?, _ vt: Any?, _ incM: Any?) -> Any? {
+func xaAirIpaFixArgsOkP(_ cargs: Any?, _ idx: Int64, _ fixIdxM: Any?, _ blks: Any?, _ vt: Any?, _ incM: Any?) -> Any? {
     if cargs == nil {
         return true
     } else if ((fixIdxM.index(forKey: idx) != nil) && !(xaAirIpaFixOpP(cargs.0, blks, vt, incM, 2) != nil)) {
@@ -4815,7 +4821,7 @@ private func xaAirIpaFixAddPfacts(_ params: Any?, _ idx: Int64, _ fixIdxM: Any?,
 }
 
 /// Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
-private func xaAirIpaFixFreshName(_ base: Any?, _ id: Int64, _ fm: Any?) -> Any? {
+func xaAirIpaFixFreshName(_ base: Any?, _ id: Int64, _ fm: Any?) -> Any? {
     let cand = (id == 0 ? base + "__fx" : base + "__fx_" + String(id))
     if (fm.index(forKey: cand) != nil) {
         return xaAirIpaFixFreshName(base, id + 1, fm)
@@ -4825,7 +4831,7 @@ private func xaAirIpaFixFreshName(_ base: Any?, _ id: Int64, _ fm: Any?) -> Any?
 }
 
 /// Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
-private func xaAirIpaFixMakeClone(_ fn: Any?, _ fixIdxM: Any?, _ newName: Any?) -> Any? {
+func xaAirIpaFixMakeClone(_ fn: Any?, _ fixIdxM: Any?, _ newName: Any?) -> Any? {
     let blks = xaAirFnBlocks(fn)
     let nb = Int64(blks.count)
     let blk0 = blks[0]
@@ -4870,8 +4876,6 @@ private func xaAirIpaFixRwInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ callerN
                 xaAirVOpTag(args.0) == "imm-sym" &&
                 !(xaAirVHasAttrP(attrs, "noinline") != nil) &&
                 !(xaAirVHasAttrP(attrs, "ret-guard") != nil) &&
-                !(xaAirVHasAttrP(attrs, "cap") != nil) &&
-                !(xaAirVHasAttrP(attrs, "caps") != nil) &&
                 !(xaAirVHasAttrP(attrs, "unique") != nil)) {
                 return String(xaAirVOpArg1(args.0))
             } else {
@@ -4932,20 +4936,9 @@ private func xaAirIpaFixRwBlks(_ blks: Any?, _ b: Int64, _ nb: Int64, _ callerNm
         let blk = blks[b]
         let insts = xaAirBlkInsts(blk)
         let r = xaAirIpaFixRwInsts(insts, 0, Int64(insts.count), callerNm, blks, vt, incM, cands, st, nil, nil)
-        let nblk = ({
-            if nth(2, r) != nil {
-                return xaAirMkBlk(
-                    b,
-                    xaAirBlkName(blk),
-                    xaAirBlkParams(blk),
-                    nth(0, r),
-                    xaAirBlkTerm(blk),
-                    xaAirBlkAttrs(blk)
-                )
-            } else {
-                return blk
-            }
-        }())
+        let rt = xaAirIpaFixRwTerm(xaAirBlkTerm(blk), callerNm, blks, vt, incM, cands, nth(1, r))
+        let bchg = (nth(2, r) != nil || nth(2, rt) != nil)
+        let nblk = (bchg != nil ? xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), nth(0, r), nth(0, rt), xaAirBlkAttrs(blk)) : blk)
         return xaAirIpaFixRwBlks(
             blks,
             b + 1,
@@ -4954,24 +4947,25 @@ private func xaAirIpaFixRwBlks(_ blks: Any?, _ b: Int64, _ nb: Int64, _ callerNm
             vt,
             incM,
             cands,
-            nth(1, r),
+            nth(1, rt),
             (nblk, acc),
-            (chg != nil || nth(2, r) != nil)
+            (chg != nil || bchg != nil)
         )
     }
 }
 
-/// True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+/// True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`.
 private func xaAirIpaFixHasSiteP(_ blks: Any?, _ b: Int64, _ nb: Int64, _ callerNm: Any?, _ cands: Any?) -> Any? {
     if b >= nb {
         return nil
-    } else if xaAirOptHInlineInstsSiteP(
-        xaAirBlkInsts(blks[b]),
-        0,
-        Int64(xaAirBlkInsts(blks[b]).count),
-        cands,
-        callerNm
-    ) != nil {
+    } else if (xaAirOptHInlineInstsSiteP(
+            xaAirBlkInsts(blks[b]),
+            0,
+            Int64(xaAirBlkInsts(blks[b]).count),
+            cands,
+            callerNm
+        ) != nil ||
+        xaAirIpaFixTermSiteP(xaAirBlkTerm(blks[b]), cands, callerNm) != nil) {
         return true
     } else {
         return xaAirIpaFixHasSiteP(blks, b + 1, nb, callerNm, cands)

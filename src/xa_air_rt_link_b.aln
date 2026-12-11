@@ -283,7 +283,20 @@
                (xa-append-fast (xa-air-rt-nonjit-sb-alts)
                  '(("rt_ffi_sb_cap_val" . "rt_err_type")
                    ("rt_ffi_sb_cap_i64" . "rt_err_type")))))
-         (a1 (if par-p a0 (xa-append-fast (xa-air-rt-compact-nopar-alts) a0)))
+         (a1a (if par-p a0
+                (xa-append-fast
+                  '(("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
+                    ("rt_w2p_sbin_drop" . "rt_lib_stop_threads_nopar")
+                    ("rt_w2p_sbin_release_all_tc" . "rt_lib_stop_threads_nopar")
+                    ("rt_w2p_sym_young_clear" . "rt_lib_stop_threads_nopar"))
+                  (xa-append-fast (xa-air-rt-compact-nopar-alts) a0))))
+         (a1 (if (not lib-p) a1a
+               (xa-append-fast
+                 '(("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar")
+                   ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
+                   ("rt_w1s_env_flag1" . "rt_lib_stop_threads_nopar")
+                   ("rt_w1s_env_old_va_cap" . "rt_lib_stop_threads_nopar"))
+                 a1a)))
          (i64-err-p (or (xa-air-rt-in-list-p "rt_err_i64_val" u-refs) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots)))
          (a2 (if clo-p a1 (cons '("rt_err_arity_clo" . "rt_err_arity") a1)))
          (a2a (if i64-err-p a2 (cons '("rt_err_i64_msg" . "rt_err_type") a2)))

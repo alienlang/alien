@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -198,7 +198,7 @@ pub fn xa_cmod_xcmo2(item: Val) -> Val {
     al_at(tail(tail(tail(item))), 21)
 }
 
-/// Reports whether `-O2` optimization mode is enabled, handling both bare boolean and tuple `xcmo2` forms.
+/// Reports whether `-O2` optimization mode is enabled, handling both bare boolean, `'size` (`-Os`), and tuple `xcmo2` forms.
 pub fn xa_cmod_o2_p(mod_: Val) -> Val {
     let o2 = xa_cmod_xcmo2(mod_);
     if pairp(o2) {
@@ -206,6 +206,12 @@ pub fn xa_cmod_o2_p(mod_: Val) -> Val {
     } else {
         (!o2.is_none())
     }
+}
+
+/// Reports whether `-Os` size-aware optimization mode (`'size`) is enabled on `mod`.
+pub fn xa_cmod_opt_size_p(mod_: Val) -> Val {
+    let o2 = xa_cmod_xcmo2(mod_);
+    al_eq((if pairp(o2) { head(o2) } else { o2 }), sym("size"))
 }
 
 /// Extracts the FBIP linear-ownership table from slot 1 of the module's `xcmo2` tuple.

@@ -5161,7 +5161,12 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 						if (!alTruthy(okT2)) {
 							return nil, alCat("[", mode, " A64-MIR-T2] ", msgT2), alWrap((nfH + nfL)), mf, mi
 						} else {
-							return true, "OK", alWrap((nfH + nfL)), mf, mi
+							okGc, msgGc := xavA64GcR14VerifyMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet())
+							if (!alTruthy(okGc)) {
+								return nil, alCat("[", mode, " A64-MIR-GC] ", msgGc), alWrap((nfH + nfL)), mf, mi
+							} else {
+								return true, "OK", alWrap((nfH + nfL)), mf, mi
+							}
 						}
 					}
 				}

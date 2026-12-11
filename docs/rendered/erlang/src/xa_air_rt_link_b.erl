@@ -560,9 +560,31 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
             [["rt_ffi_sb_cap_val" | "rt_err_type"], ["rt_ffi_sb_cap_i64" | "rt_err_type"]]
         )
     ),
-    A1 = case al_truthy(ParP) of
+    A1a = case al_truthy(ParP) of
         true -> A0;
-        false -> xa_append_fast(xa_air_rt_compact_nopar_alts(), A0)
+        false ->
+            xa_append_fast(
+                [
+                    ["rt_w2p_poa_drop" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w2p_sbin_drop" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w2p_sbin_release_all_tc" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w2p_sym_young_clear" | "rt_lib_stop_threads_nopar"]
+                ],
+                xa_append_fast(xa_air_rt_compact_nopar_alts(), A0)
+            )
+    end,
+    A1 = case (not al_truthy(LibP)) of
+        true -> A1a;
+        false ->
+            xa_append_fast(
+                [
+                    ["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w1s_env_flag1" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w1s_env_old_va_cap" | "rt_lib_stop_threads_nopar"]
+                ],
+                A1a
+            )
     end,
     I64ErrP = case xa_air_rt_in_list_p("rt_err_i64_val", URefs) of
         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;

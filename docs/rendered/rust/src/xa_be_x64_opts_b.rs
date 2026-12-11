@@ -47,7 +47,7 @@ pub fn xa_be_x64_mv_user_call_p(tgt: Val) -> Val {
                 xa_be_x64_peep_rt_sv_p(tgt),
                 || {
                     match tgt {
-                        "rt_cmp_i" | "rt_alloc" | "rt_alloc_clo" | "rt_f64_box" | "rt_f64_box_slow" | "rt_f64_unbox" | "rt_i64_to_val" | "rt_u64_to_val" | "rt_val_to_i64" | "rt_rem_slot" | "rt_b_map_has" | "rt_b_lt" | "rt_b_gt" | "rt_b_le" | "rt_b_ge" | "rt_b_num_eq" | "rt_b_add" | "rt_b_sub" | "rt_b_mul" | "rt_b_vec_set" | "rt_b_vec_len" | "rt_b_append" | "rt_b_assoc" | "rt_b_member" => {
+                        "rt_cmp_i" | "rt_alloc" | "rt_alloc_clo" | "rt_f64_box" | "rt_f64_box_slow" | "rt_f64_unbox" | "rt_f64_from_i64_u" | "rt_i64_to_val" | "rt_u64_to_val" | "rt_val_to_i64" | "rt_rem_slot" | "rt_b_map_has" | "rt_b_lt" | "rt_b_gt" | "rt_b_le" | "rt_b_ge" | "rt_b_num_eq" | "rt_b_add" | "rt_b_sub" | "rt_b_mul" | "rt_b_vec_set" | "rt_b_vec_len" | "rt_b_append" | "rt_b_assoc" | "rt_b_member" => {
                             true
                         }
                         _ => {
@@ -4789,7 +4789,14 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
     };
     let single_ret_p = (if al_truthy(&(noguard_p)) { xa_be_x64_single_ret_fn_p(air_fn) } else { None });
     let ir1 = if al_truthy(&(single_ret_p)) {
-        xa_be_x64_post_peep_raw_opts(ir0, (if al_truthy(&(no_tc_p)) { (!al_truthy(&(is_rt_fn))) } else { None }), true)
+        xa_be_x64_post_peep_raw_opts(ir0, if al_truthy(&(no_tc_p)) {
+            (
+                (!al_truthy(&(is_rt_fn))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "opt-size")))))
+            )
+        } else {
+            None
+        }, true)
     } else {
         ir0
     };

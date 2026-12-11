@@ -1213,7 +1213,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return xa_air_h2l_op_is_kind_p(al_nth(int64_t{1}, args), kmap, "f64");
           }
         );
-      } else if (al_equal(cname, "rt_b_f64") &&
+      } else if ((al_equal(cname, "rt_b_f64") || al_equal(cname, "rt_b_f64_i64")) &&
         (xa_list_len(args) == int64_t{2}) &&
         al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val")) {
         return true;

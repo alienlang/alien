@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3286,8 +3286,8 @@ def xa_air_h2l_emit_f64_num(num_op, dst, facts, attrs, st):
         return tail(xa_air_h2l_box_f64_to(f_res, dst, facts, attrs, st6))
 
 # Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
-# fixnum convert or cold `rt_b_f64` + unbox).
-def xa_air_h2l_emit_f64_dyn_unboxed(num_op, dst, st):
+# fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
+def xa_air_h2l_emit_f64_dyn_unboxed_ex(num_op, dst, num_only_p, st):
     src = xa_air_h2l_st_src(st)
     wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [num_op], st)
     w = head(wr)
@@ -3307,16 +3307,350 @@ def xa_air_h2l_emit_f64_dyn_unboxed(num_op, dst, st):
     cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", [[sym("var"), head(sr)]], tail(sr))
     st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(cvr)], src), tail(cvr))
     st4 = xa_air_h2l_open_blk(sblk, None, ["cold"], st3)
-    bvr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64"], num_op], st4)
-    uvr = xa_air_h2l_emit_fresh(
-        "f64",
-        "call.rt",
-        [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(bvr)]],
-        tail(bvr)
+    uvr = (
+        xa_air_h2l_emit_fresh("f64", "call.rt", [[sym("imm-sym"), "rt_f64_from_i64_u"], num_op], st4)
+        if al_truthy(num_only_p)
+        else (
+            lambda bvr:
+                xa_air_h2l_emit_fresh(
+                    "f64",
+                    "call.rt",
+                    [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(bvr)]],
+                    tail(bvr)
+                )
+        )(xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64"], num_op], st4))
     )
     st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(uvr)], src), tail(uvr))
     st6 = xa_air_h2l_open_blk(jblk, [[f_res, "f64", None]], None, st5)
     return xa_air_h2l_st_set_f64map(st6, xa_sb_put(dst, f_res, xa_air_h2l_st_f64map(st6)))
+
+# Legacy wrapper for `xa-air-h2l-emit-f64-dyn-unboxed-ex` using general `rt_b_f64`.
+def xa_air_h2l_emit_f64_dyn_unboxed(num_op, dst, st):
+    return xa_air_h2l_emit_f64_dyn_unboxed_ex(num_op, dst, None, st)
+
+# True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
+# `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
+# local
+def xa_air_h2l_rt_num_ret_p(rtn):
+    return (
+        True
+        if al_equal(rtn, "rt_add2")
+        else (
+            True
+            if al_equal(rtn, "rt_sub2")
+            else (
+                True
+                if al_equal(rtn, "rt_mul2")
+                else (
+                    True
+                    if al_equal(rtn, "rt_div2")
+                    else (
+                        True
+                        if al_equal(rtn, "rt_mod2")
+                        else (
+                            True
+                            if al_equal(rtn, "rt_neg")
+                            else (
+                                True
+                                if al_equal(rtn, "rt_i64_to_val")
+                                else (
+                                    True
+                                    if al_equal(rtn, "rt_u64_to_val")
+                                    else (
+                                        True
+                                        if al_equal(rtn, "rt_w1d_i64_to_val")
+                                        else (
+                                            True
+                                            if al_equal(rtn, "rt_w1d_u64_to_val")
+                                            else (
+                                                True
+                                                if al_equal(rtn, "rt_b_i64_vec_ref")
+                                                else (
+                                                    True
+                                                    if al_equal(rtn, "rt_b_i32_vec_ref")
+                                                    else (
+                                                        True
+                                                        if al_equal(rtn, "rt_b_u8_vec_ref")
+                                                        else (
+                                                            True
+                                                            if al_equal(rtn, "rt_b_f64_vec_ref")
+                                                            else (
+                                                                True
+                                                                if al_equal(rtn, "rt_b_f32_vec_ref")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(rtn, "rt_b_int")
+                                                                    else (
+                                                                        True
+                                                                        if al_equal(rtn, "rt_b_f64_to_int")
+                                                                        else (
+                                                                            True
+                                                                            if al_equal(rtn, "rt_b_f64")
+                                                                            else (
+                                                                                True
+                                                                                if al_equal(rtn, "rt_b_f64_i64")
+                                                                                else (
+                                                                                    True
+                                                                                    if al_equal(rtn, "rt_b_f64_add")
+                                                                                    else (
+                                                                                        True
+                                                                                        if al_equal(rtn, "rt_b_f64_sub")
+                                                                                        else (
+                                                                                            True
+                                                                                            if al_equal(rtn, "rt_b_f64_mul")
+                                                                                            else (
+                                                                                                True
+                                                                                                if al_equal(rtn, "rt_b_f64_div")
+                                                                                                else (
+                                                                                                    True
+                                                                                                    if al_equal(rtn, "rt_b_f64_sqrt")
+                                                                                                    else (
+                                                                                                        True
+                                                                                                        if al_equal(rtn, "rt_b_f64_vec_sum")
+                                                                                                        else (
+                                                                                                            True
+                                                                                                            if al_equal(rtn, "rt_b_f64_vec_dot")
+                                                                                                            else (
+                                                                                                                True
+                                                                                                                if al_equal(rtn, "rt_b_i64_vec_sum")
+                                                                                                                else (
+                                                                                                                    True
+                                                                                                                    if al_equal(rtn, "rt_b_i32_vec_sum")
+                                                                                                                    else (
+                                                                                                                        True
+                                                                                                                        if al_equal(rtn, "rt_b_u8_vec_sum")
+                                                                                                                        else (
+                                                                                                                            True
+                                                                                                                            if al_equal(rtn, "rt_b_bytes_byte")
+                                                                                                                            else (
+                                                                                                                                True
+                                                                                                                                if al_equal(rtn, "rt_b_bytes_u16_at")
+                                                                                                                                else (
+                                                                                                                                    True
+                                                                                                                                    if al_equal(rtn, "rt_b_bytes_u32_at")
+                                                                                                                                    else (
+                                                                                                                                        True
+                                                                                                                                        if al_equal(rtn, "rt_b_bytes_u56_at")
+                                                                                                                                        else (
+                                                                                                                                            True
+                                                                                                                                            if al_equal(rtn, "rt_b_bytes_u64_at")
+                                                                                                                                            else (
+                                                                                                                                                True
+                                                                                                                                                if al_equal(rtn, "rt_b_bytes_i64_at")
+                                                                                                                                                else (
+                                                                                                                                                    True
+                                                                                                                                                    if al_equal(rtn, "rt_b_length")
+                                                                                                                                                    else (
+                                                                                                                                                        True
+                                                                                                                                                        if al_equal(rtn, "rt_b_len")
+                                                                                                                                                        else (
+                                                                                                                                                            True
+                                                                                                                                                            if al_equal(rtn, "rt_b_string_length")
+                                                                                                                                                            else (
+                                                                                                                                                                True
+                                                                                                                                                                if al_equal(rtn, "rt_b_vec_len")
+                                                                                                                                                                else (
+                                                                                                                                                                    True
+                                                                                                                                                                    if al_equal(rtn, "rt_b_map_len")
+                                                                                                                                                                    else (
+                                                                                                                                                                        True
+                                                                                                                                                                        if al_equal(rtn, "rt_b_slice_len")
+                                                                                                                                                                        else (
+                                                                                                                                                                            True
+                                                                                                                                                                            if al_equal(rtn, "rt_b_char_code")
+                                                                                                                                                                            else (
+                                                                                                                                                                                True
+                                                                                                                                                                                if al_equal(rtn, "rt_b_char_code_at")
+                                                                                                                                                                                else (
+                                                                                                                                                                                    True
+                                                                                                                                                                                    if al_equal(rtn, "rt_b_i64_popcnt")
+                                                                                                                                                                                    else (
+                                                                                                                                                                                        True
+                                                                                                                                                                                        if al_equal(rtn, "rt_b_i64_ctz")
+                                                                                                                                                                                        else (
+                                                                                                                                                                                            True
+                                                                                                                                                                                            if al_equal(rtn, "rt_b_i64_clz")
+                                                                                                                                                                                            else al_or(string_eq_at(rtn, 0, "rt_b_fx"), lambda: string_eq_at(rtn, 0, "rt_b_u64"))
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
+# local
+def xa_air_h2l_phi_edges_num_p(ops, bname, pos, valtbl, blocks, kmap, fuel, seen_any):
+    if (ops is None):
+        return seen_any
+    elif (al_eq(xa_air_v_op_tag(head(ops)), sym("blk-ref")) and
+        al_equal(xa_air_v_op_arg1(head(ops)), bname)):
+        ea = xa_air_v_op_arg2(head(ops))
+        if ((pos < xa_list_len(ea)) and
+            al_truthy(xa_air_h2l_op_is_num_p(nth(pos, ea), valtbl, blocks, kmap, fuel))):
+            return xa_air_h2l_phi_edges_num_p(tail(ops), bname, pos, valtbl, blocks, kmap, fuel, True)
+        else:
+            return sym("fail")
+    elif al_eq(xa_air_v_op_tag(head(ops)), sym("sw-arm")):
+        return xa_air_h2l_phi_edges_num_p(cons(nth(2, head(ops)), tail(ops)), bname, pos, valtbl, blocks, kmap, fuel, seen_any)
+    else:
+        return xa_air_h2l_phi_edges_num_p(tail(ops), bname, pos, valtbl, blocks, kmap, fuel, seen_any)
+
+# Scan blocks `b..nb-1` checking that every incoming edge to block `bname` passes a numeric arg at `pos`.
+# local
+def xa_air_h2l_phi_blks_num_p(blocks, b, nb, bname, pos, valtbl, kmap, fuel, seen_any):
+    if (b >= nb):
+        return seen_any
+    else:
+        tm = xa_air_blk_term(al_vec_ref(blocks, b))
+        r = (
+            seen_any
+            if (tm is None)
+            else xa_air_h2l_phi_edges_num_p(xa_air_term_args(tm), bname, pos, valtbl, blocks, kmap, fuel, seen_any)
+        )
+        if al_eq(r, sym("fail")):
+            return None
+        else:
+            return xa_air_h2l_phi_blks_num_p(blocks, al_wrap((b + 1)), nb, bname, pos, valtbl, kmap, fuel, r)
+
+# Return 0-based index of parameter `vn` in `bparams`, or -1 if absent.
+# local
+def xa_air_h2l_bparam_pos(bparams, vn, i):
+    if (bparams is None):
+        return -1
+    elif al_equal(xa_air_v_param_name(head(bparams)), vn):
+        return i
+    else:
+        return xa_air_h2l_bparam_pos(tail(bparams), vn, al_wrap((i + 1)))
+
+# True when AIR-H operand `opnd` is statically guaranteed to be an integer or f64 (never a string).
+# local
+def xa_air_h2l_op_is_num_p(opnd, valtbl, blocks, kmap, fuel):
+    tg = xa_air_v_op_tag(opnd)
+    if (al_eq(tg, sym("imm-i")) or al_eq(tg, sym("imm-f"))):
+        return True
+    elif (not al_eq(tg, sym("var"))):
+        return None
+    else:
+        vn = xa_air_v_op_arg1(opnd)
+        km = (None if (kmap is None) else kmap.get(vn))
+        ve = xa_air_v_val_entry(vn, valtbl)
+        if (al_equal(km, "fix") or al_equal(km, "f64") or al_equal(km, "bigint")):
+            return True
+        elif (ve is None):
+            return None
+        elif al_truthy((
+            lambda kk:
+                (
+                    True
+                    if al_equal(kk, "fix")
+                    else (
+                        True
+                        if al_equal(kk, "f64")
+                        else (True if al_equal(kk, "bigint") else xa_air_v_has_fact_p(nth(2, ve), "fix"))
+                    )
+                )
+        )(xa_air_h2l_op_known_kind(opnd, kmap, valtbl, blocks))):
+            return True
+        elif (numberp(nth(3, ve)) and
+            (nth(3, ve) >= 0) and
+            numberp(nth(4, ve)) and
+            (nth(4, ve) >= 0) and
+            (not (blocks is None)) and
+            (nth(3, ve) < al_len(blocks))):
+            ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, nth(3, ve))), nth(4, ve))
+            op = str(xa_air_inst_op(ins))
+            ias = xa_air_inst_args(ins)
+            if (al_equal(op, "h.add") or
+                al_equal(op, "h.sub") or
+                al_equal(op, "h.mul") or
+                al_equal(op, "h.div") or
+                al_equal(op, "h.mod") or
+                al_equal(op, "h.f64.box") or
+                al_equal(op, "l.fix.word") or
+                al_truthy(string_eq_at(op, 0, "h.fx."))):
+                return True
+            elif (al_equal(op, "h.const") and
+                pairp(ias) and
+                (al_eq(xa_air_v_op_tag(head(ias)), sym("imm-i")) or
+                    al_eq(xa_air_v_op_tag(head(ias)), sym("imm-f")))):
+                return True
+            elif (al_equal(op, "call.rt") and pairp(ias) and al_eq(xa_air_v_op_tag(head(ias)), sym("imm-sym"))):
+                return xa_air_h2l_rt_num_ret_p(str(xa_air_v_op_arg1(head(ias))))
+            elif (al_equal(op, "l.select") and (fuel > 0) and al_num_eq(xa_list_len(ias), 3)):
+                return xa_air_h2l_select_num_p(nth(1, ias), nth(2, ias), valtbl, blocks, kmap, al_wrap((fuel - 1)))
+            elif ((al_equal(op, "h.refine") or al_equal(op, "h.check")) and (fuel > 0) and pairp(ias)):
+                return xa_air_h2l_op_is_num_p((nth(1, ias) if al_equal(op, "h.check") else nth(0, ias)), valtbl, blocks, kmap, al_wrap((fuel - 1)))
+            else:
+                return None
+        elif ((fuel > 0) and
+            numberp(nth(3, ve)) and
+            (nth(3, ve) > 0) and
+            (nth(4, ve) < 0) and
+            (not (blocks is None)) and
+            (nth(3, ve) < al_len(blocks))):
+            blk = al_vec_ref(blocks, nth(3, ve))
+            pos = xa_air_h2l_bparam_pos(xa_air_blk_params(blk), vn, 0)
+            return (
+                (
+                    xa_air_h2l_phi_blks_num_p(blocks, 0, al_len(blocks), xa_air_blk_name(blk), pos, valtbl, kmap, al_wrap((fuel - 1)), None)
+                    if (pos >= 0)
+                    else None
+                )
+                if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))
+                else None
+            )
+        else:
+            return None
+
+# Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only).
+# local
+def xa_air_h2l_select_num_p(a, b, valtbl, blocks, kmap, fuel):
+    return (
+        xa_air_h2l_op_is_num_p(b, valtbl, blocks, kmap, fuel)
+        if al_truthy(xa_air_h2l_op_is_num_p(a, valtbl, blocks, kmap, fuel))
+        else None
+    )
 
 # Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
 # guards/boxing when proven safe), with cold runtime fallback.
@@ -4385,7 +4719,7 @@ def xa_air_h2l_lower_rt_number(ins, dsts, orig_args, args, facts, src, attrs, va
             (not (xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0) is None)) or
             al_truthy(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64")))):
         return xa_air_h2l_emit_f64_to_int(cname, nth(1, args), xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"), dst, st0)
-    elif (al_equal(cname, "rt_b_f64") and
+    elif ((al_equal(cname, "rt_b_f64") or al_equal(cname, "rt_b_f64_i64")) and
         al_num_eq(xa_list_len(args), 2) and
         al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
         b_const = xa_air_h2l_const_fixnum(nth(1, args), valtbl, blocks)
@@ -4394,16 +4728,33 @@ def xa_air_h2l_lower_rt_number(ins, dsts, orig_args, args, facts, src, attrs, va
             if (not (b_const is None))
             else xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
         )
+        uvf = xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)
+        kf64 = (True if (not (uvf is None)) else xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"))
         non_str = (
             al_bool((not al_truthy(xa_air_h2l_op_may_be_kind_p(nth(1, orig_args), kmap, valtbl, blocks, "string")))) or
             al_bool((not al_truthy(xa_air_h2l_op_may_be_kind_p(nth(1, args), kmap, valtbl, blocks, "string"))))
         )
+        num_p = (
+            True
+            if al_equal(cname, "rt_b_f64_i64")
+            else (
+                non_str
+                if al_truthy(non_str)
+                else al_or(
+                    xa_air_h2l_op_is_num_p(nth(1, orig_args), valtbl, blocks, kmap, 3),
+                    lambda: xa_air_h2l_op_is_num_p(nth(1, args), valtbl, blocks, kmap, 3)
+                )
+            )
+        )
         if al_truthy(kfix1):
             return xa_air_h2l_emit_f64_from_fix(nth(1, args), b_const, dst, facts, attrs, st0)
-        elif al_truthy(non_str):
-            return xa_air_h2l_emit_f64_num(nth(1, args), dst, facts, attrs, st0)
+        elif al_truthy(kf64):
+            fr = xa_air_h2l_unbox_f64_chk(nth(1, args), True, None, src, st0)
+            return tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
         elif ((not (dst is None)) and al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0)))):
-            return xa_air_h2l_emit_f64_dyn_unboxed(nth(1, args), dst, st0)
+            return xa_air_h2l_emit_f64_dyn_unboxed_ex(nth(1, args), dst, num_p, st0)
+        elif al_truthy(num_p):
+            return xa_air_h2l_emit_f64_num(nth(1, args), dst, facts, attrs, st0)
         else:
             return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
     elif (al_equal(cname, "rt_b_f64_to_str") and

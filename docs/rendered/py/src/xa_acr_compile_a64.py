@@ -1447,7 +1447,7 @@ def xa_acr_compile_a64_obj_cli():
     file_path = opts.get("file")
     lib_p = al_bool((not (opts.get("lib") is None)))
     lib_pfx = opts.get("lib-prefix")
-    o2 = al_bool((not (opts.get("o2") is None)))
+    o2 = opts.get("o2")
     _chk1 = (
         True
         if (stringp(out_obj) and (al_len(out_obj) > 0))

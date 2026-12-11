@@ -751,7 +751,32 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
             [cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
         )
     )
-    a1 = (a0 if al_truthy(par_p) else xa_append_fast(xa_air_rt_compact_nopar_alts(), a0))
+    a1a = (
+        a0
+        if al_truthy(par_p)
+        else xa_append_fast(
+            [
+                cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+                cons("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
+                cons("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+                cons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
+            ],
+            xa_append_fast(xa_air_rt_compact_nopar_alts(), a0)
+        )
+    )
+    a1 = (
+        a1a
+        if (not al_truthy(lib_p))
+        else xa_append_fast(
+            [
+                cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
+            ],
+            a1a
+        )
+    )
     i64_err_p = al_or(
         xa_air_rt_in_list_p("rt_err_i64_val", u_refs),
         lambda: xa_air_rt_in_list_p("rt_err_i64_val", extra_roots)

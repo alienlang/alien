@@ -2269,13 +2269,16 @@
 (def xa-air-l-def-fn-attrs (def-item retcnt)
   (let* ((tag (if (fx> (xa-list-len def-item) 14) (nth 14 def-item) nil))
          (fast (and (pairp tag) (eq (car tag) 'fp-contract-fast)))
-         (lo (if fast (cdr tag) tag))
+         (lo1 (if fast (cdr tag) tag))
+         (sz (and (pairp lo1) (eq (car lo1) 'size)))
+         (lo (if sz (cdr lo1) lo1))
          (a0 (cond
                ((eq lo 'no-vec) (list "loop-opt" "no-loop-vec"))
                ((eq lo 'acr-preempt) (list "loop-opt" "acr-preempt"))
                ((not (null lo)) (list "loop-opt"))
                (t nil)))
-         (a (if fast (cons "fp-contract-fast" a0) a0)))
+         (a1 (if sz (cons "opt-size" a0) a0))
+         (a (if fast (cons "fp-contract-fast" a1) a1)))
     (if (fx< retcnt 0) (cons "var-results" a) a)))
 
 ;; Lower all top-level module definitions in order, appending any lifted lambda functions and finalized

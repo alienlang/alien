@@ -5876,7 +5876,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
             if (!al_truthy(ok_t2)) {
               return std::make_tuple(false, al_cat("[", mode, " A64-MIR-T2] ", msg_t2), al_fx_add(nf_h, nf_l), mf, mi);
             } else {
-              return std::make_tuple(true, "OK", al_fx_add(nf_h, nf_l), mf, mi);
+              const auto [ok_gc, msg_gc] = xav_a64_gc_r14_verify_mod(mir_fns, lmod, cfgm, xav_rt_strict_noalloc_set());
+              if (!al_truthy(ok_gc)) {
+                return std::make_tuple(false, al_cat("[", mode, " A64-MIR-GC] ", msg_gc), al_fx_add(nf_h, nf_l), mf, mi);
+              } else {
+                return std::make_tuple(true, "OK", al_fx_add(nf_h, nf_l), mf, mi);
+              }
             }
           }
         }

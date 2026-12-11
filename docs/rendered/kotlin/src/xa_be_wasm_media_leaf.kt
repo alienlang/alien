@@ -4742,19 +4742,11 @@ fun xaBeWasmScfgEmitGuardedLoop(blks: Any?, bi: Any?, le: Any?, lend: Any?, nlbl
     }
     val fxFast0 = ((fx_2 + ("mchk-skip" to skFast)) + ("vp-skip" to vpFast))
     val fxFast = if (bm1 != null) (fxFast0 + ("b32-map" to bm1)) else fxFast0
+    val simdM = if (canB32 != null && !(xaBeWasmO(mc, "no-simd") != null) && !(xaBeWasmO(mc, "compact") != null)) xaBeWasmF64x2MatchDist(blks, bi, le, ivSym, bm1, fxFast) else null
+    val preR = if (simdM == null) Pair(nth(1L, hb), nth(2L, hb)) else xaBeWasmEmitF64x2DistPreloop(simdM, fxFast, nth(2L, hb), nth(1L, hb))
     val rf = xaBeWasmScfgEmitInnerLoop(
-        blks,
-        bi,
-        le,
-        nlbl,
-        stgts,
-        inlif,
-        iskip,
-        lsIf,
-        fxFast,
-        nth(2L, hb),
-        nth(1L, hb),
-        ivSym
+        blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fxFast, preR.second,
+        preR.first, ivSym
     )
     val rs = xaBeWasmScfgEmitInnerLoop(
         blks,
@@ -6412,19 +6404,41 @@ private fun xaBeWasmVlhGuardSpecs(specs: Any?, ivOp: Any?, fx_2: Any?, mc: Any?,
 }
 
 // Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+// Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+// `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
 fun xaBeWasmVmemAddrUnck(base: Any?, off: Any?, maxMo: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
-    if (xaAirVOpTag(off) == "imm-i") {
-        val k = xaAirVOpArg1(off)
-        val r0 = xaBeWasmOp(base, 126L, null, fx_2, mc, acc)
-        if (k >= 0L && k <= maxMo) {
-            return listOf(xaObjWasmOp(167L, r0.first), r0.second, k)
-        } else {
-            return listOf(xaObjWasmOp(167L, xaObjWasmOp(124L, xaObjWasmI64Const(k, r0.first))), r0.second, 0L)
+    val bm = fx_2["b32-map"]
+    val bl = if (bm != null && xaAirVOpTag(base) == "var") bm[xaAirVOpArg1(base).toString()] else null
+    val sp = fx_2["mchk-span"]
+    val aff = if (sp == null) null else sp["aff"]
+    val ap = if (aff != null && xaAirVOpTag(off) == "var") aff[xaAirVOpArg1(off).toString()] else null
+    val il = if (bm != null && ap != null && ap.second >= 0L && ap.second <= maxMo) bm[ap.first] else null
+    when {
+        il != null -> {
+            val r0 = run {
+                if (bl != null) {
+                    Pair(xaObjWasmLocalGet(bl, acc), mc)
+                } else {
+                    val rb = xaBeWasmOp(base, 126L, null, fx_2, mc, acc)
+                    Pair(xaObjWasmOp(167L, rb.first), rb.second)
+                }
+            }
+            return listOf(xaObjWasmOp(106L, xaObjWasmLocalGet(il, r0.first)), r0.second, ap.second)
         }
-    } else {
-        val r0 = xaBeWasmOp(base, 126L, null, fx_2, mc, acc)
-        val r1 = xaBeWasmOp(off, 126L, null, fx_2, r0.second, r0.first)
-        return listOf(xaObjWasmOp(167L, xaObjWasmOp(124L, r1.first)), r1.second, 0L)
+        xaAirVOpTag(off) == "imm-i" -> {
+            val k = xaAirVOpArg1(off)
+            val r0 = xaBeWasmOp(base, 126L, null, fx_2, mc, acc)
+            if (k >= 0L && k <= maxMo) {
+                return listOf(xaObjWasmOp(167L, r0.first), r0.second, k)
+            } else {
+                return listOf(xaObjWasmOp(167L, xaObjWasmOp(124L, xaObjWasmI64Const(k, r0.first))), r0.second, 0L)
+            }
+        }
+        else -> {
+            val r0 = xaBeWasmOp(base, 126L, null, fx_2, mc, acc)
+            val r1 = xaBeWasmOp(off, 126L, null, fx_2, r0.second, r0.first)
+            return listOf(xaObjWasmOp(167L, xaObjWasmOp(124L, r1.first)), r1.second, 0L)
+        }
     }
 }
 
@@ -6444,7 +6458,20 @@ fun xaBeWasmEmitVmem(ins: Any?, bi: Any?, ii: Any?, storeP: Any?, fx_2: Any?, mc
     val _vi = xaBeWasmVinfo(if (storeP != null) xaBeWasmVopTy(nth(3L, args), fx_2) else xaAirVDstType(dsts.first))
     val skip = fx_2["mchk-skip"]
     val unck = (skip != null && (skip[(bi * 4294967296L) + ii]) != null)
-    val r0 = if (unck != null) xaBeWasmVmemAddrUnck(nth(1L, args), nth(2L, args), 4096L, fx_2, mc, acc) else xaBeWasmVmemAddr(nth(1L, args), nth(2L, args), fx_2, mc, acc)
+    val r0 = run {
+        when {
+            unck != null -> {
+                xaBeWasmVmemAddrUnck(nth(1L, args), nth(2L, args), 4096L, fx_2, mc, acc)
+            }
+            xaBeWasmInlineMemP(bi, fx_2, mc) != null -> {
+                val ri = xaBeWasmAddrInline(nth(1L, args), nth(2L, args), 16L, fx_2, mc, acc)
+                listOf(ri.first, ri.second, xaBeWasmMoff(nth(2L, args)))
+            }
+            else -> {
+                xaBeWasmVmemAddr(nth(1L, args), nth(2L, args), fx_2, mc, acc)
+            }
+        }
+    }
     if (storeP != null) {
         val r1 = xaBeWasmOp(nth(3L, args), 123L, null, fx_2, nth(1L, r0), r0.first)
         return Pair(xaBeWasmStoreTyO("vec", nth(2L, r0), r1.first), r1.second)

@@ -166,6 +166,7 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_string_eq_at") orelse
                     (RtName =:= "rt_b_bytes_u32_at") orelse
                     (RtName =:= "rt_val_to_raw_i64") orelse
+                    (RtName =:= "rt_f64_from_i64_u") orelse
                     (RtName =:= "rt_w1d_in_nursery") orelse
                     (RtName =:= "rt_ffi_memcpy_raw"));
                 18 -> ((RtName =:= "rt_b_string_length") orelse
@@ -321,7 +322,8 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                 end
                                             end
                                         end;
-                                        12 -> case ((RtName =:= "rt_b_futurep") orelse
+                                        12 -> case ((RtName =:= "rt_b_f64_i64") orelse
+                                            (RtName =:= "rt_b_futurep") orelse
                                             (RtName =:= "rt_b_map_len") orelse
                                             (RtName =:= "rt_b_monitor") orelse
                                             (RtName =:= "rt_b_numberp") orelse
@@ -524,6 +526,7 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             (RtName =:= "rt_b_sys_readlink") orelse
             (RtName =:= "rt_b_unix_connect") orelse
             (RtName =:= "rt_b_write_stdout") orelse
+            (RtName =:= "rt_f64_from_i64_u") orelse
             (RtName =:= "rt_f64_to_str_raw") orelse
             (RtName =:= "rt_ffi_handle_new") orelse
             (RtName =:= "rt_ffi_handle_get") orelse
@@ -600,7 +603,8 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 true -> 1;
                 false -> case ((RtName =:= "rt_b_bytes_scan_atom") orelse
                     (RtName =:= "rt_b_map_get_sym_raw") orelse
-                    (RtName =:= "rt_b_map_has_sym_raw")) of
+                    (RtName =:= "rt_b_map_has_sym_raw") orelse
+                    (RtName =:= "rt_ffi_cbytes_to_val")) of
                     true -> 2;
                     false -> case ((RtName =:= "rt_b_bytes_find_byte") orelse
                         (RtName =:= "rt_b_bytes_patch_u32") orelse

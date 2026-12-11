@@ -762,7 +762,10 @@
 
 ;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 (def xa-air-ipa-spec-hof (funcs data-kinds)
-  (if (not (xa-air-opt-par-any-loop-opt-p funcs))
+  (if (or (not (xa-air-opt-par-any-loop-opt-p funcs))
+          (and (pairp funcs)
+               (or (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "opt-size")
+                   (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "wasm-compact"))))
     funcs
     (let* ((fm (xa-air-sroa-fn-map funcs (map)))
            (st (list fm (map) (map) (map) 0 0 nil))
@@ -2776,7 +2779,9 @@
            (nb (vec-len blks))
            (blkidx (xa-air-fn-blkidx fn))
            (nacc
-             (if (and (equal (xa-air-fn-caps fn) 0)
+             (if (and (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")
+                      (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
+                      (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))
                       (fx= (xa-list-len (xa-air-fn-rets fn)) 1)
                       (fx>= nb 1)
                       (not (null blkidx))
@@ -2785,10 +2790,11 @@
                       (not (xa-air-opt-h-inline-entry-has-pred-p blks 0 nb blkidx)))
                (let* ((blk0 (vec-ref blks 0))
                       (pidx-m (xa-air-ipa-fix-pidx-map (xa-air-blk-params blk0) 0 (map)))
+                      (min-fix (if (fx> (map-len pidx-m) 6) 1 2))
                       (insts (xa-air-blk-insts blk0))
-                      (fm (if (fx< (map-len pidx-m) 2) (map)
+                      (fm (if (fx< (map-len pidx-m) min-fix) (map)
                             (xa-air-ipa-fix-scan-entry insts 0 (vec-len insts) pidx-m (map)))))
-                 (if (fx>= (map-len fm) 2) (put acc (xa-air-fn-name fn) (cons fn fm)) acc))
+                 (if (fx>= (map-len fm) min-fix) (put acc (xa-air-fn-name fn) (cons fn fm)) acc))
                acc)))
       (xa-air-ipa-fix-cands (cdr funcs) nacc))))
 
@@ -2841,7 +2847,7 @@
       (t nil))))
 
 ;; True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
-(def- xa-air-ipa-fix-args-ok-p (cargs (idx i64) fix-idx-m blks vt inc-m)
+(def xa-air-ipa-fix-args-ok-p (cargs (idx i64) fix-idx-m blks vt inc-m)
   (cond
     ((null cargs) t)
     ((and (has fix-idx-m idx) (not (xa-air-ipa-fix-op-p (car cargs) blks vt inc-m 2))) nil)
@@ -2861,12 +2867,12 @@
       (xa-air-ipa-fix-add-pfacts (cdr params) (fx+ idx 1) fix-idx-m (cons np acc)))))
 
 ;; Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
-(def- xa-air-ipa-fix-fresh-name (base (id i64) fm)
+(def xa-air-ipa-fix-fresh-name (base (id i64) fm)
   (let ((cand (if (fx= id 0) (cat base "__fx") (cat base (cat "__fx_" (str id))))))
     (if (has fm cand) (xa-air-ipa-fix-fresh-name base (fx+ id 1) fm) cand)))
 
 ;; Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
-(def- xa-air-ipa-fix-make-clone (fn fix-idx-m new-name)
+(def xa-air-ipa-fix-make-clone (fn fix-idx-m new-name)
   (let* ((blks (xa-air-fn-blocks fn))
          (nb (vec-len blks))
          (blk0 (vec-ref blks 0))
@@ -2893,8 +2899,6 @@
                         (eq (xa-air-v-op-tag (car args)) 'imm-sym)
                         (not (xa-air-v-has-attr-p attrs "noinline"))
                         (not (xa-air-v-has-attr-p attrs "ret-guard"))
-                        (not (xa-air-v-has-attr-p attrs "cap"))
-                        (not (xa-air-v-has-attr-p attrs "caps"))
                         (not (xa-air-v-has-attr-p attrs "unique")))
                  (str (xa-air-v-op-arg1 (car args)))
                  nil))
@@ -2930,19 +2934,22 @@
     (let* ((blk (vec-ref blks b))
            (insts (xa-air-blk-insts blk))
            (r (xa-air-ipa-fix-rw-insts insts 0 (vec-len insts) caller-nm blks vt inc-m cands st nil nil))
-           (nblk (if (nth 2 r)
+           (rt (xa-air-ipa-fix-rw-term (xa-air-blk-term blk) caller-nm blks vt inc-m cands (nth 1 r)))
+           (bchg (or (nth 2 r) (nth 2 rt)))
+           (nblk (if bchg
                    (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
-                     (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                     (nth 0 r) (nth 0 rt) (xa-air-blk-attrs blk))
                    blk)))
-      (xa-air-ipa-fix-rw-blks blks (fx+ b 1) nb caller-nm vt inc-m cands (nth 1 r)
-        (cons nblk acc) (or chg (nth 2 r))))))
+      (xa-air-ipa-fix-rw-blks blks (fx+ b 1) nb caller-nm vt inc-m cands (nth 1 rt)
+        (cons nblk acc) (or chg bchg)))))
 
-;; True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+;; True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`.
 (def- xa-air-ipa-fix-has-site-p (blks (b i64) (nb i64) caller-nm cands)
   (cond
     ((fx>= b nb) nil)
-    ((xa-air-opt-h-inline-insts-site-p (xa-air-blk-insts (vec-ref blks b)) 0
-       (vec-len (xa-air-blk-insts (vec-ref blks b))) cands caller-nm)
+    ((or (xa-air-opt-h-inline-insts-site-p (xa-air-blk-insts (vec-ref blks b)) 0
+           (vec-len (xa-air-blk-insts (vec-ref blks b))) cands caller-nm)
+         (xa-air-ipa-fix-term-site-p (xa-air-blk-term (vec-ref blks b)) cands caller-nm))
      t)
     (t (xa-air-ipa-fix-has-site-p blks (fx+ b 1) nb caller-nm cands))))
 
