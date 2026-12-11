@@ -45,7 +45,18 @@ object AlienMedia {
         val icc: ByteArray?,
         val exif: ByteArray?,
         val xmp: ByteArray?,
-    )
+    ) {
+        val hasIcc: Boolean get() = icc != null && icc.isNotEmpty()
+        val hasExif: Boolean get() = exif != null && exif.isNotEmpty()
+        val hasXmp: Boolean get() = xmp != null && xmp.isNotEmpty()
+        val totalBytes: Int get() = (icc?.size ?: 0) + (exif?.size ?: 0) + (xmp?.size ?: 0)
+
+        fun xmpUtf8OrNull(): String? {
+            val bytes = xmp
+            if (bytes == null || bytes.isEmpty()) return null
+            return bytes.toString(Charsets.UTF_8)
+        }
+    }
 
     fun abiVersion(): Int = nativeAbiVersion()
 
