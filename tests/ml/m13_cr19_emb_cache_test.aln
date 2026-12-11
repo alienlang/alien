@@ -352,7 +352,32 @@
            (st-decode-err-p
              (ok "craft-cs-abc"
                  (rm/st-encode e-ok (put (put (put (map) "num_tables" "2") "dim" "4") "cache_slots" "abc")))))
-    (print "[OK] cr19_emb_cache_hostile_safetensors (16 hostile decode cases fail-closed without raising)")
+    (let* ((nan (f64/ 0.0 0.0))
+           (inf (f64/ 1.0 0.0))
+           (bs-nan (ec/backing-store-put-row (ec/backing-store-init 2 4) 0 0 (f32-vec-make 4 nan)))
+           (bs-neg (ec/backing-store-put-opt (ec/backing-store-init 2 4) 0 0 (f32-vec-make 4 -0.5))))
+      (check "hostile: encode NaN weight rejected" (eq (car (ec/emb-cache-safetensors-encode bs-nan 4)) 'err))
+      (check "hostile: encode negative opt_state rejected" (eq (car (ec/emb-cache-safetensors-encode bs-neg 4)) 'err))
+      (check "hostile: decode NaN weight rejected"
+             (st-decode-err-p
+               (craft-st (list (rm/make-stentry "row_ids" "I64" (list 1) r1)
+                               (rm/make-stentry "table_ids" "I64" (list 1) t1)
+                               (rm/make-stentry "weights" "F32" (list 1 4) (rm/st-pack-f32v (f32-vec-make 4 nan))))
+                         "2" "4")))
+      (check "hostile: decode Inf weight rejected"
+             (st-decode-err-p
+               (craft-st (list (rm/make-stentry "row_ids" "I64" (list 1) r1)
+                               (rm/make-stentry "table_ids" "I64" (list 1) t1)
+                               (rm/make-stentry "weights" "F32" (list 1 4) (rm/st-pack-f32v (f32-vec-make 4 inf))))
+                         "2" "4")))
+      (check "hostile: decode negative opt_state rejected"
+             (st-decode-err-p
+               (craft-st (list (rm/make-stentry "opt_state" "F32" (list 1 4) (rm/st-pack-f32v (f32-vec-make 4 -1.0)))
+                               (rm/make-stentry "row_ids" "I64" (list 1) r1)
+                               (rm/make-stentry "table_ids" "I64" (list 1) t1)
+                               (rm/make-stentry "weights" "F32" (list 1 4) w1))
+                         "2" "4"))))
+    (print "[OK] cr19_emb_cache_hostile_safetensors (21 hostile decode/encode cases fail-closed without raising)")
     t))
 
 ;; Verifies host-side overflow, bounds, BackingStore key validation, and EmbCacheCfg/StepCfg hardening.
