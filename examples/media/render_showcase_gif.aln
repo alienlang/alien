@@ -11,6 +11,7 @@
 (import result :as res)
 (import image :as img)
 (import image_codec :as ic)
+(import gif :as gif)
 (import gif_encode :as gife)
 (import png :as png)
 (import jpeg_enc :as jenc)
@@ -260,7 +261,7 @@
          ((b1 !u8-vec) (fill-rect b0 cw ch 0 0 cw 44 17 25 51))
          ((b2 !u8-vec) (fill-rect b1 cw ch 0 43 cw 45 56 189 248))
          ((b3 !u8-vec) (draw-text b2 cw ch "ALIEN MOBILE MEDIA STUDIO" 0 14 10 2 230 238 252))
-         ((b4 !u8-vec) (draw-text b3 cw ch "PURE ALIEN CODECS + ZERO-IMPORT WASM32 + 59 LEAN4" 0 14 30 1 56 189 248))
+         ((b4 !u8-vec) (draw-text b3 cw ch "PURE ALIEN CODECS + ZERO-IMPORT WASM32 + LEAN4 PROVEN" 0 14 30 1 56 189 248))
          ((b5 !u8-vec) (fill-rect b4 cw ch 14 56 324 344 14 21 38))
          ((b6 !u8-vec) (draw-box b5 cw ch 14 56 310 288 38 52 86))
          ((b7 !u8-vec) (draw-text b6 cw ch badge 0 24 66 1 52 211 153))
@@ -357,32 +358,28 @@
          (im11 (render-base-frame f-p3 3 "STAGE 3: PRESET 3 - VIVID" "PIPELINE: SAT + CONTRAST + BRIGHT" "PRESET: VIVID" bj bv bl bp 0))
          (im12 (render-base-frame f-p4 3 "STAGE 3: PRESET 4 - VIGNETTE" "PIPELINE: RADIAL VIGNETTE" "PRESET: VIGNETTE" bj bv bl bp 0))
          (im13 (render-base-frame f-p5 3 "STAGE 3: PRESET 5 - 3D LUT CINEMA" "PIPELINE: 33X33X33 TETRAHEDRAL LUT" "PRESET: 3D LUT CINEMA" bj bv bl bp 0))
-         (im14 (render-base-frame rt-jpg 4 "STAGE 4: LIVE JPEG Q80 RE-ENCODE" "ENCODER: BASELINE JPEG (RFC 1091)" (cat "OUTPUT: " (str bj) " BYTES (ROUND-TRIP OK)") bj bv bl bp 1))
+         (im14 (render-base-frame rt-jpg 4 "STAGE 4: LIVE JPEG Q80 RE-ENCODE" "ENCODER: BASELINE JPEG (ITU-T T.81)" (cat "OUTPUT: " (str bj) " BYTES (ROUND-TRIP OK)") bj bv bl bp 1))
          (im15 (render-base-frame rt-vp8 4 "STAGE 4: LIVE WEBP VP8 Q80" "ENCODER: WEBP LOSSY VP8 (RFC 6386)" (cat "OUTPUT: " (str bv) " BYTES (ROUND-TRIP OK)") bj bv bl bp 2))
          (im16 (render-base-frame rt-vp8l 4 "STAGE 4: LIVE WEBP VP8L LOSSLESS" "ENCODER: WEBP VP8L (RFC 9649)" (cat "OUTPUT: " (str bl) " BYTES (ROUND-TRIP OK)") bj bv bl bp 3))
          (im17 (render-base-frame rt-png 4 "STAGE 4: LIVE PNG LOSSLESS" "ENCODER: PNG DEFLATE + PAETH" (cat "OUTPUT: " (str bp) " BYTES (ROUND-TRIP OK)") bj bv bl bp 4)))
     (cons (list im0 im1 im2 im3 im4 im5 im6 im7 im8 im9 im10 im11 im12 im13 im14 im15 im16 im17)
           (list 35 35 35 35 40 40 40 40 50 55 55 55 55 65 70 70 70 85))))
 
-;; Counts Graphic Control Extension frames (21 F9 04) in a GIF89a byte string.
-(def- count-gif-frames ((data str) (i i64) (n i64) (acc i64)) -> i64
-  (cond
-    ((fx>= (fx+ i 2) n) acc)
-    ((and (fx= (byte data i) 33) (fx= (byte data (fx+ i 1)) 249) (fx= (byte data (fx+ i 2)) 4))
-     (count-gif-frames data (fx+ i 3) n (fx+ acc 1)))
-    (t (count-gif-frames data (fx+ i 1) n acc))))
-
 ;; Reads little-endian u16 from str at offset off.
 (def- read-u16le ((s str) (off i64)) -> i64
   (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
 
-;; Verifies GIF89a header, exact 640x400 dimensions, frame count, and 1.5 MiB cap.
+;; Verifies GIF89a header, exact 640x400 dimensions, decoded frame count via lib/gif, and 1.5 MiB cap.
 (def- verify-gif-bytes ((bytes str) (expected-frames i64)) -> bool
   (let* ((n (len bytes))
          (hdr-ok (and (fx> n 32) (fx<= n 1572864) (string-eq-at bytes 0 "GIF89a")))
          (w (if hdr-ok (read-u16le bytes 6) 0))
          (h (if hdr-ok (read-u16le bytes 8) 0))
-         (fc (if hdr-ok (count-gif-frames bytes 0 n 0) 0)))
+         (fc (if hdr-ok
+               (match (gif/gif-decode-frames-opts bytes (ic/codec-default-limits))
+                 ((res/Ok anim) (len (gif/gifanimation-frames anim)))
+                 ((res/Err _) 0))
+               0)))
     (and hdr-ok (fx= w 640) (fx= h 400) (fx= fc expected-frames))))
 
 ;; Checks whether CLI arguments contain --check.

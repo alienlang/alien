@@ -1028,6 +1028,15 @@
           (progn (print "[PASS] sdk_c_test: AMM_PROFILE=0/1, -fshort-enums (all 7 AMM_TESTING modes), and prod build") (list 0 0))
           (list tot 0))))))
 
+;; Verifies docs/assets/alien-media-showcase.gif freshness and GIF89a structure via render_showcase_gif.aln --check.
+(def- showcase-gif-check () -> (list i64) (!io !fs-ro !exec)
+  (let* ((arun (if (sh/file-exists? "build/alien-run") "build/alien-run" "alien-run"))
+         (r (sh/exec-cmd (list (timeout-path) "120" arun "--lib-dir" "lib"
+                               "examples/media/render_showcase_gif.aln" "--check") "")))
+    (if (= (at r 0) 0)
+      (progn (print "[PASS] examples/media/render_showcase_gif.aln --check") (list 0 0))
+      (progn (print "[FAIL] examples/media/render_showcase_gif.aln --check") (show (at r 1) (at r 2)) (list 1 0)))))
+
 ;; Parent entry: self-check, suites in parallel, R4/R5 env matrices, C11 SDK, wasm32 parity, chart/extraction freshness, oracles.
 (def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier) ===")))
@@ -1046,10 +1055,11 @@
          (wsk (nth 1 wpl))
          (_ (print "=== chart and extraction freshness ==="))
          (cf (charts-fresh)) (ef (extraction-fresh)) (bt (bench-self-test)) (ct (classify-self-test alien tmp))
+         (sgc (showcase-gif-check))
          (w4p (w4-prod-check alien tmp))
          (rn (results-negatives tmp))
          (av (availability-checks tmp))
-         (c1 (+ (nth 0 r4e) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps))))))))))))))
+         (c1 (+ (nth 0 r4e) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 sgc) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps)))))))))))))))
          (o (if oracles (run-oracles tmp alien) (list 0 0)))
          (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
          (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5e) (+ (nth 1 sdkc) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct))))))))))))))))
