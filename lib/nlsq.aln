@@ -9,7 +9,9 @@
   (import autodiff :as fwd)
   (import autodiff_rev :as rev)
   (import nlsq_linear :as lin)
-  (import raster_math :as rm)
+
+  ;; IEEE-754 less-than-or-equal (nil on NaN), keeping nlsq independent of raster_math.
+  (def- f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
 
   (type ResidualFn (fn (f64-vec) f64-vec))
   (type JacobianFn (fn (f64-vec) f64-vec))
@@ -56,7 +58,7 @@
   (def- ordered? ((lo f64-vec) (hi f64-vec) (i i64) (n i64)) -> bool
     (if (fx= i n) t
       (let ((a (f64-vec-ref lo i)) (b (f64-vec-ref hi i)))
-        (and (rm/f64-le a b)
+        (and (f64-le a b)
              (or (f64= (f64- a a) 0.0) (f64< a 0.0))
              (or (f64= (f64- b b) 0.0) (f64> b 0.0))
              (ordered? lo hi (fx+ i 1) n)))))
@@ -69,7 +71,7 @@
            (fx> (nlsqoptions-max-evals o) 0) (fx<= (nlsqoptions-max-evals o) 33554432)
            (nonnegative? (nlsqoptions-ftol o)) (nonnegative? (nlsqoptions-xtol o))
            (nonnegative? (nlsqoptions-gtol o)) (nonnegative? (nlsqoptions-lambda0 o))
-           (rm/f64-le (nlsqoptions-lambda0 o) 1.0e30)
+           (f64-le (nlsqoptions-lambda0 o) 1.0e30)
            (or (and (fx= (f64-vec-len lo) 0) (fx= (f64-vec-len hi) 0))
                (and (fx= (f64-vec-len lo) n) (fx= (f64-vec-len hi) n) (ordered? lo hi 0 n))))))
 
@@ -109,9 +111,9 @@
              (a (if (fx= (i32-vec-ref active i) 0) (if (f64> gv 0.0) gv (f64- 0.0 gv)) 0.0)))
         (projected-norm g active (fx+ i 1) n (if (f64> a acc) a acc)))))
 
-  ;; Accumulates half the squared residual norm in a fixed and portable order.
+  ;; Accumulates half the squared residual norm in a fixed left-to-right order (#505 BCE).
   (def- cost-loop ((r f64-vec) (i i64) (m i64) (acc f64)) -> f64
-    (if (fx= i m) acc
+    (if (fx>= i m) acc
       (let ((v (f64-vec-ref r i))) (cost-loop r (fx+ i 1) m (f64+ acc (f64* (f64* 0.5 v) v))))))
 
   ;; Exact zero residuals imply stationarity without evaluating a Jacobian.
@@ -150,9 +152,9 @@
            (ftol (nlsqoptions-ftol o)) (xtol (nlsqoptions-xtol o)))
       (cond
         ((and (f64= cost 0.0) (zero-residuals? r 0 (model-m model))) (finish next 'gtol))
-        ((and (f64> rho 0.25) (rm/f64-le actual (f64* ftol (state-cost s))) (rm/f64-le pred (f64* ftol (state-cost s))))
+        ((and (f64> rho 0.25) (f64-le actual (f64* ftol (state-cost s))) (f64-le pred (f64* ftol (state-cost s))))
          (finish next 'ftol))
-        ((rm/f64-le (lin/norm-inf p 0 n 0.0) (f64* xtol (f64+ xtol (lin/norm-inf x 0 n 0.0))))
+        ((f64-le (lin/norm-inf p 0 n 0.0) (f64* xtol (f64+ xtol (lin/norm-inf x 0 n 0.0))))
          (finish next 'xtol))
         (t (iterate model o next)))))
 
@@ -198,7 +200,7 @@
                            (state-damping s) (state-nu s))))
                 (if (not (and (f64= (f64- c c) 0.0) (ad/ad-finite-vec? g))) (res/Err "nlsq: nonfinite normal gradient")
                   (let ((a (active-set o x g 0 n (i32-vec-make n 0))))
-                    (if (rm/f64-le (projected-norm g a 0 n 0.0) (nlsqoptions-gtol o)) (finish s1 'gtol)
+                    (if (f64-le (projected-norm g a 0 n 0.0) (nlsqoptions-gtol o)) (finish s1 'gtol)
                       (let ((gram (lin/normal-hessian j n m)))
                         (if (ad/ad-finite-vec? gram) (attempt model o s1 (make-local j g gram a))
                           (res/Err "nlsq: nonfinite normal matrix")))))))))))))
