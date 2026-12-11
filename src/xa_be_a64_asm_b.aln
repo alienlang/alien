@@ -1088,7 +1088,7 @@
        copy-m and-m slot-m0 qslot-m0 ext-m kt cmp-sig mvclr-p edge-m acc))
     (t
      (let* ((ins0 (car xs))
-            (ins (if (null copy-m) ins0 (xa-be-a64-peep-copy-prop ins0 copy-m)))
+            (ins (if (null copy-m) ins0 (xa-be-a64-peep-copy-prop-fpd ins0 copy-m fpd)))
             (r1 (cdr xs))
             (op (car ins))
             (fpd-hit (and (not (fx= fpd 0)) (xa-be-a64-peep-fpd-store-hit-p ins fpd)))
