@@ -2674,9 +2674,13 @@
 (def- xal-elf-u16le ((bs str) (off i64)) -> i64
   (fxor (at bs off) (fxshl (at bs (fx+ off 1)) 8)))
 
-;; Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+;; Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+;; so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 (def- xal-elf-u64le ((bs str) (off i64)) -> i64
-  (fxor (xal-u32-le bs off) (fxshl (xal-u32-le bs (fx+ off 4)) 32)))
+  (let ((hi (xal-u32-le bs (fx+ off 4))))
+    (if (fx>= hi 268435456)
+      -1
+      (fxor (xal-u32-le bs off) (fxshl hi 32)))))
 
 ;; True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
 (def- xal-elf-shstr-eq-bss-p ((bs str) (pos i64) (lim i64)) -> bool
@@ -2744,7 +2748,7 @@
                 (sh-addr (xal-elf-u64le bs (fx+ bss-hdr 16)))
                 (sh-sz-off (fx+ bss-hdr 32))
                 (sh-sz (xal-elf-u64le bs sh-sz-off)))
-           (if (not (and (fx>= sh-addr p-vaddr) (fx>= sh-sz 0)
+           (if (not (and (fx>= p-vaddr 0) (fx>= p-memsz 0) (fx>= sh-addr p-vaddr) (fx>= sh-sz 0)
                          (fx= (fx+ sh-addr sh-sz) (fx+ p-vaddr p-memsz))))
              nil
              (let* ((delta (fx- bss-size 180224))
