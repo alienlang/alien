@@ -349,20 +349,45 @@
   ;; 7. Dedicated Full-Duplex Writer & Reader Connection Actors
   ;; ---------------------------------------------------------------------------
 
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p):
+  ;; registration-free local actor liveness check (no monitor allocation per send/recv).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
   ;; Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
   (def- ws-flush-write-acks () -> bool !actors
     (recv-match
       ((WsWriteAck _ _ _) (ws-flush-write-acks))
       ((:after 0) t)))
 
-  ;; Synchronously request writer actor to transmit one frame, returning t on success.
+  ;; Wait up to rem-ms for writer's acknowledgement, checking liveness on doubling slices so a closed or
+  ;; crashed writer returns nil promptly instead of stalling for 30 s.
+  (def- ws-await-write-ack ((writer (pid WsWriterCmd)) (slice-ms i64) (rem-ms i64)) -> bool !actors
+    (if (fx<= rem-ms 0)
+      nil
+      (let* ((w (if (fx< rem-ms slice-ms) rem-ms slice-ms))
+             (st (recv-match
+                   ((WsWriteAck from ok _) :when (equal from writer) (if ok 'ok 'fail))
+                   ((:after w) 'wait))))
+        (cond
+          ((eq st 'ok) t)
+          ((eq st 'fail) nil)
+          ((__acr_rt_pid_alive writer)
+           (ws-await-write-ack writer (if (fx< slice-ms 500) (fx* slice-ms 2) 500) (fx- rem-ms w)))
+          (t
+           (recv-match
+             ((WsWriteAck from ok _) :when (equal from writer) ok)
+             ((:after 0) nil)))))))
+
+  ;; Synchronously request writer actor to transmit one frame, returning t on success (nil immediately if dead).
   (def- writer-send-frame ((writer (pid WsWriterCmd)) (opcode i64) (fin bool) (payload str)) -> bool !actors
     (ws-flush-write-acks)
-    (let ((me (self)))
-      (send writer (WsWriteFrame me opcode fin payload))
-      (recv-match
-        ((WsWriteAck from ok _) :when (equal from writer) ok)
-        ((:after 30000) nil))))
+    (if (not (__acr_rt_pid_alive writer))
+      nil
+      (let ((me (self)))
+        (send writer (WsWriteFrame me opcode fin payload))
+        (ws-await-write-ack writer 50 30000))))
 
   ;; Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
   (def- ws-writer-loop ((fd i64) (is-client bool) (write-tmo i64)
@@ -688,14 +713,17 @@
           "Connection: Upgrade\r\n"
           "Sec-WebSocket-Accept: " ,accept "\r\n\r\n"))
 
-  ;; The client Upgrade request for host:port at req-path with key ws-key.
+  ;; The client Upgrade request for host:port at req-path with key ws-key (bracketing raw IPv6 literals).
   (defmacro ws-client-req-wire (req-path host port ws-key)
-    `(cat "GET " ,req-path " HTTP/1.1\r\n"
-          "Host: " ,host ":" (str ,port) "\r\n"
-          "Upgrade: websocket\r\n"
-          "Connection: Upgrade\r\n"
-          "Sec-WebSocket-Key: " ,ws-key "\r\n"
-          "Sec-WebSocket-Version: 13\r\n\r\n"))
+    `(let ((host-hdr# (if (and (fx> (len ,host) 0) (fx>= (bytes-find-byte ,host 0 58) 0) (not (fx= (byte ,host 0) 91)))
+                        (cat "[" ,host "]")
+                        ,host)))
+       (cat "GET " ,req-path " HTTP/1.1\r\n"
+            "Host: " host-hdr# ":" (str ,port) "\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: " ,ws-key "\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n")))
 
   ;; t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
   ;; (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
@@ -822,22 +850,52 @@
       ((:after 1000) nil))
     (ws-flush-read-answers))
 
+  ;; Wait indefinitely for reader's answer, checking liveness on doubling slices so a closed/dead reader never hangs.
+  (def- ws-await-read-inf ((reader (pid WsReaderCmd)) (slice-ms i64)) -> (? WsMessage) !actors
+    (let ((got (recv-match
+                 ((WsReadAns from msg) :when (equal from reader) (cons t msg))
+                 ((:after slice-ms) (cons nil nil)))))
+      (cond
+        ((car got) (cdr got))
+        ((__acr_rt_pid_alive reader)
+         (ws-await-read-inf reader (if (fx< slice-ms 500) (fx* slice-ms 2) 1000)))
+        (t
+         (recv-match
+           ((WsReadAns from msg) :when (equal from reader) msg)
+           ((:after 0) nil))))))
+
+  ;; Wait up to rem-ms for reader's answer, returning nil promptly if reader exits and abandoning it on deadline miss.
+  (def- ws-await-read-bounded ((reader (pid WsReaderCmd)) (slice-ms i64) (rem-ms i64)) -> (? WsMessage) !actors
+    (if (fx<= rem-ms 0)
+      (progn (ws-abandon-reader reader) nil)
+      (let* ((w (if (fx< rem-ms slice-ms) rem-ms slice-ms))
+             (got (recv-match
+                    ((WsReadAns from msg) :when (equal from reader) (cons t msg))
+                    ((:after w) (cons nil nil)))))
+        (cond
+          ((car got) (cdr got))
+          ((fx<= (fx- rem-ms w) 0) (ws-abandon-reader reader) nil)
+          ((__acr_rt_pid_alive reader)
+           (ws-await-read-bounded reader (if (fx< slice-ms 500) (fx* slice-ms 2) 1000) (fx- rem-ms w)))
+          (t
+           (recv-match
+             ((WsReadAns from msg) :when (equal from reader) msg)
+             ((:after 0) nil)))))))
+
   ;; Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-  ;; Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
-  ;; timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
+  ;; Values < 0 or > 1e12 ms wait until a message arrives or the reader exits, 0 polls non-blockingly, and
+  ;; other values return nil on timeout (killing an unresponsive reader after timeout-ms + 5 s).
   (def acr-ws-recv-timeout ((conn WsConn) (timeout-ms i64)) -> (? WsMessage) !actors
     (let ((me (self))
           (reader (wsconn-reader conn)))
       (ws-flush-read-answers)
-      (send reader (WsReadMsg me timeout-ms))
-      (if (or (fx< timeout-ms 0) (fx> timeout-ms 1000000000000))
-        (recv-match
-          ((WsReadAns from msg) :when (equal from reader) msg))
-        (recv-match
-          ((WsReadAns from msg) :when (equal from reader) msg)
-          ((:after (fx+ timeout-ms 5000))
-           (ws-abandon-reader reader)
-           nil)))))
+      (if (not (__acr_rt_pid_alive reader))
+        nil
+        (progn
+          (send reader (WsReadMsg me timeout-ms))
+          (if (or (fx< timeout-ms 0) (fx> timeout-ms 1000000000000))
+            (ws-await-read-inf reader 50)
+            (ws-await-read-bounded reader 50 (fx+ timeout-ms 5000)))))))
 
   ;; Receive the next WebSocket message using the connection's configured read timeout.
   (def acr-ws-recv ((conn WsConn)) -> (? WsMessage) !actors
@@ -1390,33 +1448,34 @@
               (wss-post-close writer code reason nil)
               (make-wssrdout done (make-wsmessage 'close reason code)))))))))
 
-  ;; Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-  ;; chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
-  ;; returned with a nil message.
+  ;; True when a non-negative WSS deadline has elapsed.
+  (def- wss-deadline-expired-p ((deadline-ns i64)) -> bool !io
+    (and (fx>= deadline-ns 0) (fx= (wss-ms-left deadline-ns) 0)))
+
+  ;; Wait (until the deadline, -1 = forever, 0 ms = non-blocking poll of already-queued pump chunks) for the
+  ;; pump's next chunk or EOF, returning credit for each chunk consumed and retiring the in-flight Pong on each
+  ;; writer acknowledgement; on timeout the state is returned with a nil message.
   (def- wss-rd-wait ((st WssRd) (is-client bool) (max-frame-bytes i64) (writer (pid WsWriterCmd))
                      (pump (? (pid WssPumpCmd))) (deadline-ns i64)) -> WssRdOut (!io !actors)
-    (let ((ms (if (< deadline-ns 0) -1 (wss-ms-left deadline-ns))))
-      (cond
-        ((fx= ms 0) (make-wssrdout st nil))
-        ((fx< ms 0)
-         (recv-match
-           ((WsReaderPumpData chunk)
-            (if (null pump) nil (send pump (WssPumpCredit 1)))
-            (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
-           ((WsReaderPumpEof)
-            (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))
-           ((WsWriteAck _ _ _)
-            (wss-rd-wait (wss-rd-pong-acked st writer) is-client max-frame-bytes writer pump deadline-ns))))
-        (t
-         (recv-match
-           ((WsReaderPumpData chunk)
-            (if (null pump) nil (send pump (WssPumpCredit 1)))
-            (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
-           ((WsReaderPumpEof)
-            (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))
-           ((WsWriteAck _ _ _)
-            (wss-rd-wait (wss-rd-pong-acked st writer) is-client max-frame-bytes writer pump deadline-ns))
-           ((:after ms) (make-wssrdout st nil)))))))
+    (let ((ms (if (fx< deadline-ns 0) -1 (wss-ms-left deadline-ns))))
+      (if (fx< ms 0)
+        (recv-match
+          ((WsReaderPumpData chunk)
+           (if (null pump) nil (send pump (WssPumpCredit 1)))
+           (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
+          ((WsReaderPumpEof)
+           (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))
+          ((WsWriteAck _ _ _)
+           (wss-rd-wait (wss-rd-pong-acked st writer) is-client max-frame-bytes writer pump deadline-ns)))
+        (recv-match
+          ((WsReaderPumpData chunk)
+           (if (null pump) nil (send pump (WssPumpCredit 1)))
+           (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
+          ((WsReaderPumpEof)
+           (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))
+          ((WsWriteAck _ _ _)
+           (wss-rd-wait (wss-rd-pong-acked st writer) is-client max-frame-bytes writer pump deadline-ns))
+          ((:after ms) (make-wssrdout st nil))))))
 
   ;; Apply one parsed frame: answer Pings through the one-Pong window, deliver Pongs outside fragmentation,
   ;; finish on Close, and reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
@@ -1432,12 +1491,16 @@
            (plen (len payload)))
       (cond
         ((fx= opcode 9)
-         (wss-rd-next (wss-rd-queue-pong (wss-rd-with st buf off1 2 frag-op frag-len parts fcount) writer payload)
-           is-client max-frame-bytes writer pump deadline-ns))
+         (let ((st1 (wss-rd-queue-pong (wss-rd-with st buf off1 2 frag-op frag-len parts fcount) writer payload)))
+           (if (wss-deadline-expired-p deadline-ns)
+             (make-wssrdout st1 nil)
+             (wss-rd-next st1 is-client max-frame-bytes writer pump deadline-ns))))
         ((fx= opcode 10)
          (let ((st1 (wss-rd-with st buf off1 2 frag-op frag-len parts fcount)))
            (if (fx> frag-op 0)
-             (wss-rd-next st1 is-client max-frame-bytes writer pump deadline-ns)
+             (if (wss-deadline-expired-p deadline-ns)
+               (make-wssrdout st1 nil)
+               (wss-rd-next st1 is-client max-frame-bytes writer pump deadline-ns))
              (make-wssrdout st1 (make-wsmessage 'pong payload 0)))))
         ((fx= opcode 8) (wss-rd-close-frame writer payload))
         ((fx= opcode 0)
@@ -1454,9 +1517,11 @@
                 (make-wssrdout (wss-rd-with st buf off1 2 0 0 nil 0)
                   (make-wsmessage (if (fx= frag-op 1) 'text 'binary) full 0)))))
            (t
-            (wss-rd-next (wss-rd-with st buf off1 2 frag-op (fx+ frag-len plen)
-                           (if (fx= plen 0) parts (cons payload parts)) (fx+ fcount 1))
-              is-client max-frame-bytes writer pump deadline-ns))))
+            (let ((st1 (wss-rd-with st buf off1 2 frag-op (fx+ frag-len plen)
+                         (if (fx= plen 0) parts (cons payload parts)) (fx+ fcount 1))))
+              (if (wss-deadline-expired-p deadline-ns)
+                (make-wssrdout st1 nil)
+                (wss-rd-next st1 is-client max-frame-bytes writer pump deadline-ns))))))
         ((fx> frag-op 0) (wss-rd-fail writer 1002 "data frame interleaved in fragmented message"))
         (fin
          (if (and (fx= opcode 1) (not (wire/ws-valid-utf8-p payload)))
@@ -1464,8 +1529,10 @@
            (make-wssrdout (wss-rd-with st buf off1 2 0 0 nil 0)
              (make-wsmessage (if (fx= opcode 1) 'text 'binary) payload 0))))
         (t
-         (wss-rd-next (wss-rd-with st buf off1 2 opcode plen (if (fx= plen 0) nil (list payload)) 1)
-           is-client max-frame-bytes writer pump deadline-ns)))))
+         (let ((st1 (wss-rd-with st buf off1 2 opcode plen (if (fx= plen 0) nil (list payload)) 1)))
+           (if (wss-deadline-expired-p deadline-ns)
+             (make-wssrdout st1 nil)
+             (wss-rd-next st1 is-client max-frame-bytes writer pump deadline-ns)))))))
 
   ;; Produce the next complete message from buffered plaintext, pulling pump chunks until the deadline.
   ;; Pending chunks are joined only once enough bytes for the next parse step have arrived.
