@@ -3940,6 +3940,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
         ),
         xrtMkJob(
             "temp-cmd",
+            "m8-simd-copy-bce-a64",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "m8t4",
+                xrtAlnScript(repo, "tests/compiler/m8_simd_copy_bce_a64_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "o2-licm-loopsroa-soundness",
             "",
             listOf(

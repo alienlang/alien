@@ -70,6 +70,10 @@ func xaAirOptBwLin(_ a: Any?, _ cx: Any?, _ k: Any?, _ d: Int64) -> Any? {
             return xaAirOptBwLin(nth(1, `as`), cx, k + c0, d + 1)
         } else if (op == "l.sub" && numberp(c1) && xaAirOptLicmVarP(nth(0, `as`)) != nil) {
             return xaAirOptBwLin(nth(0, `as`), cx, k - c1, d + 1)
+        } else if (op == "l.or" && numberp(c1) && xaAirOptOrDisjointP(nth(0, `as`), c1, cx) != nil) {
+            return xaAirOptBwLin(nth(0, `as`), cx, k + c1, d + 1)
+        } else if (op == "l.or" && numberp(c0) && xaAirOptOrDisjointP(nth(1, `as`), c0, cx) != nil) {
+            return xaAirOptBwLin(nth(1, `as`), cx, k + c0, d + 1)
         } else if (op == "l.val.bits" && n == 1 && xaAirOptBwTag0FwP(nth(0, `as`), cx) != nil) {
             return xaAirOptBwLin((xaAirOptLoopDefArgs(nth(0, `as`), cx)).0, cx, k, d + 1)
         } else if (op == "l.val.bits" &&

@@ -1811,8 +1811,8 @@ function xaAirOptLoopLinStr(l, y, lp, fx) {
 
 /**
  * Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
- * invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
- * constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+ * invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+ * disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
  */
 /** @param {bigint} d */
 function xaAirOptLoopLin(a, b, lp, iv, fx, d) {
@@ -1837,6 +1837,10 @@ function xaAirOptLoopLin(a, b, lp, iv, fx, d) {
     return null;
   } else if ((al_equal(op, "l.add") || al_equal(op, "l.sub"))) {
     return xaAirOptLoopLinAdd(xaAirOptLoopLin1(x, b, lp, iv, fx, d), xaAirOptLoopLin1(y, b, lp, iv, fx, d), (al_equal(op, "l.add") ? 1n : -1n));
+  } else if ((al_equal(op, "l.or") && numberp(ky) && al_truthy(xaAirOptOrDisjointP(x, ky, fx)))) {
+    return xaAirOptLoopLinAdd(xaAirOptLoopLin1(x, b, lp, iv, fx, d), xaAirOptLoopLinMk(0n, null, null, ky), 1n);
+  } else if ((al_equal(op, "l.or") && numberp(kx) && al_truthy(xaAirOptOrDisjointP(y, kx, fx)))) {
+    return xaAirOptLoopLinAdd(xaAirOptLoopLin1(y, b, lp, iv, fx, d), xaAirOptLoopLinMk(0n, null, null, kx), 1n);
   } else if ((al_equal(op, "l.shl") && numberp(ky) && (ky >= 0n) && (ky <= 20n))) {
     return xaAirOptLoopLinAdd([0n, null, null, 0n], xaAirOptLoopLin1(x, b, lp, iv, fx, d), al_wrap((1n << (ky & 63n))));
   } else if ((!(al_equal(op, "l.mul")))) {
