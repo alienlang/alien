@@ -122,6 +122,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) NSArray<UISwipeGestureRecognizer *> *swipeGestures;
 @property(nonatomic, strong) UIRefreshControl *refreshControl;
 @property(nonatomic) BOOL desiredRefreshing;
+@property(nonatomic) BOOL desiredFocused;
 @property(nonatomic) uint32_t a11yTraitsMask;
 @property(nonatomic, copy) NSString *imageUri;
 @property(nonatomic, copy) NSString *imagePlaceholder;
@@ -498,6 +499,7 @@ static int ui_reset(void *c) {
   AMUIKitNode *n;
   for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) {
     if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
+    n.desiredFocused = NO;
     [n.view removeFromSuperview];
   }
   for (AMUIKitSheetController *sc in v.presentedSheets) {
@@ -665,6 +667,7 @@ static int ui_destroy(void *c, uint32_t id) {
   if (!n)
     return AM_ERR_INVALID;
   if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
+  n.desiredFocused = NO;
   if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
   if (n.refreshControl) { [n.refreshControl endRefreshing]; n.refreshControl = nil; }
   if (n.blurView) { [n.blurView removeFromSuperview]; n.blurView = nil; }

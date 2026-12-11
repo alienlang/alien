@@ -120,10 +120,12 @@ if (patch.reset) this.teardown();
 for (const [id, r] of E) if (!N.has(id)) this.drop(id, r);
 for (const id of cr) this.create(N.get(id));
 for (const p of st) if (N.has(p)) E.get(p).box.replaceChildren(...N.get(p).children.map((c) => E.get(c).el));
-for (const id of td) if (N.has(id)) this.apply(N.get(id), old.nodes.get(id), cr.has(id));
+const fQ = [];
+for (const id of td) if (N.has(id)) this.apply(N.get(id), old.nodes.get(id), cr.has(id), fQ);
 for (const o of sc) { const r = E.get(o.id); if (r?.list && (o.op === 15 || o.jump > r.list.jump)) { r.list.jump = o.jump; this.setScroll(r, o.target); } }
 if (st.has(0) || patch.reset) this.present(sh, patch.reset);
 else this.layers.forEach((l, i) => this.sizeL(l, sh.stack[i], sh));
+for (const [el, fc] of fQ) fc ? el.focus?.() : el.blur?.();
 this.committed = sh; this.cb.modalChanged(count, sh.stack.length);
 }
 ghostPop(sh) {
@@ -153,7 +155,7 @@ for (const t of "pointerdown touchstart wheel keydown".split(" ")) el.addEventLi
 }
 el.dataset.amId = n.id; this.els.set(n.id, r);
 }
-apply(n, prev, fresh) {
+apply(n, prev, fresh, fQ) {
 const r = this.els.get(n.id), p = n.p, str = n.s, k = n.kind, text = str[100] ?? "", v = visual(p), el = this.mount.amHook?.(n, r) || r.el;
 const fz = p[3] ?? 224, fw = p[4] ?? 400;
 if (n.f) ST(el, { left: px(n.f[0]), top: px(n.f[1]), width: px(n.f[2]), height: px(n.f[3]) });
@@ -175,7 +177,7 @@ if (el.type !== tp) { el.amIme = 0; el.type = tp; }
 el.inputMode = it === 2 ? "numeric" : "";
 el.enterKeyHint = IT[5 + (p[31] | 0)] || ""; el.placeholder = str[101] ?? "";
 if (!el.amIme && (this.doc.activeElement !== el || (p[13] | 0) & 1)) el.value = text;
-if ((prev?.p[32] | 0) !== fc) fc ? el.focus?.() : el.blur?.();
+if ((prev?.p[32] | 0) !== fc) fQ ? fQ.push([el, fc]) : (fc ? el.focus?.() : el.blur?.());
 }
 if (k === 7) {
 if (/^[\w.-]+(\/[\w.-]+)*$/.test(str[102] || "") && !str[102].includes("..")) { const u = this.assetUrl(str[102]); if (el.amSrc !== u) el.src = el.amSrc = u; }
