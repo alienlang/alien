@@ -239099,9 +239099,10 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       ((stp-d-off ldp-d-off stp-q-off ldp-q-off)
        (fx>= (nth 3 ins) 29))
       ((movz movk movn adr-lbl adr-lbl-add adr-ldr-x cset cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-        cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm tst-bm0 br blr fmov-xd fmov-xs fcvtzs-xd
+        cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm tst-bm0 br fmov-xd fmov-xs fcvtzs-xd
         v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30)))
+      (blr t)
       ((mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64 and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
         cmp-r cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr adr-str-x)
        (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)))
@@ -239149,6 +239150,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
              nil)))
         ((and seen-pro (equal ins '(mov-rr 31 29)) (pairp (cdr xs)) (equal (nth 1 xs) '(ldp-post 29 30 31 2)))
          (xa-be-a64-rcs-can-strip-frame-p (cdr (cdr xs)) t))
+        ((eq (car ins) 'bl)
+         (if (and (xa-be-a64-peep-noreturn-trap-p (nth 1 ins))
+                  (pairp (cdr xs)) (eq (car (car (cdr xs))) 'brk))
+           (xa-be-a64-rcs-can-strip-frame-p (cdr xs) seen-pro)
+           nil))
         ((xa-be-a64-rcs-uses-fp-sp-lr-p ins) nil)
         (t (xa-be-a64-rcs-can-strip-frame-p (cdr xs) seen-pro))))))
 

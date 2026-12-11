@@ -1453,7 +1453,8 @@ xa_be_a64_rcs_uses_fp_sp_lr_p(Ins) ->
             (al_nth(2, Ins) =:= 30) orelse
             (al_nth(3, Ins) >= 29));
         AlCase_9 when AlCase_9 =:= 'stp-d-off'; AlCase_9 =:= 'ldp-d-off'; AlCase_9 =:= 'stp-q-off'; AlCase_9 =:= 'ldp-q-off' -> (al_nth(3, Ins) >= 29);
-        AlCase_10 when AlCase_10 =:= movz; AlCase_10 =:= movk; AlCase_10 =:= movn; AlCase_10 =:= 'adr-lbl'; AlCase_10 =:= 'adr-lbl-add'; AlCase_10 =:= 'adr-ldr-x'; AlCase_10 =:= cset; AlCase_10 =:= cbz; AlCase_10 =:= cbnz; AlCase_10 =:= 'cbz-far'; AlCase_10 =:= 'cbnz-far'; AlCase_10 =:= tbz; AlCase_10 =:= tbnz; AlCase_10 =:= 'tbz-far'; AlCase_10 =:= 'tbnz-far'; AlCase_10 =:= 'cmp-i'; AlCase_10 =:= 'cmn-i'; AlCase_10 =:= 'cmp-i12'; AlCase_10 =:= 'cmn-i12'; AlCase_10 =:= 'ccmp-i'; AlCase_10 =:= 'tst-bm'; AlCase_10 =:= 'tst-bm0'; AlCase_10 =:= br; AlCase_10 =:= blr; AlCase_10 =:= 'fmov-xd'; AlCase_10 =:= 'fmov-xs'; AlCase_10 =:= 'fcvtzs-xd'; AlCase_10 =:= 'v-umov-b'; AlCase_10 =:= 'v-umov-h'; AlCase_10 =:= 'v-umov-s'; AlCase_10 =:= 'v-umov-d'; AlCase_10 =:= 'v-smov-b'; AlCase_10 =:= 'v-smov-h'; AlCase_10 =:= 'v-smov-s' -> ((al_nth(1, Ins) =:= 29) orelse (al_nth(1, Ins) =:= 30));
+        AlCase_10 when AlCase_10 =:= movz; AlCase_10 =:= movk; AlCase_10 =:= movn; AlCase_10 =:= 'adr-lbl'; AlCase_10 =:= 'adr-lbl-add'; AlCase_10 =:= 'adr-ldr-x'; AlCase_10 =:= cset; AlCase_10 =:= cbz; AlCase_10 =:= cbnz; AlCase_10 =:= 'cbz-far'; AlCase_10 =:= 'cbnz-far'; AlCase_10 =:= tbz; AlCase_10 =:= tbnz; AlCase_10 =:= 'tbz-far'; AlCase_10 =:= 'tbnz-far'; AlCase_10 =:= 'cmp-i'; AlCase_10 =:= 'cmn-i'; AlCase_10 =:= 'cmp-i12'; AlCase_10 =:= 'cmn-i12'; AlCase_10 =:= 'ccmp-i'; AlCase_10 =:= 'tst-bm'; AlCase_10 =:= 'tst-bm0'; AlCase_10 =:= br; AlCase_10 =:= 'fmov-xd'; AlCase_10 =:= 'fmov-xs'; AlCase_10 =:= 'fcvtzs-xd'; AlCase_10 =:= 'v-umov-b'; AlCase_10 =:= 'v-umov-h'; AlCase_10 =:= 'v-umov-s'; AlCase_10 =:= 'v-umov-d'; AlCase_10 =:= 'v-smov-b'; AlCase_10 =:= 'v-smov-h'; AlCase_10 =:= 'v-smov-s' -> ((al_nth(1, Ins) =:= 29) orelse (al_nth(1, Ins) =:= 30));
+        blr -> true;
         AlCase_11 when AlCase_11 =:= 'mvn-r'; AlCase_11 =:= 'neg-r'; AlCase_11 =:= clz; AlCase_11 =:= rbit; AlCase_11 =:= rev; AlCase_11 =:= rev32; AlCase_11 =:= 'ror-i32'; AlCase_11 =:= 'ror-i64'; AlCase_11 =:= 'and-bm'; AlCase_11 =:= 'and-bm0'; AlCase_11 =:= 'orr-bm'; AlCase_11 =:= 'orr-bm0'; AlCase_11 =:= 'eor-bm'; AlCase_11 =:= 'eor-bm0'; AlCase_11 =:= ubfm; AlCase_11 =:= sbfm; AlCase_11 =:= 'cmp-r'; AlCase_11 =:= 'cmp-r-asr63'; AlCase_11 =:= 'cmp-r-lsl'; AlCase_11 =:= 'cmp-r-lsr'; AlCase_11 =:= 'cmp-r-asr'; AlCase_11 =:= 'tst-r'; AlCase_11 =:= 'tst-r-lsl'; AlCase_11 =:= 'tst-r-lsr'; AlCase_11 =:= 'tst-r-asr'; AlCase_11 =:= 'adr-str-x' -> ((al_nth(1, Ins) =:= 29) orelse
             (al_nth(1, Ins) =:= 30) orelse
             (al_nth(2, Ins) =:= 29) orelse
@@ -1524,9 +1525,17 @@ xa_be_a64_rcs_can_strip_frame_p(Xs, SeenPro) ->
                             al_pairp(al_cdr(Xs)) andalso
                             (al_nth(1, Xs) =:= ['ldp-post', 29, 30, 31, 2])) of
                             true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(al_cdr(Xs)), true);
-                            false -> case al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(Ins)) of
-                                true -> nil;
-                                false -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
+                            false -> case (al_car(Ins) =:= bl) of
+                                true -> case (al_truthy(xa_be_a64_peep_noreturn_trap_p(al_nth(1, Ins))) andalso
+                                    al_pairp(al_cdr(Xs)) andalso
+                                    (al_car(al_car(al_cdr(Xs))) =:= brk)) of
+                                    true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
+                                    false -> nil
+                                end;
+                                false -> case al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(Ins)) of
+                                    true -> nil;
+                                    false -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
+                                end
                             end
                         end
                     end
