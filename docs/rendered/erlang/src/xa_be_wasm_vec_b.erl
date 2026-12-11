@@ -2340,7 +2340,7 @@ xa_be_wasm_gd_match_struct(BLen, V, Err, Bmap, Uc) ->
     end.
 
 %% Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-%% and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+%% and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 % local
 xa_be_wasm_gd_match_adt(BLen, V, Err, Bmap, Uc) ->
     Ni = case ((BLen =:= nil orelse BLen =:= []) orelse
@@ -2377,6 +2377,10 @@ xa_be_wasm_gd_match_adt(BLen, V, Err, Bmap, Uc) ->
                         al_null(al_nth(2, al_nth(2, Ta))));
                 false -> nil
             end,
+            LvU = case al_truthy(Lv) of
+                true -> maps:get(Lv, Uc, nil);
+                false -> 0
+            end,
             LfxRes = case (not al_truthy(LenOk)) of
                 true -> nil;
                 false -> case (Ni =:= 3) of
@@ -2399,21 +2403,32 @@ xa_be_wasm_gd_match_adt(BLen, V, Err, Bmap, Uc) ->
                         (xa_list_len(A2) =:= 2) andalso
                         (xa_air_v_op_tag(al_nth(0, A2)) =:= var) andalso
                         (xa_air_v_op_tag(al_nth(1, A2)) =:= 'imm-i') andalso
-                        (xa_air_v_op_arg1(al_nth(0, Ta)) =:= Cl) andalso
-                        (((maps:get(Lv, Uc, nil) =:= 1) andalso
-                                (xa_air_v_op_arg1(al_nth(0, A2)) =:= Lfx) andalso
-                                (xa_air_v_op_arg1(al_nth(1, A2)) =:= 8)) orelse
-                            ((maps:get(Lv, Uc, nil) =:= 2) andalso
-                                (xa_air_v_op_arg1(al_nth(0, A2)) =:= Lv) andalso
-                                (xa_air_v_op_arg1(al_nth(1, A2)) =:= 1)))) of
-                        true -> al_cons(true, Lfx);
+                        (xa_air_v_op_arg1(al_nth(0, Ta)) =:= Cl)) of
+                        true ->
+                            case ((xa_air_v_op_arg1(al_nth(0, A2)) =:= Lfx) andalso
+                                (xa_air_v_op_arg1(al_nth(1, A2)) =:= 8) andalso
+                                (LvU >= 1)) of
+                                true -> al_cons(Lfx, case (LvU > 1) of
+    true -> Lv;
+    false -> nil
+end);
+                                false -> case ((xa_air_v_op_arg1(al_nth(0, A2)) =:= Lv) andalso
+                                    (xa_air_v_op_arg1(al_nth(1, A2)) =:= 1) andalso
+                                    (LvU >= 2)) of
+                                    true -> al_cons(Lfx, case (LvU > 2) of
+    true -> Lv;
+    false -> nil
+end);
+                                    false -> nil
+                                end
+                            end;
                         false -> nil
                     end;
                     false -> I1_1 = xa_air_v_inst_at(Is, 1),
                     Cl_1 = xa_be_wasm_gd_dst(I1_1),
                     A1_1 = xa_air_inst_args(I1_1),
                     case (al_truthy(Cl_1) andalso
-                        (maps:get(Lv, Uc, nil) =:= 1) andalso
+                        (LvU >= 1) andalso
                         (maps:get(Cl_1, Uc, nil) =:= 1) andalso
                         (al_str(xa_air_inst_op(I1_1)) =:= "l.ge") andalso
                         (xa_list_len(A1_1) =:= 2) andalso
@@ -2422,14 +2437,19 @@ xa_be_wasm_gd_match_adt(BLen, V, Err, Bmap, Uc) ->
                         (xa_air_v_op_tag(al_nth(1, A1_1)) =:= 'imm-i') andalso
                         (xa_air_v_op_arg1(al_nth(1, A1_1)) =:= 1) andalso
                         (xa_air_v_op_arg1(al_nth(0, Ta)) =:= Cl_1)) of
-                        true -> [true];
+                        true ->
+                            al_cons(nil, case (LvU > 1) of
+    true -> Lv;
+    false -> nil
+end);
                         false -> nil
                     end
                 end
             end,
             case (not (LfxRes =:= nil orelse LfxRes =:= [])) of
                 true ->
-                    Lfx_1 = al_cdr(LfxRes),
+                    Lfx_1 = al_car(LfxRes),
+                    LiveLv = al_cdr(LfxRes),
                     Bt0 = maps:get(al_nth(1, al_nth(1, Ta)), Bmap, nil),
                     case ((not (Bt0 =:= nil orelse Bt0 =:= [])) andalso
                         al_null(xa_air_blk_params(Bt0)) andalso
@@ -2575,7 +2595,7 @@ xa_be_wasm_gd_match_adt(BLen, V, Err, Bmap, Uc) ->
                                                     Bmap,
                                                     Uc
                                                 ))) of
-                                                true -> [Lfx_1, LoW, HiW, Ok];
+                                                true -> [Lfx_1, LoW, HiW, Ok, LiveLv];
                                                 false -> nil
                                             end;
                                         false -> nil
@@ -2941,6 +2961,7 @@ xa_be_wasm_gd_outline_blks(Blks, Bi, Nb, Bmap, Uc, Dm, Vt, Nid, Acc) ->
                         );
                         false -> case (not (AdtM =:= nil orelse AdtM =:= [])) of
                             true -> Lfx0 = al_nth(0, AdtM),
+                            LiveLv = al_nth(4, AdtM),
                             Fr_1 = case (Lfx0 =:= nil orelse Lfx0 =:= []) of
                                 true -> xa_be_wasm_gd_fresh("__wgd_", Vt, Uc, Nid);
                                 false -> al_cons(Lfx0, Nid)
@@ -2968,6 +2989,18 @@ xa_be_wasm_gd_outline_blks(Blks, Bi, Nb, Bmap, Uc, Dm, Vt, Nid, Acc) ->
     Tsrc,
     nil
 ), P0_1),
+                            P2 = case (LiveLv =:= nil orelse LiveLv =:= []) of
+                                true -> P1_1;
+                                false ->
+                                    al_cons(xa_air_mk_inst(
+    [[LiveLv, "i64"]],
+    "l.load",
+    [['imm-type', "i64"], [var, V], ['imm-i', 3]],
+    nil,
+    Tsrc,
+    nil
+), P1_1)
+                            end,
                             xa_be_wasm_gd_outline_blks(
                                 Blks,
                                 al_wrap((Bi + 1)),
@@ -2981,7 +3014,7 @@ xa_be_wasm_gd_outline_blks(Blks, Bi, Nb, Bmap, Uc, Dm, Vt, Nid, Acc) ->
                                     xa_air_blk_id(B),
                                     Bn,
                                     xa_air_blk_params(B),
-                                    xa_air_list_to_vec(lists:reverse(P1_1)),
+                                    xa_air_list_to_vec(lists:reverse(P2)),
                                     xa_air_mk_term("jump", [['blk-ref', al_nth(3, AdtM), nil]], Tsrc, nil),
                                     xa_air_blk_attrs(B)
                                 ), Acc)

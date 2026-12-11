@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -60,6 +60,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -5722,6 +5723,102 @@ func xaAirRaBenchSuite() any {
 		[]any{alSym("neg-caught"), (nth(0, negChk) == nil)},
 		[]any{alSym("stress-x64"), bStressX64},
 		[]any{alSym("stress-a64"), bStressA64},
+	}
+}
+
+// Removes the occupancy entry for `vid` from `occ`.
+// local
+func xaAirRaOccDropVid(occ any, vid int64, acc any) any {
+	if (occ == nil) {
+		return reverse(acc)
+	} else if (alVecRef(alTail(alTail(alHead(occ))), 0) == vid) {
+		return xaRevPrepend(acc, alTail(occ))
+	} else {
+		return xaAirRaOccDropVid(alTail(occ), vid, alCons(alHead(occ), acc))
+	}
+}
+
+// True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
+// local
+func xaAirRaRecoalHasRegP(ps any, regS any, locMap any) any {
+	if (ps == nil) {
+		return nil
+	} else if alEqual(alGet(locMap, alHead(ps)), regS) {
+		return true
+	} else {
+		return xaAirRaRecoalHasRegP(alTail(ps), regS, locMap)
+	}
+}
+
+// First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
+// local
+func xaAirRaRecoalPick(ps any, cur int64, elig any, occ any, rs any, softv any, vid int64, locMap any, idxM any) any {
+	if (ps == nil) {
+		return -1
+	} else {
+		l := alGet(locMap, alHead(ps))
+		r := func() any { if stringp(l) { return alGet(idxM, l) }; return nil }()
+		if ((!(r == nil)) &&
+			(!(r == cur)) &&
+			(!((elig & alWrap(alShl(1, r))) == 0)) &&
+			alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, r), rs)) &&
+			((softv == nil) ||
+				(alVecRef(softv, r) == nil) ||
+				(!(alTruthy(xaAirRaSoftHitP(alVecRef(softv, r), vid, rs)))))) {
+			return r
+		} else {
+			return xaAirRaRecoalPick(alTail(ps), cur, elig, occ, rs, softv, vid, locMap, idxM)
+		}
+	}
+}
+
+// Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
+// freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+func xaAirRaLxRecoalLoop(ivs any, cx any, locMap any, occ any, used int64) any {
+	if (ivs == nil) {
+		return locMap
+	} else {
+		iv := alHead(ivs)
+		vid := alVecRef(iv, 0)
+		eout := xaAirRaIvEout(iv)
+		curS := func() any {
+			if ((!(eout == nil)) &&
+				(alVecRef(iv, 2) >= 0) &&
+				(alVecRef(iv, 6) == nil) &&
+				(alVecRef(iv, 7) == nil) &&
+				(xaAirRaIvTied2(iv) == nil) &&
+				(xaAirRaIvCroot(iv) == nil) &&
+				(!(alHas(alVecRef(cx, 13), vid)))) {
+				return alGet(locMap, vid)
+			} else {
+				return nil
+			}
+		}()
+		if ((!stringp(curS)) ||
+			alTruthy(xaAirRaRecoalHasRegP(xaAirRaIvEin(iv), curS, locMap)) ||
+			alTruthy(xaAirRaRecoalHasRegP(eout, curS, locMap)) ||
+			((alLen(cx) > 16) && alTruthy(xaAirRaRecoalHasRegP(alGet(alVecRef(cx, 16), vid), curS, locMap)))) {
+			return xaAirRaLxRecoalLoop(alTail(ivs), cx, locMap, occ, used)
+		} else {
+			code := xaAirRaLxCandCode(iv, alVecRef(cx, 3))
+			cur := alGet(alVecRef(cx, 5), curS)
+			rs := xaAirRaIvRanges(iv)
+			elig := func() any { if ((code == nil) || (cur == nil)) { return 0 }; return (xaAirRaBmAndnot(alVecRef(alVecRef(cx, 7), code), xaAirRaLxClobMask(iv, cx)) & used) }()
+			r := func() any { if (elig == 0) { return -1 }; return xaAirRaRecoalPick(eout, cur, elig, occ, rs, alVecRef(cx, 11), vid, locMap, alVecRef(cx, 5)) }()
+			if (r < 0) {
+				return xaAirRaLxRecoalLoop(alTail(ivs), cx, locMap, occ, used)
+			} else {
+				occ1 := vecSet(occ, cur, xaAirRaOccDropVid(alVecRef(occ, cur), vid, nil))
+				occ2 := vecSet(occ1, r, alCons(alCons(alVecRef(iv, 3), alCons(rs, iv)), alVecRef(occ1, r)))
+				return xaAirRaLxRecoalLoop(
+					alTail(ivs),
+					cx,
+					alPut(locMap, vid, alVecRef(alVecRef(cx, 4), r)),
+					occ2,
+					used,
+				)
+			}
+		}
 	}
 }
 

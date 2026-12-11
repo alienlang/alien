@@ -4129,6 +4129,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
                 xrt_aln_script(Repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nil),
                 EnvS
             ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "ra-coalesce-loop-spills",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "racoal",
+                xrt_aln_script(Repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 
