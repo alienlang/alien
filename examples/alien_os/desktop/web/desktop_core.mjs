@@ -250,7 +250,7 @@ export class WasmDesktopKernel {
     const b = this.#epMux.get(portHandle);
     if (!b) return { ok: false, code: 'ERR_PRINCIPAL', detail: 'unbound app port' };
     const env = { ep: b.ep, inc: b.inc, dom: b.dom, gen: b.gen, req_id: reqId, host_token: this.#hostToken, body: JSON.stringify({ op, args }) };
-    if (isSafeInt(opts.nowMs)) { env.now_ms = opts.nowMs; env.wall_ms = opts.nowMs; }
+    if (isSafeInt(opts.nowMs)) { env.now_ms = opts.nowMs; env.wall_ms = isSafeInt(opts.wallMs) ? opts.wallMs : opts.nowMs; }
     const authGen = this._lastAuthGen, uiFenceGen = this.#uiFenceGen;
     const rid = this.execRawHandle(env);
     // Deferred delivery: hand back the unread kernel handle; observe any transition now and recheck again after read.

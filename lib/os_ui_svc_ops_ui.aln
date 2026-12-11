@@ -10,6 +10,7 @@
 
   (import os_ui_svc_state :as s)
   (import os_ui_svc_io :as io)
+  (import os_ui_svc_v2 :as v2)
   (import result :as res)
   (import os_sys :as y)
   (import os_access :as acc)
@@ -133,7 +134,7 @@
                                    (s/uikernelstate-egress-epochs st0) (s/uikernelstate-inspector-grants st0)
                                    (s/uikernelstate-next-id st0) (s/uikernelstate-ref-state st0) (cdr mp)
                                    (s/uikernelstate-pending-draw-id st0) (s/uikernelstate-pending-draw-written st0) t t)))
-          (cons st1 t)))))
+          (cons (v2/os-ui-v2-clip-wipe st1) t)))))
 
   ;; Handle ui_host_present strict variant table (write-cut, report, cancelled; settle-once).
   (def- host-present-op ((st s/UiKernelState) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
@@ -249,11 +250,12 @@
                                                 (fx+ (s/kernelfocusrecord-route-ver foc) 1)
                                                 (s/kernelfocusrecord-accepted-evidence-gen foc) 1))
                 (st0 (io/os-ui-svc-derive-cancel-all st 0))
-                (st1 (s/st-set-effects
-                       (s/st-upd st0 (s/uikernelstate-domains st0) (s/uikernelstate-caps st0) (s/uikernelstate-display st0)
-                                 lg1 (med/uimediasessionstep-broker spkf) foc1
-                                 (s/reset-all-queues (map-keys (s/uikernelstate-queues st0)) (s/uikernelstate-queues st0))
-                                 (inp/os-input-gestures-new) (s/uikernelstate-next-id st0)) effs1)))
+                (st1 (v2/os-ui-v2-clip-wipe
+                       (s/st-set-effects
+                         (s/st-upd st0 (s/uikernelstate-domains st0) (s/uikernelstate-caps st0) (s/uikernelstate-display st0)
+                                   lg1 (med/uimediasessionstep-broker spkf) foc1
+                                   (s/reset-all-queues (map-keys (s/uikernelstate-queues st0)) (s/uikernelstate-queues st0))
+                                   (inp/os-input-gestures-new) (s/uikernelstate-next-id st0)) effs1))))
            (cons st1 (s/make-uioutcome (s/UI-OUT-OK) "OK" "OK"
                                        (map "lock_state" (con/scanoutauthority-lock-state (con/uiconsentledger-scanout lg1))
                                             "fence_gen" (con/scanoutauthority-fence-gen (con/uiconsentledger-scanout lg1))))))))
