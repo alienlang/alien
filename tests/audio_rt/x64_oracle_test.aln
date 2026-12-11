@@ -28,6 +28,7 @@
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.nodes_vad :as nvad)
 (import audio_rt.nodes_ns :as nns)
+(import audio_rt.nodes_rnn_vad :as nrnn)
 (import audio_rt.x64_enc :as enc)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.emit_a64 :as ea64)
@@ -101,8 +102,8 @@
          (m0 (f32b 2147483648))        ;; -0.0f
          (pinf (f32b 2139095040))      ;; +Inf
          (minf (f32b 4286578688))      ;; -Inf
-         (regs (list (ir/make-region "o32" (ir/EI32) 20 16 (ir/KState) "n0")
-                     (ir/make-region "o64" (ir/EI64) 3 16 (ir/KState) "n0")
+         (regs (list (ir/make-region "o32" (ir/EI32) 22 16 (ir/KState) "n0")
+                     (ir/make-region "o64" (ir/EI64) 4 16 (ir/KState) "n0")
                      (ir/make-region "d0" (ir/EI64) 1 16 (ir/KState) "n0")
                      (ir/make-region "d1" (ir/EI64) 1 16 (ir/KState) "n0")
                      (ir/make-region "d2" (ir/EI64) 1 16 (ir/KState) "n0")
@@ -178,6 +179,33 @@
              (ir/SIf (ir/XFCmp (ir/FLe) f32 qnan (f32b 1065353216)) (list (ir/SSet "nb" (i32c 2))) nil)
              (ir/SIf (ir/XFCmp (ir/FEq) f32 qnan qnan) (list (ir/SSet "nb" (i32c 4))) nil)
              (ir/SStore i32 "o32" (ir/IConst 19) (ir/XIBin (ir/IAddW) i32 (ir/XVar "nb") (ir/XIBin (ir/IShl) i32 (i32c 1) (i32c 33))))
+             ;; Regression for `eval-bin-ops-for` `t1`-clobber when `t0-safe-rhs-p` LHS (`reg op leaf`) pairs with complex RHS!
+             (ir/SLet "x10" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (f32b 1092616192)))
+             (ir/SLet "cl_f" f32
+                      (ir/XFBin (ir/FAdd) f32
+                                (ir/XFBin (ir/FMul) f32 (ir/XVar "x10") (f32b 1073741824))
+                                (ir/XFBin (ir/FAdd) f32
+                                          (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (f32b 1077936128))
+                                          (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (f32b 1084227584)))))
+             (ir/SStore i32 "o32" (ir/IConst 20)
+                        (ir/XCvt (ir/BitsFI) f32 i32
+                                 (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "cl_f") (f32b 0))))))
+             (ir/SLet "ix10" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x10")))
+             (ir/SLet "cl_i" i32
+                      (ir/XIBin (ir/IAddW) i32
+                                (ir/XIBin (ir/IMulW) i32 (ir/XVar "ix10") (i32c 3))
+                                (ir/XIBin (ir/IAddW) i32
+                                          (ir/XIBin (ir/IMulW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x10")) (i32c 5))
+                                          (ir/XIBin (ir/IMulW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x10")) (i32c 7)))))
+             (ir/SStore i32 "o32" (ir/IConst 21) (ir/XVar "cl_i"))
+             (ir/SLet "ix64" i64 (ir/XIBin (ir/IMul64S) i32 (ir/XVar "ix10") (i32c 1000)))
+             (ir/SLet "cl_64" i64
+                      (ir/XIBin (ir/IAddW) i64
+                                (ir/XIBin (ir/IAddW) i64 (ir/XVar "ix64") (i64c 3))
+                                (ir/XIBin (ir/IAddW) i64
+                                          (ir/XIBin (ir/IAddW) i64 (ir/XIBin (ir/IMul64S) i32 (ir/XVar "ix10") (i32c 5)) (i64c 11))
+                                          (ir/XIBin (ir/IAddW) i64 (ir/XIBin (ir/IMul64S) i32 (ir/XVar "ix10") (i32c 7)) (i64c 13)))))
+             (ir/SStore i64 "o64" (ir/IConst 3) (ir/XVar "cl_64"))
              ;; Trigger runtime FP invalid (`0.0f / 0.0f`) inside kernel to verify hardware `#XM` trap masking!
              (ir/SLet "nan_op" f32 (ir/XFBin (ir/FDiv) f32 p0 p0))
              (ir/SStore i32 "b_nanop" (ir/IConst 0) (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "nan_op"))))))
@@ -236,6 +264,45 @@
     (match (ex64/emit-x64-elf p)
       ((res/Err m) (error (cat "emit-x64-elf failed for " nm ": " m)))
       ((res/Ok bs) (write-file path bs) path))))
+
+;; Emit C11 parity checker for F1-sensitive RNN-VAD / W10b-full / features-trace direct x86-64 objects (0-ULP bit-exact!).
+(def- c-drv-rnn-parity () -> str
+  (cat
+    "ADSP_DECLARE_KERNEL(adsp_w7_rnn_vad_16k);\n"
+    "ADSP_DECLARE_KERNEL(adsp_c11_w7_rnn_vad_16k);\n"
+    "ADSP_DECLARE_KERNEL(adsp_w10b_full_16k);\n"
+    "ADSP_DECLARE_KERNEL(adsp_c11_w10b_full_16k);\n"
+    "ADSP_DECLARE_KERNEL(adsp_rv_trace_f);\n"
+    "ADSP_DECLARE_KERNEL(adsp_c11_rv_trace_f);\n"
+    "static int check_rnn_c11_parity(void){\n"
+    "  uint32_t rng = 0x13579BDFu;\n"
+    "  float in1[240], xo0[240], xo1[240], co0[240], co1[240], xi[480], ci[480];\n"
+    "  const float *pin1[1] = {in1};\n"
+    "  float *qx1[1] = {xo0}, *qc1[1] = {co0}, *qx2[2] = {xo0, xo1}, *qc2[2] = {co0, co1};\n"
+    "  void *sx7 = mk_slab(adsp_w7_rnn_vad_16k_slab_align(), adsp_w7_rnn_vad_16k_slab_bytes());\n"
+    "  void *sc7 = mk_slab(adsp_c11_w7_rnn_vad_16k_slab_align(), adsp_c11_w7_rnn_vad_16k_slab_bytes());\n"
+    "  void *sxi7 = mk_slab(adsp_w7_rnn_vad_16k_slab_align(), adsp_w7_rnn_vad_16k_slab_bytes());\n"
+    "  void *sx10 = mk_slab(adsp_w10b_full_16k_slab_align(), adsp_w10b_full_16k_slab_bytes());\n"
+    "  void *sc10 = mk_slab(adsp_c11_w10b_full_16k_slab_align(), adsp_c11_w10b_full_16k_slab_bytes());\n"
+    "  void *sxi10 = mk_slab(adsp_w10b_full_16k_slab_align(), adsp_w10b_full_16k_slab_bytes());\n"
+    "  void *sxtr = mk_slab(adsp_rv_trace_f_slab_align(), adsp_rv_trace_f_slab_bytes());\n"
+    "  void *sctr = mk_slab(adsp_c11_rv_trace_f_slab_align(), adsp_c11_rv_trace_f_slab_bytes());\n"
+    "  if(adsp_w7_rnn_vad_16k_init(sx7,16000u)||adsp_c11_w7_rnn_vad_16k_init(sc7,16000u)||adsp_w7_rnn_vad_16k_init(sxi7,16000u)) return 41;\n"
+    "  if(adsp_w10b_full_16k_init(sx10,16000u)||adsp_c11_w10b_full_16k_init(sc10,16000u)||adsp_w10b_full_16k_init(sxi10,16000u)) return 42;\n"
+    "  if(adsp_rv_trace_f_init(sxtr,24000u)||adsp_c11_rv_trace_f_init(sctr,24000u)) return 43;\n"
+    "  for(int blk=0; blk<16; blk++){\n"
+    "    for(int i=0; i<240; i++){ rng ^= rng<<13; rng ^= rng>>17; rng ^= rng<<5; in1[i] = ((float)(int32_t)(rng&0xFFFFu)-32768.0f)*(1.0f/40000.0f); }\n"
+    "    if(adsp_w7_rnn_vad_16k_process(sx7,pin1,qx1,160u)||adsp_c11_w7_rnn_vad_16k_process(sc7,pin1,qc1,160u)||adsp_w7_rnn_vad_16k_process_interleaved(sxi7,in1,xi,160u)) return 44;\n"
+    "    for(int i=0; i<160; i++) if(f32u(xo0[i])!=f32u(co0[i])||f32u(xi[i])!=f32u(co0[i])){ fprintf(stderr,\"RNN_W7_DIFF blk=%d i=%d x=%08x c=%08x\\n\",blk,i,f32u(xo0[i]),f32u(co0[i])); return 45; }\n"
+    "    if(adsp_w10b_full_16k_process(sx10,pin1,qx2,160u)||adsp_c11_w10b_full_16k_process(sc10,pin1,qc2,160u)||adsp_w10b_full_16k_process_interleaved(sxi10,in1,ci,160u)) return 46;\n"
+    "    for(int i=0; i<160; i++) if(f32u(xo0[i])!=f32u(co0[i])||f32u(xo1[i])!=f32u(co1[i])||f32u(ci[2*i])!=f32u(co0[i])||f32u(ci[2*i+1])!=f32u(co1[i])){ fprintf(stderr,\"RNN_W10BF_DIFF blk=%d i=%d\\n\",blk,i); return 47; }\n"
+    "    for(int i=0; i<240; i++) in1[i] *= 32768.0f;\n"
+    "    if(adsp_rv_trace_f_process(sxtr,pin1,qx1,240u)||adsp_c11_rv_trace_f_process(sctr,pin1,qc1,240u)) return 48;\n"
+    "    for(int i=0; i<240; i++) if(f32u(xo0[i])!=f32u(co0[i])){ fprintf(stderr,\"RNN_TRACE_DIFF blk=%d i=%d x=%08x c=%08x\\n\",blk,i,f32u(xo0[i]),f32u(co0[i])); return 49; }\n"
+    "  }\n"
+    "  free(sx7); free(sc7); free(sxi7); free(sx10); free(sc10); free(sxi10); free(sxtr); free(sctr);\n"
+    "  return 0;\n"
+    "}\n"))
 
 ;; Emit C driver source verifying 0-ULP parity, 64-bit hash, `_position`, 4B-aligned I/O, dirty upper u32 args,
 ;; hostile sticky & trap-enabled MXCSR, callee-save preservation, ISA probe, and timing vs C11.
@@ -296,6 +363,7 @@
       "static void fill_sig(float *dst, int n, int off){for(int i=0;i<n;i++){int m=2*(((i+off)*5+1)%16)-15;dst[i]=(float)((double)m*0.05);}}\n"
       "static void *mk_slab(uint32_t al, uint32_t sz){void *p=aligned_alloc(al,sz);memset(p,0xA5,sz);return p;}\n"
       "static void dump_f32(const char *tag, const float *p, int n){printf(\"%s\",tag);for(int i=0;i<n;i++)printf(\" %08x\",f32u(p[i]));printf(\"\\n\");}\n"
+      (c-drv-rnn-parity)
       "struct disp_thr_arg { int *ready; int *go; const float *in[4]; float out0[64]; float out1[64]; int rc; };\n"
       "static void *disp_race_worker(void *vp){\n"
       "  struct disp_thr_arg *a = (struct disp_thr_arg*)vp;\n"
@@ -426,8 +494,8 @@
       "  if(adsp_x64_bif_process(sbif, NULL, pout2, 1u) != 0) return 31;\n"
       "  dump_f32(\"OPS_BIF\", o0+1, 1); dump_f32(\"OPS_BIF64\", o1+1, 1);\n"
       "  const uint8_t *opb = (const uint8_t*)sops;\n"
-      "  printf(\"REG_o32\"); for(int i=0;i<20;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
-      "  printf(\"REG_o64\"); for(int i=0;i<3;i++){uint64_t v;memcpy(&v,opb+" (str o64-off) "+i*8,8);printf(\" %016llx\",(unsigned long long)v);} printf(\"\\n\");\n"
+      "  printf(\"REG_o32\"); for(int i=0;i<22;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
+      "  printf(\"REG_o64\"); for(int i=0;i<4;i++){uint64_t v;memcpy(&v,opb+" (str o64-off) "+i*8,8);printf(\" %016llx\",(unsigned long long)v);} printf(\"\\n\");\n"
       "  {uint64_t a,b,c,d; uint32_t e,f; memcpy(&a,opb+" (str d0-off) ",8); memcpy(&b,opb+" (str d1-off) ",8); memcpy(&c,opb+" (str d2-off) ",8); memcpy(&d,opb+" (str d3-off) ",8); memcpy(&e,opb+" (str bs-off) ",4); memcpy(&f,opb+" (str bn-off) ",4);\n"
       "   printf(\"REG_d %016llx %016llx %016llx %016llx %08x %08x\\n\",(unsigned long long)a,(unsigned long long)b,(unsigned long long)c,(unsigned long long)d,e,f);}\n"
       "  /* Wrapped baseline-SSE2 fallback path under trap-enabled hostile MXCSR! */\n"
@@ -444,6 +512,8 @@
       "    for(int t=0;t<2;t++) pthread_join(th[t], NULL);\n"
       "    if(ta[0].rc != 0 || ta[1].rc != 0) return 35;\n"
       "    for(int i=0;i<64;i++){if(f32u(ta[0].out0[i])!=f32u(o0[i+1]) || f32u(ta[1].out0[i])!=f32u(o0[i+1])) return 36;} }\n"
+      "  /* Multi-block 0-ULP C11 parity for F1-sensitive W7 RNN-VAD 16k, W10b full-voice 16k, and features-trace! */\n"
+      "  { int rrc = check_rnn_c11_parity(); if(rrc != 0) return rrc; }\n"
       "  /* Timing comparison: direct x86-64 AVX2/FMA vs C11 -O2 -march=x86-64-v3 on W1 biquad8 (2000 x 128 fr) */\n"
       "  void *sc11 = mk_slab(adsp_c11_biquad8_slab_align(), adsp_c11_biquad8_slab_bytes());\n"
       "  adsp_c11_biquad8_init(sc11, 48000u); adsp_w1_biquad8_init(sbq, 48000u);\n"
@@ -521,8 +591,8 @@
                                     (car (nth 6 (cdr r-ops))) (car (nth 7 (cdr r-ops)))))
           (fmt-line "OPS_BIF" (nth 0 (cdr r-bif)))
           (fmt-line "OPS_BIF64" (nth 1 (cdr r-bif)))
-          (fmt-region-hex p-ops (car r-ops) "o32" 20)
-          (fmt-region-hex p-ops (car r-ops) "o64" 3)
+          (fmt-region-hex p-ops (car r-ops) "o32" 22)
+          (fmt-region-hex p-ops (car r-ops) "o64" 4)
           (cat "REG_d "
                (sub (fmt-region-hex p-ops (car r-ops) "d0" 1) 7 23) " "
                (sub (fmt-region-hex p-ops (car r-ops) "d1" 1) 7 23) " "
@@ -654,6 +724,31 @@
                   o-wrap))
               o-wrap)))))))
 
+;; Compile one C11 fused reference `.o` for `p` under renamed symbol prefix `cnm`.
+(def- emit-rnn-c11-obj ((p sc/Program) (cnm str) (tag str) (dir str) (cc str) (root str)) -> (? str) (!io !fs !exec)
+  (let* ((pc (rename-prog p cnm))
+         (cp (cat dir "/" tag ".c"))
+         (op (cat dir "/" tag ".o"))
+         (_ (write-file cp (match (c11/emit-c11 pc) ((res/Ok s) s) ((res/Err m) (error m)))))
+         (r (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2"
+                               "-fno-fast-math" "-fno-math-errno" "-ffp-contract=off"
+                               (cat "-I" root "/ext/audio_rt") cp "-o" op) "")))
+    (if (fx= (at r 0) 0) op (progn (print (cat "RNN_C11_FAIL " tag ": " (at r 2))) nil))))
+
+;; Emit direct x86-64 `.o` + C11 fused reference `.o` pairs for W7 RNN-VAD 16k, W10b full-voice 16k, and features-trace.
+(def- build-rnn-c11-objs ((dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
+  (let* ((p-rv7 (nrnn/w7-rnn-vad-program 16000 t))
+         (p-w10 (nrnn/w10b-full-program 16000 t))
+         (p-tr (nrnn/features-trace-program t))
+         (o-rv7 (write-x64-obj p-rv7 dir))
+         (o-w10 (write-x64-obj p-w10 dir))
+         (o-tr (write-x64-obj p-tr dir))
+         (c-rv7 (emit-rnn-c11-obj p-rv7 "adsp_c11_w7_rnn_vad_16k" "c_rv7" dir cc root))
+         (c-w10 (emit-rnn-c11-obj p-w10 "adsp_c11_w10b_full_16k" "c_w10" dir cc root))
+         (c-tr (emit-rnn-c11-obj p-tr "adsp_c11_rv_trace_f" "c_tr" dir cc root)))
+    (if (or (null c-rv7) (null c-w10) (null c-tr)) nil
+      (list o-rv7 o-w10 o-tr c-rv7 c-w10 c-tr))))
+
 ;; Run full live x86-64 oracle suite inside an isolated temp directory.
 (def- run-oracle ((dir str)) -> i64 (!io !fs !exec)
   (let ((cc (or (sh/which "gcc") (sh/which "clang")))
@@ -684,9 +779,10 @@
               (o-ops (write-x64-obj p-ops dir))
               (o-bif (write-x64-obj p-bif dir))
               (o-wrap (build-and-audit-fallback p-gm dir cc root))
-              (o-race (build-disp-race-objs p-gm dir cc root)))
+              (o-race (build-disp-race-objs p-gm dir cc root))
+              (o-rnn (build-rnn-c11-objs dir cc root)))
          (cond
-           ((or (null o-wrap) (null o-race)) 2)
+           ((or (null o-wrap) (null o-race) (null o-rnn)) 2)
            ((not (check-emit-a64-parity (list p-bq p-sv p-sy p-cl p-ops p-bif))) 8)
            (t
             ;; Compile C11 AVX2 biquad8 comparator strictly for timing comparison!
@@ -703,7 +799,7 @@
                                                      (cat "-I" root "/ext/audio_rt")
                                                      drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif
                                                      o-wrap (cat dir "/gm_c11.o") cbq-o)
-                                               (append o-race (list "-lpthread" "-o" drv-bin))) "")))
+                                               (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin)))) "")))
               (cond
                 ((not (fx= (at r-cbq 0) 0)) (progn (print (at r-cbq 2)) 3))
                 ((not (fx= (at r-lnk 0) 0)) (progn (print (cat "LINK_FAIL: " (at r-lnk 2))) 4))
