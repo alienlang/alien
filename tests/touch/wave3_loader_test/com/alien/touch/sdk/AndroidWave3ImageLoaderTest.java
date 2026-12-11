@@ -351,6 +351,29 @@ public final class AndroidWave3ImageLoaderTest {
         cache.clear();
         check(cache.get(h1, 1, (224 << 1) | 1, 6400, 2, s1) == null, "clear() evicts all entries");
         check(cache.get(7, 1, 448, 6400, 1, "row_4") == null, "clear() resets bucket entries");
+
+        /* Single-line LTR fast-measure range boundaries (ASCII + Latin-1/Ext-A/B + General Punctuation). */
+        check(TextMeasureCache.isSimpleSingleLineLtr(""), "empty string admitted");
+        check(TextMeasureCache.isSimpleSingleLineLtr(" ~"), "ASCII 0x20..0x7E bounds admitted");
+        check(TextMeasureCache.isSimpleSingleLineLtr("3m \u00B7 42 likes \u2014 caf\u00E9 \u0153uvre\u2026"),
+            "Latin-1 middle dot, em dash, accented Latin & ellipsis admitted");
+        check(TextMeasureCache.isSimpleSingleLineLtr("\u00A0\u00AC\u00AE\u024F\u2010\u2027"),
+            "exact upper/lower Latin & General Punctuation bounds admitted");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\nb"), "newline rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\tb"), "tab rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u001Fb"), "C0 0x1F rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u007Fb"), "DEL 0x7F rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u0085b"), "C1 NEL 0x85 rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u009Fb"), "C1 0x9F rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u00ADb"), "soft hyphen 0x00AD rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u0250b"), "IPA 0x0250 rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("e\u0301"), "combining accent 0x0301 rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("\u05D0"), "RTL Hebrew rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u200Fb"), "RLM 0x200F rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u2028b"), "line separator U+2028 rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u2029b"), "paragraph separator U+2029 rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("a\u202Eb"), "bidi RLO U+202E rejected");
+        check(!TextMeasureCache.isSimpleSingleLineLtr("\uD83D\uDE80"), "surrogate/emoji rejected");
     }
 
     public static void main(String[] args) throws Exception {
@@ -360,6 +383,6 @@ public final class AndroidWave3ImageLoaderTest {
         testMed2UnpinDrainsWaitingQueue();
         testMed2FifoAndCancelHeadAndPublishPin();
         testTextMeasureCache();
-        System.out.println("[PASS] AndroidWave3ImageLoaderTest: MED-1/MED-2 + TextMeasureCache 4-way/identity/clear");
+        System.out.println("[PASS] AndroidWave3ImageLoaderTest: MED-1/MED-2 + TextMeasureCache 4-way/identity/clear/LTR");
     }
 }
