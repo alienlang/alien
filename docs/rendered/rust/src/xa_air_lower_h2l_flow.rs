@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -20,18 +20,6 @@ fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); l
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Seed the kind map from function and block parameter facts, in lowering order.
-// local
-fn xa_air_h2l_seed_params(ps: Val, kind_map: Val) -> Val {
-    if ps.is_none() {
-        kind_map
-    } else {
-        let p = head(ps);
-        let pk = xa_air_h2l_extract_fact_kind(nth(2, p));
-        xa_air_h2l_seed_params(tail(ps), (if pk.is_none() { kind_map } else { map_put(kind_map, head(p), pk) }))
-    }
-}
-
 /// Keep function-signature names reserved even in parsed AIR where only block parameters are indexed.
 // local
 fn xa_air_h2l_reserve_params(ps: Val, used: Val) -> Val {
@@ -44,8 +32,7 @@ fn xa_air_h2l_reserve_params(ps: Val, used: Val) -> Val {
 }
 
 /// Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
-// local
-fn xa_air_h2l_f64_site_p(op: Val, args: Val) -> Val {
+pub fn xa_air_h2l_f64_site_p(op: Val, args: Val) -> Val {
     if (op == "h.f64.box") {
         true
     } else {
@@ -88,50 +75,6 @@ fn xa_air_h2l_f64_site_p(op: Val, args: Val) -> Val {
         } else {
             None
         }
-    }
-}
-
-/// Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
-/// Candidate classification waits until edge kinds and vector-read substitutions are complete.
-// local
-fn xa_air_h2l_seed_insts(insts: Val, i: Val, n: Val, b: Val, subst: Val, kind_map: Val, sites: Val, localf: Val, data_map: Val) -> Val {
-    if (i >= n) {
-        vec![subst, kind_map, sites, localf]
-    } else {
-        let ins = al_vec_ref(insts, i);
-        let dsts = xa_air_inst_dsts(ins);
-        if (dsts.is_none() || (!tail(dsts).is_none())) {
-            xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, b, subst, kind_map, sites, localf, data_map)
-        } else {
-            let dnm = head(head(dsts));
-            let op0 = xa_air_inst_op(ins);
-            let op = (if stringp(op0) { op0 } else { op0.to_string() });
-            let args = xa_air_inst_args(ins);
-            let ns = (if ((op == "h.refine") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { if al_truthy(&(xa_air_h2l_refine_narrows_p(args, kind_map))) {
-                subst
-            } else {
-                map_put(subst, dnm, xa_air_v_op_arg1(head(args)))
-            } } else { (if ((op == "h.check") && pairp(tail(args)) && al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) { map_put(subst, dnm, xa_air_v_op_arg1(nth(1, args))) } else { subst }) });
-            let ik = xa_air_h2l_inst_kind(op, args, xa_air_inst_facts(ins), kind_map, data_map);
-            let nkm = (if ik.is_none() { kind_map } else { map_put(kind_map, dnm, ik) });
-            let nl = (if (op == "h.f64.unbox") { map_put(localf, dnm, b) } else { localf });
-            let nsites = (if al_truthy(&(xa_air_h2l_f64_site_p(op, args))) { cons(cons(b, ins), sites) } else { sites });
-            xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, b, ns, nkm, nsites, nl, data_map)
-        }
-    }
-}
-
-/// Seed H-to-L metadata in block order, reusing the AIR function's existing name indices for fresh-name checks.
-// local
-fn xa_air_h2l_seed_blks(blocks: Val, b: Val, nb: Val, subst: Val, kind_map: Val, sites: Val, localf: Val, data_map: Val) -> Val {
-    if (b >= nb) {
-        vec![subst, kind_map, sites, localf]
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let km = xa_air_h2l_seed_params(xa_air_blk_params(blk), kind_map);
-        let insts = xa_air_blk_insts(blk);
-        let r = xa_air_h2l_seed_insts(insts, 0, insts.len(), b, subst, km, sites, localf, data_map);
-        xa_air_h2l_seed_blks(blocks, al_wrap((b + 1)), nb, head(r), nth(1, r), nth(2, r), nth(3, r), data_map)
     }
 }
 
@@ -210,52 +153,6 @@ pub fn xa_air_h2l_mark_inst_blkrefs(ops: Val, acc: Val) -> Val {
         } else {
             xa_air_h2l_mark_inst_blkrefs(tail(ops), acc)
         }
-    }
-}
-
-/// Collect instruction-level edges, region barriers and vector-shape eligibility in one walk.
-/// Once an instruction names a block or opens/closes a region, vector analysis is disabled.
-// local
-fn xa_air_h2l_scan_inst_meta(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, blocks: Val, irefs: Val, region: Val, cls: Val) -> Val {
-    if (i >= n) {
-        vec![irefs, region, cls]
-    } else {
-        let ins = al_vec_ref(insts, i);
-        let op0 = xa_air_inst_op(ins);
-        let op = (if stringp(op0) { op0 } else { op0.to_string() });
-        let args = xa_air_inst_args(ins);
-        let next_refs = xa_air_h2l_mark_inst_blkrefs(args, irefs);
-        let next_region = if al_truthy(&(region)) {
-            region
-        } else {
-            (
-                (op == "h.arena.enter") ||
-                ((op == "h.arena.exit") || ((op == "h.catch.enter") || (op == "h.catch.exit")))
-            )
-        };
-        let next_cls = (if (al_truthy(&(next_region)) || (!next_refs.is_none())) { sym("none") } else { (if al_eq(cls, sym("fbip")) { cls } else { (if al_truthy(&(xa_air_h2l_vs_fbip_p(op, args))) { sym("fbip") } else { (if (al_eq(cls, sym("none")) &&
-            ((!(xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)).is_none()) ||
-                (!(xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks)).is_none()))) { sym("ok") } else { cls }) }) }) });
-        xa_air_h2l_scan_inst_meta(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, next_refs, next_region, next_cls)
-    }
-}
-
-/// Compute ((terminator edges . instruction edges) region? vector-class) for one AIR-H function.
-// local
-fn xa_air_h2l_scan_meta(blocks: Val, b: Val, nb: Val, subst: Val, valtbl: Val, emap: Val, irefs: Val, region: Val, cls: Val) -> Val {
-    if (b >= nb) {
-        vec![cons(emap, (if irefs.is_none() { HashMap::new() } else { irefs })), region, cls]
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let term = xa_air_blk_term(blk);
-        let insts = xa_air_blk_insts(blk);
-        let nemap = (if term.is_none() { emap } else { xa_air_h2l_rec_edge_args(xa_air_term_args(term), b, emap) });
-        let meta = xa_air_h2l_scan_inst_meta(insts, 0, insts.len(), subst, valtbl, blocks, irefs, if al_truthy(&(region)) {
-            region
-        } else {
-            xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")
-        }, cls);
-        xa_air_h2l_scan_meta(blocks, al_wrap((b + 1)), nb, subst, valtbl, nemap, head(meta), nth(1, meta), nth(2, meta))
     }
 }
 
@@ -2324,21 +2221,21 @@ pub fn xa_air_h2l_vs_key(tag: Val, root: Val, k: Val) -> Val {
 /// Defining AIR-H instruction of SSA value `vn` (via the value table), or nil for parameters and unknown values.
 pub fn xa_air_h2l_vs_def_inst(vn: Val, valtbl: Val, blocks: Val) -> Val {
     let ve = xa_air_v_val_entry(vn, valtbl);
-    let vb = (if pairp(ve) { nth(3, ve) } else { None });
-    let vi = (if pairp(ve) { head(tail(tail(tail(tail(ve))))) } else { None });
-    if (ve.is_none() ||
-        (!numberp(vb)) ||
-        (!numberp(vi)) ||
-        (vb < 0) ||
-        (vi < 0) ||
-        (vb >= blocks.len())) {
+    if (!pairp(ve)) {
         None
     } else {
-        let insts = xa_air_blk_insts(al_vec_ref(blocks, vb));
-        if (vi >= insts.len()) {
+        let t3 = tail(tail(tail(ve)));
+        let vb = head(t3);
+        let vi = head(tail(t3));
+        if ((!numberp(vb)) || (!numberp(vi)) || (vb < 0) || (vi < 0) || (vb >= blocks.len())) {
             None
         } else {
-            al_vec_ref(insts, vi)
+            let insts = xa_air_blk_insts(al_vec_ref(blocks, vb));
+            if (vi >= insts.len()) {
+                None
+            } else {
+                al_vec_ref(insts, vi)
+            }
         }
     }
 }
@@ -4528,11 +4425,44 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     let nb = blocks.len();
     let valtbl = xa_air_fn_valtbl(fn_);
     let blkidx = xa_air_fn_blkidx(fn_);
-    let sr = xa_air_h2l_seed_blks(blocks, 0, nb, HashMap::new(), xa_air_h2l_seed_params(fparams, HashMap::new()), None, HashMap::new(), data_map);
-    let meta = xa_air_h2l_scan_meta(blocks, 0, nb, head(sr), valtbl, HashMap::new(), None, None, sym("none"));
+    let sr = xa_air_h2l_seed_blks_u(
+        blocks,
+        0,
+        nb,
+        fparams,
+        None,
+        0,
+        0,
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        0,
+        data_map
+    );
+    let meta = xa_air_h2l_scan_meta_u(
+        blocks,
+        0,
+        nb,
+        None,
+        0,
+        0,
+        head(sr),
+        valtbl,
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        sym("none")
+    );
     let escan = head(meta);
-    let kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(escan), tail(escan), nth(1, sr)));
+    let kmap1 = if (nb <= 1) {
+        nth(1, sr)
+    } else {
+        xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(escan), tail(escan), nth(1, sr)))
+    };
     let has_reg = nth(1, meta);
+    let has_f64 = nth(4, sr);
+    let has_claim = al_or(nth(5, sr), || (!xa_air_wproof_tbl(data_map).is_none()));
     let vsr = if (al_truthy(&(has_reg)) || (tail(escan).len() > 0)) {
         None
     } else {
@@ -4543,28 +4473,34 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     } else {
         xa_air_h2l_vs_merge_subst(map_keys(head(vsr)), head(vsr), head(sr))
     };
-    let finfo = xa_air_h2l_f64_sites(reverse(nth(2, sr)), valtbl, blocks, subst0, kmap1, HashMap::new(), None, HashMap::new());
-    let fsel = if al_truthy(&(has_reg)) {
-        vec![HashMap::new(), HashMap::new(), None, HashMap::new(), HashMap::new()]
+    let em0 = HashMap::new();
+    let finfo = if (nth(2, sr)).is_none() {
+        vec![em0, None, em0]
+    } else {
+        xa_air_h2l_f64_sites(reverse(nth(2, sr)), valtbl, blocks, subst0, kmap1, HashMap::new(), None, HashMap::new())
+    };
+    let fsel = if (al_truthy(&(has_reg)) || (!al_truthy(&(has_f64))) || (nb <= 1)) {
+        vec![em0, em0, None, em0, em0]
     } else {
         xa_air_h2l_fp_select(blocks, nb, blkidx, escan, kmap1, subst0, valtbl, head(finfo))
     };
     let conv0 = head(fsel);
     let bpm = nth(2, fsel);
     let pbox = nth(2, finfo);
-    let elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel));
+    let elide_m = if (nth(1, finfo)).is_none() {
+        em0
+    } else {
+        xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel))
+    };
     let o2_p = if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt"))) {
         (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact")))))
     } else {
         None
     };
+    let uvals0 = (if al_truthy(&(nth(6, sr))) { xa_air_h2l_reserve_params(fparams, valtbl) } else { None });
     let st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(
-            xa_air_h2l_st_set_kinds(
-                xa_air_h2l_mk_st(xa_air_h2l_reserve_params(fparams, valtbl), blkidx, subst0),
-                kmap1,
-                data_map
-            ),
+            xa_air_h2l_st_set_kinds(xa_air_h2l_mk_st(uvals0, blkidx, subst0), kmap1, data_map),
             elide_m
         ),
         o2_p
@@ -4596,16 +4532,17 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     if (up.is_none() && (!(al_eq(fn_, fn_base)))) {
         xa_air_h2l_fn_core(fn_base, fn_base, data_map)
     } else {
-        let seed = (if (pbox.len() == 0) { (if fp.is_none() { HashMap::new() } else { nth(1, fp) }) } else { (if fp.is_none() { pbox } else { xa_air_h2l_merge_maps(map_keys(pbox), pbox, nth(1, fp)) }) });
+        let seed = (if (pbox.len() == 0) { (if fp.is_none() { em0 } else { nth(1, fp) }) } else { (if fp.is_none() { pbox } else { xa_air_h2l_merge_maps(map_keys(pbox), pbox, nth(1, fp)) }) });
         let st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, up, seed, st0);
         let tt = xa_air_h2l_st_traptype(st1);
         let st2 = (if pairp(tt) { xa_air_h2l_emit_shared_trap_blks(tt, st1) } else { st1 });
-        let raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)));
-        let bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, HashMap::new(), None, 0, HashMap::new());
+        let rblks0 = reverse(xa_air_h2l_st_fblks(st2));
+        let raw_blks = (if al_truthy(&(has_claim)) { xa_air_wproof_strip_raw(rblks0) } else { rblks0 });
+        let bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, em0, None, 0, em0);
         xa_air_h2l_contract_fn(
             xa_air_mk_fn(
                 xa_air_fn_name(fn_),
-                xa_air_wproof_strip_ps(fparams),
+                (if al_truthy(&(has_claim)) { xa_air_wproof_strip_ps(fparams) } else { fparams }),
                 xa_air_fn_rets(fn_),
                 xa_air_fn_effects(fn_),
                 xa_air_fn_caps(fn_),

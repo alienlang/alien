@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -100,6 +103,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1204,22 +1218,23 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 			st0 := alVecRef(state, 3)
 			isinf := alVecRef(state, 6)
 			ghit := xaGtypRawSignature(hn, state)
+			isSp := xaGtypStdPolyP(hn)
+			ustd := func() any { if alTruthy(isSp) { return ((!(alVecRef(state, 13) == nil)) && (!(xaSbGetVal(alCat(" ?user_std:", hn), st0) == nil))) }; return nil }()
+			isUfn := func() any { if alTruthy(isSp) { return nil }; return alOr((!(ghit == nil)), func() any { return xaSbHasP(hn, funs) }) }()
 			if alTruthy(xaGtrecOpSiteP(
 				hn,
 				argc,
 				args_orig,
 				arg_vals,
-				func() any { if alTruthy(xaGtypStdPolyP(hn)) { return ((!(alVecRef(state, 13) == nil)) && (!(xaSbGetVal(alCat(" ?user_std:", hn), st0) == nil))) }; return alOr(ghit, func() any { return xaSbHasP(hn, funs) }) }(),
+				func() any { if alTruthy(isSp) { return ustd }; return isUfn }(),
 				alHead(dyn),
 			)) {
 				_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
 				return xaGtypRecUpdKeepNeg(hn, arg_vals, xaGtrecOp(hn, args_orig, arg_vals, state, dyn), state)
-			} else if (alTruthy(xaGtypStdPolyP(hn)) &&
-				((alVecRef(state, 13) == nil) || (xaSbGetVal(alCat(" ?user_std:", hn), st0) == nil)) &&
-				alTruthy(xaGtypRawsigUntypedP(ghit))) {
+			} else if (alTruthy(isSp) && (!alTruthy(ustd)) && alTruthy(xaGtypRawsigUntypedP(ghit))) {
 				_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
 				return xaGtypEvalStdPoly(hn, argc, args_orig, arg_vals, state, dyn)
-			} else if (alTruthy(ghit) || alTruthy(xaSbHasP(hn, funs))) {
+			} else if (alTruthy(isUfn) || (alTruthy(isSp) && ((!(ghit == nil)) || alTruthy(xaSbHasP(hn, funs))))) {
 				return xaGtypApcvUser(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, curfn, ft2, st0, isinf)
 			} else {
 				return xaGtypApcvBi(hn, args_orig, arg_vals, env, state, dyn, argc)
@@ -2425,7 +2440,13 @@ func xaGtypTryAtomVal(e any, lex any) any {
 	} else if f64p(e) {
 		return alCons(alSym("ok"), "f64")
 	} else if numberp(e) {
-		return alCons(alSym("ok"), xaGtypIntLitType(e))
+		if alTruthy(xaFixnumFits(e)) {
+			return alCons(alSym("ok"), "i64")
+		} else if ((e >= -9223372036854775808) && (e <= 9223372036854775807)) {
+			return []any{alSym("ok")}
+		} else {
+			return alCons(alSym("ok"), "int")
+		}
 	} else if stringp(e) {
 		return alCons(alSym("ok"), "str")
 	} else if symbolp(e) {
@@ -2435,6 +2456,8 @@ func xaGtypTryAtomVal(e any, lex any) any {
 			typ := alTail(bh)
 			if (pairp(typ) && alEqual(alHead(typ), "poly")) {
 				return nil
+			} else if (typ == nil) {
+				return []any{alSym("ok")}
 			} else {
 				return alCons(alSym("ok"), typ)
 			}

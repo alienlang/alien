@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -373,18 +373,43 @@ pub fn xa_gtyp_join2_strict(t1: Val, t2: Val, dyn_: Val, strict_p: Val) -> Val {
     xa_gtyp_join_top_keep_neg(t1, t2, xa_gtyp_join_eval(t1, t2, None, dyn_, 0, strict_p))
 }
 
-/// Rebinds a local and replaces its variant/alias facts while advancing the binding version.
+/// Rebinds a local and replaces its variant/alias facts while advancing the binding version; a fresh (non-shadowing)
+/// name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
 pub fn xa_gtyp_env_rebind(vn: Val, tp: Val, alias: Val, env: Val) -> Val {
-    let tm = xa_avl_put(vn, tp, head(env));
+    let tm0 = head(env);
+    let shd = (if (!tm0.is_none()) { xa_sb_has_p(vn, tm0) } else { None });
+    let tm = xa_avl_put(vn, tp, tm0);
     let vt0 = tail(env);
-    let vkey = concat(" ?ver:", vn);
-    let ver = xa_sb_get_val(vkey, vt0);
-    let nver = (if (al_truthy(&(ver)) || al_truthy(&(xa_sb_has_p(vkey, vt0)))) { (ver + 1) } else { 1 });
-    let vt1 = xa_avl_put(vn, None, vt0);
-    cons(
-        tm,
-        map_put(map_put(map_put(vt1, concat(" ?al:", vn), alias), concat(" ?le:", vn), None), vkey, nver)
-    )
+    let vempty = (vt0.is_none() || (vt0.len() == 0));
+    if (!al_truthy(&(shd))) {
+        cons(
+            tm,
+            (if (!alias.is_none()) { xa_avl_put(concat(" ?al:", vn), alias, vt0) } else { (if vt0.is_none() { HashMap::new() } else { vt0 }) })
+        )
+    } else if al_truthy(&(vempty)) {
+        cons(
+            tm,
+            map_put(if alias.is_none() {
+                HashMap::new()
+            } else {
+                xa_avl_put(concat(" ?al:", vn), alias, HashMap::new())
+            }, concat(" ?ver:", vn), 1)
+        )
+    } else {
+        let vkey = concat(" ?ver:", vn);
+        let ver = xa_sb_get_val(vkey, vt0);
+        let nver = (if (al_truthy(&(ver)) || al_truthy(&(xa_sb_has_p(vkey, vt0)))) { (ver + 1) } else { 1 });
+        let vt1 = (if al_truthy(&(xa_sb_has_p(vn, vt0))) { map_put(vt0, vn, None) } else { vt0 });
+        let akey = concat(" ?al:", vn);
+        let vt2 = if ((!alias.is_none()) || al_truthy(&(xa_sb_has_p(akey, vt1)))) {
+            map_put(vt1, akey, alias)
+        } else {
+            vt1
+        };
+        let lkey = concat(" ?le:", vn);
+        let vt3 = (if al_truthy(&(xa_sb_has_p(lkey, vt2))) { map_put(vt2, lkey, None) } else { vt2 });
+        cons(tm, map_put(vt3, vkey, nver))
+    }
 }
 
 /// Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
@@ -400,8 +425,13 @@ pub fn xa_gtyp_env_put_alias(vn: Val, tp: Val, rhs: Val, evalenv: Val, mset: Val
             if ((!(rnm == vn)) &&
                 (xa_sb_has_p(rnm, mset)).is_none() &&
                 al_truthy(&(xa_sb_has_p(rnm, head(evalenv))))) {
-                let evh = xa_sb_get(concat(" ?ver:", rnm), tail(evalenv));
-                cons(rnm, (if evh.is_none() { 0 } else { tail(evh) }))
+                let vt = tail(evalenv);
+                if (vt.is_none() || (vt.len() == 0)) {
+                    cons(rnm, 0)
+                } else {
+                    let evh = xa_sb_get(concat(" ?ver:", rnm), vt);
+                    cons(rnm, (if evh.is_none() { 0 } else { tail(evh) }))
+                }
             } else {
                 None
             }
@@ -432,10 +462,23 @@ pub fn xa_gtyp_refine_alias_chain(cur: Val, rt: Val, vfields: Val, env1: Val, vt
     }
 }
 
+/// In-place `!map` fast builder for initial function parameter environments when `env` starts empty.
+// local
+// !unique: tm: !map, -> !map
+fn xa_gtyp_env_bind_params_u(params: Val, ptypes: Val, tm: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if params.is_none() {
+        tm
+    } else {
+        xa_gtyp_env_bind_params_u(tail(params), (if ptypes.is_none() { None } else { tail(ptypes) }), map_put(tm, head(params).to_string(), (if ptypes.is_none() { None } else { head(ptypes) })))
+    }
+}
+
 /// Binds formal parameters to their instantiated generic types in the local generic type environment.
 pub fn xa_gtyp_env_bind_params(params: Val, ptypes: Val, env: Val) -> Val {
     if params.is_none() {
         env
+    } else if (head(env).is_none() && tail(env).is_none()) {
+        cons(xa_gtyp_env_bind_params_u(params, ptypes, HashMap::new()), HashMap::new())
     } else {
         let tp = (if ptypes.is_none() { None } else { head(ptypes) });
         let rp = (if ptypes.is_none() { None } else { tail(ptypes) });

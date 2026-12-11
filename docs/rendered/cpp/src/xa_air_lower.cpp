@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 241 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -288,8 +288,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -434,7 +433,12 @@ template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& 
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1304,10 +1308,598 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   );
 }
 
+/// Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data).
+// local
+[[nodiscard]] std::string xa_air_l_num_str_hi(int64_t vid) {
+  if (vid < int64_t{96}) {
+    if (vid < int64_t{80}) {
+      if (vid < int64_t{72}) {
+        const auto xar_case_k = vid;
+        switch (al_int(xar_case_k)) {
+          case int64_t{64}:
+          {
+            return "64";
+          }
+          case int64_t{65}:
+          {
+            return "65";
+          }
+          case int64_t{66}:
+          {
+            return "66";
+          }
+          case int64_t{67}:
+          {
+            return "67";
+          }
+          case int64_t{68}:
+          {
+            return "68";
+          }
+          case int64_t{69}:
+          {
+            return "69";
+          }
+          case int64_t{70}:
+          {
+            return "70";
+          }
+          default: {
+            return "71";
+          }
+        }
+      } else {
+        const auto xar_case_k = vid;
+        switch (al_int(xar_case_k)) {
+          case int64_t{72}:
+          {
+            return "72";
+          }
+          case int64_t{73}:
+          {
+            return "73";
+          }
+          case int64_t{74}:
+          {
+            return "74";
+          }
+          case int64_t{75}:
+          {
+            return "75";
+          }
+          case int64_t{76}:
+          {
+            return "76";
+          }
+          case int64_t{77}:
+          {
+            return "77";
+          }
+          case int64_t{78}:
+          {
+            return "78";
+          }
+          default: {
+            return "79";
+          }
+        }
+      }
+    } else if (vid < int64_t{88}) {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{80}:
+        {
+          return "80";
+        }
+        case int64_t{81}:
+        {
+          return "81";
+        }
+        case int64_t{82}:
+        {
+          return "82";
+        }
+        case int64_t{83}:
+        {
+          return "83";
+        }
+        case int64_t{84}:
+        {
+          return "84";
+        }
+        case int64_t{85}:
+        {
+          return "85";
+        }
+        case int64_t{86}:
+        {
+          return "86";
+        }
+        default: {
+          return "87";
+        }
+      }
+    } else {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{88}:
+        {
+          return "88";
+        }
+        case int64_t{89}:
+        {
+          return "89";
+        }
+        case int64_t{90}:
+        {
+          return "90";
+        }
+        case int64_t{91}:
+        {
+          return "91";
+        }
+        case int64_t{92}:
+        {
+          return "92";
+        }
+        case int64_t{93}:
+        {
+          return "93";
+        }
+        case int64_t{94}:
+        {
+          return "94";
+        }
+        default: {
+          return "95";
+        }
+      }
+    }
+  } else if (vid < int64_t{112}) {
+    if (vid < int64_t{104}) {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{96}:
+        {
+          return "96";
+        }
+        case int64_t{97}:
+        {
+          return "97";
+        }
+        case int64_t{98}:
+        {
+          return "98";
+        }
+        case int64_t{99}:
+        {
+          return "99";
+        }
+        case int64_t{100}:
+        {
+          return "100";
+        }
+        case int64_t{101}:
+        {
+          return "101";
+        }
+        case int64_t{102}:
+        {
+          return "102";
+        }
+        default: {
+          return "103";
+        }
+      }
+    } else {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{104}:
+        {
+          return "104";
+        }
+        case int64_t{105}:
+        {
+          return "105";
+        }
+        case int64_t{106}:
+        {
+          return "106";
+        }
+        case int64_t{107}:
+        {
+          return "107";
+        }
+        case int64_t{108}:
+        {
+          return "108";
+        }
+        case int64_t{109}:
+        {
+          return "109";
+        }
+        case int64_t{110}:
+        {
+          return "110";
+        }
+        default: {
+          return "111";
+        }
+      }
+    }
+  } else if (vid < int64_t{120}) {
+    const auto xar_case_k = vid;
+    switch (al_int(xar_case_k)) {
+      case int64_t{112}:
+      {
+        return "112";
+      }
+      case int64_t{113}:
+      {
+        return "113";
+      }
+      case int64_t{114}:
+      {
+        return "114";
+      }
+      case int64_t{115}:
+      {
+        return "115";
+      }
+      case int64_t{116}:
+      {
+        return "116";
+      }
+      case int64_t{117}:
+      {
+        return "117";
+      }
+      case int64_t{118}:
+      {
+        return "118";
+      }
+      default: {
+        return "119";
+      }
+    }
+  } else {
+    const auto xar_case_k = vid;
+    switch (al_int(xar_case_k)) {
+      case int64_t{120}:
+      {
+        return "120";
+      }
+      case int64_t{121}:
+      {
+        return "121";
+      }
+      case int64_t{122}:
+      {
+        return "122";
+      }
+      case int64_t{123}:
+      {
+        return "123";
+      }
+      case int64_t{124}:
+      {
+        return "124";
+      }
+      case int64_t{125}:
+      {
+        return "125";
+      }
+      case int64_t{126}:
+      {
+        return "126";
+      }
+      default: {
+        return "127";
+      }
+    }
+  }
+}
+
+/// Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`.
+// local
+[[nodiscard]] std::string xa_air_l_num_str(int64_t vid) {
+  if ((vid < int64_t{0}) || (vid >= int64_t{128})) {
+    return al_str(vid);
+  } else if (vid >= int64_t{64}) {
+    return xa_air_l_num_str_hi(vid);
+  } else if (vid < int64_t{32}) {
+    if (vid < int64_t{16}) {
+      if (vid < int64_t{8}) {
+        const auto xar_case_k = vid;
+        switch (al_int(xar_case_k)) {
+          case int64_t{0}:
+          {
+            return "0";
+          }
+          case int64_t{1}:
+          {
+            return "1";
+          }
+          case int64_t{2}:
+          {
+            return "2";
+          }
+          case int64_t{3}:
+          {
+            return "3";
+          }
+          case int64_t{4}:
+          {
+            return "4";
+          }
+          case int64_t{5}:
+          {
+            return "5";
+          }
+          case int64_t{6}:
+          {
+            return "6";
+          }
+          default: {
+            return "7";
+          }
+        }
+      } else {
+        const auto xar_case_k = vid;
+        switch (al_int(xar_case_k)) {
+          case int64_t{8}:
+          {
+            return "8";
+          }
+          case int64_t{9}:
+          {
+            return "9";
+          }
+          case int64_t{10}:
+          {
+            return "10";
+          }
+          case int64_t{11}:
+          {
+            return "11";
+          }
+          case int64_t{12}:
+          {
+            return "12";
+          }
+          case int64_t{13}:
+          {
+            return "13";
+          }
+          case int64_t{14}:
+          {
+            return "14";
+          }
+          default: {
+            return "15";
+          }
+        }
+      }
+    } else if (vid < int64_t{24}) {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{16}:
+        {
+          return "16";
+        }
+        case int64_t{17}:
+        {
+          return "17";
+        }
+        case int64_t{18}:
+        {
+          return "18";
+        }
+        case int64_t{19}:
+        {
+          return "19";
+        }
+        case int64_t{20}:
+        {
+          return "20";
+        }
+        case int64_t{21}:
+        {
+          return "21";
+        }
+        case int64_t{22}:
+        {
+          return "22";
+        }
+        default: {
+          return "23";
+        }
+      }
+    } else {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{24}:
+        {
+          return "24";
+        }
+        case int64_t{25}:
+        {
+          return "25";
+        }
+        case int64_t{26}:
+        {
+          return "26";
+        }
+        case int64_t{27}:
+        {
+          return "27";
+        }
+        case int64_t{28}:
+        {
+          return "28";
+        }
+        case int64_t{29}:
+        {
+          return "29";
+        }
+        case int64_t{30}:
+        {
+          return "30";
+        }
+        default: {
+          return "31";
+        }
+      }
+    }
+  } else if (vid < int64_t{48}) {
+    if (vid < int64_t{40}) {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{32}:
+        {
+          return "32";
+        }
+        case int64_t{33}:
+        {
+          return "33";
+        }
+        case int64_t{34}:
+        {
+          return "34";
+        }
+        case int64_t{35}:
+        {
+          return "35";
+        }
+        case int64_t{36}:
+        {
+          return "36";
+        }
+        case int64_t{37}:
+        {
+          return "37";
+        }
+        case int64_t{38}:
+        {
+          return "38";
+        }
+        default: {
+          return "39";
+        }
+      }
+    } else {
+      const auto xar_case_k = vid;
+      switch (al_int(xar_case_k)) {
+        case int64_t{40}:
+        {
+          return "40";
+        }
+        case int64_t{41}:
+        {
+          return "41";
+        }
+        case int64_t{42}:
+        {
+          return "42";
+        }
+        case int64_t{43}:
+        {
+          return "43";
+        }
+        case int64_t{44}:
+        {
+          return "44";
+        }
+        case int64_t{45}:
+        {
+          return "45";
+        }
+        case int64_t{46}:
+        {
+          return "46";
+        }
+        default: {
+          return "47";
+        }
+      }
+    }
+  } else if (vid < int64_t{56}) {
+    const auto xar_case_k = vid;
+    switch (al_int(xar_case_k)) {
+      case int64_t{48}:
+      {
+        return "48";
+      }
+      case int64_t{49}:
+      {
+        return "49";
+      }
+      case int64_t{50}:
+      {
+        return "50";
+      }
+      case int64_t{51}:
+      {
+        return "51";
+      }
+      case int64_t{52}:
+      {
+        return "52";
+      }
+      case int64_t{53}:
+      {
+        return "53";
+      }
+      case int64_t{54}:
+      {
+        return "54";
+      }
+      default: {
+        return "55";
+      }
+    }
+  } else {
+    const auto xar_case_k = vid;
+    switch (al_int(xar_case_k)) {
+      case int64_t{56}:
+      {
+        return "56";
+      }
+      case int64_t{57}:
+      {
+        return "57";
+      }
+      case int64_t{58}:
+      {
+        return "58";
+      }
+      case int64_t{59}:
+      {
+        return "59";
+      }
+      case int64_t{60}:
+      {
+        return "60";
+      }
+      case int64_t{61}:
+      {
+        return "61";
+      }
+      case int64_t{62}:
+      {
+        return "62";
+      }
+      default: {
+        return "63";
+      }
+    }
+  }
+}
+
 /// Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 [[nodiscard]] AlVal xa_air_l_fresh_val_loop(auto pfx, auto vid, auto used) {
-  const auto cand = al_cat(pfx, al_str(vid));
-  if (al_is_null(al_has(used, cand))) {
+  const auto cand = al_cat(pfx, xa_air_l_num_str(al_narrow<int64_t>(vid)));
+  if (al_is_null(used) || al_is_null(al_has(used, cand))) {
     return al_cons(cand, al_fx_add(vid, int64_t{1}));
   } else {
     return xa_air_l_fresh_val_loop(pfx, al_fx_add(vid, int64_t{1}), used);
@@ -2118,21 +2710,32 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
 
 /// Parse a `let`/`let*` binding (`(x e)`, `((x T) e)`, or `(x !T e)`) into `(name rhs-expr)`.
 [[nodiscard]] AlVal xa_air_l_let_bind_name(auto b) {
-  if (!(al_is_pair(b) && al_truthy(xa_air_proper_list_p(b)))) {
+  if (!al_is_pair(b)) {
     return nullptr;
-  } else if ((xa_list_len(b) == int64_t{2}) && al_is_sym(al_head(b))) {
-    return al_list(al_str(al_head(b)), al_nth(int64_t{1}, b));
-  } else if ((xa_list_len(b) == int64_t{2}) &&
-    al_is_pair(al_head(b)) &&
-    al_truthy(xa_air_proper_list_p(al_head(b))) &&
-    al_is_sym(al_head(al_head(b)))) {
-    return al_list(al_str(al_head(al_head(b))), al_nth(int64_t{1}, b));
-  } else if ((xa_list_len(b) == int64_t{3}) &&
-    al_is_sym(al_head(b)) &&
-    xa_air_l_bang_sym_p(al_nth(int64_t{1}, b))) {
-    return al_list(al_str(al_head(b)), al_nth(int64_t{2}, b));
   } else {
-    return nullptr;
+    const auto b1 = al_tail(b);
+    if (!al_is_pair(b1)) {
+      return nullptr;
+    } else {
+      const auto b2 = al_tail(b1);
+      const auto hd = al_head(b);
+      if (al_is_null(b2)) {
+        if (al_is_sym(hd)) {
+          return al_list(al_str(hd), al_head(b1));
+        } else if (al_is_pair(hd) && al_is_sym(al_head(hd)) && al_truthy(xa_air_proper_list_p(al_tail(hd)))) {
+          return al_list(al_str(al_head(hd)), al_head(b1));
+        } else {
+          return nullptr;
+        }
+      } else if (al_is_pair(b2) &&
+        al_is_null(al_tail(b2)) &&
+        al_is_sym(hd) &&
+        xa_air_l_bang_sym_p(al_head(b1))) {
+        return al_list(al_str(hd), al_head(b2));
+      } else {
+        return nullptr;
+      }
+    }
   }
 }
 
@@ -3080,6 +3683,16 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   }
 }
 
+/// Last proper element of non-empty list `xs` without reversing.
+// local
+[[nodiscard]] AlVal xa_air_l_last_car(auto xs) {
+  if (al_is_pair(al_tail(xs))) {
+    return xa_air_l_last_car(al_tail(xs));
+  } else {
+    return al_head(xs);
+  }
+}
+
 /// Filter unannotated definitions down to those whose bodies can potentially return multiple values.
 [[nodiscard]] AlVal xa_air_l_filter_mv_defs(auto defs, auto mv_set, auto fn_ret_map, auto acc) {
   if (al_is_null(defs)) {
@@ -3091,7 +3704,8 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     if (al_truthy(is_main) || al_truthy(has_ret)) {
       return xa_air_l_filter_mv_defs(al_tail(defs), mv_set, fn_ret_map, acc);
     } else {
-      const auto last_b = al_head(al_reverse(al_nth(int64_t{4}, d)));
+      const auto b = al_nth(int64_t{4}, d);
+      const auto last_b = al_if(al_is_pair(b), [&]() { return xa_air_l_last_car(b); }, [&]() { return nullptr; });
       const auto env0 = xa_air_l_seed_param_names_set(al_nth(int64_t{9}, d), AlMap{});
       const auto keep = xa_air_l_expr_can_mv_loop(
         al_list(al_list(al_sym("tail"), last_b, env0, nullptr)),
@@ -5452,9 +6066,9 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   }
 }
 
-/// True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+/// True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`).
 [[nodiscard]] AlVal xa_air_l_int_kind_p(auto k) {
-  return (al_equal(k, "fix") || al_equal(k, "bigint"));
+  return (al_equal(k, "fix") || al_equal(k, "bigint") || al_equal(k, "int"));
 }
 
 /// True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted

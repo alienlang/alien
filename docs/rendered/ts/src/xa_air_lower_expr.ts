@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -11,16 +11,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -42,7 +40,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1297,7 +1296,7 @@ export function xaAirLFnsigsRetmapKeys(ks: unknown, fnSigs: unknown, m: unknown)
   } else {
     const k = head(ks);
     const sig = xaSbGetVal(k, fnSigs);
-    return xaAirLFnsigsRetmapKeys(tail(ks), fnSigs, xaSbPut(k, nth(1n, sig), m));
+    return xaAirLFnsigsRetmapKeys(tail(ks), fnSigs, (pairp(sig) ? xaSbPut(k, nth(1n, sig), m) : m));
   }
 }
 
@@ -2896,32 +2895,51 @@ export function xaAirLRegInstsVt(insts: unknown, i: unknown, n: unknown, blkId: 
   }
 }
 
+/** Drain multi-destination instruction `dsts` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`. */
+// local
+/** @unique valtbl: !map, blkidx: !map */
+function xaAirLBuildBlksMd(rawBlks: unknown, blkId: bigint, lhTgt: unknown, blkAcc: unknown, curB: bigint, insts: unknown, i: bigint, ni: bigint, dsts: unknown, iop: unknown, ifacts: unknown, valtbl: ReadonlyMap<unknown, unknown>, valordRev: unknown, vid: bigint, blkidx: ReadonlyMap<unknown, unknown>): unknown {
+  if (pairp(dsts)) {
+    const d = head(dsts);
+    return xaAirLBuildBlksMd(rawBlks, blkId, lhTgt, blkAcc, curB, insts, i, ni, tail(dsts), iop, ifacts, mapPut(valtbl, head(d), [vid, head(tail(d)), ifacts, curB, al_wrap((i - 1n)), iop]), cons(head(d), valordRev), al_wrap((vid + 1n)), blkidx);
+  } else {
+    return xaAirLBuildBlksU(rawBlks, blkId, lhTgt, blkAcc, curB, insts, i, ni, valtbl, valordRev, vid, blkidx);
+  }
+}
+
+/** Drain block parameters `bparams` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`. */
+// local
+/** @unique valtbl: !map, blkidx: !map */
+function xaAirLBuildBlksBp(rawBlks: unknown, blkId: bigint, lhTgt: unknown, blkAcc: unknown, bparams: unknown, curB: bigint, insts: unknown, ni: bigint, valtbl: ReadonlyMap<unknown, unknown>, valordRev: unknown, vid: bigint, blkidx: ReadonlyMap<unknown, unknown>): unknown {
+  if (pairp(bparams)) {
+    const p = head(bparams);
+    return xaAirLBuildBlksBp(rawBlks, blkId, lhTgt, blkAcc, tail(bparams), curB, insts, ni, mapPut(valtbl, head(p), [vid, head(tail(p)), nth(2n, p), curB, -1n, "param"]), cons(head(p), valordRev), al_wrap((vid + 1n)), blkidx);
+  } else {
+    return xaAirLBuildBlksU(rawBlks, blkId, lhTgt, blkAcc, curB, insts, 0n, ni, valtbl, valordRev, vid, blkidx);
+  }
+}
+
 /**
- * Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
- * `rt_fbip_map_put` and zero per-block helper tuple allocations.
+ * Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: 12-arg hot per-instruction loop (`(fx< i ni)` first)
+ * with `bparams` and rare multi-dst split to sibling tail-recursive helpers to cut stack spills and branches.
  */
 // local
 /** @unique valtbl: !map, blkidx: !map */
-function xaAirLBuildBlksU(rawBlks: unknown, blkId: bigint, loophdr: unknown, selfTgt: unknown, blkAcc: unknown, bparams: unknown, curB: bigint, insts: unknown, i: bigint, ni: bigint, dsts: unknown, iop: unknown, ifacts: unknown, valtbl: ReadonlyMap<unknown, unknown>, valordRev: unknown, vid: bigint, blkidx: ReadonlyMap<unknown, unknown>): unknown {
-  if (pairp(dsts)) {
-    const d = head(dsts);
-    return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, i, ni, tail(dsts), iop, ifacts, mapPut(valtbl, head(d), [vid, head(tail(d)), ifacts, curB, al_wrap((i - 1n)), iop]), cons(head(d), valordRev), al_wrap((vid + 1n)), blkidx);
-  } else if (pairp(bparams)) {
-    const p = head(bparams);
-    return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, tail(bparams), curB, insts, i, ni, null, null, null, mapPut(valtbl, head(p), [vid, head(tail(p)), nth(2n, p), curB, -1n, "param"]), cons(head(p), valordRev), al_wrap((vid + 1n)), blkidx);
-  } else if ((i < ni)) {
+function xaAirLBuildBlksU(rawBlks: unknown, blkId: bigint, lhTgt: unknown, blkAcc: unknown, curB: bigint, insts: unknown, i: bigint, ni: bigint, valtbl: ReadonlyMap<unknown, unknown>, valordRev: unknown, vid: bigint, blkidx: ReadonlyMap<unknown, unknown>): unknown {
+  if ((i < ni)) {
     const ins = al_vec_ref(insts, i);
-    const ds = xaAirInstDsts(ins);
+    const isv = vecp(ins);
+    const ds = (al_truthy(isv) ? al_vec_ref(ins, 1n) : xaAirInstDsts(ins));
     if ((ds === null)) {
-      return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, null, null, null, valtbl, valordRev, vid, blkidx);
+      return xaAirLBuildBlksU(rawBlks, blkId, lhTgt, blkAcc, curB, insts, al_wrap((i + 1n)), ni, valtbl, valordRev, vid, blkidx);
     } else {
-      const op = xaAirInstOp(ins);
-      const facts = xaAirInstFacts(ins);
+      const op = (al_truthy(isv) ? al_vec_ref(ins, 2n) : xaAirInstOp(ins));
+      const facts = (al_truthy(isv) ? al_vec_ref(ins, 4n) : xaAirInstFacts(ins));
       const d0 = head(ds);
       if ((tail(ds) === null)) {
-        return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, null, null, null, mapPut(valtbl, head(d0), [vid, head(tail(d0)), facts, curB, i, op]), cons(head(d0), valordRev), al_wrap((vid + 1n)), blkidx);
+        return xaAirLBuildBlksU(rawBlks, blkId, lhTgt, blkAcc, curB, insts, al_wrap((i + 1n)), ni, mapPut(valtbl, head(d0), [vid, head(tail(d0)), facts, curB, i, op]), cons(head(d0), valordRev), al_wrap((vid + 1n)), blkidx);
       } else {
-        return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, ds, op, facts, valtbl, valordRev, vid, blkidx);
+        return xaAirLBuildBlksMd(rawBlks, blkId, lhTgt, blkAcc, curB, insts, al_wrap((i + 1n)), ni, ds, op, facts, valtbl, valordRev, vid, blkidx);
       }
     }
   } else if ((rawBlks === null)) {
@@ -2937,9 +2955,15 @@ function xaAirLBuildBlksU(rawBlks: unknown, blkId: bigint, loophdr: unknown, sel
     const instsVec = xaAirListToVec((pairp(r2) ? head(r2) : null));
     const term = (pairp(r3) ? head(r3) : null);
     const battrs0 = head(r4);
-    const battrs = ((al_truthy(loophdr) && al_equal(bname, selfTgt)) ? cons("loop-header", battrs0) : battrs0);
+    const battrs = (((!(lhTgt === null)) && al_equal(bname, lhTgt)) ? cons("loop-header", battrs0) : battrs0);
     const blk = xaAirMkBlk(blkId, bname, bps, instsVec, term, battrs);
-    return xaAirLBuildBlksU(tail(rawBlks), al_wrap((blkId + 1n)), loophdr, selfTgt, cons(blk, blkAcc), bps, blkId, instsVec, 0n, al_len(instsVec), null, null, null, valtbl, valordRev, vid, mapPut(blkidx, bname, blkId));
+    const nv = al_len(instsVec);
+    const bidx1: ReadonlyMap<unknown, unknown> = mapPut(blkidx, bname, blkId); // !unique
+    if (pairp(bps)) {
+      return xaAirLBuildBlksBp(tail(rawBlks), al_wrap((blkId + 1n)), lhTgt, cons(blk, blkAcc), bps, blkId, instsVec, nv, valtbl, valordRev, vid, bidx1);
+    } else {
+      return xaAirLBuildBlksU(tail(rawBlks), al_wrap((blkId + 1n)), lhTgt, cons(blk, blkAcc), blkId, instsVec, 0n, nv, valtbl, valordRev, vid, bidx1);
+    }
   }
 }
 
@@ -2948,7 +2972,7 @@ function xaAirLBuildBlksU(rawBlks: unknown, blkId: bigint, loophdr: unknown, sel
  * building `valtbl`, `valord`, and `blkidx`.
  */
 export function xaAirLBuildBlksLoop(rawBlks: unknown, blkId: unknown, loophdr: unknown, selfTgt: unknown, blkAcc: unknown, valtbl: unknown, valordRev: unknown, vid: unknown, blkidx: unknown): unknown {
-  return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, blkId, null, 0n, 0n, null, null, null, ((al_len(valtbl) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(valtbl), valtbl, new Map())), valordRev, vid, ((al_len(blkidx) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(blkidx), blkidx, new Map())));
+  return xaAirLBuildBlksU(rawBlks, blkId, (al_truthy(loophdr) ? selfTgt : null), blkAcc, blkId, null, 0n, 0n, ((al_len(valtbl) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(valtbl), valtbl, new Map())), valordRev, vid, ((al_len(blkidx) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(blkidx), blkidx, new Map())));
 }
 
 /** Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs. */
@@ -3114,6 +3138,17 @@ export function xaAirLRccCurRty(st: unknown): unknown {
   }
 }
 
+/** Populate reserved SSA parameter-name set using in-place `!map` without allocating an unused identity env map. */
+// local
+/** @unique used: !map, -> !map */
+function xaAirLSeedParamUsed(params: unknown, used: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((params === null)) {
+    return used;
+  } else {
+    return xaAirLSeedParamUsed(tail(params), mapPut(used, head(head(params)), true));
+  }
+}
+
 /**
  * Lower one top-level function definition into a complete AIR-H function record, including parameter
  * guards, body lowering, and block finalization.
@@ -3128,9 +3163,11 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
   const pguards = nth(6n, defItem);
   const rguards = nth(7n, defItem);
   const rawPnames = nth(9n, defItem);
-  const fbipPnames = ((xaListLen(defItem) > 10n) ? nth(10n, defItem) : null);
-  const kst = ((xaListLen(defItem) > 11n) ? nth(11n, defItem) : null);
-  if ((xaListLen(params) > 1030n)) {
+  const dlen = xaListLen(defItem);
+  const plen = xaListLen(params);
+  const fbipPnames = ((dlen > 10n) ? nth(10n, defItem) : null);
+  const kst = ((dlen > 11n) ? nth(11n, defItem) : null);
+  if ((plen > 1030n)) {
     return cons(xaAirErr(("air-lower: Too many function parameters (max 1030) in " + fname)), st);
   } else if ((retcnt > 8n)) {
     return cons(xaAirErr("values: more than 8 return values not supported"), st);
@@ -3142,15 +3179,16 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
     const hasPguards = xaAirLHasNonnilP(pguards);
     const useBody0 = (al_truthy(hasPguards) ? hasPguards : (al_truthy(rawP) ? rawP : xaAirLParamsHaveFactsP(params)));
     const selfTgt = (al_truthy(useBody0) ? "body_0" : "entry");
-    const sq = xaAirLScanSetqNames(body);
+    const sqm = (xaAirLStFnsigs(st).get(0n) ?? null);
+    const sqh = (mapp(sqm) ? xaSbGetVal(fname, sqm) : null);
+    const sq = (al_eq(sqh, true) ? null : ((!(sqh === null)) ? sqh : xaAirLScanSetqNames(body)));
     const root = xaAirLDualRoot(fname, xaAirLStFnsigs(st));
     const s1 = xaAirLS1Plan(root, body, params, rawPnames, ptys, sq, isMain);
-    const eu0 = xaAirLSeedParamEnv(params, new Map(), new Map());
-    const used0 = tail(eu0);
+    const used0 = xaAirLSeedParamUsed(params, new Map());
     const st0 = xaAirLStResetFn(
       st,
       fname,
-      xaListLen(params),
+      plen,
       retcnt,
       used0,
       caps,
@@ -3159,7 +3197,7 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
       (al_truthy(hasPguards) ? pguards : null)
     );
     const st0b = xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, root);
-    const st0a = ((xaListLen(defItem) > 13n) ? xaAirLStSetDbg(st0b, nth(13n, defItem)) : st0b);
+    const st0a = ((dlen > 13n) ? xaAirLStSetDbg(st0b, nth(13n, defItem)) : st0b);
     const stEnt = xaAirLOpenBlk("entry", eparams, null, st0a);
     const prep = (
       (!al_truthy(useBody0))
@@ -3174,7 +3212,7 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
             xaAirMkTerm("jump", [[sym("blk-ref"), "body_0", xaAirLMapVars(gvars, null)]], null, null),
             tail(gr)
           );
-          const bvr = xaAirLFreshValsLoop("bp_", xaListLen(params), st1, null);
+          const bvr = xaAirLFreshValsLoop("bp_", plen, st1, null);
           const bpnames = head(bvr);
           const bxr = (al_truthy(rawP) ? xaAirLRccBoxNames(bpnames, ptys, tail(bvr), null) : cons(bpnames, tail(bvr)));
           const st2 = tail(bxr);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1003,11 +1003,20 @@ def xa_air_l_cmod_parse_opts(opts):
 
 # True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
 def xa_air_l_cw_list_k_p(k):
-    return (al_equal(k, "pair") or (al_equal(k, "nil") or al_equal(k, "list")))
+    return (
+        al_equal(k, "pair") or
+        (al_equal(k, "nil") or (al_equal(k, "list") or (al_equal(k, "plist") or al_equal(k, "ppair"))))
+    )
 
-# True for the kinds a `number` guard accepts (fixnum, bigint, boxed `f64`, or the `number` union itself).
+def xa_air_l_cw_plist_k_p(k):
+    return (al_equal(k, "nil") or (al_equal(k, "plist") or al_equal(k, "ppair")))
+
+# True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
 def xa_air_l_cw_num_k_p(k):
-    return (al_equal(k, "fix") or (al_equal(k, "bigint") or (al_equal(k, "f64") or al_equal(k, "number"))))
+    return (
+        al_equal(k, "fix") or
+        (al_equal(k, "bigint") or (al_equal(k, "int") or (al_equal(k, "f64") or al_equal(k, "number"))))
+    )
 
 # True for a struct/tuple kind: `(S . desc)` for a value passing guard descriptor `desc` (`(raw-f64-struct nf tag)`,
 # `(raw-i64-struct nf tag)`, `(struct nf tag)`, `(adt base nvars)`, `(pvec)`, or `(tup n)`), or `(R lo hi [len])`
@@ -1176,6 +1185,8 @@ def xa_air_l_cw_nonnil(k):
         return tail(k1)
     elif al_equal(k1, "list"):
         return "pair"
+    elif al_equal(k1, "plist"):
+        return "ppair"
     else:
         return k1
 
@@ -1194,8 +1205,13 @@ def xa_air_l_cw_wrap_opt(j):
         return sym("none")
     elif al_eq(j, sym("bot")):
         return "nil"
-    elif (al_equal(j, "nil") or al_equal(j, "list") or al_truthy(xa_air_l_cw_opt_p(j))):
+    elif (al_equal(j, "nil") or
+        al_equal(j, "list") or
+        al_equal(j, "plist") or
+        al_truthy(xa_air_l_cw_opt_p(j))):
         return j
+    elif al_equal(j, "ppair"):
+        return "plist"
     elif al_equal(j, "pair"):
         return "list"
     else:
@@ -1227,8 +1243,12 @@ def xa_air_l_cw_join_nonopt(a, b):
             return sym("none")
     elif ((not stringp(a)) or (not stringp(b))):
         return sym("none")
+    elif (al_truthy(xa_air_l_cw_plist_k_p(a)) and al_truthy(xa_air_l_cw_plist_k_p(b))):
+        return "plist"
     elif (al_truthy(xa_air_l_cw_list_k_p(a)) and al_truthy(xa_air_l_cw_list_k_p(b))):
         return "list"
+    elif (al_truthy(xa_air_l_int_kind_p(a)) and al_truthy(xa_air_l_int_kind_p(b))):
+        return "int"
     elif (al_truthy(xa_air_l_cw_num_k_p(a)) and al_truthy(xa_air_l_cw_num_k_p(b))):
         return "number"
     elif (al_truthy(xa_air_l_cw_vec_k_p(a)) and al_truthy(xa_air_l_cw_vec_k_p(b))):
@@ -1289,6 +1309,10 @@ def xa_air_l_cw_sat_p(k, g):
         return None
     elif al_equal(k, g):
         return True
+    elif al_equal(g, "plist"):
+        return xa_air_l_cw_plist_k_p(k)
+    elif al_equal(g, "pair"):
+        return (al_equal(k, "pair") or al_equal(k, "ppair"))
     elif al_equal(g, "list"):
         return xa_air_l_cw_list_k_p(k)
     elif al_equal(g, "int"):
@@ -1363,13 +1387,29 @@ def xa_air_l_cw_bi_kind(bn, argc, kinds):
             return [sym("s"), sym("tup"), pl]
         else:
             return "vec"
+    elif al_equal(bn, "cons"):
+        k1 = (nth(1, kinds) if (pairp(kinds) and pairp(tail(kinds))) else sym("none"))
+        if al_eq(k1, sym("bot")):
+            return sym("bot")
+        elif al_truthy(xa_air_l_cw_plist_k_p(k1)):
+            return "ppair"
+        else:
+            return "pair"
+    elif al_equal(bn, "cdr"):
+        k0 = (head(kinds) if pairp(kinds) else sym("none"))
+        if al_eq(k0, sym("bot")):
+            return sym("bot")
+        elif al_truthy(xa_air_l_cw_plist_k_p(k0)):
+            return "plist"
+        else:
+            return sym("none")
     elif (not (hop is None)):
         return xa_air_l_cw_fact_kind(xa_air_opt_h_def_proven_fact(hop, None))
     elif al_equal(bn, "list"):
         if al_num_eq(argc, 0):
             return "nil"
         else:
-            return "pair"
+            return "ppair"
     elif al_equal(bn, "vec"):
         return [sym("s"), sym("tup"), argc]
     elif (al_equal(bn, "cat") or al_equal(bn, "string-append")):
@@ -1413,41 +1453,7 @@ def xa_air_l_cw_bi_kind(bn, argc, kinds):
         if (bi is None):
             return sym("none")
         else:
-            return xa_air_l_cw_fact_kind(xa_air_opt_h_rt_proven_fact(nth(2, bi)))
-
-# Struct kind of a raw struct constructor `(__xa_raw_{f64,i64}_struct 'tag f1 ... fn)`: its `n` fields and tag are
-# exactly what the struct guard checks (the plain raw kind when the tag is not a symbol).
-def xa_air_l_cw_raw_ctor_kind(f64_p, args, argc):
-    tg = (xa_air_l_unwrap_tag_sym(head(args)) if pairp(args) else None)
-    if (symbolp(tg) and (not (tg is None)) and (argc >= 2)):
-        return [
-            sym("s"),
-            (sym("raw-f64-struct") if al_truthy(f64_p) else sym("raw-i64-struct")),
-            al_wrap((argc - 1)),
-            symbol_to_string(tg)
-        ]
-    elif al_truthy(f64_p):
-        return "raw-f64-struct"
-    else:
-        return "raw-i64-struct"
-
-# Struct/tuple kind of a builtin `(vec x0 ...)` call: boxed struct when `x0` is a quoted non-nil symbol, ADT tag range
-# with exact length when `x0` is a fixnum literal, else plain tuple `(S tup argc)`.
-def xa_air_l_cw_vec_lit_kind(args, argc):
-    a0 = (head(args) if pairp(args) else None)
-    if (argc < 1):
-        return [sym("s"), sym("tup"), 0]
-    elif (pairp(a0) and
-        al_truthy(xa_air_proper_list_p(a0)) and
-        al_num_eq(xa_list_len(a0), 2) and
-        al_truthy(xa_air_l_sym_eq(head(a0), "quote")) and
-        symbolp(nth(1, a0)) and
-        (not (nth(1, a0) is None))):
-        return [sym("s"), sym("struct"), al_wrap((argc - 1)), symbol_to_string(nth(1, a0))]
-    elif (numberp(a0) and (not f64p(a0)) and al_truthy(xa_air_l_fixnum_fits(a0))):
-        return [sym("r"), a0, a0, argc]
-    else:
-        return [sym("s"), sym("tup"), argc]
+            return xa_word_u64_cw_rt_kind(nth(2, bi))
 
 # Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 # every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
@@ -1488,7 +1494,10 @@ def xa_air_l_cw_ret_kind_rk(sig, rk):
         if (not ((tail(rg) is None) and al_equal(nth(1, sig), 1))):
             return sym("none")
         elif stringp(head(rg)):
-            return head(rg)
+            if (al_equal(head(rg), "list") and (al_eq(rk, sym("bot")) or al_truthy(xa_air_l_cw_plist_k_p(rk)))):
+                return rk
+            else:
+                return head(rg)
         else:
             return xa_air_l_cw_ret_desc_kind(head(rg))
     elif (rk is None):
@@ -1765,10 +1774,12 @@ def xa_air_l_cw_refine_atom(tst, env, ctx):
         (not al_eq(tst, True)) and
         al_truthy((
             lambda vk:
-                (True if al_equal(vk, "list") else xa_air_l_cw_opt_p(vk))
+                (True if al_equal(vk, "list") else (True if al_equal(vk, "plist") else xa_air_l_cw_opt_p(vk)))
         )(xa_sb_get_val(symbol_to_string(tst), head(env))))):
         vk = xa_sb_get_val(symbol_to_string(tst), head(env))
-        if al_equal(vk, "list"):
+        if al_equal(vk, "plist"):
+            return cons(xa_air_l_cw_narrow(tst, "ppair", env), xa_air_l_cw_narrow(tst, "nil", env))
+        elif al_equal(vk, "list"):
             return cons(xa_air_l_cw_narrow(tst, "pair", env), xa_air_l_cw_narrow(tst, "nil", env))
         else:
             return cons(xa_air_l_cw_narrow(tst, tail(vk), env), xa_air_l_cw_narrow(tst, "nil", env))
@@ -1966,12 +1977,15 @@ def xa_air_l_cw_thread(steps, env, ks, vs, ctx):
 # Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 # function (a direct call site, or an escape on an arity mismatch), then builtin.
 def xa_air_l_cw_ev_call(hn, args, argc, env, ks, vs, ctx):
-    if ((al_equal(hn, "vec") or al_equal(hn, "__xa_b_vec")) and
+    c0 = (al_at(hn, 0) if (al_len(hn) > 0) else 0)
+    is_al = (xa_bi_alias_p(hn) if al_num_eq(c0, 95) else None)
+    if (((al_num_eq(c0, 118) and al_equal(hn, "vec")) or
+            (al_truthy(is_al) and al_equal(hn, "__xa_b_vec"))) and
         (not al_truthy(xa_sb_has_p(hn, head(env)))) and
-        (al_truthy(xa_bi_alias_p(hn)) or (not al_truthy(xa_sb_has_p(hn, ctx[1])))) and
+        (al_truthy(is_al) or (not al_truthy(xa_sb_has_p(hn, ctx[1])))) and
         (not (xa_air_l_cw_vec_lit_kind(args, argc) is None))):
         return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, xa_air_l_cw_vec_lit_kind(args, argc)], ks)), vs, ctx)
-    elif al_truthy(xa_bi_alias_p(hn)):
+    elif al_truthy(is_al):
         return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(xa_rec_cw_bi_frame(xa_bi_name(hn), args, argc), ks)), vs, ctx)
     elif al_truthy(xa_sb_has_p(hn, head(env))):
         return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx)
@@ -2173,7 +2187,11 @@ def xa_air_l_cw_ev(e, env, ks, vs, ctx):
         return xa_air_l_cw_run(ks, cons("nil", vs), ctx)
     elif symbolp(e):
         nm = symbol_to_string(e)
-        vk = (None if al_truthy(xa_bi_alias_p(nm)) else xa_sb_get_val(nm, head(env)))
+        vk = (
+            None
+            if ((al_len(nm) > 0) and al_num_eq(al_at(nm, 0), 95) and al_truthy(xa_bi_alias_p(nm)))
+            else xa_sb_get_val(nm, head(env))
+        )
         if (not (vk is None)):
             return xa_air_l_cw_run(ks, cons(vk, vs), ctx)
         else:
@@ -2238,7 +2256,13 @@ def xa_air_l_cw_bi_dep_p(bn):
         al_equal(bn, "put") or
         (
             al_equal(bn, "at") or
-            (al_equal(bn, "list") or (al_equal(bn, "vec") or al_equal(bn, "vec-set")))
+            (
+                al_equal(bn, "list") or
+                (
+                    al_equal(bn, "vec") or
+                    (al_equal(bn, "vec-set") or (al_equal(bn, "cons") or al_equal(bn, "cdr")))
+                )
+            )
         )
     )
 
@@ -2348,14 +2372,15 @@ def xa_air_l_cw_run(ks, vs, ctx):
             return xa_air_l_cw_run(rem, vs, ctx)
 
 # Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
-def xa_air_l_cw_param_env(rnames, pguards, sq, vm):
+# !unique: vm: !map, -> !map
+def xa_air_l_cw_param_env(rnames, pguards, sq, vm: dict[Any, Any]) -> dict[Any, Any]:
     if (not pairp(rnames)):
         return vm
     else:
         nm = head(rnames)
         g = (head(pguards) if pairp(pguards) else None)
         k = (sym("none") if ((g is None) or ((not (sq is None)) and al_truthy(xa_sb_has_p(nm, sq)))) else g)
-        return xa_air_l_cw_param_env(tail(rnames), (tail(pguards) if pairp(pguards) else None), sq, xa_sb_put(nm, k, vm))
+        return xa_air_l_cw_param_env(tail(rnames), (tail(pguards) if pairp(pguards) else None), sq, map_put(vm, nm, k))
 
 # Mark candidates shadowed by a definition's parameter names as escaped.
 def xa_air_l_cw_mark_names(rnames, ctx):
@@ -2402,13 +2427,16 @@ def xa_air_l_cw_strip_defs(defs, acc):
 
 # Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
 # Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
+# Inferred definitions: every unguarded single-value def (plus `"list"`-guarded defs for proper-list refinement).
 def xa_air_l_cw_infer_defs(defs, sqs, dm, acc):
     if (defs is None):
         return cons(dm, reverse(acc))
     else:
         d = head(defs)
+        rg = nth(7, d)
+        list_rg = (pairp(rg) and (al_bool((tail(rg) is None)) and al_equal(head(rg), "list")))
         if ((not (nth(5, d) is None)) or
-            pairp(nth(7, d)) or
+            (pairp(rg) and (not al_truthy(list_rg))) or
             (not stringp(nth(0, d))) or
             al_truthy(xa_sb_has_p(nth(0, d), dm))):
             return xa_air_l_cw_infer_defs(tail(defs), tail(sqs), dm, acc)
@@ -2481,13 +2509,13 @@ def xa_air_l_cw_tself_loop(stk, self):
             return None
         elif (not pairp(e)):
             return xa_air_l_cw_tself_loop(rem, self)
-        elif (not al_truthy(xa_air_proper_list_p(e))):
-            return xa_air_l_cw_tself_loop(xa_air_l_cw_tself_all(e, rem), self)
         else:
             hd = head(e)
             args = tail(e)
-            argc = xa_list_len(tail(e))
-            if al_eq(hd, self):
+            argc = xa_air_l_cw_plen(args, 0)
+            if (argc < 0):
+                return xa_air_l_cw_tself_loop(xa_air_l_cw_tself_all(e, rem), self)
+            elif al_eq(hd, self):
                 if al_truthy(tl):
                     return xa_air_l_cw_tself_loop(xa_air_l_cw_tself_all(args, rem), self)
                 else:
@@ -2933,20 +2961,6 @@ def xa_air_l_rcc_body_bad_p(stk):
             return True
         else:
             return xa_air_l_rcc_body_bad_p(xa_air_l_rcc_push_items(e, tail(stk)))
-
-# Push the elements of a (possibly improper) list onto a worklist.
-def xa_air_l_rcc_push_items(e, stk):
-    if pairp(e):
-        return xa_air_l_rcc_push_items(tail(e), cons(head(e), stk))
-    else:
-        return stk
-
-# Possibly-tail positions of an expression list body: push its last form.
-def xa_air_l_rcc_push_last(body, stk):
-    if pairp(body):
-        return cons(head(reverse(body)), stk)
-    else:
-        return stk
 
 # Push the last body form of each `cond`/`case` clause (clauses with a body only).
 def xa_air_l_rcc_push_clauses(cls, stk):
@@ -3646,7 +3660,7 @@ def xa_air_l_rcc_apply(defs, ctx, fcap, fn_sigs):
     rset = (
         rset0
         if al_num_eq(al_len(rset0), 0)
-        else xa_air_l_rcc_ret_fix(xa_air_l_rcc_tail_map(defs, fn_sigs, xa_air_l_dual_skip(ctx), {}), rset0, al_wrap((al_len(rset0) + 2)))
+        else xa_air_l_rcc_ret_fix(xa_air_l_rcc_tail_map(defs, rset0, xa_air_l_dual_skip(ctx), {}), rset0, al_wrap((al_len(rset0) + 2)))
     )
     pm = (
         pm0
@@ -3730,10 +3744,10 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
         else:
             sqs = xa_air_l_cw_setq_sets(defs, None)
             sr = xa_cwh_solve(defs, sqs, cands, fn_sigs, xa_cwh_elig(defs, locals, exports, tfn, {}))
-            if (al_len(dset) > 0):
-                return xa_air_l_dual_finish(defs, sqs, sr, dset, fn_sigs, cmod, tfn)
-            else:
-                return [
+            res = (
+                xa_air_l_dual_finish(defs, sqs, sr, dset, fn_sigs, cmod, tfn)
+                if (al_len(dset) > 0)
+                else [
                     xa_air_l_rcc_apply(defs, head(sr), xa_air_l_rcc_fp_cap(cmod), fn_sigs),
                     xa_cwh_apply_defs(
                         xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None),
@@ -3742,6 +3756,8 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
                         None
                     )
                 ]
+            )
+            return cons(map_put(head(res), 0, xa_air_l_cw_setq_map(defs, sqs, {})), tail(res))
 
 # True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 # `xa-air-l-sacc-gk-ok-p` accepts.

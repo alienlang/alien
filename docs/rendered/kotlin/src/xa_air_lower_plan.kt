@@ -2485,7 +2485,7 @@ fun xaAirLPlanBuiltin(fnName: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: A
 // user functions, then builtins.
 fun xaAirLPlanCallOpts(fnName: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, pureCloOk: Any?): Any? {
     when {
-        xaBiAliasP(fnName) != null -> {
+        (fnName.size > 0L && charCodeAt(fnName, 0L) == 95L && xaBiAliasP(fnName) != null) -> {
             return xaAirLPlanBuiltinOpts(xaBiName(fnName), argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
         }
         xaSbHasP(fnName, env) != null -> {
@@ -2495,52 +2495,67 @@ fun xaAirLPlanCallOpts(fnName: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: 
                 return xaAirOk(listOf("call-clo-sym", listOf(inTail, wantMv)))
             }
         }
-        xaSbHasP(fnName, fnSigs) != null -> {
+        else -> {
             val sig = xaSbGetVal(fnName, fnSigs)
-            val arity = nth(0L, sig)
-            val retcnt = nth(1L, sig)
-            val fcaps = nth(2L, sig)
             when {
-                !(argc == arity) -> {
-                    return xaAirLArityErr(fnName, arity, arity, argc)
+                pairp(sig) -> {
+                    val arity = sig.first
+                    val t1 = sig.second
+                    val retcnt = t1.first
+                    val t2 = t1.second
+                    val fcaps = t2.first
+                    val t3 = t2.second
+                    val t4 = if (pairp(t3)) t3.second else null
+                    val t5 = if (pairp(t4)) t4.second else null
+                    val t6 = if (pairp(t5)) t5.second else null
+                    when {
+                        !(argc == arity) -> {
+                            return xaAirLArityErr(fnName, arity, arity, argc)
+                        }
+                        (pairp(t6) && t6.first == "extern-c") -> {
+                            val t7 = t6.second
+                            val t8 = t7.second
+                            return xaAirOk(listOf("call-ext", listOf(t7.first, t8.first, t8.second.first, inTail, wantMv)))
+                        }
+                        argc > 1030L -> {
+                            return xaAirErr("Too many call arguments (max 1030)")
+                        }
+                        else -> {
+                            val wn = if (pairp(t6) && t6.first == "dual" && pairp(t6.second)) t6.second.first else null
+                            val s3 = if (wn == null) t3 else (((xaSbGetVal(wn, fnSigs)).second).second).second
+                            val s4 = s3.second
+                            val s5 = s4.second
+                            val s6 = if (pairp(s5)) s5.second else null
+                            return xaAirOk(
+                                listOf(
+                                    "call-fn",
+                                    listOf(
+                                        if (wn == null) fnName else wn,
+                                        retcnt,
+                                        fcaps,
+                                        inTail,
+                                        wantMv,
+                                        s3.first,
+                                        s4.first,
+                                        if (pairp(s5)) s5.first else null,
+                                        if (pairp(s6) && s6.first == "sacc" && pairp(s6.second)) s6.second.first else null
+                                    )
+                                )
+                            )
+                        }
+                    }
                 }
-                (xaListLen(sig) > 6L && nth(6L, sig) == "extern-c") -> {
-                    return xaAirOk(listOf("call-ext", listOf(nth(7L, sig), nth(8L, sig), nth(9L, sig), inTail, wantMv)))
-                }
-                argc > 1030L -> {
-                    return xaAirErr("Too many call arguments (max 1030)")
+                (fnName == "t" || fnName == "nil") -> {
+                    if (argc > 1030L) {
+                        return xaAirErr("Too many call arguments (max 1030)")
+                    } else {
+                        return xaAirOk(listOf("call-clo-sym", listOf(inTail, wantMv)))
+                    }
                 }
                 else -> {
-                    val wn = xaAirLDualTarget(sig)
-                    val s = if (wn == null) sig else xaSbGetVal(wn, fnSigs)
-                    return xaAirOk(
-                        listOf(
-                            "call-fn",
-                            listOf(
-                                if (wn == null) fnName else wn,
-                                retcnt,
-                                fcaps,
-                                inTail,
-                                wantMv,
-                                nth(3L, s),
-                                nth(4L, s),
-                                if (xaListLen(s) > 5L) nth(5L, s) else null,
-                                if (xaListLen(s) > 7L && nth(6L, s) == "sacc") nth(7L, s) else null
-                            )
-                        )
-                    )
+                    return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
                 }
             }
-        }
-        (fnName == "t" || fnName == "nil") -> {
-            if (argc > 1030L) {
-                return xaAirErr("Too many call arguments (max 1030)")
-            } else {
-                return xaAirOk(listOf("call-clo-sym", listOf(inTail, wantMv)))
-            }
-        }
-        else -> {
-            return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
         }
     }
 }
@@ -2608,13 +2623,19 @@ fun xaAirLPushListItems(xs: Any?, itemTag: Any?, extra: Any?, acc: Any?): Any? {
     }
 }
 
-// Queue only potential assignment-containing children, preserving the scanner's visit order.
-private fun xaAirLPushSetqForms(xs: Any?, acc: Any?): Any? {
-    if (xs == null) {
-        return acc
-    } else {
-        val e = xs.first
-        return xaAirLPushSetqForms(xs.second, if (pairp(e)) Pair(e, acc) else acc)
+// Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper.
+private fun xaAirLPushSetqProper(xs: Any?, orig: Any?, acc: Any?): Any? {
+    when {
+        xs == null -> {
+            return acc
+        }
+        !pairp(xs) -> {
+            return orig
+        }
+        else -> {
+            val e = xs.first
+            return xaAirLPushSetqProper(xs.second, orig, if (pairp(e)) Pair(e, acc) else acc)
+        }
     }
 }
 
@@ -2624,11 +2645,7 @@ fun xaAirLPushCondScan(cls: Any?, acc: Any?): Any? {
         return acc
     } else {
         val cl = cls.first
-        if (!(pairp(cl) && xaAirProperListP(cl) != null)) {
-            return xaAirLPushCondScan(cls.second, acc)
-        } else {
-            return xaAirLPushCondScan(cls.second, xaAirLPushSetqForms(cl, acc))
-        }
+        return xaAirLPushCondScan(cls.second, if (pairp(cl)) xaAirLPushSetqProper(cl, acc, acc) else acc)
     }
 }
 
@@ -2638,11 +2655,10 @@ fun xaAirLPushCaseScan(cls: Any?, acc: Any?): Any? {
         return acc
     } else {
         val cl = cls.first
-        if (!(pairp(cl) && xaAirProperListP(cl) != null)) {
-            return xaAirLPushCaseScan(cls.second, acc)
-        } else {
-            return xaAirLPushCaseScan(cls.second, xaAirLPushSetqForms(cl.second, acc))
-        }
+        return xaAirLPushCaseScan(
+            cls.second,
+            if (pairp(cl)) xaAirLPushSetqProper(cl.second, acc, acc) else acc
+        )
     }
 }
 
@@ -2654,11 +2670,11 @@ fun xaAirLScanSetqLoop(stk: Any?, acc: Any?): Any? {
         val e = stk.first
         val rem = stk.second
         when {
-            !(pairp(e) && xaAirProperListP(e) != null) -> {
+            !pairp(e) -> {
                 return xaAirLScanSetqLoop(rem, acc)
             }
             !symbolp(e.first) -> {
-                return xaAirLScanSetqLoop(xaAirLPushSetqForms(e, rem), acc)
+                return xaAirLScanSetqLoop(xaAirLPushSetqProper(e, rem, rem), acc)
             }
             else -> {
                 val hn = e.first
@@ -2668,20 +2684,32 @@ fun xaAirLScanSetqLoop(stk: Any?, acc: Any?): Any? {
                         return xaAirLScanSetqLoop(rem, acc)
                     }
                     hn == "__xa_setq" -> {
-                        val nm = if (pairp(args) && symbolp(args.first)) symbolToString(args.first) else null
-                        val nacc = if (nm == null) acc else xaSbPut(nm, true, acc)
-                        val rhs = nth(1L, args)
-                        return xaAirLScanSetqLoop(if (pairp(rhs)) Pair(rhs, rem) else rem, nacc)
+                        if (!(xaAirProperListP(args) != null)) {
+                            return xaAirLScanSetqLoop(rem, acc)
+                        } else {
+                            val nm = if (pairp(args) && symbolp(args.first)) symbolToString(args.first) else null
+                            val nacc = if (nm == null) acc else xaSbPut(nm, true, acc)
+                            val rhs = nth(1L, args)
+                            return xaAirLScanSetqLoop(if (pairp(rhs)) Pair(rhs, rem) else rem, nacc)
+                        }
                     }
                     hn == "case" -> {
-                        val tail = xaAirLPushCaseScan(args.second, rem)
-                        return xaAirLScanSetqLoop(if (pairp(args.first)) Pair(args.first, tail) else tail, acc)
+                        if (!(xaAirProperListP(args) != null)) {
+                            return xaAirLScanSetqLoop(rem, acc)
+                        } else {
+                            val tail = xaAirLPushCaseScan(args.second, rem)
+                            return xaAirLScanSetqLoop(if (pairp(args.first)) Pair(args.first, tail) else tail, acc)
+                        }
                     }
                     hn == "cond" -> {
-                        return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc)
+                        if (!(xaAirProperListP(args) != null)) {
+                            return xaAirLScanSetqLoop(rem, acc)
+                        } else {
+                            return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc)
+                        }
                     }
                     else -> {
-                        return xaAirLScanSetqLoop(xaAirLPushSetqForms(args, rem), acc)
+                        return xaAirLScanSetqLoop(xaAirLPushSetqProper(args, rem, rem), acc)
                     }
                 }
             }

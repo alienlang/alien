@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1628,11 +1628,73 @@ func xaAirLDualT1Cap(cmod any) any {
 	}
 }
 
+// Collect `!map` of definitions whose `rcc` carries more than `t1-cap` raw `f64` parameters.
+// local
+// !unique: acc: !map, -> !map
+func xaAirLDualT2Cands(defs any, fs any, t1Cap int64, acc map[any]any) map[any]any {
+	if (defs == nil) {
+		return acc
+	} else {
+		nm := nth(0, alHead(defs))
+		rcc := func() any { if stringp(nm) { return xaAirLRccOf(nm, fs) }; return nil }()
+		return xaAirLDualT2Cands(
+			alTail(defs),
+			fs,
+			t1Cap,
+			func() any { if (pairp(rcc) && pairp(alHead(rcc)) && (xaAirLDualCountF64(alHead(rcc), 0) > t1Cap)) { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+// Build per-function `!map` from `defs` and `sqs` (`fname -> (or sq t)`) so `xa-air-l-lower-def` skips re-scanning `body`.
+// !unique: acc: !map, -> !map
+func xaAirLCwSetqMap(defs any, sqs any, acc map[any]any) map[any]any {
+	if ((defs == nil) || (sqs == nil)) {
+		return acc
+	} else {
+		nm := nth(0, alHead(defs))
+		sq := alHead(sqs)
+		return xaAirLCwSetqMap(
+			alTail(defs),
+			alTail(sqs),
+			func() any { if stringp(nm) { return alPut(acc, nm, func() any { if (sq == nil) { return true }; return sq }()) }; return acc }(),
+		)
+	}
+}
+
+// Push pair elements of a (possibly improper) list onto a worklist, skipping atoms with zero allocation.
+func xaAirLRccPushItems(e any, stk any) any {
+	if pairp(e) {
+		return xaAirLRccPushItems(
+			alTail(e),
+			func() any { if pairp(alHead(e)) { return alCons(alHead(e), stk) }; return stk }(),
+		)
+	} else {
+		return stk
+	}
+}
+
+// Possibly-tail positions of an expression list body: push its last proper element without reversing.
+func xaAirLRccPushLast(body any, stk any) any {
+	if (!pairp(body)) {
+		return stk
+	} else if pairp(alTail(body)) {
+		return xaAirLRccPushLast(alTail(body), stk)
+	} else {
+		return alCons(alHead(body), stk)
+	}
+}
+
 // Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
 func xaAirLDualDemoteT2Tails(defs any, fs any, t1Cap any) any {
-	tmap := xaAirLRccTailMap(defs, fs, nil, map[any]any{})
-	ks := mapKeys(tmap)
-	return xaAirLDualDemoteT2Loop(ks, tmap, t1Cap, fs)
+	cands := xaAirLDualT2Cands(defs, fs, t1Cap, map[any]any{})
+	if (alLen(cands) == 0) {
+		return fs
+	} else {
+		tmap := xaAirLRccTailMap(defs, cands, nil, map[any]any{})
+		ks := mapKeys(tmap)
+		return xaAirLDualDemoteT2Loop(ks, tmap, t1Cap, fs)
+	}
 }
 
 // Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
@@ -2414,72 +2476,81 @@ func xaAirW13bFnEscAttrP(fn any) any {
 	)
 }
 
-// Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
-func xaAirW13bEscFlatOps(ops any, fm any, esc any) any {
+// Record any symbol operands referencing module functions in a flat operand list `ops` into `!map` `esc`.
+// local
+// !unique: esc: !map, -> !map
+func xaAirW13bEscFlatU(ops any, fm any, esc map[any]any) map[any]any {
 	if (ops == nil) {
 		return esc
 	} else {
 		op := alHead(ops)
-		return xaAirW13bEscFlatOps(
-			alTail(ops),
-			fm,
-			func() any { if (alEq(xaAirVOpTag(op), alSym("imm-sym")) && alHas(fm, alStr(xaAirVOpArg1(op)))) { return alPut(esc, alStr(xaAirVOpArg1(op)), true) }; return esc }(),
-		)
+		if alEq(xaAirVOpTag(op), alSym("imm-sym")) {
+			s := alStr(xaAirVOpArg1(op))
+			return xaAirW13bEscFlatU(
+				alTail(ops),
+				fm,
+				func() any { if alHas(fm, s) { return alPut(esc, s, true) }; return esc }(),
+			)
+		} else {
+			return xaAirW13bEscFlatU(alTail(ops), fm, esc)
+		}
 	}
 }
 
-// Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
-func xaAirW13bEscOps(ops any, fm any, esc any) any {
+// Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `!map` `esc`.
+// local
+// !unique: esc: !map, -> !map
+func xaAirW13bEscOpsU(ops any, fm any, esc map[any]any) map[any]any {
 	if (ops == nil) {
 		return esc
 	} else {
 		op := alHead(ops)
 		tag := xaAirVOpTag(op)
-		if (alEq(tag, alSym("imm-sym")) && alHas(fm, alStr(xaAirVOpArg1(op)))) {
-			return xaAirW13bEscOps(alTail(ops), fm, alPut(esc, alStr(xaAirVOpArg1(op)), true))
+		if alEq(tag, alSym("imm-sym")) {
+			s := alStr(xaAirVOpArg1(op))
+			return xaAirW13bEscOpsU(
+				alTail(ops),
+				fm,
+				func() any { if alHas(fm, s) { return alPut(esc, s, true) }; return esc }(),
+			)
 		} else if alEq(tag, alSym("blk-ref")) {
-			return xaAirW13bEscOps(alTail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(op), fm, esc))
+			return xaAirW13bEscOpsU(alTail(ops), fm, xaAirW13bEscFlatU(xaAirVOpArg2(op), fm, esc))
 		} else if (alEq(tag, alSym("sw-arm")) && alEq(xaAirVOpTag(xaAirVOpArg2(op)), alSym("blk-ref"))) {
-			return xaAirW13bEscOps(alTail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(xaAirVOpArg2(op)), fm, esc))
+			return xaAirW13bEscOpsU(alTail(ops), fm, xaAirW13bEscFlatU(xaAirVOpArg2(xaAirVOpArg2(op)), fm, esc))
 		} else {
-			return xaAirW13bEscOps(alTail(ops), fm, esc)
+			return xaAirW13bEscOpsU(alTail(ops), fm, esc)
 		}
 	}
 }
 
-// Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
-// State `st` is `(esc nstail tedges bad-mv)`.
-func xaAirW13bScanInsts(insts any, i any, n any, fname any, fm any, st any) any {
-	if (i >= n) {
-		return st
-	} else {
+// Fused in-place `!map` module/block/instruction scanner for W13-B (zero per-instruction state-list allocations).
+// local
+// !unique: esc: !map, nstail: !map, tedges: !map, badMv: !map
+func xaAirW13bScanU(funcs any, blks any, b int64, nb int64, insts any, i int64, ni int64, fname any, fm any, esc map[any]any, nstail map[any]any, tedges map[any]any, badMv map[any]any) any {
+	if (i < ni) {
 		ins := alVecRef(insts, i)
-		op := alStr(xaAirInstOp(ins))
-		args := xaAirInstArgs(ins)
-		esc := nth(0, st)
-		badMv := nth(3, st)
+		isv := vecp(ins)
+		op0 := func() any { if alTruthy(isv) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		args := func() any { if alTruthy(isv) { return alVecRef(ins, 3) }; return xaAirInstArgs(ins) }()
 		isDir := (alEqual(op, "call") || alEqual(op, "call.u"))
 		cname := func() any { if (alTruthy(isDir) && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args))) }; return nil }()
-		esc1 := xaAirW13bEscOps(
+		var esc1 map[any]any = xaAirW13bEscOpsU(
 			func() any { if alTruthy(isDir) { return func() any { if pairp(args) { return alTail(args) }; return nil }() }; return args }(),
 			fm,
 			esc,
-		)
-		esc2 := func() any {
-			if ((!(cname == nil)) &&
-				alHas(fm, cname) &&
-				(!(xaListLen(alTail(args)) == xaListLen(xaAirFnParams(alGet(fm, cname)))))) {
-				return alPut(esc1, cname, true)
-			} else {
-				return esc1
-			}
-		}()
-		bad1 := func() any {
-			if ((!(cname == nil)) && alHas(fm, cname)) {
-				callee := alGet(fm, cname)
+		) // !unique
+		callee := func() any { if (cname == nil) { return nil }; return alGet(fm, cname) }()
+		var esc2 map[any]any = func() any { if ((!(callee == nil)) && (!(xaListLen(alTail(args)) == xaListLen(xaAirFnParams(callee))))) { return alPut(esc1, cname, true) }; return esc1 }() // !unique
+		var bad1 map[any]any = func() any {
+			if (!(callee == nil)) {
 				crets := xaAirFnRets(callee)
-				dsts := xaAirInstDsts(ins)
-				if ((xaListLen(crets) >= 2) && (!(alTruthy(xaAirW13bDstsMatchP(dsts, crets))))) {
+				if (pairp(crets) &&
+					pairp(alTail(crets)) &&
+					(!(alTruthy(xaAirW13bDstsMatchP(
+						func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }(),
+						crets,
+					))))) {
 					return alPut(badMv, cname, true)
 				} else {
 					return badMv
@@ -2487,15 +2558,90 @@ func xaAirW13bScanInsts(insts any, i any, n any, fname any, fm any, st any) any 
 			} else {
 				return badMv
 			}
-		}()
-		return xaAirW13bScanInsts(
+		}() // !unique
+		return xaAirW13bScanU(
+			funcs,
+			blks,
+			b,
+			nb,
 			insts,
 			alWrap((i + 1)),
-			n,
+			ni,
 			fname,
 			fm,
-			[]any{esc2, nth(1, st), nth(2, st), bad1},
+			esc2,
+			nstail,
+			tedges,
+			bad1,
 		)
+	} else if (b < nb) {
+		blk := alVecRef(blks, b)
+		tm := xaAirBlkTerm(blk)
+		top0 := xaAirTermOp(tm)
+		top := func() any { if stringp(top0) { return top0 }; return alStr(top0) }()
+		targs := xaAirTermArgs(tm)
+		isTc := (alEqual(top, "tailcall") || alEqual(top, "tailcall.u"))
+		cname := func() any { if (alTruthy(isTc) && pairp(targs) && alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(targs))) }; return nil }()
+		var esc1 map[any]any = xaAirW13bEscOpsU(
+			func() any { if alTruthy(isTc) { return func() any { if pairp(targs) { return alTail(targs) }; return nil }() }; return targs }(),
+			fm,
+			esc,
+		) // !unique
+		callee := func() any { if (cname == nil) { return nil }; return alGet(fm, cname) }()
+		var esc2 map[any]any = func() any { if ((!(callee == nil)) && (!(xaListLen(alTail(targs)) == xaListLen(xaAirFnParams(callee))))) { return alPut(esc1, cname, true) }; return esc1 }() // !unique
+		nsP := ((!(cname == nil)) && (!(alEqual(cname, fname))))
+		var nst1 map[any]any = func() any { if alTruthy(nsP) { return alPut(nstail, cname, true) }; return nstail }() // !unique
+		var ted1 map[any]any = func() any {
+			if alTruthy(nsP) {
+				return alPut(tedges, fname, alCons(cname, alGet(tedges, fname)))
+			} else if (alEqual(top, "tailcall.clo") || alEqual(top, "tailcall.rt")) {
+				return alPut(tedges, fname, alCons(alSym("non-direct"), alGet(tedges, fname)))
+			} else {
+				return tedges
+			}
+		}() // !unique
+		hasCatch := alOr(
+			xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
+			func() any {
+				return (alEqual(top, "h.catch.enter") || alEqual(top, "h.catch-ret"))
+			},
+		)
+		var bad1 map[any]any = func() any { if alTruthy(hasCatch) { return alPut(badMv, fname, true) }; return badMv }() // !unique
+		nb1 := alWrap((b + 1))
+		if (nb1 < nb) {
+			iv := xaAirBlkInsts(alVecRef(blks, nb1))
+			return xaAirW13bScanU(funcs, blks, nb1, nb, iv, 0, alLen(iv), fname, fm, esc2, nst1, ted1, bad1)
+		} else {
+			return xaAirW13bScanU(funcs, blks, nb1, nb, nil, 0, 0, fname, fm, esc2, nst1, ted1, bad1)
+		}
+	} else if (funcs == nil) {
+		return []any{esc, nstail, tedges, badMv}
+	} else {
+		fn := alHead(funcs)
+		nm := xaAirFnName(fn)
+		var esc0 map[any]any = func() any { if alTruthy(xaAirW13bFnEscAttrP(fn)) { return alPut(esc, nm, true) }; return esc }() // !unique
+		nblks := xaAirFnBlocks(fn)
+		nnb := alLen(nblks)
+		if (nnb > 0) {
+			iv := xaAirBlkInsts(alVecRef(nblks, 0))
+			return xaAirW13bScanU(
+				alTail(funcs),
+				nblks,
+				0,
+				nnb,
+				iv,
+				0,
+				alLen(iv),
+				nm,
+				fm,
+				esc0,
+				nstail,
+				tedges,
+				badMv,
+			)
+		} else {
+			return xaAirW13bScanU(alTail(funcs), nblks, 0, 0, nil, 0, 0, nm, fm, esc0, nstail, tedges, badMv)
+		}
 	}
 }
 
@@ -2512,71 +2658,17 @@ func xaAirW13bDstsMatchP(dsts any, crets any) any {
 	}
 }
 
-// Scan all blocks of function `fn` for escapes, non-self tailcalls, tailcall edges, catch/handler blocks, and MV calls.
-func xaAirW13bScanBlks(blks any, b any, nb any, fname any, fm any, st any) any {
-	if (b >= nb) {
-		return st
-	} else {
-		blk := alVecRef(blks, b)
-		insts := xaAirBlkInsts(blk)
-		st1 := xaAirW13bScanInsts(insts, 0, alLen(insts), fname, fm, st)
-		tm := xaAirBlkTerm(blk)
-		top := alStr(xaAirTermOp(tm))
-		targs := xaAirTermArgs(tm)
-		esc := nth(0, st1)
-		nstail := nth(1, st1)
-		tedges := nth(2, st1)
-		badMv := nth(3, st1)
-		isTc := (alEqual(top, "tailcall") || alEqual(top, "tailcall.u"))
-		cname := func() any { if (alTruthy(isTc) && pairp(targs) && alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(targs))) }; return nil }()
-		esc1 := xaAirW13bEscOps(
-			func() any { if alTruthy(isTc) { return func() any { if pairp(targs) { return alTail(targs) }; return nil }() }; return targs }(),
-			fm,
-			esc,
-		)
-		esc2 := func() any {
-			if ((!(cname == nil)) &&
-				alHas(fm, cname) &&
-				(!(xaListLen(alTail(targs)) == xaListLen(xaAirFnParams(alGet(fm, cname)))))) {
-				return alPut(esc1, cname, true)
-			} else {
-				return esc1
-			}
-		}()
-		nst1 := func() any { if ((!(cname == nil)) && (!(alEqual(cname, fname)))) { return alPut(nstail, cname, true) }; return nstail }()
-		prevTe := xaAirW13bMget(tedges, fname)
-		ted1 := func() any {
-			if ((!(cname == nil)) && (!(alEqual(cname, fname)))) {
-				return alPut(tedges, fname, alCons(cname, prevTe))
-			} else if (alEqual(top, "tailcall.clo") || alEqual(top, "tailcall.rt")) {
-				return alPut(tedges, fname, alCons(alSym("non-direct"), prevTe))
-			} else {
-				return tedges
-			}
-		}()
-		hasCatch := alOr(
-			xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
-			func() any {
-				return (alEqual(top, "h.catch.enter") || alEqual(top, "h.catch-ret"))
-			},
-		)
-		bad1 := func() any { if alTruthy(hasCatch) { return alPut(badMv, fname, true) }; return badMv }()
-		return xaAirW13bScanBlks(blks, alWrap((b + 1)), nb, fname, fm, []any{esc2, nst1, ted1, bad1})
-	}
-}
-
 // Scan all functions of module `funcs` into `(esc nstail tedges bad-mv)`.
 func xaAirW13bScanMod(funcs any, fm any, st any) any {
-	if (funcs == nil) {
-		return st
-	} else {
-		fn := alHead(funcs)
-		nm := xaAirFnName(fn)
-		esc0 := func() any { if alTruthy(xaAirW13bFnEscAttrP(fn)) { return alPut(nth(0, st), nm, true) }; return nth(0, st) }()
-		blks := xaAirFnBlocks(fn)
-		st1 := xaAirW13bScanBlks(blks, 0, alLen(blks), nm, fm, []any{esc0, nth(1, st), nth(2, st), nth(3, st)})
-		return xaAirW13bScanMod(alTail(funcs), fm, st1)
-	}
+	e0 := nth(0, st)
+	n0 := nth(1, st)
+	t0 := nth(2, st)
+	b0 := nth(3, st)
+	var esc map[any]any = func() any { if (alLen(e0) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(e0), e0, map[any]any{}) }() // !unique
+	var nst map[any]any = func() any { if (alLen(n0) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(n0), n0, map[any]any{}) }() // !unique
+	var ted map[any]any = func() any { if (alLen(t0) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(t0), t0, map[any]any{}) }() // !unique
+	var bad map[any]any = func() any { if (alLen(b0) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(b0), b0, map[any]any{}) }() // !unique
+	return xaAirW13bScanU(funcs, nil, 0, 0, nil, 0, 0, "", fm, esc, nst, ted, bad)
 }
 
 // True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).

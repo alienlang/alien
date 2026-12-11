@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 220 fns, 0 structs | 19 effectful]
+// [Alien pure view (ts) | 221 fns, 0 structs | 20 effectful]
 // effects: xa-jit-call=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,16 +9,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -40,7 +38,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2794,7 +2793,10 @@ function xaUmacSymInRmetaP(s: unknown, rmeta: unknown): unknown {
     const cand = ((c < 60n) ? al_bool((!((al_at(rmeta, 1n) & al_wrap((1n << (c & 63n)))) === 0n))) : ((c < 120n) ? al_bool((!((al_at(rmeta, 2n) & al_wrap((1n << (al_wrap((c - 60n)) & 63n)))) === 0n))) : ((c < 128n) ? al_bool((!((al_at(rmeta, 3n) & al_wrap((1n << (al_wrap((c - 120n)) & 63n)))) === 0n))) : al_at(rmeta, 4n))));
     if (al_truthy(cand)) {
       const rset = al_at(rmeta, 0n);
-      return al_or(xaSbHasP(raw, rset), () => xaSbHasP(stringDowncase(raw), rset));
+      return al_or(
+        xaSbHasP(raw, rset),
+        () => (al_truthy(xaStrHasUpperP(raw, 0n, n)) ? xaSbHasP(stringDowncase(raw), rset) : null)
+      );
     } else {
       return null;
     }
@@ -2806,12 +2808,13 @@ function xaUmacSymInRmetaP(s: unknown, rmeta: unknown): unknown {
 function xaUmacMentionsFastSpine(x: unknown, rem: unknown, rmeta: unknown): unknown {
   if (pairp(x)) {
     const hd = head(x);
+    const tl = tail(x);
     if (pairp(hd)) {
-      return xaUmacMentionsFastSpine(hd, cons(tail(x), rem), rmeta);
+      return xaUmacMentionsFastSpine(hd, ((tl === null) ? rem : cons(tl, rem)), rmeta);
     } else if ((symbolp(hd) && al_truthy(xaUmacSymInRmetaP(hd, rmeta)))) {
       return true;
     } else {
-      return xaUmacMentionsFastSpine(tail(x), rem, rmeta);
+      return xaUmacMentionsFastSpine(tl, rem, rmeta);
     }
   } else if ((symbolp(x) && al_truthy(xaUmacSymInRmetaP(x, rmeta)))) {
     return true;
@@ -3481,12 +3484,7 @@ export function xaUmacCollectNoncandSyms(forms: unknown, cmap: unknown, dups: un
   if ((forms === null)) {
     return acc;
   } else {
-    const f = head(forms);
-    if (al_truthy(xaUmacIsPrunableCandP(f, cmap, dups))) {
-      return xaUmacCollectNoncandSyms(tail(forms), cmap, dups, acc);
-    } else {
-      return xaUmacCollectNoncandSyms(tail(forms), cmap, dups, xaUmacAllSymsInLoop([f], cmap, acc));
-    }
+    return xaUmacSymsInNext(forms, cmap, dups, xaUmacCmapSyms(mapKeys(cmap), new Map()), acc);
   }
 }
 
@@ -4730,6 +4728,31 @@ export function xaModLocalizeGenPrivs(forms: unknown, pm: unknown): unknown {
   return xaModLocalizePrivDefs(forms, pm, null);
 }
 
+/** Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present. */
+// local
+/** @caps !jit */
+function xaExpandUserMacrosSafeBody(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
+  const pr = xaUmacPrepOpts(forms0, allowStash, ifm);
+  const hasm = nth(0n, pr);
+  const mforms = nth(1n, pr);
+  const startId = nth(2n, pr);
+  const impUnqual = nth(3n, pr);
+  const scope = nth(4n, pr);
+  const zeroMg = nth(5n, pr);
+  const res = xaUmacRunPassCoreGm(mforms, startId, 0n, null, null, xaUmacTotalFuel(), ifm, null, impUnqual, (al_truthy(zeroMg) ? new Map() : null));
+  if ((head(res) === null)) {
+    return res;
+  } else {
+    const out0 = nth(0n, tail(res));
+    const hset = nth(1n, tail(res));
+    const out1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(out0)) : out0);
+    const _chk = xaCheckNoInternalOpsOpts(out1, allowStash);
+    const _msc = xaUmacChkScopeTraits(out1, scope);
+    const out = xaUmacPruneDeadHelpers(out1, hset);
+    return cons(true, cons(out, xaUmacOutPrivmap(hasm, out0)));
+  }
+}
+
 /**
  * Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
  * dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
@@ -4740,25 +4763,7 @@ export function xaExpandUserMacrosSafeOpts(forms0: unknown, allowStash: unknown,
   if ((xaUmacScanMfTop(forms0, null, null) === null)) {
     return cons(true, cons(forms0, null));
   } else {
-    const pr = xaUmacPrepOpts(forms0, allowStash, ifm);
-    const hasm = nth(0n, pr);
-    const mforms = nth(1n, pr);
-    const startId = nth(2n, pr);
-    const impUnqual = nth(3n, pr);
-    const scope = nth(4n, pr);
-    const zeroMg = nth(5n, pr);
-    const res = xaUmacRunPassCoreGm(mforms, startId, 0n, null, null, xaUmacTotalFuel(), ifm, null, impUnqual, (al_truthy(zeroMg) ? new Map() : null));
-    if ((head(res) === null)) {
-      return res;
-    } else {
-      const out0 = nth(0n, tail(res));
-      const hset = nth(1n, tail(res));
-      const out1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(out0)) : out0);
-      const _chk = xaCheckNoInternalOpsOpts(out1, allowStash);
-      const _msc = xaUmacChkScopeTraits(out1, scope);
-      const out = xaUmacPruneDeadHelpers(out1, hset);
-      return cons(true, cons(out, xaUmacOutPrivmap(hasm, out0)));
-    }
+    return xaExpandUserMacrosSafeBody(forms0, allowStash, ifm);
   }
 }
 
@@ -4871,7 +4876,7 @@ export function xaExpandUserMacrosPm(forms0: unknown, allowStash: unknown, ifm: 
   if ((xaUmacScanMfTop(forms1, null, null) === null)) {
     return cons(forms1, spm);
   } else {
-    const r = xaExpandUserMacrosSafeOpts(forms1, allowStash, ifm);
+    const r = xaExpandUserMacrosSafeBody(forms1, allowStash, ifm);
     if (al_truthy(head(r))) {
       return cons(xaNtDesugarForms(head(tail(r))), ((tail(tail(r)) === null) ? spm : tail(tail(r))));
     } else {

@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2654,7 +2668,7 @@ func xaAirLPlanBuiltin(fnName any, argc any, args any, env any, fnSigs any, inTa
 // Resolve a symbol call following Lisp-1 precedence: `__xa_b_` aliases, lexical bindings (closure call),
 // user functions, then builtins.
 func xaAirLPlanCallOpts(fnName any, argc any, args any, env any, fnSigs any, inTail any, wantMv any, pureCloOk any) any {
-	if alTruthy(xaBiAliasP(fnName)) {
+	if ((alLen(fnName) > 0) && (alAt(fnName, 0) == 95) && alTruthy(xaBiAliasP(fnName))) {
 		return xaAirLPlanBuiltinOpts(xaBiName(fnName), argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
 	} else if alTruthy(xaSbHasP(fnName, env)) {
 		if (argc > 1030) {
@@ -2662,45 +2676,58 @@ func xaAirLPlanCallOpts(fnName any, argc any, args any, env any, fnSigs any, inT
 		} else {
 			return xaAirOk([]any{alSym("call-clo-sym"), []any{inTail, wantMv}})
 		}
-	} else if alTruthy(xaSbHasP(fnName, fnSigs)) {
-		sig := xaSbGetVal(fnName, fnSigs)
-		arity := nth(0, sig)
-		retcnt := nth(1, sig)
-		fcaps := nth(2, sig)
-		if (!(argc == arity)) {
-			return xaAirLArityErr(fnName, arity, arity, argc)
-		} else if ((xaListLen(sig) > 6) && alEq(nth(6, sig), alSym("extern-c"))) {
-			return xaAirOk([]any{alSym("call-ext"), []any{nth(7, sig), nth(8, sig), nth(9, sig), inTail, wantMv}})
-		} else if (argc > 1030) {
-			return xaAirErr("Too many call arguments (max 1030)")
-		} else {
-			wn := xaAirLDualTarget(sig)
-			s := func() any { if (wn == nil) { return sig }; return xaSbGetVal(wn, fnSigs) }()
-			return xaAirOk(
-				[]any{
-					alSym("call-fn"),
-					[]any{
-						func() any { if (wn == nil) { return fnName }; return wn }(),
-						retcnt,
-						fcaps,
-						inTail,
-						wantMv,
-						nth(3, s),
-						nth(4, s),
-						func() any { if (xaListLen(s) > 5) { return nth(5, s) }; return nil }(),
-						func() any { if ((xaListLen(s) > 7) && alEq(nth(6, s), alSym("sacc"))) { return nth(7, s) }; return nil }(),
-					},
-				},
-			)
-		}
-	} else if (alEqual(fnName, "t") || alEqual(fnName, "nil")) {
-		if (argc > 1030) {
-			return xaAirErr("Too many call arguments (max 1030)")
-		} else {
-			return xaAirOk([]any{alSym("call-clo-sym"), []any{inTail, wantMv}})
-		}
 	} else {
-		return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
+		sig := xaSbGetVal(fnName, fnSigs)
+		if pairp(sig) {
+			arity := alHead(sig)
+			t1 := alTail(sig)
+			retcnt := alHead(t1)
+			t2 := alTail(t1)
+			fcaps := alHead(t2)
+			t3 := alTail(t2)
+			t4 := func() any { if pairp(t3) { return alTail(t3) }; return nil }()
+			t5 := func() any { if pairp(t4) { return alTail(t4) }; return nil }()
+			t6 := func() any { if pairp(t5) { return alTail(t5) }; return nil }()
+			if (!(argc == arity)) {
+				return xaAirLArityErr(fnName, arity, arity, argc)
+			} else if (pairp(t6) && alEq(alHead(t6), alSym("extern-c"))) {
+				t7 := alTail(t6)
+				t8 := alTail(t7)
+				return xaAirOk([]any{alSym("call-ext"), []any{alHead(t7), alHead(t8), alHead(alTail(t8)), inTail, wantMv}})
+			} else if (argc > 1030) {
+				return xaAirErr("Too many call arguments (max 1030)")
+			} else {
+				wn := func() any { if (pairp(t6) && alEq(alHead(t6), alSym("dual")) && pairp(alTail(t6))) { return alHead(alTail(t6)) }; return nil }()
+				s3 := func() any { if (wn == nil) { return t3 }; return alTail(alTail(alTail(xaSbGetVal(wn, fnSigs)))) }()
+				s4 := alTail(s3)
+				s5 := alTail(s4)
+				s6 := func() any { if pairp(s5) { return alTail(s5) }; return nil }()
+				return xaAirOk(
+					[]any{
+						alSym("call-fn"),
+						[]any{
+							func() any { if (wn == nil) { return fnName }; return wn }(),
+							retcnt,
+							fcaps,
+							inTail,
+							wantMv,
+							alHead(s3),
+							alHead(s4),
+							func() any { if pairp(s5) { return alHead(s5) }; return nil }(),
+							func() any { if (pairp(s6) && alEq(alHead(s6), alSym("sacc")) && pairp(alTail(s6))) { return alHead(alTail(s6)) }; return nil }(),
+						},
+					},
+				)
+			}
+		} else if (alEqual(fnName, "t") || alEqual(fnName, "nil")) {
+			if (argc > 1030) {
+				return xaAirErr("Too many call arguments (max 1030)")
+			} else {
+				return xaAirOk([]any{alSym("call-clo-sym"), []any{inTail, wantMv}})
+			}
+		} else {
+			return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
+		}
 	}
 }
 
@@ -2775,15 +2802,18 @@ func xaAirLPushListItems(xs any, itemTag any, extra any, acc any) any {
 	}
 }
 
-// Queue only potential assignment-containing children, preserving the scanner's visit order.
+// Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper.
 // local
-func xaAirLPushSetqForms(xs any, acc any) any {
+func xaAirLPushSetqProper(xs any, orig any, acc any) any {
 	if (xs == nil) {
 		return acc
+	} else if (!pairp(xs)) {
+		return orig
 	} else {
 		e := alHead(xs)
-		return xaAirLPushSetqForms(
+		return xaAirLPushSetqProper(
 			alTail(xs),
+			orig,
 			func() any { if pairp(e) { return alCons(e, acc) }; return acc }(),
 		)
 	}
@@ -2795,11 +2825,10 @@ func xaAirLPushCondScan(cls any, acc any) any {
 		return acc
 	} else {
 		cl := alHead(cls)
-		if (!(pairp(cl) && alTruthy(xaAirProperListP(cl)))) {
-			return xaAirLPushCondScan(alTail(cls), acc)
-		} else {
-			return xaAirLPushCondScan(alTail(cls), xaAirLPushSetqForms(cl, acc))
-		}
+		return xaAirLPushCondScan(
+			alTail(cls),
+			func() any { if pairp(cl) { return xaAirLPushSetqProper(cl, acc, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -2809,11 +2838,10 @@ func xaAirLPushCaseScan(cls any, acc any) any {
 		return acc
 	} else {
 		cl := alHead(cls)
-		if (!(pairp(cl) && alTruthy(xaAirProperListP(cl)))) {
-			return xaAirLPushCaseScan(alTail(cls), acc)
-		} else {
-			return xaAirLPushCaseScan(alTail(cls), xaAirLPushSetqForms(alTail(cl), acc))
-		}
+		return xaAirLPushCaseScan(
+			alTail(cls),
+			func() any { if pairp(cl) { return xaAirLPushSetqProper(alTail(cl), acc, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -2824,30 +2852,42 @@ func xaAirLScanSetqLoop(stk any, acc any) any {
 	} else {
 		e := alHead(stk)
 		rem := alTail(stk)
-		if (!(pairp(e) && alTruthy(xaAirProperListP(e)))) {
+		if (!pairp(e)) {
 			return xaAirLScanSetqLoop(rem, acc)
 		} else if (!symbolp(alHead(e))) {
-			return xaAirLScanSetqLoop(xaAirLPushSetqForms(e, rem), acc)
+			return xaAirLScanSetqLoop(xaAirLPushSetqProper(e, rem, rem), acc)
 		} else {
 			hn := alHead(e)
 			args := alTail(e)
 			if (alEq(hn, alSym("quote")) || alEq(hn, alSym("lambda")) || alEq(hn, alSym("__xa_vec_lit"))) {
 				return xaAirLScanSetqLoop(rem, acc)
 			} else if alEq(hn, alSym("__xa_setq")) {
-				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return alStr(alHead(args)) }; return nil }()
-				nacc := func() any { if (nm == nil) { return acc }; return xaSbPut(nm, true, acc) }()
-				rhs := nth(1, args)
-				return xaAirLScanSetqLoop(func() any { if pairp(rhs) { return alCons(rhs, rem) }; return rem }(), nacc)
+				if (!alTruthy(xaAirProperListP(args))) {
+					return xaAirLScanSetqLoop(rem, acc)
+				} else {
+					nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return alStr(alHead(args)) }; return nil }()
+					nacc := func() any { if (nm == nil) { return acc }; return xaSbPut(nm, true, acc) }()
+					rhs := nth(1, args)
+					return xaAirLScanSetqLoop(func() any { if pairp(rhs) { return alCons(rhs, rem) }; return rem }(), nacc)
+				}
 			} else if alEq(hn, alSym("case")) {
-				tail := xaAirLPushCaseScan(alTail(args), rem)
-				return xaAirLScanSetqLoop(
-					func() any { if pairp(alHead(args)) { return alCons(alHead(args), tail) }; return tail }(),
-					acc,
-				)
+				if (!alTruthy(xaAirProperListP(args))) {
+					return xaAirLScanSetqLoop(rem, acc)
+				} else {
+					tail := xaAirLPushCaseScan(alTail(args), rem)
+					return xaAirLScanSetqLoop(
+						func() any { if pairp(alHead(args)) { return alCons(alHead(args), tail) }; return tail }(),
+						acc,
+					)
+				}
 			} else if alEq(hn, alSym("cond")) {
-				return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc)
+				if (!alTruthy(xaAirProperListP(args))) {
+					return xaAirLScanSetqLoop(rem, acc)
+				} else {
+					return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc)
+				}
 			} else {
-				return xaAirLScanSetqLoop(xaAirLPushSetqForms(args, rem), acc)
+				return xaAirLScanSetqLoop(xaAirLPushSetqProper(args, rem, rem), acc)
 			}
 		}
 	}

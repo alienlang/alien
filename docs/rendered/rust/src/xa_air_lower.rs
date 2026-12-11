@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -759,10 +759,470 @@ pub fn xa_air_l_st_restore_lam(st: Val, st_end: Val, fn_sigs1: Val, nlifted: Val
     ])
 }
 
+/// Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data).
+// local
+fn xa_air_l_num_str_hi(vid: i64) -> String {
+    if (vid < 96) {
+        if (vid < 80) {
+            if (vid < 72) {
+                match vid {
+                    64 => {
+                        "64"
+                    }
+                    65 => {
+                        "65"
+                    }
+                    66 => {
+                        "66"
+                    }
+                    67 => {
+                        "67"
+                    }
+                    68 => {
+                        "68"
+                    }
+                    69 => {
+                        "69"
+                    }
+                    70 => {
+                        "70"
+                    }
+                    _ => {
+                        "71"
+                    }
+                }
+            } else {
+                match vid {
+                    72 => {
+                        "72"
+                    }
+                    73 => {
+                        "73"
+                    }
+                    74 => {
+                        "74"
+                    }
+                    75 => {
+                        "75"
+                    }
+                    76 => {
+                        "76"
+                    }
+                    77 => {
+                        "77"
+                    }
+                    78 => {
+                        "78"
+                    }
+                    _ => {
+                        "79"
+                    }
+                }
+            }
+        } else if (vid < 88) {
+            match vid {
+                80 => {
+                    "80"
+                }
+                81 => {
+                    "81"
+                }
+                82 => {
+                    "82"
+                }
+                83 => {
+                    "83"
+                }
+                84 => {
+                    "84"
+                }
+                85 => {
+                    "85"
+                }
+                86 => {
+                    "86"
+                }
+                _ => {
+                    "87"
+                }
+            }
+        } else {
+            match vid {
+                88 => {
+                    "88"
+                }
+                89 => {
+                    "89"
+                }
+                90 => {
+                    "90"
+                }
+                91 => {
+                    "91"
+                }
+                92 => {
+                    "92"
+                }
+                93 => {
+                    "93"
+                }
+                94 => {
+                    "94"
+                }
+                _ => {
+                    "95"
+                }
+            }
+        }
+    } else if (vid < 112) {
+        if (vid < 104) {
+            match vid {
+                96 => {
+                    "96"
+                }
+                97 => {
+                    "97"
+                }
+                98 => {
+                    "98"
+                }
+                99 => {
+                    "99"
+                }
+                100 => {
+                    "100"
+                }
+                101 => {
+                    "101"
+                }
+                102 => {
+                    "102"
+                }
+                _ => {
+                    "103"
+                }
+            }
+        } else {
+            match vid {
+                104 => {
+                    "104"
+                }
+                105 => {
+                    "105"
+                }
+                106 => {
+                    "106"
+                }
+                107 => {
+                    "107"
+                }
+                108 => {
+                    "108"
+                }
+                109 => {
+                    "109"
+                }
+                110 => {
+                    "110"
+                }
+                _ => {
+                    "111"
+                }
+            }
+        }
+    } else if (vid < 120) {
+        match vid {
+            112 => {
+                "112"
+            }
+            113 => {
+                "113"
+            }
+            114 => {
+                "114"
+            }
+            115 => {
+                "115"
+            }
+            116 => {
+                "116"
+            }
+            117 => {
+                "117"
+            }
+            118 => {
+                "118"
+            }
+            _ => {
+                "119"
+            }
+        }
+    } else {
+        match vid {
+            120 => {
+                "120"
+            }
+            121 => {
+                "121"
+            }
+            122 => {
+                "122"
+            }
+            123 => {
+                "123"
+            }
+            124 => {
+                "124"
+            }
+            125 => {
+                "125"
+            }
+            126 => {
+                "126"
+            }
+            _ => {
+                "127"
+            }
+        }
+    }
+}
+
+/// Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`.
+// local
+fn xa_air_l_num_str(vid: i64) -> String {
+    if ((vid < 0) || (vid >= 128)) {
+        number_to_string(vid)
+    } else if (vid >= 64) {
+        xa_air_l_num_str_hi(vid)
+    } else if (vid < 32) {
+        if (vid < 16) {
+            if (vid < 8) {
+                match vid {
+                    0 => {
+                        "0"
+                    }
+                    1 => {
+                        "1"
+                    }
+                    2 => {
+                        "2"
+                    }
+                    3 => {
+                        "3"
+                    }
+                    4 => {
+                        "4"
+                    }
+                    5 => {
+                        "5"
+                    }
+                    6 => {
+                        "6"
+                    }
+                    _ => {
+                        "7"
+                    }
+                }
+            } else {
+                match vid {
+                    8 => {
+                        "8"
+                    }
+                    9 => {
+                        "9"
+                    }
+                    10 => {
+                        "10"
+                    }
+                    11 => {
+                        "11"
+                    }
+                    12 => {
+                        "12"
+                    }
+                    13 => {
+                        "13"
+                    }
+                    14 => {
+                        "14"
+                    }
+                    _ => {
+                        "15"
+                    }
+                }
+            }
+        } else if (vid < 24) {
+            match vid {
+                16 => {
+                    "16"
+                }
+                17 => {
+                    "17"
+                }
+                18 => {
+                    "18"
+                }
+                19 => {
+                    "19"
+                }
+                20 => {
+                    "20"
+                }
+                21 => {
+                    "21"
+                }
+                22 => {
+                    "22"
+                }
+                _ => {
+                    "23"
+                }
+            }
+        } else {
+            match vid {
+                24 => {
+                    "24"
+                }
+                25 => {
+                    "25"
+                }
+                26 => {
+                    "26"
+                }
+                27 => {
+                    "27"
+                }
+                28 => {
+                    "28"
+                }
+                29 => {
+                    "29"
+                }
+                30 => {
+                    "30"
+                }
+                _ => {
+                    "31"
+                }
+            }
+        }
+    } else if (vid < 48) {
+        if (vid < 40) {
+            match vid {
+                32 => {
+                    "32"
+                }
+                33 => {
+                    "33"
+                }
+                34 => {
+                    "34"
+                }
+                35 => {
+                    "35"
+                }
+                36 => {
+                    "36"
+                }
+                37 => {
+                    "37"
+                }
+                38 => {
+                    "38"
+                }
+                _ => {
+                    "39"
+                }
+            }
+        } else {
+            match vid {
+                40 => {
+                    "40"
+                }
+                41 => {
+                    "41"
+                }
+                42 => {
+                    "42"
+                }
+                43 => {
+                    "43"
+                }
+                44 => {
+                    "44"
+                }
+                45 => {
+                    "45"
+                }
+                46 => {
+                    "46"
+                }
+                _ => {
+                    "47"
+                }
+            }
+        }
+    } else if (vid < 56) {
+        match vid {
+            48 => {
+                "48"
+            }
+            49 => {
+                "49"
+            }
+            50 => {
+                "50"
+            }
+            51 => {
+                "51"
+            }
+            52 => {
+                "52"
+            }
+            53 => {
+                "53"
+            }
+            54 => {
+                "54"
+            }
+            _ => {
+                "55"
+            }
+        }
+    } else {
+        match vid {
+            56 => {
+                "56"
+            }
+            57 => {
+                "57"
+            }
+            58 => {
+                "58"
+            }
+            59 => {
+                "59"
+            }
+            60 => {
+                "60"
+            }
+            61 => {
+                "61"
+            }
+            62 => {
+                "62"
+            }
+            _ => {
+                "63"
+            }
+        }
+    }
+}
+
 /// Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 pub fn xa_air_l_fresh_val_loop(pfx: Val, vid: Val, used: Val) -> Val {
-    let cand = concat(pfx, number_to_string(vid));
-    if used.contains_key(cand).is_none() {
+    let cand = concat(pfx, xa_air_l_num_str(vid));
+    if (used.is_none() || used.contains_key(cand).is_none()) {
         cons(cand, al_wrap((vid + 1)))
     } else {
         xa_air_l_fresh_val_loop(pfx, al_wrap((vid + 1)), used)
@@ -1469,19 +1929,29 @@ pub fn xa_air_l_ret_guards_from_type(rawret: Val) -> Val {
 
 /// Parse a `let`/`let*` binding (`(x e)`, `((x T) e)`, or `(x !T e)`) into `(name rhs-expr)`.
 pub fn xa_air_l_let_bind_name(b: Val) -> Val {
-    if (!(pairp(b) && al_truthy(&(xa_air_proper_list_p(b))))) {
+    if (!pairp(b)) {
         None
-    } else if ((xa_list_len(b) == 2) && symbolp(head(b))) {
-        vec![symbol_to_string(head(b)), nth(1, b)]
-    } else if ((xa_list_len(b) == 2) &&
-        pairp(head(b)) &&
-        al_truthy(&(xa_air_proper_list_p(head(b)))) &&
-        symbolp(head(head(b)))) {
-        vec![symbol_to_string(head(head(b))), nth(1, b)]
-    } else if ((xa_list_len(b) == 3) && symbolp(head(b)) && al_truthy(&(xa_air_l_bang_sym_p(nth(1, b))))) {
-        vec![symbol_to_string(head(b)), nth(2, b)]
     } else {
-        None
+        let b1 = tail(b);
+        if (!pairp(b1)) {
+            None
+        } else {
+            let b2 = tail(b1);
+            let hd = head(b);
+            if b2.is_none() {
+                if symbolp(hd) {
+                    vec![symbol_to_string(hd), head(b1)]
+                } else if (pairp(hd) && symbolp(head(hd)) && al_truthy(&(xa_air_proper_list_p(tail(hd))))) {
+                    vec![symbol_to_string(head(hd)), head(b1)]
+                } else {
+                    None
+                }
+            } else if (pairp(b2) && tail(b2).is_none() && symbolp(hd) && al_truthy(&(xa_air_l_bang_sym_p(head(b1))))) {
+                vec![symbol_to_string(hd), head(b2)]
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -2321,6 +2791,16 @@ pub fn xa_air_l_build_mv_cand_set(defs: Val, acc: Val) -> Val {
     }
 }
 
+/// Last proper element of non-empty list `xs` without reversing.
+// local
+fn xa_air_l_last_car(xs: Val) -> Val {
+    if pairp(tail(xs)) {
+        xa_air_l_last_car(tail(xs))
+    } else {
+        head(xs)
+    }
+}
+
 /// Filter unannotated definitions down to those whose bodies can potentially return multiple values.
 pub fn xa_air_l_filter_mv_defs(defs: Val, mv_set: Val, fn_ret_map: Val, acc: Val) -> Val {
     if defs.is_none() {
@@ -2332,7 +2812,8 @@ pub fn xa_air_l_filter_mv_defs(defs: Val, mv_set: Val, fn_ret_map: Val, acc: Val
         if (al_truthy(&(is_main)) || al_truthy(&(has_ret))) {
             xa_air_l_filter_mv_defs(tail(defs), mv_set, fn_ret_map, acc)
         } else {
-            let last_b = head(reverse(nth(4, d)));
+            let b = nth(4, d);
+            let last_b = (if pairp(b) { xa_air_l_last_car(b) } else { None });
             let env0 = xa_air_l_seed_param_names_set(nth(9, d), HashMap::new());
             let keep = xa_air_l_expr_can_mv_loop(vec![vec![sym("tail"), last_b, env0, None]], mv_set, fn_ret_map);
             xa_air_l_filter_mv_defs(tail(defs), mv_set, fn_ret_map, (if al_truthy(&(keep)) { cons(d, acc) } else { acc }))
@@ -4122,9 +4603,9 @@ pub fn xa_air_l_gk_expand(gk: Val) -> Val {
     }
 }
 
-/// True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+/// True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`).
 pub fn xa_air_l_int_kind_p(k: Val) -> Val {
-    ((k == "fix") || (k == "bigint"))
+    ((k == "fix") || ((k == "bigint") || (k == "int")))
 }
 
 /// True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted

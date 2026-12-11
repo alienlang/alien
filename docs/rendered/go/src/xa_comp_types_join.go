@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -647,15 +661,37 @@ func xaGtypJoin2Strict(t1 any, t2 any, dyn any, strictP any) any {
 	return xaGtypJoinTopKeepNeg(t1, t2, xaGtypJoinEval(t1, t2, nil, dyn, 0, strictP))
 }
 
-// Rebinds a local and replaces its variant/alias facts while advancing the binding version.
+// Rebinds a local and replaces its variant/alias facts while advancing the binding version; a fresh (non-shadowing)
+// name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
 func xaGtypEnvRebind(vn any, tp any, alias any, env any) any {
-	tm := xaAvlPut(vn, tp, alHead(env))
+	tm0 := alHead(env)
+	shd := alAnd((!(tm0 == nil)), func() any { return xaSbHasP(vn, tm0) })
+	tm := xaAvlPut(vn, tp, tm0)
 	vt0 := alTail(env)
-	vkey := alCat(" ?ver:", vn)
-	ver := xaSbGetVal(vkey, vt0)
-	nver := func() any { if (alTruthy(ver) || alTruthy(xaSbHasP(vkey, vt0))) { return (ver + 1) }; return 1 }()
-	vt1 := xaAvlPut(vn, nil, vt0)
-	return alCons(tm, alPut(alPut(alPut(vt1, alCat(" ?al:", vn), alias), alCat(" ?le:", vn), nil), vkey, nver))
+	vempty := ((vt0 == nil) || (alLen(vt0) == 0))
+	if (!alTruthy(shd)) {
+		return alCons(tm, func() any {
+			if (!(alias == nil)) {
+				return xaAvlPut(alCat(" ?al:", vn), alias, vt0)
+			} else if (vt0 == nil) {
+				return map[any]any{}
+			} else {
+				return vt0
+			}
+		}())
+	} else if alTruthy(vempty) {
+		return alCons(tm, alPut(func() any { if (alias == nil) { return map[any]any{} }; return xaAvlPut(alCat(" ?al:", vn), alias, map[any]any{}) }(), alCat(" ?ver:", vn), 1))
+	} else {
+		vkey := alCat(" ?ver:", vn)
+		ver := xaSbGetVal(vkey, vt0)
+		nver := func() any { if (alTruthy(ver) || alTruthy(xaSbHasP(vkey, vt0))) { return (ver + 1) }; return 1 }()
+		vt1 := func() any { if alTruthy(xaSbHasP(vn, vt0)) { return alPut(vt0, vn, nil) }; return vt0 }()
+		akey := alCat(" ?al:", vn)
+		vt2 := func() any { if ((!(alias == nil)) || alTruthy(xaSbHasP(akey, vt1))) { return alPut(vt1, akey, alias) }; return vt1 }()
+		lkey := alCat(" ?le:", vn)
+		vt3 := func() any { if alTruthy(xaSbHasP(lkey, vt2)) { return alPut(vt2, lkey, nil) }; return vt2 }()
+		return alCons(tm, alPut(vt3, vkey, nver))
+	}
 }
 
 // Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
@@ -671,8 +707,13 @@ func xaGtypEnvPutAlias(vn any, tp any, rhs any, evalenv any, mset any, cenv any)
 			if ((!(alEqual(rnm, vn))) &&
 				(xaSbHasP(rnm, mset) == nil) &&
 				alTruthy(xaSbHasP(rnm, alHead(evalenv)))) {
-				evh := xaSbGet(alCat(" ?ver:", rnm), alTail(evalenv))
-				return alCons(rnm, func() any { if (evh == nil) { return 0 }; return alTail(evh) }())
+				vt := alTail(evalenv)
+				if ((vt == nil) || (alLen(vt) == 0)) {
+					return alCons(rnm, 0)
+				} else {
+					evh := xaSbGet(alCat(" ?ver:", rnm), vt)
+					return alCons(rnm, func() any { if (evh == nil) { return 0 }; return alTail(evh) }())
+				}
 			} else {
 				return nil
 			}
@@ -703,10 +744,27 @@ func xaGtypRefineAliasChain(cur any, rt any, vfields any, env1 any, vt1 any, ste
 	}
 }
 
+// In-place `!map` fast builder for initial function parameter environments when `env` starts empty.
+// local
+// !unique: tm: !map, -> !map
+func xaGtypEnvBindParamsU(params any, ptypes any, tm map[any]any) map[any]any {
+	if (params == nil) {
+		return tm
+	} else {
+		return xaGtypEnvBindParamsU(
+			alTail(params),
+			func() any { if (ptypes == nil) { return nil }; return alTail(ptypes) }(),
+			alPut(tm, alStr(alHead(params)), func() any { if (ptypes == nil) { return nil }; return alHead(ptypes) }()),
+		)
+	}
+}
+
 // Binds formal parameters to their instantiated generic types in the local generic type environment.
 func xaGtypEnvBindParams(params any, ptypes any, env any) any {
 	if (params == nil) {
 		return env
+	} else if ((alHead(env) == nil) && (alTail(env) == nil)) {
+		return alCons(xaGtypEnvBindParamsU(params, ptypes, map[any]any{}), map[any]any{})
 	} else {
 		tp := func() any { if (ptypes == nil) { return nil }; return alHead(ptypes) }()
 		rp := func() any { if (ptypes == nil) { return nil }; return alTail(ptypes) }()

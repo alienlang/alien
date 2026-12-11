@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2
+;; Parallel let rebinding y to (Box str) while aliasing old (Box i64) must not let matching the alias refine new y to i64.
+(data (Box a) (Full (v a)) (Empty))
+
+(def- hide (x) (car (list x)))
+
+(def- f-bad ((y (Box i64))) -> i64
+  (let ((y (Full "abc"))
+        (a y))
+    (match a
+      ((Full v) (+ v (full-v y)))
+      ((Empty) 0))))
+
+(def main () -> i64
+  (f-bad (hide (Full 4))))

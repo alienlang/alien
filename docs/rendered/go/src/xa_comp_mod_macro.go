@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 220 fns, 0 structs | 19 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 20 effectful]
 // effects: xa-jit-call=2
 package alien
 
@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2591,7 +2605,12 @@ func xaUmacSymInRmetaP(s any, rmeta any) any {
 		}()
 		if alTruthy(cand) {
 			rset := alAt(rmeta, 0)
-			return alOr(xaSbHasP(raw, rset), func() any { return xaSbHasP(stringDowncase(raw), rset) })
+			return alOr(
+				xaSbHasP(raw, rset),
+				func() any {
+					return alAnd(xaStrHasUpperP(raw, 0, n), func() any { return xaSbHasP(stringDowncase(raw), rset) })
+				},
+			)
 		} else {
 			return nil
 		}
@@ -2603,12 +2622,17 @@ func xaUmacSymInRmetaP(s any, rmeta any) any {
 func xaUmacMentionsFastSpine(x any, rem any, rmeta any) any {
 	if pairp(x) {
 		hd := alHead(x)
+		tl := alTail(x)
 		if pairp(hd) {
-			return xaUmacMentionsFastSpine(hd, alCons(alTail(x), rem), rmeta)
+			return xaUmacMentionsFastSpine(
+				hd,
+				func() any { if (tl == nil) { return rem }; return alCons(tl, rem) }(),
+				rmeta,
+			)
 		} else if (symbolp(hd) && alTruthy(xaUmacSymInRmetaP(hd, rmeta))) {
 			return true
 		} else {
-			return xaUmacMentionsFastSpine(alTail(x), rem, rmeta)
+			return xaUmacMentionsFastSpine(tl, rem, rmeta)
 		}
 	} else if (symbolp(x) && alTruthy(xaUmacSymInRmetaP(x, rmeta))) {
 		return true
@@ -3290,12 +3314,7 @@ func xaUmacCollectNoncandSyms(forms any, cmap any, dups any, acc any) any {
 	if (forms == nil) {
 		return acc
 	} else {
-		f := alHead(forms)
-		if alTruthy(xaUmacIsPrunableCandP(f, cmap, dups)) {
-			return xaUmacCollectNoncandSyms(alTail(forms), cmap, dups, acc)
-		} else {
-			return xaUmacCollectNoncandSyms(alTail(forms), cmap, dups, xaUmacAllSymsInLoop([]any{f}, cmap, acc))
-		}
+		return xaUmacSymsInNext(forms, cmap, dups, xaUmacCmapSyms(mapKeys(cmap), map[any]any{}), acc)
 	}
 }
 
@@ -4813,6 +4832,42 @@ func xaModLocalizeGenPrivs(forms any, pm any) any {
 	return xaModLocalizePrivDefs(forms, pm, nil)
 }
 
+// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+// local
+// !caps: !jit
+func xaExpandUserMacrosSafeBody(forms0 any, allowStash any, ifm any) any {
+	pr := xaUmacPrepOpts(forms0, allowStash, ifm)
+	hasm := nth(0, pr)
+	mforms := nth(1, pr)
+	startId := nth(2, pr)
+	impUnqual := nth(3, pr)
+	scope := nth(4, pr)
+	zeroMg := nth(5, pr)
+	res := xaUmacRunPassCoreGm(
+		mforms,
+		startId,
+		0,
+		nil,
+		nil,
+		xaUmacTotalFuel(),
+		ifm,
+		nil,
+		impUnqual,
+		func() any { if alTruthy(zeroMg) { return map[any]any{} }; return nil }(),
+	)
+	if (alHead(res) == nil) {
+		return res
+	} else {
+		out0 := nth(0, alTail(res))
+		hset := nth(1, alTail(res))
+		out1 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaMhStrip(out0)) }; return out0 }()
+		_chk := xaCheckNoInternalOpsOpts(out1, allowStash)
+		_msc := xaUmacChkScopeTraits(out1, scope)
+		out := xaUmacPruneDeadHelpers(out1, hset)
+		return alCons(true, alCons(out, xaUmacOutPrivmap(hasm, out0)))
+	}
+}
+
 // Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 // dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
 // `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
@@ -4821,36 +4876,7 @@ func xaExpandUserMacrosSafeOpts(forms0 any, allowStash any, ifm any) any {
 	if (xaUmacScanMfTop(forms0, nil, nil) == nil) {
 		return alCons(true, alCons(forms0, nil))
 	} else {
-		pr := xaUmacPrepOpts(forms0, allowStash, ifm)
-		hasm := nth(0, pr)
-		mforms := nth(1, pr)
-		startId := nth(2, pr)
-		impUnqual := nth(3, pr)
-		scope := nth(4, pr)
-		zeroMg := nth(5, pr)
-		res := xaUmacRunPassCoreGm(
-			mforms,
-			startId,
-			0,
-			nil,
-			nil,
-			xaUmacTotalFuel(),
-			ifm,
-			nil,
-			impUnqual,
-			func() any { if alTruthy(zeroMg) { return map[any]any{} }; return nil }(),
-		)
-		if (alHead(res) == nil) {
-			return res
-		} else {
-			out0 := nth(0, alTail(res))
-			hset := nth(1, alTail(res))
-			out1 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaMhStrip(out0)) }; return out0 }()
-			_chk := xaCheckNoInternalOpsOpts(out1, allowStash)
-			_msc := xaUmacChkScopeTraits(out1, scope)
-			out := xaUmacPruneDeadHelpers(out1, hset)
-			return alCons(true, alCons(out, xaUmacOutPrivmap(hasm, out0)))
-		}
+		return xaExpandUserMacrosSafeBody(forms0, allowStash, ifm)
 	}
 }
 
@@ -4959,7 +4985,7 @@ func xaExpandUserMacrosPm(forms0 any, allowStash any, ifm any) any {
 	if (xaUmacScanMfTop(forms1, nil, nil) == nil) {
 		return alCons(forms1, spm)
 	} else {
-		r := xaExpandUserMacrosSafeOpts(forms1, allowStash, ifm)
+		r := xaExpandUserMacrosSafeBody(forms1, allowStash, ifm)
 		if alTruthy(alHead(r)) {
 			return alCons(xaNtDesugarForms(alHead(alTail(r))), func() any { if (alTail(alTail(r)) == nil) { return spm }; return alTail(alTail(r)) }())
 		} else {
