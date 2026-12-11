@@ -139,19 +139,25 @@
         ((and (fx= (byte s q) 60) (fx< (fx+ q 1) n) (not (fx= (byte s (fx+ q 1)) 60)))
          (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
            (match o ((po/PStr v) (values (CHex v) q2)) (_ (values (CKw "") (fx+ q 1))))))
-        ((fx= (byte s q) 91) (cmap-arr s (fx+ q 1) n nil))
+        ((fx= (byte s q) 91) (cmap-arr s (fx+ q 1) n 0 nil))
         ((po/regular? (byte s q)) (let ((e (po/scan-regular s q n))) (values (CKw (sub s q e)) e)))
         (t (bind ((o po/Obj) (q2 i64)) (po/parse-value s q n 0 (po/default-limits))
              (values (CKw "") (if (fx> q2 q) q2 (fx+ q 1))))))))
 
-  ;; Array of hex strings up to ']'.
-  (def- cmap-arr ((s str) (p i64) (n i64) (acc (list str))) -> (values CTok i64)
+  ;; Array of hex strings up to ']', capping stored entries at 100000 so crafted CMaps cannot blow up heap memory.
+  (def- cmap-arr ((s str) (p i64) (n i64) (cnt i64) (acc (list str))) -> (values CTok i64)
     (let ((q (po/skip-ws s p n)))
       (cond ((fx>= q n) (values (CArr (reverse acc)) n))
             ((fx= (byte s q) 93) (values (CArr (reverse acc)) (fx+ q 1)))
-            ((fx= (byte s q) 60) (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
-                                   (cmap-arr s q2 n (match o ((po/PStr v) (cons v acc)) (_ acc)))))
-            (t (cmap-arr s (fx+ q 1) n acc)))))
+            ((fx= (byte s q) 60)
+             (if (fx>= cnt 100000)
+               (let ((cl (bytes-find-byte-in s (fx+ q 1) n 62)))
+                 (if (fx< cl 0) (values (CArr (reverse acc)) n) (cmap-arr s (fx+ cl 1) n cnt acc)))
+               (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
+                 (match o
+                   ((po/PStr v) (cmap-arr s q2 n (fx+ cnt 1) (cons v acc)))
+                   (_ (cmap-arr s q2 n cnt acc))))))
+            (t (cmap-arr s (fx+ q 1) n cnt acc)))))
 
   ;; Adds a mapping unless the map already holds 100000 entries (pypdf's cap).
   (def- cm-put ((m (map i64 str)) (code i64) (v str)) -> (map i64 str)
@@ -172,7 +178,8 @@
 
   ;; bfrange with an array of destinations (decoded like bfchar destinations; entries over 64 bytes are skipped).
   (def- range-arr ((m (map i64 str)) (a i64) (xs (list str))) -> (map i64 str)
-    (if (null xs) m (range-arr (if (fx> (len (car xs)) 64) m (cm-put m a (dest-str (car xs)))) (fx+ a 1) (cdr xs))))
+    (if (or (null xs) (fx>= (len m) 100000)) m
+      (range-arr (if (fx> (len (car xs)) 64) m (cm-put m a (dest-str (car xs)))) (fx+ a 1) (cdr xs))))
 
   ;; Section state while parsing a CMap: 0 outside, 1 in bfchar, 2 in bfrange.
   (def- cmap-loop ((s str) (p i64) (n i64) (mode i64) (pend (list CTok)) (m (map i64 str)) (k i64)) -> (map i64 str)
@@ -281,12 +288,12 @@
 
   ;; Parses a /Differences array into code -> UTF-8 (names without a known code point keep "/name").
   (def- differences ((d rd/Doc) (o po/Obj)) -> (map i64 str)
-    (match (rd/resolve d o) ((po/PArr xs) (diff-loop d xs 0 0 (map))) (_ (map))))
+    (match (rd/resolve-dict d o) ((po/PArr xs) (diff-loop d xs 0 0 (map))) (_ (map))))
 
   ;; Walks codes and names of /Differences.
   (def- diff-loop ((d rd/Doc) (xs (vec po/Obj)) (i i64) (code i64) (m (map i64 str))) -> (map i64 str)
     (if (fx>= i (len xs)) m
-      (match (rd/resolve d (at xs i))
+      (match (rd/resolve-dict d (at xs i))
         ((po/PInt v) (diff-loop d xs (fx+ i 1) v m))
         ((po/PReal v) (diff-loop d xs (fx+ i 1) (po/obj-int (po/PReal v) code) m))
         ((po/PName nm) (diff-loop d xs (fx+ i 1) (fx+ code 1)
@@ -335,7 +342,7 @@
       (let ((k (fx- c fc)))
         (wa-loop d xs fc (fx+ c 1)
                  (if (and (fx>= k 0) (fx< k (len xs)))
-                   (f64-vec-set out c (f64 (po/obj-int (rd/resolve d (at xs k)) 0)))
+                   (f64-vec-set out c (f64 (po/obj-int (rd/resolve-dict d (at xs k)) 0)))
                    out)))))
 
   ;; Core-font widths for a standard-14 font name under the per-code encoding strings into an unboxed f64-vec.
@@ -419,19 +426,20 @@
 
   ;; CID widths from a descendant font's /W array (both "c [w ...]" and "c1 c2 w" forms, at most 100000 entries).
   (def- cid-widths ((d rd/Doc) (w po/Obj)) -> (map i64 f64)
-    (match (rd/resolve d w) ((po/PArr xs) (w-loop d xs 0 (map))) (_ (map))))
+    (match (rd/resolve-dict d w) ((po/PArr xs) (w-loop d xs 0 (map))) (_ (map))))
 
   ;; Walks a /W array.
   (def- w-loop ((d rd/Doc) (xs (vec po/Obj)) (i i64) (m (map i64 f64))) -> (map i64 f64)
     (if (or (fx>= i (len xs)) (fx> (len m) 100000)) m
-      (let ((a (rd/resolve d (at xs i))) (b (if (fx< (fx+ i 1) (len xs)) (rd/resolve d (at xs (fx+ i 1))) (po/PNull))))
+      (let ((a (rd/resolve-dict d (at xs i))) (b (if (fx< (fx+ i 1) (len xs)) (rd/resolve-dict d (at xs (fx+ i 1))) (po/PNull))))
         (match b
           ((po/PArr ws) (w-loop d xs (fx+ i 2) (w-list d ws (po/obj-int a 0) 0 m)))
-          (_ (if (and (fx< (fx+ i 2) (len xs)) (number? a) (number? b) (number? (rd/resolve d (at xs (fx+ i 2)))))
-               (let ((c1 (po/obj-int a 0)) (c2 (po/obj-int b 0)))
-                 (if (or (fx< c1 0) (fx< c2 c1) (fx> (fx- c2 c1) 65536)) m
-                   (w-loop d xs (fx+ i 3) (w-range m c1 c2 (po/obj-num (rd/resolve d (at xs (fx+ i 2))) 0.0)))))
-               (w-loop d xs (fx+ i 1) m)))))))
+          (_ (let ((c-obj (if (fx< (fx+ i 2) (len xs)) (rd/resolve-dict d (at xs (fx+ i 2))) (po/PNull))))
+               (if (and (fx< (fx+ i 2) (len xs)) (number? a) (number? b) (number? c-obj))
+                 (let ((c1 (po/obj-int a 0)) (c2 (po/obj-int b 0)))
+                   (if (or (fx< c1 0) (fx< c2 c1) (fx> (fx- c2 c1) 65536)) m
+                     (w-loop d xs (fx+ i 3) (w-range m c1 c2 (po/obj-num c-obj 0.0)))))
+                 (w-loop d xs (fx+ i 1) m))))))))
 
   ;; True for integer and real objects.
   (def- number? ((o po/Obj)) -> bool (match o ((po/PInt _) t) ((po/PReal _) t) (_ nil)))
@@ -439,7 +447,7 @@
   ;; "c [w1 w2 ...]" entries.
   (def- w-list ((d rd/Doc) (ws (vec po/Obj)) (c i64) (k i64) (m (map i64 f64))) -> (map i64 f64)
     (if (or (fx>= k (len ws)) (fx> (len m) 100000)) m
-      (w-list d ws c (fx+ k 1) (put m (fx+ c k) (po/obj-num (rd/resolve d (at ws k)) 0.0)))))
+      (w-list d ws c (fx+ k 1) (put m (fx+ c k) (po/obj-num (rd/resolve-dict d (at ws k)) 0.0)))))
 
   ;; "c1 c2 w" entries.
   (def- w-range ((m (map i64 f64)) (c i64) (c2 i64) (w f64)) -> (map i64 f64)
