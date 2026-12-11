@@ -406,6 +406,45 @@
         (and (text? (expand "{x*}" undefined-env) "") (text? (expand "X{x*}" undefined-env) "X")
           (err? (expand (repeat "{x*}" 64 "") undefined-env)))))))
 
+;; Verify uri-resolve-span-into! matches uri-resolve across non-zero sub-spans, ports, dot segments, and errors.
+(def- span-resolve-matches? ((pairs (list (pair str str)))) -> bool
+  (if (null pairs) t
+    (let* ((base (car (car pairs))) (ref (cdr (car pairs)))
+           (bwrap (cat "XXX" base "YYY")) (rwrap (cat "ZZ" ref "WW"))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new 128) "PRE:"))
+           ((sb2 !strbuf) (u/uri-resolve-span-into! bwrap 3 (fx+ 3 (len base)) rwrap 2 (fx+ 2 (len ref)) sb))
+           (got (strbuf-to-str sb2)))
+      (and (match (u/uri-resolve base ref)
+             ((r/Ok s) (equal got (cat "PRE:" s)))
+             ((r/Err _) (equal got "PRE:")))
+           (span-resolve-matches? (cdr pairs))))))
+
+;; Exercise uri-resolve-span-into! across non-zero spans, ports 1..5 digits, dot segments, and fail-closed errors.
+(def- span-resolve-tests ((f (list str))) -> (list str)
+  (check "uri-resolve-span-into! parity and untouched-out on error"
+    (span-resolve-matches?
+      (list (cons "https://api.example.com:8443/v1/items/index?x=1#top" "../next/./item?k=v#h")
+            (cons "http://example.com:80/a/b/c" "./d/./e/.")
+            (cons "http://example.com:65535/a/b/" "../../z")
+            (cons "http://example.com:65536/a/b" "c")
+            (cons "http://example.com:8/a/b" "?q=1#f")
+            (cons "http://example.com/a/b" "#frag")
+            (cons "http://example.com/a/b" "//other.test/p")
+            (cons "http://example.com/a/b" "https://abs.test/x")
+            (cons "http://example.com/a/b" "/root/./seg/.")
+            (cons "http://example.com/a/b" "bad space")
+            (cons "not-a-base" "rel")
+            (cons "http://127.0.0.1/a/b" "../c")
+            (cons "http://127.0.0.1./p" "q")
+            (cons "https://10.0.0.1.:8443/a/b" "../admin")
+            (cons "http://example.123./p" "q")
+            (cons "http://0x7f.1./" "x")
+            (cons "http://user@example.com/a/b" "../c")
+            (cons "https://u:p@example.com:8443/a/b" "c/d/../e")
+            (cons "http://[::1]/a/b" "../c")
+            (cons "http://[::1]:8080/a/b" "/x/y/../z")))
+    f))
+
 ;; Use one marker only when every pure conformance and boundary check passed.
 (def main () -> str
   (let ((failures (->> nil
@@ -415,5 +454,5 @@
        "hello" "Hello World!" "half" "50%" "var" "value" "who" "fred" "base" "http://example.com/home/"
        "path" "/foo/bar" "list" '("red" "green" "blue") "keys" (map "semi" ";" "dot" "." "comma" ",")
        "v" "6" "x" "1024" "y" "768" "empty" "" "empty_keys" (map) "undef" nil) 0)
-                    uri-tests dynamic-tests cap-tests review-tests)))
+                    uri-tests dynamic-tests cap-tests review-tests span-resolve-tests)))
     (if (null failures) "ALL_TESTS_PASSED" (cat "URI FAIL: " (format-sexp (reverse failures))))))
