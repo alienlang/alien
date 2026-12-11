@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'">
+  <title>AlienDB Mobile Playground (Wasm32 + OPFS)</title>
+  <link rel="stylesheet" href="./playground.css">
+</head>
+<body>
+  <div class="pg-shell">
+    <header class="pg-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">ADM</span>
+        <div class="brand-text">
+          <h1>AlienDB Mobile Playground</h1>
+          <p class="subtitle">Live zero-import Wasm32 database: BM25 prefix search, HNSW vector ANN, Merkle CRDT sync &amp; ADME v1 seal</p>
+        </div>
+      </div>
+      <div class="header-badges" aria-live="polite">
+        <span id="boot-status" class="pill pill-loading">Booting Wasm32...</span>
+        <span id="storage-badge" class="pill pill-info">Probing Storage...</span>
+      </div>
+    </header>
+
+    <section class="telemetry-strip" aria-label="Live Engine Telemetry" aria-live="polite">
+      <div class="tele-card">
+        <span class="tele-label">profile_full.wasm</span>
+        <strong id="t-wasm-size" class="tele-val">Loading...</strong>
+      </div>
+      <div class="tele-card">
+        <span class="tele-label">Storage Mode</span>
+        <strong id="t-storage-mode" class="tele-val">--</strong>
+      </div>
+      <div class="tele-card">
+        <span class="tele-label">Indexed Docs</span>
+        <strong id="t-doc-count" class="tele-val">0</strong>
+      </div>
+      <div class="tele-card">
+        <span class="tele-label">Last Query Latency</span>
+        <strong id="t-last-latency" class="tele-val">--</strong>
+      </div>
+      <div class="tele-card">
+        <span class="tele-label">ADME v1 Seal</span>
+        <strong id="t-seal-status" class="tele-val">OFF (0 B)</strong>
+      </div>
+    </section>
+
+    <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+    <main class="pg-grid">
+      <!-- Panel 1: Instant Keystroke BM25 Search -->
+      <section class="card" aria-labelledby="p1-heading">
+        <div class="card-head">
+          <div>
+            <span class="panel-tag">Panel 1</span>
+            <h2 id="p1-heading">Instant Keystroke BM25 Search</h2>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btn-scale-10k" class="btn btn-accent">Seed 10,000 Docs</button>
+          </div>
+        </div>
+        <p class="card-desc">Every keystroke runs live <code>pref12</code> prefix + BM25 search inside <code>profile_full.wasm</code>.</p>
+
+        <div class="search-row">
+          <label class="sr-only" for="search-input">Search catalog</label>
+          <input id="search-input" class="text-input" type="search" value="al" placeholder="Type to search (e.g. al, wasm, sync, encrypt, vector)..." autocomplete="off" spellcheck="false">
+        </div>
+
+        <div class="chip-row" role="group" aria-label="Sample search queries">
+          <button type="button" class="chip active" data-query="al">al</button>
+          <button type="button" class="chip" data-query="wasm">wasm</button>
+          <button type="button" class="chip" data-query="sync">sync</button>
+          <button type="button" class="chip" data-query="encrypt">encrypt</button>
+          <button type="button" class="chip" data-query="vector">vector</button>
+        </div>
+
+        <div class="metric-bar" aria-live="polite">
+          <span>Query: <strong id="p1-query-echo">"al"</strong></span>
+          <span>Hits: <strong id="p1-hit-count">0</strong></span>
+          <span>Latency: <strong id="p1-latency" class="mono">--</strong></span>
+        </div>
+
+        <ul id="p1-results" class="result-list" aria-live="polite">
+          <li class="result-empty">Seeding 1,000 catalog docs...</li>
+        </ul>
+      </section>
+
+      <!-- Panel 2: HNSW Vector & Hybrid BM25 + Vector RRF Search -->
+      <section class="card" aria-labelledby="p2-heading">
+        <div class="card-head">
+          <div>
+            <span class="panel-tag">Panel 2</span>
+            <h2 id="p2-heading">HNSW Vector &amp; Hybrid RRF Search</h2>
+          </div>
+          <span id="p2-vec-count" class="pill pill-info">32-dim HNSW</span>
+        </div>
+        <p class="card-desc">Compare pure lexical BM25, 32-dim cosine HNSW vector ANN, and Reciprocal Rank Fusion (RRF).</p>
+
+        <div class="search-row">
+          <label class="sr-only" for="hybrid-input">Semantic or hybrid query</label>
+          <input id="hybrid-input" class="text-input" type="search" value="offline encrypted sync" placeholder="Enter semantic query..." autocomplete="off" spellcheck="false">
+        </div>
+
+        <div class="mode-toggle" role="group" aria-label="Search ranking mode">
+          <button type="button" class="btn mode-btn" data-mode="bm25">BM25 Only</button>
+          <button type="button" class="btn mode-btn" data-mode="vector">Vector ANN (HNSW)</button>
+          <button type="button" class="btn mode-btn active" data-mode="hybrid">Hybrid RRF</button>
+        </div>
+
+        <div class="chip-row" role="group" aria-label="Semantic presets">
+          <button type="button" class="chip hybrid-chip" data-hquery="offline encrypted sync">offline encrypted sync</button>
+          <button type="button" class="chip hybrid-chip" data-hquery="fast semantic vector index">semantic vector index</button>
+          <button type="button" class="chip hybrid-chip" data-hquery="compact wasm opfs storage">compact wasm storage</button>
+        </div>
+
+        <div class="metric-bar" aria-live="polite">
+          <span>Mode: <strong id="p2-mode-label">Hybrid RRF</strong></span>
+          <span>Top-5 Latency: <strong id="p2-latency" class="mono">--</strong></span>
+        </div>
+
+        <ul id="p2-results" class="result-list" aria-live="polite">
+          <li class="result-empty">Indexing 32-dim HNSW shards...</li>
+        </ul>
+      </section>
+
+      <!-- Panel 3: Live Two-Replica Merkle-Tree Sync (ADMC v1) -->
+      <section class="card card-wide" aria-labelledby="p3-heading">
+        <div class="card-head">
+          <div>
+            <span class="panel-tag">Panel 3</span>
+            <h2 id="p3-heading">Live Two-Replica Merkle-Tree Sync (ADMC v1)</h2>
+          </div>
+          <div class="head-actions">
+            <label class="inline-toggle" for="offline-toggle">
+              <input id="offline-toggle" type="checkbox" checked>
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>Offline Edits</span>
+            </label>
+            <button type="button" id="btn-sync-replicas" class="btn btn-primary">Sync Replicas (ADMC v1)</button>
+          </div>
+        </div>
+        <p class="card-desc">Edit notes independently on Replica A and Replica B, then run live cell-level CRDT Merkle reconciliation.</p>
+
+        <div class="sync-stats" aria-live="polite">
+          <div class="stat-pill"><span>State</span><strong id="p3-state">Diverged</strong></div>
+          <div class="stat-pill"><span>Wire Bytes</span><strong id="p3-wire" class="mono">0 B</strong></div>
+          <div class="stat-pill"><span>Rounds</span><strong id="p3-rounds" class="mono">0</strong></div>
+          <div class="stat-pill"><span>Sync Latency</span><strong id="p3-latency" class="mono">--</strong></div>
+        </div>
+
+        <div class="replicas-grid">
+          <div class="replica-box">
+            <div class="replica-head">
+              <h3>Replica A <span class="mono muted">(id=101)</span></h3>
+              <span id="rep-a-count" class="pill pill-info">0 notes</span>
+            </div>
+            <form id="form-rep-a" class="replica-form">
+              <label class="sr-only" for="rep-a-title">Replica A note title</label>
+              <input id="rep-a-title" class="text-input" type="text" placeholder="Note title on Replica A..." maxlength="120" required>
+              <label class="sr-only" for="rep-a-body">Replica A note text</label>
+              <input id="rep-a-body" class="text-input" type="text" placeholder="Short note details..." maxlength="200">
+              <button type="submit" class="btn btn-secondary">Write to Replica A</button>
+            </form>
+            <ul id="rep-a-list" class="note-list" aria-live="polite"></ul>
+          </div>
+
+          <div class="replica-box">
+            <div class="replica-head">
+              <h3>Replica B <span class="mono muted">(id=202)</span></h3>
+              <span id="rep-b-count" class="pill pill-info">0 notes</span>
+            </div>
+            <form id="form-rep-b" class="replica-form">
+              <label class="sr-only" for="rep-b-title">Replica B note title</label>
+              <input id="rep-b-title" class="text-input" type="text" placeholder="Note title on Replica B..." maxlength="120" required>
+              <label class="sr-only" for="rep-b-body">Replica B note text</label>
+              <input id="rep-b-body" class="text-input" type="text" placeholder="Short note details..." maxlength="200">
+              <button type="submit" class="btn btn-secondary">Write to Replica B</button>
+            </form>
+            <ul id="rep-b-list" class="note-list" aria-live="polite"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 4: Opt-In ADME v1 Authenticated Encryption Toggle -->
+      <section class="card" aria-labelledby="p4-heading">
+        <div class="card-head">
+          <div>
+            <span class="panel-tag">Panel 4</span>
+            <h2 id="p4-heading">Opt-In ADME v1 Authenticated Encryption</h2>
+          </div>
+          <span id="p4-module-badge" class="pill pill-info">0 B Loaded</span>
+        </div>
+        <p class="card-desc">Pay-as-you-go XChaCha20-Poly1305 encryption: <code>profile_seal.wasm</code> is lazy-loaded only when enabled.</p>
+
+        <label class="seal-switch" for="seal-toggle">
+          <input id="seal-toggle" type="checkbox">
+          <span class="toggle-track" aria-hidden="true"></span>
+          <span class="seal-switch-label">Enable ADME v1 Seal (Lazy-Load profile_seal.wasm)</span>
+        </label>
+
+        <div id="seal-controls" class="seal-panel" hidden>
+          <form id="seal-form" class="seal-form">
+            <label class="sr-only" for="seal-secret-input">Secret record text</label>
+            <input id="seal-secret-input" class="text-input" type="text" value="Top-secret local-first medical note #42" maxlength="160">
+            <div class="seal-btn-row">
+              <button type="submit" class="btn btn-primary">Write &amp; Seal Record</button>
+              <button type="button" id="btn-tamper-test" class="btn btn-danger">Test Tamper Rejection</button>
+            </div>
+          </form>
+
+          <div class="seal-details" aria-live="polite">
+            <div class="detail-row">
+              <span class="detail-k">profile_seal.wasm</span>
+              <strong id="p4-seal-bytes" class="mono">0 B</strong>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">Authenticated manifestGeneration</span>
+              <strong id="p4-manifest-gen" class="mono">--</strong>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">Decrypted Readback</span>
+              <strong id="p4-readback">--</strong>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">Tamper Check</span>
+              <strong id="p4-tamper-status">Not tested yet</strong>
+            </div>
+          </div>
+
+          <div class="hex-box">
+            <div class="hex-head">
+              <span>Sealed ADMC Sync Envelope (ADME v1 hex preview)</span>
+              <span id="p4-env-len" class="mono">0 B</span>
+            </div>
+            <pre id="p4-hex-preview" class="hex-pre">--</pre>
+          </div>
+        </div>
+
+        <div id="seal-off-note" class="info-callout">
+          Seal is currently <strong>OFF</strong>. Zero bytes of <code>profile_seal.wasm</code> have been fetched or compiled.
+        </div>
+      </section>
+
+      <!-- Panel 5: Live Wasm Footprint & Latency Scorecard vs sql.js -->
+      <section class="card" aria-labelledby="p5-heading">
+        <div class="card-head">
+          <div>
+            <span class="panel-tag">Panel 5</span>
+            <h2 id="p5-heading">Wasm Footprint &amp; Device Latency Scorecard</h2>
+          </div>
+          <button type="button" id="btn-run-bench" class="btn btn-accent">Run Live Bench</button>
+        </div>
+        <p class="card-desc">Verified <code>gzip -9</code> Wasm32 footprints vs <code>sql.js</code> (328.5 KiB) plus live timings from this device.</p>
+
+        <h3 class="sub-heading">Wasm32 Bundle Footprint (gzip -9)</h3>
+        <div id="footprint-bars" class="bar-list" aria-live="polite"></div>
+
+        <h3 class="sub-heading">Live Measurements on This Device</h3>
+        <div id="latency-grid" class="latency-grid" aria-live="polite">
+          <div class="lat-item"><span>Boot + 1k Seed</span><strong id="m-boot" class="mono">--</strong></div>
+          <div class="lat-item"><span>BM25 Prefix Search</span><strong id="m-bm25" class="mono">--</strong></div>
+          <div class="lat-item"><span>HNSW Vector ANN</span><strong id="m-vec" class="mono">--</strong></div>
+          <div class="lat-item"><span>Hybrid RRF Search</span><strong id="m-rrf" class="mono">--</strong></div>
+          <div class="lat-item"><span>Merkle Sync (ADMC)</span><strong id="m-sync" class="mono">--</strong></div>
+          <div class="lat-item"><span>ADME v1 Seal/Open</span><strong id="m-seal" class="mono">Toggle Seal</strong></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="pg-footer">
+      <span>AlienDB Mobile Web ESM SDK</span>
+      <span>Zero Dependencies &bull; Strict Offline CSP &bull; Zero Host Imports</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./playground_app.mjs"></script>
+</body>
+</html>
