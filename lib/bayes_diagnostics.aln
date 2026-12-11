@@ -23,36 +23,44 @@
                (let (((x f64-vec) (narrow raw)))
                  (and (fx= (len x) n) (b/finite-vector? x) (streams? xs (fx+ i 1) k n)))))))
 
-  ;; Copies the first and last halves, dropping the middle draw when the length is odd.
-  (def- pool! ((xs (vec f64-vec)) (n i64) (draws i64) (i i64) (size i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i size) out
-      (let* ((j (fxmod i n)) (k (if (fx< j (fx/ n 2)) j (fx+ j (fx- draws n))))
-             (x (f64-vec-ref (at xs (fx/ i n)) k)))
-        (pool! xs n draws (fx+ i 1) size (f64-vec-set out i x)))))
+  ;; Copies a contiguous slice src[src-off..src-off+cnt) into out[dst-off..dst-off+cnt) (AVX2 copy).
+  (def- copy-slice! ((src f64-vec) (src-off i64) (dst-off i64) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j cnt) out
+      (copy-slice! src src-off dst-off (fx+ j 1) cnt (f64-vec-set out (fx+ dst-off j) (f64-vec-ref src (fx+ src-off j))))))
 
-  ;; Copies every draw, including an odd middle draw, because the reference tail quantiles use all draws.
-  (def- flatten! ((xs (vec f64-vec)) (n i64) (i i64) (size i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i size) out
-      (flatten! xs n (fx+ i 1) size (f64-vec-set out i (f64-vec-ref (at xs (fx/ i n)) (fxmod i n))))))
+  ;; Copies the first and last halves of each chain without per-element division, dropping any odd middle draw.
+  (def- pool! ((xs (vec f64-vec)) (n i64) (draws i64) (c i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= c k) out
+      (let* ((ch (at xs c)) (half (fxshr n 1)) (base (fx* c n))
+             ((o1 !f64-vec) (copy-slice! ch 0 base 0 half out)))
+        (pool! xs n draws (fx+ c 1) k
+          (copy-slice! ch (fx- draws half) (fx+ base half) 0 half o1)))))
 
-  ;; Counts tied observations without assigning arbitrary ordering within a tie.
-  (def- ties ((xs (list Ranked)) (x f64) (cnt i64)) -> (pair i64 (list Ranked))
-    (if (and (not (null xs)) (f64= (car (car xs)) x))
-      (ties (cdr xs) x (fx+ cnt 1)) (cons cnt xs)))
+  ;; Copies every draw across all chains without per-element division (reference tail quantiles use all draws).
+  (def- flatten! ((xs (vec f64-vec)) (n i64) (c i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= c k) out
+      (flatten! xs n (fx+ c 1) k (copy-slice! (at xs c) 0 (fx* c n) 0 n out))))
 
-  ;; Scatters the same normal score to each member of a tie run.
-  (def- tie-write! ((xs (list Ranked)) (cnt i64) (z f64) (out !f64-vec)) -> !f64-vec
-    (if (fx= cnt 0) out
-      (tie-write! (cdr xs) (fx- cnt 1) z (f64-vec-set out (cdr (car xs)) z))))
+  ;; Scans forward to the exclusive end of the tie run starting at j in sorted i32-vec ord.
+  (def- tie-end-idx ((x f64-vec) (ord i32-vec) (v f64) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (f64= (f64-vec-ref x (i32-vec-ref ord j)) v))
+      (tie-end-idx x ord v (fx+ j 1) n) j))
 
-  ;; Rank-normalizes pooled draws using average ties and Blom's offset.
-  (def- normal-scores! ((xs (list Ranked)) (rank i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (null xs) out
-      (let* ((run (ties xs (car (car xs)) 0)) (cnt (car run))
-             (mid (f64+ (f64 rank) (f64* 0.5 (f64 (fx- cnt 1)))))
+  ;; Scatters score z to every original index in sorted range [j, end).
+  (def- tie-write-idx! ((ord i32-vec) (j i64) (end i64) (z f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j end) out
+      (tie-write-idx! ord (fx+ j 1) end z (f64-vec-set out (i32-vec-ref ord j) z))))
+
+  ;; Rank-normalizes pooled draws over zero-cons sorted i32-vec ord using average ties and Blom's offset.
+  (def- normal-scores-idx! ((x f64-vec) (ord i32-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j n) out
+      (let* ((v (f64-vec-ref x (i32-vec-ref ord j)))
+             (end (tie-end-idx x ord v (fx+ j 1) n))
+             (cnt (fx- end j))
+             (mid (f64+ (f64 (fx+ j 1)) (f64* 0.5 (f64 (fx- cnt 1)))))
              (p (f64/ (f64- mid 0.375) (f64+ (f64 n) 0.25)))
              (z (r/result-unwrap-or (dist/normal-ppf p) 0.0)))
-        (normal-scores! (cdr run) (fx+ rank cnt) n (tie-write! xs cnt z out)))))
+        (normal-scores-idx! x ord end n (tie-write-idx! ord j end z out)))))
 
   ;; Creates a chain row, either copied scores or the indicator of a pooled quantile.
   (def- row! ((x f64-vec) (off i64) (n i64) (j i64) (indicator bool) (cut f64) (out !f64-vec)) -> f64-vec
@@ -70,19 +78,15 @@
   (def- ess ((x f64-vec) (n i64) (k i64) (indicator bool) (cut f64) (l p/ProbLimits)) -> (r/Result f64 str)
     (base/ess (rows! x n 0 k indicator cut (vec-make k (f64-vec-make 0 0.0))) l))
 
-  ;; Finds a known valid element of the pooled stable rank ordering.
-  (def- ranked-at ((xs (list Ranked)) (i i64)) -> f64
-    (if (fx= i 0) (car (car xs)) (ranked-at (cdr xs) (fx- i 1))))
-
-  ;; Interpolates the empirical quantile while avoiding subtraction overflow for opposite extremes.
-  (def- cut ((xs (list Ranked)) (n i64) (pct i64)) -> f64
+  ;; Interpolates the empirical quantile in O(1) directly from sorted i32-vec ord, avoiding subtraction overflow.
+  (def- cut-idx ((x f64-vec) (ord i32-vec) (n i64) (pct i64)) -> f64
     (let* ((k (fx* (fx- n 1) pct))
            (i (fx/ k 100))
            (rem (fxmod k 100))
-           (a (ranked-at xs i)))
+           (a (f64-vec-ref x (i32-vec-ref ord i))))
       (if (fx= rem 0)
         a
-        (let* ((z (ranked-at xs (fx+ i 1)))
+        (let* ((z (f64-vec-ref x (i32-vec-ref ord (fx+ i 1))))
                (w (f64/ (f64 rem) 100.0)))
           (cond
             ((and (b/ge? a 0.0) (b/ge? z 0.0)) (f64+ a (f64* w (f64- z a))))
@@ -94,7 +98,7 @@
   (def- tail ((x f64-vec) (n i64) (k i64) (q f64) (lo f64) (hi f64) (l p/ProbLimits)) -> (r/Result f64 str)
     (if (or (b/le? hi q) (not (b/le? lo q))) (r/Ok (f64 (fx* k n))) (ess x n k t q l)))
 
-  ;; Uses the empirical 5% and 95% indicator chains for the two tail time scales.
+  ;; Uses the empirical 5% and 95% indicator chains for the two tail time scales (zero-cons i32-vec ranking).
   (def- diagnostics ((xs (vec f64-vec)) (draws i64) (k i64) (l b/BayesLimits)) -> (r/Result BayesDiagnostics str)
     (let* ((n (fx* 2 (fx/ draws 2))) (size (fx* k n))
            (lim (p/make-ProbLimits (b/cell-cap l) 1 (b/work-cap l))))
@@ -102,17 +106,21 @@
         ((r/Err msg) (r/Err msg))
         ((r/Ok rh)
          (if (not (b/finite? rh)) (r/Err "bayes: split chains have no within-chain variance")
-           (let* ((x (pool! xs n draws 0 size (f64-vec-make size 0.0))) (sorted (sample/sorted-sample x))
-                  (z (normal-scores! sorted 1 size (f64-vec-make size 0.0))) (total (fx* k draws))
-                  (all (if (fx= n draws) sorted (sample/sorted-sample (flatten! xs draws 0 total (f64-vec-make total 0.0)))))
-                  (low (ranked-at sorted 0)) (high (ranked-at sorted (fx- size 1))))
+           (let* ((x (pool! xs n draws 0 k (f64-vec-make size 0.0)))
+                  (ord (sample/sort-indices x))
+                  (z (normal-scores-idx! x ord 0 size (f64-vec-make size 0.0)))
+                  (total (fx* k draws))
+                  (all-x (if (fx= n draws) x (flatten! xs draws 0 k (f64-vec-make total 0.0))))
+                  (all-ord (if (fx= n draws) ord (sample/sort-indices all-x)))
+                  (low (f64-vec-ref x (i32-vec-ref ord 0)))
+                  (high (f64-vec-ref x (i32-vec-ref ord (fx- size 1)))))
              (match (ess z n k nil 0.0 lim)
                ((r/Err msg) (r/Err msg))
                ((r/Ok bulk)
-                (match (tail x n k (cut all total 5) low high lim)
+                (match (tail x n k (cut-idx all-x all-ord total 5) low high lim)
                   ((r/Err msg) (r/Err msg))
                   ((r/Ok lo)
-                   (match (tail x n k (cut all total 95) low high lim)
+                   (match (tail x n k (cut-idx all-x all-ord total 95) low high lim)
                      ((r/Err msg) (r/Err msg))
                      ((r/Ok hi)
                       (let (((out BayesDiagnostics) (vec rh bulk (if (f64< lo hi) lo hi))))

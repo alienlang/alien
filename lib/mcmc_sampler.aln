@@ -136,43 +136,37 @@
       (let* ((good (not (f64< ratio 0.0))) (yes (or good (f64< (m/log (unit seed)) ratio))))
         (make-Move (if yes next cur) (if good 0.0 ratio) yes nil))))
 
-  ;; In-place momentum leapfrog integrator: fuses kick + finiteness check and reuses momentum v.
-  (def- leapfrog-kick! ((target Target) (cur Point) (next Point) (g f64-vec) (keps f64) (eps f64)
-                        (ke0 f64) (i i64) (n i64) (left i64) (rnd rng/PropRng) (v !f64-vec)) -> Move
-    (cond
-      ((fx< i n)
-       (let ((nv (f64+ (f64-vec-ref v i) (f64* keps (f64-vec-ref g i)))))
-         (if (fin-p nv)
-           (leapfrog-kick! target cur next g keps eps ke0 (fx+ i 1) n left rnd (f64-vec-set v i nv))
-           (make-Move cur (p/log-zero) nil t))))
-      ((fx= left 1)
-       (let ((lp (f64- (point-logp next) (point-logp cur)))
-             (ke (f64- ke0 (kinetic v 0 n 0.0))))
-         (accept cur next (f64+ lp ke) rnd)))
-      (t
-       (leapfrog-drift! target cur next (point-q next) eps ke0 0 n (fx- left 1) rnd v (f64-vec-make n 0.0)))))
+  ;; Tight 5-param momentum kick v[i] += keps * g[i] (zero TLS spills; stores non-finite nv at lane 0 as divergence tag).
+  (def- kick-loop! ((v !f64-vec) (g f64-vec) (keps f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((nv (f64+ (f64-vec-ref v i) (f64* keps (f64-vec-ref g i)))))
+        (if (fin-p nv) (kick-loop! (f64-vec-set v i nv) g keps (fx+ i 1) n) (f64-vec-set v 0 nv)))))
 
-  ;; Evaluates target at immutable drifted position q while preserving unique momentum buffer v. A nonfinite gradient
-  ;; lane needs no scan here: the kick that follows adds keps (finite, positive) times it to a finite momentum lane, so
-  ;; that lane turns nonfinite and the kick returns the same divergent move.
-  (def- leapfrog-eval! ((target Target) (cur Point) (eps f64) (ke0 f64) (n i64) (left i64)
-                        (rnd rng/PropRng) (v !f64-vec) (q f64-vec)) -> Move
-    (let ((ev (funcall target q)))
-      (if (and (fin-p (car ev)) (fx= n (f64-vec-len (cdr ev))))
-        (let* ((next (make-Point q (car ev) (cdr ev)))
-               (keps (if (fx= left 1) (f64* 0.5 eps) eps)))
-          (leapfrog-kick! target cur next (cdr ev) keps eps ke0 0 n left rnd v))
-        (make-Move cur (p/log-zero) nil t))))
-
-  ;; Drifts position q = x + eps*v while keeping momentum buffer v unique across all leapfrog steps.
-  (def- leapfrog-drift! ((target Target) (cur Point) (x Point) (xq f64-vec) (eps f64) (ke0 f64)
-                         (i i64) (n i64) (left i64) (rnd rng/PropRng) (v !f64-vec) (q !f64-vec)) -> Move
-    (if (fx< i n)
+  ;; Tight 6-param position drift q[i] = xq[i] + eps * v[i] (zero TLS spills; stores non-finite nq at lane 0 as divergence tag).
+  (def- drift-loop! ((xq f64-vec) (v &f64-vec) (eps f64) (i i64) (n i64) (q !f64-vec)) -> !f64-vec
+    (if (fx>= i n) q
       (let ((nq (f64+ (f64-vec-ref xq i) (f64* eps (f64-vec-ref v i)))))
-        (if (fin-p nq)
-          (leapfrog-drift! target cur x xq eps ke0 (fx+ i 1) n left rnd v (f64-vec-set q i nq))
-          (make-Move cur (p/log-zero) nil t)))
-      (leapfrog-eval! target cur eps ke0 n left rnd v q)))
+        (if (fin-p nq) (drift-loop! xq v eps (fx+ i 1) n (f64-vec-set q i nq)) (f64-vec-set q 0 nq)))))
+
+  ;; Runs remaining leapfrog drift-eval-kick steps using tight 5/6-param loops (zero TLS spills) reusing v in place.
+  (def- leapfrog-run! ((target Target) (cur Point) (xq f64-vec) (eps f64) (ke0 f64)
+                       (n i64) (left i64) (rnd rng/PropRng) (v !f64-vec)) -> Move
+    (let ((q (drift-loop! xq v eps 0 n (f64-vec-make n 0.0))))
+      (if (not (fin-p (f64-vec-ref q 0)))
+        (make-Move cur (p/log-zero) nil t)
+        (let ((ev (funcall target q)))
+          (if (not (and (fin-p (car ev)) (fx= n (f64-vec-len (cdr ev)))))
+            (make-Move cur (p/log-zero) nil t)
+            (let* ((next (make-Point q (car ev) (cdr ev)))
+                   (keps (if (fx= left 1) (f64* 0.5 eps) eps))
+                   ((v1 !f64-vec) (kick-loop! v (cdr ev) keps 0 n)))
+              (cond
+                ((not (fin-p (f64-vec-ref v1 0))) (make-Move cur (p/log-zero) nil t))
+                ((fx= left 1)
+                 (let ((lp (f64- (point-logp next) (point-logp cur)))
+                       (ke (f64- ke0 (kinetic v1 0 n 0.0))))
+                   (accept cur next (f64+ lp ke) rnd)))
+                (t (leapfrog-run! target cur q eps ke0 n (fx- left 1) rnd v1)))))))))
 
   ;; Fills v with the momentum normals from the raw stream halves (h, l): lane i is the Box-Muller cosine of the
   ;; uniforms of the states 2i+1 and 2i+2 steps ahead, exactly the draws the transition consumes.
@@ -183,11 +177,6 @@
           (let ((radius (f64sqrt (f64* -2.0 (m/log (sm-unit sh sl))))) (angle (f64* 6.283185307179586 (sm-unit th tl))))
             (normals! th tl (fx+ i 1) n (f64-vec-set v i (f64* radius (m/cos angle)))))))))
 
-  ;; Applies the initial half-kick v_i = z_i + heps * grad_i in place.
-  (def- half-kick! ((grad f64-vec) (heps f64) (i i64) (n i64) (v !f64-vec)) -> !f64-vec
-    (if (fx>= i n) v
-      (half-kick! grad heps (fx+ i 1) n (f64-vec-set v i (f64+ (f64-vec-ref v i) (f64* heps (f64-vec-ref grad i)))))))
-
   ;; Binds (nh, nl) to the state k golden-gamma steps after (h, l) for 0 <= k < 2^32: k * gamma modulo 2^64 is the
   ;; 32-bit product (0:k) * gamma, so the state equals k successive rng/rng-next calls.
   (defmacro sm-skip (h l k nh nl &rest body)
@@ -195,16 +184,15 @@
             (lo# (fx+ ,l gl#)) (,nh (fxand (fx+ (fx+ ,h gh#) (fxshr lo# 32)) 4294967295)) (,nl (fxand lo# 4294967295)))
        ,@body))
 
-  ;; Refreshes momentum, integrates in place, and applies a Hamiltonian Metropolis correction. The normals, their
-  ;; kinetic energy (the same lane-order sum), the half-kick and its finiteness are separate tight passes, and the
-  ;; stream resumes 2n steps on, so the draws, energies and the exact 2*n+1 RNG consumption are unchanged even when a
-  ;; half-kick coordinate diverges.
+  ;; Refreshes momentum, integrates in place via tight 5/6-param loops, and applies a Hamiltonian Metropolis correction.
   (def- hmc-move ((target Target) (cur Point) (eps f64) (n i64) (leaps i64) (seed rng/PropRng)) -> (pair Move rng/PropRng)
-    (let* ((h0 (rng/proprng-hi seed)) (l0 (rng/proprng-lo seed)) ((z !f64-vec) (normals! h0 l0 0 n (f64-vec-make n 0.0)))
-           (ke0 (kinetic z 0 n 0.0)) ((v !f64-vec) (half-kick! (point-grad cur) (f64* 0.5 eps) 0 n z)))
+    (let* ((h0 (rng/proprng-hi seed)) (l0 (rng/proprng-lo seed))
+           ((z !f64-vec) (normals! h0 l0 0 n (f64-vec-make n 0.0)))
+           (ke0 (kinetic z 0 n 0.0))
+           ((v1 !f64-vec) (kick-loop! z (point-grad cur) (f64* 0.5 eps) 0 n)))
       (sm-skip h0 l0 (fx* 2 n) h l
-        (cons (if (all-finite? v 0 n)
-                (leapfrog-drift! target cur cur (point-q cur) eps ke0 0 n leaps (rng/make-proprng h l) v (f64-vec-make n 0.0))
+        (cons (if (fin-p (f64-vec-ref v1 0))
+                (leapfrog-run! target cur (point-q cur) eps ke0 n leaps (rng/make-proprng h l) v1)
                 (make-Move cur (p/log-zero) nil t))
           (next-state h l)))))
 

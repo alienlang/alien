@@ -45,20 +45,19 @@
   ;; Second-order section containers
   ;; ---------------------------------------------------------------------------
 
+  ;; Divides the 6 lanes of one section at offset o by a0 into dst (lane 3 becomes 1.0).
+  (def- norm-sec-lanes ((c f64-vec) (dst !f64-vec) (o i64) (k i64) (a0 f64)) -> !f64-vec
+    (if (fx>= k 6)
+      dst
+      (let ((idx (fx+ o k)))
+        (norm-sec-lanes c (f64-vec-set dst idx (if (fx= k 3) 1.0 (f64/ (f64-vec-ref c idx) a0))) o (fx+ k 1) a0))))
+
   ;; Divides section s of c (6 lanes per section) by its a0 into dst.
   (def- normalize-sections ((c f64-vec) (dst !f64-vec) (s i64) (n i64)) -> !f64-vec
     (if (fx>= s n)
       dst
       (let* ((o (fx* s 6)) (a0 (f64-vec-ref c (fx+ o 3))))
-        (normalize-sections c
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-            o (f64/ (f64-vec-ref c o) a0))
-            (fx+ o 1) (f64/ (f64-vec-ref c (fx+ o 1)) a0))
-            (fx+ o 2) (f64/ (f64-vec-ref c (fx+ o 2)) a0))
-            (fx+ o 3) 1.0)
-            (fx+ o 4) (f64/ (f64-vec-ref c (fx+ o 4)) a0))
-            (fx+ o 5) (f64/ (f64-vec-ref c (fx+ o 5)) a0))
-          (fx+ s 1) n))))
+        (normalize-sections c (norm-sec-lanes c dst o 0 a0) (fx+ s 1) n))))
 
   ;; t iff some section of c has a zero a0.
   (def- zero-a0-p ((c f64-vec) (s i64) (n i64)) -> bool
@@ -119,34 +118,37 @@
         ((not (and (dc/dsp-finite-p gain-db) (not (f64> (dc/dsp-fabs gain-db) 200.0)))) "dsp: gain must be within +-200 dB")
         (t ""))))
 
+  ;; Packs six biquad coefficients into a fresh f64-vec without building an intermediate cons list.
+  (def- vec6 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0) 0 a) 1 b) 2 c) 3 d) 4 e) 5 f))
+
   ;; Six raw cookbook coefficients [b0 b1 b2 a0 a1 a2] for the shelving responses.
   (def- shelf-raw ((low-p bool) (a f64) (cw f64) (alpha f64)) -> f64-vec
     (let* ((sa (f64* 2.0 (f64* (f64sqrt a) alpha)))
            (ap (f64+ a 1.0)) (am (f64- a 1.0))
            (sg (if low-p 1.0 -1.0))
            (pm (f64* am cw)) (pp (f64* ap cw)))
-      (f64-vec-from-list
-        (list (f64* a (f64+ (f64- ap (f64* sg pm)) sa))
-              (f64* (f64* sg (f64* 2.0 a)) (f64- am (f64* sg pp)))
-              (f64* a (f64- (f64- ap (f64* sg pm)) sa))
-              (f64+ (f64+ ap (f64* sg pm)) sa)
-              (f64* (f64* sg -2.0) (f64+ am (f64* sg pp)))
-              (f64- (f64+ ap (f64* sg pm)) sa)))))
+      (vec6 (f64* a (f64+ (f64- ap (f64* sg pm)) sa))
+            (f64* (f64* sg (f64* 2.0 a)) (f64- am (f64* sg pp)))
+            (f64* a (f64- (f64- ap (f64* sg pm)) sa))
+            (f64+ (f64+ ap (f64* sg pm)) sa)
+            (f64* (f64* sg -2.0) (f64+ am (f64* sg pp)))
+            (f64- (f64+ ap (f64* sg pm)) sa))))
 
   ;; Six raw cookbook coefficients for every non-shelving response.
   (def- biquad-raw ((kind sym) (a f64) (cw f64) (alpha f64)) -> f64-vec
     (let ((a0 (f64+ 1.0 alpha)) (a1 (f64* -2.0 cw)) (a2 (f64- 1.0 alpha)))
       (cond
         ((eq kind 'lowpass)
-         (let ((h (f64* 0.5 (f64- 1.0 cw)))) (f64-vec-from-list (list h (f64- 1.0 cw) h a0 a1 a2))))
+         (let ((h (f64* 0.5 (f64- 1.0 cw)))) (vec6 h (f64- 1.0 cw) h a0 a1 a2)))
         ((eq kind 'highpass)
-         (let ((h (f64* 0.5 (f64+ 1.0 cw)))) (f64-vec-from-list (list h (f64- 0.0 (f64+ 1.0 cw)) h a0 a1 a2))))
-        ((eq kind 'bandpass) (f64-vec-from-list (list alpha 0.0 (f64- 0.0 alpha) a0 a1 a2)))
-        ((eq kind 'notch) (f64-vec-from-list (list 1.0 a1 1.0 a0 a1 a2)))
-        ((eq kind 'allpass) (f64-vec-from-list (list a2 a1 a0 a0 a1 a2)))
+         (let ((h (f64* 0.5 (f64+ 1.0 cw)))) (vec6 h (f64- 0.0 (f64+ 1.0 cw)) h a0 a1 a2)))
+        ((eq kind 'bandpass) (vec6 alpha 0.0 (f64- 0.0 alpha) a0 a1 a2))
+        ((eq kind 'notch) (vec6 1.0 a1 1.0 a0 a1 a2))
+        ((eq kind 'allpass) (vec6 a2 a1 a0 a0 a1 a2))
         ((eq kind 'peaking)
-         (f64-vec-from-list (list (f64+ 1.0 (f64* alpha a)) a1 (f64- 1.0 (f64* alpha a))
-                                  (f64+ 1.0 (f64/ alpha a)) a1 (f64- 1.0 (f64/ alpha a)))))
+         (vec6 (f64+ 1.0 (f64* alpha a)) a1 (f64- 1.0 (f64* alpha a))
+               (f64+ 1.0 (f64/ alpha a)) a1 (f64- 1.0 (f64/ alpha a))))
         ((eq kind 'lowshelf) (shelf-raw t a cw alpha))
         (t (shelf-raw nil a cw alpha)))))
 
@@ -797,51 +799,77 @@
       ((fx< k nt) (fir-dot4 x h j (fx+ k 1) nt4 nt (f64+ s0 (f64* (f64-vec-ref h k) (f64-vec-ref x (fx- j k)))) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
 
-  ;; y[j] = sum over valid taps of h[k] x[j - k] for j in [j0, n): the edge outputs (j < nt - 1) and a lone last
-  ;; output take fir-dot4, every other pair of interior outputs one fir-dot4x2 pass (bit-identical to fir-dot4).
+  ;; y[j] = sum over valid taps of h[k] x[j - k] for j in [j0, n) (used for edges, short inputs and tile tail).
   (def- fir-loop ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (n i64) (nt i64)) -> !f64-vec
+    (if (fx>= j n)
+      y
+      (let ((kk (if (fx< j (fx- nt 1)) (fx+ j 1) nt)))
+        (fir-loop x h (f64-vec-set y j (fir-dot4 x h j 0 (fx- kk (fxand kk 3)) kk 0.0 0.0 0.0 0.0)) (fx+ j 1) n nt))))
+
+  ;; Adds one tap h0 * x[off + i] into tile accumulator b[i] (single-latch AVX2, bit-identical IEEE order).
+  (def- fir-tile-tap1 ((b !f64-vec) (x f64-vec) (off i64) (h0 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      b
+      (fir-tile-tap1 (f64-vec-set b i (f64+ (f64-vec-ref b i) (f64* h0 (f64-vec-ref x (fx+ off i)))))
+                     x off h0 (fx+ i 1) n)))
+
+  ;; Fuses four taps (k, k+4, k+8, k+12) of one fir-dot4 accumulator chain in exact left-to-right order (256-bit AVX2).
+  ;; base = j0 - k - 12 so the four sample loads are at positive offsets +12, +8, +4, +0 from base + i.
+  (def- fir-tile-tap4 ((b !f64-vec) (x f64-vec) (base i64) (h0 f64) (h1 f64) (h2 f64) (h3 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      b
+      (let* ((p (fx+ base i))
+             (s0 (f64+ (f64-vec-ref b i) (f64* h0 (f64-vec-ref x (fx+ p 12)))))
+             (s1 (f64+ s0 (f64* h1 (f64-vec-ref x (fx+ p 8)))))
+             (s2 (f64+ s1 (f64* h2 (f64-vec-ref x (fx+ p 4)))))
+             (s3 (f64+ s2 (f64* h3 (f64-vec-ref x p)))))
+        (fir-tile-tap4 (f64-vec-set b i s3) x base h0 h1 h2 h3 (fx+ i 1) n))))
+
+  ;; Accumulates taps k, k+4, .. < lim into one tile buffer b (four taps per pass, then single taps).
+  (def- fir-tile-chain ((b !f64-vec) (x f64-vec) (h f64-vec) (j0 i64) (k i64) (lim i64) (blen i64)) -> !f64-vec
     (cond
-      ((fx>= j n) y)
-      ((or (fx< j (fx- nt 1)) (fx>= (fx+ j 1) n))
-       (let* ((kk (if (fx< j (fx- nt 1)) (fx+ j 1) nt)))
-         (fir-loop x h (f64-vec-set y j (fir-dot4 x h j 0 (fx- kk (fxand kk 3)) kk 0.0 0.0 0.0 0.0)) (fx+ j 1) n nt)))
-      (t (fir-loop x h (fir-dot4x2 x h y j 0 (fx- (fx- nt (fxand nt 3)) 3) nt 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
-                   (fx+ j 2) n nt))))
+      ((fx<= (fx+ k 16) lim)
+       (fir-tile-chain (fir-tile-tap4 b x (fx- (fx- j0 k) 12) (f64-vec-ref h k) (f64-vec-ref h (fx+ k 4))
+                                      (f64-vec-ref h (fx+ k 8)) (f64-vec-ref h (fx+ k 12)) 0 blen)
+                       x h j0 (fx+ k 16) lim blen))
+      ((fx< k lim)
+       (fir-tile-chain (fir-tile-tap1 b x (fx- j0 k) (f64-vec-ref h k) 0 blen) x h j0 (fx+ k 4) lim blen))
+      (t b)))
 
-  ;; Interior outputs j and j + 1 (all nt taps valid) in one pass over taps [k, nt4 + 3) in steps of four: s0..s3
-  ;; and t0..t3 receive exactly the products of fir-dot4 for j and j + 1 in the same order, each tap and sample load
-  ;; feeds both outputs, and every product's first operand is on its last use (no register copies). The bound nt4m3
-  ;; (nt4 - 3) lets the loop optimizer prove k + 3 < len h; fir-rem2 adds the remaining taps and stores both outputs.
-  (def- fir-dot4x2 ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (k i64) (nt4m3 i64) (nt i64)
-                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !f64-vec
-    (if (fx< k nt4m3)
-      (let* ((jk (fx- j k))
-             (h0 (f64-vec-ref h k))
-             (u0 (f64+ t0 (f64* (f64-vec-ref x (fx+ jk 1)) h0)))
-             (x0 (f64-vec-ref x jk))
-             (r0 (f64+ s0 (f64* h0 x0)))
-             (h1 (f64-vec-ref h (fx+ k 1)))
-             (u1 (f64+ t1 (f64* x0 h1)))
-             (x1 (f64-vec-ref x (fx- jk 1)))
-             (r1 (f64+ s1 (f64* h1 x1)))
-             (h2 (f64-vec-ref h (fx+ k 2)))
-             (u2 (f64+ t2 (f64* x1 h2)))
-             (x2 (f64-vec-ref x (fx- jk 2)))
-             (r2 (f64+ s2 (f64* h2 x2)))
-             (h3 (f64-vec-ref h (fx+ k 3)))
-             (u3 (f64+ t3 (f64* x2 h3)))
-             (r3 (f64+ s3 (f64* h3 (f64-vec-ref x (fx- jk 3))))))
-        (fir-dot4x2 x h y j (fx+ k 4) nt4m3 nt r0 r1 r2 r3 u0 u1 u2 u3))
-      (fir-rem2 x h y j k nt s0 s1 (f64+ s2 s3) t0 t1 (f64+ t2 t3))))
+  ;; Folds remaining taps [k, nt) into accumulator b0 in ascending tap order (matches fir-dot4 remainder).
+  (def- fir-tile-rem ((b0 !f64-vec) (x f64-vec) (h f64-vec) (j0 i64) (k i64) (nt i64) (blen i64)) -> !f64-vec
+    (if (fx>= k nt)
+      b0
+      (fir-tile-rem (fir-tile-tap1 b0 x (fx- j0 k) (f64-vec-ref h k) 0 blen) x h j0 (fx+ k 1) nt blen)))
 
-  ;; Remainder taps [k, nt) of fir-dot4x2 into s0 and t0, then y[j] = (s0 + s1) + s23 and y[j + 1] = (t0 + t1) + t23.
-  (def- fir-rem2 ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (k i64) (nt i64) (s0 f64) (s1 f64) (s23 f64)
-                  (t0 f64) (t1 f64) (t23 f64)) -> !f64-vec
-    (if (fx< k nt)
-      (let ((hk (f64-vec-ref h k)) (jk (fx- j k)))
-        (fir-rem2 x h y j (fx+ k 1) nt (f64+ s0 (f64* hk (f64-vec-ref x jk))) s1 s23
-                  (f64+ t0 (f64* hk (f64-vec-ref x (fx+ jk 1)))) t1 t23))
-      (f64-vec-set (f64-vec-set y j (f64+ (f64+ s0 s1) s23)) (fx+ j 1) (f64+ (f64+ t0 t1) t23))))
+  ;; Stores (b0[i] + b1[i]) + (b2[i] + b3[i]) into y[j0 + i] (single-latch AVX2, bit-identical to fir-dot4).
+  (def- fir-tile-store ((y !f64-vec) (j0 i64) (b0 &f64-vec) (b1 &f64-vec) (b2 &f64-vec) (b3 &f64-vec)
+                        (i i64) (blen i64)) -> !f64-vec
+    (if (fx>= i blen)
+      y
+      (let ((v (f64+ (f64+ (f64-vec-ref b0 i) (f64-vec-ref b1 i)) (f64+ (f64-vec-ref b2 i) (f64-vec-ref b3 i)))))
+        (fir-tile-store (f64-vec-set y (fx+ j0 i) v) j0 b0 b1 b2 b3 (fx+ i 1) blen))))
+
+  ;; Initializes one tile accumulator b[i] = 0.0 + h0 * x[off + i] (preserves +0.0 sign parity; 256-bit AVX2).
+  (def- fir-tile-init ((b !f64-vec) (x f64-vec) (off i64) (h0 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      b
+      (fir-tile-init (f64-vec-set b i (f64+ 0.0 (f64* h0 (f64-vec-ref x (fx+ off i))))) x off h0 (fx+ i 1) n)))
+
+  ;; Processes interior outputs [j0, n) in L1-resident tiles of blen samples reusing b0..b3, then tails via fir-loop.
+  (def- fir-tiled-loop ((x f64-vec) (h f64-vec) (y !f64-vec) (j0 i64) (n i64) (nt i64) (nt4 i64) (blen i64)
+                        (b0 !f64-vec) (b1 !f64-vec) (b2 !f64-vec) (b3 !f64-vec)) -> !f64-vec
+    (if (fx> (fx+ j0 blen) n)
+      (fir-loop x h y j0 n nt)
+      (let* (((a0 !f64-vec) (fir-tile-rem (fir-tile-chain (fir-tile-init b0 x j0 (f64-vec-ref h 0) 0 blen)
+                                                          x h j0 4 nt4 blen) x h j0 nt4 nt blen))
+             ((a1 !f64-vec) (fir-tile-chain (fir-tile-init b1 x (fx- j0 1) (f64-vec-ref h 1) 0 blen)
+                                            x h j0 5 nt4 blen))
+             ((a2 !f64-vec) (fir-tile-chain (fir-tile-init b2 x (fx- j0 2) (f64-vec-ref h 2) 0 blen)
+                                            x h j0 6 nt4 blen))
+             ((a3 !f64-vec) (fir-tile-chain (fir-tile-init b3 x (fx- j0 3) (f64-vec-ref h 3) 0 blen)
+                                            x h j0 7 nt4 blen)))
+        (fir-tiled-loop x h (fir-tile-store y j0 a0 a1 a2 a3 0 blen) (fx+ j0 blen) n nt nt4 blen a0 a1 a2 a3))))
 
   ;; Causal FIR filtering of x by taps h from zero state (output length = len x) under lim.
   (def dsp-fir-filter-lim ((h f64-vec) (x f64-vec) (lim dc/DspLimits)) -> (res/Result f64-vec str)
@@ -851,8 +879,13 @@
         ((not (dc/dsp-all-finite-p h)) (err-v "dsp: taps must be finite"))
         ((fx> (len ex) 0) (err-v ex))
         ((fx> (len (dc/dsp-check-work nt (f64-vec-len x) lim)) 0) (err-v "dsp: work exceeds limit"))
-        (t (let ((n (f64-vec-len x)))
-             (finite-or-err (fir-loop x h (f64-vec-make n 0.0) 0 n nt)))))))
+        (t (let ((n (f64-vec-len x)) (edge (fx- nt 1)))
+             (if (and (fx>= nt 8) (fx>= (fx- n edge) 1024))
+               (let (((y0 !f64-vec) (fir-loop x h (f64-vec-make n 0.0) 0 edge nt)))
+                 (finite-or-err (fir-tiled-loop x h y0 edge n nt (fx- nt (fxand nt 3)) 1024
+                                                (f64-vec-make 1024 0.0) (f64-vec-make 1024 0.0)
+                                                (f64-vec-make 1024 0.0) (f64-vec-make 1024 0.0))))
+               (finite-or-err (fir-loop x h (f64-vec-make n 0.0) 0 n nt))))))))
 
   ;; Causal FIR filtering under the default limits.
   (def dsp-fir-filter ((h f64-vec) (x f64-vec)) -> (res/Result f64-vec str)
