@@ -230,20 +230,24 @@ AMD EPYC Genoa x86-64, Linux, one pinned core (`taskset -c 163`), seven interlea
 
 ### Additional Head-to-Head Measurements (AES-256-GCM-SIV and FIPS 205 SLH-DSA)
 
-Measured on the same host and pinned core (`taskset -c 140`, AMD EPYC Genoa x86-64) against OpenSSL 3.5.9 with SHA-256 bit-exact output parity:
+Measured on the same host and pinned core (AMD EPYC Genoa x86-64, 5 interleaved rounds on `taskset -c 163` for SLH-DSA, `taskset -c 140` for AES-256-GCM-SIV) against OpenSSL 3.5.9 (reusing `EVP_PKEY_CTX` across iterations) with SHA-256 bit-exact output parity:
 
 - **`AES-256-GCM-SIV` (16 KiB, RFC 8452):**
   - **Alien -O2:** 7,743 MB/s (16-block ZMM VAES + VPCLMULQDQ Montgomery POLYVAL leaf `rt_aead_aes256_gcm_siv_hw`)
   - **OpenSSL 3.5.9:** 342 MB/s
   - **Alien/OpenSSL:** **22.6x faster**
-- **`SLH-DSA-SHAKE-128f` (FIPS 205, pure `--caps none` Alien + 4-lane AVX2 Keccak):**
-  - **Keygen:** Alien `666 ops/s` vs OpenSSL `513 ops/s` (**1.30x faster**)
-  - **Sign:** Alien `25.7 ops/s` vs OpenSSL `22.8 ops/s` (**1.13x faster**)
-  - **Verify:** Alien `286 ops/s` vs OpenSSL `359 ops/s` (`0.79x`)
-- **`SLH-DSA-SHA2-128f` (FIPS 205, pure `--caps none` Alien):**
-  - **Keygen:** Alien `1,204 ops/s` vs OpenSSL `1,427 ops/s` (`0.84x`)
-  - **Sign:** Alien `45.6 ops/s` vs OpenSSL `61.8 ops/s` (`0.74x`)
-  - **Verify:** Alien `856 ops/s` vs OpenSSL `1,082 ops/s` (`0.79x`)
+- **`SLH-DSA-SHA2-128f` (FIPS 205, pure `--caps none` Alien + SHA-256 midstate `bytes-sha256-from-midstate`):**
+  - **Keygen:** Alien `2,674 ops/s` vs OpenSSL `1,416 ops/s` (**1.89x faster**)
+  - **Sign:** Alien `100.6 ops/s` vs OpenSSL `60.3 ops/s` (**1.67x faster**)
+  - **Verify:** Alien `1,793 ops/s` vs OpenSSL `968 ops/s` (**1.85x faster**)
+- **`SLH-DSA-SHAKE-128f` (FIPS 205, pure `--caps none` Alien + 4-lane AVX2 Keccak, 4-lane FORS verify & bucket-sorted WOTS+ verify):**
+  - **Keygen:** Alien `677 ops/s` vs OpenSSL `489 ops/s` (**1.38x faster**)
+  - **Sign:** Alien `25.6 ops/s` vs OpenSSL `20.9 ops/s` (**1.22x faster**)
+  - **Verify:** Alien `433 ops/s` vs OpenSSL `343 ops/s` (**1.26x faster**)
+- **`SLH-DSA-SHA2-256f` (FIPS 205, pure `--caps none` Alien + SHA-256 midstate):**
+  - **Keygen:** Alien `661 ops/s` vs OpenSSL `362 ops/s` (**1.83x faster**)
+  - **Sign:** Alien `21.8 ops/s` vs OpenSSL `16.2 ops/s` (**1.35x faster**)
+  - **Verify:** Alien `919 ops/s` vs OpenSSL `613 ops/s` (**1.50x faster**)
 
 ### SIMD PQC, scalar Keccak and pre-expanded keys: before vs after
 

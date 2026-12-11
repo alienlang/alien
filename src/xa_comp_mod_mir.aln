@@ -1271,7 +1271,9 @@
       (not (null (xa-sb-has-p "rt_sha256_raw" rt-names)))
       (not (null (xa-sb-has-p "rt_hmac_sha256_raw" rt-names)))
       (not (null (xa-sb-has-p "rt_w1d_hmac_sha256_init_raw" rt-names)))
-      (not (null (xa-sb-has-p "rt_w1d_hmac_sha256_mac_raw" rt-names)))))
+      (not (null (xa-sb-has-p "rt_w1d_hmac_sha256_mac_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_sha256_midstate_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_sha256_from_mid_raw" rt-names)))))
 
 ;; Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 (def xa-air-m4b-rt-data-scalars (acc)

@@ -50,6 +50,29 @@
          (want (sha256 (cat (pad kh 92 0 (strbuf-new 64)) inner))))
     (check "HMAC compression parity" want (hmac-sha256 key msg))))
 
+;; Verify bytes-sha256-midstate and bytes-sha256-from-midstate against one-shot sha256 across fast/multi-block/trunc boundaries.
+(def- midstate-check-one ((blk str) (hdr str) (msg str) (olen i64) (label str)) -> bool
+  (let* ((st (bytes-sha256-midstate blk))
+         (got (bytes-sha256-from-midstate st hdr msg (len blk) olen))
+         (want (sub (sha256 (cat blk (cat hdr msg))) 0 olen)))
+    (check label want got)))
+
+;; Sweep 1-block and 2-block prefixes, <56 / ==56 / ==64 / multi-block tails, and output lengths 1..32.
+(def- midstate-check ((input str)) -> bool
+  (let ((b64 (sub input 0 64))
+        (b128 (sub input 0 128)))
+    (and (midstate-check-one b64 (sub input 64 86) (sub input 86 102) 16 "midstate 22+16 olen=16")
+         (midstate-check-one b64 (sub input 64 86) (sub input 86 118) 16 "midstate 22+32 olen=16")
+         (midstate-check-one b64 (sub input 64 86) (sub input 86 120) 24 "midstate 22+34 olen=24")
+         (midstate-check-one b64 (sub input 64 86) (sub input 86 128) 32 "midstate 22+42 olen=32")
+         (midstate-check-one b64 (sub input 64 86) (sub input 86 646) 16 "midstate 22+560 olen=16")
+         (midstate-check-one b64 "" "" 1 "midstate 0+0 olen=1")
+         (midstate-check-one b64 "" (sub input 64 119) 31 "midstate 0+55 olen=31")
+         (midstate-check-one b64 "" (sub input 64 120) 32 "midstate 0+56 olen=32")
+         (midstate-check-one b64 (sub input 64 128) (sub input 128 192) 32 "midstate 64+64 olen=32")
+         (midstate-check-one b128 (sub input 128 150) (sub input 150 250) 16 "midstate b128 22+100 olen=16")
+         (midstate-check-one b128 (sub input 128 228) (sub input 228 328) 32 "midstate b128 100+100 olen=32"))))
+
 ;; Anchor the sweep to standard known answers and an independently generated transcript.
 (def main () -> str
   (let* ((input (pattern (strbuf-new 65536) 0))
@@ -63,6 +86,7 @@
            (c/hex-encode (sha256 transcript)))
     (hmac-check (sub input 0 1025))
     (hmac-check input)
-    "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks"))
+    (midstate-check input)
+    "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks, 11 midstate checks"))
 
 (print (main))
