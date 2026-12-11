@@ -78,11 +78,29 @@
   ;; Zero bytes for n slab lanes.
   (def- pad-bytes ((n i64)) -> str (bytes-from-tvec (f32-vec-make (imax n 0) 0.0) 0 (imax n 0)))
 
+  ;; Copy `dim` lanes of `v` into `dst` starting at `off` (tail-rec, zero intermediate strings).
+  (def- slab-copy-row ((v f32-vec) (i i64) (dim i64) (off i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i dim)
+      dst
+      (slab-copy-row v (fx+ i 1) dim off (f32-vec-set dst (fx+ off i) (f32-vec-ref v i)))))
+
+  ;; Fill rows `r..n-1` of `vs` directly into affine slab `!f32-vec` `dst` with augmented norm lane (zero strings).
+  (def- slab-fill-rows ((mc i64) (vs (vec f32-vec)) (dim i64) (rw i64) (r i64) (n i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= r n)
+      dst
+      (let* ((v (vec-ref vs r))
+             (off (fx* r rw))
+             (ns (metric-ns mc))
+             (nv (if (f64= ns 0.0) 0.0 (f64* ns (f32-vec-dot v v))))
+             ((d1 !f32-vec) (slab-copy-row v 0 dim off dst))
+             ((d2 !f32-vec) (if (f64= nv 0.0) d1 (f32-vec-set d1 (fx+ off dim) nv))))
+        (slab-fill-rows mc vs dim rw (fx+ r 1) n d2))))
+
   ;; Contiguous slab of cap augmented rows (rw lanes each) holding the prepared vectors vs in its first rows.
   (def- slab-of ((mc i64) (vs (vec f32-vec)) (dim i64) (rw i64) (cap i64)) -> f32-vec
-    (let* ((body (bytes-concat (append (rows-bytes mc vs dim rw (fx- (len vs) 1) nil)
-                                 (list (pad-bytes (fx* (fx- cap (len vs)) rw)))))))
-      (bytes-to-f32-vec body 0 (fx* (imax cap (len vs)) rw))))
+    (let* ((n (len vs))
+           (rows (imax cap n)))
+      (slab-fill-rows mc vs dim rw 0 n (f32-vec-make (fx* rows rw) 0.0))))
 
   ;; Copy of slab fl (n live augmented rows of rw lanes) with capacity cap rows and v as row n.
   (def- slab-push ((mc i64) (fl f32-vec) (dim i64) (rw i64) (n i64) (cap i64) (v f32-vec)) -> f32-vec
@@ -99,13 +117,23 @@
   (def- slab-row ((fl f32-vec) (dim i64) (rw i64) (r i64)) -> f32-vec
     (bytes-to-f32-vec (bytes-from-tvec fl (fx* r rw) dim) 0 dim))
 
+  ;; Fill scaled query lanes `src[src-off .. src-off+dim)` directly into affine `!f32-vec` `dst` (zero strings).
+  (def- qform-fill-at ((src f32-vec) (src-off i64) (i i64) (dim i64) (neg-ds f64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i dim)
+      dst
+      (qform-fill-at src src-off (fx+ i 1) dim neg-ds
+                     (f32-vec-set dst i (f64* (f32-vec-ref src (fx+ src-off i)) neg-ds)))))
+
   ;; Query form of a prepared vector: -ds*q then ns, so its dot with an augmented row is the distance minus the
-  ;; query constant (ns*||x||^2 - ds*<q,x>) for every metric.
+  ;; query constant (ns*||x||^2 - ds*<q,x>) for every metric (zero intermediate strings).
   (def- qform ((mc i64) (q f32-vec) (dim i64) (rw i64)) -> f32-vec
-    (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec (f32-vec-scale q (f64- 0.0 (metric-ds mc))) 0 dim)
-                                      (bytes-from-tvec (f32-vec-make 1 (metric-ns mc)) 0 1)
-                                      (pad-bytes (fx- rw (fx+ dim 1)))))
-      0 rw))
+    (let (((out !f32-vec) (qform-fill-at q 0 0 dim (f64- 0.0 (metric-ds mc)) (f32-vec-make rw 0.0))))
+      (f32-vec-set out dim (metric-ns mc))))
+
+  ;; Build query form for slot `u` directly from contiguous slab `fl` without allocating an intermediate `slab-row`.
+  (def- qform-from-slab ((mc i64) (fl f32-vec) (dim i64) (rw i64) (u i64)) -> f32-vec
+    (let (((out !f32-vec) (qform-fill-at fl (fx* u rw) 0 dim (f64- 0.0 (metric-ds mc)) (f32-vec-make rw 0.0))))
+      (f32-vec-set out dim (metric-ns mc))))
 
   ;; Query forms of a batch of prepared queries.
   (def- qforms ((mc i64) (qs (vec f32-vec)) (dim i64) (rw i64) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
@@ -888,12 +916,11 @@
   ;; 6. HNSW construction state machine (graph slab G and scratch S both affine, threaded by tail calls)
   ;; ---------------------------------------------------------------------------
 
-  ;; Query form of slot u: the frame rows hold slots base.., any other slot's form is rebuilt from the slab.
+  ;; Query form of slot u: the frame rows hold slots base.., any other slot's form is rebuilt directly from the slab.
   (def- frame-row ((ix HnswIndex) (f HnswFrame) (u i64)) -> f32-vec
     (let* ((r (fx- u (hnswframe-base f))))
       (if (and (fx>= r 0) (fx< r (len (hnswframe-rows f)))) (vec-ref (hnswframe-rows f) r)
-        (qform (hnswindex-mc ix) (slab-row (hnswindex-flat ix) (hnswindex-dim ix) (hnswindex-rw ix) u) (hnswindex-dim ix)
-          (hnswindex-rw ix)))))
+        (qform-from-slab (hnswindex-mc ix) (hnswindex-flat ix) (hnswindex-dim ix) (hnswindex-rw ix) u))))
 
   ;; The frame f moved to another layer.
   (def- frame-at ((f HnswFrame) (layer i64)) -> HnswFrame
@@ -1071,7 +1098,7 @@
            (ix0 (hnsw-mk metric dim mm ef-con -1 -1 n cap 0 (slab-of mc vs dim (row-width dim) cap) (metric-norms mc vs cap) levels
                   (u8-vec-make cap 0) up-off utot ucap (i32-vec-make 0 0) (car lp)))
            ((g !i32-vec) (i32-vec-make (fx+ (hnswindex-gi ix0) 520) 0))
-           (f0 (make-hnswframe 0 0 (f32-vec-make 0 0.0) 0.0 -1 -1 n (imax 1 ef-con) 0 (qforms mc vs dim (row-width dim) (fx- n 1) nil) 0))
+           (f0 (make-hnswframe 0 0 (f32-vec-make 0 0.0) 0.0 -1 -1 n (imax 1 ef-con) 0 (vec) 0))
            (graph (hb-node g (hnsw-scratch ix0) ix0 f0 0 -1 -1))
            (te (final-entry ix0 (top-entry levels 0 n -1 -1) 0 n)))
       (hnsw-set-graph ix0 graph (car te) (cdr te))))

@@ -2115,6 +2115,29 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                             }
                         }
                     }
+                    (argc == 5L && hn == "ext-bytes-f32-certify-slab") -> {
+                        if (idx == 0L) {
+                            return "ext-bytes"
+                        } else {
+                            return 1L
+                        }
+                    }
+                    (argc == 4L && hn == "ext-bytes-f32-beam-search") -> {
+                        when {
+                            idx == 0L -> {
+                                return "f32-vec"
+                            }
+                            idx == 1L -> {
+                                return "ext-bytes"
+                            }
+                            idx == 2L -> {
+                                return "i64-vec"
+                            }
+                            else -> {
+                                return "f64-vec"
+                            }
+                        }
+                    }
                     else -> {
                         return 0L
                     }

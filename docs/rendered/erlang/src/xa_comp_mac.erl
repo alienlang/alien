@@ -980,7 +980,13 @@ xa_builtin_info_e(Name) ->
                                                                                     true -> [4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"];
                                                                                     false -> case (Name =:= "ext-bytes-f32-dot-batch") of
                                                                                         true -> [9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"];
-                                                                                        false -> nil
+                                                                                        false -> case (Name =:= "ext-bytes-f32-certify-slab") of
+                                                                                            true -> [5, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab"];
+                                                                                            false -> case (Name =:= "ext-bytes-f32-beam-search") of
+                                                                                                true -> [4, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search"];
+                                                                                                false -> nil
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -4508,7 +4514,7 @@ xa_typ_builtin_ret_bool(Hname, Argc) ->
     case ((Argc =:= 3) andalso
         al_truthy(xa_str_in(Hname, ["bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at"]))) of
         true -> "bool";
-        false -> case ((Argc =:= 5) andalso (Hname =:= "ffi-memeq")) of
+        false -> case ((Argc =:= 5) andalso al_truthy(xa_str_in(Hname, ["ffi-memeq", "ext-bytes-f32-certify-slab"]))) of
             true -> "bool";
             false -> case (Argc =:= 1) of
                 true -> case al_truthy(xa_str_in(
@@ -4612,7 +4618,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                             ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["f32-vec-dot-rows", "f64-beam-merge"]))) orelse
                                             ((Argc =:= 10) andalso al_truthy(xa_str_in(Hname, ["f32-beam-step", "f32-beam-search"]))) orelse
                                             ((Argc =:= 6) andalso al_truthy(xa_str_in(Hname, ["u8-vec-hamming-rows", "u8-vec-adc-rows"]))) orelse
-                                            ((Argc =:= 4) andalso (Hname =:= "f64-beam-reset")) orelse
+                                            ((Argc =:= 4) andalso
+                                                al_truthy(xa_str_in(Hname, ["f64-beam-reset", "ext-bytes-f32-beam-search"]))) orelse
                                             ((Argc =:= 2) andalso (Hname =:= "f64-beam-pop")) orelse
                                             ((Argc =:= 3) andalso (Hname =:= "f64-beam-sort"))) of
                                             true -> "f64-vec";

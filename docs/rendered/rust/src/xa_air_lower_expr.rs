@@ -832,6 +832,8 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
         7
     } else if ((argc == 9) && (bn == "ext-bytes-f32-dot-batch")) {
         8
+    } else if ((argc == 4) && (bn == "ext-bytes-f32-beam-search")) {
+        3
     } else if ((argc == 9) && (bn == "u8-vec-png-unfilter-row")) {
         2
     } else if (((argc == 8) && (bn == "u8-vec-byte-op")) ||

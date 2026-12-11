@@ -1514,6 +1514,18 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{4}, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at");
   } else if (al_equal(name, "ext-bytes-f32-dot-batch")) {
     return al_list(int64_t{9}, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch");
+  } else if (al_equal(name, "ext-bytes-f32-certify-slab")) {
+    return al_list(
+      int64_t{5},
+      "rt_b_ext_bytes_f32_certify_slab",
+      "rt_clo_ext_bytes_f32_certify_slab"
+    );
+  } else if (al_equal(name, "ext-bytes-f32-beam-search")) {
+    return al_list(
+      int64_t{4},
+      "rt_b_ext_bytes_f32_beam_search",
+      "rt_clo_ext_bytes_f32_beam_search"
+    );
   } else {
     return nullptr;
   }
@@ -5009,7 +5021,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
   if (al_equal(argc, int64_t{3}) &&
     al_truthy(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at"))) {
     return "bool";
-  } else if (al_equal(argc, int64_t{5}) && al_equal(hname, "ffi-memeq")) {
+  } else if (al_equal(argc, int64_t{5}) &&
+    al_truthy(xa_str_in(hname, "ffi-memeq", "ext-bytes-f32-certify-slab"))) {
     return "bool";
   } else if (al_equal(argc, int64_t{1})) {
     if (al_truthy(xa_str_in(
@@ -5188,7 +5201,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
           al_truthy(xa_str_in(hname, "f32-beam-step", "f32-beam-search"))) ||
         (al_equal(argc, int64_t{6}) &&
           al_truthy(xa_str_in(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) ||
-        (al_equal(argc, int64_t{4}) && al_equal(hname, "f64-beam-reset")) ||
+        (al_equal(argc, int64_t{4}) &&
+          al_truthy(xa_str_in(hname, "f64-beam-reset", "ext-bytes-f32-beam-search"))) ||
         (al_equal(argc, int64_t{2}) && al_equal(hname, "f64-beam-pop")) ||
         (al_equal(argc, int64_t{3}) && al_equal(hname, "f64-beam-sort"))) {
         return "f64-vec";

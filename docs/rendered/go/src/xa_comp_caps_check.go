@@ -1241,6 +1241,8 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 		return 7
 	} else if (alEqual(argc, 9) && alEqual(hn, "ext-bytes-f32-dot-batch")) {
 		return 8
+	} else if (alEqual(argc, 4) && alEqual(hn, "ext-bytes-f32-beam-search")) {
+		return 3
 	} else if (alEqual(argc, 9) && alEqual(hn, "u8-vec-png-unfilter-row")) {
 		return 2
 	} else if ((alEqual(argc, 8) && alEqual(hn, "u8-vec-byte-op")) ||

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 137 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cflags_tc_core/6, xa_cflags_keep11/2, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_mt_opts_with_strict_c_abi/2, xa_mt_opts_mk_cli/7, xa_cmod_strict_c_abi_p/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_export_uniq_p/2, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_skip_digits/3, xa_skip_chunk_pfx/3, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_build_user_data_shaken/2, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3]).
+-export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cflags_tc_core/6, xa_cflags_keep11/2, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_mt_opts_with_strict_c_abi/2, xa_mt_opts_mk_cli/7, xa_cmod_strict_c_abi_p/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_export_uniq_p/2, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_skip_digits/3, xa_skip_chunk_pfx/3, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_filter_xcmdata_live/2, xa_build_user_data_shaken_fns/4, xa_build_user_data_shaken/2, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
 
 %% List of strings used across compiler-driver symbol, export, and path tables.
@@ -1878,6 +1878,183 @@ xa_emit_data_fnclos_live(Names, Mod, LiveM, Acc) ->
 %% Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 xa_build_user_data_pooled(Mod) ->
     xa_build_user_data_opts(Mod, true, true).
+
+%% Filter a list of function names to those present in `kept-fns`, preserving order.
+% local
+xa_filter_kept_fnames(Names, KeptFns, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nm = al_car(Names),
+            xa_filter_kept_fnames(
+                al_cdr(Names),
+                KeptFns,
+                case al_null(maps:get(Nm, KeptFns, nil)) of
+                    true -> Acc;
+                    false -> al_cons(Nm, Acc)
+                end
+            )
+    end.
+
+%% Build a map of emitted `xen_<fid>` labels for all function names in `names`.
+% local
+xa_build_xen_set(Names, Mod, M) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> M;
+        false ->
+            Frec = al_cdr(xa_sb_get(al_car(Names), xa_cmod_xcmfuns(Mod))),
+            Elbl = xa_obj_sym("xen_", al_car(Frec), Mod),
+            xa_build_xen_set(al_cdr(Names), Mod, xa_sb_put(Elbl, true, M))
+    end.
+
+%% Emit lifted-lambda `BTBL` entries strictly when their owning `xen_<fid>` symbol exists in `xen-set`.
+% local
+xa_emit_data_lam_btbl_live(Items, Mod, XenSet, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> Acc;
+        false ->
+            It = al_car(Items),
+            case ((is_list(It) andalso It =/= []) andalso
+                (al_car(It) =:= 0) andalso
+                al_pairp(al_cdr(It)) andalso
+                is_list(al_nth(1, It))) of
+                true ->
+                    Clbl = al_nth(1, It),
+                    case (Clbl =:= "xa_bt_top_bar_mark") of
+                        true ->
+                            xa_asm(
+                                Acc,
+                                quad_data(1),
+                                quad_data(0),
+                                quad_label("xa_bt_top_bar"),
+                                xa_emit_data_lam_btbl_live(al_cdr(Items), Mod, XenSet)
+                            );
+                        false ->
+                            Fid = xa_parse_lam_btbl_fid(Clbl, xa_cmod_xcmobjpfx(Mod)),
+                            case (Fid =:= nil orelse Fid =:= []) of
+                                true -> xa_emit_data_lam_btbl_live(al_cdr(Items), Mod, XenSet, Acc);
+                                false ->
+                                    Elbl = xa_obj_sym("xen_", Fid, Mod),
+                                    case (not al_truthy(xa_sb_has_p(Elbl, XenSet))) of
+                                        true -> xa_emit_data_lam_btbl_live(al_cdr(Items), Mod, XenSet, Acc);
+                                        false ->
+                                            xa_asm(
+                                                Acc,
+                                                quad_label(Elbl),
+                                                quad_label(Clbl),
+                                                quad_data(0),
+                                                xa_emit_data_lam_btbl_live(al_cdr(Items), Mod, XenSet)
+                                            )
+                                    end
+                            end
+                    end;
+                false -> xa_emit_data_lam_btbl_live(al_cdr(Items), Mod, XenSet, Acc)
+            end
+    end.
+
+%% Drop dead 7-item `xa-rt-data-bclo` static closure records (`align8, label, qdata 10272, qlabel flbl, ...`)
+%% from forward `xcmdata` whose `flbl` was shaken out of `kept-flbls`.
+% local
+xa_filter_xcmdata_bclo_fwd(Xs, KeptFlbls, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false ->
+            E0 = al_car(Xs),
+            R1 = al_cdr(Xs),
+            R2 = case (is_list(R1) andalso R1 =/= []) of
+                true -> al_cdr(R1);
+                false -> nil
+            end,
+            R3 = case (is_list(R2) andalso R2 =/= []) of
+                true -> al_cdr(R2);
+                false -> nil
+            end,
+            R4 = case (is_list(R3) andalso R3 =/= []) of
+                true -> al_cdr(R3);
+                false -> nil
+            end,
+            R5 = case (is_list(R4) andalso R4 =/= []) of
+                true -> al_cdr(R4);
+                false -> nil
+            end,
+            R6 = case (is_list(R5) andalso R5 =/= []) of
+                true -> al_cdr(R5);
+                false -> nil
+            end,
+            DropP = ((is_list(R6) andalso R6 =/= []) andalso
+                (is_list(E0) andalso E0 =/= []) andalso
+                (al_car(E0) =:= 50) andalso
+                al_pairp(al_car(R1)) andalso
+                (al_car(al_car(R1)) =:= 0) andalso
+                al_pairp(al_car(R2)) andalso
+                (al_car(al_car(R2)) =:= 46) andalso
+                (al_nth(1, al_car(R2)) =:= 10272) andalso
+                al_pairp(al_car(R3)) andalso
+                (al_car(al_car(R3)) =:= 47) andalso
+                is_list(al_nth(1, al_car(R3))) andalso
+                (not al_truthy(xa_sb_has_p(al_nth(1, al_car(R3)), KeptFlbls)))),
+            case al_truthy(DropP) of
+                true -> xa_filter_xcmdata_bclo_fwd(al_cdr(R6), KeptFlbls, Acc);
+                false -> xa_filter_xcmdata_bclo_fwd(R1, KeptFlbls, al_cons(E0, Acc))
+            end
+    end.
+
+%% Filter reversed `xcmdata` to drop dead lambda closure records whose target `flbl` is absent from `kept-flbls`.
+xa_filter_xcmdata_live(Xcmdata, KeptFlbls) ->
+    case (KeptFlbls =:= nil orelse KeptFlbls =:= []) of
+        true -> Xcmdata;
+        false -> xa_filter_xcmdata_bclo_fwd(lists:reverse(Xcmdata), KeptFlbls, nil)
+    end.
+
+%% Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
+%% while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
+xa_build_user_data_shaken_fns(Mod, LiveM, KeptFns, KeptFlbls) ->
+    Xdat = xa_filter_xcmdata_live(xa_cmod_xcmdata(Mod), KeptFlbls),
+    Mod2 = case (KeptFlbls =:= nil orelse KeptFlbls =:= []) of
+        true -> Mod;
+        false -> xa_cmod_upd(Mod, ':data', Xdat)
+    end,
+    case ((LiveM =:= nil orelse LiveM =:= []) orelse
+        (not al_truthy(xa_sb_has_p("xa_exports_table", LiveM)))) of
+        true -> xa_build_user_data_shaken(Mod2, LiveM);
+        false -> case (KeptFns =:= nil orelse KeptFns =:= []) of
+            true -> xa_build_user_data_opts(Mod2, true, true);
+            false -> KeptOrd = xa_filter_kept_fnames(xa_cmod_xcmfunord(Mod2), KeptFns, nil),
+            KeptExps = xa_filter_kept_fnames(xa_host_export_names_for(Mod2), KeptFns, nil),
+            XenSet = xa_build_xen_set(KeptOrd, Mod2, #{}),
+            Rbigs = lists:reverse(xa_cmod_xcmbigord(Mod2)),
+            Rsyms = lists:reverse(xa_cmod_xcmsymord(Mod2)),
+            D0 = xa_asm(nil, label("xa_user_globals_start")),
+            D1 = xa_asm(D0, label("xa_const_globals_start")),
+            D2 = xa_emit_data_bigslots(Rbigs, Mod2, D1),
+            D3 = xa_emit_data_quoslots(lists:reverse(xa_cmod_xcmquos(Mod2)), Mod2, D2),
+            D4 = xa_emit_data_symslots(Rsyms, Mod2, D3),
+            D4b = xa_asm(D4, label("xa_const_globals_end")),
+            D4c = xa_asm(D4b, label("xa_mut_globals_start")),
+            D4d = xa_emit_data_globs(lists:reverse(xa_cmod_xcmglobord(Mod2)), Mod2, D4c),
+            D4e = xa_asm(D4d, label("xa_mut_globals_end")),
+            D5 = xa_asm(D4e, label("xa_user_globals_end")),
+            D6 = xa_emit_data_symstrs(Rsyms, Mod2, D5),
+            D7 = xa_emit_data_bigstrs(Rbigs, Mod2, D6),
+            D8 = xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Mod2)), Mod2, D7),
+            D8b = xa_rev_prepend(xa_air_pool_raw_data(Xdat), D8),
+            D9 = xa_emit_data_fnclos(KeptOrd, Mod2, D8b),
+            D10 = xa_asm(D9, label("xa_exports_table")),
+            D11 = xa_emit_data_exports_body(KeptExps, Mod2, D10),
+            D12 = begin
+                _Th1 = D11,
+                _Th2 = xa_emit_exports_btbl_term_onto(_Th1),
+                _Th3 = xa_emit_data_exports_body(KeptOrd, Mod2, _Th2),
+                _Th4 = xa_emit_data_lam_btbl_live(Xdat, Mod2, XenSet, _Th3),
+                xa_emit_exports_term_onto(_Th4)
+            end,
+            D13 = case al_truthy(xa_sb_has_p("xa_prof_table", LiveM)) of
+                true -> xa_emit_data_prof_table(Mod2, D12);
+                false -> D12
+            end,
+            lists:reverse(D13)
+        end
+    end.
 
 %% Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
 xa_build_user_data_shaken(Mod, LiveM) ->

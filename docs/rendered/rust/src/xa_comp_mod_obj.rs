@@ -1720,7 +1720,7 @@ fn xa_obj_emit_elf_with_dbg(bundle: Val, cmod: Val, td: Val) -> Val {
 /// Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // !caps: (!fs-ro !try)
-fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, ra_tgt: Val, bclo_tbl: Val, bclo_refs0: Val, has_ffi: Val, cmod2: Val, u_irs: Val, exp_ir: Val, cb_ir: Val, sa_p: Val, cb_enter_ir: Val, entry_ir: Val, extra_roots: Val, u_refs0: Val, obj_alts: Val, link_mode: Val) -> Val {
+fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, ra_tgt: Val, bclo_tbl: Val, bclo_refs0: Val, has_ffi: Val, cmod2: Val, u_irs: Val, exp_ir: Val, cb_ir: Val, sa_p: Val, cb_enter_ir: Val, entry_ir: Val, extra_roots: Val, u_refs0: Val, obj_alts: Val, link_mode: Val, kept_fns: Val, kept_flbls: Val) -> Val {
     let _chk_chain = if (xa_air_rt_target_chain("x86-64") == cons("static", xa_air_rt_target_chain("x86-64-linux"))) {
         None
     } else {
@@ -1740,7 +1740,7 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
     let tmpl_refs = xa_obj_x64_cacc_ref_lbls(rt_cacc, HashMap::new());
     let code_refs = {
-        let __th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), tmpl_refs);
+        let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), tmpl_refs);
         let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
         let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
         let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
@@ -1750,7 +1750,7 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
         let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
         xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
     };
-    let udata0 = xa_build_user_data_shaken(modf, code_refs);
+    let udata0 = xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls);
     let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
     let pre_refs = xa_obj_x64_collect_ref_lbls(udata, code_refs);
     let tramp_base = xa_obj_x64_tramps_shaken(None, None, None, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), None, xa_sb_has_p("rt_gc_run", kept_m), xa_rt_ffi_bmi2_needed_p(kept_m), pre_refs, None);
@@ -1823,12 +1823,29 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let android_p = (if (!tgt_desc.is_none()) { xa_tgt_android_p(tgt_desc) } else { None });
     let ra_tgt = xa_air_ra_target_for_x64_td(tgt_desc);
     let bclo_tbl = xa_air_rt_bclo_table();
-    let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
-    let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
+    let bclo_pre = xa_air_rt_collect_bclo_refs(lmod, cmod0);
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
-    let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
-    let ur = xa_obj_x64_compile_fns_td_ir(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0, ra_tgt, tgt_desc, check_p, None);
+    let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
+    let coff_p = (if (!tgt_desc.is_none()) { xa_tgt_coff_p(tgt_desc) } else { None });
+    let shake_p = (
+        (!al_truthy(&(uses_jit_p))) &&
+        (
+            (!al_truthy(&(coff_p))) &&
+            ((!al_truthy(&(xa_cmod_sandbox_p(cmod0)))) && xa_cmod_xcmprof(cmod0).is_none())
+        )
+    );
+    let shk_pr = if al_truthy(&(shake_p)) {
+        xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs)
+    } else {
+        vec![lmod, None, None]
+    };
+    let lmod1 = nth(0, shk_pr);
+    let kept_fns = nth(1, shk_pr);
+    let kept_flbls = nth(2, shk_pr);
+    let bclo_refs0 = (if al_truthy(&(shake_p)) { xa_air_rt_collect_bclo_refs(lmod1, cmod0) } else { bclo_pre });
+    let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
+    let ur = xa_obj_x64_compile_fns_td_ir(xa_air_mod_funcs(lmod1), fn_lbl_map, data_map, cmod0, ra_tgt, tgt_desc, check_p, None);
     let cmod2 = head(ur);
     let u_irs = tail(ur);
     let exp_ir = xa_be_x64_emit_export_c_tramps_td(
@@ -1837,7 +1854,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         tgt_desc,
         fn_lbl_map,
         lib_p,
-        xa_air_mod_funcs(lmod),
+        xa_air_mod_funcs(lmod1),
         u_irs
     );
     let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map);
@@ -1864,15 +1881,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         None
     };
-    let qs_p = if (!tgt_desc.is_none()) {
-        if al_truthy(&(xa_tgt_coff_p(tgt_desc))) {
-            (!al_truthy(&(xa_cmod_sandbox_p(cmod2))))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let qs_p = (if al_truthy(&(coff_p)) { (!al_truthy(&(xa_cmod_sandbox_p(cmod2)))) } else { None });
     let extra_roots = xa_append_fast(
         eb_roots,
         xa_obj_rt_roots_for_opts_qs(cmod2, lib_p, has_ffi, exact_p, None, qs_p, ir_refs, bclo_flbls)
@@ -1880,7 +1889,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let u_refs0 = if al_truthy(&(uses_jit_p)) {
         None
     } else {
-        xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
+        xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod1), None)
     };
     let ffi_fl = (if al_truthy(&(uses_jit_p)) { cons(true, true) } else { xa_obj_ffi_ty_flags(exps, exts, cbs) });
     let obj_alts = if al_truthy(&(uses_jit_p)) {
@@ -1906,9 +1915,9 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         (!al_truthy(&(uses_jit_p))) &&
         (tgt_desc.is_none() || (xa_tgt_name(tgt_desc) == "x86-64-linux")) &&
         al_truthy(&(xa_air_m4b_tmpl_have_p()))) {
-        xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode)
+        xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls)
     } else {
-        let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode);
+        let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode);
         let rt_mod = head(rt_pr);
         let rt_lbl_map = tail(rt_pr);
         let bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0));
@@ -1930,7 +1939,26 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         let init_ir = nth(1, ipr);
         let qs_data = nth(2, ipr);
         let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
-        let udata0 = xa_air_m4b_user_data_qs(modf, qs_data);
+        let code_refs_nt = if (qs_data.is_none() && (!kept_fns.is_none())) {
+            {
+                let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), HashMap::new());
+                let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
+                let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
+                let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
+                let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
+                let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
+                let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
+                let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
+                xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
+            }
+        } else {
+            None
+        };
+        let udata0 = if (!code_refs_nt.is_none()) {
+            xa_build_user_data_shaken_fns(modf, code_refs_nt, kept_fns, kept_flbls)
+        } else {
+            xa_air_m4b_user_data_qs(modf, qs_data)
+        };
         let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
         let pre_refs = {
             let __th_1 = xa_obj_x64_collect_ref_lbls(udata, HashMap::new());
@@ -2236,17 +2264,30 @@ fn xa_obj_a64_bclo_filter(ks: Val, bclo_tbl: Val, acc: Val) -> Val {
 pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, check_p: Val) -> Val {
     let apple_p = xa_tgt_apple_p(tgt_desc);
     let bclo_tbl = xa_air_rt_bclo_table();
-    let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
-    let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
+    let bclo_pre = xa_air_rt_collect_bclo_refs(lmod, cmod0);
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
-    let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
+    let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
+    let shake_p = (
+        (!al_truthy(&(uses_jit_p))) &&
+        ((!al_truthy(&(xa_cmod_sandbox_p(cmod0)))) && xa_cmod_xcmprof(cmod0).is_none())
+    );
+    let shk_pr = if al_truthy(&(shake_p)) {
+        xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs)
+    } else {
+        vec![lmod, None, None]
+    };
+    let lmod1 = nth(0, shk_pr);
+    let kept_fns = nth(1, shk_pr);
+    let kept_flbls = nth(2, shk_pr);
+    let bclo_refs0 = (if al_truthy(&(shake_p)) { xa_air_rt_collect_bclo_refs(lmod1, cmod0) } else { bclo_pre });
+    let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
     let ra_tgt = xa_air_ra_target_a64();
-    let ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod0), check_p, None);
+    let ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod1), fn_lbl_map, data_map, cmod0, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod1), cmod0), check_p, None);
     let cmod2 = head(ur);
     let u_irs = tail(ur);
     let exp_idx = if (al_truthy(&(lib_p)) && pairp(exps)) {
-        xa_be_a64_leaf_index(xa_air_mod_funcs(lmod), u_irs, HashMap::new())
+        xa_be_a64_leaf_index(xa_air_mod_funcs(lmod1), u_irs, HashMap::new())
     } else {
         None
     };
@@ -2270,7 +2311,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         eb_roots,
         xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
     );
-    let u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None);
+    let u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod1), None);
     let ffi_fl = (if al_truthy(&(uses_jit_p)) { cons(true, true) } else { xa_obj_ffi_ty_flags(exps, exts, cbs) });
     let obj_alts = if al_truthy(&(uses_jit_p)) {
         None
@@ -2325,7 +2366,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         None
     } else {
         {
-            let __th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), t_refs);
+            let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), t_refs);
             let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, __th_1);
             let __th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, __th_2);
             let __th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, __th_3);
@@ -2333,7 +2374,10 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
             xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_5)
         }
     };
-    let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_shaken(modf, code_refs), None);
+    let udata0 = xa_be_a64_x86data_to_a64_loop(
+        xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls),
+        None
+    );
     let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
     let pre_refs = (if al_truthy(&(uses_jit_p)) { None } else { xa_obj_a64_collect_ref_lbls(udata, code_refs) });
     let shani_p = if al_truthy(&(uses_jit_p)) {

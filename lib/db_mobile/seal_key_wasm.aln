@@ -5,7 +5,7 @@
 ;;; by seal-keyring-wipe!. Web shells under Option 6A terminate the Worker on close/lock to clear Wasm linear
 ;;; memory (Option 6B SecretSlot is available if in-Worker wipe is required).
 (module db_mobile.seal_key_wasm
-  (export seal-backend-wasm)
+  (export seal-backend-wasm seal-backend-wasm-6b)
 
   (import db_mobile.seal :as sl)
 
@@ -50,7 +50,44 @@
   (def- wasm-live-p ((k sl/SealKey)) -> bool
     (fx> (sl/sealkey-id k) 0))
 
-  ;; Construct the Wasm32 Option 6A SealBackend vtable.
+  ;; Construct the Wasm32 Option 6A SealBackend vtable (minimal size; Web shells terminate Worker on lock/close).
   (def seal-backend-wasm () -> sl/SealBackend
     (sl/make-sealbackend wasm-from-bytes wasm-hkdf-expand-32 wasm-aead-seal wasm-aead-open
-                         wasm-ct-eq wasm-wipe! wasm-live-p)))
+                         wasm-ct-eq wasm-wipe! wasm-live-p))
+
+  ;; Empty closure for Option 6B SecretSlot handles (key bytes live strictly in SecretSlot, never on GC heap).
+  (def- no-box-6b () -> str "")
+
+  ;; Option 6B Wasm32 SecretSlot import (explicit in-Worker deterministic zeroization without Worker teardown).
+  (def- wasm6b-from-bytes ((raw str)) -> sl/SealKey
+    (sl/make-sealkey (secret-slot-from-bytes raw) no-box-6b))
+
+  ;; Option 6B Wasm32 HKDF-Expand-SHA256 directly between SecretSlots.
+  (def- wasm6b-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
+    (sl/make-sealkey (secret-slot-hkdf-expand 1 (sl/sealkey-id prk) info 32) no-box-6b))
+
+  ;; Option 6B Wasm32 ChaCha20-Poly1305 AEAD seal directly from SecretSlot.
+  (def- wasm6b-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
+    (secret-slot-aead-seal 3 (sl/sealkey-id k) nonce aad pt))
+
+  ;; Option 6B Wasm32 ChaCha20-Poly1305 AEAD open directly from SecretSlot.
+  (def- wasm6b-aead-open ((k sl/SealKey) (nonce str) (aad str) (ct str)) -> (? str)
+    (secret-slot-aead-open 3 (sl/sealkey-id k) nonce aad ct))
+
+  ;; Option 6B Wasm32 constant-time SecretSlot comparison.
+  (def- wasm6b-ct-eq ((a sl/SealKey) (b sl/SealKey)) -> bool
+    (secret-slot-ct-eq (sl/sealkey-id a) (sl/sealkey-id b)))
+
+  ;; Option 6B Wasm32 deterministic in-place key zeroization in Wasm linear memory.
+  (def- wasm6b-wipe! ((k sl/SealKey)) -> bool
+    (let ((id (sl/sealkey-id k)))
+      (if (fx> id 0) (secret-slot-wipe! id) nil)))
+
+  ;; Option 6B Wasm32 SecretSlot liveness probe (non-zero handle; Ring.wiped prevents post-wipe probes).
+  (def- wasm6b-live-p ((k sl/SealKey)) -> bool
+    (fx> (sl/sealkey-id k) 0))
+
+  ;; Construct the Wasm32 Option 6B SealBackend vtable (explicit in-Worker zeroization via SecretSlot).
+  (def seal-backend-wasm-6b () -> sl/SealBackend
+    (sl/make-sealbackend wasm6b-from-bytes wasm6b-hkdf-expand-32 wasm6b-aead-seal wasm6b-aead-open
+                         wasm6b-ct-eq wasm6b-wipe! wasm6b-live-p)))

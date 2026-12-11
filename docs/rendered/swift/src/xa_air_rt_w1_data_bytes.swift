@@ -6015,7 +6015,7 @@ private func xaAirRtW1dF32DotScalar() -> Any? {
 }
 
 /// Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
-/// canonical order (x86-64 form).
+/// canonical order (x86-64 form), emitting `vzeroupper` before 128-bit SSE `vadd`/`fadd` to avoid AVX-SSE stalls.
 func xaAirRtW1dF32RedX64(_ lo: Any?, _ hi: Any?, _ dst: Any?) -> Any? {
     return [
         "let*",
@@ -6030,18 +6030,21 @@ func xaAirRtW1dF32RedX64(_ lo: Any?, _ hi: Any?, _ dst: Any?) -> Any? {
                     ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sv", 1]]
                 ]
             ],
-            [
-                "hv",
-                ["vec", "f64", 2],
-                ["vadd", ["vget", ["vec", "f64", 2], "wv", 0], ["vget", ["vec", "f64", 2], "wv", 1]]
-            ]
+            ["lo2", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wv", 0]],
+            ["hi2", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wv", 1]]
         ],
-        ["set!", dst, ["fadd", ["vget", "f64", "hv", 0], ["vget", "f64", "hv", 1]]]
+        ["vzeroupper"],
+        [
+            "let",
+            [["hv", ["vec", "f64", 2], ["vadd", "lo2", "hi2"]]],
+            ["set!", dst, ["fadd", ["vget", "f64", "hv", 0], ["vget", "f64", "hv", 1]]]
+        ]
     ]
 }
 
-/// x86-64 AVX2+FMA four-row gather-dot step (q loads shared by the four rows); a short final group repeats its last
-/// row (stores go from the last row back so each slot ends with its own value).
+/// x86-64 AVX2+FMA gather-dot driver: contiguous scans (`idp == 0`) dispatch to 1-row sequential `rt_w1d_f32_dots_seq_x64`
+/// to saturate L3/DRAM hardware stream prefetchers; random gathers (`idp != 0`) run 4 rows simultaneously with one
+/// hoisted `vzeroupper` before all four 128-bit reductions (zero AVX-SSE transitions).
 private func xaAirRtW1dF32DotsX64() -> Any? {
     return [
         "x86-64",
@@ -6091,6 +6094,20 @@ private func xaAirRtW1dF32DotsX64() -> Any? {
                 ]
             ],
             [
+                "if",
+                ["==", "idp", 0],
+                [
+                    "tailcall",
+                    "rt_w1d_f32_dots_seq_x64",
+                    "qp",
+                    ["+", "fp", ["*", "start", "rb4"]],
+                    "dim",
+                    "rb4",
+                    "cnt",
+                    "op"
+                ]
+            ],
+            [
                 "while",
                 ["<", "i", "cnt"],
                 [
@@ -6099,46 +6116,10 @@ private func xaAirRtW1dF32DotsX64() -> Any? {
                         ["i1", "i64", ["select", ["<", ["+", "i", 1], "cnt"], ["+", "i", 1], "i"]],
                         ["i2", "i64", ["select", ["<", ["+", "i", 2], "cnt"], ["+", "i", 2], "i1"]],
                         ["i3", "i64", ["select", ["<", ["+", "i", 3], "cnt"], ["+", "i", 3], "i2"]],
-                        [
-                            "r0",
-                            "i64",
-                            [
-                                "if",
-                                ["==", "idp", 0],
-                                ["+", "start", "i"],
-                                ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i", 4, 0]]
-                            ]
-                        ],
-                        [
-                            "r1",
-                            "i64",
-                            [
-                                "if",
-                                ["==", "idp", 0],
-                                ["+", "start", "i1"],
-                                ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i1", 4, 0]]
-                            ]
-                        ],
-                        [
-                            "r2",
-                            "i64",
-                            [
-                                "if",
-                                ["==", "idp", 0],
-                                ["+", "start", "i2"],
-                                ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i2", 4, 0]]
-                            ]
-                        ],
-                        [
-                            "r3",
-                            "i64",
-                            [
-                                "if",
-                                ["==", "idp", 0],
-                                ["+", "start", "i3"],
-                                ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i3", 4, 0]]
-                            ]
-                        ],
+                        ["r0", "i64", ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i", 4, 0]]],
+                        ["r1", "i64", ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i1", 4, 0]]],
+                        ["r2", "i64", ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i2", 4, 0]]],
+                        ["r3", "i64", ["sext", "i64", ["loadx", "i32", ["i64->ptr", "idp"], "i3", 4, 0]]],
                         ["pa", "ptr", ["i64->ptr", ["+", "fp", ["*", "r0", "rb4"]]]],
                         ["pb", "ptr", ["i64->ptr", ["+", "fp", ["*", "r1", "rb4"]]]],
                         ["pc", "ptr", ["i64->ptr", ["+", "fp", ["*", "r2", "rb4"]]]],
@@ -6201,11 +6182,73 @@ private func xaAirRtW1dF32DotsX64() -> Any? {
                             ["set!", "k", ["+", "k", 8]]
                         ]
                     ],
-                    xaAirRtW1dF32RedX64("a0", "a1", "da"),
-                    xaAirRtW1dF32RedX64("b0", "b1", "db"),
-                    xaAirRtW1dF32RedX64("c0", "c1", "dc"),
-                    xaAirRtW1dF32RedX64("d0", "d1", "dd"),
-                    ["vzeroupper"],
+                    [
+                        "let*",
+                        [
+                            ["sa", ["vec", "f32", 8], ["vadd", "a0", "a1"]],
+                            [
+                                "wa",
+                                ["vec", "f64", 4],
+                                [
+                                    "vadd",
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sa", 0]],
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sa", 1]]
+                                ]
+                            ],
+                            ["la", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wa", 0]],
+                            ["ha", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wa", 1]],
+                            ["sb", ["vec", "f32", 8], ["vadd", "b0", "b1"]],
+                            [
+                                "wb",
+                                ["vec", "f64", 4],
+                                [
+                                    "vadd",
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sb", 0]],
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sb", 1]]
+                                ]
+                            ],
+                            ["lb", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wb", 0]],
+                            ["hb", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wb", 1]],
+                            ["sc", ["vec", "f32", 8], ["vadd", "c0", "c1"]],
+                            [
+                                "wc",
+                                ["vec", "f64", 4],
+                                [
+                                    "vadd",
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sc", 0]],
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sc", 1]]
+                                ]
+                            ],
+                            ["lc", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wc", 0]],
+                            ["hc", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wc", 1]],
+                            ["sd", ["vec", "f32", 8], ["vadd", "d0", "d1"]],
+                            [
+                                "wd",
+                                ["vec", "f64", 4],
+                                [
+                                    "vadd",
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sd", 0]],
+                                    ["vwiden", ["vec", "f64", 4], ["vget", ["vec", "f32", 4], "sd", 1]]
+                                ]
+                            ],
+                            ["ld", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wd", 0]],
+                            ["hd", ["vec", "f64", 2], ["vget", ["vec", "f64", 2], "wd", 1]]
+                        ],
+                        ["vzeroupper"],
+                        [
+                            "let",
+                            [
+                                ["hva", ["vec", "f64", 2], ["vadd", "la", "ha"]],
+                                ["hvb", ["vec", "f64", 2], ["vadd", "lb", "hb"]],
+                                ["hvc", ["vec", "f64", 2], ["vadd", "lc", "hc"]],
+                                ["hvd", ["vec", "f64", 2], ["vadd", "ld", "hd"]]
+                            ],
+                            ["set!", "da", ["fadd", ["vget", "f64", "hva", 0], ["vget", "f64", "hva", 1]]],
+                            ["set!", "db", ["fadd", ["vget", "f64", "hvb", 0], ["vget", "f64", "hvb", 1]]],
+                            ["set!", "dc", ["fadd", ["vget", "f64", "hvc", 0], ["vget", "f64", "hvc", 1]]],
+                            ["set!", "dd", ["fadd", ["vget", "f64", "hvd", 0], ["vget", "f64", "hvd", 1]]]
+                        ]
+                    ],
                     [
                         "while",
                         ["<", "k", "dim"],
