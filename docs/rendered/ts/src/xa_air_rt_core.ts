@@ -5781,9 +5781,9 @@ export function xaAirRtW1dSimdExtraA(): unknown {
           [
             sym("tailcall"),
             "rt_w1d_eq_bytes_val",
-            [sym("ptr->i64"), sym("pa")],
+            [sym("ptr->i64"), sym("a")],
             sym("n"),
-            [sym("ptr->i64"), sym("pb")],
+            [sym("ptr->i64"), sym("b")],
             sym("n")
           ]
         ]

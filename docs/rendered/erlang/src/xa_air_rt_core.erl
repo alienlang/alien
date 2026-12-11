@@ -4088,7 +4088,7 @@ xa_air_rt_w1d_simd_extra_a() ->
                         [ret, ['$alien:sym:true']]
                     ]
                 ],
-                [portable, [tailcall, "rt_w1d_eq_bytes_val", ['ptr->i64', pa], n, ['ptr->i64', pb], n]]
+                [portable, [tailcall, "rt_w1d_eq_bytes_val", ['ptr->i64', a], n, ['ptr->i64', b], n]]
             ]
         ],
         [

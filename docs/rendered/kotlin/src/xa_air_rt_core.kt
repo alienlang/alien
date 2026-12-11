@@ -5787,9 +5787,9 @@ fun xaAirRtW1dSimdExtraA(): Any? {
                     listOf(
                         "tailcall",
                         "rt_w1d_eq_bytes_val",
-                        listOf("ptr->i64", "pa"),
+                        listOf("ptr->i64", "a"),
                         "n",
-                        listOf("ptr->i64", "pb"),
+                        listOf("ptr->i64", "b"),
                         "n"
                     )
                 )
