@@ -1298,7 +1298,7 @@ function xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, 
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const lir = ((idx === null) ? null : xaBeX64LeafTrampTry(d, flbl, idx, td));
+    const lir = ((idx === null) ? null : xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td));
     const r15Gen = (
       (lir === null)
         ? (

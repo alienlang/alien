@@ -1269,7 +1269,7 @@ fun xaBeX64EmitExportCTrampsLoopOpt(exps: Any?, libPfx: Any?, td: Any?, fnLblMap
     } else {
         val d = exps.first
         val flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
-        val lir = if (idx == null) null else xaBeX64LeafTrampTry(d, flbl, idx, td)
+        val lir = if (idx == null) null else xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td)
         val r15Gen = (lir == null && td != null && xaTgtTcR15P(td) != null && !(xaTgtWin64AbiP(td) != null))
         val tir = run {
             if (lir == null) {

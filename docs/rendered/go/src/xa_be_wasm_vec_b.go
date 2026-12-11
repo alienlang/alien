@@ -5457,7 +5457,15 @@ func xaBeWasmVShadowOne(f any, maxSlots any, availBytes any, mc any) any {
 			eps := func() any { if (nb > 0) { return xaAirBlkParams(xaAirVBlkAt(blks, 0)) }; return nil }()
 			sp := xaBeWasmSeedParams(fps, eps, 0, map[any]any{}, map[any]any{})
 			al := xaBeWasmAssignLocals(blks, 0, nb, alHead(sp), alTail(sp), np, nil)
-			ntemp := func() any { if (alTruthy(xaBeWasmHasV128LocalP(nth(3, al))) || alTruthy(xaBeWasmFnHasSdotP(blks, 0, nb))) { return 16 }; return 14 }()
+			ntemp := func() any {
+				if (alTruthy(xaBeWasmHasV128LocalP(nth(3, al))) ||
+					alTruthy(xaBeWasmFnHasSdotP(blks, 0, nb)) ||
+					alTruthy(xaBeWasmFnHasF64LoadxP(blks, 0, nb))) {
+					return 21
+				} else {
+					return 17
+				}
+			}()
 			return xaBeWasmNativeReserve(alWrap((np + alWrap((ntemp + xaListLen(nth(3, al)))))))
 		}
 	}()

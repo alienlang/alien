@@ -6360,10 +6360,11 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       const auto al = xa_be_wasm_assign_locals(blks, int64_t{0}, nb, al_head(sp), al_tail(sp), np, nullptr);
       const auto ntemp = [&]() -> AlVal {
         if (al_truthy(xa_be_wasm_has_v128_local_p(al_nth(int64_t{3}, al))) ||
-          al_truthy(xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb))) {
-          return int64_t{16};
+          al_truthy(xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb)) ||
+          al_truthy(xa_be_wasm_fn_has_f64_loadx_p(blks, int64_t{0}, nb))) {
+          return int64_t{21};
         } else {
-          return int64_t{14};
+          return int64_t{17};
         }
       }();
       return xa_be_wasm_native_reserve(al_fx_add(np, al_fx_add(ntemp, xa_list_len(al_nth(int64_t{3}, al)))));
