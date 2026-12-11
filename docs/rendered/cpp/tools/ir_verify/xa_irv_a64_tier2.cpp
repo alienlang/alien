@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 196 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2329,16 +2329,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   } else {
     const auto is_air = al_has(lbl_to_air, tgt);
+    const auto t1a = al_if(((!al_truthy(is_air)) && al_equal(tgt, "rt_w1d_vec_writable") && al_has(tmap, "hclean")), [&]() { return al_put(t1, "hclean", "1"); }, [&]() { return t1; });
     const auto cname = al_if(al_truthy(is_air), [&]() { return al_get(lbl_to_air, tgt); }, [&]() { return tgt; });
     const auto ck = al_cat((al_truthy(is_air) ? "cc:" : "rcc:"), cname);
     const auto pfx = (al_truthy(is_air) ? "call:" : "rtcall:");
-    const auto k = al_if(al_has(t1, ck), [&]() { return al_get(t1, ck); }, [&]() { return int64_t{0}; });
+    const auto k = al_if(al_has(t1a, ck), [&]() { return al_get(t1a, ck); }, [&]() { return int64_t{0}; });
     if (al_truthy(fixnump(k))) {
       const auto ctok = al_cat(pfx, cname, "#", al_str(k));
-      return al_put(al_put(al_put(t1, ck, al_fx_add(k, int64_t{1})), "f:0", ctok), "g:0", ctok);
+      return al_put(al_put(al_put(t1a, ck, al_fx_add(k, int64_t{1})), "f:0", ctok), "g:0", ctok);
     } else {
       const auto itok = al_cat("inst:", al_str(idx));
-      return al_put(al_put(al_put(t1, ck, "?"), "f:0", itok), "g:0", itok);
+      return al_put(al_put(al_put(t1a, ck, "?"), "f:0", itok), "g:0", itok);
     }
   }
 }
@@ -2428,7 +2429,73 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Collect `(bname -> param-names)` and `(bname -> list-of-jump-arg-lists)` across AIR-L blocks `blks`.
+/// Target block name of a bare label `lbl` or parameterized branch target `(lbl a0 ...)`.
+// local
+[[nodiscard]] std::string xav_t2_air_arm_tgt(auto arm) {
+  return xav_air_id(al_if(al_is_pair(arm), [&]() { return al_head(arm); }, [&]() { return arm; }));
+}
+
+/// Record incoming edge arguments of branch target `arm` (`lbl` or `(lbl a0 ...)`) into `jmap`.
+// local
+[[nodiscard]] AlVal xav_t2_air_add_arm(auto arm, auto jmap) {
+  const auto tgt = xav_t2_air_arm_tgt(arm);
+  if (al_len(tgt) > int64_t{0}) {
+    return al_put(jmap, tgt, al_cons(al_if(al_is_pair(arm), [&]() { return al_tail(arm); }, [&]() { return nullptr; }), al_map_get_or(jmap, tgt, nullptr)));
+  } else {
+    return jmap;
+  }
+}
+
+/// Record incoming edge arguments of `switch` case pairs `((k arm) ...)` into `jmap`.
+// local
+[[nodiscard]] AlVal xav_t2_air_add_sw_arms(auto cases, auto jmap) {
+  if (!al_is_pair(cases)) {
+    return jmap;
+  } else {
+    const auto c = al_head(cases);
+    return xav_t2_air_add_sw_arms(
+      al_tail(cases),
+      al_if((al_is_pair(c) && (xav_list_len(c) >= int64_t{2})), [&]() { return xav_t2_air_add_arm(al_nth(int64_t{1}, c), jmap); }, [&]() { return jmap; })
+    );
+  }
+}
+
+/// Record incoming edge arguments from an AIR-L terminator (`jump`, `br`, `switch`) into `jmap`.
+// local
+[[nodiscard]] AlVal xav_t2_air_add_term_jumps(auto term, auto jmap) {
+  if (!al_is_pair(term)) {
+    return jmap;
+  } else {
+    const auto op = xav_air_id(al_head(term));
+    const auto n = xav_list_len(term);
+    if (al_equal(op, "jump") && (n >= int64_t{2})) {
+      if (al_is_pair(al_nth(int64_t{1}, term))) {
+        return xav_t2_air_add_arm(al_nth(int64_t{1}, term), jmap);
+      } else {
+        const auto tgt = xav_air_id(al_nth(int64_t{1}, term));
+        if (al_len(tgt) > int64_t{0}) {
+          return al_put(jmap, tgt, al_cons(al_tail(al_tail(term)), al_map_get_or(jmap, tgt, nullptr)));
+        } else {
+          return jmap;
+        }
+      }
+    } else if (al_equal(op, "br") && (n >= int64_t{4})) {
+      return xav_t2_air_add_arm(
+        al_nth(int64_t{3}, term),
+        xav_t2_air_add_arm(al_nth(int64_t{2}, term), jmap)
+      );
+    } else if (al_equal(op, "switch") && (n >= int64_t{3})) {
+      return xav_t2_air_add_sw_arms(
+        al_tail(al_tail(al_tail(term))),
+        xav_t2_air_add_arm(al_nth(int64_t{2}, term), jmap)
+      );
+    } else {
+      return jmap;
+    }
+  }
+}
+
+/// Collect `(bname -> param-names)` and `(bname -> list-of-incoming-arg-lists)` across AIR-L blocks `blks`.
 // local
 [[nodiscard]] std::tuple<AlVal, AlVal> xav_t2_air_collect_jumps(auto blks, auto bparams, auto jmap) {
   if (!al_is_pair(blks)) {
@@ -2454,16 +2521,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       }();
       const auto term = al_if(al_is_pair(body), [&]() { return al_head(al_reverse(body)); }, [&]() { return nullptr; });
-      const auto jm1 = [&]() -> AlVal {
-        if (al_is_pair(term) &&
-          al_equal(xav_air_id(al_head(term)), "jump") &&
-          (xav_list_len(term) >= int64_t{3})) {
-          const auto tgt = xav_air_id(al_nth(int64_t{1}, term));
-          return al_put(jmap, tgt, al_cons(al_tail(al_tail(term)), al_map_get_or(jmap, tgt, nullptr)));
-        } else {
-          return jmap;
-        }
-      }();
+      const auto jm1 = xav_t2_air_add_term_jumps(term, jmap);
       return xav_t2_air_collect_jumps(al_tail(blks), bp1, jm1);
     }
   }
@@ -2532,13 +2590,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto op = xav_air_id(al_head(term));
     const auto n = xav_list_len(term);
     if (al_equal(op, "jump") && (n >= int64_t{2})) {
-      return al_list(xav_air_id(al_nth(int64_t{1}, term)));
+      return al_list(xav_t2_air_arm_tgt(al_nth(int64_t{1}, term)));
     } else if (al_equal(op, "br") && (n >= int64_t{4})) {
-      return al_list(xav_air_id(al_nth(int64_t{2}, term)), xav_air_id(al_nth(int64_t{3}, term)));
+      return al_list(
+        xav_t2_air_arm_tgt(al_nth(int64_t{2}, term)),
+        xav_t2_air_arm_tgt(al_nth(int64_t{3}, term))
+      );
     } else if (al_equal(op, "switch") && (n >= int64_t{3})) {
       return xav_t2_air_switch_succs(
         al_tail(al_tail(al_tail(term))),
-        al_list(xav_air_id(al_nth(int64_t{2}, term)))
+        al_list(xav_t2_air_arm_tgt(al_nth(int64_t{2}, term)))
       );
     } else {
       return nullptr;
@@ -2555,7 +2616,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto c = al_head(cases);
     return xav_t2_air_switch_succs(
       al_tail(cases),
-      al_if((al_is_pair(c) && (xav_list_len(c) >= int64_t{2})), [&]() { return al_cons(xav_air_id(al_nth(int64_t{1}, c)), acc); }, [&]() { return acc; })
+      al_if((al_is_pair(c) && (xav_list_len(c) >= int64_t{2})), [&]() { return al_cons(xav_t2_air_arm_tgt(al_nth(int64_t{1}, c)), acc); }, [&]() { return acc; })
     );
   }
 }
@@ -2963,7 +3024,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(op, "call.ind")) {
     return true;
   } else if (al_equal(op, "call.rt") && al_is_pair(rhs) && (xav_list_len(rhs) >= int64_t{2})) {
-    return (!(al_equal(xav_t2_air_call_name(al_nth(int64_t{1}, rhs)), "rt_f64_unbox")));
+    const auto cn = xav_t2_air_call_name(al_nth(int64_t{1}, rhs));
+    return (!(al_equal(cn, "rt_f64_unbox") || al_equal(cn, "rt_w1d_vec_writable")));
   } else {
     return false;
   }

@@ -3091,7 +3091,8 @@ func xaBeX64SelftestC7(_ s: Any?) -> Any? {
         xaBeX64IrHasExactOpP(sxRbp, [44, 2, 5, 1]) != nil &&
         xaBeX64IrHasExactOpP(sxR13, [44, 2, 13, 1]) != nil &&
         !(xaBeX64IrHasOpP(sxRsp, 44) != nil) &&
-        xaBeX64IrHasOpP(sxRsp, 34) != nil &&
+        xaBeX64IrHasExactOpP(sxRsp, [148, 11, 0, 11, 3, 0]) != nil &&
+        (xaBeX64CheckIrOpts(([0, "xfn_sx"], xaAppendFast(sxRsp, [[21]])), nil, 0, true)).0 != nil &&
         xaBeX64IrHasExactOpP(sxR12, [44, 2, 0, 12]) != nil &&
         xaListLen(sxR12) == 1 &&
         xaBeX64IrHasExactOpP(sxD16, [44, 2, 0, 1, 16]) != nil &&
@@ -7677,10 +7678,36 @@ func xaBeX64SelftestC17(_ s: Any?) -> Any? {
         !(xaBeX64IrHasExactOpP(p2RiprChain11, [17, "ext_g", 11]) != nil) &&
         pairp(nth(0, p2RiprJitMv)) &&
         pairp(nth(0, p2RiprJitCh)) &&
-        xaBeX64IrHasExactOpP(p2SetccLive, [140, "l", 8]) != nil &&
-        xaBeX64IrHasExactOpP(p2SetccLive, [141, 8]) != nil &&
-        xaBeX64IrHasExactOpP(p2SetccLive, [6, "ge", 10]) != nil &&
+        !(xaBeX64IrHasOpP(p2SetccLive, 140) != nil) &&
+        !(xaBeX64IrHasOpP(p2SetccLive, 141) != nil) &&
+        xaBeX64IrHasExactOpP(p2SetccLive, [5, "ge", 10]) != nil &&
+        xaBeX64IrHasExactOpP(p2SetccLive, [4, 8, 1]) != nil &&
+        xaBeX64IrHasExactOpP(p2SetccLive, [4, 8, 0]) != nil &&
         !(xaBeX64IrHasOpP(p2SetccLive, 10) != nil) &&
+        ({
+            let mp = xaBeX64LivenessOpt(
+                [
+                    [0, "xfn_setcc_mp"],
+                    [22, 7, 6],
+                    [140, "l", 8],
+                    [141, 8],
+                    [10, 8, 0],
+                    [6, "e", 10],
+                    [1, 0, 8],
+                    [21],
+                    [0, 11],
+                    [4, 8, 3],
+                    [7, 10],
+                    [0, 10],
+                    [14, 0, 8, 5],
+                    [21]
+                ]
+            )
+            return (xaBeX64IrHasExactOpP(mp, [140, "l", 8]) != nil &&
+                xaBeX64IrHasExactOpP(mp, [141, 8]) != nil &&
+                xaBeX64IrHasExactOpP(mp, [6, "ge", 10]) != nil &&
+                !(xaBeX64IrHasOpP(mp, 10) != nil))
+        }()) != nil &&
         xaBeX64IrHasExactOpP(p2SibSt, [2, 0, 5, -16]) != nil &&
         xaBeX64IrHasExactOpP(p2OvlSt, [2, 0, 5, -16]) != nil &&
         xaBeX64IrHasExactOpP(p2SibEsc, [2, 0, 5, -16]) != nil &&
@@ -8844,7 +8871,7 @@ func xaBeX64SelftestC19(_ s: Any?) -> Any? {
                     "r13",
                     xaBeX64IrHasExactOpP(sxR13, [44, 2, 13, 1]),
                     "rsp",
-                    [!(xaBeX64IrHasOpP(sxRsp, 44) != nil), xaBeX64IrHasOpP(sxRsp, 34)],
+                    [!(xaBeX64IrHasOpP(sxRsp, 44) != nil), xaBeX64IrHasExactOpP(sxRsp, [148, 11, 0, 11, 3, 0])],
                     "r12",
                     [xaBeX64IrHasExactOpP(sxR12, [44, 2, 0, 12]), xaListLen(sxR12)],
                     "d16",

@@ -4031,11 +4031,14 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
     Dbg = xa_be_wasm_o(Mc6, "dbg"),
     ShkRoots = xa_append_fast(Tslots, RootFidxs),
     AllNms = xa_append_fast(xa_be_wasm_import_names(Imports, nil), al_nth(2, Fin)),
-    Shk = case (not (Dbg =:= nil orelse Dbg =:= [])) of
-        true -> xa_obj_wasm_pp_shake_dbg(al_nth(0, Fin), Nimp, ShkRoots);
-        false -> case al_truthy(xa_be_wasm_o(Mc6, "compact")) of
-            true -> xa_be_wasm_shake_compact(al_nth(0, Fin), Nimp, ShkRoots, AllNms);
-            false -> xa_obj_wasm_pp_shake(al_nth(0, Fin), Nimp, ShkRoots)
+    Shk = case ((not (Dbg =:= nil orelse Dbg =:= [])) andalso al_truthy(xa_be_wasm_o(Mc6, "compact"))) of
+        true -> xa_be_wasm_shake_compact_dbg(al_nth(0, Fin), Nimp, ShkRoots, AllNms);
+        false -> case (not (Dbg =:= nil orelse Dbg =:= [])) of
+            true -> xa_obj_wasm_pp_shake_dbg(al_nth(0, Fin), Nimp, ShkRoots);
+            false -> case al_truthy(xa_be_wasm_o(Mc6, "compact")) of
+                true -> xa_be_wasm_shake_compact(al_nth(0, Fin), Nimp, ShkRoots, AllNms);
+                false -> xa_obj_wasm_pp_shake(al_nth(0, Fin), Nimp, ShkRoots)
+            end
         end
     end,
     ShkFns = al_car(Shk),

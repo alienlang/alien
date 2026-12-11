@@ -2175,10 +2175,15 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
             xa_tgt_coff_p(TgtDesc);
         false -> nil
     end,
-    ShakeP = ((not al_truthy(UsesJitP)) andalso
-        (not al_truthy(CoffP)) andalso
-        (not al_truthy(xa_cmod_sandbox_p(Cmod0))) andalso
-        al_null(xa_cmod_xcmprof(Cmod0))),
+    ShakeP = case al_truthy(LibP) of
+        true ->
+            (((is_list(Exps) andalso Exps =/= []) orelse (is_list(Cbs) andalso Cbs =/= [])) andalso
+                (not al_truthy(UsesJitP)) andalso
+                (not al_truthy(CoffP)) andalso
+                (not al_truthy(xa_cmod_sandbox_p(Cmod0))) andalso
+                al_null(xa_cmod_xcmprof(Cmod0)));
+        false -> nil
+    end,
     ShkPr = case al_truthy(ShakeP) of
         true -> xa_obj_shake_user_lmod_pair(Lmod, Cmod0, TopFn, FnLblMap, LibP, Exps, Cbs);
         false -> [Lmod, nil, nil]
@@ -2730,9 +2735,14 @@ xa_obj_a64_build_ir(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, 
         (not (Exts =:= nil orelse Exts =:= [])) orelse
         (not (Cbs =:= nil orelse Cbs =:= []))),
     UsesJitP = xa_air_m4b_mod_uses_jit_p(Lmod, BcloPre),
-    ShakeP = ((not al_truthy(UsesJitP)) andalso
-        (not al_truthy(xa_cmod_sandbox_p(Cmod0))) andalso
-        al_null(xa_cmod_xcmprof(Cmod0))),
+    ShakeP = case al_truthy(LibP) of
+        true ->
+            (((is_list(Exps) andalso Exps =/= []) orelse (is_list(Cbs) andalso Cbs =/= [])) andalso
+                (not al_truthy(UsesJitP)) andalso
+                (not al_truthy(xa_cmod_sandbox_p(Cmod0))) andalso
+                al_null(xa_cmod_xcmprof(Cmod0)));
+        false -> nil
+    end,
     ShkPr = case al_truthy(ShakeP) of
         true -> xa_obj_shake_user_lmod_pair(Lmod, Cmod0, TopFn, FnLblMap, LibP, Exps, Cbs);
         false -> [Lmod, nil, nil]

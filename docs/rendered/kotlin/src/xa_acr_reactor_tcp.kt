@@ -420,7 +420,11 @@ private fun xaAcrReactorTcpReadCoreRoutines(): Any? {
                         "let",
                         listOf(listOf("m", "i64", listOf("sys", "mmap", 0L, 50200576L, 3L, 16418L, -1L, 0L))),
                         listOf("if", listOf("or", listOf("<=", "m", 0L), listOf("u>", "m", -4096L)), listOf("ret", 0L)),
-                        listOf("call", "rt_acr_madvise", "m", 50200576L, 15L),
+                        listOf(
+                            "impl",
+                            listOf("linux-kernel", listOf("call", "rt_acr_madvise", "m", 50200576L, 15L)),
+                            listOf("portable", listOf("progn"))
+                        ),
                         listOf(
                             "let-mv",
                             listOf(listOf("seen", "i64"), listOf("ok", "b1")),

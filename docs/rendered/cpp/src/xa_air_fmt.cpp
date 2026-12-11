@@ -565,7 +565,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto n = xa_list_len(form);
     if (al_equal(hd, "kind") && al_equal(n, int64_t{2})) {
       const auto k = xa_air_ident_str(al_nth(int64_t{1}, form));
-      if (al_is_str(k) && (!al_is_null(xa_air_kind_info(k)))) {
+      if (al_is_str(k) && (al_equal(k, "list") || (!al_is_null(xa_air_kind_info(k))))) {
         return xa_air_ok(al_list("kind", k));
       } else {
         return xa_air_err("air-parse: invalid kind in fact");

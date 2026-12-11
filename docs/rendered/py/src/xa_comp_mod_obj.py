@@ -1705,14 +1705,21 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre)
     coff_p = (xa_tgt_coff_p(tgt_desc) if (not (tgt_desc is None)) else None)
     shake_p = (
-        al_bool((not al_truthy(uses_jit_p))) and
         (
-            al_bool((not al_truthy(coff_p))) and
+            (pairp(exps) or pairp(cbs)) and
             (
-                al_bool((not al_truthy(xa_cmod_sandbox_p(cmod0)))) and
-                al_bool((xa_cmod_xcmprof(cmod0) is None))
+                al_bool((not al_truthy(uses_jit_p))) and
+                (
+                    al_bool((not al_truthy(coff_p))) and
+                    (
+                        al_bool((not al_truthy(xa_cmod_sandbox_p(cmod0)))) and
+                        al_bool((xa_cmod_xcmprof(cmod0) is None))
+                    )
+                )
             )
         )
+        if al_truthy(lib_p)
+        else None
     )
     shk_pr = (
         xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs)
@@ -2143,11 +2150,18 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     )
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre)
     shake_p = (
-        al_bool((not al_truthy(uses_jit_p))) and
         (
-            al_bool((not al_truthy(xa_cmod_sandbox_p(cmod0)))) and
-            al_bool((xa_cmod_xcmprof(cmod0) is None))
+            (pairp(exps) or pairp(cbs)) and
+            (
+                al_bool((not al_truthy(uses_jit_p))) and
+                (
+                    al_bool((not al_truthy(xa_cmod_sandbox_p(cmod0)))) and
+                    al_bool((xa_cmod_xcmprof(cmod0) is None))
+                )
+            )
         )
+        if al_truthy(lib_p)
+        else None
     )
     shk_pr = (
         xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs)

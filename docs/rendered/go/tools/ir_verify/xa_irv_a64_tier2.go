@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1830,16 +1830,17 @@ func xavT2StepCallTok(arch string, tgt any, lblToAir any, idx int64, tmap any) a
 		}
 	} else {
 		isAir := alHas(lblToAir, tgt)
+		t1a := func() any { if ((!alTruthy(isAir)) && alEqual(tgt, "rt_w1d_vec_writable") && alHas(tmap, "hclean")) { return alPut(t1, "hclean", "1") }; return t1 }()
 		cname := func() any { if alTruthy(isAir) { return alGet(lblToAir, tgt) }; return tgt }()
 		ck := alCat(func() any { if alTruthy(isAir) { return "cc:" }; return "rcc:" }(), cname)
 		pfx := func() any { if alTruthy(isAir) { return "call:" }; return "rtcall:" }()
-		k := func() any { if alHas(t1, ck) { return alGet(t1, ck) }; return 0 }()
+		k := func() any { if alHas(t1a, ck) { return alGet(t1a, ck) }; return 0 }()
 		if alTruthy(fixnump(k)) {
 			ctok := alCat(pfx, cname, "#", alStr(k))
-			return alPut(alPut(alPut(t1, ck, alWrap((k + 1))), "f:0", ctok), "g:0", ctok)
+			return alPut(alPut(alPut(t1a, ck, alWrap((k + 1))), "f:0", ctok), "g:0", ctok)
 		} else {
 			itok := alCat("inst:", alStr(idx))
-			return alPut(alPut(alPut(t1, ck, "?"), "f:0", itok), "g:0", itok)
+			return alPut(alPut(alPut(t1a, ck, "?"), "f:0", itok), "g:0", itok)
 		}
 	}
 }
@@ -1929,7 +1930,67 @@ func xavT2AirBlkPnames(ps any, acc any) any {
 	}
 }
 
-// Collect `(bname -> param-names)` and `(bname -> list-of-jump-arg-lists)` across AIR-L blocks `blks`.
+// Target block name of a bare label `lbl` or parameterized branch target `(lbl a0 ...)`.
+// local
+func xavT2AirArmTgt(arm any) string {
+	return xavAirId(func() any { if pairp(arm) { return alHead(arm) }; return arm }())
+}
+
+// Record incoming edge arguments of branch target `arm` (`lbl` or `(lbl a0 ...)`) into `jmap`.
+// local
+func xavT2AirAddArm(arm any, jmap any) any {
+	tgt := xavT2AirArmTgt(arm)
+	if (alLen(tgt) > 0) {
+		return alPut(jmap, tgt, alCons(func() any { if pairp(arm) { return alTail(arm) }; return nil }(), alMapGetOr(jmap, tgt, nil)))
+	} else {
+		return jmap
+	}
+}
+
+// Record incoming edge arguments of `switch` case pairs `((k arm) ...)` into `jmap`.
+// local
+func xavT2AirAddSwArms(cases any, jmap any) any {
+	if (!pairp(cases)) {
+		return jmap
+	} else {
+		c := alHead(cases)
+		return xavT2AirAddSwArms(
+			alTail(cases),
+			func() any { if (pairp(c) && (xavListLen(c) >= 2)) { return xavT2AirAddArm(nth(1, c), jmap) }; return jmap }(),
+		)
+	}
+}
+
+// Record incoming edge arguments from an AIR-L terminator (`jump`, `br`, `switch`) into `jmap`.
+// local
+func xavT2AirAddTermJumps(term any, jmap any) any {
+	if (!pairp(term)) {
+		return jmap
+	} else {
+		op := xavAirId(alHead(term))
+		n := xavListLen(term)
+		if (alEqual(op, "jump") && (n >= 2)) {
+			if pairp(nth(1, term)) {
+				return xavT2AirAddArm(nth(1, term), jmap)
+			} else {
+				tgt := xavAirId(nth(1, term))
+				if (alLen(tgt) > 0) {
+					return alPut(jmap, tgt, alCons(alTail(alTail(term)), alMapGetOr(jmap, tgt, nil)))
+				} else {
+					return jmap
+				}
+			}
+		} else if (alEqual(op, "br") && (n >= 4)) {
+			return xavT2AirAddArm(nth(3, term), xavT2AirAddArm(nth(2, term), jmap))
+		} else if (alEqual(op, "switch") && (n >= 3)) {
+			return xavT2AirAddSwArms(alTail(alTail(alTail(term))), xavT2AirAddArm(nth(2, term), jmap))
+		} else {
+			return jmap
+		}
+	}
+}
+
+// Collect `(bname -> param-names)` and `(bname -> list-of-incoming-arg-lists)` across AIR-L blocks `blks`.
 // local
 func xavT2AirCollectJumps(blks any, bparams any, jmap any) (any, any) {
 	if (!pairp(blks)) {
@@ -1945,14 +2006,7 @@ func xavT2AirCollectJumps(blks any, bparams any, jmap any) (any, any) {
 			b0 := alTail(alTail(alTail(blk)))
 			body := func() any { if (pairp(b0) && pairp(alHead(b0)) && alEqual(xavAirId(alHead(alHead(b0))), "attrs")) { return alTail(b0) }; return b0 }()
 			term := func() any { if pairp(body) { return alHead(reverse(body)) }; return nil }()
-			jm1 := func() any {
-				if (pairp(term) && alEqual(xavAirId(alHead(term)), "jump") && (xavListLen(term) >= 3)) {
-					tgt := xavAirId(nth(1, term))
-					return alPut(jmap, tgt, alCons(alTail(alTail(term)), alMapGetOr(jmap, tgt, nil)))
-				} else {
-					return jmap
-				}
-			}()
+			jm1 := xavT2AirAddTermJumps(term, jmap)
 			return xavT2AirCollectJumps(alTail(blks), bp1, jm1)
 		}
 	}
@@ -2021,11 +2075,11 @@ func xavT2AirTermSuccs(term any) any {
 		op := xavAirId(alHead(term))
 		n := xavListLen(term)
 		if (alEqual(op, "jump") && (n >= 2)) {
-			return []any{xavAirId(nth(1, term))}
+			return []any{xavT2AirArmTgt(nth(1, term))}
 		} else if (alEqual(op, "br") && (n >= 4)) {
-			return []any{xavAirId(nth(2, term)), xavAirId(nth(3, term))}
+			return []any{xavT2AirArmTgt(nth(2, term)), xavT2AirArmTgt(nth(3, term))}
 		} else if (alEqual(op, "switch") && (n >= 3)) {
-			return xavT2AirSwitchSuccs(alTail(alTail(alTail(term))), []any{xavAirId(nth(2, term))})
+			return xavT2AirSwitchSuccs(alTail(alTail(alTail(term))), []any{xavT2AirArmTgt(nth(2, term))})
 		} else {
 			return nil
 		}
@@ -2041,7 +2095,7 @@ func xavT2AirSwitchSuccs(cases any, acc any) any {
 		c := alHead(cases)
 		return xavT2AirSwitchSuccs(
 			alTail(cases),
-			func() any { if (pairp(c) && (xavListLen(c) >= 2)) { return alCons(xavAirId(nth(1, c)), acc) }; return acc }(),
+			func() any { if (pairp(c) && (xavListLen(c) >= 2)) { return alCons(xavT2AirArmTgt(nth(1, c)), acc) }; return acc }(),
 		)
 	}
 }
@@ -2399,7 +2453,8 @@ func xavT2AirHeapWriteP(op string, rhs any) bool {
 		alEqual(op, "call.ind")) {
 		return true
 	} else if (alEqual(op, "call.rt") && pairp(rhs) && (xavListLen(rhs) >= 2)) {
-		return (!(alEqual(xavT2AirCallName(nth(1, rhs)), "rt_f64_unbox")))
+		cn := xavT2AirCallName(nth(1, rhs))
+		return (!(alEqual(cn, "rt_f64_unbox") || alEqual(cn, "rt_w1d_vec_writable")))
 	} else {
 		return nil
 	}
