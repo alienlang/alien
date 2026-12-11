@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tests/media/wasm_parity_test.aln -- Mobile Media Wasm32 codec & media promotion suite (Waves 5..13).
-;;; Builds and runs all 48 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
+;;; tests/media/wasm_parity_test.aln -- Mobile Media Wasm32 codec & media promotion suite (Waves 5..14).
+;;; Builds and runs all 49 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
 ;;; under explicit --wasm-max-pages 4096 on pinned Node (v24.19.0) and Bun (1.3.11), comparing canonical
 ;;; UTF-8 SHA-256 transcripts against BOTH live native x86-64 -O2 AND pinned digest constants, plus 4
 ;;; automated negative transport/version self-tests.
@@ -538,9 +538,18 @@
                "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
                "(str (img/image-byte-at dec 0))))))))) "
                "(cat g \"|\" r))")
-          "174541712dc3662278cd7c8fbbd656370725bf8ed9644c77348b5ddb3ef182de")))
+          "174541712dc3662278cd7c8fbbd656370725bf8ed9644c77348b5ddb3ef182de")
+    (list "w14_webp_vp8_tile"
+          (cat "(import result :as res)\n(import webp_vp8_decode :as vd)\n(import webp_vp8_tile :as vt)\n"
+               (probe-hex-dec-fn))
+          (cat "(let* ((raw (phex-dec \"52494646520000005745425056503820460000005002009d012a0300030001103425a402744c807e8001d9b75b180000fef93d25b1a3740af900c62427cf8f529d0df2750375408282af5570bf5e0dfa8a8e9c6fad872a000000\")) "
+               "(r1 (match (vt/vp8-decode-yuv-prefix raw 20 90 1 t 100000) ((res/Err e) e) "
+               "((res/Ok p) (let ((y (vd/vp8yuv-y (car p)))) (cat (str (vd/vp8yuv-width (car p))) \"x\" (str (vd/vp8yuv-height (car p))) \":\" (str (cdr p)) \":\" (psha (bytes-from-tvec y 0 (u8-vec-len y)))))))) "
+               "(r2 (match (vt/vp8-decode-yuv-prefix raw 20 90 1 t 10) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+               "(cat r1 \"|\" r2))")
+          "d6ba40d7409f3231097a6a69fdf191f0b25cb2f48a47ac767e4e3a5b4c51422b")))
 
-;; All 36 promoted Wasm32 parity probes (covering 48 promoted modules).
+;; All 37 promoted Wasm32 parity probes (covering 49 promoted modules).
 (def- promoted-probes () -> (list (list str)) !fs-ro
   (append (promoted-codec-probes)
           (append (promoted-jpeg-probes)
@@ -1811,7 +1820,8 @@
              (b3 (build-sdk-wasm-opt alien neg-src neg-s t))
              (b4 (build-sdk-wasm-opt alien neg-src neg-u nil))
              (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-opts"
-                            "media_tile/media-decode-region" "media_meta/media-extract-meta")))
+                            "media_tile/media-decode-region" "media_meta/media-extract-meta"
+                            "webp_vp8_tile/vp8-decode-yuv-prefix")))
         (if (or (not (= b1 0)) (not (= b2 0)) (not (= b3 0)) (not (= b4 0)))
           (progn (print "[FAIL] wasm32 reachability audit: unstripped/neg1 build failed") 1)
           (let* ((r-dec (sh/exec-cmd (append (list eng js "forbid" dec-s dec-u) targets) ""))
@@ -1827,7 +1837,25 @@
                (progn (print (cat "[FAIL] wasm32 reachability audit (neg1 leak did not fail closed): " (s/trim (cat (at r-neg1 2) (at r-neg1 1))))) 1))
               ((not (= (at r-neg2 0) 0))
                (progn (print (cat "[FAIL] wasm32 reachability audit (neg2 export mutation): " (s/trim (cat (at r-neg2 2) (at r-neg2 1))))) 1))
-              (t (progn (print "[PASS] wasm32 §6.2 emitted-Wasm non-custom-section identity + reachability audit (decode forbid 5 + full require 5 + 2 neg self-tests)") 0)))))))))
+              (t (progn (print "[PASS] wasm32 §6.2 emitted-Wasm non-custom-section identity + reachability audit (decode forbid 6 + full require 6 + 2 neg self-tests)") 0)))))))))
+
+;; Runs examples/media/studio/e2e_test.mjs against dist when supported (or prebuilt studio dist), else prints [SKIP].
+(def- run-studio-e2e-check ((dist str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs-ro !exec)
+  (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st))
+                   ((equal (car bun-st) "ok") (cdr bun-st))
+                   (t ""))))
+    (if (fx= (len eng) 0)
+      (progn (print "[SKIP] studio e2e_test.mjs: no node/bun runtime found") 0)
+      (let* ((e2e "examples/media/studio/e2e_test.mjs")
+             (src (read-file e2e))
+             (has-argv (s/contains src "process.argv"))
+             (has-local (sh/file-p "examples/media/studio/dist/alien_media_full.wasm")))
+        (if (or has-argv has-local)
+          (let ((r (sh/exec-cmd (if has-argv (list eng e2e dist) (list eng e2e)) "")))
+            (if (= (at r 0) 0)
+              (progn (print (cat "[PASS] studio e2e_test.mjs: " (s/trim (at r 1)))) 0)
+              (progn (print (cat "[FAIL] studio e2e_test.mjs: " (s/trim (cat (at r 2) (at r 1))))) 1)))
+          (progn (print "[SKIP] studio e2e_test.mjs: requires argv[2] dist support or examples/media/studio/dist") 0))))))
 
 ;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on available engines.
 ;; Returns (list fail-count status-tag) where status-tag is "ok", "build-only", or "fail".
@@ -1837,8 +1865,8 @@
          (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/media_mobile/web/build_web.aln" dist alien) "")))
     (if (not (= (at b 0) 0))
       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0))
-      (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 732782 280802)
-                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1423193 553989)))
+      (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 664000 259500)
+                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1363000 538000)))
              (f-reach (if (= f-sz 0) (run-wasm-reach-audit alien tmp dist node-st bun-st) 0)))
         (cond
           ((not (= (+ f-sz f-reach) 0)) (list (+ f-sz f-reach) 0))
@@ -1854,7 +1882,8 @@
                               (if (= (at r 0) 0)
                                 0
                                 (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
-                  (f (+ (run1 node-st "node") (run1 bun-st "bun")))
+                  (f-e2e (run-studio-e2e-check dist node-st bun-st))
+                  (f (+ (+ (run1 node-st "node") (run1 bun-st "bun")) f-e2e))
                   (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
              (if (= f 0)
                (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/26 exports, raw+bridge) on " eng-label)) (list 0 1))
@@ -1895,7 +1924,7 @@
              (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (+ f-r5 (+ f-websdk (nth 0 f-neg-l)))))))))))))))
         (if (= tot 0)
           (progn
-            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=48 cells=4 h4=1 websdk="
+            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk="
                         (if (= websdk-rt 1) "rt" "build-only") " neg=4"))
             0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
