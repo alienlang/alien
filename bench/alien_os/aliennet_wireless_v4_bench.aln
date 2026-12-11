@@ -61,12 +61,65 @@
            (b3 (sdu-byte-chk (cdr r3))))
       (feed-4slot-round (car r3) f0 f1 f2 f3 e0 e1 e2 e3 (fx+ idx 1) (fx+ acc (fx+ b0 (fx+ b1 (fx+ b2 b3))))))))
 
-;; Run n iterations of 4-slot 40-fragment interleaved BLE reassembly.
-(def- bench-4slot-ble-loop ((p bv4/BleV4Pool) (f0 str) (f1 str) (f2 str) (f3 str)
-                           (e0 i64) (e1 i64) (e2 i64) (e3 i64) (n i64) (acc i64)) -> i64
-  (if (fx<= n 0) acc
-    (bench-4slot-ble-loop p f0 f1 f2 f3 e0 e1 e2 e3 (fx- n 1)
-                          (feed-4slot-round p f0 f1 f2 f3 e0 e1 e2 e3 0 acc))))
+;; Convert byte string s into u8-vec.
+(def- str-to-uv ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; Pack 4 x 10 fragments into ONE contiguous 1,280 B u8-vec (slot * 320 + idx * 32) + 20 B u16 lengths.
+(def- pack-slot-frags ((f str) (slot i64) (idx i64) (fpack !u8-vec)) -> !u8-vec
+  (if (fx>= idx 10)
+    fpack
+    (let* ((s (frag-at f idx))
+           (off (fx+ (fx* slot 320) (fxshl idx 5))))
+      (pack-slot-frags f slot (fx+ idx 1) (u8-vec-copy-str fpack off s)))))
+
+;; Pack the 10 fragment lengths (27 x 9, 17 x 1) into a 20 B u8-vec.
+(def- pack-flens ((f str) (idx i64) (flens !u8-vec)) -> !u8-vec
+  (if (fx>= idx 10)
+    flens
+    (pack-flens f (fx+ idx 1) (u8-vec-set-u16 flens (fxshl idx 1) (len (frag-at f idx))))))
+
+;; Pack slot-idx, pb, hci-handle, handle-epoch into meta i64 for ble-v4-pool-buf-acl-rx!.
+(def- mk-rx-meta ((si i64) (pb i64) (hh i64) (ep i64)) -> i64
+  (fxor si (fxor (fxshl pb 2) (fxor (fxshl hh 4) (fxshl ep 16)))))
+
+;; Round an f64 to 2 decimal places for honest ns/op reporting (zero integer truncation).
+(def- round2 ((x f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* x 100.0) 0.5))) 100.0))
+
+;; Feed fragment idx across all 4 BLE slots in interleaved order (0..3) using zero-alloc flat pool buffer (5 params).
+;; Strictly requires status == 0 on pending fragments (idx < 9) and status == 256 on completion (idx == 9); errors fail closed.
+(def- feed-4slot-buf-round ((pbuf !u8-vec) (fpack &u8-vec) (flens &u8-vec) (idx i64) (acc i64)) -> !u8-vec
+  (if (fx>= idx 10)
+    (u8-vec-set-u56 pbuf 2256 acc)
+    (let* ((pb (if (fx= idx 0) 2 1))
+           (foff (fxshl idx 5))
+           (fl (u8-vec-u16-at flens (fxshl idx 1)))
+           (want (if (fx= idx 9) 256 0))
+           ((pbuf !u8-vec) (bv4/ble-v4-pool-buf-acl-rx! pbuf (mk-rx-meta 0 pb 100 1) fpack foff fl))
+           (n0 (bv4/ble-v4-pool-buf-sdu-len pbuf))
+           (b0 (if (fx= n0 256) (fx+ (u8-vec-ref pbuf 0) (u8-vec-ref pbuf 255)) 0))
+           ((pbuf !u8-vec) (bv4/ble-v4-pool-buf-acl-rx! pbuf (mk-rx-meta 1 pb 101 1) fpack (fx+ 320 foff) fl))
+           (n1 (bv4/ble-v4-pool-buf-sdu-len pbuf))
+           (b1 (if (fx= n1 256) (fx+ (u8-vec-ref pbuf 560) (u8-vec-ref pbuf 815)) 0))
+           ((pbuf !u8-vec) (bv4/ble-v4-pool-buf-acl-rx! pbuf (mk-rx-meta 2 pb 102 1) fpack (fx+ 640 foff) fl))
+           (n2 (bv4/ble-v4-pool-buf-sdu-len pbuf))
+           (b2 (if (fx= n2 256) (fx+ (u8-vec-ref pbuf 1120) (u8-vec-ref pbuf 1375)) 0))
+           ((pbuf !u8-vec) (bv4/ble-v4-pool-buf-acl-rx! pbuf (mk-rx-meta 3 pb 103 1) fpack (fx+ 960 foff) fl))
+           (n3 (bv4/ble-v4-pool-buf-sdu-len pbuf))
+           (b3 (if (fx= n3 256) (fx+ (u8-vec-ref pbuf 1680) (u8-vec-ref pbuf 1935)) 0)))
+      (if (not (and (fx= n0 want) (fx= n1 want) (fx= n2 want) (fx= n3 want)))
+        (error "ble v4 unexpected pool status during 4-slot benchmark")
+        (feed-4slot-buf-round pbuf fpack flens (fx+ idx 1)
+                              (fx+ acc (fx+ b0 (fx+ b1 (fx+ b2 b3)))))))))
+
+;; Run n iterations of zero-alloc 4-slot 40-fragment interleaved BLE reassembly (5 params).
+(def- bench-4slot-ble-buf-loop ((pbuf !u8-vec) (fpack &u8-vec) (flens &u8-vec) (n i64) (acc i64)) -> !u8-vec
+  (if (fx<= n 0)
+    (u8-vec-set-u56 pbuf 2264 acc)
+    (let* (((pbuf !u8-vec) (feed-4slot-buf-round pbuf fpack flens 0 acc))
+           (acc2 (u8-vec-u56-at pbuf 2256)))
+      (bench-4slot-ble-buf-loop pbuf fpack flens (fx- n 1) acc2))))
 
 ;; Run n iterations of WL4-R5 scalar failover route decision root with varying non-hoistable inputs.
 (def- bench-wl4-r5-loop ((unauth-zone i64) (n i64) (acc i64)) -> i64
@@ -75,13 +128,14 @@
            (ok (wla4/os-wl-v4-failover-route-ok 1 1 1 unauth-zone tm 1 0 0 1 1 1 0 0)))
       (bench-wl4-r5-loop unauth-zone (fx- n 1) (if ok (fx+ acc 1) acc)))))
 
-;; Run n iterations of AOSWL1 v2 encode + decode + WV1..WV16 validate.
-(def- bench-v2-codec-loop ((p wlp2/WlPolicyV2) (aosh1 wlp1/Aosh1Summary) (vp0 v4abi/Aosvp1Summary)
-                           (ns v4abi/WlV4NetSummary) (n i64) (acc i64)) -> i64
-  (if (fx<= n 0) acc
-    (let* ((w (res/ok-val (wlp2/os-wl-policy-v2-encode p)))
-           (d (res/ok-val (wlp2/os-wl-policy-v2-decode-and-validate w (wlp1/WL-PROF-T3-HW) aosh1 nil vp0 ns))))
-      (bench-v2-codec-loop p aosh1 vp0 ns (fx- n 1) (fx+ acc (len w))))))
+;; Run n iterations of self-contained zero-alloc AOSWL1 v2 encode-buf! + validate-wire-buf.
+(def- bench-v2-codec-loop ((p wlp2/WlPolicyV2) (out !u8-vec) (n i64) (acc i64)) -> !u8-vec
+  (if (fx<= n 0)
+    (u8-vec-set-u56 out 512 acc)
+    (let* (((out !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p out))
+           (wl (u8-vec-u16-at out 510))
+           (oklen (wlp2/os-wl-policy-v2-validate-wire-buf out wl)))
+      (bench-v2-codec-loop p out (fx- n 1) (fx+ acc oklen)))))
 
 ;; Read handle-epoch of slot idx.
 (def- slot-ep ((p bv4/BleV4Pool) (idx i64)) -> i64
@@ -96,22 +150,38 @@
          (p4 (res/ok-val (bv4/ble-v4-slot-open p3 3 103)))
          (e0 (slot-ep p4 0)) (e1 (slot-ep p4 1)) (e2 (slot-ep p4 2)) (e3 (slot-ep p4 3))
          (f0 (mk-l2cap-256 65)) (f1 (mk-l2cap-256 66)) (f2 (mk-l2cap-256 67)) (f3 (mk-l2cap-256 68))
-         ;; Warmup
-         (_w1 (bench-4slot-ble-loop p4 f0 f1 f2 f3 e0 e1 e2 e3 1000 0))
+         ;; Pre-validate exact parity between immutable BleV4Pool and flat !u8-vec pool buffer
+         (imm-chk (feed-4slot-round p4 f0 f1 f2 f3 e0 e1 e2 e3 0 0))
+         ((fpk0 !u8-vec) (pack-slot-frags f0 0 0 (u8-vec-make 1280 0)))
+         ((fpk1 !u8-vec) (pack-slot-frags f1 1 0 fpk0))
+         ((fpk2 !u8-vec) (pack-slot-frags f2 2 0 fpk1))
+         ((fpk3 !u8-vec) (pack-slot-frags f3 3 0 fpk2))
+         ((flens !u8-vec) (pack-flens f0 0 (u8-vec-make 20 0)))
+         ((pb0 !u8-vec) (bv4/ble-v4-pool-buf-new))
+         ((pb1 !u8-vec) (bv4/ble-v4-pool-buf-open-slot! pb0 0 100 1))
+         ((pb2 !u8-vec) (bv4/ble-v4-pool-buf-open-slot! pb1 1 101 1))
+         ((pb3 !u8-vec) (bv4/ble-v4-pool-buf-open-slot! pb2 2 102 1))
+         ((pb4 !u8-vec) (bv4/ble-v4-pool-buf-open-slot! pb3 3 103 1))
+         ((pb-chk !u8-vec) (feed-4slot-buf-round pb4 fpk3 flens 0 0))
+         (buf-chk (u8-vec-u56-at pb-chk 2256))
+         (_ (if (not (fx= imm-chk buf-chk)) (error "ble v4 immutable vs flat-buf parity mismatch")))
+         ;; Warmup & measure 4-slot BLE
+         ((pb-w !u8-vec) (bench-4slot-ble-buf-loop pb-chk fpk3 flens 1000 0))
          (t0 (sys-time-ns))
-         (c-ble (bench-4slot-ble-loop p4 f0 f1 f2 f3 e0 e1 e2 e3 10000 0))
+         ((pb-r !u8-vec) (bench-4slot-ble-buf-loop pb-w fpk3 flens 10000 0))
          (t1 (sys-time-ns))
-         (ble-ns (fx/ (fx- t1 t0) 10000))
+         (c-ble (u8-vec-u56-at pb-r 2264))
+         (ble-ns (round2 (f64/ (f64 (fx- t1 t0)) 10000.0)))
          ;; WL4-R5 scalar root (100,000 ops accept & reject)
          (_w2 (bench-wl4-r5-loop 3 1000 0))
          (t2 (sys-time-ns))
          (c-r5a (bench-wl4-r5-loop 3 100000 0))
          (t3 (sys-time-ns))
-         (r5a-ns (fx/ (fx- t3 t2) 100000))
+         (r5a-ns (round2 (f64/ (f64 (fx- t3 t2)) 100000.0)))
          (t4 (sys-time-ns))
          (c-r5r (bench-wl4-r5-loop 2 100000 0))
          (t5 (sys-time-ns))
-         (r5r-ns (fx/ (fx- t5 t4) 100000))
+         (r5r-ns (round2 (f64/ (f64 (fx- t5 t4)) 100000.0)))
          ;; AOSWL1 v2 encode + decode + full WV1..WV16 validate (5,000 ops)
          (pfo (wlp2/os-wl-demo-policy-v2-failover))
          (afo (wlp1/make-aosh1summary
@@ -126,11 +196,22 @@
          (ns (v4abi/make-wlv4netsummary 7 t 0
                (list (v4abi/make-wlv4netifcsummary 1 1 t t nil nil nil nil t 1500)
                      (v4abi/make-wlv4netifcsummary 2 2 t nil nil t nil nil nil 1400))))
-         (_w3 (bench-v2-codec-loop pfo afo vp0 ns 500 0))
+         ;; Pre-validate exact byte-for-byte parity between immutable AOSWL1 v2 codec and self-contained buf codec
+         (ref-w (res/ok-val (wlp2/os-wl-policy-v2-encode pfo)))
+         (_ref-d (res/ok-val (wlp2/os-wl-policy-v2-decode-and-validate ref-w (wlp1/WL-PROF-T3-HW) afo nil vp0 ns)))
+         (ref-uv (str-to-uv ref-w))
+         ((v2-out0 !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! pfo (u8-vec-make 528 0)))
+         (v2-len0 (u8-vec-u16-at v2-out0 510))
+         (v2-val0 (wlp2/os-wl-policy-v2-validate-wire-buf v2-out0 v2-len0))
+         (_ (if (not (and (fx= v2-len0 (len ref-w)) (fx= v2-val0 (len ref-w))
+                          (u8-vec-eq-range v2-out0 0 ref-uv 0 (len ref-w))))
+              (error "aoswl1 v2 immutable vs buf codec parity mismatch")))
+         ((v2-w !u8-vec) (bench-v2-codec-loop pfo v2-out0 500 0))
          (t6 (sys-time-ns))
-         (c-v2 (bench-v2-codec-loop pfo afo vp0 ns 5000 0))
+         ((v2-r !u8-vec) (bench-v2-codec-loop pfo v2-w 5000 0))
          (t7 (sys-time-ns))
-         (v2-ns (fx/ (fx- t7 t6) 5000)))
+         (c-v2 (u8-vec-u56-at v2-r 512))
+         (v2-ns (round2 (f64/ (f64 (fx- t7 t6)) 5000.0))))
     (print (cat "{\"ble_4slot_40frag_ns\":" (str ble-ns)
                 ",\"ble_checksum\":" (str c-ble)
                 ",\"wl4_r5_accept_ns\":" (str r5a-ns)
