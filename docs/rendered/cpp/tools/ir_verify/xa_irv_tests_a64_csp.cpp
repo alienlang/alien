@@ -2696,6 +2696,72 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_gc_r14_cases_b() {
   return std::vector<AlVal>{
     al_list(
+      "a64-r14-neg-r1-copied-fp-alias-kill",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_r14n5b",
+        int64_t{2},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r14n5b"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("ldur-x"), int64_t{10}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("mov-rr"), int64_t{11}, int64_t{29}),
+          sexp(al_sym("movz"), int64_t{12}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{12}, int64_t{11}, int64_t{-24}),
+          sexp(al_sym("tst-bm"), int64_t{10}, int64_t{0}, int64_t{2}),
+          sexp(al_sym("bcond"), "ne", int64_t{1}),
+          sexp(al_sym("ldur-x"), int64_t{13}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("ubfm"), int64_t{13}, int64_t{13}, int64_t{63}, int64_t{62}),
+          sexp(al_sym("stur-x"), int64_t{13}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("lbl"), int64_t{1}),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    al_list(
+      "a64-r14-neg-r1-cmprlsl-clobbers-tst",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_r14n5c",
+        int64_t{2},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r14n5c"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("ldur-x"), int64_t{10}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("tst-bm"), int64_t{10}, int64_t{0}, int64_t{2}),
+          sexp(al_sym("movz"), int64_t{11}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("cmp-r-lsl"), int64_t{11}, int64_t{11}, int64_t{1}),
+          sexp(al_sym("bcond"), "ne", int64_t{1}),
+          sexp(al_sym("ldur-x"), int64_t{13}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("ubfm"), int64_t{13}, int64_t{13}, int64_t{63}, int64_t{62}),
+          sexp(al_sym("stur-x"), int64_t{13}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("lbl"), int64_t{1}),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    al_list(
       "a64-r14-neg-r1-ubfm-lsl1-raw",
       nullptr,
       xav_a64_r14_v1(

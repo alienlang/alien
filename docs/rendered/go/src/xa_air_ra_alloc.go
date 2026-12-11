@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 257 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1197,17 +1197,27 @@ func xaAirRaLxFitsClassP(occ any, rs any, s any, cls any) any {
 	}
 }
 
-// True when pure copy `iv` may take its source's register (occupancy `occ`): it is live across no call, safepoint or
-// clobber (so no save plan or scrub ever sees two co-located copies) and conflicts only with members of its copy class.
+// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
+// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 func xaAirRaLxCopyFitsP(occ any, iv any, rs any, s any) any {
 	r := xaAirRaIvCroot(iv)
 	return alAnd(
 		(!(r == nil)),
 		func() any {
 			return alAnd(
-				(!alTruthy(xaAirRaIvCrossesAnyP(iv))),
+				(alVecRef(iv, 4) == nil),
 				func() any {
-					return xaAirRaLxFitsClassP(occ, rs, s, r)
+					return alAnd(
+						(alVecRef(iv, 5) == nil),
+						func() any {
+							return alAnd(
+								(!(alEq(xaAirRaIvXp(iv), alSym("csp")))),
+								func() any {
+									return xaAirRaLxFitsClassP(occ, rs, s, r)
+								},
+							)
+						},
+					)
 				},
 			)
 		},
@@ -1335,9 +1345,41 @@ func xaAirRaAllocSlot(actHeap any, freeHeap any, nextIdx any, s any, e any) any 
 	}
 }
 
-// Pack spill homes by closed intervals, never reusing a slot at a touching boundary. Keep traced and raw homes separate.
-// Doing this after all evictions gives every spill the same reuse opportunities, regardless of discovery order.
-func xaAirRaPackSpillSlots(ivs any, allowGcP any, locs any, ga any, gf any, gn any, ra any, rf any, rn any, sizes any) any {
+// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
+// (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+// local
+func xaAirRaSpillCcKey(iv any, allowGcP any) any {
+	rk := xaAirRaRepKind(alVecRef(iv, 1))
+	if alEq(rk, alSym("simd")) {
+		return nil
+	} else if (alTruthy(alVecRef(iv, 4)) || alTruthy(alVecRef(iv, 5)) || alEq(xaAirRaIvXp(iv), alSym("csp"))) {
+		return nil
+	} else {
+		return alCons(xaAirRaIvClass(iv), func() any { if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) { return alSym("gc") }; return alSym("raw") }())
+	}
+}
+
+// Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
+// local
+func xaAirRaSpillCcEnds(ivs any, allowGcP any, acc any) any {
+	if (ivs == nil) {
+		return acc
+	} else {
+		iv := alHead(ivs)
+		k := xaAirRaSpillCcKey(iv, allowGcP)
+		e := alVecRef(iv, 3)
+		cur := func() any { if (k == nil) { return nil }; return alGet(acc, k) }()
+		return xaAirRaSpillCcEnds(
+			alTail(ivs),
+			allowGcP,
+			func() any { if ((!(k == nil)) && ((cur == nil) || (e > cur))) { return alPut(acc, k, e) }; return acc }(),
+		)
+	}
+}
+
+// Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
+// across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
+func xaAirRaPackSpillSlots(ivs any, allowGcP any, locs any, ga any, gf any, gn any, ra any, rf any, rn any, sizes any, cends any, cslots any) any {
 	if (ivs == nil) {
 		return []any{locs, gn, rn, sizes}
 	} else {
@@ -1345,36 +1387,62 @@ func xaAirRaPackSpillSlots(ivs any, allowGcP any, locs any, ga any, gf any, gn a
 		vid := alVecRef(iv, 0)
 		rk := xaAirRaRepKind(alVecRef(iv, 1))
 		s := alVecRef(iv, 2)
-		e := alVecRef(iv, 3)
-		if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) {
-			a := xaAirRaAllocSlot(ga, gf, gn, s, e)
+		ck := xaAirRaSpillCcKey(iv, allowGcP)
+		hit := func() any { if (ck == nil) { return nil }; return alGet(cslots, ck) }()
+		if (!(hit == nil)) {
 			return xaAirRaPackSpillSlots(
 				alTail(ivs),
 				allowGcP,
-				alPut(locs, vid, []any{alSym("gc-slot"), alHead(a)}),
-				nth(1, a),
-				nth(2, a),
-				nth(3, a),
+				alPut(locs, vid, hit),
+				ga,
+				gf,
+				gn,
 				ra,
 				rf,
 				rn,
 				sizes,
+				cends,
+				cslots,
 			)
 		} else {
-			a := xaAirRaAllocSlot(ra, rf, rn, s, e)
-			slot := alHead(a)
-			return xaAirRaPackSpillSlots(
-				alTail(ivs),
-				allowGcP,
-				alPut(locs, vid, []any{alSym("raw-slot"), slot}),
-				ga,
-				gf,
-				gn,
-				nth(1, a),
-				nth(2, a),
-				nth(3, a),
-				func() any { if alEq(rk, alSym("simd")) { return alPut(sizes, slot, 16) }; return sizes }(),
-			)
+			e0 := alVecRef(iv, 3)
+			e := func() any { if ((!(ck == nil)) && alHas(cends, ck)) { return alGet(cends, ck) }; return e0 }()
+			if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) {
+				a := xaAirRaAllocSlot(ga, gf, gn, s, e)
+				loc := []any{alSym("gc-slot"), alHead(a)}
+				return xaAirRaPackSpillSlots(
+					alTail(ivs),
+					allowGcP,
+					alPut(locs, vid, loc),
+					nth(1, a),
+					nth(2, a),
+					nth(3, a),
+					ra,
+					rf,
+					rn,
+					sizes,
+					cends,
+					func() any { if (ck == nil) { return cslots }; return alPut(cslots, ck, loc) }(),
+				)
+			} else {
+				a := xaAirRaAllocSlot(ra, rf, rn, s, e)
+				slot := alHead(a)
+				loc := []any{alSym("raw-slot"), slot}
+				return xaAirRaPackSpillSlots(
+					alTail(ivs),
+					allowGcP,
+					alPut(locs, vid, loc),
+					ga,
+					gf,
+					gn,
+					nth(1, a),
+					nth(2, a),
+					nth(3, a),
+					func() any { if alEq(rk, alSym("simd")) { return alPut(sizes, slot, 16) }; return sizes }(),
+					cends,
+					func() any { if (ck == nil) { return cslots }; return alPut(cslots, ck, loc) }(),
+				)
+			}
 		}
 	}
 }
@@ -1386,8 +1454,10 @@ func xaAirRaLxSpillHomes(st any, allowGcP any) any {
 	if (spills == nil) {
 		return []any{locs, 0, 0, map[any]any{}}
 	} else {
+		sorted := xaAirRaSort(spills, alSym("iv-start"))
+		cends := xaAirRaSpillCcEnds(sorted, allowGcP, map[any]any{})
 		return xaAirRaPackSpillSlots(
-			xaAirRaSort(spills, alSym("iv-start")),
+			sorted,
 			allowGcP,
 			locs,
 			nil,
@@ -1396,6 +1466,8 @@ func xaAirRaLxSpillHomes(st any, allowGcP any) any {
 			nil,
 			nil,
 			0,
+			map[any]any{},
+			cends,
 			map[any]any{},
 		)
 	}
@@ -1921,7 +1993,7 @@ func xaAirRaLxContext(target any, clobMap any, allowGcP any, allowRawRootP any, 
 		xaAirRaTgtCallerMask(target),
 		func() any { if ((softM == nil) || (alLen(softM) == 0)) { return nil }; return xaAirRaLxSoftVec(0, alLen(names), names, softM, nil) }(),
 		rp,
-		xaAirRaLxRawCopied(ivs, map[any]any{}),
+		func() any { if alTruthy(allowRawRootP) { return map[any]any{} }; return xaAirRaLxRawCopied(ivs, map[any]any{}) }(),
 	}
 }
 

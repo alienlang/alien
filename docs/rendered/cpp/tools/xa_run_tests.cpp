@@ -3692,6 +3692,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{180}
     ),
     xrt_cmd_job(
+      "wasm32-codegen-opt",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "wasm32-simd-2x128",
       "",
       xrt_aln_script(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nullptr),
@@ -3839,6 +3847,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       "alien-s-freestanding-e2e",
       "",
       xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
+      "lib-cold-attach-syscall",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nullptr),
       env,
       wd,
       int64_t{180}

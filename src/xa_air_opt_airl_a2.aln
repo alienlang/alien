@@ -1644,17 +1644,27 @@
   (if (or (null hi) (< hi 0) (fx<= step 1)) hi (- hi (mod hi step))))
 
 ;; Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-;; and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
-(def xa-air-opt-dp-fast-sub (one op dty args facts attrs valtbl add-m0)
+;; CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
+;; regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
+(def xa-air-opt-dp-fast-sub (one op dty args facts attrs valtbl ptr-m add-m0)
   (cond
     ((not (and one (equal dty "i64") (null facts) (null attrs))) nil)
     ((and (equal op "l.load") (pairp args) (pairp (cdr args)) (pairp (cddr args))
           (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 args))) "i64")
           (eq (xa-air-v-op-tag (nth 1 args)) 'var)
           (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i) (= (xa-air-v-op-arg1 (nth 2 args)) 3))
-     (let* ((fs (xa-air-v-val-facts (xa-air-v-op-arg1 (nth 1 args)) valtbl))
-            (k (if (xa-air-dp-vec-kind-p fs) (xa-air-dp-len-is-fact fs) nil)))
-       (if (null k) nil (cons 'imm k))))
+     (let* ((vn (xa-air-v-op-arg1 (nth 1 args)))
+            (rv (let ((r (if (fx> (map-len ptr-m) 0) (get ptr-m (cat "ref:" vn)) nil))) (if (null r) vn r)))
+            (fs (xa-air-v-val-facts vn valtbl))
+            (vk (xa-air-dp-vec-kind-p fs))
+            (k (if vk (xa-air-dp-len-is-fact fs) nil)))
+       (cond
+         ((not (null k)) (cons 'imm k))
+         ((or vk (and (fx> (map-len ptr-m) 0)
+                      (or (has ptr-m (cat "s104:" vn)) (has ptr-m (cat "s104:" rv)))))
+          (let* ((ck (cat "vl:" rv)) (hit (get add-m0 ck)))
+            (if (null hit) (cons 'rec ck) (cons 'hit hit))))
+         (t nil))))
     ((and (equal op "l.val.bits") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
      (let* ((vn (xa-air-v-op-arg1 (car args)))
             (fs (xa-air-v-val-facts vn valtbl)))
@@ -2937,7 +2947,7 @@
                 (xa-air-v-param-facts (car (xa-air-fn-params lcal))) nil))
          (dp-keep (null (xa-air-opt-dp-fast-sub t "l.load" "i64"
                           (list (list 'imm-type "i64") (list 'var "v") (list 'imm-i 3))
-                          (list (list "len-of" "v")) nil (map) (map))))
+                          (list (list "len-of" "v")) nil (map) (map) (map))))
          (kb-ovf (null (xa-air-opt-kb-mk nil 0 -8 9223372036854775804 nil))))
     (and (not (null pblk)) (null pfs)
          (not (null lcal)) (null (xa-air-opt-kb-param-rng lfs))

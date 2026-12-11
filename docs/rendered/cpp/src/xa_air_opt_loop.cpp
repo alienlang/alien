@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -539,6 +539,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_opt_loop_dset_insts(auto insts, int64_t i, int64_t n, auto m);
 [[nodiscard]] AlVal xa_air_opt_loop_dset(auto ds, auto m);
 [[nodiscard]] AlVal xa_air_opt_loop_uses_params(auto ps, auto defs, auto acc);
+[[nodiscard]] AlVal xa_air_opt_loop_put_all(auto ks, auto m);
+[[nodiscard]] AlVal xa_air_opt_loop_lcssa_multi(auto lp, auto fx, auto rg, auto defs, auto taken);
 [[nodiscard]] AlVal xa_air_opt_loop_shut_p(auto bids, int64_t g, auto set, auto blocks, auto blkidx, auto defs);
 [[nodiscard]] AlVal xa_air_opt_loop_shut_refs_p(auto refs, auto set, auto blocks, auto blkidx, auto defs);
 [[nodiscard]] AlVal xa_air_opt_loop_name_vars(auto ns, auto acc);
@@ -553,6 +555,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_opt_loop_in_args(int64_t j, auto preds, auto blocks, auto bname, auto acc);
 [[nodiscard]] AlVal xa_air_opt_loop_stable_len_hp(auto op, auto args, auto lp, auto fx, auto am);
 [[nodiscard]] AlVal xa_air_opt_loop_len_hp(auto ps, auto v, auto lp, auto fx, auto am);
+[[nodiscard]] AlVal xa_air_opt_loop_ref_ids(auto refs, auto blkidx, auto wl);
 [[nodiscard]] AlVal xa_air_opt_loop_ident_all(auto as, auto lp, auto fx, auto rs, int64_t n, auto hp);
 [[nodiscard]] AlVal xa_air_opt_loop_wf_plan(auto fx, auto lp, auto iv, auto cks, auto fcks);
 [[nodiscard]] AlVal xa_air_opt_loop_wf_conds(auto wf, auto am, auto ms, auto terms, auto fx);
@@ -578,13 +581,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_opt_loop_took(auto kind, auto r, auto hdrs, auto fn, auto fx, auto done, auto key);
 [[nodiscard]] AlVal xa_air_opt_loop_phase_c(auto kind, auto fn, auto done, int64_t cnt, int64_t left, auto cache);
 [[nodiscard]] AlVal xa_air_opt_loop_fns(auto fns, auto acc);
-[[nodiscard]] AlVal xa_air_opt_loop_st_chain(int64_t k, int64_t n, auto acc);
-[[nodiscard]] AlVal xa_air_opt_loop_st_fill(auto name, auto ps, auto ent, auto ld, auto lim, auto fv, auto st);
-[[nodiscard]] AlVal xa_air_opt_loop_st_scaled_src();
-[[nodiscard]] AlVal xa_air_opt_loop_st_r4_src();
-[[nodiscard]] AlVal xa_air_opt_loop_st_g2(auto name, auto hd, auto ia, auto nx, auto i0);
-[[nodiscard]] AlVal xa_air_opt_loop_st_blk_count(auto blk, auto op, int64_t acc);
-[[nodiscard]] AlVal xa_air_opt_loop_st_wf_checks(auto m);
 
 /// True when the function carries the `loop-opt` attribute that enables this pass.
 [[nodiscard]] AlVal xa_air_opt_loop_enabled_p(auto fn) {
@@ -2974,18 +2970,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return nullptr;
     }
   }();
+  const auto n_ok = al_or(
+    al_and(
+      xa_air_opt_licm_var_p(n),
+      [&]() -> AlVal {
+        return al_and(
+          xa_air_opt_loop_len_opnd_p(
+            n,
+            lp,
+            fx,
+            (al_equal(cop, "l.ule") ? int64_t{1} : int64_t{0})
+          ),
+          [&]() -> AlVal {
+            return xa_air_opt_loop_inv_p(n, lp, fx);
+          }
+        );
+      }
+    ),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(cop, "l.ult"),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto kn = xa_air_opt_loop_imm(n);
+            return (al_is_int(kn) && (kn > int64_t{0}));
+          }();
+        }
+      );
+    }
+  );
   if ((!al_is_null(sp)) &&
-    al_truthy(xa_air_opt_licm_var_p(n)) &&
-    al_truthy(xa_air_opt_loop_len_opnd_p(
-      n,
-      lp,
-      fx,
-      (al_equal(cop, "l.ule") ? int64_t{1} : int64_t{0})
-    )) &&
+    al_truthy(n_ok) &&
     ((!(al_nth(int64_t{0}, al_head(sp)) == int64_t{0})) ||
       al_is_pair(al_nth(int64_t{2}, al_head(sp))) ||
-      (al_nth(int64_t{3}, al_head(sp)) >= int64_t{0})) &&
-    al_truthy(xa_air_opt_loop_inv_p(n, lp, fx))) {
+      (al_nth(int64_t{3}, al_head(sp)) >= int64_t{0}))) {
     return al_list(b, al_nth(int64_t{1}, c), n, sp);
   } else {
     return nullptr;
@@ -3339,6 +3357,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     fx
   );
   const auto lv = xa_air_opt_loop_imm(al_head(lo));
+  const auto hv = xa_air_opt_loop_imm(al_head(hi));
+  const auto nv = xa_air_opt_loop_imm(al_nth(int64_t{0}, key));
   const auto st2 = [&]() -> AlVal {
     if (al_is_int(lv)) {
       return al_tail(hi);
@@ -3354,7 +3374,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }();
   if (al_is_int(lv) && (lv < int64_t{0})) {
     return nullptr;
-  } else if (al_is_int(xa_air_opt_loop_imm(al_head(hi)))) {
+  } else if (al_is_int(hv) && al_is_int(nv)) {
+    if (hv < nv) {
+      return st2;
+    } else {
+      return nullptr;
+    }
+  } else if (al_is_int(hv)) {
     return xa_air_opt_loop_good("l.gt", al_nth(int64_t{0}, key), al_head(hi), st2, fx);
   } else {
     return xa_air_opt_loop_good("l.lt", al_head(hi), al_nth(int64_t{0}, key), st2, fx);
@@ -3376,6 +3402,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < 8c`, L' of xa-air-opt-loop-leff) by the first
+/// True when any check in `cks` has a constant positive length immediate `(i K)`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_has_clen_p(auto cks) {
+  if (al_is_null(cks)) {
+    return nullptr;
+  } else if (al_is_int(xa_air_opt_loop_imm(al_nth(int64_t{2}, al_head(cks))))) {
+    return true;
+  } else {
+    return xa_air_opt_loop_has_clen_p(al_tail(cks));
+  }
+}
+
+/// True when a read-only loop (`wf` nil) merits a low short-trip cutoff (`mt = 2`): constant-length LUT checks
+/// where eliminating invariant string checks also unlocks LICM hoisting of the LUT decode chain.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_low_mt_p(auto cks, auto wf, [[maybe_unused]] auto lp, [[maybe_unused]] auto iv, [[maybe_unused]] auto fx) {
+  return al_and(al_is_null(wf), [&]() -> AlVal { return xa_air_opt_loop_has_clen_p(cks); });
+}
+
+/// BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
 /// `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) & (c - 1))` for a
 /// power-of-two c (low bits are exact even when the difference wraps), else `L' - 1` (tagged: & -8). `ok` conjoins
 /// `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne` guard, every group test (xa-air-opt-loop-gcond)
@@ -3386,7 +3432,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto c = al_at_c<5>(iv);
   const auto b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(al_at_c<3>(dk)), fx);
   const auto ml = xa_air_opt_loop_mat(al_at_c<4>(iv), lp, fx, am, al_tail(b0), int64_t{0});
-  const auto mt = ((xa_list_len(cks) >= int64_t{4}) ? int64_t{3} : int64_t{8});
+  const auto mt = [&]() -> AlVal {
+    if (xa_list_len(cks) >= int64_t{4}) {
+      return int64_t{3};
+    } else if (al_truthy(xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx))) {
+      return int64_t{2};
+    } else {
+      return int64_t{8};
+    }
+  }();
   const auto le = [&]() -> AlVal {
     if (al_is_null(ml)) {
       return nullptr;
@@ -3763,10 +3817,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Exit SSA repair for versioning region `rg` = (set . ids): loop values used outside it become new parameters of the
-/// guard-only exit E (entered only from the guard block G) passed by both copies, each value defined in a body block
-/// dominating G. Returns (replacements . taken), or 'no for other exits or E predecessors.
-[[nodiscard]] AlVal xa_air_opt_loop_lcssa(auto lp, auto iv, auto fx, auto rg, auto taken) {
+/// Exit SSA repair for versioning region `rg` = (set . ids): loop values used outside it become new parameters of
+/// dedicated exit blocks entered only from `rg` (single guard-only exit fast path, or disjoint multi-exit LCSSA).
+/// Returns (replacements . taken), or 'no when exits share outside blocks or have outside predecessors.
+[[nodiscard]] AlVal xa_air_opt_loop_lcssa(auto lp, auto iv, auto fx, auto rg, auto taken, auto multi_ok) {
   const auto blocks = al_at_c<0>(fx);
   const auto h = al_at_c<12>(iv);
   const auto defs = xa_air_opt_loop_defs(al_tail(rg), blocks, AlMap{});
@@ -3776,13 +3830,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto eps = al_get(al_at_c<3>(fx), ei);
   if (al_list_empty(us)) {
     return al_cons(AlMap{}, taken);
-  } else if (!(al_is_pair(eps) &&
+  } else if (al_is_pair(eps) &&
     al_is_null(al_tail(eps)) &&
     (al_head(eps) == h) &&
     al_truthy(xa_air_opt_loop_shut_p(al_tail(rg), h, al_head(rg), blocks, al_at_c<1>(fx), defs)) &&
-    al_truthy(xa_air_opt_loop_all_in_p(us, h, lp, fx)))) {
-    return al_sym("no");
-  } else {
+    al_truthy(xa_air_opt_loop_all_in_p(us, h, lp, fx))) {
     const auto ep = xa_air_opt_loop_exit_params(us, fx, taken, nullptr, AlMap{});
     const auto eblk = al_vec_ref(blocks, ei);
     const auto rm0 = xa_air_opt_loop_subst_out(
@@ -3803,6 +3855,273 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xa_air_blk_term(e2),
       xa_air_blk_attrs(eblk)
     )), h, xa_air_opt_loop_retarget(hblk, AlMap{}, en, xa_air_opt_loop_name_vars(us, nullptr))), al_nth(int64_t{2}, ep));
+  } else if (al_truthy(multi_ok)) {
+    return xa_air_opt_loop_lcssa_multi(lp, fx, rg, defs, taken);
+  } else {
+    return al_sym("no");
+  }
+}
+
+/// True when block `s` outside `rg-set` is a pure zero-use trap sink (no successors and uses no def of `defs`).
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_ztrap_p(int64_t s, auto rg_set, auto blocks, auto defs) {
+  return (al_is_null(xa_air_opt_loop_blk_refs(al_vec_ref(blocks, s))) &&
+    (al_len(xa_air_opt_loop_out_uses(blocks, s, al_fx_add(s, int64_t{1}), rg_set, defs, AlMap{})) == int64_t{0}));
+}
+
+/// Collect non-ztrap exit targets `(exit-id . pred-id)` from refs `refs` of region block `b`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_exits_refs(auto refs, int64_t b, auto rg_set, auto blocks, auto blkidx, auto defs, auto seen, auto acc) {
+  if (al_is_null(refs)) {
+    return al_cons(seen, acc);
+  } else {
+    const auto s = al_get(blkidx, al_nth(int64_t{1}, al_head(refs)));
+    if ((!al_is_int(s)) ||
+      al_has(rg_set, s) ||
+      al_has(seen, s) ||
+      al_truthy(xa_air_opt_loop_ztrap_p(s, rg_set, blocks, defs))) {
+      return xa_air_opt_loop_exits_refs(al_tail(refs), b, rg_set, blocks, blkidx, defs, seen, acc);
+    } else {
+      return xa_air_opt_loop_exits_refs(
+        al_tail(refs),
+        b,
+        rg_set,
+        blocks,
+        blkidx,
+        defs,
+        al_put(seen, s, true),
+        al_cons(al_cons(s, b), acc)
+      );
+    }
+  }
+}
+
+/// Collect all unique non-ztrap outside exit blocks `(exit-id . pred-id)` leaving region `bids`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_exits_blks(auto bids, auto rg_set, auto blocks, auto blkidx, auto defs, auto seen, auto acc) {
+  if (al_is_null(bids)) {
+    return al_reverse(acc);
+  } else {
+    const auto b = al_head(bids);
+    const auto r = xa_air_opt_loop_exits_refs(
+      xa_air_opt_loop_blk_refs(al_vec_ref(blocks, b)),
+      b,
+      rg_set,
+      blocks,
+      blkidx,
+      defs,
+      seen,
+      acc
+    );
+    return xa_air_opt_loop_exits_blks(
+      al_tail(bids),
+      rg_set,
+      blocks,
+      blkidx,
+      defs,
+      al_head(r),
+      al_tail(r)
+    );
+  }
+}
+
+/// BFS outside `rg-set` starting from `wl` (skipping ztraps), returning reachable block set or `'fail` if any block is in `used`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_exit_reach(auto wl, auto rg_set, auto blocks, auto blkidx, auto defs, auto used, auto acc) {
+  if (al_is_null(wl)) {
+    return acc;
+  } else {
+    const auto b = al_head(wl);
+    if ((!al_is_int(b)) ||
+      al_has(rg_set, b) ||
+      al_has(acc, b) ||
+      al_truthy(xa_air_opt_loop_ztrap_p(b, rg_set, blocks, defs))) {
+      return xa_air_opt_loop_exit_reach(al_tail(wl), rg_set, blocks, blkidx, defs, used, acc);
+    } else if (al_has(used, b)) {
+      return al_sym("fail");
+    } else {
+      const auto nw = xa_air_opt_loop_ref_ids(
+        xa_air_opt_loop_blk_refs(al_vec_ref(blocks, b)),
+        blkidx,
+        al_tail(wl)
+      );
+      return xa_air_opt_loop_exit_reach(nw, rg_set, blocks, blkidx, defs, used, al_put(acc, b, true));
+    }
+  }
+}
+
+/// Collect region `defs` used in blocks listed in `bids`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_uses_in_bids(auto bids, auto blocks, auto rg_set, auto defs, auto acc) {
+  if (al_is_null(bids)) {
+    return acc;
+  } else {
+    const auto b = al_head(bids);
+    return xa_air_opt_loop_uses_in_bids(
+      al_tail(bids),
+      blocks,
+      rg_set,
+      defs,
+      xa_air_opt_loop_out_uses(blocks, b, al_fx_add(b, int64_t{1}), rg_set, defs, acc)
+    );
+  }
+}
+
+/// Substitute `subst` into every block in `bids` (starting from current replacement in `rm` or `blocks`).
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_subst_bids(auto bids, auto blocks, auto subst, auto rm) {
+  if (al_is_null(bids)) {
+    return rm;
+  } else {
+    const auto b = al_head(bids);
+    const auto blk = al_if(al_has(rm, b), [&]() { return al_get(rm, b); }, [&]() { return al_vec_ref(blocks, b); });
+    const auto one = xa_air_opt_apply_subst_blks(
+      std::vector<AlVal>{blk},
+      int64_t{0},
+      int64_t{1},
+      subst,
+      nullptr
+    );
+    return xa_air_opt_loop_subst_bids(al_tail(bids), blocks, subst, al_put(rm, b, al_at_c<0>(one)));
+  }
+}
+
+/// Verify no block outside `rg-set` and outside `covered` reads any value in `defs`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_uncovered_clean_p(auto blocks, int64_t b, int64_t nb, auto rg_set, auto covered, auto defs) {
+  if (b >= nb) {
+    return true;
+  } else if (al_has(rg_set, b) || al_has(covered, b)) {
+    return xa_air_opt_loop_uncovered_clean_p(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      rg_set,
+      covered,
+      defs
+    );
+  } else if (al_len(xa_air_opt_loop_out_uses(blocks, b, al_fx_add(b, int64_t{1}), rg_set, defs, AlMap{})) > int64_t{0}) {
+    return nullptr;
+  } else {
+    return xa_air_opt_loop_uncovered_clean_p(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      rg_set,
+      covered,
+      defs
+    );
+  }
+}
+
+/// Repair all dedicated exits in `exits` (`((ei . pi) ...)`), accumulating `(rm . taken)` or returning `'no`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_lcssa_multi_step(auto exits, auto lp, auto fx, auto rg_set, auto defs, auto covered, auto rm, auto taken) {
+  if (al_is_null(exits)) {
+    if (al_truthy(xa_air_opt_loop_uncovered_clean_p(
+      al_at_c<0>(fx),
+      int64_t{0},
+      al_len(al_at_c<0>(fx)),
+      rg_set,
+      covered,
+      defs
+    ))) {
+      return al_cons(rm, taken);
+    } else {
+      return al_sym("no");
+    }
+  } else {
+    const auto blocks = al_at_c<0>(fx);
+    const auto ei = al_head(al_head(exits));
+    const auto pi = al_tail(al_head(exits));
+    const auto eps = al_get(al_at_c<3>(fx), ei);
+    if (!(al_is_pair(eps) && al_is_null(al_tail(eps)) && (al_head(eps) == pi) && al_has(rg_set, pi))) {
+      return al_sym("no");
+    } else {
+      const auto reach = xa_air_opt_loop_exit_reach(
+        al_list(ei),
+        rg_set,
+        blocks,
+        al_at_c<1>(fx),
+        defs,
+        covered,
+        AlMap{}
+      );
+      if (al_eq(reach, al_sym("fail"))) {
+        return al_sym("no");
+      } else {
+        const auto rbids = al_map_keys(reach);
+        const auto cov2 = xa_air_opt_loop_put_all(rbids, covered);
+        const auto us = al_map_keys(xa_air_opt_loop_uses_in_bids(rbids, blocks, rg_set, defs, AlMap{}));
+        if (al_list_empty(us)) {
+          return xa_air_opt_loop_lcssa_multi_step(al_tail(exits), lp, fx, rg_set, defs, cov2, rm, taken);
+        } else if (!(al_truthy(xa_air_opt_loop_all_in_p(us, pi, lp, fx)))) {
+          return al_sym("no");
+        } else {
+          const auto ep = xa_air_opt_loop_exit_params(us, fx, taken, nullptr, AlMap{});
+          const auto rm1 = xa_air_opt_loop_subst_bids(rbids, blocks, al_nth(int64_t{1}, ep), rm);
+          const auto e2 = al_get(rm1, ei);
+          const auto en = xa_air_blk_name(e2);
+          const auto pblk = al_if(al_has(rm1, pi), [&]() { return al_get(rm1, pi); }, [&]() { return al_vec_ref(blocks, pi); });
+          const auto rm2 = al_put(al_put(rm1, ei, xa_air_mk_blk(
+            xa_air_blk_id(e2),
+            en,
+            al_append(xa_air_blk_params(e2), al_nth(int64_t{0}, ep)),
+            xa_air_blk_insts(e2),
+            xa_air_blk_term(e2),
+            xa_air_blk_attrs(e2)
+          )), pi, xa_air_opt_loop_retarget(pblk, AlMap{}, en, xa_air_opt_loop_name_vars(us, nullptr)));
+          return xa_air_opt_loop_lcssa_multi_step(
+            al_tail(exits),
+            lp,
+            fx,
+            rg_set,
+            defs,
+            cov2,
+            rm2,
+            al_nth(int64_t{2}, ep)
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Add all keys in `ks` to set `m`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_put_all(auto ks, auto m) {
+  if (al_is_null(ks)) {
+    return m;
+  } else {
+    return xa_air_opt_loop_put_all(al_tail(ks), al_put(m, al_head(ks), true));
+  }
+}
+
+/// Multi-exit LCSSA driver for loops with multiple dedicated single-pred exits (e.g. early-exit search loops).
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_lcssa_multi(auto lp, auto fx, auto rg, auto defs, auto taken) {
+  const auto exits = xa_air_opt_loop_exits_blks(
+    al_tail(rg),
+    al_head(rg),
+    al_at_c<0>(fx),
+    al_at_c<1>(fx),
+    defs,
+    AlMap{},
+    nullptr
+  );
+  if (al_is_null(exits)) {
+    return al_sym("no");
+  } else {
+    return xa_air_opt_loop_lcssa_multi_step(
+      exits,
+      lp,
+      fx,
+      al_head(rg),
+      defs,
+      AlMap{},
+      AlMap{},
+      taken
+    );
   }
 }
 
@@ -3925,7 +4244,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     const auto rg = xa_air_opt_loop_region(lp, fx);
-    const auto lc = xa_air_opt_loop_lcssa(lp, iv, fx, rg, AlMap{});
+    const auto multi_ok = al_or(
+      (xa_list_len(cks) >= int64_t{2}),
+      [&]() -> AlVal {
+        return al_or(
+          (xa_list_len(fcks) >= int64_t{2}),
+          [&]() -> AlVal {
+            return xa_air_opt_loop_has_clen_p(cks);
+          }
+        );
+      }
+    );
+    const auto lc = xa_air_opt_loop_lcssa(lp, iv, fx, rg, AlMap{}, multi_ok);
     if (al_eq(lc, al_sym("no"))) {
       return nullptr;
     } else {
@@ -6194,485 +6524,5 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     return xa_air_opt_loop_fns(al_tail(fns), al_cons(xa_air_opt_loop_fn(al_head(fns)), acc));
   }
-}
-
-/// Loop BCE fixtures: a tagged-IV vector loop (versioned), a loop-varying vector (kept), a long exit continuation
-/// reading header values (exit repair), and a shared exit path (cloned with the header's dominator subtree).
-[[nodiscard]] AlVal xa_air_opt_loop_st_bce_src() {
-  return al_cat("  (func lp_bce ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) -> (val)\n", "    (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) (jump (hdr i acc)))\n", "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header) (= (x i64) (l.val.bits bi))\n", "      (= (lim i64) (l.val.bits n)) (= (c b1) (l.lt x lim)) (br c body done)) (block body ()\n", "      (= (x8 i64) (l.add x (i 8))) (= (nx val) (l.fix.word x8) (attr tag0 t)) (= (ix i64) (l.sar x (i 3)))\n", "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult ix ln)) (br ok rd oob)) (block rd ()\n", "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11))) (= (ws i64) (l.shl w (i 3)))\n", "      (= (ab i64) (l.val.bits ba)) (= (s i64) (l.add ab ws)) (= (na val) (l.fix.word s) (attr tag0 t))\n", "      (jump (hdr nx na))) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret ba)))\n", "  (func lp_var ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64)) -> (i64)\n", "    (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64)) (jump (hdr (i 0) (i 0) v)))\n", "    (block hdr ((i i64) (acc i64) (cv val ((kind i64-vec)))) (attrs loop-header) (= (c b1) (l.lt i n))\n", "      (br c body done)) (block body () (= (ln i64) (l.load (type i64) cv (i 3))) (= (ok b1) (l.ult i ln))\n", "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) cv i (i 8) (i 11)))\n", "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2 w))) (block oob () (attrs cold)\n", "      (trap (sym bounds))) (block done () (ret acc)))\n", "  (func lp_exit ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind i64-vec))) (n i64)) (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n", "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult i ln)) (br ok rd oob)) (block rd ()\n", "      (= (e i64) (l.loadx (type i64) v i (i 8) (i 11))) (= (a2 i64) (l.add acc e))\n", "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold) (trap (sym bounds)))\n", "    (block done () (= (r i64) (l.add acc i)) (jump (lc0 r)))\n", xa_air_opt_loop_st_chain(int64_t{0}, int64_t{44}, ""), "    (block fin ((r2 i64)) (ret r2))) (func lp_pass ((v val ((kind i64-vec))) (n i64)) -> (i64)\n", "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (n i64))\n", "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n", "      (br c body done)) (block body () (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult i ln))\n", "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v i (i 8) (i 11))) (= (z b1) (l.eq e (i 0)))\n", "      (br z pass cont)) (block pass () (jump done)) (block cont () (= (a2 i64) (l.add acc e))\n", "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold) (trap (sym bounds)))\n", "    (block done ()\n", "      (ret acc)))\n");
-}
-
-/// A chain of `n` pass-through blocks `lc<k>` forwarding one `i64` to `fin`, so the exit continuation of `lp_exit` is
-/// too large to clone and the exit-parameter repair runs instead.
-[[nodiscard]] AlVal xa_air_opt_loop_st_chain(int64_t k, int64_t n, auto acc) {
-  if (k >= n) {
-    return acc;
-  } else {
-    const auto nxt = al_if((al_fx_add(k, int64_t{1}) == n), [&]() { return "fin"; }, [&]() { return al_cat("lc", al_str(al_fx_add(k, int64_t{1}))); });
-    return xa_air_opt_loop_st_chain(
-      al_fx_add(k, int64_t{1}),
-      n,
-      al_cat(acc, al_cat("    (block lc", al_cat(al_str(k), al_cat(" ((x", al_cat(al_str(k), al_cat(" i64))\n      (jump (", al_cat(nxt, al_cat(" x", al_cat(al_str(k), ")))\n")))))))))
-    );
-  }
-}
-
-/// Strength-reduction and unrolling fixtures: `i * 24` beside a store (reduced, not unrolled), the variant `i * i`
-/// beside a store (kept), a tiny pure loop (unrolled 4x), and a zero-step loop (untouched).
-[[nodiscard]] AlVal xa_air_opt_loop_st_sr_src() {
-  return al_cat("  (func lp_lsr ((p ptr) (n i64)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt)\n", "    (block entry ((p ptr) (n i64)) (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n", "      (= (tm i64) (l.mul i (i 24))) (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2)\n", "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n", "  (func lp_sqr ((p ptr) (n i64)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt)\n", "    (block entry ((p ptr) (n i64)) (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n", "      (= (tm i64) (l.mul i i)) (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2)\n", "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n", "  (func lp_unroll ((n i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((n i64))\n", "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n", "      (br c body done)) (block body () (= (sq i64) (l.mul i i)) (= (a2 i64) (l.add acc sq))\n", "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n", "  (func lp_step0 ((n i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((n i64))\n", "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n", "      (br c body done)) (block body () (= (sq i64) (l.mul i i)) (= (a2 i64) (l.add acc sq))\n", "      (= (i2 i64) (l.add i (i 0))) (jump (hdr i2 a2))) (block done ()\n", "      (ret acc)))\n");
-}
-
-/// Writable-versioning fixtures (inverted `l.ge` guards): an f64 fill through an inline setter site on a
-/// loop-carried vector (versioned, its sandbox, ownership and bounds checks forced in the fast clone), the same fill
-/// with an allocation in the body (bounds versioned, ownership checks kept), the fill over constant bounds 0..100 with
-/// a loop-invariant `l.fadd` (the short-trip test folds, so LICM hoists the invariant into the dispatch's second block,
-/// which ACR revocation must keep), and an i64 IV read loop with `j + 2` and `m - i` indices (both checks versioned).
-[[nodiscard]] AlVal xa_air_opt_loop_st_wf_src() {
-  return al_cat(xa_air_opt_loop_st_fill(
-    "lp_wf",
-    "(v val ((kind f64-vec))) (i val (fix)) (n val (fix))",
-    "(jump (hdr v i))",
-    "(= (lim i64) (l.val.bits n))",
-    "lim",
-    "(= (fv f64) (l.cvt.f64.i64 ix))",
-    ""
-  ), xa_air_opt_loop_st_fill(
-    "lp_wfa",
-    "(v val ((kind f64-vec))) (i val (fix)) (n val (fix))",
-    "(jump (hdr v i))",
-    "(= (lim i64) (l.val.bits n))",
-    "lim",
-    "(= (fv f64) (l.cvt.f64.i64 ix))",
-    "(= (junk ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) junk (i 8) fv) (= (jv val) (l.tag junk (i 5)))"
-  ), xa_air_opt_loop_st_fill(
-    "lp_const",
-    "(v val ((kind f64-vec))) (scale f64)",
-    "(= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (hdr v z))",
-    "",
-    "(i 100)",
-    "(= (fv0 f64) (l.cvt.f64.i64 ix)) (= (fv1 f64) (l.fadd scale (f 1.25))) (= (fv f64) (l.fmul fv0 fv1))",
-    ""
-  ), xa_air_opt_loop_st_scaled_src(), xa_air_opt_loop_st_r4_src(), "  (func lp_off ((v val ((kind i64-vec))) (m i64) (n i64)) -> (i64)\n", "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (m i64) (n i64))\n", "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n))\n", "      (br c done body)) (block body () (= (j i64) (l.add i (i 2))) (= (ln i64) (l.load (type i64) v (i 3)))\n", "      (= (ok b1) (l.ult j ln)) (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v j (i 8) (i 11)))\n", "      (= (k i64) (l.sub m i)) (= (ok2 b1) (l.ult k ln)) (br ok2 rd2 oob)) (block rd2 ()\n", "      (= (e2 i64) (l.loadx (type i64) v k (i 8) (i 11))) (= (a2 i64) (l.add acc e)) (= (a3 i64) (l.add a2 e2))\n", "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a3))) (block oob () (attrs cold) (trap (sym bounds)))\n", "    (block done () (ret acc))) (func lp_big ((p ptr) (n i64)) -> (i64)\n", "    (attrs (effects read write trap div noreturn) loop-opt) (block entry ((p ptr) (n i64))\n", "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n", "      (br c body done)) (block body () (= (tm i64) (l.mul i (i -8116567392432202711)))\n", "      (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2) (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a2))) (block done ()\n", "      (ret acc)))\n");
-}
-
-/// f64 fill fixture `name` (xa-air-opt-loop-st-wf-src) through an inline setter site: parameters `ps`, entry text
-/// `ent`, header limit operand `lim` defined by `ld`, value text `fv` defining `fv`, and extra in-place block text `st`.
-[[nodiscard]] AlVal xa_air_opt_loop_st_fill(auto name, auto ps, auto ent, auto ld, auto lim, auto fv, auto st) {
-  return al_cat("  (func ", name, " (", ps, ") -> (val)\n", "    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry (", ps, ")\n      ", ent, ")\n", "    (block hdr ((out val ((kind f64-vec))) (bi val (fix))) (attrs loop-header)\n", "      (= (x i64) (l.val.bits bi)) ", ld, "\n", "      (= (c b1) (l.ge x ", lim, "))\n", "      (br c done body))\n", "    (block body ()\n", "      (= (ix i64) (l.sar x (i 3))) ", fv, "\n", "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n", "      (= (sok b1) (l.ne sb (i 2)))\n", "      (br sok probe slow))\n", "    (block probe ()\n", "      (= (vw i64) (l.val.bits out))\n", "      (= (ob i64) (l.sub vw (i 5)))\n", "      (= (own i64) (call.rt (sym rt_w1d_vec_writable) ob))\n", "      (= (wok b1) (l.ne own (i 0)))\n", "      (br wok bnd slow))\n", "    (block bnd ()\n", "      (= (ln i64) (l.load (type i64) out (i 3)))\n", "      (= (inb b1) (l.ult ix ln))\n", "      (br inb st slow))\n", "    (block st ()\n      ", st, "\n", "      (l.storex (type f64) out ix (i 8) (i 11) fv)\n", "      (jump (join out)))\n", "    (block slow () (attrs cold)\n", "      (= (bx ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type f64) bx (i 8) fv)\n", "      (= (bv val) (l.tag bx (i 5)))\n", "      (= (r val) (call.rt (sym rt_fbip_f64_vec_set) out bi bv))\n", "      (jump (join r)))\n", "    (block join ((o2 val))\n", "      (= (x8 i64) (l.add x (i 8)))\n", "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n", "      (jump (hdr o2 nx)))\n", "    (block done ()\n", "      (ret out)))\n");
-}
-
-/// A read checked on its raw tagged index against the length shifted left by 3, as packed reads lower: still versioned.
-[[nodiscard]] AlVal xa_air_opt_loop_st_scaled_src() {
-  return al_cat("  (func lp_scaled ((v val ((kind f64-vec))) (n val (fix))) -> (f64)\n", "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind f64-vec))) (n val (fix)))\n", "      (= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (hdr z (f 0.0))))\n", "    (block hdr ((bi val (fix)) (acc f64)) (attrs loop-header) (= (x i64) (l.val.bits bi))\n", "      (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done body)) (block body ()\n", "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ln8 i64) (l.shl ln (i 3))) (= (ok b1) (l.ult x ln8))\n", "      (br ok rd oob)) (block rd () (= (e f64) (l.loadx (type f64) v x (i 1) (i 11)))\n", "      (= (a2 f64) (l.fadd acc e)) (= (x8 i64) (l.add x (i 8))) (= (nx val) (l.fix.word x8) (attr tag0 t))\n", "      (jump (hdr nx a2))) (block oob () (attrs cold) (trap (sym bounds))) (block done ()\n", "      (ret acc)))\n");
-}
-
-/// Guard-form fixtures: a two-latch radix-4-style loop (separated inner loop, IV guard below an invariant spine exit,
-/// nested invariant offsets `b + j + q`, invariant stride `3 * j * s`), an `l.eq` guard with an invariant index, and an
-/// inclusive offset guard `i + 2 <= n` over two coalesced reads: all versioned.
-[[nodiscard]] AlVal xa_air_opt_loop_st_r4_src() {
-  return al_cat("  (func lp_r4 ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64) (q i64) (s i64)) -> (i64)\n", "    (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64) (q i64) (s i64))\n", "      (jump (hdr (i 0) (i 0) (i 0))))\n", "    (block hdr ((b i64) (j i64) (acc i64)) (attrs loop-header) (= (c0 b1) (l.ge b n)) (br c0 done sp))\n", "    (block sp () (= (c1 b1) (l.lt j q)) (br c1 body nxt))\n", "    (block body () (= (i0 i64) (l.add b j)) (= (i1 i64) (l.add i0 q)) (= (i2 i64) (l.add i1 q))\n", "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok0 b1) (l.ult i0 ln)) (br ok0 r0 oob))\n", "    (block r0 () (= (e0 i64) (l.loadx (type i64) v i0 (i 8) (i 11))) (= (ok1 b1) (l.ult i1 ln)) (br ok1 r1 oob))\n", "    (block r1 () (= (e1 i64) (l.loadx (type i64) v i1 (i 8) (i 11))) (= (ok2 b1) (l.ult i2 ln)) (br ok2 r2 oob))\n", "    (block r2 () (= (e2 i64) (l.loadx (type i64) v i2 (i 8) (i 11))) (= (k i64) (l.mul j s))\n", "      (= (k3 i64) (l.mul k (i 3))) (= (lw i64) (l.load (type i64) w (i 3))) (= (ok3 b1) (l.ult k3 lw)) (br ok3 r3 oob))\n", "    (block r3 () (= (e3 i64) (l.loadx (type i64) w k3 (i 8) (i 11))) (= (a1 i64) (l.add acc e0))\n", "      (= (a2 i64) (l.add a1 e1)) (= (a3 i64) (l.add a2 e2)) (= (a4 i64) (l.add a3 e3)) (= (j2 i64) (l.add j (i 1)))\n", "      (jump (hdr b j2 a4)))\n", "    (block nxt () (= (b2 i64) (l.add b q)) (jump (hdr b2 (i 0) acc)))\n", "    (block oob () (attrs cold) (trap (sym bounds)))\n", "    (block done () (ret acc)))\n", xa_air_opt_loop_st_g2(
-    "lp_eq",
-    "(= (c b1) (l.eq i n)) (br c done body)",
-    "m",
-    "(= (i2 i64) (l.add i (i 1)))",
-    "(i 0)"
-  ), xa_air_opt_loop_st_g2(
-    "lp_inc",
-    "(= (i2 i64) (l.add i (i 2))) (= (c b1) (l.le i2 n)) (br c body done)",
-    "i",
-    "",
-    "(i 0)"
-  ), xa_air_opt_loop_st_g2(
-    "lp_lmax",
-    "(= (c b1) (l.le i (i 1152921504606846975))) (br c body done)",
-    "i",
-    "(= (i2 i64) (l.add i (i 1)))",
-    "m"
-  ), xa_air_opt_loop_st_g2(
-    "lp_lmin",
-    "(= (i2 i64) (l.add i (i 1))) (= (c b1) (l.le i2 (i -1152921504606846976))) (br c body done)",
-    "i",
-    "",
-    "m"
-  ), "  (func lp_tagent ((a val) (v val ((kind i64-vec))) (base i64) (n i64)) -> (i64)\n", "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n", "    (block entry ((a val) (v val ((kind i64-vec))) (base i64) (n i64)) (attrs loop-header)\n", "      (= (ab i64) (l.val.bits a)) (= (at i64) (l.and ab (i 7))) (= (isfix b1) (l.eq at (i 0)))\n", "      (br isfix (entry a v base n) (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done))\n", "    (block body () (= (bits i64) (l.val.bits a)) (= (off i64) (l.sub bits base)) (= (idx i64) (l.add i off))\n", "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult idx ln)) (br ok rd oob))\n", "    (block rd () (= (e i64) (l.loadx (type i64) v idx (i 8) (i 11))) (= (junk ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type i64) junk (i 8) e) (= (jv val) (l.tag junk (i 5)))\n", "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n", "    (block oob () (attrs cold) (trap (sym bounds)))\n", "    (block done () (ret acc)))\n");
-}
-
-/// i64 read loop `name` of xa-air-opt-loop-st-r4-src from IV value `i0`: header text `hd`, reads at `ia` and `ia + 1`,
-/// and the latch passing `i2` (defined by `nx` unless the header defines it).
-[[nodiscard]] AlVal xa_air_opt_loop_st_g2(auto name, auto hd, auto ia, auto nx, auto i0) {
-  return al_cat("  (func ", name, " ((v val ((kind i64-vec))) (m i64) (n i64)) -> (i64)\n", "    (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind i64-vec))) (m i64) (n i64)) (jump (hdr ", i0, " (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) ", hd, ")\n", "    (block body () (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult ", ia, " ln)) (br ok rd oob))\n", "    (block rd () (= (e i64) (l.loadx (type i64) v ", ia, " (i 8) (i 11))) (= (j i64) (l.add ", ia, " (i 1)))\n", "      (= (ok2 b1) (l.ult j ln)) (br ok2 rd2 oob))\n", "    (block rd2 () (= (e2 i64) (l.loadx (type i64) v j (i 8) (i 11))) (= (a2 i64) (l.add acc e))\n", "      (= (a3 i64) (l.add a2 e2)) ", nx, " (jump (hdr i2 a3)))\n", "    (block oob () (attrs cold) (trap (sym bounds)))\n", "    (block done () (ret acc)))\n");
-}
-
-/// Number of instructions with opcode `op` in insts[i..n).
-[[nodiscard]] AlVal xa_air_opt_loop_st_nop_insts(auto insts, int64_t i, int64_t n, auto op, int64_t acc) {
-  if (i >= n) {
-    return acc;
-  } else if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(insts, i))), op)) {
-    return xa_air_opt_loop_st_nop_insts(
-      insts,
-      al_fx_add(i, int64_t{1}),
-      n,
-      op,
-      al_fx_add(acc, int64_t{1})
-    );
-  } else {
-    return xa_air_opt_loop_st_nop_insts(insts, al_fx_add(i, int64_t{1}), n, op, acc);
-  }
-}
-
-/// Number of instructions with opcode `op` (a string) or blocks with attribute `op` (a symbol) in blocks b..nb-1.
-[[nodiscard]] AlVal xa_air_opt_loop_st_count(auto blocks, int64_t b, int64_t nb, auto op, int64_t acc) {
-  if (b >= nb) {
-    return acc;
-  } else {
-    return xa_air_opt_loop_st_count(
-      blocks,
-      al_fx_add(b, int64_t{1}),
-      nb,
-      op,
-      xa_air_opt_loop_st_blk_count(al_vec_ref(blocks, b), op, acc)
-    );
-  }
-}
-
-/// Adds one block's share of xa-air-opt-loop-st-count to a count.
-[[nodiscard]] AlVal xa_air_opt_loop_st_blk_count(auto blk, auto op, int64_t acc) {
-  if (al_is_str(op)) {
-    return xa_air_opt_loop_st_nop_insts(
-      xa_air_blk_insts(blk),
-      int64_t{0},
-      al_len(xa_air_blk_insts(blk)),
-      op,
-      acc
-    );
-  } else if (al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), al_str(op)))) {
-    return al_fx_add(acc, int64_t{1});
-  } else {
-    return acc;
-  }
-}
-
-/// Count of `op` (see xa-air-opt-loop-st-count) in function `fname` of module `m`, or -1 when it is missing.
-[[nodiscard]] AlVal xa_air_opt_loop_st_n(auto m, auto fname, auto op) {
-  const auto fn = xa_air_opt_licm_st_find_fn(m, fname);
-  if (al_is_null(fn)) {
-    return int64_t{-1};
-  } else {
-    return xa_air_opt_loop_st_count(
-      xa_air_fn_blocks(fn),
-      int64_t{0},
-      al_len(xa_air_fn_blocks(fn)),
-      op,
-      int64_t{0}
-    );
-  }
-}
-
-/// P9 loop-v2 fixtures: nested loop `kind`+`len-of` propagation, affine reverse scan `n-1-i`, and direct `f64-vec` sub map.
-[[nodiscard]] AlVal xa_air_opt_loop_st_v2_src() {
-  return al_cat("  (func lp_nested ((v val ((kind i64-vec))) (rows i64) (cols i64)) -> (i64)\n", "    (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind i64-vec))) (rows i64) (cols i64))\n", "      (= (ln0 i64) (l.load (type i64) v (i 3)) (facts (len-of v))) (jump (ohdr (i 0) (i 0) v ln0)))\n", "    (block ohdr ((r i64) (acc i64) (ov val) (oln i64)) (attrs loop-header) (= (oc b1) (l.lt r rows))\n", "      (br oc op_in odone)) (block op_in () (= (base i64) (l.mul r cols)) (jump (ihdr (i 0) acc ov oln)))\n", "    (block ihdr ((c i64) (iacc i64) (iv val) (iln i64)) (attrs loop-header) (= (ic b1) (l.lt c cols))\n", "      (br ic ibody idon)) (block ibody () (= (idx i64) (l.add base c)) (= (ok b1) (l.ult idx iln))\n", "      (br ok ird ioob)) (block ird () (= (e i64) (l.loadx (type i64) iv idx (i 8) (i 11)))\n", "      (= (ia2 i64) (l.add iacc e)) (= (c2 i64) (l.add c (i 1))) (jump (ihdr c2 ia2 iv iln)))\n", "    (block ioob () (attrs cold) (trap (sym bounds))) (block idon () (= (r2 i64) (l.add r (i 1)))\n", "      (jump (ohdr r2 iacc ov oln))) (block odone () (ret acc)))\n", "  (func lp_rev ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind i64-vec))) (n i64)) (= (nm1 i64) (l.sub n (i 1))) (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n", "      (= (ri i64) (l.sub nm1 i)) (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult ri ln))\n", "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v ri (i 8) (i 11)))\n", "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold)\n", "      (trap (sym bounds))) (block done () (ret acc)))\n", "  (func lp_fsub ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n", "    (attrs (effects read write trap div noreturn) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n", "      (jump (hdr (i 0)))) (block hdr ((i i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done))\n", "    (block body () (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n", "      (= (xb f64) (l.loadx (type f64) b i (i 8) (i 11))) (= (df f64) (l.fsub xa xb))\n", "      (l.storex (type f64) d i (i 8) (i 11) df) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2))) (block done ()\n", "      (ret d)))\n");
-}
-
-/// Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
-/// parse error message.
-[[nodiscard]] AlVal xa_air_opt_loop_st_mod() {
-  const auto src = al_cat("(air-module loop_st (attrs privileged)\n", al_cat(xa_air_opt_loop_st_bce_src(), al_cat(xa_air_opt_loop_st_sr_src(), al_cat(xa_air_opt_loop_st_v2_src(), al_cat(xa_air_opt_loop_st_wf_src(), al_cat(xa_air_opt_lv_st_src(), ")\n"))))));
-  const auto pr = xa_air_parse_str(src);
-  if (al_truthy(xa_air_err_p(pr))) {
-    return al_tail(pr);
-  } else {
-    const auto m = xa_air_opt_loop_mod(al_tail(pr));
-    const auto v0 = xa_air_verify_mod_opts(al_tail(pr), true);
-    const auto v1 = xa_air_verify_mod_opts(m, true);
-    return al_list(al_tail(pr), m, (!al_is_null(al_head(v0))), (!al_is_null(al_head(v1))));
-  }
-}
-
-/// Debugging entry (`alien-compiler --call xa-air-opt-loop-dump --file-arg f.air`): the loop pass applied to an AIR
-/// module text, printed back, or the parse error.
-[[nodiscard]] AlVal xa_air_opt_loop_dump(auto src) {
-  const auto pr = xa_air_parse_str(src);
-  if (al_truthy(xa_air_err_p(pr))) {
-    return al_tail(pr);
-  } else {
-    return xa_air_print_mod(xa_air_opt_loop_mod(al_tail(pr)));
-  }
-}
-
-/// The `lp_bce` fixture without its `loop-opt` attribute is returned unchanged.
-[[nodiscard]] AlVal xa_air_opt_loop_st_noattr(auto m0) {
-  const auto fn = xa_air_opt_licm_st_find_fn(m0, "lp_bce");
-  const auto bare = [&]() -> AlVal {
-    if (al_is_null(fn)) {
-      return nullptr;
-    } else {
-      return xa_air_mk_fn(
-        xa_air_fn_name(fn),
-        xa_air_fn_params(fn),
-        xa_air_fn_rets(fn),
-        xa_air_fn_effects(fn),
-        xa_air_fn_caps(fn),
-        xa_air_fn_blocks(fn),
-        xa_air_fn_valtbl(fn),
-        xa_air_fn_valord(fn),
-        xa_air_fn_blkidx(fn),
-        nullptr
-      );
-    }
-  }();
-  return ((!al_is_null(bare)) && al_eq(xa_air_opt_loop_fn(bare), bare));
-}
-
-/// True when adding `extra-attr` to fixture `fname` prevents `xa-air-opt-loop-fn` from emitting `op`.
-[[nodiscard]] AlVal xa_air_opt_loop_st_attr_novec(auto m0, auto fname, auto extra_attr, auto op) {
-  const auto fn = xa_air_opt_licm_st_find_fn(m0, fname);
-  const auto fn1 = [&]() -> AlVal {
-    if (al_is_null(fn)) {
-      return nullptr;
-    } else {
-      return xa_air_mk_fn(
-        xa_air_fn_name(fn),
-        xa_air_fn_params(fn),
-        xa_air_fn_rets(fn),
-        xa_air_fn_effects(fn),
-        xa_air_fn_caps(fn),
-        xa_air_fn_blocks(fn),
-        xa_air_fn_valtbl(fn),
-        xa_air_fn_valord(fn),
-        xa_air_fn_blkidx(fn),
-        al_cons(extra_attr, xa_air_fn_attrs(fn))
-      );
-    }
-  }();
-  const auto out = al_if(al_is_null(fn1), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_fn(fn1); });
-  return ((!al_is_null(out)) &&
-    (xa_air_opt_loop_st_count(
-      xa_air_fn_blocks(out),
-      int64_t{0},
-      al_len(xa_air_fn_blocks(out)),
-      op,
-      int64_t{0}
-    ) == int64_t{0}));
-}
-
-/// Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
-/// and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
-[[nodiscard]] AlVal xa_air_opt_loop_selftest() {
-  const auto r = xa_air_opt_loop_st_mod();
-  if (!al_is_pair(r)) {
-    return al_list(al_cat("loop-parse: ", al_str(r)));
-  } else {
-    const auto m0 = al_nth(int64_t{0}, r);
-    const auto m = al_nth(int64_t{1}, r);
-    return xa_air_opt_licm_st_fails(
-      al_list(
-        xa_air_opt_licm_st_check(al_nth(int64_t{2}, r), "loop-fixture-verify"),
-        xa_air_opt_licm_st_check(al_nth(int64_t{3}, r), "loop-out-verify"),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_bce", "l.ult") == int64_t{1}),
-          "loop-bce-check-gone"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_bce", al_sym("loop-header")) == int64_t{3}),
-          "loop-bce-versioned-unrolled"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_bce", "v.add") == int64_t{1}),
-          "loop-bce-vec-add"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_var", al_sym("loop-header")) == int64_t{1}),
-          "loop-bce-variant-vec"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_exit", "l.ult") == int64_t{1}),
-          "loop-bce-exit-repair"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_exit", al_sym("loop-header")) == int64_t{3}),
-          "loop-bce-exit-versioned"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_exit", "v.add") == int64_t{1}),
-          "loop-bce-exit-vec-add"
-        ),
-        xa_air_opt_licm_st_check(xa_air_opt_loop_st_noattr(m0), "loop-no-attr"),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_pass", al_sym("loop-header")) == int64_t{2}),
-          "loop-bce-shared-exit-cloned"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_pass", "l.ult") == int64_t{1}),
-          "loop-bce-shared-exit-check-gone"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_lsr", "l.mul") == int64_t{0}),
-          "loop-lsr-mul-reduced"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_lsr", al_sym("loop-header")) == int64_t{1}),
-          "loop-lsr-no-unroll"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_sqr", "l.mul") == int64_t{1}),
-          "loop-lsr-variant-kept"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_unroll", al_sym("loop-header")) == int64_t{5}),
-          "loop-unroll-4x"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_unroll", "l.mul") == int64_t{5}),
-          "loop-unroll-body"
-        ),
-        xa_air_opt_licm_st_check(
-          al_eq(xa_air_opt_licm_st_find_fn(m, "lp_step0"), xa_air_opt_licm_st_find_fn(m0, "lp_step0")),
-          "loop-step0-untouched"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_nested", "l.ult") == int64_t{1}),
-          "loop-nested-len-prop-bce"
-        ),
-        xa_air_opt_licm_st_check(
-          (xa_air_opt_loop_st_n(m, "lp_rev", "l.ult") == int64_t{1}),
-          "loop-affine-rev-bce"
-        ),
-        xa_air_opt_licm_st_check(
-          al_and(
-            (xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub") == int64_t{2}),
-            [&]() -> AlVal {
-              return xa_air_opt_lv_st_dual_ok(m, "lp_fsub", int64_t{2}, int64_t{1});
-            }
-          ),
-          "loop-vec-fsub"
-        ),
-        xa_air_opt_licm_st_check(
-          xa_air_opt_loop_st_attr_novec(m0, "lp_bce", "no-loop-vec", "v.add"),
-          "loop-novec-red"
-        ),
-        xa_air_opt_licm_st_check(
-          xa_air_opt_loop_st_attr_novec(m0, "lp_fsub", "no-loop-vec", "v.sub"),
-          "loop-novec-map"
-        ),
-        xa_air_opt_licm_st_check(
-          xa_air_opt_loop_st_attr_novec(m0, "lp_fsub", "acr-preempt", "v.sub"),
-          "loop-acr-nomap"
-        ),
-        xa_air_opt_loop_st_wf_checks(m),
-        xa_air_opt_lv_st_checks(m)
-      ),
-      nullptr
-    );
-  }
-}
-
-/// Writable-versioning, offset-index and BigInt-immediate checks over the transformed fixtures, plus the ACR
-/// revocation of the versioned fill: nil when all pass, else the failure list.
-[[nodiscard]] AlVal xa_air_opt_loop_st_wf_checks(auto m) {
-  const auto wf = xa_air_opt_licm_st_find_fn(m, "lp_wf");
-  const auto uf = al_if(al_is_null(wf), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_unforce_fn(wf); });
-  const auto um = al_if(al_is_null(uf), [&]() { return nullptr; }, [&]() { return xa_air_mk_mod(xa_air_mod_name(m), xa_air_mod_data(m), al_list(uf), xa_air_mod_attrs(m)); });
-  const auto cf = xa_air_opt_licm_st_find_fn(m, "lp_const");
-  const auto ucf = al_if(al_is_null(cf), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_unforce_fn(cf); });
-  const auto ucm = al_if(al_is_null(ucf), [&]() { return nullptr; }, [&]() { return xa_air_mk_mod(xa_air_mod_name(m), xa_air_mod_data(m), al_list(ucf), xa_air_mod_attrs(m)); });
-  return xa_air_opt_licm_st_fails(
-    al_list(
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_wf", al_sym("lv-wdisp")) == int64_t{1}),
-        "loop-wf-dispatch"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_wf", al_sym("lv-wfh")) == int64_t{1}),
-        "loop-wf-fast-header"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_wf", "l.ult") == int64_t{1}),
-        "loop-wf-bounds-forced"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_wf", "call.rt") == int64_t{3}),
-        "loop-wf-probe-forced"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_wfa", al_sym("lv-wdisp")) == int64_t{0}),
-        "loop-wf-alloc-kept"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_wfa", "l.ult") == int64_t{1}),
-        "loop-wf-alloc-bounds-forced"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_wfa", "call.rt") == int64_t{4}),
-        "loop-wf-alloc-probes-kept"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_off", "l.ult") == int64_t{2}),
-        "loop-bce-offset-forms"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_off", al_sym("loop-header")) >= int64_t{2}),
-        "loop-bce-offset-versioned"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_big", "l.mul") == int64_t{1}),
-        "loop-lsr-bigint-imm-kept"
-      ),
-      xa_air_opt_licm_st_check(
-        ((xa_air_opt_loop_st_n(m, "lp_r4", "l.ult") == int64_t{4}) &&
-          (xa_air_opt_loop_st_n(m, "lp_r4", al_sym("loop-header")) == int64_t{2})),
-        "loop-bce-r4-split-spine"
-      ),
-      xa_air_opt_licm_st_check(
-        ((xa_air_opt_loop_st_n(m, "lp_eq", "l.ult") == int64_t{2}) &&
-          (xa_air_opt_loop_st_n(m, "lp_eq", al_sym("loop-header")) == int64_t{2})),
-        "loop-bce-eq-guard"
-      ),
-      xa_air_opt_licm_st_check(
-        ((xa_air_opt_loop_st_n(m, "lp_inc", "l.ult") == int64_t{2}) &&
-          (xa_air_opt_loop_st_n(m, "lp_inc", al_sym("loop-header")) == int64_t{2})),
-        "loop-bce-incl-offset-guard"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_lmax", al_sym("loop-header")) == int64_t{1}),
-        "loop-bce-limit-max-no-wrap"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_lmin", al_sym("loop-header")) == int64_t{1}),
-        "loop-bce-limit-min-no-wrap"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_tagent", al_sym("loop-header")) == int64_t{2}),
-        "loop-entry-tag-test-not-proof"
-      ),
-      xa_air_opt_licm_st_check(
-        ((!al_is_null(um)) &&
-          (xa_air_opt_loop_st_n(um, "lp_wf", al_sym("lv-wfh")) == int64_t{0}) &&
-          (xa_air_opt_loop_st_n(um, "lp_wf", "call.rt") == int64_t{2}) &&
-          (!(al_is_null(al_head(xa_air_verify_mod_opts(um, true)))))),
-        "loop-wf-acr-revoked"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_scaled", "l.ult") == int64_t{1}),
-        "loop-bce-scaled-form"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_scaled", al_sym("loop-header")) >= int64_t{2}),
-        "loop-bce-scaled-versioned"
-      ),
-      xa_air_opt_licm_st_check(
-        (xa_air_opt_loop_st_n(m, "lp_const", al_sym("lv-wdisp")) == int64_t{1}),
-        "loop-wf-const-dispatch"
-      ),
-      xa_air_opt_licm_st_check(
-        ((!al_is_null(ucm)) &&
-          (xa_air_opt_loop_st_n(ucm, "lp_const", al_sym("lv-wfh")) == int64_t{0}) &&
-          (xa_air_opt_loop_st_n(ucm, "lp_const", "l.fadd") == int64_t{1}) &&
-          (!(al_is_null(al_head(xa_air_verify_mod_opts(ucm, true)))))),
-        "loop-wf-const-acr-revoked"
-      )
-    ),
-    nullptr
-  );
 }
 

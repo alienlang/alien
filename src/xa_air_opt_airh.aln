@@ -1296,7 +1296,8 @@
 
         ((and (equal opstr "h.refine") (stringp d0) (pairp args))
          (let ((cv (xa-air-opt-h-resolve-cval (car args) cval-m)))
-           (if (and (pairp cv) (eq (car cv) 'fix) (null attrs))
+           (if (and (pairp cv) (eq (car cv) 'fix) (null attrs)
+                    (xa-air-opt-h-refine-prefix-ok-p insts (fx+ i 1) n (put cval-m d0 cv)))
              (xa-air-opt-h-cfold-insts insts (fx+ i 1) n (put cval-m d0 cv) cb1-m
                (cons (xa-air-mk-inst dsts "h.const" (list (list 'imm-i (cdr cv))) (list "fix") src nil) acc) t)
              (xa-air-opt-h-cfold-insts insts (fx+ i 1) n (if (not (null cv)) (put cval-m d0 cv) cval-m) cb1-m (cons ins acc) chg))))
@@ -1742,8 +1743,13 @@
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl dk1 nil (xa-air-fn-name fn)))))
-        ((and (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")) (fx>= nb 2) (fx<= nrets 4)
-              (if compact-p (fx<= nb 3) (if pure-p (fx<= nb (if (fx> nrets 1) 12 360)) (fx<= nb (if (fx> nrets 1) 28 36)))))
+        ((and (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
+           (fx>= nb 2)
+           (fx<= nrets 4)
+           (cond
+             (compact-p (fx<= nb 3))
+             (pure-p (fx<= nb (if (fx> nrets 1) 12 360)))
+             (t (fx<= nb (if (fx> nrets 1) 28 36)))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))

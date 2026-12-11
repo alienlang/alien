@@ -6634,7 +6634,9 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     al_truthy(al_nth(int64_t{2}, pc))) {
     const auto nfn = xa_air_opt_rebuild_fn_bi(fn, al_head(cr), al_nth(int64_t{1}, pc));
     if (al_truthy(o2_p) &&
-      (al_truthy(al_nth(int64_t{2}, gv)) || al_truthy(al_nth(int64_t{2}, pc)))) {
+      (al_truthy(sr_chg) ||
+        al_truthy(al_nth(int64_t{2}, gv)) ||
+        al_truthy(al_nth(int64_t{2}, pc)))) {
       const auto dfn = xa_air_opt_l_dom_prop_fn(nfn);
       if (al_eq(dfn, nfn)) {
         return nfn;

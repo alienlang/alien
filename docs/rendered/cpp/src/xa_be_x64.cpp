@@ -5448,7 +5448,9 @@ template <typename A = AlVal>
     const auto insts = xa_air_blk_insts(blk);
     const auto ni = xa_air_v_ninsts(insts);
     const auto cold_seed = (csp_off | [&]() -> AlVal {
-      if (al_is_pair(battrs) && al_truthy(xa_air_v_has_attr_p(battrs, "cold"))) {
+      if (al_is_pair(battrs) &&
+        (al_truthy(xa_air_v_has_attr_p(battrs, "cold")) ||
+          al_truthy(xa_air_v_has_attr_p(battrs, "pwf-cold")))) {
         return int64_t{1024};
       } else if (i == int64_t{0}) {
         return int64_t{2048};

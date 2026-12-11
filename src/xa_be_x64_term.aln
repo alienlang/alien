@@ -2330,7 +2330,9 @@
 ;; True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
 (def- xa-be-x64-base-cold-p (bid blk bjoin-m)
   (and (not (fx= bid 0))
-       (or (and (pairp (xa-air-blk-attrs blk)) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
+       (or (and (pairp (xa-air-blk-attrs blk))
+                (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")
+                    (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "pwf-cold")))
            (and (not (null bjoin-m)) (has bjoin-m (xa-air-blk-name blk)))
            (xa-be-x64-neg-err-stub-p blk))))
 

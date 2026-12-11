@@ -9,6 +9,8 @@
 (import audio_rt.opus_ogg :as ogg)
 (import audio_rt.opus_silk_enc :as senc)
 (import audio_rt.opus_silk_exact :as sx)
+(import audio_rt.opus_silk_dec :as sdec)
+(import audio_rt.opus_celt_dec :as cdec)
 (import audio_rt.opus :as opus)
 (import audio_rt.check :as ck)
 (import audio_rt.bounds :as bn)
@@ -616,6 +618,30 @@
        ;; Negative operand truncating division matches C `silk_DIV32_varQ(-1000, 3, 10) = -341334`.
        (fx= (sx/silk-div32-varq-exact -1000 3 10) -341334)))
 
+;; Verify range-coder ICDF/tell-frac/patch bounds and CELT/SILK decoder entrypoint validation fail closed.
+(def- check-rc-and-decoder-bounds () -> bool
+  (let* ((ff (mk-bytes 4 255))
+         (unterm (i64-vec-from-list (list 128 64)))
+         (good-icdf (i64-vec-from-list (list 128 0)))
+         (d-unterm (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) unterm 0 8) (rc/ecdec-error d1)))
+         (d-neg-idx (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf -1 8) (rc/ecdec-error d1)))
+         (d-oob-idx (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf 9 8) (rc/ecdec-error d1)))
+         (d-bad-ftb (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf 0 31) (rc/ecdec-error d1)))
+         (d-zero-rng (rc/ec-dec-update (rc/ec-dec-init "\x00\x00") 1 1 2))
+         (tf-zero (rc/ec-dec-tell-frac d-zero-rng))
+         (e-patch0 (rc/ecenc-error (rc/ec-enc-patch-initial-bits (rc/ec-enc-init 16) 1 0)))
+         (e-patch9 (rc/ecenc-error (rc/ec-enc-patch-initial-bits (rc/ec-enc-init 16) 1 9)))
+         (e-icdf-oob (rc/ecenc-error (rc/ec-enc-icdf (rc/ec-enc-init 16) 5 good-icdf 0 8)))
+         (e-uint-bad (rc/ecenc-error (rc/ec-enc-uint (rc/ec-enc-init 16) 3 2)))
+         (c-bad-lm (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init "abcd") 4 5 0 21 1 nil) (f64-vec-len p)))
+         (c-bad-end (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init "abcd") 4 2 0 25 1 nil) (f64-vec-len p)))
+         (s-bad-fs (bind (p _s _d) (sdec/silk-decode-packet-frame (sdec/silk-dec-new 1) (rc/ec-dec-init "abcd") 0 40 1 nil) (f64-vec-len p)))
+         (s-bad-dur (bind (p _s _d) (sdec/silk-decode-packet-frame (sdec/silk-dec-new 1) (rc/ec-dec-init "abcd") 16 -20 1 nil) (f64-vec-len p))))
+    (and d-unterm d-neg-idx d-oob-idx d-bad-ftb
+         (fx= tf-zero (fxshl (rc/ec-dec-tell d-zero-rng) 3))
+         e-patch0 e-patch9 e-icdf-oob e-uint-bad
+         (fx= c-bad-lm 0) (fx= c-bad-end 0) (fx= s-bad-fs 0) (fx= s-bad-dur 0))))
+
 ;; Test hostile Hybrid oversized redundancy, range-coder defensive guards, non-finite PCM, SILK edge regressions,
 ;; `opus_silk_exact` guards, and multi-page Ogg.
 (def- test-group-6-adversarial () -> bool
@@ -661,6 +687,7 @@
          (check-extreme-finite-no-poison (toc/ModeSilk) (toc/BwWb) 1e300)
          (check-extreme-finite-no-poison (toc/ModeHybrid) (toc/BwFb) 1e300)
          (check-rc-hardening)
+         (check-rc-and-decoder-bounds)
          (check-silk-mb10-and-plc)
          ;; Regression: MB 12 kHz 10 ms mono (`flen=120 < plen=128`), WB 10 ms mono, DC 10 ms, stereo 6 kbps mid-only.
          (check-silk-rt-case 1 (toc/BwMb) 16000 480 6 nil)

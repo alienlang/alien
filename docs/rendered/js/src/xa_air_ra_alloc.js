@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 257 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1018,14 +1018,22 @@ function xaAirRaLxFitsClassP(occ, rs, s, cls) {
 }
 
 /**
- * True when pure copy `iv` may take its source's register (occupancy `occ`): it is live across no call, safepoint or
- * clobber (so no save plan or scrub ever sees two co-located copies) and conflicts only with members of its copy class.
+ * True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
+ * safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
  */
 function xaAirRaLxCopyFitsP(occ, iv, rs, s) {
   const r = xaAirRaIvCroot(iv);
   return (
     (!(r === null))
-      ? ((!al_truthy(xaAirRaIvCrossesAnyP(iv))) ? xaAirRaLxFitsClassP(occ, rs, s, r) : null)
+      ? (
+        (al_vec_ref(iv, 4n) === null)
+          ? (
+            (al_vec_ref(iv, 5n) === null)
+              ? ((!(al_eq(xaAirRaIvXp(iv), sym("csp")))) ? xaAirRaLxFitsClassP(occ, rs, s, r) : null)
+              : null
+          )
+          : null
+      )
       : null
   );
 }
@@ -1156,10 +1164,42 @@ function xaAirRaAllocSlot(actHeap, freeHeap, nextIdx, s, e) {
 }
 
 /**
- * Pack spill homes by closed intervals, never reusing a slot at a touching boundary. Keep traced and raw homes separate.
- * Doing this after all evictions gives every spill the same reuse opportunities, regardless of discovery order.
+ * Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
+ * (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
  */
-function xaAirRaPackSpillSlots(ivs, allowGcP, locs, ga, gf, gn, ra, rf, rn, sizes) {
+// local
+function xaAirRaSpillCcKey(iv, allowGcP) {
+  const rk = xaAirRaRepKind(al_vec_ref(iv, 1n));
+  if (al_eq(rk, sym("simd"))) {
+    return null;
+  } else if ((al_truthy(al_vec_ref(iv, 4n)) ||
+    al_truthy(al_vec_ref(iv, 5n)) ||
+    al_eq(xaAirRaIvXp(iv), sym("csp")))) {
+    return null;
+  } else {
+    return cons(xaAirRaIvClass(iv), ((al_truthy(allowGcP) && al_eq(rk, sym("val"))) ? sym("gc") : sym("raw")));
+  }
+}
+
+/** Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class. */
+// local
+function xaAirRaSpillCcEnds(ivs, allowGcP, acc) {
+  if ((ivs === null)) {
+    return acc;
+  } else {
+    const iv = head(ivs);
+    const k = xaAirRaSpillCcKey(iv, allowGcP);
+    const e = al_vec_ref(iv, 3n);
+    const cur = ((k === null) ? null : (acc.get(k) ?? null));
+    return xaAirRaSpillCcEnds(tail(ivs), allowGcP, (((!(k === null)) && ((cur === null) || (e > cur))) ? mapPut(acc, k, e) : acc));
+  }
+}
+
+/**
+ * Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
+ * across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
+ */
+function xaAirRaPackSpillSlots(ivs, allowGcP, locs, ga, gf, gn, ra, rf, rn, sizes, cends, cslots) {
   if ((ivs === null)) {
     return [locs, gn, rn, sizes];
   } else {
@@ -1167,14 +1207,23 @@ function xaAirRaPackSpillSlots(ivs, allowGcP, locs, ga, gf, gn, ra, rf, rn, size
     const vid = al_vec_ref(iv, 0n);
     const rk = xaAirRaRepKind(al_vec_ref(iv, 1n));
     const s = al_vec_ref(iv, 2n);
-    const e = al_vec_ref(iv, 3n);
-    if ((al_truthy(allowGcP) && al_eq(rk, sym("val")))) {
-      const a = xaAirRaAllocSlot(ga, gf, gn, s, e);
-      return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, [sym("gc-slot"), head(a)]), nth(1n, a), nth(2n, a), nth(3n, a), ra, rf, rn, sizes);
+    const ck = xaAirRaSpillCcKey(iv, allowGcP);
+    const hit = ((ck === null) ? null : (cslots.get(ck) ?? null));
+    if ((!(hit === null))) {
+      return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, hit), ga, gf, gn, ra, rf, rn, sizes, cends, cslots);
     } else {
-      const a = xaAirRaAllocSlot(ra, rf, rn, s, e);
-      const slot = head(a);
-      return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, [sym("raw-slot"), slot]), ga, gf, gn, nth(1n, a), nth(2n, a), nth(3n, a), (al_eq(rk, sym("simd")) ? mapPut(sizes, slot, 16n) : sizes));
+      const e0 = al_vec_ref(iv, 3n);
+      const e = (((!(ck === null)) && cends.has(ck)) ? (cends.get(ck) ?? null) : e0);
+      if ((al_truthy(allowGcP) && al_eq(rk, sym("val")))) {
+        const a = xaAirRaAllocSlot(ga, gf, gn, s, e);
+        const loc = [sym("gc-slot"), head(a)];
+        return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, loc), nth(1n, a), nth(2n, a), nth(3n, a), ra, rf, rn, sizes, cends, ((ck === null) ? cslots : mapPut(cslots, ck, loc)));
+      } else {
+        const a = xaAirRaAllocSlot(ra, rf, rn, s, e);
+        const slot = head(a);
+        const loc = [sym("raw-slot"), slot];
+        return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, loc), ga, gf, gn, nth(1n, a), nth(2n, a), nth(3n, a), (al_eq(rk, sym("simd")) ? mapPut(sizes, slot, 16n) : sizes), cends, ((ck === null) ? cslots : mapPut(cslots, ck, loc)));
+      }
     }
   }
 }
@@ -1186,7 +1235,9 @@ function xaAirRaLxSpillHomes(st, allowGcP) {
   if ((spills === null)) {
     return [locs, 0n, 0n, new Map()];
   } else {
-    return xaAirRaPackSpillSlots(xaAirRaSort(spills, sym("iv-start")), allowGcP, locs, null, null, 0n, null, null, 0n, new Map());
+    const sorted = xaAirRaSort(spills, sym("iv-start"));
+    const cends = xaAirRaSpillCcEnds(sorted, allowGcP, new Map());
+    return xaAirRaPackSpillSlots(sorted, allowGcP, locs, null, null, 0n, null, null, 0n, new Map(), cends, new Map());
   }
 }
 
@@ -1704,7 +1755,7 @@ function xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, masksP, rp, 
         : xaAirRaLxSoftVec(0n, al_len(names), names, softM, null)
     ),
     rp,
-    xaAirRaLxRawCopied(ivs, new Map())
+    (al_truthy(allowRawRootP) ? new Map() : xaAirRaLxRawCopied(ivs, new Map()))
   ];
 }
 

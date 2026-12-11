@@ -1955,7 +1955,18 @@ func xaAirRaBridgeInst(_ ins: Any?, _ vmap: Any?, _ vrepM: Any?, _ target: Any?)
         pairp(uses) &&
         pairp(defVids))
     let defs = xaAirRaBridgeBuildDefs(defVids, 0, vrepM, opstr, target, callP, nil, tied0Ok, x64P, 0, 0, nil)
-    return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags)
+    let mop = ({
+        if (opstr == "l.fix.word" &&
+            ({
+                let ta = xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")
+                return (ta != nil && ta.1 != nil)
+            }())) {
+            return "l.fix.word.t0"
+        } else {
+            return opstr
+        }
+    }())
+    return xaAirRaMkMinst(mop, uses, defs, clobbers, flags)
 }
 
 /// Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
@@ -2213,7 +2224,7 @@ func xaAirRaBridgeBlocksLoop(_ blocks: Any?, _ i: Any?, _ n: Any?, _ bmap: Any?,
         let blk = xaAirVBlkAt(blocks, i)
         let bname = xaAirBlkName(blk)
         let battrs = xaAirBlkAttrs(blk)
-        let coldP = xaAirVHasAttrP(battrs, "cold")
+        let coldP = (xaAirVHasAttrP(battrs, "cold") != nil || xaAirVHasAttrP(battrs, "pwf-cold") != nil)
         let handlerP = xaAirVHasAttrP(battrs, "handler")
         let params = bpvids[i]
         let insts = xaAirBlkInsts(blk)

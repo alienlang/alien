@@ -1597,6 +1597,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto hoist_bclo = al_if(al_is_pair(wt2), [&]() { return al_head(wt2); }, [&]() { return nullptr; });
   const auto hoist_tgt = al_if((al_is_pair(wt2) && al_is_pair(al_tail(wt2))), [&]() { return al_head(al_tail(wt2)); }, [&]() { return nullptr; });
   const auto kd_ctx = al_if((al_is_pair(wt2) && al_is_pair(al_tail(wt2)) && al_is_pair(al_tail(al_tail(wt2)))), [&]() { return al_head(al_tail(al_tail(wt2))); }, [&]() { return nullptr; });
+  const auto wt5 = al_if((al_is_pair(wt2) && al_is_pair(al_tail(wt2)) && al_is_pair(al_tail(al_tail(wt2)))), [&]() { return al_tail(al_tail(al_tail(wt2))); }, [&]() { return nullptr; });
+  const auto ptw_facts = al_if(al_is_pair(wt5), [&]() { return al_head(wt5); }, [&]() { return nullptr; });
   const auto m0 = xa_cmod_upd(
     cmodw,
     al_sym(":code"),
@@ -1631,7 +1633,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }();
   const auto target = al_if(al_is_null(hoist_tgt), [&]() { return xa_air_ra_target_x64(); }, [&]() { return hoist_tgt; });
   const auto pctx = al_if(al_is_null(prof), [&]() { return nullptr; }, [&]() { return al_cons(xa_cmod_xcmfuns(m0), top_fn); });
-  const auto res = xa_air_m4b_par_fused_chunk_loop(
+  const auto res = xa_air_m4b_par_fused_chunk_loop_ex(
     chunk_hfuncs,
     data_kinds,
     fn_lbl_map,
@@ -1647,7 +1649,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     AlMap{},
     nullptr,
     pctx,
-    kd_ctx
+    kd_ctx,
+    ptw_facts
   );
   const auto mf = al_nth(int64_t{0}, res);
   const auto csst = al_nth(int64_t{1}, res);
@@ -2166,7 +2169,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
   const auto k_user = xa_list_len(u_chunks);
   const auto target = xa_air_ra_target_x64();
-  const auto wopts = al_list(pre_jit_p, prof, bclo_tbl, target, kd_ctx);
+  const auto ptw_facts = al_if(al_is_null(al_head(l_sp)), [&]() { return nullptr; }, [&]() { return al_cons(xa_be_x64_compute_nogc_fns(al_head(l_sp)), xa_be_x64_compute_nhr_fns(al_head(l_sp))); });
+  const auto wopts = al_list(pre_jit_p, prof, bclo_tbl, target, kd_ctx, ptw_facts);
   if (al_truthy(pre_jit_p)) {
     const auto u_tasks = xa_air_m4b_mk_hfn_tasks(
       u_chunks,

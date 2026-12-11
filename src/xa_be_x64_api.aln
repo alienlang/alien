@@ -660,7 +660,7 @@
         ((fx= op 9)
          (let* ((tgt (nth 1 ins))
                 (f1 (if (or (not (stringp tgt)) (not (fx< (string-find tgt "arena" 0) 0))) (fxor flags 4) flags))
-                (f2 (if (and (fx= (fxand f1 2) 0) (xa-be-x64-peep-rt-sv-p tgt)
+                (f2 (if (and (fx= (fxand f1 2) 0) (xa-be-x64-tco-rt-ok-p tgt)
                              (not (null (xa-be-x64-rtc-epi
                                           (if (and (pairp (cdr xs)) (xa-be-x64-rtc-mv-clear-p (nth 1 xs)))
                                             (cdr (cdr xs))
@@ -699,6 +699,12 @@
         (xa-be-x64-rt-tailcall ir1 nil)
         ir1))))
 
+;; Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: single-value allocators whose only failure, out of
+;; memory, is a fatal exit (mirroring `xa-be-a64-tco-rt-ok-p`). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
+;; stay calls so runtime backtraces preserve the calling frame.
+(def xa-be-x64-tco-rt-ok-p (lbl)
+  (and (stringp lbl) (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_b_cons"))))
+
 ;; True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 ;; passing the same test), so a list without one is kept as is.
 (def xa-be-x64-rt-tailcall-any-p (xs)
@@ -706,7 +712,7 @@
     ((null xs) nil)
     ((let ((ins (car xs)))
        (and (fx= (car ins) 9)
-            (xa-be-x64-peep-rt-sv-p (nth 1 ins))
+            (xa-be-x64-tco-rt-ok-p (nth 1 ins))
             (let ((r1 (if (and (pairp (cdr xs)) (xa-be-x64-rtc-mv-clear-p (nth 1 xs))) (cdr (cdr xs)) (cdr xs))))
               (not (null (xa-be-x64-rtc-epi r1 0 nil))))))
      t)
@@ -717,7 +723,7 @@
   (if (null xs)
     (reverse acc)
     (let ((ins (car xs)))
-      (if (and (fx= (car ins) 9) (xa-be-x64-peep-rt-sv-p (nth 1 ins)))
+      (if (and (fx= (car ins) 9) (xa-be-x64-tco-rt-ok-p (nth 1 ins)))
         (let* ((r1 (if (and (pairp (cdr xs)) (xa-be-x64-rtc-mv-clear-p (nth 1 xs))) (cdr (cdr xs)) (cdr xs)))
                (ep (xa-be-x64-rtc-epi r1 0 nil)))
           (if (null ep)

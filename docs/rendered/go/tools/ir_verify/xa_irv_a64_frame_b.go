@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3896,7 +3896,25 @@ func xavA64GcFnFixVarsInsts(insts any, acc XaiStrSet) XaiStrSet {
 								pairp(nth(1, rhs)) &&
 								alEqual(xavAirId(alHead(nth(1, rhs))), "i")),
 							func() any {
-								return xavA64GcInstHasFixFactP(alTail(alTail(alTail(it))))
+								return alOr(
+									alAnd(
+										(alEqual(rop, "h.refine") || alEqual(rop, "l.copy") || alEqual(rop, "h.copy")),
+										func() any {
+											return alAnd(
+												pairp(alTail(rhs)),
+												func() any {
+													return func() any {
+														sn := xavAirId(nth(1, rhs))
+														return (stringp(sn) && alHas(acc, sn))
+													}()
+												},
+											)
+										},
+									),
+									func() any {
+										return xavA64GcInstHasFixFactP(alTail(alTail(alTail(it))))
+									},
+								)
 							},
 						)
 					},
@@ -3914,19 +3932,169 @@ func xavA64GcFnFixVarsInsts(insts any, acc XaiStrSet) XaiStrSet {
 	}
 }
 
-// Scan all blocks of `afn` for proven-fixnum SSA names (block params + instructions).
+// Collect all `(blk-name . arg-list)` incoming edge tuples from block-ref operands in terminator args `targs`.
 // local
-func xavA64GcFnFixVarsBlks(blks any, acc XaiStrSet) XaiStrSet {
+func xavA64GcTermEdges(targs any, acc any) any {
+	if (!pairp(targs)) {
+		return acc
+	} else {
+		a := alHead(targs)
+		return xavA64GcTermEdges(
+			alTail(targs),
+			func() any {
+				if (pairp(a) &&
+					symbolp(alHead(a)) &&
+					(!(alEqual(xavAirId(alHead(a)), "i"))) &&
+					(!(alEqual(xavAirId(alHead(a)), "sym")))) {
+					return alCons(alCons(xavAirId(alHead(a)), alTail(a)), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Collect all incoming edges `(blk-name . arg-list)` across all blocks `blks` into `acc` (`blk-name -> (arg-list ...)`).
+// local
+func xavA64GcCollectEdges(blks any, acc map[any]any) map[any]any {
+	if (!pairp(blks)) {
+		return acc
+	} else {
+		b := alHead(blks)
+		if (pairp(b) && alEqual(xavAirId(alHead(b)), "block") && (xavListLen(b) >= 4)) {
+			tm := xavA64GcLastElem(alTail(alTail(alTail(b))))
+			es := func() any { if pairp(tm) { return xavA64GcTermEdges(alTail(tm), nil) }; return nil }()
+			return xavA64GcCollectEdges(alTail(blks), xavA64GcAddEdgeMap(es, acc))
+		} else {
+			return xavA64GcCollectEdges(alTail(blks), acc)
+		}
+	}
+}
+
+// Insert edge pairs `((bn . args) ...)` into map `m` (`bn -> (args ...)`).
+// local
+func xavA64GcAddEdgeMap(es any, m map[any]any) map[any]any {
+	if (es == nil) {
+		return m
+	} else {
+		e := alHead(es)
+		bn := alHead(e)
+		return xavA64GcAddEdgeMap(alTail(es), alPut(m, bn, alCons(alTail(e), alMapGetOr(m, bn, nil))))
+	}
+}
+
+// True when every incoming edge arg list in `in-es` supplies a proven fixnum (`fvars` or `(i K)`) at index `k`.
+// local
+func xavA64GcParamAllFixP(inEs any, k int64, fvars XaiStrSet) bool {
+	if (inEs == nil) {
+		return true
+	} else {
+		as := alHead(inEs)
+		if (pairp(as) && (k < xavListLen(as))) {
+			arg := nth(k, as)
+			if ((pairp(arg) && alEqual(xavAirId(alHead(arg)), "i")) ||
+				alTruthy(func() any {
+					vn := xavAirId(arg)
+					return (stringp(vn) && alHas(fvars, vn))
+				}())) {
+				return xavA64GcParamAllFixP(alTail(inEs), k, fvars)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Propagate proven fixnums into non-entry block params `ps` (from index `k`) given incoming edges `in-es`.
+// local
+func xavA64GcPropBparams(ps any, k int64, inEs any, fvars XaiStrSet) XaiStrSet {
+	if (!pairp(ps)) {
+		return fvars
+	} else {
+		p := alHead(ps)
+		nm := func() any { if pairp(p) { return xavAirId(alHead(p)) }; return nil }()
+		ty := func() any { if (pairp(p) && pairp(alTail(p))) { return xavAirId(nth(1, p)) }; return "" }()
+		ok := alAnd(
+			stringp(nm),
+			func() any {
+				return alAnd(
+					alEqual(ty, "val"),
+					func() any {
+						return alAnd((!(alHas(fvars, nm))), func() any { return xavA64GcParamAllFixP(inEs, k, fvars) })
+					},
+				)
+			},
+		)
+		return xavA64GcPropBparams(
+			alTail(ps),
+			alWrap((k + 1)),
+			inEs,
+			func() any { if alTruthy(ok) { return alPut(fvars, nm, true) }; return fvars }(),
+		)
+	}
+}
+
+// One pass propagating proven fixnums into non-entry block params across `blks`.
+// local
+func xavA64GcPropBparamsBlks(blks any, edges map[any]any, fvars XaiStrSet) XaiStrSet {
+	if (!pairp(blks)) {
+		return fvars
+	} else {
+		b := alHead(blks)
+		if (pairp(b) && alEqual(xavAirId(alHead(b)), "block") && (xavListLen(b) >= 4)) {
+			bn := xavAirId(nth(1, b))
+			ps := nth(2, b)
+			inEs := func() any { if stringp(bn) { return alMapGetOr(edges, bn, nil) }; return nil }()
+			fv1 := func() any { if (pairp(ps) && pairp(inEs)) { return xavA64GcPropBparams(ps, 0, inEs, fvars) }; return fvars }()
+			return xavA64GcPropBparamsBlks(alTail(blks), edges, fv1)
+		} else {
+			return xavA64GcPropBparamsBlks(alTail(blks), edges, fvars)
+		}
+	}
+}
+
+// Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params, instructions, and join params).
+// local
+func xavA64GcFnFixVarsBlksRaw(blks any, acc XaiStrSet) XaiStrSet {
 	if (!pairp(blks)) {
 		return acc
 	} else {
 		b := alHead(blks)
 		if (pairp(b) && alEqual(xavAirId(alHead(b)), "block") && (xavListLen(b) >= 4)) {
 			a1 := xavA64GcFnFixVarsParams(nth(2, b), acc)
-			return xavA64GcFnFixVarsBlks(alTail(blks), xavA64GcFnFixVarsInsts(alTail(alTail(alTail(b))), a1))
+			return xavA64GcFnFixVarsBlksRaw(alTail(blks), xavA64GcFnFixVarsInsts(alTail(alTail(alTail(b))), a1))
 		} else {
-			return xavA64GcFnFixVarsBlks(alTail(blks), acc)
+			return xavA64GcFnFixVarsBlksRaw(alTail(blks), acc)
 		}
+	}
+}
+
+// Iterate block-param + instruction fixnum closure to fixed point (bounded by 4 rounds).
+// local
+func xavA64GcFnFixVarsFp(blks any, edges map[any]any, acc XaiStrSet, rem int64) XaiStrSet {
+	if (rem <= 0) {
+		return acc
+	} else {
+		a1 := xavA64GcFnFixVarsBlksRaw(blks, acc)
+		a2 := func() any { if pairp(blks) { return xavA64GcPropBparamsBlks(alTail(blks), edges, a1) }; return a1 }()
+		if (alLen(a2) == alLen(acc)) {
+			return a2
+		} else {
+			return xavA64GcFnFixVarsFp(blks, edges, a2, alWrap((rem - 1)))
+		}
+	}
+}
+
+// local
+func xavA64GcFnFixVarsBlks(blks any, acc XaiStrSet) XaiStrSet {
+	a1 := xavA64GcFnFixVarsBlksRaw(blks, acc)
+	if (!(pairp(blks) && pairp(alTail(blks)))) {
+		return a1
+	} else {
+		return xavA64GcFnFixVarsFp(blks, xavA64GcCollectEdges(blks, map[any]any{}), a1, 4)
 	}
 }
 
@@ -4999,6 +5167,20 @@ func xavA64GcOrrmKill(ks []any, om XaiIntIntMap, wm int64) XaiIntIntMap {
 	}
 }
 
+// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
+// local
+func xavA64GcOrrmKillAllStk(ks []any, om XaiIntIntMap) XaiIntIntMap {
+	if (ks == nil) {
+		return om
+	} else {
+		k := alHead(ks)
+		return xavA64GcOrrmKillAllStk(
+			alTail(ks),
+			func() any { if ((k >= 512) && (k < 543)) { return alDel(om, k) }; return om }(),
+		)
+	}
+}
+
 // Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`.
 // local
 func xavA64GcOrrmKillStk(ks []any, om XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
@@ -5019,11 +5201,33 @@ func xavA64GcOrrmKillStk(ks []any, om XaiIntIntMap, lo int64, hi int64) XaiIntIn
 
 // Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
 // When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
-// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
+// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`; clears stale NZCV
+// flags (`st[13] < 0`) even when `rd == 31` (`xzr`, e.g. flag-setting `adds`/`subs` targeting `xzr`).
 // local
 func xavA64GcUpdGpr(st []any, rd int64, isTag bool, isNfx bool, isPfix bool, isAlloc bool, cval any, cfxm int64, cinv int64) []any {
 	if ((rd < 0) || (rd >= 31)) {
-		return st
+		if ((cinv == -2) && (alAt(st, 13) < 0) && (!(alAt(st, 12) == 0))) {
+			return xavA64GcMk(
+				alAt(st, 0),
+				alAt(st, 1),
+				alAt(st, 2),
+				alAt(st, 3),
+				alAt(st, 4),
+				alAt(st, 5),
+				alAt(st, 6),
+				alAt(st, 7),
+				alAt(st, 8),
+				alAt(st, 9),
+				alAt(st, 10),
+				alAt(st, 11),
+				0,
+				-2,
+				alAt(st, 14),
+				alAt(st, 15),
+			)
+		} else {
+			return st
+		}
 	} else {
 		rr := xavA64GcBset(alAt(st, 4), rd, (!alTruthy(isTag)))
 		nfx := xavA64GcBset(alAt(st, 5), rd, alAnd(isTag, func() any { return isNfx }))
@@ -5374,7 +5578,28 @@ func xavA64GcStepGprAlu(ins []any, st0 []any) []any {
 	} else {
 		wm := (xavA64GprWriteMask(ins) & 1073741823)
 		if (wm == 0) {
-			return st0
+			if ((alAt(st0, 13) < 0) && (!(alAt(st0, 12) == 0))) {
+				return xavA64GcMk(
+					alAt(st0, 0),
+					alAt(st0, 1),
+					alAt(st0, 2),
+					alAt(st0, 3),
+					rr,
+					nfx,
+					am,
+					alAt(st0, 7),
+					alAt(st0, 8),
+					cs,
+					alAt(st0, 10),
+					alAt(st0, 11),
+					0,
+					-2,
+					pfix,
+					om,
+				)
+			} else {
+				return st0
+			}
 		} else {
 			return xavA64GcMk(
 				alAt(st0, 0),
@@ -5948,12 +6173,15 @@ func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 			pf,
 			om,
 		), ""
-	} else if (alEq(op, alSym("cmp-i")) ||
-		alEq(op, alSym("cmp-r")) ||
-		alEq(op, alSym("cmn-i")) ||
-		alEq(op, alSym("tst-bm")) ||
-		alEq(op, alSym("tst-r")) ||
-		alEq(op, alSym("fcmp-dd"))) {
+	} else if alTruthy(func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("cmp-i"), alSym("cmp-i12"), alSym("cmp-r"), alSym("cmp-sp"), alSym("cmp-r-asr63"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-bm"), alSym("tst-bm0"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("fcmp-d"), alSym("fcmp-s"), alSym("fcmp-dd"):
+			return true
+		default:
+			return nil
+		}
+	}()) {
 		return true, xavA64GcMk(
 			alAt(st0, 0),
 			alAt(st0, 1),
@@ -5977,10 +6205,10 @@ func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 		isFp, boff := xavA64GcFpBase(base, st0)
 		if alTruthy(isFp) {
 			return xavA64GcStepStkStore(ins, st0, base, alWrap((boff + lo)), alWrap((boff + hi)), fnName, idx)
-		} else if ((base == 28) && (lo < 928) && (hi > 512) && alHas(om, 128)) {
-			return true, alPut(st0, 15, alDel(om, 128)), ""
 		} else {
-			return true, st0, ""
+			om1 := xavA64GcOrrmKillAllStk(mapKeys(om), om)
+			om2 := func() any { if ((base == 28) && (lo < 928) && (hi > 512) && alHas(om1, 128)) { return alDel(om1, 128) }; return om1 }()
+			return true, alPut(st0, 15, om2), ""
 		}
 	} else {
 		return true, xavA64GcStepGpr(ins, st0), ""

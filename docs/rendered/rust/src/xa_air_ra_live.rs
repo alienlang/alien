@@ -2444,6 +2444,7 @@ pub fn xa_air_ra_op_hint_kind(op: Val, x64_p: Val, one_use_p: Val) -> Val {
         if (al_truthy(&(one_use_p)) &&
             (n >= 10) &&
             (((c == 118) && ((op == "l.val.bits") || (op == "l.val.from.i64"))) ||
+                ((c == 102) && (op == "l.fix.word.t0")) ||
                 ((c == 105) && (op == "l.i64.to.ptr")) ||
                 ((c == 112) && (op == "l.ptr.to.i64")))) {
             4
@@ -2501,7 +2502,10 @@ pub fn xa_air_ra_copy_op_p(op: Val) -> Val {
             (al_at(op, 0) == 108) &&
             (
                 (op == "l.i64.to.ptr") ||
-                ((op == "l.ptr.to.i64") || ((op == "l.val.bits") || (op == "l.val.from.i64")))
+                (
+                    (op == "l.ptr.to.i64") ||
+                    ((op == "l.val.bits") || ((op == "l.val.from.i64") || (op == "l.fix.word.t0")))
+                )
             )
         )
     )

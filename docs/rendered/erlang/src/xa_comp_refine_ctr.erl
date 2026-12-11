@@ -1318,7 +1318,7 @@ xa_ref_foreign_tnames(Ifm, Acc) ->
                 true -> xa_ref_low(al_car(M));
                 false -> ""
             end,
-            Ar = case (Hd =:= "__xa_type_meta") of
+            Ar = case al_truthy(xa_str_in(Hd, "__xa_type_meta", "__xa_newtype_meta")) of
                 true -> xa_nth_safe(2, M);
                 false -> case al_truthy(xa_str_in(Hd, "__xa_struct_meta", "__xa_data_meta")) of
                     true -> case is_number(xa_nth_safe(4, M)) of

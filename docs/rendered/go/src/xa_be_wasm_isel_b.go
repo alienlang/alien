@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
@@ -186,10 +187,30 @@ func xaBeWasmOutlinedFrameP(fx any, mc any) any {
 		) == nil)))
 }
 
-// Emit the frame epilogue (restore $fp and $ssp from [$fp] and $fp + 8 via `__wasm_epi`, paired with `__wasm_pro*`).
+// Emit the frame epilogue (`$ssp += nat` for `ssp-only`, `__wasm_epi` for outlined frames, else inline restore).
 func xaBeWasmEpi(fx any, mc any, acc any) any {
 	if (!(alTruthy(alGet(fx, "framed")))) {
 		return acc
+	} else if alTruthy(alGet(fx, "ssp-only")) {
+		nat := alGet(fx, "nat")
+		f384 := alGet(fx, "ssp384")
+		cmp := xaBeWasmO(mc, "compact")
+		useOut := alOr(cmp, func() any { return (alGet(fx, "nb") > 8) })
+		e384 := func() any { if (alTruthy(useOut) && alTruthy(f384)) { return xaBeWasmFnInfo("__wasm_epi_ssp384", mc) }; return nil }()
+		es := func() any { if (alTruthy(cmp) && (e384 == nil)) { return xaBeWasmFnInfo("__wasm_epi_ssp", mc) }; return nil }()
+		if (!(e384 == nil)) {
+			return xaObjWasmCall(nth(0, e384), acc)
+		} else if (!(es == nil)) {
+			return xaBeWasmAsm(acc, i32(nat), call(nth(0, es)))
+		} else {
+			return xaBeWasmAsm(
+				acc,
+				gget(xaBeWasmGSsp()),
+				i64(func() any { if alTruthy(f384) { return 384 }; return nat }()),
+				op(124),
+				gset(xaBeWasmGSsp()),
+			)
+		}
 	} else if alTruthy(xaBeWasmOutlinedFrameP(fx, mc)) {
 		return xaObjWasmCall(nth(0, xaBeWasmFnInfo("__wasm_epi", mc)), acc)
 	} else {
@@ -474,16 +495,21 @@ func xaBeWasmPro(fx any, mc any, acc any) any {
 				),
 				acc,
 			)
-		} else if (alTruthy(outP) &&
-			(n == 0) &&
-			(alLen(alGet(fx, "alloca")) == 0) &&
-			(!(xaBeWasmFnInfo(
-				func() any { if alTruthy(ng) { return "__wasm_pro_nat_ng" }; return "__wasm_pro_nat" }(),
-				mc,
-			) == nil))) {
+		} else if (alTruthy(outP) && alTruthy(alGet(fx, "ssp-only")) && alTruthy(alGet(fx, "ssp384"))) {
+			return xaObjWasmCall(
+				nth(
+					0,
+					xaBeWasmFnInfo(
+						func() any { if alTruthy(ng) { return "__wasm_pro_ssp384_ng" }; return "__wasm_pro_ssp384" }(),
+						mc,
+					),
+				),
+				acc,
+			)
+		} else if (alTruthy(outP) && alTruthy(alGet(fx, "ssp-only"))) {
 			return xaBeWasmAsm(
 				acc,
-				i32(tot),
+				i32(alGet(fx, "nat")),
 				call(
 					nth(
 						0,
@@ -748,7 +774,12 @@ func xaBeWasmEmitRet(vals any, fx any, mc any, acc any) any {
 					return alOr(
 						(alHead(res) == 124),
 						func() any {
-							return alOr((alHead(res) == 125), func() any { return alGet(fx, "sv-nomv") })
+							return alOr(
+								(alHead(res) == 125),
+								func() any {
+									return alOr(alGet(fx, "sv-nomv"), func() any { return (!(alTruthy(alGet(fx, "mvn-obs")))) })
+								},
+							)
 						},
 					)
 				},
@@ -757,6 +788,7 @@ func xaBeWasmEmitRet(vals any, fx any, mc any, acc any) any {
 	)
 	e1 := func() any {
 		if (alTruthy(alGet(fx, "framed")) &&
+			(!(alTruthy(alGet(fx, "ssp-only")))) &&
 			(cnt == 1) &&
 			(!alTruthy(skipMvn)) &&
 			alTruthy(xaBeWasmOutlinedFrameP(fx, alTail(r1)))) {
@@ -983,14 +1015,114 @@ func xaBeWasmLowerTerm(tm any, bi any, fx any, mc any, acc any) any {
 	}
 }
 
-// Lower `switch scrut arm... default` as a compare chain (fixnum keys boxed for val scrutinees).
+// True when a switch edge `bref` has no edge args and a direct Wasm label depth (forward incl. `bi + 1`, or structured loop).
+// local
+func xaBeWasmSwDirectP(bref any, bi any, fx any) any {
+	j := xaBeWasmEdgeIdx(bref, fx)
+	return ((xaAirVOpArg2(bref) == nil) && ((j > bi) || ((!(alGet(fx, "lstack") == nil)) && (j <= bi))))
+}
+
+// Compute the Wasm branch depth of direct switch edge `bref` from block `bi` at extra nesting `d`.
+// local
+func xaBeWasmSwDepth(bref any, bi any, d any, fx any) any {
+	j := xaBeWasmEdgeIdx(bref, fx)
+	if (j <= bi) {
+		return xaBeWasmScfgDepth(alSym("loop"), j, d, alGet(fx, "lstack"))
+	} else {
+		return xaBeWasmFwdDepth(bi, j, d, fx)
+	}
+}
+
+// Scan switch arms for `br_table` eligibility: returns `(list km min-k max-k)` or nil.
+// local
+func xaBeWasmSwScan(arms any, valp any, bi any, fx any, km any, lo any, hi any) any {
+	if (arms == nil) {
+		if ((alLen(km) >= 4) &&
+			(!(lo == nil)) &&
+			(!(hi == nil)) &&
+			((hi - lo) <= 255) &&
+			((hi - lo) <= alWrap((3 * alLen(km))))) {
+			return []any{km, lo, hi}
+		} else {
+			return nil
+		}
+	} else {
+		arm := alHead(arms)
+		key := xaAirVOpArg1(arm)
+		bref := xaAirVOpArg2(arm)
+		if (numberp(key) &&
+			(!f64p(key)) &&
+			((!alTruthy(valp)) || alTruthy(xaBeA64FixnumFits(key))) &&
+			alTruthy(xaBeWasmSwDirectP(bref, bi, fx))) {
+			km2 := func() any { if (alGet(km, key) == nil) { return alPut(km, key, bref) }; return km }()
+			lo2 := func() any { if ((lo == nil) || (key < lo)) { return key }; return lo }()
+			hi2 := func() any { if ((hi == nil) || (key > hi)) { return key }; return hi }()
+			return xaBeWasmSwScan(alTail(arms), valp, bi, fx, km2, lo2, hi2)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Build dense `br_table` depth list for keys `k .. hi` in order, using `def-d` for gaps.
+// local
+func xaBeWasmSwDepths(k any, hi any, km any, bi any, d2 any, defD any, fx any, acc any) any {
+	if (k > hi) {
+		return reverse(acc)
+	} else {
+		bref := alGet(km, k)
+		dp := func() any { if (bref == nil) { return defD }; return xaBeWasmSwDepth(bref, bi, d2, fx) }()
+		return xaBeWasmSwDepths((k + 1), hi, km, bi, d2, defD, fx, alCons(dp, acc))
+	}
+}
+
+// Emit O(1) `br_table` dispatch for dense integer or tagged-fixnum `switch` (using `i64.rotr 3` for `val` tags).
+// local
+func xaBeWasmSwEmitTable(scrut any, valp any, plan any, dflt any, bi any, d any, fx any, mc any, acc any) any {
+	km := nth(0, plan)
+	lo := nth(1, plan)
+	hi := nth(2, plan)
+	span := (hi - lo)
+	dirDef := xaBeWasmSwDirectP(dflt, bi, fx)
+	d2 := func() any { if alTruthy(dirDef) { return d }; return alWrap((d + 1)) }()
+	defD := func() any { if alTruthy(dirDef) { return xaBeWasmSwDepth(dflt, bi, d, fx) }; return 0 }()
+	depths := xaBeWasmSwDepths(lo, hi, km, bi, d2, defD, fx, nil)
+	ta := alGet(fx, "ta")
+	a0 := func() any { if alTruthy(dirDef) { return acc }; return xaObjWasmBlock(64, acc) }()
+	r0 := xaBeWasmOp(scrut, 126, nil, fx, mc, a0)
+	base := func() any { if alTruthy(valp) { return (lo * 8) }; return lo }()
+	a1 := func() any { if (base == 0) { return alHead(r0) }; return alCons(125, xaObjWasmI64Const(base, alHead(r0))) }()
+	a2 := func() any { if alTruthy(valp) { return alCons(138, xaObjWasmI64Const(3, a1)) }; return a1 }()
+	a3 := xaBeWasmAsm(
+		a2,
+		ltee(ta),
+		i64(span),
+		op(86),
+		xaObjWasmBrIf(defD),
+		lget(ta),
+		op(167),
+		xaObjWasmBrTable(depths, defD),
+	)
+	if alTruthy(dirDef) {
+		return alCons(a3, alTail(r0))
+	} else {
+		return xaBeWasmEdge(dflt, bi, d, fx, alTail(r0), xaObjWasmEnd(a3))
+	}
+}
+
+// Lower `switch scrut arm... default`: O(1) `br_table` for dense integer/fixnum tables, else compare chain.
 func xaBeWasmEmitSwitch(args any, bi any, d any, fx any, mc any, acc any) any {
 	scrut := alHead(args)
 	revRest := reverse(alTail(args))
 	dflt := alHead(revRest)
 	arms := reverse(alTail(revRest))
 	valp := alEqual(xaBeWasmOpty(scrut, fx), "val")
-	return xaBeWasmSwitchArms(scrut, valp, arms, dflt, bi, d, fx, mc, acc)
+	plan := xaBeWasmSwScan(arms, valp, bi, fx, map[any]any{}, nil, nil)
+	if (!(plan == nil)) {
+		return xaBeWasmSwEmitTable(scrut, valp, plan, dflt, bi, d, fx, mc, acc)
+	} else {
+		return xaBeWasmSwitchArms(scrut, valp, arms, dflt, bi, d, fx, mc, acc)
+	}
 }
 
 // Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge.
@@ -1772,15 +1904,17 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	livein := xaBeWasmLiveFix(infos, map[any]any{}, nb)
 	across := xaBeWasmAcrossAll(blks, infos, livein, 0, nb, lvtbl, alGet(mc, "nogc"), map[any]any{})
 	sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
-	srm := xaBeWasmSlotResMap(alHead(sl), across, uses, blks)
+	bparams := xaBeWasmBparams(blks, 0, nb, map[any]any{})
+	ssync0 := xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, alHead(sl))
+	rskip0 := func() any { if alTruthy(hasHnd) { return map[any]any{} }; return xaBeWasmRskipPlan(blks, nb, across, ssync0) }()
+	ilb := func() any { if (scfg == nil) { return nil }; return nth(4, scfg) }()
+	srm := xaBeWasmSlotResMapOpt(alHead(sl), across, rskip0, uses, blks, ilb, xaBeWasmO(mc, "compact"))
 	vpair := xaBeWasmVpairPlan(blks, nb, nth(1, al), valtbl, uses, srm, alHead(sl))
 	mchk := xaBeWasmMchkPlan(blks, infos, nb, scfg, alGet(mc, "nogc"), valtbl, alHead(vpair))
-	ilb := func() any { if (scfg == nil) { return nil }; return nth(4, scfg) }()
 	useTlim8 := ((!(alTruthy(xaBeWasmO(mc, "compact")))) &&
 		(!alTruthy(rtP)) &&
 		(!(ilb == nil)) &&
 		(alLen(ilb) > 0))
-	bparams := xaBeWasmBparams(blks, 0, nb, map[any]any{})
 	k := alTail(sl)
 	scan := xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil, nil)
 	s := nth(0, scan)
@@ -1835,7 +1969,10 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 			return []any{126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126, 127, 127, 127}
 		}
 	}()
-	nat0 := func() any { if alTruthy(nth(4, scan)) { return xaBeWasmNativeReserve(alWrap((np + alWrap((xaListLen(temps) + xaListLen(nth(3, al))))))) }; return 0 }()
+	trees0 := xaBeWasmBuildTrees(blks, nb, kc, srm, alHead(sl))
+	estLoc := xaBeWasmEstNlocals(xaListLen(nth(3, al)), kc, srm, trees0)
+	npPad := func() any { if (np > 4) { return alWrap((2 * alWrap((np - 4)))) }; return 0 }()
+	nat0 := func() any { if alTruthy(nth(4, scan)) { return xaBeWasmNativeReserve(alWrap((np + alWrap((npPad + alWrap((xaListLen(temps) + estLoc))))))) }; return 0 }()
 	nfSets := alGet(mc, "noframe-nat")
 	fnNm := xaAirFnName(fn)
 	noNatPure := ((alWrap((k + s)) == 0) &&
@@ -1885,6 +2022,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	)
 	nat := func() any { if alTruthy(noNatPure) { return 0 }; return nat0 }()
 	srm1 := func() any { if alTruthy(coldWrap) { return map[any]any{} }; return srm }()
+	trees := func() any { if (alTruthy(coldWrap) && (alLen(srm) > 0)) { return xaBeWasmBuildTrees(blks, nb, kc, srm1, alHead(sl)) }; return trees0 }()
 	framed := func() any {
 		if alTruthy(coldWrap) {
 			return nil
@@ -1897,12 +2035,51 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 			)
 		}
 	}()
+	ng := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
+	sspOnly := alAnd(
+		framed,
+		func() any {
+			return ((!alTruthy(rtP)) &&
+				(!alTruthy(hasHnd)) &&
+				(!(alTruthy(nth(3, scan)))) &&
+				(alWrap((k + s)) == 0) &&
+				(r == 0) &&
+				(nat > 0) &&
+				(!(xaBeWasmFnInfo(
+					func() any { if alTruthy(ng) { return "__wasm_pro_nat_ng" }; return "__wasm_pro_nat" }(),
+					mc,
+				) == nil)) &&
+				(!(xaBeWasmFnInfo("__wasm_epi", mc) == nil)) &&
+				(!(xaBeWasmFnInfo("__wasm_epi1", mc) == nil)) &&
+				(!(xaBeWasmFnInfo(
+					func() any { if alTruthy(ng) { return "__wasm_pro_ng" }; return "__wasm_pro" }(),
+					mc,
+				) == nil)) &&
+				(!(xaBeWasmFnInfo(
+					func() any { if alTruthy(ng) { return "__wasm_pro0_ng" }; return "__wasm_pro0" }(),
+					mc,
+				) == nil)))
+		},
+	)
+	ssp384 := alAnd(
+		sspOnly,
+		func() any {
+			return ((nat <= 384) &&
+				(!(xaBeWasmFnInfo(
+					func() any { if alTruthy(ng) { return "__wasm_pro_ssp384_ng" }; return "__wasm_pro_ssp384" }(),
+					mc,
+				) == nil)) &&
+				(!(xaBeWasmFnInfo("__wasm_epi_ssp384", mc) == nil)))
+		},
+	)
+	moSet := alGet(mc, "mvn-obs")
+	mvnObs := func() any { if (moSet == nil) { return true }; return (!(alGet(moSet, fnNm) == nil)) }()
 	rets := xaAirFnRets(fn)
 	__th_1 := map[any]any{}
 	__th_2 := xaBeWasmMput("name", fnNm, __th_1)
 	__th_3 := xaBeWasmMput("valtbl", valtbl, __th_2)
 	__th_4 := xaBeWasmMput("kconst", kc, __th_3)
-	__th_5 := xaBeWasmMput("tree", xaBeWasmBuildTrees(blks, nb, kc, srm1, alHead(sl)), __th_4)
+	__th_5 := xaBeWasmMput("tree", trees, __th_4)
 	__th_6 := xaBeWasmMput("vpair-pos", alHead(vpair), __th_5)
 	__th_7 := xaBeWasmMput("dead-add16", alTail(vpair), __th_6)
 	__th_8 := xaBeWasmMput("nloop-hdr", alHead(nloops), __th_7)
@@ -1959,27 +2136,37 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	__th_43 := xaBeWasmMput("S", s, __th_42)
 	__th_44 := xaBeWasmMput("N", alWrap((k + s)), __th_43)
 	__th_45 := xaBeWasmMput("R", alWrap((xaBeWasmAlign(r, 16) + nat)), __th_44)
-	__th_46 := xaBeWasmMput("alloca", nth(2, scan), __th_45)
-	__th_47 := xaBeWasmMput("framed", framed, __th_46)
-	__th_48 := xaBeWasmMput("cold-wrap", coldWrap, __th_47)
-	__th_49 := xaBeWasmMput("has-hnd", hasHnd, __th_48)
-	__th_50 := xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_49)
-	__th_51 := xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_50)
-	__th_52 := xaBeWasmMput("across", across, __th_51)
-	__th_53 := xaBeWasmMput(
+	__th_46 := xaBeWasmMput("nat", nat, __th_45)
+	__th_47 := xaBeWasmMput("rb-alloca", xaBeWasmAlign(r, 16), __th_46)
+	__th_48 := xaBeWasmMput("alloca", nth(2, scan), __th_47)
+	__th_49 := xaBeWasmMput("framed", framed, __th_48)
+	__th_50 := xaBeWasmMput("ssp-only", sspOnly, __th_49)
+	__th_51 := xaBeWasmMput("ssp384", ssp384, __th_50)
+	__th_52 := xaBeWasmMput("mvn-obs", mvnObs, __th_51)
+	__th_53 := xaBeWasmMput("cold-wrap", coldWrap, __th_52)
+	__th_54 := xaBeWasmMput("has-hnd", hasHnd, __th_53)
+	__th_55 := xaBeWasmMput("noguard", ng, __th_54)
+	__th_56 := xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_55)
+	__th_57 := xaBeWasmMput("across", across, __th_56)
+	__th_58 := xaBeWasmMput(
 		"ssync",
-		func() any { if alTruthy(coldWrap) { return map[any]any{} }; return xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, alHead(sl)) }(),
-		__th_52,
+		func() any { if alTruthy(coldWrap) { return map[any]any{} }; return ssync0 }(),
+		__th_57,
 	)
-	__th_54 := xaBeWasmMput("bidx", nth(1, cfg), __th_53)
-	__th_55 := xaBeWasmMput("bparams", bparams, __th_54)
-	__th_56 := xaBeWasmMput("nb", nb, __th_55)
-	__th_57 := xaBeWasmMput("back", (alLen(back) > 0), __th_56)
-	__th_58 := xaBeWasmMput("dispatch", alHead(dispatch), __th_57)
-	__th_59 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_58)
-	__th_60 := xaBeWasmMput("label-levels", levels, __th_59)
-	__th_61 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_60)
-	__th_62 := xaBeWasmMput(
+	__th_59 := xaBeWasmMput(
+		"rskip",
+		func() any { if alTruthy(coldWrap) { return map[any]any{} }; return rskip0 }(),
+		__th_58,
+	)
+	__th_60 := xaBeWasmMput("bidx", nth(1, cfg), __th_59)
+	__th_61 := xaBeWasmMput("bparams", bparams, __th_60)
+	__th_62 := xaBeWasmMput("nb", nb, __th_61)
+	__th_63 := xaBeWasmMput("back", (alLen(back) > 0), __th_62)
+	__th_64 := xaBeWasmMput("dispatch", alHead(dispatch), __th_63)
+	__th_65 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_64)
+	__th_66 := xaBeWasmMput("label-levels", levels, __th_65)
+	__th_67 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_66)
+	__th_68 := xaBeWasmMput(
 		"res",
 		func() any {
 			info := func() any { if (alGet(mc, "fns") == nil) { return nil }; return xaBeWasmFnInfo(xaAirFnName(fn), mc) }()
@@ -1989,27 +2176,27 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				return xaBeWasmInfoRvts(info)
 			}
 		}(),
-		__th_61,
+		__th_67,
 	)
-	__th_63 := xaBeWasmMput("rets", rets, __th_62)
-	__th_64 := xaBeWasmMput("dm", dm, __th_63)
-	__th_65 := xaBeWasmMput("flm", flm, __th_64)
-	__th_66 := xaBeWasmMput("rt-p", rtP, __th_65)
-	__th_67 := xaBeWasmMput(
+	__th_69 := xaBeWasmMput("rets", rets, __th_68)
+	__th_70 := xaBeWasmMput("dm", dm, __th_69)
+	__th_71 := xaBeWasmMput("flm", flm, __th_70)
+	__th_72 := xaBeWasmMput("rt-p", rtP, __th_71)
+	__th_73 := xaBeWasmMput(
 		"rslot-m",
 		func() any {
-			ng := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
+			ng_2 := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
 			if (alTruthy(framed) &&
 				(!alTruthy(hasHnd)) &&
 				alTruthy(xaBeWasmO(mc, "compact")) &&
 				(!(xaBeWasmFnInfo("__wasm_epi", mc) == nil)) &&
 				(!(xaBeWasmFnInfo("__wasm_epi1", mc) == nil)) &&
 				(!(xaBeWasmFnInfo(
-					func() any { if alTruthy(ng) { return "__wasm_pro_ng" }; return "__wasm_pro" }(),
+					func() any { if alTruthy(ng_2) { return "__wasm_pro_ng" }; return "__wasm_pro" }(),
 					mc,
 				) == nil)) &&
 				(!(xaBeWasmFnInfo(
-					func() any { if alTruthy(ng) { return "__wasm_pro0_ng" }; return "__wasm_pro0" }(),
+					func() any { if alTruthy(ng_2) { return "__wasm_pro0_ng" }; return "__wasm_pro0" }(),
 					mc,
 				) == nil))) {
 				return xaBeWasmSlotFidxMap("__wasm_r", 0, 16, mc, map[any]any{})
@@ -2017,23 +2204,23 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				return nil
 			}
 		}(),
-		__th_66,
+		__th_72,
 	)
 	return xaBeWasmMput(
 		"wslot-m",
 		func() any {
-			ng := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
+			ng_2 := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
 			if (alTruthy(framed) &&
 				(!alTruthy(hasHnd)) &&
 				alTruthy(xaBeWasmO(mc, "compact")) &&
 				(!(xaBeWasmFnInfo("__wasm_epi", mc) == nil)) &&
 				(!(xaBeWasmFnInfo("__wasm_epi1", mc) == nil)) &&
 				(!(xaBeWasmFnInfo(
-					func() any { if alTruthy(ng) { return "__wasm_pro_ng" }; return "__wasm_pro" }(),
+					func() any { if alTruthy(ng_2) { return "__wasm_pro_ng" }; return "__wasm_pro" }(),
 					mc,
 				) == nil)) &&
 				(!(xaBeWasmFnInfo(
-					func() any { if alTruthy(ng) { return "__wasm_pro0_ng" }; return "__wasm_pro0" }(),
+					func() any { if alTruthy(ng_2) { return "__wasm_pro0_ng" }; return "__wasm_pro0" }(),
 					mc,
 				) == nil))) {
 				return xaBeWasmSlotFidxMap("__wasm_w", 0, 12, mc, map[any]any{})
@@ -2041,7 +2228,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				return nil
 			}
 		}(),
-		__th_67,
+		__th_73,
 	)
 }
 
@@ -2272,7 +2459,8 @@ func xaBeWasmCompileFn(fn00 any, dm any, flm any, rtP any, mc any) any {
 			}()
 			r := xaBeWasmEmitBody(fn, fx, mc)
 			mc1 := xaObjWasmRecDbgVmap(alTail(r), rtP, nm, fn, fx, pv)
-			return alCons([]any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)}, mc1)
+			nspec := xaBeWasmNatPatchSpec(fx, mc1)
+			return alCons(func() any { if (nspec == nil) { return []any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)} }; return []any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r), nspec} }(), mc1)
 		}
 	}
 }
@@ -3241,6 +3429,18 @@ func xaBeWasmNmFold(runs any) any {
 	}
 }
 
+// Count non-`dbg` tokens in a reversed body so `-g` DWARF markers never alter LZ77 function clustering.
+// local
+func xaBeWasmNodbgLen(xs any, n any) any {
+	if (xs == nil) {
+		return n
+	} else if (pairp(alHead(xs)) && alEq(alHead(alHead(xs)), alSym("dbg"))) {
+		return xaBeWasmNodbgLen(alTail(xs), n)
+	} else {
+		return xaBeWasmNodbgLen(alTail(xs), alWrap((n + 1)))
+	}
+}
+
 // Re-key cold hot-entries with `((cat kind-pfx nm) . (old-idx . fn-rec))` for LZ77-friendly clustering.
 // local
 func xaBeWasmRekeyNm(es any, nmM any, acc any) any {
@@ -3258,13 +3458,44 @@ func xaBeWasmRekeyNm(es any, nmM any, acc any) any {
 				return v
 			}
 		}()
-		k := alCat(xaBeWasmKindPfx(nm, xaListLen(revBody)), nm)
+		k := alCat(xaBeWasmKindPfx(nm, xaBeWasmNodbgLen(revBody, 0)), nm)
 		return xaBeWasmRekeyNm(alTail(es), nmM, alCons(alCons(k, alTail(e)), acc))
 	}
 }
 
-// Compact Wasm32 shaker: places the top `128 - nimp` hottest callees in 1-byte ULEB128 indices `nimp..127`,
-// then clusters remaining functions by `(kind, name)` so Gzip's 32 KiB window maximizes cross-function matches.
+// Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail.
+// local
+func xaBeWasmSplitNamed(es any, nmM any, named any, unnamed any) any {
+	if (es == nil) {
+		return alCons(reverse(named), reverse(unnamed))
+	} else {
+		e := alHead(es)
+		idx := alHead(alTail(e))
+		if (xaBeWasmDebugName(alGet(nmM, idx)) == nil) {
+			return xaBeWasmSplitNamed(alTail(es), nmM, named, alCons(alCons("", alTail(e)), unnamed))
+		} else {
+			return xaBeWasmSplitNamed(alTail(es), nmM, alCons(e, named), unnamed)
+		}
+	}
+}
+
+// Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
+// remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
+// local
+func xaBeWasmCompactOrder(fs any, nimp any, seen any, allNms any) any {
+	cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
+	sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
+	nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
+	part := xaBeWasmSplitNamed(sorted, nmM, nil, nil)
+	sp := xaBeWasmSplitAt(alHead(part), alWrap((128 - nimp)), nil)
+	hot := alHead(sp)
+	cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
+	thunks := xaBeWasmNmFold(xaObjWasmPpHotRuns(alTail(part), nil))
+	return xaAppendFast(hot, xaAppendFast(cold, thunks))
+}
+
+// Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
+// clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
 func xaBeWasmShakeCompact(fs any, nimp any, roots any, allNms any) any {
 	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
 	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
@@ -3272,13 +3503,7 @@ func xaBeWasmShakeCompact(fs any, nimp any, roots any, allNms any) any {
 		remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, impM)
 		return alCons(xaObjWasmPpKeep(fs, nimp, seen, remap, nil), remap)
 	} else {
-		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
-		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
-		sp := xaBeWasmSplitAt(sorted, alWrap((128 - nimp)), nil)
-		hot := alHead(sp)
-		nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
-		cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
-		ordered := xaAppendFast(hot, cold)
+		ordered := xaBeWasmCompactOrder(fs, nimp, seen, allNms)
 		remap := xaObjWasmPpHotRenum(ordered, nimp, impM)
 		return alCons(xaObjWasmPpHotKeep(ordered, remap, nil), remap)
 	}
@@ -3293,13 +3518,7 @@ func xaBeWasmShakeCompactDbg(fs any, nimp any, roots any, allNms any) any {
 		kr := xaObjWasmPpKeepDbg(fs, nimp, seen, remap, nil, nil, nil)
 		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
 	} else {
-		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
-		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
-		sp := xaBeWasmSplitAt(sorted, alWrap((128 - nimp)), nil)
-		hot := alHead(sp)
-		nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
-		cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
-		ordered := xaAppendFast(hot, cold)
+		ordered := xaBeWasmCompactOrder(fs, nimp, seen, allNms)
 		remap := xaObjWasmPpHotRenum(ordered, nimp, impM)
 		kr := xaObjWasmPpHotKeepDbg(ordered, remap, nil, nil, nil)
 		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
@@ -3565,6 +3784,1356 @@ func xaBeWasmSyncTsbFromFp(tmp any, acc any) any {
 		gset(xaBeWasmGTsb()),
 		end(),
 	)
+}
+
+// Write `$g_tsb` from local `loc` strictly in `--wasm-compact` mode (zero readers exist in default mode).
+func xaBeWasmSetTsbOpt(loc any, mc any, acc any) any {
+	if alTruthy(xaBeWasmO(mc, "compact")) {
+		return xaBeWasmAsm(acc, lget(loc), gset(xaBeWasmGTsb()))
+	} else {
+		return acc
+	}
+}
+
+// Zero `n` 8-byte GC shadow slots at `tsb`: direct `i64.store 0` for `n <= 4` avoids V8/JSC dynamic `memory.fill` stubs.
+func xaBeWasmProZeroSlots(tsb any, n any, nb any, acc any) any {
+	return xaBeWasmAsm(
+		acc,
+		lget(n),
+		if_(64),
+		lget(n),
+		i32(4),
+		op(77),
+		if_(64),
+		lget(tsb),
+		i64(0),
+		mem(55, 3, 0),
+		lget(n),
+		i32(2),
+		op(79),
+		if_(64),
+		lget(tsb),
+		i64(0),
+		mem(55, 3, 8),
+		lget(n),
+		i32(3),
+		op(79),
+		if_(64),
+		lget(tsb),
+		i64(0),
+		mem(55, 3, 16),
+		lget(n),
+		i32(4),
+		op(70),
+		if_(64),
+		lget(tsb),
+		i64(0),
+		mem(55, 3, 24),
+		end(),
+		end(),
+		end(),
+		else_(),
+		lget(tsb),
+		i32(0),
+		lget(nb),
+		mfill(),
+		end(),
+		end(),
+	)
+}
+
+// Sync `$g_tsb` from restored `$fp` strictly in `--wasm-compact` mode.
+func xaBeWasmSyncTsbOpt(tmp any, mc any, acc any) any {
+	if alTruthy(xaBeWasmO(mc, "compact")) {
+		return xaBeWasmSyncTsbFromFp(tmp, acc)
+	} else {
+		return acc
+	}
+}
+
+// Estimate post-treeing local count before coloring for `no-nat-pure` / `cold-wrap` eligibility.
+func xaBeWasmEstNlocals(ntot any, kc any, srm any, trees any) any {
+	d := alWrap((ntot - alWrap((alLen(kc) + alWrap((alLen(srm) + alLen(trees)))))))
+	if (d < 0) {
+		return 0
+	} else {
+		return d
+	}
+}
+
+// Seed `mchk` with proven linear-memory span `[0, align8(N))` right after a constant-size `l.alloc`.
+func xaBeWasmMchkAllocSeed(ins any) any {
+	if (!(alEqual(alStr(xaAirInstOp(ins)), "l.alloc"))) {
+		return map[any]any{}
+	} else {
+		args := xaAirInstArgs(ins)
+		ds := xaAirInstDsts(ins)
+		if (pairp(args) && pairp(ds) && alTruthy(xaBeWasmAllocImmP(nth(0, args)))) {
+			sz := xaBeWasmAlign(xaAirVOpArg1(nth(0, args)), 8)
+			if (sz >= 8) {
+				return alPut(map[any]any{}, alStr(xaAirVDstName(alHead(ds))), alPut(map[any]any{}, 0, sz))
+			} else {
+				return map[any]any{}
+			}
+		} else {
+			return map[any]any{}
+		}
+	}
+}
+
+// Map both `flbl` and `clbl` entries of `fn-lbl-map` to their AIR function names in `m`.
+// local
+func xaBeWasmMvnFlmMap(ks any, flm any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		nm := alHead(ks)
+		h := alGet(flm, nm)
+		m1 := func() any { if (pairp(h) && stringp(nth(0, h))) { return alPut(m, nth(0, h), nm) }; return m }()
+		m2 := func() any { if (pairp(h) && pairp(alTail(h)) && stringp(nth(1, h))) { return alPut(m1, nth(1, h), nm) }; return m1 }()
+		return xaBeWasmMvnFlmMap(alTail(ks), flm, alPut(m2, nm, nm))
+	}
+}
+
+// Map runtime label map `rt-name -> flbl` into `lbl->fn` map `m`.
+// local
+func xaBeWasmMvnRlmMap(ks any, rlm any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		nm := alHead(ks)
+		l := alGet(rlm, nm)
+		return xaBeWasmMvnRlmMap(
+			alTail(ks),
+			rlm,
+			func() any { if stringp(l) { return alPut(alPut(m, l, nm), nm, nm) }; return alPut(m, nm, nm) }(),
+		)
+	}
+}
+
+// Record identity entries `name -> name` for all AIR functions in `fns`.
+// local
+func xaBeWasmMvnFnIds(fns any, m any) any {
+	if (fns == nil) {
+		return m
+	} else {
+		return xaBeWasmMvnFnIds(alTail(fns), alPut(m, xaAirFnName(alHead(fns)), xaAirFnName(alHead(fns))))
+	}
+}
+
+// Seed any operand whose symbol/label resolves to a function in `l2n`.
+// local
+func xaBeWasmMvnSeedOps(ops any, l2n any, seeds any) any {
+	if (ops == nil) {
+		return seeds
+	} else {
+		o := alHead(ops)
+		tg := xaAirVOpTag(o)
+		a1 := func() any { if (alEq(tg, alSym("sym")) || alEq(tg, alSym("lbl")) || alEq(tg, alSym("imm-s"))) { return xaAirVOpArg1(o) }; return nil }()
+		hit := func() any { if ((!(a1 == nil)) && (stringp(a1) || symbolp(a1))) { return alGet(l2n, alStr(a1)) }; return nil }()
+		return xaBeWasmMvnSeedOps(
+			alTail(ops),
+			l2n,
+			func() any { if (hit == nil) { return seeds }; return alPut(seeds, hit, true) }(),
+		)
+	}
+}
+
+// Scan instructions of one block seeding closure-addressed functions into `seeds`.
+// local
+func xaBeWasmMvnScanInsts(insts any, i any, n any, l2n any, seeds any) any {
+	if (i >= n) {
+		return seeds
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		s1 := func() any {
+			if alEqual(op, "h.clo.new") {
+				cn := xaAirVCalleeName(args)
+				hit := func() any { if stringp(cn) { return alGet(l2n, cn) }; return nil }()
+				if (hit == nil) {
+					if stringp(cn) {
+						return alPut(seeds, cn, true)
+					} else {
+						return seeds
+					}
+				} else {
+					return alPut(seeds, hit, true)
+				}
+			} else if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
+				ds := xaAirInstDsts(ins)
+				s0 := xaBeWasmMvnSeedOps(alTail(args), l2n, seeds)
+				if (pairp(ds) && pairp(alTail(ds))) {
+					cn := xaAirVCalleeName(args)
+					hit := func() any { if stringp(cn) { return alGet(l2n, cn) }; return nil }()
+					if (hit == nil) {
+						if stringp(cn) {
+							return alPut(s0, cn, true)
+						} else {
+							return s0
+						}
+					} else {
+						return alPut(s0, hit, true)
+					}
+				} else {
+					return s0
+				}
+			} else {
+				return xaBeWasmMvnSeedOps(args, l2n, seeds)
+			}
+		}()
+		return xaBeWasmMvnScanInsts(insts, alWrap((i + 1)), n, l2n, s1)
+	}
+}
+
+// Scan all blocks of function `nm` collecting `$mvn` seeds and forward tail-call adjacency `tadj`.
+// local
+func xaBeWasmMvnScanBlks(nm any, blks any, i any, n any, l2n any, seeds any, tadj any) any {
+	if (i >= n) {
+		return alCons(seeds, tadj)
+	} else {
+		b := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(b)
+		s1 := xaBeWasmMvnScanInsts(insts, 0, xaAirVNinsts(insts), l2n, seeds)
+		tm := xaAirBlkTerm(b)
+		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+		if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u") || alEqual(top, "tailcall.rt")) {
+			targs := xaAirTermArgs(tm)
+			cal := xaAirVCalleeName(targs)
+			s2 := xaBeWasmMvnSeedOps(alTail(targs), l2n, s1)
+			ta2 := func() any { if stringp(cal) { return alPut(tadj, nm, alCons(cal, alGet(tadj, nm))) }; return tadj }()
+			return xaBeWasmMvnScanBlks(nm, blks, alWrap((i + 1)), n, l2n, s2, ta2)
+		} else {
+			s2 := func() any { if (tm == nil) { return s1 }; return xaBeWasmMvnSeedOps(xaAirTermArgs(tm), l2n, s1) }()
+			return xaBeWasmMvnScanBlks(nm, blks, alWrap((i + 1)), n, l2n, s2, tadj)
+		}
+	}
+}
+
+// Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+// local
+func xaBeWasmMvnScanFns(fns any, l2n any, seeds any, tadj any) any {
+	if (fns == nil) {
+		return alCons(seeds, tadj)
+	} else {
+		f := alHead(fns)
+		nm := xaAirFnName(f)
+		s0 := func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f), "var-results")) { return alPut(seeds, nm, true) }; return seeds }()
+		blks := xaAirFnBlocks(f)
+		r := xaBeWasmMvnScanBlks(nm, blks, 0, xaAirVNblks(blks), l2n, s0, tadj)
+		return xaBeWasmMvnScanFns(alTail(fns), l2n, alHead(r), alTail(r))
+	}
+}
+
+// Seed functions whose labels appear in a list of label strings `lbls` or `(47 lbl)` data IR directives.
+// local
+func xaBeWasmMvnSeedLbls(lbls any, l2n any, seeds any) any {
+	if (lbls == nil) {
+		return seeds
+	} else {
+		hit := alGet(l2n, alStr(alHead(lbls)))
+		return xaBeWasmMvnSeedLbls(
+			alTail(lbls),
+			l2n,
+			func() any { if (hit == nil) { return seeds }; return alPut(seeds, hit, true) }(),
+		)
+	}
+}
+
+// Seed functions referenced by `(47 lbl)` quad-label directives in normalized data IR `ins`.
+// local
+func xaBeWasmMvnSeedData(ins any, l2n any, seeds any) any {
+	if (ins == nil) {
+		return seeds
+	} else {
+		x := alHead(ins)
+		hit := func() any { if (pairp(x) && (alHead(x) == 47) && stringp(nth(1, x))) { return alGet(l2n, nth(1, x)) }; return nil }()
+		return xaBeWasmMvnSeedData(
+			alTail(ins),
+			l2n,
+			func() any { if (hit == nil) { return seeds }; return alPut(seeds, hit, true) }(),
+		)
+	}
+}
+
+// Forward BFS closing `$mvn`-observable functions along `tailcall` edges (`tadj`).
+// local
+func xaBeWasmMvnBfs(work any, tadj any, seen any) any {
+	if (work == nil) {
+		return seen
+	} else if (!(alGet(seen, alHead(work)) == nil)) {
+		return xaBeWasmMvnBfs(alTail(work), tadj, seen)
+	} else {
+		return xaBeWasmMvnBfs(
+			xaAppendFast(alGet(tadj, alHead(work)), alTail(work)),
+			tadj,
+			alPut(seen, alHead(work), true),
+		)
+	}
+}
+
+// Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees).
+func xaBeWasmMvnObsSet(fns any, bcloFlbls any, cmod any, flm any, rlm any) any {
+	l0 := xaBeWasmMvnFnIds(fns, map[any]any{})
+	l1 := func() any { if mapp(flm) { return xaBeWasmMvnFlmMap(mapKeys(flm), flm, l0) }; return l0 }()
+	l2n := func() any { if mapp(rlm) { return xaBeWasmMvnRlmMap(mapKeys(rlm), rlm, l1) }; return l1 }()
+	sc := xaBeWasmMvnScanFns(fns, l2n, map[any]any{}, map[any]any{})
+	s1 := xaBeWasmMvnSeedLbls(bcloFlbls, l2n, alHead(sc))
+	s2 := func() any { if (cmod == nil) { return s1 }; return xaBeWasmMvnSeedData(xaNormInsts(xaCmodXcmdata(cmod)), l2n, s1) }()
+	return xaBeWasmMvnBfs(mapKeys(s2), alTail(sc), map[any]any{})
+}
+
+// Build optional post-coloring `nat` patch descriptor for `xa-be-wasm-finish-one`, or nil when inapplicable.
+func xaBeWasmNatPatchSpec(fx any, mc any) any {
+	nat := alGet(fx, "nat")
+	ng := alGet(fx, "noguard")
+	if ((!(alTruthy(alGet(fx, "framed")))) ||
+		(nat == nil) ||
+		(nat <= 0) ||
+		alTruthy(alGet(fx, "ssp384")) ||
+		alTruthy(xaBeWasmO(mc, "no-tail-call")) ||
+		(!(alTruthy(xaBeWasmOutlinedFrameP(fx, mc))))) {
+		return nil
+	} else if alTruthy(alGet(fx, "ssp-only")) {
+		pf := nth(
+			0,
+			xaBeWasmFnInfo(
+				func() any { if alTruthy(ng) { return "__wasm_pro_nat_ng" }; return "__wasm_pro_nat" }(),
+				mc,
+			),
+		)
+		ef := func() any {
+			if alTruthy(xaBeWasmO(mc, "compact")) {
+				ei := xaBeWasmFnInfo("__wasm_epi_ssp", mc)
+				if (ei == nil) {
+					return nil
+				} else {
+					return nth(0, ei)
+				}
+			} else {
+				return nil
+			}
+		}()
+		return []any{alSym("ssp"), nat, 0, 0, pf, ef, nil}
+	} else if alTruthy(xaBeWasmO(mc, "compact")) {
+		n := alGet(fx, "N")
+		rb0 := alGet(fx, "rb-alloca")
+		pf := nth(
+			0,
+			xaBeWasmFnInfo(
+				func() any { if alTruthy(ng) { return "__wasm_pro_ng" }; return "__wasm_pro" }(),
+				mc,
+			),
+		)
+		return []any{
+			alSym("pro"),
+			nat,
+			alWrap((alWrap((8 * alWrap((n + 2)))) + rb0)),
+			rb0,
+			pf,
+			nil,
+			(alLen(alGet(fx, "alloca")) > 0),
+		}
+	} else {
+		return nil
+	}
+}
+
+// Skip `(dbg src)` markers from forward stream `xs`, prepending them onto `acc`: `(rest . acc)`.
+// local
+func xaBeWasmPnDbg(xs any, acc any) any {
+	if (pairp(xs) && pairp(alHead(xs)) && alEq(alHead(alHead(xs)), alSym("dbg"))) {
+		return xaBeWasmPnDbg(alTail(xs), alCons(alHead(xs), acc))
+	} else {
+		return alCons(xs, acc)
+	}
+}
+
+// Match `i32.const v` (op 65) at head of `xs`, returning `(rest . dbg-acc)` if value equals `want`, else nil.
+// local
+func xaBeWasmPnI32(xs any, want any, acc any) any {
+	sk := xaBeWasmPnDbg(xs, acc)
+	r := alHead(sk)
+	if (pairp(r) && (!pairp(alHead(r))) && (alHead(r) == 65)) {
+		sl := xaBeWasmPeepSleb(alTail(r), 0, 1)
+		if alEqual(alHead(sl), want) {
+			return alCons(alTail(sl), alTail(sk))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Match `(call 16 fidx)` at head of `xs`, returning `(rest . dbg-acc)` or nil.
+// local
+func xaBeWasmPnCall(xs any, fidx any, acc any) any {
+	sk := xaBeWasmPnDbg(xs, acc)
+	r := alHead(sk)
+	if (pairp(r) &&
+		pairp(alHead(r)) &&
+		alEq(alHead(alHead(r)), alSym("call")) &&
+		(nth(1, alHead(r)) == 16) &&
+		(nth(2, alHead(r)) == fidx)) {
+		return alCons(alTail(r), alTail(sk))
+	} else {
+		return nil
+	}
+}
+
+// Patch `'ssp` prologue `i32.const old; call pro` and every `$ssp` epilogue (`old -> new`) in forward stream `xs`.
+// local
+func xaBeWasmPnSsp(xs any, old any, new_2 any, pf any, ef any, pcnt any, acc any) any {
+	if (xs == nil) {
+		if (pcnt == 1) {
+			return acc
+		} else {
+			return nil
+		}
+	} else if pairp(alHead(xs)) {
+		return xaBeWasmPnSsp(alTail(xs), old, new_2, pf, ef, pcnt, alCons(alHead(xs), acc))
+	} else if (alHead(xs) == 65) {
+		sl := xaBeWasmPeepSleb(alTail(xs), 0, 1)
+		if (!(alEqual(alHead(sl), old))) {
+			cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
+			return xaBeWasmPnSsp(alHead(cp), old, new_2, pf, ef, pcnt, alTail(cp))
+		} else {
+			mp := xaBeWasmPnCall(alTail(sl), pf, nil)
+			me := func() any { if (ef == nil) { return nil }; return xaBeWasmPnCall(alTail(sl), ef, nil) }()
+			if (!(mp == nil)) {
+				return xaBeWasmPnSsp(
+					alHead(mp),
+					old,
+					new_2,
+					pf,
+					ef,
+					alWrap((pcnt + 1)),
+					alCons([]any{alSym("call"), 16, pf}, xaBeWasmPcpEmitDbg(reverse(alTail(mp)), xaObjWasmI32Const(new_2, acc))),
+				)
+			} else if (!(me == nil)) {
+				return xaBeWasmPnSsp(
+					alHead(me),
+					old,
+					new_2,
+					pf,
+					ef,
+					pcnt,
+					alCons([]any{alSym("call"), 16, ef}, xaBeWasmPcpEmitDbg(reverse(alTail(me)), xaObjWasmI32Const(new_2, acc))),
+				)
+			} else {
+				cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
+				return xaBeWasmPnSsp(alHead(cp), old, new_2, pf, ef, pcnt, alTail(cp))
+			}
+		}
+	} else if ((ef == nil) &&
+		(alHead(xs) == 35) &&
+		pairp(alTail(xs)) &&
+		(!pairp(alHead(alTail(xs)))) &&
+		(alHead(alTail(xs)) == xaBeWasmGSsp())) {
+		gs := xaBeWasmGSsp()
+		sk1 := xaBeWasmPnDbg(alTail(alTail(xs)), nil)
+		r1 := alHead(sk1)
+		if (pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 66)) {
+			sl := xaBeWasmPeepSleb(alTail(r1), 0, 1)
+			sk2 := func() any { if alEqual(alHead(sl), old) { return xaBeWasmPnDbg(alTail(sl), nil) }; return nil }()
+			r2 := func() any { if (sk2 == nil) { return nil }; return alHead(sk2) }()
+			sk3 := func() any { if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 124)) { return xaBeWasmPnDbg(alTail(r2), nil) }; return nil }()
+			r3 := func() any { if (sk3 == nil) { return nil }; return alHead(sk3) }()
+			if (pairp(r3) &&
+				(!pairp(alHead(r3))) &&
+				(alHead(r3) == 36) &&
+				pairp(alTail(r3)) &&
+				(!pairp(alHead(alTail(r3)))) &&
+				(alHead(alTail(r3)) == gs)) {
+				a1 := xaBeWasmPcpEmitDbg(reverse(alTail(sk1)), alCons(gs, alCons(35, acc)))
+				a2 := xaBeWasmPcpEmitDbg(reverse(alTail(sk2)), xaObjWasmI64Const(new_2, a1))
+				a3 := xaBeWasmPcpEmitDbg(reverse(alTail(sk3)), alCons(124, a2))
+				return xaBeWasmPnSsp(alTail(alTail(r3)), old, new_2, pf, ef, pcnt, alCons(gs, alCons(36, a3)))
+			} else {
+				cp := xaObjWasmPpCopyImm(35, alTail(xs), alCons(35, acc))
+				return xaBeWasmPnSsp(alHead(cp), old, new_2, pf, ef, pcnt, alTail(cp))
+			}
+		} else {
+			cp := xaObjWasmPpCopyImm(35, alTail(xs), alCons(35, acc))
+			return xaBeWasmPnSsp(alHead(cp), old, new_2, pf, ef, pcnt, alTail(cp))
+		}
+	} else {
+		cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), alCons(alHead(xs), acc))
+		return xaBeWasmPnSsp(alHead(cp), old, new_2, pf, ef, pcnt, alTail(cp))
+	}
+}
+
+// Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`).
+// local
+func xaBeWasmPnPro(xs any, oldTot any, oldRb any, newTot any, newRb any, pf any, hasAl any, acc any) any {
+	if (xs == nil) {
+		return nil
+	} else if pairp(alHead(xs)) {
+		return xaBeWasmPnPro(alTail(xs), oldTot, oldRb, newTot, newRb, pf, hasAl, alCons(alHead(xs), acc))
+	} else if (alHead(xs) == 65) {
+		m1 := xaBeWasmPnI32(xs, oldTot, nil)
+		if (m1 == nil) {
+			cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
+			return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+		} else {
+			m2 := xaBeWasmPnI32(alHead(m1), oldRb, nil)
+			if (m2 == nil) {
+				cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
+				return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+			} else {
+				sk3 := xaBeWasmPnDbg(alHead(m2), nil)
+				r3 := alHead(sk3)
+				sl3 := func() any { if (pairp(r3) && (!pairp(alHead(r3))) && (alHead(r3) == 65)) { return xaBeWasmPeepSleb(alTail(r3), 0, 1) }; return nil }()
+				m4 := func() any { if (sl3 == nil) { return nil }; return xaBeWasmPnCall(alTail(sl3), pf, nil) }()
+				if (m4 == nil) {
+					cp := xaObjWasmPpCopyImm(65, alTail(xs), alCons(65, acc))
+					return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+				} else {
+					a1 := xaObjWasmI32Const(newTot, xaBeWasmPcpEmitDbg(reverse(alTail(m1)), acc))
+					a2 := xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(alTail(m2)), a1))
+					a3 := xaObjWasmI32Const(alHead(sl3), xaBeWasmPcpEmitDbg(reverse(alTail(sk3)), a2))
+					a4 := alCons([]any{alSym("call"), 16, pf}, xaBeWasmPcpEmitDbg(reverse(alTail(m4)), a3))
+					if (!alTruthy(hasAl)) {
+						return xaRevPrepend(alHead(m4), a4)
+					} else {
+						sk5 := xaBeWasmPnDbg(alHead(m4), a4)
+						r5 := alHead(sk5)
+						if (pairp(r5) &&
+							pairp(alHead(r5)) &&
+							alEq(alHead(alHead(r5)), alSym("loc")) &&
+							(nth(1, alHead(r5)) == 34)) {
+							m6 := xaBeWasmPnI32(alTail(r5), oldRb, alCons(alHead(r5), alTail(sk5)))
+							if (m6 == nil) {
+								return nil
+							} else {
+								return xaRevPrepend(alHead(m6), xaObjWasmI32Const(newRb, alTail(m6)))
+							}
+						} else {
+							return nil
+						}
+					}
+				}
+			}
+		}
+	} else {
+		cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), alCons(alHead(xs), acc))
+		return xaBeWasmPnPro(alHead(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, alTail(cp))
+	}
+}
+
+// Refine `nat` frame reservation in post-coloring reversed body `crev` using exact emitted Wasm var count `3*np + nloc`.
+func xaBeWasmPatchNat(crev any, np any, nloc any, spec any) any {
+	if (spec == nil) {
+		return crev
+	} else {
+		kind := nth(0, spec)
+		oldNat := nth(1, spec)
+		exactNat := xaBeWasmNativeReserve(alWrap((alWrap((3 * np)) + nloc)))
+		if (exactNat == oldNat) {
+			return crev
+		} else {
+			patched := func() any {
+				if alEq(kind, alSym("ssp")) {
+					return xaBeWasmPnSsp(reverse(crev), oldNat, exactNat, nth(4, spec), nth(5, spec), 0, nil)
+				} else {
+					return xaBeWasmPnPro(
+						reverse(crev),
+						alWrap((nth(2, spec) + oldNat)),
+						alWrap((nth(3, spec) + oldNat)),
+						alWrap((nth(2, spec) + exactNat)),
+						alWrap((nth(3, spec) + exactNat)),
+						nth(4, spec),
+						nth(6, spec),
+						nil,
+					)
+				}
+			}()
+			if (patched == nil) {
+				return crev
+			} else {
+				return patched
+			}
+		}
+	}
+}
+
+// Filter out trivial self-moves `(var p) -> p`, returning `(arg . param)` pairs in reverse order so newest args peel first.
+// local
+func xaBeWasmTopoFilter(eargs any, params any, acc any) any {
+	if ((eargs == nil) || (params == nil)) {
+		return acc
+	} else {
+		a := alHead(eargs)
+		p := alHead(params)
+		return xaBeWasmTopoFilter(
+			alTail(eargs),
+			alTail(params),
+			func() any { if (alEq(xaAirVOpTag(a), alSym("var")) && alEqual(xaAirVOpArg1(a), p)) { return acc }; return alCons(alCons(a, p), acc) }(),
+		)
+	}
+}
+
+// True when operand list `ops` (recursively expanding `tree` defs) references variable `target`.
+// local
+func xaBeWasmTopoUsesVarP(ops any, target any, fx any) any {
+	if (ops == nil) {
+		return nil
+	} else {
+		o := alHead(ops)
+		if alEq(xaAirVOpTag(o), alSym("var")) {
+			nm := xaAirVOpArg1(o)
+			if alEqual(nm, target) {
+				return true
+			} else {
+				tr := xaBeWasmTreeOf(nm, fx)
+				return xaBeWasmTopoUsesVarP(
+					func() any { if (tr == nil) { return alTail(ops) }; return xaAppendFast(xaAirInstArgs(tr), alTail(ops)) }(),
+					target,
+					fx,
+				)
+			}
+		} else {
+			return xaBeWasmTopoUsesVarP(alTail(ops), target, fx)
+		}
+	}
+}
+
+// Collect all arg operands from move pairs `ps` excluding pair `skip`.
+// local
+func xaBeWasmTopoOtherArgs(ps any, skip any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else if alEq(alHead(ps), skip) {
+		return xaBeWasmTopoOtherArgs(alTail(ps), skip, acc)
+	} else {
+		return xaBeWasmTopoOtherArgs(alTail(ps), skip, alCons(alHead(alHead(ps)), acc))
+	}
+}
+
+// Find a move pair `(a . p)` in `ps` whose destination `p` is unread by all other pairs in `all`, returning `(pair . rest)` or nil.
+// local
+func xaBeWasmTopoPick(ps any, all any, fx any, prev any) any {
+	if (ps == nil) {
+		return nil
+	} else {
+		pr := alHead(ps)
+		if (!(alTruthy(xaBeWasmTopoUsesVarP(xaBeWasmTopoOtherArgs(all, pr, nil), alTail(pr), fx)))) {
+			return alCons(pr, xaRevPrepend(prev, alTail(ps)))
+		} else {
+			return xaBeWasmTopoPick(alTail(ps), all, fx, alCons(pr, prev))
+		}
+	}
+}
+
+// Split move pairs `ps` into `(args . params)` lists for parallel stack copy of remaining cycles.
+// local
+func xaBeWasmTopoUnzip(ps any, aacc any, pacc any) any {
+	if (ps == nil) {
+		return alCons(reverse(aacc), reverse(pacc))
+	} else {
+		return xaBeWasmTopoUnzip(
+			alTail(ps),
+			alCons(alHead(alHead(ps)), aacc),
+			alCons(alTail(alHead(ps)), pacc),
+		)
+	}
+}
+
+// Peel conflict-free sequential moves one by one, then parallel stack-copy any remaining permutation cycles.
+// local
+func xaBeWasmTopoLoop(ps any, fx any, mc any, acc any) any {
+	if (ps == nil) {
+		return alCons(acc, mc)
+	} else {
+		pk := xaBeWasmTopoPick(ps, ps, fx, nil)
+		if (!(pk == nil)) {
+			pr := alHead(pk)
+			nm := alTail(pr)
+			sk := xaBeWasmSlotOf(nm, fx)
+			vt := func() any { if (sk == nil) { return xaBeWasmLvt(nm, fx) }; return 126 }()
+			r := xaBeWasmOp(alHead(pr), vt, nil, fx, mc, xaBeWasmSlotPre(sk, fx, acc))
+			return xaBeWasmTopoLoop(alTail(pk), fx, alTail(r), xaBeWasmSetPre(nm, sk, vt, fx, alHead(r)))
+		} else {
+			uz := xaBeWasmTopoUnzip(ps, nil, nil)
+			r := xaBeWasmEdgePush(alHead(uz), alTail(uz), fx, mc, acc)
+			return alCons(xaBeWasmEdgePop(reverse(alTail(uz)), fx, alHead(r)), alTail(r))
+		}
+	}
+}
+
+// Emit edge copy dropping trivial self-copies, peeling sequential moves, and stack-copying only genuine cycles.
+func xaBeWasmEdgeCopyTopo(eargs any, params any, fx any, mc any, acc any) any {
+	return xaBeWasmTopoLoop(xaBeWasmTopoFilter(eargs, params, nil), fx, mc, acc)
+}
+
+// True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
+// local
+func xaBeWasmInlifAllSkippedP(insts any, i any, n any, fx any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		ds := xaAirInstDsts(ins)
+		dn := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		if ((!(dn == nil)) &&
+			((!(alGet(alGet(fx, "kconst"), dn) == nil)) || (!(xaBeWasmTreeOf(dn, fx) == nil)))) {
+			return xaBeWasmInlifAllSkippedP(insts, alWrap((i + 1)), n, fx)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Emit branchless Wasm `select` for a pure 1-parameter `inlif` diamond, or return nil to fall back to `if 64`.
+func xaBeWasmScfgTrySelect(bm any, join any, ej any, c0 any, invP any, fx any, mc any, acc any) any {
+	tm := xaAirBlkTerm(bm)
+	jparams := alGet(alGet(fx, "bparams"), join)
+	if (!((!(tm == nil)) &&
+		alEqual(alStr(xaAirTermOp(tm)), "jump") &&
+		pairp(jparams) &&
+		(alTail(jparams) == nil))) {
+		return nil
+	} else {
+		im := xaAirBlkInsts(bm)
+		ejArgs := xaAirVOpArg2(ej)
+		emArgs := xaAirVOpArg2(alHead(xaAirTermArgs(tm)))
+		p := alHead(jparams)
+		sk := xaBeWasmSlotOf(p, fx)
+		vt := func() any { if (sk == nil) { return xaBeWasmLvt(p, fx) }; return 126 }()
+		if (!(pairp(ejArgs) &&
+			(alTail(ejArgs) == nil) &&
+			pairp(emArgs) &&
+			(alTail(emArgs) == nil) &&
+			(!(vt == 123)) &&
+			alTruthy(xaBeWasmInlifAllSkippedP(im, 0, xaAirVNinsts(im), fx)))) {
+			return nil
+		} else {
+			aj := alHead(ejArgs)
+			am := alHead(emArgs)
+			a0 := xaBeWasmSlotPre(sk, fx, acc)
+			v1 := func() any { if alTruthy(invP) { return aj }; return am }()
+			v2 := func() any { if alTruthy(invP) { return am }; return aj }()
+			r1 := xaBeWasmOp(v1, vt, nil, fx, mc, a0)
+			r2 := xaBeWasmOp(v2, vt, nil, fx, alTail(r1), alHead(r1))
+			r3 := xaBeWasmPushBrCond(c0, nil, fx, alTail(r2), alHead(r2))
+			return alCons(xaBeWasmSetPre(p, sk, vt, fx, alCons(27, alHead(r3))), alTail(r3))
+		}
+	}
+}
+
+// Fold `i64.load{8,16,32}_s` + zero-extend mask into `i64.load{8,16,32}_u`, drop redundant `i64.extend{8,16,32}_s`,
+// and chain into `xa-be-wasm-peep-narrow-unscale`.
+func xaBeWasmPeepNarrowLoad(op any, rest any, acc any) any {
+	cp := xaObjWasmPpCopyImm(op, rest, nil)
+	after := alHead(cp)
+	immFwd := reverse(alTail(cp))
+	sk1 := xaObjWasmPpSkipDbg(after, nil)
+	r1 := alHead(sk1)
+	d1 := alTail(sk1)
+	hit := func() any {
+		if ((op == 48) && pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 66)) {
+			sl := xaBeWasmPeepSleb(alTail(r1), 0, 1)
+			sk2 := func() any { if alEqual(alHead(sl), 255) { return xaObjWasmPpSkipDbg(alTail(sl), d1) }; return nil }()
+			r2 := func() any { if (sk2 == nil) { return nil }; return alHead(sk2) }()
+			if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 131)) {
+				return []any{49, alTail(r2), alTail(sk2)}
+			} else {
+				return nil
+			}
+		} else if ((op == 50) && pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 66)) {
+			sl := xaBeWasmPeepSleb(alTail(r1), 0, 1)
+			sk2 := func() any { if alEqual(alHead(sl), 65535) { return xaObjWasmPpSkipDbg(alTail(sl), d1) }; return nil }()
+			r2 := func() any { if (sk2 == nil) { return nil }; return alHead(sk2) }()
+			if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 131)) {
+				return []any{51, alTail(r2), alTail(sk2)}
+			} else {
+				return nil
+			}
+		} else if ((op == 52) && pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 167)) {
+			sk2 := xaObjWasmPpSkipDbg(alTail(r1), d1)
+			r2 := alHead(sk2)
+			if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 173)) {
+				return []any{53, alTail(r2), alTail(sk2)}
+			} else {
+				return nil
+			}
+		} else if (pairp(r1) &&
+			(!pairp(alHead(r1))) &&
+			(((op == 48) && (alHead(r1) == 194)) ||
+				((op == 50) && (alHead(r1) == 195)) ||
+				((op == 52) && (alHead(r1) == 196)))) {
+			return []any{op, alTail(r1), d1}
+		} else {
+			return nil
+		}
+	}()
+	if (hit == nil) {
+		return xaBeWasmPeepNarrowUnscale(after, xaObjWasmPpRevcat(immFwd, alCons(op, acc)))
+	} else {
+		a1 := xaObjWasmPpRevcat(reverse(nth(2, hit)), xaObjWasmPpRevcat(immFwd, alCons(nth(0, hit), acc)))
+		u := xaBeWasmPeepNarrowUnscale(nth(1, hit), a1)
+		if (!(u == nil)) {
+			return u
+		} else {
+			return []any{nth(1, hit), nil, a1}
+		}
+	}
+}
+
+// Drop redundant `i64.extend32_s` / `i64.extend{8,16,32}_s` immediately after an identical sign-extension.
+func xaBeWasmPeepExtDup(op any, rest any, acc any) any {
+	sk := xaObjWasmPpSkipDbg(rest, alCons(op, acc))
+	r := alHead(sk)
+	if (pairp(r) &&
+		(!pairp(alHead(r))) &&
+		((((op == 172) || (op == 196)) && (alHead(r) == 196)) ||
+			((op == 194) && (alHead(r) == 194)) ||
+			((op == 195) && (alHead(r) == 195)))) {
+		return []any{alTail(r), nil, alTail(sk)}
+	} else {
+		return nil
+	}
+}
+
+// Fold `i64.const` identity ops (`+0/-0/|0/^0/<<0/>>0/*1`), chained `add/sub/and`, and constant binary ops.
+func xaBeWasmPeepI64Const(rest any, acc any) any {
+	sl1 := xaBeWasmPeepSleb(rest, 0, 1)
+	k1 := alHead(sl1)
+	sk1 := xaObjWasmPpSkipDbg(alTail(sl1), acc)
+	r1 := alHead(sk1)
+	if (!(pairp(r1) && (!pairp(alHead(r1))))) {
+		return nil
+	} else {
+		op1 := alHead(r1)
+		if ((k1 == 0) &&
+			((op1 == 124) ||
+				(op1 == 125) ||
+				(op1 == 132) ||
+				(op1 == 133) ||
+				(op1 == 134) ||
+				(op1 == 135) ||
+				(op1 == 136))) {
+			return []any{alTail(r1), nil, alTail(sk1)}
+		} else if ((k1 == 1) && (op1 == 126)) {
+			return []any{alTail(r1), nil, alTail(sk1)}
+		} else if (((op1 == 124) || (op1 == 125)) && (k1 >= -1125899906842624) && (k1 <= 1125899906842624)) {
+			sk2 := xaObjWasmPpSkipDbg(alTail(r1), alTail(sk1))
+			r2 := alHead(sk2)
+			if (!(pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 66))) {
+				return nil
+			} else {
+				sl2 := xaBeWasmPeepSleb(alTail(r2), 0, 1)
+				k2 := alHead(sl2)
+				sk3 := xaObjWasmPpSkipDbg(alTail(sl2), alTail(sk2))
+				r3 := alHead(sk3)
+				if (pairp(r3) &&
+					(!pairp(alHead(r3))) &&
+					((alHead(r3) == 124) || (alHead(r3) == 125)) &&
+					(k2 >= -1125899906842624) &&
+					(k2 <= 1125899906842624)) {
+					d1 := func() any { if (op1 == 124) { return k1 }; return (0 - k1) }()
+					d2 := func() any { if (alHead(r3) == 124) { return k2 }; return (0 - k2) }()
+					sum := (d1 + d2)
+					if (sum == 0) {
+						return []any{alTail(r3), nil, alTail(sk3)}
+					} else if ((sum < 0) && ((0 - sum) <= 63)) {
+						return []any{alTail(r3), nil, alCons(125, xaObjWasmI64Const((0 - sum), alTail(sk3)))}
+					} else {
+						return []any{alTail(r3), nil, alCons(124, xaObjWasmI64Const(sum, alTail(sk3)))}
+					}
+				} else {
+					return nil
+				}
+			}
+		} else if ((op1 == 131) && (k1 >= 0) && (k1 <= 1125899906842623)) {
+			sk2 := xaObjWasmPpSkipDbg(alTail(r1), alTail(sk1))
+			r2 := alHead(sk2)
+			if (!(pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 66))) {
+				return nil
+			} else {
+				sl2 := xaBeWasmPeepSleb(alTail(r2), 0, 1)
+				k2 := alHead(sl2)
+				sk3 := xaObjWasmPpSkipDbg(alTail(sl2), alTail(sk2))
+				r3 := alHead(sk3)
+				if (pairp(r3) &&
+					(!pairp(alHead(r3))) &&
+					(alHead(r3) == 131) &&
+					(k2 >= 0) &&
+					(k2 <= 1125899906842623)) {
+					return []any{alTail(r3), nil, alCons(131, xaObjWasmI64Const((k1 & k2), alTail(sk3)))}
+				} else {
+					return nil
+				}
+			}
+		} else if ((op1 == 66) && (k1 >= -1073741824) && (k1 <= 1073741824)) {
+			sl2 := xaBeWasmPeepSleb(alTail(r1), 0, 1)
+			k2 := alHead(sl2)
+			sk2 := xaObjWasmPpSkipDbg(alTail(sl2), alTail(sk1))
+			r2 := alHead(sk2)
+			if (!(pairp(r2) && (!pairp(alHead(r2))) && (k2 >= -1073741824) && (k2 <= 1073741824))) {
+				return nil
+			} else {
+				op2 := alHead(r2)
+				if (op2 == 124) {
+					return []any{alTail(r2), nil, xaObjWasmI64Const((k1 + k2), alTail(sk2))}
+				} else if (op2 == 125) {
+					return []any{alTail(r2), nil, xaObjWasmI64Const((k1 - k2), alTail(sk2))}
+				} else if ((op2 == 131) && (k1 >= 0) && (k2 >= 0)) {
+					return []any{alTail(r2), nil, xaObjWasmI64Const((k1 & k2), alTail(sk2))}
+				} else if ((op2 == 132) && (k1 >= 0) && (k2 >= 0)) {
+					return []any{alTail(r2), nil, xaObjWasmI64Const((k1 | k2), alTail(sk2))}
+				} else if ((op2 == 133) && (k1 >= 0) && (k2 >= 0)) {
+					return []any{alTail(r2), nil, xaObjWasmI64Const((k1 ^ k2), alTail(sk2))}
+				} else {
+					return nil
+				}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Extend interval end `e` past every loop `(ls . le)` entered from before `ls`.
+// local
+func xaBeWasmClrExtLoops2(loops any, s any, e any) any {
+	if (loops == nil) {
+		return e
+	} else {
+		lp := alHead(loops)
+		ls := alHead(lp)
+		le := alTail(lp)
+		e2 := func() any { if ((s < ls) && (e >= ls) && (le > e)) { return le }; return e }()
+		return xaBeWasmClrExtLoops2(alTail(loops), s, e2)
+	}
+}
+
+// Record symmetric copy-affinity edge `a <-> b` in map `aff`.
+// local
+func xaBeWasmClrAddAff(a any, b any, aff any) any {
+	return alPut(alPut(aff, a, alCons(b, alGet(aff, a))), b, alCons(a, alGet(aff, b)))
+}
+
+// Scan forward `pp-body-rw` stream with identical `pos` steps to `xa-be-wasm-clr-scan`, returning `(pinfo . aff)`.
+func xaBeWasmClrScanAff(xs any, np any, pos any, pg any, pinfo any, aff any) any {
+	if (xs == nil) {
+		return alCons(pinfo, aff)
+	} else {
+		x := alHead(xs)
+		if pairp(x) {
+			if alEq(alHead(x), alSym("dbg")) {
+				return xaBeWasmClrScanAff(alTail(xs), np, pos, pg, pinfo, aff)
+			} else if alEq(alHead(x), alSym("loc")) {
+				op := nth(1, x)
+				v := nth(2, x)
+				pi2 := func() any { if (v < np) { return alPut(pinfo, v, pos) }; return pinfo }()
+				aff2 := func() any { if ((op == 33) && (pg >= 0) && (!(pg == v))) { return xaBeWasmClrAddAff(pg, v, aff) }; return aff }()
+				pg2 := func() any { if (op == 32) { return v }; return -1 }()
+				return xaBeWasmClrScanAff(alTail(xs), np, alWrap((pos + 1)), pg2, pi2, aff2)
+			} else {
+				return xaBeWasmClrScanAff(alTail(xs), np, alWrap((pos + 1)), -1, pinfo, aff)
+			}
+		} else {
+			rest := alHead(xaObjWasmPpCopyImm(x, alTail(xs), nil))
+			return xaBeWasmClrScanAff(rest, np, alWrap((pos + 1)), -1, pinfo, aff)
+		}
+	}
+}
+
+// Pre-seed initial color buckets `(end . param-idx)` for function parameters of valtype `vt`.
+// local
+func xaBeWasmClrParamBuckets(pvts any, idx any, vt any, pinfo any, loops any, acc any) any {
+	if (pvts == nil) {
+		return reverse(acc)
+	} else {
+		acc2 := func() any {
+			if (alHead(pvts) == vt) {
+				lp := alGet(pinfo, idx)
+				pe := func() any { if (lp == nil) { return -1 }; return xaBeWasmClrExtLoops2(loops, -1, lp) }()
+				return alCons(alCons(pe, idx), acc)
+			} else {
+				return acc
+			}
+		}()
+		return xaBeWasmClrParamBuckets(alTail(pvts), alWrap((idx + 1)), vt, pinfo, loops, acc2)
+	}
+}
+
+// Try to reuse specific color bucket `want` when its `end < s`, returning `(want . new-buckets)` or nil.
+// local
+func xaBeWasmClrTryBucket(want any, s any, e any, buckets any, prev any) any {
+	if (buckets == nil) {
+		return nil
+	} else {
+		b := alHead(buckets)
+		if ((alTail(b) == want) && (alHead(b) < s)) {
+			return alCons(want, xaRevPrepend(prev, alCons(alCons(e, want), alTail(buckets))))
+		} else {
+			return xaBeWasmClrTryBucket(want, s, e, alTail(buckets), alCons(b, prev))
+		}
+	}
+}
+
+// Try each copy-affinity partner `u` of `v` for an available same-type bucket (`end < s`).
+// local
+func xaBeWasmClrAllocAff(ps any, s any, e any, buckets any, cmap any, np any) any {
+	if (ps == nil) {
+		return nil
+	} else {
+		u := alHead(ps)
+		c := func() any { if (u < np) { return u }; return alGet(cmap, u) }()
+		hit := func() any { if (c == nil) { return nil }; return xaBeWasmClrTryBucket(c, s, e, buckets, nil) }()
+		if (!(hit == nil)) {
+			return hit
+		} else {
+			return xaBeWasmClrAllocAff(alTail(ps), s, e, buckets, cmap, np)
+		}
+	}
+}
+
+// First-fit fallback bucket allocation (`end < s`) or new bucket for `v`.
+// local
+func xaBeWasmClrAllocFf(s any, v any, e any, buckets any, prev any) any {
+	if (buckets == nil) {
+		return alCons(v, xaRevPrepend(prev, []any{alCons(e, v)}))
+	} else {
+		b := alHead(buckets)
+		if (alHead(b) < s) {
+			return alCons(alTail(b), xaRevPrepend(prev, alCons(alCons(e, alTail(b)), alTail(buckets))))
+		} else {
+			return xaBeWasmClrAllocFf(s, v, e, alTail(buckets), alCons(b, prev))
+		}
+	}
+}
+
+// Affinity-aware linear-scan coloring for one valtype's start-sorted intervals with optional dead-param buckets.
+// local
+func xaBeWasmClrAssignVtAff(ivs any, buckets any, aff any, np any, cmap any, changed any) any {
+	if (ivs == nil) {
+		return alCons(cmap, changed)
+	} else {
+		iv := alTail(alHead(ivs))
+		s := nth(0, iv)
+		v := nth(1, iv)
+		e := nth(2, iv)
+		hit := xaBeWasmClrAllocAff(alGet(aff, v), s, e, buckets, cmap, np)
+		al := func() any { if (!(hit == nil)) { return hit }; return xaBeWasmClrAllocFf(s, v, e, buckets, nil) }()
+		c := alHead(al)
+		return xaBeWasmClrAssignVtAff(
+			alTail(ivs),
+			alTail(al),
+			aff,
+			np,
+			alPut(cmap, v, c),
+			alOr(changed, func() any { return (!(c == v)) }),
+		)
+	}
+}
+
+// Run affinity-aware linear-scan local coloring with dead-param reuse across all Wasm valtypes.
+func xaBeWasmClrAssignAff(vts any, byVt any, pvts any, pinfo any, aff any, loops any, np any, cmap any, changed any) any {
+	if (vts == nil) {
+		return alCons(cmap, changed)
+	} else {
+		vt := alHead(vts)
+		ivs := alGet(byVt, vt)
+		pb := func() any { if (pvts == nil) { return nil }; return xaBeWasmClrParamBuckets(pvts, 0, vt, pinfo, loops, nil) }()
+		if ((ivs == nil) || ((alTail(ivs) == nil) && (pb == nil))) {
+			return xaBeWasmClrAssignAff(alTail(vts), byVt, pvts, pinfo, aff, loops, np, cmap, changed)
+		} else {
+			r := xaBeWasmClrAssignVtAff(xaAirRaSortCar(ivs), pb, aff, np, cmap, changed)
+			return xaBeWasmClrAssignAff(alTail(vts), byVt, pvts, pinfo, aff, loops, np, alHead(r), alTail(r))
+		}
+	}
+}
+
+// Invert IEEE-754 float `eq`/`ne` (91<->92, 97<->98) across trailing `i32.eqz` (69), NaN-exact.
+func xaBeWasmPeepFeqEqz(op any, rest any, acc any) any {
+	sk := xaObjWasmPpSkipDbg(rest, acc)
+	r := alHead(sk)
+	if (pairp(r) && (!pairp(alHead(r))) && (alHead(r) == 69)) {
+		inv := func() any {
+			if (op == 91) {
+				return 92
+			} else if (op == 92) {
+				return 91
+			} else if (op == 97) {
+				return 98
+			} else {
+				return 97
+			}
+		}()
+		return []any{alTail(r), alSym("bool"), alCons(inv, alTail(sk))}
+	} else {
+		return nil
+	}
+}
+
+// True when safepoint instruction `ins` unconditionally reloads `across` (excludes fast-path `l.alloc` and static `h.clo.new`).
+// local
+func xaBeWasmRskipUncondP(ins any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	return ((!(alEqual(op, "l.alloc") && pairp(args) && alTruthy(xaBeWasmAllocImmP(alHead(args))))) &&
+		(!(alEqual(op, "h.clo.new") && pairp(args) && (alTail(args) == nil))))
+}
+
+// True when safepoint `ins` reads operands AFTER its reload (`l.alloc`, `l.alloc.fill`, `h.clo.new`).
+// local
+func xaBeWasmRskipPostReadP(op any) any {
+	return (alEqual(op, "l.alloc") || alEqual(op, "l.alloc.fill") || alEqual(op, "h.clo.new"))
+}
+
+// Collect names in `xs` safe to skip reloading at `(bi, i)`: unread before `next-sp`, live & `ssync`ed at `next-sp`.
+// local
+func xaBeWasmRskipPick(xs any, uread any, postM any, nxs any, nss any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		v := alHead(xs)
+		return xaBeWasmRskipPick(
+			alTail(xs),
+			uread,
+			postM,
+			nxs,
+			nss,
+			func() any {
+				if ((alGet(uread, v) == nil) &&
+					(alGet(postM, v) == nil) &&
+					(!(alGet(nxs, v) == nil)) &&
+					(!(alGet(nss, v) == nil))) {
+					return alPut(acc, v, true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Backward O(N) scan of instructions `i` down to `0` of block `bi` recording dead intermediate reloads in `rskip`.
+// local
+func xaBeWasmRskipBlk(insts any, i any, bi any, across any, ssync any, uread any, nextSp any, rskip any) any {
+	if (i < 0) {
+		return rskip
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		avars := xaBeWasmOpsVars(xaAirInstArgs(ins), nil)
+		k := alWrap((alWrap((bi * 100000)) + i))
+		xs := alGet(across, k)
+		rskip1 := func() any {
+			if (pairp(xs) && (!(nextSp == nil))) {
+				postM := func() any { if alTruthy(xaBeWasmRskipPostReadP(op)) { return xaBeWasmSetAddList(avars, map[any]any{}) }; return map[any]any{} }()
+				sk := xaBeWasmRskipPick(xs, uread, postM, alHead(nextSp), alTail(nextSp), map[any]any{})
+				if (alLen(sk) > 0) {
+					return alPut(rskip, k, sk)
+				} else {
+					return rskip
+				}
+			} else {
+				return rskip
+			}
+		}()
+		if (pairp(xs) && alTruthy(xaBeWasmRskipUncondP(ins))) {
+			ss := alGet(ssync, k)
+			nsp := alCons(xaBeWasmSetAddList(xs, map[any]any{}), func() any { if (ss == nil) { return map[any]any{} }; return ss }())
+			ur2 := xaBeWasmSetAddList(avars, map[any]any{})
+			return xaBeWasmRskipBlk(insts, alWrap((i - 1)), bi, across, ssync, ur2, nsp, rskip1)
+		} else {
+			return xaBeWasmRskipBlk(
+				insts,
+				alWrap((i - 1)),
+				bi,
+				across,
+				ssync,
+				xaBeWasmSetAddList(avars, uread),
+				nextSp,
+				rskip1,
+			)
+		}
+	}
+}
+
+// Plan dead intra-block shadow-stack reloads across blocks `bi..nb-1` (sound for `!has-hnd && !cold-wrap`).
+// local
+func xaBeWasmRskipBlks(blks any, bi any, nb any, across any, ssync any, rskip any) any {
+	if (bi >= nb) {
+		return rskip
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, bi))
+		n := xaAirVNinsts(insts)
+		return xaBeWasmRskipBlks(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			across,
+			ssync,
+			xaBeWasmRskipBlk(insts, alWrap((n - 1)), bi, across, ssync, map[any]any{}, nil, rskip),
+		)
+	}
+}
+
+// Build map `(bi*100000 + ii) -> skipped-reload-set` eliminating dead reloads between consecutive safepoints in a block.
+func xaBeWasmRskipPlan(blks any, nb any, across any, ssync any) any {
+	if ((alLen(across) == 0) || (alLen(ssync) == 0)) {
+		return map[any]any{}
+	} else {
+		return xaBeWasmRskipBlks(blks, 0, nb, across, ssync, map[any]any{})
+	}
+}
+
+// Collect variable names read inside any non-cold loop block `ilb` for loop-aware `slot-res` placement.
+// local
+func xaBeWasmLoopUseInsts(insts any, i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaBeWasmLoopUseInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			xaBeWasmSetAddList(xaBeWasmOpsVars(xaAirInstArgs(xaAirVInstAt(insts, i)), nil), m),
+		)
+	}
+}
+
+// Collect all variables read inside non-cold loop blocks `ilb` across `bi..nb-1`.
+// local
+func xaBeWasmLoopUses(blks any, bi any, nb any, ilb any, m any) any {
+	if (bi >= nb) {
+		return m
+	} else if (alGet(ilb, bi) == nil) {
+		return xaBeWasmLoopUses(blks, alWrap((bi + 1)), nb, ilb, m)
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		insts := xaAirBlkInsts(b)
+		tm := xaAirBlkTerm(b)
+		m1 := xaBeWasmLoopUseInsts(insts, 0, xaAirVNinsts(insts), m)
+		m2 := func() any { if (tm == nil) { return m1 }; return xaBeWasmSetAddList(xaBeWasmOpsVars(xaAirTermArgs(tm), nil), m1) }()
+		return xaBeWasmLoopUses(blks, alWrap((bi + 1)), nb, ilb, m2)
+	}
+}
+
+// Count effective (non-rskip) reloads per variable across all `across` keys.
+// local
+func xaBeWasmEffAcntNames(xs any, sk any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		v := alHead(xs)
+		return xaBeWasmEffAcntNames(
+			alTail(xs),
+			sk,
+			func() any {
+				if ((!(sk == nil)) && (!(alGet(sk, v) == nil))) {
+					return m
+				} else {
+					return alPut(m, v, alWrap((1 + func() any {
+						c := alGet(m, v)
+						if (c == nil) {
+							return 0
+						} else {
+							return c
+						}
+					}())))
+				}
+			}(),
+		)
+	}
+}
+
+// Accumulate effective (non-rskip) reload counts across `ks` of `across` (skipping cold blocks).
+// local
+func xaBeWasmEffAcnt(ks any, across any, rskip any, blks any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		k := alHead(ks)
+		bi := alWrap(alDiv(k, 100000))
+		cold := alAnd(
+			(bi >= 0),
+			func() any {
+				return alAnd(
+					(bi < xaAirVNblks(blks)),
+					func() any {
+						return xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blks, bi)), "cold")
+					},
+				)
+			},
+		)
+		return xaBeWasmEffAcnt(
+			alTail(ks),
+			across,
+			rskip,
+			blks,
+			func() any { if alTruthy(cold) { return m }; return xaBeWasmEffAcntNames(alGet(across, k), alGet(rskip, k), m) }(),
+		)
+	}
+}
+
+// Choose exclusive shadow-slot-resident vals with `rskip`-adjusted reload counts, loop awareness, and compact stub sizing.
+// local
+func xaBeWasmSlotResOptLoop(names any, slots any, mult any, acnt any, uses any, luses any, compactP any, m any) any {
+	if (names == nil) {
+		return m
+	} else {
+		nm := alHead(names)
+		sl := alGet(slots, nm)
+		s := func() any {
+			v := alGet(acnt, nm)
+			if (v == nil) {
+				return 0
+			} else {
+				return v
+			}
+		}()
+		u := func() any {
+			v := alGet(uses, nm)
+			if (v == nil) {
+				return 0
+			} else {
+				return v
+			}
+		}()
+		inLp := (!(alGet(luses, nm) == nil))
+		ok := alAnd(
+			(alGet(mult, sl) == 1),
+			func() any {
+				return alAnd(
+					(s >= 1),
+					func() any {
+						return func() any { if alTruthy(compactP) { return ((sl < 16) || (alWrap((3 * u)) <= alWrap((7 * s)))) }; return (((!alTruthy(inLp)) || (u <= 4)) && (alWrap((3 * u)) <= alWrap((7 * s)))) }()
+					},
+				)
+			},
+		)
+		return xaBeWasmSlotResOptLoop(
+			alTail(names),
+			slots,
+			mult,
+			acnt,
+			uses,
+			luses,
+			compactP,
+			func() any { if alTruthy(ok) { return alPut(m, nm, sl) }; return m }(),
+		)
+	}
+}
+
+// Build mode- and loop-aware exclusive slot-resident map (`val-name -> shadow slot index`).
+func xaBeWasmSlotResMapOpt(slots any, across any, rskip any, uses any, blks any, ilb any, compactP any) any {
+	ks := mapKeys(slots)
+	if (ks == nil) {
+		return map[any]any{}
+	} else {
+		mult := xaBeWasmSlotMult(ks, slots, map[any]any{})
+		acnt := xaBeWasmEffAcnt(mapKeys(across), across, rskip, blks, map[any]any{})
+		luses := func() any { if ((ilb == nil) || (alLen(ilb) == 0)) { return map[any]any{} }; return xaBeWasmLoopUses(blks, 0, xaAirVNblks(blks), ilb, map[any]any{}) }()
+		return xaBeWasmSlotResOptLoop(ks, slots, mult, acnt, uses, luses, compactP, map[any]any{})
+	}
 }
 
 // Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).

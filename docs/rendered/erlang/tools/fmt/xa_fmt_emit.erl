@@ -1,17 +1,23 @@
-% [Alien pure view (erlang) | 65 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 66 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_trait_impl/6, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_ind_same_forms_p/2, xaf_indent_normalize/1, xaf_format_source/2]).
 
 %% Scan string literal state across [i, end)
-%% Count leading ASCII space characters on a line to compute relative indentation shifts.
-xaf_count_lead_spaces(S, I, N) ->
+%% Tail-recursive counter for leading ASCII spaces on a line.
+% local
+% -spec xaf_count_lead_spaces_loop(string(), integer(), integer(), integer()) -> integer().
+xaf_count_lead_spaces_loop(S, I, N, Acc) ->
     case (I >= N) of
-        true -> 0;
+        true -> Acc;
         false -> case (al_at(S, I) =:= 32) of
-            true -> al_wrap((1 + xaf_count_lead_spaces(S, al_wrap((I + 1)), N)));
-            false -> 0
+            true -> xaf_count_lead_spaces_loop(S, al_wrap((I + 1)), N, al_wrap((Acc + 1)));
+            false -> Acc
         end
     end.
+
+%% Count leading ASCII space characters on a line to compute relative indentation shifts.
+xaf_count_lead_spaces(S, I, N) ->
+    xaf_count_lead_spaces_loop(S, I, N, 0).
 
 %% Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
 xaf_reindent_lines(S, I, N, Delta, Instr, Acc) ->

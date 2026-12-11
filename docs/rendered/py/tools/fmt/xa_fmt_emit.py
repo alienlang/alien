@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 66 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -48,14 +48,19 @@ def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range retu
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Scan string literal state across [i, end)
+# Tail-recursive counter for leading ASCII spaces on a line.
+# local
+def xaf_count_lead_spaces_loop(s: str, i: int, n: int, acc: int) -> int:
+    if (i >= n):
+        return acc
+    elif al_num_eq(al_at(s, i), 32):
+        return xaf_count_lead_spaces_loop(s, al_wrap((i + 1)), n, al_wrap((acc + 1)))
+    else:
+        return acc
+
 # Count leading ASCII space characters on a line to compute relative indentation shifts.
 def xaf_count_lead_spaces(s, i, n):
-    if (i >= n):
-        return 0
-    elif al_num_eq(al_at(s, i), 32):
-        return al_wrap((1 + xaf_count_lead_spaces(s, al_wrap((i + 1)), n)))
-    else:
-        return 0
+    return xaf_count_lead_spaces_loop(s, i, n, 0)
 
 # Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
 def xaf_reindent_lines(s, i, n, delta, instr, acc):

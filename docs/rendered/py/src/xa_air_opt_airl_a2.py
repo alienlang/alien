@@ -2619,8 +2619,9 @@ def xa_air_opt_kb_align_hi(hi, step):
         return (hi - (hi % step))
 
 # Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-# and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
-def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, add_m0):
+# CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
+# regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
+def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_m0):
     if (not (al_truthy(one) and al_equal(dty, "i64") and (facts is None) and (attrs is None))):
         return None
     elif (al_equal(op, "l.load") and
@@ -2632,12 +2633,26 @@ def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, add_m0):
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) and
         al_num_eq(xa_air_v_op_arg1(nth(2, args)), 3)):
-        fs = xa_air_v_val_facts(xa_air_v_op_arg1(nth(1, args)), valtbl)
-        k = (xa_air_dp_len_is_fact(fs) if al_truthy(xa_air_dp_vec_kind_p(fs)) else None)
-        if (k is None):
-            return None
-        else:
+        vn = xa_air_v_op_arg1(nth(1, args))
+        rv = (
+            lambda r:
+                (vn if (r is None) else r)
+        )((ptr_m.get(("ref:" + vn)) if (al_len(ptr_m) > 0) else None))
+        fs = xa_air_v_val_facts(vn, valtbl)
+        vk = xa_air_dp_vec_kind_p(fs)
+        k = (xa_air_dp_len_is_fact(fs) if al_truthy(vk) else None)
+        if (not (k is None)):
             return cons(sym("imm"), k)
+        elif (al_truthy(vk) or
+            ((al_len(ptr_m) > 0) and ((("s104:" + vn) in ptr_m) or (("s104:" + rv) in ptr_m)))):
+            ck = ("vl:" + rv)
+            hit = add_m0.get(ck)
+            if (hit is None):
+                return cons(sym("rec"), ck)
+            else:
+                return cons(sym("hit"), hit)
+        else:
+            return None
     elif (al_equal(op, "l.val.bits") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
         vn = xa_air_v_op_arg1(head(args))
         fs = xa_air_v_val_facts(vn, valtbl)
@@ -4556,7 +4571,7 @@ def xa_air_ipa2_soundness_st_p():
         if ((not (lcal is None)) and pairp(xa_air_fn_params(lcal)))
         else None
     )
-    dp_keep = al_bool((xa_air_opt_dp_fast_sub(True, "l.load", "i64", [[sym("imm-type"), "i64"], [sym("var"), "v"], [sym("imm-i"), 3]], [["len-of", "v"]], None, {}, {}) is None))
+    dp_keep = al_bool((xa_air_opt_dp_fast_sub(True, "l.load", "i64", [[sym("imm-type"), "i64"], [sym("var"), "v"], [sym("imm-i"), 3]], [["len-of", "v"]], None, {}, {}, {}) is None))
     kb_ovf = al_bool((xa_air_opt_kb_mk(None, 0, -8, 9223372036854775804, None) is None))
     return (
         (

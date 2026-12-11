@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2478,12 +2478,53 @@ pub fn xa_nt_rw_list(xs: Val, stbl: Val, acc: Val) -> Val {
     }
 }
 
+/// Rewrites top-level forms for newtype `!N`/`&N`/affine-`N` wrappers, auto-promoting bare 0-arity type
+/// fields on top-level non-carrier `struct`/`defstruct` and `data` declarations before rewriting their types.
+pub fn xa_nt_rw_top_list(forms: Val, stbl: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else if pairp(forms).is_none() {
+        xa_rev_prepend(acc, forms)
+    } else {
+        let e = head(forms);
+        let hn = xa_nt_head_name(e);
+        let ne = (if (al_truthy(&(xa_str_in(hn, "struct", "defstruct"))) &&
+            pairp(tail(e)) &&
+            al_truthy(&(xa_proper_list_p(e))) &&
+            xa_nt_carrier_p(e).is_none()) { {
+            let tpset = xa_str_list_to_avl(nth(2, xa_parse_type_hdr(nth(1, e), "Struct error")), None);
+            let fs = xa_mac_rewrite_fields_type_promote(xa_mac_struct_fields_in_with(e, stbl, tpset), stbl, tpset, None);
+            cons(head(e), cons(nth(1, e), xa_nt_rw_params(fs, stbl, None)))
+        } } else { (if (al_truthy(&(xa_str_in(hn, "data", "defdata"))) &&
+            pairp(tail(e)) &&
+            al_truthy(&(xa_proper_list_p(e)))) { {
+            let tpset = xa_str_list_to_avl(nth(2, xa_parse_type_hdr(nth(1, e), "Data error")), None);
+            cons(head(e), cons(nth(1, e), xa_nt_rw_top_variants(tail(tail(e)), stbl, tpset, None)))
+        } } else { xa_nt_rw_expr(e, stbl) }) });
+        xa_nt_rw_top_list(tail(forms), stbl, cons(ne, acc))
+    }
+}
+
+/// Rewrites top-level ADT variants, auto-promoting bare 0-arity type fields before newtype type rewriting.
+pub fn xa_nt_rw_top_variants(vs: Val, stbl: Val, tpset: Val, acc: Val) -> Val {
+    if vs.is_none() {
+        reverse(acc)
+    } else if pairp(vs).is_none() {
+        xa_rev_prepend(acc, vs)
+    } else if (pairp(head(vs)) && al_truthy(&(xa_proper_list_p(head(vs))))) {
+        let fs = xa_mac_rewrite_fields_type_promote(tail(head(vs)), stbl, tpset, None);
+        xa_nt_rw_top_variants(tail(vs), stbl, tpset, cons(cons(head(head(vs)), xa_nt_rw_vfields(fs, stbl, None)), acc))
+    } else {
+        xa_nt_rw_top_variants(tail(vs), stbl, tpset, cons(head(vs), acc))
+    }
+}
+
 /// Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes).
 pub fn xa_nt_rw_forms(forms: Val, stbl: Val) -> Val {
     if (xa_sb_has_p(" ?nt", stbl)).is_none() {
         forms
     } else {
-        xa_nt_rw_list(forms, stbl, None)
+        xa_nt_rw_top_list(forms, stbl, None)
     }
 }
 

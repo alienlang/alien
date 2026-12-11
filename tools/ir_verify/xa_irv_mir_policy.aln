@@ -645,7 +645,7 @@
                (equal nm "rt_b_bytes_aes256_gcm_open_iv") (equal nm "rt_b_bytes_chacha20_poly1305_seal")
                (equal nm "rt_b_bytes_chacha20_poly1305_open") (equal nm "rt_b_bytes_aes256_gcm_siv_seal")
                (equal nm "rt_b_bytes_aes256_gcm_siv_open") (equal nm "rt_b_bytes_keccak_sponge")
-               (equal nm "rt_b_bytes_keccak_xof4x")) 4)
+               (equal nm "rt_b_bytes_keccak_xof4x") (equal nm "rt_b_bytes_sha256_slice")) 4)
           ((or (equal nm "rt_b_bytes_blake2b_param") (equal nm "rt_b_bytes_sha256_from_midstate")) 5)
           (t -1)))
     (99 (cond
