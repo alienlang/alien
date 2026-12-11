@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -54,18 +54,6 @@ def xa_qs_min_cells():
 # Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 def xa_qs_prefault_p(ncells):
     return al_bool((ncells >= 65536))
-
-# True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
-def xa_qs_marker_p(hd):
-    return (
-        (
-            (lambda s: (al_equal(s, "__xa_vec_lit") or al_equal(s, "__xa_map_lit")))(str(hd))
-            if (not (hd is None))
-            else None
-        )
-        if symbolp(hd)
-        else None
-    )
 
 # Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 # numbers, strings, symbols); -1 at the first vector or map literal or other value.
@@ -1025,9 +1013,17 @@ def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_se
     if (hfuncs is None):
         return [reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc]
     else:
-        afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds)
-        afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx)
-        afn3 = xa_air_opt_l_fn(afn2)
+        it = head(hfuncs)
+        afn3 = (
+            xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(tail(it), kd_ctx))
+            if al_eq(head(it), sym("ptw-l"))
+            else xa_air_opt_l_fn(
+                xa_air_opt_kd_apply_one(
+                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+                    kd_ctx
+                )
+            )
+        )
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
         nb = xa_air_v_nblks(blks)
@@ -1096,9 +1092,17 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
     if (hfuncs is None):
         return [mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
     else:
-        afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds)
-        afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx)
-        afn3 = xa_air_opt_l_fn(afn2)
+        it = head(hfuncs)
+        afn3 = (
+            xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(tail(it), kd_ctx))
+            if al_eq(head(it), sym("ptw-l"))
+            else xa_air_opt_l_fn(
+                xa_air_opt_kd_apply_one(
+                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+                    kd_ctx
+                )
+            )
+        )
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
         nb = xa_air_v_nblks(blks)
@@ -1981,9 +1985,9 @@ def xa_air_hfn_blks_weight(blks, i, n, acc):
     else:
         return xa_air_hfn_blks_weight(blks, al_wrap((i + 1)), n, al_wrap((acc + al_wrap((2 + al_len(xa_air_blk_insts(al_at(blks, i))))))))
 
-# Compute total AIR instruction weight for an already-lowered AIR-H function.
+# Compute total AIR instruction weight for an already-lowered AIR-H function (or `'ptw-l` pre-lowered entry).
 def xa_air_hfn_weight(afn):
-    blks = xa_air_fn_blocks(afn)
+    blks = xa_air_fn_blocks((tail(afn) if al_eq(head(afn), sym("ptw-l")) else afn))
     return xa_air_hfn_blks_weight(blks, 0, al_len(blks), 1)
 
 # Sum total AIR-H instruction counts across a list of lowered functions for O(n) inline size guarding.
@@ -2068,8 +2072,9 @@ def xa_air_weight_hfns_orig_loop(hfns, wmap, acc):
         return reverse(acc)
     else:
         f = head(hfns)
-        w0 = wmap.get(xa_air_fn_name(f))
-        return xa_air_weight_hfns_orig_loop(tail(hfns), wmap, cons(cons((xa_air_hfn_weight(f) if (w0 is None) else w0), f), acc))
+        af = (tail(f) if al_eq(head(f), sym("ptw-l")) else f)
+        w0 = wmap.get(xa_air_fn_name(af))
+        return xa_air_weight_hfns_orig_loop(tail(hfns), wmap, cons(cons((xa_air_hfn_weight(af) if (w0 is None) else w0), f), acc))
 
 # Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 def xa_air_lpt_min_idx(loads, i, k, best_i, best_v):
@@ -3640,17 +3645,36 @@ def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, i
 # running a pending deferred type check `chk` inside the codegen wave.
 def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
-    fn_lbl_map1 = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map1, top_fn, cmod0)
-    fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1)
-    data_map = xa_air_build_data_map_loop(mod_data, {})
     wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, {}))
     data_kinds = tail(wcr)
     kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data)
+    ptw = (
+        xa_air_pwf_ptw_par_prep(head(wcr), data_kinds, mod_data, fn_lbl_map0)
+        if (prof is None)
+        else [head(wcr), None, None]
+    )
+    reg_fns = (hfuncs if (nth(2, ptw) is None) else xa_append_fast(hfuncs, nth(2, ptw)))
+    fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0)
+    fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1)
+    data_map = xa_air_build_data_map_loop(mod_data, {})
     cmodp = xa_air_preintern_data_loop(mod_data, cmod0b)
-    f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None)
-    u_hfns = head(f_sp)
-    top_hfns = tail(f_sp)
+    f_sp = xa_air_split_top_fn(nth(0, ptw), top_fn, xa_cmod_xcmfuns(cmodp), None, None)
+    l_sp = (
+        cons(None, None)
+        if (nth(1, ptw) is None)
+        else xa_air_split_top_fn(nth(1, ptw), top_fn, xa_cmod_xcmfuns(cmodp), None, None)
+    )
+    u_hfns = (
+        head(f_sp)
+        if (head(l_sp) is None)
+        else xa_append_fast(head(f_sp), xa_air_pwf_ptw_tag(head(l_sp), None))
+    )
+    top_hfns = (
+        tail(f_sp)
+        if (tail(l_sp) is None)
+        else xa_append_fast(tail(f_sp), xa_air_pwf_ptw_tag(tail(l_sp), None))
+    )
     hjit = xa_air_m4b_hfuncs_jit_p(hfuncs)
     bclo_tbl = (None if al_truthy(hjit) else xa_air_rt_bclo_table())
     cmod_bclos0 = (None if al_truthy(hjit) else xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl))
@@ -3991,7 +4015,26 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
         if al_truthy(xa_cmod_o2_p(cmod0))
         else None
     )
-    wp_p = ((xa_air_wproof_module_proposals_p(cmod0) if (n_f0 >= 64) else None) if (sb is None) else None)
+    wp_p = (
+        (
+            al_or(
+                xa_air_wproof_module_proposals_p(cmod0),
+                lambda: (
+                    (
+                        (xa_air_pwf_utbl_pvec_p(xa_cmod_utbl(cmod0)) if (n_f0 <= 2048) else None)
+                        if (prof is None)
+                        else None
+                    )
+                    if al_truthy(xa_cmod_o2_p(cmod0))
+                    else None
+                )
+            )
+            if (n_f0 >= 64)
+            else None
+        )
+        if (sb is None)
+        else None
+    )
     par_fused_p = (al_bool((sb is None)) and (al_bool((n_f0 >= 64)) and al_bool((wp_p is None))))
     if al_truthy(par_fused_p):
         sr = xa_air_l_scan_cmod(cmod0, top_fn, None)
@@ -4151,14 +4194,6 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
         hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
         return xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod)
-
-# Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
-# chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
-def xa_air_m4b_wproof_route(cmod, top_fn, prof, chk):
-    sr = xa_air_l_scan_cmod(cmod, top_fn, None)
-    sigs = (raise_err(tail(sr)) if al_truthy(xa_air_err_p(sr)) else nth(0, tail(sr)))
-    hd = xa_air_m4b_lower_defs_par(nth(1, tail(sr)), sigs, top_fn, xa_air_l_cmod_pure_clo_p(cmod, True))
-    return xa_air_m4b_finish_hmod_par(cmod, top_fn, prof, head(hd), tail(hd), chk)
 
 # Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):

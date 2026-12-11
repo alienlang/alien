@@ -150042,6 +150042,178 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (let ((sr (xa-air-opt-l-sr-core (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn))))
     (if (null (cdr sr)) fn (xa-air-opt-rebuild-fn fn (car sr)))))
 
+
+;; True when some entry block parameter of `ps` has type `"val"`.
+(def- xa-air-pwf-ptw-val-param-p (ps)
+  (cond ((null ps) nil) ((equal (str (xa-air-v-param-type (car ps))) "val") t) (t (xa-air-pwf-ptw-val-param-p (cdr ps)))))
+
+;; Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+(def- xa-air-pwf-ptw-elig-p (fn)
+  (let* ((nm (xa-air-fn-name fn)) (nl (len nm)) (at (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn)))
+    (and (vecp bs) (fx>= (vec-len bs) 1) (xa-air-v-has-attr-p at "loop-opt")
+         (not (xa-air-v-has-attr-p at "entry")) (not (xa-air-v-has-attr-p at "acr-preempt"))
+         (not (xa-air-v-has-attr-p at "wproof-calls")) (not (xa-air-v-has-attr-p at "ffi-export"))
+         (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf")))
+         (xa-air-pwf-ptw-val-param-p (xa-air-blk-params (vec-ref bs 0))))))
+
+;; Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+(def- xa-air-pwf-ptw-scan-insts (insts i n fb cs)
+  (if (fx>= i n) (cons fb cs)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
+      (cond
+        ((equal op "call.rt")
+         (let ((k (xa-air-pwf-rt-kind (xa-air-v-callee-name args))))
+           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n (or fb (and (not (null k)) (not (eq k 'strbuf)))) cs)))
+        ((or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
+         (let ((cn (xa-air-v-callee-name args)))
+           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb (if (stringp cn) (cons cn cs) cs))))
+        (t (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb cs))))))
+
+;; Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+(def- xa-air-pwf-ptw-scan-blks (blks b nb fb cs)
+  (if (fx>= b nb) (cons fb cs)
+    (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk)) (ir (xa-air-pwf-ptw-scan-insts ins 0 (xa-air-v-ninsts ins) fb cs))
+           (term (xa-air-blk-term blk))
+           (cn (if (and (not (null term)) (xa-air-v-call-op-p (str (xa-air-term-op term))))
+                 (xa-air-v-callee-name (xa-air-term-args term)) nil)))
+      (xa-air-pwf-ptw-scan-blks blks (fx+ b 1) nb (car ir) (if (stringp cn) (cons cn (cdr ir)) (cdr ir))))))
+
+;; Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`.
+(def- xa-air-pwf-ptw-add-rev (cs caller rev)
+  (if (null cs) rev
+    (let* ((c (car cs)) (old (get rev c)))
+      (xa-air-pwf-ptw-add-rev (cdr cs) caller (put rev c (cons caller (if (null old) nil old)))))))
+
+;; Single-pass AIR-H module scan: builds `(all-names rev-calls fbip-seeds)` in O(insts).
+(def- xa-air-pwf-ptw-scan-all (fns all-m rev seeds)
+  (if (null fns) (list all-m rev seeds)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (am (put all-m nm t)))
+      (if (not (xa-air-pwf-ptw-elig-p fn)) (xa-air-pwf-ptw-scan-all (cdr fns) am rev seeds)
+        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) nil nil)))
+          (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if (car sr) (cons nm seeds) seeds)))))))
+
+;; Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
+(def- xa-air-pwf-ptw-bfs (wl rev all-m flm0 sel)
+  (if (null wl) sel
+    (let* ((x (car wl)) (tw (cat x "__pwf")))
+      (if (or (has sel x) (has all-m tw) (not (null (xa-sb-get tw flm0)))) (xa-air-pwf-ptw-bfs (cdr wl) rev all-m flm0 sel)
+        (xa-air-pwf-ptw-bfs (xa-rev-prepend (get rev x) (cdr wl)) rev all-m flm0 (put sel x t))))))
+
+;; Partition `fns` into `(ptw-fns . rest-fns)` by membership in `sel`, preserving module order.
+(def- xa-air-pwf-ptw-part (fns sel pacc racc)
+  (if (null fns) (cons (reverse pacc) (reverse racc))
+    (let ((fn (car fns)))
+      (if (has sel (xa-air-fn-name fn)) (xa-air-pwf-ptw-part (cdr fns) sel (cons fn pacc) racc)
+        (xa-air-pwf-ptw-part (cdr fns) sel pacc (cons fn racc))))))
+
+;; True when unique-param list `pu` names a packed-vector base type (or external `!any`).
+(def- xa-air-pwf-pu-pvec-p (pu)
+  (if (not (pairp pu)) nil
+    (let ((x (car pu)))
+      (if (and (stringp x)
+               (or (equal x "i64-vec") (equal x "f64-vec") (equal x "i32-vec")
+                   (equal x "f32-vec") (equal x "u8-vec") (equal x "!any")))
+        t (xa-air-pwf-pu-pvec-p (cdr pu))))))
+
+;; True when any function in `ks` declares a packed-vector `!`-parameter in `utbl`.
+(def- xa-air-pwf-utbl-ks-p (ks utbl)
+  (if (null ks) nil
+    (let ((ent (xa-sb-get-val (car ks) utbl)))
+      (if (and (pairp ent) (xa-air-pwf-pu-pvec-p (car ent))) t (xa-air-pwf-utbl-ks-p (cdr ks) utbl)))))
+
+;; True when `utbl` declares at least one packed-vector `!`-parameter (fast-skips `!strbuf`/`!vec`/`!map`-only modules).
+(def xa-air-pwf-utbl-pvec-p (utbl)
+  (if (not (xa-uq-utbl-nonempty-p utbl)) nil
+    (xa-air-pwf-utbl-ks-p (if (xa-sb-has-p " ?saw_fnmeta" utbl) (xa-sb-get-val " ?uq_pfns" utbl) (map-keys utbl)) utbl)))
+
+;; Map of newly emitted twin names in `fns` (names absent from `all-m`), plus `nm -> fn` lookup from `pre`.
+(def- xa-air-pwf-ptw-fn-map (fns acc)
+  (if (null fns) acc (xa-air-pwf-ptw-fn-map (cdr fns) (put acc (xa-air-fn-name (car fns)) (car fns)))))
+
+;; Mark twin `nm` and every callee in `cs` that is also in `twm` as chained twins in `acc`.
+(def- xa-air-pwf-ptw-mark-cs (cs nm twm acc)
+  (if (null cs) acc
+    (let ((c (car cs)))
+      (xa-air-pwf-ptw-mark-cs (cdr cs) nm twm (if (has twm c) (put (put acc nm t) c t) acc)))))
+
+;; Keep only twins participating in a multi-callee/recursive twin call edge (drops standalone single-fn self-loops).
+(def- xa-air-pwf-ptw-chained (fns twm acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
+      (if (not (has twm nm)) (xa-air-pwf-ptw-chained (cdr fns) twm acc)
+        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) nil nil)))
+          (xa-air-pwf-ptw-chained (cdr fns) twm (xa-air-pwf-ptw-mark-cs (cdr sr) nm twm acc)))))))
+
+;; Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag
+;; kept twins with `("ipa-owner" orig)` for exact backtraces and `-g` symbols. Returns `(marked-fns . new-twins)`.
+(def- xa-air-pwf-ptw-filter-mark (fns all-m keep prem macc tacc)
+  (if (null fns) (cons (reverse macc) (reverse tacc))
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
+      (cond
+        ((has all-m nm)
+         (xa-air-pwf-ptw-filter-mark (cdr fns) all-m keep prem
+           (cons (if (has keep (cat nm "__pwf")) fn (get prem nm)) macc) tacc))
+        ((not (has keep nm)) (xa-air-pwf-ptw-filter-mark (cdr fns) all-m keep prem macc tacc))
+        (t
+         (let* ((at (xa-air-fn-attrs fn)) (nl (len nm))
+                (fn1 (if (and (null (xa-air-v-get-attr at "ipa-owner")) (fx> nl 5) (string-eq-at nm (fx- nl 5) "__pwf"))
+                       (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+                         (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+                         (cons (list "ipa-owner" (sub nm 0 (fx- nl 5))) at))
+                       fn)))
+           (xa-air-pwf-ptw-filter-mark (cdr fns) all-m keep prem (cons fn1 macc) (cons fn1 tacc))))))))
+
+;; Set of newly emitted twin names in `fns` (names absent from `all-m`).
+(def- xa-air-pwf-ptw-twin-set (fns all-m acc)
+  (if (null fns) acc
+    (let ((nm (xa-air-fn-name (car fns))))
+      (xa-air-pwf-ptw-twin-set (cdr fns) all-m (if (has all-m nm) acc (put acc nm t))))))
+
+;; Wrap pre-lowered AIR-L functions `lfns` with `'ptw-l` tags so fused M4b workers run only `xa-air-opt-l-fn-post`.
+(def xa-air-pwf-ptw-tag (lfns acc)
+  (if (null lfns) (reverse acc) (xa-air-pwf-ptw-tag (cdr lfns) (cons (cons 'ptw-l (car lfns)) acc))))
+
+;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
+;; only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+;; retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
+(def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
+  (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
+    (if (null seeds) (list hfuncs nil nil)
+      (let* ((all-m (nth 0 sc)) (sel (xa-air-pwf-ptw-bfs seeds (nth 1 sc) all-m flm0 (map))))
+        (if (fx= (map-len sel) 0) (list hfuncs nil nil)
+          (let* ((pt (xa-air-pwf-ptw-part hfuncs sel nil nil)) (pfns (car pt))
+                 (tg (xa-air-opt-par-tag-all pfns 0 nil 0))
+                 (pre (if (or (fx< (nth 1 tg) 16) (fx< (nth 2 tg) 200))
+                        (xa-air-opt-hl-fns-loop pfns data-kinds nil nil)
+                        (let* ((bks (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks (nth 1 tg) nil)))
+                               (ts (xa-air-opt-par-mk-tasks bks (cons data-kinds nil) nil))
+                               (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk ts))))
+                          (xa-air-opt-par-strip-idx (cdr m) nil))))
+                 (mid (xa-air-ptw-mod-pass pre mod-data)))
+            (if (eq mid pre) (list hfuncs nil nil)
+              (let ((keep (xa-air-pwf-ptw-chained mid (xa-air-pwf-ptw-twin-set mid all-m (map)) (map))))
+                (if (fx= (map-len keep) 0) (list hfuncs nil nil)
+                  (let ((mk (xa-air-pwf-ptw-filter-mark mid all-m keep (xa-air-pwf-ptw-fn-map pre (map)) nil nil)))
+                    (list (cdr pt) (car mk) (cdr mk))))))))))))
+
+;; True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
+(def xa-qs-marker-p (hd)
+  (and (symbolp hd)
+       (not (null hd))
+       (let ((s (str hd)))
+         (or (equal s "__xa_vec_lit") (equal s "__xa_map_lit")))))
+
+;; Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
+;; `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt` and `xa-air-pwf-ptw-par-prep` both run.
+(def xa-air-m4b-wproof-route (cmod top-fn prof chk)
+  (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
+         (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
+         (hd (xa-air-m4b-lower-defs-par (nth 1 (cdr sr)) sigs top-fn (xa-air-l-cmod-pure-clo-p cmod t)))
+         (hf (if (and (xa-cmod-o2-p cmod) (not (xa-air-m4b-no-inline-p cmod prof))
+                      (not (xa-air-wproof-module-proposals-p cmod)))
+               (xa-air-opt-h-known-clo-local (car hd)) (car hd))))
+    (xa-air-m4b-finish-hmod-par cmod top-fn prof hf (cdr hd) chk)))
+
 ;;; src/xa_air_opt_airl_a2.aln -- AIR-L Allocation Coalescing and Jump Threading (companion shard of src/xa_air_opt_airl_a.aln)
 
 ;; Allocation Coalescing (straight-line barrier-free runs, total <= YOUNG_MAX=32768)
@@ -177817,58 +177989,40 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 
 ;; Collect Alien function names targeted by `(export-c ...)` declarations into `acc` set.
 (def- xa-air-l-expc-fn-set (exps acc)
-  (if (null exps)
-    acc
-    (let ((afn (string-downcase (str (xa-ffi-exp-alien-fn (car exps))))))
-      (xa-air-l-expc-fn-set (cdr exps) (put acc afn t)))))
+  (if (null exps) acc
+    (xa-air-l-expc-fn-set (cdr exps) (put acc (string-downcase (str (xa-ffi-exp-alien-fn (car exps)))) t))))
 
 ;; Build lowercased set of Alien function names targeted by static `ffi-callback` declarations.
 (def- xa-air-l-cb-fn-set (names acc)
-  (if (null names)
-    acc
-    (xa-air-l-cb-fn-set (cdr names) (put acc (string-downcase (str (car names))) t))))
+  (if (null names) acc (xa-air-l-cb-fn-set (cdr names) (put acc (string-downcase (str (car names))) t))))
 
 ;; Attach `"mod-local"` to strictly private `def-` AIR functions (not entry, not hook, not `(export ...)`,
 ;; not `(export-c ...)`, not an `ffi-callback` target) so AIR-L may propagate closed-world call-site ranges.
 (def- xa-air-l-tag-mod-locals-loop (fns locals exports expc-m cb-set tfn acc)
-  (if (null fns)
-    (reverse acc)
-    (let* ((fn (car fns))
-           (nm (str (xa-air-fn-name fn)))
-           (dnm (string-downcase nm))
-           (attrs (xa-air-fn-attrs fn))
-           (ok (and (xa-sb-get-val nm locals)
-                    (not (equal nm tfn))
-                    (not (xa-air-l-cw-hook-name-p nm))
-                    (not (xa-sb-has-p nm exports))
-                    (not (has expc-m dnm))
-                    (not (has cb-set dnm))
-                    (not (xa-air-v-has-attr-p attrs "entry"))
-                    (not (xa-air-v-has-attr-p attrs "ffi-export"))
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (dnm (string-downcase nm)) (attrs (xa-air-fn-attrs fn))
+           (ok (and (xa-sb-get-val nm locals) (not (equal nm tfn)) (not (xa-air-l-cw-hook-name-p nm))
+                    (not (xa-sb-has-p nm exports)) (not (has expc-m dnm)) (not (has cb-set dnm))
+                    (not (xa-air-v-has-attr-p attrs "entry")) (not (xa-air-v-has-attr-p attrs "ffi-export"))
                     (not (xa-air-v-has-attr-p attrs "mod-local"))))
            (nfn (if ok
-                  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-                    (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
-                    (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
-                    (cons "mod-local" attrs))
+                  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                    (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                    (xa-air-fn-blkidx fn) (cons "mod-local" attrs))
                   fn)))
       (xa-air-l-tag-mod-locals-loop (cdr fns) locals exports expc-m cb-set tfn (cons nfn acc)))))
 
+;; Tag strictly private `def-` AIR functions in `fns` with `"mod-local"` for closed-world seeding.
 (def xa-air-l-tag-mod-locals (fns cmod tfn cb-map)
-  (let* ((locals (xa-cmod-xcmlocals cmod))
-         (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
-         (exps (cdr (xa-ffi-collect-decls (xa-cmod-xcmtops cmod))))
-         (expc-m (xa-air-l-expc-fn-set exps (map)))
+  (let* ((locals (xa-cmod-xcmlocals cmod)) (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
+         (expc-m (xa-air-l-expc-fn-set (cdr (xa-ffi-collect-decls (xa-cmod-xcmtops cmod))) (map)))
          (cb-set (xa-air-l-cb-fn-set (xa-obj-cb-fn-names (xa-ffi-collect-callbacks cmod) nil) (map))))
     (xa-air-l-tag-mod-locals-loop fns locals exports expc-m cb-set tfn nil)))
 
 ;; Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
 (def- xa-air-opt-kd-mark-esc-ops (stk esc-m)
-  (if (null stk)
-    esc-m
-    (let* ((a (car stk))
-           (r (cdr stk))
-           (tg (xa-air-v-op-tag a)))
+  (if (null stk) esc-m
+    (let* ((a (car stk)) (r (cdr stk)) (tg (xa-air-v-op-tag a)))
       (cond
         ((eq tg 'imm-sym) (xa-air-opt-kd-mark-esc-ops r (put esc-m (str (xa-air-v-op-arg1 a)) t)))
         ((eq tg 'blk-ref) (xa-air-opt-kd-mark-esc-ops (xa-append-fast (xa-air-v-op-arg2 a) r) esc-m))
@@ -177877,14 +178031,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 
 ;; Collect constant integer values defined locally in a caller block (respecting destination width and l.fix.word tag masking).
 (def- xa-air-opt-kd-caller-consts ((insts vec) (i i64) (n i64) cm)
-  (if (fx>= i n)
-    cm
-    (let* ((ins (vec-ref insts i))
-           (dsts (xa-air-inst-dsts ins))
+  (if (fx>= i n) cm
+    (let* ((ins (vec-ref insts i)) (dsts (xa-air-inst-dsts ins))
            (dn (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
            (dty (if (null dn) "" (str (xa-air-v-dst-type (car dsts)))))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins))
+           (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
            (tag0-p (xa-air-opt-kd-attr-true-p (xa-air-inst-attrs ins) "tag0"))
            (ncm
              (cond
@@ -177916,81 +178067,60 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 
 ;; Resolve call argument operands under `cm` into a list of intervals (nil per unknown slot).
 (def- xa-air-opt-kd-eval-cargs (args cm acc)
-  (if (null args)
-    (reverse acc)
-    (let* ((a (car args))
-           (tg (xa-air-v-op-tag a))
-           (r (cond
-                ((eq tg 'var) (get cm (xa-air-v-op-arg1 a)))
-                ((eq tg 'imm-i) (let ((w (xa-air-opt-kb-wrap (xa-air-v-op-arg1 a)))) (cons w w)))
-                (t nil))))
+  (if (null args) (reverse acc)
+    (let* ((a (car args)) (tg (xa-air-v-op-tag a))
+           (r (cond ((eq tg 'var) (get cm (xa-air-v-op-arg1 a)))
+                    ((eq tg 'imm-i) (let ((w (xa-air-opt-kb-wrap (xa-air-v-op-arg1 a)))) (cons w w)))
+                    (t nil))))
       (xa-air-opt-kd-eval-cargs (cdr args) cm (cons r acc)))))
 
 ;; Join two equal-length interval lists elementwise.
 (def- xa-air-opt-kd-join-tuples (a b acc)
-  (if (or (null a) (null b))
-    (reverse acc)
-    (let* ((x (car a))
-           (y (car b))
+  (if (or (null a) (null b)) (reverse acc)
+    (let* ((x (car a)) (y (car b))
            (j (if (or (null x) (null y)) nil
-                (cons (if (< (car x) (car y)) (car x) (car y))
-                      (if (> (cdr x) (cdr y)) (cdr x) (cdr y))))))
+                (cons (if (< (car x) (car y)) (car x) (car y)) (if (> (cdr x) (cdr y)) (cdr x) (cdr y))))))
       (xa-air-opt-kd-join-tuples (cdr a) (cdr b) (cons j acc)))))
 
 ;; Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
 (def- xa-air-opt-kd-add-seed (tgt tup seed-m)
-  (if (not (has seed-m tgt))
-    (put seed-m tgt tup)
+  (if (not (has seed-m tgt)) (put seed-m tgt tup)
     (let ((old (get seed-m tgt)))
       (if (fx= (xa-list-len old) (xa-list-len tup))
-        (put seed-m tgt (xa-air-opt-kd-join-tuples old tup nil))
-        (put seed-m tgt 'bad)))))
+        (put seed-m tgt (xa-air-opt-kd-join-tuples old tup nil)) (put seed-m tgt 'bad)))))
 
 ;; Scan instructions of caller `self` for escapes and ALL direct calls (including self-calls, which are fresh activations).
 (def- xa-air-opt-kd-scan-call-insts ((insts vec) (i i64) (n i64) self cm esc-m seed-m)
-  (if (fx>= i n)
-    (cons esc-m seed-m)
-    (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins)))
+  (if (fx>= i n) (cons esc-m seed-m)
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
       (if (and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-        (let* ((tgt (str (xa-air-v-op-arg1 (car args))))
-               (nesc (xa-air-opt-kd-mark-esc-ops (cdr args) esc-m))
-               (nseed (xa-air-opt-kd-add-seed tgt (xa-air-opt-kd-eval-cargs (cdr args) cm nil) seed-m)))
-          (xa-air-opt-kd-scan-call-insts insts (fx+ i 1) n self cm nesc nseed))
-        (xa-air-opt-kd-scan-call-insts insts (fx+ i 1) n self cm
-          (xa-air-opt-kd-mark-esc-ops args esc-m) seed-m)))))
+        (xa-air-opt-kd-scan-call-insts insts (fx+ i 1) n self cm (xa-air-opt-kd-mark-esc-ops (cdr args) esc-m)
+          (xa-air-opt-kd-add-seed (str (xa-air-v-op-arg1 (car args))) (xa-air-opt-kd-eval-cargs (cdr args) cm nil) seed-m))
+        (xa-air-opt-kd-scan-call-insts insts (fx+ i 1) n self cm (xa-air-opt-kd-mark-esc-ops args esc-m) seed-m)))))
 
+;; Scan blocks `b..nb-1` of caller `self` for escapes and direct calls/tailcalls into `mod-local` callees.
 (def- xa-air-opt-kd-scan-call-blks ((blocks vec) (b i64) (nb i64) self cm esc-m seed-m)
-  (if (fx>= b nb)
-    (cons esc-m seed-m)
-    (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
+  (if (fx>= b nb) (cons esc-m seed-m)
+    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
            (cm1 (xa-air-opt-kd-caller-consts insts 0 (vec-len insts) cm))
            (ir (xa-air-opt-kd-scan-call-insts insts 0 (vec-len insts) self cm1 esc-m seed-m))
-           (term (xa-air-blk-term blk))
-           (top (if (null term) "" (str (xa-air-term-op term))))
+           (term (xa-air-blk-term blk)) (top (if (null term) "" (str (xa-air-term-op term))))
            (targs (if (null term) nil (xa-air-term-args term))))
       (if (and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
-        (let* ((tgt (str (xa-air-v-op-arg1 (car targs))))
-               (nesc (xa-air-opt-kd-mark-esc-ops (cdr targs) (car ir)))
-               (nseed (xa-air-opt-kd-add-seed tgt (xa-air-opt-kd-eval-cargs (cdr targs) cm1 nil) (cdr ir))))
-          (xa-air-opt-kd-scan-call-blks blocks (fx+ b 1) nb self cm1 nesc nseed))
-        (xa-air-opt-kd-scan-call-blks blocks (fx+ b 1) nb self cm1
-          (xa-air-opt-kd-mark-esc-ops targs (car ir)) (cdr ir))))))
+        (xa-air-opt-kd-scan-call-blks blocks (fx+ b 1) nb self cm1 (xa-air-opt-kd-mark-esc-ops (cdr targs) (car ir))
+          (xa-air-opt-kd-add-seed (str (xa-air-v-op-arg1 (car targs))) (xa-air-opt-kd-eval-cargs (cdr targs) cm1 nil) (cdr ir)))
+        (xa-air-opt-kd-scan-call-blks blocks (fx+ b 1) nb self cm1 (xa-air-opt-kd-mark-esc-ops targs (car ir)) (cdr ir))))))
 
+;; Scan all module functions `fns` for escapes and call-site constant seeds.
 (def- xa-air-opt-kd-scan-fns (fns esc-m seed-m)
-  (if (null fns)
-    (cons esc-m seed-m)
-    (let* ((fn (car fns))
-           (blks (xa-air-fn-blocks fn))
+  (if (null fns) (cons esc-m seed-m)
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn))
            (r (xa-air-opt-kd-scan-call-blks blks 0 (vec-len blks) (str (xa-air-fn-name fn)) (map) esc-m seed-m)))
       (xa-air-opt-kd-scan-fns (cdr fns) (car r) (cdr r)))))
 
 ;; Tail-recursively mark any `(sym name)` or `(imm-sym name)` inside module `data` records as escaped.
 (def- xa-air-opt-kd-scan-data-stk (stk esc-m)
-  (if (null stk)
-    esc-m
+  (if (null stk) esc-m
     (let ((x (car stk)) (r (cdr stk)))
       (cond
         ((not (pairp x)) (xa-air-opt-kd-scan-data-stk r esc-m))
@@ -177998,70 +178128,46 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (xa-air-opt-kd-scan-data-stk r (put esc-m (str (cadr x)) t)))
         (t (xa-air-opt-kd-scan-data-stk (cons (car x) (cons (cdr x) r)) esc-m))))))
 
-(def- xa-air-opt-kd-scan-data (ds esc-m)
-  (xa-air-opt-kd-scan-data-stk ds esc-m))
-
+;; True when `xs` holds at least one non-nil seed tuple element.
 (def- xa-air-opt-kd-has-nonnil-p (xs)
   (cond ((null xs) nil) ((not (null (car xs))) t) (t (xa-air-opt-kd-has-nonnil-p (cdr xs)))))
 
+;; True when `fn` is an eligible non-entry, non-FFI `mod-local` candidate for KD seeding.
 (def- xa-air-opt-kd-mod-local-ok-p (fn)
-  (let ((attrs (xa-air-fn-attrs fn)))
-    (and (xa-air-v-has-attr-p attrs "mod-local")
-         (not (xa-air-v-has-attr-p attrs "entry"))
-         (not (xa-air-v-has-attr-p attrs "ffi-export")))))
+  (let ((a (xa-air-fn-attrs fn)))
+    (and (xa-air-v-has-attr-p a "mod-local") (not (xa-air-v-has-attr-p a "entry")) (not (xa-air-v-has-attr-p a "ffi-export")))))
 
-(def- xa-air-opt-kd-apply-mod-fns (fns esc-m seed-m acc)
-  (if (null fns)
-    (reverse acc)
-    (let* ((fn (car fns))
-           (nm (str (xa-air-fn-name fn)))
-           (tup (if (and (xa-air-opt-kd-mod-local-ok-p fn)
-                         (not (has esc-m nm)) (has seed-m nm))
-                  (get seed-m nm)
-                  nil))
-           (ok (and (pairp tup) (fx= (xa-list-len tup) (xa-list-len (xa-air-fn-params fn)))
-                    (xa-air-opt-kd-has-nonnil-p tup)))
-           (fn1 (if ok (xa-air-opt-kd-fn-seeded fn tup) fn)))
-      (xa-air-opt-kd-apply-mod-fns (cdr fns) esc-m seed-m (cons fn1 acc)))))
+;; Apply `xa-air-opt-kd-apply-one` across a list of AIR-L functions `fns`.
+(def- xa-air-opt-kd-apply-mod-fns (fns kd-ctx acc)
+  (if (null fns) (reverse acc)
+    (xa-air-opt-kd-apply-mod-fns (cdr fns) kd-ctx (cons (xa-air-opt-kd-apply-one (car fns) kd-ctx) acc))))
 
 ;; Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data.
 (def xa-air-opt-kd-collect-seeds (fns data)
-  (let ((esc0 (xa-air-opt-kd-scan-data data (map))))
-    (xa-air-opt-kd-scan-fns fns esc0 (map))))
+  (xa-air-opt-kd-scan-fns fns (xa-air-opt-kd-scan-data-stk data (map)) (map)))
 
 ;; Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
 (def xa-air-opt-kd-apply-one (fn kd-ctx)
-  (if (or (null kd-ctx) (fx= (map-len (cdr kd-ctx)) 0))
-    fn
+  (if (or (null kd-ctx) (fx= (map-len (cdr kd-ctx)) 0)) fn
     (let* ((nm (str (xa-air-fn-name fn)))
-           (esc-m (car kd-ctx))
-           (seed-m (cdr kd-ctx))
-           (tup (if (and (xa-air-opt-kd-mod-local-ok-p fn)
-                         (not (has esc-m nm)) (has seed-m nm))
-                  (get seed-m nm)
-                  nil))
-           (ok (and (pairp tup) (fx= (xa-list-len tup) (xa-list-len (xa-air-fn-params fn)))
-                    (xa-air-opt-kd-has-nonnil-p tup))))
+           (tup (if (and (xa-air-opt-kd-mod-local-ok-p fn) (not (has (car kd-ctx) nm)) (has (cdr kd-ctx) nm))
+                  (get (cdr kd-ctx) nm) nil))
+           (ok (and (pairp tup) (fx= (xa-list-len tup) (xa-list-len (xa-air-fn-params fn))) (xa-air-opt-kd-has-nonnil-p tup))))
       (if ok (xa-air-opt-kd-fn-seeded fn tup) fn))))
 
 ;; Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
 (def xa-air-opt-kd-mod-pass (fns data)
   (let ((sr (xa-air-opt-kd-collect-seeds fns data)))
-    (if (fx= (map-len (cdr sr)) 0)
-      fns
-      (xa-air-opt-kd-apply-mod-fns fns (car sr) (cdr sr) nil))))
+    (if (fx= (map-len (cdr sr)) 0) fns (xa-air-opt-kd-apply-mod-fns fns sr nil))))
 
 ;; Helper attaching `"mod-local"` in-memory on selected fixture functions (cannot be parsed from text).
 (def- xa-air-opt-kd-st-tag-local (fns names acc)
-  (if (null fns)
-    (reverse acc)
+  (if (null fns) (reverse acc)
     (let* ((fn (car fns))
-           (nm (str (xa-air-fn-name fn)))
-           (nfn (if (not (null (member nm names)))
-                  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-                    (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
-                    (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
-                    (cons "mod-local" (xa-air-fn-attrs fn)))
+           (nfn (if (not (null (member (str (xa-air-fn-name fn)) names)))
+                  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                    (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                    (xa-air-fn-blkidx fn) (cons "mod-local" (xa-air-fn-attrs fn)))
                   fn)))
       (xa-air-opt-kd-st-tag-local (cdr fns) names (cons nfn acc)))))
 
@@ -178072,89 +178178,57 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def xa-air-opt-kd-st-src ()
   (cat
     "(air-module kd_st\n"
-    "  (func kd_pos_u32 ((x i64)) -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
-    "    (block entry ((x i64))\n"
-    "      (= (m i64) (l.and x (i 4095)))\n"
-    "      (= (d i64) (l.add m (i 1)))\n"
-    "      (= (q i64) (l.sdiv (i 2000000) d))\n"
-    "      (= (p i64) (l.mul q d))\n"
-    "      (= (r i64) (l.sub (i 2000000) p))\n"
-    "      (= (adj i64) (l.sar r (i 63)))\n"
-    "      (= (out i64) (l.add q adj))\n"
-    "      (ret out)))\n"
-    "  (func kd_signed_keep ((a i64) (b i64)) -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
-    "    (block entry ((a i64) (b i64))\n"
-    "      (= (q i64) (l.sdiv a b))\n"
-    "      (ret q)))\n"
-    "  (func kd_mul_k ((x val (fix))) -> (i64)\n"
-    "    (attrs (effects) loop-opt)\n"
-    "    (block entry ((x val (fix)))\n"
-    "      (= (w i64) (l.val.bits x))\n"
-    "      (= (u i64) (l.sar w (i 3)))\n"
-    "      (= (m1 i64) (l.mul u (i 248)))\n"
-    "      (= (m2 i64) (l.mul u (i 8828121960)))\n"
-    "      (= (r i64) (l.add m1 m2))\n"
-    "      (ret r)))\n"
-    "  (func kd_seq_loops ((k i64)) -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_pos_u32 ((x i64)) -> (i64) (attrs (effects div trap) loop-opt)\n"
+    "    (block entry ((x i64)) (= (m i64) (l.and x (i 4095))) (= (d i64) (l.add m (i 1)))\n"
+    "      (= (q i64) (l.sdiv (i 2000000) d)) (= (p i64) (l.mul q d)) (= (r i64) (l.sub (i 2000000) p))\n"
+    "      (= (adj i64) (l.sar r (i 63))) (= (out i64) (l.add q adj)) (ret out)))\n"
+    "  (func kd_signed_keep ((a i64) (b i64)) -> (i64) (attrs (effects div trap) loop-opt)\n"
+    "    (block entry ((a i64) (b i64)) (= (q i64) (l.sdiv a b)) (ret q)))\n"
+    "  (func kd_mul_k ((x val (fix))) -> (i64) (attrs (effects) loop-opt)\n"
+    "    (block entry ((x val (fix))) (= (w i64) (l.val.bits x)) (= (u i64) (l.sar w (i 3)))\n"
+    "      (= (m1 i64) (l.mul u (i 248))) (= (m2 i64) (l.mul u (i 8828121960))) (= (r i64) (l.add m1 m2)) (ret r)))\n"
+    "  (func kd_seq_loops ((k i64)) -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry ((k i64)) (jump la (i 1)))\n"
     "    (block la ((i i64)) (attrs loop-header) (= (ca b1) (l.eq k (i 0))) (br ca (la (i 0)) (lb i (i 0))))\n"
     "    (block lb ((d i64) (z i64)) (attrs loop-header) (= (cb b1) (l.eq z (i 0))) (br cb (lb d (i 1)) done))\n"
     "    (block done () (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n"
-    "  (func kd_both_pt_cmp ((x i64) (y i64)) -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_both_pt_cmp ((x i64) (y i64)) -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry ((x i64) (y i64)) (= (c b1) (l.lt x y)) (= (cx b1) (l.eq x (i 0))) (br cx bx done))\n"
     "    (block bx () (= (cy b1) (l.eq y (i 1))) (br cy by done))\n"
     "    (block by () (br c bt done))\n"
     "    (block bt () (= (q i64) (l.sdiv (i 10) x)) (ret q))\n"
     "    (block done () (ret (i 0))))\n"
-    "  (func kd_self_rec ((a i64)) -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_self_rec ((a i64)) -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry ((a i64)) (= (c b1) (l.eq a (i 1))) (br c r0 d0))\n"
     "    (block r0 () (= (rv i64) (call (sym kd_self_rec) (i 0))) (ret rv))\n"
     "    (block d0 () (= (q i64) (l.sdiv (i 10) a)) (ret q)))\n"
-    "  (func kd_self_caller () -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_self_caller () -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry () (tailcall (sym kd_self_rec) (i 1))))\n"
-    "  (func kd_fix_mask_callee ((v val)) -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_fix_mask_callee ((v val)) -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n"
-    "  (func kd_fix_mask_caller () -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_fix_mask_caller () -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry () (= (v val) (l.fix.word (i 9))) (tailcall (sym kd_fix_mask_callee) v)))\n"
-    "  (func kd_fix_nil_callee ((v val)) -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_fix_nil_callee ((v val)) -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n"
-    "  (func kd_fix_nil_caller () -> (i64)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
+    "  (func kd_fix_nil_caller () -> (i64) (attrs (effects div trap) loop-opt)\n"
     "    (block entry () (= (v val) (l.fix.word (i 9)) (attr tag0 nil) (attr tag0 t)) (tailcall (sym kd_fix_nil_callee) v)))\n"
-    "  (func kd_mod_loop ((i val (fix)) (n val (fix)) (b val (fix))) -> (val)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
-    "    (block entry ((i val (fix)) (n val (fix)) (b val (fix)))\n"
-    "      (attrs loop-header)\n"
-    "      (= (iw i64) (l.val.bits i))\n"
-    "      (= (nw i64) (l.val.bits n))\n"
-    "      (= (c b1) (l.ge iw nw))\n"
-    "      (br c done body))\n"
+    "  (func kd_mod_loop ((i val (fix)) (n val (fix)) (b val (fix))) -> (val) (attrs (effects div trap) loop-opt)\n"
+    "    (block entry ((i val (fix)) (n val (fix)) (b val (fix))) (attrs loop-header)\n"
+    "      (= (iw i64) (l.val.bits i)) (= (nw i64) (l.val.bits n)) (= (c b1) (l.ge iw nw)) (br c done body))\n"
     "    (block done () (ret b))\n"
-    "    (block body ()\n"
-    "      (= (bw i64) (l.val.bits b))\n"
-    "      (= (bu i64) (l.sar bw (i 3)))\n"
-    "      (= (q i64) (l.sdiv bu (i 10)))\n"
-    "      (= (q8 i64) (l.shl q (i 3)))\n"
-    "      (= (bv val) (l.fix.word q8) (attr tag0 t))\n"
-    "      (= (i2 i64) (l.add iw (i 8)))\n"
-    "      (= (iv val) (l.fix.word i2) (attr tag0 t))\n"
-    "      (jump entry iv n bv)))\n"
-    "  (func kd_caller ((n val (fix))) -> (val)\n"
-    "    (attrs (effects div trap) loop-opt)\n"
-    "    (block entry ((n val (fix)))\n"
-    "      (= (z val) (h.const (i 0)))\n"
-    "      (= (b0 val) (h.const (i 1000)))\n"
+    "    (block body () (= (bw i64) (l.val.bits b)) (= (bu i64) (l.sar bw (i 3))) (= (q i64) (l.sdiv bu (i 10)))\n"
+    "      (= (q8 i64) (l.shl q (i 3))) (= (bv val) (l.fix.word q8) (attr tag0 t))\n"
+    "      (= (i2 i64) (l.add iw (i 8))) (= (iv val) (l.fix.word i2) (attr tag0 t)) (jump entry iv n bv)))\n"
+    "  (func kd_caller ((n val (fix))) -> (val) (attrs (effects div trap) loop-opt)\n"
+    "    (block entry ((n val (fix))) (= (z val) (h.const (i 0))) (= (b0 val) (h.const (i 1000)))\n"
     "      (tailcall (sym kd_mod_loop) z n b0))))\n"))
 
+;; True when function `nm` exists in `m` with exact `l.udiv` (`u`) and `l.sdiv` (`s`) counts.
+(def- xa-air-opt-kd-st-div-ok (m nm u s)
+  (and (not (null m)) (not (null (xa-air-opt-licm-st-find-fn m nm)))
+       (fx= (xa-air-opt-loop-st-n m nm "l.udiv") u) (fx= (xa-air-opt-loop-st-n m nm "l.sdiv") s)))
+
+;; Runs the known-divisor AIR-L self-test suite.
 (def xa-air-opt-kd-selftest ()
   (let* ((pr (xa-air-parse-str (xa-air-opt-kd-st-src)))
          (p-nz (xa-air-parse-str "(air-module bad (func f ((a i64) (b i64)) -> (i64) (block e ((a i64) (b i64)) (= (q i64) (l.udiv a b) (attr nz t)) (ret q))))"))
@@ -178165,21 +178239,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (let* ((m00 (cdr pr))
              (m0 (xa-air-mk-mod (xa-air-mod-name m00) (xa-air-mod-data m00)
                    (xa-air-opt-kd-st-tag-local (xa-air-mod-funcs m00)
-                     '("kd_mod_loop" "kd_self_rec" "kd_fix_mask_callee" "kd_fix_nil_callee") nil)
-                   (xa-air-mod-attrs m00)))
-             (v0 (xa-air-verify-mod-opts m0 t))
-             (lo (xa-air-opt-l-mod m0))
-             (m (if (xa-air-err-p lo) nil (cdr lo)))
-             (v1 (if (null m) (list nil nil) (xa-air-verify-mod-opts m t)))
-             (f-pos (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_pos_u32")))
-             (f-sgn (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_signed_keep")))
-             (f-mk (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_mul_k")))
-             (f-seq (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_seq_loops")))
-             (f-pt (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_both_pt_cmp")))
-             (f-sr (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_self_rec")))
-             (f-fm (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_fix_mask_callee")))
-             (f-fn (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_fix_nil_callee")))
-             (f-ml (if (null m) nil (xa-air-opt-licm-st-find-fn m "kd_mod_loop"))))
+                     '("kd_mod_loop" "kd_self_rec" "kd_fix_mask_callee" "kd_fix_nil_callee") nil) (xa-air-mod-attrs m00)))
+             (v0 (xa-air-verify-mod-opts m0 t)) (lo (xa-air-opt-l-mod m0))
+             (m (if (xa-air-err-p lo) nil (cdr lo))) (v1 (if (null m) (list nil nil) (xa-air-verify-mod-opts m t))))
         (xa-air-opt-licm-st-fails
           (list
             (xa-air-opt-licm-st-check (xa-air-err-p p-nz) "kd-parse-reject-nz")
@@ -178187,38 +178249,24 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
             (xa-air-opt-licm-st-check (xa-air-err-p p-ml) "kd-parse-reject-mod-local")
             (xa-air-opt-licm-st-check (not (null (car v0))) "kd-in-verify")
             (xa-air-opt-licm-st-check (not (null (car v1))) "kd-out-verify")
-            (xa-air-opt-licm-st-check (and f-pos (fx= (xa-air-opt-loop-st-n m "kd_pos_u32" "l.udiv") 1)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_pos_u32" "l.sdiv") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_pos_u32" "l.mul") 0))
+            (xa-air-opt-licm-st-check
+              (and (xa-air-opt-kd-st-div-ok m "kd_pos_u32" 1 0) (fx= (xa-air-opt-loop-st-n m "kd_pos_u32" "l.mul") 0))
               "kd-pos-u32-div-and-rem-elided")
-            (xa-air-opt-licm-st-check (and f-sgn (fx= (xa-air-opt-loop-st-n m "kd_signed_keep" "l.sdiv") 1)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_signed_keep" "l.udiv") 0))
-              "kd-signed-div-preserved")
-            (xa-air-opt-licm-st-check (and f-mk (fx= (xa-air-opt-loop-st-n m "kd_mul_k" "l.sar") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_mul_k" "l.shl") 1)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_mul_k" "l.mul") 1))
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_signed_keep" 0 1) "kd-signed-div-preserved")
+            (xa-air-opt-licm-st-check
+              (and m (xa-air-opt-licm-st-find-fn m "kd_mul_k") (fx= (xa-air-opt-loop-st-n m "kd_mul_k" "l.sar") 0)
+                   (fx= (xa-air-opt-loop-st-n m "kd_mul_k" "l.shl") 1) (fx= (xa-air-opt-loop-st-n m "kd_mul_k" "l.mul") 1))
               "kd-mul-k-and-tag0-sar-elided")
-            (xa-air-opt-licm-st-check (and f-seq (fx= (xa-air-opt-loop-st-n m "kd_seq_loops" "l.udiv") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_seq_loops" "l.sdiv") 1))
-              "kd-seq-loop-fwd-edge-sound")
-            (xa-air-opt-licm-st-check (and f-pt (fx= (xa-air-opt-loop-st-n m "kd_both_pt_cmp" "l.udiv") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_both_pt_cmp" "l.sdiv") 1))
-              "kd-both-pt-cmp-orient-sound")
-            (xa-air-opt-licm-st-check (and f-sr (fx= (xa-air-opt-loop-st-n m "kd_self_rec" "l.udiv") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_self_rec" "l.sdiv") 1))
-              "kd-self-rec-call-sound")
-            (xa-air-opt-licm-st-check (and f-fm (fx= (xa-air-opt-loop-st-n m "kd_fix_mask_callee" "l.udiv") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_fix_mask_callee" "l.sdiv") 1))
-              "kd-fix-word-untagged-mask-sound")
-            (xa-air-opt-licm-st-check (and f-fn (fx= (xa-air-opt-loop-st-n m "kd_fix_nil_callee" "l.udiv") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_fix_nil_callee" "l.sdiv") 1))
-              "kd-fix-word-tag0-nil-sound")
-            (xa-air-opt-licm-st-check (and f-ml (fx>= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.umulh") 1)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.mulh") 0)
-                                           (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.sdiv") 0))
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_seq_loops" 0 1) "kd-seq-loop-fwd-edge-sound")
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_both_pt_cmp" 0 1) "kd-both-pt-cmp-orient-sound")
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_self_rec" 0 1) "kd-self-rec-call-sound")
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_fix_mask_callee" 0 1) "kd-fix-word-untagged-mask-sound")
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_fix_nil_callee" 0 1) "kd-fix-word-tag0-nil-sound")
+            (xa-air-opt-licm-st-check
+              (and m (xa-air-opt-licm-st-find-fn m "kd_mod_loop") (fx>= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.umulh") 1)
+                   (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.mulh") 0) (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.sdiv") 0))
               "kd-mod-local-seed-umulh")
-            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-hoist-sub64-ok)
-              "kd-hoist-sub64-width-sound"))
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-hoist-sub64-ok) "kd-hoist-sub64-width-sound"))
           nil)))))
 
 ;; Verifies loop-constant hoisting never substitutes an `i64` constant SSA var into `i32` `l.mul` or `i32` `l.lt`.
@@ -178227,15 +178275,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                   " (block e ((n i64) (x i32)) (jump lp (i 0) x))"
                   " (block lp ((i i64) (a i32)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c done body))"
                   " (block body () (= (m i32) (l.mul a (i 4294967299))) (= (cm b1) (l.lt (i 100000) a))"
-                  "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2))"
-                  " (block done () (ret a))))"))
+                  "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2)) (block done () (ret a))))"))
          (p1 (xa-air-parse-str s1)))
-    (if (xa-air-err-p p1)
-      nil
-      (let* ((fn0 (car (xa-air-mod-funcs (cdr p1))))
-             (fn1 (xa-air-opt-l-hoist-imm64-fn fn0))
-             (fn2 (xa-be-a64-hoist-loop-consts fn0)))
-        (and (eq fn1 fn0) (eq fn2 fn0))))))
+    (if (xa-air-err-p p1) nil
+      (let ((fn0 (car (xa-air-mod-funcs (cdr p1)))))
+        (and (eq (xa-air-opt-l-hoist-imm64-fn fn0) fn0) (eq (xa-be-a64-hoist-loop-consts fn0) fn0))))))
 
 ;;; ============================================================================
 ;;; 3. Self-Test Suite (xa-air-opt-selftest)
@@ -381715,13 +381759,6 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 (def xa-qs-prefault-p (ncells) (fx>= ncells 65536))
 
-;; True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
-(def xa-qs-marker-p (hd)
-  (and (symbolp hd)
-       (not (null hd))
-       (let ((s (str hd)))
-         (or (equal s "__xa_vec_lit") (equal s "__xa_map_lit")))))
-
 ;; Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 ;; numbers, strings, symbols); -1 at the first vector or map literal or other value.
 (def xa-qs-cells-loop (stk n)
@@ -382417,9 +382454,10 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def- xa-air-m4b-par-fused-lower-loop (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx acc)
   (if (null hfuncs)
     (list (reverse acc) jit-p bclo-seen bclo-acc rt-acc)
-    (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
-           (afn2 (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data afn1 data-kinds) kd-ctx))
-           (afn3 (xa-air-opt-l-fn afn2))
+    (let* ((it (car hfuncs))
+           (afn3 (if (eq (car it) 'ptw-l)
+                   (xa-air-opt-l-fn-post (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
+                   (xa-air-opt-l-fn (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx))))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
            (nb (xa-air-v-nblks blks))
@@ -382464,9 +382502,10 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                                         jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
   (if (null hfuncs)
     (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc)
-    (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
-           (afn2 (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data afn1 data-kinds) kd-ctx))
-           (afn3 (xa-air-opt-l-fn afn2))
+    (let* ((it (car hfuncs))
+           (afn3 (if (eq (car it) 'ptw-l)
+                   (xa-air-opt-l-fn-post (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
+                   (xa-air-opt-l-fn (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx))))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
            (nb (xa-air-v-nblks blks))
@@ -383033,9 +383072,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     acc
     (xa-air-hfn-blks-weight blks (fx+ i 1) n (fx+ acc (fx+ 2 (vec-len (xa-air-blk-insts (at blks i))))))))
 
-;; Compute total AIR instruction weight for an already-lowered AIR-H function.
+;; Compute total AIR instruction weight for an already-lowered AIR-H function (or `'ptw-l` pre-lowered entry).
 (def xa-air-hfn-weight (afn)
-  (let ((blks (xa-air-fn-blocks afn)))
+  (let ((blks (xa-air-fn-blocks (if (eq (car afn) 'ptw-l) (cdr afn) afn))))
     (xa-air-hfn-blks-weight blks 0 (vec-len blks) 1)))
 
 ;; Sum total AIR-H instruction counts across a list of lowered functions for O(n) inline size guarding.
@@ -383106,8 +383145,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (if (null hfns)
     (reverse acc)
     (let* ((f (car hfns))
-           (w0 (get wmap (xa-air-fn-name f))))
-      (xa-air-weight-hfns-orig-loop (cdr hfns) wmap (cons (cons (if (null w0) (xa-air-hfn-weight f) w0) f) acc)))))
+           (af (if (eq (car f) 'ptw-l) (cdr f) f))
+           (w0 (get wmap (xa-air-fn-name af))))
+      (xa-air-weight-hfns-orig-loop (cdr hfns) wmap (cons (cons (if (null w0) (xa-air-hfn-weight af) w0) f) acc)))))
 
 ;; Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 (def xa-air-lpt-min-idx (loads i k best-i best-v)
@@ -384128,17 +384168,20 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; running a pending deferred type check `chk` inside the codegen wave.
 (def xa-air-m4b-finish-hmod-par (cmod0 top-fn prof hfuncs mod-data chk)
   (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (fn-lbl-map1 (xa-air-reg-lifted-lams-loop hfuncs fn-lbl-map0 0))
-         (cmod0b (xa-air-emit-lam-clos hfuncs fn-lbl-map1 top-fn cmod0))
-         (fn-lbl-map (xa-be-x64-fpx-label-map fn-lbl-map1))
-         (data-map (xa-air-build-data-map-loop mod-data (map)))
          (wcr (xa-air-wproof-certify-fns-opt hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
          (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds (car wcr) mod-data))
+         (ptw (if (null prof) (xa-air-pwf-ptw-par-prep (car wcr) data-kinds mod-data fn-lbl-map0) (list (car wcr) nil nil)))
+         (reg-fns (if (null (nth 2 ptw)) hfuncs (xa-append-fast hfuncs (nth 2 ptw))))
+         (fn-lbl-map1 (xa-air-reg-lifted-lams-loop reg-fns fn-lbl-map0 0))
+         (cmod0b (xa-air-emit-lam-clos reg-fns fn-lbl-map1 top-fn cmod0))
+         (fn-lbl-map (xa-be-x64-fpx-label-map fn-lbl-map1))
+         (data-map (xa-air-build-data-map-loop mod-data (map)))
          (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
-         (f-sp (xa-air-split-top-fn (car wcr) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
-         (u-hfns (car f-sp))
-         (top-hfns (cdr f-sp))
+         (f-sp (xa-air-split-top-fn (nth 0 ptw) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
+         (l-sp (if (null (nth 1 ptw)) (cons nil nil) (xa-air-split-top-fn (nth 1 ptw) top-fn (xa-cmod-xcmfuns cmodp) nil nil)))
+         (u-hfns (if (null (car l-sp)) (car f-sp) (xa-append-fast (car f-sp) (xa-air-pwf-ptw-tag (car l-sp) nil))))
+         (top-hfns (if (null (cdr l-sp)) (cdr f-sp) (xa-append-fast (cdr f-sp) (xa-air-pwf-ptw-tag (cdr l-sp) nil))))
          (hjit (xa-air-m4b-hfuncs-jit-p hfuncs))
          (bclo-tbl (if hjit nil (xa-air-rt-bclo-table)))
          (cmod-bclos0 (if hjit nil (xa-air-m4b-cmod-bclos-tbl cmodp bclo-tbl)))
@@ -384365,7 +384408,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (sb (xa-cmod-sandbox-p cmod0))
          (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
          (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null sb)))
-         (wp-p (and (null sb) (fx>= n-f0 64) (xa-air-wproof-module-proposals-p cmod0)))
+         (wp-p (and (null sb) (fx>= n-f0 64)
+                    (or (xa-air-wproof-module-proposals-p cmod0)
+                        (and (xa-cmod-o2-p cmod0) (null prof) (fx<= n-f0 2048) (xa-air-pwf-utbl-pvec-p (xa-cmod-utbl cmod0))))))
          (par-fused-p (and (null sb) (fx>= n-f0 64) (null wp-p))))
     (cond
       (par-fused-p
@@ -384461,14 +384506,6 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
               (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
               (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
          (xa-air-m4b-finish-hmod cmod0 top-fn prof inline-p no-inl hmod))))))
-
-;; Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
-;; chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
-(def xa-air-m4b-wproof-route (cmod top-fn prof chk)
-  (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
-         (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
-         (hd (xa-air-m4b-lower-defs-par (nth 1 (cdr sr)) sigs top-fn (xa-air-l-cmod-pure-clo-p cmod t))))
-    (xa-air-m4b-finish-hmod-par cmod top-fn prof (car hd) (cdr hd) chk)))
 
 ;; Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 (def xa-air-m4b-finish-hmod (cmod0 top-fn prof inline-p no-inl hmod)
