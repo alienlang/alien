@@ -213,7 +213,7 @@
              (let* ((da (run-cmd (list objdump "-d" o-and)))
                     (dd (run-cmd (list objdump "-d" "--disassemble-symbols=kern35" b-dis)))
                     (dc (run-cmd (list objdump "-d" "--disassemble-symbols=caller-var" b-dis)))
-                    (df (run-cmd (list objdump "-d" "--disassemble-symbols=toplevel.lambda0" b-dis)))
+                    (df (run-cmd (list objdump "-d" "--disassemble-symbols=kern35.lambda0" b-dis)))
                     (f5 (chk "Android x86-64 tc-r15 .o emits zero %gs: accesses"
                           (and (fx= (car da) 0) (not (has-sub-p (cdr da) "%gs:"))) "found %gs: in tc-r15 obj"))
                     (f6 (chk "kern35 inlines all small leaf-bool helpers (zero leaf-id-ok / leaf-flag-ok calls)"
@@ -221,8 +221,8 @@
                                (not (has-sub-p (cdr dd) "leaf-id-ok")) (not (has-sub-p (cdr dd) "leaf-flag-ok")))
                           "uninlined leaf helper call or missing kern35"))
                     (f7 (chk "non-vacuous specialized leaf worker emits direct %gs:0x2.. reads, zero %r11->[rbp] spills, zero fixnum traps"
-                          (and (fx= (car dc) 0) (has-sub-p (cdr dc) "toplevel.lambda0")
-                               (fx= (car df) 0) (has-sub-p (cdr df) "<toplevel.lambda0>:")
+                          (and (fx= (car dc) 0) (has-sub-p (cdr dc) "kern35.lambda0")
+                               (fx= (car df) 0) (has-sub-p (cdr df) "<kern35.lambda0>:")
                                (fx> (count-sub (cdr df) "%gs:0x2") 0)
                                (fx= (count-sub (cdr df) "%r11, -0x") 0)
                                (not (has-sub-p (cdr df) "rt_err_i64_val")))

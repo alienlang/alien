@@ -3922,7 +3922,7 @@ xa_be_x64_crf_match_epi(Xs, Saves) ->
                 (al_nth(2, al_car(Xs)) =:= 5) andalso
                 (al_nth(3, al_car(Xs)) =:= al_car(Sv))) of
                 true -> xa_be_x64_crf_match_epi(al_cdr(Xs), al_cdr(Saves));
-                false -> nil
+                false -> xa_be_x64_crf_match_epi(Xs, al_cdr(Saves))
             end
     end.
 
@@ -3942,6 +3942,7 @@ xa_be_x64_crf_bad_ins_p(Ins) ->
         (Op =:= 51) orelse
         (Op =:= 52) orelse
         (Op =:= 75) orelse
+        (Op =:= 150) orelse
         (Op =:= 186) orelse
         (Op =:= 191)) of
         true -> nil;
@@ -3975,7 +3976,7 @@ xa_be_x64_crf_any_spbp_p(Args, Op, P) ->
                         AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 37; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 139; AlCase_1 =:= 189; AlCase_1 =:= 163 -> ((P =:= 1) orelse (P =:= 2));
                         AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14; AlCase_2 =:= 38; AlCase_2 =:= 135; AlCase_2 =:= 143 -> ((P =:= 1) orelse (P =:= 2));
                         AlCase_3 when AlCase_3 =:= 3; AlCase_3 =:= 39; AlCase_3 =:= 136; AlCase_3 =:= 144; AlCase_3 =:= 72; AlCase_3 =:= 73; AlCase_3 =:= 74 -> ((P =:= 1) orelse (P =:= 3));
-                        AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 10; AlCase_4 =:= 11; AlCase_4 =:= 12; AlCase_4 =:= 13; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 57; AlCase_4 =:= 58; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 63; AlCase_4 =:= 64; AlCase_4 =:= 65; AlCase_4 =:= 66; AlCase_4 =:= 238; AlCase_4 =:= 67; AlCase_4 =:= 137; AlCase_4 =:= 138; AlCase_4 =:= 207; AlCase_4 =:= 141; AlCase_4 =:= 142; AlCase_4 =:= 183 -> (P =:= 1);
+                        AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 10; AlCase_4 =:= 11; AlCase_4 =:= 12; AlCase_4 =:= 13; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 57; AlCase_4 =:= 58; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 63; AlCase_4 =:= 64; AlCase_4 =:= 65; AlCase_4 =:= 66; AlCase_4 =:= 238; AlCase_4 =:= 67; AlCase_4 =:= 70; AlCase_4 =:= 137; AlCase_4 =:= 138; AlCase_4 =:= 207; AlCase_4 =:= 141; AlCase_4 =:= 142; AlCase_4 =:= 183 -> (P =:= 1);
                         AlCase_5 when AlCase_5 =:= 15; AlCase_5 =:= 16; AlCase_5 =:= 17 -> case (Op =:= 17) of
                             true -> (P =:= 2);
                             false -> (P =:= 1)
@@ -3984,7 +3985,7 @@ xa_be_x64_crf_any_spbp_p(Args, Op, P) ->
                         AlCase_7 when AlCase_7 =:= 41; AlCase_7 =:= 43; AlCase_7 =:= 45; AlCase_7 =:= 188 -> ((P =:= 1) orelse (P =:= 2) orelse (P =:= 3));
                         AlCase_8 when AlCase_8 =:= 76; AlCase_8 =:= 145 -> ((P =:= 2) orelse (P =:= 3));
                         77 -> ((P =:= 1) orelse (P =:= 2));
-                        140 -> (P =:= 2);
+                        AlCase_9 when AlCase_9 =:= 71; AlCase_9 =:= 140 -> (P =:= 2);
                         _ -> true
                     end;
                 false -> nil
@@ -4021,6 +4022,7 @@ xa_be_x64_crf_ins_cs_mask(Ins) ->
         (Op =:= 51) orelse
         (Op =:= 52) orelse
         (Op =:= 75) orelse
+        (Op =:= 150) orelse
         (Op =:= 186) orelse
         (Op =:= 191)) of
         true -> 0;
@@ -4050,7 +4052,7 @@ xa_be_x64_crf_args_cs_mask(Args, Op, P, Mask) ->
                     true -> 1;
                     false -> 0
                 end;
-                AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 10; AlCase_4 =:= 11; AlCase_4 =:= 12; AlCase_4 =:= 13; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 57; AlCase_4 =:= 58; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 63; AlCase_4 =:= 64; AlCase_4 =:= 65; AlCase_4 =:= 66; AlCase_4 =:= 238; AlCase_4 =:= 67; AlCase_4 =:= 137; AlCase_4 =:= 138; AlCase_4 =:= 207; AlCase_4 =:= 141; AlCase_4 =:= 142; AlCase_4 =:= 183 -> case (P =:= 1) of
+                AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 10; AlCase_4 =:= 11; AlCase_4 =:= 12; AlCase_4 =:= 13; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 57; AlCase_4 =:= 58; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 63; AlCase_4 =:= 64; AlCase_4 =:= 65; AlCase_4 =:= 66; AlCase_4 =:= 238; AlCase_4 =:= 67; AlCase_4 =:= 70; AlCase_4 =:= 137; AlCase_4 =:= 138; AlCase_4 =:= 207; AlCase_4 =:= 141; AlCase_4 =:= 142; AlCase_4 =:= 183 -> case (P =:= 1) of
                     true -> 1;
                     false -> 0
                 end;
@@ -4077,7 +4079,7 @@ xa_be_x64_crf_args_cs_mask(Args, Op, P, Mask) ->
                     true -> 1;
                     false -> 0
                 end;
-                140 -> case (P =:= 2) of
+                AlCase_9 when AlCase_9 =:= 71; AlCase_9 =:= 140 -> case (P =:= 2) of
                     true -> 1;
                     false -> 0
                 end;
@@ -4127,60 +4129,76 @@ xa_be_x64_crf_scan(Xs, Lbls, ProSaves, HasRetCall, HasTrapCall, HasTrapJmp, Used
         false ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
-            case ((ProSaves =:= nil orelse ProSaves =:= []) andalso (Ins =:= [18, 5])) of
-                true -> Pm = xa_be_x64_crf_match_pro(Xs),
-                case (Pm =:= nil orelse Pm =:= []) of
-                    true -> nil;
-                    false -> xa_be_x64_crf_scan(al_cdr(Pm), Lbls, [al_car(Pm)], HasRetCall, HasTrapCall, HasTrapJmp, UsedCs)
-                end;
-                false -> case ((not (ProSaves =:= nil orelse ProSaves =:= [])) andalso
-                    al_truthy(begin
-                        Em = xa_be_x64_crf_match_epi(Xs, al_car(ProSaves)),
-                        (not (Em =:= nil orelse Em =:= []))
-                    end)) of
-                    true -> xa_be_x64_crf_scan(
-                        al_cdr(xa_be_x64_crf_match_epi(Xs, al_car(ProSaves))),
-                        Lbls,
-                        ProSaves,
-                        HasRetCall,
-                        HasTrapCall,
-                        HasTrapJmp,
-                        UsedCs
-                    );
-                    false -> case (Op =:= 9) of
-                        true -> case al_truthy(xa_be_x64_noreturn_rt_p(al_nth(1, Ins))) of
-                            true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, true, HasTrapJmp, UsedCs);
-                            false -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, true, HasTrapCall, HasTrapJmp, UsedCs)
-                        end;
-                        false -> case ((Op =:= 5) orelse (Op =:= 6)) of
-                            true -> Tgt = al_nth(2, Ins),
-                            case maps:is_key(Tgt, Lbls) of
-                                true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, HasTrapCall, HasTrapJmp, UsedCs);
-                                false -> case al_truthy(xa_be_x64_noreturn_rt_p(Tgt)) of
-                                    true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, HasTrapCall, true, UsedCs);
-                                    false -> nil
-                                end
+            case ((ProSaves =:= nil orelse ProSaves =:= []) andalso
+                (Ins =:= [70, 11, 504]) andalso
+                al_pairp(al_cdr(Xs)) andalso
+                (al_car(al_cdr(Xs)) =:= [22, 4, 11]) andalso
+                al_pairp(al_cdr(al_cdr(Xs))) andalso
+                (al_car(al_cdr(al_cdr(Xs))) =:= [5, "be", "rt_sb_stack_err"])) of
+                true -> xa_be_x64_crf_scan(
+                    al_cdr(al_cdr(al_cdr(Xs))),
+                    Lbls,
+                    ProSaves,
+                    HasRetCall,
+                    HasTrapCall,
+                    HasTrapJmp,
+                    UsedCs
+                );
+                false -> case ((ProSaves =:= nil orelse ProSaves =:= []) andalso (Ins =:= [18, 5])) of
+                    true -> Pm = xa_be_x64_crf_match_pro(Xs),
+                    case (Pm =:= nil orelse Pm =:= []) of
+                        true -> nil;
+                        false -> xa_be_x64_crf_scan(al_cdr(Pm), Lbls, [al_car(Pm)], HasRetCall, HasTrapCall, HasTrapJmp, UsedCs)
+                    end;
+                    false -> case ((not (ProSaves =:= nil orelse ProSaves =:= [])) andalso
+                        al_truthy(begin
+                            Em = xa_be_x64_crf_match_epi(Xs, al_car(ProSaves)),
+                            (not (Em =:= nil orelse Em =:= []))
+                        end)) of
+                        true -> xa_be_x64_crf_scan(
+                            al_cdr(xa_be_x64_crf_match_epi(Xs, al_car(ProSaves))),
+                            Lbls,
+                            ProSaves,
+                            HasRetCall,
+                            HasTrapCall,
+                            HasTrapJmp,
+                            UsedCs
+                        );
+                        false -> case (Op =:= 9) of
+                            true -> case al_truthy(xa_be_x64_noreturn_rt_p(al_nth(1, Ins))) of
+                                true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, true, HasTrapJmp, UsedCs);
+                                false -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, true, HasTrapCall, HasTrapJmp, UsedCs)
                             end;
-                            false -> case ((Op =:= 7) orelse (Op =:= 8)) of
-                                true -> Tgt_1 = al_nth(1, Ins),
-                                case maps:is_key(Tgt_1, Lbls) of
+                            false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                                true -> Tgt = al_nth(2, Ins),
+                                case maps:is_key(Tgt, Lbls) of
                                     true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, HasTrapCall, HasTrapJmp, UsedCs);
-                                    false -> case al_truthy(xa_be_x64_noreturn_rt_p(Tgt_1)) of
+                                    false -> case al_truthy(xa_be_x64_noreturn_rt_p(Tgt)) of
                                         true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, HasTrapCall, true, UsedCs);
                                         false -> nil
                                     end
                                 end;
-                                false -> case al_truthy(xa_be_x64_crf_bad_ins_p(Ins)) of
-                                    true -> nil;
-                                    false -> xa_be_x64_crf_scan(
-                                        al_cdr(Xs),
-                                        Lbls,
-                                        ProSaves,
-                                        HasRetCall,
-                                        HasTrapCall,
-                                        HasTrapJmp,
-                                        (UsedCs bor xa_be_x64_crf_ins_cs_mask(Ins))
-                                    )
+                                false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                                    true -> Tgt_1 = al_nth(1, Ins),
+                                    case maps:is_key(Tgt_1, Lbls) of
+                                        true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, HasTrapCall, HasTrapJmp, UsedCs);
+                                        false -> case al_truthy(xa_be_x64_noreturn_rt_p(Tgt_1)) of
+                                            true -> xa_be_x64_crf_scan(al_cdr(Xs), Lbls, ProSaves, HasRetCall, HasTrapCall, true, UsedCs);
+                                            false -> nil
+                                        end
+                                    end;
+                                    false -> case al_truthy(xa_be_x64_crf_bad_ins_p(Ins)) of
+                                        true -> nil;
+                                        false -> xa_be_x64_crf_scan(
+                                            al_cdr(Xs),
+                                            Lbls,
+                                            ProSaves,
+                                            HasRetCall,
+                                            HasTrapCall,
+                                            HasTrapJmp,
+                                            (UsedCs bor xa_be_x64_crf_ins_cs_mask(Ins))
+                                        )
+                                    end
                                 end
                             end
                         end
@@ -5114,11 +5132,12 @@ xa_be_x64_single_ret_fn_p(AirFn) ->
         false -> nil
     end.
 
-%% Replace rbp-framed prologue/epilogue in `no-tc` + `noguard` spill-free functions with compact push/pop
-%% (plus `sub rsp, 8` / `add rsp, 8` whenever any call requires 16-byte stack alignment).
-%% Post-liveness raw micro-peepholes run only on `noguard` single-return functions (never multi-value returns).
+%% Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
+%% with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
+    Ir0 = xa_be_x64_strip_sv_nomv(Ir, AirFn),
     NoTcP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirFn), "no-tc"),
+    RawOk = case al_truthy(NoguardP) of true -> NoTcP; false -> nil end,
     Fname = xa_air_fn_name(AirFn),
     IsRtFn = case is_list(Fname) of
         true ->
@@ -5129,25 +5148,30 @@ xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
     Ir1 = case al_truthy(SingleRetP) of
         true ->
             xa_be_x64_post_peep_raw_opts(
-                Ir,
+                Ir0,
                 case al_truthy(NoTcP) of true -> (not al_truthy(IsRtFn)); false -> nil end,
                 true
             );
-        false -> Ir
+        false -> Ir0
     end,
     Res = case ((Ir1 =:= nil orelse Ir1 =:= []) orelse
-        (not al_truthy(NoguardP)) orelse
         al_truthy(HasFpGetP) orelse
         (xa_be_x64_fr_tier2_out_bytes(Fr) > 0) orelse
         al_truthy(xa_be_x64_tier2_in_p(AirFn)) orelse
         al_truthy(xa_be_x64_fr_counted_p(Fr)) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
-        (not al_truthy(NoTcP))) of
+        (al_truthy(IsRtFn) andalso (not al_truthy(RawOk)))) of
         true -> Ir1;
         false ->
             Sc = xa_be_x64_crf_scan(Ir1, xa_be_x64_crf_lbls(Ir1, #{}), nil, nil, nil, nil, 0),
-            case (Sc =:= nil orelse Sc =:= []) of
-                true -> xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(Ir1), (not al_truthy(IsRtFn)));
+            case ((Sc =:= nil orelse Sc =:= []) orelse
+                ((not al_truthy(RawOk)) andalso
+                    (al_truthy(al_nth(1, Sc)) orelse al_truthy(al_nth(2, Sc)) orelse al_truthy(al_nth(3, Sc))))) of
+                true ->
+                    case al_truthy(RawOk) of
+                        true -> xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(Ir1), (not al_truthy(IsRtFn)));
+                        false -> Ir1
+                    end;
                 false ->
                     Saves = al_nth(0, Sc),
                     HasRetCall = al_nth(1, Sc),
@@ -5173,11 +5197,22 @@ xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
                         false -> nil
                     end,
                     case (al_truthy(HasTrapJmp) andalso ((not al_truthy(EvenK)) orelse al_truthy(Pad8))) of
-                        true -> xa_be_x64_trim_framed_cs(Ir1);
+                        true ->
+                            case al_truthy(RawOk) of
+                                true -> xa_be_x64_trim_framed_cs(Ir1);
+                                false -> Ir1
+                            end;
                         false ->
-                            ProRev = xa_be_x64_crf_push_rev(Kept, Pad8, nil),
-                            EpiRev = xa_be_x64_crf_pop_rev(Kept, Pad8),
-                            xa_be_x64_crf_rewrite(Ir2, Saves, ProRev, EpiRev, PadTraps, TailOpt, nil, nil)
+                            xa_be_x64_crf_rewrite(
+                                Ir2,
+                                Saves,
+                                xa_be_x64_crf_push_rev(Kept, Pad8, nil),
+                                xa_be_x64_crf_pop_rev(Kept, Pad8),
+                                PadTraps,
+                                TailOpt,
+                                nil,
+                                nil
+                            )
                     end
             end
     end,

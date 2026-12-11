@@ -4097,7 +4097,7 @@ func xaBeX64CrfMatchEpi(xs any, saves any) any {
 			(nth(3, alHead(xs)) == alHead(sv))) {
 			return xaBeX64CrfMatchEpi(alTail(xs), alTail(saves))
 		} else {
-			return nil
+			return xaBeX64CrfMatchEpi(xs, alTail(saves))
 		}
 	}
 }
@@ -4118,6 +4118,7 @@ func xaBeX64CrfBadInsP(ins any) any {
 		(op == 51) ||
 		(op == 52) ||
 		(op == 75) ||
+		(op == 150) ||
 		(op == 186) ||
 		(op == 191)) {
 		return nil
@@ -4158,7 +4159,7 @@ func xaBeX64CrfAnySpbpP(args any, op any, p any) any {
 						return ((p == 1) || (p == 2))
 					case 3, 39, 136, 144, 72, 73, 74:
 						return ((p == 1) || (p == 3))
-					case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 137, 138, 207, 141, 142, 183:
+					case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 70, 137, 138, 207, 141, 142, 183:
 						return (p == 1)
 					case 15, 16, 17:
 						if (op == 17) {
@@ -4174,7 +4175,7 @@ func xaBeX64CrfAnySpbpP(args any, op any, p any) any {
 						return ((p == 2) || (p == 3))
 					case 77:
 						return ((p == 1) || (p == 2))
-					case 140:
+					case 71, 140:
 						return (p == 2)
 					default:
 						return true
@@ -4217,6 +4218,7 @@ func xaBeX64CrfInsCsMask(ins any) any {
 		(op == 51) ||
 		(op == 52) ||
 		(op == 75) ||
+		(op == 150) ||
 		(op == 186) ||
 		(op == 191)) {
 		return 0
@@ -4255,7 +4257,7 @@ func xaBeX64CrfArgsCsMask(args any, op any, p any, mask any) any {
 				} else {
 					return 0
 				}
-			case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 137, 138, 207, 141, 142, 183:
+			case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 70, 137, 138, 207, 141, 142, 183:
 				if (p == 1) {
 					return 1
 				} else {
@@ -4291,7 +4293,7 @@ func xaBeX64CrfArgsCsMask(args any, op any, p any, mask any) any {
 				} else {
 					return 0
 				}
-			case 140:
+			case 71, 140:
 				if (p == 2) {
 					return 1
 				} else {
@@ -4339,7 +4341,22 @@ func xaBeX64CrfScan(xs any, lbls any, proSaves any, hasRetCall any, hasTrapCall 
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
-		if ((proSaves == nil) && alEqual(ins, []any{18, 5})) {
+		if ((proSaves == nil) &&
+			alEqual(ins, []any{70, 11, 504}) &&
+			pairp(alTail(xs)) &&
+			alEqual(alHead(alTail(xs)), []any{22, 4, 11}) &&
+			pairp(alTail(alTail(xs))) &&
+			alEqual(alHead(alTail(alTail(xs))), []any{5, "be", "rt_sb_stack_err"})) {
+			return xaBeX64CrfScan(
+				alTail(alTail(alTail(xs))),
+				lbls,
+				proSaves,
+				hasRetCall,
+				hasTrapCall,
+				hasTrapJmp,
+				usedCs,
+			)
+		} else if ((proSaves == nil) && alEqual(ins, []any{18, 5})) {
 			pm := xaBeX64CrfMatchPro(xs)
 			if (pm == nil) {
 				return nil
@@ -5276,11 +5293,12 @@ func xaBeX64SingleRetFnP(airFn any) any {
 	)
 }
 
-// Replace rbp-framed prologue/epilogue in `no-tc` + `noguard` spill-free functions with compact push/pop
-// (plus `sub rsp, 8` / `add rsp, 8` whenever any call requires 16-byte stack alignment).
-// Post-liveness raw micro-peepholes run only on `noguard` single-return functions (never multi-value returns).
+// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
+// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP any) any {
+	ir0 := xaBeX64StripSvNomv(ir, airFn)
 	noTcP := xaAirVHasAttrP(xaAirFnAttrs(airFn), "no-tc")
+	rawOk := alAnd(noguardP, func() any { return noTcP })
 	fname := xaAirFnName(airFn)
 	isRtFn := alAnd(
 		stringp(fname),
@@ -5289,21 +5307,25 @@ func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP a
 		},
 	)
 	singleRetP := alAnd(noguardP, func() any { return xaBeX64SingleRetFnP(airFn) })
-	ir1 := func() any { if alTruthy(singleRetP) { return xaBeX64PostPeepRawOpts(ir, alAnd(noTcP, func() any { return (!alTruthy(isRtFn)) }), true) }; return ir }()
+	ir1 := func() any { if alTruthy(singleRetP) { return xaBeX64PostPeepRawOpts(ir0, alAnd(noTcP, func() any { return (!alTruthy(isRtFn)) }), true) }; return ir0 }()
 	res := func() any {
 		if ((ir1 == nil) ||
-			(!alTruthy(noguardP)) ||
 			alTruthy(hasFpGetP) ||
 			(xaBeX64FrTier2OutBytes(fr) > 0) ||
 			alTruthy(xaBeX64Tier2InP(airFn)) ||
 			alTruthy(xaBeX64FrCountedP(fr)) ||
 			alTruthy(xaBeX64FrFramelessP(fr)) ||
-			(!alTruthy(noTcP))) {
+			(alTruthy(isRtFn) && (!alTruthy(rawOk)))) {
 			return ir1
 		} else {
 			sc := xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, map[any]any{}), nil, nil, nil, nil, 0)
-			if (sc == nil) {
-				return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), (!alTruthy(isRtFn)))
+			if ((sc == nil) ||
+				((!alTruthy(rawOk)) && (alTruthy(nth(1, sc)) || alTruthy(nth(2, sc)) || alTruthy(nth(3, sc))))) {
+				if alTruthy(rawOk) {
+					return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), (!alTruthy(isRtFn)))
+				} else {
+					return ir1
+				}
 			} else {
 				saves := nth(0, sc)
 				hasRetCall := nth(1, sc)
@@ -5331,11 +5353,22 @@ func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP a
 					},
 				)
 				if (alTruthy(hasTrapJmp) && ((!alTruthy(evenK)) || alTruthy(pad8))) {
-					return xaBeX64TrimFramedCs(ir1)
+					if alTruthy(rawOk) {
+						return xaBeX64TrimFramedCs(ir1)
+					} else {
+						return ir1
+					}
 				} else {
-					proRev := xaBeX64CrfPushRev(kept, pad8, nil)
-					epiRev := xaBeX64CrfPopRev(kept, pad8)
-					return xaBeX64CrfRewrite(ir2, saves, proRev, epiRev, padTraps, tailOpt, nil, nil)
+					return xaBeX64CrfRewrite(
+						ir2,
+						saves,
+						xaBeX64CrfPushRev(kept, pad8, nil),
+						xaBeX64CrfPopRev(kept, pad8),
+						padTraps,
+						tailOpt,
+						nil,
+						nil,
+					)
 				}
 			}
 		}

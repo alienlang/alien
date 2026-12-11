@@ -48,20 +48,22 @@
   (let ((a (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-owner")))
     (if (and (pairp a) (stringp (cdr a))) (cdr a) (xa-air-fn-name fn))))
 
-;; Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+;; Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, `closed-world`, and `sv-nomv` attributes from `attrs`
 ;; for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 (def xa-air-ipa-strip-clone-attrs (attrs acc)
   (cond
     ((null attrs) (reverse acc))
     ((let ((a (car attrs)))
-       (or (equal a "entry") (equal a "ffi-export")
+       (or (equal a "entry") (equal a "ffi-export") (equal a "sv-nomv") (equal a "sv-nomv-a64")
            (equal a "raw-mv") (equal a "raw-f64-v2") (equal a "closed-world")
            (and (symbolp a)
                 (let ((s (symbol-to-string a)))
-                  (or (equal s "raw-mv") (equal s "raw-f64-v2") (equal s "closed-world"))))
+                  (or (equal s "raw-mv") (equal s "raw-f64-v2") (equal s "closed-world")
+                      (equal s "sv-nomv") (equal s "sv-nomv-a64"))))
            (and (pairp a)
                 (let ((k (str (car a))))
                   (or (equal k "entry") (equal k "ffi-export") (equal k "ipa-owner")
+                      (equal k "sv-nomv") (equal k "sv-nomv-a64")
                       (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world"))))))
      (xa-air-ipa-strip-clone-attrs (cdr attrs) acc))
     (t (xa-air-ipa-strip-clone-attrs (cdr attrs) (cons (car attrs) acc)))))
@@ -766,12 +768,13 @@
            (st (list fm (map) (map) (map) 0 0 nil))
            (p1 (xa-air-ipa-spec-hof-loop funcs funcs st nil nil))
            (r1 (car p1))
-           (st1 (cdr p1)))
-      (if (eq r1 funcs)
-        funcs
-        (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
-               (st2 (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil)))
-          (car (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil)))))))
+           (st1 (cdr p1))
+           (out (if (eq r1 funcs)
+                  funcs
+                  (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
+                         (st2 (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil)))
+                    (car (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil))))))
+      (xa-air-ipa-mark-sv-nomv out))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shared AIR-H inliner fast paths (xa-air-opt-h-inline-local-fns)
@@ -2824,6 +2827,11 @@
                  p)))
       (xa-air-ipa-fix-add-pfacts (cdr params) (fx+ idx 1) fix-idx-m (cons np acc)))))
 
+;; Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
+(def- xa-air-ipa-fix-fresh-name (base (id i64) fm)
+  (let ((cand (if (fx= id 0) (cat base "__fx") (cat base (cat "__fx_" (str id))))))
+    (if (has fm cand) (xa-air-ipa-fix-fresh-name base (fx+ id 1) fm) cand)))
+
 ;; Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
 (def- xa-air-ipa-fix-make-clone (fn fix-idx-m new-name)
   (let* ((blks (xa-air-fn-blocks fn))
@@ -2833,7 +2841,8 @@
          (nblk0 (xa-air-mk-blk 0 (xa-air-blk-name blk0) nparams (xa-air-blk-insts blk0)
                   (xa-air-blk-term blk0) (xa-air-blk-attrs blk0)))
          (nblks (xa-air-opt-h-merge-blks blks 0 nb (put (map) 0 nblk0) nil))
-         (nattrs (xa-air-ipa-strip-clone-attrs (xa-air-fn-attrs fn) nil))
+         (nattrs (cons (list 'ipa-owner (xa-air-ipa-origin-name fn))
+                   (xa-air-ipa-strip-clone-attrs (xa-air-fn-attrs fn) nil)))
          (cfn (xa-air-mk-fn new-name nparams (xa-air-fn-rets fn) (xa-air-fn-effects fn)
                 (xa-air-fn-caps fn) nblks (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
                 (xa-air-fn-blkidx fn) nattrs)))
@@ -2873,7 +2882,7 @@
             ((fx>= cnt 64)
              (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands st (cons ins acc) chg))
             (t
-             (let* ((new-nm (car (xa-air-ipa-fresh-name (cat cn "__fx") 0 fm)))
+             (let* ((new-nm (xa-air-ipa-fix-fresh-name cn 0 fm))
                     (cfn (xa-air-ipa-fix-make-clone (car ent) (cdr ent) new-nm))
                     (nst (list (put cl-m cn new-nm) (put fm new-nm cfn) (cons cfn clones) (fx+ cnt 1)))
                     (nins (xa-air-mk-inst (xa-air-inst-dsts ins) op (cons (list 'imm-sym new-nm) (cdr args))
@@ -2934,14 +2943,13 @@
       (xa-air-opt-h-inline-const-args (cdr cargs) vt (if is-c (fx+ acc 1) acc)))))
 
 ;; Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
-;; private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+;; private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
 (def xa-air-ipa-spec-fixnum (funcs)
   (let ((cands (xa-air-ipa-fix-cands funcs (map))))
     (if (fx= (map-len cands) 0)
-      funcs
+      (xa-air-ipa-mark-sv-nomv funcs)
       (let* ((fm (xa-air-sroa-fn-map funcs (map)))
-             (r (xa-air-ipa-fix-fns-loop funcs cands (list (map) fm nil 0) nil nil)))
-        (if (not (nth 2 r))
-          funcs
-          (xa-append-fast (nth 0 r) (reverse (nth 2 (nth 1 r)))))))))
+             (r (xa-air-ipa-fix-fns-loop funcs cands (list (map) fm nil 0) nil nil))
+             (out (if (not (nth 2 r)) funcs (xa-append-fast (nth 0 r) (reverse (nth 2 (nth 1 r)))))))
+        (xa-air-ipa-mark-sv-nomv out)))))
 

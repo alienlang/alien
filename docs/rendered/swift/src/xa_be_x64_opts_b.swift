@@ -3681,7 +3681,7 @@ private func xaBeX64CrfMatchEpi(_ xs: Any?, _ saves: Any?) -> Any? {
             nth(3, xs.0) == sv.0) {
             return xaBeX64CrfMatchEpi(xs.1, saves.1)
         } else {
-            return nil
+            return xaBeX64CrfMatchEpi(xs, saves.1)
         }
     }
 }
@@ -3701,6 +3701,7 @@ private func xaBeX64CrfBadInsP(_ ins: Any?) -> Any? {
         op == 51 ||
         op == 52 ||
         op == 75 ||
+        op == 150 ||
         op == 186 ||
         op == 191) {
         return nil
@@ -3737,7 +3738,7 @@ private func xaBeX64CrfAnySpbpP(_ args: Any?, _ op: Any?, _ p: Any?) -> Any? {
                     return (p == 1 || p == 2)
                 case 3, 39, 136, 144, 72, 73, 74:
                     return (p == 1 || p == 3)
-                case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 137, 138, 207, 141, 142, 183:
+                case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 70, 137, 138, 207, 141, 142, 183:
                     return p == 1
                 case 15, 16, 17:
                     if op == 17 {
@@ -3753,7 +3754,7 @@ private func xaBeX64CrfAnySpbpP(_ args: Any?, _ op: Any?, _ p: Any?) -> Any? {
                     return (p == 2 || p == 3)
                 case 77:
                     return (p == 1 || p == 2)
-                case 140:
+                case 71, 140:
                     return p == 2
                 default:
                     return true
@@ -3793,6 +3794,7 @@ func xaBeX64CrfInsCsMask(_ ins: Any?) -> Any? {
         op == 51 ||
         op == 52 ||
         op == 75 ||
+        op == 150 ||
         op == 186 ||
         op == 191) {
         return 0
@@ -3829,7 +3831,7 @@ private func xaBeX64CrfArgsCsMask(_ args: Any?, _ op: Any?, _ p: Any?, _ mask: A
                 } else {
                     return 0
                 }
-            case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 137, 138, 207, 141, 142, 183:
+            case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 70, 137, 138, 207, 141, 142, 183:
                 if p == 1 {
                     return 1
                 } else {
@@ -3865,7 +3867,7 @@ private func xaBeX64CrfArgsCsMask(_ args: Any?, _ op: Any?, _ p: Any?, _ mask: A
                 } else {
                     return 0
                 }
-            case 140:
+            case 71, 140:
                 if p == 2 {
                     return 1
                 } else {
@@ -3907,7 +3909,14 @@ private func xaBeX64CrfScan(_ xs: Any?, _ lbls: Any?, _ proSaves: Any?, _ hasRet
     } else {
         let ins = xs.0
         let op = ins.0
-        if (proSaves == nil && ins == [18, 5]) {
+        if (proSaves == nil &&
+            ins == [70, 11, 504] &&
+            pairp(xs.1) &&
+            cadr(xs) == [22, 4, 11] &&
+            pairp(cddr(xs)) &&
+            cddr(xs).0 == [5, "be", "rt_sb_stack_err"]) {
+            return xaBeX64CrfScan(cddr(xs).1, lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp, usedCs)
+        } else if (proSaves == nil && ins == [18, 5]) {
             let pm = xaBeX64CrfMatchPro(xs)
             if pm == nil {
                 return nil
@@ -4674,29 +4683,34 @@ private func xaBeX64SingleRetFnP(_ airFn: Any?) -> Any? {
         }()) != nil)
 }
 
-/// Replace rbp-framed prologue/epilogue in `no-tc` + `noguard` spill-free functions with compact push/pop
-/// (plus `sub rsp, 8` / `add rsp, 8` whenever any call requires 16-byte stack alignment).
-/// Post-liveness raw micro-peepholes run only on `noguard` single-return functions (never multi-value returns).
+/// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
+/// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 func xaBeX64CompactRawFrame(_ ir: Any?, _ airFn: Any?, _ fr: Any?, _ noguardP: Any?, _ hasFpGetP: Any?) -> Any? {
+    let ir0 = xaBeX64StripSvNomv(ir, airFn)
     let noTcP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "no-tc")
+    let rawOk = (noguardP != nil && noTcP != nil)
     let fname = xaAirFnName(airFn)
     let isRtFn = (stringp(fname) && Int64(fname.count) >= 3 && stringEqAt(fname, 0, "rt_") != nil)
     let singleRetP = (noguardP != nil && xaBeX64SingleRetFnP(airFn) != nil)
-    let ir1 = (singleRetP != nil ? xaBeX64PostPeepRawOpts(ir, (noTcP != nil && !(isRtFn != nil)), true) : ir)
+    let ir1 = (singleRetP != nil ? xaBeX64PostPeepRawOpts(ir0, (noTcP != nil && !(isRtFn != nil)), true) : ir0)
     let res = ({
         if (ir1 == nil ||
-            !(noguardP != nil) ||
             hasFpGetP != nil ||
             xaBeX64FrTier2OutBytes(fr) > 0 ||
             xaBeX64Tier2InP(airFn) != nil ||
             xaBeX64FrCountedP(fr) != nil ||
             xaBeX64FrFramelessP(fr) != nil ||
-            !(noTcP != nil)) {
+            (isRtFn != nil && !(rawOk != nil))) {
             return ir1
         } else {
             let sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, [:]), nil, nil, nil, nil, 0)
-            if sc == nil {
-                return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), !(isRtFn != nil))
+            if (sc == nil ||
+                (!(rawOk != nil) && (nth(1, sc) != nil || nth(2, sc) != nil || nth(3, sc) != nil))) {
+                if rawOk != nil {
+                    return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), !(isRtFn != nil))
+                } else {
+                    return ir1
+                }
             } else {
                 let saves = nth(0, sc)
                 let hasRetCall = nth(1, sc)
@@ -4714,11 +4728,22 @@ func xaBeX64CompactRawFrame(_ ir: Any?, _ airFn: Any?, _ fr: Any?, _ noguardP: A
                 let pad8 = (effRetCall != nil && evenK != nil)
                 let padTraps = (!(effRetCall != nil) && hasTrapCall != nil && evenK != nil)
                 if (hasTrapJmp != nil && (!(evenK != nil) || pad8 != nil)) {
-                    return xaBeX64TrimFramedCs(ir1)
+                    if rawOk != nil {
+                        return xaBeX64TrimFramedCs(ir1)
+                    } else {
+                        return ir1
+                    }
                 } else {
-                    let proRev = xaBeX64CrfPushRev(kept, pad8, nil)
-                    let epiRev = xaBeX64CrfPopRev(kept, pad8)
-                    return xaBeX64CrfRewrite(ir2, saves, proRev, epiRev, padTraps, tailOpt, nil, nil)
+                    return xaBeX64CrfRewrite(
+                        ir2,
+                        saves,
+                        xaBeX64CrfPushRev(kept, pad8, nil),
+                        xaBeX64CrfPopRev(kept, pad8),
+                        padTraps,
+                        tailOpt,
+                        nil,
+                        nil
+                    )
                 }
             }
         }

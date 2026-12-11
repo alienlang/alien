@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1135,27 +1135,774 @@ def xa_be_a64_rcs_strip_frame(xs, seen_pro, acc):
         else:
             return xa_be_a64_rcs_strip_frame(tail(xs), seen_pro, cons(ins, acc))
 
+# True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `[x28 + 512..]`.
+# local
+def xa_be_a64_tc_ovf_noreturn_p(lbl):
+    return (
+        stringp(lbl) and
+        (
+            (al_bool((al_len(lbl) > 7)) and al_equal(al_sub(lbl, 0, 7), "rt_err_")) or
+            (
+                al_equal(lbl, "rt_prim_oob") or
+                (
+                    al_equal(lbl, "rt_prim_oob_val") or
+                    (
+                        al_equal(lbl, "rt_div_zero") or
+                        (
+                            al_equal(lbl, "rt_fx_ovf") or
+                            (
+                                al_equal(lbl, "rt_sb_cap_err") or
+                                (
+                                    al_equal(lbl, "rt_sb_stack_err") or
+                                    (
+                                        al_equal(lbl, "rt_sandbox_fuel_err") or
+                                        (al_equal(lbl, "rt_gc_oom") or (al_equal(lbl, "rt_fatal_str") or al_equal(lbl, "rt_b_error")))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when `ins` touches `x28` (reg 28) outside safe `[x28 + off]` loads, `[x28 + off<512]` stores, or noreturn `bl`.
+# local
+def xa_be_a64_tc_ovf_bad_x28_p(op, ins):
+    if al_eq(op, sym("bl")):
+        return None
+    elif al_eq(op, sym("ldr-x")):
+        return al_equal(nth(1, ins), 28)
+    elif al_eq(op, sym("str-x")):
+        return (al_equal(nth(1, ins), 28) or (al_equal(nth(2, ins), 28) and al_bool((nth(3, ins) >= 512))))
+    else:
+        ud = xa_be_a64_peep_live_ud(ins, 469766143, 469762049, None)
+        u = (ud & 536870911)
+        d = (ud >> 29)
+        return (al_bool((not al_num_eq((u & 268435456), 0))) or al_bool((not al_num_eq((d & 268435456), 0))))
+
+# Build local CFG adjacency map `lbl -> succ-lbls` for AArch64 IR acyclicity checking.
+# local
+def xa_be_a64_tc_ovf_cfg_build(xs, cur_lbl, defs, succs_m):
+    if (xs is None):
+        return succs_m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, sym("lbl")):
+            nlbl = nth(1, ins)
+            sm1 = (succs_m if (cur_lbl is None) else map_put(succs_m, cur_lbl, cons(nlbl, succs_m.get(cur_lbl))))
+            return xa_be_a64_tc_ovf_cfg_build(r1, nlbl, defs, sm1)
+        elif al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("b-far")):
+            tgt = nth(1, ins)
+            sm1 = (
+                map_put(succs_m, cur_lbl, cons(tgt, succs_m.get(cur_lbl)))
+                if ((not (cur_lbl is None)) and (tgt in defs))
+                else succs_m
+            )
+            return xa_be_a64_tc_ovf_cfg_build(r1, None, defs, sm1)
+        elif al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cbz")) or al_equal(__xar_case_k, sym("cbz-far")) or al_equal(__xar_case_k, sym("cbnz")) or al_equal(__xar_case_k, sym("cbnz-far")) or al_equal(__xar_case_k, sym("tbz")) or al_equal(__xar_case_k, sym("tbz-far")) or al_equal(__xar_case_k, sym("tbnz")) or al_equal(__xar_case_k, sym("tbnz-far")):
+            tgt = (
+                nth(3, ins)
+                if (al_eq(op, sym("tbz")) or
+                    al_eq(op, sym("tbz-far")) or
+                    al_eq(op, sym("tbnz")) or
+                    al_eq(op, sym("tbnz-far")))
+                else nth(2, ins)
+            )
+            sm1 = (
+                map_put(succs_m, cur_lbl, cons(tgt, succs_m.get(cur_lbl)))
+                if ((not (cur_lbl is None)) and (tgt in defs))
+                else succs_m
+            )
+            return xa_be_a64_tc_ovf_cfg_build(r1, cur_lbl, defs, sm1)
+        elif al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("brk")) or al_equal(__xar_case_k, sym("bl")):
+            return xa_be_a64_tc_ovf_cfg_build(r1, None, defs, succs_m)
+        else:
+            return xa_be_a64_tc_ovf_cfg_build(r1, cur_lbl, defs, succs_m)
+
+# Whole-function fail-closed safety scan for AArch64 acyclic call-free direct-TC overflow-arg reads.
+# local
+def xa_be_a64_tc_ovf_scan(xs, defs, ref_lbls, wr_cnt, bad_slot, has_ovf):
+    if (xs is None):
+        if al_truthy(has_ovf):
+            return [defs, ref_lbls, wr_cnt, bad_slot]
+        else:
+            return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_eq(op, sym("blr")) or al_eq(op, sym("br")) or al_eq(op, sym("svc"))):
+            return None
+        elif (al_eq(op, sym("bl")) and (not al_truthy(xa_be_a64_tc_ovf_noreturn_p(nth(1, ins))))):
+            return None
+        elif al_truthy(xa_be_a64_tc_ovf_bad_x28_p(op, ins)):
+            return None
+        elif al_eq(op, sym("lbl")):
+            return xa_be_a64_tc_ovf_scan(r1, map_put(defs, nth(1, ins), True), ref_lbls, wr_cnt, bad_slot, has_ovf)
+        elif (al_eq(op, sym("b")) or al_eq(op, sym("b-far"))):
+            tgt = nth(1, ins)
+            if ((not stringp(tgt)) or
+                al_truthy(xa_be_a64_tc_ovf_noreturn_p(tgt)) or
+                ((al_len(tgt) > 0) and al_equal(al_sub(tgt, 0, 1), "."))):
+                return xa_be_a64_tc_ovf_scan(r1, defs, map_put(ref_lbls, tgt, True), wr_cnt, bad_slot, has_ovf)
+            else:
+                return None
+        elif (al_eq(op, sym("bcond")) or
+            al_eq(op, sym("bcond-far")) or
+            al_eq(op, sym("cbz")) or
+            al_eq(op, sym("cbz-far")) or
+            al_eq(op, sym("cbnz")) or
+            al_eq(op, sym("cbnz-far")) or
+            al_eq(op, sym("tbz")) or
+            al_eq(op, sym("tbz-far")) or
+            al_eq(op, sym("tbnz")) or
+            al_eq(op, sym("tbnz-far"))):
+            tgt = (
+                nth(3, ins)
+                if (al_eq(op, sym("tbz")) or
+                    al_eq(op, sym("tbz-far")) or
+                    al_eq(op, sym("tbnz")) or
+                    al_eq(op, sym("tbnz-far")))
+                else nth(2, ins)
+            )
+            return xa_be_a64_tc_ovf_scan(r1, defs, map_put(ref_lbls, tgt, True), wr_cnt, bad_slot, has_ovf)
+        elif (al_eq(op, sym("ldr-x")) and al_equal(nth(2, ins), 28) and (nth(3, ins) >= 512)):
+            return xa_be_a64_tc_ovf_scan(r1, defs, ref_lbls, wr_cnt, bad_slot, True)
+        elif (al_equal(ins, [sym("stp-pre"), 29, 30, 31, -2]) or
+            al_equal(ins, [sym("mov-rr"), 29, 31]) or
+            al_equal(ins, [sym("mov-rr"), 31, 29]) or
+            al_equal(ins, [sym("ldp-post"), 29, 30, 31, 2]) or
+            al_equal(ins, [sym("cmp-sp"), 31, 16]) or
+            ((al_eq(op, sym("sub-i")) or al_eq(op, sym("sub-i12"))) and
+                al_equal(nth(1, ins), 31) and
+                al_equal(nth(2, ins), 31))):
+            return xa_be_a64_tc_ovf_scan(r1, defs, ref_lbls, wr_cnt, bad_slot, has_ovf)
+        elif ((al_eq(op, sym("stp-off")) or al_eq(op, sym("ldp-off"))) and
+            al_equal(nth(3, ins), 29) and
+            (nth(4, ins) < 0)):
+            d0 = al_wrap((nth(4, ins) * 8))
+            bs1 = map_put(map_put(bad_slot, d0, True), al_wrap((d0 + 8)), True)
+            return xa_be_a64_tc_ovf_scan(r1, defs, ref_lbls, wr_cnt, bs1, has_ovf)
+        elif (al_eq(op, sym("stur-x")) and al_equal(nth(2, ins), 29) and (nth(3, ins) < 0)):
+            disp = nth(3, ins)
+            if (al_equal(nth(1, ins), 29) or (not al_num_eq((disp & 7), 0))):
+                return None
+            else:
+                prev = wr_cnt.get(disp)
+                return xa_be_a64_tc_ovf_scan(r1, defs, ref_lbls, map_put(wr_cnt, disp, (1 if (prev is None) else al_wrap((prev + 1)))), bad_slot, has_ovf)
+        elif (al_eq(op, sym("ldur-x")) and al_equal(nth(2, ins), 29) and (nth(3, ins) < 0)):
+            if (al_equal(nth(1, ins), 29) or (not al_num_eq((nth(3, ins) & 7), 0))):
+                return None
+            else:
+                return xa_be_a64_tc_ovf_scan(r1, defs, ref_lbls, wr_cnt, bad_slot, has_ovf)
+        elif (al_eq(op, sym("sub-i")) and
+            al_equal(nth(2, ins), 29) and
+            (nth(3, ins) > 256) and
+            (nth(3, ins) <= 4095) and
+            al_num_eq((nth(3, ins) & 7), 0) and
+            (not al_equal(nth(1, ins), 29)) and
+            pairp(r1)):
+            areg = nth(1, ins)
+            disp = al_wrap((0 - nth(3, ins)))
+            nx = head(r1)
+            nop = head(nx)
+            if (al_eq(nop, sym("str-x")) and
+                al_equal(areg, 17) and
+                al_equal(nth(2, nx), 17) and
+                al_equal(nth(3, nx), 0) and
+                (not al_equal(nth(1, nx), 17)) and
+                (not al_equal(nth(1, nx), 29)) and
+                (not al_equal(nth(1, nx), 28))):
+                prev = wr_cnt.get(disp)
+                return xa_be_a64_tc_ovf_scan(tail(r1), defs, ref_lbls, map_put(wr_cnt, disp, (1 if (prev is None) else al_wrap((prev + 1)))), bad_slot, has_ovf)
+            elif (al_eq(nop, sym("ldr-x")) and
+                al_equal(nth(2, nx), areg) and
+                al_equal(nth(3, nx), 0) and
+                (al_equal(areg, 17) or al_equal(areg, nth(1, nx))) and
+                (not al_equal(nth(1, nx), 29)) and
+                (not al_equal(nth(1, nx), 28))):
+                return xa_be_a64_tc_ovf_scan(tail(r1), defs, ref_lbls, wr_cnt, bad_slot, has_ovf)
+            else:
+                return None
+        elif al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(ins)):
+            return None
+        else:
+            return xa_be_a64_tc_ovf_scan(r1, defs, ref_lbls, wr_cnt, bad_slot, has_ovf)
+
+# Walk the straight-line entry dominator prefix to map single-write `[x29+disp]` overflow spill slots to `[x28+off]`.
+# local
+def xa_be_a64_tc_ovf_find_slots(xs, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m):
+    if (xs is None):
+        return slot_m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_eq(op, sym("b")) or
+            al_eq(op, sym("b-far")) or
+            al_eq(op, sym("bl")) or
+            al_eq(op, sym("ret")) or
+            al_eq(op, sym("brk"))):
+            return slot_m
+        elif (al_eq(op, sym("lbl")) and (nth(1, ins) in ref_lbls)):
+            return slot_m
+        elif (al_eq(op, sym("ldr-x")) and al_equal(nth(2, ins), 28) and (nth(3, ins) >= 512)):
+            return xa_be_a64_tc_ovf_find_slots(r1, ref_lbls, wr_cnt, bad_slot, map_put(reg_m, nth(1, ins), nth(3, ins)), slot_m)
+        elif (al_eq(op, sym("ldur-x")) and al_equal(nth(2, ins), 29) and (nth(3, ins) in slot_m)):
+            return xa_be_a64_tc_ovf_find_slots(r1, ref_lbls, wr_cnt, bad_slot, map_put(reg_m, nth(1, ins), slot_m.get(nth(3, ins))), slot_m)
+        elif al_eq(op, sym("mov-rr")):
+            dst = nth(1, ins)
+            src = nth(2, ins)
+            rm1 = (map_put(reg_m, dst, reg_m.get(src)) if (src in reg_m) else map_del(reg_m, dst))
+            return xa_be_a64_tc_ovf_find_slots(r1, ref_lbls, wr_cnt, bad_slot, rm1, slot_m)
+        elif (al_eq(op, sym("stur-x")) and al_equal(nth(2, ins), 29) and (nth(3, ins) < 0)):
+            disp = nth(3, ins)
+            src = nth(1, ins)
+            sm1 = (
+                map_put(slot_m, disp, reg_m.get(src))
+                if ((not (disp in bad_slot)) and al_equal(wr_cnt.get(disp), 1) and (src in reg_m))
+                else slot_m
+            )
+            return xa_be_a64_tc_ovf_find_slots(r1, ref_lbls, wr_cnt, bad_slot, reg_m, sm1)
+        elif (al_eq(op, sym("sub-i")) and
+            al_equal(nth(1, ins), 17) and
+            al_equal(nth(2, ins), 29) and
+            (nth(3, ins) > 256) and
+            pairp(r1) and
+            al_eq(head(head(r1)), sym("str-x")) and
+            al_equal(nth(2, head(r1)), 17) and
+            al_equal(nth(3, head(r1)), 0)):
+            disp = al_wrap((0 - nth(3, ins)))
+            src = nth(1, head(r1))
+            sm1 = (
+                map_put(slot_m, disp, reg_m.get(src))
+                if ((not (disp in bad_slot)) and al_equal(wr_cnt.get(disp), 1) and (src in reg_m))
+                else slot_m
+            )
+            return xa_be_a64_tc_ovf_find_slots(tail(r1), ref_lbls, wr_cnt, bad_slot, map_del(reg_m, 17), sm1)
+        else:
+            ud = xa_be_a64_peep_live_ud(ins, 469766143, 469762049, None)
+            d = (ud >> 29)
+            if al_num_eq(d, 0):
+                return xa_be_a64_tc_ovf_find_slots(r1, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m)
+            else:
+                rm1 = (
+                    map_del(reg_m, nth(1, ins))
+                    if ((nth(1, ins) >= 0) and
+                        (nth(1, ins) <= 30) and
+                        al_num_eq(d, al_wrap((1 << (nth(1, ins) & 63)))))
+                    else {}
+                )
+                return xa_be_a64_tc_ovf_find_slots(r1, ref_lbls, wr_cnt, bad_slot, rm1, slot_m)
+
+# True when scratch `x16` is overwritten or dead before any read in `xs` (straight-line check).
+# local
+def xa_be_a64_x16_dead_at_p(xs):
+    if (xs is None):
+        return True
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_eq(op, sym("ret")) or
+            al_eq(op, sym("brk")) or
+            al_eq(op, sym("b")) or
+            al_eq(op, sym("b-far"))):
+            return True
+        elif (al_eq(op, sym("ldr-x")) and al_equal(nth(1, ins), 16) and (not al_equal(nth(2, ins), 16))):
+            return True
+        elif (al_eq(op, sym("str-x")) and al_equal(nth(1, ins), 31) and al_equal(nth(2, ins), 28)):
+            return xa_be_a64_x16_dead_at_p(tail(xs))
+        elif (al_eq(op, sym("lbl")) or
+            al_eq(op, sym("bcond")) or
+            al_eq(op, sym("bcond-far")) or
+            al_eq(op, sym("cbz")) or
+            al_eq(op, sym("cbz-far")) or
+            al_eq(op, sym("cbnz")) or
+            al_eq(op, sym("cbnz-far")) or
+            al_eq(op, sym("tbz")) or
+            al_eq(op, sym("tbz-far")) or
+            al_eq(op, sym("tbnz")) or
+            al_eq(op, sym("tbnz-far")) or
+            al_eq(op, sym("bl"))):
+            return None
+        else:
+            ud = xa_be_a64_peep_live_ud(ins, 469766143, 469762049, None)
+            u = (ud & 536870911)
+            d = (ud >> 29)
+            if (not al_num_eq((u & 65536), 0)):
+                return None
+            elif (not al_num_eq((d & 65536), 0)):
+                return True
+            else:
+                return xa_be_a64_x16_dead_at_p(tail(xs))
+
+# Drop single-write `[x28+512..] -> [x29+disp]` entry copies and rewrite every `[x29+disp]` read directly to `ldr-x rd, [x28, #off]`.
+# local
+def xa_be_a64_tc_ovf_rewrite(xs, slot_m, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_eq(op, sym("ldr-x")) and
+            al_equal(nth(1, ins), 16) and
+            al_equal(nth(2, ins), 28) and
+            (nth(3, ins) >= 512) and
+            pairp(r1) and
+            al_truthy((
+                lambda n1:
+                    (
+                        al_eq(head(n1), sym("stur-x")) and
+                        (al_equal(nth(1, n1), 16) and (al_equal(nth(2, n1), 29) and al_bool((nth(3, n1) in slot_m))))
+                    )
+            )(head(r1))) and
+            al_truthy(xa_be_a64_x16_dead_at_p(tail(r1)))):
+            return xa_be_a64_tc_ovf_rewrite(tail(r1), slot_m, acc)
+        elif (al_eq(op, sym("ldr-x")) and
+            al_equal(nth(1, ins), 16) and
+            al_equal(nth(2, ins), 28) and
+            (nth(3, ins) >= 512) and
+            pairp(r1) and
+            pairp(tail(r1)) and
+            al_truthy((
+                lambda n1, n2:
+                    (
+                        al_eq(head(n1), sym("sub-i")) and
+                        (
+                            al_equal(nth(1, n1), 17) and
+                            (
+                                al_equal(nth(2, n1), 29) and
+                                (
+                                    al_bool((al_wrap((0 - nth(3, n1))) in slot_m)) and
+                                    (
+                                        al_eq(head(n2), sym("str-x")) and
+                                        (al_equal(nth(1, n2), 16) and (al_equal(nth(2, n2), 17) and al_equal(nth(3, n2), 0)))
+                                    )
+                                )
+                            )
+                        )
+                    )
+            )(head(r1), head(tail(r1)))) and
+            al_truthy(xa_be_a64_x16_dead_at_p(tail(tail(r1))))):
+            return xa_be_a64_tc_ovf_rewrite(tail(tail(r1)), slot_m, acc)
+        elif (al_eq(op, sym("stur-x")) and al_equal(nth(2, ins), 29) and (nth(3, ins) in slot_m)):
+            return xa_be_a64_tc_ovf_rewrite(r1, slot_m, acc)
+        elif (al_eq(op, sym("sub-i")) and
+            al_equal(nth(1, ins), 17) and
+            al_equal(nth(2, ins), 29) and
+            (al_wrap((0 - nth(3, ins))) in slot_m) and
+            pairp(r1) and
+            al_eq(head(head(r1)), sym("str-x")) and
+            al_equal(nth(2, head(r1)), 17) and
+            al_equal(nth(3, head(r1)), 0)):
+            return xa_be_a64_tc_ovf_rewrite(tail(r1), slot_m, acc)
+        elif (al_eq(op, sym("ldur-x")) and al_equal(nth(2, ins), 29) and (nth(3, ins) in slot_m)):
+            return xa_be_a64_tc_ovf_rewrite(r1, slot_m, cons([sym("ldr-x"), nth(1, ins), 28, slot_m.get(nth(3, ins))], acc))
+        elif (al_eq(op, sym("sub-i")) and
+            al_equal(nth(2, ins), 29) and
+            (al_wrap((0 - nth(3, ins))) in slot_m) and
+            pairp(r1) and
+            al_eq(head(head(r1)), sym("ldr-x")) and
+            al_equal(nth(2, head(r1)), nth(1, ins)) and
+            al_equal(nth(3, head(r1)), 0)):
+            return xa_be_a64_tc_ovf_rewrite(tail(r1), slot_m, cons([sym("ldr-x"), nth(1, head(r1)), 28, slot_m.get(al_wrap((0 - nth(3, ins))))], acc))
+        else:
+            return xa_be_a64_tc_ovf_rewrite(r1, slot_m, cons(ins, acc))
+
+# Eliminate eager `[x28+512..] -> [x29-k]` prologue copies in acyclic call-free uncounted AArch64 leaves.
+def xa_be_a64_tc_ovf_leaf_fwd(ir):
+    if (ir is None):
+        return ir
+    else:
+        sc = xa_be_a64_tc_ovf_scan(ir, {}, {}, {}, {}, None)
+        if (sc is None):
+            return ir
+        else:
+            defs = nth(0, sc)
+            succs_m = xa_be_a64_tc_ovf_cfg_build(ir, None, defs, {})
+            if (not al_truthy(xa_be_x64_tc_ovf_acyclic_p(map_keys(defs), {}, succs_m))):
+                return ir
+            else:
+                slot_m = xa_be_a64_tc_ovf_find_slots(ir, nth(1, sc), nth(2, sc), nth(3, sc), {}, {})
+                if al_num_eq(al_len(slot_m), 0):
+                    return ir
+                else:
+                    return xa_be_a64_tc_ovf_rewrite(ir, slot_m, None)
+
+# True when AArch64 IR `xs` has no `[x28+224]` loads or non-xzr stores, so `sv-nomv` stripping is 100% safe.
+# local
+def xa_be_a64_sv_nomv_safe_p(xs):
+    if (xs is None):
+        return True
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if ((al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldur-x"))) and
+            al_equal(nth(2, ins), 28) and
+            al_equal(nth(3, ins), 224)):
+            return None
+        elif ((al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) and
+            al_equal(nth(2, ins), 28) and
+            al_equal(nth(3, ins), 224) and
+            (not al_equal(nth(1, ins), 31))):
+            return None
+        else:
+            return xa_be_a64_sv_nomv_safe_p(tail(xs))
+
+# Drop `(str-x 31 28 224)` clears from a verified `"sv-nomv"` AArch64 function.
+# local
+def xa_be_a64_sv_nomv_drop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif al_equal(head(xs), [sym("str-x"), 31, 28, 224]):
+        return xa_be_a64_sv_nomv_drop(tail(xs), acc)
+    else:
+        return xa_be_a64_sv_nomv_drop(tail(xs), cons(head(xs), acc))
+
+# Fail-closed elision of `(str-x 31 28 224)` on AArch64 functions tagged `"sv-nomv"` or `"sv-nomv-a64"`.
+def xa_be_a64_strip_sv_nomv(ir, air_fn):
+    attrs = xa_air_fn_attrs(air_fn)
+    if (pairp(ir) and
+        (al_truthy(xa_air_v_has_attr_p(attrs, "sv-nomv")) or
+            al_truthy(xa_air_v_has_attr_p(attrs, "sv-nomv-a64"))) and
+        al_truthy(xa_be_a64_sv_nomv_safe_p(ir))):
+        return xa_be_a64_sv_nomv_drop(ir, None)
+    else:
+        return ir
+
+# True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, or `sv-nomv-a64`), so it must not enter `sv-m`.
+def xa_air_fn_no_sv_clear_p(fn):
+    attrs = xa_air_fn_attrs(fn)
+    return al_or(
+        xa_air_int_fn_raw_mv_p(fn),
+        lambda: al_or(xa_air_v_has_attr_p(attrs, "sv-nomv"), lambda: xa_air_v_has_attr_p(attrs, "sv-nomv-a64"))
+    )
+
+# True when x86-64 IR `xs` has no `gs:[224]` reads/writes, `h.catch.enter`, or raw TC-base loads.
+# local
+def xa_be_x64_sv_nomv_safe_p(xs):
+    if (xs is None):
+        return True
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 70) and (al_num_eq(nth(2, ins), 224) or al_num_eq(nth(2, ins), 0))):
+            return None
+        elif (al_num_eq(op, 71) and (al_num_eq(nth(1, ins), 224) or al_num_eq(nth(1, ins), 208))):
+            return None
+        else:
+            return xa_be_x64_sv_nomv_safe_p(tail(xs))
+
+# Drop `(150 224 0)` clears from a verified `"sv-nomv"` x86-64 function.
+# local
+def xa_be_x64_sv_nomv_drop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif al_equal(head(xs), [150, 224, 0]):
+        return xa_be_x64_sv_nomv_drop(tail(xs), acc)
+    else:
+        return xa_be_x64_sv_nomv_drop(tail(xs), cons(head(xs), acc))
+
+# Fail-closed elision of `(150 224 0)` on x86-64 functions tagged `"sv-nomv"`.
+def xa_be_x64_strip_sv_nomv(ir, air_fn):
+    if (pairp(ir) and
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "sv-nomv")) and
+        al_truthy(xa_be_x64_sv_nomv_safe_p(ir))):
+        return xa_be_x64_sv_nomv_drop(ir, None)
+    else:
+        return ir
+
+# Mark every `'imm-sym` operand inside `ops` (recursing into `blk-ref`/`sw-arm`) as escaped in `bad-m`.
+# local
+def xa_air_ipa_svnm_esc_ops(ops, bad_m):
+    if (ops is None):
+        return bad_m
+    else:
+        op = head(ops)
+        tag = (head(op) if pairp(op) else None)
+        if al_eq(tag, sym("imm-sym")):
+            return xa_air_ipa_svnm_esc_ops(tail(ops), map_put(bad_m, str(nth(1, op)), True))
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_air_ipa_svnm_esc_ops(xa_append_fast(nth(2, op), tail(ops)), bad_m)
+        elif al_eq(tag, sym("sw-arm")):
+            return xa_air_ipa_svnm_esc_ops(cons(nth(2, op), tail(ops)), bad_m)
+        else:
+            return xa_air_ipa_svnm_esc_ops(tail(ops), bad_m)
+
+# True when `blks[i..n)` contains zero `h.catch.enter` ops and only single-value `ret` / direct `tailcall` exits.
+# local
+def xa_air_ipa_svnm_body_ok_p(blks, i: int, n: int):
+    if (i >= n):
+        return True
+    else:
+        blk = al_vec_ref(blks, i)
+        insts = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        if (not al_truthy(xa_air_ipa_svnm_insts_ok_p(insts, 0, al_len(insts)))):
+            return None
+        else:
+            top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+            if (al_equal(top, "tailcall.clo") or al_equal(top, "tailcall.rt") or al_equal(top, "h.catch-ret")):
+                return None
+            elif (al_equal(top, "ret") and (xa_list_len(xa_air_term_args(tm)) > 1)):
+                return None
+            else:
+                return xa_air_ipa_svnm_body_ok_p(blks, al_wrap((i + 1)), n)
+
+# True when `insts[i..n)` contains no `h.catch.enter` instruction.
+# local
+def xa_air_ipa_svnm_insts_ok_p(insts, i: int, n: int):
+    if (i >= n):
+        return True
+    elif al_equal(str(xa_air_inst_op(al_vec_ref(insts, i))), "h.catch.enter"):
+        return None
+    else:
+        return xa_air_ipa_svnm_insts_ok_p(insts, al_wrap((i + 1)), n)
+
+# True when `fn` is a strictly module-private single-value candidate for `"sv-nomv"` elision.
+# local
+def xa_air_ipa_svnm_cand_p(fn):
+    attrs = xa_air_fn_attrs(fn)
+    blks = xa_air_fn_blocks(fn)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                xa_air_ipa_svnm_body_ok_p(blks, 0, al_len(blks))
+                                                if (xa_list_len(xa_air_fn_rets(fn)) <= 1)
+                                                else None
+                                            )
+                                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "sv-nomv-a64")))
+                                            else None
+                                        )
+                                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "sv-nomv")))
+                                        else None
+                                    )
+                                    if (not al_truthy(xa_air_v_has_attr_p(attrs, "noguard")))
+                                    else None
+                                )
+                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "isr")))
+                                else None
+                            )
+                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "var-results")))
+                            else None
+                        )
+                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "raw-mv")))
+                        else None
+                    )
+                    if (not al_truthy(xa_air_v_has_attr_p(attrs, "no-tc")))
+                    else None
+                )
+                if (not al_truthy(xa_air_v_has_attr_p(attrs, "ffi-export")))
+                else None
+            )
+            if (not al_truthy(xa_air_v_has_attr_p(attrs, "entry")))
+            else None
+        )
+        if al_truthy(al_or(
+            xa_air_v_has_attr_p(attrs, "mod-local"),
+            lambda: al_bool((not (xa_air_v_get_attr(attrs, "ipa-owner") is None)))
+        ))
+        else None
+    )
+
+# Scan instructions of one block for direct calls, MV call sites, and non-callee symbol escapes.
+# local
+def xa_air_ipa_svnm_scan_insts(insts, i: int, n: int, cnm, bad_m, all_c):
+    if (i >= n):
+        return cons(bad_m, all_c)
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        attrs = xa_air_inst_attrs(ins)
+        if ((al_equal(op, "call") or al_equal(op, "call.u")) and
+            pairp(args) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
+            tgt = str(xa_air_v_op_arg1(head(args)))
+            mv_p = (
+                True
+                if (xa_list_len(xa_air_inst_dsts(ins)) > 1)
+                else al_or(xa_air_v_has_attr_p(attrs, "ret-guard"), lambda: xa_air_v_has_attr_p(attrs, "abi"))
+            )
+            bm1 = xa_air_ipa_svnm_esc_ops(tail(args), (map_put(bad_m, tgt, True) if al_truthy(mv_p) else bad_m))
+            ac1 = map_put(all_c, tgt, cons(cnm, all_c.get(tgt)))
+            return xa_air_ipa_svnm_scan_insts(insts, al_wrap((i + 1)), n, cnm, bm1, ac1)
+        else:
+            return xa_air_ipa_svnm_scan_insts(insts, al_wrap((i + 1)), n, cnm, xa_air_ipa_svnm_esc_ops(args, bad_m), all_c)
+
+# Scan all blocks of `caller` recording escapes/MV sites in `bad-m`, all callers in `all-c`, and tail-callers in `tc-c`.
+# local
+def xa_air_ipa_svnm_scan_blks(blks, i: int, n: int, cnm, bad_m, all_c, tc_c):
+    if (i >= n):
+        return [bad_m, all_c, tc_c]
+    else:
+        blk = al_vec_ref(blks, i)
+        insts = xa_air_blk_insts(blk)
+        ir = xa_air_ipa_svnm_scan_insts(insts, 0, al_len(insts), cnm, bad_m, all_c)
+        bm1 = head(ir)
+        ac1 = tail(ir)
+        tm = xa_air_blk_term(blk)
+        if (tm is None):
+            return xa_air_ipa_svnm_scan_blks(blks, al_wrap((i + 1)), n, cnm, bm1, ac1, tc_c)
+        else:
+            top = str(xa_air_term_op(tm))
+            targs = xa_air_term_args(tm)
+            tattrs = xa_air_term_attrs(tm)
+            if ((al_equal(top, "tailcall") or al_equal(top, "tailcall.u")) and
+                pairp(targs) and
+                al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))):
+                tgt = str(xa_air_v_op_arg1(head(targs)))
+                bad_tc = al_or(xa_air_v_has_attr_p(tattrs, "ret-guard"), lambda: xa_air_v_has_attr_p(tattrs, "abi"))
+                bm2 = xa_air_ipa_svnm_esc_ops(tail(targs), (map_put(bm1, tgt, True) if al_truthy(bad_tc) else bm1))
+                ac2 = map_put(ac1, tgt, cons(cnm, ac1.get(tgt)))
+                tc2 = map_put(tc_c, tgt, cons(cnm, tc_c.get(tgt)))
+                return xa_air_ipa_svnm_scan_blks(blks, al_wrap((i + 1)), n, cnm, bm2, ac2, tc2)
+            else:
+                return xa_air_ipa_svnm_scan_blks(blks, al_wrap((i + 1)), n, cnm, xa_air_ipa_svnm_esc_ops(targs, bm1), ac1, tc_c)
+
+# Scan all module functions to collect `(bad-m all-c tc-c)` for `"sv-nomv"` analysis.
+# local
+def xa_air_ipa_svnm_scan_fns(fns, bad_m, all_c, tc_c):
+    if (fns is None):
+        return [bad_m, all_c, tc_c]
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        r = xa_air_ipa_svnm_scan_blks(blks, 0, al_len(blks), xa_air_fn_name(fn), bad_m, all_c, tc_c)
+        return xa_air_ipa_svnm_scan_fns(tail(fns), nth(0, r), nth(1, r), nth(2, r))
+
+# True when every caller name in `cs` is present in `ok-m`.
+# local
+def xa_air_ipa_svnm_all_in_p(cs, ok_m):
+    if (cs is None):
+        return True
+    elif (not (head(cs) in ok_m)):
+        return None
+    else:
+        return xa_air_ipa_svnm_all_in_p(tail(cs), ok_m)
+
+# One greatest-fixpoint pruning sweep over candidate names `ks` (`x64-p` enforces caller closure for non-IPA fns).
+# local
+def xa_air_ipa_svnm_prune_pass(ks, ok_m, ipa_m, all_c, tc_c, x64_p, keep, chg):
+    if (ks is None):
+        return [ok_m, keep, chg]
+    else:
+        nm = head(ks)
+        if (al_truthy(xa_air_ipa_svnm_all_in_p(tc_c.get(nm), ok_m)) and
+            ((not al_truthy(x64_p)) or
+                (nm in ipa_m) or
+                al_truthy(xa_air_ipa_svnm_all_in_p(all_c.get(nm), ok_m)))):
+            return xa_air_ipa_svnm_prune_pass(tail(ks), ok_m, ipa_m, all_c, tc_c, x64_p, cons(nm, keep), chg)
+        else:
+            return xa_air_ipa_svnm_prune_pass(tail(ks), map_del(ok_m, nm), ipa_m, all_c, tc_c, x64_p, keep, True)
+
+# Iterate greatest-fixpoint pruning until `ok-m` stabilizes.
+# local
+def xa_air_ipa_svnm_fixpoint(ks, ok_m, ipa_m, all_c, tc_c, x64_p):
+    r = xa_air_ipa_svnm_prune_pass(ks, ok_m, ipa_m, all_c, tc_c, x64_p, None, None)
+    if al_truthy(nth(2, r)):
+        return xa_air_ipa_svnm_fixpoint(nth(1, r), nth(0, r), ipa_m, all_c, tc_c, x64_p)
+    else:
+        return nth(0, r)
+
+# Seed initial `(ok-m ipa-m ks)` from candidate functions not in `bad-m`.
+# local
+def xa_air_ipa_svnm_seed(fns, bad_m, ok_m, ipa_m, ks):
+    if (fns is None):
+        return [ok_m, ipa_m, ks]
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        if ((not (nm in bad_m)) and al_truthy(xa_air_ipa_svnm_cand_p(fn))):
+            is_ipa = al_bool((not (xa_air_v_get_attr(xa_air_fn_attrs(fn), "ipa-owner") is None)))
+            return xa_air_ipa_svnm_seed(tail(fns), bad_m, map_put(ok_m, nm, True), (map_put(ipa_m, nm, True) if al_truthy(is_ipa) else ipa_m), cons(nm, ks))
+        else:
+            return xa_air_ipa_svnm_seed(tail(fns), bad_m, ok_m, ipa_m, ks)
+
+# Attach `"sv-nomv"` (both backends) or `"sv-nomv-a64"` (AArch64 only) to functions surviving in `ok-m` / `a64-m`.
+# local
+def xa_air_ipa_svnm_apply(fns, ok_m, a64_m, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        tag = ("sv-nomv" if (nm in ok_m) else ("sv-nomv-a64" if (nm in a64_m) else None))
+        if (not (tag is None)):
+            return xa_air_ipa_svnm_apply(tail(fns), ok_m, a64_m, cons(
+                xa_air_mk_fn(
+                    nm,
+                    xa_air_fn_params(fn),
+                    xa_air_fn_rets(fn),
+                    xa_air_fn_effects(fn),
+                    xa_air_fn_caps(fn),
+                    xa_air_fn_blocks(fn),
+                    xa_air_fn_valtbl(fn),
+                    xa_air_fn_valord(fn),
+                    xa_air_fn_blkidx(fn),
+                    cons(tag, xa_air_fn_attrs(fn))
+                ),
+                acc
+            ))
+        else:
+            return xa_air_ipa_svnm_apply(tail(fns), ok_m, a64_m, cons(fn, acc))
+
+# Whole-program conservative `"sv-nomv"` tagging: marks module-private non-escaping single-value functions
+# provably never observed by any multi-value call site so backends may elide return `mv_count = 0` clears.
+def xa_air_ipa_mark_sv_nomv(funcs):
+    sc = xa_air_ipa_svnm_scan_fns(funcs, {}, {}, {})
+    sd = xa_air_ipa_svnm_seed(funcs, nth(0, sc), {}, {}, None)
+    if (nth(2, sd) is None):
+        return funcs
+    else:
+        ok_m = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), True)
+        a64_m = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), None)
+        if (al_num_eq(al_len(ok_m), 0) and al_num_eq(al_len(a64_m), 0)):
+            return funcs
+        else:
+            return xa_air_ipa_svnm_apply(funcs, ok_m, a64_m, None)
+
 # Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
 # remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
 # and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
 # When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
-def xa_be_a64_remap_callee_saved_ex(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, raw_mv_p):
-    if ((ir is None) or
+def xa_be_a64_remap_callee_saved_ex(ir0, fr, clo_self_vids, has_fp_get_p, call_use_m, raw_mv_p):
+    if ((ir0 is None) or
         al_truthy(xa_be_a64_fr_frameless_p(fr)) or
         (not (xa_be_a64_fr_prof_fid(fr) is None)) or
         al_truthy(xa_be_a64_fr_has_simd(fr)) or
         (xa_be_a64_fr_alloca_base(fr) < 0) or
         al_truthy(has_fp_get_p)):
-        return ir
+        return ir0
     else:
         counted_p = xa_be_a64_fr_counted_p(fr)
+        ir = (ir0 if al_truthy(counted_p) else xa_be_a64_tc_ovf_leaf_fwd(ir0))
         cands = (
             xa_be_a64_fr_saved_rawsave(fr)
             if al_truthy(counted_p)
             else xa_append_fast(xa_be_a64_fr_saved_raw_offs(fr), xa_be_a64_fr_saved_rawsave(fr))
         )
         if (cands is None):
-            return ir
+            if ((not al_truthy(counted_p)) and
+                (xa_be_a64_fr_saved_fpsave(fr) is None) and
+                al_truthy(xa_be_a64_rcs_can_strip_frame_p(ir, None))):
+                return xa_be_a64_rcs_strip_frame(ir, None, None)
+            else:
+                return ir
         else:
             sb = xa_be_a64_rcs_build_saved(cands, None, {}, 0)
             cs_list = nth(0, sb)

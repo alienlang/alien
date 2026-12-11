@@ -2786,8 +2786,8 @@ func xaBeA64SplitCallArgs(_ args: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?
     }
 }
 
-/// Store each overflow call argument (>8 GPR / >8 FPR) into `[x28 + 512 + 8*eidx]`, preserving saved `t0`.
-func xaBeA64StoreExtraCallArgsLoop(_ extras: Any?, _ t0: Any?, _ tmp0: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
+/// Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
+func xaBeA64StoreExtraCallArgsLoop(_ extras: Any?, _ lastC: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
     if extras == nil {
         return st
     } else {
@@ -2797,22 +2797,73 @@ func xaBeA64StoreExtraCallArgsLoop(_ extras: Any?, _ t0: Any?, _ tmp0: Any?, _ l
         let _chk = (xaBeA64ExtraArgSlotOkP(eidx, rk) != nil ? nil : fatalError("A64 call extra-args overflow at slot " + String(eidx)))
         let op = nth(2, it)
         let off = 512 + (8 * eidx)
-        let st1 = ({
-            if rk == "simd" {
+        let tag = xaAirVOpTag(op)
+        if (rk == "simd" || rk == "fp") {
+            let wk = (rk == "simd" ? "q" : "d")
+            let xl = (tag == "var" ? xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) : nil)
+            let fid = ((pairp(xl) && xl.0 == "fpr") ? xl.1 : -1)
+            let st1 = ({
+                if fid >= 0 {
+                    return xaBeA64EmitStoreOff(wk, fid, 28, off, 17, st)
+                } else {
+                    let __th_1 = st
+                    let __th_2 = xaBeA64LoadOpFpr(op, 30, locMap, vmap, fr, dataMap, __th_1)
+                    return xaBeA64EmitStoreOff(wk, 30, 28, off, 17, __th_2)
+                }
+            }())
+            return xaBeA64StoreExtraCallArgsLoop(
+                extras.1,
+                (fid >= 0 ? lastC : nil),
+                locMap,
+                vmap,
+                fr,
+                dataMap,
+                st1
+            )
+        } else if (tag == "imm-i" && xaAirVOpArg1(op) == 0) {
+            return xaBeA64StoreExtraCallArgsLoop(
+                extras.1,
+                lastC,
+                locMap,
+                vmap,
+                fr,
+                dataMap,
+                xaBeA64EmitStoreOff("x", 31, 28, off, 17, st)
+            )
+        } else if tag == "imm-i" {
+            let iv = xaAirVOpArg1(op)
+            let __th_1 = (lastC == iv ? st : xaBeA64LoadConstReg(op, 16, nil, dataMap, st))
+            let __th_2 = xaBeA64EmitStoreOff("x", 16, 28, off, 17, __th_1)
+            return xaBeA64StoreExtraCallArgsLoop(extras.1, iv, locMap, vmap, fr, dataMap, __th_2)
+        } else if tag == "var" {
+            let xl = xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr)
+            let gid = ((pairp(xl) && xl.0 == "gpr" && !(xl.1 == 16) && !(xl.1 == 17)) ? xl.1 : -1)
+            let st1 = ({
+                if gid >= 0 {
+                    return xaBeA64EmitStoreOff("x", gid, 28, off, 17, st)
+                } else {
+                    let __th_1 = st
+                    let __th_2 = xaBeA64LoadGpr(xl, 16, __th_1)
+                    return xaBeA64EmitStoreOff("x", 16, 28, off, 17, __th_2)
+                }
+            }())
+            return xaBeA64StoreExtraCallArgsLoop(
+                extras.1,
+                (gid >= 0 ? lastC : nil),
+                locMap,
+                vmap,
+                fr,
+                dataMap,
+                st1
+            )
+        } else {
+            let st1 = ({
                 let __th_1 = st
-                let __th_2 = xaBeA64LoadOpFpr(op, 30, locMap, vmap, fr, dataMap, __th_1)
-                return xaBeA64EmitStoreOff("q", 30, 28, off, 17, __th_2)
-            } else if rk == "fp" {
-                let __th_1 = st
-                let __th_2 = xaBeA64LoadOpFpr(op, 30, locMap, vmap, fr, dataMap, __th_1)
-                return xaBeA64EmitStoreOff("d", 30, 28, off, 17, __th_2)
-            } else {
-                let inT0P = (xaAirVOpTag(op) == "var" && xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) == ("gpr", t0))
-                let st0 = (inT0P != nil ? xaBeA64EmitLoadOff("x", t0, 29, tmp0, 17, st) : xaBeA64LoadOpGpr(op, t0, locMap, vmap, fr, nil, dataMap, st))
-                return xaBeA64EmitStoreOff("x", t0, 28, off, 17, st0)
-            }
-        }())
-        return xaBeA64StoreExtraCallArgsLoop(extras.1, t0, tmp0, locMap, vmap, fr, dataMap, st1)
+                let __th_2 = xaBeA64LoadOpGpr(op, 16, locMap, vmap, fr, nil, dataMap, __th_1)
+                return xaBeA64EmitStoreOff("x", 16, 28, off, 17, __th_2)
+            }())
+            return xaBeA64StoreExtraCallArgsLoop(extras.1, nil, locMap, vmap, fr, dataMap, st1)
+        }
     }
 }
 
@@ -2821,14 +2872,10 @@ func xaBeA64StoreExtraCallArgs(_ extras: Any?, _ nQwords: Any?, _ locMap: Any?, 
     if extras == nil {
         return st
     } else {
-        let t0 = xaBeA64PickGprTemp(nil)
-        let tmp0 = xaBeA64FrTmp0(fr)
         let __th_1 = st
-        let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp0, 17, __th_1)
-        let __th_3 = xaBeA64StoreExtraCallArgsLoop(extras, t0, tmp0, locMap, vmap, fr, dataMap, __th_2)
-        let __th_4 = xaBeA64EmitLoadOff("x", t0, 29, tmp0, 17, __th_3)
-        let __th_5 = xaBeA64EmitImm64(16, nQwords, __th_4)
-        return xaBeA64Emit(["str-x", 16, 28, 200], __th_5)
+        let __th_2 = xaBeA64StoreExtraCallArgsLoop(extras, nil, locMap, vmap, fr, dataMap, __th_1)
+        let __th_3 = xaBeA64EmitImm64(16, nQwords, __th_2)
+        return xaBeA64Emit(["str-x", 16, 28, 200], __th_3)
     }
 }
 

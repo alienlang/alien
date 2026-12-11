@@ -3144,8 +3144,8 @@ fun xaBeA64SplitCallArgs(args: Any?, gidx: Any?, fidx: Any?, eidx: Any?, vmap: A
     }
 }
 
-// Store each overflow call argument (>8 GPR / >8 FPR) into `[x28 + 512 + 8*eidx]`, preserving saved `t0`.
-fun xaBeA64StoreExtraCallArgsLoop(extras: Any?, t0: Any?, tmp0: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
+// Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
+fun xaBeA64StoreExtraCallArgsLoop(extras: Any?, lastC: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
     if (extras == null) {
         return st
     } else {
@@ -3155,27 +3155,79 @@ fun xaBeA64StoreExtraCallArgsLoop(extras: Any?, t0: Any?, tmp0: Any?, locMap: An
         val _chk = if (xaBeA64ExtraArgSlotOkP(eidx, rk) != null) null else error("A64 call extra-args overflow at slot " + eidx.toString())
         val op = nth(2L, it)
         val off = 512L + (8L * eidx)
-        val st1 = run {
-            when {
-                rk == "simd" -> {
+        val tag = xaAirVOpTag(op)
+        when {
+            (rk == "simd" || rk == "fp") -> {
+                val wk = if (rk == "simd") "q" else "d"
+                val xl = if (tag == "var") xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) else null
+                val fid = if (pairp(xl) && xl.first == "fpr") xl.second else -1L
+                val st1 = run {
+                    if (fid >= 0L) {
+                        xaBeA64EmitStoreOff(wk, fid, 28L, off, 17L, st)
+                    } else {
+                        val __th_1 = st
+                        val __th_2 = xaBeA64LoadOpFpr(op, 30L, locMap, vmap, fr, dataMap, __th_1)
+                        xaBeA64EmitStoreOff(wk, 30L, 28L, off, 17L, __th_2)
+                    }
+                }
+                return xaBeA64StoreExtraCallArgsLoop(
+                    extras.second,
+                    if (fid >= 0L) lastC else null,
+                    locMap,
+                    vmap,
+                    fr,
+                    dataMap,
+                    st1
+                )
+            }
+            (tag == "imm-i" && xaAirVOpArg1(op) == 0L) -> {
+                return xaBeA64StoreExtraCallArgsLoop(
+                    extras.second,
+                    lastC,
+                    locMap,
+                    vmap,
+                    fr,
+                    dataMap,
+                    xaBeA64EmitStoreOff("x", 31L, 28L, off, 17L, st)
+                )
+            }
+            tag == "imm-i" -> {
+                val iv = xaAirVOpArg1(op)
+                val __th_1 = if (lastC == iv) st else xaBeA64LoadConstReg(op, 16L, null, dataMap, st)
+                val __th_2 = xaBeA64EmitStoreOff("x", 16L, 28L, off, 17L, __th_1)
+                return xaBeA64StoreExtraCallArgsLoop(extras.second, iv, locMap, vmap, fr, dataMap, __th_2)
+            }
+            tag == "var" -> {
+                val xl = xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr)
+                val gid = if (pairp(xl) && xl.first == "gpr" && !(xl.second == 16L) && !(xl.second == 17L)) xl.second else -1L
+                val st1 = run {
+                    if (gid >= 0L) {
+                        xaBeA64EmitStoreOff("x", gid, 28L, off, 17L, st)
+                    } else {
+                        val __th_1 = st
+                        val __th_2 = xaBeA64LoadGpr(xl, 16L, __th_1)
+                        xaBeA64EmitStoreOff("x", 16L, 28L, off, 17L, __th_2)
+                    }
+                }
+                return xaBeA64StoreExtraCallArgsLoop(
+                    extras.second,
+                    if (gid >= 0L) lastC else null,
+                    locMap,
+                    vmap,
+                    fr,
+                    dataMap,
+                    st1
+                )
+            }
+            else -> {
+                val st1 = run {
                     val __th_1 = st
-                    val __th_2 = xaBeA64LoadOpFpr(op, 30L, locMap, vmap, fr, dataMap, __th_1)
-                    xaBeA64EmitStoreOff("q", 30L, 28L, off, 17L, __th_2)
+                    val __th_2 = xaBeA64LoadOpGpr(op, 16L, locMap, vmap, fr, null, dataMap, __th_1)
+                    xaBeA64EmitStoreOff("x", 16L, 28L, off, 17L, __th_2)
                 }
-                rk == "fp" -> {
-                    val __th_1 = st
-                    val __th_2 = xaBeA64LoadOpFpr(op, 30L, locMap, vmap, fr, dataMap, __th_1)
-                    xaBeA64EmitStoreOff("d", 30L, 28L, off, 17L, __th_2)
-                }
-                else -> {
-                    val inT0P = (xaAirVOpTag(op) == "var" &&
-                        xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) == Pair("gpr", t0))
-                    val st0 = if (inT0P != null) xaBeA64EmitLoadOff("x", t0, 29L, tmp0, 17L, st) else xaBeA64LoadOpGpr(op, t0, locMap, vmap, fr, null, dataMap, st)
-                    xaBeA64EmitStoreOff("x", t0, 28L, off, 17L, st0)
-                }
+                return xaBeA64StoreExtraCallArgsLoop(extras.second, null, locMap, vmap, fr, dataMap, st1)
             }
         }
-        return xaBeA64StoreExtraCallArgsLoop(extras.second, t0, tmp0, locMap, vmap, fr, dataMap, st1)
     }
 }
 
@@ -3184,14 +3236,10 @@ fun xaBeA64StoreExtraCallArgs(extras: Any?, nQwords: Any?, locMap: Any?, vmap: A
     if (extras == null) {
         return st
     } else {
-        val t0 = xaBeA64PickGprTemp(null)
-        val tmp0 = xaBeA64FrTmp0(fr)
         val __th_1 = st
-        val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp0, 17L, __th_1)
-        val __th_3 = xaBeA64StoreExtraCallArgsLoop(extras, t0, tmp0, locMap, vmap, fr, dataMap, __th_2)
-        val __th_4 = xaBeA64EmitLoadOff("x", t0, 29L, tmp0, 17L, __th_3)
-        val __th_5 = xaBeA64EmitImm64(16L, nQwords, __th_4)
-        return xaBeA64Emit(listOf("str-x", 16L, 28L, 200L), __th_5)
+        val __th_2 = xaBeA64StoreExtraCallArgsLoop(extras, null, locMap, vmap, fr, dataMap, __th_1)
+        val __th_3 = xaBeA64EmitImm64(16L, nQwords, __th_2)
+        return xaBeA64Emit(listOf("str-x", 16L, 28L, 200L), __th_3)
     }
 }
 

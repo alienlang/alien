@@ -1993,7 +1993,7 @@ fun xaBeA64SvInitLoop(funcs: Any?, fnLblMap: Any?, svM: Any?, deps: Any?): Any? 
         val fn = funcs.first
         val blks = xaAirFnBlocks(fn)
         val flbl = xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
-        val sr = if (xaAirIntFnRawMvP(fn) != null) Pair(null, null) else xaBeA64SvScanBlks(blks, 0L, xaAirVNblks(blks), fnLblMap, null)
+        val sr = if (xaAirFnNoSvClearP(fn) != null) Pair(null, null) else xaBeA64SvScanBlks(blks, 0L, xaAirVNblks(blks), fnLblMap, null)
         if (sr.first != null) {
             return xaBeA64SvInitLoop(
                 funcs.second,
@@ -4027,7 +4027,7 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
             !(rawMvP != null) &&
             xaListLen(xaAirFnRets(airLFn)) <= 1L &&
             xaBeA64NoMvFwdBlksP(blks, 0L, nblks) != null)
-        val irPp = if (isrP != null) irRelo else xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP)
+        val irPp = if (isrP != null) irRelo else xaBeA64StripSvNomv(xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP), airLFn)
         val newCmod = swRes.second
         val nGcSlots = xaBeA64FrNTot(fr)
         val totBytes = xaBeA64FrTotBelow(fr)

@@ -2685,8 +2685,8 @@ def xa_be_a64_split_call_args(args, gidx, fidx, eidx, vmap, valtbl, loc_map, reg
             else:
                 return xa_be_a64_split_call_args(tail(args), al_wrap((gidx + 1)), fidx, al_wrap((eidx + 1)), vmap, valtbl, loc_map, reg_pairs, imm_regs, cons([eidx, sym("gpr"), op], extras))
 
-# Store each overflow call argument (>8 GPR / >8 FPR) into `[x28 + 512 + 8*eidx]`, preserving saved `t0`.
-def xa_be_a64_store_extra_call_args_loop(extras, t0, tmp0, loc_map, vmap, fr, data_map, st):
+# Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
+def xa_be_a64_store_extra_call_args_loop(extras, last_c, loc_map, vmap, fr, data_map, st):
     if (extras is None):
         return st
     else:
@@ -2700,47 +2700,75 @@ def xa_be_a64_store_extra_call_args_loop(extras, t0, tmp0, loc_map, vmap, fr, da
         )
         op = nth(2, it)
         off = al_wrap((512 + al_wrap((8 * eidx))))
-        st1 = ((
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        xa_be_a64_emit_store_off(sym("q"), 30, 28, off, 17, __th_2)
-                )(xa_be_a64_load_op_fpr(op, 30, loc_map, vmap, fr, data_map, __th_1))
-        )(st) if al_eq(rk, sym("simd")) else ((
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        xa_be_a64_emit_store_off(sym("d"), 30, 28, off, 17, __th_2)
-                )(xa_be_a64_load_op_fpr(op, 30, loc_map, vmap, fr, data_map, __th_1))
-        )(st) if al_eq(rk, sym("fp")) else (
-            lambda in_t0_p:
-                (
-                    lambda st0:
-                        xa_be_a64_emit_store_off(sym("x"), t0, 28, off, 17, st0)
-                )((
-                        xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp0, 17, st)
-                        if al_truthy(in_t0_p)
-                        else xa_be_a64_load_op_gpr(op, t0, loc_map, vmap, fr, None, data_map, st)
-                    ))
-        )((
-                al_eq(xa_air_v_op_tag(op), sym("var")) and
-                al_equal(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr), cons(sym("gpr"), t0))
-            ))))
-        return xa_be_a64_store_extra_call_args_loop(tail(extras), t0, tmp0, loc_map, vmap, fr, data_map, st1)
+        tag = xa_air_v_op_tag(op)
+        if (al_eq(rk, sym("simd")) or al_eq(rk, sym("fp"))):
+            wk = (sym("q") if al_eq(rk, sym("simd")) else sym("d"))
+            xl = (
+                xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr)
+                if al_eq(tag, sym("var"))
+                else None
+            )
+            fid = (tail(xl) if (pairp(xl) and al_eq(head(xl), sym("fpr"))) else -1)
+            st1 = (
+                xa_be_a64_emit_store_off(wk, fid, 28, off, 17, st)
+                if (fid >= 0)
+                else (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                xa_be_a64_emit_store_off(wk, 30, 28, off, 17, __th_2)
+                        )(xa_be_a64_load_op_fpr(op, 30, loc_map, vmap, fr, data_map, __th_1))
+                )(st)
+            )
+            return xa_be_a64_store_extra_call_args_loop(tail(extras), (last_c if (fid >= 0) else None), loc_map, vmap, fr, data_map, st1)
+        elif (al_eq(tag, sym("imm-i")) and al_equal(xa_air_v_op_arg1(op), 0)):
+            return xa_be_a64_store_extra_call_args_loop(tail(extras), last_c, loc_map, vmap, fr, data_map, xa_be_a64_emit_store_off(sym("x"), 31, 28, off, 17, st))
+        elif al_eq(tag, sym("imm-i")):
+            iv = xa_air_v_op_arg1(op)
+            __th_1 = (st if al_equal(last_c, iv) else xa_be_a64_load_const_reg(op, 16, None, data_map, st))
+            __th_2 = xa_be_a64_emit_store_off(sym("x"), 16, 28, off, 17, __th_1)
+            return xa_be_a64_store_extra_call_args_loop(tail(extras), iv, loc_map, vmap, fr, data_map, __th_2)
+        elif al_eq(tag, sym("var")):
+            xl = xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr)
+            gid = (
+                tail(xl)
+                if (pairp(xl) and
+                    al_eq(head(xl), sym("gpr")) and
+                    (not al_num_eq(tail(xl), 16)) and
+                    (not al_num_eq(tail(xl), 17)))
+                else -1
+            )
+            st1 = (
+                xa_be_a64_emit_store_off(sym("x"), gid, 28, off, 17, st)
+                if (gid >= 0)
+                else (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                xa_be_a64_emit_store_off(sym("x"), 16, 28, off, 17, __th_2)
+                        )(xa_be_a64_load_gpr(xl, 16, __th_1))
+                )(st)
+            )
+            return xa_be_a64_store_extra_call_args_loop(tail(extras), (last_c if (gid >= 0) else None), loc_map, vmap, fr, data_map, st1)
+        else:
+            st1 = (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            xa_be_a64_emit_store_off(sym("x"), 16, 28, off, 17, __th_2)
+                    )(xa_be_a64_load_op_gpr(op, 16, loc_map, vmap, fr, None, data_map, __th_1))
+            )(st)
+            return xa_be_a64_store_extra_call_args_loop(tail(extras), None, loc_map, vmap, fr, data_map, st1)
 
 # Spill overflow call arguments into `[x28 + 512..]` and store the qword count in `[x28 + 200]`.
 def xa_be_a64_store_extra_call_args(extras, n_qwords, loc_map, vmap, fr, data_map, st):
     if (extras is None):
         return st
     else:
-        t0 = xa_be_a64_pick_gpr_temp(None)
-        tmp0 = xa_be_a64_fr_tmp0(fr)
         __th_1 = st
-        __th_2 = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp0, 17, __th_1)
-        __th_3 = xa_be_a64_store_extra_call_args_loop(extras, t0, tmp0, loc_map, vmap, fr, data_map, __th_2)
-        __th_4 = xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp0, 17, __th_3)
-        __th_5 = xa_be_a64_emit_imm64(16, n_qwords, __th_4)
-        return xa_be_a64_emit([sym("str-x"), 16, 28, 200], __th_5)
+        __th_2 = xa_be_a64_store_extra_call_args_loop(extras, None, loc_map, vmap, fr, data_map, __th_1)
+        __th_3 = xa_be_a64_emit_imm64(16, n_qwords, __th_2)
+        return xa_be_a64_emit([sym("str-x"), 16, 28, 200], __th_3)
 
 # Load immediate GPR and FPR call arguments after register-to-register parcopies finish.
 def xa_be_a64_load_imm_call_args(imm_regs, loc_map, vmap, fr, data_map, st):

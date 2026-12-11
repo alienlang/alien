@@ -4019,7 +4019,7 @@ private fun xaBeX64CrfMatchEpi(xs: Any?, saves: Any?): Any? {
             nth(3L, xs.first) == sv.first) {
             return xaBeX64CrfMatchEpi(xs.second, saves.second)
         } else {
-            return null
+            return xaBeX64CrfMatchEpi(xs, saves.second)
         }
     }
 }
@@ -4040,6 +4040,7 @@ private fun xaBeX64CrfBadInsP(ins: Any?): Any? {
             op == 51L ||
             op == 52L ||
             op == 75L ||
+            op == 150L ||
             op == 186L ||
             op == 191L) -> {
             return null
@@ -4082,7 +4083,7 @@ private fun xaBeX64CrfAnySpbpP(args: Any?, op: Any?, p: Any?): Any? {
                     3L, 39L, 136L, 144L, 72L, 73L, 74L -> {
                         (p == 1L || p == 3L)
                     }
-                    4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 137L, 138L, 207L, 141L, 142L, 183L -> {
+                    4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 70L, 137L, 138L, 207L, 141L, 142L, 183L -> {
                         p == 1L
                     }
                     15L, 16L, 17L -> {
@@ -4104,7 +4105,7 @@ private fun xaBeX64CrfAnySpbpP(args: Any?, op: Any?, p: Any?): Any? {
                     77L -> {
                         (p == 1L || p == 2L)
                     }
-                    140L -> {
+                    71L, 140L -> {
                         p == 2L
                     }
                     else -> {
@@ -4151,6 +4152,7 @@ fun xaBeX64CrfInsCsMask(ins: Any?): Any? {
             op == 51L ||
             op == 52L ||
             op == 75L ||
+            op == 150L ||
             op == 186L ||
             op == 191L) -> {
             return 0L
@@ -4193,7 +4195,7 @@ private fun xaBeX64CrfArgsCsMask(args: Any?, op: Any?, p: Any?, mask: Any?): Any
                         0L
                     }
                 }
-                4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 137L, 138L, 207L, 141L, 142L, 183L -> {
+                4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 70L, 137L, 138L, 207L, 141L, 142L, 183L -> {
                     if (p == 1L) {
                         1L
                     } else {
@@ -4235,7 +4237,7 @@ private fun xaBeX64CrfArgsCsMask(args: Any?, op: Any?, p: Any?, mask: Any?): Any
                         0L
                     }
                 }
-                140L -> {
+                71L, 140L -> {
                     if (p == 2L) {
                         1L
                     } else {
@@ -4288,6 +4290,14 @@ private fun xaBeX64CrfScan(xs: Any?, lbls: Any?, proSaves: Any?, hasRetCall: Any
         val ins = xs.first
         val op = ins.first
         when {
+            (proSaves == null &&
+                ins == listOf(70L, 11L, 504L) &&
+                pairp(xs.second) &&
+                cadr(xs) == listOf(22L, 4L, 11L) &&
+                pairp(cddr(xs)) &&
+                cddr(xs).first == listOf(5L, "be", "rt_sb_stack_err")) -> {
+                return xaBeX64CrfScan(cddr(xs).second, lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp, usedCs)
+            }
             (proSaves == null && ins == listOf(18L, 5L)) -> {
                 val pm = xaBeX64CrfMatchPro(xs)
                 if (pm == null) {
@@ -5165,29 +5175,34 @@ private fun xaBeX64SingleRetFnP(airFn: Any?): Any? {
         } != null)
 }
 
-// Replace rbp-framed prologue/epilogue in `no-tc` + `noguard` spill-free functions with compact push/pop
-// (plus `sub rsp, 8` / `add rsp, 8` whenever any call requires 16-byte stack alignment).
-// Post-liveness raw micro-peepholes run only on `noguard` single-return functions (never multi-value returns).
+// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
+// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 fun xaBeX64CompactRawFrame(ir: Any?, airFn: Any?, fr: Any?, noguardP: Any?, hasFpGetP: Any?): Any? {
+    val ir0 = xaBeX64StripSvNomv(ir, airFn)
     val noTcP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "no-tc")
+    val rawOk = (noguardP != null && noTcP != null)
     val fname = xaAirFnName(airFn)
     val isRtFn = (stringp(fname) && fname.size >= 3L && stringEqAt(fname, 0L, "rt_") != null)
     val singleRetP = (noguardP != null && xaBeX64SingleRetFnP(airFn) != null)
-    val ir1 = if (singleRetP != null) xaBeX64PostPeepRawOpts(ir, (noTcP != null && !(isRtFn != null)), true) else ir
+    val ir1 = if (singleRetP != null) xaBeX64PostPeepRawOpts(ir0, (noTcP != null && !(isRtFn != null)), true) else ir0
     val res = run {
         if (ir1 == null ||
-            !(noguardP != null) ||
             hasFpGetP != null ||
             xaBeX64FrTier2OutBytes(fr) > 0L ||
             xaBeX64Tier2InP(airFn) != null ||
             xaBeX64FrCountedP(fr) != null ||
             xaBeX64FrFramelessP(fr) != null ||
-            !(noTcP != null)) {
+            (isRtFn != null && !(rawOk != null))) {
             ir1
         } else {
             val sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, emptyMap()), null, null, null, null, 0L)
-            if (sc == null) {
-                xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), !(isRtFn != null))
+            if (sc == null ||
+                (!(rawOk != null) && (nth(1L, sc) != null || nth(2L, sc) != null || nth(3L, sc) != null))) {
+                if (rawOk != null) {
+                    xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), !(isRtFn != null))
+                } else {
+                    ir1
+                }
             } else {
                 val saves = nth(0L, sc)
                 val hasRetCall = nth(1L, sc)
@@ -5205,11 +5220,22 @@ fun xaBeX64CompactRawFrame(ir: Any?, airFn: Any?, fr: Any?, noguardP: Any?, hasF
                 val pad8 = (effRetCall != null && evenK != null)
                 val padTraps = (!(effRetCall != null) && hasTrapCall != null && evenK != null)
                 if (hasTrapJmp != null && (!(evenK != null) || pad8 != null)) {
-                    xaBeX64TrimFramedCs(ir1)
+                    if (rawOk != null) {
+                        xaBeX64TrimFramedCs(ir1)
+                    } else {
+                        ir1
+                    }
                 } else {
-                    val proRev = xaBeX64CrfPushRev(kept, pad8, null)
-                    val epiRev = xaBeX64CrfPopRev(kept, pad8)
-                    xaBeX64CrfRewrite(ir2, saves, proRev, epiRev, padTraps, tailOpt, null, null)
+                    xaBeX64CrfRewrite(
+                        ir2,
+                        saves,
+                        xaBeX64CrfPushRev(kept, pad8, null),
+                        xaBeX64CrfPopRev(kept, pad8),
+                        padTraps,
+                        tailOpt,
+                        null,
+                        null
+                    )
                 }
             }
         }

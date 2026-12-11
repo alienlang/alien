@@ -1821,6 +1821,8 @@
       (vec repo need-cd "p4dwarf" (xrt-aln-script repo "tests/compiler/p4_dwarf_locals_inlined_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p5-high-arity-leaf-inline" ""
       (vec repo need-cd "p5arity" (xrt-aln-script repo "tests/compiler/p5_high_arity_leaf_inline_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p6-a64-x64-ovf-mv" ""
+      (vec repo need-cd "p6ovfmv" (xrt-aln-script repo "tests/compiler/p6_a64_x64_ovf_mv_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p5-dwarf-10target-structs (-g)" ""
       (vec repo need-cd "p5dwarf" (xrt-aln-script repo "tests/compiler/p5_dwarf_10target_structs_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p6-dwarf-param-ffi-cfi (-g)" ""

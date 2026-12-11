@@ -1770,7 +1770,7 @@ func xaBeA64SvInitLoop(_ funcs: Any?, _ fnLblMap: Any?, _ svM: Any?, _ deps: Any
         let fn = funcs.0
         let blks = xaAirFnBlocks(fn)
         let flbl = xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
-        let sr = (xaAirIntFnRawMvP(fn) != nil ? (nil, nil) : xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil))
+        let sr = (xaAirFnNoSvClearP(fn) != nil ? (nil, nil) : xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil))
         if sr.0 != nil {
             return xaBeA64SvInitLoop(
                 funcs.1,
@@ -3634,7 +3634,7 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
             !(rawMvP != nil) &&
             xaListLen(xaAirFnRets(airLFn)) <= 1 &&
             xaBeA64NoMvFwdBlksP(blks, 0, nblks) != nil)
-        let irPp = (isrP != nil ? irRelo : xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP))
+        let irPp = (isrP != nil ? irRelo : xaBeA64StripSvNomv(xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP), airLFn))
         let newCmod = swRes.1
         let nGcSlots = xaBeA64FrNTot(fr)
         let totBytes = xaBeA64FrTotBelow(fr)

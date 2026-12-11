@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 225 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -575,7 +575,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+/// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, `closed-world`, and `sv-nomv` attributes from `attrs`
 /// for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 [[nodiscard]] AlVal xa_air_ipa_strip_clone_attrs(auto attrs, auto acc) {
   if (al_is_null(attrs)) {
@@ -589,37 +589,53 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           al_equal(a, "ffi-export"),
           [&]() -> AlVal {
             return al_or(
-              al_equal(a, "raw-mv"),
+              al_equal(a, "sv-nomv"),
               [&]() -> AlVal {
                 return al_or(
-                  al_equal(a, "raw-f64-v2"),
+                  al_equal(a, "sv-nomv-a64"),
                   [&]() -> AlVal {
                     return al_or(
-                      al_equal(a, "closed-world"),
+                      al_equal(a, "raw-mv"),
                       [&]() -> AlVal {
                         return al_or(
-                          al_and(
-                            al_is_sym(a),
-                            [&]() -> AlVal {
-                              return [&]() -> AlVal {
-                                const auto s = al_str(a);
-                                return (al_equal(s, "raw-mv") || al_equal(s, "raw-f64-v2") || al_equal(s, "closed-world"));
-                              }();
-                            }
-                          ),
+                          al_equal(a, "raw-f64-v2"),
                           [&]() -> AlVal {
-                            return al_and(
-                              al_is_pair(a),
+                            return al_or(
+                              al_equal(a, "closed-world"),
                               [&]() -> AlVal {
-                                return [&]() -> AlVal {
-                                  const auto k = al_str(al_head(a));
-                                  return (al_equal(k, "entry") ||
-                                    al_equal(k, "ffi-export") ||
-                                    al_equal(k, "ipa-owner") ||
-                                    al_equal(k, "raw-mv") ||
-                                    al_equal(k, "raw-f64-v2") ||
-                                    al_equal(k, "closed-world"));
-                                }();
+                                return al_or(
+                                  al_and(
+                                    al_is_sym(a),
+                                    [&]() -> AlVal {
+                                      return [&]() -> AlVal {
+                                        const auto s = al_str(a);
+                                        return (al_equal(s, "raw-mv") ||
+                                          al_equal(s, "raw-f64-v2") ||
+                                          al_equal(s, "closed-world") ||
+                                          al_equal(s, "sv-nomv") ||
+                                          al_equal(s, "sv-nomv-a64"));
+                                      }();
+                                    }
+                                  ),
+                                  [&]() -> AlVal {
+                                    return al_and(
+                                      al_is_pair(a),
+                                      [&]() -> AlVal {
+                                        return [&]() -> AlVal {
+                                          const auto k = al_str(al_head(a));
+                                          return (al_equal(k, "entry") ||
+                                            al_equal(k, "ffi-export") ||
+                                            al_equal(k, "ipa-owner") ||
+                                            al_equal(k, "sv-nomv") ||
+                                            al_equal(k, "sv-nomv-a64") ||
+                                            al_equal(k, "raw-mv") ||
+                                            al_equal(k, "raw-f64-v2") ||
+                                            al_equal(k, "closed-world"));
+                                        }();
+                                      }
+                                    );
+                                  }
+                                );
                               }
                             );
                           }
@@ -2048,21 +2064,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, nullptr, nullptr);
     const auto r1 = al_head(p1);
     const auto st1 = al_tail(p1);
-    if (al_eq(r1, funcs)) {
-      return funcs;
-    } else {
-      const auto fm2 = xa_air_sroa_fn_map(r1, AlMap{});
-      const auto st2 = al_list(
-        fm2,
-        al_nth(int64_t{1}, st1),
-        al_nth(int64_t{2}, st1),
-        al_nth(int64_t{3}, st1),
-        al_nth(int64_t{4}, st1),
-        al_nth(int64_t{5}, st1),
-        nullptr
-      );
-      return al_head(xa_air_ipa_spec_hof_loop(r1, r1, st2, nullptr, nullptr));
-    }
+    const auto out = [&]() -> AlVal {
+      if (al_eq(r1, funcs)) {
+        return funcs;
+      } else {
+        const auto fm2 = xa_air_sroa_fn_map(r1, AlMap{});
+        const auto st2 = al_list(
+          fm2,
+          al_nth(int64_t{1}, st1),
+          al_nth(int64_t{2}, st1),
+          al_nth(int64_t{3}, st1),
+          al_nth(int64_t{4}, st1),
+          al_nth(int64_t{5}, st1),
+          nullptr
+        );
+        return al_head(xa_air_ipa_spec_hof_loop(r1, r1, st2, nullptr, nullptr));
+      }
+    }();
+    return xa_air_ipa_mark_sv_nomv(out);
   }
 }
 
@@ -6245,6 +6264,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
+// local
+[[nodiscard]] AlVal xa_air_ipa_fix_fresh_name(auto base, int64_t id, auto fm) {
+  const auto cand = al_if((id == int64_t{0}), [&]() { return al_cat(base, "__fx"); }, [&]() { return al_cat(base, al_cat("__fx_", al_str(id))); });
+  if (al_has(fm, cand)) {
+    return xa_air_ipa_fix_fresh_name(base, al_fx_add(id, int64_t{1}), fm);
+  } else {
+    return cand;
+  }
+}
+
 /// Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
 // local
 [[nodiscard]] AlVal xa_air_ipa_fix_make_clone(auto fn, auto fix_idx_m, auto new_name) {
@@ -6267,7 +6297,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_put(AlMap{}, int64_t{0}, nblk0),
     nullptr
   );
-  const auto nattrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn), nullptr);
+  const auto nattrs = al_cons(al_list(al_sym("ipa-owner"), xa_air_ipa_origin_name(fn)), xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn), nullptr));
   const auto cfn = xa_air_mk_fn(
     new_name,
     nparams,
@@ -6357,7 +6387,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           chg
         );
       } else {
-        const auto new_nm = al_head(xa_air_ipa_fresh_name(al_cat(cn, "__fx"), int64_t{0}, fm));
+        const auto new_nm = xa_air_ipa_fix_fresh_name(cn, int64_t{0}, fm);
         const auto cfn = xa_air_ipa_fix_make_clone(al_head(ent), al_tail(ent), new_nm);
         const auto nst = al_list(
           al_put(cl_m, cn, new_nm),
@@ -6543,11 +6573,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
-/// private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+/// private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
 [[nodiscard]] AlVal xa_air_ipa_spec_fixnum(auto funcs) {
   const auto cands = xa_air_ipa_fix_cands(funcs, AlMap{});
   if (al_len(cands) == int64_t{0}) {
-    return funcs;
+    return xa_air_ipa_mark_sv_nomv(funcs);
   } else {
     const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});
     const auto r = xa_air_ipa_fix_fns_loop(
@@ -6557,14 +6587,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       nullptr
     );
-    if (!(al_truthy(al_nth(int64_t{2}, r)))) {
-      return funcs;
-    } else {
-      return xa_append_fast(
-        al_nth(int64_t{0}, r),
-        al_reverse(al_nth(int64_t{2}, al_nth(int64_t{1}, r)))
-      );
-    }
+    const auto out = [&]() -> AlVal {
+      if (!(al_truthy(al_nth(int64_t{2}, r)))) {
+        return funcs;
+      } else {
+        return xa_append_fast(
+          al_nth(int64_t{0}, r),
+          al_reverse(al_nth(int64_t{2}, al_nth(int64_t{1}, r)))
+        );
+      }
+    }();
+    return xa_air_ipa_mark_sv_nomv(out);
   }
 }
 

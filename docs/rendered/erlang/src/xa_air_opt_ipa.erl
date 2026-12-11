@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 224 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 225 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_twin_attrs/1, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_param_names/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_put/3, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_raw_box_op/4, xa_air_sroa_bx_canon_insts/6, xa_air_sroa_bx_canon_blks/6, xa_air_sroa_bx_canon/1, xa_air_sroa_bx_fn/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8, xa_air_opt_par_any_loop_opt_p/1, xa_air_opt_par_merge_runs_idx/1, xa_air_opt_par_lpt_buckets/2, xa_air_opt_par_merge_res/1, xa_air_opt_par_strip_idx/2, xa_air_opt_par_tag_all/4, xa_air_opt_par_mk_tasks/3, xa_air_opt_par_h_worker/1, xa_air_opt_par_h_fns_opts/5, xa_air_opt_par_h_fns/3, xa_air_opt_par_l_worker/1, xa_air_opt_par_l_fns_opts/3, xa_air_opt_par_l_fns/1, xa_air_opt_par_tc_devirt_fns/3, xa_air_opt_par_known_clo_fns/2, xa_air_opt_par_sroa_clo_fns/2, xa_air_opt_par_det_check_str/1, xa_air_opt_gvn_ref_root/2, xa_air_opt_gvn_key_ref/6, xa_air_opt_gvn_track_vdef/6, xa_air_opt_gvn_vpred_info/4, xa_air_opt_gvn_vpred_lookup/2, xa_air_opt_gvn_vpred_edge/3, xa_air_opt_gvn_only_vpreds/1, xa_air_opt_gvn_edge_dead_p/2, xa_air_opt_gvn_live_preds/5, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_preds_ok_p/2, xa_air_opt_gvn_in_multi/3, xa_air_opt_l_sr_len_load_fit61_p/2, xa_air_opt_l_sr_cmp_attrs_ok_p/1, xa_air_opt_shl3_build_bad/1, xa_air_opt_l_sr_cmp_shl3/10, xa_air_opt_collapse_same_br/1, xa_air_opt_dp_srng_fit61_p/2, xa_air_opt_dp_cmp_shl3/6, xa_air_opt_dp_track_i64/6, xa_air_opt_dp_sub104_edge/2, xa_air_opt_l_can_cascade_p/3, xa_air_opt_l_post_dce_cascade/6, xa_be_x64_fwd_imm_ovf_stores/2, xa_be_x64_tc_ovf_leaf_fwd/1, xa_air_opt_h_inline_const_args/3, xa_air_ipa_spec_fixnum/1]).
 
@@ -51,7 +51,7 @@ xa_air_ipa_origin_name(Fn) ->
         false -> xa_air_fn_name(Fn)
     end.
 
-%% Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+%% Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, `closed-world`, and `sv-nomv` attributes from `attrs`
 %% for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
@@ -64,37 +64,51 @@ xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
                     case (A =:= "ffi-export") of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case (A =:= "raw-mv") of
+                            case (A =:= "sv-nomv") of
                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                 _ ->
-                                    case (A =:= "raw-f64-v2") of
+                                    case (A =:= "sv-nomv-a64") of
                                         AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                         _ ->
-                                            case (A =:= "closed-world") of
+                                            case (A =:= "raw-mv") of
                                                 AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                 _ ->
-                                                    case case is_atom(A) of
-                                                        true ->
-                                                            begin
-                                                                S = al_str(A),
-                                                                ((S =:= "raw-mv") orelse (S =:= "raw-f64-v2") orelse (S =:= "closed-world"))
-                                                            end;
-                                                        false -> nil
-                                                    end of
+                                                    case (A =:= "raw-f64-v2") of
                                                         AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                         _ ->
-                                                            case (is_list(A) andalso A =/= []) of
-                                                                true ->
-                                                                    begin
-                                                                        K = al_str(al_car(A)),
-                                                                        ((K =:= "entry") orelse
-                                                                            (K =:= "ffi-export") orelse
-                                                                            (K =:= "ipa-owner") orelse
-                                                                            (K =:= "raw-mv") orelse
-                                                                            (K =:= "raw-f64-v2") orelse
-                                                                            (K =:= "closed-world"))
-                                                                    end;
-                                                                false -> nil
+                                                            case (A =:= "closed-world") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case case is_atom(A) of
+                                                                        true ->
+                                                                            begin
+                                                                                S = al_str(A),
+                                                                                ((S =:= "raw-mv") orelse
+                                                                                    (S =:= "raw-f64-v2") orelse
+                                                                                    (S =:= "closed-world") orelse
+                                                                                    (S =:= "sv-nomv") orelse
+                                                                                    (S =:= "sv-nomv-a64"))
+                                                                            end;
+                                                                        false -> nil
+                                                                    end of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case (is_list(A) andalso A =/= []) of
+                                                                                true ->
+                                                                                    begin
+                                                                                        K = al_str(al_car(A)),
+                                                                                        ((K =:= "entry") orelse
+                                                                                            (K =:= "ffi-export") orelse
+                                                                                            (K =:= "ipa-owner") orelse
+                                                                                            (K =:= "sv-nomv") orelse
+                                                                                            (K =:= "sv-nomv-a64") orelse
+                                                                                            (K =:= "raw-mv") orelse
+                                                                                            (K =:= "raw-f64-v2") orelse
+                                                                                            (K =:= "closed-world"))
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end
+                                                                    end
                                                             end
                                                     end
                                             end
@@ -1447,13 +1461,14 @@ xa_air_ipa_spec_hof(Funcs, DataKinds) ->
             P1 = xa_air_ipa_spec_hof_loop(Funcs, Funcs, St, nil, nil),
             R1 = al_car(P1),
             St1 = al_cdr(P1),
-            case (R1 =:= Funcs) of
+            Out = case (R1 =:= Funcs) of
                 true -> Funcs;
                 false ->
                     Fm2 = xa_air_sroa_fn_map(R1, #{}),
                     St2 = [Fm2, al_nth(1, St1), al_nth(2, St1), al_nth(3, St1), al_nth(4, St1), al_nth(5, St1), nil],
                     al_car(xa_air_ipa_spec_hof_loop(R1, R1, St2, nil, nil))
-            end
+            end,
+            xa_air_ipa_mark_sv_nomv(Out)
     end.
 
 %% The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
@@ -5372,6 +5387,19 @@ xa_air_ipa_fix_add_pfacts(Params, Idx, FixIdxM, Acc) ->
             xa_air_ipa_fix_add_pfacts(al_cdr(Params), al_wrap((Idx + 1)), FixIdxM, al_cons(Np, Acc))
     end.
 
+%% Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
+% local
+% -spec xa_air_ipa_fix_fresh_name(any(), integer(), any()) -> any().
+xa_air_ipa_fix_fresh_name(Base, Id, Fm) ->
+    Cand = case (Id =:= 0) of
+        true -> (Base ++ "__fx");
+        false -> (Base ++ ("__fx_" ++ al_str(Id)))
+    end,
+    case maps:is_key(Cand, Fm) of
+        true -> xa_air_ipa_fix_fresh_name(Base, al_wrap((Id + 1)), Fm);
+        false -> Cand
+    end.
+
 %% Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
 % local
 xa_air_ipa_fix_make_clone(Fn, FixIdxM, NewName) ->
@@ -5388,7 +5416,7 @@ xa_air_ipa_fix_make_clone(Fn, FixIdxM, NewName) ->
         xa_air_blk_attrs(Blk0)
     ),
     Nblks = xa_air_opt_h_merge_blks(Blks, 0, Nb, al_put(#{}, 0, Nblk0), nil),
-    Nattrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(Fn), nil),
+    Nattrs = al_cons(['ipa-owner', xa_air_ipa_origin_name(Fn)], xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(Fn), nil)),
     Cfn = xa_air_mk_fn(
         NewName,
         Nparams,
@@ -5482,7 +5510,7 @@ xa_air_ipa_fix_rw_insts(Insts, I, N, CallerNm, Blks, Vt, IncM, Cands, St, Acc, C
                                 al_cons(Ins, Acc),
                                 Chg
                             );
-                            false -> NewNm = al_car(xa_air_ipa_fresh_name((Cn ++ "__fx"), 0, Fm)),
+                            false -> NewNm = xa_air_ipa_fix_fresh_name(Cn, 0, Fm),
                             Cfn = xa_air_ipa_fix_make_clone(al_car(Ent), al_cdr(Ent), NewNm),
                             Nst = [al_put(ClM, Cn, NewNm), al_put(Fm, NewNm, Cfn), al_cons(Cfn, Clones), al_wrap((Cnt + 1))],
                             Nins_1 = xa_air_mk_inst(
@@ -5643,18 +5671,19 @@ xa_air_opt_h_inline_const_args(Cargs, Vt, Acc) ->
     end.
 
 %% Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
-%% private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+%% private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
 xa_air_ipa_spec_fixnum(Funcs) ->
     Cands = xa_air_ipa_fix_cands(Funcs, #{}),
     case (al_len(Cands) =:= 0) of
-        true -> Funcs;
+        true -> xa_air_ipa_mark_sv_nomv(Funcs);
         false ->
             Fm = xa_air_sroa_fn_map(Funcs, #{}),
             R = xa_air_ipa_fix_fns_loop(Funcs, Cands, [#{}, Fm, nil, 0], nil, nil),
-            case (not al_truthy(al_nth(2, R))) of
+            Out = case (not al_truthy(al_nth(2, R))) of
                 true -> Funcs;
                 false -> xa_append_fast(al_nth(0, R), lists:reverse(al_nth(2, al_nth(1, R))))
-            end
+            end,
+            xa_air_ipa_mark_sv_nomv(Out)
     end.
 
 %% Alien semantics helpers

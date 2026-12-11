@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -218,7 +218,7 @@ func xaAirIpaOriginName(fn any) any {
 	}
 }
 
-// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, `closed-world`, and `sv-nomv` attributes from `attrs`
 // for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 	if (attrs == nil) {
@@ -232,37 +232,53 @@ func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 					alEqual(a, "ffi-export"),
 					func() any {
 						return alOr(
-							alEqual(a, "raw-mv"),
+							alEqual(a, "sv-nomv"),
 							func() any {
 								return alOr(
-									alEqual(a, "raw-f64-v2"),
+									alEqual(a, "sv-nomv-a64"),
 									func() any {
 										return alOr(
-											alEqual(a, "closed-world"),
+											alEqual(a, "raw-mv"),
 											func() any {
 												return alOr(
-													alAnd(
-														symbolp(a),
-														func() any {
-															return func() any {
-																s := alStr(a)
-																return (alEqual(s, "raw-mv") || alEqual(s, "raw-f64-v2") || alEqual(s, "closed-world"))
-															}()
-														},
-													),
+													alEqual(a, "raw-f64-v2"),
 													func() any {
-														return alAnd(
-															pairp(a),
+														return alOr(
+															alEqual(a, "closed-world"),
 															func() any {
-																return func() any {
-																	k := alStr(alHead(a))
-																	return (alEqual(k, "entry") ||
-																		alEqual(k, "ffi-export") ||
-																		alEqual(k, "ipa-owner") ||
-																		alEqual(k, "raw-mv") ||
-																		alEqual(k, "raw-f64-v2") ||
-																		alEqual(k, "closed-world"))
-																}()
+																return alOr(
+																	alAnd(
+																		symbolp(a),
+																		func() any {
+																			return func() any {
+																				s := alStr(a)
+																				return (alEqual(s, "raw-mv") ||
+																					alEqual(s, "raw-f64-v2") ||
+																					alEqual(s, "closed-world") ||
+																					alEqual(s, "sv-nomv") ||
+																					alEqual(s, "sv-nomv-a64"))
+																			}()
+																		},
+																	),
+																	func() any {
+																		return alAnd(
+																			pairp(a),
+																			func() any {
+																				return func() any {
+																					k := alStr(alHead(a))
+																					return (alEqual(k, "entry") ||
+																						alEqual(k, "ffi-export") ||
+																						alEqual(k, "ipa-owner") ||
+																						alEqual(k, "sv-nomv") ||
+																						alEqual(k, "sv-nomv-a64") ||
+																						alEqual(k, "raw-mv") ||
+																						alEqual(k, "raw-f64-v2") ||
+																						alEqual(k, "closed-world"))
+																				}()
+																			},
+																		)
+																	},
+																)
 															},
 														)
 													},
@@ -1586,13 +1602,16 @@ func xaAirIpaSpecHof(funcs any, dataKinds any) any {
 		p1 := xaAirIpaSpecHofLoop(funcs, funcs, st, nil, nil)
 		r1 := alHead(p1)
 		st1 := alTail(p1)
-		if alEq(r1, funcs) {
-			return funcs
-		} else {
-			fm2 := xaAirSroaFnMap(r1, map[any]any{})
-			st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
-			return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
-		}
+		out := func() any {
+			if alEq(r1, funcs) {
+				return funcs
+			} else {
+				fm2 := xaAirSroaFnMap(r1, map[any]any{})
+				st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
+				return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
+			}
+		}()
+		return xaAirIpaMarkSvNomv(out)
 	}
 }
 
@@ -5346,6 +5365,17 @@ func xaAirIpaFixAddPfacts(params any, idx int64, fixIdxM any, acc any) any {
 	}
 }
 
+// Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
+// local
+func xaAirIpaFixFreshName(base any, id int64, fm any) any {
+	cand := func() any { if (id == 0) { return alCat(base, "__fx") }; return alCat(base, alCat("__fx_", alStr(id))) }()
+	if alHas(fm, cand) {
+		return xaAirIpaFixFreshName(base, alWrap((id + 1)), fm)
+	} else {
+		return cand
+	}
+}
+
 // Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
 // local
 func xaAirIpaFixMakeClone(fn any, fixIdxM any, newName any) any {
@@ -5362,7 +5392,7 @@ func xaAirIpaFixMakeClone(fn any, fixIdxM any, newName any) any {
 		xaAirBlkAttrs(blk0),
 	)
 	nblks := xaAirOptHMergeBlks(blks, 0, nb, alPut(map[any]any{}, 0, nblk0), nil)
-	nattrs := xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), nil)
+	nattrs := alCons([]any{alSym("ipa-owner"), xaAirIpaOriginName(fn)}, xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), nil))
 	cfn := xaAirMkFn(
 		newName,
 		nparams,
@@ -5452,7 +5482,7 @@ func xaAirIpaFixRwInsts(insts any, i int64, n int64, callerNm any, blks any, vt 
 					chg,
 				)
 			} else {
-				newNm := alHead(xaAirIpaFreshName(alCat(cn, "__fx"), 0, fm))
+				newNm := xaAirIpaFixFreshName(cn, 0, fm)
 				cfn := xaAirIpaFixMakeClone(alHead(ent), alTail(ent), newNm)
 				nst := []any{alPut(clM, cn, newNm), alPut(fm, newNm, cfn), alCons(cfn, clones), alWrap((cnt + 1))}
 				nins := xaAirMkInst(
@@ -5608,19 +5638,16 @@ func xaAirOptHInlineConstArgs(cargs any, vt any, acc int64) any {
 }
 
 // Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
-// private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+// private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
 func xaAirIpaSpecFixnum(funcs any) any {
 	cands := xaAirIpaFixCands(funcs, map[any]any{})
 	if (alLen(cands) == 0) {
-		return funcs
+		return xaAirIpaMarkSvNomv(funcs)
 	} else {
 		fm := xaAirSroaFnMap(funcs, map[any]any{})
 		r := xaAirIpaFixFnsLoop(funcs, cands, []any{map[any]any{}, fm, nil, 0}, nil, nil)
-		if (!(alTruthy(nth(2, r)))) {
-			return funcs
-		} else {
-			return xaAppendFast(nth(0, r), reverse(nth(2, nth(1, r))))
-		}
+		out := func() any { if (!(alTruthy(nth(2, r)))) { return funcs }; return xaAppendFast(nth(0, r), reverse(nth(2, nth(1, r)))) }()
+		return xaAirIpaMarkSvNomv(out)
 	}
 }
 

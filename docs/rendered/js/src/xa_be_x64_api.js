@@ -3153,7 +3153,7 @@ function xaBeX64SvInitLoop(funcs, fnLblMap, svM, deps) {
     const blks = xaAirFnBlocks(fn);
     const flbl = xaBeX64FnLbl(xaAirFnName(fn), fnLblMap);
     const sr = (
-      al_truthy(xaAirIntFnRawMvP(fn))
+      al_truthy(xaAirFnNoSvClearP(fn))
         ? cons(null, null)
         : xaBeX64SvScanBlks(blks, 0n, xaAirVNblks(blks), fnLblMap, null)
     );

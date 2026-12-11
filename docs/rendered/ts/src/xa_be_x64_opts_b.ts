@@ -4340,7 +4340,7 @@ function xaBeX64CrfMatchEpi(xs: unknown, saves: unknown): unknown {
       (nth(3n, head(xs)) === head(sv)))) {
       return xaBeX64CrfMatchEpi(tail(xs), tail(saves));
     } else {
-      return null;
+      return xaBeX64CrfMatchEpi(xs, tail(saves));
     }
   }
 }
@@ -4363,6 +4363,7 @@ function xaBeX64CrfBadInsP(ins: unknown): unknown {
     (op === 51n) ||
     (op === 52n) ||
     (op === 75n) ||
+    (op === 150n) ||
     (op === 186n) ||
     (op === 191n))) {
     return null;
@@ -4454,6 +4455,7 @@ function xaBeX64CrfAnySpbpP(args: unknown, op: unknown, p: unknown): unknown {
             case 66n:
             case 238n:
             case 67n:
+            case 70n:
             case 137n:
             case 138n:
             case 207n:
@@ -4499,6 +4501,7 @@ function xaBeX64CrfAnySpbpP(args: unknown, op: unknown, p: unknown): unknown {
             {
               return (al_bool((p === 1n)) || al_bool((p === 2n)));
             }
+            case 71n:
             case 140n:
             {
               return al_bool((p === 2n));
@@ -4548,6 +4551,7 @@ export function xaBeX64CrfInsCsMask(ins: unknown): unknown {
     (op === 51n) ||
     (op === 52n) ||
     (op === 75n) ||
+    (op === 150n) ||
     (op === 186n) ||
     (op === 191n))) {
     return 0n;
@@ -4638,6 +4642,7 @@ function xaBeX64CrfArgsCsMask(args: unknown, op: unknown, p: unknown, mask: unkn
         case 66n:
         case 238n:
         case 67n:
+        case 70n:
         case 137n:
         case 138n:
         case 207n:
@@ -4703,6 +4708,7 @@ function xaBeX64CrfArgsCsMask(args: unknown, op: unknown, p: unknown, mask: unkn
             return 0n;
           }
         }
+        case 71n:
         case 140n:
         {
           if ((p === 2n)) {
@@ -4753,7 +4759,14 @@ function xaBeX64CrfScan(xs: unknown, lbls: unknown, proSaves: unknown, hasRetCal
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if (((proSaves === null) && al_equal(ins, [18n, 5n]))) {
+    if (((proSaves === null) &&
+      al_equal(ins, [70n, 11n, 504n]) &&
+      pairp(tail(xs)) &&
+      al_equal(head(tail(xs)), [22n, 4n, 11n]) &&
+      pairp(tail(tail(xs))) &&
+      al_equal(head(tail(tail(xs))), [5n, "be", "rt_sb_stack_err"]))) {
+      return xaBeX64CrfScan(tail(tail(tail(xs))), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp, usedCs);
+    } else if (((proSaves === null) && al_equal(ins, [18n, 5n]))) {
       const pm = xaBeX64CrfMatchPro(xs);
       if ((pm === null)) {
         return null;
@@ -5588,34 +5601,40 @@ function xaBeX64SingleRetFnP(airFn: unknown): unknown {
 }
 
 /**
- * Replace rbp-framed prologue/epilogue in `no-tc` + `noguard` spill-free functions with compact push/pop
- * (plus `sub rsp, 8` / `add rsp, 8` whenever any call requires 16-byte stack alignment).
- * Post-liveness raw micro-peepholes run only on `noguard` single-return functions (never multi-value returns).
+ * Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
+ * with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
  */
 export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown, noguardP: unknown, hasFpGetP: unknown): unknown {
+  const ir0 = xaBeX64StripSvNomv(ir, airFn);
   const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "no-tc");
+  const rawOk = (al_truthy(noguardP) ? noTcP : null);
   const fname = xaAirFnName(airFn);
   const isRtFn = (stringp(fname) ? ((al_len(fname) >= 3n) ? stringEqAt(fname, 0n, "rt_") : null) : null);
   const singleRetP = (al_truthy(noguardP) ? xaBeX64SingleRetFnP(airFn) : null);
   const ir1 = (
     al_truthy(singleRetP)
-      ? xaBeX64PostPeepRawOpts(ir, (al_truthy(noTcP) ? al_bool((!al_truthy(isRtFn))) : null), true)
-      : ir
+      ? xaBeX64PostPeepRawOpts(ir0, (al_truthy(noTcP) ? al_bool((!al_truthy(isRtFn))) : null), true)
+      : ir0
   );
   const res = (
     ((ir1 === null) ||
-      (!al_truthy(noguardP)) ||
       al_truthy(hasFpGetP) ||
       (xaBeX64FrTier2OutBytes(fr) > 0n) ||
       al_truthy(xaBeX64Tier2InP(airFn)) ||
       al_truthy(xaBeX64FrCountedP(fr)) ||
       al_truthy(xaBeX64FrFramelessP(fr)) ||
-      (!al_truthy(noTcP)))
+      (al_truthy(isRtFn) && (!al_truthy(rawOk))))
       ? ir1
       : (() => {
         const sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, new Map()), null, null, null, null, 0n);
-        if ((sc === null)) {
-          return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), al_bool((!al_truthy(isRtFn))));
+        if (((sc === null) ||
+          ((!al_truthy(rawOk)) &&
+            (al_truthy(nth(1n, sc)) || al_truthy(nth(2n, sc)) || al_truthy(nth(3n, sc)))))) {
+          if (al_truthy(rawOk)) {
+            return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), al_bool((!al_truthy(isRtFn))));
+          } else {
+            return ir1;
+          }
         } else {
           const saves = nth(0n, sc);
           const hasRetCall = nth(1n, sc);
@@ -5633,11 +5652,13 @@ export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown,
           const pad8 = (al_truthy(effRetCall) ? evenK : null);
           const padTraps = ((!al_truthy(effRetCall)) ? (al_truthy(hasTrapCall) ? evenK : null) : null);
           if ((al_truthy(hasTrapJmp) && ((!al_truthy(evenK)) || al_truthy(pad8)))) {
-            return xaBeX64TrimFramedCs(ir1);
+            if (al_truthy(rawOk)) {
+              return xaBeX64TrimFramedCs(ir1);
+            } else {
+              return ir1;
+            }
           } else {
-            const proRev = xaBeX64CrfPushRev(kept, pad8, null);
-            const epiRev = xaBeX64CrfPopRev(kept, pad8);
-            return xaBeX64CrfRewrite(ir2, saves, proRev, epiRev, padTraps, tailOpt, null, null);
+            return xaBeX64CrfRewrite(ir2, saves, xaBeX64CrfPushRev(kept, pad8, null), xaBeX64CrfPopRev(kept, pad8), padTraps, tailOpt, null, null);
           }
         }
       })()
