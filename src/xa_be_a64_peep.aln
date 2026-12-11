@@ -1439,15 +1439,46 @@
 (def xa-be-a64-own-source (ins iv dv nth)
   (let* ((ds (xa-be-a64-ev-dst-regs ins))
          (kw (if (null ds) -1 (xa-be-a64-own-last-writes (car ds) iv dv (vec-len dv))))
+         (km0 (if (pairp (cdr (cdr ins))) (xa-be-a64-own-same-tail ins iv dv (vec-len dv)) -1))
+         (km
+           (cond
+             ((fx>= km0 0) km0)
+             ((and (pairp (cdr (cdr (cdr ins))))
+                   (member (car ins) '(add-i sub-i adds-i subs-i add-i12 sub-i12
+                                       ldur-x ldr-x ldur-w ldr-w ldur-d ldr-d
+                                       ubfm sbfm and-bm orr-bm eor-bm tst-bm)))
+              (xa-be-a64-own-same-imm ins iv dv (vec-len dv)))
+             (t -1)))
          (k0 (xa-be-a64-own-nth-op (car ins) iv dv 0 nth))
          (k (if (fx>= k0 0) k0 (xa-be-a64-own-last-op (car ins) iv dv (vec-len dv)))))
     (cond
       ((and (member (car ins) '(mov-rr fmov-dd)) (fx>= kw 0)) kw)
       ;; the same opcode writing the same register (a forwarded reload keeps both)
       ((and (fx>= kw 0) (eq (car (at iv kw)) (car ins))) kw)
+      ;; the same opcode with identical source/immediate tail (copy-propagated / dst-retargeted op)
+      ((fx>= km 0) km)
       ((fx>= k 0) k)
       ((fx>= kw 0) kw)
       (t (at dv 0)))))
+
+;; Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+(def xa-be-a64-own-same-tail (ins iv dv e)
+  (if (fx<= e 0)
+    -1
+    (let ((prev (at iv (at dv (fx- e 1)))))
+      (if (and (eq (car prev) (car ins)) (equal (cdr (cdr prev)) (cdr (cdr ins))))
+        (at dv (fx- e 1))
+        (xa-be-a64-own-same-tail ins iv dv (fx- e 1))))))
+
+;; Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+(def xa-be-a64-own-same-imm (ins iv dv e)
+  (if (fx<= e 0)
+    -1
+    (let ((prev (at iv (at dv (fx- e 1)))))
+      (if (and (eq (car prev) (car ins)) (pairp (cdr (cdr (cdr prev))))
+               (equal (cdr (cdr (cdr prev))) (cdr (cdr (cdr ins)))))
+        (at dv (fx- e 1))
+        (xa-be-a64-own-same-imm ins iv dv (fx- e 1))))))
 
 ;; Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
 (def xa-be-a64-own-nth-op (op iv dv i k)

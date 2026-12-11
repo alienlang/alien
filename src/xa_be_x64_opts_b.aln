@@ -224,8 +224,9 @@
            (p3 (xa-be-x64-post-lv-br-clean p2o ref0 cold-first (xa-be-x64-fr-counted-p fr)))
            (p3h (xa-be-x64-steady-peep p3 fr has-fp-get-p call-arity-m safe-slot-min cmod-out))
            (p4 (xa-be-x64-dead-mv-clear p3h fr sv-m))
-           (p4x (xa-be-x64-fwd-imm-ovf-stores (xa-be-x64-xs-peep p4 fr has-fp-get-p safe-slot-min) safe-slot-min)))
-      (xa-be-x64-dead-slot-stores p4x fr safe-slot-min has-fp-get-p))))
+           (p4x (xa-be-x64-fwd-imm-ovf-stores (xa-be-x64-xs-peep p4 fr has-fp-get-p safe-slot-min) safe-slot-min))
+           (p4n (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min has-fp-get-p)))
+      (xa-be-x64-dead-slot-stores p4n fr safe-slot-min has-fp-get-p))))
 
 ;; Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
 (def xa-be-x64-peephole-sv (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m)
