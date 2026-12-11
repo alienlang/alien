@@ -216,9 +216,12 @@ struct AdmDbHandle {
         int64_t slot_tok;
     } mapped_segs[ADM_MAX_SEG_META];
     _Atomic uint32_t mapped_seg_count;
-    _Atomic bool ckpt_cancel_req;
-    _Atomic uint32_t ckpt_phase; /* 0 = idle, 1 = cancellable, 2 = publishing */
+    _Atomic uint64_t ckpt_state; /* bit0=cancel, bit1=publishing, bits2..63=generation */
 };
+
+#define ADM_CKPT_ST_CANCEL   UINT64_C(1)
+#define ADM_CKPT_ST_PUBLISH  UINT64_C(2)
+#define ADM_CKPT_ST_GEN_STEP UINT64_C(4)
 
 typedef int64_t (*AdmExtCallFn)(AdmShell *sh, void *arg);
 
@@ -1169,9 +1172,9 @@ static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot
         return false;
     }
     uint32_t idx = cur_n;
-    atomic_store_explicit(&db->mapped_seg_count, cur_n + 1u, memory_order_release);
     snprintf(db->mapped_segs[idx].name, sizeof(db->mapped_segs[idx].name), "%s", name);
     db->mapped_segs[idx].slot_tok = slot_tok;
+    atomic_store_explicit(&db->mapped_seg_count, cur_n + 1u, memory_order_release);
     return true;
 }
 
@@ -2069,9 +2072,65 @@ bool adm_shell_mmap_enabled(const AdmShell *shell) {
     return (shell != NULL) ? atomic_load_explicit(&shell->mmap_enabled, memory_order_acquire) : false;
 }
 
+static bool db_ckpt_cancel_requested(const AdmDbHandle *h) {
+    return (h != NULL) &&
+           ((atomic_load_explicit(&h->ckpt_state, memory_order_acquire) & ADM_CKPT_ST_CANCEL) != 0u);
+}
+
+static bool db_ckpt_consume_cancel(AdmDbHandle *h) {
+    uint64_t s = atomic_load_explicit(&h->ckpt_state, memory_order_acquire);
+    for (;;) {
+        if ((s & ADM_CKPT_ST_CANCEL) == 0u) {
+            return false;
+        }
+        uint64_t next = (s & ~UINT64_C(3)) + ADM_CKPT_ST_GEN_STEP;
+        if (atomic_compare_exchange_weak_explicit(
+                &h->ckpt_state, &s, next, memory_order_acq_rel, memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+static bool db_ckpt_enter_publish(AdmDbHandle *h) {
+    uint64_t s = atomic_load_explicit(&h->ckpt_state, memory_order_acquire);
+    for (;;) {
+        if ((s & ADM_CKPT_ST_CANCEL) != 0u) {
+            uint64_t next = (s & ~UINT64_C(3)) + ADM_CKPT_ST_GEN_STEP;
+            if (atomic_compare_exchange_weak_explicit(
+                    &h->ckpt_state, &s, next, memory_order_acq_rel, memory_order_acquire)) {
+                return false;
+            }
+            continue;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &h->ckpt_state, &s, s | ADM_CKPT_ST_PUBLISH, memory_order_acq_rel, memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+static void db_ckpt_leave_publish(AdmDbHandle *h) {
+    uint64_t s = atomic_load_explicit(&h->ckpt_state, memory_order_relaxed);
+    uint64_t next = (s & ~UINT64_C(3)) + ADM_CKPT_ST_GEN_STEP;
+    atomic_store_explicit(&h->ckpt_state, next, memory_order_release);
+}
+
 void adm_db_request_ckpt_cancel(AdmDbHandle *h) {
-    if (h != NULL && atomic_load_explicit(&h->ckpt_phase, memory_order_acquire) != 2u) {
-        atomic_store_explicit(&h->ckpt_cancel_req, true, memory_order_release);
+    if (h == NULL) {
+        return;
+    }
+    uint64_t orig = atomic_load_explicit(&h->ckpt_state, memory_order_acquire);
+    uint64_t s = orig;
+    for (;;) {
+        if ((s & (ADM_CKPT_ST_PUBLISH | ADM_CKPT_ST_CANCEL)) != 0u ||
+            (s >> 2) != (orig >> 2)) {
+            return;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &h->ckpt_state, &s, s | ADM_CKPT_ST_CANCEL,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return;
+        }
     }
 }
 
@@ -2667,8 +2726,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     db->reserved_bytes = stage1;
     db->db_incarnation_tag = atomic_fetch_add_explicit(&g_next_db_incarnation, 1u, memory_order_relaxed) + 1u;
     atomic_init(&db->mapped_seg_count, 0u);
-    atomic_init(&db->ckpt_cancel_req, false);
-    atomic_init(&db->ckpt_phase, 0u);
+    atomic_init(&db->ckpt_state, 0u);
     if (shell->use_r1_direct && seal_cfg == NULL) {
         /* 0 (or -1) = follow shell default, 1 = force on, 2 = force off (Opus M17; Sol #23). */
         if (open_opts != NULL && open_opts->mmap_override == 2) {
@@ -4526,7 +4584,7 @@ static int32_t stream_ckpt_seg_to_file(AdmDbHandle *h, AdmBuf *body, const char 
     int64_t exp_tot = -1;
     bool done = false;
     while (!done) {
-        if (atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
+        if (db_ckpt_cancel_requested(h)) {
             return ADM_ERR_BUSY;
         }
         body->len = 0u;
@@ -4591,7 +4649,7 @@ static int32_t stream_ckpt_seg_to_buf(AdmDbHandle *h, AdmBuf *body, const char *
     int64_t exp_tot = -1;
     bool done = false;
     while (!done) {
-        if (atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
+        if (db_ckpt_cancel_requested(h)) {
             free(buf);
             return ADM_ERR_BUSY;
         }
@@ -4717,7 +4775,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
         return ADM_ERR_LOCKED;
     }
     /* Check cancel flag before taking op_mu so queued cancellations are never lost (Opus L19; Sol #15). */
-    if (atomic_exchange_explicit(&h->ckpt_cancel_req, false, memory_order_acq_rel)) {
+    if (db_ckpt_consume_cancel(h)) {
         return ADM_ERR_BUSY;
     }
     pthread_mutex_lock(&h->op_mu);
@@ -4727,8 +4785,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
         return st;
     }
     clear_pending_pump_resp(h);
-    if (atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
-        atomic_store_explicit(&h->ckpt_cancel_req, false, memory_order_release);
+    if (db_ckpt_consume_cancel(h)) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_BUSY;
     }
@@ -4741,8 +4798,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
             return st;
         }
     }
-    if (atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
-        atomic_store_explicit(&h->ckpt_cancel_req, false, memory_order_release);
+    if (db_ckpt_consume_cancel(h)) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_BUSY;
     }
@@ -4839,7 +4895,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     bool do_flush = (h->dur_mode != (int32_t)ADM_DUR_MODE_NONE);
     uint64_t written_seg_len = (uint64_t)seg_bytes_n;
     st = ADM_OK;
-    if (atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
+    if (db_ckpt_cancel_requested(h)) {
         st = ADM_ERR_BUSY;
     }
 
@@ -4868,7 +4924,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
         if (st == ADM_OK && do_flush) {
             st = (int32_t)adm_store_handle_flush_file(&h->store_h, seg_name);
         }
-        if (st == ADM_OK && atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
+        if (st == ADM_OK && db_ckpt_cancel_requested(h)) {
             st = ADM_ERR_BUSY;
         }
         if (st == ADM_OK && reg_name_n > 0u) {
@@ -4924,7 +4980,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
         if (st == ADM_OK) {
             (void)adm_store_handle_close_file(&h->store_h, seg_name);
         }
-        if (st == ADM_OK && atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
+        if (st == ADM_OK && db_ckpt_cancel_requested(h)) {
             st = ADM_ERR_BUSY;
         }
         if (st == ADM_OK && reg_name_n > 0u) {
@@ -4940,7 +4996,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
                 (void)adm_store_handle_close_file(&h->store_h, reg_name);
             }
         }
-        if (st == ADM_OK && atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
+        if (st == ADM_OK && db_ckpt_cancel_requested(h)) {
             st = ADM_ERR_BUSY;
         }
         /* Pre-manifest replacement backing acquisition for mapped ADRS output (Opus C1, H9; Sol #1, #2).
@@ -4988,14 +5044,14 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     free(reg_copy);
     reg_copy = NULL;
 
-    if (st == ADM_OK && atomic_load_explicit(&h->ckpt_cancel_req, memory_order_acquire)) {
+    if (st == ADM_OK && db_ckpt_cancel_requested(h)) {
         st = ADM_ERR_BUSY;
     }
     if (st != ADM_OK) {
         free(man_copy);
         abuf_free(&body);
         if (st == ADM_ERR_BUSY) {
-            atomic_store_explicit(&h->ckpt_cancel_req, false, memory_order_release);
+            (void)db_ckpt_consume_cancel(h);
         }
         abandon_checkpoint_locked(h, seg_name, (reg_name_n > 0u) ? reg_name : NULL, (st == ADM_ERR_UNMAP_FAILED));
         pthread_mutex_unlock(&h->op_mu);
@@ -5015,10 +5071,8 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
         return (st != ADM_OK) ? st : map_admr_status(admr_st);
     }
 
-    /* Final pre-manifest cancel check immediately before writing manifest slot (Sol #15). */
-    atomic_store_explicit(&h->ckpt_phase, 2u, memory_order_release);
-    if (atomic_exchange_explicit(&h->ckpt_cancel_req, false, memory_order_acq_rel)) {
-        atomic_store_explicit(&h->ckpt_phase, 0u, memory_order_release);
+    /* Atomic pre-manifest cancel check & entry into non-cancellable publish phase (held through post-manifest tail). */
+    if (!db_ckpt_enter_publish(h)) {
         free(man_copy);
         abuf_free(&body);
         abandon_checkpoint_locked(h, seg_name, (reg_name_n > 0u) ? reg_name : NULL, false);
@@ -5029,8 +5083,6 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     /* Publish manifest slot. NEVER delete segments on failure: manifest outcome is ambiguous!
      * Any pending mapping is already tracked in h->mapped_segs and will be force-revoked on close/drain. */
     st = (int32_t)adm_store_handle_write_manifest_slot(&h->store_h, (int)tslot, man_copy, man_bytes_n);
-    atomic_store_explicit(&h->ckpt_phase, 0u, memory_order_release);
-    atomic_store_explicit(&h->ckpt_cancel_req, false, memory_order_release);
     free(man_copy);
     if (st != ADM_OK) {
         body.len = 0u;
@@ -5039,6 +5091,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
         mv_put_int(&body, mgen);
         (void)send_op_scratch(h, ADM_OP_MANIFEST_FAILED, &body, &ckpt_resp, &ckpt_len, &admr_st, &cur);
         abuf_free(&body);
+        db_ckpt_leave_publish(h);
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
@@ -5053,12 +5106,14 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     st = send_op_scratch(h, ADM_OP_MANIFEST_PUBLISHED, &body, &pub_resp, &pub_len, &admr_st, &cur);
     if (st != ADM_OK) {
         abuf_free(&body);
+        db_ckpt_leave_publish(h);
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
     if (admr_st != ADM_ADMR_STATUS_OK) {
         abuf_free(&body);
         st = deliver_pump_resp(h, pub_resp, pub_len, resp_buf, resp_cap, out_resp_len);
+        db_ckpt_leave_publish(h);
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
@@ -5071,6 +5126,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     uint8_t *pub_copy = (uint8_t *)malloc(pub_len);
     if (pub_copy == NULL) {
         abuf_free(&body);
+        db_ckpt_leave_publish(h);
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
@@ -5117,6 +5173,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     abuf_free(&body);
     st = deliver_pump_resp(h, pub_copy, pub_len, resp_buf, resp_cap, out_resp_len);
     free(pub_copy);
+    db_ckpt_leave_publish(h);
     pthread_mutex_unlock(&h->op_mu);
     return st;
 }

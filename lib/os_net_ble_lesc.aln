@@ -179,10 +179,16 @@
   (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
     (push-u32-le (push-u32-le sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
 
-  ;; Compute canonical 32-byte SHA-256 target digest for WL-CONSENT-BLE-PAIR.
+  ;; Compute canonical 32-byte SHA-256 target digest for WL-CONSENT-BLE-PAIR ("" for any out-of-domain field).
   (def ble-lesc-consent-target-digest ((boot-id i64) (radio-id i64) (attach-gen i64)
                                        (sess-epoch i64) (rf-power-epoch i64) (conn-gen i64)
                                        (peer-at i64) (peer-addr str) (numeric-code i64)) -> str
+    (if (not (and (wla/os-wl-valid-id-p boot-id) (wla/os-wl-valid-id-p radio-id)
+                  (wla/os-wl-valid-id-p attach-gen) (wla/os-wl-valid-id-p sess-epoch)
+                  (wla/os-wl-valid-id-p rf-power-epoch) (wla/os-wl-valid-id-p conn-gen)
+                  (or (fx= peer-at 0) (fx= peer-at 1)) (fx= (len peer-addr) 6)
+                  (fx>= numeric-code 0) (fx<= numeric-code 999999)))
+      ""
     (let* (((sb !strbuf) (strbuf-new 79))
            ((sb !strbuf) (strbuf-push-str! sb "WL-CONSENT-BLE-PAIR"))
            ((sb !strbuf) (strbuf-push-byte! sb 0))
@@ -195,7 +201,7 @@
            ((sb !strbuf) (strbuf-push-byte! sb (fxand peer-at 255)))
            ((sb !strbuf) (strbuf-push-str! sb peer-addr))
            ((sb !strbuf) (push-u32-le sb numeric-code)))
-      (cr/sha256 (strbuf-to-str sb))))
+      (cr/sha256 (strbuf-to-str sb)))))
 
   ;; Return true iff KeySlotId carries positive slot-id and gen within ACC_MAX_ID.
   (def- slot-valid-p ((k abi/KeySlotId)) -> bool

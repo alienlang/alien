@@ -836,6 +836,73 @@
                                     (and (sj/jget-bool a3 "d2_ok" nil) (not (sj/jget-bool c3 "active_headline" t)))
                                     (cat "same-K_base measured pipelined row failed to withdraw NL1: " (sj/jget-str a3 "d2_err" ""))))))))
 
+  ;; Build R590 BP-41 pins on the r313 NL1 fixture: (0) a measured pipelined pair of another metric family
+  ;; (memory) on the same K_base fields does not withdraw the decode headline, (1) a C-only stale and (2) an
+  ;; A-only stale pipelined decode pair do not withdraw it, (3) a measured same-K_base pipelined pair linked
+  ;; only through paired_ampk_row_id still withdraws it.
+  (def- build-r590-specs ((dir str)) -> (list (map str any)) !fs
+    (let* ((d3 (sh/path-join dir "r590_bp41"))
+           (_ (sh/mkdir-p d3))
+           (corpus (fb/mk-verified-corpus 4 4 4))
+           (csha (get corpus "corpus_sha256"))
+           (models (fb/base-models-pins))
+           (p1 (mk-win-pair "r5a" "s1" "E1" "EX1" "on" "no-lookahead" "llama.cpp" t))
+           (p2 (mk-win-pair "r5b" "s2" "E1" "EX1" "on" "no-lookahead" "llama.cpp" t))
+           (pp (mk-win-pair "r5onp1" "p1" "E1" "EX1" "on" "pipelined" "llama.cpp" t))
+           (eng1 (get (car p1) "engine_sha256"))
+           (qa1 (mk-dec-qarch-ev d3 "qa1" "QA_R5" (car p1) csha 1.0))
+           (qc1 (mk-dec-qarch-ev d3 "qc1" "QC_R5" (cdr p1) csha 1.0))
+           (c1 (chain-list (list qa1 qc1
+                                 (mk-reg-ev d3 "NL1" "decode" 1 2 "s" (car p1) (cdr p1) "bnl1.json")
+                                 (mk-start-ev "NL1" "decode" "s1" "n1" "100" eng1)
+                                 (mk-term-ev d3 "NL1" "decode" "s1" "n1" "200" t (car p1) (cdr p1) (vec "QA_R5" "QC_R5") "tnl1.json")
+                                 (mk-start-ev "NL1" "decode" "s2" "n2" "300" eng1)
+                                 (mk-term-ev d3 "NL1" "decode" "s2" "n2" "400" t (car p2) (cdr p2) (vec "QA_R5" "QC_R5") "tnl2.json"))
+                           (fb/jn) nil))
+           (hc-on (vec (mk-hc "NL1" "decode" "pass" nil t 1 0 1.2 1.2 1.2 0 0)))
+           (hc-off (vec (mk-hc "NL1" "decode" "pass" nil nil 1 0 1.2 1.2 1.2 0 0)))
+           (pa (car pp))
+           (pc (cdr pp))
+           (fx0 (mk-coh-spec d3 (cdr c1) (car c1)
+                             (vec (car p1) (cdr p1) (car p2) (cdr p2)
+                                  (put pa "metric_family" "memory") (put pc "metric_family" "memory"))
+                             hc-on (vec) corpus models nil))
+           (fx1 (mk-coh-spec d3 (cdr c1) (car c1)
+                             (vec (car p1) (cdr p1) (car p2) (cdr p2) pa (put pc "status" "stale"))
+                             hc-on (vec) corpus models nil))
+           (fx2 (mk-coh-spec d3 (cdr c1) (car c1)
+                             (vec (car p1) (cdr p1) (car p2) (cdr p2) (put pa "status" "stale") pc)
+                             hc-on (vec) corpus models nil))
+           (fx3 (mk-coh-spec d3 (cdr c1) (car c1)
+                             (vec (car p1) (cdr p1) (car p2) (cdr p2) pa
+                                  (put (del pc "matched_to_row_id") "paired_ampk_row_id" (get pa "row_id")))
+                             hc-off (vec) corpus models nil)))
+      (list fx0 fx1 fx2 fx3)))
+
+  ;; Run R590 BP-41 metric-family, single-row-status & paired_ampk_row_id pins; returns failure count.
+  (def- run-r590-checks ((gen-bin str) (cdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ar (fb/run-eval-batch gen-bin cdir "coh_r590" (build-r590-specs cdir)))
+           (a0 (at ar 0))
+           (a1 (at ar 1))
+           (a2 (at ar 2))
+           (a3 (at ar 3))
+           (c0 (sj/jget-map (sj/jget-map a0 "cohorts" (map)) "NL1|decode" (map)))
+           (c1 (sj/jget-map (sj/jget-map a1 "cohorts" (map)) "NL1|decode" (map)))
+           (c2 (sj/jget-map (sj/jget-map a2 "cohorts" (map)) "NL1|decode" (map)))
+           (c3 (sj/jget-map (sj/jget-map a3 "cohorts" (map)) "NL1|decode" (map))))
+      (fx+ (fb/check-true "r590-pipe-memory-row-keeps-nl"
+                          (and (sj/jget-bool a0 "d2_ok" nil) (sj/jget-bool c0 "active_headline" nil))
+                          (cat "pipelined memory pair withdrew the decode headline: " (sj/jget-str a0 "d2_err" "")))
+           (fx+ (fb/check-true "r590-pipe-c-stale-keeps-nl"
+                               (and (sj/jget-bool a1 "d2_ok" nil) (sj/jget-bool c1 "active_headline" nil))
+                               (cat "stale C pipelined row withdrew the decode headline: " (sj/jget-str a1 "d2_err" "")))
+                (fx+ (fb/check-true "r590-pipe-a-stale-keeps-nl"
+                                    (and (sj/jget-bool a2 "d2_ok" nil) (sj/jget-bool c2 "active_headline" nil))
+                                    (cat "stale A pipelined row withdrew the decode headline: " (sj/jget-str a2 "d2_err" "")))
+                     (fb/check-true "r590-pipe-paired-ampk-withdraws-nl"
+                                    (and (sj/jget-bool a3 "d2_ok" nil) (not (sj/jget-bool c3 "active_headline" t)))
+                                    (cat "paired_ampk_row_id pipelined pair failed to withdraw NL1: " (sj/jget-str a3 "d2_err" ""))))))))
+
   ;; Run all Family 3 (stats, JCS, exec_artifact_sha256, cohorts, integrity_repair) fixtures; returns failure count.
   (def run-cohort-and-exec-fixtures ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((cdir (sh/path-join scratch "coh_fx"))
@@ -945,10 +1012,11 @@
                           (fx+ (fb/check-eq "stat-thermal-insuff" (sj/jget-str (at er 5) "verdict" "") "insufficient")
                                (fb/check-eq "stat-drift-replay-insuff" (sj/jget-str (at er 6) "verdict" "") "insufficient")))))
            (f313 (run-r313-audit-checks gen-bin cdir))
-           (tot (fx+ f313
+           (f590 (run-r590-checks gen-bin cdir))
+           (tot (fx+ (fx+ f313 f590)
                      (fx+ (fx+ (fx+ fs0 fs1) (fx+ fs2 fs3))
                           (fx+ (fx+ (fx+ fc0 fc1) (fx+ fc2 fc3)) (fx+ fc4 (fx+ (fx+ fr0 fr1) (fx+ fr2 (fx+ fe0 fe1)))))))))
       (if (fx= tot 0)
-        (print "[PASS] bench_protocol stats, JCS, real A.7 exec_artifact_sha256, cohorts, & integrity_repair (58 fixtures)")
+        (print "[PASS] bench_protocol stats, JCS, real A.7 exec_artifact_sha256, cohorts, & integrity_repair (62 fixtures)")
         nil)
       tot)))
