@@ -950,7 +950,7 @@
   ;; TJ: strings are shown one by one; a kerning number of at least 0.95 half-space widths inserts a space when the
   ;; run does not already end with one.
   (def- op-tjarr ((st TS) (xs (vec po/Obj)) (i i64)) -> TS
-    (if (fx>= i (len xs)) st
+    (if (or (fx>= i (len xs)) (over? st)) st
       (let ((o (at xs i)))
         (op-tjarr (match o
                     ((po/PStr _) (op-tj st o))
