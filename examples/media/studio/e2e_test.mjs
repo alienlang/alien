@@ -23,6 +23,8 @@ import {
   encodeRgbaFrame,
   toRgba8,
   PRESETS,
+  STUDIO_WASM_OPTS,
+  studioDecodeLimits,
 } from './studio.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -33,7 +35,7 @@ const wasmBytes = new Uint8Array(fs.readFileSync(wasmPath));
 const mod = new WebAssembly.Module(wasmBytes);
 assert.equal(WebAssembly.Module.imports(mod).length, 0, 'Wasm32 module must have 0 host imports');
 
-const media = new AlienMediaWasm(mod, { expectedProfile: 1 });
+const media = new AlienMediaWasm(mod, STUDIO_WASM_OPTS);
 try {
   // 1. Generate built-in studio samples via live Wasm32 encoder
   const samples = generateBuiltinSamples(media);
@@ -102,10 +104,25 @@ try {
     report.push(`${fmt.name}=${out.byteLength}B`);
   }
 
+  // 7. Verify large phone-scale photo (>2048px wide, e.g. 2200x1100) decodes with studio limits
+  const lw = 2200;
+  const lh = 1100;
+  const bigRgba = new Uint8Array(lw * lh * 4);
+  for (let i = 0; i < bigRgba.length; i += 4) {
+    bigRgba[i] = 64;
+    bigRgba[i + 1] = 128;
+    bigRgba[i + 2] = 192;
+    bigRgba[i + 3] = 255;
+  }
+  const bigJpg = encodeRgbaFrame(media, bigRgba, lw, lh, AMM_FMT_JPEG, 75);
+  const bigDec = media.decode(bigJpg, studioDecodeLimits(true));
+  assert.equal(bigDec.width, lw, 'large phone-scale JPEG width mismatch');
+  assert.equal(bigDec.height, lh, 'large phone-scale JPEG height mismatch');
+
   const rtName = typeof Bun !== 'undefined' ? `Bun ${Bun.version}` : `Node ${process.version}`;
   console.log(
     `[PASS] Mobile Media Studio E2E (${rtName}): 0-import Wasm32, EXIF-6 swap 192x128->128x192, ` +
-      `6 presets, 4 encoders (${report.join(', ')})`,
+      `2200x1100 phone-scale photo, 6 presets, 4 encoders (${report.join(', ')})`,
   );
 } finally {
   media.dispose();
