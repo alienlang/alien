@@ -322,8 +322,8 @@ function xaAirOptKbK(c) {
 
 /**
  * Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
- * the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
- * range, which only code no execution reaches can produce, gives up to nil.
+ * the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+ * a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
  */
 /** @param {bigint} s */
 function xaAirOptKbMk(src, s, m, lo, hi) {
@@ -333,10 +333,15 @@ function xaAirOptKbMk(src, s, m, lo, hi) {
     return xaAirOptKbK(0n);
   } else {
     const pos = al_bool((m >= 0n));
-    const lo1 = ((al_truthy(pos) && ((lo === null) || (lo < 0n))) ? 0n : lo);
-    const hi1 = ((al_truthy(pos) && ((hi === null) || (hi > m))) ? m : hi);
+    const step = ((al_mod(m, 2n) === 0n) ? xaAirOptKbLowStep(m, 1n) : 1n);
+    const lo0 = ((al_truthy(pos) && ((lo === null) || (lo < 0n))) ? 0n : lo);
+    const hi0 = ((al_truthy(pos) && ((hi === null) || (hi > m))) ? m : hi);
+    const lo1 = ((step > 1n) ? xaAirOptKbAlignLo(lo0, step) : lo0);
+    const hi1 = ((step > 1n) ? xaAirOptKbAlignHi(hi0, step) : hi0);
     const both = (al_bool((!(lo1 === null))) && al_bool((!(hi1 === null))));
-    if ((al_truthy(both) && (lo1 > hi1))) {
+    if (((!(lo1 === null)) && (lo1 > 9223372036854775807n))) {
+      return null;
+    } else if ((al_truthy(both) && (lo1 > hi1))) {
       return null;
     } else if ((al_truthy(both) && (lo1 === hi1))) {
       return xaAirOptKbK(lo1);

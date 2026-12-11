@@ -1642,7 +1642,8 @@ private fun xaAirOptStHcaseKeptP(): Any? {
         xaAirFnBlocks(hfn).size == 3L &&
         lv.first != null &&
         lfn != null &&
-        xaAirFnBlocks(lfn).size == 3L)
+        xaAirFnBlocks(lfn).size == 3L &&
+        xaAirIpa2SoundnessStP() != null)
 }
 
 // Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum

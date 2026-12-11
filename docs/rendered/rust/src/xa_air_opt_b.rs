@@ -2153,11 +2153,7 @@ pub fn xa_air_opt_l_dp_insts(insts: Vec<Val>, i: i64, n: i64, st: Val, gsubst: V
             (if al_truthy(&(no_tc_p)) { xa_air_opt_l_dp_nogc_call_p(op, attrs) } else { None })
         };
         let ptr_m0 = (if ((!al_truthy(&(has_ptr))) || al_truthy(&(keep_ptr))) { ptr_m } else { HashMap::new() });
-        let add_m0 = if ((!al_truthy(&(has_add))) || al_truthy(&(keep_add))) {
-            add_m
-        } else {
-            xa_air_opt_dp_keep_vbits(map_keys(add_m), add_m, HashMap::new())
-        };
+        let add_m0 = (if ((!al_truthy(&(has_add))) || al_truthy(&(keep_add))) { add_m } else { HashMap::new() });
         let srng1 = if (al_truthy(&(one)) && (dty == "i64")) {
             xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng)
         } else {
