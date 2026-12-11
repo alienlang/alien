@@ -317,70 +317,79 @@
     used-m))
 
 ;; Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
-;; xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
-(def xa-be-x64-dss-scan (xs used-m)
+;; xa-be-x64-dss-nhr-mark); returns `'bail` if an unaligned negative-rbp access or an `lea` targeting the raw/tmp region
+;; `[safe-slot-min, gc-floor)` escapes.
+(def xa-be-x64-dss-scan-ex (xs gc-floor safe-slot-min used-m)
   (if (null xs)
     used-m
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
-        (20 (xa-be-x64-dss-scan (cdr xs) (xa-be-x64-dss-nhr-mark (nth 1 ins) used-m)))
+        (20 (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (xa-be-x64-dss-nhr-mark (nth 1 ins) used-m)))
         ((2 38 135 143 245)
          (if (fx= (nth 2 ins) 5)
            (let ((off (nth 3 ins)))
              (if (fx< off 0)
                (if (not (fx= (fxand off 7) 0))
                  'bail
-                 (xa-be-x64-dss-scan (cdr xs) (if (has used-m off) used-m (put used-m off t))))
-               (xa-be-x64-dss-scan (cdr xs) used-m)))
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
+                 (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (if (has used-m off) used-m (put used-m off t))))
+               (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((95 114)
          (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0))
            (if (not (fx= (fxand (nth 3 ins) 7) 0))
              'bail
-             (xa-be-x64-dss-scan (cdr xs) (put used-m (nth 3 ins) t)))
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
+             (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (put used-m (nth 3 ins) t)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((81 97 111 126 134 171)
          (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0))
            (if (not (fx= (fxand (nth 3 ins) 7) 0))
              'bail
-             (xa-be-x64-dss-scan (cdr xs) (xa-be-x64-dss-mark-span (nth 3 ins) 16 used-m)))
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
+             (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (xa-be-x64-dss-mark-span (nth 3 ins) 16 used-m)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((106 121 127)
          (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0))
            (if (not (fx= (fxand (nth 3 ins) 7) 0))
              'bail
-             (xa-be-x64-dss-scan (cdr xs) (xa-be-x64-dss-mark-span (nth 3 ins) 32 used-m)))
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
+             (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (xa-be-x64-dss-mark-span (nth 3 ins) 32 used-m)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((98 151)
          (if (and (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
            (if (not (fx= (fxand (nth 2 ins) 7) 0))
              'bail
-             (xa-be-x64-dss-scan (cdr xs) (xa-be-x64-dss-mark-span (nth 2 ins) 16 used-m)))
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
+             (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (xa-be-x64-dss-mark-span (nth 2 ins) 16 used-m)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((107 122 128)
          (if (and (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
            (if (not (fx= (fxand (nth 2 ins) 7) 0))
              'bail
-             (xa-be-x64-dss-scan (cdr xs) (xa-be-x64-dss-mark-span (nth 2 ins) 32 used-m)))
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
+             (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (xa-be-x64-dss-mark-span (nth 2 ins) 32 used-m)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((39 136 144 96 115)
          (if (and (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
            (if (not (fx= (fxand (nth 2 ins) 7) 0))
              'bail
-             (xa-be-x64-dss-scan (cdr xs) (put used-m (nth 2 ins) t)))
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
-        ((14 148)
-         (if (and (fx= (nth 2 ins) 5) (fx< (if (fx= op 14) (nth 3 ins) (nth 5 ins)) 0))
+             (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (put used-m (nth 2 ins) t)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
+        (14
+         (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) gc-floor) (fx>= (nth 3 ins) safe-slot-min))
            'bail
-           (xa-be-x64-dss-scan (cdr xs) used-m)))
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
+        (148
+         (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5))
+           'bail
+           (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((40 42 44 187 196 197 120 246 247)
-         (if (fx= (nth 2 ins) 5) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
+         (if (fx= (nth 2 ins) 5) 'bail (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
         ((41 43 45 188 190 248 72 73 74)
-         (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
-        (210 (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
-        (211 (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
-        (else (xa-be-x64-dss-scan (cdr xs) used-m))))))
+         (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
+        (210 (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
+        (211 (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'bail (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m)))
+        (else (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min used-m))))))
+
+;; Backwards-compatible 2-argument dead-slot-store scanner (bails on any negative `lea [rbp+off]`).
+(def xa-be-x64-dss-scan (xs used-m)
+  (xa-be-x64-dss-scan-ex xs 0 -1000000000 used-m))
 
 ;; Drop stores `(3 5 off r)` / `(142 5 off imm)` to raw/tmp slots strictly below `gc-floor` that are never read.
 (def xa-be-x64-dss-filter (xs gc-floor safe-slot-min used-m acc)
@@ -404,7 +413,7 @@
             (fx>= safe-slot-min gc-floor)
             (fx>= (fx- 0 (xa-be-x64-fr-tot-bytes fr)) gc-floor))
       ir
-      (let ((used-m (xa-be-x64-dss-scan ir (map))))
+      (let ((used-m (xa-be-x64-dss-scan-ex ir gc-floor safe-slot-min (map))))
         (if (or (eq used-m 'bail) (not (xa-be-x64-dss-any-dead-p ir gc-floor safe-slot-min used-m)))
           ir
           (xa-be-x64-dss-filter ir gc-floor safe-slot-min used-m nil))))))
@@ -1816,7 +1825,9 @@
   (if (fx> cur hi) bad-m (xa-be-x64-lv-mark-bad-loop (fx+ cur 8) hi (put bad-m cur t))))
 
 ;; Prescan `xs` for strictly block-local 1-to-1 store->single-load raw stack slots (`off < gc-lo`, `off >= safe-min`).
-;; Fails closed (returns nil) if `rbp` escapes via `lea`, the frame header is written, or an unknown op writes `rbp`.
+;; Fails closed (returns nil) if `rbp` escapes into `[safe-min, gc-lo)` via `lea`, the frame header is written, or an
+;; unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
+;; without poisoning GPR emergency-scratch elimination on that slot.
 (def- xa-be-x64-lv-ls-scan (xs gc-lo safe-min defd-m read-m bad-m)
   (if (null xs)
     (xa-be-x64-lv-ls-filter (map-keys read-m) bad-m (map))
@@ -1829,16 +1840,33 @@
            (cond
              ((and (fx<= off -1) (fx>= off -15)) nil)
              ((and (fx< off gc-lo) (fx>= off safe-min) (fx= (fxand off 7) 0) (not (has bad-m off)))
-              (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (put defd-m off t) read-m bad-m))
+              (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (put defd-m off 'gpr) read-m bad-m))
              (t (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m (xa-be-x64-lv-mark-bad-span off 8 bad-m))))))
         ((and (fx= op 2) (fx= (nth 2 ins) 5))
          (let ((off (nth 3 ins)))
            (if (and (fx< off gc-lo) (fx>= off safe-min) (fx= (fxand off 7) 0)
-                    (has defd-m off) (not (has bad-m off)))
+                    (eq (get defd-m off) 'gpr) (not (has bad-m off)))
              (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (del defd-m off) (put read-m off t) bad-m)
              (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (del defd-m off) read-m (xa-be-x64-lv-mark-bad-span off 8 bad-m)))))
-        ((or (and (fx= op 14) (fx= (nth 2 ins) 5))
-             (and (fx= op 148) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5))))
+        ((and (fx= op 96) (fx= (nth 1 ins) 5))
+         (let ((off (nth 2 ins)))
+           (cond
+             ((and (fx<= off -1) (fx>= off -15)) nil)
+             ((and (fx< off gc-lo) (fx>= off safe-min) (fx= (fxand off 7) 0) (not (has bad-m off)))
+              (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (put defd-m off 'xmm) read-m bad-m))
+             (t (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m (xa-be-x64-lv-mark-bad-span off 8 bad-m))))))
+        ((and (fx= op 95) (fx= (nth 2 ins) 5))
+         (let ((off (nth 3 ins)))
+           (if (and (fx< off gc-lo) (fx>= off safe-min) (fx= (fxand off 7) 0)
+                    (eq (get defd-m off) 'xmm) (not (has bad-m off)))
+             (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (del defd-m off) read-m bad-m)
+             (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (del defd-m off) read-m (xa-be-x64-lv-mark-bad-span off 8 bad-m)))))
+        ((and (fx= op 14) (fx= (nth 2 ins) 5))
+         (let ((off (nth 3 ins)))
+           (if (or (fx>= off gc-lo) (fx< off safe-min))
+             (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m)
+             nil)))
+        ((and (fx= op 148) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
          nil)
         ((or (equal ins '(18 5)) (equal ins '(19 5)) (equal ins '(1 5 4)) (equal ins '(1 4 5)))
          (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m))
@@ -1849,10 +1877,10 @@
            (if (and (fx<= off -1) (fx>= off -15))
              nil
              (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m (xa-be-x64-lv-mark-bad-span off 8 bad-m)))))
-        ((and (or (fx= op 81) (fx= op 95) (fx= op 97) (fx= op 106) (fx= op 111) (fx= op 114) (fx= op 121)
+        ((and (or (fx= op 81) (fx= op 97) (fx= op 106) (fx= op 111) (fx= op 114) (fx= op 121)
                   (fx= op 126) (fx= op 127) (fx= op 134) (fx= op 171)) (fx= (nth 2 ins) 5))
          (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m (xa-be-x64-lv-mark-bad-span (nth 3 ins) 32 bad-m)))
-        ((and (or (fx= op 96) (fx= op 98) (fx= op 107) (fx= op 115) (fx= op 122) (fx= op 128) (fx= op 151)) (fx= (nth 1 ins) 5))
+        ((and (or (fx= op 98) (fx= op 107) (fx= op 115) (fx= op 122) (fx= op 128) (fx= op 151)) (fx= (nth 1 ins) 5))
          (let ((off (nth 2 ins)))
            (if (and (fx<= off -1) (fx>= off -39))
              nil
@@ -1868,6 +1896,17 @@
              (fx= (fxand (xa-be-x64-lv-step ins 131071 nil nil nil 65535) 32) 0))
          nil)
         (t (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m))))))
+
+;; True when block-local raw slot `off` is never read in the remaining block suffix `xs` before overwrite or segment end.
+(def xa-be-x64-lv-local-slot-dead-p (xs off)
+  (if (null xs)
+    t
+    (let* ((x (car xs)) (op (car x)))
+      (cond
+        ((and (or (fx= op 2) (fx= op 95)) (fx= (nth 2 x) 5) (fx= (nth 3 x) off)) nil)
+        ((and (or (fx= op 3) (fx= op 96)) (fx= (nth 1 x) 5) (fx= (nth 2 x) off)) t)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60)) t)
+        (t (xa-be-x64-lv-local-slot-dead-p (cdr xs) off))))))
 
 ;; Keep only offsets in `ks` absent from `bad-m` (returning nil when none qualify).
 (def- xa-be-x64-lv-ls-filter (ks bad-m acc)
