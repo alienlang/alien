@@ -54,35 +54,52 @@
           (skip-hspace s (fx+ i 1) end)
           i))))
 
-  ;; Check each byte of a Git ref name for controls, DEL, invalid ref punctuation, or traversal patterns.
+  ;; True iff s[pos..pos+5) equals ".lock" (1668246574 = little-endian ".loc", 107 = 'k'; caller checks bounds).
+  (def- dot-lock-at? ((s str) (pos i64)) -> bool
+    (and (fx= (bytes-u32-at s pos) 1668246574) (fx= (byte s (fx+ pos 4)) 107)))
+
+  ;; Check each byte of a Git ref name span s[start..end) for controls, DEL, invalid punctuation, or traversal patterns.
   ;; Non-ASCII UTF-8 bytes (>= 0x80) are allowed, matching git-check-ref-format.
-  (def- ref-bytes-ok? ((s str) (i i64) (n i64) (prev i64)) -> bool
-    (if (fx>= i n)
+  (def- ref-bytes-ok? ((s str) (start i64) (i i64) (end i64) (prev i64)) -> bool
+    (if (fx>= i end)
       t
       (let ((c (byte s i)))
         (cond
+          ((and (fx>= c 95) (fx<= c 122)) (ref-bytes-ok? s start (fx+ i 1) end 0))
+          ((and (fx>= c 65) (fx<= c 90)) (ref-bytes-ok? s start (fx+ i 1) end 0))
+          ((and (fx>= c 48) (fx<= c 57)) (ref-bytes-ok? s start (fx+ i 1) end 0))
+          ((fx= c 45) (ref-bytes-ok? s start (fx+ i 1) end 0))
+          ((fx= c 47)
+           (if (or (fx= prev 47) (and (fx>= (fx- i start) 5) (dot-lock-at? s (fx- i 5))))
+             nil
+             (ref-bytes-ok? s start (fx+ i 1) end 47)))
+          ((fx= c 46)
+           (if (or (fx= prev 46) (fx= prev 47))
+             nil
+             (ref-bytes-ok? s start (fx+ i 1) end 46)))
+          ((fx>= c 128) (ref-bytes-ok? s start (fx+ i 1) end 0))
           ((or (fx<= c 32) (fx= c 127) (fx= c 92) (fx= c 126) (fx= c 94) (fx= c 58)
                (fx= c 63) (fx= c 42) (fx= c 91))
            nil)
-          ((and (fx= c 47) (fx= prev 47)) nil)
-          ((and (fx= c 46) (fx= prev 46)) nil)
-          ((and (fx= c 46) (fx= prev 47)) nil)
           ((and (fx= c 123) (fx= prev 64)) nil)
-          ((and (fx= c 47) (fx>= i 5) (bytes-span-eq s (fx- i 5) ".lock")) nil)
-          (t (ref-bytes-ok? s (fx+ i 1) n c))))))
+          (t (ref-bytes-ok? s start (fx+ i 1) end c))))))
+
+  ;; Validate a Git reference name span s[start..end) without allocating a substring.
+  (def- valid-ref-span? ((s str) (start i64) (end i64)) -> bool
+    (let ((n (fx- end start)))
+      (and (fx> n 0)
+           (fx<= n 1024)
+           (not (and (fx= n 1) (fx= (byte s start) 64)))
+           (not (fx= (byte s start) 47))
+           (not (fx= (byte s start) 46))
+           (not (fx= (byte s (fx- end 1)) 47))
+           (not (fx= (byte s (fx- end 1)) 46))
+           (not (and (fx>= n 5) (dot-lock-at? s (fx- end 5))))
+           (ref-bytes-ok? s start start end 0))))
 
   ;; Validate a Git reference name against path traversal and git-check-ref-format disallowed bytes.
   (def valid-ref-name? ((name str)) -> bool
-    (let ((n (len name)))
-      (and (fx> n 0)
-           (fx<= n 1024)
-           (not (equal name "@"))
-           (not (fx= (byte name 0) 47))
-           (not (fx= (byte name 0) 46))
-           (not (fx= (byte name (fx- n 1)) 47))
-           (not (fx= (byte name (fx- n 1)) 46))
-           (not (and (fx>= n 5) (bytes-span-eq name (fx- n 5) ".lock")))
-           (ref-bytes-ok? name 0 n 0))))
+    (valid-ref-span? name 0 (len name)))
 
   ;; Parse the contents of a Git loose ref or HEAD file ("ref: <name>" or 40-char hex OID).
   (def parse-ref-text ((text str)) -> (res/Result GitRefTarget str)
@@ -91,11 +108,11 @@
            (n (fx- end start)))
       (cond
         ((fx= n 0) (res/Err "git: empty ref file"))
-        ((and (fx>= n 4) (bytes-span-eq text start "ref:"))
-         (let* ((tstart (skip-hspace text (fx+ start 4) end))
-                (target (sub text tstart end)))
-           (if (valid-ref-name? target)
-             (res/Ok (SymRef target))
+        ;; 979789170 = little-endian "ref:".
+        ((and (fx>= n 4) (fx= (bytes-u32-at text start) 979789170))
+         (let ((tstart (skip-hspace text (fx+ start 4) end)))
+           (if (valid-ref-span? text tstart end)
+             (res/Ok (SymRef (sub text tstart end)))
              (res/Err "git: invalid symbolic ref target"))))
         ((fx= n 40)
          (match (obj/oid-from-hex-span text start)
@@ -103,9 +120,9 @@
            ((res/Ok oid) (res/Ok (DirectRef oid)))))
         (t (res/Err "git: malformed ref file")))))
 
-  ;; Scan packed-refs lines, collecting ref-to-oid and optional peeled-tag-to-oid maps.
+  ;; Scan packed-refs lines in place into affine !maps, collecting ref-to-oid and optional peeled-tag-to-oid maps.
   (def- packed-refs-loop ((text str) (pos i64) (n i64) (last-ref str)
-                          (refs (map str str)) (peeled (map str str)))
+                          (refs (!map str str)) (peeled (!map str str)) (want-peeled bool))
     -> (res/Result (pair (map str str) (map str str)) str)
     (if (fx>= pos n)
       (res/Ok (cons refs peeled))
@@ -115,34 +132,41 @@
              (nxt (if (fx< nl 0) n (fx+ nl 1)))
              (ll (fx- eol pos)))
         (cond
-          ((fx= ll 0) (packed-refs-loop text nxt n last-ref refs peeled))
-          ((fx= (byte text pos) 35) (packed-refs-loop text nxt n "" refs peeled))
+          ((fx= ll 0) (packed-refs-loop text nxt n last-ref refs peeled want-peeled))
+          ((fx= (byte text pos) 35) (packed-refs-loop text nxt n "" refs peeled want-peeled))
           ((fx= (byte text pos) 94)
            (if (or (fx= (len last-ref) 0) (not (fx= ll 41)))
              (res/Err "git: malformed peeled line in packed-refs")
              (match (obj/oid-from-hex-span text (fx+ pos 1))
                ((res/Err m) (res/Err m))
-               ((res/Ok poid) (packed-refs-loop text nxt n last-ref refs (put peeled last-ref poid))))))
+               ((res/Ok poid)
+                (let (((p1 (!map str str)) (if want-peeled (put peeled last-ref poid) peeled)))
+                  (packed-refs-loop text nxt n last-ref refs p1 want-peeled))))))
           ((or (fx< ll 42) (not (fx= (byte text (fx+ pos 40)) 32)))
            (res/Err "git: malformed entry in packed-refs"))
+          ((not (valid-ref-span? text (fx+ pos 41) eol))
+           (res/Err "git: invalid ref name in packed-refs"))
           (t
-           (let ((rname (sub text (fx+ pos 41) eol)))
-             (if (not (valid-ref-name? rname))
-               (res/Err "git: invalid ref name in packed-refs")
-               (match (obj/oid-from-hex-span text pos)
-                 ((res/Err m) (res/Err m))
-                 ((res/Ok oid)
-                  (packed-refs-loop text nxt n rname (put refs rname oid) peeled))))))))))
+           (match (obj/oid-from-hex-span text pos)
+             ((res/Err m) (res/Err m))
+             ((res/Ok oid)
+              (let* ((rname (sub text (fx+ pos 41) eol))
+                     ((r1 (!map str str)) (put refs rname oid)))
+                (packed-refs-loop text nxt n rname r1 peeled want-peeled)))))))))
 
   ;; Parse a Git packed-refs file into (refs-map . peeled-map), both mapping ref names to 20-byte OIDs.
   (def parse-packed-refs-peeled ((text str)) -> (res/Result (pair (map str str) (map str str)) str)
-    (packed-refs-loop text 0 (len text) "" (map) (map)))
+    (let (((r0 (!map str str)) (map))
+          ((p0 (!map str str)) (map)))
+      (packed-refs-loop text 0 (len text) "" r0 p0 t)))
 
   ;; Parse a Git packed-refs file into a map from ref name to raw 20-byte OID.
   (def parse-packed-refs ((text str)) -> (res/Result (map str str) str)
-    (match (parse-packed-refs-peeled text)
-      ((res/Err m) (res/Err m))
-      ((res/Ok pr) (res/Ok (car pr)))))
+    (let (((r0 (!map str str)) (map))
+          ((p0 (!map str str)) (map)))
+      (match (packed-refs-loop text 0 (len text) "" r0 p0 nil)
+        ((res/Err m) (res/Err m))
+        ((res/Ok pr) (res/Ok (car pr))))))
 
   ;; Parse a `.git` file containing "gitdir: <path>" (used by worktrees and submodules).
   (def parse-gitdir-file ((text str)) -> (res/Result str str)
@@ -150,28 +174,35 @@
            (nl (bytes-find-byte-in text 0 n 10))
            (eol0 (if (fx< nl 0) n nl))
            (eol (if (and (fx> eol0 0) (fx= (byte text (fx- eol0 1)) 13)) (fx- eol0 1) eol0)))
-      (if (or (fx< eol 8) (not (bytes-span-eq text 0 "gitdir:")))
+      ;; 16451345631701351 = little-endian 7-byte "gitdir:".
+      (if (or (fx< eol 8) (not (fx= (bytes-u56-at text 0) 16451345631701351)))
         (res/Err "git: malformed .git gitdir file")
         (let* ((pstart (skip-hspace text 7 eol))
-               (pend (trim-right-ws text pstart eol))
-               (p (sub text pstart pend)))
+               (pend (trim-right-ws text pstart eol)))
           (cond
-            ((fx= (len p) 0) (res/Err "git: empty gitdir path"))
-            ((fx>= (bytes-find-byte p 0 0) 0) (res/Err "git: NUL byte in gitdir path"))
-            (t (res/Ok p)))))))
+            ((fx<= pend pstart) (res/Err "git: empty gitdir path"))
+            ((fx>= (bytes-find-byte-in text pstart pend 0) 0) (res/Err "git: NUL byte in gitdir path"))
+            (t (res/Ok (sub text pstart pend))))))))
+
+  ;; Linear membership test for tiny visited lists (<= 16 symbolic ref hops; avoids per-call map allocation).
+  (def- str-in-list? ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (str-in-list? x (cdr xs)))))
 
   ;; Resolve a ref name through in-memory loose and packed ref maps with cycle detection up to 16 hops.
   (def- resolve-ref-loop ((name str) (loose (map str GitRefTarget)) (packed (map str str))
-                          (hops i64) (seen (map str bool))) -> (res/Result str str)
+                          (hops i64) (seen (list str))) -> (res/Result str str)
     (cond
       ((fx<= hops 0) (res/Err "git: symbolic ref depth exceeded"))
-      ((has seen name) (res/Err "git: symbolic ref cycle detected"))
+      ((str-in-list? name seen) (res/Err "git: symbolic ref cycle detected"))
       (t
        (let ((lr (get loose name)))
          (if (not (null lr))
            (match lr
              ((DirectRef oid) (res/Ok oid))
-             ((SymRef target) (resolve-ref-loop target loose packed (fx- hops 1) (put seen name t))))
+             ((SymRef target) (resolve-ref-loop target loose packed (fx- hops 1) (cons name seen))))
            (let ((pr (get packed name)))
              (if (not (null pr))
                (res/Ok pr)
@@ -179,7 +210,7 @@
 
   ;; Pure symbolic and packed reference resolution with cycle detection (loose refs override packed-refs).
   (def resolve-ref-pure ((name str) (loose (map str GitRefTarget)) (packed (map str str))) -> (res/Result str str)
-    (resolve-ref-loop name loose packed 16 (map)))
+    (resolve-ref-loop name loose packed 16 nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Public Facade Re-Exports

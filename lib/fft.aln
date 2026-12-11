@@ -418,105 +418,7 @@
   ;; 2D FFT / IFFT (AVX2 Row-Vector Stockham + Optional pmap-vec Parallelism)
   ;; ---------------------------------------------------------------------------
 
-  ;; Scatters 8 hoisted columns (one full 64-byte cache line per row) into flat dst[(r << 9) + c..c+7] (8-row L1d conflict-free).
-  (def- scatter-8cols-512 ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                           (v4 f64-vec) (v5 f64-vec) (v6 f64-vec) (v7 f64-vec)
-                           (dst !f64-vec) (r i64) (r1 i64) (c i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fxshl r 9) c)))
-        (scatter-8cols-512 v0 v1 v2 v3 v4 v5 v6 v7
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-              base (f64-vec-ref v0 r))
-              (fx+ base 1) (f64-vec-ref v1 r))
-              (fx+ base 2) (f64-vec-ref v2 r))
-              (fx+ base 3) (f64-vec-ref v3 r))
-            (fx+ base 4) (f64-vec-ref v4 r))
-            (fx+ base 5) (f64-vec-ref v5 r))
-            (fx+ base 6) (f64-vec-ref v6 r))
-            (fx+ base 7) (f64-vec-ref v7 r))
-          (fx+ r 1) r1 c))))
-
-  ;; Scatters 4 hoisted columns into flat dst[(r << 8) + c..c+3] (cols = 256; constant shift unlocks -O2 writable BCE).
-  (def- scatter-4cols-256 ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                           (dst !f64-vec) (r i64) (r1 i64) (c i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fxshl r 8) c)))
-        (scatter-4cols-256 v0 v1 v2 v3
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-            base (f64-vec-ref v0 r))
-            (fx+ base 1) (f64-vec-ref v1 r))
-            (fx+ base 2) (f64-vec-ref v2 r))
-            (fx+ base 3) (f64-vec-ref v3 r))
-          (fx+ r 1) r1 c))))
-
-  ;; Scatters 4 hoisted columns into flat dst[(r << 10) + c..c+3] (cols = 1024; constant shift unlocks -O2 writable BCE).
-  (def- scatter-4cols-1024 ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                            (dst !f64-vec) (r i64) (r1 i64) (c i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fxshl r 10) c)))
-        (scatter-4cols-1024 v0 v1 v2 v3
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-            base (f64-vec-ref v0 r))
-            (fx+ base 1) (f64-vec-ref v1 r))
-            (fx+ base 2) (f64-vec-ref v2 r))
-            (fx+ base 3) (f64-vec-ref v3 r))
-          (fx+ r 1) r1 c))))
-
-  ;; Scatters 4 hoisted column vectors v0..v3 across rows [r..r1) into flat dst[r*cols + c..c+3] for general cols.
-  (def- scatter-4cols-rows ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                            (dst !f64-vec) (r i64) (r1 i64) (c i64) (cols i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fx* r cols) c)))
-        (scatter-4cols-rows v0 v1 v2 v3
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-            base (f64-vec-ref v0 r))
-            (fx+ base 1) (f64-vec-ref v1 r))
-            (fx+ base 2) (f64-vec-ref v2 r))
-            (fx+ base 3) (f64-vec-ref v3 r))
-          (fx+ r 1) r1 c cols))))
-
-  ;; Scatters 1 hoisted column vector v0 across rows [r..r1) into flat dst[r*cols + c].
-  (def- scatter-1col-rows ((v0 f64-vec) (dst !f64-vec) (r i64) (r1 i64) (c i64) (cols i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (scatter-1col-rows v0 (f64-vec-set dst (fx+ (fx* r cols) c) (f64-vec-ref v0 r)) (fx+ r 1) r1 c cols)))
-
-  ;; Scatters columns [c..c1) for row block [r0..r1) hoisting 8 columns for cols=512 (1 cache line/row) or 4 otherwise.
-  (def- scatter-tile-cols ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (r1 i64) (c i64) (c1 i64) (cols i64)) -> !f64-vec
-    (cond
-      ((and (fx= cols 512) (fx<= (fx+ c 8) c1))
-       (scatter-tile-cols trows
-         (scatter-8cols-512 (vec-ref trows c) (vec-ref trows (fx+ c 1)) (vec-ref trows (fx+ c 2))
-           (vec-ref trows (fx+ c 3)) (vec-ref trows (fx+ c 4)) (vec-ref trows (fx+ c 5))
-           (vec-ref trows (fx+ c 6)) (vec-ref trows (fx+ c 7)) dst r0 r1 c)
-         r0 r1 (fx+ c 8) c1 cols))
-      ((fx<= (fx+ c 4) c1)
-       (let ((v0 (vec-ref trows c)) (v1 (vec-ref trows (fx+ c 1)))
-             (v2 (vec-ref trows (fx+ c 2))) (v3 (vec-ref trows (fx+ c 3))))
-         (scatter-tile-cols trows
-           (cond
-             ((fx= cols 256) (scatter-4cols-256 v0 v1 v2 v3 dst r0 r1 c))
-             ((fx= cols 1024) (scatter-4cols-1024 v0 v1 v2 v3 dst r0 r1 c))
-             (t (scatter-4cols-rows v0 v1 v2 v3 dst r0 r1 c cols)))
-           r0 r1 (fx+ c 4) c1 cols)))
-      ((fx< c c1)
-       (scatter-tile-cols trows (scatter-1col-rows (vec-ref trows c) dst r0 r1 c cols) r0 r1 (fx+ c 1) c1 cols))
-      (t dst)))
-
-  ;; Cache-blocked 8 x 32 transpose scatter writing tile rows [0..tr-rows) at destination row offset dst-r0.
-  (def- scatter-blocked-at ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (c0 i64)
-                            (tr-rows i64) (cols i64) (dst-r0 i64)) -> !f64-vec
-    (cond
-      ((fx>= r0 tr-rows) dst)
-      ((fx>= c0 cols) (scatter-blocked-at trows dst (fx+ r0 8) 0 tr-rows cols dst-r0))
-      (t
-       (let ((r1 (if (fx< (fx+ r0 8) tr-rows) (fx+ r0 8) tr-rows))
-             (c1 (if (fx< (fx+ c0 32) cols) (fx+ c0 32) cols)))
-         (scatter-blocked-at trows
-           (scatter-tile-cols-off trows dst r0 r1 c0 c1 cols dst-r0)
-           r0 (fx+ c0 32) tr-rows cols dst-r0)))))
-
-  ;; Scatters 8 hoisted columns into flat dst[((r + dst-r0) << 9) + c..c+7] with full -O2 writable BCE.
+  ;; Scatters 8 hoisted columns into flat dst[(r << 9) + base0..base0+7] (cols = 512, full -O2 writable BCE).
   (def- scatter-8cols-512-off ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
                                (v4 f64-vec) (v5 f64-vec) (v6 f64-vec) (v7 f64-vec)
                                (dst !f64-vec) (r i64) (r1 i64) (base0 i64)) -> !f64-vec
@@ -535,7 +437,51 @@
             (fx+ base 7) (f64-vec-ref v7 r))
           (fx+ r 1) r1 base0))))
 
-  ;; Scatters columns [c..c1) for tile rows [r0..r1) into dst starting at row dst-r0.
+  ;; Scatters 4 hoisted columns into flat dst[(r << 8) + base0..base0+3] (cols = 256, full -O2 writable BCE).
+  (def- scatter-4cols-256-off ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                               (dst !f64-vec) (r i64) (r1 i64) (base0 i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fxshl r 8) base0)))
+        (scatter-4cols-256-off v0 v1 v2 v3
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+            base (f64-vec-ref v0 r))
+            (fx+ base 1) (f64-vec-ref v1 r))
+            (fx+ base 2) (f64-vec-ref v2 r))
+            (fx+ base 3) (f64-vec-ref v3 r))
+          (fx+ r 1) r1 base0))))
+
+  ;; Scatters 4 hoisted columns into flat dst[(r << 10) + base0..base0+3] (cols = 1024, full -O2 writable BCE).
+  (def- scatter-4cols-1024-off ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                                (dst !f64-vec) (r i64) (r1 i64) (base0 i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fxshl r 10) base0)))
+        (scatter-4cols-1024-off v0 v1 v2 v3
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+            base (f64-vec-ref v0 r))
+            (fx+ base 1) (f64-vec-ref v1 r))
+            (fx+ base 2) (f64-vec-ref v2 r))
+            (fx+ base 3) (f64-vec-ref v3 r))
+          (fx+ r 1) r1 base0))))
+
+  ;; Scatters 4 hoisted column vectors v0..v3 across rows [r..r1) into flat dst[r*cols + base0..base0+3] for general cols.
+  (def- scatter-4cols-rows ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                            (dst !f64-vec) (r i64) (r1 i64) (base0 i64) (cols i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fx* r cols) base0)))
+        (scatter-4cols-rows v0 v1 v2 v3
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+            base (f64-vec-ref v0 r))
+            (fx+ base 1) (f64-vec-ref v1 r))
+            (fx+ base 2) (f64-vec-ref v2 r))
+            (fx+ base 3) (f64-vec-ref v3 r))
+          (fx+ r 1) r1 base0 cols))))
+
+  ;; Scatters 1 hoisted column vector v0 across rows [r..r1) into flat dst[r*cols + base0].
+  (def- scatter-1col-rows ((v0 f64-vec) (dst !f64-vec) (r i64) (r1 i64) (base0 i64) (cols i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (scatter-1col-rows v0 (f64-vec-set dst (fx+ (fx* r cols) base0) (f64-vec-ref v0 r)) (fx+ r 1) r1 base0 cols)))
+
+  ;; Unified tile scatter for columns [c..c1) and rows [r0..r1) into dst starting at row dst-r0 (shared by both paths).
   (def- scatter-tile-cols-off ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (r1 i64)
                                (c i64) (c1 i64) (cols i64) (dst-r0 i64)) -> !f64-vec
     (cond
@@ -550,13 +496,29 @@
              (v2 (vec-ref trows (fx+ c 2))) (v3 (vec-ref trows (fx+ c 3)))
              (base0 (fx+ (fx* dst-r0 cols) c)))
          (scatter-tile-cols-off trows
-           (scatter-4cols-rows v0 v1 v2 v3 dst r0 r1 base0 cols)
+           (cond
+             ((fx= cols 256) (scatter-4cols-256-off v0 v1 v2 v3 dst r0 r1 base0))
+             ((fx= cols 1024) (scatter-4cols-1024-off v0 v1 v2 v3 dst r0 r1 base0))
+             (t (scatter-4cols-rows v0 v1 v2 v3 dst r0 r1 base0 cols)))
            r0 r1 (fx+ c 4) c1 cols dst-r0)))
       ((fx< c c1)
        (scatter-tile-cols-off trows
          (scatter-1col-rows (vec-ref trows c) dst r0 r1 (fx+ (fx* dst-r0 cols) c) cols)
          r0 r1 (fx+ c 1) c1 cols dst-r0))
       (t dst)))
+
+  ;; Cache-blocked 8 x 32 transpose scatter writing tile rows [0..tr-rows) at destination row offset dst-r0.
+  (def- scatter-blocked-at ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (c0 i64)
+                            (tr-rows i64) (cols i64) (dst-r0 i64)) -> !f64-vec
+    (cond
+      ((fx>= r0 tr-rows) dst)
+      ((fx>= c0 cols) (scatter-blocked-at trows dst (fx+ r0 8) 0 tr-rows cols dst-r0))
+      (t
+       (let ((r1 (if (fx< (fx+ r0 8) tr-rows) (fx+ r0 8) tr-rows))
+             (c1 (if (fx< (fx+ c0 32) cols) (fx+ c0 32) cols)))
+         (scatter-blocked-at trows
+           (scatter-tile-cols-off trows dst r0 r1 c0 c1 cols dst-r0)
+           r0 (fx+ c0 32) tr-rows cols dst-r0)))))
 
   ;; Collects L2-resident tiled 2D Stockham outputs BEFORE allocating flat out-re/out-im (keeps targets nursery-resident under GC64K).
   (def- fft2-collect-tiles ((in-re f64-vec) (in-im f64-vec) (twr f64-vec) (twi f64-vec)
@@ -591,15 +553,9 @@
            (out-im (fft2-scatter-tiles tiles (f64-vec-make tot 0.0) nr t)))
       (cons out-re out-im)))
 
-  ;; Cache-blocked 8 x 32 transpose scatter (8 rows fits 8-way L1d at 4 KiB stride with zero conflict evictions).
+  ;; Cache-blocked 8 x 32 transpose scatter (delegates to unified scatter-blocked-at at row 0).
   (def- scatter-blocked ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (c0 i64) (rows i64) (cols i64)) -> f64-vec
-    (cond
-      ((fx>= r0 rows) dst)
-      ((fx>= c0 cols) (scatter-blocked trows dst (fx+ r0 8) 0 rows cols))
-      (t
-       (let ((r1 (if (fx< (fx+ r0 8) rows) (fx+ r0 8) rows))
-             (c1 (if (fx< (fx+ c0 32) cols) (fx+ c0 32) cols)))
-         (scatter-blocked trows (scatter-tile-cols trows dst r0 r1 c0 c1 cols) r0 (fx+ c0 32) rows cols)))))
+    (scatter-blocked-at trows dst r0 c0 rows cols 0))
 
   ;; Transposes (vec f64-vec) of nr rows x nc cols into nc rows x nr cols via single-pass 4-col hoisted scatter + slice.
   (def- transpose-vec-rows ((rows (vec f64-vec)) (zr f64-vec) (_c i64) (nc i64) (nr i64)
@@ -964,19 +920,26 @@
               (denom (if (f64> abeta 1.0e100) 1.0 (bessel-i0-scaled abeta))))
          (res/Ok (kaiser-loop (f64-vec-make n 0.0) 0 n (f64* 0.5 (f64 (fx- n 1))) abeta denom))))))
 
-  ;; Computes STFT frame loop using one shared FftPlan and AVX2 window multiplication.
+  ;; Fuses frame extraction sig[off+i] * win[i] into a single nursery-resident !f64-vec (halves STFT frame allocations).
+  (def- stft-window-frame ((sig f64-vec) (off i64) (win f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (stft-window-frame sig off win
+        (f64-vec-set dst i (f64* (f64-vec-ref sig (fx+ off i)) (f64-vec-ref win i)))
+        (fx+ i 1) n)))
+
+  ;; Computes STFT frame loop using one shared FftPlan and fused single-alloc windowing.
   (def- stft-frames-loop ((sig f64-vec) (win f64-vec) (plan fp/FftPlan)
-                          (f i64) (nframes i64) (win-sz i64) (hop i64) (bins i64) (zw f64-vec)
+                          (f i64) (nframes i64) (win-sz i64) (hop i64) (bins i64)
                           (ore !f64-vec) (oim !f64-vec)) -> (res/Result fp/StftResult str)
     (if (fx>= f nframes)
       (res/Ok (fp/make-stftresult nframes bins ore oim))
-      (let* ((frame (fp/copy-f64-into sig (fx* f hop) (f64-vec-scale zw 0.0) 0 0 win-sz))
-             (windowed (f64-vec-mul frame win)))
+      (let ((windowed (stft-window-frame sig (fx* f hop) win (f64-vec-make win-sz 0.0) 0 win-sz)))
         (match (rfft-with-plan windowed plan)
           ((res/Err msg) (res/Err msg))
           ((res/Ok spec)
            (let ((off (fx* f bins)))
-             (stft-frames-loop sig win plan (fx+ f 1) nframes win-sz hop bins zw
+             (stft-frames-loop sig win plan (fx+ f 1) nframes win-sz hop bins
                (fp/copy-f64-into (fp/complexvec-re spec) 0 ore off 0 bins)
                (fp/copy-f64-into (fp/complexvec-im spec) 0 oim off 0 bins))))))))
 
@@ -1002,8 +965,7 @@
                   ((res/Ok plan)
                    (let* (((oz !f64-vec) (f64-vec-make tot 0.0))
                           ((oz2 !f64-vec) (f64-vec-make tot 0.0)))
-                     (stft-frames-loop signal window plan 0 nframes win-size hop-size bins
-                       (f64-vec-make win-size 0.0) oz oz2))))))))))))
+                     (stft-frames-loop signal window plan 0 nframes win-size hop-size bins oz oz2))))))))))))
 
   ;; Computes overflow-safe hypot(r, x) = m * sqrt((r/m)^2 + (x/m)^2) into dst for STFT magnitude spectrogram.
   (def- mag-loop ((re f64-vec) (im f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec

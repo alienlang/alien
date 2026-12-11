@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 65 fns, 1 structs | 0 effectful]
+// [Alien pure view (rust) | 76 fns, 2 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_grpc_codec {
-    // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+    // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
     use acr_h2 as h2;
 
@@ -534,6 +534,47 @@ pub mod acr_grpc_codec {
         GsReqHdrs { err, pseudo, headers }
     }
 
+    /// Per-connection HTTP/2 control-frame and rapid-reset flood counters (CVE-2019-9512/9515, CVE-2023-44487).
+    pub struct GsFlood {
+        pub ctl_frames: i64,
+        pub opened: i64,
+        pub resets: i64,
+    }
+
+    pub fn make_gsflood(ctl_frames: i64, opened: i64, resets: i64) -> GsFlood {
+        GsFlood { ctl_frames, opened, resets }
+    }
+
+    /// Construct zeroed flood counters for a fresh gRPC HTTP/2 connection.
+    pub fn gs_flood_new() -> GsFlood {
+        make_gsflood(0, 0, 0)
+    }
+
+    /// Count one non-ACK PING or SETTINGS control frame; returns nil once the 1024-frame flood cap is exceeded.
+    pub fn gs_flood_ctl(fl: GsFlood) -> Option<GsFlood> {
+        let n = al_wrap((gsflood_ctl_frames(fl) + 1));
+        if (n > 1024) {
+            None
+        } else {
+            gsflood_with_ctl_frames(fl, n)
+        }
+    }
+
+    /// Count one newly opened peer stream for rapid-reset ratio accounting.
+    pub fn gs_flood_open(fl: GsFlood) -> GsFlood {
+        gsflood_with_opened(fl, al_wrap((gsflood_opened(fl) + 1)))
+    }
+
+    /// Count one peer RST_STREAM; returns nil once resets exceed opened/2 + 100 (CVE-2023-44487 rapid-reset cap).
+    pub fn gs_flood_reset(fl: GsFlood) -> Option<GsFlood> {
+        let nr = al_wrap((gsflood_resets(fl) + 1));
+        if (nr > al_wrap(((gsflood_opened(fl) >> 1) + 100))) {
+            None
+        } else {
+            gsflood_with_resets(fl, nr)
+        }
+    }
+
     /// Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
     // local
     fn conn_specific_p(k: String) -> bool {
@@ -546,14 +587,14 @@ pub mod acr_grpc_codec {
         )
     }
 
-    /// True when a header value holds no NUL, CR or LF byte.
+    /// True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL).
     // local
     fn hv_ok_loop(v: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
         } else if al_truthy(&({
             let c = al_at(v, i);
-            ((c == 0) || ((c == 10) || (c == 13)))
+            (((c < 32) && (!(c == 9))) || (c == 127))
         })) {
             None
         } else {
@@ -567,8 +608,7 @@ pub mod acr_grpc_codec {
         ((c == 32) || (c == 9))
     }
 
-    /// RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-    /// SP or HTAB.
+    /// RFC 9113 Section 8.2.1 field value check: valid field-content bytes only and no leading or trailing SP/HTAB.
     // local
     fn hv_ok(v: String) -> bool {
         let n = v.len();
@@ -582,18 +622,147 @@ pub mod acr_grpc_codec {
         }
     }
 
-    /// True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
+    /// True for a lowercase RFC 9110 tchar byte (RFC 9113 Section 8.2.1 regular field-name alphabet).
+    // local
+    fn hn_tchar_lower_p(c: i64) -> bool {
+        (
+            ((c >= 97) && (c <= 122)) ||
+            (
+                ((c >= 48) && (c <= 57)) ||
+                (
+                    (c == 45) ||
+                    (
+                        (c == 95) ||
+                        (
+                            (c == 46) ||
+                            (
+                                (c == 33) ||
+                                (
+                                    (c == 35) ||
+                                    (
+                                        (c == 36) ||
+                                        (
+                                            (c == 37) ||
+                                            (
+                                                (c == 38) ||
+                                                (
+                                                    (c == 39) ||
+                                                    ((c == 42) || ((c == 43) || ((c == 94) || ((c == 96) || ((c == 124) || (c == 126))))))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
+
+    /// True when a header name consists strictly of lowercase RFC 9110 tchar bytes.
     // local
     fn hn_ok_loop(k: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy(&({
-            let c = al_at(k, i);
-            ((c <= 32) || ((c >= 127) || (((c >= 65) && (c <= 90)) || (c == 58))))
-        })) {
-            None
-        } else {
+        } else if al_truthy(&(hn_tchar_lower_p(al_at(k, i)))) {
             hn_ok_loop(k, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+
+    /// True for a non-empty RFC 9110 token (tchar including A-Z, for :method).
+    // local
+    fn pseudo_token_loop(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            (n > 0)
+        } else if al_truthy(&({
+            let c = al_at(s, i);
+            (if ((c >= 65) && (c <= 90)) { true } else { hn_tchar_lower_p(c) })
+        })) {
+            pseudo_token_loop(s, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+
+    /// True for an ASCII letter (A-Z or a-z).
+    // local
+    fn ascii_alpha_p(c: i64) -> bool {
+        (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)))
+    }
+
+    /// True for an RFC 3986 Section 3.1 scheme tail: *(ALPHA / DIGIT / "+" / "-" / ".").
+    // local
+    fn pseudo_scheme_loop(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else if al_truthy(&({
+            let c = al_at(s, i);
+            al_or(
+                ascii_alpha_p(c),
+                || (((c >= 48) && (c <= 57)) || ((c == 43) || ((c == 45) || (c == 46))))
+            )
+        })) {
+            pseudo_scheme_loop(s, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+
+    /// True for a valid RFC 3986 :scheme pseudo-header.
+    // local
+    fn pseudo_scheme_ok(s: String) -> bool {
+        if (s.len() > 0) {
+            if al_truthy(&(ascii_alpha_p(al_at(s, 0)))) {
+                pseudo_scheme_loop(s, 1, s.len())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+    // local
+    fn pseudo_authority_ok(a: String) -> bool {
+        let n = a.len();
+        if (n > 0) {
+            if al_truthy(&(path_ok_loop(a, 0, n))) {
+                (
+                    (bytes_find_byte(a, 0, 64) < 0) &&
+                    (
+                        (bytes_find_byte(a, 0, 47) < 0) &&
+                        ((bytes_find_byte(a, 0, 63) < 0) && (bytes_find_byte(a, 0, 35) < 0))
+                    )
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
+    // local
+    fn pseudo_path_ok(method: String, scheme: String, path: String) -> bool {
+        let n = path.len();
+        let sl = string_downcase(scheme);
+        if (n > 0) {
+            if al_truthy(&(path_ok_loop(path, 0, n))) {
+                (
+                    (!((sl == "http") || (sl == "https"))) ||
+                    ((al_at(path, 0) == 47) || ((method == "OPTIONS") && (path == "*")))
+                )
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 
@@ -664,7 +833,7 @@ pub mod acr_grpc_codec {
         }
     }
 
-    /// Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
+    /// Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1).
     pub fn gs_req_hdrs(pairs: Vec<(String, String)>) -> GsReqHdrs {
         let r = gs_parse_hdrs(pairs, None, None, make_gsreqhdrs("", HashMap::new(), HashMap::new()), HashMap::new());
         let ps = gsreqhdrs_pseudo(r);
@@ -672,12 +841,21 @@ pub mod acr_grpc_codec {
             r
         } else if (!(ps.contains_key(":method") && ps.contains_key(":scheme") && ps.contains_key(":path"))) {
             gsreqhdrs_with_err(r, "missing required pseudo-header")
-        } else if ((ps.get(":method").len() == 0) ||
-            (ps.get(":scheme").len() == 0) ||
-            (ps.get(":path").len() == 0)) {
-            gsreqhdrs_with_err(r, "empty required pseudo-header")
         } else {
-            r
+            let m = ps.get(":method");
+            let sc = ps.get(":scheme");
+            let p = ps.get(":path");
+            if (!(al_truthy(&(pseudo_token_loop(m, 0, m.len()))))) {
+                gsreqhdrs_with_err(r, "invalid :method pseudo-header")
+            } else if (!al_truthy(&(pseudo_scheme_ok(sc)))) {
+                gsreqhdrs_with_err(r, "invalid :scheme pseudo-header")
+            } else if (!(al_truthy(&(pseudo_path_ok(m, sc, p))))) {
+                gsreqhdrs_with_err(r, "invalid :path pseudo-header")
+            } else if (ps.contains_key(":authority") && (!al_truthy(&(pseudo_authority_ok(ps.get(":authority")))))) {
+                gsreqhdrs_with_err(r, "invalid :authority pseudo-header")
+            } else {
+                r
+            }
         }
     }
 

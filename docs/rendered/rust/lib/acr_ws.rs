@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 99 fns, 23 structs | 75 effectful]
+// [Alien pure view (rust) | 100 fns, 23 structs | 75 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -932,11 +932,21 @@ pub mod acr_ws {
         vec![sym("let*"), vec![vec![sym("blen"), vec![sym("len"), block]], vec![sym("first-crlf"), vec![sym("string-find"), block, "\r\n", 0]], vec![sym("sline"), vec![sym("if"), vec![sym("fx>="), sym("first-crlf"), 0], vec![sym("sub"), block, 0, sym("first-crlf")], block]], vec![sym("hdr-start"), vec![sym("if"), vec![sym("fx>="), sym("first-crlf"), 0], vec![sym("fx+"), sym("first-crlf"), 2], sym("blen")]], vec![hdrs, vec![sym("if"), vec![sym("and"), vec![sym("wire/head-framing-ok-p"), block], vec![sym("ws-status-101-p"), sym("sline")]], vec![sym("wire/parse-headers-loop"), block, sym("hdr-start"), sym("blen"), vec![sym("map")]], None]]], body]
     }
 
-    /// Validate the Upgrade request in order: request line, version, then headers.
+    /// True when an HTTP/1.1 Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+    /// (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+    // local
+    fn ws_req_body_framing_p(hdrs: HashMap<String, String>) -> bool {
+        (
+            hdrs.contains_key("transfer-encoding") ||
+            (hdrs.contains_key("content-length") && (!(hdrs.get("content-length") == "0")))
+        )
+    }
+
+    /// Validate the Upgrade request in order: request line, body framing, version, then headers.
     /// Run the matching rejection and return nil, or run the success form.
     // macro
     pub fn ws_upgrade_dispatch(path: Val, hdrs: Val, bad_req: Val, bad_ver: Val, bad_hdrs: Val, ok: Val) -> Val {
-        vec![sym("cond"), vec![vec![sym("or"), vec![sym("null"), path], vec![sym("null"), hdrs]], bad_req, None], vec![vec![sym("not"), vec![sym("equal"), vec![sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], bad_ver, None], vec![vec![sym("not"), vec![sym("and"), vec![sym("ws-valid-host-p"), vec![sym("get-or"), hdrs, "host", ""]], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "upgrade", ""], "websocket"], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "connection", ""], "upgrade"], vec![sym("wire/ws-valid-client-key-p"), vec![sym("get-or"), hdrs, "sec-websocket-key", ""]]]], bad_hdrs, None], vec![true, ok]]
+        vec![sym("cond"), vec![vec![sym("or"), vec![sym("null"), path], vec![sym("null"), hdrs], vec![sym("ws-req-body-framing-p"), hdrs]], bad_req, None], vec![vec![sym("not"), vec![sym("equal"), vec![sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], bad_ver, None], vec![vec![sym("not"), vec![sym("and"), vec![sym("ws-valid-host-p"), vec![sym("get-or"), hdrs, "host", ""]], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "upgrade", ""], "websocket"], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "connection", ""], "upgrade"], vec![sym("wire/ws-valid-client-key-p"), vec![sym("get-or"), hdrs, "sec-websocket-key", ""]]]], bad_hdrs, None], vec![true, ok]]
     }
 
     /// The 101 Switching Protocols response wire text carrying the computed accept value.
@@ -951,11 +961,12 @@ pub mod acr_ws {
         vec![sym("cat"), "GET ", req_path, " HTTP/1.1\r\n", "Host: ", host, ":", vec![sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", ws_key, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]
     }
 
-    /// t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
-    /// an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+    /// t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
+    /// (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
+    /// (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
     // macro
     pub fn ws_client_resp_ok_p(hdrs: Val, expected_accept: Val) -> Val {
-        vec![sym("and"), vec![sym("not"), vec![sym("null"), hdrs]], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "upgrade", ""], "websocket"], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "connection", ""], "upgrade"], vec![sym("not"), vec![sym("has"), hdrs, "sec-websocket-protocol"]], vec![sym("not"), vec![sym("has"), hdrs, "sec-websocket-extensions"]], vec![sym("wire/bytes-ct-eq"), vec![sym("get-or"), hdrs, "sec-websocket-accept", ""], expected_accept]]
+        vec![sym("and"), vec![sym("not"), vec![sym("null"), hdrs]], vec![sym("not"), vec![sym("has"), hdrs, "transfer-encoding"]], vec![sym("not"), vec![sym("has"), hdrs, "content-length"]], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "upgrade", ""], "websocket"], vec![sym("wire/header-has-token-ci"), vec![sym("get-or"), hdrs, "connection", ""], "upgrade"], vec![sym("not"), vec![sym("has"), hdrs, "sec-websocket-protocol"]], vec![sym("not"), vec![sym("has"), hdrs, "sec-websocket-extensions"]], vec![sym("wire/bytes-ct-eq"), vec![sym("get-or"), hdrs, "sec-websocket-accept", ""], expected_accept]]
     }
 
     /// Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
