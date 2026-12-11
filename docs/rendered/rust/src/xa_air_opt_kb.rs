@@ -387,10 +387,12 @@ pub fn xa_air_opt_kb_word(op: Val, av_m: Val, valtbl: Val) -> Val {
 pub fn xa_air_opt_kb_and_c(f: Val, c: Val) -> Val {
     if al_eq(head(f), sym("k")) {
         xa_air_opt_kb_k(xa_air_opt_kb_and(nth(2, f), c))
+    } else if (xa_air_opt_kb_and(nth(2, f), c) == nth(2, f)) {
+        f
     } else {
         let lo = nth(3, f);
         let hi = xa_air_opt_kb_hi(f);
-        xa_air_opt_kb_mk(head(f), nth(1, f), xa_air_opt_kb_and(nth(2, f), c), (if (c >= 0) { 0 } else { (if lo.is_none() { None } else { (lo - xa_air_opt_kb_not(c)) }) }), (if (c < 0) { hi } else { (if ((!lo.is_none()) && (lo >= 0) && (!hi.is_none()) && (hi < c)) { hi } else { c }) }))
+        xa_air_opt_kb_mk(head(f), nth(1, f), xa_air_opt_kb_and(nth(2, f), c), (if (c >= 0) { 0 } else { (if lo.is_none() { None } else { (lo - xa_air_opt_kb_and(nth(2, f), xa_air_opt_kb_not(c))) }) }), (if (c < 0) { hi } else { (if ((!lo.is_none()) && (lo >= 0) && (!hi.is_none()) && (hi < c)) { hi } else { c }) }))
     }
 }
 
@@ -664,7 +666,8 @@ pub fn xa_air_opt_kb_hconst(args: Val) -> Val {
     let a0 = head(args);
     if (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) &&
         numberp(xa_air_v_op_arg1(a0)) &&
-        (!f64p(xa_air_v_op_arg1(a0)))) {
+        (!f64p(xa_air_v_op_arg1(a0))) &&
+        al_truthy(&(xa_air_l_fixnum_fits(xa_air_v_op_arg1(a0))))) {
         xa_air_opt_kb_k(xa_air_opt_kb_wrap((8 * xa_air_v_op_arg1(a0))))
     } else if al_eq(xa_air_v_op_tag(a0), sym("imm-nil")) {
         xa_air_opt_kb_k(7)
@@ -697,6 +700,15 @@ pub fn xa_air_opt_kb_xfer(opstr: Val, args: Val, av_m: Val, fold_m: Val, slen_m:
         xa_air_opt_kb_ext(None, args, valtbl)
     } else if (opstr == "l.load") {
         xa_air_opt_kb_load(args, slen_m)
+    } else if ((opstr == "call.rt") && pairp(args)) {
+        let rtn = xa_air_v_callee_name(args);
+        if (rtn == "rt_b_i32_vec_ref") {
+            xa_air_opt_kb_mk(None, 0, -8, -17179869184, 17179869176)
+        } else if (rtn == "rt_b_u8_vec_ref") {
+            xa_air_opt_kb_mk(None, 0, 2040, 0, 2040)
+        } else {
+            None
+        }
     } else if ((opstr == "l.select") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) {
         let cv = if al_eq(xa_air_v_op_tag(head(args)), sym("var")) {
             fold_m.get(xa_air_v_op_arg1(head(args)))
