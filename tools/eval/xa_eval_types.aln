@@ -1728,20 +1728,61 @@
     ((and (pairp texpr) (fx>= (xae-proper-list-len-loop texpr 0) 0) (symbolp (car texpr))) t)
     (t nil)))
 
-;; Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list.
-(def xae-defstruct-raw-fields (r2 tpset smap)
+;; Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+;; excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+(def xae-promotable-builtin-p (sp) -> bool
+  (and (xae-atomic-type-sym-p sp)
+       (let ((s (string-downcase (str sp))))
+         (and (not (equal s "t")) (not (equal s "nil")) (not (equal s "_"))))))
+
+;; Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
+;; type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
+;; preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
+(def xae-rewrite-fields-type-promote (fields smap tpset acc)
   (cond
-    ((null r2) nil)
-    ((xae-t21a-carrier-r2-p r2) (xae-t21a-unwrap-carrier-r2 r2))
-    ((and (null (cdr r2)) (or (null (car r2)) (pairp (car r2))))
-     (let ((f0 (car r2)))
-       (cond
-         ((null f0) nil)
-         ((and (symbolp (car f0)) (pairp (cdr f0)) (null (cddr f0))
-               (xae-field-texpr-p (cadr f0) tpset smap))
-          (list f0))
-         (t f0))))
-    (t r2)))
+    ((null fields) (reverse acc))
+    ((not (pairp fields)) (xae-rev-onto acc fields))
+    (t
+     (let* ((sp (car fields))
+            (bare (and (symbolp sp) (not (null sp)) (not (eq sp t)))))
+       (if (null bare)
+         (xae-rewrite-fields-type-promote (cdr fields) smap tpset (cons sp acc))
+         (let* ((fnm (string-downcase (str sp)))
+                (ar (xae-lookup-tdecl-arity fnm smap))
+                (prom (cond
+                        ((not (null ar)) (fx= ar 0))
+                        ((and (has tpset fnm) (fx> (len fnm) 0) (not (fx= (at fnm 0) 33))) t)
+                        (t (xae-promotable-builtin-p sp)))))
+           (xae-rewrite-fields-type-promote (cdr fields) smap tpset
+             (cons (if prom (list (sym fnm) sp) sp) acc))))))))
+
+;; Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails.
+(def xae-promote-data-variants (vs smap tpset acc)
+  (cond
+    ((null vs) (reverse acc))
+    ((not (pairp vs)) (xae-rev-onto acc vs))
+    ((pairp (car vs))
+     (xae-promote-data-variants (cdr vs) smap tpset
+       (cons (cons (car (car vs)) (xae-rewrite-fields-type-promote (cdr (car vs)) smap tpset nil)) acc)))
+    (t (xae-promote-data-variants (cdr vs) smap tpset (cons (car vs) acc)))))
+
+;; Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
+;; auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
+(def xae-defstruct-raw-fields (r2 tpset smap)
+  (let ((raw
+          (cond
+            ((null r2) nil)
+            ((xae-t21a-carrier-r2-p r2) (xae-t21a-unwrap-carrier-r2 r2))
+            ((and (null (cdr r2)) (or (null (car r2)) (pairp (car r2))))
+             (let ((f0 (car r2)))
+               (cond
+                 ((null f0) nil)
+                 ((and (symbolp (car f0)) (pairp (cdr f0)) (null (cddr f0))
+                       (xae-field-texpr-p (cadr f0) tpset smap))
+                  (list f0))
+                 (t f0))))
+            (t r2))))
+    (xae-rewrite-fields-type-promote raw smap tpset nil)))
 
 ;; Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
 (def xae-field-pts (raw-fields tpset smap)
@@ -2155,9 +2196,10 @@
                         (put (put smap (sym (cat "__typ_decl:" tlow)) ntparams)
                              (sym (cat "__typ_params:" tlow)) (at hinfo 2))
                         (at hinfo 2)))
+               (tpset (xae-tparam-set (at hinfo 2) (map)))
                (_vchk (xae-data-precheck-loop tlow (cdr args) 0))
-               (vspecs (xae-data-validate-loop tlow (cdr args) 0 smap0 (map) nil
-                         (xae-tparam-set (at hinfo 2) (map))))
+               (pvars (xae-promote-data-variants (cdr args) smap0 tpset nil))
+               (vspecs (xae-data-validate-loop tlow pvars 0 smap0 (map) nil tpset))
                (smapd (put (put smap0 bkey tlow)
                            (sym (cat "__dtype:" tlow))
                            (cons base-tag (xae-proper-list-len-loop vspecs 0))))
@@ -2165,8 +2207,8 @@
                      (if (fx= ntparams 0)
                        smapd
                        (xae-evar-register
-                         (put smapd (sym (cat "__gslots:" tlow)) (vec 'data (xae-gslot-variants (cdr args) (at hinfo 2) nil)))
-                         tlow (at hinfo 2) (xae-variant-field-types (cdr args) nil))))))
+                         (put smapd (sym (cat "__gslots:" tlow)) (vec 'data (xae-gslot-variants pvars (at hinfo 2) nil)))
+                         tlow (at hinfo 2) (xae-variant-field-types pvars nil))))))
           (bind (arities g2) (xae-data-commit-loop vspecs base-tag 0 g1 nil (xae-struct-pt tlow)
                                (xae-t12-tscope (xae-tparam-set (at hinfo 2) (map))))
             (let* ((nv (xae-proper-list-len-loop arities 0))
@@ -2359,7 +2401,10 @@
            (sm2 (if (null vsym)
                   smap
                   (let* ((vn (string-downcase (str vsym)))
-                         (ftys (if (pairp v) (xae-t15-data-vftys (cdr v) nil) nil)))
+                         (ftys (if (pairp v)
+                                 (xae-t15-data-vftys
+                                   (xae-rewrite-fields-type-promote (cdr v) smap (xae-tparam-set tps (map)) nil) nil)
+                                 nil)))
                     (if (null tps)
                       (put (put smap (sym (cat "__t15_ctor:" vn)) (sym dn))
                            (sym (cat "__t15_vftys:" vn)) ftys)
