@@ -11,7 +11,7 @@
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
-  (import ml.nn :as nn)
+  (import ml.init :as minit)
   (import ml.recsys :as rec)
   (export MmoeCfg make-mmoecfg mmoecfg-p
           mmoecfg-in-dim mmoecfg-num-experts mmoecfg-expert-hidden-dims
@@ -107,9 +107,7 @@
 
   ;; Computes standard fan-in initialization standard deviation 1 / sqrt(in-dim).
   (def- fan-in-std ((in-dim i64)) -> f64
-    (if (fx<= in-dim 0)
-      (error "recsys_models: fan-in-std requires positive in-dim")
-      (f64/ 1.0 (f64sqrt (f64 in-dim)))))
+    (minit/fan-in-std in-dim))
 
   ;; Returns the element at zero-based index idx in a list of i64.
   (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
@@ -179,7 +177,7 @@
   ;; Inserts linear weight and bias entries under <prefix>.w and <prefix>.b into params.
   (def- put-linear ((params (map str ten/Tensor)) (prefix str)
                     (key (pair i64 i64)) (in-dim i64) (out-dim i64)) -> (map str ten/Tensor)
-    (let* ((lin (nn/init-linear key in-dim out-dim t))
+    (let* ((lin (minit/init-linear key in-dim out-dim t))
            (p1 (put params (cat prefix ".w") (param-get lin "w"))))
       (put p1 (cat prefix ".b") (param-get lin "b"))))
 
@@ -527,7 +525,7 @@
     (if (fx>= l n-cross)
       params
       (let* ((pfx (cat "cross." (str l)))
-             (w (nn/init-normal-tensor (ph/rng-split key l) (list in-dim in-dim) (fan-in-std in-dim)))
+             (w (minit/init-normal-tensor (ph/rng-split key l) (list in-dim in-dim) (fan-in-std in-dim)))
              (b (ten/tensor-zeros (list in-dim) 'f32))
              (p1 (put (put params (cat pfx ".w") w) (cat pfx ".b") b)))
         (init-dcnv2-cross-loop key (fx+ l 1) n-cross in-dim p1))))
@@ -620,8 +618,8 @@
     (let* ((_ (validate-senet-cfg cfg))
            (f (senetcfg-num-fields cfg))
            (fr (senet-reduced-dim f (senetcfg-reduction-ratio cfg)))
-           (w1 (nn/init-normal-tensor (ph/rng-split key 0) (list f fr) (fan-in-std f)))
-           (w2 (nn/init-normal-tensor (ph/rng-split key 1) (list fr f) (fan-in-std fr))))
+           (w1 (minit/init-normal-tensor (ph/rng-split key 0) (list f fr) (fan-in-std f)))
+           (w2 (minit/init-normal-tensor (ph/rng-split key 1) (list fr f) (fan-in-std fr))))
       (put (put (map) "w1" w1) "w2" w2)))
 
   ;; Applies SENet squeeze, excitation (using explicit act 'relu or 'sigmoid), and field rescaling.
