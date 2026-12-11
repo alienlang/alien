@@ -34,21 +34,46 @@
 
   ;; Reads a u64 LEB128 as (next position, low32, high32) without creating BigInts; at most ten bytes.
   (def read-uvar ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
-    (if (and (fits? p 0 end) (fx<= end (len s))) (read-loop s p end 0 0 0) (values -1 0 0)))
+    (if (and (fx>= p 0) (fx< p end) (fx<= end (len s)))
+      (let ((b0 (byte s p)))
+        (if (fx< b0 128)
+          (values (fx+ p 1) b0 0)
+          (let ((p1 (fx+ p 1)))
+            (if (fx>= p1 end)
+              (values -1 0 0)
+              (let ((b1 (byte s p1)))
+                (if (fx< b1 128)
+                  (values (fx+ p 2) (fxor (fxand b0 127) (fxshl b1 7)) 0)
+                  (read-loop s (fx+ p 2) end 14 (fxor (fxand b0 127) (fxshl (fxand b1 127) 7)) 0)))))))
+      (values -1 0 0)))
 
   ;; Reads u32 LEB128, rejecting overflow and encodings longer than five bytes.
   (def read-u32-var ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (bind ((np i64) (l i64) (h i64)) (read-uvar s p end)
-      (if (or (fx< np 0) (fx> (fx- np p) 5) (not (fx= h 0))) (values -1 0) (values np l))))
+    (if (and (fx>= p 0) (fx< p end) (fx<= end (len s)))
+      (let ((b0 (byte s p)))
+        (if (fx< b0 128)
+          (values (fx+ p 1) b0)
+          (bind ((np i64) (l i64) (h i64)) (read-uvar s p end)
+            (if (or (fx< np 0) (fx> (fx- np p) 5) (not (fx= h 0))) (values -1 0) (values np l)))))
+      (values -1 0)))
 
   ;; Interprets unsigned limbs as a signed ZigZag value, including INT64_MIN; BigInts only outside the fixnum range.
   (def zigzag ((lo i64) (hi i64)) -> int
-    (let* ((mask (if (fx= (fxand lo 1) 0) 0 4294967295))
-           (l (fxxor mask (fxor (fxshr lo 1) (fxand (fxshl hi 31) 2147483648))))
-           (h (fxxor mask (fxshr hi 1))))
-      (cond ((fx< h 268435456) (fx+ (fxshl h 32) l))
-            ((fx>= h 4026531840) (fx+ (fxshl (fx- h 4294967296) 32) l))
-            (t (bytes-i64-at (cat (bytes-u32 l) (bytes-u32 h)) 0)))))
+    (if (and (fx= hi 0) (fx>= lo 0) (fx<= lo 4294967295))
+      (let ((half (fxshr lo 1)))
+        (if (fx= (fxand lo 1) 0) half (fx- -1 half)))
+      (let* ((mask (if (fx= (fxand lo 1) 0) 0 4294967295))
+             (l (fxxor mask (fxor (fxshr lo 1) (fxand (fxshl hi 31) 2147483648))))
+             (h (fxxor mask (fxshr hi 1))))
+        (cond ((fx< h 268435456) (fx+ (fxshl h 32) l))
+              ((fx>= h 4026531840) (fx+ (fxshl (fx- h 4294967296) 32) l))
+              (t (bytes-i64-at (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) l) h)) 0))))))
+
+  ;; Emits up to nine bytes from a nonnegative fixnum.
+  (def- emit-uvar-fx ((n i64) (b !strbuf)) -> !strbuf
+    (if (fx< n 128)
+      (strbuf-push-byte! b n)
+      (emit-uvar-fx (fxshr n 7) (strbuf-push-byte! b (fxor 128 (fxand n 127))))))
 
   ;; Emits up to ten bytes by shifting the high limb into the low limb.
   (def- emit-uvar ((lo i64) (hi i64) (b !strbuf)) -> !strbuf
@@ -58,15 +83,24 @@
 
   ;; Encodes the low 64 bits of an exact integer as unsigned LEB128.
   (def uvar ((n int)) -> str
-    (let ((s (bytes-u64 n)))
-      (strbuf-to-str (emit-uvar (bytes-u32-at s 0) (bytes-u32-at s 4) (strbuf-new 10)))))
+    (if (and (fixnump n) (fx>= n 0))
+      (if (fx< n 128)
+        (bytes-byte n)
+        (strbuf-to-str (emit-uvar-fx n (strbuf-new 10))))
+      (let ((s (bytes-u64 n)))
+        (strbuf-to-str (emit-uvar (bytes-u32-at s 0) (bytes-u32-at s 4) (strbuf-new 10))))))
 
   ;; Encodes a signed integer of at most 64 bits as ZigZag LEB128, computed in the exact integer domain.
   (def zz-uvar ((n int)) -> str
-    (uvar (if (< n 0) (- (* -2 n) 1) (* n 2))))
+    (if (and (fixnump n) (fx>= n -576460752303423487) (fx<= n 576460752303423487))
+      (let ((u (if (fx< n 0) (fx- (fxshl (fx- 0 n) 1) 1) (fxshl n 1))))
+        (if (fx< u 128)
+          (bytes-byte u)
+          (strbuf-to-str (emit-uvar-fx u (strbuf-new 10)))))
+      (uvar (if (< n 0) (- (* -2 n) 1) (* n 2)))))
 
   ;; Encodes the low 16 bits little-endian.
-  (def u16-le ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+  (def u16-le ((n i64)) -> str (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) n)))
 
   ;; Encodes the low 32 bits little-endian.
   (def u32-le ((n int)) -> str (bytes-u32 n))

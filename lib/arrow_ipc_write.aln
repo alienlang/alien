@@ -11,7 +11,6 @@
   (import arrow_ipc_read :as rd)
   (import arrow_ipc_lz4 :as z4)
   (import arrow_ipc_concat :as cc)
-  (import wasm_num :as num)
   (export Options make-options default-options options-codec options-align options-meta options-limit
           write-stream write-file write-stream-parts write-file-parts
           field dict-field schema batch null-array bool-array int-array int-array-vec float-array float-array-vec
@@ -94,11 +93,12 @@
 
   ;; True when x fits a w-byte integer of the given signedness.
   (def- fits? ((x int) (w i64) (signed bool)) -> bool
-    (let ((bits (fx* 8 w)))
-      (if signed (and (>= x (- 0 (expt2 (fx- bits 1) 1))) (< x (expt2 (fx- bits 1) 1))) (and (>= x 0) (< x (expt2 bits 1))))))
-
-  ;; 2^k as an exact integer.
-  (def- expt2 ((k i64) (acc int)) -> int (if (fx<= k 0) acc (expt2 (fx- k 1) (* acc 2))))
+    (case w
+      ((1) (if signed (and (>= x -128) (<= x 127)) (and (>= x 0) (<= x 255))))
+      ((2) (if signed (and (>= x -32768) (<= x 32767)) (and (>= x 0) (<= x 65535))))
+      ((4) (if signed (and (>= x -2147483648) (<= x 2147483647)) (and (>= x 0) (<= x 4294967295))))
+      (else (if signed (and (>= x -9223372036854775808) (<= x 9223372036854775807))
+              (and (>= x 0) (<= x 18446744073709551615))))))
 
   ;; Appends the low w bytes of x little-endian using inline strbuf stores (zero temporary string allocation).
   (def- push-int! ((b !strbuf) (x int) (w i64)) -> !strbuf
@@ -131,11 +131,33 @@
             (t (ok-let ((v (validity valid n)) (d (pack-ints xs w (signed-type? ty) (strbuf-new (fx* w n)))))
                  (built ty n v (whole d) (m/empty-buf) (vec)))))))
 
-  ;; Packs the lanes of an i64-vec.
-  (def- pack-vec ((xs i64-vec) (i i64) (w i64) (signed bool) (b !strbuf)) -> (r/Result str str)
-    (cond ((fx= i (len xs)) (r/Ok (strbuf-to-str b)))
-          ((and (fx< w 8) (not (fits? (i64-vec-ref xs i) w signed))) (r/Err "arrow: integer out of range for its type"))
-          (t (pack-vec xs (fx+ i 1) w signed (push-int! b (i64-vec-ref xs i) w)))))
+  ;; Packs i64-vec lanes into 1-byte integers with pure fixnum range checks.
+  (def- pack-vec-1 ((xs &i64-vec) (i i64) (n i64) (lo i64) (hi i64) (b !strbuf)) -> (r/Result str str)
+    (if (fx>= i n) (r/Ok (strbuf-to-str b))
+      (let ((x (i64-vec-ref xs i)))
+        (if (or (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
+          (pack-vec-1 xs (fx+ i 1) n lo hi (strbuf-push-byte! b (fxand x 255)))))))
+
+  ;; Packs i64-vec lanes into 2-byte integers with pure fixnum range checks.
+  (def- pack-vec-2 ((xs &i64-vec) (i i64) (n i64) (lo i64) (hi i64) (b !strbuf)) -> (r/Result str str)
+    (if (fx>= i n) (r/Ok (strbuf-to-str b))
+      (let ((x (i64-vec-ref xs i)))
+        (if (or (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
+          (pack-vec-2 xs (fx+ i 1) n lo hi (strbuf-push-u16! b x))))))
+
+  ;; Packs i64-vec lanes into 4-byte integers with pure fixnum range checks.
+  (def- pack-vec-4 ((xs &i64-vec) (i i64) (n i64) (lo i64) (hi i64) (b !strbuf)) -> (r/Result str str)
+    (if (fx>= i n) (r/Ok (strbuf-to-str b))
+      (let ((x (i64-vec-ref xs i)))
+        (if (or (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
+          (pack-vec-4 xs (fx+ i 1) n lo hi (strbuf-push-u32! b x))))))
+
+  ;; Packs the lanes of an i64-vec for widths 1, 2, or 4 bytes.
+  (def- pack-vec ((xs &i64-vec) (n i64) (w i64) (signed bool) (b !strbuf)) -> (r/Result str str)
+    (case w
+      ((1) (pack-vec-1 xs 0 n (if signed -128 0) (if signed 127 255) b))
+      ((2) (pack-vec-2 xs 0 n (if signed -32768 0) (if signed 32767 65535) b))
+      (else (pack-vec-4 xs 0 n (if signed -2147483648 0) (if signed 2147483647 4294967295) b))))
 
   ;; Like int-array, from an i64-vec.
   (def int-array-vec ((ty m/DType) (xs i64-vec) (valid (? (list bool)))) -> (r/Result m/Array str)
@@ -147,7 +169,7 @@
             ((and (fx= w 8) (not (signed-type? ty))) (r/Err "arrow: use int-array for UINT64 values"))
             (t (ok-let ((v (validity valid n))
                         (d (if (fx= w 8) (r/Ok (bytes-from-tvec xs 0 n))
-                             (pack-vec xs 0 w (signed-type? ty) (strbuf-new (fx* w n))))))
+                             (pack-vec xs n w (signed-type? ty) (strbuf-new (fx* w n))))))
                  (built ty n v (whole d) (m/empty-buf) (vec)))))))
 
   ;; IEEE half bits of a double given as its high and low 32-bit words, rounded once to nearest even (NaN stays a
@@ -163,15 +185,20 @@
                  (fxor sign (if (fx>= e 1009) (fx+ (fxshl (fx- e 1008) 10) (fx- q2 1024)) q2)))))))
 
   ;; Appends one float value at the given precision using inline stores for non-NaN floats and canonical quiet NaNs.
-  (def- push-float! ((b !strbuf) (x f64) (p i64) (tab f64-vec)) -> !strbuf
+  (def- push-float! ((b !strbuf) (x f64) (p i64)) -> !strbuf
     (case p
-      ((0) (bind ((lo i64) (hi i64)) (num/f64-bits tab x) (strbuf-push-u16! b (half-of hi lo))))
+      ((0) (if (not (f64= x x))
+             (strbuf-push-u16! b 32256)
+             (let* ((bits (f64->bits x))
+                    (lo (mod bits 4294967296))
+                    (hi (/ bits 4294967296)))
+               (strbuf-push-u16! b (half-of (if (fixnump hi) hi 0) (if (fixnump lo) lo 0))))))
       ((1) (if (f64= x x) (strbuf-push-f32! b x) (strbuf-push-u32! b 2143289344)))
       (else (if (f64= x x) (strbuf-push-f64! b x) (strbuf-push-u64! b 9221120237041090560)))))
 
   ;; Packs a list of doubles.
-  (def- pack-floats ((xs (list f64)) (p i64) (tab f64-vec) (b !strbuf)) -> str
-    (if (null xs) (strbuf-to-str b) (pack-floats (cdr xs) p tab (push-float! b (car xs) p tab))))
+  (def- pack-floats ((xs (list f64)) (p i64) (b !strbuf)) -> str
+    (if (null xs) (strbuf-to-str b) (pack-floats (cdr xs) p (push-float! b (car xs) p))))
 
   ;; A half (0), single (1) or double (2) array from doubles (rounded once to nearest even for half and single).
   (def float-array ((p i64) (xs (list f64)) (valid (? (list bool)))) -> (r/Result m/Array str)
@@ -180,17 +207,17 @@
             ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
             ((fx> n (fx/ 67108864 w)) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
             (t (ok-let ((v (validity valid n)))
-                 (built (m/TFloat p) n v (whole (pack-floats xs p (num/pow2-table) (strbuf-new (fx* w n)))) (m/empty-buf) (vec)))))))
+                 (built (m/TFloat p) n v (whole (pack-floats xs p (strbuf-new (fx* w n)))) (m/empty-buf) (vec)))))))
 
   ;; Packs the lanes of an f64-vec.
-  (def- pack-fvec ((xs f64-vec) (i i64) (p i64) (tab f64-vec) (b !strbuf)) -> str
-    (if (fx= i (len xs)) (strbuf-to-str b) (pack-fvec xs (fx+ i 1) p tab (push-float! b (f64-vec-ref xs i) p tab))))
+  (def- pack-fvec ((xs &f64-vec) (i i64) (n i64) (p i64) (b !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str b) (pack-fvec xs (fx+ i 1) n p (push-float! b (f64-vec-ref xs i) p))))
 
   ;; Bulk-copies doubles if no NaN needs canonicalization; narrow encodings still round exactly once.
   (def- pack-fvec-bytes ((xs f64-vec) (p i64) (n i64) (w i64)) -> str
     (let ((sum (if (fx= p 2) (f64-vec-sum xs) 0.0)))
       (if (and (fx= p 2) (f64= sum sum)) (bytes-from-tvec xs 0 n)
-        (pack-fvec xs 0 p (num/pow2-table) (strbuf-new (fx* w n))))))
+        (pack-fvec xs 0 n p (strbuf-new (fx* w n))))))
 
   ;; Like float-array, from an f64-vec.
   (def float-array-vec ((p i64) (xs f64-vec) (valid (? (list bool)))) -> (r/Result m/Array str)
@@ -214,9 +241,15 @@
   (def- total-len ((xs (list str)) (acc i64) (cap i64)) -> i64
     (if (or (null xs) (fx> acc cap)) acc (total-len (cdr xs) (fx+ acc (len (car xs))) cap)))
 
-  ;; Offsets (w bytes each) of consecutive strings starting at acc.
-  (def- pack-offsets ((xs (list str)) (acc i64) (w i64) (b !strbuf)) -> str
-    (if (null xs) (strbuf-to-str (push-int! b acc w)) (pack-offsets (cdr xs) (fx+ acc (len (car xs))) w (push-int! b acc w))))
+  ;; Offsets (4 bytes each) of consecutive strings starting at acc.
+  (def- pack-offsets32 ((xs (list str)) (acc i64) (b !strbuf)) -> str
+    (if (null xs) (strbuf-to-str (strbuf-push-u32! b acc))
+      (pack-offsets32 (cdr xs) (fx+ acc (len (car xs))) (strbuf-push-u32! b acc))))
+
+  ;; Offsets (8 bytes each) of consecutive strings starting at acc.
+  (def- pack-offsets64 ((xs (list str)) (acc i64) (b !strbuf)) -> str
+    (if (null xs) (strbuf-to-str (strbuf-push-u64! b acc))
+      (pack-offsets64 (cdr xs) (fx+ acc (len (car xs))) (strbuf-push-u64! b acc))))
 
   ;; A utf8, binary, large utf8 or large binary array; data and offsets are each limited to 64 MiB.
   (def binary-array ((ty m/DType) (xs (list str)) (valid (? (list bool)))) -> (r/Result m/Array str)
@@ -226,7 +259,10 @@
             ((fx> (fx+ n 1) (fx/ 67108864 w)) (r/Err "arrow: offsets exceed the 64 MiB string limit"))
             ((fx> total 67108864) (r/Err "arrow: binary data exceeds the 64 MiB string limit"))
             (t (ok-let ((v (validity valid n)))
-                 (built ty n v (whole (pack-offsets xs 0 w (strbuf-new (fx* w (fx+ n 1))))) (whole (bytes-concat xs)) (vec)))))))
+                 (let ((offs (if (fx= w 4)
+                               (pack-offsets32 xs 0 (strbuf-new (fxshl (fx+ n 1) 2)))
+                               (pack-offsets64 xs 0 (strbuf-new (fxshl (fx+ n 1) 3))))))
+                   (built ty n v (whole offs) (whole (bytes-concat xs)) (vec))))))))
 
   ;; True when every string has exactly w bytes.
   (def- widths-ok? ((xs (list str)) (w i64)) -> bool (or (null xs) (and (fx= (len (car xs)) w) (widths-ok? (cdr xs) w))))
@@ -242,24 +278,25 @@
   ;; 10^p as an exact integer.
   (def- expt10 ((p i64) (acc int)) -> int (if (fx<= p 0) acc (expt10 (fx- p 1) (* acc 10))))
 
-  ;; Encodes x as w bytes of little-endian two's complement.
-  (def- le-bytes ((x int) (w i64) (b !strbuf)) -> str
-    (if (fx<= w 0) (strbuf-to-str b)
-      (let ((lo (mod x 256))) (le-bytes (/ (- x lo) 256) (fx- w 1) (strbuf-push-byte! b lo)))))
+  ;; Appends x as w bytes of little-endian two's complement directly into b.
+  (def- le-bytes! ((x int) (w i64) (b !strbuf)) -> !strbuf
+    (if (fx<= w 0) b
+      (let ((lo (mod x 256))) (le-bytes! (/ (- x lo) 256) (fx- w 1) (strbuf-push-byte! b lo)))))
 
-  ;; Packs decimals, refusing values outside the precision.
-  (def- pack-decimals ((xs (list int)) (w i64) (bound int) (acc (list str))) -> (r/Result str str)
-    (cond ((null xs) (r/Ok (bytes-concat (reverse acc))))
+  ;; Packs decimals directly into one exact-sized strbuf, refusing values outside the precision.
+  (def- pack-decimals ((xs (list int)) (w i64) (bound int) (b !strbuf)) -> (r/Result str str)
+    (cond ((null xs) (r/Ok (strbuf-to-str b)))
           ((or (>= (car xs) bound) (<= (car xs) (- 0 bound))) (r/Err "arrow: decimal value exceeds its precision"))
-          (t (pack-decimals (cdr xs) w bound (cons (le-bytes (car xs) w (strbuf-new w)) acc)))))
+          (t (pack-decimals (cdr xs) w bound (le-bytes! (car xs) w b)))))
 
   ;; A decimal array (bits 32, 64, 128 or 256, holding at most 9, 18, 38 or 76 digits) of unscaled integers below
   ;; 10^precision in magnitude.
   (def decimal-array ((precision i64) (scale i64) (bits i64) (xs (list int)) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (cond ((or (fx< precision 1) (fx> precision (m/max-precision bits))) (r/Err "arrow: invalid decimal type (precision 1 to 9, 18, 38 or 76 digits for 32, 64, 128 or 256 bits)"))
-          ((fx> (len xs) (fx/ 67108864 (fxshr bits 3))) (r/Err "arrow: too many entries"))
-          (t (ok-let ((v (validity valid (len xs))) (d (pack-decimals xs (fxshr bits 3) (expt10 precision 1) nil)))
-               (built (m/TDecimal precision scale bits) (len xs) v (whole d) (m/empty-buf) (vec))))))
+    (let ((w (fxshr bits 3)) (n (len xs)))
+      (cond ((or (fx< precision 1) (fx> precision (m/max-precision bits))) (r/Err "arrow: invalid decimal type (precision 1 to 9, 18, 38 or 76 digits for 32, 64, 128 or 256 bits)"))
+            ((fx> n (fx/ 67108864 w)) (r/Err "arrow: too many entries"))
+            (t (ok-let ((v (validity valid n)) (d (pack-decimals xs w (expt10 precision 1) (strbuf-new (fx* n w)))))
+                 (built (m/TDecimal precision scale bits) n v (whole d) (m/empty-buf) (vec)))))))
 
   ;; Packs offsets of w bytes.
   (def- pack-offset-list ((xs (list i64)) (w i64) (b !strbuf)) -> str
@@ -307,7 +344,7 @@
       ((m/TInt bits signed)
        (let ((w (fxshr bits 3)) (n (len indices)))
          (cond ((null chunks) (r/Err "arrow: dictionary without values"))
-               ((not (member bits (list 8 16 32 64))) (r/Err "arrow: invalid dictionary index width"))
+               ((not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64))) (r/Err "arrow: invalid dictionary index width"))
                ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
                ((fx> n (fx/ 67108864 w)) (r/Err "arrow: dictionary indices exceed the 64 MiB string limit"))
                (t (ok-let ((total (validate-dict-chunks chunks (m/array-type (car chunks)) 0))
@@ -395,8 +432,12 @@
   (def- flatten-all ((as (vec m/Array)) (i i64) (acc Flat)) -> Flat
     (if (fx= i (len as)) acc (flatten-all as (fx+ i 1) (flatten (at as i) acc))))
 
+  ;; Appends k 8-byte zero words into sb.
+  (def- push-z64! ((sb !strbuf) (k i64)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (push-z64! (strbuf-push-u64! sb 0) (fx- k 1))))
+
   ;; Zero bytes for padding (at most 63 are taken).
-  (def- zeros () -> str (bytes-concat (list (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0))))
+  (def- zeros () -> str (push-z64! (strbuf-new 64) 8))
 
   ;; Padding needed to bring n to a multiple of align (a power of two).
   (def- pad-to ((n i64) (align i64)) -> i64 (fxand (fx- 0 n) (fx- align 1)))
@@ -457,8 +498,9 @@
   ;; Encapsulates a Message flatbuffer and its body: continuation marker, padded metadata length, metadata, body.
   (def- encapsulate ((msg fb/Fb) (body (list m/Buf)) (blen i64) (align i64) (z str)) -> (r/Result Encoded str)
     (ok-let ((bytes (fb/finish msg)))
-      (let* ((pad (pad-to (fx+ 8 (len bytes)) align)) (ml (fx+ (len bytes) pad)))
-        (r/Ok (make-encoded (cons (m/make-buf (cat (bytes-u32 4294967295) (bytes-u32 ml)) 0 8) (cons (m/make-buf bytes 0 (len bytes)) (cons (m/make-buf z 0 pad) body)))
+      (let* ((pad (pad-to (fx+ 8 (len bytes)) align)) (ml (fx+ (len bytes) pad))
+             (hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 4294967295) ml))))
+        (r/Ok (make-encoded (cons (m/make-buf hdr 0 8) (cons (m/make-buf bytes 0 (len bytes)) (cons (m/make-buf z 0 pad) body)))
                             (fx+ 8 ml) blen)))))
 
   ;; The buffers of arrays in depth-first order.
@@ -479,11 +521,22 @@
   ;; Dictionaries
   ;; ---------------------------------------------------------------------------
 
+  ;; Zero-allocation byte-range equality over a[ao..ao+n) and b[bo..bo+n).
+  (def- span-eq? ((a str) (ao i64) (b str) (bo i64) (n i64)) -> bool
+    (cond ((fx>= n 4)
+           (and (fx= (bytes-u32-at a ao) (bytes-u32-at b bo))
+                (span-eq? a (fx+ ao 4) b (fx+ bo 4) (fx- n 4))))
+          ((fx<= n 0) t)
+          (t (and (fx= (byte a ao) (byte b bo))
+                  (span-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- n 1))))))
+
   ;; True when two views hold the same bytes.
   (def- same-bytes? ((x m/Buf) (y m/Buf)) -> bool
-    (and (fx= (m/buf-len x) (m/buf-len y))
-         (or (and (eq (m/buf-src x) (m/buf-src y)) (fx= (m/buf-off x) (m/buf-off y)))
-             (equal (sub (m/buf-src x) (m/buf-off x) (fx+ (m/buf-off x) (m/buf-len x))) (sub (m/buf-src y) (m/buf-off y) (fx+ (m/buf-off y) (m/buf-len y)))))))
+    (let ((n (m/buf-len x)))
+      (and (fx= n (m/buf-len y))
+           (or (fx= n 0)
+               (and (eq (m/buf-src x) (m/buf-src y)) (fx= (m/buf-off x) (m/buf-off y)))
+               (span-eq? (m/buf-src x) (m/buf-off x) (m/buf-src y) (m/buf-off y) n)))))
 
   ;; True when two dictionary chunks are the same array (by identity, or by type, lengths, buffer bytes, children and
   ;; nested dictionaries).
@@ -657,7 +710,7 @@
 
   ;; Every piece of the encoded messages, in output order.
   (def- msg-pieces ((es (list Encoded)) (acc (list m/Buf))) -> (list m/Buf)
-    (if (null es) acc (msg-pieces (cdr es) (append (encoded-pieces (car es)) acc))))
+    (if (null es) acc (msg-pieces (cdr es) (rev-onto-bufs (reverse (encoded-pieces (car es))) acc))))
 
   ;; Total bytes of pieces.
   (def- pieces-size ((ps (list m/Buf)) (acc i64)) -> i64 (if (null ps) acc (pieces-size (cdr ps) (fx+ acc (m/buf-len (car ps))))))
@@ -699,7 +752,7 @@
                    (emit (cdr res) cap big (cons (car res) parts))))))))
 
   ;; End-of-stream marker.
-  (def- eos () -> m/Buf (m/make-buf (cat (bytes-u32 4294967295) (bytes-u32 0)) 0 8))
+  (def- eos () -> m/Buf (m/make-buf (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 4294967295) 0)) 0 8))
 
   ;; The pieces of a whole stream.
   (def- stream-pieces ((sc m/Schema) (bs (list m/Batch)) (o Options) (z str)) -> (r/Result (list m/Buf) str)

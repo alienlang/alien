@@ -22,7 +22,6 @@
           hnsw-encode hnsw-encode-limits hnsw-decode hnsw-decode-limits)
   (import result :as res)
   (import search_limits :as lim)
-  (import ml.bin_codec :as bc)
 
   ;; Closed union of supported HNSW vector distance metrics.
   (type HnswMetric (or 'cosine 'ip 'l2))
@@ -156,23 +155,15 @@
   ;; Hardened Binary Snapshot Codec ("AHNS" v1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Appends all n i32 lanes of v to sb as little-endian u32 words.
-  (def- push-i32-vec! ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (push-i32-vec! v (fx+ i 1) n (strbuf-push-u32! sb (lim/i32-to-u32 (i32-vec-ref v i))))))
-
-  ;; Appends all dim f32 lanes of one vector v into sb as IEEE-754 little-endian u32 bits.
-  (def- push-f32-lanes! ((v f32-vec) (j i64) (dim i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= j dim)
-      sb
-      (push-f32-lanes! v (fx+ j 1) dim (strbuf-push-u32! sb (bc/f32-to-bits (f32-vec-ref v j))))))
-
-  ;; Appends all n vectors into sb.
+  ;; Appends all n vectors into sb via bulk bytes-from-tvec copies.
   (def- push-all-vecs! ((vs (vec f32-vec)) (i i64) (n i64) (dim i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
-      (push-all-vecs! vs (fx+ i 1) n dim (push-f32-lanes! (vec-ref vs i) 0 dim sb))))
+      (push-all-vecs! vs (fx+ i 1) n dim (strbuf-push-str! sb (bytes-from-tvec (vec-ref vs i) 0 dim)))))
+
+  ;; Appends n i32 lanes of v to sb via bulk bytes-from-tvec copy when n > 0.
+  (def- push-i32-bulk! ((v i32-vec) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= n 0) sb (strbuf-push-str! sb (bytes-from-tvec v 0 n))))
 
   ;; Computes exact serialized byte length of an HNSW snapshot, or -1 if it exceeds max-b.
   (def- hnsw-encoded-size ((idx HnswIndex) (max-b i64)) -> i64
@@ -224,45 +215,34 @@
                ((sb !strbuf) (strbuf-push-u32! sb us))
                ((sb !strbuf) (strbuf-push-u64! sb seed))
                ((sb !strbuf) (push-all-vecs! (hnswindex-vecs idx) 0 n dim sb))
-               ((sb !strbuf) (push-i32-vec! (hnswindex-node-level idx) 0 n sb))
-               ((sb !strbuf) (push-i32-vec! (hnswindex-up-off idx) 0 n sb))
-               ((sb !strbuf) (push-i32-vec! (hnswindex-l0 idx) 0 (fx* n (fx+ m0 1)) sb))
-               ((sb !strbuf) (push-i32-vec! (hnswindex-up idx) 0 (fx* us (fx+ m 1)) sb)))
+               ((sb !strbuf) (push-i32-bulk! (hnswindex-node-level idx) n sb))
+               ((sb !strbuf) (push-i32-bulk! (hnswindex-up-off idx) n sb))
+               ((sb !strbuf) (push-i32-bulk! (hnswindex-l0 idx) (fx* n (fx+ m0 1)) sb))
+               ((sb !strbuf) (push-i32-bulk! (hnswindex-up idx) (fx* us (fx+ m 1)) sb)))
           (res/Ok (strbuf-to-str sb))))))
 
   ;; Encodes an HnswIndex using the index's configured SearchLimits.
   (def hnsw-encode ((idx HnswIndex)) -> (res/Result str str)
     (hnsw-encode-limits idx (hnswconfig-limits (hnswindex-cfg idx))))
 
-  ;; Reads dim finite IEEE-754 f32 entries at off in s into out, rejecting NaN/Inf.
-  (def- read-f32-vec ((s str) (off i64) (j i64) (dim i64) (out !f32-vec)) -> (res/Result f32-vec str)
-    (if (fx>= j dim)
-      (res/Ok out)
-      (let ((bits (bytes-u32-at s (fx+ off (fxshl j 2)))))
-        (if (not (lim/f32-bits-finite? bits))
-          (res/Err "hnsw: non-finite vector entry in snapshot")
-          (read-f32-vec s off (fx+ j 1) dim (f32-vec-set out j (bc/bits-to-f32 bits)))))))
-
-  ;; Decodes all n finite f32 vectors into a list (reversed at end) and computes norms2 / inv-norms.
+  ;; Bulk-decodes all n finite f32 vectors via bytes-to-f32-vec, rejecting NaN/Inf via widened f64 norm2.
   (def- decode-vecs-loop ((s str) (off i64) (i i64) (n i64) (dim i64)
-                          (acc (list f32-vec)) (n2 !f64-vec) (invs !f64-vec))
+                          (out (!vec f32-vec)) (n2 !f64-vec) (invs !f64-vec))
                           -> (res/Result (tuple (vec f32-vec) f64-vec f64-vec) str)
     (if (fx>= i n)
-      (res/Ok (vec (apply vec (reverse acc)) n2 invs))
-      (match (read-f32-vec s (fx+ off (fxshl (fx* i dim) 2)) 0 dim (f32-vec-make dim 0.0))
-        ((res/Err e) (res/Err e))
-        ((res/Ok v)
-         (let* ((sq (vec-norm2 v))
-                (iv (inv-norm-of sq))
-                ((n2-1 !f64-vec) (f64-vec-set n2 i sq))
-                ((invs-1 !f64-vec) (f64-vec-set invs i iv)))
-           (decode-vecs-loop s off (fx+ i 1) n dim (cons v acc) n2-1 invs-1))))))
+      (res/Ok (vec out n2 invs))
+      (let* ((v (bytes-to-f32-vec s (fx+ off (fxshl (fx* i dim) 2)) dim))
+             (sq (vec-norm2 v)))
+        (if (not (lim/f64-finite? sq))
+          (res/Err "hnsw: non-finite vector entry in snapshot")
+          (let* (((out1 (!vec f32-vec)) (vec-set out i v))
+                 ((n2-1 !f64-vec) (f64-vec-set n2 i sq))
+                 ((invs-1 !f64-vec) (f64-vec-set invs i (inv-norm-of sq))))
+            (decode-vecs-loop s off (fx+ i 1) n dim out1 n2-1 invs-1))))))
 
-  ;; Reads n signed 32-bit integers from s starting at off.
-  (def- read-signed-i32-vec ((s str) (off i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
-    (if (fx>= i n)
-      out
-      (read-signed-i32-vec s off (fx+ i 1) n (i32-vec-set out i (lim/u32-to-i32 (bytes-u32-at s (fx+ off (fxshl i 2))))))))
+  ;; Bulk-reads n signed 32-bit integers from s starting at off.
+  (def- read-i32-bulk ((s str) (off i64) (n i64)) -> i32-vec
+    (if (fx<= n 0) (i32-vec-make 0 0) (bytes-to-i32-vec s off n)))
 
   ;; Marks upper-layer slots [slot..slot+cnt) in used bitmap, rejecting overlaps, then resumes validate-levels.
   (def- mark-up-slots ((nl i32-vec) (uoff i32-vec) (next-i i64) (n i64) (max-l i64) (us i64)
@@ -292,61 +272,67 @@
           (t
            (mark-up-slots nl uoff (fx+ i 1) n max-l us uo lv used))))))
 
-  ;; Checks whether nb already appears in adj[base+1 .. base+k).
-  (def- has-dup-nb? ((adj i32-vec) (base i64) (j i64) (k i64) (nb i64)) -> bool
-    (cond
-      ((fx>= j k) nil)
-      ((fx= (i32-vec-ref adj (fx+ base j)) nb) t)
-      (t (has-dup-nb? adj base (fx+ j 1) k nb))))
-
-  ;; Validates one adjacency list at base with max degree cap, requiring 0 <= nb < n, nb != u, no duplicates, and optional min-lvl.
-  (def- validate-adj-list ((adj i32-vec) (nl i32-vec) (u i64) (n i64) (base i64) (deg i64) (min-lvl i64) (k i64)) -> (res/Result bool str)
+  ;; Validates one adjacency list in O(deg) using generation-stamped seen[0..n); sets seen[n] to error code (1..4).
+  (def- validate-adj-stamped ((adj i32-vec) (nl i32-vec) (u i64) (n i64) (base i64) (deg i64)
+                              (min-lvl i64) (k i64) (gen i64) (seen !i32-vec)) -> !i32-vec
     (if (fx> k deg)
-      (res/Ok t)
+      seen
       (let ((nb (i32-vec-ref adj (fx+ base k))))
         (cond
-          ((or (fx< nb 0) (fx>= nb n)) (res/Err "hnsw: neighbor id out of bounds"))
-          ((fx= nb u) (res/Err "hnsw: self-loop neighbor id"))
-          ((and (fx> min-lvl 0) (fx< (i32-vec-ref nl nb) min-lvl))
-           (res/Err "hnsw: upper-layer neighbor has insufficient level"))
-          ((has-dup-nb? adj base 1 k nb) (res/Err "hnsw: duplicate neighbor id"))
-          (t (validate-adj-list adj nl u n base deg min-lvl (fx+ k 1)))))))
+          ((or (fx< nb 0) (fx>= nb n)) (i32-vec-set seen n 1))
+          ((fx= nb u) (i32-vec-set seen n 2))
+          ((and (fx> min-lvl 0) (fx< (i32-vec-ref nl nb) min-lvl)) (i32-vec-set seen n 3))
+          ((fx= (i32-vec-ref seen nb) gen) (i32-vec-set seen n 4))
+          (t (validate-adj-stamped adj nl u n base deg min-lvl (fx+ k 1) gen (i32-vec-set seen nb gen)))))))
 
-  ;; Validates every node's layer-0 adjacency list in l0.
-  (def- validate-l0 ((l0 i32-vec) (nl i32-vec) (u i64) (n i64) (m0 i64)) -> (res/Result bool str)
+  ;; Maps adjacency error code (1..4) back to its exact error message.
+  (def- adj-err ((code i64)) -> (res/Result bool str)
+    (case code
+      ((1) (res/Err "hnsw: neighbor id out of bounds"))
+      ((2) (res/Err "hnsw: self-loop neighbor id"))
+      ((3) (res/Err "hnsw: upper-layer neighbor has insufficient level"))
+      (else (res/Err "hnsw: duplicate neighbor id"))))
+
+  ;; Validates every node's layer-0 adjacency list in l0 in O(E) time.
+  (def- validate-l0 ((l0 i32-vec) (nl i32-vec) (u i64) (n i64) (m0 i64) (seen !i32-vec)) -> (res/Result bool str)
     (if (fx>= u n)
       (res/Ok t)
       (let* ((base (fx* u (fx+ m0 1)))
              (deg (i32-vec-ref l0 base)))
         (if (or (fx< deg 0) (fx> deg m0))
           (res/Err "hnsw: layer-0 degree out of bounds")
-          (match (validate-adj-list l0 nl u n base deg 0 1)
-            ((res/Err e) (res/Err e))
-            ((res/Ok _) (validate-l0 l0 nl (fx+ u 1) n m0)))))))
+          (let* (((s1 !i32-vec) (validate-adj-stamped l0 nl u n base deg 0 1 (fx+ u 1) seen))
+                 (ec (i32-vec-ref s1 n)))
+            (if (not (fx= ec 0)) (adj-err ec) (validate-l0 l0 nl (fx+ u 1) n m0 s1)))))))
 
-  ;; Validates all upper layers 1..lv for node u.
-  (def- validate-up-node ((up i32-vec) (nl i32-vec) (u i64) (n i64) (m i64) (uo i64) (lvl i64) (lv i64)) -> (res/Result bool str)
+  ;; Validates all upper layers 1..lv for node u, stamping seen with unique generation n + slot + 1.
+  (def- validate-up-node ((up i32-vec) (nl i32-vec) (u i64) (n i64) (m i64) (uo i64)
+                          (lvl i64) (lv i64) (seen !i32-vec)) -> !i32-vec
     (if (fx> lvl lv)
-      (res/Ok t)
+      seen
       (let* ((slot (fx+ uo (fx- lvl 1)))
              (base (fx* slot (fx+ m 1)))
              (deg (i32-vec-ref up base)))
         (if (or (fx< deg 0) (fx> deg m))
-          (res/Err "hnsw: upper-layer degree out of bounds")
-          (match (validate-adj-list up nl u n base deg lvl 1)
-            ((res/Err e) (res/Err e))
-            ((res/Ok _) (validate-up-node up nl u n m uo (fx+ lvl 1) lv)))))))
+          (i32-vec-set seen n 5)
+          (let* (((s1 !i32-vec) (validate-adj-stamped up nl u n base deg lvl 1 (fx+ (fx+ n 1) slot) seen)))
+            (if (not (fx= (i32-vec-ref s1 n) 0))
+              s1
+              (validate-up-node up nl u n m uo (fx+ lvl 1) lv s1)))))))
 
-  ;; Validates every node's upper-layer adjacency lists in up.
-  (def- validate-up ((up i32-vec) (nl i32-vec) (uoff i32-vec) (u i64) (n i64) (m i64)) -> (res/Result bool str)
+  ;; Validates every node's upper-layer adjacency lists in up in O(E) time.
+  (def- validate-up ((up i32-vec) (nl i32-vec) (uoff i32-vec) (u i64) (n i64) (m i64) (seen !i32-vec)) -> (res/Result bool str)
     (if (fx>= u n)
       (res/Ok t)
       (let ((lv (i32-vec-ref nl u)))
         (if (fx<= lv 0)
-          (validate-up up nl uoff (fx+ u 1) n m)
-          (match (validate-up-node up nl u n m (i32-vec-ref uoff u) 1 lv)
-            ((res/Err e) (res/Err e))
-            ((res/Ok _) (validate-up up nl uoff (fx+ u 1) n m)))))))
+          (validate-up up nl uoff (fx+ u 1) n m seen)
+          (let* (((s1 !i32-vec) (validate-up-node up nl u n m (i32-vec-ref uoff u) 1 lv seen))
+                 (ec (i32-vec-ref s1 n)))
+            (cond
+              ((fx= ec 0) (validate-up up nl uoff (fx+ u 1) n m s1))
+              ((fx= ec 5) (res/Err "hnsw: upper-layer degree out of bounds"))
+              (t (adj-err ec))))))))
 
   ;; Decodes body sections of a pre-validated HNSW snapshot.
   (def- decode-hnsw-body ((data str) (cfg HnswConfig) (mcode i64) (n i64) (dim i64) (m i64) (m0 i64)
@@ -356,8 +342,8 @@
            (off-uo (fx+ off-nl (fxshl n 2)))
            (off-l0 (fx+ off-uo (fxshl n 2)))
            (off-up (fx+ off-l0 (fxshl (fx* n (fx+ m0 1)) 2)))
-           (nl (read-signed-i32-vec data off-nl 0 n (i32-vec-make n 0)))
-           (uoff (read-signed-i32-vec data off-uo 0 n (i32-vec-make n -1))))
+           (nl (read-i32-bulk data off-nl n))
+           (uoff (read-i32-bulk data off-uo n)))
       (cond
         ((and (fx> n 0) (not (fx= (i32-vec-ref nl ep) max-l)))
          (res/Err "hnsw: entry-point level does not match max-layer"))
@@ -365,19 +351,20 @@
          (match (validate-levels nl uoff 0 n max-l us (u8-vec-make us 0))
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (let ((l0 (read-signed-i32-vec data off-l0 0 (fx* n (fx+ m0 1)) (i32-vec-make (fx* n (fx+ m0 1)) 0)))
-                  (up (read-signed-i32-vec data off-up 0 (fx* us (fx+ m 1)) (i32-vec-make (fx* us (fx+ m 1)) 0))))
-              (match (validate-l0 l0 nl 0 n m0)
+            (let ((l0 (read-i32-bulk data off-l0 (fx* n (fx+ m0 1))))
+                  (up (read-i32-bulk data off-up (fx* us (fx+ m 1)))))
+              (match (validate-l0 l0 nl 0 n m0 (i32-vec-make (fx+ n 1) 0))
                 ((res/Err e) (res/Err e))
                 ((res/Ok _)
-                 (match (validate-up up nl uoff 0 n m)
+                 (match (validate-up up nl uoff 0 n m (i32-vec-make (fx+ n 1) 0))
                    ((res/Err e) (res/Err e))
                    ((res/Ok _)
-                    (match (decode-vecs-loop data off-vecs 0 n dim nil (lim/f64-vec-zeros n) (lim/f64-vec-zeros n))
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok vt)
-                       (res/Ok (make-hnswindex cfg mcode n dim m m0 max-l ep us
-                                               (at vt 0) (at vt 1) (at vt 2) nl uoff l0 up)))))))))))))))
+                    (let ((dv (f32-vec-make 0 0.0)))
+                      (match (decode-vecs-loop data off-vecs 0 n dim (vec-make n dv) (lim/f64-vec-zeros n) (lim/f64-vec-zeros n))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok vt)
+                         (res/Ok (make-hnswindex cfg mcode n dim m m0 max-l ep us
+                                                 (at vt 0) (at vt 1) (at vt 2) nl uoff l0 up))))))))))))))))
 
   ;; Validates HNSW header fields against SearchLimits and exact snapshot byte size before any allocation.
   (def hnsw-decode-limits ((data str) (raw-lim lim/SearchLimits)) -> (res/Result HnswIndex str)
