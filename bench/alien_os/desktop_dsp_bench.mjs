@@ -796,6 +796,26 @@ export function runProductionMailboxCheck(wasmBytes) {
     throw new Error('Isolated detached-view scrub or retired output zeroing failed');
   }
 
+  // A post-init validation failure (bad io_in_offset after init wrote DSP state) must scrub the new instance's memory.
+  const OrigInstance = WebAssembly.Instance;
+  let failMem = null;
+  WebAssembly.Instance = function (m, imp) {
+    const inst = new OrigInstance(m, imp);
+    failMem = inst.exports.memory;
+    return { exports: { ...inst.exports, io_in_offset: () => -4 } };
+  };
+  let instThrew = false;
+  try {
+    instantiateDesktopAdspWasm(wasmBytes, 48000);
+  } catch (_e) {
+    instThrew = true;
+  } finally {
+    WebAssembly.Instance = OrigInstance;
+  }
+  if (!instThrew || !failMem || !new Uint8Array(failMem.buffer).every((b) => b === 0)) {
+    throw new Error('Failed post-init validation did not scrub Wasm linear memory');
+  }
+
   return { zeroImports: true, maxInFlightUnderStall: 1, coalescedDrops: ctrl.coalescedDrops };
 }
 
@@ -944,6 +964,7 @@ export function runPinAndCliSelfTests() {
   expectThrows('empty --pin-chromium-sha256', () => parseArgs(['node', 'bench', '--pin-chromium-sha256', '']));
   expectThrows('empty --pin-chromium-version=', () => parseArgs(['node', 'bench', '--pin-chromium-version=']));
   expectThrows('positional arg', () => parseArgs(['node', 'bench', 'unexpected']));
+  expectThrows('boolean flag with =value', () => parseArgs(['node', 'bench', '--self-test=1']));
 
   const parsedEq = parseArgs([
     'node',
@@ -965,6 +986,9 @@ export function runPinAndCliSelfTests() {
   expectThrows('malformed sha256 without requireBrowser', () =>
     validateChromiumPins({ requireBrowser: false, pinChromiumSha256: 'not-hex', pinChromiumVersion: null }, {}),
   );
+  expectThrows('short hex sha256 without requireBrowser', () =>
+    validateChromiumPins({ requireBrowser: false, pinChromiumSha256: 'deadbeef', pinChromiumVersion: null }, {}),
+  );
   expectThrows('malformed version without requireBrowser', () =>
     validateChromiumPins({ requireBrowser: false, pinChromiumSha256: null, pinChromiumVersion: '130.0.' }, {}),
   );
@@ -975,6 +999,43 @@ export function runPinAndCliSelfTests() {
   checkChromiumVersion('130.0.6723.58', '130.0');
   expectThrows('version prefix boundary 130 vs 1300', () => checkChromiumVersion('1300.0.0.0', '130'));
   expectThrows('bad browser.version format', () => checkChromiumVersion('130.0.0', '130'));
+}
+
+// Worklet port: init_wasm without bytes must post dsp_error init_wasm_missing_bytes, latch failed, and reject a later
+// valid init_wasm as terminal (fresh module instance with AudioWorkletProcessor/registerProcessor stubs installed).
+export async function runWorkletPortChecks(wasmBytes) {
+  const posted = [];
+  const reg = {};
+  const names = ['AudioWorkletProcessor', 'registerProcessor', 'sampleRate'];
+  const had = names.map((n) => Object.prototype.hasOwnProperty.call(globalThis, n));
+  const saved = names.map((n) => globalThis[n]);
+  globalThis.AudioWorkletProcessor = class {
+    constructor() {
+      this.port = { postMessage: (m) => posted.push(m), onmessage: null };
+    }
+  };
+  globalThis.registerProcessor = (name, cls) => {
+    reg[name] = cls;
+  };
+  globalThis.sampleRate = 48000;
+  try {
+    const url = new URL('../../examples/alien_os/desktop/web/desktop_adsp_processor.mjs?worklet-port-check', import.meta.url);
+    await import(url.href);
+    const Proc = reg['alien-desktop-adsp'];
+    const p = new Proc({ processorOptions: { epoch: 21 } });
+    p.port.onmessage({ data: { type: 'init_wasm' } });
+    const first = posted.shift();
+    p.port.onmessage({ data: { type: 'init_wasm', wasmBytes } });
+    const second = posted.shift();
+    if (!first || first.detail !== 'init_wasm_missing_bytes' || !p.ctrl.failed || !second || second.detail !== 'init_wasm_rejected_terminal') {
+      throw new Error(`init_wasm without bytes did not fail closed: ${JSON.stringify([first, second])}`);
+    }
+  } finally {
+    names.forEach((n, i) => {
+      if (had[i]) globalThis[n] = saved[i];
+      else delete globalThis[n];
+    });
+  }
 }
 
 async function runBrowserMetrics2And3(wasmBytes, opts) {
@@ -1037,6 +1098,7 @@ async function runBrowserMetrics2And3(wasmBytes, opts) {
       statAfter.ino !== statBefore.ino ||
       statAfter.size !== statBefore.size ||
       statAfter.mtimeMs !== statBefore.mtimeMs ||
+      statAfter.ctimeMs !== statBefore.ctimeMs ||
       sha256Hex(fs.readFileSync(execPath)) !== execSha256
     ) {
       throw new Error(`Chromium executable modified during launch (TOCTOU): ${execPath}`);
@@ -1198,6 +1260,7 @@ async function main() {
   const resamp = verifyBrokerResampler();
   const prod = runProductionMailboxCheck(wasmBytes);
   runPinAndCliSelfTests();
+  await runWorkletPortChecks(wasmBytes);
   const ctrl = runMetric3Controls(wasmBytes);
 
   console.log('[PASS] CANONICAL-DSP-PCM-V2-SEQ: 80/80 distinct Int16 blocks at 48 kHz & 44.1 kHz (ref[0]=11468)');
