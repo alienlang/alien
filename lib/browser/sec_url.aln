@@ -276,18 +276,20 @@
             ((>= (find-dcolon raw (+ dc 2) n) 0)
              (res/Err "ERR_INVALID_HOST: multiple :: in IPv6"))
             (t
-             (match (expand-v6-side (sub raw 0 dc))
-               ((res/Err e) (res/Err e))
-               ((res/Ok lhs)
-                (match (expand-v6-side (sub raw (+ dc 2) n))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok rhs)
-                   (let ((miss (- 8 (+ (len lhs) (len rhs)))))
-                     (if (< miss 1)
-                       (res/Err "ERR_INVALID_HOST: too many IPv6 groups")
-                       (res/Ok (apply vec (append lhs (append (zeros-list miss nil) rhs))))))))))))))))
+             (let ((lhs-s (sub raw 0 dc)))
+               (match (if (= (len lhs-s) 0) (res/Ok nil) (parse-v6-groups (split-byte lhs-s 58) nil))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok lhs)
+                  (match (expand-v6-side (sub raw (+ dc 2) n))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok rhs)
+                     (let ((miss (- 8 (+ (len lhs) (len rhs)))))
+                       (if (< miss 1)
+                         (res/Err "ERR_INVALID_HOST: too many IPv6 groups")
+                         (res/Ok (apply vec (append lhs (append (zeros-list miss nil) rhs)))))))))))))))))
 
-  ;; Check parsed 8-hextet IPv6 against ALL loopback, unspecified, ULA, link-local, multicast,
+  ;; Check parsed 8-hextet IPv6 against ALL loopback, unspecified, ULA, link-local, site-local, multicast,
+  ;; discard-only (100::/64), Teredo/doc/bench (2001::/32, 2001:2::/48, 2001:db8::/32),
   ;; IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), NAT64 (64:ff9b::/96), and 6to4 (2002::/16) ranges!
   (def- ipv6-hextets-blocked? ((v (vec i64))) -> bool
     (let* ((h0 (at v 0))
@@ -307,9 +309,12 @@
         ((and (= h0 100) (= h1 65435) (= h2 0) (= h3 0) (= h4 0) (= h5 0))
          (ipv4-private? (fxshr h6 8) (fxand h6 255)))
         ((= h0 8194) (ipv4-private? (fxshr h1 8) (fxand h1 255)))
+        ((and (= h0 256) (= h1 0) (= h2 0) (= h3 0)) t)
+        ((and (= h0 8193) (or (= h1 0) (= h1 3512) (and (= h1 2) (= h2 0)))) t)
         ((< h0 256) t)
         ((= (fxand h0 65024) 64512) t)
         ((= (fxand h0 65472) 65152) t)
+        ((= (fxand h0 65472) 65216) t)
         ((= (fxand h0 65280) 65280) t)
         (t nil))))
 
@@ -322,7 +327,8 @@
                 h0)))
       (cond
         ((= (len h) 0) t)
-        ((or (equal h "localhost") (equal h "localhost.localdomain")) t)
+        ((or (equal h "localhost") (equal h "localhost.localdomain")
+             (equal h "ip6-localhost") (equal h "ip6-loopback")) t)
         ((>= (find-byte h 0 (len h) 58) 0)
          (match (parse-strict-ipv6 h)
            ((res/Err _) t)
@@ -701,33 +707,48 @@
 
   ;; Resolve a relative or absolute URL reference against a validated base SafeUrl.
   (def sec-url-resolve ((base SafeUrl) (ref str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
-    (let ((n (len ref)))
+    (let ((n (len ref))
+          (opaque-base? (origin-opaque (safeurl-origin base))))
       (cond
         ((= n 0) (res/Ok base))
         ((has-bad-raw-byte? ref 0 n) (res/Err "ERR_URL: control byte or backslash rejected"))
         ((and (>= n 2) (= (byte ref 0) 47) (= (byte ref 1) 47))
-         (sec-url-parse (cat (safeurl-scheme base) ":" ref) pol))
+         (if opaque-base?
+           (res/Err "ERR_URL: cannot resolve protocol-relative URL against opaque base")
+           (sec-url-parse (cat (safeurl-scheme base) ":" ref) pol)))
         ((= (byte ref 0) 47)
-         (sec-url-parse (cat (origin-to-str (safeurl-origin base)) ref) pol))
+         (if opaque-base?
+           (res/Err "ERR_URL: cannot resolve relative path against opaque base")
+           (sec-url-parse (cat (origin-to-str (safeurl-origin base)) ref) pol)))
         ((= (byte ref 0) 63)
-         (sec-url-parse (cat (origin-to-str (safeurl-origin base)) (safeurl-path base) ref) pol))
+         (if opaque-base?
+           (res/Err "ERR_URL: cannot resolve relative query against opaque base")
+           (sec-url-parse (cat (origin-to-str (safeurl-origin base)) (safeurl-path base) ref) pol)))
         ((= (byte ref 0) 35)
-         (let* ((orig (safeurl-origin base))
-                (q (safeurl-query base))
-                (q-part (if (= (len q) 0) "" (cat "?" q)))
-                (frag (sub ref 1 n))
-                (canon (cat (origin-to-str orig) (safeurl-path base) q-part "#" frag)))
-           (res/Ok (make-safeurl (safeurl-scheme-id base) (safeurl-scheme base) (safeurl-host base)
-                                 (safeurl-port base) (safeurl-path base) q frag orig canon (safeurl-homograph-warn base)))))
+         (if opaque-base?
+           (res/Err "ERR_URL: cannot resolve fragment against opaque base")
+           (let* ((orig (safeurl-origin base))
+                  (q (safeurl-query base))
+                  (q-part (if (= (len q) 0) "" (cat "?" q)))
+                  (frag (sub ref 1 n))
+                  (canon (cat (origin-to-str orig) (safeurl-path base) q-part "#" frag)))
+             (if (> (len canon) 8192)
+               (res/Err "ERR_URL: overlong URL")
+               (res/Ok (make-safeurl (safeurl-scheme-id base) (safeurl-scheme base) (safeurl-host base)
+                                     (safeurl-port base) (safeurl-path base) q frag orig canon (safeurl-homograph-warn base)))))))
         (t
          (let ((colon (find-byte ref 0 n 58))
                (slash (find-byte ref 0 n 47)))
-           (if (and (> colon 0) (or (< slash 0) (< colon slash)))
-             (sec-url-parse ref pol)
-             (let* ((bp (safeurl-path base))
-                    (last-sl (find-last-slash bp (- (len bp) 1)))
-                    (dir (sub bp 0 (+ last-sl 1))))
-               (sec-url-parse (cat (origin-to-str (safeurl-origin base)) dir ref) pol))))))))
+           (cond
+             ((and (> colon 0) (or (< slash 0) (< colon slash)))
+              (sec-url-parse ref pol))
+             (opaque-base?
+              (res/Err "ERR_URL: cannot resolve relative path against opaque base"))
+             (t
+              (let* ((bp (safeurl-path base))
+                     (last-sl (find-last-slash bp (- (len bp) 1)))
+                     (dir (sub bp 0 (+ last-sl 1))))
+                (sec-url-parse (cat (origin-to-str (safeurl-origin base)) dir ref) pol)))))))))
 
   ;; Verify mixed-content and remote-to-aml isolation via formally verified verify_sec kernel.
   (def sec-url-check-subresource ((top Origin) (sub-url SafeUrl) (pol UrlPolicy)) -> (res/Result bool str)
