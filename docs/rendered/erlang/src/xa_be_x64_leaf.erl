@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 210 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf_err/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_tgt/3, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_tier2_dump_ev/2, xa_be_x64_lower_isa/8, xa_x64_media_leaf_ir/1, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3, xa_be_x64_fpx_preconds/1, xa_be_x64_fpx_user_table/0, xa_be_x64_legalize_fpx/3, xa_be_x64_lower_fma_op/4, xa_be_x64_fpx_require/2, xa_be_x64_sdot_temp/1, xa_be_x64_emit_vsdot/8, xa_be_x64_mir_dump_rt_air/1]).
 
@@ -4303,8 +4303,9 @@ xa_md_vex(Acc, Mmmmm, W, L, Vvvv, Opc, Reg, Rm, Imm) ->
         end
     ).
 
-%% Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
-%% `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+%% Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
+%% bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
+%% `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
 % local
 xa_rt_media_probe_x64_ir() ->
     lists:reverse(xa_asm(
@@ -4353,8 +4354,13 @@ xa_rt_media_probe_x64_ir() ->
     cmp_ri(0, 49),
     jcc("e", 9),
     cmp_ri(0, 50),
+    jcc("e", 10),
+    cmp_ri(0, 51),
     jcc("ne", 1),
-    mov_ri(6, -5),
+    mov_ri(6, -17),
+    jmp(4),
+    label(10),
+    mov_ri(6, -21),
     jmp(4),
     label(9),
     add_ri(4, 24),
@@ -4399,105 +4405,15 @@ xa_rt_media_probe_x64_ir() ->
     test_ri(3, 32),
     jcc("e", 8),
     or_ri(8, 4),
+    test_ri(1, 1024),
+    jcc("e", 8),
+    test_ri(8, 2),
+    jcc("e", 8),
+    or_ri(8, 16),
     label(8),
     and_rr(8, 6),
     pop(3),
     mov_rr(0, 8),
-    ret()
-)).
-
-%% Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
-% local
-xa_md_crc_fold_mem(Acc, Reg, Keyreg, Off) ->
-    A0 = xa_asm(Acc, movdqa_xx(4, Reg)),
-    A1 = xa_md_pclmul(xa_md_pclmul(A0, Reg, Keyreg, 0), 4, Keyreg, 17),
-    xa_asm(A1, movdqu_xm(7, 6, Off), pxor_xx(Reg, 4), pxor_xx(Reg, 7)).
-
-%% Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
-% local
-xa_md_crc_fold_reg(Acc, Src, Dst, Keyreg) ->
-    A0 = xa_asm(Acc, movdqa_xx(4, Src)),
-    A1 = xa_md_pclmul(xa_md_pclmul(A0, Src, Keyreg, 0), 4, Keyreg, 17),
-    xa_asm(A1, pxor_xx(Dst, Src), pxor_xx(Dst, 4)).
-
-%% Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
-%% 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
-% local
-xa_rt_crc32_ieee_x64_ir() ->
-    A0 = xa_asm(
-        nil,
-        label("rt_crc32_ieee_hw"),
-        sub_ri(4, 24),
-        movdqu_xm(0, 6, 0),
-        movdqu_xm(1, 6, 16),
-        movdqu_xm(2, 6, 32),
-        movdqu_xm(3, 6, 48),
-        mov_rr32(0, 7),
-        mov_ri(1, 4294967295),
-        xor_rr(0, 1),
-        movq_xr(4, 0),
-        pxor_xx(0, 4),
-        add_ri(6, 64),
-        sub_ri(2, 64),
-        cmp_ri(2, 64),
-        jcc("b", 2)
-    ),
-    A1 = xa_asm(xa_md_load_xmm128(A0, 5, 0, 0, [1413753812, 1, 3336836502, 1]), label(1)),
-    A2 = xa_md_crc_fold_mem(
-        xa_md_crc_fold_mem(xa_md_crc_fold_mem(xa_md_crc_fold_mem(A1, 0, 5, 0), 1, 5, 16), 2, 5, 32),
-        3,
-        5,
-        48
-    ),
-    A3 = xa_md_load_xmm128(
-        xa_asm(A2, add_ri(6, 64), sub_ri(2, 64), cmp_ri(2, 64), jcc("ae", 1), label(2)),
-        6,
-        0,
-        0,
-        [1964611536, 1, 3433693342, 0]
-    ),
-    A4 = xa_md_crc_fold_reg(xa_md_crc_fold_reg(xa_md_crc_fold_reg(A3, 0, 1, 6), 1, 2, 6), 2, 3, 6),
-    A5 = xa_asm(
-        xa_md_crc_fold_mem(xa_asm(A4, label(3), cmp_ri(2, 16), jcc("b", 4)), 3, 6, 0),
-        add_ri(6, 16),
-        sub_ri(2, 16),
-        jmp(3),
-        label(4)
-    ),
-    A6 = xa_asm(
-        xa_md_pclmul(xa_md_sse_shift(xa_asm(A5, movdqa_xx(4, 3)), 115, 3, 4, 8), 3, 6, 16),
-        pxor_xx(3, 4)
-    ),
-    A7 = xa_md_load_xmm128(A6, 5, 0, 0, [1674404132, 1, 0, 0]),
-    A8 = xa_asm(
-        xa_md_pclmul(
-            xa_md_sse2(
-                xa_md_sse_shift(xa_asm(A7, mov_ri(0, 4294967295), movq_xr(7, 0), movdqa_xx(4, 3)), 115, 3, 4, 4),
-                219,
-                3,
-                7
-            ),
-            3,
-            5,
-            0
-        ),
-        pxor_xx(3, 4)
-    ),
-    A9 = xa_md_load_xmm128(A8, 5, 0, 0, [4144043585, 1, 3681617473, 1]),
-    A10 = xa_md_pclmul(
-        xa_md_sse2(xa_md_pclmul(xa_md_sse2(xa_asm(A9, movdqa_xx(4, 3)), 219, 3, 7), 3, 5, 0), 219, 3, 7),
-        3,
-        5,
-        16
-    ),
-    lists:reverse(xa_asm(
-    A10,
-    pxor_xx(3, 4),
-    movq_rx(0, 3),
-    shr_ri(0, 32),
-    mov_ri(1, 4294967295),
-    xor_rr(0, 1),
-    add_ri(4, 24),
     ret()
 )).
 
@@ -4664,7 +4580,7 @@ xa_x64_media_leaf_ir(Fname) ->
         false -> case (Fname =:= "rt_media_hw_probe") of
             true -> xa_rt_media_probe_x64_ir();
             false -> case (Fname =:= "rt_crc32_ieee_hw") of
-                true -> xa_rt_crc32_ieee_x64_ir();
+                true -> xa_x64_crc32_ieee_ir();
                 false -> case (Fname =:= "rt_adler32_hw") of
                     true -> xa_rt_adler32_x64_ir();
                     false -> error(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " ++ Fname))

@@ -742,7 +742,10 @@ fn xav_amir_rt_data_global_p(lbl: String, c3: i64) -> bool {
                                 (lbl == "rt_mon_freelist") ||
                                 (
                                     (lbl == "rt_msg_slab_lock") ||
-                                    ((lbl == "rt_msg_slab_head") || ((lbl == "rt_msg_slab_cnt") || (lbl == "rt_mmap_tab")))
+                                    (
+                                        (lbl == "rt_msg_slab_head") ||
+                                        ((lbl == "rt_msg_slab_cnt") || ((lbl == "rt_mmap_tab") || (lbl == "rt_media_hw_flags")))
+                                    )
                                 )
                             )
                         )

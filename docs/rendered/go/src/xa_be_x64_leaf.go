@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4333,8 +4333,9 @@ func xaMdVex(acc any, mmmmm any, w any, l any, vvvv any, opc any, reg any, rm an
 	)
 }
 
-// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
-// `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
+// bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
+// `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
 // local
 func xaRtMediaProbeX64Ir() any {
 	return reverse(
@@ -4384,8 +4385,13 @@ func xaRtMediaProbeX64Ir() any {
 			cmpRi(0, 49),
 			jcc("e", 9),
 			cmpRi(0, 50),
+			jcc("e", 10),
+			cmpRi(0, 51),
 			jcc("ne", 1),
-			movRi(6, -5),
+			movRi(6, -17),
+			jmp(4),
+			label(10),
+			movRi(6, -21),
 			jmp(4),
 			label(9),
 			addRi(4, 24),
@@ -4430,107 +4436,15 @@ func xaRtMediaProbeX64Ir() any {
 			testRi(3, 32),
 			jcc("e", 8),
 			orRi(8, 4),
+			testRi(1, 1024),
+			jcc("e", 8),
+			testRi(8, 2),
+			jcc("e", 8),
+			orRi(8, 16),
 			label(8),
 			andRr(8, 6),
 			pop(3),
 			movRr(0, 8),
-			ret(),
-		),
-	)
-}
-
-// Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
-// local
-func xaMdCrcFoldMem(acc any, reg any, keyreg any, off any) any {
-	a0 := xaAsm(acc, movdqaXx(4, reg))
-	a1 := xaMdPclmul(xaMdPclmul(a0, reg, keyreg, 0), 4, keyreg, 17)
-	return xaAsm(a1, movdquXm(7, 6, off), pxorXx(reg, 4), pxorXx(reg, 7))
-}
-
-// Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
-// local
-func xaMdCrcFoldReg(acc any, src any, dst any, keyreg any) any {
-	a0 := xaAsm(acc, movdqaXx(4, src))
-	a1 := xaMdPclmul(xaMdPclmul(a0, src, keyreg, 0), 4, keyreg, 17)
-	return xaAsm(a1, pxorXx(dst, src), pxorXx(dst, 4))
-}
-
-// Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
-// 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
-// local
-func xaRtCrc32IeeeX64Ir() any {
-	a0 := xaAsm(
-		nil,
-		label("rt_crc32_ieee_hw"),
-		subRi(4, 24),
-		movdquXm(0, 6, 0),
-		movdquXm(1, 6, 16),
-		movdquXm(2, 6, 32),
-		movdquXm(3, 6, 48),
-		movRr32(0, 7),
-		movRi(1, 4294967295),
-		xorRr(0, 1),
-		movqXr(4, 0),
-		pxorXx(0, 4),
-		addRi(6, 64),
-		subRi(2, 64),
-		cmpRi(2, 64),
-		jcc("b", 2),
-	)
-	a1 := xaAsm(xaMdLoadXmm128(a0, 5, 0, 0, []any{1413753812, 1, 3336836502, 1}), label(1))
-	a2 := xaMdCrcFoldMem(
-		xaMdCrcFoldMem(xaMdCrcFoldMem(xaMdCrcFoldMem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32),
-		3,
-		5,
-		48,
-	)
-	a3 := xaMdLoadXmm128(
-		xaAsm(a2, addRi(6, 64), subRi(2, 64), cmpRi(2, 64), jcc("ae", 1), label(2)),
-		6,
-		0,
-		0,
-		[]any{1964611536, 1, 3433693342, 0},
-	)
-	a4 := xaMdCrcFoldReg(xaMdCrcFoldReg(xaMdCrcFoldReg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6)
-	a5 := xaAsm(
-		xaMdCrcFoldMem(xaAsm(a4, label(3), cmpRi(2, 16), jcc("b", 4)), 3, 6, 0),
-		addRi(6, 16),
-		subRi(2, 16),
-		jmp(3),
-		label(4),
-	)
-	a6 := xaAsm(xaMdPclmul(xaMdSseShift(xaAsm(a5, movdqaXx(4, 3)), 115, 3, 4, 8), 3, 6, 16), pxorXx(3, 4))
-	a7 := xaMdLoadXmm128(a6, 5, 0, 0, []any{1674404132, 1, 0, 0})
-	a8 := xaAsm(
-		xaMdPclmul(
-			xaMdSse2(
-				xaMdSseShift(xaAsm(a7, movRi(0, 4294967295), movqXr(7, 0), movdqaXx(4, 3)), 115, 3, 4, 4),
-				219,
-				3,
-				7,
-			),
-			3,
-			5,
-			0,
-		),
-		pxorXx(3, 4),
-	)
-	a9 := xaMdLoadXmm128(a8, 5, 0, 0, []any{4144043585, 1, 3681617473, 1})
-	a10 := xaMdPclmul(
-		xaMdSse2(xaMdPclmul(xaMdSse2(xaAsm(a9, movdqaXx(4, 3)), 219, 3, 7), 3, 5, 0), 219, 3, 7),
-		3,
-		5,
-		16,
-	)
-	return reverse(
-		xaAsm(
-			a10,
-			pxorXx(3, 4),
-			movqRx(0, 3),
-			shrRi(0, 32),
-			movRi(1, 4294967295),
-			xorRr(0, 1),
-			addRi(4, 24),
 			ret(),
 		),
 	)
@@ -4697,7 +4611,7 @@ func xaX64MediaLeafIr(fname any) any {
 	} else if alEqual(fname, "rt_media_hw_probe") {
 		return xaRtMediaProbeX64Ir()
 	} else if alEqual(fname, "rt_crc32_ieee_hw") {
-		return xaRtCrc32IeeeX64Ir()
+		return xaX64Crc32IeeeIr()
 	} else if alEqual(fname, "rt_adler32_hw") {
 		return xaRtAdler32X64Ir()
 	} else {

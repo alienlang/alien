@@ -4074,7 +4074,7 @@ export function xaBeWasmWasiImports(wasi: unknown): unknown {
  * Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
  * Lowering marks modules with validated extern-c imports privileged for FFI.
  */
-/** @caps (!fs-ro !try) */
+/** @caps (!fs-ro !exec !try) */
 export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, shakeP: unknown): unknown {
   const ffiPrivP = (pairp(exts) ? xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") : null);
   const check = xaAirVerifyModOpts(lmod, ffiPrivP);
@@ -4276,7 +4276,7 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
 }
 
 /** Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers. */
-/** @caps (!fs-ro !try) */
+/** @caps (!fs-ro !exec !try) */
 export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
   return xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, true);
 }

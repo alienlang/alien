@@ -474,6 +474,8 @@ xa_be_a64_rt_data_globals_base_core() ->
         [u64, 0],
         [lbl, "rt_rl_stdin_poison"],
         [u64, 0],
+        [lbl, "rt_media_hw_flags"],
+        [u64, 0],
         [lbl, "rt_proc_tab"],
         [zeros, 2048],
         [lbl, "rt_mmap_tab"],

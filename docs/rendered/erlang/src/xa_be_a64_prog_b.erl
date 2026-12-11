@@ -4323,24 +4323,26 @@ xa_a64md_crc_fold_reg(Acc, Src, Dst, Kv) ->
     _Th4 = al_cons(['v-eor', Dst, Dst, 4], _Th3),
     al_cons(['v-eor', Dst, Dst, 7], _Th4).
 
-%% Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
-%% 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+%% Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+%% 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
 % local
 xa_a64md_crc32_ieee_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
-        _Th2 = al_cons(['ldr-q', 0, 1, 0], _Th1),
-        _Th3 = al_cons(['ldr-q', 1, 1, 16], _Th2),
-        _Th4 = al_cons(['ldr-q', 2, 1, 32], _Th3),
-        _Th5 = al_cons(['ldr-q', 3, 1, 48], _Th4),
-        _Th6 = al_cons(['mvn-r', 0, 0], _Th5),
-        _Th7 = al_cons([ubfm, 0, 0, 0, 31], _Th6),
-        _Th8 = al_cons(['fmov-dx', 4, 0], _Th7),
-        _Th9 = al_cons(['v-eor', 0, 0, 4], _Th8),
-        _Th10 = al_cons(['add-i', 1, 1, 64], _Th9),
-        _Th11 = al_cons(['sub-i', 2, 2, 64], _Th10),
-        _Th12 = al_cons(['cmp-i', 2, 64], _Th11),
-        al_cons([bcond, "lo", ".La_crc_f4"], _Th12)
+        _Th2 = al_cons(['cmp-i', 2, 64], _Th1),
+        _Th3 = al_cons([bcond, "lo", ".La_crc_short"], _Th2),
+        _Th4 = al_cons(['ldr-q', 0, 1, 0], _Th3),
+        _Th5 = al_cons(['ldr-q', 1, 1, 16], _Th4),
+        _Th6 = al_cons(['ldr-q', 2, 1, 32], _Th5),
+        _Th7 = al_cons(['ldr-q', 3, 1, 48], _Th6),
+        _Th8 = al_cons(['mvn-r', 0, 0], _Th7),
+        _Th9 = al_cons([ubfm, 0, 0, 0, 31], _Th8),
+        _Th10 = al_cons(['fmov-dx', 4, 0], _Th9),
+        _Th11 = al_cons(['v-eor', 0, 0, 4], _Th10),
+        _Th12 = al_cons(['add-i', 1, 1, 64], _Th11),
+        _Th13 = al_cons(['sub-i', 2, 2, 64], _Th12),
+        _Th14 = al_cons(['cmp-i', 2, 64], _Th13),
+        al_cons([bcond, "lo", ".La_crc_f4"], _Th14)
     end,
     A1 = al_cons([lbl, ".La_crc_lp64"], xa_a64md_load_q(A0, 5, 5708721108, 7631803798)),
     A2 = xa_a64md_crc_fold_mem(
@@ -4363,45 +4365,62 @@ xa_a64md_crc32_ieee_ir(Lbl) ->
         3433693342
     ),
     A4 = xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(A3, 0, 1, 6), 1, 2, 6), 2, 3, 6),
+    A4s = xa_a64md_load_q(
+        begin
+            _Th1_2 = A4,
+            _Th2_2 = al_cons([b, ".La_crc_lp16"], _Th1_2),
+            _Th3_2 = al_cons([lbl, ".La_crc_short"], _Th2_2),
+            _Th4_2 = al_cons(['ldr-q', 3, 1, 0], _Th3_2),
+            _Th5_2 = al_cons(['mvn-r', 0, 0], _Th4_2),
+            _Th6_1 = al_cons([ubfm, 0, 0, 0, 31], _Th5_2),
+            _Th7_1 = al_cons(['fmov-dx', 4, 0], _Th6_1),
+            _Th8_1 = al_cons(['v-eor', 3, 3, 4], _Th7_1),
+            _Th9_1 = al_cons(['add-i', 1, 1, 16], _Th8_1),
+            al_cons(['sub-i', 2, 2, 16], _Th9_1)
+        end,
+        6,
+        6259578832,
+        3433693342
+    ),
     A5 = begin
-        _Th1_2 = al_cons([lbl, ".La_crc_lp16"], A4),
-        _Th2_2 = al_cons(['cmp-i', 2, 16], _Th1_2),
-        _Th3_2 = al_cons([bcond, "lo", ".La_crc_red"], _Th2_2),
-        _Th4_2 = al_cons(['v-pmull', 4, 3, 6], _Th3_2),
-        _Th5_2 = al_cons(['v-pmull2', 7, 3, 6], _Th4_2),
-        _Th6_1 = al_cons(['ldr-q', 16, 1, 0], _Th5_2),
-        _Th7_1 = al_cons(['v-eor', 3, 4, 7], _Th6_1),
-        _Th8_1 = al_cons(['v-eor', 3, 3, 16], _Th7_1),
-        _Th9_1 = al_cons(['add-i', 1, 1, 16], _Th8_1),
-        _Th10_1 = al_cons(['sub-i', 2, 2, 16], _Th9_1),
+        _Th1_3 = al_cons([lbl, ".La_crc_lp16"], A4s),
+        _Th2_3 = al_cons(['cmp-i', 2, 16], _Th1_3),
+        _Th3_3 = al_cons([bcond, "lo", ".La_crc_red"], _Th2_3),
+        _Th4_3 = al_cons(['v-pmull', 4, 3, 6], _Th3_3),
+        _Th5_3 = al_cons(['v-pmull2', 7, 3, 6], _Th4_3),
+        _Th6_2 = al_cons(['ldr-q', 16, 1, 0], _Th5_3),
+        _Th7_2 = al_cons(['v-eor', 3, 4, 7], _Th6_2),
+        _Th8_2 = al_cons(['v-eor', 3, 3, 16], _Th7_2),
+        _Th9_2 = al_cons(['add-i', 1, 1, 16], _Th8_2),
+        _Th10_1 = al_cons(['sub-i', 2, 2, 16], _Th9_2),
         _Th11_1 = al_cons([b, ".La_crc_lp16"], _Th10_1),
         _Th12_1 = al_cons([lbl, ".La_crc_red"], _Th11_1),
-        _Th13 = al_cons(['v-movi0', 17], _Th12_1),
-        _Th14 = al_cons(['v-ext', 4, 3, 17, 8], _Th13),
-        _Th15 = al_cons(['v-ext', 18, 6, 17, 8], _Th14),
+        _Th13_1 = al_cons(['v-movi0', 17], _Th12_1),
+        _Th14_1 = al_cons(['v-ext', 4, 3, 17, 8], _Th13_1),
+        _Th15 = al_cons(['v-ext', 18, 6, 17, 8], _Th14_1),
         _Th16 = al_cons(['v-pmull', 3, 3, 18], _Th15),
         al_cons(['v-eor', 3, 3, 4], _Th16)
     end,
     A6 = xa_a64md_load_q(xa_a64md_load_q(A5, 5, 5969371428, 0), 19, 4294967295, 0),
     A7 = begin
-        _Th1_3 = A6,
-        _Th2_3 = al_cons(['v-ext', 4, 3, 17, 4], _Th1_3),
-        _Th3_3 = al_cons(['v-and', b16, 3, 3, 19], _Th2_3),
-        _Th4_3 = al_cons(['v-pmull', 3, 3, 5], _Th3_3),
-        al_cons(['v-eor', 3, 3, 4], _Th4_3)
+        _Th1_4 = A6,
+        _Th2_4 = al_cons(['v-ext', 4, 3, 17, 4], _Th1_4),
+        _Th3_4 = al_cons(['v-and', b16, 3, 3, 19], _Th2_4),
+        _Th4_4 = al_cons(['v-pmull', 3, 3, 5], _Th3_4),
+        al_cons(['v-eor', 3, 3, 4], _Th4_4)
     end,
     A8 = xa_a64md_load_q(xa_a64md_load_q(A7, 5, 8439010881, 0), 6, 7976584769, 0),
     lists:reverse(begin
-    _Th1_4 = A8,
-    _Th2_4 = al_cons(['v-mov', 4, 3], _Th1_4),
-    _Th3_4 = al_cons(['v-and', b16, 3, 3, 19], _Th2_4),
-    _Th4_4 = al_cons(['v-pmull', 3, 3, 5], _Th3_4),
-    _Th5_3 = al_cons(['v-and', b16, 3, 3, 19], _Th4_4),
-    _Th6_2 = al_cons(['v-pmull', 3, 3, 6], _Th5_3),
-    _Th7_2 = al_cons(['v-eor', 3, 3, 4], _Th6_2),
-    _Th8_2 = al_cons(['v-umov-d', 0, 3, 0], _Th7_2),
-    _Th9_2 = al_cons([ubfm, 0, 0, 32, 63], _Th8_2),
-    _Th10_2 = al_cons(['mvn-r', 0, 0], _Th9_2),
+    _Th1_5 = A8,
+    _Th2_5 = al_cons(['v-mov', 4, 3], _Th1_5),
+    _Th3_5 = al_cons(['v-and', b16, 3, 3, 19], _Th2_5),
+    _Th4_5 = al_cons(['v-pmull', 3, 3, 5], _Th3_5),
+    _Th5_4 = al_cons(['v-and', b16, 3, 3, 19], _Th4_5),
+    _Th6_3 = al_cons(['v-pmull', 3, 3, 6], _Th5_4),
+    _Th7_3 = al_cons(['v-eor', 3, 3, 4], _Th6_3),
+    _Th8_3 = al_cons(['v-umov-d', 0, 3, 0], _Th7_3),
+    _Th9_3 = al_cons([ubfm, 0, 0, 32, 63], _Th8_3),
+    _Th10_2 = al_cons(['mvn-r', 0, 0], _Th9_3),
     _Th11_2 = al_cons([ubfm, 0, 0, 0, 31], _Th10_2),
     _Th12_2 = al_cons(['str-x', 31, 28, 224], _Th11_2),
     al_cons([ret], _Th12_2)

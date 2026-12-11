@@ -4619,24 +4619,26 @@ func xaA64mdCrcFoldReg(acc any, src any, dst any, kv any) any {
 	return alCons([]any{alSym("v-eor"), dst, dst, 7}, __th_4)
 }
 
-// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
-// 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+// 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
 // local
 func xaA64mdCrc32IeeeIr(lbl any) any {
 	a0 := func() any {
 		__th_1 := []any{[]any{alSym("lbl"), lbl}}
-		__th_2 := alCons([]any{alSym("ldr-q"), 0, 1, 0}, __th_1)
-		__th_3 := alCons([]any{alSym("ldr-q"), 1, 1, 16}, __th_2)
-		__th_4 := alCons([]any{alSym("ldr-q"), 2, 1, 32}, __th_3)
-		__th_5 := alCons([]any{alSym("ldr-q"), 3, 1, 48}, __th_4)
-		__th_6 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_5)
-		__th_7 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_6)
-		__th_8 := alCons([]any{alSym("fmov-dx"), 4, 0}, __th_7)
-		__th_9 := alCons([]any{alSym("v-eor"), 0, 0, 4}, __th_8)
-		__th_10 := alCons([]any{alSym("add-i"), 1, 1, 64}, __th_9)
-		__th_11 := alCons([]any{alSym("sub-i"), 2, 2, 64}, __th_10)
-		__th_12 := alCons([]any{alSym("cmp-i"), 2, 64}, __th_11)
-		return alCons([]any{alSym("bcond"), "lo", ".La_crc_f4"}, __th_12)
+		__th_2 := alCons([]any{alSym("cmp-i"), 2, 64}, __th_1)
+		__th_3 := alCons([]any{alSym("bcond"), "lo", ".La_crc_short"}, __th_2)
+		__th_4 := alCons([]any{alSym("ldr-q"), 0, 1, 0}, __th_3)
+		__th_5 := alCons([]any{alSym("ldr-q"), 1, 1, 16}, __th_4)
+		__th_6 := alCons([]any{alSym("ldr-q"), 2, 1, 32}, __th_5)
+		__th_7 := alCons([]any{alSym("ldr-q"), 3, 1, 48}, __th_6)
+		__th_8 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_8)
+		__th_10 := alCons([]any{alSym("fmov-dx"), 4, 0}, __th_9)
+		__th_11 := alCons([]any{alSym("v-eor"), 0, 0, 4}, __th_10)
+		__th_12 := alCons([]any{alSym("add-i"), 1, 1, 64}, __th_11)
+		__th_13 := alCons([]any{alSym("sub-i"), 2, 2, 64}, __th_12)
+		__th_14 := alCons([]any{alSym("cmp-i"), 2, 64}, __th_13)
+		return alCons([]any{alSym("bcond"), "lo", ".La_crc_f4"}, __th_14)
 	}()
 	a1 := alCons([]any{alSym("lbl"), ".La_crc_lp64"}, xaA64mdLoadQ(a0, 5, 5708721108, 7631803798))
 	a2 := xaA64mdCrcFoldMem(
@@ -4659,8 +4661,25 @@ func xaA64mdCrc32IeeeIr(lbl any) any {
 		3433693342,
 	)
 	a4 := xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6)
+	a4s := xaA64mdLoadQ(
+		func() any {
+			__th_1 := a4
+			__th_2 := alCons([]any{alSym("b"), ".La_crc_lp16"}, __th_1)
+			__th_3 := alCons([]any{alSym("lbl"), ".La_crc_short"}, __th_2)
+			__th_4 := alCons([]any{alSym("ldr-q"), 3, 1, 0}, __th_3)
+			__th_5 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_4)
+			__th_6 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_5)
+			__th_7 := alCons([]any{alSym("fmov-dx"), 4, 0}, __th_6)
+			__th_8 := alCons([]any{alSym("v-eor"), 3, 3, 4}, __th_7)
+			__th_9 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_8)
+			return alCons([]any{alSym("sub-i"), 2, 2, 16}, __th_9)
+		}(),
+		6,
+		6259578832,
+		3433693342,
+	)
 	a5 := func() any {
-		__th_1 := alCons([]any{alSym("lbl"), ".La_crc_lp16"}, a4)
+		__th_1 := alCons([]any{alSym("lbl"), ".La_crc_lp16"}, a4s)
 		__th_2 := alCons([]any{alSym("cmp-i"), 2, 16}, __th_1)
 		__th_3 := alCons([]any{alSym("bcond"), "lo", ".La_crc_red"}, __th_2)
 		__th_4 := alCons([]any{alSym("v-pmull"), 4, 3, 6}, __th_3)

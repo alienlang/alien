@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 179 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -264,7 +264,7 @@ function xaBeWasmSdotFixtureBytes(src) {
 
 /** Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks. */
 // local
-/** @caps (!io !fs-ro !try !jit) */
+/** @caps (!io !fs-ro !exec !try !jit) */
 function xaBeWasmFpxFixtureBytes(src) {
   const parsed = xaAirParseStr(src);
   const raw = (al_truthy(xaAirErrP(parsed)) ? (() => { throw new Error(tail(parsed)); })() : tail(parsed));
@@ -310,7 +310,7 @@ function xaBeWasmFpxFixtureBytes(src) {
 }
 
 /** Write the signed-dot encoding fixture or a full-runtime FP regression fixture. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 function xaBeWasmSdotFixtureCli() {
   const args = xaObjCliAfterDd(sysArgv());
   const src = readFile(head(args));
@@ -770,9 +770,93 @@ function xaBeWasmBuildTailRev(mod, refFinal) {
   }
 }
 
+/** True when data label `nm` belongs to a strictly immutable, read-only static constant family safe to deduplicate. */
+// local
+function xaBeWasmImmLblP(nm) {
+  return (
+    stringp(nm)
+      ? al_or(
+        stringEqAt(nm, 0n, "xstr_"),
+        () => al_or(
+          stringEqAt(nm, 0n, "xsymn_"),
+          () => al_or(
+            stringEqAt(nm, 0n, "xbign_"),
+            () => al_or(
+              stringEqAt(nm, 0n, "xen_"),
+              () => al_or(
+                stringEqAt(nm, 0n, "xbw_df64_"),
+                () => al_or(stringEqAt(nm, 0n, "xbw_qsf64_"), () => stringEqAt(nm, 0n, "xbw_dtv_"))
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** Collect pure payload ops (`46`/`48`/`49`) immediately following an immutable label, returning `(list ok? payload rest)`. */
+// local
+function xaBeWasmDedupTake(xs, acc) {
+  if ((xs === null)) {
+    return [al_bool((!(acc === null))), reverse(acc), null];
+  } else {
+    const op = head(head(xs));
+    if (((op === 0n) || (op === 50n) || (op === 51n))) {
+      return [al_bool((!(acc === null))), reverse(acc), xs];
+    } else if (((op === 46n) || (op === 48n) || (op === 49n))) {
+      return xaBeWasmDedupTake(tail(xs), cons(head(xs), acc));
+    } else {
+      return [null, null, xs];
+    }
+  }
+}
+
+/** Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`. */
+function xaBeWasmDedupLoop(xs, pendAl, seen, aliases, acc) {
+  if ((xs === null)) {
+    return cons(reverse(acc), aliases);
+  } else {
+    const x = head(xs);
+    const op = head(x);
+    if (((op === 50n) || (op === 51n))) {
+      return xaBeWasmDedupLoop(tail(xs), op, seen, aliases, cons(x, acc));
+    } else if (((op === 0n) && al_truthy(xaBeWasmImmLblP(nth(1n, x))))) {
+      const lbl = nth(1n, x);
+      const tk = xaBeWasmDedupTake(tail(xs), null);
+      if ((!(al_truthy(nth(0n, tk))))) {
+        return xaBeWasmDedupLoop(tail(xs), 0n, seen, aliases, cons(x, acc));
+      } else {
+        const al = ((pendAl > 0n) ? pendAl : (al_truthy(stringEqAt(lbl, 0n, "xstr_")) ? 50n : 0n));
+        const key = formatSexp(cons(al, nth(1n, tk)));
+        const canon = (seen.get(key) ?? null);
+        if ((canon === null)) {
+          return xaBeWasmDedupLoop(nth(2n, tk), 0n, mapPut(seen, key, lbl), aliases, xaRevPrepend(nth(1n, tk), cons(x, acc)));
+        } else {
+          return xaBeWasmDedupLoop(nth(2n, tk), 0n, seen, mapPut(aliases, lbl, canon), acc);
+        }
+      }
+    } else {
+      return xaBeWasmDedupLoop(tail(xs), 0n, seen, aliases, cons(x, acc));
+    }
+  }
+}
+
+/** Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap`. */
+// local
+function xaBeWasmApplyAliases(ks, aliases, amap) {
+  if ((ks === null)) {
+    return amap;
+  } else {
+    const lbl = head(ks);
+    const a = (amap.get((aliases.get(lbl) ?? null)) ?? null);
+    return xaBeWasmApplyAliases(tail(ks), aliases, ((a === null) ? amap : mapPut(amap, lbl, a)));
+  }
+}
+
 /**
  * Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
- * Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+ * Deduplicates identical immutable static data blobs and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
  */
 function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
   const mod = (mc3.get("cmod") ?? null);
@@ -803,14 +887,18 @@ function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
     const __th_6 = reverse(__th_5);
     return xaNormInsts(__th_6);
   })();
-  const dataAll = xaAppendFast(rtdata, xaAppendFast(udata, owndata));
+  const dataRaw = xaAppendFast(rtdata, xaAppendFast(udata, owndata));
+  const dd = xaBeWasmDedupLoop(dataRaw, 0n, new Map(), new Map(), null);
+  const dataAll = head(dd);
+  const daliases = tail(dd);
   const base = xaBeWasmDataBase(mc3b);
   const p1 = xaBeWasmDataPass1(dataAll, base, new Map());
   const ffiBase = xaBeWasmAlign(head(p1), 65536n);
   const ffiLimit = (ffiBase + xaBeWasmFfiSize(mc3b));
   const mmapBase = ffiLimit;
+  const amap0 = xaBeWasmApplyAliases(mapKeys(daliases), daliases, tail(p1));
   const amap = (() => {
-    const __th_1 = tail(p1);
+    const __th_1 = amap0;
     const __th_2 = xaBeWasmMput("rt_wasm_scratch_cells", xaBeWasmScratch(mc3b), __th_1);
     const __th_3 = xaBeWasmMput("rt_wasm_mmap_base", mmapBase, __th_2);
     const __th_4 = xaBeWasmMput("rt_wasm_ffi_base", ffiBase, __th_3);
@@ -819,25 +907,6 @@ function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
   const p2 = xaBeWasmDataPass2(dataAll, base, amap, mc3b, null);
   const segs = xaBeWasmSegments(reverse(head(p2)), base);
   return [segs, amap, ffiBase, ffiLimit, mmapBase, tail(p2), liveSeen];
-}
-
-/** Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs. */
-function xaBeWasmFinishFuncsLive(recs, idx, thunkBase, liveSeen, amap, mc, acc, names) {
-  if ((recs === null)) {
-    return [reverse(acc), mc, reverse(names)];
-  } else {
-    const r = head(recs);
-    if (((idx < thunkBase) && ((liveSeen.get(idx) ?? null) === null))) {
-      return xaBeWasmFinishFuncsLive(tail(recs), al_wrap((idx + 1n)), thunkBase, liveSeen, amap, mc, cons([0n, null, null, null, null], acc), cons(nth(0n, r), names));
-    } else {
-      const tr = xaBeWasmTypeIdx(nth(1n, r), nth(2n, r), mc);
-      const np = xaObjWasmLen(nth(1n, r));
-      const res0 = xaBeWasmResolveBody(nth(4n, r), amap, (mc.get("thunks") ?? null), null);
-      const res1 = xaBeWasmPeepSetget(res0, np);
-      const pp = xaObjWasmPpBody(res1, np, nth(3n, r), nth(2n, r), xaBeWasmFidx("rt_wasm_oob_trap", mc));
-      return xaBeWasmFinishFuncsLive(tail(recs), al_wrap((idx + 1n)), thunkBase, liveSeen, amap, tail(tr), cons([head(tr), nth(2n, pp), nth(0n, pp), nth(1n, pp), nth(3n, pp)], acc), cons(nth(0n, r), names));
-    }
-  }
 }
 
 /** Map every user function label (flbl and clbl) in `fn-lbl-map` back to its AIR function name. */
@@ -2748,49 +2817,6 @@ function xaBeWasmPeepCount(xs, gc, sc, tc) {
   } else {
     return xaBeWasmPeepCount(head(xaObjWasmPpCopyImm(head(xs), tail(xs), null)), gc, sc, tc);
   }
-}
-
-/** Remove adjacent `local.set L; local.get L` pairs whenever `L >= np` has exactly 1 set, 1 get, and 0 tees. */
-// local
-function xaBeWasmPeepRw(xs, np, gc, sc, tc, acc) {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else if (pairp(head(xs))) {
-    return xaBeWasmPeepRw(tail(xs), np, gc, sc, tc, cons(head(xs), acc));
-  } else if ((head(xs) === 33n)) {
-    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
-    const idx = head(r1);
-    const rest = tail(r1);
-    const sk = xaObjWasmPpSkipDbg(rest, acc);
-    const rest2 = head(sk);
-    if (((idx >= np) &&
-      al_equal((sc.get(idx) ?? null), 1n) &&
-      al_equal((gc.get(idx) ?? null), 1n) &&
-      ((tc.get(idx) ?? null) === null) &&
-      pairp(rest2) &&
-      (!pairp(head(rest2))) &&
-      (head(rest2) === 32n))) {
-      const r2 = xaObjWasmPpUleb(tail(rest2), 0n, 1n);
-      if ((head(r2) === idx)) {
-        return xaBeWasmPeepRw(tail(r2), np, gc, sc, tc, tail(sk));
-      } else {
-        const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
-        return xaBeWasmPeepRw(head(cp), np, gc, sc, tc, tail(cp));
-      }
-    } else {
-      const cp = xaObjWasmPpCopyImm(33n, tail(xs), cons(33n, acc));
-      return xaBeWasmPeepRw(head(cp), np, gc, sc, tc, tail(cp));
-    }
-  } else {
-    const cp = xaObjWasmPpCopyImm(head(xs), tail(xs), cons(head(xs), acc));
-    return xaBeWasmPeepRw(head(cp), np, gc, sc, tc, tail(cp));
-  }
-}
-
-/** Run the single-use adjacent `local.set L; local.get L` elimination peephole on a resolved forward Wasm body. */
-function xaBeWasmPeepSetget(body, np) {
-  const cnt = xaBeWasmPeepCount(body, new Map(), new Map(), new Map());
-  return xaBeWasmPeepRw(body, np, nth(0n, cnt), nth(1n, cnt), nth(2n, cnt), null);
 }
 
 /** Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls). */
