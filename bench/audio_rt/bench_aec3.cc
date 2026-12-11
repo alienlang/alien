@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <time.h>
 #include <vector>
@@ -16,11 +17,34 @@
 #include "modules/audio_processing/include/audio_processing.h"
 
 extern "C" {
+uint32_t adsp_w9_aec_16k_slab_bytes(void);
+uint32_t adsp_w9_aec_16k_slab_align(void);
 int32_t adsp_w9_aec_16k_init(void* slab, uint32_t rate);
 int32_t adsp_w9_aec_16k_process(void* slab, const float* const* ins, float* const* outs, uint32_t frames);
 }
 
-static uint8_t g_slab[131072] __attribute__((aligned(128)));
+static void* alloc_slab(void) {
+  size_t sz = (size_t)adsp_w9_aec_16k_slab_bytes();
+  size_t al = (size_t)adsp_w9_aec_16k_slab_align();
+  if (al < 64u) al = 64u;
+  size_t r = ((sz + al - 1u) / al) * al;
+  void* p = nullptr;
+  if (r == 0u || posix_memalign(&p, al, r) != 0 || !p) {
+    fprintf(stderr, "[FAIL] bench_aec3: failed to allocate %zu-byte slab (align %zu)\n", sz, al);
+    return nullptr;
+  }
+  memset(p, 0, r);
+  return p;
+}
+
+#define CHECK_ZERO(expr, msg)                                                           \
+  do {                                                                                  \
+    int _rc = (int)(expr);                                                              \
+    if (_rc != 0) {                                                                     \
+      fprintf(stderr, "[FAIL] bench_aec3: %s returned %d\n", (msg), _rc);               \
+      return 1;                                                                         \
+    }                                                                                   \
+  } while (0)
 
 static uint32_t rng_next(uint32_t* s) {
   uint32_t x = *s;
@@ -39,6 +63,10 @@ static double now_us(void) {
 
 static webrtc::AudioProcessing* make_aec3(void) {
   auto* apm = webrtc::AudioProcessingBuilder().Create();
+  if (!apm) {
+    fprintf(stderr, "[FAIL] bench_aec3: AudioProcessingBuilder::Create() returned null\n");
+    return nullptr;
+  }
   webrtc::AudioProcessing::Config cfg;
   cfg.echo_canceller.enabled = true;
   cfg.echo_canceller.mobile_mode = false;
@@ -79,18 +107,21 @@ int main(void) {
     mic_dt[k] = echo + near_s[k];
   }
 
+  void* slab = alloc_slab();
+  if (!slab) return 1;
+
   // 1. Quality: Alien Dual-Filter W9 PFDAF (128-frame = 8 ms block, latency = 128 samples)
   double alien_erle = 0.0, alien_dt = 0.0;
   {
     const int N = 128;
     float val[N], spk[N], snd[N];
     for (int i = 0; i < N; i++) val[i] = 1.0f;
-    adsp_w9_aec_16k_init(g_slab, kSr);
+    CHECK_ZERO(adsp_w9_aec_16k_init(slab, kSr), "adsp_w9_aec_16k_init(far)");
     double pm = 0.0, ps = 0.0;
     for (int b = 0; b < kTotal / N; b++) {
       const float* ins[3] = {mic_far.data() + b * N, far_s.data() + b * N, val};
       float* outs[2] = {spk, snd};
-      adsp_w9_aec_16k_process(g_slab, ins, outs, N);
+      CHECK_ZERO(adsp_w9_aec_16k_process(slab, ins, outs, N), "adsp_w9_aec_16k_process(far)");
       if (b * N >= 200 * 160 && b * N < 400 * 160) {
         for (int i = 0; i < N; i++) {
           pm += (double)mic_far[b * N + i] * (double)mic_far[b * N + i];
@@ -100,12 +131,12 @@ int main(void) {
     }
     alien_erle = 10.0 * log10(pm / (ps + 1e-12));
 
-    adsp_w9_aec_16k_init(g_slab, kSr);
+    CHECK_ZERO(adsp_w9_aec_16k_init(slab, kSr), "adsp_w9_aec_16k_init(dt)");
     std::vector<float> y(kTotal, 0.0f);
     for (int b = 0; b < kTotal / N; b++) {
       const float* ins[3] = {mic_dt.data() + b * N, far_s.data() + b * N, val};
       float* outs[2] = {spk, snd};
-      adsp_w9_aec_16k_process(g_slab, ins, outs, N);
+      CHECK_ZERO(adsp_w9_aec_16k_process(slab, ins, outs, N), "adsp_w9_aec_16k_process(dt)");
       memcpy(y.data() + b * N, snd, N * sizeof(float));
     }
     double dot = 0.0, sn = 0.0, en = 0.0;
@@ -135,13 +166,14 @@ int main(void) {
     float* c_out[1] = {cbuf};
 
     auto* apm = make_aec3();
+    if (!apm) { free(slab); return 1; }
     double pm = 0.0, ps = 0.0;
     for (int f = 0; f < 600; f++) {
       memcpy(rbuf, far_s.data() + f * F, F * sizeof(float));
       memcpy(cbuf, mic_far.data() + f * F, F * sizeof(float));
-      apm->ProcessReverseStream(rptr, sc, sc, r_out);
-      apm->set_stream_delay_ms(0);
-      apm->ProcessStream(cptr, sc, sc, c_out);
+      CHECK_ZERO(apm->ProcessReverseStream(rptr, sc, sc, r_out), "apm->ProcessReverseStream(far)");
+      CHECK_ZERO(apm->set_stream_delay_ms(0), "apm->set_stream_delay_ms(far)");
+      CHECK_ZERO(apm->ProcessStream(cptr, sc, sc, c_out), "apm->ProcessStream(far)");
       if (f >= 200 && f < 400) {
         for (int i = 0; i < F; i++) {
           pm += (double)mic_far[f * F + i] * (double)mic_far[f * F + i];
@@ -153,13 +185,14 @@ int main(void) {
     delete apm;
 
     apm = make_aec3();
+    if (!apm) { free(slab); return 1; }
     std::vector<float> y(kTotal, 0.0f);
     for (int f = 0; f < 600; f++) {
       memcpy(rbuf, far_s.data() + f * F, F * sizeof(float));
       memcpy(cbuf, mic_dt.data() + f * F, F * sizeof(float));
-      apm->ProcessReverseStream(rptr, sc, sc, r_out);
-      apm->set_stream_delay_ms(0);
-      apm->ProcessStream(cptr, sc, sc, c_out);
+      CHECK_ZERO(apm->ProcessReverseStream(rptr, sc, sc, r_out), "apm->ProcessReverseStream(dt)");
+      CHECK_ZERO(apm->set_stream_delay_ms(0), "apm->set_stream_delay_ms(dt)");
+      CHECK_ZERO(apm->ProcessStream(cptr, sc, sc, c_out), "apm->ProcessStream(dt)");
       memcpy(y.data() + f * F, cbuf, F * sizeof(float));
     }
     delete apm;
@@ -191,6 +224,7 @@ int main(void) {
   float val[128], spk[128], snd[128];
   for (int i = 0; i < 128; i++) val[i] = 1.0f;
   auto* apm_t = make_aec3();
+  if (!apm_t) { free(slab); return 1; }
   webrtc::StreamConfig sc(kSr, 1);
   float rbuf[160], cbuf[160];
   const float* rptr[1] = {rbuf};
@@ -198,13 +232,13 @@ int main(void) {
   float* r_out[1] = {rbuf};
   float* c_out[1] = {cbuf};
 
-  adsp_w9_aec_16k_init(g_slab, kSr);
+  CHECK_ZERO(adsp_w9_aec_16k_init(slab, kSr), "adsp_w9_aec_16k_init(bench)");
   for (int r = 0; r < kRounds; r++) {
     double t0 = now_us();
     for (int b = 0; b < 250; b++) {
       const float* ins[3] = {mic_far.data() + b * 128, far_s.data() + b * 128, val};
       float* outs[2] = {spk, snd};
-      adsp_w9_aec_16k_process(g_slab, ins, outs, 128);
+      CHECK_ZERO(adsp_w9_aec_16k_process(slab, ins, outs, 128), "adsp_w9_aec_16k_process(bench)");
       sink += snd[0];
     }
     double dt_a = (now_us() - t0) / 200.0;  // us per 10 ms audio (200 x 10 ms = 2.0 s)
@@ -214,15 +248,16 @@ int main(void) {
     for (int f = 0; f < 200; f++) {
       memcpy(rbuf, far_s.data() + f * 160, 160 * sizeof(float));
       memcpy(cbuf, mic_far.data() + f * 160, 160 * sizeof(float));
-      apm_t->ProcessReverseStream(rptr, sc, sc, r_out);
-      apm_t->set_stream_delay_ms(0);
-      apm_t->ProcessStream(cptr, sc, sc, c_out);
+      CHECK_ZERO(apm_t->ProcessReverseStream(rptr, sc, sc, r_out), "apm->ProcessReverseStream(bench)");
+      CHECK_ZERO(apm_t->set_stream_delay_ms(0), "apm->set_stream_delay_ms(bench)");
+      CHECK_ZERO(apm_t->ProcessStream(cptr, sc, sc, c_out), "apm->ProcessStream(bench)");
       sink += cbuf[0];
     }
     double dt_w = (now_us() - t1) / 200.0;
     t_aec3.push_back(dt_w);
   }
   delete apm_t;
+  free(slab);
 
   std::sort(t_alien.begin(), t_alien.end());
   std::sort(t_aec3.begin(), t_aec3.end());

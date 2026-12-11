@@ -198,7 +198,9 @@
         ((equal nm "process") (list (cons (fx+ sbase (lay/HDR-CONS-OFF)) send)))
         (t nil))))
 
-  ;; Map a constant base address `u` added to a dynamic offset into a certified pointer interval `APtr(lo, hi)`.
+  ;; Map a constant runtime table/ring base `u` added to a dynamic offset into `APtr(lo, hi)`.
+  ;; General slab regions (`find-region-at`) are NEVER promoted from an unbounded `(AOth)` addend;
+  ;; they require a proven `(ABound hi)` addend via `ptr-from-base-bounded`.
   (def- ptr-from-base ((u i64) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
     (let* ((k (sc/program-kernel p))
            (pm-off (wl/wasmmemlayout-param-meta-off wml))
@@ -219,8 +221,21 @@
         ((fx= u mb-off) (APtr mb-off mb-end))
         ((fx= u ring-lo) (APtr ring-lo ring-hi))
         ((fx= u evs-lo) (APtr evs-lo evs-hi))
-        (t (let ((r-iv (find-region-at p wml (ir/kernel-regions k) u)))
-             (if-some (iv r-iv) (APtr (car iv) (cdr iv)) (AOth)))))))
+        (t (AOth)))))
+
+  ;; Map `(AConst u) + (ABound hi)` into a strictly bounded `APtr` whose upper slack accounts for `hi`,
+  ;; so `check-mem-addr` enforces `lo + hi + off + w <= rhi` across every access width `w` and `memarg` `off`.
+  (def- ptr-from-base-bounded ((u i64) (hi i64) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
+    (let ((base-v (ptr-from-base u p wml)))
+      (match base-v
+        ((APtr lo rhi)
+         (if (and (fx>= hi 0) (fx< (fx+ lo hi) rhi)) (APtr lo (fx- rhi hi)) (AOth)))
+        (_ (let ((r-iv (find-region-at p wml (ir/kernel-regions (sc/program-kernel p)) u)))
+             (if-some (iv r-iv)
+               (if (and (fx>= hi 0) (fx< (fx+ (car iv) hi) (cdr iv)))
+                 (APtr (car iv) (fx- (cdr iv) hi))
+                 (AOth))
+               (AOth)))))))
 
   ;; Find slab/const region whose base address equals `u`, returning `(lo . hi)` or nil.
   (def- find-region-at ((p sc/Program) (wml wl/WasmMemLayout) (rs (list ir/Region)) (u i64)) -> (? (pair i64 i64))
@@ -649,6 +664,32 @@
                    (fst-errs st)))
         (_ st))))
 
+  ;; Abstract evaluation of `i32.mul` preserving `ABound` and constant folding.
+  (def- eval-i32-mul ((a AVal) (b AVal)) -> AVal
+    (match a
+      ((ABound hi)
+       (match b
+         ((AConst c) (if (and (fx>= c 0) (fx<= c 64) (fx>= hi 0) (fx<= hi 1048576)) (ABound (fx* hi c)) (AOth)))
+         (_ (AOth))))
+      ((AConst c)
+       (match b
+         ((ABound hi) (if (and (fx>= c 0) (fx<= c 64) (fx>= hi 0) (fx<= hi 1048576)) (ABound (fx* hi c)) (AOth)))
+         ((AConst k) (AConst (fxand (fx* c k) 4294967295)))
+         (_ (AOth))))
+      (_ (AOth))))
+
+  ;; Abstract evaluation of `i32.add`: only promotes general slab regions when paired with a proven `ABound`.
+  (def- eval-i32-add ((a AVal) (b AVal) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
+    (match a
+      ((AConst u)
+       (match b
+         ((AConst k) (AConst (fxand (fx+ u k) 4294967295)))
+         ((ABound hi) (ptr-from-base-bounded u hi p wml))
+         (_ (ptr-from-base u p wml))))
+      ((ABound hi)
+       (match b ((AConst u) (ptr-from-base-bounded u hi p wml)) (_ (AOth))))
+      (_ (match b ((AConst u) (ptr-from-base u p wml)) (_ (AOth))))))
+
   ;; Step one decoded instruction `ins` updating abstract stack, local provenance, CFG stack, and access checks.
   (def- step-insn ((nm str) (v (vec wd/WInsn)) (idx i64) (n i64) (tot-locs i64) (p sc/Program)
                    (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64))) (st FSt)) -> FSt
@@ -756,15 +797,12 @@
                               (_ (AOth))))
                            (_ (AOth)))))
                 (with-astk st (cons rv (cdr pa)))))
+             ((fx= op (we/OP-I32-MUL))
+              (let* ((pb (pop1 astk)) (pa (pop1 (cdr pb))))
+                (with-astk st (cons (eval-i32-mul (car pa) (car pb)) (cdr pa)))))
              ((fx= op (we/OP-I32-ADD))
-              (let* ((pb (pop1 astk)) (pa (pop1 (cdr pb)))
-                     (rv (match (car pa)
-                           ((AConst a)
-                            (match (car pb)
-                              ((AConst b) (AConst (fxand (fx+ a b) 4294967295)))
-                              (_ (ptr-from-base a p wml))))
-                           (_ (match (car pb) ((AConst b) (ptr-from-base b p wml)) (_ (AOth)))))))
-                (with-astk st (cons rv (cdr pa)))))
+              (let* ((pb (pop1 astk)) (pa (pop1 (cdr pb))))
+                (with-astk st (cons (eval-i32-add (car pa) (car pb) p wml) (cdr pa)))))
              (t (with-astk st (cons (AOth) (popk astk (core-op-pops op)))))))
           ((wd/WiTruncSat sub)
            (if (or (fx= sub 0) (fx= sub 2))
