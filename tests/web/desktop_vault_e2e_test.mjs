@@ -317,6 +317,8 @@ await test('7. Split lazy 0-import vaultd_v2.wasm (<= 220 KiB) & vaultd_pq.wasm 
   assert.equal(rExpEmpty.ok, false, 'empty backup passphrase must fail closed');
   const rExp = await v.runV2Lab('backup_export', { backupPass: 'UserBkPass#2026', importText: csvSample });
   assert.equal(rExp.ok, true, `backup_export failed: ${rExp.error}`);
+  assert.equal(rExp.seal_mode, 'passphrase_argon2id', 'backup_export must seal with user passphrase Argon2id');
+  assert.equal(rExp.wrong_pass_rejected, true, 'backup_export must verify wrong passphrase rejection');
   assert.ok(rExp.rk1_kit.startsWith('AOSVLT-RK1-'));
   assert.equal(rExp.restored_count, rExp.exported_count);
   assert.equal(v2Fetches, 1, 'vaultd_v2.wasm must be fetched exactly once and cached');
@@ -439,18 +441,59 @@ await test('9. Track M4 Interactive CRUD, awaited reload persistence, CSPRNG gen
     assert.equal(u2.ok, true, `reload unlock failed: ${u2.error}`);
     const found = u2.entries.find((e) => e.label === 'Stripe Prod');
     assert.ok(found, 'added entry MUST survive full page reload!');
+
+    // R415 regression: quote/backslash secret round-trips faithfully through qstr JSON escaping + deleteEntry cleans up consent/leases!
+    const spSecret = 'Pass\\Slash"Quote#2026';
+    const spAdd = await v2.addEntry({ catId: 3, label: 'Quoted Key', username: 'ops', url: 'https://ml.example', secret: spSecret });
+    assert.equal(spAdd.ok, true, `quoted addEntry failed: ${spAdd.error}`);
+    const spRev = await v2.revealOrTotp(spAdd.entryId, 19);
+    assert.equal(spRev.ok, true, `quoted reveal failed: ${spRev.error}`);
+    assert.equal(spRev.value, spSecret, 'revealed secret must preserve quotes and backslashes');
+    v2.openBlindConsent(spAdd.entryId);
+    assert.equal(v2.consentModal?.entry?.id, spAdd.entryId);
+    const spDel = await v2.deleteEntry(spAdd.entryId);
+    assert.equal(spDel.ok, true);
+    assert.equal(v2.consentModal, null, 'deleteEntry must clear pending consentModal for deleted entry');
+
     const delOk = await v2.deleteEntry(found.id);
     assert.equal(delOk.ok, true, `deleteEntry failed: ${delOk.error}`);
     assert.ok(!delOk.entries.find((e) => e.label === 'Stripe Prod'), 'deleted entry removed');
 
+    // R415 regression: _persistAB failure during addEntry must lock & wipe immediately (zero split-brain)!
+    const origSetItem = globalThis.localStorage.setItem;
+    globalThis.localStorage.setItem = () => { throw new Error('QuotaExceededError'); };
+    try {
+      const failAdd = await v2.addEntry({ catId: 3, label: 'OOM Entry', username: 'u', url: 'https://oom.example', secret: 'Secret#123456' });
+      assert.equal(failAdd.ok, false, 'addEntry must fail when storage write throws');
+      assert.equal(v2.storeUncertain, true, 'failed _persistAB must set storeUncertain');
+      assert.equal(v2.locked, true, 'failed _persistAB must immediately lock & wipe worker (no split-brain)');
+      const postUncRev = await v2.revealOrTotp(3, 19);
+      assert.equal(postUncRev.ok, false, 'reveal must fail closed when storeUncertain');
+    } finally {
+      globalThis.localStorage.setItem = origSetItem;
+    }
+
+    // R415 regression: production KDF vault must reject rotatePassphrase downgrade to prodKdf=false inside vaultd.wasm!
+    const vProdRot = new AlienVaultBridge({ manifest, fetchFn: fetchV1, bootId: 13, testHarness: true });
+    store.clear();
+    const uProd = await vProdRot.unlockVault('Prod-Rotate-Pass#1', { prodKdf: true, freshDemo: true });
+    assert.equal(uProd.ok, true);
+    vProdRot.prodKdf = false;
+    const dgRes = await vProdRot.rotatePassphrase('Prod-Rotate-Pass#1', 'Prod-Rotate-Pass#2');
+    assert.equal(dgRes.ok, false, 'vaultd.wasm must reject KDF downgrade on rotatePassphrase');
+    assert.match(String(dgRes.error), /ERR_POLICY/);
+    await vProdRot.onLockFence();
+
     // Red-team regression: setAuthEpoch MUST reject ABA (decreasing epoch) and strictly fence!
-    const epBefore = v2.authEpoch;
-    v2.setAuthEpoch(epBefore + 1);
-    assert.equal(v2.authEpoch, epBefore + 1);
-    assert.equal(v2.locked, true, 'setAuthEpoch must fence immediately');
-    v2.setAuthEpoch(epBefore);
-    assert.equal(v2.authEpoch, epBefore + 1, 'setAuthEpoch must reject ABA downgrade');
-    await v2.onLockFence();
+    const vEp = new AlienVaultBridge({ manifest, fetchFn: fetchV1, bootId: 14, testHarness: true });
+    await vEp.unlockVault('Prod-Rotate-Pass#1', { prodKdf: true });
+    const epBefore = vEp.authEpoch;
+    vEp.setAuthEpoch(epBefore + 1);
+    assert.equal(vEp.authEpoch, epBefore + 1);
+    assert.equal(vEp.locked, true, 'setAuthEpoch must fence immediately');
+    vEp.setAuthEpoch(epBefore);
+    assert.equal(vEp.authEpoch, epBefore + 1, 'setAuthEpoch must reject ABA downgrade');
+    await vEp.onLockFence();
   } finally {
     globalThis.localStorage = prevLS;
   }
