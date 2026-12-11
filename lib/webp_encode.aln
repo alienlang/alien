@@ -4,7 +4,8 @@
   (export WebpEncodeOpts webp-encode-opts webp-encode-default-opts
           webpencodeopts-preset webpencodeopts-palette webpencodeopts-exact
           webpencodeopts-max-out-bytes webpencodeopts-max-work
-          encode encode-with-opts fib-hash-bucket peak-mem-ok?)
+          encode encode-with-opts fib-hash-bucket peak-mem-ok?
+          webp-encode-peak-mem webp-encode-work-max)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
@@ -200,7 +201,7 @@
     (case preset (0 192) (1 336) (2 480) (3 704) (4 928) (5 1408) (else 1920)))
 
   ;; Worst-case default work bound W_max(preset, n) = 16384 + C_p * n.
-  (def- w-max ((preset i64) (n i64)) -> i64
+  (def webp-encode-work-max ((preset i64) (n i64)) -> i64
     (fx+ 16384 (fx* (work-factor preset) n)))
 
   ;; True iff colorspace matches channel count (preserving 8/16-bit 'cmyk compatibility).
@@ -1846,7 +1847,7 @@
       ((res/Ok rgba)
        (let* ((preset (webpencodeopts-preset opts))
               (mw (webpencodeopts-max-work opts))
-              (budget (if (fx> mw 0) mw (fx+ (w-max preset n) 1)))
+              (budget (if (fx> mw 0) mw (fx+ (webp-encode-work-max preset n) 1)))
               (rem0 (fx- budget (fx+ chunk-cnt (fxshl n 1)))))
          (if (fx<= rem0 0)
            (res/Err "webp: encode work budget exceeded")
@@ -1938,18 +1939,15 @@
                        (res/Err "image codec: chunked raster size mismatch"))
                       (t (admit-and-run image opts lim w h n src-bytes nchunks cap eff-file-cap)))))))))))))
 
-  ;; Verifies Section 4.4 Step 3 Phase 1..4 capacities against Alien vector/string ceilings and CodecLimits.
-  (def peak-mem-ok? ((w i64) (h i64) (n i64) (src-bytes i64) (chunk-cnt i64)
-                     (preset i64) (eff-file-cap i64) (lim c/CodecLimits)) -> bool
+  ;; Returns conservative peak working bytes across VP8L encoder phases 1..4, or -1 if inputs are out of range.
+  (def webp-encode-peak-mem ((w i64) (h i64) (n i64) (src-bytes i64) (chunk-cnt i64)
+                             (preset i64) (eff-file-cap i64)) -> i64
     (if (or (not (fx= (fxor (fxand (fx- w 1) -16384)
                             (fxor (fxand (fx- h 1) -16384) (fxand (fx- eff-file-cap 1) -67108864))) 0))
             (not (fx= n (fx* w h))) (fx> (fx+ n 1) 134217724)
-            (fx< src-bytes 0) (fx< chunk-cnt 0) (fx> chunk-cnt h)
-            (fx> eff-file-cap (c/codeclimits-max-input lim)))
-      nil
-      (let* ((rgba-bytes (fxshl n 2))
-             (tw (fxshr (fx+ w 31) 5))
-             (th (fxshr (fx+ h 31) 5))
+            (fx< src-bytes 0) (fx< chunk-cnt 0) (fx> chunk-cnt h))
+      -1
+      (let* ((tw (fxshr (fx+ w 31) 5)) (th (fxshr (fx+ h 31) 5))
              (pbits (if (fx<= preset 3) 4 3))
              (pred-sub-b (if (or (fx< w 2) (fx< h 2)) 0 (fxshl (fx* (p/ceil-shift w pbits) (p/ceil-shift h pbits)) 2)))
              (cc-sub-b (if (fx< preset 4) 0 (fxshl (fx* (p/ceil-shift w 4) (p/ceil-shift h 4)) 2)))
@@ -1964,14 +1962,17 @@
              (p4-meta (if (and (fx>= preset 5) (fx>= w 64) (fx>= h 64)) (fx+ (fx* (fx+ 16 tw) 5376) (fxshl (fx* tw th) 2)) 0))
              (p4-out (fx* 3 (next-pow2 (if (fx< eff-file-cap 64) 64 eff-file-cap) 64)))
              (p4 (fx+ base (fx+ (fxshl n 3) (fx+ sub-b (fx+ p4-meta (fx+ p4-out 65536))))))
-             (p12 (if (fx> p1 p2) p1 p2))
-             (p34 (if (fx> p3 p4) p3 p4))
-             (peak (if (fx> p12 p34) p12 p34)))
-        (and (fx<= rgba-bytes 268435456)
-             (fx<= rgba-bytes (c/codeclimits-max-bytes lim))
-             (fx<= (fx* tw 1344) 134217724)
-             (fx<= (fx* tw th) 134217724)
-             (fx> peak 0)))))
+             (p12 (if (fx> p1 p2) p1 p2)) (p34 (if (fx> p3 p4) p3 p4)))
+        (if (fx> p12 p34) p12 p34))))
+
+  ;; Verifies Section 4.4 Step 3 Phase 1..4 capacities against Alien vector/string ceilings and CodecLimits.
+  (def peak-mem-ok? ((w i64) (h i64) (n i64) (src-bytes i64) (chunk-cnt i64)
+                     (preset i64) (eff-file-cap i64) (lim c/CodecLimits)) -> bool
+    (let ((peak (webp-encode-peak-mem w h n src-bytes chunk-cnt preset eff-file-cap))
+          (tw (fxshr (fx+ w 31) 5)) (th (fxshr (fx+ h 31) 5)))
+      (and (fx> peak 0) (fx<= eff-file-cap (c/codeclimits-max-input lim))
+           (fx<= (fxshl n 2) 268435456) (fx<= (fxshl n 2) (c/codeclimits-max-bytes lim))
+           (fx<= (fx* tw 1344) 134217724) (fx<= (fx* tw th) 134217724))))
 
   ;; Preflight work & peak-memory admission checks (Section 4.4 Steps 2-3) before calling c/rgba8.
   (def- admit-and-run ((image img/Image) (opts WebpEncodeOpts) (lim c/CodecLimits)
