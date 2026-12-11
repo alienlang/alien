@@ -30,16 +30,17 @@
   (def WC-WL4-BOND-MODE-PAIR () -> i64 1)
   ;; BLE bond mode 2: persistent Vault bond reconnect resume (WL4-R2).
   (def WC-WL4-BOND-MODE-RESUME () -> i64 2)
-  ;; Authority bits forbidden on wireless brokers (all Vault bits + NET-ADMIN + KS-PRIV).
-  (def WC-WL4-BROKER-FORBID () -> i64 48365600)
+  ;; Authority bits forbidden on wireless brokers (complement of NET-ENDPOINT | KS-USE | MASK-WL in 28-bit V3 mask:
+  ;; forbids FS, NET-LISTEN, NET-ADMIN, NET-TCP-SRV, UI, DEV, KS-PRIV, all Vault bits, UI-CLIPBOARD, UI-STORE-APP).
+  (def WC-WL4-BROKER-FORBID () -> i64 266534903)
 
-  ;; Verify held-v3 is in range, holds required wireless broker bit, and holds zero forbidden Vault/admin bits.
+  ;; Verify held-v3 is in range, holds required wireless broker bit, and holds zero forbidden Vault/admin/DEV/FS/UI bits.
   (def- broker-held-ok-p ((held-v3 i64) (req-bit i64)) -> bool
     (and (wc/os-wc-held-v3-valid-p held-v3)
          (fx= (fxand held-v3 req-bit) req-bit)
          (fx= (fxand held-v3 (WC-WL4-BROKER-FORBID)) 0)))
 
-  ;; AOSW3 Wireless v4 Root 1: Compose WL4-R1 BLE slot assignment with DOM-BLED, held-v3, wireless tier >= 1, and RFKILL gates.
+  ;; AOSW3 Wireless v4 Root 1: Compose WL4-R1 BLE slot assignment with DOM-BLED, held-v3, BLE-capable tier (5/8/9), and RFKILL.
   (def os-wc-wl4-ble-slot-ok ((caller-dom i64) (held-v3 i64) (tier i64)
                               (max-conns i64) (slot-idx i64) (hci-handle i64)
                               (h0 i64) (h1 i64) (h2 i64) (h3 i64)
@@ -49,7 +50,7 @@
           (pol-ver (if (fx> max-conns 1) 2 1)))
       (and (fx= caller-dom (wlabi/DOM-BLED))
            (broker-held-ok-p held-v3 (wc/WC-HELD-WL-BLE-ATT))
-           (fx>= tier 1)
+           (or (fx= tier 5) (fx= tier 8) (fx= tier 9))
            (fx= rfkill 0)
            (fx= quarantined 0)
            (wl4/os-wl-v4-policy-v2-ok tier pol-ver 0 multi-ble 0 0 0 0)
