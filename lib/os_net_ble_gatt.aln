@@ -605,17 +605,15 @@
                (next-st (state-set-pending st t (ATT-OP-WRITE-REQ) handle (fx+ used vlen))))
            (res/Ok (cons next-st pdu)))))))
 
-  ;; Tail-recursively slice a framed L2CAP packet into ordered GattAclFrag entries (PB=0 first, PB=1 cont).
-  (def- split-l2cap-loop ((frame str) (total-len i64) (mps i64) (idx i64)
-                          (total-frags i64) (acc (list GattAclFrag))) -> (list GattAclFrag)
+  ;; Tail-recursively slice PDU continuation bytes directly into ordered GattAclFrag entries (PB=1).
+  (def- split-l2cap-cont-loop ((pdu str) (plen i64) (mps i64) (off i64) (idx i64)
+                               (total-frags i64) (acc (list GattAclFrag))) -> (list GattAclFrag)
     (if (fx>= idx total-frags)
       (reverse acc)
-      (let* ((start (fx* idx mps))
-             (raw-end (fx+ start mps))
-             (end (if (fx< raw-end total-len) raw-end total-len))
-             (pb (if (fx= idx 0) 0 1))
-             (frag (make-gattaclfrag idx total-frags pb (sub frame start end))))
-        (split-l2cap-loop frame total-len mps (fx+ idx 1) total-frags (cons frag acc)))))
+      (let* ((raw-end (fx+ off mps))
+             (end (if (fx< raw-end plen) raw-end plen))
+             (frag (make-gattaclfrag idx total-frags 1 (sub pdu off end))))
+        (split-l2cap-cont-loop pdu plen mps end (fx+ idx 1) total-frags (cons frag acc)))))
 
   ;; Frame a PDU with a 4-byte L2CAP header and deterministically split into ACL fragments.
   (def gatt-fragment-l2cap ((cid i64) (pdu str) (acl-mps i64)) -> (res/Result (list GattAclFrag) str)
@@ -629,13 +627,15 @@
          (res/Err "ERR_ARG: gatt_invalid_acl_mps"))
         (t
          (let* ((total-len (fx+ 4 plen))
-                ((sb !strbuf) (strbuf-new total-len))
+                (total-frags (fx/ (fx+ total-len (fx- acl-mps 1)) acl-mps))
+                (first-max (fx- acl-mps 4))
+                (first-pay (if (fx< first-max plen) first-max plen))
+                ((sb !strbuf) (strbuf-new (fx+ 4 first-pay)))
                 ((sb !strbuf) (push-u16-le sb plen))
                 ((sb !strbuf) (push-u16-le sb cid))
-                ((sb !strbuf) (strbuf-push-str! sb pdu))
-                (frame (strbuf-to-str sb))
-                (total-frags (fx/ (fx+ total-len (fx- acl-mps 1)) acl-mps)))
-           (res/Ok (split-l2cap-loop frame total-len acl-mps 0 total-frags nil)))))))
+                ((sb !strbuf) (strbuf-push-str! sb (if (fx= first-pay plen) pdu (sub pdu 0 first-pay))))
+                (frag0 (make-gattaclfrag 0 total-frags 0 (strbuf-to-str sb))))
+           (res/Ok (split-l2cap-cont-loop pdu plen acl-mps first-pay 1 total-frags (list frag0))))))))
 
   ;; --- 7. Responses, DB Out Of Sync (0x12), Timeout, Service Changed & Lane C ---
 
