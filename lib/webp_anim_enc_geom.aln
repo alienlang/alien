@@ -1,0 +1,51 @@
+;;; Pure 61-bit fixnum wrap-free geometric and budget predicates for RFC 9649 animated WebP encoding (Lean P17).
+
+(module webp_anim_enc_geom
+  (export anim-dims-ok? anim-rect-ok? anim-duration-ok?
+          anim-cum-dur-ok? anim-frame-budget-ok? anim-riff-chunk-size)
+
+  ;; True iff canvas dimensions (cw, ch) lie within [1..mw] x [1..mh] <= 16383 and cw * ch <= mpx <= 256 MP.
+  (def anim-dims-ok? ((cw i64) (ch i64) (mw i64) (mh i64) (mpx i64)) -> bool
+    (and (fx>= mw 1) (fx<= mw 16383)
+         (fx>= mh 1) (fx<= mh 16383)
+         (fx>= mpx 1) (fx<= mpx 268435456)
+         (fx>= cw 1) (fx<= cw mw)
+         (fx>= ch 1) (fx<= ch mh)
+         (fx<= cw (fx/ mpx ch))))
+
+  ;; True iff sub-frame rectangle (x, y, w, h) has even origin and lies within canvas (cw, ch) <= 16383.
+  (def anim-rect-ok? ((cw i64) (ch i64) (x i64) (y i64) (w i64) (h i64)) -> bool
+    (and (fx>= cw 1) (fx<= cw 16383)
+         (fx>= ch 1) (fx<= ch 16383)
+         (fx>= x 0) (fx<= x (fx- cw 1))
+         (fx>= y 0) (fx<= y (fx- ch 1))
+         (fx= (fxand x 1) 0)
+         (fx= (fxand y 1) 0)
+         (fx>= w 1) (fx<= w (fx- cw x))
+         (fx>= h 1) (fx<= h (fx- ch y))))
+
+  ;; True iff a frame duration fits in the 24-bit unsigned millisecond field [0, 16777215].
+  (def anim-duration-ok? ((dur i64)) -> bool
+    (and (fx>= dur 0) (fx<= dur 16777215)))
+
+  ;; True iff adding dur keeps cumulative animation timestamps within signed 32-bit INT32_MAX (2147483647).
+  (def anim-cum-dur-ok? ((cum-dur i64) (dur i64)) -> bool
+    (and (fx>= cum-dur 0) (fx<= cum-dur 2147483647)
+         (fx>= dur 0) (fx<= dur 16777215)
+         (fx<= dur (fx- 2147483647 cum-dur))))
+
+  ;; True iff frame index, cumulative pixels, and cumulative output bytes remain within configured ceilings.
+  (def anim-frame-budget-ok? ((idx i64) (mf i64) (cpx i64) (fpx i64) (mcpx i64)
+                              (cbytes i64) (fbytes i64) (mob i64)) -> bool
+    (and (fx>= mf 1) (fx<= mf 65536)
+         (fx>= idx 0) (fx< idx mf)
+         (fx>= mcpx 1) (fx<= mcpx 268435456)
+         (fx>= cpx 0) (fx<= cpx mcpx)
+         (fx>= fpx 1) (fx<= fpx (fx- mcpx cpx))
+         (fx>= mob 1) (fx<= mob 67108864)
+         (fx>= cbytes 0) (fx<= cbytes mob)
+         (fx>= fbytes 0) (fx<= fbytes (fx- mob cbytes))))
+
+  ;; Returns padded RIFF chunk byte size (8-byte header + payload + 1 pad byte when odd).
+  (def anim-riff-chunk-size ((payload-len i64)) -> i64
+    (fx+ 8 (fx+ payload-len (fxand payload-len 1)))))
