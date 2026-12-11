@@ -1,0 +1,182 @@
+;;; lib/browser/os_browser_v18.aln -- AlienOS Desktop V2 Browser Window Adapter (`dom=5` <-> `dom=100..103`)
+;;; 100% pure (--caps none --strict-types), zero !dyn, 0 B cold delta (strictly off `Browser-Cold`).
+;;; External Prerequisite: disabled by default (`V18-DESKTOP-V2-ENABLED = nil`, fail-closed `ERR_NOSYS`)
+;;; until AlienOS Desktop Wave V2-1 (`os_ui_v2_sm.aln`, `SYSTGT-CLIPBOARD = 8`) lands on `origin/main`.
+;;; Enforces single-owner SHM framebuffer epoch handoff (`dom=5 <-> dom=100`, `<= 16 MiB`),
+;;; gesture-gated `dom=103` clipboard (`<= 64 KiB`, blocking password/page-JS reads, preserving user RTL text),
+;;; and bounds-checked `dom=101` input routing verified against Contract #88 (`sec-os-desktop-v18-ok`).
+
+(module browser.os_browser_v18
+  (export V18-DESKTOP-V2-ENABLED
+          V18-DOM-BROWSER V18-DOM-COMPOSITOR V18-DOM-INPUT V18-DOM-SHELL V18-DOM-CLIPBOARD
+          V18-SHM-MAX-BYTES V18-CLIP-MAX-BYTES
+          DesktopShmV18 make-desktopshmv18 desktopshmv18-p
+          desktopshmv18-handle-id desktopshmv18-owner-dom desktopshmv18-epoch
+          desktopshmv18-w desktopshmv18-h desktopshmv18-bytes desktopshmv18-revoked
+          DesktopInputV18 make-desktopinputv18 desktopinputv18-p
+          desktopinputv18-kind desktopinputv18-x desktopinputv18-y desktopinputv18-key-code desktopinputv18-text
+          DesktopWinV18 make-desktopwinv18 desktopwinv18-p
+          desktopwinv18-enabled desktopwinv18-vw desktopwinv18-vh
+          desktopwinv18-shm desktopwinv18-last-gesture-id desktopwinv18-title
+          v18-desktop-init
+          v18-desktop-present-shm
+          v18-desktop-release-shm
+          v18-desktop-revoke-shm
+          v18-desktop-route-input
+          v18-desktop-clipboard-write
+          v18-desktop-clipboard-read)
+
+  (import result :as res)
+  (import browser.web_v18_bidi :as bd18)
+  (import browser.verify_sec_v18 :as vs18)
+
+  ;; Default-disabled fail-closed until AlienOS Desktop Wave V2-1 lands on origin/main.
+  (def V18-DESKTOP-V2-ENABLED () -> bool nil)
+
+  (def V18-DOM-BROWSER () -> i64 5)
+  (def V18-DOM-COMPOSITOR () -> i64 100)
+  (def V18-DOM-INPUT () -> i64 101)
+  (def V18-DOM-SHELL () -> i64 102)
+  (def V18-DOM-CLIPBOARD () -> i64 103)
+  (def V18-SHM-MAX-BYTES () -> i64 16777216)
+  (def V18-CLIP-MAX-BYTES () -> i64 65536)
+
+  ;; Single-owner SHM framebuffer capability descriptor (zero aliasing between dom=5 and dom=100).
+  (struct DesktopShmV18
+    (handle-id i64) (owner-dom i64) (epoch i64)
+    (w i64) (h i64) (bytes i64) (revoked bool))
+
+  ;; Bounded input event routed from `dom=101` (kind: 1=move, 2=down, 3=up, 4=wheel, 5=key, 6=ime).
+  (struct DesktopInputV18
+    (kind i64) (x i64) (y i64) (key-code i64) (text str))
+
+  (struct DesktopWinV18
+    (enabled bool) (vw i64) (vh i64) (shm DesktopShmV18)
+    (last-gesture-id i64) (title str))
+
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Verify Desktop V2 operation against Contract #88 (`sec-os-desktop-v18-ok`) using real caller inputs.
+  (def- desk-gate-ok? ((caller-dom i64) (shm-bytes i64) (clip-req i64) (clip-bytes i64)
+                       (pwd-focused bool) (page-js-req bool) (ep i64)) -> bool
+    (and (fx>= caller-dom 0) (fx<= caller-dom 255)
+         (fx>= shm-bytes 0) (fx<= shm-bytes (V18-SHM-MAX-BYTES))
+         (fx>= clip-bytes 0) (fx<= clip-bytes (V18-CLIP-MAX-BYTES))
+         (fx>= ep 0) (fx< ep 2147483646)
+         (fx= (vs18/sec-os-desktop-v18-ok
+                5 100 63 0 0
+                1 clip-req 1 0 1
+                1 1 1 (if pwd-focused 1 0) (if page-js-req 1 0) clip-req
+                0 1 1 1 1
+                caller-dom ep (fx+ ep 1)) 1)))
+
+  ;; Initialize Desktop V2 window adapter (production callers pass `enable-test-override = nil` -> fail-closed `ERR_NOSYS`).
+  (def v18-desktop-init ((vw i64) (vh i64) (title str) (enable-test-override bool)) -> (res/Result DesktopWinV18 str)
+    (let ((en (or (V18-DESKTOP-V2-ENABLED) enable-test-override)))
+      (cond
+        ((not en) (res/Err "ERR_NOSYS: AlienOS Desktop V2 adapter disabled pending Wave V2-1 kernel modules"))
+        ((or (fx<= vw 0) (fx<= vh 0) (fx> vw 2560) (fx> vh 1600))
+         (res/Err "ERR_INVAL: Desktop V2 viewport outside [1..2560] x [1..1600]"))
+        (t
+         (let* ((bytes (fxshl (fx* vw vh) 2))
+                (shm (make-desktopshmv18 1 (V18-DOM-BROWSER) 1 vw vh bytes nil)))
+           (res/Ok (make-desktopwinv18 t vw vh shm 0 (bd18/v18-strip-chrome-bidi title))))))))
+
+  ;; Hand off SHM framebuffer ownership `dom=5 -> dom=100` (advancing epoch, checking #88 contract).
+  (def v18-desktop-present-shm ((win DesktopWinV18) (caller-dom i64) (expected-epoch i64))
+      -> (res/Result DesktopWinV18 str)
+    (let* ((s (desktopwinv18-shm win))
+           (bytes (desktopshmv18-bytes s)))
+      (cond
+        ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((desktopshmv18-revoked s) (res/Err "ERR_REVOKED: SHM handle revoked"))
+        ((not (fx= caller-dom (V18-DOM-BROWSER))) (res/Err "ERR_PERM: only dom=5 may present browser SHM"))
+        ((not (fx= (desktopshmv18-owner-dom s) (V18-DOM-BROWSER)))
+         (res/Err "ERR_ALIAS: SHM not currently owned by dom=5"))
+        ((not (fx= expected-epoch (desktopshmv18-epoch s)))
+         (res/Err "ERR_EPOCH: stale SHM epoch rejected"))
+        ((not (desk-gate-ok? caller-dom bytes 0 0 nil nil expected-epoch))
+         (res/Err "ERR_PERM: contract #88 rejected SHM present"))
+        (t
+         (let ((s1 (make-desktopshmv18 (desktopshmv18-handle-id s) (V18-DOM-COMPOSITOR)
+                     (fx+ (desktopshmv18-epoch s) 1) (desktopshmv18-w s) (desktopshmv18-h s) bytes nil)))
+           (res/Ok (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win) s1
+                     (desktopwinv18-last-gesture-id win) (desktopwinv18-title win))))))))
+
+  ;; Return SHM framebuffer ownership `dom=100 -> dom=5` after compositor scanout (enables next frame present).
+  (def v18-desktop-release-shm ((win DesktopWinV18) (caller-dom i64) (expected-epoch i64))
+      -> (res/Result DesktopWinV18 str)
+    (let ((s (desktopwinv18-shm win)))
+      (cond
+        ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((desktopshmv18-revoked s) (res/Err "ERR_REVOKED: SHM handle revoked"))
+        ((not (fx= caller-dom (V18-DOM-COMPOSITOR))) (res/Err "ERR_PERM: only dom=100 may release browser SHM"))
+        ((not (fx= (desktopshmv18-owner-dom s) (V18-DOM-COMPOSITOR)))
+         (res/Err "ERR_ALIAS: SHM not currently owned by dom=100"))
+        ((not (fx= expected-epoch (desktopshmv18-epoch s)))
+         (res/Err "ERR_EPOCH: stale SHM epoch rejected"))
+        (t
+         (let ((s1 (make-desktopshmv18 (desktopshmv18-handle-id s) (V18-DOM-BROWSER)
+                     (fx+ (desktopshmv18-epoch s) 1) (desktopshmv18-w s) (desktopshmv18-h s)
+                     (desktopshmv18-bytes s) nil)))
+           (res/Ok (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win) s1
+                     (desktopwinv18-last-gesture-id win) (desktopwinv18-title win))))))))
+
+  ;; Revoke SHM framebuffer handle permanently on window teardown / crash (zero post-revoke reuse).
+  (def v18-desktop-revoke-shm ((win DesktopWinV18)) -> DesktopWinV18
+    (let ((s (desktopwinv18-shm win)))
+      (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)
+        (make-desktopshmv18 (desktopshmv18-handle-id s) 0 (fx+ (desktopshmv18-epoch s) 1)
+          (desktopshmv18-w s) (desktopshmv18-h s) 0 t)
+        (desktopwinv18-last-gesture-id win) (desktopwinv18-title win))))
+
+  ;; Validate and clamp incoming pointer/key/IME event from `dom=101` (`inputd`).
+  (def v18-desktop-route-input ((win DesktopWinV18) (src-dom i64) (ev DesktopInputV18))
+      -> (res/Result DesktopInputV18 str)
+    (let ((k (desktopinputv18-kind ev))
+          (txt (desktopinputv18-text ev)))
+      (cond
+        ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((not (fx= src-dom (V18-DOM-INPUT))) (res/Err "ERR_PERM: input must originate from dom=101"))
+        ((or (fx< k 1) (fx> k 6) (fx> (len txt) 256))
+         (res/Err "ERR_INVAL: malformed Desktop V2 input event"))
+        (t
+         (res/Ok (make-desktopinputv18 k
+                   (clampi (desktopinputv18-x ev) 0 (fx- (desktopwinv18-vw win) 1))
+                   (clampi (desktopinputv18-y ev) 0 (fx- (desktopwinv18-vh win) 1))
+                   (desktopinputv18-key-code ev)
+                   txt))))))
+
+  ;; Gesture-gated clipboard write (`dom=5 -> dom=103`, strictly monotonic gesture token, <= 64 KiB).
+  ;; Blocks password-focused fields and page-JS-initiated requests via Contract #88; preserves user RTL text.
+  (def v18-desktop-clipboard-write ((win DesktopWinV18) (caller-dom i64) (gesture-id i64)
+                                    (pwd-focused bool) (page-js-req bool) (payload str))
+      -> (res/Result (pair str DesktopWinV18) str)
+    (let ((fresh? (fx> gesture-id (desktopwinv18-last-gesture-id win))))
+      (cond
+        ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((not (fx= caller-dom (V18-DOM-BROWSER))) (res/Err "ERR_PERM: only dom=5 may write browser clipboard"))
+        ((not fresh?) (res/Err "ERR_REPLAY: stale or missing user gesture token for clipboard write"))
+        ((not (desk-gate-ok? caller-dom 0 1 (len payload) pwd-focused page-js-req (desktopwinv18-last-gesture-id win)))
+         (res/Err "ERR_PERM: clipboard write denied by contract #88 (quota/password/page-js)"))
+        (t
+         (res/Ok (cons payload
+                   (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win)
+                     (desktopwinv18-shm win) gesture-id (desktopwinv18-title win))))))))
+
+  ;; Gesture-gated clipboard read (`dom=103 -> dom=5`, strictly monotonic gesture token, <= 64 KiB).
+  (def v18-desktop-clipboard-read ((win DesktopWinV18) (src-dom i64) (gesture-id i64)
+                                   (page-js-req bool) (raw-clip str))
+      -> (res/Result (pair str DesktopWinV18) str)
+    (let ((fresh? (fx> gesture-id (desktopwinv18-last-gesture-id win))))
+      (cond
+        ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((not (fx= src-dom (V18-DOM-CLIPBOARD))) (res/Err "ERR_PERM: clipboard must originate from dom=103"))
+        ((not fresh?) (res/Err "ERR_REPLAY: stale or missing user gesture token for clipboard read"))
+        ((not (desk-gate-ok? (V18-DOM-BROWSER) 0 1 (len raw-clip) nil page-js-req (desktopwinv18-last-gesture-id win)))
+         (res/Err "ERR_PERM: clipboard read denied by contract #88 (quota/page-js)"))
+        (t
+         (res/Ok (cons raw-clip
+                   (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win)
+                     (desktopwinv18-shm win) gesture-id (desktopwinv18-title win)))))))))

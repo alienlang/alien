@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 185 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2187,6 +2187,23 @@ def xa_be_wasm_tree_rec_uses(vs, bi, ep, st):
             map_put(nth(2, st), v, ep)
         ])
 
+# True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
+# local
+def xa_be_wasm_tree_multieval_p(op):
+    return (
+        al_equal(op, "v.fma") or
+        (
+            al_equal(op, "v.f16.widen") or
+            (
+                al_equal(op, "v.f16.narrow") or
+                (
+                    al_equal(op, "v.sdot") or
+                    (al_equal(op, "v.reduce") or (al_equal(op, "l.fmin") or al_equal(op, "l.fmax")))
+                )
+            )
+        )
+    )
+
 # Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
 # local
 def xa_be_wasm_tree_scan_insts(insts, i, n, bi, ep, ust, dst):
@@ -2196,7 +2213,13 @@ def xa_be_wasm_tree_scan_insts(insts, i, n, bi, ep, ust, dst):
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
         ep0 = (al_wrap((ep + 1)) if al_truthy(xa_be_wasm_tree_pre_barrier_p(op)) else ep)
-        ust1 = xa_be_wasm_tree_rec_uses(xa_be_wasm_ops_vars(xa_air_inst_args(ins), None), bi, ep0, ust)
+        avs = xa_be_wasm_ops_vars(xa_air_inst_args(ins), None)
+        ust0 = xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust)
+        ust1 = (
+            xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust0)
+            if al_truthy(xa_be_wasm_tree_multieval_p(op))
+            else ust0
+        )
         ep1 = (al_wrap((ep0 + 1)) if al_truthy(xa_be_wasm_tree_barrier_p(op)) else ep0)
         ds = xa_air_inst_dsts(ins)
         dst1 = (
@@ -3159,6 +3182,9 @@ def xa_be_wasm_emit_loadx_diet(ins, fx, mc, acc):
     ty = xa_be_wasm_imm_type(args)
     rest = (args if (ty is None) else tail(args))
     d = head(xa_air_inst_dsts(ins))
+    dn = xa_air_v_dst_name(d)
+    dsk = xa_be_wasm_slot_of(dn, fx)
+    a0 = xa_be_wasm_slot_pre(dsk, fx, acc)
     mty = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) if (ty is None) else ty)
     scale = nth(2, rest)
     off = (nth(3, rest) if (xa_list_len(rest) >= 4) else [sym("imm-i"), 0])
@@ -3177,26 +3203,24 @@ def xa_be_wasm_emit_loadx_diet(ins, fx, mc, acc):
     )
     stub = (x8_info if (not (x8_info is None)) else x4_info)
     if (not (stub is None)):
-        r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, acc)
+        r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, a0)
         r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0))
         r2 = xa_be_wasm_op(off, 126, None, fx, tail(r1), head(r1))
-        return cons(
-            xa_be_wasm_set(xa_air_v_dst_name(d), 126, fx, xa_obj_wasm_call(nth(0, stub), head(r2))),
-            tail(r2)
-        )
+        return cons(xa_be_wasm_set_pre(dn, dsk, 126, fx, xa_obj_wasm_call(nth(0, stub), head(r2))), tail(r2))
     else:
         chk_p = al_bool((not (xa_be_wasm_fn_info("__wasm_chk8", mc) is None)))
         if al_truthy(chk_p):
-            r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+            r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0)
             return cons(
-                xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
+                xa_be_wasm_set_pre(dn, dsk, xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
                 tail(r)
             )
         else:
-            r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+            r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0)
             return cons(
-                xa_be_wasm_set(
-                    xa_air_v_dst_name(d),
+                xa_be_wasm_set_pre(
+                    dn,
+                    dsk,
                     xa_be_wasm_mem_vt(mty),
                     fx,
                     xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))
@@ -3580,7 +3604,7 @@ def xa_be_wasm_vpair_skip_p(bop, oop, fx):
     if ((not (bi is None)) and
         al_eq(xa_air_v_op_tag(bop), sym("var")) and
         al_eq(xa_air_v_op_tag(oop), sym("var"))):
-        vk = (str(bi) + (":" + (str(xa_air_v_op_arg1(bop)) + (":" + str(xa_air_v_op_arg1(oop))))))
+        vk = (str(bi) + ":" + str(xa_air_v_op_arg1(bop)) + ":" + str(xa_air_v_op_arg1(oop)))
         vp1 = fx.get("vp-skip")
         sp = fx.get("mchk-span")
         vp2 = (None if (sp is None) else sp.get("vp-skip"))
@@ -3592,24 +3616,26 @@ def xa_be_wasm_vpair_skip_p(bop, oop, fx):
         return None
 
 # Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
-def xa_be_wasm_emit_vpair(ins0, ins1, fx, mc, acc):
+def xa_be_wasm_emit_vpair(ins0, ins1, bi, ii, fx, mc, acc):
     op = str(xa_air_inst_op(ins0))
     a0 = xa_air_inst_args(ins0)
     a1 = xa_air_inst_args(ins1)
     ti = fx.get("ti")
     bop = nth(1, a0)
     oop = nth(2, a0)
-    r0 = (
-        (
-            lambda rb:
-                (
-                    lambda ro:
-                        [xa_obj_wasm_op(106, xa_obj_wasm_op(167, head(ro))), tail(ro), 0]
-                )(xa_be_wasm_op(oop, 126, None, fx, tail(rb), xa_obj_wasm_op(167, head(rb))))
-        )(xa_be_wasm_op(bop, 126, None, fx, mc, acc))
-        if al_truthy(xa_be_wasm_vpair_skip_p(bop, oop, fx))
-        else xa_be_wasm_vmem_addr32(bop, oop, fx, mc, acc)
+    skip = fx.get("mchk-skip")
+    k0 = al_wrap((al_wrap((bi * 4294967296)) + ii))
+    unck = (
+        al_bool((not (skip is None))) and
+        (al_bool((not (skip.get(k0) is None))) and al_bool((not (skip.get(al_wrap((k0 + 1))) is None))))
     )
+    r0 = ((
+        lambda rb:
+            (
+                lambda ro:
+                    [xa_obj_wasm_op(106, xa_obj_wasm_op(167, head(ro))), tail(ro), 0]
+            )(xa_be_wasm_op(oop, 126, None, fx, tail(rb), xa_obj_wasm_op(167, head(rb))))
+    )(xa_be_wasm_op(bop, 126, None, fx, mc, acc)) if al_truthy(xa_be_wasm_vpair_skip_p(bop, oop, fx)) else (xa_be_wasm_vmem_addr_unck(bop, oop, 4080, fx, mc, acc) if al_truthy(unck) else xa_be_wasm_vmem_addr32(bop, oop, fx, mc, acc)))
     mo = nth(2, r0)
     if al_equal(op, "v.load"):
         d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins0)))

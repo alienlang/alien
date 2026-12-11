@@ -1,0 +1,397 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wasm_tab_v2_test.aln -- Wave anet-v3-4 Kernel IPC Prov + T3-Wasm V2 TabFetchTicket suite.
+;;;
+;;; Verifies real kernel IPC generation-checked move+provenance (os_ref + os_ref_ipc + os_ref_life + os_sys),
+;;; T3-Wasm browser-live V2 TabFetchTicket (os_net_wasm + os_net_wasm_port + net_wasm_browser_v2 +
+;;; web_net_bridge.mjs via node), and BT1..BT8 wrapper-to-root refinement + mutant-kills.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 6.1, 7.1 (BT1..BT8), 9.1.
+
+(import result :as res)
+(import sh :as sh)
+(import os_sys :as y)
+(import os_access :as oacc)
+(import os_ref :as oref)
+(import os_ref_ipc :as ripc)
+(import os_ref_life :as rlife)
+(import os_net_wasm_port :as wp)
+(import os_net_wasm :as nw)
+(import browser.net_tab_access :as tacc)
+(import browser.net_tab :as nt)
+(import browser.net_svc :as svc)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_net_wasm_tab_v2: " msg)) nil)))
+
+;; True iff res is Err with exact code want.
+(def- err-eq? ((r (res/Result any str)) (want str)) -> bool
+  (match r ((res/Err e) (equal e want)) (_ nil)))
+
+;; Repeat byte b n times into a raw string.
+(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Reserve n frames on channel slot to saturate max_queue solely from staged reservations.
+(def- fill-staged-queue ((drv y/OsDriver) (st (map str any)) (p y/Principal)
+                         (slot str) (dst str) (n i64)) -> (map str any)
+  (if (fx<= n 0)
+    st
+    (let* ((ar (y/sys-mem-alloc-pages drv st p 1 "stg" "x"))
+           (st1 (at ar 0))
+           (fh (at (at ar 2) 0))
+           (rr (ripc/ipc-reserve-move st1 p (vec slot fh dst))))
+      (fill-staged-queue drv (at rr 0) p slot dst (fx- n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Real Kernel/Runtime IPC Move+Provenance (os_ref + os_ref_ipc + os_ref_life + os_sys)
+;; ---------------------------------------------------------------------------
+
+;; Verify multi-dst ACL, self-send, staged-queue saturation, move_count == max_moves - 1,
+;; oversized frame, missing recv slot, stale slot_ep, ProvFloor, one-shot unconsumed, and ticket-event gate.
+(def- test-kernel-ipc-move-prov () -> bool !io
+  (let* ((drv (rlife/os-ref-driver))
+         (man (oref/ref-default-manifest))
+         (st0 (at (oref/ref-boot 1 0 man) 1))
+         (p-nic (oref/ref-principal-of st0 "nic"))
+         (nic-slot "c3")
+         (nic-did (oref/ref-dom-id st0 "nic"))
+         (nic-cap (oacc/make-caprecord 1 0 0 0 0 1 1 0 1 1 "" nic-did 1 1 1 63 4095 63 0 0 3 "" 0 t))
+         (st-eg (rlife/ref-egress-provision st0 "nic" nic-cap 1))
+         (ar (y/sys-mem-alloc-pages drv st-eg p-nic 1 "pkt" "payload"))
+         (st1 (at ar 0))
+         (fh (at (at ar 2) 0))
+         ;; 1. Multi-destination allowed_dst ACL + self-send refusal
+         (c3-oid (get (get (get st1 "caps") nic-slot) "obj"))
+         (c3-obj (get (get st1 "objs") c3-oid))
+         (st-acl (put st1 "objs" (put (get st1 "objs") c3-oid (put c3-obj "allowed_dst" (list "ramfs")))))
+         (tr-acl (y/sys-ipc-send-move-gen-prov drv st-acl p-nic nic-slot fh "log" 1))
+         (ok (chk (and (null (at tr-acl 1)) (equal (y/os-err-code (at tr-acl 2)) "ERR_DST"))
+                  "allowed_dst ACL rejects non-permitted destination ERR_DST" t))
+         (tr-self (y/sys-ipc-send-move-gen-prov drv st1 p-nic nic-slot fh "nic" 1))
+         (ok (chk (and (null (at tr-self 1)) (equal (y/os-err-code (at tr-self 2)) "ERR_ARG"))
+                  "self-send refused ERR_ARG" ok))
+         ;; 2. Queue full solely from staged reservations (queue limit = 1, 1 staged reservation, 0 queued)
+         (st-q1 (put st1 "limits" (put (get st1 "limits") "queue" 1)))
+         (st-qfull (fill-staged-queue drv st-q1 p-nic nic-slot "ramfs" 1))
+         (tr-qfull (y/sys-ipc-send-move-gen-prov drv st-qfull p-nic nic-slot fh "ramfs" 1))
+         (ok (chk (and (null (at tr-qfull 1)) (equal (y/os-err-code (at tr-qfull 2)) "ERR_LIMIT"))
+                  "queue full solely from staged reservations refused ERR_LIMIT" ok))
+         ;; 3. Frame with only 1 move left (move_count == max_moves - 1) refused (+2 headroom)
+         (frec (get (get st1 "frames") "f1"))
+         (m-hi (fx- (y/os-ctr-max) 1))
+         (frec-hi (put frec "moves" m-hi))
+         (st-m1 (put st1 "frames" (put (get st1 "frames") "f1" frec-hi)))
+         (fh-hi (y/os-handle-id "f1" m-hi))
+         (tr-m1 (y/sys-ipc-send-move-gen-prov drv st-m1 p-nic nic-slot fh-hi "ramfs" 1))
+         (ok (chk (and (null (at tr-m1 1)) (equal (y/os-err-code (at tr-m1 2)) "ERR_LIMIT"))
+                  "frame with move_count == max_moves - 1 refused ERR_LIMIT" ok))
+         ;; 4. Oversized frame (> chan.max_bytes) & missing receive slot rejected independently of egress cap
+         (frec-big (put frec "data" (repeat-byte 65 5000 (strbuf-new 5000))))
+         (st-big (put st1 "frames" (put (get st1 "frames") "f1" frec-big)))
+         (tr-big (y/sys-ipc-send-move-gen-prov drv st-big p-nic nic-slot fh "ramfs" 1))
+         (ok (chk (and (null (at tr-big 1)) (equal (y/os-err-code (at tr-big 2)) "ERR_SIZE"))
+                  "oversized frame rejected ERR_SIZE independently of egress cap" ok))
+         (st-norecv (put st1 "caps" (del (get st1 "caps") "c4")))
+         (tr-norecv (y/sys-ipc-send-move-gen-prov drv st-norecv p-nic nic-slot fh "ramfs" 1))
+         (ok (chk (and (null (at tr-norecv 1)) (equal (y/os-err-code (at tr-norecv 2)) "ERR_PERM"))
+                  "missing receive slot rejected ERR_PERM independently of egress cap" ok))
+         ;; 5. Stale egress slot_ep & missing/revoked egress cap denied
+         (st-stale (rlife/ref-egress-bump-slot-ep st1 "nic"))
+         (tr-stale (y/sys-ipc-send-move-gen-prov drv st-stale p-nic nic-slot fh "ramfs" 1))
+         (ok (chk (and (null (at tr-stale 1)) (equal (y/os-err-code (at tr-stale 2)) "ERR_RIGHTS"))
+                  "stale egress slot_ep denied ERR_RIGHTS" ok))
+         (st-rev (rlife/ref-egress-revoke st1 "nic"))
+         (tr-rev (y/sys-ipc-send-move-gen-prov drv st-rev p-nic nic-slot fh "ramfs" 1))
+         (ok (chk (and (null (at tr-rev 1)) (equal (y/os-err-code (at tr-rev 2)) "ERR_PERM"))
+                  "revoked egress cap denied ERR_PERM" ok))
+         ;; 6. Frame ProvFloor stricter than live sender label joined & enforced
+         (st-flr3 (ripc/ipc-set-frame-prov-floor st1 "f1" 3 0 63))
+         (tr-flr3 (y/sys-ipc-send-move-gen-prov drv st-flr3 p-nic nic-slot fh "ramfs" 1))
+         (ok (chk (and (null (at tr-flr3 1)) (equal (y/os-err-code (at tr-flr3 2)) "ERR_RIGHTS"))
+                  "frame ProvFloor hwm=3 stricter than sender denied under SINK-IPC-LOCAL=4" ok))
+         (st-flr2 (ripc/ipc-set-frame-prov-floor st1 "f1" 2 0 63))
+         (tr-flr2 (y/sys-ipc-send-move-gen-prov drv st-flr2 p-nic nic-slot fh "ramfs" 1))
+         (ramfs-ds (ripc/ipc-dom-state-of (at tr-flr2 0) "ramfs"))
+         (ok (chk (and (eq (at tr-flr2 1) t)
+                       (fx= (oacc/domainstate-hwm-cls ramfs-ds) 2)
+                       (fx= (oacc/domainstate-foreign-hwm ramfs-ds) 2))
+                  "frame ProvFloor hwm=2 joined & committed into ramfs DomainState" ok))
+         ;; 7. One-shot send right unconsumed on failure; frame-scoped one-shot slot rejected by ticket-event gate
+         (dr1 (y/sys-cap-derive drv st1 p-nic nic-slot "nic" 8 1 fh ""))
+         (st-os (at dr1 0))
+         (os-slot (at dr1 2))
+         (tr-os-fail (y/sys-ipc-send-move-gen-prov drv (rlife/ref-egress-revoke st-os "nic") p-nic os-slot fh "ramfs" 1))
+         (ok (chk (and (null (at tr-os-fail 1))
+                       (eq (get (get (get (at tr-os-fail 0) "caps") os-slot) "active") t))
+                  "one-shot send right unconsumed on egress failure" ok))
+         (tr-ev-os (y/sys-ipc-send-ticket-event-prov drv st-os p-nic os-slot "ramfs" 1 "poll"))
+         (ok (chk (and (null (at tr-ev-os 1))
+                       (equal (y/os-err-code (at tr-ev-os 2)) "ERR_ONESHOT")
+                       (fx= (len (get (at tr-ev-os 0) "ticket_events")) 0)
+                       (eq (get (get (get (at tr-ev-os 0) "caps") os-slot) "active") t))
+                  "poll/ack ticket paired with frame-scoped one-shot slot neither publishes nor consumes" ok))
+         ;; 8. Legitimate frame-free poll/ack on durable unscoped send slot via ipc-ticket-event-gate PASSES
+         (tr-ev-ok (y/sys-ipc-send-ticket-event-prov drv st1 p-nic nic-slot "ramfs" 1 "ack"))
+         (ok (chk (and (eq (at tr-ev-ok 1) t)
+                       (fx= (len (get (at tr-ev-ok 0) "ticket_events")) 1))
+                  "legitimate frame-free poll/ack on durable unscoped send slot PASSES" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 2. T3-Wasm browser-live V2 TabFetchTicket (os_net_wasm + os_net_wasm_port)
+;; ---------------------------------------------------------------------------
+
+;; Verify V2 ipc-prov gate, default-deny host_origin, no-preflight predicate, 302 vs 304,
+;; split-limb 56-bit nav_token parsing, 4-exit owner-qualified custody, and CloseTimedOut.
+(def- test-wasm-v2-tab-fetch () -> bool !io
+  (let* (;; 1. BACKEND-BROWSER-LIVE blocked disabled until real IPC+prov verified
+         (t-off (nw/os-net-wasm-v2-table-new "https://host.example" nil nil))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit t-off "auth-0" 1 "tab-0" 1 "10" "1"
+                                                    "https://tab.example" "https://api.example/x" "GET" nil)
+                           "ERR_NOSYS")
+                  "V2 browser-live blocked ERR_NOSYS until ipc-prov-verified" t))
+         (t-unreg (nw/os-net-wasm-v2-with-ipc-prov t-off t))
+         ;; 1b. Fail-closed N1: admit without prior register-tab MUST be rejected ERR_RIGHTS (zero fallback)
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit t-unreg "auth-0" 1 "tab-0" 1 "10" "1"
+                                                    "https://tab.example" "https://api.example/x" "GET" nil)
+                           "ERR_RIGHTS")
+                  "V2 admit without prior register-tab rejected fail-closed ERR_RIGHTS" ok))
+         (t0 (match (nw/os-net-wasm-v2-register-tab t-unreg "auth-0" 1 "tab-0" 1 "https://tab.example" "1")
+               ((res/Ok s) s) ((res/Err _) (error "reg t0"))))
+         ;; 2. Default-deny host_origin
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit t0 "auth-0" 1 "tab-0" 1 "10" "1"
+                                                    "https://tab.example" "https://host.example/secret" "GET" nil)
+                           "ERR_PERM")
+                  "V2 default-deny host_origin rejects https://host.example ERR_PERM" ok))
+         (t-allow0 (nw/os-net-wasm-v2-table-new "https://host.example" t t))
+         (t-allow (match (nw/os-net-wasm-v2-register-tab t-allow0 "auth-0" 1 "tab-0" 1 "https://tab.example" "1")
+                    ((res/Ok s) s) ((res/Err _) (error "reg t-allow"))))
+         (ok (chk (res/ok-p (nw/os-net-wasm-v2-admit t-allow "auth-0" 1 "tab-0" 1 "11" "1"
+                                                     "https://tab.example" "https://host.example/ok" "GET" nil))
+                  "V2 explicit allow-host-origin admits https://host.example" ok))
+         ;; 3. Actual-host_origin no-preflight guard: {GET, HEAD, POST}, 4-header safelist, 128 B / 1,024 B
+         (v128 (repeat-byte 97 128 (strbuf-new 128)))
+         (v129 (repeat-byte 97 129 (strbuf-new 129)))
+         (ok (chk (and (nw/os-net-wasm-v2-nopreflight-ok-p "GET" (list (cons "Accept" v128)))
+                       (nw/os-net-wasm-v2-nopreflight-ok-p "HEAD" (list (cons "Accept-Language" "en-US")))
+                       (nw/os-net-wasm-v2-nopreflight-ok-p "POST" (list (cons "Content-Type" "text/plain; charset=utf-8")))
+                       (not (nw/os-net-wasm-v2-nopreflight-ok-p "PUT" nil))
+                       (not (nw/os-net-wasm-v2-nopreflight-ok-p "DELETE" nil))
+                       (not (nw/os-net-wasm-v2-nopreflight-ok-p "GET" (list (cons "Accept" v129))))
+                       (not (nw/os-net-wasm-v2-nopreflight-ok-p "GET" (list (cons "X-Custom" "1"))))
+                       (not (nw/os-net-wasm-v2-nopreflight-ok-p "POST" (list (cons "Content-Type" "application/json")))))
+                  "V2 no-preflight enforces {GET,HEAD,POST}, 4-header safelist, 128 B single cap" ok))
+         ;; 1,024 B vs 1,025 B aggregate header value boundary (8 * 128 = 1024 ok; +1 = 1025 rejected)
+         (h1024 (list (cons "Accept" v128) (cons "Accept" v128) (cons "Accept" v128) (cons "Accept" v128)
+                      (cons "Accept" v128) (cons "Accept" v128) (cons "Accept" v128) (cons "Accept" v128)))
+         (h1025 (cons (cons "Accept" "a") h1024))
+         (ok (chk (and (nw/os-net-wasm-v2-nopreflight-ok-p "GET" h1024)
+                       (not (nw/os-net-wasm-v2-nopreflight-ok-p "GET" h1025)))
+                  "V2 no-preflight enforces 1,024 B vs 1,025 B aggregate boundary" ok))
+         ;; 4. Fail-closed ACAO readability & 302 vs 304 distinction
+         (ok (chk (and (err-eq? (nw/os-net-wasm-v2-check-response 302 "https://tab.example" "https://host.example" t "*") "fetch_rejected")
+                       (err-eq? (nw/os-net-wasm-v2-check-response 304 "https://tab.example" "https://host.example" t "*") "ERR_PROTO")
+                       (err-eq? (nw/os-net-wasm-v2-check-response 200 "https://tab.example" "https://host.example" nil "") "ERR_PERM")
+                       (err-eq? (nw/os-net-wasm-v2-check-response 200 "https://tab.example" "https://host.example" t "https://other.example") "ERR_PERM")
+                       (res/ok-p (nw/os-net-wasm-v2-check-response 200 "https://tab.example" "https://host.example" t "https://tab.example"))
+                       (res/ok-p (nw/os-net-wasm-v2-check-response 200 "https://host.example" "https://host.example" nil "")))
+                  "V2 response check distinguishes 302 vs 304 and enforces exposed ACAO" ok))
+         ;; 5. Split-limb (hi28, lo28) 56-bit nav_token parsing (max = 2^56 - 1 = 72057594037927935)
+         (lmax (wp/os-net-wasm-parse-nav-token-limbs "72057594037927935"))
+         (ok (chk (and (match lmax ((res/Ok p) (and (fx= (car p) 268435455) (fx= (cdr p) 268435455))) (_ nil))
+                       (res/err-p (wp/os-net-wasm-parse-nav-token-limbs "72057594037927936"))
+                       (res/err-p (wp/os-net-wasm-parse-nav-token-limbs "0"))
+                       (res/err-p (wp/os-net-wasm-parse-nav-token-limbs "01"))
+                       (res/err-p (wp/os-net-wasm-parse-nav-token-limbs "-1")))
+                  "V2 parse-nav-token-limbs enforces positive 56-bit canonical base-10 domain" ok))
+         ;; 6. 4-exit owner-qualified custody + non-consuming CloseTimedOut + generation teardown + bridge ID >= 2^20
+         (t0-g2 (match (nw/os-net-wasm-v2-register-tab t0 "auth-0" 1 "tab-0" 2 "https://tab.example" "72057594037927935")
+                  ((res/Ok s) s) ((res/Err _) (error "reg tab g2"))))
+         (ad1 (match (nw/os-net-wasm-v2-admit t0-g2 "auth-0" 1 "tab-0" 2 "100" "72057594037927935"
+                                              "https://tab.example" "https://api.example/v1" "GET" nil)
+                ((res/Ok pr) pr) ((res/Err _) (error "v2 admit"))))
+         (t1 (car ad1)) (tkt1 (cdr ad1))
+         (ok (chk (fx>= (nw/wasmv2ticket-bridge-id tkt1) (nw/WASM-V2-BRIDGE-BASE))
+                  "V2 bridge-id isolated from legacy handle space (>= 1,048,576)" ok))
+         ;; Wrong owner poll rejected ERR_STALE
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-poll-ticket t1 "auth-1" 1 "tab-0" 2 100) "ERR_STALE")
+                  "V2 wrong auth_slot cannot poll owner-qualified receipt" ok))
+         ;; Exit 3 CloseTimedOut -> TIMED-OUT (non-consuming: ack & no-handle-final refused ERR_STATE)
+         (t2 (match (nw/os-net-wasm-v2-close-retire t1 "auth-0" 1 "tab-0" 2 100 (nw/WASM-V2-EXIT-CLOSE) t)
+               ((res/Ok s) s) ((res/Err _) (error "close timed out"))))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-ack-ticket t2 "auth-0" 1 "tab-0" 2 100) "ERR_STATE")
+                  "V2 CloseTimedOut is non-consuming (ack returns ERR_STATE)" ok))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-record-no-handle-final t2 "auth-0" 1 "tab-0" 2 100 (nw/WASM-V2-EXIT-ADMISSION-FAIL)) "ERR_STATE")
+                  "V2 record-no-handle-final rejects existing TIMED-OUT ticket (ERR_STATE)" ok))
+         ;; Settle to RETIRED -> no-handle-final refused, one-use ack succeeds, second ack returns ERR_STALE
+         (t3 (match (nw/os-net-wasm-v2-close-retire t2 "auth-0" 1 "tab-0" 2 100 (nw/WASM-V2-EXIT-CLOSE-RETIRE) nil)
+               ((res/Ok s) s) ((res/Err _) (error "close settle"))))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-record-no-handle-final t3 "auth-0" 1 "tab-0" 2 100 (nw/WASM-V2-EXIT-PRE-BIND-CANCEL)) "ERR_STATE")
+                  "V2 record-no-handle-final rejects existing RETIRED ticket (ERR_STATE)" ok))
+         (t4 (match (nw/os-net-wasm-v2-ack-ticket t3 "auth-0" 1 "tab-0" 2 100)
+               ((res/Ok s) s) ((res/Err _) (error "ack 1"))))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-ack-ticket t4 "auth-0" 1 "tab-0" 2 100) "ERR_STALE")
+                  "V2 retired receipt consumed exactly once" ok))
+         ;; Replay protection (Opus M4): re-admitting ack'd dispatch_id 100 rejected ERR_EXIST!
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit t4 "auth-0" 1 "tab-0" 2 "100" "72057594037927935"
+                             "https://tab.example" "https://api.example/replay" "GET" nil) "ERR_EXIST")
+                  "V2 monotonic dispatch_id HWM blocks replay after ack (ERR_EXIST)" ok))
+         ;; Host-authenticated tab binding (Opus H4/N1) & atomic ACTIVE->RETIRED delivery (Opus H1)
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-register-tab t4 "auth-0" 1 "tab-0" 2 "https://evil.example" "999")
+                           "ERR_EXIST")
+                  "V2 register-tab refuses rebind at equal tab-gen (ERR_EXIST)" ok))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-register-tab t4 "auth-0" 1 "tab-0" 1 "https://evil.example" "999")
+                           "ERR_STALE")
+                  "V2 register-tab refuses rebind at lower tab-gen (ERR_STALE)" ok))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit t4 "auth-0" 1 "tab-0" 2 "105" "72057594037927935"
+                             "https://host.example" "https://api.example/spoof" "GET" nil) "ERR_RIGHTS")
+                  "V2 rejects spoofed tab_origin != host-authenticated binding (ERR_RIGHTS)" ok))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit t4 "auth-0" 1 "tab-0" 2 "105" "999"
+                             "https://tab.example" "https://api.example/badnav" "GET" nil) "ERR_STALE")
+                  "V2 rejects mismatched nav_token limbs against host-authenticated binding (ERR_STALE)" ok))
+         (ad-del (match (nw/os-net-wasm-v2-admit t4 "auth-0" 1 "tab-0" 2 "105" "72057594037927935"
+                          "https://tab.example" "https://api.example/del" "GET" nil)
+                   ((res/Ok p) p) ((res/Err _) (error "admit del"))))
+         (t-del1 (match (nw/os-net-wasm-v2-deliver-gen-prov (car ad-del) "auth-0" 1 "tab-0" 2 105 200 t "https://tab.example"
+                          (lambda ((_t nw/WasmV2Ticket)) -> (res/Result bool str) (res/Ok t)))
+                   ((res/Ok s) s) ((res/Err _) (error "deliver 1"))))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-deliver-gen-prov t-del1 "auth-0" 1 "tab-0" 2 105 200 t "https://tab.example"
+                             (lambda ((_t nw/WasmV2Ticket)) -> (res/Result bool str) (res/Ok t))) "ERR_STATE")
+                  "V2 deliver-gen-prov moves ACTIVE->RETIRED atomically; second delivery fails ERR_STATE" ok))
+         ;; Strictly increasing tab-gen (2 -> 3) succeeds, tears down gen-2 receipts, and clears gen-2 did-hwm
+         (t-g3 (match (nw/os-net-wasm-v2-register-tab t-del1 "auth-0" 1 "tab-0" 3 "https://tab.example" "777")
+                 ((res/Ok s) s) ((res/Err _) (error "reg tab g3"))))
+         (ok (chk (and (err-eq? (nw/os-net-wasm-v2-poll-ticket t-g3 "auth-0" 1 "tab-0" 2 105) "ERR_STALE")
+                       (not (has (nw/wasmv2table-did-hwm t-g3) "auth-0#tab-0#2"))
+                       (res/ok-p (nw/os-net-wasm-v2-admit t-g3 "auth-0" 1 "tab-0" 3 "1" "777"
+                                                          "https://tab.example" "https://api.example/g3" "GET" nil)))
+                  "V2 register-tab with strictly increasing tab-gen tears down old receipts & clears old did-hwm" ok))
+         ;; Exits 1 & 2 (NoHandleFinal) + generation teardown
+         (t5 (match (nw/os-net-wasm-v2-record-no-handle-final t4 "auth-0" 1 "tab-0" 2 101 (nw/WASM-V2-EXIT-ADMISSION-FAIL))
+               ((res/Ok s) s) ((res/Err _) (error "exit 1"))))
+         (t6 (match (nw/os-net-wasm-v2-record-no-handle-final t5 "auth-0" 1 "tab-0" 2 102 (nw/WASM-V2-EXIT-PRE-BIND-CANCEL))
+               ((res/Ok s) s) ((res/Err _) (error "exit 2"))))
+         (t7 (nw/os-net-wasm-v2-teardown-gen t6 "tab-0" 2))
+         (ok (chk (and (err-eq? (nw/os-net-wasm-v2-poll-ticket t7 "auth-0" 1 "tab-0" 2 101) "ERR_STALE")
+                       (err-eq? (nw/os-net-wasm-v2-poll-ticket t7 "auth-0" 1 "tab-0" 2 102) "ERR_STALE"))
+                  "V2 generation teardown reclaims all (tab_slot, tab_gen) receipts" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. BT1..BT8 Wrapper-to-Root Refinement & Mutant-Kills
+;; ---------------------------------------------------------------------------
+
+;; Verify live wrapper-to-root refinement and omitted-cut / cached-argument / upper-domain mutant-kills.
+(def- test-bt1-bt8-refinement-and-mutants () -> bool !io
+  (let* (;; Wrapper-to-root refinement: parse-nav-token-limbs -> browser-tab-nav-token-limbs-ok (BT5)
+         (w-ok (nt/parse-nav-token-limbs "72057594037927935"))
+         (w-ovf (nt/parse-nav-token-limbs "72057594037927936"))
+         (w-zero (nt/parse-nav-token-limbs "0"))
+         (ok (chk (and (tacc/browser-tab-nav-token-limbs-ok (car w-ok) (cdr w-ok) 268435455 268435455)
+                       (not (tacc/browser-tab-nav-token-limbs-ok (car w-ovf) (cdr w-ovf) 0 0))
+                       (not (tacc/browser-tab-nav-token-limbs-ok (car w-zero) (cdr w-zero) 0 0)))
+                  "BT5 wrapper-to-root refinement: parse-nav-token-limbs matches scalar root" t))
+         ;; Upper-domain 56-bit mutant-kill: limb == 2^28 MUST be rejected
+         (ok (chk (and (not (tacc/browser-tab-nav-token-limbs-ok 268435456 0 268435456 0))
+                       (not (tacc/browser-tab-nav-token-limbs-ok 0 268435456 0 268435456)))
+                  "BT5 upper-domain mutant-kill: 2^28 limb rejected" ok))
+         ;; Omitted-publication-check mutant-kill (BT8): omitting any of live_gen/owner/active/prov/budget fails
+         (ok (chk (and (tacc/browser-tab-publish-cut-ok 1 1 1 1 128 128)
+                       (not (tacc/browser-tab-publish-cut-ok 0 1 1 1 1 128))
+                       (not (tacc/browser-tab-publish-cut-ok 1 0 1 1 1 128))
+                       (not (tacc/browser-tab-publish-cut-ok 1 1 0 1 1 128))
+                       (not (tacc/browser-tab-publish-cut-ok 1 1 1 0 1 128))
+                       (not (tacc/browser-tab-publish-cut-ok 1 1 1 1 129 128)))
+                  "BT8 omitted-publication-check mutant-kill: every guard bit & 128-frame cap enforced" ok))
+         ;; Cached/hard-coded argument-substitute mutant-kill 1 (BT7): egress_cap_ok = 0 vs hard-coded 1
+         (real-bt7 (tacc/browser-tab-ipc-prov-ok 1 (svc/SINK-IPC-LOCAL) 0 0))
+         (mut-bt7 (tacc/browser-tab-ipc-prov-ok 1 (svc/SINK-IPC-LOCAL) 1 0))
+         (ok (chk (and (not real-bt7) mut-bt7
+                       (not (tacc/browser-tab-ipc-prov-ok 1 1 1 0))
+                       (not (tacc/browser-tab-ipc-prov-ok 1 4 1 -1)))
+                  "BT7 cached egress_cap_ok=1 mutant killed & legacy sink=1 / hwm=-1 rejected" ok))
+         ;; Cached/hard-coded argument-substitute mutant-kill 2 (BT4): target_eq_host = 0 vs hard-coded 1
+         (real-bt4 (tacc/browser-tab-nopreflight-ok 0 4 1 16 16))
+         (mut-bt4 (tacc/browser-tab-nopreflight-ok 1 4 1 16 16))
+         (real-bt4-agg (tacc/browser-tab-nopreflight-ok 0 1 1 128 1025))
+         (ok (chk (and (not real-bt4) mut-bt4 (not real-bt4-agg)
+                       (not (tacc/browser-tab-nopreflight-ok 0 1 1 129 129)))
+                  "BT4 cached target_eq_host=1 mutant killed & 129 B / 1,025 B rejected" ok))
+         ;; BT1 default-deny host_origin + BT2 302 vs 304 + BT3 taint monotonicity + BT6 CloseTimedOut
+         (ok (chk (and (not (tacc/browser-tab-admit-ok 1 1 1 0 2 1 511 0 0))
+                       (tacc/browser-tab-admit-ok 1 1 1 1 2 1 511 0 0)
+                       (fx= (tacc/browser-tab-status-3xx-class 302) 1)
+                       (fx= (tacc/browser-tab-status-3xx-class 304) 2)
+                       (not (tacc/browser-tab-cors-read-ok 302 0 1 1 1 0 0 1))
+                       (not (tacc/browser-tab-cors-read-ok 304 0 1 1 1 0 0 1))
+                       (not (tacc/browser-tab-redirect-taint-ok 1 0 0))
+                       (tacc/browser-tab-redirect-taint-ok 1 0 1)
+                       (not (tacc/browser-tab-ticket-custody-ok 1 1 1 1 42 4 1 3))
+                       (tacc/browser-tab-ticket-custody-ok 1 1 1 1 42 4 1 2))
+                  "BT1/BT2/BT3/BT6 scalar roots verified" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 4. Live T3-Wasm-browser-v2 Root & Node web_net_bridge.mjs V2 Verification
+;; ---------------------------------------------------------------------------
+
+;; Execute examples/alien_os/net_wasm_browser_v2.aln and invoke web_net_bridge.mjs V2 via node (if present).
+(def- test-root-and-node-bridge () -> bool (!io !fs-ro !exec)
+  (let* ((r-root (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib"
+                                               "examples/alien_os/net_wasm_browser_v2.aln") ""))
+         (ok (chk (fx= (at r-root 0) 0)
+                  (cat "net_wasm_browser_v2.aln exited " (str (at r-root 0)) ": " (at r-root 2)) t))
+         (node-path (sh/which "node")))
+    (if (null node-path)
+      (progn
+        (print "[SKIP] os_net_wasm_tab_v2 node bridge check: node not found")
+        ok)
+      (let* ((js (cat "import { checkV2NoPreflight, checkV2ResponseAcaoAnd3xx, createV2TabFetchBridge } "
+                      "from './examples/alien_os/web_net_bridge.mjs';\n"
+                      "const assert = (c, m) => { if (!c) { console.error('FAIL:', m); process.exit(1); } };\n"
+                      "assert(checkV2NoPreflight('GET', [['Accept', 'a'.repeat(128)]]).ok, '128B ok');\n"
+                      "assert(!checkV2NoPreflight('GET', [['Accept', 'a'.repeat(129)]]).ok, '129B fail');\n"
+                      "assert(!checkV2NoPreflight('PUT', []).ok, 'PUT fail');\n"
+                      "assert(!checkV2NoPreflight('DELETE', []).ok, 'DELETE fail');\n"
+                      "assert(checkV2ResponseAcaoAnd3xx(302, 'basic', 'https://t.test', 'https://h.test', '*').code === 'fetch_rejected', '302');\n"
+                      "assert(checkV2ResponseAcaoAnd3xx(304, 'basic', 'https://t.test', 'https://h.test', '*').code === 'ERR_PROTO', '304');\n"
+                      "assert(checkV2ResponseAcaoAnd3xx(200, 'basic', 'https://t.test', 'https://h.test', null).code === 'ERR_PERM', 'unexposed ACAO');\n"
+                      "assert(checkV2ResponseAcaoAnd3xx(200, 'basic', 'https://t.test', 'https://h.test', 'https://t.test').ok, 'exposed ACAO');\n"
+                      "let delivered = 0; let fetchCalls = 0; let seenReq = null; let allowAdmit = true;\n"
+                      "const mkBody = (bytes) => new ReadableStream({ type: 'bytes', start(c) { c.enqueue(new Uint8Array(bytes)); c.close(); } });\n"
+                      "const mockFetch = async (req) => { fetchCalls++; seenReq = req; return { status: 200, type: 'cors', headers: new Map([['access-control-allow-origin', 'https://t.test']]), body: mkBody([79, 75, 255, 0]) }; };\n"
+                      "const br = createV2TabFetchBridge({ authSlot: 'a0', authGen: 1, tabSlot: 't0', tabGen: 2, navTokenStr: '42', hostOrigin: 'https://h.test', tabOrigin: 'https://t.test', allowHostOrigin: false }, (ev) => { delivered++; return { ok: true, ev }; }, { wasmAdmitFn: () => allowAdmit ? { ok: true } : { ok: false, code: 'ERR_STALE' } });\n"
+                      "const rHost = await br.executeV2Ticket({ dispatchId: 1, url: 'https://h.test/x', method: 'GET', headers: [] }, mockFetch);\n"
+                      "assert(!rHost.ok && rHost.code === 'ERR_PERM' && fetchCalls === 0, 'default-deny hostOrigin');\n"
+                      "const rDup = await br.executeV2Ticket({ dispatchId: 1, url: 'https://api.test/dup', method: 'GET', headers: [['Accept', 'a'.repeat(100)], ['Accept', 'b'.repeat(100)]] }, mockFetch);\n"
+                      "assert(!rDup.ok && rDup.code === 'ERR_ARG' && fetchCalls === 0, 'normalized duplicate Accept > 128B rejected (F8)');\n"
+                      "allowAdmit = false;\n"
+                      "const rNoAdmit = await br.executeV2Ticket({ dispatchId: 2, url: 'https://api.test/noadmit', method: 'GET', headers: [] }, mockFetch);\n"
+                      "assert(!rNoAdmit.ok && rNoAdmit.code === 'ERR_STALE' && fetchCalls === 0, 'pre-fetch Wasm admit blocks fetchImpl (H2)');\n"
+                      "allowAdmit = true;\n"
+                      "const rSw = await br.executeV2Ticket({ dispatchId: 2, url: 'https://api.test/sw', method: 'GET', headers: [] }, mockFetch, { serviceWorker: { controller: {} } });\n"
+                      "assert(!rSw.ok && rSw.code === 'ERR_STATE' && fetchCalls === 0, 'active ServiceWorker rejected before fetch (F2)');\n"
+                      "const rBig = await br.executeV2Ticket({ dispatchId: 3, url: 'https://api.test/big', method: 'GET', headers: [], maxRespBytes: 2 }, mockFetch);\n"
+                      "assert(!rBig.ok && rBig.code === 'ERR_LIMIT' && delivered === 0, 'BYOB maxRespBytes overflow rejected (F2/M5)');\n"
+                      "const rOk = await br.executeV2Ticket({ dispatchId: 4, url: 'https://api.test/ok', method: 'GET', headers: [['Accept', 'text/plain']], maxRespBytes: 16 }, mockFetch);\n"
+                      "assert(rOk.ok && delivered === 1 && rOk.bodyBytes instanceof Uint8Array && rOk.bodyBytes.length === 4 && rOk.bodyBytes[2] === 255 && seenReq.credentials === 'omit' && seenReq.redirect === 'error' && seenReq.referrerPolicy === 'no-referrer' && seenReq.mode === 'cors' && seenReq.cache === 'no-store' && seenReq.keepalive === false, 'bridge locks redirect:error + raw BYOB bytes + single commit');\n"
+                      "const brSame = createV2TabFetchBridge({ authSlot: 'a0', authGen: 1, tabSlot: 't0', tabGen: 2, navTokenStr: '42', hostOrigin: 'https://h.test', tabOrigin: 'https://h.test', allowHostOrigin: true }, () => ({ ok: true }), { wasmAdmitFn: () => ({ ok: true }) });\n"
+                      "const rRestr = await brSame.executeV2Ticket({ dispatchId: 5, url: 'https://h.test/a', method: 'GET', headers: [['Authorization', 'Bearer x']] }, mockFetch);\n"
+                      "assert(!rRestr.ok && rRestr.code === 'ERR_RIGHTS', 'same-host restricted header rejected unconditionally (F8)');\n"
+                      "console.log('NODE_V2_BRIDGE_OK');\n"))
+             (r-node (sh/exec-timeout 30 nil (list node-path "--input-type=module" "-e" js) "")))
+        (chk (fx= (at r-node 0) 0)
+             (cat "node web_net_bridge.mjs V2 test failed: " (at r-node 2) (at r-node 1)) ok)))))
+
+;; Entry point for Wave anet-v3-4 Kernel IPC Prov + T3-Wasm V2 TabFetchTicket test suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((ok t)
+         (ok (and (test-kernel-ipc-move-prov) ok))
+         (ok (and (test-wasm-v2-tab-fetch) ok))
+         (ok (and (test-bt1-bt8-refinement-and-mutants) ok))
+         (ok (and (test-root-and-node-bridge) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_wasm_tab_v2_test: Kernel IPC prov, T3-Wasm V2, BT1..BT8 refinement/mutants & Node bridge verified") 0)
+      1)))
