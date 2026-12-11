@@ -115,18 +115,28 @@
          (mrg20k (build-merge-lines 20000 nil))
          (tm0 (sys-time-ns))
          (mrg-ok (res/ok-p (y/yaml-parse-opts mrg20k o-dup)))
-         (tm-ms (fx/ (fx- (sys-time-ns) tm0) 1000000)))
+         (tm-ms (fx/ (fx- (sys-time-ns) tm0) 1000000))
+         ;; Nested {<<: {}, a: ...} wrapping a 32k-node alias DAG must not re-walk yval-metrics per outer map.
+         (dag13 (cat "a0: &a0 [1,1]\na1: &a1 [*a0,*a0]\na2: &a2 [*a1,*a1]\na3: &a3 [*a2,*a2]\n"
+                     "a4: &a4 [*a3,*a3]\na5: &a5 [*a4,*a4]\na6: &a6 [*a5,*a5]\na7: &a7 [*a6,*a6]\n"
+                     "a8: &a8 [*a7,*a7]\na9: &a9 [*a8,*a8]\na10: &a10 [*a9,*a9]\na11: &a11 [*a10,*a10]\n"
+                     "a12: &a12 [*a11,*a11]\na13: &a13 [*a12,*a12]\n"
+                     "root: " (repeat-str "{<<: {}, a: " 110) "*a13" (repeat-str "}" 110) "\n"))
+         (o-max (y/yamlopts-with-max-depth (y/yamlopts-with-max-expanded-nodes o-def 200000) 128))
+         (tmm0 (sys-time-ns))
+         (mm-ok (res/ok-p (y/yaml-parse-opts dag13 o-max)))
+         (tmm-ms (fx/ (fx- (sys-time-ns) tmm0) 1000000)))
     (cond
       ((or (fx< t1 0) (fx< t2 0) (fx< t3 0) (fx< t4 0) (fx< t5 0))
        "FAIL: bomb was not rejected")
       ((or (fx>= t1 2000) (fx>= t2 2000) (fx>= t3 1000) (fx>= t4 2000) (fx>= t5 2000))
        (cat "FAIL: rejection took bin26=" (str t1) " dec10=" (str t2)
             " str_amp=" (str t3) " depth_alias=" (str t4) " nest200=" (str t5) " us"))
-      ((or (not em-ok) (not dup-ok) (not mrg-ok))
+      ((or (not em-ok) (not dup-ok) (not mrg-ok) (not mm-ok))
        "FAIL: linear workload failed")
-      ((or (fx>= te-ms 500) (fx>= td-ms 500) (fx>= tm-ms 500))
+      ((or (fx>= te-ms 500) (fx>= td-ms 500) (fx>= tm-ms 500) (fx>= tmm-ms 50))
        (cat "FAIL: linear workload too slow emit50k=" (str te-ms) "ms dup20k=" (str td-ms)
-            "ms mrg20k=" (str tm-ms) "ms (limit 500ms)"))
+            "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms) "ms"))
       (t (cat "YAML_BOMB_OK bin26=" (str t1) "us dec10=" (str t2) "us str_amp=" (str t3)
               "us depth_alias=" (str t4) "us nest200=" (str t5) "us emit50k=" (str te-ms)
-              "ms dup20k=" (str td-ms) "ms mrg20k=" (str tm-ms) "ms")))))
+              "ms dup20k=" (str td-ms) "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms) "ms")))))

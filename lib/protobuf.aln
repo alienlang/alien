@@ -190,47 +190,6 @@
   (def- (pb-cast a b) ((x a)) -> b
     (let ((y (if (eq 0 1) 0 x))) y))
 
-  ;; Fast 1..5 byte unsigned 32-bit varint append using inline word pushes (zero recursion).
-  (def- put-v32 ((sb !strbuf) (v i64)) -> !strbuf
-    (cond
-      ((fx< v 128) (strbuf-push-byte! sb v))
-      ((fx< v 16384) (strbuf-push-u16! sb (fxor 128 (fxor (fxand v 127) (fxshl (fxshr v 7) 8)))))
-      ((fx< v 2097152)
-       (strbuf-push-byte! (strbuf-push-u16! sb (fxor 32896 (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))))
-                          (fxshr v 14)))
-      ((fx< v 268435456)
-       (strbuf-push-u32! sb (fxor 8421504 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
-                                                (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxshr v 21) 24))))))
-      (t (strbuf-push-byte!
-           (strbuf-push-u32! sb (fxor 2155905152 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
-                                                       (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxand (fxshr v 21) 127) 24)))))
-           (fxshr v 28)))))
-
-  ;; Fast 1..10 byte unsigned 64-bit (hi32, lo32) varint append using word pushes.
-  (def- put-v64 ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
-    (if (fx= hi 0)
-      (put-v32 sb lo)
-      (let* ((w0 (fxor 2155905152 (fxor (fxor (fxand lo 127) (fxshl (fxand (fxshr lo 7) 127) 8))
-                                        (fxor (fxshl (fxand (fxshr lo 14) 127) 16) (fxshl (fxand (fxshr lo 21) 127) 24)))))
-             (rem (fxor (fxshr lo 28) (fxshl hi 4)))
-             ((s1 !strbuf) (strbuf-push-u32! sb w0)))
-        (if (fx< rem 268435456)
-          (put-v32 s1 rem)
-          (let* ((w1 (fxor 2155905152 (fxor (fxor (fxand rem 127) (fxshl (fxand (fxshr rem 7) 127) 8))
-                                            (fxor (fxshl (fxand (fxshr rem 14) 127) 16) (fxshl (fxand (fxshr rem 21) 127) 24)))))
-                 (r2 (fxshr rem 28))
-                 ((s2 !strbuf) (strbuf-push-u32! s1 w1)))
-            (if (fx< r2 128) (strbuf-push-byte! s2 r2)
-              (strbuf-push-u16! s2 (fxor 128 (fxor (fxand r2 127) (fxshl (fxshr r2 7) 8))))))))))
-
-  ;; Appends field tag (num << 3 | wt) via fast word-packed varint.
-  (def- put-tag-fast ((sb !strbuf) (num i64) (wt i64)) -> !strbuf
-    (put-v32 sb (fxor (fxshl num 3) wt)))
-
-  ;; Appends varint byte length followed by string x without copying the builder.
-  (def- put-len-fast ((sb !strbuf) (x str)) -> !strbuf
-    (let (((r !strbuf) (put-v32 sb (len x)))) (strbuf-push-str! r x)))
-
   ;; Varint length of a 64-bit value (1..10).
   (def pb-varint-size ((v PbU64)) -> i64
     (vsize64 (pbu64-hi v) (pbu64-lo v)))
@@ -1773,25 +1732,23 @@
   ;; Prints the fields of m (ascending numbers, sorted map keys) and then its unknown records, one per line.
   (def- tx-msg ((cx TxCx) (md PbMsgDef) (m PbMsg) (ind str) (depth i64) (sb !strbuf)) -> !strbuf
     (if (fx> depth (txcx-maxd cx))
-      (tx-fail (code-msg -6))
-      (tx-unknown cx (reverse (pbmsg-unknown m)) ind (tx-fields cx md m (slots-keys (pbmsg-slots m)) ind depth sb))))
+      (tx-fail-code sb 2)
+      (let (((s1 !strbuf) (tx-fields cx md m (slots-keys (pbmsg-slots m)) ind depth sb)))
+        (if (fx= (strbuf-len s1) 1) s1 (tx-unknown cx (reverse (pbmsg-unknown m)) ind s1)))))
 
   ;; Field loop of the text printer.
   (def- tx-fields ((cx TxCx) (md PbMsgDef) (m PbMsg) (nums (list i64)) (ind str) (depth i64) (sb !strbuf)) -> !strbuf
-    (if (null nums)
-      sb
-      (let ((fd (field-at md (car nums)))
-            (sl (slot-of m (car nums))))
-        (if (or (null fd) (null sl))
-          (tx-fields cx md m (cdr nums) ind depth sb)
-          (tx-fields cx md m (cdr nums) ind depth (tx-field cx md fd sl ind depth sb))))))
+    (if (null nums) sb
+      (let ((fd (field-at md (car nums))) (sl (slot-of m (car nums))))
+        (if (or (null fd) (null sl)) (tx-fields cx md m (cdr nums) ind depth sb)
+          (let (((s1 !strbuf) (tx-field cx md fd sl ind depth sb)))
+            (if (fx= (strbuf-len s1) 1) s1 (tx-fields cx md m (cdr nums) ind depth s1)))))))
 
   ;; Prints one field: one line per scalar or element, a block per message, a key/value block per map entry.
   (def- tx-field ((cx TxCx) (md PbMsgDef) (fd PbFieldDef) (sl PbSlot) (ind str) (depth i64) (sb !strbuf)) -> !strbuf
-    (let ((lab (pbfielddef-label fd))
-          (v (pbslot-val sl)))
+    (let ((lab (pbfielddef-label fd)) (v (pbslot-val sl)))
       (cond
-        ((not (fits? fd v)) (tx-fail (bad-val md fd)))
+        ((not (fits? fd v)) (tx-fail-code sb 3))
         ((null v) (tx-items cx fd (reverse (pbslot-items sl)) ind depth sb))
         ((fx= lab 3) (tx-entries cx fd (entry-order t (mapdata-of v)) ind depth sb))
         ((and (fx= lab 0) (default-val? v)) sb)
@@ -1799,17 +1756,19 @@
 
   ;; Prints the elements xs of a repeated field in order.
   (def- tx-items ((cx TxCx) (fd PbFieldDef) (xs (list PbVal)) (ind str) (depth i64) (sb !strbuf)) -> !strbuf
-    (if (null xs)
-      sb
-      (tx-items cx fd (cdr xs) ind depth (tx-value cx fd (pbfielddef-name fd) (car xs) ind depth sb))))
+    (if (null xs) sb
+      (let (((s1 !strbuf) (tx-value cx fd (pbfielddef-name fd) (car xs) ind depth sb)))
+        (if (fx= (strbuf-len s1) 1) s1 (tx-items cx fd (cdr xs) ind depth s1)))))
 
   ;; Prints `label: value` or a `label { ... }` block for one value of field fd.
   (def- tx-value ((cx TxCx) (fd PbFieldDef) (label str) (v PbVal) (ind str) (depth i64) (sb !strbuf)) -> !strbuf
     (match v
       ((PbMsgV m) (let ((smd (find-msg (txcx-schema cx) (pbmsg-type m))))
-                    (if (null smd)
-                      (tx-fail (cat "protobuf: unknown message type " (clip (pbmsg-type m))))
-                      (tx-close (txcx-cap cx) (tx-msg cx smd m (cat ind "  ") (fx+ depth 1) (tx-open (txcx-cap cx) sb ind label)) ind))))
+                    (if (null smd) (tx-fail-code sb 3)
+                      (let (((s1 !strbuf) (tx-open (txcx-cap cx) sb ind label)))
+                        (if (fx= (strbuf-len s1) 1) s1
+                          (let (((s2 !strbuf) (tx-msg cx smd m (cat ind "  ") (fx+ depth 1) s1)))
+                            (if (fx= (strbuf-len s2) 1) s2 (tx-close (txcx-cap cx) s2 ind))))))))
       ((PbStr x) (tx-quoted (txcx-cap cx) sb ind label x))
       ((PbBytes x) (tx-quoted (txcx-cap cx) sb ind label x))
       (_ (tx-line (txcx-cap cx) sb ind label (scalar-text (txcx-schema cx) (pbfielddef-kind fd) (pbfielddef-type-name fd) v)))))
@@ -1822,28 +1781,54 @@
 
   ;; Prints map entries in sorted key order as key/value blocks.
   (def- tx-entries ((cx TxCx) (fd PbFieldDef) (es (list PbEntry)) (ind str) (depth i64) (sb !strbuf)) -> !strbuf
-    (if (null es)
-      sb
-      (let* ((e (car es))
-             (ind2 (cat ind "  "))
-             ((s1 !strbuf) (tx-key cx fd (pbentry-key e) ind2 (tx-open (txcx-cap cx) sb ind (pbfielddef-name fd))))
-             ((s2 !strbuf) (if (fx> (fx+ depth 1) (txcx-maxd cx))
-                             (tx-fail (code-msg -6))
-                             (tx-value cx fd "value" (pbentry-val e) ind2 (fx+ depth 1) s1))))
-        (tx-entries cx fd (cdr es) ind depth (tx-close (txcx-cap cx) s2 ind)))))
+    (if (null es) sb
+      (let* ((e (car es)) (ind2 (cat ind "  "))
+             ((s0 !strbuf) (tx-open (txcx-cap cx) sb ind (pbfielddef-name fd)))
+             ((s1 !strbuf) (if (fx= (strbuf-len s0) 1) s0 (tx-key cx fd (pbentry-key e) ind2 s0)))
+             ((s2 !strbuf) (cond ((fx= (strbuf-len s1) 1) s1)
+                                 ((fx> (fx+ depth 1) (txcx-maxd cx)) (tx-fail-code s1 2))
+                                 (t (tx-value cx fd "value" (pbentry-val e) ind2 (fx+ depth 1) s1)))))
+        (if (fx= (strbuf-len s2) 1) s2
+          (let (((s3 !strbuf) (tx-close (txcx-cap cx) s2 ind)))
+            (if (fx= (strbuf-len s3) 1) s3 (tx-entries cx fd (cdr es) ind depth s3)))))))
 
   ;; Prints the unknown records us in order as `number: value` (varint decimal, fixed hex, length-delimited quoted).
   (def- tx-unknown ((cx TxCx) (us (list PbField)) (ind str) (sb !strbuf)) -> !strbuf
-    (if (null us)
-      sb
-      (let* ((f (car us))
-             (label (str (pbfield-num f))))
-        (tx-unknown cx (cdr us) ind
-                    (match (pbfield-wire f)
-                      ((WLen b) (tx-quoted (txcx-cap cx) sb ind label b))
-                      ((WVarint u) (tx-line (txcx-cap cx) sb ind label (pb-u64-to-udec u)))
-                      ((WFixed64 u) (tx-line (txcx-cap cx) sb ind label (cat "0x" (hex-pad (pbu64-hi u) 8 "") (hex-pad (pbu64-lo u) 8 ""))))
-                      ((WFixed32 w) (tx-line (txcx-cap cx) sb ind label (cat "0x" (hex-pad w 8 "")))))))))
+    (if (null us) sb
+      (let* ((f (car us)) (label (str (pbfield-num f)))
+             ((s1 !strbuf) (match (pbfield-wire f)
+                             ((WLen b) (tx-quoted (txcx-cap cx) sb ind label b))
+                             ((WVarint u) (tx-line (txcx-cap cx) sb ind label (pb-u64-to-udec u)))
+                             ((WFixed64 u) (tx-line (txcx-cap cx) sb ind label (cat "0x" (hex-pad (pbu64-hi u) 8 "") (hex-pad (pbu64-lo u) 8 ""))))
+                             ((WFixed32 w) (tx-line (txcx-cap cx) sb ind label (cat "0x" (hex-pad w 8 "")))))))
+        (if (fx= (strbuf-len s1) 1) s1 (tx-unknown cx (cdr us) ind s1)))))
+
+  ;; Cold semantic error diagnoser for pb-to-text when code 3 (field shape mismatch or unknown submessage type) fires.
+  (def- tx-sem-val ((cx TxCx) (v PbVal) (depth i64)) -> str
+    (match v
+      ((PbMsgV m) (let ((smd (find-msg (txcx-schema cx) (pbmsg-type m))))
+                    (if (null smd) (cat "protobuf: unknown message type " (clip (pbmsg-type m)))
+                      (tx-sem-msg cx smd m (slots-keys (pbmsg-slots m)) (fx+ depth 1)))))
+      (_ "")))
+
+  ;; Walks list or map values on the cold semantic-error path, returning the first diagnostic or "".
+  (def- tx-sem-seq ((cx TxCx) (xs (list PbVal)) (es (list PbEntry)) (depth i64)) -> str
+    (cond
+      ((pairp xs) (let ((e (tx-sem-val cx (car xs) depth))) (if (fx> (len e) 0) e (tx-sem-seq cx (cdr xs) nil depth))))
+      ((pairp es) (let ((e (tx-sem-val cx (pbentry-val (car es)) (fx+ depth 1)))) (if (fx> (len e) 0) e (tx-sem-seq cx nil (cdr es) depth))))
+      (t "")))
+
+  ;; Walks fields of m on the cold semantic-error path, matching tx-msg traversal order.
+  (def- tx-sem-msg ((cx TxCx) (md PbMsgDef) (m PbMsg) (nums (list i64)) (depth i64)) -> str
+    (if (or (null nums) (fx> depth (txcx-maxd cx))) ""
+      (let ((fd (field-at md (car nums))) (sl (slot-of m (car nums))))
+        (if (or (null fd) (null sl)) (tx-sem-msg cx md m (cdr nums) depth)
+          (let* ((v (pbslot-val sl))
+                 (err (cond ((not (fits? fd v)) (bad-val md fd))
+                            ((null v) (tx-sem-seq cx (reverse (pbslot-items sl)) nil depth))
+                            ((fx= (pbfielddef-label fd) 3) (tx-sem-seq cx nil (entry-order t (mapdata-of v)) depth))
+                            (t (tx-sem-val cx v depth)))))
+            (if (fx> (len err) 0) err (tx-sem-msg cx md m (cdr nums) depth)))))))
 
   ;; Text format of msg under opts (max-bytes caps the output, max-depth the nesting), written into one growing buffer;
   ;; a message whose binary size passes 4 x max-bytes fails at once (its text is always longer than binary size / 3.2).
@@ -1853,7 +1838,13 @@
       (cond
         ((null md) (perr (cat "unknown message type " (clip (pbmsg-type msg)))))
         ((fx> (msg-size msg) (fx* 4 (pbopts-lim-bytes o))) (perr "text output exceeds max-bytes"))
-        (t (catch-return (res/Ok (strbuf-to-str (tx-msg cx md msg "" 0 (strbuf-new 256)))))))))
+        (t (let ((out (strbuf-to-str (tx-msg cx md msg "" 0 (strbuf-new 256)))))
+             (if (fx= (len out) 1)
+               (case (byte out 0)
+                 (1 (res/Err "protobuf: text output exceeds max-bytes"))
+                 (2 (res/Err (code-msg -6)))
+                 (else (res/Err (tx-sem-msg cx md msg (slots-keys (pbmsg-slots msg)) 0))))
+               (res/Ok out)))))))
 
   ;; Protobuf text format of msg: fields by number, sorted map entries, unknown records last, 2-space indent.
   (def pb-to-text ((schema PbSchema) (msg PbMsg)) -> (res/Result str str)
