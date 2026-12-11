@@ -256,7 +256,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - **161** PTX modules (**1,380** kernel entries) audited at **0 B** stack and **0 B** spills across `ptxas 12.8`, `13.0`, and `nvJitLink`.
   - `deftile` auto-pads shared memory to eliminate 32-way bank conflicts ([`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln)).
   - Hopper `sm_90a` WGMMA+TMA persistent FA3 reaches **665.4 TF** BF16 and **750.5 TF** FP8.
-  - Blackwell `sm_103` native `tcgen05` FA4 + NVSwitch-5 `multimem` + cuBLASLt FP4 reaches **7,704 TF** MXFP4 and **3,155 tok/s** TP4 70B decode (**2.03x** PyTorch).
+  - Blackwell `sm_103` native `tcgen05` FA4 + NVSwitch-5 `multimem` + cuBLASLt FP4 reaches **7,908 TF** MXFP4 and **3,135 tok/s** TP4 70B decode (**2.02x** PyTorch).
 - **Zero-IPC FFI, static CUDA Graphs & full-duplex SHM DMA AllReduce:**
   - In-process `libalien_ml_rt.so` removes socket IPC; [`rt_dist_shm_dma.h`](../ext/ml/rt_dist_shm_dma.h) overlaps FSDP AllGather and ReduceScatter across 6 non-blocking PCIe streams with zero SM contention.
   - DDIO/P2P one-shot AllReduce (`<= 512 KB`) beats NCCL by **3.71x-8.59x**.
