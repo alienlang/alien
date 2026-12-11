@@ -721,7 +721,7 @@
                      1)
                    0))
             (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
-                       "verify-domains" "verify-os" "verify-os-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile")))
+                       "verify-domains" "verify-os" "verify-os-extract" "verify-alien-s-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile")))
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
@@ -901,6 +901,7 @@
       ((s/starts-with rel "bench/verify/mvc/") (tok-contains mk base))
       ((s/starts-with rel "bench/verify/web/") (tok-contains mk base))
       ((s/starts-with rel "bench/verify/privacy/") (or (tok-contains mk base) (tok-contains rv base)))
+      ((s/starts-with rel "bench/verify/alien_s/") (and (tok-contains mk "verify-alien-s-extract") (tok-contains rv rel)))
       ((s/starts-with rel "bench/verify/")
        (if (s/contains (sub rel 13 (len rel)) "/")
          (tok-contains mk rel)
