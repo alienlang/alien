@@ -978,6 +978,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - `os-net-url-parse`: **81.46 ns** p50 (`133.60 ns` p99).
     - `os-net-policy-validate` (`aosn1_demo_t2h`): **529.72 ns** p50 (`581.70 ns` p99).
     - `os-net-http1-resp-feed` (200 OK head + body): **893.27 ns** p50 (`950.36 ns` p99).
+    - Comparative AlienNet v3 suites ([`bench/os_net/results.json`](../bench/os_net/results.json), [Suite README](../bench/os_net/README.md)): userspace dual-stack TCP/IPv6 ring **1.87M seg/s** (`0.391 us` p50, **2,180.9 MiB/s** at 1,220 B; provenance loopback **2,175.2 MiB/s**); matched HTTP/1.1 12-header codec **168.0k ops/s** (`4.71 us` p50, **2.31x** faster than Go `net/http` `72.7k ops/s` / `11.29 us`); pure HTTP/2 **230.7k ops/s** (**3,604.8 MiB/s**) and HTTP/3 **48.1k ops/s** (`752.3 MiB/s`); matched 16 KiB TLS 1.3 record seal-only `1,457.0 MiB/s` (`9.52 us` p50; wrapper `0.060 us`; OpenSSL 3.5 BIO leads at `4,870.5 MiB/s` / `2.85 us`, optimization WIP); and `T3-Wasm` + JS bridge bundles **198.0-209.4 KiB** gzipped.
     - `net-broker-admit` (`S0..S1` request and name-gate admission): **1.66 us** p50 (`1.88 us` p99).
     - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `3,051.5 KiB` `.text` / `527.2 KiB` `.data+.bss` (including Alien runtime, broker, FS store, and demo).
     - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`.
@@ -1047,6 +1048,8 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-light.svg"><img src="assets/bench-aliennet-light.svg" alt="AlienNet Native -O2 Benchmarks" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-net-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-net-1-light.svg"><img src="assets/bench/os-net-1-light.svg" alt="AlienNet v3 Suites 1-3 Throughput" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-net-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-net-2-light.svg"><img src="assets/bench/os-net-2-light.svg" alt="AlienNet v3 Suite 4 Memory and Wasm Bundles" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-wireless-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-wireless-light.svg"><img src="assets/bench-aliennet-wireless-light.svg" alt="AlienOS Wireless v3 Native -O2 Benchmarks" width="390"></picture>
 </p>
 
