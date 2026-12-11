@@ -295,7 +295,7 @@
                  (at r-pipe 2))))
       (fx+ f0 f1))))
 
-;; Verify Deliverable 3c: alien-link --help, non-Linux -g rejection, truthful whole-program -g stats, and --bss-size.
+;; Verify Deliverable 3c: alien-link --help, Win64/Darwin -g parity + --acr rejection, truthful whole-program -g stats, and --bss-size.
 (def- test-alien-link-dbg-cli ((tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((f-mod (cat tmp "/mod_math.aln"))
          (f-main (cat tmp "/main.aln"))
@@ -304,15 +304,20 @@
          (o1 (cat tmp "/al_dbg1.elf"))
          (o2 (cat tmp "/al_dbg2.elf"))
          (o-bss (cat tmp "/al_dbg_bss.elf"))
+         (o-win (cat tmp "/al_dbg_win.lib"))
+         (o-mac (cat tmp "/al_dbg_mac.a"))
          (o-bad (cat tmp "/al_dbg_bad.obj")))
     (bytes-write-file (cat f-mod "\n" f-main "\n") man 384)
     (let* ((r-help (sys-exec (list "build/alien-link" "--help") ""))
-           (r-win (sys-exec (list "build/alien-link" "--manifest" man "--out" o-bad
+           (r-win (sys-exec (list "build/alien-link" "--manifest" man "--out" o-win
                                   "--compiler" "build/alien-compiler" "--cache-dir" cdir
                                   "--target" "x86_64-pc-windows-msvc" "-g") ""))
-           (r-mac (sys-exec (list "build/alien-link" "--manifest" man "--out" o-bad
+           (r-mac (sys-exec (list "build/alien-link" "--manifest" man "--out" o-mac
                                   "--compiler" "build/alien-compiler" "--cache-dir" cdir
                                   "--target" "aarch64-apple-darwin" "-g") ""))
+           (r-acr (sys-exec (list "build/alien-link" "--manifest" man "--out" o-bad
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                  "--target" "aarch64-apple-darwin" "--acr" "-g") ""))
            (r-cold (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o1
                                    "--compiler" "build/alien-compiler" "--cache-dir" cdir
                                    "-g" "--json") ""))
@@ -327,18 +332,18 @@
                                      "-g" "--bss-size" "65536") ""))
            (s-win (cat (cadr r-win) (nth 2 r-win)))
            (s-mac (cat (cadr r-mac) (nth 2 r-mac)))
+           (s-acr (cat (cadr r-acr) (nth 2 r-acr)))
            (sha1 (file-sha o1))
            (sha-bss (file-sha o-bss))
            (f0 (report (and (fx= (car r-help) 0)
                             (has-sub (cadr r-help) "-g")
                             (has-sub (cadr r-help) "--debug-prefix-map"))
                  "alien-link -g: --help documents -g and --debug-prefix-map" (cadr r-help)))
-           (f1 (report (and (not (fx= (car r-win) 0))
-                            (has-sub s-win "only supported on Linux ELF64")
-                            (not (fx= (car r-mac) 0))
-                            (has-sub s-mac "only supported on Linux ELF64"))
-                 "alien-link -g: rejects Win64 and Darwin targets with clear error"
-                 (cat s-win " | " s-mac)))
+           (f1 (report (and (fx= (car r-win) 0) (fx> (len (file-sha o-win)) 0)
+                            (fx= (car r-mac) 0) (fx> (len (file-sha o-mac)) 0)
+                            (not (fx= (car r-acr) 0)) (has-sub s-acr "--acr"))
+                 "alien-link -g: supports Win64 and Darwin targets and rejects non-Linux --acr -g"
+                 (cat s-win " | " s-mac " | " s-acr)))
            (f2 (report (and (fx= (car r-cold) 0)
                             (has-sub (cadr r-cold) "\"cache_mode\": \"whole_program_dbg_elf\"")
                             (has-sub (cadr r-cold) "\"elf_hit\": false")
@@ -481,6 +486,42 @@
                  "alien-link -g: rejects control characters in --debug-prefix-map" (cat (cadr r-ctrl) (nth 2 r-ctrl)))))
       (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
 
+;; Verify Linux ELF64 `--acr -g` works via both `alien-link` (x86_64 + aarch64) and `alien --xao-cache`.
+(def- test-xao-acr-dbg ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((f-main (cat tmp "/main.aln"))
+         (man (cat tmp "/dbg.manifest"))
+         (cdir (cat tmp "/al_acr_dbg_cache"))
+         (o-link (cat tmp "/al_acr_dbg_x64.elf"))
+         (o-cli (cat tmp "/cli_acr_dbg_x64.elf"))
+         (o-a64 (cat tmp "/al_acr_dbg_a64.elf"))
+         (dd (find-tool "llvm-dwarfdump"))
+         (r-link (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-link
+                                 "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                 "--acr" "-g") ""))
+         (run-link (if (fx= (car r-link) 0) (sys-exec (list o-link "--call" "main") "") (list 1 "" "")))
+         (r-cli (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp
+                                "--xao-cache" cdir "--acr" "-g" "--bin" o-cli) ""))
+         (run-cli (if (fx= (car r-cli) 0) (sys-exec (list o-cli "--call" "main") "") (list 1 "" "")))
+         (r-a64 (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-a64
+                                "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                "--target" "aarch64-linux" "--acr" "-g") ""))
+         (f0 (report (and (fx= (car r-link) 0) (fx= (car run-link) 0) (has-sub (cadr run-link) "54")
+                          (fx= (car r-cli) 0) (fx= (car run-cli) 0) (has-sub (cadr run-cli) "54")
+                          (fx= (car r-a64) 0) (fx> (len (file-sha o-a64)) 0))
+               "xao --acr -g: alien-link (x64+a64) and alien --xao-cache build & run cleanly (54)"
+               (cat (nth 2 r-link) (cadr r-link) " | " (nth 2 r-cli) (cadr r-cli) " | " (nth 2 r-a64) (cadr r-a64))))
+         (f1 (if (equal dd "")
+               (progn (print "[SKIP] xao --acr -g: llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+               (let* ((v1 (sys-exec (list dd "--verify" o-link) ""))
+                      (v2 (sys-exec (list dd "--verify" o-cli) ""))
+                      (v3 (sys-exec (list dd "--verify" o-a64) "")))
+                 (report (and (fx= (car v1) 0) (has-sub (cadr v1) "No errors.")
+                              (fx= (car v2) 0) (has-sub (cadr v2) "No errors.")
+                              (fx= (car v3) 0) (has-sub (cadr v3) "No errors."))
+                   "xao --acr -g: llvm-dwarfdump --verify No errors. (x64 alien-link, alien --xao-cache, a64)"
+                   (cat (cadr v1) (nth 2 v1) " | " (cadr v2) (nth 2 v2) " | " (cadr v3) (nth 2 v3)))))))
+    (fx+ f0 f1)))
+
 ;; Run all Phase 6 Track 4 verification suites and return total failure count.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "p6t4_test"
@@ -494,8 +535,9 @@
              (f3 (test-xao-dbg-cache tmp))
              (f3c (test-alien-link-dbg-cli tmp))
              (f3d (test-alien-link-dbg-flags tmp))
+             (f3e (test-xao-acr-dbg tmp))
              (f4 (test-xao-dbg-gdb tmp))
-             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f3 (fx+ f3c (fx+ f3d f4)))))))))))
+             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f3 (fx+ f3c (fx+ f3d (fx+ f3e f4))))))))))))
         (if (fx= fails 0)
           (progn (print "ALL P6 TRACK 4 CHECKS PASSED!") 0)
           (progn (print (cat "P6 TRACK 4 FAILED: " (str fails) " check(s)")) 1))))))

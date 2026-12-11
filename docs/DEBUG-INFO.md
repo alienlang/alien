@@ -555,15 +555,29 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   (`x19`..`x28`, `x29`, `x30`), and C callee-saved registers in `export-c` and `ffi-callback` wrappers (`rbx`, `rbp`,
   `r12`..`r15` on x86-64; `x19`..`x28`, `x29`, `x30`, `d8`..`d15` on AArch64), emitted in `.debug_frame` and
   `SHF_ALLOC` `.eh_frame` + `.rela.eh_frame` across Linux and Android ELF64 objects ([section 4](#4-cfi-model-for-alien-frames)).
-- **`--xao-cache` / `--auto-xao` with `-g`**: Supported on Linux ELF64 targets (`x86_64-linux`, `aarch64-linux`) via
-  whole-program content-addressed cached `-g` ELF64 builds in `alien-link` (preserving full DWARF sections across all
-  manifest modules, with isolated cache keys for `-g`, `--debug-prefix-map`, `--bss-size >= 180224`, and compiler
-  flags). Rejected with a clear message on non-Linux targets (macOS, iOS, iOS-Sim, Windows).
+- **`alien-link` and `--xao-cache` / `--auto-xao` with `-g`**:
+  - `alien-link` supports `-g` / `--debug-info` and repeatable `--debug-prefix-map OLD=NEW` across all six targets
+    with isolated content-addressed cache keys (covering `-g`, exact ordered `--debug-prefix-map` lists, working
+    directory, source paths, and compiler flags) and zero `.text`/`__TEXT,__text` byte drift vs non-`-g` builds:
+    - **Linux ELF64 (`x86_64-linux`, `aarch64-linux`)**: whole-program content-addressed cached `-g` ELF64 builds
+      (including `--acr` and `--acr-coop`) preserving full DWARF sections across all manifest modules;
+      `--bss-size >= 180224` updates both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` in sync.
+    - **Apple Silicon (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`)**: caches the whole-program
+      `-g` Mach-O 64 object with all eight `__DWARF` sections intact; emits an 8-byte aligned BSD `__.SYMDEF SORTED`
+      `.a` archive plus a link plan with `"debug": true` on Linux cross-hosts, `.a` outputs, iOS, and iOS-Sim, and on
+      macOS hosts links directly inside a private `mkdtemp` staging directory followed by automatic `dsymutil`
+      `<out>.dSYM` generation before publishing both outputs (failing closed without disturbing an existing `<out>` if
+      `dsymutil` is unavailable or fails).
+    - **Windows x64 COFF (`x86_64-pc-windows-msvc`)**: caches the whole-program `-g` COFF `.obj` with all eight
+      discardable `.debug_*` sections intact and archives it into a standard COFF `.lib` alongside
+      `<out>.win64-link.json` (`"debug": true`, `lld-link /debug:dwarf`).
+  - `alien --xao-cache -g` / `--auto-xao -g` routes Linux ELF64 (`x86_64-linux` including `--acr` and `--acr-coop`,
+    and `aarch64-linux`) builds through `alien-link` and rejects non-Linux targets with a clear diagnostic.
 - **Rejected with a clear message**: Linux cross-host Apple `--link-exe` / `--link-shared` builds (use `--out-obj -g`
-  or `--link-staticlib -g`), Windows `--link-exe` / `--link-shared` builds, `--acr` objects, `--xao-cache` /
-  `--auto-xao` with `-g` on non-Linux targets, and `-g` in any mode that
-  builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`,
-  `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves
-  `-g`).
+  or `--link-staticlib -g`), Windows `--link-exe` / `--link-shared` builds, `--acr` / `--acr-coop` objects and
+  non-Linux `alien-link` targets (Apple Silicon and Win64), `alien --xao-cache` / `--auto-xao` with `-g` on non-Linux
+  targets, and `-g` in any mode that builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`,
+  `--fmt`, `--expand-macros`, `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is
+  skipped (a cold compile serves `-g`).
 - In a `--link-exe` build whose program defines `main`, both that function and the C entry the link adds are named
   `main` (in `.symtab` and in the debug info), so `break main` stops at both.
