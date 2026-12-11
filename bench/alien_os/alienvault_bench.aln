@@ -34,6 +34,7 @@
        "(import os_vault_hw_uv :as vhw)\n"
        "(import os_vault_sync :as vsy)\n"
        "(import os_vault_pq_sync :as pqs)\n"
+       "(import os_vault_ssh :as vssh)\n"
        "(import crypto_mldsa :as dsa)\n"
        "(def- b2i ((b bool)) -> i64 (if b 1 0))\n"
        "(def- loop-roots18 ((i i64) (n i64) (acc i64)) -> i64\n"
@@ -170,6 +171,22 @@
        "                         (self self (fx+ i 1) n (fx+ acc (fx+ od oe)))))))\n"
        "            (_w (run-s run-s 0 2 0))\n"
        "            (t0 (sys-time-ns)) (s (run-s run-s 10 20 0)) (dt (fx- (sys-time-ns) t0)))\n"
+       "       (print (cat (str dt) \" \" (str s))) 0))\n"
+       "    ((equal mode \"ssh_blind\")\n"
+       "     (let* ((rng (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 \"ssh-b\" lbl \"v1\" n)))\n"
+       "            (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))\n"
+       "            (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol \"SshB#1\" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))\n"
+       "            (kc (res/ok-val (vssh/vlt-ssh-key-create-ed25519 (car ir) (cdr ir) 18 \"ProdSSH\" \"prod.example.com\" 1000 rng)))\n"
+       "            (eid (vssh/vaultsshkeyinfo-entry-id (car (car kc)))) (be (cdr (car kc))) (sess (cdr kc))\n"
+       "            (run-sh (lambda (self (i i64) (n i64) (acc i64)) -> i64\n"
+       "                      (if (fx>= i n) acc\n"
+       "                        (let* ((ch (cat \"ssh-bench-chal-0123456789-\" (str i)))\n"
+       "                               (td (vssh/vlt-ssh-transcript-digest \"prod.example.com\" (vssh/SSH-PURPOSE-USERAUTH) ch))\n"
+       "                               (rc (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 eid td t t t t 90000)))\n"
+       "                               (sg (res/ok-val (vssh/vlt-ssh-sign-blind-ed25519 be sess 18 eid \"prod.example.com\" (vssh/SSH-PURPOSE-USERAUTH) ch 2000 rc))))\n"
+       "                          (self self (fx+ i 1) n (fx+ acc (byte (vssh/vaultsshblindsig-sig-raw sg) 0)))))))\n"
+       "            (_w (run-sh run-sh 0 5 0))\n"
+       "            (t0 (sys-time-ns)) (s (run-sh run-sh 10 50 0)) (dt (fx- (sys-time-ns) t0)))\n"
        "       (print (cat (str dt) \" \" (str s))) 0))\n"
        "    (t 1)))\n"
        "(def xa-cli-main () -> i64 !io\n"
@@ -347,7 +364,7 @@
          "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Wrap ML-KEM: " (fmt2 pqw-a) " us vs OSSL " (fmt2 pqw-c) " us</text>\n"
          "  <text x=\"20\" y=\"436\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Sig ML-DSA65: " (fmt2 pqs-a) " us vs OSSL " (fmt2 pqs-c) " us</text>\n"
          "  <text x=\"20\" y=\"458\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
-         "  <text x=\"20\" y=\"482\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser | UI " (fmt2 akgz) " KiB | 169 Lean</text>\n"
+         "  <text x=\"20\" y=\"482\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser | UI " (fmt2 akgz) " KiB | 184 Lean</text>\n"
          "  <text x=\"20\" y=\"504\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
          "</svg>\n")))
 
@@ -359,8 +376,8 @@
   (let ((r (sh/exec-cmd (list "sh" "-c" (cat "gzip -9 -c \"" p "\" | wc -c")) "")))
     (if (fx= (at r 0) 0) (int (s/trim (at r 1))) (error (cat "gzip failed on " p)))))
 
-;; Run Node v24 Wasm32 benchmarks (verified Argon2id unlock ok===true && entry_count===6 + 256 B GCM-SIV).
-(def- run-wasm-node-bench ((td str) (vwasm str) (swasm str)) -> (map str any) (!io !fs !exec)
+;; Run Node v24 Wasm32 benchmarks (verified Argon2id unlock + 256 B GCM-SIV + vaultd_v2 WebAuthn/SSH + vaultd_pq ML-KEM/DSA!).
+(def- run-wasm-node-bench ((td str) (vwasm str) (swasm str) (v2wasm str) (pqwasm str)) -> (map str any) (!io !fs !exec)
   (let* ((js (sh/path-join td "wasm_bench.mjs"))
          (code
            (cat "import fs from 'node:fs';\n"
@@ -372,14 +389,14 @@
                 "const vi = new WebAssembly.Instance(vm, {}); const e = vi.exports;\n"
                 "if (e.alien_lib_init) e.alien_lib_init();\n"
                 "const TE = new TextEncoder(), TD = new TextDecoder();\n"
-                "const as = (s) => { const b = TE.encode(s); const p = Number(e.alien_wasm_alloc(b.length||1)); new Uint8Array(e.memory.buffer,p,b.length).set(b); return [p,b.length]; };\n"
-                "const [pp,pl] = as('Correct-Horse-42!'); const [sp,sl] = as('0123456789abcdef0123456789abcdef');\n"
+                "const as = (ex, s) => { const b = TE.encode(s); const p = Number(ex.alien_wasm_alloc(b.length||1)); new Uint8Array(ex.memory.buffer,p,b.length).set(b); return [p,b.length]; };\n"
+                "const [pp,pl] = as(e, 'Correct-Horse-42!'); const [sp,sl] = as(e, '0123456789abcdef0123456789abcdef');\n"
                 "const op = Number(e.alien_wasm_alloc(65536));\n"
                 "const n0 = Number(e.vlt_wasm_init_demo(pp, BigInt(pl), sp, BigInt(sl), 1n, op, 65536n));\n"
                 "if (n0 <= 0) throw new Error('vlt_wasm_init_demo failed rc=' + n0);\n"
                 "const d0 = JSON.parse(TD.decode(new Uint8Array(e.memory.buffer, op, n0).slice()));\n"
                 "if (!d0.ok || !d0.vault_hex || !d0.anchor_sha256) throw new Error('init_demo ok=false');\n"
-                "const [hp,hl] = as(d0.vault_hex); const [ap,al] = as(d0.anchor_sha256);\n"
+                "const [hp,hl] = as(e, d0.vault_hex); const [ap,al] = as(e, d0.anchor_sha256);\n"
                 "const t0 = performance.now();\n"
                 "const n1 = Number(e.vlt_wasm_unlock_list(hp, BigInt(hl), ap, BigInt(al), pp, BigInt(pl), sp, BigInt(sl), 1n, op, 65536n));\n"
                 "const dt = performance.now() - t0;\n"
@@ -393,9 +410,19 @@
                 "si.exports.run_siv_200();\n"
                 "const st0 = performance.now(); const sres = Number(si.exports.run_siv_200()); const sdt = (performance.now() - st0) * 1000.0 / 200.0;\n"
                 "if (sres <= 0) throw new Error('wasm siv bad sum');\n"
-                "console.log(JSON.stringify({argon2_unlock_ms: Math.round(dt*100)/100, entry_siv_256b_us: Math.round(sdt*100)/100, peak_pages: pages, imports: imps, node_version: process.version}));\n"))
+                "const v2m = new WebAssembly.Module(fs.readFileSync(process.argv[4]));\n"
+                "const v2i = new WebAssembly.Instance(v2m, {}); const e2 = v2i.exports; if (e2.alien_lib_init) e2.alien_lib_init();\n"
+                "const [s2p,s2l] = as(e2, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'); const op2 = Number(e2.alien_wasm_alloc(65536));\n"
+                "const twa = performance.now(); const n2 = Number(e2.vlt_v2_wasm_webauthn_ssh_demo(s2p, BigInt(s2l), op2, 65536n)); const waMs = performance.now() - twa;\n"
+                "const d2 = JSON.parse(TD.decode(new Uint8Array(e2.memory.buffer, op2, n2).slice())); if (!d2.ok) throw new Error('v2 webauthn_ssh failed');\n"
+                "const pqm = new WebAssembly.Module(fs.readFileSync(process.argv[5]));\n"
+                "const pqi = new WebAssembly.Instance(pqm, {}); const epq = pqi.exports; if (epq.alien_lib_init) epq.alien_lib_init();\n"
+                "const [sqp,sql] = as(epq, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'); const opq = Number(epq.alien_wasm_alloc(65536));\n"
+                "const tpq = performance.now(); const nq = Number(epq.vlt_pq_wasm_hybrid_demo(sqp, BigInt(sql), opq, 65536n)); const pqMs = performance.now() - tpq;\n"
+                "const dq = JSON.parse(TD.decode(new Uint8Array(epq.memory.buffer, opq, nq).slice())); if (!dq.ok) throw new Error('pq hybrid failed');\n"
+                "console.log(JSON.stringify({argon2_unlock_ms: Math.round(dt*100)/100, entry_siv_256b_us: Math.round(sdt*100)/100, v2_webauthn_ssh_ms: Math.round(waMs*100)/100, pq_hybrid_ceremony_ms: Math.round(pqMs*100)/100, peak_pages: pages, imports: imps, node_version: process.version}));\n"))
          (_w (write-file js code))
-         (rn (sh/exec-cmd (list "node" js vwasm swasm) "")))
+         (rn (sh/exec-cmd (list "node" js vwasm swasm v2wasm pqwasm) "")))
     (if (not (fx= (at rn 0) 0))
       (error (cat "node wasm bench failed: " (at rn 2)))
       (let ((pr (json/parse (s/trim (at rn 1)))))
@@ -528,9 +555,10 @@
                     (p-sy (abba-loop abin cbin "v2_sync" 40000.0 nil 4 nil nil))
                     (p-pqw (abba-loop abin cbin "pq_wrap" 20000.0 nil 4 nil nil))
                     (p-pqs (abba-loop abin cbin "pq_sig" 10000.0 nil 4 nil nil))
+                    (p-ssh (abba-loop abin cbin "ssh_blind" 40000.0 nil 4 nil nil))
                     (p-a2 (abba-loop abin cbin "argon2" 1000000.0 t 3 nil nil))
-                    ;; Wasm32 Node v24 verified unlock + 256 B GCM-SIV
-                    (w-res (run-wasm-node-bench td vwasm swasm))
+                    ;; Wasm32 Node v24 verified unlock + 256 B GCM-SIV + v2 WebAuthn/SSH + PQ Hybrid
+                    (w-res (run-wasm-node-bench td vwasm swasm v2wasm pqwasm))
                     (v-raw (len (read-file vwasm)))
                     (v-gz (gzip9-size vwasm))
                     (v2-raw (len (read-file v2wasm)))
@@ -552,6 +580,7 @@
                                   "v2_sync_frame_us" (stats-map (car p-sy))
                                   "pq_hybrid_wrap_us" (stats-map (car p-pqw))
                                   "pq_dual_sig_us" (stats-map (car p-pqs))
+                                  "ssh_blind_ed25519_us" (stats-map (car p-ssh))
                                   "argon2id_19mib_ms" (stats-map (car p-a2)))
                            "c11_o3_openssl35"
                              (map "roots18_ns" (stats-map (cdr p-r18))
@@ -562,6 +591,7 @@
                                   "v2_sync_frame_us" (stats-map (cdr p-sy))
                                   "pq_hybrid_wrap_us" (stats-map (cdr p-pqw))
                                   "pq_dual_sig_us" (stats-map (cdr p-pqs))
+                                  "ssh_blind_ed25519_us" (stats-map (cdr p-ssh))
                                   "argon2id_19mib_ms" (stats-map (cdr p-a2)))
                            "alien_wasm32_node24" w-res
                            "footprint"
