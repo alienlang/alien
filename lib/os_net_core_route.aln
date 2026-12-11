@@ -41,10 +41,14 @@
     route-redirect-convert-method route-find-location
     ;; IPv4 & IPv6 effective-zone classifiers, on-link checks, eff-mtu & native route selection
     scan-ifcs-eff-loop pipe-effective-zone-v4
+    os-net-v4-gw-usable-p os-net-v4-ingress-zone os-net-v4-ingress-ok
     os-net-ipv6-on-link-p os-net-ipv6-subnet-anycast-p
-    os-net-effective-zone-v6 os-net-route-eff-mtu
-    os-net-effective-zone-addr os-net-check-all-addrs-ok-p os-net-route-valid-p
-    os-net-select-native-route-v4 os-net-select-native-route-v6
+    os-net-effective-zone-v6 os-net-effective-zone-v6-v3 os-net-route-eff-mtu
+    os-net-effective-zone-addr os-net-effective-zone-addr-v3
+    os-net-check-all-addrs-ok-p os-net-check-all-addrs-ok-v3 os-net-route-valid-p
+    os-net-select-native-route-v4 os-net-select-native-route-v4-gw
+    os-net-select-native-route-v6 os-net-select-native-route-v6-v3
+    route-s3-speculative-v3
     ;; Unauthenticated-link (OWE / WWAN) scalar route guards (Root 21 parity, zero os_net_wl* import)
     route-unauth-link-ok route-is-unauth-link route-inbound-peer-zone route-listen-allowed-p)
 
@@ -366,6 +370,53 @@
       ((fx< ifc-mtu 1500) ifc-mtu)
       (t 1500)))
 
+  ;; True iff 4-byte IPv4 gateway is non-zero, unicast, on-link with (own, plen), and not own/net/bcast.
+  (def os-net-v4-gw-usable-p ((gw str) (own str) (plen i64)) -> bool
+    (and (fx= (len gw) 4) (fx= (len own) 4) (fx>= plen 1) (fx<= plen 32)
+         (not (and (fx= (byte gw 0) 0) (fx= (byte gw 1) 0)
+                   (fx= (byte gw 2) 0) (fx= (byte gw 3) 0)))
+         (not (equal gw own))
+         (ifc/net-ipv4-on-link-p gw own plen)
+         (not (ifc/net-ipv4-network-or-bcast-p gw own plen))
+         (let ((gz (acc/os-net-zone-v4 (byte gw 0) (byte gw 1) (byte gw 2) (byte gw 3))))
+           (or (fx= gz 2) (fx= gz 3)))))
+
+  ;; Strictly ordered, mutually exclusive 3-case IPv4 ingress verification (v3 Section 3.1):
+  ;; Drops DENY/loopback/multicast/net/bcast/own first; Case 1 (gw-originated) -> 2 (LAN);
+  ;; Case 2 (gw-forwarded off-link PUBLIC) -> 3 (PUBLIC); Case 3 (direct on-link peer) -> 2 (LAN);
+  ;; Default -> 0 (DROP). Rejects both off-link-from-non-gw and on-link-from-gw-mac spoofs.
+  (def os-net-v4-ingress-zone ((src-ip str) (src-mac str) (own-ip str) (plen i64)
+                               (gw-ip str) (gw-mac str)) -> i64
+    (if (or (not (fx= (len src-ip) 4)) (not (fx= (len src-mac) 6))
+            (not (fx= (len own-ip) 4)) (fx< plen 1) (fx> plen 32)
+            (equal src-ip own-ip))
+      0
+      (let ((raw-z (acc/os-net-zone-v4 (byte src-ip 0) (byte src-ip 1)
+                                       (byte src-ip 2) (byte src-ip 3))))
+        (if (or (fx= raw-z 0) (fx= raw-z 1))
+          0
+          (let* ((on-link (ifc/net-ipv4-on-link-p src-ip own-ip plen))
+                 (is-nb (and on-link (ifc/net-ipv4-network-or-bcast-p src-ip own-ip plen))))
+            (if is-nb
+              0
+              (let* ((has-gw (and (os-net-v4-gw-usable-p gw-ip own-ip plen) (fx= (len gw-mac) 6)))
+                     (from-gw-mac (and has-gw (equal src-mac gw-mac)))
+                     (is-gw-ip (and has-gw (equal src-ip gw-ip))))
+                (cond
+                  ;; Case 1: gateway-originated on-link traffic
+                  ((and is-gw-ip from-gw-mac) 2)
+                  ;; Case 2: gateway-forwarded off-link ZONE-PUBLIC traffic
+                  ((and has-gw (not on-link) (fx= raw-z 3) from-gw-mac) 3)
+                  ;; Case 3: direct on-link peer traffic (never from gateway MAC)
+                  ((and on-link (not is-gw-ip) (not from-gw-mac)) 2)
+                  ;; Default: silent L3 drop
+                  (t 0)))))))))
+
+  ;; True iff an inbound IPv4 packet passes the 3-case IPv4 ingress verification rule (v3 Section 3.1).
+  (def os-net-v4-ingress-ok ((src-ip str) (src-mac str) (own-ip str) (plen i64)
+                             (gw-ip str) (gw-mac str)) -> bool
+    (fx> (os-net-v4-ingress-zone src-ip src-mac own-ip plen gw-ip gw-mac) 0))
+
   ;; Longest-prefix native IPv4 on-link route selection loop (ties: lowest ifc_id).
   (def- select-native-v4-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                (addr str) (best-id i64) (best-plen i64)
@@ -384,10 +435,43 @@
           (select-native-v4-loop (cdr ks) imap addr k plen (cs/netinterfacestate-ifc-epoch is) ip)
           (select-native-v4-loop (cdr ks) imap addr best-id best-plen best-ep best-src)))))
 
-  ;; Deterministic native IPv4 on-link route selection (ties: lowest ifc_id, Section 5.4).
+  ;; Select lowest ifc_id UP interface with a positively certified usable IPv4 gateway (ZONE-PUBLIC 3).
+  (def- select-native-v4-gw-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                  (addr str) (best-id i64) (best-ep i64) (best-gw str)
+                                  (best-src str)) -> (? RouteChoice)
+    (if (null ks)
+      (if (fx<= best-id 0) nil (make-routechoice best-id best-ep best-gw best-src addr 3))
+      (let* ((k (car ks))
+             (is (get imap k))
+             (own (cs/netinterfacestate-addr is))
+             (plen (cs/netinterfacestate-prefix-len is))
+             (gw (cs/netinterfacestate-gateway-v4 is)))
+        (if (and (cs/netinterfacestate-ifc-up is)
+                 (os-net-v4-gw-usable-p gw own plen)
+                 (or (fx<= best-id 0) (fx< k best-id)))
+          (select-native-v4-gw-loop (cdr ks) imap addr k (cs/netinterfacestate-ifc-epoch is) gw own)
+          (select-native-v4-gw-loop (cdr ks) imap addr best-id best-ep best-gw best-src)))))
+
+  ;; Deterministic native IPv4 route selection with explicit V17 allow-gw gate (v3 Section 3.1):
+  ;; prefers longest-prefix on-link (ZONE-LAN 2, next-hop = addr); else when allow-gw is true and
+  ;; effective zone is ZONE-PUBLIC (3), selects certified gateway (next-hop = ifc.gateway-v4);
+  ;; refuses off-link ZONE-LAN or uncertified gateway == 0.
+  (def os-net-select-native-route-v4-gw ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                         (addr str) (allow-gw bool)) -> (? RouteChoice)
+    (let ((on-link-rt (select-native-v4-loop ks imap addr 0 -1 0 "")))
+      (cond
+        ((not (null on-link-rt)) on-link-rt)
+        ((not allow-gw) nil)
+        (t
+         (let ((eff-z (pipe-effective-zone-v4 addr t ks imap)))
+           (if (fx= eff-z 3)
+             (select-native-v4-gw-loop ks imap addr 0 0 "" "")
+             nil))))))
+
+  ;; Deterministic native IPv4 route selection (on-link LAN or positively certified off-link gateway).
   (def os-net-select-native-route-v4 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                       (addr str)) -> (? RouteChoice)
-    (select-native-v4-loop ks imap addr 0 -1 0 ""))
+    (os-net-select-native-route-v4-gw ks imap addr t))
 
   ;; Longest-prefix native IPv6 route selection loop: prefers on-link match, else off-link gateway for PUBLIC.
   (def- select-native-v6-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
@@ -463,6 +547,94 @@
                 (fx= (routechoice-ifc-epoch rt2) iep)
                 (equal (routechoice-next-hop rt2) (routechoice-next-hop route))
                 (equal (routechoice-src-addr rt2) (routechoice-src-addr route))))))))
+
+  ;; Opt-in callback-driven IPv6 effective-zone classifier (v3 Section 3.1, zero os_net_ipv6* import):
+  ;; - norm-fn == nil (IPv4-only profiles): fails closed ERR_NOSYS.
+  ;; - norm-fn returns 4 (::ffff:0:0/96): routes via pipe-effective-zone-v4 WITHOUT calling scan-fn.
+  ;; - norm-fn returns -1 (NAT64 64:ff9b::/96 or invalid): returns ERR_PERM WITHOUT calling scan-fn.
+  ;; - norm-fn returns 6 (native IPv6): hosted (not is-native) returns raw os-net-zone-v6 with 0 scan
+  ;;   calls; native calls scan-fn (failing closed ERR_NOSYS if scan-fn is nil).
+  (def os-net-effective-zone-v6-v3 ((ip6 str) (is-native bool)
+                                    (ifcs (map i64 cs/NetInterfaceState))
+                                    (norm-fn (? (fn (str) i64)))
+                                    (scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64)))) -> (res/Result i64 str)
+    (cond
+      ((null norm-fn) (res/Err "ERR_NOSYS"))
+      ((not (fx= (len ip6) 16)) (res/Ok 0))
+      (t
+       (let ((fam (norm-fn ip6)))
+         (cond
+           ((fx= fam 4)
+            (res/Ok (pipe-effective-zone-v4 (sub ip6 12 16) is-native
+                                            (if is-native (map-keys ifcs) nil) ifcs)))
+           ((fx= fam 6)
+            (let ((raw-z (acc/os-net-zone-v6
+                           (v6-hextet ip6 0) (v6-hextet ip6 1) (v6-hextet ip6 2) (v6-hextet ip6 3)
+                           (v6-hextet ip6 4) (v6-hextet ip6 5) (v6-hextet ip6 6) (v6-hextet ip6 7))))
+              (cond
+                ((not is-native) (res/Ok raw-z))
+                ((null scan-fn) (res/Err "ERR_NOSYS"))
+                (t (res/Ok (scan-fn ip6 raw-z ifcs))))))
+           (t (res/Err "ERR_PERM")))))))
+
+  ;; Callback-driven family-neutral effective zone for 4-byte IPv4 or 16-byte IPv6 (v3 Section 3.1).
+  (def os-net-effective-zone-addr-v3 ((ab str) (is-native bool) (ks (list i64))
+                                      (imap (map i64 cs/NetInterfaceState))
+                                      (norm-fn (? (fn (str) i64)))
+                                      (scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> (res/Result i64 str)
+    (cond
+      ((fx= (len ab) 4) (res/Ok (pipe-effective-zone-v4 ab is-native ks imap)))
+      ((fx= (len ab) 16) (os-net-effective-zone-v6-v3 ab is-native imap norm-fn scan-fn))
+      (t (res/Ok 0))))
+
+  ;; Callback-driven strict all-answers zone & sink-ceiling check propagating ERR_NOSYS / ERR_PERM.
+  (def os-net-check-all-addrs-ok-v3 ((addrs (list str)) (is-native bool) (ks (list i64))
+                                     (imap (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                     (cap-sinks i64) (untrusted i64) (lo-dev i64)
+                                     (norm-fn (? (fn (str) i64)))
+                                     (scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> (res/Result bool str)
+    (if (null addrs)
+      (res/Ok t)
+      (let ((ab (car addrs)))
+        (if (not (or (fx= (len ab) 4) (fx= (len ab) 16)))
+          (res/Err "ERR_RIGHTS: zone")
+          (match (os-net-effective-zone-addr-v3 ab is-native ks imap norm-fn scan-fn)
+            ((res/Err e) (res/Err e))
+            ((res/Ok z)
+             (let ((zs (acc/os-net-zone-sink z)))
+               (if (and (acc/os-net-zone-ok z cap-zones untrusted lo-dev)
+                        (fx> zs 0) (fx= (fxand cap-sinks zs) zs))
+                 (os-net-check-all-addrs-ok-v3 (cdr addrs) is-native ks imap cap-zones cap-sinks
+                                               untrusted lo-dev norm-fn scan-fn)
+                 (res/Err "ERR_RIGHTS: zone")))))))))
+
+  ;; Callback-driven native IPv6 route selection (v3 Section 3.1):
+  ;; ::ffff:0:0/96 normalizes to IPv4 route selection WITHOUT scan-fn; NAT64 -> ERR_PERM;
+  ;; absent norm-fn/scan-fn -> ERR_NOSYS; native IPv6 calls both norm-fn and scan-fn.
+  (def os-net-select-native-route-v6-v3 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                         (ip6 str) (norm-fn (? (fn (str) i64)))
+                                         (scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> (res/Result (? RouteChoice) str)
+    (cond
+      ((null norm-fn) (res/Err "ERR_NOSYS"))
+      ((not (fx= (len ip6) 16)) (res/Err "ERR_PERM"))
+      (t
+       (let ((fam (norm-fn ip6)))
+         (cond
+           ((fx= fam 4) (res/Ok (os-net-select-native-route-v4 ks imap (sub ip6 12 16))))
+           ((fx= fam 6)
+            (if (null scan-fn)
+              (res/Err "ERR_NOSYS")
+              (let* ((raw-z (acc/os-net-zone-v6
+                              (v6-hextet ip6 0) (v6-hextet ip6 1) (v6-hextet ip6 2) (v6-hextet ip6 3)
+                              (v6-hextet ip6 4) (v6-hextet ip6 5) (v6-hextet ip6 6) (v6-hextet ip6 7)))
+                     (eff-z (scan-fn ip6 raw-z imap)))
+                (if (or (fx= eff-z 2) (fx= eff-z 3))
+                  (res/Ok (select-native-v6-loop ks imap ip6 eff-z 0 -1 0 "" "" eff-z))
+                  (res/Ok nil)))))
+           (t (res/Err "ERR_PERM")))))))
 
   ;; Deterministic native IPv6 route selection: rejects unnormalized IPv4-mapped ::ffff:0:0/96,
   ;; else selects on-link (ZONE-LAN 2) or certified non-zero gateway_ipv6 (ZONE-PUBLIC 3).
@@ -577,9 +749,20 @@
           (cons (car ks) (cs/netinterfacestate-ifc-epoch (get ifcs (car ks))))))))
 
   ;; S3 speculative classification, strict all-answers rule & deterministic route selection (Sections 4.3, 5.4).
+  ;; Delegates to route-s3-speculative-v3 with nil IPv6 callbacks so IPv4-only profiles fail closed ERR_NOSYS on IPv6.
   (def route-s3-speculative ((st cs/NetBrokerState) (is-native bool) (op-id i64) (addrs (list str))
                              (ticket (? DnsSourceTicket)) (from-cache bool)
                              (cache-expires-ms i64)) -> S3SpecResult
+    (route-s3-speculative-v3 st is-native op-id addrs ticket from-cache cache-expires-ms nil nil))
+
+  ;; Callback-driven S3 speculative classification & route selection (v3 Section 3.1).
+  ;; Propagates ERR_NOSYS when norm-fn is nil on IPv6 inputs and ERR_PERM on NAT64 64:ff9b::/96.
+  (def route-s3-speculative-v3 ((st cs/NetBrokerState) (is-native bool) (op-id i64)
+                                (addrs (list str)) (ticket (? DnsSourceTicket))
+                                (from-cache bool) (cache-expires-ms i64)
+                                (norm-fn (? (fn (str) i64)))
+                                (scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> S3SpecResult
     (cond
       ((or (null addrs) (not (has (cs/netbrokerstate-ops st) op-id)))
        (make-s3specresult nil "ERR_ENOENT" nil ticket from-cache cache-expires-ms))
@@ -596,30 +779,39 @@
                   (cap-sinks (cs/netcaprecord-sink-mask slot))
                   (untr (b01 (cs/netprincipal-untrusted p)))
                   (lo-dev (cs/netbrokerstate-allow-loopback st)))
-             (if (or (not (acc/os-net-sinks-shape-p cap-sinks))
-                     (not (os-net-check-all-addrs-ok-p addrs is-native iks imap
-                                                       cap-zones cap-sinks untr lo-dev)))
+             (if (not (acc/os-net-sinks-shape-p cap-sinks))
                (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms)
-               (let* ((first-ip (car addrs))
-                      (eff-z (os-net-effective-zone-addr first-ip is-native iks imap)))
-                 (cond
-                   ((not is-native)
-                    (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
-                                       ticket from-cache cache-expires-ms))
-                   ((and (fx= (len first-ip) 4) (fx= (byte first-ip 0) 127))
-                    (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
-                   (t
-                    (let ((rt-opt (if (fx= (len first-ip) 16)
-                                    (os-net-select-native-route-v6 iks imap first-ip)
-                                    (os-net-select-native-route-v4 iks imap first-ip))))
-                      (if (null rt-opt)
-                        (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
-                        (make-s3specresult
-                          t ""
-                          (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
-                                            (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
-                                            first-ip eff-z)
-                          ticket from-cache cache-expires-ms)))))))))))))
+               (match (os-net-check-all-addrs-ok-v3 addrs is-native iks imap cap-zones cap-sinks
+                                                    untr lo-dev norm-fn scan-fn)
+                 ((res/Err ec) (make-s3specresult nil ec nil ticket from-cache cache-expires-ms))
+                 ((res/Ok _ok)
+                  (let ((first-ip (car addrs)))
+                    (match (os-net-effective-zone-addr-v3 first-ip is-native iks imap norm-fn scan-fn)
+                      ((res/Err ec) (make-s3specresult nil ec nil ticket from-cache cache-expires-ms))
+                      ((res/Ok eff-z)
+                       (cond
+                         ((not is-native)
+                          (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
+                                             ticket from-cache cache-expires-ms))
+                         ((and (fx= (len first-ip) 4) (fx= (byte first-ip 0) 127))
+                          (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
+                         ((fx= (len first-ip) 16)
+                          (match (os-net-select-native-route-v6-v3 iks imap first-ip norm-fn scan-fn)
+                            ((res/Err ec) (make-s3specresult nil ec nil ticket from-cache cache-expires-ms))
+                            ((res/Ok rt-opt)
+                             (if (null rt-opt)
+                               (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
+                               (make-s3specresult t "" rt-opt ticket from-cache cache-expires-ms)))))
+                         (t
+                          (let ((rt-opt (os-net-select-native-route-v4 iks imap first-ip)))
+                            (if (null rt-opt)
+                              (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
+                              (make-s3specresult
+                                t ""
+                                (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
+                                                  (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
+                                                  first-ip eff-z)
+                                ticket from-cache cache-expires-ms)))))))))))))))))
 
   ;; Generate 16 deterministic ephemeral UDP candidate ports in [49152..65535] (Sections 4.6, 6.7).
   (def route-s4-candidate-ports ((i i64) (seed i64) (acc-rev (list i64))) -> (list i64)

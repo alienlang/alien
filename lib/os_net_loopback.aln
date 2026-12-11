@@ -1,7 +1,7 @@
 ;;; lib/os_net_loopback.aln -- Pure TCP-only SINK-NET-LOOPBACK = 8 peer-domain registry, queue & provenance join.
 ;;;
 ;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access, os_access,
-;;; os_net_profiles_v6, os_net_core_state, os_net_core_state_v3, result (zero crypto).
+;;; os_net_profiles_v6, os_net_core_state, os_net_core_state_v3, os_net_tcp_srv_access, result (zero crypto).
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 2.2.
 
 (module os_net_loopback
@@ -41,6 +41,7 @@
   (import os_net_profiles_v6 :as v6)
   (import os_net_core_state :as cs)
   (import os_net_core_state_v3 :as v3)
+  (import os_net_tcp_srv_access :as sa)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -248,18 +249,23 @@
               (ns (fxshr r 8)))
           (res/Ok (list nh nf ns))))))
 
-  ;; Verify event payload/openness rules for each of the 4 total classes (+ payload-bearing DATA-FIN).
+  ;; Verify event payload/openness rules via extracted NS7 root os-net-loopback-event-class-ok.
   (def- class-payload-ok-p ((cls i64) (plen i64) (src-open bool) (dst-open bool)) -> bool
-    (cond
-      ((fx= cls (LB-CLASS-ADMISSION)) (fx= plen 0))
-      ((fx= cls (LB-CLASS-CTRL-ACK)) (and (fx= plen 0) src-open dst-open))
-      ((fx= cls (LB-CLASS-DATA))
-       (and src-open dst-open (fx>= plen 1) (fx<= plen (LOOPBACK-MAX-QUEUE-BYTES))))
-      ((fx= cls (LB-CLASS-TERMINAL)) (and (fx= plen 0) src-open dst-open))
-      ;; Payload-bearing FIN MUST satisfy BOTH DATA (len >= 1) AND TERMINAL!
-      ((fx= cls (LB-CLASS-DATA-FIN))
-       (and src-open dst-open (fx>= plen 1) (fx<= plen (LOOPBACK-MAX-QUEUE-BYTES))))
-      (t nil)))
+    (let ((ok2 (if (and src-open dst-open) 1 0)))
+      (cond
+        ((fx= cls (LB-CLASS-ADMISSION))
+         (sa/os-net-loopback-event-class-ok (sa/SRV-LB-ADMISSION) plen 0 1 1))
+        ((fx= cls (LB-CLASS-CTRL-ACK))
+         (and src-open dst-open
+              (sa/os-net-loopback-event-class-ok (sa/SRV-LB-CTRL-ACK) plen 0 ok2 ok2)))
+        ((fx= cls (LB-CLASS-DATA))
+         (sa/os-net-loopback-event-class-ok (sa/SRV-LB-DATA) plen 0 ok2 ok2))
+        ((fx= cls (LB-CLASS-TERMINAL))
+         (sa/os-net-loopback-event-class-ok (sa/SRV-LB-TERMINAL) plen 1 ok2 ok2))
+        ;; Payload-bearing FIN MUST satisfy BOTH DATA (len >= 1) AND TERMINAL!
+        ((fx= cls (LB-CLASS-DATA-FIN))
+         (sa/os-net-loopback-event-class-ok (sa/SRV-LB-DATA) plen 1 ok2 ok2))
+        (t nil))))
 
   ;; Verify queued event's endpoints and stamped incarnations match the live queue (direction via src-rec-id).
   (def- incarnations-live-p ((q LoopbackConnQueue) (ev LoopbackEvent)) -> bool
@@ -358,23 +364,23 @@
                      (eh (car eff)) (ef (car (cdr eff))) (es (car (cdr (cdr eff))))
                      (dh (cs/netprincipal-hwm-cls dp))
                      (df (cs/netprincipal-foreign-hwm dp))
-                     (ds (cs/netprincipal-sinks-ceil dp)))
-                (if (not (loopback-cross-dom-hwm-ok-p sdom ddom eh ef es dh df ds))
+                     (ds (cs/netprincipal-sinks-ceil dp))
+                     (packed-r (fs/os-acc-hwm-recv dh df ds eh ef es sdom ddom)))
+                (if (not (and (loopback-cross-dom-hwm-ok-p sdom ddom eh ef es dh df ds)
+                              (sa/os-net-loopback-join-ok packed-r eh ef es sdom ddom 1 1)))
                   (pub-fail "ERR_PERM" st (loopback-teardown-confined reg conn-id) rl dl)
-                  (match (loopback-prov-join-8scalar dh df ds eh ef es sdom ddom)
-                    ((res/Err ec)
-                     (pub-fail "ERR_PERM" st (loopback-teardown-confined reg conn-id) rl dl))
-                    ((res/Ok tri)
-                     (let* ((nh (car tri)) (nf (car (cdr tri))) (ns (car (cdr (cdr tri))))
-                            (dp2 (cs/net-principal-with-prov dp nh nf ns (cs/netprincipal-ramfs-frozen dp)))
-                            (st2 (cs/net-broker-with-principals st (put pmap ddom dp2)
-                                                                (cs/netbrokerstate-next-gen st)))
-                            (plen (len (loopbackevent-payload ev)))
-                            (rem-b (fx- (loopbackconnqueue-queued-bytes q) plen))
-                            (q2 (loopbackconnqueue-with-events
-                                  (loopbackconnqueue-with-queued-bytes q (if (fx< rem-b 0) 0 rem-b))
-                                  rest-evs))
-                            (reg2 (make-loopbackregistry (loopbackregistry-binds reg)
-                                                         (put (loopbackregistry-queues reg) conn-id q2)
-                                                         (loopbackregistry-active-bind-conns reg))))
-                       (make-loopbackpubresult t "" st2 reg2 ev rl dl))))))))))))))
+                  (let* ((nh (fxand packed-r 15))
+                         (nf (fxand (fxshr packed-r 4) 15))
+                         (ns (fxshr packed-r 8))
+                         (dp2 (cs/net-principal-with-prov dp nh nf ns (cs/netprincipal-ramfs-frozen dp)))
+                         (st2 (cs/net-broker-with-principals st (put pmap ddom dp2)
+                                                             (cs/netbrokerstate-next-gen st)))
+                         (plen (len (loopbackevent-payload ev)))
+                         (rem-b (fx- (loopbackconnqueue-queued-bytes q) plen))
+                         (q2 (loopbackconnqueue-with-events
+                               (loopbackconnqueue-with-queued-bytes q (if (fx< rem-b 0) 0 rem-b))
+                               rest-evs))
+                         (reg2 (make-loopbackregistry (loopbackregistry-binds reg)
+                                                      (put (loopbackregistry-queues reg) conn-id q2)
+                                                      (loopbackregistry-active-bind-conns reg))))
+                    (make-loopbackpubresult t "" st2 reg2 ev rl dl))))))))))))

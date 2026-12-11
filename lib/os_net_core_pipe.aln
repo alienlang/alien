@@ -62,7 +62,7 @@
     net-source-ticket-valid-p net-source-ticket-valid-at-p
     net-s1-name-gate net-s1-name-gate-at net-hdns-claim
     net-hdns-udp-post-query net-hdns-udp-reply-eligible-p net-hdns-udp-rollover
-    net-s3-speculative net-s3-gated-commit net-s3-gated-commit-at
+    net-s3-speculative net-s3-speculative-v3 net-s3-gated-commit net-s3-gated-commit-at
     ;; Outbound S4..S9 pipeline, net-send & read-start permits (Sections 4.1, 4.3, 6.4)
     net-s4-commit net-s4-commit-at net-s4-commit-ports net-s4-commit-ports-at
     net-s5-hdial-claim net-s6-session-ready
@@ -815,14 +815,25 @@
                                                 (cs/net-resolve-with-state r-bumped (cs/RES-STATE-CLOSING))))))
                                 (pipe-fail (net-pipe-with-broker p2 s3) (piperesult-code cl))))))))))))))))))
 
-  ;; S3 speculative classification, strict all-answers rule & deterministic route selection (Sections 4.3, 5.4).
-  (def net-s3-speculative ((pipe NetPipeState) (op-id i64) (addrs (list str))
-                           (ticket (? DnsSourceTicket)) (from-cache bool)
-                           (cache-expires-ms i64)) -> S3SpecResult
+  ;; Callback-driven S3 speculative classification & route selection (v3 Section 3.1).
+  (def net-s3-speculative-v3 ((pipe NetPipeState) (op-id i64) (addrs (list str))
+                              (ticket (? DnsSourceTicket)) (from-cache bool)
+                              (cache-expires-ms i64)
+                              (v6-norm-fn (? (fn (str) i64)))
+                              (v6-scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> S3SpecResult
     (let* ((st (netpipestate-broker pipe))
            (b (prof/netpolicy-backend (cs/netbrokerstate-policy st)))
            (is-native (or (fx= b (prof/BACKEND-NATIVE)) (fx= b (prof/BACKEND-NATIVE-VMM)))))
-      (route/route-s3-speculative st is-native op-id addrs ticket from-cache cache-expires-ms)))
+      (route/route-s3-speculative-v3 st is-native op-id addrs ticket from-cache cache-expires-ms
+                                     v6-norm-fn v6-scan-fn)))
+
+  ;; S3 speculative classification, strict all-answers rule & deterministic route selection (Sections 4.3, 5.4).
+  ;; Defaults IPv6 callbacks to nil so IPv4-only profiles fail closed ERR_NOSYS on IPv6 inputs.
+  (def net-s3-speculative ((pipe NetPipeState) (op-id i64) (addrs (list str))
+                           (ticket (? DnsSourceTicket)) (from-cache bool)
+                           (cache-expires-ms i64)) -> S3SpecResult
+    (net-s3-speculative-v3 pipe op-id addrs ticket from-cache cache-expires-ms nil nil))
 
   ;; S3 gated commit at freshly sampled s3-now-ms (v3 Section 6.3): enforces strict s3-now-ms < expires-ms,
   ;; re-checks source-live and ticket epoch, inserts hop-charged ZeroTtlClaim when ticket.op-id > 0,
@@ -1867,13 +1878,21 @@
           (cond
             ((url/parsedurl-host-ip pu)
              (match (url/os-net-ipv4-to-bytes host)
-               ((res/Err _) (pipe-fail pipe1 "ERR_ARG"))
                ((res/Ok ipb)
                 (let* ((spec (net-s3-speculative pipe1 op-id (list ipb) nil nil 0))
                        (com (net-s3-gated-commit pipe1 op-id spec)))
                   (if (not (piperesult-ok com)) com
                     (pipe-ok (pipe-with-stage (piperesult-pipe com) op-id (STAGE-S4))
-                             "s3_committed" (cs/oprecord-milestone op) 0 0 (STAGE-S4)))))))
+                             "s3_committed" (cs/oprecord-milestone op) 0 0 (STAGE-S4)))))
+               ((res/Err _)
+                (match (url/os-net-ipv6-to-bytes host)
+                  ((res/Err _) (pipe-fail pipe1 "ERR_ARG"))
+                  ((res/Ok ip6b)
+                   (let* ((spec (net-s3-speculative pipe1 op-id (list ip6b) nil nil 0))
+                          (com (net-s3-gated-commit pipe1 op-id spec)))
+                     (if (not (piperesult-ok com)) com
+                       (pipe-ok (pipe-with-stage (piperesult-pipe com) op-id (STAGE-S4))
+                                "s3_committed" (cs/oprecord-milestone op) 0 0 (STAGE-S4)))))))))
             ((not (null hm))
              (let* ((addrs (hm-addrs-v4-loop (prof/nethostmapentry-addrs hm) nil))
                     (spec (net-s3-speculative pipe1 op-id addrs nil nil 0))

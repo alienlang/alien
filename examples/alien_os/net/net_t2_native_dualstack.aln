@@ -1,0 +1,181 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t2_native_dualstack.aln -- T2-native-dualstack IPv4/IPv6 + TCP server + loopback root.
+;;;
+;;; Executable T2-native-dualstack profile root composing os_net_native_dualstack + os_net_ipv6_route +
+;;; os_time VMM monotonic clock (ZERO os_net_host_*, ZERO os_net_tls_host, ZERO acr_*, ZERO crypto_secret).
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 1.3, 3.1, 3.2, 9.1.
+
+(import result :as res)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_l2l3 :as l2)
+(import os_net_ipv6 :as ip6)
+(import os_net_ipv6_route :as v6rt)
+(import os_net_tcp_srv :as tsrv)
+(import os_net_loopback :as lb)
+(import os_net_core_state :as cs)
+(import os_net_core_route :as rt)
+(import os_net_native_dualstack :as ds)
+(import os_hal_types :as ht)
+(import os_time :as ot)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] net_t2_native_dualstack: " msg)) nil)))
+
+;; Build a 16-byte raw IPv6 address from 8 big-endian 16-bit hextets.
+(def- mk-v6 ((h0 i64) (h1 i64) (h2 i64) (h3 i64)
+             (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> str
+  (let* ((sb (strbuf-new 16))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h0 8)) (fxand h0 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h1 8)) (fxand h1 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h2 8)) (fxand h2 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h3 8)) (fxand h3 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h4 8)) (fxand h4 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h5 8)) (fxand h5 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h6 8)) (fxand h6 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h7 8)) (fxand h7 255))))
+    (strbuf-to-str sb)))
+
+;; Dummy ClockSource read-begin callback for VMM monotonic timer registration.
+(def- vmm-cs-read-begin () -> ht/DrvState (ht/make-drvstate 0 (vec) ""))
+
+;; Dummy ClockSource transducer step callback for VMM monotonic timer registration.
+(def- vmm-cs-step ((s ht/DrvState) (_e ht/DevEvent)) -> ht/DrvStep (ht/drv-continue s nil))
+
+;; Sample the VMM monotonic counter via os_time/time-mono-extend-counter and return ms.
+(def- sample-vmm-ms () -> (res/Result i64 str) !io
+  (let* ((raw0 (fxand (fx/ (sys-time-ns) 1000) 4294967295))
+         (cs-src (ht/make-clocksource (ot/CLK-TSC) 1000000 32 1000 t nil 0 50
+                                      vmm-cs-read-begin vmm-cs-step)))
+    (match (ot/time-mono-init cs-src 1000000 raw0 0 0 raw0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mc0)
+       (let ((raw1 (fxand (fx+ raw0 1000) 4294967295)))
+         (match (ot/time-mono-extend-counter mc0 raw1)
+           ((res/Err e) (res/Err e))
+           ((res/Ok mc1) (res/Ok (ot/time-mono-now-ms mc1)))))))))
+
+;; Build a valid AOSN1 v6 T2-native-dualstack policy with certified IPv4 gateway, IPv6 ifc,
+;; ListenGrantSpec (V18), and LoopbackBindSpec (V19).
+(def- build-dualstack-policy () -> prof/NetPolicy
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec 9 nil t)
+                     (prof/make-netdomainspec 10 nil t)))
+         (own6 (mk-v6 64768 1 0 0 0 0 0 32))
+         (gw6 (mk-v6 65152 0 0 0 0 0 0 1))
+         (ll6 (mk-v6 65152 0 0 0 0 0 0 32))
+         (ifcs (list (prof/make-netinterfacespec-v4
+                       1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                       (prof/os-net-ipv4-bytes 192 168 1 1) 1500
+                       t own6 64 gw6 ll6)))
+         (lg (v6p/make-listengrantspec 9 1 3 3 16 0 8080 8080 4 8 4 65536 65536))
+         (lb-spec (v6p/make-loopbackbindspec 10 9 8080 8080 1 2 0))
+         (v6-ext (v6p/make-netpolicyv6ext
+                   (fxor (v6p/V6FLAG-ALLOW-IPV4-GATEWAY) (v6p/V6FLAG-ALLOW-TCP-LISTEN))
+                   (list lg) (list lb-spec) nil))
+         (grants (list (prof/make-netgrantspec
+                         10 1 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                         8 1 16 0 0 0 0 0 0 8080 8080 2 0 4096 4096 0 63 0 "" "127.0.0.1"))))
+    (prof/make-netpolicy-v6
+      (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM) 15 z32 z32
+      doms ifcs nil nil nil grants v6-ext)))
+
+;; Verify IPv4 certified off-link gateway routing and 3-case IPv4 ingress verification (Section 3.1).
+(def- verify-v4-gateway-and-ingress ((d0 ds/DualStackState) (own-ip str) (gw-ip str)
+                                     (gw-mac str) (lan-mac str) (now-ms i64) (ok bool)) -> bool !io
+  (let* ((ifcs (cs/netbrokerstate-ifcs (ds/dualstackstate-broker d0)))
+         (pub-ip (prof/os-net-ipv4-bytes 93 184 216 34))
+         (lan-ip (prof/os-net-ipv4-bytes 192 168 1 50))
+         (off-rfc1918 (prof/os-net-ipv4-bytes 10 0 0 5))
+         (rt-pub (ds/ds-select-route-v4 ifcs pub-ip t))
+         (rt-no-gw (ds/ds-select-route-v4 ifcs pub-ip nil))
+         (rt-off-lan (ds/ds-select-route-v4 ifcs off-rfc1918 t))
+         (ok (chk (and (not (null rt-pub)) (equal (rt/routechoice-next-hop rt-pub) gw-ip)
+                       (fx= (rt/routechoice-eff-zone rt-pub) 3))
+                  "off-link PUBLIC routes via certified IPv4 gateway" ok))
+         (ok (chk (null rt-no-gw) "off-link PUBLIC refused when allow-gw is false" ok))
+         (ok (chk (null rt-off-lan) "off-link RFC1918 refused even with gateway" ok))
+         ;; 3-case IPv4 ingress rule
+         (z-c1 (rt/os-net-v4-ingress-zone gw-ip gw-mac own-ip 24 gw-ip gw-mac))
+         (z-c2 (rt/os-net-v4-ingress-zone pub-ip gw-mac own-ip 24 gw-ip gw-mac))
+         (z-c3 (rt/os-net-v4-ingress-zone lan-ip lan-mac own-ip 24 gw-ip gw-mac))
+         (z-sp1 (rt/os-net-v4-ingress-zone pub-ip lan-mac own-ip 24 gw-ip gw-mac))
+         (z-sp2 (rt/os-net-v4-ingress-zone lan-ip gw-mac own-ip 24 gw-ip gw-mac))
+         (ok (chk (and (fx= z-c1 2) (fx= z-c2 3) (fx= z-c3 2))
+                  "3-case IPv4 ingress accepts Case 1 (LAN), Case 2 (PUBLIC), Case 3 (LAN)" ok))
+         (ok (chk (and (fx= z-sp1 0) (fx= z-sp2 0))
+                  "3-case IPv4 ingress rejects both spoof directions" ok)))
+    ok))
+
+;; Verify opt-in IPv6 single-point normalization, ListenCap -> listen -> accept & live TCP loopback.
+(def- verify-v6-srv-and-loopback ((d0 ds/DualStackState) (lg v6p/ListenGrantSpec)
+                                  (now-ms i64) (ok bool)) -> bool !io
+  (let* ((ifcs (cs/netbrokerstate-ifcs (ds/dualstackstate-broker d0)))
+         (mapped-v6 (mk-v6 0 0 0 0 0 65535 49320 276))
+         (nat64-v6 (mk-v6 100 65435 0 0 0 0 23992 55330))
+         (native-v6 (mk-v6 64768 1 0 0 0 0 0 99))
+         (ok (chk (fx= (ds/ds-v6-norm-cb mapped-v6) 4) "::ffff:0:0/96 normalizes to 4" ok))
+         (ok (chk (fx= (ds/ds-v6-norm-cb nat64-v6) -1) "64:ff9b::/96 NAT64 refused (-1)" ok))
+         (ok (chk (fx= (ds/ds-v6-norm-cb native-v6) 6) "native IPv6 returns 6" ok))
+         (z-nat64 (ds/ds-classify-addr nat64-v6 ifcs))
+         (z-lan6 (ds/ds-classify-addr native-v6 ifcs))
+         (ok (chk (and (res/err-p z-nat64) (equal (res/err-err z-nat64) "ERR_PERM"))
+                  "NAT64 classification fails closed ERR_PERM" ok))
+         (ok (chk (and (res/ok-p z-lan6) (fx= (res/ok-val z-lan6) 2))
+                  "on-link native IPv6 classified ZONE-LAN (2)" ok))
+         ;; Mint ListenCap (refuse cross-domain, accept owner domain 9) -> net-listen
+         (c9 (cs/make-netcaller 1 9 1))
+         (c10 (cs/make-netcaller 1 10 1))
+         (bad-mint (ds/os-net-ds-mint-listen-cap d0 c10 100 lg 0))
+         (ok (chk (res/err-p bad-mint) "cross-domain ListenCap mint refused" ok))
+         (good-mint (ds/os-net-ds-mint-listen-cap d0 c9 100 lg 0))
+         (ok (chk (res/ok-p good-mint) "owner ListenCap mint succeeds" ok)))
+    (if (res/err-p good-mint)
+      nil
+      (let* ((d1 (res/ok-val good-mint))
+             (lr (ds/os-net-ds-listen d1 c9 100 "tcp://127.0.0.1:8080" now-ms nil nil))
+             (d2 (car lr))
+             (lout (cdr lr))
+             (ok (chk (match (abi/netoutcome-res lout) ((abi/NetOk) t) (_ nil))
+                      "net-listen succeeds" ok))
+             ;; Live TCP loopback connect + data publish
+             (lb1 (ds/os-net-ds-loopback-connect d2 1 10 9 10 11 1 1 1 1 8080 1 100 0 0 now-ms))
+             (d3 (car lb1))
+             (ok (chk (lb/loopbackpubresult-ok (cdr lb1)) "live TCP loopback ADMISSION succeeds" ok))
+             (lb2 (ds/os-net-ds-loopback-send d3 1 (lb/LB-CLASS-DATA) 10 9 10 11 1 1 nil
+                                              "HELLO-LB" 1 100 0 0 now-ms))
+             (ok (chk (lb/loopbackpubresult-ok (cdr lb2)) "live TCP loopback DATA succeeds" ok)))
+        ok))))
+
+;; Entry point for T2-native-dualstack root self-verification.
+(def xa-cli-main () -> i64 !io
+  (let* ((pol (build-dualstack-policy))
+         (clk-r (sample-vmm-ms))
+         (ok (chk (res/ok-p clk-r) "VMM monotonic clock sampled via os_time" t)))
+    (if (not ok)
+      1
+      (let* ((now-ms (fx+ 1000 (res/ok-val clk-r)))
+             (boot-r (cs/net-broker-boot 1 now-ms pol nil nil (cs/net-boot-prereqs-ok))))
+        (match boot-r
+          ((res/Err e) (progn (print-err (cat "[FAIL] dualstack broker boot: " e)) 1))
+          ((res/Ok st0)
+           (let* ((own-ip (prof/os-net-ipv4-bytes 192 168 1 20))
+                  (gw-ip (prof/os-net-ipv4-bytes 192 168 1 1))
+                  (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+                  (gw-mac (l2/l2l3-mac-bytes 82 84 0 0 0 1))
+                  (lan-mac (l2/l2l3-mac-bytes 82 84 0 0 0 50))
+                  (lk (l2/make-linkfacts-virtio 1 1 t own-hw own-ip 24 1500))
+                  (v6f (ip6/make-linkfactsv6
+                         1 1 t nil own-hw (mk-v6 64768 1 0 0 0 0 0 32) 64
+                         (mk-v6 65152 0 0 0 0 0 0 1) (mk-v6 65152 0 0 0 0 0 0 32) 1500))
+                  (d0 (ds/os-net-ds-init st0 lk v6f now-ms nil 4))
+                  (lg (v6p/make-listengrantspec 9 1 3 3 16 0 8080 8080 4 8 4 65536 65536))
+                  (ok (verify-v4-gateway-and-ingress d0 own-ip gw-ip gw-mac lan-mac now-ms ok))
+                  (ok (verify-v6-srv-and-loopback d0 lg now-ms ok)))
+             (if ok
+               (progn (print "[PASS] net_t2_native_dualstack") 0)
+               1))))))))

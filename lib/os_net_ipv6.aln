@@ -45,9 +45,9 @@
     staticpeerentry-peer-ipv6 staticpeerentry-ext-addr
     ;; Address & checksum helpers
     os-net-ipv6-valid-p os-net-ipv6-unspecified-p os-net-ipv6-loopback-p
-    os-net-ipv6-multicast-p os-net-ipv6-mapped-v4-p os-net-ipv6-link-local-p
+    os-net-ipv6-multicast-p os-net-ipv6-mapped-v4-p os-net-ipv6-nat64-p os-net-ipv6-link-local-p
     os-net-ipv6-on-link-p os-net-ipv6-solicited-node-mcast os-net-ipv6-mcast-mac
-    os-net-ipv6-martian-src-p os-net-ipv6-pseudo-checksum
+    os-net-ipv6-martian-src-p os-net-ipv6-pseudo-checksum os-net-ipv6-pmtu-mss
     ;; IPv6, UDPv6, TCPv6 & ICMPv6/NDP wire codecs
     os-net-ipv6-parse os-net-ipv6-build
     os-net-ipv6-udp-parse os-net-ipv6-udp-build os-net-ipv6-build-udp-eth-frame
@@ -64,6 +64,7 @@
 
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
+  (import os_net_ipv6_access :as v6a)
   (import os_net_l2l3 :as l2)
   (import result :as res)
 
@@ -228,14 +229,23 @@
   (def os-net-ipv6-multicast-p ((ip str)) -> bool
     (and (fx= (len ip) 16) (fx= (byte ip 0) 255)))
 
-  ;; True iff 16-byte ip is IPv4-mapped (::ffff:0:0/96).
+  ;; True iff 16-byte ip is IPv4-mapped (::ffff:0:0/96), delegated to os_net_ipv6_access.
   (def os-net-ipv6-mapped-v4-p ((ip str)) -> bool
-    (and (fx= (len ip) 16) (all-zero-loop ip 0 10)
-         (fx= (byte ip 10) 255) (fx= (byte ip 11) 255)))
+    (and (fx= (len ip) 16)
+         (v6a/os-net-v6-mapped-v4-p
+           (v6-hextet ip 0) (v6-hextet ip 1) (v6-hextet ip 2) (v6-hextet ip 3)
+           (v6-hextet ip 4) (v6-hextet ip 5) (v6-hextet ip 6) (v6-hextet ip 7))))
+
+  ;; True iff 16-byte ip is NAT64 well-known prefix (64:ff9b::/96), delegated to os_net_ipv6_access.
+  (def os-net-ipv6-nat64-p ((ip str)) -> bool
+    (and (fx= (len ip) 16)
+         (v6a/os-net-v6-nat64-p
+           (v6-hextet ip 0) (v6-hextet ip 1) (v6-hextet ip 2) (v6-hextet ip 3)
+           (v6-hextet ip 4) (v6-hextet ip 5) (v6-hextet ip 6) (v6-hextet ip 7))))
 
   ;; True iff 16-byte ip is link-local unicast (fe80::/10).
   (def os-net-ipv6-link-local-p ((ip str)) -> bool
-    (and (fx= (len ip) 16) (fx= (byte ip 0) 254) (fx= (fxand (byte ip 1) 192) 128)))
+    (and (fx= (len ip) 16) (v6a/os-net-v6-link-local-p (v6-hextet ip 0))))
 
   ;; Compare top rem bits of 16-byte addresses a and b starting at byte index i.
   (def- v6-pfx-eq-loop ((a str) (b str) (i i64) (rem i64)) -> bool
@@ -286,16 +296,26 @@
              ((s6 !strbuf) (strbuf-push-byte! s5 (byte ip 15))))
         (strbuf-to-str s6))))
 
-  ;; True iff 16-byte src-ip is a martian IPv6 source (Section 4.3): ::, ::1, multicast,
-  ;; unnormalized IPv4-mapped ::ffff:0:0/96, own global/ULA, or own link-local.
+  ;; True iff 16-byte ip is admitted on the native IPv6 wire (rejects ::ffff:0:0/96 and 64:ff9b::/96).
+  (def- wire-addr-admit-p ((ip str)) -> bool
+    (and (fx= (len ip) 16)
+         (v6a/os-net-v6-wire-addr-ok
+           (v6-hextet ip 0) (v6-hextet ip 1) (v6-hextet ip 2) (v6-hextet ip 3)
+           (v6-hextet ip 4) (v6-hextet ip 5) (v6-hextet ip 6) (v6-hextet ip 7))))
+
+  ;; True iff 16-byte src-ip is a martian IPv6 source (Section 3.1 / 4.3): ::, ::1, multicast,
+  ;; ::ffff:0:0/96, 64:ff9b::/96, own global/ULA, or own link-local.
   (def os-net-ipv6-martian-src-p ((src-ip str) (own-ip str) (own-ll str)) -> bool
     (or (not (fx= (len src-ip) 16))
-        (os-net-ipv6-unspecified-p src-ip)
-        (os-net-ipv6-loopback-p src-ip)
-        (os-net-ipv6-multicast-p src-ip)
-        (os-net-ipv6-mapped-v4-p src-ip)
+        (not (v6a/os-net-v6-wire-src-ok
+               (v6-hextet src-ip 0) (v6-hextet src-ip 1) (v6-hextet src-ip 2) (v6-hextet src-ip 3)
+               (v6-hextet src-ip 4) (v6-hextet src-ip 5) (v6-hextet src-ip 6) (v6-hextet src-ip 7)))
         (and (fx= (len own-ip) 16) (equal src-ip own-ip))
         (and (fx= (len own-ll) 16) (equal src-ip own-ll))))
+
+  ;; Derive local TCPv6 MSS from effective PMTU via os_net_ipv6_access (1,220 B off-link floor).
+  (def os-net-ipv6-pmtu-mss ((on-link bool) (ifc-mtu i64)) -> i64
+    (v6a/os-net-v6-pmtu-mss (if on-link 1 0) ifc-mtu))
 
   ;; Accumulate big-endian 16-bit one's-complement sum over s[i..n).
   (def- csum-sum-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -331,7 +351,7 @@
         (fx= nh (IPV6-NEXT-UDP))
         (fx= nh (IPV6-NEXT-ICMPV6))))
 
-  ;; Parse and validate a fixed 40-byte IPv6 packet (drops all extension headers and martian sources).
+  ;; Parse and validate a fixed 40-byte IPv6 packet (delegates header/wire checks to os_net_ipv6_access).
   (def os-net-ipv6-parse ((buf str) (own-ip str) (own-ll str)) -> (res/Result Ipv6Packet str)
     (let ((blen (len buf)))
       (if (fx< blen (IPV6-HDR-LEN))
@@ -341,25 +361,26 @@
                (nh (byte buf 6))
                (hlim (byte buf 7))
                (src (sub buf 8 24))
-               (dst (sub buf 24 40)))
+               (dst (sub buf 24 40))
+               (udp-cs (if (and (fx= nh (IPV6-NEXT-UDP)) (fx>= plen 8)
+                                (fx<= (fx+ (IPV6-HDR-LEN) plen) blen))
+                         (u16-be buf (fx+ (IPV6-HDR-LEN) 6))
+                         1)))
           (cond
-            ((not (fx= ver 6)) (res/Err "ERR_NET_PROTO"))
+            ((not (v6a/os-net-v6-hdr-ok ver nh hlim udp-cs)) (res/Err "ERR_NET_PROTO"))
             ((fx> (fx+ (IPV6-HDR-LEN) plen) blen) (res/Err "ERR_NET_PROTO"))
-            ((fx< hlim 1) (res/Err "ERR_NET_PROTO"))
-            ((not (ipv6-next-hdr-allowed-p nh)) (res/Err "ERR_NET_PROTO"))
             ((os-net-ipv6-martian-src-p src own-ip own-ll) (res/Err "ERR_NET_PROTO"))
+            ((not (wire-addr-admit-p dst)) (res/Err "ERR_NET_PROTO"))
             (t (res/Ok (make-ipv6packet src dst nh hlim plen
                                         (sub buf (IPV6-HDR-LEN) (fx+ (IPV6-HDR-LEN) plen))))))))))
 
-  ;; Build a fixed 40-byte IPv6 packet (rejects unnormalized IPv4-mapped addresses and bad next-hdr).
+  ;; Build a fixed 40-byte IPv6 packet (delegates wire address & header checks to os_net_ipv6_access).
   (def os-net-ipv6-build ((src-ip str) (dst-ip str) (next-hdr i64) (hop-limit i64)
                           (payload str)) -> (res/Result str str)
     (let ((plen (len payload)))
       (cond
-        ((or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))) (res/Err "ERR_ARG"))
-        ((or (os-net-ipv6-mapped-v4-p src-ip) (os-net-ipv6-mapped-v4-p dst-ip)) (res/Err "ERR_ARG"))
-        ((not (ipv6-next-hdr-allowed-p next-hdr)) (res/Err "ERR_ARG"))
-        ((or (fx< hop-limit 1) (fx> hop-limit 255)) (res/Err "ERR_ARG"))
+        ((or (not (wire-addr-admit-p src-ip)) (not (wire-addr-admit-p dst-ip))) (res/Err "ERR_ARG"))
+        ((not (v6a/os-net-v6-hdr-ok 6 next-hdr hop-limit 1)) (res/Err "ERR_ARG"))
         ((fx> plen 65535) (res/Err "ERR_SIZE"))
         (t
          (let* (((sb !strbuf) (strbuf-new (fx+ 40 plen)))
@@ -390,7 +411,8 @@
                (csum (u16-be payload 6)))
           (cond
             ((or (fx< ulen 8) (not (fx= ulen plen))) (res/Err "ERR_NET_PROTO"))
-            ((fx= csum 0) (res/Err "ERR_NET_PROTO"))
+            ((not (v6a/os-net-v6-hdr-ok 6 (IPV6-NEXT-UDP) (IPV6-TX-HOP-LIMIT) csum))
+             (res/Err "ERR_NET_PROTO"))
             ((not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-UDP) (sub payload 0 ulen)) 0))
              (res/Err "ERR_NET_PROTO"))
             (t (res/Ok (make-ipv6udpdatagram src-ip dst-ip sport dport ulen csum
@@ -486,7 +508,7 @@
            ((s3 !strbuf) (strbuf-push-str! s2 mac)))
       (strbuf-to-str s3)))
 
-  ;; True iff 16-byte ip is invalid as an NDP target (wrong len, multicast, ::, ::1, or ::ffff:0:0/96).
+  ;; True iff 16-byte ip is invalid as an NDP target (wrong len, multicast, ::, ::1, ::ffff:0:0/96, or 64:ff9b::/96).
   (def- ndp-target-invalid-p ((ip str)) -> bool
     (if (not (fx= (len ip) 16))
       t
@@ -496,7 +518,8 @@
           ((fx= b0 0)
            (or (os-net-ipv6-unspecified-p ip)
                (os-net-ipv6-loopback-p ip)
-               (os-net-ipv6-mapped-v4-p ip)))
+               (os-net-ipv6-mapped-v4-p ip)
+               (os-net-ipv6-nat64-p ip)))
           (t nil)))))
 
   ;; Build an NS frame assuming src-mac, src-ll-ip, and target-ip have already been validated.
@@ -688,7 +711,13 @@
                ((and (not (ndpcache-t1-mode c0)) (null (ndpcache-entries c0)))
                 c0)
                (t (os-net-ndp-cache-sweep c0 now-ms)))))
-      (if (or (not (linkfactsv6-link-up lf)) (linkfactsv6-quarantined lf))
+      (if (not (and (v6a/os-net-v6-ndp-tx-ok
+                      (length (ndpcache-entries c))
+                      (if (linkfactsv6-quarantined lf) 1 0)
+                      (if (linkfactsv6-link-up lf) 0 1))
+                    (v6a/os-net-v6-ndp-cache-ok
+                      (length (ndpcache-entries c)) (ndpcache-max-entries c)
+                      (count-pending (ndpcache-entries c) 0) (ndpcache-max-pending c))))
         (cons nil c)
         (let ((mac (linkfactsv6-mac lf))
               (ll (linkfactsv6-link-local-ipv6 lf)))
@@ -815,7 +844,12 @@
                   (equal tlla-mac (linkfactsv6-mac lf))
                   (not (equal tlla-mac eth-src-mac)))
               (Ipv6RxDrop "ndp_na_tlla_invalid" c))
-             ((not (has-pending-p (ndpcache-entries c) target (ndpcache-ifc-epoch c)))
+             ((not (v6a/os-net-v6-ndp-na-ok
+                     (ipv6packet-hop-limit pkt)
+                     (if solicited 1 0)
+                     (if (equal tlla-mac eth-src-mac) 1 0)
+                     (if (has-pending-p (ndpcache-entries c) target (ndpcache-ifc-epoch c)) 1 0)
+                     (if (fx= (ndpcache-ifc-epoch c) (linkfactsv6-ifc-epoch lf)) 1 0)))
               (Ipv6RxDrop "ndp_na_no_pending" c))
              (t
               (let* ((es1 (remove-entry (ndpcache-entries c) target nil))
@@ -914,6 +948,7 @@
                     ((res/Ok icmp)
                      (let ((tp (icmpv6packet-icmp-type icmp)))
                        (cond
+                         ((not (v6a/os-net-v6-icmp-type-ok tp)) (Ipv6RxDrop "icmpv6_drop_type" c))
                          ((fx= tp (ICMPV6-TYPE-NS)) (handle-ndp-ns lf c eth-src-mac pkt icmp now-ms))
                          ((fx= tp (ICMPV6-TYPE-NA)) (handle-ndp-na lf c eth-src-mac pkt icmp now-ms))
                          ((fx= tp (ICMPV6-TYPE-ECHO-REQ))

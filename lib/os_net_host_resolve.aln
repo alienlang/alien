@@ -7,7 +7,7 @@
 
 (module os_net_host_resolve
   (export
-    dns-addrs-to-raw tls-read-http-loop os-net-host-loop-resolve)
+    dns-addrs-to-raw tls-read-http-loop os-net-host-loop-resolve os-net-host-loop-resolve-v3)
 
   (import os_net_host_state :as hs)
   (import os_net_profiles :as prof)
@@ -207,10 +207,11 @@
   ;; Run S3 speculative classification/route selection and S3 gated commit using host elapsed monotonic ms.
   (def- resolve-finish-s3 ((hst hs/HostLoopState) (op-id i64) (addrs (list str))
                           (ticket (? route/DnsSourceTicket)) (from-cache bool)
-                          (cache-exp i64) (used-res bool)) -> hs/HostResolveOut !io
+                          (cache-exp i64) (used-res bool)
+                          (v6-norm-fn (? (fn (str) i64)))) -> hs/HostResolveOut !io
     (let* ((p0 (hs/hostloopstate-pipe hst))
            (s3-now-ms (th/os-net-tls-now-ms))
-           (spec (pipe/net-s3-speculative p0 op-id addrs ticket from-cache cache-exp))
+           (spec (pipe/net-s3-speculative-v3 p0 op-id addrs ticket from-cache cache-exp v6-norm-fn nil))
            (gc (pipe/net-s3-gated-commit-at p0 op-id spec s3-now-ms))
            (hst1 (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe gc))))
       (if (not (pipe/piperesult-ok gc))
@@ -219,7 +220,8 @@
 
   ;; Execute S1..S3 with real host elapsed monotonic clock and <= 1 bounded refresh on S1-to-S3 expiry.
   (def- host-loop-resolve-step ((hst-sync hs/HostLoopState) (op-id i64) (url-str str)
-                                (allow-retry bool)) -> hs/HostResolveOut (!io !fs-ro !try)
+                                (allow-retry bool)
+                                (v6-norm-fn (? (fn (str) i64)))) -> hs/HostResolveOut (!io !fs-ro !try)
     (let* ((p0 (hs/hostloopstate-pipe hst-sync))
            (s1-now-ms (th/os-net-tls-now-ms))
            (s1 (pipe/net-s1-name-gate-at p0 op-id url-str s1-now-ms)))
@@ -239,11 +241,14 @@
                  ((equal code "ip_literal")
                   (let ((rb (hs/ipv4-dotted-to-bytes host)))
                     (if (fx= (len rb) 4)
-                      (resolve-finish-s3 hst1 op-id (list rb) nil nil 0 nil)
-                      (hs/make-hostresolveout nil "ERR_NOSYS" hst1 nil nil nil))))
+                      (resolve-finish-s3 hst1 op-id (list rb) nil nil 0 nil v6-norm-fn)
+                      (match (url/os-net-ipv6-to-bytes host)
+                        ((res/Err _) (hs/make-hostresolveout nil "ERR_NOSYS" hst1 nil nil nil))
+                        ((res/Ok ip6b)
+                         (resolve-finish-s3 hst1 op-id (list ip6b) nil nil 0 nil v6-norm-fn))))))
                  ((equal code "host_map")
                   (resolve-finish-s3 hst1 op-id (hs/find-hostmap-raw (prof/netpolicy-hostmap pol) host)
-                                     nil nil 0 nil))
+                                     nil nil 0 nil v6-norm-fn))
                  ((equal code "cache_hit")
                   (let* ((op (get (cs/netbrokerstate-ops st1) op-id))
                          (slot (get (cs/netbrokerstate-slots st1) (cs/oprecord-slot-id op)))
@@ -255,15 +260,15 @@
                          (ce (cdr ck)))
                     (if (null ce)
                       (if allow-retry
-                        (host-loop-resolve-step hst2 op-id url-str nil)
+                        (host-loop-resolve-step hst2 op-id url-str nil v6-norm-fn)
                         (hs/make-hostresolveout nil "ERR_NET_DNS_EXPIRED" hst2 nil nil t))
                       (let ((r-out (resolve-finish-s3 hst2 op-id (route/dnscacheentry-addrs ce)
                                                       (route/dnscacheentry-ticket ce) t
-                                                      (route/dnscacheentry-expires-ms ce) t)))
+                                                      (route/dnscacheentry-expires-ms ce) t v6-norm-fn)))
                         (if (and (not (hs/hostresolveout-ok r-out))
                                  (equal (hs/hostresolveout-code r-out) "cache_expired_miss"))
                           (if allow-retry
-                            (host-loop-resolve-step (hs/hostresolveout-state r-out) op-id url-str nil)
+                            (host-loop-resolve-step (hs/hostresolveout-state r-out) op-id url-str nil v6-norm-fn)
                             (hs/make-hostresolveout nil "ERR_NET_DNS_EXPIRED"
                                                     (hs/hostresolveout-state r-out) nil nil t))
                           r-out)))))
@@ -272,15 +277,21 @@
                     ((res/Err ef) (hs/make-hostresolveout nil (cdr ef) (car ef) nil nil t))
                     ((res/Ok okv)
                      (let ((hst2 (car okv)) (lits (car (cdr okv))) (tkt (cdr (cdr okv))))
-                       (resolve-finish-s3 hst2 op-id lits tkt nil 0 t)))))
+                       (resolve-finish-s3 hst2 op-id lits tkt nil 0 t v6-norm-fn)))))
                  (t (hs/make-hostresolveout nil "ERR_STATE" hst1 nil nil nil))))))))))
 
-  ;; Run S1..S3 (name gate, optional DoH exchange, S3 speculative classify + gated commit) for op-id.
-  (def os-net-host-loop-resolve ((hst hs/HostLoopState) (op-id i64) (url-str str))
+  ;; Run S1..S3 with optional pure IPv6 S0 normalization callback (v3 Section 3.1; nil -> ERR_NOSYS on IPv6).
+  (def os-net-host-loop-resolve-v3 ((hst hs/HostLoopState) (op-id i64) (url-str str)
+                                    (v6-norm-fn (? (fn (str) i64))))
     -> hs/HostResolveOut (!io !fs-ro !try)
     (let* ((st-pre (pipe/netpipestate-broker (hs/hostloopstate-pipe hst)))
            (ops-pre (cs/netbrokerstate-ops st-pre))
            (hst-sync (if (has ops-pre op-id)
                        (hs/sync-dom-prov-in hst (cs/oprecord-owner-dom (get ops-pre op-id)))
                        hst)))
-      (host-loop-resolve-step hst-sync op-id url-str t))))
+      (host-loop-resolve-step hst-sync op-id url-str t v6-norm-fn)))
+
+  ;; Run S1..S3 (name gate, optional DoH exchange, S3 speculative classify + gated commit) for op-id.
+  (def os-net-host-loop-resolve ((hst hs/HostLoopState) (op-id i64) (url-str str))
+    -> hs/HostResolveOut (!io !fs-ro !try)
+    (os-net-host-loop-resolve-v3 hst op-id url-str nil)))

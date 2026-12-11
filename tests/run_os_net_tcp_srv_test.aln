@@ -1,0 +1,751 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_tcp_srv_test.aln -- Wave anet-v3-1 TCP server & NS1..NS8 refinement suite.
+;;;
+;;; Covers docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 3.2, 7.1, 9.1-9.2:
+;;;   S1 -- Live net-mint-listen-cap -> net-listen -> net-accept, family_mask, stale gen & uniqueness.
+;;;   S2 -- Bounded 0..9 FSM, backlog/accept-queue/per-source caps & separate 64/s SYN & cookie-ACK buckets.
+;;;   S3 -- Stateless SYN-cookie validation, one-use consumed-cookie ledger & fence secret rotation.
+;;;   S4 -- max_conns=1 pre_reserved dequeue, revocation between reads, ACCEPT-QUEUE-TTL, RFC 5961 & adopt.
+;;;   S5 -- End-to-end wrapper-to-root refinement, decoded-field hwm'+16*fhwm'+256*sinks' & mutant-kills.
+
+(import str :as s)
+(import result :as res)
+(import os_access :as oacc)
+(import os_net_abi :as abi)
+(import os_net_access :as acc)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6)
+(import os_net_core_state :as cs)
+(import os_net_core_state_v3 :as v3)
+(import os_net_core :as core)
+(import os_net_core_v2 :as corev2)
+(import os_net_loopback :as lb)
+(import os_net_tcp_access :as ta)
+(import os_net_tcp :as tcp)
+(import os_net_tcp_srv_access :as sa)
+(import os_net_tcp_srv :as srv)
+(import os_net_l2l3 :as l2)
+(import os_net_ipv6 :as ip6)
+(import os_net_native_dualstack :as ds)
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared Test Harness & Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Build a named boolean check pair.
+(def- ck ((name str) (okp bool)) -> (pair str bool) (cons name okp))
+
+;; Count failures in cs, printing each failing check to stderr.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null cs) fails)
+    ((cdr (car cs)) (tally sect (cdr cs) fails))
+    (t (progn
+         (print-err (cat "[FAIL] " sect ": " (car (car cs))))
+         (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Report one check section and return (vec total failed).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; Sum element idx across all vectors in rs.
+(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
+  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
+
+;; True iff Result is Ok.
+(def- res-ok-p ((r (res/Result any any))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; True iff Result is Err.
+(def- res-err-p ((r (res/Result any any))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; True iff NetOutcome succeeded (NetOk).
+(def- out-ok-p ((o abi/NetOutcome)) -> bool
+  (match (abi/netoutcome-res o) ((abi/NetOk) t) (_ nil)))
+
+;; True iff NetOutcome is pending (NetPending).
+(def- out-pending-p ((o abi/NetOutcome)) -> bool
+  (match (abi/netoutcome-res o) ((abi/NetPending) t) (_ nil)))
+
+;; Build a caller identity on boot 1.
+(def- mk-caller ((dom i64) (gen i64)) -> cs/NetCaller (cs/make-netcaller 1 dom gen))
+
+;; Construct a 32-byte non-zero deterministic digest filled with byte b.
+(def- digest32 ((b i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32) (strbuf-to-str sb) (digest32 b (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ b i) 255)))))
+
+;; Build a valid 30-byte ListenGrantSpec row for dom/lid/port with family-mask and zones.
+(def- mk-listen-row ((dom i64) (lid i64) (pmin i64) (pmax i64) (fmask i64) (zmask i64)) -> v6/ListenGrantSpec
+  (v6/make-listengrantspec dom lid fmask zmask 16 0 pmin pmax 8 8 4 65536 65536))
+
+;; Build a live backing NetCapRecord slot for dom on boot 1.
+(def- mk-slot ((sid i64) (dom i64) (dgen i64) (sep i64) (lease i64)) -> cs/NetCapRecord
+  (cs/make-netcaprecord sid (cs/NET-CAP-KIND-ENDPOINT) 0 0 0
+                        1 dom dgen 0 1 sep
+                        15 (lb/SINK-NET-LOOPBACK) 1 16
+                        0 0 0 0 0 0 "" 8080 8080
+                        4 0 65536 65536 0 15 0 ""
+                        lease t 0 0 0 0 0))
+
+;; Build a clean NetBrokerState with domains 10, 11 (trusted) & 12 (untrusted) and certified ListenGrantSpec rows.
+(def- mk-broker ((rows (list v6/ListenGrantSpec))) -> cs/NetBrokerState
+  (let* ((lan-ifc (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 10) 24
+                                              (prof/os-net-ipv4-bytes 0 0 0 0) 1500))
+         (v6e (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) rows nil nil))
+         (d10 (prof/make-netdomainspec 10 nil t))
+         (d11 (prof/make-netdomainspec 11 nil t))
+         (d12 (prof/make-netdomainspec 12 t t))
+         (pol (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 7
+                                      (digest32 17 0 (strbuf-new 32)) (prof/os-net-zero-digest32)
+                                      (list d10 d11 d12) (list lan-ifc) nil nil nil nil v6e))
+         (st0 (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (sl11 (mk-slot 700 11 1 1 5000))
+         (sl11b (mk-slot 701 11 1 1 5000))
+         (sl10 (mk-slot 702 10 1 1 5000))
+         (sl12 (mk-slot 703 12 1 1 5000))
+         (slots (put (put (put (put (cs/netbrokerstate-slots st0) 700 sl11) 701 sl11b) 702 sl10) 703 sl12)))
+    (cs/net-broker-with-slots st0 slots 710 (len slots))))
+
+;; Build a valid 31-arg + family_mask SrvListenAuth fixture.
+(def- mk-listen-auth ((fmask i64) (rfbit i64) (bzone i64) (rcnt i64)) -> srv/SrvListenAuth
+  (srv/make-srvlistenauth
+    1 1 1 1 11 11 1 1 1 1 1 1 1000 5000 0 0
+    1 4 0 (if (fx= bzone 1) 8 16) 3 16 0 8080 8090
+    4 16 8080 bzone 1 1 fmask rfbit rcnt))
+
+;; Build a valid 25-arg + family_mask + (ifc-epoch, listen-gen) SrvAcceptAuth fixture.
+(def- mk-accept-auth-ep ((fmask i64) (pfbit i64) (pzone i64) (lopen i64)
+                         (croom i64) (iep i64) (lgen i64)) -> srv/SrvAcceptAuth
+  (srv/make-srvacceptauth
+    1 1 1 1 11 11 1 1 1 1 1 1 1000 5000 0 0
+    1 12 0 (if (fx= pzone 1) 8 16) 3 lopen pzone 1 croom fmask pfbit iep lgen))
+
+;; Build a valid SrvAcceptAuth fixture defaulting to ifc-epoch = 1, listen-gen = 1.
+(def- mk-accept-auth ((fmask i64) (pfbit i64) (pzone i64) (lopen i64) (croom i64)) -> srv/SrvAcceptAuth
+  (mk-accept-auth-ep fmask pfbit pzone lopen croom 1 1))
+
+;; Build a live SrvLiveAuth snapshot.
+(def- mk-live-auth ((live i64) (anc i64) (lease i64) (ep i64) (q i64)) -> srv/SrvLiveAuth
+  (srv/make-srvliveauth live anc lease ep q))
+
+;; Deterministic pure test SynCookiePort binding (secret-ep, dst-port, src-port, ifc-id, ifc-ep, lgen, peer-isn, mss-idx).
+(def- mk-test-cookie-port () -> srv/SynCookiePort
+  (let ((mk (lambda ((sep i64) (dip str) (dp i64) (sip str) (sp i64)
+                     (iid i64) (iep i64) (lg i64) (pisn i64) (midx i64))
+              (let ((h (fxand (fx+ (fx* sep 65537)
+                                   (fx+ (fx* dp 131)
+                                        (fx+ (fx* sp 257)
+                                             (fx+ (fx* iid 17)
+                                                  (fx+ (fx* iep 4099)
+                                                       (fx+ (fx* lg 8191) pisn))))))
+                              1073741823)))
+                (fxor (fxshl h 2) (fxand midx 3))))))
+    (srv/make-syncookieport
+      mk
+      (lambda ((tag i64) (sep i64) (dip str) (dp i64) (sip str) (sp i64)
+               (iid i64) (iep i64) (lg i64) (pisn i64))
+        (let* ((midx (fxand tag 3))
+               (exp (funcall mk sep dip dp sip sp iid iep lg pisn midx)))
+          (cons (fx= (ta/os-net-tcp-u32 tag) (ta/os-net-tcp-u32 exp)) midx))))))
+
+;; Extract first SrvEmitSeg server ISN from a TcpSrvStepOut command list (or -1).
+(def- first-emit-seq ((cmds (list srv/TcpSrvOutCmd))) -> i64
+  (if (null cmds)
+    -1
+    (match (car cmds)
+      ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ sq _ _ _ _ _) sq)
+      (_ (first-emit-seq (cdr cmds))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Section 1: Live net-mint-listen-cap -> net-listen -> net-accept
+;; ---------------------------------------------------------------------------
+
+;; Verify public mint/listen/accept API, cross-domain refusal, family_mask, stale gen & uniqueness.
+(def- test-s1-live-listen-accept () -> (list (pair str bool))
+  (let* ((row-v4 (mk-listen-row 11 1 8080 8080 1 1))
+         (row-v6 (mk-listen-row 11 2 8081 8081 2 1))
+         (st0 (mk-broker (list row-v4 row-v6)))
+         (c11 (mk-caller 11 1))
+         (c10 (mk-caller 10 1))
+         (c12 (mk-caller 12 1))
+         ;; Cross-domain mint refused; untrusted domain refused; kernel-init & self-domain succeed
+         (m-xdom (corev2/net-mint-listen-cap st0 c10 nil 700 1 0 row-v4))
+         (m-untr (corev2/net-mint-listen-cap st0 c12 nil 703 1 0 (mk-listen-row 12 3 8080 8080 1 1)))
+         (m-ok-r (corev2/net-mint-listen-cap st0 c11 nil 700 1 0 row-v4))
+         (st1 (car (res/ok-val m-ok-r)))
+         ;; Kernel-init mint for second row on slot 701
+         (m-k-r (corev2/net-mint-listen-cap st1 c10 t 701 1 0 row-v6))
+         (st2 (car (res/ok-val m-k-r)))
+         ;; Wrong family refused: row-v4 (family_mask=1) rejects IPv6 [::1]:8080
+         (l-badfam (core/net-listen st2 c11 700 "tcp://[::1]:8080"))
+         ;; Wrong family refused: row-v6 (family_mask=2) rejects IPv4 127.0.0.1:8081
+         (l-badfam2 (core/net-listen st2 c11 701 "tcp://127.0.0.1:8081"))
+         ;; Valid listen on row-v4
+         (l-ok (core/net-listen st2 c11 700 "tcp://127.0.0.1:8080"))
+         (st3 (cs/netcallresult-state l-ok))
+         (hid (abi/netoutcome-handle (cs/netcallresult-outcome l-ok)))
+         (hgen (abi/netoutcome-handle-gen (cs/netcallresult-outcome l-ok)))
+         ;; Atomic live-listener uniqueness: duplicate open on same certified row refused!
+         (l-dup (core/net-listen st3 c11 700 "tcp://127.0.0.1:8080"))
+         ;; Stale handle-gen on net-accept refused
+         (a-stale (core/net-accept st3 c11 hid (fx+ hgen 1)))
+         ;; Empty accept queue returns pending cleanly
+         (a-pend (core/net-accept st3 c11 hid hgen))
+         ;; Enqueue a pending child into v3-ext and dequeue via verbatim net-accept
+         (ext-enq (res/ok-val (v3/v3-enqueue-accept-handle (cs/net-broker-v3-ext-or-empty st3) hid 901 16)))
+         (st4 (cs/net-broker-with-v3-ext st3 ext-enq))
+         (a-ok (core/net-accept st4 c11 hid hgen))
+         ;; Wrong peer family refused by os-net-tcp-srv-accept-allowed-p (v4-only row rejects v6 peer bit 2)
+         (a-wf (not (srv/os-net-tcp-srv-accept-allowed-p (mk-accept-auth 1 2 1 1 1) nil 0))))
+    (list
+      (ck "S1: net-mint-listen-cap refuses cross-domain & untrusted domain; allows self & kernel-init"
+          (and (res-err-p m-xdom) (res-err-p m-untr) (res-ok-p m-ok-r) (res-ok-p m-k-r)))
+      (ck "S1: direct family_mask check refuses IPv6 on v4-only row & IPv4 on v6-only row"
+          (and (not (out-ok-p (cs/netcallresult-outcome l-badfam)))
+               (not (out-ok-p (cs/netcallresult-outcome l-badfam2)))))
+      (ck "S1: verbatim net-listen succeeds & atomic uniqueness rejects duplicate open on same row"
+          (and (out-ok-p (cs/netcallresult-outcome l-ok))
+               (fx>= hid 1) (fx>= hgen 1)
+               (not (out-ok-p (cs/netcallresult-outcome l-dup)))))
+      (ck "S1: verbatim net-accept rejects stale handle-gen & wrong peer family, returns pending then dequeues"
+          (and (not (out-ok-p (cs/netcallresult-outcome a-stale)))
+               (out-pending-p (cs/netcallresult-outcome a-pend))
+               (out-ok-p (cs/netcallresult-outcome a-ok))
+               (fx= (abi/netoutcome-handle (cs/netcallresult-outcome a-ok)) 901)
+               a-wf)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Section 2: 0..9 FSM, Backlog/Queue/Per-Source Caps & 64/s Rate Buckets
+;; ---------------------------------------------------------------------------
+
+;; Send n SYNs from distinct source IPs (or same IP when same-src=t) and count admitted SYNs.
+(def- send-syn-burst ((tbl srv/TcpSrvTable) (lid i64) (live srv/SrvLiveAuth)
+                      (same-src bool) (idx i64) (rem i64) (ok-cnt i64)) -> (pair srv/TcpSrvTable i64)
+  (if (fx<= rem 0)
+    (cons tbl ok-cnt)
+    (let* ((sip (if same-src "10.0.0.5" (cat "10.0." (str (fx/ idx 200)) "." (str (fx+ 1 (fx- idx (fx* (fx/ idx 200) 200)))))))
+           (r (srv/os-net-tcp-srv-on-syn tbl lid live sip (fx+ 40000 idx) (fx+ 1000 idx)
+                                         (fx+ 50000 idx) 1460 2 1 1000))
+           (admitted (and (equal (srv/tcpsrvstepout-err-code r) "")
+                          (not (null (srv/tcpsrvstepout-cmds r))))))
+      (send-syn-burst (srv/tcpsrvstepout-table r) lid live same-src
+                      (fx+ idx 1) (fx- rem 1) (if admitted (fx+ ok-cnt 1) ok-cnt)))))
+
+;; Verify 0..9 FSM transitions, gen saturation, MAX-SYN-BACKLOG/ACCEPT-QUEUE, per-source<=4 & 64/s buckets.
+(def- test-s2-fsm-caps-and-buckets () -> (list (pair str bool))
+  (let* ((fsm-ok (and (fx= (sa/os-net-tcp-srv-state-step 0 0 1) 1)
+                      (fx= (sa/os-net-tcp-srv-state-step 1 1 1) 2)
+                      (fx= (sa/os-net-tcp-srv-state-step 1 2 1) 3)
+                      (fx= (sa/os-net-tcp-srv-state-step 2 3 1) 3)
+                      (fx= (sa/os-net-tcp-srv-state-step 3 4 0) 4)
+                      (fx= (sa/os-net-tcp-srv-state-step 4 6 0) 5)
+                      (fx= (sa/os-net-tcp-srv-state-step 5 3 1) 0)
+                      (fx= (sa/os-net-tcp-srv-state-step 3 6 0) 6)
+                      (fx= (sa/os-net-tcp-srv-state-step 6 3 1) 7)
+                      (fx= (sa/os-net-tcp-srv-state-step 7 4 0) 9)
+                      (fx= (sa/os-net-tcp-srv-state-step 9 7 0) 0)
+                      (fx= (sa/os-net-tcp-srv-state-step 3 8 0) 0)
+                      (fx= (sa/os-net-tcp-srv-gen-next 4503599627370495) 4503599627370495)
+                      (sa/os-net-tcp-srv-gen-saturated-p 4503599627370495)))
+         (tbl0 (srv/os-net-tcp-srv-table-new 8 64))
+         (la (mk-listen-auth 1 1 2 0))
+         (live (mk-live-auth 1 1 1 1 0))
+         ;; Reject out-of-range backlog (> 32), accept-queue (> 16), and family/req-family-bit mismatch (M2)
+         (bad-bl (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 33 16 8 1000))
+         (bad-aq (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 32 17 8 1000))
+         (bad-fam-bit (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 6 "::1" 8080 1 1 1500 nil nil 32 16 8 1000))
+         ;; Open stateful listener with max-backlog=32, max-accept=16, max-conns=8
+         (tbl1 (res/ok-val (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 32 16 8 1000)))
+         ;; Explicit peer MSS < floor (536 for IPv4) refused with ERR_ARG (L3)
+         (r-low-mss (srv/os-net-tcp-srv-on-syn tbl1 1 live "10.0.0.88" 41001 500 600 200 2 1 1000))
+         ;; Duplicate (src, port, isn) treated as SYN+ACK retransmit without duplicating backlog entry (M3)
+         (r-dup1 (srv/os-net-tcp-srv-on-syn tbl1 1 live "10.0.0.77" 41002 900 901 1460 2 1 1000))
+         (r-dup2 (srv/os-net-tcp-srv-on-syn (srv/tcpsrvstepout-table r-dup1) 1 live "10.0.0.77" 41002 900 999 1460 2 1 1001))
+         (dup-bl-len (length (srv/tcplistener-syn-backlog (get (srv/tcpsrvtable-listeners (srv/tcpsrvstepout-table r-dup2)) 1))))
+         ;; Per-source cap <= 4: 5 SYNs from same IP admit 4, reject 5th; different IP still admitted!
+         (b-same (send-syn-burst tbl1 1 live t 0 5 0))
+         (r-other (srv/os-net-tcp-srv-on-syn (car b-same) 1 live "10.0.0.99" 41000 777 888 1460 2 1 1000))
+         ;; Separate 64/s SYN rate bucket: fresh listener admits exactly 64 of 70 SYNs in 1 second
+         (tbl2 (res/ok-val (srv/os-net-tcp-srv-listen-open tbl0 la 2 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 32 16 8 1000)))
+         (b-64 (send-syn-burst tbl2 2 live nil 0 70 0))
+         (lsn2 (get (srv/tcpsrvtable-listeners (car b-64)) 2))
+         ;; Backlog stayed capped at <= 32 even after 64 SYNs (fair eviction)
+         (bl-len (length (srv/tcplistener-syn-backlog lsn2)))
+         ;; Listen close removes row from map so listen-id can be reused (L4)
+         (tbl-cl (srv/os-net-tcp-srv-listen-close tbl1 1))
+         (reopen-ok (srv/os-net-tcp-srv-listen-open tbl-cl la 1 2 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 32 16 8 1005)))
+    (list
+      (ck "S2: 10-state 0..9 FSM transitions, invalidation & ACC_MAX_ID gen saturation" fsm-ok)
+      (ck "S2: listen-open enforces MAX-SYN-BACKLOG <= 32, MAX-ACCEPT-QUEUE <= 16 & family/bit parity (M2)"
+          (and (res-err-p bad-bl) (res-err-p bad-aq) (res-err-p bad-fam-bit)))
+      (ck "S2: explicit peer MSS < floor refused (L3), duplicate SYN is retx (M3) & close allows reopen (L4)"
+          (and (equal (srv/tcpsrvstepout-err-code r-low-mss) "ERR_ARG")
+               (fx= dup-bl-len 1)
+               (res-ok-p reopen-ok)))
+      (ck "S2: per-source cap <= 4 blocks 5th SYN from same IP while admitting distinct IP"
+          (and (fx= (cdr b-same) 4)
+               (equal (srv/tcpsrvstepout-err-code r-other) "")))
+      (ck "S2: separate 64/s SYN bucket admits exactly 64/70 and caps stateful backlog <= 32"
+          (and (fx= (cdr b-64) 64) (fx<= bl-len 32))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Section 3: Stateless SYN-Cookie, One-Use Ledger & Fence Rotation
+;; ---------------------------------------------------------------------------
+
+;; Verify stateless SYN-cookie promotion, one-use replay rejection after child retirement & fence rotation.
+(def- test-s3-syn-cookie-ledger-and-fence () -> (list (pair str bool))
+  (let* ((tbl0 (srv/os-net-tcp-srv-table-new 8 64))
+         (la (mk-listen-auth 1 1 2 0))
+         (aa (mk-accept-auth 1 1 2 1 1))
+         (aa-bad-ep (mk-accept-auth-ep 1 1 2 1 1 99 1))
+         (aa-bad-lgen (mk-accept-auth-ep 1 1 2 1 1 1 99))
+         (live (mk-live-auth 1 1 1 1 0))
+         (cp (mk-test-cookie-port))
+         ;; Missing SynCookiePort when require-cookie=t fails closed ERR_NOSYS
+         (no-cp (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 t nil 32 16 8 1000))
+         (tbl1 (res/ok-val (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 t cp 32 16 8 1000)))
+         ;; SYN in cookie mode emits cookie ISN with 0 half-open backlog entries
+         (r-syn (srv/os-net-tcp-srv-on-syn tbl1 1 live "10.0.0.2" 50001 10000 0 1460 2 1 1000))
+         (cookie-isn (first-emit-seq (srv/tcpsrvstepout-cmds r-syn)))
+         (tbl2 (srv/tcpsrvstepout-table r-syn))
+         (bl-empty (null (srv/tcplistener-syn-backlog (get (srv/tcpsrvtable-listeners tbl2) 1))))
+         ;; H3 & N3/V3W1-R2-L01 mutant-kills: mismatched ifc-epoch, listen-gen, peer-zone,
+         ;; peer-family-bit, or PUBLIC peer-zone=3 MUST be refused by promote-cookie-ack!
+         (r-bad-ep (srv/os-net-tcp-srv-on-ack tbl2 1 aa-bad-ep "10.0.0.2" 50001 10001 (fx+ cookie-isn 1) 2 1 1001))
+         (r-bad-lg (srv/os-net-tcp-srv-on-ack tbl2 1 aa-bad-lgen "10.0.0.2" 50001 10001 (fx+ cookie-isn 1) 2 1 1001))
+         (r-bad-pz (srv/os-net-tcp-srv-on-ack tbl2 1 aa "10.0.0.2" 50001 10001 (fx+ cookie-isn 1) 1 1 1001))
+         (r-bad-pf (srv/os-net-tcp-srv-on-ack tbl2 1 aa "10.0.0.2" 50001 10001 (fx+ cookie-isn 1) 2 2 1001))
+         (aa-pub (mk-accept-auth 1 1 3 1 1))
+         (r-pub-pz (srv/os-net-tcp-srv-on-ack tbl2 1 aa-pub "10.0.0.2" 50001 10001 (fx+ cookie-isn 1) 3 1 1001))
+         ;; Invalid cookie tag refused
+         (r-badck (srv/os-net-tcp-srv-on-ack tbl2 1 aa "10.0.0.2" 50001 10001 (fx+ cookie-isn 99) 2 1 1001))
+         ;; Valid final ACK promotes child and records one-use consumed cookie
+         (r-ack (srv/os-net-tcp-srv-on-ack tbl2 1 aa "10.0.0.2" 50001 10001 (fx+ cookie-isn 1) 2 1 1001))
+         (tbl3 (srv/tcpsrvstepout-table r-ack))
+         ;; Dequeue AND retire child early; replay of exact same cookie ACK MUST still be rejected!
+         (acc1 (res/ok-val (srv/os-net-tcp-srv-accept tbl3 1 aa 1002)))
+         (tbl4 (srv/os-net-tcp-srv-conn-retire (car acc1) (tcp/tcpconn-tcp-id (cdr acc1))))
+         (r-replay (srv/os-net-tcp-srv-on-ack tbl4 1 aa "10.0.0.2" 50001 10001 (fx+ cookie-isn 1) 2 1 1003))
+         ;; 2-epoch rotation: second SYN cookie issued in epoch 1 survives 1 rotation (to prev_epoch=1)
+         (r-syn2 (srv/os-net-tcp-srv-on-syn tbl4 1 live "10.0.0.3" 50002 20000 0 1460 2 1 1004))
+         (ck2 (first-emit-seq (srv/tcpsrvstepout-cmds r-syn2)))
+         (tbl5 (srv/os-net-tcp-srv-rotate-cookie-secret (srv/tcpsrvstepout-table r-syn2) 1))
+         (r-ack2 (srv/os-net-tcp-srv-on-ack tbl5 1 aa "10.0.0.3" 50002 20001 (fx+ ck2 1) 2 1 1005))
+         ;; Interface fence rotates past BOTH epochs & evicts old-epoch queued children (M4)!
+         (r-syn3 (srv/os-net-tcp-srv-on-syn (srv/tcpsrvstepout-table r-ack2) 1 live "10.0.0.4" 50003 30000 0 1460 2 1 1006))
+         (ck3 (first-emit-seq (srv/tcpsrvstepout-cmds r-syn3)))
+         (tbl6 (srv/os-net-tcp-srv-on-ifc-fence (srv/tcpsrvstepout-table r-syn3) 1 2))
+         (fence-q-empty (null (srv/tcplistener-accept-queue (get (srv/tcpsrvtable-listeners tbl6) 1))))
+         (r-ack3 (srv/os-net-tcp-srv-on-ack tbl6 1 (mk-accept-auth-ep 1 1 2 1 1 2 1) "10.0.0.4" 50003 30001 (fx+ ck3 1) 2 1 1007)))
+    (list
+      (ck "S3: require-syn-cookie without SynCookiePort fails closed ERR_NOSYS"
+          (res-err-p no-cp))
+      (ck "S3: stateless SYN emits cookie with 0 backlog & rejects bad cookie/epoch/gen/zone/family (H3/N3)"
+          (and bl-empty (fx>= cookie-isn 0)
+               (not (equal (srv/tcpsrvstepout-err-code r-bad-ep) ""))
+               (not (equal (srv/tcpsrvstepout-err-code r-bad-lg) ""))
+               (not (equal (srv/tcpsrvstepout-err-code r-bad-pz) ""))
+               (not (equal (srv/tcpsrvstepout-err-code r-bad-pf) ""))
+               (not (equal (srv/tcpsrvstepout-err-code r-pub-pz) ""))
+               (not (equal (srv/tcpsrvstepout-err-code r-badck) ""))))
+      (ck "S3: valid cookie ACK promotes & one-use ledger rejects replay even after child retirement"
+          (and (equal (srv/tcpsrvstepout-err-code r-ack) "")
+               (not (equal (srv/tcpsrvstepout-err-code r-replay) ""))))
+      (ck "S3: 2-epoch rotation accepts prev-epoch cookie; ifc fence kills pre-fence cookies & old queued children (M4)"
+          (and (equal (srv/tcpsrvstepout-err-code r-ack2) "")
+               fence-q-empty
+               (not (equal (srv/tcpsrvstepout-err-code r-ack3) "")))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Section 4: max_conns=1 pre_reserved, Revocation, TTL, RFC 5961 & Adopt
+;; ---------------------------------------------------------------------------
+
+;; Helper: burst n bad-ACK segments to verify challenge-ACK rate limiting (C1/H01/M5).
+(def- burst-challenges ((tbl srv/TcpSrvTable) (tid i64) (live srv/SrvLiveAuth)
+                        (seg tcp/TcpSegment) (rem i64) (emitted i64)) -> i64
+  (if (fx<= rem 0)
+    emitted
+    (let ((r (srv/os-net-tcp-srv-on-seg tbl tid live seg 1050)))
+      (burst-challenges (srv/tcpsrvstepout-table r) tid live seg (fx- rem 1)
+                        (if (not (null (srv/tcpsrvstepout-cmds r))) (fx+ emitted 1) emitted)))))
+
+;; Helper: clone TcpConn with a specific TCP state for FIN-WAIT-1/FIN-WAIT-2 FSM tests (NS1).
+(def- conn-with-state ((c tcp/TcpConn) (st i64)) -> tcp/TcpConn
+  (tcp/make-tcpconn
+    (tcp/tcpconn-tcp-id c) (tcp/tcpconn-tcp-gen c) (tcp/tcpconn-retired c) st
+    (tcp/tcpconn-conn-id c) (tcp/tcpconn-conn-gen c)
+    (tcp/tcpconn-slot-id c) (tcp/tcpconn-slot-epoch c)
+    (tcp/tcpconn-restore-id-lo c) (tcp/tcpconn-restore-id-hi c) (tcp/tcpconn-reseed-epoch c)
+    (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c) (tcp/tcpconn-family c)
+    (tcp/tcpconn-local-ip c) (tcp/tcpconn-local-port c)
+    (tcp/tcpconn-peer-ip c) (tcp/tcpconn-peer-port c)
+    (tcp/tcpconn-eff-mtu c) (tcp/tcpconn-mss c)
+    (tcp/tcpconn-snd-una c) (tcp/tcpconn-snd-nxt c) (tcp/tcpconn-snd-wnd c)
+    (tcp/tcpconn-snd-wl1 c) (tcp/tcpconn-snd-wl2 c) (tcp/tcpconn-max-snd-wnd c)
+    (tcp/tcpconn-rcv-nxt c) (tcp/tcpconn-rcv-right-edge c)
+    (tcp/tcpconn-rx-cap c) (tcp/tcpconn-rx-credit-used c) (tcp/tcpconn-rcv-wnd c)
+    (tcp/tcpconn-tx-cap c) (tcp/tcpconn-tx-sent-data c) (tcp/tcpconn-tx-acked-data c)
+    (tcp/tcpconn-tx-buf c) (tcp/tcpconn-tx-ranges c)
+    (tcp/tcpconn-rx-buf c) (tcp/tcpconn-ooo-segs c)
+    (tcp/tcpconn-srtt-ms c) (tcp/tcpconn-rttvar-ms c) (tcp/tcpconn-rto-ms c)
+    (tcp/tcpconn-rtt-seq c) (tcp/tcpconn-rtt-send-ms c)
+    (tcp/tcpconn-cwnd c) (tcp/tcpconn-ssthresh c) (tcp/tcpconn-dup-acks c)
+    (tcp/tcpconn-last-tx-ms c) (tcp/tcpconn-retx-count c) (tcp/tcpconn-zwp-count c)
+    (tcp/tcpconn-persist-armed c) (tcp/tcpconn-timer-exp-ms c)
+    (tcp/tcpconn-challenge-win c) (tcp/tcpconn-is-tls c) (tcp/tcpconn-conn-open c)
+    (tcp/tcpconn-read-closed c) (tcp/tcpconn-fin-queued c) (tcp/tcpconn-fin-sent c)
+    (tcp/tcpconn-peer-fin c) (tcp/tcpconn-invalidated c)
+    (tcp/tcpconn-caller-close-witness c) (tcp/tcpconn-hs-bytes-used c)
+    (tcp/tcpconn-tw-reserved-held c)))
+
+;; Verify max_conns=1 promote+dequeue, H4 double-promote refusal, C1/H01 seg validation, NS1 FIN-WAIT-1/2,
+;; revocation between reads (incl. RST), ACCEPT-QUEUE-TTL, challenge rate limit & RFC 5961.
+(def- test-s4-adopt-ttl-revocation-and-rfc5961 () -> (list (pair str bool))
+  (let* ((tbl0 (srv/os-net-tcp-srv-table-new 8 8))
+         (la (mk-listen-auth 1 1 2 0))
+         ;; max-conns = 1 listener to test H4: 2nd promotion at room=1 MUST fail!
+         (tbl1 (res/ok-val (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 32 16 1 1000)))
+         ;; Passive adoption reserves TW slot + 1 conn credit, clamps MSS, sets pre_reserved=t
+         (ad1 (res/ok-val (srv/os-net-tcp-srv-adopt tbl1 1 "10.0.0.9" 51000 100 200 0 2 1 1000)))
+         (tbl2 (car ad1))
+         (ch1 (cdr ad1))
+         ;; H4: second promotion while room=1 already reserved MUST fail ERR_QUOTA!
+         (ad-2nd-fail (srv/os-net-tcp-srv-adopt tbl2 1 "10.0.0.11" 51002 150 250 1460 2 1 1001))
+         (mss-clamped (fx= (tcp/tcpconn-mss (srv/srvpendingchild-conn ch1)) 536))
+         (tw-res1 (tcp/tcptwtable-reserved (srv/tcpsrvtable-tw-table tbl2)))
+         ;; max_conns = 1 (live_conn_room = 0): pre_reserved=t projects eff_conn_room=1 into os-net-accept-allowed-core!
+         (aa-zero-room (mk-accept-auth 1 1 2 1 0))
+         (acc-ok (srv/os-net-tcp-srv-accept tbl2 1 aa-zero-room 1010))
+         (no-pr-denied (not (srv/os-net-tcp-srv-accept-allowed-p aa-zero-room nil 10)))
+         (tbl3 (car (res/ok-val acc-ok)))
+         (c1 (cdr (res/ok-val acc-ok)))
+         (tid (tcp/tcpconn-tcp-id c1))
+         (rcv0 (tcp/tcpconn-rcv-nxt c1))
+         (snd0 (tcp/tcpconn-snd-nxt c1))
+         (live-ok (mk-live-auth 1 1 1 1 0))
+         (live-rev (mk-live-auth 0 1 1 1 0))
+         ;; C1 / H01: wrong-seq data segment MUST be dropped (0 cmds, rcv-nxt unchanged)!
+         (seg-wrong-seq (tcp/make-tcpsegment 51000 8080 (fx+ rcv0 50) snd0 20 (tcp/TCP-FLAG-ACK) 65535 0 0 0 "forged"))
+         (r-wrong-seq (srv/os-net-tcp-srv-on-seg tbl3 tid live-ok seg-wrong-seq 1015))
+         (rcv-after-forged (tcp/tcpconn-rcv-nxt (get (srv/tcpsrvtable-active-conns (srv/tcpsrvstepout-table r-wrong-seq)) tid)))
+         ;; C1 / H01: bad-ACK data segment emits rate-limited challenge ACK (never delivers bytes)!
+         (seg-bad-ack (tcp/make-tcpsegment 51000 8080 rcv0 (fx+ snd0 50000) 20 (tcp/TCP-FLAG-ACK) 65535 0 0 0 "forged"))
+         (chal-cnt (burst-challenges tbl3 tid live-ok seg-bad-ack 15 0))
+         ;; Valid data segment charges rx-credit & decrements rcv-wnd
+         (seg-dat (tcp/make-tcpsegment 51000 8080 rcv0 snd0 20 (tcp/TCP-FLAG-ACK) 65535 0 0 0 "hi"))
+         (r-dat (srv/os-net-tcp-srv-on-seg tbl3 tid live-ok seg-dat 1020))
+         (c-after-dat (get (srv/tcpsrvtable-active-conns (srv/tcpsrvstepout-table r-dat)) tid))
+         ;; H5 (NS1): FIN in FIN-WAIT-2 transitions via state-step to TIME-WAIT (not CLOSE-WAIT!)
+         (c-fw2 (conn-with-state c-after-dat (ta/TCP-FIN-WAIT-2)))
+         (tbl-fw2 (srv/tcpsrvtable-with-active-conns
+                    (srv/tcpsrvstepout-table r-dat)
+                    (put (srv/tcpsrvtable-active-conns (srv/tcpsrvstepout-table r-dat)) tid c-fw2)))
+         (seg-fin (tcp/make-tcpsegment 51000 8080 (fx+ rcv0 2) snd0 20 (fxor (tcp/TCP-FLAG-FIN) (tcp/TCP-FLAG-ACK)) 65535 0 0 0 ""))
+         (r-fw2-fin (srv/os-net-tcp-srv-on-seg tbl-fw2 tid live-ok seg-fin 1022))
+         (st-after-fw2 (tcp/tcpconn-state (get (srv/tcpsrvtable-active-conns (srv/tcpsrvstepout-table r-fw2-fin)) tid)))
+         ;; Revocation between reads: revoked authority cuts off 0-byte FIN, 0-byte RST & TX!
+         (r-fin-rev (srv/os-net-tcp-srv-on-seg (srv/tcpsrvstepout-table r-dat) tid live-rev seg-fin 1025))
+         (seg-rst (tcp/make-tcpsegment 51000 8080 (fx+ rcv0 2) snd0 20 (tcp/TCP-FLAG-RST) 65535 0 0 0 ""))
+         (r-rst-rev (srv/os-net-tcp-srv-on-seg (srv/tcpsrvstepout-table r-dat) tid live-rev seg-rst 1026))
+         (tx-ok (srv/os-net-tcp-srv-tx-cut (sa/SRV-ESTABLISHED) live-ok))
+         (tx-rev (not (srv/os-net-tcp-srv-tx-cut (sa/SRV-ESTABLISHED) live-rev)))
+         ;; ACCEPT-QUEUE-TTL (30,000 ms) eviction releases pre-reserved TW slot & conn credit
+         (ad2 (res/ok-val (srv/os-net-tcp-srv-adopt tbl1 1 "10.0.0.10" 51001 300 400 1460 2 1 1000)))
+         (tbl-swept (srv/os-net-tcp-srv-sweep-accept-queue (car ad2) 1 31001))
+         (tw-after-sweep (tcp/tcptwtable-reserved (srv/tcpsrvtable-tw-table tbl-swept)))
+         (q-after-sweep (srv/tcplistener-accept-queue (get (srv/tcpsrvtable-listeners tbl-swept) 1)))
+         ;; Passive SYN-RCVD (2) vs Synchronized ESTABLISHED (3) RFC 5961 (12-arg seg-ok)
+         (p-rst-eq (sa/os-net-tcp-srv-seg-ok 2 1 0 0 100 100 65535 200 200 200 65535 0))
+         (p-rst-iw (sa/os-net-tcp-srv-seg-ok 2 1 0 0 105 100 65535 200 200 200 65535 0))
+         (p-syn (sa/os-net-tcp-srv-seg-ok 2 0 1 0 100 100 65535 200 200 200 65535 0))
+         (s-rst-eq (sa/os-net-tcp-srv-seg-ok 3 1 0 0 100 100 65535 200 200 200 65535 0))
+         (s-rst-iw (sa/os-net-tcp-srv-seg-ok 3 1 0 0 105 100 65535 200 200 200 65535 0))
+         (s-rst-oow (sa/os-net-tcp-srv-seg-ok 3 1 0 0 99 100 65535 200 200 200 65535 0))
+         (s-oow-dat (sa/os-net-tcp-srv-seg-ok 3 0 0 1 100 100 10 200 200 200 65535 11))
+         ;; Opus N2 (RFC 9293): plen > 0 in post-peer-FIN states (4, 5, 8, 9) dropped; plen=0 ACK in 4 accepted
+         (pf-cw (sa/os-net-tcp-srv-seg-ok 4 0 0 1 100 100 65535 200 200 200 65535 1))
+         (pf-la (sa/os-net-tcp-srv-seg-ok 5 0 0 1 100 100 65535 200 200 200 65535 1))
+         (pf-cl (sa/os-net-tcp-srv-seg-ok 8 0 0 1 100 100 65535 200 200 200 65535 1))
+         (pf-tw (sa/os-net-tcp-srv-seg-ok 9 0 0 1 100 100 65535 200 200 200 65535 1))
+         (pf-cw0 (sa/os-net-tcp-srv-seg-ok 4 0 0 1 100 100 65535 200 200 200 65535 0)))
+    (list
+      (ck "S4: passive adopt clamps MSS >= 536, reserves TW & conn credit; 2nd promote at room=1 fails (H4)"
+          (and mss-clamped (fx= tw-res1 1) (srv/srvpendingchild-pre-reserved ch1) (res-err-p ad-2nd-fail)))
+      (ck "S4: max_conns=1 (live_conn_room=0) dequeues with pre_reserved=t and fails without it"
+          (and (res-ok-p acc-ok) no-pr-denied))
+      (ck "S4: C1/H01 wrong-seq/out-of-window data refused, rx-credit/rcv-wnd charged & challenge ACKs rate-limited"
+          (and (null (srv/tcpsrvstepout-cmds r-wrong-seq))
+               (fx= rcv-after-forged rcv0)
+               (fx= (tcp/tcpconn-rx-credit-used c-after-dat) 2)
+               (fx= (tcp/tcpconn-rcv-wnd c-after-dat) 65533)
+               (fx= chal-cnt (tcp/TCP-MAX-CHALLENGE-PER-SEC))
+               (fx= s-oow-dat 0)))
+      (ck "S4: H5/NS1 FIN from FIN-WAIT-2 transitions via state-step to TIME-WAIT"
+          (fx= st-after-fw2 (ta/TCP-TIME-WAIT)))
+      (ck "S4: revocation between reads blocks 0-byte FIN, 0-byte RST (M5) & TX cut"
+          (and (equal (srv/tcpsrvstepout-err-code r-dat) "")
+               (equal (srv/tcpsrvstepout-err-code r-fin-rev) "ERR_REVOKED")
+               (match (car (srv/tcpsrvstepout-cmds r-fin-rev))
+                 ((srv/SrvNotifyState _ _ st ec) (and (fx= st (sa/SRV-CLOSED)) (equal ec "ERR_REVOKED")))
+                 (_ nil))
+               (equal (srv/tcpsrvstepout-err-code r-rst-rev) "ERR_REVOKED")
+               (null (srv/tcpsrvstepout-cmds r-rst-rev))
+               tx-ok tx-rev))
+      (ck "S4: ACCEPT-QUEUE-TTL (30 s) evicts stale pending child and releases reserved TW & conn credit"
+          (and (null q-after-sweep) (fx= tw-after-sweep 0)
+               (fx= (srv/tcpsrvtable-total-reserved-conns tbl-swept) 0)))
+      (ck "S4: passive SYN-RCVD vs synchronized ESTABLISHED RFC 5961 RST/SYN & post-FIN payload drop (N2)"
+          (and (fx= p-rst-eq 2) (fx= p-rst-iw 0) (fx= p-syn 1)
+               (fx= s-rst-eq 2) (fx= s-rst-iw 1) (fx= s-rst-oow 0)
+               (fx= pf-cw 0) (fx= pf-la 0) (fx= pf-cl 0) (fx= pf-tw 0) (fx= pf-cw0 2))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Section 5: Wrapper-to-Root Refinement, Decoded Fields & Mutant-Kills
+;; ---------------------------------------------------------------------------
+
+;; Verify end-to-end wrapper->root refinement, hwm'+16*fhwm'+256*sinks' & cached/hard-coded mutants.
+(def- test-s5-refinement-and-mutants () -> (list (pair str bool))
+  (let* (;; 1. Exact 31-arg listen & 25-arg accept wrapper-to-root parity + argument-substitute mutant-kills
+         (la-ok (mk-listen-auth 3 1 1 0))
+         (la-stale-gen (srv/make-srvlistenauth
+                         1 1 1 1 11 11 1 2 1 1 1 1 1000 5000 0 0
+                         1 4 0 8 3 16 0 8080 8090 4 16 8080 1 1 1 3 1 0))
+         (la-untrusted (srv/make-srvlistenauth
+                         1 1 1 1 11 11 1 1 1 1 1 1 1000 5000 0 1
+                         1 4 0 8 3 16 0 8080 8090 4 16 8080 1 1 1 3 1 0))
+         (la-dead-anc (srv/make-srvlistenauth
+                        1 0 1 1 11 11 1 1 1 1 1 1 1000 5000 0 0
+                        1 4 0 8 3 16 0 8080 8090 4 16 8080 1 1 1 3 1 0))
+         (la-bad-fam (mk-listen-auth 1 2 1 0))
+         (la-pub-zone (mk-listen-auth 3 1 3 0))
+         ;; Accept mutant-kills: closed lsn-open=0, stale caller-gen, untrusted, bad family
+         (aa-ok (mk-accept-auth 3 1 1 1 1))
+         (aa-closed (mk-accept-auth 3 1 1 0 1))
+         (aa-stale-gen (srv/make-srvacceptauth
+                         1 1 1 1 11 11 1 2 1 1 1 1 1000 5000 0 0
+                         1 12 0 8 3 1 1 1 1 3 1 1 1))
+         (aa-bad-fam (mk-accept-auth 1 2 1 1 1))
+         ;; 2. Exact os-acc-hwm-recv decoded-field refinement: packed_r = hwm' + 16*fhwm' + 256*sinks'
+         (r-ok (oacc/os-acc-hwm-recv 0 0 15 1 0 15 10 11))
+         (d-hwm (fxand r-ok 15))
+         (d-fhwm (fxand (fxshr r-ok 4) 15))
+         (d-sinks (fxshr r-ok 8))
+         (j-ok (sa/os-net-loopback-join-ok r-ok 1 0 15 10 11 1 1))
+         ;; Cross-domain src_hwm=2 => dst_fhwm'=2 => rejected by os-net-loopback-join-ok!
+         (r-hi (oacc/os-acc-hwm-recv 0 0 15 2 0 15 10 11))
+         (j-hi (not (sa/os-net-loopback-join-ok r-hi 2 0 15 10 11 1 1)))
+         ;; Error sentinel -1 from os-acc-hwm-recv MUST fail closed!
+         (r-err (oacc/os-acc-hwm-recv 0 0 15 99 0 15 10 11))
+         (j-err (not (sa/os-net-loopback-join-ok r-err 0 0 15 10 11 1 1)))
+         ;; Absent bit 8 (SINK-NET-LOOPBACK) MUST fail closed!
+         (j-no8 (not (sa/os-net-loopback-join-ok r-ok 1 0 7 10 11 1 1)))
+         ;; 3. Payload-bearing FIN (ev_class=3, has_fin=1) requires BOTH data_ok=1 AND terminal_ok=1
+         (ev-df-ok (sa/os-net-loopback-event-class-ok 3 12 1 1 1))
+         (ev-df-bad (not (sa/os-net-loopback-event-class-ok 3 12 1 1 0)))
+         ;; 4. Upper-domain boundary (ACC_MAX_ID = 2^52 - 1 vs 2^52)
+         (hi-ok (sa/os-net-tcp-srv-valid-id-p 4503599627370495))
+         (hi-bad (not (sa/os-net-tcp-srv-valid-id-p 4503599627370496))))
+    (list
+      (ck "S5: listen wrapper-to-root & mutant-kills (caller-gen, dom-untrusted, anc-alive, family-mask, PUBLIC)"
+          (and (srv/os-net-tcp-srv-listen-allowed-p la-ok 0 8)
+               (not (srv/os-net-tcp-srv-listen-allowed-p la-stale-gen 0 8))
+               (not (srv/os-net-tcp-srv-listen-allowed-p la-untrusted 0 8))
+               (not (srv/os-net-tcp-srv-listen-allowed-p la-dead-anc 0 8))
+               (not (srv/os-net-tcp-srv-listen-allowed-p la-bad-fam 0 8))
+               (not (srv/os-net-tcp-srv-listen-allowed-p la-pub-zone 0 8))))
+      (ck "S5: accept wrapper-to-root & mutant-kills (lsn-open=0, caller-gen, family-mask)"
+          (and (srv/os-net-tcp-srv-accept-allowed-p aa-ok nil 0)
+               (not (srv/os-net-tcp-srv-accept-allowed-p aa-closed nil 0))
+               (not (srv/os-net-tcp-srv-accept-allowed-p aa-stale-gen nil 0))
+               (not (srv/os-net-tcp-srv-accept-allowed-p aa-bad-fam nil 0))))
+      (ck "S5: exact os-acc-hwm-recv hwm'+16*fhwm'+256*sinks' decoded-field refinement & -1/hwm=2/no-bit8 refusal"
+          (and (fx= d-hwm 1) (fx= d-fhwm 0) (fx= d-sinks 15)
+               (fx= (fxand (fxshr r-hi 4) 15) 2)
+               j-ok j-hi (fx= r-err -1) j-err j-no8))
+      (ck "S5: payload-bearing FIN requires BOTH data_ok & terminal_ok; upper-domain 2^52-1 boundary"
+          (and ev-df-ok ev-df-bad hi-ok hi-bad)))))
+
+;; Verify live os-net-ds-listen -> on-syn -> on-ack -> os-net-ds-accept (H03/H04/M03),
+;; same-domain vs cross-domain hwm=2 live through loopback-publish-event (H5/H02), and HTTP-only refusal.
+(def- test-s6-live-ds-and-loopback-confinement () -> (list (pair str bool))
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec 9 nil t) (prof/make-netdomainspec 10 nil t)))
+         (own4 (prof/os-net-ipv4-bytes 192 168 1 20))
+         (gw4 (prof/os-net-ipv4-bytes 192 168 1 1))
+         (ifcs (list (prof/make-netinterfacespec 1 1 own4 24 gw4 1500)))
+         ;; Row 1: TCP loopback listener with max_conns = 2; Row 2: HTTP-only listener (scheme=8, not TCP=16)
+         (lg-tcp (v6/make-listengrantspec 9 1 3 3 16 0 8080 8080 2 8 4 65536 65536))
+         (lg-http (v6/make-listengrantspec 9 2 1 1 8 0 8081 8081 2 8 4 65536 65536))
+         (lb-same (v6/make-loopbackbindspec 9 9 8080 8080 1 2 0))
+         (lb-cross (v6/make-loopbackbindspec 10 9 8080 8080 1 2 0))
+         (v6-ext (v6/make-netpolicyv6ext
+                   (fxor (v6/V6FLAG-ALLOW-IPV4-GATEWAY) (v6/V6FLAG-ALLOW-TCP-LISTEN))
+                   (list lg-tcp lg-http) (list lb-same lb-cross) nil))
+         (grants (list (prof/make-netgrantspec
+                         9 1 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                         8 1 16 0 0 0 0 0 0 8080 8080 2 0 4096 4096 0 63 0 "" "127.0.0.1")
+                       (prof/make-netgrantspec
+                         10 2 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                         8 1 16 0 0 0 0 0 0 8080 8080 2 0 4096 4096 0 63 0 "" "127.0.0.1")))
+         (pol (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 15 z32 z32
+                                      doms ifcs nil nil nil grants v6-ext))
+         ;; HTTP-only listener row (scheme=1, port 8081) MUST also be rejected for LoopbackBindSpec!
+         (bad-lb-pol (prof/make-netpolicy-v6
+                       (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 15 z32 z32
+                       doms ifcs nil nil nil grants
+                       (v6/make-netpolicyv6ext
+                         (fxor (v6/V6FLAG-ALLOW-IPV4-GATEWAY) (v6/V6FLAG-ALLOW-TCP-LISTEN))
+                         (list lg-http)
+                         (list (v6/make-loopbackbindspec 10 9 8081 8081 1 2 0)) nil)))
+         (http-lb-rej (res-err-p (prof/os-net-policy-validate bad-lb-pol)))
+         (st0 (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (lk (l2/make-linkfacts-virtio 1 1 t own-hw own4 24 1500))
+         ;; H04: max-listeners = 2 MUST still leave max-tw = 64 (not shrunk to 2)!
+         (d0 (ds/os-net-ds-init st0 lk nil 1000 nil 2))
+         (tw-cap-ok (and (fx= (srv/tcpsrvtable-max-listeners (ds/dualstackstate-tcp-srv d0)) 2)
+                         (fx= (tcp/tcptwtable-max-entries (srv/tcpsrvtable-tw-table (ds/dualstackstate-tcp-srv d0))) 64)))
+         (c9 (cs/make-netcaller 1 9 1))
+         (d1 (res/ok-val (ds/os-net-ds-mint-listen-cap d0 c9 100 lg-tcp 0)))
+         (d2 (res/ok-val (ds/os-net-ds-mint-listen-cap d1 c9 101 lg-http 0)))
+         ;; HTTP-only listener row MUST reject tcp:// loopback bind!
+         (http-rej (ds/os-net-ds-listen d2 c9 101 "tcp://127.0.0.1:8081" 1000 nil nil))
+         ;; Live TCP listen -> SYN -> ACK (expired head child at t=1000, live 2nd child at t=30000) -> accept at t=32000!
+         (lr (ds/os-net-ds-listen d2 c9 100 "tcp://127.0.0.1:8080" 1000 nil nil))
+         (d3 (car lr))
+         (hid (abi/netoutcome-handle (cdr lr)))
+         (hgen (abi/netoutcome-handle-gen (cdr lr)))
+         (live (mk-live-auth 1 1 1 1 0))
+         (aa1 (srv/make-srvacceptauth 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 0 1 12 0 24 3 1 1 1 2 3 1 1 1))
+         (s1 (ds/os-net-ds-srv-on-syn d3 hid live "127.0.0.1" 52001 100 200 1460 1 1 1000))
+         (a1 (ds/os-net-ds-srv-on-ack (car s1) hid aa1 "127.0.0.1" 52001 101 201 1 1 1001))
+         (s2 (ds/os-net-ds-srv-on-syn (car a1) hid live "127.0.0.1" 52002 300 400 1460 1 1 30000))
+         (a2 (ds/os-net-ds-srv-on-ack (car s2) hid aa1 "127.0.0.1" 52002 301 401 1 1 30001))
+         ;; H03: at sample-ms = 32000, child 1 (t=1001) is expired (>30s), child 2 (t=30001) is live and dequeued!
+         (acc-r (ds/os-net-ds-accept (car a2) c9 hid hgen 32000))
+         ;; NS7 / H02 live loopback-publish-event: same-domain hwm=2 succeeds, cross-domain hwm=2 fails!
+         (pm0 (cs/netbrokerstate-principals st0))
+         (p9-hi (cs/net-principal-with-prov (get pm0 9) 2 0 15 nil))
+         (p10-hi (cs/net-principal-with-prov (get pm0 10) 2 0 15 nil))
+         (st-hi (cs/net-broker-with-principals st0 (put (put pm0 9 p9-hi) 10 p10-hi)
+                                               (cs/netbrokerstate-next-gen st0)))
+         (reg0 (lb/loopback-registry-new (list lb-same lb-cross)))
+         (reg1 (res/ok-val (lb/loopback-open-queue reg0 1 9 9 10 11 1 1 1 1 8080)))
+         (reg2 (res/ok-val (lb/loopback-open-queue reg1 2 10 9 20 21 1 1 1 1 8080)))
+         (fl-same (lb/make-provfloor 2 0 15 9))
+         (fl-cross (lb/make-provfloor 2 0 15 10))
+         (ev-same (lb/make-loopbackevent (lb/LB-CLASS-DATA) 9 9 10 11 1 1 nil "SAME" fl-same))
+         (ev-cross (lb/make-loopbackevent (lb/LB-CLASS-DATA) 10 9 20 21 1 1 nil "XDOM" fl-cross))
+         (reg3 (res/ok-val (lb/loopback-enqueue reg2 1 ev-same)))
+         (reg4 (res/ok-val (lb/loopback-enqueue reg3 2 ev-cross)))
+         (pub-same (lb/loopback-publish-event st-hi reg4 1 1005 0 0 0 0 t t))
+         (pub-cross (lb/loopback-publish-event st-hi reg4 2 1005 0 0 0 0 t t)))
+    (list
+      (ck "S6: H04 max-listeners=2 preserves dedicated max-tw=64; HTTP-only row rejects tcp:// & TCP loopback"
+          (and tw-cap-ok (not (out-ok-p (cdr http-rej))) http-lb-rej))
+      (ck "S6: H03/M03 live os-net-ds-listen -> on-syn -> on-ack -> os-net-ds-accept sweeps expired head child"
+          (out-ok-p (cdr acc-r)))
+      (ck "S6: H5/H02 NS7 live loopback-publish-event permits same-domain hwm=2 and blocks cross-domain hwm=2"
+          (and (lb/loopbackpubresult-ok pub-same)
+               (not (lb/loopbackpubresult-ok pub-cross)))))))
+
+;; Build a deterministic n-byte payload string for > 64 KiB streaming tests (Opus N1).
+(def- mk-bytes ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (mk-bytes n (fx+ i 1) (strbuf-push-byte! sb 65))))
+
+;; True iff cmds contains a SrvEmitSeg ACK with window >= min-wnd.
+(def- has-ack-wnd-p ((cmds (list srv/TcpSrvOutCmd)) (min-wnd i64)) -> bool
+  (if (null cmds)
+    nil
+    (match (car cmds)
+      ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ _ _ fl wnd _ _)
+       (if (and (fx= fl (tcp/TCP-FLAG-ACK)) (fx>= wnd min-wnd)) t (has-ack-wnd-p (cdr cmds) min-wnd)))
+      (_ (has-ack-wnd-p (cdr cmds) min-wnd)))))
+
+;; Stream chunks of size chunk-len via on-seg + rx-consume, returning (total-bytes . all-acks-ok).
+(def- stream-chunks-loop ((tbl srv/TcpSrvTable) (tid i64) (live srv/SrvLiveAuth)
+                          (chunk str) (seq i64) (snd i64) (rem i64)
+                          (tot i64) (acks-ok bool)) -> (pair srv/TcpSrvTable (pair i64 bool))
+  (if (fx<= rem 0)
+    (cons tbl (cons tot acks-ok))
+    (let* ((clen (len chunk))
+           (seg (tcp/make-tcpsegment 52002 8080 seq snd 20 (tcp/TCP-FLAG-ACK) 65535 0 0 0 chunk))
+           (r1 (srv/os-net-tcp-srv-on-seg tbl tid live seg 33000))
+           (d-ok (and (equal (srv/tcpsrvstepout-err-code r1) "")
+                      (has-ack-wnd-p (srv/tcpsrvstepout-cmds r1) 0)))
+           (r2 (srv/os-net-tcp-srv-rx-consume (srv/tcpsrvstepout-table r1) tid clen live 33001))
+           (w-ok (and (equal (srv/tcpsrvstepout-err-code r2) "")
+                      (has-ack-wnd-p (srv/tcpsrvstepout-cmds r2) 65535))))
+      (stream-chunks-loop (srv/tcpsrvstepout-table r2) tid live chunk
+                          (ta/os-net-tcp-u32 (fx+ seq clen)) snd (fx- rem 1)
+                          (fx+ tot clen) (and acks-ok d-ok w-ok)))))
+
+;; Verify Opus N1: > 64 KiB (80 KiB = 5 x 16 KiB) stream via on-seg + rx-consume + ds wrapper never stalls,
+;; and revoked authority blocks rx-consume window-update ACK emission.
+(def- test-s7-rx-consume-over-64k () -> (list (pair str bool))
+  (let* ((tbl0 (srv/os-net-tcp-srv-table-new 8 16))
+         (la (mk-listen-auth 1 1 1 0))
+         (tbl1 (res/ok-val (srv/os-net-tcp-srv-listen-open tbl0 la 1 1 700 1 11 4 "127.0.0.1" 8080 1 1 1500 nil nil 32 16 4 1000)))
+         (ad (res/ok-val (srv/os-net-tcp-srv-adopt tbl1 1 "127.0.0.1" 52002 1000 2000 1460 1 1 1000)))
+         (acc (res/ok-val (srv/os-net-tcp-srv-accept (car ad) 1 (mk-accept-auth 1 1 1 1 1) 1005)))
+         (tbl2 (car acc))
+         (c0 (cdr acc))
+         (tid (tcp/tcpconn-tcp-id c0))
+         (live-ok (mk-live-auth 1 1 1 1 0))
+         (live-rev (mk-live-auth 0 1 1 1 0))
+         (chunk16k (mk-bytes 16384 0 (strbuf-new 16384)))
+         ;; Stream 5 x 16 KiB = 81,920 B (> 64 KiB) across on-seg + rx-consume
+         (sr (stream-chunks-loop tbl2 tid live-ok chunk16k (tcp/tcpconn-rcv-nxt c0)
+                                 (tcp/tcpconn-snd-nxt c0) 5 0 t))
+         (tbl-end (car sr))
+         (tot-bytes (car (cdr sr)))
+         (acks-ok (cdr (cdr sr)))
+         (c-end (get (srv/tcpsrvtable-active-conns tbl-end) tid))
+         ;; Over-consume clamps rx-credit-used at 0 and rcv-wnd at 65,535
+         (r-clamp (srv/os-net-tcp-srv-rx-consume tbl-end tid 999999 live-ok 33010))
+         (c-clamp (get (srv/tcpsrvtable-active-conns (srv/tcpsrvstepout-table r-clamp)) tid))
+         ;; Revoked authority refuses rx-consume with ERR_REVOKED and 0 emitted frames
+         (r-rev (srv/os-net-tcp-srv-rx-consume tbl-end tid 1024 live-rev 33011))
+         ;; DualStackState wrapper os-net-ds-srv-rx-consume
+         (st0 (mk-broker (list (mk-listen-row 11 1 8080 8080 1 1))))
+         (lk (l2/make-linkfacts-virtio 1 1 t (l2/l2l3-mac-bytes 82 84 0 1 2 3)
+                                       (prof/os-net-ipv4-bytes 192 168 1 10) 24 1500))
+         (d0 (ds/os-net-ds-init st0 lk nil 1000 nil 4))
+         (d1 (ds/make-dualstackstate
+               (ds/dualstackstate-broker d0) (ds/dualstackstate-link d0)
+               (ds/dualstackstate-arp d0) (ds/dualstackstate-icmp-rate d0)
+               (ds/dualstackstate-gw-v4 d0) (ds/dualstackstate-v6-facts d0)
+               (ds/dualstackstate-ndp d0) (ds/dualstackstate-tcp-clients d0)
+               tbl-end (ds/dualstackstate-loopback d0) (ds/dualstackstate-next-ip-id d0)
+               (ds/dualstackstate-ifc-fsm d0) (ds/dualstackstate-tuple-tbl d0)))
+         (ds-rc (ds/os-net-ds-srv-rx-consume d1 tid 1024 live-ok 33012)))
+    (list
+      (ck "S7: > 64 KiB stream (81,920 B = 5 x 16 KiB) via on-seg + rx-consume never stalls & emits ACKs (N1)"
+          (and (fx= tot-bytes 81920)
+               acks-ok
+               (fx= (tcp/tcpconn-rx-credit-used c-end) 0)
+               (fx= (tcp/tcpconn-rcv-wnd c-end) 65535)))
+      (ck "S7: rx-consume clamps rx-credit-used at 0, reopens rcv-wnd to 65,535, gates on tx-ok & wraps in ds (N1)"
+          (and (fx= (tcp/tcpconn-rx-credit-used c-clamp) 0)
+               (fx= (tcp/tcpconn-rcv-wnd c-clamp) 65535)
+               (equal (srv/tcpsrvstepout-err-code r-rev) "ERR_REVOKED")
+               (null (srv/tcpsrvstepout-cmds r-rev))
+               (equal (srv/tcpsrvstepout-err-code (cdr ds-rc)) "")
+               (has-ack-wnd-p (srv/tcpsrvstepout-cmds (cdr ds-rc)) 65535))))))
+
+;; CLI entrypoint: run all 7 TCP server sections and exit 0 iff every check passes.
+(def xa-cli-main () -> i64 !io
+  (let* ((rs (list (section "S1: live net-mint-listen-cap -> net-listen -> net-accept" (test-s1-live-listen-accept))
+                   (section "S2: 0..9 FSM, caps & separate 64/s buckets" (test-s2-fsm-caps-and-buckets))
+                   (section "S3: stateless SYN-cookie, one-use ledger & fence rotation" (test-s3-syn-cookie-ledger-and-fence))
+                   (section "S4: max_conns=1 pre_reserved, revocation, TTL, RFC 5961 & adopt" (test-s4-adopt-ttl-revocation-and-rfc5961))
+                   (section "S5: wrapper-to-root refinement, decoded fields & mutant-kills" (test-s5-refinement-and-mutants))
+                   (section "S6: live dualstack projection, expired-head sweep & NS7 loopback" (test-s6-live-ds-and-loopback-confinement))
+                   (section "S7: > 64 KiB stream + rx-consume window-update ACK (N1)" (test-s7-rx-consume-over-64k))))
+         (tot (sum-at rs 0 0))
+         (fails (sum-at rs 1 0)))
+    (print (cat "=== os_net_tcp_srv test: " (str tot) " checks, " (str fails) " failed ==="))
+    (if (fx= fails 0) 0 1)))

@@ -1,0 +1,456 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_dualstack_test.aln -- Wave anet-v3-1 dual-stack IPv6, IPv4 gateway & V6_1..V6_6 suite.
+;;;
+;;; Covers docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 3.1, 7.1, 9.1-9.2:
+;;;   D1 -- Dual-stack IPv4/IPv6 + live TCP loopback E2E & interface fence (os_net_native_dualstack).
+;;;   D2 -- Exact per-case single-point (addr, family) normalization observations via opted-in os_net_ipv6_route
+;;;         (mapped AAAA, NAT64, native IPv6 DNS & literals, hosted no-scan, IPv4-only ERR_NOSYS).
+;;;   D3 -- Certified off-link IPv4 gateway routing & 3-case IPv4 ingress rule (both spoof directions refused).
+;;;   D4 -- Pending-only current-epoch NA completion, PTB/RA/RS/Redirect refusal & 1,280 B PMTU / 1,220 B MSS floor.
+;;;   D5 -- End-to-end V6_1..V6_6 wrapper-to-root refinement, upper-domain & argument-substitute mutant-kills.
+
+(import str :as s)
+(import result :as res)
+(import dns :as dns)
+(import os_net_abi :as abi)
+(import os_net_access :as acc)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_l2l3 :as l2)
+(import os_net_dns :as ndns)
+(import os_net_ipv6_access :as v6a)
+(import os_net_ipv6_route :as v6rt)
+(import os_net_ipv6 :as ip6)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_route :as rt)
+(import os_net_core_pipe :as pipe)
+(import os_net_tcp_srv :as tsrv)
+(import os_net_loopback :as lb)
+(import os_net_native_dualstack :as ds)
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared Test Harness & Builders
+;; ---------------------------------------------------------------------------
+
+;; Build a named boolean check pair.
+(def- ck ((name str) (okp bool)) -> (pair str bool) (cons name okp))
+
+;; Count failures in cs, printing each failing check to stderr.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null cs) fails)
+    ((cdr (car cs)) (tally sect (cdr cs) fails))
+    (t (progn
+         (print-err (cat "[FAIL] " sect ": " (car (car cs))))
+         (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Report one check section and return (vec total failed).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; Sum element idx across all vectors in rs.
+(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
+  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
+
+;; Build a 16-byte raw IPv6 address from 8 big-endian 16-bit hextets.
+(def- mk-v6 ((h0 i64) (h1 i64) (h2 i64) (h3 i64)
+             (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> str
+  (let* ((sb (strbuf-new 16))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h0 8)) (fxand h0 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h1 8)) (fxand h1 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h2 8)) (fxand h2 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h3 8)) (fxand h3 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h4 8)) (fxand h4 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h5 8)) (fxand h5 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h6 8)) (fxand h6 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h7 8)) (fxand h7 255))))
+    (strbuf-to-str sb)))
+
+;; Build a DNS wire response carrying one AAAA record for qname.
+(def- mk-aaaa-wire ((id i64) (qname str) (ttl i64) (addr16 str)) -> str
+  (let* ((q (res/ok-val (dns/dns-question qname (dns/dns-type-aaaa) (dns/dns-class-in))))
+         (rd (res/ok-val (dns/dns-rdata-aaaa-bytes addr16)))
+         (rr (res/ok-val (dns/dns-rr qname (dns/dns-type-aaaa) (dns/dns-class-in) ttl rd)))
+         (hdr (res/ok-val (dns/dns-header id t 0 nil nil t t nil nil nil 0)))
+         (msg (res/ok-val (dns/dns-message hdr (list q) (list rr) nil nil))))
+    (res/ok-val (dns/dns-encode-compressed msg))))
+
+;; Build a DNS wire response carrying one A record for qname.
+(def- mk-a-wire ((id i64) (qname str) (ttl i64) (addr4 str)) -> str
+  (let* ((q (res/ok-val (dns/dns-question qname (dns/dns-type-a) (dns/dns-class-in))))
+         (rd (res/ok-val (dns/dns-rdata-a-bytes addr4)))
+         (rr (res/ok-val (dns/dns-rr qname (dns/dns-type-a) (dns/dns-class-in) ttl rd)))
+         (hdr (res/ok-val (dns/dns-header id t 0 nil nil t t nil nil nil 0)))
+         (msg (res/ok-val (dns/dns-message hdr (list q) (list rr) nil nil))))
+    (res/ok-val (dns/dns-encode-compressed msg))))
+
+;; Build a dual-stack T2 broker state with IPv4 gateway, IPv6 ULA on-link prefix, ListenGrant & LoopbackBind.
+(def- mk-dualstack-fixture () -> (vec any)
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec 9 nil t) (prof/make-netdomainspec 10 nil t)))
+         (own6 (mk-v6 64768 1 0 0 0 0 0 32))
+         (gw6 (mk-v6 65152 0 0 0 0 0 0 1))
+         (ll6 (mk-v6 65152 0 0 0 0 0 0 32))
+         (own4 (prof/os-net-ipv4-bytes 192 168 1 20))
+         (gw4 (prof/os-net-ipv4-bytes 192 168 1 1))
+         (ifcs (list (prof/make-netinterfacespec-v4 1 1 own4 24 gw4 1500 t own6 64 gw6 ll6)))
+         (lg (v6p/make-listengrantspec 9 1 3 3 16 0 8080 8080 4 8 4 65536 65536))
+         (lb-spec (v6p/make-loopbackbindspec 10 9 8080 8080 1 2 0))
+         (v6-ext (v6p/make-netpolicyv6ext
+                   (fxor (v6p/V6FLAG-ALLOW-IPV4-GATEWAY) (v6p/V6FLAG-ALLOW-TCP-LISTEN))
+                   (list lg) (list lb-spec) nil))
+         (grants (list (prof/make-netgrantspec
+                         10 1 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                         8 1 16 0 0 0 0 0 0 8080 8080 2 0 4096 4096 0 63 0 "" "127.0.0.1")))
+         (pol (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM) 15 z32 z32
+                                      doms ifcs nil nil nil grants v6-ext))
+         (st0 (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (lk (l2/make-linkfacts-virtio 1 1 t own-hw own4 24 1500))
+         (v6f (ip6/make-linkfactsv6 1 1 t nil own-hw own6 64 gw6 ll6 1500))
+         (d0 (ds/os-net-ds-init st0 lk v6f 1000 nil 4)))
+    (vec d0 st0 lg own4 gw4 own-hw v6f)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Section D1: Dual-Stack Orchestrator & Live TCP Loopback E2E
+;; ---------------------------------------------------------------------------
+
+;; Verify dual-stack mint -> listen -> loopback ADMISSION/DATA/TERMINAL & interface fence.
+(def- test-d1-dualstack-e2e () -> (list (pair str bool))
+  (let* ((fx (mk-dualstack-fixture))
+         (d0 (at fx 0)) (lg (at fx 2))
+         (c9 (cs/make-netcaller 1 9 1))
+         (c10 (cs/make-netcaller 1 10 1))
+         (bad-mint (ds/os-net-ds-mint-listen-cap d0 c10 100 lg 0))
+         (d1 (res/ok-val (ds/os-net-ds-mint-listen-cap d0 c9 100 lg 0)))
+         (lr (ds/os-net-ds-listen d1 c9 100 "tcp://127.0.0.1:8080" 1000 nil nil))
+         (d2 (car lr))
+         (lok (match (abi/netoutcome-res (cdr lr)) ((abi/NetOk) t) (_ nil)))
+         (lb1 (ds/os-net-ds-loopback-connect d2 1 10 9 10 11 1 1 1 1 8080 1 100 0 0 1000))
+         (d3 (car lb1))
+         (lb2 (ds/os-net-ds-loopback-send d3 1 (lb/LB-CLASS-DATA) 10 9 10 11 1 1 nil "PING" 1 100 0 0 1001))
+         (d4 (car lb2))
+         (lb3 (ds/os-net-ds-loopback-send d4 1 (lb/LB-CLASS-TERMINAL) 10 9 10 11 1 1 t "" 1 100 0 0 1002))
+         ;; Interface fence bumps NDP ifc_epoch and clears NDP cache
+         (d5 (ds/os-net-ds-on-ifc-fence (car lb3) 1010))
+         (ep-bumped (fx= (ip6/ndpcache-ifc-epoch (ds/dualstackstate-ndp d5)) 2)))
+    (list
+      (ck "D1: dualstack ListenCap mint refuses cross-domain, accepts owner & net-listen succeeds"
+          (and (res/err-p bad-mint) lok))
+      (ck "D1: live TCP loopback E2E passes ADMISSION, DATA & TERMINAL"
+          (and (lb/loopbackpubresult-ok (cdr lb1))
+               (lb/loopbackpubresult-ok (cdr lb2))
+               (lb/loopbackpubresult-ok (cdr lb3))))
+      (ck "D1: interface fence bumps NDP ifc_epoch monotonically" ep-bumped))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Section D2: Exact Per-Case Single-Point Normalization Observations
+;; ---------------------------------------------------------------------------
+
+;; Build projected V6IfcRow list from NetInterfaceState map for v6-route-classify step counting.
+(def- proj-v6-rows ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))) -> (list v6rt/V6IfcRow)
+  (if (null ks)
+    nil
+    (let ((s (get ifcs (car ks))))
+      (cons (v6rt/make-v6ifcrow
+              (cs/netinterfacestate-ifc-id s) (cs/netinterfacestate-ifc-up s)
+              (cs/netinterfacestate-has-v6 s) (cs/netinterfacestate-ipv6 s)
+              (cs/netinterfacestate-link-local-ipv6 s) (cs/netinterfacestate-v6-prefix-len s)
+              (cs/netinterfacestate-gateway-ipv6 s))
+            (proj-v6-rows (cdr ks) ifcs)))))
+
+;; Verify all 5 exact per-case normalization observations via opted-in os_net_ipv6_route callbacks.
+;; Uses a failing-trap scan-cb on mapped/NAT64/hosted to prove 0 scan calls, and a live + deny-probe
+;; scan-cb on native IPv6 DNS & literals to prove both norm-cb and scan-cb are causally observed.
+(def- test-d2-single-point-normalization () -> (list (pair str bool))
+  (let* ((fx (mk-dualstack-fixture))
+         (ifcs (cs/netbrokerstate-ifcs (at fx 1)))
+         (ks (map-keys ifcs))
+         (rows (proj-v6-rows ks ifcs))
+         (mapped-v6 (mk-v6 0 0 0 0 0 65535 49320 311))
+         (nat64-v6 (mk-v6 100 65435 0 0 0 0 23992 55330))
+         (ula-onlink (mk-v6 64768 1 0 0 0 0 0 99))
+         (gua-pub (mk-v6 9734 18176 0 0 0 0 0 1))
+         (w-a (mk-a-wire 101 "dual.example" 60 (prof/os-net-ipv4-bytes 192 168 1 55)))
+         (w-map (mk-aaaa-wire 102 "dual.example" 60 mapped-v6))
+         (w-nat (mk-aaaa-wire 102 "dual.example" 60 nat64-v6))
+         (w-ula (mk-aaaa-wire 102 "dual.example" 60 ula-onlink))
+         (w-a-doh (mk-a-wire 0 "dual.example" 60 (prof/os-net-ipv4-bytes 93 184 216 34)))
+         (w-gua-doh (mk-aaaa-wire 0 "dual.example" 60 gua-pub))
+         (trap-scan (lambda ((_b str) (_rz i64) (_im (map i64 cs/NetInterfaceState)))
+                      (error "unexpected-v6-ifc-step-call")))
+         (deny-scan (lambda ((_b str) (_rz i64) (_im (map i64 cs/NetInterfaceState))) 0))
+         ;; Case 1: Mapped AAAA ::ffff:0:0/96 -> norm-family=4, IPv4 routed, ZERO ifc-step scans (trap-scan never fires!)
+         (c1-cls (v6rt/v6-route-classify mapped-v6 t rows))
+         (c1-dns (ndns/os-net-dns-resolve-dual-udp-v3 w-a w-map "dual.example" 101 102 1500
+                                                      ifcs 3 24 0 1 ds/ds-v6-norm-cb trap-scan))
+         ;; Case 2: NAT64 64:ff9b::/96 -> norm-family=-1 refusal, ZERO ifc-step scans (trap-scan never fires!)
+         (c2-cls (v6rt/v6-route-classify nat64-v6 t rows))
+         (c2-dns (ndns/os-net-dns-resolve-dual-udp-v3 w-a w-nat "dual.example" 101 102 1500
+                                                      ifcs 3 24 0 1 ds/ds-v6-norm-cb trap-scan))
+         ;; Case 3: Native IPv6 (DNS AAAA & literal) on native profile -> BOTH norm-family=6 AND scan-calls>=1!
+         (c3-cls (v6rt/v6-route-classify ula-onlink t rows))
+         (c3-dns (ndns/os-net-dns-resolve-dual-udp-v3 w-a w-ula "dual.example" 101 102 1500
+                                                      ifcs 3 24 0 1 ds/ds-v6-norm-cb ds/ds-v6-scan-cb))
+         (c3-lit (rt/os-net-effective-zone-addr-v3 ula-onlink t ks ifcs ds/ds-v6-norm-cb ds/ds-v6-scan-cb))
+         (c3-lit-probe (rt/os-net-effective-zone-addr-v3 ula-onlink t ks ifcs ds/ds-v6-norm-cb deny-scan))
+         ;; Case 4: Hosted T2-host / T2-host-v2 (scan-fn = nil) -> norm-family=6 with explicit 0 scan calls!
+         (c4-cls (v6rt/v6-route-classify gua-pub nil rows))
+         (c4-dns (ndns/os-net-dns-resolve-dual-doh-v3 w-a-doh w-gua-doh "dual.example"
+                                                      ifcs 7 24 0 1 ds/ds-v6-norm-cb))
+         ;; Case 5: IPv4-only profile (norm-fn = nil) -> fail-closed ERR_NOSYS on IPv6 literal & AAAA!
+         (c5-lit (rt/os-net-effective-zone-addr-v3 ula-onlink t ks ifcs nil nil))
+         (c5-dns (ndns/os-net-dns-validate-udp-aaaa-v3 w-ula "dual.example" 102 1500 nil))
+         ;; H2 live-path test: pipe/net-s3-speculative (IPv4-only default) returns ERR_NOSYS on IPv6 literal,
+         ;; while pipe/net-s3-speculative-v3 with (ds-v6-norm-cb, ds-v6-scan-cb) succeeds!
+         (st-h2 (at fx 1))
+         (sl-h2 (cs/make-netcaprecord 500 (cs/NET-CAP-KIND-ENDPOINT) 0 0 0 1 10 1 0 1 1
+                                      (cs/NET-OP-REQUEST) 24 3 8 0 0 0 0 0 0 "" 1 65535 4 0 4096 4096
+                                      0 63 0 "" 0 t 0 0 0 0 0))
+         (st-h2b (cs/net-broker-with-slots st-h2 (put (cs/netbrokerstate-slots st-h2) 500 sl-h2) 501 10))
+         (cr-h2 (core/net-request st-h2b (cs/make-netcaller 1 10 1) 500 "http://192.168.1.50:8080/" "GET" nil "" 0))
+         (st-h2c (cs/netcallresult-state cr-h2))
+         (oid-h2 (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st-h2c)
+                                               (abi/netoutcome-handle (cs/netcallresult-outcome cr-h2)))))
+         (p-h2 (pipe/net-pipe-new st-h2c nil))
+         (s3-v4only (pipe/net-s3-speculative p-h2 oid-h2 (list ula-onlink) nil nil 0))
+         (s3-v6on (pipe/net-s3-speculative-v3 p-h2 oid-h2 (list ula-onlink) nil nil 0
+                                              ds/ds-v6-norm-cb ds/ds-v6-scan-cb)))
+    (list
+      (ck "D2.1: mapped AAAA ::ffff:0:0/96 observes norm-family=4 + IPv4 route with 0 ifc-step scans"
+          (and (fx= (car c1-cls) 4) (fx= (cdr (cdr c1-cls)) 0) (res/ok-p c1-dns)))
+      (ck "D2.2: NAT64 64:ff9b::/96 observes norm-family=-1 refusal with 0 ifc-step scans"
+          (and (fx= (car c2-cls) -1) (fx= (cdr (cdr c2-cls)) 0) (res/err-p c2-dns)))
+      (ck "D2.3: native IPv6 DNS & literals observe BOTH norm-family=6 AND ifc-step scan>=1"
+          (and (fx= (car c3-cls) 6) (fx= (car (cdr c3-cls)) 2) (fx>= (cdr (cdr c3-cls)) 1)
+               (res/ok-p c3-dns) (res/ok-p c3-lit) (fx= (res/ok-val c3-lit) 2)
+               (res/ok-p c3-lit-probe) (fx= (res/ok-val c3-lit-probe) 0)))
+      (ck "D2.4: hosted profile observes norm-family=6 with explicit 0 ifc-step scans"
+          (and (fx= (car c4-cls) 6) (fx= (cdr (cdr c4-cls)) 0) (res/ok-p c4-dns)))
+      (ck "D2.5: IPv4-only profile (norm-fn=nil) fails closed ERR_NOSYS on IPv6 literals, AAAA & live S3 (H2)"
+          (and (res/err-p c5-lit) (equal (res/err-err c5-lit) "ERR_NOSYS")
+               (res/err-p c5-dns) (equal (res/err-err c5-dns) "ERR_NOSYS")
+               (not (pipe/s3specresult-ok s3-v4only))
+               (equal (pipe/s3specresult-code s3-v4only) "ERR_NOSYS")
+               (pipe/s3specresult-ok s3-v6on))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Section D3: Certified Off-Link IPv4 Gateway & 3-Case Ingress Rule
+;; ---------------------------------------------------------------------------
+
+;; Verify certified IPv4 gateway routing & 3-case IPv4 ingress rule (both spoof directions refused).
+(def- test-d3-v4-gateway-and-ingress () -> (list (pair str bool))
+  (let* ((fx (mk-dualstack-fixture))
+         (ifcs (cs/netbrokerstate-ifcs (at fx 1)))
+         (own4 (at fx 3)) (gw4 (at fx 4))
+         (gw-mac (l2/l2l3-mac-bytes 82 84 0 0 0 1))
+         (lan-mac (l2/l2l3-mac-bytes 82 84 0 0 0 50))
+         (pub4 (prof/os-net-ipv4-bytes 93 184 216 34))
+         (lan4 (prof/os-net-ipv4-bytes 192 168 1 50))
+         (off1918 (prof/os-net-ipv4-bytes 10 0 0 5))
+         (rt-pub (ds/ds-select-route-v4 ifcs pub4 t))
+         (rt-nogw (ds/ds-select-route-v4 ifcs pub4 nil))
+         (rt-off (ds/ds-select-route-v4 ifcs off1918 t))
+         (z-c1 (rt/os-net-v4-ingress-zone gw4 gw-mac own4 24 gw4 gw-mac))
+         (z-c2 (rt/os-net-v4-ingress-zone pub4 gw-mac own4 24 gw4 gw-mac))
+         (z-c3 (rt/os-net-v4-ingress-zone lan4 lan-mac own4 24 gw4 gw-mac))
+         (z-sp1 (rt/os-net-v4-ingress-zone pub4 lan-mac own4 24 gw4 gw-mac))
+         (z-sp2 (rt/os-net-v4-ingress-zone lan4 gw-mac own4 24 gw4 gw-mac))
+         (z-nogwmac (rt/os-net-v4-ingress-zone pub4 gw-mac own4 24 gw4 "")))
+    (list
+      (ck "D3: off-link PUBLIC routes via certified IPv4 gateway; refused without allow-gw or for off-link RFC1918"
+          (and (not (null rt-pub)) (equal (rt/routechoice-next-hop rt-pub) gw4)
+               (fx= (rt/routechoice-eff-zone rt-pub) 3)
+               (null rt-nogw) (null rt-off)))
+      (ck "D3: 3-case IPv4 ingress accepts Case 1 (gw LAN), Case 2 (gw PUBLIC), Case 3 (direct LAN)"
+          (and (fx= z-c1 2) (fx= z-c2 3) (fx= z-c3 2)))
+      (ck "D3: 3-case IPv4 ingress rejects both spoof directions & unresolved gateway MAC"
+          (and (fx= z-sp1 0) (fx= z-sp2 0) (fx= z-nogwmac 0))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Section D4: Pending-Only Current-Epoch NA, PTB Refusal & 1,280 B Floor
+;; ---------------------------------------------------------------------------
+
+;; Build a raw IPv6+ICMPv6 NA packet (L3 bytes) with given hop-limit, flags, target & TLLA MAC.
+(def- mk-na-l3 ((src-ip str) (dst-ip str) (hop-lim i64) (flags i64) (target str) (tlla str)) -> str
+  (let* ((sb (strbuf-new 28))
+         (sb (strbuf-push-byte! sb (fxand (fxshr flags 24) 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr flags 16) 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr flags 8) 255)))
+         (sb (strbuf-push-byte! sb (fxand flags 255)))
+         (sb (strbuf-push-str! sb target))
+         (sb (strbuf-push-byte! sb 2))
+         (sb (strbuf-push-byte! sb 1))
+         (sb (strbuf-push-str! sb tlla))
+         (icmp (ip6/os-net-icmpv6-build src-ip dst-ip (ip6/ICMPV6-TYPE-NA) 0 (strbuf-to-str sb))))
+    (res/ok-val (ip6/os-net-ipv6-build src-ip dst-ip (ip6/IPV6-NEXT-ICMPV6) hop-lim icmp))))
+
+;; Build a raw IPv6+ICMPv6 packet of given type (e.g., PTB=2, RA=134, Redirect=137).
+(def- mk-icmpv6-l3 ((src-ip str) (dst-ip str) (itype i64) (body str)) -> str
+  (let ((icmp (ip6/os-net-icmpv6-build src-ip dst-ip itype 0 body)))
+    (res/ok-val (ip6/os-net-ipv6-build src-ip dst-ip (ip6/IPV6-NEXT-ICMPV6) 255 icmp))))
+
+;; Verify pending-only current-epoch NA completion, PTB/RA/RS/Redirect refusal & PMTU/MSS floors.
+(def- test-d4-ndp-ptb-and-pmtu () -> (list (pair str bool))
+  (let* ((fx (mk-dualstack-fixture))
+         (v6f (at fx 6))
+         (own6 (ip6/linkfactsv6-ipv6 v6f))
+         (peer6 (mk-v6 64768 1 0 0 0 0 0 77))
+         (peer-mac (l2/l2l3-mac-bytes 82 84 0 0 0 77))
+         (spoof-mac (l2/l2l3-mac-bytes 82 84 0 0 0 99))
+         (c0 (ip6/os-net-ndp-cache-new nil 1 1000))
+         (na-ok (mk-na-l3 peer6 own6 255 (ip6/NDP-FLAG-SOLICITED) peer6 peer-mac))
+         (na-bad-hop (mk-na-l3 peer6 own6 64 (ip6/NDP-FLAG-SOLICITED) peer6 peer-mac))
+         (na-bad-tlla (mk-na-l3 peer6 own6 255 (ip6/NDP-FLAG-SOLICITED) peer6 spoof-mac))
+         ;; Unsolicited NA (no pending entry) -> DROPPED
+         (r-unsol (ip6/os-net-ipv6-handle-eth-frame v6f c0 peer-mac na-ok 1001))
+         ;; Add pending entry -> wrong hop_lim & spoofed TLLA dropped; valid NA resolves!
+         (c1 (cdr (ip6/os-net-ndp-cache-note-pending c0 peer6 1002)))
+         (r-hop (ip6/os-net-ipv6-handle-eth-frame v6f c1 peer-mac na-bad-hop 1003))
+         (r-tlla (ip6/os-net-ipv6-handle-eth-frame v6f c1 peer-mac na-bad-tlla 1004))
+         (r-res (ip6/os-net-ipv6-handle-eth-frame v6f c1 peer-mac na-ok 1005))
+         ;; Stale epoch after invalidate-epoch -> NA dropped!
+         (c-stale (ip6/os-net-ndp-cache-invalidate-epoch c1 2 1006))
+         (r-stale (ip6/os-net-ipv6-handle-eth-frame v6f c-stale peer-mac na-ok 1007))
+         ;; PTB (< 1,280 B), RA (134), RS (133), Redirect (137) all unconditionally dropped!
+         (ptb-body (cat "\x00\x00\x03\xe8" "0123456789abcdef"))
+         (r-ptb (ip6/os-net-ipv6-handle-eth-frame v6f c1 peer-mac (mk-icmpv6-l3 peer6 own6 2 ptb-body) 1008))
+         (r-ra (ip6/os-net-ipv6-handle-eth-frame v6f c1 peer-mac (mk-icmpv6-l3 peer6 own6 134 ptb-body) 1009))
+         (r-rd (ip6/os-net-ipv6-handle-eth-frame v6f c1 peer-mac (mk-icmpv6-l3 peer6 own6 137 ptb-body) 1010))
+         ;; M02: NAT64 64:ff9b::/96 MUST be rejected as an NDP solicitation target!
+         (nat64-tgt (mk-v6 100 65435 0 0 0 0 23992 55330))
+         (r-nat64-ns (ip6/os-net-ndp-build-ns-frame (ip6/linkfactsv6-mac v6f)
+                                                    (ip6/linkfactsv6-link-local-ipv6 v6f) nat64-tgt))
+         ;; 1,280 B PMTU / 1,220 B MSS floor + L1 valid PTB lowering on-link MTU
+         (mss-off (ip6/os-net-ipv6-pmtu-mss nil 1500))
+         (mss-on (ip6/os-net-ipv6-pmtu-mss t 1500))
+         (pmtu-ptb-low (v6a/os-net-v6-pmtu-clamp 1 1500 576))
+         (pmtu-ptb-ok (v6a/os-net-v6-pmtu-clamp 1 1500 1300))
+         ;; H1 / C01: dispatch-rx-ipv6 classifies IPv6 TCP source & MAC via ds-classify-addr + gateway MAC
+         (d0 (at fx 0))
+         (lg (at fx 2))
+         (own-hw (at fx 5))
+         (gw6 (ip6/linkfactsv6-gateway-ipv6 v6f))
+         (gw-mac (l2/l2l3-mac-bytes 82 84 0 0 0 1))
+         (pub6 (mk-v6 9734 18176 0 0 0 0 0 1))
+         ;; Resolve gateway MAC in NDP cache via pending -> solicited NA
+         (na-gw (mk-na-l3 gw6 own6 255 (ip6/NDP-FLAG-SOLICITED) gw6 gw-mac))
+         (ndp-p (cdr (ip6/os-net-ndp-cache-note-pending (ds/dualstackstate-ndp d0) gw6 1000)))
+         (ndp-gw (match (ip6/os-net-ipv6-handle-eth-frame v6f ndp-p gw-mac na-gw 1001)
+                   ((ip6/Ipv6RxNdpNaResolved _ _ n2) n2) (_ ndp-p)))
+         (d-gw (ds/make-dualstackstate
+                 (ds/dualstackstate-broker d0) (ds/dualstackstate-link d0)
+                 (ds/dualstackstate-arp d0) (ds/dualstackstate-icmp-rate d0)
+                 (ds/dualstackstate-gw-v4 d0) v6f ndp-gw
+                 (ds/dualstackstate-tcp-clients d0) (ds/dualstackstate-tcp-srv d0)
+                 (ds/dualstackstate-loopback d0) (ds/dualstackstate-next-ip-id d0)
+                 (ds/dualstackstate-ifc-fsm d0) (ds/dualstackstate-tuple-tbl d0)))
+         (tcp-dummy "01234567890123456789")
+         (l3-lan (res/ok-val (ip6/os-net-ipv6-build peer6 own6 6 64 tcp-dummy)))
+         (l3-pub (res/ok-val (ip6/os-net-ipv6-build pub6 own6 6 64 tcp-dummy)))
+         (fr-lan (res/ok-val (l2/l2l3-eth-build-padded own-hw peer-mac (l2/ETH-TYPE-IPV6) l3-lan)))
+         (fr-lan-sp (res/ok-val (l2/l2l3-eth-build-padded own-hw gw-mac (l2/ETH-TYPE-IPV6) l3-lan)))
+         (fr-pub (res/ok-val (l2/l2l3-eth-build-padded own-hw gw-mac (l2/ETH-TYPE-IPV6) l3-pub)))
+         (fr-pub-sp (res/ok-val (l2/l2l3-eth-build-padded own-hw peer-mac (l2/ETH-TYPE-IPV6) l3-pub)))
+         (rx-lan (ds/os-net-ds-on-rx-frame d-gw (abi/FrameRxDone 1 1 1 fr-lan) 1010))
+         (rx-lan-sp (ds/os-net-ds-on-rx-frame d-gw (abi/FrameRxDone 1 2 1 fr-lan-sp) 1011))
+         (rx-pub (ds/os-net-ds-on-rx-frame d-gw (abi/FrameRxDone 1 3 1 fr-pub) 1012))
+         (rx-pub-sp (ds/os-net-ds-on-rx-frame d-gw (abi/FrameRxDone 1 4 1 fr-pub-sp) 1013))
+         ;; PUBLIC IPv6 SYN (ingress-zone == 3) MUST be refused by server BEFORE SynBacklog allocation!
+         (c9 (cs/make-netcaller 1 9 1))
+         (d-m (res/ok-val (ds/os-net-ds-mint-listen-cap d-gw c9 100 lg 0)))
+         (lr6 (ds/os-net-ds-listen d-m c9 100 "tcp://[::1]:8080" 1012 nil nil))
+         (d-l (car lr6))
+         (lid6 (abi/netoutcome-handle (cdr lr6)))
+         (syn-pub (ds/os-net-ds-srv-on-syn d-l lid6 (tsrv/make-srvliveauth 1 1 1 1 0)
+                                           "2001:db8::1" 55000 100 200 1440
+                                           (ds/dsrxout-ingress-zone rx-pub) 2 1013))
+         (bl-after-pub (tsrv/tcplistener-syn-backlog
+                         (get (tsrv/tcpsrvtable-listeners (ds/dualstackstate-tcp-srv (car syn-pub))) lid6))))
+    (list
+      (ck "D4: unsolicited NA, bad hop_lim!=255, spoofed TLLA & post-epoch-invalidate NA all dropped"
+          (and (match r-unsol ((ip6/Ipv6RxDrop _ _) t) (_ nil))
+               (match r-hop ((ip6/Ipv6RxDrop _ _) t) (_ nil))
+               (match r-tlla ((ip6/Ipv6RxDrop _ _) t) (_ nil))
+               (match r-stale ((ip6/Ipv6RxDrop _ _) t) (_ nil))))
+      (ck "D4: valid solicited current-epoch NA completes pending NDP entry; NAT64 target rejected (M02)"
+          (and (match r-res ((ip6/Ipv6RxNdpNaResolved _ _ _) t) (_ nil))
+               (res/err-p r-nat64-ns)))
+      (ck "D4: ICMPv6 PTB (< 1,280 B), RA (134) & Redirect (137) unconditionally dropped"
+          (and (match r-ptb ((ip6/Ipv6RxDrop _ _) t) (_ nil))
+               (match r-ra ((ip6/Ipv6RxDrop _ _) t) (_ nil))
+               (match r-rd ((ip6/Ipv6RxDrop _ _) t) (_ nil))))
+      (ck "D4: RFC 8200 1,280 B PMTU / 1,220 B MSS floor & valid on-link PTB lowering (L1)"
+          (and (fx= mss-off 1220) (fx= mss-on 1440) (fx= pmtu-ptb-low 1500) (fx= pmtu-ptb-ok 1300)))
+      (ck "D4: H1/C01 IPv6 ingress classifies LAN=2 / PUBLIC=3, drops spoofs & refuses PUBLIC SYN with 0 backlog"
+          (and (equal (ds/dsrxout-kind rx-lan) "tcp6") (fx= (ds/dsrxout-ingress-zone rx-lan) 2)
+               (equal (ds/dsrxout-kind rx-lan-sp) "drop") (fx= (ds/dsrxout-ingress-zone rx-lan-sp) 0)
+               (equal (ds/dsrxout-kind rx-pub) "tcp6") (fx= (ds/dsrxout-ingress-zone rx-pub) 3)
+               (equal (ds/dsrxout-kind rx-pub-sp) "drop") (fx= (ds/dsrxout-ingress-zone rx-pub-sp) 0)
+               (not (equal (tsrv/tcpsrvstepout-err-code (cdr syn-pub)) ""))
+               (null bl-after-pub))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Section D5: V6_1..V6_6 Wrapper-to-Root Refinement & Mutant-Kills
+;; ---------------------------------------------------------------------------
+
+;; Verify V6_1..V6_6 wrapper-to-root parity, upper-domain bounds & argument-substitute mutant-kills.
+(def- test-d5-v6-refinement-and-mutants () -> (list (pair str bool))
+  (let* (;; V6_1: extension headers (0, 43, 44) & UDP zero checksum rejected
+         (v6-1-ok (and (v6a/os-net-v6-hdr-ok 6 6 64 0)
+                       (v6a/os-net-v6-hdr-ok 6 17 64 1)
+                       (not (v6a/os-net-v6-hdr-ok 6 17 64 0))
+                       (not (v6a/os-net-v6-hdr-ok 6 0 64 0))
+                       (not (v6a/os-net-v6-hdr-ok 6 43 64 0))
+                       (not (v6a/os-net-v6-hdr-ok 6 44 64 0))))
+         ;; V6_2: wire parser rejects mapped/NAT64; norm-family maps v4 -> 4, NAT64 -> -1, native -> 6
+         (v6-2-ok (and (not (v6a/os-net-v6-wire-addr-ok 0 0 0 0 0 65535 49320 257))
+                       (not (v6a/os-net-v6-wire-addr-ok 100 65435 0 0 0 0 1 2))
+                       (fx= (v6a/os-net-v6-norm-family 0 0 0 0 0 65535 49320 257) 4)
+                       (fx= (v6a/os-net-v6-norm-family 100 65435 0 0 0 0 1 2) -1)
+                       (fx= (v6a/os-net-v6-norm-family 8193 3512 0 0 0 0 0 1) 6)))
+         ;; V6_3: off-link ULA finalizes to DENY (0), on-link ULA promotes to LAN (2);
+         ;; L2: PUBLIC without gateway (gw_present=0) -> DENY (0), PUBLIC with gateway (gw_present=1) -> 3
+         (row-ula (v6rt/make-v6ifcrow 1 t t (mk-v6 64768 1 0 0 0 0 0 32)
+                                      (mk-v6 65152 0 0 0 0 0 0 32) 64 (mk-v6 65152 0 0 0 0 0 0 1)))
+         (z-ula-on (v6rt/v6-route-scan-ifcs (mk-v6 64768 1 0 0 0 0 0 99) 2 (list row-ula)))
+         (z-ula-off (v6rt/v6-route-scan-ifcs (mk-v6 64768 9 0 0 0 0 0 99) 2 (list row-ula)))
+         (z-pub-gw (v6a/os-net-v6-ifc-step 1 0 1 3))
+         (z-pub-nogw (v6a/os-net-v6-ifc-step 1 0 0 3))
+         ;; Upper-domain bounds: hextet 65535 ok / 65536 denied; cache 256/32 ok / 257/33 denied
+         (ub-ok (and (v6a/os-net-v6-hextet-p 65535) (not (v6a/os-net-v6-hextet-p 65536))
+                     (not (v6a/os-net-v6-hextet-p -1))
+                     (v6a/os-net-v6-ndp-cache-ok 256 256 32 32)
+                     (not (v6a/os-net-v6-ndp-cache-ok 257 256 32 32))
+                     (not (v6a/os-net-v6-ndp-cache-ok 33 256 33 32))))
+         ;; Cached/hard-coded argument-substitute mutant-kills on V6_5 / V6_6:
+         ;; hard-coding ifc_ep_match=1, tlla_eq_eth=1, entry_pending=1, quarantined=0, ifc_fenced=0 MUST fail!
+         (mut-ok (and (v6a/os-net-v6-ndp-na-ok 255 1 1 1 1)
+                      (not (v6a/os-net-v6-ndp-na-ok 255 1 1 1 0))
+                      (not (v6a/os-net-v6-ndp-na-ok 255 1 0 1 1))
+                      (not (v6a/os-net-v6-ndp-na-ok 255 1 1 0 1))
+                      (v6a/os-net-v6-ndp-tx-ok 16 0 0)
+                      (not (v6a/os-net-v6-ndp-tx-ok 16 1 0))
+                      (not (v6a/os-net-v6-ndp-tx-ok 16 0 1)))))
+    (list
+      (ck "D5: V6_1 header/extension-header/UDP-zero-csum & V6_2 wire/norm-family refinement"
+          (and v6-1-ok v6-2-ok))
+      (ck "D5: V6_3 ifc-step promotes on-link ULA (2), denies off-link ULA (0), denies PUBLIC w/o gw (L2)"
+          (and (fx= z-ula-on 2) (fx= z-ula-off 0) (fx= z-pub-gw 3) (fx= z-pub-nogw 0)))
+      (ck "D5: upper-domain bounds (65535/65536, 256/32) & V6_5/V6_6 argument-substitute mutant-kills"
+          (and ub-ok mut-ok)))))
+
+;; CLI entrypoint: run all 5 dual-stack sections and exit 0 iff every check passes.
+(def xa-cli-main () -> i64 !io
+  (let* ((rs (list (section "D1: dual-stack orchestrator & live TCP loopback E2E" (test-d1-dualstack-e2e))
+                   (section "D2: exact per-case single-point normalization observations" (test-d2-single-point-normalization))
+                   (section "D3: certified off-link IPv4 gateway & 3-case ingress rule" (test-d3-v4-gateway-and-ingress))
+                   (section "D4: pending-only NA, PTB/RA/Redirect refusal & 1,280 B PMTU floor" (test-d4-ndp-ptb-and-pmtu))
+                   (section "D5: V6_1..V6_6 wrapper-to-root refinement & mutant-kills" (test-d5-v6-refinement-and-mutants))))
+         (tot (sum-at rs 0 0))
+         (fails (sum-at rs 1 0)))
+    (print (cat "=== os_net_dualstack test: " (str tot) " checks, " (str fails) " failed ==="))
+    (if (fx= fails 0) 0 1)))
