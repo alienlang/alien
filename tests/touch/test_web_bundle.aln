@@ -433,6 +433,30 @@
       ((res/Ok out)
        (need (s/contains out "LIVE_ALIAS")
              "aliased AM import from am_web_codec.mjs must not prune protocol constants")))
+    (match (wb/bundle-core-js-checked
+             "export const LIVE_DYN = 11;\n"
+             "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+             "export class TextMeasurer {}\n"
+             "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+             "export const G = 1;\n"
+             "export class Reconciler {}\n"
+             "export class AlienWebHost {}\nexport async function boot() { return import(\"./am_web_protocol.mjs\"); }\n")
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (need (s/contains out "LIVE_DYN")
+             "dynamic import of am_web_protocol.mjs must preserve protocol constants")))
+    (match (wb/bundle-core-js-checked
+             "export const LIVE_NOSPACE = 13;\n"
+             "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+             "export class TextMeasurer {}\n"
+             "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+             "export const G = 1;\n"
+             "export class Reconciler {}\n"
+             "import*as P from \"./am_web_protocol.mjs\";\nexport class AlienWebHost {}\nexport async function boot(k) { return P[k]; }\n")
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (need (s/contains out "LIVE_NOSPACE")
+             "spaceless namespace import of am_web_protocol.mjs must preserve protocol constants")))
     (test-pure-str-helpers)
     (test-w24b-bundler)
     (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
