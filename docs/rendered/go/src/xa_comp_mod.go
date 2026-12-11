@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 243 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 248 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -118,6 +121,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2256,6 +2270,72 @@ func xaParPackStrWord(s any, lo any, hi any, shift any, acc any) any {
 	}
 }
 
+// Count total packed `i64-vec` words in reversed code accumulator `cacc` with zero allocations.
+// local
+func xaParCountCacc(cacc any, acc int64) int64 {
+	if (cacc == nil) {
+		return acc
+	} else {
+		el := alHead(cacc)
+		return xaParCountCacc(
+			alTail(cacc),
+			alWrap((acc + func() any { if stringp(el) { return alWrap(alDiv(alWrap((alLen(el) + 5)), 6)) }; return 1 }())),
+		)
+	}
+}
+
+// Fill `!i64-vec` `out` in reverse from `dst` downward for string bytes `[0, pos)` of `s`, then resume `xa-par-fill-cacc`.
+// local
+// !unique: out: !i64-vec
+func xaParFillStr(s any, pos int64, cacc any, revIdx int64, dst int64, out []int64, relsFwd any) any {
+	if (pos <= 0) {
+		return xaParFillCacc(cacc, revIdx, dst, out, relsFwd)
+	} else {
+		k := func() any { if (pos >= 6) { return 6 }; return pos }()
+		lo := alWrap((pos - k))
+		w := xaParPackStrWord(s, lo, pos, 0, alWrap(alShl(k, 56)))
+		return xaParFillStr(
+			s,
+			lo,
+			cacc,
+			alWrap((revIdx + 1)),
+			alWrap((dst - 1)),
+			i64VecSet(out, dst, w),
+			relsFwd,
+		)
+	}
+}
+
+// Fill `!i64-vec` `out` in place from `dst` downward while collecting indexed relocations in `rels-fwd`.
+// local
+// !unique: out: !i64-vec
+func xaParFillCacc(cacc any, revIdx int64, dst int64, out []int64, relsFwd any) any {
+	if (cacc == nil) {
+		return []any{revIdx, out, relsFwd}
+	} else {
+		el := alHead(cacc)
+		if pairp(el) {
+			return xaParFillCacc(
+				alTail(cacc),
+				alWrap((revIdx + 1)),
+				alWrap((dst - 1)),
+				out,
+				alCons(alCons(revIdx, el), relsFwd),
+			)
+		} else if stringp(el) {
+			return xaParFillStr(el, alLen(el), alTail(cacc), revIdx, dst, out, relsFwd)
+		} else {
+			return xaParFillCacc(
+				alTail(cacc),
+				alWrap((revIdx + 1)),
+				alWrap((dst - 1)),
+				i64VecSet(out, dst, el),
+				relsFwd,
+			)
+		}
+	}
+}
+
 // Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 // local
 func xaParPackStr(s any, pos any, cacc any, revIdx any, pkFwd any, relsFwd any) any {
@@ -2271,7 +2351,14 @@ func xaParPackStr(s any, pos any, cacc any, revIdx any, pkFwd any, relsFwd any) 
 
 // Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 func xaParPackCacc(cacc any, revIdx any, pkFwd any, relsFwd any) any {
-	if (cacc == nil) {
+	if ((revIdx == 0) && (pkFwd == nil) && (relsFwd == nil)) {
+		total := xaParCountCacc(cacc, 0)
+		if (total == 0) {
+			return []any{0, i64VecMake(0, 0), nil}
+		} else {
+			return xaParFillCacc(cacc, 0, alWrap((total - 1)), i64VecMake(total, 0), nil)
+		}
+	} else if (cacc == nil) {
 		return []any{revIdx, alVecFromList(pkFwd), relsFwd}
 	} else {
 		el := alHead(cacc)
@@ -2406,66 +2493,109 @@ func xaParPreinternCaseCls(cls any, mod any, stk any) any {
 	}
 }
 
-// Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
-// so comparing the head symbol with `eq` matches the downcased-name test without building strings).
-func xaParPreinternHead(hd any) any {
-	if alEq(hd, alSym("quote")) {
-		return 1
-	} else if alEq(hd, alSym("case")) {
-		return 2
-	} else {
-		return 0
-	}
-}
-
-// Pre-intern one node; descend into its left child without consing it onto the traversal stack.
+// Pre-intern one node directly along list spines, skipping symbol/fixnum heads with zero stack consing while
+// preserving exact left-to-right literal intern order.
 func xaParPreinternNode(cur any, rem any, mod any) any {
-	if stringp(cur) {
-		return xaParPreinternLoop(rem, alTail(xaCmodInternStr(cur, mod)))
-	} else if numberp(cur) {
-		if alTruthy(xaFixnumFits(cur)) {
-			return xaParPreinternLoop(rem, mod)
-		} else {
-			return xaParPreinternLoop(rem, alTail(xaCmodInternBig(alStr(cur), mod)))
-		}
-	} else if pairp(cur) {
+	if pairp(cur) {
 		hd := alHead(cur)
 		tl := alTail(cur)
-		name := xaParPreinternHead(hd)
-		if (name == 1) {
-			return xaParPreinternLoop(
-				rem,
-				func() any {
-					if pairp(tl) {
-						qv := alHead(tl)
-						if stringp(qv) {
-							return alTail(xaCmodInternStr(qv, mod))
-						} else if numberp(qv) {
-							if alTruthy(xaFixnumFits(qv)) {
-								return mod
-							} else {
-								return alTail(xaCmodInternBig(alStr(qv), mod))
-							}
-						} else if (symbolp(qv) && (!(qv == nil)) && (!(alEq(qv, true)))) {
-							return alTail(xaCmodInternSym(alStr(qv), mod))
-						} else {
+		if alEq(hd, alSym("quote")) {
+			m1 := func() any {
+				if pairp(tl) {
+					qv := alHead(tl)
+					if stringp(qv) {
+						return alTail(xaCmodInternStr(qv, mod))
+					} else if numberp(qv) {
+						if alTruthy(xaFixnumFits(qv)) {
 							return mod
+						} else {
+							return alTail(xaCmodInternBig(alStr(qv), mod))
 						}
+					} else if (symbolp(qv) && (!(qv == nil)) && (!(alEq(qv, true)))) {
+						return alTail(xaCmodInternSym(alStr(qv), mod))
 					} else {
 						return mod
 					}
-				}(),
-			)
-		} else if ((name == 2) && pairp(tl)) {
+				} else {
+					return mod
+				}
+			}()
+			if (rem == nil) {
+				return m1
+			} else {
+				return xaParPreinternNode(alHead(rem), alTail(rem), m1)
+			}
+		} else if (alEq(hd, alSym("case")) && pairp(tl)) {
 			pr := xaParPreinternCaseCls(alTail(tl), mod, alCons(alHead(tl), rem))
 			return xaParPreinternLoop(alTail(pr), alHead(pr))
+		} else if pairp(hd) {
+			return xaParPreinternNode(
+				hd,
+				func() any { if (tl == nil) { return rem }; return alCons(tl, rem) }(),
+				mod,
+			)
+		} else if (symbolp(hd) || (hd == nil)) {
+			if (!(tl == nil)) {
+				return xaParPreinternNode(tl, rem, mod)
+			} else if (rem == nil) {
+				return mod
+			} else {
+				return xaParPreinternNode(alHead(rem), alTail(rem), mod)
+			}
+		} else if stringp(hd) {
+			m1 := alTail(xaCmodInternStr(hd, mod))
+			if (!(tl == nil)) {
+				return xaParPreinternNode(tl, rem, m1)
+			} else if (rem == nil) {
+				return m1
+			} else {
+				return xaParPreinternNode(alHead(rem), alTail(rem), m1)
+			}
+		} else if numberp(hd) {
+			m1 := func() any { if alTruthy(xaFixnumFits(hd)) { return mod }; return alTail(xaCmodInternBig(alStr(hd), mod)) }()
+			if (!(tl == nil)) {
+				return xaParPreinternNode(tl, rem, m1)
+			} else if (rem == nil) {
+				return m1
+			} else {
+				return xaParPreinternNode(alHead(rem), alTail(rem), m1)
+			}
+		} else if vecp(hd) {
+			return xaParPreinternLoop(
+				xaParPushVec(
+					hd,
+					(alLen(hd) - 1),
+					func() any { if (tl == nil) { return rem }; return alCons(tl, rem) }(),
+				),
+				mod,
+			)
+		} else if (!(tl == nil)) {
+			return xaParPreinternNode(tl, rem, mod)
+		} else if (rem == nil) {
+			return mod
 		} else {
-			return xaParPreinternNode(hd, alCons(tl, rem), mod)
+			return xaParPreinternNode(alHead(rem), alTail(rem), mod)
+		}
+	} else if stringp(cur) {
+		m1 := alTail(xaCmodInternStr(cur, mod))
+		if (rem == nil) {
+			return m1
+		} else {
+			return xaParPreinternNode(alHead(rem), alTail(rem), m1)
+		}
+	} else if numberp(cur) {
+		m1 := func() any { if alTruthy(xaFixnumFits(cur)) { return mod }; return alTail(xaCmodInternBig(alStr(cur), mod)) }()
+		if (rem == nil) {
+			return m1
+		} else {
+			return xaParPreinternNode(alHead(rem), alTail(rem), m1)
 		}
 	} else if vecp(cur) {
 		return xaParPreinternLoop(xaParPushVec(cur, (alLen(cur) - 1), rem), mod)
+	} else if (rem == nil) {
+		return mod
 	} else {
-		return xaParPreinternLoop(rem, mod)
+		return xaParPreinternNode(alHead(rem), alTail(rem), mod)
 	}
 }
 
@@ -4901,6 +5031,140 @@ func xaUmacFchkOutL(stk any, args any, mid any, am any, hn any, ctx any, gm any,
 			return xaUmacFchkOutL(rem, args, mid, am, hn, ctx, gm, b1)
 		} else {
 			return nil
+		}
+	}
+}
+
+// Build symbol-keyed `!map` `csym` from candidate map key list `ks` (lowercase symbol -> lowercase name string).
+// !unique: acc: !map, -> !map
+func xaUmacCmapSyms(ks any, acc map[any]any) map[any]any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaUmacCmapSyms(alTail(ks), alPut(acc, alSym(alHead(ks)), alHead(ks)))
+	}
+}
+
+// Direct-spine candidate symbol collector caching lowercase non-candidate symbols as `0` in `!map` `csym`.
+// local
+// !unique: csym: !map
+func xaUmacSymsInWalk(forms any, cmap any, dups any, x any, stk any, csym map[any]any, out any) any {
+	if pairp(x) {
+		hd := alHead(x)
+		tl := alTail(x)
+		if pairp(hd) {
+			return xaUmacSymsInWalk(
+				forms,
+				cmap,
+				dups,
+				hd,
+				func() any { if (tl == nil) { return stk }; return alCons(tl, stk) }(),
+				csym,
+				out,
+			)
+		} else if (symbolp(hd) && (!(hd == nil))) {
+			r0 := alGet(csym, hd)
+			if alEq(r0, 0) {
+				if (!(tl == nil)) {
+					return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, csym, out)
+				} else if pairp(stk) {
+					return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), csym, out)
+				} else {
+					return xaUmacSymsInNext(forms, cmap, dups, csym, out)
+				}
+			} else if (!(r0 == nil)) {
+				o1 := alCons(r0, out)
+				if (!(tl == nil)) {
+					return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, csym, o1)
+				} else if pairp(stk) {
+					return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), csym, o1)
+				} else {
+					return xaUmacSymsInNext(forms, cmap, dups, csym, o1)
+				}
+			} else {
+				s := alStr(hd)
+				up := xaStrHasUpperP(s, 0, alLen(s))
+				low := func() any { if alTruthy(up) { return stringDowncase(s) }; return s }()
+				hit := func() any { if alTruthy(up) { return xaSbHasP(low, cmap) }; return nil }()
+				o1 := func() any { if alTruthy(hit) { return alCons(low, out) }; return out }()
+				var c1 map[any]any = alPut(csym, hd, func() any { if alTruthy(hit) { return low }; return 0 }()) // !unique
+				if (!(tl == nil)) {
+					return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, c1, o1)
+				} else if pairp(stk) {
+					return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), c1, o1)
+				} else {
+					return xaUmacSymsInNext(forms, cmap, dups, c1, o1)
+				}
+			}
+		} else if vecp(hd) {
+			return xaUmacSymsInWalk(
+				forms,
+				cmap,
+				dups,
+				func() any { if (tl == nil) { return nil }; return tl }(),
+				xaUmacPushVec(hd, 0, alLen(hd), stk),
+				csym,
+				out,
+			)
+		} else if (!(tl == nil)) {
+			return xaUmacSymsInWalk(forms, cmap, dups, tl, stk, csym, out)
+		} else if pairp(stk) {
+			return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), csym, out)
+		} else {
+			return xaUmacSymsInNext(forms, cmap, dups, csym, out)
+		}
+	} else if (symbolp(x) && (!(x == nil))) {
+		r0 := alGet(csym, x)
+		if alEq(r0, 0) {
+			if pairp(stk) {
+				return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), csym, out)
+			} else {
+				return xaUmacSymsInNext(forms, cmap, dups, csym, out)
+			}
+		} else if (!(r0 == nil)) {
+			if pairp(stk) {
+				return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), csym, alCons(r0, out))
+			} else {
+				return xaUmacSymsInNext(forms, cmap, dups, csym, alCons(r0, out))
+			}
+		} else {
+			s := alStr(x)
+			up := xaStrHasUpperP(s, 0, alLen(s))
+			low := func() any { if alTruthy(up) { return stringDowncase(s) }; return s }()
+			hit := func() any { if alTruthy(up) { return xaSbHasP(low, cmap) }; return nil }()
+			o1 := func() any { if alTruthy(hit) { return alCons(low, out) }; return out }()
+			var c1 map[any]any = alPut(csym, x, func() any { if alTruthy(hit) { return low }; return 0 }()) // !unique
+			if pairp(stk) {
+				return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), c1, o1)
+			} else {
+				return xaUmacSymsInNext(forms, cmap, dups, c1, o1)
+			}
+		}
+	} else if vecp(x) {
+		s1 := xaUmacPushVec(x, 0, alLen(x), stk)
+		if pairp(s1) {
+			return xaUmacSymsInWalk(forms, cmap, dups, alHead(s1), alTail(s1), csym, out)
+		} else {
+			return xaUmacSymsInNext(forms, cmap, dups, csym, out)
+		}
+	} else if pairp(stk) {
+		return xaUmacSymsInWalk(forms, cmap, dups, alHead(stk), alTail(stk), csym, out)
+	} else {
+		return xaUmacSymsInNext(forms, cmap, dups, csym, out)
+	}
+}
+
+// Advance fused non-candidate symbol scan to the next non-prunable top-level form.
+// !unique: csym: !map
+func xaUmacSymsInNext(forms any, cmap any, dups any, csym map[any]any, out any) any {
+	if (forms == nil) {
+		return out
+	} else {
+		f := alHead(forms)
+		if alTruthy(xaUmacIsPrunableCandP(f, cmap, dups)) {
+			return xaUmacSymsInNext(alTail(forms), cmap, dups, csym, out)
+		} else {
+			return xaUmacSymsInWalk(alTail(forms), cmap, dups, f, nil, csym, out)
 		}
 	}
 }

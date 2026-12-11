@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,7 +30,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -42,8 +42,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -128,59 +128,36 @@ def xa_qs_rewrite_ir(ir, lbls, acc):
         hit = (xa_qs_ins_has_p(tail(ins), lbls) if pairp(ins) else None)
         return xa_qs_rewrite_ir(tail(ir), lbls, cons(ins, (cons([9, "xa_qs_chk"], acc) if al_truthy(hit) else acc)))
 
-# Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
-# `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
-def xa_qs_src_word(lbl, tag, st):
-    hit = xa_sb_get_val(lbl, al_at(st, 1))
-    if (hit is None):
-        idx = al_at(st, 3)
-        _chk = (raise_err("xa-qs-src-word: source table index overflow") if (idx >= 536870912) else None)
-        st1 = map_put(map_put(map_put(st, 1, xa_sb_put(lbl, idx, al_at(st, 1))), 2, cons(lbl, al_at(st, 2))), 3, al_wrap((idx + 1)))
-        return cons((al_wrap((idx << 3)) | tag), st1)
-    else:
-        return cons((al_wrap((hit << 3)) | tag), st)
-
-# Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
+# Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
 # local
-def xa_qs_wide_word(x, st):
-    hit = (al_at(st, 4)).get(x)
-    if (not (hit is None)):
-        return xa_qs_src_word(hit, 2, st)
-    else:
-        wi = al_at(st, 6)
-        lbl = xa_obj_sym("xqw_", wi, al_at(st, 0))
-        st1 = map_put(map_put(map_put(st, 4, map_put(al_at(st, 4), x, lbl)), 5, cons(cons(lbl, (x * 8)), al_at(st, 5))), 6, al_wrap((wi + 1)))
-        return xa_qs_src_word(lbl, 2, st1)
-
-# Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
-def xa_qs_enc_atom(x, st):
-    if (x is None):
-        return cons(7, st)
-    elif f64p(x):
-        pr = xa_cmod_add_quote(x, al_at(st, 0))
-        return xa_qs_src_word(xa_obj_sym("xq_", head(pr), tail(pr)), 2, map_put(st, 0, tail(pr)))
+def xa_qs_atom_info(x, qmod, wide_m, wide_rev, nwide):
+    if f64p(x):
+        pr = xa_cmod_add_quote(x, qmod)
+        return [xa_obj_sym("xq_", head(pr), tail(pr)), 2, tail(pr), wide_m, wide_rev, nwide]
     elif numberp(x):
-        if ((x >= -268435456) and (x <= 268435455)):
-            w0 = al_wrap((x * 8))
-            return cons(((w0 + 4294967296) if (w0 < 0) else w0), st)
-        elif al_truthy(xa_fixnum_fits(x)):
-            return xa_qs_wide_word(x, st)
+        if al_truthy(xa_fixnum_fits(x)):
+            hit = wide_m.get(x)
+            if (not (hit is None)):
+                return [hit, 2, qmod, wide_m, wide_rev, nwide]
+            else:
+                lbl = xa_obj_sym("xqw_", nwide, qmod)
+                return [lbl, 2, qmod, map_put(wide_m, x, lbl), cons(cons(lbl, (x * 8)), wide_rev), al_wrap((nwide + 1))]
         else:
-            pr = xa_cmod_intern_big(str(x), al_at(st, 0))
-            return xa_qs_src_word(xa_obj_sym("xbig_", head(pr), tail(pr)), 2, map_put(st, 0, tail(pr)))
+            pr = xa_cmod_intern_big(str(x), qmod)
+            return [xa_obj_sym("xbig_", head(pr), tail(pr)), 2, tail(pr), wide_m, wide_rev, nwide]
     elif stringp(x):
         if al_num_eq(al_len(x), 0):
-            return xa_qs_src_word("rt_val_empty_str", 2, st)
+            return ["rt_val_empty_str", 2, qmod, wide_m, wide_rev, nwide]
         else:
-            pr = xa_cmod_intern_str(x, al_at(st, 0))
-            return xa_qs_src_word(xa_obj_sym("xstr_", head(pr), tail(pr)), 4, map_put(st, 0, tail(pr)))
+            pr = xa_cmod_intern_str(x, qmod)
+            return [xa_obj_sym("xstr_", head(pr), tail(pr)), 4, tail(pr), wide_m, wide_rev, nwide]
     else:
         low = string_downcase(str(x))
         if al_equal(low, "t"):
-            return xa_qs_src_word("rt_val_t", 2, st)
+            return ["rt_val_t", 2, qmod, wide_m, wide_rev, nwide]
         else:
-            pr = xa_cmod_intern_sym(low, al_at(st, 0))
-            return xa_qs_src_word(xa_obj_sym("xsym_", head(pr), tail(pr)), 2, map_put(st, 0, tail(pr)))
+            pr = xa_cmod_intern_sym(low, qmod)
+            return [xa_obj_sym("xsym_", head(pr), tail(pr)), 2, tail(pr), wide_m, wide_rev, nwide]
 
 # Little-endian 8-byte image word for wide fixnum `w` (may exceed fixnum range, split into two 32-bit halves).
 def xa_qs_word_bytes(w):
@@ -199,43 +176,73 @@ def xa_qs_push_cell(car_w, cdr_w, acc):
     else:
         return cons(bytes_u32(cdr_w), cons(bytes_u32(car_w), acc))
 
-# Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
+# Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
+# (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
 # local
-def xa_qs_intern_pair(car_w, cdr_w, st):
-    fast_p = (al_bool((car_w < 1073741824)) and al_bool((cdr_w < 1073741824)))
-    k = ((al_wrap((car_w << 30)) | cdr_w) if al_truthy(fast_p) else ((car_w * 4294967296) + cdr_w))
-    slot = (7 if al_truthy(fast_p) else 8)
-    tbl = al_at(st, slot)
-    hit = tbl.get(k)
-    if (not (hit is None)):
-        return cons((al_wrap((hit << 3)) | 1), st)
-    else:
-        idx = al_at(st, 10)
-        _chk = (raise_err("xa-qs-intern-pair: DAG cell index overflow") if (idx >= 536870912) else None)
-        b1 = xa_qs_push_cell(car_w, cdr_w, al_at(st, 9))
-        st1 = map_put(map_put(map_put(st, slot, map_put(tbl, k, idx)), 9, b1), 10, al_wrap((idx + 1)))
-        return cons((al_wrap((idx << 3)) | 1), st1)
-
-# Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
-# local
-def xa_qs_hc_loop(stk, w_stk, st):
+# !unique: src_m: !map, hc_f: !map, hc_s: !map, misc: !vec
+def xa_qs_hc_u(sq, roots_rev, qid, stk, w_stk, mark, src_m: dict[Any, Any], hc_f: dict[Any, Any], hc_s: dict[Any, Any], misc: list[Any], bytes_rev, ncells: int):
     if (stk is None):
-        return cons((head(w_stk) >> 3), st)
+        roots1 = cons(cons(qid, (head(w_stk) >> 3)), roots_rev)
+        if (sq is None):
+            return [
+                reverse(roots1),
+                [
+                    al_at(misc, 0),
+                    src_m,
+                    al_at(misc, 1),
+                    al_at(misc, 2),
+                    al_at(misc, 3),
+                    al_at(misc, 4),
+                    al_at(misc, 5),
+                    hc_f,
+                    hc_s,
+                    bytes_rev,
+                    ncells
+                ]
+            ]
+        else:
+            ent = head(sq)
+            return xa_qs_hc_u(tail(sq), roots1, head(ent), [tail(ent)], None, mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
     else:
         top = head(stk)
         rem = tail(stk)
-        if al_num_eq(head(top), 0):
-            x = tail(top)
-            if pairp(x):
-                return xa_qs_hc_loop(cons(cons(0, head(x)), cons(cons(0, tail(x)), cons(cons(1, None), rem))), w_stk, st)
-            else:
-                r = xa_qs_enc_atom(x, st)
-                return xa_qs_hc_loop(rem, cons(head(r), w_stk), tail(r))
-        else:
+        if al_eq(top, mark):
             cdr_w = head(w_stk)
-            car_w = head(tail(w_stk))
-            r = xa_qs_intern_pair(car_w, cdr_w, st)
-            return xa_qs_hc_loop(rem, cons(head(r), tail(tail(w_stk))), tail(r))
+            w1 = tail(w_stk)
+            car_w = head(w1)
+            w2 = tail(w1)
+            fast_p = (al_bool((car_w < 1073741824)) and al_bool((cdr_w < 1073741824)))
+            k = ((al_wrap((car_w << 30)) | cdr_w) if al_truthy(fast_p) else ((car_w * 4294967296) + cdr_w))
+            hit = (hc_f.get(k) if al_truthy(fast_p) else hc_s.get(k))
+            if (not (hit is None)):
+                return xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((hit << 3)) | 1), w2), mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+            else:
+                _chk = (raise_err("xa-qs-intern-pair: DAG cell index overflow") if (ncells >= 536870912) else None)
+                return xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((ncells << 3)) | 1), w2), mark, src_m, (map_put(hc_f, k, ncells) if al_truthy(fast_p) else hc_f), (hc_s if al_truthy(fast_p) else map_put(hc_s, k, ncells)), misc, xa_qs_push_cell(car_w, cdr_w, bytes_rev), al_wrap((ncells + 1)))
+        elif pairp(top):
+            return xa_qs_hc_u(sq, roots_rev, qid, cons(head(top), cons(tail(top), cons(mark, rem))), w_stk, mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+        elif (top is None):
+            return xa_qs_hc_u(sq, roots_rev, qid, rem, cons(7, w_stk), mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+        elif (numberp(top) and (not f64p(top)) and (top >= -268435456) and (top <= 268435455)):
+            w0 = al_wrap((top * 8))
+            return xa_qs_hc_u(sq, roots_rev, qid, rem, cons(((w0 + 4294967296) if (w0 < 0) else w0), w_stk), mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+        else:
+            info = xa_qs_atom_info(top, al_at(misc, 0), al_at(misc, 3), al_at(misc, 4), al_at(misc, 5))
+            lbl = nth(0, info)
+            tag = nth(1, info)
+            m1: list[Any] = vec_set(
+                vec_set(vec_set(vec_set(misc, 0, nth(2, info)), 3, nth(3, info)), 4, nth(4, info)),
+                5,
+                nth(5, info)
+            )  # !unique
+            hit = src_m.get(lbl)
+            if (not (hit is None)):
+                return xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((hit << 3)) | tag), w_stk), mark, src_m, hc_f, hc_s, m1, bytes_rev, ncells)
+            else:
+                idx = al_at(m1, 2)
+                _chk = (raise_err("xa-qs-src-word: source table index overflow") if (idx >= 536870912) else None)
+                m2: list[Any] = vec_set(vec_set(m1, 1, cons(lbl, al_at(m1, 1))), 2, al_wrap((idx + 1)))  # !unique
+                return xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((idx << 3)) | tag), w_stk), mark, map_put(src_m, lbl, idx), hc_f, hc_s, m2, bytes_rev, ncells)
 
 # Hash-cons every static quote of `sq` (`(qid . datum)` entries) into one shared DAG; returns `#(roots-fwd st)`.
 def xa_qs_images_loop(sq, roots_rev, st):
@@ -243,8 +250,14 @@ def xa_qs_images_loop(sq, roots_rev, st):
         return [reverse(roots_rev), st]
     else:
         ent = head(sq)
-        r = xa_qs_hc_loop([cons(0, tail(ent))], None, st)
-        return xa_qs_images_loop(tail(sq), cons(cons(head(ent), head(r)), roots_rev), tail(r))
+        s1 = al_at(st, 1)
+        s7 = al_at(st, 7)
+        s8 = al_at(st, 8)
+        src_m: dict[Any, Any] = ({} if al_num_eq(al_len(s1), 0) else xa_air_copy_to_umap(map_keys(s1), s1, {}))  # !unique
+        hc_f: dict[Any, Any] = ({} if al_num_eq(al_len(s7), 0) else xa_air_copy_to_umap(map_keys(s7), s7, {}))  # !unique
+        hc_s: dict[Any, Any] = ({} if al_num_eq(al_len(s8), 0) else xa_air_copy_to_umap(map_keys(s8), s8, {}))  # !unique
+        misc: list[Any] = [al_at(st, 0), al_at(st, 2), al_at(st, 3), al_at(st, 4), al_at(st, 5), al_at(st, 6)]  # !unique
+        return xa_qs_hc_u(tail(sq), roots_rev, head(ent), [tail(ent)], None, [], src_m, hc_f, hc_s, misc, al_at(st, 9), al_at(st, 10))
 
 # Static quote entries of the emission-ordered quote list `rquos`, kept in order.
 def xa_qs_static_quos(rquos, acc):
@@ -1923,21 +1936,39 @@ def xa_air_m4b_merge_jumps(fn):
         kept = xa_air_m4b_mj_keep(blocks, 0, nb, nth(0, r), nth(1, r), None)
         return xa_air_opt_rebuild_fn(fn, xa_air_opt_apply_subst_blks(kept, 0, al_len(kept), nth(2, r), None))
 
+# Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`.
+# local
+def xa_air_expr_weight_walk(x, stk, w: int, lim: int) -> int:
+    if (w >= lim):
+        return w
+    elif pairp(x):
+        hd = head(x)
+        tl = tail(x)
+        if al_eq(hd, sym("quote")):
+            w2 = al_wrap((w + 2))
+            if ((w2 >= lim) or (stk is None)):
+                return w2
+            else:
+                return xa_air_expr_weight_walk(head(stk), tail(stk), w2, lim)
+        elif pairp(hd):
+            return xa_air_expr_weight_walk(hd, (cons(tl, stk) if pairp(tl) else stk), al_wrap((w + 1)), lim)
+        elif pairp(tl):
+            return xa_air_expr_weight_walk(tl, stk, al_wrap((w + 1)), lim)
+        elif (stk is None):
+            return al_wrap((w + 1))
+        else:
+            return xa_air_expr_weight_walk(head(stk), tail(stk), al_wrap((w + 1)), lim)
+    elif (stk is None):
+        return w
+    else:
+        return xa_air_expr_weight_walk(head(stk), tail(stk), w, lim)
+
 # Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
 def xa_air_expr_weight_loop(stk, w, lim):
     if ((stk is None) or (w >= lim)):
         return w
     else:
-        x = head(stk)
-        rem = tail(stk)
-        if pairp(x):
-            hd = head(x)
-            if al_eq(hd, sym("quote")):
-                return xa_air_expr_weight_loop(rem, al_wrap((w + 2)), lim)
-            else:
-                return xa_air_expr_weight_loop(cons(hd, cons(tail(x), rem)), al_wrap((w + 1)), lim)
-        else:
-            return xa_air_expr_weight_loop(rem, w, lim)
+        return xa_air_expr_weight_walk(head(stk), tail(stk), w, lim)
 
 # Compute unquoted AST compilation weight for a scanned definition record `(fname params retcnt caps body ...)`.
 def xa_air_def_weight(d):

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 238 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 241 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_l_fixnum_fits/1, xa_air_l_sym_eq/2, xa_air_l_head_name/1, xa_air_l_join_errs/2, xa_air_l_n_vals/2, xa_air_l_take_n/3, xa_air_l_map_vars/2, xa_air_l_bang_sym_p/1, xa_air_l_kw_free_p/3, xa_air_l_mk_st/4, xa_air_l_st_fn/1, xa_air_l_st_arity/1, xa_air_l_st_retcnt/1, xa_air_l_st_fnsigs/1, xa_air_l_st_datatbl/1, xa_air_l_st_datarev/1, xa_air_l_st_dataid/1, xa_air_l_st_vid/1, xa_air_l_st_bid/1, xa_air_l_st_used/1, xa_air_l_st_bname/1, xa_air_l_st_bparams/1, xa_air_l_st_binsts/1, xa_air_l_st_battrs/1, xa_air_l_st_fblks/1, xa_air_l_st_loophdr/1, xa_air_l_st_adepth/1, xa_air_l_st_cstack/1, xa_air_l_st_rcaps/1, xa_air_l_st_fncaps/1, xa_air_l_st_retguards/1, xa_air_l_st_selftgt/1, xa_air_l_st_self1/1, xa_air_l_st_set_self1/2, xa_air_l_st_pguards/1, xa_air_l_st_pureclop/1, xa_air_l_st_ismainp/1, xa_air_l_st_lamid/1, xa_air_l_st_lifted/1, xa_air_l_st_setqnames/1, xa_air_l_st_mutkeys/1, xa_air_l_st_mutvals/1, xa_air_l_st_mutid/1, xa_air_l_st_rootfn/1, xa_air_l_st_fbip/1, xa_air_l_st_with_cold/2, xa_air_l_st_reset_fn/9, xa_air_l_st_set_blk/5, xa_air_l_st_add_fblk/2, xa_air_l_st_set_vid/3, xa_air_l_st_set_vid_only/2, xa_air_l_st_set_vid_inst/3, xa_air_l_st_push_inst/2, xa_air_l_st_dbg/1, xa_air_l_st_set_dbg/2, xa_air_l_dbg_ins/2, xa_air_l_st_set_bid/2, xa_air_l_st_set_data/4, xa_air_l_st_set_loophdr/1, xa_air_l_st_set_adepth/2, xa_air_l_st_set_cstack/2, xa_air_l_st_add_cap/2, xa_air_l_st_set_opts/5, xa_air_l_st_set_fbip/2, xa_air_l_st_set_mut/4, xa_air_l_st_set_lam/4, xa_air_l_st_mk_lam/12, xa_air_l_st_restore_lam/4, xa_air_l_fresh_val_loop/3, xa_air_l_fresh_val/2, xa_air_l_fresh_vals_loop/4, xa_air_l_fresh_blk/2, xa_air_l_intern_data/5, xa_air_l_small_vec_push/4, xa_air_l_small_sexp_p/3, xa_air_l_caps_attrs/1, xa_air_l_open_blk/4, xa_air_l_emit_inst/2, xa_air_l_close_blk/2, xa_air_l_emit1/5, xa_air_l_emit1_attrs/6, xa_air_l_emit1_facts/6, xa_air_l_mk_dst_specs/2, xa_air_l_emit_mv/6, xa_air_l_emit_0/3, xa_air_l_emit_str_const/2, xa_air_l_emit_nil/1, xa_air_l_emit_t/1, xa_air_l_emit_int/2, xa_air_l_emit_f64/2, xa_air_l_vec_lit_head_p/1, xa_air_l_ml_spine_push/2, xa_air_l_ml_vec_rev/3, xa_air_l_has_vec_lit_loop/1, xa_air_l_ml_push_rev/2, xa_air_l_ml_pop/3, xa_air_l_ml_spine/3, xa_air_l_ml_loop/2, xa_air_l_materialize_vec_lits/1, xa_air_l_emit_pair_data_src/3, xa_air_l_emit_vec_data_src/3, xa_air_l_emit_vec_data/2, xa_air_l_emit_sym/2, xa_air_l_b1_to_val/2, xa_air_l_pad_vals_loop/4, xa_air_l_guard_kind_sym/1, xa_air_l_guard_kind/1, xa_air_l_valid_ssa_nm_p/1, xa_air_l_fresh_param_name/3, xa_air_l_var_sym_str/1, xa_air_l_parse_param/1, xa_air_l_parse_params_collect/3, xa_air_l_finalize_params_loop/6, xa_air_l_parse_params_full/1, xa_air_l_parse_params_loop/4, xa_air_l_parse_one_cap/1, xa_air_l_parse_cap_list/2, xa_air_l_parse_caps/1, xa_air_l_strip_contracts/1, xa_air_l_ret_count_from_type/1, xa_air_l_ret_guards_list/3, xa_air_l_ret_guards_from_type/1, xa_air_l_let_bind_name/1, xa_air_l_special_form_p/1, xa_air_l_push_all_mode/5, xa_air_l_push_seq_mode/5, xa_air_l_bind_let_names/2, xa_air_l_bind_sym_names/2, xa_air_l_push_let_binds/6, xa_air_l_push_cond_clauses/5, xa_air_l_push_case_clauses/6, xa_air_l_push_thread_nonlast/3, xa_air_l_retcnt_capacity/1, xa_air_l_infer_call_retcnt/3, xa_air_l_infer_call_retcnt_args/4, xa_air_l_infer_retcnt_loop/4, xa_air_l_seed_param_names_set/2, xa_air_l_infer_expr_retcnt/3, xa_air_l_infer_fn_retcnt/3, xa_air_l_fnsigs_to_retmap_defs/2, xa_air_l_call_can_mv_p/4, xa_air_l_call_can_mv_p_args/5, xa_air_l_expr_can_mv_loop/3, xa_air_l_build_mv_cand_set/2, xa_air_l_filter_mv_defs/4, xa_air_l_retcnt_fp_pass/3, xa_air_l_retcnt_fp_loop/3, xa_air_l_apply_retcnt_defs/5, xa_air_l_def_tail/2, xa_air_l_parse_def/1, xa_air_l_resolve_retcnts/2, xa_air_l_std_getor_apply/2, xa_air_l_std_getor_body_p/1, xa_air_l_std_getor_p/2, xa_air_l_std_getor_key/1, xa_air_l_std_getor_call_p/2, xa_air_l_std_getor_mark/3, xa_air_l_exact_mv_loop/5, xa_air_l_exact_cands/3, xa_air_l_exact_fp_pass/5, xa_air_l_exact_fp_loop/5, xa_air_l_scan_top_loop/5, xa_air_l_validate_thread_steps/1, xa_air_l_quote_eval/2, xa_air_l_inline_only_builtin_p/1, xa_air_l_pred_kind/1, xa_air_l_cmp_op/1, xa_air_l_unary_h_op/1, xa_air_l_compound_pair_ops/1, xa_air_l_binary_h_op/1, xa_air_l_ternary_h_op/1, xa_air_l_w13_fp_builtin/1, xa_air_l_rt_builtin_lo/1, xa_air_l_rt_builtin_mid/1, xa_air_l_rt_builtin_hi/1, xa_air_l_rt_builtin/1, xa_air_l_fold_binop_loop/4, xa_air_l_fold_arith_loop/4, xa_air_l_fold_arith/3, xa_air_l_build_list_loop/3, xa_air_l_build_map_loop/3, xa_air_l_check_let_binds/2, xa_air_l_check_mv_vars/2, xa_air_l_lookup_var/2, xa_air_l_bind_lex/4, xa_air_l_bind_parallel_env_st/3, xa_air_l_bind_mv_env_st/4, xa_air_l_bind_parallel_env/2, xa_air_l_bind_mv_env/3, xa_air_l_mut_blk_args_keys/3, xa_air_l_mut_blk_args/1, xa_air_l_put_mut_params/3, xa_air_l_open_blk_mut/4, xa_air_l_jump_term/3, xa_air_l_br_term/4, xa_air_l_sacc_copy/3, xa_air_l_apply_refine/4, xa_air_l_apply_pguards_loop/4, xa_air_l_emit_br_plain/3, xa_air_l_emit_plain_vec_guard_br/4, xa_air_l_guard_ok_blk/3, xa_air_l_guard_fail_blk/3, xa_air_l_finish_guard_blks/4, xa_air_l_emit_tup_retguard/5, xa_air_l_emit_tvec_retguard/6, xa_air_l_emit_adt_retguard/6, xa_air_l_emit_struct_retguard/5, xa_air_l_emit_one_retguard_nonopt/3, xa_air_l_gk_symlit_p/1, xa_air_l_emit_symlit_retguard/5, xa_air_l_gk_rec_p/1, xa_air_l_emit_rec_retguard/5, xa_air_l_gk_or_p/1, xa_air_l_gk_int_p/1, xa_air_l_gk_expand/1, xa_air_l_int_kind_p/1, xa_air_l_gk_head_p/1, xa_air_l_gk_opt_inner/1, xa_air_l_kind_testable_p/1, xa_air_l_emit_guard_jump/3, xa_air_l_emit_kind_test_br/5, xa_air_l_emit_opt_test_br/5, xa_air_l_emit_guard_test_br/5, xa_air_l_emit_or_members_br/5, xa_air_l_emit_or_retguard/3, xa_air_l_emit_one_retguard/3, xa_air_l_emit_pvec_retguard/4, xa_air_l_apply_retguards_loop/4, xa_air_l_tail_retguard_kind/1, xa_air_l_result_count/1, xa_air_l_emit_catch_exit/3, xa_air_l_finish_val/4, xa_air_l_ret_guards_covered_p/2]).
 -export_type([xa_air_l_str_list/0, xa_air_l_sym_list/0, xa_air_l_str_pair/0, xa_air_l_str_map/0, xa_air_l_str_set/0, xa_air_l_eff_map/0]).
@@ -714,10 +714,222 @@ xa_air_l_st_restore_lam(St, StEnd, FnSigs1, Nlifted) ->
         ])
     ).
 
+%% Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data).
+% local
+% -spec xa_air_l_num_str_hi(integer()) -> string().
+xa_air_l_num_str_hi(Vid) ->
+    case (Vid < 96) of
+        true -> case (Vid < 80) of
+            true -> case (Vid < 72) of
+                true ->
+                    case Vid of
+                        64 -> "64";
+                        65 -> "65";
+                        66 -> "66";
+                        67 -> "67";
+                        68 -> "68";
+                        69 -> "69";
+                        70 -> "70";
+                        _ -> "71"
+                    end;
+                false ->
+                    case Vid of
+                        72 -> "72";
+                        73 -> "73";
+                        74 -> "74";
+                        75 -> "75";
+                        76 -> "76";
+                        77 -> "77";
+                        78 -> "78";
+                        _ -> "79"
+                    end
+            end;
+            false -> case (Vid < 88) of
+                true -> case Vid of
+                    80 -> "80";
+                    81 -> "81";
+                    82 -> "82";
+                    83 -> "83";
+                    84 -> "84";
+                    85 -> "85";
+                    86 -> "86";
+                    _ -> "87"
+                end;
+                false -> case Vid of
+                    88 -> "88";
+                    89 -> "89";
+                    90 -> "90";
+                    91 -> "91";
+                    92 -> "92";
+                    93 -> "93";
+                    94 -> "94";
+                    _ -> "95"
+                end
+            end
+        end;
+        false -> case (Vid < 112) of
+            true -> case (Vid < 104) of
+                true ->
+                    case Vid of
+                        96 -> "96";
+                        97 -> "97";
+                        98 -> "98";
+                        99 -> "99";
+                        100 -> "100";
+                        101 -> "101";
+                        102 -> "102";
+                        _ -> "103"
+                    end;
+                false ->
+                    case Vid of
+                        104 -> "104";
+                        105 -> "105";
+                        106 -> "106";
+                        107 -> "107";
+                        108 -> "108";
+                        109 -> "109";
+                        110 -> "110";
+                        _ -> "111"
+                    end
+            end;
+            false -> case (Vid < 120) of
+                true -> case Vid of
+                    112 -> "112";
+                    113 -> "113";
+                    114 -> "114";
+                    115 -> "115";
+                    116 -> "116";
+                    117 -> "117";
+                    118 -> "118";
+                    _ -> "119"
+                end;
+                false -> case Vid of
+                    120 -> "120";
+                    121 -> "121";
+                    122 -> "122";
+                    123 -> "123";
+                    124 -> "124";
+                    125 -> "125";
+                    126 -> "126";
+                    _ -> "127"
+                end
+            end
+        end
+    end.
+
+%% Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`.
+% local
+% -spec xa_air_l_num_str(integer()) -> string().
+xa_air_l_num_str(Vid) ->
+    case ((Vid < 0) orelse (Vid >= 128)) of
+        true -> al_str(Vid);
+        false -> case (Vid >= 64) of
+            true -> xa_air_l_num_str_hi(Vid);
+            false -> case (Vid < 32) of
+                true -> case (Vid < 16) of
+                    true -> case (Vid < 8) of
+                        true ->
+                            case Vid of
+                                0 -> "0";
+                                1 -> "1";
+                                2 -> "2";
+                                3 -> "3";
+                                4 -> "4";
+                                5 -> "5";
+                                6 -> "6";
+                                _ -> "7"
+                            end;
+                        false ->
+                            case Vid of
+                                8 -> "8";
+                                9 -> "9";
+                                10 -> "10";
+                                11 -> "11";
+                                12 -> "12";
+                                13 -> "13";
+                                14 -> "14";
+                                _ -> "15"
+                            end
+                    end;
+                    false -> case (Vid < 24) of
+                        true -> case Vid of
+                            16 -> "16";
+                            17 -> "17";
+                            18 -> "18";
+                            19 -> "19";
+                            20 -> "20";
+                            21 -> "21";
+                            22 -> "22";
+                            _ -> "23"
+                        end;
+                        false -> case Vid of
+                            24 -> "24";
+                            25 -> "25";
+                            26 -> "26";
+                            27 -> "27";
+                            28 -> "28";
+                            29 -> "29";
+                            30 -> "30";
+                            _ -> "31"
+                        end
+                    end
+                end;
+                false -> case (Vid < 48) of
+                    true -> case (Vid < 40) of
+                        true ->
+                            case Vid of
+                                32 -> "32";
+                                33 -> "33";
+                                34 -> "34";
+                                35 -> "35";
+                                36 -> "36";
+                                37 -> "37";
+                                38 -> "38";
+                                _ -> "39"
+                            end;
+                        false ->
+                            case Vid of
+                                40 -> "40";
+                                41 -> "41";
+                                42 -> "42";
+                                43 -> "43";
+                                44 -> "44";
+                                45 -> "45";
+                                46 -> "46";
+                                _ -> "47"
+                            end
+                    end;
+                    false -> case (Vid < 56) of
+                        true -> case Vid of
+                            48 -> "48";
+                            49 -> "49";
+                            50 -> "50";
+                            51 -> "51";
+                            52 -> "52";
+                            53 -> "53";
+                            54 -> "54";
+                            _ -> "55"
+                        end;
+                        false -> case Vid of
+                            56 -> "56";
+                            57 -> "57";
+                            58 -> "58";
+                            59 -> "59";
+                            60 -> "60";
+                            61 -> "61";
+                            62 -> "62";
+                            _ -> "63"
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 xa_air_l_fresh_val_loop(Pfx, Vid, Used) ->
-    Cand = (Pfx ++ al_str(Vid)),
-    case al_null(maps:is_key(Cand, Used)) of
+    Cand = (Pfx ++ xa_air_l_num_str(Vid)),
+    case ((Used =:= nil orelse Used =:= []) orelse al_null(maps:is_key(Cand, Used))) of
         true -> al_cons(Cand, al_wrap((Vid + 1)));
         false -> xa_air_l_fresh_val_loop(Pfx, al_wrap((Vid + 1)), Used)
     end.
@@ -1438,23 +1650,34 @@ xa_air_l_ret_guards_from_type(Rawret) ->
 
 %% Parse a `let`/`let*` binding (`(x e)`, `((x T) e)`, or `(x !T e)`) into `(name rhs-expr)`.
 xa_air_l_let_bind_name(B) ->
-    case (not ((is_list(B) andalso B =/= []) andalso al_truthy(xa_air_proper_list_p(B)))) of
+    case (not (is_list(B) andalso B =/= [])) of
         true -> nil;
-        false -> case ((xa_list_len(B) =:= 2) andalso is_atom(al_car(B))) of
-            true -> [al_str(al_car(B)), al_nth(1, B)];
-            false -> case ((xa_list_len(B) =:= 2) andalso
-                al_pairp(al_car(B)) andalso
-                al_truthy(xa_air_proper_list_p(al_car(B))) andalso
-                is_atom(al_car(al_car(B)))) of
-                true -> [al_str(al_car(al_car(B))), al_nth(1, B)];
-                false -> case ((xa_list_len(B) =:= 3) andalso
-                    is_atom(al_car(B)) andalso
-                    al_truthy(xa_air_l_bang_sym_p(al_nth(1, B)))) of
-                    true -> [al_str(al_car(B)), al_nth(2, B)];
-                    false -> nil
-                end
+        false ->
+            B1 = al_cdr(B),
+            case (not (is_list(B1) andalso B1 =/= [])) of
+                true -> nil;
+                false ->
+                    B2 = al_cdr(B1),
+                    Hd = al_car(B),
+                    case (B2 =:= nil orelse B2 =:= []) of
+                        true -> case is_atom(Hd) of
+                            true -> [al_str(Hd), al_car(B1)];
+                            false -> case ((is_list(Hd) andalso Hd =/= []) andalso
+                                is_atom(al_car(Hd)) andalso
+                                al_truthy(xa_air_proper_list_p(al_cdr(Hd)))) of
+                                true -> [al_str(al_car(Hd)), al_car(B1)];
+                                false -> nil
+                            end
+                        end;
+                        false -> case ((is_list(B2) andalso B2 =/= []) andalso
+                            al_null(al_cdr(B2)) andalso
+                            is_atom(Hd) andalso
+                            al_truthy(xa_air_l_bang_sym_p(al_car(B1)))) of
+                            true -> [al_str(Hd), al_car(B2)];
+                            false -> nil
+                        end
+                    end
             end
-        end
     end.
 
 %% Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
@@ -2518,6 +2741,14 @@ xa_air_l_build_mv_cand_set(Defs, Acc) ->
             )
     end.
 
+%% Last proper element of non-empty list `xs` without reversing.
+% local
+xa_air_l_last_car(Xs) ->
+    case al_pairp(al_cdr(Xs)) of
+        true -> xa_air_l_last_car(al_cdr(Xs));
+        false -> al_car(Xs)
+    end.
+
 %% Filter unannotated definitions down to those whose bodies can potentially return multiple values.
 xa_air_l_filter_mv_defs(Defs, MvSet, FnRetMap, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
@@ -2529,7 +2760,11 @@ xa_air_l_filter_mv_defs(Defs, MvSet, FnRetMap, Acc) ->
             case (al_truthy(IsMain) orelse al_truthy(HasRet)) of
                 true -> xa_air_l_filter_mv_defs(al_cdr(Defs), MvSet, FnRetMap, Acc);
                 false ->
-                    LastB = al_car(lists:reverse(al_nth(4, D))),
+                    B = al_nth(4, D),
+                    LastB = case (is_list(B) andalso B =/= []) of
+                        true -> xa_air_l_last_car(B);
+                        false -> nil
+                    end,
                     Env0 = xa_air_l_seed_param_names_set(al_nth(9, D), #{}),
                     Keep = xa_air_l_expr_can_mv_loop([[tail, LastB, Env0, nil]], MvSet, FnRetMap),
                     xa_air_l_filter_mv_defs(
@@ -4709,9 +4944,9 @@ xa_air_l_gk_expand(Gk) ->
         end
     end.
 
-%% True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+%% True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`).
 xa_air_l_int_kind_p(K) ->
-    ((K =:= "fix") orelse (K =:= "bigint")).
+    ((K =:= "fix") orelse (K =:= "bigint") orelse (K =:= "int")).
 
 %% True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 %% `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.

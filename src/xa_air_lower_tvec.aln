@@ -681,18 +681,10 @@
       (xa-air-wproof-scan-blks blocks (fx+ b 1) nb valtbl s1
         (xa-air-wproof-lenof-insts insts 0 (vec-len insts) s1 valtbl blocks lenof)))))
 
-;; Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
-;; substitution, length map, and dense successor vector are computed once before any relation or path query.
+;; Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs dag-rnv)` of an AIR-H function; the
+;; substitution, length map, dense successor vector, and DAG rank vector are computed once before any query.
 (def xa-air-wproof-h-info (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks))
-         (valtbl (xa-air-fn-valtbl fn))
-         (subst (xa-air-wproof-subst-of fn))
-         (lenof (xa-air-wproof-scan-lenof-blks blocks 0 nb valtbl subst (map)))
-         (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn)))
-         (preds (nth 0 cr)))
-    (vec fn blocks valtbl subst lenof preds (nth 1 cr) (nth 2 cr) -1 (map)
-      (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil)))))
+  (xa-air-wproof-h-info-opts fn t t))
 
 ;; Exact Pillar C normal form of AIR-H operand `op` in the function of analysis record `fi`, or nil.
 (def xa-air-wproof-h-eval (fi op)
@@ -885,29 +877,91 @@
           (cons (vec b -1 cn (cdr targs)) a1)
           a1)))))
 
+;; Scan `insts[i..n)` collecting module call sites and witness-source bitmask (1: `h.num.eq`, 2: len ctor, 4: callee in `nm`).
+(def- xa-air-wproof-inst-sites-fl (insts (i i64) (n i64) (b i64) names nm acc (fl i64))
+  (if (fx>= i n)
+    (cons acc fl)
+    (let* ((ins (vec-ref insts i))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
+           (args (xa-air-inst-args ins))
+           (cn (if (or (equal op "call") (equal op "call.u")) (xa-air-v-callee-name args) nil))
+           (hit (and (stringp cn) (xa-sb-has-p cn names) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
+           (f1 (cond
+                 ((equal op "h.num.eq") (fxor fl 1))
+                 ((or (equal op "h.vec.new")
+                      (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                           (xa-air-wproof-make-rt-p (str (xa-air-v-op-arg1 (car args))))))
+                  (fxor fl 2))
+                 (t fl)))
+           (f2 (if (and hit (fx= (fxand f1 4) 0) (not (null (get nm cn)))) (fxor f1 4) f1)))
+      (xa-air-wproof-inst-sites-fl insts (fx+ i 1) n b names nm
+        (if hit (cons (vec b i cn (cdr args)) acc) acc) f2))))
+
+;; Scan blocks `b..nb-1` collecting `(sites . flags)` in one pass for `xa-air-wproof-fn-sites`.
+(def- xa-air-wproof-blk-sites-fl (blocks (b i64) (nb i64) names nm acc (fl i64))
+  (if (fx>= b nb)
+    (cons (reverse acc) fl)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (r (xa-air-wproof-inst-sites-fl insts 0 (vec-len insts) b names nm acc fl))
+           (a1 (car r))
+           (f1 (cdr r))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (let ((o (xa-air-term-op term))) (if (stringp o) o (str o)))))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (cn (if (or (equal top "tailcall") (equal top "tailcall.u")) (xa-air-v-callee-name targs) nil))
+           (hit (and (stringp cn) (xa-sb-has-p cn names) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)))
+           (f2 (if (and hit (fx= (fxand f1 4) 0) (not (null (get nm cn)))) (fxor f1 4) f1)))
+      (xa-air-wproof-blk-sites-fl blocks (fx+ b 1) nb names nm
+        (if hit (cons (vec b -1 cn (cdr targs)) a1) a1) f2))))
+
+;; Attach nil facts to every site in `ss` when the caller has neither W1/W2 length sources nor any shape-needing callee.
+(def- xa-air-wproof-nil-sites (ss acc)
+  (if (null ss)
+    (reverse acc)
+    (let ((s (car ss)))
+      (xa-air-wproof-nil-sites (cdr ss) (cons (vec (vec-ref s 0) (vec-ref s 1) (vec-ref s 2) (vec-ref s 3) nil) acc)))))
+
 ;; Sites of one function with their W1/W2 facts: `(vec b i callee args facts)`; `nm` maps a callee to the `shape`
 ;; facts its struct guards need (xa-air-wproof-shape-needs).
 (def xa-air-wproof-fn-sites (fn names nm)
   (let* ((blocks (xa-air-fn-blocks fn))
-         (ss (xa-air-wproof-blk-sites blocks 0 (vec-len blocks) names nil)))
-    (if (null ss)
-      nil
-      (let* ((fi (xa-air-wproof-h-info fn))
-             (ins (xa-air-wproof-rels-walk fi (vec-ref fi 6) nil (map))))
-        (xa-air-wproof-sites-facts fi ss ins nm nil)))))
+         (sr (xa-air-wproof-blk-sites-fl blocks 0 (vec-len blocks) names nm nil 0))
+         (ss (car sr))
+         (fl (cdr sr)))
+    (cond
+      ((null ss) nil)
+      ((fx= fl 0) (xa-air-wproof-nil-sites ss nil))
+      (t
+       (let* ((has-eq (not (fx= (fxand fl 1) 0)))
+              (has-len (not (fx= (fxand fl 3) 0)))
+              (has-sh (not (fx= (fxand fl 4) 0)))
+              (fi (xa-air-wproof-h-info-opts fn has-eq has-sh))
+              (ins (if has-eq (xa-air-wproof-rels-walk fi (vec-ref fi 6) nil (map)) (map))))
+         (xa-air-wproof-sites-facts-fl fi ss ins nm has-len nil))))))
 
-;; Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
-;; declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
-(def xa-air-wproof-sites-facts (fi ss ins nm acc)
+;; Attach the W1/W2 facts of each site of `ss`, skipping length solving when `has-len` is nil and skipping `shape-raw`
+;; when the callee declares no struct shape needs in `nm`.
+(def- xa-air-wproof-sites-facts-fl (fi ss ins nm has-len acc)
   (if (null ss)
     (reverse acc)
     (let* ((s (car ss))
            (cneeds (get nm (vec-ref s 2)))
-           (fs (xa-air-wproof-site-facts-opt fi (vec-ref s 0) (vec-ref s 1) (vec-ref s 3) ins nil t)))
-      (xa-air-wproof-sites-facts fi (cdr ss) ins nm
+           (fs (cond
+                 (has-len (xa-air-wproof-site-facts-opt fi (vec-ref s 0) (vec-ref s 1) (vec-ref s 3) ins nil (not (null cneeds))))
+                 ((null cneeds) nil)
+                 (t (xa-air-wproof-shape-raw fi (xa-air-wproof-arg-roots (vec-ref s 3) (vec-ref fi 3) nil) nil
+                      (vec-ref s 0) (vec-ref s 1) 0 nil)))))
+      (xa-air-wproof-sites-facts-fl fi (cdr ss) ins nm has-len
         (cons (vec (vec-ref s 0) (vec-ref s 1) (vec-ref s 2) (vec-ref s 3)
                 (if (null cneeds) fs (xa-air-wproof-facts-union fs (xa-air-wproof-shape-up cneeds fs nil))))
           acc)))))
+
+;; Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+;; declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
+(def xa-air-wproof-sites-facts (fi ss ins nm acc)
+  (xa-air-wproof-sites-facts-fl fi ss ins nm t acc))
 
 ;; Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
 ;; the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
@@ -1111,25 +1165,49 @@
 (def xa-air-wproof-site-key (b i)
   (cat (str b) (cat ":" (str i))))
 
+;; True when `fs` already holds at least one raw `("shape" "*" ...)` site atom set.
+(def- xa-air-wproof-has-raw-shape-p (fs)
+  (cond
+    ((null fs) nil)
+    ((and (xa-air-wproof-shape-p (cdr (car fs))) (equal (nth 1 (cdr (car fs))) "*")) t)
+    (t (xa-air-wproof-has-raw-shape-p (cdr fs)))))
+
+;; True when any site in `ss` calls a callee present in twin map `tw`.
+(def- xa-air-wproof-sites-hit-tw-p (ss tw)
+  (cond
+    ((null ss) nil)
+    ((has tw (vec-ref (car ss) 2)) t)
+    (t (xa-air-wproof-sites-hit-tw-p (cdr ss) tw))))
+
 ;; Retargeted sites of one body: map `"b:i"` -> `(twin wits)` for each site of `ss` whose callee has a twin
 ;; (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
 ;; `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
 ;; twin, a `shape` entry fact by containment of its atoms.
 (def xa-air-wproof-retarget (ss tw gefs cps subst fi acc)
+  (xa-air-wproof-retarget-fn-opt ss tw gefs cps subst fi nil acc))
+
+;; `xa-air-wproof-retarget` with lazy `shape-raw` fallback via `fn` if a W3 twin carries a shape fact for a non-`nm` callee.
+(def- xa-air-wproof-retarget-fn-opt (ss tw gefs cps subst fi fn acc)
   (if (null ss)
     acc
     (let* ((s (car ss))
-           (efs (get tw (vec-ref s 2)))
-           (roots (if (null efs) nil (xa-air-wproof-arg-roots (vec-ref s 3) subst nil)))
-           (w3 (if (or (null efs) (null gefs) (not (xa-air-wproof-kf-p fi (map) 0 -1 (vec-ref s 0) (vec-ref s 1)))) nil
-                 (xa-air-wproof-w3-facts gefs cps roots (xa-air-wproof-pos-map roots 0 (map)) nil)))
-           (have0 (xa-air-wproof-facts-union (vec-ref s 4) w3))
-           (have (xa-air-wproof-facts-union have0 (xa-air-wproof-shape-up efs have0 nil))))
-      (xa-air-wproof-retarget (cdr ss) tw gefs cps subst fi
-        (if (and (pairp efs) (xa-air-wproof-facts-sub-p efs have))
-          (put acc (xa-air-wproof-site-key (vec-ref s 0) (vec-ref s 1))
-            (list (xa-air-wproof-twin-name (vec-ref s 2)) (xa-air-wproof-wits efs (vec-ref s 4) nil)))
-          acc)))))
+           (efs (get tw (vec-ref s 2))))
+      (if (null efs)
+        (xa-air-wproof-retarget-fn-opt (cdr ss) tw gefs cps subst fi fn acc)
+        (let* ((roots (xa-air-wproof-arg-roots (vec-ref s 3) subst nil))
+               (w3 (if (or (null gefs) (not (xa-air-wproof-kf-p fi (map) 0 -1 (vec-ref s 0) (vec-ref s 1)))) nil
+                     (xa-air-wproof-w3-facts gefs cps roots (xa-air-wproof-pos-map roots 0 (map)) nil)))
+               (sfs0 (vec-ref s 4))
+               (sfs (if (and (not (null fn)) (xa-air-wproof-any-shape-p efs) (not (xa-air-wproof-has-raw-shape-p sfs0)))
+                      (xa-air-wproof-shape-raw (if (null fi) (xa-air-wproof-h-info fn) fi) roots nil (vec-ref s 0) (vec-ref s 1) 0 sfs0)
+                      sfs0))
+               (have0 (xa-air-wproof-facts-union sfs w3))
+               (have (xa-air-wproof-facts-union have0 (xa-air-wproof-shape-up efs have0 nil))))
+          (xa-air-wproof-retarget-fn-opt (cdr ss) tw gefs cps subst fi fn
+            (if (xa-air-wproof-facts-sub-p efs have)
+              (put acc (xa-air-wproof-site-key (vec-ref s 0) (vec-ref s 1))
+                (list (xa-air-wproof-twin-name (vec-ref s 2)) (xa-air-wproof-wits efs sfs nil)))
+              acc)))))))
 
 ;; Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
 (def xa-air-wproof-wits (efs w12 acc)
@@ -1138,20 +1216,25 @@
     (xa-air-wproof-wits (cdr efs) w12
       (cons (list (car (car efs)) (if (xa-air-wproof-fact-mem-p (car efs) w12) "w12" "w3") (cdr (car efs))) acc))))
 
-;; Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`.
+;; Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
+;; no call targeting `tw`.
 (def xa-air-wproof-all-sites (sl fm tw acc)
   (if (null sl)
     acc
     (let* ((f (car (car sl)))
-           (ss (cdr (car sl)))
-           (fn (get fm f))
-           (subst (if (null ss) (map) (xa-air-wproof-subst-of fn)))
-           (gefs (get tw f))
-           (a1 (put acc f (xa-air-wproof-retarget ss tw nil nil subst nil (map)))))
-      (xa-air-wproof-all-sites (cdr sl) fm tw
-        (if (null gefs) a1
-          (put a1 (xa-air-wproof-twin-name f)
-            (xa-air-wproof-retarget ss tw gefs (xa-air-fn-params fn) subst (xa-air-wproof-h-info fn) (map))))))))
+           (ss (cdr (car sl))))
+      (if (not (xa-air-wproof-sites-hit-tw-p ss tw))
+        (xa-air-wproof-all-sites (cdr sl) fm tw acc)
+        (let* ((fn (get fm f))
+               (subst (xa-air-wproof-subst-of fn))
+               (gefs (get tw f))
+               (bm (xa-air-wproof-retarget-fn-opt ss tw nil nil subst nil fn (map)))
+               (a1 (if (fx> (map-len bm) 0) (put acc f bm) acc)))
+          (xa-air-wproof-all-sites (cdr sl) fm tw
+            (if (null gefs)
+              a1
+              (let ((tm (xa-air-wproof-retarget-fn-opt ss tw gefs (xa-air-fn-params fn) subst (xa-air-wproof-h-info fn) fn (map))))
+                (if (fx> (map-len tm) 0) (put a1 (xa-air-wproof-twin-name f) tm) a1)))))))))
 
 ;; Refine/check substitution of AIR-H or AIR-L function `fn`, extended with its copy parameters
 ;; (xa-air-wproof-param-alias).
@@ -1235,16 +1318,6 @@
             (xa-sb-put tn (xa-air-wproof-entry 'twin twn (get tw f) (if (and (not (null ts)) (fx> (map-len ts) 0)) ts nil) f)
               t1)))))))
 
-;; Twins reachable only through W3 (a strongly connected component entered from outside by W2): up to `k` rounds
-;; that intersect, per callee still without a twin, the W1/W2/W3 facts of its sites inside the bodies of the twins
-;; `tw` already picked, and add the callees whose fitting facts pass the trial.
-(def xa-air-wproof-w3-rounds (sl fm dk tw k nm)
-  (if (fx<= k 0)
-    tw
-    (let* ((em (xa-air-wproof-w3-cands sl fm tw (map) nm))
-           (ntw (if (fx= (map-len em) 0) tw (xa-air-wproof-pick-twins (map-keys em) em fm dk tw))))
-      (if (fx= (map-len ntw) (map-len tw)) tw (xa-air-wproof-w3-rounds sl fm dk ntw (fx- k 1) nm)))))
-
 ;; Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
 ;; in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
 (def xa-air-wproof-w3-cands (sl fm tw em nm)
@@ -1301,23 +1374,6 @@
     (reverse acc)
     (xa-air-wproof-site-lists (cdr fns) names nm
       (cons (cons (xa-air-fn-name (car fns)) (xa-air-wproof-fn-sites (car fns) names nm)) acc))))
-
-;; Certification on final AIR-H functions `fns`: `(fns' . table)` with the live twins inserted, or nil when no twin
-;; survives (no fact certified, no trial gain, or no site enters it).
-(def xa-air-wproof-analyze (fns dk)
-  (let* ((fm (xa-air-wproof-fn-map fns (map)))
-         (nm (xa-air-wproof-needs-map fns (map)))
-         (sl (xa-air-wproof-site-lists fns fm nm nil))
-         (em (xa-air-wproof-entry-facts sl (map)))
-         (tw0 (if (fx= (map-len em) 0) (map) (xa-air-wproof-pick-twins (map-keys em) em fm dk (map))))
-         (tw (if (fx= (map-len tw0) 0) tw0 (xa-air-wproof-w3-rounds sl fm dk tw0 4 nm))))
-    (if (fx= (map-len tw) 0)
-      nil
-      (let* ((sm (xa-air-wproof-all-sites sl fm tw (map)))
-             (live (xa-air-wproof-live (map-keys fm) sm (map))))
-        (if (fx= (map-len live) 0)
-          nil
-          (xa-air-wproof-assemble fns tw sm live nil (map)))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Certifier entry, funnel gate and H2L consumer
@@ -1385,30 +1441,67 @@
       (let ((res (pmap-vec xa-air-wproof-final-chunk (xa-air-opt-hl-split-loop fns 0 8 (fx/ n 8) (fxmod n 8) dk nil))))
         (xa-air-opt-hl-merge-loop res 0 (vec-len res) nil)))))
 
+;; W3 rounds starting from Stage-A `sl-w` and `tw0`, computing site lists only for twins not already in `sl-w`.
+;; When `k` hits 0, still populate `sl` for any twins newly picked in the final round so their call sites retarget.
+(def- xa-air-wproof-w3-rounds-inc (sl sl-m fm dk tw k nm)
+  (let ((sl1 (xa-air-wproof-sl-add-twins (map-keys tw) fm nm sl-m sl)))
+    (if (fx<= k 0)
+      (cons tw sl1)
+      (let* ((sl-m1 (xa-air-wproof-sl-keys sl1 (map)))
+             (em (xa-air-wproof-w3-cands sl1 fm tw (map) nm))
+             (ntw (if (fx= (map-len em) 0) tw (xa-air-wproof-pick-twins (map-keys em) em fm dk tw))))
+        (if (fx= (map-len ntw) (map-len tw))
+          (cons tw sl1)
+          (xa-air-wproof-w3-rounds-inc sl1 sl-m1 fm dk ntw (fx- k 1) nm))))))
+
+;; Two-stage lazy certifier: finalizes only potential witness callers and struct-guard functions first, then only
+;; candidate loop-kernel callees in `em`, reusing Stage-A `nm`, `sl-w`, and `tw0` if any twin survives trial.
+(def- xa-air-wproof-certify-core (fns data-kinds keep-fin)
+  (let* ((fm0 (xa-air-wproof-fn-map-u fns (map)))
+         (sfs-m (xa-air-wproof-struct-set fns (map)))
+         (has-st (fx> (map-len sfs-m) 0))
+         (sp (xa-air-wproof-stage-a-split fns fm0 sfs-m has-st nil nil nil))
+         (stg (nth 0 sp))
+         (wcs (nth 1 sp))
+         (sfs (nth 2 sp)))
+    (if (null wcs)
+      (cons fns data-kinds)
+      (let* ((fin-a (xa-air-wproof-final-h stg data-kinds))
+             (fin-m0 (xa-air-wproof-fn-map-u fin-a (map)))
+             (nm (if (null sfs) (map) (xa-air-wproof-needs-map (xa-air-wproof-lookup-fns sfs fin-m0 nil) (map))))
+             (sl-w (xa-air-wproof-site-lists (xa-air-wproof-lookup-fns wcs fin-m0 nil) fm0 nm nil))
+             (em (xa-air-wproof-entry-facts sl-w (map))))
+        (if (fx= (map-len em) 0)
+          (cons (if keep-fin (xa-air-wproof-merge-final fns fin-m0 nil) fns) data-kinds)
+          (let* ((eks (xa-air-wproof-free-keys (map-keys em) fm0 nil))
+                 (pc (xa-air-wproof-pick-cands eks fm0 fin-m0 nil))
+                 (fin-m1 (if (null pc) fin-m0 (xa-air-wproof-fn-map-add (xa-air-wproof-final-h pc data-kinds) fin-m0)))
+                 (tw0 (xa-air-wproof-pick-twins eks em fin-m1 data-kinds (map))))
+            (if (fx= (map-len tw0) 0)
+              (cons (if keep-fin (xa-air-wproof-merge-final fns fin-m1 nil) fns) data-kinds)
+              (let* ((rest (xa-air-wproof-unfinalized fns fin-m1 nil))
+                     (fin-m2 (if (null rest) fin-m1 (xa-air-wproof-fn-map-add (xa-air-wproof-final-h rest data-kinds) fin-m1)))
+                     (fns1 (xa-air-wproof-merge-final fns fin-m2 nil))
+                     (wr (xa-air-wproof-w3-rounds-inc sl-w (xa-air-wproof-sl-keys sl-w (map)) fin-m2 data-kinds tw0 4 nm))
+                     (tw (car wr))
+                     (sl (cdr wr))
+                     (sm (xa-air-wproof-all-sites sl fin-m2 tw (map)))
+                     (live (xa-air-wproof-live (map-keys fin-m2) sm (map))))
+                (if (fx= (map-len live) 0)
+                  (cons (if keep-fin fns1 fns) data-kinds)
+                  (let ((r (xa-air-wproof-assemble fns1 tw sm live nil (map))))
+                    (cons (car r) (xa-sb-put (xa-air-wproof-tbl-key) (cdr r) data-kinds))))))))))))
+
 ;; Module-wide certifier on final AIR-H, run before any chunk split, slice split or LPT partition: `(fns . data-kinds)`
 ;; with the live twins inserted and the certificate table under the reserved data-kinds key. A module without a
 ;; certifiable site, or whose analysis keeps no twin, comes back unchanged (byte identity).
 (def xa-air-wproof-certify-fns (fns data-kinds)
-  (let ((names (xa-air-wproof-fn-map fns (map))))
-    (if (not (xa-air-wproof-pre-p fns names))
-      (cons fns data-kinds)
-      (let* ((fns1 (xa-air-wproof-final-h fns data-kinds))
-             (r (xa-air-wproof-analyze fns1 data-kinds)))
-        (if (null r)
-          (cons fns data-kinds)
-          (cons (car r) (xa-sb-put (xa-air-wproof-tbl-key) (cdr r) data-kinds)))))))
+  (xa-air-wproof-certify-core fns data-kinds nil))
 
-;; Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
-;; already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
+;; Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains any
+;; already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on them.
 (def xa-air-wproof-certify-fns-opt (fns data-kinds)
-  (let ((names (xa-air-wproof-fn-map fns (map))))
-    (if (not (xa-air-wproof-pre-p fns names))
-      (cons fns data-kinds)
-      (let* ((fns1 (xa-air-wproof-final-h fns data-kinds))
-             (r (xa-air-wproof-analyze fns1 data-kinds)))
-        (if (null r)
-          (cons fns1 data-kinds)
-          (cons (car r) (xa-sb-put (xa-air-wproof-tbl-key) (cdr r) data-kinds)))))))
+  (xa-air-wproof-certify-core fns data-kinds t))
 
 ;; True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
 (def xa-air-wproof-claim-p (f)
@@ -1555,19 +1648,25 @@
 
 ;; Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
 (def xa-air-wproof-refs-insts (insts i n tbl bases)
-  (cond
-    ((fx>= i n) nil)
-    ((let ((ins (vec-ref insts i)))
-       (and (let ((o (str (xa-air-inst-op ins)))) (or (equal o "call") (equal o "call.u")))
-            (xa-air-wproof-cert-callee-p (xa-air-v-callee-name (xa-air-inst-args ins)) tbl bases)))
-     t)
-    (t (xa-air-wproof-refs-insts insts (fx+ i 1) n tbl bases))))
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (isv (vecp ins))
+           (o0 (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
+           (o (if (stringp o0) o0 (str o0))))
+      (if (and (or (equal o "call") (equal o "call.u"))
+               (xa-air-wproof-cert-callee-p (xa-air-v-callee-name (if isv (vec-ref ins 3) (xa-air-inst-args ins))) tbl bases))
+        t
+        (xa-air-wproof-refs-insts insts (fx+ i 1) n tbl bases)))))
 
 ;; True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
 ;; function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
 (def xa-air-wproof-cert-callee-p (cn tbl bases)
-  (let ((e (if (stringp cn) (xa-sb-get-val cn tbl) nil)))
-    (and (not (null e)) (or (eq (vec-ref e 0) 'twin) (and bases (eq (vec-ref e 0) 'base) (stringp (vec-ref e 4)))))))
+  (if (or (not (stringp cn))
+          (and (null bases) (not (and (fx>= (len cn) 8) (fx= (char-code-at cn 0) 95) (string-eq-at cn 0 "__air_u_")))))
+    nil
+    (let ((e (xa-sb-get-val cn tbl)))
+      (and (not (null e)) (or (eq (vec-ref e 0) 'twin) (and bases (eq (vec-ref e 0) 'base) (stringp (vec-ref e 4))))))))
 
 ;; First step of the H2L funnel (xa-air-h2l-fn-with-data): with no certificate table every claim is inert and no site
 ;; is retargeted; with an entry whose pinned text differs from `fn`, or with no entry while `fn` calls a certified
@@ -1729,31 +1828,32 @@
 (def xa-air-wproof-vec-subtag-p (k)
   (and (numberp k) (or (= k 104) (= k 56) (= k 88) (= k 136) (= k 184) (= k 248))))
 
-;; Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1`.
-(def xa-air-wproof-l-pdefs (blocks b nb acc)
+;; Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`.
+(def xa-air-wproof-l-pdefs (blocks b nb (acc !map)) -> !map
   (if (fx>= b nb)
     acc
     (xa-air-wproof-l-pdefs blocks (fx+ b 1) nb (xa-air-wproof-l-pdef-ps (xa-air-blk-params (vec-ref blocks b)) b 0 acc))))
 
 ;; Definitions of the parameters `ps` (position `j` on) of block `b`.
-(def xa-air-wproof-l-pdef-ps (ps b j acc)
-  (if (null ps) acc (xa-air-wproof-l-pdef-ps (cdr ps) b (fx+ j 1) (xa-sb-put (xa-air-v-param-name (car ps)) (cons b j) acc))))
+(def xa-air-wproof-l-pdef-ps (ps b j (acc !map)) -> !map
+  (if (null ps) acc (xa-air-wproof-l-pdef-ps (cdr ps) b (fx+ j 1) (put acc (xa-air-v-param-name (car ps)) (cons b j)))))
 
-;; Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1`.
-(def xa-air-wproof-l-edges (blocks b nb acc)
+;; Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1` using in-place `!map`.
+(def xa-air-wproof-l-edges (blocks b nb (acc !map)) -> !map
   (if (fx>= b nb)
     acc
     (let ((term (xa-air-blk-term (vec-ref blocks b))))
       (xa-air-wproof-l-edges blocks (fx+ b 1) nb (if (null term) acc (xa-air-wproof-l-edge-ops (xa-air-term-args term) b acc))))))
 
 ;; Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
-(def xa-air-wproof-l-edge-ops (ops b acc)
+(def xa-air-wproof-l-edge-ops (ops b (acc !map)) -> !map
   (if (null ops)
     acc
     (let ((o (car ops)))
       (cond
         ((eq (xa-air-v-op-tag o) 'blk-ref)
-         (xa-air-wproof-l-edge-ops (cdr ops) b (xa-sb-put (nth 1 o) (cons (cons b (nth 2 o)) (xa-sb-get-val (nth 1 o) acc)) acc)))
+         (let ((k (nth 1 o)))
+           (xa-air-wproof-l-edge-ops (cdr ops) b (put acc k (cons (cons b (nth 2 o)) (get acc k))))))
         ((and (pairp o) (eq (car o) 'sw-arm)) (xa-air-wproof-l-edge-ops (cons (nth 2 o) (cdr ops)) b acc))
         (t (xa-air-wproof-l-edge-ops (cdr ops) b acc))))))
 
@@ -1762,20 +1862,28 @@
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
          (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn)))
-         (preds (nth 0 cr)))
+         (preds (nth 0 cr))
+         (rpo (nth 1 cr))
+         (sm (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil)))
+         (dag-rnv (if (fx<= nb (xa-air-opt-dense-cap))
+                    (let ((rnv (xa-air-opt-rpo-rank rpo nb)))
+                      (if (xa-air-wproof-dag-p sm rnv 0 nb) rnv nil))
+                    nil)))
     (vec fn blocks (xa-air-fn-valtbl fn) (xa-air-wproof-subst-of fn)
       (cons (xa-air-wproof-l-pdefs blocks 0 nb (map)) (xa-air-wproof-l-edges blocks 0 nb (map)))
-      preds (nth 1 cr) (nth 2 cr) -1 (map) (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil)))))
+      preds rpo (nth 2 cr) -1 (map) sm dag-rnv)))
 
 ;; Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
 (def xa-air-wproof-fi-at (fi b)
   (vec (vec-ref fi 0) (vec-ref fi 1) (vec-ref fi 2) (vec-ref fi 3) (vec-ref fi 4) (vec-ref fi 5) (vec-ref fi 6)
-    (vec-ref fi 7) b (vec-ref fi 9) (if (fx> (vec-len fi) 10) (vec-ref fi 10) nil)))
+    (vec-ref fi 7) b (vec-ref fi 9) (if (fx> (vec-len fi) 10) (vec-ref fi 10) nil)
+    (if (fx> (vec-len fi) 11) (vec-ref fi 11) nil)))
 
 ;; Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
 (def xa-air-wproof-fi-ws (fi ws)
   (vec (vec-ref fi 0) (vec-ref fi 1) (vec-ref fi 2) (vec-ref fi 3) (vec-ref fi 4) (vec-ref fi 5) (vec-ref fi 6)
-    (vec-ref fi 7) (vec-ref fi 8) ws (if (fx> (vec-len fi) 10) (vec-ref fi 10) nil)))
+    (vec-ref fi 7) (vec-ref fi 8) ws (if (fx> (vec-len fi) 10) (vec-ref fi 10) nil)
+    (if (fx> (vec-len fi) 11) (vec-ref fi 11) nil)))
 
 ;; True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
 ;; through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
@@ -2512,23 +2620,35 @@
     sm
     (xa-air-wproof-succs-v preds (fx+ b 1) nb (xa-air-wproof-succ-add-v (get preds b) b sm))))
 
+;; Dense `!i64-vec` forward reachability marking `seen` on push so each block enters `work` at most once.
+(def- xa-air-wproof-reach-v-push (ns work (nbr vec) (seen !i64-vec) acc)
+  (cond
+    ((pairp ns)
+     (let ((y (car ns)))
+       (if (fx= (i64-vec-ref seen y) 0)
+         (xa-air-wproof-reach-v-push (cdr ns) (cons y work) nbr (i64-vec-set seen y 1) (cons y acc))
+         (xa-air-wproof-reach-v-push (cdr ns) work nbr seen acc))))
+    ((null work) (cons seen acc))
+    (t (xa-air-wproof-reach-v-push (vec-ref nbr (car work)) (cdr work) nbr seen acc))))
+
 ;; Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
 (def- xa-air-wproof-reach-v (work (nbr vec) (seen !i64-vec) acc)
+  (xa-air-wproof-reach-v-push work nil nbr seen acc))
+
+;; Dense `!i64-vec` backward reachability marking `seen` on push through predecessor map `nbr`.
+(def- xa-air-wproof-reach-m-push (ns work nbr (seen !i64-vec)) -> !i64-vec
   (cond
-    ((null work) (cons seen acc))
-    ((not (fx= (i64-vec-ref seen (car work)) 0)) (xa-air-wproof-reach-v (cdr work) nbr seen acc))
-    (t
-     (let ((x (car work)))
-       (xa-air-wproof-reach-v (xa-append-fast (vec-ref nbr x) (cdr work)) nbr (i64-vec-set seen x 1) (cons x acc))))))
+    ((pairp ns)
+     (let ((y (car ns)))
+       (if (fx= (i64-vec-ref seen y) 0)
+         (xa-air-wproof-reach-m-push (cdr ns) (cons y work) nbr (i64-vec-set seen y 1))
+         (xa-air-wproof-reach-m-push (cdr ns) work nbr seen))))
+    ((null work) seen)
+    (t (xa-air-wproof-reach-m-push (get nbr (car work)) (cdr work) nbr seen))))
 
 ;; Dense `!i64-vec` backward reachability from `work` through predecessor map `nbr`.
 (def- xa-air-wproof-reach-m (work nbr (seen !i64-vec)) -> !i64-vec
-  (cond
-    ((null work) seen)
-    ((not (fx= (i64-vec-ref seen (car work)) 0)) (xa-air-wproof-reach-m (cdr work) nbr seen))
-    (t
-     (let ((x (car work)))
-       (xa-air-wproof-reach-m (xa-append-fast (get nbr x) (cdr work)) nbr (i64-vec-set seen x 1))))))
+  (xa-air-wproof-reach-m-push work nil nbr seen))
 
 ;; True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
 (def- xa-air-wproof-mid-kf-v (fi own ks (bk i64-vec))
@@ -2552,20 +2672,23 @@
          (direct (and (fx= q p) (fx< j pn))))
     (if (and direct (not (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) pn)))
       nil
-      (let* ((sm (if (and (fx> (vec-len fi) 10) (vecp (vec-ref fi 10)))
-                   (vec-ref fi 10)
-                   (xa-air-wproof-succs-v (vec-ref fi 5) 0 nb (xa-air-mk-vec-fill nb nil))))
-             (qsuccs (vec-ref sm q)))
-        (if (null qsuccs)
+      (let* ((dr (if (fx> (vec-len fi) 11) (vec-ref fi 11) nil)))
+        (if (and (not (null dr)) (fx>= (i64-vec-ref dr q) 0) (fx>= (i64-vec-ref dr q) (i64-vec-ref dr p)))
           direct
-          (let* ((fwr (xa-air-wproof-reach-v qsuccs sm (i64-vec-make nb 0) nil))
-                 (around (not (fx= (i64-vec-ref (car fwr) p) 0))))
-            (if (not around)
+          (let* ((sm (if (and (fx> (vec-len fi) 10) (vecp (vec-ref fi 10)))
+                       (vec-ref fi 10)
+                       (xa-air-wproof-succs-v (vec-ref fi 5) 0 nb (xa-air-mk-vec-fill nb nil))))
+                 (qsuccs (vec-ref sm q)))
+            (if (null qsuccs)
               direct
-              (and (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) (vec-len qis))
-                   (xa-air-wproof-kf-insts-p fi own pis 0 pn)
-                   (xa-air-wproof-mid-kf-v fi own (cdr fwr)
-                     (xa-air-wproof-reach-m (get (vec-ref fi 5) p) (vec-ref fi 5) (i64-vec-make nb 0)))))))))))
+              (let* ((fwr (xa-air-wproof-reach-v qsuccs sm (i64-vec-make nb 0) nil))
+                     (around (not (fx= (i64-vec-ref (car fwr) p) 0))))
+                (if (not around)
+                  direct
+                  (and (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) (vec-len qis))
+                       (xa-air-wproof-kf-insts-p fi own pis 0 pn)
+                       (xa-air-wproof-mid-kf-v fi own (cdr fwr)
+                         (xa-air-wproof-reach-m (get (vec-ref fi 5) p) (vec-ref fi 5) (i64-vec-make nb 0)))))))))))))
 
 ;; True when every block of `ks` that can also reach the target (`bk`) is kill-free as a whole.
 (def xa-air-wproof-mid-kf-p (fi own ks bk)

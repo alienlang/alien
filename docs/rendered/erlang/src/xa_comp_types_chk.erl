@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 101 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_push_any_list/3, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_name_sym_set/3, xa_gtyp_body_callees/10, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_infer_names_idx/4, xa_gtyp_call_graph/6, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_list_has_pair_p/1, xa_gtyp_chk_defuns/9, xa_gtyp_chk_defuns_idx/14, xa_gtyp_index_all/7, xa_gtyp_build_mono/7, xa_gtyp_build_ft2_norm/6, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_chunk_worker/1, xa_typ_chk_mk_tasks/6, xa_typ_chk_all_ok_p/3, xa_typ_chk_defuns_par/6, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2]).
+-export([xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_push_any_list/3, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_name_sym_set/3, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_infer_names_idx/4, xa_gtyp_call_graph/6, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_list_has_pair_p/1, xa_gtyp_chk_defuns/9, xa_gtyp_chk_defuns_idx/14, xa_gtyp_index_all/7, xa_gtyp_build_mono/7, xa_gtyp_build_ft2_norm/6, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_chunk_worker/1, xa_typ_chk_mk_tasks/6, xa_typ_chk_all_ok_p/3, xa_typ_chk_defuns_par/6, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2]).
 
 %% Explicit-stack generic type evaluator implementing bidirectional HM inference, flow-sensitive narrowing,
 %% `let*` generalization, `mv-let`/`values` destructuring, `case`/`cond` joins, and lambda inference.
@@ -88,25 +88,34 @@ xa_gtyp_eval(Expr, Env, Kstk, State, Dyn) ->
                                                 xa_gtyp_eval(al_car(Args), Env, al_cons(al_vec([15, Env]), Kstk), State, Dyn);
                                             false -> xa_gtyp_cont("future", Env, Kstk, State, Dyn)
                                         end;
-                                        'if' -> case (xa_list_len(Args) =:= 3) of
-                                            true -> xa_gtyp_eval(al_car(Args), Env, al_cons(al_vec([5, Args, Env, nil]), Kstk), State, Dyn);
-                                            false -> case (xa_list_len(Args) =:= 2) of
+                                        'if' -> case (Args =:= nil orelse Args =:= []) of
+                                            true -> xa_gtyp_cont(nil, Env, Kstk, State, Dyn);
+                                            false -> case (not al_pairp(al_cdr(Args))) of
                                                 true -> xa_gtyp_eval(
                                                     al_car(Args),
                                                     Env,
-                                                    al_cons(al_vec([5, [al_car(Args), al_nth(1, Args), nil], Env, true]), Kstk),
+                                                    al_cons(al_vec([4, xa_gtyp_push_pairs_env(al_cdr(Args), Env), nil, nil]), Kstk),
                                                     State,
                                                     Dyn
                                                 );
-                                                false -> case (Args =:= nil orelse Args =:= []) of
-                                                    true -> xa_gtyp_cont(nil, Env, Kstk, State, Dyn);
-                                                    false -> xa_gtyp_eval(
+                                                false -> case al_null(al_cdr(al_cdr(Args))) of
+                                                    true -> xa_gtyp_eval(
                                                         al_car(Args),
                                                         Env,
-                                                        al_cons(al_vec([4, xa_gtyp_push_pairs_env(al_cdr(Args), Env), nil, nil]), Kstk),
+                                                        al_cons(al_vec([5, [al_car(Args), al_car(al_cdr(Args)), nil], Env, true]), Kstk),
                                                         State,
                                                         Dyn
-                                                    )
+                                                    );
+                                                    false -> case (al_pairp(al_cdr(al_cdr(Args))) andalso al_null(al_cdr(al_cdr(al_cdr(Args))))) of
+                                                        true -> xa_gtyp_eval(al_car(Args), Env, al_cons(al_vec([5, Args, Env, nil]), Kstk), State, Dyn);
+                                                        false -> xa_gtyp_eval(
+                                                            al_car(Args),
+                                                            Env,
+                                                            al_cons(al_vec([4, xa_gtyp_push_pairs_env(al_cdr(Args), Env), nil, nil]), Kstk),
+                                                            State,
+                                                            Dyn
+                                                        )
+                                                    end
                                                 end
                                             end
                                         end;
@@ -1689,156 +1698,6 @@ xa_gtyp_name_sym_set(Names, Nset, Acc) ->
             )
     end.
 
-%% Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-%% to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
-% !unique: Seen: !map
-% -spec xa_gtyp_body_callees(any(), any(), any(), any(), any(), any(), any(), map(), any(), any()) -> any().
-xa_gtyp_body_callees(X, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr) ->
-    HasTail = (is_list(X) andalso X =/= []),
-    Hd = case al_truthy(HasTail) of
-        true -> al_car(X);
-        false -> X
-    end,
-    Tl = case al_truthy(HasTail) of
-        true -> al_cdr(X);
-        false -> nil
-    end,
-    case (al_truthy(HasTail) andalso (is_list(Hd) andalso Hd =/= [])) of
-        true -> xa_gtyp_body_callees(
-            Hd,
-            case (Tl =:= nil orelse Tl =:= []) of
-                true -> Stk;
-                false -> al_cons(Tl, Stk)
-            end,
-            Nset,
-            Nsym,
-            Self,
-            SelfS,
-            SelfLs,
-            Seen,
-            Acc,
-            Selfr
-        );
-        false -> case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
-            true -> case ((Hd =:= SelfS) orelse (Hd =:= SelfLs)) of
-                true -> case al_truthy(Tl) of
-                    true -> xa_gtyp_body_callees(Tl, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, true);
-                    false -> case (Stk =:= nil orelse Stk =:= []) of
-                        true -> al_cons(true, Acc);
-                        false -> xa_gtyp_body_callees(al_car(Stk), al_cdr(Stk), Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, true)
-                    end
-                end;
-                false -> R0 = maps:get(Hd, Nsym, nil),
-                case (not (R0 =:= nil orelse R0 =:= [])) of
-                    true ->
-                        Add = (not maps:is_key(R0, Seen)),
-                        A1 = case al_truthy(Add) of
-                            true -> al_cons(R0, Acc);
-                            false -> Acc
-                        end,
-                        case al_truthy(Tl) of
-                            true -> xa_gtyp_body_callees(
-                                Tl,
-                                Stk,
-                                Nset,
-                                Nsym,
-                                Self,
-                                SelfS,
-                                SelfLs,
-                                case al_truthy(Add) of
-                                    true -> al_put(Seen, R0, true);
-                                    false -> Seen
-                                end,
-                                A1,
-                                Selfr
-                            );
-                            false -> case (Stk =:= nil orelse Stk =:= []) of
-                                true -> al_cons(Selfr, A1);
-                                false -> xa_gtyp_body_callees(
-                                    al_car(Stk),
-                                    al_cdr(Stk),
-                                    Nset,
-                                    Nsym,
-                                    Self,
-                                    SelfS,
-                                    SelfLs,
-                                    case al_truthy(Add) of
-                                        true -> al_put(Seen, R0, true);
-                                        false -> Seen
-                                    end,
-                                    A1,
-                                    Selfr
-                                )
-                            end
-                        end;
-                    false ->
-                        S = al_str(Hd),
-                        Slen = al_len(S),
-                        case al_truthy(xa_str_has_upper_p(S, 0, Slen)) of
-                            true -> K = string:lowercase(S),
-                            IsSelf = (K =:= Self),
-                            R = case (not al_truthy(IsSelf)) of true -> maps:get(K, Nset, nil); false -> nil end,
-                            Add_1 = case al_truthy(R) of true -> (not maps:is_key(R, Seen)); false -> nil end,
-                            A1_1 = case al_truthy(Add_1) of
-                                true -> al_cons(R, Acc);
-                                false -> Acc
-                            end,
-                            S1 = case Selfr of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsSelf end,
-                            case al_truthy(Tl) of
-                                true -> xa_gtyp_body_callees(
-                                    Tl,
-                                    Stk,
-                                    Nset,
-                                    Nsym,
-                                    Self,
-                                    SelfS,
-                                    SelfLs,
-                                    case al_truthy(Add_1) of
-                                        true -> al_put(Seen, R, true);
-                                        false -> Seen
-                                    end,
-                                    A1_1,
-                                    S1
-                                );
-                                false -> case (Stk =:= nil orelse Stk =:= []) of
-                                    true -> al_cons(S1, A1_1);
-                                    false -> xa_gtyp_body_callees(
-                                        al_car(Stk),
-                                        al_cdr(Stk),
-                                        Nset,
-                                        Nsym,
-                                        Self,
-                                        SelfS,
-                                        SelfLs,
-                                        case al_truthy(Add_1) of
-                                            true -> al_put(Seen, R, true);
-                                            false -> Seen
-                                        end,
-                                        A1_1,
-                                        S1
-                                    )
-                                end
-                            end;
-                            false -> case al_truthy(Tl) of
-                                true -> xa_gtyp_body_callees(Tl, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr);
-                                false -> case (Stk =:= nil orelse Stk =:= []) of
-                                    true -> al_cons(Selfr, Acc);
-                                    false -> xa_gtyp_body_callees(al_car(Stk), al_cdr(Stk), Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr)
-                                end
-                            end
-                        end
-                end
-            end;
-            false -> case al_truthy(Tl) of
-                true -> xa_gtyp_body_callees(Tl, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr);
-                false -> case (Stk =:= nil orelse Stk =:= []) of
-                    true -> al_cons(Selfr, Acc);
-                    false -> xa_gtyp_body_callees(al_car(Stk), al_cdr(Stk), Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr)
-                end
-            end
-        end
-    end.
-
 %% Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
 % !unique: Acc: !map, -> !map
 % -spec xa_gtyp_name_set(any(), map()) -> map().
@@ -1882,41 +1741,319 @@ xa_gtyp_infer_names_idx(Names, Funs, Gidx, Acc) ->
             )
     end.
 
-%% Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
-%% A dependency on a declared function can still order inferred functions through its body; the reverse map is
-%% rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-% !unique: Deps: !map, Selfs: !map
-% -spec xa_gtyp_call_graph(any(), any(), any(), any(), map(), map()) -> any().
-xa_gtyp_call_graph(Ns, Nset, Nsym, Funs, Deps, Selfs) ->
+%% Advance fused call-graph builder to the next non-empty function body in `ns`.
+% local
+% !unique: Nsym: !map, Seen: !map, Deps: !map, Selfs: !map
+% -spec xa_gtyp_cg_next(any(), any(), any(), integer(), map(), map(), map(), map()) -> any().
+xa_gtyp_cg_next(Ns, Nset, Funs, Fid, Nsym, Seen, Deps, Selfs) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> al_cons(Deps, Selfs);
         false ->
             Fn = al_car(Ns),
             Body = al_nth(3, maps:get(Fn, Funs, nil)),
-            Low = string:lowercase(Fn),
-            Rel = case al_truthy(Body) of
-                true -> xa_gtyp_body_callees(Body, nil, Nset, Nsym, Low, al_sym(Fn), al_sym(Low), #{}, nil, nil);
-                false -> nil
-            end,
-            Cs = case (Rel =:= nil orelse Rel =:= []) of
-                true -> nil;
-                false -> al_cdr(Rel)
-            end,
-            xa_gtyp_call_graph(
-                al_cdr(Ns),
-                Nset,
-                Nsym,
-                Funs,
-                case al_truthy(Cs) of
-                    true -> al_put(Deps, Fn, Cs);
-                    false -> Deps
-                end,
-                case (al_truthy(Rel) andalso al_truthy(al_car(Rel))) of
-                    true -> al_put(Selfs, Fn, true);
-                    false -> Selfs
-                end
-            )
+            case (Body =:= nil orelse Body =:= []) of
+                true -> xa_gtyp_cg_next(al_cdr(Ns), Nset, Funs, Fid, Nsym, Seen, Deps, Selfs);
+                false ->
+                    Low = string:lowercase(Fn),
+                    xa_gtyp_cg_walk(
+                        Body,
+                        nil,
+                        al_vec([al_cdr(Ns), Nset, Funs, Fn, Low, al_sym(Fn), al_sym(Low)]),
+                        Fid,
+                        nil,
+                        nil,
+                        Nsym,
+                        Seen,
+                        Deps,
+                        Selfs
+                    )
+            end
     end.
+
+%% Fused body-callee walker across all functions: caches non-function symbol misses as `0` in `!map` `nsym` across the
+%% module (eliminating repeated `str`/`xa-str-has-upper-p` scans) and reuses one epoch-stamped `!map` `seen`.
+% local
+% !unique: Nsym: !map, Seen: !map, Deps: !map, Selfs: !map
+% -spec xa_gtyp_cg_walk(any(), any(), any(), integer(), any(), any(), map(), map(), map(), map()) -> any().
+xa_gtyp_cg_walk(X, Stk, Info, Fid, Acc, Selfr, Nsym, Seen, Deps, Selfs) ->
+    HasTail = (is_list(X) andalso X =/= []),
+    Hd = case al_truthy(HasTail) of
+        true -> al_car(X);
+        false -> X
+    end,
+    Tl = case al_truthy(HasTail) of
+        true -> al_cdr(X);
+        false -> nil
+    end,
+    case (al_truthy(HasTail) andalso (is_list(Hd) andalso Hd =/= [])) of
+        true -> xa_gtyp_cg_walk(
+            Hd,
+            case (Tl =:= nil orelse Tl =:= []) of
+                true -> Stk;
+                false -> al_cons(Tl, Stk)
+            end,
+            Info,
+            Fid,
+            Acc,
+            Selfr,
+            Nsym,
+            Seen,
+            Deps,
+            Selfs
+        );
+        false -> case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+            true -> case ((Hd =:= al_at(Info, 5)) orelse (Hd =:= al_at(Info, 6))) of
+                true -> case al_truthy(Tl) of
+                    true -> xa_gtyp_cg_walk(Tl, Stk, Info, Fid, Acc, true, Nsym, Seen, Deps, Selfs);
+                    false -> case (Stk =:= nil orelse Stk =:= []) of
+                        true -> Fn = al_at(Info, 3),
+                        xa_gtyp_cg_next(
+                            al_at(Info, 0),
+                            al_at(Info, 1),
+                            al_at(Info, 2),
+                            al_wrap((Fid + 1)),
+                            Nsym,
+                            Seen,
+                            case al_truthy(Acc) of
+                                true -> al_put(Deps, Fn, Acc);
+                                false -> Deps
+                            end,
+                            al_put(Selfs, Fn, true)
+                        );
+                        false -> xa_gtyp_cg_walk(al_car(Stk), al_cdr(Stk), Info, Fid, Acc, true, Nsym, Seen, Deps, Selfs)
+                    end
+                end;
+                false -> R0 = maps:get(Hd, Nsym, nil),
+                case (R0 =:= 0) of
+                    true -> case al_truthy(Tl) of
+                        true -> xa_gtyp_cg_walk(Tl, Stk, Info, Fid, Acc, Selfr, Nsym, Seen, Deps, Selfs);
+                        false -> case (Stk =:= nil orelse Stk =:= []) of
+                            true -> Fn_1 = al_at(Info, 3),
+                            xa_gtyp_cg_next(
+                                al_at(Info, 0),
+                                al_at(Info, 1),
+                                al_at(Info, 2),
+                                al_wrap((Fid + 1)),
+                                Nsym,
+                                Seen,
+                                case al_truthy(Acc) of
+                                    true -> al_put(Deps, Fn_1, Acc);
+                                    false -> Deps
+                                end,
+                                case al_truthy(Selfr) of
+                                    true -> al_put(Selfs, Fn_1, true);
+                                    false -> Selfs
+                                end
+                            );
+                            false -> xa_gtyp_cg_walk(al_car(Stk), al_cdr(Stk), Info, Fid, Acc, Selfr, Nsym, Seen, Deps, Selfs)
+                        end
+                    end;
+                    false -> case (not (R0 =:= nil orelse R0 =:= [])) of
+                        true -> Add = (not (maps:get(R0, Seen, nil) =:= Fid)),
+                        A1 = case al_truthy(Add) of
+                            true -> al_cons(R0, Acc);
+                            false -> Acc
+                        end,
+                        case al_truthy(Tl) of
+                            true -> xa_gtyp_cg_walk(
+                                Tl,
+                                Stk,
+                                Info,
+                                Fid,
+                                A1,
+                                Selfr,
+                                Nsym,
+                                case al_truthy(Add) of
+                                    true -> al_put(Seen, R0, Fid);
+                                    false -> Seen
+                                end,
+                                Deps,
+                                Selfs
+                            );
+                            false -> case (Stk =:= nil orelse Stk =:= []) of
+                                true -> Fn_2 = al_at(Info, 3),
+                                xa_gtyp_cg_next(
+                                    al_at(Info, 0),
+                                    al_at(Info, 1),
+                                    al_at(Info, 2),
+                                    al_wrap((Fid + 1)),
+                                    Nsym,
+                                    case al_truthy(Add) of
+                                        true -> al_put(Seen, R0, Fid);
+                                        false -> Seen
+                                    end,
+                                    case al_truthy(A1) of
+                                        true -> al_put(Deps, Fn_2, A1);
+                                        false -> Deps
+                                    end,
+                                    case al_truthy(Selfr) of
+                                        true -> al_put(Selfs, Fn_2, true);
+                                        false -> Selfs
+                                    end
+                                );
+                                false -> xa_gtyp_cg_walk(
+                                    al_car(Stk),
+                                    al_cdr(Stk),
+                                    Info,
+                                    Fid,
+                                    A1,
+                                    Selfr,
+                                    Nsym,
+                                    case al_truthy(Add) of
+                                        true -> al_put(Seen, R0, Fid);
+                                        false -> Seen
+                                    end,
+                                    Deps,
+                                    Selfs
+                                )
+                            end
+                        end;
+                        false -> S = al_str(Hd),
+                        Slen = al_len(S),
+                        case al_truthy(xa_str_has_upper_p(S, 0, Slen)) of
+                            true -> K = string:lowercase(S),
+                            IsSelf = (K =:= al_at(Info, 4)),
+                            R = case (not al_truthy(IsSelf)) of true -> maps:get(K, al_at(Info, 1), nil); false -> nil end,
+                            Add_1 = case al_truthy(R) of true -> (not (maps:get(R, Seen, nil) =:= Fid)); false -> nil end,
+                            A1_1 = case al_truthy(Add_1) of
+                                true -> al_cons(R, Acc);
+                                false -> Acc
+                            end,
+                            S1 = case Selfr of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsSelf end,
+                            case al_truthy(Tl) of
+                                true -> xa_gtyp_cg_walk(
+                                    Tl,
+                                    Stk,
+                                    Info,
+                                    Fid,
+                                    A1_1,
+                                    S1,
+                                    case (al_truthy(IsSelf) orelse al_truthy(R)) of
+                                        true -> Nsym;
+                                        false -> al_put(Nsym, Hd, 0)
+                                    end,
+                                    case al_truthy(Add_1) of
+                                        true -> al_put(Seen, R, Fid);
+                                        false -> Seen
+                                    end,
+                                    Deps,
+                                    Selfs
+                                );
+                                false -> case (Stk =:= nil orelse Stk =:= []) of
+                                    true -> Fn_3 = al_at(Info, 3),
+                                    xa_gtyp_cg_next(
+                                        al_at(Info, 0),
+                                        al_at(Info, 1),
+                                        al_at(Info, 2),
+                                        al_wrap((Fid + 1)),
+                                        case (al_truthy(IsSelf) orelse al_truthy(R)) of
+                                            true -> Nsym;
+                                            false -> al_put(Nsym, Hd, 0)
+                                        end,
+                                        case al_truthy(Add_1) of
+                                            true -> al_put(Seen, R, Fid);
+                                            false -> Seen
+                                        end,
+                                        case al_truthy(A1_1) of
+                                            true -> al_put(Deps, Fn_3, A1_1);
+                                            false -> Deps
+                                        end,
+                                        case al_truthy(S1) of
+                                            true -> al_put(Selfs, Fn_3, true);
+                                            false -> Selfs
+                                        end
+                                    );
+                                    false -> xa_gtyp_cg_walk(
+                                        al_car(Stk),
+                                        al_cdr(Stk),
+                                        Info,
+                                        Fid,
+                                        A1_1,
+                                        S1,
+                                        case (al_truthy(IsSelf) orelse al_truthy(R)) of
+                                            true -> Nsym;
+                                            false -> al_put(Nsym, Hd, 0)
+                                        end,
+                                        case al_truthy(Add_1) of
+                                            true -> al_put(Seen, R, Fid);
+                                            false -> Seen
+                                        end,
+                                        Deps,
+                                        Selfs
+                                    )
+                                end
+                            end;
+                            false -> case al_truthy(Tl) of
+                                true -> xa_gtyp_cg_walk(Tl, Stk, Info, Fid, Acc, Selfr, al_put(Nsym, Hd, 0), Seen, Deps, Selfs);
+                                false -> case (Stk =:= nil orelse Stk =:= []) of
+                                    true -> Fn_4 = al_at(Info, 3),
+                                    xa_gtyp_cg_next(
+                                        al_at(Info, 0),
+                                        al_at(Info, 1),
+                                        al_at(Info, 2),
+                                        al_wrap((Fid + 1)),
+                                        al_put(Nsym, Hd, 0),
+                                        Seen,
+                                        case al_truthy(Acc) of
+                                            true -> al_put(Deps, Fn_4, Acc);
+                                            false -> Deps
+                                        end,
+                                        case al_truthy(Selfr) of
+                                            true -> al_put(Selfs, Fn_4, true);
+                                            false -> Selfs
+                                        end
+                                    );
+                                    false -> xa_gtyp_cg_walk(
+                                        al_car(Stk),
+                                        al_cdr(Stk),
+                                        Info,
+                                        Fid,
+                                        Acc,
+                                        Selfr,
+                                        al_put(Nsym, Hd, 0),
+                                        Seen,
+                                        Deps,
+                                        Selfs
+                                    )
+                                end
+                            end
+                        end
+                    end
+                end
+            end;
+            false -> case al_truthy(Tl) of
+                true -> xa_gtyp_cg_walk(Tl, Stk, Info, Fid, Acc, Selfr, Nsym, Seen, Deps, Selfs);
+                false -> case (Stk =:= nil orelse Stk =:= []) of
+                    true -> Fn_5 = al_at(Info, 3),
+                    xa_gtyp_cg_next(
+                        al_at(Info, 0),
+                        al_at(Info, 1),
+                        al_at(Info, 2),
+                        al_wrap((Fid + 1)),
+                        Nsym,
+                        Seen,
+                        case al_truthy(Acc) of
+                            true -> al_put(Deps, Fn_5, Acc);
+                            false -> Deps
+                        end,
+                        case al_truthy(Selfr) of
+                            true -> al_put(Selfs, Fn_5, true);
+                            false -> Selfs
+                        end
+                    );
+                    false -> xa_gtyp_cg_walk(al_car(Stk), al_cdr(Stk), Info, Fid, Acc, Selfr, Nsym, Seen, Deps, Selfs)
+                end
+            end
+        end
+    end.
+
+%% Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
+%% A dependency on a declared function can still order inferred functions through its body; the reverse map is
+%% rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+% !unique: Nsym: !map, Deps: !map, Selfs: !map
+% -spec xa_gtyp_call_graph(any(), any(), map(), any(), map(), map()) -> any().
+xa_gtyp_call_graph(Ns, Nset, Nsym, Funs, Deps, Selfs) ->
+    xa_gtyp_cg_next(Ns, Nset, Funs, 1, Nsym, #{}, Deps, Selfs).
 
 %% Records `fn` as a caller of every callee in `cs` in the reverse call map.
 % !unique: Rdeps: !map, -> !map

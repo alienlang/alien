@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -251,8 +251,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -377,7 +376,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1100,15 +1104,37 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Rebinds a local and replaces its variant/alias facts while advancing the binding version.
+/// Rebinds a local and replaces its variant/alias facts while advancing the binding version; a fresh (non-shadowing)
+/// name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
 [[nodiscard]] AlVal xa_gtyp_env_rebind(auto vn, auto tp, auto alias, auto env) {
-  const auto tm = xa_avl_put(vn, tp, al_head(env));
+  const auto tm0 = al_head(env);
+  const auto shd = al_and((!al_is_null(tm0)), [&]() -> AlVal { return xa_sb_has_p(vn, tm0); });
+  const auto tm = xa_avl_put(vn, tp, tm0);
   const auto vt0 = al_tail(env);
-  const auto vkey = al_cat(" ?ver:", vn);
-  const auto ver = xa_sb_get_val(vkey, vt0);
-  const auto nver = al_if((al_truthy(ver) || al_truthy(xa_sb_has_p(vkey, vt0))), [&]() { return (ver + int64_t{1}); }, [&]() { return int64_t{1}; });
-  const auto vt1 = xa_avl_put(vn, nullptr, vt0);
-  return al_cons(tm, al_put(al_put(al_put(vt1, al_cat(" ?al:", vn), alias), al_cat(" ?le:", vn), nullptr), vkey, nver));
+  const auto vempty = (al_is_null(vt0) || (al_len(vt0) == int64_t{0}));
+  if (!al_truthy(shd)) {
+    return al_cons(tm, [&]() -> AlVal {
+      if (!al_is_null(alias)) {
+        return xa_avl_put(al_cat(" ?al:", vn), alias, vt0);
+      } else if (al_is_null(vt0)) {
+        return AlMap{};
+      } else {
+        return vt0;
+      }
+    }());
+  } else if (al_truthy(vempty)) {
+    return al_cons(tm, al_put(al_if(al_is_null(alias), [&]() { return AlMap{}; }, [&]() { return xa_avl_put(al_cat(" ?al:", vn), alias, AlMap{}); }), al_cat(" ?ver:", vn), int64_t{1}));
+  } else {
+    const auto vkey = al_cat(" ?ver:", vn);
+    const auto ver = xa_sb_get_val(vkey, vt0);
+    const auto nver = al_if((al_truthy(ver) || al_truthy(xa_sb_has_p(vkey, vt0))), [&]() { return (ver + int64_t{1}); }, [&]() { return int64_t{1}; });
+    const auto vt1 = al_if(al_truthy(xa_sb_has_p(vn, vt0)), [&]() { return al_put(vt0, vn, nullptr); }, [&]() { return vt0; });
+    const auto akey = al_cat(" ?al:", vn);
+    const auto vt2 = al_if(((!al_is_null(alias)) || al_truthy(xa_sb_has_p(akey, vt1))), [&]() { return al_put(vt1, akey, alias); }, [&]() { return vt1; });
+    const auto lkey = al_cat(" ?le:", vn);
+    const auto vt3 = al_if(al_truthy(xa_sb_has_p(lkey, vt2)), [&]() { return al_put(vt2, lkey, nullptr); }, [&]() { return vt2; });
+    return al_cons(tm, al_put(vt3, vkey, nver));
+  }
 }
 
 /// Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
@@ -1124,8 +1150,13 @@ inline std::string al_string_downcase(std::string s) {
       if ((!(al_equal(rnm, vn))) &&
         al_is_null(xa_sb_has_p(rnm, mset)) &&
         al_truthy(xa_sb_has_p(rnm, al_head(evalenv)))) {
-        const auto evh = xa_sb_get(al_cat(" ?ver:", rnm), al_tail(evalenv));
-        return al_cons(rnm, al_if(al_is_null(evh), [&]() { return int64_t{0}; }, [&]() { return al_tail(evh); }));
+        const auto vt = al_tail(evalenv);
+        if (al_is_null(vt) || (al_len(vt) == int64_t{0})) {
+          return al_cons(rnm, int64_t{0});
+        } else {
+          const auto evh = xa_sb_get(al_cat(" ?ver:", rnm), vt);
+          return al_cons(rnm, al_if(al_is_null(evh), [&]() { return int64_t{0}; }, [&]() { return al_tail(evh); }));
+        }
       } else {
         return nullptr;
       }
@@ -1156,10 +1187,27 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// In-place `!map` fast builder for initial function parameter environments when `env` starts empty.
+// local
+// !unique: tm: !map, -> !map
+[[nodiscard]] AlMap xa_gtyp_env_bind_params_u(auto params, auto ptypes, AlMap tm) {
+  if (al_is_null(params)) {
+    return tm;
+  } else {
+    return xa_gtyp_env_bind_params_u(
+      al_tail(params),
+      al_if(al_is_null(ptypes), [&]() { return nullptr; }, [&]() { return al_tail(ptypes); }),
+      al_put(tm, al_str(al_head(params)), al_if(al_is_null(ptypes), [&]() { return nullptr; }, [&]() { return al_head(ptypes); }))
+    );
+  }
+}
+
 /// Binds formal parameters to their instantiated generic types in the local generic type environment.
 [[nodiscard]] AlVal xa_gtyp_env_bind_params(auto params, auto ptypes, auto env) {
   if (al_is_null(params)) {
     return env;
+  } else if (al_is_null(al_head(env)) && al_is_null(al_tail(env))) {
+    return al_cons(xa_gtyp_env_bind_params_u(params, ptypes, {}), AlMap{});
   } else {
     const auto tp = al_if(al_is_null(ptypes), [&]() { return nullptr; }, [&]() { return al_head(ptypes); });
     const auto rp = al_if(al_is_null(ptypes), [&]() { return nullptr; }, [&]() { return al_tail(ptypes); });

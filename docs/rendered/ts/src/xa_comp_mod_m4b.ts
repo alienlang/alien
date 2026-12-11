@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 218 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 216 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -10,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -41,7 +39,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
@@ -171,71 +170,39 @@ export function xaQsRewriteIr(ir: unknown, lbls: unknown, acc: unknown): unknown
   }
 }
 
-/**
- * Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
- * `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
- */
-export function xaQsSrcWord(lbl: unknown, tag: unknown, st: unknown): unknown {
-  const hit = xaSbGetVal(lbl, al_at(st, 1n));
-  if ((hit === null)) {
-    const idx = al_at(st, 3n);
-    const _chk = (
-      (idx >= 536870912n)
-        ? (() => { throw new Error("xa-qs-src-word: source table index overflow"); })()
-        : null
-    );
-    const st1 = mapPut(mapPut(mapPut(st, 1n, xaSbPut(lbl, idx, al_at(st, 1n))), 2n, cons(lbl, al_at(st, 2n))), 3n, al_wrap((idx + 1n)));
-    return cons((al_wrap((idx << 3n)) | tag), st1);
-  } else {
-    return cons((al_wrap((hit << 3n)) | tag), st);
-  }
-}
-
-/** Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`. */
+/** Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`. */
 // local
-function xaQsWideWord(x: unknown, st: unknown): unknown {
-  const hit = ((al_at(st, 4n)).get(x) ?? null);
-  if ((!(hit === null))) {
-    return xaQsSrcWord(hit, 2n, st);
-  } else {
-    const wi = al_at(st, 6n);
-    const lbl = xaObjSym("xqw_", wi, al_at(st, 0n));
-    const st1 = mapPut(mapPut(mapPut(st, 4n, mapPut(al_at(st, 4n), x, lbl)), 5n, cons(cons(lbl, (x * 8n)), al_at(st, 5n))), 6n, al_wrap((wi + 1n)));
-    return xaQsSrcWord(lbl, 2n, st1);
-  }
-}
-
-/** Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s. */
-export function xaQsEncAtom(x: unknown, st: unknown): unknown {
-  if ((x === null)) {
-    return cons(7n, st);
-  } else if (f64p(x)) {
-    const pr = xaCmodAddQuote(x, al_at(st, 0n));
-    return xaQsSrcWord(xaObjSym("xq_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
+function xaQsAtomInfo(x: unknown, qmod: unknown, wideM: unknown, wideRev: unknown, nwide: unknown): unknown {
+  if (f64p(x)) {
+    const pr = xaCmodAddQuote(x, qmod);
+    return [xaObjSym("xq_", head(pr), tail(pr)), 2n, tail(pr), wideM, wideRev, nwide];
   } else if (numberp(x)) {
-    if (((x >= -268435456n) && (x <= 268435455n))) {
-      const w0 = al_wrap((x * 8n));
-      return cons(((w0 < 0n) ? (w0 + 4294967296n) : w0), st);
-    } else if (al_truthy(xaFixnumFits(x))) {
-      return xaQsWideWord(x, st);
+    if (al_truthy(xaFixnumFits(x))) {
+      const hit = (wideM.get(x) ?? null);
+      if ((!(hit === null))) {
+        return [hit, 2n, qmod, wideM, wideRev, nwide];
+      } else {
+        const lbl = xaObjSym("xqw_", nwide, qmod);
+        return [lbl, 2n, qmod, mapPut(wideM, x, lbl), cons(cons(lbl, (x * 8n)), wideRev), al_wrap((nwide + 1n))];
+      }
     } else {
-      const pr = xaCmodInternBig(al_str(x), al_at(st, 0n));
-      return xaQsSrcWord(xaObjSym("xbig_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
+      const pr = xaCmodInternBig(al_str(x), qmod);
+      return [xaObjSym("xbig_", head(pr), tail(pr)), 2n, tail(pr), wideM, wideRev, nwide];
     }
   } else if (stringp(x)) {
     if ((al_len(x) === 0n)) {
-      return xaQsSrcWord("rt_val_empty_str", 2n, st);
+      return ["rt_val_empty_str", 2n, qmod, wideM, wideRev, nwide];
     } else {
-      const pr = xaCmodInternStr(x, al_at(st, 0n));
-      return xaQsSrcWord(xaObjSym("xstr_", head(pr), tail(pr)), 4n, mapPut(st, 0n, tail(pr)));
+      const pr = xaCmodInternStr(x, qmod);
+      return [xaObjSym("xstr_", head(pr), tail(pr)), 4n, tail(pr), wideM, wideRev, nwide];
     }
   } else {
     const low = stringDowncase(al_str(x));
     if (al_equal(low, "t")) {
-      return xaQsSrcWord("rt_val_t", 2n, st);
+      return ["rt_val_t", 2n, qmod, wideM, wideRev, nwide];
     } else {
-      const pr = xaCmodInternSym(low, al_at(st, 0n));
-      return xaQsSrcWord(xaObjSym("xsym_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
+      const pr = xaCmodInternSym(low, qmod);
+      return [xaObjSym("xsym_", head(pr), tail(pr)), 2n, tail(pr), wideM, wideRev, nwide];
     }
   }
 }
@@ -261,50 +228,86 @@ function xaQsPushCell(carW: unknown, cdrW: unknown, acc: unknown): unknown {
   }
 }
 
-/** Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`. */
+/**
+ * Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
+ * (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
+ */
 // local
-function xaQsInternPair(carW: unknown, cdrW: unknown, st: unknown): unknown {
-  const fastP = (al_bool((carW < 1073741824n)) && al_bool((cdrW < 1073741824n)));
-  const k = (al_truthy(fastP) ? (al_wrap((carW << 30n)) | cdrW) : ((carW * 4294967296n) + cdrW));
-  const slot = (al_truthy(fastP) ? 7n : 8n);
-  const tbl = al_at(st, slot);
-  const hit = (tbl.get(k) ?? null);
-  if ((!(hit === null))) {
-    return cons((al_wrap((hit << 3n)) | 1n), st);
-  } else {
-    const idx = al_at(st, 10n);
-    const _chk = (
-      (idx >= 536870912n)
-        ? (() => { throw new Error("xa-qs-intern-pair: DAG cell index overflow"); })()
-        : null
-    );
-    const b1 = xaQsPushCell(carW, cdrW, al_at(st, 9n));
-    const st1 = mapPut(mapPut(mapPut(st, slot, mapPut(tbl, k, idx)), 9n, b1), 10n, al_wrap((idx + 1n)));
-    return cons((al_wrap((idx << 3n)) | 1n), st1);
-  }
-}
-
-/** Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`. */
-// local
-function xaQsHcLoop(stk: unknown, wStk: unknown, st: unknown): unknown {
+/** @unique srcM: !map, hcF: !map, hcS: !map, misc: !vec */
+function xaQsHcU(sq: unknown, rootsRev: unknown, qid: unknown, stk: unknown, wStk: unknown, mark: unknown, srcM: ReadonlyMap<unknown, unknown>, hcF: ReadonlyMap<unknown, unknown>, hcS: ReadonlyMap<unknown, unknown>, misc: readonly unknown[], bytesRev: unknown, ncells: bigint): unknown {
   if ((stk === null)) {
-    return cons((head(wStk) >> 3n), st);
+    const roots1 = cons(cons(qid, (head(wStk) >> 3n)), rootsRev);
+    if ((sq === null)) {
+      return [
+        reverse(roots1),
+        [
+          al_at(misc, 0n),
+          srcM,
+          al_at(misc, 1n),
+          al_at(misc, 2n),
+          al_at(misc, 3n),
+          al_at(misc, 4n),
+          al_at(misc, 5n),
+          hcF,
+          hcS,
+          bytesRev,
+          ncells
+        ]
+      ];
+    } else {
+      const ent = head(sq);
+      return xaQsHcU(tail(sq), roots1, head(ent), [tail(ent)], null, mark, srcM, hcF, hcS, misc, bytesRev, ncells);
+    }
   } else {
     const top = head(stk);
     const rem = tail(stk);
-    if ((head(top) === 0n)) {
-      const x = tail(top);
-      if (pairp(x)) {
-        return xaQsHcLoop(cons(cons(0n, head(x)), cons(cons(0n, tail(x)), cons(cons(1n, null), rem))), wStk, st);
-      } else {
-        const r = xaQsEncAtom(x, st);
-        return xaQsHcLoop(rem, cons(head(r), wStk), tail(r));
-      }
-    } else {
+    if (al_eq(top, mark)) {
       const cdrW = head(wStk);
-      const carW = head(tail(wStk));
-      const r = xaQsInternPair(carW, cdrW, st);
-      return xaQsHcLoop(rem, cons(head(r), tail(tail(wStk))), tail(r));
+      const w1 = tail(wStk);
+      const carW = head(w1);
+      const w2 = tail(w1);
+      const fastP = (al_bool((carW < 1073741824n)) && al_bool((cdrW < 1073741824n)));
+      const k = (al_truthy(fastP) ? (al_wrap((carW << 30n)) | cdrW) : ((carW * 4294967296n) + cdrW));
+      const hit = (al_truthy(fastP) ? (hcF.get(k) ?? null) : (hcS.get(k) ?? null));
+      if ((!(hit === null))) {
+        return xaQsHcU(sq, rootsRev, qid, rem, cons((al_wrap((hit << 3n)) | 1n), w2), mark, srcM, hcF, hcS, misc, bytesRev, ncells);
+      } else {
+        const _chk = (
+          (ncells >= 536870912n)
+            ? (() => { throw new Error("xa-qs-intern-pair: DAG cell index overflow"); })()
+            : null
+        );
+        return xaQsHcU(sq, rootsRev, qid, rem, cons((al_wrap((ncells << 3n)) | 1n), w2), mark, srcM, (al_truthy(fastP) ? mapPut(hcF, k, ncells) : hcF), (al_truthy(fastP) ? hcS : mapPut(hcS, k, ncells)), misc, xaQsPushCell(carW, cdrW, bytesRev), al_wrap((ncells + 1n)));
+      }
+    } else if (pairp(top)) {
+      return xaQsHcU(sq, rootsRev, qid, cons(head(top), cons(tail(top), cons(mark, rem))), wStk, mark, srcM, hcF, hcS, misc, bytesRev, ncells);
+    } else if ((top === null)) {
+      return xaQsHcU(sq, rootsRev, qid, rem, cons(7n, wStk), mark, srcM, hcF, hcS, misc, bytesRev, ncells);
+    } else if ((numberp(top) && (!f64p(top)) && (top >= -268435456n) && (top <= 268435455n))) {
+      const w0 = al_wrap((top * 8n));
+      return xaQsHcU(sq, rootsRev, qid, rem, cons(((w0 < 0n) ? (w0 + 4294967296n) : w0), wStk), mark, srcM, hcF, hcS, misc, bytesRev, ncells);
+    } else {
+      const info = xaQsAtomInfo(top, al_at(misc, 0n), al_at(misc, 3n), al_at(misc, 4n), al_at(misc, 5n));
+      const lbl = nth(0n, info);
+      const tag = nth(1n, info);
+      const m1: readonly unknown[] = vecSet(
+        vecSet(vecSet(vecSet(misc, 0n, nth(2n, info)), 3n, nth(3n, info)), 4n, nth(4n, info)),
+        5n,
+        nth(5n, info)
+      ); // !unique
+      const hit = (srcM.get(lbl) ?? null);
+      if ((!(hit === null))) {
+        return xaQsHcU(sq, rootsRev, qid, rem, cons((al_wrap((hit << 3n)) | tag), wStk), mark, srcM, hcF, hcS, m1, bytesRev, ncells);
+      } else {
+        const idx = al_at(m1, 2n);
+        const _chk = (
+          (idx >= 536870912n)
+            ? (() => { throw new Error("xa-qs-src-word: source table index overflow"); })()
+            : null
+        );
+        const m2: readonly unknown[] = vecSet(vecSet(m1, 1n, cons(lbl, al_at(m1, 1n))), 2n, al_wrap((idx + 1n))); // !unique
+        return xaQsHcU(sq, rootsRev, qid, rem, cons((al_wrap((idx << 3n)) | tag), wStk), mark, mapPut(srcM, lbl, idx), hcF, hcS, m2, bytesRev, ncells);
+      }
     }
   }
 }
@@ -315,8 +318,14 @@ export function xaQsImagesLoop(sq: unknown, rootsRev: unknown, st: unknown): unk
     return [reverse(rootsRev), st];
   } else {
     const ent = head(sq);
-    const r = xaQsHcLoop([cons(0n, tail(ent))], null, st);
-    return xaQsImagesLoop(tail(sq), cons(cons(head(ent), head(r)), rootsRev), tail(r));
+    const s1 = al_at(st, 1n);
+    const s7 = al_at(st, 7n);
+    const s8 = al_at(st, 8n);
+    const srcM: ReadonlyMap<unknown, unknown> = ((al_len(s1) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(s1), s1, new Map())); // !unique
+    const hcF: ReadonlyMap<unknown, unknown> = ((al_len(s7) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(s7), s7, new Map())); // !unique
+    const hcS: ReadonlyMap<unknown, unknown> = ((al_len(s8) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(s8), s8, new Map())); // !unique
+    const misc: readonly unknown[] = [al_at(st, 0n), al_at(st, 2n), al_at(st, 3n), al_at(st, 4n), al_at(st, 5n), al_at(st, 6n)]; // !unique
+    return xaQsHcU(tail(sq), rootsRev, head(ent), [tail(ent)], null, [], srcM, hcF, hcS, misc, al_at(st, 9n), al_at(st, 10n));
   }
 }
 
@@ -2137,23 +2146,43 @@ function xaAirM4bMergeJumps(fn: unknown): unknown {
   }
 }
 
+/** Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`. */
+// local
+function xaAirExprWeightWalk(x: unknown, stk: unknown, w: bigint, lim: bigint): bigint {
+  if ((w >= lim)) {
+    return w;
+  } else if (pairp(x)) {
+    const hd = head(x);
+    const tl = tail(x);
+    if (al_eq(hd, sym("quote"))) {
+      const w2 = al_wrap((w + 2n));
+      if (((w2 >= lim) || (stk === null))) {
+        return w2;
+      } else {
+        return xaAirExprWeightWalk(head(stk), tail(stk), w2, lim);
+      }
+    } else if (pairp(hd)) {
+      return xaAirExprWeightWalk(hd, (pairp(tl) ? cons(tl, stk) : stk), al_wrap((w + 1n)), lim);
+    } else if (pairp(tl)) {
+      return xaAirExprWeightWalk(tl, stk, al_wrap((w + 1n)), lim);
+    } else if ((stk === null)) {
+      return al_wrap((w + 1n));
+    } else {
+      return xaAirExprWeightWalk(head(stk), tail(stk), al_wrap((w + 1n)), lim);
+    }
+  } else if ((stk === null)) {
+    return w;
+  } else {
+    return xaAirExprWeightWalk(head(stk), tail(stk), w, lim);
+  }
+}
+
 /** Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`. */
 export function xaAirExprWeightLoop(stk: unknown, w: unknown, lim: unknown): unknown {
   if (((stk === null) || (w >= lim))) {
     return w;
   } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if (pairp(x)) {
-      const hd = head(x);
-      if (al_eq(hd, sym("quote"))) {
-        return xaAirExprWeightLoop(rem, al_wrap((w + 2n)), lim);
-      } else {
-        return xaAirExprWeightLoop(cons(hd, cons(tail(x), rem)), al_wrap((w + 1n)), lim);
-      }
-    } else {
-      return xaAirExprWeightLoop(rem, w, lim);
-    }
+    return xaAirExprWeightWalk(head(stk), tail(stk), w, lim);
   }
 }
 

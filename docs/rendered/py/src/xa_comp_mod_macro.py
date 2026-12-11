@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 220 fns, 0 structs | 19 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 20 effectful]
 # effects: xa-jit-call=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,7 +30,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -42,8 +42,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2637,7 +2637,10 @@ def xa_umac_sym_in_rmeta_p(s, rmeta):
         cand = (al_bool((not al_num_eq((al_at(rmeta, 1) & al_wrap((1 << (c & 63)))), 0))) if (c < 60) else (al_bool((not al_num_eq((al_at(rmeta, 2) & al_wrap((1 << (al_wrap((c - 60)) & 63)))), 0))) if (c < 120) else (al_bool((not al_num_eq((al_at(rmeta, 3) & al_wrap((1 << (al_wrap((c - 120)) & 63)))), 0))) if (c < 128) else al_at(rmeta, 4))))
         if al_truthy(cand):
             rset = al_at(rmeta, 0)
-            return al_or(xa_sb_has_p(raw, rset), lambda: xa_sb_has_p(string_downcase(raw), rset))
+            return al_or(
+                xa_sb_has_p(raw, rset),
+                lambda: (xa_sb_has_p(string_downcase(raw), rset) if al_truthy(xa_str_has_upper_p(raw, 0, n)) else None)
+            )
         else:
             return None
 
@@ -2646,12 +2649,13 @@ def xa_umac_sym_in_rmeta_p(s, rmeta):
 def xa_umac_mentions_fast_spine(x, rem, rmeta):
     if pairp(x):
         hd = head(x)
+        tl = tail(x)
         if pairp(hd):
-            return xa_umac_mentions_fast_spine(hd, cons(tail(x), rem), rmeta)
+            return xa_umac_mentions_fast_spine(hd, (rem if (tl is None) else cons(tl, rem)), rmeta)
         elif (symbolp(hd) and al_truthy(xa_umac_sym_in_rmeta_p(hd, rmeta))):
             return True
         else:
-            return xa_umac_mentions_fast_spine(tail(x), rem, rmeta)
+            return xa_umac_mentions_fast_spine(tl, rem, rmeta)
     elif (symbolp(x) and al_truthy(xa_umac_sym_in_rmeta_p(x, rmeta))):
         return True
     elif (rem is None):
@@ -3198,11 +3202,7 @@ def xa_umac_collect_noncand_syms(forms, cmap, dups, acc):
     if (forms is None):
         return acc
     else:
-        f = head(forms)
-        if al_truthy(xa_umac_is_prunable_cand_p(f, cmap, dups)):
-            return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, acc)
-        else:
-            return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, xa_umac_all_syms_in_loop([f], cmap, acc))
+        return xa_umac_syms_in_next(forms, cmap, dups, xa_umac_cmap_syms(map_keys(cmap), {}), acc)
 
 # Compute the transitive set of private macro helpers still referenced by surviving runtime code.
 def xa_umac_live_priv_loop(todo, cmap, dups, live):
@@ -4249,6 +4249,29 @@ def xa_umac_out_privmap(hasm, forms):
 def xa_mod_localize_gen_privs(forms, pm):
     return xa_mod_localize_priv_defs(forms, pm, None)
 
+# Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+# local
+# !caps: !jit
+def xa_expand_user_macros_safe_body(forms0, allow_stash, ifm):
+    pr = xa_umac_prep_opts(forms0, allow_stash, ifm)
+    hasm = nth(0, pr)
+    mforms = nth(1, pr)
+    start_id = nth(2, pr)
+    imp_unqual = nth(3, pr)
+    scope = nth(4, pr)
+    zero_mg = nth(5, pr)
+    res = xa_umac_run_pass_core_gm(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual, ({} if al_truthy(zero_mg) else None))
+    if (head(res) is None):
+        return res
+    else:
+        out0 = nth(0, tail(res))
+        hset = nth(1, tail(res))
+        out1 = (xa_mod_enforce_privs(xa_mh_strip(out0)) if al_truthy(hasm) else out0)
+        _chk = xa_check_no_internal_ops_opts(out1, allow_stash)
+        _msc = xa_umac_chk_scope_traits(out1, scope)
+        out = xa_umac_prune_dead_helpers(out1, hset)
+        return cons(True, cons(out, xa_umac_out_privmap(hasm, out0)))
+
 # Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 # dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
 # `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
@@ -4257,24 +4280,7 @@ def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
     if (xa_umac_scan_mf_top(forms0, None, None) is None):
         return cons(True, cons(forms0, None))
     else:
-        pr = xa_umac_prep_opts(forms0, allow_stash, ifm)
-        hasm = nth(0, pr)
-        mforms = nth(1, pr)
-        start_id = nth(2, pr)
-        imp_unqual = nth(3, pr)
-        scope = nth(4, pr)
-        zero_mg = nth(5, pr)
-        res = xa_umac_run_pass_core_gm(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual, ({} if al_truthy(zero_mg) else None))
-        if (head(res) is None):
-            return res
-        else:
-            out0 = nth(0, tail(res))
-            hset = nth(1, tail(res))
-            out1 = (xa_mod_enforce_privs(xa_mh_strip(out0)) if al_truthy(hasm) else out0)
-            _chk = xa_check_no_internal_ops_opts(out1, allow_stash)
-            _msc = xa_umac_chk_scope_traits(out1, scope)
-            out = xa_umac_prune_dead_helpers(out1, hset)
-            return cons(True, cons(out, xa_umac_out_privmap(hasm, out0)))
+        return xa_expand_user_macros_safe_body(forms0, allow_stash, ifm)
 
 # Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
 # or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
@@ -4358,7 +4364,7 @@ def xa_expand_user_macros_pm(forms0, allow_stash, ifm):
     if (xa_umac_scan_mf_top(forms1, None, None) is None):
         return cons(forms1, spm)
     else:
-        r = xa_expand_user_macros_safe_opts(forms1, allow_stash, ifm)
+        r = xa_expand_user_macros_safe_body(forms1, allow_stash, ifm)
         if al_truthy(head(r)):
             return cons(xa_nt_desugar_forms(head(tail(r))), (spm if (tail(tail(r)) is None) else tail(tail(r))))
         else:

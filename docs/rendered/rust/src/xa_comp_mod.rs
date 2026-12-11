@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 243 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 248 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2052,6 +2052,49 @@ fn xa_par_pack_str_word(s: Val, lo: Val, hi: Val, shift: Val, acc: Val) -> Val {
     }
 }
 
+/// Count total packed `i64-vec` words in reversed code accumulator `cacc` with zero allocations.
+// local
+fn xa_par_count_cacc(cacc: Val, acc: i64) -> i64 {
+    if cacc.is_none() {
+        acc
+    } else {
+        let el = head(cacc);
+        xa_par_count_cacc(tail(cacc), al_wrap((acc + (if stringp(el) { al_wrap(al_div(al_wrap((el.len() + 5)), 6)) } else { 1 }))))
+    }
+}
+
+/// Fill `!i64-vec` `out` in reverse from `dst` downward for string bytes `[0, pos)` of `s`, then resume `xa-par-fill-cacc`.
+// local
+// !unique: out: !i64-vec
+fn xa_par_fill_str(s: Val, pos: i64, cacc: Val, rev_idx: i64, dst: i64, out: Vec<i64>, rels_fwd: Val) -> Val {
+    if (pos <= 0) {
+        xa_par_fill_cacc(cacc, rev_idx, dst, out, rels_fwd)
+    } else {
+        let k = (if (pos >= 6) { 6 } else { pos });
+        let lo = al_wrap((pos - k));
+        let w = xa_par_pack_str_word(s, lo, pos, 0, al_wrap((k << 56)));
+        xa_par_fill_str(s, lo, cacc, al_wrap((rev_idx + 1)), al_wrap((dst - 1)), i64_vec_set(out, dst, w), rels_fwd)
+    }
+}
+
+/// Fill `!i64-vec` `out` in place from `dst` downward while collecting indexed relocations in `rels-fwd`.
+// local
+// !unique: out: !i64-vec
+fn xa_par_fill_cacc(cacc: Val, rev_idx: i64, dst: i64, out: Vec<i64>, rels_fwd: Val) -> Val {
+    if cacc.is_none() {
+        vec![rev_idx, out, rels_fwd]
+    } else {
+        let el = head(cacc);
+        if pairp(el) {
+            xa_par_fill_cacc(tail(cacc), al_wrap((rev_idx + 1)), al_wrap((dst - 1)), out, cons(cons(rev_idx, el), rels_fwd))
+        } else if stringp(el) {
+            xa_par_fill_str(el, el.len(), tail(cacc), rev_idx, dst, out, rels_fwd)
+        } else {
+            xa_par_fill_cacc(tail(cacc), al_wrap((rev_idx + 1)), al_wrap((dst - 1)), i64_vec_set(out, dst, el), rels_fwd)
+        }
+    }
+}
+
 /// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 // local
 fn xa_par_pack_str(s: Val, pos: Val, cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> Val {
@@ -2067,7 +2110,14 @@ fn xa_par_pack_str(s: Val, pos: Val, cacc: Val, rev_idx: Val, pk_fwd: Val, rels_
 
 /// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 pub fn xa_par_pack_cacc(cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> Val {
-    if cacc.is_none() {
+    if ((rev_idx == 0) && pk_fwd.is_none() && rels_fwd.is_none()) {
+        let total = xa_par_count_cacc(cacc, 0);
+        if (total == 0) {
+            vec![0, vec![0; (0) as usize], None]
+        } else {
+            xa_par_fill_cacc(cacc, 0, al_wrap((total - 1)), vec![0; (total) as usize], None)
+        }
+    } else if cacc.is_none() {
         vec![rev_idx, pk_fwd.clone(), rels_fwd]
     } else {
         let el = head(cacc);
@@ -2189,34 +2239,14 @@ pub fn xa_par_preintern_case_cls(cls: Val, mod_: Val, stk: Val) -> Val {
     }
 }
 
-/// Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
-/// so comparing the head symbol with `eq` matches the downcased-name test without building strings).
-pub fn xa_par_preintern_head(hd: Val) -> Val {
-    if al_eq(hd, sym("quote")) {
-        1
-    } else if al_eq(hd, sym("case")) {
-        2
-    } else {
-        0
-    }
-}
-
-/// Pre-intern one node; descend into its left child without consing it onto the traversal stack.
+/// Pre-intern one node directly along list spines, skipping symbol/fixnum heads with zero stack consing while
+/// preserving exact left-to-right literal intern order.
 pub fn xa_par_preintern_node(cur: Val, rem: Val, mod_: Val) -> Val {
-    if stringp(cur) {
-        xa_par_preintern_loop(rem, tail(xa_cmod_intern_str(cur, mod_)))
-    } else if numberp(cur) {
-        if al_truthy(&(xa_fixnum_fits(cur))) {
-            xa_par_preintern_loop(rem, mod_)
-        } else {
-            xa_par_preintern_loop(rem, tail(xa_cmod_intern_big(cur.to_string(), mod_)))
-        }
-    } else if pairp(cur) {
+    if pairp(cur) {
         let hd = head(cur);
         let tl = tail(cur);
-        let name = xa_par_preintern_head(hd);
-        if (name == 1) {
-            xa_par_preintern_loop(rem, if pairp(tl) {
+        if al_eq(hd, sym("quote")) {
+            let m1 = if pairp(tl) {
                 {
                     let qv = head(tl);
                     if stringp(qv) {
@@ -2235,17 +2265,80 @@ pub fn xa_par_preintern_node(cur: Val, rem: Val, mod_: Val) -> Val {
                 }
             } else {
                 mod_
-            })
-        } else if ((name == 2) && pairp(tl)) {
+            };
+            if rem.is_none() {
+                m1
+            } else {
+                xa_par_preintern_node(head(rem), tail(rem), m1)
+            }
+        } else if (al_eq(hd, sym("case")) && pairp(tl)) {
             let pr = xa_par_preintern_case_cls(tail(tl), mod_, cons(head(tl), rem));
             xa_par_preintern_loop(tail(pr), head(pr))
+        } else if pairp(hd) {
+            xa_par_preintern_node(hd, (if tl.is_none() { rem } else { cons(tl, rem) }), mod_)
+        } else if (symbolp(hd) || hd.is_none()) {
+            if (!tl.is_none()) {
+                xa_par_preintern_node(tl, rem, mod_)
+            } else if rem.is_none() {
+                mod_
+            } else {
+                xa_par_preintern_node(head(rem), tail(rem), mod_)
+            }
+        } else if stringp(hd) {
+            let m1 = tail(xa_cmod_intern_str(hd, mod_));
+            if (!tl.is_none()) {
+                xa_par_preintern_node(tl, rem, m1)
+            } else if rem.is_none() {
+                m1
+            } else {
+                xa_par_preintern_node(head(rem), tail(rem), m1)
+            }
+        } else if numberp(hd) {
+            let m1 = if al_truthy(&(xa_fixnum_fits(hd))) {
+                mod_
+            } else {
+                tail(xa_cmod_intern_big(hd.to_string(), mod_))
+            };
+            if (!tl.is_none()) {
+                xa_par_preintern_node(tl, rem, m1)
+            } else if rem.is_none() {
+                m1
+            } else {
+                xa_par_preintern_node(head(rem), tail(rem), m1)
+            }
+        } else if vecp(hd) {
+            xa_par_preintern_loop(xa_par_push_vec(hd, (hd.len() - 1), (if tl.is_none() { rem } else { cons(tl, rem) })), mod_)
+        } else if (!tl.is_none()) {
+            xa_par_preintern_node(tl, rem, mod_)
+        } else if rem.is_none() {
+            mod_
         } else {
-            xa_par_preintern_node(hd, cons(tl, rem), mod_)
+            xa_par_preintern_node(head(rem), tail(rem), mod_)
+        }
+    } else if stringp(cur) {
+        let m1 = tail(xa_cmod_intern_str(cur, mod_));
+        if rem.is_none() {
+            m1
+        } else {
+            xa_par_preintern_node(head(rem), tail(rem), m1)
+        }
+    } else if numberp(cur) {
+        let m1 = if al_truthy(&(xa_fixnum_fits(cur))) {
+            mod_
+        } else {
+            tail(xa_cmod_intern_big(cur.to_string(), mod_))
+        };
+        if rem.is_none() {
+            m1
+        } else {
+            xa_par_preintern_node(head(rem), tail(rem), m1)
         }
     } else if vecp(cur) {
         xa_par_preintern_loop(xa_par_push_vec(cur, (cur.len() - 1), rem), mod_)
+    } else if rem.is_none() {
+        mod_
     } else {
-        xa_par_preintern_loop(rem, mod_)
+        xa_par_preintern_node(head(rem), tail(rem), mod_)
     }
 }
 
@@ -4569,6 +4662,124 @@ pub fn xa_umac_fchk_out_l(stk: Val, args: Val, mid: Val, am: Val, hn: Val, ctx: 
             xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
         } else {
             None
+        }
+    }
+}
+
+/// Build symbol-keyed `!map` `csym` from candidate map key list `ks` (lowercase symbol -> lowercase name string).
+// !unique: acc: !map, -> !map
+pub fn xa_umac_cmap_syms(ks: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_umac_cmap_syms(tail(ks), map_put(acc, string_to_symbol(head(ks)), head(ks)))
+    }
+}
+
+/// Direct-spine candidate symbol collector caching lowercase non-candidate symbols as `0` in `!map` `csym`.
+// local
+// !unique: csym: !map
+fn xa_umac_syms_in_walk(forms: Val, cmap: Val, dups: Val, x: Val, stk: Val, csym: HashMap<Val, Val>, out: Val) -> Val {
+    if pairp(x) {
+        let hd = head(x);
+        let tl = tail(x);
+        if pairp(hd) {
+            xa_umac_syms_in_walk(forms, cmap, dups, hd, (if tl.is_none() { stk } else { cons(tl, stk) }), csym, out)
+        } else if (symbolp(hd) && (!hd.is_none())) {
+            let r0 = csym.get(hd);
+            if al_eq(r0, 0) {
+                if (!tl.is_none()) {
+                    xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, csym, out)
+                } else if pairp(stk) {
+                    xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+                } else {
+                    xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+                }
+            } else if (!r0.is_none()) {
+                let o1 = cons(r0, out);
+                if (!tl.is_none()) {
+                    xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, csym, o1)
+                } else if pairp(stk) {
+                    xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, o1)
+                } else {
+                    xa_umac_syms_in_next(forms, cmap, dups, csym, o1)
+                }
+            } else {
+                let s = hd.to_string();
+                let up = xa_str_has_upper_p(s, 0, s.len());
+                let low = (if al_truthy(&(up)) { string_downcase(s) } else { s });
+                let hit = (if al_truthy(&(up)) { xa_sb_has_p(low, cmap) } else { None });
+                let o1 = (if al_truthy(&(hit)) { cons(low, out) } else { out });
+                let c1: HashMap<Val, Val> = map_put(csym, hd, (if al_truthy(&(hit)) { low } else { 0 })); // !unique
+                if (!tl.is_none()) {
+                    xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, c1, o1)
+                } else if pairp(stk) {
+                    xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), c1, o1)
+                } else {
+                    xa_umac_syms_in_next(forms, cmap, dups, c1, o1)
+                }
+            }
+        } else if vecp(hd) {
+            xa_umac_syms_in_walk(forms, cmap, dups, (if tl.is_none() { None } else { tl }), xa_umac_push_vec(hd, 0, hd.len(), stk), csym, out)
+        } else if (!tl.is_none()) {
+            xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, csym, out)
+        } else if pairp(stk) {
+            xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+        } else {
+            xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+        }
+    } else if (symbolp(x) && (!x.is_none())) {
+        let r0 = csym.get(x);
+        if al_eq(r0, 0) {
+            if pairp(stk) {
+                xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+            } else {
+                xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+            }
+        } else if (!r0.is_none()) {
+            if pairp(stk) {
+                xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, cons(r0, out))
+            } else {
+                xa_umac_syms_in_next(forms, cmap, dups, csym, cons(r0, out))
+            }
+        } else {
+            let s = x.to_string();
+            let up = xa_str_has_upper_p(s, 0, s.len());
+            let low = (if al_truthy(&(up)) { string_downcase(s) } else { s });
+            let hit = (if al_truthy(&(up)) { xa_sb_has_p(low, cmap) } else { None });
+            let o1 = (if al_truthy(&(hit)) { cons(low, out) } else { out });
+            let c1: HashMap<Val, Val> = map_put(csym, x, (if al_truthy(&(hit)) { low } else { 0 })); // !unique
+            if pairp(stk) {
+                xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), c1, o1)
+            } else {
+                xa_umac_syms_in_next(forms, cmap, dups, c1, o1)
+            }
+        }
+    } else if vecp(x) {
+        let s1 = xa_umac_push_vec(x, 0, x.len(), stk);
+        if pairp(s1) {
+            xa_umac_syms_in_walk(forms, cmap, dups, head(s1), tail(s1), csym, out)
+        } else {
+            xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+        }
+    } else if pairp(stk) {
+        xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+    } else {
+        xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+    }
+}
+
+/// Advance fused non-candidate symbol scan to the next non-prunable top-level form.
+// !unique: csym: !map
+pub fn xa_umac_syms_in_next(forms: Val, cmap: Val, dups: Val, csym: HashMap<Val, Val>, out: Val) -> Val {
+    if forms.is_none() {
+        out
+    } else {
+        let f = head(forms);
+        if al_truthy(&(xa_umac_is_prunable_cand_p(f, cmap, dups))) {
+            xa_umac_syms_in_next(tail(forms), cmap, dups, csym, out)
+        } else {
+            xa_umac_syms_in_walk(tail(forms), cmap, dups, f, None, csym, out)
         }
     }
 }

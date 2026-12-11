@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -921,10 +935,358 @@ func xaAirLStRestoreLam(st any, stEnd any, fnSigs1 any, nlifted any) any {
 	)
 }
 
+// Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data).
+// local
+func xaAirLNumStrHi(vid int64) string {
+	if (vid < 96) {
+		if (vid < 80) {
+			if (vid < 72) {
+				__xar_case_k := vid
+				switch __xar_case_k {
+				case 64:
+					return "64"
+				case 65:
+					return "65"
+				case 66:
+					return "66"
+				case 67:
+					return "67"
+				case 68:
+					return "68"
+				case 69:
+					return "69"
+				case 70:
+					return "70"
+				default:
+					return "71"
+				}
+			} else {
+				__xar_case_k := vid
+				switch __xar_case_k {
+				case 72:
+					return "72"
+				case 73:
+					return "73"
+				case 74:
+					return "74"
+				case 75:
+					return "75"
+				case 76:
+					return "76"
+				case 77:
+					return "77"
+				case 78:
+					return "78"
+				default:
+					return "79"
+				}
+			}
+		} else if (vid < 88) {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 80:
+				return "80"
+			case 81:
+				return "81"
+			case 82:
+				return "82"
+			case 83:
+				return "83"
+			case 84:
+				return "84"
+			case 85:
+				return "85"
+			case 86:
+				return "86"
+			default:
+				return "87"
+			}
+		} else {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 88:
+				return "88"
+			case 89:
+				return "89"
+			case 90:
+				return "90"
+			case 91:
+				return "91"
+			case 92:
+				return "92"
+			case 93:
+				return "93"
+			case 94:
+				return "94"
+			default:
+				return "95"
+			}
+		}
+	} else if (vid < 112) {
+		if (vid < 104) {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 96:
+				return "96"
+			case 97:
+				return "97"
+			case 98:
+				return "98"
+			case 99:
+				return "99"
+			case 100:
+				return "100"
+			case 101:
+				return "101"
+			case 102:
+				return "102"
+			default:
+				return "103"
+			}
+		} else {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 104:
+				return "104"
+			case 105:
+				return "105"
+			case 106:
+				return "106"
+			case 107:
+				return "107"
+			case 108:
+				return "108"
+			case 109:
+				return "109"
+			case 110:
+				return "110"
+			default:
+				return "111"
+			}
+		}
+	} else if (vid < 120) {
+		__xar_case_k := vid
+		switch __xar_case_k {
+		case 112:
+			return "112"
+		case 113:
+			return "113"
+		case 114:
+			return "114"
+		case 115:
+			return "115"
+		case 116:
+			return "116"
+		case 117:
+			return "117"
+		case 118:
+			return "118"
+		default:
+			return "119"
+		}
+	} else {
+		__xar_case_k := vid
+		switch __xar_case_k {
+		case 120:
+			return "120"
+		case 121:
+			return "121"
+		case 122:
+			return "122"
+		case 123:
+			return "123"
+		case 124:
+			return "124"
+		case 125:
+			return "125"
+		case 126:
+			return "126"
+		default:
+			return "127"
+		}
+	}
+}
+
+// Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`.
+// local
+func xaAirLNumStr(vid int64) string {
+	if ((vid < 0) || (vid >= 128)) {
+		return alStr(vid)
+	} else if (vid >= 64) {
+		return xaAirLNumStrHi(vid)
+	} else if (vid < 32) {
+		if (vid < 16) {
+			if (vid < 8) {
+				__xar_case_k := vid
+				switch __xar_case_k {
+				case 0:
+					return "0"
+				case 1:
+					return "1"
+				case 2:
+					return "2"
+				case 3:
+					return "3"
+				case 4:
+					return "4"
+				case 5:
+					return "5"
+				case 6:
+					return "6"
+				default:
+					return "7"
+				}
+			} else {
+				__xar_case_k := vid
+				switch __xar_case_k {
+				case 8:
+					return "8"
+				case 9:
+					return "9"
+				case 10:
+					return "10"
+				case 11:
+					return "11"
+				case 12:
+					return "12"
+				case 13:
+					return "13"
+				case 14:
+					return "14"
+				default:
+					return "15"
+				}
+			}
+		} else if (vid < 24) {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 16:
+				return "16"
+			case 17:
+				return "17"
+			case 18:
+				return "18"
+			case 19:
+				return "19"
+			case 20:
+				return "20"
+			case 21:
+				return "21"
+			case 22:
+				return "22"
+			default:
+				return "23"
+			}
+		} else {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 24:
+				return "24"
+			case 25:
+				return "25"
+			case 26:
+				return "26"
+			case 27:
+				return "27"
+			case 28:
+				return "28"
+			case 29:
+				return "29"
+			case 30:
+				return "30"
+			default:
+				return "31"
+			}
+		}
+	} else if (vid < 48) {
+		if (vid < 40) {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 32:
+				return "32"
+			case 33:
+				return "33"
+			case 34:
+				return "34"
+			case 35:
+				return "35"
+			case 36:
+				return "36"
+			case 37:
+				return "37"
+			case 38:
+				return "38"
+			default:
+				return "39"
+			}
+		} else {
+			__xar_case_k := vid
+			switch __xar_case_k {
+			case 40:
+				return "40"
+			case 41:
+				return "41"
+			case 42:
+				return "42"
+			case 43:
+				return "43"
+			case 44:
+				return "44"
+			case 45:
+				return "45"
+			case 46:
+				return "46"
+			default:
+				return "47"
+			}
+		}
+	} else if (vid < 56) {
+		__xar_case_k := vid
+		switch __xar_case_k {
+		case 48:
+			return "48"
+		case 49:
+			return "49"
+		case 50:
+			return "50"
+		case 51:
+			return "51"
+		case 52:
+			return "52"
+		case 53:
+			return "53"
+		case 54:
+			return "54"
+		default:
+			return "55"
+		}
+	} else {
+		__xar_case_k := vid
+		switch __xar_case_k {
+		case 56:
+			return "56"
+		case 57:
+			return "57"
+		case 58:
+			return "58"
+		case 59:
+			return "59"
+		case 60:
+			return "60"
+		case 61:
+			return "61"
+		case 62:
+			return "62"
+		default:
+			return "63"
+		}
+	}
+}
+
 // Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 func xaAirLFreshValLoop(pfx any, vid any, used any) any {
-	cand := alCat(pfx, alStr(vid))
-	if (alHas(used, cand) == nil) {
+	cand := alCat(pfx, xaAirLNumStr(vid))
+	if ((used == nil) || (alHas(used, cand) == nil)) {
 		return alCons(cand, alWrap((vid + 1)))
 	} else {
 		return xaAirLFreshValLoop(pfx, alWrap((vid + 1)), used)
@@ -1679,19 +2041,29 @@ func xaAirLRetGuardsFromType(rawret any) any {
 
 // Parse a `let`/`let*` binding (`(x e)`, `((x T) e)`, or `(x !T e)`) into `(name rhs-expr)`.
 func xaAirLLetBindName(b any) any {
-	if (!(pairp(b) && alTruthy(xaAirProperListP(b)))) {
+	if (!pairp(b)) {
 		return nil
-	} else if ((xaListLen(b) == 2) && symbolp(alHead(b))) {
-		return []any{alStr(alHead(b)), nth(1, b)}
-	} else if ((xaListLen(b) == 2) &&
-		pairp(alHead(b)) &&
-		alTruthy(xaAirProperListP(alHead(b))) &&
-		symbolp(alHead(alHead(b)))) {
-		return []any{alStr(alHead(alHead(b))), nth(1, b)}
-	} else if ((xaListLen(b) == 3) && symbolp(alHead(b)) && alTruthy(xaAirLBangSymP(nth(1, b)))) {
-		return []any{alStr(alHead(b)), nth(2, b)}
 	} else {
-		return nil
+		b1 := alTail(b)
+		if (!pairp(b1)) {
+			return nil
+		} else {
+			b2 := alTail(b1)
+			hd := alHead(b)
+			if (b2 == nil) {
+				if symbolp(hd) {
+					return []any{alStr(hd), alHead(b1)}
+				} else if (pairp(hd) && symbolp(alHead(hd)) && alTruthy(xaAirProperListP(alTail(hd)))) {
+					return []any{alStr(alHead(hd)), alHead(b1)}
+				} else {
+					return nil
+				}
+			} else if (pairp(b2) && (alTail(b2) == nil) && symbolp(hd) && alTruthy(xaAirLBangSymP(alHead(b1)))) {
+				return []any{alStr(hd), alHead(b2)}
+			} else {
+				return nil
+			}
+		}
 	}
 }
 
@@ -2544,6 +2916,16 @@ func xaAirLBuildMvCandSet(defs any, acc any) any {
 	}
 }
 
+// Last proper element of non-empty list `xs` without reversing.
+// local
+func xaAirLLastCar(xs any) any {
+	if pairp(alTail(xs)) {
+		return xaAirLLastCar(alTail(xs))
+	} else {
+		return alHead(xs)
+	}
+}
+
 // Filter unannotated definitions down to those whose bodies can potentially return multiple values.
 func xaAirLFilterMvDefs(defs any, mvSet any, fnRetMap any, acc any) any {
 	if (defs == nil) {
@@ -2555,7 +2937,8 @@ func xaAirLFilterMvDefs(defs any, mvSet any, fnRetMap any, acc any) any {
 		if (alTruthy(isMain) || alTruthy(hasRet)) {
 			return xaAirLFilterMvDefs(alTail(defs), mvSet, fnRetMap, acc)
 		} else {
-			lastB := alHead(reverse(nth(4, d)))
+			b := nth(4, d)
+			lastB := func() any { if pairp(b) { return xaAirLLastCar(b) }; return nil }()
 			env0 := xaAirLSeedParamNamesSet(nth(9, d), map[any]any{})
 			keep := xaAirLExprCanMvLoop([]any{[]any{alSym("tail"), lastB, env0, nil}}, mvSet, fnRetMap)
 			return xaAirLFilterMvDefs(
@@ -4702,9 +5085,9 @@ func xaAirLGkExpand(gk any) any {
 	}
 }
 
-// True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+// True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`).
 func xaAirLIntKindP(k any) any {
-	return (alEqual(k, "fix") || alEqual(k, "bigint"))
+	return (alEqual(k, "fix") || alEqual(k, "bigint") || alEqual(k, "int"))
 }
 
 // True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
