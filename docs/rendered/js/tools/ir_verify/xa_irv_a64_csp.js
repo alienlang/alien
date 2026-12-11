@@ -1344,6 +1344,8 @@ function xavA64CspRtNogcNames() {
     "rt_val_to_i64",
     "rt_ryu_ent_mv",
     "rt_ryu_format",
+    "rt_err_u8_rng",
+    "rt_err_i32_rng",
     "rt_b_functionp",
     "rt_b_slice_len",
     "rt_b_char_code",

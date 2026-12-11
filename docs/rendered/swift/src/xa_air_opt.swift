@@ -4134,10 +4134,30 @@ private func xaAirOptLDpSrngShift(_ old: Any?, _ delta: Any?) -> Any? {
 /// Updates `srng` for one `i64`-producing instruction (`l.add`/`l.sub`/`l.and`/`l.zext`/`l.shl`/`l.shr`/`l.ctz`/`l.clz`/`l.popcnt`).
 func xaAirOptLDpSrngInst(_ d0: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?, _ srng: Any?) -> Any? {
     let c2 = ((Int64(op.count) >= 5 && charCodeAt(op, 0) == 108 && charCodeAt(op, 1) == 46) ? charCodeAt(op, 2) : 0)
-    if !(c2 == 97 || c2 == 115 || c2 == 122 || c2 == 99 || c2 == 112) {
+    if !(c2 == 97 || c2 == 115 || c2 == 122 || c2 == 99 || c2 == 112 || c2 == 110 || c2 == 118) {
         return srng
+    } else if op == "l.val.bits" {
+        if (pairp(args) && xaAirVOpTag(args.0) == "var") {
+            let vn = xaAirVOpArg1(args.0)
+            let fs = xaAirVValFacts(vn, valtbl)
+            let rg = (xaAirVHasFactP(fs, "fix") != nil ? xaAirOptKbParamRng(fs) : nil)
+            if (rg != nil && (rg.0 * 8) >= -9223372036854775808 && (rg.1 * 8) <= 9223372036854775807) {
+                return srng.merging([d0: (rg.0 * 8, rg.1 * 8)]) { _, new in new }
+            } else {
+                return srng
+            }
+        } else {
+            return srng
+        }
     } else if (op == "l.ctz" || op == "l.clz" || op == "l.popcnt") {
         return srng.merging([d0: (0, 64)]) { _, new in new }
+    } else if (op == "l.neg" && pairp(args)) {
+        let old = xaAirOptLDpOpSrng(args.0, srng)
+        if (old != nil && old.0 != nil && old.1 != nil && old.0 > -9223372036854775808) {
+            return srng.merging([d0: (0 - old.1, 0 - old.0)]) { _, new in new }
+        } else {
+            return srng
+        }
     } else if !(pairp(args) && pairp(args.1)) {
         return srng
     } else if (op == "l.add" || op == "l.sub") {
@@ -4201,23 +4221,40 @@ func xaAirOptLDpSrngInst(_ d0: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?, _
         } else {
             return srng
         }
+    } else if op == "l.sext" {
+        let w = xaAirOptKbWidth(xaAirVOpType(nth(1, args), valtbl))
+        if w > 0 {
+            let h = xaAirOptKbPow2(w - 1)
+            return srng.merging([d0: (0 - h, h - 1)]) { _, new in new }
+        } else {
+            return srng
+        }
     } else if (op == "l.shl" &&
         xaAirVOpTag(args.0) == "var" &&
         xaAirVOpTag(nth(1, args)) == "imm-i" &&
         xaAirOptKbWordP(xaAirVOpArg1(nth(1, args))) != nil) {
         let k = xaAirOptKbShcount(xaAirVOpArg1(nth(1, args)))
         let old = srng[xaAirVOpArg1(args.0)]
-        if (old != nil && old.0 != nil && old.0 >= 0 && old.1 != nil && k <= 62) {
+        if (old != nil && old.0 != nil && old.1 != nil && k <= 62) {
             let p2 = xaAirOptKbPow2(k)
+            let lo = old.0 * p2
             let hi = old.1 * p2
-            if hi <= 9223372036854775807 {
-                return srng.merging([d0: (old.0 * p2, hi)]) { _, new in new }
+            if (lo >= -9223372036854775808 && hi <= 9223372036854775807) {
+                return srng.merging([d0: (lo, hi)]) { _, new in new }
             } else {
                 return srng
             }
         } else {
             return srng
         }
+    } else if (op == "l.sar" &&
+        xaAirVOpTag(nth(1, args)) == "imm-i" &&
+        xaAirOptKbWordP(xaAirVOpArg1(nth(1, args))) != nil) {
+        let k = xaAirOptKbShcount(xaAirVOpArg1(nth(1, args)))
+        let old = xaAirOptLDpOpSrng(args.0, srng)
+        let lo0 = ((old != nil && old.0 != nil) ? old.0 : -9223372036854775808)
+        let hi0 = ((old != nil && old.1 != nil) ? old.1 : 9223372036854775807)
+        return srng.merging([d0: (xaAirDpSarExact(lo0, k), xaAirDpSarExact(hi0, k))]) { _, new in new }
     } else if (op == "l.shr" &&
         xaAirVOpTag(nth(1, args)) == "imm-i" &&
         xaAirOptKbWordP(xaAirVOpArg1(nth(1, args))) != nil) {
@@ -4646,12 +4683,23 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                 xaAirOptLCmpOpP(op) != nil &&
                 xaAirOptLDpI64OpP(a0, valtbl) != nil &&
                 xaAirOptLDpI64OpP(a1, valtbl) != nil)
-            let sev = ({
+            let sev0 = ({
                 if (i64Cmp != nil &&
                     (Int64(srng.count) > 0 || (xaAirVOpTag(a0) == "imm-i" && xaAirVOpTag(a1) == "imm-i"))) {
                     return xaAirOptLDpEvalSrngCmp(op, a0, a1, srng)
                 } else {
                     return nil
+                }
+            }())
+            let sev = ({
+                if (sev0 == nil &&
+                    i64Cmp != nil &&
+                    op == "l.ult" &&
+                    Int64(srng.count) > 0 &&
+                    xaAirDpUltNonnegAddP(a0, a1, srng, blocks, valtbl) != nil) {
+                    return "false"
+                } else {
+                    return sev0
                 }
             }())
             let shl3Rw = ((ubHit != nil || sev != nil) ? nil : xaAirOptDpCmpShl3(op, a0, a1, attrs, ptrM1, blocks))
