@@ -40,6 +40,7 @@
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.ref_speech :as rs)
 (import ml_mobile.ggml_stream :as gm)
+(import ml_mobile.pack_io_common :as pic)
 (import ml_mobile.whisper_pack_io :as wio)
 (import ml_mobile.packer_speech :as ps)
 (import mlm_test_common :as tc)
@@ -965,43 +966,94 @@
        (print-err "[FAIL] speech malformed Whisper vocab/tokenizer/tensor-cap accepted") 1)
       (t (print "[PASS] speech Whisper standard vocab: en (50256 & 50257+eot: eot 50256, translate 50357, <|0.00|> 50363) and multilingual (eot 50257, translate 50358, <|0.00|> 50364) ids match whisper.cpp; malformed, misplaced/partial/dup-special, >48 MiB tokenizer & >16384-tensor variants refused") 0))))
 
-;; Write `n` zero bytes at offset `off` to `fd` in 4 MiB chunks (returns 0 on success).
-(def- write-zeros-fd ((fd i64) (off i64) (n i64)) -> i64 !fs
+;; Build a `n`-byte deterministic non-zero finite pattern by doubling `unit` (8-byte finite F16/F32 stripe).
+(def- repeat-unit ((unit str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx>= (len unit) n) (sub unit 0 n))
+    (t (repeat-unit (cat unit unit) n))))
+
+;; Write `n` bytes of repeating 4 KiB finite pattern `tile` at offset `off` to `fd` (returns 0 on success).
+(def- write-pattern-fd ((fd i64) (off i64) (n i64) (tile str)) -> i64 !fs
   (if (fx<= n 0)
     0
-    (let* ((ch (if (fx> n 4194304) 4194304 n))
-           (w (fd-pwrite fd (ad/zeros ch) off)))
-      (if (not (fx= w ch)) -1 (write-zeros-fd fd (fx+ off ch) (fx- n ch))))))
+    (let* ((ch (if (fx> n (len tile)) (len tile) n))
+           (s (if (fx= ch (len tile)) tile (sub tile 0 ch)))
+           (w (fd-pwrite fd s off)))
+      (if (not (fx= w ch)) -1 (write-pattern-fd fd (fx+ off ch) (fx- n ch) tile)))))
 
-;; Write a single synthetic ggml tensor record (header + dims + name + zero payload of nbytes) to `fd`.
-(def- write-zero-ggml-tensor ((fd i64) (off i64) (name str) (dims (list i64)) (dt i64) (nbytes i64)) -> i64 !fs
+;; Write a single synthetic ggml tensor record (header + dims + name + non-zero finite payload of nbytes) to `fd`.
+(def- write-pat-ggml-tensor ((fd i64) (off i64) (name str) (dims (list i64)) (dt i64) (nbytes i64)
+                             (f16-tile str) (f32-tile str)) -> i64 !fs
   (let* ((hdr (bytes-concat (append (list (ad/le32 (len dims)) (ad/le32 (len name)) (ad/le32 dt))
                                     (append (map-le32 dims nil) (list name)))))
          (w (fd-pwrite fd hdr off)))
     (if (not (fx= w (len hdr)))
       -1
-      (let ((p0 (fx+ off w)))
-        (if (not (fx= (write-zeros-fd fd p0 nbytes) 0)) -1 (fx+ p0 nbytes))))))
+      (let* ((p0 (fx+ off w)) (tile (if (fx= dt 1) f16-tile f32-tile)))
+        (if (not (fx= (write-pattern-fd fd p0 nbytes tile) 0)) -1 (fx+ p0 nbytes))))))
 
 ;; Encode a list of i64s as little-endian u32 strings.
 (def- map-le32 ((xs (list i64)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (map-le32 (cdr xs) (cons (ad/le32 (car xs)) acc))))
 
-;; Write a list of (name . (dims . dt)) zero-filled ggml tensors sequentially from `off` to `fd`.
-(def- write-zero-ggml-list ((fd i64) (off i64) (specs (list (pair str (pair (list i64) i64))))) -> i64 !fs
+;; Write a list of (name . (dims . dt)) non-zero finite ggml tensors sequentially from `off` to `fd`.
+(def- write-pat-ggml-list ((fd i64) (off i64) (specs (list (pair str (pair (list i64) i64))))
+                           (f16-tile str) (f32-tile str)) -> i64 !fs
   (cond
     ((fx< off 0) -1)
     ((null specs) off)
     (t (let* ((sp (car specs)) (nm (car sp)) (ds (car (cdr sp))) (dt (cdr (cdr sp)))
               (nb (gm/ggml-tensor-bytes dt ds)))
-         (write-zero-ggml-list fd (write-zero-ggml-tensor fd off nm ds dt nb) (cdr specs))))))
+         (write-pat-ggml-list fd (write-pat-ggml-tensor fd off nm ds dt nb f16-tile f32-tile)
+                              (cdr specs) f16-tile f32-tile)))))
 
-;; Write a minimal 1-enc/1-dec Whisper-small-shaped F16 ggml whose `decoder.token_embedding.weight` is 76.0 MiB (> 64 MiB).
-(def- write-big-whisper-ggml ((path str)) -> bool !fs
-  (let* ((nv 51864) (emb 768) (ffn 3072) (nm 80) (tsrc 4) (tmax 32)
-         (hp (gm/make-ggmlwhisperhparams nv tsrc emb 12 1 tmax emb 12 1 nm 1))
-         (pref-raw (gm/ggml-write-whisper hp nm 201 (ad/zeros (fx* nm 804))
-                                          (append (base-vocab 0 50256 nil) (list "<|endoftext|>")) nil))
+;; Stream-hash an AMPK file on disk (zeroing header digest bytes [56..64)) and compare with header [56..64).
+(def- verify-ampk-xxh64-loop ((fd i64) (off i64) (rem i64) (st pic/XxhState)) -> (pair bool str) !fs-ro
+  (if (fx<= rem 0)
+    (cons t (pic/xxh-final st))
+    (let* ((step (if (fx> rem 4194304) 4194304 rem))
+           (rd (pic/pread-exact fd off step)))
+      (if (not (car rd))
+        (cons nil (cdr rd))
+        (let* ((raw (cdr rd))
+               (chunk (if (fx= off 0) (cat (sub raw 0 56) (cat (ad/zeros 8) (sub raw 64 (len raw)))) raw)))
+          (verify-ampk-xxh64-loop fd (fx+ off step) (fx- rem step) (pic/xxh-update st chunk)))))))
+
+;; Locate the F16 tensor with dims `(emb, nv)` in AMPK `TENSORS` (kind=2) + `WEIGHTS` (kind=3) and return its file offset.
+(def- ampk-tok-emb-file-off ((fd i64) (p1152 str) (emb i64) (nv i64)) -> i64 !fs-ro
+  (let* ((cnt (ad/u32 p1152 12))
+         (ti (ad/kind-index p1152 2 0 cnt))
+         (wi (ad/kind-index p1152 3 0 cnt)))
+    (if (or (fx< ti 0) (fx< wi 0))
+      -1
+      (let* ((toff (ad/u64-at p1152 (ad/slot-off ti 8)))
+             (woff (ad/u64-at p1152 (ad/slot-off wi 8)))
+             (th (fd-pread fd 16 toff)))
+        (if (fx< (len th) 16) -1 (scan-tok-emb-off fd (fx+ toff 16) woff 0 (ad/u32 th 0) emb nv))))))
+
+;; Scan TENSORS entries to find the F16 (`dt=1`) matrix with `d0 == emb` and `d1 == nv`.
+(def- scan-tok-emb-off ((fd i64) (base i64) (woff i64) (i i64) (nt i64) (emb i64) (nv i64)) -> i64 !fs-ro
+  (if (fx>= i nt)
+    -1
+    (let ((ent (fd-pread fd 64 (fx+ base (fx* i 64)))))
+      (cond
+        ((fx< (len ent) 64) -1)
+        ((and (fx= (ad/u16 ent 4) 1) (fx= (ad/u32 ent 16) emb) (fx= (ad/u32 ent 20) nv))
+         (fx+ woff (ad/u64-at ent 32)))
+        (t (scan-tok-emb-off fd base woff (fx+ i 1) nt emb nv))))))
+
+;; Write a 1-enc/1-dec Whisper F16 ggml with non-zero finite stripe payloads (`emb=768` small 76 MiB, `emb=1280` turbo 127 MiB).
+(def- write-big-whisper-ggml ((path str) (emb i64) (heads i64) (nm i64) (nv i64)) -> bool !fs
+  (let* ((ffn (fx* emb 4)) (tsrc 4) (tmax 32)
+         (hp (gm/make-ggmlwhisperhparams nv tsrc emb heads 1 tmax emb heads 1 nm 1))
+         (vbase (if (fx>= nv 51865) (base-vocab 0 50257 nil)
+                  (append (base-vocab 0 50256 nil) (list "<|endoftext|>"))))
+         (pref-raw (gm/ggml-write-whisper hp nm 201 (ad/zeros (fx* nm 804)) vbase nil))
+         (f16-u (bytes-concat (list (ad/le16 14336) (ad/le16 15360) (ad/le16 48128) (ad/le16 47104))))
+         (f32-u (bytes-concat (list (ad/le32 1056964608) (ad/le32 1065353216))))
+         (f16-tile (repeat-unit f16-u 4194304))
+         (f32-tile (repeat-unit f32-u 4194304))
          (specs (list (cons "encoder.conv1.weight" (cons (list 3 nm emb) 1))
                       (cons "encoder.conv1.bias" (cons (list 1 emb) 0))
                       (cons "encoder.conv2.weight" (cons (list 3 emb emb) 1))
@@ -1055,7 +1107,7 @@
     (if (fx< fd 0)
       nil
       (let* ((w0 (fd-pwrite fd pref-raw 0))
-             (end-o (if (fx= w0 (len pref-raw)) (write-zero-ggml-list fd w0 specs) -1))
+             (end-o (if (fx= w0 (len pref-raw)) (write-pat-ggml-list fd w0 specs f16-tile f32-tile) -1))
              (_c (fd-close fd)))
         (fx> end-o 0)))))
 
@@ -1063,9 +1115,32 @@
 (def- has-tmp-leak-p ((es (list str))) -> bool
   (cond ((null es) nil) ((s/contains (car es) ".ampk.tmp.") t) (t (has-tmp-leak-p (cdr es)))))
 
+;; Verify a packed >64 MiB Whisper F16 AMPK on disk: prefix valid, full streaming XXH64 == header [56..64),
+;; and non-zero F16 stripe bytes inside `decoder.token_embedding.weight` (tensor 7) intact at start, 4 MiB seam & end.
+(def- verify-big-whisper-ampk ((path str) (emb i64) (nv i64)) -> (pair bool i64) (!fs !fs-ro)
+  (let ((fd (fd-open path 0 0)))
+    (if (fx< fd 0)
+      (cons nil -1)
+      (let* ((sz (fd-size fd))
+             (p1152 (fd-pread fd 1152 0))
+             (hdr-dig (if (fx>= (len p1152) 64) (sub p1152 56 64) ""))
+             (xh (verify-ampk-xxh64-loop fd 0 sz (pic/xxh-init)))
+             (f16-u (bytes-concat (list (ad/le16 14336) (ad/le16 15360) (ad/le16 48128) (ad/le16 47104))))
+             (tok-off (if (fx= (len p1152) 1152) (ampk-tok-emb-file-off fd p1152 emb nv) -1))
+             (tok-bytes (fx* (fx* emb nv) 2))
+             (s0 (if (fx>= tok-off 0) (fd-pread fd 8 tok-off) ""))
+             (sm (if (fx>= tok-off 0) (fd-pread fd 8 (fx+ tok-off 4194304)) ""))
+             (se (if (fx>= tok-off 0) (fd-pread fd 8 (fx+ tok-off (fx- tok-bytes 8))) ""))
+             (_c (fd-close fd))
+             (ok (and (fx> sz 80000000) (fx= (len p1152) 1152) (ac/v-ok-p (ac/check-prefix p1152 sz nil))
+                      (car xh) (equal (cdr xh) hdr-dig)
+                      (equal s0 f16-u) (equal sm f16-u) (equal se f16-u))))
+        (cons ok sz)))))
+
 ;; Verify streaming file-backed pack-ggml-whisper-file: (1) byte-for-byte parity with in-memory pack-ggml-whisper
-;; for both Q8_0 Layout-1 and F16 Layout-0; (2) file guards & zero leaked temp files; (3) > 64 MiB single-tensor
-;; (76 MiB F16 token_embedding, Whisper-small shape) streams cleanly to a validated AMPK package.
+;; for both Q8_0 Layout-1 and F16 Layout-0; (2) file guards & zero leaked temp files; (3) non-zero 76 MiB F16
+;; Whisper-small pack verified with full streaming XXH64 + payload spot checks; (4) 1280-dim Whisper large-v3-turbo
+;; (128 mel, 51866 vocab, 126.6 MiB F16 embedding) pack + full XXH64/payload verification & emb=2080 refusal.
 (def- check-whisper-stream-file ((dir str)) -> i64 (!io !fs !fs-ro)
   (let* ((raw-q8 (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 8 nil))
          (raw-f16 (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 1 t))
@@ -1091,15 +1166,22 @@
          (g-wmn (wio/pack-ggml-whisper-file in-q8 (cat dir "/bad_wmn.ampk") -1 1 8 2 0))
          (g-awn (wio/pack-ggml-whisper-file in-q8 (cat dir "/bad_awn.ampk") 0 1 8 2 -1))
          (big-in (cat dir "/stream_wh_big76m.bin")) (big-out (cat dir "/stream_wh_big76m.ampk"))
-         (big-w (write-big-whisper-ggml big-in))
+         (big-w (write-big-whisper-ggml big-in 768 12 80 51864))
          (big-r (if big-w (wio/pack-ggml-whisper-file big-in big-out 0 1 8 2 0) (cons nil "big write failed")))
-         (big-fd (if (car big-r) (fd-open big-out 0 0) -1))
-         (big-sz (if (fx>= big-fd 0) (fd-size big-fd) -1))
-         (big-p1152 (if (fx>= big-fd 0) (fd-pread big-fd 1152 0) ""))
-         (_bc (if (fx>= big-fd 0) (fd-close big-fd) 0))
-         (big-v (and (fx> big-sz 80000000) (fx= (len big-p1152) 1152) (ac/v-ok-p (ac/check-prefix big-p1152 big-sz nil))))
+         (big-v (if (car big-r) (verify-big-whisper-ampk big-out 768 51864) (cons nil -1)))
          (eq-ok (and (car rf-eq) (equal (read-file out-eq) (cdr rm-q8))))
          (_rm1 (sys-unlink big-in)) (_rm2 (sys-unlink big-out)) (_rm3 (sys-unlink out-eq))
+         (tbo-in (cat dir "/stream_wh_turbo1280.bin")) (tbo-out (cat dir "/stream_wh_turbo1280.ampk"))
+         (tbo-w (write-big-whisper-ggml tbo-in 1280 20 128 51866))
+         (tbo-r (if tbo-w (wio/pack-ggml-whisper-file tbo-in tbo-out 0 1 8 2 0) (cons nil "turbo write failed")))
+         (tbo-v (if (car tbo-r) (verify-big-whisper-ampk tbo-out 1280 51866) (cons nil -1)))
+         (_rm4 (sys-unlink tbo-in)) (_rm5 (sys-unlink tbo-out))
+         (over-hp (gm/make-ggmlwhisperhparams 51864 4 2080 16 1 32 2080 16 1 8 1))
+         (over-raw (gm/ggml-write-whisper over-hp 8 201 (ad/zeros (fx* 8 804))
+                                          (append (base-vocab 0 50256 nil) (list "<|endoftext|>"))
+                                          (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 2080) 0 (ad/zeros 8320)))))
+         (over-p (gm/ggml-parse-whisper over-raw)) (over-m (cdr (cdr over-p)))
+         (over-r (if (and (car over-p) (not (null over-m))) (ps/whisper-plan-stream over-m 0 1 8 2 0) (cons t (cons "bad" nil))))
          (leaked (has-tmp-leak-p (sys-readdir dir))))
     (cond
       ((or (not (car rm-q8)) (not (car rf-q8)) (not (equal (read-file out-q8) (cdr rm-q8))))
@@ -1111,10 +1193,15 @@
       ((or (car g-dir) (car g-same) (car g-dot) (car g-empty) (car g-odev) (car g-miss) (car g-dev)
            (car g-wm2) (car g-wmn) (car g-awn))
        (print-err "[FAIL] speech stream packer file/param guard accepted bad path or arg") 1)
-      ((or (not (car big-r)) (not big-v))
-       (print-err (cat "[FAIL] speech stream >64 MiB single-tensor F16 pack: " (cdr big-r))) 1)
+      ((or (not (car big-r)) (not (car big-v)))
+       (print-err (cat "[FAIL] speech stream non-zero 76 MiB F16 pack/XXH64/payload: " (cdr big-r))) 1)
+      ((or (not (car tbo-r)) (not (car tbo-v)))
+       (print-err (cat "[FAIL] speech stream 1280-dim Whisper large-v3-turbo pack/XXH64/payload: " (cdr tbo-r))) 1)
+      ((or (car over-r) (not (s/contains (car (cdr over-r)) "2048-channel cap")))
+       (print-err "[FAIL] speech stream emb=2080 > 2048 was not refused with 2048-channel cap") 1)
       (leaked (print-err "[FAIL] speech stream packer leaked sibling .ampk.tmp file") 1)
-      (t (print (cat "[PASS] speech streaming packer: Q8_0 L1 & F16 L0 byte-exact parity, file/param guards + 0 temp leaks, and 76 MiB single-tensor F16 pack (" (cat (str big-sz) " B)"))) 0))))
+      (t (print (cat "[PASS] speech streaming packer: Q8_0 L1 & F16 L0 parity, file/param guards + 0 leaks, non-zero 76 MiB F16 ("
+                     (cat (str (cdr big-v)) (cat " B) + 1280-dim turbo (" (cat (str (cdr tbo-v)) " B) XXH64 + payload verified"))))) 0))))
 
 ;; Lookup override token string for index `i` in `ovs`, or nil.
 (def- ov-lookup ((ovs (list (pair i64 str))) (i i64)) -> (? str)
