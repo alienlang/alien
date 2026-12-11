@@ -73,13 +73,16 @@
     (if (or (fx= p end) (not (fx= (byte s p) b))) p (run-end s (fx+ p 1) end b)))
 
   ;; The slice is chosen so even a pathological four-byte run sequence fits the BWT block cap.
+  ;; Uses inline scalar/word appends for every run length to avoid per-byte strbuf-push-slice! calls.
   (def- pack ((s str) (p i64) (end i64) (out !strbuf)) -> str
     (if (fx= p end) (strbuf-to-str out)
       (let* ((b (byte s p)) (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
              (q (run-end s (fx+ p 1) limit b)) (n (fx- q p)))
-        (if (fx< n 4) (pack s q end (strbuf-push-slice! out s p q))
-          (let (((out !strbuf) (strbuf-push-slice! out s p (fx+ p 4))))
-            (pack s q end (strbuf-push-byte! out (fx- n 4))))))))
+        (cond ((fx= n 1) (pack s q end (strbuf-push-byte! out b)))
+              ((fx= n 2) (pack s q end (strbuf-push-u16! out (fxor b (fxshl b 8)))))
+              ((fx= n 3) (pack s q end (strbuf-push-byte! (strbuf-push-u16! out (fxor b (fxshl b 8))) b)))
+              (t (let (((o1 !strbuf) (strbuf-push-u32! out (fx* b 16843009))))
+                   (pack s q end (strbuf-push-byte! o1 (fx- n 4)))))))))
 
   ;; Encodes a checked source slice without adding any framing.
-  (def encode ((s str) (start i64) (end i64)) -> str (pack s start end (strbuf-new 32))))
+  (def encode ((s str) (start i64) (end i64)) -> str (pack s start end (strbuf-new (fx- end start)))))
