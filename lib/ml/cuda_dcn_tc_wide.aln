@@ -1586,7 +1586,7 @@
   ;; Required f32 workspace element count (tiles * S * 8192; min 1 when S == 1).
   (def dcn-tc-wide-bwd-dw-ws-elems ((m i64) (n i64) (k i64)) -> i64 (tdw/dcn-tc-wide-bwd-dw-ws-elems m n k))
 
-  ;; Grid X for parallel deterministic Split-K reduction (4 CTAs per 64x128 tile).
+  ;; Grid X for parallel deterministic Split-K reduction (8 CTAs per 64x128 tile).
   (def dcn-tc-wide-bwd-dw-red-grid-x ((m i64) (n i64)) -> i64 (tdw/dcn-tc-wide-bwd-dw-red-grid-x m n))
 
   ;; Kernel entry name for 2-kernel Split-K TC backward dW.

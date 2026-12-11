@@ -1,9 +1,8 @@
-import { AM, AmInvalid, isKindId, utf8Len, cssTransform } from "./am_web_codec.mjs";
+import { AM, AmInvalid, cl, isKindId, utf8Len, cssTransform } from "./am_web_codec.mjs";
 import { EMPTY_LEDGER, ledgerRetain } from "./am_web_gestures.mjs";
 import { fontCss, renderPlan } from "./am_web_measure.mjs";
 export const AM_WEB_MAX_SENTINEL_PX = 4194304;
-const bad = (m) => { throw new AmInvalid(String(m)); };
-const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const bad = (m) => { throw new AmInvalid("" + m); };
 const OA = Object.assign, ST = (e, s) => OA(e.style, s);
 export class AbortBreaker {
 constructor(now) { this.now = now; this.h = []; }
@@ -56,8 +55,8 @@ for (const m of N.values()) if (m.kind === 12 && !m.s[108]) bad(108);
 return { patch, sh, td, cr, st, sc, nextLedger: patch.reset ? EMPTY_LEDGER : ledgerRetain(ledger, (id, k) => !!N.get(id)?.b[k]) };
 }
 export const sentinelPx = (q) => Math.min(q / 16, AM_WEB_MAX_SENTINEL_PX);
-export const fwdScroll = (l, m, p) => (p <= 0 || m <= 0 || l <= 0 ? 0 : l >= m ? p : clamp((l / m) * p, 0, p));
-export const invScroll = (p, m, mp, e) => (mp <= 0 || m <= 0 || p <= 0 ? 0 : p >= mp - e ? m : clamp(Math.round((p / mp) * m), 0, m));
+export const fwdScroll = (l, m, p) => (p <= 0 || m <= 0 || l <= 0 ? 0 : l >= m ? p : cl((l / m) * p, 0, p));
+export const invScroll = (p, m, mp, e) => (mp <= 0 || m <= 0 || p <= 0 ? 0 : p >= mp - e ? m : cl(Math.round((p / mp) * m), 0, m));
 export function sheetGeometry(vp, d) { const large = Math.max(0, vp.hQ4 - vp.safeTopQ4 - AM.AM_SHEET_TOP_MARGIN_Q4) / 16; return { large, height: d ? Math.round(large / 2) : large }; }
 export class ModalHistory {
 constructor(h, id, count, navPop) { OA(this, { h, id, count, navPop, seq: 0, active: 0, cleanup: false }); }
@@ -153,12 +152,12 @@ el.dataset.amId = n.id; this.els.set(n.id, r);
 apply(n, prev, fresh) {
 const r = this.els.get(n.id), p = n.p, str = n.s, k = n.kind, text = str[100] ?? "", v = visual(p), el = this.mount.amHook?.(n, r) || r.el;
 const fz = p[3] ?? 224, fw = p[4] ?? 400;
-ST(el, n.f ? { left: px(n.f[0]), top: px(n.f[1]), width: px(n.f[2]), height: px(n.f[3]) } : {});
+if (n.f) ST(el, { left: px(n.f[0]), top: px(n.f[1]), width: px(n.f[2]), height: px(n.f[3]) });
 ST(el, {
-backgroundColor: v.backgroundColor, opacity: v.opacity, color: v.color, font: fontCss(fz, fw),
+...v, font: fontCss(fz, fw),
 borderRadius: px(p[5] | 0), border: p[6] ? `${px(p[6])} solid ${color(p[7] | 0)}` : "", zIndex: "" + (p[9] | 0),
 textAlign: ["left", "center", "right"][p[15] | 0], transformOrigin: "50% 50%",
-transform: p[23] === undefined && !p[24] && !p[25] && !p[26] ? "" : v.transform });
+transform: !p[23] && !p[24] && !p[25] && !p[26] ? "" : v.transform });
 if (k !== 8 && k !== 9 && k !== 4) el.style.overflow = p[12] ? "hidden" : "visible";
 if (TAGS[k]) el.disabled = p[11] === 0;
 if (k === 10) el.checked = p[10] === 1;
@@ -240,7 +239,7 @@ const a = !reset && tx && !red;
 l.className = a ? "am-l am-in" : "am-l";
 if (a) l.addEventListener?.("animationend", () => { if (l.className === "am-l am-in") l.className = "am-l"; }, { once: true });
 }
-l.style.zIndex = String(1000 + i); l.setAttribute("aria-label", e.title);
+l.style.zIndex = "" + (1000 + i); l.setAttribute("aria-label", e.title);
 if (tx) l.dataset.amTx = tx; else delete l.dataset.amTx;
 this.sizeL(l, e, sh); return l;
 });
@@ -258,7 +257,7 @@ maxLog: Math.max(0, c - el.clientHeight * 16), eps: Math.max(1, 1 / (this.win.de
 toLog(r, phys) { const m = this.metrics(r); return m.scaled ? invScroll(phys, m.maxLog, m.maxPhys, m.eps) : Math.round(phys * 16); }
 setScroll(r, log) {
 const m = this.metrics(r);
-r.el.scrollTop = m.scaled ? fwdScroll(log, m.maxLog, m.maxPhys) : clamp(log, 0, r.lw ? m.maxLog : Infinity) / 16;
+r.el.scrollTop = m.scaled ? fwdScroll(log, m.maxLog, m.maxPhys) : cl(log, 0, r.lw ? m.maxLog : Infinity) / 16;
 r.list.exp = { gen: r.list.gen, top: r.el.scrollTop, until: this.cb.now() + 100 };
 this.place(r);
 }
