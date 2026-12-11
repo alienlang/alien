@@ -550,9 +550,13 @@
                               (xac-err (cat "xao linker produced no output: " bin-path)))))
                          (t
                           (let* ((gcsz-s (get opts "gc-size"))
-                                 (pr (if (and (xac-elf-exe-target-p opts) (xac-pos-uint-str gcsz-s))
-                                       (xac-patch-elf-gc-size bin-path gcsz-s)
-                                       (cons t ""))))
+                                 (gcmh-s (get opts "gc-max-heap"))
+                                 (pr0 (if (and (xac-elf-exe-target-p opts) (xac-pos-uint-str gcsz-s))
+                                        (xac-patch-elf-gc-size bin-path gcsz-s)
+                                        (cons t "")))
+                                 (pr (if (and (car pr0) (xac-elf-exe-target-p opts) (xac-pos-uint-str gcmh-s))
+                                       (xac-patch-elf-max-heap bin-path gcmh-s)
+                                       pr0)))
                             (if (null (car pr))
                               (xac-err-opts opts "compile" (cdr pr) 1 t0)
                               (progn
@@ -1017,6 +1021,99 @@
           (at tr 1)
           (cons nil (cat "failed applying --gc-size to ELF64 output: " (str (at tr 1)))))))))
 
+;; Clamp and align compile-time `--gc-max-heap` into `[65536, 4294967296]` and return 4 KiB units `16..1048576`.
+(def- xac-clamp-elf-max-heap-4k ((raw str) (is-a64 bool)) -> i64
+  (let* ((v0 (xac-parse-uint raw))
+         (v1 (cond ((null v0) 65536) ((< v0 65536) 65536) ((> v0 4294967296) 4294967296) (t v0)))
+         (v2 (if is-a64 (fxand (fx+ v1 16383) -16384) (fxand (fx+ v1 4095) -4096)))
+         (v3 (if (fx> v2 4294967296) 4294967296 v2)))
+    (fxshr v3 12)))
+
+;; Scan ELF64 program headers for the first executable PT_LOAD segment `(p_offset . p_filesz)`, or nil.
+(def- xac-elf-find-rx-span ((ph str) (idx i64) (phnum i64) (phent i64)) -> any
+  (if (fx>= idx phnum)
+    nil
+    (let* ((off (fx* idx phent))
+           (ptype (xac-elf-u32 ph off))
+           (pflags (xac-elf-u32 ph (fx+ off 4))))
+      (if (and (fx= ptype 1) (not (fx= (fxand pflags 1) 0)))
+        (cons (xac-elf-u64-lo ph (fx+ off 8)) (xac-elf-u64-lo ph (fx+ off 32)))
+        (xac-elf-find-rx-span ph (fx+ idx 1) phnum phent)))))
+
+;; Find a unique paired `rt_w1s_baked_max_heap` constant pair (`n1` followed by `n2` within `[min-gap, max-gap]`) in `seg`.
+;; Returns offset (>= 0), -1 if dead-stripped (zero matches), or -2 if ambiguous (multiple matches).
+(def- xac-elf-find-mh-loop ((seg str) (n1 str) (n2 str) (min-gap i64) (max-gap i64) (align4 bool) (pos i64) (found i64)) -> i64
+  (let ((p (string-find seg n1 pos)))
+    (if (fx< p 0)
+      found
+      (let* ((hi (fx+ p max-gap))
+             (hi-c (if (fx> hi (len seg)) (len seg) hi))
+             (lo (fx+ p min-gap))
+             (ok (and (or (not align4) (fx= (fxand p 3) 0))
+                      (fx< lo hi-c)
+                      (fx>= (string-find seg n2 lo) lo)
+                      (fx<= (string-find seg n2 lo) (fx- hi-c (len n2))))))
+        (cond
+          ((and ok (fx>= found 0)) -2)
+          (ok (xac-elf-find-mh-loop seg n1 n2 min-gap max-gap align4 (fx+ p 1) p))
+          (t (xac-elf-find-mh-loop seg n1 n2 min-gap max-gap align4 (fx+ p 1) found)))))))
+
+;; Patch an open ELF64 executable fd in place with compile-time `--gc-max-heap` in `rt_w1s_baked_max_heap`.
+(def- xac-patch-elf-max-heap-fd ((fd i64) (gcmh-s str)) -> (xac-Result str) !fs
+  (let ((hdr (fd-pread fd 64 0)))
+    (if (or (fx< (len hdr) 64)
+            (not (fx= (at hdr 0) 127)) (not (fx= (at hdr 1) 69))
+            (not (fx= (at hdr 2) 76)) (not (fx= (at hdr 3) 70)) (not (fx= (at hdr 4) 2)))
+      (cons nil "cannot apply --gc-max-heap: output is not an ELF64 executable")
+      (let* ((mach (xac-elf-u16 hdr 18))
+             (is-a64 (fx= mach 183))
+             (phoff (xac-elf-u64-lo hdr 32))
+             (phent (xac-elf-u16 hdr 54))
+             (phnum (xac-elf-u16 hdr 56)))
+        (if (or (and (not (fx= mach 62)) (not is-a64)) (fx< phent 56) (fx<= phnum 0) (fx> phnum 64))
+          (cons nil "cannot apply --gc-max-heap: unsupported ELF64 header layout")
+          (let* ((ph (fd-pread fd (fx* phent phnum) phoff))
+                 (rx (if (fx< (len ph) (fx* phent phnum)) nil (xac-elf-find-rx-span ph 0 phnum phent))))
+            (if (null rx)
+              (cons nil "cannot apply --gc-max-heap: missing executable PT_LOAD segment")
+              (let* ((rx-off (car rx))
+                     (rx-sz (if (fx> (cdr rx) 134217728) 134217728 (cdr rx)))
+                     (seg (fd-pread fd rx-sz rx-off))
+                     (raw4k (xac-clamp-elf-max-heap-4k gcmh-s is-a64))
+                     (n1 (if is-a64
+                           (bytes-concat (list (bytes-u32 3531604000) (bytes-u32 4071271072)
+                                               (bytes-u32 4073302272) (bytes-u32 4074850912)))
+                           (bytes-concat (list (bytes-byte 72) (bytes-byte 184)
+                                               (bytes-u32 1431633921) (bytes-u32 173231432)))))
+                     (n2 (if is-a64
+                           (bytes-concat (list (bytes-u32 3531604032) (bytes-u32 4071271072)
+                                               (bytes-u32 4073302272) (bytes-u32 4074850912)))
+                           (bytes-concat (list (bytes-byte 72) (bytes-byte 184)
+                                               (bytes-u32 1431633922) (bytes-u32 173231432)))))
+                     (pos (xac-elf-find-mh-loop seg n1 n2 (if is-a64 16 10) (if is-a64 44 36) is-a64 0 -1)))
+                (cond
+                  ((fx= pos -1) (cons t ""))
+                  ((fx< pos 0) (cons nil "cannot apply --gc-max-heap: ambiguous rt_w1s_baked_max_heap site"))
+                  (is-a64
+                   (let* ((i0 (fxor 3531603968 (fxshl (fxand raw4k 65535) 5)))
+                          (i1 (fxor 4070572032 (fxshl (fxand (fxshr raw4k 16) 65535) 5)))
+                          (w (fd-pwrite fd (bytes-concat (list (bytes-u32 i0) (bytes-u32 i1))) (fx+ rx-off pos))))
+                     (if (fx= w 8) (cons t "") (cons nil "cannot apply --gc-max-heap: failed patching AArch64 cap"))))
+                  (t
+                   (let ((w (fd-pwrite fd (bytes-u32 raw4k) (fx+ rx-off (fx+ pos 2)))))
+                     (if (fx= w 4) (cons t "") (cons nil "cannot apply --gc-max-heap: failed patching x86-64 cap")))))))))))))
+
+;; Propagate compile-time `--gc-max-heap` into a staged ELF64 executable without altering file permissions.
+(def xac-patch-elf-max-heap ((bin-path str) (gcmh-s str)) -> (xac-Result str) (!fs !try)
+  (let ((fd (fd-open bin-path 66 0)))
+    (if (fx< fd 0)
+      (cons nil (cat "cannot open staged ELF for --gc-max-heap propagation: " bin-path))
+      (let* ((tr (xa-try (lambda () -> (xac-Result str) (xac-patch-elf-max-heap-fd fd gcmh-s))))
+             (_cl (fd-close fd)))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (cons nil (cat "failed applying --gc-max-heap to ELF64 output: " (str (at tr 1)))))))))
+
 ;; Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 (def xac-build-elf-as ((opts xac-Opts) (compiler str) (bin-path str) (bname str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
   (let* ((ex (xac-run-elf-compile (if (get opts "debug-info") (put opts "debug-spec" (xac-debug-spec opts compiler)) opts)
@@ -1038,7 +1135,9 @@
               (xac-forward-io out err)
               (xac-err "compiler produced no output")))
           (let* ((gcsz-s (get opts "gc-size"))
-                 (pr (if (xac-pos-uint-str gcsz-s) (xac-patch-elf-gc-size bin-path gcsz-s) (cons t ""))))
+                 (gcmh-s (get opts "gc-max-heap"))
+                 (pr0 (if (xac-pos-uint-str gcsz-s) (xac-patch-elf-gc-size bin-path gcsz-s) (cons t "")))
+                 (pr (if (and (car pr0) (xac-pos-uint-str gcmh-s)) (xac-patch-elf-max-heap bin-path gcmh-s) pr0)))
             (if (null (car pr))
               (xac-err-opts opts "compile" (cdr pr) 1 t0)
               (xac-finish-build-sized opts bin-path bname err t0 emit-ok (nth 0 st)))))))))
@@ -1048,7 +1147,7 @@
   (xac-build-elf-as opts compiler bin-path "x86-64" t0 emit-ok))
 
 ;; Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-;; (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
+;; (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size`, `--gc-max-heap`, or profiling).
 (def xac-fast-eligible-p ((opts xac-Opts)) -> bool
   (and (not (null (get opts "fast")))
        (not (xac-non-x64-target-p opts))
@@ -1057,6 +1156,7 @@
        (null (get opts "emit-air-l"))
        (null (get opts "xao-cache"))
        (null (get opts "gc-size"))
+       (null (get opts "gc-max-heap"))
        (null (get opts "verify-ir"))
        ;; The daemon protocol has no FP-contraction slot; use the cold path for this mode.
        (not (equal (get opts "fp-contract") "fast"))

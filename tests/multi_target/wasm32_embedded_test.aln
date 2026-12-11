@@ -1079,6 +1079,133 @@
                 (run-live-check "bun" "grow-guard" (list gjs gwasm) "grow-guard=ok"))))
     (+ n1 n2 n3)))
 
+;; Embedded C1 Wasm32 checks: pure zero-GC `--lib` shaking (<= 3.3 KiB gz9, zero nursery growth, hostile 61-bit
+;; overflow parity), fail-closed BigInt marshaling for unguarded `i64` exports, and map-free `equal`/`vec-ref` diet.
+(def- run-c1-wasm-checks ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((psrc (cat dir "/c1_pure.aln")) (pwasm (cat dir "/c1_pure.wasm")) (pjs (cat dir "/c1_pure.mjs"))
+         (usrc (cat dir "/c1_untyped.aln")) (uwasm (cat dir "/c1_untyped.wasm")) (ujs (cat dir "/c1_untyped.mjs"))
+         (msrc (cat dir "/c1_nomap.aln")) (mwasm (cat dir "/c1_nomap.wasm")) (mjs (cat dir "/c1_nomap.mjs"))
+         (_w0 (write-file psrc
+                (cat "(def add-i64 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+                     "(def add-i32 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+                     "(def is-pos ((x i64)) -> bool (fx> x 0))\n"
+                     "(export-c \"add_i64\" add-i64 ((a i64) (b i64)) -> i64)\n"
+                     "(export-c \"add_i32\" add-i32 ((a i32) (b i32)) -> i32)\n"
+                     "(export-c \"is_pos\" is-pos ((x u32)) -> bool)\n")))
+         (_w1 (write-file usrc
+                (cat "(def id-raw (x) x)\n"
+                     "(export-c \"id_raw\" id-raw ((x i64)) -> i64)\n")))
+         (_w2 (write-file msrc
+                (cat "(def check-eq () -> i64\n"
+                     "  (let ((v (vec 10 20 30)))\n"
+                     "    (if (and (equal \"abc\" \"abc\") (not (equal \"abc\" \"abd\")) (equal '(1 2) '(1 2)))\n"
+                     "      (vec-ref v 1) 0)))\n"
+                     "(export-c \"check_eq\" check-eq () -> i64)\n")))
+         (_b0 (emb-run "build c1 pure nogc lib"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir"
+                      "--file" psrc "--out-obj" pwasm)))
+         (_b1 (emb-run "build c1 untyped i64 lib"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir"
+                      "--file" usrc "--out-obj" uwasm)))
+         (_b2 (emb-run "build c1 map-free equal lib"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-no-eh" "--wasm-no-simd"
+                      "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1" "--file" msrc "--out-obj" mwasm)))
+         (gz-p (gz-size pwasm))
+         (n0 (if (and (fx>= gz-p 0) (fx> gz-p 3379))
+               (error (cat "c1_pure.wasm gz9=" (str gz-p) " exceeds 3379 B"))
+               (progn (print (cat "[PASS] c1 zero-GC pure --lib size: raw=" (str (len (read-file pwasm)))
+                                  " B gz9=" (if (fx>= gz-p 0) (str gz-p) "SKIP"))) 1)))
+         (_j0 (write-file pjs
+                (cat "import fs from 'node:fs';\n"
+                     "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+                     "const e = instance.exports;\n"
+                     "const p0 = e.memory.buffer.byteLength / 65536;\n"
+                     "if (e.alien_lib_init() !== 0) throw new Error('init');\n"
+                     "const p1 = e.memory.buffer.byteLength / 65536;\n"
+                     "if (p1 !== p0) throw new Error('nursery grew: ' + p0 + ' -> ' + p1);\n"
+                     "if (e.add_i64(19n, 23n) !== 42n || e.add_i32(-7, 12) !== 5 || e.is_pos(1) !== 1 || e.is_pos(0) !== 0)\n"
+                     "  throw new Error('bad scalar');\n"
+                     "let t1 = false, t2 = false;\n"
+                     "try { e.add_i64(1n << 61n, 0n); } catch (_) { t1 = true; }\n"
+                     "const m = new Uint8Array(e.memory.buffer); let em = '';\n"
+                     "for (let q = e.alien_last_error(); q && m[q]; ++q) em += String.fromCharCode(m[q]);\n"
+                     "try { e.add_i64(-(1n << 61n), 0n); } catch (_) { t2 = true; }\n"
+                     "if (!t1 || !t2 || !em.includes('61-bit i64 range') || e.add_i64(10n, 32n) !== 42n)\n"
+                     "  throw new Error('bad ovf/recovery: ' + JSON.stringify({t1, t2, em}));\n"
+                     "console.log('c1-pure=ok');\n")))
+         (_j1 (write-file ujs
+                (cat "import fs from 'node:fs';\n"
+                     "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+                     "const e = instance.exports; e.alien_lib_init();\n"
+                     "const vals = [0n, 42n, 1n << 61n, -(1n << 61n), (1n << 63n) - 1n, -(1n << 63n)];\n"
+                     "for (const v of vals) if (e.id_raw(v) !== v) throw new Error('id_raw mismatch ' + v);\n"
+                     "console.log('c1-untyped=ok');\n")))
+         (_j2 (write-file mjs
+                (cat "import fs from 'node:fs';\n"
+                     "const b = fs.readFileSync(process.argv[2]);\n"
+                     "const txt = b.toString('latin1');\n"
+                     "for (const bad of ['rt_w1d_hash_d', 'rt_w1d_hnode_eq_coll', 'rt_alloc_big', 'rt_w1n_fmt_big'])\n"
+                     "  if (txt.includes(bad)) throw new Error('dead runtime retained: ' + bad);\n"
+                     "const {instance} = await WebAssembly.instantiate(b, {});\n"
+                     "const e = instance.exports; e.alien_lib_init();\n"
+                     "if (e.check_eq() !== 20n) throw new Error('check_eq failed');\n"
+                     "console.log('c1-nomap=ok');\n")))
+         (n1 (+ (run-live-check "node" "c1-pure" (list pjs pwasm) "c1-pure=ok")
+                (run-live-check "bun" "c1-pure" (list pjs pwasm) "c1-pure=ok")))
+         (n2 (+ (run-live-check "node" "c1-untyped" (list ujs uwasm) "c1-untyped=ok")
+                (run-live-check "bun" "c1-untyped" (list ujs uwasm) "c1-untyped=ok")))
+         (n3 (+ (run-live-check "node" "c1-nomap" (list mjs mwasm) "c1-nomap=ok")
+                (run-live-check "bun" "c1-nomap" (list mjs mwasm) "c1-nomap=ok"))))
+    (+ n0 n1 n2 n3)))
+
+;; Embedded C1 native hard old-gen heap cap checks: `--gc-max-heap` baked ELF64 (x86-64 live + AArch64 cross-build),
+;; `ALIEN_MAX_HEAP` runtime override (cap + `=0` unlimited), recoverable `xa-try` OOM, and CLI rejections.
+(def- run-c1-max-heap-checks ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((src (cat dir "/c1_mh.aln"))
+         (bin-cap (cat dir "/c1_mh_cap"))
+         (bin-unc (cat dir "/c1_mh_unc"))
+         (bin-a64 (cat dir "/c1_mh_a64"))
+         (_w (write-file src
+               (cat "(def- mk ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk (fx- n 1) (cons n acc))))\n"
+                    "(def- churn ((r i64) (acc i64)) -> i64\n"
+                    "  (if (fx<= r 0) acc (churn (fx- r 1) (fx+ acc (car (mk 3000 nil))))))\n"
+                    "(def xa-cli-main () -> i64 (!io !try)\n"
+                    "  (let* ((c1 (churn 200 0))\n"
+                    "         (rg (xa-try (lambda () (u8-vec-len (u8-vec-make 524288 1)))))\n"
+                    "         (rl (xa-try (lambda () (car (mk 30000 nil)))))\n"
+                    "         (c2 (churn 30 0))\n"
+                    "         (vo (u8-vec-len (u8-vec-make 65536 1))))\n"
+                    "    (print (cat \"c1=\" (str c1) \" g=\" (str (at rg 0)) \" l=\" (str (at rl 0))\n"
+                    "                \" c2=\" (str c2) \" ok=\" (str vo))) 0))\n")))
+         (_b0 (emb-run "build c1 --gc-max-heap 262144 x64"
+                (list "./build/alien" "-O2" "--gc-max-heap" "262144" "--file" src "--out-elf" bin-cap)))
+         (_b1 (emb-run "build c1 uncapped x64"
+                (list "./build/alien" "-O2" "--file" src "--out-elf" bin-unc)))
+         (_b2 (emb-run "build c1 --gc-max-heap 262144 aarch64"
+                (list "./build/alien" "--target" "aarch64-linux" "-O2" "--gc-max-heap" "262144"
+                      "--file" src "--out-elf" bin-a64)))
+         (o-cap (trim-ws (emb-run "run baked --gc-max-heap 262144" (list bin-cap))))
+         (o-ovr (trim-ws (emb-run "run baked overridden by ALIEN_MAX_HEAP=0"
+                           (list "sh" "-c" (cat "ALIEN_MAX_HEAP=0 \"" bin-cap "\"")))))
+         (o-env (trim-ws (emb-run "run uncapped with ALIEN_MAX_HEAP=262144"
+                           (list "sh" "-c" (cat "ALIEN_MAX_HEAP=262144 \"" bin-unc "\"")))))
+         (o-unc (trim-ws (emb-run "run uncapped default" (list bin-unc))))
+         (w-cap "c1=200 g=err l=err c2=30 ok=65536")
+         (w-unc "c1=200 g=ok l=ok c2=30 ok=65536")
+         (n1 (if (and (equal o-cap w-cap) (equal o-ovr w-unc) (equal o-env w-cap) (equal o-unc w-unc)
+                      (fx> (len (read-file bin-a64)) 1024))
+               (progn (print "[PASS] c1 --gc-max-heap / ALIEN_MAX_HEAP (baked x64, env override, uncapped, aarch64 patch)") 1)
+               (error (cat "c1 max-heap mismatch: cap=" o-cap " ovr=" o-ovr " env=" o-env " unc=" o-unc))))
+         (n2 (emb-reject "--gc-max-heap 0 rejected" "invalid --gc-max-heap"
+               (list "./build/alien" "--gc-max-heap" "0" "--file" src "--out-elf" (cat dir "/bad_mh0"))))
+         (n3 (emb-reject "--gc-max-heap rejected on wasm32" "use --wasm-max-pages"
+               (list "./build/alien" "--target" "wasm32-web" "--gc-max-heap" "262144"
+                     "--file" src "--out-obj" (cat dir "/bad_mh.wasm"))))
+         (n4 (emb-reject "--gc-max-heap rejected with --out-obj" "applies to native ELF"
+               (list "./build/alien" "--target" "x86-64-linux" "--lib" "--gc-max-heap" "262144"
+                     "--file" src "--out-obj" (cat dir "/bad_mh.o")))))
+    (+ n1 n2 n3 n4)))
+
 ;; Build all fixtures in a private scratch directory and run every check.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io)
   (let* ((_tools (if (and (sh/file-p "./build/alien-compiler") (sh/file-p "./build/alien")) nil
@@ -1094,7 +1221,9 @@
          (tc1 (run-tc1 dir))
          (h1m2 (run-h1-and-m2 src dir))
          (r1 (run-r1-regressions dir))
-         (hc (run-wasm-hardening-checks dir)))
+         (hc (run-wasm-hardening-checks dir))
+         (c1w (run-c1-wasm-checks dir))
+         (c1m (run-c1-max-heap-checks dir)))
     (sh/rm-rf dir)
-    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1 h1m2 r1 hc)) " FAIL=0"))
+    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1 h1m2 r1 hc c1w c1m)) " FAIL=0"))
     0))
