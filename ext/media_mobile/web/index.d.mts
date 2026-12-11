@@ -64,6 +64,11 @@ export interface MediaMeta {
   icc: Uint8Array | null;
   exif: Uint8Array | null;
   xmp: Uint8Array | null;
+  readonly hasIcc: boolean;
+  readonly hasExif: boolean;
+  readonly hasXmp: boolean;
+  readonly totalBytes: number;
+  readonly xmpText: string | null;
 }
 
 export interface WasmOptions {
