@@ -29,6 +29,7 @@
   (import db.types :as dbt)
   (import db.vector :as dv)
   (import db_mobile.codec :as cd)
+  (import db_mobile.search_util :as su)
   (import db_mobile.vector :as vc)
 
   ;; Persistent HNSW snapshot magic bytes (`ADMH` v1, distinct from legacy row-vector `ADMV` v1).
@@ -186,9 +187,6 @@
       ((not (fx= (char-code-at raw off) 0)) nil)
       (t (zeros-p raw (fx+ off 1) end))))
 
-  ;; True iff x is a finite f64.
-  (def- f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
-
   ;; Absolute value of f64 x.
   (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
@@ -199,7 +197,7 @@
   (def- cosine-unit-p ((dim i64) (n2 f64)) -> bool
     (if (fx= dim 1)
       (f64= n2 1.0)
-      (and (f64-finite-p n2) (not (f64< n2 0.999999)) (not (f64> n2 1.000001)))))
+      (and (dbt/db-f64-finite-p n2) (not (f64< n2 0.999999)) (not (f64> n2 1.000001)))))
 
   ;; Copy `dim` lanes from HNSW slab at `base` into fresh f32-vec (tail-rec).
   (def- copy-slab-vec ((slab f32-vec) (base i64) (i i64) (dim i64) (out !f32-vec)) -> f32-vec
@@ -519,33 +517,6 @@
       ((fx> (vc/vechit-pk a) (vc/vechit-pk b)) 1)
       (t 0)))
 
-  ;; Prepend rev in reverse onto tail for VecHit lists (tail-rec).
-  (def- rev-app-hits ((rev (list vc/VecHit)) (tail (list vc/VecHit))) -> (list vc/VecHit)
-    (if (null rev) tail (rev-app-hits (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two sorted VecHit runs (tail-rec).
-  (def- merge-hits ((a (list vc/VecHit)) (b (list vc/VecHit)) (acc (list vc/VecHit))) -> (list vc/VecHit)
-    (cond
-      ((null a) (rev-app-hits acc b))
-      ((null b) (rev-app-hits acc a))
-      ((fx<= (cmp-hit (car a) (car b)) 0) (merge-hits (cdr a) b (cons (car a) acc)))
-      (t (merge-hits a (cdr b) (cons (car b) acc)))))
-
-  ;; Wrap each VecHit into a singleton sorted run (tail-rec).
-  (def- hits-to-runs ((xs (list vc/VecHit)) (acc (list (list vc/VecHit)))) -> (list (list vc/VecHit))
-    (if (null xs) (reverse acc) (hits-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merge adjacent pairs of VecHit runs (tail-rec).
-  (def- hits-merge-pairs ((runs (list (list vc/VecHit))) (acc (list (list vc/VecHit)))) -> (list (list vc/VecHit))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (hits-merge-pairs (cdr (cdr runs)) (cons (merge-hits (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Bottom-up O(n log n) merge sort for VecHits (tail-rec).
-  (def- sort-hits-runs ((runs (list (list vc/VecHit)))) -> (list vc/VecHit)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-hits-runs (hits-merge-pairs runs nil)))))
-
   ;; Take leading k VecHits (tail-rec).
   (def- take-hits ((xs (list vc/VecHit)) (k i64) (acc (list vc/VecHit))) -> (list vc/VecHit)
     (if (or (null xs) (fx<= k 0)) (reverse acc) (take-hits (cdr xs) (fx- k 1) (cons (car xs) acc))))
@@ -627,43 +598,19 @@
                 (h1 (query-base idx qv k ef-search exact allowed))
                 (h2 (scan-delta d 0 (admvdelta-next-slot d) (admvindex-metric idx)
                                 (admvindex-dim idx) qv allowed h1)))
-           (res/Ok (take-hits (sort-hits-runs (hits-to-runs h2 nil)) k nil)))))))
+           (res/Ok (take-hits (su/merge-sort-by h2 cmp-hit) k nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; `ADMV` v1 Binary Snapshot Encoder
   ;; ---------------------------------------------------------------------------
 
-  ;; Prepend rev in reverse onto tail for `(pk . ord)` lists (tail-rec).
-  (def- rev-app-po ((rev (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null rev) tail (rev-app-po (cdr rev) (cons (car rev) tail))))
+  ;; Compare two `(pk . ord)` pairs ascending by PK (-1, 0, +1).
+  (def- cmp-po ((a (pair i64 i64)) (b (pair i64 i64))) -> i64
+    (let ((pa (car a)) (pb (car b))) (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))
 
-  ;; Merge two ascending `(pk . ord)` runs (tail-rec).
-  (def- merge-po ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
-                  (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (cond
-      ((null a) (rev-app-po acc b))
-      ((null b) (rev-app-po acc a))
-      ((fx<= (car (car a)) (car (car b))) (merge-po (cdr a) b (cons (car a) acc)))
-      (t (merge-po a (cdr b) (cons (car b) acc)))))
-
-  ;; Build singleton `(pk . ord)` runs for ordinals `i..n-1` (tail-rec).
-  (def- pks-to-po-runs ((pks (vec i64)) (i i64) (n i64)
-                        (acc (list (list (pair i64 i64))))) -> (list (list (pair i64 i64)))
-    (if (fx>= i n)
-      (reverse acc)
-      (pks-to-po-runs pks (fx+ i 1) n (cons (list (cons (vec-ref pks i) i)) acc))))
-
-  ;; Merge adjacent pairs of `(pk . ord)` runs (tail-rec).
-  (def- merge-po-pairs ((runs (list (list (pair i64 i64))))
-                        (acc (list (list (pair i64 i64))))) -> (list (list (pair i64 i64)))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-po-pairs (cdr (cdr runs)) (cons (merge-po (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Sort `(pk . ord)` pairs ascending by PK in O(n log n) (tail-rec).
-  (def- sort-po-runs ((runs (list (list (pair i64 i64))))) -> (list (pair i64 i64))
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-po-runs (merge-po-pairs runs nil)))))
+  ;; Build `(pk . ord)` list for ordinals `i..n-1` (tail-rec).
+  (def- pks-to-po ((pks (vec i64)) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i n) (reverse acc) (pks-to-po pks (fx+ i 1) n (cons (cons (vec-ref pks i) i) acc))))
 
   ;; Push contiguous f32 vector rows `u..n-1` directly from HNSW slab via memcpy (tail-rec).
   (def- push-vecs-f32! ((slab f32-vec) (u i64) (n i64) (dim i64) (rw i64) (sb !strbuf)) -> !strbuf
@@ -807,7 +754,7 @@
            (toff (align8 (fx+ poff pbytes)))
            (tbytes (fxshr (fx+ n 7) 3))
            (body-len (fx+ toff tbytes))
-           (sorted-po (sort-po-runs (pks-to-po-runs (admvindex-pks idx) 0 n nil)))
+           (sorted-po (su/merge-sort-by (pks-to-po (admvindex-pks idx) 0 n nil) cmp-po))
            ((sb0 !strbuf) (push-admv-header! (strbuf-new (fx+ body-len 4))
                             (admvindex-tid idx) (admvindex-col-id idx) dim
                             (metric->code (admvindex-metric idx)) m ef ml ep n
@@ -967,7 +914,7 @@
     (if (fx>= i tot)
       t
       (let ((x (f64-vec-ref vraw i)))
-        (if (or (not (f64-finite-p x)) (neg-zero-p x) (f64> (f64-abs x) (vc/VEC-MAX-LANE-MAG)))
+        (if (or (not (dbt/db-f64-finite-p x)) (neg-zero-p x) (f64> (f64-abs x) (vc/VEC-MAX-LANE-MAG)))
           nil
           (check-f64-valid-all vraw (fx+ i 1) tot)))))
 

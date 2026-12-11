@@ -334,6 +334,30 @@
            (dgram-off (align-rem-up (fx+ ndp-off ndp-min) div rem)))
       (fx+ dgram-off mtu)))
 
+  ;; Fast zero-alloc boolean mirror of wwan-validate-ntb-params for hot-path checks.
+  (def- ntb-params-valid-p ((p NtbParams)) -> bool
+    (let ((mode (ntbparams-ntb-mode p))
+          (max-in (ntbparams-max-ntb-in p))
+          (max-out (ntbparams-max-ntb-out p))
+          (in-al (ntbparams-ndp-in-align p))
+          (in-div (ntbparams-ndp-in-div p))
+          (in-rem (ntbparams-ndp-in-rem p))
+          (out-al (ntbparams-ndp-out-align p))
+          (out-div (ntbparams-ndp-out-div p))
+          (out-rem (ntbparams-ndp-out-rem p))
+          (mtu (ntbparams-mtu p)))
+      (and (or (fx= mode (NTB-MODE-16)) (fx= mode (NTB-MODE-32)))
+           (fx>= mtu 1280) (fx<= mtu (WWAN-MAX-MTU))
+           (fx>= max-in 1) (fx<= max-in (NTB-MAX-SIZE))
+           (fx>= max-out 1) (fx<= max-out (NTB-MAX-SIZE))
+           (fx>= (ntbparams-out-max-datagrams p) 1)
+           (pow2-1-64-p in-al) (pow2-1-64-p in-div)
+           (pow2-1-64-p out-al) (pow2-1-64-p out-div)
+           (fx>= in-rem 0) (fx< in-rem in-div)
+           (fx>= out-rem 0) (fx< out-rem out-div)
+           (fx<= (min-single-mtu-ntb-size mode in-al in-div in-rem mtu) max-in)
+           (fx<= (min-single-mtu-ntb-size mode out-al out-div out-rem mtu) max-out))))
+
   ;; Validate all directional GET_NTB_PARAMETERS fields and single-MTU fit on both IN and OUT paths.
   (def wwan-validate-ntb-params ((p NtbParams)) -> (res/Result NtbParams str)
     (let ((mode (ntbparams-ntb-mode p))
@@ -546,22 +570,21 @@
   ;; Validate datagrams and frame/split them into one or more NTB16 or NTB32 blobs obeying outbound params.
   (def wwan-ntb-frame-batch ((p NtbParams) (session-id i64) (datagrams (list str))
                              (allowed-families i64)) -> (res/Result (list str) str)
-    (let ((vp (wwan-validate-ntb-params p)))
-      (cond
-        ((res/err-p vp) (res/Err (res/err-err vp)))
-        ((or (fx< session-id 0) (fx> session-id 255))
-         (res/Err "ERR_ARG: MBIM session-id must be 0..255"))
-        ((not (or (fx= allowed-families 4) (fx= allowed-families 6) (fx= allowed-families 10)))
-         (res/Err "ERR_ARG: allowed-families must be 4, 6, or 10"))
-        ((null datagrams) (res/Ok nil))
-        (t
-         (let ((vd (validate-tx-dgrams datagrams (ntbparams-mtu p) allowed-families)))
-           (if (res/err-p vd)
-             (res/Err (res/err-err vd))
-             (let ((max-dg (if (fx< (ntbparams-out-max-datagrams p) (NTB-MAX-DATAGRAMS))
-                             (ntbparams-out-max-datagrams p)
-                             (NTB-MAX-DATAGRAMS))))
-               (frame-batches-loop p session-id datagrams max-dg 0 nil))))))))
+    (cond
+      ((not (ntb-params-valid-p p)) (res/Err (res/err-err (wwan-validate-ntb-params p))))
+      ((or (fx< session-id 0) (fx> session-id 255))
+       (res/Err "ERR_ARG: MBIM session-id must be 0..255"))
+      ((not (or (fx= allowed-families 4) (fx= allowed-families 6) (fx= allowed-families 10)))
+       (res/Err "ERR_ARG: allowed-families must be 4, 6, or 10"))
+      ((null datagrams) (res/Ok nil))
+      (t
+       (let ((vd (validate-tx-dgrams datagrams (ntbparams-mtu p) allowed-families)))
+         (if (res/err-p vd)
+           (res/Err (res/err-err vd))
+           (let ((max-dg (if (fx< (ntbparams-out-max-datagrams p) (NTB-MAX-DATAGRAMS))
+                           (ntbparams-out-max-datagrams p)
+                           (NTB-MAX-DATAGRAMS))))
+             (frame-batches-loop p session-id datagrams max-dg 0 nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Inbound NTB16/NTB32 Deframer
@@ -576,57 +599,56 @@
           t
           (region-overlaps-p start end (cdr regions))))))
 
-  ;; Accumulator state threaded through NDP chain and datagram entry parsing.
-  (struct NtbDeframeAcc
-    (regions (list (pair i64 i64))) (dgrams (list str)) (dgram-count i64))
-
-  ;; Parse datagram entries within a single validated NDP until its (0, 0) terminator.
-  (def- deframe-ndp-entries ((p NtbParams) (ntb str) (block-len i64) (hdr-len i64)
-                             (allowed-families i64) (pos i64) (ndp-end i64)
-                             (acc NtbDeframeAcc)) -> (res/Result NtbDeframeAcc str)
-    (let* ((is16 (fx= (ntbparams-ntb-mode p) (NTB-MODE-16)))
-           (stride (if is16 4 8)))
-      (if (fx> (fx+ pos stride) ndp-end)
-        (res/Err "ERR_NET_PROTO: NDP missing (0, 0) datagram terminator")
-        (let ((off (if is16 (read-u16-le ntb pos) (read-u32-le ntb pos)))
-              (dlen (if is16 (read-u16-le ntb (fx+ pos 2)) (read-u32-le ntb (fx+ pos 4)))))
-          (cond
-            ((and (fx= off 0) (fx= dlen 0)) (res/Ok acc))
-            ((or (fx= off 0) (fx= dlen 0))
-             (res/Err "ERR_NET_PROTO: malformed half-zero NTB datagram entry"))
-            ((fx>= (ntbdeframeacc-dgram-count acc) (NTB-MAX-DATAGRAMS))
-             (res/Err "ERR_LIMIT: inbound NTB exceeds max 32 datagrams"))
-            ((or (fx< dlen 1) (fx> dlen (ntbparams-mtu p)))
-             (res/Err "ERR_SIZE: inbound NTB datagram length outside 1..mtu"))
-            ((or (fx< off hdr-len) (fx> (fx+ off dlen) block-len))
-             (res/Err "ERR_SIZE: inbound NTB datagram outside declared block-len"))
-            ((not (fx= (fxand off (fx- (ntbparams-ndp-in-div p) 1)) (ntbparams-ndp-in-rem p)))
-             (res/Err "ERR_NET_PROTO: inbound NTB datagram offset violates divisor/remainder"))
-            ((region-overlaps-p off (fx+ off dlen) (ntbdeframeacc-regions acc))
-             (res/Err "ERR_CORRUPT: inbound NTB datagram overlaps header, NDP, or prior datagram"))
-            (t
-             (let* ((dgram (sub ntb off (fx+ off dlen)))
-                    (ver (fxshr (byte dgram 0) 4)))
-               (if (not (wwan-family-permitted-p allowed-families ver))
-                 (res/Err "ERR_RIGHTS: inbound NTB datagram IP version not permitted")
-                 (let ((next-acc (make-ntbdeframeacc
-                                   (cons (cons off (fx+ off dlen)) (ntbdeframeacc-regions acc))
-                                   (cons dgram (ntbdeframeacc-dgrams acc))
-                                   (fx+ (ntbdeframeacc-dgram-count acc) 1))))
-                   (deframe-ndp-entries p ntb block-len hdr-len allowed-families
-                                        (fx+ pos stride) ndp-end next-acc))))))))))
+  ;; Parse datagram entries within a single validated NDP until its (0, 0) terminator, then continue chain.
+  (def- deframe-ndp-entries ((p NtbParams) (session-id i64) (ntb str) (block-len i64) (hdr-len i64)
+                             (allowed-families i64) (is16 bool) (stride i64) (pos i64) (ndp-end i64)
+                             (next-ndp i64) (next-ndp-cnt i64)
+                             (regions (list (pair i64 i64))) (dgrams (list str)) (dgram-count i64))
+      -> (res/Result (list str) str)
+    (if (fx> (fx+ pos stride) ndp-end)
+      (res/Err "ERR_NET_PROTO: NDP missing (0, 0) datagram terminator")
+      (let ((off (if is16 (read-u16-le ntb pos) (read-u32-le ntb pos)))
+            (dlen (if is16 (read-u16-le ntb (fx+ pos 2)) (read-u32-le ntb (fx+ pos 4)))))
+        (cond
+          ((and (fx= off 0) (fx= dlen 0))
+           (if (fx= next-ndp 0)
+             (res/Ok (reverse dgrams))
+             (deframe-ndp-chain p session-id ntb block-len hdr-len allowed-families
+                                next-ndp next-ndp-cnt regions dgrams dgram-count)))
+          ((or (fx= off 0) (fx= dlen 0))
+           (res/Err "ERR_NET_PROTO: malformed half-zero NTB datagram entry"))
+          ((fx>= dgram-count (NTB-MAX-DATAGRAMS))
+           (res/Err "ERR_LIMIT: inbound NTB exceeds max 32 datagrams"))
+          ((or (fx< dlen 1) (fx> dlen (ntbparams-mtu p)))
+           (res/Err "ERR_SIZE: inbound NTB datagram length outside 1..mtu"))
+          ((or (fx< off hdr-len) (fx> (fx+ off dlen) block-len))
+           (res/Err "ERR_SIZE: inbound NTB datagram outside declared block-len"))
+          ((not (fx= (fxand off (fx- (ntbparams-ndp-in-div p) 1)) (ntbparams-ndp-in-rem p)))
+           (res/Err "ERR_NET_PROTO: inbound NTB datagram offset violates divisor/remainder"))
+          ((region-overlaps-p off (fx+ off dlen) regions)
+           (res/Err "ERR_CORRUPT: inbound NTB datagram overlaps header, NDP, or prior datagram"))
+          ((not (wwan-family-permitted-p allowed-families (fxshr (byte ntb off) 4)))
+           (res/Err "ERR_RIGHTS: inbound NTB datagram IP version not permitted"))
+          (t
+           (let ((end (fx+ off dlen)))
+             (deframe-ndp-entries p session-id ntb block-len hdr-len allowed-families
+                                  is16 stride (fx+ pos stride) ndp-end next-ndp next-ndp-cnt
+                                  (cons (cons off end) regions)
+                                  (cons (sub ntb off end) dgrams)
+                                  (fx+ dgram-count 1))))))))
 
   ;; Walk chained NDPs in an inbound NTB, enforcing count, alignment, signature, bounds, and non-overlap.
   (def- deframe-ndp-chain ((p NtbParams) (session-id i64) (ntb str) (block-len i64) (hdr-len i64)
                            (allowed-families i64) (ndp-idx i64) (ndp-cnt i64)
-                           (acc NtbDeframeAcc)) -> (res/Result (list str) str)
+                           (regions (list (pair i64 i64))) (dgrams (list str)) (dgram-count i64))
+      -> (res/Result (list str) str)
     (if (fx= ndp-idx 0)
-      (res/Ok (reverse (ntbdeframeacc-dgrams acc)))
-      (let* ((mode (ntbparams-ntb-mode p))
-             (is16 (fx= mode (NTB-MODE-16)))
+      (res/Ok (reverse dgrams))
+      (let* ((is16 (fx= (ntbparams-ntb-mode p) (NTB-MODE-16)))
              (min-ndp (if is16 16 32))
              (ndp-hdr (if is16 8 16))
-             (entry-mask (if is16 3 7)))
+             (entry-mask (if is16 3 7))
+             (expect-sig (fx+ (if is16 5460041 7565417) (fxshl session-id 24))))
         (cond
           ((fx>= ndp-cnt (NTB-MAX-NDPS))
            (res/Err "ERR_LIMIT: inbound NTB exceeds max 4 NDPs"))
@@ -634,7 +656,7 @@
            (res/Err "ERR_NET_PROTO: inbound NDP offset violates ndp-in-align"))
           ((or (fx< ndp-idx hdr-len) (fx> (fx+ ndp-idx min-ndp) block-len))
            (res/Err "ERR_SIZE: inbound NDP header outside declared block-len"))
-          ((not (equal (sub ntb ndp-idx (fx+ ndp-idx 4)) (ntb-ndp-sig mode session-id)))
+          ((not (fx= (read-u32-le ntb ndp-idx) expect-sig))
            (res/Err "ERR_NET_PROTO: inbound NDP signature or session-id mismatch"))
           (t
            (let ((ndp-len (read-u16-le ntb (fx+ ndp-idx 4)))
@@ -645,28 +667,21 @@
                     (not (fx= (fxand ndp-len entry-mask) 0))
                     (fx> (fx+ ndp-idx ndp-len) block-len))
                 (res/Err "ERR_SIZE: inbound NDP length invalid or exceeds block-len"))
-               ((region-overlaps-p ndp-idx (fx+ ndp-idx ndp-len) (ntbdeframeacc-regions acc))
+               ((region-overlaps-p ndp-idx (fx+ ndp-idx ndp-len) regions)
                 (res/Err "ERR_CORRUPT: inbound NDP overlaps NTH, prior NDP, or datagram"))
                (t
-                (let* ((acc1 (make-ntbdeframeacc
-                               (cons (cons ndp-idx (fx+ ndp-idx ndp-len))
-                                     (ntbdeframeacc-regions acc))
-                               (ntbdeframeacc-dgrams acc)
-                               (ntbdeframeacc-dgram-count acc)))
-                       (r (deframe-ndp-entries p ntb block-len hdr-len allowed-families
-                                               (fx+ ndp-idx ndp-hdr) (fx+ ndp-idx ndp-len) acc1)))
-                  (if (res/err-p r)
-                    (res/Err (res/err-err r))
-                    (deframe-ndp-chain p session-id ntb block-len hdr-len allowed-families
-                                       next-ndp (fx+ ndp-cnt 1) (res/ok-val r))))))))))))
+                (deframe-ndp-entries p session-id ntb block-len hdr-len allowed-families
+                                     is16 (if is16 4 8) (fx+ ndp-idx ndp-hdr) (fx+ ndp-idx ndp-len)
+                                     next-ndp (fx+ ndp-cnt 1)
+                                     (cons (cons ndp-idx (fx+ ndp-idx ndp-len)) regions)
+                                     dgrams dgram-count)))))))))
 
   ;; Deframe an inbound NTB16 or NTB32 blob under committed NtbParams, session-id, and allowed-families.
   (def wwan-ntb-deframe ((p NtbParams) (session-id i64) (ntb str)
                          (allowed-families i64)) -> (res/Result (list str) str)
-    (let ((vp (wwan-validate-ntb-params p))
-          (rx-len (len ntb)))
+    (let ((rx-len (len ntb)))
       (cond
-        ((res/err-p vp) (res/Err (res/err-err vp)))
+        ((not (ntb-params-valid-p p)) (res/Err (res/err-err (wwan-validate-ntb-params p))))
         ((or (fx< session-id 0) (fx> session-id 255))
          (res/Err "ERR_ARG: MBIM session-id must be 0..255"))
         ((not (or (fx= allowed-families 4) (fx= allowed-families 6) (fx= allowed-families 10)))
@@ -674,13 +689,12 @@
         ((or (fx> rx-len (ntbparams-max-ntb-in p)) (fx> rx-len (NTB-MAX-SIZE)))
          (res/Err "ERR_SIZE: inbound NTB exceeds max-ntb-in"))
         (t
-         (let* ((mode (ntbparams-ntb-mode p))
-                (is16 (fx= mode (NTB-MODE-16)))
+         (let* ((is16 (fx= (ntbparams-ntb-mode p) (NTB-MODE-16)))
                 (min-nth (if is16 12 16)))
            (cond
              ((fx< rx-len min-nth)
               (res/Err "ERR_SIZE: inbound NTB shorter than NTH header"))
-             ((not (equal (sub ntb 0 4) (if is16 "NCMH" "ncmh")))
+             ((not (fx= (read-u32-le ntb 0) (if is16 1213023054 1751999342)))
               (res/Err "ERR_NET_PROTO: inbound NTB signature does not match committed ntb-mode"))
              (t
               (let ((hdr-len (read-u16-le ntb 4))
@@ -694,9 +708,8 @@
                   ((fx= ndp-idx 0)
                    (res/Err "ERR_NET_PROTO: inbound NTB has zero initial NDP index"))
                   (t
-                   (let ((init-acc (make-ntbdeframeacc (list (cons 0 hdr-len)) nil 0)))
-                     (deframe-ndp-chain p session-id ntb block-len hdr-len
-                                        allowed-families ndp-idx 0 init-acc))))))))))))
+                   (deframe-ndp-chain p session-id ntb block-len hdr-len
+                                      allowed-families ndp-idx 0 (list (cons 0 hdr-len)) nil 0)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Untrusted Modem IP Validation, Roaming Gate & Atomic Quota Ledger

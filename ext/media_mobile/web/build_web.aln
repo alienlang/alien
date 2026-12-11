@@ -4,27 +4,37 @@
 
 (import sh :as sh)
 
-;; Builds one Wasm32 SDK module with stripped flags (1 MiB shadow stack for VP8 decode) and reports raw + gzip -9n bytes.
+;; Builds one Wasm32 SDK module with compact + stripped flags and reports raw + gzip -9n bytes.
 (def- build-one ((alien-bin str) (src str) (out-path str)) -> i64 (!exec !fs-ro !io)
   (let ((r (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--target" "wasm32-web" "--lib"
                               "--strict-types" "--strict-c-abi"
                               "--wasm-min-pages" "16" "--wasm-max-pages" "4096"
-                              "--wasm-strip"
+                              "--wasm-compact" "--wasm-strip"
                               "--file" src "--out-obj" out-path) "")))
     (if (not (= (at r 0) 0))
       (progn
         (print (cat "build_web: failed to build " out-path))
         (print (at r 2))
         1)
-      (let* ((raw-sz (sh/file-size out-path))
-             (gz-r (sh/exec-cmd (list "gzip" "-9nc" out-path) "")))
-        (if (or (< raw-sz 0) (not (= (at gz-r 0) 0)))
+      (let ((raw-sz (sh/file-size out-path)))
+        (if (< raw-sz 0)
           (progn
             (print (cat "build_web: failed to measure " out-path))
             1)
-          (progn
-            (print (cat "Built " out-path " (raw=" (str raw-sz) " B, gzip9=" (str (len (at gz-r 1))) " B)"))
-            0))))))
+          (let ((gz-bin (sh/which "gzip")))
+            (if (not gz-bin)
+              (progn
+                (print (cat "[SKIP] gzip measurement (" out-path "): gzip not found"))
+                (print (cat "Built " out-path " (raw=" (str raw-sz) " B)"))
+                0)
+              (let ((gz-r (sh/exec-cmd (list gz-bin "-9nc" out-path) "")))
+                (if (not (= (at gz-r 0) 0))
+                  (progn
+                    (print (cat "build_web: failed to gzip " out-path))
+                    1)
+                  (progn
+                    (print (cat "Built " out-path " (raw=" (str raw-sz) " B, gzip9=" (str (len (at gz-r 1))) " B)"))
+                    0))))))))))
 
 ;; Entrypoint: compiles alien_media_decode.wasm and alien_media_full.wasm into OUT_DIR.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)

@@ -7,30 +7,30 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Teal: Wasm32 gzip-9 · Amber: AArch64 gzip-9</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Lower is better (KiB, -O1 --wasm-strip)</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">local (no sync)</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">229.7</tspan> / <tspan font-weight="600" fill="#d97706">343.1 KiB</tspan></text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">189.3</tspan> / <tspan font-weight="600" fill="#d97706">350.0 KiB</tspan></text>
   <rect x="16.0" y="95.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="95.5" width="150.6" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="105.0" width="224.9" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="95.5" width="124.1" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="105.0" width="229.5" height="7.5" rx="3.5" fill="#d97706"/>
   <text x="16.0" y="133.0" font-size="14.5" font-weight="700" fill="#1f2328">core (+sync)</text>
-  <text x="370.0" y="133.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">315.3</tspan> / <tspan font-weight="600" fill="#d97706">447.9 KiB</tspan></text>
+  <text x="370.0" y="133.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">254.0</tspan> / <tspan font-weight="600" fill="#d97706">455.0 KiB</tspan></text>
   <rect x="16.0" y="139.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="149.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="139.5" width="206.7" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="149.0" width="293.6" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="139.5" width="166.5" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="149.0" width="298.3" height="7.5" rx="3.5" fill="#d97706"/>
   <text x="16.0" y="177.0" font-size="14.5" font-weight="700" fill="#1f2328">search (+FTS)</text>
-  <text x="370.0" y="177.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">424.8</tspan> / <tspan font-weight="600" fill="#d97706">574.4 KiB</tspan></text>
+  <text x="370.0" y="177.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">338.5</tspan> / <tspan font-weight="600" fill="#d97706">579.1 KiB</tspan></text>
   <rect x="16.0" y="183.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="193.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="183.5" width="278.5" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="183.5" width="221.9" height="7.5" rx="3.5" fill="#0f766e"/>
   <rect x="16.0" y="193.0" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
   <text x="16.0" y="221.0" font-size="14.5" font-weight="700" fill="#1f2328">full (+HNSW)</text>
-  <text x="370.0" y="221.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">489.2</tspan> / <tspan font-weight="600" fill="#d97706">652.2 KiB</tspan></text>
+  <text x="370.0" y="221.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">395.4</tspan> / <tspan font-weight="600" fill="#d97706">656.4 KiB</tspan></text>
   <rect x="16.0" y="227.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="237.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="227.5" width="320.7" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="227.5" width="259.2" height="7.5" rx="3.5" fill="#0f766e"/>
   <rect x="16.0" y="237.0" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
   <rect x="16.0" y="272.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="291.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">local profile: 229.7 KiB Wasm (vs sql.js 328.5 KiB)</text>
+  <text x="193.0" y="291.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">local profile: 189.3 KiB Wasm (vs sql.js 328.5 KiB)</text>
   <text x="193.0" y="309.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Zero external runtime deps · 27 Lean 4.36 proofs</text>
 </svg>
