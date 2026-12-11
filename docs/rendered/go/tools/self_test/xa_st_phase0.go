@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 20 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -2635,6 +2635,279 @@ func xatSlSelfcheckScan() any {
 	)
 }
 
+// Return top-level `def`/`def-` forms in `forms` whose name is in `names`.
+// local
+func xatIrvpDefs(forms any, names any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		return xatIrvpDefs(
+			alTail(forms),
+			names,
+			func() any {
+				if (pairp(f) &&
+					pairp(alTail(f)) &&
+					symbolp(alHead(f)) &&
+					symbolp(alHead(alTail(f))) &&
+					(alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "def-")) &&
+					alTruthy(xatMemberStrP(alStr(alHead(alTail(f))), names))) {
+					return alCons(f, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+// local
+func xatIrvpStrs(todo any, pred any, acc any) any {
+	if (todo == nil) {
+		return acc
+	} else {
+		x := alHead(todo)
+		r := alTail(todo)
+		if stringp(x) {
+			return xatIrvpStrs(
+				r,
+				pred,
+				func() any { if alTruthy(pred(x)) { return alPut(acc, x, true) }; return acc }(),
+			)
+		} else if pairp(x) {
+			return xatIrvpStrs(alCons(alHead(x), alCons(alTail(x), r)), pred, acc)
+		} else {
+			return xatIrvpStrs(r, pred, acc)
+		}
+	}
+}
+
+// True when string `s` is an `rt_*` runtime symbol literal.
+// local
+func xatIrvpRtP(s any) any {
+	return ((alLen(s) > 3) && alEqual(alSub(s, 0, 3), "rt_"))
+}
+
+// Return the first key in list `ks` absent from map `have`, or nil.
+// local
+func xatIrvpFirstMissing(ks any, have any) any {
+	if (ks == nil) {
+		return nil
+	} else if (alGet(have, alHead(ks)) == nil) {
+		return alHead(ks)
+	} else {
+		return xatIrvpFirstMissing(alTail(ks), have)
+	}
+}
+
+// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+// local
+func xatIrvpBiPairs(todo any, acc any) any {
+	if (todo == nil) {
+		return acc
+	} else {
+		x := alHead(todo)
+		r := alTail(todo)
+		if (!pairp(x)) {
+			return xatIrvpBiPairs(r, acc)
+		} else {
+			hit := alAnd(
+				pairp(alHead(x)),
+				func() any {
+					return alAnd(
+						pairp(alTail(x)),
+						func() any {
+							return alAnd(
+								pairp(alHead(alTail(x))),
+								func() any {
+									return alAnd(
+										(alTail(alTail(x)) == nil),
+										func() any {
+											return func() any {
+												tst := alHead(x)
+												res := alHead(alTail(x))
+												return (alEq(alHead(tst), alSym("equal")) &&
+													pairp(alTail(tst)) &&
+													alEq(alHead(alTail(tst)), alSym("name")) &&
+													pairp(alTail(alTail(tst))) &&
+													stringp(nth(2, tst)) &&
+													alEq(alHead(res), alSym("list")) &&
+													(xatListLen(res) == 4) &&
+													stringp(nth(3, res)) &&
+													(alLen(nth(3, res)) > 7) &&
+													alEqual(alSub(nth(3, res), 0, 7), "rt_clo_"))
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			return xatIrvpBiPairs(
+				alCons(alHead(x), alCons(alTail(x), r)),
+				func() any { if alTruthy(hit) { return alCons(alCons(nth(2, alHead(x)), nth(3, alHead(alTail(x)))), acc) }; return acc }(),
+			)
+		}
+	}
+}
+
+// Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
+// local
+func xatIrvpBcloDescs(todo any, acc any) any {
+	if (todo == nil) {
+		return acc
+	} else {
+		x := alHead(todo)
+		r := alTail(todo)
+		if (!pairp(x)) {
+			return xatIrvpBcloDescs(r, acc)
+		} else {
+			acc1 := func() any { if (stringp(alHead(x)) && pairp(alTail(x)) && numberp(alHead(alTail(x)))) { return alPut(acc, alCat("rt_clo_", alHead(x)), true) }; return acc }()
+			return xatIrvpBcloDescs(alCons(alHead(x), alCons(alTail(x), r)), acc1)
+		}
+	}
+}
+
+// Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil.
+// local
+func xatIrvpBcloMissing(pairs any, descs any, have any) any {
+	if (pairs == nil) {
+		return nil
+	} else {
+		p := alHead(pairs)
+		if ((!(alGet(descs, alTail(p)) == nil)) && (alGet(have, alHead(p)) == nil)) {
+			return alHead(p)
+		} else {
+			return xatIrvpBcloMissing(alTail(pairs), descs, have)
+		}
+	}
+}
+
+// Parse top-level forms of `rel` under `root` and extract definitions named in `names`.
+// local
+// !caps: !fs-ro
+func xatIrvpReadDefs(root any, rel any, names any) any {
+	return xatIrvpDefs(xaStdParseLisp(readFile(xatPathJoin(root, rel))), names, nil)
+}
+
+// Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+// local
+func xatIrvpSelfcheck() any {
+	srcM := xatIrvpStrs(
+		xatIrvpDefs(
+			xaStdParseLisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"),
+			[]any{"f"},
+			nil,
+		),
+		xatIrvpRtP,
+		map[any]any{},
+	)
+	irvOk := alPut(alPut(map[any]any{}, "rt_a", true), "rt_b", true)
+	irvMiss := alPut(map[any]any{}, "rt_a", true)
+	irvExtra := alPut(alPut(alPut(map[any]any{}, "rt_a", true), "rt_b", true), "rt_stale", true)
+	return xatFirstErr(
+		[]any{
+			func() any { if (xatIrvpFirstMissing(mapKeys(srcM), irvOk) == nil) { return nil }; return "irv-parity false positive" }(),
+			func() any { if alEqual(xatIrvpFirstMissing(mapKeys(srcM), irvMiss), "rt_b") { return nil }; return "irv-parity missed dropped rt_b" }(),
+			func() any { if alEqual(xatIrvpFirstMissing(mapKeys(irvExtra), srcM), "rt_stale") { return nil }; return "irv-parity missed stale verifier helper" }(),
+			func() any {
+				if alEqual(xatIrvpBcloMissing(
+					[]any{alCons("foo", "rt_clo_foo")},
+					alPut(map[any]any{}, "rt_clo_foo", true),
+					map[any]any{},
+				), "foo") {
+					return nil
+				} else {
+					return "irv-parity missed dropped builtin closure"
+				}
+			}(),
+		},
+	)
+}
+
+// Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
+// x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+// !caps: !fs-ro
+func xatPhase0IrvParity(root any) any {
+	if ((!(alTruthy(xatStatExists(xatPathJoin(root, "tools/ir_verify/xa_irv_a64_csp.aln"))))) ||
+		(!(alTruthy(xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln")))))) {
+		return nil
+	} else {
+		a64Src := xatIrvpStrs(
+			append(
+				xatIrvpReadDefs(root, "src/xa_be_a64_abi.aln", []any{"xa-be-a64-rt-nogc-p"}),
+				append(
+					xatIrvpReadDefs(root, "src/xa_air.aln", []any{"xa-air-ffi-nogc-p"}),
+					xatIrvpReadDefs(
+						root,
+						"src/xa_comp_word.aln",
+						[]any{"xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"},
+					),
+				),
+			),
+			xatIrvpRtP,
+			map[any]any{},
+		)
+		a64Irv := xatIrvpStrs(
+			xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_a64_csp.aln", []any{"xav-a64-csp-rt-nogc-names"}),
+			xatIrvpRtP,
+			map[any]any{},
+		)
+		mA64 := xatIrvpFirstMissing(mapKeys(a64Src), a64Irv)
+		xA64 := xatIrvpFirstMissing(mapKeys(a64Irv), a64Src)
+		fpxSrc := xatIrvpStrs(
+			xatIrvpReadDefs(root, "src/xa_be_x64.aln", []any{"xa-be-x64-fpx-soft-nogc-p"}),
+			xatIrvpRtP,
+			map[any]any{},
+		)
+		fpxIrv := xatIrvpStrs(
+			xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_core.aln", []any{"xav-rt-strict-noalloc-set"}),
+			xatIrvpRtP,
+			map[any]any{},
+		)
+		mFpx := xatIrvpFirstMissing(mapKeys(fpxSrc), fpxIrv)
+		biPairs := xatIrvpBiPairs(xaStdParseLisp(readFile(xatPathJoin(root, "src/xa_comp_mac.aln"))), nil)
+		bcloDescs := xatIrvpBcloDescs(
+			xatIrvpReadDefs(
+				root,
+				"src/xa_air_rt_link.aln",
+				[]any{"xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"},
+			),
+			map[any]any{},
+		)
+		bcloIrv := xatIrvpStrs(
+			xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_air.aln", []any{"xav-air-builtin-clo-names"}),
+			func(s any) any {
+				return stringp(s)
+			},
+			map[any]any{},
+		)
+		mBclo := xatIrvpBcloMissing(biPairs, bcloDescs, bcloIrv)
+		if (alLen(a64Src) < 150) {
+			return "failed to extract AArch64 nogc helpers from src/ (check predicate names)"
+		} else if (alLen(fpxSrc) < 8) {
+			return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln"
+		} else if (xatListLen(biPairs) < 100) {
+			return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln"
+		} else if (alLen(bcloDescs) < 100) {
+			return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln"
+		} else if (!(mA64 == nil)) {
+			return alCat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: ", mA64)
+		} else if (!(xA64 == nil)) {
+			return alCat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: ", xA64)
+		} else if (!(mFpx == nil)) {
+			return alCat("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: ", mFpx)
+		} else if (!(mBclo == nil)) {
+			return alCat("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: ", mBclo)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
 func xatPhase0SizeLintSelfcheck() any {
 	mk := "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n"
@@ -2662,6 +2935,7 @@ func xatPhase0SizeLintSelfcheck() any {
 			xatSlSelfcheckSchema(),
 			xatSlSelfcheckCaps(),
 			xatSlSelfcheckScan(),
+			xatIrvpSelfcheck(),
 		},
 	)
 }
@@ -2917,6 +3191,27 @@ func xatRunPhase0(cfg any) any {
 							return xatPhase0R2Lint(root)
 						}
 					}()
+					irvpErr := func() any {
+						if (alTruthy(dups) ||
+							alTruthy(w12Sc) ||
+							alTruthy(t7Sc) ||
+							alTruthy(t9aSc) ||
+							alTruthy(t9bSc) ||
+							alTruthy(t9cSc) ||
+							alTruthy(t11Sc) ||
+							alTruthy(slSc) ||
+							alTruthy(objErr) ||
+							alTruthy(embedErr) ||
+							alTruthy(rgErr) ||
+							alTruthy(mlErr) ||
+							alTruthy(t18Err) ||
+							alTruthy(sizeErr) ||
+							alTruthy(r2Err)) {
+							return nil
+						} else {
+							return xatPhase0IrvParity(root)
+						}
+					}()
 					slMs := xatMsSince(tSl)
 					ip := func() any {
 						if (alTruthy(dups) ||
@@ -2933,7 +3228,8 @@ func xatRunPhase0(cfg any) any {
 							alTruthy(mlErr) ||
 							alTruthy(t18Err) ||
 							alTruthy(sizeErr) ||
-							alTruthy(r2Err)) {
+							alTruthy(r2Err) ||
+							alTruthy(irvpErr)) {
 							return nil
 						} else {
 							return xatPhase0InitPrefix(comp)
@@ -2970,6 +3266,8 @@ func xatRunPhase0(cfg any) any {
 						return alCat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", sizeErr)
 					} else if alTruthy(r2Err) {
 						return alCat("Phase 0 R2 kind-64 / TC-offset lint: ", r2Err)
+					} else if alTruthy(irvpErr) {
+						return alCat("Phase 0 compiler<->ir-verify helper-table parity: ", irvpErr)
 					} else if stringp(ip) {
 						return alCat("Phase 0 init-prefix budget (docs/internals.md): ", ip)
 					} else if (fcnt < 8) {

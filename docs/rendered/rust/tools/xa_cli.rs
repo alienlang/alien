@@ -1257,7 +1257,7 @@ pub fn xac_active_non_compile_flag(opts: XacOpts) -> Val {
     }
 }
 
-/// Reject modes that do not compile user code through a verified native backend.
+/// Reject modes that do not compile user code through a verified backend.
 // local
 fn xac_verify_ir_conflict_err(opts: XacOpts) -> Val {
     if al_truthy(&(opts.get("verify-ir"))) {
@@ -1267,10 +1267,7 @@ fn xac_verify_ir_conflict_err(opts: XacOpts) -> Val {
                 (if al_truthy(&(opts.get("check-only"))) { "--check-only" } else { None }),
                 || al_or(
                     (if al_truthy(&(opts.get("assemble"))) { "--assemble" } else { None }),
-                    || al_or(
-                        (if al_truthy(&(opts.get("acr"))) { "--acr" } else { None }),
-                        || (if al_truthy(&(xac_wasm_target_p(opts))) { "--target wasm32" } else { None })
-                    )
+                    || (if al_truthy(&(opts.get("acr"))) { "--acr" } else { None })
                 )
             )
         );

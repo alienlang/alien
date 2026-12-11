@@ -1231,14 +1231,13 @@ fun xacActiveNonCompileFlag(opts: XacOpts): Any? {
     }
 }
 
-// Reject modes that do not compile user code through a verified native backend.
+// Reject modes that do not compile user code through a verified backend.
 private fun xacVerifyIrConflictErr(opts: XacOpts): Any? {
     if (opts["verify-ir"] != null) {
         val other = (xacActiveNonCompileFlag(opts) != null ||
             if (opts["check-only"] != null) "--check-only" else null != null ||
             if (opts["assemble"] != null) "--assemble" else null != null ||
-            if (opts["acr"] != null) "--acr" else null != null ||
-            if (xacWasmTargetP(opts) != null) "--target wasm32" else null != null)
+            if (opts["acr"] != null) "--acr" else null != null)
         if (other != null) {
             return Pair("cli", "--verify-ir cannot be combined with " + other)
         } else {
