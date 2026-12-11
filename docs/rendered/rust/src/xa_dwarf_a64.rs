@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 23 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 33 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,6 +14,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// The 32-bit word at offset `i` of `s`.
@@ -461,6 +462,206 @@ pub fn xa_dwa_cs_mark(evs: Val, p: Val, acc: Val) -> Val {
         xa_dwc_rev_onto(cons(cons(p, xa_dwc_pk(4, 21, 0)), acc), evs)
     } else {
         xa_dwa_cs_mark(tail(evs), p, cons(head(evs), acc))
+    }
+}
+
+/// Scan AArch64 `[off + p, off + fnlen)` for the C-ABI trampoline prologue `sub sp, sp, #frame_sz` (`frame_sz >= 416`)
+/// followed by sequential `stp`/`str` saves of x29, x30, x19..x28 and d8..d15. Returns `#(p frame-sz saves)` or nil.
+pub fn xa_dwa_ffi_find_pro(s: Val, off: Val, fnlen: Val, p: Val) -> Val {
+    if (al_wrap((p + 44)) > fnlen) {
+        None
+    } else {
+        let w = xa_dwa_word(s, al_wrap((off + p)));
+        if ((w & 4286579711) == 3506439167) {
+            let fsz = xa_dwa_addsub_imm(w);
+            if ((fsz >= 416) && ((fsz & 15) == 0)) {
+                let sv = xa_dwa_ffi_scan_saves(s, off, fnlen, al_wrap((p + 4)), fsz, 0, 0, None);
+                if (!sv.is_none()) {
+                    vec![p, fsz, sv]
+                } else {
+                    xa_dwa_ffi_find_pro(s, off, fnlen, al_wrap((p + 4)))
+                }
+            } else {
+                xa_dwa_ffi_find_pro(s, off, fnlen, al_wrap((p + 4)))
+            }
+        } else {
+            xa_dwa_ffi_find_pro(s, off, fnlen, al_wrap((p + 4)))
+        }
+    }
+}
+
+/// True when `r` is a C callee-saved AArch64 GPR (`x19..x28`, `x29`, `x30`).
+pub fn xa_dwa_ffi_gpr_p(r: Val) -> Val {
+    ((r >= 19) && (r <= 30))
+}
+
+/// True when `r` is a C callee-saved AArch64 FPR (`d8..d15`).
+pub fn xa_dwa_ffi_fpr_p(r: Val) -> Val {
+    ((r >= 8) && (r <= 15))
+}
+
+/// Collect sequential 64-bit `stp`/`str` saves of C callee-saved regs (`x19..x30`, `d8..d15`) into `[sp, #off]`.
+/// Returns ascending `(after-off . (dwreg . cfa-slot))` list once all 12 GPRs and 8 FPRs are seen, else nil.
+pub fn xa_dwa_ffi_scan_saves(s: Val, off: Val, fnlen: Val, p: Val, fsz: Val, gmask: Val, fmask: Val, acc: Val) -> Val {
+    if ((gmask == 4095) && (fmask == 255)) {
+        reverse(acc)
+    } else if (al_wrap((p + 4)) >= fnlen) {
+        None
+    } else {
+        let w = xa_dwa_word(s, al_wrap((off + p)));
+        let hi = (w & 4290773984);
+        let rt = (w & 31);
+        let rt2 = ((w >> 10) & 31);
+        let p1 = al_wrap((p + 4));
+        if ((hi == 2835350496) &&
+            al_truthy(&(xa_dwa_ffi_gpr_p(rt))) &&
+            al_truthy(&(xa_dwa_ffi_gpr_p(rt2)))) {
+            let so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)));
+            let s1 = al_wrap((fsz - so));
+            let s2 = al_wrap((fsz - al_wrap((so + 8))));
+            if ((s2 > 0) && ((s1 & 7) == 0)) {
+                xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, (gmask | (al_wrap((1 << (al_wrap((rt - 19)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 19)) & 63))))), fmask, cons(cons(p1, cons(rt2, s2)), cons(cons(p1, cons(rt, s1)), acc)))
+            } else {
+                None
+            }
+        } else if ((hi == 1828717536) &&
+            al_truthy(&(xa_dwa_ffi_fpr_p(rt))) &&
+            al_truthy(&(xa_dwa_ffi_fpr_p(rt2)))) {
+            let so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)));
+            let s1 = al_wrap((fsz - so));
+            let s2 = al_wrap((fsz - al_wrap((so + 8))));
+            if ((s2 > 0) && ((s1 & 7) == 0)) {
+                xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, gmask, (fmask | (al_wrap((1 << (al_wrap((rt - 8)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 8)) & 63))))), cons(cons(p1, cons(al_wrap((64 + rt2)), s2)), cons(cons(p1, cons(al_wrap((64 + rt)), s1)), acc)))
+            } else {
+                None
+            }
+        } else if ((hi == 4177527776) && al_truthy(&(xa_dwa_ffi_gpr_p(rt)))) {
+            let slot = al_wrap((fsz - al_wrap((8 * ((w >> 10) & 4095)))));
+            if ((slot > 0) && ((slot & 7) == 0)) {
+                xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, (gmask | al_wrap((1 << (al_wrap((rt - 19)) & 63)))), fmask, cons(cons(p1, cons(rt, slot)), acc))
+            } else {
+                None
+            }
+        } else if ((hi == 4244636640) && al_truthy(&(xa_dwa_ffi_fpr_p(rt)))) {
+            let slot = al_wrap((fsz - al_wrap((8 * ((w >> 10) & 4095)))));
+            if ((slot > 0) && ((slot & 7) == 0)) {
+                xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, gmask, (fmask | al_wrap((1 << (al_wrap((rt - 8)) & 63)))), cons(cons(p1, cons(al_wrap((64 + rt)), slot)), acc))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Scan backward from `p` (just before `add sp, sp, #fsz; ret`) for sequential `ldp`/`ldr` restores from `[sp, #off]`.
+/// Returns ascending `(after-off . dwreg)` list or nil.
+pub fn xa_dwa_ffi_scan_loads(s: Val, off: Val, p: Val, acc: Val) -> Val {
+    if (p < 0) {
+        acc
+    } else {
+        let w = xa_dwa_word(s, al_wrap((off + p)));
+        let hi = (w & 4290773984);
+        let rt = (w & 31);
+        let rt2 = ((w >> 10) & 31);
+        let p1 = al_wrap((p + 4));
+        if ((hi == 2839544800) &&
+            al_truthy(&(xa_dwa_ffi_gpr_p(rt))) &&
+            al_truthy(&(xa_dwa_ffi_gpr_p(rt2)))) {
+            xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, rt), cons(cons(p1, rt2), acc)))
+        } else if ((hi == 1832911840) &&
+            al_truthy(&(xa_dwa_ffi_fpr_p(rt))) &&
+            al_truthy(&(xa_dwa_ffi_fpr_p(rt2)))) {
+            xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, al_wrap((64 + rt))), cons(cons(p1, al_wrap((64 + rt2))), acc)))
+        } else if ((hi == 4181722080) && al_truthy(&(xa_dwa_ffi_gpr_p(rt)))) {
+            xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, rt), acc))
+        } else if ((hi == 4248830944) && al_truthy(&(xa_dwa_ffi_fpr_p(rt)))) {
+            xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, al_wrap((64 + rt))), acc))
+        } else {
+            acc
+        }
+    }
+}
+
+/// Emit `DW_CFA_offset` (reg < 64) or `DW_CFA_offset_extended` (reg >= 64) onto reversed `ops`.
+pub fn xa_dwa_ffi_emit_off(r: Val, slot: Val, ops: Val) -> Val {
+    let f = al_wrap(al_div(slot, 8));
+    if (r < 64) {
+        xa_dwc_uleb(f, cons((128 | r), ops))
+    } else {
+        xa_dwc_uleb(f, xa_dwc_uleb(r, cons(5, ops)))
+    }
+}
+
+/// Emit `DW_CFA_restore` (reg < 64) or `DW_CFA_restore_extended` (reg >= 64) onto reversed `ops`.
+pub fn xa_dwa_ffi_emit_res(r: Val, ops: Val) -> Val {
+    if (r < 64) {
+        cons((192 | r), ops)
+    } else {
+        xa_dwc_uleb(r, cons(6, ops))
+    }
+}
+
+/// Emit save rows `(off . (dwreg . slot))` onto `(loc . ops)`.
+pub fn xa_dwa_ffi_emit_saves(saves: Val, loc: Val, ops: Val) -> Val {
+    if saves.is_none() {
+        cons(loc, ops)
+    } else {
+        let sv = head(saves);
+        let p = head(sv);
+        let ops1 = xa_dwa_ffi_emit_off(head(tail(sv)), tail(tail(sv)), xa_dwc_emit_advance((al_wrap((p - loc)) >> 2), ops));
+        xa_dwa_ffi_emit_saves(tail(saves), p, ops1)
+    }
+}
+
+/// Emit restore rows `(off . dwreg)` onto `(loc . ops)`.
+pub fn xa_dwa_ffi_emit_loads(loads: Val, loc: Val, ops: Val) -> Val {
+    if loads.is_none() {
+        cons(loc, ops)
+    } else {
+        let ld = head(loads);
+        let p = head(ld);
+        let ops1 = xa_dwa_ffi_emit_res(tail(ld), xa_dwc_emit_advance((al_wrap((p - loc)) >> 2), ops));
+        xa_dwa_ffi_emit_loads(tail(loads), p, ops1)
+    }
+}
+
+/// Reversed CFI instructions for an AArch64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+pub fn xa_dwa_ffi_fn_ops(s: Val, off: Val, fnlen: Val) -> Val {
+    if ((fnlen < 96) || (!((fnlen & 3) == 0))) {
+        None
+    } else {
+        let pro = xa_dwa_ffi_find_pro(s, off, fnlen, 0);
+        if pro.is_none() {
+            None
+        } else {
+            let p0 = al_at(pro, 0);
+            let fsz = al_at(pro, 1);
+            let saves = al_at(pro, 2);
+            let add_p = al_wrap((fnlen - 8));
+            let w_add = xa_dwa_word(s, al_wrap((off + add_p)));
+            let w_ret = xa_dwa_word(s, al_wrap((off + al_wrap((fnlen - 4)))));
+            let epi_ok = (
+                (w_ret == 3596551104) &&
+                (((w_add & 4286579711) == 2432697343) && (xa_dwa_addsub_imm(w_add) == fsz))
+            );
+            let loads = if al_truthy(&(epi_ok)) {
+                xa_dwa_ffi_scan_loads(s, off, al_wrap((add_p - 4)), None)
+            } else {
+                None
+            };
+            if loads.is_none() {
+                None
+            } else {
+                let p1 = al_wrap((p0 + 4));
+                let o0 = xa_dwc_uleb(fsz, cons(14, xa_dwc_emit_advance((p1 >> 2), None)));
+                let r1 = xa_dwa_ffi_emit_saves(saves, p1, o0);
+                let r2 = xa_dwa_ffi_emit_loads(loads, head(r1), tail(r1));
+                let p_end = al_wrap((add_p + 4));
+                xa_dwc_uleb(0, cons(14, xa_dwc_emit_advance((al_wrap((p_end - head(r2))) >> 2), tail(r2))))
+            }
+        }
     }
 }
 

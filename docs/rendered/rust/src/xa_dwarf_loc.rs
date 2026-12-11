@@ -1,7 +1,5 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
 // effects: pmap=1
-fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
-fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -104,6 +102,221 @@ pub fn xa_dwl_params_loop(ps: Val, acc: Val) -> Val {
         } else {
             xa_dwl_params_loop(tail(ps), cons(n, acc))
         }
+    }
+}
+
+/// Bitmask of bits `0..min(n,30)-1` for loop-invariant parameter tracking.
+pub fn xa_dwl_inv_all_mask(n: Val) -> Val {
+    let c = (if (n < 30) { n } else { 30 });
+    if (c <= 0) {
+        0
+    } else {
+        al_wrap((al_wrap((1 << (c & 63))) - 1))
+    }
+}
+
+/// Index of parameter name `nm` in `pnames` starting at `k`, or -1 when absent.
+pub fn xa_dwl_param_idx(nm: Val, pnames: Val, k: Val) -> Val {
+    if pnames.is_none() {
+        -1
+    } else if (nm == head(pnames)) {
+        k
+    } else {
+        xa_dwl_param_idx(nm, tail(pnames), al_wrap((k + 1)))
+    }
+}
+
+/// Add one bound parameter/variable name from pattern `pat` into shadow map `sh`.
+pub fn xa_dwl_sh_add_pat(pat: Val, sh: Val) -> Val {
+    if symbolp(pat) {
+        map_put(sh, symbol_to_string(pat), true)
+    } else if (pairp(pat) && symbolp(head(pat))) {
+        map_put(sh, symbol_to_string(head(pat)), true)
+    } else {
+        sh
+    }
+}
+
+/// Add every bound name in parameter/variable list `ps` into shadow map `sh`.
+pub fn xa_dwl_sh_add_list(ps: Val, sh: Val) -> Val {
+    if (!pairp(ps)) {
+        sh
+    } else {
+        xa_dwl_sh_add_list(tail(ps), xa_dwl_sh_add_pat(head(ps), sh))
+    }
+}
+
+/// Push each expression in `es` paired with shadow map `sh` onto worklist `wl`.
+pub fn xa_dwl_inv_push_exprs(es: Val, sh: Val, wl: Val) -> Val {
+    if (!pairp(es)) {
+        wl
+    } else {
+        xa_dwl_inv_push_exprs(tail(es), sh, cons(cons(head(es), sh), wl))
+    }
+}
+
+/// Push `let` binding init expressions under outer `sh` and collect bound names into `sh1`: `(wl . sh1)`.
+pub fn xa_dwl_inv_push_let(bnds: Val, sh: Val, wl: Val, sh1: Val) -> Val {
+    if (!pairp(bnds)) {
+        cons(wl, sh1)
+    } else {
+        let b = head(bnds);
+        if pairp(b) {
+            xa_dwl_inv_push_let(tail(bnds), sh, xa_dwl_inv_push_exprs(tail(b), sh, wl), xa_dwl_sh_add_pat(head(b), sh1))
+        } else {
+            xa_dwl_inv_push_let(tail(bnds), sh, wl, xa_dwl_sh_add_pat(b, sh1))
+        }
+    }
+}
+
+/// Push `let*` binding init expressions sequentially under cumulative `sh`: `(wl . sh1)`.
+pub fn xa_dwl_inv_push_letstar(bnds: Val, sh: Val, wl: Val) -> Val {
+    if (!pairp(bnds)) {
+        cons(wl, sh)
+    } else {
+        let b = head(bnds);
+        if pairp(b) {
+            xa_dwl_inv_push_letstar(tail(bnds), xa_dwl_sh_add_pat(head(b), sh), xa_dwl_inv_push_exprs(tail(b), sh, wl))
+        } else {
+            xa_dwl_inv_push_letstar(tail(bnds), xa_dwl_sh_add_pat(b, sh), wl)
+        }
+    }
+}
+
+/// Push `case` clause bodies (skipping datum tags) under `sh` onto `wl`.
+pub fn xa_dwl_inv_push_case(cls: Val, sh: Val, wl: Val) -> Val {
+    if (!pairp(cls)) {
+        wl
+    } else {
+        let c = head(cls);
+        xa_dwl_inv_push_case(tail(cls), sh, (if pairp(c) { xa_dwl_inv_push_exprs(tail(c), sh, wl) } else { wl }))
+    }
+}
+
+/// Push `cond` clause expressions under `sh` onto `wl`.
+pub fn xa_dwl_inv_push_cond(cls: Val, sh: Val, wl: Val) -> Val {
+    if (!pairp(cls)) {
+        wl
+    } else {
+        let c = head(cls);
+        xa_dwl_inv_push_cond(tail(cls), sh, (if pairp(c) { xa_dwl_inv_push_exprs(c, sh, wl) } else { wl }))
+    }
+}
+
+/// Clear bit `k` in `inv` for every self-call argument that is not the unshadowed parameter `p_k` (0 on arity mismatch).
+pub fn xa_dwl_inv_check_call(args: Val, pnames: Val, k: Val, sh: Val, inv: Val) -> Val {
+    if (args.is_none() && pnames.is_none()) {
+        inv
+    } else if ((!pairp(args)) || (!pairp(pnames))) {
+        0
+    } else {
+        let a = head(args);
+        let pn = head(pnames);
+        let same = (symbolp(a) && ((symbol_to_string(a) == pn) && (!sh.contains_key(pn))));
+        let inv1 = (if (al_truthy(&(same)) || (k >= 30)) { inv } else { (inv & (xa_dwl_bit(k) ^ 1073741823)) });
+        xa_dwl_inv_check_call(tail(args), tail(pnames), al_wrap((k + 1)), sh, inv1)
+    }
+}
+
+/// Iterative tail-recursive AST walk computing `(inv-mask . mut-mask)` for function `fname` with `pnames`.
+/// A parameter stays in `inv-mask` only if never `setq`'d and passed unchanged in every self-call; fails closed.
+pub fn xa_dwl_inv_walk(wl: Val, fname: Val, pnames: Val, inv: Val, mut_: Val) -> Val {
+    if wl.is_none() {
+        cons(inv, mut_)
+    } else {
+        let item = head(wl);
+        let expr = head(item);
+        let sh = tail(item);
+        let rest = tail(wl);
+        if (!pairp(expr)) {
+            xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
+        } else if symbolp(head(expr)) {
+            let hn = string_downcase(symbol_to_string(head(expr)));
+            let args = tail(expr);
+            if (hn == "quote") {
+                xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
+            } else if (hn == "setq") {
+                let vs = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
+                let idx = (if ((!vs.is_none()) && (!sh.contains_key(vs))) { xa_dwl_param_idx(vs, pnames, 0) } else { -1 });
+                let bit = (if ((idx >= 0) && (idx < 30)) { xa_dwl_bit(idx) } else { 0 });
+                let inv1 = (inv & (bit ^ 1073741823));
+                let mut1 = (mut_ | bit);
+                let wl1 = (if pairp(args) { xa_dwl_inv_push_exprs(tail(args), sh, rest) } else { rest });
+                xa_dwl_inv_walk(wl1, fname, pnames, inv1, mut1)
+            } else if (hn == "let") {
+                if pairp(args) {
+                    let lr = xa_dwl_inv_push_let(head(args), sh, rest, sh);
+                    let wl1 = xa_dwl_inv_push_exprs(tail(args), tail(lr), head(lr));
+                    xa_dwl_inv_walk(wl1, fname, pnames, inv, mut_)
+                } else {
+                    xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
+                }
+            } else if (hn == "let*") {
+                if pairp(args) {
+                    let lr = xa_dwl_inv_push_letstar(head(args), sh, rest);
+                    let wl1 = xa_dwl_inv_push_exprs(tail(args), tail(lr), head(lr));
+                    xa_dwl_inv_walk(wl1, fname, pnames, inv, mut_)
+                } else {
+                    xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
+                }
+            } else if ((hn == "lambda") || (hn == "fn")) {
+                if pairp(args) {
+                    let wl1 = xa_dwl_inv_push_exprs(tail(args), xa_dwl_sh_add_list(head(args), sh), rest);
+                    xa_dwl_inv_walk(wl1, fname, pnames, inv, mut_)
+                } else {
+                    xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
+                }
+            } else if ((hn == "mv-let") || (hn == "multiple-value-bind")) {
+                if (pairp(args) && pairp(tail(args))) {
+                    let wl1 = cons(cons(head(tail(args)), sh), rest);
+                    let wl2 = xa_dwl_inv_push_exprs(tail(tail(args)), xa_dwl_sh_add_list(head(args), sh), wl1);
+                    xa_dwl_inv_walk(wl2, fname, pnames, inv, mut_)
+                } else {
+                    xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
+                }
+            } else if (hn == "case") {
+                if pairp(args) {
+                    xa_dwl_inv_walk(xa_dwl_inv_push_case(tail(args), sh, cons(cons(head(args), sh), rest)), fname, pnames, inv, mut_)
+                } else {
+                    xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
+                }
+            } else if (hn == "cond") {
+                xa_dwl_inv_walk(xa_dwl_inv_push_cond(args, sh, rest), fname, pnames, inv, mut_)
+            } else if ((hn == "funcall") || (hn == "apply")) {
+                let inv1 = if (pairp(args) &&
+                        symbolp(head(args)) &&
+                        (string_downcase(symbol_to_string(head(args))) == fname) &&
+                        (!sh.contains_key(symbol_to_string(head(args))))) {
+                    0
+                } else {
+                    inv
+                };
+                xa_dwl_inv_walk(xa_dwl_inv_push_exprs(args, sh, rest), fname, pnames, inv1, mut_)
+            } else {
+                let inv1 = if ((hn == fname) && (!sh.contains_key(symbol_to_string(head(expr))))) {
+                    xa_dwl_inv_check_call(args, pnames, 0, sh, inv)
+                } else {
+                    inv
+                };
+                xa_dwl_inv_walk(xa_dwl_inv_push_exprs(args, sh, rest), fname, pnames, inv1, mut_)
+            }
+        } else {
+            xa_dwl_inv_walk(xa_dwl_inv_push_exprs(tail(expr), sh, cons(cons(head(expr), sh), rest)), fname, pnames, inv, mut_)
+        }
+    }
+}
+
+/// Compute `(inv-mask . mut-mask)` for function `fname` from its `funs` record `rec` and `pnames`; fails closed `(0 . 0)`.
+pub fn xa_dwl_fn_inv(fname: Val, rec: Val, pnames: Val) -> Val {
+    if (stringp(fname) &&
+        pairp(rec) &&
+        pairp(tail(rec)) &&
+        pairp(tail(tail(rec))) &&
+        pairp(tail(tail(tail(rec)))) &&
+        (!(nth(3, rec)).is_none())) {
+        xa_dwl_inv_walk(vec![cons(nth(3, rec), HashMap::new())], string_downcase(fname), pnames, xa_dwl_inv_all_mask(pnames.len()), 0)
+    } else {
+        cons(0, 0)
     }
 }
 
@@ -512,13 +725,434 @@ pub fn xa_dwl_effect_a64(w: Val) -> Val {
     }
 }
 
-/// Initial states of `n` parameters: parameter k in the k-th ABI argument register (k < 6 on x86-64, k < 8 on AArch64).
-pub fn xa_dwl_init(k: Val, n: Val, acc: Val, a64: Val) -> Val {
+/// Decode every instruction in `[i, end)` of `s` into `(ok . ascending-rel-pk-list)`.
+pub fn xa_dwl_decode_all(s: Val, i: Val, end: Val, base: Val, acc: Val, a64: Val) -> Val {
+    if (i >= end) {
+        cons((i == end), reverse(acc))
+    } else {
+        let pk = (if al_truthy(&(a64)) { xa_dwa_decode(s, i, end) } else { xa_dwc_decode(s, i, end) });
+        if (pk == 0) {
+            cons(None, None)
+        } else {
+            xa_dwl_decode_all(s, al_wrap((i + xa_dwc_pk_len(pk))), end, base, cons(cons(al_wrap((i - base)), pk), acc), a64)
+        }
+    }
+}
+
+/// Extract exact signed displacement `disp` when x86-64 ModRM `m` at `mi` addresses `[rbp + disp]` with no index.
+pub fn xa_dwl_x64_rbp_disp(s: Val, mi: Val, end: Val, m: Val, rex: Val) -> Val {
+    let md = (m >> 6);
+    let rm = (m & 7);
+    if (!((rex & 1) == 0)) {
+        None
+    } else if (rm == 5) {
+        if ((md == 1) && (al_wrap((mi + 1)) < end)) {
+            xa_dwl_s8(al_at(s, al_wrap((mi + 1))))
+        } else if ((md == 2) && (al_wrap((mi + 4)) < end)) {
+            xa_dwl_s32(s, al_wrap((mi + 1)))
+        } else {
+            None
+        }
+    } else if ((rm == 4) && ((md == 1) || (md == 2)) && (al_wrap((mi + 1)) < end)) {
+        let sib = al_at(s, al_wrap((mi + 1)));
+        if ((!((sib & 7) == 5)) || (!((rex & 2) == 0)) || (!(((sib >> 3) & 7) == 4))) {
+            None
+        } else if ((md == 1) && (al_wrap((mi + 2)) < end)) {
+            xa_dwl_s8(al_at(s, al_wrap((mi + 2))))
+        } else if ((md == 2) && (al_wrap((mi + 5)) < end)) {
+            xa_dwl_s32(s, al_wrap((mi + 2)))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Decode x86-64 64-bit `mov %reg, disp(%rbp)` (want-op = 137) or `mov disp(%rbp), %reg` (want-op = 139): `(reg . disp)` or nil.
+pub fn xa_dwl_x64_fp_mov(s: Val, i: Val, end: Val, want_op: Val) -> Val {
+    let pf = xa_dwl_x64_pfx(s, i, end, None);
+    let oi = al_at(pf, 0);
+    let rex = al_at(pf, 1);
+    if ((al_wrap((oi + 1)) >= end) || ((rex & 8) == 0) || (!(al_at(s, oi) == want_op))) {
+        None
+    } else {
+        let mi = al_wrap((oi + 1));
+        let m = al_at(s, mi);
+        let d = xa_dwl_x64_rbp_disp(s, mi, end, m, rex);
+        if d.is_none() {
+            None
+        } else {
+            cons(xa_dwl_reg(m, rex), d)
+        }
+    }
+}
+
+/// Decode AArch64 64-bit GPR store (`stur`/`str`/`stp`) or load (`ldur`/`ldr`/`ldp`) relative to `x29`/`x16`/`x17`:
+/// returns list of `(reg . fp-off)` pairs or nil.
+pub fn xa_dwl_a64_fp_mem_ops(w: Val, x16o: Val, x17o: Val, load_p: Val) -> Val {
+    let rn = ((w >> 5) & 31);
+    let boff = (if (rn == 29) { 0 } else { (if (rn == 16) { x16o } else { (if (rn == 17) { x17o } else { None }) }) });
+    if boff.is_none() {
+        None
+    } else {
+        let rt = (w & 31);
+        let rt2 = ((w >> 10) & 31);
+        if ((w & 4292873216) == (if al_truthy(&(load_p)) { 4164943872 } else { 4160749568 })) {
+            let imm9 = ((w >> 12) & 511);
+            let d = al_wrap((boff + (if (imm9 >= 256) { al_wrap((imm9 - 512)) } else { imm9 })));
+            if (rt < 31) {
+                vec![cons(rt, d)]
+            } else {
+                None
+            }
+        } else if ((w & 4290772992) == (if al_truthy(&(load_p)) { 4181721088 } else { 4177526784 })) {
+            let d = al_wrap((boff + al_wrap((8 * ((w >> 10) & 4095)))));
+            if (rt < 31) {
+                vec![cons(rt, d)]
+            } else {
+                None
+            }
+        } else if ((w & 4290772992) == (if al_truthy(&(load_p)) { 2839543808 } else { 2835349504 })) {
+            let imm7 = ((w >> 15) & 127);
+            let d = al_wrap((boff + al_wrap((8 * (if (imm7 >= 64) { al_wrap((imm7 - 128)) } else { imm7 })))));
+            let a1 = (if (rt2 < 31) { vec![cons(rt2, al_wrap((d + 8)))] } else { None });
+            if (rt < 31) {
+                cons(cons(rt, d), a1)
+            } else {
+                a1
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Insert integer `x` into ascending deduplicated list `xs`.
+pub fn xa_dwl_slot_add(xs: Val, x: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xa_dwc_rev_onto(acc, vec![x])
+    } else if (head(xs) == x) {
+        xa_dwc_rev_onto(acc, xs)
+    } else if (head(xs) > x) {
+        xa_dwc_rev_onto(acc, cons(x, xs))
+    } else {
+        xa_dwl_slot_add(tail(xs), x, cons(head(xs), acc))
+    }
+}
+
+/// Remove any slot in `xs` overlapping `[lo, hi)`.
+pub fn xa_dwl_slot_kill_rng(xs: Val, lo: Val, hi: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if ((head(xs) < hi) && (al_wrap((head(xs) + 8)) > lo)) {
+        xa_dwl_slot_kill_rng(tail(xs), lo, hi, acc)
+    } else {
+        xa_dwl_slot_kill_rng(tail(xs), lo, hi, cons(head(xs), acc))
+    }
+}
+
+/// Remove any slot in `xs` that instruction `[i, end)` / `w` may overwrite.
+pub fn xa_dwl_slot_kill_inst(xs: Val, s: Val, i: Val, end: Val, w: Val, x16o: Val, x17o: Val, a64: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let sl = head(xs);
+        let hit = if al_truthy(&(a64)) {
+            xa_dwl_a64_fp_store_p(w, sl, x16o, x17o, None)
+        } else {
+            xa_dwl_x64_fp_store_p(s, i, end, sl, None)
+        };
+        xa_dwl_slot_kill_inst(tail(xs), s, i, end, w, x16o, x17o, a64, (if al_truthy(&(hit)) { acc } else { cons(sl, acc) }))
+    }
+}
+
+/// Intersect two ascending integer lists `a` and `b`.
+pub fn xa_dwl_slots_inter(a: Val, b: Val, acc: Val) -> Val {
+    if (a.is_none() || b.is_none()) {
+        reverse(acc)
+    } else if (head(a) == head(b)) {
+        xa_dwl_slots_inter(tail(a), tail(b), cons(head(a), acc))
+    } else if (head(a) < head(b)) {
+        xa_dwl_slots_inter(tail(a), b, acc)
+    } else {
+        xa_dwl_slots_inter(a, tail(b), acc)
+    }
+}
+
+/// True when integer `x` occurs in ascending list `xs`.
+pub fn xa_dwl_slot_has_p(xs: Val, x: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == x) {
+        true
+    } else if (head(xs) > x) {
+        None
+    } else {
+        xa_dwl_slot_has_p(tail(xs), x)
+    }
+}
+
+/// Build initial multi-block parameter list for `n` parameters (`(reg-mask . mem-slots)` per param),
+/// dropping any parameter marked mutated by `setq` in `mut-mask`.
+pub fn xa_dwl_df_init_ps(k: Val, n: Val, acc: Val, a64: Val, mut_mask: Val) -> Val {
     if (k >= n) {
         reverse(acc)
     } else {
-        let r = (if al_truthy(&(a64)) { (if (k < 8) { k } else { -1 }) } else { (if (k < 6) { nth(k, vec![7, 6, 2, 1, 8, 9]) } else { -1 }) });
-        xa_dwl_init(al_wrap((k + 1)), n, cons(vec![(if (r < 0) { 0 } else { xa_dwl_bit(r) }), r, 0, None], acc), a64)
+        let mut_p = ((k < 30) && (!((mut_mask & xa_dwl_bit(k)) == 0)));
+        let r = (if al_truthy(&(mut_p)) { -1 } else { (if al_truthy(&(a64)) { (if (k < 8) { k } else { -1 }) } else { (if (k < 6) { nth(k, vec![7, 6, 2, 1, 8, 9]) } else { -1 }) }) });
+        xa_dwl_df_init_ps(al_wrap((k + 1)), n, cons(cons((if (r < 0) { 0 } else { xa_dwl_bit(r) }), None), acc), a64, mut_mask)
+    }
+}
+
+/// Initial dataflow state `#(fp-ok x16o x17o params)` at function entry.
+pub fn xa_dwl_df_init(n: Val, a64: Val, mut_mask: Val) -> Val {
+    vec![None, None, None, xa_dwl_df_init_ps(0, n, None, a64, mut_mask)]
+}
+
+/// Drop entry-value homes for every parameter `k` not proven loop-invariant in `inv-mask`.
+pub fn xa_dwl_ps_kill_varying(ps: Val, k: Val, inv_mask: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let keep = ((k < 30) && (!((inv_mask & xa_dwl_bit(k)) == 0)));
+        xa_dwl_ps_kill_varying(tail(ps), al_wrap((k + 1)), inv_mask, cons((if al_truthy(&(keep)) { head(ps) } else { cons(0, None) }), acc))
+    }
+}
+
+/// Clear non-invariant parameter homes on dataflow state `st` when crossing a backward branch edge.
+pub fn xa_dwl_st_kill_varying(st: Val, inv_mask: Val) -> Val {
+    if st.is_none() {
+        None
+    } else {
+        vec![
+            al_at(st, 0),
+            al_at(st, 1),
+            al_at(st, 2),
+            xa_dwl_ps_kill_varying(al_at(st, 3), 0, inv_mask, None)
+        ]
+    }
+}
+
+/// Meet two parameter lists component-wise (intersection of reg-masks and, when `fp`, mem-slots).
+pub fn xa_dwl_ps_meet(a: Val, b: Val, fp: Val, acc: Val) -> Val {
+    if (a.is_none() || b.is_none()) {
+        reverse(acc)
+    } else {
+        let p1 = head(a);
+        let p2 = head(b);
+        xa_dwl_ps_meet(tail(a), tail(b), fp, cons(
+            cons(
+                (head(p1) & head(p2)),
+                (if al_truthy(&(fp)) { xa_dwl_slots_inter(tail(p1), tail(p2), None) } else { None })
+            ),
+            acc
+        ))
+    }
+}
+
+/// Meet two dataflow states `a` and `b` (nil is top / unreached).
+pub fn xa_dwl_st_meet(a: Val, b: Val) -> Val {
+    if a.is_none() {
+        b
+    } else if b.is_none() {
+        a
+    } else {
+        let fp = (if al_truthy(&(al_at(a, 0))) { al_at(b, 0) } else { None });
+        vec![
+            fp,
+            (if (al_truthy(&(fp)) && (al_at(a, 1) == al_at(b, 1))) { al_at(a, 1) } else { None }),
+            (if (al_truthy(&(fp)) && (al_at(a, 2) == al_at(b, 2))) { al_at(a, 2) } else { None }),
+            xa_dwl_ps_meet(al_at(a, 3), al_at(b, 3), fp, None)
+        ]
+    }
+}
+
+/// Apply spill pairs `spills` (`(reg . fp-off)`) to one parameter `(mask . slots)`.
+pub fn xa_dwl_apply_spills(mask: Val, slots: Val, spills: Val) -> Val {
+    if spills.is_none() {
+        slots
+    } else {
+        let sp = head(spills);
+        let r = head(sp);
+        let d = tail(sp);
+        let s1 = xa_dwl_slot_kill_rng(slots, d, al_wrap((d + 8)), None);
+        let s2 = (if (!((mask & xa_dwl_bit(r)) == 0)) { xa_dwl_slot_add(s1, d, None) } else { s1 });
+        xa_dwl_apply_spills(mask, s2, tail(spills))
+    }
+}
+
+/// Apply reload pairs `loads` (`(dst . fp-off)`) to one parameter `(mask . slots)`, returning updated `mask`.
+pub fn xa_dwl_apply_loads(mask: Val, slots: Val, loads: Val, a64: Val) -> Val {
+    if loads.is_none() {
+        mask
+    } else {
+        let ld = head(loads);
+        let r = head(ld);
+        let d = tail(ld);
+        let m1 = (mask & xa_dwl_not(xa_dwl_bit(r), a64));
+        let m2 = (if al_truthy(&(xa_dwl_slot_has_p(slots, d))) { (m1 | xa_dwl_bit(r)) } else { m1 });
+        xa_dwl_apply_loads(m2, slots, tail(loads), a64)
+    }
+}
+
+/// Transfer one parameter `(mask . slots)` through a single instruction's decoded effects.
+pub fn xa_dwl_step_one_p(p: Val, eff: Val, fp_ok: Val, clear_mem: Val, spills: Val, loads: Val, s: Val, i: Val, end: Val, w: Val, x16o: Val, x17o: Val, a64: Val) -> Val {
+    let m0 = head(p);
+    let s0 = (if (al_truthy(&(clear_mem)) || (!al_truthy(&(fp_ok)))) { None } else { tail(p) });
+    let k = head(eff);
+    if (k == 4) {
+        cons(0, None)
+    } else {
+        let s1 = (if (!al_truthy(&(fp_ok))) { None } else { (if (!spills.is_none()) { xa_dwl_apply_spills(m0, s0, spills) } else { (if s0.is_none() { None } else { xa_dwl_slot_kill_inst(s0, s, i, end, w, x16o, x17o, a64, None) }) }) });
+        let m1 = (if (!loads.is_none()) { xa_dwl_apply_loads(m0, s0, loads, a64) } else { (if (k == 1) { (m0 & xa_dwl_not(head(tail(eff)), a64)) } else { (if (k == 2) { {
+            let dstb = xa_dwl_bit(head(tail(eff)));
+            if ((m0 & xa_dwl_bit(nth(2, eff))) == 0) {
+                (m0 & xa_dwl_not(dstb, a64))
+            } else {
+                ((m0 & xa_dwl_not(dstb, a64)) | dstb)
+            }
+        } } else { (if (k == 3) { (m0 & xa_dwl_not((if al_truthy(&(a64)) { xa_dwl_call_mask_a64() } else { xa_dwl_call_mask() }), a64)) } else { m0 }) }) }) });
+        cons(m1, s1)
+    }
+}
+
+/// Transfer all parameters in `ps` through one instruction.
+pub fn xa_dwl_step_ps(ps: Val, eff: Val, fp_ok: Val, clear_mem: Val, spills: Val, loads: Val, s: Val, i: Val, end: Val, w: Val, x16o: Val, x17o: Val, a64: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xa_dwl_step_ps(tail(ps), eff, fp_ok, clear_mem, spills, loads, s, i, end, w, x16o, x17o, a64, cons(
+            xa_dwl_step_one_p(head(ps), eff, fp_ok, clear_mem, spills, loads, s, i, end, w, x16o, x17o, a64),
+            acc
+        ))
+    }
+}
+
+/// Transfer full dataflow state `st` across instruction `[rel, nxt)` (`pk`): returns `(post-st . call-p)`.
+pub fn xa_dwl_step_inst(st: Val, s: Val, off: Val, rel: Val, nxt: Val, pk: Val, a64: Val) -> Val {
+    let i = al_wrap((off + rel));
+    let end = al_wrap((off + nxt));
+    let w = (if al_truthy(&(a64)) { xa_dwa_word(s, i) } else { 0 });
+    let eff = (if al_truthy(&(a64)) { xa_dwl_effect_a64(w) } else { xa_dwl_effect(s, i, end) });
+    let kind = xa_dwc_pk_kind(pk);
+    let fp0 = al_at(st, 0);
+    let x16o = al_at(st, 1);
+    let x17o = al_at(st, 2);
+    let setup_p = (kind == 5);
+    let td_p = (if (!al_truthy(&(setup_p))) { xa_dwl_frame_teardown_p(pk, a64) } else { None });
+    let fp1 = (if al_truthy(&(setup_p)) { true } else { (if al_truthy(&(td_p)) { None } else { fp0 }) });
+    let clear_mem = if al_truthy(&(setup_p)) {
+        setup_p
+    } else {
+        (if al_truthy(&(td_p)) { td_p } else { (!al_truthy(&(fp1))) })
+    };
+    let spills = if (al_truthy(&(fp0)) && (!al_truthy(&(clear_mem)))) {
+        if al_truthy(&(a64)) {
+            xa_dwl_a64_fp_mem_ops(w, x16o, x17o, None)
+        } else {
+            {
+                let mv = xa_dwl_x64_fp_mov(s, i, end, 137);
+                if mv.is_none() {
+                    None
+                } else {
+                    vec![mv]
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let loads = if (al_truthy(&(fp0)) && (!al_truthy(&(clear_mem)))) {
+        if al_truthy(&(a64)) {
+            xa_dwl_a64_fp_mem_ops(w, x16o, x17o, true)
+        } else {
+            {
+                let mv = xa_dwl_x64_fp_mov(s, i, end, 139);
+                if mv.is_none() {
+                    None
+                } else {
+                    vec![mv]
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let ps1 = xa_dwl_step_ps(al_at(st, 3), eff, fp1, clear_mem, spills, loads, s, i, end, w, x16o, x17o, a64, None);
+    let nx = if (al_truthy(&(a64)) && al_truthy(&(fp1)) && (!al_truthy(&(setup_p)))) {
+        xa_dwl_a64_track_x1617(w, eff, x16o, x17o)
+    } else {
+        cons(None, None)
+    };
+    cons(vec![fp1, head(nx), tail(nx), ps1], (head(eff) == 3))
+}
+
+/// Propagate edge state `edge` into `in-map` at target `tg`: returns `(in-map1 . changed-p)`.
+pub fn xa_dwl_df_edge(in_map: Val, tg: Val, edge: Val, changed: Val) -> Val {
+    let old = in_map.get(tg);
+    let nv = xa_dwl_st_meet(old, edge);
+    if (old == nv) {
+        cons(in_map, changed)
+    } else {
+        cons(map_put(in_map, tg, nv), true)
+    }
+}
+
+/// Propagate edge state `edge` from `rel` to every jump-table target in `tgs`, killing loop-varying parameters
+/// on backward edges (`tg <= rel`): returns `(in-map1 . changed-p)`.
+pub fn xa_dwl_df_edges(in_map: Val, tgs: Val, edge: Val, rel: Val, inv_mask: Val, changed: Val) -> Val {
+    if tgs.is_none() {
+        cons(in_map, changed)
+    } else {
+        let tg = head(tgs);
+        let e1 = (if (tg <= rel) { xa_dwl_st_kill_varying(edge, inv_mask) } else { edge });
+        let r = xa_dwl_df_edge(in_map, tg, e1, changed);
+        xa_dwl_df_edges(head(r), tail(tgs), edge, rel, inv_mask, tail(r))
+    }
+}
+
+/// One forward dataflow sweep over ascending `decs`: returns `(in-map1 . changed-p)`.
+/// Any backward edge (`tg <= rel`) kills entry-value homes for parameters not proven loop-invariant in `inv-mask`.
+pub fn xa_dwl_df_sweep(decs: Val, s: Val, off: Val, fnlen: Val, tgts: Val, jt_rels: Val, in_map: Val, cur: Val, changed: Val, inv_mask: Val, a64: Val) -> Val {
+    if decs.is_none() {
+        cons(in_map, changed)
+    } else {
+        let d = head(decs);
+        let rel = head(d);
+        let pk = tail(d);
+        let nxt = al_wrap((rel + xa_dwc_pk_len(pk)));
+        let st = xa_dwl_st_meet(cur, in_map.get(rel));
+        if st.is_none() {
+            xa_dwl_df_sweep(tail(decs), s, off, fnlen, tgts, jt_rels, in_map, None, changed, inv_mask, a64)
+        } else {
+            let r0 = if tgts.contains_key(rel) {
+                xa_dwl_df_edge(in_map, rel, st, changed)
+            } else {
+                cons(in_map, changed)
+            };
+            let im0 = head(r0);
+            let ch0 = tail(r0);
+            let sr = xa_dwl_step_inst(st, s, off, rel, nxt, pk, a64);
+            let post = head(sr);
+            let kind = xa_dwc_pk_kind(pk);
+            let tg = (if ((kind == 9) || (kind == 10)) { xa_dwc_ev_target(d, fnlen, a64) } else { -1 });
+            let r1 = (if (tg >= 0) { xa_dwl_df_edge(im0, tg, (if (tg <= rel) { xa_dwl_st_kill_varying(post, inv_mask) } else { post }), ch0) } else { (if (kind == 11) { xa_dwl_df_edges(im0, jt_rels, post, rel, inv_mask, ch0) } else { cons(im0, ch0) }) });
+            let cur2 = (if ((kind == 8) || (kind == 9) || (kind == 11) || (kind == 12)) { None } else { post });
+            xa_dwl_df_sweep(tail(decs), s, off, fnlen, tgts, jt_rels, head(r1), cur2, tail(r1), inv_mask, a64)
+        }
+    }
+}
+
+/// Iterate `xa-dwl-df-sweep` until fixed point (at most `left` passes); returns converged `in-map` or nil.
+pub fn xa_dwl_df_fix(decs: Val, s: Val, off: Val, fnlen: Val, tgts: Val, jt_rels: Val, in_map: Val, left: Val, inv_mask: Val, a64: Val) -> Val {
+    let r = xa_dwl_df_sweep(decs, s, off, fnlen, tgts, jt_rels, in_map, None, None, inv_mask, a64);
+    if (!al_truthy(&(tail(r)))) {
+        head(r)
+    } else if (left <= 0) {
+        None
+    } else {
+        xa_dwl_df_fix(decs, s, off, fnlen, tgts, jt_rels, head(r), al_wrap((left - 1)), inv_mask, a64)
     }
 }
 
@@ -531,162 +1165,134 @@ pub fn xa_dwl_low(mask: Val, r: Val) -> Val {
     }
 }
 
-/// One parameter state after effect `eff` of the instruction `[i, nxt)`. A register that loses the value ends its
-/// range at `nxt`, except across a call, where it ends at `i`: a debugger looks a caller frame up at its return
-/// address - 1, inside the call, where the caller-saved registers already hold the callee's values. A surviving copy
-/// (after a call, a callee-saved one) takes over from the same point.
-pub fn xa_dwl_step(p: Val, eff: Val, i: Val, nxt: Val, a64: Val) -> Val {
-    let mask = al_at(p, 0);
-    let k = head(eff);
-    let m2 = (if (k == 1) { (mask & xa_dwl_not(head(tail(eff)), a64)) } else { (if (k == 2) { if ((mask & xa_dwl_bit(nth(2, eff))) == 0) {
-        (mask & xa_dwl_not(xa_dwl_bit(head(tail(eff))), a64))
-    } else {
-        ((mask & xa_dwl_not(xa_dwl_bit(head(tail(eff))), a64)) | xa_dwl_bit(head(tail(eff))))
-    } } else { (if (k == 3) { (mask & xa_dwl_not((if al_truthy(&(a64)) { xa_dwl_call_mask_a64() } else { xa_dwl_call_mask() }), a64)) } else { (if (k == 4) { 0 } else { mask }) }) }) });
-    let prim = al_at(p, 1);
-    let cut = (if (k == 3) { i } else { nxt });
-    if ((prim >= 0) && (!((m2 & xa_dwl_bit(prim)) == 0))) {
-        vec![m2, prim, al_at(p, 2), al_at(p, 3)]
-    } else {
-        vec![
-            m2,
-            (if (m2 == 0) { -1 } else { xa_dwl_low(m2, 0) }),
-            cut,
-            if ((prim >= 0) && (al_at(p, 2) < cut)) {
-                cons(vec![al_at(p, 2), cut, prim], al_at(p, 3))
-            } else {
-                al_at(p, 3)
-            }
-        ]
-    }
-}
-
 /// Complement of `x` within the target's general-purpose register bits (16 on x86-64, 31 on AArch64).
 pub fn xa_dwl_not(x: Val, a64: Val) -> Val {
     let all = (if al_truthy(&(a64)) { 2147483647 } else { 65535 });
     ((x ^ all) & all)
 }
 
-/// States of all parameters after effect `eff` of the instruction `[i, nxt)`.
-pub fn xa_dwl_step_all(ps: Val, eff: Val, i: Val, nxt: Val, acc: Val, a64: Val) -> Val {
-    if ps.is_none() {
-        reverse(acc)
+/// Bitmask of preferred callee-saved GPRs for parameter home selection (`rbx/r14/r15` on x64; `x19..x25` on AArch64).
+pub fn xa_dwl_cs_pref_mask(a64: Val) -> Val {
+    if al_truthy(&(a64)) {
+        66584576
     } else {
-        xa_dwl_step_all(tail(ps), eff, i, nxt, cons(xa_dwl_step(head(ps), eff, i, nxt, a64), acc), a64)
+        49160
     }
 }
 
-/// Ranges of all parameters, closing every open range at `e`; each list ascending.
-pub fn xa_dwl_close(ps: Val, e: Val, acc: Val) -> Val {
-    if ps.is_none() {
-        reverse(acc)
-    } else {
-        let p = head(ps);
-        let rs = if ((al_at(p, 1) >= 0) && (al_at(p, 2) < e)) {
-            cons(vec![al_at(p, 2), e, al_at(p, 1)], al_at(p, 3))
-        } else {
-            al_at(p, 3)
-        };
-        xa_dwl_close(tail(ps), e, cons(reverse(rs), acc))
-    }
-}
-
-/// True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
-/// that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
-pub fn xa_dwl_call_stub_p(s: Val, off: Val, fnlen: Val, nxt: Val, pk: Val, tcnt: Val, a64: Val) -> Val {
-    if ((xa_dwc_pk_kind(pk) == 10) && (tcnt.get(nxt) == 1)) {
-        let ctgt = al_wrap((nxt + xa_dwc_pk_arg(pk)));
-        if ((ctgt >= 0) && (ctgt < fnlen) && (tcnt.get(ctgt) == 1)) {
-            let pk1 = if al_truthy(&(a64)) {
-                xa_dwa_decode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
-            } else {
-                xa_dwc_decode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
-            };
-            if ((!(pk1 == 0)) && (xa_dwc_pk_kind(pk1) == 18)) {
-                let c2 = al_wrap((ctgt + xa_dwc_pk_len(pk1)));
-                let pk2 = if al_truthy(&(a64)) {
-                    xa_dwa_decode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
-                } else {
-                    xa_dwc_decode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
-                };
-                (
-                    (!(pk2 == 0)) &&
-                    (
-                        (xa_dwc_pk_kind(pk2) == 9) &&
-                        (al_wrap((al_wrap((c2 + xa_dwc_pk_len(pk2))) + xa_dwc_pk_arg(pk2))) == nxt)
-                    )
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+/// True when `home` (integer GPR or `(mem . fp-off)`) is still valid in parameter state `p` (`(mask . slots)`).
+pub fn xa_dwl_home_valid_p(home: Val, p: Val) -> Val {
+    if home.is_none() {
+        None
+    } else if numberp(home) {
+        (!((head(p) & xa_dwl_bit(home)) == 0))
+    } else if (pairp(home) && al_eq(head(home), sym("mem"))) {
+        xa_dwl_slot_has_p(tail(p), tail(home))
     } else {
         None
     }
 }
 
-/// True when an AArch64 conditional branch `pk` at `[i, nxt)` is a widened external branch `(b.cond i+8; b external)`
-/// whose resume offset `i+8` has no other internal predecessor (`tcnt[i+8] == 1`), as emitted by the stack guard.
-pub fn xa_dwl_a64_far_trap_p(s: Val, off: Val, fnlen: Val, nxt: Val, pk: Val, tcnt: Val, a64: Val) -> Val {
-    if (al_truthy(&(a64)) &&
-        (xa_dwc_pk_kind(pk) == 10) &&
-        (xa_dwc_pk_arg(pk) == 4) &&
-        (al_wrap((nxt + 4)) < fnlen) &&
-        (tcnt.get(al_wrap((nxt + 4))) == 1)) {
-        let pk1 = xa_dwa_decode(s, al_wrap((off + nxt)), al_wrap((off + fnlen)));
-        if (!(pk1 == 0)) {
-            if (xa_dwc_pk_kind(pk1) == 12) {
-                true
-            } else {
-                if (xa_dwc_pk_kind(pk1) == 9) {
-                    {
-                        let tg = al_wrap((al_wrap((nxt + 4)) + xa_dwc_pk_arg(pk1)));
-                        ((tg < 0) || (tg >= fnlen))
-                    }
-                } else {
-                    None
-                }
-            }
+/// Choose the best home for parameter state `p`: keep `cur-home` if still valid, else prefer callee-saved GPR,
+/// else lowest GPR, else first frame slot, else nil.
+pub fn xa_dwl_pick_home(cur_home: Val, p: Val, a64: Val) -> Val {
+    if al_truthy(&(xa_dwl_home_valid_p(cur_home, p))) {
+        cur_home
+    } else {
+        let m = head(p);
+        let csm = (m & xa_dwl_cs_pref_mask(a64));
+        if (!(csm == 0)) {
+            xa_dwl_low(csm, 0)
+        } else if (!(m == 0)) {
+            xa_dwl_low(m, 0)
+        } else if pairp(tail(p)) {
+            cons(sym("mem"), head(tail(p)))
         } else {
             None
         }
-    } else {
-        None
     }
 }
 
-/// Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
-/// `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub or AArch64
-/// widened external trap branch.
-pub fn xa_dwl_walk(s: Val, off: Val, fnlen: Val, i: Val, tcnt: Val, skip_p: Val, ps: Val, a64: Val) -> Val {
-    if ((i >= fnlen) || ((!al_truthy(&(skip_p))) && (i > 0) && tcnt.contains_key(i))) {
-        xa_dwl_close(ps, i, None)
+/// Update per-parameter range accumulators `#(home start end ranges)` for instruction `[rel, nxt)` with state `ps`.
+/// Splits contiguous ranges at branch targets (`tgt-p`) so no single `.debug_loc` entry straddles an incoming branch.
+pub fn xa_dwl_emit_step(accs: Val, ps: Val, rel: Val, nxt: Val, tgt_p: Val, a64: Val, out: Val) -> Val {
+    if accs.is_none() {
+        reverse(out)
     } else {
-        let pk = if al_truthy(&(a64)) {
-            xa_dwa_decode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
-        } else {
-            xa_dwc_decode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
-        };
-        if (pk == 0) {
-            xa_dwl_close(ps, i, None)
-        } else {
-            let nxt = al_wrap((i + xa_dwc_pk_len(pk)));
-            let far_p = xa_dwl_a64_far_trap_p(s, off, fnlen, nxt, pk, tcnt, a64);
-            if al_truthy(&(far_p)) {
-                xa_dwl_walk(s, off, fnlen, al_wrap((nxt + 4)), tcnt, true, ps, a64)
+        let a = head(accs);
+        let ch = al_at(a, 0);
+        let cs = al_at(a, 1);
+        let ce = al_at(a, 2);
+        let rs = al_at(a, 3);
+        let nh = (if ps.is_none() { None } else { xa_dwl_pick_home(ch, head(ps), a64) });
+        let na = (if ((!nh.is_none()) && (nh == ch) && (ce == rel) && (!al_truthy(&(tgt_p)))) { vec![ch, cs, nxt, rs] } else { {
+            let rs1 = (if ((!ch.is_none()) && (cs < ce)) { cons(vec![cs, ce, ch], rs) } else { rs });
+            if nh.is_none() {
+                vec![None, 0, 0, rs1]
             } else {
-                let stub_p = xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt, a64);
-                let eff = (if al_truthy(&(stub_p)) { vec![3] } else { (if al_truthy(&(a64)) { xa_dwl_effect_a64(xa_dwa_word(s, al_wrap((off + i)))) } else { xa_dwl_effect(s, al_wrap((off + i)), al_wrap((off + nxt))) }) });
-                let ps2 = xa_dwl_step_all(ps, eff, i, nxt, None, a64);
-                if (head(eff) == 0) {
-                    xa_dwl_close(ps2, nxt, None)
-                } else {
-                    xa_dwl_walk(s, off, fnlen, nxt, tcnt, stub_p, ps2, a64)
-                }
+                vec![nh, rel, nxt, rs1]
             }
+        } });
+        xa_dwl_emit_step(tail(accs), (if ps.is_none() { None } else { tail(ps) }), rel, nxt, tgt_p, a64, cons(na, out))
+    }
+}
+
+/// Build initial empty range accumulators for `n` parameters.
+pub fn xa_dwl_emit_init(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_dwl_emit_init(al_wrap((n - 1)), cons(vec![None, 0, 0, None], acc))
+    }
+}
+
+/// Finalize per-parameter range accumulators into ascending `(begin end home)` lists.
+pub fn xa_dwl_emit_finish(accs: Val, out: Val) -> Val {
+    if accs.is_none() {
+        reverse(out)
+    } else {
+        let a = head(accs);
+        let rs = if ((!(al_at(a, 0)).is_none()) && (al_at(a, 1) < al_at(a, 2))) {
+            cons(vec![al_at(a, 1), al_at(a, 2), al_at(a, 0)], al_at(a, 3))
+        } else {
+            al_at(a, 3)
+        };
+        xa_dwl_emit_finish(tail(accs), cons(reverse(rs), out))
+    }
+}
+
+/// Single linear emission pass over `decs` using converged `in-map`, returning per-parameter range lists.
+pub fn xa_dwl_emit_sweep(decs: Val, s: Val, off: Val, tgts: Val, in_map: Val, cur: Val, accs: Val, a64: Val) -> Val {
+    if decs.is_none() {
+        xa_dwl_emit_finish(accs, None)
+    } else {
+        let d = head(decs);
+        let rel = head(d);
+        let pk = tail(d);
+        let nxt = al_wrap((rel + xa_dwc_pk_len(pk)));
+        let tgt_p = tgts.contains_key(rel);
+        let st = xa_dwl_st_meet(cur, in_map.get(rel));
+        if st.is_none() {
+            xa_dwl_emit_sweep(tail(decs), s, off, tgts, in_map, None, xa_dwl_emit_step(accs, None, rel, nxt, tgt_p, a64, None), a64)
+        } else {
+            let sr = xa_dwl_step_inst(st, s, off, rel, nxt, pk, a64);
+            let eff_st = (if al_truthy(&(tail(sr))) { head(sr) } else { st });
+            let accs1 = xa_dwl_emit_step(accs, al_at(eff_st, 3), rel, nxt, tgt_p, a64, None);
+            let kind = xa_dwc_pk_kind(pk);
+            let cur2 = (if ((kind == 8) || (kind == 9) || (kind == 11) || (kind == 12)) { None } else { head(sr) });
+            xa_dwl_emit_sweep(tail(decs), s, off, tgts, in_map, cur2, accs1, a64)
         }
+    }
+}
+
+/// Collect function-relative jump-table target offsets from sorted absolute `jts` within `[flo, fhi)`.
+pub fn xa_dwl_jt_rel_list(jts: Val, flo: Val, fhi: Val, acc: Val) -> Val {
+    if (jts.is_none() || (head(jts) >= fhi)) {
+        reverse(acc)
+    } else if (head(jts) < flo) {
+        xa_dwl_jt_rel_list(tail(jts), flo, fhi, acc)
+    } else {
+        xa_dwl_jt_rel_list(tail(jts), flo, fhi, cons(al_wrap((head(jts) - flo)), acc))
     }
 }
 
@@ -701,15 +1307,45 @@ pub fn xa_dwl_target_counts(xs: Val, m: Val) -> Val {
     }
 }
 
-/// Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
-/// function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
-pub fn xa_dwl_fn_locs(s: Val, off: Val, fnlen: Val, n: Val, a64: Val) -> Val {
-    let dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, a64);
-    if (!al_truthy(&(head(dec)))) {
+/// Per-parameter ascending `(begin end home)` ranges of `n` parameters across all basic blocks of `[off, off+fnlen)`,
+/// killing non-invariant parameters on backward edges (`inv-mask`) and `setq`-mutated parameters at entry (`mut-mask`).
+pub fn xa_dwl_fn_locs_jt_inv(s: Val, off: Val, fnlen: Val, n: Val, a64: Val, jt_rels: Val, inv_mask: Val, mut_mask: Val) -> Val {
+    if ((n <= 0) || (fnlen <= 0)) {
         None
     } else {
-        xa_dwl_walk(s, off, fnlen, 0, xa_dwl_target_counts(xa_dwc_fn_targets(reverse(tail(dec)), fnlen, None, a64), HashMap::new()), None, xa_dwl_init(0, n, None, a64), a64)
+        let dec = xa_dwl_decode_all(s, off, al_wrap((off + fnlen)), off, None, a64);
+        if (!al_truthy(&(head(dec)))) {
+            None
+        } else {
+            let decs = tail(dec);
+            let tlist0 = xa_dwc_fn_targets(decs, fnlen, None, a64);
+            let tlist = xa_dwc_dedup(xa_dwc_isort(append(tlist0, jt_rels)), -1, None);
+            if (!(al_truthy(&(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tlist, a64))))) {
+                None
+            } else {
+                let tgts = xa_dwl_target_counts(tlist, HashMap::new());
+                let im0 = map_put(HashMap::new(), 0, xa_dwl_df_init(n, a64, mut_mask));
+                let im = xa_dwl_df_fix(decs, s, off, fnlen, tgts, jt_rels, im0, 12, inv_mask, a64);
+                if im.is_none() {
+                    None
+                } else {
+                    xa_dwl_emit_sweep(decs, s, off, tgts, im, None, xa_dwl_emit_init(n, None), a64)
+                }
+            }
+        }
     }
+}
+
+/// Per-parameter ascending `(begin end home)` ranges of `n` parameters across all basic blocks of `[off, off+fnlen)`
+/// (fails closed on backward edges when loop invariance is unknown).
+pub fn xa_dwl_fn_locs_jt(s: Val, off: Val, fnlen: Val, n: Val, a64: Val, jt_rels: Val) -> Val {
+    xa_dwl_fn_locs_jt_inv(s, off, fnlen, n, a64, jt_rels, 0, 0)
+}
+
+/// Per-parameter ascending `(begin end home)` ranges (offsets in the function) of `n` parameters of the
+/// function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
+pub fn xa_dwl_fn_locs(s: Val, off: Val, fnlen: Val, n: Val, a64: Val) -> Val {
+    xa_dwl_fn_locs_jt(s, off, fnlen, n, a64, None)
 }
 
 /// DWARF register number of hardware register `r`: on AArch64 x0..x30 map directly to 0..30; on x86-64
@@ -745,17 +1381,29 @@ pub fn xa_dwl_expr_ptr(r: Val, a64: Val) -> Val {
     xa_dwc_bytes(reverse(vec![al_wrap((112 + xa_dwl_dwreg(r, a64))), 0, 55, 32, 26, 159]))
 }
 
+/// Location expression for a parameter home (`r` GPR integer or `(mem . fp-off)` frame-pointer slot).
+pub fn xa_dwl_home_expr(home: Val, a64: Val, ptr_p: Val) -> Val {
+    if (pairp(home) && al_eq(head(home), sym("mem"))) {
+        let base = concat(xa_dw_u8((if al_truthy(&(a64)) { 141 } else { 118 })), xa_dw_sleb(tail(home)));
+        if al_truthy(&(ptr_p)) {
+            concat(base, xa_dwc_bytes(reverse(vec![6, 55, 32, 26, 159])))
+        } else {
+            concat(base, xa_dwc_bytes(reverse(vec![6, 18, 55, 26, 40, 2, 0, 51, 38, 159])))
+        }
+    } else if al_truthy(&(ptr_p)) {
+        xa_dwl_expr_ptr(home, a64)
+    } else {
+        xa_dwl_expr(home, a64)
+    }
+}
+
 /// Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
 pub fn xa_dwl_loclist(rs: Val, base: Val, acc: Val, a64: Val, ptr_p: Val) -> Val {
     if rs.is_none() {
         xa_dw_join(reverse(cons(xa_dw_join(vec![xa_dw_u64(0), xa_dw_u64(0)]), acc)))
     } else {
         let r = head(rs);
-        let e = if al_truthy(&(ptr_p)) {
-            xa_dwl_expr_ptr(nth(2, r), a64)
-        } else {
-            xa_dwl_expr(nth(2, r), a64)
-        };
+        let e = xa_dwl_home_expr(nth(2, r), a64, ptr_p);
         xa_dwl_loclist(tail(rs), base, cons(
             xa_dw_join(
                 vec![
@@ -793,17 +1441,19 @@ pub fn xa_dwl_cu_params(fs: Val, funs: Val, ftypes: Val, img: Val, vb: Val, m: V
         cons(m, xa_dw_join(reverse(loc)))
     } else {
         let f = head(fs);
-        let names = if (al_truthy(&(al_at(f, 3))) &&
+        let rec = if (al_truthy(&(al_at(f, 3))) &&
                 (al_at(f, 6) == 0) &&
                 (!(al_truthy(&(xa_dwl_f64_fn_p(al_at(f, 2), ftypes)))))) {
-            xa_dwl_params(xa_sb_get_val(al_at(f, 2), funs))
+            xa_sb_get_val(al_at(f, 2), funs)
         } else {
             None
         };
+        let names = (if rec.is_none() { None } else { xa_dwl_params(rec) });
         if names.is_none() {
             xa_dwl_cu_params(tail(fs), funs, ftypes, img, vb, m, pos, loc, a64)
         } else {
-            let rngs = xa_dwl_fn_locs(img, al_wrap((al_at(f, 0) - vb)), al_wrap((al_at(f, 1) - al_at(f, 0))), names.len(), a64);
+            let im = xa_dwl_fn_inv(al_at(f, 2), rec, names);
+            let rngs = xa_dwl_fn_locs_jt_inv(img, al_wrap((al_at(f, 0) - vb)), al_wrap((al_at(f, 1) - al_at(f, 0))), names.len(), a64, None, head(im), tail(im));
             let r = xa_dwl_fn_params(names, rngs, al_at(f, 0), pos, loc, None, a64);
             xa_dwl_cu_params(tail(fs), funs, ftypes, img, vb, map_put(m, al_at(f, 0), head(r)), head(tail(r)), tail(tail(r)), a64)
         }
@@ -1741,11 +2391,7 @@ pub fn xa_dwl_param_loc_rels(rs: Val, pos: Val, rel1: Val, ptr_p: Val, acc: Val)
         acc
     } else {
         let r = head(rs);
-        let e = if al_truthy(&(ptr_p)) {
-            xa_dwl_expr_ptr(nth(2, r), true)
-        } else {
-            xa_dwl_expr(nth(2, r), true)
-        };
+        let e = xa_dwl_home_expr(nth(2, r), true, ptr_p);
         let esz = al_wrap((18 + e.len()));
         xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, ptr_p, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
     }
@@ -1809,19 +2455,21 @@ pub fn xa_dwl_cu_all(fs: Val, funs: Val, ftypes: Val, img: Val, vb: Val, fn_loca
         let flo = al_at(f, 0);
         let fhi = al_at(f, 1);
         let jts1 = xa_dws_skip_below(jts, flo);
-        let pnames = if ((!funs.is_none()) &&
+        let rec = if ((!funs.is_none()) &&
                 al_truthy(&(al_at(f, 3))) &&
                 (al_at(f, 6) == 0) &&
                 (!(al_truthy(&(xa_dwl_f64_fn_p(al_at(f, 2), ftypes)))))) {
-            xa_dwl_params(xa_sb_get_val(al_at(f, 2), funs))
+            xa_sb_get_val(al_at(f, 2), funs)
         } else {
             None
         };
+        let pnames = (if rec.is_none() { None } else { xa_dwl_params(rec) });
         let ptys = (if pnames.is_none() { None } else { xa_dwl_fn_ptypes(al_at(f, 2), ftypes) });
+        let im = (if pnames.is_none() { cons(0, 0) } else { xa_dwl_fn_inv(al_at(f, 2), rec, pnames) });
         let pr = if pnames.is_none() {
             vec![None, pos, loc, rels]
         } else {
-            xa_dwl_fn_params_rel(pnames, ptys, xa_dwl_fn_locs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), pnames.len(), a64), flo, pos, loc, rels, None, a64, rel1)
+            xa_dwl_fn_params_rel(pnames, ptys, xa_dwl_fn_locs_jt_inv(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), pnames.len(), a64, xa_dwl_jt_rel_list(jts1, flo, fhi, None), head(im), tail(im)), flo, pos, loc, rels, None, a64, rel1)
         };
         let pm1 = (if (nth(0, pr)).is_none() { pm } else { map_put(pm, flo, nth(0, pr)) });
         let lhit = if (al_truthy(&(al_at(f, 3))) && mapp(fn_locals_map)) {

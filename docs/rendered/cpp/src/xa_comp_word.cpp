@@ -439,6 +439,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(int64_t{1}, "rt_b_secret_slot_random", "rt_clo_secret_slot_random");
   } else if (al_equal(name, "secret-slot-len")) {
     return al_list(int64_t{1}, "rt_b_secret_slot_len", "rt_clo_secret_slot_len");
+  } else if (al_equal(name, "secret-slot-live-p")) {
+    return al_list(int64_t{1}, "rt_b_secret_slot_live_p", "rt_clo_secret_slot_live_p");
+  } else if (al_equal(name, "secret-slot-slice")) {
+    return al_list(int64_t{3}, "rt_b_secret_slot_slice", "rt_clo_secret_slot_slice");
+  } else if (al_equal(name, "secret-slot-concat")) {
+    return al_list(int64_t{2}, "rt_b_secret_slot_concat", "rt_clo_secret_slot_concat");
   } else if (al_equal(name, "secret-slot-wipe!")) {
     return al_list(int64_t{1}, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe");
   } else if (al_equal(name, "secret-slot-aead-seal")) {
@@ -687,6 +693,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(argc, int64_t{1}) &&
     al_truthy(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))) {
     return int64_t{1};
+  } else if (al_equal(argc, int64_t{2}) && al_equal(hn, "secret-slot-concat")) {
+    return int64_t{1};
+  } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "secret-slot-slice")) {
+    return int64_t{1};
   } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "secret-slot-aead-seal")) {
     return "str";
   } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "secret-slot-aead-seal-into")) {
@@ -769,7 +779,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(argc, int64_t{1}) && al_equal(hn, "secret-slot-from-bytes")) {
     return "str";
   } else if (al_equal(argc, int64_t{1}) &&
-    al_truthy(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!"))) {
+    al_truthy(xa_str_in(
+      hn,
+      "secret-slot-random",
+      "secret-slot-len",
+      "secret-slot-live-p",
+      "secret-slot-wipe!"
+    ))) {
+    return int64_t{1};
+  } else if (al_equal(argc, int64_t{2}) && al_equal(hn, "secret-slot-concat")) {
+    return int64_t{1};
+  } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "secret-slot-slice")) {
     return int64_t{1};
   } else if (al_equal(argc, int64_t{5}) &&
     al_truthy(xa_str_in(hn, "secret-slot-aead-seal", "secret-slot-aead-open"))) {
@@ -965,6 +985,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_b_secret_slot_from_bytes",
       "rt_b_secret_slot_random",
       "rt_b_secret_slot_len",
+      "rt_b_secret_slot_slice",
+      "rt_b_secret_slot_concat",
       "rt_b_secret_slot_hmac_into",
       "rt_b_secret_slot_hkdf_expand"
     ))) {
@@ -1156,6 +1178,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       "rt_b_bytes_hmac_sha256_mac",
                       "rt_b_secret_slot_aes128_ecb",
                       "rt_b_secret_slot_ct_eq",
+                      "rt_b_secret_slot_concat",
                       "rt_ext_bytes_u8_at",
                       "rt_ext_bytes_u16_at",
                       "rt_ext_bytes_u32_at",
@@ -1222,6 +1245,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 "rt_b_secret_slot_from_bytes",
                 "rt_b_secret_slot_random",
                 "rt_b_secret_slot_len",
+                "rt_b_secret_slot_live_p",
                 "rt_b_secret_slot_wipe"
               );
             }
@@ -1258,6 +1282,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_crc32_ieee_hw",
     "rt_b_secret_slot_hmac_into",
     "rt_b_secret_slot_hkdf_iv12",
+    "rt_b_secret_slot_slice",
     "rt_b_u8_vec_set_u16",
     "rt_fbip_u8_vec_set_u16",
     "rt_b_u8_vec_set_u32",

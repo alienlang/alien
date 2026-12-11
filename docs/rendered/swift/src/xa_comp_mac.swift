@@ -4167,7 +4167,8 @@ func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
             "futurep",
             "unix-close",
             "ffi-ptr-null?",
-            "shm-ring-close"
+            "shm-ring-close",
+            "secret-slot-live-p"
         ) != nil {
             return "bool"
         } else {

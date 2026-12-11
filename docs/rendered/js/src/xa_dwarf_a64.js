@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 23 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 33 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -26,6 +26,14 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -508,6 +516,200 @@ function xaDwaCsMark(evs, p, acc) {
     return xaDwcRevOnto(cons(cons(p, xaDwcPk(4n, 21n, 0n)), acc), evs);
   } else {
     return xaDwaCsMark(tail(evs), p, cons(head(evs), acc));
+  }
+}
+
+/**
+ * Scan AArch64 `[off + p, off + fnlen)` for the C-ABI trampoline prologue `sub sp, sp, #frame_sz` (`frame_sz >= 416`)
+ * followed by sequential `stp`/`str` saves of x29, x30, x19..x28 and d8..d15. Returns `#(p frame-sz saves)` or nil.
+ */
+function xaDwaFfiFindPro(s, off, fnlen, p) {
+  if ((al_wrap((p + 44n)) > fnlen)) {
+    return null;
+  } else {
+    const w = xaDwaWord(s, al_wrap((off + p)));
+    if (((w & 4286579711n) === 3506439167n)) {
+      const fsz = xaDwaAddsubImm(w);
+      if (((fsz >= 416n) && ((fsz & 15n) === 0n))) {
+        const sv = xaDwaFfiScanSaves(s, off, fnlen, al_wrap((p + 4n)), fsz, 0n, 0n, null);
+        if ((!(sv === null))) {
+          return [p, fsz, sv];
+        } else {
+          return xaDwaFfiFindPro(s, off, fnlen, al_wrap((p + 4n)));
+        }
+      } else {
+        return xaDwaFfiFindPro(s, off, fnlen, al_wrap((p + 4n)));
+      }
+    } else {
+      return xaDwaFfiFindPro(s, off, fnlen, al_wrap((p + 4n)));
+    }
+  }
+}
+
+/** True when `r` is a C callee-saved AArch64 GPR (`x19..x28`, `x29`, `x30`). */
+function xaDwaFfiGprP(r) {
+  return (al_bool((r >= 19n)) && al_bool((r <= 30n)));
+}
+
+/** True when `r` is a C callee-saved AArch64 FPR (`d8..d15`). */
+function xaDwaFfiFprP(r) {
+  return (al_bool((r >= 8n)) && al_bool((r <= 15n)));
+}
+
+/**
+ * Collect sequential 64-bit `stp`/`str` saves of C callee-saved regs (`x19..x30`, `d8..d15`) into `[sp, #off]`.
+ * Returns ascending `(after-off . (dwreg . cfa-slot))` list once all 12 GPRs and 8 FPRs are seen, else nil.
+ */
+function xaDwaFfiScanSaves(s, off, fnlen, p, fsz, gmask, fmask, acc) {
+  if (((gmask === 4095n) && (fmask === 255n))) {
+    return reverse(acc);
+  } else if ((al_wrap((p + 4n)) >= fnlen)) {
+    return null;
+  } else {
+    const w = xaDwaWord(s, al_wrap((off + p)));
+    const hi = (w & 4290773984n);
+    const rt = (w & 31n);
+    const rt2 = ((w >> 10n) & 31n);
+    const p1 = al_wrap((p + 4n));
+    if (((hi === 2835350496n) && al_truthy(xaDwaFfiGprP(rt)) && al_truthy(xaDwaFfiGprP(rt2)))) {
+      const so = al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n)));
+      const s1 = al_wrap((fsz - so));
+      const s2 = al_wrap((fsz - al_wrap((so + 8n))));
+      if (((s2 > 0n) && ((s1 & 7n) === 0n))) {
+        return xaDwaFfiScanSaves(s, off, fnlen, p1, fsz, (gmask | (al_wrap((1n << (al_wrap((rt - 19n)) & 63n))) | al_wrap((1n << (al_wrap((rt2 - 19n)) & 63n))))), fmask, cons(cons(p1, cons(rt2, s2)), cons(cons(p1, cons(rt, s1)), acc)));
+      } else {
+        return null;
+      }
+    } else if (((hi === 1828717536n) && al_truthy(xaDwaFfiFprP(rt)) && al_truthy(xaDwaFfiFprP(rt2)))) {
+      const so = al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n)));
+      const s1 = al_wrap((fsz - so));
+      const s2 = al_wrap((fsz - al_wrap((so + 8n))));
+      if (((s2 > 0n) && ((s1 & 7n) === 0n))) {
+        return xaDwaFfiScanSaves(s, off, fnlen, p1, fsz, gmask, (fmask | (al_wrap((1n << (al_wrap((rt - 8n)) & 63n))) | al_wrap((1n << (al_wrap((rt2 - 8n)) & 63n))))), cons(cons(p1, cons(al_wrap((64n + rt2)), s2)), cons(cons(p1, cons(al_wrap((64n + rt)), s1)), acc)));
+      } else {
+        return null;
+      }
+    } else if (((hi === 4177527776n) && al_truthy(xaDwaFfiGprP(rt)))) {
+      const slot = al_wrap((fsz - al_wrap((8n * ((w >> 10n) & 4095n)))));
+      if (((slot > 0n) && ((slot & 7n) === 0n))) {
+        return xaDwaFfiScanSaves(s, off, fnlen, p1, fsz, (gmask | al_wrap((1n << (al_wrap((rt - 19n)) & 63n)))), fmask, cons(cons(p1, cons(rt, slot)), acc));
+      } else {
+        return null;
+      }
+    } else if (((hi === 4244636640n) && al_truthy(xaDwaFfiFprP(rt)))) {
+      const slot = al_wrap((fsz - al_wrap((8n * ((w >> 10n) & 4095n)))));
+      if (((slot > 0n) && ((slot & 7n) === 0n))) {
+        return xaDwaFfiScanSaves(s, off, fnlen, p1, fsz, gmask, (fmask | al_wrap((1n << (al_wrap((rt - 8n)) & 63n)))), cons(cons(p1, cons(al_wrap((64n + rt)), slot)), acc));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Scan backward from `p` (just before `add sp, sp, #fsz; ret`) for sequential `ldp`/`ldr` restores from `[sp, #off]`.
+ * Returns ascending `(after-off . dwreg)` list or nil.
+ */
+function xaDwaFfiScanLoads(s, off, p, acc) {
+  if ((p < 0n)) {
+    return acc;
+  } else {
+    const w = xaDwaWord(s, al_wrap((off + p)));
+    const hi = (w & 4290773984n);
+    const rt = (w & 31n);
+    const rt2 = ((w >> 10n) & 31n);
+    const p1 = al_wrap((p + 4n));
+    if (((hi === 2839544800n) && al_truthy(xaDwaFfiGprP(rt)) && al_truthy(xaDwaFfiGprP(rt2)))) {
+      return xaDwaFfiScanLoads(s, off, al_wrap((p - 4n)), cons(cons(p1, rt), cons(cons(p1, rt2), acc)));
+    } else if (((hi === 1832911840n) && al_truthy(xaDwaFfiFprP(rt)) && al_truthy(xaDwaFfiFprP(rt2)))) {
+      return xaDwaFfiScanLoads(s, off, al_wrap((p - 4n)), cons(cons(p1, al_wrap((64n + rt))), cons(cons(p1, al_wrap((64n + rt2))), acc)));
+    } else if (((hi === 4181722080n) && al_truthy(xaDwaFfiGprP(rt)))) {
+      return xaDwaFfiScanLoads(s, off, al_wrap((p - 4n)), cons(cons(p1, rt), acc));
+    } else if (((hi === 4248830944n) && al_truthy(xaDwaFfiFprP(rt)))) {
+      return xaDwaFfiScanLoads(s, off, al_wrap((p - 4n)), cons(cons(p1, al_wrap((64n + rt))), acc));
+    } else {
+      return acc;
+    }
+  }
+}
+
+/** Emit `DW_CFA_offset` (reg < 64) or `DW_CFA_offset_extended` (reg >= 64) onto reversed `ops`. */
+function xaDwaFfiEmitOff(r, slot, ops) {
+  const f = al_wrap(al_div(slot, 8n));
+  if ((r < 64n)) {
+    return xaDwcUleb(f, cons((128n | r), ops));
+  } else {
+    return xaDwcUleb(f, xaDwcUleb(r, cons(5n, ops)));
+  }
+}
+
+/** Emit `DW_CFA_restore` (reg < 64) or `DW_CFA_restore_extended` (reg >= 64) onto reversed `ops`. */
+function xaDwaFfiEmitRes(r, ops) {
+  if ((r < 64n)) {
+    return cons((192n | r), ops);
+  } else {
+    return xaDwcUleb(r, cons(6n, ops));
+  }
+}
+
+/** Emit save rows `(off . (dwreg . slot))` onto `(loc . ops)`. */
+function xaDwaFfiEmitSaves(saves, loc, ops) {
+  if ((saves === null)) {
+    return cons(loc, ops);
+  } else {
+    const sv = head(saves);
+    const p = head(sv);
+    const ops1 = xaDwaFfiEmitOff(head(tail(sv)), tail(tail(sv)), xaDwcEmitAdvance((al_wrap((p - loc)) >> 2n), ops));
+    return xaDwaFfiEmitSaves(tail(saves), p, ops1);
+  }
+}
+
+/** Emit restore rows `(off . dwreg)` onto `(loc . ops)`. */
+function xaDwaFfiEmitLoads(loads, loc, ops) {
+  if ((loads === null)) {
+    return cons(loc, ops);
+  } else {
+    const ld = head(loads);
+    const p = head(ld);
+    const ops1 = xaDwaFfiEmitRes(tail(ld), xaDwcEmitAdvance((al_wrap((p - loc)) >> 2n), ops));
+    return xaDwaFfiEmitLoads(tail(loads), p, ops1);
+  }
+}
+
+/** Reversed CFI instructions for an AArch64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one. */
+function xaDwaFfiFnOps(s, off, fnlen) {
+  if (((fnlen < 96n) || (!((fnlen & 3n) === 0n)))) {
+    return null;
+  } else {
+    const pro = xaDwaFfiFindPro(s, off, fnlen, 0n);
+    if ((pro === null)) {
+      return null;
+    } else {
+      const p0 = al_at(pro, 0n);
+      const fsz = al_at(pro, 1n);
+      const saves = al_at(pro, 2n);
+      const addP = al_wrap((fnlen - 8n));
+      const wAdd = xaDwaWord(s, al_wrap((off + addP)));
+      const wRet = xaDwaWord(s, al_wrap((off + al_wrap((fnlen - 4n)))));
+      const epiOk = (
+        al_bool((wRet === 3596551104n)) &&
+        (al_bool(((wAdd & 4286579711n) === 2432697343n)) && al_bool((xaDwaAddsubImm(wAdd) === fsz)))
+      );
+      const loads = (al_truthy(epiOk) ? xaDwaFfiScanLoads(s, off, al_wrap((addP - 4n)), null) : null);
+      if ((loads === null)) {
+        return null;
+      } else {
+        const p1 = al_wrap((p0 + 4n));
+        const o0 = xaDwcUleb(fsz, cons(14n, xaDwcEmitAdvance((p1 >> 2n), null)));
+        const r1 = xaDwaFfiEmitSaves(saves, p1, o0);
+        const r2 = xaDwaFfiEmitLoads(loads, head(r1), tail(r1));
+        const pEnd = al_wrap((addP + 4n));
+        return xaDwcUleb(0n, cons(14n, xaDwcEmitAdvance((al_wrap((pEnd - head(r2))) >> 2n), tail(r2))));
+      }
+    }
   }
 }
 

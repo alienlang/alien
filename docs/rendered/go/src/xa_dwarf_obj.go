@@ -858,14 +858,27 @@ func xaDwoTargetSym(k any) any {
 	}
 }
 
-// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
-// written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+// or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
 func xaDwoRela(rels any, acc any, a64 any) any {
 	if (rels == nil) {
 		return xaDwJoin(reverse(acc))
 	} else {
 		r := alHead(rels)
-		ty := func() any { if alTruthy(a64) { return func() any { if (nth(1, r) == 1) { return 257 }; return 258 }() }; return nth(1, r) }()
+		rt := nth(1, r)
+		ty := func() any {
+			if alTruthy(a64) {
+				if (rt == 1) {
+					return 257
+				} else if (rt == 2) {
+					return 261
+				} else {
+					return 258
+				}
+			} else {
+				return rt
+			}
+		}()
 		return xaDwoRela(
 			alTail(rels),
 			alCons(xaDwJoin([]any{xaDwU64(nth(0, r)), xaDwU32(ty), xaDwU32(xaDwoTargetSym(nth(2, r))), xaDwU64(nth(3, r))}), acc),
@@ -988,7 +1001,7 @@ func xaDwoKeep(h any, nm any, d any) any {
 }
 
 // Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-func xaDwoSections(b any, hs any, names any, dw any, frames any, frel any, symtab any, a64 any) any {
+func xaDwoSections(b any, hs any, names any, dw any, frames any, frel any, eh any, ehrel any, symtab any, a64 any) any {
 	h := func(i any) any {
 		return nth(i, hs)
 	}
@@ -1018,6 +1031,20 @@ func xaDwoSections(b any, hs any, names any, dw any, frames any, frel any, symta
 		xaDwSec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xaDwoRela(frel, nil, a64)),
 		xaDwSec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 7)),
 		xaDwSec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, alAt(dw, 8)),
+		xaDwSec(
+			".eh_frame",
+			func() any { if alTruthy(a64) { return 1 }; return 1879048193 }(),
+			2,
+			0,
+			0,
+			0,
+			0,
+			0,
+			8,
+			0,
+			eh,
+		),
+		xaDwSec(".rela.eh_frame", 4, 64, 0, 0, 0, 6, 22, 8, 24, xaDwoRela(ehrel, nil, a64)),
 	}
 }
 
@@ -1170,8 +1197,10 @@ func xaDwoAddChecked(b any, hs any, dbg any, a64 any, extra any) any {
 		alWrap((alLen(rsrcs) + 1)),
 	}
 	fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), alLen(text), ctx, nil), alAt(sc, 2))
-	fr := xaDwcDebugFrame(text, 0, xaDwCfiFuncs(fs, 0, nil), a64)
+	cf := xaDwCfiFuncs(fs, 0, nil)
+	fr := xaDwDebugFrame(text, 0, cf, a64)
 	frel := xaDwoFrameRel(alAt(fr, 3), nil)
+	eh := xaDwEhFrame(text, cf, a64)
 	disp := xaDwDisplay(dbg)
 	ufs := xaDwFilterUser(fs, true, nil)
 	ex := xaDwoBuildExtra(ufs, text, sc, extra, a64, nil, xaDwScanStructs(usrcs))
@@ -1194,6 +1223,8 @@ func xaDwoAddChecked(b any, hs any, dbg any, a64 any, extra any) any {
 			dw,
 			xaDwoZero(alAt(fr, 0), frel),
 			frel,
+			alAt(eh, 0),
+			alAt(eh, 3),
 			xaDwoSymtab(
 				st,
 				strs,
@@ -1856,7 +1887,7 @@ func xaDwarfObjMachoAddExt(b any, dbg any, symInfo any, extra any) any {
 			alWrap((alLen(rsrcs) + 1)),
 		}
 		fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), textSz, ctx, nil), alAt(sc, 2))
-		fr0 := xaDwcDebugFrame(text, 0, xaDwCfiFuncs(fs, 0, nil), true)
+		fr0 := xaDwDebugFrame(text, 0, xaDwCfiFuncs(fs, 0, nil), true)
 		frels := xaDwoMFrameRels(alAt(fr0, 3), rel1, nil)
 		disp := xaDwDisplay(dbg)
 		ufs := xaDwFilterUser(fs, true, nil)
