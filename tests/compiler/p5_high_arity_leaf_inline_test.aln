@@ -184,16 +184,115 @@
     "(def h (a b) (if (fx<= (chk2 a b) 0) 0 (h (if (fx= a 5) \"boom\" (fx- a 1)) b)))\n"
     "(def main () (fx+ 1 (h 10 1)))\n"))
 
-;; Run loop-header entry-block IPA soundness regressions at both -O1 and -O2.
-(def- run-loop-header-checks ((td str) (alien str)) -> i64 (!io !fs !exec !try)
+;; Reproducer C: high-arity closed-world leaf spilling `(fxand ovf-arg 255)` (op 31 `and r, imm`).
+;; Fails on HEAD^ (tc-ovf-leaf-fwd dropped the mask and returned c=15259 instead of 1179).
+(def- ovf-and-spill-repro-src () -> str
+  (cat
+    "(def- leaf-and-spill ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)\n"
+    "                      (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64)) -> i64\n"
+    "  (let* ((m6 (fxand a6 255)) (m7 (fxand a7 255)) (m8 (fxand a8 255))\n"
+    "         (m9 (fxand a9 255)) (m10 (fxand a10 255)) (m11 (fxand a11 255))\n"
+    "         (p0 (fx+ a0 a1)) (p1 (fx+ a2 a3)) (p2 (fx+ a4 a5))\n"
+    "         (p3 (fx* p0 3)) (p4 (fx* p1 5)) (p5 (fx* p2 7))\n"
+    "         (p6 (fx+ p3 p4)) (p7 (fx+ p4 p5)) (p8 (fx+ p5 p3))\n"
+    "         (p9 (fx* p6 11)) (p10 (fx* p7 13)) (p11 (fx* p8 17))\n"
+    "         (p12 (fx+ p9 p10)) (p13 (fx+ p10 p11)) (p14 (fx+ p11 p9))\n"
+    "         (p15 (fx* p12 19)) (p16 (fx* p13 23)) (p17 (fx* p14 29))\n"
+    "         (q0 (fx+ (fx* p15 3) (fx* p16 5))) (q1 (fx+ (fx* p16 7) (fx* p17 11))) (q2 (fx+ (fx* p17 13) (fx* p15 17)))\n"
+    "         (q3 (fx+ (fx* q0 19) (fx* q1 23))) (q4 (fx+ (fx* q1 29) (fx* q2 31))) (q5 (fx+ (fx* q2 37) (fx* q0 41)))\n"
+    "         (q6 (fx+ (fx* q3 43) (fx* q4 47))) (q7 (fx+ (fx* q4 53) (fx* q5 59))) (q8 (fx+ (fx* q5 61) (fx* q3 67)))\n"
+    "         (q9 (fx+ (fx* q6 71) (fx* q7 73))) (q10 (fx+ (fx* q7 79) (fx* q8 83))) (q11 (fx+ (fx* q8 89) (fx* q6 97)))\n"
+    "         (r0 (fx+ q0 (fx+ q1 (fx+ q2 (fx+ q3 (fx+ q4 (fx+ q5 (fx+ q6 (fx+ q7 (fx+ q8 (fx+ q9 (fx+ q10 q11))))))))))))\n"
+    "         (r1 (if (fx= (fxand r0 1) 0) (fx+ r0 1) (fx+ r0 2)))\n"
+    "         (r2 (if (fx= (fxand r1 2) 0) (fx+ r1 3) (fx+ r1 4)))\n"
+    "         (r3 (if (fx= (fxand r2 4) 0) (fx+ r2 5) (fx+ r2 6)))\n"
+    "         (r4 (if (fx= (fxand r3 8) 0) (fx+ r3 7) (fx+ r3 8)))\n"
+    "         (r5 (if (fx= (fxand r4 16) 0) (fx+ r4 9) (fx+ r4 10)))\n"
+    "         (r6 (if (fx= (fxand r5 32) 0) (fx+ r5 11) (fx+ r5 12)))\n"
+    "         (r7 (if (fx= (fxand r6 64) 0) (fx+ r6 13) (fx+ r6 14)))\n"
+    "         (r8 (if (fx= (fxand r7 128) 0) (fx+ r7 15) (fx+ r7 16)))\n"
+    "         (r9 (if (fx= (fxand r8 256) 0) (fx+ r8 17) (fx+ r8 18)))\n"
+    "         (r10 (if (fx= (fxand r9 512) 0) (fx+ r9 19) (fx+ r9 20)))\n"
+    "         (r11 (if (fx= (fxand r10 1024) 0) (fx+ r10 21) (fx+ r10 22)))\n"
+    "         (r12 (if (fx= (fxand r11 2048) 0) (fx+ r11 23) (fx+ r11 24)))\n"
+    "         (r13 (if (fx= (fxand r12 4096) 0) (fx+ r12 25) (fx+ r12 26)))\n"
+    "         (r14 (if (fx= (fxand r13 8192) 0) (fx+ r13 27) (fx+ r13 28)))\n"
+    "         (r15 (if (fx= (fxand r14 16384) 0) (fx+ r14 29) (fx+ r14 30)))\n"
+    "         (r16 (if (fx= (fxand r15 32768) 0) (fx+ r15 31) (fx+ r15 32)))\n"
+    "         (r17 (if (fx= (fxand r16 65536) 0) (fx+ r16 33) (fx+ r16 34)))\n"
+    "         (r18 (if (fx= (fxand r17 131072) 0) (fx+ r17 35) (fx+ r17 36)))\n"
+    "         (r19 (if (fx= (fxand r18 262144) 0) (fx+ r18 37) (fx+ r18 38)))\n"
+    "         (r20 (if (fx= (fxand r19 524288) 0) (fx+ r19 39) (fx+ r19 40))))\n"
+    "    (fx+ m6 (fx+ m7 (fx+ m8 (fx+ m9 (fx+ m10 (fx+ m11 (fxand r20 15)))))))))\n"
+    "(def xa-cli-main () -> i64 (!io)\n"
+    "  (let* ((k (fx+ (len (str (list 1 2 3 4 5 6 7 8))) 2))\n"
+    "         (a (leaf-and-spill (fx+ k 1) (fx+ k 2) (fx+ k 3) (fx+ k 4) (fx+ k 5) (fx+ k 6)\n"
+    "                            (fx+ k 1000) (fx+ k 2000) (fx+ k 3000) (fx+ k 4000) (fx+ k 5000) (fx+ k 6000)))\n"
+    "         (b (leaf-and-spill (fx+ k 2) (fx+ k 3) (fx+ k 4) (fx+ k 5) (fx+ k 6) (fx+ k 7)\n"
+    "                            (fx+ k 1001) (fx+ k 2002) (fx+ k 3003) (fx+ k 4004) (fx+ k 5005) (fx+ k 6006)))\n"
+    "         (c (leaf-and-spill (fx+ k 3) (fx+ k 4) (fx+ k 5) (fx+ k 6) (fx+ k 7) (fx+ k 8)\n"
+    "                            (fx+ k 1002) (fx+ k 2004) (fx+ k 3006) (fx+ k 4008) (fx+ k 5010) (fx+ k 6012))))\n"
+    "    (print (cat (str a) (cat \" \" (cat (str b) (cat \" \" (str c)))))) 0))\n"))
+
+;; Run direct x86-64 IR unit checks for `xa-be-x64-tc-ovf-leaf-fwd` and `xa-be-x64-fwd-imm-ovf-stores`.
+(def- run-x64-ovf-ir-checks ((comp str)) -> i64 (!io !exec !try)
+  (let* (;; 1. op 31 (and r, imm) & op 137 (ror r32, imm) must clobber reg-m in tc-ovf-leaf-fwd.
+         (ir-and "(((0 \"f\") (70 0 512) (31 0 255) (3 5 -8 0) (2 0 5 -8) (21)))")
+         (ir-ror "(((0 \"f\") (70 0 512) (137 0 3) (3 5 -8 0) (2 0 5 -8) (21)))")
+         ;; 2. op 75 (pause) inside a loop must NOT drop subsequent CFG back-edges.
+         (ir-pause "(((0 \"f\") (70 11 512) (3 5 -8 11) (0 1) (75) (5 \"ne\" 1) (2 0 5 -8) (21)))")
+         ;; 3. Local `(7 2)` jump and `(7 "rt_tail_guard")` must NOT mark r11 dead.
+         (ir-l7 "(((0 \"f\") (70 11 512) (3 5 -8 11) (7 2) (0 2) (1 0 11) (2 1 5 -8) (21)))")
+         (ir-tg "(((0 \"f\") (70 11 512) (3 5 -8 11) (7 \"rt_tail_guard\") (2 0 5 -8) (21)))")
+         ;; 4. SIMD store `op 151` (`movdqu [rbp-8], xmm0`) and `op 72` (`lock xadd`) must invalidate `slot-m`.
+         (ir-f151 "(((0 \"f\") (142 5 -8 77) (151 5 -8 0) (2 11 5 -8) (71 512 11) (21)) -64)")
+         (ir-f72 "(((0 \"f\") (142 5 -8 77) (72 5 -8 0) (2 11 5 -8) (71 512 11) (21)) -64)")
+         (ir-f7l "(((0 \"f\") (142 5 -8 77) (2 11 5 -8) (71 512 11) (7 2) (0 2) (1 0 11) (21)) -64)")
+         (r1 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-and)))
+         (r2 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-ror)))
+         (r3 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-pause)))
+         (r4 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-l7)))
+         (r5 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-tg)))
+         (r6 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-f151)))
+         (r7 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-f72)))
+         (r8 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-f7l)))
+         (e1 (chk "tc-ovf-leaf-fwd preserves spill after op 31 (and) and op 137 (ror)"
+               (and (fx= (car r1) 0) (has-sub-p (cdr r1) "(3 5 -8 0)") (has-sub-p (cdr r1) "(2 0 5 -8)")
+                    (fx= (car r2) 0) (has-sub-p (cdr r2) "(3 5 -8 0)") (has-sub-p (cdr r2) "(2 0 5 -8)"))
+               (cat (cdr r1) (cdr r2))))
+         (e2 (chk "tc-ovf-leaf-fwd detects loop cycle past op 75 (pause)"
+               (and (fx= (car r3) 0) (has-sub-p (cdr r3) "(3 5 -8 11)") (has-sub-p (cdr r3) "(2 0 5 -8)"))
+               (cdr r3)))
+         (e3 (chk "tc-ovf-leaf-fwd preserves live r11 across local (7 lbl) and (7 rt_tail_guard)"
+               (and (fx= (car r4) 0) (has-sub-p (cdr r4) "(70 11 512)")
+                    (fx= (car r5) 0) (has-sub-p (cdr r5) "(70 11 512)"))
+               (cat (cdr r4) (cdr r5))))
+         (e4 (chk "fwd-imm-ovf-stores clears slot-m on op 151/72 and preserves r11 across local (7 lbl)"
+               (and (fx= (car r6) 0) (not (has-sub-p (cdr r6) "(150 512 77)"))
+                    (fx= (car r7) 0) (not (has-sub-p (cdr r7) "(150 512 77)"))
+                    (fx= (car r8) 0) (not (has-sub-p (cdr r8) "(150 512 77)")))
+               (cat (cdr r6) (cat (cdr r7) (cdr r8))))))
+    (fx+ e1 (fx+ e2 (fx+ e3 e4)))))
+
+;; Run loop-header entry-block IPA soundness regressions and `fxand` overflow-arg spill regression at -O1/-O2/GC64K.
+(def- run-loop-header-checks ((td str) (alien str) (comp str)) -> i64 (!io !fs !exec !try)
   (let* ((s1 (cat td "/p5_lh1.aln"))
          (s2 (cat td "/p5_lh2.aln"))
+         (s3 (cat td "/p5_ovf_and.aln"))
+         (b3a (cat td "/p5_ovf_and_o1"))
+         (b3b (cat td "/p5_ovf_and_o2"))
          (_w1 (write-file s1 (loop-header-repro1-src)))
          (_w2 (write-file s2 (loop-header-repro2-src)))
+         (_w3 (write-file s3 (ovf-and-spill-repro-src)))
          (r1a (run-cmd (list alien "--file" s1 "--run" "main" "-O1")))
          (r1b (run-cmd (list alien "--file" s1 "--run" "main" "-O2")))
          (r2a (run-cmd (list alien "--file" s2 "--run" "main" "-O1")))
          (r2b (run-cmd (list alien "--file" s2 "--run" "main" "-O2")))
+         (c3a (run-cmd (list alien "--file" s3 "--bin" b3a "-O1" "--verify-ir")))
+         (c3b (run-cmd (list alien "--file" s3 "--bin" b3b "-O2" "--verify-ir")))
+         (r3a (if (fx= (car c3a) 0) (run-cmd (list b3a)) (cons 1 (cdr c3a))))
+         (r3b (if (fx= (car c3b) 0) (run-cmd (list b3b)) (cons 1 (cdr c3b))))
+         (r3g (if (fx= (car c3b) 0) (run-cmd (list b3b "--gc-size" "65536")) (cons 1 (cdr c3b))))
          (needle "Type error: expected i64, got string")
          (e1 (chk "IPA loop-header entry-block soundness (list repro) raises i64 type error at -O1 and -O2"
                (and (fx= (car r1a) 1) (fx= (car r1b) 1)
@@ -202,8 +301,14 @@
          (e2 (chk "IPA loop-header entry-block soundness (fx+ repro) raises i64 type error at -O1 and -O2"
                (and (fx= (car r2a) 1) (fx= (car r2b) 1)
                     (has-sub-p (cdr r2a) needle) (has-sub-p (cdr r2b) needle))
-               (cat "o1_rc=" (cat (str (car r2a)) (cat " o2_rc=" (cat (str (car r2b)) (cat " o2=" (cdr r2b)))))))))
-    (fx+ e1 e2)))
+               (cat "o1_rc=" (cat (str (car r2a)) (cat " o2_rc=" (cat (str (car r2b)) (cat " o2=" (cdr r2b))))))))
+         (e3 (chk "direct-TC overflow-arg fxand spill regression (exact 1160 1172 1202 across -O1/-O2/GC64K/--verify-ir)"
+               (and (fx= (car r3a) 0) (fx= (car r3b) 0) (fx= (car r3g) 0)
+                    (has-sub-p (cdr r3a) "1160 1172 1202")
+                    (equal (cdr r3a) (cdr r3b)) (equal (cdr r3b) (cdr r3g)))
+               (cat "o1=" (cat (cdr r3a) (cat " o2=" (cdr r3b))))))
+         (e4 (run-x64-ovf-ir-checks comp)))
+    (fx+ e1 (fx+ e2 (fx+ e3 e4)))))
 
 ;; Run disassembly and `llvm-dwarfdump --verify` checks on built artifacts.
 (def- run-disasm-dwarf-checks ((o-and str) (b-o2g str) (b-dis str) (objdump any) (dwarfdump any)) -> i64 (!io !exec !try)
@@ -239,7 +344,7 @@
     (fx+ f-dis f-dw)))
 
 ;; Run differential, DWARF 0-byte drift, obj/tc-r15, loop-header soundness, and disassembly checks inside temp dir `td`.
-(def- run-suite ((td str) (alien str) (objdump any) (dwarfdump any)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-suite ((td str) (alien str) (comp str) (objdump any) (dwarfdump any)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((src (cat td "/p5_diff.aln"))
          (dsrc (cat td "/p5_disasm.aln"))
          (b-o1 (cat td "/p5_o1"))
@@ -271,17 +376,18 @@
                (and (fx= (car cl) 0) (fx= (car ca) 0)) (cat (cdr cl) (cdr ca))))
          (cd (run-cmd (list alien "--file" dsrc "--bin" b-dis "-O2" "-g")))
          (f4 (chk "disasm kernel builds at -O2 -g" (fx= (car cd) 0) (cdr cd)))
-         (flh (run-loop-header-checks td alien))
+         (flh (run-loop-header-checks td alien comp))
          (fdd (run-disasm-dwarf-checks o-and b-o2g b-dis objdump dwarfdump)))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ flh fdd))))))))
 
 ;; Entry point: locate build/alien, objdump, and dwarfdump, run suite in an isolated temp dir, and exit 0 on pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (find-tool "alien" nil)))
+         (comp (if (sh/exec-p "build/alien-compiler") "build/alien-compiler" (find-tool "alien-compiler" nil)))
          (objdump (find-tool "llvm-objdump" '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump" "/usr/bin/objdump")))
          (dwarfdump (find-tool "llvm-dwarfdump" '("/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump")))
          (fails (sh/with-temp-dir "p5_arity_inline" (lambda ((td str))
-                  (run-suite td alien objdump dwarfdump)))))
+                  (run-suite td alien comp objdump dwarfdump)))))
     (if (fx= fails 0)
       (progn (print "p5-high-arity-leaf-inline: ALL PASS") 0)
       (progn (print (cat "p5-high-arity-leaf-inline: FAILED (" (cat (str fails) " checks)"))) 1))))
