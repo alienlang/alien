@@ -37,14 +37,15 @@
 
   ;; Validates the table whose soffset sits at pos: aligned table and vtable headers, non-overlapping extents.
   (def table-at ((s str) (lo i64) (hi i64) (pos i64)) -> (r/Result Table str)
-    (if (or (fx< pos lo) (fx> pos (fx- hi 4)) (not (fx= (fxand (fx- pos lo) 3) 0))) (r/Err "fb: table offset out of bounds")
-      (let ((vt (fx- pos (s32-at s pos))))
-        (if (or (fx< vt lo) (fx> vt (fx- hi 4)) (not (fx= (fxand (fx- vt lo) 1) 0))) (r/Err "fb: vtable offset out of bounds")
-          (let ((vtlen (bytes-u16-at s vt)) (tlen (bytes-u16-at s (fx+ vt 2))))
-            (cond ((or (fx< vtlen 4) (fx= (fxand vtlen 1) 1) (fx> vtlen (fx- hi vt))) (r/Err "fb: invalid vtable size"))
-                  ((or (fx< tlen 4) (fx> tlen (fx- hi pos))) (r/Err "fb: invalid table size"))
-                  ((and (fx< vt (fx+ pos tlen)) (fx< pos (fx+ vt vtlen))) (r/Err "fb: vtable overlaps table"))
-                  (t (r/Ok (make-table s lo hi pos vt vtlen tlen)))))))))
+    (cond ((or (fx< lo 0) (fx> hi (len s)) (fx> lo hi)) (r/Err "fb: invalid buffer window"))
+          ((or (fx< pos lo) (fx> pos (fx- hi 4)) (not (fx= (fxand (fx- pos lo) 3) 0))) (r/Err "fb: table offset out of bounds"))
+          (t (let ((vt (fx- pos (s32-at s pos))))
+               (if (or (fx< vt lo) (fx> vt (fx- hi 4)) (not (fx= (fxand (fx- vt lo) 1) 0))) (r/Err "fb: vtable offset out of bounds")
+                 (let ((vtlen (bytes-u16-at s vt)) (tlen (bytes-u16-at s (fx+ vt 2))))
+                   (cond ((or (fx< vtlen 4) (fx= (fxand vtlen 1) 1) (fx> vtlen (fx- hi vt))) (r/Err "fb: invalid vtable size"))
+                         ((or (fx< tlen 4) (fx> tlen (fx- hi pos))) (r/Err "fb: invalid table size"))
+                         ((and (fx< vt (fx+ pos tlen)) (fx< pos (fx+ vt vtlen))) (r/Err "fb: vtable overlaps table"))
+                         (t (r/Ok (make-table s lo hi pos vt vtlen tlen))))))))))
 
   ;; Reads the root table of the buffer occupying [lo, hi) of s (the window is checked against the string first).
   (def root ((s str) (lo i64) (hi i64)) -> (r/Result Table str)
@@ -339,18 +340,38 @@
                         (cs1 (cons (bytes-u32 count) (cons bytes cs0))))
                    (cons (make-out cs1 nsz "") nsz)))))))))
 
-  ;; Places one object; returns the output and the object's position measured from the end.
-  (def- place ((o Out) (x Fb)) -> (pair Out i64)
-    (match x
-      ((FbString s) (place-string o s))
-      ((FbVec width align count bytes) (place-vec o width align count bytes))
-      ((FbRefs items) (place-refs (place-all o (reverse items) nil)))
-      ((FbTable slots) (place-table o slots))))
+  ;; Explicit builder worklist frame pushed only when descending into a reference vector item or table Ref target.
+  (data PlaceFrame
+    (KRefs (rest (list Fb)) (acc (list i64)))
+    (KTable (id i64) (rest (list Slot)) (a8 (list PlacedSlot)) (a4 (list PlacedSlot))
+            (a2 (list PlacedSlot)) (a1 (list PlacedSlot)) (bad-align bool) (bad-id bool) (max-id i64)))
 
-  ;; Places objects in order and collects their positions in reverse placement order.
-  (def- place-all ((o Out) (xs (list Fb)) (acc (list i64))) -> (pair Out (list i64))
-    (if (null xs) (cons o acc)
-      (let ((p (place o (car xs)))) (place-all (car p) (cdr xs) (cons (cdr p) acc)))))
+  ;; Resumes the enclosing table or reference vector after placing one child object at pos.
+  (def- place-ret ((o Out) (pos i64) (stk (list PlaceFrame))) -> (pair Out i64)
+    (if (null stk)
+      (cons o pos)
+      (let ((tail (cdr stk)))
+        (match (car stk)
+          ((KRefs rest acc) (place-refs-go o rest (cons pos acc) tail))
+          ((KTable id rest a8 a4 a2 a1 ba bi mx)
+           (bucket-go o rest a8 (cons (make-placedslot id "" pos) a4) a2 a1 ba bi mx tail))))))
+
+  ;; Places objects of a reference vector in reverse order, then writes the uoffset vector.
+  (def- place-refs-go ((o Out) (xs (list Fb)) (acc (list i64)) (stk (list PlaceFrame))) -> (pair Out i64)
+    (if (null xs)
+      (let ((p (place-refs (cons o acc)))) (place-ret (car p) (cdr p) stk))
+      (place-go o (car xs) (cons (KRefs (cdr xs) acc) stk))))
+
+  ;; Places one object in O(1) call stack using the explicit worklist stk.
+  (def- place-go ((o Out) (x Fb) (stk (list PlaceFrame))) -> (pair Out i64)
+    (match x
+      ((FbString s) (let ((p (place-string o s))) (place-ret (car p) (cdr p) stk)))
+      ((FbVec width align count bytes) (let ((p (place-vec o width align count bytes))) (place-ret (car p) (cdr p) stk)))
+      ((FbRefs items) (place-refs-go o (reverse items) nil stk))
+      ((FbTable slots) (bucket-go o slots nil nil nil nil nil nil -1 stk))))
+
+  ;; Places one object; returns the output and the object's position measured from the end.
+  (def- place ((o Out) (x Fb)) -> (pair Out i64) (place-go o x nil))
 
   ;; Writes a vector of uoffsets to already placed targets (positions given in element order).
   (def- place-refs ((placed (pair Out (list i64)))) -> (pair Out i64)
@@ -375,22 +396,17 @@
   ;; One laid-out table field: its offset in the table and payload bytes or target position.
   (struct Laid (off i64) (bytes str) (target i64))
 
-  ;; Buckets of slots partitioned by alignment (8, 4, 2, 1) plus validation flags and maximum slot id.
-  (struct Buckets (out Out) (a8 (list PlacedSlot)) (a4 (list PlacedSlot)) (a2 (list PlacedSlot))
-                  (a1 (list PlacedSlot)) (bad-align bool) (bad-id bool) (max-id i64))
-
-  ;; Single-pass target placement and alignment bucketing in slot order.
-  (def- bucket-slots ((o Out) (ss (list Slot)) (a8 (list PlacedSlot)) (a4 (list PlacedSlot))
-                      (a2 (list PlacedSlot)) (a1 (list PlacedSlot))
-                      (bad-align bool) (bad-id bool) (max-id i64)) -> Buckets
+  ;; Single-pass tail-recursive target placement and alignment bucketing in slot order.
+  (def- bucket-go ((o Out) (ss (list Slot)) (a8 (list PlacedSlot)) (a4 (list PlacedSlot))
+                   (a2 (list PlacedSlot)) (a1 (list PlacedSlot))
+                   (bad-align bool) (bad-id bool) (max-id i64) (stk (list PlaceFrame))) -> (pair Out i64)
     (if (null ss)
-      (make-buckets o a8 a4 a2 a1 bad-align bad-id max-id)
+      (let ((p (finish-table o a8 a4 a2 a1 bad-align bad-id max-id))) (place-ret (car p) (cdr p) stk))
       (match (car ss)
         ((Ref id x)
-         (let* ((p (place o x))
-                (bad (or bad-id (fx< id 0) (fx>= id 1024)))
-                (mx (if (fx> id max-id) id max-id)))
-           (bucket-slots (car p) (cdr ss) a8 (cons (make-placedslot id "" (cdr p)) a4) a2 a1 bad-align bad mx)))
+         (let ((bad (or bad-id (fx< id 0) (fx>= id 1024)))
+               (mx (if (fx> id max-id) id max-id)))
+           (place-go o x (cons (KTable id (cdr ss) a8 a4 a2 a1 bad-align bad mx) stk))))
         ((Inline id al b)
          (let* ((ps (make-placedslot id b -1))
                 (bad (or bad-id (fx< id 0) (fx>= id 1024)))
@@ -400,7 +416,7 @@
                 (n2 (if (fx= al 2) (cons ps a2) a2))
                 (n1 (if (fx= al 1) (cons ps a1) a1))
                 (ba (or bad-align (not (align-ok? al)))))
-           (bucket-slots o (cdr ss) n8 n4 n2 n1 ba bad mx))))))
+           (bucket-go o (cdr ss) n8 n4 n2 n1 ba bad mx stk))))))
 
   ;; Assigns aligned offsets across buckets 8->4->2->1, detecting duplicates via affine vtoff, then emits the table.
   (def- layout-buckets ((xs (list PlacedSlot)) (align i64) (a4 (list PlacedSlot)) (a2 (list PlacedSlot))
@@ -415,12 +431,15 @@
              (id (placedslot-id ps))
              (off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
              (tgt (placedslot-target ps))
-             (sz (if (fx< tgt 0) (len (placedslot-bytes ps)) 4)))
-        (if (not (fx= (i32-vec-ref vtoff id) 0))
-          (cons (fail o "fb: duplicate or invalid slot id") (out-size o))
-          (layout-buckets (cdr xs) align a4 a2 a1 (fx+ off sz)
-            (cons (make-laid off (placedslot-bytes ps) tgt) acc)
-            (i32-vec-set vtoff id off) o n talign)))))
+             (sz (if (fx< tgt 0) (len (placedslot-bytes ps)) 4))
+             (end (fx+ off sz)))
+        (cond ((not (fx= (i32-vec-ref vtoff id) 0))
+               (cons (fail o "fb: duplicate or invalid slot id") (out-size o)))
+              ((fx> end 65535)
+               (cons (fail o "fb: invalid table layout") (out-size o)))
+              (t (layout-buckets (cdr xs) align a4 a2 a1 end
+                   (cons (make-laid off (placedslot-bytes ps) tgt) acc)
+                   (i32-vec-set vtoff id off) o n talign))))))
 
   ;; Appends vtable slot offsets vtoff[i..n) as little-endian u16 words into sb.
   (def- push-vt! ((vtoff &i32-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -455,17 +474,16 @@
                  (chunk (strbuf-to-str (push-zeros! sb2 pad))))
             (cons (make-out (cons chunk (out-chunks o)) (fx+ (out-size o) tot) "") tpos))))))
 
-  ;; Places a table: targets first, then the inline data aligned to its largest field, then its vtable before it.
-  (def- place-table ((o0 Out) (slots (list Slot))) -> (pair Out i64)
-    (let* ((bk (bucket-slots o0 slots nil nil nil nil nil nil -1))
-           (o (buckets-out bk)))
-      (cond ((not (equal (out-err o) "")) (cons o (out-size o)))
-            ((buckets-bad-align bk) (cons (fail o "fb: field alignment must be 1, 2, 4 or 8") (out-size o)))
-            ((buckets-bad-id bk) (cons (fail o "fb: duplicate or invalid slot id") (out-size o)))
-            (t (let* ((n (if (fx< (buckets-max-id bk) 0) 0 (fx+ (buckets-max-id bk) 1)))
-                      (talign (if (pairp (buckets-a8 bk)) 8 4)))
-                 (layout-buckets (reverse (buckets-a8 bk)) 8 (reverse (buckets-a4 bk))
-                   (reverse (buckets-a2 bk)) (reverse (buckets-a1 bk)) 4 nil (i32-vec-make n 0) o n talign))))))
+  ;; Validates bucketed slots and lays out the table inline data and vtable.
+  (def- finish-table ((o Out) (a8 (list PlacedSlot)) (a4 (list PlacedSlot)) (a2 (list PlacedSlot))
+                      (a1 (list PlacedSlot)) (bad-align bool) (bad-id bool) (max-id i64)) -> (pair Out i64)
+    (cond ((not (equal (out-err o) "")) (cons o (out-size o)))
+          (bad-align (cons (fail o "fb: field alignment must be 1, 2, 4 or 8") (out-size o)))
+          (bad-id (cons (fail o "fb: duplicate or invalid slot id") (out-size o)))
+          (t (let* ((n (if (fx< max-id 0) 0 (fx+ max-id 1)))
+                    (talign (if (pairp a8) 8 4)))
+               (layout-buckets (reverse a8) 8 (reverse a4)
+                 (reverse a2) (reverse a1) 4 nil (i32-vec-make n 0) o n talign)))))
 
   ;; Appends all chunks in order into sb.
   (def- push-chunks! ((cs (list str)) (sb !strbuf)) -> str
