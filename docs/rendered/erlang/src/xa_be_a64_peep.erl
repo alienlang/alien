@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 225 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 229 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_emit_f64_bits_fpr/4, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_nhr_inst_deps/4, xa_be_a64_nhr_blk_deps/4, xa_be_a64_nhr_fn_deps/1, xa_be_a64_nhr_init/3, xa_be_a64_compute_nhr_fns/1, xa_be_a64_nhr_all_self_p/2, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_cset_neutral_p/2, xa_be_a64_peep_cset_sink_scan/4, xa_be_a64_peep_pre_loop/2, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_frame_base_p/1, xa_be_a64_peep_st_ld_rep/2, xa_be_a64_peep_dead_mov_p/2, xa_be_a64_peep_cmp0_br/4, xa_be_a64_peep_post_loop/3, xa_be_a64_peep_has_cmp0_br_p/1, xa_be_a64_peep_has_mov_st_p/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_nhr_st_src/0, xa_be_a64_nhr_selftest/0, xa_be_a64_nhr_st_find/2, xa_be_a64_fconst_selftest/0, xa_be_a64_post_peep_selftest/0, xa_be_a64_scalar_peep_selftest/0, xa_be_a64_p9_peep_selftest/0, xa_be_a64_hoist_loop_consts/1, xa_be_a64_own_chain/3, xa_be_a64_own_step/3, xa_be_a64_own_match/7, xa_be_a64_own_used/4, xa_be_a64_own_runs/9, xa_be_a64_own_new_run/11, xa_be_a64_ev_scratch_only_p/1, xa_be_a64_own_op_count/5, xa_be_a64_own_unused/4, xa_be_a64_own_source/4, xa_be_a64_own_nth_op/5, xa_be_a64_own_last_op/4, xa_be_a64_own_last_writes/4, xa_be_a64_own_run_end/3, xa_be_a64_own_next_fwd/5, xa_be_a64_own_uniq/4, xa_be_a64_ev_split/7, xa_be_a64_ev_strip_em/2, xa_be_a64_ev_payload/5, xa_be_a64_ev_find/4, xa_be_a64_ev_reg_op_p/1, xa_be_a64_ev_sw_prefix/4, xa_be_a64_ev_exit_in_p/3, xa_be_a64_ev_push_at/3, xa_be_a64_ev_first_owned/3, xa_be_a64_ev_sw_loop/8, xa_be_a64_ev_same_op/5, xa_be_a64_ev_key/2, xa_be_a64_ev_hot_key/2, xa_be_a64_ev_pos_of/2, xa_be_a64_ev_fill/5, xa_be_a64_ev_br_p/1, xa_be_a64_ev_cold_lbl/4, xa_be_a64_ev_stubs/6, xa_be_a64_ev_br_owners/3, xa_be_a64_ev_call_own/6, xa_be_a64_ev_prev_blk_call/6, xa_be_a64_ev_prev_blk_call_k/6, xa_be_a64_ev_reown_range/4, xa_be_a64_ev_reown_stubs/6, xa_be_a64_ev_reown_stub_lbl/6, xa_be_a64_ev_run_start/3, xa_be_a64_ev_next_call/5, xa_be_a64_ev_prev_call/5, xa_be_a64_ev_reown/4, xa_be_a64_ev_blk_lbls/3, xa_be_a64_ev_force_lbls/4, xa_be_a64_ev_late_pro/3, xa_be_a64_ev_fill_fwd/3, xa_be_a64_ev_mono/6, xa_be_a64_ev_dup_p/1, xa_be_a64_ev_mark_dups/2, xa_be_a64_ev_sw_push/1, xa_be_a64_ev_stub_after_p/3, xa_be_a64_ev_after_runs/3, xa_be_a64_ev_runs_after/3, xa_be_a64_ev_pos_key/1, xa_be_a64_ev_pos_runs/7, xa_be_a64_ev_run_close/4, xa_be_a64_ev_main_run/3, xa_be_a64_ev_call_run/2, xa_be_a64_ev_best_run/5, xa_be_a64_ev_run_score/3, xa_be_a64_ev_prev_owned/3, xa_be_a64_ev_next_owned/4, xa_be_a64_ev_dup_apply/9, xa_be_a64_ev_copy_like_p/4, xa_be_a64_ev_ops_of/4, xa_be_a64_ev_ops_prefix_p/2, xa_be_a64_ev_br_in_p/3, xa_be_a64_own_op_in/4, xa_be_a64_ev_dup_ext/5, xa_be_a64_ev_dup_overlay/7, xa_be_a64_ev_dup_check/5, xa_be_a64_ev_owner_at/4, xa_be_a64_ev_final_owners/4, xa_be_a64_ev_cold_set/4, xa_be_a64_ev_br_tgt/1, xa_be_a64_ev_hot_br_map/5, xa_be_a64_ev_owners_has_p/3, xa_be_a64_ev_fix_cold_owners/7, xa_be_a64_ev_prefix_twins/7, xa_be_a64_ev_twins_loop/8, xa_be_a64_ev_twin_at/5, xa_be_a64_ev_twin_p/2, xa_be_a64_ev_twin_ops_p/3, xa_be_a64_ev_drop/2, xa_be_a64_ev_nils/2, xa_be_a64_ev_reps/3, xa_be_a64_ev_hot_keys/5, xa_be_a64_ev_prefix_dups/8, xa_be_a64_ev_region_end/4, xa_be_a64_ev_same_run/4, xa_be_a64_ev_nonlbl_owner/4, xa_be_a64_ev_push_range/4, xa_be_a64_ev_pro_before_p/3, xa_be_a64_ev_run_of_idx/2, xa_be_a64_ev_run_first/2, xa_be_a64_ev_runs/6, xa_be_a64_ev_pos_map/3, xa_be_a64_ev_air_ins/3, xa_be_a64_ev_call_match_p/4, xa_be_a64_ev_mflags/3, xa_be_a64_ev_path/2, xa_be_a64_ev_keys/5, xa_be_a64_ev_has_cold_p/3, xa_be_a64_ev_two_p/4, xa_be_a64_ev_rng_text/5, xa_be_a64_ev_seq/7, xa_be_a64_ev_empties/5, xa_be_a64_ev_close/5, xa_be_a64_ev_seq_rest/5, xa_be_a64_ev_seq_text/4, xa_be_a64_ev_sel_runs/3, xa_be_a64_ev_calls/12, xa_be_a64_ev_sites/6, xa_be_a64_ev_ordinary/2, xa_be_a64_ev_first_def/4, xa_be_a64_ev_last_def/4, xa_be_a64_ev_last_def_bl/4, xa_be_a64_ev_ra_reg/2, xa_be_a64_ev_loc_p/2, xa_be_a64_ev_anchor/6, xa_be_a64_ev_lbls_only_p/3, xa_be_a64_ev_spill_def/3, xa_be_a64_ev_last_store/3, xa_be_a64_ev_last_nonaddr/3, xa_be_a64_ev_owner_reg/3, xa_be_a64_ev_run_of/2, xa_be_a64_ev_claim_key/3, xa_be_a64_ev_last_free/4, xa_be_a64_ev_prev_run/4, xa_be_a64_ev_next_run/3, xa_be_a64_ev_writes_p/2, xa_be_a64_ev_dst_regs/1, xa_be_a64_ev_gprs_below_29/2, xa_be_a64_ev_anchor_reg/2, xa_be_a64_ev_dst_reg/1, xa_be_a64_ev_call_op_p/1, xa_be_a64_ev_call_anchors/4, xa_be_a64_ev_defs/6, xa_be_a64_ev_defs_loop/9, xa_be_a64_ev_dup_texts/2, xa_be_a64_ev_dup_anchors/6, xa_be_a64_ev_hot_call/3, xa_be_a64_ev_recv_csel/4, xa_be_a64_ev_mv_defs/10, xa_be_a64_ev_param_defs/4, xa_be_a64_ev_param_defs_loop/3, xa_be_a64_ev_fused_next_p/7, xa_be_a64_ev_has_call_p/3, xa_be_a64_ev_fused_prev/5, xa_be_a64_ev_run_at/3, xa_be_a64_ev_copy_src/1, xa_be_a64_ev_term_p/3, xa_be_a64_csp_bind_ev/3]).
+-export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_emit_f64_bits_fpr/4, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_nhr_inst_deps/4, xa_be_a64_nhr_blk_deps/4, xa_be_a64_nhr_fn_deps/1, xa_be_a64_nhr_init/3, xa_be_a64_compute_nhr_fns/1, xa_be_a64_nhr_all_self_p/2, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_cset_neutral_p/2, xa_be_a64_peep_cset_sink_scan/4, xa_be_a64_peep_pre_loop/2, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_frame_base_p/1, xa_be_a64_peep_st_ld_rep/2, xa_be_a64_peep_dead_mov_p/2, xa_be_a64_peep_cmp0_br/4, xa_be_a64_peep_post_loop/3, xa_be_a64_peep_has_cmp0_br_p/1, xa_be_a64_peep_has_mov_st_p/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_nhr_st_src/0, xa_be_a64_nhr_selftest/0, xa_be_a64_nhr_st_find/2, xa_be_a64_fconst_selftest/0, xa_be_a64_post_peep_selftest/0, xa_be_a64_scalar_peep_selftest/0, xa_be_a64_p9_peep_selftest/0, xa_be_a64_hoist_loop_consts/1, xa_be_a64_own_chain/3, xa_be_a64_own_step/3, xa_be_a64_own_match/7, xa_be_a64_own_used/4, xa_be_a64_own_runs/9, xa_be_a64_own_new_run/11, xa_be_a64_own_all_lbls_p/3, xa_be_a64_own_br_owner/4, xa_be_a64_own_last_br_blk/5, xa_be_a64_own_uniq_br/6, xa_be_a64_ev_scratch_only_p/1, xa_be_a64_own_op_count/5, xa_be_a64_own_unused/4, xa_be_a64_own_source/4, xa_be_a64_own_nth_op/5, xa_be_a64_own_last_op/4, xa_be_a64_own_last_writes/4, xa_be_a64_own_run_end/3, xa_be_a64_own_next_fwd/5, xa_be_a64_own_uniq/4, xa_be_a64_ev_split/7, xa_be_a64_ev_strip_em/2, xa_be_a64_ev_payload/5, xa_be_a64_ev_find/4, xa_be_a64_ev_reg_op_p/1, xa_be_a64_ev_sw_prefix/4, xa_be_a64_ev_exit_in_p/3, xa_be_a64_ev_push_at/3, xa_be_a64_ev_first_owned/3, xa_be_a64_ev_sw_loop/8, xa_be_a64_ev_same_op/5, xa_be_a64_ev_key/2, xa_be_a64_ev_hot_key/2, xa_be_a64_ev_pos_of/2, xa_be_a64_ev_fill/5, xa_be_a64_ev_br_p/1, xa_be_a64_ev_cold_lbl/4, xa_be_a64_ev_stubs/6, xa_be_a64_ev_br_owners/3, xa_be_a64_ev_call_own/6, xa_be_a64_ev_prev_blk_call/6, xa_be_a64_ev_prev_blk_call_k/6, xa_be_a64_ev_reown_range/4, xa_be_a64_ev_reown_stubs/6, xa_be_a64_ev_reown_stub_lbl/6, xa_be_a64_ev_run_start/3, xa_be_a64_ev_next_call/5, xa_be_a64_ev_prev_call/5, xa_be_a64_ev_reown/4, xa_be_a64_ev_blk_lbls/3, xa_be_a64_ev_force_lbls/4, xa_be_a64_ev_late_pro/3, xa_be_a64_ev_fill_fwd/3, xa_be_a64_ev_mono/6, xa_be_a64_ev_dup_p/1, xa_be_a64_ev_mark_dups/2, xa_be_a64_ev_sw_push/1, xa_be_a64_ev_stub_after_p/3, xa_be_a64_ev_after_runs/3, xa_be_a64_ev_runs_after/3, xa_be_a64_ev_pos_key/1, xa_be_a64_ev_pos_runs/7, xa_be_a64_ev_run_close/4, xa_be_a64_ev_main_run/3, xa_be_a64_ev_call_run/2, xa_be_a64_ev_best_run/5, xa_be_a64_ev_run_score/3, xa_be_a64_ev_prev_owned/3, xa_be_a64_ev_next_owned/4, xa_be_a64_ev_dup_apply/9, xa_be_a64_ev_copy_like_p/4, xa_be_a64_ev_ops_of/4, xa_be_a64_ev_ops_prefix_p/2, xa_be_a64_ev_br_in_p/3, xa_be_a64_own_op_in/4, xa_be_a64_ev_dup_ext/5, xa_be_a64_ev_dup_overlay/7, xa_be_a64_ev_dup_check/5, xa_be_a64_ev_owner_at/4, xa_be_a64_ev_final_owners/4, xa_be_a64_ev_cold_set/4, xa_be_a64_ev_br_tgt/1, xa_be_a64_ev_hot_br_map/5, xa_be_a64_ev_owners_has_p/3, xa_be_a64_ev_fix_cold_owners/7, xa_be_a64_ev_prefix_twins/7, xa_be_a64_ev_twins_loop/8, xa_be_a64_ev_twin_at/5, xa_be_a64_ev_twin_p/2, xa_be_a64_ev_twin_ops_p/3, xa_be_a64_ev_drop/2, xa_be_a64_ev_nils/2, xa_be_a64_ev_reps/3, xa_be_a64_ev_hot_keys/5, xa_be_a64_ev_prefix_dups/8, xa_be_a64_ev_region_end/4, xa_be_a64_ev_same_run/4, xa_be_a64_ev_nonlbl_owner/4, xa_be_a64_ev_push_range/4, xa_be_a64_ev_pro_before_p/3, xa_be_a64_ev_run_of_idx/2, xa_be_a64_ev_run_first/2, xa_be_a64_ev_runs/6, xa_be_a64_ev_pos_map/3, xa_be_a64_ev_air_ins/3, xa_be_a64_ev_call_match_p/4, xa_be_a64_ev_mflags/3, xa_be_a64_ev_path/2, xa_be_a64_ev_keys/5, xa_be_a64_ev_has_cold_p/3, xa_be_a64_ev_two_p/4, xa_be_a64_ev_rng_text/5, xa_be_a64_ev_seq/7, xa_be_a64_ev_empties/5, xa_be_a64_ev_close/5, xa_be_a64_ev_seq_rest/5, xa_be_a64_ev_seq_text/4, xa_be_a64_ev_sel_runs/3, xa_be_a64_ev_calls/12, xa_be_a64_ev_sites/6, xa_be_a64_ev_ordinary/2, xa_be_a64_ev_first_def/4, xa_be_a64_ev_last_def/4, xa_be_a64_ev_last_def_bl/4, xa_be_a64_ev_ra_reg/2, xa_be_a64_ev_loc_p/2, xa_be_a64_ev_anchor/6, xa_be_a64_ev_lbls_only_p/3, xa_be_a64_ev_spill_def/3, xa_be_a64_ev_last_store/3, xa_be_a64_ev_last_nonaddr/3, xa_be_a64_ev_owner_reg/3, xa_be_a64_ev_run_of/2, xa_be_a64_ev_claim_key/3, xa_be_a64_ev_last_free/4, xa_be_a64_ev_prev_run/4, xa_be_a64_ev_next_run/3, xa_be_a64_ev_writes_p/2, xa_be_a64_ev_dst_regs/1, xa_be_a64_ev_gprs_below_29/2, xa_be_a64_ev_anchor_reg/2, xa_be_a64_ev_dst_reg/1, xa_be_a64_ev_call_op_p/1, xa_be_a64_ev_call_anchors/4, xa_be_a64_ev_defs/6, xa_be_a64_ev_defs_loop/9, xa_be_a64_ev_dup_texts/2, xa_be_a64_ev_dup_anchors/6, xa_be_a64_ev_hot_call/3, xa_be_a64_ev_recv_csel/4, xa_be_a64_ev_mv_defs/10, xa_be_a64_ev_param_defs/4, xa_be_a64_ev_param_defs_loop/3, xa_be_a64_ev_fused_next_p/7, xa_be_a64_ev_has_call_p/3, xa_be_a64_ev_fused_prev/5, xa_be_a64_ev_run_at/3, xa_be_a64_ev_copy_src/1, xa_be_a64_ev_term_p/3, xa_be_a64_csp_bind_ev/3]).
 
 %% Encode an f64 bit pattern as the 8-bit VFP immediate of `fmov Dd, #imm`, or return -1 when it is not representable
 %% (the low 48 bits must be zero and the exponent must be `!b:bbbbbbbb:cd`).
@@ -2414,16 +2414,23 @@ xa_be_a64_own_runs(M, J, N, Xv, Iv, Ov, Pa, Used, Acc) ->
         end
     end.
 
-%% Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a branch or label is unowned
-%% (a pass creates and retargets them; the fill gives a branch the code before it, a label the code after it); else
-%% position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode takes its input's owner, else D's single owner
-%% `one`, else xa-be-a64-own-source (`j0`: the run's first new instruction; for a run far longer than the code it
-%% replaced, `long-p`, only an instruction of an opcode D holds takes an owner).
+%% Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a label is unowned (fill
+%% gives it the code after it); a multi-instruction fused branch keeps the hot AIR owner of the branch it replaced in
+%% `dv` (leaving 1-for-1 shrink-wrap retargets and inserted branches nil); a diamond `csel`/`csinc`/`csinv`/`csneg`
+%% appended after a kept arm instruction (`dv` empty or deleted join labels only) inherits that arm's hot AIR owner so
+%% it is not attributed to the join block; else position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode
+%% takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
+%% instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
+%% an owner).
 xa_be_a64_own_new_run(Xv, J0, J, E, Iv, Ov, Dv, I, One, Acc, LongP) ->
     case (J >= E) of
         true -> Acc;
         false ->
             Ins = al_at(Xv, J),
+            Po = case (is_list(Acc) andalso Acc =/= []) of
+                true -> al_car(Acc);
+                false -> nil
+            end,
             xa_be_a64_own_new_run(
                 Xv,
                 J0,
@@ -2437,22 +2444,35 @@ xa_be_a64_own_new_run(Xv, J0, J, E, Iv, Ov, Dv, I, One, Acc, LongP) ->
                     false -> I
                 end,
                 One,
-                al_cons(case ((al_car(Ins) =:= lbl) orelse al_truthy(xa_be_a64_ev_br_p(Ins))) of
+                al_cons(case (al_car(Ins) =:= lbl) of
                     true -> nil;
-                    false -> case ((al_wrap((J + 1)) < E) andalso
-                        al_truthy(member(al_car(al_at(Xv, al_wrap((J + 1)))), ['cmp-i', 'cmp-r', 'cmn-i', 'tst-bm'])) andalso
-                        al_pairp(xa_be_a64_ev_dst_regs(Ins)) andalso
-                        al_truthy(xa_be_a64_ev_scratch_only_p(xa_be_a64_ev_dst_regs(Ins)))) of
-                        true -> nil;
-                        false -> case ((I >= 0) andalso (al_car(al_at(Iv, al_at(Dv, I))) =:= al_car(Ins))) of
-                            true -> al_at(Ov, al_at(Dv, I));
-                            false -> case (not (One =:= nil orelse One =:= [])) of
-                                true -> One;
-                                false -> case (al_len(Dv) =:= 0) of
-                                    true -> nil;
-                                    false -> case (al_truthy(LongP) andalso (xa_be_a64_own_nth_op(al_car(Ins), Iv, Dv, 0, 0) < 0)) of
-                                        true -> nil;
-                                        false -> al_at(Ov, xa_be_a64_own_source(Ins, Iv, Dv, xa_be_a64_own_op_count(Xv, J0, J, al_car(Ins), 0)))
+                    false -> case al_truthy(xa_be_a64_ev_br_p(Ins)) of
+                        true -> case ((not al_truthy(LongP)) andalso (al_wrap((E - J0)) =:= 1) andalso (al_len(Dv) > 1)) of
+                            true -> xa_be_a64_own_br_owner(Iv, Ov, Dv, Po);
+                            false -> nil
+                        end;
+                        false -> case ((al_wrap((J + 1)) < E) andalso
+                            al_truthy(member(al_car(al_at(Xv, al_wrap((J + 1)))), ['cmp-i', 'cmp-r', 'cmn-i', 'tst-bm'])) andalso
+                            al_pairp(xa_be_a64_ev_dst_regs(Ins)) andalso
+                            al_truthy(xa_be_a64_ev_scratch_only_p(xa_be_a64_ev_dst_regs(Ins)))) of
+                            true -> nil;
+                            false -> case (al_truthy(member(al_car(Ins), [csel, csinc, csinv, csneg])) andalso
+                                al_truthy(xa_be_a64_own_all_lbls_p(Iv, Dv, 0)) andalso
+                                (is_tuple(Po) andalso element(1, Po) =:= al_vec) andalso
+                                (not al_truthy(al_at(Po, 2))) andalso
+                                (al_at(Po, 0) >= 0)) of
+                                true -> Po;
+                                false -> case ((I >= 0) andalso (al_car(al_at(Iv, al_at(Dv, I))) =:= al_car(Ins))) of
+                                    true -> al_at(Ov, al_at(Dv, I));
+                                    false -> case (not (One =:= nil orelse One =:= [])) of
+                                        true -> One;
+                                        false -> case (al_len(Dv) =:= 0) of
+                                            true -> nil;
+                                            false -> case (al_truthy(LongP) andalso (xa_be_a64_own_nth_op(al_car(Ins), Iv, Dv, 0, 0) < 0)) of
+                                                true -> nil;
+                                                false -> al_at(Ov, xa_be_a64_own_source(Ins, Iv, Dv, xa_be_a64_own_op_count(Xv, J0, J, al_car(Ins), 0)))
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -2461,6 +2481,70 @@ xa_be_a64_own_new_run(Xv, J0, J, E, Iv, Ov, Dv, I, One, Acc, LongP) ->
                 end, Acc),
                 LongP
             )
+    end.
+
+%% True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+xa_be_a64_own_all_lbls_p(Iv, Dv, I) ->
+    case (I >= al_len(Dv)) of
+        true -> true;
+        false -> case (not (al_car(al_at(Iv, al_at(Dv, I))) =:= lbl)) of
+            true -> nil;
+            false -> xa_be_a64_own_all_lbls_p(Iv, Dv, al_wrap((I + 1)))
+        end
+    end.
+
+%% Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
+%% sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+xa_be_a64_own_br_owner(Iv, Ov, Dv, Po) ->
+    Pblk = case ((is_tuple(Po) andalso element(1, Po) =:= al_vec) andalso
+        (not al_truthy(al_at(Po, 2))) andalso
+        (al_at(Po, 0) >= 0)) of
+        true -> al_at(Po, 0);
+        false -> -1
+    end,
+    Same = case (Pblk >= 0) of
+        true -> xa_be_a64_own_last_br_blk(Iv, Ov, Dv, al_len(Dv), Pblk);
+        false -> nil
+    end,
+    case (not (Same =:= nil orelse Same =:= [])) of
+        true -> Same;
+        false -> xa_be_a64_own_uniq_br(Iv, Ov, Dv, 0, al_len(Dv), nil)
+    end.
+
+%% Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+xa_be_a64_own_last_br_blk(Iv, Ov, Dv, E, Blk) ->
+    case (E =< 0) of
+        true -> nil;
+        false ->
+            K = al_at(Dv, al_wrap((E - 1))),
+            O = al_at(Ov, K),
+            case (al_truthy(xa_be_a64_ev_br_p(al_at(Iv, K))) andalso
+                (is_tuple(O) andalso element(1, O) =:= al_vec) andalso
+                (not al_truthy(al_at(O, 2))) andalso
+                (al_at(O, 0) =:= Blk)) of
+                true -> O;
+                false -> xa_be_a64_own_last_br_blk(Iv, Ov, Dv, al_wrap((E - 1)), Blk)
+            end
+    end.
+
+%% Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+xa_be_a64_own_uniq_br(Iv, Ov, Dv, I, N, Best) ->
+    case (I >= N) of
+        true -> Best;
+        false ->
+            K = al_at(Dv, I),
+            O = al_at(Ov, K),
+            case (al_truthy(xa_be_a64_ev_br_p(al_at(Iv, K))) andalso
+                (is_tuple(O) andalso element(1, O) =:= al_vec) andalso
+                (not al_truthy(al_at(O, 2))) andalso
+                (al_at(O, 0) >= 0)) of
+                true ->
+                    case ((Best =:= nil orelse Best =:= []) orelse (al_at(O, 0) =:= al_at(Best, 0))) of
+                        true -> xa_be_a64_own_uniq_br(Iv, Ov, Dv, al_wrap((I + 1)), N, O);
+                        false -> nil
+                    end;
+                false -> xa_be_a64_own_uniq_br(Iv, Ov, Dv, al_wrap((I + 1)), N, Best)
+            end
     end.
 
 %% True when every register name of `rs` is the scratch `x16` or `x17`.
