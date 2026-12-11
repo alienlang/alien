@@ -742,6 +742,67 @@ theorem fe_sexpr_depth_guard_bounded (depth : Nat) (h : feDepthAdmit depth = tru
   simp only [feDepthAdmit, FE_MAX_PARSE_DEPTH] at h ⊢
   exact ⟨of_decide_eq_true h, by decide⟩
 
+-- ===========================================================================
+-- Part 7: Round R3 Fused Star-Join, Lazy ChunkStrDict, Flat f32-vec AD & Wasm Strip
+-- ===========================================================================
+
+/-- Packed [cnt, sum, scnt] accumulator slots for distinct Star-Join group IDs never alias and stay < 3 * ng. -/
+theorem star_str2_packed_slots_disjoint (g1 g2 k1 k2 ng : Nat)
+    (hg1 : g1 < ng) (hk1 : k1 < 3) (hk2 : k2 < 3) :
+    3 * g1 + k1 < 3 * ng ∧
+    (3 * g1 + k1 = 3 * g2 + k2 → g1 = g2 ∧ k1 = k2) := by
+  constructor
+  · omega
+  · intro heq; omega
+
+/-- Fused Star-Join dense group count ng ≤ nr ≤ 65536 guarantees packed buffer 3 * ng ≤ 196608 (fixnum-safe). -/
+def STAR_STR2_MAX_RIGHT_ROWS : Nat := 65536
+
+theorem star_str2_group_count_bound (ng nr : Nat)
+    (hng : ng ≤ nr) (hnr : nr ≤ STAR_STR2_MAX_RIGHT_ROWS) :
+    3 * ng ≤ 196608 := by
+  simp only [STAR_STR2_MAX_RIGHT_ROWS] at hnr
+  omega
+
+/-- Lazy ChunkStrDict Mode-2 guard `2 * (cnt + nd) < cap` guarantees every dict insert keeps at least 1 empty slot. -/
+theorem strdict_lazy_load_factor_safe (cnt nd added cap : Nat)
+    (hguard : 2 * (cnt + nd) < cap) (hadd : added ≤ nd) :
+    cnt + added < cap := by
+  omega
+
+/-- Row-major flat f32-vec index `r * cols + c` is strictly in-bounds and injective on [0..rows) × [0..cols). -/
+theorem flat_ad_row_major_injective (r1 r2 c1 c2 rows cols : Nat)
+    (hr1 : r1 < rows) (hc1 : c1 < cols) (hc2 : c2 < cols) :
+    r1 * cols + c1 < rows * cols ∧
+    (r1 * cols + c1 = r2 * cols + c2 → r1 = r2 ∧ c1 = c2) := by
+  constructor
+  · have h1 : (r1 + 1) * cols ≤ rows * cols := Nat.mul_le_mul_right cols hr1
+    have h2 : (r1 + 1) * cols = r1 * cols + cols := Nat.succ_mul r1 cols
+    omega
+  · intro heq
+    have hq : r1 = r2 := by
+      have h1 : (r1 * cols + c1) / cols = r1 := by
+        rw [Nat.mul_comm, Nat.mul_add_div (by omega), Nat.div_eq_of_lt hc1, Nat.add_zero]
+      have h2 : (r2 * cols + c2) / cols = r2 := by
+        rw [Nat.mul_comm, Nat.mul_add_div (by omega), Nat.div_eq_of_lt hc2, Nat.add_zero]
+      rw [← h1, ← h2, heq]
+    subst hq
+    exact ⟨rfl, by omega⟩
+
+/-- Stripping custom sections (id = 0) removes every custom section and preserves absence of imports (2) / start (8). -/
+def stripCustomIds (ids : List Nat) : List Nat :=
+  ids.filter (fun id => id != 0)
+
+theorem wasm_strip_custom_removes_zero_and_preserves_forbid (ids : List Nat) (bad : Nat)
+    (hno : bad ∉ ids) :
+    0 ∉ stripCustomIds ids ∧ bad ∉ stripCustomIds ids := by
+  constructor
+  · intro hmem
+    simp [stripCustomIds] at hmem
+  · intro hmem
+    simp [stripCustomIds] at hmem
+    exact hno hmem.1
+
 end PlaygroundGuardProofs
 
 -- ===========================================================================
@@ -772,3 +833,8 @@ end PlaygroundGuardProofs
 #print axioms PlaygroundGuardProofs.hash_str2_key_injective
 #print axioms PlaygroundGuardProofs.plan_filter_preserves_card_bound
 #print axioms PlaygroundGuardProofs.fe_sexpr_depth_guard_bounded
+#print axioms PlaygroundGuardProofs.star_str2_packed_slots_disjoint
+#print axioms PlaygroundGuardProofs.star_str2_group_count_bound
+#print axioms PlaygroundGuardProofs.strdict_lazy_load_factor_safe
+#print axioms PlaygroundGuardProofs.flat_ad_row_major_injective
+#print axioms PlaygroundGuardProofs.wasm_strip_custom_removes_zero_and_preserves_forbid
