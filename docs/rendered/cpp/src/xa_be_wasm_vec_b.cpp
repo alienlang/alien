@@ -2817,20 +2817,40 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           al_is_null(xa_air_blk_params(b120)) &&
           (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b120), "handler")))) &&
           (xa_air_v_ninsts(xa_air_blk_insts(b120)) == int64_t{1}) &&
-          al_equal(al_str(xa_air_term_op(xa_air_blk_term(b120))), "br")) {
+          (!al_is_null(xa_air_blk_term(b120)))) {
           const auto j0 = xa_air_v_inst_at(xa_air_blk_insts(b120), int64_t{0});
           const auto c2 = xa_be_wasm_gd_dst(j0);
           const auto ja = xa_air_inst_args(j0);
-          const auto jta = xa_air_term_args(xa_air_blk_term(b120));
+          const auto jtm = xa_air_blk_term(b120);
+          const auto jop = al_str(xa_air_term_op(jtm));
+          const auto jta = xa_air_term_args(jtm);
+          const auto eq120 = al_and(
+            c2,
+            [&]() -> AlVal {
+              return (al_equal(al_str(xa_air_inst_op(j0)), "l.eq") &&
+                (xa_list_len(ja) == int64_t{2}) &&
+                al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, ja)), al_sym("var")) &&
+                al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ja)), sv) &&
+                al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ja)), al_sym("imm-i")) &&
+                al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, ja)), int64_t{120}));
+            }
+          );
+          const auto jmp_err = al_and(
+            eq120,
+            [&]() -> AlVal {
+              return (al_equal(svu, int64_t{2}) &&
+                al_is_null(al_get(uc, c2)) &&
+                al_equal(jop, "jump") &&
+                (xa_list_len(jta) == int64_t{1}) &&
+                al_eq(al_head(al_head(jta)), al_sym("blk-ref")) &&
+                al_equal(al_nth(int64_t{1}, al_head(jta)), err) &&
+                al_is_null(al_nth(int64_t{2}, al_head(jta))));
+            }
+          );
           const auto f2 = [&]() -> AlVal {
-            if (al_truthy(c2) &&
+            if (al_truthy(eq120) &&
               al_equal(al_get(uc, c2), int64_t{1}) &&
-              al_equal(al_str(xa_air_inst_op(j0)), "l.eq") &&
-              (xa_list_len(ja) == int64_t{2}) &&
-              al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, ja)), al_sym("var")) &&
-              al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ja)), sv) &&
-              al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ja)), al_sym("imm-i")) &&
-              al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, ja)), int64_t{120}) &&
+              al_equal(jop, "br") &&
               (xa_list_len(jta) == int64_t{3}) &&
               al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, jta)), al_sym("var")) &&
               al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, jta)), c2) &&
@@ -2842,7 +2862,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
               return nullptr;
             }
           }();
-          if (al_is_null(f2)) {
+          if (al_truthy(jmp_err)) {
+            return ok_nm;
+          } else if (al_is_null(f2)) {
             return nullptr;
           } else if (al_equal(svu, int64_t{2})) {
             if (al_equal(f2, err) || al_truthy(xa_be_wasm_gd_jump_only_p(al_get(bmap, f2), err))) {
@@ -3169,6 +3191,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         const auto tb = xa_be_wasm_gd_dst(t1);
         const auto ta_v = xa_be_wasm_gd_dst(t2);
         const auto ct0 = xa_be_wasm_gd_dst(t3);
+        const auto cse_ct = al_and(ct0, [&]() -> AlVal { return al_equal(al_get(uc, ct0), int64_t{4}); });
+        const auto lb1_ct = al_and(ct0, [&]() -> AlVal { return al_equal(al_get(uc, ct0), int64_t{1}); });
         const auto blo = [&]() -> AlVal {
           if (al_truthy(tv) &&
             al_truthy(tb) &&
@@ -3176,8 +3200,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
             al_truthy(ct0) &&
             al_equal(al_get(uc, tv), int64_t{4}) &&
             al_equal(al_get(uc, tb), int64_t{4}) &&
-            al_equal(al_get(uc, ta_v), int64_t{2}) &&
-            al_equal(al_get(uc, ct0), int64_t{4}) &&
+            ((al_truthy(cse_ct) && al_equal(al_get(uc, ta_v), int64_t{2})) ||
+              (al_truthy(lb1_ct) &&
+                (al_equal(al_get(uc, ta_v), int64_t{3}) || al_equal(al_get(uc, ta_v), int64_t{4})))) &&
             al_equal(al_str(xa_air_inst_op(t0)), "l.load") &&
             al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, xa_air_inst_args(t0))), "val") &&
             al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, xa_air_inst_args(t0))), al_sym("var")) &&
@@ -3226,9 +3251,15 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
               (xa_list_len(lota) == int64_t{3}) &&
               al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, lota)), clo) &&
               al_is_null(al_nth(int64_t{2}, al_nth(int64_t{1}, lota))) &&
-              (xa_list_len(lo_fa) == int64_t{1}) &&
-              al_eq(xa_air_v_op_tag(al_head(lo_fa)), al_sym("var")) &&
-              al_equal(xa_air_v_op_arg1(al_head(lo_fa)), ct0)) {
+              al_truthy([&]() -> AlVal {
+                if (al_truthy(cse_ct)) {
+                  return ((xa_list_len(lo_fa) == int64_t{1}) &&
+                    al_eq(xa_air_v_op_tag(al_head(lo_fa)), al_sym("var")) &&
+                    al_equal(xa_air_v_op_arg1(al_head(lo_fa)), ct0));
+                } else {
+                  return al_is_null(lo_fa);
+                }
+              }())) {
               return al_get(bmap, al_nth(int64_t{1}, al_nth(int64_t{1}, lota)));
             } else {
               return nullptr;
@@ -3260,9 +3291,15 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
               al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, hita)), chi) &&
               al_is_null(al_nth(int64_t{2}, al_nth(int64_t{1}, hita))) &&
               al_equal(bj_nm, al_nth(int64_t{1}, al_nth(int64_t{2}, lota))) &&
-              (xa_list_len(hi_fa) == int64_t{1}) &&
-              al_eq(xa_air_v_op_tag(al_head(hi_fa)), al_sym("var")) &&
-              al_equal(xa_air_v_op_arg1(al_head(hi_fa)), ct0) &&
+              al_truthy([&]() -> AlVal {
+                if (al_truthy(cse_ct)) {
+                  return ((xa_list_len(hi_fa) == int64_t{1}) &&
+                    al_eq(xa_air_v_op_tag(al_head(hi_fa)), al_sym("var")) &&
+                    al_equal(xa_air_v_op_arg1(al_head(hi_fa)), ct0));
+                } else {
+                  return al_is_null(hi_fa);
+                }
+              }()) &&
               al_truthy(xa_be_wasm_gd_adt_slow_ok_p(
                 al_get(bmap, al_nth(int64_t{1}, al_nth(int64_t{2}, tta))),
                 al_get(bmap, bj_nm),

@@ -1876,20 +1876,32 @@ private fun xaBeWasmGdMatchSub104(b_sub: Any?, v: Any?, err: Any?, bmap: Any?, u
                         xaAirBlkParams(b120) == null &&
                         !(xaAirVHasAttrP(xaAirBlkAttrs(b120), "handler") != null) &&
                         xaAirVNinsts(xaAirBlkInsts(b120)) == 1L &&
-                        xaAirTermOp(xaAirBlkTerm(b120)).toString() == "br") {
+                        xaAirBlkTerm(b120) != null) {
                         val j0 = xaAirVInstAt(xaAirBlkInsts(b120), 0L)
                         val c2 = xaBeWasmGdDst(j0)
                         val ja = xaAirInstArgs(j0)
-                        val jta = xaAirTermArgs(xaAirBlkTerm(b120))
+                        val jtm = xaAirBlkTerm(b120)
+                        val jop = xaAirTermOp(jtm).toString()
+                        val jta = xaAirTermArgs(jtm)
+                        val eq120 = (c2 != null &&
+                            xaAirInstOp(j0).toString() == "l.eq" &&
+                            xaListLen(ja) == 2L &&
+                            xaAirVOpTag(nth(0L, ja)) == "var" &&
+                            xaAirVOpArg1(nth(0L, ja)) == sv &&
+                            xaAirVOpTag(nth(1L, ja)) == "imm-i" &&
+                            xaAirVOpArg1(nth(1L, ja)) == 120L)
+                        val jmpErr = (eq120 != null &&
+                            svu == 2L &&
+                            uc[c2] == null &&
+                            jop == "jump" &&
+                            xaListLen(jta) == 1L &&
+                            jta.first.first == "blk-ref" &&
+                            nth(1L, jta.first) == err &&
+                            (nth(2L, jta.first)) == null)
                         val f2 = run {
-                            if (c2 != null &&
+                            if (eq120 != null &&
                                 uc[c2] == 1L &&
-                                xaAirInstOp(j0).toString() == "l.eq" &&
-                                xaListLen(ja) == 2L &&
-                                xaAirVOpTag(nth(0L, ja)) == "var" &&
-                                xaAirVOpArg1(nth(0L, ja)) == sv &&
-                                xaAirVOpTag(nth(1L, ja)) == "imm-i" &&
-                                xaAirVOpArg1(nth(1L, ja)) == 120L &&
+                                jop == "br" &&
                                 xaListLen(jta) == 3L &&
                                 xaAirVOpTag(nth(0L, jta)) == "var" &&
                                 xaAirVOpArg1(nth(0L, jta)) == c2 &&
@@ -1902,6 +1914,9 @@ private fun xaBeWasmGdMatchSub104(b_sub: Any?, v: Any?, err: Any?, bmap: Any?, u
                             }
                         }
                         when {
+                            jmpErr != null -> {
+                                return okNm
+                            }
                             f2 == null -> {
                                 return null
                             }
@@ -2224,6 +2239,8 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                 val tb = xaBeWasmGdDst(t1)
                 val ta_v = xaBeWasmGdDst(t2)
                 val ct0 = xaBeWasmGdDst(t3)
+                val cseCt = (ct0 != null && uc[ct0] == 4L)
+                val lb1Ct = (ct0 != null && uc[ct0] == 1L)
                 val blo = run {
                     if (tv != null &&
                         tb != null &&
@@ -2231,8 +2248,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                         ct0 != null &&
                         uc[tv] == 4L &&
                         uc[tb] == 4L &&
-                        uc[ta_v] == 2L &&
-                        uc[ct0] == 4L &&
+                        ((cseCt != null && uc[ta_v] == 2L) || (lb1Ct != null && (uc[ta_v] == 3L || uc[ta_v] == 4L))) &&
                         xaAirInstOp(t0).toString() == "l.load" &&
                         xaAirVOpArg1(nth(0L, xaAirInstArgs(t0))) == "val" &&
                         xaAirVOpTag(nth(1L, xaAirInstArgs(t0))) == "var" &&
@@ -2281,9 +2297,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                             xaListLen(lota) == 3L &&
                             xaAirVOpArg1(nth(0L, lota)) == clo &&
                             (nth(2L, nth(1L, lota))) == null &&
-                            xaListLen(loFa) == 1L &&
-                            xaAirVOpTag(loFa.first) == "var" &&
-                            xaAirVOpArg1(loFa.first) == ct0) {
+                            if (cseCt != null) (xaListLen(loFa) == 1L && xaAirVOpTag(loFa.first) == "var" && xaAirVOpArg1(loFa.first) == ct0) else loFa == null) {
                             bmap[nth(1L, nth(1L, lota))]
                         } else {
                             null
@@ -2315,9 +2329,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                             xaAirVOpArg1(nth(0L, hita)) == chi &&
                             (nth(2L, nth(1L, hita))) == null &&
                             bj_nm == nth(1L, nth(2L, lota)) &&
-                            xaListLen(hiFa) == 1L &&
-                            xaAirVOpTag(hiFa.first) == "var" &&
-                            xaAirVOpArg1(hiFa.first) == ct0 &&
+                            if (cseCt != null) (xaListLen(hiFa) == 1L && xaAirVOpTag(hiFa.first) == "var" && xaAirVOpArg1(hiFa.first) == ct0) else hiFa == null &&
                             xaBeWasmGdAdtSlowOkP(
                                 bmap[nth(1L, nth(2L, tta))],
                                 bmap[bj_nm],
