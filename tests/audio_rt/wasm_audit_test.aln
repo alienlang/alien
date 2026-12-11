@@ -15,6 +15,7 @@
 (import audio_rt.wasm_enc :as we)
 (import audio_rt.wasm_layout :as wl)
 (import audio_rt.wasm_dec :as wd)
+(import audio_rt.wasm_audit_flow :as waf)
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.manifest :as man)
@@ -407,6 +408,125 @@
             (has m "\"banks\":")
             (has m "\"event_kinds\":"))))))
 
+;; Negative controls for cross-region APtr select widening and bounded APtr dyn-hi slack accounting.
+(def- test-neg-aptr-select ((bq sc/Program) (bq-u str)) -> bool
+  (let* ((wml (wl/wasm-layout-of bq))
+         (taddr (wl/wasm-region-addr bq wml "bk_0_tgt"))
+         (raddr (wl/wasm-region-addr bq wml (sc/program-ring bq)))
+         (eaddr (wl/wasm-region-addr bq wml (sc/program-event-stage bq)))
+         ;; 39. Cross-region select widening (`select(bk_0_tgt + (l0 & 156), ring + 0, l0); f32.store off=16`).
+         (m-sel-wide (patch-func-body bq-u 20
+                       (strbuf-to-str
+                         (we/sb-f32-st!
+                           (we/sb-f32-c!
+                             (we/sb-select!
+                               (we/sb-lget!
+                                 (we/sb-op! (we/sb-i32-c! (we/sb-i32-c!
+                                   (we/sb-op!
+                                     (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (strbuf-new 64) taddr) 0) 156)
+                                                (we/OP-I32-AND))
+                                     (we/OP-I32-ADD))
+                                   raddr) 0) (we/OP-I32-ADD))
+                                 0))
+                             0)
+                           2 16))))
+         ;; 40. Cross-region select on two runtime base pointers (`select(ring, ev_stage, l0); f32.store off=16`).
+         (m-sel-base (patch-func-body bq-u 20
+                       (strbuf-to-str
+                         (we/sb-f32-st!
+                           (we/sb-f32-c!
+                             (we/sb-select!
+                               (we/sb-lget! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 48) raddr) eaddr) 0))
+                             0)
+                           2 16))))
+         ;; 41. Same-region bounded select taking max dyn-hi (`select(tgt+(l0&156), tgt+(l0&12), l0); f32.store off=8`).
+         (m-sel-same (patch-func-body bq-u 20
+                       (strbuf-to-str
+                         (we/sb-f32-st!
+                           (we/sb-f32-c!
+                             (we/sb-select!
+                               (we/sb-lget!
+                                 (we/sb-op!
+                                   (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c!
+                                     (we/sb-op!
+                                       (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (strbuf-new 64) taddr) 0) 156)
+                                                  (we/OP-I32-AND))
+                                       (we/OP-I32-ADD))
+                                     taddr) 0) 12) (we/OP-I32-AND))
+                                   (we/OP-I32-ADD))
+                                 0))
+                             0)
+                           2 8)))))
+    (and (neg-rejects bq nil m-sel-wide "unproven dynamic store")
+         (neg-rejects bq nil m-sel-base "unproven dynamic store")
+         (neg-rejects bq nil m-sel-same "exceeds target region bounds"))))
+
+;; Copy instruction list `xs` into vector `v` starting at index `i`.
+(def- fill-insns ((xs (list wd/WInsn)) (v (vec wd/WInsn)) (i i64)) -> (vec wd/WInsn)
+  (if (null xs) v (fill-insns (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+
+;; Convert a list of decoded instructions into a vector for direct flow-audit checks.
+(def- insns->vec ((xs (list wd/WInsn))) -> (vec wd/WInsn)
+  (fill-insns xs (vec-make (len xs) (wd/WiNop)) 0))
+
+;; Negative controls for APtr dyn-hi -> AParamDst promotion and saw-pm tracker forgery.
+(def- test-neg-aparamdst ((sv sc/Program) (sv-u str)) -> bool
+  (let* ((wml (wl/wasm-layout-of sv))
+         (pm-o (wl/wasmmemlayout-param-meta-off wml))
+         ;; 42. Non-zero dyn-hi=7 (`(l0 & 7) + pm_o`) load must NOT promote to AParamDst.
+         (m-pm-dyn7 (patch-func-body sv-u 20
+                      (strbuf-to-str
+                        (we/sb-i32-st!
+                          (we/sb-i32-c!
+                            (we/sb-i32-ld!
+                              (we/sb-op!
+                                (we/sb-i32-c!
+                                  (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 64) 0) 7) (we/OP-I32-AND))
+                                  pm-o)
+                                (we/OP-I32-ADD))
+                              2 0)
+                            16706)
+                          2 0))))
+         ;; 43. Stride-multiple ABound 32 (`br_if (l0 >= 33); l0 + pm_o`) can equal +4 and must NOT promote to AParamDst.
+         (m-pm-dyn32 (patch-func-body sv-u 20
+                       (strbuf-to-str
+                         (we/sb-end!
+                           (we/sb-i32-st!
+                             (we/sb-i32-c!
+                               (we/sb-i32-ld!
+                                 (we/sb-op!
+                                   (we/sb-i32-c!
+                                     (we/sb-lget!
+                                       (we/sb-br-if!
+                                         (we/sb-op!
+                                           (we/sb-i32-c!
+                                             (we/sb-lget! (we/sb-block! (strbuf-new 64) (we/WT-VOID)) 0)
+                                             33)
+                                           (we/OP-I32-GE-U))
+                                         0)
+                                       0)
+                                     pm-o)
+                                   (we/OP-I32-ADD))
+                                 2 0)
+                               16706)
+                             2 0)))))
+         ;; 44. Non-zero dyn-hi (7 and 32) param_meta load must NOT satisfy saw-pm completeness tracker.
+         (v-pm7 (insns->vec
+                  (list (wd/WiLocalGet 0) (wd/WiI32Const 7 7) (wd/WiOp (we/OP-I32-AND))
+                        (wd/WiI32Const pm-o pm-o) (wd/WiOp (we/OP-I32-ADD))
+                        (wd/WiMemLoad 40 2 0 4) (wd/WiDrop) (wd/WiI32Const 0 0) (wd/WiEnd))))
+         (v-pm32 (insns->vec
+                   (list (wd/WiBlock (we/WT-VOID)) (wd/WiLocalGet 0) (wd/WiI32Const 33 33)
+                         (wd/WiOp (we/OP-I32-GE-U)) (wd/WiBrIf 0) (wd/WiLocalGet 0)
+                         (wd/WiI32Const pm-o pm-o) (wd/WiOp (we/OP-I32-ADD))
+                         (wd/WiMemLoad 40 2 0 4) (wd/WiDrop) (wd/WiEnd) (wd/WiI32Const 0 0) (wd/WiEnd))))
+         (fr7 (waf/audit-fn-flow "param_set" v-pm7 (len v-pm7) 2 sv wml nil))
+         (fr32 (waf/audit-fn-flow "param_set" v-pm32 (len v-pm32) 2 sv wml nil)))
+    (and (neg-rejects sv nil m-pm-dyn7 "unproven dynamic store")
+         (neg-rejects sv nil m-pm-dyn32 "unproven dynamic store")
+         (not (waf/flowres-saw-pm fr7))
+         (not (waf/flowres-saw-pm fr32)))))
+
 ;; Return 0 when all checks pass, or the 1-based index of the first failing check.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
@@ -439,6 +559,8 @@
         (test-neg-s65 dv dv-u dv-s (wl/wasm-layout-of dv))
         (test-neg-s66 dv dv-u dv-s (wl/wasm-layout-of dv))
         (test-neg-redteam dv dv-u dv-s (wl/wasm-layout-of dv) bq (must-emit bq nil))
+        (test-neg-aptr-select bq (must-emit bq nil))
+        (test-neg-aparamdst sv (must-emit sv nil))
         (neg-rejects dv nil dv-bad-div "unguarded or altered i32.div_s")
         (any-has (wa/audit-wasm dv nil "bad") "decode failed")
         (any-has (wa/audit-wasm dv nil (sub dv-u 0 (fx- (len dv-u) 3))) "decode failed")
