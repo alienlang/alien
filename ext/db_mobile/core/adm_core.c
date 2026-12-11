@@ -6568,7 +6568,7 @@ int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const c
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_UNSUPPORTED_PLATFORM;
     }
-    if (atomic_load_explicit(&h->ckpt_phase, memory_order_acquire) != 0u) {
+    if ((atomic_load_explicit(&h->ckpt_state, memory_order_acquire) & ADM_CKPT_ST_PUBLISH) != 0u) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_BUSY;
     }
