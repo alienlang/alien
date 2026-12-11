@@ -3396,6 +3396,42 @@ await test('R2 Phase 2 Part 2 Web SDK: status map, act-30 immutable snapshot, se
   assert.equal((await sdb.stats()).manifestGen, sGen0 + 1n, 'healthy sealed checkpoint passes authenticated readback');
   await sdb.close();
   await AlienDBMobile.destroy('R2P2WebSealDb', { host });
+
+  // 6. Mandatory open-time log-limit fence checkpoint (needFence === true -> calls maintainCheckpoint, not nonexistent checkpoint!).
+  await AlienDBMobile.create({
+    name: 'R2P2WebFenceDb',
+    durabilityMode: 'full',
+    tables: NOTES_SCHEMA,
+    profile: 'core',
+    host,
+  });
+  let lastGen = 1n;
+  for (let i = 1; i <= 12; i++) {
+    const fdb = await AlienDBMobile.open({
+      name: 'R2P2WebFenceDb',
+      profile: 'core',
+      requireWritable: true,
+      host,
+    });
+    await fdb.write([{ kind: 'insert', tableId: 1n, row: { pk: BigInt(i), values: [BigInt(i), `fence-${i}`, BigInt(i)] } }]);
+    lastGen = (await fdb.stats()).manifestGen;
+    await fdb.close();
+  }
+  // 13th open sees 12 kept logs holding frames above cut=0 -> needFence=true -> auto maintainCheckpoint!
+  const fencedDb = await AlienDBMobile.open({
+    name: 'R2P2WebFenceDb',
+    profile: 'core',
+    requireWritable: true,
+    host,
+  });
+  const fencedStats = await fencedDb.stats();
+  assert.equal(fencedStats.manifestGen, lastGen + 2n, 'mandatory open-time fence advances manifestGen by open-end + checkpoint');
+  assert.equal((await fencedDb.poll()).rebuildFencePending, false, 'mandatory open-time fence clears pending fence');
+  await fencedDb.write([{ kind: 'insert', tableId: 1n, row: { pk: 13n, values: [13n, 'post-fence', 13n] } }]);
+  const got13 = await fencedDb.get(1n, 13n);
+  assert.equal(got13.values[1], 'post-fence');
+  await fencedDb.close();
+  await AlienDBMobile.destroy('R2P2WebFenceDb', { host });
 });
 
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);

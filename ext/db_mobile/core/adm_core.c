@@ -4142,13 +4142,18 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     }
     pthread_mutex_unlock(&shell->adm_mu);
     if (!registered) {
+        int32_t reg_st = ADM_ERR_CAPACITY_EXCEEDED;
         (void)seal_cleanup_db_handle(db);
         (void)shell_call_cmd(shell, ADM_CMD_CLOSE, db->engine_handle, NULL, 0, false, NULL);
+        /* Force-revoke all mapped segments on DB thread BEFORE releasing flock (Design section 5.2). */
+        if (ext_db_force_revoke_all(db) == ADM_ERR_UNMAP_FAILED) {
+            reg_st = ADM_ERR_UNMAP_FAILED;
+        }
         adm_store_handle_close(&db->store_h);
         admit_release(shell, 1u, db->reserved_bytes);
         pthread_mutex_destroy(&db->op_mu);
         free(db);
-        return ADM_ERR_CAPACITY_EXCEEDED;
+        return reg_st;
     }
 
     *out_handle = db;
@@ -5452,19 +5457,22 @@ static bool verify_adrs_full_struct_fd(int fd, uint64_t pay_len, uint8_t *chunk)
         return false;
     }
     uint64_t prev_end = exp_rows;
+    int64_t prev_tid = 0;
     for (uint32_t i = 0u; i < nt; i++) {
         uint8_t de[24];
         if (!pread_exact_fd(fd, de, 24u, 80u + (uint64_t)dir_off + (uint64_t)i * 24u)) return false;
         int64_t tid = 0;
-        if (!decode_canonical_i61_le(de, &tid) || tid < 1) return false;
+        if (!decode_canonical_i61_le(de, &tid) || tid <= prev_tid || tid > 2147483647) return false;
         uint32_t nrows = adm_get_le32(de + 8u);
         uint32_t pk_off = adm_get_le32(de + 12u);
         uint32_t offs_off = adm_get_le32(de + 16u);
         uint32_t end_off = adm_get_le32(de + 20u);
-        if (nrows > 1000000u || (uint64_t)pk_off < prev_end) return false;
+        if (nrows > 1000000u || (uint64_t)pk_off != prev_end) return false;
         uint64_t exp_offs = (uint64_t)pk_off + (uint64_t)nrows * 8u;
         uint64_t data_start = exp_offs + ((uint64_t)nrows + 1u) * 4u;
-        if ((uint64_t)offs_off != exp_offs || data_start > (uint64_t)end_off || (uint64_t)end_off > pay_len) {
+        uint64_t min_data = (uint64_t)nrows * 2u;
+        if ((uint64_t)offs_off != exp_offs || data_start > (uint64_t)end_off ||
+            (uint64_t)end_off > pay_len || (uint64_t)end_off - data_start < min_data) {
             return false;
         }
         /* Verify strictly ascending canonical i61 PKs in bounded <= 64 KiB chunks. */
@@ -5507,9 +5515,10 @@ static bool verify_adrs_full_struct_fd(int fd, uint64_t pay_len, uint8_t *chunk)
             rem_offs -= batch;
         }
         if (prev_o != end_off) return false;
+        prev_tid = tid;
         prev_end = (uint64_t)end_off;
     }
-    return true;
+    return prev_end == pay_len;
 }
 
 /* Full ADRS v2 structural validator over an in-memory payload buffer (used for sealed inner ADMS v1 verification). */
@@ -5526,18 +5535,21 @@ static bool verify_adrs_full_struct_mem(const uint8_t *pay, uint64_t pay_len) {
     if ((uint64_t)dir_off != exp_dir || (uint64_t)rows_off != exp_rows || exp_rows > pay_len) return false;
     if (memcmp(pay + 24u, "ADSC", 4u) != 0 || adm_get_le32(pay + 28u) != 1u) return false;
     uint64_t prev_end = exp_rows;
+    int64_t prev_tid = 0;
     for (uint32_t i = 0u; i < nt; i++) {
         const uint8_t *de = pay + dir_off + (size_t)i * 24u;
         int64_t tid = 0;
-        if (!decode_canonical_i61_le(de, &tid) || tid < 1) return false;
+        if (!decode_canonical_i61_le(de, &tid) || tid <= prev_tid || tid > 2147483647) return false;
         uint32_t nrows = adm_get_le32(de + 8u);
         uint32_t pk_off = adm_get_le32(de + 12u);
         uint32_t offs_off = adm_get_le32(de + 16u);
         uint32_t end_off = adm_get_le32(de + 20u);
-        if (nrows > 1000000u || (uint64_t)pk_off < prev_end) return false;
+        if (nrows > 1000000u || (uint64_t)pk_off != prev_end) return false;
         uint64_t exp_offs = (uint64_t)pk_off + (uint64_t)nrows * 8u;
         uint64_t data_start = exp_offs + ((uint64_t)nrows + 1u) * 4u;
-        if ((uint64_t)offs_off != exp_offs || data_start > (uint64_t)end_off || (uint64_t)end_off > pay_len) {
+        uint64_t min_data = (uint64_t)nrows * 2u;
+        if ((uint64_t)offs_off != exp_offs || data_start > (uint64_t)end_off ||
+            (uint64_t)end_off > pay_len || (uint64_t)end_off - data_start < min_data) {
             return false;
         }
         bool has_prev = false;
@@ -5557,9 +5569,10 @@ static bool verify_adrs_full_struct_mem(const uint8_t *pay, uint64_t pay_len) {
             prev_o = oi;
         }
         if (prev_o != end_off) return false;
+        prev_tid = tid;
         prev_end = (uint64_t)end_off;
     }
-    return true;
+    return prev_end == pay_len;
 }
 
 /* Bounded 64 KiB chunked pre-publication readback validator for unsealed ADMS v1/v2 ROWS and ADMS v1 REGISTERS.
@@ -5678,7 +5691,10 @@ static int32_t verify_unsealed_ckpt_readback(AdmStoreHandle *sh, const char *seg
     /* Enforce strict EOF (zero trailing bytes past exp_len). */
     if (res == ADM_OK) {
         uint8_t extra = 0u;
-        ssize_t er = pread(fd, &extra, 1u, (off_t)exp_len);
+        ssize_t er = 0;
+        do {
+            er = pread(fd, &extra, 1u, (off_t)exp_len);
+        } while (er < 0 && errno == EINTR);
         if (er != 0) {
             res = ADM_ERR_CORRUPT;
         }
