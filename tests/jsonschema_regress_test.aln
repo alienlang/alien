@@ -426,8 +426,32 @@
         (ck (err? md1025) "json-merge-diff rejects 1025-deep nested objects")
         (ck (err? mp1025) "json-merge-patch rejects 1025-deep nested objects")))))
 
+;; Repeats s n times into an affine string builder.
+(def- rep-str-r ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-r s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; JMESPath max-depth enforcement across projection/dot/multi-select chains and flat-loop step caps.
+(def- case-jmes-depth () -> str
+  (let* ((lim (jm/jmopts-with-max-depth (jm/default-jm-opts) 4))
+         (e1 (cat "a" (rep-str-r ".*.[a]" 200 (strbuf-new 2000))))
+         (e2 (cat "a" (rep-str-r ".*.{k:a}" 200 (strbuf-new 2000))))
+         (e3 (cat "a" (rep-str-r ".[a][*]" 200 (strbuf-new 2000))))
+         (e4 (cat "a" (rep-str-r ".[a][::]" 200 (strbuf-new 2000))))
+         (e5 (cat "a" (rep-str-r ".*.[a]" 1500 (strbuf-new 12000))))
+         (big-arr (jp/JArr (vec-make 5000 (jp/JInt 1))))
+         (step-lim (jm/jmopts-with-max-steps (jm/default-jm-opts) 10)))
+    (verdict "jmes-depth"
+      (->> nil
+        (ck (err? (jm/jmes-compile-opts e1 lim)) "a.*.[a] chain respects max-depth")
+        (ck (err? (jm/jmes-compile-opts e2 lim)) "a.*.{k:a} chain respects max-depth")
+        (ck (err? (jm/jmes-compile-opts e3 lim)) "a.[a][*] chain respects max-depth")
+        (ck (err? (jm/jmes-compile-opts e4 lim)) "a.[a][::] chain respects max-depth")
+        (ck (err? (jm/jmes-compile e5)) "1500-deep a.*.[a] chain rejected under default max-depth without stack overflow")
+        (ck (err? (jm/jmes-search-opts "[]" (jp/JArr (vec big-arr)) step-lim))
+            "flatten rejects oversized inner array under tight max-steps")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth)
     "ALL_TESTS_PASSED"))
