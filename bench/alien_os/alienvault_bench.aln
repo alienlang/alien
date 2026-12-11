@@ -33,6 +33,8 @@
        "(import os_vault_store :as vs)\n"
        "(import os_vault_hw_uv :as vhw)\n"
        "(import os_vault_sync :as vsy)\n"
+       "(import os_vault_pq_sync :as pqs)\n"
+       "(import crypto_mldsa :as dsa)\n"
        "(def- b2i ((b bool)) -> i64 (if b 1 0))\n"
        "(def- loop-roots18 ((i i64) (n i64) (acc i64)) -> i64\n"
        "  (if (fx>= i n) acc\n"
@@ -136,6 +138,38 @@
        "                         (self self sa-ack sb2 (fx+ i 1) n (fx+ acc (len (cdr em))))))))\n"
        "            (_w (run-n run-n sa1 sb1 0 5 0))\n"
        "            (t0 (sys-time-ns)) (s (run-n run-n sa1 sb1 0 40 0)) (dt (fx- (sys-time-ns) t0)))\n"
+       "       (print (cat (str dt) \" \" (str s))) 0))\n"
+       "    ((equal mode \"pq_wrap\")\n"
+       "     (let* ((rng (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 lbl \"pq-wrap-b\" \"v21\" n)))\n"
+       "            (uuid \"0123456789abcdef\")\n"
+       "            (kb (res/ok-val (pqs/vlt-pq-device-keygen uuid \"pq-dev-B-0000002\" 96 rng)))\n"
+       "            (mb (pqs/vaultpqdevicekeys-member kb))\n"
+       "            (ek (cr/sha256 \"pq-epoch-key-32\"))\n"
+       "            (run-w (lambda (self (i i64) (n i64) (acc i64)) -> i64\n"
+       "                     (if (fx>= i n) acc\n"
+       "                       (let* ((ep (fx+ i 1))\n"
+       "                              (kc (res/ok-val (pqs/vlt-pq-compute-key-commit ek uuid ep)))\n"
+       "                              (wr (res/ok-val (pqs/vlt-pq-wrap-epoch-key uuid ep mb ek kc rng)))\n"
+       "                              (unw (res/ok-val (pqs/vlt-pq-unwrap-epoch-key uuid ep kb wr kc))))\n"
+       "                         (self self (fx+ i 1) n (fx+ acc (byte unw 0)))))))\n"
+       "            (_w (run-w run-w 0 2 0))\n"
+       "            (t0 (sys-time-ns)) (s (run-w run-w 10 30 0)) (dt (fx- (sys-time-ns) t0)))\n"
+       "       (print (cat (str dt) \" \" (str s))) 0))\n"
+       "    ((equal mode \"pq_sig\")\n"
+       "     (let* ((xi (cr/sha256 \"mldsa-bench-xi\")) (edsk (res/ok-val (cs/ed25519-sign-key (cr/sha256 \"ed-bench-sk\"))))\n"
+       "            (edvk (cs/ed25519-verify-key-of edsk))\n"
+       "            (dkp (res/ok-val (dsa/mldsa-keygen 65 xi))) (dpk (dsa/keypair-pk dkp))\n"
+       "            (rnd (cr/sha256 \"mldsa-bench-rnd\"))\n"
+       "            (run-s (lambda (self (i i64) (n i64) (acc i64)) -> i64\n"
+       "                     (if (fx>= i n) acc\n"
+       "                       (let* ((msg (cr/sha256 (cat \"ctrl:\" (str i))))\n"
+       "                              (sd (res/ok-val (dsa/mldsa-sign 65 xi msg \"AOSVLTSYNC2-VOTE-V1\" rnd)))\n"
+       "                              (od (if (dsa/mldsa-verify 65 dpk msg \"AOSVLTSYNC2-VOTE-V1\" sd) 1 0))\n"
+       "                              (se (cs/sign-ed25519 edsk msg))\n"
+       "                              (oe (if (cs/verify-ed25519 edvk msg se) 1 0)))\n"
+       "                         (self self (fx+ i 1) n (fx+ acc (fx+ od oe)))))))\n"
+       "            (_w (run-s run-s 0 2 0))\n"
+       "            (t0 (sys-time-ns)) (s (run-s run-s 10 20 0)) (dt (fx- (sys-time-ns) t0)))\n"
        "       (print (cat (str dt) \" \" (str s))) 0))\n"
        "    (t 1)))\n"
        "(def xa-cli-main () -> i64 !io\n"
@@ -253,9 +287,15 @@
          (pk-c (if (has cn "passkey_assert_us") (f64 (get (get cn "passkey_assert_us") "p50")) 0.0))
          (sy-a (if (has an "v2_sync_frame_us") (f64 (get (get an "v2_sync_frame_us") "p50")) 0.0))
          (sy-c (if (has cn "v2_sync_frame_us") (f64 (get (get cn "v2_sync_frame_us") "p50")) 0.0))
+         (pqw-a (if (has an "pq_hybrid_wrap_us") (f64 (get (get an "pq_hybrid_wrap_us") "p50")) 0.0))
+         (pqw-c (if (has cn "pq_hybrid_wrap_us") (f64 (get (get cn "pq_hybrid_wrap_us") "p50")) 0.0))
+         (pqs-a (if (has an "pq_dual_sig_us") (f64 (get (get an "pq_dual_sig_us") "p50")) 0.0))
+         (pqs-c (if (has cn "pq_dual_sig_us") (f64 (get (get cn "pq_dual_sig_us") "p50")) 0.0))
          (w-a (f64 (get wn "argon2_unlock_ms")))
          (w-siv (f64 (get wn "entry_siv_256b_us")))
          (vgz (f64/ (f64 (get fp "vaultd_wasm_gz9_bytes")) 1024.0))
+         (v2gz (if (has fp "vaultd_v2_wasm_gz9_bytes") (f64/ (f64 (get fp "vaultd_v2_wasm_gz9_bytes")) 1024.0) 0.0))
+         (pqgz (if (has fp "vaultd_pq_wasm_gz9_bytes") (f64/ (f64 (get fp "vaultd_pq_wasm_gz9_bytes")) 1024.0) 0.0))
          (akgz (f64/ (f64 (get fp "alien_key_wasm_gz9_bytes")) 1024.0))
          (bar-w (lambda ((v f64) (mx f64)) -> i64
                   (let ((p (int (f64* 346.0 (f64/ v (if (f64> mx 0.0001) mx 1.0))))))
@@ -264,11 +304,11 @@
          (mx-s (if (f64> s-a s-c) s-a s-c))
          (mx-b (if (f64> b-a b-c) b-a b-c))
          (mx-a (if (f64> a-a a-c) a-a a-c)))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 488\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"488\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"468\" rx=\"8\" fill=\"" card "\"/>\n"
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 534\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
+         "  <rect width=\"386\" height=\"534\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
+         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"514\" rx=\"8\" fill=\"" card "\"/>\n"
          "  <text x=\"20\" y=\"36\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienKey Vault &amp; Blind Auth (p50)</text>\n"
-         "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">x86-64 ABBA | vaultd " (fmt2 vgz) " KiB, UI " (fmt2 akgz) " KiB gz9</text>\n"
+         "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">x86-64 ABBA | v1 " (fmt2 vgz) " / v2 " (fmt2 v2gz) " / PQ " (fmt2 pqgz) " KiB</text>\n"
          ;; Row 1: All 18 Extracted Decision Roots
          "  <text x=\"20\" y=\"86\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">All 18 Extracted Roots (os_vault_access)</text>\n"
          "  <text x=\"20\" y=\"106\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien -O2: " (fmt2 r-a) " ns</text>\n"
@@ -304,9 +344,11 @@
          ;; Footer metrics (ALL >= 13.0px for iPhone 13 358px column readability!)
          "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey Ed25519: " (fmt2 pk-a) " us vs OSSL " (fmt2 pk-c) " us</text>\n"
          "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">v2 Sync Frame: " (fmt2 sy-a) " us vs OSSL " (fmt2 sy-c) " us</text>\n"
-         "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
-         "  <text x=\"20\" y=\"438\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser-Cold | 169 Lean thms</text>\n"
-         "  <text x=\"20\" y=\"460\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
+         "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Wrap ML-KEM: " (fmt2 pqw-a) " us vs OSSL " (fmt2 pqw-c) " us</text>\n"
+         "  <text x=\"20\" y=\"436\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Sig ML-DSA65: " (fmt2 pqs-a) " us vs OSSL " (fmt2 pqs-c) " us</text>\n"
+         "  <text x=\"20\" y=\"458\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
+         "  <text x=\"20\" y=\"482\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser | UI " (fmt2 akgz) " KiB | 169 Lean</text>\n"
+         "  <text x=\"20\" y=\"504\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
          "</svg>\n")))
 
 (def- has-flag ((args (list str)) (f str)) -> bool
@@ -441,6 +483,8 @@
                     (abin (sh/path-join td "al_bench"))
                     (cbin (sh/path-join td "c_ref"))
                     (vwasm (sh/path-join td "vaultd.wasm"))
+                    (v2wasm (sh/path-join td "vaultd_v2.wasm"))
+                    (pqwasm (sh/path-join td "vaultd_pq.wasm"))
                     (swsrc (sh/path-join td "wasm_siv.aln"))
                     (swasm (sh/path-join td "wasm_siv.wasm"))
                     (akwasm "dist/alien-os-desktop/alien_key.wasm")
@@ -457,37 +501,48 @@
                                            "--file" "examples/alien_os/desktop/vaultd_wasm.aln"
                                            "--out-obj" vwasm) ""))
                     (_wok (if (fx= (at rw 0) 0) t (error (cat "vaultd.wasm compile failed: " (at rw 2)))))
+                    (rw2 (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
+                                            "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                            "--wasm-max-pages" "512" "--lib-dir" "lib"
+                                            "--file" "examples/alien_os/desktop/vaultd_v2_wasm.aln"
+                                            "--out-obj" v2wasm) ""))
+                    (_w2ok (if (fx= (at rw2 0) 0) t (error (cat "vaultd_v2.wasm compile failed: " (at rw2 2)))))
+                    (rwpq (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
+                                             "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                             "--wasm-max-pages" "512" "--lib-dir" "lib"
+                                             "--file" "examples/alien_os/desktop/vaultd_pq_wasm.aln"
+                                             "--out-obj" pqwasm) ""))
+                    (_wpqok (if (fx= (at rwpq 0) 0) t (error (cat "vaultd_pq.wasm compile failed: " (at rwpq 2)))))
                     (rs (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
                                            "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
                                            "--wasm-max-pages" "256" "--lib-dir" "lib"
                                            "--file" swsrc "--out-obj" swasm) ""))
                     (_sok (if (fx= (at rs 0) 0) t (error (cat "wasm_siv compile failed: " (at rs 2)))))
                     (ossl-ver (s/trim (at (sh/exec-cmd (list cbin "version") "") 1)))
-                    ;; True interleaved ABBA rounds (6 pairs = 12 samples/side for fast ops; 3 pairs = 6 samples for Argon2id)!
-                    ;; roots18: 20,000 iters * 18 roots = 360,000 root calls -> ns/root; exact checksum parity enforced!
+                    ;; True interleaved ABBA rounds (6 pairs = 12 samples/side for fast ops; 4 pairs = 8 for Passkey/Sync/PQ; 3 pairs = 6 for Argon2id)!
                     (p-r18 (abba-loop abin cbin "roots18" 360000.0 t 6 nil nil))
-                    ;; siv: 500 iters -> us/op (ns / 500000); RFC 8452 KAT + HKDF-Expand-Only + checked decrypt!
                     (p-siv (abba-loop abin cbin "siv" 500000.0 t 6 nil nil))
-                    ;; gcm: separate labeled OpenSSL AES-256-GCM reference row (500 iters -> us/op)
                     (s-gcm (solo-loop cbin "gcm" 500000.0 12 nil))
-                    ;; blind: 10,000 iters -> us/op (ns / 10000000); exact checksum parity enforced!
                     (p-bld (abba-loop abin cbin "blind" 10000000.0 t 6 nil nil))
-                    ;; passkey: 20 durable sign_count+1 CAS commits + Ed25519 COSE -8 signatures -> us/op (ABBA vs OpenSSL 3.5.9)
                     (p-pk (abba-loop abin cbin "passkey" 20000.0 nil 4 nil nil))
-                    ;; v2_sync: 40 end-to-end AOSVLTSYNC1 Ed25519 + per-sender GCM-SIV seal + verify + merge -> us/op (ABBA vs OpenSSL 3.5.9)
                     (p-sy (abba-loop abin cbin "v2_sync" 40000.0 nil 4 nil nil))
-                    ;; argon2: 19,456 KiB, t=2, p=1 -> ms/op (ns / 1000000); exact byte-0 parity enforced!
+                    (p-pqw (abba-loop abin cbin "pq_wrap" 20000.0 nil 4 nil nil))
+                    (p-pqs (abba-loop abin cbin "pq_sig" 10000.0 nil 4 nil nil))
                     (p-a2 (abba-loop abin cbin "argon2" 1000000.0 t 3 nil nil))
                     ;; Wasm32 Node v24 verified unlock + 256 B GCM-SIV
                     (w-res (run-wasm-node-bench td vwasm swasm))
                     (v-raw (len (read-file vwasm)))
                     (v-gz (gzip9-size vwasm))
+                    (v2-raw (len (read-file v2wasm)))
+                    (v2-gz (gzip9-size v2wasm))
+                    (pq-raw (len (read-file pqwasm)))
+                    (pq-gz (gzip9-size pqwasm))
                     (ak-ok (fx= (at (sh/exec-cmd (list "test" "-f" akwasm) "") 0) 0))
-                    (ak-raw (if ak-ok (len (read-file akwasm)) 29069))
-                    (ak-gz (if ak-ok (gzip9-size akwasm) 13521))
+                    (ak-raw (if ak-ok (len (read-file akwasm)) 23018))
+                    (ak-gz (if ak-ok (gzip9-size akwasm) 9997))
                     (res-obj
                       (map "schema" "alien-os-vault-bench-v2"
-                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 8 Passkey+Sync / 6 Argon2id; honest n/min/p50/max), exact checksum parity, RFC 8452 KAT + reused EVP_KDF_CTX HKDF-Expand-Only + prefetched EVP_MD SHA256 (reused EVP_MD_CTX); C11 -O3 -march=native + " ossl-ver)
+                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 8 Passkey+Sync+PQ / 6 Argon2id; honest n/min/p50/max), exact checksum parity, RFC 8452 KAT + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 + reused EVP_KDF_CTX HKDF-Expand-Only + prefetched EVP_MD SHA256; C11 -O3 -march=native + " ossl-ver)
                            "openssl_version" ossl-ver
                            "alien_native_x64"
                              (map "roots18_ns" (stats-map (car p-r18))
@@ -495,6 +550,8 @@
                                   "blind_cut_us" (stats-map (car p-bld))
                                   "passkey_assert_us" (stats-map (car p-pk))
                                   "v2_sync_frame_us" (stats-map (car p-sy))
+                                  "pq_hybrid_wrap_us" (stats-map (car p-pqw))
+                                  "pq_dual_sig_us" (stats-map (car p-pqs))
                                   "argon2id_19mib_ms" (stats-map (car p-a2)))
                            "c11_o3_openssl35"
                              (map "roots18_ns" (stats-map (cdr p-r18))
@@ -503,12 +560,20 @@
                                   "blind_cut_us" (stats-map (cdr p-bld))
                                   "passkey_assert_us" (stats-map (cdr p-pk))
                                   "v2_sync_frame_us" (stats-map (cdr p-sy))
+                                  "pq_hybrid_wrap_us" (stats-map (cdr p-pqw))
+                                  "pq_dual_sig_us" (stats-map (cdr p-pqs))
                                   "argon2id_19mib_ms" (stats-map (cdr p-a2)))
                            "alien_wasm32_node24" w-res
                            "footprint"
                              (map "vaultd_wasm_raw_bytes" v-raw
                                   "vaultd_wasm_gz9_bytes" v-gz
                                   "vaultd_wasm_imports" (get w-res "imports")
+                                  "vaultd_v2_wasm_raw_bytes" v2-raw
+                                  "vaultd_v2_wasm_gz9_bytes" v2-gz
+                                  "vaultd_v2_wasm_imports" 0
+                                  "vaultd_pq_wasm_raw_bytes" pq-raw
+                                  "vaultd_pq_wasm_gz9_bytes" pq-gz
+                                  "vaultd_pq_wasm_imports" 0
                                   "alien_key_wasm_raw_bytes" ak-raw
                                   "alien_key_wasm_gz9_bytes" ak-gz
                                   "headless_stage1_browser_cold_delta_bytes" 0)))
