@@ -2919,7 +2919,7 @@
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
-           (fns1 (xa-air-ptw-post-fns (xa-air-ptw-mod-pass (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)) nil))
+           (fns1 (xa-air-ptw-post-fns (xa-air-ptw-mod-pass-safe (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)) nil))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))

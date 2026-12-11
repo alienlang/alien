@@ -666,6 +666,8 @@
            (r (cond
                 ((fx= c0 108) (xa-air-opt-kb-step-l ins opstr valtbl av-m fold-m slen-m spec-m cand))
                 ((fx= c0 104) (xa-air-opt-kb-step-h ins opstr blkidx valtbl av-m fold-m slen-m spec-m cand))
+                ((and (fx= c0 99) (equal opstr "call.rt"))
+                 (xa-air-opt-kb-step-l ins opstr valtbl av-m fold-m slen-m spec-m cand))
                 (t nil))))
       (if (null r)
         (xa-air-opt-kb-insts insts (fx+ i 1) n blkidx valtbl av-m fold-m slen-m spec-m cand)
@@ -1105,6 +1107,7 @@
          (op (if (stringp op0) op0 (str op0))))
     (cond
       ((not (eq (xa-air-v-op-tag v) 'var)) (xa-air-opt-kb-opnd v (map)))
+      ((equal op "call.rt") (xa-air-opt-kb-xfer op (xa-air-inst-args d) (map) (map) (map) valtbl))
       ((or (null d) (not (or (xa-air-opt-kb-range-op-p op) (equal op "l.fix.word") (equal op "l.val.bits")))) nil)
       (t
        (let ((args (xa-air-inst-args d)))
@@ -1137,7 +1140,8 @@
     (if (null d)
       nil
       (let ((op (car d)) (args (xa-air-inst-args (cdr d))))
-        (if (or (equal op "l.and") (equal op "l.shr") (equal op "l.sar") (equal op "l.zext") (equal op "l.sext"))
+        (if (or (equal op "l.and") (equal op "l.shr") (equal op "l.sar") (equal op "l.zext") (equal op "l.sext")
+                (equal op "call.rt"))
           (xa-air-opt-kb-xfer op args (map) (map) (map) valtbl)
           nil)))))
 
