@@ -20,6 +20,12 @@
 #define A64_U_HEAP_HI              0x00000000005ff000ULL
 #endif
 
+/* ---- Region-3 AlienFS LBA bounds (8 MiB disk = 2048 x 4 KiB blocks; Region 3 = LBA 1026..2047) ---- */
+#ifndef A64_REGION3_MIN_LBA
+#define A64_REGION3_MIN_LBA        1026U
+#define A64_REGION3_MAX_LBA        2048U
+#endif
+
 #ifndef A64_IPC_ABI_ONLY
 #ifndef ALIEN_OS_USER_A64_RT_H
 #define ALIEN_OS_USER_A64_RT_H
@@ -143,9 +149,7 @@
 #define OP_INIT_SHUTDOWN           0x0500U
 #define OP_INIT_CHILD_FAULT        0x0501U
 
-/* ---- Region-3 AlienFS LBA bounds (8 MiB disk = 2048 x 4 KiB blocks; Region 3 = LBA 1026..2047) ---- */
-#define A64_REGION3_MIN_LBA        1026U
-#define A64_REGION3_MAX_LBA        2048U
+/* Region-3 LBA bounds are defined in the shared A64_IPC_ABI_ONLY section above. */
 
 /* ---- IPC message word packing ---- */
 
