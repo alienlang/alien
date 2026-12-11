@@ -238,6 +238,59 @@
                             ((r/Err _) 420)
                             ((r/Ok mlwasm) (if (fx= (gaud/agmp-audit-wasm mlwasm) 0) 0 421)))))))))))))))))))
 
+;; Appends n copies of byte sequence s into strbuf sb.
+(def- push-rep-str ((sb !strbuf) (n i64) (s str)) -> !strbuf
+  (if (fx<= n 0) sb (push-rep-str (strbuf-push-str! sb s) (fx- n 1) s)))
+
+;; Builds canonical w=1 fuel-check bytecode sequence (18 bytes).
+(def- mk-fc1-bytes () -> str
+  (let* (((sb !strbuf) (strbuf-new 24))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 35) 0) 65) 1))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 107) 36) 0) 35))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 65) 0) 76))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 4) 64) 65) 118))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 15) 11)))
+    (strbuf-to-str sb)))
+
+;; Verifies R472 parser & auditor DoS hardening: >32 let bindings, >512 list items, loop helper-call fan-out,
+;; loop inline opcode flood, and dead-if fuel-credit spoofing are rejected while deep-nested repeat(sin) passes.
+(def- test-r472-dos-hardening () -> i64
+  (let* ((fc1 (mk-fc1-bytes))
+         ((pro !strbuf) (strbuf-new 24))
+         ((pro !strbuf) (strbuf-push-byte! (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! pro 0) 65) 250000) 36) 0))
+         ((pro !strbuf) (strbuf-push-byte! (strbuf-push-byte! pro 3) 64))
+         (lpre (cat (strbuf-to-str pro) fc1))
+         ((lpost-b !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 12) 0) 11) 65) 0) 11))
+         (lpost (strbuf-to-str lpost-b))
+         ;; 1. Loop with 2 helper calls per w=1 fuel check -> MUST be rejected (-2)!
+         ((hc2 !strbuf) (strbuf-new 16))
+         ((hc2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! hc2 32) 0) 16) 1))
+         ((hc2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! hc2 16) 1) 26))
+         (b-hc2 (cat lpre (cat (strbuf-to-str hc2) lpost)))
+         ;; 2. Dead-if fuel credit spoof: if(0) { fc1; fc1; } followed by 2 helper calls -> MUST be rejected (-2)!
+         ((dif !strbuf) (strbuf-new 16))
+         ((dif !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! dif 65) 0) 4) 64))
+         (b-dif (cat lpre (cat (strbuf-to-str dif) (cat fc1 (cat fc1 (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 11)) (cat (strbuf-to-str hc2) lpost)))))))
+         ;; 3. Loop with 50 inline nop opcodes per w=1 fuel check -> MUST be rejected (-2)!
+         (nops50 (strbuf-to-str (push-rep-str (strbuf-new 64) 50 (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 1)))))
+         (b-op50 (cat lpre (cat nops50 lpost)))
+         ;; 4. >32 let bindings (200 bindings) & >512 seq items (600 items) rejected cleanly at parse time
+         (big-let (cat "(let (" (cat (strbuf-to-str (push-rep-str (strbuf-new 1024) 200 "(a 1)")) ") a)")))
+         (big-seq (cat "(begin " (cat (strbuf-to-str (push-rep-str (strbuf-new 1280) 600 "1 ")) ")")))
+         ;; 5. Deep-nested repeat(sin^24) compiles and passes audit cleanly
+         (deep-sin (cat "(repeat 5 " (cat (strbuf-to-str (push-rep-str (strbuf-new 128) 24 "(sin "))
+                     (cat "(tel 0)" (cat (strbuf-to-str (push-rep-str (strbuf-new 32) 24 ")")) ")"))))))
+    (cond
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil b-hc2)) -2)) 501)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil b-dif)) -2)) 502)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil b-op50)) -2)) 503)
+      ((match (gast/agmp-parse-source big-let) ((r/None) nil) ((r/Some _) t)) 504)
+      ((match (gast/agmp-parse-source big-seq) ((r/None) nil) ((r/Some _) t)) 505)
+      (t
+       (match (gcomp/agmp-compile-source deep-sin)
+         ((r/Err _) 506)
+         ((r/Ok dw) (if (fx= (gaud/agmp-audit-wasm dw) 0) 0 507)))))))
+
 ;; Entry point executing all AGMP parser, evaluator, compiler, and auditor tests.
 (def main () -> i64
   (let ((r1 (test-eval-and-compile)))
@@ -245,4 +298,6 @@
       (let ((r2 (test-audit-rejections)))
         (if (not (fx= r2 0)) r2
           (let ((r3 (test-safe-math-and-repeat)))
-            (if (not (fx= r3 0)) r3 (test-agmp-v2-reactive))))))))
+            (if (not (fx= r3 0)) r3
+              (let ((r4 (test-agmp-v2-reactive)))
+                (if (not (fx= r4 0)) r4 (test-r472-dos-hardening))))))))))
