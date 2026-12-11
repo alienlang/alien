@@ -207,7 +207,36 @@ void ampk_dot_q8_0_l1_mt_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const 
         for (size_t i = 0; i < m * 4u; i++) out[i] = 0.0f;
         return;
     }
-    for (size_t t = 0; t < m; t++) ampk_dot_q8_0_l1_a8_32_wasm(wq, ws, a_ptrs[t], nb, out + t * 4u);
+    v128_t z = wasm_i32x4_splat(0);
+    for (size_t t0 = 0; t0 < m; t0 += 4u) {
+        size_t mt = (m - t0 < 4u) ? (m - t0) : 4u;
+        v128_t acc[2][4];
+        for (size_t tk = 0; tk < 4u; tk++) {
+            acc[0][tk] = wasm_f32x4_splat(0.0f);
+            acc[1][tk] = wasm_f32x4_splat(0.0f);
+        }
+        for (size_t b = 0; b < nb; b++) {
+            const uint8_t *wb = wq + b * 128u;
+            v128_t w00 = wasm_v128_load(wb + 0u), w10 = wasm_v128_load(wb + 16u);
+            v128_t w01 = wasm_v128_load(wb + 32u), w11 = wasm_v128_load(wb + 48u);
+            v128_t w02 = wasm_v128_load(wb + 64u), w12 = wasm_v128_load(wb + 80u);
+            v128_t w03 = wasm_v128_load(wb + 96u), w13 = wasm_v128_load(wb + 112u);
+            v128_t dw = ampk_wasm_f16x4_to_f32x4(ws + b * 8u);
+            v128_t *ac = acc[b & 1u];
+            for (size_t tk = 0; tk < mt; tk++) {
+                const uint8_t *ab = a_ptrs[t0 + tk] + b * AMPK_A8_32_BYTES;
+                v128_t a0 = wasm_v128_load(ab + 4), a1 = wasm_v128_load(ab + 20);
+                v128_t vda = wasm_f32x4_splat(ampk_f16_to_f32(ampk_load_u16(ab)));
+                v128_t s0 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w00, a0), w10, a1);
+                v128_t s1 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w01, a0), w11, a1);
+                v128_t s2 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w02, a0), w12, a1);
+                v128_t s3 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w03, a0), w13, a1);
+                ac[tk] = wasm_f32x4_add(ac[tk], wasm_f32x4_mul(wasm_f32x4_convert_i32x4(ampk_wasm_hsum4_i32(s0, s1, s2, s3)),
+                                                               wasm_f32x4_mul(dw, vda)));
+            }
+        }
+        for (size_t tk = 0; tk < mt; tk++) wasm_v128_store(out + (t0 + tk) * 4u, wasm_f32x4_add(acc[0][tk], acc[1][tk]));
+    }
 }
 
 /* One 4-row x mt-token Layout-2 Q8_0 block step into parity accumulator acc[0..mt-1]. */
@@ -379,6 +408,66 @@ void AMPK_WTIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws
         else acc0 = wasm_f32x4_add(acc0, term);
     }
     wasm_v128_store(out, wasm_f32x4_add(acc0, acc1));
+}
+
+void AMPK_WTIER_FN(ampk_dot_q4_0_l1_mt_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                              size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t i = 0; i < m * 4u; i++) out[i] = 0.0f;
+        return;
+    }
+    v128_t z = wasm_i32x4_splat(0);
+    for (size_t t0 = 0; t0 < m; t0 += 4u) {
+        size_t mt = (m - t0 < 4u) ? (m - t0) : 4u;
+        v128_t acc[2][4];
+        for (size_t tk = 0; tk < 4u; tk++) {
+            acc[0][tk] = wasm_f32x4_splat(0.0f);
+            acc[1][tk] = wasm_f32x4_splat(0.0f);
+        }
+        for (size_t b = 0; b < nb; b++) {
+            const uint8_t *wb = wq + b * 64u;
+            v128_t p0 = wasm_v128_load(wb + 0u), p1 = wasm_v128_load(wb + 16u);
+            v128_t p2 = wasm_v128_load(wb + 32u), p3 = wasm_v128_load(wb + 48u);
+#if defined(AMPK_WASM_RELAXED)
+            const v128_t x88 = wasm_u8x16_splat(0x88u), m0f = wasm_u8x16_splat(0x0Fu);
+            v128_t r0 = wasm_v128_xor(p0, x88), r1 = wasm_v128_xor(p1, x88);
+            v128_t r2 = wasm_v128_xor(p2, x88), r3 = wasm_v128_xor(p3, x88);
+            v128_t wlo0 = wasm_v128_and(r0, m0f), whi0 = wasm_u8x16_shr(r0, 4);
+            v128_t wlo1 = wasm_v128_and(r1, m0f), whi1 = wasm_u8x16_shr(r1, 4);
+            v128_t wlo2 = wasm_v128_and(r2, m0f), whi2 = wasm_u8x16_shr(r2, 4);
+            v128_t wlo3 = wasm_v128_and(r3, m0f), whi3 = wasm_u8x16_shr(r3, 4);
+#else
+            const v128_t hi_mask = wasm_u8x16_splat(0xF0u);
+            v128_t wlo0 = wasm_i8x16_shl(p0, 4), whi0 = wasm_v128_and(p0, hi_mask);
+            v128_t wlo1 = wasm_i8x16_shl(p1, 4), whi1 = wasm_v128_and(p1, hi_mask);
+            v128_t wlo2 = wasm_i8x16_shl(p2, 4), whi2 = wasm_v128_and(p2, hi_mask);
+            v128_t wlo3 = wasm_i8x16_shl(p3, 4), whi3 = wasm_v128_and(p3, hi_mask);
+#endif
+            v128_t dw = ampk_wasm_f16x4_to_f32x4(ws + b * 8u);
+            v128_t *ac = acc[b & 1u];
+            for (size_t tk = 0; tk < mt; tk++) {
+                const uint8_t *ab = a_ptrs[t0 + tk] + b * AMPK_A8_32_BYTES;
+                v128_t a0 = wasm_v128_load(ab + 4), a1 = wasm_v128_load(ab + 20);
+                v128_t vda = wasm_f32x4_splat(ampk_f16_to_f32(ampk_load_u16(ab)));
+#if defined(AMPK_WASM_RELAXED)
+                v128_t s0 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo0), a1, whi0);
+                v128_t s1 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo1), a1, whi1);
+                v128_t s2 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo2), a1, whi2);
+                v128_t s3 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo3), a1, whi3);
+                v128_t bias = wasm_i32x4_splat(8 * (int32_t)(int16_t)ampk_load_u16(ab + 2));
+                v128_t sums = wasm_i32x4_sub(ampk_wasm_hsum4_i32(s0, s1, s2, s3), bias);
+#else
+                v128_t s0 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo0, a0), whi0, a1);
+                v128_t s1 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo1, a0), whi1, a1);
+                v128_t s2 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo2, a0), whi2, a1);
+                v128_t s3 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo3, a0), whi3, a1);
+                v128_t sums = wasm_i32x4_shr(ampk_wasm_hsum4_i32(s0, s1, s2, s3), 4);
+#endif
+                ac[tk] = wasm_f32x4_add(ac[tk], wasm_f32x4_mul(wasm_f32x4_convert_i32x4(sums), wasm_f32x4_mul(dw, vda)));
+            }
+        }
+        for (size_t tk = 0; tk < mt; tk++) wasm_v128_store(out + (t0 + tk) * 4u, wasm_f32x4_add(acc[0][tk], acc[1][tk]));
+    }
 }
 
 /* One 4-row x mt-token Layout-2 XOR-0x88 Q4_0 block step into parity accumulator acc[0..mt-1]. */
