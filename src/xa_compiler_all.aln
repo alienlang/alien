@@ -116141,14 +116141,30 @@
       (cons (fxand (fxshr w 8) 255)
         (cons (fxand w 255) acc)))))
 
-;; Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0).
+;; Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table.
+(def- xa-air-rt-w1r5-n2z-one (nat)
+  (let* ((r (fxshr nat 3)) (c (fxand nat 7)) (s (fx+ r c)))
+    (if (fx<= s 7)
+      (let ((tri (fxshr (fx* s (fx+ s 1)) 1)))
+        (if (fx= (fxand s 1) 0) (fx+ tri c) (fx+ tri r)))
+      (let* ((s2 (fx- 14 s)) (tri (fx- 64 (fxshr (fx* (fx+ s2 1) (fx+ s2 2)) 1))))
+        (if (fx= (fxand s 1) 0) (fx+ tri (fx- c (fx- s 7))) (fx+ tri (fx- r (fx- s 7))))))))
+
+;; Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip).
+(def- xa-air-rt-w1r5-n2z-loop (i acc)
+  (if (fx>= i 64)
+    (reverse acc)
+    (xa-air-rt-w1r5-n2z-loop (fx+ i 1) (cons (xa-air-rt-w1r5-n2z-one i) acc))))
+
+;; Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+;; followed by 64-byte nat->zz lookup table at byte offset 1024.
 (def- xa-air-rt-w1r5-qrecip-loop (q acc)
   (if (fx>= q 256)
-    (reverse acc)
+    (xa-air-rt-w1r5-n2z-loop 0 acc)
     (let ((r (if (fx= q 0) 0 (/ (fx+ 16777215 q) q))))
       (xa-air-rt-w1r5-qrecip-loop (fx+ q 1) (xa-air-rt-w1r5-push-u32 r acc)))))
 
-;; Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255).
+;; Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024).
 (def xa-air-rt-w1r5-qrecip-bytes ()
   (xa-air-rt-w1r5-qrecip-loop 0 nil))
 
@@ -116750,11 +116766,19 @@
                  (u> qoff qlen) (< (- qlen qoff) 64))
            (tailcall "rt_prim_oob_val"))
          (if (== sb 2) (call-void "rt_w1d_sb_charge" 8))
-         (let ((qp0 i64 (+ (+ qw 11) (shl qoff 3))) (k i64 0))
-           (while (< k 64)
-             (let ((qv i64 (load i64 (i64->ptr qp0) (shl k 3))))
-               (if (or (< qv 1) (> qv 255)) (tailcall "rt_prim_oob_val")))
-             (set! k (+ k 1))))
+         (let ((qp0 i64 (+ (+ qw 11) (shl qoff 3))) (k i64 0) (qacc i64 0))
+           (while (< k 512)
+             (let* ((q0 i64 (load i64 (i64->ptr qp0) k))
+                    (q1 i64 (load i64 (i64->ptr qp0) (+ k 8)))
+                    (q2 i64 (load i64 (i64->ptr qp0) (+ k 16)))
+                    (q3 i64 (load i64 (i64->ptr qp0) (+ k 24)))
+                    (m0 i64 (or (- q0 1) (- 255 q0)))
+                    (m1 i64 (or (- q1 1) (- 255 q1)))
+                    (m2 i64 (or (- q2 1) (- 255 q2)))
+                    (m3 i64 (or (- q3 1) (- 255 q3))))
+               (set! qacc (or qacc (or (or m0 m1) (or m2 m3)))))
+             (set! k (+ k 32)))
+           (if (< qacc 0) (tailcall "rt_prim_oob_val")))
          (let* ((q_ov i64 (if (and (== ww qw)
                                    (or (== qoff 0)
                                        (and (u< qoff coff) (u< (- coff qoff) 64))
@@ -133337,7 +133361,7 @@ cT U5 ^hK !cT0 #3I @hK #4I @hK MtYXonUODP3G4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31wI
 ;; Templates for 438 of 438 sys portable runtime routines (9 with an -O2 variant).
 ;; Returns the x86-64 template table for the sys portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-sys ()
-  "rt_rem_slot rt_w1s_rem_grow_and_push rt_arena_unwind_to rt_gc_scan_obj rt_w1s_gc_scan_obj_2gen rt_gc_run rt_w1s_ring_ok rt_w1s_ring_leave rt_gc_oom rt_w1s_sync_arenas rt_w1s_thp_hint_heap rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_sweep_syms_2gen rt_w1s_fut_weak_sweep rt_w1s_nursery_unmap rt_w1s_nursery_next_end rt_w1s_gc_scan_minor_loop rt_w1s_ring_cap rt_w1s_gc_scan_all_roots rt_w1s_sbin_sweep rt_w1s_nursery_soft_end rt_w1s_old_trim rt_w1s_old_keep rt_w1s_gc_scan_major_loop rt_w1s_gc_scan_major_loop_sbin rt_w1s_req_room rt_gc_grow_for rt_gc_entry rt_alloc_clo rt_w1s_alloc_clo_slow rt_alloc rt_prim_oob rt_sb_stack_err rt_w1s_err_arity_val rt_err_arity rt_b_funcall rt_call_clo rt_b_apply rt_w1s_apply rt_w1s_large_apply_kind rt_err_notfn rt_b_add rt_b_mul rt_b_list rt_b_vec rt_b_append rt_b_string_append rt_d_w1s_ap_post rt_str_append2 rt_fatal_str rt_clo_name rt_d_w1s_ap_pre xstr_16 xstr_17 rt_w1s_apply_slow rt_w1s_sb_tick rt_d_ef_aplist rt_err_expects rt_variadic_add rt_variadic_mul rt_variadic_list rt_variadic_append rt_variadic_string_append rt_call_clo_vec xstr_71 rt_apply_tp rt_b_caar rt_b_car rt_b_cadr rt_b_cdr rt_b_cdar rt_b_cddr rt_w1s_member_slow rt_w1d_key_eq rt_b_member rt_w1s_assoc_slow rt_b_assoc rt_w1s_rev_copy_slow rt_sandbox_tick rt_b_cons rt_w1s_rev_copy rt_fbip_reverse rt_b_reverse rt_fbip_vec_set rt_b_vec_set rt_w1s_fbip_vec_set_old rt_prim_oob_val rt_apply_list_plain xstr_31 xstr_32 xstr_33 rt_err_arena_depth rt_d_w1s_arena_depth xstr_2 rt_w1s_fatal_sb_mem rt_d_w1s_sb_mem rt_w1s_rem_try_grow rt_arena_enter rt_arena_unwind_to_depth rt_w1s_rlim_inf rt_w1s_thp_hint rt_opt_sbworker rt_w1s_map_nursery rt_nur_rsv_base rt_nur_rsv_end rt_w1s_init_heap rt_sym_buckets rt_w1s_prefault_init rt_hash_seed rt_w1s_arena_grow rt_w1s_nursery_shrink rt_w1s_arena_do_reset rt_w1s_old_try_init rt_old_alloc rt_w1s_old_init_sz rt_w1s_old_soft_oe rt_w1s_arena_evac_copy rt_w1s_arena_evac_val rt_w1s_arena_evac_abort rt_w1s_evac_slots rt_w1s_evac_unfwd rt_w1s_remset_ptr_obj_p rt_arena_exit_mv rt_w1s_arena_reset_ret rt_w1s_arena_exit_evac rt_w1s_arena_exit_remchk rt_w1s_arena_exit_dirty rt_w1s_arena_shrink_ret rt_arena_exit rt_w1s_arena_exit_nest rt_w1s_sbin_bytes rt_w1s_sbin_slot rt_w1s_sbin_reindex rt_w1s_sbin_mark_in rt_w1s_sbin_mark rt_w2p_sbin_drop rt_w1s_los_map_bytes rt_w1s_los_reg rt_w1s_los_try_promote rt_w1s_fut_release_blk rt_w1s_fut_weak_reg_tc rt_div_zero rt_w1s_fut_weak_reg rt_w1s_fut_weak_unreg rt_w1s_fut_drain_final rt_w1s_fut_weak_release_all rt_w1s_fut_weak_unmap_tab rt_w1s_gc_copy_2gen rt_w1s_gc_scan_range_2gen rt_w1s_gc_scan_major_fast rt_w1s_gc_scan_major_sbin_fast rt_w1s_gc_copy_nursery rt_w1s_gc_scan_range_minor rt_w1s_gc_scan_frames_minor rt_w1s_gc_scan_remset_minor rt_w1s_gc_scan_obj_minor rt_static_roots_start rt_static_roots_end xa_mut_globals_start xa_mut_globals_end rt_const_frozen xa_const_globals_start xa_const_globals_end rt_w1s_gc_sweep_syms_slow rt_multicore_active rt_weak_swept rt_w2p_sym_sweep_table rt_w1s_perm_alloc rt_perm_ptr rt_perm_end rt_perm_lock rt_w1s_perm_alloc_grow_try_nolock rt_w1s_perm_alloc_grow_nolock rt_w1s_freeze_xf_leaf rt_w1s_freeze_copy_nolock rt_w1s_freeze_wl_grow rt_w1s_freeze_val_nolock rt_w1s_freeze_val rt_ext_bytes_prescan_no_host rt_w1s_fwd_range rt_w1s_fwd_all_roots rt_w1s_fwd_obj rt_w1s_promote_init_prefix rt_w2s_nursery_soft_init rt_w2p_sym_young_clear rt_freeze_soft_init rt_freeze_const_globals rt_val_t rt_w1s_prefault_nursery rt_sigaction_ign_pipe rt_w1s_sig_dfl_child rt_init_main_stk rt_cli_argv rt_main_stk_limit rt_cli_envp rt_b_cli_args rt_user_cli_list rt_w1s_chk_cap rt_b_sys_argv rt_w1s_str_from_cstr rt_cli_argc rt_w1s_env_old_va_cap rt_semi_size rt_w1s_io_err rt_d_w1s_io rt_sb_cap_err rt_w1s_str_check_no_nul rt_err_not_str rt_w1s_file_str_storage rt_w1s_str_alloc_large rt_d_empty rt_val_empty_str rt_w1s_str_from_buf rt_str_alloc rt_w1s_write_all_chk rt_w1s_out_oflags rt_w1s_trunc_tail rt_w1s_stat_fd rt_w1s_mmap_anon rt_w1s_grow_buf rt_w1s_read_stream rt_d_w1s_rf_toolarge xstr_35 rt_w1s_stat_at rt_w1s_fstatat_out rt_w1s_stat_path rt_b_read_file rt_b_write_file rt_b_append_file rt_b_mmap_file rt_d_w1s_mmf_notreg rt_d_w1s_sb_mmap xstr_30 rt_w1s_rl_lookahead rt_w1s_rl_poison rt_w1s_proc_unlock rt_rl_stdin_poison rt_proc_tab rt_w1s_proc_lock rt_w1s_fd_read_line rt_d_w1s_rl_toolarge rt_sandbox_mem_err xstr_60 rt_b_read_line rt_w1s_unpack_i64pair rt_w1s_unpack_chunks rt_b_write_elf_raw rt_err_not_num rt_err_pair rt_b_sys_stat rt_i64_to_val rt_b_sys_lstat rt_b_sys_readlink rt_b_sys_getcwd rt_b_write_stdout rt_b_sys_fd_read_bytes rt_pal_read rt_pal_munmap rt_pal_mmap_anon rt_val_to_raw_i64 rt_b_sys_fd_write_bytes rt_err_type rt_pal_write rt_b_sys_mkdir rt_b_sys_rename rt_b_sys_unlink rt_b_sys_readdir rt_w1s_close_gt2 rt_w1s_exec_fail_p rt_w1s_exec_fail_text rt_d_w1s_sexec_pre rt_d_w1s_sexec_post2 rt_d_w1s_sexec_post xstr_18 rt_w1s_exec_try_pfx rt_w1s_argv_build rt_d_w1s_argv_big rt_d_w1s_argv_bytes xstr_19 rt_b_sys_exec rt_d_w1s_usrbin rt_d_w1s_bin rt_d_w1s_usrlocbin rt_write_cstr rt_write_all rt_d_nl xstr_186 xstr_187 xstr_188 xstr_189 xstr_190 xstr_191 xstr_192 rt_b_sys_random_bytes rt_w1s_ux_sb_chk rt_w1s_ux_lock rt_ux_fd_lock rt_w1s_ux_unlock rt_w1s_ux_fd_publish rt_unix_fd_tab rt_ux_fd_generation rt_w1s_ux_fd_get rt_w1s_fill_sockaddr rt_w1s_now_ns rt_w1s_ppoll_fd rt_b_unix_listen rt_b_unix_connect rt_b_unix_accept rt_w1s_helper_reap rt_w1s_ux_read_line_impl rt_b_unix_read_line rt_b_unix_read_line_bounded rt_b_unix_write rt_b_unix_write_bounded rt_b_unix_close rt_w1s_shm_sb_chk rt_w1s_shm_unmap rt_w1s_shm_peer_dead rt_w1s_shm_release rt_shm_tab rt_b_shm_ring_attach rt_shm_generation rt_w1s_shm_classify rt_w1s_shm_deadline rt_w1s_shm_call_begin rt_w1s_shm_call_wait rt_w1s_shm_call_finish rt_b_shm_ring_call rt_b_shm_ring_close rt_proc_lock rt_b_proc_spawn rt_d_w1s_proc_full rt_proc_generation rt_d_w1s_pspawn_pre xstr_47 xstr_48 xstr_49 xstr_50 xstr_51 xstr_52 xstr_53 xstr_54 rt_b_proc_write rt_d_w1s_proc_handle xstr_23 rt_b_proc_read_line xstr_14 xstr_15 rt_b_proc_wait rt_w1s_str_join_rev rt_w1s_pl_unesc rt_w1s_pl_is_fl rt_w1s_pl_cache_syms rt_d_w1s_quote rt_b_string_to_symbol rt_d_w1s_qq rt_d_w1s_unq rt_d_w1s_unqs rt_d_w1s_dot rt_d_w1s_veclit xstr_3 xstr_4 xstr_5 xstr_6 xstr_7 rt_w1s_pl_err rt_b_error rt_w1s_pl_err_suffix rt_w1d_find_byte_short rt_d_w1s_pl_ustr rt_d_w1s_pl_ubar rt_d_w1s_pl_delim xbx_dr_ xbx_dr_40 xstr_42 xstr_43 rt_w1s_parse_lisp_core rt_sandbox_fuel_err rt_d_w1s_pl_unexp rt_d_w1s_pl_dang rt_d_w1s_pl_vdot rt_intern_buf_ptr rt_b_substring rt_b_string_to_number rt_b_f64 rt_d_w1s_pl_uncl xbx_dr_249 xstr_243 xstr_244 xstr_245 xstr_246 xstr_247 xstr_248 xstr_253 xstr_255 xstr_256 xstr_258 xstr_259 xstr_262 rt_b_parse_lisp rt_parse_lisp_val rt_parse_lisp rt_w1s_spaces rt_w1s_list_len rt_w1s_proper_list_p rt_cli_args_list rt_d_w1s_cli_args rt_w1s_fmt_prog_push_rev rt_w1s_fmt_flat_list rt_d_sp rt_b_format_sexp xstr_9 rt_w1s_fmt_one_form rt_d_rparen rt_d_w1s_fp_empty_p rt_d_lparen rt_d_w1s_fp_defun_p rt_d_w1s_fp_let_p rt_d_w1s_fp_if_p rt_d_w1s_fp_while_p rt_b_symbol_to_string rt_d_w1s_defun_k rt_d_w1s_let_k rt_d_w1s_if_k rt_d_w1s_list_k rt_d_w1s_catch_k rt_d_w1s_while_k rt_d_w1s_progn_k rt_d_w1s_and_k rt_d_w1s_or_k xstr_65 xstr_66 xstr_67 xstr_68 xstr_69 xstr_70 xstr_72 xstr_73 xstr_75 xstr_76 xstr_77 xstr_78 xstr_79 xstr_80 xstr_81 xstr_82 xstr_83 rt_b_format_program rt_d_w1s_fp_nl2 rt_d_w1s_fp_nl xstr_20 xstr_21 rt_cli_file_arg rt_cli_aln_file_arg rt_cli_aln_manifest_val rt_cli_aln_manifest rt_cli_cstr_eq_str rt_cli_validate_u64 rt_cli_validate_int rt_cli_vcf_die_missing rt_d_w1s_vcf_miss2 rt_prof_write_cstr_raw rt_d_w1s_vcf_miss rt_d_w1s_vcf_err rt_cli_vcf_die_invalid rt_d_w1s_vcf_inv2 rt_d_w1s_vcf_inv rt_cli_vcf_die_unknown rt_d_w1s_vcf_unk2 rt_d_w1s_vcf_unk rt_cli_cstr_in_words rt_cli_is_val_flag rt_d_w1s_val_flags rt_cli_is_bool_flag rt_d_w1s_bool_flags rt_cli_validate_flags rt_d_w1s_fl_dd rt_d_w1s_fl_gcsz rt_d_w1s_fl_gcth rt_d_w1s_vcf_invgc rt_d_w1s_fl_s rt_d_w1s_vcf_invs rt_d_w1s_fl_bench rt_d_w1s_vcf_invb rt_d_w1s_fl_intarg rt_d_w1s_vcf_invint xstr_55 xstr_56 xstr_57 xstr_58 xstr_59 xstr_61 rt_cli_repl_cstr_eq rt_cli_repl_readline rt_cli_run_repl rt_d_w1s_bad_call rt_apply_list rt_d_w1s_turn_h1 rt_prof_write_u64 rt_d_w1s_turn_h2 rt_d_w1s_turn_e1 rt_find_export xa_exports_table xstr_122 xstr_123 xstr_124 xstr_125 xstr_126 rt_cli_no_comp_daemon rt_cli_run_comp_daemon rt_d_w1s_ok_pfx rt_d_w1s_dmn_pfx rt_d_w1s_dmn_comp xstr_36 xstr_37 rt_w1s_hex_decode_chunk rt_cli_write_elf_hex rt_b_bytes_write_file rt_w1s_env_flag1 rt_cli_env_prefix_eq1 rt_w1s_helper_spawn rt_w1s_helper_fork rt_w1s_helper_main rt_w1s_helper_exit rt_w1s_helper_fault rt_w1s_init_code_span xa_init_program rt_d_w1s_env_noprefault rt_w1s_nursery_soft0 xstr_13 rt_w1s_compile_run_p rt_d_w1s_fl_outelf rt_d_w1s_fl_outhex xstr_11 xstr_12 rt_w1s_exit_detach rt_d_w1s_env_syncexit rt_cli_emit_result xstr_26 rt_cli_parse_zero_buf rt_d_w1s_fl_call xstr_62 rt_cli_parse_zero_args rt_cli_parse_zero_args_cstr rt_cli_emit_qstr rt_d_quote rt_cli_emit_result_scalar rt_d_nil rt_d_t xstr_89 xstr_90 xstr_91 xstr_92 rt_w2s_thp_advise rt_w1s_nursery_grow_pf rt_w1s_nursery_lift rt_w1s_nursery_unsoft rt_w1f_flags rt_b_fd_open rt_b_fd_close rt_b_fd_size rt_b_fd_pread rt_b_fd_pwrite rt_b_fd_write_append rt_b_fd_pread_u8 rt_b_u8_vec_make rt_b_fd_pwrite_u8 rt_d_w1f_bad_u8v xstr_27 rt_b_fd_fdatasync rt_b_fd_ftruncate rt_b_fd_fsync_dir rt_b_fd_flock rt_w1f_fallocate rt_b_fd_fallocate rt_b_fd_fallocate_keep_size rt_crc32c_sw rt_d_w1f_crc32c_tab xbx_dr_8 rt_crc32c_raw rt_crc32c_hw rt_has_sse42 rt_b_crc32c_u8_vec rt_b_crc32c_str rt_media_hw_probe rt_crc32_ieee_hw rt_adler32_hw rt_w1f_media_hw_flags rt_media_hw_flags rt_crc32_ieee_sw rt_d_w1f_crc32_ieee_s8 rt_crc32_ieee_raw_slow rt_crc32_ieee_raw rt_w1f_crc32_ieee_sb rt_w1d_sb_charge rt_b_crc32_ieee_u8_vec rt_b_crc32_ieee_str rt_adler32_sw rt_adler32_raw rt_b_adler32_update rt_d_w1f_bad_adler_state rt_b_adler32_combine rt_d_w1f_bad_adler_len xstr_29 rt_b_u8_vec_u16_at rt_w1d_err_not_u8v_val rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_w1f_u8_set_word rt_w1d_err_not_num_val rt_w1d_vec_writable rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_set_u56 rt_w1f_u8_copy_avx rt_w1f_u8_fill_avx rt_w1f_u8_copy rt_w1d_u8_move rt_has_avx2_fma rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_w1f_u8_fill rt_b_u8_vec_fill rt_fbip_u8_vec_fill rt_w1f_u8_eq_range_sb rt_w1d_eq_bytes_val rt_b_u8_vec_eq_range rt_w1x_eq_bytes_avx_val rt_w1f_clone_u8v rt_w1f_clone_i32v rt_w1f_u8_byte_op_sw rt_w1f_u8_byte_op rt_err_type_val rt_r4_byte_op_hw rt_w1f_u8_lut256 rt_w1f_u8_swizzle4_sw rt_w1f_u8_swizzle4 rt_r4_swizzle4_hw rt_w1f_u8_deinterleave rt_r4_deinterleave_hw rt_w1f_u8_deinterleave_sw rt_w1f_u8_interleave rt_r4_interleave_hw rt_w1f_u8_interleave_sw rt_w1f_u8_macc_sw rt_w1f_u8_macc_lane_chk rt_w1f_u8_macc rt_r4_macc_u8_hw rt_w1f_resample_h_sw rt_w1f_resample_h_chk rt_w1f_resample_h rt_r4_resample_h_hw rt_w1f_resample_v16_sw rt_w1f_resample_v16_chk rt_w1f_resample_v16 rt_r4_resample_v16_hw rt_b_u8_vec_byte_op rt_fbip_u8_vec_byte_op rt_b_u8_vec_lut256 rt_fbip_u8_vec_lut256 rt_b_u8_vec_swizzle4 rt_fbip_u8_vec_swizzle4 rt_b_u8_vec_deinterleave rt_fbip_u8_vec_deinterleave rt_b_u8_vec_interleave rt_fbip_u8_vec_interleave rt_b_u8_vec_macc_u8 rt_fbip_u8_vec_macc_u8 rt_b_u8_vec_resample_h rt_fbip_u8_vec_resample_h rt_b_u8_vec_resample_v16 rt_fbip_u8_vec_resample_v16 rt_w1f_clone_i64v rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw rt_w1r5_png_unfilter_sw rt_w1r5_png_unfilter rt_w1r5_vp8l_avg2 rt_w1r5_vp8l_add rt_w1r5_vp8l_sad rt_w1r5_vp8l_clamp rt_w1r5_vp8l_xform_sw rt_w1r5_vp8l_xform rt_w1d_err_not_i32v_val rt_w1r5_clamp255 rt_w1r5_idct8x8_sw rt_w1r5_idct8x8 rt_w1d_err_not_i64v_val rt_w1r5_quant1 rt_w1r5_nat_to_zz rt_w1r5_fdct8x8_sw rt_d_w1r5_qrecip xbx_dr_15 rt_w1r5_fdct8x8 xbx_dr_60 rt_w1r5_clamp_s8 rt_w1r5_adiff rt_w1r5_vp8_lpf_line rt_w1r5_vp8_lpf_sw rt_w1r5_vp8_lpf rt_b_u8_vec_png_unfilter_row rt_fbip_u8_vec_png_unfilter_row rt_b_i32_vec_vp8l_xform rt_fbip_i32_vec_vp8l_xform rt_b_i32_vec_jpeg_idct8x8 rt_fbip_i32_vec_jpeg_idct8x8 rt_b_i64_vec_jpeg_fdct8x8 rt_fbip_i64_vec_jpeg_fdct8x8 rt_b_u8_vec_vp8_lpf rt_fbip_u8_vec_vp8_lpf rt_w1u_lock rt_mmap_tab rt_w1u_unlock rt_w1u_slot_addr rt_b_fd_mmap_ro rt_w1u_handle_decode rt_b_fd_munmap rt_b_fd_mmap_len rt_w1u_check_range rt_w1u_acquire_reader rt_w1u_release_reader rt_b_fd_mmap_read_u8 rt_b_fd_mmap_read_i64 rt_b_fd_mmap_read_i64_vec rt_b_i64_vec_make rt_b_fd_mmap_read_f64_vec rt_w1u_mmap_read_vec4 rt_b_fd_mmap_read_i32_vec rt_b_fd_mmap_read_f32_vec rt_b_uring_probe rt_w1u_pwrite_fallback rt_w1u_pread_fallback rt_w1u_ring_setup rt_w1u_ring_unmap rt_w1u_uring_submit rt_w1u_ring_exec_mapped rt_w1u_check_vec rt_w1u_pwrite_impl rt_d_w1u_bad_vec rt_d_w1u_max_batch rt_d_w1u_bad_strv rt_w1u_ring_acquire_exec rt_b_uring_batch_pwrite_sync rt_w1u_pread_impl rt_b_uring_batch_pread_u8 rt_w1u_uring_lock rt_uring_tab rt_w1u_uring_unlock rt_w1u_uring_slot_addr rt_b_uring_open rt_b_uring_close rt_w1u_ring_reap rt_w1u_ring_chunk rt_b_uring_ring_pwrite_sync rt_b_uring_ring_pread_u8
+  "rt_rem_slot rt_w1s_rem_grow_and_push rt_arena_unwind_to rt_gc_scan_obj rt_w1s_gc_scan_obj_2gen rt_gc_run rt_w1s_ring_ok rt_w1s_ring_leave rt_gc_oom rt_w1s_sync_arenas rt_w1s_thp_hint_heap rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_sweep_syms_2gen rt_w1s_fut_weak_sweep rt_w1s_nursery_unmap rt_w1s_nursery_next_end rt_w1s_gc_scan_minor_loop rt_w1s_ring_cap rt_w1s_gc_scan_all_roots rt_w1s_sbin_sweep rt_w1s_nursery_soft_end rt_w1s_old_trim rt_w1s_old_keep rt_w1s_gc_scan_major_loop rt_w1s_gc_scan_major_loop_sbin rt_w1s_req_room rt_gc_grow_for rt_gc_entry rt_alloc_clo rt_w1s_alloc_clo_slow rt_alloc rt_prim_oob rt_sb_stack_err rt_w1s_err_arity_val rt_err_arity rt_b_funcall rt_call_clo rt_b_apply rt_w1s_apply rt_w1s_large_apply_kind rt_err_notfn rt_b_add rt_b_mul rt_b_list rt_b_vec rt_b_append rt_b_string_append rt_d_w1s_ap_post rt_str_append2 rt_fatal_str rt_clo_name rt_d_w1s_ap_pre xstr_16 xstr_17 rt_w1s_apply_slow rt_w1s_sb_tick rt_d_ef_aplist rt_err_expects rt_variadic_add rt_variadic_mul rt_variadic_list rt_variadic_append rt_variadic_string_append rt_call_clo_vec xstr_71 rt_apply_tp rt_b_caar rt_b_car rt_b_cadr rt_b_cdr rt_b_cdar rt_b_cddr rt_w1s_member_slow rt_w1d_key_eq rt_b_member rt_w1s_assoc_slow rt_b_assoc rt_w1s_rev_copy_slow rt_sandbox_tick rt_b_cons rt_w1s_rev_copy rt_fbip_reverse rt_b_reverse rt_fbip_vec_set rt_b_vec_set rt_w1s_fbip_vec_set_old rt_prim_oob_val rt_apply_list_plain xstr_31 xstr_32 xstr_33 rt_err_arena_depth rt_d_w1s_arena_depth xstr_2 rt_w1s_fatal_sb_mem rt_d_w1s_sb_mem rt_w1s_rem_try_grow rt_arena_enter rt_arena_unwind_to_depth rt_w1s_rlim_inf rt_w1s_thp_hint rt_opt_sbworker rt_w1s_map_nursery rt_nur_rsv_base rt_nur_rsv_end rt_w1s_init_heap rt_sym_buckets rt_w1s_prefault_init rt_hash_seed rt_w1s_arena_grow rt_w1s_nursery_shrink rt_w1s_arena_do_reset rt_w1s_old_try_init rt_old_alloc rt_w1s_old_init_sz rt_w1s_old_soft_oe rt_w1s_arena_evac_copy rt_w1s_arena_evac_val rt_w1s_arena_evac_abort rt_w1s_evac_slots rt_w1s_evac_unfwd rt_w1s_remset_ptr_obj_p rt_arena_exit_mv rt_w1s_arena_reset_ret rt_w1s_arena_exit_evac rt_w1s_arena_exit_remchk rt_w1s_arena_exit_dirty rt_w1s_arena_shrink_ret rt_arena_exit rt_w1s_arena_exit_nest rt_w1s_sbin_bytes rt_w1s_sbin_slot rt_w1s_sbin_reindex rt_w1s_sbin_mark_in rt_w1s_sbin_mark rt_w2p_sbin_drop rt_w1s_los_map_bytes rt_w1s_los_reg rt_w1s_los_try_promote rt_w1s_fut_release_blk rt_w1s_fut_weak_reg_tc rt_div_zero rt_w1s_fut_weak_reg rt_w1s_fut_weak_unreg rt_w1s_fut_drain_final rt_w1s_fut_weak_release_all rt_w1s_fut_weak_unmap_tab rt_w1s_gc_copy_2gen rt_w1s_gc_scan_range_2gen rt_w1s_gc_scan_major_fast rt_w1s_gc_scan_major_sbin_fast rt_w1s_gc_copy_nursery rt_w1s_gc_scan_range_minor rt_w1s_gc_scan_frames_minor rt_w1s_gc_scan_remset_minor rt_w1s_gc_scan_obj_minor rt_static_roots_start rt_static_roots_end xa_mut_globals_start xa_mut_globals_end rt_const_frozen xa_const_globals_start xa_const_globals_end rt_w1s_gc_sweep_syms_slow rt_multicore_active rt_weak_swept rt_w2p_sym_sweep_table rt_w1s_perm_alloc rt_perm_ptr rt_perm_end rt_perm_lock rt_w1s_perm_alloc_grow_try_nolock rt_w1s_perm_alloc_grow_nolock rt_w1s_freeze_xf_leaf rt_w1s_freeze_copy_nolock rt_w1s_freeze_wl_grow rt_w1s_freeze_val_nolock rt_w1s_freeze_val rt_ext_bytes_prescan_no_host rt_w1s_fwd_range rt_w1s_fwd_all_roots rt_w1s_fwd_obj rt_w1s_promote_init_prefix rt_w2s_nursery_soft_init rt_w2p_sym_young_clear rt_freeze_soft_init rt_freeze_const_globals rt_val_t rt_w1s_prefault_nursery rt_sigaction_ign_pipe rt_w1s_sig_dfl_child rt_init_main_stk rt_cli_argv rt_main_stk_limit rt_cli_envp rt_b_cli_args rt_user_cli_list rt_w1s_chk_cap rt_b_sys_argv rt_w1s_str_from_cstr rt_cli_argc rt_w1s_env_old_va_cap rt_semi_size rt_w1s_io_err rt_d_w1s_io rt_sb_cap_err rt_w1s_str_check_no_nul rt_err_not_str rt_w1s_file_str_storage rt_w1s_str_alloc_large rt_d_empty rt_val_empty_str rt_w1s_str_from_buf rt_str_alloc rt_w1s_write_all_chk rt_w1s_out_oflags rt_w1s_trunc_tail rt_w1s_stat_fd rt_w1s_mmap_anon rt_w1s_grow_buf rt_w1s_read_stream rt_d_w1s_rf_toolarge xstr_35 rt_w1s_stat_at rt_w1s_fstatat_out rt_w1s_stat_path rt_b_read_file rt_b_write_file rt_b_append_file rt_b_mmap_file rt_d_w1s_mmf_notreg rt_d_w1s_sb_mmap xstr_30 rt_w1s_rl_lookahead rt_w1s_rl_poison rt_w1s_proc_unlock rt_rl_stdin_poison rt_proc_tab rt_w1s_proc_lock rt_w1s_fd_read_line rt_d_w1s_rl_toolarge rt_sandbox_mem_err xstr_60 rt_b_read_line rt_w1s_unpack_i64pair rt_w1s_unpack_chunks rt_b_write_elf_raw rt_err_not_num rt_err_pair rt_b_sys_stat rt_i64_to_val rt_b_sys_lstat rt_b_sys_readlink rt_b_sys_getcwd rt_b_write_stdout rt_b_sys_fd_read_bytes rt_pal_read rt_pal_munmap rt_pal_mmap_anon rt_val_to_raw_i64 rt_b_sys_fd_write_bytes rt_err_type rt_pal_write rt_b_sys_mkdir rt_b_sys_rename rt_b_sys_unlink rt_b_sys_readdir rt_w1s_close_gt2 rt_w1s_exec_fail_p rt_w1s_exec_fail_text rt_d_w1s_sexec_pre rt_d_w1s_sexec_post2 rt_d_w1s_sexec_post xstr_18 rt_w1s_exec_try_pfx rt_w1s_argv_build rt_d_w1s_argv_big rt_d_w1s_argv_bytes xstr_19 rt_b_sys_exec rt_d_w1s_usrbin rt_d_w1s_bin rt_d_w1s_usrlocbin rt_write_cstr rt_write_all rt_d_nl xstr_186 xstr_187 xstr_188 xstr_189 xstr_190 xstr_191 xstr_192 rt_b_sys_random_bytes rt_w1s_ux_sb_chk rt_w1s_ux_lock rt_ux_fd_lock rt_w1s_ux_unlock rt_w1s_ux_fd_publish rt_unix_fd_tab rt_ux_fd_generation rt_w1s_ux_fd_get rt_w1s_fill_sockaddr rt_w1s_now_ns rt_w1s_ppoll_fd rt_b_unix_listen rt_b_unix_connect rt_b_unix_accept rt_w1s_helper_reap rt_w1s_ux_read_line_impl rt_b_unix_read_line rt_b_unix_read_line_bounded rt_b_unix_write rt_b_unix_write_bounded rt_b_unix_close rt_w1s_shm_sb_chk rt_w1s_shm_unmap rt_w1s_shm_peer_dead rt_w1s_shm_release rt_shm_tab rt_b_shm_ring_attach rt_shm_generation rt_w1s_shm_classify rt_w1s_shm_deadline rt_w1s_shm_call_begin rt_w1s_shm_call_wait rt_w1s_shm_call_finish rt_b_shm_ring_call rt_b_shm_ring_close rt_proc_lock rt_b_proc_spawn rt_d_w1s_proc_full rt_proc_generation rt_d_w1s_pspawn_pre xstr_47 xstr_48 xstr_49 xstr_50 xstr_51 xstr_52 xstr_53 xstr_54 rt_b_proc_write rt_d_w1s_proc_handle xstr_23 rt_b_proc_read_line xstr_14 xstr_15 rt_b_proc_wait rt_w1s_str_join_rev rt_w1s_pl_unesc rt_w1s_pl_is_fl rt_w1s_pl_cache_syms rt_d_w1s_quote rt_b_string_to_symbol rt_d_w1s_qq rt_d_w1s_unq rt_d_w1s_unqs rt_d_w1s_dot rt_d_w1s_veclit xstr_3 xstr_4 xstr_5 xstr_6 xstr_7 rt_w1s_pl_err rt_b_error rt_w1s_pl_err_suffix rt_w1d_find_byte_short rt_d_w1s_pl_ustr rt_d_w1s_pl_ubar rt_d_w1s_pl_delim xbx_dr_ xbx_dr_40 xstr_42 xstr_43 rt_w1s_parse_lisp_core rt_sandbox_fuel_err rt_d_w1s_pl_unexp rt_d_w1s_pl_dang rt_d_w1s_pl_vdot rt_intern_buf_ptr rt_b_substring rt_b_string_to_number rt_b_f64 rt_d_w1s_pl_uncl xbx_dr_249 xstr_243 xstr_244 xstr_245 xstr_246 xstr_247 xstr_248 xstr_253 xstr_255 xstr_256 xstr_258 xstr_259 xstr_262 rt_b_parse_lisp rt_parse_lisp_val rt_parse_lisp rt_w1s_spaces rt_w1s_list_len rt_w1s_proper_list_p rt_cli_args_list rt_d_w1s_cli_args rt_w1s_fmt_prog_push_rev rt_w1s_fmt_flat_list rt_d_sp rt_b_format_sexp xstr_9 rt_w1s_fmt_one_form rt_d_rparen rt_d_w1s_fp_empty_p rt_d_lparen rt_d_w1s_fp_defun_p rt_d_w1s_fp_let_p rt_d_w1s_fp_if_p rt_d_w1s_fp_while_p rt_b_symbol_to_string rt_d_w1s_defun_k rt_d_w1s_let_k rt_d_w1s_if_k rt_d_w1s_list_k rt_d_w1s_catch_k rt_d_w1s_while_k rt_d_w1s_progn_k rt_d_w1s_and_k rt_d_w1s_or_k xstr_65 xstr_66 xstr_67 xstr_68 xstr_69 xstr_70 xstr_72 xstr_73 xstr_75 xstr_76 xstr_77 xstr_78 xstr_79 xstr_80 xstr_81 xstr_82 xstr_83 rt_b_format_program rt_d_w1s_fp_nl2 rt_d_w1s_fp_nl xstr_20 xstr_21 rt_cli_file_arg rt_cli_aln_file_arg rt_cli_aln_manifest_val rt_cli_aln_manifest rt_cli_cstr_eq_str rt_cli_validate_u64 rt_cli_validate_int rt_cli_vcf_die_missing rt_d_w1s_vcf_miss2 rt_prof_write_cstr_raw rt_d_w1s_vcf_miss rt_d_w1s_vcf_err rt_cli_vcf_die_invalid rt_d_w1s_vcf_inv2 rt_d_w1s_vcf_inv rt_cli_vcf_die_unknown rt_d_w1s_vcf_unk2 rt_d_w1s_vcf_unk rt_cli_cstr_in_words rt_cli_is_val_flag rt_d_w1s_val_flags rt_cli_is_bool_flag rt_d_w1s_bool_flags rt_cli_validate_flags rt_d_w1s_fl_dd rt_d_w1s_fl_gcsz rt_d_w1s_fl_gcth rt_d_w1s_vcf_invgc rt_d_w1s_fl_s rt_d_w1s_vcf_invs rt_d_w1s_fl_bench rt_d_w1s_vcf_invb rt_d_w1s_fl_intarg rt_d_w1s_vcf_invint xstr_55 xstr_56 xstr_57 xstr_58 xstr_59 xstr_61 rt_cli_repl_cstr_eq rt_cli_repl_readline rt_cli_run_repl rt_d_w1s_bad_call rt_apply_list rt_d_w1s_turn_h1 rt_prof_write_u64 rt_d_w1s_turn_h2 rt_d_w1s_turn_e1 rt_find_export xa_exports_table xstr_122 xstr_123 xstr_124 xstr_125 xstr_126 rt_cli_no_comp_daemon rt_cli_run_comp_daemon rt_d_w1s_ok_pfx rt_d_w1s_dmn_pfx rt_d_w1s_dmn_comp xstr_36 xstr_37 rt_w1s_hex_decode_chunk rt_cli_write_elf_hex rt_b_bytes_write_file rt_w1s_env_flag1 rt_cli_env_prefix_eq1 rt_w1s_helper_spawn rt_w1s_helper_fork rt_w1s_helper_main rt_w1s_helper_exit rt_w1s_helper_fault rt_w1s_init_code_span xa_init_program rt_d_w1s_env_noprefault rt_w1s_nursery_soft0 xstr_13 rt_w1s_compile_run_p rt_d_w1s_fl_outelf rt_d_w1s_fl_outhex xstr_11 xstr_12 rt_w1s_exit_detach rt_d_w1s_env_syncexit rt_cli_emit_result xstr_26 rt_cli_parse_zero_buf rt_d_w1s_fl_call xstr_62 rt_cli_parse_zero_args rt_cli_parse_zero_args_cstr rt_cli_emit_qstr rt_d_quote rt_cli_emit_result_scalar rt_d_nil rt_d_t xstr_89 xstr_90 xstr_91 xstr_92 rt_w2s_thp_advise rt_w1s_nursery_grow_pf rt_w1s_nursery_lift rt_w1s_nursery_unsoft rt_w1f_flags rt_b_fd_open rt_b_fd_close rt_b_fd_size rt_b_fd_pread rt_b_fd_pwrite rt_b_fd_write_append rt_b_fd_pread_u8 rt_b_u8_vec_make rt_b_fd_pwrite_u8 rt_d_w1f_bad_u8v xstr_27 rt_b_fd_fdatasync rt_b_fd_ftruncate rt_b_fd_fsync_dir rt_b_fd_flock rt_w1f_fallocate rt_b_fd_fallocate rt_b_fd_fallocate_keep_size rt_crc32c_sw rt_d_w1f_crc32c_tab xbx_dr_8 rt_crc32c_raw rt_crc32c_hw rt_has_sse42 rt_b_crc32c_u8_vec rt_b_crc32c_str rt_media_hw_probe rt_crc32_ieee_hw rt_adler32_hw rt_w1f_media_hw_flags rt_media_hw_flags rt_crc32_ieee_sw rt_d_w1f_crc32_ieee_s8 rt_crc32_ieee_raw_slow rt_crc32_ieee_raw rt_w1f_crc32_ieee_sb rt_w1d_sb_charge rt_b_crc32_ieee_u8_vec rt_b_crc32_ieee_str rt_adler32_sw rt_adler32_raw rt_b_adler32_update rt_d_w1f_bad_adler_state rt_b_adler32_combine rt_d_w1f_bad_adler_len xstr_29 rt_b_u8_vec_u16_at rt_w1d_err_not_u8v_val rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_w1f_u8_set_word rt_w1d_err_not_num_val rt_w1d_vec_writable rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_set_u56 rt_w1f_u8_copy_avx rt_w1f_u8_fill_avx rt_w1f_u8_copy rt_w1d_u8_move rt_has_avx2_fma rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_w1f_u8_fill rt_b_u8_vec_fill rt_fbip_u8_vec_fill rt_w1f_u8_eq_range_sb rt_w1d_eq_bytes_val rt_b_u8_vec_eq_range rt_w1x_eq_bytes_avx_val rt_w1f_clone_u8v rt_w1f_clone_i32v rt_w1f_u8_byte_op_sw rt_w1f_u8_byte_op rt_err_type_val rt_r4_byte_op_hw rt_w1f_u8_lut256 rt_w1f_u8_swizzle4_sw rt_w1f_u8_swizzle4 rt_r4_swizzle4_hw rt_w1f_u8_deinterleave rt_r4_deinterleave_hw rt_w1f_u8_deinterleave_sw rt_w1f_u8_interleave rt_r4_interleave_hw rt_w1f_u8_interleave_sw rt_w1f_u8_macc_sw rt_w1f_u8_macc_lane_chk rt_w1f_u8_macc rt_r4_macc_u8_hw rt_w1f_resample_h_sw rt_w1f_resample_h_chk rt_w1f_resample_h rt_r4_resample_h_hw rt_w1f_resample_v16_sw rt_w1f_resample_v16_chk rt_w1f_resample_v16 rt_r4_resample_v16_hw rt_b_u8_vec_byte_op rt_fbip_u8_vec_byte_op rt_b_u8_vec_lut256 rt_fbip_u8_vec_lut256 rt_b_u8_vec_swizzle4 rt_fbip_u8_vec_swizzle4 rt_b_u8_vec_deinterleave rt_fbip_u8_vec_deinterleave rt_b_u8_vec_interleave rt_fbip_u8_vec_interleave rt_b_u8_vec_macc_u8 rt_fbip_u8_vec_macc_u8 rt_b_u8_vec_resample_h rt_fbip_u8_vec_resample_h rt_b_u8_vec_resample_v16 rt_fbip_u8_vec_resample_v16 rt_w1f_clone_i64v rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw rt_w1r5_png_unfilter_sw rt_w1r5_png_unfilter rt_w1r5_vp8l_avg2 rt_w1r5_vp8l_add rt_w1r5_vp8l_sad rt_w1r5_vp8l_clamp rt_w1r5_vp8l_xform_sw rt_w1r5_vp8l_xform rt_w1d_err_not_i32v_val rt_w1r5_clamp255 rt_w1r5_idct8x8_sw rt_w1r5_idct8x8 rt_w1d_err_not_i64v_val rt_w1r5_quant1 rt_w1r5_nat_to_zz rt_w1r5_fdct8x8_sw rt_d_w1r5_qrecip xbx_dr_15 rt_w1r5_fdct8x8 xbx_dr_59 rt_w1r5_clamp_s8 rt_w1r5_adiff rt_w1r5_vp8_lpf_line rt_w1r5_vp8_lpf_sw rt_w1r5_vp8_lpf rt_b_u8_vec_png_unfilter_row rt_fbip_u8_vec_png_unfilter_row rt_b_i32_vec_vp8l_xform rt_fbip_i32_vec_vp8l_xform rt_b_i32_vec_jpeg_idct8x8 rt_fbip_i32_vec_jpeg_idct8x8 rt_b_i64_vec_jpeg_fdct8x8 rt_fbip_i64_vec_jpeg_fdct8x8 rt_b_u8_vec_vp8_lpf rt_fbip_u8_vec_vp8_lpf rt_w1u_lock rt_mmap_tab rt_w1u_unlock rt_w1u_slot_addr rt_b_fd_mmap_ro rt_w1u_handle_decode rt_b_fd_munmap rt_b_fd_mmap_len rt_w1u_check_range rt_w1u_acquire_reader rt_w1u_release_reader rt_b_fd_mmap_read_u8 rt_b_fd_mmap_read_i64 rt_b_fd_mmap_read_i64_vec rt_b_i64_vec_make rt_b_fd_mmap_read_f64_vec rt_w1u_mmap_read_vec4 rt_b_fd_mmap_read_i32_vec rt_b_fd_mmap_read_f32_vec rt_b_uring_probe rt_w1u_pwrite_fallback rt_w1u_pread_fallback rt_w1u_ring_setup rt_w1u_ring_unmap rt_w1u_uring_submit rt_w1u_ring_exec_mapped rt_w1u_check_vec rt_w1u_pwrite_impl rt_d_w1u_bad_vec rt_d_w1u_max_batch rt_d_w1u_bad_strv rt_w1u_ring_acquire_exec rt_b_uring_batch_pwrite_sync rt_w1u_pread_impl rt_b_uring_batch_pread_u8 rt_w1u_uring_lock rt_uring_tab rt_w1u_uring_unlock rt_w1u_uring_slot_addr rt_b_uring_open rt_b_uring_close rt_w1u_ring_reap rt_w1u_ring_chunk rt_b_uring_ring_pwrite_sync rt_b_uring_ring_pread_u8
 4eAAAAQZIdMBlAOAAAAAAAAADD 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM lh0xEUCYAAAAAAAAAgO lx0icUC+BAAAMlD3PYI 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrGAINI7IgO xAcZIlIBlAOAAAASJyeXDD 4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrGBTFkV MtYX4m0gDHATJ2FuJF4+HQAAAUnCIl43oD rTASLWEsNt4fPgUiFBbTN+1/BZ/wHQXvMtYX4yUidBMTL2FsMlYX4m0g/fwDFexAAAATL2FwJF4+AAAAC8wh8MAAAgUjLxv9BfQdak0g7DhfCsuEIt4QMgUhAjXCMlD2PQoXCAAAMlI2IFM4DwUjYBBTJ2FsMl43oD IlYRomUiGn0gOXQZItIDlABAAAQZItIFlgBAAAASLWHsIFs5Ig0gOjGSJCDTL2FwMlIWIUGSLSQJY/PAAgUhAX3EItYRoiUKIjUKKjUOQ/ggaCAAAg0xFBLAAAAArjjZP8BhAAAAAAASLWEqINIwQg0iNBLSNyDyItYRInUiL70i8gNTJ6P6 ItYRwi0gAHASJWEsItYRwy0idBNT5gNfEz0i9h963YmLP8BhAAAAAAwDfAEAItYRoi0gADBSL2EsI1IPIn0i3dA6 Nt4fPg0iFBLSDCcAIlYRwy0idBMT5gNfOnuUAAAAItYRoi0gADBSL2E2xI96ZY2DfQIAAAAAAg0i1hMSLSj1IlINQj0gCHATL2F0Mlj28d+6V8wHEBAAItYcHgUi0ANSLm0DINowBw0idBMT5oNfnz0idhbSDufAPQo2AAAAJN4+C8AhyCAAAk0g7PwDEqIAAAQSDuPB0NWSDufB09TSDuvB0tBSJ+NTJaPSL2F8MtYdoz0i9BOSJyeXpD Ml49ItYdAHj0ItYXwz0i1hOTL2H4IlI7dlO MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w lh0iEUCAAAAAI1IkoCRAAEDwr3hZu8wHECAAAAAAP8BAItYTIj0iMEMSJygwINIwBw0idBNT5gNfnjUiBj0iFh96eYmLP8BhAAAAAAwDfAEAItIcHgUi0oMSLC0DINYwBw0idBMT5kNfnjUifzUiej0idBPTLWH6MtYfgjUis3V6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IN4/HQHTI14R/j6B1xDSL+3BIN4/HQ3HI14R/j6B0VQ6 It4RHUGSHTQJgDAAAAAAAAww IN4/HQHTI14R/j6B1xDSL+3DIN4/HQ3HI14R/j6B0VQ6 It4RPUGSHTQJgDAAAAAAAAww VhUilrmATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IlI8lh0xEUC4AAAAAAAAAMM VhUilr2ATFkV lh0xEUC4AAAAAAAAAMM IlI2lh0xEUC4AAAAAAAAAg0idBPSJyeXDD ItYXwjUis3V6 xAcZIlIBlAOAAAASL2F8MtYdoz0i9BOSJyeXDD VhUilrGAINI7IgUi9BP6 xAcZIlIBlAOAAAASL2F8IlI7dNM ItYRoXGSHTQJgDAAAAAAAAASJyeXDD lh0xEUC4AAAAAAAAAgUis31w xAcZIlIBlAOAAAww ItYRIXGSHTQJgDAAAAAAAAASJyeXDD VhUilrWATh0gsDBSJuP6 VhUilrGAINI7YgUi9BPSJWH6oD AAAAAg0xFhM ItYRwXGSHTQJgDAAAAAAAAASJyeXDD MtYXwOfQP83QIA MtYXYOfQP82QYA MtYXwOfQP83QYA z/wfHhw8P82QYA z/wfHhRSJ+fSD+cAMl4OJlg/MlYMMFw5rDGSJiPSJKfQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwz0i1hOTL2H4MtYZYz0itBNSJyeXDD Id8BIgBAAM/DvNEC VhUilrGAINI74hUiVBPSJ2E6MlYRgzUiNhNTN2FgMlYXQXGSHTQJgDAAAAAAAAASLWF8ItYToz0iFBOTL2E2oD lx0icUC4AAAAJlz41RCSJWEwlx0icUC2AAAAMlYXwi7BAAAAJN4+Bg0DOBNSLWEwrXguHAAAAUUMbXGTJyRJgDAAAgUhSTXXMtYXQnUiDg0iFBPTL2F6MFA2MtYRgz0idhdTBgNTL2E0lh0xEUCACAAABAAAAUGSHTQJIDAAAEAAAAASJeNSLWH8IlowItYTgjO MtYXQn0izgUiHneO////IlI7dNM ItYRwz0idhOTBgdZIdMBlAOAAAAAAAAAIlI7dNM z/wfAhw8P82QYA 4GAAAAQZIdMBlAOAAAAAAAAADD xAcMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD IdMABAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w VhUilrGAINI7I8bAAAAAoD Il4xIlo3oD IdMw/////XGSHTQJgDAAAAAAAAww ItYfwjUis3V6 IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD IdMw+////XGSHTQJgDAAAAAAAAASJyeXDD lx0icUC+BAAANV420ZRSBOMkQAAAPII lh0xEUC4AAAAAAAAAg0idBPSJyeXDD I1IeCgO lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYfgj7AAAAAPUA6 ItYfgj0idBPSJyeXpD IFI7ICAAAgUi7nUi2/LBAAAAoD IVIw4lATL2F4Jt4CrLQMJjUhA/AiCCAAAgUghDA8AAASBmPAACAA1JXSNak/ItIUIgUjwBBSL2H2oD IlYRgj0i9hNuDAAAA8QBMtYXg3UhbjXIItYB ItYfYj7AAAAAPUA6 ItYfoj0idBPSJyeXpD ItYfoj7AAAAAPUA6 NV4/1dAuBAAAAseB4KAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOTLWG2IlI7dNM ItYRQj0xAhFAAAAAIdMg4EAAAAAAAAASL2HyItYdYj7CAAAAPUA6 VhUilrWAThUgsDJAAAASJufZItIBlAUAAAASDivA1hRZItIBlAfAAAASDCuAINI+CQXBoD IVIwPg47AAAAIlYRAj0iFhOTLiBTJ2F4MtIWIwUidhNTLiFEMlYXoj0iFBOSlAA8AAAS9AAQAAAdH87BAAAArfASL2D ItYfgjUwnPASJaM6 Il4wIlYRAj0iFheS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H6oD Il4xrjASL2H6IF85DgUiejO Il4wIlYRAj0iFhdS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H2oD Il4xrjASL2H2IF85DgUiej0idBPSJyeXpD INI++THLINI+sTnJINI+cTHIoD lx0icUC+BAAANV420ZRSBOMcQAAAPII ItYfYjO ItYRQj0xAhFAAAAAIdMg4EAAAAAAAAASL2HyItYdYjO VhUilrWAThUi7/LBAAAAoD IN4xCg0i1BJSLWFgItYTgz0iFhI6 I14dC8rAAAAAoD IdMAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAMM ItYfIj0iVBtvBAAAAgO ItYfgj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w VhUilrWAThUgsDMAAAASJuP6 ItYRQj0xAC//AAAAAAAAItYfYj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7whUi7nUi2nUiXjO lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYfIj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD ItYfwj0i1hOSLWF4oD ItYfYj0i1BOSLWFsoD ItYfoj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM rnwDfAIAAAAAzDZQ7GAAAAQMADPTPEbG19OuHAAAAUGSHTQJgDAAAAAAAAww IN4xCg0i1hJSLWFiItYToz0iFBJ6 ItYRYjUwgXATL2F4MFA2IdMAAAAAAgO MlY2INY4/gUwhXASBgMSJWE4oD VhUilrWBTFkV IN4xCgO IlYRYjUj9A IlYRQjUj9A ItYTIjUiZiHEBAATJGLgQEAAMlYuICRAAw0idhNTJmJkQEAAMtYXQzUiZiJEBAASJGIoQEAA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM INYwCg0i9hNSLWLI////ItYlo9///jO Jl4xIl43oD ItYXwz0i1hOTL2H4IlI7dlO ItYdIjUwmPASJeM6 /iAAAAASJaM6 Il4wxYPSL2H2oD IlYRQjUifzUi2jO JloxMl4/oD Jl4xM1IW/Hk9DfAdQyUiwXGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD N1oX/Hk9DfQdTgUj9A IN4xCgUj1A IlYhw9///jUj9A ItYvw9///jUiGjO ItYv49///jUiGjO ItYvY9///jUiGjO IlYho9///j0i9C3///P6 IlYho9///jUifjO ItYvQ9///jUiGjO ItYvI9///jUiGjO ItYvo9///jUiGjO Il4xItYtw9///jO Il4xIlI7dlO VhUilrGAINI7IgUi9BPSN2D ItYdw/rAAAAAoD 4eOAAAwvCAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM MlYXwjUjFA INoxCg0i9hN6 IVIw1hBSNWB INowCg0i9hNSLWHyoD JNoxCwUi2/bAAAAAoD I1IcC8bAAAAAoD ItYtw9////bAAAAAoD I14dC8bAAAAAoD IN4xC4rEAAAAoD INoxCg0i9hK6 IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w IFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7wgUi7nUi2nUiX/rAAAAAoD IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IdMw3////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJu/vEAAAAgO INI7YgUi7nUi2/LBAAAAoD IdMwq////jUwgPQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IFM4DUGSHTQJgDAAAAAAAAASJyeXDD AlI+IFM4DUGSHTQJgDAAAAAAAAASJyeXDD ItYVgz0idhNTpoddSUGSHTQJgDAAAAAAAAASJyeXDD ItYdozUAejUiHjUis3V6 ItYfwj0i1hOSLWF4IlI7dlO IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM IlI+lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM Il4xItYXwz0i1hOSJyeXpD ItYXwz0i1hOSJyeXpD M14Q7jUj4hQSNCHCItYVoj0gqjASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTaSLiASDG++IlICINIyFUGSHTQJgDAAAAAAAAASL2F8IlI7dNM IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w Il43ItYXwz0i1hOTL2H4IlI7dlO Ml4xItYXwz0i1hOTL2H4IlI7dlO ItYfQj0gvXA6 MtYXYm0g7LQdZg0iFBLTL2FqJ9wrDjUwobASNiXAoD Il43ItYdgi0iVhJ6 Ml49ItYXwz0i1hOSJyeXpD INI+B8Ahv5///n+V+///oD VhUilr2BTFkV ItYVoi0iStPSBKO+AAAAIFo+4DAAA8QhxYAAAA ItYVgiUjStv9CfwDFegBAAASLWFoItoU7jUgijPAAAASBqP+AAAAPU46FAAAJ1IU7bvwH8QhGXAAAk0iQtPSBKO+AAAAIFo+4DAAA8QhuWAAAkUjRtv9CfwDFmYBAAA JtYU7jUgijPAAAASBqP+AAAAPUYcFAAA J14V7bvwH8QhEZAAAk0iXtPSBKO+AAAAIFo+ICAAA8QhsYAAAkUjWtv9CfwDFqgBAAQSLa1+IFo44DAAAgUg6jIAAAwDFKfBAAAQ2b8BPU40FAAAJt4VDg0g6TwDFCbBAAQSLa1AINo+M8QhiWAAAkUiznUw7PATJ2FiMt4XDwUidBYSNa0CIlYh49///3UjftATJ2Jc////MtIGMlYno9///z0iYhATJ2JY////ItIQQh0iNi3///PSLmEWlx0icUCQBAAAMlYnY9///z0idi2///fSDufAPw4HFAAAJN4+E8wjVUAAAA MtYng9///3Uhb/AiFUAAAA I1DAAAA4PwY+EAAA I1DAAAAIP8Y7EAAA IVYyPgI5EAAAINY+f8wjaTAAAgUiFCw///PSLWEiMtYXAyUOY/whCTAAAwUiYz0idhITpgNTL2JY////JlzwPcIqEAAAMlI2INI4wjUiFi0///PSHXIU////AAAAAg0xFC0///PAAAAAIdch48///DAAAAASJWIA////ItYh48///z0idi2///PT5g9DNuSBAAATL2JO////NV4211ATL2FqMlYnw8///v+IJN4+BQnEJN4+CQnBItYRQuuCItYRYuOBItYRgiUiFCz///PSLWIe////ItYj48///j0gBLATLyByMlYno8///j0iNiz///PSDGsBMtIHIzUidCy///PSLWIc////MtYn48///r0iUgNSJWJG////ItYhw8///z0iYNATJ2JE////ItYvo8///j0i1Cy///PTJmNTLWIY////oD IVIwPgohDAAAMtYno8///nUg7HAg//PfSkUg7//fAAwfJg0iNC1////6FkbAAAAAMtYnI9///3Uhb7XXMtYng8///n0g7zPdGk0g7LAfKl0g7zfdJg0iVi0////6Lg0iVi0///fSP860ItYtQ8///z0idix///PTp4NS5Y9cRg0iVC2///PSDqeAINo4wvOEItYlI9///v+BItYlI9///jUiFCw///PSLWEsMtYnw8///zUOYX3QMtYng9///3Uhb73NMtYng8///n0g7HwDFmzAAAA ItYRIy0idix///PT5g9DFWyAAAA rDBuBAAAAsOEItYhA9///v+BItYhA9///j0i1iz///PSDacAIlYjQ9///jUiVi0///PSJWIQ////IlYt48///jUiFCw///PSJCPTL2Ja////MlD2Pw4B+///p3yAAAATL2JY////NV42PQIoBAAAMtYnY9///n0g7LQdfg0iFi2///PTL2JY////J9wrDjUwobASNiXAoD MtYX42UhbTXHMtYnY9///n0g7LAdQw0idC1///fTFu9DE+qAAAASJ+NSLWHgItYlY9///jO Il4wI14QLgUiNCw///PSL2EiIFQwIlYT4mUjHtQTN61CMlYXIiUjNCr///PSJ2EgItYVYj0gCvASLCDSBIPSJGBSLWF0INowLg0iwhASBIPSJGFCItYVIj0gCvASLCHEIFg8IlYUQg0iVBMSDK8CItIQYgUACjUiRhBTL2Jc////JN4+Q0HBxk86shO oSQd7gKC0xATL2Je////NV420RQMAvOTItYf4i0i1BISLWFiItYjw9///HEuBAAAAgO ItYhw9///veJItYf4i0i1BISLWFiItYjw9///HEuCAAAAgO ItYhw9///jUiBz0idC2///PT5kdfX0UiYnUKIj0i9hLSLWHgItYVIiO Ml4zItYXwz0i1hOTL2H4IlI7dlO ItYfgi0idBPTLWH6MtYfgjUis3V6 ItYfoi0idBPTLWH6MtYfgjUis3V6 ItYRIy0idix///PT5gNSLWIA////z9BTJiNTL2FiMlC2MtYng9///zUOY/ggsy///nur8///ItYdIyUKejUOG/ggXy///nem8///ItYfwi0gvXA6 INI+B8AhQ1///neN9///MtYnQ9///zUidi3///PTL2JS////MlYnw9///z0idC0///PTJ2JU////pTK///P ItIS7jUghjPAAAASBmPuAAAAPUYOEAAA I14T7bfwH8QhuOAAAg0iPtPSBGO+AAAAIFY+4DAAA8QhWOAAAkUjItv9BfwDFK/AAAQSLi0+IFY44DAAAgUg5jIAAAwDFq9AAAQSNm0+2H8BPUYzDAAA JtYS7jUghjPAAAASBmPiAAAAPUYtDAAA J1oS7bfwH8QhoOAAAk0iKtPSBGO+AAAAIFY+ICAAA8QhQOAAAgUjKtv9BfwDFO4AAAASLq0+IFY44DAAAgUg5jIAAAwDFu2AAAASL2E2IlQ82H8BPUoRDAAAItoSDg0g5XwDFOyAAAQSJOfSBv/AMlYXwy0idhdSBv/AMlYXoy0iYNATJ2FoMt4XDwUidhJSDK8CMtoGMlYXQy0iahATJ2FiItocQg0i6hBSLqEIlx0icUCQBAAAMlYXAy0idhYSDufAPwYrCAAA JN4+E8wjjKAAAw0idBZTFu9DIapAAAASFa/DI2oAAAA INo/B8wjDKAAAg0iFhKTL2FmMlD2PcocCAAAItYRwy0idBKT5g9DHGmAAAA MlI2MtYXwyUKYz0idhYTFu9DEayAAAQMSn09zz0idBZS5M8DHijAAAASB+PAAAA4Pw4KCAAAIF4/AAAAg8wjeIAAAgUh2TXFINY+B8AjyLAAAgUh//AmA/gtAv+EIVYyPgI6CAAAINY+e8wnA/gtAjUhA/Qh0JAAAkOTCAAAIlYwItYRYy0idhKTpgNTL2FiNV42PQ4vCAAAxIdS3PfSNC1CN1YQL0UjKtQZIlIDlAgAAAATL2FglxUicUCCCAAAlh0xEUCyAAAACAAAAg0i9BJSJGNSJKM6 IVIwPg4ZBAAAMtYXQ2Uhb/AhkEAAAw0idBYSDuvA1hFTL2FkMlD23VATJm96DgUiBz0idhIS4+////////PANV42PQ4OCAAAxIdS3PPS5E8dXw0idhYSP86yIFc6GgUj5FA6 r/AS/+////////PAoD MtYX42UhbTnDMtYXAm0g7LwDFqYAAAASJ+NSLWHoItYVAiO Il4wItYTwiUwhLATNy1CLwUidhbSNa0CItYToiUABjUiNBbTN+1CMlYXoi0iFBNTNi1CMlYXgi0iFhMTNi1CMlYXYi0iFBMTNi1CMlYXQy0idhYSDuPBPQYNBAAA ItYf4i0i1BLSLWFqItYTgy0iFhJTL2EkoD JtoQDw0idBZS5M8cKm0iANQSLm0AIlDyPwol9///pTZ///PSFCc6s9///jUj7tP6 INI+B8Ah25///nuX+///oD oSQdFkev+///ItYf4i0i1BLSLWFqItYTgy0iFhJTL2EkoD zDJuBAAAAkuI9///4GAAAAQ6Y0///jO It4T7jUghjPAAAASBmP+AAAAPUYoGAAA I1oS7bfwH8Qh8cAAAg0iKtPSBGO+AAAAIFY+4CAAA8QhkcAAAkUjItv9BfwDFKwBAAQSLi0+IFY44DAAAgUg5jIAAAwDFquBAAQSNm0+2H8BPUY3GAAA JtYS7jUghjPAAAASBmPiAAAAPUYxGAAA J1oS7bfwH8Qh4aAAAk0iKtPSBGO+AAAAIFY+ICAAA8QhgaAAAgUjItv9BfwDFOpBAAASLi0+IFY44DAAAgUg5jIAAAwDFunBAAASL2E2IlQ82H8BPUoVGAAAItISDg0g5nwDFOjBAAQSJOfSBv/AMlYX4y0idhdSBv/AMlYXwy0ifNATJ2FqItoSDk0iyNASDC8CMtIGMlYXgy0iYhATJ2FmItIeQw0iYhBTJ2FkMtIWgwUidhITLiFKMlYXAy0iYBDTJ2Je////MtIW4wUidC3///PTLiFQMlYno9///XGTLyRJAFAAAwUidC2///PSD+fAPwYjFAAA IN4/E8wjDWAAAw0idBaTFu9DIaXBAAATL2FmNV42PgYaFAAA MtYXQ2Uhb/AicVAAAw0idhYTFu9DI+UBAAATL2Je////NV42Pg4PFAAAJN4+B8wj1UAAAA IlYhw8///j0iFhLTL2FqMlD2PcYHFAAA MtYnw9///nUg7DAAAA+DMmQBAAA JF4+AAAAg8wj8TAAAw0idi3///fTFuNdTw0idi2///fSDufAPwJwPYLwrrBTL2Ja////NV42PgIeFAAAJN4+e8wnA/gtAjUhA/QhFVAAAA MtYXg2Uhb73IJl4+4CAAAABSF+/DEWVBAAA xIdS3PPTL2FoJlzwPcJwPYLwIVIwPUIEFAAApnOBAAATL2FoM9wrfzUidi1///PSJWIM////ItYRwyUOY/AjIRAAAg0iFBIT5g9DMuDBAAATL2FmNV42+5FTL2FoNV42/Jw6Th0iFhKTL2FuMlC2MtYnY9///nUOD/wh3PAAAg0i1hJSD6eAItYRoy0idhLTpgNTL2JW////MlC2MtYXA2Uhb/AhzSAAAEj0Jd/8IljxPc4vDAAAMtYXg2UhbTnPMtYnY9///zUOZLnMMtYXw2UhbTXIIlIyMtYnY9///zUKYz0idBbTFu9DESHBAAQMSn09zvuAxAMSDCcArLQMAn0iINQSLG1AIlT08NASJGNTL2FoNV42P8pwPYr0Ilo1J1IULk0gBvQSDK8ClxUiMUCACAAAlxUiUUCCCAAAlhUiMUCECAAAMtYng9///XGTJyRJYIAAAUGSHTQJIDAAAQAAAAASL2HmItYTImUiAnUiRj0iVBJ6 MtYXY2Uhb/AhaKAAAw0idBaTFu9DE2oAAAA MtYng9///n0g7LQdex0idhJT5g9dFwUiZv+AIlYwMtYnY9///jEu/////////DQTFu9DES5AAAQMSn09zjUOBfnGMtYnY9///n0DvuMSBnuBI1YeBgO MtYXA3UhbTXEMtYng9///n0g7LwDFCxAAAASJ+NSLWHqItYlg9///jO Il4wI14QLgUiNCz///PSL2EuIFQwIlYTA3UjetATJ2FuN14XLwUidhKSLWE0M1IWLwUidBKSLWEyM1IWLwUidC2///PSNWIw+///IlYhQ9///z0idi1///fSDuPB8lA6 oSQdNg0xFi0///PAAAAArvASHXIS////BAAAAg0iFC1///PTL2FkMlIWgw0idi3///PTJiFKMtYnw9///zUiYBDTL2Ja////MlIW4g0xFBJAAAAAIlYhw8///j0iFBJTL2FmMlD2P0IBBAAAItYhg9///j0iNhITL2FkMFQ2ItIBIj0iNC2///PSLWFiK1IVaEASLyQ0Mlo2MtYXAm0DvONTL2FwJFw0MlYn49///j0iVC1///PSJKEEIlI0IloSYw0idi0///fTFuNdFx0idi1///fSDOO/MlYnw9///j0xAAAAAAATJqFCItYv49///j0i1hLSLWFsItYToy0iFBaSJGM6 ItYhw9///vuAxAMTL2JW////MlD29BDSL2IU////IlYAIlIyMlYWIg0i9i3///PSLWHuItYVwi0iNhKTLWEoJlYwoD ItYRQi0gAHASJWEkIlYhw8///z0idhJT5g9DMyv///PSJidZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM MtYXImUOzPnjINo7BwUKez0idhZS5M/DHq3///f61r///jUhAneb////I14e7jO INI+B8Ahzz///nO28///4GAAAAQ6Iq///jO lh0iEUCACAAAlx0iUUCCCAAAlh0xEUCyAAAAAAAAAUGSJSQJAIAAAUGTJSRJIIAAAUGSHTQJQIAAAAAAAAQZIdMBlgMAAAwAAAAA lh0iEUCACAAAlx0iUUCCCAAAlh0xEUCyAAAAAAAAAUGSJSQJAIAAAUGTJSRJIIAAAUGSHTQJQIAAAEAAAAQZIdMBlgMAAAwAAAAA lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAQ6 lh0xEUCACAAABAAAAUGSHTQJIDAAAEAAAAQ6 lh0iEUCACAAAlh0xEUCyAAAAAAAAAUGSJSQJAIAAAUGSHTQJIIAAAAAAAAQZIdMBlgMAAAgAAAAApD lh0iEUCACAAAlh0xEUCyAAAAAAAAAUGSJSQJAIAAAUGSHTQJIIAAAEAAAAQZIdMBlgMAAAgAAAAApD Jl4wJF8+DwUidhNSL2H8IN4xDgO MtYXIHEiDg0iFhOTL2F4MlC2IlYRIj0i9BLTL2F8MFw3oD MtYnw9////UjcsFTJ2F8ItYvo9///jO IdMwq////jUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31w INI7whUi7nUi2nUiX/rAAAAAoD BZvxH8Qh/IAAAEk9HfwDFWjAAAA Jl42JF8+DwUidhdTJOfSBv/AMlYXQ3Ui7nUw7PATJ2FyMtYXY3Uhb/gjfHAAAw0idBdTFu9DIKdAAAATL2FyNV42PgYxBAAA IVIwPQo5AAAAMtYXIn0iLw0idBdS5s8DHGKAAAA MlS2MtYXAnUOL/whRCAAAA I14eLw0idBtSNSDGItYVAjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9hN6 ItYfwi0i1BPSLWF6ItYTgz0iFhNTL2E0oD IdMw3////XGSHTQJgDAAAAAAAAASJyeXDD 2P8B1lDSLWE2oeQdxgUiezUiyzUi5nUiAHz/oD VhUilrWAThUgsDMAAAASJu/vCAAAAgO IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD 2P8B1NXQ2b8B11GSLWE0oeQdlhUifjUw/PASF+vfwwUi2zUi6j0iNhdSJCM6 2P8B1dWQ2b8B1FGSJ+NSB//AIV4/+1CTJaPTJqPSL2E2oD
 =cAdAhAjAlAnAmA2ABBCBEBGBHBIBKBLBMBNBQBRBTBVBXBbBeBgBBAhBiBJAjBkBKAmBpBtBUAuBOAvBwBxB0B1B3B4B2B5B6B7B8B9B+B/BACBCCCDCECFCGCTAICJCKCyBzBLCMCOCPCNAQCRCSCTCUCVCXAWCYAEAXCYCZCaCQAbCLAMAjCSAZAWAVAGAHAnCrCsCtCuCvCwCxCzC0C1C2C5C6C9C+C/CDDGDJDRALDFD3AODQDRDUDHDWDXDYDaDbDcDfDgDZDhDiDjDkDlDpDqDvDzD0D1D2D5D7D8D9D+D/DEEHEIEJEKELEMENESETEXElEmEnEpEqEtEuEvEwExEyEzE1E2E3E4E5E6E7E8E9E+EAFCFDFEFFFGFHFIFuDrDKFWFZFcFdFeFfFgFtFvF4FPGRGSGTGUGVGXGYGcG/GEHFHGHHHIHJHKHLHQHTHWHXHZHbHsHtHuH8H9HDIEIGIIIJI0ELIMIKINIrB8CSIXIZIbIeIfIgIiIQIPArIsIqItIuIvIwIxIyIzI0I2I5I6I7I8I9I+I/IAJDJGJHJIJJJKJLJNJPJQJRJTJUJVJWJXJZJcJeJfJgJjJkJlJmJnJoJpJqJrJuJvJwJxJyJzJ1J3J4J5J6J9J+J/JBKEKHKIKJKLKMKNKPKQKRK8JAKCKFKKKOKSKDKGKTKUKVKWKXKYKZKaKbKcKdKeKfKgKhKiKjKkKlKmKnKoKpKqKrKsKtKuKvKwKyKzK0K2K3K4K7K9K+K/KALBLCLDLELFLGLHLILJLKLLLMLOLPLQLRLSLTLULVLWLXLYLZLbLcLdLeLfLgLhLiLjLkLmLnLsLtLuLvLxLyLzL0L1L2LlLrL3L4L ~PGQG
 AA U30 ^BA !AA0 Il4NIlI8INI4HgUjI9PSDmvBPMYXBAAAlh0iMUCEAAAAlh0iUUCGAAAAIliylx0iEUC2/DAANVIw19QSJmfSpkcS5E9DCiRAAAASpYMSJCPSpgMS5A9DDOPAAAQTFCsfPVGSLSQJAAAAAw0iIC89AAQTJKOT54sc3wUOmLnArDTZItINlA9/AAAS5cvcFwUOnLXHIVAw3DAAJNI6BkUwgXATBAMSLCHEINozBgUiwBBSJiPSpgMS5A9DC2HAAAQZItIBlAIAAAQZItIDlgIAAAQZItIFlgHAAAASFKNdPgUhA7nCItIdCjPS54Pd7gUhSTnLIlDy8VQ6 @BA IlIPCj0gAHQZIlIBlAIAAAAuHAAAAUGSHTQJgDAAAAAAAAwwFFz2pD @BA #AA #AA #AA #AA #AA
@@ -133704,10 +133728,10 @@ gK U2 ^NK !gK0 #mD pD @NK
 hK U2 ^RK !hK0 #lD pD @RK
 iK U2 ^RK !iK0 #mD pD @RK
 jK U10 ^SJeA !jK0 #DA @gA VhUilrWATh0gsDBSJuPSBb+AM1oXXk0gjjPTJ2F6INo+CUHDMl43IF87GgO @SJ ItYfojO @eA #iC
-kK U33 ^ !kK0 Jl4+JF86IkUi5nUwpTQSDG+DIN45Pg0g/LAdRl0g4TwDCOtAAAQSDm/A0pQSDmPBPU4wCAAAIN4/E8AhKHAAAg0g/HwDEqJAAAASD+vBPQIkAAAAIN4/D8AhKDAAAg0g/XwDEeTAAAQ6MKAAAk0g7LQd6k0g4Dic00UiCn0giDOTJCNxh73bCQc4+9WCEHef8HMxh73fGg0gGDCSDKMIINYwgk0gqDSdaXM+3NcSDiPEPIoQCAAANlowJNo4wzUiQP/DvJw8P8WCm9A/BP/D/ZASDaMEINowQg0gBDRSDqOE159wm9w7A3UMSb2DupgZPwfwm9gfAn0g5PQdNYWiGgUwoDBQIakArLQiGwUAOzUAKzUAJ3UAK3UiTn0gDTQT5MsdHzUiQPsZP8Owm9w7/3UMSj7/A8PAm9gbwb2DwZPAm9gbKY2Dg9sZP4WEm9AYXb2D9LsZPEH0BY2D9HsZPstxm9wbYb2DnttZP4H2JNY+DUXDmloBIFM6QAEiGJw6CkoBMFgzMFgyMFQyNFgyNl40JN4wE0UODbnpMlI0Db2DvDsZP8+/NFj04+PA/DgZP4G8m9Ac2DgZP4mCm9AYPb2DxBdAm9Q/Bb2DbbsZP8G2m9wZbb2D+hdSDm/A11gZJaASBjOEAhoRCsuAJaATB4MTBoMTBkcTBocTJOdSDOMBNlzw2JLTJC9wm9w7Ab2DvnsZP8+/NFj04+PA/DgZE9gbQbWRPAn0AY2DuJhZPA21m9gbZY2Dg9tZP824m9Q+hb2DvhuZPkf6m9wb0b2D9XvZPgTHkb2D40R7m9AOdYvZE9wbEbGRPoexmR0DqbsZB9QdgbWQPUH6mR0DvtsZE9w2Nb2DvVvZP8d8mR0Dr7sZP8G8m9w20bGRP8GxmV0DfHsZB9w6wb2DvJsZP0vxmF0DbLsZP82ym9wbwb2DnZvZP4H8JNY+DUXDmloBIFM6QAEiGJw6CkoBMFgzMFgyMFQyNFgyNl40JN4wE0UOD/gh08///zUiQPMSxA8w
-lK U33 ^ !lK0 INI7YkUi4nUwojASBe+/AAAAIN4/AQHZIN4/L8AhTGAAAg0g/HwDEmeAAAASD+/BPQ4/BAAAIN4/CQXJIN4/DQHKIN4/E8AhSDAAAg0g/jwDE+PAAAASD+fC0dR6lIAAAg0gCTQ60CAAAg0gCjQ6rCAAAg0gCTQ6ZDAAAgbAAGAgJSAJ4WAgFAYiERCB4mAgJAYiERCC42AgNAYiERCDz/wbUQSSDivA1xDSDmPCyZTSJmcSDGO+MlIyEPeb4IdAEHufvZAxi3HAKTc49xfwEHuf/ZASDaMIJNY6IUn4Fj/dpPaAAAASDmPBPIolBAAAJlYyJNY48zUiIP/DvZgZP8Gym9AOAosZPwfwz/wfGg0gGDRSDmOB1Fe6rFAAAg0g5TwDC6VAAAQSJmcSDGO/MlIyz/wbGM/DvpgZPwfwz/wfGg0gGDBSDKMEJNY6EUn4pTTAAAASDmPBPI4JBAAAJlYyJNY48zUiIHkuBEQABYWQP4m2m9AcbDw8P8mAz/wbKRgZP8G0m9A4Rb2DvHsZPs9wm9A+QP/DvZiZPwv4z/wfmg0gGDBSDKMEJNY6EUXypTNAAAASJisZP4mR8b2DupgZP4mUEY2Du5hZP8m4m9g9hb2DvhuZPYf6mF0D+FuZB9gfqbWQP43wmF0D+BdT5EdTP0E2mF0DuNsZPw/wm9gfGg0gGTASDKMBINY6BUXrpTHAAAASJisZP4mR8b2Du5gZPwfwm9gfGg0gGTASDmeA1p+6UhUiIHUuBEQABYWQP4W2m9AcbDgZP4mR8b2DupEBm9gbmY2DvBtZPAe0m9w7Bb2DbPsZPgP0m9wbCb2D8TsZP4nBINoxEg0gCTASDmeA1l86DgUMAj0gEjxw
+kK U33 ^ !kK0 Jl4+JF86IkUi5nUwpTQSDG+DIN45Pg0g/LAdhl0g5HwDE+EBAAQSDiPBPIIEFAAAJNY+CQHEJNY+DQnCJNY+E8Qh6TAAAg0g/TwDEydAAAASD+fAPQ4RDAAAIN4/G8Ah9MAAAg0g/PwDECNAAAASD+fBPQ4QBAAApPMBAAQSDuvA1pTSDiPIyRTTJKcSDKO4MlI0EHufvJAxh73bJQc49xfwEHuf/ZASDaMIINowgg0gBDSSDqOI1pdx4f3wJNI+Q8gg5RAAA0UiCn0giDPTJC98P8mAz/wbJY2D8H88P8nBINoxQg0gCDBSDGMEJNo6QUn3Db2DvDcTxItZP4mCm9A/Bb2D+BcSDmPB1RQiGseEmloBJNY+CQHCIFM6QAEiGJATB4MTBoMTBkcTBocTJOdSDOMBNlzw2FMTJC9wm9w7Ab2Dv/fTxINu/Dw/AY2DuBvZPAn9AY2DupgZPA2zm9gbRY2DgdtZP0vwm9QcQHgZP0fwm9w2Gb2DvhtZPc22m9gfYn0g5TQdEkoBrHhZJaQSDmvA0hASBjOEAhoRCwUAOzUAKzUAJ3UAK3UiTn0gDTQT5MsdgyUiQPsZP8Owm9w7/3UMSj7/A8PAm9gbwb2DwZPAm9gbKY2Dg9sZPEH0BY2D9HsZPstxm9wbYb2DnttZP4H2JNY+EUHBJaw6RYWiGk0g5LAdIgUwoDBQIakAMFgzMFgyMFQyNFgyNl40JN4wE0UODbHrMlI0Db2DvDsZP8eym9w7/3UMSj7/A8PAmR0DuBtZF9AcSDgZP4mEm9AYXb2DulhZPA23m9wbjb2D5HuZP8G6m9Q+pb2DvRvZP0f9m9AOdQuZPgTHtb2D40h9mR0DvRsZE9g6FbGRPouxmF0D1BuZB9QdobGRP82ymR0Db3sZP8W9m9w3xbGRPsuzm9wbwb2DbTvZE9wbEbWRP8dwmF0DrDvZP8mwm9Q/GbWQPstwm9wbLb2DvBvZPcm9m9gfwn0g5TQdEkoBrHhZJaQSDmvA0hASBjOEAhoRCwUAOzUAKzUAJ3UAK3UiTn0gDTQT5M8DG6y///PTJC9wJNI+Q8ggVIAAA0UiCn0giDPTJCtZP8u0Bt7DP8wDmF0DuttZPA32AM/DvJgZP8Gym9wc5HgZPwfwm9wbIb2DzlvAm9A/Bb2DvhsZPMX+EY2D8HsZP8Gym9wc5jgZPwfwm9A/CP/D/ZgZP8G0m9AOAMNSDaMEINowQk0gqDRdpOcSDmvAPUYS9///JNI+Q8gg/0///3UiCn0giDPTJCtZP8u0BtrDP4wDmF0DuttZPA32AM/DvJgZP8Gym9wc5LgZPwfwm9wbIb2DzlPBm9A/Bb2DvhsZPMX+IY2D8HsZPwvwz/wfGY2DvBtZPgDATj0gGDBSDKMEJNo6QUntDj0D2KASPYbOJFQ+JFd6JFQwJFY4/DAAAQEiOg0gGHASDKcAINYwBk0gqHQdTzUiAPMSPYrAJFd6JFQwJFY4/DAAAQEiOg0gGHASDKcAJNo6BUn3MlIwDn0g4DwDEGMAAAASD+fAPQIm+///IN4/G8AhO6///3UMJ3UiCj0g/PwDEu3///PSD+fB0ZKSD+PBPUYjAAAATFEVBVVQW1UMJ3UMS3UiGz0D2mBTJiNTpANTJ+MTpcNSJOMSBsfSJWcS33dSP8UxJlY/Jdf3J9wT9nUidn09dn0DP1dTJyMS5cMSPw0xN9ATjjUOD30DMJOSPYrAJFAxJFI5/DAAAQEim0Uih3Uiaj0gGHASDKcAINYwBk0guHQdOGkXB1VQctFTJC8wIFDwDD
+lK U33 ^ !lK0 INI7YkUi4nUwojASBe+/AAAAIN4/A8AhWCAAAg0g/vwDEWcAAAASD+fAPQ4GCAAAIN4/H8Ah0IAAAg0g/XwDE6nAAAASD+vBPQYwCAAAIN4/K8Ah2LAAAg0g/zwDEW0AAAASD+fDPQIhDAAAIN4/CQXJIN4/DQHKIN4/E8AhSDAAAg0g/jwDE+PAAAASD+fC0dR6BPAAAg0gCTQ60CAAAg0gCjQ6rCAAAg0gCTQ6ZDAAAgbAAGAgJSAJ4WAgFAYiERCB4mAgJAYiERCC42AgNAYiERCDz/wbUQSSDivA1xDSDmPCyZTSJmcSDGO+MlIyEPeb4IdAEHufvZAxi3HAKTc49xfwEHuf/ZASDaMIJNY6IUn4Fj/dp/zAAAASDmPBPIoMDAAAJlYyJNY48zUiIP/DvZgZP8Gym9AOAosZPwfwz/wfGg0gGDRSDmOB1Fe6HMAAAg0g5TwDCqvAAAQSJmcSDGO/MlIyz/wbGM/DvpgZPwfwz/wfGg0gGDBSDKMEJNY6EUn4pDtAAAASDmPBPI4wCAAAJlYyJNY48zUiIHkuBEQABYWQP4m2m9AcbDw8P8mAz/wbKRgZP8G0m9A4Rb2DvHsZPs9wm9A+QP/DvZiZPwv4z/wfmg0gGDBSDKMEJNY6EUXypDnAAAASJisZP4mR8b2DupgZP4mUEY2Du5hZP8m4m9g9hb2DvhuZPYf6mF0D+FuZB9gfqbWQP43wmF0D+BdT5EdTP0E2mF0DuNsZPw/wm9gfGg0gGTASDKMBINY6BUXrpDhAAAASJisZP4mR8b2Du5gZPwfwm9gfGg0gGTASDmeA1pe6tHAAAgUiIHUuBEQABYWQP4W2m9AcbDgZP4mR8b2DupEBm9gbmY2DvBtZPAe0m9w7Bb2DbPsZPgP0m9wbCb2D8TsZP4nBINoxEg0gCTASDmeA1lc6ZGAAAgUiIb2D09vZP4mR8b2DupECm9gbSRgZP4mHm9w7Hb2Dv/sZP8+1m9A4Bb2DgLsZP8+xm9A/Db2D+ZASDaMBINowEg0gpHQdEnOTBAAAIlIym9Ad/b2DuZE/m9gbKY2Du5hZP8+xm9w7Pb2DgHsZP8+xm9A/Db2D+ZASDaMBINowEg0gpHQdSneDBAAAIlIym9Ad/b2DuZE/m9gbKY2DuJFBm9gbihgZP4mHm9w7Hb2Dv/sZP8+1m9w7nb2DgHsZPAO1m9A4Cb2DvfsZPw/wm9gfGg0gGTASDKMBINY6BUHupTLAAAASJisZP8+/m9gbGxvZP4mCm9gbSRgZP4mHm9AYHb2Dg9sZPA21m9Q/Cb2D5HsZPcGwm9A/Db2D+ZASDaMBINowEg0gpHQdFv+aIlIym9w7/b2DuZE/m9gbKY2DuJFBm9gbeY2DgdsZPA2zm9AYXb2D9LsZPEH0BY2DvBuZPkf4m9wbsb2DxV9Dm9Q/lb2DxReAm9Q/Eb2DnBsZPw/wm9gfGg0gGTASDKMBINY6BUnprPASxAMSDSMGDD
 mK U33 ^ !mK0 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
-nK U33 ^ !nK0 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
+nK U33 ^ !nK0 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
 oK U33 ^ !oK0 INI7olUi6nUwqTQSBK+/AAAAMlIVkAUSJicSBjOEJFI4/DAAAkU0gn0gAHQSJmcSBnOCJFY4/DAAAkUiLnUgj/PAAAASDe+DJlo+JNo+CgLAAAAA5GAAAAASPIUwJlowAZ/xB8QhHeAAAgUixjUKRjUKRjUKRjUKRj0iERCQINI+QU3Nz/wbBgUARP/DvlASBE98P8WEIFQ0z/wbZgUARP/DvFCSBE98P8WKIFQ0z/wbxgUARP/Dvlz61M/D+FASBE98P4XCIFQ0z/gfRgUARP/D+lBSBE98P4XIIFQ0z/gfpgUARP/D+FDSBE98P4XOmV0DvbPuACIgAaGRP4G+mV0Dw9PAmR0DvJsZE9wbrbGRPg9wmR0DYruZF9w6FbGRP8GzmR0Dv1uZE9A2NbGRPgN7mV0Dr3sZF9wbQbWRP4d0mV0DvptZF9gbjbWRPgDAmbWRPgN3mV0D05tZF9AdkbWRP8O3zT0D/xBJmR0DvFsZE9wbqbGRPgtwmR0DYnuZF9w6FbWRP4N0mR0DvVsZE9wbubGRPgtxmR0DY3uZF9w6FbWRP4N0mR0DvBsZE9wbpbGRPgdwmR0DYjuZF9w6FbWRP4N0mR0DvZsZE9wbvbGRPg9xmR0DY7uZF9w6FbWRP4N0mV0DuFuZF9AOAYuZF9A2UbWRPQn1mR0DvNsZE9wbsbGRPgNxmR0DYvuZF9w6FbGRP8mymR0Dv1uZE9A2NbGRPgt6mV0Dr3MTJCMSDCcAIlGwBAQAAYGRP4G4mV0DwROAmV0DvhtZF9wbpbWRPAm3mV0Dg5uZB9QczLgZF9Q/dbWRPU24mV0DvxNTJCMSDCcAIlGwBAQAAYGRP4G6mV0Dw1OAmV0DoZsZF9AaObWQPEH8CYWRP0fwmV0DlhuZF9wYdbWRPs90ItIRkAESDiPE0Vw8F9gfSPPRP8GJkYWRP8t4mF0DXTMSJSEJQZWQPctwzT0D/RFJQg0g4DwDEGmDAAgZE9wbCbGRP8WzmV0DvfsZF9w7PbWRPgewmV0DvhsZF9AYAbWRPgWymF0DxBOCmF0DxFOCmV0DvbvZE9wbcbGRP826mV0Dg5tZF9AYubWRPkf3mV0DvtuZF9Q/bbWRP0f3mR0DvRuZE9wbrbWRPgm5mV0Do5uZF9Q+lbWRP8G7mV0D9TuZF9Q/lbWRP0/wmV0D9zsZF9wYBbWRPstw4SABEQgZE9gbgbWRPAH5Ag7ADMwAmR0DuhuZF9ActDgZF9wbYbWRP8G0mV0DsztZF9A7VbWRP824mV0DgttZF9AakbWQPE34LYWQPEH5LYWRPMG3zT0D/xFJgYWRP8m4mV0DgJtZF9AakbWQPEn4LYWQPEH5LYWRPMG1zT0D/RFJwk0g6DwDE+XAAAw8E9wbkQiZF9w3gbWRP8G1mV0DvxtZF9AYSbWRPg22mF0DxJOCmF0DxNOC4+DA/AgZE9gbwbWRPAn9Ag7GAsBAmR0DuhuZF9ActDgZF9wbCbWRP82ymV0DVXsZF9Q1NbWRP0vxmV0D97sZB9QcgfgZB9QchfgZF9wYBPPRP8GJkMPRP8GbkAjZF9w2sbWRPsO6mF0Dv/tZB9A7dbWQP8+3zT0DvxGJgYWRPsN7mV0DrjuZB9w7nbWQPge5mF0DvfOuSAgEAYGRP4G6mV0Dw1OAmV0DvJsZF9wbLbWRPUdxmV0DV3sZF9Q/GbWRP0vzmF0DxB+BmF0DxF+BmV0DjFsZB9w7XbWQPwO0mF0DvftZB9w7vbWQPgO6mF0Dv/OuJAQCAYGRP4G6mV0Dw1OAmV0DvJsZF9wbLbWRPUdxmV0DV3sZF9Q/GbWRP0vzmF0DxB+BmF0DxF+BmV0DjFsZB9w7PbWQPwOymF0Dv/sZB9w73bWQPgO8mF0Dvff6UGAAAYWRP8u9mR0DvRsZE9wbLbWRPAmxmV0Dg5sZF9Q+BbWRP8GymV0D9DsZF9Q/BbGRP8G3mR0DvtsZF9AaebWRPgmzmV0D5ntZF9wbLbWRP0/2mV0D9ntZF9wYDPPRP8GVkAx8E9wbkQiZF9w2CbWRP8N44SABEQgZE9gbobWRPAX7Ag7ADMwAmR0DuBvZF9Ac2DgZF9wbEbWRP8GzmV0DsXsZF9A7ObWRP8G0mV0DgBsZF9AaSbWQPEH4LYWQPEn4LYWRPMmwmV0DvFtZF9AYJbWRPgm0mF0DxF+CmF0DxJ+CmV0DjpsZF9wbQbWRP8G24GAABAgZE9gbwbWRPAn9AYWRPAm0mV0DottZB9QcijgZB9QcjjgZF9Q/WbWRP0v3mF0DxJeAmF0DxNeAmV0DjNtZB9w7XbWQPwu0mF0DvftZB9w7vbWQPgu6mF0Dv/+8E9wbkQy8E9wbsRCMmV0DbzuZF9w6pbWQP8+3mF0Ds3tZB9w7fPPRP8GbkAiZF9w2sbWRPsO6mF0DvfuZB9A6lbWQP8+5IlY8IlS0IlS0IlS0ItIRkAESDiPE11FSLSEJQh0g4DAd8k0g6DAdEM/D/lASBE98P8XEIFQ0z/wfZgUARP/D/FCSBE98P8XKIFQ0JNo+A8AhQnAAAM/D/FT6HnAAAgUARjUARP/D/lBSBE98P8XIpHbCAAASLSEJQh0g4DAd8k0g6DAdEY2DWnASBEtZPYdEIFQ0m9g1ZgUARb2DWHCSBEtZPYdKIFQ0JNo+A8AhzlAAAY2DWHT6qlAAAgUARjUARb2DWnBSBEtZPYdIpTVCAAASLSEJAhUwoPASJSEJIhUixj0gpTw8P4XAIFQ0z/gfJgUARP/D+FBSBE98P4XGIFQ0z/gfhgUARP/D+lCSBE98P4XMIFQ0z/gf5Y2DgFsZPA20m9AYlb2DgdvZE9wbAbGRP8Gzm9QYCbGRPkmwm9QYmbGRPkmzm9wbIbWQP8G0mF0DvhtZPIGxm9gaMbWQPIW0mF0DqltZP8m4m9wbzb2DvFtZP8Gym9wbab2DvxuZP8m/m9QbIb2DtptZP0G7m9Qb+bWRP8u94CIgACoZE9gb4bWRPA3/AYGRP8mwmR0DvtuZE9A2DbGRPgt6mV0DrXsZE9wbMbGRP8W7mR0DY3sZE9A2sbWRPsezmV0DvBtZF9g3RbWRP8m2mV0DuNuZF9AOAYuZF9A2cbWRPQn3mV0D0RuZF9w7cPPRP8HHkYGRP8WwmR0DvpuZE9A2CbGRPgd6mV0DrXsZF9g3QbGRP8WxmR0Dv5uZE9A2GbGRPgd7mV0DrXsZF9g3QbGRP8GwmR0DvluZE9A2BbGRPgN6mV0DrXsZF9g3QbGRP8mxmR0Dv9uZE9A2HbGRPgt7mV0DrXsZF9g3QbWRP4W4mV0D4Ag5mV0DYTtZF9AdWbGRP82wmR0DvxuZE9A2EbGRPg96mV0DrXsZE9wbKbGRP8W7mR0DY3sZE9A2qbWRPsezMlIwINIwBgUaAHAABAgZE9gbgbWRPAH5AYWRP8G2mV0DvluZF9AYebWRPAm7mF0DxNvAmV0D93tZF9QZjbWRP8G3MlIwINIwBgUaAHAABAgZE9gbobWRPAX7AYWRPgmxmV0Do5sZB9QcwLgZF9Q/BbWRPUG6mV0Dj1tZF9w2TPfRP4n0zT0DvRCJmV0DfLuZB9w1EjUiERCUmF0DXL88E9wfURCEINI+A8AhKaAAAYGRP8mwmR0Dv1sZF9w7HbWRP8+zmV0DoHsZF9wbIbWRPAGwmV0DolsZB9QcgjgZB9QchjgZF9w72bGRP8G3mR0DvtuZF9AYebWRPAm7mV0D53tZF9wbrbWRP0/2mV0D93tZE9wbkbGRP826mV0DoZuZF9AaubWRPkf5mV0DvxuZF9Q/kbWRP0f5mV0D9PsZF9Q/MbWRPMWwmV0DbLMuEQABEYGRP4G4mV0DwROA4OwADMgZE9gbobWRPAX7AYWRP8G2mV0DvBtZF9A7cbWRPwe1mV0DvNuZF9AYbbWRPgG5mF0DxN+CmF0DxR+CmV0Djx98E9wfcRCImV0DvJuZF9AYSbWRPgG5mF0DxJ+CmF0DxR+CmV0DjR98E9wfURCMJNo+A8Ah/FAAAMPRP8GJkYWRP8N4mV0DvRtZF9wbcbWRPAm0mV0DottZB9QcijgZB9QcjjAu/AwPAYGRP4G8mV0DwZPA4uBAbAgZE9gbobWRPAX7AYWRP8mwmV0DvtsZF9Q1FbWRPUdzmV0D9bsZF9Q/ObWQPEH4HYWQPEX4HYWRPMWwzT0DvRCJzT0DvxGJwYWRPsN7mV0DrjuZB9w7fbWQPwe3mF0Dv/98E9wbsRCImV0DbzuZF9w6obWQP8+5mF0DoXuZB9w7njrEAIBAmR0DuhuZF9ActDgZF9wbCbWRP82ymV0DVXsZF9Q1NbWRP0vxmV0D97sZB9QcgfgZB9QchfgZF9wYBbWQP8+1mF0DsDtZB9w7XbWQP8+7mF0DojuZB9w7vjbCAkAAmR0DuhuZF9ActDgZF9wbCbWRP82ymV0DVXsZF9Q1NbWRP0vxmV0D97sZB9QcgfgZB9QchfgZF9wYBbWQP8+zmF0DsjsZB9w7PbWQP8+9mF0DoDvZB9w73nOlBAAAmV0DvbvZE9wbEbGRP82ymV0DgZsZF9AYObWRPkfwmV0DvhsZF9Q/AbWRP0fwmR0DvxtZE9wbLbWRPgm3mV0Do5sZF9Q+ZbWRP82ymV0D9vtZF9Q/ZbWRPM2wzT0DvRFJQMPRP8GJkYWRPstwmV0DfDOuEQABEYGRP4G6mV0Dw1OA4OwADMgZE9gbwbWRPAn9AYWRP8GxmV0DvxsZF9A7FbWRPwuzmV0DvBtZF9AYAbWRPgm0mF0DxB+CmF0DxJ+CmV0DjJsZF9wbRbWRPAWymV0DoJtZB9QchvgZB9QcivgZF9wYKbWRP8G0mV0DvhNuBAQAAYGRP4G8mV0DwZPAmV0DgJtZF9AabbWQPEn4IYWQPE34IYWRP0v1mV0D97tZB9QciHgZB9QcjHgZF9wYTbWQP8+1mF0DsLtZB9w7XbWQP8+7mF0DoruZB9w7vPPRP8GJkMPRP8GbkAjZF9w2sbWRPse6mF0Dv/tZB9A7dbWQP8+3zT0DvxGJgYWRPsN7mV0DrjuZB9w7nbWQPge5mF0DvfuZPAWwm9AYTb2DgVuZPA29mR0DvBsZE9wbMb2DhJsZE9QaCb2DhZuZE9QaOb2DvhsZB9wbQbWQP8G2m9gYEb2DqxsZB9gYRbWQPoW2m9wbib2DvNvZP8W0m9wbIb2DvptZP8G7m9wb+b2DthsZP0m2m9Qbsb2Dt5PSJGPSLSEJQh0g4DwDESUAAAQSDqPAPQYvAAAAmh0D+BMSBjOCJGU/IFM6gYWiBFASBEtZI9gfIjUwojQiB1PSBjOImlYQBgUARbGSP4H0IFM6IkYQ9jUwoDiZJGUAIFQ0mh0D+hNSBjOCJGU/IFM6gYWiBFASBEtZI9gfgjUwojQiB1PSBjOImlYQBgUARbGSP4H6IFM6IkYQ9jUwoDiZJGUAIFQ0mh0D+BPSBjOCJGU/IFM6gYWiBFASBEtZI9gf4jUwojQiB1PSBjOImlYQBgUARne/AAAAmh0D+BMSBjOEJGk/IFQ0mh0D+hMSBjOEJGk/IFQ0mh0D+BNSBjOEJGk/IFQ0mh0D+hNSBjOEJGk/IFQ0mh0D+BOSBjOEJGk/IFQ0mh0D+hOSBjOEJGk/IFQ0mh0D+BPSBjOEJGk/IFQ0mh0D+hPSBjOEJGk/IFQ0pDIAAAgZI9gfAjUwojhZJG0/IFQ0mh0D+hMSBjOGmlYQ/jUARbGSP4H0IFM6YYWiB9PSBEtZI9gfYjUwojhZJG0/IFQ0mh0D+BOSBjOGmlYQ/jUARbGSP4H6IFM6YYWiB9PSBEtZI9gfwjUwojhZJG0/IFQ0mh0D+hPSBjOGmlYQ/jUARj0iERCSINI6BgUiERCS09ASJCNSBD+AIFgxprr9//PSLSEJAh0gEj2w
 pK A52 ^ !pK0 VhUiljmVaplWINI74gUidBPTJWH6MlYfgzUilhNTJ2G0IlYTIzUiNBcZItIBlAgAAAQZIdMBlgMAAAAAAAAApPTAAAgZu8wHECAAAAAAmBJSL2EyM9gtUEASD+fAPQY9AAAAIN4/G8AhrDAAAg0g/LwDEeNAAAASD+/APQYqAAAAIN4/F8AhHCAAAg0g/TwDFaNAAAAS5AffEEz2rvASJOMSpMPSPYLHa00D2SDAIlD89VQRx8/6LkUiHnUK3/0D2yDOO1IJz0UK83UilnUKdjXBMlY6rbATJmOS3ndTJWeTpUPeF0UipvuBNlY6Jdf2NlC/5NQS3zNT5k8fFwUOh73CNlT4+NQTJ6PTJOfSBo96ZhUOwzHVIlYwIlS8I9gtMoASRneSBo86BhUOw3HBxk86LgUiBjUKxj0D2ygCN9gtMAATBkMSRneSBo86dk0D2yAAJFgyrPBS5APfOgUiBjUKxj0D2ygCJFgyJ9gvKDEiMIASDCcAMtYXAzUOY/AjM7///j7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgz0ilhNTL2G0IlI7dNM
 qK U101 ^dJ7JhJWBSJkKLJpKiJ3J !qK0 #DA @gA #ZA BdFSByOsAAAAIl40Nloxlx0i8UCACAAAlh0iEUCCCAAAlh0iUUCECAAAlx0icUCGCAAAMlYXYXGSHTQJIDAAAAAAAAASJ2F0MlYRIzUi9BMTNO0+BZPwH8Qh6UAAAw0iDtfSBCO+AAAAJFI+4DAAA8QhiUAAA0UjHtfQ2D8BPUI/EAAANt4R7nUggjPAAAQSBiP+AAAAPUI5EAAANl48JN44HwUidhbSDuvA0JSSDufBPUIOFAAANtoR7nUggjPAAAQSBiP+AAAAPUIIFAAAJlI+JlA8BZPwH8Qh7TAAAkUiAnUCQ3UCInUCIHk9AfwDFCNBAAQSJufSBv/AMlYXwmUiznUw7PATJ2FqJl4yJF8+DwUidBaTJucSBv/AMlYXYmUiDnUw7PATJ2FkJl40JF8+DwUidhITLu1AMlYXAm0iHNATL2FuJN4+CQnBJtoTDsOBJtoTGUGTLyRJAFAAAwUidi3///PTL2FqJN4+BQnIJN4+CQHHJN4+DQnFJN4+EQHEJN4+GQnCJN4+IQHBxI96FobAAAAAMtYXwi0xFC3///PAAAAAJN4+CwnHJN4+E4XDIdchw9///DAAAAw6Lg0xFC3///fAAAAAJN4+G8whbPAAAgUhS/AhSPAAAgUiFC2///PSLWEoMtYXAyUOYj0iFC2////DHO7AAAATJqNTL2FoMli2MtYXImUOT/whcOAAAw0idhZS5s8DH+4AAAATpkNTL2FiJlzyPc4fDAAAMtYXQmUOD/whyNAAAw0idC3///fTFuNdUw0idBJTpgNTL2FiJlzwPcoUDAAAMtYXI2Uhb/Ah0LAAAw0idi3///fSDuvA1FBSLWEiIFM6FgUj4FA6 @SJ MtYnw9///3UhbTnYIlYhg9///j0iFBNTL2FwMlD215ESLWEkMtYXgyUOYj0iFC2////cTwUiYz0idBJTpgNTL2FiMlD2ytCSJWIY////ItYRgy0idBJT5g9dTwUiYz0idBKTpgNTL2FiMlD2yRQMAveB4GAAAAATL2FuJN4+FUnQIlYhg9///j0iFBNTL2FyMlD2ItYhg9///X3JItYRYy0idBKT5gNSLWIY////zNBTJmNTL2FmMlS2MtYXIyUOZLHBxk86FkbAAAAAMtYXY3UhbT3GMtYn49///n0g7LAdOgUhAXXCIVYyPQ4iCAAAIl43ItYdAi0iVi3///P6 @3J Il4wI14QLgUiNC2///PSL2EoIFQwIlYTYzUiwz0idhbSDuvA0dQuLAAAAseB56AAAAASBgMSJ2IY////ItYTYiUABjUiNhcSNe0CItYTQiUABjUiNhLTL2FsNV4209FSLWEqIFM4EkUCDzUidBJ6 @LJ oyQdHEDwpjPAAAAqEU3B4GAAAAw6FgrAAAAAIFM4Ig0i9BJSJcMSLWH2ItYVIj0iNhLTLWEioD @kK IVIwP84vAAAAxAc64CAAAgUiFC2///PSLWE2MtYXIzUOY/AhcCAAAwUOzXnLItYRgy0idhITBgNTL2FmMlD22pBTJiNTL2FiMFA2MtYXgyUOYb3BxAc6tBAAAg0i9hNSLWHyItYVIiUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0iFh46Eg0iFhITL2FiMlD29NTZIlIBlAgAAAQZIdMBlgMAAAQAAAAAItYfwi0i1hKSLWF2ItYTIz0iFhLTL2EioD @pK #jC #jC Ml4/ItYXwz0i1hOTL2H4IlI7dlO @dJ #kC @dJ #wB @WB #wB @WB #wB @hJ #wB @7J #mC @iJ INI+B8Ah01///neW9///
@@ -133722,8 +133746,8 @@ zK A16 ^yK !zK0 VhUilrGAIFI7ILAAAgUi9BPSJWH6M1Ynw0///zUidBOSHXE2AAAAAkeQDAAAP8BA
 0K A47 ^xK1KWBNCSJmKLJzKiJ4J !0K0 #DA @gA #WA INI74gUi7nUiOzUiNBOSJ2H2Il4zI14Q7j6BPU49BAAAIt4Q7jUJ4DAAAgUP4CAAA8QhhHAAAgUjBtPqH8QhEHAAAg0iBtPSlgPAAAAS9gIAAAwDF6aAAAASJCNTJAMSJAPqH8QhkHAAAkUiznUw7PATJ2F0Jl40JF8+DwUidhcTJOcSBv/AMlYXAj0iTNASJWFuItYSDUGTLyRJAFAAAwUidBLSLWE0Jl40MlD2PcYiBAAAMlI2MtYXQzUKYj0g4LwDMWXAAAATL2FyJN4+C8AjnFAAAgUiQz0idBNTpgNSDiuABt7BAAAAxIdS3PPTL2FyJlzwPcYQBAAAMtYXAnUOL/wh0EAAAwUKZj0g5D0DMeSAAAATL2FsJN4+CUnC/iAAAAA6 @SJ MtYXg3UhbTnDMtYXwm0g7LwDF6RAAAASJ+NSLWHuItYVwiO @4J Il4wItYTQzUjct4CMlYXgj0iNBcTNylzLwUidBN6 @LJ oyAdvgKB1dQuBAAAAseB5KAAAAASL2H4ItYdIj0iVBN6 @mK IVIw/JQMAjUhATnArTUMAveKm5yDfQIAAAAAAAJSL2E0ItIDBjUg5HAAAAIfmhUg5/////3fdh0gAHASDiPQ8xNSL2H4ItYdIj0iVBN6 @zK #eC #hC @1K Il43ItYXwz0i1hOSJyeXpD @xK #hC @WB #hC @WB #hC @WB ItYfYj0gvXA6 @iJ INI+B8Ahe7///nux+///
 2K U4 ^ !2K0 IlI8IFM4CA0iMILSF+fepgUi6j09ajUACjUwqPASP8a0IFs6YgUiQj09YXGSHTQJgDAAAAAAAAwwIFwxIF87Dg0DvmPSJiPSBjOGlh0xEUC4AAAAAAAAAMM
 3K U10 ^ !3K0 IlI+IFM6DgUi5j0ghfASJqPSBr+AIN45HgUA6j0g6fgfV5rDAAAAIli1I1ofBg0gGLASP8q/IF97+CEAAAASp4v9CHAdYg0gqfASpANSBAfZIdMBlAOAAAAAAAAADj0gqfASpENSNSgDlh0xEUC4AAAAAAAAAMMSNKXAI9wryjU0ubvwBQXEIFA8lh0xEUC4AAAAAAAAAMMSNSgDlh0xEUC4AAAAAAAAAMM
-4K A17 ^2K3K5K &15:0F !4K0 .A .L6K .N72057594037927936 .N24019200884342784 .N14411522247753728 .N10293945689615019 .N8006403157393408 .N6550692711471514 .N5542895815054678 .N4803843612363045 .N4238686045601792 .N3792507662907620 .N3431318093089997 .N3132942419993321 .N2882305308404395 .N2668802484066462 .N2484745955517587 .N2324440596121737 .N2183565668777984 .N2058792573831048 .N1947505676196978 .N1847634801638562 .N1757504912909927 .N1675758800345186 .N1601284067414389 .N1533144411246771 .N1470566737728854 .N1412898211831481 .N1359580487806031 .N1310141119249826 .N1264172084269642 .N1221316900579823 .N1181274920469573 .N1143775560999177 .N1108582598967296 .N1075489875943673 .N1044317003301828 .N1014896477317179 .N987090859036217 .N960771299440032 .N935813244477009 .N912122204866613 .N889603691328308 .N868167509548857 .N847740645084209 .N828250083490316 .N809639990192315 .N791845940680750 .N774816395348058 .N758504109553970 .N742861838658219 .N727855222922429 .N713445607640925 .N699590043140739 .N686267054585384 .N673437987269188 .N661081366355665 .N649171422041033 .N637678089554213 .N626588483993313 .N615881130521848 .N605530259336036 .N595518690566691 .N585837834279215 .N576461920669829 .N567386654771233 .N558586266779648 .N550060756695072 .N541788649681021 .N533761355802900 .N525970285126114 .N518402552748775 .N511049568736286 .N503902743154054 .N496949191100189 .N490188912574689 .N483609022675664 .N477205226435817 .N470968933920553 .N464891555195279 .N458968795292699 .N453196359245513 .N447565657119130 .N442072393946252 .N436716569726877 .N431485299559116 .N426378583442969 .N421392126411138 .N416521633496326 .N411758514763941 .N407107065181278 .N402558694813743 .N398109108694039 .N393758306822167 .N389501994230829 .N385335875952729 .N381259951987865 .N377265632401646 .N373357212161366 .N369530396299729 .N365776594882143 .N362100102875902 .N358496625313711 .N354966162195568 .N351504418554178 .N348107099422243 .N344774204799764 .N341505734686740 .N338301689083170 .N335153478054463 .N332065396567913 .N329033149656224 .N326056737319397 .N323131864590134 .N320258531468435 .N317436737954300 .N314662189080433 .N311939179814129 .N309263415188092 .N306630600235026 .N304040734954930 .N301498114315101 .N298998443348242 .N296537427087056 .N294115065531544 .N291731358681705 .N289390601504835 .N287084204066341 .N284816461333521 .N282583078339077 VhUilrGAIFI74KAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0M1YnA1///zUidhcMAneeCAAAm5yDfQIAAAAAA8wHAg0i9hNSP8K+MtYXgzUAfz0D2eQSBiOgAAAAM9gtPFQSBmOgAAAAM9gtXJQSBqOgAAAAI9gt3NASB6OgAAAAI9gtPRATNmFgMlYXAj0D2eVBIFo6ACAAAg0D2+kBIFY6ACAAAg0D2+3BIF47ACAAA0UjcgDTJ2FuNl4wJly+MlYXwmUj8kQTJucSpsMTJ2FqJ1IDS0UiTnUKTzUidBKSLWFwIFg8IlYhw9///jUiwz0idBMTpgNSJWEwItYhw9///z0iFhbSBANTL2FuJly0MlYX4yUjM8QSJufSpsMTJ2FmMlY2MtYX4yUAZzUaZHVEAAATJ2FkMtYVAz0idBbTBoNSL2EoMtYXoyUAZj0i9BMTB8NSLWHoMtYXwyUAejUjUcDSpJdolAAANlm0zM+//jUaJ3fr//PSp9/OB///IFw1Ilm9EO///zUjcYBTJ2FiIlowIFs4GsUj0gASBbuAMtYXInUi0MBSNKHINlCyJFM4Cw0idhcTJSwMI1ocQw0iFhbTpBsfYAAAMtYXQ+UjEiBAEAAAJFM+Lw0idhcTJSwMI1ocww0iFhZTpB83E///MtYXQ+UjEiBAEAAAJFM+Lw0idhcTJSwMI1oc4w0iFBcTpBsjJAAAN1ID68UjEiAAEAAAJFM+Lw0idhcTJSwMI1ocow0iFBaTpB8sBBAAMtYTImUAJ/UjEiAAEAAAJFM+Lw0idhcTJSwMI1ocYw0iFhaTpBMViBAAIFQ+N1IhIAABAAQSBj/CMtYXI3UiEMDSDKMCItYTwiUaJvAMAAATL2FiNFg2K1IjRAABAAASBn/CMtYXInUiMMBSDCcAINI+I8AjK2///j0iFhOSBD+AMtYXwnUADzUidhOSHXE4AAAAAkO7CAAAm5yDfQIAAAAAAg0iNBOSBH+AMtYXIn0iUsASNGHQMtYXIn0i0MDSNmLgAAAAMtYXIn0i8sDSJWIc////MlI2MtInIAMAAAATJ2F2ItYRIz0iciAABAAAMlYXAzUjRCUAAAATL2FyPtIFTwUjBCYAAAATL2FyPtIBDwUjJCcAAAATL2FyPtIDLoUjEoQSJOdTpsMTJ2FuO1IDGkUiz3UKDzUidBrTNSwFJl4+Nly0MlYXoy0iVhNTL2FwNFg2IlYhw9///j0iFhNTpgNSJWE2ItYhw9///rUj0ARSJOcTpMNTJ2FwP1IFB0UiL3UKDzUidBaTJiNTL2FwNFA2NlG2RFBAAwUidhJTLWE2MtYX42UAYz0iNhKTL2FsNFQ2ItYfYzUAfj0iVhKTL2FuMFg2I1IBXgUaAHaJAAQTpB8Mj///NlWy936//jUa/vTw//PSBcMSpJNhz///IFgwK1IRWIASBjvAMli1M1oXCkUw7LATJ2FkMtYVA3UaS7HGAAATL2FmP1InaAAQAAQSBv/DMlYXAj0i1BKSpZ/3E///MtYXY6Ujc6BAABAAJF8+PwUidBKSLWH2Ilm9OmAAA0UjUgjTNypFAAEAAkUw7/ATJ2F2MtYVo2UaSPbQAAQSNSTEN1IlyAAQAAQSBr/DItYdwiUa2TlYAAQSBkvSNSrDAAEAAgUw+/ASL2HuIl2/LADAAkUAQrUj8eAAABAAIF8/Pw0idhcSJSwCI1YQAx0idhcSJyzAI1YgACAAAgUiFC3///PSJ2IU////IlYwItYRIjUAIj0iNC1///PTL2FwMlIGI1YgADAAAw0idhcSJSzAI1YgAEAAAgUiFC3///PSJGMSLWEyIFAyItYjQ9///z0idBJTJiBSNGIQBAAAMtYXI3UiUMASNGIgBAAAIlYhw9///jUiBj0iFhMSBgMSL2IU////MtYXgyUiYgUgBDcAAAASLWEyIFAyMtYXYzUiYg0iFBOSDCcAIlYRgz0idBeSDuPCPwIE9///I1YB @6K IlYRgj0xFhNAAAAAIdcRADAAAAQRxsdSDuPQP04jAAAAIlYhg9///zUiYjUwgPATL2FyJtIPDg0iFBNTL2FwKtINYj0iVBO6 @2K IlYR4i0i9BM6 @3K ItYToz0idhLTJyRwNV420lATL2F2MlD2/RASLWE2ItYTAj0gBHASJWE2IlYTAnUiLn0g7DEfRuuHItYTwjUiBg7BAAAAlh0xEUC4AAAAAAAAAgUis31wItYRYvO3
-7K A61 ^1KdJWBNCSJnKLJ4KiJjK5K &60:0F !7K0 .A .L8K .N72057594037927936 .N24019200884342784 .N14411522247753728 .N10293945689615019 .N8006403157393408 .N6550692711471514 .N5542895815054678 .N4803843612363045 .N4238686045601792 .N3792507662907620 .N3431318093089997 .N3132942419993321 .N2882305308404395 .N2668802484066462 .N2484745955517587 .N2324440596121737 .N2183565668777984 .N2058792573831048 .N1947505676196978 .N1847634801638562 .N1757504912909927 .N1675758800345186 .N1601284067414389 .N1533144411246771 .N1470566737728854 .N1412898211831481 .N1359580487806031 .N1310141119249826 .N1264172084269642 .N1221316900579823 .N1181274920469573 .N1143775560999177 .N1108582598967296 .N1075489875943673 .N1044317003301828 .N1014896477317179 .N987090859036217 .N960771299440032 .N935813244477009 .N912122204866613 .N889603691328308 .N868167509548857 .N847740645084209 .N828250083490316 .N809639990192315 .N791845940680750 .N774816395348058 .N758504109553970 .N742861838658219 .N727855222922429 .N713445607640925 .N699590043140739 .N686267054585384 .N673437987269188 .N661081366355665 .N649171422041033 .N637678089554213 .N626588483993313 .N615881130521848 .N605530259336036 .N595518690566691 .N585837834279215 .N576461920669829 .N567386654771233 .N558586266779648 .N550060756695072 .N541788649681021 .N533761355802900 .N525970285126114 .N518402552748775 .N511049568736286 .N503902743154054 .N496949191100189 .N490188912574689 .N483609022675664 .N477205226435817 .N470968933920553 .N464891555195279 .N458968795292699 .N453196359245513 .N447565657119130 .N442072393946252 .N436716569726877 .N431485299559116 .N426378583442969 .N421392126411138 .N416521633496326 .N411758514763941 .N407107065181278 .N402558694813743 .N398109108694039 .N393758306822167 .N389501994230829 .N385335875952729 .N381259951987865 .N377265632401646 .N373357212161366 .N369530396299729 .N365776594882143 .N362100102875902 .N358496625313711 .N354966162195568 .N351504418554178 .N348107099422243 .N344774204799764 .N341505734686740 .N338301689083170 .N335153478054463 .N332065396567913 .N329033149656224 .N326056737319397 .N323131864590134 .N320258531468435 .N317436737954300 .N314662189080433 .N311939179814129 .N309263415188092 .N306630600235026 .N304040734954930 .N301498114315101 .N298998443348242 .N296537427087056 .N294115065531544 .N291731358681705 .N289390601504835 .N287084204066341 .N284816461333521 .N282583078339077 #DA @gA #ZA BdFSByOkAAAAIl4+Jlo1Nl4zlh0iEUCACAAAlx0icUCCCAAAMlYXYXGSHTQJIDAAAAAAAAASJ2H0Il41MlYTIjUjTtv9CfwDF6xAAAASLO1+IFo44DAAAgUg6jIAAAwDFawAAAASNe1+2L8BPUI5CAAAIt4V7jUgijPAAAASBqP+AAAAPUIzCAAAJ1YU7bvwH8QhnKAAAk0iRtPSBKO+AAAAIFo+ICAAA8QhPKAAAwUiCjUCCjUCKjUCybvwH8QhpLAAAkUiznUw7PATJ2FwJl4yJF8+DwUidhbTJOcSBv/AMlYXwmUiDnUw7PATJ2FqIt4UDgUiVBKSLe0AJtYSDUGTLyRJAFAAAwUidhZSJOdSDufAPwofCAAAMtYXAn0g7HwDMCnAAAASJWEgMlI2Jl40MlD2ItYRA+whZJAAAwUiaz0idBMTpoNSDqPQPwYRCAAAMtYX4mUOD/wh4IAAAgUiCzUKaj0g6jwDMiiAAAATL2FsJN4+I8AjaIAAAw0idhLTpgNSDiOCBt7BAAAAxIdS3PPTL2FsJlzwPc49BAAAMtYXomUOL/whqHAAAwUKZj0g5D0DM2dAAAATL2FmJN4+CUnC/iAAAAA6 @SJ ItYRIj0gAvASL2EqI1IBIHTyrHiZQi0iUgMSDqfAPwIkBAAAIFo+/DAAA8wjDGAAAg0gBHASDmPQ8tNSJWEgItYRQz0idhMT5gddKx0idhaTFuNdFxUiYz0idBMT5gNSLWEgzBBTJiNTL2FqMlC2INI+AJXJIlYRAi0iFBMTL2FqMlD23BBTJiNTL2FwMlC2INI+AJHBxA86FgbAAAAAMtYXY3UhbT3EMtYXYm0g7LAdJgUhA/Ah4EAAAgUifj0i1BKSLWFmoD @jK Il4wM14WLwUidhdSNa0CIlYTAi0iNhLSBEMSJ2EuItYTo2Ujc98CMlYXoiUjFA @8K IlYRgiO @LJ oyAdrg0i9hNSLWHwItYV4i0iNBLTLWEqMtYTgiO @nK IVIw/JQMAjUhATnArnBSL2H2ItYdAj0iVhLSL2EsMtYRoiO @4K #jC #8C @1K #wB @dJ #kC @1K #wB @WB #wB @WB #wB @WB #mC @iJ INI+B8AhE7///nOr+///
+4K A17 ^2K3K5K &15:0F !4K0 .A .L6K .N72057594037927936 .N24019200884342784 .N14411522247753728 .N10293945689615019 .N8006403157393408 .N6550692711471514 .N5542895815054678 .N4803843612363045 .N4238686045601792 .N3792507662907620 .N3431318093089997 .N3132942419993321 .N2882305308404395 .N2668802484066462 .N2484745955517587 .N2324440596121737 .N2183565668777984 .N2058792573831048 .N1947505676196978 .N1847634801638562 .N1757504912909927 .N1675758800345186 .N1601284067414389 .N1533144411246771 .N1470566737728854 .N1412898211831481 .N1359580487806031 .N1310141119249826 .N1264172084269642 .N1221316900579823 .N1181274920469573 .N1143775560999177 .N1108582598967296 .N1075489875943673 .N1044317003301828 .N1014896477317179 .N987090859036217 .N960771299440032 .N935813244477009 .N912122204866613 .N889603691328308 .N868167509548857 .N847740645084209 .N828250083490316 .N809639990192315 .N791845940680750 .N774816395348058 .N758504109553970 .N742861838658219 .N727855222922429 .N713445607640925 .N699590043140739 .N686267054585384 .N673437987269188 .N661081366355665 .N649171422041033 .N637678089554213 .N626588483993313 .N615881130521848 .N605530259336036 .N595518690566691 .N585837834279215 .N576461920669829 .N567386654771233 .N558586266779648 .N550060756695072 .N541788649681021 .N533761355802900 .N525970285126114 .N518402552748775 .N511049568736286 .N503902743154054 .N496949191100189 .N490188912574689 .N483609022675664 .N477205226435817 .N470968933920553 .N464891555195279 .N458968795292699 .N453196359245513 .N447565657119130 .N442072393946252 .N436716569726877 .N431485299559116 .N426378583442969 .N421392126411138 .N416521633496326 .N411758514763941 .N407107065181278 .N402558694813743 .N398109108694039 .N393758306822167 .N389501994230829 .N385335875952729 .N381259951987865 .N377265632401646 .N373357212161366 .N369530396299729 .N365776594882143 .N362100102875902 .N358496625313711 .N354966162195568 .N351504418554178 .N348107099422243 .N344774204799764 .N341505734686740 .N338301689083170 .N335153478054463 .N332065396567913 .N329033149656224 .N326056737319397 .N323131864590134 .N320258531468435 .N317436737954300 .N314662189080433 .N311939179814129 .N309263415188092 .N306630600235026 .N304040734954930 .N301498114315101 .N298998443348242 .N296537427087056 .N294115065531544 .N291731358681705 .N289390601504835 .N287084204066341 .N284816461333521 .N282583078339077 .N2025229010338119936 .N3034610380157944834 .N3110050110685054979 .N3831481496998382345 .N3905796422902420234 .N4338993039295976980 .N4412182048130015765 .N4557143890258306083 VhUilrGAIFI74KAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0M1YnA1///zUidhcMAneeCAAAm5yDfQIAAAAAA8wHAg0i9hNSP8K+MtYXgzUAfz0D2eQSBiOgAAAAM9gtPFQSBmOgAAAAM9gtXJQSBqOgAAAAI9gt3NASB6OgAAAAI9gtPRATNmFgMlYXAj0D2eVBIFo6ACAAAg0D2+kBIFY6ACAAAg0D2+3BIF47ACAAA0UjcgDTJ2FuNl4wJly+MlYXwmUj8kQTJucSpsMTJ2FqJ1IDS0UiTnUKTzUidBKSLWFwIFg8IlYhw9///jUiwz0idBMTpgNSJWEwItYhw9///z0iFhbSBANTL2FuJly0MlYX4yUjM8QSJufSpsMTJ2FmMlY2MtYX4yUAZzUaZHVEAAATJ2FkMtYVAz0idBbTBoNSL2EoMtYXoyUAZj0i9BMTB8NSLWHoMtYXwyUAejUjUcDSpJdolAAANlm0zM+//jUaJ3fr//PSp9/OB///IFw1Ilm9EO///zUjcYBTJ2FiIlowIFs4GsUj0gASBbuAMtYXInUi0MBSNKHINlCyJFM4Cw0idhcTJSwMI1ocQw0iFhbTpBsfYAAAMtYXQ+UjEiBAEAAAJFM+Lw0idhcTJSwMI1ocww0iFhZTpB83E///MtYXQ+UjEiBAEAAAJFM+Lw0idhcTJSwMI1oc4w0iFBcTpBsjJAAAN1ID68UjEiAAEAAAJFM+Lw0idhcTJSwMI1ocow0iFBaTpB8sBBAAMtYTImUAJ/UjEiAAEAAAJFM+Lw0idhcTJSwMI1ocYw0iFhaTpBMViBAAIFQ+N1IhIAABAAQSBj/CMtYXI3UiEMDSDKMCItYTwiUaJvAMAAATL2FiNFg2K1IjRAABAAASBn/CMtYXInUiMMBSDCcAINI+I8AjK2///j0iFhOSBD+AMtYXwnUADzUidhOSHXE4AAAAAkO7CAAAm5yDfQIAAAAAAg0iNBOSBH+AMtYXIn0iUsASNGHQMtYXIn0i0MDSNmLgAAAAMtYXIn0i8sDSJWIc////MlI2MtInIAMAAAATJ2F2ItYRIz0iciAABAAAMlYXAzUjRCUAAAATL2FyPtIFTwUjBCYAAAATL2FyPtIBDwUjJCcAAAATL2FyPtIDLoUjEoQSJOdTpsMTJ2FuO1IDGkUiz3UKDzUidBrTNSwFJl4+Nly0MlYXoy0iVhNTL2FwNFg2IlYhw9///j0iFhNTpgNSJWE2ItYhw9///rUj0ARSJOcTpMNTJ2FwP1IFB0UiL3UKDzUidBaTJiNTL2FwNFA2NlG2RFBAAwUidhJTLWE2MtYX42UAYz0iNhKTL2FsNFQ2ItYfYzUAfj0iVhKTL2FuMFg2I1IBXgUaAHaJAAQTpB8Mj///NlWy936//jUa/vTw//PSBcMSpJNhz///IFgwK1IRWIASBjvAMli1M1oXCkUw7LATJ2FkMtYVA3UaS7HGAAATL2FmP1InaAAQAAQSBv/DMlYXAj0i1BKSpZ/3E///MtYXY6Ujc6BAABAAJF8+PwUidBKSLWH2Ilm9OmAAA0UjUgjTNypFAAEAAkUw7/ATJ2F2MtYVo2UaSPbQAAQSNSTEN1IlyAAQAAQSBr/DItYdwiUa2TlYAAQSBkvSNSrDAAEAAgUw+/ASL2HuIl2/LADAAkUAQrUj8eAAABAAIF8/Pw0idhcSJSwCI1YQAx0idhcSJyzAI1YgACAAAgUiFC3///PSJ2IU////IlYwItYRIjUAIj0iNC1///PTL2FwMlIGI1YgADAAAw0idhcSJSzAI1YgAEAAAgUiFC3///PSJGMSLWEyIFAyItYjQ9///z0idBJTJiBSNGIQBAAAMtYXI3UiUMASNGIgBAAAIlYhw9///jUiBj0iFhMSBgMSL2IU////MtYXgyUiYgUgBDcAAAASLWEyIFAyMtYXYzUiYg0iFBOSDCcAIlYRgz0idBeSDuPCPwIE9///I1YB @6K IlYRgj0xFhNAAAAAIdcRADAAAAQRxsdSDuPQP04jAAAAIlYhg9///zUiYjUwgPATL2FyJtIPDg0iFBNTL2FwKtINYj0iVBO6 @2K IlYR4i0i9BM6 @3K ItYToz0idhLTJyRwNV420lATL2F2MlD2/RASLWE2ItYTAj0gBHASJWE2IlYTAnUiLn0g7DEfRuuHItYTwjUiBg7BAAAAlh0xEUC4AAAAAAAAAgUis31wItYRYvO3
+7K A60 ^1KdJWBNCSJnKLJ4KiJjK5K &59:0F !7K0 .A .L8K .N72057594037927936 .N24019200884342784 .N14411522247753728 .N10293945689615019 .N8006403157393408 .N6550692711471514 .N5542895815054678 .N4803843612363045 .N4238686045601792 .N3792507662907620 .N3431318093089997 .N3132942419993321 .N2882305308404395 .N2668802484066462 .N2484745955517587 .N2324440596121737 .N2183565668777984 .N2058792573831048 .N1947505676196978 .N1847634801638562 .N1757504912909927 .N1675758800345186 .N1601284067414389 .N1533144411246771 .N1470566737728854 .N1412898211831481 .N1359580487806031 .N1310141119249826 .N1264172084269642 .N1221316900579823 .N1181274920469573 .N1143775560999177 .N1108582598967296 .N1075489875943673 .N1044317003301828 .N1014896477317179 .N987090859036217 .N960771299440032 .N935813244477009 .N912122204866613 .N889603691328308 .N868167509548857 .N847740645084209 .N828250083490316 .N809639990192315 .N791845940680750 .N774816395348058 .N758504109553970 .N742861838658219 .N727855222922429 .N713445607640925 .N699590043140739 .N686267054585384 .N673437987269188 .N661081366355665 .N649171422041033 .N637678089554213 .N626588483993313 .N615881130521848 .N605530259336036 .N595518690566691 .N585837834279215 .N576461920669829 .N567386654771233 .N558586266779648 .N550060756695072 .N541788649681021 .N533761355802900 .N525970285126114 .N518402552748775 .N511049568736286 .N503902743154054 .N496949191100189 .N490188912574689 .N483609022675664 .N477205226435817 .N470968933920553 .N464891555195279 .N458968795292699 .N453196359245513 .N447565657119130 .N442072393946252 .N436716569726877 .N431485299559116 .N426378583442969 .N421392126411138 .N416521633496326 .N411758514763941 .N407107065181278 .N402558694813743 .N398109108694039 .N393758306822167 .N389501994230829 .N385335875952729 .N381259951987865 .N377265632401646 .N373357212161366 .N369530396299729 .N365776594882143 .N362100102875902 .N358496625313711 .N354966162195568 .N351504418554178 .N348107099422243 .N344774204799764 .N341505734686740 .N338301689083170 .N335153478054463 .N332065396567913 .N329033149656224 .N326056737319397 .N323131864590134 .N320258531468435 .N317436737954300 .N314662189080433 .N311939179814129 .N309263415188092 .N306630600235026 .N304040734954930 .N301498114315101 .N298998443348242 .N296537427087056 .N294115065531544 .N291731358681705 .N289390601504835 .N287084204066341 .N284816461333521 .N282583078339077 .N2025229010338119936 .N3034610380157944834 .N3110050110685054979 .N3831481496998382345 .N3905796422902420234 .N4338993039295976980 .N4412182048130015765 .N4557143890258306083 #DA @gA #ZA BdFSByOkAAAAIl4+Jlo1Nl4zlh0iEUCACAAAlx0icUCCCAAAMlYXYXGSHTQJIDAAAAAAAAASJ2H0Il41MlYTIjUjTtv9CfwDFi4AAAASLO1+IFo44DAAAgUg6jIAAAwDFC3AAAASNe1+2L8BPUoTDAAAIt4V7jUgijPAAAASBqP+AAAAPUoNDAAAJ1YU7bvwH8QhRMAAAk0iRtPSBKO+AAAAIFo+ICAAA8Qh5LAAAwUiCjUCCjUCKjUCybvwH8QhTNAAAkUiznUw7PATJ2FwJl4yJF8+DwUidhbTJOcSBv/AMlYXwmUiDnUw7PATJ2FqIt4UDgUiVBKSLe0AJtYSDUGTLyRJAFAAAwUidhZSJOdSDufAPwI6CAAAMtYXAn0g7HwDMqtAAAASJWEgMlI2Jl40MlD2ItYRA+whDLAAAwUiaz0idBMTpoNSDqPQPw4rCAAAMtYX4mUOD/whiKAAAgUiCzUKaj0g6jwDMKpAAAATL2FsJN4+I8AjEKAAAw0idhLTpgNSDiOCBt7BAAAAxIdS3PPTL2FsJlzwPcYYCAAAMtYXomUOL/whUJAAAwUKZj0g5D0DMekAAAATL2FmJN4+CUnC/iAAAAA6 @SJ ItYRIj0gAvASL2EqI1IBIHTyxId66BAAAYmLP8BhAAAAAAwDfAASLSDEItIfQgATLSEEQw0iMBBGM1oV/nUiz77/AAAAMli3Jlg8I14d/nUi7/7/AAAAMly3Ilg/J1Ie/3UiDHEu/DAAA0UKYzUCH3UjB9fTJucQ5+PAAAQTpkdTJgcSJIPTJccSJoPTJENSDKMIIFo+AIAAAwniIVYyPgYeBAAAIlYRAi0iFBNTL2FyMlD21pETL2FqNV420VETJiNTL2FwMlD2ItYRAOHEMlI2MtYXoyUKYj0g4DkclgUiFBISLWEwMtYXoyUOYfHEMlI2MtYXAzUKYj0g4DkcEEDwrXAuBAAAAw0idhdTFuNdTw0idhZSDuvA0lASFC8DEiTAAAASJ+NSLWHoItYVYiO @jK Il4wM14WLwUidhdSNa0CIlYTAi0iNhLSBEMSJ2EuItYTo2Ujc98CMlYXoiUjFA @8K IlYRgiO @LJ oyAdrg0i9hNSLWHwItYV4i0iNBLTLWEqMtYTgiO @nK IVIw/JQMAjUhATnArnBSL2H2ItYdAj0iVhLSL2EsMtYRoiO @4K #jC #8C @1K #wB @dJ #kC @1K #wB @WB #wB @WB #wB @WB #mC @iJ INI+B8AhE7///nOr+///
 9K U6 ^ !9K0 IlI+IN4/Ay3JIN4//9nDlh0xEUC4AAAAAAAAAMMu/BAAAUGSHTQJgDAAAAAAAAwwIdMwA+///XGSHTQJgDAAAAAAAAww
 +K U5 ^ !+K0 Ilz99RBSp4PSJCfZIdMBlAOAAAAAAAAADjUK3jUi4XGSHTQJgDAAAAAAAAww
 /K U21 ^+KyK9K !/K0 VhUilrGAIFI7YDAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIjUjEIBSJWEwIFA0IlYR4i0iFBMSBAMSJGPSpENTPYbGMlYXwiUixz0D26BTJ2FqMtYXAzUKZz0D2mBTJ2FoIlY8M9gtcYBTJ2FmMtYX4yUKZz0D2mBTJ2FkMtYXA70D2yhHMlYXImUiDjUiwzUKYz0D2iBTJ2FgMtYX460D2yhHMlYn49///j0iFhKTL2FsMlC2IlYhw9///j0iFBKTL2FmMlC2IlYho9///j0i9hKSLWHsoD @+K IlYhg9///j0i9BKSLWHmoD @+K ItYjg9///jUjMgITL2F2MlT2P8Y7DAAAItYfgi0i1BL6 @+K MtYXQzUOY/wj8OAAAg0i9hJSLWHqoD @+K MtYXQzUOY/wjiOAAAg0i9BJSLWHooD @+K MtYXQzUOY/wjIOAAAg0i9hISLWHmoD @+K MtYXQzUOY/wjuNAAAg0i9BISLWHkoD @+K MtYXQzUOY/wjUNAAAg0i9i3///PSLWHioD @+K MtYXQzUOY/wj3MAAAg0i9BKSLWHsoD @+K MtYXIzUOY/wj1JAAAkuRDAAAMtYXw3Uhb/Qh3DAAAg0i9C3///PSNyzfoD @9K IlYRwjUj4RA6 @9K #rD @9K Jl4wJF8+DwUidBPSLWE2M1IWBkU07zUidBNSLWE6MtYXAzUKYjUiFhMSL2HoMtYXQzUAfjO @yK #sD @yK MtYXIHEiDw0idhOTJ2F8ItYfoy0idhNTp8N6 @yK MtYXwHEiDw0idhOTJ2F8ItYfYy0idBNTp8N6 @yK I9gvAjUiFC0///PSLWE4ItYTwjUABj0iFC0///PQIGQ6VFAAAA #tD @9K ItYfwjUAHjO @9K ItGybwUjZ9TSBv/BMlYXwj0aILBTNm1PJF8+HwUidhNTNyFw/kUw7fATJ2F0ItYRoz0idhLTpgNSJWEyItYfQy0idBNTB8N6 @yK MtYXIHEiDg0iFhOTL2FwMlC2IlYRIj0i9BKTL2F2MFw3oD @yK #sD @yK MtYXIHEiDw0idhOTJ2FyItYfoy0idBPTp8N6 @yK MtYXIHEiDw0idhOTJ2F8ItYfYy0idhNTp8N6 @yK I9gvAjUiFC0///PSLWE4ItYTwjUABj0iFC0///PQIGATL2F6MlYXwj0i9hITL2F0Mly3oD @yK I9gvAjUiFC0///PSLWEwItYTwjUABj0iFC0///PQIGAuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD #tD @9K ItYfwjUAHjO @9K IlYRwjUj4RA6 @9K #rD @9K IFM+Dg0iNhOTL2F4MlS2IlYTwj0i9BLSBcM6 @yK MtYXwHEiDw0idhOTJ2F8ItYfoy0idhNTp8N6 @yK MtYXwHEiDg7BAAAAlh0xEUC4AAAAAAAAAgUis31w #BA #BA ItYfYi0i1hK6 @+K MtYXIzUOY/gjgy///n+C////
@@ -228236,12 +228260,12 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;;    fbm = filter | (bpp << 4) | (mode << 8); mode 2=AVX2, 1=SSSE3.
 ;; ---------------------------------------------------------------------------
 
-;; Emit one bpp=3 or bpp=4 pixel store of low bytes of xmm `src` to [rsi], then advance ptrs by bpp (r9).
-(def- xa-r5x-png-store-px (acc src l4 lnext)
+;; Emit one bpp in {2, 3, 4} pixel store of low bytes of xmm `src` to [rsi], then advance ptrs by bpp (r9).
+(def- xa-r5x-png-store-px (acc src l23 lnext)
   (let* ((a0 (xa-r5x-sse2 acc 126 src 0))
-         (a1 (xa-asm a0 (cmp-ri 9 3) (jcc "ne" l4)))
-         (a2 (xa-r5x-st3-eax a1 6)))
-    (xa-asm a2 (jmp lnext) (label l4) (mov-mr32 6 0 0) (label lnext)
+         (a1 (xa-asm a0 (cmp-ri 9 4) (jcc "ne" l23) (mov-mr32 6 0 0) (jmp lnext) (label l23)))
+         (a2 (xa-r5x-st16 a1 6 0 0)))
+    (xa-asm a2 (cmp-ri 9 2) (jcc "e" lnext) (shr-ri 0 16) (mov-mr8 6 2 0) (label lnext)
       (add-rr 6 9) (add-rr 2 9) (add-rr 1 9) (add-rr 10 9)
       (mov-rr 11 10) (add-ri 11 4) (cmp-rr 11 8))))
 
@@ -228298,6 +228322,64 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                             (movdqa-xx 1 3) (movdqa-xx 6 0)) 103 6 6)))
     (xa-asm (xa-r5x-png-store-px a7 6 19 20) (jcc "be" 18) (mov-rr 0 10) (jmp 29))))
 
+;; Emit PNG bpp=1 (Sub 16B Hillis-Steele, Avg, FirstRowAvg, branchless Paeth) and bpp=2 Sub 16B Hillis-Steele.
+(def- xa-r5x-png-bpp12-onto (acc)
+  (let* (;; bpp=1 Sub / FirstRowPaeth (1/6) at label 23: 16B SSE2 Hillis-Steele prefix sum + SSSE3 pshufb carry.
+         (a0 (xa-r5x-splat32 (xa-asm acc (label 23) (cmp-ri 8 16) (jcc "b" 28)
+                               (mov-rr 10 8) (and-ri 10 -16) (mov-rr 0 10) (pxor-xx 2 2))
+                             3 11 252645135))
+         (a1 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-asm a0 (label 24) (movdqu-xm 0 2 0) (movdqa-xx 1 0)) 115 7 1 1) 252 0 1))
+         (a2 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-asm a1 (movdqa-xx 1 0)) 115 7 1 2) 252 0 1))
+         (a3 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-asm a2 (movdqa-xx 1 0)) 115 7 1 4) 252 0 1))
+         (a4 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-asm a3 (movdqa-xx 1 0)) 115 7 1 8) 252 0 1) 252 0 2))
+         (a5 (xa-asm (xa-r5x-sse38 (xa-asm a4 (movdqu-mx 6 0 0) (movdqa-xx 2 0)) 0 2 3)
+               (add-ri 6 16) (add-ri 2 16) (sub-ri 10 16) (jcc "ne" 24) (jmp 29)))
+         ;; bpp=2 Sub / FirstRowPaeth (1/6) at label 25: 16B Hillis-Steele (shifts 2,4,8) + carry [14,15,...].
+         (a6 (xa-r5x-splat32 (xa-asm a5 (label 25) (cmp-ri 9 2) (jcc "ne" 5) (cmp-ri 8 16) (jcc "b" 5)
+                               (mov-rr 10 8) (and-ri 10 -16) (mov-rr 0 10) (pxor-xx 2 2))
+                             3 11 252579598))
+         (a7 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-asm a6 (label 26) (movdqu-xm 0 2 0) (movdqa-xx 1 0)) 115 7 1 2) 252 0 1))
+         (a8 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-asm a7 (movdqa-xx 1 0)) 115 7 1 4) 252 0 1))
+         (a9 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-asm a8 (movdqa-xx 1 0)) 115 7 1 8) 252 0 1) 252 0 2))
+         (a10 (xa-asm (xa-r5x-sse38 (xa-asm a9 (movdqu-mx 6 0 0) (movdqa-xx 2 0)) 0 2 3)
+                (add-ri 6 16) (add-ri 2 16) (sub-ri 10 16) (jcc "ne" 26) (jmp 29)))
+         ;; bpp=1 Avg (flt=3) at label 27: r9=a(0), r10=cnt(rb).
+         (a11 (xa-asm a10 (label 27)
+                (movzx-rm8 0 2 0) (movzx-rm8 7 1 0) (add-rr 9 7) (shr-ri 9 1) (add-rr 9 0) (and-ri 9 255)
+                (mov-mr8 6 0 9) (add-ri 6 1) (add-ri 2 1) (add-ri 1 1) (sub-ri 10 1) (jcc "ne" 27)
+                (mov-rr 0 8) (jmp 29)
+                ;; bpp=1 FirstRowAvg (flt=5, NEVER loads pp!) at label 30.
+                (label 30)
+                (movzx-rm8 0 2 0) (shr-ri 9 1) (add-rr 9 0) (and-ri 9 255)
+                (mov-mr8 6 0 9) (add-ri 6 1) (add-ri 2 1) (sub-ri 10 1) (jcc "ne" 30)
+                (mov-rr 0 8) (jmp 29)
+                ;; bpp=1 dispatch at label 22, falling through into branchless Paeth (flt=4) at label 31.
+                (label 22)
+                (cmp-ri 8 0) (jcc "e" 28)
+                (cmp-ri 7 1) (jcc "e" 23) (cmp-ri 7 6) (jcc "e" 23)
+                (xor-rr 9 9) (mov-rr 10 8)
+                (cmp-ri 7 3) (jcc "e" 27) (cmp-ri 7 5) (jcc "e" 30)
+                (cmp-ri 7 4) (jcc "ne" 28)
+                (push 3) (push 12) (push 13) (push 14)
+                (xor-rr 9 9) (xor-rr 10 10) (mov-rr 14 8)
+                (label 31)
+                (movzx-rm8 11 1 0)
+                (mov-rr 0 11) (sub-rr 0 10)
+                (mov-rr 7 9) (sub-rr 7 10)
+                (mov-rr 3 0) (add-rr 3 7)
+                (mov-rr 13 0) (neg-r 13) (cmovcc "g" 0 13)
+                (mov-rr 13 7) (neg-r 13) (cmovcc "g" 7 13)
+                (mov-rr 13 3) (neg-r 13) (cmovcc "g" 3 13)
+                (mov-rr 12 9)
+                (cmp-rr 7 0) (cmovcc "l" 0 7) (cmovcc "l" 12 11)
+                (cmp-rr 3 0) (cmovcc "l" 12 10)
+                (movzx-rm8 0 2 0) (add-rr 12 0) (and-ri 12 255)
+                (mov-mr8 6 0 12) (mov-rr 9 12) (mov-rr 10 11)
+                (add-ri 6 1) (add-ri 2 1) (add-ri 1 1) (sub-ri 14 1) (jcc "ne" 31)
+                (pop 14) (pop 13) (pop 12) (pop 3)
+                (mov-rr 0 8) (jmp 29))))
+    a11))
+
 ;; Emit `rt_r5_png_unfilter_hw(rdi=fbm, rsi=dp, rdx=rp, rcx=pp, r8=rb) -> rax=done`.
 (def- xa-r5x-png-unfilter-ir ()
   (let* ((a0 (xa-asm nil (label "rt_r5_png_unfilter_hw")
@@ -228305,15 +228387,16 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                (mov-rr 9 7) (shr-ri 9 4) (and-ri 9 15)
                (and-ri 7 15)
                (cmp-ri 7 2) (jcc "e" 1)
-               ;; Only bpp=3 and bpp=4 use pixel SIMD loops; require rb >= 4.
+               (cmp-ri 9 1) (jcc "e" 22)
+               ;; bpp in {2, 3, 4} pixel SIMD loops require rb >= 4.
                (cmp-ri 8 4) (jcc "b" 28)
-               (cmp-ri 9 3) (jcc "e" 21) (cmp-ri 9 4) (jcc "ne" 28)
+               (cmp-ri 9 2) (jcc "e" 21) (cmp-ri 9 3) (jcc "e" 21) (cmp-ri 9 4) (jcc "ne" 28)
                (label 21)
                (cmp-ri 7 4) (jcc "e" 17)
-               (cmp-ri 7 1) (jcc "e" 5) (cmp-ri 7 6) (jcc "e" 5)
+               (cmp-ri 7 1) (jcc "e" 25) (cmp-ri 7 6) (jcc "e" 25)
                (cmp-ri 7 3) (jcc "e" 9) (cmp-ri 7 5) (jcc "e" 13)
                (jmp 28)))
-         (a1 (xa-r5x-png-paeth-onto (xa-r5x-png-sub-avg-onto (xa-r5x-png-up-onto a0)))))
+         (a1 (xa-r5x-png-bpp12-onto (xa-r5x-png-paeth-onto (xa-r5x-png-sub-avg-onto (xa-r5x-png-up-onto a0))))))
     (reverse (xa-asm a1 (label 28) (xor-rr 0 0) (label 29) (ret)))))
 
 ;; ---------------------------------------------------------------------------
@@ -228374,6 +228457,40 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (a12 (xa-r5x-movd-mx (xa-r5x-sse2 (xa-asm a11 (movdqa-xx 0 2)) 252 0 4) 6 0 0)))
     (xa-asm a12 (add-ri 6 4) (add-ri 2 4) (sub-ri 1 1) (jcc "ne" 16) (jmp 29))))
 
+;; Emit VP8L remaining serial modes 5, 6, 10 (exact floor ~pavgb(~a,~b)) and 12, 13 (exact ClampAddSubtract Full/Half).
+(def- xa-r5x-vp8l-ext-onto (acc)
+  (let* (;; Mode 5: avg2(avg2(L, TR), T) = ~pavgb(pavgb(~L, ~TR), ~T) at labels 9/10.
+         (a0 (xa-r5x-movd-xm (xa-r5x-sse2 (xa-asm acc (label 9) (mov-rr 0 1)) 116 7 7) 0 6 -4))
+         (a1 (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-asm a0 (label 10)) 1 2 8) 2 2 4) 3 6 0))
+         (a2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 a1
+               239 0 7) 239 1 7) 239 2 7) 224 0 1) 224 0 2) 239 0 7) 252 0 3))
+         (a3 (xa-asm (xa-r5x-movd-mx a2 6 0 0) (add-ri 6 4) (add-ri 2 4) (sub-ri 1 1) (jcc "ne" 10) (jmp 29)))
+         ;; Mode 6: avg2(L, TL) = ~pavgb(~L, ~TL) at labels 17/18.
+         (a4 (xa-r5x-movd-xm (xa-r5x-sse2 (xa-asm a3 (label 17) (mov-rr 0 1)) 116 7 7) 0 6 -4))
+         (a5 (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-asm a4 (label 18)) 1 2 0) 3 6 0))
+         (a6 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 a5
+               239 0 7) 239 1 7) 224 0 1) 239 0 7) 252 0 3))
+         (a7 (xa-asm (xa-r5x-movd-mx a6 6 0 0) (add-ri 6 4) (add-ri 2 4) (sub-ri 1 1) (jcc "ne" 18) (jmp 29)))
+         ;; Mode 10: avg2(avg2(L, TL), avg2(T, TR)) = ~pavgb(pavgb(~L, ~TL), pavgb(~T, ~TR)) at labels 19/23.
+         (a8 (xa-r5x-movd-xm (xa-r5x-sse2 (xa-asm a7 (label 19) (mov-rr 0 1)) 116 7 7) 0 6 -4))
+         (a9 (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-asm a8 (label 23)) 1 2 0) 2 2 4) 4 2 8) 3 6 0))
+         (a10 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 a9
+                239 0 7) 239 1 7) 239 2 7) 239 4 7) 224 0 1) 224 2 4) 224 0 2) 239 0 7) 252 0 3))
+         (a11 (xa-asm (xa-r5x-movd-mx a10 6 0 0) (add-ri 6 4) (add-ri 2 4) (sub-ri 1 1) (jcc "ne" 23) (jmp 29)))
+         ;; Mode 12 (ClampAddSubtractFull): clamp_0_255(L + T - TL) + res at labels 24/25.
+         (a12 (xa-r5x-movd-xm (xa-asm a11 (label 24) (mov-rr 0 1) (pxor-xx 7 7)) 0 6 -4))
+         (a13 (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-asm a12 (label 25)) 1 2 0) 2 2 4) 3 6 0))
+         (a14 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 a13
+                96 0 7) 96 1 7) 96 2 7) 253 0 2) 249 0 1) 103 0 0) 252 0 3))
+         (a15 (xa-asm (xa-r5x-movd-mx a14 6 0 0) (add-ri 6 4) (add-ri 2 4) (sub-ri 1 1) (jcc "ne" 25) (jmp 29)))
+         ;; Mode 13 (ClampAddSubtractHalf): clamp_0_255(av + trunc_zero((av - TL) / 2)) + res at labels 26/27.
+         (a16 (xa-r5x-movd-xm (xa-asm a15 (label 26) (mov-rr 0 1) (pxor-xx 7 7)) 0 6 -4))
+         (a17 (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-r5x-movd-xm (xa-asm a16 (label 27)) 1 2 0) 2 2 4) 3 6 0))
+         (a18 (xa-r5x-sse-imm (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 a17 96 0 7) 96 1 7) 96 2 7) 253 0 2) 113 2 0 1))
+         (a19 (xa-r5x-sse-imm (xa-asm (xa-r5x-sse2 (xa-asm a18 (movdqa-xx 4 0)) 249 4 1) (movdqa-xx 5 4)) 113 2 5 15))
+         (a20 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-sse-imm (xa-r5x-sse2 a19 253 4 5) 113 4 4 1) 253 0 4) 103 0 0) 252 0 3)))
+    (xa-asm (xa-r5x-movd-mx a20 6 0 0) (add-ri 6 4) (add-ri 2 4) (sub-ri 1 1) (jcc "ne" 27) (jmp 29))))
+
 ;; Emit `rt_r5_vp8l_xform_hw(rdi=opm, rsi=dp, rdx=pp, rcx=px) -> rax=done`.
 (def- xa-r5x-vp8l-xform-ir ()
   (let* ((a0 (xa-asm nil (label "rt_r5_vp8l_xform_hw") (sub-ri 4 24)
@@ -228382,6 +228499,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                (cmp-ri 7 11) (jcc "e" 11)
                (cmp-ri 7 1) (jcc "e" 13)
                (cmp-ri 7 7) (jcc "e" 15)
+               (cmp-ri 7 5) (jcc "e" 9)
+               (cmp-ri 7 6) (jcc "e" 17)
+               (cmp-ri 7 10) (jcc "e" 19)
+               (cmp-ri 7 12) (jcc "e" 24)
+               (cmp-ri 7 13) (jcc "e" 26)
                (cmp-ri 7 2) (jcc "e" 20)
                (cmp-ri 7 3) (jcc "e" 21)
                (cmp-ri 7 4) (jcc "e" 5)
@@ -228391,7 +228513,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                (label 20) (add-ri 2 4) (jmp 5)
                (label 21) (add-ri 2 8) (jmp 5)
                (label 22) (add-ri 2 4) (jmp 7)))
-         (a1 (xa-r5x-vp8l-serial-onto (xa-r5x-vp8l-vec-onto (xa-r5x-vp8l-green-onto a0)))))
+         (a1 (xa-r5x-vp8l-ext-onto (xa-r5x-vp8l-serial-onto (xa-r5x-vp8l-vec-onto (xa-r5x-vp8l-green-onto a0))))))
     (reverse (xa-asm a1 (label 28) (xor-rr 0 0) (label 29) (add-ri 4 24) (ret)))))
 
 ;; ---------------------------------------------------------------------------
@@ -228575,52 +228697,34 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (movdqu-mx 4 (+ out-off 224 hoff) 4) (movdqu-mx 4 (+ out-off 160 hoff) 5)
       (movdqu-mx 4 (+ out-off 96 hoff) 6) (movdqu-mx 4 (+ out-off 32 hoff) 7))))
 
-;; Compute exact 64-byte nat->zz table packed as 16 little-endian u32 words.
-(def- xa-r5x-nat2zz (nat)
-  (let* ((r (/ nat 8)) (c (mod nat 8)) (s (+ r c)))
-    (if (<= s 7)
-      (let ((tri (/ (* s (+ s 1)) 2)))
-        (if (= (mod s 2) 0) (+ tri c) (+ tri r)))
-      (let* ((s2 (- 14 s)) (tri (- 64 (/ (* (+ s2 1) (+ s2 2)) 2))))
-        (if (= (mod s 2) 0) (+ tri (- c (- s 7))) (+ tri (- r (- s 7))))))))
-
-;; Pack 16 little-endian u32 words of nat->zz[0..63].
-(def- xa-r5x-nat2zz-words (i acc)
-  (if (>= i 64) (reverse acc)
-    (let ((w (+ (xa-r5x-nat2zz i)
-                (* (xa-r5x-nat2zz (+ i 1)) 256)
-                (* (xa-r5x-nat2zz (+ i 2)) 65536)
-                (* (xa-r5x-nat2zz (+ i 3)) 16777216))))
-      (xa-r5x-nat2zz-words (+ i 4) (cons w acc)))))
-
-;; Emit exact branchless, divide-free quantize+zigzag loop onto acc (uses 24-bit reciprocal table at [rsp+448]).
+;; Emit exact branchless, divide-free quantize+zigzag loop onto acc (rbx=rtab, [rbx+1024]=n2z, r12=buf32).
 (def- xa-r5x-fdct-quant-exact (acc)
-  (let ((a0 (xa-r5x-st32s acc 0 384 (xa-r5x-nat2zz-words 0 nil))))
-    (xa-asm a0
-      (shl-ri 6 3) (add-rr 6 7)
-      (xor-rr 9 9) (xor-rr 10 10)
-      (label 2)
-      (mov-rr 11 9) (shl-ri 11 2) (add-rr 11 4) (mov-rm32 0 11 128) (movsx-rr 32 0 0)
-      (mov-rr 11 9) (shl-ri 11 3) (add-rr 11 8) (mov-rm 1 11 0)
-      ;; Branchless abs: rdx = sign_mask (0 or -1), rax = |v|.
-      (mov-rr 2 0) (sar-ri 2 63) (xor-rr 0 2) (sub-rr 0 2)
-      ;; u = (|v| + 4*q) >> 3; exact quotient = (u * rtab[q]) >> 24 (zero divides!).
-      (mov-rr 11 1) (shl-ri 11 2) (add-rr 0 11) (shr-ri 0 3)
-      (shl-ri 1 2) (mov-rm 11 4 448) (add-rr 11 1) (mov-rm32 1 11 0)
-      (imul-rr 0 1) (shr-ri 0 24)
-      ;; Branchless restore sign: qv = (qabs ^ rdx) - rdx.
-      (xor-rr 0 2) (sub-rr 0 2)
-      (mov-rr 11 9) (add-rr 11 4) (movzx-rm8 2 11 384)
-      (mov-rr 11 2) (shl-ri 11 3) (add-rr 11 6) (mov-mr 11 0 0)
-      (cmp-ri 0 0) (jcc "e" 5) (cmp-rr 2 10) (jcc "le" 5) (mov-rr 10 2) (label 5)
-      (add-ri 9 1) (cmp-ri 9 64) (jcc "b" 2)
-      (mov-mr 7 0 10))))
+  (xa-asm acc
+    (shl-ri 6 3) (add-rr 6 7)
+    (mov-rr 12 4) (add-ri 12 128)
+    (xor-rr 9 9) (xor-rr 10 10)
+    (label 2)
+    (mov-rm32 0 12 0) (movsx-rr 32 0 0)
+    (mov-rm 1 8 0)
+    ;; Branchless abs: rdx = sign_mask (0 or -1), rax = |v|.
+    (mov-rr 2 0) (sar-ri 2 63) (xor-rr 0 2) (sub-rr 0 2)
+    ;; u = (|v| + 4*q) >> 3; exact quotient = (u * rtab[q]) >> 24 (zero divides, zero stack reloads!).
+    (mov-rr 11 1) (shl-ri 11 2) (add-rr 0 11) (shr-ri 0 3)
+    (add-rr 11 3) (mov-rm32 1 11 0)
+    (imul-rr 0 1) (shr-ri 0 24)
+    ;; Branchless restore sign: qv = (qabs ^ rdx) - rdx; zz = rtab[1024 + nat].
+    (xor-rr 0 2) (sub-rr 0 2)
+    (mov-rr 11 3) (add-rr 11 9) (movzx-rm8 2 11 1024)
+    (mov-rr 11 2) (shl-ri 11 3) (add-rr 11 6) (mov-mr 11 0 0)
+    (cmp-ri 0 0) (jcc "e" 5) (cmp-rr 2 10) (cmovcc "g" 10 2) (label 5)
+    (add-ri 12 4) (add-ri 8 8) (add-ri 9 1) (cmp-ri 9 64) (jcc "b" 2)
+    (mov-mr 7 0 10)))
 
 ;; Emit `rt_r5_fdct8x8_hw(rdi=wsp, rsi=coff, rdx=sp, rcx=stride, r8=qp, r9=rtab) -> rax=1`.
-;; Stack layout (472B = 8 mod 16): [rsp+0..127]=bufA (8x8 i16), [rsp+128..383]=buf32 (8x8 i32), [rsp+384..447]=n2z, [rsp+448]=rtab.
+;; Stack layout (2 pushes + 392B = 408B = 8 mod 16): [rsp+0..127]=bufA (8x8 i16), [rsp+128..383]=buf32 (8x8 i32).
 (def- xa-r5x-fdct8x8-ir ()
   (let* (;; Load 8 rows of 8 u8s from [rdx + r*rcx], unpack to i16, sub 128 -> [rsp+0..127].
-         (a0 (xa-r5x-splat32 (xa-asm nil (label "rt_r5_fdct8x8_hw") (sub-ri 4 472) (mov-mr 4 448 9)
+         (a0 (xa-r5x-splat32 (xa-asm nil (label "rt_r5_fdct8x8_hw") (push 3) (push 12) (sub-ri 4 392) (mov-rr 3 9)
                                (pxor-xx 7 7) (xor-rr 9 9) (mov-rr 10 4)) 6 0 8388736))
          (a1 (xa-r5x-sse2 (xa-r5x-sse2 (xa-r5x-movq-xm (xa-asm a0 (label 1)) 0 2 0) 96 0 7) 249 0 6))
          (a2 (xa-asm a1 (movdqu-mx 10 0 0) (add-rr 2 1) (add-ri 10 16) (add-ri 9 1) (cmp-ri 9 8) (jcc "b" 1)))
@@ -228630,7 +228734,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (a5 (xa-r5x-tr8x8-i16 (xa-r5x-pack-i32-i16 a4 128 0 0) 0 0))
          (a6 (xa-r5x-fdct-4col (xa-r5x-fdct-4col a5 0 128 nil t) 0 128 t t))
          (a7 (xa-r5x-fdct-quant-exact a6)))
-    (reverse (xa-asm a7 (mov-ri 0 1) (add-ri 4 472) (ret)))))
+    (reverse (xa-asm a7 (mov-ri 0 1) (add-ri 4 392) (pop 12) (pop 3) (ret)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. rt_r5_vp8_lpf_hw(rdi=mcm, rsi=dp, rdx=stride, rcx=blh) -> rax=cnt
@@ -265766,26 +265870,78 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def- xa-r5a-r2 (base rd rn)
   (list 'raw-u32 (fxor base (fxor (fxshl rn 5) rd))))
 
-;; Emit exact 3-byte (bpp==3) or 4-byte (bpp==4) store of w12 to [x1], advance x1/x2/x3/x6 by x5 (bpp).
-(def- xa-r5a-png-st-px (l4 lnext lloop acc)
+;; Emit exact 2-byte (bpp==2), 3-byte (bpp==3), or 4-byte (bpp==4) store of w12 to [x1], advance by x5 (bpp).
+(def- xa-r5a-png-st-px (l23 lnext lloop acc)
   (->> acc
-    (cons '(cmp-i 5 3)) (cons (list 'bcond "ne" l4))
-    (cons '(str-h 12 1 0)) (cons '(ubfm 13 12 16 23)) (cons '(str-b 13 1 2))
+    (cons '(cmp-i 5 4)) (cons (list 'bcond "ne" l23))
+    (cons '(str-w 12 1 0))
     (cons (list 'b lnext))
-    (cons (list 'lbl l4)) (cons '(str-w 12 1 0))
+    (cons (list 'lbl l23))
+    (cons '(str-h 12 1 0))
+    (cons '(cmp-i 5 2)) (cons (list 'bcond "eq" lnext))
+    (cons '(ubfm 13 12 16 23)) (cons '(str-b 13 1 2))
     (cons (list 'lbl lnext))
     (cons '(add-r 1 1 5)) (cons '(add-r 2 2 5)) (cons '(add-r 3 3 5)) (cons '(add-r 6 6 5))
     (cons '(add-i 7 6 4)) (cons '(cmp-r 7 4)) (cons (list 'bcond "ls" lloop))))
 
+;; Emit PNG bpp=1 tight register loops for Sub/FirstPaeth (1/6), Avg (3), FirstRowAvg (5, never loads pp), Paeth (4).
+(def- xa-r5a-png-bpp1-onto (acc)
+  (->> acc
+    (cons '(lbl ".Lr5p_b1"))
+    (cons '(cbz 4 ".Lr5p_zero"))
+    (cons '(cmp-i 0 1)) (cons '(bcond "eq" ".Lr5p_b1sub"))
+    (cons '(cmp-i 0 6)) (cons '(bcond "eq" ".Lr5p_b1sub"))
+    (cons '(cmp-i 0 3)) (cons '(bcond "eq" ".Lr5p_b1avg"))
+    (cons '(cmp-i 0 5)) (cons '(bcond "eq" ".Lr5p_b1favg"))
+    (cons '(cmp-i 0 4)) (cons '(bcond "ne" ".Lr5p_zero"))
+    ;; bpp=1 Paeth (4): exact RFC 2083 tie-breaking (pa<=pb && pa<=pc -> a; pb<=pc -> b; else c).
+    (cons '(movz 6 0 0)) (cons '(movz 7 0 0)) (cons '(mov-rr 8 4))
+    (cons '(lbl ".Lr5p_b1plp"))
+    (cons '(ldr-b 9 3 0))
+    (cons '(sub-r 10 9 7)) (cons '(sub-r 11 6 7)) (cons '(add-r 12 10 11))
+    (cons '(cmp-i 10 0)) (cons '(bcond "ge" ".Lr5p_b1pa")) (cons '(sub-r 10 31 10)) (cons '(lbl ".Lr5p_b1pa"))
+    (cons '(cmp-i 11 0)) (cons '(bcond "ge" ".Lr5p_b1pb")) (cons '(sub-r 11 31 11)) (cons '(lbl ".Lr5p_b1pb"))
+    (cons '(cmp-i 12 0)) (cons '(bcond "ge" ".Lr5p_b1pc")) (cons '(sub-r 12 31 12)) (cons '(lbl ".Lr5p_b1pc"))
+    (cons '(mov-rr 13 6))
+    (cons '(cmp-r 11 10)) (cons '(bcond "ge" ".Lr5p_b1nb")) (cons '(mov-rr 10 11)) (cons '(mov-rr 13 9)) (cons '(lbl ".Lr5p_b1nb"))
+    (cons '(cmp-r 12 10)) (cons '(bcond "ge" ".Lr5p_b1nc")) (cons '(mov-rr 13 7)) (cons '(lbl ".Lr5p_b1nc"))
+    (cons '(ldr-b 14 2 0)) (cons '(add-r 13 13 14)) (cons '(ubfm 6 13 0 7)) (cons '(str-b 6 1 0)) (cons '(mov-rr 7 9))
+    (cons '(add-i 1 1 1)) (cons '(add-i 2 2 1)) (cons '(add-i 3 3 1)) (cons '(sub-i 8 8 1)) (cons '(cbnz 8 ".Lr5p_b1plp"))
+    (cons '(mov-rr 0 4)) (cons '(b ".Lr5p_ret"))
+    ;; bpp=1 Sub / FirstRowPaeth (1/6).
+    (cons '(lbl ".Lr5p_b1sub"))
+    (cons '(movz 6 0 0)) (cons '(mov-rr 7 4))
+    (cons '(lbl ".Lr5p_b1slp"))
+    (cons '(ldr-b 8 2 0)) (cons '(add-r 6 6 8)) (cons '(ubfm 6 6 0 7)) (cons '(str-b 6 1 0))
+    (cons '(add-i 1 1 1)) (cons '(add-i 2 2 1)) (cons '(sub-i 7 7 1)) (cons '(cbnz 7 ".Lr5p_b1slp"))
+    (cons '(mov-rr 0 4)) (cons '(b ".Lr5p_ret"))
+    ;; bpp=1 Avg (3).
+    (cons '(lbl ".Lr5p_b1avg"))
+    (cons '(movz 6 0 0)) (cons '(mov-rr 7 4))
+    (cons '(lbl ".Lr5p_b1alp"))
+    (cons '(ldr-b 8 2 0)) (cons '(ldr-b 9 3 0)) (cons '(add-r 6 6 9)) (cons '(ubfm 6 6 1 63))
+    (cons '(add-r 6 6 8)) (cons '(ubfm 6 6 0 7)) (cons '(str-b 6 1 0))
+    (cons '(add-i 1 1 1)) (cons '(add-i 2 2 1)) (cons '(add-i 3 3 1)) (cons '(sub-i 7 7 1)) (cons '(cbnz 7 ".Lr5p_b1alp"))
+    (cons '(mov-rr 0 4)) (cons '(b ".Lr5p_ret"))
+    ;; bpp=1 FirstRowAvg (5): NEVER loads x3 (pp).
+    (cons '(lbl ".Lr5p_b1favg"))
+    (cons '(movz 6 0 0)) (cons '(mov-rr 7 4))
+    (cons '(lbl ".Lr5p_b1flp"))
+    (cons '(ldr-b 8 2 0)) (cons '(ubfm 6 6 1 63)) (cons '(add-r 6 6 8)) (cons '(ubfm 6 6 0 7)) (cons '(str-b 6 1 0))
+    (cons '(add-i 1 1 1)) (cons '(add-i 2 2 1)) (cons '(sub-i 7 7 1)) (cons '(cbnz 7 ".Lr5p_b1flp"))
+    (cons '(mov-rr 0 4)) (cons '(b ".Lr5p_ret"))))
+
 ;; Emit `rt_r5_png_unfilter_hw(x0=fbm, x1=dp, x2=rp, x3=pp, x4=rb) -> x0=done`.
-;; NEON Up (16B/iter across all bpp), Sub/FirstPaeth (1/6), Avg (3, uhadd), FirstAvg (5), Paeth (4) for bpp in {3, 4}.
+;; NEON Up (16B/iter across all bpp), bpp=1 tight loops, and bpp in {2, 3, 4} Sub/Avg/FirstAvg/Paeth.
 (def- xa-r5a-png-unfilter-ir (lbl)
   (reverse
     (->> (list (list 'lbl lbl))
       (cons '(ubfm 5 0 4 7))
       (cons '(ubfm 0 0 0 3))
       (cons '(cmp-i 0 2)) (cons '(bcond "eq" ".Lr5p_up"))
+      (cons '(cmp-i 5 1)) (cons '(bcond "eq" ".Lr5p_b1"))
       (cons '(cmp-i 4 4)) (cons '(bcond "lo" ".Lr5p_zero"))
+      (cons '(cmp-i 5 2)) (cons '(bcond "eq" ".Lr5p_ok"))
       (cons '(cmp-i 5 3)) (cons '(bcond "eq" ".Lr5p_ok"))
       (cons '(cmp-i 5 4)) (cons '(bcond "ne" ".Lr5p_zero"))
       (cons '(lbl ".Lr5p_ok"))
@@ -265867,11 +266023,68 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (cons '(v-umov-s 12 20 0))
       (xa-r5a-png-st-px ".Lr5p_p4" ".Lr5p_pn" ".Lr5p_plp")
       (cons '(mov-rr 0 6)) (cons '(b ".Lr5p_ret"))
+      (xa-r5a-png-bpp1-onto)
       (cons '(lbl ".Lr5p_zero")) (cons '(movz 0 0 0))
       (cons '(lbl ".Lr5p_ret")) (cons '(str-x 31 28 224)) (cons '(ret)))))
 
+;; Emit NEON VP8L remaining serial modes 5, 6, 10 (uhadd) and 12, 13 (uxtl + sqxtun exact clamp).
+(def- xa-r5a-vp8l-ext-onto (acc)
+  (->> acc
+    ;; Mode 5: uhadd(uhadd(L, TR), T) + res.
+    (cons '(lbl ".Lr5v_m5"))
+    (cons '(mov-rr 0 3)) (cons '(sub-i 8 1 4)) (cons (xa-r5a-r2 3175088128 0 8))
+    (cons '(lbl ".Lr5v_m5lp"))
+    (cons '(add-i 8 2 8)) (cons (xa-r5a-r2 3175088128 1 8))
+    (cons '(add-i 8 2 4)) (cons (xa-r5a-r2 3175088128 2 8)) (cons (xa-r5a-r2 3175088128 3 1))
+    (cons (xa-r5a-r3 1847591936 0 0 1)) (cons (xa-r5a-r3 1847591936 0 0 2))
+    (cons '(v-add b16 0 0 3)) (cons (xa-r5a-r2 3170893824 0 1))
+    (cons '(add-i 1 1 4)) (cons '(add-i 2 2 4)) (cons '(sub-i 3 3 1)) (cons '(cbnz 3 ".Lr5v_m5lp"))
+    (cons '(b ".Lr5v_ret"))
+    ;; Mode 6: uhadd(L, TL) + res.
+    (cons '(lbl ".Lr5v_m6"))
+    (cons '(mov-rr 0 3)) (cons '(sub-i 8 1 4)) (cons (xa-r5a-r2 3175088128 0 8))
+    (cons '(lbl ".Lr5v_m6lp"))
+    (cons (xa-r5a-r2 3175088128 1 2)) (cons (xa-r5a-r2 3175088128 3 1))
+    (cons (xa-r5a-r3 1847591936 0 0 1)) (cons '(v-add b16 0 0 3)) (cons (xa-r5a-r2 3170893824 0 1))
+    (cons '(add-i 1 1 4)) (cons '(add-i 2 2 4)) (cons '(sub-i 3 3 1)) (cons '(cbnz 3 ".Lr5v_m6lp"))
+    (cons '(b ".Lr5v_ret"))
+    ;; Mode 10: uhadd(uhadd(L, TL), uhadd(T, TR)) + res.
+    (cons '(lbl ".Lr5v_m10"))
+    (cons '(mov-rr 0 3)) (cons '(sub-i 8 1 4)) (cons (xa-r5a-r2 3175088128 0 8))
+    (cons '(lbl ".Lr5v_m10lp"))
+    (cons (xa-r5a-r2 3175088128 1 2)) (cons '(add-i 8 2 4)) (cons (xa-r5a-r2 3175088128 2 8))
+    (cons '(add-i 8 2 8)) (cons (xa-r5a-r2 3175088128 4 8)) (cons (xa-r5a-r2 3175088128 3 1))
+    (cons (xa-r5a-r3 1847591936 0 0 1)) (cons (xa-r5a-r3 1847591936 2 2 4))
+    (cons (xa-r5a-r3 1847591936 0 0 2)) (cons '(v-add b16 0 0 3)) (cons (xa-r5a-r2 3170893824 0 1))
+    (cons '(add-i 1 1 4)) (cons '(add-i 2 2 4)) (cons '(sub-i 3 3 1)) (cons '(cbnz 3 ".Lr5v_m10lp"))
+    (cons '(b ".Lr5v_ret"))
+    ;; Mode 12 (ClampAddSubtractFull): sqxtun(uxtl(L) + uxtl(T) - uxtl(TL)) + res.
+    (cons '(lbl ".Lr5v_m12"))
+    (cons '(mov-rr 0 3)) (cons '(sub-i 8 1 4)) (cons (xa-r5a-r2 3175088128 0 8))
+    (cons '(lbl ".Lr5v_m12lp"))
+    (cons (xa-r5a-r2 3175088128 1 2)) (cons '(add-i 8 2 4)) (cons (xa-r5a-r2 3175088128 2 8))
+    (cons (xa-r5a-r2 3175088128 3 1))
+    (cons (xa-r5a-r2 789095424 0 0)) (cons (xa-r5a-r2 789095424 1 1)) (cons (xa-r5a-r2 789095424 2 2))
+    (cons '(v-add h8 0 0 2)) (cons '(v-sub h8 0 0 1)) (cons (xa-r5a-r2 773924864 0 0))
+    (cons '(v-add b16 0 0 3)) (cons (xa-r5a-r2 3170893824 0 1))
+    (cons '(add-i 1 1 4)) (cons '(add-i 2 2 4)) (cons '(sub-i 3 3 1)) (cons '(cbnz 3 ".Lr5v_m12lp"))
+    (cons '(b ".Lr5v_ret"))
+    ;; Mode 13 (ClampAddSubtractHalf): av=uhadd(L,T), df=av-TL, tr=(df+(df>>u15))>>s1, sqxtun(av+tr)+res.
+    (cons '(lbl ".Lr5v_m13"))
+    (cons '(mov-rr 0 3)) (cons '(sub-i 8 1 4)) (cons (xa-r5a-r2 3175088128 0 8))
+    (cons '(lbl ".Lr5v_m13lp"))
+    (cons (xa-r5a-r2 3175088128 1 2)) (cons '(add-i 8 2 4)) (cons (xa-r5a-r2 3175088128 2 8))
+    (cons (xa-r5a-r2 3175088128 3 1))
+    (cons (xa-r5a-r3 1847591936 0 0 2))
+    (cons (xa-r5a-r2 789095424 0 0)) (cons (xa-r5a-r2 789095424 1 1))
+    (cons '(v-sub h8 4 0 1)) (cons '(v-ushr h8 5 4 15)) (cons '(v-add h8 4 4 5)) (cons '(v-sshr h8 4 4 1))
+    (cons '(v-add h8 0 0 4)) (cons (xa-r5a-r2 773924864 0 0))
+    (cons '(v-add b16 0 0 3)) (cons (xa-r5a-r2 3170893824 0 1))
+    (cons '(add-i 1 1 4)) (cons '(add-i 2 2 4)) (cons '(sub-i 3 3 1)) (cons '(cbnz 3 ".Lr5v_m13lp"))
+    (cons '(b ".Lr5v_ret"))))
+
 ;; Emit `rt_r5_vp8l_xform_hw(x0=opm, x1=dp, x2=pp, x3=px) -> x0=done`.
-;; NEON op 0 (SubtractGreen), parallel ops 2/3/4/8/9 (4px/iter), serial ops 1/7/11 (uabd+addv+csel).
+;; NEON op 0 (SubtractGreen), parallel ops 2/3/4/8/9 (4px/iter), and ALL serial ops 1,5,6,7,10,11,12,13.
 (def- xa-r5a-vp8l-xform-ir (lbl)
   (let ((a0 (->> (list (list 'lbl lbl))
               (cons '(sub-i 31 31 16)))))
@@ -265882,6 +266095,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (cons '(cmp-i 0 11)) (cons '(bcond "eq" ".Lr5v_m11"))
         (cons '(cmp-i 0 1)) (cons '(bcond "eq" ".Lr5v_m1"))
         (cons '(cmp-i 0 7)) (cons '(bcond "eq" ".Lr5v_m7"))
+        (cons '(cmp-i 0 5)) (cons '(bcond "eq" ".Lr5v_m5"))
+        (cons '(cmp-i 0 6)) (cons '(bcond "eq" ".Lr5v_m6"))
+        (cons '(cmp-i 0 10)) (cons '(bcond "eq" ".Lr5v_m10"))
+        (cons '(cmp-i 0 12)) (cons '(bcond "eq" ".Lr5v_m12"))
+        (cons '(cmp-i 0 13)) (cons '(bcond "eq" ".Lr5v_m13"))
         (cons '(cmp-i 0 2)) (cons '(bcond "eq" ".Lr5v_m2"))
         (cons '(cmp-i 0 3)) (cons '(bcond "eq" ".Lr5v_m3"))
         (cons '(cmp-i 0 4)) (cons '(bcond "eq" ".Lr5v_vec"))
@@ -265952,6 +266170,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (cons (xa-r5a-r3 1847591936 0 0 1)) (cons '(v-add b16 0 0 2)) (cons (xa-r5a-r2 3170893824 0 1))
         (cons '(add-i 1 1 4)) (cons '(add-i 2 2 4)) (cons '(sub-i 3 3 1)) (cons '(cbnz 3 ".Lr5v_m7lp"))
         (cons '(b ".Lr5v_ret"))
+        (xa-r5a-vp8l-ext-onto)
         (cons '(lbl ".Lr5v_zero")) (cons '(movz 0 0 0))
         (cons '(lbl ".Lr5v_ret")) (cons '(add-i 31 31 16)) (cons '(str-x 31 28 224)) (cons '(ret))))))
 
@@ -288509,15 +288728,17 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def- xa-r5w-rep (n vt acc)
   (if (fx<= n 0) acc (xa-r5w-rep (fx- n 1) vt (cons vt acc))))
 
-;; Emit exact 3-byte (bpp==3) or 4-byte (bpp==4) store of i32 local `vloc` to [dp=local 6], advance by bpp=local 10.
+;; Emit exact 2-byte (bpp==2), 3-byte (bpp==3), or 4-byte (bpp==4) store of i32 local `vloc` to [dp=local 6].
 ;; Params/locals: 6=dp, 7=rp, 8=pp, 9=rb, 10=bpp, 11=done, vloc=pixel i32.
 (def- xa-r5w-png-st-px (vloc acc)
   (xa-be-wasm-asm acc
-    (lget 10) (i32 3) (op 70) (if 64)
-      (lget 6) (lget vloc) (op 59) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 0)
-      (lget 6) (lget vloc) (i32 16) (op 118) (op 58) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 2)
-    (else)
+    (lget 10) (i32 4) (op 70) (if 64)
       (lget 6) (lget vloc) (op 54) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 0)
+    (else)
+      (lget 6) (lget vloc) (op 59) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 0)
+      (lget 10) (i32 3) (op 70) (if 64)
+        (lget 6) (lget vloc) (i32 16) (op 118) (op 58) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 2)
+      (end)
     (end)
     (lget 6) (lget 10) (op 106) (lset 6)
     (lget 7) (lget 10) (op 106) (lset 7)
@@ -288525,8 +288746,65 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     (lget 11) (lget 10) (op 106) (ltee 11)
     (i32 4) (op 106) (lget 9) (op 77) (xa-obj-wasm-br-if 0)))
 
+;; Emit tight Wasm32 bpp=1 PNG unfilter loops for Sub/FirstPaeth (1/6), Avg (3), FirstRowAvg (5, no pp load), Paeth (4).
+;; Uses i32 locals: 5=flt, 6=dp, 7=rp, 8=pp, 9=rb, 11=done, 12=cnt, 22=a, 23=c, 24=b, 25=pa/min, 26=pb, 27=pc, 28=pr.
+(def- xa-r5w-png-bpp1 (acc)
+  (xa-be-wasm-asm acc
+    (lget 9) (i32 0) (op 74) (if 64)
+      ;; Sub / FirstRowPaeth (1/6).
+      (lget 5) (i32 1) (op 70) (lget 5) (i32 6) (op 70) (op 114) (if 64)
+        (i32 0) (lset 22) (lget 9) (ltee 11) (lset 12)
+        (xa-obj-wasm-loop 64)
+          (lget 6) (lget 22) (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+          (xa-r5w-add32 6 1) (xa-r5w-add32 7 1)
+          (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+        (end)
+      (else)
+        ;; Avg (3).
+        (lget 5) (i32 3) (op 70) (if 64)
+          (i32 0) (lset 22) (lget 9) (ltee 11) (lset 12)
+          (xa-obj-wasm-loop 64)
+            (lget 6) (lget 22) (lget 8) (mem 45 0 0) (op 106) (i32 1) (op 118)
+            (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+            (xa-r5w-add32 6 1) (xa-r5w-add32 7 1) (xa-r5w-add32 8 1)
+            (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+          (end)
+        (else)
+          ;; FirstRowAvg (5): NEVER loads pp (local 8).
+          (lget 5) (i32 5) (op 70) (if 64)
+            (i32 0) (lset 22) (lget 9) (ltee 11) (lset 12)
+            (xa-obj-wasm-loop 64)
+              (lget 6) (lget 22) (i32 1) (op 118) (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+              (xa-r5w-add32 6 1) (xa-r5w-add32 7 1)
+              (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+            (end)
+          (else)
+            ;; Paeth (4): exact RFC 2083 tie-breaking.
+            (lget 5) (i32 4) (op 70) (if 64)
+              (i32 0) (lset 22) (i32 0) (lset 23) (lget 9) (ltee 11) (lset 12)
+              (xa-obj-wasm-loop 64)
+                (lget 8) (mem 45 0 0) (ltee 24) (lget 23) (op 107) (ltee 25)
+                (lget 22) (lget 23) (op 107) (ltee 26)
+                (op 106) (lset 27)
+                (lget 25) (i32 0) (op 72) (if 64) (i32 0) (lget 25) (op 107) (lset 25) (end)
+                (lget 26) (i32 0) (op 72) (if 64) (i32 0) (lget 26) (op 107) (lset 26) (end)
+                (lget 27) (i32 0) (op 72) (if 64) (i32 0) (lget 27) (op 107) (lset 27) (end)
+                (lget 22) (lset 28)
+                (lget 26) (lget 25) (op 72) (if 64) (lget 26) (lset 25) (lget 24) (lset 28) (end)
+                (lget 27) (lget 25) (op 72) (if 64) (lget 23) (lset 28) (end)
+                (lget 6) (lget 28) (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+                (lget 24) (lset 23)
+                (xa-r5w-add32 6 1) (xa-r5w-add32 7 1) (xa-r5w-add32 8 1)
+                (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+              (end)
+            (end)
+          (end)
+        (end)
+      (end)
+    (end)))
+
 ;; Emit SIMD128 `rt_r5_png_unfilter_hw(fbm, dp, rp, pp, rb) -> done`.
-;; Accelerates Up (16B/iter across all bpp) + Sub/FirstPaeth/Avg/FirstAvg/Paeth for bpp in {3, 4} (exact 3B stores).
+;; Accelerates Up (16B/iter across all bpp), bpp=1 tight loops, and bpp in {2, 3, 4} SIMD loops.
 (def- xa-r5w-png-unfilter-rec ()
   (let ((body
           (xa-be-wasm-asm nil
@@ -288545,8 +288823,13 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                 (end)
               (end)
             (else)
-              ;; bpp in {3, 4} and rb >= 4.
-              (lget 9) (i32 4) (op 79) (lget 10) (i32 3) (op 70) (lget 10) (i32 4) (op 70) (op 114) (op 113) (if 64)
+              (lget 10) (i32 1) (op 70) (if 64)
+                (xa-r5w-png-bpp1)
+              (else)
+                ;; bpp in {2, 3, 4} and rb >= 4.
+                (lget 9) (i32 4) (op 79)
+                (lget 10) (i32 2) (op 70) (lget 10) (i32 3) (op 70) (op 114) (lget 10) (i32 4) (op 70) (op 114)
+                (op 113) (if 64)
                 ;; Filter 4 (Paeth): exact RFC 2083 in i16x8 (v13=a_w, v14=c_w, v15=x_w, v16=b_w, v17..v21=scratch).
                 (lget 5) (i32 4) (op 70) (if 64)
                   (i32 0) (xa-obj-wasm-simd 17) (ltee 13) (lset 14)
@@ -288598,14 +288881,110 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                   (end)
                 (end)
               (end)
+              (end)
             (end)
             (lget 11) (op 173))))
-    ;; Params: 5 i64 (0..4); Locals: 8 i32 (5..12) + 9 v128 (13..21).
+    ;; Params: 5 i64 (0..4); Locals: 8 i32 (5..12) + 9 v128 (13..21) + 7 i32 (22..28).
     (list "rt_r5_png_unfilter_hw" (xa-r5w-rep 5 126 nil) (list 126)
-      (xa-r5w-rep 8 127 (xa-r5w-rep 9 123 nil)) body)))
+      (xa-r5w-rep 8 127 (xa-r5w-rep 9 123 (xa-r5w-rep 7 127 nil))) body)))
+
+;; Emit SIMD128 VP8L serial modes 5, 6, 10 (exact floor ~avgr_u(~a,~b)) and 12, 13 (exact ClampAddSubtract Full/Half).
+;; Locals: 4=op, 5=dp, 6=pp, 7=px, 8=done, 9=cnt, 10=v_ff/v_L, 11=v_L/v_TL, 12=v_T, 13=v_TR/v_df, 14=v_tmp.
+(def- xa-r5w-vp8l-ext (acc)
+  (xa-be-wasm-asm acc
+    ;; Mode 5: ~avgr_u(avgr_u(~L, ~TR), ~T) + res.
+    (lget 4) (i32 5) (op 70) (if 64)
+      (i32 -1) (xa-obj-wasm-simd 15) (lset 10)
+      (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+      (lget 7) (ltee 8) (lset 9)
+      (xa-obj-wasm-loop 64)
+        (lget 5)
+        (lget 11) (lget 10) (xa-obj-wasm-simd 81)
+        (lget 6) (xa-r5w-vld32z 8) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+        (lget 6) (xa-r5w-vld32z 4) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+        (lget 10) (xa-obj-wasm-simd 81)
+        (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+        (xa-r5w-vst-lane 90 0 0)
+        (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+        (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+      (end)
+    (else)
+      ;; Mode 6: ~avgr_u(~L, ~TL) + res.
+      (lget 4) (i32 6) (op 70) (if 64)
+        (i32 -1) (xa-obj-wasm-simd 15) (lset 10)
+        (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+        (lget 7) (ltee 8) (lset 9)
+        (xa-obj-wasm-loop 64)
+          (lget 5)
+          (lget 11) (lget 10) (xa-obj-wasm-simd 81)
+          (lget 6) (xa-r5w-vld32z 0) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+          (lget 10) (xa-obj-wasm-simd 81)
+          (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+          (xa-r5w-vst-lane 90 0 0)
+          (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+          (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+        (end)
+      (else)
+        ;; Mode 10: ~avgr_u(avgr_u(~L, ~TL), avgr_u(~T, ~TR)) + res.
+        (lget 4) (i32 10) (op 70) (if 64)
+          (i32 -1) (xa-obj-wasm-simd 15) (lset 10)
+          (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+          (lget 7) (ltee 8) (lset 9)
+          (xa-obj-wasm-loop 64)
+            (lget 5)
+            (lget 11) (lget 10) (xa-obj-wasm-simd 81)
+            (lget 6) (xa-r5w-vld32z 0) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+            (lget 6) (xa-r5w-vld32z 4) (lget 10) (xa-obj-wasm-simd 81)
+            (lget 6) (xa-r5w-vld32z 8) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+            (xa-obj-wasm-simd 123) (lget 10) (xa-obj-wasm-simd 81)
+            (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+            (xa-r5w-vst-lane 90 0 0)
+            (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+            (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+          (end)
+        (else)
+          ;; Mode 12 (ClampAddSubtractFull): narrow_u(L_w + T_w - TL_w) + res.
+          (lget 4) (i32 12) (op 70) (if 64)
+            (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+            (lget 7) (ltee 8) (lset 9)
+            (xa-obj-wasm-loop 64)
+              (lget 5)
+              (lget 11) (xa-obj-wasm-simd 137)
+              (lget 6) (xa-r5w-vld32z 4) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 142)
+              (lget 6) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 145) (ltee 12)
+              (lget 12) (xa-obj-wasm-simd 102)
+              (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+              (xa-r5w-vst-lane 90 0 0)
+              (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+              (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+            (end)
+          (else)
+            ;; Mode 13 (ClampAddSubtractHalf): av=(L+T)>>u1, df=av-TL, tr=(df+(df>>u15))>>s1, narrow_u(av+tr)+res.
+            (lget 4) (i32 13) (op 70) (if 64)
+              (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+              (lget 7) (ltee 8) (lset 9)
+              (xa-obj-wasm-loop 64)
+                (lget 11) (xa-obj-wasm-simd 137)
+                (lget 6) (xa-r5w-vld32z 4) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 142)
+                (i32 1) (xa-obj-wasm-simd 141) (ltee 12)
+                (lget 6) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 145) (ltee 13)
+                (lget 13) (i32 15) (xa-obj-wasm-simd 141) (xa-obj-wasm-simd 142)
+                (i32 1) (xa-obj-wasm-simd 140)
+                (lget 12) (xa-obj-wasm-simd 142) (lset 14)
+                (lget 5) (lget 14) (lget 14) (xa-obj-wasm-simd 102)
+                (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+                (xa-r5w-vst-lane 90 0 0)
+                (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+                (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+              (end)
+            (end)
+          (end)
+        (end)
+      (end)
+    (end)))
 
 ;; Emit SIMD128 `rt_r5_vp8l_xform_hw(opm, dp, pp, px) -> done`.
-;; Accelerates op 0 (SubtractGreen 4px/iter) and parallel ops 2, 3, 4, 8, 9 (4px/iter); returns 0 for serial ops.
+;; Accelerates op 0, parallel ops 2/3/4/8/9 (4px/iter), and serial ops 5/6/10/12/13.
 (def- xa-r5w-vp8l-xform-rec ()
   (let ((body
           (xa-be-wasm-asm nil
@@ -288654,13 +289033,15 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                       (lget 9) (i32 4) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
                     (end)
                   (end)
+                (else)
+                  (xa-r5w-vp8l-ext)
                 (end)
               (end)
             (end)
             (lget 8) (op 173))))
-    ;; Params: 4 i64 (0..3); Locals: 6 i32 (4..9) + 3 v128 (10..12).
+    ;; Params: 4 i64 (0..3); Locals: 6 i32 (4..9) + 5 v128 (10..14).
     (list "rt_r5_vp8l_xform_hw" (xa-r5w-rep 4 126 nil) (list 126)
-      (xa-r5w-rep 6 127 (xa-r5w-rep 3 123 nil)) body)))
+      (xa-r5w-rep 6 127 (xa-r5w-rep 5 123 nil)) body)))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Shared Wasm32 SIMD128 8x8 Transpose + IDCT/FDCT Helpers
