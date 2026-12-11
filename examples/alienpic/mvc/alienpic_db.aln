@@ -15,14 +15,207 @@
     apdbsession-follows apdbsession-comments apdbsession-hlc apdbsession-sync-count
     apdbsession-tx-seq apdbsession-wal apdbsession-next-cm-id apdbsession-photo-count
     apdb-open apdb-apply-bridge-json apdb-state-json apdb-photos-json apdb-search-json
-    apdb-wal-hex apdb-bytes-from-hex apdb-bytes-to-hex APDB-MAX-WAL-BYTES)
+    apdb-wal-hex apdb-bytes-from-hex apdb-bytes-to-hex APDB-MAX-WAL-BYTES
+    ApJVal AJStr AJInt AJBool AJNull apdb-quote-str apdb-parse-flat-obj apdb-obj-str apdb-obj-int)
 
   (import result :as res)
-  (import json :as json)
   (import db_mobile.log :as adml)
   (import db_mobile.registers :as reg)
   (import db_mobile.search_norm :as sn)
   (import touch.bridges :as br)
+
+  ;; Zero-float flat JSON codec (avoids pulling Ryu/f64 tables into lazy alienpic_db.wasm).
+  (data ApJVal
+    (AJStr (v str))
+    (AJInt (v i64))
+    (AJBool (v bool))
+    (AJNull))
+
+  (def- j-hex-dig ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  (def- j-hex-char ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  (def- j-quote-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (j-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (j-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 8) (j-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
+          ((fx= b 12) (j-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
+          ((fx= b 10) (j-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (j-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (j-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< b 32)
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (j-hex-char (fxshr b 4))))
+                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (j-hex-char (fxand b 15)))))
+             (j-quote-loop s (fx+ i 1) n sb3)))
+          (t (j-quote-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  (def apdb-quote-str ((s str)) -> str
+    (j-quote-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 34)))
+
+  (def- j-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (j-skip-ws s (fx+ i 1) n)
+          i))))
+
+  (def- j-read-hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n) -1
+      (let ((d0 (j-hex-dig (byte s i))) (d1 (j-hex-dig (byte s (fx+ i 1))))
+            (d2 (j-hex-dig (byte s (fx+ i 2)))) (d3 (j-hex-dig (byte s (fx+ i 3)))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0)) -1
+          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+
+  (def- j-push-utf8! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
+                            (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))
+      (t
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
+                              (fxor 128 (fxand (fxshr cp 12) 63)))
+           (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))))
+
+  (def- j-parse-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) str)
+    (if (fx>= i n) (res/Err "unterminated string")
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
+          ((fx< b 32) (res/Err "unescaped control"))
+          ((fx= b 92)
+           (if (fx>= (fx+ i 1) n) (res/Err "dangling escape")
+             (let ((e (byte s (fx+ i 1))))
+               (cond
+                 ((fx= e 34) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+                 ((fx= e 92) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+                 ((fx= e 47) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 47)))
+                 ((fx= e 98) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+                 ((fx= e 102) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+                 ((fx= e 110) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+                 ((fx= e 114) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+                 ((fx= e 116) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+                 ((fx= e 117)
+                  (let ((u1 (j-read-hex4 s (fx+ i 2) n)))
+                    (cond
+                      ((fx< u1 0) (res/Err "bad unicode escape"))
+                      ((and (fx>= u1 55296) (fx<= u1 56319))
+                       (if (and (fx<= (fx+ i 12) n) (fx= (byte s (fx+ i 6)) 92) (fx= (byte s (fx+ i 7)) 117))
+                         (let ((u2 (j-read-hex4 s (fx+ i 8) n)))
+                           (if (and (fx>= u2 56320) (fx<= u2 57343))
+                             (j-parse-str-loop s (fx+ i 12) n
+                               (j-push-utf8! sb (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
+                             (res/Err "bad low surrogate")))
+                         (res/Err "lone high surrogate")))
+                      ((and (fx>= u1 56320) (fx<= u1 57343)) (res/Err "lone low surrogate"))
+                      (t (j-parse-str-loop s (fx+ i 6) n (j-push-utf8! sb u1))))))
+                 (t (res/Err "invalid escape"))))))
+          (t (j-parse-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  (def- j-parse-str ((s str) (i i64) (n i64)) -> (res/Result (pair str i64) str)
+    (if (or (fx>= i n) (not (fx= (byte s i) 34)))
+      (res/Err "expected string")
+      (j-parse-str-loop s (fx+ i 1) n (strbuf-new 32))))
+
+  (def- j-parse-int-loop ((s str) (i i64) (n i64) (acc i64) (digs i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx>= i n)
+      (if (fx= digs 0) (res/Err "expected int") (res/Ok (cons acc i)))
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (if (fx> digs 15) (res/Err "int overflow")
+             (j-parse-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ digs 1))))
+          ((fx= digs 0) (res/Err "expected int"))
+          (t (res/Ok (cons acc i)))))))
+
+  (def- j-parse-val ((s str) (i i64) (n i64)) -> (res/Result (pair ApJVal i64) str)
+    (if (fx>= i n) (res/Err "unexpected eof")
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34)
+           (match (j-parse-str s i n)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr) (res/Ok (cons (AJStr (car pr)) (cdr pr))))))
+          ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "true"))
+           (res/Ok (cons (AJBool t) (fx+ i 4))))
+          ((and (fx<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "false"))
+           (res/Ok (cons (AJBool nil) (fx+ i 5))))
+          ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "null"))
+           (res/Ok (cons (AJNull) (fx+ i 4))))
+          ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
+           (let* ((neg (fx= b 45))
+                  (j (if neg (fx+ i 1) i)))
+             (if (and (fx< (fx+ j 1) n) (fx= (byte s j) 48)
+                      (fx>= (byte s (fx+ j 1)) 48) (fx<= (byte s (fx+ j 1)) 57))
+               (res/Err "leading zero")
+               (match (j-parse-int-loop s j n 0 0)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr)
+                  (let ((k (cdr pr)))
+                    (if (and (fx< k n) (or (fx= (byte s k) 46) (fx= (byte s k) 101) (fx= (byte s k) 69)))
+                      (res/Err "non-int number")
+                      (res/Ok (cons (AJInt (if neg (fx- 0 (car pr)) (car pr))) k)))))))))
+          (t (res/Err "unsupported json value"))))))
+
+  (def- j-parse-obj-loop ((s str) (i i64) (n i64) (acc (map str ApJVal)))
+      -> (res/Result (map str ApJVal) str)
+    (let ((p (j-skip-ws s i n)))
+      (match (j-parse-str s p n)
+        ((res/Err e) (res/Err e))
+        ((res/Ok kpr)
+         (let* ((k (car kpr))
+                (p1 (j-skip-ws s (cdr kpr) n)))
+           (cond
+             ((has acc k) (res/Err "duplicate key"))
+             ((or (fx>= p1 n) (not (fx= (byte s p1) 58))) (res/Err "expected colon"))
+             (t
+              (match (j-parse-val s (j-skip-ws s (fx+ p1 1) n) n)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vpr)
+                 (let* ((acc1 (put acc k (car vpr)))
+                        (p2 (j-skip-ws s (cdr vpr) n)))
+                   (cond
+                     ((fx>= p2 n) (res/Err "unterminated object"))
+                     ((fx= (byte s p2) 125)
+                      (if (fx= (j-skip-ws s (fx+ p2 1) n) n) (res/Ok acc1) (res/Err "trailing data")))
+                     ((fx= (byte s p2) 44) (j-parse-obj-loop s (fx+ p2 1) n acc1))
+                     (t (res/Err "expected comma or brace")))))))))))))
+
+  (def apdb-parse-flat-obj ((s str)) -> (res/Result (map str ApJVal) str)
+    (let* ((n (len s))
+           (p (j-skip-ws s 0 n)))
+      (if (or (fx>= p n) (not (fx= (byte s p) 123)))
+        (res/Err "expected object")
+        (let ((p1 (j-skip-ws s (fx+ p 1) n)))
+          (if (and (fx< p1 n) (fx= (byte s p1) 125))
+            (if (fx= (j-skip-ws s (fx+ p1 1) n) n) (res/Ok (map)) (res/Err "trailing data"))
+            (j-parse-obj-loop s p1 n (map)))))))
+
+  (def apdb-obj-str ((obj (map str ApJVal)) (k str) (dflt str)) -> str
+    (if (not (has obj k)) dflt
+      (match (get obj k) ((AJStr v) v) (_ dflt))))
+
+  (def apdb-obj-int ((obj (map str ApJVal)) (k str) (dflt i64)) -> i64
+    (if (not (has obj k)) dflt
+      (match (get obj k) ((AJInt v) v) (_ dflt))))
 
   ;; Canonical 64-byte-safe touch.bridge.db.v1 store identifier (ALIEN-DB-MOBILE-STORAGE-DESIGN §10).
   (def APDB-STORE-ID () -> str "alienpic_main")
@@ -450,13 +643,12 @@
 
   ;; Apply one touch.bridge.db.v1 flat JSON request, updating registers and appending an ADML v1 frame.
   (def apdb-apply-bridge-json ((sess ApDbSession) (req-json str)) -> (res/Result ApDbSession str)
-    (let ((pr (json/parse-unique req-json)))
-      (if (or (not (car pr)) (not (mapp (cdr pr))))
-        (res/Err "invalid bridge json")
-        (let* ((obj (cdr pr))
-               (st-id (json/json-get-str obj "store" ""))
-               (mode (json/json-get-str obj "mode" ""))
-               (query (json/json-get-str obj "query" "")))
+    (match (apdb-parse-flat-obj req-json)
+      ((res/Err _) (res/Err "invalid bridge json"))
+      ((res/Ok obj)
+       (let* ((st-id (apdb-obj-str obj "store" ""))
+              (mode (apdb-obj-str obj "mode" ""))
+              (query (apdb-obj-str obj "query" "")))
           (cond
             ((not (fx= (br/bridge-valid-id? st-id) (br/BRIDGE-OK)))
              (res/Err "invalid touch.bridge.db.v1 store id"))
@@ -505,7 +697,7 @@
       (reverse acc)
       (let* ((c (car cms))
              (item (cat "{\"pid\":" (str (apcomment-pid c))
-                        ",\"body\":" (json/quote-str (apcomment-body c)) "}")))
+                        ",\"body\":" (apdb-quote-str (apcomment-body c)) "}")))
         (collect-comments-loop (cdr cms) (cons item acc)))))
 
   (def- ints->json-arr ((xs (list i64)) (acc (list str))) -> str
@@ -523,7 +715,7 @@
            (follows (collect-reg-keys (map-keys fm) fm t nil))
            (cm-js (collect-comments-loop (apdbsession-comments sess) nil))
            (h (apdbsession-hlc sess)))
-      (cat "{\"ok\":true,\"store\":" (json/quote-str (APDB-STORE-ID))
+      (cat "{\"ok\":true,\"store\":" (apdb-quote-str (APDB-STORE-ID))
            ",\"tx\":" (str (apdbsession-tx-seq sess))
            ",\"wal_bytes\":" (str (len (apdbsession-wal sess)))
            ",\"photos\":" (str (apdbsession-photo-count sess))
@@ -540,7 +732,7 @@
     (cat "{\"id\":" (str (apphotorow-id p))
          ",\"world\":" (str (apphotorow-world p))
          ",\"creator\":" (str (apphotorow-creator p))
-         ",\"title\":" (json/quote-str (apphotorow-title p))
+         ",\"title\":" (apdb-quote-str (apphotorow-title p))
          ",\"likes\":" (str (apphotorow-likes p)) "}"))
 
   (def- collect-photos-range ((ks (list i64)) (pm (map i64 ApPhotoRow)) (after-pk i64) (lim i64)
@@ -660,7 +852,7 @@
              (item (cat "{\"id\":" (str (apphotorow-id p))
                         ",\"world\":" (str (apphotorow-world p))
                         ",\"creator\":" (str (apphotorow-creator p))
-                        ",\"title\":" (json/quote-str (apphotorow-title p))
+                        ",\"title\":" (apdb-quote-str (apphotorow-title p))
                         ",\"score_milli\":" (str (apsearchhit-score-milli h)) "}")))
         (hits-to-json (cdr hits) (fx- lim 1) (cons item acc)))))
 
@@ -668,11 +860,11 @@
     (let ((lim (cond ((fx> limit 50) 50) ((fx< limit 1) 1) (t limit))))
       (match (sn/tokenize-query query)
         ((res/Err e)
-         (cat "{\"ok\":false,\"error\":" (json/quote-str (sn/norm-err-msg e)) ",\"count\":0,\"hits\":[]}"))
+         (cat "{\"ok\":false,\"error\":" (apdb-quote-str (sn/norm-err-msg e)) ",\"count\":0,\"hits\":[]}"))
         ((res/Ok tq)
          (let ((qtoks (sn/tokenizedquery-tokens tq)))
            (if (null qtoks)
-             (cat "{\"ok\":true,\"query\":" (json/quote-str query) ",\"count\":0,\"hits\":[]}")
+             (cat "{\"ok\":true,\"query\":" (apdb-quote-str query) ",\"count\":0,\"hits\":[]}")
              (let* ((pm (apdbsession-photos sess))
                     (ks (sort-i64 (map-keys pm)))
                     (built (build-docs-loop ks pm (apdbsession-comments sess) nil 0))
@@ -682,6 +874,6 @@
                     (hits (score-all-docs docs docs qtoks (sn/tokenizedquery-ends-with-sep tq)
                                           n-docs avg-len nil))
                     (top (hits-to-json hits lim nil)))
-               (cat "{\"ok\":true,\"query\":" (json/quote-str query)
+               (cat "{\"ok\":true,\"query\":" (apdb-quote-str query)
                     ",\"count\":" (str (len hits))
                     ",\"hits\":[" (join-strs top ",") "]}")))))))))

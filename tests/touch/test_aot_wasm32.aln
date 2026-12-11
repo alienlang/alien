@@ -187,6 +187,36 @@
                       "w24b pair/tail-fuel/chk-fx2 stubs non-empty")
          (assert-true (wa/wasm-aot-ok? r-pair) "w24b pair/cstr/tail-loop app compiles cleanly"))))
 
+;; Wave 25B regression tests: compact i32 helpers (vec-get-i, eq-i32, add-i, mk-effect-ic, mk-vnode-n),
+;; INT32_MIN negation fallback, arity checks, and vnode arity 2..7 compilation.
+(def- test-w25b-compact-helpers () -> bool !io
+  (let* ((f-vg (ws/build-local-vec-get-i-fn 12))
+         (f-eq (ws/build-local-eq-i32-fn 71))
+         (f-ad (ws/build-local-add-i-fn 52))
+         (f-ef (ws/build-local-mk-effect-ic-fn 43 47 89))
+         (f-vn2 (ws/build-local-mk-vnode-n-fn 21 2))
+         (f-vn7 (ws/build-local-mk-vnode-n-fn 21 7))
+         (src (cat "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event))\n"
+                   "  (let* ((n (State-n s))\n"
+                   "         (v (vec 10 20 30))\n"
+                   "         (a (+ n 2147483647))\n"
+                   "         (b (- n -2147483648))\n"
+                   "         (c (+ -5 n))\n"
+                   "         (d (if (= n -2147483648) (vec-get v 0) (vec-get v 2)))\n"
+                   "         (e (case n ((0 -1) 7) (else 9))))\n"
+                   "    (cons (make-State (+ (+ (+ a b) (+ c d)) e)) (vec (make-effect 3 \"light\")))))\n"
+                   "(def view ((s State))\n"
+                   "  (v-node 2 1 (vec (make-prop 1 (State-n s))) nil\n"
+                   "    (vec (v-node 4 2 nil nil nil nil nil)) (default-style) nil))\n"))
+         (r (wa/aot-wasm32-compile-src src)))
+    (progn
+      (assert-true (and (fx> (len f-vg) 8) (fx> (len f-eq) 8) (fx> (len f-ad) 8)
+                        (fx> (len f-ef) 12) (fx> (len f-vn2) 15) (fx> (len f-vn7) 30))
+                   "w25b compact helper bodies non-empty")
+      (assert-true (wa/wasm-aot-ok? r) "w25b i32 helpers & INT32_MIN fallback compile cleanly"))))
+
 ;; Entrypoint for test_aot_wasm32.
 (def main () -> i64 !io
   (progn
@@ -195,5 +225,6 @@
     (test-opt-case-metering)
     (test-aot-emit)
     (test-w24b-peephole-and-stubs)
+    (test-w25b-compact-helpers)
     (print "AOT_WASM32_TESTS_OK")
     0))

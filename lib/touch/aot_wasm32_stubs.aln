@@ -17,14 +17,14 @@
   (import touch.aot_wasm32_enc :as we)
   (export build-local-trap-fn build-local-err-fn build-local-leave-fn build-local-store4-fn build-local-store1-fn build-local-obj-ptr-fn build-local-mk-pair-fn
           build-local-mk-pair-ii-fn build-local-mk-pair-i-fn build-local-mk-pair-icstr-fn build-local-mk-pair-cstr-fn
-          build-local-mk-vec-fn build-local-mk-vec-n-fn build-local-mk-struct-n-fn build-local-car-fn build-local-cdr-fn
-          build-local-vec-get-fn build-local-vec-len-fn build-local-struct-get-fn
+          build-local-mk-vec-fn build-local-mk-vec-n-fn build-local-mk-vnode-n-fn build-local-mk-struct-n-fn build-local-car-fn build-local-cdr-fn
+          build-local-vec-get-fn build-local-vec-get-i-fn build-local-vec-len-fn build-local-struct-get-fn
           build-local-vec-push-fn build-local-vec-set-fn build-local-mk-struct-fn
           build-local-struct-tag-of-fn build-local-struct-pred-fn
           build-local-str-byte-len-fn build-local-str-eq-fn build-local-str-cat-fn
           build-local-str-from-int-fn build-local-const-str-fn
-          build-local-mk-effect-fn build-local-freeze-fn build-local-enter-fn
-          build-local-tail-fuel-fn build-local-chk-fx2-fn build-local-arith-fn build-local-arith-fn2)
+          build-local-mk-effect-fn build-local-mk-effect-ic-fn build-local-freeze-fn build-local-enter-fn
+          build-local-tail-fuel-fn build-local-chk-fx2-fn build-local-eq-i32-fn build-local-add-i-fn build-local-arith-fn build-local-arith-fn2)
 
   ;; Byte-stream builder helpers using !strbuf directly (zero intermediate lists).
   (def- op! ((sb !strbuf) (code i64)) -> !strbuf (strbuf-push-byte! sb code))
@@ -80,6 +80,40 @@
                                     (we/OP-LOCAL-GET) 1) (we/OP-I32-ADD)))
            ((s1 !strbuf) (op! (mem! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-I64-STORE) 3 0) (we/OP-END))))
       (wrap-fn (we/u32-leb 0) (strbuf-to-str s1))))
+
+  ;; Constant-index vec-get helper: (v:i64, idx:i32) -> i64 (skips idx tag-check + shift).
+  (def build-local-vec-get-i-fn ((fn-vec-get i64)) -> str
+    (let* (((s0 !strbuf) (opu! (opu! (strbuf-new 32) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0))
+           ((s1 !strbuf) (op! (opu! s0 (we/OP-LOCAL-GET) 1) (we/OP-I64-EXTEND-I32-S)))
+           ((s2 !strbuf) (op! (opu! (opu! s1 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-vec-get) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s2))))
+
+  ;; Boxed AmVal equality against signed 32-bit fixnum: (a:i64, k:i32) -> AmVal (delegates to __w_eq_imm).
+  (def build-local-eq-i32-fn ((fn-eq-imm i64)) -> str
+    (let* (((s0 !strbuf) (op! (opu! (opu! (strbuf-new 24) (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
+                              (we/OP-I64-EXTEND-I32-S)))
+           ((s1 !strbuf) (op! (opu! (op! (opi64! s0 3) (we/OP-I64-SHL)) (we/OP-CALL) fn-eq-imm) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s1))))
+
+  ;; Compact add/sub with signed 32-bit immediate: (a:i64, k:i32) -> AmVal (delegates to __w_add).
+  (def build-local-add-i-fn ((fn-add i64)) -> str
+    (let* (((s0 !strbuf) (op! (opu! (opu! (strbuf-new 24) (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
+                              (we/OP-I64-EXTEND-I32-S)))
+           ((s1 !strbuf) (op! (opu! (op! (opi64! s0 3) (we/OP-I64-SHL)) (we/OP-CALL) fn-add) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s1))))
+
+  ;; Compact effect helper for constant kind & cstr payload: (kind:i32, cidx:i32) -> AmVal.
+  ;; Local 2: payload str (i64).
+  (def build-local-mk-effect-ic-fn ((fn-cstr i64) (fn-mk-eff i64) (fn-err i64)) -> str
+    (let* ((locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I64))))
+           ((s0 !strbuf) (opu! (opu! (opu! (strbuf-new 48) (we/OP-LOCAL-GET) 1) (we/OP-CALL) fn-cstr)
+                               (we/OP-LOCAL-SET) 2))
+           ((s1 !strbuf) (opu! (opu! s0 (we/OP-CALL) fn-err) (we/OP-IF) 64))
+           ((s2 !strbuf) (op! (op! (opi64! s1 1) (we/OP-RETURN)) (we/OP-END)))
+           ((s3 !strbuf) (op! (opi64! (op! (opu! s2 (we/OP-LOCAL-GET) 0) (we/OP-I64-EXTEND-I32-S)) 3)
+                              (we/OP-I64-SHL)))
+           ((s4 !strbuf) (op! (opu! (opu! s3 (we/OP-LOCAL-GET) 2) (we/OP-CALL) fn-mk-eff) (we/OP-END))))
+      (wrap-fn locs (strbuf-to-str s4))))
 
   ;; Helper 26: __w_obj_ptr(v:i64, tag:i32) -> i32 (0 on provenance miss); reads cur_ctx=global 3.
   ;; Verifies tag, 32-bit pointer range, 8-byte alignment, and full header+payload
@@ -232,6 +266,24 @@
               (op! (opu! (ops! (opu! s1 (we/OP-LOCAL-GET) sp-loc) (we/OP-I32-CONST) n)
                          (we/OP-CALL) fn-target)
                    (we/OP-END)))))
+      (wrap-fn locs (strbuf-to-str s2))))
+
+  ;; Fixed-arity operand-stack vnode constructor taking kind:i32 + e1..e{n-1}:i64 -> i64.
+  (def build-local-mk-vnode-n-fn ((fn-target i64) (n i64)) -> str
+    (let* ((sp-loc n)
+           (locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
+           ((s0 !strbuf) (opu! (opu! (strbuf-new 96) (we/OP-GLOBAL-GET) 1) (we/OP-LOCAL-TEE) sp-loc))
+           ((s0a !strbuf) (mem! (op! (opi64! (op! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-I64-EXTEND-I32-S)) 3)
+                                     (we/OP-I64-SHL))
+                                (we/OP-I64-STORE) 3 0))
+           ((s1 !strbuf) (emit-vec-n-stores! s0a sp-loc 1 n))
+           ((s2 !strbuf)
+            (op! (opu! (opu! (ops! (opu! (opu! s1 (we/OP-GLOBAL-GET) 3)
+                                         (we/OP-LOCAL-GET) sp-loc)
+                                   (we/OP-I32-CONST) n)
+                             (we/OP-GLOBAL-GET) 4)
+                       (we/OP-CALL) fn-target)
+                 (we/OP-END))))
       (wrap-fn locs (strbuf-to-str s2))))
 
   ;; Fixed-arity operand-stack struct constructor __w_mk_struct_n(tag:i32, f0..f{n-1}:i64) -> i64.

@@ -33,6 +33,11 @@ static size_t fwd_single_words(uint32_t arena_bytes) {
     return (size_t)arena_bytes / 8U;
 }
 
+static void slab_take_arena(SlabCursor *c, AmArena *dst, size_t bytes, uint8_t id) {
+    uint8_t *p = slab_take(c, bytes);
+    if (dst != NULL) am_arena_init(dst, p, bytes, id);
+}
+
 /* Computes the slab size and, when app != NULL, carves every buffer.
  * cfg MUST be non-NULL and have already passed am_slab_config_valid(). */
 static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
@@ -40,21 +45,17 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
     c.base = base;
     c.off = 0;
     (void)slab_take(&c, sizeof(AmApp));
-    uint8_t *p = slab_take(&c, cfg->frame_arena_bytes);
-    if (app != NULL) am_arena_init(&app->frame, p, cfg->frame_arena_bytes, AM_ARENA_FRAME);
+    slab_take_arena(&c, app ? &app->frame : NULL, cfg->frame_arena_bytes, AM_ARENA_FRAME);
     for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, cfg->state_nursery_bytes);
-        if (app != NULL) am_arena_init(&app->nursery[i], p, cfg->state_nursery_bytes,
-                                       (uint8_t)(AM_ARENA_STATE_0 + i));
+        slab_take_arena(&c, app ? &app->nursery[i] : NULL, cfg->state_nursery_bytes,
+                        (uint8_t)(AM_ARENA_STATE_0 + i));
     }
     for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, cfg->old_gen_bytes);
-        if (app != NULL) am_arena_init(&app->old_gen[i], p, cfg->old_gen_bytes,
-                                       (uint8_t)(AM_ARENA_OLD_0 + i));
+        slab_take_arena(&c, app ? &app->old_gen[i] : NULL, cfg->old_gen_bytes,
+                        (uint8_t)(AM_ARENA_OLD_0 + i));
     }
-    p = slab_take(&c, cfg->layout_scratch_bytes);
-    if (app != NULL) am_arena_init(&app->scratch, p, cfg->layout_scratch_bytes, AM_ARENA_SCRATCH_ID);
-    p = slab_take(&c, cfg->patch_buf_bytes);
+    slab_take_arena(&c, app ? &app->scratch : NULL, cfg->layout_scratch_bytes, AM_ARENA_SCRATCH_ID);
+    uint8_t *p = slab_take(&c, cfg->patch_buf_bytes);
     if (app != NULL) app->patch_buf = p;
     p = slab_take(&c, cfg->effect_buf_bytes);
     if (app != NULL) app->effect_buf = p;
