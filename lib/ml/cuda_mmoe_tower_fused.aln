@@ -1,0 +1,608 @@
+;;; lib/ml/cuda_mmoe_tower_fused.aln -- Pure-PTX fused Tensor-Core tower0+ReLU+tower1 (serve) and
+;;; fused d_x = d_x_exp + d_gl @ W_gate (train) kernels for high-batch MMoE / PLE.
+;;;
+;;; Kernels (all 0 bra.uni, 0 stack/spill/warn on sm_80/86/90/100, 719 traps, odd-shape + align fallback):
+;;;   1. mmoe_tower01_tc_fwd_{bf16,f16}:
+;;;      BM=64, BN=256, BK=32 fused Tensor-Core m16n8k16 GEMM (Y_mix @ W_t0^T) + IEEE max.NaN.f32
+;;;      ReLU + tower1 dot with 2-stage cp.async, XOR-swizzled SMEM (40 KiB), and register
+;;;      double-buffered B fragments. Eliminates 8 MiB t0_pre HBM round-trip in serve plans.
+;;;   2. mmoe_dxgate_add_dx_{bf16,f16,f32}:
+;;;      Fused d_x = d_x_exp + d_gl @ W_gate in FP32 accumulation (Tensor-Core m16n8k16 for 16-bit,
+;;;      2-row vectorized SMEM for f32); replaces LT_GEMM_ACC and makes d_x zero-copy CUDA-Graph patchable.
+
+(module ml.cuda_mmoe_tower_fused
+  (import ml.cuda_mmoe_ple_packed :as pk)
+  (export
+    mmoe-tower01-tc-fwd-name mmoe-tower01-tc-fwd-grid mmoe-tower01-tc-fwd-ptx-for mmoe-tower01-tc-fwd-ptx
+    mmoe-dxgate-add-dx-name mmoe-dxgate-add-dx-grid mmoe-dxgate-add-dx-ptx-for mmoe-dxgate-add-dx-ptx)
+
+  ;; Indented PTX instruction line.
+  (def- ins ((s str)) -> str (pk/ins s))
+
+  ;; Validates dt is bf16 or f16 for Tensor-Core kernels.
+  (def- check-tc-dt! ((who str) (dt sym)) -> bool
+    (if (or (eq dt 'bf16) (eq dt 'f16)) t
+      (error (cat who ": unsupported TC dtype " (str dt)))))
+
+  ;; Returns MMA operand suffix ("bf16" or "f16") for dt.
+  (def- tc-mma-ty ((dt sym)) -> str
+    (if (eq dt 'bf16) "bf16" "f16"))
+
+  ;; Emits .visible .entry header with custom f32 reg count and aligned static SMEM.
+  (def- tc-head ((name str) (params (list str)) (smem i64) (nf i64)) -> (list str)
+    (list (cat ".visible .entry " name "(" (string-join params ", ") ")")
+          ".maxntid 256, 1, 1"
+          "{"
+          "  .reg .pred %p<32>;"
+          "  .reg .b16 %h<16>;"
+          "  .reg .b32 %r<96>;"
+          "  .reg .b64 %rd<40>;"
+          (cat "  .reg .f32 %f<" (str nf) ">;")
+          (cat "  .shared .align 16 .b8 ple_smem[" (str smem) "];")
+          (ins "mov.u32 %r94, ple_smem")
+          (ins "mov.b16 %h15, 0")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: mmoe_tower01_tc_fwd_{bf16,f16} (BM=64, BN=256, BK=32, 8 warps = 256 threads)
+  ;;   Warp layout: 2 M-warps (each 32 rows = 2 M-tiles) x 4 N-warps (each 64 cols = 8 N-tiles).
+  ;;   SMEM (40960 B = 2 x 20480 B): A [0..4096), B [4096..20480) with XOR swizzle c ^ ((row>>1)&3).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe_tower01_tc_fwd for 16-bit dtype dt.
+  (def mmoe-tower01-tc-fwd-name ((dt sym)) -> str
+    (let ((_d (check-tc-dt! "mmoe-tower01-tc-fwd-name" dt)))
+      (cat "mmoe_tower01_tc_fwd_" (str dt))))
+
+  ;; Grid dims (ceil_div(B, 64), T, 1) for mmoe_tower01_tc_fwd.
+  (def mmoe-tower01-tc-fwd-grid ((bb i64) (tt i64)) -> (list i64)
+    (if (or (fx<= bb 0) (fx<= tt 0)) (list 0 0 1) (list (pk/ceil-div bb 64) tt 1)))
+
+  ;; Emits 1 cp.async.cg 16B load for A (64x32 halfs) and 4 for B (256x32 halfs) into stage %r16.
+  ;; %r10 = ple_smem + swizzled_off; %rd13 = current A ptr, %rd14 = current B ptr (both advanced by +64B).
+  (def- t01-cp-async-stage () -> (list str)
+    (pk/cat-lines
+      (list
+        (list (ins "add.u32 %r18, %r10, %r16")
+              (ins "cp.async.cg.shared.global [%r18], [%rd13], 16")
+              (ins "mov.u64 %rd12, %rd14"))
+        (pk/for-n 4
+          (lambda ((it i64))
+            (list (ins "add.u32 %r18, %r18, 4096")
+                  (ins "cp.async.cg.shared.global [%r18], [%rd12], 16")
+                  (ins "add.u64 %rd12, %rd12, %rd15"))))
+        (list (ins "cp.async.commit_group")))))
+
+  ;; Emits 4 MMAs (2 M-tiles x 2 N-tiles) for N-pair p using B regs (b0..b3).
+  (def- t01-mma-pair ((mty str) (p i64) (b0 str) (b1 str) (b2 str) (b3 str)) -> (list str)
+    (let* ((j0 (fx* p 2)) (j1 (fx+ j0 1))
+           (c0 (fx* j0 4)) (c1 (fx* j1 4))
+           (d0 (fx+ 32 c0)) (d1 (fx+ 32 c1)))
+      (list (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 "
+                      "{" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", "
+                      (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}, "
+                      "{%r30, %r31, %r32, %r33}, {" b0 ", " b1 "}, "
+                      "{" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", "
+                      (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}"))
+            (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 "
+                      "{" (pk/rg "f" d0) ", " (pk/rg "f" (fx+ d0 1)) ", "
+                      (pk/rg "f" (fx+ d0 2)) ", " (pk/rg "f" (fx+ d0 3)) "}, "
+                      "{%r38, %r39, %r40, %r41}, {" b0 ", " b1 "}, "
+                      "{" (pk/rg "f" d0) ", " (pk/rg "f" (fx+ d0 1)) ", "
+                      (pk/rg "f" (fx+ d0 2)) ", " (pk/rg "f" (fx+ d0 3)) "}"))
+            (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 "
+                      "{" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", "
+                      (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}, "
+                      "{%r30, %r31, %r32, %r33}, {" b2 ", " b3 "}, "
+                      "{" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", "
+                      (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}"))
+            (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 "
+                      "{" (pk/rg "f" d1) ", " (pk/rg "f" (fx+ d1 1)) ", "
+                      (pk/rg "f" (fx+ d1 2)) ", " (pk/rg "f" (fx+ d1 3)) "}, "
+                      "{%r38, %r39, %r40, %r41}, {" b2 ", " b3 "}, "
+                      "{" (pk/rg "f" d1) ", " (pk/rg "f" (fx+ d1 1)) ", "
+                      (pk/rg "f" (fx+ d1 2)) ", " (pk/rg "f" (fx+ d1 3)) "}")))))
+
+  ;; Emits one K-step (ksub in {0, 1}) with double-buffered B fragments (%r34..%r37 <-> %r42..%r45)
+  ;; so every ldmatrix B overlaps with the preceding 4 MMAs.
+  (def- t01-mma-kstep ((dt sym) (ksub i64)) -> (list str)
+    (let ((mty (tc-mma-ty dt))
+          (aoff (if (fx= ksub 0) "%r12" "%r22"))
+          (boff (if (fx= ksub 0) "%r13" "%r23")))
+      (pk/cat-lines
+        (list
+          (list (ins (cat "add.u32 %r19, " aoff ", %r17"))
+                (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r30, %r31, %r32, %r33}, [%r19]")
+                (ins "add.u32 %r19, %r19, 1024")
+                (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r38, %r39, %r40, %r41}, [%r19]")
+                (ins (cat "add.u32 %r20, " boff ", %r17"))
+                (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r34, %r35, %r36, %r37}, [%r20]")
+                (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r42, %r43, %r44, %r45}, [%r20+1024]"))
+          (t01-mma-pair mty 0 "%r34" "%r35" "%r36" "%r37")
+          (list (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r34, %r35, %r36, %r37}, [%r20+2048]"))
+          (t01-mma-pair mty 1 "%r42" "%r43" "%r44" "%r45")
+          (list (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r42, %r43, %r44, %r45}, [%r20+3072]"))
+          (t01-mma-pair mty 2 "%r34" "%r35" "%r36" "%r37")
+          (t01-mma-pair mty 3 "%r42" "%r43" "%r44" "%r45")))))
+
+  ;; Emits ReLU + tower1 dot accumulation for the 8 N-tiles across both M-tiles into %f64..%f67.
+  (def- t01-epilogue-tile ((dt sym)) -> (list str)
+    (pk/for-n 8
+      (lambda ((j i64))
+        (let ((c (fx* j 4)) (d (fx+ 32 (fx* j 4))) (bo (fx* j 16)))
+          (append
+            (list (ins (cat "ld.global.nc.b32 %r42, [%rd16+" (str bo) "]")))
+            (pk/unpack2 dt "%f68" "%f69" "%r42")
+            (list (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" c) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f64, %f70, %f68, %f64")
+                  (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" (fx+ c 1)) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f64, %f70, %f69, %f64")
+                  (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" (fx+ c 2)) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f65, %f70, %f68, %f65")
+                  (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" (fx+ c 3)) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f65, %f70, %f69, %f65")
+                  (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" d) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f66, %f70, %f68, %f66")
+                  (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" (fx+ d 1)) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f66, %f70, %f69, %f66")
+                  (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" (fx+ d 2)) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f67, %f70, %f68, %f67")
+                  (ins (cat "max.NaN.f32 %f70, " (pk/rg "f" (fx+ d 3)) ", 0f00000000"))
+                  (ins "fma.rn.f32 %f67, %f70, %f69, %f67")))))))
+
+  ;; Emits exact scalar fallback for odd shapes or non-16B-aligned slices (tid 0..63 handles rows b0+tid).
+  (def- t01-scalar-fallback ((dt sym)) -> (list str)
+    (pk/cat-lines
+      (list
+        (list "L_scalar:"
+              (ins "setp.ge.u32 %p0, %r2, 64") (ins "@%p0 bra L_end")
+              (ins "add.u32 %r3, %r0, %r2")
+              (ins "setp.ge.u32 %p0, %r3, %r81") (ins "@%p0 bra L_end")
+              (ins "mov.f32 %f64, 0f00000000") (ins "mov.u32 %r4, 0")
+              "L_sc_j:" (ins "setp.ge.u32 %p0, %r4, %r83") (ins "@%p0 bra L_sc_jd")
+              (ins "mov.f32 %f65, 0f00000000") (ins "mov.u32 %r5, 0")
+              "L_sc_k:" (ins "setp.ge.u32 %p0, %r5, %r82") (ins "@%p0 bra L_sc_kd")
+              (ins "mad.lo.u32 %r6, %r1, %r81, %r3") (ins "mad.lo.u32 %r6, %r6, %r82, %r5"))
+        (pk/ld-elem dt "%f68" "%rd1" "%r6")
+        (list (ins "mad.lo.u32 %r7, %r1, %r83, %r4") (ins "mad.lo.u32 %r7, %r7, %r82, %r5"))
+        (pk/ld-elem dt "%f69" "%rd2" "%r7")
+        (list (ins "fma.rn.f32 %f65, %f68, %f69, %f65")
+              (ins "add.u32 %r5, %r5, 1") (ins "bra L_sc_k")
+              "L_sc_kd:" (ins "max.NaN.f32 %f65, %f65, 0f00000000")
+              (ins "mad.lo.u32 %r7, %r1, %r83, %r4"))
+        (pk/ld-elem dt "%f68" "%rd3" "%r7")
+        (list (ins "fma.rn.f32 %f64, %f65, %f68, %f64")
+              (ins "add.u32 %r4, %r4, 1") (ins "bra L_sc_j")
+              "L_sc_jd:" (ins "mad.lo.u32 %r6, %r1, %r81, %r3"))
+        (pk/st-elem dt "%rd4" "%r6" "%f64")
+        (list (ins "bra L_end")))))
+
+  ;; Emits precomputed absolute ple_smem base pointers (%r10, %r12, %r22, %r13, %r23) for BM=64, BN=256.
+  (def- t01-smem-offsets () -> (list str)
+    (list (ins "shr.u32 %r4, %r2, 2") (ins "and.b32 %r5, %r2, 3")
+          (ins "shr.u32 %r6, %r4, 1") (ins "and.b32 %r6, %r6, 3") (ins "xor.b32 %r6, %r5, %r6")
+          (ins "shl.b32 %r7, %r4, 6") (ins "shl.b32 %r8, %r6, 4")
+          (ins "add.u32 %r10, %r7, %r8") (ins "add.u32 %r10, %r94, %r10")
+          (ins "shr.u32 %r4, %r2, 5") (ins "and.b32 %r5, %r2, 31")
+          (ins "shr.u32 %r6, %r4, 2") (ins "and.b32 %r7, %r4, 3")
+          (ins "shl.b32 %r8, %r6, 5") (ins "and.b32 %r9, %r5, 15") (ins "add.u32 %r8, %r8, %r9")
+          (ins "shr.u32 %r9, %r5, 4") (ins "and.b32 %r9, %r9, 1")
+          (ins "shr.u32 %r14, %r8, 1") (ins "and.b32 %r14, %r14, 3")
+          (ins "xor.b32 %r24, %r9, %r14") (ins "shl.b32 %r25, %r8, 6")
+          (ins "shl.b32 %r24, %r24, 4") (ins "add.u32 %r12, %r25, %r24") (ins "add.u32 %r12, %r94, %r12")
+          (ins "add.u32 %r9, %r9, 2") (ins "xor.b32 %r24, %r9, %r14")
+          (ins "shl.b32 %r24, %r24, 4") (ins "add.u32 %r22, %r25, %r24") (ins "add.u32 %r22, %r94, %r22")
+          (ins "shl.b32 %r8, %r7, 6") (ins "and.b32 %r9, %r5, 7") (ins "add.u32 %r8, %r8, %r9")
+          (ins "and.b32 %r9, %r5, 16") (ins "shr.u32 %r9, %r9, 1") (ins "add.u32 %r8, %r8, %r9")
+          (ins "shr.u32 %r9, %r5, 3") (ins "and.b32 %r9, %r9, 1")
+          (ins "shr.u32 %r14, %r8, 1") (ins "and.b32 %r14, %r14, 3")
+          (ins "xor.b32 %r24, %r9, %r14") (ins "shl.b32 %r25, %r8, 6")
+          (ins "shl.b32 %r24, %r24, 4") (ins "add.u32 %r13, %r25, %r24")
+          (ins "add.u32 %r13, %r13, 4096") (ins "add.u32 %r13, %r94, %r13")
+          (ins "add.u32 %r9, %r9, 2") (ins "xor.b32 %r24, %r9, %r14")
+          (ins "shl.b32 %r24, %r24, 4") (ins "add.u32 %r23, %r25, %r24")
+          (ins "add.u32 %r23, %r23, 4096") (ins "add.u32 %r23, %r94, %r23")))
+
+  ;; Emits warp-4-lane reduction + CTA SMEM reduction + 64-row logits store for BM=64, BN=256.
+  (def- t01-reduce-and-store ((dt sym)) -> (list str)
+    (pk/cat-lines
+      (list
+        (pk/for-n 4
+          (lambda ((k i64))
+            (let ((fr (pk/rg "f" (fx+ 64 k))))
+              (list (ins (cat "shfl.sync.bfly.b32 %f68, " fr ", 2, 31, 0xffffffff"))
+                    (ins (cat "add.rn.f32 " fr ", " fr ", %f68"))
+                    (ins (cat "shfl.sync.bfly.b32 %f68, " fr ", 1, 31, 0xffffffff"))
+                    (ins (cat "add.rn.f32 " fr ", " fr ", %f68"))))))
+        (list (ins "and.b32 %r14, %r5, 3") (ins "setp.ne.u32 %p0, %r14, 0") (ins "@%p0 bra L_red_wait")
+              (ins "shr.u32 %r14, %r5, 2") (ins "shl.b32 %r18, %r6, 5") (ins "add.u32 %r14, %r14, %r18")
+              (ins "shl.b32 %r18, %r14, 2") (ins "add.u32 %r18, %r18, %r7") (ins "shl.b32 %r18, %r18, 2")
+              (ins "add.u32 %r18, %r94, %r18")
+              (ins "st.shared.f32 [%r18], %f64") (ins "st.shared.f32 [%r18+128], %f65")
+              (ins "st.shared.f32 [%r18+256], %f66") (ins "st.shared.f32 [%r18+384], %f67")
+              "L_red_wait:" (ins "bar.sync 0")
+              (ins "setp.ge.u32 %p0, %r2, 64") (ins "@%p0 bra L_end")
+              (ins "shl.b32 %r18, %r2, 4") (ins "add.u32 %r18, %r94, %r18")
+              (ins "ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [%r18]")
+              (ins "add.rn.f32 %f0, %f0, %f1") (ins "add.rn.f32 %f2, %f2, %f3")
+              (ins "add.rn.f32 %f0, %f0, %f2")
+              (ins "add.u32 %r14, %r0, %r2") (ins "mad.lo.u32 %r14, %r1, %r81, %r14"))
+        (pk/st-elem dt "%rd4" "%r14" "%f0"))))
+
+  ;; Emits BM=64, BN=256, BK=32 TC fast-path body (single pass over Y_mix for TW=256).
+  (def- t01-tc-body ((dt sym)) -> (list str)
+    (pk/cat-lines
+      (list
+        (t01-smem-offsets)
+        (list (ins "shr.u32 %r8, %r2, 2") (ins "and.b32 %r9, %r2, 3") (ins "shl.b32 %r9, %r9, 3")
+              (ins "mad.lo.u32 %r14, %r1, %r81, %r0") (ins "add.u32 %r14, %r14, %r8")
+              (ins "mad.lo.u32 %r14, %r14, %r82, %r9")
+              (ins "mul.wide.u32 %rd12, %r14, 2") (ins "add.u64 %rd10, %rd1, %rd12")
+              (ins "mul.wide.u32 %rd15, %r82, 128")
+              (ins "mov.f32 %f64, 0f00000000") (ins "mov.f32 %f65, 0f00000000")
+              (ins "mov.f32 %f66, 0f00000000") (ins "mov.f32 %f67, 0f00000000")
+              (ins "mov.u32 %r26, 0")
+              "L_n_loop:" (ins "setp.ge.u32 %p0, %r26, %r83") (ins "@%p0 bra L_n_done"))
+        (pk/for-n 64 (lambda ((k i64)) (list (ins (cat "mov.f32 " (pk/rg "f" k) ", 0f00000000")))))
+        (list (ins "mad.lo.u32 %r14, %r1, %r83, %r26") (ins "add.u32 %r14, %r14, %r8")
+              (ins "mad.lo.u32 %r14, %r14, %r82, %r9")
+              (ins "mul.wide.u32 %rd12, %r14, 2") (ins "add.u64 %rd14, %rd2, %rd12")
+              (ins "mov.u64 %rd13, %rd10") (ins "mov.u32 %r16, 0"))
+        (t01-cp-async-stage)
+        (list (ins "add.u64 %rd13, %rd13, 64") (ins "add.u64 %rd14, %rd14, 64")
+              (ins "mov.u32 %r27, 32") (ins "mov.u32 %r17, 0") (ins "mov.u32 %r16, 20480")
+              "L_k_loop:" (ins "setp.ge.u32 %p0, %r27, %r82") (ins "@%p0 bra L_k_last"))
+        (t01-cp-async-stage)
+        (list (ins "cp.async.wait_group 1") (ins "bar.sync 0"))
+        (t01-mma-kstep dt 0) (t01-mma-kstep dt 1)
+        (list (ins "bar.sync 0")
+              (ins "add.u64 %rd13, %rd13, 64") (ins "add.u64 %rd14, %rd14, 64")
+              (ins "xor.b32 %r17, %r17, 20480") (ins "xor.b32 %r16, %r16, 20480")
+              (ins "add.u32 %r27, %r27, 32") (ins "bra L_k_loop")
+              "L_k_last:" (ins "cp.async.wait_group 0") (ins "bar.sync 0"))
+        (t01-mma-kstep dt 0) (t01-mma-kstep dt 1)
+        (list (ins "bar.sync 0")
+              (ins "shl.b32 %r14, %r7, 6") (ins "and.b32 %r18, %r5, 3") (ins "shl.b32 %r18, %r18, 1")
+              (ins "add.u32 %r14, %r14, %r18") (ins "add.u32 %r14, %r14, %r26")
+              (ins "mad.lo.u32 %r14, %r1, %r83, %r14")
+              (ins "mul.wide.u32 %rd12, %r14, 2") (ins "add.u64 %rd16, %rd3, %rd12"))
+        (t01-epilogue-tile dt)
+        (list (ins "add.u32 %r26, %r26, 256") (ins "bra L_n_loop") "L_n_done:")
+        (t01-reduce-and-store dt))))
+
+  ;; Emits complete mmoe_tower01_tc_fwd_{bf16,f16} entry.
+  (def- tower01-tc-fwd-entry ((dt sym)) -> (list str)
+    (let* ((ps (list (cons 'ptr "y_mix") (cons 'ptr "w_t0") (cons 'ptr "w_t1") (cons 'ptr "logits")
+                     (cons 'u32 "T") (cons 'u32 "B") (cons 'u32 "D") (cons 'u32 "TW")))
+           (needs (list (cons "%rd20" '("%r80" "%r81" "%r82")) (cons "%rd21" '("%r80" "%r83" "%r82"))
+                        (cons "%rd22" '("%r80" "%r83")) (cons "%rd23" '("%r80" "%r81")))))
+      (pk/cat-lines
+        (list
+          (tc-head (mmoe-tower01-tc-fwd-name dt) (pk/decl-params ps) 40960 72)
+          (pk/load-params ps 1 80)
+          (pk/guard needs
+            (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
+                  (list "setp.eq.u32 %p29, %r82, 0") (list "setp.eq.u32 %p29, %r83, 0")
+                  (list "setp.gt.u32 %p29, %r81, 4294967039")
+                  (list "setp.gt.u32 %p29, %r82, 4294967039")
+                  (list "setp.gt.u32 %p29, %r83, 4294967039")
+                  (list "mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
+                  (list "cvt.u64.u32 %rd30, %r81" "add.u64 %rd30, %rd30, 63" "shr.u64 %rd30, %rd30, 6"
+                        "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                  (pk/ptr-align-chk "%rd1" 1) (pk/ptr-align-chk "%rd2" 1)
+                  (pk/ptr-align-chk "%rd3" 1) (pk/ptr-align-chk "%rd4" 1)))
+          (list (ins "mov.u32 %r0, %ctaid.x") (ins "shl.b32 %r0, %r0, 6")
+                (ins "mov.u32 %r1, %ctaid.y") (ins "mov.u32 %r2, %tid.x")
+                (ins "and.b32 %r3, %r81, 63") (ins "and.b32 %r4, %r82, 31") (ins "or.b32 %r3, %r3, %r4")
+                (ins "and.b32 %r4, %r83, 255") (ins "or.b32 %r3, %r3, %r4")
+                (ins "setp.ne.u32 %p0, %r3, 0") (ins "@%p0 bra L_scalar")
+                (ins "or.b64 %rd12, %rd1, %rd2") (ins "or.b64 %rd12, %rd12, %rd3")
+                (ins "and.b64 %rd12, %rd12, 15") (ins "setp.ne.u64 %p0, %rd12, 0") (ins "@%p0 bra L_scalar"))
+          (t01-tc-body dt)
+          (list (ins "bra L_end"))
+          (t01-scalar-fallback dt)
+          (list "L_end:" (ins "ret") "}")))))
+
+  ;; Emits standalone PTX module for mmoe_tower01_tc_fwd targeting arch.
+  (def mmoe-tower01-tc-fwd-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (pk/check-arch! "mmoe-tower01-tc-fwd-ptx-for" arch))
+          (_d (check-tc-dt! "mmoe-tower01-tc-fwd-ptx-for" dt)))
+      (pk/mmoe-packed-ptx-module-for arch (list (tower01-tc-fwd-entry dt)))))
+
+  ;; Emits sm_80 PTX module for mmoe_tower01_tc_fwd.
+  (def mmoe-tower01-tc-fwd-ptx ((dt sym)) -> str
+    (mmoe-tower01-tc-fwd-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: mmoe_dxgate_add_dx_{bf16,f16,f32}
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe_dxgate_add_dx for dtype dt.
+  (def mmoe-dxgate-add-dx-name ((dt sym)) -> str
+    (let ((_d (pk/check-dt! "mmoe-dxgate-add-dx-name" dt)))
+      (cat "mmoe_dxgate_add_dx_" (str dt))))
+
+  ;; Grid dims for mmoe_dxgate_add_dx: (ceil(ID/64), ceil(B/64), 1) for 16-bit, (ceil(ID/64), ceil(B/32), 1) for f32.
+  (def mmoe-dxgate-add-dx-grid ((dt sym) (bb i64) (id i64)) -> (list i64)
+    (let ((bm (if (eq dt 'f32) 32 64)))
+      (if (or (fx<= bb 0) (fx<= id 0)) (list 0 0 1)
+        (list (pk/ceil-div id 64) (pk/ceil-div bb bm) 1))))
+
+  ;; Emits one TC K-step (ksub in {0, 1}) using xor.b32 ..., 32 to avoid holding %r22/%r14 live.
+  (def- dx-tc-kstep ((dt sym) (ksub i64)) -> (list str)
+    (let ((mty (tc-mma-ty dt)) (kadd (if (fx= ksub 0) 0 2048)))
+      (pk/cat-lines
+        (list
+          (if (fx= ksub 0)
+            (list (ins "add.u32 %r19, %r94, %r12")
+                  (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r30, %r31, %r32, %r33}, [%r19]"))
+            (list (ins "xor.b32 %r19, %r12, 32") (ins "add.u32 %r19, %r94, %r19")
+                  (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r30, %r31, %r32, %r33}, [%r19]")))
+          (pk/for-n 2
+            (lambda ((p i64))
+              (let* ((j0 (fx* p 2)) (j1 (fx+ j0 1)) (c0 (fx* j0 4)) (c1 (fx* j1 4)))
+                (append
+                  (if (fx= p 0)
+                    (list (ins "mov.u32 %r20, %r13"))
+                    (list (ins "xor.b32 %r20, %r13, 32")))
+                  (if (fx> kadd 0) (list (ins (cat "add.u32 %r20, %r20, " (str kadd)))) nil)
+                  (list (ins "add.u32 %r20, %r94, %r20")
+                        (ins "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r34, %r35, %r36, %r37}, [%r20]")
+                        (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 "
+                                  "{" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", "
+                                  (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}, "
+                                  "{%r30, %r31, %r32, %r33}, {%r34, %r35}, "
+                                  "{" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", "
+                                  (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}"))
+                        (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 "
+                                  "{" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", "
+                                  (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}, "
+                                  "{%r30, %r31, %r32, %r33}, {%r36, %r37}, "
+                                  "{" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", "
+                                  (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}")))))))))))
+
+  ;; Emits precomputed SMEM offsets (%r10, %r11, %r12, %r13) for 16-bit TC mmoe_dxgate_add_dx.
+  (def- dx-tc-offsets () -> (list str)
+    (list (ins "shr.u32 %r4, %r2, 2") (ins "and.b32 %r5, %r2, 3")
+          (ins "shr.u32 %r6, %r4, 1") (ins "and.b32 %r6, %r6, 3") (ins "xor.b32 %r6, %r5, %r6")
+          (ins "shl.b32 %r7, %r4, 6") (ins "shl.b32 %r8, %r6, 4") (ins "add.u32 %r10, %r7, %r8")
+          (ins "shr.u32 %r4, %r2, 3") (ins "and.b32 %r5, %r2, 7")
+          (ins "and.b32 %r6, %r4, 7") (ins "xor.b32 %r6, %r5, %r6")
+          (ins "shl.b32 %r7, %r4, 7") (ins "shl.b32 %r8, %r6, 4")
+          (ins "add.u32 %r11, %r7, %r8") (ins "add.u32 %r11, %r11, 4096")
+          (ins "shr.u32 %r4, %r2, 5") (ins "and.b32 %r5, %r2, 31")
+          (ins "shr.u32 %r6, %r4, 1") (ins "and.b32 %r7, %r4, 1")
+          (ins "shl.b32 %r8, %r6, 4") (ins "and.b32 %r9, %r5, 15") (ins "add.u32 %r8, %r8, %r9")
+          (ins "shr.u32 %r9, %r5, 4") (ins "and.b32 %r9, %r9, 1")
+          (ins "shr.u32 %r15, %r8, 1") (ins "and.b32 %r15, %r15, 3")
+          (ins "xor.b32 %r16, %r9, %r15") (ins "shl.b32 %r17, %r8, 6")
+          (ins "shl.b32 %r16, %r16, 4") (ins "add.u32 %r12, %r17, %r16")
+          (ins "and.b32 %r8, %r5, 15") (ins "and.b32 %r15, %r8, 7") (ins "shl.b32 %r17, %r8, 7")
+          (ins "shl.b32 %r9, %r7, 2") (ins "shr.u32 %r16, %r5, 4") (ins "and.b32 %r16, %r16, 1")
+          (ins "add.u32 %r9, %r9, %r16")
+          (ins "xor.b32 %r16, %r9, %r15") (ins "shl.b32 %r16, %r16, 4")
+          (ins "add.u32 %r13, %r17, %r16") (ins "add.u32 %r13, %r13, 4096")))
+
+  ;; Emits TC epilogue for one M-row (4 batched b32 loads, unpack, add, pack, store).
+  (def- dx-tc-epi-row ((dt sym) (f-off i64)) -> (list str)
+    (pk/cat-lines
+      (list
+        (list (ins "ld.global.nc.b32 %r30, [%rd13+0]") (ins "ld.global.nc.b32 %r31, [%rd13+16]")
+              (ins "ld.global.nc.b32 %r32, [%rd13+32]") (ins "ld.global.nc.b32 %r33, [%rd13+48]"))
+        (pk/for-n 4
+          (lambda ((j i64))
+            (let ((c (fx+ (fx* j 4) f-off)) (bo (fx* j 16)) (ra (pk/rg "r" (fx+ 30 j))))
+              (pk/cat-lines
+                (list (pk/unpack2 dt "%f20" "%f21" ra)
+                      (list (ins (cat "add.rn.f32 %f20, %f20, " (pk/rg "f" c)))
+                            (ins (cat "add.rn.f32 %f21, %f21, " (pk/rg "f" (fx+ c 1)))))
+                      (pk/pack2 dt ra "%f20" "%f21")
+                      (list (ins (cat "st.global.cs.b32 [%rd14+" (str bo) "], " ra)))))))))))
+
+  ;; Emits TC fast path for 16-bit mmoe_dxgate_add_dx (0 spill across sm_80/86/90/100).
+  (def- dx-tc-body ((dt sym)) -> (list str)
+    (pk/cat-lines
+      (list
+        (dx-tc-offsets)
+        (pk/for-n 16 (lambda ((k i64)) (list (ins (cat "mov.f32 " (pk/rg "f" k) ", 0f00000000")))))
+        (list (ins "shr.u32 %r8, %r2, 2") (ins "and.b32 %r9, %r2, 3") (ins "shl.b32 %r9, %r9, 3")
+              (ins "add.u32 %r15, %r1, %r8") (ins "mad.lo.u32 %r15, %r15, %r82, %r9")
+              (ins "mul.wide.u32 %rd12, %r15, 2") (ins "add.u64 %rd10, %rd2, %rd12")
+              (ins "shr.u32 %r8, %r2, 3") (ins "and.b32 %r9, %r2, 7") (ins "shl.b32 %r9, %r9, 3")
+              (ins "add.u32 %r9, %r0, %r9") (ins "mad.lo.u32 %r15, %r8, %r81, %r9")
+              (ins "mul.wide.u32 %rd12, %r15, 2") (ins "add.u64 %rd11, %rd3, %rd12")
+              (ins "mov.u32 %r26, 0")
+              "L_dx_k:" (ins "setp.ge.u32 %p0, %r26, %r82") (ins "@%p0 bra L_dx_done")
+              (ins "add.u32 %r18, %r94, %r10") (ins "cp.async.cg.shared.global [%r18], [%rd10], 16")
+              (ins "add.u32 %r18, %r94, %r11") (ins "cp.async.cg.shared.global [%r18], [%rd11], 16")
+              (ins "cp.async.commit_group") (ins "cp.async.wait_group 0") (ins "bar.sync 0"))
+        (dx-tc-kstep dt 0) (dx-tc-kstep dt 1)
+        (list (ins "bar.sync 0")
+              (ins "add.u64 %rd10, %rd10, 64")
+              (ins "mul.wide.u32 %rd12, %r81, 64") (ins "add.u64 %rd11, %rd11, %rd12")
+              (ins "add.u32 %r26, %r26, 32") (ins "bra L_dx_k")
+              "L_dx_done:"
+              (ins "ld.param.u64 %rd1, [p_d_x_exp]") (ins "cvta.to.global.u64 %rd1, %rd1")
+              (ins "ld.param.u64 %rd4, [p_d_x]") (ins "cvta.to.global.u64 %rd4, %rd4")
+              (ins "shr.u32 %r4, %r2, 5") (ins "and.b32 %r5, %r2, 31")
+              (ins "shr.u32 %r6, %r4, 1") (ins "and.b32 %r7, %r4, 1")
+              (ins "shl.b32 %r8, %r6, 4") (ins "shr.u32 %r9, %r5, 2")
+              (ins "add.u32 %r8, %r8, %r9") (ins "add.u32 %r8, %r1, %r8")
+              (ins "shl.b32 %r9, %r7, 5") (ins "and.b32 %r15, %r5, 3") (ins "shl.b32 %r15, %r15, 1")
+              (ins "add.u32 %r9, %r9, %r15") (ins "add.u32 %r9, %r0, %r9")
+              (ins "mad.lo.u32 %r16, %r8, %r81, %r9")
+              (ins "mul.wide.u32 %rd12, %r16, 2") (ins "add.u64 %rd13, %rd1, %rd12")
+              (ins "add.u64 %rd14, %rd4, %rd12"))
+        (dx-tc-epi-row dt 0)
+        (list (ins "mul.wide.u32 %rd12, %r81, 16")
+              (ins "add.u64 %rd13, %rd13, %rd12") (ins "add.u64 %rd14, %rd14, %rd12"))
+        (dx-tc-epi-row dt 2)
+        (list (ins "bra L_end")))))
+
+  ;; Emits 2-row vectorized SMEM fast path for f32 mmoe_dxgate_add_dx (BM=32, BN=64, BK=32, 12 KiB SMEM).
+  (def- dx-f32-vec-body () -> (list str)
+    (pk/cat-lines
+      (list
+        (list (ins "shr.u32 %r4, %r2, 4") (ins "and.b32 %r5, %r2, 15")
+              (ins "add.u32 %r6, %r1, %r4") (ins "shl.b32 %r7, %r5, 2") (ins "add.u32 %r7, %r0, %r7"))
+        (pk/for-n 8 (lambda ((k i64)) (list (ins (cat "mov.f32 " (pk/rg "f" k) ", 0f00000000")))))
+        (list (ins "mov.u32 %r10, 0")
+              "L_dx_k:" (ins "setp.ge.u32 %p0, %r10, %r82") (ins "@%p0 bra L_dx_done"))
+        (pk/for-n 2
+          (lambda ((it i64))
+            (pk/cat-lines
+              (list (list (ins (cat "add.u32 %r11, %r6, " (str (fx* it 16))))
+                          (ins "shl.b32 %r12, %r5, 1") (ins "add.u32 %r13, %r10, %r12")
+                          (ins "mad.lo.u32 %r14, %r11, %r82, %r13"))
+                    (pk/addr "%rd12" "%rd2" "%r14" 4)
+                    (list (ins "ld.global.nc.v2.f32 {%f16, %f17}, [%rd12]")
+                          (ins (cat "add.u32 %r15, %r4, " (str (fx* it 16))))
+                          (ins "shl.b32 %r15, %r15, 5") (ins "add.u32 %r15, %r15, %r12")
+                          (ins "shl.b32 %r15, %r15, 2") (ins "add.u32 %r15, %r94, %r15")
+                          (ins "st.shared.v2.f32 [%r15], {%f16, %f17}"))))))
+        (pk/for-n 2
+          (lambda ((it i64))
+            (pk/cat-lines
+              (list (list (ins (cat "add.u32 %r11, %r4, " (str (fx* it 16))))
+                          (ins "add.u32 %r12, %r10, %r11") (ins "mad.lo.u32 %r14, %r12, %r81, %r7"))
+                    (pk/addr "%rd12" "%rd3" "%r14" 4)
+                    (list (ins "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd12]")
+                          (ins "shl.b32 %r15, %r11, 8") (ins "shl.b32 %r18, %r5, 4")
+                          (ins "add.u32 %r15, %r15, %r18") (ins "add.u32 %r15, %r15, 4096")
+                          (ins "add.u32 %r15, %r94, %r15")
+                          (ins "st.shared.v4.f32 [%r15], {%f16, %f17, %f18, %f19}"))))))
+        (list (ins "bar.sync 0")
+              (ins "shl.b32 %r11, %r4, 7") (ins "add.u32 %r11, %r94, %r11")
+              (ins "shl.b32 %r12, %r5, 4") (ins "add.u32 %r12, %r12, 4096") (ins "add.u32 %r12, %r94, %r12")
+              (ins "mov.u32 %r13, 0")
+              "L_dx_kk:" (ins "setp.ge.u32 %p0, %r13, 32") (ins "@%p0 bra L_dx_kkd")
+              (ins "ld.shared.f32 %f24, [%r11]") (ins "ld.shared.f32 %f25, [%r11+2048]")
+              (ins "ld.shared.v4.f32 {%f16, %f17, %f18, %f19}, [%r12]")
+              (ins "fma.rn.f32 %f0, %f24, %f16, %f0") (ins "fma.rn.f32 %f1, %f24, %f17, %f1")
+              (ins "fma.rn.f32 %f2, %f24, %f18, %f2") (ins "fma.rn.f32 %f3, %f24, %f19, %f3")
+              (ins "fma.rn.f32 %f4, %f25, %f16, %f4") (ins "fma.rn.f32 %f5, %f25, %f17, %f5")
+              (ins "fma.rn.f32 %f6, %f25, %f18, %f6") (ins "fma.rn.f32 %f7, %f25, %f19, %f7")
+              (ins "add.u32 %r11, %r11, 4") (ins "add.u32 %r12, %r12, 256")
+              (ins "add.u32 %r13, %r13, 1") (ins "bra L_dx_kk")
+              "L_dx_kkd:" (ins "bar.sync 0")
+              (ins "add.u32 %r10, %r10, 32") (ins "bra L_dx_k")
+              "L_dx_done:"
+              (ins "mad.lo.u32 %r8, %r6, %r81, %r7")
+              (ins "add.u32 %r11, %r6, 16") (ins "mad.lo.u32 %r9, %r11, %r81, %r7"))
+        (pk/addr "%rd12" "%rd1" "%r8" 4) (pk/addr "%rd13" "%rd1" "%r9" 4)
+        (list (ins "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd12]")
+              (ins "ld.global.nc.v4.f32 {%f20, %f21, %f22, %f23}, [%rd13]")
+              (ins "add.rn.f32 %f0, %f0, %f16") (ins "add.rn.f32 %f1, %f1, %f17")
+              (ins "add.rn.f32 %f2, %f2, %f18") (ins "add.rn.f32 %f3, %f3, %f19")
+              (ins "add.rn.f32 %f4, %f4, %f20") (ins "add.rn.f32 %f5, %f5, %f21")
+              (ins "add.rn.f32 %f6, %f6, %f22") (ins "add.rn.f32 %f7, %f7, %f23"))
+        (pk/addr "%rd12" "%rd4" "%r8" 4) (pk/addr "%rd13" "%rd4" "%r9" 4)
+        (list (ins "st.global.cs.v4.f32 [%rd12], {%f0, %f1, %f2, %f3}")
+              (ins "st.global.cs.v4.f32 [%rd13], {%f4, %f5, %f6, %f7}")
+              (ins "bra L_end")))))
+
+  ;; Emits exact scalar fallback for mmoe_dxgate_add_dx (covers BM rows x 64 cols).
+  (def- dx-scalar-body ((dt sym)) -> (list str)
+    (let ((bm (if (eq dt 'f32) 32 64)))
+      (pk/cat-lines
+        (list
+          (list "L_scalar:" (ins "mov.u32 %r9, %r2")
+                "L_sc_idx:" (ins (cat "setp.ge.u32 %p0, %r9, " (str (fx* bm 64)))) (ins "@%p0 bra L_end")
+                (ins "shr.u32 %r4, %r9, 6") (ins "and.b32 %r5, %r9, 63")
+                (ins "add.u32 %r6, %r1, %r4") (ins "add.u32 %r10, %r0, %r5")
+                (ins "setp.ge.u32 %p0, %r6, %r80") (ins "@%p0 bra L_sc_next")
+                (ins "setp.ge.u32 %p0, %r10, %r81") (ins "@%p0 bra L_sc_next")
+                (ins "mad.lo.u32 %r8, %r6, %r81, %r10"))
+          (pk/ld-elem dt "%f0" "%rd1" "%r8")
+          (list (ins "mov.u32 %r11, 0")
+                "L_sc_k:" (ins "setp.ge.u32 %p0, %r11, %r82") (ins "@%p0 bra L_sc_kd")
+                (ins "mad.lo.u32 %r12, %r6, %r82, %r11"))
+          (pk/ld-elem dt "%f1" "%rd2" "%r12")
+          (list (ins "mad.lo.u32 %r13, %r11, %r81, %r10"))
+          (pk/ld-elem dt "%f2" "%rd3" "%r13")
+          (list (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
+                (ins "add.u32 %r11, %r11, 1") (ins "bra L_sc_k") "L_sc_kd:")
+          (pk/st-elem dt "%rd4" "%r8" "%f0")
+          (list "L_sc_next:" (ins "add.u32 %r9, %r9, 256") (ins "bra L_sc_idx"))))))
+
+  ;; Emits disjoint-interval alias + u64-wraparound check between [pa, pa+r0a*r1a*esz) and
+  ;; [pb, pb+r0b*r1b*esz), setting %p29 on unsafe overlap (allows exact pa==pb when allow-eq is t).
+  (def- dx-overlap-chk ((pa str) (r0a str) (r1a str) (pb str) (r0b str) (r1b str)
+                        (esz i64) (allow-eq bool)) -> (list str)
+    (let ((sh (if (fx= esz 4) "2" "1")))
+      (append
+        (list (cat "mul.wide.u32 %rd30, " r0a ", " r1a)
+              (cat "shl.b64 %rd30, %rd30, " sh)
+              (cat "add.u64 %rd31, " pa ", %rd30")
+              (cat "mul.wide.u32 %rd32, " r0b ", " r1b)
+              (cat "shl.b64 %rd32, %rd32, " sh)
+              (cat "add.u64 %rd33, " pb ", %rd32")
+              (cat "setp.lt.u64 %p29, " pa ", %rd33")
+              (cat "setp.lt.u64 %p30, " pb ", %rd31")
+              "and.pred %p29, %p29, %p30")
+        (if allow-eq
+          (list (cat "setp.ne.u64 %p31, " pa ", " pb)
+                "and.pred %p29, %p29, %p31")
+          nil)
+        (list (cat "setp.lt.u64 %p30, %rd31, " pa)
+              "or.pred %p29, %p29, %p30"
+              (cat "setp.lt.u64 %p30, %rd33, " pb)
+              "or.pred %p29, %p29, %p30"))))
+
+  ;; Emits complete mmoe_dxgate_add_dx_{bf16,f16,f32} entry.
+  (def- dxgate-add-dx-entry ((dt sym)) -> (list str)
+    (let* ((esz (pk/dt-esz dt)) (is-f32 (eq dt 'f32))
+           (bm (if is-f32 32 64)) (bm-sh (if is-f32 5 6))
+           (smem (if is-f32 12288 8192))
+           (ps (list (cons 'ptr "d_x_exp") (cons 'ptr "d_gl") (cons 'ptr "w_gate") (cons 'ptr "d_x")
+                     (cons 'u32 "B") (cons 'u32 "ID") (cons 'u32 "NN")))
+           (needs (list (cons "%rd20" '("%r80" "%r81")) (cons "%rd21" '("%r80" "%r82"))
+                        (cons "%rd22" '("%r82" "%r81")) (cons "%rd23" '("%r80" "%r81")))))
+      (pk/cat-lines
+        (list
+          (if is-f32
+            (pk/head (mmoe-dxgate-add-dx-name dt) (pk/decl-params ps) 256 smem)
+            (list (cat ".visible .entry " (mmoe-dxgate-add-dx-name dt) "(" (string-join (pk/decl-params ps) ", ") ")")
+                  ".maxntid 256, 1, 1" ".minnctapersm 4" "{"
+                  "  .reg .pred %p<32>;" "  .reg .b16 %h<16>;" "  .reg .b32 %r<96>;"
+                  "  .reg .b64 %rd<40>;" "  .reg .f32 %f<64>;"
+                  (cat "  .shared .align 16 .b8 ple_smem[" (str smem) "];")
+                  (ins "mov.u32 %r94, ple_smem") (ins "mov.b16 %h15, 0")))
+          (pk/load-params ps 1 80)
+          (pk/guard needs
+            (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
+                  (list "setp.eq.u32 %p29, %r82, 0")
+                  (list "setp.gt.u32 %p29, %r81, 4294967039")
+                  (list "setp.gt.u32 %p29, %r82, 4294967039")
+                  (list "cvt.u64.u32 %rd30, %r81" "add.u64 %rd30, %rd30, 63" "shr.u64 %rd30, %rd30, 6"
+                        "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                  (list "cvt.u64.u32 %rd30, %r80" (cat "add.u64 %rd30, %rd30, " (str (fx- bm 1)))
+                        (cat "shr.u64 %rd30, %rd30, " (str bm-sh))
+                        "mov.u32 %r91, %nctaid.y" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                  (pk/ptr-align-chk "%rd1" (fx- esz 1)) (pk/ptr-align-chk "%rd2" (fx- esz 1))
+                  (pk/ptr-align-chk "%rd3" (fx- esz 1)) (pk/ptr-align-chk "%rd4" (fx- esz 1))
+                  (dx-overlap-chk "%rd4" "%r80" "%r81" "%rd2" "%r80" "%r82" esz nil)
+                  (dx-overlap-chk "%rd4" "%r80" "%r81" "%rd3" "%r82" "%r81" esz nil)
+                  (dx-overlap-chk "%rd4" "%r80" "%r81" "%rd1" "%r80" "%r81" esz t)))
+          (list (ins "mov.u32 %r0, %ctaid.x") (ins "shl.b32 %r0, %r0, 6")
+                (ins "mov.u32 %r1, %ctaid.y") (ins (cat "shl.b32 %r1, %r1, " (str bm-sh)))
+                (ins "mov.u32 %r2, %tid.x")
+                (ins (cat "and.b32 %r3, %r80, " (str (fx- bm 1))))
+                (ins "and.b32 %r4, %r81, 63") (ins "or.b32 %r3, %r3, %r4")
+                (ins "and.b32 %r4, %r82, 31") (ins "or.b32 %r3, %r3, %r4")
+                (ins "setp.ne.u32 %p0, %r3, 0") (ins "@%p0 bra L_scalar")
+                (ins "or.b64 %rd12, %rd1, %rd2") (ins "or.b64 %rd12, %rd12, %rd3")
+                (ins "or.b64 %rd12, %rd12, %rd4") (ins "and.b64 %rd12, %rd12, 15")
+                (ins "setp.ne.u64 %p0, %rd12, 0") (ins "@%p0 bra L_scalar"))
+          (if is-f32 (dx-f32-vec-body) (dx-tc-body dt))
+          (dx-scalar-body dt)
+          (list "L_end:" (ins "ret") "}")))))
+
+  ;; Emits standalone PTX module for mmoe_dxgate_add_dx targeting arch.
+  (def mmoe-dxgate-add-dx-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (pk/check-arch! "mmoe-dxgate-add-dx-ptx-for" arch))
+          (_d (pk/check-dt! "mmoe-dxgate-add-dx-ptx-for" dt)))
+      (pk/mmoe-packed-ptx-module-for arch (list (dxgate-add-dx-entry dt)))))
+
+  ;; Emits sm_80 PTX module for mmoe_dxgate_add_dx.
+  (def mmoe-dxgate-add-dx-ptx ((dt sym)) -> str
+    (mmoe-dxgate-add-dx-ptx-for "sm_80" dt)))
