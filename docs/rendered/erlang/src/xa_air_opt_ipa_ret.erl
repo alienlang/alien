@@ -2359,28 +2359,33 @@ xa_air_ipa_any_spec_p(Ks, Specs) ->
 %% Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
 %% `data-kinds` name the `f64` literals).
 xa_air_ipa_ret_sroa(Funcs, DataKinds) ->
-    Fm = xa_air_sroa_fn_map(Funcs, #{}),
-    Lcs = xa_air_ipa_ret_locals(maps:keys(xa_air_ipa_called_names(Funcs, #{})), Fm, DataKinds, #{}, #{}),
-    case (al_len(Lcs) =:= 0) of
+    case ((is_list(Funcs) andalso Funcs =/= []) andalso
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_car(Funcs)), "wasm-compact"))) of
         true -> Funcs;
         false ->
-            Specs = xa_air_ipa_spec_fix(maps:keys(Lcs), Lcs, #{}, Fm, al_wrap((al_len(Lcs) + 1))),
-            case (not al_truthy(xa_air_ipa_any_spec_p(maps:keys(Specs), Specs))) of
+            Fm = xa_air_sroa_fn_map(Funcs, #{}),
+            Lcs = xa_air_ipa_ret_locals(maps:keys(xa_air_ipa_called_names(Funcs, #{})), Fm, DataKinds, #{}, #{}),
+            case (al_len(Lcs) =:= 0) of
                 true -> Funcs;
                 false ->
-                    P1 = xa_air_ipa_ret_sroa_loop(Funcs, true, [Fm, Specs, #{}, 0, 0, 0, nil, Lcs], nil, nil),
-                    P2 = xa_air_ipa_ret_sroa_loop(al_nth(0, P1), nil, al_nth(1, P1), nil, nil),
-                    C1 = lists:reverse(al_nth(6, al_nth(1, P2))),
-                    St2 = xa_air_ipa_st_new_fns(al_nth(1, P2), nil),
-                    P3 = xa_air_ipa_ret_sroa_loop(C1, true, St2, nil, nil),
-                    P4 = xa_air_ipa_ret_sroa_loop(al_nth(0, P3), nil, al_nth(1, P3), nil, nil),
-                    case (al_truthy(al_nth(2, P1)) orelse al_truthy(al_nth(2, P2))) of
-                        true ->
-                            xa_append_fast(
-                                al_nth(0, P2),
-                                xa_append_fast(al_nth(0, P4), lists:reverse(al_nth(6, al_nth(1, P4))))
-                            );
-                        false -> Funcs
+                    Specs = xa_air_ipa_spec_fix(maps:keys(Lcs), Lcs, #{}, Fm, al_wrap((al_len(Lcs) + 1))),
+                    case (not al_truthy(xa_air_ipa_any_spec_p(maps:keys(Specs), Specs))) of
+                        true -> Funcs;
+                        false ->
+                            P1 = xa_air_ipa_ret_sroa_loop(Funcs, true, [Fm, Specs, #{}, 0, 0, 0, nil, Lcs], nil, nil),
+                            P2 = xa_air_ipa_ret_sroa_loop(al_nth(0, P1), nil, al_nth(1, P1), nil, nil),
+                            C1 = lists:reverse(al_nth(6, al_nth(1, P2))),
+                            St2 = xa_air_ipa_st_new_fns(al_nth(1, P2), nil),
+                            P3 = xa_air_ipa_ret_sroa_loop(C1, true, St2, nil, nil),
+                            P4 = xa_air_ipa_ret_sroa_loop(al_nth(0, P3), nil, al_nth(1, P3), nil, nil),
+                            case (al_truthy(al_nth(2, P1)) orelse al_truthy(al_nth(2, P2))) of
+                                true ->
+                                    xa_append_fast(
+                                        al_nth(0, P2),
+                                        xa_append_fast(al_nth(0, P4), lists:reverse(al_nth(6, al_nth(1, P4))))
+                                    );
+                                false -> Funcs
+                            end
                     end
             end
     end.

@@ -6466,33 +6466,54 @@ private fun xaAirRtW1dU82dA(): Any? {
                 "if",
                 listOf("==", "dst", 0L),
                 listOf(
-                    "progn",
+                    "let",
+                    listOf(listOf("s1", "i64", listOf("+", "sp", listOf("*", listOf("-", "rows", 1L), "sst")))),
                     listOf(
-                        "memcpy",
-                        listOf("i64->ptr", "dp"),
-                        listOf("i64->ptr", listOf("+", "sp", listOf("*", listOf("-", "rows", 1L), "sst"))),
-                        "w"
+                        "if",
+                        listOf(
+                            "and",
+                            listOf("u>=", "w", 32L),
+                            listOf(
+                                "!=",
+                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_avx2_fma")), 0L),
+                                0L
+                            )
+                        ),
+                        listOf("tailcall", "rt_w1f_u8_copy_avx", "dp", "s1", "w")
                     ),
+                    listOf("memcpy", listOf("i64->ptr", "dp"), listOf("i64->ptr", "s1"), "w"),
                     listOf("ret")
                 )
             ),
             listOf(
                 "let",
+                listOf(listOf("k", "i64", listOf("if", listOf("u<", "dst", "w"), "dst", "w"))),
                 listOf(
-                    listOf("k", "i64", listOf("if", listOf("u<", "dst", "w"), "dst", "w")),
-                    listOf("r", "i64", "rows"),
-                    listOf("d", "i64", "dp"),
-                    listOf("s", "i64", "sp")
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("u>=", "k", 32L),
+                        listOf(
+                            "!=",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_avx2_fma")), 0L),
+                            0L
+                        )
+                    ),
+                    listOf("tailcall", "rt_w1f_blit2d_rows_avx", "dp", "dst", "sp", "sst", "w", "rows")
                 ),
                 listOf(
-                    "while",
-                    listOf(">", "r", 1L),
-                    listOf("memcpy", listOf("i64->ptr", "d"), listOf("i64->ptr", "s"), "k"),
-                    listOf("set!", "d", listOf("+", "d", "dst")),
-                    listOf("set!", "s", listOf("+", "s", "sst")),
-                    listOf("set!", "r", listOf("-", "r", 1L))
-                ),
-                listOf("memcpy", listOf("i64->ptr", "d"), listOf("i64->ptr", "s"), "w")
+                    "let",
+                    listOf(listOf("r", "i64", "rows"), listOf("d", "i64", "dp"), listOf("s", "i64", "sp")),
+                    listOf(
+                        "while",
+                        listOf(">", "r", 1L),
+                        listOf("memcpy", listOf("i64->ptr", "d"), listOf("i64->ptr", "s"), "k"),
+                        listOf("set!", "d", listOf("+", "d", "dst")),
+                        listOf("set!", "s", listOf("+", "s", "sst")),
+                        listOf("set!", "r", listOf("-", "r", 1L))
+                    ),
+                    listOf("memcpy", listOf("i64->ptr", "d"), listOf("i64->ptr", "s"), "w")
+                )
             ),
             listOf("ret")
         ),

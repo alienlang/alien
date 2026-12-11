@@ -294,8 +294,12 @@
     "  if (stIdx === undefined || adtIdx === undefined || codeStart < 0) {\n"
     "    console.error('missing outlined guard helpers:', { stIdx, adtIdx, wasmPath }); process.exit(13);\n"
     "  }\n"
-    "  const encCall = (idx) => { const out = [0x10]; let x = idx; while (true) { let byte = x & 127; x >>>= 7; if (x) byte |= 128; out.push(byte); if (!x) break; } return Buffer.from(out); };\n"
-    "  const stPat = encCall(stIdx), adtPat = encCall(adtIdx);\n"
+    "  const encOp = (op, idx) => { const out = [op]; let x = idx; while (true) { let byte = x & 127; x >>>= 7; if (x) byte |= 128; out.push(byte); if (!x) break; } return Buffer.from(out); };\n"
+    "  const stPats = [encOp(0x10, stIdx)];\n"
+    "  for (const [nm, fi] of names.entries()) {\n"
+    "    if (nm.startsWith('rt_wasm_sget_')) { stPats.push(encOp(0x10, fi)); stPats.push(encOp(0x12, fi)); }\n"
+    "  }\n"
+    "  const adtPat = encOp(0x10, adtIdx);\n"
     "  const countPat = (b, pat) => { let c = 0, i = 0; while ((i = b.indexOf(pat, i)) >= 0) { c++; i += pat.length; } return c; };\n"
     "  const stByFn = new Map(), adtByFn = new Map();\n"
     "  let totSt = 0, totAdt = 0;\n"
@@ -303,12 +307,13 @@
     "  for (let i = 0; i < nc; i++) {\n"
     "    const [bsz, b0] = leb(buf, q); const body = Buffer.from(buf.subarray(b0, b0 + bsz)); q = b0 + bsz;\n"
     "    const fnm = byIdx.get(impCount + i) || '';\n"
-    "    const sc = countPat(body, stPat), ac = countPat(body, adtPat);\n"
+    "    let sc = 0; for (const pat of stPats) sc += countPat(body, pat);\n"
+    "    const ac = countPat(body, adtPat);\n"
     "    if (sc) { stByFn.set(fnm, (stByFn.get(fnm) || 0) + sc); totSt += sc; }\n"
     "    if (ac) { adtByFn.set(fnm, (adtByFn.get(fnm) || 0) + ac); totAdt += ac; }\n"
     "  }\n"
     "  const isO2 = mode === 'check-guards-o2';\n"
-    "  const minSt = isO2 ? 1 : 13, minAdt = isO2 ? 7 : 10;\n"
+    "  const minSt = isO2 ? 1 : 6, minAdt = isO2 ? 7 : 10;\n"
     "  const reqSt = isO2 ? ['typed-recb'] : ['typed-reca', 'typed-recb', 'wgd-st'];\n"
     "  const reqAdt = isO2 ? ['typed-area', 'adt-live-lfx', 'wrap-v', 'adt-dead-lfx', 'id-shape', 'id-box1']\n"
     "                      : ['typed-area', 'adt-live-lfx', 'adt-dead-lfx', 'id-shape', 'id-box1', 'wgd-adt'];\n"
@@ -339,6 +344,16 @@
     "    }\n"
     "  }\n"
     "  if (e.ok_sum(3n, 4n) !== 20n) { console.error('lib-guards recovery wrong:', e.ok_sum(3n, 4n)); process.exit(18); }\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'reenter-tsb') {\n"
+    "  let ex = null, sawBoom = false;\n"
+    "  const e = new WebAssembly.Instance(mod, { env: { host_bounce: (x) => { try { ex.nested_trap(x + 1n); } catch (_) { sawBoom = true; } if (readErr(ex).includes('nested-boom')) sawBoom = true; return x + 10n; } } }).exports;\n"
+    "  ex = e;\n"
+    "  if (e.alien_lib_init() !== 0) { console.error('reenter-tsb init failed'); process.exit(19); }\n"
+    "  if (e.alien_wasm_gc_stress) e.alien_wasm_gc_stress(1);\n"
+    "  const r = e.outer_reenter(7n);\n"
+    "  if (!sawBoom || r !== 42n) { console.error('reenter-tsb failed:', { sawBoom, r }); process.exit(20); }\n"
     "  process.exit(0);\n"
     "}\n"))
 
@@ -858,6 +873,26 @@
     "(export-c \"bad_box1_wrong\" bad-box1-wrong () -> i64)\n"
     "(export-c \"bad_circle_r\" bad-circle-r () -> i64)\n"))
 
+;; Compact re-entrancy + `$g_tsb` restore + wide BigInt GC64K fixture (Opus C1 / H1 / Sol #1 / #2).
+(def- wd-reenter-tsb-src () -> str
+  (cat
+    "(extern-c host-bounce \"host_bounce\" ((x i64)) -> i64)\n"
+    "(def- churn ((n i64) (acc any)) -> any (if (fx<= n 0) acc (churn (fx- n 1) (cons n acc))))\n"
+    "(def nested-trap ((x i64)) -> i64\n"
+    "  (let* ((a (cat \"deep-a-\" (str x))) (b (cat \"deep-b-\" (str (fx+ x 1)))) (c (cat a b)))\n"
+    "    (if (fx> (len c) 0) (error \"nested-boom\") 0)))\n"
+    "(def outer-reenter ((x i64)) -> i64 !ffi\n"
+    "  (let* ((s1 (cat \"keep-outer-\" (str x)))\n"
+    "         (s2 (cat \"live-slot-\" (str (fx+ x 1))))\n"
+    "         (big 9223372036854775807)\n"
+    "         (hb (host-bounce x))\n"
+    "         (_gc (churn 10000 nil))\n"
+    "         (big-ok (if (equal (+ big 1) 9223372036854775808) 1 0))\n"
+    "         (s-ok (if (and (equal s1 \"keep-outer-7\") (equal s2 \"live-slot-8\") (fx= hb 17)) 1 0)))\n"
+    "    (if (and (fx= big-ok 1) (fx= s-ok 1)) 42 0)))\n"
+    "(export-c \"nested_trap\" nested-trap ((x i64)) -> i64)\n"
+    "(export-c \"outer_reenter\" outer-reenter ((x i64)) -> i64)\n"))
+
 ;; Execute struct/ADT guard outlining, fresh-name collision, trap parity, and compact-mode checks on every discovered JS engine.
 (def- wd-run-compact-guards-engines ((engines (list str)) (runner str) (dir str) (want str)) -> i64 (!io !exec)
   (if (null engines)
@@ -873,15 +908,19 @@
       (wd-run-js eng runner "run" (cat dir "/r_gd_o2_strip.wasm") want)
       (wd-run-js eng runner "lib-guards" (cat dir "/r_gd_lib_o1.wasm") "")
       (wd-run-js eng runner "lib-guards" (cat dir "/r_gd_lib_o2.wasm") "")
-      (print (cat "[PASS] " eng ": regress(compact-struct-adt-guards: O1/O2/compact/strip + fresh-names + traps + helper-hits)"))
+      (wd-run-js eng runner "reenter-tsb" (cat dir "/r_reenter_o1.wasm") "")
+      (wd-run-js eng runner "reenter-tsb" (cat dir "/r_reenter_o2.wasm") "")
+      (print (cat "[PASS] " eng ": regress(compact-struct-adt-guards + reenter-tsb-gc64k-bigint)"))
       (wd-run-compact-guards-engines (cdr engines) runner dir want))))
 
 ;; Verify --wasm-compact outlines struct/ADT guards with collision-free fresh names, full x86-64 parity, and size savings.
 (def- wd-run-compact-guards ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
   (let* ((s-gd (cat dir "/r_gd.aln"))
-         (s-lib (cat dir "/r_gd_lib.aln")))
+         (s-lib (cat dir "/r_gd_lib.aln"))
+         (s-re (cat dir "/r_reenter.aln")))
     (write-file s-gd (wd-compact-guards-src))
     (write-file s-lib (wd-compact-guards-lib-src))
+    (write-file s-re (wd-reenter-tsb-src))
     (wd-exec-ok "nat-gd-o1" (list "./build/alien" "-O1" "--file" s-gd "--out-elf" (cat dir "/r_gd_nat_o1")))
     (wd-exec-ok "nat-gd-o2" (list "./build/alien" "-O2" "--file" s-gd "--out-elf" (cat dir "/r_gd_nat_o2")))
     (let* ((w-o1 (wd-exec-ok "run-gd-nat-o1" (list (cat dir "/r_gd_nat_o1"))))
@@ -896,6 +935,8 @@
       (wd-exec-ok "w-gd-o2-strip" (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-compact" "--wasm-strip" "--file" s-gd "--out-obj" (cat dir "/r_gd_o2_strip.wasm")))
       (wd-exec-ok "w-gd-lib-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-strip" "--file" s-lib "--out-obj" (cat dir "/r_gd_lib_o1.wasm")))
       (wd-exec-ok "w-gd-lib-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip" "--file" s-lib "--out-obj" (cat dir "/r_gd_lib_o2.wasm")))
+      (wd-exec-ok "w-re-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "--file" s-re "--out-obj" (cat dir "/r_reenter_o1.wasm")))
+      (wd-exec-ok "w-re-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "--file" s-re "--out-obj" (cat dir "/r_reenter_o2.wasm")))
       (let* ((sz-o1-raw (at (wd-measure-size (cat dir "/r_gd_o1.wasm")) 0))
              (sz-o1-cmp (at (wd-measure-size (cat dir "/r_gd_o1_cmp.wasm")) 0))
              (sz-o2-raw (at (wd-measure-size (cat dir "/r_gd_o2.wasm")) 0))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1497,95 +1497,6 @@ fn xa_be_wasm_diet_fmt_num_routines(has_big: Val, compact_p: Val) -> Val {
             ]
         ]
     }
-}
-
-/// Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
-// local
-fn xa_be_wasm_diet_strbuf_i64_routines() -> Val {
-    vec![
-        vec![
-            sym("routine"),
-            "rt_w1d_strbuf_push_i64",
-            vec![vec![sym("sb"), sym("val")], vec![sym("value"), sym("val")], vec![sym("unique"), sym("i64")]],
-            sym("->"),
-            vec![sym("val")],
-            vec![
-                sym("let*"),
-                vec![
-                    vec![sym("x"), sym("i64"), vec![sym("call"), "rt_w1d_val_to_i64", sym("value")]],
-                    vec![sym("neg"), sym("i64"), vec![sym("if"), vec![sym("<"), sym("x"), 0], 1, 0]],
-                    vec![
-                        sym("u"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("<"), sym("x"), 0], vec![sym("-"), 0, sym("x")], sym("x")]
-                    ],
-                    vec![sym("buf"), sym("ptr"), vec![sym("alloca"), 24]],
-                    vec![sym("idx"), sym("i64"), 24]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("u"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("set!"), sym("idx"), 23],
-                        vec![sym("store"), sym("i8"), sym("buf"), 23, vec![sym("trunc"), sym("i8"), 48]]
-                    ],
-                    vec![
-                        sym("while"),
-                        vec![sym("!="), sym("u"), 0],
-                        vec![sym("set!"), sym("idx"), vec![sym("-"), sym("idx"), 1]],
-                        vec![
-                            sym("store"),
-                            sym("i8"),
-                            sym("buf"),
-                            sym("idx"),
-                            vec![sym("trunc"), sym("i8"), vec![sym("+"), vec![sym("urem"), sym("u"), 10], 48]]
-                        ],
-                        vec![sym("set!"), sym("u"), vec![sym("udiv"), sym("u"), 10]]
-                    ]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("!="), sym("neg"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("set!"), sym("idx"), vec![sym("-"), sym("idx"), 1]],
-                        vec![sym("store"), sym("i8"), sym("buf"), sym("idx"), vec![sym("trunc"), sym("i8"), 45]]
-                    ]
-                ],
-                vec![
-                    sym("let"),
-                    vec![vec![sym("cnt"), sym("i64"), vec![sym("-"), 24, sym("idx")]]],
-                    vec![
-                        sym("let-mv"),
-                        vec![vec![sym("out"), sym("val")], vec![sym("n"), sym("i64")]],
-                        vec![sym("call"), "rt_w1d_strbuf_reserve", sym("sb"), sym("cnt"), sym("unique")],
-                        vec![
-                            sym("let"),
-                            vec![vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("val->i64"), sym("out")]]]],
-                            vec![
-                                sym("memcpy"),
-                                vec![sym("ptr+"), sym("p"), vec![sym("+"), sym("n"), 19]],
-                                vec![sym("ptr+"), sym("buf"), sym("idx")],
-                                sym("cnt")
-                            ],
-                            vec![sym("store"), sym("i64"), sym("p"), 3, vec![sym("+"), sym("n"), sym("cnt")]],
-                            vec![sym("ret"), sym("out")]
-                        ]
-                    ]
-                ]
-            ]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fbip_strbuf_push_i64",
-            vec![vec![sym("sb"), sym("val")], vec![sym("x"), sym("val")]],
-            sym("->"),
-            vec![sym("val")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("tailcall"), "rt_w1d_strbuf_push_i64", sym("sb"), sym("x"), 1]
-        ]
-    ]
 }
 
 /// Compact Wasm32 `rt_crc32c_sw` building its 4x256 slice-by-4 Castagnoli table lazily in BSS (0 B in `.data`, full speed).
@@ -8252,7 +8163,10 @@ fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val, ffi_
                 xa_be_wasm_diet_crc32c_routines(),
                 xa_append_fast(
                     xa_be_wasm_diet_error_routines(),
-                    xa_append_fast(xa_be_wasm_diet_has_nan_routines(has_flt), r2)
+                    xa_append_fast(
+                        xa_be_wasm_diet_sget_routines(),
+                        xa_append_fast(xa_be_wasm_diet_has_nan_routines(has_flt), r2)
+                    )
                 )
             )
         )
