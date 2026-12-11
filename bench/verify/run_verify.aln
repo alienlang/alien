@@ -3632,6 +3632,12 @@
     (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/OsNetTcpExtracted.lean" "lib/os_net_tcp_access.aln"
          (rv-os-net-tcp-access-roots))
     (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)
+    (vec "OsNetIpv6Extracted" 'extracted "bench/verify/os/OsNetIpv6Extracted.lean" "lib/os_net_ipv6_access.aln"
+         (rv-os-net-ipv6-access-roots))
+    (vec "OsNetIpv6Safety" 'proof "bench/verify/os/OsNetIpv6Safety.lean" nil nil)
+    (vec "OsNetTcpSrvExtracted" 'extracted "bench/verify/os/OsNetTcpSrvExtracted.lean" "lib/os_net_tcp_srv_access.aln"
+         (rv-os-net-tcp-srv-access-roots))
+    (vec "OsNetTcpSrvSafety" 'proof "bench/verify/os/OsNetTcpSrvSafety.lean" nil nil)
     (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os_net_wl_access.aln"
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
@@ -3858,6 +3864,27 @@
        "os-net-tcp-setup-ctrl-ok,os-net-tcp-tls-hs-ok,os-net-tcp-claimed-tx-ok,"
        "os-net-tcp-ctrl-emit-ok,os-net-tcp-session-ctl-ok,os-net-tcp-tw-ack-ok,"
        "os-net-tcp-reachable-tuple-p,os-net-tcp-classify-permit"))
+
+;; alien-lean roots of OsNetIpv6Extracted: all 27 pure functions of the zero-import AlienNet v3 IPv6/NDP kernel
+;; lib/os_net_ipv6_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+(def rv-os-net-ipv6-access-roots ()
+  (cat "os-net-v6-flag-p,os-net-v6-hextet-p,os-net-v6-addrs-valid-p,os-net-v6-zero80-p,os-net-v6-unspecified-p,"
+       "os-net-v6-loopback-p,os-net-v6-multicast-p,os-net-v6-link-local-p,os-net-v6-mapped-v4-p,os-net-v6-nat64-p,"
+       "os-net-v6-hdr-ok,os-net-v6-icmp-type-ok,os-net-v6-wire-addr-ok,os-net-v6-wire-admit-ok,os-net-v6-wire-src-ok,"
+       "os-net-v6-norm-family,os-net-v6-ifc-init,os-net-v6-ifc-step,os-net-v6-ifc-finalize,os-net-v6-ptb-admit-p,"
+       "os-net-v6-pmtu-clamp,os-net-v6-pmtu-mss,os-net-v6-mss-clamp,os-net-v6-ndp-na-ok,os-net-v6-ndp-pending-ok,"
+       "os-net-v6-ndp-cache-ok,os-net-v6-ndp-tx-ok"))
+
+;; alien-lean roots of OsNetTcpSrvExtracted: all 24 pure functions of the zero-import AlienNet v3 TCP server kernel
+;; lib/os_net_tcp_srv_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+(def rv-os-net-tcp-srv-access-roots ()
+  (cat "os-net-tcp-srv-valid-id-p,os-net-tcp-srv-valid-ts-p,os-net-tcp-srv-flag-p,os-net-tcp-srv-u32,"
+       "os-net-tcp-srv-seq-diff,os-net-tcp-srv-seq-lt,os-net-tcp-srv-zone-sink,os-net-tcp-srv-eff-conn-room,"
+       "os-net-tcp-srv-state-ok,os-net-tcp-srv-state-step,os-net-tcp-srv-gen-next,os-net-tcp-srv-gen-saturated-p,"
+       "os-net-tcp-srv-listen-ok,os-net-tcp-srv-syn-admit-ok,os-net-tcp-srv-cookie-ledger-ok,"
+       "os-net-tcp-srv-cookie-promote-ok,os-net-tcp-srv-accept-ok,os-net-tcp-srv-tx-ok,os-net-tcp-srv-rx-pub-ok,"
+       "os-net-tcp-srv-seg-ok,os-net-loopback-event-class-ok,os-net-loopback-join-ok,os-net-tcp-srv-mss-clamp,"
+       "os-net-tcp-srv-mss-tw-ok"))
 
 ;; alien-lean roots of OsNetWlExtracted: all 23 pure functions of the zero-import AlienOS Wireless
 ;; decision kernel lib/os_net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
@@ -9398,6 +9425,10 @@
     ((equal label "OsNetAccessBridge.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsNetAccessExtracted"))
     ((equal label "OsNetTcpExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetTcpSafety.lean") (list "Init" "AlienPrelude" "OsNetTcpExtracted"))
+    ((equal label "OsNetIpv6Extracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetIpv6Safety.lean") (list "Init" "AlienPrelude" "OsNetIpv6Extracted"))
+    ((equal label "OsNetTcpSrvExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetTcpSrvSafety.lean") (list "Init" "AlienPrelude" "OsNetTcpSrvExtracted"))
     ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
@@ -10515,6 +10546,29 @@
              "NT7_rto_monotonic_bounded_backoff"
              "NT8_mss_clamping_and_small_mss_rejection"
              "NT_cc_step_rfc5681_witness")))
+    ((equal label "OsNetIpv6Safety.lean")
+     (rv-prefix-names "OsNetIpv6Safety."
+       (list "V6_1_hdr_rejects_ext_hdrs_and_zero_udp_csum"
+             "V6_2a_wire_rejects_mapped_and_nat64"
+             "V6_2b_norm_family_maps_v4_and_denies_nat64"
+             "V6_3a_ifc_step_soundness"
+             "V6_3b_ifc_fold_effective_zone"
+             "V6_4_pmtu_and_mss_floor_and_ptb_refusal"
+             "V6_5_ndp_pending_na_and_icmp_allowlist"
+             "V6_6_ndp_cache_caps_and_tx_gate")))
+    ((equal label "OsNetTcpSrvSafety.lean")
+     (rv-prefix-names "OsNetTcpSrvSafety."
+       (list "NS1_server_fsm_domain_totality_and_gen_bump"
+             "NS2a_listen_permit_family_zone_and_uniqueness"
+             "NS2b_accept_permit_pre_reserved_and_ttl"
+             "NS3_syn_admit_bounds_and_per_source_cap"
+             "NS4a_cookie_ledger_bounded_and_two_epoch"
+             "NS4b_cookie_promote_one_use_and_bindings"
+             "NS5_live_authority_tx_and_rx_cutoff"
+             "NS6_passive_vs_synchronized_rfc5961"
+             "NS7a_loopback_zone_sink_and_event_partition"
+             "NS7b_loopback_join_hwm_recv_confinement"
+             "NS8_mss_floor_and_time_wait_non_overflow")))
     ((equal label "OsNetWlSafety.lean")
      (rv-prefix-names "OsNetWlSafety." (rv-os-wl-safety-stems)))
     ((equal label "OsNetWlObligations.lean")
