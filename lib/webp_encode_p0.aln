@@ -573,18 +573,8 @@
              (lz-p0-cc-tail! src (fx+ i 1) n (fx+ ntok 1) cb (i32-vec-set cache cidx px)
                              (i32-vec-set tok-a ntok px) tok-b (fx- rem 1)))))))
 
-  ;; Emits one literal/cache-hit token for lz-p0-branch-b! and tail-calls back into lz-p0-branch-b!.
-  (def- lz-p0-cc-lit! ((cfg LzCfg) (src i32-vec) (n2 i64) (hmask i64) (cb i64)
-                       (i i64) (ntok i64) (px0 i64) (px1 i64) (px2 i64)
-                       (head !i32-vec) (cache !i32-vec) (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
-    (let ((cidx (cc-hash px0 cb)))
-      (if (fx= (i32-vec-ref cache cidx) px0)
-        (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                         head cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) rem)
-        (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                         head (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b rem))))
-
   ;; Specialized Preset-0 Branch-B LZ77 + inline color cache (cb > 0, sliding window -> 1 src load/pixel).
+  ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call).
   (def- lz-p0-branch-b! ((cfg LzCfg) (src i32-vec) (n2 i64) (hmask i64) (cb i64)
                          (i i64) (ntok i64) (prev i64) (px0 i64) (px1 i64)
                          (head !i32-vec) (cache !i32-vec) (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
@@ -611,23 +601,27 @@
                            (mlim (if (fx> left 4096) 4096 left)))
                       (extend-match-bounded src i cand (if rle? 2 3) mlim rem))
                     0)))
-         (cond
-           ((fx< bl 0) (make-lzres tok-a tok-b -1 0))
-           ((fx> bl 0)
-            (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
-              (if (match-worth? bl d dcode nil)
-                (let* ((ni (fx+ i bl))
-                       ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
-                       ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
-                       ((c1 !i32-vec) (cc-update-span! src i ni cb cache)))
-                  (if (fx>= ni n2)
-                    (lz-p0-cc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) cb c1 ta1 tb1 (fx- rem bl))
-                    (lz-p0-branch-b! cfg src n2 hmask cb ni (fx+ ntok 1)
-                                     (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
-                                     h1 c1 ta1 tb1 (fx- rem bl))))
-                (lz-p0-cc-lit! cfg src n2 hmask cb i ntok px0 px1 px2 h1 cache tok-a tok-b (fx- rem bl)))))
-           (t
-            (lz-p0-cc-lit! cfg src n2 hmask cb i ntok px0 px1 px2 h1 cache tok-a tok-b (fx- rem 2))))))))
+         (if (fx< bl 0)
+           (make-lzres tok-a tok-b -1 0)
+           (let* ((dcode (if (fx> bl 0) (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg)) 0))
+                  (take? (and (fx> bl 0) (match-worth? bl d dcode nil))))
+             (if take?
+               (let* ((ni (fx+ i bl))
+                      ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                      ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
+                      ((c1 !i32-vec) (cc-update-span! src i ni cb cache)))
+                 (if (fx>= ni n2)
+                   (lz-p0-cc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) cb c1 ta1 tb1 (fx- rem bl))
+                   (lz-p0-branch-b! cfg src n2 hmask cb ni (fx+ ntok 1)
+                                    (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
+                                    h1 c1 ta1 tb1 (fx- rem bl))))
+               (let ((cidx (cc-hash px0 cb))
+                     (nrem (fx- rem (if (fx> bl 0) bl 2))))
+                 (if (fx= (i32-vec-ref cache cidx) px0)
+                   (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                    h1 cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) nrem)
+                   (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                    h1 (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b nrem))))))))))
 
   ;; Specialized Preset-0 Palette (Branch A) direct-mapped LZ77 (2-pixel hash + direct d=1/d=w, zero color-cache overhead).
   (def- lz-p0-pal! ((cfg LzCfg) (i i64) (ntok i64) (head !i32-vec)
