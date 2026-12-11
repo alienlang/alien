@@ -1597,3 +1597,28 @@
     (cons cm sm)
     (cons (if (null cm) nil (xa-be-x64-peep-cm-mask mask cm nil))
           (if (null sm) nil (xa-be-x64-peep-sm-mask mask sm nil)))))
+
+;; True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
+;; immediately followed by an unreachable trap tail (`(75)` or `(48 "\x0f\x0b")`).
+(def xa-be-x64-trap-call-only-p (xs)
+  (if (null xs)
+    t
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) "rt_prim_oob")) nil)
+        ((and (or (fx= op 7) (fx= op 8)) (equal (nth 1 ins) "rt_prim_oob")) nil)
+        ((and (fx= op 9) (equal (nth 1 ins) "rt_prim_oob"))
+         (if (and (pairp r1)
+                  (let ((nx (car r1)))
+                    (or (equal nx '(75))
+                        (and (fx= (car nx) 48) (equal (nth 1 nx) (cat (bytes-byte 15) (bytes-byte 11)))))))
+           (xa-be-x64-trap-call-only-p (cdr r1))
+           nil))
+        (t (xa-be-x64-trap-call-only-p r1))))))
+
+;; Opt-in freestanding trap-call preservation guard (`keep-call-trap-p`, default `nil`): no-op on hosted builds so
+;; preassembled templates stay byte-identical; when true, fails closed if any `jcc`/`jmp` collapsed onto `"rt_prim_oob"`.
+(def xa-be-x64-peep-keep-call-trap (ir keep-call-trap-p)
+  (if (or (null keep-call-trap-p) (xa-be-x64-trap-call-only-p ir))
+    ir
+    (error "xa-be-x64-peep-keep-call-trap: direct jcc/jmp collapse to rt_prim_oob forbidden when keep-call-trap-p is set")))
