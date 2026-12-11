@@ -3308,6 +3308,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-air-midlevel-opt", "", vec![
+            repo,
+            need_cd,
+            "o2airmid",
+            xrt_aln_script(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", vec![
             repo,
             need_cd,

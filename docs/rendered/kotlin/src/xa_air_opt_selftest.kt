@@ -2314,6 +2314,21 @@ fun xaAirOptStScanIvSelftest(): Any? {
                             listOf(21L)
                         ),
                         "x64-ddb-ref0-kept"
+                    ),
+                    xaAirOptLicmStCheck(
+                        run {
+                            val p = xaAirParseStr("(air-module o2fold " + "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) " + "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) " + "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) " + "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) " + "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) " + "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (r val) (call (sym m) k2 z)) (ret r))))")
+                            val hm = if (p.first == null) null else p.second
+                            val fs = if (hm == null) null else xaAirOptHInlineLocalFns(xaAirModFuncs(hm), emptyMap())
+                            val fc = if (fs == null) null else xaAirOptStFindFnLoop(fs, "c")
+                            val vr = if (fs == null) null else xaAirVerifyMod(xaAirMkMod("o2fold", null, fs, null))
+                            (fc != null &&
+                                vr != null &&
+                                vr.first != null &&
+                                xaAirOptStCountCallee(fc, "m") == 0L &&
+                                xaAirOptStCountCallee(fc, "l") == 0L)
+                        },
+                        "o2-interpass-fold-3hop-verified"
                     )
                 ),
                 xaAirOptStSrngBinopChecks()

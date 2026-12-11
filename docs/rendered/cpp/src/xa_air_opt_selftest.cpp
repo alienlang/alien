@@ -3744,6 +3744,33 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             sexp(int64_t{21})
           )),
           "x64-ddb-ref0-kept"
+        ),
+        xa_air_opt_licm_st_check(
+          [&]() -> AlVal {
+            const auto p = xa_air_parse_str(al_cat("(air-module o2fold ", "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) ", "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) ", "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) ", "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) ", "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) ", "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (r val) (call (sym m) k2 z)) (ret r))))"));
+            const auto hm = al_if(al_is_null(al_head(p)), [&]() { return nullptr; }, [&]() { return al_tail(p); });
+            const auto fs = al_if(al_is_null(hm), [&]() { return nullptr; }, [&]() { return xa_air_opt_h_inline_local_fns(xa_air_mod_funcs(hm), AlMap{}); });
+            const auto fc = al_if(al_is_null(fs), [&]() { return nullptr; }, [&]() { return xa_air_opt_st_find_fn_loop(fs, "c"); });
+            const auto vr = al_if(al_is_null(fs), [&]() { return nullptr; }, [&]() { return xa_air_verify_mod(xa_air_mk_mod("o2fold", nullptr, fs, nullptr)); });
+            return al_and(
+              (!al_is_null(fc)),
+              [&]() -> AlVal {
+                return al_and(
+                  (!al_is_null(vr)),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_head(vr),
+                      [&]() -> AlVal {
+                        return ((xa_air_opt_st_count_callee(fc, "m") == int64_t{0}) &&
+                          (xa_air_opt_st_count_callee(fc, "l") == int64_t{0}));
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }(),
+          "o2-interpass-fold-3hop-verified"
         )
       ), xa_air_opt_st_srng_binop_checks()),
       al_append(xa_air_opt_su_selftest(), xa_air_opt_kd_selftest())

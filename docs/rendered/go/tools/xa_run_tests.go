@@ -4182,6 +4182,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"o2-air-midlevel-opt",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"o2airmid",
+				xrtAlnScript(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"x64-uarch-codegen",
 			"",
 			[]any{
