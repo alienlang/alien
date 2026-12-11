@@ -3459,6 +3459,50 @@
                (has-mmio-write-val (ht/drvstep-ops init-ok) (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 1)
                (match ev-ok ((res/Ok _) t) ((res/Err _) nil)))))))
 
+;; R429 adversarial regressions: NVMe O(1) boundary qualification on 52-bit multi-TB namespaces (no O(N) hang)
+;; + 52-bit IOVA wraparound rejection in nvme-init-begin; inputd inverted/negative timestamp filtering on enqueue
+;; + ERR_FULL propagation from inputd-enqueue-reports.
+(def- test-r429-nvme-inputd-regressions () -> (list (pair str bool))
+  (let* (;; 1. NVMe O(1) boundary qualification: 2^50 LBAs (~4 EiB) with NABSPF=15 (b-size=16) completes instantly!
+         (id-huge (nvme/make-nvmeidentify (nvme/NVME-VER-1-4) 4 7 1 1125899906842624 4096 0 2 7 15 0 0 0 0))
+         (q-huge (nvme/nvme-qualify-partition id-huge 0 1125899906842624 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         ;; Boundary parity cases: b-size=10, eb=8 -> part-off=2, 2 blocks [2,10)+[10,18) ok; 3 blocks [18,26) fails!
+         (id-b10 (nvme/make-nvmeidentify (nvme/NVME-VER-1-4) 4 7 1 1024 4096 0 2 7 9 0 0 0 0))
+         (q-b10-2ok (nvme/nvme-qualify-partition id-b10 2 16 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         (q-b10-3bad (nvme/nvme-qualify-partition id-b10 2 24 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         ;; Non-zero NABO: b-size=16, nabo=8 -> [0,8) ends at nabo=8 ok; nabo=4 -> [0,8) crosses nabo=4 fails!
+         (id-nabo8 (nvme/make-nvmeidentify (nvme/NVME-VER-1-4) 4 7 1 1024 4096 0 2 7 15 8 0 0 0))
+         (id-nabo4 (nvme/make-nvmeidentify (nvme/NVME-VER-1-4) 4 7 1 1024 4096 0 2 7 15 4 0 0 0))
+         (q-nabo8 (nvme/nvme-qualify-partition id-nabo8 0 24 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         (q-nabo4 (nvme/nvme-qualify-partition id-nabo4 0 16 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         ;; 2. NVMe init-cfg-ok-p refuses >52-bit / 61-bit wrapping IOVAs
+         (cfg-wrap61 (nvme/make-nvmeinitcfg 0 1152921504606842880 8192 4096 1 64 16384 20480 24576 28672))
+         (cfg-wrap52 (nvme/make-nvmeinitcfg 0 4503599627366400 8192 4096 1 64 16384 20480 24576 28672))
+         ;; 3. inputd: inverted interval (t_lo > t_hi) and negative t_lo dropped BEFORE queue overflow accounting!
+         (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 7) 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (r-ok (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1200 1210 t 0 (list 4) 0 1210))
+         (r-inv (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil 1500 1100 t 0 nil 0 1500))
+         (r-neg (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil -10 1200 t 0 nil 0 1200))
+         (q64 (inpd/inputdres-state (inpd/inputd-enqueue-reports id0 (put (map) 1 (repeat-rep r-ok 64 nil)))))
+         (enq-bad (inpd/inputd-enqueue-reports q64 (put (map) 1 (list r-inv r-neg))))
+         ;; 4. inputd-enqueue-reports propagates ERR_FULL when deferred loss cannot flush
+         (sr0 (inpd/inputdres-state (inpd/inputd-handle-seq-reset id0 1 1 88 2 1100)))
+         (sr-full (car (spam-watermarks sr0 254 1200 0 0)))
+         (b1 (inpd/inputd-process-rr-batch sr-full (put (map) 1 (repeat-rep r-ok 64 nil)) 1 1 14 1 1 1))
+         (st-pend (inpd/inputdres-state (inpd/inputd-process-rr-batch (inpd/inputdres-state b1) (put (map) 1 (list r-ok)) 1 1 14 1 1 1)))
+         (enq-full (inpd/inputd-enqueue-reports st-pend (put (map) 1 (list r-ok)))))
+    (list
+      (ck "r429-nvme-o1-boundary-52bit-and-edge-parity"
+          (and (nvme/nvmequal-writable q-huge)
+               (nvme/nvmequal-writable q-b10-2ok) (not (nvme/nvmequal-writable q-b10-3bad))
+               (nvme/nvmequal-writable q-nabo8) (not (nvme/nvmequal-writable q-nabo4))))
+      (ck "r429-nvme-init-rejects-wrapping-and-gt52-iovas"
+          (and (fx= (ht/drvstate-phase (nvme/nvme-init-begin cfg-wrap61)) 99)
+               (fx= (ht/drvstate-phase (nvme/nvme-init-begin cfg-wrap52)) 99)))
+      (ck "r429-inputd-filter-inverted-and-propagate-err-full"
+          (and (inpd/inputdres-ok enq-bad) (null (inpd/inputdres-records enq-bad))
+               (not (inpd/inputdres-ok enq-full)) (equal (inpd/inputdres-code enq-full) "ERR_FULL"))))))
+
 ;; Run deterministic fuzz checks across xHCI, HID, inputd and sensors.
 (def- test-drivers-fuzz () -> (list (pair str bool))
   (let* ((r0 (match (xhci/xhci-prod-ring-init 65536 6)
@@ -3491,14 +3535,15 @@
          (s13 (run-section "erst-replug-order-regressions" (test-erst-replug-order-regressions)))
          (s14 (run-section "xhci-1seg-contract" (test-xhci-1seg-contract-regression)))
          (s15 (run-section "drivers-fuzz" (test-drivers-fuzz)))
+         (s16 (run-section "r429-nvme-inputd" (test-r429-nvme-inputd-regressions)))
          (tot (fx+ (fx+ (fx+ (fx+ (at s1 0) (at s2 0)) (fx+ (at s3 0) (at s4 0)))
                         (fx+ (fx+ (at s5 0) (at s6 0)) (fx+ (at s7 0) (at s8 0))))
                    (fx+ (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (at s12 0)))
-                        (fx+ (fx+ (at s13 0) (at s14 0)) (at s15 0)))))
+                        (fx+ (fx+ (at s13 0) (at s14 0)) (fx+ (at s15 0) (at s16 0))))))
          (fls (fx+ (fx+ (fx+ (fx+ (at s1 1) (at s2 1)) (fx+ (at s3 1) (at s4 1)))
                         (fx+ (fx+ (at s5 1) (at s6 1)) (fx+ (at s7 1) (at s8 1))))
                    (fx+ (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (at s12 1)))
-                        (fx+ (fx+ (at s13 1) (at s14 1)) (at s15 1))))))
+                        (fx+ (fx+ (at s13 1) (at s14 1)) (fx+ (at s15 1) (at s16 1)))))))
     (vec tot fls)))
 
 ;; Run both NVMe/FsBackend/NIC and xHCI/HID/inputd/Sensor driver suites.

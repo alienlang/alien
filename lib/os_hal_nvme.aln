@@ -233,17 +233,18 @@
     (io-cq-iova i64) (io-sq-iova i64) (id-ctrl-iova i64) (id-ns-iova i64))
   ;; True iff [a, a + sa) and [b, b + sb) do not overlap; a and b are positive, so the subtraction cannot wrap.
   (def- disj-p ((a i64) (sa i64) (b i64) (sb i64)) -> bool (if (fx>= a b) (fx>= (fx- a b) sb) (fx>= (fx- b a) sa)))
-  ;; True iff cfg fields are well-formed, page-aligned, and the queues and Identify buffers are pairwise disjoint.
+  ;; True iff cfg fields are well-formed, page-aligned, bounded in 52-bit IOVA space, and pairwise disjoint.
   (def- init-cfg-ok-p ((c NvmeInitCfg)) -> bool
     (let* ((ad (nvmeinitcfg-admin-depth c)) (iod (nvmeinitcfg-req-io-depth c)) (asq (nvmeinitcfg-asq-iova c))
            (acq (nvmeinitcfg-acq-iova c)) (icq (nvmeinitcfg-io-cq-iova c)) (isq (nvmeinitcfg-io-sq-iova c)) (idc (nvmeinitcfg-id-ctrl-iova c))
-           (idn (nvmeinitcfg-id-ns-iova c)) (qa (fx* ad 64)) (ca (fx* ad 16)) (qi (fx* iod 64)) (ci (fx* iod 16)))
+           (idn (nvmeinitcfg-id-ns-iova c)) (qa (fx* ad 64)) (ca (fx* ad 16)) (qi (fx* iod 64)) (ci (fx* iod 16)) (mx (acc/os-dev-max)))
       (and (in-range (nvmeinitcfg-win c) 0 5) (in-range ad 2 4096) (in-range (nvmeinitcfg-req-io-queues c) 1 64)
            (in-range iod 2 65536) (fx= (fxand (fxor asq (fxor acq (fxor icq (fxor isq (fxor idc idn))))) 4095) 0)
-           (fx> asq 0) (fx> acq 0) (fx> icq 0) (fx> isq 0) (fx> idc 0) (fx> idn 0)
-           (disj-p asq qa acq ca) (disj-p asq qa isq qi) (disj-p asq qa icq ci) (disj-p asq qa idc 4096) (disj-p asq qa idn 4096)
-           (disj-p acq ca isq qi) (disj-p acq ca icq ci) (disj-p acq ca idc 4096) (disj-p acq ca idn 4096) (disj-p isq qi icq ci)
-           (disj-p isq qi idc 4096) (disj-p isq qi idn 4096) (disj-p icq ci idc 4096) (disj-p icq ci idn 4096) (disj-p idc 4096 idn 4096))))
+           (fx> asq 0) (fx> acq 0) (fx> icq 0) (fx> isq 0) (fx> idc 0) (fx> idn 0) (fx<= asq (fx- mx qa)) (fx<= acq (fx- mx ca))
+           (fx<= isq (fx- mx qi)) (fx<= icq (fx- mx ci)) (fx<= idc (fx- mx 4096)) (fx<= idn (fx- mx 4096)) (disj-p asq qa acq ca)
+           (disj-p asq qa isq qi) (disj-p asq qa icq ci) (disj-p asq qa idc 4096) (disj-p asq qa idn 4096) (disj-p acq ca isq qi)
+           (disj-p acq ca icq ci) (disj-p acq ca idc 4096) (disj-p acq ca idn 4096) (disj-p isq qi icq ci) (disj-p isq qi idc 4096)
+           (disj-p isq qi idn 4096) (disj-p icq ci idc 4096) (disj-p icq ci idn 4096) (disj-p idc 4096 idn 4096))))
   ;; Start state of the NVMe initialization transducer.
   ;; words layout: 0 win, 1 asq-lo, 2 asq-hi, 3 acq-lo, 4 acq-hi, 5 admin-depth, 6 req-io-q, 7 req-io-d,
   ;; 8 cap-lo, 9 cap-hi, 10 vs, 11 csts, 12 read-mask, 13 timeout-us, 14 dstrd, 15 aqa-exp, 16 neg-q.
@@ -455,14 +456,15 @@
       (let ((end-lba (fx+ ns-lba count)))
         (if (fx< ns-lba nabo) (fx<= end-lba nabo)
           (fx= (fx/ (fx- ns-lba nabo) b-size) (fx/ (fx- (fx- end-lba 1) nabo) b-size))))))
-  ;; True iff every erase block in [part-off, part-off + part-lbas) lies inside one boundary.
-  (def- all-blks-in-boundary-p ((has-b bool) (b-size i64) (nabo i64) (part-off i64) (part-lbas i64)
-                                (eb-lbas i64)) -> bool
-    (if (not has-b) t (all-blks-boundary-loop b-size nabo part-off (fx+ part-off part-lbas) eb-lbas)))
-  ;; Loop checking boundary containment of each erase block in the partition.
-  (def- all-blks-boundary-loop ((b-size i64) (nabo i64) (cur i64) (limit i64) (eb-lbas i64)) -> bool
-    (cond ((fx>= cur limit) t) ((not (cmd-boundary-ok-p t b-size nabo cur eb-lbas)) nil)
-          (t (all-blks-boundary-loop b-size nabo (fx+ cur eb-lbas) limit eb-lbas))))
+  ;; True iff every erase block in [part-off, part-off + part-lbas) lies inside one boundary (O(1) closed form).
+  (def- all-blks-in-boundary-p ((has-b bool) (b-size i64) (nabo i64) (part-off i64) (part-lbas i64) (eb-lbas i64)) -> bool
+    (if (not has-b) t
+      (let ((limit (fx+ part-off part-lbas)))
+        (cond ((fx> eb-lbas b-size) nil) ((fx<= limit nabo) t)
+              ((and (fx< part-off nabo) (not (fx= (fxmod (fx- nabo part-off) eb-lbas) 0))) nil)
+              (t (let* ((fg (if (fx< part-off nabo) nabo part-off)) (m (fx/ (fx- limit fg) eb-lbas))
+                        (rem0 (fx- b-size (fxmod (fx- fg nabo) b-size))) (fit (fx/ rem0 eb-lbas)))
+                   (or (fx<= m fit) (and (fx= (fxmod rem0 eb-lbas) 0) (or (fx<= (fx- m fit) (fx/ b-size eb-lbas)) (fx= (fxmod b-size eb-lbas) 0))))))))))
   ;; Maximum LBAs per single command given MDTS (0 = unlimited/PRP cap) and LBA size (512 or 4096).
   (def- compute-max-xfer-lbas ((mdts i64) (lba-size i64)) -> i64
     (let* ((prp-cap-bytes (fx* (NVME-MAX-PRP-LIST) (NVME-PAGE-SIZE)))
